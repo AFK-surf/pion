@@ -19181,6 +19181,15 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     )
     return 1
   }
+  if is_entry && init_symbol.length() > 0 {
+    match tc_check_init_symbol_conflict(cr.tc, init_symbol) {
+      Some(msg) => {
+        let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + msg)
+        return 2
+      }
+      None => ()
+    }
+  }
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = pkg_cwd
   let pionsig = emit_pionsig(cr.pkg)
@@ -20716,6 +20725,19 @@ fn drv_ws_run_dag_ex(
       }
       fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))
       return
+    }
+    if is_entry && init_symbol.length() > 0 {
+      match tc_check_init_symbol_conflict(cr.tc, init_symbol) {
+        Some(msg) => {
+          release_pkg_sf_lock(idx)
+          if idx < min_fail_idx {
+            min_fail_idx = idx
+          }
+          fail_diag[idx] = msg
+          return
+        }
+        None => ()
+      }
     }
     cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
     cr.tc.pkg_cwd = pkg_cwd
@@ -26430,13 +26452,13 @@ fn drv_build_targets_with_pin(
       }
     }
 
-    let entry_tag_base = (if no_main {
+    let entry_tag_base = if no_main {
       ":no_main"
     } else if entry_symbol.length() > 0 && entry_symbol != "main" {
       ":entry:" + entry_symbol
     } else {
       ""
-    }) + (if init_symbol.length() > 0 { ":init:" + init_symbol } else { "" })
+    }
     let entry_tag = if no_inline_rc {
       entry_tag_base + ":no_inline_rc"
     } else {
@@ -26447,6 +26469,13 @@ fn drv_build_targets_with_pin(
     } else {
       sigs_hash
     }
+    // Only unit 0 emits the `--init-symbol` wrapper; keep units 1..N-1 cache-shared
+    // across `--init-symbol` renames while `pkg_key_sb` incorporates `unit_keys[0]`.
+    let unit0_sigs_hash = if init_symbol.length() > 0 {
+      sha256_hex(unit_sigs_hash + ":init:" + init_symbol)
+    } else {
+      unit_sigs_hash
+    }
     let unit_keys : Array[String] = []
     // Per unit: its chunk objects and chunk keys in link order (`drv_stage_unit_chunks`).
     let unit_objs : Array[Array[String]] = []
@@ -26456,7 +26485,7 @@ fn drv_build_targets_with_pin(
     let pkg_key_sb = StringBuilder()
     pkg_key_sb.write_string(compiler_fp)
     pkg_key_sb.write_string(":")
-    pkg_key_sb.write_string(unit_sigs_hash)
+    pkg_key_sb.write_string(unit0_sigs_hash)
     let keep_unit_ssa = drv_keep_native_ssa(world)
     let unit_sha_memo : Map[String, String] = Map::new()
     let unit_osha_updated : Array[String] = []
@@ -26469,12 +26498,13 @@ fn drv_build_targets_with_pin(
     let cand_mans : Array[DrvUnitManifest] = []
     ui = 0
     while ui < n_units {
+      let u_sigs_hash = if ui == 0 { unit0_sigs_hash } else { unit_sigs_hash }
       let ukey = cas_compute_unit_key(
         pkg_name,
         ui,
         paths[ui],
         src_hashes[ui],
-        unit_sigs_hash,
+        u_sigs_hash,
         qbe_target,
         release,
         compiler_fp,
@@ -26881,6 +26911,17 @@ fn drv_build_targets_with_pin(
             ui = ui + 1
           }
           sel
+        }
+      }
+
+      if init_symbol.length() > 0 {
+        match tc_check_init_symbol_conflict(prep.tc, init_symbol) {
+          Some(msg) => {
+            cleanup_unit_ssas()
+            drv_cas_pin_close(world, pin)
+            return Err(msg)
+          }
+          None => ()
         }
       }
 
@@ -43682,26 +43723,95 @@ fn drv_main_dispatch(world : World) -> Int {
       )
       return 1
     }
-    if init_symbol != "" && (
-      drv_starts_with(init_symbol, "pion_pkg_") ||
-      drv_starts_with(init_symbol, "pion_fn_") ||
-      drv_starts_with(init_symbol, "pion_m_") ||
-      drv_starts_with(init_symbol, "pion_drop_") ||
-      drv_starts_with(init_symbol, "pion_clo_") ||
-      drv_starts_with(init_symbol, "pion_wrap_") ||
-      drv_starts_with(init_symbol, "pion_impl_") ||
-      drv_starts_with(init_symbol, "pion_trait_") ||
-      drv_starts_with(init_symbol, "pion_vtable_") ||
-      drv_starts_with(init_symbol, "pion_init_consts_") ||
-      drv_starts_with(init_symbol, "__pion_")
-    ) {
-      io_eprintln(
-        world,
-        "error: --init-symbol `" +
-        init_symbol +
-        "` uses a reserved compiler-internal prefix",
-      )
-      return 1
+    if init_symbol != "" {
+      // Reject compiler-internal prefixes (strict superset of QBE's `is_pion_internal_sym`,
+      // which hides symbols as ELF `STV_HIDDEN` / Mach-O private-extern) and `libpionrt.a`
+      // runtime symbol namespaces so `--init-symbol` is always globally visible and never
+      // collides with generated or runtime symbols.
+      let is_internal_pfx = drv_starts_with(init_symbol, "pion_pkg_") ||
+        drv_starts_with(init_symbol, "pion_const_") ||
+        drv_starts_with(init_symbol, "pion_init_consts_") ||
+        drv_starts_with(init_symbol, "pion_init_const_") ||
+        drv_starts_with(init_symbol, "pion_fn_") ||
+        drv_starts_with(init_symbol, "pion_m_") ||
+        drv_starts_with(init_symbol, "pion_drop_") ||
+        drv_starts_with(init_symbol, "pion_clo_") ||
+        drv_starts_with(init_symbol, "pion_wrap_") ||
+        drv_starts_with(init_symbol, "pion_impl_") ||
+        drv_starts_with(init_symbol, "pion_trait_") ||
+        drv_starts_with(init_symbol, "pion_vtable_") ||
+        drv_starts_with(init_symbol, "pion_eq_") ||
+        drv_starts_with(init_symbol, "pion_freeze_") ||
+        drv_starts_with(init_symbol, "pion_ops_") ||
+        drv_starts_with(init_symbol, "pion_vmap_") ||
+        drv_starts_with(init_symbol, "pion_str_") ||
+        drv_starts_with(init_symbol, "pion_icp_") ||
+        drv_starts_with(init_symbol, "__pion_")
+      if is_internal_pfx {
+        io_eprintln(
+          world,
+          "error: --init-symbol `" +
+          init_symbol +
+          "` uses a reserved compiler-internal prefix",
+        )
+        return 1
+      }
+      let is_rt_sym = init_symbol == "pion_alloc" ||
+        init_symbol == "pion_alloc_uninit" ||
+        init_symbol == "pion_enter_mt" ||
+        init_symbol == "pion_cur_tid" ||
+        init_symbol == "pion_debug_assert" ||
+        init_symbol == "pion_destroy_obj" ||
+        init_symbol == "pion_memmem" ||
+        init_symbol == "pion_panic" ||
+        init_symbol == "pion_panic_oob" ||
+        init_symbol == "pion_sleep_ms" ||
+        init_symbol == "pion_clock_monotonic_us" ||
+        init_symbol == "pion_int_to_str" ||
+        init_symbol == "pion_double_to_str" ||
+        init_symbol == "pion_cstr_to_str" ||
+        drv_starts_with(init_symbol, "pion_arr_") ||
+        drv_starts_with(init_symbol, "pion_atomic_") ||
+        drv_starts_with(init_symbol, "pion_bytes_") ||
+        drv_starts_with(init_symbol, "pion_chan_") ||
+        drv_starts_with(init_symbol, "pion_dot_") ||
+        drv_starts_with(init_symbol, "pion_fd_") ||
+        drv_starts_with(init_symbol, "pion_fs_") ||
+        drv_starts_with(init_symbol, "pion_ignore_sigpipe") ||
+        drv_starts_with(init_symbol, "pion_io_") ||
+        drv_starts_with(init_symbol, "pion_map_") ||
+        drv_starts_with(init_symbol, "pion_math_") ||
+        drv_starts_with(init_symbol, "pion_matvec_") ||
+        drv_starts_with(init_symbol, "pion_mutex_") ||
+        drv_starts_with(init_symbol, "pion_net_") ||
+        drv_starts_with(init_symbol, "pion_once_") ||
+        drv_starts_with(init_symbol, "pion_parse_") ||
+        drv_starts_with(init_symbol, "pion_poll_") ||
+        drv_starts_with(init_symbol, "pion_ptr_") ||
+        drv_starts_with(init_symbol, "pion_rc_") ||
+        drv_starts_with(init_symbol, "pion_rt_") ||
+        drv_starts_with(init_symbol, "pion_scope_") ||
+        drv_starts_with(init_symbol, "pion_sha256_") ||
+        drv_starts_with(init_symbol, "pion_simd_") ||
+        drv_starts_with(init_symbol, "pion_slab_") ||
+        drv_starts_with(init_symbol, "pion_spawn_") ||
+        drv_starts_with(init_symbol, "pion_strbuf_") ||
+        drv_starts_with(init_symbol, "pion_tcp_") ||
+        drv_starts_with(init_symbol, "pion_test_") ||
+        drv_starts_with(init_symbol, "pion_win_") ||
+        drv_starts_with(init_symbol, "pion_world_") ||
+        drv_starts_with(init_symbol, "pion_wsa_") ||
+        drv_starts_with(init_symbol, "pion_x86_") ||
+        drv_starts_with(init_symbol, "pion_arm64_")
+      if is_rt_sym {
+        io_eprintln(
+          world,
+          "error: --init-symbol `" +
+          init_symbol +
+          "` collides with a reserved Pion runtime symbol",
+        )
+        return 1
+      }
     }
     if init_symbol != "" && !effective_no_main {
       let eff_entry = if entry_symbol != "" { entry_symbol } else { "main" }
@@ -43713,12 +43823,12 @@ fn drv_main_dispatch(world : World) -> Int {
         return 1
       }
     }
-    if wasm_plugin && (init_symbol == "pion_plugin_alloc" || init_symbol == "pion_plugin_free") {
+    if init_symbol != "" && drv_target_is_wasm(build_resolve_target) && wasm_is_reserved_export_name(init_symbol, wasm_plugin) {
       io_eprintln(
         world,
         "error: --init-symbol `" +
         init_symbol +
-        "` collides with --wasm-plugin reserved export",
+        "` collides with a reserved Wasm32 export",
       )
       return 1
     }

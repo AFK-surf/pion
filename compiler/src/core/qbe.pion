@@ -55130,6 +55130,75 @@ fn qbe_emit_binary_chain(
 }
 
 ///|
+/// Checks whether a user-chosen `--init-symbol` collides with any `extern "C"`
+/// export or declaration (including `#wasm_import` and bodyless host callbacks)
+/// in `tc` or any transitively imported package.
+pub fn tc_check_init_symbol_conflict(tc : TypeChecker, init_symbol : String) -> Option[String] {
+  if init_symbol.length() == 0 {
+    return None
+  }
+  match tc.exported_c_syms.get(init_symbol) {
+    Some(def_pkg) =>
+      return Some(
+        "error: --init-symbol `" +
+        init_symbol +
+        "` collides with `extern \"C\"` export defined in package `" +
+        def_pkg +
+        "`",
+      )
+    None => ()
+  }
+  if tc.wasm_import_syms.contains(init_symbol) {
+    return Some(
+      "error: --init-symbol `" +
+      init_symbol +
+      "` collides with `#wasm_import` symbol `" +
+      init_symbol +
+      "`",
+    )
+  }
+  let tcs : Array[TypeChecker] = [tc]
+  let visited : Map[String, Bool] = Map([])
+  visited.set(tc.pkg_name, true)
+  let mut ti = 0
+  while ti < tcs.length() {
+    let cur = tcs[ti]
+    let pnames = cur.all_imported_pkgs.keys()
+    for pname in pnames {
+      if !visited.contains(pname) {
+        match cur.all_imported_pkgs.get(pname) {
+          Some(ip) => {
+            visited.set(pname, true)
+            tcs.push(ip.tc)
+          }
+          None => ()
+        }
+      }
+    }
+    ti = ti + 1
+  }
+  for cur_tc in tcs {
+    let names = cur_tc.extern_fns.keys()
+    for name in names {
+      match cur_tc.extern_fns.get(name) {
+        Some(ei) =>
+          if ei.decl.c_symbol == init_symbol {
+            return Some(
+              "error: --init-symbol `" +
+              init_symbol +
+              "` collides with `extern \"C\"` symbol declared in package `" +
+              cur_tc.pkg_name +
+              "`",
+            )
+          }
+        None => ()
+      }
+    }
+  }
+  None
+}
+
+///|
 /// Raw C symbols that user code links under (`extern "C"` declarations and
 /// exports of this package and of every imported package, and the
 /// `--entry-symbol` entry point). Generated private data must not take one of
@@ -79384,6 +79453,12 @@ pub fn cli_compile_qbe_entry_opts(
   )
   if checked.diagnostics.length() > 0 {
     return Err(check_result_to_json(checked.diagnostics))
+  }
+  if init_symbol.length() > 0 {
+    match tc_check_init_symbol_conflict(checked.tc, init_symbol) {
+      Some(msg) => return Err(msg)
+      None => ()
+    }
   }
   let sig_text = emit_pionsig(checked.pkg)
   match on_phase {
