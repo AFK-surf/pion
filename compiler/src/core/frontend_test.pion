@@ -19771,3 +19771,568 @@ test "p1_2: qualify_imported_ty, subst_ty, and subst_ty_mask_unbound CoW sharing
     "(Int, Bool, (<error>, String)) -> Result[Array[Bool], Option[V]]",
   )
 }
+
+///|
+test "unify_tparams_rigid_tparam_soundness" {
+  // 1. Concrete arg must NOT overwrite a rigid caller TParam binding (exact SIGSEGV repro).
+  let r_repro = check_source_files(
+    "unify_rigid_repro",
+    ["unify_rigid_repro.pion"],
+    [
+      "struct Pair { a : String, b : Int }\n" +
+      "fn callee_reg[U](x : U, y : U) -> U { x }\n" +
+      "fn caller[T](v : T) -> Unit {\n" +
+      "  let _ = callee_reg(v, Pair::{ a: \"str\", b: 7 })\n" +
+      "}\n" +
+      "pub fn main() -> Unit { caller(42) }\n",
+    ],
+  )
+  assert_true(
+    r_repro.diagnostics.length() == 1 && r_repro.diagnostics[0].code == "E_TYPE_MISMATCH",
+    "rigid T must not be overwritten by concrete Pair: " + check_result_to_json(r_repro.diagnostics),
+  )
+
+  // 2. Same tparam name T in caller and callee, plus reversed order (concrete first, rigid second).
+  let r_same_name = check_source_files(
+    "unify_rigid_same_name",
+    ["unify_rigid_same_name.pion"],
+    [
+      "struct Pair { a : String, b : Int }\n" +
+      "fn callee_same[T](x : T, y : T) -> T { x }\n" +
+      "fn caller1[T](v : T) -> Unit { let _ = callee_same(v, Pair::{ a: \"s\", b: 1 }) }\n" +
+      "fn caller2[T](v : T) -> Unit { let _ = callee_same(Pair::{ a: \"s\", b: 1 }, v) }\n" +
+      "pub fn main() -> Unit { caller1(1); caller2(2) }\n",
+    ],
+  )
+  assert_true(
+    r_same_name.diagnostics.length() == 2 &&
+    r_same_name.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_same_name.diagnostics[1].code == "E_TYPE_MISMATCH",
+    "both (v, Pair) and (Pair, v) must fail E_TYPE_MISMATCH: " +
+    check_result_to_json(r_same_name.diagnostics),
+  )
+
+  // 3. Two distinct rigid caller type params [A, B], plus nested Option[T] vs Option[Int].
+  let r_distinct = check_source_files(
+    "unify_rigid_distinct",
+    ["unify_rigid_distinct.pion"],
+    [
+      "fn same2[U](x : U, y : U) -> U { x }\n" +
+      "fn bad_ab[A, B](a : A, b : B) -> Unit { let _ = same2(a, b) }\n" +
+      "fn bad_opt[T](v : T) -> Unit { let _ = same2(Some(v), Some(99)) }\n" +
+      "pub fn main() -> Unit { bad_ab(1, \"x\"); bad_opt(\"y\") }\n",
+    ],
+  )
+  assert_true(
+    r_distinct.diagnostics.length() == 2 &&
+    r_distinct.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_distinct.diagnostics[1].code == "E_TYPE_MISMATCH",
+    "distinct rigid params and Option[T] vs Option[Int] must fail: " +
+    check_result_to_json(r_distinct.diagnostics),
+  )
+
+  // 4. Generic method, generic struct literal, and generic enum constructor (explicit + leading-dot).
+  let r_ctors = check_source_files(
+    "unify_rigid_ctors",
+    ["unify_rigid_ctors.pion"],
+    [
+      "struct Box2[U] { a : U, b : U }\n" +
+      "enum Two[U] { Mk(U, U) }\n" +
+      "fn Box2::mix[U](self : Box2[U], other : U) -> U { other }\n" +
+      "fn bad_method[T](b : Box2[T]) -> Unit { let _ = b.mix(42) }\n" +
+      "fn bad_struct[T](v : T) -> Unit { let _ = Box2::{ a: v, b: 42 } }\n" +
+      "fn bad_enum[T](v : T) -> Unit { let _ = Two::Mk(v, 42) }\n" +
+      "fn bad_dot[T](v : T) -> Two[T] { .Mk(v, 42) }\n" +
+      "pub fn main() -> Unit { let _ = (bad_method, bad_struct, bad_enum, bad_dot) }\n",
+    ],
+  )
+  assert_true(
+    r_ctors.diagnostics.length() == 4 &&
+    r_ctors.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_ctors.diagnostics[1].code == "E_TYPE_MISMATCH" &&
+    r_ctors.diagnostics[2].code == "E_TYPE_MISMATCH" &&
+    r_ctors.diagnostics[3].code == "E_TYPE_MISMATCH",
+    "all 4 rigid-vs-concrete mismatches must be rejected: " +
+    check_result_to_json(r_ctors.diagnostics),
+  )
+
+  // 5. Incompatible refinement of unresolved container must NOT overwrite subst (e.g. [] vs Int, None vs String).
+  let r_unres_bad = check_source_files(
+    "unify_unres_incompat",
+    ["unify_unres_incompat.pion"],
+    [
+      "fn same2[U](x : U, y : U) -> U { y }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let _ = same2([], 42)\n" +
+      "  let _ = same2(None, \"boom\")\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_unres_bad.diagnostics.length() == 2 &&
+    r_unres_bad.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_unres_bad.diagnostics[1].code == "E_TYPE_MISMATCH",
+    "incompatible concrete type must not overwrite unresolved container binding: " +
+    check_result_to_json(r_unres_bad.diagnostics),
+  )
+
+  // 6. Positive preservation: Bug #7b None-first struct/enum/default-arg inference, compatible refinement, and matching rigid T.
+  let r_ok = check_source_files(
+    "unify_rigid_ok",
+    ["unify_rigid_ok.pion"],
+    [
+      "struct Boxed[T] { val_opt : Option[T], getter : () -> T }\n" +
+      "enum OptPair[T] { Mk(Option[T], T) }\n" +
+      "fn same2[U](x : U, y : U) -> U { x }\n" +
+      "fn with_def[T](x~ : Option[T] = None, y : T) -> T { y }\n" +
+      "fn ok_rigid[T](a : T, b : T) -> T {\n" +
+      "  let c = same2(a, b)\n" +
+      "  let _ = OptPair::Mk(None, c)\n" +
+      "  let _ : OptPair[T] = .Mk(None, c)\n" +
+      "  with_def(c)\n" +
+      "}\n" +
+      "pub fn main() -> Int {\n" +
+      "  let b = Boxed::{ val_opt: None, getter: fn() { 7 } }\n" +
+      "  let _ = OptPair::Mk(None, 42)\n" +
+      "  let _ : OptPair[Int] = .Mk(None, 42)\n" +
+      "  let _ = same2([], [1, 2])\n" +
+      "  let _ = same2(None, Some(\"ok\"))\n" +
+      "  let _ = with_def(9)\n" +
+      "  ok_rigid((b.getter)(), 8)\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_ok.diagnostics.length() == 0,
+    "valid inference cases must remain accepted: " + check_result_to_json(r_ok.diagnostics),
+  )
+
+  // 7. Contravariant fn-type refinement (Astra R1 P1 #1):
+  //    (a) Valid: (Int) -> Option[_] refines to (Never) -> Option[Int] in BOTH argument orders.
+  let r_var_ok = check_source_files_full(
+    "unify_fn_variance_ok",
+    ["unify_fn_variance_ok.pion"],
+    [
+      "fn consume[U](a : U, b : U) -> Unit { () }\n" +
+      "fn narrow(x : Never) -> Option[Int] { Some(5) }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  consume(fn(x : Int) { None }, narrow)\n" +
+      "  consume(narrow, fn(x : Int) { None })\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_var_ok.diagnostics.length() == 0,
+    "contravariant fn refinement must pass in both orders: " +
+    check_result_to_json(r_var_ok.diagnostics),
+  )
+  // Verify both calls instantiate U = (Never) -> Option[Int].
+  let mut var_inst_count = 0
+  let vks = r_var_ok.tc.let_infer.keys()
+  let mut vi = 0
+  while vi < vks.length() {
+    match r_var_ok.tc.let_infer.get(vks[vi]) {
+      Some(TTuple(ts)) =>
+        if ts.length() == 1 && ty_to_string(ts[0]) == "(Never) -> Option[Int]" {
+          var_inst_count = var_inst_count + 1
+        }
+      _ => ()
+    }
+    vi = vi + 1
+  }
+  assert_true(
+    var_inst_count >= 2,
+    "expected both consume calls to infer U = (Never) -> Option[Int], got " +
+    var_inst_count.to_string(),
+  )
+
+  //    (b) (Never) -> Option[_] + (Int) -> Option[Int] has unique sound supertype
+  //        (Never) -> Option[Int]; reversed order fixes U = (Int) -> Option[Int] and rejects.
+  let r_var_narrow = check_source_files_full(
+    "unify_fn_variance_narrow",
+    ["unify_fn_variance_narrow.pion"],
+    [
+      "fn consume[U](a : U, b : U) -> Unit { () }\n" +
+      "fn wide(x : Int) -> Option[Int] { Some(5) }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  consume(fn(x : Never) { None }, wide)\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_var_narrow.diagnostics.length() == 0,
+    "contravariant meet (Never)->Option[_] + (Int)->Option[Int] must infer (Never)->Option[Int]: " +
+    check_result_to_json(r_var_narrow.diagnostics),
+  )
+  let mut var_narrow_inst = 0
+  let vnks = r_var_narrow.tc.let_infer.keys()
+  let mut vni = 0
+  while vni < vnks.length() {
+    match r_var_narrow.tc.let_infer.get(vnks[vni]) {
+      Some(TTuple(ts)) =>
+        if ts.length() == 1 && ty_to_string(ts[0]) == "(Never) -> Option[Int]" {
+          var_narrow_inst = var_narrow_inst + 1
+        }
+      _ => ()
+    }
+    vni = vni + 1
+  }
+  assert_true(
+    var_narrow_inst >= 1,
+    "expected consume(fn(x : Never) { None }, wide) to infer U = (Never) -> Option[Int], got " +
+    var_narrow_inst.to_string(),
+  )
+  let r_var_bad2 = check_source_files(
+    "unify_fn_variance_bad2",
+    ["unify_fn_variance_bad2.pion"],
+    [
+      "fn consume[U](a : U, b : U) -> Unit { () }\n" +
+      "fn wide(x : Int) -> Option[Int] { Some(5) }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  consume(wide, fn(x : Never) { None })\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_var_bad2.diagnostics.length() >= 1 &&
+    r_var_bad2.diagnostics[0].code == "E_TYPE_MISMATCH",
+    "reversed contravariant mismatch must fail E_TYPE_MISMATCH: " +
+    check_result_to_json(r_var_bad2.diagnostics),
+  )
+
+  // 8. Dot-method receiver check matches qualified call (Astra R1 P1 #2).
+  let r_recv = check_source_files(
+    "unify_dot_receiver",
+    ["unify_dot_receiver.pion"],
+    [
+      "struct Badge[A, B] { id : Int }\n" +
+      "fn Badge::same[T](self : Badge[T, T]) -> Unit { () }\n" +
+      "fn check(b : Badge[Int, Bool]) -> Unit {\n" +
+      "  b.same()\n" +
+      "  Badge::same(b)\n" +
+      "}\n" +
+      "pub fn main() -> Unit { check(Badge::{ id: 1 }) }\n",
+    ],
+  )
+  assert_true(
+    r_recv.diagnostics.length() == 2 &&
+    r_recv.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_recv.diagnostics[1].code == "E_TYPE_MISMATCH",
+    "both b.same() and Badge::same(b) must fail E_TYPE_MISMATCH: " +
+    check_result_to_json(r_recv.diagnostics),
+  )
+
+  // 9. Compound unresolved default arg must report E_MISSING_TYPE on both fn and method (Astra R1 P2).
+  let r_def_nest = check_source_files(
+    "unify_default_nested",
+    ["unify_default_nested.pion"],
+    [
+      "struct Holder { x : Int }\n" +
+      "fn take[T](x~ : (Int, Option[T]) = (1, None)) -> Unit { () }\n" +
+      "fn Holder::take_m[T](self : Holder, x~ : (Int, Option[T]) = (1, None)) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let h = Holder::{ x: 0 }\n" +
+      "  take()\n" +
+      "  h.take_m()\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_def_nest.diagnostics.length() == 2 &&
+    r_def_nest.diagnostics[0].code == "E_MISSING_TYPE" &&
+    r_def_nest.diagnostics[1].code == "E_MISSING_TYPE",
+    "compound unresolved default must emit E_MISSING_TYPE for both fn and method: " +
+    check_result_to_json(r_def_nest.diagnostics),
+  )
+
+  // 10. Multi-arg partial-constraint merge (Astra R2 P1):
+  //     (a) 3 complementary partial tuples merge to (Option[Bool], Option[String], Option[Int]).
+  let r_partial_ok = check_source_files_full(
+    "unify_partial_ok",
+    ["unify_partial_ok.pion"],
+    [
+      "fn consume[U](a : U, b : U, c : U) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  consume((Some(true), None, None), (None, Some(\"ok\"), None), (None, None, Some(3)))\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_partial_ok.diagnostics.length() == 0,
+    "complementary partial tuples must merge cleanly: " +
+    check_result_to_json(r_partial_ok.diagnostics),
+  )
+  let mut partial_inst = 0
+  let pks = r_partial_ok.tc.let_infer.keys()
+  let mut pki = 0
+  while pki < pks.length() {
+    match r_partial_ok.tc.let_infer.get(pks[pki]) {
+      Some(TTuple(ts)) =>
+        if ts.length() == 1 &&
+          ty_to_string(ts[0]) == "(Option[Bool], Option[String], Option[Int])" {
+          partial_inst = partial_inst + 1
+        }
+      _ => ()
+    }
+    pki = pki + 1
+  }
+  assert_true(
+    partial_inst >= 1,
+    "expected U = (Option[Bool], Option[String], Option[Int]), got " +
+    partial_inst.to_string(),
+  )
+
+  //     (b) Conflicting partial tuples must fail E_TYPE_MISMATCH without overwriting earlier slots.
+  let r_partial_bad = check_source_files(
+    "unify_partial_bad",
+    ["unify_partial_bad.pion"],
+    [
+      "fn consume[U](a : U, b : U) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  consume((Some(true), None), (Some(1), Some(\"ok\")))\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_partial_bad.diagnostics.length() >= 1 &&
+    r_partial_bad.diagnostics[0].code == "E_TYPE_MISMATCH",
+    "conflicting partial tuples must fail E_TYPE_MISMATCH: " +
+    check_result_to_json(r_partial_bad.diagnostics),
+  )
+
+  // 11. Outer contravariant callback parameter polarity propagation (Astra R3 P1):
+  //     three[U]((U)->Unit, (U)->Unit, (U)->Unit) flips polarity on U so inner fn-param
+  //     merges covariantly: Int ⊔ Never = Int, yielding U = (Int) -> Option[Int].
+  let r_outer_contra = check_source_files_full(
+    "unify_outer_contra_three",
+    ["unify_outer_contra_three.pion"],
+    [
+      "fn three[U](a : (U) -> Unit, b : (U) -> Unit, c : (U) -> Unit) -> Unit { () }\n" +
+      "fn int_first[T](k : (Int) -> Option[T]) -> Unit { () }\n" +
+      "fn never_second[T](k : (Never) -> Option[T]) -> Unit { () }\n" +
+      "fn int_last(k : (Int) -> Option[Int]) -> Unit { () }\n" +
+      "pub fn main() -> Unit { three(int_first, never_second, int_last) }\n",
+    ],
+  )
+  assert_true(
+    r_outer_contra.diagnostics.length() == 0,
+    "outer contravariant callback polarity must infer (Int) -> Option[Int]: " +
+    check_result_to_json(r_outer_contra.diagnostics),
+  )
+  let mut outer_contra_inst = 0
+  let ocks = r_outer_contra.tc.let_infer.keys()
+  let mut ocki = 0
+  while ocki < ocks.length() {
+    match r_outer_contra.tc.let_infer.get(ocks[ocki]) {
+      Some(TTuple(ts)) =>
+        if ts.length() == 1 && ty_to_string(ts[0]) == "(Int) -> Option[Int]" {
+          outer_contra_inst = outer_contra_inst + 1
+        }
+      _ => ()
+    }
+    ocki = ocki + 1
+  }
+  assert_true(
+    outer_contra_inst >= 1,
+    "expected three(...) to infer U = (Int) -> Option[Int], got " +
+    outer_contra_inst.to_string(),
+  )
+
+  // 12. Mixed lower/upper + exact invariant witness (Astra R4 P1 + 3-arg soundness):
+  //     (a) lower-Int then exact-Never (`keep(fn(x : Int) { None }, Holder[(Never)->Option[Int]])`)
+  //     (b) upper-Never then exact-Int (`keep_u(never_cb, Holder[(Int)->Option[Int]])`)
+  //     (c) concrete lower-Int then exact-Never (`keep(wide, Holder[(Never)->Option[Int]])`)
+  let r_mixed_ok = check_source_files_full(
+    "unify_mixed_exact_ok",
+    ["unify_mixed_exact_ok.pion"],
+    [
+      "struct Holder[F] { item : F }\n" +
+      "fn keep[U](value : U, witness : Holder[U]) -> Unit { () }\n" +
+      "fn keep_u[U](cb : (U) -> Unit, witness : Holder[U]) -> Unit { () }\n" +
+      "fn never_cb[T](k : (Never) -> Option[T]) -> Unit { () }\n" +
+      "fn narrow(x : Never) -> Option[Int] { Some(5) }\n" +
+      "fn wide(x : Int) -> Option[Int] { Some(5) }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let w_never : Holder[(Never) -> Option[Int]] = Holder::{ item: narrow }\n" +
+      "  let w_int : Holder[(Int) -> Option[Int]] = Holder::{ item: wide }\n" +
+      "  keep(fn(x : Int) { None }, w_never)\n" +
+      "  keep(wide, w_never)\n" +
+      "  keep_u(never_cb, w_int)\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_mixed_ok.diagnostics.length() == 0,
+    "lower/upper followed by exact invariant witness must pass: " +
+    check_result_to_json(r_mixed_ok.diagnostics),
+  )
+
+  //     (d) Unsolvable 3-arg mixed (lower-Int + upper-Int + exact-Never) must be rejected!
+  let r_mixed_bad = check_source_files(
+    "unify_mixed_exact_bad",
+    ["unify_mixed_exact_bad.pion"],
+    [
+      "struct Holder[F] { item : F }\n" +
+      "fn keep3[U](a : U, b : (U) -> Unit, c : Holder[U]) -> Unit { () }\n" +
+      "fn int_cb[T](k : (Int) -> Option[T]) -> Unit { () }\n" +
+      "fn narrow(x : Never) -> Option[Int] { Some(5) }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let w_never : Holder[(Never) -> Option[Int]] = Holder::{ item: narrow }\n" +
+      "  keep3(fn(x : Int) { None }, int_cb, w_never)\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_mixed_bad.diagnostics.length() >= 1 &&
+    r_mixed_bad.diagnostics[0].code == "E_TYPE_MISMATCH",
+    "unsolvable 3-arg lower-Int + upper-Int + exact-Never must fail E_TYPE_MISMATCH: " +
+    check_result_to_json(r_mixed_bad.diagnostics),
+  )
+
+  // 13. Struct literal, explicit enum, and leading-dot enum constructors preserve
+  //     subst_modes across fields and re-verify final bindings (Astra R5 P1).
+  let r_ctor_ok = check_source_files_full(
+    "unify_ctor_polarity_ok",
+    ["unify_ctor_polarity_ok.pion"],
+    [
+      "struct Holder[F] { item : F }\n" +
+      "struct S[U] { first : (U) -> Unit, second : (U) -> Unit }\n" +
+      "struct SMix[U] { cb : (U) -> Unit, w : Holder[U] }\n" +
+      "enum E[U] { Mk((U) -> Unit, (U) -> Unit), Mix((U) -> Unit, Holder[U]) }\n" +
+      "fn as_args[U](first : (U) -> Unit, second : (U) -> Unit) -> Unit { () }\n" +
+      "fn inspect[U](x : E[U]) -> Unit { () }\n" +
+      "fn first[T](k : (Never) -> Option[T]) -> Unit { () }\n" +
+      "fn second(k : (Int) -> Option[Int]) -> Unit { () }\n" +
+      "fn wide(x : Int) -> Option[Int] { Some(5) }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let w_int : Holder[(Int) -> Option[Int]] = Holder::{ item: wide }\n" +
+      "  as_args(first, second)\n" +
+      "  let _s : S[(Int) -> Option[Int]] = S::{ first: first, second: second }\n" +
+      "  let _s2 = S::{ first: first, second: second }\n" +
+      "  let _e = E::Mk(first, second)\n" +
+      "  inspect(.Mk(first, second))\n" +
+      "  let _sm = SMix::{ cb: first, w: w_int }\n" +
+      "  let _em = E::Mix(first, w_int)\n" +
+      "  inspect(.Mix(first, w_int))\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_ctor_ok.diagnostics.length() == 0,
+    "constructors must preserve subst_modes across fields: " +
+    check_result_to_json(r_ctor_ok.diagnostics),
+  )
+
+  let r_ctor_bad = check_source_files(
+    "unify_ctor_polarity_bad",
+    ["unify_ctor_polarity_bad.pion"],
+    [
+      "struct Holder[F] { item : F }\n" +
+      "struct S3[U] { a : U, b : (U) -> Unit, c : Holder[U] }\n" +
+      "enum E3[U] { Mk(U, (U) -> Unit, Holder[U]) }\n" +
+      "fn inspect3[U](x : E3[U]) -> Unit { () }\n" +
+      "fn int_cb[T](k : (Int) -> Option[T]) -> Unit { () }\n" +
+      "fn narrow(x : Never) -> Option[Int] { Some(5) }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let w_never : Holder[(Never) -> Option[Int]] = Holder::{ item: narrow }\n" +
+      "  let _s = S3::{ a: fn(x : Int) { None }, b: int_cb, c: w_never }\n" +
+      "  let _e = E3::Mk(fn(x : Int) { None }, int_cb, w_never)\n" +
+      "  inspect3(.Mk(fn(x : Int) { None }, int_cb, w_never))\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_ctor_bad.diagnostics.length() >= 3 &&
+    r_ctor_bad.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_ctor_bad.diagnostics[1].code == "E_TYPE_MISMATCH" &&
+    r_ctor_bad.diagnostics[2].code == "E_TYPE_MISMATCH",
+    "unsolvable 3-field constructors must fail E_TYPE_MISMATCH for struct, enum, and dot: " +
+    check_result_to_json(r_ctor_bad.diagnostics),
+  )
+
+  // 14. Single concrete diagnostic per failing generic-fn-value constructor field (Astra R6 P2):
+  let r_ctor_diag = check_source_files(
+    "unify_ctor_diag_single",
+    ["unify_ctor_diag_single.pion"],
+    [
+      "struct Record[U] { f : (U) -> Bool, x : U }\n" +
+      "enum Choice[U] { Mk((U) -> Bool, U) }\n" +
+      "fn wrap[T](value : T) -> Array[T] { [value] }\n" +
+      "fn take_choice[U](c : Choice[U]) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let _ = Record::{ f: wrap, x: 1 }\n" +
+      "  let _ = Choice::Mk(wrap, 1)\n" +
+      "  take_choice(.Mk(wrap, 1))\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_ctor_diag.diagnostics.length() == 3 &&
+    r_ctor_diag.diagnostics[0].code == "E_TYPE_MISMATCH" &&
+    r_ctor_diag.diagnostics[0].expected == "(Int) -> Bool" &&
+    r_ctor_diag.diagnostics[0].found == "(Int) -> Array[Int]" &&
+    r_ctor_diag.diagnostics[1].code == "E_TYPE_MISMATCH" &&
+    r_ctor_diag.diagnostics[1].expected == "(Int) -> Bool" &&
+    r_ctor_diag.diagnostics[1].found == "(Int) -> Array[Int]" &&
+    r_ctor_diag.diagnostics[2].code == "E_TYPE_MISMATCH" &&
+    r_ctor_diag.diagnostics[2].expected == "(Int) -> Bool" &&
+    r_ctor_diag.diagnostics[2].found == "(Int) -> Array[Int]",
+    "expected exactly 1 concrete E_TYPE_MISMATCH per failing constructor field, got: " +
+    check_result_to_json(r_ctor_diag.diagnostics),
+  )
+
+  // 15. Nested tuple generic-fn-value diagnostics (Astra R7 P2):
+  //     (a) `(wrap, 0)` reports exactly 1 concrete diagnostic each for struct, enum, dot, fn;
+  //     (b) `(wrap, "wrong")` reports BOTH leaf errors (`wrap` + `"wrong"`), never swallowing siblings.
+  let r_nested_one = check_source_files(
+    "unify_ctor_nested_one",
+    ["unify_ctor_nested_one.pion"],
+    [
+      "struct Record[U] { pair : ((U) -> Bool, Int), x : U }\n" +
+      "enum Choice[U] { Mk(((U) -> Bool, Int), U) }\n" +
+      "fn wrap[T](value : T) -> Array[T] { [value] }\n" +
+      "fn take_choice[U](choice : Choice[U]) -> Unit { () }\n" +
+      "fn take_pair[U](pair : ((U) -> Bool, Int), x : U) -> Unit { () }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let _ = Record::{ pair: (wrap, 0), x: 1 }\n" +
+      "  let _ = Choice::Mk((wrap, 0), 1)\n" +
+      "  take_choice(.Mk((wrap, 0), 1))\n" +
+      "  take_pair((wrap, 0), 1)\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_nested_one.diagnostics.length() == 4 &&
+    r_nested_one.diagnostics[0].expected == "(Int) -> Bool" &&
+    r_nested_one.diagnostics[0].found == "(Int) -> Array[Int]" &&
+    r_nested_one.diagnostics[1].expected == "(Int) -> Bool" &&
+    r_nested_one.diagnostics[1].found == "(Int) -> Array[Int]" &&
+    r_nested_one.diagnostics[2].expected == "(Int) -> Bool" &&
+    r_nested_one.diagnostics[2].found == "(Int) -> Array[Int]" &&
+    r_nested_one.diagnostics[3].expected == "(Int) -> Bool" &&
+    r_nested_one.diagnostics[3].found == "(Int) -> Array[Int]",
+    "expected exactly 1 concrete leaf diagnostic for each (wrap, 0), got: " +
+    check_result_to_json(r_nested_one.diagnostics),
+  )
+
+  let r_nested_two = check_source_files(
+    "unify_ctor_nested_two",
+    ["unify_ctor_nested_two.pion"],
+    [
+      "struct Both[U] { pair : ((U) -> Bool, Int), x : U }\n" +
+      "fn wrap[T](value : T) -> Array[T] { [value] }\n" +
+      "pub fn main() -> Unit {\n" +
+      "  let _ = Both::{ pair: (wrap, \"wrong\"), x: 1 }\n" +
+      "}\n",
+    ],
+  )
+  assert_true(
+    r_nested_two.diagnostics.length() == 2 &&
+    r_nested_two.diagnostics[0].expected == "(Int) -> Bool" &&
+    r_nested_two.diagnostics[0].found == "(Int) -> Array[Int]" &&
+    r_nested_two.diagnostics[1].expected == "Int" &&
+    r_nested_two.diagnostics[1].found == "String",
+    "expected exactly 2 leaf diagnostics (wrap + wrong) for (wrap, \"wrong\"), got: " +
+    check_result_to_json(r_nested_two.diagnostics),
+  )
+}
