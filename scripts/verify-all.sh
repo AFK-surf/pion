@@ -558,6 +558,8 @@ sh "$ROOT_DIR/tests/e2e/p142_link_content_cutoff/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC2"
 # P35-A: second-class `mut` parameters, `mut self`, `#verify` rules and runtime checks (native + ASan/LSan + Wasm32, cross-package `[verify]`).
 sh "$ROOT_DIR/tests/e2e/p35a_verify_mut/run_e2e.sh" "$PIONC2"
+# Package-level `[no_io]` / `[render_thread] enabled = true` zero-`World` gate (check/fmt/lint/test/run).
+sh "$ROOT_DIR/tests/e2e/pkg_no_io/run_e2e.sh" "$PIONC2"
 # P68-B: QBE load.c/fold.c CAddr cross-type cast regression (enum String vs Double dead branch + direct cast).
 sh "$ROOT_DIR/tests/e2e/p68b_qbe_caddr_cast/run_e2e.sh" "$PIONC2"
 # P78: arm64_apple far (>32 KB) 64-bit spill slot store must not truncate via `fmov s31, w17`.

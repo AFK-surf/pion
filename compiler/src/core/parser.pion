@@ -4138,6 +4138,8 @@ pub struct DeclAttrs {
   verify_opaque : Bool
   /// File-level inner attribute `#![verify]`.
   file_verify : Bool
+  /// File-level inner attribute `#![no_io]` / `#![render_thread]`.
+  file_no_io : Bool
   has_wasm_import : Bool
   wasm_import_mod : String
   wasm_import_name : String
@@ -4152,6 +4154,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut verify = false
   let mut verify_opaque = false
   let mut file_verify = false
+  let mut file_no_io = false
   let mut has_wasm_import = false
   let mut wasm_import_mod = ""
   let mut wasm_import_name = ""
@@ -4337,7 +4340,11 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             }
           }
         } else if attr_name == "no_io" || attr_name == "render_thread" {
-          no_io = true
+          if is_inner {
+            file_no_io = true
+          } else {
+            no_io = true
+          }
         } else if attr_name == "into" {
           into_attr = true
         } else if attr_name == "verify" {
@@ -4391,6 +4398,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     verify: verify,
     verify_opaque: verify_opaque,
     file_verify: file_verify,
+    file_no_io: file_no_io,
     has_wasm_import: has_wasm_import,
     wasm_import_mod: wasm_import_mod,
     wasm_import_name: wasm_import_name,
@@ -4424,12 +4432,35 @@ fn p_apply_file_verify(decls : Array[Decl]) -> Unit {
 }
 
 ///|
+/// `#![no_io]` / `#![render_thread]` (the lowering of `[no_io] enabled = true`):
+/// every top-level `fn`, method and `impl` method of the file is `#no_io`, so the
+/// zero-`World` rules (`E_NO_IO_VIOLATION`) also cover their nested closures.
+fn p_apply_file_no_io(decls : Array[Decl]) -> Unit {
+  let mut i = 0
+  while i < decls.length() {
+    match decls[i] {
+      DFn(fd) => fd.no_io = true
+      DImpl(id) => {
+        let mut j = 0
+        while j < id.methods.length() {
+          id.methods[j].no_io = true
+          j = j + 1
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
 pub fn parse_source(path : String, source : String) -> ParseResult {
   let lex_res = lex_raw(path, source)
   let p = parser_new(path, source, lex_res.tokens, lex_res.diagnostics)
   let imports : Array[ImportDecl] = []
   let decls : Array[Decl] = []
   let mut file_verify = false
+  let mut file_no_io = false
 
   while !p_is_eof(p) {
     p_skip_semis(p)
@@ -4440,6 +4471,9 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     let derive_eq = attrs.derive_eq
     if attrs.file_verify {
       file_verify = true
+    }
+    if attrs.file_no_io {
+      file_no_io = true
     }
     if p_is_eof(p) {
       if attrs.has_wasm_import {
@@ -4625,6 +4659,9 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
 
   if file_verify {
     p_apply_file_verify(decls)
+  }
+  if file_no_io {
+    p_apply_file_no_io(decls)
   }
   ParseResult::{
     file: SourceFile::{

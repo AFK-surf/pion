@@ -4125,6 +4125,231 @@ test "p35a: [verify] enabled = true and #![verify]" {
 }
 
 ///|
+fn pnio_all_no_io(diags : Array[Diagnostic], json : String) -> Unit {
+  let mut i = 0
+  while i < diags.length() {
+    assert_true(diags[i].code == "E_NO_IO_VIOLATION", json)
+    assert_true(diags[i].edits.length() == 0, "E_NO_IO_VIOLATION never emits edits: " + json)
+    i = i + 1
+  }
+}
+
+///|
+test "pnio_a: [no_io] / [render_thread] enabled = true manifest switch" {
+  match parse_pion_toml("[package]\nname = \"ui\"\n\n[no_io]\nenabled = true\n") {
+    Ok(m) => debug_assert(m.no_io_enabled && !m.verify_enabled, "[no_io] enabled = true")
+    Err(e) => abort("manifest: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n[render_thread]\nenabled = true\n") {
+    Ok(m) => debug_assert(m.no_io_enabled, "[render_thread] is an exact alias")
+    Err(e) => abort("manifest: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n[no_io]\nenabled = false\n") {
+    Ok(m) => debug_assert(!m.no_io_enabled, "explicit false")
+    Err(e) => abort("manifest: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n") {
+    Ok(m) => debug_assert(!m.no_io_enabled, "default off")
+    Err(e) => abort("manifest: " + e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n[no_io]\nstrict = true\n") {
+    Ok(_) => abort("unknown [no_io] key must fail")
+    Err(e) => debug_assert(str_contains(e, "line 4") && str_contains(e, "unknown key `strict` in [no_io]"), e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n\n[render_thread]\nenable = true\n") {
+    Ok(_) => abort("unknown [render_thread] key must fail")
+    Err(e) => debug_assert(str_contains(e, "line 5") && str_contains(e, "unknown key `enable` in [render_thread]"), e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n[no_io]\nenabled = \"yes\"\n") {
+    Ok(_) => abort("non-bool [no_io] value must fail")
+    Err(e) => debug_assert(str_contains(e, "line 4") && str_contains(e, "`enabled` in [no_io] must be `true` or `false`"), e)
+  }
+  match parse_pion_toml("[package]\nname = \"ui\"\n[verify]\nenabled = true\n[no_io]\nenabled = true\n") {
+    Ok(m) => debug_assert(m.no_io_enabled && m.verify_enabled, "both switches")
+    Err(e) => abort("manifest: " + e)
+  }
+  debug_assert(manifest_apply_no_io(["x"], false)[0] == "x", "disabled: sources unchanged")
+  let applied = manifest_apply_no_io(["a", "b"], true)
+  debug_assert(applied.length() == 2 && applied[0] == "a\n#![no_io]\n" && applied[1] == "b\n#![no_io]\n", "suffix")
+  // Zero line / column shift: the same violation reports the same position with
+  // the package switch as with a hand-written `#no_io`.
+  let body = "pub fn draw(w : Int) -> Int {\n  io_println(\"x\")\n  w\n}\n"
+  let (ok1, json1, d1) = check_one(manifest_apply_no_io([body], true)[0])
+  let (_, json0, d0) = check_one("#no_io\n" + body)
+  assert_true(!ok1 && d1.length() == 1 && d1[0].code == "E_NO_IO_VIOLATION", json1)
+  assert_true(d1[0].line == 2 && d1[0].line + 1 == d0[0].line && d1[0].col == d0[0].col, json1 + " vs " + json0)
+  // Off: the same body passes the no-IO rule (only the missing capability).
+  let (_, json_off, _) = check_one(manifest_apply_no_io([body], false)[0])
+  debug_assert(p35_count(json_off, "E_NO_IO_VIOLATION") == 0, json_off)
+  // Stacked after `#![verify]` (the driver's order): both apply.
+  let both = manifest_apply_no_io(manifest_apply_verify(["fn f(x : Int) -> Int {\n  x + 1\n}\n"], true), true)[0]
+  debug_assert(both == "fn f(x : Int) -> Int {\n  x + 1\n}\n\n#![verify]\n\n#![no_io]\n", both)
+  let pr = parse_source("ui.pion", both)
+  debug_assert(pr.diagnostics.length() == 0, "#![verify] + #![no_io] parse")
+  match pr.file.decls[0] {
+    DFn(fd) => debug_assert(fd.is_verify && fd.no_io, "both file-level marks applied")
+    _ => abort("decl 0")
+  }
+}
+
+///|
+test "pnio_b: #![no_io] / #![render_thread] guard every fn, method and closure" {
+  // Parser lowering: every top-level fn, inherent method and impl method.
+  let marks_src =
+  #|#![render_thread]
+  #|struct P {
+  #|  v : Int
+  #|}
+  #|trait T {
+  #|  get(self : Self) -> Int
+  #|}
+  #|fn top() -> Int {
+  #|  1
+  #|}
+  #|fn P::inh(self : P) -> Int {
+  #|  self.v
+  #|}
+  #|impl T for P {
+  #|  fn get(self : P) -> Int {
+  #|    self.v
+  #|  }
+  #|}
+  let pr = parse_source("m.pion", marks_src)
+  debug_assert(pr.diagnostics.length() == 0, "#![render_thread] parses")
+  let mut fns = 0
+  let mut k = 0
+  while k < pr.file.decls.length() {
+    match pr.file.decls[k] {
+      DFn(fd) => {
+        debug_assert(fd.no_io, "fn " + fd.name + " is #no_io")
+        fns = fns + 1
+      }
+      DImpl(id) => {
+        let mut j = 0
+        while j < id.methods.length() {
+          debug_assert(id.methods[j].no_io, "impl method is #no_io")
+          fns = fns + 1
+          j = j + 1
+        }
+      }
+      _ => ()
+    }
+    k = k + 1
+  }
+  debug_assert(fns == 3, "3 functions marked")
+  // An inner attribute is file-level: it no longer only marks the next decl.
+  let pr2 = parse_source("m2.pion", "fn a() -> Int {\n  1\n}\n#![no_io]\nfn b() -> Int {\n  2\n}\n")
+  match pr2.file.decls[0] {
+    DFn(fd) => debug_assert(fd.no_io, "#![no_io] covers decls before it too")
+    _ => abort("decl 0")
+  }
+
+  // Violations: World parameter, World binding, io_println, fs_read, scope, in
+  // a top-level fn, an inherent method, an impl method and nested closures.
+  let bad_src =
+  #|struct V {
+  #|  n : Int
+  #|}
+  #|trait Draw {
+  #|  draw(self : Self) -> Int
+  #|}
+  #|pub fn bad_param(world : World) -> Unit {
+  #|  let _ = world
+  #|}
+  #|pub fn bad_calls() -> Unit {
+  #|  io_println("hi")
+  #|  let _ = fs_read("a.txt")
+  #|}
+  #|fn V::bad_inherent(self : V) -> Unit {
+  #|  io_println("inh")
+  #|}
+  #|impl Draw for V {
+  #|  fn draw(self : V) -> Int {
+  #|    let cb : () -> Unit = fn() -> Unit {
+  #|      let _ = fs_read("b.txt")
+  #|    }
+  #|    cb()
+  #|    self.n
+  #|  }
+  #|}
+  #|pub fn bad_scope(x : Int) -> Unit {
+  #|  scope(x, fn(s : Scope) -> Unit {
+  #|    let _ = s
+  #|  })
+  #|}
+  let attrs = ["#![no_io]", "#![render_thread]"]
+  let mut ai = 0
+  while ai < attrs.length() {
+    // Appended at the end (manifest lowering) and written at the top by hand.
+    let variants = [bad_src + "\n" + attrs[ai] + "\n", attrs[ai] + "\n" + bad_src]
+    let mut vi = 0
+    while vi < variants.length() {
+      let (ok, json, diags) = check_one(variants[vi])
+      assert_true(!ok && diags.length() >= 6, json)
+      pnio_all_no_io(diags, json)
+      let lines = [7, 11, 12, 15, 20, 27]
+      let shift = if vi == 1 { 1 } else { 0 }
+      let mut li = 0
+      while li < lines.length() {
+        let mut found = false
+        let mut di = 0
+        while di < diags.length() {
+          if diags[di].line == lines[li] + shift {
+            found = true
+          }
+          di = di + 1
+        }
+        assert_true(found, "E_NO_IO_VIOLATION expected on line " + (lines[li] + shift).to_string() + ": " + json)
+        li = li + 1
+      }
+      vi = vi + 1
+    }
+    ai = ai + 1
+  }
+
+  // Pure compute, Channel, Mutex, AtomicInt, non-World FFI and closures pass.
+  let ok_src =
+  #|extern "C" fn host_draw_rect(x : Int, y : Int) -> Unit
+  #|struct Panel {
+  #|  id : Int
+  #|}
+  #|trait View {
+  #|  render(self : Self, ch : Channel[Int]) -> Int
+  #|}
+  #|impl View for Panel {
+  #|  fn render(self : Panel, ch : Channel[Int]) -> Int {
+  #|    host_draw_rect(self.id, 10)
+  #|    let _ = ch.send(self.id)
+  #|    self.id + 1
+  #|  }
+  #|}
+  #|fn Panel::area(self : Panel, m : Mutex[Int]) -> Int {
+  #|  let cur = m.lock()
+  #|  m.set(cur + self.id)
+  #|  m.unlock()
+  #|  cur
+  #|}
+  #|pub fn build_ui(ch : Channel[Int], a : AtomicInt) -> Int {
+  #|  let on_tap : () -> Unit = fn() -> Unit {
+  #|    let _ = ch.send(1)
+  #|    let _ = a.fetch_add(1)
+  #|  }
+  #|  on_tap()
+  #|  a.load() + 42
+  #|}
+  #|
+  #|#![no_io]
+  let (ok2, json2, _) = check_one(ok_src)
+  assert_true(ok2, json2)
+
+  // `pionc fmt` keeps the file-level attributes in place.
+  let f1 = format_source("fn ok(x : Int) -> Int {\n  x + 1\n}\n\n#![no_io]\n")
+  assert_eq(f1, "fn ok(x : Int) -> Int {\n  x + 1\n}\n\n#![no_io]\n")
+  let f2 = format_source("#![render_thread]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
+  assert_eq(f2, "#![render_thread]\nfn ok(x : Int) -> Int {\n  x + 1\n}\n")
+}
+
+///|
 test "p68a: #verify StringBuilder, Map and Double bit-pattern rules" {
   let ok_src =
     #|#verify

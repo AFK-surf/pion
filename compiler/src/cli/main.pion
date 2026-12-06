@@ -11453,7 +11453,12 @@ fn drv_load_workspace_dfs(
     dev_dep_aliases: dev_aliases,
     test_only: via_dev,
     paths: loaded_src.paths,
-    sources: manifest_apply_verify(loaded_src.sources, mf.verify_enabled),
+    // Production sources only (`*_test.pion` files are appended raw later by
+    // `drv_append_test_sources_for*`): `#![verify]` then `#![no_io]`.
+    sources: manifest_apply_no_io(
+      manifest_apply_verify(loaded_src.sources, mf.verify_enabled),
+      mf.no_io_enabled,
+    ),
     link_libs: mf.link_libs,
     link_common: mf.link_common,
     link_macos: mf.link_macos,
@@ -11472,6 +11477,7 @@ fn drv_load_workspace_dfs(
     link_targets: mf.link_targets,
     link_test_targets: mf.link_test_targets,
     verify_enabled: mf.verify_enabled,
+    no_io_enabled: mf.no_io_enabled,
     target_rules: mf.target_rules,
   })
   Ok(canon_id)
@@ -39513,13 +39519,20 @@ fn drv_lint_record_absent(absent_paths : Array[String], path : String) -> Unit {
 }
 
 ///|
-fn drv_lint_strip_verify_suffix(src : String, verify_enabled : Bool) -> String {
-  let suf = "\n#![verify]\n"
-  if verify_enabled && drv_ends_with(src, suf) {
-    slice_str(src, 0, src.length() - suf.length())
-  } else {
-    src
+/// Recovers the on-disk text of a loaded production source by stripping the
+/// manifest-injected suffixes in reverse order of `manifest_apply_verify` then
+/// `manifest_apply_no_io`.
+fn drv_lint_strip_manifest_suffix(src : String, node : PkgNodeInput) -> String {
+  let mut out = src
+  let nio = "\n#![no_io]\n"
+  if node.no_io_enabled && drv_ends_with(out, nio) {
+    out = slice_str(out, 0, out.length() - nio.length())
   }
+  let ver = "\n#![verify]\n"
+  if node.verify_enabled && drv_ends_with(out, ver) {
+    out = slice_str(out, 0, out.length() - ver.length())
+  }
+  out
 }
 
 ///|
@@ -39928,7 +39941,7 @@ fn drv_lint_eval(
             let mut dpi = 0
             while dpi < node.paths.length() && dpi < node.sources.length() {
               let dfp = node.paths[dpi]
-              let dt = drv_lint_strip_verify_suffix(node.sources[dpi], node.verify_enabled)
+              let dt = drv_lint_strip_manifest_suffix(node.sources[dpi], node)
               drv_lint_record_read(read_paths, disk_snapshots, dfp, dt)
               dpi = dpi + 1
             }
@@ -40054,7 +40067,7 @@ fn drv_lint_eval(
             let mut pi = 0
             while pi < node.paths.length() && pi < node.sources.length() {
               let fpath = node.paths[pi]
-              let disk_txt = drv_lint_strip_verify_suffix(node.sources[pi], node.verify_enabled)
+              let disk_txt = drv_lint_strip_manifest_suffix(node.sources[pi], node)
               drv_lint_record_read(read_paths, disk_snapshots, fpath, disk_txt)
               if drv_lint_file_owned_by_pkg(
                 world,
@@ -40091,7 +40104,10 @@ fn drv_lint_eval(
               prod_mem_sources.push(mem_txt)
               pi = pi + 1
             }
-            let prod_check_sources = manifest_apply_verify(prod_mem_sources, node.verify_enabled)
+            let prod_check_sources = manifest_apply_no_io(
+              manifest_apply_verify(prod_mem_sources, node.verify_enabled),
+              node.no_io_enabled,
+            )
             let cr_prod = check_source_files_with_imports_mapped(
               node.name,
               all_prod_paths,
