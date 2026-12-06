@@ -24272,6 +24272,7 @@ fn drv_build_wasm_targets_ex(
         let wasm_tag = drv_tmp_tag(world, cached_wasm)
         let tmp_bin = cached_wasm + ".tmp." + wasm_tag
         if wopt_bin != "" {
+          let wasm_uses_simd = wasm_module_uses_simd(wasm_bytes)
           let tmp_raw = cached_wasm + ".raw." + wasm_tag
           match fs_write_bytes(world, tmp_raw, wasm_bytes) {
             Err(e) => {
@@ -24286,6 +24287,7 @@ fn drv_build_wasm_targets_ex(
             world,
             wopt_bin,
             effective_wasm_names,
+            wasm_uses_simd,
             tmp_raw,
             tmp_bin,
           )
@@ -24694,6 +24696,7 @@ fn drv_write_wasm_out(
 fn drv_build_wasm_opt_args(
   wopt_bin : String,
   wasm_names : Bool,
+  enable_simd : Bool,
   use_ocimfs : Bool,
   skip_mem_packing : Bool,
   tmp_raw : String,
@@ -24710,6 +24713,9 @@ fn drv_build_wasm_opt_args(
   args.push("--enable-sign-ext")
   args.push("--enable-mutable-globals")
   args.push("--enable-nontrapping-float-to-int")
+  if enable_simd {
+    args.push("--enable-simd")
+  }
   if wasm_names {
     args.push("-g")
   }
@@ -24725,18 +24731,21 @@ fn drv_build_wasm_opt_args(
 /// LocalGraph/CoalesceLocals peak RAM blowups) and `--skip-pass=memory-packing`
 /// (prevents Binaryen from fragmenting static data on tiny zero runs into tens of
 /// thousands of active segment headers that bloat brotli output; `wasm.pion`
-/// already strips long zero runs and `.bss` tails). Falls back cleanly per-flag
-/// on older Binaryen builds lacking either option.
+/// already strips long zero runs and `.bss` tails). Passes `--enable-simd`
+/// strictly on demand when the module emits `v128` SIMD. Falls back cleanly
+/// per-flag on older Binaryen builds lacking optional passes.
 fn drv_exec_wasm_opt(
   world : World,
   wopt_bin : String,
   wasm_names : Bool,
+  enable_simd : Bool,
   tmp_raw : String,
   tmp_wasm : String,
 ) -> Result[Unit, String] {
   let wopt_args = drv_build_wasm_opt_args(
     wopt_bin,
     wasm_names,
+    enable_simd,
     true,
     true,
     tmp_raw,
@@ -24759,6 +24768,9 @@ fn drv_exec_wasm_opt(
             if skip_mp && !help_txt.contains("skip-pass") {
               skip_mp = false
             }
+            if enable_simd && !help_txt.contains("enable-simd") {
+              return Err("wasm-opt binary does not support --enable-simd required by this Wasm SIMD module: " + wopt_bin)
+            }
           }
           Err(_) => ()
         }
@@ -24767,6 +24779,7 @@ fn drv_exec_wasm_opt(
         let fb_args = drv_build_wasm_opt_args(
           wopt_bin,
           wasm_names,
+          enable_simd,
           use_ocimfs,
           skip_mp,
           tmp_raw,
@@ -24794,11 +24807,12 @@ fn drv_run_wasm_opt(
   wopt_bin : String,
   wasm_names : Bool,
 ) -> Result[Unit, String] {
+  let enable_simd = wasm_module_uses_simd(wasm_bytes)
   match fs_write_bytes(world, tmp_raw, wasm_bytes) {
     Err(e) => return Err("failed to write raw wasm file " + tmp_raw + ": " + e)
     Ok(_) => ()
   }
-  match drv_exec_wasm_opt(world, wopt_bin, wasm_names, tmp_raw, tmp_wasm) {
+  match drv_exec_wasm_opt(world, wopt_bin, wasm_names, enable_simd, tmp_raw, tmp_wasm) {
     Ok(_) => Ok(())
     Err(e) => Err("wasm-opt failed on " + tmp_wasm + ": " + e)
   }

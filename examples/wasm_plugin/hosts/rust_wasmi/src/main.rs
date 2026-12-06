@@ -166,6 +166,7 @@ fn main() {
     // Pure interpreter engine with deterministic fuel metering (zero JIT / W^X-safe for iOS).
     let mut config = Config::default();
     config.consume_fuel(true);
+    config.wasm_simd(true);
     let engine = Engine::new(&config);
 
     let module = Module::new(&engine, &bytes).unwrap_or_else(|e| {
