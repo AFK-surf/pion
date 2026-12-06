@@ -625,6 +625,15 @@ pub struct TraitObligation {
 }
 
 ///|
+/// Canonical target of a `pub use` re-export: defining package (canonical
+/// name), original symbol name, and kind (`fn`/`struct`/`enum`/`trait`/`const`).
+pub struct ReexportTarget {
+  pkg : String
+  name : String
+  kind : String
+}
+
+///|
 pub struct ImportedPkg {
   name : String
   tc : TypeChecker
@@ -732,6 +741,10 @@ pub struct TypeChecker {
   imported_pkg_names : Array[String]
   all_imported_pkgs : Map[String, ImportedPkg]
   all_imported_pkg_names : Array[String]
+  /// `pub use` re-exports of this package: export name -> canonical target
+  /// (`reexport_names` keeps source order for deterministic iteration).
+  reexports : Map[String, ReexportTarget]
+  reexport_names : Array[String]
   diagnostics : Array[Diagnostic]
   /// Generic fn decl key -> type params its body compares with `==` / `!=`.
   eq_tparams : Map[String, Array[String]]
@@ -2907,7 +2920,12 @@ fn tc_add_edit(tc : TypeChecker, edit : TextEdit) -> Unit {
 }
 
 ///|
-fn tc_add_edit_at(tc : TypeChecker, idx : Int, edit : TextEdit) -> Unit {
+fn tc_add_edit_at(tc : TypeChecker, idx : Int, edit0 : TextEdit) -> Unit {
+  let edit = if edit0.replacement.contains("@canon:") {
+    TextEdit::{ ..edit0, replacement: tc_display_diag_str(tc, edit0.replacement) }
+  } else {
+    edit0
+  }
   if idx < 0 || idx >= tc.diagnostics.length() || edit.line <= 0 || edit.col <= 0 {
     return
   }
@@ -6812,7 +6830,37 @@ fn tc_replace_canon_qual(s : String, cid : String, disp : String) -> String {
 }
 
 ///|
-fn tc_display_diag_str(tc : TypeChecker, s : String) -> String {
+/// Removes every reserved `@canon:` marker from user-facing text.
+pub fn strip_canon_prefix(s : String) -> String {
+  if !s.contains("@canon:") {
+    return s
+  }
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut last = 0
+  let mut i = 0
+  while i + 7 <= n {
+    if str_code_at(s, i) == 64 && slice_str(s, i, i + 7) == "@canon:" {
+      if i > last {
+        sb.write_string(slice_str(s, last, i))
+      }
+      i = i + 7
+      last = i
+    } else {
+      i = i + 1
+    }
+  }
+  if last < n {
+    sb.write_string(slice_str(s, last, n))
+  }
+  sb.to_string()
+}
+
+///|
+fn tc_display_diag_str(tc : TypeChecker, s0 : String) -> String {
+  // The reserved `@canon:` prefix (default-arg qualification, `pub use`
+  // redirection) is internal: diagnostics show the package-qualified name.
+  let s = strip_canon_prefix(s0)
   if tc.canon_display_keys.length() == 0 || !s.contains("::") {
     return s
   }
@@ -28999,7 +29047,9 @@ fn check_expr_inner(
             emit_private_err(tc, sp, "struct", qp_p.prefix, qp_p.name)
           }
           rm_set(tc.resolved_method_calls, sp, RM_TAG_ST, resolved_name)
-          if has_qual_sep(resolved_name) && !env.in_default_arg && !is_canon_struct {
+          // `@canon:` struct literals outside a default argument come from `pub use`
+          // redirection and keep the defining package's field privacy.
+          if has_qual_sep(resolved_name) && !env.in_default_arg {
             let mut has_priv = false
             let mut pi = 0
             while pi < sinfo.field_privs.length() {
@@ -30751,6 +30801,8 @@ fn check_package_with_imports_mapped_plan_qt(
     imported_pkg_names: [],
     all_imported_pkgs: Map([]),
     all_imported_pkg_names: [],
+    reexports: Map([]),
+    reexport_names: [],
     diagnostics: [],
     eq_tparams: Map([]),
     eq_keys: [],
@@ -30922,6 +30974,8 @@ fn check_package_with_imports_mapped_plan_qt(
     fi_imp = fi_imp + 1
   }
   tc_build_canon_display_map(tc)
+  tc_register_reexports(tc, pkg)
+  tc_rewrite_reexport_refs(tc, pkg)
 
   // Pass 1: register type names (structs & enums)
   let mut fi = 0

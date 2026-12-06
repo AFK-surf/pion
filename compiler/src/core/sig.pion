@@ -469,11 +469,51 @@ fn sort_sig_entries(entries : Array[SigEntry]) -> Unit {
 }
 
 ///|
-pub fn extract_package_sig(pkg : Package) -> PackageSig {
+/// Canonical text of a `pub use` re-export (its `.pionsig` / `.pionstub` line,
+/// without the leading `pub `).
+pub fn format_use_sig(u : UseDecl) -> String {
+  "use " + u.alias_name + "::" + u.sym + " as " + u.export_name
+}
+
+///|
+fn sig_push_use_entries(f : SourceFile, entries : Array[SigEntry]) -> Unit {
+  let mut i = 0
+  while i < f.uses.length() {
+    let u = f.uses[i]
+    // Record the imported package path, not the file-local alias, so retargeting
+    // `import "x" as dep` changes the signature (and downstream CAS keys).
+    let path = use_import_path(f, u.alias_name)
+    entries.push(SigEntry::{
+      kind: "use",
+      name: u.export_name,
+      signature: "use " + path + "::" + u.sym + " as " + u.export_name,
+    })
+    i = i + 1
+  }
+}
+
+///|
+/// Package path the file imports under `alias_name` (the alias itself when the
+/// file does not import it; the checker rejects that case).
+fn use_import_path(f : SourceFile, alias_name : String) -> String {
+  let mut i = 0
+  while i < f.imports.length() {
+    if f.imports[i].alias_name == alias_name {
+      return f.imports[i].path
+    }
+    i = i + 1
+  }
+  alias_name
+}
+
+///|
+pub fn extract_package_sig(checked_pkg : Package) -> PackageSig {
+  let pkg = source_view_pkg(checked_pkg)
   let entries : Array[SigEntry] = []
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
+    sig_push_use_entries(f, entries)
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
@@ -570,11 +610,13 @@ pub fn emit_pionsig(pkg : Package) -> String {
 ///|
 /// Extract all declarations (pub and package-private signatures, no function bodies)
 /// for sound unit-level incremental CAS invalidation across files in a package.
-pub fn emit_all_sigs(pkg : Package) -> String {
+pub fn emit_all_sigs(checked_pkg : Package) -> String {
+  let pkg = source_view_pkg(checked_pkg)
   let entries : Array[SigEntry] = []
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
+    sig_push_use_entries(f, entries)
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
@@ -11821,10 +11863,11 @@ fn stub_validate_roundtrip(
 
 ///|
 pub fn emit_pion_stub_checked(
-  pkg : Package,
+  checked_pkg : Package,
   pkg_root : String,
   pkg_cwd : String,
 ) -> Result[String, String] {
+  let pkg = source_view_pkg(checked_pkg)
   // Emit real bodies for generic fns / generic impls and real default-arg
   // expressions while folding non-generic bodies to `{ panic() }`. For tiny
   // generic-only packages (< 4 non-generic fns), stubbing saves nothing over
@@ -11854,6 +11897,39 @@ pub fn emit_pion_stub_checked(
     }
     fi = fi + 1
   }
+  // `pub use` lines go through one dedicated alias per imported package path:
+  // files of one package may bind the same alias to different packages, and the
+  // stub is a single file.
+  let rx_alias : Map[String, String] = Map([])
+  let rx_lines = StringBuilder()
+  let mut rx_n = 0
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut ui = 0
+    while ui < f.uses.length() {
+      let u = f.uses[ui]
+      let path = use_import_path(f, u.alias_name)
+      let al = match rx_alias.get(path) {
+        Some(a) => a
+        None => {
+          let a = "__pion_rx_" + rx_n.to_string()
+          rx_n = rx_n + 1
+          rx_alias.set(path, a)
+          sb.write_string("import ")
+          sb.write_string(json_quote(path))
+          sb.write_string(" as ")
+          sb.write_string(a)
+          sb.write_string("\n")
+          a
+        }
+      }
+      rx_lines.write_string("pub use " + al + "::" + u.sym + " as " + u.export_name + "\n")
+      ui = ui + 1
+    }
+    fi = fi + 1
+  }
+  sb.write_string(rx_lines.to_string())
   let syms = xpkg_pub_syms_from_pkg(pkg)
   let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
   let loc = StubLocCtx::{
@@ -20834,6 +20910,16 @@ fn parse_sig_entry_line(line : String) -> Option[SigEntry] {
     Some(SigEntry::{
       kind: "trait",
       name: extract_sig_name(line, 6),
+      signature: line,
+    })
+  } else if starts_with_str(line, "use ") {
+    let as_idx = line.index_of(" as ")
+    if as_idx < 0 {
+      return None
+    }
+    Some(SigEntry::{
+      kind: "use",
+      name: slice_str(line, as_idx + 4, line.length()),
       signature: line,
     })
   } else if starts_with_str(line, "impl ") || starts_with_str(line, "impl[") {
