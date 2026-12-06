@@ -1084,50 +1084,42 @@ fn pir_get_inline_cand_in(
                   let cost0 = pir_block_cost(norm_body0)
                   // Pre-inline tiny same-pkg leaf helpers (e.g. `div255` -> `w16`,
                   // `lerp16` -> `mul16`/`inv255`/`div255`) using a caller-independent
-                  // normalization stack so transitive arithmetic leaves see their true
-                  // `has_call = false` & post-inline `cost` in giant callers.
+                  // bottom-up normalization (`norm_ctx.stack = [key]`) so cached
+                  // candidates are 100% independent of declaration/query order.
                   let norm_body = if ctx.g.release &&
                     !is_xpkg &&
                     cost0 <= 16 &&
                     pir_block_has_real_call(norm_body0) {
-                    if norm_stack.length() < 3 {
-                      let next_norm : Array[String] = []
-                      let mut ni = 0
-                      while ni < norm_stack.length() {
-                        next_norm.push(norm_stack[ni])
-                        ni = ni + 1
-                      }
-                      next_norm.push(key)
-                      let norm_params : Array[String] = []
-                      let mut npi = 0
-                      while npi < clfn.params.length() {
-                        norm_params.push(clfn.params[npi].name)
-                        npi = npi + 1
-                      }
-                      let norm_ctx = pir_new_inline_ctx_for_block(
-                        ctx.g,
-                        ctx.lg,
-                        norm_body0,
-                        norm_params,
-                        next_norm,
-                      )
-                      let nmv : Map[String, Bool] = Map([])
-                      let niw : Map[String, Int] = Map([])
-                      pir_collect_mut_vars_block(norm_body0, nmv, niw)
-                      let opt_nb = pir_opt_inline_block_in(norm_ctx, norm_body0, nmv, 0, next_norm, local_cycle)
-                      if local_cycle[0] {
-                        hit_cycle[0] = true
-                      }
-                      if pir_block_cost(opt_nb) <= 24 {
-                        opt_nb
-                      } else {
-                        norm_body0
-                      }
-                    } else {
-                      // Depth-truncated candidate depends on caller's `norm_stack`:
-                      // never poison `pir_inline_cand_cache` with a truncated body.
-                      local_cycle[0] = true
+                    let next_norm : Array[String] = []
+                    let mut ni = 0
+                    while ni < norm_stack.length() {
+                      next_norm.push(norm_stack[ni])
+                      ni = ni + 1
+                    }
+                    next_norm.push(key)
+                    let norm_params : Array[String] = []
+                    let mut npi = 0
+                    while npi < clfn.params.length() {
+                      norm_params.push(clfn.params[npi].name)
+                      npi = npi + 1
+                    }
+                    let norm_ctx = pir_new_inline_ctx_for_block(
+                      ctx.g,
+                      ctx.lg,
+                      norm_body0,
+                      norm_params,
+                      [key],
+                    )
+                    let nmv : Map[String, Bool] = Map([])
+                    let niw : Map[String, Int] = Map([])
+                    pir_collect_mut_vars_block(norm_body0, nmv, niw)
+                    let opt_nb = pir_opt_inline_block_in(norm_ctx, norm_body0, nmv, 0, next_norm, local_cycle)
+                    if local_cycle[0] {
                       hit_cycle[0] = true
+                    }
+                    if pir_block_cost(opt_nb) <= 24 {
+                      opt_nb
+                    } else {
                       norm_body0
                     }
                   } else {
@@ -1294,26 +1286,43 @@ fn pir_opt_inline_block_in(
           !str_arr_contains(ctx.stack, key) {
           match pir_get_inline_cand_in(ctx, key, norm_stack, hit_cycle) {
             Some(cand) => {
-              let hof_ok = ctx.g.release &&
-                ctx.stack.length() <= 2 &&
-                cand.cost <= (if cand.is_xpkg { 28 } else { 40 }) &&
-                ctx.caller_cost + ctx.budget_used + cand.cost <= (if ctx.g.target_wasm { 600 } else { 1200 }) &&
-                pir_can_hof_beta_reduce_cand(cand.body, cand.lfn.params, args)
-              if cand.lfn.params.length() == args.length() &&
-                (hof_ok || pir_should_inline_cand(ctx, cand, loop_depth)) {
-                let zero_growth_leaf = !cand.has_call &&
+              let in_norm = norm_stack.length() > 0
+              let should_inl = if in_norm {
+                !cand.is_xpkg && !cand.has_call && cand.cost <= 14 && ctx.budget_used + cand.cost <= 24
+              } else {
+                let hof_ok = ctx.g.release &&
+                  ctx.stack.length() <= 2 &&
+                  cand.cost <= (if cand.is_xpkg { 28 } else { 40 }) &&
+                  ctx.caller_cost + ctx.budget_used + cand.cost <= (if ctx.g.target_wasm { 600 } else { 1200 }) &&
+                  pir_can_hof_beta_reduce_cand(cand.body, cand.lfn.params, args)
+                hof_ok || pir_should_inline_cand(ctx, cand, loop_depth)
+              }
+              if cand.lfn.params.length() == args.length() && should_inl {
+                let zero_growth_leaf = !in_norm && !cand.has_call &&
                   (cand.cost <= 4 || (loop_depth > 0 && ctx.g.release && !ctx.g.target_wasm && cand.cost <= 8))
                 if !zero_growth_leaf {
                   ctx.budget_used = ctx.budget_used + cand.cost
                 }
-                // Recursively inline inside the callee body (bounded by stack),
-                // using the callee's own mut-var set.
-                let cand_mut_vars : Map[String, Bool] = Map([])
-                let cand_if_writes : Map[String, Int] = Map([])
-                pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes)
-                ctx.stack.push(key)
-                let body_opt = pir_opt_inline_block_in(ctx, cand.body, cand_mut_vars, loop_depth, norm_stack, hit_cycle)
-                let _ = ctx.stack.pop()
+                // Register this callee's parameter and body names in `ctx.used_names`
+                // BEFORE recursively inlining inside `cand.body` so inner `__inl`/`__clo`
+                // bindings can never collide with `cand`'s own user bindings.
+                let body_opt = if in_norm {
+                  cand.body
+                } else {
+                  let mut cpi = 0
+                  while cpi < cand.lfn.params.length() {
+                    ctx.used_names.set(cand.lfn.params[cpi].name, true)
+                    cpi = cpi + 1
+                  }
+                  pir_collect_all_names_block(cand.body, ctx.used_names)
+                  let cand_mut_vars : Map[String, Bool] = Map([])
+                  let cand_if_writes : Map[String, Int] = Map([])
+                  pir_collect_mut_vars_block(cand.body, cand_mut_vars, cand_if_writes)
+                  ctx.stack.push(key)
+                  let sub = pir_opt_inline_block_in(ctx, cand.body, cand_mut_vars, loop_depth, norm_stack, hit_cycle)
+                  let _ = ctx.stack.pop()
+                  sub
+                }
                 // Bind arguments: substitute immutable caller `LVar` directly
                 // when the callee param is never shadowed/reassigned; otherwise
                 // bind into an alpha-renamed callee parameter local.

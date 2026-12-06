@@ -1258,12 +1258,31 @@ fn p32_sroa_suite(n : Int) -> String {
   let t_if = p32_tail_if_tuple_live(10, 20, true) * 100 + p32_tail_if_tuple_live(10, 20, false)
   let t_m = p32_tail_match_tuple_live(10, 20, Some(7)) * 100 + p32_tail_match_tuple_live(10, 20, None)
   let nc = p32_local_clo_name_clash(3)
+  let mid6 = p32_mid6_hot(3)
   let d6 = p32_decode_6way(0) + p32_decode_6way(4) + p32_decode_6way(5) + p32_decode_6way(9)
   ((sp_acc * 100.0) as Int).to_string() + "|" + b_acc.to_string() + "|" +
     ((g_acc.to_double() * 100.0) as Int).to_string() + "|" +
     n_hit + "," + n_miss + "," + m_hit + "," + m_miss + "|" +
     st_acc.to_string() + "," + esc_v.to_string() + "|" + sh_a.to_string() + "," + sh_b.to_string() + "|" +
-    t_if.to_string() + "," + t_m.to_string() + "," + nc.to_string() + "," + d6.to_string()
+    t_if.to_string() + "," + t_m.to_string() + "," + nc.to_string() + "," + mid6.to_string() + "," + d6.to_string()
+}
+
+fn p32_mid6_leaf(a : Int) -> Int { a * 2 }
+
+fn p32_mid6_middle(k : Int) -> Int {
+  let __inl0_a = k + 100
+  let r = p32_mid6_leaf(k + 1)
+  r + __inl0_a + k * 1 + k * 2 + k * 3 + k * 4 + k * 5 + k * 6
+}
+
+fn p32_mid6_hot(k : Int) -> Int {
+  let mut s = 0
+  let mut i = 0
+  while i < 1 {
+    s = s + p32_mid6_middle(k + i)
+    i = i + 1
+  }
+  s
 }
 
 fn p32_tail_if_tuple_live(a : Int, b : Int, flag : Bool) -> Int {
