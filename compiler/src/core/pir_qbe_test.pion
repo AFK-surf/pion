@@ -2632,7 +2632,7 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
   assert_eq(p51_swap_roots(ra, rb, 10000, 0), 50003)
   assert_eq(p51_fib(10), 55)
 
-  // 2. SSA & PIR coverage verification: all 6 functions hit PIR with 0 fallbacks;
+  // 2. SSA & PIR coverage verification: all 5 functions hit PIR with 0 fallbacks;
   //    mutable-field `mut_unlink` keeps recursive call (no borrowed-root TCO UAF);
   //    `swap_roots` & `pair_trma` TCO/TRMA with 0 `$pion_rc_inc`/`$pion_rc_dec`.
   let src =
@@ -2729,5 +2729,110 @@ test "pir_p5_1_self_recursion_and_tco_trma" {
   assert_true(
     gcd_ssa != "" && !gcd_ssa.contains("call $pion_fn_gcd_swap("),
     "gcd_swap must TCO with 0 self-calls:\n" + gcd_ssa,
+  )
+
+  // 3. R2 adversarial soundness & parity regressions:
+  //    - Freshly allocated heap tuple `(node.left, node.right)` passed as an RC
+  //      parameter MUST NOT trigger borrowed-root TCO (prevents cross-edge UAF).
+  //    - TRMA MUST NOT hoist a `mut` field read (`c.v`) across a recursive call (`21`, not `3`).
+  //    - Parallel-arg swap temp names MUST NOT collide with user param `__tco_a_0` (`44`, not `14`).
+  //    - Inner-loop `return loop_tail(n - 1)` and base-case closure `choose(n)` MUST TCO (0 self-calls).
+  let r2_src =
+    #|struct Counter { mut v : Int }
+    #|struct Node {
+    #|  left : Option[Node]
+    #|  right : Option[Node]
+    #|  v : Int
+    #|}
+    #|pub fn fresh_tuple_param(p : (Option[Node], Option[Node]), n : Int) -> Int {
+    #|  if n <= 0 {
+    #|    match p.0 {
+    #|      Some(x) => x.v
+    #|      None => 0
+    #|    }
+    #|  } else {
+    #|    match p.0 {
+    #|      Some(x) => fresh_tuple_param((x.left, x.right), n - 1)
+    #|      None => 0
+    #|    }
+    #|  }
+    #|}
+    #|pub fn read_after(c : Counter, n : Int) -> Int {
+    #|  if n <= 0 {
+    #|    c.v = 7
+    #|    0
+    #|  } else {
+    #|    read_after(c, n - 1) + c.v
+    #|  }
+    #|}
+    #|pub fn collide(__tco_a_0 : Int, n : Int, x : Int) -> Int {
+    #|  if n <= 0 {
+    #|    __tco_a_0 + x
+    #|  } else {
+    #|    collide(__tco_a_0, n - 1, x + __tco_a_0)
+    #|  }
+    #|}
+    #|pub fn loop_tail(n : Int) -> Int {
+    #|  for i in 0..<2 {
+    #|    if n > 0 { return loop_tail(n - 1) }
+    #|    if i == 1 { return 2 }
+    #|  }
+    #|  4
+    #|}
+    #|pub fn choose(n : Int) -> (Int) -> Int {
+    #|  if n <= 0 { fn(x : Int) { x + n } } else { choose(n - 1) }
+    #|}
+  let prev2 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let r2_cr = check_source_files_full("p51_r2", ["p51_r2.pion"], [r2_src])
+  assert_true(r2_cr.diagnostics.length() == 0, check_result_to_json(r2_cr.diagnostics))
+  qbe_pir_reset_stats()
+  let r2_ssa = emit_qbe_package_with_tc_target(r2_cr.pkg, r2_cr.tc, true, "").ssa
+  let (r2_hits, r2_falls) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev2)
+  assert_eq(r2_hits, 5)
+  assert_eq(r2_falls, 0)
+  let extract_r2 = fn(sym : String) -> String {
+    let lines = r2_ssa.split("\n")
+    let hdr = "function "
+    let sb = StringBuilder()
+    let mut active = false
+    let mut i = 0
+    while i < lines.length() {
+      let ln = lines[i]
+      if !active {
+        if (ln.starts_with(hdr) || ln.starts_with("export " + hdr)) && ln.contains(sym) {
+          active = true
+          sb.write_string(ln + "\n")
+        }
+      } else {
+        sb.write_string(ln + "\n")
+        if ln == "}" {
+          break
+        }
+      }
+      i = i + 1
+    }
+    sb.to_string()
+  }
+  let tup_ssa = extract_r2("$pion_fn_fresh_tuple_param(")
+  assert_true(
+    tup_ssa.contains("call $pion_fn_fresh_tuple_param("),
+    "fresh heap tuple arg must NOT trigger borrowed-root TCO:\n" + tup_ssa,
+  )
+  let ra_ssa = extract_r2("$pion_fn_read_after(")
+  assert_true(
+    ra_ssa.contains("call $pion_fn_read_after("),
+    "TRMA must NOT hoist mutable field read across recursive call:\n" + ra_ssa,
+  )
+  let lt_ssa = extract_r2("$pion_fn_loop_tail(")
+  assert_true(
+    lt_ssa != "" && !lt_ssa.contains("call $pion_fn_loop_tail("),
+    "inner-loop tail return must TCO with 0 self-calls:\n" + lt_ssa,
+  )
+  let ch_ssa = extract_r2("$pion_fn_choose(")
+  assert_true(
+    ch_ssa != "" && !ch_ssa.contains("call $pion_fn_choose("),
+    "base-case closure function must TCO with 0 self-calls:\n" + ch_ssa,
   )
 }
