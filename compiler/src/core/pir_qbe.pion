@@ -3664,92 +3664,6 @@ fn pir_emit_pure_builtin(
 }
 
 ///|
-fn pir_emit_heap_struct_moving(
-  pe : PirEmit,
-  sinfo : StructInfo,
-  fields : Array[LExpr],
-  ty : Ty,
-  min_depth : Int,
-  moved : Array[(Int, Int)],
-) -> QbeVal {
-  let g = pe.g
-  let n_fields = sinfo.field_names.length()
-  let vals : Array[String] = []
-  let obj_slots : Array[Int] = []
-  let mut i = 0
-  while i < n_fields {
-    let fty = sinfo.field_tys[i]
-    let fv = pir_emit_expr_moving(pe, fields[i], min_depth, moved)
-    vals.push(qbe_coerce_val(g, fv, fty))
-    let is_const_null_opt = !sinfo.field_muts[i] &&
-      (match fields[i] {
-        LCtor("Option", "None", cargs, cty) =>
-          cargs.length() == 0 &&
-          (match cty {
-            TOption(inner) => qbe_is_niche_opt_inner(g, inner)
-            _ => false
-          })
-        _ => false
-      })
-    if pir_needs_rc(g, fty) && !is_const_null_opt {
-      obj_slots.push(i)
-    }
-    i = i + 1
-  }
-  let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
-  let drop_arg = if !g.target_wasm {
-    qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, [], [])
-  } else {
-    let d = qbe_slot_drop_arg(g, obj_slots)
-    QbeWideDropArg::{ tag_flags: d.tag_flags, drop_val: d.drop_val, tail_words: [] }
-  }
-  let obj = qbe_tmp(g)
-  if g.target_wasm &&
-    drop_arg.tail_words.length() == 0 &&
-    (n_fields == 2 || n_fields == 3 || n_fields == 4) {
-    let lslots : Array[String] = []
-    i = 0
-    while i < n_fields {
-      lslots.push(qbe_as_l(g, qval(vals[i], sinfo.field_tys[i])))
-      i = i + 1
-    }
-    qbe_emit_wasm_box_call(g, obj, 4, drop_arg.drop_val, lslots)
-    return qval(obj, ty)
-  }
-  let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
-  qbe_emit(
-    g,
-    obj +
-    " =l call $pion_alloc_uninit(w " +
-    alloc_sz.to_string() +
-    ", w " +
-    (4 + drop_arg.tag_flags).to_string() +
-    ", l " +
-    drop_arg.drop_val +
-    ")" +
-    (if g.prof_sites {
-      qbe_prof_site_suffix(g, if sinfo.decl.is_val { "alloc:val_struct" } else { "alloc:struct" })
-    } else {
-      ""
-    }),
-  )
-  i = 0
-  while i < n_fields {
-    let fp = if i == 0 {
-      obj
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit5(g, t, " =l add ", obj, ", ", (i * 8).to_string())
-      t
-    }
-    qbe_store_heap_slot(g, vals[i], fp, sinfo.field_tys[i])
-    i = i + 1
-  }
-  qbe_emit_drop_tail_stores(g, obj, payload_sz, drop_arg.tail_words)
-  qval(obj, ty)
-}
-
-///|
 fn pir_emit_heap_tuple_moving(
   pe : PirEmit,
   etys : Array[Ty],
@@ -7464,7 +7378,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       if !is_assign &&
         dest.length() > 0 &&
         pe.noescape_local_aggs.contains(dest) &&
-        pir_try_emit_flat_get_stack_agg(pe, callee, args, dest, ty) {
+        (pir_try_emit_flat_get_stack_agg(pe, callee, args, dest, ty) ||
+          pir_try_emit_view_stack_agg(pe, callee, args, dest, ty)) {
         return
       }
       let mut_slots : Array[String] = []

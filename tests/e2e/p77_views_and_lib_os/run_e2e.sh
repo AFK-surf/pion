@@ -398,7 +398,7 @@ fn find_line(buf : String, offs : Array[Int], lens : Array[Int], key : StrView) 
   -1
 }
 
-fn find_line_direct_arg(buf : String, offs : Array[Int], lens : Array[Int], key : StrView) -> Int {
+pub fn find_line_direct_arg(buf : String, offs : Array[Int], lens : Array[Int], key : StrView) -> Int {
   let mut lo = 0
   let mut hi = offs.length() - 1
   while lo <= hi {

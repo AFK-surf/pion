@@ -644,6 +644,7 @@ fn pir_ty_is_stack_agg_param(g : QbeGen, ty : Ty) -> Bool {
         None => true
       })
     TOption(inner) => !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner)
+    TStrView | TBytesView => true
     _ => false
   }
 }
@@ -674,6 +675,9 @@ fn pir_call_arg_is_flat_copy(
 ) -> Bool {
   match callee {
     CBuiltin(bname) => {
+      if ai == 0 && (starts_with_str(bname, "Pion.StrView.") || starts_with_str(bname, "Pion.BytesView.")) {
+        return true
+      }
       let ok_pos = (bname == "Pion.Array.push" && ai == 1 && args.length() >= 2) ||
         ((bname == "Pion.Array.set" || bname == "Pion.FixedArray.set") &&
           ai == 2 &&
@@ -852,11 +856,11 @@ fn pir_agg_expr_noescape(e : LExpr, v : String) -> Bool {
     LBin(op, l, r, _) => {
       let opt_eq = op == "==" || op == "!="
       let lok = match l {
-        LVar(vn, TOption(_)) if vn == v && opt_eq => true
+        LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) if vn == v && opt_eq => true
         _ => pir_agg_expr_noescape(l, v)
       }
       let rok = match r {
-        LVar(vn, TOption(_)) if vn == v && opt_eq => true
+        LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) if vn == v && opt_eq => true
         _ => pir_agg_expr_noescape(r, v)
       }
       lok && rok
@@ -1164,17 +1168,26 @@ fn pir_collect_agg_cands_pass1(
         }
       }
       LSAssign(n, _) => pir_bump_def_count(def_counts, n)
-      LSCall(dest, ty, callee, _, mut_outs, is_assign, _) => {
+      LSCall(dest, ty, callee, args, mut_outs, is_assign, _) => {
         pir_bump_def_count(def_counts, dest)
         if !is_assign &&
           dest.length() > 0 &&
           !mut_vars.contains(dest) &&
           !cand_set.contains(dest) {
           match callee {
-            CBuiltin(bname) if (bname == "Pion.Array.get" ||
+            CBuiltin(bname) if ((bname == "Pion.Array.get" ||
               bname == "Pion.FixedArray.get" ||
               bname == "Pion.ImmArray.get") &&
-              pir_flat_pod_is_zero_rc(g, ty) => {
+              pir_flat_pod_is_zero_rc(g, ty)) ||
+              ((bname == "Pion.String.as_view" ||
+                bname == "Pion.Bytes.as_view" ||
+                bname == "Pion.StrView.trim") &&
+                args.length() == 1) ||
+              ((bname == "Pion.String.view" ||
+                bname == "Pion.Bytes.view" ||
+                bname == "Pion.StrView.subview" ||
+                bname == "Pion.BytesView.subview") &&
+                args.length() == 3) => {
               cand_set.set(dest, true)
               cand_order.push(dest)
             }
@@ -1266,11 +1279,11 @@ fn pir_mark_agg_escapes_expr(
     LBin(op, l, r, _) => {
       let opt_eq = op == "==" || op == "!="
       match l {
-        LVar(_, TOption(_)) if opt_eq => ()
+        LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) if opt_eq => ()
         _ => pir_mark_agg_escapes_expr(l, cands, escaped)
       }
       match r {
-        LVar(_, TOption(_)) if opt_eq => ()
+        LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) if opt_eq => ()
         _ => pir_mark_agg_escapes_expr(r, cands, escaped)
       }
     }
@@ -2781,4 +2794,127 @@ fn pir_emit_tuple_match_elems(
     pir_pop_rc_scope(pe)
   }
   pir_clear_oob_cache(pe)
+}
+
+///|
+/// Emits a heap-allocated `LStruct` with move-elision and native chunked
+/// `$pion_rc_inc_mask` batching for borrowed RC fields.
+fn pir_emit_heap_struct_moving(
+  pe : PirEmit,
+  sinfo : StructInfo,
+  fields : Array[LExpr],
+  ty : Ty,
+  min_depth : Int,
+  moved : Array[(Int, Int)],
+) -> QbeVal {
+  let g = pe.g
+  let n_fields = sinfo.field_names.length()
+  let vals : Array[String] = []
+  let obj_slots : Array[Int] = []
+  let deferred_inc : Array[Int] = []
+  let batch_inc = !g.target_wasm && !g.prof_sites && n_fields >= 2
+  let mut i = 0
+  while i < n_fields {
+    let fty = sinfo.field_tys[i]
+    let needs_rc = pir_needs_rc(g, fty)
+    let is_const_null_opt = !sinfo.field_muts[i] &&
+      (match fields[i] {
+        LCtor("Option", "None", cargs, cty) =>
+          cargs.length() == 0 &&
+          (match cty {
+            TOption(inner) => qbe_is_niche_opt_inner(g, inner)
+            _ => false
+          })
+        _ => false
+      })
+    let mut got_val = ""
+    if batch_inc && needs_rc && !is_const_null_opt {
+      let try_borr = match fields[i] {
+        LVar(vn, vty) =>
+          match pir_try_move_rc_var(pe, vn, vty, min_depth, moved) {
+            Some(mreg) => {
+              got_val = qbe_coerce_val(g, qval(mreg, vty), fty)
+              false
+            }
+            None => true
+          }
+        LField(LVar(_, _), _, _, _) | LTupleGet(LVar(_, _), _, _) => true
+        _ => false
+      }
+      if try_borr {
+        let bt : Array[(String, Ty)] = []
+        let fv = pir_emit_expr_borrowed(pe, fields[i], bt)
+        got_val = qbe_coerce_val(g, fv, fty)
+        if bt.length() > 0 {
+          qbe_rc_inc(g, got_val, fty)
+          pir_drop_temps(pe, bt)
+        } else if got_val != "0" && !g.immortal_regs.contains(got_val) {
+          deferred_inc.push(i)
+        }
+      }
+    }
+    if got_val.length() == 0 {
+      let fv = pir_emit_expr_moving(pe, fields[i], min_depth, moved)
+      got_val = qbe_coerce_val(g, fv, fty)
+    }
+    vals.push(got_val)
+    if needs_rc && !is_const_null_opt {
+      obj_slots.push(i)
+    }
+    i = i + 1
+  }
+  let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
+  let drop_arg = if !g.target_wasm {
+    qbe_dynamic_slot_drop_arg_wide(g, payload_sz, obj_slots, [], [])
+  } else {
+    let d = qbe_slot_drop_arg(g, obj_slots)
+    QbeWideDropArg::{ tag_flags: d.tag_flags, drop_val: d.drop_val, tail_words: [] }
+  }
+  let obj = qbe_tmp(g)
+  if g.target_wasm &&
+    drop_arg.tail_words.length() == 0 &&
+    (n_fields == 2 || n_fields == 3 || n_fields == 4) {
+    let lslots : Array[String] = []
+    i = 0
+    while i < n_fields {
+      lslots.push(qbe_as_l(g, qval(vals[i], sinfo.field_tys[i])))
+      i = i + 1
+    }
+    qbe_emit_wasm_box_call(g, obj, 4, drop_arg.drop_val, lslots)
+    return qval(obj, ty)
+  }
+  let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
+  qbe_emit(
+    g,
+    obj +
+    " =l call $pion_alloc_uninit(w " +
+    alloc_sz.to_string() +
+    ", w " +
+    (4 + drop_arg.tag_flags).to_string() +
+    ", l " +
+    drop_arg.drop_val +
+    ")" +
+    (if g.prof_sites {
+      qbe_prof_site_suffix(g, if sinfo.decl.is_val { "alloc:val_struct" } else { "alloc:struct" })
+    } else {
+      ""
+    }),
+  )
+  i = 0
+  while i < n_fields {
+    let fp = if i == 0 {
+      obj
+    } else {
+      let t = qbe_tmp(g)
+      qbe_emit5(g, t, " =l add ", obj, ", ", (i * 8).to_string())
+      t
+    }
+    qbe_store_heap_slot(g, vals[i], fp, sinfo.field_tys[i])
+    i = i + 1
+  }
+  qbe_emit_drop_tail_stores(g, obj, payload_sz, drop_arg.tail_words)
+  if deferred_inc.length() > 0 {
+    qbe_emit_rc_inc_mask_for_slots(g, obj, deferred_inc, vals, sinfo.field_tys)
+  }
+  qval(obj, ty)
 }
