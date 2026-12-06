@@ -62,6 +62,7 @@ struct PirEmit {
   is_sret : Bool
   is_clo_ret : Bool
   noescape_local_clos : Map[String, Bool]
+  noescape_local_aggs : Map[String, Bool]
   mut_vars : Map[String, Bool]
   mut ssa_vals : Map[String, String]
   slots : Map[String, String]
@@ -1523,10 +1524,7 @@ fn pir_stmt_ok(g : QbeGen, lg : LG, s : LStmt, flags : Array[Bool], in_loop : Bo
             None => false
           }
         CClosure(ce) => {
-          match ce {
-            LClosure(_, _, _, _, _, _) => flags[0] = true
-            _ => ()
-          }
+          flags[0] = true
           mut_outs.length() == 0 && pir_expr_ok(g, lg, ce) && (match l_expr_ty(ce) {
             TFn(ps, _) => ps.length() == args.length()
             _ => false
@@ -6972,18 +6970,25 @@ fn pir_emit_stmts_seq(
   tail : Option[LExpr],
   flat_cleanup : Array[String],
   eph_cleanup : Array[String],
+  emit_limit~ : Int = -1,
 ) -> Option[(String, Array[(String, Ty)])] {
   let g = pe.g
+  let limit = if emit_limit >= 0 && emit_limit < stmts.length() {
+    emit_limit
+  } else {
+    stmts.length()
+  }
   let mut i = 0
-  while i < stmts.length() {
+  while i < limit {
     if g.block_term {
       return None
     }
     // Fusion 1: zero-box `sret` tuple call immediately destructured by `LSLetTuple`,
     // and zero-alloc tuple `match` / `if`-tuple destructuring.
-    if i + 1 < stmts.length() {
+    if i + 1 < limit {
       if pir_try_emit_sret_tuple_let_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail) ||
-        pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail) {
+        pir_try_emit_tuple_pair_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail) ||
+        pir_try_emit_let_tuple_forward_fused(pe, stmts[i], stmts[i + 1], stmts, i + 2, tail) {
         i = i + 2
         continue
       }
@@ -6999,7 +7004,7 @@ fn pir_emit_stmts_seq(
           match pir_flat_pod_struct_info(g, flat_ty) {
             Some(sinfo) => {
               let stride = sinfo.field_names.length() * 8
-              if i + 1 < stmts.length() {
+              if i + 1 < limit {
                 let next_ok = (match stmts[i + 1] {
                     LSLet(_, _, ce) | LSAssign(_, ce) | LSReturn(ce) =>
                       pir_expr_only_field_reads(ce, tmp)
@@ -7047,7 +7052,7 @@ fn pir_emit_stmts_seq(
                   did_flat_peep = true
                   i = i + 2
                 }
-              } else {
+              } else if limit == stmts.length() {
                 match tail {
                   Some(te) =>
                     if pir_expr_only_field_reads(te, tmp) {
@@ -7148,7 +7153,7 @@ fn pir_emit_stmts_seq(
                   // 3a: single `arr[idx]` borrowed by `stmts[i + 1]` (skip if `stmts[i + 1]`
                   // is itself a flat-pod `Array.get`, e.g. `mat[r][c].y`, so Fusion 1 can
                   // scalarize the inner flat element without boxing it).
-                  let next_is_flat_get = if i + 1 < stmts.length() {
+                  let next_is_flat_get = if i + 1 < limit {
                     match stmts[i + 1] {
                       LSCall(_, fty2, CBuiltin(b2), _, _, false, _) if (
                         b2 == "Pion.Array.get" ||
@@ -7165,7 +7170,7 @@ fn pir_emit_stmts_seq(
                     false
                   }
                   if !next_is_flat_get &&
-                    i + 1 < stmts.length() &&
+                    i + 1 < limit &&
                     pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp, flat_ty, stmts[i + 1]) &&
                     !pir_block_mentions_from(stmts, i + 2, tail, tmp) {
                     pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
@@ -7179,8 +7184,7 @@ fn pir_emit_stmts_seq(
                   if !did_f3 && i + 1 == stmts.length() {
                     match tail {
                       Some(te) =>
-                        if !pir_needs_rc(g, l_expr_ty(te)) &&
-                          pir_expr_only_borrows_var(g, te, tmp) {
+                        if pir_tail_only_borrows_var(g, te, tmp) {
                           pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
                           eph_cleanup.push(tmp)
                           did_f3 = true
@@ -7191,7 +7195,7 @@ fn pir_emit_stmts_seq(
                     }
                   }
                   // 3c: pair of back-to-back `arr[idx]` borrowed by `stmts[i + 2]` or `tail`
-                  if !did_f3 && i + 1 < stmts.length() {
+                  if !did_f3 && i + 1 < limit {
                     match stmts[i + 1] {
                       LSCall(tmp2, flat_ty2, CBuiltin(b2), args2, _, false, _) if (
                         b2 == "Pion.Array.get" ||
@@ -7206,7 +7210,7 @@ fn pir_emit_stmts_seq(
                         (match pir_flat_pod_struct_info(g, flat_ty2) { None => true; Some(_) => false }) &&
                         (match args2[0] { AVal(ae2) => pir_is_stable_arr_path(ae2) && !l_expr_mentions(ae2, tmp); _ => false }) &&
                         (match args2[1] { AVal(ie2) => !l_expr_mentions(ie2, tmp); _ => false }) => {
-                        let pair_next = i + 2 < stmts.length() &&
+                        let pair_next = i + 2 < limit &&
                           pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp, flat_ty, stmts[i + 2]) &&
                           pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp2, flat_ty2, stmts[i + 2]) &&
                           !pir_block_mentions_from(stmts, i + 3, tail, tmp) &&
@@ -7215,9 +7219,8 @@ fn pir_emit_stmts_seq(
                           i + 2 == stmts.length() &&
                           (match tail {
                             Some(te) =>
-                              !pir_needs_rc(g, l_expr_ty(te)) &&
-                              pir_expr_only_borrows_var(g, te, tmp) &&
-                              pir_expr_only_borrows_var(g, te, tmp2)
+                              pir_tail_only_borrows_var(g, te, tmp) &&
+                              pir_tail_only_borrows_var(g, te, tmp2)
                             None => false
                           })
                         if pair_next || pair_tail {
@@ -7252,7 +7255,7 @@ fn pir_emit_stmts_seq(
     // Match `LSLet(aname, TInt, LVar(src, TInt))` immediately followed by an
     // integer `LSIf` chain (e.g. `match op { 0 => ..., 1 => ... }` where `op`
     // is a `mut` local so `pe.var_aliases` didn't alias `aname -> src`).
-    if i + 1 < stmts.length() {
+    if i + 1 < limit {
       match (stmts[i], stmts[i + 1]) {
         (LSLet(aname, TInt, LVar(src, TInt)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
           !pe.mut_vars.contains(aname) &&
@@ -7374,6 +7377,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           LClosure(ps, rt, caps, body, sp, fty) if is_immut && pe.noescape_local_clos.contains(name) => {
             let cv = pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
             pir_bind_var(pe, name, ty, cv.reg)
+          }
+          _ if is_immut && pe.noescape_local_aggs.contains(name) && pir_can_stack_alloc_agg(g, e) => {
+            let av = pir_emit_stack_agg_val(pe, e, false, [])
+            pir_bind_var(pe, name, ty, av.reg)
           }
           _ => {
             let v = pir_emit_expr_owned(pe, e)
@@ -7645,7 +7652,13 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                       LClosure(ps, rt, caps, body, sp, fty) if arg_noesc =>
                         pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
                       _ =>
-                        if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) {
+                        if targs.length() == 0 &&
+                          dicts.length() == 0 &&
+                          i < 62 &&
+                          pir_can_stack_alloc_agg(g, ae) &&
+                          ((pir_get_agg_noescape_mask(g, pe.lg, key) >> i.to_int64()) & 1L) != 0L {
+                          pir_emit_stack_agg_val(pe, ae, true, call_temps)
+                        } else if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) {
                           let ov = pir_emit_expr_owned(pe, ae)
                           pir_push_temp(pe, call_temps, ov.reg, ov.ty)
                           ov
@@ -8101,7 +8114,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         }
         qbe_emit_term2(g, "jmp ", pe.loop_conts[pe.loop_conts.length() - 1])
       }
-    LSReturn(e) => pir_emit_return_expr(pe, Some(e))
+    LSReturn(e) => pir_emit_tail_return_expr_opt(pe, Some(e))
     LSAssert(cond, msg, sp) =>
       if !g.release {
         let ctemps : Array[(String, Ty)] = []
@@ -9029,10 +9042,10 @@ fn pir_emit_while_cond_prefix(pe : PirEmit, prefix : Array[LStmt]) -> Unit {
 /// Maximum `pir_block_cost` of a single counted `while` loop body eligible for
 /// Native-only versioned PIR loop BCE (`@wh_fast` / `@wh_slow`), and the
 /// per-function cumulative duplicated-body budget to bound `.text` growth.
-let PIR_BCE_MAX_BODY_COST : Int = 80
+let PIR_BCE_MAX_BODY_COST : Int = 220
 
 ///|
-let PIR_BCE_FN_BUDGET : Int = 240
+let PIR_BCE_FN_BUDGET : Int = 900
 
 ///|
 struct PirBceKeySnap {
@@ -9816,14 +9829,7 @@ fn pir_try_emit_fn_decl(
   }
   let mut did_inline_any = false
   let inlined_body = if body_flags[0] {
-    let inl_ctx = PirInlineCtx::{
-      g: g,
-      lg: lg,
-      caller_cost: pir_block_cost(lfn.body),
-      next_id: 0,
-      budget_used: 0,
-      stack: [self_key],
-    }
+    let inl_ctx = pir_new_inline_ctx_for_fn(g, lg, lfn, self_key)
     let res = pir_opt_inline_block(inl_ctx, lfn.body, pre_mut_vars, 0)
     did_inline_any = inl_ctx.next_id > 0
     res
@@ -9849,6 +9855,7 @@ fn pir_try_emit_fn_decl(
     inlined_body
   }
   let noesc_locals = pir_collect_noescape_local_clos(g, lg, opt_body, mut_vars)
+  let noesc_aggs = pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars)
   let pe = PirEmit::{
     g: g,
     lg: lg,
@@ -9856,6 +9863,7 @@ fn pir_try_emit_fn_decl(
     is_sret: is_sret,
     is_clo_ret: false,
     noescape_local_clos: noesc_locals,
+    noescape_local_aggs: noesc_aggs,
     mut_vars: mut_vars,
     ssa_vals: Map([]),
     slots: Map([]),
@@ -9908,36 +9916,7 @@ fn pir_try_emit_fn_decl(
     pi = pi + 1
   }
 
-  pir_push_rc_scope(pe)
-  let fn_flat_cleanup : Array[String] = []
-  let fn_eph_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(pe, opt_body.stmts, opt_body.tail, fn_flat_cleanup, fn_eph_cleanup)
-  if !g.block_term {
-    match tail_flat_opt {
-      Some((tname, arr_temps)) => {
-        let mut ti = 0
-        while ti < arr_temps.length() {
-          pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-            name: "__ftmp",
-            ty: arr_temps[ti].1,
-            is_slot: false,
-            reg_or_slot: arr_temps[ti].0,
-          })
-          ti = ti + 1
-        }
-        pir_emit_return_expr(pe, opt_body.tail)
-        pe.flat_elem_ptrs.remove(tname)
-      }
-      None => pir_emit_return_expr(pe, opt_body.tail)
-    }
-  } else {
-    match tail_flat_opt {
-      Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
-      None => ()
-    }
-  }
-  pir_clear_flat_field_vals(pe, fn_flat_cleanup)
-  pir_clear_ephemeral_borrows(pe, fn_eph_cleanup)
+  pir_emit_fn_body_tail_return(pe, opt_body)
   let mut repi_i = 0
   while repi_i < pe.ret_epis.length() {
     let ep = pe.ret_epis[repi_i]

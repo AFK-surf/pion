@@ -58,6 +58,7 @@ fn pir_emit_fn_ref(pe : PirEmit, key : String, _sp : Span, fn_ty : Ty) -> QbeVal
   }
   let fd = fi.decl
   let wrap_pre = "$pion_" + g.pkg_prefix + "wrap_"
+  // Note: `lm`/`em` branches are pre-wired for future static method refs (`Type::method`).
   let (wrap_kind, wrap_name) = if fd.receiver_type.length() > 0 {
     if cpkg == g.tc.pkg_name {
       ("lm", qbe_mangle_qual_sym(fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
@@ -271,6 +272,9 @@ fn pir_add_noescape_cand(
     fd.receiver_type + "::" + fd.name
   } else {
     fd.name
+  }
+  if !pir_same_file_allowed(g, g.tc.pkg_name, item) {
+    return
   }
   let key = "fn:" + l_gq(g.tc.pkg_name, item)
   match pir_lower_fn_cached(lg, g.tc, fd, finfo, key) {
@@ -643,10 +647,39 @@ fn pir_try_beta_reduce_call(
     subst.set(cap_n, cap_n)
     ci = ci + 1
   }
-  let id = ctx.next_id
-  ctx.next_id = id + 1
-  let pfx = "__clo" + id.to_string() + "_"
+  let mut forwarded_dest = false
+  if dest.length() > 0 && !is_assign {
+    match norm_body.tail {
+      Some(LVar(orig_rv, rty)) => {
+        let mut is_param = false
+        let mut pj = 0
+        while pj < cparams.length() {
+          if cparams[pj].0 == orig_rv {
+            is_param = true
+            break
+          }
+          pj = pj + 1
+        }
+        if !is_param &&
+          ty_compat_eq(ty, rty) &&
+          !subst.contains(orig_rv) &&
+          pir_count_var_defs_block(norm_body, orig_rv) == 1 &&
+          pir_has_top_level_immut_def(norm_body, orig_rv, ty) {
+          subst.set(orig_rv, dest)
+          forwarded_dest = true
+        }
+      }
+      _ => ()
+    }
+  }
+  let cparam_names : Array[String] = []
   let mut pi = 0
+  while pi < cparams.length() {
+    cparam_names.push(cparams[pi].0)
+    pi = pi + 1
+  }
+  let pfx = pir_alloc_fresh_prefix(ctx, "__clo", norm_body, cparam_names, subst)
+  pi = 0
   while pi < cparams.length() {
     let (pname, pty) = cparams[pi]
     match args[pi] {
@@ -661,7 +694,7 @@ fn pir_try_beta_reduce_call(
     out.push(ren.stmts[si])
     si = si + 1
   }
-  if dest.length() > 0 {
+  if dest.length() > 0 && !forwarded_dest {
     let res_e = match ren.tail {
       Some(te) => te
       None => LLit("unit", "()", TUnit)
@@ -723,9 +756,37 @@ fn pir_beta_reduce_block(
         let narms : Array[LArm] = []
         let mut j = 0
         while j < arms.length() {
+          let arm_pat = arms[j].pat
+          let mut arm_subst = clo_subst
+          if clo_subst.length() > 0 {
+            let ks = clo_subst.keys()
+            let mut shadowed = false
+            let mut ki = 0
+            while ki < ks.length() {
+              if pir_pat_binds_var(arm_pat, ks[ki]) {
+                shadowed = true
+                break
+              }
+              ki = ki + 1
+            }
+            if shadowed {
+              let filtered : Map[String, LExpr] = Map([])
+              ki = 0
+              while ki < ks.length() {
+                if !pir_pat_binds_var(arm_pat, ks[ki]) {
+                  match clo_subst.get(ks[ki]) {
+                    Some(v) => filtered.set(ks[ki], v)
+                    None => ()
+                  }
+                }
+                ki = ki + 1
+              }
+              arm_subst = filtered
+            }
+          }
           narms.push(LArm::{
-            pat: arms[j].pat,
-            body: pir_beta_reduce_block(ctx, arms[j].body, clo_subst),
+            pat: arm_pat,
+            body: pir_beta_reduce_block(ctx, arms[j].body, arm_subst),
           })
           j = j + 1
         }
@@ -798,14 +859,18 @@ fn pir_emit_closure_body(
   let pre_mut_vars : Map[String, Bool] = Map([])
   let pre_if_writes : Map[String, Int] = Map([])
   pir_collect_mut_vars_block(body, pre_mut_vars, pre_if_writes)
-  let inl_ctx = PirInlineCtx::{
-    g: g,
-    lg: pe.lg,
-    caller_cost: pir_block_cost(body),
-    next_id: 0,
-    budget_used: 0,
-    stack: [pe.lfn.key],
+  let clo_extra_names : Array[String] = []
+  let mut cni = 0
+  while cni < params.length() {
+    clo_extra_names.push(params[cni].0)
+    cni = cni + 1
   }
+  cni = 0
+  while cni < caps.length() {
+    clo_extra_names.push(caps[cni].0)
+    cni = cni + 1
+  }
+  let inl_ctx = pir_new_inline_ctx_for_block(g, pe.lg, body, clo_extra_names, [pe.lfn.key])
   let inlined_body = pir_opt_inline_block(inl_ctx, body, pre_mut_vars, 0)
   let mut_vars = if inl_ctx.next_id > 0 {
     let mv : Map[String, Bool] = Map([])
@@ -817,6 +882,7 @@ fn pir_emit_closure_body(
   }
   let opt_body = pir_opt_rotate_block(inlined_body, mut_vars)
   let noesc_locals = pir_collect_noescape_local_clos(g, pe.lg, opt_body, mut_vars)
+  let noesc_aggs = pir_collect_noescape_local_aggs(g, pe.lg, opt_body, mut_vars)
 
   let c_lparams : Array[LParam] = []
   let mut pi = 0
@@ -845,6 +911,7 @@ fn pir_emit_closure_body(
     is_sret: false,
     is_clo_ret: true,
     noescape_local_clos: noesc_locals,
+    noescape_local_aggs: noesc_aggs,
     mut_vars: mut_vars,
     ssa_vals: Map([]),
     slots: Map([]),
@@ -899,36 +966,7 @@ fn pir_emit_closure_body(
     pi = pi + 1
   }
 
-  pir_push_rc_scope(cpe)
-  let fn_flat_cleanup : Array[String] = []
-  let fn_eph_cleanup : Array[String] = []
-  let tail_flat_opt = pir_emit_stmts_seq(cpe, opt_body.stmts, opt_body.tail, fn_flat_cleanup, fn_eph_cleanup)
-  if !g.block_term {
-    match tail_flat_opt {
-      Some((tname, arr_temps)) => {
-        let mut ti = 0
-        while ti < arr_temps.length() {
-          cpe.rc_scopes[cpe.rc_scopes.length() - 1].push(PirRcVar::{
-            name: "__ftmp",
-            ty: arr_temps[ti].1,
-            is_slot: false,
-            reg_or_slot: arr_temps[ti].0,
-          })
-          ti = ti + 1
-        }
-        pir_emit_return_expr(cpe, opt_body.tail)
-        cpe.flat_elem_ptrs.remove(tname)
-      }
-      None => pir_emit_return_expr(cpe, opt_body.tail)
-    }
-  } else {
-    match tail_flat_opt {
-      Some((tname, _)) => cpe.flat_elem_ptrs.remove(tname)
-      None => ()
-    }
-  }
-  pir_clear_flat_field_vals(cpe, fn_flat_cleanup)
-  pir_clear_ephemeral_borrows(cpe, fn_eph_cleanup)
+  pir_emit_fn_body_tail_return(cpe, opt_body)
   let mut repi_i = 0
   while repi_i < cpe.ret_epis.length() {
     let ep = cpe.ret_epis[repi_i]
