@@ -1115,6 +1115,151 @@ fn p3_closures_suite(n : Int) -> String {
     esc_out + "|" + ho_res.to_string() + "|" + ti.to_string() + ":" + ts + "|" + fp_res.to_string()
 }
 
+// --- P3-2: Local closure beta-reduction, tail LSIf/LIte/LSMatch return-forwarding,
+//     scalar-elem tuple tail borrow, transitive .shr leaf inlining, and 24B immortal
+//     stack non-escaping immutable struct / >8B Tuple / boxed Option::Some ---
+struct P32Color { r : Float; g : Float; b : Float; a : Float }
+struct P32Rec { tag : String; x : Double; y : Double }
+struct P32Node { live : Bool; gen : Int; name : String }
+
+fn p32_w16(v : Int) -> Int { v & 0xFFFF }
+fn p32_div255(v : Int) -> Int { p32_w16(p32_w16(v + 255) >> 8) }
+fn p32_mul16(a : Int, b : Int) -> Int { p32_w16(a * b) }
+
+fn p32_spring_at(r : Double, t : Double) -> (Double, Double) {
+  if r > 1.0 {
+    (r * t + 0.5, r - t)
+  } else if r == 1.0 {
+    (t * 2.0, t + 1.0)
+  } else {
+    (r + t, r * t)
+  }
+}
+
+fn p32_live_node(nodes : Array[P32Node], at : Int, gen : Int) -> Option[P32Node] {
+  if at < 0 || at >= nodes.length() {
+    return Option::None
+  }
+  let n = nodes[at]
+  if n.live && n.gen == gen {
+    Some(n)
+  } else {
+    Option::None
+  }
+}
+
+fn p32_match_tail_rc(opt : Option[String], pfx : String) -> String {
+  match opt {
+    Some(s) => s + "!"
+    None => pfx + "_none"
+  }
+}
+
+fn p32_read_rec(r : P32Rec) -> Int {
+  r.tag.length() + (r.x * 10.0) as Int + (r.y * 10.0) as Int
+}
+
+fn p32_read_opt_d(o : Option[Double]) -> Int {
+  match o {
+    Some(v) => (v * 10.0) as Int
+    None => -7
+  }
+}
+
+fn p32_read_tup2(t : (Double, Double)) -> Int {
+  ((t.0 + t.1) * 10.0) as Int
+}
+
+fn p32_escape_top_match(o : Option[Double]) -> Option[Double] {
+  match o {
+    x => x
+  }
+}
+
+fn p32_apply_match_shadow(opt : Option[Int], f : (Int) -> Int) -> Int {
+  match opt {
+    Some(f) => f + 100
+    None => f(7)
+  }
+}
+
+fn p32_sroa_suite(n : Int) -> String {
+  // 1. Local non-escaping closure beta-reduction + sret tuple fusion
+  let x_at = fn(t : Double) -> (Double, Double) { p32_spring_at(1.5, t) }
+  let mut sp_acc = 0.0
+  let mut i = 0
+  while i < n {
+    let (x, v) = x_at(i.to_double() * 0.25)
+    sp_acc = sp_acc + x + v
+    i = i + 1
+  }
+  let (x1, v1) = p32_spring_at(1.0, 2.0)
+  let (x2, v2) = p32_spring_at(0.5, 2.0)
+  sp_acc = sp_acc + x1 + v1 + x2 + v2
+  // 2. Transitive .shr leaf inlining
+  let mut b_acc = 0
+  i = 0
+  while i < n {
+    b_acc = b_acc + p32_w16(p32_div255(p32_mul16(i * 17, 193)))
+    i = i + 1
+  }
+  // 3. Borrowed Array.get into scalar-elem LTuple tail
+  let gfa : Array[P32Color] = [
+    P32Color::{ r: 0.25.to_float(), g: 0.5.to_float(), b: 0.75.to_float(), a: 1.0.to_float() },
+    P32Color::{ r: 1.0.to_float(), g: 0.5.to_float(), b: 0.25.to_float(), a: 0.5.to_float() },
+  ]
+  let gba : Array[P32Color] = [
+    P32Color::{ r: 0.1.to_float(), g: 0.2.to_float(), b: 0.3.to_float(), a: 0.4.to_float() },
+    P32Color::{ r: 0.5.to_float(), g: 0.4.to_float(), b: 0.3.to_float(), a: 0.2.to_float() },
+  ]
+  let mut g_acc = 0.0.to_float()
+  i = 0
+  while i < 4 {
+    let tf = (i.to_double() * 0.25).to_float()
+    let (rf, gf, bf, af) = if i == 0 {
+      (tf, tf, tf, tf)
+    } else {
+      let g1 = gfa[i & 1]
+      let g2 = gba[i & 1]
+      (tf * g1.r + g2.r, tf * g1.g + g2.g, tf * g1.b + g2.b, tf * g1.a + g2.a)
+    }
+    g_acc = g_acc + rf + gf + bf + af
+    i = i + 1
+  }
+  // 4. Tail LIte & LSMatch RC move-return
+  let nodes : Array[P32Node] = [
+    P32Node::{ live: true, gen: 3, name: "a" + "b" },
+    P32Node::{ live: false, gen: 3, name: "dead" },
+  ]
+  let n_hit = match p32_live_node(nodes, 0, 3) { Some(nd) => nd.name; None => "x" }
+  let n_miss = match p32_live_node(nodes, 1, 3) { Some(nd) => nd.name; None => "none" }
+  let m_hit = p32_match_tail_rc(Some("ok" + "1"), "p")
+  let m_miss = p32_match_tail_rc(None, "p")
+  // 5. 24B immortal stack non-escaping struct (with computed + borrowed RC fields in loop),
+  //    >8B Tuple, boxed Option::Some, plus escaping top-LPVar match check
+  let mut st_acc = 0
+  let base_s = "rec" + "_"
+  i = 0
+  while i < n {
+    let r = P32Rec::{ tag: base_s + i.to_string(), x: i.to_double(), y: 0.5 }
+    let o : Option[Double] = Some(i.to_double() + 0.2)
+    let t = (i.to_double(), 0.3)
+    st_acc = st_acc + p32_read_rec(r) + p32_read_opt_d(o) + p32_read_tup2(t)
+    st_acc = st_acc + p32_read_rec(P32Rec::{ tag: base_s, x: 1.0, y: 2.0 })
+    st_acc = st_acc + p32_read_opt_d(Some(3.5))
+    i = i + 1
+  }
+  let esc_o = p32_escape_top_match(Some(9.5))
+  let esc_v = p32_read_opt_d(esc_o)
+  // 6. PR #414 Nit 1: LSMatch arm pattern shadowing beta-reduced closure param
+  let sh_a = p32_apply_match_shadow(Some(5), fn(x : Int) -> Int { x * 3 })
+  let sh_b = p32_apply_match_shadow(None, fn(x : Int) -> Int { x * 3 })
+  ((sp_acc * 100.0) as Int).to_string() + "|" + b_acc.to_string() + "|" +
+    ((g_acc.to_double() * 100.0) as Int).to_string() + "|" +
+    n_hit + "," + n_miss + "," + m_hit + "," + m_miss + "|" +
+    st_acc.to_string() + "," + esc_v.to_string() + "|" + sh_a.to_string() + "," + sh_b.to_string()
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -1187,6 +1332,7 @@ pub fn main(world : World) -> Int {
   io_println(world, "p24b_u4:" + p24b_even_div_and_unroll4(0))
   io_println(world, "p31_clo:" + p3_closures_suite(25))
   io_println(world, "p31_fnref:" + p3_fnref_peq_suite())
+  io_println(world, "p32_sroa:" + p32_sroa_suite(30))
   0
 }
 PION

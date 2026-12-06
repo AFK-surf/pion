@@ -1752,6 +1752,8 @@ test "p3_1 pir closures stack-alloc beta-reduction and escaping rc" {
     #|  sum
     #|}
     #|fn add_one(x : Int) -> Int { x + 1 }
+    #|pub fn ret_zero_cap() -> (Int) -> Int { fn(a : Int) -> Int { a * 3 } }
+    #|pub fn ret_fnref() -> (Int) -> Int { add_one }
     #|pub fn zero_cap_and_fnref(x : Int) -> Int {
     #|  let f0 = fn(a : Int) -> Int { a * 3 }
     #|  let f1 : (Int) -> Int = add_one
@@ -1842,4 +1844,179 @@ test "p3_1 pir closures stack-alloc beta-reduction and escaping rc" {
   assert_true(esc_allocs >= 2, "escaping_rc_closure must heap-allocate CBox + closure env")
   // Verify Wasm32 lowering produces valid bytecode for stack + escaping + 0-cap + named fn-ref closures.
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-1 closures must compile")
+}
+
+///|
+test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-tuple" {
+  let src =
+    #|struct Vec4 { r : Float; g : Float; b : Float; a : Float }
+    #|struct PairRC { tag : String; x : Double; y : Double }
+    #|struct MutBox { mut v : Int; tag : String }
+    #|struct LiveN { live : Bool; gen : Int; tag : String }
+    #|fn w16(v : Int) -> Int { v & 0xFFFF }
+    #|fn div255(v : Int) -> Int { w16(w16(v + 255) >> 8) }
+    #|fn mul16(a : Int, b : Int) -> Int { w16(a * b) }
+    #|pub fn hot_blend_loop(xs : FixedArray[Int], n : Int, ia : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    acc = acc + w16(div255(mul16(xs[i], ia)))
+    #|    i += 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn grad_borrow_tuple(gf_arr : Array[Vec4], gb_arr : Array[Vec4], gi : Int, t : Float, flag : Bool) -> Float {
+    #|  let (rf, gf, bf, af) = if flag {
+    #|    (t, t, t, t)
+    #|  } else {
+    #|    let g1 = gf_arr[gi]
+    #|    let g2 = gb_arr[gi]
+    #|    (t * g1.r + g2.r, t * g1.g + g2.g, t * g1.b + g2.b, t * g1.a + g2.a)
+    #|  }
+    #|  rf + gf + bf + af
+    #|}
+    #|pub fn spring_pair_tail(r : Double, t : Double) -> (Double, Double) {
+    #|  if r > 1.0 {
+    #|    (r * t, r + t)
+    #|  } else if r == 1.0 {
+    #|    (t + 1.0, t - 1.0)
+    #|  } else {
+    #|    (r - t, r * 2.0)
+    #|  }
+    #|}
+    #|pub fn spring_local_clo_driver(r : Double, n : Int) -> Double {
+    #|  let x_at = fn(t : Double) -> (Double, Double) { spring_pair_tail(r, t) }
+    #|  let mut acc = 0.0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let (x, v) = x_at(i.to_double() * 0.1)
+    #|    acc = acc + x + v
+    #|    i += 1
+    #|  }
+    #|  let (lx, _) = x_at(1.5)
+    #|  acc + lx
+    #|}
+    #|pub fn live_node_lite_tail(nodes : Array[LiveN], at : Int, gen : Int) -> Option[LiveN] {
+    #|  if at < 0 || at >= nodes.length() {
+    #|    return Option::None
+    #|  }
+    #|  let n = nodes[at]
+    #|  if n.live && n.gen == gen {
+    #|    Some(n)
+    #|  } else {
+    #|    Option::None
+    #|  }
+    #|}
+    #|fn read_pair_rc(p : PairRC) -> Double {
+    #|  p.x + p.y + p.tag.length().to_double()
+    #|}
+    #|fn read_opt_d(o : Option[Double]) -> Double {
+    #|  match o {
+    #|    Some(v) => v * 2.0
+    #|    None => -1.0
+    #|  }
+    #|}
+    #|fn read_big_tup(t : (Double, Double)) -> Double {
+    #|  t.0 + t.1
+    #|}
+    #|pub fn stack_aggs_noescape(s : String, k : Double) -> Double {
+    #|  let p = PairRC::{ tag: s + "!", x: k, y: k + 1.0 }
+    #|  let o : Option[Double] = Some(k + 2.0)
+    #|  let t = (k + 3.0, k + 4.0)
+    #|  let r1 = read_pair_rc(p) + read_opt_d(o) + read_big_tup(t)
+    #|  let r2 = read_pair_rc(PairRC::{ tag: s, x: 1.0, y: 2.0 }) + read_opt_d(Some(5.0))
+    #|  r1 + r2
+    #|}
+    #|pub fn stack_agg_escaping(s : String, k : Double) -> PairRC {
+    #|  let p = PairRC::{ tag: s, x: k, y: k }
+    #|  let q = p
+    #|  q
+    #|}
+    #|pub fn stack_agg_mut_struct(s : String, k : Int) -> Int {
+    #|  let m = MutBox::{ v: k, tag: s }
+    #|  m.v = m.v + 1
+    #|  m.v
+    #|}
+    #|fn apply_match_shadow(opt : Option[Int], f : (Int) -> Int) -> Int {
+    #|  match opt {
+    #|    Some(f) => f + 100
+    #|    None => f(7)
+    #|  }
+    #|}
+    #|pub fn match_shadow_driver(opt : Option[Int], k : Int) -> Int {
+    #|  apply_match_shadow(opt, fn(x : Int) -> Int { x + k })
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("p32_sroa", ["p32_sroa.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits, falls) = qbe_pir_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  qbe_set_pir_enabled(prev)
+  assert_true(falls == 0, "falls=" + falls.to_string())
+  assert_true(hits >= 14, "hits=" + hits.to_string())
+
+  let mut cur_fn = ""
+  let mut blend_div_calls = 0
+  let mut grad_rc = 0
+  let mut grad_alloc = 0
+  let mut spring_pair_alloc = 0
+  let mut spring_drv_alloc = 0
+  let mut spring_drv_rc = 0
+  let mut live_rc_inc = 0
+  let mut stack_noesc_alloc = 0
+  let mut stack_noesc_hdr3 = 0
+  let mut esc_alloc = 0
+  let mut mut_alloc = 0
+  let lines = res_nat.ssa.split("\n")
+  let mut li = 0
+  while li < lines.length() {
+    let ln = lines[li]
+    if starts_with_str(ln, "export function ") || starts_with_str(ln, "function ") {
+      cur_fn = ln
+    } else {
+      if cur_fn.contains("hot_blend_loop(") && (ln.contains("_fn_div255(") || ln.contains("_fn_w16(")) {
+        blend_div_calls = blend_div_calls + 1
+      }
+      if cur_fn.contains("grad_borrow_tuple(") {
+        if ln.contains("$pion_rc_inc") || ln.contains("$pion_rc_dec") { grad_rc = grad_rc + 1 }
+        if ln.contains("$pion_alloc_uninit") { grad_alloc = grad_alloc + 1 }
+      }
+      if cur_fn.contains("spring_pair_tail(") && ln.contains("$pion_alloc_uninit") {
+        spring_pair_alloc = spring_pair_alloc + 1
+      }
+      if cur_fn.contains("spring_local_clo_driver(") {
+        if ln.contains("$pion_alloc_uninit") { spring_drv_alloc = spring_drv_alloc + 1 }
+        if ln.contains("$pion_rc_dec") { spring_drv_rc = spring_drv_rc + 1 }
+      }
+      if cur_fn.contains("live_node_lite_tail(") && ln.contains("$pion_rc_inc") {
+        live_rc_inc = live_rc_inc + 1
+      }
+      if cur_fn.contains("stack_aggs_noescape(") {
+        if ln.contains("$pion_alloc_uninit") { stack_noesc_alloc = stack_noesc_alloc + 1 }
+        if ln.contains("storeh 3,") { stack_noesc_hdr3 = stack_noesc_hdr3 + 1 }
+      }
+      if cur_fn.contains("stack_agg_escaping(") && ln.contains("$pion_alloc_uninit") {
+        esc_alloc = esc_alloc + 1
+      }
+      if cur_fn.contains("stack_agg_mut_struct(") && ln.contains("$pion_alloc_uninit") {
+        mut_alloc = mut_alloc + 1
+      }
+    }
+    li = li + 1
+  }
+  assert_true(blend_div_calls == 0, "blend_div_calls=" + blend_div_calls.to_string())
+  assert_true(grad_rc == 0, "grad_rc=" + grad_rc.to_string())
+  assert_true(grad_alloc == 0, "grad_alloc=" + grad_alloc.to_string())
+  assert_true(spring_pair_alloc == 0, "spring_pair_alloc=" + spring_pair_alloc.to_string())
+  assert_true(spring_drv_alloc == 0, "spring_drv_alloc=" + spring_drv_alloc.to_string())
+  assert_true(spring_drv_rc == 0, "spring_drv_rc=" + spring_drv_rc.to_string())
+  assert_true(live_rc_inc == 1, "live_rc_inc=" + live_rc_inc.to_string())
+  assert_true(stack_noesc_alloc == 0, "stack_noesc_alloc=" + stack_noesc_alloc.to_string())
+  assert_true(stack_noesc_hdr3 >= 5, "stack_noesc_hdr3=" + stack_noesc_hdr3.to_string())
+  assert_true(esc_alloc >= 1, "esc_alloc=" + esc_alloc.to_string())
+  assert_true(mut_alloc >= 1, "mut_alloc=" + mut_alloc.to_string())
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-2 SROA/stack-agg must compile")
 }
