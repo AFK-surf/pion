@@ -68,8 +68,12 @@ if shard_arg:
     si, sn = int(m.group(1)), int(m.group(2))
     if sn < 1 or si < 0 or si >= sn:
         sys.exit("run-e2e-parallel: invalid --shard %s" % shard_arg)
-    # Strided assignment on the LPT-ordered list balances heavy suites evenly.
-    cmds = [c for idx, c in enumerate(cmds) if idx % sn == si]
+    # Snake (zig-zag) assignment on the LPT-ordered list balances heavy suites
+    # evenly across shards (0..sn-1, sn-1..0, ...) without biasing shard 0.
+    def shard_of(idx, total):
+        pos = idx % (2 * total)
+        return pos if pos < total else (2 * total - 1 - pos)
+    cmds = [c for idx, c in enumerate(cmds) if shard_of(idx, sn) == si]
 
 def name_of(cmd):
     m = re.search(r"([A-Za-z0-9_.-]+/(?:e2e|tests)/[A-Za-z0-9_.-]+/run_[A-Za-z0-9_]+\.sh|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/run_[A-Za-z0-9_]+\.sh|scripts/[A-Za-z0-9_.-]+\.sh)", cmd)
