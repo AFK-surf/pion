@@ -1946,6 +1946,29 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
     #|pub fn match_shadow_driver(opt : Option[Int], k : Int) -> Int {
     #|  apply_match_shadow(opt, fn(x : Int) -> Int { x + k })
     #|}
+    #|pub fn decode_6way_lite(k : Int) -> Int {
+    #|  if k == 0 { 23 } else if k == 1 { 15 } else if k == 2 { 17 } else if k == 3 { 19 } else if k == 4 { 41 } else if k == 5 { 37 } else { 0 }
+    #|}
+    #|pub fn tail_if_tuple_live(a : Int, b : Int, flag : Bool) -> Int {
+    #|  let t = (a + 1, b + 2, a + b)
+    #|  let (x, _, _) = t
+    #|  if flag { x + t.1 } else { x + t.2 }
+    #|}
+    #|pub fn tail_match_tuple_live(a : Int, b : Int, opt : Option[Int]) -> Int {
+    #|  let t = (a + 1, b + 2, a + b)
+    #|  let (x, _, _) = t
+    #|  match opt {
+    #|    Some(k) => x + t.1 + k
+    #|    None => x + t.2
+    #|  }
+    #|}
+    #|pub fn local_clo_name_clash(k : Int) -> Int {
+    #|  let __clo0_a = k + 100
+    #|  let __clo1_a = k + 200
+    #|  let f = fn(a : Int) -> Int { a + 1 }
+    #|  let r = f(k)
+    #|  r + __clo0_a + __clo1_a
+    #|}
   let prev = qbe_pir_is_enabled()
   qbe_set_pir_enabled(true)
   let cr = check_source_files_full("p32_sroa", ["p32_sroa.pion"], [src])
@@ -1956,7 +1979,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
   qbe_set_pir_enabled(prev)
   assert_true(falls == 0, "falls=" + falls.to_string())
-  assert_true(hits >= 14, "hits=" + hits.to_string())
+  assert_true(hits >= 18, "hits=" + hits.to_string())
 
   let mut cur_fn = ""
   let mut blend_div_calls = 0
@@ -1970,6 +1993,7 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   let mut stack_noesc_hdr3 = 0
   let mut esc_alloc = 0
   let mut mut_alloc = 0
+  let mut decode_jtbl = 0
   let lines = res_nat.ssa.split("\n")
   let mut li = 0
   while li < lines.length() {
@@ -2004,6 +2028,9 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
       if cur_fn.contains("stack_agg_mut_struct(") && ln.contains("$pion_alloc_uninit") {
         mut_alloc = mut_alloc + 1
       }
+      if cur_fn.contains("decode_6way_lite(") && ln.contains("jtbl ") {
+        decode_jtbl = decode_jtbl + 1
+      }
     }
     li = li + 1
   }
@@ -2018,5 +2045,54 @@ test "p3_2 pir sroa stack-agg tail-return local-clo-beta leaf-inline and borrow-
   assert_true(stack_noesc_hdr3 >= 5, "stack_noesc_hdr3=" + stack_noesc_hdr3.to_string())
   assert_true(esc_alloc >= 1, "esc_alloc=" + esc_alloc.to_string())
   assert_true(mut_alloc >= 1, "mut_alloc=" + mut_alloc.to_string())
+  assert_true(decode_jtbl >= 1, "decode_6way_lite must preserve jtbl, got " + decode_jtbl.to_string())
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P3-2 SROA/stack-agg must compile")
+
+  // Declaration-order independence of transitive leaf inline candidate cache:
+  // moving `prime` before vs after `hot` must produce identical SSA for `hot`.
+  let chain =
+    #|fn f10(x : Int) -> Int { x + 10 }
+    #|fn f9(x : Int) -> Int { f10(x + 9) }
+    #|fn f8(x : Int) -> Int { f9(x + 8) }
+    #|fn f7(x : Int) -> Int { f8(x + 7) }
+    #|fn f6(x : Int) -> Int { f7(x + 6) }
+    #|fn f5(x : Int) -> Int { f6(x + 5) }
+    #|fn f4(x : Int) -> Int { f5(x + 4) }
+    #|fn f3(x : Int) -> Int { f4(x + 3) }
+    #|fn f2(x : Int) -> Int { f3(x + 2) }
+    #|fn f1(x : Int) -> Int { f2(x + 1) }
+  let prime_fn = "pub fn prime(x : Int) -> Int { f1(x) }\n"
+  let hot_fn = "pub fn hot(x : Int) -> Int { let mut s = 0; let mut i = 0; while i < 10 { s = s + f1(x + i); i = i + 1 }; s }\n"
+  let prev2 = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_a = check_source_files_full("p32_ord", ["ord.pion"], [chain + "\n" + prime_fn + hot_fn])
+  let ssa_a = emit_qbe_package_with_tc_target(cr_a.pkg, cr_a.tc, true, "").ssa
+  let cr_b = check_source_files_full("p32_ord", ["ord.pion"], [chain + "\n" + hot_fn + prime_fn])
+  let ssa_b = emit_qbe_package_with_tc_target(cr_b.pkg, cr_b.tc, true, "").ssa
+  qbe_set_pir_enabled(prev2)
+  let extract_fn = fn(ssa : String, hdr : String) -> String {
+    let ls = ssa.split("\n")
+    let sb = StringBuilder()
+    let mut on = false
+    let mut k = 0
+    while k < ls.length() {
+      let l = ls[k]
+      if l.contains(hdr) {
+        on = true
+      }
+      if on {
+        sb.write_string(l)
+        sb.write_char('\n')
+        if l == "}" {
+          break
+        }
+      }
+      k = k + 1
+    }
+    sb.to_string()
+  }
+  let hot_a = extract_fn(ssa_a, "fn_hot(")
+  let hot_b = extract_fn(ssa_b, "fn_hot(")
+  assert_true(hot_a.length() > 20, "hot_a empty")
+  assert_true(hot_a == hot_b, "inline candidate cache must be declaration-order independent:\n--- A ---\n" + hot_a + "\n--- B ---\n" + hot_b)
 }

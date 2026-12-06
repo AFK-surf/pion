@@ -1254,10 +1254,54 @@ fn p32_sroa_suite(n : Int) -> String {
   // 6. PR #414 Nit 1: LSMatch arm pattern shadowing beta-reduced closure param
   let sh_a = p32_apply_match_shadow(Some(5), fn(x : Int) -> Int { x * 3 })
   let sh_b = p32_apply_match_shadow(None, fn(x : Int) -> Int { x * 3 })
+  // 7. PR #415 R2 regressions: tail LSIf/LSMatch tuple liveness, generated-name clash, 6-way LIte
+  let t_if = p32_tail_if_tuple_live(10, 20, true) * 100 + p32_tail_if_tuple_live(10, 20, false)
+  let t_m = p32_tail_match_tuple_live(10, 20, Some(7)) * 100 + p32_tail_match_tuple_live(10, 20, None)
+  let nc = p32_local_clo_name_clash(3)
+  let d6 = p32_decode_6way(0) + p32_decode_6way(4) + p32_decode_6way(5) + p32_decode_6way(9)
   ((sp_acc * 100.0) as Int).to_string() + "|" + b_acc.to_string() + "|" +
     ((g_acc.to_double() * 100.0) as Int).to_string() + "|" +
     n_hit + "," + n_miss + "," + m_hit + "," + m_miss + "|" +
-    st_acc.to_string() + "," + esc_v.to_string() + "|" + sh_a.to_string() + "," + sh_b.to_string()
+    st_acc.to_string() + "," + esc_v.to_string() + "|" + sh_a.to_string() + "," + sh_b.to_string() + "|" +
+    t_if.to_string() + "," + t_m.to_string() + "," + nc.to_string() + "," + d6.to_string()
+}
+
+fn p32_tail_if_tuple_live(a : Int, b : Int, flag : Bool) -> Int {
+  let t = (a + 1, b + 2, a + b)
+  let (x, _, _) = t
+  if flag {
+    x + t.1
+  } else {
+    x + t.2
+  }
+}
+
+fn p32_tail_match_tuple_live(a : Int, b : Int, opt : Option[Int]) -> Int {
+  let t = (a + 1, b + 2, a + b)
+  let (x, _, _) = t
+  match opt {
+    Some(k) => x + t.1 + k
+    None => x + t.2
+  }
+}
+
+fn p32_inl_helper(a : Int) -> Int {
+  let f = fn(b : Int) -> Int { b + a }
+  f(a + 2)
+}
+
+fn p32_local_clo_name_clash(k : Int) -> Int {
+  let __clo0_a = k + 100
+  let __clo1_a = k + 200
+  let __inl0_a = k + 300
+  let f = fn(a : Int) -> Int { a + 1 }
+  let r = f(k)
+  let r2 = p32_inl_helper(k)
+  r + r2 + __clo0_a + __clo1_a + __inl0_a
+}
+
+fn p32_decode_6way(k : Int) -> Int {
+  if k == 0 { 23 } else if k == 1 { 15 } else if k == 2 { 17 } else if k == 3 { 19 } else if k == 4 { 41 } else if k == 5 { 37 } else { 0 }
 }
 
 pub fn main(world : World) -> Int {
