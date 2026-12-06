@@ -747,10 +747,16 @@ PION_SHARD=2/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run
 PION_SHARD=3/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"
 PION_SHARD=4/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC"
+# P144 unit/workspace chunk action cache (4 shards) + cas_orphan + p124_arm64_win = 6 consecutive entries so
+# strided 6-shard Linux CI gives every shard at most one heavy suite (zero core-test/p124/p144 collision).
+PION_SHARD=0/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+PION_SHARD=1/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+PION_SHARD=2/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_e2e.sh" "$PIONC"
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC"
+PION_SHARD=3/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/run_e2e.sh" "$PIONC"
@@ -824,7 +830,6 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p32c_abi_fp_stack/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p33b_incremental_cas/run_e2e.sh" "$PIONC"
 # P142: link-level early cutoff (byte-identical objects reuse the executable; shifted panic lines relink).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p142_link_content_cutoff/run_e2e.sh" "$PIONC"
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
 # P35-A: second-class `mut` parameters, `mut self`, `#verify` rules and runtime checks (native + ASan/LSan + Wasm32, cross-package `[verify]`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p35a_verify_mut/run_e2e.sh" "$PIONC"
 # Package-level `[no_io]` / `[render_thread] enabled = true` zero-`World` gate (check/fmt/lint/test/run).
