@@ -393,4 +393,410 @@ OUT_N="$("$TMP_DIR/t5_entry/run_nomain")"
 echo "#5 --no-main -> $OUT_N"
 [ "$OUT_N" = "nomain=12" ]
 
+# ----------------------------------------------------------------------------
+# 7. --init-symbol <name>: validation, standalone vs workspace member stability,
+#    transitive dep const init + idempotency, CAS isolation, unit-mode, cdylib, wasm32
+# ----------------------------------------------------------------------------
+mkdir -p "$TMP_DIR/t6_init"
+
+# Validation errors
+if "$PIONC" build --no-main --init-symbol 2>"$TMP_DIR/t6_init/err_missing"; then
+  echo "FAIL: missing --init-symbol value should fail" >&2; exit 1
+fi
+grep -q "requires a symbol name" "$TMP_DIR/t6_init/err_missing"
+
+if "$PIONC" build --no-main --init-symbol= --emit-staticlib "$TMP_DIR/t6_init/bad.a" "$TMP_DIR/t5_entry/app.pion" 2>"$TMP_DIR/t6_init/err_empty"; then
+  echo "FAIL: empty --init-symbol= should fail" >&2; exit 1
+fi
+grep -q "invalid --init-symbol" "$TMP_DIR/t6_init/err_empty"
+
+if "$PIONC" build --no-main --init-symbol 123bad --emit-staticlib "$TMP_DIR/t6_init/bad.a" "$TMP_DIR/t5_entry/app.pion" 2>"$TMP_DIR/t6_init/err_ident"; then
+  echo "FAIL: invalid --init-symbol should fail" >&2; exit 1
+fi
+grep -q "invalid --init-symbol" "$TMP_DIR/t6_init/err_ident"
+
+if "$PIONC" build --no-main --init-symbol pion_pkg_bad --emit-staticlib "$TMP_DIR/t6_init/bad.a" "$TMP_DIR/t5_entry/app.pion" 2>"$TMP_DIR/t6_init/err_res"; then
+  echo "FAIL: reserved prefix --init-symbol should fail" >&2; exit 1
+fi
+grep -q "reserved compiler-internal prefix" "$TMP_DIR/t6_init/err_res"
+
+if "$PIONC" build --init-symbol main --emit-staticlib "$TMP_DIR/t6_init/bad.a" "$TMP_DIR/t5_entry/app.pion" 2>"$TMP_DIR/t6_init/err_eq_main"; then
+  echo "FAIL: --init-symbol main without --no-main should fail" >&2; exit 1
+fi
+grep -q "cannot equal the entry symbol" "$TMP_DIR/t6_init/err_eq_main"
+
+if "$PIONC" build --entry-symbol my_e --init-symbol my_e --emit-staticlib "$TMP_DIR/t6_init/bad.a" "$TMP_DIR/t5_entry/app.pion" 2>"$TMP_DIR/t6_init/err_eq_ent"; then
+  echo "FAIL: --init-symbol == --entry-symbol should fail" >&2; exit 1
+fi
+grep -q "cannot equal the entry symbol" "$TMP_DIR/t6_init/err_eq_ent"
+
+if "$PIONC" build --target wasm32 --wasm-plugin --init-symbol pion_plugin_alloc "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad.wasm" 2>"$TMP_DIR/t6_init/err_wplug"; then
+  echo "FAIL: --init-symbol colliding with --wasm-plugin export should fail" >&2; exit 1
+fi
+grep -q "reserved Wasm32 export" "$TMP_DIR/t6_init/err_wplug"
+
+for BAD_PFX in pion_const_boot pion_eq_boot pion_freeze_boot pion_consts_inited pion_init_consts_body; do
+  if "$PIONC" build --no-main --init-symbol "$BAD_PFX" "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_$BAD_PFX" 2>"$TMP_DIR/t6_init/err_$BAD_PFX"; then
+    echo "FAIL: --init-symbol $BAD_PFX should fail" >&2; exit 1
+  fi
+  grep -q "reserved compiler-internal prefix" "$TMP_DIR/t6_init/err_$BAD_PFX"
+done
+
+for BAD_RT in pion_enter_mt pion_mt_flag; do
+  if "$PIONC" build --no-main --init-symbol "$BAD_RT" "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_rt_$BAD_RT" 2>"$TMP_DIR/t6_init/err_rt_$BAD_RT"; then
+    echo "FAIL: --init-symbol $BAD_RT should fail" >&2; exit 1
+  fi
+  grep -q "reserved Pion runtime symbol" "$TMP_DIR/t6_init/err_rt_$BAD_RT"
+done
+
+# Consistency check: every global defined pion_*/__pion_* symbol in actual $RT_LIB must be rejected
+# by CLI validation (verified against a valid positive control using the exact same --emit-staticlib command).
+python3 - "$PIONC" "$RT_LIB" "$TMP_DIR/t5_entry/app.pion" "$TMP_DIR/t6_init/rt_chk.a" "$TMP_DIR/t6_init/cas_rtchk" <<'PY'
+import os, subprocess, sys
+pionc, rt_lib, src, out_a, cas_dir = sys.argv[1:6]
+env = dict(os.environ, PION_CACHE_DIR=cas_dir)
+ctrl = subprocess.run([pionc, "build", "--no-main", "--init-symbol", "valid_rt_ctrl_init", "--emit-staticlib", out_a, src],
+                      env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+assert ctrl.returncode == 0, f"positive control failed: {ctrl.stderr}"
+nm_out = subprocess.check_output(["nm", "-g", rt_lib], text=True, stderr=subprocess.DEVNULL)
+syms = set()
+for ln in nm_out.splitlines():
+    parts = ln.split()
+    if len(parts) >= 3 and len(parts[1]) == 1 and parts[1].isupper() and parts[1] != "U":
+        sym = parts[2]
+        if sym.startswith("_pion_") or sym.startswith("___pion_"):
+            sym = sym[1:]
+        if sym.startswith("pion_") or sym.startswith("__pion_"):
+            syms.add(sym)
+assert len(syms) >= 100, f"expected >=100 runtime symbols from {rt_lib}, got {len(syms)}"
+leaked = []
+bad_diag = []
+for sym in sorted(syms):
+    r = subprocess.run([pionc, "build", "--no-main", "--init-symbol", sym, "--emit-staticlib", out_a, src],
+                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if r.returncode == 0:
+        leaked.append(sym)
+    elif sym not in r.stderr or ("reserved Pion runtime symbol" not in r.stderr and "reserved compiler-internal prefix" not in r.stderr):
+        bad_diag.append((sym, r.stderr.strip()))
+assert not leaked, f"runtime symbols accepted by --init-symbol: {leaked}"
+assert not bad_diag, f"unexpected rejection diagnostic (must reject at CLI validation): {bad_diag[:5]}"
+print(f"#6 --init-symbol runtime symbol consistency ok ({len(syms)}/{len(syms)} rejected + control ok)")
+PY
+
+for BAD_WASM in memory __heap_base __indirect_function_table; do
+  if "$PIONC" build --target wasm32 --no-main --init-symbol "$BAD_WASM" "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/bad_$BAD_WASM.wasm" 2>"$TMP_DIR/t6_init/err_$BAD_WASM"; then
+    echo "FAIL: --init-symbol $BAD_WASM on wasm32 should fail" >&2; exit 1
+  fi
+  grep -q "reserved Wasm32 export" "$TMP_DIR/t6_init/err_$BAD_WASM"
+done
+
+# Multi-package standalone -> moved into [workspace] members: exact same --init-symbol works!
+mkdir -p "$TMP_DIR/t6_init/ws/dep_cfg/src" "$TMP_DIR/t6_init/ws/packages/core_runtime/src"
+cat > "$TMP_DIR/t6_init/ws/dep_cfg/pion.toml" <<'EOF'
+[package]
+name = "dep_cfg"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t6_init/ws/dep_cfg/src/lib.pion" <<'EOF'
+extern "C" fn host_bump_dep_init() -> Int = "host_bump_dep_init"
+pub let dep_val : Int = host_bump_dep_init() * 100
+EOF
+cat > "$TMP_DIR/t6_init/ws/packages/core_runtime/pion.toml" <<'EOF'
+[package]
+name = "core_runtime"
+version = "0.1.0"
+
+[dependencies]
+dep_cfg = { path = "../../dep_cfg" }
+EOF
+cat > "$TMP_DIR/t6_init/ws/packages/core_runtime/src/lib.pion" <<'EOF'
+import "dep_cfg"
+
+extern "C" fn host_bump_root_init() -> Int = "host_bump_root_init"
+let root_val : Int = dep_cfg::dep_val + host_bump_root_init() * 7
+
+pub extern "C" fn rt_read_val() -> Int {
+  root_val
+}
+EOF
+
+cat > "$TMP_DIR/t6_init/host_init.c" <<'EOF'
+#include <stdio.h>
+static int dep_inits = 0;
+static int root_inits = 0;
+int host_bump_dep_init(void) { return ++dep_inits; }
+int host_bump_root_init(void) { return ++root_inits; }
+extern void pion_core_runtime_init_consts(void);
+extern int rt_read_val(void);
+int main(void) {
+  if (dep_inits != 0 || root_inits != 0) return 2;
+  pion_core_runtime_init_consts();
+  if (dep_inits != 1 || root_inits != 1) return 3;
+  // Second call must be idempotent.
+  pion_core_runtime_init_consts();
+  if (dep_inits != 1 || root_inits != 1) return 4;
+  int v = rt_read_val();
+  printf("init=%d,%d,%d\n", dep_inits, root_inits, v);
+  return (dep_inits == 1 && root_inits == 1 && v == 107) ? 0 : 1;
+}
+EOF
+
+T6_CAS="$TMP_DIR/t6_init/cas"
+# (a) Standalone package (not in any [workspace])
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol pion_core_runtime_init_consts \
+  --emit-staticlib "$TMP_DIR/t6_init/libcr_standalone.a" "$TMP_DIR/t6_init/ws/packages/core_runtime"
+"$CC_BIN" "$TMP_DIR/t6_init/host_init.c" "$TMP_DIR/t6_init/libcr_standalone.a" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/t6_init/run_standalone"
+OUT_S="$("$TMP_DIR/t6_init/run_standalone")"
+echo "#6 --init-symbol standalone -> $OUT_S"
+[ "$OUT_S" = "init=1,1,107" ]
+
+# (b) Same package added to enclosing [workspace] members (mangle prefix changes, --init-symbol stays stable!)
+cat > "$TMP_DIR/t6_init/ws/pion.toml" <<'EOF'
+[workspace]
+members = ["dep_cfg", "packages/core_runtime"]
+EOF
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --jobs 2 --no-main --init-symbol=pion_core_runtime_init_consts \
+  --emit-staticlib "$TMP_DIR/t6_init/libcr_ws.a" "$TMP_DIR/t6_init/ws/packages/core_runtime"
+"$CC_BIN" "$TMP_DIR/t6_init/host_init.c" "$TMP_DIR/t6_init/libcr_ws.a" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/t6_init/run_ws"
+OUT_W="$("$TMP_DIR/t6_init/run_ws")"
+echo "#6 --init-symbol workspace member -> $OUT_W"
+[ "$OUT_W" = "init=1,1,107" ]
+
+# (c) Shared CAS isolation: changing --init-symbol on the SAME CAS exports the new symbol
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol alt_core_init \
+  --emit-staticlib "$TMP_DIR/t6_init/libcr_alt.a" "$TMP_DIR/t6_init/ws/packages/core_runtime"
+sed 's/pion_core_runtime_init_consts/alt_core_init/g' "$TMP_DIR/t6_init/host_init.c" > "$TMP_DIR/t6_init/host_alt.c"
+"$CC_BIN" "$TMP_DIR/t6_init/host_alt.c" "$TMP_DIR/t6_init/libcr_alt.a" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/t6_init/run_alt"
+OUT_A="$("$TMP_DIR/t6_init/run_alt")"
+echo "#6 --init-symbol CAS isolation -> $OUT_A"
+[ "$OUT_A" = "init=1,1,107" ]
+
+# (d) Multi-file single-package staticlib + real unit-mode executable (CAS unit-0 isolation) + dep/unit collision checks + 0-const no-op
+mkdir -p "$TMP_DIR/t6_init/mf_pkg" "$TMP_DIR/t6_init/noconst" "$TMP_DIR/t6_init/unit_pkg" "$TMP_DIR/t6_init/dep_col/dep_api_pkg" "$TMP_DIR/t6_init/dep_col/root_pkg"
+cat > "$TMP_DIR/t6_init/mf_pkg/a.pion" <<'EOF'
+pub extern "C" fn mf_get() -> Int { mf_c }
+EOF
+cat > "$TMP_DIR/t6_init/mf_pkg/b.pion" <<'EOF'
+extern "C" fn host_bump_mf() -> Int = "host_bump_mf"
+let mf_c : Int = host_bump_mf() + 40
+EOF
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol mf_init_fn \
+  --emit-staticlib "$TMP_DIR/t6_init/libmf.a" "$TMP_DIR/t6_init/mf_pkg"
+cat > "$TMP_DIR/t6_init/host_mf.c" <<'EOF'
+#include <stdio.h>
+static int mf_inits = 0;
+int host_bump_mf(void) { return ++mf_inits; }
+extern void mf_init_fn(void);
+extern int mf_get(void);
+int main(void) {
+  mf_init_fn();
+  mf_init_fn();
+  int v = mf_get();
+  printf("mf=%d,%d\n", mf_inits, v);
+  return (mf_inits == 1 && v == 41) ? 0 : 1;
+}
+EOF
+"$CC_BIN" "$TMP_DIR/t6_init/host_mf.c" "$TMP_DIR/t6_init/libmf.a" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/t6_init/run_mf"
+OUT_MF="$("$TMP_DIR/t6_init/run_mf")"
+echo "#6 --init-symbol multi-file staticlib -> $OUT_MF"
+[ "$OUT_MF" = "mf=1,41" ]
+
+# (d2) Real multi-file unit-mode build (plain executable with --jobs 2):
+# switching --init-symbol A -> B must HIT unit 1 and only MISS unit 0, and reject extern "C" collisions.
+cat > "$TMP_DIR/t6_init/unit_pkg/u0.pion" <<'EOF'
+let u0_val : Int = u1_helper(19)
+fn main() -> Int {
+  u0_val - 42
+}
+EOF
+cat > "$TMP_DIR/t6_init/unit_pkg/u1.pion" <<'EOF'
+pub extern "C" fn unit_c_api() -> Int { 88 }
+fn u1_helper(x : Int) -> Int { x + 23 }
+EOF
+T6_UNIT_CAS="$TMP_DIR/t6_init/cas_unit"
+PION_CACHE_DIR="$T6_UNIT_CAS" "$PIONC" build --release --jobs 2 --init-symbol unit_init_a \
+  --diag-compile="$TMP_DIR/t6_init/u_diag_a1.json" \
+  -o "$TMP_DIR/t6_init/unit_bin_a1" "$TMP_DIR/t6_init/unit_pkg"
+"$TMP_DIR/t6_init/unit_bin_a1"
+PION_CACHE_DIR="$T6_UNIT_CAS" "$PIONC" build --release --jobs 2 --init-symbol unit_init_b \
+  --diag-compile="$TMP_DIR/t6_init/u_diag_b.json" \
+  -o "$TMP_DIR/t6_init/unit_bin_b" "$TMP_DIR/t6_init/unit_pkg"
+"$TMP_DIR/t6_init/unit_bin_b"
+python3 - "$TMP_DIR/t6_init/u_diag_b.json" "$T6_UNIT_CAS" <<'PY'
+import glob, json, subprocess, sys
+diag = json.load(open(sys.argv[1]))
+cas = diag.get("cas", {})
+hits = cas.get("hit", 0)
+misses = cas.get("miss", 0)
+assert cas.get("scope") == "native_units", f"expected native_units scope, got {cas}"
+assert hits == 1 and misses == 1, f"expected partial unit CAS hit (unit 1 hit, unit 0 miss), got {cas}"
+objs = glob.glob(sys.argv[2] + "/obj/*.o")
+nm_all = ""
+for o in objs:
+    r = subprocess.run(["nm", o], capture_output=True, text=True)
+    nm_all += r.stdout + "\n"
+assert "unit_init_a" in nm_all and "unit_init_b" in nm_all, "missing unit_init_a / unit_init_b in CAS unit objects"
+print(f"#6 --init-symbol unit-mode CAS ok (scope=native_units, hit={hits}, miss={misses})")
+PY
+set +e
+PION_CACHE_DIR="$T6_UNIT_CAS" "$PIONC" build --release --jobs 2 --init-symbol unit_c_api \
+  -o "$TMP_DIR/t6_init/unit_bin_col" "$TMP_DIR/t6_init/unit_pkg" 2>"$TMP_DIR/t6_init/err_ucol.txt"
+RC_UCOL=$?
+set -e
+[ "$RC_UCOL" -ne 0 ]
+grep -q "collides with" "$TMP_DIR/t6_init/err_ucol.txt"
+
+# (d3) Multi-package collision: --init-symbol colliding with dep's `pub extern "C"` must fail cleanly
+cat > "$TMP_DIR/t6_init/dep_col/dep_api_pkg/pion.toml" <<'EOF'
+[package]
+name = "dep_api_pkg"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t6_init/dep_col/dep_api_pkg/lib.pion" <<'EOF'
+pub extern "C" fn dep_api() -> Int { 37 }
+EOF
+cat > "$TMP_DIR/t6_init/dep_col/root_pkg/pion.toml" <<'EOF'
+[package]
+name = "root_pkg"
+version = "0.1.0"
+
+[dependencies]
+dep_api_pkg = { path = "../dep_api_pkg" }
+EOF
+cat > "$TMP_DIR/t6_init/dep_col/root_pkg/lib.pion" <<'EOF'
+import "dep_api_pkg"
+pub extern "C" fn root_ok() -> Int { dep_api_pkg::dep_api() }
+EOF
+set +e
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --jobs 2 --no-main --init-symbol dep_api \
+  --emit-staticlib "$TMP_DIR/t6_init/libdepcol.a" "$TMP_DIR/t6_init/dep_col/root_pkg" 2>"$TMP_DIR/t6_init/err_depcol.txt"
+RC_DEPCOL=$?
+set -e
+[ "$RC_DEPCOL" -ne 0 ]
+grep -q "collides with" "$TMP_DIR/t6_init/err_depcol.txt"
+echo "#6 --init-symbol dep extern \"C\" collision rejected cleanly"
+
+cat > "$TMP_DIR/t6_init/noconst/nc.pion" <<'EOF'
+pub extern "C" fn nc_add(x : Int) -> Int { x + 5 }
+EOF
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol nc_noop_init \
+  --emit-staticlib "$TMP_DIR/t6_init/libnc.a" "$TMP_DIR/t6_init/noconst/nc.pion"
+cat > "$TMP_DIR/t6_init/host_nc.c" <<'EOF'
+#include <stdio.h>
+extern void nc_noop_init(void);
+extern int nc_add(int);
+int main(void) {
+  nc_noop_init();
+  int v = nc_add(7);
+  printf("nc=%d\n", v);
+  return (v == 12) ? 0 : 1;
+}
+EOF
+"$CC_BIN" "$TMP_DIR/t6_init/host_nc.c" "$TMP_DIR/t6_init/libnc.a" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/t6_init/run_nc"
+OUT_NC="$("$TMP_DIR/t6_init/run_nc")"
+echo "#6 --init-symbol 0-const noop -> $OUT_NC"
+[ "$OUT_NC" = "nc=12" ]
+
+# (e) --emit-cdylib exports --init-symbol (verified via dlopen/dlsym on Linux & macOS)
+CDY_EXT="so"
+CDY_DL_FLAGS="-ldl"
+if [ "$(uname -s)" = "Darwin" ]; then
+  CDY_EXT="dylib"
+  CDY_DL_FLAGS=""
+fi
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol nc_cdy_init \
+  --emit-cdylib "$TMP_DIR/t6_init/libnc_cdy.$CDY_EXT" "$TMP_DIR/t6_init/noconst/nc.pion"
+cat > "$TMP_DIR/t6_init/host_cdy.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+  void *h = dlopen(argv[1], RTLD_NOW);
+  if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
+  void (*init_fn)(void) = (void (*)(void))dlsym(h, "nc_cdy_init");
+  int (*add_fn)(int) = (int (*)(int))dlsym(h, "nc_add");
+  if (!init_fn || !add_fn) { fprintf(stderr, "dlsym failed\n"); return 3; }
+  init_fn();
+  int v = add_fn(7);
+  printf("nc=%d\n", v);
+  dlclose(h);
+  return (v == 12) ? 0 : 1;
+}
+EOF
+"$CC_BIN" "$TMP_DIR/t6_init/host_cdy.c" $CDY_DL_FLAGS -o "$TMP_DIR/t6_init/run_cdy"
+OUT_CDY="$("$TMP_DIR/t6_init/run_cdy" "$TMP_DIR/t6_init/libnc_cdy.$CDY_EXT")"
+echo "#6 --init-symbol cdylib -> $OUT_CDY"
+[ "$OUT_CDY" = "nc=12" ]
+
+# (d4) Single-file profiling path (`--profile=alloc`) must also enforce C ABI collision check
+cat > "$TMP_DIR/t6_init/prof_col.pion" <<'EOF'
+extern "C" fn hook() -> Unit = "host_hook"
+pub extern "C" fn run_hook() -> Int { hook(); 1 }
+EOF
+set +e
+PION_CACHE_DIR="$T6_CAS" "$PIONC" build --release --no-main --init-symbol host_hook \
+  --emit-staticlib "$TMP_DIR/t6_init/libprofcol1.a" "$TMP_DIR/t6_init/prof_col.pion" 2>"$TMP_DIR/t6_init/err_pcol1.txt"
+RC_PCOL1=$?
+PION_CACHE_DIR="$T6_CAS" PION_RT_PROF_LIB="$RT_LIB" "$PIONC" build --release --profile=alloc --no-main --init-symbol host_hook \
+  --emit-staticlib "$TMP_DIR/t6_init/libprofcol2.a" "$TMP_DIR/t6_init/prof_col.pion" 2>"$TMP_DIR/t6_init/err_pcol2.txt"
+RC_PCOL2=$?
+set -e
+[ "$RC_PCOL1" -ne 0 ] && [ "$RC_PCOL2" -ne 0 ]
+grep -q "collides with" "$TMP_DIR/t6_init/err_pcol1.txt"
+grep -q "collides with" "$TMP_DIR/t6_init/err_pcol2.txt"
+echo "#6 --init-symbol profiled single-file extern \"C\" collision rejected cleanly"
+
+# (f) Wasm32 --no-main --init-symbol exports custom init symbol cleanly, rejects extern/import collisions,
+# and preserves existing Wasm programs without --init-symbol where #wasm_import shares a C symbol with an export.
+cat > "$TMP_DIR/t6_init/wasm_col.pion" <<'EOF'
+#wasm_import("host", "host_hook")
+extern "C" fn host_hook() -> Int
+
+pub extern "C" fn get_answer() -> Int { host_hook() + 41 }
+EOF
+set +e
+PION_CACHE_DIR="$T6_CAS" PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main \
+  --init-symbol get_answer "$TMP_DIR/t6_init/wasm_col.pion" -o "$TMP_DIR/t6_init/wcol1.wasm" 2>"$TMP_DIR/t6_init/err_wcol1.txt"
+RC_WCOL1=$?
+PION_CACHE_DIR="$T6_CAS" PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main \
+  --init-symbol host_hook "$TMP_DIR/t6_init/wasm_col.pion" -o "$TMP_DIR/t6_init/wcol2.wasm" 2>"$TMP_DIR/t6_init/err_wcol2.txt"
+RC_WCOL2=$?
+set -e
+[ "$RC_WCOL1" -ne 0 ] && [ "$RC_WCOL2" -ne 0 ]
+grep -q "collides with" "$TMP_DIR/t6_init/err_wcol1.txt"
+grep -q "collides with" "$TMP_DIR/t6_init/err_wcol2.txt"
+
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$T6_CAS" PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main \
+    --init-symbol wasm_custom_init "$TMP_DIR/t5_entry/app.pion" -o "$TMP_DIR/t6_init/app_init.wasm"
+  node -e '
+    const fs = require("fs");
+    const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+    const exps = WebAssembly.Module.exports(mod).map(e => e.name);
+    if (!exps.includes("wasm_custom_init")) { console.error("missing wasm_custom_init:", exps); process.exit(1); }
+    if (!exps.includes("extra_api")) { console.error("missing extra_api:", exps); process.exit(1); }
+    if (exps.includes("main")) { console.error("unexpected main export:", exps); process.exit(1); }
+    console.log("#6 --init-symbol wasm32 exports ok:", exps.filter(x => x === "wasm_custom_init" || x === "extra_api").join(","));
+  ' "$TMP_DIR/t6_init/app_init.wasm"
+
+  # Existing Wasm compatibility without --init-symbol (Astra R2 P2 regression)
+  cat > "$TMP_DIR/t6_init/wasm_compat.pion" <<'EOF'
+#wasm_import("host", "via_host")
+extern "C" fn via_host() -> Int = "stable"
+
+pub extern "C" fn stable() -> Int { 41 }
+pub extern "C" fn answer() -> Int { via_host() + 1 }
+EOF
+  PION_CACHE_DIR="$T6_CAS" PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --no-main \
+    "$TMP_DIR/t6_init/wasm_compat.pion" -o "$TMP_DIR/t6_init/wasm_compat.wasm"
+  node -e '
+    const fs = require("fs");
+    const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+    const inst = new WebAssembly.Instance(mod, { host: { via_host: () => 41 }, pion_rt: { __pion_rt_abi_v3: () => {} } });
+    const s = inst.exports.stable();
+    const a = inst.exports.answer();
+    if (s !== 41 || a !== 42) { console.error("unexpected compat result:", s, a); process.exit(1); }
+    console.log("#6 wasm32 compat without --init-symbol ok:", s, a);
+  ' "$TMP_DIR/t6_init/wasm_compat.wasm"
+fi
+
 echo "PASS: p71a_staticlib_android"

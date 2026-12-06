@@ -18685,6 +18685,7 @@ fn drv_ws_write_pkg_spec(
   chunk_stage_dir : String,
   keep_native_ssa : Bool,
   bad_chunks : Array[String],
+  init_symbol~ : String = "",
 ) -> Result[Unit, String] {
   let pkg_indices : Array[Int] = []
   let deps_t = trans_dep_topo[pkg_topo_idx]
@@ -18738,6 +18739,11 @@ fn drv_ws_write_pkg_spec(
   sb.write_string("NO_MAIN\t")
   sb.write_string(if no_main { "1" } else { "0" })
   sb.write_char('\n')
+  if init_symbol.length() > 0 {
+    sb.write_string("INIT_SYMBOL\t")
+    sb.write_string(drv_ws_spec_escape(init_symbol))
+    sb.write_char('\n')
+  }
   sb.write_string("J2_MASK\t")
   sb.write_string(j2_mask.to_string())
   sb.write_char('\n')
@@ -18990,6 +18996,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut qbe_target = ""
   let mut entry_symbol = "main"
   let mut no_main = false
+  let mut init_symbol = ""
   let mut j2_mask = 0
   let mut no_inline_rc = false
   let mut syms_path = ""
@@ -19041,6 +19048,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         entry_symbol = drv_ws_spec_unescape(parts[1])
       } else if tag == "NO_MAIN" && parts.length() >= 2 {
         no_main = parts[1] == "1"
+      } else if tag == "INIT_SYMBOL" && parts.length() >= 2 {
+        init_symbol = drv_ws_spec_unescape(parts[1])
       } else if tag == "J2_MASK" && parts.length() >= 2 {
         j2_mask = drv_parse_nonneg_int64(parts[1], 0L).to_int()
       } else if tag == "NO_INLINE_RC" && parts.length() >= 2 {
@@ -19172,6 +19181,15 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     )
     return 1
   }
+  if is_entry && init_symbol.length() > 0 {
+    match tc_check_init_symbol_conflict(cr.tc, init_symbol) {
+      Some(msg) => {
+        let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + msg)
+        return 2
+      }
+      None => ()
+    }
+  }
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = pkg_cwd
   let pionsig = emit_pionsig(cr.pkg)
@@ -19199,6 +19217,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       no_main,
       j2_mask,
       want_syms,
+      init_symbol=if is_entry { init_symbol } else { "" },
     )
     let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
     let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
@@ -19226,6 +19245,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       j2_mask,
       want_syms,
       prof_sites=want_syms && no_inline_rc,
+      init_symbol=if is_entry { init_symbol } else { "" },
     )
     if want_syms && res.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
@@ -19750,6 +19770,7 @@ fn drv_ws_run_dag(
   no_inline_rc : Bool,
   emit_syms : Bool,
   qbe_overlap_opt : Option[DrvWsQbeOverlap],
+  init_symbol~ : String = "",
 ) -> Result[DrvWsDagOut, String] {
   drv_ws_run_dag_ex(
     world,
@@ -19774,6 +19795,7 @@ fn drv_ws_run_dag(
     false,
     false,
     qbe_overlap_opt,
+    init_symbol=init_symbol,
   )
 }
 
@@ -19801,6 +19823,7 @@ fn drv_ws_run_dag_ex(
   is_lib_only : Bool,
   stub_first : Bool,
   qbe_overlap_opt : Option[DrvWsQbeOverlap],
+  init_symbol~ : String = "",
 ) -> Result[DrvWsDagOut, String] {
   let stage_root = cache_dir + "/ws_stage"
   drv_cleanup_stale_ws_stages(world, stage_root)
@@ -20237,6 +20260,9 @@ fn drv_ws_run_dag_ex(
         upstream_sigs.push("__pion_entry__:" + entry_symbol)
       } else {
         upstream_sigs.push("__pion_entry__:main")
+      }
+      if init_symbol.length() > 0 {
+        upstream_sigs.push("__pion_init_sym__:" + init_symbol)
       }
     }
     let target_key = if is_wasm {
@@ -20700,6 +20726,19 @@ fn drv_ws_run_dag_ex(
       fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics))
       return
     }
+    if is_entry && init_symbol.length() > 0 {
+      match tc_check_init_symbol_conflict(cr.tc, init_symbol) {
+        Some(msg) => {
+          release_pkg_sf_lock(idx)
+          if idx < min_fail_idx {
+            min_fail_idx = idx
+          }
+          fail_diag[idx] = msg
+          return
+        }
+        None => ()
+      }
+    }
     cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
     cr.tc.pkg_cwd = pkg_cwd
     let pionsig = emit_pionsig(cr.pkg)
@@ -20734,6 +20773,7 @@ fn drv_ws_run_dag_ex(
         no_main,
         j2_mask,
         emit_syms,
+        init_symbol=if is_entry { init_symbol } else { "" },
       )
       let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
       let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
@@ -20760,6 +20800,7 @@ fn drv_ws_run_dag_ex(
         j2_mask,
         emit_syms,
         prof_sites=emit_syms && no_inline_rc,
+        init_symbol=if is_entry { init_symbol } else { "" },
       )
       if emit_syms && res.syms_sidecar.length() > 0 {
         let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", res.syms_sidecar)
@@ -21891,6 +21932,7 @@ fn drv_ws_run_dag_ex(
         ssa_stage_dir,
         keep_native_ssa,
         dag_bad_chunks.keys(),
+        init_symbol=if is_entry { init_symbol } else { "" },
       ) {
         Err(_) => {
           can_spawn = false
@@ -22166,6 +22208,7 @@ fn drv_build_workspace_objects_entry(
   emit_syms : Bool,
   diag~ : Option[DrvCompileDiag] = None,
   allow_split~ : Bool = true,
+  init_symbol~ : String = "",
 ) -> Result[DrvWsBuilt, String] {
   let ws = match drv_load_workspace_opts_target(
     world,
@@ -22195,6 +22238,7 @@ fn drv_build_workspace_objects_entry(
     emit_syms,
     diag=diag,
     allow_split=allow_split,
+    init_symbol=init_symbol,
   )
 }
 
@@ -23019,6 +23063,7 @@ fn drv_build_nodes_objects_entry(
   emit_syms : Bool,
   diag~ : Option[DrvCompileDiag] = None,
   allow_split~ : Bool = true,
+  init_symbol~ : String = "",
 ) -> Result[DrvWsBuilt, String] {
   if root_tests && nodes.length() > 0 {
     // The root package is pushed last by the DFS; it is never CAS-cached here.
@@ -23118,6 +23163,7 @@ fn drv_build_nodes_objects_entry(
     no_inline_rc,
     emit_syms,
     qbe_overlap_opt,
+    init_symbol=init_symbol,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
@@ -23911,6 +23957,7 @@ fn drv_build_wasm_targets_ex(
   caller_pin : Option[DrvCasPinSession],
   inline_loaded : Option[DrvLoaded],
   diag~ : Option[DrvCompileDiag] = None,
+  init_symbol~ : String = "",
 ) -> Result[String, String] {
   let effective_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
   let effective_wasm_names = wasm_names || prof_mask != 0
@@ -24000,6 +24047,7 @@ fn drv_build_wasm_targets_ex(
           false,
           prof_mask != 0,
           None,
+          init_symbol=init_symbol,
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -24041,6 +24089,7 @@ fn drv_build_wasm_targets_ex(
           "|" +
           (if effective_wasm_names { "names" } else { "nonames" }) +
           (if no_main { "|nomain" } else if effective_entry != "main" { "|entry:" + effective_entry } else { "" }) +
+          (if init_symbol.length() > 0 { "|initsym:" + init_symbol } else { "" }) +
           (if wasm_flags != 0 { "|wflags:" + wasm_flags.to_string() } else { "" }) +
           (if prof_mask != 0 {
             "|prof:" + prof_mask.to_string() + "|roots:" + sha256_hex(wasm_roots_sb.to_string())
@@ -24383,6 +24432,7 @@ fn drv_build_wasm_targets_ex(
       drv_j2_disable_mask(world),
       emit_syms=prof_mask != 0,
       on_phase=drv_diag_frontend(world, diag),
+      init_symbol=init_symbol,
     ) {
       Err(diag_json) => return Err(diag_json)
       Ok(c) => c
@@ -24776,6 +24826,7 @@ fn drv_emit_unit_file(
   no_main : Bool,
   no_inline_rc : Bool,
   syms_output : String,
+  init_symbol~ : String = "",
 ) -> Bool {
   let mask = drv_j2_disable_mask(world)
   let want_syms = syms_output.length() > 0
@@ -24789,6 +24840,7 @@ fn drv_emit_unit_file(
     mask,
     want_syms,
     prof_sites=want_syms && no_inline_rc,
+    init_symbol=init_symbol,
   )
   if want_syms && res.syms_sidecar.length() > 0 {
     let _ = drv_write_cas_text_atomic(world, syms_output, res.syms_sidecar)
@@ -25303,10 +25355,11 @@ fn drv_emit_isolated_unit(
   entry_symbol : String, no_main : Bool, mask : Int,
   emit_syms : Bool,
   prof_sites~ : Bool = false,
+  init_symbol~ : String = "",
 ) -> QbeUnitEmitResult {
   let tc = TypeChecker::{ ..prep.tc, diagnostics: [], edit_keys: Map([]) }
   let local = PreparedPackage::{ ..prep, tc: tc }
-  emit_qbe_unit_entry_target_opts_syms(local, idx, release, target, entry_symbol, no_main, mask, emit_syms, prof_sites=prof_sites)
+  emit_qbe_unit_entry_target_opts_syms(local, idx, release, target, entry_symbol, no_main, mask, emit_syms, prof_sites=prof_sites, init_symbol=init_symbol)
 }
 
 ///|
@@ -25677,6 +25730,7 @@ fn drv_fork_unit_emitters(
   usig_bases : Array[String],
   usig_todo : Array[Int],
   measure : Bool,
+  init_symbol~ : String = "",
 ) -> DrvEmitForks {
   let none = DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
   let n_miss = order.length()
@@ -25731,6 +25785,7 @@ fn drv_fork_unit_emitters(
           release, target, entry_symbol, no_main, mask, emit_syms, no_inline_rc,
           keep_unit_ssa, ssa_paths, prefixes, cache_dir, chunk_fp, allow_split,
           heavy_mi, n, usig_bases, usig_todo, measure,
+          init_symbol=init_symbol,
         )
         c_cli_exit_worker(rc)
       }
@@ -25784,6 +25839,7 @@ fn drv_unit_emit_worker(
   usig_bases : Array[String],
   usig_todo : Array[Int],
   measure : Bool,
+  init_symbol~ : String = "",
 ) -> Int {
   let n_miss = miss_indices.length()
   while true {
@@ -25804,7 +25860,7 @@ fn drv_unit_emit_worker(
     }
     let idx = miss_indices[mi]
     let emit_started = drv_diag_clock(measure)
-    let ures = drv_emit_isolated_unit(prep, idx, release, target, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc)
+    let ures = drv_emit_isolated_unit(prep, idx, release, target, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
     let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure))
     if emit_syms && ures.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[idx] + ".syms", ures.syms_sidecar)
@@ -25859,6 +25915,7 @@ fn drv_build_targets(
   offline : Bool,
   prof_mask : Int,
   diag~ : Option[DrvCompileDiag] = None,
+  init_symbol~ : String = "",
 ) -> Result[String, String] {
   drv_build_targets_with_pin(
     world,
@@ -25885,6 +25942,7 @@ fn drv_build_targets(
     None,
     None,
     diag=diag,
+    init_symbol=init_symbol,
   )
 }
 
@@ -25914,6 +25972,7 @@ fn drv_build_targets_with_pin(
   caller_pin : Option[DrvCasPinSession],
   inline_loaded : Option[DrvLoaded],
   diag~ : Option[DrvCompileDiag] = None,
+  init_symbol~ : String = "",
 ) -> Result[String, String] {
   if drv_target_is_wasm(picked_target) {
     return drv_build_wasm_targets_ex(
@@ -25934,6 +25993,7 @@ fn drv_build_targets_with_pin(
       caller_pin,
       inline_loaded,
       diag=diag,
+      init_symbol=init_symbol,
     )
   }
   if prof_mask != 0 {
@@ -25985,6 +26045,7 @@ fn drv_build_targets_with_pin(
           emit_syms,
           diag=diag,
           allow_split=emit_obj_path == "",
+          init_symbol=init_symbol,
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -26408,6 +26469,13 @@ fn drv_build_targets_with_pin(
     } else {
       sigs_hash
     }
+    // Only unit 0 emits the `--init-symbol` wrapper; keep units 1..N-1 cache-shared
+    // across `--init-symbol` renames while `pkg_key_sb` incorporates `unit_keys[0]`.
+    let unit0_sigs_hash = if init_symbol.length() > 0 {
+      sha256_hex(unit_sigs_hash + ":init:" + init_symbol)
+    } else {
+      unit_sigs_hash
+    }
     let unit_keys : Array[String] = []
     // Per unit: its chunk objects and chunk keys in link order (`drv_stage_unit_chunks`).
     let unit_objs : Array[Array[String]] = []
@@ -26417,7 +26485,7 @@ fn drv_build_targets_with_pin(
     let pkg_key_sb = StringBuilder()
     pkg_key_sb.write_string(compiler_fp)
     pkg_key_sb.write_string(":")
-    pkg_key_sb.write_string(unit_sigs_hash)
+    pkg_key_sb.write_string(unit0_sigs_hash)
     let keep_unit_ssa = drv_keep_native_ssa(world)
     let unit_sha_memo : Map[String, String] = Map::new()
     let unit_osha_updated : Array[String] = []
@@ -26430,12 +26498,13 @@ fn drv_build_targets_with_pin(
     let cand_mans : Array[DrvUnitManifest] = []
     ui = 0
     while ui < n_units {
+      let u_sigs_hash = if ui == 0 { unit0_sigs_hash } else { unit_sigs_hash }
       let ukey = cas_compute_unit_key(
         pkg_name,
         ui,
         paths[ui],
         src_hashes[ui],
-        unit_sigs_hash,
+        u_sigs_hash,
         qbe_target,
         release,
         compiler_fp,
@@ -26845,6 +26914,17 @@ fn drv_build_targets_with_pin(
         }
       }
 
+      if init_symbol.length() > 0 {
+        match tc_check_init_symbol_conflict(prep.tc, init_symbol) {
+          Some(msg) => {
+            cleanup_unit_ssas()
+            drv_cas_pin_close(world, pin)
+            return Err(msg)
+          }
+          None => ()
+        }
+      }
+
       if direct_obj && jobs > 1 && miss_indices.length() > 0 {
         prep_opt = Some(prep)
       } else {
@@ -26854,7 +26934,7 @@ fn drv_build_targets_with_pin(
           let idx = miss_indices[mi]
           let path = unit_ssa_paths[idx]
           let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if !drv_emit_unit_file(world, prep, idx, path, release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out) {
+          if !drv_emit_unit_file(world, prep, idx, path, release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol) {
             cleanup_unit_ssas()
             return Err("failed to write CAS unit ssa: " + path)
           }
@@ -27065,7 +27145,7 @@ fn drv_build_targets_with_pin(
         let rc_measure = if measure_units { Some([0L]) } else { None }
         let mut emit_ms = 0L
         let job = {
-          let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc)
+          let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
           emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
           if emit_syms && ures.syms_sidecar.length() > 0 {
             let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
@@ -27109,6 +27189,7 @@ fn drv_build_targets_with_pin(
             no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
             prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, nw,
             usig_bases_all, usig_todo, measure_units,
+            init_symbol=init_symbol,
           )
         }
         let forked = forks.pids.length() > 0
@@ -27239,7 +27320,7 @@ fn drv_build_targets_with_pin(
             let mi = order[oi]
             if !reported[mi] {
               let emit_started = drv_diag_clock(measure_units)
-              let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc)
+              let ures = drv_emit_isolated_unit(prep, miss_indices[mi], release, qt, entry_symbol, no_main, mask, emit_syms, prof_sites=emit_syms && no_inline_rc, init_symbol=init_symbol)
               let emit_ms = drv_diag_elapsed(emit_started, drv_diag_clock(measure_units))
               if emit_syms && ures.syms_sidecar.length() > 0 {
                 let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[miss_indices[mi]] + ".syms", ures.syms_sidecar)
@@ -27393,7 +27474,7 @@ fn drv_build_targets_with_pin(
         while r < redo.length() {
           let idx = miss_indices[redo[r]]
           let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if !drv_emit_unit_file(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out) {
+          if !drv_emit_unit_file(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol) {
             cleanup_unit_ssas()
             return Err("failed to write CAS unit ssa: " + unit_ssa_paths[idx])
           }
@@ -27584,6 +27665,9 @@ fn drv_build_targets_with_pin(
     single_upstream.push("__pion_entry__:no_main")
   } else if entry_symbol.length() > 0 && entry_symbol != "main" {
     single_upstream.push("__pion_entry__:" + entry_symbol)
+  }
+  if init_symbol.length() > 0 {
+    single_upstream.push("__pion_init_sym__:" + init_symbol)
   }
   if no_inline_rc {
     single_upstream.push("__pion_no_inline_rc__:1")
@@ -27787,6 +27871,12 @@ fn drv_build_targets_with_pin(
       if checked.diagnostics.length() > 0 {
         return Err(check_result_to_json(checked.diagnostics))
       }
+      if init_symbol.length() > 0 {
+        match tc_check_init_symbol_conflict(checked.tc, init_symbol) {
+          Some(msg) => return Err(msg)
+          None => ()
+        }
+      }
       compiled_sig = emit_pionsig(checked.pkg)
       let res = emit_qbe_package_multi_entry_target_opts_syms(
         checked.pkg,
@@ -27801,6 +27891,7 @@ fn drv_build_targets_with_pin(
         j2_mask,
         true,
         prof_sites=no_inline_rc,
+        init_symbol=init_symbol,
       )
       compiled_ssa = res.ssa
       compiled_has_main = res.has_main
@@ -27820,6 +27911,7 @@ fn drv_build_targets_with_pin(
         // Other single-package targets retain their portable lowering.
         native_target=if qbe_target == "amd64_sysv" { qbe_target } else { "" },
         on_phase=drv_diag_frontend(world, diag),
+        init_symbol=init_symbol,
       ) {
         Err(diag_json) => return Err(diag_json)
         Ok(c) => c
@@ -42025,7 +42117,7 @@ fn drv_usage_text() -> String {
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
+  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <name|#index>] [--json]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
@@ -43398,6 +43490,8 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut emit_web_rt = false
     let mut emit_web_rt_path = ""
     let mut entry_symbol = ""
+    let mut init_symbol = ""
+    let mut init_symbol_seen = false
     let mut no_main = false
     let mut locked = false
     let mut offline = false
@@ -43462,6 +43556,17 @@ fn drv_main_dispatch(world : World) -> Int {
         i = i + 1
       } else if drv_starts_with(a, "--entry-symbol=") {
         entry_symbol = slice_str(a, 15, a.length())
+      } else if a == "--init-symbol" {
+        if i + 1 >= args.length() {
+          io_eprintln(world, "error: --init-symbol requires a symbol name")
+          return 1
+        }
+        init_symbol = args[i + 1]
+        init_symbol_seen = true
+        i = i + 1
+      } else if drv_starts_with(a, "--init-symbol=") {
+        init_symbol = slice_str(a, 14, a.length())
+        init_symbol_seen = true
       } else if (a == "--package" || a == "-p") && i + 1 < args.length() {
         only_pkg = args[i + 1]
         i = i + 1
@@ -43615,6 +43720,135 @@ fn drv_main_dispatch(world : World) -> Int {
       )
       return 1
     }
+    if init_symbol_seen && !drv_is_valid_c_ident(init_symbol) {
+      io_eprintln(
+        world,
+        "error: invalid --init-symbol `" +
+        init_symbol +
+        "` (must be a valid C identifier [A-Za-z_][A-Za-z0-9_]*)",
+      )
+      return 1
+    }
+    if init_symbol != "" {
+      // Reject compiler-internal prefixes (strict superset of QBE's `is_pion_internal_sym`,
+      // which hides symbols as ELF `STV_HIDDEN` / Mach-O private-extern) and `libpionrt.a`
+      // runtime symbol namespaces so `--init-symbol` is always globally visible and never
+      // collides with generated or runtime symbols.
+      let is_internal_pfx = init_symbol == "pion_consts_inited" ||
+        init_symbol == "pion_none_hdr" ||
+        drv_starts_with(init_symbol, "pion_pkg_") ||
+        drv_starts_with(init_symbol, "pion_const_") ||
+        drv_starts_with(init_symbol, "pion_consts_inited_") ||
+        drv_starts_with(init_symbol, "pion_init_consts_") ||
+        drv_starts_with(init_symbol, "pion_init_const_") ||
+        drv_starts_with(init_symbol, "pion_unit_init_") ||
+        drv_starts_with(init_symbol, "pion_fn_") ||
+        drv_starts_with(init_symbol, "pion_m_") ||
+        drv_starts_with(init_symbol, "pion_drop_") ||
+        drv_starts_with(init_symbol, "pion_clo_") ||
+        drv_starts_with(init_symbol, "pion_wrap_") ||
+        drv_starts_with(init_symbol, "pion_dyn_wrap_") ||
+        drv_starts_with(init_symbol, "pion_enum_") ||
+        drv_starts_with(init_symbol, "pion_impl_") ||
+        drv_starts_with(init_symbol, "pion_trait_") ||
+        drv_starts_with(init_symbol, "pion_vtable_") ||
+        drv_starts_with(init_symbol, "pion_eq_") ||
+        drv_starts_with(init_symbol, "pion_freeze_") ||
+        drv_starts_with(init_symbol, "pion_ops_") ||
+        drv_starts_with(init_symbol, "pion_vmap_") ||
+        drv_starts_with(init_symbol, "pion_str_") ||
+        drv_starts_with(init_symbol, "pion_cstr_") ||
+        drv_starts_with(init_symbol, "pion_i32_literal_") ||
+        drv_starts_with(init_symbol, "pion_icp_") ||
+        drv_starts_with(init_symbol, "__pion_")
+      if is_internal_pfx {
+        io_eprintln(
+          world,
+          "error: --init-symbol `" +
+          init_symbol +
+          "` uses a reserved compiler-internal prefix",
+        )
+        return 1
+      }
+      let is_rt_sym = init_symbol == "pion_alloc" ||
+        init_symbol == "pion_alloc_uninit" ||
+        init_symbol == "pion_enter_mt" ||
+        init_symbol == "pion_mt_flag" ||
+        init_symbol == "pion_cur_tid" ||
+        init_symbol == "pion_debug_assert" ||
+        init_symbol == "pion_destroy_obj" ||
+        init_symbol == "pion_memmem" ||
+        init_symbol == "pion_panic" ||
+        init_symbol == "pion_panic_oob" ||
+        init_symbol == "pion_sleep_ms" ||
+        init_symbol == "pion_clock_monotonic_us" ||
+        init_symbol == "pion_int_to_str" ||
+        init_symbol == "pion_double_to_str" ||
+        init_symbol == "pion_cstr_to_str" ||
+        drv_starts_with(init_symbol, "pion_arr_") ||
+        drv_starts_with(init_symbol, "pion_atomic_") ||
+        drv_starts_with(init_symbol, "pion_bytes_") ||
+        drv_starts_with(init_symbol, "pion_chan_") ||
+        drv_starts_with(init_symbol, "pion_cli_") ||
+        drv_starts_with(init_symbol, "pion_dot_") ||
+        drv_starts_with(init_symbol, "pion_fd_") ||
+        drv_starts_with(init_symbol, "pion_fs_") ||
+        drv_starts_with(init_symbol, "pion_ignore_sigpipe") ||
+        drv_starts_with(init_symbol, "pion_io_") ||
+        drv_starts_with(init_symbol, "pion_map_") ||
+        drv_starts_with(init_symbol, "pion_math_") ||
+        drv_starts_with(init_symbol, "pion_matvec_") ||
+        drv_starts_with(init_symbol, "pion_mutex_") ||
+        drv_starts_with(init_symbol, "pion_net_") ||
+        drv_starts_with(init_symbol, "pion_once_") ||
+        drv_starts_with(init_symbol, "pion_parse_") ||
+        drv_starts_with(init_symbol, "pion_poll_") ||
+        drv_starts_with(init_symbol, "pion_prof_") ||
+        drv_starts_with(init_symbol, "pion_ptr_") ||
+        drv_starts_with(init_symbol, "pion_rc_") ||
+        drv_starts_with(init_symbol, "pion_rt_") ||
+        drv_starts_with(init_symbol, "pion_scope_") ||
+        drv_starts_with(init_symbol, "pion_sha256_") ||
+        drv_starts_with(init_symbol, "pion_simd_") ||
+        drv_starts_with(init_symbol, "pion_slab_") ||
+        drv_starts_with(init_symbol, "pion_spawn_") ||
+        drv_starts_with(init_symbol, "pion_strbuf_") ||
+        drv_starts_with(init_symbol, "pion_tcp_") ||
+        drv_starts_with(init_symbol, "pion_test_") ||
+        drv_starts_with(init_symbol, "pion_win_") ||
+        drv_starts_with(init_symbol, "pion_world_") ||
+        drv_starts_with(init_symbol, "pion_wsa_") ||
+        drv_starts_with(init_symbol, "pion_x86_") ||
+        drv_starts_with(init_symbol, "pion_arm64_")
+      if is_rt_sym {
+        io_eprintln(
+          world,
+          "error: --init-symbol `" +
+          init_symbol +
+          "` collides with a reserved Pion runtime symbol",
+        )
+        return 1
+      }
+    }
+    if init_symbol != "" && !effective_no_main {
+      let eff_entry = if entry_symbol != "" { entry_symbol } else { "main" }
+      if init_symbol == eff_entry {
+        io_eprintln(
+          world,
+          "error: --init-symbol cannot equal the entry symbol `" + eff_entry + "`",
+        )
+        return 1
+      }
+    }
+    if init_symbol != "" && drv_target_is_wasm(build_resolve_target) && wasm_is_reserved_export_name(init_symbol, wasm_plugin) {
+      io_eprintln(
+        world,
+        "error: --init-symbol `" +
+        init_symbol +
+        "` collides with a reserved Wasm32 export",
+      )
+      return 1
+    }
     if emit_web_rt && !drv_target_is_wasm(build_resolve_target) {
       io_eprintln(world, "error: --emit-web-rt requires --target wasm32")
       return 1
@@ -43714,6 +43948,7 @@ fn drv_main_dispatch(world : World) -> Int {
       offline,
       prof_mask,
       diag=diag,
+      init_symbol=init_symbol,
     )
     let mut final_ok = true
     let mut final_err = ""
