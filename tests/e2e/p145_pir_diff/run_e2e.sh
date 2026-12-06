@@ -2798,6 +2798,10 @@ struct BoxKey {
   tag : String
 }
 
+struct MutBox {
+  mut n : Int
+}
+
 impl Eq for BoxKey {
   fn equal(self : BoxKey, other : BoxKey) -> Bool {
     self.id == other.id
@@ -2881,16 +2885,19 @@ fn check_mut_closures(w : World) -> String {
   }
   let mr1 = bump_in(3)
   let mr2 = bump_mut_args(mut mx, mut ms, 4)
-  // 4. Frozen mutable cell mutated via adopt-if-frozen in scope/spawn.
-  let mut shared = "init"
-  let mut scnt = 0
+  // 4. Cross-thread sharing via Mutex + AtomicInt inside scope/spawn.
+  let shared : Mutex[String] = Mutex::new("init")
+  let scnt = AtomicInt::new(0)
   let worker = fn() -> Unit {
-    shared = "from_thread_" + scnt.to_string()
-    scnt = scnt + 7
+    let cur = scnt.fetch_add(7)
+    let _ = shared.lock()
+    shared.set("from_thread_" + cur.to_string())
+    shared.unlock()
   }
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, worker)
   })
+  let shared_final = shared.with_lock(fn(v : String) -> String { v })
   // 5. Untyped Option/Result/Tuple branch refinement + >8-elem tuple.
   let (t0, t1, _, _, _, _, _, t7, t8) = mk_t9(10, "k")
   let opt_res : Result[(Int, Option[String]), String] = if r1 > 0 {
@@ -2905,7 +2912,7 @@ fn check_mut_closures(w : World) -> String {
   r1.to_string() + "," + snap + "," + s + "|" +
     l0.to_string() + "," + l1.to_string() + "," + l2.to_string() + "," + l0b.to_string() + "|" +
     mr1.to_string() + ":" + mr2.to_string() + ":" + mx.to_string() + ":" + ms + "|" +
-    shared + ":" + scnt.to_string() + "|" + refined
+    shared_final + ":" + scnt.load().to_string() + "|" + refined
 }
 
 fn add2_eval(a : Int, b : Int) -> Int {
@@ -2935,7 +2942,38 @@ fn check_p53a_eval_and_bce() -> String {
     i = i + 1
   }
   let _ = touch_lim()
-  lr.to_string() + ":" + x.to_string() + ":" + sum.to_string()
+  // 3. LHS receiver evaluated before RHS/index when a closure rebinds the root variable.
+  let aa : Array[Int] = [1]
+  let ab : Array[Int] = [2]
+  let mut atarget = aa
+  let achange = fn() -> Int { atarget = ab; 7 }
+  atarget[0] = achange()
+  let ba = MutBox::{ n: 1 }
+  let bb = MutBox::{ n: 2 }
+  let mut btarget = ba
+  let bchange = fn() -> Int { btarget = bb; 7 }
+  btarget.n = bchange()
+  let ca : Array[Int] = [10]
+  let cb : Array[Int] = [20]
+  let mut ctarget = ca
+  let cchange = fn() -> Int { ctarget = cb; 5 }
+  ctarget[0] += cchange()
+  let da = MutBox::{ n: 10 }
+  let db = MutBox::{ n: 20 }
+  let mut dtarget = da
+  let dchange = fn() -> Int { dtarget = db; 5 }
+  dtarget.n += dchange()
+  let ea : Array[Int] = [3]
+  let eb : Array[Int] = [4]
+  let mut etarget = ea
+  let eidx = fn() -> Int { etarget = eb; 0 }
+  etarget[eidx()] = 9
+  lr.to_string() + ":" + x.to_string() + ":" + sum.to_string() + ":" +
+    (aa[0] * 10 + ab[0]).to_string() + ":" +
+    (ba.n * 10 + bb.n).to_string() + ":" +
+    (ca[0] * 100 + cb[0]).to_string() + ":" +
+    (da.n * 100 + db.n).to_string() + ":" +
+    (ea[0] * 10 + eb[0]).to_string()
 }
 
 pub fn main(w : World) -> Int {
@@ -2944,7 +2982,7 @@ pub fn main(w : World) -> Int {
 }
 PION
 
-WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100"
+WANT_P53A="15:101:1-9:1:apple/banana/pear|1:1:ff,-1f,101010,1.5,2.5,Q||15,seed_5,clobbered_by_cb|4,104,204,6|4:8:8:p1_m3_m4|from_thread_0:7|24:k0:k3||13:20:100:72:72:1520:1520:94"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
@@ -2958,10 +2996,11 @@ for MODE in dev rel; do
       exit 1
     fi
     if [ "$PIR" = "1" ]; then
+      P3HITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$P3STATS" | head -n 1)"
       P3FALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$P3STATS" | head -n 1)"
-      if [ "$P3FALLS" != "0" ]; then
+      if [ -z "$P3HITS" ] || [ "$P3HITS" -lt 8 ] || [ "$P3FALLS" != "0" ]; then
         cat "$P3STATS" >&2
-        echo "FAIL: p53a_all $MODE PIR=1 expected fallbacks=0, got '$P3FALLS'" >&2
+        echo "FAIL: p53a_all native $MODE PIR=1 expected hits>=8 fallbacks=0, got hits='$P3HITS' fallbacks='$P3FALLS'" >&2
         exit 1
       fi
     fi
@@ -2973,8 +3012,20 @@ for MODE in dev rel; do
   done
   if command -v node >/dev/null 2>&1; then
     P3WASM="$TMP_DIR/p53a_1_${MODE}.wasm"
-    PION_CACHE_DIR="$TMP_DIR/cas_p53aw_${MODE}" PION_PIR=1 \
-      "$PIONC" build $FLAG --target wasm32 -o "$P3WASM" "$TMP_DIR/p53a_all.pion"
+    P3WSTATS="$TMP_DIR/p53a_1_${MODE}.wasm.err"
+    if ! PION_CACHE_DIR="$TMP_DIR/cas_p53aw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$P3WASM" "$TMP_DIR/p53a_all.pion" 2> "$P3WSTATS"; then
+      cat "$P3WSTATS" >&2
+      echo "FAIL: p53a_all wasm32 build failed ($MODE)" >&2
+      exit 1
+    fi
+    P3WHITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$P3WSTATS" | head -n 1)"
+    P3WFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$P3WSTATS" | head -n 1)"
+    if [ -z "$P3WHITS" ] || [ "$P3WHITS" -lt 8 ] || [ "$P3WFALLS" != "0" ]; then
+      cat "$P3WSTATS" >&2
+      echo "FAIL: p53a_all wasm32 $MODE PIR=1 expected hits>=8 fallbacks=0, got hits='$P3WHITS' fallbacks='$P3WFALLS'" >&2
+      exit 1
+    fi
     GOT_WP3="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$P3WASM")"
     if [ "$GOT_WP3" != "$WANT_P53A" ]; then
       echo "FAIL: p53a_all wasm32 $MODE got '$GOT_WP3', want '$WANT_P53A'" >&2
