@@ -603,7 +603,7 @@ test "into: generic target and leading-dot across packages (.pionsig imports)" {
 }
 
 ///|
-test "into: generic target with closures (annotated, deferred unannotated, sole argument)" {
+test "into: generic target with zero-parameter closures (annotated, inferred return, sole argument)" {
   let src =
     "pub enum Live[T] { Is(T); By(() -> T) }\n" +
     "#into\npub fn Live::of_value[T](v : T) -> Live[T] { Live::Is(v) }\n" +
@@ -632,4 +632,88 @@ test "into: generic target with closures (annotated, deferred unannotated, sole 
   assert_eq(ks.length(), 3)
   let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
   assert_eq(qbe.ssa.length() > 0, true)
+}
+
+///|
+test "into: generic target with a deferred unannotated-parameter closure" {
+  let src =
+    "pub enum Live[T] { Is(T); By(() -> T) }\n" +
+    "#into\npub fn Live::of_value[T](v : T) -> Live[T] { Live::Is(v) }\n" +
+    "#into\npub fn Live::of_map[T](f : (Int) -> T) -> Live[T] { Live::By(fn() -> T { f(5) }) }\n" +
+    "pub fn Live::read[T](self : Live[T]) -> T { match self { .Is(v) => v; .By(f) => f() } }\n" +
+    "fn keyed[K : Eq](into key : Live[K], probe : K) -> Bool { key.read() == probe }\n" +
+    "fn solo[K](into key : Live[K]) -> K { key.read() }\n" +
+    "fn use_it() -> Bool { keyed(fn(x) { x + 1 }, 6) && solo(fn(x) { x * 2 }) == 10 }\n"
+  let cr = check_source_files_full("main", ["main.pion"], [src])
+  into_assert_clean(cr.diagnostics)
+  let ks = cr.tc.call_into_convs.keys()
+  assert_eq(ks.length(), 2)
+  let mut i = 0
+  while i < ks.length() {
+    match cr.tc.call_into_convs.get(ks[i]) {
+      Some(conv) => {
+        assert_eq(conv.name, "of_map")
+        assert_eq(ty_has_tparam(conv.target_ty), false)
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+}
+
+///|
+test "into: optional generic target checks the whole payload type (Pair[K, K])" {
+  let src =
+    "struct Pair[A, B] {\n  a : A\n  b : B\n}\n" +
+    "struct View { id : Int }\n" +
+    "fn opt_same[K](into k? : Pair[K, K]) -> Int { match k { .Some(_) => 1; .None => 0 } }\n" +
+    "fn View::opt_same[K](self : View, into k? : Pair[K, K]) -> Int { let _ = self; match k { .Some(_) => 1; .None => 0 } }\n"
+  let bad_fn = src + "fn use_it() -> Int { opt_same(k=Pair::{ a: \"hello\", b: 42 }) }\n"
+  let r1 = check_source_files("main", ["main.pion"], [bad_fn])
+  assert_eq(into_has_code(r1.diagnostics, "E_TYPE_MISMATCH"), true)
+  let bad_m = src + "fn use_it(v : View) -> Int { v.opt_same(k=Pair::{ a: \"hello\", b: 42 }) }\n"
+  let r2 = check_source_files("main", ["main.pion"], [bad_m])
+  assert_eq(into_has_code(r2.diagnostics, "E_TYPE_MISMATCH"), true)
+  let ok = src + "fn use_it(v : View) -> Int { opt_same(k=Pair::{ a: 1, b: 2 }) + v.opt_same(k=Pair::{ a: \"x\", b: \"y\" }) }\n"
+  let cr = check_source_files_full("main", ["main.pion"], [ok])
+  into_assert_clean(cr.diagnostics)
+  assert_eq(cr.tc.call_into_convs.length(), 0)
+}
+
+///|
+test "into: caller type parameters bound into the callee are never re-opened" {
+  let pre =
+    into_generic_prelude() +
+    "fn callee[A : Eq, B](x : A, into y : Live[A], z : B) -> Bool { let _ = z; x == y.read() }\n" +
+    "fn callee_opt[A : Eq, B](x : A, into y? : Live[A], z~ : B) -> Bool {\n" +
+    "  let _ = z\n" +
+    "  match y { .Some(l) => x == l.read(); .None => false }\n" +
+    "}\n"
+  // `A` is the caller's `B`; the callee's own `B` is still unbound: `"str_val"` must not fit.
+  let bad = pre + "fn caller[B : Eq](v : B) -> Bool { callee(v, \"str_val\", 99) }\n"
+  let r1 = check_source_files("main", ["main.pion"], [bad])
+  assert_eq(into_has_code(r1.diagnostics, "E_TYPE_MISMATCH"), true)
+  let bad_opt = pre + "fn caller[B : Eq](v : B) -> Bool { callee_opt(v, y=\"str_val\", z=99) }\n"
+  let r2 = check_source_files("main", ["main.pion"], [bad_opt])
+  assert_eq(into_has_code(r2.diagnostics, "E_TYPE_MISMATCH"), true)
+  // The legal forms: the caller's own `B` value converts to `Live[B]`.
+  let ok =
+    pre +
+    "fn caller[B : Eq](v : B) -> Bool { callee(v, v, 99) && callee_opt(v, y=v, z=\"s\") }\n" +
+    "fn keyed[K : Eq](into key : Live[K], probe : K) -> Bool { key.read() == probe }\n" +
+    "fn pass_own[T : Eq](x : T, s : ReadSignal[T]) -> Bool { keyed(x, x) && keyed(s, x) }\n" +
+    "fn use_it() -> Bool { caller(42) && pass_own(\"a\", ReadSignal::{ v: \"a\" }) }\n"
+  let cr = check_source_files_full("main", ["main.pion"], [ok])
+  into_assert_clean(cr.diagnostics)
+  let qbe = emit_qbe_package_with_tc(cr.pkg, cr.tc, false)
+  assert_eq(qbe.ssa.length() > 0, true)
+  // The caller's `T` without `Eq` cannot satisfy `K : Eq`.
+  let unbounded =
+    into_generic_prelude() +
+    "fn keyed[K : Eq](into key : Live[K]) -> Int { let _ = key; 1 }\n" +
+    "fn pass_own[T](x : T) -> Int { keyed(x) }\n"
+  let r3 = check_source_files("main", ["main.pion"], [unbounded])
+  assert_eq(r3.diagnostics.length() > 0, true)
 }

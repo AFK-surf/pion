@@ -2,7 +2,8 @@
 set -eu
 
 # `#into` ergonomics E2E: generic `into` targets and leading-dot variants through one hop.
-# Covers, across 3 packages (A defines `Live[T]` + converters, B declares `into` APIs, C calls):
+# Covers, across packages (A defines `Live[T]` + converters, B declares `into` APIs, C calls;
+# D depends on B only and reaches A's types and converters transitively):
 #   1. `fn View::measured[K : Eq](self, into key : Live[K], probe : K)` and a free generic fn fed
 #      `String`, `Int` and `ReadSignal[String]` (Tier 1 `of_signal` beats Tier 2 `of_value`), plus
 #      the optional named form `into k? : Live[K]`; the recorded conversion targets are concrete.
@@ -25,7 +26,7 @@ export PION_CACHE_DIR="$TMP_DIR/cas"
 mkdir -p "$PION_CACHE_DIR"
 
 PROJ="$TMP_DIR/proj"
-mkdir -p "$PROJ/pkg_a/src" "$PROJ/pkg_b/src" "$PROJ/pkg_c/src"
+mkdir -p "$PROJ/pkg_a/src" "$PROJ/pkg_b/src" "$PROJ/pkg_c/src" "$PROJ/pkg_d/src"
 
 cat > "$PROJ/pkg_a/pion.toml" <<'EOF'
 [package]
@@ -173,7 +174,31 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
-FMT_JSON=$("$PIONC" fmt --check --json "$PROJ/pkg_a" "$PROJ/pkg_b" "$PROJ/pkg_c")
+# pkg_d depends on pkg_b only: `Live` / `Align` and their converters are reached transitively.
+cat > "$PROJ/pkg_d/pion.toml" <<'EOF'
+[package]
+name = "pkg_d"
+version = "0.1.0"
+
+[dependencies]
+pkg_b = { path = "../pkg_b" }
+EOF
+
+cat > "$PROJ/pkg_d/src/main.pion" <<'EOF'
+import "pkg_b" as b
+
+pub fn main(world : World) -> Int {
+  let v = b::View::{ id: 3 }
+  let g = v.measured("t", "t") && b::keyed(5, 5)
+  let d = v.align(.End)
+  let w = b::width(.Px(2.5))
+  io_println("transitive g=\{g} d=\{d} w=\{w}")
+  let _ = world
+  0
+}
+EOF
+
+FMT_JSON=$("$PIONC" fmt --check --json "$PROJ/pkg_a" "$PROJ/pkg_b" "$PROJ/pkg_c" "$PROJ/pkg_d")
 if [ "$FMT_JSON" != '{"ok":true,"unformatted":[]}' ]; then
   echo "FAIL: p_into_generic_dot fmt --check failed: $FMT_JSON" >&2
   exit 1
@@ -194,6 +219,16 @@ if [ "$LEGACY_OUT" != "$EXPECTED" ]; then
   echo "FAIL: p_into_generic_dot PION_PIR=0 mismatch! expected='$EXPECTED' got='$LEGACY_OUT'" >&2
   exit 1
 fi
+
+EXPECTED_D='transitive g=true d=2 w=2.5'
+for MODE in 1 0; do
+  D_OUT=$(PION_PIR=$MODE "$PIONC" run "$PROJ/pkg_d")
+  echo "p_into_generic_dot transitive PION_PIR=$MODE -> $D_OUT"
+  if [ "$D_OUT" != "$EXPECTED_D" ]; then
+    echo "FAIL: p_into_generic_dot transitive mismatch (PION_PIR=$MODE)! expected='$EXPECTED_D' got='$D_OUT'" >&2
+    exit 1
+  fi
+done
 
 if command -v node >/dev/null 2>&1; then
   WASM_OUT=$(PION_WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PIONC" run --target wasm32 "$PROJ/pkg_c")
