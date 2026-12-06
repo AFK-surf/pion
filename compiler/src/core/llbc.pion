@@ -50,6 +50,9 @@ pub enum LExpr {
   LIte(LExpr, LExpr, LExpr, Ty)
   /// Reference to a pure constant item (`pkg::NAME`).
   LConstRef(String, Ty)
+  /// First-class closure emitted in `pir_mode` only:
+  /// `(params, ret_ty, captures, body, span, fn_ty)`.
+  LClosure(Array[(String, Ty)], Ty, Array[(String, Ty)], LBlock, Span, Ty)
 }
 
 ///|
@@ -74,6 +77,8 @@ pub enum LCallee {
   CBuiltin(String)
   /// A non-pure constant item.
   CConst(String)
+  /// Indirect call to a closure value (`pir_mode` only).
+  CClosure(LExpr)
 }
 
 ///|
@@ -317,6 +322,8 @@ struct LG {
   pir_release : Bool
   pir_fn_cache : Map[String, Option[LFnDef]]
   pir_inline_cand_cache : Map[String, Option[PirInlineCand]]
+  pir_noescape_cache : Map[String, Int64]
+  mut pir_noescape_ready : Bool
 }
 
 ///|
@@ -332,6 +339,8 @@ fn lg_new(inputs : Array[LlbcInput]) -> LG {
     pir_release: false,
     pir_fn_cache: Map([]),
     pir_inline_cand_cache: Map([]),
+    pir_noescape_cache: Map([]),
+    pir_noescape_ready: false,
   }
   let mut i = 0
   while i < inputs.length() {
@@ -563,6 +572,7 @@ struct LB {
   used : Map[String, Bool]
   var_tys : Map[String, Ty]
   var_spans : Map[String, Span]
+  mut_locals : Map[String, Bool]
   temps : Map[String, Bool]
   blocks : Array[Array[LStmt]]
   preludes : Array[LPrelude]
@@ -593,6 +603,7 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     used: Map([]),
     var_tys: Map([]),
     var_spans: Map([]),
+    mut_locals: Map([]),
     temps: Map([]),
     blocks: blocks,
     preludes: [],
@@ -820,6 +831,7 @@ pub fn l_expr_ty(e : LExpr) -> Ty {
     LPure(_, _, t) => t
     LIte(_, _, _, t) => t
     LConstRef(_, t) => t
+    LClosure(_, _, _, _, _, t) => t
   }
 }
 
@@ -891,6 +903,16 @@ fn l_expr_mentions(e : LExpr, n : String) -> Bool {
       false
     }
     LIte(c, a, d, _) => l_expr_mentions(c, n) || l_expr_mentions(a, n) || l_expr_mentions(d, n)
+    LClosure(_, _, caps, _, _, _) => {
+      let mut i = 0
+      while i < caps.length() {
+        if caps[i].0 == n {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
     _ => false
   }
 }
@@ -1210,7 +1232,7 @@ fn l_exprs_write_heap(tc : TypeChecker, es : Array[Expr]) -> Bool {
 /// cannot be reassigned by a non-`mut`-arg call and return `false` in O(1).
 fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
   match v {
-    LLit(_, _, _) | LConstRef(_, _) | LVar(_, _) => false
+    LLit(_, _, _) | LConstRef(_, _) | LVar(_, _) | LClosure(_, _, _, _, _, _) => false
     LField(obj, fname, sty, _) => {
       let is_mut_field = match sty {
         TStruct(gname, _) =>
@@ -1440,10 +1462,19 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
         None =>
           match lb_const_item(b, q, m) {
             Some(r) => r
-            None => {
-              lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
-              l_unit()
-            }
+            None =>
+              if b.g.pir_mode {
+                match lb_fn_ref_as_closure(b, q, m, ty, sp) {
+                  Some(clo) => clo
+                  None => {
+                    lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
+                    l_unit()
+                  }
+                }
+              } else {
+                lb_err(b, sp, "unsupported path `" + q + "::" + m + "`", q + "::" + m)
+                l_unit()
+              }
           }
       }
     }
@@ -1584,10 +1615,13 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
         lb_err(b, sp, "`as` conversions are not extractable", "as")
         l_unit()
       }
-    EClosure(_, _, _, sp) => {
-      lb_err(b, sp, "closures are not extractable", "fn(...) { ... }")
-      l_unit()
-    }
+    EClosure(params, _, body, sp) =>
+      if b.g.pir_mode {
+        lb_lower_closure(b, params, body, e, sp)
+      } else {
+        lb_err(b, sp, "closures are not extractable", "fn(...) { ... }")
+        l_unit()
+      }
     EScope(_, _, sp) | ESpawn(_, _, sp) => {
       lb_err(b, sp, "concurrency is not extractable", "scope / spawn")
       l_unit()
@@ -1634,11 +1668,229 @@ fn lb_ident(b : LB, n : String, e : Expr, sp : Span) -> LExpr {
   }
   match lb_const_item(b, "", n) {
     Some(r) => r
-    None => {
-      lb_err(b, sp, "unsupported reference to `" + n + "`", n)
-      l_unit()
+    None =>
+      if b.g.pir_mode {
+        match lb_fn_ref_as_closure(b, "", n, ty, sp) {
+          Some(clo) => clo
+          None => {
+            lb_err(b, sp, "unsupported reference to `" + n + "`", n)
+            l_unit()
+          }
+        }
+      } else {
+        lb_err(b, sp, "unsupported reference to `" + n + "`", n)
+        l_unit()
+      }
+  }
+}
+
+///|
+/// Lowers a top-level function value (`f` or `pkg::f`) into a 0-capture
+/// trampoline `LClosure` in `pir_mode`.
+fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> Option[LExpr] {
+  let (ptys, rty) = match ty {
+    TFn(ps, r) => (ps, r)
+    _ => return None
+  }
+  let (pkg, fi_opt) = if q.length() == 0 {
+    (b.pkg, b.tc.fns.get(n))
+  } else {
+    match resolve_alias_pkg(b.tc, q) {
+      Some(ip) => (ip.name, ip.tc.fns.get(n))
+      None => return None
     }
   }
+  match fi_opt {
+    Some(fi) => {
+      if fi.decl.type_params.length() != 0 ||
+        fi.decl.type_bounds.length() != 0 ||
+        fi.param_tys.length() != ptys.length() ||
+        fi.decl.params.length() != ptys.length() {
+        return None
+      }
+      let mut i = 0
+      while i < fi.decl.params.length() {
+        if fi.decl.params[i].is_mut {
+          return None
+        }
+        i = i + 1
+      }
+      let key = "fn:" + l_gq(pkg, n)
+      lg_enqueue(b.g, key)
+      l_push_unique(b.callees, key)
+      let lparams : Array[(String, Ty)] = []
+      let args : Array[LArg] = []
+      i = 0
+      while i < ptys.length() {
+        let pn = lb_fresh(b, "__fp")
+        b.var_tys.set(pn, ptys[i])
+        lparams.push((pn, ptys[i]))
+        args.push(AVal(LVar(pn, ptys[i])))
+        i = i + 1
+      }
+      let cbody = if l_wants_value(rty) {
+        let rv = lb_fresh(b, "__fr")
+        b.var_tys.set(rv, rty)
+        LBlock::{
+          stmts: [LSCall(rv, rty, CItem(key, [], []), args, [], false, sp)],
+          tail: Some(LVar(rv, rty)),
+        }
+      } else {
+        LBlock::{
+          stmts: [LSCall("", rty, CItem(key, [], []), args, [], false, sp)],
+          tail: None,
+        }
+      }
+      Some(LClosure(lparams, rty, [], cbody, sp, ty))
+    }
+    None => None
+  }
+}
+
+///|
+/// Lowers a closure expression `fn(...) { ... }` into `LClosure` in `pir_mode`.
+/// Closures capturing outer `let mut` / `mut` parameters fall back cleanly to
+/// legacy `qbe.pion` (which boxes mutable cells).
+fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr, sp : Span) -> LExpr {
+  let fn_ty0 = lb_expr_ty(b, e)
+  let fn_ty = match fn_ty0 {
+    TFn(_, _) => fn_ty0
+    _ =>
+      match tc_closure_infer_get(b.tc, sp) {
+        Some(t) => lb_ty_of(b, t)
+        None => fn_ty0
+      }
+  }
+  let (ptys, rty) = match fn_ty {
+    TFn(ps, r) if ps.length() == params.length() => (ps, r)
+    _ => {
+      b.aborted = true
+      return l_unit()
+    }
+  }
+  if ty_has_unresolved(rty) {
+    b.aborted = true
+    return l_unit()
+  }
+  let param_locals : Map[String, Bool] = Map([])
+  let mut pi = 0
+  while pi < params.length() {
+    if params[pi].is_mut || ty_has_unresolved(ptys[pi]) {
+      b.aborted = true
+      return l_unit()
+    }
+    param_locals.set(params[pi].name, true)
+    pi = pi + 1
+  }
+  let raw_caps : Array[CaptureInfo] = []
+  collect_stmts_captures(body, param_locals, raw_caps)
+  let captures : Array[(String, Ty)] = []
+  let cap_src_names : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut ci = 0
+  while ci < raw_caps.length() {
+    let cname = raw_caps[ci].name
+    if !seen.contains(cname) {
+      match lb_lookup(b, cname) {
+        Some(lname) => {
+          if b.mut_locals.contains(lname) {
+            b.aborted = true
+            return l_unit()
+          }
+          let cty = lb_var_ty(b, lname)
+          if ty_has_unresolved(cty) {
+            b.aborted = true
+            return l_unit()
+          }
+          seen.set(cname, true)
+          captures.push((lname, cty))
+          cap_src_names.push(cname)
+        }
+        None => ()
+      }
+    }
+    ci = ci + 1
+  }
+  let sub = LB::{
+    g: b.g,
+    tc: b.tc,
+    pkg: b.pkg,
+    fn_name: b.fn_name,
+    scopes: [Map([])],
+    used: b.used,
+    var_tys: b.var_tys,
+    var_spans: b.var_spans,
+    mut_locals: Map([]),
+    temps: Map([]),
+    blocks: [[]],
+    preludes: [],
+    type_params: b.type_params,
+    bounds: b.bounds,
+    type_subst: b.type_subst,
+    callees: b.callees,
+    ret_ty: rty,
+    scope_floor: 0,
+    def_subst: b.def_subst,
+    aborted: false,
+  }
+  ci = 0
+  while ci < captures.length() {
+    sub.scopes[0].set(cap_src_names[ci], captures[ci].0)
+    ci = ci + 1
+  }
+  lb_push_scope(sub)
+  let lparams : Array[(String, Ty)] = []
+  pi = 0
+  while pi < params.length() {
+    let pn = lb_declare(sub, params[pi].name, ptys[pi])
+    lparams.push((pn, ptys[pi]))
+    pi = pi + 1
+  }
+  let tail = lb_stmts(sub, body, 0, l_wants_value(rty))
+  if sub.aborted {
+    b.aborted = true
+    return l_unit()
+  }
+  let cbody = lb_close(sub, tail)
+  LClosure(lparams, rty, captures, cbody, sp, fn_ty)
+}
+
+///|
+/// Lowers an indirect closure call `callee(raw_args...)` in `pir_mode`,
+/// preserving exact left-to-right argument and callee evaluation order.
+fn lb_call_closure(b : LB, callee : Expr, raw_args : Array[Expr], ty : Ty, sp : Span) -> LExpr {
+  let cv0 = lb_expr(b, callee)
+  let cty = l_expr_ty(cv0)
+  let (ptys, rty) = match cty {
+    TFn(ps, r) => (ps, r)
+    _ => {
+      b.aborted = true
+      return l_unit()
+    }
+  }
+  if ptys.length() != raw_args.length() {
+    b.aborted = true
+    return l_unit()
+  }
+  let cv = lb_snap_for_exprs(b, b.tc, cv0, raw_args, 0)
+  let args : Array[LArg] = []
+  let mut i = 0
+  while i < raw_args.length() {
+    match raw_args[i] {
+      ENamedArg(_, _, _, _) | EMutArg(_, _) => {
+        b.aborted = true
+        return l_unit()
+      }
+      ae => {
+        let av0 = lb_expr(b, ae)
+        let av = lb_snap_for_exprs(b, b.tc, av0, raw_args, i + 1)
+        args.push(AVal(av))
+      }
+    }
+    i = i + 1
+  }
+  let res_ty = if !ty_has_unresolved(ty) { ty } else { rty }
+  lb_emit_call(b, res_ty, CClosure(cv), args, [])
 }
 
 ///|
@@ -3011,6 +3263,9 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     }
   }
   if is_local {
+    if b.g.pir_mode {
+      return lb_call_closure(b, callee, raw_args, ty, sp)
+    }
     lb_err(b, sp, "calling a closure is not extractable", vname)
     return l_unit()
   }
@@ -3262,6 +3517,12 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     None => ()
   }
   if target.length() == 0 || drv_l_starts_with(target, "builtin::") || drv_l_starts_with(target, "closure::") {
+    if b.g.pir_mode && !drv_l_starts_with(target, "builtin::") {
+      match lb_expr_ty(b, callee) {
+        TFn(_, _) => return lb_call_closure(b, callee, raw_args, ty, sp)
+        _ => ()
+      }
+    }
     lb_err(b, sp, "unsupported call target `" + target + "`", target)
     return l_unit()
   }
@@ -4010,8 +4271,8 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
       let st = l_expr_ty(sv)
       let dest = if want { lb_temp(b, ty) } else { "" }
       let arms : Array[LMArm] = [
-        LMArm::{ pat: pat, guard_e: None, code: then_c, span: EMPTY_SPAN },
-        LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: else_c, span: EMPTY_SPAN },
+        LMArm::{ pat: pat, guard_e: None, code: then_c, span: EMPTY_SPAN, or_group: 0 },
+        LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: else_c, span: EMPTY_SPAN, or_group: 0 },
       ]
       lb_match_arms(b, sv, st, arms, 0, dest, ty)
       return if want { LVar(dest, ty) } else { l_unit() }
@@ -4062,6 +4323,7 @@ struct LMArm {
   guard_e : Option[Expr]
   code : LCode
   span : Span
+  or_group : Int
 }
 
 ///|
@@ -4722,8 +4984,8 @@ fn lb_try_lower_or_group(
   if !b.g.pir_mode {
     return None
   }
-  let sp0 = arms[from].span
-  if sp0.line <= 0 || !l_pat_simple(b, arms[from].pat) {
+  let og0 = arms[from].or_group
+  if og0 <= 0 || !l_pat_simple(b, arms[from].pat) {
     return None
   }
   match arms[from].guard_e {
@@ -4732,12 +4994,11 @@ fn lb_try_lower_or_group(
   }
   let mut end = from + 1
   while end < arms.length() {
-    let spj = arms[end].span
     let no_guard = match arms[end].guard_e {
       Some(_) => false
       None => true
     }
-    if spj.line == sp0.line && spj.col == sp0.col && spj.file == sp0.file && no_guard && l_pat_simple(b, arms[end].pat) {
+    if arms[end].or_group == og0 && no_guard && l_pat_simple(b, arms[end].pat) {
       end = end + 1
     } else {
       break
@@ -4748,7 +5009,7 @@ fn lb_try_lower_or_group(
   }
   let (lp0, checks0) = lb_pat(b, arms[from].pat, st)
   if checks0.length() != 0 {
-    return None
+    panic("ICE: non-simple pat in or-group")
   }
   let base_scope = b.scopes[b.scopes.length() - 1]
   let lps : Array[LPat] = [lp0]
@@ -5170,7 +5431,7 @@ fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
   let marms : Array[LMArm] = []
   let mut i = 0
   while i < arms.length() {
-    marms.push(LMArm::{ pat: arms[i].pat, guard_e: arms[i].guard_expr, code: LCExpr(arms[i].body), span: arms[i].span })
+    marms.push(LMArm::{ pat: arms[i].pat, guard_e: arms[i].guard_expr, code: LCExpr(arms[i].body), span: arms[i].span, or_group: arms[i].or_group })
     i = i + 1
   }
   let want = l_wants_value(ty)
@@ -5311,7 +5572,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     return
   }
   match s {
-    SLet(name, _, _, init, sp) => {
+    SLet(name, is_mut, _, init, sp) => {
       let ty0 = match tc_let_infer_get(b.tc, sp, LI_TAG_BARE) {
         Some(t) => lb_ty_of(b, t)
         None => lb_expr_ty(b, init)
@@ -5320,6 +5581,9 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       let ty = if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) }
       let v = lb_refine_empty_init(v0, ty)
       let n = lb_declare(b, name, ty)
+      if is_mut {
+        b.mut_locals.set(n, true)
+      }
       if b.g.pir_mode && sp.line > 0 {
         b.var_spans.set(n, sp)
       }
@@ -5913,6 +6177,8 @@ fn pir_lg_new(tc : TypeChecker, pir_release : Bool) -> LG {
     pir_release: pir_release,
     pir_fn_cache: Map([]),
     pir_inline_cand_cache: Map([]),
+    pir_noescape_cache: Map([]),
+    pir_noescape_ready: false,
   }
 }
 
@@ -5935,6 +6201,9 @@ fn pir_lower_fn(
       TError
     }
     let n = lb_declare(b, fd.params[i].name, t)
+    if fd.params[i].is_mut {
+      b.mut_locals.set(n, true)
+    }
     params.push(LParam::{ name: n, ty: t, is_mut: fd.params[i].is_mut })
     i = i + 1
   }
@@ -6342,7 +6611,7 @@ fn l_block_pkgs(blk : LBlock, out : Array[String]) -> Unit {
           }
           CDictMethod(d, _) => l_dict_pkgs(d, out)
           CConst(k) => l_push_unique(out, l_key_pkg(k))
-          CBuiltin(_) => ()
+          CBuiltin(_) | CClosure(_) => ()
         }
       LSIf(_, t, e, _, _) => {
         l_block_pkgs(t, out)

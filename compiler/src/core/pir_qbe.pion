@@ -60,6 +60,8 @@ struct PirEmit {
   lg : LG
   lfn : LFnDef
   is_sret : Bool
+  is_clo_ret : Bool
+  noescape_local_clos : Map[String, Bool]
   mut_vars : Map[String, Bool]
   mut ssa_vals : Map[String, String]
   slots : Map[String, String]
@@ -540,6 +542,19 @@ fn pir_ty_ok_depth(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
     TOption(inner) => pir_ty_ok_depth(g, inner, depth + 1)
     TResult(ok_ty, err_ty) =>
       pir_ty_ok_depth(g, ok_ty, depth + 1) && pir_ty_ok_depth(g, err_ty, depth + 1)
+    TFn(ps, r) => {
+      if !pir_ty_ok_depth(g, r, depth + 1) {
+        return false
+      }
+      let mut i = 0
+      while i < ps.length() {
+        if !pir_ty_ok_depth(g, ps[i], depth + 1) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
     _ => false
   }
 }
@@ -1237,6 +1252,7 @@ fn pir_expr_ok(g : QbeGen, lg : LG, e : LExpr) -> Bool {
       }
       true
     }
+    LClosure(ps, rty, caps, body, _, fty) => pir_closure_ok(g, lg, ps, rty, caps, body, fty)
   }
 }
 
@@ -1505,6 +1521,16 @@ fn pir_stmt_ok(g : QbeGen, lg : LG, s : LStmt, flags : Array[Bool], in_loop : Bo
             }
             None => false
           }
+        CClosure(ce) => {
+          match ce {
+            LClosure(_, _, _, _, _, _) => flags[0] = true
+            _ => ()
+          }
+          mut_outs.length() == 0 && pir_expr_ok(g, lg, ce) && (match l_expr_ty(ce) {
+            TFn(ps, _) => ps.length() == args.length()
+            _ => false
+          })
+        }
         CDictMethod(_, _) | CConst(_) => false
       }
     }
@@ -4627,6 +4653,8 @@ fn pir_emit_expr_moving(
       qval(res, ty)
     }
     LArrayLit(elems, ty) => pir_emit_array_lit_owned(pe, elems, ty)
+    LClosure(ps, rt, caps, body, sp, fty) =>
+      pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, false)
   }
 }
 
@@ -6203,13 +6231,19 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
     qbe_emit_term(g, "ret")
     return
   }
-  let ret_reg = match ret_e {
+  let ret_reg0 = match ret_e {
     Some(e) => {
       let rv = pir_emit_expr_moving(pe, e, 0, moved)
       qbe_coerce_val(g, rv, ret_ty)
     }
     None => qbe_zero_reg(ret_ty)
   }
+  let ret_reg = if pe.is_clo_ret {
+    qbe_as_l(g, qval(ret_reg0, ret_ty))
+  } else {
+    ret_reg0
+  }
+  let slot_ret_ty = if pe.is_clo_ret { TInt64 } else { ret_ty }
   pir_emit_mut_param_writebacks(pe)
   if pe.rc_scopes.length() >= 1 &&
     pe.rc_scopes[0].length() >= 4 &&
@@ -6221,7 +6255,7 @@ fn pir_emit_return_expr(pe : PirEmit, ret_e : Option[LExpr]) -> Unit {
     if pe.ret_slot.length() == 0 {
       pe.ret_slot = qbe_alloc_slot(g)
     }
-    pir_store_slot(g, pe.ret_slot, ret_ty, ret_reg)
+    pir_store_slot(g, pe.ret_slot, slot_ret_ty, ret_reg)
     qbe_emit_term2(g, "jmp ", pir_find_or_add_ret_epi(pe))
     return
   }
@@ -7329,24 +7363,32 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         pir_drop_temps(pe, btemps)
         pir_bind_var(pe, name, ty, reg)
         pe.borrow_anchors.set(name, borrowed_anchor)
-        if borrowed_anchor != "__const" {
+        if !starts_with_str(borrowed_anchor, "__") {
           pe.pinned_borrow_anchors.set(borrowed_anchor, true)
         }
       } else {
-        let v = pir_emit_expr_owned(pe, e)
-        let reg0 = qbe_coerce_val(g, v, ty)
-        let reg = if is_immut &&
-          !starts_with_str(name, "__") &&
-          (match ty {
-            TFloat | TDouble => true
-            _ => false
-          }) {
-          pir_as_temp(g, reg0, qbe_abi_ty(ty))
-        } else {
-          reg0
+        match e {
+          LClosure(ps, rt, caps, body, sp, fty) if is_immut && pe.noescape_local_clos.contains(name) => {
+            let cv = pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
+            pir_bind_var(pe, name, ty, cv.reg)
+          }
+          _ => {
+            let v = pir_emit_expr_owned(pe, e)
+            let reg0 = qbe_coerce_val(g, v, ty)
+            let reg = if is_immut &&
+              !starts_with_str(name, "__") &&
+              (match ty {
+                TFloat | TDouble => true
+                _ => false
+              }) {
+              pir_as_temp(g, reg0, qbe_abi_ty(ty))
+            } else {
+              reg0
+            }
+            pir_bind_var(pe, name, ty, reg)
+            pir_register_rc_local(pe, name, ty, reg)
+          }
         }
-        pir_bind_var(pe, name, ty, reg)
-        pir_register_rc_local(pe, name, ty, reg)
       }
       if is_immut {
         match e {
@@ -7583,6 +7625,11 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                 arg_abis.push("l")
                 arg_regs.push(sret_target)
               }
+              let noesc_mask = if targs.length() == 0 && dicts.length() == 0 {
+                pir_get_noescape_mask(g, pe.lg, key)
+              } else {
+                0L
+              }
               let has_mut_arg = mut_outs.length() > 0
               let saved_pin = pe.pin_mut_fields
               pe.pin_mut_fields = true
@@ -7590,12 +7637,18 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
               while i < args.length() {
                 match args[i] {
                   AVal(ae) => {
-                    let av = if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) {
-                      let ov = pir_emit_expr_owned(pe, ae)
-                      pir_push_temp(pe, call_temps, ov.reg, ov.ty)
-                      ov
-                    } else {
-                      pir_emit_expr_borrowed(pe, ae, call_temps)
+                    let arg_noesc = i < 62 && ((noesc_mask >> i.to_int64()) & 1L) != 0L
+                    let av = match ae {
+                      LClosure(ps, rt, caps, body, sp, fty) if arg_noesc =>
+                        pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
+                      _ =>
+                        if has_mut_arg && pir_needs_rc(g, spec.param_tys[i]) {
+                          let ov = pir_emit_expr_owned(pe, ae)
+                          pir_push_temp(pe, call_temps, ov.reg, ov.ty)
+                          ov
+                        } else {
+                          pir_emit_expr_borrowed(pe, ae, call_temps)
+                        }
                     }
                     arg_abis.push(qbe_abi_ty(spec.param_tys[i]))
                     arg_regs.push(qbe_coerce_val(g, av, spec.param_tys[i]))
@@ -7708,6 +7761,10 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             }
             None => panic("pir internal error: unresolved CItem " + key)
           }
+        CClosure(ce) => {
+          pir_clear_oob_cache(pe)
+          pir_emit_closure_call(pe, ce, args, ty)
+        }
         _ => panic("pir internal error: unsupported callee outside pilot subset")
       }
       pir_writeback_call_mut_outs(pe, mut_slots, mut_slot_tys, mut_outs)
@@ -8969,7 +9026,7 @@ fn pir_emit_while_cond_prefix(pe : PirEmit, prefix : Array[LStmt]) -> Unit {
 /// Maximum `pir_block_cost` of a single counted `while` loop body eligible for
 /// Native-only versioned PIR loop BCE (`@wh_fast` / `@wh_slow`), and the
 /// per-function cumulative duplicated-body budget to bound `.text` growth.
-let PIR_BCE_MAX_BODY_COST : Int = 160
+let PIR_BCE_MAX_BODY_COST : Int = 80
 
 ///|
 let PIR_BCE_FN_BUDGET : Int = 240
@@ -9066,7 +9123,7 @@ fn pir_try_emit_while_bce(pe : PirEmit, wm : PirWhileMatch) -> Bool {
     return false
   }
   let body_cost = pir_block_cost(wm.wbody)
-  if body_cost > 80 || body_cost > PIR_BCE_MAX_BODY_COST || pe.bce_fn_cost + body_cost > PIR_BCE_FN_BUDGET {
+  if body_cost > PIR_BCE_MAX_BODY_COST || pe.bce_fn_cost + body_cost > PIR_BCE_FN_BUDGET {
     return false
   }
   let (lt_cond, extra_cond) = match wm.cond {
@@ -9788,11 +9845,14 @@ fn pir_try_emit_fn_decl(
   } else {
     inlined_body
   }
+  let noesc_locals = pir_collect_noescape_local_clos(g, lg, opt_body, mut_vars)
   let pe = PirEmit::{
     g: g,
     lg: lg,
     lfn: lfn,
     is_sret: is_sret,
+    is_clo_ret: false,
+    noescape_local_clos: noesc_locals,
     mut_vars: mut_vars,
     ssa_vals: Map([]),
     slots: Map([]),
