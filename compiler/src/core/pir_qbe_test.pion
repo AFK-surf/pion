@@ -552,8 +552,8 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
     si = si + 1
   }
   scc_sb.write_string("pub fn s20(x : Int) -> Int { if x < 0 { 1 } else { s0(x - 40) + 1 } }\n")
-  // Also test a cyclic SCC calling a small non-PIR helper (must fall back cleanly).
-  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let s = x.to_string(); s.length() }\n")
+  // Also test a cyclic SCC calling a small non-PIR helper (StringBuilder is still non-PIR).
+  scc_sb.write_string("fn non_pir_leaf(x : Int) -> Int { let sb = StringBuilder(); sb.write_string(\"a\"); sb.length() + x }\n")
   scc_sb.write_string("pub fn bad_a(x : Int) -> Int { if x <= 0 { 0 } else { bad_b(x - 1) } }\n")
   scc_sb.write_string("pub fn bad_b(x : Int) -> Int { if x <= 0 { non_pir_leaf(x) } else { bad_a(x - 1) } }\n")
   let prev3 = qbe_pir_is_enabled()
@@ -566,4 +566,330 @@ test "p2_2: PIR mut params, packed Option/Result/?, and #verify" {
   qbe_set_pir_enabled(prev3)
   assert_eq(scc_hits, 21)
   assert_eq(scc_falls, 3)
+}
+
+///| P2-2B RC types in PIR: String, Bytes, Array/FixedArray/ImmArray (incl. flat val struct),
+///| heap struct + LSSetField, > 8 B val struct & Tuple + sret + LSLetTuple fusion,
+///| niche/boxed Option, boxed Result, niche & general payload enum, mut RC params,
+///| two-pass LSMatch partial-match no-leak, and mut-field aliasing safety.
+
+///|
+#derive(Eq)
+val struct PirBigVal {
+  a : Int64
+  b : Int64
+  tag : Int
+}
+
+///|
+struct PirMutBox {
+  mut label : String
+  mut count : Int
+}
+
+///|
+struct PirOuterBox {
+  inner : PirMutBox
+  name : String
+}
+
+///|
+#derive(Eq)
+enum PirNicheList {
+  PNil
+  PCons(String, PirNicheList)
+}
+
+///|
+#derive(Eq)
+enum PirExpr {
+  PirEInt(Int)
+  PirEStr(String)
+  PirEAdd(PirExpr, PirExpr)
+  PirEZero
+}
+
+///|
+fn pir_rc_str_ops(a : String, b : String, n : Int) -> String {
+  let mut acc = a + ":" + n.to_string() + ":" + (n > 0).to_string()
+  if b.length() >= 2 {
+    let sub = b.slice(0, 2)
+    let c0 = sub.code_unit_at(0)
+    acc = acc + ":" + sub + ":" + c0.to_string()
+  }
+  acc
+}
+
+///|
+fn pir_rc_sret_tuple(a : Int64, s : String) -> (Int64, String, Int64) {
+  let s2 = s + "!"
+  (a * 2L, s2, a + s2.length().to_int64())
+}
+
+///|
+fn pir_rc_sret_result(s : String, fail : Bool) -> Result[(Int64, String), String] {
+  if fail {
+    return Err("err:" + s)
+  }
+  Ok((s.length().to_int64(), s + "_ok"))
+}
+
+///|
+fn pir_rc_mut_param(mut s : String, mut arr : Array[String], extra : String) -> Int {
+  s = s + "+" + extra
+  arr.push(s)
+  arr.length()
+}
+
+///|
+fn pir_rc_mutate_and_read_alias(b : PirMutBox, s_arg : String) -> String {
+  b.label = "clobbered_" + b.count.to_string()
+  b.count = b.count + 1
+  s_arg + "|" + b.label
+}
+
+///|
+fn pir_rc_flat_array_sum(n : Int) -> Int64 {
+  let arr : Array[PirBigVal] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    arr.push(PirBigVal::{ a: i.to_int64() * 3L, b: i.to_int64() * 7L, tag: i })
+    i = i + 1
+  }
+  if arr.length() >= 2 {
+    arr.swap(0, arr.length() - 1)
+  }
+  let mut total = 0L
+  i = 0
+  while i < arr.length() {
+    total = total + arr[i].a + arr[i].b + arr[i].tag.to_int64()
+    i = i + 1
+  }
+  match arr.pop() {
+    Some(last) => total + last.a
+    None => total
+  }
+}
+
+///|
+fn pir_rc_bytes_roundtrip(n : Int) -> Int {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = ((i * 7 + 3) & 255).to_byte()
+    i = i + 1
+  }
+  let mut sum = 0
+  i = 0
+  while i < b.length() {
+    sum = sum + b[i].to_int()
+    i = i + 1
+  }
+  sum
+}
+
+///|
+fn pir_rc_niche_and_enum(s : String, k : Int) -> String {
+  let opt_s : Option[String] = if k <= 0 { None } else { Some(s + "_niche") }
+  let opt_i64 : Option[Int64] = if k <= 0 { None } else { Some(k.to_int64() * 10L) }
+  let list = PCons(s + "_1", PCons(s + "_2", PNil))
+  let head_txt = match list {
+    PNil => "empty"
+    PCons(h, PCons(h2, _)) => h + "/" + h2
+    PCons(h, PNil) => h
+  }
+  let expr = PirEAdd(PirEStr(s), PirEInt(k))
+  let eval_txt = match expr {
+    PirEZero => "0"
+    PirEInt(v) => v.to_string()
+    PirEStr(t) => t
+    PirEAdd(PirEStr(t), PirEInt(v)) => t + "=" + v.to_string()
+    PirEAdd(_, _) => "other"
+  }
+  opt_s.unwrap_or("none") + "|" + opt_i64.unwrap_or(-1L).to_string() + "|" + head_txt + "|" + eval_txt
+}
+
+///|
+fn pir_rc_partial_match_loop(n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let pair = ("s_" + i.to_string(), i % 3 == 0)
+    let v = match pair {
+      (s, true) => s.length()
+      (_, false) => 1
+    }
+    if i == n - 1 {
+      acc = acc + v
+      break
+    }
+    if i % 2 == 0 {
+      acc = acc + v
+      i = i + 1
+      continue
+    }
+    acc = acc + v + 2
+    i = i + 1
+  }
+  acc
+}
+
+///|
+test "p2_2b: PIR RC types, sret tuple/Result, flat arrays, LSSetField, enums, and mut RC params" {
+  assert_eq(pir_rc_str_ops("hi", "world", 7), "hi:7:true:wo:119")
+  assert_eq(pir_rc_str_ops("hi", "", -1), "hi:-1:false")
+
+  let (t0, t1, t2) = pir_rc_sret_tuple(21L, "pion")
+  assert_eq(t0, 42L)
+  assert_eq(t1, "pion!")
+  assert_eq(t2, 26L)
+
+  match pir_rc_sret_result("ok", false) {
+    Ok((len64, txt)) => {
+      assert_eq(len64, 2L)
+      assert_eq(txt, "ok_ok")
+    }
+    Err(_) => assert_true(false, "expected Ok")
+  }
+  match pir_rc_sret_result("bad", true) {
+    Ok(_) => assert_true(false, "expected Err")
+    Err(e) => assert_eq(e, "err:bad")
+  }
+
+  let mut ms = "init"
+  let mut marr : Array[String] = ["a", "b"]
+  let nlen = pir_rc_mut_param(mut ms, mut marr, "end")
+  assert_eq(nlen, 3)
+  assert_eq(ms, "init+end")
+  assert_eq(marr[2], "init+end")
+
+  // Mut-field aliasing safety: `b.label` passed as `s_arg` while callee mutates `b.label`.
+  let mb = PirMutBox::{ label: "orig_" + "dyn", count: 5 }
+  let ob = PirOuterBox::{ inner: mb, name: "outer" }
+  assert_eq(pir_rc_mutate_and_read_alias(ob.inner, ob.inner.label), "orig_dyn|clobbered_5")
+  assert_eq(ob.inner.count, 6)
+  ob.inner.label = "after_set"
+  assert_eq(ob.inner.label, "after_set")
+
+  // Flat inline > 8 B val struct array (push/swap/borrowed field read/pop).
+  // n=4: i=0..3 -> sum(3i+7i+i)=11*(0+1+2+3)=66; after swap(0,3), last element is i=0 -> a=0 -> 66
+  assert_eq(pir_rc_flat_array_sum(4), 66L)
+
+  // Bytes new/set/copy/get.
+  assert_eq(pir_rc_bytes_roundtrip(5), 3 + 10 + 17 + 24 + 31)
+
+  // Niche Option[String], boxed Option[Int64], niche enum, and tagged payload enum.
+  assert_eq(pir_rc_niche_and_enum("x", 3), "x_niche|30|x_1/x_2|x=3")
+  assert_eq(pir_rc_niche_and_enum("x", 0), "none|-1|x_1/x_2|x=0")
+
+  // Loop + partial pattern match + break/continue RC cleanup.
+  assert_true(pir_rc_partial_match_loop(10) > 0, "partial match loop positive")
+
+  // P1 regression: `for x in xs` reassigning `xs` (both shorter and longer arrays) must iterate snapshot.
+  let mut fxs = ["p" + "1", "p2"]
+  let mut facc = ""
+  for x in fxs {
+    fxs = [x + "r"]
+    facc = facc + x
+  }
+  assert_eq(facc, "p1p2")
+  assert_eq(fxs.length(), 1)
+  assert_eq(fxs[0], "p2r")
+  let mut fxs2 = ["a" + "0", "b0"]
+  let mut facc2 = ""
+  for x in fxs2 {
+    fxs2 = ["x", "y", "z"]
+    facc2 = facc2 + x
+  }
+  assert_eq(facc2, "a0b0")
+  assert_eq(fxs2.length(), 3)
+
+  // Verify PIR actually compiles ALL RC functions cleanly (0 fallbacks) on Native AND Wasm32.
+  let src =
+    #|val struct BigV { a : Int64; b : Int64 }
+    #|struct Box { mut s : String; mut n : Int }
+    #|enum Node { Nil; Cons(String, Node) }
+    #|pub fn f_str(a : String, b : String) -> String { a + ":" + b.slice(0, 1) }
+    #|pub fn f_sret(x : Int64, s : String) -> (Int64, String, Int64) { (x, s + "!", x + 1L) }
+    #|pub fn f_use_sret(s : String) -> String {
+    #|  let (a, b, c) = f_sret(7L, s)
+    #|  b + (a + c).to_string()
+    #|}
+    #|pub fn f_arr(xs : Array[BigV]) -> Int64 {
+    #|  let mut sum = 0L
+    #|  let mut i = 0
+    #|  while i < xs.length() { sum = sum + xs[i].a + xs[i].b; i = i + 1 }
+    #|  sum
+    #|}
+    #|pub fn f_box(b : Box, s : String) -> String {
+    #|  b.s = s + "!"
+    #|  b.n = b.n + 1
+    #|  b.s
+    #|}
+    #|pub fn f_enum(n : Node) -> Int {
+    #|  match n { Nil => 0; Cons(s, _) => s.length() }
+    #|}
+    #|pub fn f_bytes(n : Int) -> Int {
+    #|  let b = Bytes::new(n)
+    #|  if n > 0 { b[0] = (42).to_byte(); b[0].to_int() } else { 0 }
+    #|}
+    #|pub fn f_boxed_opt(flag : Bool) -> Int64 {
+    #|  let o : Option[Int64] = if flag { Some(99L) } else { None }
+    #|  if o.is_none() { o.unwrap_or(-7L) } else { o.unwrap_or(0L) }
+    #|}
+    #|pub fn f_flat_push(xs : Array[BigV], n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    xs.push(BigV::{ a: i.to_int64(), b: (i * 2).to_int64() })
+    #|    i = i + 1
+    #|  }
+    #|  if xs.length() > 0 {
+    #|    xs[0] = BigV::{ a: 7L, b: 8L }
+    #|  }
+    #|  xs.length()
+    #|}
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("pir_p22b", ["pir_p22b.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  qbe_pir_reset_stats()
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let (hits_nat, falls_nat) = qbe_pir_stats()
+  qbe_pir_reset_stats()
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let (hits_wasm, falls_wasm) = qbe_pir_stats()
+  qbe_set_pir_enabled(prev)
+  assert_eq(hits_nat, 9)
+  assert_eq(falls_nat, 0)
+  assert_eq(hits_wasm, 9)
+  assert_eq(falls_wasm, 0)
+  // Verify boxed Option[Int64] None uses canonical `$pion_none_hdr` ABI.
+  assert_true(res_nat.ssa.contains("$pion_none_hdr"), "boxed Option[Int64] None must use $pion_none_hdr")
+  // Verify zero-`flat_unbox` peephole eliminated `$pion_alloc_uninit` in `f_arr`,
+  // and `f_flat_push` emits zero temporary struct boxes for `xs.push(BigV::{...})` / `xs[0] = BigV::{...}` (SPEC §4.1 #4).
+  assert_true(res_nat.ssa.contains("$pion_fn_f_arr("), "f_arr emitted")
+  assert_true(!res_nat.ssa.contains("alloc:flat_unbox"), "f_arr must not materialize flat val struct")
+  let src_push =
+    #|val struct BigV { a : Int64; b : Int64 }
+    #|pub fn f_flat_push(xs : Array[BigV], n : Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    xs.push(BigV::{ a: i.to_int64(), b: (i * 2).to_int64() })
+    #|    i = i + 1
+    #|  }
+    #|  if xs.length() > 0 {
+    #|    xs[0] = BigV::{ a: 7L, b: 8L }
+    #|  }
+    #|  xs.length()
+    #|}
+  let prev_p = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr_push = check_source_files_full("pir_p22b_fp", ["pir_p22b_fp.pion"], [src_push])
+  assert_true(cr_push.diagnostics.length() == 0, check_result_to_json(cr_push.diagnostics))
+  let res_push = emit_qbe_package_with_tc_target(cr_push.pkg, cr_push.tc, true, "")
+  qbe_set_pir_enabled(prev_p)
+  assert_true(res_push.ssa.contains("$pion_fn_f_flat_push("), "f_flat_push emitted")
+  assert_true(!res_push.ssa.contains("$pion_alloc_uninit"), "f_flat_push must not heap-box BigV literal")
+  let wasm_bin = emit_wasm_from_ssa(res_wasm.ssa)
+  assert_true(wasm_bin.length() > 8, "Wasm32 binary from RC PIR SSA must compile cleanly")
 }

@@ -443,6 +443,195 @@ fn release_debug_assert_noop(x : Int) -> Int {
   x + 1
 }
 
+// 11. P2-2B RC types: String, Bytes, Array/FixedArray/ImmArray (incl. flat >8B val struct),
+// heap struct + LSSetField + mut-field aliasing, sret Tuple + LSLetTuple fusion, sret Result,
+// niche & boxed Option, niche & tagged payload enum, mut RC params, and partial-match loops.
+#derive(Eq)
+val struct BigVal2B {
+  a : Int64
+  b : Int64
+  tag : Int
+}
+
+struct MutBox2B {
+  mut label : String
+  mut count : Int
+}
+
+#derive(Eq)
+enum NicheList2B {
+  NLNil
+  NLCons(String, NicheList2B)
+}
+
+#derive(Eq)
+enum TaggedAst2B {
+  TAZero
+  TAInt(Int)
+  TAStr(String)
+  TAAdd(TaggedAst2B, TaggedAst2B)
+}
+
+fn rc_str_bytes(a : String, b : String, n : Int) -> String {
+  let mut acc = a + ":" + n.to_string() + ":" + (n > 0).to_string()
+  if b.length() >= 3 {
+    let sub = b.slice(1, 3)
+    acc = acc + ":" + sub + ":" + sub.code_unit_at(0).to_string()
+  }
+  let buf = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    buf[i] = ((i * 5 + 11) & 255).to_byte()
+    i = i + 1
+  }
+  let cp = buf.slice(0, buf.length())
+  let mut bsum = 0
+  i = 0
+  while i < cp.length() {
+    bsum = bsum + cp[i].to_int()
+    i = i + 1
+  }
+  acc + ":" + bsum.to_string()
+}
+
+fn rc_sret_tuple(x : Int64, s : String) -> (Int64, String, Int64) {
+  (x * 3L, s + "_sret", x + s.length().to_int64())
+}
+
+fn rc_sret_res(s : String, fail : Bool) -> Result[(Int64, String), String] {
+  if fail {
+    Err("e:" + s)
+  } else {
+    Ok((s.length().to_int64(), s + "!"))
+  }
+}
+
+fn rc_sret_driver(s : String) -> String {
+  let (a, b, c) = rc_sret_tuple(11L, s)
+  let _ = rc_sret_tuple(2L, "discard_" + s)
+  let r1 = match rc_sret_res(b, false) {
+    Ok((n, t)) => t + ":" + (a + c + n).to_string()
+    Err(e) => e
+  }
+  let r2 = match rc_sret_res(s, true) {
+    Ok(_) => "bad"
+    Err(e) => e
+  }
+  r1 + "|" + r2
+}
+
+fn rc_flat_arr_ops(n : Int) -> Int64 {
+  let xs : Array[BigVal2B] = Array::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    xs.push(BigVal2B::{ a: i.to_int64() * 5L, b: i.to_int64() * 9L, tag: i })
+    i = i + 1
+  }
+  if xs.length() >= 2 {
+    xs.swap(0, xs.length() - 1)
+  }
+  let mut sum = 0L
+  i = 0
+  while i < xs.length() {
+    sum = sum + xs[i].a + xs[i].b + xs[i].tag.to_int64()
+    i = i + 1
+  }
+  let popped = xs.pop()
+  match popped {
+    Some(v) => sum = sum + v.a
+    None => ()
+  }
+  sum
+}
+
+fn rc_mut_box_alias(b : MutBox2B, s_arg : String) -> String {
+  b.label = "clob_" + b.count.to_string()
+  b.count = b.count + 1
+  s_arg + "|" + b.label
+}
+
+fn rc_mut_param_fn(mut s : String, mut xs : Array[String], suf : String) -> Int {
+  s = s + "+" + suf
+  xs.push(s)
+  xs.reverse()
+  xs.length()
+}
+
+fn rc_opt_enum_ops(seed : String, n : Int) -> String {
+  let o_str : Option[String] = if n > 0 { Some(seed + "_s") } else { None }
+  let o_i64 : Option[Int64] = if n > 0 { Some(n.to_int64() * 17L) } else { None }
+  let s_part = if o_str.is_some() { o_str.unwrap_or("x") } else { "none" }
+  let i_part = if o_i64.is_none() { o_i64.unwrap_or(-9L) } else { o_i64.unwrap_or(0L) }
+  let lst = NLCons(seed + "_1", NLCons(seed + "_2", NLNil))
+  let l_part = match lst {
+    NLCons(h, NLCons(h2, NLNil)) => h + "/" + h2
+    _ => "bad"
+  }
+  let ast = TAAdd(TAStr(seed + "A"), TAAdd(TAInt(n), TAZero))
+  let a_part = match ast {
+    TAAdd(TAStr(k), TAAdd(TAInt(v), TAZero)) => k + "=" + v.to_string()
+    _ => "bad"
+  }
+  s_part + "|" + i_part.to_string() + "|" + l_part + "|" + a_part
+}
+
+fn rc_partial_match_loop(limit : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < limit {
+    let e = if (i & 1) == 0 {
+      TAAdd(TAStr("k" + i.to_string()), TAInt(i))
+    } else {
+      TAAdd(TAStr("m" + i.to_string()), TAZero)
+    }
+    let delta = match e {
+      TAAdd(TAStr(k), TAInt(v)) => k.length() + v
+      TAAdd(TAStr(k), _) => k.length() * 2
+      _ => 0
+    }
+    if delta == 0 {
+      i = i + 1
+      continue
+    }
+    acc = acc + delta
+    if acc > 40 {
+      break
+    }
+    i = i + 1
+  }
+  acc
+}
+
+fn rc_arr_containers(base : String) -> String {
+  let a : Array[String] = [base + "0", base + "1"]
+  let b : Array[String] = [base + "2"]
+  a.extend(b)
+  let fa = FixedArray::from_array(a)
+  let ia : ImmArray[String] = ImmArray::from_array(a)
+  let mut ms = base
+  let mut mxs : Array[String] = [base + "x"]
+  let nlen = rc_mut_param_fn(mut ms, mut mxs, "z")
+  let mb = MutBox2B::{ label: base + "_orig", count: 4 }
+  let al = rc_mut_box_alias(mb, mb.label)
+  fa[2] + "|" + ia[0] + "|" + nlen.to_string() + "|" + ms + "|" + mxs[0] + "|" + al + "|" + mb.count.to_string()
+}
+
+fn rc_for_in_reassign(seed : String) -> String {
+  let mut xs = [seed + "1", seed + "2"]
+  let mut acc1 = ""
+  for x in xs {
+    xs = [x + "r"]
+    acc1 = acc1 + x
+  }
+  let mut ys = [seed + "a", seed + "b"]
+  let mut acc2 = ""
+  for y in ys {
+    ys = [seed + "x", seed + "y", seed + "z"]
+    acc2 = acc2 + y
+  }
+  acc1 + "," + xs[0] + "," + acc2 + "," + ys.length().to_string()
+}
+
 pub fn main(world : World) -> Int {
   let mut line = ""
   line = big_caller_ret(1, 0).to_string() + "," +
@@ -490,6 +679,13 @@ pub fn main(world : World) -> Int {
   io_println(world, "mut:" + mut_probe(3, 8).to_string())
   io_println(world, "optres:" + opt_res_probe().to_string())
   io_println(world, "verify:" + verify_kernel(29, 6, 3).to_string() + "," + release_debug_assert_noop(5).to_string())
+  io_println(world, "rc_sb:" + rc_str_bytes("hi", "abcd", 5))
+  io_println(world, "rc_sret:" + rc_sret_driver("pion"))
+  io_println(world, "rc_flat:" + rc_flat_arr_ops(6).to_string())
+  io_println(world, "rc_oe:" + rc_opt_enum_ops("v", 3) + ";" + rc_opt_enum_ops("v", 0))
+  io_println(world, "rc_loop:" + rc_partial_match_loop(12).to_string())
+  io_println(world, "rc_arr:" + rc_arr_containers("p"))
+  io_println(world, "rc_forin:" + rc_for_in_reassign("p"))
   0
 }
 PION
@@ -509,9 +705,9 @@ for MODE in dev release; do
     fi
     if [ "$PIR" = "1" ]; then
       HITS=$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$STATS" | head -n 1)
-      if [ -z "$HITS" ] || [ "$HITS" -lt 31 ]; then
+      if [ -z "$HITS" ] || [ "$HITS" -lt 41 ]; then
         cat "$STATS" >&2
-        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=31, got '$HITS'" >&2
+        echo "FAIL: p145_pir_diff $MODE PIR=1 expected hits>=41, got '$HITS'" >&2
         exit 1
       fi
     fi

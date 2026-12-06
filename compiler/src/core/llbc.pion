@@ -1892,6 +1892,27 @@ fn lb_place_write(b : LB, pl : LPlace, v : LExpr) -> Unit {
     }
     return
   }
+  if b.g.pir_mode {
+    let ip = pl.projs[last_idx]
+    let cont = l_sub_place(pl, last_idx)
+    let cval = lb_place_read(b, cont)
+    if last_idx + 1 == pl.projs.length() {
+      lb_emit(b, LSCall("", TUnit, CBuiltin(l_container_ns(ip.base_ty) + ".set"), [AVal(cval), AVal(ip.index), AVal(v)], [], false, EMPTY_SPAN))
+      return
+    }
+    let cur = lb_temp(b, ip.ty)
+    lb_emit(b, LSCall(cur, ip.ty, CBuiltin(l_container_ns(ip.base_ty) + ".get"), [AVal(cval), AVal(ip.index)], [], false, EMPTY_SPAN))
+    let names : Array[String] = []
+    let tys : Array[Ty] = []
+    i = last_idx + 1
+    while i < pl.projs.length() {
+      names.push(pl.projs[i].field)
+      tys.push(pl.projs[i].base_ty)
+      i = i + 1
+    }
+    lb_emit(b, LSSetField(cur, ip.ty, names, tys, v))
+    return
+  }
   let ip = pl.projs[last_idx]
   let cont = l_sub_place(pl, last_idx)
   let cval = lb_place_read(b, cont)
@@ -2946,6 +2967,9 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
   } else {
     "Pion.Bytes"
   }
+  if b.g.pir_mode && q == "Array" && m == "with_capacity" && vs.length() == 1 {
+    return LPure("Pion.Array.with_capacity", vs, ty)
+  }
   if q == "Array" && (m == "new" || m == "with_capacity") {
     return LPure("Pion.Array.new", [], ty)
   }
@@ -3022,6 +3046,26 @@ fn lb_builtin_method(
       let ns = l_container_ns(rt)
       let mutating = l_is_arr_mutating(m)
       if mutating {
+        if b.g.pir_mode {
+          let ov = lb_expr(b, obj)
+          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let vs = lb_exprs(b, raw_args)
+          let args : Array[LArg] = [AVal(ov2)]
+          let mut i = 0
+          while i < vs.length() {
+            args.push(AVal(vs[i]))
+            i = i + 1
+          }
+          if m == "pop" {
+            let et = l_elem_ty(rt)
+            let opt_t = TOption(et)
+            let n = lb_temp(b, opt_t)
+            lb_emit(b, LSCall(n, opt_t, CBuiltin(ns + ".pop"), args, [], false, sp))
+            return LVar(n, opt_t)
+          }
+          lb_emit(b, LSCall("", TUnit, CBuiltin(ns + "." + m), args, [], false, sp))
+          return l_unit()
+        }
         let pl = match lb_place(b, obj) {
           Some(p) => p
           None => {
@@ -3100,10 +3144,26 @@ fn lb_builtin_method(
     }
     TString => {
       let ov = lb_expr(b, obj)
-      if m == "length" {
+      if m == "length" && raw_args.length() == 0 {
         let n = lb_temp(b, TInt)
         lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.String.length"), [AVal(ov)], [], false, sp))
         return LVar(n, TInt)
+      }
+      if b.g.pir_mode {
+        if m == "code_unit_at" && raw_args.length() == 1 {
+          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let vs = lb_exprs(b, raw_args)
+          let n = lb_temp(b, TInt)
+          lb_emit(b, LSCall(n, TInt, CBuiltin("Pion.String.code_unit_at"), [AVal(ov2), AVal(vs[0])], [], false, sp))
+          return LVar(n, TInt)
+        }
+        if m == "slice" && raw_args.length() == 2 {
+          let ov2 = if l_exprs_write(b.tc, raw_args) { lb_snapshot(b, ov) } else { ov }
+          let vs = lb_exprs(b, raw_args)
+          let n = lb_temp(b, TString)
+          lb_emit(b, LSCall(n, TString, CBuiltin("Pion.String.slice"), [AVal(ov2), AVal(vs[0]), AVal(vs[1])], [], false, sp))
+          return LVar(n, TString)
+        }
       }
     }
     TStringBuilder => {
@@ -3237,6 +3297,11 @@ fn lb_builtin_method(
         let ov = lb_expr(b, obj)
         return LPure("Pion.Char.to_int", [ov], ty)
       }
+    TBool =>
+      if b.g.pir_mode && m == "to_string" && raw_args.length() == 0 {
+        let ov = lb_expr(b, obj)
+        return LPure("Pion.Bool.to_string", [ov], TString)
+      }
     TOption(_) | TResult(_, _) => {
       let ns = match rt {
         TOption(_) => "Pion.Option"
@@ -3275,7 +3340,8 @@ fn lb_builtin_method(
           m == "reinterpret_as_float" ||
           m == "count_ones" ||
           m == "leading_zeros" ||
-          m == "trailing_zeros"))
+          m == "trailing_zeros" ||
+          m == "to_string"))
       if conv && raw_args.length() == 0 {
         let ov = lb_expr(b, obj)
         return LPure(l_scalar_ns(rt) + "." + m, [ov], ty)
@@ -4821,7 +4887,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     }
     SForIn(idx_name, var_name, iter, body, sp) => {
       let av0 = lb_expr(b, iter)
-      let av = lb_atom(b, av0)
+      let av = if b.g.pir_mode { lb_snapshot(b, av0) } else { lb_atom(b, av0) }
       let at = l_expr_ty(av)
       let et = l_elem_ty(at)
       match at {
