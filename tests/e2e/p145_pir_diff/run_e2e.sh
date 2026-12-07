@@ -3716,6 +3716,13 @@ fn dep_priv(x : Int) -> Int {
 pub fn dep_pub(x : Int) -> Int {
   dep_priv(x) * 2
 }
+
+fn priv_inc(x : Int) -> Int { x + 1 }
+fn priv_dec(x : Int) -> Int { x - 1 }
+
+pub fn select_fn(flag : Bool) -> (Int) -> Int {
+  if flag { priv_inc } else { priv_dec }
+}
 PION
 cat > "$TMP_DIR/p54a_xpkg/app/pion.toml" <<'TOML'
 [package]
@@ -3734,13 +3741,16 @@ pub fn main(w : World) -> Int {
   let mut i = 1
   while i <= 3 {
     acc = acc + p54a_dep::dep_pub(i)
+    let f = p54a_dep::select_fn(i != 2)
+    acc = acc + f(0)
     i = i + 1
   }
-  io_println(w, "\{t}:\{acc}")
+  let same = physical_equal(p54a_dep::select_fn(true), p54a_dep::select_fn(true))
+  io_println(w, "\{t}:\{acc}:\{same}")
   0
 }
 PION
-WANT_XPKG="71:42"
+WANT_XPKG="71:43:true"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
@@ -3758,6 +3768,43 @@ for MODE in dev rel; do
     echo "FAIL: p54a_xpkg native $MODE got '$GOT_X', want '$WANT_XPKG'" >&2
     exit 1
   fi
+  if command -v node >/dev/null 2>&1; then
+    X_WASM="$TMP_DIR/p54a_xpkg_${MODE}.wasm"
+    X_WERR="$TMP_DIR/p54a_xpkg_${MODE}.wasm.err"
+    PION_CACHE_DIR="$TMP_DIR/cas_p54a_xpkgw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$X_WASM" "$TMP_DIR/p54a_xpkg/app" 2> "$X_WERR"
+    if grep -Eq 'fallbacks=[1-9]' "$X_WERR"; then
+      cat "$X_WERR" >&2
+      echo "FAIL: p54a_xpkg wasm32 $MODE had non-zero PIR fallbacks" >&2
+      exit 1
+    fi
+    GOT_XW="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$X_WASM" | tr -d '\r')"
+    if [ "$GOT_XW" != "$WANT_XPKG" ]; then
+      echo "FAIL: p54a_xpkg wasm32 $MODE got '$GOT_XW', want '$WANT_XPKG'" >&2
+      exit 1
+    fi
+  fi
 done
+
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$TMP_DIR/cas_p54a_prof" PION_PIR=1 \
+    "$PIONC" run --target wasm32 --profile=alloc --retained --sample-rate 1 \
+    --profile-out "$TMP_DIR/p54a_wasm_prof.json" "$TMP_DIR/p54a_gaps.pion" > /dev/null
+  python3 - "$TMP_DIR/p54a_wasm_prof.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+btt = d.get("by_type_tag") or d.get("alloc", {}).get("by_type_tag") or []
+checked = 0
+for row in btt:
+    name = row.get("tag_name") or row.get("tag") or row.get("name")
+    if name in ("String", "Struct", "Closure"):
+        checked += 1
+        inuse = row.get("inuse_count", row.get("inuse", 0))
+        if inuse != 0:
+            raise SystemExit(f"FAIL: p54a_gaps wasm32 leaked {name}: {row}")
+if checked < 3:
+    raise SystemExit(f"FAIL: p54a_gaps wasm32 profile missing String/Struct/Closure tags: {btt}")
+PY
+fi
 
 echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity)"
