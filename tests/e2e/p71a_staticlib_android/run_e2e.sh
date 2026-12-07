@@ -791,7 +791,7 @@ EOF
   node -e '
     const fs = require("fs");
     const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
-    const inst = new WebAssembly.Instance(mod, { host: { via_host: () => 41 }, pion_rt: { __pion_rt_abi_v3: () => {} } });
+    const inst = new WebAssembly.Instance(mod, { host: { via_host: () => 41 }, pion_rt: { __pion_rt_abi_v4: () => {} } });
     const s = inst.exports.stable();
     const a = inst.exports.answer();
     if (s !== 41 || a !== 42) { console.error("unexpected compat result:", s, a); process.exit(1); }
