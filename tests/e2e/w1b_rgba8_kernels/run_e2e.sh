@@ -400,6 +400,20 @@ cc -O2 "$TMP_DIR/sl_host.c" "$TMP_DIR/libsl_probe.a" "$RT_LIB_SL" -lm -lpthread 
 SL_OUT="$("$TMP_DIR/sl_host")"
 [ "$SL_OUT" = "422" ] || { echo "FAIL staticlib standalone: got $SL_OUT want 422" >&2; exit 1; }
 
+SIMD_LIB_E2E="$(dirname "$RT_LIB_SL")/libpionrt_simd.a"
+if [ -s "$SIMD_LIB_E2E" ] && command -v nm >/dev/null 2>&1; then
+  PION_CACHE_DIR="$TMP_DIR/cas_simd" "$PIONC" build --release -o "$TMP_DIR/parity_simd_chk" "$TMP_DIR/parity.pion"
+  PION_CACHE_DIR="$TMP_DIR/cas_scalar" PION_RT_SIMD_LIB=0 "$PIONC" build --release -o "$TMP_DIR/parity_scalar_chk" "$TMP_DIR/parity.pion"
+  if ! nm "$TMP_DIR/cas_simd/obj/"*.o 2>/dev/null | grep -Eq ' U _?pion_simd_fill_rgba8$'; then
+    echo "FAIL: default build did not leave pion_simd_fill_rgba8 external for libpionrt_simd.a" >&2
+    exit 1
+  fi
+  if ! nm "$TMP_DIR/cas_scalar/obj/"*.o 2>/dev/null | grep -Eq ' [Tt] _?pion_simd_fill_rgba8$'; then
+    echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_fill_rgba8 fallback" >&2
+    exit 1
+  fi
+fi
+
 echo "PASS: Native (dev, release SIMD, release scalar fallback, standalone --emit-staticlib) exact parity"
 
 # ── 3. Native OOB / overflow / overlap trap checks (exact diagnostic + setjmp hook) ─

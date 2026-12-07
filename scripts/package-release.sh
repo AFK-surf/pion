@@ -66,7 +66,10 @@ if [ ! -f "$QBE_BIN" ] && [ -f "$OUT_DIR/qbe" ]; then
   QBE_BIN="$OUT_DIR/qbe"
 fi
 RT_LIB="${PION_RT_LIB:-$OUT_DIR/libpionrt.a}"
-RT_SIMD_LIB="${PION_RT_SIMD_LIB:-$OUT_DIR/libpionrt_simd.a}"
+case "${PION_RT_SIMD_LIB:-}" in
+  ""|0|none) RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a" ;;
+  *) RT_SIMD_LIB="$PION_RT_SIMD_LIB" ;;
+esac
 RT_PROF_LIB="${PION_RT_PROF_LIB:-$OUT_DIR/libpionrt_prof.a}"
 WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 WASM_WEB_RT="$ROOT_DIR/runtime/pion_wasm_rt_web.mjs"

@@ -25,7 +25,10 @@
 #elif defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 #define PION_SIMD_SSE2 1
-#if defined(__GNUC__) || defined(__clang__)
+/* MinGW-w64 GCC cannot dynamically realign Win64 SEH frames to 32 bytes for
+ * spilled __m256i registers (GCC PR54412), so enable runtime AVX2 dispatch
+ * only on non-Windows targets or Clang; Windows GCC uses the exact SSE2 path. */
+#if (defined(__GNUC__) || defined(__clang__)) && !(defined(_WIN32) && !defined(__clang__))
 #include <immintrin.h>
 #include <stdatomic.h>
 #define PION_SIMD_AVX2_RUNTIME 1
