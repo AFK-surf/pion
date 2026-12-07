@@ -160,6 +160,35 @@ fn lm_unbind(st : LmState, name : String) -> Unit {
 }
 
 ///|
+/// `name` is (re)bound to `init`: it tracks `init`'s lock when that is
+/// `m.lock()` of a non-`Send` value, and forgets any earlier tracking otherwise.
+fn lm_bind(ctx : LmCtx, st : LmState, name : String, init : Expr) -> Unit {
+  lm_unbind(st, name)
+  match init {
+    EMethodCall(obj, "lock", args, _) if args.length() == 0 =>
+    match lm_mutex_key(ctx, obj) {
+      Some((key, elem)) if !is_send_ty(ctx.tc, elem, []) => st.guards.set(name, key)
+      _ => ()
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Pattern bindings shadow tracked names.
+fn lm_unbind_pat(st : LmState, p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => lm_unbind(st, n)
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for q in ps {
+        lm_unbind_pat(st, q)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
 fn lm_walk_exprs(ctx : LmCtx, st : LmState, es : Array[Expr]) -> Unit {
   for e in es {
     lm_walk_expr(ctx, st, e)
@@ -278,6 +307,7 @@ fn lm_walk_expr(ctx : LmCtx, st : LmState, e : Expr) -> Unit {
       let mut acc = LmState::{ held: [], guards: Map([]), dead: Map([]), live: false }
       for arm in arms {
         let a = lm_copy(st)
+        lm_unbind_pat(a, arm.pat)
         match arm.guard_expr {
           Some(ge) => lm_walk_expr(ctx, a, ge)
           None => ()
@@ -291,7 +321,12 @@ fn lm_walk_expr(ctx : LmCtx, st : LmState, e : Expr) -> Unit {
     }
     EBlock(stmts, _) => lm_walk_block(ctx, st, stmts)
     EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => lm_walk_exprs(ctx, st, xs)
-    EUnary(_, x, _) | EField(x, _, _) | EIs(x, _, _) | EMove(x, _) | EAs(x, _, _) => lm_walk_expr(ctx, st, x)
+    // `e is P` binds the names of `P` for the branch / statements it guards.
+    EIs(x, pat, _) => {
+      lm_walk_expr(ctx, st, x)
+      lm_unbind_pat(st, pat)
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) => lm_walk_expr(ctx, st, x)
     ENamedArg(_, _, x, _) | EMutArg(x, _) => lm_walk_expr(ctx, st, x)
     EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
       lm_walk_expr(ctx, st, l)
@@ -378,15 +413,7 @@ fn lm_walk_stmt(ctx : LmCtx, st : LmState, s : Stmt) -> Unit {
   match s {
     SLet(name, _, _, init, _) => {
       lm_walk_expr(ctx, st, init)
-      lm_unbind(st, name)
-      match init {
-        EMethodCall(obj, "lock", args, _) if args.length() == 0 =>
-        match lm_mutex_key(ctx, obj) {
-          Some((key, elem)) if !is_send_ty(ctx.tc, elem, []) => st.guards.set(name, key)
-          _ => ()
-        }
-        _ => ()
-      }
+      lm_bind(ctx, st, name, init)
     }
     SLetTuple(names, _, init, _) => {
       lm_walk_expr(ctx, st, init)
@@ -397,7 +424,7 @@ fn lm_walk_stmt(ctx : LmCtx, st : LmState, s : Stmt) -> Unit {
     SAssign(lhs, rhs, _) => {
       lm_walk_expr(ctx, st, rhs)
       match lhs {
-        EIdent(n, _) => lm_unbind(st, n)
+        EIdent(n, _) => lm_bind(ctx, st, n, rhs)
         _ => lm_walk_expr(ctx, st, lhs)
       }
     }
