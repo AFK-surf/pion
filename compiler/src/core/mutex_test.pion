@@ -94,6 +94,26 @@ test "mutex: Mutex[MutableStruct] is Send when every field is Send or shareable"
   #|  })
   #|}
   assert_eq(mx_codes(bad_src), ["8:E_NOT_SEND", "9:E_NOT_SEND", "10:E_NOT_SEND", "11:E_NOT_SEND"])
+  // Recursive structs: a struct being checked as lock-shareable is never taken as
+  // `Send` itself (`ImmArray[Node]` needs a `Send` `Node`).
+  let rec_ok =
+  #|struct Node { mut next : Option[Node], mut v : Int }
+  #|struct Hub { mut m : Mutex[Array[Hub]], mut n : Int }
+  #|pub fn run(world : World, a : Mutex[Node], b : Mutex[Hub]) -> Unit {
+  #|  scope(world, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { ignore((a, b)) })
+  #|  })
+  #|}
+  let (rok, rjs, _) = check_one(rec_ok)
+  assert_true(rok, rjs)
+  let rec_bad =
+  #|struct Node { mut a : ImmArray[Node] }
+  #|pub fn run(world : World, a : Mutex[Node]) -> Unit {
+  #|  scope(world, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { ignore(a) })
+  #|  })
+  #|}
+  assert_eq(mx_codes(rec_bad), ["4:E_NOT_SEND"])
 }
 
 ///|
@@ -148,6 +168,15 @@ test "mutex: with_lock results must not reach the guarded value" {
     mx_codes(bad),
     ["4:E_NOT_SEND", "5:E_NOT_SEND", "6:E_NOT_SEND", "7:E_NOT_SEND", "8:E_NOT_SEND", "9:E_NOT_SEND"],
   )
+  // A guarded type parameter may hold any container: only `Send` results leave.
+  let gen =
+  #|trait Get { fn get(self : Self) -> Array[Int] }
+  #|pub fn leak[T : Get](m : Mutex[T]) -> Int {
+  #|  let xs = m.with_lock(fn(v : T) -> Array[Int] { v.get() })
+  #|  let n = m.with_lock(fn(v : T) -> Int { v.get().length() })
+  #|  xs.length() + n
+  #|}
+  assert_eq(mx_codes(gen), ["3:E_NOT_SEND"])
   // `Send` results, and non-`Send` results that cannot alias the guarded value
   // (a captured `Bytes` next to a `Map[Int, (Int, Int)]`), stay legal.
   let ok =
