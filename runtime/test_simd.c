@@ -2,14 +2,22 @@
  * Exhaustive differential test for `runtime/pion_simd.c` against the exact
  * Track W1-B integer specification (`compiler/src/core/simd_rgba8.pion`).
  */
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "pion_rt.h"
 
 #include <assert.h>
-#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 extern void pion_simd_fill_rgba8(void *dst, int32_t d_off, int32_t n, uint32_t rgba);
 extern void pion_simd_over_solid_rgba8(void *dst, int32_t d_off, int32_t n, uint32_t rgba);
@@ -17,17 +25,25 @@ extern void pion_simd_over_rgba8(void *dst, int32_t d_off, void *src, int32_t s_
 extern void pion_simd_over_solid_mask_rgba8(void *dst, int32_t d_off, void *mask, int32_t m_off, int32_t n, uint32_t rgba);
 extern void pion_simd_over_mask_rgba8(void *dst, int32_t d_off, void *src, int32_t s_off, void *mask, int32_t m_off, int32_t n);
 
-static jmp_buf g_oob_jmp;
-static volatile int g_oob_armed = 0;
-static volatile int64_t g_oob_idx = 0;
-static volatile int64_t g_oob_len = 0;
+static int g_oob_armed = 0;
+static int64_t g_exp_idx = 0;
+static int64_t g_exp_len = 0;
+static const uint8_t *g_oob_dst_got = NULL;
+static const uint8_t *g_oob_dst_ref = NULL;
 
 void pion_panic_oob(int64_t idx, int64_t len) {
     if (g_oob_armed) {
-        g_oob_idx = idx;
-        g_oob_len = len;
-        g_oob_armed = 0;
-        longjmp(g_oob_jmp, 1);
+        if (idx != g_exp_idx || len != g_exp_len) {
+            fprintf(stderr, "FAIL: pion_panic_oob(%lld, %lld), expected (%lld, %lld)\n",
+                    (long long)idx, (long long)len,
+                    (long long)g_exp_idx, (long long)g_exp_len);
+            _Exit(98);
+        }
+        if (g_oob_dst_got && g_oob_dst_ref && memcmp(g_oob_dst_got, g_oob_dst_ref, 64) != 0) {
+            fprintf(stderr, "FAIL: dst mutated before pion_panic_oob\n");
+            _Exit(97);
+        }
+        _Exit(42);
     }
     fprintf(stderr, "UNEXPECTED pion_panic_oob(%lld, %lld)\n", (long long)idx, (long long)len);
     abort();
@@ -105,18 +121,63 @@ static PionArray make_arr(uint8_t *buf, int64_t len, int32_t stride) {
     return a;
 }
 
-#define EXPECT_OOB(stmt, exp_idx, exp_len) do { \
-    g_oob_armed = 1; \
-    if (setjmp(g_oob_jmp) == 0) { \
-        stmt; \
-        fprintf(stderr, "FAIL: expected OOB panic at line %d\n", __LINE__); \
-        abort(); \
-    } \
-    assert(g_oob_idx == (exp_idx)); \
-    assert(g_oob_len == (exp_len)); \
-} while (0)
+static void run_oob_case(int id) {
+    uint8_t dst_got[64], dst_ref[64];
+    memset(dst_got, 0x5A, sizeof(dst_got));
+    memset(dst_ref, 0x5A, sizeof(dst_ref));
+    PionArray ad = make_arr(dst_got, 64, 1);
+    PionArray bad_stride = make_arr(dst_got, 64, 4);
 
-int main(void) {
+    g_oob_dst_got = dst_got;
+    g_oob_dst_ref = dst_ref;
+    g_oob_armed = 1;
+    switch (id) {
+        case 1: g_exp_idx = 5; g_exp_len = 0; pion_simd_fill_rgba8(NULL, 5, 1, 0u); break;
+        case 2: g_exp_idx = -1; g_exp_len = 64; pion_simd_fill_rgba8(&bad_stride, 0, 1, 0u); break;
+        case 3: g_exp_idx = -2; g_exp_len = 64; pion_simd_fill_rgba8(&ad, 0, -2, 0u); break;
+        case 4: g_exp_idx = -1; g_exp_len = 64; pion_simd_fill_rgba8(&ad, -1, 1, 0u); break;
+        case 5: g_exp_idx = 65; g_exp_len = 64; pion_simd_fill_rgba8(&ad, 65, 0, 0u); break;
+        case 6: g_exp_idx = 68; g_exp_len = 64; pion_simd_fill_rgba8(&ad, 4, 16, 0u); break;
+        case 7: g_exp_idx = 0; g_exp_len = 4; pion_simd_over_rgba8(&ad, 0, &ad, 4, 4); break;
+        case 8: g_exp_idx = 4; g_exp_len = 4; pion_simd_over_rgba8(&ad, 4, &ad, 0, 4); break;
+        case 9: g_exp_idx = 0; g_exp_len = 4; pion_simd_over_solid_mask_rgba8(&ad, 0, &ad, 0, 4, 0xFFFFFFFFu); break;
+        case 10: g_exp_idx = 0; g_exp_len = 4; pion_simd_over_solid_mask_rgba8(&ad, 0, &ad, 15, 4, 0xFFFFFFFFu); break;
+        case 11: g_exp_idx = 0; g_exp_len = 4; pion_simd_over_mask_rgba8(&ad, 0, &ad, 0, &ad, 8, 4); break;
+        default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
+    }
+    fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
+    _Exit(95);
+}
+
+static void check_oob_case(const char *self_exe, int id) {
+#if defined(_WIN32)
+    char id_buf[16];
+    snprintf(id_buf, sizeof(id_buf), "%d", id);
+    intptr_t rc = _spawnl(_P_WAIT, self_exe, self_exe, "--oob", id_buf, (const char *)NULL);
+    if (rc != 42) {
+        fprintf(stderr, "FAIL: oob case %d exited %lld (want 42)\n", id, (long long)rc);
+        abort();
+    }
+#else
+    (void)self_exe;
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        run_oob_case(id);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 42) {
+        fprintf(stderr, "FAIL: oob case %d status=0x%x (want exit 42)\n", id, status);
+        abort();
+    }
+#endif
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--oob") == 0) {
+        run_oob_case(atoi(argv[2]));
+    }
     uint32_t seed = 0x12345678u;
     static const int lens[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100 };
     static const int offs[] = { 0, 1, 2, 3, 5, 13 };
@@ -197,27 +258,15 @@ int main(void) {
         }
     }
 
-    /* OOB & overlap panic parity tests. */
-    PionArray ad = make_arr(dst_got, 64, 1);
-    PionArray bad_stride = make_arr(dst_got, 64, 4);
+    /* OOB & overlap panic parity tests (isolated child exits, zero longjmp). */
     PionArray empty = make_arr(NULL, 0, 1);
 
     /* n == 0 on NULL data with len == 0 is valid no-op. */
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
 
-    EXPECT_OOB(pion_simd_fill_rgba8(NULL, 5, 1, 0u), 5, 0);
-    EXPECT_OOB(pion_simd_fill_rgba8(&bad_stride, 0, 1, 0u), -1, 64);
-    EXPECT_OOB(pion_simd_fill_rgba8(&ad, 0, -2, 0u), -2, 64);
-    EXPECT_OOB(pion_simd_fill_rgba8(&ad, -1, 1, 0u), -1, 64);
-    EXPECT_OOB(pion_simd_fill_rgba8(&ad, 65, 0, 0u), 65, 64);
-    EXPECT_OOB(pion_simd_fill_rgba8(&ad, 4, 16, 0u), 68, 64);
-    /* Partial src/dst overlap must panic. */
-    EXPECT_OOB(pion_simd_over_rgba8(&ad, 0, &ad, 4, 4), 0, 4);
-    EXPECT_OOB(pion_simd_over_rgba8(&ad, 4, &ad, 0, 4), 4, 4);
-    /* Any mask/dst overlap must panic. */
-    EXPECT_OOB(pion_simd_over_solid_mask_rgba8(&ad, 0, &ad, 0, 4, 0xFFFFFFFFu), 0, 4);
-    EXPECT_OOB(pion_simd_over_solid_mask_rgba8(&ad, 0, &ad, 15, 4, 0xFFFFFFFFu), 0, 4);
-    EXPECT_OOB(pion_simd_over_mask_rgba8(&ad, 0, &ad, 0, &ad, 8, 4), 0, 4);
+    for (int id = 1; id <= 11; id++) {
+        check_oob_case(argv[0], id);
+    }
 
     printf("PASS test_simd (all 5 RGBA8 kernels + OOB/overlap parity)\n");
     return 0;
