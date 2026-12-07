@@ -7275,6 +7275,142 @@ static void test_mt_slab_exit_handoff(void) {
     printf("[PASS] mt_slab_exit_handoff (2-level remote list handoff + caller pending trim + reclaim)\n");
 }
 
+static uint32_t f32_bits(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static float unfused_fma_f32(float a, float b, float c) {
+    volatile float prod = b * c;
+    return a + prod;
+}
+
+static void test_simd_no_fma_golden(void) {
+    const int32_t n = 1027;
+    PionArray *ad = (PionArray *)pion_arr_new(n, 4);
+    PionArray *aa = (PionArray *)pion_arr_new(n, 4);
+    PionArray *ab = (PionArray *)pion_arr_new(n, 4);
+    ad->len = n; aa->len = n; ab->len = n;
+    float *pd = (float *)ad->data;
+    float *pa = (float *)aa->data;
+    float *pb = (float *)ab->data;
+    float orig_d[1027];
+    uint32_t rng = 0x12345678u;
+    for (int32_t i = 0; i < n; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        orig_d[i] = ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f;
+        rng = rng * 1664525u + 1013904223u;
+        pa[i] = ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f;
+        rng = rng * 1664525u + 1013904223u;
+        pb[i] = ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f;
+    }
+    const float alpha = 1.3728193f;
+    /* op=1 (axpy): every single one of 1027 elements (SIMD body + tail) must match unfused f32 bit-for-bit. */
+    memcpy(pd, orig_d, sizeof(orig_d));
+    (void)pion_simd_f32(1, ad, 0, aa, 0, NULL, 0, alpha, n);
+    for (int32_t i = 0; i < n; i++) {
+        float want = unfused_fma_f32(orig_d[i], alpha, pa[i]);
+        assert(f32_bits(pd[i]) == f32_bits(want));
+    }
+    /* op=0 (dot), op=5 (mul_dot), op=6 (axpy_dot): exact 4-lane (0+1)+(2+3) + scalar tail parity on SIMD targets. */
+    memcpy(pd, orig_d, sizeof(orig_d));
+    float got_dot = pion_simd_f32(0, ad, 0, aa, 0, NULL, 0, 0.0f, n);
+    float got_mdot = pion_simd_f32(5, ad, 0, aa, 0, ab, 0, 0.0f, n);
+    for (int32_t i = 0; i < n; i++) {
+        volatile float wv = orig_d[i] * pa[i];
+        assert(f32_bits(pd[i]) == f32_bits(wv));
+    }
+    memcpy(pd, orig_d, sizeof(orig_d));
+    float got_adot = pion_simd_f32(6, ad, 0, aa, 0, ab, 0, alpha, n);
+    for (int32_t i = 0; i < n; i++) {
+        float wv = unfused_fma_f32(orig_d[i], alpha, pa[i]);
+        assert(f32_bits(pd[i]) == f32_bits(wv));
+    }
+#if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f;
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int32_t n4 = n & ~3;
+    for (int32_t i = 0; i < n4; i += 4) {
+        l0 = unfused_fma_f32(l0, orig_d[i + 0], pa[i + 0]);
+        l1 = unfused_fma_f32(l1, orig_d[i + 1], pa[i + 1]);
+        l2 = unfused_fma_f32(l2, orig_d[i + 2], pa[i + 2]);
+        l3 = unfused_fma_f32(l3, orig_d[i + 3], pa[i + 3]);
+        volatile float mv0 = orig_d[i + 0] * pa[i + 0], mv1 = orig_d[i + 1] * pa[i + 1];
+        volatile float mv2 = orig_d[i + 2] * pa[i + 2], mv3 = orig_d[i + 3] * pa[i + 3];
+        m0 = unfused_fma_f32(m0, mv0, pb[i + 0]);
+        m1 = unfused_fma_f32(m1, mv1, pb[i + 1]);
+        m2 = unfused_fma_f32(m2, mv2, pb[i + 2]);
+        m3 = unfused_fma_f32(m3, mv3, pb[i + 3]);
+        float av0 = unfused_fma_f32(orig_d[i + 0], alpha, pa[i + 0]);
+        float av1 = unfused_fma_f32(orig_d[i + 1], alpha, pa[i + 1]);
+        float av2 = unfused_fma_f32(orig_d[i + 2], alpha, pa[i + 2]);
+        float av3 = unfused_fma_f32(orig_d[i + 3], alpha, pa[i + 3]);
+        a0 = unfused_fma_f32(a0, av0, pb[i + 0]);
+        a1 = unfused_fma_f32(a1, av1, pb[i + 1]);
+        a2 = unfused_fma_f32(a2, av2, pb[i + 2]);
+        a3 = unfused_fma_f32(a3, av3, pb[i + 3]);
+    }
+    volatile float dl = l0 + l1, dr = l2 + l3;
+    float want_dot = dl + dr;
+    volatile float ml = m0 + m1, mr = m2 + m3;
+    float want_mdot = ml + mr;
+    volatile float al = a0 + a1, ar = a2 + a3;
+    float want_adot = al + ar;
+    float td = 0.0f, tm = 0.0f, ta = 0.0f;
+    for (int32_t i = n4; i < n; i++) {
+        td = unfused_fma_f32(td, orig_d[i], pa[i]);
+        volatile float mv = orig_d[i] * pa[i];
+        tm = unfused_fma_f32(tm, mv, pb[i]);
+        float av = unfused_fma_f32(orig_d[i], alpha, pa[i]);
+        ta = unfused_fma_f32(ta, av, pb[i]);
+    }
+    want_dot += td;
+    want_mdot += tm;
+    want_adot += ta;
+    assert(f32_bits(got_dot) == f32_bits(want_dot));
+    assert(f32_bits(got_mdot) == f32_bits(want_mdot));
+    assert(f32_bits(got_adot) == f32_bits(want_adot));
+#else
+    (void)got_dot; (void)got_mdot; (void)got_adot;
+#endif
+    /* pion_simd_i8_mv with cols=19 exercises pion_matvec_i8_tail4 (k=16..19). */
+    const int32_t rows = 4, cols = 19;
+    PionArray *ao = (PionArray *)pion_arr_new(rows, 4);
+    PionArray *aw = (PionArray *)pion_arr_new(rows * cols, 2);
+    PionArray *ax = (PionArray *)pion_arr_new(cols, 2);
+    PionArray *asc = (PionArray *)pion_arr_new(rows, 4);
+    ao->len = rows; aw->len = rows * cols; ax->len = cols; asc->len = rows;
+    int8_t *pw = (int8_t *)aw->data;
+    int8_t *px = (int8_t *)ax->data;
+    float *psc = (float *)asc->data;
+    for (int32_t c = 0; c < cols; c++) px[c] = (int8_t)((c * 17 - 93) & 0x7F);
+    for (int32_t r = 0; r < rows; r++) {
+        psc[r] = 0.013729f * (float)(r + 1);
+        for (int32_t c = 0; c < cols; c++) {
+            pw[r * cols + c] = (int8_t)(((r * 31 + c * 19) % 121) - 60);
+        }
+    }
+    const float xs = 0.031793f;
+    pion_simd_i8_mv(ao, 0, aw, 0, 0, ax, 0, asc, 0, xs, rows, cols);
+    float *po = (float *)ao->data;
+    for (int32_t r = 0; r < rows; r++) {
+        int32_t head = 0, tail = 0;
+        for (int32_t c = 0; c < 16; c++) head += (int32_t)pw[r * cols + c] * (int32_t)px[c];
+        for (int32_t c = 16; c < cols; c++) tail += (int32_t)pw[r * cols + c] * (int32_t)px[c];
+        volatile float s = psc[r] * xs;
+        volatile float h_f = (float)head * s;
+        volatile float t_f = (float)tail * s;
+        float want_split = h_f + t_f;
+        float want_whole = (float)(head + tail) * s;
+        assert(f32_bits(po[r]) == f32_bits(want_split) || f32_bits(po[r]) == f32_bits(want_whole));
+    }
+    pion_rc_dec(ao); pion_rc_dec(aw); pion_rc_dec(ax); pion_rc_dec(asc);
+    pion_rc_dec(ad); pion_rc_dec(aa); pion_rc_dec(ab);
+    printf("[PASS] simd_no_fma_golden\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -7362,6 +7498,7 @@ int main(int argc, char **argv) {
     test_w4_slab_raw_realloc_tiers();
     test_w3_rt_refactors(argc, argv);
     test_mt_slab_exit_handoff();
+    test_simd_no_fma_golden();
 
     if (run_bench) {
         run_slab_bench();

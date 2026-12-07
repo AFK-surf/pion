@@ -36,7 +36,7 @@ printf 'int main(void){return 0;}\n' | "$CC" -x c - "-fsanitize=$KIND" -o "$OUT.
 rm -f "$OUT.probe"
 # No -Werror: sanitizer instrumentation makes some GCC versions warn spuriously;
 # the plain runtime builds (test_rt, libpionrt.a) already gate warnings.
-"$CC" -std=c11 -O1 -g "-fsanitize=$KIND" -fno-omit-frame-pointer -Wall -Wextra \
+"$CC" -std=c11 -O1 -ffp-contract=off -g "-fsanitize=$KIND" -fno-omit-frame-pointer -Wall -Wextra \
   -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT.o"
 rm -f "$OUT"
 if [ "$(uname -s)" = "Darwin" ]; then

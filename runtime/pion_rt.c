@@ -1,3 +1,6 @@
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -6777,9 +6780,8 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
 #if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
     int32_t n4 = len & ~3;
 #if defined(__aarch64__)
-    int32_t n8 = len & ~7;
     float32x4_t vs = vdupq_n_f32(s);
-    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    float32x4_t acc = vdupq_n_f32(0.0f);
 #if defined(__clang__)
 #define PION_NO_UNROLL _Pragma("clang loop unroll(disable)")
 #elif defined(__GNUC__) && __GNUC__ >= 8
@@ -6788,13 +6790,10 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
 #define PION_NO_UNROLL
 #endif
     if (op == 0) {
-        PION_NO_UNROLL for (; i < n8; i += 8) {
-            acc0 = vfmaq_f32(acc0, vld1q_f32(pd + i), vld1q_f32(pa + i));
-            acc1 = vfmaq_f32(acc1, vld1q_f32(pd + i + 4), vld1q_f32(pa + i + 4));
-        }
-        if (i < n4) { acc0 = vfmaq_f32(acc0, vld1q_f32(pd + i), vld1q_f32(pa + i)); i += 4; }
+        PION_NO_UNROLL for (; i < n4; i += 4)
+            acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i)));
     }
-    else if (op == 1) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vfmaq_f32(vld1q_f32(pd + i), vs, vld1q_f32(pa + i))); }
+    else if (op == 1) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vaddq_f32(vld1q_f32(pd + i), vmulq_f32(vs, vld1q_f32(pa + i)))); }
     else if (op == 2) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
     else if (op == 3) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vaddq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
     else if (op == 4) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vs)); }
@@ -6802,18 +6801,20 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
         PION_NO_UNROLL for (; i < n4; i += 4) {
             float32x4_t v = vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i));
             vst1q_f32(pd + i, v);
-            acc0 = vfmaq_f32(acc0, v, vld1q_f32(pb + i));
+            acc = vaddq_f32(acc, vmulq_f32(v, vld1q_f32(pb + i)));
         }
     }
     else {
         PION_NO_UNROLL for (; i < n4; i += 4) {
-            float32x4_t v = vfmaq_f32(vld1q_f32(pd + i), vs, vld1q_f32(pa + i));
+            float32x4_t v = vaddq_f32(vld1q_f32(pd + i), vmulq_f32(vs, vld1q_f32(pa + i)));
             vst1q_f32(pd + i, v);
-            acc0 = vfmaq_f32(acc0, v, vld1q_f32(pb + i));
+            acc = vaddq_f32(acc, vmulq_f32(v, vld1q_f32(pb + i)));
         }
     }
 #undef PION_NO_UNROLL
-    sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    /* Match x86_64 SSE2 and Wasm32 +simd128 exact (lane0+lane1)+(lane2+lane3) order. */
+    float32x2_t hp = vpadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+    sum = vget_lane_f32(hp, 0) + vget_lane_f32(hp, 1);
 #else
     __m128 vs = _mm_set1_ps(s);
     __m128 acc = _mm_setzero_ps();
@@ -6824,9 +6825,9 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
     else if (op == 4) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs)); }
     else if (op == 5) { for (; i < n4; i += 4) { __m128 v = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
     else { for (; i < n4; i += 4) { __m128 v = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i))); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
-    __m128 sh = _mm_movehl_ps(acc, acc);
-    __m128 hs = _mm_add_ps(acc, sh);
-    sum = _mm_cvtss_f32(_mm_add_ss(hs, _mm_shuffle_ps(hs, hs, 1)));
+    __m128 sh1 = _mm_shuffle_ps(acc, acc, _MM_SHUFFLE(2, 3, 0, 1));
+    __m128 p01_23 = _mm_add_ps(acc, sh1);
+    sum = _mm_cvtss_f32(_mm_add_ss(p01_23, _mm_movehl_ps(p01_23, p01_23)));
 #endif
 #endif
     if (i < len) sum += pion_simd_f32_tail(pd, pa, pb, i, len, s, op);

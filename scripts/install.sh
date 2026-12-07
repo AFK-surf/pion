@@ -101,7 +101,7 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
         PROF_FP_FLAGS="$PROF_FP_FLAGS -mbranch-protection=none"
       fi
     fi
-    if "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
+    if "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
         -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o" && \
        "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
         -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"; then
@@ -125,7 +125,7 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
           PROF_FP_FLAGS="$PROF_FP_FLAGS -mbranch-protection=none"
         fi
       fi
-      if "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
+      if "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
           -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o" && \
          "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
           -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"; then
