@@ -3331,3 +3331,48 @@ test "pir_p53b_remaining_emitters_and_dyn_trait" {
   assert_true(res_bench.ssa.contains("function w $__pion_bench_run_0(l %iters, w %prof_win)"), "DBench PIR function")
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 P5-3B compiles")
 }
+
+///|
+test "pir_string_and_strview_trim_chars" {
+  let src =
+    #|pub fn trim_all(s : String) -> String {
+    #|  let a = s.trim(chars=" \n\t\r")
+    #|  let chars = "xy"
+    #|  let b = a.trim(chars~)
+    #|  let c = b.trim("ab")
+    #|  let sv = c.as_view().trim(chars=".,;")
+    #|  let sv_esc = make_trimmed_view(c, ".,;")
+    #|  sv.to_string() + "|" + sv_esc.to_string()
+    #|}
+    #|fn make_trimmed_view(s : String, cs : String) -> StrView {
+    #|  s.as_view().trim(chars=cs)
+    #|}
+  let cr = check_source_files_full("p_trim_chars", ["p_trim_chars.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  assert_true(res_nat.ssa.contains("function $__pion_trim_chars_bounds("), "native emits trim_chars_bounds")
+  // Verify non-escaping `sv = c.as_view().trim(chars=".,;")` inside `trim_all` uses 24B stack view (`alloc8 48`, 0 heap view allocs).
+  let ta_i = res_nat.ssa.index_of("function l $pion_fn_trim_all(")
+  assert_true(ta_i >= 0, "found trim_all")
+  let ta_e = res_nat.ssa.slice(ta_i, res_nat.ssa.length()).index_of("\n}\n")
+  let ta_body = res_nat.ssa.slice(ta_i, ta_i + ta_e)
+  assert_true(ta_body.contains("=l alloc8 48"), "non-escaping StrView::trim(chars) uses 24B stack view")
+  assert_true(!ta_body.contains("call $pion_alloc_uninit(w 24, w 4100,"), "non-escaping StrView::trim(chars) has 0 heap view allocs")
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "wasm32 trim_chars compiles")
+  // Verify invalid label / type / arity are rejected cleanly at typecheck time.
+  let bad_cases : Array[String] = [
+    "fn f(s : String) -> String { s.trim(foo=\"x\") }",
+    "fn f(s : String) -> String { s.trim(123) }",
+    "fn f(s : String) -> String { s.trim(\"a\", \"b\") }",
+    "fn f(s : StrView) -> StrView { s.trim(foo=\"x\") }",
+    "fn f(s : StrView) -> StrView { s.trim(123) }",
+    "fn f(s : StrView) -> StrView { s.trim(\"a\", \"b\") }",
+  ]
+  let mut bi = 0
+  while bi < bad_cases.length() {
+    let bcr = check_source_files_full("p_trim_bad_" + bi.to_string(), ["b.pion"], [bad_cases[bi]])
+    assert_true(bcr.diagnostics.length() > 0, "expected diagnostic for trim bad case " + bi.to_string())
+    bi = bi + 1
+  }
+}

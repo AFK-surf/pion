@@ -29,7 +29,8 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
         m == "ends_with" ||
         m == "contains" ||
         m == "index_of" ||
-        m == "split") {
+        m == "split" ||
+        m == "trim") {
         "Pion.String." + m
       } else if nargs == 2 && (m == "slice" || m == "view" || m == "replace") {
         "Pion.String." + m
@@ -73,7 +74,8 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
         m == "starts_with" ||
         m == "ends_with" ||
         m == "eq_str" ||
-        m == "index_of_byte") {
+        m == "index_of_byte" ||
+        m == "trim") {
         "Pion.StrView." + m
       } else if nargs == 2 && m == "subview" {
         "Pion.StrView.subview"
@@ -197,7 +199,8 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
         m == "starts_with" ||
         m == "ends_with" ||
         m == "eq_str" ||
-        m == "index_of_byte"
+        m == "index_of_byte" ||
+        m == "trim"
     }
     if nargs == 3 {
       return m == "subview"
@@ -226,7 +229,7 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
       return m == "as_cstr" || m == "as_view" || m == "to_bytes" || m == "to_string" || m == "trim" || m == "to_int" || m == "to_int64" || m == "to_double"
     }
     if nargs == 2 {
-      return m == "starts_with" || m == "ends_with" || m == "contains" || m == "index_of" || m == "split"
+      return m == "starts_with" || m == "ends_with" || m == "contains" || m == "index_of" || m == "split" || m == "trim"
     }
     if nargs == 3 {
       return m == "view" || m == "replace"
@@ -766,7 +769,22 @@ fn pir_emit_view_conc_builtin(
       qbe_emit(g, blen + " =l loadl " + lp)
       qval(qbe_emit_view_slice(g, owner, bptr, blen, al, bl), TStrView)
     } else if m == "trim" {
-      pir_emit_view_trim(g, obj_val)
+      if arg_vals.length() == 2 {
+        let owner = qbe_tmp(g)
+        let pp = qbe_tmp(g)
+        let bptr = qbe_tmp(g)
+        let lp = qbe_tmp(g)
+        let blen = qbe_tmp(g)
+        qbe_emit(g, owner + " =l loadl " + obj_val)
+        qbe_emit(g, pp + " =l add " + obj_val + ", 8")
+        qbe_emit(g, bptr + " =l loadl " + pp)
+        qbe_emit(g, lp + " =l add " + obj_val + ", 16")
+        qbe_emit(g, blen + " =l loadl " + lp)
+        let (fptr, nlen) = qbe_emit_view_trim_chars_parts(g, bptr, blen, arg_vals[1])
+        qval(qbe_emit_view_alloc(g, owner, fptr, nlen), TStrView)
+      } else {
+        pir_emit_view_trim(g, obj_val)
+      }
     } else if m == "starts_with" || m == "ends_with" || m == "eq_str" {
       let sv_reg = arg_vals[1]
       let pp = qbe_tmp(g)
@@ -978,9 +996,20 @@ fn pir_emit_view_conc_builtin(
       qbe_rc_inc(g, obj_val, TString)
       qval(obj_val, TString)
     } else if m == "trim" {
-      let r = qbe_tmp(g)
-      qbe_emit(g, r + " =l call $pion_str_trim(l " + obj_val + ")")
-      qval(r, TString)
+      if arg_vals.length() == 2 {
+        let blen = qbe_tmp(g)
+        let bptr = qbe_tmp(g)
+        qbe_emit(g, blen + " =l loadl " + obj_val)
+        qbe_emit(g, bptr + " =l add " + obj_val + ", 8")
+        let (fptr, nlen) = qbe_emit_view_trim_chars_parts(g, bptr, blen, arg_vals[1])
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l call $pion_str_from_cstr(l " + fptr + ", l " + nlen + ")")
+        qval(r, TString)
+      } else {
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l call $pion_str_trim(l " + obj_val + ")")
+        qval(r, TString)
+      }
     } else if m == "to_int" || m == "to_int64" || m == "to_double" {
       qbe_emit_str_parse(g, obj_val, true, m)
     } else if m == "starts_with" || m == "ends_with" || m == "contains" {
@@ -1405,12 +1434,13 @@ fn pir_try_emit_view_stack_agg(
     bname == "Pion.Bytes.as_view" ||
     bname == "Pion.StrView.trim") &&
     args.length() == 1
+  let is_trim_chars = bname == "Pion.StrView.trim" && args.length() == 2
   let is_slice = (bname == "Pion.String.view" ||
     bname == "Pion.Bytes.view" ||
     bname == "Pion.StrView.subview" ||
     bname == "Pion.BytesView.subview") &&
     args.length() == 3
-  if !is_unary && !is_slice {
+  if !is_unary && !is_trim_chars && !is_slice {
     return false
   }
   let e0 = match args[0] {
@@ -1470,6 +1500,15 @@ fn pir_try_emit_view_stack_agg(
     let bl = qbe_as_l(g, bv)
     pir_drop_temps(pe, btemps)
     qbe_emit_view_slice_parts(g, base_ptr, base_len, al, bl)
+  } else if is_trim_chars {
+    let btemps : Array[(String, Ty)] = []
+    let e1 = match args[1] {
+      AVal(x) | AMut(x) => x
+    }
+    let cv = pir_emit_expr_borrowed(pe, e1, btemps)
+    let res = qbe_emit_view_trim_chars_parts(g, base_ptr, base_len, cv.reg)
+    pir_drop_temps(pe, btemps)
+    res
   } else if bname == "Pion.StrView.trim" {
     qbe_emit_view_trim_parts(g, base_ptr, base_len)
   } else {
