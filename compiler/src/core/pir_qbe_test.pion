@@ -3497,3 +3497,48 @@ test "pir_inline_ptr_read_write_offset" {
   assert_true(res_nat.ssa.contains("storel "), "ptr_write_i64/ptr emits storel")
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 inline ptr compiles")
 }
+
+///|
+test "pir_scalar_leaf_hot_inline_and_f32_math" {
+  let src =
+    #|fn imin_t(a : Int, b : Int) -> Int {
+    #|  if a < b { a } else { b }
+    #|}
+    #|fn vmin_t(a : Float, b : Float) -> Float {
+    #|  if a.is_nan() { a }
+    #|  else if b.is_nan() { b }
+    #|  else if a < b { a }
+    #|  else if b < a { b }
+    #|  else { Float::from_bits(a.to_bits() | b.to_bits()) }
+    #|}
+    #|pub fn hot_kernel(xs : Array[Float], n : Int) -> Float {
+    #|  let lim = imin_t(n, xs.length())
+    #|  let mut acc : Float = 0.0f
+    #|  let mut i = 0
+    #|  while i < lim {
+    #|    let v = vmin_t(xs[i], 1.0f)
+    #|    acc = acc + v.floor() + v.ceil() + v.trunc() + v.round() + v.abs()
+    #|    i = i + 1
+    #|  }
+    #|  acc + (-3.5).abs().to_float()
+    #|}
+  let cr = check_source_files_full("p_sleaf", ["p_sleaf.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let hk_i = res_nat.ssa.index_of("export function s $pion_fn_hot_kernel(")
+  assert_true(hk_i >= 0, "found hot_kernel")
+  let hk_ssa = res_nat.ssa.slice(hk_i, res_nat.ssa.length())
+  assert_true(!hk_ssa.contains("call $pion_fn_imin_t("), "imin_t must inline")
+  assert_true(!hk_ssa.contains("call $pion_fn_vmin_t("), "vmin_t must inline in Native hot loop")
+  assert_true(!hk_ssa.contains("$pion_math_floor"), "Float::floor must not call pion_math_floor")
+  assert_true(!hk_ssa.contains("$pion_math_ceil"), "Float::ceil must not call pion_math_ceil")
+  assert_true(!hk_ssa.contains("$pion_math_abs"), "Double::abs must inline bitwise on Native")
+  assert_true(hk_ssa.contains("call $floorf("), "Float::floor emits floorf")
+  assert_true(hk_ssa.contains("call $ceilf("), "Float::ceil emits ceilf")
+  assert_true(hk_ssa.contains("call $truncf("), "Float::trunc emits truncf")
+  assert_true(hk_ssa.contains("call $roundf("), "Float::round emits roundf")
+  assert_true(res_wasm.ssa.contains("call $fabsf("), "Wasm32 Float::abs emits fabsf -> f32.abs")
+  assert_true(res_wasm.ssa.contains("call $pion_math_abs("), "Wasm32 Double::abs emits pion_math_abs -> f64.abs")
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 f32 math compiles")
+}

@@ -1181,9 +1181,17 @@ fn pir_should_inline_cand(ctx : PirInlineCtx, cand : PirInlineCand, loop_depth :
   if !ctx.g.release {
     return !cand.is_xpkg && !cand.has_call && cand.cost <= 4
   }
-  // Truly tiny leaf helpers (e.g. `x + 1`, `w16`, single-field getters):
-  // replacing a call with <= 4 leaf ops shrinks or stays code-size neutral.
-  if !cand.has_call && cand.cost <= 4 {
+  // Pure scalar-signature leaf predicate (all params & return are primitive scalars).
+  let scalar_sig = if !cand.has_call && cand.cost <= 26 {
+    let mut ok = match cand.lfn.ret_ty { TInt | TInt64 | TUInt | TUInt64 | TInt8 | TByte | TBool | TFloat | TDouble | TChar => true; _ => false }
+    let mut spi = 0
+    while ok && spi < cand.lfn.params.length() {
+      ok = match cand.lfn.params[spi].ty { TInt | TInt64 | TUInt | TUInt64 | TInt8 | TByte | TBool | TFloat | TDouble | TChar => true; _ => false }
+      spi = spi + 1
+    }
+    ok
+  } else { false }
+  if !cand.has_call && (cand.cost <= 4 || (scalar_sig && cand.cost <= 6)) {
     return true
   }
   // Caller growth and total size caps on both Native and Wasm32 (matching
@@ -1192,15 +1200,16 @@ fn pir_should_inline_cand(ctx : PirInlineCtx, cand : PirInlineCand, loop_depth :
   let total_cost = ctx.caller_cost + ctx.budget_used
   if loop_depth > 0 {
     // On Native release builds, small pure arithmetic leaf helpers inside hot
-    // loops (`div255`, `lnormalize` after pre-inlining `w16`/`smin`/`smax`,
-    // `cost <= 8`, 0 calls) inline without starving the loop budget, and
-    // medium pure leaves (`lerp16`, `f2u16`, `cost <= 14`) stay bounded by
-    // `budget_used <= 1600`.
+    // loops (`div255`, `lnormalize`, `cost <= 8`, 0 calls) inline without
+    // starving the loop budget; medium pure leaves (`cost <= 14`, or pure
+    // scalar-signature leaves like IEEE `vmin`/`vmax` up to `cost <= 26`) stay
+    // bounded by `budget_used <= 1600`.
     if !ctx.g.target_wasm && !cand.has_call {
       if cand.cost <= 8 {
         return true
       }
-      if cand.cost <= 14 && ctx.budget_used + cand.cost <= 1600 {
+      let med_cap = if scalar_sig { 26 } else { 14 }
+      if cand.cost <= med_cap && ctx.budget_used + cand.cost <= 1600 {
         return true
       }
     }
