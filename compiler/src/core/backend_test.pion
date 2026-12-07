@@ -18564,3 +18564,55 @@ test "p479: CClosure pins mut RC field arguments and callee" {
   assert_true(f_arg.length() > 0 && f_arg.contains("$pion_rc_inc(") && f_arg.contains("$pion_rc_dec("), "p479 run_arg must pin mut RC field arg across CClosure call:\n" + f_arg)
   assert_true(f_cal.length() > 0 && f_cal.contains("$pion_rc_inc(") && f_cal.contains("$pion_rc_dec("), "p479 run_callee must pin mut RC field callee across CClosure call:\n" + f_cal)
 }
+
+///|
+test "pir inline: zero-call Ptr and math_sqrt leaf helpers inline into huge hot-loop dispatcher" {
+  let sb = StringBuilder::new()
+  sb.write_string("fn ld(a : Int64) -> Int64 { ptr_read_f64(ptr_null(), a).to_bits() }\n")
+  sb.write_string("fn st(a : Int64, v : Int64) -> Unit { ptr_write_f64(ptr_null(), a, Double::from_bits(v)) }\n")
+  sb.write_string("fn rd(p : Ptr, off : Int64) -> Int64 { ptr_read_f64(p, off).to_bits() }\n")
+  sb.write_string("fn wr(p : Ptr, off : Int64, v : Int64) -> Unit { ptr_write_f64(p, off, Double::from_bits(v)) }\n")
+  sb.write_string("fn sq(x : Double) -> Double { math_sqrt(x) }\n")
+  sb.write_string("pub fn dispatch(b : Bytes, n : Int) -> Int64 {\n")
+  sb.write_string("  let p = bytes_data_ptr(b)\n")
+  sb.write_string("  let base = ptr_addr(p)\n")
+  sb.write_string("  let mut acc = 0L\n")
+  sb.write_string("  let mut i = 0\n")
+  sb.write_string("  while i < n {\n")
+  sb.write_string("    let op = i % 64\n")
+  sb.write_string("    match op {\n")
+  // Emit 64 arms so caller_cost easily exceeds the 1400 total-cost cap.
+  let mut arm = 0
+  while arm < 64 {
+    sb.write_string("      ")
+    sb.write_string(arm.to_string())
+    sb.write_string(" => { let v = ld(base + ")
+    sb.write_string((arm * 8).to_string())
+    sb.write_string("L) + rd(p, ")
+    sb.write_string((arm * 8).to_string())
+    sb.write_string("L); st(base + ")
+    sb.write_string((arm * 8).to_string())
+    sb.write_string("L, v + ")
+    sb.write_string(arm.to_string())
+    sb.write_string("L); wr(p, ")
+    sb.write_string((arm * 8).to_string())
+    sb.write_string("L, v); acc = acc + v + sq(v.to_double()).to_int64() }\n")
+    arm = arm + 1
+  }
+  sb.write_string("      _ => ()\n")
+  sb.write_string("    }\n")
+  sb.write_string("    i = i + 1\n")
+  sb.write_string("  }\n")
+  sb.write_string("  acc\n")
+  sb.write_string("}\n")
+  let cr = check_source_files_full("pir_ptr_inl", ["main.pion"], [sb.to_string()])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_multi_entry(cr.pkg, cr.tc, true, false, [], true, "", false).ssa
+  let f = j2_extract_fn(ssa, "export function l $pion_fn_dispatch(")
+  assert_true(f.length() > 0, "missing dispatch function")
+  assert_true(!f.contains("call $pion_fn_ld("), "ld must inline into huge loop caller")
+  assert_true(!f.contains("call $pion_fn_st("), "st must inline into huge loop caller")
+  assert_true(!f.contains("call $pion_fn_rd("), "rd must inline into huge loop caller")
+  assert_true(!f.contains("call $pion_fn_wr("), "wr must inline into huge loop caller")
+  assert_true(!f.contains("call $pion_fn_sq("), "sq(math_sqrt) must inline into huge loop caller")
+}
