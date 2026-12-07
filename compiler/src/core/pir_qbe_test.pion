@@ -3860,3 +3860,68 @@ test "pir_step2_lb_fresh_matrix_and_noescape_parity" {
   assert_true(disq.contains("outer_arr"), "shadowed outer ssa_vals array must be disqualified")
   assert_true(!disq.contains("__t_local"), "loop-local temp absent from ssa_vals skipped")
 }
+
+///|
+test "pir_step2_w2_qbe_pools_lazy_inline_ctx_and_sd_rewrite" {
+  let cr = check_source_files_full("step2_w2_pkg", ["step2_w2.pion"], ["pub fn id(x : Int) -> Int { x }"])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  // 1. `qbe_tmp` pool reuse across function resets and `qbe_lbl` `num_pool`/`lbl_buf`.
+  let g = qbe_new(cr.tc, false, false)
+  assert_eq(qbe_tmp(g), "%t0")
+  assert_eq(qbe_tmp(g), "%t1")
+  let saved_t = g.next_tmp
+  assert_eq(qbe_tmp(g), "%t2")
+  g.next_tmp = saved_t
+  assert_eq(qbe_tmp(g), "%t2")
+  g.next_tmp = 0
+  assert_eq(qbe_tmp(g), "%t0")
+  assert_eq(qbe_tmp(g), "%t1")
+  assert_eq(qbe_lbl(g, "if_then"), "@if_then_0")
+  assert_eq(qbe_lbl(g, "if_else"), "@if_else_1")
+  g.next_lbl = 0
+  assert_eq(qbe_lbl(g, "loop"), "@loop_0")
+  // 2. `PirInlineCtx` stays uninitialized until `pir_alloc_fresh_prefix` is called,
+  //    then seeds all root params + body names to prevent alpha-renaming collisions.
+  let lg = lg_new([])
+  let root_body = LBlock::{
+    stmts: [LSLet("__inl0_x", TInt, LLit("int", "1", TInt))],
+    tail: None,
+  }
+  let root_fn = LFnDef::{
+    key: "caller",
+    pkg: "step2_w2_pkg",
+    lean_name: "caller",
+    type_params: [],
+    bounds: [],
+    eq_tparams: [],
+    params: [LParam::{ name: "__inl1_x", ty: TInt, is_mut: false }],
+    ret_ty: TInt,
+    body: root_body,
+    var_tys: Map([]),
+    var_spans: Map([]),
+    callees: [],
+  }
+  let ctx = pir_new_inline_ctx_for_fn(g, lg, root_fn, "caller")
+  assert_eq(ctx.used_init, false)
+  let callee_body = LBlock::{ stmts: [LSLet("x", TInt, LLit("int", "2", TInt))], tail: None }
+  let pfx = pir_alloc_fresh_prefix(ctx, "__inl", callee_body, [], Map([]))
+  assert_eq(ctx.used_init, true)
+  assert_eq(pfx, "__inl2_")
+  // 3. `sd_rewrite_syms` / `sd_rewrite_syms_lex` lazy StringBuilder: 0-hit returns exact input,
+  //    1-hit rewrites symbol while respecting quotes and comments.
+  let aliases : Map[String, String] = Map([])
+  aliases.set("$old_fn", "$new_fn")
+  let bloom = sd_bloom_new()
+  sd_bloom_add(bloom, "$old_fn")
+  let no_hit = "    %t0 =l call $other_fn()\n"
+  let (r0, c0) = sd_rewrite_syms(no_hit, false, aliases, bloom, -1, Map([]))
+  assert_eq(c0, false)
+  assert_eq(r0, no_hit)
+  let with_hit = "    %t0 =l call $old_fn() # $old_fn in comment\n    data = \" $old_fn \"\n"
+  let (r1, c1) = sd_rewrite_syms(with_hit, true, aliases, bloom, -1, Map([]))
+  assert_eq(c1, true)
+  assert_eq(r1, "    %t0 =l call $new_fn() # $old_fn in comment\n    data = \" $old_fn \"\n")
+  // 4. `drv_l_starts_with` zero-alloc parity.
+  assert_eq(drv_l_starts_with("builtin::add", "builtin::"), true)
+  assert_eq(drv_l_starts_with("short", "longer_prefix"), false)
+}
