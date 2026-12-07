@@ -74,19 +74,24 @@ fn pir_expr_free_of(e : LExpr, v : String) -> Bool {
   !l_expr_mentions(e, v)
 }
 
+let PIR_CLO_SELF_NOESC : Int64 = 4611686018427387904L
+
 ///|
 /// Checks whether `v` is used ONLY in non-escaping positions within `blk`,
-/// given the current `masks` map (`fn_key -> UInt64` non-escaping param mask).
+/// given `masks` (package `CItem` non-escaping param masks) and `local_masks`
+/// (unique immutable local closure non-escaping param masks).
 /// A non-escaping position is:
 ///   - direct callee `CClosure(LVar(v, _))` of an `LSCall`,
-///   - `AVal(LVar(v, _))` at argument index `j < 64` of a same-package
-///     `CItem(key, [], [])` where `(masks.get(key) & (1UL << j)) != 0`, or
+///   - `AVal(LVar(v, _))` at argument index `j < 62` of a same-package
+///     `CItem(key, _, [])` or unique local `CClosure(LVar(cn, _))` whose mask
+///     has bit `j` set, or
 ///   - captured by an `LClosure` that itself appears directly in such a
 ///     non-escaping argument position (e.g. `v.owning(fn() { make(v) })`).
 fn pir_var_noescape_in_block(
   blk : LBlock,
   v : String,
   masks : Map[String, Int64],
+  local_masks : Map[String, Int64],
 ) -> Bool {
   let mut i = 0
   while i < blk.stmts.length() {
@@ -103,11 +108,14 @@ fn pir_var_noescape_in_block(
         match callee {
           CClosure(ce) =>
             match ce {
-              LVar(cn, _) if cn == v => ()
+              LVar(cn, _) =>
+                if cn != v {
+                  call_mask = local_masks.get(cn).unwrap_or(0L)
+                }
               _ => cok = pir_expr_free_of(ce, v)
             }
-          CItem(key, targs, dicts) =>
-            if targs.length() == 0 && dicts.length() == 0 {
+          CItem(key, _, dicts) =>
+            if dicts.length() == 0 {
               call_mask = masks.get(key).unwrap_or(0L)
             }
           _ => ()
@@ -131,7 +139,7 @@ fn pir_var_noescape_in_block(
                         }
                         pi = pi + 1
                       }
-                      shadowed || pir_var_noescape_in_block(cbody, v, masks)
+                      shadowed || pir_var_noescape_in_block(cbody, v, masks, local_masks)
                     }
                     _ => pir_expr_free_of(ae, v)
                   }
@@ -156,74 +164,42 @@ fn pir_var_noescape_in_block(
       }
       LSIf(c, tb, eb, _, _) =>
         pir_expr_free_of(c, v) &&
-        pir_var_noescape_in_block(tb, v, masks) &&
-        pir_var_noescape_in_block(eb, v, masks)
+        pir_var_noescape_in_block(tb, v, masks, local_masks) &&
+        pir_var_noescape_in_block(eb, v, masks, local_masks)
       LSMatch(sc, _, arms, _, _) => {
         let mut mok = pir_expr_free_of(sc, v)
         let mut j = 0
         while mok && j < arms.length() {
-          if !pir_pat_binds_var(arms[j].pat, v) {
-            if !pir_var_noescape_in_block(arms[j].body, v, masks) {
-              mok = false
-            }
-          }
+          if !pir_pat_binds_var(arms[j].pat, v) && !pir_var_noescape_in_block(arms[j].body, v, masks, local_masks) { mok = false }
           j = j + 1
         }
         mok
       }
-      LSLoop(body) => pir_var_noescape_in_block(body, v, masks)
+      LSLoop(body) => pir_var_noescape_in_block(body, v, masks, local_masks)
       LSBreak | LSContinue | LSPanic(_, _) => true
     }
-    if !ok {
-      return false
-    }
+    if !ok { return false }
     i = i + 1
   }
-  match blk.tail {
-    Some(te) => pir_expr_free_of(te, v)
-    None => true
-  }
+  match blk.tail { Some(te) => pir_expr_free_of(te, v); None => true }
 }
 
-fn pir_add_noescape_cand(
-  g : QbeGen,
-  lg : LG,
-  finfo : FnInfo,
-  fn_keys : Array[String],
-  fn_defs : Array[LFnDef],
-  masks : Map[String, Int64],
-) -> Unit {
+fn pir_add_noescape_cand(g : QbeGen, lg : LG, finfo : FnInfo, fn_keys : Array[String], fn_defs : Array[LFnDef], masks : Map[String, Int64]) -> Unit {
   let fd = finfo.decl
-  if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 {
-    return
-  }
-  if !pir_fn_has_fn_param(finfo) || !tc_pir_checked_fn_contains(g.tc, fd.span) {
-    return
-  }
-  let item = if fd.receiver_type.length() > 0 {
-    fd.receiver_type + "::" + fd.name
-  } else {
-    fd.name
-  }
-  if !pir_same_file_allowed(g, g.tc.pkg_name, item) {
-    return
-  }
+  if fd.type_bounds.length() != 0 || !pir_fn_has_fn_param(finfo) || !tc_pir_checked_fn_contains(g.tc, fd.span) { return }
+  let item = if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
+  if !pir_same_file_allowed(g, g.tc.pkg_name, item) { return }
   let key = "fn:" + l_gq(g.tc.pkg_name, item)
-  match pir_lower_fn_cached(lg, g.tc, fd, finfo, key) {
+  let lfn_opt = if fd.type_params.length() > 0 { pir_lower_fn_subst(lg, g.tc, fd, finfo, Map([]), key) } else { pir_lower_fn_cached(lg, g.tc, fd, finfo, key) }
+  match lfn_opt {
     Some(lfn) => {
       let mut init_mask : Int64 = 0L
       let mut pi = 0
       while pi < lfn.params.length() && pi < 62 {
-        if !lfn.params[pi].is_mut && pir_ty_is_fn(lfn.params[pi].ty) {
-          init_mask = init_mask | (1L << pi.to_int64())
-        }
+        if !lfn.params[pi].is_mut && pir_ty_is_fn(lfn.params[pi].ty) { init_mask = init_mask | (1L << pi.to_int64()) }
         pi = pi + 1
       }
-      if init_mask != 0L {
-        fn_keys.push(key)
-        fn_defs.push(lfn)
-        masks.set(key, init_mask)
-      }
+      if init_mask != 0L { fn_keys.push(key); fn_defs.push(lfn); masks.set(key, init_mask) }
     }
     None => ()
   }
@@ -234,9 +210,7 @@ fn pir_add_noescape_cand(
 /// for all PIR-eligible functions in the current package that accept at least
 /// one `TFn` parameter. Converges in <= 4 linear passes (`< 1 ms` per pkg).
 fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
-  if lg.pir_noescape_ready {
-    return
-  }
+  if lg.pir_noescape_ready { return }
   lg.pir_noescape_ready = true
   let fn_keys : Array[String] = []
   let fn_defs : Array[LFnDef] = []
@@ -244,28 +218,17 @@ fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
   let fks = g.tc.fns.keys()
   let mut fi = 0
   while fi < fks.length() {
-    match g.tc.fns.get(fks[fi]) {
-      Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks)
-      None => ()
-    }
+    match g.tc.fns.get(fks[fi]) { Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks); None => () }
     fi = fi + 1
   }
   let mks = g.tc.methods.keys()
   let mut mi = 0
   while mi < mks.length() {
-    match g.tc.methods.get(mks[mi]) {
-      Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks)
-      None => ()
-    }
+    match g.tc.methods.get(mks[mi]) { Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks); None => () }
     mi = mi + 1
   }
-  if fn_keys.length() == 0 {
-    return
-  }
-  // Greatest fixed point: monotonically clear any bit whose parameter can
-  // escape. Each round that sets `changed = true` clears at least one bit, so
-  // convergence is guaranteed in <= sum(initial_bits) + 1 iterations with no
-  // fixed-round cliff on deep forwarding chains.
+  if fn_keys.length() == 0 { return }
+  let empty_local : Map[String, Int64] = Map([])
   let mut changed = true
   while changed {
     changed = false
@@ -279,17 +242,10 @@ fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
         let mut pi = 0
         while pi < lfn.params.length() && pi < 62 {
           let bit = 1L << pi.to_int64()
-          if (old_m & bit) != 0L {
-            if pir_var_noescape_in_block(lfn.body, lfn.params[pi].name, masks) {
-              new_m = new_m | bit
-            }
-          }
+          if (old_m & bit) != 0L && pir_var_noescape_in_block(lfn.body, lfn.params[pi].name, masks, empty_local) { new_m = new_m | bit }
           pi = pi + 1
         }
-        if new_m != old_m {
-          masks.set(key, new_m)
-          changed = true
-        }
+        if new_m != old_m { masks.set(key, new_m); changed = true }
       }
       i = i + 1
     }
@@ -298,9 +254,7 @@ fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
   while i < fn_keys.length() {
     let k = fn_keys[i]
     let m = masks.get(k).unwrap_or(0L)
-    if m != 0L {
-      lg.pir_noescape_cache.set(k, m)
-    }
+    if m != 0L { lg.pir_noescape_cache.set(k, m) }
     i = i + 1
   }
 }
@@ -312,61 +266,175 @@ fn pir_get_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 {
 }
 
 ///|
-/// Collects immutable local bindings `let f = LClosure(...)` inside `blk` that
-/// never escape the enclosing function (only invoked via `CClosure(LVar(f))`
-/// or passed to proven non-escaping parameters of same-package functions).
+/// Counts all variable bindings/definitions across `blk` (statements, match
+/// patterns, and nested closure params/bodies) and collects immutable
+/// `let f = LClosure(...)` candidates when `collect_cands` is true.
 fn pir_collect_noescape_local_clos_in(
-  g : QbeGen,
-  lg : LG,
   blk : LBlock,
   mut_vars : Map[String, Bool],
-  cands : Array[String],
+  def_counts : Map[String, Int],
+  cands : Array[(String, Array[(String, Ty)], LBlock)],
+  collect_cands : Bool,
 ) -> Unit {
+  let expr_work : Array[LExpr] = []
+  let pat_work : Array[LPat] = []
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(n, _, LClosure(_, _, _, _, _, _)) =>
-        if !mut_vars.contains(n) {
-          cands.push(n)
+      LSLet(n, _, e) => {
+        if n.length() > 0 { def_counts.set(n, def_counts.get(n).unwrap_or(0) + 1) }
+        if collect_cands && !mut_vars.contains(n) {
+          match e { LClosure(cp, _, _, cb, _, _) => cands.push((n, cp, cb)); _ => () }
         }
-      LSIf(_, tb, eb, _, _) => {
-        pir_collect_noescape_local_clos_in(g, lg, tb, mut_vars, cands)
-        pir_collect_noescape_local_clos_in(g, lg, eb, mut_vars, cands)
+        expr_work.push(e)
       }
-      LSMatch(_, _, arms, _, _) => {
+      LSLetTuple(ns, _, e) => {
         let mut j = 0
-        while j < arms.length() {
-          pir_collect_noescape_local_clos_in(g, lg, arms[j].body, mut_vars, cands)
+        while j < ns.length() {
+          if ns[j].length() > 0 { def_counts.set(ns[j], def_counts.get(ns[j]).unwrap_or(0) + 1) }
+          j = j + 1
+        }
+        expr_work.push(e)
+      }
+      LSAssign(n, e) => {
+        if n.length() > 0 { def_counts.set(n, def_counts.get(n).unwrap_or(0) + 1) }
+        expr_work.push(e)
+      }
+      LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) => expr_work.push(e)
+      LSCall(dest, _, callee, args, mut_outs, _, _) => {
+        if dest.length() > 0 { def_counts.set(dest, def_counts.get(dest).unwrap_or(0) + 1) }
+        let mut j = 0
+        while j < mut_outs.length() {
+          if mut_outs[j].length() > 0 { def_counts.set(mut_outs[j], def_counts.get(mut_outs[j]).unwrap_or(0) + 1) }
+          j = j + 1
+        }
+        match callee { CClosure(ce) => expr_work.push(ce); _ => () }
+        j = 0
+        while j < args.length() {
+          match args[j] {
+            AVal(ae) => expr_work.push(ae)
+            AMut(ae) => {
+              match ae { LVar(an, _) => def_counts.set(an, def_counts.get(an).unwrap_or(0) + 1); _ => () }
+              expr_work.push(ae)
+            }
+          }
           j = j + 1
         }
       }
-      LSLoop(body) => pir_collect_noescape_local_clos_in(g, lg, body, mut_vars, cands)
-      _ => ()
+      LSIf(c, tb, eb, dest, _) => {
+        if dest.length() > 0 { def_counts.set(dest, def_counts.get(dest).unwrap_or(0) + 1) }
+        expr_work.push(c)
+        pir_collect_noescape_local_clos_in(tb, mut_vars, def_counts, cands, collect_cands)
+        pir_collect_noescape_local_clos_in(eb, mut_vars, def_counts, cands, collect_cands)
+      }
+      LSMatch(sc, _, arms, dest, _) => {
+        if dest.length() > 0 { def_counts.set(dest, def_counts.get(dest).unwrap_or(0) + 1) }
+        expr_work.push(sc)
+        let mut j = 0
+        while j < arms.length() {
+          pat_work.push(arms[j].pat)
+          pir_collect_noescape_local_clos_in(arms[j].body, mut_vars, def_counts, cands, collect_cands)
+          j = j + 1
+        }
+      }
+      LSLoop(body) => pir_collect_noescape_local_clos_in(body, mut_vars, def_counts, cands, collect_cands)
+      LSBreak | LSContinue | LSPanic(_, _) => ()
     }
     i = i + 1
+  }
+  match blk.tail { Some(te) => expr_work.push(te); None => () }
+  while pat_work.length() > 0 {
+    match pat_work.pop() {
+      Some(LPVar(pn, _)) => def_counts.set(pn, def_counts.get(pn).unwrap_or(0) + 1)
+      Some(LPCtor(_, _, ps)) | Some(LPTuple(ps)) | Some(LPOr(ps)) => {
+        let mut pi = 0
+        while pi < ps.length() { pat_work.push(ps[pi]); pi = pi + 1 }
+      }
+      _ => ()
+    }
+  }
+  while expr_work.length() > 0 {
+    match expr_work.pop() {
+      Some(LClosure(cp, _, _, cb, _, _)) => {
+        let mut pi = 0
+        while pi < cp.length() { def_counts.set(cp[pi].0, def_counts.get(cp[pi].0).unwrap_or(0) + 1); pi = pi + 1 }
+        pir_collect_noescape_local_clos_in(cb, mut_vars, def_counts, cands, false)
+      }
+      Some(LBin(_, a, b, _)) => { expr_work.push(a); expr_work.push(b) }
+      Some(LUn(_, a, _)) | Some(LField(a, _, _, _)) | Some(LTupleGet(a, _, _)) => expr_work.push(a)
+      Some(LIte(c, a, b, _)) => { expr_work.push(c); expr_work.push(a); expr_work.push(b) }
+      Some(LCtor(_, _, es, _)) | Some(LStruct(_, es, _)) | Some(LTuple(es, _)) | Some(LArrayLit(es, _)) | Some(LPure(_, es, _)) => {
+        let mut ei = 0
+        while ei < es.length() { expr_work.push(es[ei]); ei = ei + 1 }
+      }
+      _ => ()
+    }
   }
 }
 
 ///|
+/// Computes per-local-closure non-escape masks (`0..61`: non-escaping `TFn`
+/// params for `CClosure(LVar(f))`; bit `62` `PIR_CLO_SELF_NOESC`: `f` itself).
 fn pir_collect_noescape_local_clos(
   g : QbeGen,
   lg : LG,
   blk : LBlock,
   mut_vars : Map[String, Bool],
-) -> Map[String, Bool] {
-  let out : Map[String, Bool] = Map([])
-  let cands : Array[String] = []
-  pir_collect_noescape_local_clos_in(g, lg, blk, mut_vars, cands)
-  if cands.length() == 0 {
-    return out
-  }
+  outer_names : Array[String],
+) -> Map[String, Int64] {
+  let out : Map[String, Int64] = Map([])
+  let def_counts : Map[String, Int] = Map([])
+  let cands : Array[(String, Array[(String, Ty)], LBlock)] = []
+  pir_collect_noescape_local_clos_in(blk, mut_vars, def_counts, cands, true)
+  if cands.length() == 0 { return out }
   pir_ensure_noescape_cache(g, lg)
+  let local_masks : Map[String, Int64] = Map([])
+  let unique_idxs : Array[Int] = []
   let mut i = 0
   while i < cands.length() {
-    let cname = cands[i]
-    if pir_var_noescape_in_block(blk, cname, lg.pir_noescape_cache) {
-      out.set(cname, true)
+    let (cname, cparams, _) = cands[i]
+    if def_counts.get(cname).unwrap_or(0) == 1 && !str_arr_contains(outer_names, cname) {
+      let mut init_m : Int64 = 0L
+      let mut pi = 0
+      while pi < cparams.length() && pi < 62 {
+        if pir_ty_is_fn(cparams[pi].1) { init_m = init_m | (1L << pi.to_int64()) }
+        pi = pi + 1
+      }
+      if init_m != 0L { local_masks.set(cname, init_m); unique_idxs.push(i) }
     }
+    i = i + 1
+  }
+  let mut changed = unique_idxs.length() > 0
+  while changed {
+    changed = false
+    let mut ui = 0
+    while ui < unique_idxs.length() {
+      let (cname, cparams, cbody) = cands[unique_idxs[ui]]
+      let old_m = local_masks.get(cname).unwrap_or(0L)
+      if old_m != 0L {
+        let mut new_m : Int64 = 0L
+        let mut pi = 0
+        while pi < cparams.length() && pi < 62 {
+          let bit = 1L << pi.to_int64()
+          if (old_m & bit) != 0L && pir_var_noescape_in_block(cbody, cparams[pi].0, lg.pir_noescape_cache, local_masks) {
+            new_m = new_m | bit
+          }
+          pi = pi + 1
+        }
+        if new_m != old_m { local_masks.set(cname, new_m); changed = true }
+      }
+      ui = ui + 1
+    }
+  }
+  i = 0
+  while i < cands.length() {
+    let cname = cands[i].0
+    let mut m = local_masks.get(cname).unwrap_or(0L)
+    if def_counts.get(cname).unwrap_or(0) == 1 && !str_arr_contains(outer_names, cname) &&
+      pir_var_noescape_in_block(blk, cname, lg.pir_noescape_cache, local_masks) {
+      m = m | PIR_CLO_SELF_NOESC
+    }
+    if m != 0L { out.set(cname, m) }
     i = i + 1
   }
   out
@@ -382,38 +450,16 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(n, _, e) =>
-        if n == v || !pir_expr_free_of(e, v) {
-          return -1
-        }
-      LSLetTuple(ns, _, e) =>
-        if str_arr_contains(ns, v) || !pir_expr_free_of(e, v) {
-          return -1
-        }
-      LSAssign(n, e) =>
-        if n == v || !pir_expr_free_of(e, v) {
-          return -1
-        }
-      LSSetField(n, _, _, _, e) =>
-        if n == v || !pir_expr_free_of(e, v) {
-          return -1
-        }
-      LSReturn(e)
-      | LSAssert(e, _, _) =>
-        if !pir_expr_free_of(e, v) {
-          return -1
-        }
+      LSLet(n, _, e) | LSAssign(n, e) | LSSetField(n, _, _, _, e) =>
+        if n == v || !pir_expr_free_of(e, v) { return -1 }
+      LSLetTuple(ns, _, e) => if str_arr_contains(ns, v) || !pir_expr_free_of(e, v) { return -1 }
+      LSReturn(e) | LSAssert(e, _, _) => if !pir_expr_free_of(e, v) { return -1 }
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
-        if dest == v || str_arr_contains(mut_outs, v) {
-          return -1
-        }
+        if dest == v || str_arr_contains(mut_outs, v) { return -1 }
         let mut is_target_call = false
         match callee {
           CClosure(LVar(cn, _)) if cn == v => {
-            if mut_outs.length() != 0 ||
-              (expected_arity >= 0 && args.length() != expected_arity) {
-              return -1
-            }
+            if mut_outs.length() != 0 || (expected_arity >= 0 && args.length() != expected_arity) { return -1 }
             is_target_call = true
             cnt = cnt + 1
           }
@@ -430,30 +476,20 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
         }
       }
       LSIf(c, tb, eb, dest, _) => {
-        if dest == v || !pir_expr_free_of(c, v) {
-          return -1
-        }
+        if dest == v || !pir_expr_free_of(c, v) { return -1 }
         let ct = pir_count_direct_clo_calls_block(tb, v, expected_arity)
-        if ct < 0 {
-          return -1
-        }
+        if ct < 0 { return -1 }
         let ce = pir_count_direct_clo_calls_block(eb, v, expected_arity)
-        if ce < 0 {
-          return -1
-        }
+        if ce < 0 { return -1 }
         cnt = cnt + ct + ce
       }
       LSMatch(sc, _, arms, dest, _) => {
-        if dest == v || !pir_expr_free_of(sc, v) {
-          return -1
-        }
+        if dest == v || !pir_expr_free_of(sc, v) { return -1 }
         let mut j = 0
         while j < arms.length() {
           if !pir_pat_binds_var(arms[j].pat, v) {
             let ca = pir_count_direct_clo_calls_block(arms[j].body, v, expected_arity)
-            if ca < 0 {
-              return -1
-            }
+            if ca < 0 { return -1 }
             cnt = cnt + ca
           }
           j = j + 1
@@ -461,9 +497,7 @@ fn pir_count_direct_clo_calls_block(blk : LBlock, v : String, expected_arity : I
       }
       LSLoop(body) => {
         let cl = pir_count_direct_clo_calls_block(body, v, expected_arity)
-        if cl < 0 {
-          return -1
-        }
+        if cl < 0 { return -1 }
         cnt = cnt + cl
       }
       LSBreak | LSContinue | LSPanic(_, _) => ()
@@ -863,18 +897,10 @@ fn pir_build_boxed_mut_vars(
   let out : Map[String, Bool] = Map([])
   let bks = base.keys()
   let mut i = 0
-  while i < bks.length() {
-    out.set(bks[i], true)
-    i = i + 1
-  }
+  while i < bks.length() { out.set(bks[i], true); i = i + 1 }
   let cks = clo_caps.keys()
   i = 0
-  while i < cks.length() {
-    if mut_vars.contains(cks[i]) {
-      out.set(cks[i], true)
-    }
-    i = i + 1
-  }
+  while i < cks.length() { if mut_vars.contains(cks[i]) { out.set(cks[i], true) }; i = i + 1 }
   out
 }
 
@@ -915,14 +941,8 @@ fn pir_emit_closure_body(
   let saved_inline_ret_depth = g.inline_ret_scope_depth
   let saved_boxed_mut = g.boxed_mut_vars
 
-  g.fn_allocs = match g.fn_buf_pool_allocs.pop() {
-    Some(sb) => sb
-    None => StringBuilder()
-  }
-  g.fn_body = match g.fn_buf_pool_body.pop() {
-    Some(sb) => sb
-    None => StringBuilder()
-  }
+  g.fn_allocs = match g.fn_buf_pool_allocs.pop() { Some(sb) => sb; None => StringBuilder() }
+  g.fn_body = match g.fn_buf_pool_body.pop() { Some(sb) => sb; None => StringBuilder() }
   g.fn_allocs.reset()
   g.fn_body.reset()
   qbe_begin_fn_counters(g, fn_sym)
@@ -991,7 +1011,11 @@ fn pir_emit_closure_body(
   }
   g.boxed_mut_vars = pir_build_boxed_mut_vars(cap_boxed, mut_vars, clo_caps)
   let opt_body = pir_opt_rotate_block(inlined_body, mut_vars)
-  let noesc_locals = pir_collect_noescape_local_clos(g, pe.lg, opt_body, mut_vars)
+  let noesc_locals = if g.live_tparams.length() == 0 {
+    pir_collect_noescape_local_clos(g, pe.lg, opt_body, mut_vars, clo_extra_names)
+  } else {
+    Map([])
+  }
   let noesc_aggs = pir_collect_noescape_local_aggs(g, pe.lg, opt_body, mut_vars)
 
   let c_lparams : Array[LParam] = []
@@ -1117,12 +1141,13 @@ fn pir_emit_closure_body(
 ///|
 /// Emits a closure value `LClosure(...)`:
 ///   - 0 captures: `.rodata` immortal static header (0 alloc, 0 stack, 0 RC).
-///   - `is_noescape && caps > 0`: 24 B immortal stack header initialized once
-///     in `@start` (`flags = PION_FLAG_IMMORTAL | PION_FLAG_FROZEN = 3`) with
-///     borrowed capture stores at the closure site (0 heap alloc, 0 RC, `+0 B`
-///     in `libpionrt.a`).
-///   - escaping `caps > 0`: heap-allocated closure matching legacy `qbe.pion`
-///     (Native `PION_FLAG_DROP_MASK` bitmask; Wasm32 `w_clo1..4` / `w_box2..4`).
+///   - `is_noescape && caps > 0 && g.live_tparams.length() == 0`: 24 B immortal
+///     stack header initialized once in `@start` (`flags = IMMORTAL | FROZEN = 3`)
+///     with borrowed capture stores (0 heap alloc, 0 RC, `+0 B` in `libpionrt.a`).
+///   - escaping `caps > 0` OR `g.live_tparams.length() > 0`: heap-allocated owned
+///     (`+1`) closure (Native `DROP_MASK`; Wasm32 `w_clo1..4` / `w_box2..4`).
+///     Callers MUST gate `is_noescape = true` on `g.live_tparams.length() == 0`
+///     (otherwise the returned `+1` heap closure is untracked and leaks).
 fn pir_emit_closure_val(
   pe : PirEmit,
   params : Array[(String, Ty)],
@@ -1158,45 +1183,12 @@ fn pir_emit_closure_val(
     let p_tag = qbe_tmp(g)
     let p_flg = qbe_tmp(g)
     let p_drp = qbe_tmp(g)
-    g.fn_allocs.write_string(" ")
-    g.fn_allocs.write_string(hdr)
-    g.fn_allocs.write_string(" =l alloc8 ")
-    g.fn_allocs.write_string(total.to_string())
-    g.fn_allocs.write_string("\n storel 0, ")
-    g.fn_allocs.write_string(hdr)
-    g.fn_allocs.write_string("\n ")
-    g.fn_allocs.write_string(p_rc)
-    g.fn_allocs.write_string(" =l add ")
-    g.fn_allocs.write_string(hdr)
-    g.fn_allocs.write_string(", 8\n storew 1, ")
-    g.fn_allocs.write_string(p_rc)
-    g.fn_allocs.write_string("\n ")
-    g.fn_allocs.write_string(p_tag)
-    g.fn_allocs.write_string(" =l add ")
-    g.fn_allocs.write_string(hdr)
-    g.fn_allocs.write_string(", 12\n storeh 6, ")
-    g.fn_allocs.write_string(p_tag)
-    g.fn_allocs.write_string("\n ")
-    g.fn_allocs.write_string(p_flg)
-    g.fn_allocs.write_string(" =l add ")
-    g.fn_allocs.write_string(hdr)
-    g.fn_allocs.write_string(", 14\n storeh 3, ")
-    g.fn_allocs.write_string(p_flg)
-    g.fn_allocs.write_string("\n ")
-    g.fn_allocs.write_string(p_drp)
-    g.fn_allocs.write_string(" =l add ")
-    g.fn_allocs.write_string(hdr)
-    g.fn_allocs.write_string(", 16\n storel 0, ")
-    g.fn_allocs.write_string(p_drp)
-    g.fn_allocs.write_string("\n ")
-    g.fn_allocs.write_string(env_obj)
-    g.fn_allocs.write_string(" =l add ")
-    g.fn_allocs.write_string(hdr)
-    g.fn_allocs.write_string(", 24\n storel ")
-    g.fn_allocs.write_string(fn_sym)
-    g.fn_allocs.write_string(", ")
-    g.fn_allocs.write_string(env_obj)
-    g.fn_allocs.write_string("\n")
+    g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n storel 0, " + hdr + "\n")
+    g.fn_allocs.write_string(" " + p_rc + " =l add " + hdr + ", 8\n storew 1, " + p_rc + "\n")
+    g.fn_allocs.write_string(" " + p_tag + " =l add " + hdr + ", 12\n storeh 6, " + p_tag + "\n")
+    g.fn_allocs.write_string(" " + p_flg + " =l add " + hdr + ", 14\n storeh 3, " + p_flg + "\n")
+    g.fn_allocs.write_string(" " + p_drp + " =l add " + hdr + ", 16\n storel 0, " + p_drp + "\n")
+    g.fn_allocs.write_string(" " + env_obj + " =l add " + hdr + ", 24\n storel " + fn_sym + ", " + env_obj + "\n")
     // Store borrowed capture words (0 `pion_rc_inc`, 0 `pion_rc_dec`).
     // Pin each captured anchor so it cannot be moved away while the stack
     // closure is live in this scope.
@@ -1265,39 +1257,20 @@ fn pir_emit_closure_val(
     if rc_mask == 0 && nc <= 3 {
       let lslots : Array[String] = [fn_sym]
       let mut si = 0
-      while si < nc {
-        lslots.push(cap_vals[si])
-        si = si + 1
-      }
+      while si < nc { lslots.push(cap_vals[si]); si = si + 1 }
       qbe_emit_wasm_box_call(g, env_obj, 6, drop_arg.drop_val, lslots)
     } else if nc == 1 {
       g.need_w_clo1 = true
-      let hsym = qbe_wasm_helper_sym(g, "w_clo1")
-      qbe_emit(
-        g,
-        env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + drop_arg.drop_val + ")",
-      )
+      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo1") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + drop_arg.drop_val + ")")
     } else if nc == 2 {
       g.need_w_clo2 = true
-      let hsym = qbe_wasm_helper_sym(g, "w_clo2")
-      qbe_emit(
-        g,
-        env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")",
-      )
+      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo2") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")")
     } else if nc == 3 {
       g.need_w_clo3 = true
-      let hsym = qbe_wasm_helper_sym(g, "w_clo3")
-      qbe_emit(
-        g,
-        env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")",
-      )
+      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo3") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")")
     } else {
       g.need_w_clo4 = true
-      let hsym = qbe_wasm_helper_sym(g, "w_clo4")
-      qbe_emit(
-        g,
-        env_obj + " =l call " + hsym + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + cap_vals[3] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")",
-      )
+      qbe_emit(g, env_obj + " =l call " + qbe_wasm_helper_sym(g, "w_clo4") + "(l " + fn_sym + ", l " + cap_vals[0] + ", l " + cap_vals[1] + ", l " + cap_vals[2] + ", l " + cap_vals[3] + ", l " + drop_arg.drop_val + ", w " + rc_mask.to_string() + ")")
     }
     return qval(env_obj, fn_ty)
   }
@@ -1370,7 +1343,7 @@ fn pir_emit_closure_call(
   let g = pe.g
   let temps : Array[(String, Ty)] = []
   let cv = match callee_e {
-    LClosure(ps, rt, caps, b, sp, fty) =>
+    LClosure(ps, rt, caps, b, sp, fty) if g.live_tparams.length() == 0 =>
       pir_emit_closure_val(pe, ps, rt, caps, b, sp, fty, true)
     _ => pir_emit_expr_borrowed(pe, callee_e, temps)
   }
@@ -1378,12 +1351,25 @@ fn pir_emit_closure_call(
     TFn(ps, _) => ps
     _ => []
   }
+  let noesc_mask = if g.live_tparams.length() == 0 {
+    match callee_e {
+      LVar(cn, _) => pe.noescape_local_clos.get(cn).unwrap_or(0L)
+      _ => 0L
+    }
+  } else {
+    0L
+  }
   let l_args : Array[String] = []
   let mut i = 0
   while i < args.length() {
     match args[i] {
       AVal(ae) => {
-        let av = pir_emit_expr_borrowed(pe, ae, temps)
+        let arg_noesc = i < 62 && ((noesc_mask >> i.to_int64()) & 1L) != 0L
+        let av = match ae {
+          LClosure(ps, rt, caps, body, sp, fty) if arg_noesc =>
+            pir_emit_closure_val(pe, ps, rt, caps, body, sp, fty, true)
+          _ => pir_emit_expr_borrowed(pe, ae, temps)
+        }
         let pty = if i < ptys.length() { ptys[i] } else { av.ty }
         l_args.push(qbe_as_l(g, qval(pir_coerce_borrowed(pe, av, pty, temps), pty)))
       }

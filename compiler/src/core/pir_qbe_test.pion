@@ -3376,3 +3376,92 @@ test "pir_string_and_strview_trim_chars" {
     bi = bi + 1
   }
 }
+
+///|
+test "pir_noescape_local_closure_and_generic_hof" {
+  let src =
+    #|fn with_generic[T](x : T, f : (T) -> T) -> T {
+    #|  f(x)
+    #|}
+    #|fn escape_generic[T](f : () -> T) -> () -> T {
+    #|  f
+    #|}
+    #|pub fn invar_style_noescape(limit : Int) -> Int {
+    #|  let mut total = 0
+    #|  let close_scopes_where = fn(pred : (Int) -> Bool) -> Unit {
+    #|    let mut i = 0
+    #|    while i < 8 {
+    #|      if pred(i) { total = total + i }
+    #|      i = i + 1
+    #|    }
+    #|  }
+    #|  close_scopes_where(fn(id) { id >= limit })
+    #|  let p2 = fn(id : Int) -> Bool { id < limit }
+    #|  close_scopes_where(p2)
+    #|  let g1 = with_generic(10, fn(v) { v + limit })
+    #|  let p3 = fn(v : Int) -> Int { v * limit }
+    #|  let g2 = with_generic(3, p3)
+    #|  total + g1 + g2
+    #|}
+    #|pub fn escape_via_leaky_local(k : Int) -> Int {
+    #|  let mut saved : () -> Int = fn() { 0 }
+    #|  let leaky = fn(cb : () -> Int) -> Unit { saved = cb }
+    #|  leaky(fn() { k + 1 })
+    #|  saved()
+    #|}
+    #|pub fn escape_via_generic_ret(k : Int) -> Int {
+    #|  let g = escape_generic(fn() { k + 2 })
+    #|  g()
+    #|}
+    #|pub fn escape_via_shadowed_param(k : Int) -> Int {
+    #|  let helper = fn(cb : () -> Int) -> Int { cb() }
+    #|  let shadowed = fn(helper : (() -> Int) -> Int) -> Int { helper(fn() { k + 3 }) }
+    #|  helper(fn() { k }) + shadowed(fn(c) { c() })
+    #|}
+  let cr = check_source_files_full("p_noesc_ext", ["p_noesc_ext.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  // Extract `invar_style_noescape` body: zero closure heap allocations (`pion_alloc_uninit` only for boxed `mut total` cell = 1).
+  let s_idx = match res_nat.ssa.index_of("function w $pion_fn_invar_style_noescape(") {
+    i if i >= 0 => i
+    _ => -1
+  }
+  assert_true(s_idx >= 0, "found invar_style_noescape")
+  let e_idx = res_nat.ssa.slice(s_idx, res_nat.ssa.length()).index_of("\n}\n")
+  let fn_body = res_nat.ssa.slice(s_idx, s_idx + e_idx)
+  // Count `pion_alloc_uninit` in `invar_style_noescape`: only 1 (for `mut total` cell, tag=4), 0 closures (tag=6)!
+  assert_true(!fn_body.contains(", w 6,"), "invar_style_noescape must have 0 heap closure allocs (all 24B stack)")
+  assert_true(!fn_body.contains(", w 16390,"), "invar_style_noescape must have 0 heap closure allocs (drop-mask tag)")
+  assert_true(fn_body.contains("storeh 6,"), "invar_style_noescape emits 24B stack closures")
+  // Negative checks: each escaping shape MUST heap-allocate its closure (tag 6 | DROP_MASK 4096 = 4102, or raw tag 6).
+  let has_clo_heap = fn(body : String) -> Bool {
+    body.contains(", w 6,") || body.contains(", w 4102,") || body.contains(", w 16390,") || body.contains(", w 20486,")
+  }
+  let check_escapes = fn(fn_name : String) -> Unit {
+    let idx = res_nat.ssa.index_of("function w $pion_fn_" + fn_name + "(")
+    assert_true(idx >= 0, "found " + fn_name)
+    let end_i = res_nat.ssa.slice(idx, res_nat.ssa.length()).index_of("\n}\n")
+    let body = res_nat.ssa.slice(idx, idx + end_i)
+    assert_true(has_clo_heap(body), fn_name + " must heap-allocate escaping closure")
+  }
+  check_escapes("escape_via_leaky_local")
+  check_escapes("escape_via_generic_ret")
+  // Compile `escape_via_shadowed_param` in isolation so earlier escaping functions cannot satisfy the assertion.
+  // Returning `shadowed` prevents HOF beta-reduction so its closure body must heap-allocate `fn() { k + 3 }`.
+  let sh_src =
+    #|pub fn escape_via_shadowed_param(k : Int) -> ((() -> Int) -> Int) -> Int {
+    #|  let helper = fn(cb : () -> Int) -> Int { cb() }
+    #|  let _ = helper(fn() { k })
+    #|  fn(helper : (() -> Int) -> Int) -> Int { helper(fn() { k + 3 }) }
+    #|}
+  let sh_cr = check_source_files_full("p_noesc_shadow", ["p_noesc_shadow.pion"], [sh_src])
+  assert_true(sh_cr.diagnostics.length() == 0, check_result_to_json(sh_cr.diagnostics))
+  let sh_nat = emit_qbe_package_with_tc_target(sh_cr.pkg, sh_cr.tc, true, "")
+  let sh_clo_i = sh_nat.ssa.index_of("function l $pion_clo_")
+  assert_true(sh_clo_i >= 0, "found shadowed closure body")
+  let sh_fn_i = sh_nat.ssa.index_of("function l $pion_fn_escape_via_shadowed_param(")
+  assert_true(sh_fn_i > sh_clo_i, "shadowed closure body precedes outer fn")
+  assert_true(has_clo_heap(sh_nat.ssa.slice(sh_clo_i, sh_fn_i)), "shadowed closure body must heap-allocate escaping callback")
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 noescape ext compiles")
+}
