@@ -498,12 +498,13 @@ EOF
   P3_MANS="$(count_glob "$INC_CAS/obj" "*.objs")"
   echo "inc_cas_reg phase3 (P1 array-mut invalidation) -> $P3_OUT (obj=$P3_OBJS units=$P3_MANS)"
   [ "$P3_OUT" = "inc_ok f=8 a=10 h=replaced_301 n=65" ] || { echo "FAIL: phase3 mismatch ($P3_OUT)" >&2; exit 1; }
-  # Both units are re-emitted (manifests 5 -> 7); a.pion's SSA comes out
-  # byte-identical to phase 2 (its borrows were already conservative), so
-  # only b.pion's object is new (SSA-level early cutoff): P2_OBJS + 1.
-  WANT_P3_OBJS=$((P2_OBJS + 1))
+  # Both units are re-emitted (manifests 5 -> 7); under Step 3 W2A (#feff
+  # cross-file borrow-RC elimination), phase 1/2 elided RC in a.pion across
+  # pure helper_arr, so phase 3's array mutation MUST change a.pion's SSA to
+  # restore RC and emit both a new b.o and a new a.o: P2_OBJS + 2.
+  WANT_P3_OBJS=$((P2_OBJS + 2))
   [ "$P3_MANS" = "7" ] || { echo "FAIL: phase3 expected units=7 (a+b re-emitted), got $P3_MANS" >&2; exit 1; }
-  [ "$P3_OBJS" = "$WANT_P3_OBJS" ] || { echo "FAIL: phase3 expected obj=$WANT_P3_OBJS (b.o new, identical a.o reused), got $P3_OBJS" >&2; exit 1; }
+  [ "$P3_OBJS" = "$WANT_P3_OBJS" ] || { echo "FAIL: phase3 expected obj=$WANT_P3_OBJS (both b.o and RC-restored a.o new), got $P3_OBJS" >&2; exit 1; }
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1
