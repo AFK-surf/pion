@@ -1752,3 +1752,116 @@ test "inline_rc: prof_rewrite_ssa_sites rewrites surviving #ps sites after clean
   assert_eq(rewritten.contains("call $pion_prof_rc_inc_site(l %x, l 203)"), true)
   assert_eq(rewritten.contains("call $pion_prof_rc_dec_site(l %x, l 204)"), true)
 }
+
+///|
+test "inline_rc: Step 2 W2 in-place CFG compaction, zero-alloc helpers, and fast immortal dels parity" {
+  // 1. Zero-alloc header/def/val helpers must match reference helpers 1:1.
+  let hdrs = [
+    "export function l $f(l %a, w %b) {",
+    "function $g() { # comment (l %ignored)",
+    "function l $h(l %\"quoted)still\", l %c) { # tail",
+    "function l $bad_unclosed(\"abc",
+    "function l $no_parens {",
+  ]
+  let mut hi = 0
+  while hi < hdrs.length() {
+    let m : Map[String, Int] = Map::new()
+    assert_eq(irc_count_fn_params(hdrs[hi]), irc_scan_fn_params(hdrs[hi], m))
+    hi = hi + 1
+  }
+  let def_lines = ["%t0 =l copy %a", "%x=w add 1, 2", "%t1  =l 0", "%bad", "call $f()", "@start", ""]
+  let mut di = 0
+  while di < def_lines.length() {
+    assert_eq(irc_has_def_lhs(def_lines[di]), irc_extract_def_lhs(def_lines[di]).is_some())
+    di = di + 1
+  }
+  assert_eq(irc_rc_arg_is_zero("call $pion_rc_dec(l 0)"), true)
+  assert_eq(irc_rc_arg_is_zero("call $pion_rc_inc(l  0 )"), true)
+  assert_eq(irc_rc_arg_is_zero("call $pion_rc_dec(l %t0)"), false)
+  assert_eq(irc_is_valid_qbe_val_range("call $pion_rc_inc(l  %t12 )", 20, 26), true)
+  assert_eq(irc_is_valid_qbe_val_range("call $pion_rc_inc(l 0)", 20, 21), false)
+  // 2. Zero-alloc range call/jump scanners respect identifier boundaries.
+  let body_no = "@start\n    %call_x =w copy 1\n    %jmp_y =w add %call_x, 1\n    %jnz_z =w copy %jmp_y\n    %jtbl_w =w copy %jnz_z\n    ret %jtbl_w\n"
+  assert_eq(irc_range_has_call(body_no, 0, body_no.length()), false)
+  assert_eq(irc_range_has_jump(body_no, 0, body_no.length()), false)
+  let body_yes = "@start\n    %r =l call $foo()\n    jmp @done\n@done\n    ret %r\n"
+  assert_eq(irc_range_has_call(body_yes, 0, body_yes.length()), true)
+  assert_eq(irc_range_has_jump(body_yes, 0, body_yes.length()), true)
+  // 3. In-place compaction preserves CFG indices on mid-block deletion and invalidates
+  //    when a fallthrough block's terminator (`term_idx`) is itself a deleted RC call.
+  let ssa_mid =
+    "@start\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    call $pion_rc_dec(l %p)\n" +
+    "    jnz %c, @b1, @b2\n" +
+    "@b1\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "    ret %p\n" +
+    "@b2\n" +
+    "    ret 0\n"
+  let (rs1, re1, c1) = irc_split_body_spans_and_code_cap(ssa_mid, 0, ssa_mid.length(), false, 9)
+  let cfg1 = irc_build_cfg_code(c1)
+  let del1 = Array::make(c1.length(), false)
+  del1[1] = true
+  del1[2] = true
+  let ok1 = irc_compact_spans_mask_in_place(rs1, re1, c1, del1, true, cfg1)
+  assert_eq(ok1, true)
+  let fresh1 = irc_build_cfg_code(c1)
+  assert_eq(cfg1.blk_starts.length(), fresh1.blk_starts.length())
+  let mut bi = 0
+  while bi < fresh1.blk_starts.length() {
+    assert_eq(cfg1.blk_starts[bi], fresh1.blk_starts[bi])
+    assert_eq(cfg1.blk_ends[bi], fresh1.blk_ends[bi])
+    assert_eq(cfg1.term_idx[bi], fresh1.term_idx[bi])
+    bi = bi + 1
+  }
+  let ssa_fall =
+    "@start\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "@next\n" +
+    "    ret 0\n"
+  let (rs2, re2, c2) = irc_split_body_spans_and_code_cap(ssa_fall, 0, ssa_fall.length(), false, 4)
+  let cfg2 = irc_build_cfg_code(c2)
+  assert_eq(cfg2.term_idx[0], 1)
+  let ok2 = irc_compact_spans_idxs_in_place(rs2, re2, c2, [1], true, cfg2)
+  assert_eq(ok2, false)
+  assert_eq(c2.length(), 3)
+  // 4. `irc_cleanup_fn_body_spans` fast immortal deletion parity:
+  //    (a) `!has_seed && has_rc_zero` deletes NULL RC call with 0 seeds;
+  //    (b) canonical `%tN` slot + phi + copy + NULL + non-silent escape matches slow Map path.
+  let ssa_z =
+    "function l $f_zero(l %p) {\n" +
+    "@start\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    ret %p\n" +
+    "}\n"
+  let clean_z = cleanup_native_rc_ssa_opts(ssa_z, 0)
+  assert_eq(clean_z.contains("call $pion_rc_dec(l 0)"), false)
+  assert_eq(clean_z.contains("call $pion_rc_inc(l %p)"), true)
+  let ssa_imm_fast =
+    "function l $f_imm(l %p, w %c) {\n" +
+    "@start\n" +
+    "    %t0 =l alloc8 8\n" +
+    "    %t1 =l add $pion_str_1_hdr, 24\n" +
+    "    storel %t1, %t0\n" +
+    "    jnz %c, @b1, @b2\n" +
+    "@b1\n" +
+    "    %t2 =l loadl %t0\n" +
+    "    call $pion_rc_inc(l %t2)\n" +
+    "    call $pion_rc_dec(l 0)\n" +
+    "    jmp @exit\n" +
+    "@b2\n" +
+    "    call $pion_rc_inc(l %p)\n" +
+    "    jmp @exit\n" +
+    "@exit\n" +
+    "    ret %p\n" +
+    "}\n"
+  let clean_fast = cleanup_native_rc_ssa_opts(ssa_imm_fast, 0)
+  assert_eq(clean_fast.contains("call $pion_rc_inc(l %t2)"), false)
+  assert_eq(clean_fast.contains("call $pion_rc_dec(l 0)"), false)
+  assert_eq(clean_fast.contains("call $pion_rc_inc(l %p)"), true)
+  let ssa_imm_slow = ssa_imm_fast.replace("%t", "%v")
+  let clean_slow = cleanup_native_rc_ssa_opts(ssa_imm_slow, 0)
+  assert_eq(clean_fast.replace("%t", "%v"), clean_slow)
+}

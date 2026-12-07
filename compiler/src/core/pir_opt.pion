@@ -759,6 +759,10 @@ struct PirInlineCtx {
   mut next_id : Int
   mut budget_used : Int
   stack : Array[String]
+  mut used_init : Bool
+  root_body : LBlock
+  root_params : Array[LParam]
+  root_extra : Array[String]
   used_names : Map[String, Bool]
 }
 
@@ -887,48 +891,33 @@ fn pir_collect_all_names_block(blk : LBlock, out : Map[String, Bool]) -> Unit {
 }
 
 ///|
-fn pir_new_inline_ctx_for_fn(g : QbeGen, lg : LG, lfn : LFnDef, self_key : String) -> PirInlineCtx {
-  let used : Map[String, Bool] = Map([])
+fn pir_ensure_used_names(ctx : PirInlineCtx) -> Unit {
+  if ctx.used_init { return }
+  ctx.used_init = true
   let mut i = 0
-  while i < lfn.params.length() {
-    used.set(lfn.params[i].name, true)
-    i = i + 1
-  }
-  pir_collect_all_names_block(lfn.body, used)
+  while i < ctx.root_params.length() { ctx.used_names.set(ctx.root_params[i].name, true); i = i + 1 }
+  i = 0
+  while i < ctx.root_extra.length() { ctx.used_names.set(ctx.root_extra[i], true); i = i + 1 }
+  pir_collect_all_names_block(ctx.root_body, ctx.used_names)
+}
+
+///|
+fn pir_new_inline_ctx_for_fn(g : QbeGen, lg : LG, lfn : LFnDef, self_key : String) -> PirInlineCtx {
   PirInlineCtx::{
-    g: g,
-    lg: lg,
-    caller_cost: pir_block_cost(lfn.body),
-    next_id: 0,
-    budget_used: 0,
-    stack: [self_key],
-    used_names: used,
+    g: g, lg: lg, caller_cost: pir_block_cost(lfn.body), next_id: 0, budget_used: 0,
+    stack: [self_key], used_init: false, root_body: lfn.body, root_params: lfn.params,
+    root_extra: [], used_names: Map([]),
   }
 }
 
 ///|
 fn pir_new_inline_ctx_for_block(
-  g : QbeGen,
-  lg : LG,
-  body : LBlock,
-  extra_names : Array[String],
-  stack : Array[String],
+  g : QbeGen, lg : LG, body : LBlock, extra_names : Array[String], stack : Array[String],
 ) -> PirInlineCtx {
-  let used : Map[String, Bool] = Map([])
-  let mut i = 0
-  while i < extra_names.length() {
-    used.set(extra_names[i], true)
-    i = i + 1
-  }
-  pir_collect_all_names_block(body, used)
   PirInlineCtx::{
-    g: g,
-    lg: lg,
-    caller_cost: pir_block_cost(body),
-    next_id: 0,
-    budget_used: 0,
-    stack: stack,
-    used_names: used,
+    g: g, lg: lg, caller_cost: pir_block_cost(body), next_id: 0, budget_used: 0,
+    stack: stack, used_init: false, root_body: body, root_params: [],
+    root_extra: extra_names, used_names: Map([]),
   }
 }
 
@@ -943,6 +932,7 @@ fn pir_alloc_fresh_prefix(
   extra_params : Array[String],
   subst : Map[String, String],
 ) -> String {
+  pir_ensure_used_names(ctx)
   let bnames : Map[String, Bool] = Map([])
   let mut i = 0
   while i < extra_params.length() {
@@ -1336,6 +1326,7 @@ fn pir_opt_inline_block_in(
                 let body_opt = if in_norm {
                   cand.body
                 } else {
+                  pir_ensure_used_names(ctx)
                   let mut cpi = 0
                   while cpi < cand.lfn.params.length() {
                     ctx.used_names.set(cand.lfn.params[cpi].name, true)
