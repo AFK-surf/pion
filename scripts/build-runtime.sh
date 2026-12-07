@@ -564,7 +564,21 @@ fi
 SIMD_OBJ=""
 if [ "$BUILD_SIMD" -eq 1 ]; then
   SIMD_OBJ="$WORK_DIR/pion_simd.o"
-  SIMD_FLAGS="$(printf '%s' "$RT_FLAGS" | awk '{for (i=1; i<=NF; i++) { if ($i == "-Os") $i = "-O2"; printf "%s%s", (i>1 ? " " : ""), $i }}')"
+  # Keep -O2 (never -Os) for SIMD kernels, and preserve Windows SEH unwind
+  # tables (.pdata/.xdata) so RtlUnwindEx / longjmp / C++ unwind can walk
+  # through pion_simd_* frames cleanly.
+  SIMD_FLAGS="$(_SIMD_OS="$UNAME_S" printf '%s' "$RT_FLAGS" | awk '
+    BEGIN { is_win = (ENVIRON["_SIMD_OS"] ~ /^(MINGW|MSYS|CYGWIN)|_NT-/) }
+    {
+      first = 1
+      for (i = 1; i <= NF; i++) {
+        f = $i
+        if (f == "-Os") f = "-O2"
+        if (is_win && (f == "-fno-unwind-tables" || f == "-fno-asynchronous-unwind-tables")) continue
+        printf "%s%s", (first ? "" : " "), f
+        first = 0
+      }
+    }')"
   set -f
   # shellcheck disable=SC2086
   "$CC" $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_simd.c" -o "$SIMD_OBJ"

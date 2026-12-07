@@ -18,9 +18,9 @@ extern void pion_simd_over_solid_mask_rgba8(void *dst, int32_t d_off, void *mask
 extern void pion_simd_over_mask_rgba8(void *dst, int32_t d_off, void *src, int32_t s_off, void *mask, int32_t m_off, int32_t n);
 
 static jmp_buf g_oob_jmp;
-static int g_oob_armed = 0;
-static int64_t g_oob_idx = 0;
-static int64_t g_oob_len = 0;
+static volatile int g_oob_armed = 0;
+static volatile int64_t g_oob_idx = 0;
+static volatile int64_t g_oob_len = 0;
 
 void pion_panic_oob(int64_t idx, int64_t len) {
     if (g_oob_armed) {
