@@ -734,6 +734,8 @@ PION_SHARD=0/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e
 PION_SHARD=3/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"
 # P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC"
+# Phase 0: seeded 5-way differential PIR correctness oracle (dev/release/wasm32/ASan-dev/ASan-rel + cold/warm stub & concurrent CAS parity).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pir_diff_oracle/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_w2b_const_jtbl/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
