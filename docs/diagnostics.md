@@ -641,7 +641,7 @@ pub fn main() -> Int {
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 9 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 10 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -865,5 +865,32 @@ pub fn run(n : Int) -> Int {
   tick(n)
   tick(n + 1)
   n
+}
+```
+
+### L_MUTEX_LOCK_UNBALANCED
+
+A bare `m.lock()` (on a `Mutex[T]`) is not matched by `m.unlock()` / `m.unlock(v)` on every path: a `return`, `?`, `continue` or the end of the body is reached while the lock is held, `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or the non-`Send` value bound by `let v = m.lock()` is used after `m.unlock(...)`. Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+
+```pion before
+pub fn first(m : Mutex[Array[Int]]) -> Int {
+  let v = m.lock()
+  if v.length() == 0 {
+    return 0
+  }
+  let x = v[0]
+  m.unlock()
+  x
+}
+```
+
+```pion after
+pub fn first(m : Mutex[Array[Int]]) -> Int {
+  m.with_lock(fn(v : Array[Int]) -> Int {
+    if v.length() == 0 {
+      return 0
+    }
+    v[0]
+  })
 }
 ```

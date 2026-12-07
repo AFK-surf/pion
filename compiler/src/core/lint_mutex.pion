@@ -1,0 +1,498 @@
+///|
+// =============================================================================
+// Rule 10: L_MUTEX_LOCK_UNBALANCED
+// =============================================================================
+//
+// Path-sensitive (if / match / loops, no fixpoint) walk of one body that tracks
+// the `Mutex` places (`m`, `self.m`, `p.1`) locked with a bare `m.lock()` and
+// reports:
+//   1. a path that leaves the body (`return`, `?`, block end) or the loop
+//      iteration (`continue`, end of the loop body) while a lock it took is
+//      still held;
+//   2. `m.lock()` / `m.with_lock(...)` / `m.update(...)` while `m` is already
+//      held on this path (self-deadlock, `Mutex` is not reentrant);
+//   3. a use of `let v = m.lock()` (a non-`Send` value) after `m.unlock(...)`.
+// Only receivers whose checked type is `Mutex[T]` count; aliases of a `Mutex`
+// under another name are not followed (no false positives from guessing).
+
+///|
+struct LmLock {
+  key : String
+  sp : Span
+  /// Held by an enclosing `with_lock` / `update` callback, not taken here.
+  outer : Bool
+}
+
+///|
+struct LmState {
+  mut held : Array[LmLock]
+  /// Live `let v = m.lock()` bindings of non-`Send` values: name -> place.
+  mut guards : Map[String, String]
+  /// Such bindings after `m.unlock(...)`: name -> place.
+  mut dead : Map[String, String]
+  mut live : Bool
+}
+
+///|
+struct LmLoop {
+  entry : Array[String]
+  breaks : Array[LmState]
+}
+
+///|
+struct LmCtx {
+  tc : TypeChecker
+  out : Array[Diagnostic]
+  loops : Array[LmLoop]
+}
+
+///|
+fn lm_copy(st : LmState) -> LmState {
+  LmState::{ held: st.held.copy(), guards: st.guards.copy(), dead: st.dead.copy(), live: st.live }
+}
+
+///|
+fn lm_set(dst : LmState, src : LmState) -> Unit {
+  dst.held = src.held
+  dst.guards = src.guards
+  dst.dead = src.dead
+  dst.live = src.live
+}
+
+///|
+fn lm_held_idx(st : LmState, key : String) -> Int {
+  let mut i = 0
+  while i < st.held.length() {
+    if st.held[i].key == key {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+/// May-analysis join: a lock held, or a guard released, on either live path.
+fn lm_merge(a : LmState, b : LmState) -> LmState {
+  if !a.live {
+    return lm_copy(b)
+  }
+  if !b.live {
+    return lm_copy(a)
+  }
+  let r = lm_copy(a)
+  for l in b.held {
+    if lm_held_idx(r, l.key) < 0 {
+      r.held.push(l)
+    }
+  }
+  for k in b.guards.keys() {
+    r.guards.set(k, b.guards.get(k).unwrap_or(""))
+  }
+  for k in b.dead.keys() {
+    r.dead.set(k, b.dead.get(k).unwrap_or(""))
+  }
+  r
+}
+
+///|
+fn lm_report(ctx : LmCtx, sp : Span, msg : String, expected : String, found : String, fixit : String) -> Unit {
+  ctx.out.push(diag_new(sp, "L_MUTEX_LOCK_UNBALANCED", msg, expected, found, fixit))
+}
+
+///|
+fn lm_fix_scoped() -> String {
+  "release the lock on every path with `m.unlock()` / `m.unlock(v)`, or let `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })` release it"
+}
+
+///|
+/// Reports every lock this body took (and, for `continue` / a loop body end,
+/// took since the loop was entered) that is still held at `sp`.
+fn lm_check_exit(ctx : LmCtx, st : LmState, sp : Span, what : String, since : Array[String]) -> Unit {
+  if !st.live {
+    return
+  }
+  for l in st.held {
+    if !l.outer && !str_arr_contains(since, l.key) {
+      lm_report(
+        ctx,
+        sp,
+        "`" + l.key + "` (locked at line " + l.sp.line.to_string() + ") is still held " + what,
+        "`" + l.key + "` unlocked",
+        "`" + l.key + "` held",
+        lm_fix_scoped(),
+      )
+    }
+  }
+}
+
+///|
+/// The `Mutex` place of a method receiver, when its checked type is `Mutex[T]`.
+fn lm_mutex_key(ctx : LmCtx, obj : Expr) -> Option[(String, Ty)] {
+  match tc_expr_ty_get(ctx.tc, expr_span(obj)) {
+    Some(TMutex(elem)) =>
+    match lint_pure_place_path(obj) {
+      Some(p) => Some((p, elem))
+      None => None
+    }
+    _ => None
+  }
+}
+
+///|
+fn lm_take(ctx : LmCtx, st : LmState, key : String, how : String, sp : Span) -> Unit {
+  if lm_held_idx(st, key) >= 0 {
+    lm_report(
+      ctx,
+      sp,
+      "`" + key + "." + how + "` while `" + key + "` is already locked on this path deadlocks (`Mutex` is not reentrant)",
+      "`" + key + "` locked once",
+      "`" + key + "` locked twice",
+      "unlock `" + key + "` first, or do the work inside the one `with_lock` / `update` that already holds it",
+    )
+  }
+}
+
+///|
+fn lm_unbind(st : LmState, name : String) -> Unit {
+  st.guards.remove(name)
+  st.dead.remove(name)
+}
+
+///|
+/// `name` is (re)bound to `init`: it tracks `init`'s lock when that is
+/// `m.lock()` of a non-`Send` value, and forgets any earlier tracking otherwise.
+fn lm_bind(ctx : LmCtx, st : LmState, name : String, init : Expr) -> Unit {
+  lm_unbind(st, name)
+  match init {
+    EMethodCall(obj, "lock", args, _) if args.length() == 0 =>
+    match lm_mutex_key(ctx, obj) {
+      Some((key, elem)) if !is_send_ty(ctx.tc, elem, []) => st.guards.set(name, key)
+      _ => ()
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Pattern bindings shadow tracked names.
+fn lm_unbind_pat(st : LmState, p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => lm_unbind(st, n)
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for q in ps {
+        lm_unbind_pat(st, q)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn lm_walk_exprs(ctx : LmCtx, st : LmState, es : Array[Expr]) -> Unit {
+  for e in es {
+    lm_walk_expr(ctx, st, e)
+  }
+}
+
+///|
+fn lm_walk_closure(ctx : LmCtx, st : LmState, params : Array[Param], body : Array[Stmt], outer : String) -> Unit {
+  let held : Array[LmLock] = []
+  if outer != "" {
+    held.push(LmLock::{ key: outer, sp: EMPTY_SPAN, outer: true })
+  }
+  let inner = LmState::{ held, guards: Map([]), dead: st.dead.copy(), live: true }
+  for p in params {
+    lm_unbind(inner, p.name)
+  }
+  lm_walk_body(LmCtx::{ tc: ctx.tc, out: ctx.out, loops: [] }, inner, body, lint_stmt_span_last(body))
+}
+
+///|
+fn lint_stmt_span_last(body : Array[Stmt]) -> Span {
+  if body.length() == 0 { EMPTY_SPAN } else { lint_stmt_span(body[body.length() - 1]) }
+}
+
+///|
+/// Walks a function, closure or test body and reports locks still held at its end.
+fn lm_walk_body(ctx : LmCtx, st : LmState, body : Array[Stmt], end_sp : Span) -> Unit {
+  lm_walk_block(ctx, st, body)
+  for l in st.held {
+    if st.live && !l.outer {
+      lm_report(
+        ctx,
+        l.sp,
+        "`" + l.key + ".lock()` is not released before the body ends on every path",
+        "`" + l.key + "` unlocked",
+        "`" + l.key + "` held at line " + end_sp.line.to_string(),
+        lm_fix_scoped(),
+      )
+    }
+  }
+}
+
+///|
+fn lm_walk_expr(ctx : LmCtx, st : LmState, e : Expr) -> Unit {
+  match e {
+    EIdent(name, sp) =>
+    match st.dead.get(name) {
+      Some(key) => {
+        st.dead.remove(name)
+        lm_report(
+          ctx,
+          sp,
+          "`" + name + "` is the value of `" + key + ".lock()` and is used after `" + key + ".unlock(...)`",
+          "use before `" + key + ".unlock(...)`",
+          "use after unlock",
+          "finish with `" + name + "` before unlocking, or use `" + key + ".with_lock(fn(v) { ... })`",
+        )
+      }
+      None => ()
+    }
+    EMethodCall(obj, m, args, sp) => {
+      lm_walk_expr(ctx, st, obj)
+      match lm_mutex_key(ctx, obj) {
+        Some((key, _)) if m == "with_lock" || m == "update" => {
+          lm_take(ctx, st, key, m + "(...)", sp)
+          for a in args {
+            match a {
+              EClosure(ps, _, body, _) => lm_walk_closure(ctx, st, ps, body, key)
+              other => lm_walk_expr(ctx, st, other)
+            }
+          }
+        }
+        Some((key, _)) => {
+          lm_walk_exprs(ctx, st, args)
+          if m == "lock" && args.length() == 0 {
+            lm_take(ctx, st, key, "lock()", sp)
+            if lm_held_idx(st, key) < 0 {
+              st.held.push(LmLock::{ key, sp, outer: false })
+            }
+          } else if m == "unlock" {
+            let kept : Array[LmLock] = []
+            for l in st.held {
+              if l.key != key || l.outer {
+                kept.push(l)
+              }
+            }
+            st.held = kept
+            for g in st.guards.keys() {
+              if st.guards.get(g).unwrap_or("") == key {
+                st.guards.remove(g)
+                st.dead.set(g, key)
+              }
+            }
+          }
+        }
+        None => lm_walk_exprs(ctx, st, args)
+      }
+    }
+    EClosure(ps, _, body, _) => lm_walk_closure(ctx, st, ps, body, "")
+    ETry(inner, sp) => {
+      lm_walk_expr(ctx, st, inner)
+      lm_check_exit(ctx, st, sp, "when `?` returns early", [])
+    }
+    EIf(cond, then_s, else_opt, _) => {
+      lm_walk_expr(ctx, st, cond)
+      let a = lm_copy(st)
+      lm_walk_block(ctx, a, then_s)
+      match else_opt {
+        Some(ee) => lm_walk_expr(ctx, st, ee)
+        None => ()
+      }
+      lm_set(st, lm_merge(a, st))
+    }
+    EMatch(scrut, arms, _) => {
+      lm_walk_expr(ctx, st, scrut)
+      let mut acc = LmState::{ held: [], guards: Map([]), dead: Map([]), live: false }
+      for arm in arms {
+        let a = lm_copy(st)
+        lm_unbind_pat(a, arm.pat)
+        match arm.guard_expr {
+          Some(ge) => lm_walk_expr(ctx, a, ge)
+          None => ()
+        }
+        lm_walk_expr(ctx, a, arm.body)
+        acc = lm_merge(acc, a)
+      }
+      if arms.length() > 0 {
+        lm_set(st, acc)
+      }
+    }
+    EBlock(stmts, _) => lm_walk_block(ctx, st, stmts)
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => lm_walk_exprs(ctx, st, xs)
+    // `e is P` binds the names of `P` for the branch / statements it guards.
+    EIs(x, pat, _) => {
+      lm_walk_expr(ctx, st, x)
+      lm_unbind_pat(st, pat)
+    }
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) => lm_walk_expr(ctx, st, x)
+    ENamedArg(_, _, x, _) | EMutArg(x, _) => lm_walk_expr(ctx, st, x)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
+      lm_walk_expr(ctx, st, l)
+      lm_walk_expr(ctx, st, r)
+    }
+    ECall(callee, xs, _) => {
+      lm_walk_expr(ctx, st, callee)
+      lm_walk_exprs(ctx, st, xs)
+    }
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => lm_walk_expr(ctx, st, b)
+        None => ()
+      }
+      for f in fields {
+        lm_walk_expr(ctx, st, f.value)
+      }
+    }
+    _ => ()
+  }
+  if st.live && lint_expr_diverges(ctx.tc, e) {
+    st.live = false
+  }
+}
+
+///|
+/// A block's own `let`s go out of scope at its end: outer bindings of the same
+/// names get their tracking back.
+fn lm_walk_block(ctx : LmCtx, st : LmState, stmts : Array[Stmt]) -> Unit {
+  let g0 = st.guards.copy()
+  let d0 = st.dead.copy()
+  let names : Array[String] = []
+  for s in stmts {
+    match s {
+      SLet(n, _, _, _, _) => names.push(n)
+      SLetTuple(ns, _, _, _) => names.extend(ns)
+      _ => ()
+    }
+    if st.live {
+      lm_walk_stmt(ctx, st, s)
+    }
+  }
+  for n in names {
+    lm_unbind(st, n)
+    match g0.get(n) {
+      Some(k) => st.guards.set(n, k)
+      None => ()
+    }
+    match d0.get(n) {
+      Some(k) => st.dead.set(n, k)
+      None => ()
+    }
+  }
+}
+
+///|
+fn lm_walk_loop(ctx : LmCtx, st : LmState, body : Array[Stmt], step : Option[Stmt], forever : Bool) -> Unit {
+  let entry : Array[String] = []
+  for l in st.held {
+    entry.push(l.key)
+  }
+  ctx.loops.push(LmLoop::{ entry, breaks: [] })
+  let b = lm_copy(st)
+  lm_walk_block(ctx, b, body)
+  match step {
+    Some(s) => if b.live { lm_walk_stmt(ctx, b, s) }
+    None => ()
+  }
+  lm_check_exit(ctx, b, lint_stmt_span_last(body), "at the end of the loop body (the next iteration locks it again)", entry)
+  let mut exit = if forever { LmState::{ held: [], guards: Map([]), dead: Map([]), live: false } } else { lm_merge(st, b) }
+  match ctx.loops.pop() {
+    Some(lp) => {
+      for bs in lp.breaks {
+        exit = lm_merge(exit, bs)
+      }
+    }
+    None => ()
+  }
+  lm_set(st, exit)
+}
+
+///|
+fn lm_walk_stmt(ctx : LmCtx, st : LmState, s : Stmt) -> Unit {
+  match s {
+    SLet(name, _, _, init, _) => {
+      lm_walk_expr(ctx, st, init)
+      lm_bind(ctx, st, name, init)
+    }
+    SLetTuple(names, _, init, _) => {
+      lm_walk_expr(ctx, st, init)
+      for n in names {
+        lm_unbind(st, n)
+      }
+    }
+    SAssign(lhs, rhs, _) => {
+      lm_walk_expr(ctx, st, rhs)
+      match lhs {
+        EIdent(n, _) => lm_bind(ctx, st, n, rhs)
+        _ => lm_walk_expr(ctx, st, lhs)
+      }
+    }
+    SCompoundAssign(_, lhs, rhs, _) => {
+      lm_walk_expr(ctx, st, lhs)
+      lm_walk_expr(ctx, st, rhs)
+    }
+    SDebugAssert(a, b, _) => {
+      lm_walk_expr(ctx, st, a)
+      lm_walk_expr(ctx, st, b)
+    }
+    SGuard(cond, else_s, _) => {
+      lm_walk_expr(ctx, st, cond)
+      lm_walk_block(ctx, lm_copy(st), else_s)
+    }
+    SWhile(cond, body, _) => {
+      lm_walk_expr(ctx, st, cond)
+      let forever = match cond {
+        EBool(true, _) => true
+        _ => false
+      }
+      lm_walk_loop(ctx, st, body, None, forever)
+    }
+    SBenchLoop(body, _) => lm_walk_loop(ctx, st, body, None, false)
+    SFor(init, cond, step, body, _) => {
+      lm_walk_stmt(ctx, st, init)
+      lm_walk_expr(ctx, st, cond)
+      lm_walk_loop(ctx, st, body, Some(step), false)
+    }
+    SForRange(name, a, b, _, body, _) => {
+      lm_walk_expr(ctx, st, a)
+      lm_walk_expr(ctx, st, b)
+      lm_unbind(st, name)
+      lm_walk_loop(ctx, st, body, None, false)
+    }
+    SForIn(n1, n2, e, body, _) => {
+      lm_walk_expr(ctx, st, e)
+      lm_unbind(st, n1)
+      lm_unbind(st, n2)
+      lm_walk_loop(ctx, st, body, None, false)
+    }
+    SReturn(v, sp) => {
+      match v {
+        Some(x) => lm_walk_expr(ctx, st, x)
+        None => ()
+      }
+      lm_check_exit(ctx, st, sp, "when this `return` leaves the body", [])
+      st.live = false
+    }
+    SBreak(_) => {
+      if ctx.loops.length() > 0 {
+        ctx.loops[ctx.loops.length() - 1].breaks.push(lm_copy(st))
+      }
+      st.live = false
+    }
+    SContinue(sp) => {
+      if ctx.loops.length() > 0 {
+        lm_check_exit(ctx, st, sp, "when `continue` starts the next iteration, which locks it again", ctx.loops[ctx.loops.length() - 1].entry)
+      }
+      st.live = false
+    }
+    SExpr(e, _) => lm_walk_expr(ctx, st, e)
+  }
+}
+
+///|
+/// Entry point: lints one function / method / test body.
+fn lint_check_mutex_balance(tc : TypeChecker, params : Array[Param], body : Array[Stmt], out : Array[Diagnostic]) -> Unit {
+  let st = LmState::{ held: [], guards: Map([]), dead: Map([]), live: true }
+  lm_walk_closure(LmCtx::{ tc, out, loops: [] }, st, params, body, "")
+}

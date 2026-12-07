@@ -439,6 +439,126 @@ fn check_mutex_access(tc : TypeChecker, elem : Ty, sp : Span) -> Unit {
 }
 
 ///|
+/// Reports a `Mutex` method called with the wrong number of arguments (`lock()`,
+/// `unlock()` / `unlock(v)`, `set(v)`, `update(f)`, `with_lock(f)`).
+fn check_mutex_arity(tc : TypeChecker, env : Env, m : String, args : Array[Expr], sp : Span) -> Unit {
+  let mut i = 0
+  while i < args.length() {
+    let _ = check_expr(tc, env, args[i], None)
+    i = i + 1
+  }
+  let want = if m == "lock" { "0" } else if m == "unlock" { "0 or 1" } else { "1" }
+  tc_err(
+    tc,
+    sp,
+    "E_ARITY_MISMATCH",
+    "`Mutex::" + m + "` expects " + want + " argument(s), found " + args.length().to_string(),
+    want + " args",
+    args.length().to_string() + " args",
+    "call `m.lock()`, `m.unlock()` / `m.unlock(v)`, `m.set(v)`, `m.update(f)` or `m.with_lock(f)`",
+  )
+}
+
+///|
+/// Collects into `out` the non-`Send` types `t` is built from (itself included),
+/// following containers, tuples, `Option` / `Result` and struct / enum fields.
+/// Returns true when one of them is opaque: a function, `dyn Trait`, type
+/// parameter, `Ptr` or handle, which may reach anything.
+fn ty_nonsend_parts(tc : TypeChecker, t : Ty, out : Map[String, Bool]) -> Bool {
+  if is_send_ty(tc, t, []) {
+    return false
+  }
+  if out.length() > 64 {
+    // Too wide or deep to follow: assume it may reach anything (fail closed).
+    return true
+  }
+  let key = ty_to_string(t)
+  if out.contains(key) {
+    return false
+  }
+  out.set(key, true)
+  match t {
+    TFn(_, _) | TDynTrait(_) | TParam(_) | TPtr | TStrong(_) | TWeak(_) => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+      ty_nonsend_parts(tc, e, out)
+    TMap(a, b) | TResult(a, b) => ty_nonsend_parts(tc, a, out) || ty_nonsend_parts(tc, b, out)
+    TTuple(es) => {
+      let mut op = false
+      for e in es {
+        op = ty_nonsend_parts(tc, e, out) || op
+      }
+      op
+    }
+    TStruct(name, args) =>
+      match tc.structs.get(name) {
+        Some(si) => {
+          let subst = make_subst(si.decl.type_params, args)
+          let mut op = false
+          for f in si.field_tys {
+            op = ty_nonsend_parts(tc, subst_ty(f, subst), out) || op
+          }
+          op
+        }
+        None => true
+      }
+    TEnum(name, args) =>
+      match tc.enums.get(name) {
+        Some(ei) => {
+          let subst = make_subst(ei.decl.type_params, args)
+          let mut op = false
+          for v in ei.variants {
+            for f in v.field_tys {
+              op = ty_nonsend_parts(tc, subst_ty(f, subst), out) || op
+            }
+          }
+          op
+        }
+        None => true
+      }
+    _ => false
+  }
+}
+
+///|
+/// `with_lock` releases the lock when its callback returns, so its result must not
+/// reach the guarded value. A non-`Send` result is rejected when it is opaque (a
+/// closure, `dyn Trait`, type parameter or `Ptr` may capture anything) or when one
+/// of its mutable parts has a type that also occurs inside the guarded value.
+fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span) -> Unit {
+  if ty_has_unresolved(ret) ||
+    is_send_ty(tc, ret, []) ||
+    check_weak_stays_local(tc, ret, sp, "`Mutex::with_lock` cannot return this value") {
+    return
+  }
+  let rp : Map[String, Bool] = Map([])
+  let ep : Map[String, Bool] = Map([])
+  let opaque = ty_nonsend_parts(tc, ret, rp)
+  // An opaque guarded value (type parameter, closure, ...) may reach any type.
+  let elem_opaque = ty_nonsend_parts(tc, elem, ep)
+  let mut shared = ""
+  for k in rp.keys() {
+    if shared == "" && ep.contains(k) {
+      shared = k
+    }
+  }
+  if opaque || elem_opaque || shared != "" {
+    tc_err(
+      tc,
+      sp,
+      "E_NOT_SEND",
+      "`Mutex::with_lock` returns a non-`Send` value that may be " +
+      (if opaque || elem_opaque { "or capture " } else { "" }) +
+      "part of the locked value" +
+      (if shared != "" { " (`" + shared + "`)" } else { "" }) +
+      ", which would escape the lock",
+      "Send",
+      ty_to_string(ret),
+      "return only `Send` data from `with_lock`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too",
+    )
+  }
+}
+
+///|
 /// Checks `Strong::new(v)` / `Weak::empty()`.
 fn check_weak_static(
   tc : TypeChecker,

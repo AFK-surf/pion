@@ -1,0 +1,171 @@
+#!/bin/sh
+# `Mutex[MutableStruct]`, `m.unlock(v)` and `m.update(f)` under real OS threads
+# (dev, --release, ASan, TSan) and on Wasm32, plus `pionc lint`'s
+# `L_MUTEX_LOCK_UNBALANCED`.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+CAS_DIR="$TMP_DIR/cas"
+mkdir -p "$CAS_DIR"
+export PION_CACHE_DIR="$CAS_DIR/dev"
+
+cat > "$TMP_DIR/mx.pion" <<'EOF'
+struct Inner {
+  mut name : String
+  mut tags : Array[String]
+}
+
+struct Stats {
+  mut hits : Int64
+  mut last : String
+  mut inner : Inner
+  log : Array[String]
+  by_key : Map[String, Int]
+}
+
+fn bump(mut n : Int64, mut s : String, id : Int) -> Unit {
+  n = n + 1L
+  s = "m" + id.to_string()
+}
+
+pub fn main(world : World) -> Int {
+  let st = Stats::{ hits: 0L, last: "", inner: Inner::{ name: "", tags: [] }, log: [], by_key: Map::new() }
+  let m : Mutex[Stats] = Mutex::new(st)
+  let rows : Mutex[Array[Inner]] = Mutex::new([])
+  let count : Mutex[Int] = Mutex::new(0)
+  let text : Mutex[String] = Mutex::new("")
+  let workers = 6
+  let iters = 1500
+  scope(world, fn(s : Scope) -> Unit {
+    let mut w = 0
+    while w < workers {
+      let id = w
+      spawn(s, fn() -> Unit {
+        let mut i = 0
+        while i < iters {
+          let key = "k" + (i % 7).to_string()
+          // Field writes of a frozen struct: scalars, Strings, nested structs, containers.
+          m.with_lock(fn(v : Stats) -> Unit {
+            v.hits = v.hits + 1L
+            v.last = "w" + id.to_string() + ":" + i.to_string()
+            v.inner.name = v.last + "!"
+            if i % 50 == 0 {
+              v.log.push(v.last)
+              v.inner.tags.push(key)
+              v.inner = Inner::{ name: v.inner.name, tags: v.inner.tags.copy() }
+            }
+            v.by_key.set(key, v.by_key.get(key).unwrap_or(0) + 1)
+          })
+          // `mut` write-back into fields, then store + release in one step.
+          let mut g = m.lock()
+          bump(mut g.hits, mut g.last, id)
+          m.unlock(g)
+          rows.with_lock(fn(rs : Array[Inner]) -> Unit {
+            if rs.length() < 32 {
+              rs.push(Inner::{ name: key, tags: [] })
+            } else {
+              rs[i % 32].name = key + "x"
+              rs[i % 32].tags.push(key)
+              if rs[i % 32].tags.length() > 8 {
+                rs[i % 32].tags = []
+              }
+            }
+          })
+          count.update(fn(c : Int) -> Int { c + 1 })
+          if i % 100 == 0 {
+            text.update(fn(t : String) -> String { t + "." })
+            let c = count.lock()
+            count.unlock(c + 1000)
+          }
+          i = i + 1
+        }
+      })
+      w = w + 1
+    }
+  })
+  let hits = m.with_lock(fn(v : Stats) -> Int64 { v.hits })
+  let nlog = m.with_lock(fn(v : Stats) -> Int { v.log.length() })
+  let ntags = m.with_lock(fn(v : Stats) -> Int { v.inner.tags.length() })
+  let total = m.with_lock(fn(v : Stats) -> Int {
+    let mut t = 0
+    for k in v.by_key.keys() {
+      t = t + v.by_key.get(k).unwrap_or(0)
+    }
+    t
+  })
+  let last_ok = m.with_lock(fn(v : Stats) -> Bool { v.last.starts_with("m") && v.inner.name.ends_with("!") })
+  let nrows = rows.with_lock(fn(rs : Array[Inner]) -> Int { rs.length() })
+  let c = count.with_lock(fn(x : Int) -> Int { x })
+  let tl = text.with_lock(fn(t : String) -> Int { t.length() })
+  io_println(
+    world,
+    "MX hits=" + hits.to_string() + " log=" + nlog.to_string() + " tags=" + ntags.to_string() + " total=" +
+    total.to_string() + " last_ok=" + last_ok.to_string() + " rows=" + nrows.to_string() + " count=" +
+    c.to_string() + " text=" + tl.to_string(),
+  )
+  0
+}
+EOF
+EXPECT="MX hits=18000 log=180 tags=180 total=9000 last_ok=true rows=32 count=99000 text=90"
+
+check_out() {
+  if [ "$2" != "$EXPECT" ]; then
+    echo "FAIL: mutex_struct_update $1 output mismatch: $2" >&2
+    exit 1
+  fi
+  echo "mutex_struct_update $1 -> $2"
+}
+
+check_out dev "$("$PIONC" run "$TMP_DIR/mx.pion")"
+PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release -o "$TMP_DIR/mx_rel" "$TMP_DIR/mx.pion"
+check_out release "$("$TMP_DIR/mx_rel")"
+if command -v node >/dev/null 2>&1; then
+  check_out wasm32 "$(PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" run --target wasm32 "$TMP_DIR/mx.pion")"
+else
+  echo "NOTE: node unavailable; skipping wasm32 run"
+fi
+
+CC_BIN="${CC:-cc}"
+for KIND in address thread; do
+  if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" "$KIND" "$TMP_DIR/libpionrt_$KIND.a"; then
+    printf '#!/bin/sh\nexec "%s" -fsanitize=%s "$@"\n' "$CC_BIN" "$KIND" > "$TMP_DIR/cc_$KIND.sh"
+    chmod +x "$TMP_DIR/cc_$KIND.sh"
+    CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
+      "$PIONC" build --release -o "$TMP_DIR/mx_$KIND" "$TMP_DIR/mx.pion"
+    check_out "$KIND" "$("$TMP_DIR/mx_$KIND")"
+  else
+    echo "NOTE: cc -fsanitize=$KIND unavailable; skipping"
+  fi
+done
+
+# `pionc lint`: an early return while locked is reported; the balanced form is clean.
+cat > "$TMP_DIR/lint_bad.pion" <<'EOF'
+pub fn first(m : Mutex[Array[Int]]) -> Int {
+  let v = m.lock()
+  if v.length() == 0 {
+    return 0
+  }
+  let x = v[0]
+  m.unlock()
+  x
+}
+EOF
+cat > "$TMP_DIR/lint_ok.pion" <<'EOF'
+pub fn first(m : Mutex[Array[Int]]) -> Int {
+  let v = m.lock()
+  let x = if v.length() == 0 { 0 } else { v[0] }
+  m.unlock(v)
+  x
+}
+EOF
+RC=0
+BAD="$("$PIONC" lint --json "$TMP_DIR/lint_bad.pion")" || RC=$?
+[ "$RC" -eq 1 ] || { echo "FAIL: lint_bad expected rc=1, got $RC: $BAD" >&2; exit 1; }
+printf '%s' "$BAD" | grep -q '"line":4,"col":5,"code":"L_MUTEX_LOCK_UNBALANCED"' ||
+  { echo "FAIL: lint_bad missing L_MUTEX_LOCK_UNBALANCED at 4:5: $BAD" >&2; exit 1; }
+OK="$("$PIONC" lint --json "$TMP_DIR/lint_ok.pion")" || { echo "FAIL: lint_ok not clean: $OK" >&2; exit 1; }
+
+echo "[PASS] mutex_struct_update (dev + release + wasm32 + ASan + TSan + lint)"

@@ -1,0 +1,403 @@
+///|
+/// `Mutex` semantics: `unlock(v)`, `update(f)`, arity / type / `Send` checks,
+/// `Mutex[MutableStruct]`, and the `L_MUTEX_LOCK_UNBALANCED` lint rule.
+
+///|
+fn mx_codes(src : String) -> Array[String] {
+  let (_, _, ds) = check_one(src)
+  let out : Array[String] = []
+  for d in ds {
+    out.push(d.line.to_string() + ":" + d.code)
+  }
+  out
+}
+
+///|
+struct MxStats {
+  mut hits : Int64
+  mut last : String
+  log : Array[String]
+  by_key : Map[String, Int]
+}
+
+///|
+test "mutex: unlock(v) stores v, update(f) replaces the value under the lock" {
+  // Before the fix `m.unlock(v)` dropped `v`: the value stayed 1 / "a".
+  let m : Mutex[Int] = Mutex::new(1)
+  let v = m.lock()
+  m.unlock(v + 41)
+  assert_eq(m.with_lock(fn(x : Int) -> Int { x }), 42)
+  m.update(fn(x : Int) -> Int { x * 2 })
+  assert_eq(m.with_lock(fn(x : Int) -> Int { x }), 84)
+  let s : Mutex[String] = Mutex::new("a")
+  let sv = s.lock()
+  s.unlock(sv + "b")
+  s.update(fn(x : String) -> String { x + "c" })
+  assert_eq(s.with_lock(fn(x : String) -> String { x }), "abc")
+  let a : Mutex[Array[Int]] = Mutex::new([1])
+  let fresh = [7, 8]
+  let _ = a.lock()
+  a.unlock(fresh)
+  a.update(fn(xs : Array[Int]) -> Array[Int] {
+    xs.push(9)
+    xs
+  })
+  assert_eq(a.with_lock(fn(xs : Array[Int]) -> Int { xs.length() * 100 + xs[2] }), 309)
+  // A struct with `mut` fields and container fields under a lock.
+  let st : Mutex[MxStats] = Mutex::new(MxStats::{ hits: 0L, last: "", log: [], by_key: Map::new() })
+  let mut i = 0
+  while i < 10 {
+    st.with_lock(fn(v : MxStats) -> Unit {
+      v.hits = v.hits + 1L
+      v.last = "i" + i.to_string()
+      v.log.push(v.last)
+      v.by_key.set(v.last, i)
+    })
+    i = i + 1
+  }
+  let g = st.lock()
+  g.hits = g.hits + 100L
+  st.unlock(g)
+  assert_eq(st.with_lock(fn(v : MxStats) -> Int64 { v.hits }), 110L)
+  assert_eq(st.with_lock(fn(v : MxStats) -> String { v.last + "/" + v.log.length().to_string() }), "i9/10")
+}
+
+///|
+test "mutex: Mutex[MutableStruct] is Send when every field is Send or shareable" {
+  let ok_src =
+  #|struct Inner { mut name : String, tags : Array[String] }
+  #|struct Stats { mut hits : Int64, mut inner : Inner, rows : Array[Inner], by : Map[String, Array[Int]] }
+  #|pub fn run(world : World) -> Int {
+  #|  let m : Mutex[Stats] = Mutex::new(Stats::{ hits: 0L, inner: Inner::{ name: "", tags: [] }, rows: [], by: Map::new() })
+  #|  let rows : Mutex[Array[Inner]] = Mutex::new([])
+  #|  scope(world, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { m.with_lock(fn(v : Stats) -> Unit { v.hits = v.hits + 1L }) })
+  #|    spawn(s, fn() -> Unit { rows.with_lock(fn(v : Array[Inner]) -> Unit { v.push(Inner::{ name: "x", tags: [] }) }) })
+  #|  })
+  #|  0
+  #|}
+  let (ok, js, _) = check_one(ok_src)
+  assert_true(ok, js)
+  // `Ptr`, closures, `dyn Trait` and handles keep a struct `!Send`, `mut` or not.
+  let bad_src =
+  #|trait Run { fn run(self : Self) -> Int }
+  #|struct P { mut n : Int, p : Ptr }
+  #|struct F { mut n : Int, f : () -> Int }
+  #|struct D { mut n : Int, d : dyn Run }
+  #|struct W { mut n : Int, w : Array[ImmArray[Array[Int]]] }
+  #|pub fn run(world : World, p : Mutex[P], f : Mutex[F], d : Mutex[D], w : Mutex[W]) -> Unit {
+  #|  scope(world, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { ignore(p) })
+  #|    spawn(s, fn() -> Unit { ignore(f) })
+  #|    spawn(s, fn() -> Unit { ignore(d) })
+  #|    spawn(s, fn() -> Unit { ignore(w) })
+  #|  })
+  #|}
+  assert_eq(mx_codes(bad_src), ["8:E_NOT_SEND", "9:E_NOT_SEND", "10:E_NOT_SEND", "11:E_NOT_SEND"])
+  // Recursive structs: a struct being checked as lock-shareable is never taken as
+  // `Send` itself (`ImmArray[Node]` needs a `Send` `Node`).
+  let rec_ok =
+  #|struct Node { mut next : Option[Node], mut v : Int }
+  #|struct Hub { mut m : Mutex[Array[Hub]], mut n : Int }
+  #|pub fn run(world : World, a : Mutex[Node], b : Mutex[Hub]) -> Unit {
+  #|  scope(world, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { ignore((a, b)) })
+  #|  })
+  #|}
+  let (rok, rjs, _) = check_one(rec_ok)
+  assert_true(rok, rjs)
+  let rec_bad =
+  #|struct Node { mut a : ImmArray[Node] }
+  #|pub fn run(world : World, a : Mutex[Node]) -> Unit {
+  #|  scope(world, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { ignore(a) })
+  #|  })
+  #|}
+  assert_eq(mx_codes(rec_bad), ["4:E_NOT_SEND"])
+}
+
+///|
+test "mutex: arity, value type and handle checks of unlock / set / update / with_lock" {
+  let src =
+  #|pub fn f(m : Mutex[Array[Int]]) -> Unit {
+  #|  let a = m.lock()
+  #|  m.unlock(a, a)
+  #|  m.unlock("x")
+  #|  m.set()
+  #|  m.set(a, a)
+  #|  m.update(fn(v : Array[Int]) -> Int { v.length() })
+  #|  m.update()
+  #|  m.with_lock()
+  #|  let _ = m.lock(1)
+  #|}
+  let codes = mx_codes(src)
+  assert_true(
+    codes ==
+    [
+      "3:E_ARITY_MISMATCH", "4:E_TYPE_MISMATCH", "5:E_ARITY_MISMATCH", "6:E_ARITY_MISMATCH",
+      "7:E_TYPE_MISMATCH", "8:E_ARITY_MISMATCH", "9:E_ARITY_MISMATCH", "10:E_ARITY_MISMATCH",
+    ],
+    codes.join(" "),
+  )
+  // `unlock(v)` is checked like `set(v)`: no handle can be smuggled in.
+  let handle_src =
+  #|pub fn g(m : Mutex[() -> Int], w : Weak[Int]) -> Unit {
+  #|  m.unlock(fn() -> Int { if w.is_alive() { 1 } else { 0 } })
+  #|  m.set(fn() -> Int { if w.is_alive() { 1 } else { 0 } })
+  #|}
+  let hc = mx_codes(handle_src)
+  assert_true(hc == ["2:E_NOT_SEND", "3:E_NOT_SEND"], hc.join(" "))
+}
+
+///|
+test "mutex: with_lock results must not reach the guarded value" {
+  let bad =
+  #|struct Rec { mut n : Int, log : Array[String] }
+  #|struct Wrap { inner : Array[String] }
+  #|pub fn f[T](m : Mutex[Array[Int]], r : Mutex[Rec], g : Mutex[Array[T]]) -> Int {
+  #|  let a = m.with_lock(fn(v : Array[Int]) -> Array[Int] { v })
+  #|  let b = r.with_lock(fn(v : Rec) -> Rec { v })
+  #|  let c = r.with_lock(fn(v : Rec) -> Array[String] { v.log })
+  #|  let d = r.with_lock(fn(v : Rec) -> Wrap { Wrap::{ inner: v.log } })
+  #|  let e = m.with_lock(fn(v : Array[Int]) -> () -> Int { fn() -> Int { v.length() } })
+  #|  let t = g.with_lock(fn(v : Array[T]) -> T { v[0] })
+  #|  ignore(t)
+  #|  a.length() + b.n + c.length() + d.inner.length() + e()
+  #|}
+  assert_eq(
+    mx_codes(bad),
+    ["4:E_NOT_SEND", "5:E_NOT_SEND", "6:E_NOT_SEND", "7:E_NOT_SEND", "8:E_NOT_SEND", "9:E_NOT_SEND"],
+  )
+  // A guarded type parameter may hold any container: only `Send` results leave.
+  let gen =
+  #|trait Get { fn get(self : Self) -> Array[Int] }
+  #|pub fn leak[T : Get](m : Mutex[T]) -> Int {
+  #|  let xs = m.with_lock(fn(v : T) -> Array[Int] { v.get() })
+  #|  let n = m.with_lock(fn(v : T) -> Int { v.get().length() })
+  #|  xs.length() + n
+  #|}
+  assert_eq(mx_codes(gen), ["3:E_NOT_SEND"])
+  // `Send` results, and non-`Send` results that cannot alias the guarded value
+  // (a captured `Bytes` next to a `Map[Int, (Int, Int)]`), stay legal.
+  let ok =
+  #|enum Ev { Chunk(Int, Bytes), End(Int) }
+  #|pub fn f(m : Mutex[Map[Int, (Int, Int)]], r : Mutex[Array[String]], data : Bytes) -> Int {
+  #|  let ev = m.with_lock(fn(v : Map[Int, (Int, Int)]) -> Option[Ev] {
+  #|    if v.length() > 0 { Some(Ev::Chunk(1, data)) } else { Some(Ev::End(2)) }
+  #|  })
+  #|  let n = r.with_lock(fn(v : Array[String]) -> Int { v.length() })
+  #|  let im = r.with_lock(fn(v : Array[String]) -> ImmArray[String] { v.to_imm() })
+  #|  let s = r.with_lock(fn(v : Array[String]) -> String { v[0] })
+  #|  match ev { Some(Ev::Chunk(_, b)) => b.length(); _ => 0 } + n + im.length() + s.length()
+  #|}
+  let (okk, js, _) = check_one(ok)
+  assert_true(okk, js)
+}
+
+///|
+test "lint: L_MUTEX_LOCK_UNBALANCED early exits, re-locks and use after unlock" {
+  let src =
+  #|struct Box { m : Mutex[Array[Int]] }
+  #|fn early(m : Mutex[Array[Int]], x : Int) -> Int {
+  #|  let v = m.lock()
+  #|  if x > 0 {
+  #|    return v.length()
+  #|  }
+  #|  m.unlock()
+  #|  0
+  #|}
+  #|fn tryq(m : Mutex[Int], r : Result[Int, String]) -> Result[Int, String] {
+  #|  let _v = m.lock()
+  #|  let n = r?
+  #|  m.unlock()
+  #|  Ok(n)
+  #|}
+  #|fn twice(b : Box) -> Unit {
+  #|  let v = b.m.lock()
+  #|  let w = b.m.lock()
+  #|  v.push(w.length())
+  #|  b.m.unlock()
+  #|}
+  #|fn after(m : Mutex[Array[Int]]) -> Int {
+  #|  let v = m.lock()
+  #|  m.unlock()
+  #|  v.length()
+  #|}
+  #|fn nested(m : Mutex[Int]) -> Unit {
+  #|  m.with_lock(fn(x : Int) -> Unit {
+  #|    let _y = m.lock()
+  #|    ignore(x)
+  #|  })
+  #|}
+  #|fn leak(m : Mutex[Int]) -> Unit {
+  #|  let _v = m.lock()
+  #|}
+  #|fn loops(m : Mutex[Int], n : Int) -> Unit {
+  #|  let mut i = 0
+  #|  while i < n {
+  #|    i = i + 1
+  #|    let _v = m.lock()
+  #|    if i == 3 {
+  #|      continue
+  #|    }
+  #|    m.unlock()
+  #|  }
+  #|}
+  #|fn reuse(m : Mutex[Array[Int]]) -> Int {
+  #|  let mut v = [1]
+  #|  v = m.lock()
+  #|  m.unlock()
+  #|  v.length()
+  #|}
+  #|fn upd(m : Mutex[Int]) -> Unit {
+  #|  let _v = m.lock()
+  #|  m.update(fn(x : Int) -> Int { x + 1 })
+  #|  m.unlock()
+  #|}
+  let ds = lt_lint_one(src)
+  let lines : Array[Int] = []
+  for d in ds {
+    if d.code == "L_MUTEX_LOCK_UNBALANCED" {
+      lines.push(d.line)
+    }
+  }
+  assert_true(lines == [5, 12, 18, 25, 29, 34, 42, 51, 55], check_result_to_json(ds))
+}
+
+///|
+test "lint: L_MUTEX_LOCK_UNBALANCED stays quiet on balanced code" {
+  let src =
+  #|struct Box { m : Mutex[Array[Int]] }
+  #|let once : Mutex[Option[Int]] = Mutex::new(None)
+  #|fn ok_pair(m : Mutex[Array[Int]]) -> Int {
+  #|  let v = m.lock()
+  #|  v.push(1)
+  #|  let n = v.length()
+  #|  m.unlock(v)
+  #|  n
+  #|}
+  #|fn ok_branches(m : Mutex[Array[Int]], c : Bool) -> Int {
+  #|  let v = m.lock()
+  #|  if c {
+  #|    m.unlock()
+  #|    return 0
+  #|  }
+  #|  let n = v.length()
+  #|  m.unlock()
+  #|  n
+  #|}
+  #|fn ok_send_guard(m : Mutex[Int]) -> Int {
+  #|  let v = m.lock()
+  #|  m.unlock(v + 1)
+  #|  v
+  #|}
+  #|fn ok_break(m : Mutex[Array[Int]]) -> Int {
+  #|  let mut n = 0
+  #|  while true {
+  #|    let v = m.lock()
+  #|    if v.length() > 3 {
+  #|      break
+  #|    }
+  #|    v.push(n)
+  #|    m.unlock()
+  #|    n = n + 1
+  #|  }
+  #|  m.unlock()
+  #|  n
+  #|}
+  #|fn ok_match(m : Mutex[Int], o : Option[Int]) -> Int {
+  #|  let v = m.lock()
+  #|  match o {
+  #|    Some(x) => {
+  #|      m.unlock(v + x)
+  #|      x
+  #|    }
+  #|    None => {
+  #|      m.unlock()
+  #|      0
+  #|    }
+  #|  }
+  #|}
+  #|fn ok_shadow(m : Mutex[Array[Int]]) -> Int {
+  #|  let v = [1, 2]
+  #|  {
+  #|    let v = m.lock()
+  #|    v.push(1)
+  #|    m.unlock()
+  #|  }
+  #|  v.length()
+  #|}
+  #|fn ok_with(m : Mutex[Int], b : Box) -> Int {
+  #|  m.update(fn(x : Int) -> Int { x + 1 })
+  #|  b.m.with_lock(fn(xs : Array[Int]) -> Int {
+  #|    let y = m.lock()
+  #|    m.unlock()
+  #|    xs.length() + y
+  #|  })
+  #|}
+  #|fn ok_panic(m : Mutex[Int], c : Bool) -> Int {
+  #|  let v = m.lock()
+  #|  if c {
+  #|    panic("boom")
+  #|  }
+  #|  m.unlock()
+  #|  v
+  #|}
+  #|fn ok_once() -> Int {
+  #|  let slot = once.lock()
+  #|  let t = match slot {
+  #|    Some(t) => t
+  #|    None => {
+  #|      once.set(Some(7))
+  #|      7
+  #|    }
+  #|  }
+  #|  once.unlock()
+  #|  t
+  #|}
+  #|fn ok_spawned(world : World, m : Mutex[Array[Int]]) -> Unit {
+  #|  scope(world, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit {
+  #|      let v = m.lock()
+  #|      v.push(1)
+  #|      m.unlock()
+  #|    })
+  #|  })
+  #|}
+  #|fn ok_match_rebind(m : Mutex[Array[Int]]) -> Int {
+  #|  let v = m.lock()
+  #|  let opt = v.pop()
+  #|  m.unlock()
+  #|  match opt {
+  #|    Some(v) => v + 1
+  #|    None => 0
+  #|  }
+  #|}
+  #|fn ok_is_rebind(m : Mutex[Array[Int]]) -> Int {
+  #|  let v = m.lock()
+  #|  let opt = v.pop()
+  #|  m.unlock()
+  #|  if opt is Some(v) {
+  #|    return v + 1
+  #|  }
+  #|  guard opt is Some(v) else { return 0 }
+  #|  v
+  #|}
+  #|fn ok_reassign(m : Mutex[Array[Int]]) -> Int {
+  #|  let mut v = m.lock()
+  #|  m.unlock()
+  #|  v = [3]
+  #|  let n = v.length()
+  #|  v = m.lock()
+  #|  let k = v.length()
+  #|  m.unlock(v)
+  #|  n + k
+  #|}
+  #|pub fn all(world : World, m : Mutex[Array[Int]], mi : Mutex[Int], b : Box) -> Int {
+  #|  ok_spawned(world, m)
+  #|  ok_match_rebind(m) + ok_is_rebind(m) + ok_reassign(m) + ok_pair(m) + ok_branches(m, true) + ok_send_guard(mi) + ok_break(m) + ok_match(mi, None) + ok_shadow(m) + ok_with(mi, b) + ok_panic(mi, false) + ok_once()
+  #|}
+  let ds = lt_lint_one(src)
+  assert_eq(lt_count_code(ds, "L_MUTEX_LOCK_UNBALANCED"), 0)
+  assert_true(ds.length() == 0, check_result_to_json(ds))
+}
