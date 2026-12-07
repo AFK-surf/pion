@@ -261,12 +261,47 @@ fn test_with_capacity() -> Int {
   a.length() + m.length() + neg_a[0]
 }
 
+struct ClosurePinActor {
+  mut tools_lost : Option[String]
+  mut cb : (Int) -> Int
+}
+
+fn install_self_replacing_cb(a : ClosurePinActor, n : Int) -> Unit {
+  let payload = "p479_callee_payload_" + n.to_string()
+  a.cb = fn(x : Int) -> Int {
+    a.cb = fn(y : Int) -> Int { y + 1 }
+    (payload + "!").length() + x
+  }
+}
+
+fn test_closure_mut_field_pinning() -> Int {
+  let a = ClosurePinActor::{
+    tools_lost: Some("ECONNREFUSED: Unable to connect #" + (42).to_string()),
+    cb: fn(x : Int) -> Int { x },
+  }
+  let fns : Array[(Option[String]) -> Int] = [fn(lost : Option[String]) -> Int {
+    a.tools_lost = None
+    match lost {
+      Some(why) => (why + "!").length()
+      None => -1
+    }
+  }]
+  let resolve_lost = fns[0]
+  let r1 = resolve_lost(a.tools_lost)
+  install_self_replacing_cb(a, 99)
+  let r2 = (a.cb)(7)
+  let r3 = (a.cb)(7)
+  debug_assert(r1 == 36 && r2 == 30 && r3 == 8, "p479 closure mut-field pin")
+  r1 + r2 + r3
+}
+
 pub fn main(world : World) -> Int {
   let s1 = test_unit_discard()
   let s2 = test_fn_field_calls()
   let s3 = test_mut_capture_boxing()
   let s4 = test_with_capacity()
-  let total = s1 + s2 + s3 + s4
+  let s5 = test_closure_mut_field_pinning()
+  let total = s1 + s2 + s3 + s4 + s5
   io_println(world, "p31a_ergonomics ok sum=" + total.to_string())
   0
 }
@@ -276,7 +311,7 @@ EOF
 "$PIONC" build --release -o "$TMP_DIR/p31a_rel" "$PKG_DIR/app"
 REL_OUT=$("$TMP_DIR/p31a_rel")
 echo "p31a_ergonomics native release -> $REL_OUT"
-EXPECTED="p31a_ergonomics ok sum=2075"
+EXPECTED="p31a_ergonomics ok sum=2149"
 if [ "$REL_OUT" != "$EXPECTED" ]; then
   echo "FAIL: p31a_ergonomics native release expected '$EXPECTED', got '$REL_OUT'" >&2
   exit 1
@@ -348,6 +383,17 @@ fn Precedence::f(self : Precedence) -> Int {
   100
 }
 fn run_u(cb : () -> Unit) -> Unit { cb() }
+struct ClosurePinActor {
+  mut tools_lost : Option[String]
+  mut cb : (Int) -> Int
+}
+fn install_self_replacing_cb(a : ClosurePinActor, n : Int) -> Unit {
+  let payload = "p479_callee_payload_" + n.to_string()
+  a.cb = fn(x : Int) -> Int {
+    a.cb = fn(y : Int) -> Int { y + 1 }
+    (payload + "!").length() + x
+  }
+}
 fn unit_tail_fn(b : Builder) -> Unit { b.push_item("fn_tail") }
 fn unit_tail_if(b : Builder, flag : Bool) -> Unit {
   if flag { b.push_item("if_then") } else { b.push_item("if_else") }
@@ -458,7 +504,25 @@ pub fn main(world : World) -> Int {
   neg_m.set(3, "three")
   let s4 = a.length() + m.length() + neg_a[0]
 
-  let total = s1 + s2 + s3 + s4
+  let pin_a = ClosurePinActor::{
+    tools_lost: Some("ECONNREFUSED: Unable to connect #" + (42).to_string()),
+    cb: fn(x : Int) -> Int { x },
+  }
+  let pin_fns : Array[(Option[String]) -> Int] = [fn(lost : Option[String]) -> Int {
+    pin_a.tools_lost = None
+    match lost {
+      Some(why) => (why + "!").length()
+      None => -1
+    }
+  }]
+  let resolve_lost = pin_fns[0]
+  let p_r1 = resolve_lost(pin_a.tools_lost)
+  install_self_replacing_cb(pin_a, 99)
+  let p_r2 = (pin_a.cb)(7)
+  let p_r3 = (pin_a.cb)(7)
+  let s5 = p_r1 + p_r2 + p_r3
+
+  let total = s1 + s2 + s3 + s4 + s5
   io_println(world, "p31a_ergonomics ok sum=" + total.to_string())
   0
 }
