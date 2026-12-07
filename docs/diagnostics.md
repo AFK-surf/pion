@@ -135,7 +135,7 @@ pub fn main() -> String {
 
 ### E_NOT_SEND
 
-A `spawn` closure captures a mutable or non-`Send` local variable, which would cause a data race across OS threads. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)` or transfer ownership with `move`.
+A `spawn` closure captures a mutable or non-`Send` local variable, which would cause a data race across OS threads. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)` or transfer ownership with `move`. `Strong[T]` / `Weak[T]` handles belong to one thread: they are rejected in `spawn`, `Channel::send`, `Mutex::new` and top-level `let`, `move` or not.
 
 ```pion before
 pub fn run(world : World) -> Unit {
@@ -810,7 +810,7 @@ pub fn ok() -> Int {
 
 ### L_RC_CLOSURE_CYCLE
 
-A closure that captures a lexical binding (directly or transitively through another local closure) is stored back into that same binding, built-in container (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set`, `cell[i] = ...`), or single-cell / `Ref[T]` box (`cell.v = ...`). Because Pion uses acyclic reference counting with no cycle collector, the cycle keeps the closure and everything it captures alive until explicitly cleared (this check is conservative and flow-insensitive, so later-drained queues and self-clearing one-shot closures are also flagged — prefer a named helper or pass state explicitly).
+A closure that captures a lexical binding (directly or transitively through another local closure) is stored back into that same binding, built-in container (`Array::push`/`extend`, `FixedArray::fill`, `Map::set`, `Mutex::set`, `cell[i] = ...`), or single-cell / `Ref[T]` box (`cell.v = ...`). Because Pion uses acyclic reference counting with no cycle collector, the cycle keeps the closure and everything it captures alive until explicitly cleared (this check is conservative and flow-insensitive, so later-drained queues and self-clearing one-shot closures are also flagged — prefer a named helper, pass state explicitly, or own the state in a `Strong[T]` and capture its `Weak[T]`).
 
 ```pion before
 pub fn run_steps() -> Int {

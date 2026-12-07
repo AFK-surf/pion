@@ -1248,6 +1248,8 @@ fn qbe_is_niche_opt_inner(g : QbeGen, raw_t : Ty) -> Bool {
     | TStringBuilder
     | TChannel(_)
     | TMutex(_)
+    | TStrong(_)
+    | TWeak(_)
     | TAtomicInt
     | TDynTrait(_) => true
     TStruct(_, _) | TTuple(_) => !qbe_is_packed_val_ty(g, t)
@@ -1702,7 +1704,7 @@ fn qbe_ty_contains_any_ty(haystack : Ty, needles : Array[Ty]) -> Bool {
     ni = ni + 1
   }
   match haystack {
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       qbe_ty_contains_any_ty(e, needles)
     TResult(a, b) | TMap(a, b) =>
       qbe_ty_contains_any_ty(a, needles) || qbe_ty_contains_any_ty(b, needles)
@@ -1739,7 +1741,7 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty) -> String {
     return ""
   }
   match t {
-    TMap(_, _) | TChannel(_) | TMutex(_) | TStrView | TBytesView | TDynTrait(_) =>
+    TMap(_, _) | TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TStrView | TBytesView | TDynTrait(_) =>
       return ""
     TOption(inner) => {
       match inner {
@@ -1839,7 +1841,7 @@ fn qbe_ty_has_sync_or_map(
     return true
   }
   match ty {
-    TChannel(_) | TMutex(_) | TMap(_, _) | TDynTrait(_) => true
+    TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TMap(_, _) | TDynTrait(_) => true
     TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
       qbe_ty_has_sync_or_map(g, e, depth + 1, seen)
     TResult(a, b) =>
@@ -1958,7 +1960,7 @@ fn qbe_type_expr_has_sync_or_map(
   match te {
     TyDynTrait(_, _) => true
     TyName(name, args, _) => {
-      if name == "Channel" || name == "Mutex" || name == "Map" {
+      if name == "Channel" || name == "Mutex" || name == "Strong" || name == "Weak" || name == "Map" {
         return true
       }
       let mut i = 0
@@ -2780,7 +2782,7 @@ fn qbe_scan_expr_canon_unsafe(
       }
     }
     EPath(qual, mem, _) => {
-      if qual == "Channel" || qual == "Mutex" || qual == "Map" {
+      if qual == "Channel" || qual == "Mutex" || qual == "Map" || is_weak_static_path(qual, mem) {
         acc.local_unsafe = true
       }
       let mut hit_fn = false
@@ -5751,7 +5753,7 @@ fn qbe_fn_body_has_arith(g : QbeGen, finfo : FnInfo, mpkg : String) -> Bool {
 fn qbe_ty_has_error(t : Ty) -> Bool {
   match t {
     TError => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       qbe_ty_has_error(e)
     TResult(a, b) | TMap(a, b) => qbe_ty_has_error(a) || qbe_ty_has_error(b)
     TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
@@ -5838,6 +5840,8 @@ fn qbe_qualify_nominal_ty(g : QbeGen, raw_ty : Ty) -> Ty {
       TMap(qbe_qualify_nominal_ty(g, k), qbe_qualify_nominal_ty(g, v))
     TChannel(e) => TChannel(qbe_qualify_nominal_ty(g, e))
     TMutex(e) => TMutex(qbe_qualify_nominal_ty(g, e))
+    TStrong(e) => TStrong(qbe_qualify_nominal_ty(g, e))
+    TWeak(e) => TWeak(qbe_qualify_nominal_ty(g, e))
     TStruct(name, args) => {
       let out : Array[Ty] = []
       let mut i = 0
@@ -5959,6 +5963,8 @@ fn qbe_unify_tparams(
         TMutex(ae) => qbe_unify_tparams(g, pe, ae, subst)
         _ => ()
       }
+    TStrong(pe) => match actual { TStrong(ae) => qbe_unify_tparams(g, pe, ae, subst); _ => () }
+    TWeak(pe) => match actual { TWeak(ae) => qbe_unify_tparams(g, pe, ae, subst); _ => () }
     TStruct(pn, pargs) =>
       match actual {
         TStruct(an, aargs) =>
@@ -6355,7 +6361,7 @@ fn qbe_ty_has_vmap(g : QbeGen, ty : Ty, depth : Int) -> Bool {
       }
       false
     }
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       qbe_ty_has_vmap(g, e, depth + 1)
     TResult(a, b) =>
       qbe_ty_has_vmap(g, a, depth + 1) || qbe_ty_has_vmap(g, b, depth + 1)
@@ -7210,7 +7216,7 @@ fn qbe_ty_has_option(g : QbeGen, ty : Ty, depth : Int) -> Bool {
   }
   match ty {
     TOption(_) | TResult(_, _) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) => qbe_ty_has_option(g, e, depth + 1)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => qbe_ty_has_option(g, e, depth + 1)
     TMap(a, b) =>
       qbe_ty_has_option(g, a, depth + 1) || qbe_ty_has_option(g, b, depth + 1)
     TTuple(elems) => {
@@ -7532,8 +7538,8 @@ fn qbe_expr_has_option(g : QbeGen, depth : Int, e : Expr) -> Bool {
       }
       false
     }
-    EMethodCall(obj, _, args, _) => {
-      if qbe_expr_has_option(g, depth + 1, obj) {
+    EMethodCall(obj, mname, args, _) => {
+      if (mname == "upgrade" && args.length() == 0) || qbe_expr_has_option(g, depth + 1, obj) {
         return true
       }
       let mut i = 0
@@ -7810,7 +7816,7 @@ fn qbe_ty_has_sync_or_container(
       }
       qbe_ty_has_sync_or_container(g, ret, depth + 1, include_read_arr)
     }
-    TOption(e) => qbe_ty_has_sync_or_container(g, e, depth + 1, include_read_arr)
+    TOption(e) | TStrong(e) | TWeak(e) => qbe_ty_has_sync_or_container(g, e, depth + 1, include_read_arr)
     TResult(a, b) =>
       qbe_ty_has_sync_or_container(g, a, depth + 1, include_read_arr) ||
       qbe_ty_has_sync_or_container(g, b, depth + 1, include_read_arr)
@@ -8405,7 +8411,7 @@ fn qbe_ty_has_map(g : QbeGen, ty : Ty, depth : Int) -> Bool {
   }
   match ty {
     TMap(_, _) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       qbe_ty_has_map(g, e, depth + 1)
     TResult(a, b) =>
       qbe_ty_has_map(g, a, depth + 1) || qbe_ty_has_map(g, b, depth + 1)
@@ -8988,7 +8994,7 @@ fn qbe_ty_has_array(g : QbeGen, ty : Ty, depth : Int) -> Bool {
   }
   match ty {
     TArray(_) | TFixedArray(_) | TImmArray(_) => true
-    TOption(inner) | TChannel(inner) | TMutex(inner) =>
+    TOption(inner) | TChannel(inner) | TMutex(inner) | TStrong(inner) | TWeak(inner) =>
       qbe_ty_has_array(g, inner, depth + 1)
     TResult(ok_t, err_t) =>
       qbe_ty_has_array(g, ok_t, depth + 1) ||
@@ -9759,7 +9765,7 @@ fn qbe_ty_has_flat_struct_resolved(g : QbeGen, ty : Ty, depth : Int) -> Bool {
     return true
   }
   match ty {
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       qbe_ty_has_flat_struct_resolved(g, e, depth + 1)
     TResult(a, b) | TMap(a, b) =>
       qbe_ty_has_flat_struct_resolved(g, a, depth + 1) ||
@@ -9835,7 +9841,7 @@ fn qbe_ty_has_packed_val_resolved(
     return true
   }
   match ty {
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       qbe_ty_has_packed_val_resolved(g, e, depth + 1, seen)
     TResult(a, b) | TMap(a, b) =>
       qbe_ty_has_packed_val_resolved(g, a, depth + 1, seen) ||
@@ -10073,7 +10079,7 @@ fn qbe_call_needs_mono(
 fn qbe_ty_has_param(t : Ty) -> Bool {
   match t {
     TParam(_) | TError => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) => qbe_ty_has_param(e)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => qbe_ty_has_param(e)
     TResult(a, b) | TMap(a, b) => qbe_ty_has_param(a) || qbe_ty_has_param(b)
     TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
       let mut i = 0
@@ -19939,6 +19945,8 @@ fn qbe_escape_outer_tparams(t : Ty) -> Ty {
     TMap(k, v) => TMap(qbe_escape_outer_tparams(k), qbe_escape_outer_tparams(v))
     TChannel(e) => TChannel(qbe_escape_outer_tparams(e))
     TMutex(e) => TMutex(qbe_escape_outer_tparams(e))
+    TStrong(e) => TStrong(qbe_escape_outer_tparams(e))
+    TWeak(e) => TWeak(qbe_escape_outer_tparams(e))
     TStruct(name, args) => {
       let out : Array[Ty] = []
       let mut i = 0
@@ -22877,7 +22885,8 @@ fn qbe_is_builtin_static_path(qual : String, mem : String) -> Bool {
   ((qual == "Array" || qual == "FixedArray" || qual == "ImmArray") && mem == "make") ||
   (qual == "FixedArray" && mem == "makei") ||
   ((qual == "FixedArray" || qual == "ImmArray") && mem == "from_array") ||
-  ((qual == "Channel" || qual == "Mutex" || qual == "AtomicInt") && mem == "new")
+  ((qual == "Channel" || qual == "Mutex" || qual == "AtomicInt") && mem == "new") ||
+  is_weak_static_path(qual, mem)
 }
 
 ///|

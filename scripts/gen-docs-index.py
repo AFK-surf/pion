@@ -7,6 +7,7 @@ Sources (single source of truth, nothing is copied by hand):
   compiler/src/core/types.pion    built-in method lists (`check_method_call`,
                                   `check_int_bitop_method`) and `World` builtins
                                   (`is_world_builtin`)
+  compiler/src/core/weak.pion     `Strong` / `Weak` constructors
   compiler/src/cli/main.pion      `drv_usage_text()` usage lines
   compiler/src/{core,cli}/*.pion  every diagnostic code the compiler emits
   SPEC.md                         section headings referenced as `§N.N`
@@ -27,6 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CURATED = "docs/pionc-docs.md"
 DIAG_MD = "docs/diagnostics.md"
 TYPES = "compiler/src/core/types.pion"
+WEAK = "compiler/src/core/weak.pion"
 MAIN = "compiler/src/cli/main.pion"
 SPEC = "SPEC.md"
 OUT = "compiler/src/cli/docs_index.pion"
@@ -43,6 +45,7 @@ TY_NAMES = {
     "TBytes": "Bytes", "TStrView": "StrView", "TBytesView": "BytesView",
     "TArray": "Array", "TFixedArray": "FixedArray", "TImmArray": "ImmArray",
     "TMap": "Map", "TChannel": "Channel", "TMutex": "Mutex",
+    "TStrong": "Strong", "TWeak": "Weak",
     "TAtomicInt": "AtomicInt", "TOption": "Option", "TResult": "Result",
 }
 BITOP_TYPES = ["Int", "Int64", "UInt", "UInt64"]
@@ -277,7 +280,7 @@ def build() -> tuple[str, dict]:
 
     # global validation
     all_keys: dict[str, str] = {}
-    types_lits = set(re.findall(r'"(\w+)"', types_src))
+    types_lits = set(re.findall(r'"(\w+)"', types_src + read(WEAK)))
     for e in ordered:
         k = e.topic + "/" + e.key
         if k in all_keys:

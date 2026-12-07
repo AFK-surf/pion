@@ -28,6 +28,8 @@ pub enum Ty {
   TMap(Ty, Ty)
   TChannel(Ty)
   TMutex(Ty)
+  TStrong(Ty)
+  TWeak(Ty)
   TStruct(String, Array[Ty])
   TEnum(String, Array[Ty])
   TFn(Array[Ty], Ty)
@@ -70,6 +72,8 @@ pub fn ty_to_string(t : Ty) -> String {
     TMap(k, v) => "Map[" + ty_to_string(k) + ", " + ty_to_string(v) + "]"
     TChannel(e) => "Channel[" + ty_to_string(e) + "]"
     TMutex(e) => "Mutex[" + ty_to_string(e) + "]"
+    TStrong(e) => "Strong[" + ty_to_string(e) + "]"
+    TWeak(e) => "Weak[" + ty_to_string(e) + "]"
     TStruct(name, args) => format_named_ty(name, args)
     TEnum(name, args) => format_named_ty(name, args)
     TFn(params, ret) => {
@@ -819,6 +823,11 @@ pub struct TypeChecker {
   call_targets : Map[Int64, String]
   /// `span_idx(call span)` -> instantiated type arguments of a generic callee.
   call_type_args : Map[Int64, Array[Ty]]
+  /// Memo of `lg_decl_holds_strong` for this package's structs and enums, and of
+  /// `lg_uses_handles` under `""`.
+  holds_strong : Map[String, Bool]
+  /// Some type or call checked in this package named `Strong` / `Weak`.
+  mut uses_handles : Bool
   /// `span_idx(call span)` -> for each resolved parameter slot, the index of
   /// the written argument that fills it (-1: default value / implicit `None`).
   call_arg_order : Map[Int64, Array[Int]]
@@ -1521,6 +1530,26 @@ fn qualify_imported_ty_mut(
         TMutex(qe)
       }
     }
+    TStrong(e) => {
+      let mut c = false
+      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
+      if !c {
+        t
+      } else {
+        changed = true
+        TStrong(qe)
+      }
+    }
+    TWeak(e) => {
+      let mut c = false
+      let qe = qualify_imported_ty_mut(pkg_name, e, mut c)
+      if !c {
+        t
+      } else {
+        changed = true
+        TWeak(qe)
+      }
+    }
     TStruct(name, args) => {
       let already_qual = has_qual_sep(name)
       let mut c = false
@@ -1663,7 +1692,8 @@ fn qualify_imported_path(
       (
         (qual == "Channel" || qual == "Mutex" || qual == "AtomicInt") &&
         mem == "new"
-      ) {
+      ) ||
+      (is_weak_static_path(qual, mem) && tc_is_weak_builtin_name(ipkg.tc, qual)) {
       return EPath(qual, mem, sp)
     }
     if qual == "Option" || qual == "Result" {
@@ -3733,6 +3763,16 @@ fn tc_render_ty_for_file(
         Some(es) => Some("Mutex[" + es + "]")
         None => None
       }
+    TStrong(e) =>
+      match tc_render_ty_for_file(tc, e, file) {
+        Some(es) => Some("Strong[" + es + "]")
+        None => None
+      }
+    TWeak(e) =>
+      match tc_render_ty_for_file(tc, e, file) {
+        Some(es) => Some("Weak[" + es + "]")
+        None => None
+      }
     TDynTrait(name) =>
       match tc_render_qual_name_for_file(tc, name, file) {
         Some(rn) => Some("dyn " + rn)
@@ -3945,7 +3985,7 @@ fn add_missing_impl_edit(
 fn ty_mentions_self(t : Ty) -> Bool {
   match t {
     TParam(n) => n == "Self"
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) => ty_mentions_self(e)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => ty_mentions_self(e)
     TResult(o, e) | TMap(o, e) => ty_mentions_self(o) || ty_mentions_self(e)
     TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
       let mut i = 0
@@ -4209,7 +4249,7 @@ fn ty_collect_tparams(t : Ty, out : Array[String]) -> Unit {
       if !str_arr_contains(out, p) {
         out.push(p)
       }
-    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       ty_collect_tparams(e, out)
     TResult(a, b) | TMap(a, b) => {
       ty_collect_tparams(a, out)
@@ -4297,7 +4337,7 @@ fn eq_enqueue_nominals_in_ty(
   def_names : Array[String],
 ) -> Unit {
   match t {
-    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       eq_enqueue_nominals_in_ty(tc, e, def_ids, def_is_struct, def_names)
     TResult(a, b) | TMap(a, b) => {
       eq_enqueue_nominals_in_ty(tc, a, def_ids, def_is_struct, def_names)
@@ -4678,6 +4718,16 @@ fn ty_write_structural_key(sb : StringBuilder, t : Ty) -> Unit {
     }
     TMutex(e) => {
       sb.write_string("MX(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TStrong(e) => {
+      sb.write_string("SG(")
+      ty_write_structural_key(sb, e)
+      sb.write_string(")")
+    }
+    TWeak(e) => {
+      sb.write_string("WK(")
       ty_write_structural_key(sb, e)
       sb.write_string(")")
     }
@@ -5249,7 +5299,7 @@ fn tc_map_key_depends_on_tparam(
 ) -> Bool {
   match k {
     TParam(_) => true
-    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       tc_map_key_depends_on_tparam(tc, e, active, memo, hit_cycle)
     TResult(a, b) | TMap(a, b) =>
       tc_map_key_depends_on_tparam(tc, a, active, memo, hit_cycle) ||
@@ -5397,7 +5447,7 @@ fn tc_ty_mentions_param_map_rec(tc : TypeChecker, t : Ty, seen_defs : Map[String
       tc_map_key_depends_on_tparam(tc, k, Map([]), Map([]), [false]) ||
       tc_ty_mentions_param_map_rec(tc, k, seen_defs) ||
       tc_ty_mentions_param_map_rec(tc, v, seen_defs)
-    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       tc_ty_mentions_param_map_rec(tc, e, seen_defs)
     TResult(a, b) =>
       tc_ty_mentions_param_map_rec(tc, a, seen_defs) || tc_ty_mentions_param_map_rec(tc, b, seen_defs)
@@ -5598,7 +5648,7 @@ fn tc_add_all_param_edges(
   edge_w : Array[Int],
 ) -> Unit {
   match t {
-    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       tc_add_all_param_edges(tc, e, owner_d, def_ids, def_tparams, node_base, edge_u, edge_v, edge_w)
     TResult(a, b) | TMap(a, b) => {
       tc_add_all_param_edges(tc, a, owner_d, def_ids, def_tparams, node_base, edge_u, edge_v, edge_w)
@@ -5958,7 +6008,7 @@ fn tc_build_expansive_cache(tc : TypeChecker) -> Unit {
 ///|
 fn ty_ast_size(t : Ty) -> Int {
   match t {
-    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TImmArray(e) | TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       1 + ty_ast_size(e)
     TResult(a, b) | TMap(a, b) => 1 + ty_ast_size(a) + ty_ast_size(b)
     TTuple(es) => {
@@ -6185,7 +6235,7 @@ fn record_map_key_tparams_in_ty_rec(
       record_map_key_tparams_in_ty_rec(tc, fn_key, k, visited, active_exp_sz)
       record_map_key_tparams_in_ty_rec(tc, fn_key, v, visited, active_exp_sz)
     }
-    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       record_map_key_tparams_in_ty_rec(tc, fn_key, e, visited, active_exp_sz)
     TResult(a, b) => {
       record_map_key_tparams_in_ty_rec(tc, fn_key, a, visited, active_exp_sz)
@@ -6912,7 +6962,7 @@ fn tc_err(
 /// Resolve non-generic built-in type names shared by `resolve_type_expr` and
 /// `is_builtin_receiver_type`. Keep generic built-in containers in sync with
 /// `resolve_type_expr` (`Array`, `FixedArray`, `ImmArray`, `Option`, `Result`,
-/// `Map`, `Channel`, `Mutex`).
+/// `Map`, `Channel`, `Mutex`, `Strong`, `Weak`).
 fn resolve_builtin_scalar_type(name : String) -> Option[Ty] {
   if name == "Int" {
     Some(TInt)
@@ -6974,7 +7024,9 @@ fn is_builtin_receiver_type(name : String) -> Bool {
       name == "Result" ||
       name == "Map" ||
       name == "Channel" ||
-      name == "Mutex"
+      name == "Mutex" ||
+      name == "Strong" ||
+      name == "Weak"
   }
 }
 
@@ -7109,6 +7161,9 @@ fn resolve_type_expr(
       if name == "Mutex" {
         let elem = if rargs.length() >= 1 { rargs[0] } else { TError }
         return TMutex(elem)
+      }
+      if tc_is_weak_builtin_name(tc, name) {
+        return resolve_weak_type(tc, name, rargs, sp)
       }
       let via_alias = tc_is_imported_pkg_alias(tc, name)
       if !via_alias && tc.structs.contains(name) {
@@ -7359,6 +7414,26 @@ fn subst_ty_mut(
         TMutex(ne)
       }
     }
+    TStrong(e) => {
+      let mut c = false
+      let ne = subst_ty_mut(e, subst, mut c)
+      if !c {
+        t
+      } else {
+        changed = true
+        TStrong(ne)
+      }
+    }
+    TWeak(e) => {
+      let mut c = false
+      let ne = subst_ty_mut(e, subst, mut c)
+      if !c {
+        t
+      } else {
+        changed = true
+        TWeak(ne)
+      }
+    }
     TStruct(name, args) => {
       if args.length() == 0 {
         return t
@@ -7565,6 +7640,26 @@ fn subst_ty_mask_unbound_mut(
       } else {
         changed = true
         TMutex(ne)
+      }
+    }
+    TStrong(e) => {
+      let mut c = false
+      let ne = subst_ty_mask_unbound_mut(e, decl_tparams, subst, mut c)
+      if !c {
+        t
+      } else {
+        changed = true
+        TStrong(ne)
+      }
+    }
+    TWeak(e) => {
+      let mut c = false
+      let ne = subst_ty_mask_unbound_mut(e, decl_tparams, subst, mut c)
+      if !c {
+        t
+      } else {
+        changed = true
+        TWeak(ne)
       }
     }
     TStruct(name, args) => {
@@ -7796,6 +7891,24 @@ fn ty_merge_unify_dir(a : Ty, b : Ty, mode : Int) -> Option[Ty] {
           }
         _ => None
       }
+    TStrong(ae) =>
+      match b {
+        TStrong(be) =>
+          match ty_merge_unify_dir(ae, be, 0) {
+            Some(me) => Some(TStrong(me))
+            None => None
+          }
+        _ => None
+      }
+    TWeak(ae) =>
+      match b {
+        TWeak(be) =>
+          match ty_merge_unify_dir(ae, be, 0) {
+            Some(me) => Some(TWeak(me))
+            None => None
+          }
+        _ => None
+      }
     TStruct(an, aa) =>
       match b {
         TStruct(bn, ba) if an == bn =>
@@ -7895,6 +8008,16 @@ fn ty_fill_holes(base : Ty, donor : Ty, mode : Int) -> Ty {
     TMutex(be) =>
       match donor {
         TMutex(de) => TMutex(ty_fill_holes(be, de, 0))
+        _ => base
+      }
+    TStrong(be) =>
+      match donor {
+        TStrong(de) => TStrong(ty_fill_holes(be, de, 0))
+        _ => base
+      }
+    TWeak(be) =>
+      match donor {
+        TWeak(de) => TWeak(ty_fill_holes(be, de, 0))
         _ => base
       }
     TStruct(bn, ba) =>
@@ -8029,6 +8152,16 @@ fn unify_tparams_m(
     TMutex(pe) =>
       match actual {
         TMutex(ae) => unify_tparams_m(pe, ae, subst, modes, 0)
+        _ => ()
+      }
+    TStrong(pe) =>
+      match actual {
+        TStrong(ae) => unify_tparams_m(pe, ae, subst, modes, 0)
+        _ => ()
+      }
+    TWeak(pe) =>
+      match actual {
+        TWeak(ae) => unify_tparams_m(pe, ae, subst, modes, 0)
         _ => ()
       }
     TStruct(pn, pargs) =>
@@ -8180,7 +8313,9 @@ fn ty_mismatch_only_unresolved(expected : Ty, found : Ty, exact : Bool) -> Bool 
     | (TFixedArray(fe), TFixedArray(ce))
     | (TOption(fe), TOption(ce))
     | (TChannel(fe), TChannel(ce))
-    | (TMutex(fe), TMutex(ce)) => ty_mismatch_only_unresolved(fe, ce, true)
+    | (TMutex(fe), TMutex(ce))
+    | (TStrong(fe), TStrong(ce))
+    | (TWeak(fe), TWeak(ce)) => ty_mismatch_only_unresolved(fe, ce, true)
     (TImmArray(fe), TImmArray(ce)) => ty_mismatch_only_unresolved(fe, ce, exact)
     (TResult(fo, fe), TResult(co, ce)) =>
       ty_mismatch_only_unresolved(fo, co, true) && ty_mismatch_only_unresolved(fe, ce, true)
@@ -8366,6 +8501,8 @@ fn ty_has_unresolved(t : Ty) -> Bool {
     TResult(ok, err) => ty_has_unresolved(ok) || ty_has_unresolved(err)
     TChannel(e) => ty_has_unresolved(e)
     TMutex(e) => ty_has_unresolved(e)
+    TStrong(e) => ty_has_unresolved(e)
+    TWeak(e) => ty_has_unresolved(e)
     TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
       let mut i = 0
       while i < args.length() {
@@ -8396,7 +8533,7 @@ fn ty_has_unresolved(t : Ty) -> Bool {
 ///|
 /// Returns true when `t` contains an unresolved `TError` inside a container or
 /// generic type whose runtime layout / drop mask is fixed inside the producer
-/// (`Array`, `FixedArray`, `ImmArray`, `Map`, `Channel`, `Mutex`, generic
+/// (`Array`, `FixedArray`, `ImmArray`, `Map`, `Channel`, `Mutex`, `Strong`, `Weak`, generic
 /// `TStruct`, generic `TEnum`, `TFn`, or bare `TError`) and therefore cannot
 /// be normalized post-hoc across a closure boundary. Top-level or nested
 /// `TOption` / `TResult` / `TTuple` whose only unresolved leaves are
@@ -8431,7 +8568,7 @@ fn ty_has_unnormalizable_unresolved(t : Ty) -> Bool {
       }
       false
     }
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       ty_has_unresolved(e)
     TMap(k, v) => ty_has_unresolved(k) || ty_has_unresolved(v)
     TStruct(_, args) | TEnum(_, args) => {
@@ -8559,7 +8696,7 @@ fn ty_prefer_concrete(a : Ty, b : Ty) -> Ty {
 fn ty_has_dyn(t : Ty) -> Bool {
   match t {
     TDynTrait(_) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) => ty_has_dyn(e)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => ty_has_dyn(e)
     TResult(a, b) | TMap(a, b) => ty_has_dyn(a) || ty_has_dyn(b)
     TTuple(es) | TStruct(_, es) | TEnum(_, es) => {
       let mut i = 0
@@ -8681,6 +8818,16 @@ fn ty_fill_unresolved(cur : Ty, exp : Ty) -> Ty {
     TMutex(ce) =>
       match exp {
         TMutex(ee) => TMutex(ty_fill_unresolved(ce, ee))
+        _ => cur
+      }
+    TStrong(ce) =>
+      match exp {
+        TStrong(ee) => TStrong(ty_fill_unresolved(ce, ee))
+        _ => cur
+      }
+    TWeak(ce) =>
+      match exp {
+        TWeak(ee) => TWeak(ty_fill_unresolved(ce, ee))
         _ => cur
       }
     _ => cur
@@ -8843,6 +8990,16 @@ fn ty_compat(expected : Ty, found : Ty) -> Bool {
         TMutex(e2) => ty_compat_eq(e1, e2)
         _ => false
       }
+    TStrong(e1) =>
+      match found {
+        TStrong(e2) => ty_compat_eq(e1, e2)
+        _ => false
+      }
+    TWeak(e1) =>
+      match found {
+        TWeak(e2) => ty_compat_eq(e1, e2)
+        _ => false
+      }
     TStruct(n1, a1) =>
       match found {
         TStruct(n2, a2) => {
@@ -8976,6 +9133,8 @@ fn ty_compat_eq(a : Ty, b : Ty) -> Bool {
       }
     TChannel(e1) => match b { TChannel(e2) => ty_compat_eq(e1, e2); _ => false }
     TMutex(e1) => match b { TMutex(e2) => ty_compat_eq(e1, e2); _ => false }
+    TStrong(e1) => match b { TStrong(e2) => ty_compat_eq(e1, e2); _ => false }
+    TWeak(e1) => match b { TWeak(e2) => ty_compat_eq(e1, e2); _ => false }
     TStruct(n1, a1) =>
       match b {
         TStruct(n2, a2) => {
@@ -9206,7 +9365,7 @@ fn tc_check_map_keys_in_ty_rec(
       tc_check_map_keys_in_ty_rec(tc, fn_key, k, sp, check_all_invalid, visited, active_exp_sz)
       tc_check_map_keys_in_ty_rec(tc, fn_key, v, sp, check_all_invalid, visited, active_exp_sz)
     }
-    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TImmArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       tc_check_map_keys_in_ty_rec(tc, fn_key, e, sp, check_all_invalid, visited, active_exp_sz)
     TResult(ok, err) => {
       tc_check_map_keys_in_ty_rec(tc, fn_key, ok, sp, check_all_invalid, visited, active_exp_sz)
@@ -9383,6 +9542,8 @@ fn is_send_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
     TWorld => true
     TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder => false
     TDynTrait(_) => false
+    // Single-threaded handles with unsynchronized control blocks.
+    TStrong(_) | TWeak(_) => false
     TParam(_) => false
     TImmArray(e) => is_send_ty(tc, e, visiting)
     TOption(e) => is_send_ty(tc, e, visiting)
@@ -11979,7 +12140,7 @@ fn ty_has_nested_unresolved(t : Ty) -> Bool {
 fn ty_has_materialized_unresolved(t : Ty) -> Bool {
   match t {
     TError => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TStrong(e) | TWeak(e) =>
       ty_has_materialized_unresolved(e)
     TMap(k, v) =>
       ty_has_materialized_unresolved(k) || ty_has_materialized_unresolved(v)
@@ -12017,7 +12178,7 @@ fn ty_has_materialized_unresolved(t : Ty) -> Bool {
 fn ty_is_pending_generic(t : Ty) -> Bool {
   match t {
     TStruct(_, args) | TEnum(_, args) => args.length() > 0 && ty_has_unresolved(t)
-    TOption(_) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) =>
+    TOption(_) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TStrong(_) | TWeak(_) =>
       ty_has_unresolved(t)
     TTuple(_) | TResult(_, _) => ty_has_materialized_unresolved(t)
     _ => false
@@ -13684,7 +13845,7 @@ fn check_let(
 fn ty_mentions_tparam(ty : Ty, tp : String) -> Bool {
   match ty {
     TParam(n) => n == tp
-    TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       ty_mentions_tparam(e, tp)
     TResult(ok_t, err_t) | TMap(ok_t, err_t) =>
       ty_mentions_tparam(ok_t, tp) || ty_mentions_tparam(err_t, tp)
@@ -15697,6 +15858,8 @@ pub fn ty_base_name(t : Ty) -> String {
     TMap(_, _) => "Map"
     TChannel(_) => "Channel"
     TMutex(_) => "Mutex"
+    TStrong(_) => "Strong"
+    TWeak(_) => "Weak"
     TStruct(name, _) => name
     TEnum(name, _) => name
     _ => ty_to_string(t)
@@ -16063,7 +16226,7 @@ fn check_extern_fn_call(
 pub fn ty_has_error(t : Ty) -> Bool {
   match t {
     TError => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       ty_has_error(e)
     TResult(a, b) | TMap(a, b) => ty_has_error(a) || ty_has_error(b)
     TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
@@ -17022,6 +17185,13 @@ fn qt_record_builtin_method_sig(
       } else {
         None
       }
+    TStrong(elem) | TWeak(elem) =>
+      if is_weak_method(oty, method_name) {
+        targs = [elem]
+        Some([])
+      } else {
+        None
+      }
     TAtomicInt =>
       if method_name == "load" {
         Some([])
@@ -17147,6 +17317,11 @@ fn qt_record_builtin_call_sig(
         match rty {
           TMutex(elem) => Some([elem])
           _ => Some([TError])
+        }
+      } else if is_weak_static_path(qual, mem) && tc_is_weak_builtin_name(tc, qual) {
+        match rty {
+          TStrong(elem) => Some([elem])
+          _ => Some([])
         }
       } else if qual == "AtomicInt" && mem == "new" {
         Some([TInt])
@@ -19240,7 +19415,7 @@ fn param_is_into_at(params : Array[Param], idx : Int) -> Bool {
 fn ty_contains_world_rec(tc : TypeChecker, t : Ty, visited : Array[String]) -> Bool {
   match t {
     TWorld => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       ty_contains_world_rec(tc, e, visited)
     TResult(a, b) | TMap(a, b) =>
       ty_contains_world_rec(tc, a, visited) || ty_contains_world_rec(tc, b, visited)
@@ -20509,7 +20684,7 @@ fn expr_is_pending_ident_arg(
 fn ty_has_tparam(t : Ty) -> Bool {
   match t {
     TParam(_) => true
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       ty_has_tparam(e)
     TResult(o, e) | TMap(o, e) => ty_has_tparam(o) || ty_has_tparam(e)
     TStruct(_, args) | TEnum(_, args) | TTuple(args) => {
@@ -20555,7 +20730,7 @@ fn collect_unbound_tparams_in_ty(
           out.push(tp)
         }
       }
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       collect_unbound_tparams_in_ty(e, type_params, subst, out)
     TResult(o, e) | TMap(o, e) => {
       collect_unbound_tparams_in_ty(o, type_params, subst, out)
@@ -24535,7 +24710,9 @@ fn check_method_call(
               "send a value of type `" + ty_to_string(elem) + "`",
             )
           }
-          if !is_explicit_move && !is_send_ty(tc, aty, []) {
+          if !check_weak_stays_local(tc, aty, expr_span(arg), "cannot send this value over `Channel`") &&
+            !is_explicit_move &&
+            !is_send_ty(tc, aty, []) {
             tc_err(
               tc,
               expr_span(arg),
@@ -24629,6 +24806,26 @@ fn check_method_call(
           Some(t) => t
           None => TUnit
         }
+      }
+    }
+    TStrong(elem) => {
+      if method_name == "get" {
+        check_no_args(tc, env, method_name, args, sp)
+        return elem
+      }
+      if method_name == "downgrade" {
+        check_no_args(tc, env, method_name, args, sp)
+        return TWeak(elem)
+      }
+    }
+    TWeak(elem) => {
+      if method_name == "upgrade" {
+        check_no_args(tc, env, method_name, args, sp)
+        return TOption(elem)
+      }
+      if method_name == "is_alive" {
+        check_no_args(tc, env, method_name, args, sp)
+        return TBool
       }
     }
     TAtomicInt => {
@@ -28869,7 +29066,11 @@ fn check_expr_inner(
               Some(e) if ty_has_unresolved(vty) && !ty_has_unresolved(e) && ty_compat(e, vty) => e
               _ => vty
             }
+            let _ = check_weak_stays_local(tc, final_inner, expr_span(args[0]), "cannot put this value in a `Mutex`")
             return TMutex(final_inner)
+          }
+          if is_weak_static_path(qual, mem) && tc_is_weak_builtin_name(tc, qual) {
+            return check_weak_static(tc, env, qual, mem, args, expected, sp)
           }
           if qual == "AtomicInt" && mem == "new" {
             let had_named = check_builtin_no_named_args(tc, env, args, "AtomicInt::new")
@@ -30776,7 +30977,9 @@ fn check_expr_inner(
             match env_lookup(env, cap.name) {
               Some(b) => {
                 checked.set(cap.name, true)
-                if cap.is_moved {
+                if check_weak_stays_local(tc, b.ty, cap.span, "cannot capture `" + cap.name + "` inside `spawn`") {
+                  ()
+                } else if cap.is_moved {
                   // Linear ownership transfer into spawned thread is allowed;
                   // inner check_expr will mark `cap.name` as moved in `env`.
                   ()
@@ -31772,6 +31975,8 @@ fn check_package_with_imports_mapped_plan_qt(
     pir_checked_fns: Map([]),
     call_targets: Map([]),
     call_type_args: Map([]),
+    holds_strong: Map([]),
+    uses_handles: false,
     call_arg_order: Map([]),
     mut_recv_calls: Map([]),
     record_analyze: record_analyze,
@@ -33801,6 +34006,7 @@ fn check_package_with_imports_mapped_plan_qt(
           if tc.record_types {
             qt_record_binding(tc, env, cd.span, "const", 0, cd.name, cty)
           }
+          let _ = check_weak_stays_local(tc, cty, cd.span, "top-level `" + cd.name + "` is visible to every thread")
           let vty = check_expr(tc, env, cd.value, Some(cty))
           if expr_has_move(cd.value) {
             let cms = move_state_new()
