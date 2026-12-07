@@ -140,7 +140,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 `Channel::new(cap)`; `send(v) -> Bool`; `recv() -> Option[T]` (None once closed and drained); `try_recv() -> Result[Option[T], Unit]`.
 
 ### Mutex | lock | §3.3 | Mutex[T]
-`Mutex::new(v)`; `with_lock(fn(v) { ... })`, or `lock()` / `set(v)` / `unlock()`.
+`Mutex::new(v)`; `with_lock(fn(v) { ... })` (result must not reach `v`), `update(fn(v) { ... })`, or `lock()` / `set(v)` / `unlock()` / `unlock(v)` (store + release); a struct with `mut` fields of `Send` or shareable-container type can be guarded.
 
 ### Strong | rc,owner,handle | §3.3 | Strong[T]
 Owning handle observed by `Weak[T]` (one thread, no IO): `let s = Strong::new(node)`; `get() -> T`; `downgrade() -> Weak[T]`. The last `Strong` clone going away kills its weak handles at once.

@@ -105,7 +105,7 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
     TMutex(_) =>
       if nargs == 0 && (m == "lock" || m == "unlock") {
         "Pion.Mutex." + m
-      } else if nargs == 1 && (m == "set" || m == "with_lock" || m == "unlock") {
+      } else if nargs == 1 && (m == "set" || m == "with_lock" || m == "unlock" || m == "update") {
         "Pion.Mutex." + m
       } else {
         ""
@@ -269,7 +269,7 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
       return m == "new" || m == "lock" || m == "unlock"
     }
     if nargs == 2 {
-      return m == "set" || m == "with_lock" || m == "unlock"
+      return m == "set" || m == "with_lock" || m == "unlock" || m == "update"
     }
     return false
   }
@@ -311,7 +311,8 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
 }
 
 ///|
-fn pir_emit_view_trim(g : QbeGen, obj_val : String) -> QbeVal {
+/// Loads a view's `(owner, data pointer, length)` from `+0`, `+8` and `+16`.
+fn pir_view_parts(g : QbeGen, obj_val : String) -> (String, String, String) {
   let owner = qbe_tmp(g)
   let pp = qbe_tmp(g)
   let bptr = qbe_tmp(g)
@@ -322,6 +323,12 @@ fn pir_emit_view_trim(g : QbeGen, obj_val : String) -> QbeVal {
   qbe_emit(g, bptr + " =l loadl " + pp)
   qbe_emit(g, lp + " =l add " + obj_val + ", 16")
   qbe_emit(g, blen + " =l loadl " + lp)
+  (owner, bptr, blen)
+}
+
+///|
+fn pir_emit_view_trim(g : QbeGen, obj_val : String) -> QbeVal {
+  let (owner, bptr, blen) = pir_view_parts(g, obj_val)
   let (fptr, nlen) = qbe_emit_view_trim_parts(g, bptr, blen)
   qval(qbe_emit_view_alloc(g, owner, fptr, nlen), TStrView)
 }
@@ -662,26 +669,34 @@ fn pir_emit_view_conc_builtin(
         qbe_emit(g, r + " =l call $pion_mutex_lock(l " + obj_val + ")")
         qbe_rc_inc(g, r, elem)
         qval(qbe_from_l(g, r, elem), raw_elem)
-      } else if m == "set" {
+      } else if m == "unlock" && arg_vals.length() == 1 {
+        qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
+        qval("0", TUnit)
+      } else if m == "set" || m == "unlock" {
+        // `m.unlock(v)` stores `v` and releases the lock in one runtime call.
         let vc = pir_coerce_borrowed(pe, qval(arg_vals[1], arg_tys[1]), elem, call_temps)
         let vl = qbe_as_l(g, qval(vc, elem))
         qbe_emit_deep_freeze(g, vl, elem)
-        qbe_emit(g, "call $pion_mutex_set(l " + obj_val + ", l " + vl + ")")
-        qval("0", TUnit)
-      } else if m == "unlock" {
-        qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
+        qbe_emit(g, "call $pion_mutex_" + if m == "set" { "set" } else { "set_and_unlock" } + "(l " + obj_val + ", l " + vl + ")")
         qval("0", TUnit)
       } else {
+        // `with_lock(f)` / `update(f)`: `f` borrows the guarded value under the lock.
         let cur_v = qbe_tmp(g)
         qbe_emit(g, cur_v + " =l call $pion_mutex_lock(l " + obj_val + ")")
         qbe_rc_inc(g, cur_v, elem)
-        let cur_typed = qbe_from_l(g, cur_v, elem)
-        let r = qbe_emit_closure_call_borrowed(g, arg_vals[1], true, [cur_typed], [elem], [false])
-        qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
-        let rty = pir_unqual_local_ty(g, ret_ty)
-        match rty {
-          TUnit => qval("0", TUnit)
-          _ => qval(qbe_from_l(g, r, rty), ret_ty)
+        let r = qbe_emit_closure_call_borrowed(g, arg_vals[1], true, [qbe_from_l(g, cur_v, elem)], [elem], [false])
+        if m == "update" {
+          let nl = qbe_as_l(g, qval(qbe_from_l(g, r, elem), elem))
+          qbe_emit_deep_freeze(g, nl, elem)
+          qbe_emit(g, "call $pion_mutex_set_and_unlock(l " + obj_val + ", l " + nl + ")")
+          qbe_rc_dec(g, nl, elem)
+          qval("0", TUnit)
+        } else {
+          qbe_emit(g, "call $pion_mutex_unlock(l " + obj_val + ")")
+          match pir_unqual_local_ty(g, ret_ty) {
+            TUnit => qval("0", TUnit)
+            rty => qval(qbe_from_l(g, r, rty), ret_ty)
+          }
         }
       }
     }
@@ -693,21 +708,16 @@ fn pir_emit_view_conc_builtin(
       let r = qbe_tmp(g)
       qbe_emit(g, r + " =l call $pion_atomic_new(l " + il + ")")
       qval(r, TAtomicInt)
-    } else if m == "load" {
-      let r64 = qbe_tmp(g)
-      let rw = qbe_tmp(g)
-      qbe_emit(g, r64 + " =l call $pion_atomic_load(l " + obj_val + ")")
-      qbe_emit(g, rw + " =w copy " + r64)
-      qval(rw, TInt)
     } else if m == "store" {
       let vl = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       qbe_emit(g, "call $pion_atomic_store(l " + obj_val + ", l " + vl + ")")
       qval("0", TUnit)
     } else {
-      let dl = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
+      // `load()` / `fetch_add(d)` return the (old) value as `Int`.
+      let dl = if m == "load" { "" } else { ", l " + qbe_as_l(g, qval(arg_vals[1], arg_tys[1])) }
       let r64 = qbe_tmp(g)
       let rw = qbe_tmp(g)
-      qbe_emit(g, r64 + " =l call $pion_atomic_fetch_add(l " + obj_val + ", l " + dl + ")")
+      qbe_emit(g, r64 + " =l call $pion_atomic_" + m + "(l " + obj_val + dl + ")")
       qbe_emit(g, rw + " =w copy " + r64)
       qval(rw, TInt)
     }
@@ -758,29 +768,11 @@ fn pir_emit_view_conc_builtin(
     } else if m == "subview" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
-      let owner = qbe_tmp(g)
-      let pp = qbe_tmp(g)
-      let bptr = qbe_tmp(g)
-      let lp = qbe_tmp(g)
-      let blen = qbe_tmp(g)
-      qbe_emit(g, owner + " =l loadl " + obj_val)
-      qbe_emit(g, pp + " =l add " + obj_val + ", 8")
-      qbe_emit(g, bptr + " =l loadl " + pp)
-      qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-      qbe_emit(g, blen + " =l loadl " + lp)
+      let (owner, bptr, blen) = pir_view_parts(g, obj_val)
       qval(qbe_emit_view_slice(g, owner, bptr, blen, al, bl), TStrView)
     } else if m == "trim" {
       if arg_vals.length() == 2 {
-        let owner = qbe_tmp(g)
-        let pp = qbe_tmp(g)
-        let bptr = qbe_tmp(g)
-        let lp = qbe_tmp(g)
-        let blen = qbe_tmp(g)
-        qbe_emit(g, owner + " =l loadl " + obj_val)
-        qbe_emit(g, pp + " =l add " + obj_val + ", 8")
-        qbe_emit(g, bptr + " =l loadl " + pp)
-        qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-        qbe_emit(g, blen + " =l loadl " + lp)
+        let (owner, bptr, blen) = pir_view_parts(g, obj_val)
         let (fptr, nlen) = qbe_emit_view_trim_chars_parts(g, bptr, blen, arg_vals[1])
         qval(qbe_emit_view_alloc(g, owner, fptr, nlen), TStrView)
       } else {
@@ -933,16 +925,7 @@ fn pir_emit_view_conc_builtin(
     } else if m == "subview" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
-      let owner = qbe_tmp(g)
-      let pp = qbe_tmp(g)
-      let bptr = qbe_tmp(g)
-      let lp = qbe_tmp(g)
-      let blen = qbe_tmp(g)
-      qbe_emit(g, owner + " =l loadl " + obj_val)
-      qbe_emit(g, pp + " =l add " + obj_val + ", 8")
-      qbe_emit(g, bptr + " =l loadl " + pp)
-      qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-      qbe_emit(g, blen + " =l loadl " + lp)
+      let (owner, bptr, blen) = pir_view_parts(g, obj_val)
       qval(qbe_emit_view_slice(g, owner, bptr, blen, al, bl), TBytesView)
     } else if m == "to_bytes" {
       let pp = qbe_tmp(g)

@@ -9532,6 +9532,35 @@ fn is_mutex_inner_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bo
         _ => tc_is_hashable_scalar_ty(tc, k) || is_vmap_key_ty(tc, k)
       }) &&
       (is_send_ty(tc, v, visiting) || is_mutex_inner_send(tc, v, visiting))
+    // A struct with `mut` fields is shareable under a lock when every field is
+    // `Send` or itself shareable: the `Mutex` freezes it on the way in, and every
+    // object later stored into one of its fields is frozen on insertion.
+    TStruct(name, args) => {
+      let key = ty_to_string(t)
+      if visiting.length() > 32 {
+        return false
+      }
+      if str_arr_contains(visiting, key) {
+        return true
+      }
+      match tc.structs.get(name) {
+        None => false
+        Some(sinfo) => {
+          let next_vis = visiting.copy()
+          next_vis.push(key)
+          let subst = make_subst(sinfo.decl.type_params, args)
+          let mut i = 0
+          while i < sinfo.field_tys.length() {
+            let fty = subst_ty(sinfo.field_tys[i], subst)
+            if !is_send_ty(tc, fty, next_vis) && !is_mutex_inner_send(tc, fty, next_vis) {
+              return false
+            }
+            i = i + 1
+          }
+          true
+        }
+      }
+    }
     _ => false
   }
 }
@@ -17184,12 +17213,15 @@ fn qt_record_builtin_method_sig(
         None
       }
     TMutex(elem) =>
-      if method_name == "lock" || method_name == "unlock" {
+      if method_name == "lock" || method_name == "unlock" && nargs == 0 {
         targs = [elem]
         Some([])
-      } else if method_name == "set" {
+      } else if method_name == "set" || method_name == "unlock" {
         targs = [elem]
         Some([elem])
+      } else if method_name == "update" {
+        targs = [elem]
+        Some([TFn([elem], elem)])
       } else {
         None
       }
@@ -24776,11 +24808,19 @@ fn check_method_call(
     }
     TMutex(elem) => {
       if method_name == "lock" {
+        if args.length() != 0 {
+          check_mutex_arity(tc, env, method_name, args, sp)
+        }
         check_mutex_access(tc, elem, sp)
         return elem
       }
-      if method_name == "set" {
-        if args.length() >= 1 {
+      if method_name == "set" || method_name == "unlock" {
+        // `m.unlock(v)` stores `v` and releases the lock in one step, so it is
+        // checked exactly like `m.set(v)`.
+        let want = if method_name == "set" { 1 } else { args.length() }
+        if args.length() != want || want > 1 {
+          check_mutex_arity(tc, env, method_name, args, sp)
+        } else if want == 1 {
           let aty = check_expr(tc, env, args[0], Some(elem))
           let _ = check_mutex_value(tc, env, args[0], ty_fill_unresolved(aty, elem))
           if !ty_compat(elem, aty) {
@@ -24788,7 +24828,7 @@ fn check_method_call(
               tc,
               sp,
               "E_TYPE_MISMATCH",
-              "`Mutex::set` value type mismatch",
+              "`Mutex::" + method_name + "` value type mismatch",
               ty_to_string(elem),
               ty_to_string(aty),
               "pass a value of type `" + ty_to_string(elem) + "`",
@@ -24797,19 +24837,42 @@ fn check_method_call(
         }
         return TUnit
       }
-      if method_name == "unlock" {
+      if method_name == "update" {
+        check_mutex_access(tc, elem, sp)
+        if args.length() != 1 {
+          check_mutex_arity(tc, env, method_name, args, sp)
+        } else {
+          let want = TFn([elem], elem)
+          let fty = check_expr(tc, env, args[0], Some(want))
+          if !ty_compat(want, fty) {
+            tc_err(
+              tc,
+              expr_span(args[0]),
+              "E_TYPE_MISMATCH",
+              "`Mutex::update` expects a function from the guarded value to its new value",
+              ty_to_string(want),
+              ty_to_string(fty),
+              "pass `fn(v : " + ty_to_string(elem) + ") -> " + ty_to_string(elem) + " { ... }`",
+            )
+          }
+        }
         return TUnit
       }
       if method_name == "with_lock" {
         check_mutex_access(tc, elem, sp)
-        if args.length() >= 1 {
+        if args.length() != 1 {
+          check_mutex_arity(tc, env, method_name, args, sp)
+        } else {
           let exp_ret = match expected {
             Some(t) => t
             None => TError
           }
           let fty = check_expr(tc, env, args[0], Some(TFn([elem], exp_ret)))
           match fty {
-            TFn(_, ret) => return ret
+            TFn(_, ret) => {
+              check_with_lock_ret(tc, elem, ret, expr_span(args[0]))
+              return ret
+            }
             _ => ()
           }
         }
