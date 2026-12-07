@@ -17149,3 +17149,176 @@ test "step3_w2b: named const jtbl across scalar int types, 200-arm dispatch, and
   let f_xu = j2_extract_fn(ssa_xu1, "export function w $pion_fn_disp_xu(")
   assert_true(f_xu.length() > 0 && f_xu.contains("$pion_const_XB"), "cross-unit derived const XB must keep global load in unit mode:\n" + f_xu)
 }
+
+///|
+test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and stub parity" {
+  let a_src =
+    #|pub struct BigPair {
+    #|  a : String
+    #|  b : String
+    #|  x : Int
+    #|  y : Int
+    #|}
+    #|pub fn loop_pure_sibling(items : Array[String]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    let k = pure_sibling(i)
+    #|    sum = sum + item.length() + k
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn loop_rec_sibling(items : Array[String]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let item = items[i]
+    #|    let k = rec_b(2)
+    #|    sum = sum + item.length() + k
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn rec_a(n : Int) -> Int {
+    #|  if n <= 0 { 0 } else { rec_b(n - 1) + 1 }
+    #|}
+    #|pub fn use_sib_agg(s : String, t : String) -> Int {
+    #|  let p = BigPair::{ a: s, b: t, x: 3, y: 4 }
+    #|  sum_pair(p)
+    #|}
+    #|pub fn use_sib_sv(s : String) -> Int {
+    #|  let sv = s.as_view()
+    #|  read_sv(sv)
+    #|}
+    #|pub fn esc_sib_id(s : String, t : String) -> BigPair {
+    #|  let p = BigPair::{ a: s, b: t, x: 3, y: 4 }
+    #|  id_pair(p)
+    #|}
+    #|pub fn esc_sib_match(s : String, t : String) -> BigPair {
+    #|  let p = BigPair::{ a: s, b: t, x: 3, y: 4 }
+    #|  match_pair(p)
+    #|}
+    #|pub fn esc_sib_cap(s : String, t : String) -> () -> Int {
+    #|  let p = BigPair::{ a: s, b: t, x: 3, y: 4 }
+    #|  cap_pair(p)
+    #|}
+    #|pub fn use_sib_clo(x : Int) -> Int {
+    #|  run_twice(fn(v : Int) { v + x }, 10)
+    #|}
+    #|fn local_wrap(f : (Int) -> Int, n : Int) -> Int {
+    #|  run_twice(f, n)
+    #|}
+    #|pub fn use_wrap_clo(x : Int) -> Int {
+    #|  local_wrap(fn(v : Int) { v + x }, 10)
+    #|}
+    #|pub fn esc_sib_clo(x : Int) -> (Int) -> Int {
+    #|  store_cb(fn(v : Int) { v + x })
+    #|}
+    #|pub fn esc_sib_clo_cap(x : Int) -> () -> Int {
+    #|  cap_cb(fn(v : Int) { v + x })
+    #|}
+  let b_src =
+    #|pub fn pure_sibling(n : Int) -> Int {
+    #|  helper2(n) + 1
+    #|}
+    #|pub fn helper2(n : Int) -> Int {
+    #|  n * 2
+    #|}
+    #|pub fn rec_b(n : Int) -> Int {
+    #|  if n <= 0 { 0 } else { rec_a(n - 1) + 1 }
+    #|}
+    #|pub fn sum_pair(p : BigPair) -> Int {
+    #|  p.a.length() + p.b.length() + p.x + p.y
+    #|}
+    #|pub fn read_sv(sv : StrView) -> Int {
+    #|  if sv.length() > 0 { sv.code_unit_at(0) } else { 0 }
+    #|}
+    #|pub fn id_pair(p : BigPair) -> BigPair {
+    #|  p
+    #|}
+    #|pub fn match_pair(p : BigPair) -> BigPair {
+    #|  match p {
+    #|    other => other
+    #|  }
+    #|}
+    #|pub fn cap_pair(p : BigPair) -> () -> Int {
+    #|  fn() { p.x }
+    #|}
+    #|pub fn run_twice(f : (Int) -> Int, n : Int) -> Int {
+    #|  f(n) + f(n + 1)
+    #|}
+    #|pub fn store_cb(f : (Int) -> Int) -> (Int) -> Int {
+    #|  f
+    #|}
+    #|pub fn cap_cb(f : (Int) -> Int) -> () -> Int {
+    #|  fn() { f(1) }
+    #|}
+  let prep_full = match cli_prepare_qbe_units("s3w2a_u", ["a.pion", "b.pion"], [a_src, b_src]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "prep_full failed: " + e); return }
+  }
+  let stub_b = emit_file_stub(prep_full.pkg.files[1])
+  let pr_a = parse_source("a.pion", a_src)
+  let pr_b = parse_source("b.pion", stub_b)
+  let prep_stub = match cli_prepare_qbe_units_selective(
+    "s3w2a_u",
+    [pr_a.file, pr_b.file],
+    [true, false],
+    prep_full.sigs_hash,
+    prep_full.const_units,
+    prep_full.const_init_order,
+    prep_full.unit_fn_effects,
+  ) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "prep_stub failed: " + e); return }
+  }
+  let ssa_full = emit_qbe_unit(prep_full, 0, true)
+  let ssa_stub = emit_qbe_unit(prep_stub, 0, true)
+  assert_true(ssa_full == ssa_stub, "full vs selective-stub unit SSA must be byte-identical")
+
+  // 1. Cross-file no_arr_mut positive (0 rc_inc) + cycle fail-closed (keeps rc_inc) + missing #feff fail-closed
+  let f_pure = j2_extract_fn(ssa_stub, "export function w $pion_fn_loop_pure_sibling(")
+  assert_true(f_pure.length() > 0 && !f_pure.contains("call $pion_rc_inc"), "loop_pure_sibling must eliminate cross-file RC:\n" + f_pure)
+  let f_rec = j2_extract_fn(ssa_stub, "export function w $pion_fn_loop_rec_sibling(")
+  assert_true(f_rec.length() > 0 && f_rec.contains("call $pion_rc_inc"), "mutual recursion across files must fail-closed:\n" + f_rec)
+  let prep_empty = PreparedPackage::{ ..prep_stub, unit_fn_effects: Map([]) }
+  let ssa_empty = emit_qbe_unit(prep_empty, 0, true)
+  let f_empty = j2_extract_fn(ssa_empty, "export function w $pion_fn_loop_pure_sibling(")
+  assert_true(f_empty.contains("call $pion_rc_inc"), "missing unit_fn_effects must fail-closed:\n" + f_empty)
+
+  // 2. Cross-file 24 B stack aggregate (struct + StrView) positive (0 heap alloc) + 3 escape negatives (heap alloc)
+  let f_agg = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_sib_agg(")
+  assert_true(f_agg.length() > 0 && f_agg.contains("alloc8 ") && !f_agg.contains("call $pion_alloc"), "use_sib_agg must stack-allocate BigPair:\n" + f_agg)
+  let f_sv = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_sib_sv(")
+  assert_true(f_sv.length() > 0 && f_sv.contains("alloc8 ") && !f_sv.contains("call $pion_alloc"), "use_sib_sv must stack-allocate StrView:\n" + f_sv)
+  let agg_negs : Array[String] = ["esc_sib_id", "esc_sib_match", "esc_sib_cap"]
+  let mut ni = 0
+  while ni < agg_negs.length() {
+    let f = j2_extract_fn(ssa_stub, "export function l $pion_fn_" + agg_negs[ni] + "(")
+    assert_true(f.length() > 0 && f.contains("call $pion_alloc"), agg_negs[ni] + " must heap-allocate escaping BigPair:\n" + f)
+    ni = ni + 1
+  }
+
+  // 3. Cross-file 24 B stack closure (direct + transitive local wrapper) positive + 2 escape negatives
+  let f_clo = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_sib_clo(")
+  assert_true(f_clo.length() > 0 && f_clo.contains("alloc8 ") && !f_clo.contains("call $pion_alloc"), "use_sib_clo must stack-allocate closure:\n" + f_clo)
+  let f_wclo = j2_extract_fn(ssa_stub, "export function w $pion_fn_use_wrap_clo(")
+  assert_true(f_wclo.length() > 0 && f_wclo.contains("alloc8 ") && !f_wclo.contains("call $pion_alloc"), "use_wrap_clo must stack-allocate closure through local_wrap:\n" + f_wclo)
+  let clo_negs : Array[String] = ["esc_sib_clo", "esc_sib_clo_cap"]
+  ni = 0
+  while ni < clo_negs.length() {
+    let f = j2_extract_fn(ssa_stub, "export function l $pion_fn_" + clo_negs[ni] + "(")
+    assert_true(f.length() > 0 && f.contains("call $pion_alloc"), clo_negs[ni] + " must heap-allocate escaping closure:\n" + f)
+    ni = ni + 1
+  }
+
+  // 4. Editing b.pion so sum_pair escapes p must invalidate sigs_hash!
+  let b_src_esc = b_src.replace("p.a.length() + p.b.length() + p.x + p.y", "let q = id_pair(p)\n  q.x")
+  let prep_esc = match cli_prepare_qbe_units("s3w2a_u", ["a.pion", "b.pion"], [a_src, b_src_esc]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "prep_esc failed: " + e); return }
+  }
+  assert_true(prep_full.sigs_hash != prep_esc.sigs_hash, "making sibling agg param escape must invalidate sigs_hash")
+}
