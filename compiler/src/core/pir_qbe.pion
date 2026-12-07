@@ -5837,44 +5837,43 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
 }
 
 ///|
-/// Resolves an array-path borrow anchor `(anchor, has_mut_field, mut_root)` for
-/// Fusion 3 block-scoped borrowed `arr[idx]`. Empty `anchor` disables borrowing.
-fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String) {
+/// Resolves an array-path borrow anchor `(anchor, has_mut_field, mut_root, single_only)`
+/// for Fusion 3 block-scoped borrowed `arr[idx]`. Empty `anchor` disables borrowing.
+fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String, Bool) {
   match pir_borrowable_let_anchor(pe, e) {
-    Some(anc) => return (anc, false, "")
+    Some(anc) => return (anc, false, "", false)
     None => ()
   }
   let g = pe.g
   match e {
     LVar(v, _) =>
-      if pe.mut_vars.contains(v) && !pe.mut_param_set.contains(v) &&
-        !g.boxed_mut_vars.contains(v) && !pe.flat_elem_ptrs.contains(v) &&
-        !pe.ephemeral_borrows.contains(v) && pe.slots.contains(v) {
-        (v, false, v)
+      if (pe.mut_vars.contains(v) || pe.mut_param_set.contains(v)) && !pe.flat_elem_ptrs.contains(v) && !pe.ephemeral_borrows.contains(v) {
+        if !pe.mut_param_set.contains(v) && !g.boxed_mut_vars.contains(v) && pe.slots.contains(v) {
+          (v, false, v, false)
+        } else if pe.mut_param_set.contains(v) || g.boxed_mut_vars.contains(v) {
+          (v, true, v, true)
+        } else {
+          ("", false, "", false)
+        }
       } else {
-        ("", false, "")
+        ("", false, "", false)
       }
     LField(obj, fname, sty, _) => {
       match obj {
-        LVar(vn, _) =>
-          if pe.flat_elem_ptrs.contains(vn) || pe.flat_field_vals.contains(vn + "." + fname) {
-            return ("", false, "")
-          }
+        LVar(vn, _) if pe.flat_elem_ptrs.contains(vn) || pe.flat_field_vals.contains(vn + "." + fname) =>
+          return ("", false, "", false)
         _ => ()
       }
-      match pir_packed_val_info(g, sty) {
-        Some(_) => return ("", false, "")
-        None => ()
-      }
-      let (anc, _, mv) = pir_arr_borrow_anchor(pe, obj)
-      if anc.length() > 0 { (anc, true, mv) } else { ("", false, "") }
+      if pir_packed_val_info(g, sty) is Some(_) { return ("", false, "", false) }
+      let (anc, _, mv, so) = pir_arr_borrow_anchor(pe, obj)
+      if anc.length() > 0 { (anc, true, mv, so) } else { ("", false, "", false) }
     }
     LTupleGet(obj, _, tty) =>
-      match pir_packed_val_info(g, tty) {
-        Some(_) => ("", false, "")
-        None => pir_arr_borrow_anchor(pe, obj)
+      if pir_packed_val_info(g, tty) is Some(_) { ("", false, "", false) } else {
+        let (anc, hm, mv, so) = pir_arr_borrow_anchor(pe, obj)
+        if anc.length() > 0 && !so { (anc, hm, mv, false) } else { ("", false, "", false) }
       }
-    _ => ("", false, "")
+    _ => ("", false, "", false)
   }
 }
 
@@ -5924,7 +5923,12 @@ fn pir_clear_flat_field_vals(pe : PirEmit, keys : Array[String]) -> Unit {
 fn pir_clear_ephemeral_borrows(pe : PirEmit, names : Array[String]) -> Unit {
   let mut i = 0
   while i < names.length() {
-    pe.ephemeral_borrows.remove(names[i])
+    let nm = names[i]
+    if starts_with_str(nm, "__pin:") {
+      pe.pinned_borrow_anchors.remove(nm.slice(6, nm.length()))
+    } else {
+      pe.ephemeral_borrows.remove(nm)
+    }
     i = i + 1
   }
 }
@@ -6136,10 +6140,7 @@ fn pir_emit_stmts_seq(
               if pir_needs_rc(g, flat_ty) {
                 match args[0] {
                   AVal(ae) => {
-                    let (anchor, has_mut_field, mut_root) = match pir_borrowable_let_anchor(pe, ae) {
-                      Some(anc) => (anc, false, "")
-                      None => pir_arr_borrow_anchor(pe, ae)
-                    }
+                    let (anchor, has_mut_field, mut_root, single_only) = pir_arr_borrow_anchor(pe, ae)
                     if anchor.length() > 0 {
                       let (base_kind, ety) = match l_expr_ty(ae) {
                         TArray(e) => (1, e)
@@ -6150,22 +6151,28 @@ fn pir_emit_stmts_seq(
                       if base_kind != 0 &&
                         !qbe_needs_untyped_option_norm(g, ety, flat_ty) &&
                         !qbe_needs_untyped_result_norm(g, ety, flat_ty) {
-                        let akind = if has_mut_field { base_kind | 4 } else { base_kind }
                         let last_u = pir_block_last_mention_cached(stmts, i + 1, tail, tmp, mention_cache)
-                        let scan_end = if last_u < 0 { i + 1 } else if last_u < stmts.length() { last_u + 1 } else { stmts.length() }
-                        let scan_tail = if last_u == stmts.length() { tail } else { None }
-                        let bvis = match borrow_vis { Some(v) => v; None => { let v : Array[String] = []; borrow_vis = Some(v); v } }
-                        let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96]; borrow_st = Some(s); s } }
-                        bst[0] = 0
-                        bst[1] = 96
-                        if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, bvis, bst) {
-                          if !starts_with_str(anchor, "__") {
-                            pe.pinned_borrow_anchors.set(anchor, true)
+                        let is_single = (last_u == i + 1 && i + 1 < stmts.length() && match stmts[i + 1] { LSIf(_, _, _, _, _) => false; LSMatch(_, _, _, _, _) => false; LSLoop(_) => false; _ => true }) ||
+                          (last_u == stmts.length() && i + 1 == stmts.length()) || last_u < 0
+                        if !single_only || is_single {
+                          let akind = (if has_mut_field { base_kind | 4 } else { base_kind }) | (if is_single { 8 } else { 0 })
+                          let scan_end = if last_u < 0 { i + 1 } else if last_u < stmts.length() { last_u + 1 } else { stmts.length() }
+                          let scan_tail = if last_u == stmts.length() { tail } else { None }
+                          let bvis = match borrow_vis { Some(v) => v; None => { let v : Array[String] = []; borrow_vis = Some(v); v } }
+                          let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
+                          bst[0] = 0
+                          bst[1] = 96
+                          bst[2] = 0
+                          if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, bvis, bst) {
+                            if !starts_with_str(anchor, "__") && !pe.pinned_borrow_anchors.contains(anchor) {
+                              pe.pinned_borrow_anchors.set(anchor, true)
+                              eph_cleanup.push("__pin:" + anchor)
+                            }
+                            pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
+                            eph_cleanup.push(tmp)
+                            did_flat_peep = true
+                            i = i + 1
                           }
-                          pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                          eph_cleanup.push(tmp)
-                          did_flat_peep = true
-                          i = i + 1
                         }
                       }
                     }
