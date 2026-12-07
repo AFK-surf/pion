@@ -1,0 +1,428 @@
+///| std/os + std/proc inherit-mode cross-process E2E (POSIX + Windows).
+///| `drive <tmp_dir> <unicode_arg>` re-runs this executable in child modes
+///| through `std/proc` and checks every round trip; the other modes are those
+///| children.
+import "os"
+import "proc"
+
+extern "C" fn c_signal_group(sig : Int) -> Int = "pion_os_test_signal_group"
+
+fn hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef".to_bytes()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int()
+    sb.write_byte(digits[v / 16])
+    sb.write_byte(digits[v % 16])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn check(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic("os e2e FAIL: " + what)
+  }
+}
+
+fn self_exe(w : World) -> String {
+  match os::current_exe(w) {
+    Ok(p) => p
+    Err(e) => panic("current_exe: " + e)
+  }
+}
+
+fn spawn_self(w : World, args : Array[String], opts : proc::SpawnOptions) -> proc::Child {
+  let argv = [self_exe(w)]
+  let mut i = 0
+  while i < args.length() {
+    argv.push(args[i])
+    i = i + 1
+  }
+  match proc::child_spawn(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => panic("spawn " + args[0] + ": " + e)
+  }
+}
+
+fn drain(w : World, c : proc::Child) -> String {
+  let sb = StringBuilder()
+  while true {
+    match proc::child_read_stdout(w, c, 65536) {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => ()
+      Err(e) => panic("read stdout: " + e)
+    }
+  }
+  sb.to_string().replace("\r", "")
+}
+
+fn finish(w : World, c : proc::Child) -> Int {
+  let code = match proc::child_wait(w, c) {
+    Ok(proc::ExitStatus::Exited(n)) => n
+    Ok(proc::ExitStatus::Signaled(s)) => 1000 + s
+    Err(e) => panic("wait: " + e)
+  }
+  proc::child_close(w, c)
+  code
+}
+
+/// Runs a child mode with no stdin and returns (stdout, exit code).
+fn run_self(w : World, args : Array[String], opts : proc::SpawnOptions) -> (String, Int) {
+  let c = spawn_self(w, args, opts)
+  proc::child_close_stdin(w, c)
+  let out = drain(w, c)
+  (out, finish(w, c))
+}
+
+fn stdin_digest(b : Bytes) -> String {
+  let mut sum = 0
+  let mut i = 0
+  while i < b.length() {
+    sum = (sum * 31 + b[i].to_int() + 1) % 1000000007
+    i = i + 1
+  }
+  let head_len = if b.length() < 8 { b.length() } else { 8 }
+  let head = Bytes::new(head_len)
+  let mut j = 0
+  while j < head_len {
+    head[j] = b[j]
+    j = j + 1
+  }
+  "len=" + b.length().to_string() + " sum=" + sum.to_string() + " head=" + hex(head)
+}
+
+fn env_line(w : World, key : String) -> String {
+  match env_get(w, key) {
+    Some(v) => key + "=set:" + hex(v.to_bytes())
+    None => key + "=none"
+  }
+}
+
+fn signal_of_group_event() -> Int {
+  // POSIX: kill(0, SIGTERM). Windows: Ctrl+Break on the private console -> SIGINT.
+  if os::is_windows() { os::SIGINT } else { os::SIGTERM }
+}
+
+fn drive(w : World, tmp : String, unicode_arg : String) -> Unit {
+  let win = os::is_windows()
+  // 1. Runtime argv / env_get see real UTF-8 from the launching shell.
+  check(unicode_arg == "参数 ✓ ü", "argv from shell: " + unicode_arg)
+  match env_get(w, "PION_OS_E2E_SHELL") {
+    Some(v) => check(v == "环境 ✓ ü", "env from shell: " + v)
+    None => check(false, "env from shell missing")
+  }
+
+  // 2. env_set / env_unset are visible to env_get here and to children.
+  match os::env_set(w, "PION_OS_E2E_PARENT", "父 ✓") {
+    Ok(_) => ()
+    Err(e) => check(false, "env_set parent: " + e)
+  }
+  match os::env_set(w, "PION_OS_E2E_GONE", "should vanish") {
+    Ok(_) => ()
+    Err(e) => check(false, "env_set gone: " + e)
+  }
+  match os::env_set(w, "PION_OS_E2E_PEMPTY", "") {
+    Ok(_) => ()
+    Err(e) => check(false, "env_set empty: " + e)
+  }
+  check(env_get(w, "PION_OS_E2E_PARENT") == Some("父 ✓"), "env_get after env_set")
+  check(env_get(w, "PION_OS_E2E_PEMPTY") == Some(""), "empty value is Some(\"\")")
+  check(env_get(w, "PION_OS_E2E_NEVER_SET_XYZ") is None, "unset value is None")
+  let env_opts = proc::spawn_options()
+  env_opts.env_set.set("PION_OS_E2E_U", "值 ✓ ü")
+  env_opts.env_set.set("PION_OS_E2E_EMPTY", "")
+  env_opts.env_unset.push("PION_OS_E2E_GONE")
+  let (env_out, env_code) = run_self(w, ["echo-env"], env_opts)
+  check(env_code == 0, "echo-env exit " + env_code.to_string())
+  let env_expect = [
+    "PION_OS_E2E_U=set:" + hex("值 ✓ ü".to_bytes()),
+    "PION_OS_E2E_EMPTY=set:",
+    "PION_OS_E2E_PARENT=set:" + hex("父 ✓".to_bytes()),
+    "PION_OS_E2E_PEMPTY=set:",
+    "PION_OS_E2E_GONE=none",
+  ]
+  check(env_out == env_expect.join("\n") + "\n", "child env:\n" + env_out)
+  match os::env_unset(w, "PION_OS_E2E_PARENT") {
+    Ok(_) => ()
+    Err(e) => check(false, "env_unset: " + e)
+  }
+  check(env_get(w, "PION_OS_E2E_PARENT") is None, "env_get after env_unset")
+
+  // 3. argv round trip through std/proc quoting and the runtime parser.
+  let tricky = [
+    "中文 空格",
+    "q\"uote",
+    "back\\slash\\",
+    "tail\\\\",
+    "",
+    "a b\\\"c",
+    "%PATH%",
+    "^&|<>",
+    "  lead",
+  ]
+  let echo_args = ["echo-args"]
+  let mut i = 0
+  while i < tricky.length() {
+    echo_args.push(tricky[i])
+    i = i + 1
+  }
+  let (args_out, args_code) = run_self(w, echo_args, proc::spawn_options())
+  check(args_code == 0, "echo-args exit")
+  let args_expect = StringBuilder()
+  i = 0
+  while i < tricky.length() {
+    args_expect.write_string("[" + hex(tricky[i].to_bytes()) + "]\n")
+    i = i + 1
+  }
+  check(args_out == args_expect.to_string(), "argv round trip:\n" + args_out)
+
+  // 4. Raw binary stdin: NUL, CR LF, Ctrl+Z and 0xFF survive; large input grows.
+  let data = Bytes::new(300000)
+  let prefix = [0, 13, 10, 26, 255, 13, 0, 10]
+  i = 0
+  while i < data.length() {
+    let v = if i < prefix.length() { prefix[i] } else { (i * 31) % 251 }
+    data[i] = v.to_byte()
+    i = i + 1
+  }
+  let sc = spawn_self(w, ["stdin-digest"], proc::spawn_options())
+  let mut off = 0
+  while off < data.length() {
+    let end = if off + 65536 < data.length() { off + 65536 } else { data.length() }
+    let chunk = Bytes::new(end - off)
+    let mut k = 0
+    while k < end - off {
+      chunk[k] = data[off + k]
+      k = k + 1
+    }
+    let mut sent = 0
+    while sent < chunk.length() {
+      let rest = Bytes::new(chunk.length() - sent)
+      let mut r = 0
+      while r < rest.length() {
+        rest[r] = chunk[sent + r]
+        r = r + 1
+      }
+      match proc::child_write_stdin(w, sc, rest) {
+        Ok(n) => sent = sent + n
+        Err(e) => check(false, "write stdin: " + e)
+      }
+    }
+    off = end
+  }
+  proc::child_close_stdin(w, sc)
+  let stdin_out = drain(w, sc)
+  check(finish(w, sc) == 0, "stdin-digest exit")
+  check(stdin_out == stdin_digest(data) + "\n", "binary stdin: " + stdin_out)
+  let (empty_out, _) = run_self(w, ["stdin-digest"], proc::spawn_options())
+  check(empty_out == "len=0 sum=0 head=\n", "empty stdin: " + empty_out)
+
+  // 5. current_exe agrees across processes; pid differs.
+  let (exe_out, _) = run_self(w, ["exe"], proc::spawn_options())
+  check(exe_out == self_exe(w) + "\n", "child current_exe: " + exe_out)
+  check(fs_exists(w, self_exe(w)), "current_exe exists")
+  let (pid_out, _) = run_self(w, ["pid"], proc::spawn_options())
+  check(pid_out != os::pid(w).to_string() + "\n" && pid_out.length() > 1, "child pid: " + pid_out)
+
+  // 6. isatty: pipes are not terminals, a PTY / ConPTY is.
+  let (tty_out, _) = run_self(w, ["tty"], proc::spawn_options())
+  check(tty_out == "TTY=000\n", "isatty over pipes: " + tty_out)
+  let pty = match proc::pty_spawn(w, [self_exe(w), "tty"], 80, 24, proc::spawn_options()) {
+    Ok(p) => p
+    Err(e) => panic("pty_spawn: " + e)
+  }
+  let pty_sb = StringBuilder()
+  while !pty_sb.to_string().contains("TTY=111") {
+    match proc::pty_read_timeout(w, pty, 4096, 10000) {
+      Ok(proc::ReadChunk::Data(b)) => pty_sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => break
+      Err(_) => break
+    }
+  }
+  check(pty_sb.to_string().contains("TTY=111"), "isatty under a PTY: " + pty_sb.to_string())
+  let _ = proc::pty_kill_tree(w, pty)
+  let _ = proc::pty_wait(w, pty)
+  proc::pty_close(w, pty)
+
+  // 7. chdir into a Unicode directory; relative paths follow.
+  let here = match os::cwd(w) {
+    Ok(d) => d
+    Err(e) => panic("cwd: " + e)
+  }
+  let udir = tmp + "/目录 ü"
+  check(fs_mkdir_p(w, udir), "mkdir unicode dir")
+  match os::chdir(w, udir) {
+    Ok(_) => ()
+    Err(e) => check(false, "chdir unicode: " + e)
+  }
+  let now = match os::cwd(w) {
+    Ok(d) => d
+    Err(e) => panic("cwd after chdir: " + e)
+  }
+  check(now.ends_with("目录 ü"), "cwd after chdir: " + now)
+  check(fs_write(w, "rel.txt", "x") is Ok(_), "relative write")
+  check(fs_exists(w, udir + "/rel.txt"), "relative write landed in the new cwd")
+  match os::chdir(w, here) {
+    Ok(_) => ()
+    Err(e) => check(false, "chdir back: " + e)
+  }
+
+  // 8. A real termination event reaches an installed handler.
+  // POSIX SIGINT to the process group, Windows Ctrl+Break: both map to SIGINT.
+  let (sig_out, sig_code) = run_self(w, ["sig-self"], proc::spawn_options())
+  check(sig_out == "SIG=2\n", "sig-self output: " + sig_out)
+  check(sig_code == 130, "sig-self exit " + sig_code.to_string())
+
+  // 9. Supervisor pattern: inherit-mode child + termination -> cleanup -> 128 + sig.
+  let want = signal_of_group_event()
+  let ready = tmp + "/sleeper.ready"
+  let (sup_out, sup_code) = run_self(w, ["supervise", ready], proc::spawn_options())
+  let sup_expect = "child got " + want.to_string() + "\ncleanup sig=" + want.to_string() + " child=" + os::exit_code_for_signal(want).to_string() + "\n"
+  check(sup_out == sup_expect, "supervise output:\n" + sup_out)
+  check(sup_code == os::exit_code_for_signal(want), "supervise exit " + sup_code.to_string())
+
+  // 10. exec_inherit: the child writes straight to our stdout / stderr and reads our stdin.
+  io_println(w, "before-inherit")
+  match proc::exec_inherit(w, [self_exe(w), "inherit-child"], proc::spawn_options()) {
+    Ok(proc::ExitStatus::Exited(n)) => check(n == 7, "exec_inherit exit " + n.to_string())
+    Ok(proc::ExitStatus::Signaled(s)) => check(false, "exec_inherit signal " + s.to_string())
+    Err(e) => check(false, "exec_inherit: " + e)
+  }
+  io_println(w, "after-inherit")
+  let _ = win
+}
+
+fn sleeper(w : World, ready : String) -> Int {
+  match os::install_terminate_handler(w) {
+    Ok(_) => ()
+    Err(e) => panic("install: " + e)
+  }
+  check(fs_write(w, ready, "1") is Ok(_), "write ready file")
+  let s = os::wait_terminated(w, -1)
+  io_println(w, "child got " + s.to_string())
+  os::exit_code_for_signal(s)
+}
+
+fn supervise(w : World, ready : String) -> Int {
+  match os::install_terminate_handler(w) {
+    Ok(_) => ()
+    Err(e) => panic("install: " + e)
+  }
+  let child = match proc::child_spawn_inherit(w, [self_exe(w), "sleeper", ready], proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("child_spawn_inherit: " + e)
+  }
+  let mut polls = 0
+  while !fs_exists(w, ready) && polls < 1000 {
+    let _ = os::wait_terminated(w, 10)
+    polls = polls + 1
+  }
+  check(fs_exists(w, ready), "sleeper became ready")
+  check(c_signal_group(os::SIGTERM) == 0, "deliver group termination event")
+  // Wait for the signal, give the child up to ~5 s to exit on its own, then stop the tree.
+  let sig = os::wait_terminated(w, 10000)
+  let mut status : Option[proc::ExitStatus] = None
+  let mut waited = 0
+  while status is None {
+    match proc::child_try_wait(w, child) {
+      Ok(Some(st)) => status = Some(st)
+      Ok(None) =>
+      if waited >= 500 {
+        let _ = proc::child_terminate_tree(w, child)
+        status = match proc::child_wait(w, child) {
+          Ok(st) => Some(st)
+          Err(e) => panic("wait after terminate: " + e)
+        }
+      } else {
+        sleep_ms(w, 10)
+        waited = waited + 1
+      }
+      Err(e) => panic("try_wait: " + e)
+    }
+  }
+  proc::child_close(w, child)
+  let child_desc = match status {
+    Some(proc::ExitStatus::Exited(n)) => n.to_string()
+    Some(proc::ExitStatus::Signaled(s)) => "signal " + s.to_string()
+    None => "?"
+  }
+  io_println(w, "cleanup sig=" + sig.to_string() + " child=" + child_desc)
+  os::exit_code_for_signal(sig)
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  let mode = if args.length() > 1 { args[1] } else { "" }
+  if mode == "drive" {
+    drive(w, args[2], args[3])
+    io_println(w, "std_os_e2e ok")
+    return 0
+  }
+  if mode == "echo-args" {
+    let mut i = 2
+    while i < args.length() {
+      io_println(w, "[" + hex(args[i].to_bytes()) + "]")
+      i = i + 1
+    }
+    return 0
+  }
+  if mode == "echo-env" {
+    io_println(w, env_line(w, "PION_OS_E2E_U"))
+    io_println(w, env_line(w, "PION_OS_E2E_EMPTY"))
+    io_println(w, env_line(w, "PION_OS_E2E_PARENT"))
+    io_println(w, env_line(w, "PION_OS_E2E_PEMPTY"))
+    io_println(w, env_line(w, "PION_OS_E2E_GONE"))
+    return 0
+  }
+  if mode == "stdin-digest" {
+    match os::stdin_read_all_bytes(w) {
+      Ok(b) => io_println(w, stdin_digest(b))
+      Err(e) => panic("stdin_read_all_bytes: " + e)
+    }
+    return 0
+  }
+  if mode == "exe" {
+    io_println(w, self_exe(w))
+    return 0
+  }
+  if mode == "pid" {
+    io_println(w, os::pid(w).to_string())
+    return 0
+  }
+  if mode == "tty" {
+    let t = fn(fd : Int) -> String { if os::isatty(w, fd) { "1" } else { "0" } }
+    io_println(w, "TTY=" + t(0) + t(1) + t(2))
+    return 0
+  }
+  if mode == "sig-self" {
+    match os::install_terminate_handler(w) {
+      Ok(_) => ()
+      Err(e) => panic("install: " + e)
+    }
+    check(c_signal_group(os::SIGINT) == 0, "deliver group interrupt event")
+    let s = os::wait_terminated(w, 10000)
+    io_println(w, "SIG=" + s.to_string())
+    return os::exit_code_for_signal(s)
+  }
+  if mode == "sleeper" {
+    return sleeper(w, args[2])
+  }
+  if mode == "supervise" {
+    return supervise(w, args[2])
+  }
+  if mode == "inherit-child" {
+    let input = match os::stdin_read_all_bytes(w) {
+      Ok(b) => b.to_string()
+      Err(e) => panic("inherit stdin: " + e)
+    }
+    io_println(w, "INHERIT_IN=" + input)
+    io_eprintln(w, "INHERIT_ERR")
+    return 7
+  }
+  io_eprintln(w, "unknown mode: " + mode)
+  2
+}

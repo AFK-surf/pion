@@ -416,3 +416,76 @@ test "real PTY: tty check, stty size + pty_resize, interactive echo, clean EOF, 
   }
   c_proc_close(p2.handle)
 }
+
+test "inherit mode: exec_inherit exit codes, no pipes, terminate_tree, spawn errors" {
+  let win = is_windows()
+  // The child shares the test binary's stdio: it must stay silent.
+  let exit7 = if win { ["cmd.exe", "/d", "/c", "exit /b 7"] } else { ["/bin/sh", "-c", "exit 7"] }
+  match exec_inherit_impl(exit7, spawn_options()) {
+    Ok(ExitStatus::Exited(code)) => debug_assert(code == 7, "exit code 7, got " + code.to_string())
+    Ok(ExitStatus::Signaled(s)) => debug_assert(false, "unexpected signal " + s.to_string())
+    Err(e) => debug_assert(false, "exec_inherit failed: " + e)
+  }
+  // Exit code 5 comes from the env var, and only when the cwd is the root.
+  let env_check = if win {
+    ["cmd.exe", "/d", "/c", "if", "exist", "Windows", "exit", "/b", "%PION_INHERIT_CODE%"]
+  } else {
+    ["/bin/sh", "-c", "[ \"$(pwd -P)\" = \"$(cd / && pwd -P)\" ] && exit \"$PION_INHERIT_CODE\"; exit 9"]
+  }
+  let opts = SpawnOptions::{
+    cwd: if win { "C:\\" } else { "/" },
+    env_set: Map::new(),
+    env_unset: [],
+    clear_env: false,
+  }
+  opts.env_set.set("PION_INHERIT_CODE", "5")
+  match exec_inherit_impl(env_check, opts) {
+    Ok(ExitStatus::Exited(code)) => debug_assert(code == 5, "env/cwd honored, got " + code.to_string())
+    Ok(ExitStatus::Signaled(s)) => debug_assert(false, "unexpected signal " + s.to_string())
+    Err(e) => debug_assert(false, "exec_inherit env/cwd failed: " + e)
+  }
+  match exec_inherit_impl(["/nonexistent/pion-proc-missing-bin-xyz"], spawn_options()) {
+    Ok(_) => debug_assert(false, "missing executable must fail")
+    Err(e) => debug_assert(e.length() > 0, "missing executable error")
+  }
+  match exec_inherit_impl([], spawn_options()) {
+    Ok(_) => debug_assert(false, "empty argv must fail")
+    Err(e) => debug_assert(e.length() > 0, "empty argv error")
+  }
+  let sleeper = if win {
+    ["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >NUL"]
+  } else {
+    ["/bin/sh", "-c", "exec sleep 30"]
+  }
+  let c = match child_spawn_mode(sleeper, spawn_options(), true) {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, "child_spawn_inherit failed: " + e)
+      return
+    }
+  }
+  debug_assert(child_pid(c) > 0, "pid > 0")
+  match read_stream_impl(c.handle, 0, 64, 0) {
+    Ok(ReadChunk::Eof) => ()
+    _ => debug_assert(false, "inherit child has no stdout pipe: Eof")
+  }
+  match write_stream_impl(c.handle, "x".to_bytes()) {
+    Ok(_) => debug_assert(false, "inherit child has no stdin pipe")
+    Err(e) => debug_assert(e.length() > 0, "stdin write error")
+  }
+  match wait_impl(c.handle, 0) {
+    Ok(None) => ()
+    _ => debug_assert(false, "sleeper still running")
+  }
+  match signal_tree_impl(c.handle, 0) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "terminate failed: " + e)
+  }
+  match wait_impl(c.handle, 1) {
+    Ok(Some(ExitStatus::Signaled(s))) => debug_assert(!win && s == 15, "SIGTERM, got " + s.to_string())
+    Ok(Some(ExitStatus::Exited(code))) => debug_assert(win && code == 137, "Job exit 137, got " + code.to_string())
+    _ => debug_assert(false, "wait after terminate")
+  }
+  c_proc_close(c.handle)
+  c_proc_close(c.handle)
+}

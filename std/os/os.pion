@@ -1,0 +1,220 @@
+///| std/os: cross-platform process environment for CLIs — PID, executable path,
+///| working directory, environment writes, raw stdin, tty detection and
+///| termination signals (POSIX `SIGINT`/`SIGTERM`/`SIGHUP`, Windows console
+///| Ctrl+C / Ctrl+Break / Close). `libpionrt.a` `+0 B`: the C glue in `csrc/`
+///| is linked only into programs that import `os`. Every API that touches the
+///| process takes `World`.
+
+extern "C" fn c_os_is_windows() -> Int = "pion_os_is_windows"
+
+extern "C" fn c_os_pid() -> Int = "pion_os_pid"
+
+extern "C" fn c_os_current_exe(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_current_exe"
+
+extern "C" fn c_os_cwd(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_cwd"
+
+extern "C" fn c_os_chdir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_chdir"
+
+extern "C" fn c_os_env_set(
+  key : Ptr,
+  key_len : Int,
+  value : Ptr,
+  val_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_os_env_set"
+
+extern "C" fn c_os_env_unset(key : Ptr, key_len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_env_unset"
+
+extern "C" fn c_os_stdin_read_all(len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_stdin_read_all"
+
+extern "C" fn c_os_isatty(fd : Int) -> Int = "pion_os_isatty"
+
+extern "C" fn c_os_install_terminate(err_buf : Ptr, err_cap : Int) -> Int = "pion_os_install_terminate"
+
+extern "C" fn c_os_terminated_signal() -> Int = "pion_os_terminated_signal"
+
+extern "C" fn c_os_wait_terminated(timeout_ms : Int) -> Int = "pion_os_wait_terminated"
+
+let ERR_BUF_CAP : Int = 512
+
+/// `SIGHUP`: POSIX hangup (controlling terminal closed).
+pub let SIGHUP : Int = 1
+
+/// `SIGINT`: POSIX interrupt; Windows Ctrl+C and Ctrl+Break.
+pub let SIGINT : Int = 2
+
+/// `SIGTERM`: POSIX termination request; Windows console Close / Logoff / Shutdown.
+pub let SIGTERM : Int = 15
+
+fn take_owned_cstr(p : Ptr, err_buf : Ptr) -> Result[String, String] {
+  if ptr_is_null(p) {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(err_buf)
+    return Err(msg)
+  }
+  let s = cstr_to_str(p)
+  ptr_free(p)
+  ptr_free(err_buf)
+  Ok(s)
+}
+
+fn unit_result(rc : Int, err_buf : Ptr) -> Result[Unit, String] {
+  if rc == 0 {
+    ptr_free(err_buf)
+    Ok(())
+  } else {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(err_buf)
+    Err(msg)
+  }
+}
+
+/// `true` when compiled for Windows.
+pub fn is_windows() -> Bool {
+  c_os_is_windows() != 0
+}
+
+/// The current process's OS process ID (`getpid()` / `GetCurrentProcessId()`).
+pub fn pid(w : World) -> Int {
+  let _ = w
+  c_os_pid()
+}
+
+/// Absolute path of the running executable: Linux `readlink("/proc/self/exe")`
+/// (a trailing ` (deleted)` removed, so it survives a self-update),
+/// macOS `_NSGetExecutablePath` + `realpath` (symlinks resolved), Windows
+/// `GetModuleFileNameW` (UTF-8, long paths supported).
+pub fn current_exe(w : World) -> Result[String, String] {
+  let _ = w
+  current_exe_impl()
+}
+
+fn current_exe_impl() -> Result[String, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  take_owned_cstr(c_os_current_exe(err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// The process's current working directory (UTF-8; Windows `GetCurrentDirectoryW`).
+pub fn cwd(w : World) -> Result[String, String] {
+  let _ = w
+  cwd_impl()
+}
+
+fn cwd_impl() -> Result[String, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  take_owned_cstr(c_os_cwd(err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Changes the process-wide working directory (Windows `SetCurrentDirectoryW`).
+/// `Err` for an empty path, an embedded NUL or an OS failure.
+pub fn chdir(w : World, path : String) -> Result[Unit, String] {
+  let _ = w
+  chdir_impl(path)
+}
+
+fn chdir_impl(path : String) -> Result[Unit, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  unit_result(c_os_chdir(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Sets an environment variable of this process (seen by `env_get` and by
+/// children `std/proc` spawns afterwards). POSIX `setenv`, Windows
+/// `SetEnvironmentVariableW`. `Err` when `key` is empty or holds `=` / NUL,
+/// or `value` holds NUL. Not synchronized with concurrent environment reads on
+/// other threads (POSIX `setenv` rule): set variables before spawning threads.
+pub fn env_set(w : World, key : String, value : String) -> Result[Unit, String] {
+  let _ = w
+  env_set_impl(key, value)
+}
+
+fn env_set_impl(key : String, value : String) -> Result[Unit, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  unit_result(
+    c_os_env_set(key.as_cstr(), key.length(), value.as_cstr(), value.length(), err_buf, ERR_BUF_CAP),
+    err_buf,
+  )
+}
+
+/// Removes an environment variable of this process (`Ok` when it was not set).
+pub fn env_unset(w : World, key : String) -> Result[Unit, String] {
+  let _ = w
+  env_unset_impl(key)
+}
+
+fn env_unset_impl(key : String) -> Result[Unit, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  unit_result(c_os_env_unset(key.as_cstr(), key.length(), err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Reads standard input to EOF as raw bytes (Windows: binary mode, so `\r\n`
+/// and Ctrl+Z bytes pass through unchanged). Empty input is `Ok` of empty
+/// `Bytes`; at most 1 GiB. Shares the `read_line` stdin buffer.
+pub fn stdin_read_all_bytes(w : World) -> Result[Bytes, String] {
+  let _ = w
+  let len_out = ptr_alloc(4L)
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let buf = c_os_stdin_read_all(len_out, err_buf, ERR_BUF_CAP)
+  if ptr_is_null(buf) {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(len_out)
+    ptr_free(err_buf)
+    return Err(msg)
+  }
+  let n = ptr_read_i32(len_out, 0L)
+  let out = bytes_from_ptr(buf, n)
+  ptr_free(buf)
+  ptr_free(len_out)
+  ptr_free(err_buf)
+  Ok(out)
+}
+
+/// Whether standard stream `fd` (`0` stdin, `1` stdout, `2` stderr) is a
+/// terminal: POSIX `isatty`, Windows a console (`_isatty` + `GetConsoleMode`)
+/// or an MSYS2/Cygwin pty pipe (mintty, Git Bash). Any other `fd` is `false`.
+pub fn isatty(w : World, fd : Int) -> Bool {
+  let _ = w
+  c_os_isatty(fd) != 0
+}
+
+/// Installs the process-wide termination handler (idempotent). Afterwards
+/// `SIGINT`, `SIGTERM` and `SIGHUP` (POSIX `sigaction`, `SA_RESTART`) and the
+/// Windows console Ctrl+C / Ctrl+Break / Close / Logoff / Shutdown events
+/// (`SetConsoleCtrlHandler`) no longer kill the process: the first one is
+/// recorded (`terminated_signal`) and wakes `wait_terminated`, so the program
+/// can clean up (stop children, release locks) and exit with
+/// `exit_code_for_signal`. A POSIX signal inherited as ignored (`nohup`) stays
+/// ignored. For Close / Logoff / Shutdown Windows still ends the
+/// process after its own deadline (about 5 s for Close).
+pub fn install_terminate_handler(w : World) -> Result[Unit, String] {
+  let _ = w
+  install_terminate_impl()
+}
+
+fn install_terminate_impl() -> Result[Unit, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  unit_result(c_os_install_terminate(err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// The first termination signal received since `install_terminate_handler`
+/// (`SIGHUP`, `SIGINT` or `SIGTERM`), or `0`.
+pub fn terminated_signal(w : World) -> Int {
+  let _ = w
+  c_os_terminated_signal()
+}
+
+/// Blocks until a termination signal has been received (returns it at once
+/// when one already was) or `timeout_ms` passes (returns `0`). `timeout_ms < 0`
+/// waits forever, `0` only polls. Without `install_terminate_handler` nothing
+/// can arrive: it sleeps for a positive timeout and returns `0` (a negative
+/// one returns `0` at once).
+pub fn wait_terminated(w : World, timeout_ms : Int) -> Int {
+  let _ = w
+  c_os_wait_terminated(timeout_ms)
+}
+
+/// Shell convention for a process ended by signal `sig`: `128 + sig`
+/// (`SIGINT` -> 130, `SIGTERM` -> 143).
+pub fn exit_code_for_signal(sig : Int) -> Int {
+  128 + sig
+}
