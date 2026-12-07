@@ -3699,3 +3699,164 @@ test "erased_poly_skip_closure_no_dangling_calls" {
   assert_true(!ch_res.ssa.contains("function w $pion_fn_via_fnval("), "via_fnval must skip erased-poly when referencing Map-using fn value km")
   assert_true(ch_res.ssa.contains("pion_fn_via_fnval__"), "use_all must monomorphize via_fnval[Int64]")
 }
+
+///|
+test "pir_step2_lb_fresh_matrix_and_noescape_parity" {
+  // 1. `lb_fresh` O(1) suffix cursors must match exact collision-skipping order
+  //    when user locals pre-occupy `__t`, `__t_1`, `x`, `x_1`, across closures
+  //    sharing `used`/`next_t`/`next_k`, and scale linearly on 600+ temps.
+  let sb = StringBuilder::new()
+  sb.write_string("pub fn stress_fresh(n : Int) -> Int {\n")
+  sb.write_string("  let __t = n + 1\n")
+  sb.write_string("  let __t_1 = __t + 2\n")
+  sb.write_string("  let x = __t_1 + 3\n")
+  sb.write_string("  let x_1 = x + 4\n")
+  sb.write_string("  let x = x_1 + 5\n")
+  sb.write_string("  let clo = fn(a : Int) -> Int { let y = a + 1; let y = y + 2; y + x }\n")
+  sb.write_string("  let mut acc = clo(n)\n")
+  let mut k = 0
+  while k < 300 {
+    sb.write_string("  acc = acc + (if n > " + k.to_string() + " { " + (k + 1).to_string() + " } else { 0 })\n")
+    k = k + 1
+  }
+  sb.write_string("  acc\n}\n")
+  // 2. `l_matrix_useful` lazy constructor field lookup: partial enum match,
+  //    complete enum match with redundant trailing `_`, 0-arity & payload arms,
+  //    and nested tuple+enum specialization.
+  sb.write_string(
+    #|pub enum BigSum[T] {
+    #|  A0
+    #|  A1(T)
+    #|  A2(T, Int)
+    #|  A3
+    #|  A4(Int)
+    #|  A5(T, T)
+    #|}
+    #|pub fn match_partial(v : BigSum[Int]) -> Int {
+    #|  match v {
+    #|    A0 => 1
+    #|    A1(x) => x
+    #|    A2(x, y) => x + y
+    #|    _ => 99
+    #|  }
+    #|}
+    #|pub fn match_complete_redundant(v : BigSum[Int]) -> Int {
+    #|  match v {
+    #|    A0 => 1
+    #|    A1(x) => x
+    #|    A2(x, y) => x + y
+    #|    A3 => 3
+    #|    A4(z) => z
+    #|    A5(a, b) => a + b
+    #|    _ => 9876543
+    #|  }
+    #|}
+    #|pub fn match_pair(p : (Option[Int], BigSum[Int])) -> Int {
+    #|  match p {
+    #|    (Some(a), A1(b)) => a + b
+    #|    (Some(a), _) => a
+    #|    (None, A0) => 0
+    #|    (None, A2(x, y)) => x + y
+    #|    (None, _) => -1
+    #|  }
+    #|}
+    #|pub struct Pair { a : Int; b : Int }
+    #|pub fn noesc_and_loop(xs : Array[Int], flag : Bool) -> Int {
+    #|  // Non-escaping local closure + non-escaping local POD aggregate
+    #|  let f = fn(v : Int) -> Int { v + 1 }
+    #|  let p = Pair::{ a: f(1), b: f(2) }
+    #|  // Shadowed outer array inside loop must not hoist stale header
+    #|  let mut sum = p.a + p.b
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    sum = sum + xs[i]
+    #|    if flag {
+    #|      let xs = [10, 20]
+    #|      sum = sum + xs[0]
+    #|    }
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  )
+  let src = sb.to_string()
+  let cr = check_source_files_full("step2_w1_pkg", ["step2_w1.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  assert_true(res_nat.ssa.contains("export function w $pion_fn_stress_fresh("), "stress_fresh emitted")
+  assert_true(res_nat.ssa.contains("export function w $pion_fn_match_partial("), "match_partial emitted")
+  assert_true(res_nat.ssa.contains("export function w $pion_fn_match_complete_redundant("), "match_complete_redundant emitted")
+  // Redundant trailing `_ => 9876543` arm after complete constructor signature must still be dropped.
+  assert_true(!res_nat.ssa.contains("9876543"), "redundant arm after complete enum match dropped")
+  assert_true(res_nat.ssa.contains("export function w $pion_fn_match_pair("), "match_pair emitted")
+  assert_true(res_nat.ssa.contains("export function w $pion_fn_noesc_and_loop("), "noesc_and_loop emitted")
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 compiles")
+
+  // 3. Direct unit assertions on `lb_fresh` suffix cursor parity (incl. pre-occupied
+  //    `__t`, `__t_1`, `x`, `x_1`, and shared `used`/`next_k`/`next_t` across closure `sub`).
+  let lg = lg_new([])
+  let b = lb_new(lg, cr.tc, "test_fresh", [])
+  assert_eq(lb_fresh(b, "__t"), "__t")
+  assert_eq(lb_fresh(b, "__t_1"), "__t_1")
+  assert_eq(lb_fresh(b, "__t"), "__t_2")
+  assert_eq(lb_fresh(b, "__t"), "__t_3")
+  assert_eq(lb_fresh(b, "x"), "x")
+  assert_eq(lb_fresh(b, "x_1"), "x_1")
+  assert_eq(lb_fresh(b, "x"), "x_2")
+  assert_eq(lb_fresh(b, "x"), "x_3")
+  // Verify pre-occupied `z` and `z_2` skips `z_2` cleanly when advancing `next_k["z"]`.
+  assert_eq(lb_fresh(b, "z_2"), "z_2")
+  assert_eq(lb_fresh(b, "z"), "z")
+  assert_eq(lb_fresh(b, "z"), "z_1")
+  assert_eq(lb_fresh(b, "z"), "z_3")
+  // Verify `pir_collect_noescape_local_clos` rejects a double-defined closure candidate
+  // while keeping a uniquely defined non-escaping closure candidate, and ignores `""`.
+  let g_u = qbe_new(cr.tc, false, false)
+  let clo_empty = LClosure([], TInt, [], LBlock::{ stmts: [], tail: Some(LLit("int", "1", TInt)) }, EMPTY_SPAN, TFn([], TInt))
+  let blk_clo = LBlock::{
+    stmts: [
+      LSLet("", TFn([], TInt), clo_empty),
+      LSLet("dup", TFn([], TInt), clo_empty),
+      LSLet("dup", TInt, LLit("int", "2", TInt)),
+      LSLet("ok", TFn([], TInt), clo_empty),
+    ],
+    tail: None,
+  }
+  let clo_masks = pir_collect_noescape_local_clos(g_u, lg, blk_clo, Map([]), [])
+  assert_true(!clo_masks.contains(""), "empty-name closure candidate must be ignored")
+  assert_true(!clo_masks.contains("dup"), "double-defined closure candidate must be rejected")
+  assert_true(clo_masks.contains("ok"), "uniquely defined non-escaping closure must be promoted")
+  // Verify `pir_loop_scan_block` disqualifies shadowed outer `ssa_vals` arrays while
+  // skipping loop-local temps not in `pe.ssa_vals`.
+  let dummy_lfn = LFnDef::{
+    key: "loop_scan_test",
+    pkg: "step2_w1_pkg",
+    lean_name: "loop_scan_test",
+    type_params: [],
+    bounds: [],
+    eq_tparams: [],
+    params: [],
+    ret_ty: TUnit,
+    body: LBlock::{ stmts: [], tail: None },
+    var_tys: Map([]),
+    var_spans: Map([]),
+    callees: [],
+  }
+  let pe = pir_new_emit(
+    g_u, lg, dummy_lfn, false, false, Map([]), Map([]), Map([]), Map([]), Map([]),
+    EMPTY_SPAN, [], [], [],
+  )
+  pe.ssa_vals.set("outer_arr", "%p0")
+  let loop_blk = LBlock::{
+    stmts: [
+      LSLet("outer_arr", TArray(TInt), LArrayLit([], TArray(TInt))),
+      LSLet("__t_local", TInt, LLit("int", "0", TInt)),
+    ],
+    tail: None,
+  }
+  let disq : Map[String, Bool] = Map([])
+  pir_loop_scan_block(pe, loop_blk, [], Map([]), disq, Map([]), Map([]), [false], 16)
+  assert_true(disq.contains("outer_arr"), "shadowed outer ssa_vals array must be disqualified")
+  assert_true(!disq.contains("__t_local"), "loop-local temp absent from ssa_vals skipped")
+}

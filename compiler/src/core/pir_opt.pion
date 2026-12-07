@@ -2390,19 +2390,20 @@ fn pir_can_borrow_next_arr_get(
 ///|
 fn pir_loop_scan_pat_binds(
   p : LPat,
+  outer_ssa : Map[String, String],
   shadowed : Map[String, Bool],
   loop_fresh : Map[String, Bool],
 ) -> Unit {
   match p {
     LPWild | LPBool(_) => ()
     LPVar(n, _) => {
-      shadowed.set(n, true)
-      loop_fresh.remove(n)
+      if outer_ssa.contains(n) { shadowed.set(n, true) }
+      if loop_fresh.length() > 0 { loop_fresh.remove(n) }
     }
     LPCtor(_, _, subs) | LPTuple(subs) | LPOr(subs) => {
       let mut i = 0
       while i < subs.length() {
-        pir_loop_scan_pat_binds(subs[i], shadowed, loop_fresh)
+        pir_loop_scan_pat_binds(subs[i], outer_ssa, shadowed, loop_fresh)
         i = i + 1
       }
     }
@@ -2415,9 +2416,9 @@ fn pir_loop_scan_pat_binds(
 /// `String`).
 ///
 /// Relies on the LLBC `lb_fresh` unique-local-name invariant: any variable
-/// bound inside the loop is added to `disq_arrs`, and a freshly allocated
-/// non-escaping loop-local array (`loop_fresh`) cannot alias an outer array,
-/// whereas any non-fresh resizing `Pion.Array.*` call invalidates all outer
+/// bound inside the loop that shadows an outer `pe.ssa_vals` binding is added
+/// to `disq_arrs`, and a freshly allocated non-escaping loop-local array
+/// (`loop_fresh`) cannot alias an outer array, whereas any non-fresh resizing `Pion.Array.*` call invalidates all outer
 /// mutable `Array`s of the same normalized element type (`resized_etys`).
 /// Any opaque call, `mut_outs`, or `LSSetField` sets `opaque_flag[0] = true`
 /// (blocking mutable `TArray` hoisting) while continuing the scan so
@@ -2438,7 +2439,7 @@ fn pir_loop_scan_block(
   while i < blk.stmts.length() {
     match blk.stmts[i] {
       LSLet(n, _, init) => {
-        disq_arrs.set(n, true)
+        if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
         let is_new_fresh = if !pe.mut_vars.contains(n) && !pe.ssa_vals.contains(n) {
           match init {
             LArrayLit(_, _) => true
@@ -2453,34 +2454,34 @@ fn pir_loop_scan_block(
         }
         if is_new_fresh {
           loop_fresh.set(n, true)
-        } else {
+        } else if loop_fresh.length() > 0 {
           loop_fresh.remove(n)
         }
       }
       LSLetTuple(ns, _, _) => {
         let mut j = 0
         while j < ns.length() {
-          disq_arrs.set(ns[j], true)
-          loop_fresh.remove(ns[j])
+          if pe.ssa_vals.contains(ns[j]) { disq_arrs.set(ns[j], true) }
+          if loop_fresh.length() > 0 { loop_fresh.remove(ns[j]) }
           j = j + 1
         }
       }
       LSAssign(n, _) => {
-        disq_arrs.set(n, true)
-        loop_fresh.remove(n)
+        if pe.ssa_vals.contains(n) { disq_arrs.set(n, true) }
+        if loop_fresh.length() > 0 { loop_fresh.remove(n) }
       }
       LSSetField(_, _, _, _, _) => opaque_flag[0] = true
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
         if dest.length() > 0 {
-          disq_arrs.set(dest, true)
-          loop_fresh.remove(dest)
+          if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
+          if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
         }
         if mut_outs.length() > 0 {
           opaque_flag[0] = true
           let mut mi = 0
           while mi < mut_outs.length() {
-            disq_arrs.set(mut_outs[mi], true)
-            loop_fresh.remove(mut_outs[mi])
+            if pe.ssa_vals.contains(mut_outs[mi]) { disq_arrs.set(mut_outs[mi], true) }
+            if loop_fresh.length() > 0 { loop_fresh.remove(mut_outs[mi]) }
             mi = mi + 1
           }
         }
@@ -2540,8 +2541,8 @@ fn pir_loop_scan_block(
       }
       LSIf(_, tb, eb, dest, _) => {
         if dest.length() > 0 {
-          disq_arrs.set(dest, true)
-          loop_fresh.remove(dest)
+          if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
+          if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
         }
         let is_while_guard = dest.length() == 0 &&
           eb.stmts.length() == 1 &&
@@ -2553,12 +2554,12 @@ fn pir_loop_scan_block(
       }
       LSMatch(_, _, arms, dest, _) => {
         if dest.length() > 0 {
-          disq_arrs.set(dest, true)
-          loop_fresh.remove(dest)
+          if pe.ssa_vals.contains(dest) { disq_arrs.set(dest, true) }
+          if loop_fresh.length() > 0 { loop_fresh.remove(dest) }
         }
         let mut ai = 0
         while ai < arms.length() {
-          pir_loop_scan_pat_binds(arms[ai].pat, disq_arrs, loop_fresh)
+          pir_loop_scan_pat_binds(arms[ai].pat, pe.ssa_vals, disq_arrs, loop_fresh)
           pir_loop_scan_block(pe, arms[ai].body, used_arrs, used_counts, disq_arrs, loop_fresh, resized_etys, opaque_flag, 1)
           ai = ai + 1
         }
