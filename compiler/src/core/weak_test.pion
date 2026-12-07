@@ -178,7 +178,57 @@ test "weak: open Mutex / Channel element types cannot smuggle a handle" {
     assert_true(ds.length() >= 1 && ds[0].code == "E_MISSING_TYPE", srcs[i] + ": " + js)
     i = i + 1
   }
+  wk_ok("literal holes", "pub fn f(w : Weak[Int]) -> Bool {\n  let m : Mutex[Option[Int]] = Mutex::new(None)\n  m.set(None)\n  let ch : Channel[Option[Int]] = Channel::new(1)\n  let _ = ch.send(None)\n  w.is_alive()\n}\n")
   wk_ok("annotated", "pub fn f(w : Weak[Int]) -> Bool {\n  let m : Mutex[Array[Int]] = Mutex::new([])\n  m.lock().push(1)\n  w.is_alive()\n}\n")
+}
+
+///|
+test "weak: closures over containers filled in later, private fields, foreign mutexes" {
+  let late = [
+    "let xs = []; let f = fn() -> Unit { ignore(xs.length()) }; xs.push(w); let m = Mutex::new(move f); ignore(m)",
+    "let mp = Map([]); let f = fn() -> Unit { ignore(mp.length()) }; mp.set(\"k\", w); let ch : Channel[() -> Unit] = Channel::new(1); ignore(ch.send(move f))",
+  ]
+  let mut i = 0
+  while i < late.length() {
+    wk_one(late[i], "pub fn f(w : Weak[Int]) -> Unit {\n  " + late[i] + "\n}\n", "E_NOT_SEND", 2, "may hide")
+    i = i + 1
+  }
+  wk_ok("annotated container", "pub fn f(w : Weak[Int]) -> Unit {\n  let xs : Array[Int] = []\n  let f = fn() -> Unit { ignore(xs.length()) }\n  xs.push(1)\n  let m = Mutex::new(move f)\n  ignore((m, w))\n}\n")
+
+  let dep = rx_t_check(
+    "xplib",
+    "struct SecretW { w : Weak[Int] }\nenum SecretE { E1(SecretW); E0 }\npub struct OuterW { inner : SecretW }\npub struct OuterE { inner : Array[SecretE] }\n" +
+    "pub struct Fine { x : Int }\npub fn mk() -> OuterW { OuterW::{ inner: SecretW::{ w: Weak::empty() } } }\n",
+    [],
+  )
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let cross = fn(body : String) -> String {
+    let cr = rx_t_check("xpapp", "import \"xplib\"\n" + body, [imported_pkg_new("xplib", dep.tc)])
+    check_result_to_json(cr.diagnostics)
+  }
+  let bad = [
+    "let O : Option[xplib::OuterW] = None\n", "let O : Option[xplib::OuterE] = None\n",
+    "pub fn f(ch : Channel[xplib::OuterW]) -> Unit { ignore(ch) }\n",
+    "pub fn f() -> Unit { let m = Mutex::new(xplib::mk()); ignore(m) }\n",
+  ]
+  i = 0
+  while i < bad.length() {
+    assert_true(str_contains(cross(bad[i]), "E_NOT_SEND"), bad[i] + cross(bad[i]))
+    i = i + 1
+  }
+  assert_true(!str_contains(cross("let O : Option[xplib::Fine] = None\n"), "E_NOT_SEND"), "plain import")
+
+  let locks = rx_t_check("locks", "pub fn mk() -> Mutex[Array[() -> Unit]] { Mutex::new([]) }\npub fn ints() -> Mutex[Array[Int]] { Mutex::new([]) }\n", [])
+  assert_true(locks.diagnostics.length() == 0, check_result_to_json(locks.diagnostics))
+  let use_lock = fn(body : String) -> String {
+    let cr = rx_t_check("app", "import \"locks\"\npub fn f(w : Weak[Int]) -> Unit { " + body + "; ignore(w) }\n", [imported_pkg_new("locks", locks.tc)])
+    check_result_to_json(cr.diagnostics)
+  }
+  let l1 = use_lock("locks::mk().lock().push(fn() -> Unit { ignore(w.is_alive()) })")
+  let l2 = use_lock("locks::mk().with_lock(fn(xs : Array[() -> Unit]) -> Unit { xs.push(fn() -> Unit { ignore(w.is_alive()) }) })")
+  let l3 = use_lock("locks::ints().lock().push(1); locks::ints().with_lock(fn(xs : Array[Int]) -> Unit { xs.push(2) })")
+  assert_true(str_contains(l1, "E_NOT_SEND") && str_contains(l2, "E_NOT_SEND"), l1 + l2)
+  assert_true(!str_contains(l3, "\"code\""), l3)
 }
 
 ///|
@@ -219,6 +269,7 @@ test "weak: imported aliases, index expressions and diagnostics keep the user's 
   ok("alias call", "m", m, "import \"m\" as Weak\npub fn f() -> Int { Weak::empty() + Weak::table }\n")
   ok("alias index", "arr", arr, "import \"arr\" as Weak\npub fn f() -> Int { let g = Weak::empty[0]; g(1) }\n")
   ok("alias index call", "arr", arr, "import \"arr\" as Weak\npub fn f() -> Int { Weak::empty[0](1) }\n")
+  ok("alias composite index", "arr", arr, "import \"arr\" as Weak\nlet I : Int = 0\npub fn f() -> Int { Weak::empty[I + 0](1) + Weak::empty[(0)](1) + Weak::empty[(I)](1) }\n")
   ok("alias constant index call", "arr", arr, "import \"arr\" as Weak\nlet I : Int = 0\npub fn f() -> Int { Weak::empty[I](1) }\n")
   let js = check_result_to_json(wk_diags("pub fn f() -> Unit {\n  let _ = Strong::new[Int](\"a\")\n}\n"))
   assert_true(!str_contains(js, "__h"), js)
@@ -234,7 +285,21 @@ test "weak: handle use is part of the signature even when only bodies mention it
   let stub = emit_pion_stub(body)
   assert_true(pkg_handle_mask(parse_package("p", ["p.pionstub"], [stub])) == 1, stub)
   match parse_pionsig(emit_pionsig(body)) {
-    Ok(ps) => assert_true(serialize_pionsig(ps) == emit_pionsig(body), "pionsig round-trip")
+    Ok(ps) => assert_true(ps.entries.length() == 4, "marker is not an entry")
+    Err(e) => assert_true(false, e)
+  }
+  // Per-file stubs and signatures of the incremental path carry it too, and the
+  // merged unit signature matches the full one.
+  let f0 = body.files[0]
+  assert_true(parse_source("p.pion", emit_file_stub(f0)).file.handle_mask == 1, emit_file_stub(f0))
+  assert_true(parse_source("p.pion", emit_file_stub(plain.files[0])).file.handle_mask == 0, "plain file")
+  let merged = fn(p : Package) -> String { summarize_file_sigs("p", [emit_file_sig_entries(p.files[0])]).sigs_hash }
+  assert_true(merged(body) != merged(plain), "unit signatures differ")
+  match cli_prepare_qbe_units("p", ["p.pion"], ["pub fn f() -> Int { Strong::new(1).get() }\n"]) {
+    Ok(prep) => {
+      let one = parse_package("p", ["p.pion"], ["pub fn f() -> Int { Strong::new(1).get() }\n"])
+      assert_true(prep.sigs_hash == merged(one), "incremental and full unit keys agree")
+    }
     Err(e) => assert_true(false, e)
   }
 }
