@@ -1119,7 +1119,11 @@ fn pir_emit_closure_body(
   }
   g.boxed_mut_vars = pir_build_boxed_mut_vars(cap_boxed, mut_vars, clo_caps)
   let opt_body = pir_opt_rotate_block(inlined_body, mut_vars)
-  let noesc_locals = pir_collect_noescape_local_clos(g, pe.lg, opt_body, mut_vars, clo_extra_names)
+  let noesc_locals = if g.live_tparams.length() == 0 {
+    pir_collect_noescape_local_clos(g, pe.lg, opt_body, mut_vars, clo_extra_names)
+  } else {
+    Map([])
+  }
   let noesc_aggs = pir_collect_noescape_local_aggs(g, pe.lg, opt_body, mut_vars)
 
   let c_lparams : Array[LParam] = []
@@ -1245,12 +1249,13 @@ fn pir_emit_closure_body(
 ///|
 /// Emits a closure value `LClosure(...)`:
 ///   - 0 captures: `.rodata` immortal static header (0 alloc, 0 stack, 0 RC).
-///   - `is_noescape && caps > 0`: 24 B immortal stack header initialized once
-///     in `@start` (`flags = PION_FLAG_IMMORTAL | PION_FLAG_FROZEN = 3`) with
-///     borrowed capture stores at the closure site (0 heap alloc, 0 RC, `+0 B`
-///     in `libpionrt.a`).
-///   - escaping `caps > 0`: heap-allocated closure matching legacy `qbe.pion`
-///     (Native `PION_FLAG_DROP_MASK` bitmask; Wasm32 `w_clo1..4` / `w_box2..4`).
+///   - `is_noescape && caps > 0 && g.live_tparams.length() == 0`: 24 B immortal
+///     stack header initialized once in `@start` (`flags = IMMORTAL | FROZEN = 3`)
+///     with borrowed capture stores (0 heap alloc, 0 RC, `+0 B` in `libpionrt.a`).
+///   - escaping `caps > 0` OR `g.live_tparams.length() > 0`: heap-allocated owned
+///     (`+1`) closure (Native `DROP_MASK`; Wasm32 `w_clo1..4` / `w_box2..4`).
+///     Callers MUST gate `is_noescape = true` on `g.live_tparams.length() == 0`
+///     (otherwise the returned `+1` heap closure is untracked and leaks).
 fn pir_emit_closure_val(
   pe : PirEmit,
   params : Array[(String, Ty)],
@@ -1498,7 +1503,7 @@ fn pir_emit_closure_call(
   let g = pe.g
   let temps : Array[(String, Ty)] = []
   let cv = match callee_e {
-    LClosure(ps, rt, caps, b, sp, fty) =>
+    LClosure(ps, rt, caps, b, sp, fty) if g.live_tparams.length() == 0 =>
       pir_emit_closure_val(pe, ps, rt, caps, b, sp, fty, true)
     _ => pir_emit_expr_borrowed(pe, callee_e, temps)
   }
@@ -1506,9 +1511,13 @@ fn pir_emit_closure_call(
     TFn(ps, _) => ps
     _ => []
   }
-  let noesc_mask = match callee_e {
-    LVar(cn, _) => pe.noescape_local_clos.get(cn).unwrap_or(0L)
-    _ => 0L
+  let noesc_mask = if g.live_tparams.length() == 0 {
+    match callee_e {
+      LVar(cn, _) => pe.noescape_local_clos.get(cn).unwrap_or(0L)
+      _ => 0L
+    }
+  } else {
+    0L
   }
   let l_args : Array[String] = []
   let mut i = 0

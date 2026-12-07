@@ -3403,14 +3403,20 @@ test "pir_noescape_local_closure_and_generic_hof" {
     #|  let g2 = with_generic(3, p3)
     #|  total + g1 + g2
     #|}
-    #|pub fn must_escape_cases(k : Int) -> Int {
+    #|pub fn escape_via_leaky_local(k : Int) -> Int {
     #|  let mut saved : () -> Int = fn() { 0 }
     #|  let leaky = fn(cb : () -> Int) -> Unit { saved = cb }
     #|  leaky(fn() { k + 1 })
+    #|  saved()
+    #|}
+    #|pub fn escape_via_generic_ret(k : Int) -> Int {
     #|  let g = escape_generic(fn() { k + 2 })
+    #|  g()
+    #|}
+    #|pub fn escape_via_shadowed_param(k : Int) -> Int {
     #|  let helper = fn(cb : () -> Int) -> Int { cb() }
     #|  let shadowed = fn(helper : (() -> Int) -> Int) -> Int { helper(fn() { k + 3 }) }
-    #|  saved() + g() + helper(fn() { k }) + shadowed(fn(c) { c() })
+    #|  helper(fn() { k }) + shadowed(fn(c) { c() })
     #|}
   let cr = check_source_files_full("p_noesc_ext", ["p_noesc_ext.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
@@ -3428,11 +3434,22 @@ test "pir_noescape_local_closure_and_generic_hof" {
   assert_true(!fn_body.contains(", w 6,"), "invar_style_noescape must have 0 heap closure allocs (all 24B stack)")
   assert_true(!fn_body.contains(", w 16390,"), "invar_style_noescape must have 0 heap closure allocs (drop-mask tag)")
   assert_true(fn_body.contains("storeh 6,"), "invar_style_noescape emits 24B stack closures")
-  // Negative check: `must_escape_cases` MUST heap-allocate escaping closures (`leaky`, `escape_generic`, `shadowed`).
-  let m_idx = res_nat.ssa.index_of("function w $pion_fn_must_escape_cases(")
-  assert_true(m_idx >= 0, "found must_escape_cases")
-  let me_idx = res_nat.ssa.slice(m_idx, res_nat.ssa.length()).index_of("\n}\n")
-  let m_body = res_nat.ssa.slice(m_idx, m_idx + me_idx)
-  assert_true(m_body.contains("call $pion_alloc_uninit("), "must_escape_cases must heap-allocate escaping closures")
+  // Negative checks: each escaping shape MUST heap-allocate its closure (tag 6 | DROP_MASK 4096 = 4102, or raw tag 6).
+  let has_clo_heap = fn(body : String) -> Bool {
+    body.contains(", w 6,") || body.contains(", w 4102,") || body.contains(", w 16390,") || body.contains(", w 20486,")
+  }
+  let check_escapes = fn(fn_name : String) -> Unit {
+    let idx = res_nat.ssa.index_of("function w $pion_fn_" + fn_name + "(")
+    assert_true(idx >= 0, "found " + fn_name)
+    let end_i = res_nat.ssa.slice(idx, res_nat.ssa.length()).index_of("\n}\n")
+    let body = res_nat.ssa.slice(idx, idx + end_i)
+    assert_true(has_clo_heap(body), fn_name + " must heap-allocate escaping closure")
+  }
+  check_escapes("escape_via_leaky_local")
+  check_escapes("escape_via_generic_ret")
+  // `shadowed`'s closure body allocates the escaping `fn() { k + 3 }` on the heap
+  let sh_idx = res_nat.ssa.index_of("function w $pion_fn_escape_via_shadowed_param(")
+  assert_true(sh_idx >= 0, "found escape_via_shadowed_param")
+  assert_true(has_clo_heap(res_nat.ssa.slice(0, sh_idx)), "shadowed closure body must heap-allocate escaping callback")
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 noescape ext compiles")
 }

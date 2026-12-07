@@ -307,6 +307,68 @@ EOF
     fi
   done
   echo "p107 cross-pkg ASan/LSan (dev & release) ok"
+
+  # 5b. Erased polymorphic callers (L1..L4 + IIFE) must not leak heap-fallback closures under ASan/LSan.
+  cat > "$TMP_DIR/noesc_erased.pion" <<'EOF'
+fn mk(s : String, n : Int) -> String { s + "_heap_string_" + n.to_string() }
+fn hof[T](b : Bool, x : T, f : (T) -> T) -> T {
+  if b { let r1 = f(x); let r2 = f(r1); let r3 = f(r2); let r4 = f(r3); let r5 = f(r4); let r6 = f(r5); let r7 = f(r6); f(r7) } else { let q1 = f(x); let q2 = f(q1); let q3 = f(q2); let q4 = f(q3); f(q4) }
+}
+fn hof0(b : Bool, x : String, f : (String) -> String) -> String {
+  if b { let r1 = f(x); let r2 = f(r1); let r3 = f(r2); let r4 = f(r3); let r5 = f(r4); let r6 = f(r5); let r7 = f(r6); f(r7) } else { let q1 = f(x); let q2 = f(q1); let q3 = f(q2); let q4 = f(q3); f(q4) }
+}
+fn l1_gen_to_gen[T](b : Bool, x : T, y : T) -> T { hof(b, x, fn(v) { if b { y } else { v } }) }
+fn l2_gen_to_nongen[T](b : Bool, x : T, y : String) -> T {
+  let s = hof0(b, y, fn(v) { if b { y } else { v } })
+  if b { let _ = s; x } else { x }
+}
+fn l3_erased_clo_local_hof[T](b : Bool, x : T, y : T) -> () -> T {
+  fn() -> T {
+    let loc = fn(cb : () -> T) -> T { if b { let a1 = cb(); let a2 = cb(); let a3 = cb(); let a4 = cb(); if b { a4 } else { a1 } } else { let c1 = cb(); let c2 = cb(); let c3 = cb(); let c4 = cb(); if b { c1 } else { c4 } } }
+    let r1 = loc(fn() { if b { x } else { y } })
+    let r2 = loc(fn() { if b { y } else { r1 } })
+    if b { r1 } else { r2 }
+  }
+}
+fn l4_erased_clo_let[T](b : Bool, x : T, y : T) -> () -> T {
+  fn() -> T {
+    let p = fn() -> T { if b { x } else { y } }
+    let a1 = p(); let a2 = p(); let a3 = p(); let a4 = p(); let a5 = p()
+    if b { a1 } else { a5 }
+  }
+}
+fn l5_erased_iife[T](b : Bool, x : T, y : T) -> T {
+  (fn(v : T) -> T { if b { y } else { v } })(x)
+}
+fn main(w : World) -> Unit {
+  let mut i = 0
+  let mut n = 0
+  while i < 64 {
+    let b = i % 2 == 0
+    let a = mk("a", i)
+    let c = mk("b", i)
+    n = n + l1_gen_to_gen(b, a, c).length()
+    n = n + l2_gen_to_nongen(b, a, c).length()
+    let f3 = l3_erased_clo_local_hof(b, a, c)
+    n = n + f3().length()
+    let f4 = l4_erased_clo_let(b, a, c)
+    n = n + f4().length()
+    n = n + l5_erased_iife(b, a, c).length()
+    i = i + 1
+  }
+  io_println(w, "noesc_erased=" + n.to_string())
+}
+EOF
+  for MODE in "" --release; do
+    "$PIONC" build $MODE --emit-obj "$TMP_DIR/noesc_erased.o" "$TMP_DIR/noesc_erased.pion"
+    "$CC_BIN" -fsanitize=address "$TMP_DIR/noesc_erased.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/noesc_erased_asan"
+    NE_OUT="$("$TMP_DIR/noesc_erased_asan")"
+    if [ "$NE_OUT" != "noesc_erased=5070" ]; then
+      echo "FAIL: p107 noesc_erased ASan/LSan ${MODE:-dev} unexpected output '$NE_OUT'" >&2
+      exit 1
+    fi
+  done
+  echo "p107 erased-generic noescape ASan/LSan (L1..L5, dev & release) ok"
 fi
 
 # 6. Negative visibility check: caller must still be rejected for private struct literal & private dyn trait
