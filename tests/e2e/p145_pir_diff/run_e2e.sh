@@ -3519,4 +3519,225 @@ for SE in "$TMP_DIR/p53b_t.err" "$TMP_DIR/p53b_b.err"; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn parity)"
+# P5-4A: FixedArray.fill (scalar/RC/dyn), EInterp + raw-byte strings, non-place
+# heap-struct EField assign/compound-assign, erased-poly DFn with dynamic %tp_*
+# drops (struct/enum/tuple/closure/mut_cell), and cross-pkg primitive impl +
+# non-exporting cross-pkg private helper in loop (fallbacks=0).
+cat > "$TMP_DIR/p54a_gaps.pion" <<'PION'
+trait Score {
+  fn score(self : Self) -> Int
+}
+
+struct Item {
+  mut x : Int
+  mut label : String
+}
+
+impl Score for Item {
+  fn score(self : Item) -> Int {
+    self.x + self.label.length()
+  }
+}
+
+impl Score for Int {
+  fn score(self : Int) -> Int {
+    self * 3
+  }
+}
+
+struct Counter {
+  mut calls : Int
+}
+
+fn get_item(c : Counter, it : Item) -> Item {
+  c.calls += 1
+  it
+}
+
+struct PolyBox[T] {
+  mut v : T
+  tag : String
+}
+
+enum PolyOpt[T] {
+  Full(T, String)
+  Nil
+}
+
+fn poly_struct_enum_tuple[T](a : T, b : T) -> (T, String) {
+  let bx = PolyBox::{ v: a, tag: "bx" }
+  let en = PolyOpt::Full(b, "en")
+  let pair = (bx.v, "tp", b)
+  let s = match en {
+    Full(_, tag) => bx.tag + ":" + tag + ":" + pair.1
+    Nil => "nil"
+  }
+  (pair.0, s)
+}
+
+fn poly_clo_mut[T](a : T, b : T, flip : Bool) -> (T, Int) {
+  let mut cur = a
+  let mut hits = 0
+  let step = fn(next : T) -> Int {
+    cur = next
+    hits += 1
+    hits
+  }
+  let n1 = step(b)
+  let n2 = if flip { step(a) } else { n1 }
+  (cur, n2)
+}
+
+pub fn run_p54a() -> String {
+  // 1. FixedArray.fill: Int, Byte, String (RC), dyn Score (RC struct + Int)
+  let fi = FixedArray::make(4, 1)
+  fi.fill(7)
+  let fb = FixedArray::make(3, 0.to_byte())
+  fb.fill(9.to_byte())
+  let fs = FixedArray::make(3, "old" + "_val")
+  fs.fill("new" + "_s")
+  let fd : FixedArray[dyn Score] = FixedArray::make(3, Item::{ x: 1, label: "aa" })
+  fd.fill(Item::{ x: 5, label: "xyz" })
+  let d1 = fd[0].score() + fd[2].score()
+  fd.fill(4)
+  let d2 = fd[1].score()
+
+  // 2. EInterp + raw-byte string (\x80..\xFF)
+  let raw = "\x80\xff\x41"
+  let msg = "fi=\{fi[0]+fi[3]},fb=\{fb[1].to_int()},fs=\{fs[2]},d=\{d1}:\{d2},raw=\{raw.length()}:\{raw.code_unit_at(0)}:\{raw.code_unit_at(1)}"
+
+  // 3. Non-place heap-struct EField assign & compound-assign (single eval!)
+  let ctr = Counter::{ calls: 0 }
+  let it = Item::{ x: 10, label: "init" + "_0" }
+  get_item(ctr, it).x += 15
+  get_item(ctr, it).label = "done" + "_1"
+
+  // 4. Erased-poly DFn with dynamic %tp_* drops (both String RC and Int scalar)
+  let ps = poly_struct_enum_tuple("hello" + "_a", "world" + "_b")
+  let pi = poly_struct_enum_tuple(11, 22)
+  let cs = poly_clo_mut("s1" + "_x", "s2" + "_y", false)
+  let ci = poly_clo_mut(33, 44, true)
+
+  "\{msg}|np=\{ctr.calls}:\{it.x}:\{it.label}|poly=\{ps.0}:\{ps.1}:\{pi.0}:\{cs.0}:\{cs.1}:\{ci.0}:\{ci.1}"
+}
+
+pub fn main(w : World) -> Int {
+  io_println(w, run_p54a())
+  0
+}
+PION
+
+WANT_P54A="fi=14,fb=9,fs=new_s,d=16:12,raw=3:128:255|np=2:25:done_1|poly=hello_a:bx:en:tp:11:s2_y:1:33:2"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    G_BIN="$TMP_DIR/p54a_${PIR}_${MODE}"
+    G_ERR="$TMP_DIR/p54a_${PIR}_${MODE}.err"
+    PION_CACHE_DIR="$TMP_DIR/cas_p54a_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG -o "$G_BIN" "$TMP_DIR/p54a_gaps.pion" 2> "$G_ERR"
+    if [ "$PIR" = "1" ]; then
+      GH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$G_ERR" | head -n 1)"
+      GF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$G_ERR" | head -n 1)"
+      if [ -z "$GH" ] || [ "$GH" -lt 6 ] || [ "$GF" != "0" ]; then
+        cat "$G_ERR" >&2
+        echo "FAIL: p54a_gaps native $MODE expected hits>=6 fallbacks=0, got hits='$GH' fallbacks='$GF'" >&2
+        exit 1
+      fi
+    fi
+    GOT_G="$("$G_BIN" | tr -d '\r')"
+    if [ "$GOT_G" != "$WANT_P54A" ]; then
+      echo "FAIL: p54a_gaps native $MODE PIR=$PIR got '$GOT_G', want '$WANT_P54A'" >&2
+      exit 1
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    G_WASM="$TMP_DIR/p54a_${MODE}.wasm"
+    G_WERR="$TMP_DIR/p54a_${MODE}.wasm.err"
+    PION_CACHE_DIR="$TMP_DIR/cas_p54aw_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$G_WASM" "$TMP_DIR/p54a_gaps.pion" 2> "$G_WERR"
+    GWH="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$G_WERR" | head -n 1)"
+    GWF="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$G_WERR" | head -n 1)"
+    if [ -z "$GWH" ] || [ "$GWH" -lt 6 ] || [ "$GWF" != "0" ]; then
+      cat "$G_WERR" >&2
+      echo "FAIL: p54a_gaps wasm32 $MODE expected hits>=6 fallbacks=0, got hits='$GWH' fallbacks='$GWF'" >&2
+      exit 1
+    fi
+    GOT_GW="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$G_WASM" | tr -d '\r')"
+    if [ "$GOT_GW" != "$WANT_P54A" ]; then
+      echo "FAIL: p54a_gaps wasm32 $MODE got '$GOT_GW', want '$WANT_P54A'" >&2
+      exit 1
+    fi
+  fi
+done
+
+# Cross-package primitive impl + non-exporting private helper inlined in loop (fallbacks=0).
+mkdir -p "$TMP_DIR/p54a_xpkg/dep" "$TMP_DIR/p54a_xpkg/app"
+cat > "$TMP_DIR/p54a_xpkg/dep/pion.toml" <<'TOML'
+[package]
+name = "p54a_dep"
+version = "0.1.0"
+TOML
+cat > "$TMP_DIR/p54a_xpkg/dep/lib.pion" <<'PION'
+pub trait Tag {
+  fn tag(self : Self) -> Int
+}
+
+impl Tag for Int {
+  fn tag(self : Int) -> Int {
+    self * 10 + 1
+  }
+}
+
+fn dep_priv(x : Int) -> Int {
+  if x > 0 { x + 5 } else { 0 }
+}
+
+pub fn dep_pub(x : Int) -> Int {
+  dep_priv(x) * 2
+}
+PION
+cat > "$TMP_DIR/p54a_xpkg/app/pion.toml" <<'TOML'
+[package]
+name = "p54a_app"
+version = "0.1.0"
+
+[dependencies]
+p54a_dep = { path = "../dep" }
+TOML
+cat > "$TMP_DIR/p54a_xpkg/app/main.pion" <<'PION'
+import "p54a_dep"
+
+pub fn main(w : World) -> Int {
+  let t = (7).tag()
+  let mut acc = 0
+  let mut i = 1
+  while i <= 3 {
+    acc = acc + p54a_dep::dep_pub(i)
+    i = i + 1
+  }
+  io_println(w, "\{t}:\{acc}")
+  0
+}
+PION
+WANT_XPKG="71:42"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  X_BIN="$TMP_DIR/p54a_xpkg_${MODE}"
+  X_ERR="$TMP_DIR/p54a_xpkg_${MODE}.err"
+  PION_CACHE_DIR="$TMP_DIR/cas_p54a_xpkg_${MODE}" PION_PIR=1 PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$X_BIN" "$TMP_DIR/p54a_xpkg/app" 2> "$X_ERR"
+  if grep -Eq 'fallbacks=[1-9]' "$X_ERR"; then
+    cat "$X_ERR" >&2
+    echo "FAIL: p54a_xpkg native $MODE had non-zero PIR fallbacks" >&2
+    exit 1
+  fi
+  GOT_X="$("$X_BIN" | tr -d '\r')"
+  if [ "$GOT_X" != "$WANT_XPKG" ]; then
+    echo "FAIL: p54a_xpkg native $MODE got '$GOT_X', want '$WANT_XPKG'" >&2
+    exit 1
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity)"

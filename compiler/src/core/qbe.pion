@@ -4831,16 +4831,9 @@ fn qbe_alloc_raw_stack_buf(g : QbeGen, bytes : Int) -> String {
 
 ///|
 fn qbe_alloc_sret_tuple_box(g : QbeGen, elems : Array[Ty]) -> String {
-  let obj_slots : Array[Int] = []
-  let mut i = 0
-  while i < elems.length() {
-    if qbe_is_obj_ty(g, elems[i]) {
-      obj_slots.push(i)
-    }
-    i = i + 1
-  }
+  let (obj_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, elems, 0)
   let sz = elems.length() * 8
-  let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, [], [])
+  let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, sz, obj_slots, tp_names, tp_slots)
   let alloc_sz = sz + drop_arg.tail_words.length() * 8
   let obj = qbe_tmp(g)
   qbe_emit(
@@ -32917,6 +32910,42 @@ fn qbe_dynamic_slot_drop_arg(
 /// Wide generic objects with >=2 active type parameters pack the N runtime `%tp_*` bits into
 /// ceil(N/64) trailing 8-byte words after the payload and share a single O(N) `$pion_ops_wide_<id>`
 /// descriptor for both drop and deep-freeze (avoiding 2^N descriptor blowup).
+///|
+fn qbe_collect_slot_drops(
+  g : QbeGen,
+  tys : Array[Ty],
+  slot_base : Int,
+) -> (Array[Int], Array[String], Array[Array[Int]]) {
+  let obj_slots : Array[Int] = []
+  let tp_names : Array[String] = []
+  let tp_slots : Array[Array[Int]] = []
+  let mut i = 0
+  while i < tys.length() {
+    let slot = slot_base + i
+    match tys[i] {
+      TParam(tn) =>
+        if qbe_tp_live(g, tn) {
+          let mut found = -1
+          let mut k = 0
+          while k < tp_names.length() {
+            if tp_names[k] == tn { found = k; break }
+            k = k + 1
+          }
+          if found >= 0 {
+            tp_slots[found].push(slot)
+          } else {
+            tp_names.push(tn)
+            tp_slots.push([slot])
+          }
+        }
+      ty => if qbe_is_obj_ty(g, ty) { obj_slots.push(slot) }
+    }
+    i = i + 1
+  }
+  (obj_slots, tp_names, tp_slots)
+}
+
+///|
 fn qbe_dynamic_slot_drop_arg_wide(
   g : QbeGen,
   payload_bytes : Int,
@@ -44771,6 +44800,116 @@ fn qbe_emit_int_to_str_radix(
 }
 
 ///|
+fn qbe_emit_fixed_array_fill_vals(
+  g : QbeGen,
+  obj_val : String,
+  vl : String,
+  elem : Ty,
+) -> Unit {
+  let is_u8 = qbe_is_u8_array_elem(g, elem)
+  let is_4b = qbe_is_4b_array_elem(g, elem)
+  let is_prim = qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem)
+  let flat_stride = qbe_flat_pod_stride(g, elem)
+  let alen = qbe_tmp(g)
+  let dp_p = qbe_tmp(g)
+  let dp = qbe_tmp(g)
+  qbe_emit(g, alen + " =l loadl " + obj_val)
+  qbe_emit(g, dp_p + " =l add " + obj_val + ", 24")
+  qbe_emit(g, dp + " =l loadl " + dp_p)
+  if is_u8 {
+    let has_pos = qbe_tmp(g)
+    let l_do = qbe_lbl(g, "faf_ms")
+    let l_end = qbe_lbl(g, "faf_end")
+    qbe_emit(g, has_pos + " =w csgtl " + alen + ", 0")
+    qbe_emit_term(g, "jnz " + has_pos + ", " + l_do + ", " + l_end)
+    qbe_emit_lbl(g, l_do)
+    let vw = qbe_tmp(g)
+    qbe_emit(g, vw + " =w copy " + vl)
+    qbe_emit(g, "call $memset(l " + dp + ", w " + vw + ", l " + alen + ")")
+    qbe_emit_term(g, "jmp " + l_end)
+    qbe_emit_lbl(g, l_end)
+  } else if is_4b {
+    let vw = qbe_tmp(g)
+    let is_zero = qbe_tmp(g)
+    let l_zero = qbe_lbl(g, "faf_f0")
+    let l_loop = qbe_lbl(g, "faf_fl")
+    let l_cond = qbe_lbl(g, "faf_fc")
+    let l_body = qbe_lbl(g, "faf_fb")
+    let l_end = qbe_lbl(g, "faf_fe")
+    qbe_emit(g, vw + " =w copy " + vl)
+    qbe_emit(g, is_zero + " =w ceqw " + vw + ", 0")
+    qbe_emit_term(g, "jnz " + is_zero + ", " + l_zero + ", " + l_loop)
+    qbe_emit_lbl(g, l_zero)
+    let has_pos = qbe_tmp(g)
+    let l_ms = qbe_lbl(g, "faf_fms")
+    qbe_emit(g, has_pos + " =w csgtl " + alen + ", 0")
+    qbe_emit_term(g, "jnz " + has_pos + ", " + l_ms + ", " + l_end)
+    qbe_emit_lbl(g, l_ms)
+    let byte_len = qbe_tmp(g)
+    qbe_emit(g, byte_len + " =l shl " + alen + ", 2")
+    qbe_emit(g, "call $memset(l " + dp + ", w 0, l " + byte_len + ")")
+    qbe_emit_term(g, "jmp " + l_end)
+    qbe_emit_lbl(g, l_loop)
+    let idx_slot = qbe_alloc_slot(g)
+    qbe_emit(g, "storel 0, " + idx_slot)
+    qbe_emit_term(g, "jmp " + l_cond)
+    qbe_emit_lbl(g, l_cond)
+    let cur_i = qbe_tmp(g)
+    let cmp_i = qbe_tmp(g)
+    qbe_emit(g, cur_i + " =l loadl " + idx_slot)
+    qbe_emit(g, cmp_i + " =w csltl " + cur_i + ", " + alen)
+    qbe_emit_term(g, "jnz " + cmp_i + ", " + l_body + ", " + l_end)
+    qbe_emit_lbl(g, l_body)
+    let off = qbe_tmp(g)
+    let ep = qbe_tmp(g)
+    qbe_emit(g, off + " =l shl " + cur_i + ", 2")
+    qbe_emit(g, ep + " =l add " + dp + ", " + off)
+    qbe_emit(g, "storew " + vw + ", " + ep)
+    let next_i = qbe_tmp(g)
+    qbe_emit(g, next_i + " =l add " + cur_i + ", 1")
+    qbe_emit(g, "storel " + next_i + ", " + idx_slot)
+    qbe_emit_term(g, "jmp " + l_cond)
+    qbe_emit_lbl(g, l_end)
+  } else {
+    let idx_slot = qbe_alloc_slot(g)
+    let l_cond = qbe_lbl(g, "faf_cond")
+    let l_body = qbe_lbl(g, "faf_body")
+    let l_end = qbe_lbl(g, "faf_end")
+    qbe_emit(g, "storel 0, " + idx_slot)
+    qbe_emit_term(g, "jmp " + l_cond)
+    qbe_emit_lbl(g, l_cond)
+    let cur_i = qbe_tmp(g)
+    let cmp_i = qbe_tmp(g)
+    qbe_emit(g, cur_i + " =l loadl " + idx_slot)
+    qbe_emit(g, cmp_i + " =w csltl " + cur_i + ", " + alen)
+    qbe_emit_term(g, "jnz " + cmp_i + ", " + l_body + ", " + l_end)
+    qbe_emit_lbl(g, l_body)
+    match qbe_flat_pod_struct_info(g, elem) {
+      Some(sinfo) => {
+        let ep = qbe_emit_arr_elem_addr(g, dp, cur_i, flat_stride)
+        qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, true, obj_val)
+      }
+      None =>
+        if is_prim {
+          let off = qbe_tmp(g)
+          let ep = qbe_tmp(g)
+          qbe_emit(g, off + " =l shl " + cur_i + ", 3")
+          qbe_emit(g, ep + " =l add " + dp + ", " + off)
+          qbe_emit(g, "storel " + vl + ", " + ep)
+        } else {
+          qbe_emit_adopt_if_frozen(g, obj_val, vl, elem, true)
+          qbe_emit(g, "call $pion_arr_set(l " + obj_val + ", l " + cur_i + ", l " + vl + ")")
+        }
+    }
+    let next_i = qbe_tmp(g)
+    qbe_emit(g, next_i + " =l add " + cur_i + ", 1")
+    qbe_emit(g, "storel " + next_i + ", " + idx_slot)
+    qbe_emit_term(g, "jmp " + l_cond)
+    qbe_emit_lbl(g, l_end)
+  }
+}
+
+///|
 fn qbe_emit_method_call_dispatch(
   g : QbeGen,
   obj_expr : Expr,
@@ -46864,107 +47003,7 @@ fn qbe_emit_method_call_dispatch(
         let va = qbe_emit_arg_maybe_borrow(g, args[0], Some(elem), args_pure)
         let vv = va.qv
         let vl = qbe_as_l(g, vv)
-        let is_u8 = qbe_is_u8_array_elem(g, elem)
-        let is_4b = qbe_is_4b_array_elem(g, elem)
-        let is_prim = qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem)
-        let flat_stride = qbe_flat_pod_stride(g, elem)
-        let alen = qbe_tmp(g)
-        let dp_p = qbe_tmp(g)
-        let dp = qbe_tmp(g)
-        qbe_emit(g, alen + " =l loadl " + obj_val)
-        qbe_emit(g, dp_p + " =l add " + obj_val + ", 24")
-        qbe_emit(g, dp + " =l loadl " + dp_p)
-        if is_u8 {
-          let has_pos = qbe_tmp(g)
-          let l_do = qbe_lbl(g, "faf_ms")
-          let l_end = qbe_lbl(g, "faf_end")
-          qbe_emit(g, has_pos + " =w csgtl " + alen + ", 0")
-          qbe_emit_term(g, "jnz " + has_pos + ", " + l_do + ", " + l_end)
-          qbe_emit_lbl(g, l_do)
-          let vw = qbe_tmp(g)
-          qbe_emit(g, vw + " =w copy " + vl)
-          qbe_emit(g, "call $memset(l " + dp + ", w " + vw + ", l " + alen + ")")
-          qbe_emit_term(g, "jmp " + l_end)
-          qbe_emit_lbl(g, l_end)
-        } else if is_4b {
-          let vw = qbe_tmp(g)
-          let is_zero = qbe_tmp(g)
-          let l_zero = qbe_lbl(g, "faf_f0")
-          let l_loop = qbe_lbl(g, "faf_fl")
-          let l_cond = qbe_lbl(g, "faf_fc")
-          let l_body = qbe_lbl(g, "faf_fb")
-          let l_end = qbe_lbl(g, "faf_fe")
-          qbe_emit(g, vw + " =w copy " + vl)
-          qbe_emit(g, is_zero + " =w ceqw " + vw + ", 0")
-          qbe_emit_term(g, "jnz " + is_zero + ", " + l_zero + ", " + l_loop)
-          qbe_emit_lbl(g, l_zero)
-          let has_pos = qbe_tmp(g)
-          let l_ms = qbe_lbl(g, "faf_fms")
-          qbe_emit(g, has_pos + " =w csgtl " + alen + ", 0")
-          qbe_emit_term(g, "jnz " + has_pos + ", " + l_ms + ", " + l_end)
-          qbe_emit_lbl(g, l_ms)
-          let byte_len = qbe_tmp(g)
-          qbe_emit(g, byte_len + " =l shl " + alen + ", 2")
-          qbe_emit(g, "call $memset(l " + dp + ", w 0, l " + byte_len + ")")
-          qbe_emit_term(g, "jmp " + l_end)
-          qbe_emit_lbl(g, l_loop)
-          let idx_slot = qbe_alloc_slot(g)
-          qbe_emit(g, "storel 0, " + idx_slot)
-          qbe_emit_term(g, "jmp " + l_cond)
-          qbe_emit_lbl(g, l_cond)
-          let cur_i = qbe_tmp(g)
-          let cmp_i = qbe_tmp(g)
-          qbe_emit(g, cur_i + " =l loadl " + idx_slot)
-          qbe_emit(g, cmp_i + " =w csltl " + cur_i + ", " + alen)
-          qbe_emit_term(g, "jnz " + cmp_i + ", " + l_body + ", " + l_end)
-          qbe_emit_lbl(g, l_body)
-          let off = qbe_tmp(g)
-          let ep = qbe_tmp(g)
-          qbe_emit(g, off + " =l shl " + cur_i + ", 2")
-          qbe_emit(g, ep + " =l add " + dp + ", " + off)
-          qbe_emit(g, "storew " + vw + ", " + ep)
-          let next_i = qbe_tmp(g)
-          qbe_emit(g, next_i + " =l add " + cur_i + ", 1")
-          qbe_emit(g, "storel " + next_i + ", " + idx_slot)
-          qbe_emit_term(g, "jmp " + l_cond)
-          qbe_emit_lbl(g, l_end)
-        } else {
-          let idx_slot = qbe_alloc_slot(g)
-          let l_cond = qbe_lbl(g, "faf_cond")
-          let l_body = qbe_lbl(g, "faf_body")
-          let l_end = qbe_lbl(g, "faf_end")
-          qbe_emit(g, "storel 0, " + idx_slot)
-          qbe_emit_term(g, "jmp " + l_cond)
-          qbe_emit_lbl(g, l_cond)
-          let cur_i = qbe_tmp(g)
-          let cmp_i = qbe_tmp(g)
-          qbe_emit(g, cur_i + " =l loadl " + idx_slot)
-          qbe_emit(g, cmp_i + " =w csltl " + cur_i + ", " + alen)
-          qbe_emit_term(g, "jnz " + cmp_i + ", " + l_body + ", " + l_end)
-          qbe_emit_lbl(g, l_body)
-          match qbe_flat_pod_struct_info(g, elem) {
-            Some(sinfo) => {
-              let ep = qbe_emit_arr_elem_addr(g, dp, cur_i, flat_stride)
-              qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, true, obj_val)
-            }
-            None =>
-              if is_prim {
-                let off = qbe_tmp(g)
-                let ep = qbe_tmp(g)
-                qbe_emit(g, off + " =l shl " + cur_i + ", 3")
-                qbe_emit(g, ep + " =l add " + dp + ", " + off)
-                qbe_emit(g, "storel " + vl + ", " + ep)
-              } else {
-                qbe_emit_adopt_if_frozen(g, obj_val, vl, elem, true)
-                qbe_emit(g, "call $pion_arr_set(l " + obj_val + ", l " + cur_i + ", l " + vl + ")")
-              }
-          }
-          let next_i = qbe_tmp(g)
-          qbe_emit(g, next_i + " =l add " + cur_i + ", 1")
-          qbe_emit(g, "storel " + next_i + ", " + idx_slot)
-          qbe_emit_term(g, "jmp " + l_cond)
-          qbe_emit_lbl(g, l_end)
-        }
+        qbe_emit_fixed_array_fill_vals(g, obj_val, vl, elem)
         if !va.borrowed {
           qbe_rc_dec(g, vv.reg, vv.ty)
         }
@@ -75170,6 +75209,9 @@ fn qbe_emit_fn_decl(g : QbeGen, fd : FnDecl, out : StringBuilder) -> Unit {
   match finfo_opt {
     None => ()
     Some(finfo) => {
+      if fd.type_params.length() > 0 && qbe_fn_uses_map(g, finfo, "") {
+        return
+      }
       let sym = if fd.receiver_type != "" {
         qbe_local_method_sym(g, fd.receiver_type, fd.name)
       } else {

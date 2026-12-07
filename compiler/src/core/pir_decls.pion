@@ -293,7 +293,7 @@ fn pir_emit_lfn_into_buffers(
     inlined_body
   }
   let borrowed_mut_vars : Map[String, Bool] = Map([])
-  let opt_body = if !is_verify && self_key.length() > 0 && mut_param_names.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_calls_key(rot_body, self_key) {
+  let opt_body = if !is_verify && g.live_tparams.length() == 0 && self_key.length() > 0 && mut_param_names.length() == 0 && g.boxed_mut_vars.length() == 0 && pir_block_calls_key(rot_body, self_key) {
     match pir_opt_tco_block(g, lfn, self_key, rot_body, mut_vars, borrowed_mut_vars) {
       Some(tb) => tb
       None => rot_body
@@ -301,8 +301,8 @@ fn pir_emit_lfn_into_buffers(
   } else {
     rot_body
   }
-  let noesc_locals = pir_collect_noescape_local_clos(g, lg, opt_body, mut_vars)
-  let noesc_aggs = pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars)
+  let noesc_locals = if g.live_tparams.length() == 0 { pir_collect_noescape_local_clos(g, lg, opt_body, mut_vars) } else { Map([]) }
+  let noesc_aggs = if g.live_tparams.length() == 0 { pir_collect_noescape_local_aggs(g, lg, opt_body, mut_vars) } else { Map([]) }
   let pe = pir_new_emit(
     g, lg, lfn, is_sret, false, noesc_locals, noesc_aggs, mut_vars,
     borrowed_mut_vars, mut_param_set, fn_span, mut_param_names, mut_param_pregs, mut_param_tys,
@@ -386,7 +386,13 @@ fn pir_write_qbe_fn(
 }
 
 ///|
-fn pir_build_params_sig(is_sret : Bool, params : Array[Param], param_tys : Array[Ty], c_abi : Bool) -> String {
+fn pir_build_params_sig(
+  is_sret : Bool,
+  params : Array[Param],
+  param_tys : Array[Ty],
+  c_abi : Bool,
+  tparams~ : Array[String] = [],
+) -> String {
   let sb = StringBuilder()
   if is_sret { sb.write_string("l %__sret") }
   let mut pi = 0
@@ -402,28 +408,56 @@ fn pir_build_params_sig(is_sret : Bool, params : Array[Param], param_tys : Array
     sb.write_string(pi.to_string())
     pi = pi + 1
   }
+  let mut tpi = 0
+  while tpi < tparams.length() {
+    if is_sret || params.length() > 0 || tpi > 0 { sb.write_string(", ") }
+    sb.write_string("l %tp_")
+    sb.write_string(tparams[tpi])
+    tpi = tpi + 1
+  }
   sb.to_string()
 }
 
 ///|
 fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, out : StringBuilder) -> Bool {
-  if !pir_fn_sig_eligible(g, fd, finfo) { return false }
+  let is_poly = fd.type_params.length() > 0
+  if is_poly {
+    if fd.type_bounds.length() != 0 { return false }
+    g.cur_tparams = fd.type_params
+    g.live_tparams = fd.type_params
+    if g.cur_type_subst.length() > 0 { g.cur_type_subst = Map([]) }
+    if g.lexical_type_subst.length() > 0 { g.lexical_type_subst = Map([]) }
+  }
+  if !pir_fn_sig_eligible(g, fd, finfo) {
+    if is_poly { g.cur_tparams = []; g.live_tparams = [] }
+    return false
+  }
   let lg = pir_get_lg(g)
   let self_item = if fd.receiver_type.length() > 0 { fd.receiver_type + "::" + fd.name } else { fd.name }
   let self_key = "fn:" + l_gq(g.tc.pkg_name, self_item)
-  let lfn_opt = if fd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS {
+  let lfn_opt = if is_poly {
+    pir_lower_fn_subst(lg, g.tc, fd, finfo, Map([]), self_key)
+  } else if fd.body.length() <= PIR_LOWER_CACHE_MAX_AST_STMTS {
     pir_lower_fn_cached(lg, g.tc, fd, finfo, self_key)
   } else {
     pir_lower_fn(lg, g.tc, fd, finfo)
   }
-  let lfn = match lfn_opt { Some(f) => f; None => { let _ = QBE_PIR_FALLBACKS.fetch_add(1); return false } }
+  let lfn = match lfn_opt {
+    Some(f) => f
+    None => { if is_poly { g.cur_tparams = []; g.live_tparams = [] }; let _ = QBE_PIR_FALLBACKS.fetch_add(1); return false }
+  }
   let body_flags : Array[Bool] = [false, false]
-  if !pir_body_eligible_flags(g, lg, lfn, body_flags) { let _ = QBE_PIR_FALLBACKS.fetch_add(1); return false }
+  if !pir_body_eligible_flags(g, lg, lfn, body_flags) {
+    if is_poly { g.cur_tparams = []; g.live_tparams = [] }
+    let _ = QBE_PIR_FALLBACKS.fetch_add(1)
+    return false
+  }
   let is_sret = qbe_fn_uses_sret_ret(g, finfo)
   let rc_zeros = pir_emit_lfn_into_buffers(
     g, lg, lfn, self_key, sym, fd.span, fd.is_verify, is_sret, false,
-    finfo.ret_ty, finfo.ret_ty, body_flags, false, false, "", "", [], "", 0,
+    finfo.ret_ty, finfo.ret_ty, body_flags, is_poly, false, "", "", [], "", 0,
   )
+  if is_poly { g.cur_tparams = []; g.live_tparams = [] }
   qbe_record_sym(
     g, sym,
     if fd.receiver_type != "" { fd.receiver_type + "::" + fd.name } else { fd.name },
@@ -433,7 +467,7 @@ fn pir_try_emit_fn_decl(g : QbeGen, fd : FnDecl, finfo : FnInfo, sym : String, o
   pir_write_qbe_fn(
     g, out, fd.is_pub || g.unit_mode || g.export_internals,
     if is_sret { "" } else { qbe_abi_ty(finfo.ret_ty) },
-    sym, pir_build_params_sig(is_sret, fd.params, finfo.param_tys, false), rc_zeros,
+    sym, pir_build_params_sig(is_sret, fd.params, finfo.param_tys, false, tparams=fd.type_params), rc_zeros,
   )
   let _ = QBE_PIR_HITS.fetch_add(1)
   true
@@ -450,7 +484,7 @@ fn pir_try_emit_impl_method(
   c_target : String,
   out : StringBuilder,
 ) -> Bool {
-  if id.type_params.length() != 0 || !pir_fn_sig_eligible(g, md, finfo) { return false }
+  if id.type_params.length() != 0 || md.type_params.length() != 0 || !pir_fn_sig_eligible(g, md, finfo) { return false }
   let lg = pir_get_lg(g)
   let self_key = "implfn:" + iinfo.pkg_name + "|" + l_gq(g.tc.pkg_name, iinfo.trait_name) + "|" + l_gq(g.tc.pkg_name, iinfo.target_type) + "|" + md.name
   let lfn = match pir_lower_fn_subst(lg, g.tc, md, finfo, Map([]), self_key) {

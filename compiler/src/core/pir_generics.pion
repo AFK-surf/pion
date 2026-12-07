@@ -51,7 +51,7 @@ fn pir_lookup_struct_info_inst(
       let mut i = 0
       while i < si.field_tys.length() {
         let fty = subst_ty(si.field_tys[i], subst)
-        if qbe_ty_has_param(fty) {
+        if !pir_ty_ok(g, fty) {
           return None
         }
         ftys.push(fty)
@@ -95,7 +95,7 @@ fn pir_lookup_struct_field_inst(
       let utargs = pir_unqual_targs(g, targs)
       let subst = make_subst(si.decl.type_params, utargs)
       let fty = subst_ty(si.field_tys[fidx], subst)
-      if qbe_ty_has_param(fty) {
+      if !pir_ty_ok(g, fty) {
         return None
       }
       Some((fidx, fty))
@@ -127,7 +127,7 @@ fn pir_lookup_enum_variant_inst(
       let mut i = 0
       while i < vi.field_tys.length() {
         let fty = subst_ty(vi.field_tys[i], subst)
-        if qbe_ty_has_param(fty) {
+        if !pir_ty_ok(g, fty) {
           return None
         }
         ftys.push(fty)
@@ -165,7 +165,7 @@ fn pir_struct_ty_ok(
       }
       let mut i = 0
       while i < targs.length() {
-        if qbe_ty_has_param(targs[i]) || !pir_ty_ok_depth(g, targs[i], depth + 1) {
+        if !pir_ty_ok_depth(g, targs[i], depth + 1) {
           return false
         }
         i = i + 1
@@ -195,7 +195,7 @@ fn pir_enum_ty_ok(
       }
       let mut i = 0
       while i < targs.length() {
-        if qbe_ty_has_param(targs[i]) || !pir_ty_ok_depth(g, targs[i], depth + 1) {
+        if !pir_ty_ok_depth(g, targs[i], depth + 1) {
           return false
         }
         i = i + 1
@@ -264,7 +264,8 @@ fn pir_resolve_citem(
           if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 || dicts.length() != 0 {
             return None
           }
-          if cpkg != g.tc.pkg_name && !fd.is_pub && !qbe_pkg_exports_internals(g, cpkg) {
+          let needs_priv_mono = decl_pkg != "" && !fd.is_pub && !qbe_pkg_exports_internals(g, decl_pkg)
+          if needs_priv_mono && qbe_fn_is_stub_body(fd.body) {
             return None
           }
           let ptys : Array[Ty] = []
@@ -283,10 +284,15 @@ fn pir_resolve_citem(
           if !pir_ty_ok(g, rt) {
             return None
           }
-          let is_sret = qbe_fn_uses_sret_ret(g, qfi)
+          let sym = if needs_priv_mono && emit_mono {
+            qbe_request_mono(g, base_sym, qfi, Map([]), decl_pkg).sym
+          } else {
+            base_sym
+          }
+          let is_sret = if needs_priv_mono { false } else { qbe_fn_uses_sret_ret(g, qfi) }
           return Some(
             PirCalleeSpec::{
-              sym: base_sym,
+              sym: sym,
               param_tys: ptys,
               param_abi_tys: ptys,
               param_is_mut: pmuts,
@@ -306,7 +312,7 @@ fn pir_resolve_citem(
         let utargs : Array[Ty] = []
         let mut ti = 0
         while ti < targs.length() {
-          if qbe_ty_has_param(targs[ti]) || !pir_ty_ok(g, targs[ti]) {
+          if !pir_ty_ok(g, targs[ti]) {
             return None
           }
           utargs.push(pir_unqual_local_ty(g, targs[ti]))
@@ -333,7 +339,7 @@ fn pir_resolve_citem(
         while i < fi.param_tys.length() {
           let gq_p = l_gq_ty(cpkg, fi.param_tys[i])
           let pt = subst_ty(gq_p, subst)
-          if qbe_ty_has_param(pt) || !pir_ty_ok(g, pt) {
+          if !pir_ty_ok(g, pt) {
             return None
           }
           ptys.push(pt)
@@ -343,7 +349,7 @@ fn pir_resolve_citem(
         }
         let gq_r = l_gq_ty(cpkg, fi.ret_ty)
         let rt = subst_ty(gq_r, subst)
-        if qbe_ty_has_param(rt) || !pir_ty_ok(g, rt) {
+        if !pir_ty_ok(g, rt) {
           return None
         }
         if needs_mono {
@@ -435,7 +441,7 @@ fn pir_resolve_citem(
         while ki < iks.length() {
           match itc.impls.get(iks[ki]) {
             Some(cand) =>
-              if l_gq(ipkg, cand.trait_name) == gtrait && l_gq(ipkg, cand.target_type) == gtarget {
+              if l_gq(ipkg, cand.trait_name) == gtrait && (cand.target_type == gtarget || l_gq(ipkg, cand.target_type) == gtarget) {
                 found = Some(cand)
                 break
               }
@@ -615,6 +621,17 @@ fn pir_find_impl_for_method(
       Some(otc) => return pir_find_impl_in_tc(otc, tname, m, bound_tk)
       None => ()
     }
+  }
+  let mut k = 0
+  while k < b.g.inputs.length() {
+    let itc = b.g.inputs[k].tc
+    if itc.pkg_name != b.tc.pkg_name {
+      match pir_find_impl_in_tc(itc, tname, m, bound_tk) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+    }
+    k = k + 1
   }
   None
 }
