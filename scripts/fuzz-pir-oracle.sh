@@ -1,20 +1,32 @@
 #!/bin/sh
-# Large-corpus standing differential fuzz driver for Pion PIR correctness oracle.
-# Runs `tests/e2e/pir_diff_oracle/run_e2e.sh` across many seeds (default 25) to
-# stress dev / release / wasm32 / ASan(+LSan) parity and cold-source vs
-# warm-.pionstub + concurrent cold-CAS byte parity outside CI's 3-minute budget.
+# Standing multi-seed structural differential oracle fuzzer for Linux stations
+# (outside CI's 3-minute budget). Pre-builds libpionrt_asan.a once and reuses it
+# across all seeds so each seed runs in ~2 seconds.
+#
+# Usage:
+#   sh scripts/fuzz-pir-oracle.sh <pionc> [num_seeds] [start_seed] [cases_per_seed]
 set -eu
-
-PIONC="${1:?usage: fuzz-pir-oracle.sh <pionc> [num_seeds]}"
-NUM_SEEDS="${2:-${PION_FUZZ_SEEDS:-25}}"
-START_SEED="${PION_FUZZ_START_SEED:-1}"
-CASES="${PION_ORACLE_CASES:-16}"
+PIONC="${1:?usage: fuzz-pir-oracle.sh <pionc> [num_seeds] [start_seed] [cases_per_seed]}"
+NUM_SEEDS="${2:-25}"
+START_SEED="${3:-1}"
+CASES="${4:-16}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+TMP_ASAN=""
+cleanup() { [ -z "$TMP_ASAN" ] || rm -rf "$TMP_ASAN"; }
+trap cleanup EXIT INT TERM
+
+if [ -z "${PION_RT_ASAN_LIB:-}" ] || [ ! -f "${PION_RT_ASAN_LIB}" ]; then
+  TMP_ASAN=$(mktemp -d)
+  if CC="${CC:-cc}" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_ASAN/libpionrt_asan.a" >/dev/null 2>&1; then
+    export PION_RT_ASAN_LIB="$TMP_ASAN/libpionrt_asan.a"
+  fi
+fi
 
 i=0
 while [ "$i" -lt "$NUM_SEEDS" ]; do
-  S=$((START_SEED + i))
-  PION_ORACLE_SEED="$S" PION_ORACLE_CASES="$CASES" \
+  seed=$((START_SEED + i))
+  PION_ORACLE_SEED="$seed" PION_ORACLE_CASES="$CASES" \
     sh "$ROOT_DIR/tests/e2e/pir_diff_oracle/run_e2e.sh" "$PIONC"
   i=$((i + 1))
 done

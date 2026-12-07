@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
-"""Deterministic seeded differential oracle generator for Pion PIR codegen.
+"""Deterministic structurally-varied differential oracle generator for Pion PIR codegen.
 
-Generates terminating, deterministic Pion programs (single-file and multi-package
-workspaces) targeting high-risk PIR/LLBC/CAS seam classes:
+Generates terminating, deterministic Pion programs (single-file and 3-package
+workspaces) where `--seed` drives BOTH program structure (family selection,
+statement ordering, control-flow nesting, runtime-op interleavings, sink
+combinations, match arity, and closure indirection) AND values across four
+high-risk PIR/LLBC/CAS seam classes:
   - Family A: mut RC fields (String/Option/Array/closure) overwritten inside
-              CClosure calls & HOF callbacks (catches #480-class UAF).
+              self-replacing CClosure calls & dynamic HOF callbacks (#480 class).
   - Family B: flat val structs containing RC fields in Array[ValStruct] across
-              loops interleaved with runtime ops / math_sqrt / io_print / allocs
-              (catches #481-class flat_field_vals wipe / SEGV / zero-read).
-  - Family C: unannotated Ok(v) / Err(e) / None flowing directly, via inlined
-              callees, indirect fn values, and escaping/stack closures into BOTH
-              packed Result[Int, Int]/Result[Int, SmallErr]/Option[Int] AND boxed
-              Result[Int, String]/Option[String] (catches #484-class c48/c49/d02/d07
-              and Err-closure capture bugs).
-  - Family D: combined control-flow, packed <=8B val structs, niche Option[Enum],
-              jtbl match, early returns, Map, StrView/BytesView, Ptr inline ops,
-              Strong/Weak handles, and #into conversions.
-  - Workspace mode: 3-package graph (core_types -> mid_ops -> app_main) exercising
-              generic structs/enums, #into, pub const match jtbl, cross-package
-              noescape closures & borrowed array reads for cold-source vs
-              warm-.pionstub and concurrent cold-CAS byte-for-byte parity
-              (catches #478-class CAS determinism regressions).
+              loops/branches interleaved with runtime ops (io_print, math_sqrt,
+              black_box, Bytes::new, Map::set, Strong::new) (#481 class).
+  - Family C: unannotated Ok(v) / Err(e) / None flowing through randomized mixes
+              of inlined callees, indirect fn values, escaping/stack closures,
+              beta-reduced HOFs, and tail returns into BOTH packed
+              Result[Int, Int]/Result[Int, SmallErr]/Option[Int] AND boxed
+              Result[Int, String]/Result[Payload, String]/Option[String] (#484 class).
+  - Family D: packed <=8B val structs, niche Option[Enum], variable-arity jtbl
+              match, Map, StrView/BytesView, Ptr inline ops (i64/i32/u8),
+              early returns, and Strong/Weak alive + dead upgrade checks.
+  - Workspace mode: 3-package graph (core_types -> mid_ops -> app_main) for
+              cold-source (in distinct directory basename, catching #478
+              EMPTY_SPAN cwd leaks) vs warm-.pionstub and concurrent cold-CAS
+              Wasm32 byte-for-byte parity.
 """
 
 import argparse
 import os
 import random
-import sys
 
 
 def gen_single(seed: int, cases: int) -> str:
@@ -126,6 +127,11 @@ fn ret_untyped_ok(x : Int) -> Result[Int, Int] {
   r
 }
 
+fn ret_untyped_err(x : Int) -> Result[Int, Int] {
+  let r = Err(x)
+  r
+}
+
 fn make_fresh_str(prefix : String, n : Int) -> String {
   prefix + "_" + n.to_string() + "_" + (n * 7 + 3).to_string()
 }
@@ -134,27 +140,87 @@ fn make_payload(n : Int) -> Payload {
   Payload::{ code: n, msg: make_fresh_str("pay", n) }
 }
 
-fn install_self_replacing(h : Holder, n : Int) -> Unit {
+fn install_self_replacing(h : Holder, n : Int, flip : Bool) -> Unit {
   let cap = make_fresh_str("cap_only_in_env", n)
   h.cb_str = fn(s : String) -> Int {
-    h.text = make_fresh_str("overwritten", n)
-    h.items = [make_fresh_str("fresh", n)]
-    h.cb_str = fn(t : String) -> Int { (t + "!").length() * 2 }
+    if flip {
+      h.cb_str = fn(t : String) -> Int { (t + "!").length() * 2 }
+      h.text = make_fresh_str("overwritten", n)
+      h.items = [make_fresh_str("fresh", n)]
+    } else {
+      h.text = make_fresh_str("overwritten", n)
+      h.items = [make_fresh_str("fresh", n)]
+      h.cb_str = fn(t : String) -> Int { (t + "!").length() * 2 }
+    }
     let joined = s + "|" + cap + "!"
     joined.length() + joined.code_unit_at(0) + joined.code_unit_at(joined.length() - 1)
   }
 }
+
+fn install_opt_self_replacing(h : Holder, n : Int) -> Unit {
+  let cap = make_fresh_str("cap_opt_env", n)
+  h.cb_opt = fn(p : Option[Payload]) -> Int {
+    h.opt = None
+    h.cb_opt = fn(_ : Option[Payload]) -> Int { 999 + n }
+    let churn = make_fresh_str("churn_opt", n + 1)
+    let cp = cap + "!"
+    match p {
+      Some(v) => {
+        let joined = v.msg + ":" + cp
+        v.code * 3 + joined.length() + joined.code_unit_at(0) + churn.length()
+      }
+      None => -7
+    }
+  }
+}
 """)
+
+    # Guarantee every seed hits all 4 seam families at least once, then structurally mix.
+    fam_order = [0, 1, 2, 3]
+    for _ in range(max(0, cases - 4)):
+        fam_order.append(rng.randint(0, 3))
+    if cases > 4:
+        tail = fam_order[4:]
+        rng.shuffle(tail)
+        fam_order = fam_order[:4] + tail
 
     call_lines = []
     for ci in range(cases):
-        fam = ci % 4
+        fam = fam_order[ci]
         fn_name = f"case_{seed}_{ci}"
         if fam == 0:
-            # Family A: mut RC field + CClosure self/arg overwrite (#480 class)
+            # Family A: structurally varied mut RC field + self-replacing CClosure / HOF
             v0 = rng.randint(1, 50)
             v1 = rng.randint(51, 120)
-            use_nested = rng.choice([True, False])
+            loops = rng.randint(1, 3)
+            flip = "true" if rng.choice([True, False]) else "false"
+            use_branch = rng.choice([True, False])
+            use_hof_arr = rng.choice([True, False])
+            steps = []
+            steps.append(f"  let mut iter = 0\n  while iter < {loops} {{")
+            steps.append(f"    h.opt = Some(make_payload({v0} + iter))")
+            steps.append(f"    install_opt_self_replacing(h, {v0} + iter)")
+            steps.append("    acc = mix(acc, (h.cb_opt)(h.opt))")
+            steps.append(f"    h.opt = Some(make_payload({v1} + iter))")
+            steps.append("    acc = mix(acc, (h.cb_opt)(h.opt))")
+            steps.append(f"    install_self_replacing(h, {v1} + iter, {flip})")
+            steps.append("    acc = mix(acc, (h.cb_str)(h.text))")
+            steps.append("    acc = mix(acc, (h.cb_str)(h.text))")
+            if use_branch:
+                steps.append(f"""    if (iter & 1) == 0 {{
+      let prev_items = h.items
+      h.items = [make_fresh_str("rep", {v0} + iter)]
+      acc = mix(acc, (prev_items[0] + "!").length())
+    }}""")
+            if use_hof_arr or ci < 4:
+                steps.append(f"""    let hof_arr : Array[(String) -> Int] = [fn(s : String) -> Int {{
+      h.text = make_fresh_str("clobber2", {v0 + v1} + iter)
+      (s + "!").length() + s.code_unit_at(0)
+    }}]
+    let dyn_cb = hof_arr[0]
+    acc = mix(acc, dyn_cb(h.text))""")
+            steps.append("    iter = iter + 1\n  }")
+            body = "\n".join(steps)
             out.append(f"""
 fn {fn_name}() -> Int {{
   let h = Holder::{{
@@ -170,49 +236,53 @@ fn {fn_name}() -> Int {{
     cb_str: fn(s : String) -> Int {{ s.length() }},
   }}
   let mut acc = {v0}
-  // Overwrite BOTH the mut RC field AND the mut closure field itself (capturing a heap payload) inside CClosure call.
-  let cap_payload_opt = make_fresh_str("cap_opt", {v0})
-  h.cb_opt = fn(p : Option[Payload]) -> Int {{
-    h.opt = None
-    h.cb_opt = fn(_ : Option[Payload]) -> Int {{ 999 }}
-    let churn1 = make_fresh_str("churn_a", {v0})
-    let churn2 = make_fresh_str("churn_b", {v1})
-    let cp = cap_payload_opt + "!"
-    match p {{
-      Some(v) => {{
-        let joined = v.msg + ":" + cp
-        v.code * 3 + joined.length() + joined.code_unit_at(0) + churn1.length() + churn2.length()
-      }}
-      None => -7
-    }}
-  }}
-  let r1 = (h.cb_opt)(h.opt)
-  acc = mix(acc, r1)
-  h.opt = Some(make_payload({v1}))
-  let r2 = (h.cb_opt)(h.opt)
-  acc = mix(acc, r2)
-  // Overwrite mut String field & mut Array field & self-replacing mut closure whose sole ref to `cap` is in its env.
-  install_self_replacing(h, {v1})
-  let r3 = (h.cb_str)(h.text)
-  acc = mix(acc, r3)
-  let r4 = (h.cb_str)(h.text)
-  acc = mix(acc, r4)
-  // Also test HOF receiving a closure (via dynamic Array lookup so it stays a CClosure) clobbering mut RC field arg.
-  let hof_arr : Array[(String) -> Int] = [fn(s : String) -> Int {{
-    h.text = make_fresh_str("clobber2", {v0 + v1})
-    (s + "!").length() + s.code_unit_at(0)
-  }}]
-  let dyn_cb = hof_arr[0]
-  let r5 = dyn_cb(h.text)
-  acc = mix(acc, r5)
-  {"acc = mix(acc, h.items[0].length() + h.text.length())" if use_nested else "acc = mix(acc, h.text.length())"}
+{body}
+  acc = mix(acc, h.items[0].length() + h.text.length())
   acc
 }}
 """)
         elif fam == 1:
-            # Family B: flat val struct with RC fields in Array + loops + runtime calls (#481 class)
-            n_elems = rng.randint(4, 10)
+            # Family B: flat val struct with RC fields across structurally varied runtime-op interleavings
+            n_elems = rng.randint(4, 9)
             base_k = rng.randint(1, 30)
+            ops_pool = ["io_print", "math_sqrt", "black_box", "bytes_new", "weak_op", "untaken_if"]
+            chosen_ops = rng.sample(ops_pool, k=rng.randint(3, 5))
+            if ci < 4 and "io_print" not in chosen_ops:
+                chosen_ops[0] = "io_print"
+            op_stmts = []
+            for op in chosen_ops:
+                if op == "io_print":
+                    op_stmts.append('    io_print(w, "")')
+                elif op == "math_sqrt":
+                    op_stmts.append("    let sq_tmp = math_sqrt(r.score + 1.0).to_int()\n    acc = mix(acc, sq_tmp)")
+                elif op == "black_box":
+                    op_stmts.append("    let bb_tmp = black_box(r.id + 3)\n    acc = mix(acc, bb_tmp)")
+                elif op == "bytes_new":
+                    op_stmts.append("    let btmp = Bytes::new(16)\n    acc = mix(acc, btmp.length())")
+                elif op == "weak_op":
+                    op_stmts.append("    let stmp = Strong::new(r.id)\n    acc = mix(acc, stmp.get())")
+                elif op == "untaken_if":
+                    op_stmts.append('    if r.id < -99999 { io_print(w, "never"); let _ = black_box(0) }')
+            interleave = "\n".join(op_stmts)
+            second_loop = rng.choice(["while_idx", "reverse_idx"])
+            if second_loop == "while_idx":
+                loop2 = """  let mut idx = 0
+  while idx < recs.length() {
+    let cur = recs[idx]
+    let d = math_sqrt((cur.id + 4).to_double()).to_int()
+    io_print(w, "")
+    acc = mix(acc, cur.id + cur.tag.length() + cur.note.length() + d + scratch[idx].length())
+    idx = idx + 1
+  }"""
+            else:
+                loop2 = """  let mut idx = recs.length() - 1
+  while idx >= 0 {
+    let cur = recs[idx]
+    let d = black_box(cur.id + 5)
+    if cur.id < -10000 { io_print(w, "never") }
+    acc = mix(acc, cur.id + cur.tag.code_unit_at(0) + cur.note.length() + d + scratch[idx].length())
+    idx = idx - 1
+  }"""
             out.append(f"""
 fn {fn_name}(w : World) -> Int {{
   let recs : Array[FlatRec] = []
@@ -227,53 +297,37 @@ fn {fn_name}(w : World) -> Int {{
   let mut acc = {base_k}
   for r in recs {{
     let pre = r.tag.length() + r.id
-    io_print(w, "")
-    let sq = math_sqrt(r.score + 1.0).to_int()
-    scratch.push(r.note + ":" + sq.to_string())
+{interleave}
+    scratch.push(r.note + ":" + pre.to_string())
     let post = r.tag.length() + r.note.length() + r.tag.code_unit_at(0) + r.note.code_unit_at(0)
-    acc = mix(acc, pre + post + sq)
+    acc = mix(acc, pre + post)
   }}
-  let mut idx = 0
-  while idx < recs.length() {{
-    let cur = recs[idx]
-    let d = math_sqrt((cur.id + 4).to_double()).to_int()
-    io_print(w, "")
-    acc = mix(acc, cur.id + cur.tag.length() + cur.note.length() + d + scratch[idx].length())
-    idx = idx + 1
-  }}
+{loop2}
   acc
 }}
 """)
-            call_lines.append(f'  digest = mix(digest, {fn_name}(w))\n  count = count + 1')
+            call_lines.append(f"  digest = mix(digest, {fn_name}(w))\n  count = count + 1")
             continue
         elif fam == 2:
-            # Family C: unannotated Ok / Err / None dual-flow + inlined + fn-val + closure capture (#484 class + Invar Err note)
+            # Family C: structurally varied unannotated Ok/Err/None dual-flow across sinks
             ok_v = rng.randint(1, 90)
             err_v = rng.randint(1, 90)
             err_tag = rng.choice(["SmallErr::E0", "SmallErr::E1", "SmallErr::E2"])
-            out.append(f"""
-fn {fn_name}() -> Int {{
-  let u_ok = Ok({ok_v})
-  let u_err_i = Err({err_v})
-  let u_err_s = Err(make_fresh_str("boom", {err_v}))
-  let u_none_i = None
-  let u_none_s = None
-  let u_pay = Ok(make_payload({ok_v}))
-  let mut acc = 0
-  // Direct inlined callees (c49 & d07 class)
+            blocks = [
+                f"""  // Direct inlined callees (c49 & d07 class)
   acc = mix(acc, ti_res(u_ok))
   acc = mix(acc, te_res(u_ok))
   acc = mix(acc, ts_res(u_ok))
   acc = mix(acc, ti_res(u_err_i))
   acc = mix(acc, ts_res(u_err_s))
   acc = mix(acc, opt_i(u_none_i))
-  acc = mix(acc, opt_s(u_none_s))
-  // Indirect function values (d02 class)
+  acc = mix(acc, opt_s(u_none_s))""",
+                """  // Indirect function values (d02 class)
   let g_ti : (Result[Int, Int]) -> Int = ti_res
   let g_ts : (Result[Int, String]) -> Int = ts_res
   let g_te : (Result[Int, SmallErr]) -> Int = te_res
-  acc = mix(acc, g_ti(u_ok) + g_ts(u_ok) + g_te(u_ok) + g_ti(u_err_i) + g_ts(u_err_s))
-  // Escaping heap closures capturing unannotated Ok, Err(Int), Err(String), None, and RC Ok(Payload)
+  acc = mix(acc, g_ti(u_ok) + g_ts(u_ok) + g_te(u_ok) + g_ti(u_err_i) + g_ts(u_err_s))""",
+                f"""  // Escaping heap closures capturing unannotated Ok, Err(Int), Err(String), None, Ok(Payload)
   let f_ok : () -> Int = fn() -> Int {{
     let p_arr : Array[Result[Int, SmallErr]] = [u_ok, Err({err_tag})]
     let b_arr : Array[Result[Int, String]] = [u_ok]
@@ -294,39 +348,78 @@ fn {fn_name}() -> Int {{
   let f_pay : (Bool) -> Option[Result[Payload, String]] = fn(skip : Bool) -> Option[Result[Payload, String]] {{
     if skip {{ None }} else {{ Some(u_pay) }}
   }}
-  let f_none : () -> Int = fn() -> Int {{
-    opt_i(u_none_i) + opt_s(u_none_s)
-  }}
-  acc = mix(acc, f_ok())
-  acc = mix(acc, f_err_i())
-  acc = mix(acc, f_err_s())
-  acc = mix(acc, f_none())
-  let pr = match f_pay(false) {{
-    Some(Ok(p)) => p.code + p.msg.length()
-    _ => -1
-  }}
-  let pr2 = match f_pay(true) {{
-    None => 11
-    _ => -2
-  }}
-  acc = mix(acc, pr + pr2)
-  // Also test closure beta-reduction & inlined tail return of unannotated Ok/Err/None
+  let f_none : () -> Int = fn() -> Int {{ opt_i(u_none_i) + opt_s(u_none_s) }}
+  acc = mix(acc, f_ok() + f_err_i() + f_err_s() + f_none())
+  let pr = match f_pay(false) {{ Some(Ok(p)) => p.code + p.msg.length(); _ => -1 }}
+  let pr2 = match f_pay(true) {{ None => 11; _ => -2 }}
+  acc = mix(acc, pr + pr2)""",
+                f"""  // Closure beta-reduction & tail-return forwarding of unannotated Ok/Err
   let r_beta = apply_hof({ok_v}, fn(x : Int) -> Int {{
     let inner_ok = Ok(x)
-    ti_res(inner_ok) + ts_res(inner_ok)
+    let inner_err = Err(x + 2)
+    ti_res(inner_ok) + ts_res(inner_ok) + ti_res(inner_err)
   }})
-  let r_tail = ti_res(ret_untyped_ok({ok_v})) + apply_res_hof({ok_v}, fn(x : Int) -> Result[Int, Int] {{
-    let inner_r = Ok(x + 1)
+  let r_tail = ti_res(ret_untyped_ok({ok_v})) + ti_res(ret_untyped_err({err_v})) + apply_res_hof({ok_v}, fn(x : Int) -> Result[Int, Int] {{
+    let inner_r = if (x & 1) == 0 {{ Ok(x + 1) }} else {{ Err(x + 3) }}
     inner_r
   }})
-  acc = mix(acc, r_beta + r_tail)
+  acc = mix(acc, r_beta + r_tail)""",
+            ]
+            if ci >= 4:
+                rng.shuffle(blocks)
+                blocks = blocks[: rng.randint(2, 4)]
+            joined_blocks = "\n".join(blocks)
+            out.append(f"""
+fn {fn_name}() -> Int {{
+  let u_ok = Ok({ok_v})
+  let u_err_i = Err({err_v})
+  let u_err_s = Err(make_fresh_str("boom", {err_v}))
+  let u_none_i = None
+  let u_none_s = None
+  let u_pay = Ok(make_payload({ok_v}))
+  let mut acc = 0
+{joined_blocks}
   acc
 }}
 """)
         else:
-            # Family D: packed val struct + jtbl match + Map + StrView + Ptr inline ops + Strong/Weak
-            n_iter = rng.randint(8, 24)
+            # Family D: structurally varied packed val struct + variable-arity jtbl + Ptr + Map + Weak
+            n_iter = rng.randint(8, 22)
             base_v = rng.randint(1, 40)
+            n_arms = rng.randint(5, 10)
+            use_i32_ptr = rng.choice([True, False])
+            check_dead_weak = rng.choice([True, False])
+            arms = []
+            for a_i in range(n_arms - 1):
+                expr = rng.choice([
+                    f"p.a + {a_i + 1}",
+                    f"p.b + {a_i + 2}",
+                    f"(p.a * 2) ^ {a_i}",
+                    f"(p.b * 3) + {a_i}",
+                    f"p.a ^ p.b ^ {a_i}",
+                    f"(p.a + p.b) >> 1",
+                ])
+                arms.append(f"      {a_i} => {expr}")
+            arms.append("      _ => p.b + 9")
+            arms_txt = "\n".join(arms)
+            ptr_ops = (
+                """    let off = ((i % 4) * 8).to_int64()
+    ptr_write_i64(bp, off, tag_v.to_int64())
+    let got = ptr_read_i64(ptr_offset(bp, off), 0L).to_int()"""
+                if not use_i32_ptr
+                else """    let off = ((i % 8) * 4).to_int64()
+    ptr_write_i32(bp, off, tag_v)
+    let got = ptr_read_i32(ptr_offset(bp, off), 0L)"""
+            )
+            dead_weak_blk = (
+                """  let dead_w = Strong::new(make_fresh_str("tmp_dead", acc & 31)).downgrade()
+  match dead_w.upgrade() {
+    Some(s) => acc = mix(acc, s.length())
+    None => acc = mix(acc, 404)
+  }"""
+                if check_dead_weak
+                else ""
+            )
             out.append(f"""
 fn {fn_name}() -> Int {{
   let mut acc = {base_v}
@@ -339,19 +432,10 @@ fn {fn_name}() -> Int {{
     let k = make_fresh_str("k", i % 6)
     let prev = m.get(k).unwrap_or(0)
     m.set(k, prev + p.a + p.b)
-    let tag_v = match i % 8 {{
-      0 => p.a + 1
-      1 => p.b + 2
-      2 => p.a * 2
-      3 => p.b * 3
-      4 => p.a ^ p.b
-      5 => (p.a + p.b) >> 1
-      6 => p.a + 7
-      _ => p.b + 9
+    let tag_v = match i % {n_arms} {{
+{arms_txt}
     }}
-    let off = ((i % 4) * 8).to_int64()
-    ptr_write_i64(bp, off, tag_v.to_int64())
-    let got = ptr_read_i64(ptr_offset(bp, off), 0L).to_int()
+{ptr_ops}
     let sv = k.view(0, k.length())
     let opt_e : Option[SmallErr] = if i % 3 == 0 {{ None }} else if i % 3 == 1 {{ Some(SmallErr::E1) }} else {{ Some(SmallErr::E2) }}
     let ev = match opt_e {{
@@ -372,21 +456,22 @@ fn {fn_name}() -> Int {{
     }}
     None => acc = -999
   }}
+{dead_weak_blk}
   acc
 }}
 """)
-        call_lines.append(f'  digest = mix(digest, {fn_name}())\n  count = count + 1')
+        call_lines.append(f"  digest = mix(digest, {fn_name}())\n  count = count + 1")
 
-    out.append("""
-pub fn main(w : World) -> Int {
+    out.append(f"""
+pub fn main(w : World) -> Int {{
   let mut digest = 1234567
   let mut count = 0
 """)
     out.extend(call_lines)
-    out.append("""
-  io_println(w, "ORACLE_OK cases=" + count.to_string() + " digest=" + digest.to_string())
+    out.append(f"""
+  io_println(w, "ORACLE_OK seed={seed} cases=" + count.to_string() + " digest=" + digest.to_string())
   0
-}
+}}
 """)
     return "\n".join(out)
 
@@ -521,6 +606,16 @@ mid_ops = { path = "../mid_ops" }
 import "core_types"
 import "mid_ops"
 
+// Exercises synthetic guarded-match fallback trap (EMPTY_SPAN cwd sanitization, #478 Part 3).
+fn guarded_match(x : Int) -> Int {{
+  let r = if (x & 1) == 0 {{ Some(x + 1) }} else {{ None }}
+  match r {{
+    Some(v) if v > 0 => v + 10
+    None => 20
+    Some(v) => v + 30
+  }}
+}}
+
 pub fn main(w : World) -> Int {{
   let entries : Array[core_types::FlatEntry] = [
     core_types::FlatEntry::{{ key: {c0}, name: "alpha_" + ({bias}).to_string(), weight: 1.5 }},
@@ -542,7 +637,7 @@ pub fn main(w : World) -> Int {{
     st.label = "changed_" + ({bias + 7}).to_string()
     s.length() + s.code_unit_at(0)
   }})
-  digest = core_types::mix_core(digest, r_mut + st.label.length())
+  digest = core_types::mix_core(digest, r_mut + st.label.length() + guarded_match(digest & 1))
   let u_ok = Ok({bias})
   let cap_fn : () -> Int = fn() -> Int {{
     mid_ops::read_packed(u_ok) + mid_ops::read_boxed(u_ok)
@@ -559,7 +654,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["single", "ws"], required=True)
     ap.add_argument("--seed", type=int, required=True)
-    ap.add_argument("--cases", type=int, default=12)
+    ap.add_argument("--cases", type=int, default=16)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     if args.mode == "single":
