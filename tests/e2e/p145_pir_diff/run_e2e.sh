@@ -3807,4 +3807,110 @@ if checked < 3:
 PY
 fi
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity)"
+# --- Regression: tuple-match fusion must not elide `LSLet(tmp, TTuple, LTuple)` when any arm body mentions `tmp` (e.g. guarded peeled tuple matches or arm bodies reading `tmp` directly) ---
+cat > "$TMP_DIR/pir_tuple_match_guarded.pion" <<'PION'
+struct TmItem {
+  kind : String
+  body : String
+}
+
+enum TmDecl {
+  Dns(TmItem)
+  Group(TmItem)
+  Outbound(TmItem)
+  Inbound(TmItem)
+  Other(String)
+}
+
+fn tm_tag(d : TmDecl) -> String {
+  match d {
+    TmDecl::Dns(x) => "dns:" + x.kind + ":" + x.body
+    TmDecl::Group(x) => "grp:" + x.kind + ":" + x.body
+    TmDecl::Outbound(x) => "out:" + x.kind + ":" + x.body
+    TmDecl::Inbound(x) => "in:" + x.kind + ":" + x.body
+    TmDecl::Other(s) => "oth:" + s
+  }
+}
+
+fn tm_guarded_3tuple(edit : TmDecl, raw : TmDecl, hidden : TmDecl) -> String {
+  match (edit, raw, hidden) {
+    (TmDecl::Dns(e), TmDecl::Dns(r), TmDecl::Dns(m)) =>
+      "arm0:" + e.body + "/" + r.body + "/" + m.body
+    (TmDecl::Group(e), TmDecl::Group(r), TmDecl::Group(m)) =>
+      "arm1:" + e.body + "/" + r.body + "/" + m.body
+    (TmDecl::Outbound(e), TmDecl::Outbound(r), _) if e.kind != r.kind =>
+      "arm2_diff:" + e.kind + "!=" + r.kind
+    (TmDecl::Inbound(e), TmDecl::Inbound(r), _) if e.kind != r.kind =>
+      "arm3_diff:" + e.kind + "!=" + r.kind
+    _ => "wild:" + tm_tag(edit) + "|" + tm_tag(raw) + "|" + tm_tag(hidden)
+  }
+}
+
+fn tm_explicit_var_in_arm(a : TmDecl, b : TmDecl) -> String {
+  let pair = (a, b)
+  match pair {
+    (TmDecl::Dns(e), _) => "first_dns:" + e.body + "+" + tm_tag(pair.1)
+    _ => "fallback:" + tm_tag(pair.0) + "+" + tm_tag(pair.1)
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let d1 = TmDecl::Dns(TmItem::{ kind: "k1", body: "v1" })
+  let g1 = TmDecl::Group(TmItem::{ kind: "gk", body: "gv" })
+  let o1 = TmDecl::Outbound(TmItem::{ kind: "http", body: "o1" })
+  let o2 = TmDecl::Outbound(TmItem::{ kind: "socks", body: "o2" })
+  let i1 = TmDecl::Inbound(TmItem::{ kind: "mixed", body: "i1" })
+  let i2 = TmDecl::Inbound(TmItem::{ kind: "tun", body: "i2" })
+  let oth = TmDecl::Other("route")
+  io_println(w, tm_guarded_3tuple(d1, d1, d1))
+  io_println(w, tm_guarded_3tuple(g1, g1, g1))
+  io_println(w, tm_guarded_3tuple(o1, o2, oth))
+  io_println(w, tm_guarded_3tuple(o1, o1, oth))
+  io_println(w, tm_guarded_3tuple(i1, i2, oth))
+  io_println(w, tm_guarded_3tuple(i1, i1, oth))
+  io_println(w, tm_guarded_3tuple(oth, oth, oth))
+  io_println(w, tm_explicit_var_in_arm(d1, oth))
+  io_println(w, tm_explicit_var_in_arm(i1, g1))
+  0
+}
+PION
+WANT_TM="$(cat <<'EOF'
+arm0:v1/v1/v1
+arm1:gv/gv/gv
+arm2_diff:http!=socks
+wild:out:http:o1|out:http:o1|oth:route
+arm3_diff:mixed!=tun
+wild:in:mixed:i1|in:mixed:i1|oth:route
+wild:oth:route|oth:route|oth:route
+first_dns:v1+oth:route
+fallback:in:mixed:i1+grp:gk:gv
+EOF
+)"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  for PIR in 0 1; do
+    TM_BIN="$TMP_DIR/pir_tm_${MODE}_p${PIR}"
+    PION_CACHE_DIR="$TMP_DIR/cas_pir_tm_${MODE}_p${PIR}" PION_PIR=$PIR \
+      "$PIONC" build $FLAG -o "$TM_BIN" "$TMP_DIR/pir_tuple_match_guarded.pion"
+    GOT_TM="$("$TM_BIN" | tr -d '\r')"
+    if [ "$GOT_TM" != "$WANT_TM" ]; then
+      echo "FAIL: pir_tuple_match_guarded native $MODE PIR=$PIR mismatch" >&2
+      printf 'got:\n%s\nwant:\n%s\n' "$GOT_TM" "$WANT_TM" >&2
+      exit 1
+    fi
+  done
+  if command -v node >/dev/null 2>&1; then
+    TM_WASM="$TMP_DIR/pir_tm_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_pir_tmw_${MODE}" PION_PIR=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$TM_WASM" "$TMP_DIR/pir_tuple_match_guarded.pion"
+    GOT_TMW="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TM_WASM" | tr -d '\r')"
+    if [ "$GOT_TMW" != "$WANT_TM" ]; then
+      echo "FAIL: pir_tuple_match_guarded wasm32 $MODE mismatch" >&2
+      printf 'got:\n%s\nwant:\n%s\n' "$GOT_TMW" "$WANT_TM" >&2
+      exit 1
+    fi
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match)"
