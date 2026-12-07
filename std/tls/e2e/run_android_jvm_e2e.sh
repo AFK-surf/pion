@@ -135,6 +135,43 @@ static void *shutdown_later(void *arg) {
   return NULL;
 }
 
+struct WorkerArgs {
+  int port;
+  int ok;
+};
+
+/* External pthread that has never touched JNI before: calls pion_tls_connect /
+ * write / read / close and exits WITHOUT detaching. Using AttachCurrentThreadAsDaemon
+ * ensures DestroyJavaVM at process exit does not hang on this thread. */
+static void *worker_tls_thread(void *arg) {
+  struct WorkerArgs *wa = (struct WorkerArgs *)arg;
+  char err[512];
+  int32_t fd = -1;
+  void *h = pion_tls_connect("localhost", wa->port, 1, &fd, err, sizeof err);
+  if (!h) {
+    fprintf(stderr, "worker connect failed: %s\n", err);
+    return NULL;
+  }
+  const char *req = "GET /info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  if (pion_tls_write(h, (const uint8_t *)req, (int32_t)strlen(req), err, sizeof err) != (int32_t)strlen(req)) {
+    pion_tls_close(h);
+    return NULL;
+  }
+  char resp[2048];
+  int total = 0;
+  for (;;) {
+    int32_t n = pion_tls_read(h, (uint8_t *)(resp + total), (int32_t)sizeof(resp) - 1 - total);
+    if (n <= 0) break;
+    total += n;
+  }
+  resp[total] = '\0';
+  pion_tls_close(h);
+  if (strstr(resp, "200 OK") && strstr(resp, "\"sni\": \"localhost\"")) {
+    wa->ok = 1;
+  }
+  return NULL;
+}
+
 static int read_all(void *h, char *out, int cap) {
   int total = 0;
   for (;;) {
@@ -164,12 +201,16 @@ int main(int argc, char **argv) {
   }
   if (!strstr(err, "no Java VM")) die("expected no-Java-VM error before set_vm");
 
-  /* 2. Start embedded JVM and register via pion_tls_android_set_vm(). */
+  /* 2. Start embedded JVM (-Xcheck:jni) and register via pion_tls_android_set_vm(). */
   JavaVM *vm = NULL;
   JNIEnv *env = NULL;
+  JavaVMOption opts[1];
+  opts[0].optionString = (char *)"-Xcheck:jni";
   JavaVMInitArgs vm_args;
   memset(&vm_args, 0, sizeof vm_args);
   vm_args.version = JNI_VERSION_1_6;
+  vm_args.nOptions = 1;
+  vm_args.options = opts;
   if (JNI_CreateJavaVM(&vm, (void **)&env, &vm_args) != JNI_OK || !vm) {
     die("JNI_CreateJavaVM failed");
   }
@@ -293,6 +334,13 @@ int main(int argc, char **argv) {
   pion_tls_close(h);
   if (sr > 0) die("stall read unexpectedly returned data");
 
+  /* 10. External pthread attach-as-daemon GET + clean thread exit before DestroyJavaVM. */
+  struct WorkerArgs wa = { port, 0 };
+  pthread_t wth;
+  if (pthread_create(&wth, NULL, worker_tls_thread, &wa) != 0) die("pthread_create worker failed");
+  pthread_join(wth, NULL);
+  if (!wa.ok) die("worker pthread TLS GET failed");
+
   printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s version=%s\n", proto, cipher, v1);
   (*vm)->DestroyJavaVM(vm);
   return 0;
@@ -383,14 +431,15 @@ if ! "$PYTHON" -c 'import ssl, sys; sys.exit(0 if ssl.HAS_TLSv1_3 else 1)' 2>/de
 fi
 
 for VER in $TLS_VERSIONS; do
-  rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 6; echo $? > "$TMP/server.rc"; } | {
+  rm -f "$TMP/server.rc" "$TMP/client.rc" "$TMP/driver.log"
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 7; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       set +e
-      "$TMP/driver" "$PORT" "TLSv$VER" "$TMP/cert.pem"
+      "$TMP/driver" "$PORT" "TLSv$VER" "$TMP/cert.pem" >"$TMP/driver.log" 2>&1
       echo $? > "$TMP/client.rc"
       set -e
+      cat "$TMP/driver.log"
     else
       echo "FAIL: server did not report port" >&2
     fi
@@ -402,6 +451,11 @@ for VER in $TLS_VERSIONS; do
     echo "FAIL: Android JVM TLS E2E failed for TLSv$VER (client=$CLI_RC server=$SRV_RC)" >&2
     exit 1
   fi
+  if grep -q "WARNING in native method:" "$TMP/driver.log"; then
+    echo "FAIL: -Xcheck:jni reported JNI warnings during TLSv$VER E2E" >&2
+    exit 1
+  fi
 done
 
+echo "[SUMMARY] std/tls android_host_jvm=ok versions=\"$TLS_VERSIONS\" check_jni=clean"
 echo "std/tls Android SSLEngine host-JVM E2E PASSED (TLS: $TLS_VERSIONS)"

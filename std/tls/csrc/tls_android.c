@@ -45,6 +45,7 @@
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
+#define PION_NEED_SIGPIPE_IGNORE 1
 #endif
 
 #if defined(__APPLE__)
@@ -68,11 +69,13 @@ static JavaVM *resolve_vm(void) {
   return NULL;
 }
 
+#ifdef PION_NEED_SIGPIPE_IGNORE
 static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
 
 static void ignore_sigpipe(void) {
   signal(SIGPIPE, SIG_IGN);
 }
+#endif
 
 static void set_err(char *buf, int32_t cap, const char *fmt, ...) {
   if (!buf || cap <= 0) return;
@@ -120,7 +123,7 @@ static JNIEnv *jenv(void) {
   if (rc == JNI_OK) return env;
   if (rc != JNI_EDETACHED) return NULL;
   JavaVMAttachArgs args = {JNI_VERSION_1_6, "pion tls", NULL};
-  if ((*vm)->AttachCurrentThread(vm, PION_JNI_ENV_OUT(&env), &args) != JNI_OK) {
+  if ((*vm)->AttachCurrentThreadAsDaemon(vm, PION_JNI_ENV_OUT(&env), &args) != JNI_OK) {
     return NULL;
   }
   pthread_once(&g_key_once, make_key);
@@ -190,8 +193,11 @@ static int describe_exception(JNIEnv *env, char *buf, int32_t cap, const char *w
 }
 
 static int ensure_jni_init(char *err_buf, int32_t err_cap) {
+  if (__atomic_load_n(&J.ok, __ATOMIC_ACQUIRE)) {
+    return 1;
+  }
   pthread_mutex_lock(&g_jni_mu);
-  if (J.ok) {
+  if (__atomic_load_n(&J.ok, __ATOMIC_RELAXED)) {
     pthread_mutex_unlock(&g_jni_mu);
     return 1;
   }
@@ -347,17 +353,22 @@ static int ensure_jni_init(char *err_buf, int32_t err_cap) {
       goto fail;
     }
     jobject prov = (*env)->CallObjectMethod(env, ctx, J.ctx_provider);
-    jstring name = prov ? (jstring)(*env)->CallObjectMethod(env, prov, J.to_string) : NULL;
+    jstring name = NULL;
     if ((*env)->ExceptionCheck(env)) {
       (*env)->ExceptionClear(env);
-      name = NULL;
+    } else if (prov) {
+      name = (jstring)(*env)->CallObjectMethod(env, prov, J.to_string);
+      if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        name = NULL;
+      }
     }
     const char *n = name ? (*env)->GetStringUTFChars(env, name, NULL) : NULL;
     snprintf(J.version, sizeof J.version, "Android SSLEngine (%s)", n ? n : "system");
     if (n) (*env)->ReleaseStringUTFChars(env, name, n);
   }
 
-  J.ok = 1;
+  __atomic_store_n(&J.ok, 1, __ATOMIC_RELEASE);
   (*env)->PopLocalFrame(env, NULL);
   pthread_mutex_unlock(&g_jni_mu);
   return 1;
@@ -402,6 +413,7 @@ typedef struct {
 typedef struct {
   int fd;
   int eof;
+  int io_err;
   jobject engine;
   JBuf net_in, net_out, app_in;
   pthread_mutex_t rd, wr;
@@ -448,21 +460,37 @@ static void jbuf_free(JNIEnv *env, JBuf *b) {
   memset(b, 0, sizeof *b);
 }
 
-static void jbuf_window(JNIEnv *env, jobject buf, int32_t pos, int32_t lim) {
-  (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(env, buf, J.buf_clear));
-  (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(env, buf, J.buf_set_limit, lim));
-  (*env)->DeleteLocalRef(env, (*env)->CallObjectMethod(env, buf, J.buf_set_position, pos));
+static int jbuf_window(JNIEnv *env, jobject buf, int32_t pos, int32_t lim) {
+  jobject r1 = (*env)->CallObjectMethod(env, buf, J.buf_clear);
+  if (r1) (*env)->DeleteLocalRef(env, r1);
+  if ((*env)->ExceptionCheck(env)) return -1;
+  jobject r2 = (*env)->CallObjectMethod(env, buf, J.buf_set_limit, lim);
+  if (r2) (*env)->DeleteLocalRef(env, r2);
+  if ((*env)->ExceptionCheck(env)) return -1;
+  jobject r3 = (*env)->CallObjectMethod(env, buf, J.buf_set_position, pos);
+  if (r3) (*env)->DeleteLocalRef(env, r3);
+  return (*env)->ExceptionCheck(env) ? -1 : 0;
 }
 
 static int ordinal(JNIEnv *env, jobject e) {
   if (!e) return -1;
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->DeleteLocalRef(env, e);
+    return -1;
+  }
   int o = (*env)->CallIntMethod(env, e, J.enum_ordinal);
   (*env)->DeleteLocalRef(env, e);
+  if ((*env)->ExceptionCheck(env)) return -1;
   return o;
 }
 
 static int engine_hs(JNIEnv *env, AConn *c) {
-  return ordinal(env, (*env)->CallObjectMethod(env, c->engine, J.eng_hs));
+  jobject hs = (*env)->CallObjectMethod(env, c->engine, J.eng_hs);
+  if ((*env)->ExceptionCheck(env)) {
+    if (hs) (*env)->DeleteLocalRef(env, hs);
+    return -1;
+  }
+  return ordinal(env, hs);
 }
 
 static void run_tasks(JNIEnv *env, AConn *c) {
@@ -479,7 +507,11 @@ static int send_all(int fd, const uint8_t *p, int32_t n) {
   while (n > 0) {
     ssize_t w = send(fd, p, (size_t)n, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) continue;
-    if (w <= 0) return -1;
+    if (w == 0) {
+      errno = EPIPE;
+      return -1;
+    }
+    if (w < 0) return -1;
     p += w;
     n -= (int32_t)w;
   }
@@ -505,12 +537,23 @@ typedef struct {
 
 static int read_result(JNIEnv *env, jobject r, Res *out) {
   if (!r) return -1;
-  out->status = ordinal(env, (*env)->CallObjectMethod(env, r, J.res_status));
-  out->hs = ordinal(env, (*env)->CallObjectMethod(env, r, J.res_hs));
+  jobject st_obj = (*env)->CallObjectMethod(env, r, J.res_status);
+  if ((*env)->ExceptionCheck(env)) goto fail;
+  out->status = ordinal(env, st_obj);
+  if (out->status < 0) goto fail;
+  jobject hs_obj = (*env)->CallObjectMethod(env, r, J.res_hs);
+  if ((*env)->ExceptionCheck(env)) goto fail;
+  out->hs = ordinal(env, hs_obj);
+  if (out->hs < 0) goto fail;
   out->consumed = (*env)->CallIntMethod(env, r, J.res_consumed);
+  if ((*env)->ExceptionCheck(env)) goto fail;
   out->produced = (*env)->CallIntMethod(env, r, J.res_produced);
+  if ((*env)->ExceptionCheck(env)) goto fail;
   (*env)->DeleteLocalRef(env, r);
-  return (*env)->ExceptionCheck(env) ? -1 : 0;
+  return 0;
+fail:
+  (*env)->DeleteLocalRef(env, r);
+  return -1;
 }
 
 static int32_t wrap_send(
@@ -523,7 +566,11 @@ static int32_t wrap_send(
     return -1;
   }
   for (;;) {
-    jbuf_window(env, c->net_out.buf, 0, c->net_out.cap);
+    if (jbuf_window(env, c->net_out.buf, 0, c->net_out.cap) != 0) {
+      describe_exception(env, err, cap, "wrap");
+      (*env)->DeleteLocalRef(env, in);
+      return -1;
+    }
     jobject r = (*env)->CallObjectMethod(env, c->engine, J.eng_wrap, in, c->net_out.buf);
     if (describe_exception(env, err, cap, "TLS") || read_result(env, r, res) != 0) {
       (*env)->DeleteLocalRef(env, in);
@@ -532,7 +579,16 @@ static int32_t wrap_send(
     }
     if (res->status == ST_OVERFLOW) {
       jobject s = (*env)->CallObjectMethod(env, c->engine, J.eng_session);
-      int32_t want = s ? (*env)->CallIntMethod(env, s, J.sess_packet) : 0;
+      int32_t want = 0;
+      if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+      } else if (s) {
+        want = (*env)->CallIntMethod(env, s, J.sess_packet);
+        if ((*env)->ExceptionCheck(env)) {
+          (*env)->ExceptionClear(env);
+          want = 0;
+        }
+      }
       if (s) (*env)->DeleteLocalRef(env, s);
       if (want <= c->net_out.cap) want = c->net_out.cap * 2;
       if (jbuf_init(env, &c->net_out, want) != 0) {
@@ -558,8 +614,11 @@ static int32_t wrap_send(
 
 static int unwrap_once(JNIEnv *env, AConn *c, Res *res, char *err, int32_t cap) {
   for (;;) {
-    jbuf_window(env, c->net_in.buf, 0, c->net_in.len);
-    jbuf_window(env, c->app_in.buf, 0, c->app_in.cap);
+    if (jbuf_window(env, c->net_in.buf, 0, c->net_in.len) != 0 ||
+        jbuf_window(env, c->app_in.buf, 0, c->app_in.cap) != 0) {
+      describe_exception(env, err, cap, "unwrap");
+      return -1;
+    }
     jobject r = (*env)->CallObjectMethod(env, c->engine, J.eng_unwrap, c->net_in.buf, c->app_in.buf);
     if (describe_exception(env, err, cap, "TLS") || read_result(env, r, res) != 0) {
       if (err && cap > 0 && !err[0]) set_err(err, cap, "TLS read failed");
@@ -567,7 +626,16 @@ static int unwrap_once(JNIEnv *env, AConn *c, Res *res, char *err, int32_t cap) 
     }
     if (res->status == ST_OVERFLOW) {
       jobject s = (*env)->CallObjectMethod(env, c->engine, J.eng_session);
-      int32_t want = s ? (*env)->CallIntMethod(env, s, J.sess_app) : 0;
+      int32_t want = 0;
+      if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+      } else if (s) {
+        want = (*env)->CallIntMethod(env, s, J.sess_app);
+        if ((*env)->ExceptionCheck(env)) {
+          (*env)->ExceptionClear(env);
+          want = 0;
+        }
+      }
       if (s) (*env)->DeleteLocalRef(env, s);
       if (want <= c->app_in.cap) want = c->app_in.cap * 2;
       c->app_in.len = c->app_in.off = 0;
@@ -618,19 +686,22 @@ static jobject create_ssl_context(JNIEnv *env, const char *ca_file, char *err_bu
   }
 
   jstring jpath = (*env)->NewStringUTF(env, ca_file);
-  jobject fis = jpath ? (*env)->NewObject(env, J.fis_cls, J.fis_new, jpath) : NULL;
+  if (describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE") || !jpath) return NULL;
+  jobject fis = (*env)->NewObject(env, J.fis_cls, J.fis_new, jpath);
   if (describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE") || !fis) return NULL;
 
-  jobject cf = (*env)->CallStaticObjectMethod(
-      env, J.cf_cls, J.cf_get_inst, (*env)->NewStringUTF(env, "X.509"));
-  jobject certs = cf ? (*env)->CallObjectMethod(env, cf, J.cf_gen_certs, fis) : NULL;
-  int failed = describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE") || !certs;
+  jstring jx509 = (*env)->NewStringUTF(env, "X.509");
+  jobject cf = jx509 ? (*env)->CallStaticObjectMethod(env, J.cf_cls, J.cf_get_inst, jx509) : NULL;
+  int cf_failed = describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE") || !cf;
+  jobject certs = !cf_failed ? (*env)->CallObjectMethod(env, cf, J.cf_gen_certs, fis) : NULL;
+  int failed = cf_failed || describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE") || !certs;
   (*env)->CallVoidMethod(env, fis, J.fis_close);
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
   if (failed) return NULL;
 
   jstring ks_type = (jstring)(*env)->CallStaticObjectMethod(env, J.ks_cls, J.ks_default_type);
-  jobject ks = ks_type ? (*env)->CallStaticObjectMethod(env, J.ks_cls, J.ks_get_inst, ks_type) : NULL;
+  if (describe_exception(env, err_buf, err_cap, "KeyStore") || !ks_type) return NULL;
+  jobject ks = (*env)->CallStaticObjectMethod(env, J.ks_cls, J.ks_get_inst, ks_type);
   if (describe_exception(env, err_buf, err_cap, "KeyStore") || !ks) return NULL;
   (*env)->CallVoidMethod(env, ks, J.ks_load, NULL, NULL);
   if (describe_exception(env, err_buf, err_cap, "KeyStore.load")) return NULL;
@@ -638,12 +709,19 @@ static jobject create_ssl_context(JNIEnv *env, const char *ca_file, char *err_bu
   jobject it = (*env)->CallObjectMethod(env, certs, J.coll_iter);
   if (describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE") || !it) return NULL;
   int count = 0;
-  while ((*env)->CallBooleanMethod(env, it, J.iter_has_next)) {
+  for (;;) {
+    jboolean more = (*env)->CallBooleanMethod(env, it, J.iter_has_next);
+    if (describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE")) return NULL;
+    if (!more) break;
     jobject cert = (*env)->CallObjectMethod(env, it, J.iter_next);
     if (describe_exception(env, err_buf, err_cap, "SSL_CERT_FILE")) return NULL;
     char alias[32];
     snprintf(alias, sizeof alias, "ca-%d", count++);
     jstring jalias = (*env)->NewStringUTF(env, alias);
+    if (describe_exception(env, err_buf, err_cap, "KeyStore.setCertificateEntry") || !jalias) {
+      (*env)->DeleteLocalRef(env, cert);
+      return NULL;
+    }
     (*env)->CallVoidMethod(env, ks, J.ks_set_cert, jalias, cert);
     (*env)->DeleteLocalRef(env, jalias);
     (*env)->DeleteLocalRef(env, cert);
@@ -655,15 +733,17 @@ static jobject create_ssl_context(JNIEnv *env, const char *ca_file, char *err_bu
   }
 
   jstring alg = (jstring)(*env)->CallStaticObjectMethod(env, J.tmf_cls, J.tmf_default_alg);
-  jobject tmf = alg ? (*env)->CallStaticObjectMethod(env, J.tmf_cls, J.tmf_get_inst, alg) : NULL;
+  if (describe_exception(env, err_buf, err_cap, "TrustManagerFactory") || !alg) return NULL;
+  jobject tmf = (*env)->CallStaticObjectMethod(env, J.tmf_cls, J.tmf_get_inst, alg);
   if (describe_exception(env, err_buf, err_cap, "TrustManagerFactory") || !tmf) return NULL;
   (*env)->CallVoidMethod(env, tmf, J.tmf_init, ks);
   if (describe_exception(env, err_buf, err_cap, "TrustManagerFactory.init")) return NULL;
   jobject tms = (*env)->CallObjectMethod(env, tmf, J.tmf_get_tms);
   if (describe_exception(env, err_buf, err_cap, "TrustManagerFactory") || !tms) return NULL;
 
-  jobject ctx = (*env)->CallStaticObjectMethod(
-      env, J.ctx, J.ctx_get_inst, (*env)->NewStringUTF(env, "TLS"));
+  jstring jtls = (*env)->NewStringUTF(env, "TLS");
+  if (describe_exception(env, err_buf, err_cap, "SSLContext.getInstance") || !jtls) return NULL;
+  jobject ctx = (*env)->CallStaticObjectMethod(env, J.ctx, J.ctx_get_inst, jtls);
   if (describe_exception(env, err_buf, err_cap, "SSLContext.getInstance") || !ctx) return NULL;
   (*env)->CallVoidMethod(env, ctx, J.ctx_init, NULL, tms, NULL);
   if (describe_exception(env, err_buf, err_cap, "SSLContext.init")) return NULL;
@@ -707,8 +787,16 @@ static int enforce_tls12_min(JNIEnv *env, jobject eng, char *err_buf, int32_t er
 
 static void session_strings(JNIEnv *env, AConn *c) {
   jobject s = (*env)->CallObjectMethod(env, c->engine, J.eng_session);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return;
+  }
   if (!s) return;
   jstring p = (jstring)(*env)->CallObjectMethod(env, s, J.sess_protocol);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return;
+  }
   jstring k = (jstring)(*env)->CallObjectMethod(env, s, J.sess_cipher);
   if ((*env)->ExceptionCheck(env)) {
     (*env)->ExceptionClear(env);
@@ -781,7 +869,9 @@ static int handshake(JNIEnv *env, AConn *c, char *err, int32_t cap) {
 
 static void *android_wrap_fd_port(
     int32_t fd, const char *host, int32_t port, int32_t verify_cert, char *err_buf, int32_t err_cap) {
+#ifdef PION_NEED_SIGPIPE_IGNORE
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
+#endif
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
   if (fd < 0) {
     set_err(err_buf, err_cap, "invalid socket descriptor");
@@ -830,17 +920,19 @@ static void *android_wrap_fd_port(
   if (describe_exception(env, err_buf, err_cap, "SSLParameters")) goto fail;
   if (c->host[0] && !is_ip_literal(c->host)) {
     jobject name = (*env)->NewObject(env, J.sni, J.sni_new, jhost);
-    if (!describe_exception(env, err_buf, err_cap, "SNI") && name) {
-      jobject list = (*env)->CallStaticObjectMethod(env, J.list_cls, J.list_singleton, name);
-      if (list) (*env)->CallVoidMethod(env, params, J.params_server_names, list);
-    }
+    if (describe_exception(env, err_buf, err_cap, "SNI") || !name) goto fail;
+    jobject list = (*env)->CallStaticObjectMethod(env, J.list_cls, J.list_singleton, name);
+    if (describe_exception(env, err_buf, err_cap, "SNI") || !list) goto fail;
+    (*env)->CallVoidMethod(env, params, J.params_server_names, list);
     if (describe_exception(env, err_buf, err_cap, "SNI")) goto fail;
   }
   (*env)->CallVoidMethod(env, eng, J.eng_set_params, params);
   if (describe_exception(env, err_buf, err_cap, "SSLParameters")) goto fail;
 
   jobject sess = (*env)->CallObjectMethod(env, eng, J.eng_session);
+  if (describe_exception(env, err_buf, err_cap, "SSLSession")) goto fail;
   int32_t packet = sess ? (*env)->CallIntMethod(env, sess, J.sess_packet) : 0;
+  if (describe_exception(env, err_buf, err_cap, "SSLSession")) goto fail;
   int32_t app = sess ? (*env)->CallIntMethod(env, sess, J.sess_app) : 0;
   if (describe_exception(env, err_buf, err_cap, "SSLSession")) goto fail;
   if (packet < 18 * 1024) packet = 18 * 1024;
@@ -855,7 +947,9 @@ static void *android_wrap_fd_port(
 
   if (J.android_build) {
     jobject hv = (*env)->CallStaticObjectMethod(env, J.hv_cls, J.hv_default);
+    if (describe_exception(env, err_buf, err_cap, "hostname check")) goto fail;
     jobject s2 = (*env)->CallObjectMethod(env, eng, J.eng_session);
+    if (describe_exception(env, err_buf, err_cap, "hostname check")) goto fail;
     jboolean ok = hv && s2 ? (*env)->CallBooleanMethod(env, hv, J.hv_verify, jhost, s2) : JNI_FALSE;
     if (describe_exception(env, err_buf, err_cap, "hostname check")) goto fail;
     if (!ok) {
@@ -888,7 +982,9 @@ void *pion_tls_connect(
     int32_t *out_fd,
     char *err_buf,
     int32_t err_cap) {
+#ifdef PION_NEED_SIGPIPE_IGNORE
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
+#endif
   if (out_fd) *out_fd = -1;
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
   if (!host || !host[0]) {
@@ -977,6 +1073,7 @@ int32_t pion_tls_write(
   }
   pthread_mutex_lock(&c->wr);
   int32_t done = 0;
+  int zero_spins = 0;
   while (done < len) {
     Res res;
     int32_t n = wrap_send(env, c, data + done, len - done, &res, err_buf, err_cap);
@@ -984,11 +1081,20 @@ int32_t pion_tls_write(
       done = -1;
       break;
     }
-    if (n == 0 && res.status != ST_OK) {
-      set_err(err_buf, err_cap, "TLS write: connection closed");
-      done = -1;
-      break;
+    if (n == 0) {
+      if (res.status != ST_OK) {
+        set_err(err_buf, err_cap, "TLS write: connection closed");
+        done = -1;
+        break;
+      }
+      if (res.produced == 0 || ++zero_spins > 64) {
+        set_err(err_buf, err_cap, "TLS write: no progress (unexpected handshake state)");
+        done = -1;
+        break;
+      }
+      continue;
     }
+    zero_spins = 0;
     done += n;
   }
   pthread_mutex_unlock(&c->wr);
@@ -1018,6 +1124,10 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
       out = n;
       break;
     }
+    if (c->io_err) {
+      out = -1;
+      break;
+    }
     if (c->eof) {
       out = 0;
       break;
@@ -1025,32 +1135,51 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
     if (c->net_in.len == 0) {
       int r = recv_more(env, c);
       if (r <= 0) {
-        c->eof = 1;
+        if (r == 0) c->eof = 1;
+        else c->io_err = 1;
         out = (r == 0) ? 0 : -1;
         break;
       }
     }
     Res res;
-    if (unwrap_once(env, c, &res, err, (int32_t)sizeof err) != 0) break;
+    if (unwrap_once(env, c, &res, err, (int32_t)sizeof err) != 0) {
+      c->io_err = 1;
+      break;
+    }
     if (res.status == ST_CLOSED) {
       c->eof = 1;
       if (c->app_in.len > c->app_in.off) continue;
       out = 0;
       break;
     }
-    if (res.hs == HS_TASK) run_tasks(env, c);
-    if (engine_hs(env, c) == HS_WRAP) {
+    if (res.hs == HS_TASK) {
+      run_tasks(env, c);
+      if ((*env)->ExceptionCheck(env)) {
+        c->io_err = 1;
+        break;
+      }
+    }
+    int hs_after = engine_hs(env, c);
+    if (hs_after < 0) {
+      c->io_err = 1;
+      break;
+    }
+    if (hs_after == HS_WRAP) {
       /* Post-handshake flight (e.g. TLS 1.3 KeyUpdate) sent under write lock. */
       Res wr;
       pthread_mutex_lock(&c->wr);
       int32_t w = wrap_send(env, c, NULL, 0, &wr, err, (int32_t)sizeof err);
       pthread_mutex_unlock(&c->wr);
-      if (w < 0) break;
+      if (w < 0) {
+        c->io_err = 1;
+        break;
+      }
     }
     if (res.status == ST_UNDERFLOW || (res.consumed == 0 && res.produced == 0)) {
       int r = recv_more(env, c);
       if (r <= 0) {
-        c->eof = 1;
+        if (r == 0) c->eof = 1;
+        else c->io_err = 1;
         out = (r == 0) ? 0 : -1;
         break;
       }
