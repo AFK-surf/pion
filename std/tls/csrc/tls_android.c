@@ -919,7 +919,18 @@ static void *android_wrap_fd_port(
   (*env)->CallVoidMethod(env, params, J.params_ident, (*env)->NewStringUTF(env, "HTTPS"));
   if (describe_exception(env, err_buf, err_cap, "SSLParameters")) goto fail;
   if (c->host[0] && !is_ip_literal(c->host)) {
-    jobject name = (*env)->NewObject(env, J.sni, J.sni_new, jhost);
+    /* RFC 6066 §3: DNS hostnames in SNI omit a trailing root dot (e.g. "localhost."). */
+    char sni_host[256];
+    size_t hlen = strlen(c->host);
+    if (hlen >= sizeof sni_host) hlen = sizeof sni_host - 1;
+    memcpy(sni_host, c->host, hlen);
+    sni_host[hlen] = '\0';
+    if (hlen > 1 && sni_host[hlen - 1] == '.') {
+      sni_host[hlen - 1] = '\0';
+    }
+    jstring jsni = (*env)->NewStringUTF(env, sni_host);
+    if (describe_exception(env, err_buf, err_cap, "SNI") || !jsni) goto fail;
+    jobject name = (*env)->NewObject(env, J.sni, J.sni_new, jsni);
     if (describe_exception(env, err_buf, err_cap, "SNI") || !name) goto fail;
     jobject list = (*env)->CallStaticObjectMethod(env, J.list_cls, J.list_singleton, name);
     if (describe_exception(env, err_buf, err_cap, "SNI") || !list) goto fail;

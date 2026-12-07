@@ -341,6 +341,26 @@ int main(int argc, char **argv) {
   pthread_join(wth, NULL);
   if (!wa.ok) die("worker pthread TLS GET failed");
 
+  /* 11. Trailing-dot FQDN ("localhost.") succeeds with RFC 6066 SNI normalization. */
+  int raw_fqdn = tcp_connect_loopback(port);
+  if (raw_fqdn < 0) die("tcp_connect_loopback fqdn failed");
+  h = pion_tls_wrap_fd(raw_fqdn, "localhost.", 1, err, sizeof err);
+  if (!h) {
+    fprintf(stderr, "fqdn wrap_fd failed: %s\n", err);
+    close(raw_fqdn);
+    die("trailing-dot FQDN wrap_fd failed");
+  }
+  if (pion_tls_write(h, (const uint8_t *)req, (int32_t)strlen(req), err, sizeof err) != (int32_t)strlen(req)) {
+    pion_tls_close(h);
+    die("fqdn write failed");
+  }
+  rn = read_all(h, resp, sizeof resp);
+  pion_tls_close(h);
+  if (rn <= 0 || !strstr(resp, "\"sni\": \"localhost\"")) {
+    fprintf(stderr, "bad fqdn resp: %s\n", resp);
+    die("fqdn GET failed");
+  }
+
   printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s version=%s\n", proto, cipher, v1);
   (*vm)->DestroyJavaVM(vm);
   return 0;
@@ -432,7 +452,7 @@ fi
 
 for VER in $TLS_VERSIONS; do
   rm -f "$TMP/server.rc" "$TMP/client.rc" "$TMP/driver.log"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 7; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 8; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       set +e
