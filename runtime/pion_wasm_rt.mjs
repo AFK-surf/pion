@@ -1040,7 +1040,7 @@ export function createPionRuntime(options = {}) {
       if (isHuge) {
         growPages = minGrow;
       } else {
-        const expGrow = Math.min(curPages >>> 1, 512);
+        const expGrow = Math.min(curPages >>> 1, 32);
         const maxAllowed = Math.max(0, 65535 - curPages);
         const targetGrow = Math.max(16, minGrow, expGrow);
         growPages = minGrow > maxAllowed ? minGrow : Math.min(maxAllowed, targetGrow);

@@ -8558,14 +8558,48 @@ if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || 
     process.exit(1);
   }
   // Folio 4096 px framebuffer (27,648,000 B): must fit in exact min pages (<= p0 + 423 pages, vs old ~935 pages!)
+  // AND a subsequent small alloc miss must overgrow by at most 32 pages (2 MiB, never +512 pages / 32 MiB)!
   const fb = he.p1_alloc(27648000n);
-  if (pages() > p0 + 423) {
-    console.error("FAIL T2A Folio 4096px page budget:", pages(), "vs", p0 + 423);
+  const pAfterFb = pages();
+  if (pAfterFb > p0 + 423) {
+    console.error("FAIL T2A Folio 4096px page budget:", pAfterFb, "vs", p0 + 423);
     process.exit(1);
   }
+  const smAfter = he.p1_alloc(4000n);
+  if (pages() > pAfterFb + 32) {
+    console.error("FAIL T2A post-huge small overgrow cap:", pages() - pAfterFb, "> 32");
+    process.exit(1);
+  }
+  he.p1_free(smAfter);
   he.p1_free(fb);
   if (getHp() !== hp0 || getHugeHead() !== 0) {
     console.error("FAIL T2A Folio 4096px free shrink:", getHp(), hp0, getHugeHead());
+    process.exit(1);
+  }
+  // Multi-candidate best-fit, mid-list unlink (best_prev != 0), prev != 0 tail-shrink, and huge double-free guard
+  const m1 = he.p1_alloc(600000n);  // 602,112
+  const p1 = he.p1_alloc(64n);
+  const m2 = he.p1_alloc(300000n);  // 303,104 (smallest candidate -> best-fit for 250,000)
+  const p2 = he.p1_alloc(64n);
+  const m3 = he.p1_alloc(900000n);  // 901,120 (tail candidate with prev != 0)
+  const p3 = he.p1_alloc(64n);
+  he.p1_free(m1);
+  he.p1_free(m2);
+  he.p1_free(m3);
+  he.p1_free(m2); // double-free of huge node must be a safe no-op
+  const bf = he.p1_alloc(250000n); // must pick m2 (mid-list unlink, best_prev != 0)
+  if (bf !== m2) {
+    console.error("FAIL T2A multi-candidate best-fit mid-list unlink:", bf, "!==", m2);
+    process.exit(1);
+  }
+  he.p1_free(p3); // unpins tail m3 while m1 remains ahead (prev != 0 tail-shrink)
+  if (getHugeHead() !== Number(m1) - 8 || getDv().getUint32(getHugeHead() + 8, true) !== 0) {
+    console.error("FAIL T2A prev!=0 tail-shrink:", getHugeHead(), Number(m1) - 8);
+    process.exit(1);
+  }
+  he.p1_free(p2); he.p1_free(bf); he.p1_free(p1);
+  if (getHp() !== hp0 || getHugeHead() !== 0) {
+    console.error("FAIL T2A multi-candidate full reclaim:", getHp(), hp0, getHugeHead());
     process.exit(1);
   }
 }

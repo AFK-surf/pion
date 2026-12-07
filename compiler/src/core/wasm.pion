@@ -11,7 +11,7 @@ let WASM_TY_V128 : Int = 5
 
 let WASM_STACK_BASE : Int = 196608 // 0x30000 (64KB guard + 128KB shadow stack)
 let WASM_DATA_BASE : Int = 196608 // 0x30000
-// Wasm32 runtime ABI version (v3: 288B __pion_slab_ctl w/ 45 O(1) large buckets + 32B linear-memory PionChannel ring buffer + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
+// Wasm32 runtime ABI version (v3: 288B __pion_slab_ctl w/ 18 O(1) medium buckets + coalescing huge freelist at +276 + 32B linear-memory PionChannel ring buffer + dual-key wymix64 Map hash + flat inline RC struct arrays + iterative drop worklist)
 pub let WASM_RT_ABI_VERSION : Int = 3
 
 // Wasm32 profiler mode bitmask (CPU=1, ALLOC=2, RC=4)
@@ -10385,7 +10385,7 @@ fn wasm_build_rc_mark_body(self_idx : Int, is_immortal : Bool) -> Array[Int] {
 /// Pure-Wasm internal `__pion_raw_alloc(sz: i32) -> i32`.
 /// Handles all block sizes:
 /// - <=512B shared slab freelists at `__pion_slab_ctl+0..32`,
-/// - 528B..196,624B O(1) exact size-class buckets (`cls_pay+16`) at `__pion_slab_ctl+96..275`,
+/// - 528B..196,624B 18 O(1) exact size-class buckets (`cls_pay+16`) at `__pion_slab_ctl+96..167`,
 /// - >196,624B (`>=200,704B`, 4 KiB-aligned) address-sorted best-fit coalescing huge freelist
 ///   at `__pion_slab_ctl+276` with back-carving split and exact `min_grow` page growth,
 /// - bump allocation with Wasm `memory.grow` + `min_grow` fallback before trapping cleanly on OOM/overflow.
@@ -10485,7 +10485,7 @@ fn wasm_build_raw_alloc_body() -> Array[Int] {
   body.push(0x20); wasm_push_u32(body, 5); body.push(0x41); wasm_push_s32(body, 8); body.push(0x6A)
   body.push(0x0F)
   body.push(0x0B)
-  body.push(0x05) // else (need > 512): <=196,624B O(1) buckets at ctl+96..275; >196,624B coalescing huge list at ctl+276
+  body.push(0x05) // else (need > 512): <=196,624B 18 O(1) buckets at ctl+96..167; >196,624B coalescing huge list at ctl+276
   body.push(0x20); wasm_push_u32(body, 1)
   body.push(0x41); wasm_push_s32(body, 196624); body.push(0x4D) // need <=u 196624
   body.push(0x04); body.push(0x40)
@@ -10510,7 +10510,7 @@ fn wasm_build_raw_alloc_body() -> Array[Int] {
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 10); body.push(0x21); wasm_push_u32(body, 3)
   body.push(0x0B)
-  // msb (10) = 31 - clz(cls_pay); bucket = ((msb - 9) << 1) | ((cls_pay >>> (msb - 1)) & 1) in [0..16]
+  // msb (10) = 31 - clz(cls_pay); bucket = ((msb - 9) << 1) | ((cls_pay >>> (msb - 1)) & 1) in [0..17]
   body.push(0x41); wasm_push_s32(body, 31)
   body.push(0x20); wasm_push_u32(body, 3); body.push(0x67) // i32.clz
   body.push(0x6B) // i32.sub
@@ -10663,16 +10663,16 @@ fn wasm_build_raw_alloc_body() -> Array[Int] {
   body.push(0x41); wasm_push_s32(body, 16); body.push(0x76)
   body.push(0x41); wasm_push_s32(body, 1); body.push(0x6A)
   body.push(0x21); wasm_push_u32(body, 11)
-  // grow_pages (12) = is_huge ? min_grow : max(16, min_grow, min(cur_pages >>> 1, 512))
+  // grow_pages (12) = is_huge ? min_grow : max(16, min_grow, min(cur_pages >>> 1, 32))
   body.push(0x20); wasm_push_u32(body, 13) // is_huge != 0
   body.push(0x04); body.push(0x40)
   body.push(0x20); wasm_push_u32(body, 11); body.push(0x21); wasm_push_u32(body, 12)
   body.push(0x05)
   body.push(0x20); wasm_push_u32(body, 10); body.push(0x41); wasm_push_s32(body, 1); body.push(0x76)
   body.push(0x22); wasm_push_u32(body, 12)
-  body.push(0x41); wasm_push_s32(body, 512); body.push(0x4B)
+  body.push(0x41); wasm_push_s32(body, 32); body.push(0x4B)
   body.push(0x04); body.push(0x40)
-  body.push(0x41); wasm_push_s32(body, 512); body.push(0x21); wasm_push_u32(body, 12)
+  body.push(0x41); wasm_push_s32(body, 32); body.push(0x21); wasm_push_u32(body, 12)
   body.push(0x0B)
   body.push(0x20); wasm_push_u32(body, 12); body.push(0x41); wasm_push_s32(body, 16); body.push(0x49)
   body.push(0x04); body.push(0x40)
@@ -10968,7 +10968,7 @@ fn wasm_build_alloc_body(raw_alloc_idx : Int, zero_payload : Bool) -> Array[Int]
 /// Pure-Wasm internal `__pion_raw_free(ptr: i32) -> void`.
 /// Handles null/guard, huge-block coalescing + cascade heap-top shrink at `__pion_slab_ctl+276`,
 /// heap-top LIFO shrink, <=512B shared slab classes, AND 528B..196,624B O(1) buckets at
-/// `__pion_slab_ctl+96..275`. Zero JS fallback.
+/// `__pion_slab_ctl+96..167`, and coalesced huge blocks (`> 196,624B`) at `+276`. Zero JS fallback.
 fn wasm_build_raw_free_body() -> Array[Int] {
   // 12 i32 locals: 1=base, 2=ctl, 3=alloc_sz, 4=cls (-1 if large), 5=hp, 6=slot/hb, 7=rem,
   // 8=pprev, 9=prev, 10=cur, 11=merged_prev, 12=tmp_sz
@@ -11234,7 +11234,7 @@ fn wasm_build_raw_free_body() -> Array[Int] {
   body.push(0x41); wasm_push_s32(body, 8); body.push(0x21); wasm_push_u32(body, 4)
   body.push(0x0B); body.push(0x0B); body.push(0x0B); body.push(0x0B); body.push(0x0B)
 
-  // if (cls >= 0): push onto slab[cls], else if (alloc_sz >u 512) push onto O(1) size-class bucket at __pion_slab_ctl+96..275
+  // if (cls >= 0): push onto slab[cls], else if (alloc_sz >u 512) push onto O(1) medium bucket at __pion_slab_ctl+96..167
   body.push(0x20); wasm_push_u32(body, 4)
   body.push(0x41); wasm_push_s32(body, 0); body.push(0x4E) // cls >=s 0
   body.push(0x04); body.push(0x40)
