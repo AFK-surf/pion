@@ -118,6 +118,10 @@ CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive"
 "$OUT_DIR/test_alloc_hooks_archive"
+# On-demand Native SIMD RGBA8 runtime parity + OOB/overlap gate.
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
+    "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_o2"
+"$OUT_DIR/test_simd_o2"
 # Verify globbing stays disabled for both build-runtime.sh and the real bootstrap.sh CLI rebuild path.
 _GLOB_DIR="$OUT_DIR/rt_extra_glob_test"
 rm -rf "$_GLOB_DIR"

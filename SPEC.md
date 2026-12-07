@@ -526,7 +526,7 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `simd_mul_dot_f32(dst : Array[Float], d_off : Int, a : Array[Float], a_off : Int, b : Array[Float], b_off : Int, len : Int) -> Float` (`pion_simd_f32(op=5, ...)`; fused `v = dst[i]*a[i]; dst[i] = v; sum += v*b[i]`)
 - `simd_axpy_dot_f32(dst : Array[Float], d_off : Int, a : Array[Float], a_off : Int, alpha : Float, b : Array[Float], b_off : Int, len : Int) -> Float` (`pion_simd_f32(op=6, ...)`; fused `v = dst[i]+alpha*a[i]; dst[i] = v; sum += v*b[i]`)
 
-**RGBA8 Batch Rasterization Primitives (W1-B; on-demand zero-`libpionrt.a`-bloat dual-backend lowering: file-local scalar QBE SSA on Native, fixed-width `+simd128` `v128` on Wasm32; packed `rgba : UInt = R | (G << 8) | (B << 16) | (A << 24)`):**
+**RGBA8 Batch Rasterization Primitives (W1-B; on-demand zero-`libpionrt.a`-bloat dual-backend lowering: optional standalone `libpionrt_simd.a` with NEON / SSE2 + runtime AVX2 dispatch on Native linking builds — non-SIMD programs link `+0 B`, controllable via `PION_RT_SIMD_LIB` or `PION_RT_SIMD_LIB=0|none`, with automatic file-local scalar QBE SSA fallback for `--emit-obj`/`--emit-staticlib`/`--emit-ssa`/`--emit-asm` or when `libpionrt_simd.a` is absent — and fixed-width `+simd128` `v128` on Wasm32; packed `rgba : UInt = R | (G << 8) | (B << 16) | (A << 24)`):**
 - `simd_fill_rgba8(dst : FixedArray[Byte], d_off : Int, n : Int, rgba : UInt) -> Unit`
 - `simd_over_solid_rgba8(dst : FixedArray[Byte], d_off : Int, n : Int, rgba : UInt) -> Unit`
 - `simd_over_rgba8(dst : FixedArray[Byte], d_off : Int, src : FixedArray[Byte], s_off : Int, n : Int) -> Unit`

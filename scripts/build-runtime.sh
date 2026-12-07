@@ -1,5 +1,5 @@
 #!/bin/sh
-# Single authoritative builder for libpionrt.a (+ optional libpionrt_cli.a).
+# Single authoritative builder for libpionrt.a (+ optional libpionrt_cli.a, libpionrt_simd.a).
 # Encapsulates canonical per-platform optimization/size flags, symbol stripping,
 # deterministic `ar` archiving (ZERO_AR_DATE=1 on Darwin, `ar rcsD` elsewhere),
 # and the < 65,536 B (64 KB) runtime size gate across macOS ARM64, Linux
@@ -13,6 +13,8 @@
 #   --rt-lib <path>    Output path for libpionrt.a (default: <out-dir>/libpionrt.a)
 #   --cli              Also build pion_cli.o and libpionrt_cli.a
 #   --cli-lib <path>   Output path for libpionrt_cli.a (implies --cli; default: <out-dir>/libpionrt_cli.a)
+#   --simd             Also build pion_simd.o and libpionrt_simd.a (auto-enabled with --out-dir/default out/)
+#   --simd-lib <path>  Output path for libpionrt_simd.a (implies --simd; default: <out-dir>/libpionrt_simd.a)
 #   --no-size-gate     Skip the < 65,536 B libpionrt.a size gate
 #   --print-flags      Print resolved host C compiler flags for pion_rt.c and exit
 #   -h, --help         Show this help
@@ -31,16 +33,19 @@ RT_DIR="$ROOT_DIR/runtime"
 OUT_DIR=""
 RT_LIB=""
 CLI_LIB=""
+SIMD_LIB=""
 HAS_OUT_DIR=0
 HAS_RT_LIB=0
 HAS_CLI_LIB=0
+HAS_SIMD_LIB=0
 BUILD_CLI=0
+BUILD_SIMD=0
 SIZE_GATE=1
 PRINT_FLAGS=0
 
 usage() {
   cat <<'EOF'
-usage: sh scripts/build-runtime.sh [--out-dir <dir>] [--rt-lib <path>] [--cli] [--cli-lib <path>] [--no-size-gate] [--print-flags] [<rt-lib-path>]
+usage: sh scripts/build-runtime.sh [--out-dir <dir>] [--rt-lib <path>] [--cli] [--cli-lib <path>] [--simd] [--simd-lib <path>] [--no-size-gate] [--print-flags] [<rt-lib-path>]
 EOF
 }
 
@@ -117,6 +122,26 @@ while [ $# -gt 0 ]; do
       CLI_LIB="$_v"
       HAS_CLI_LIB=1
       BUILD_CLI=1
+      shift
+      ;;
+    --simd)
+      BUILD_SIMD=1
+      shift
+      ;;
+    --simd-lib)
+      [ $# -ge 2 ] || { echo "error: --simd-lib requires a path" >&2; exit 2; }
+      require_nonempty_arg "--simd-lib" "$2"
+      SIMD_LIB="$2"
+      HAS_SIMD_LIB=1
+      BUILD_SIMD=1
+      shift 2
+      ;;
+    --simd-lib=*)
+      _v="${1#--simd-lib=}"
+      require_nonempty_arg "--simd-lib" "$_v"
+      SIMD_LIB="$_v"
+      HAS_SIMD_LIB=1
+      BUILD_SIMD=1
       shift
       ;;
     --no-size-gate)
@@ -295,34 +320,57 @@ if [ "$HAS_OUT_DIR" -eq 1 ]; then
   PUBLISH_OBJ_DIR="$OUT_DIR"
   [ "$HAS_RT_LIB" -eq 1 ] || RT_LIB="$OUT_DIR/libpionrt.a"
   [ "$HAS_CLI_LIB" -eq 1 ] || CLI_LIB="$OUT_DIR/libpionrt_cli.a"
-elif [ "$HAS_RT_LIB" -eq 1 ] || [ "$HAS_CLI_LIB" -eq 1 ]; then
+  [ "$HAS_SIMD_LIB" -eq 1 ] || SIMD_LIB="$OUT_DIR/libpionrt_simd.a"
+  if [ "$BUILD_SIMD" -eq 0 ] && [ -f "$RT_DIR/pion_simd.c" ]; then
+    BUILD_SIMD=1
+  fi
+elif [ "$HAS_RT_LIB" -eq 1 ] || [ "$HAS_CLI_LIB" -eq 1 ] || [ "$HAS_SIMD_LIB" -eq 1 ]; then
   # Custom archive path without --out-dir: keep the Pion source tree untouched.
   if [ "$HAS_RT_LIB" -eq 0 ]; then
-    RT_LIB="$(dirname -- "$CLI_LIB")/libpionrt.a"
+    if [ "$HAS_CLI_LIB" -eq 1 ]; then
+      RT_LIB="$(dirname -- "$CLI_LIB")/libpionrt.a"
+    else
+      RT_LIB="$(dirname -- "$SIMD_LIB")/libpionrt.a"
+    fi
   fi
   if [ "$HAS_CLI_LIB" -eq 0 ]; then
     CLI_LIB="$(dirname -- "$RT_LIB")/libpionrt_cli.a"
+  fi
+  if [ "$HAS_SIMD_LIB" -eq 0 ]; then
+    SIMD_LIB="$(dirname -- "$RT_LIB")/libpionrt_simd.a"
   fi
 else
   OUT_DIR="$ROOT_DIR/out"
   PUBLISH_OBJ_DIR="$OUT_DIR"
   RT_LIB="$OUT_DIR/libpionrt.a"
   CLI_LIB="$OUT_DIR/libpionrt_cli.a"
+  SIMD_LIB="$OUT_DIR/libpionrt_simd.a"
+  if [ "$BUILD_SIMD" -eq 0 ] && [ -f "$RT_DIR/pion_simd.c" ]; then
+    BUILD_SIMD=1
+  fi
 fi
 
 validate_output_file_arg "--rt-lib" "$RT_LIB"
 if [ "$BUILD_CLI" -eq 1 ]; then
   validate_output_file_arg "--cli-lib" "$CLI_LIB"
 fi
+if [ "$BUILD_SIMD" -eq 1 ]; then
+  validate_output_file_arg "--simd-lib" "$SIMD_LIB"
+fi
 
 RT_OBJ_OUT=""
 CLI_OBJ_OUT=""
+SIMD_OBJ_OUT=""
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   RT_OBJ_OUT="$PUBLISH_OBJ_DIR/pion_rt.o"
   validate_output_file_arg "pion_rt.o" "$RT_OBJ_OUT"
   if [ "$BUILD_CLI" -eq 1 ]; then
     CLI_OBJ_OUT="$PUBLISH_OBJ_DIR/pion_cli.o"
     validate_output_file_arg "pion_cli.o" "$CLI_OBJ_OUT"
+  fi
+  if [ "$BUILD_SIMD" -eq 1 ]; then
+    SIMD_OBJ_OUT="$PUBLISH_OBJ_DIR/pion_simd.o"
+    validate_output_file_arg "pion_simd.o" "$SIMD_OBJ_OUT"
   fi
 fi
 
@@ -332,6 +380,9 @@ mkdir -p "$(dirname -- "$RT_LIB")"
 if [ "$BUILD_CLI" -eq 1 ]; then
   mkdir -p "$(dirname -- "$CLI_LIB")"
 fi
+if [ "$BUILD_SIMD" -eq 1 ]; then
+  mkdir -p "$(dirname -- "$SIMD_LIB")"
+fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   mkdir -p "$PUBLISH_OBJ_DIR"
 fi
@@ -340,10 +391,16 @@ validate_output_file_arg "--rt-lib" "$RT_LIB"
 if [ "$BUILD_CLI" -eq 1 ]; then
   validate_output_file_arg "--cli-lib" "$CLI_LIB"
 fi
+if [ "$BUILD_SIMD" -eq 1 ]; then
+  validate_output_file_arg "--simd-lib" "$SIMD_LIB"
+fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   validate_output_file_arg "pion_rt.o" "$RT_OBJ_OUT"
   if [ "$BUILD_CLI" -eq 1 ]; then
     validate_output_file_arg "pion_cli.o" "$CLI_OBJ_OUT"
+  fi
+  if [ "$BUILD_SIMD" -eq 1 ]; then
+    validate_output_file_arg "pion_simd.o" "$SIMD_OBJ_OUT"
   fi
 fi
 
@@ -353,22 +410,30 @@ fi
 WORK_DIR="$(mktemp -d)"
 RT_LIB_TMP=""
 CLI_LIB_TMP=""
+SIMD_LIB_TMP=""
 RT_OBJ_TMP=""
 CLI_OBJ_TMP=""
+SIMD_OBJ_TMP=""
 CLAIM_RT=""
 CLAIM_CLI=""
+CLAIM_SIMD=""
 CLAIM_RTO=""
 CLAIM_CLIO=""
+CLAIM_SIMDO=""
 cleanup() {
   rm -rf "$WORK_DIR"
   [ -z "$CLAIM_RT" ] || rmdir "$CLAIM_RT" 2>/dev/null || true
   [ -z "$CLAIM_CLI" ] || rmdir "$CLAIM_CLI" 2>/dev/null || true
+  [ -z "$CLAIM_SIMD" ] || rmdir "$CLAIM_SIMD" 2>/dev/null || true
   [ -z "$CLAIM_RTO" ] || rmdir "$CLAIM_RTO" 2>/dev/null || true
   [ -z "$CLAIM_CLIO" ] || rmdir "$CLAIM_CLIO" 2>/dev/null || true
+  [ -z "$CLAIM_SIMDO" ] || rmdir "$CLAIM_SIMDO" 2>/dev/null || true
   [ -z "$RT_LIB_TMP" ] || rm -f "$RT_LIB_TMP"
   [ -z "$CLI_LIB_TMP" ] || rm -f "$CLI_LIB_TMP"
+  [ -z "$SIMD_LIB_TMP" ] || rm -f "$SIMD_LIB_TMP"
   [ -z "$RT_OBJ_TMP" ] || rm -f "$RT_OBJ_TMP"
   [ -z "$CLI_OBJ_TMP" ] || rm -f "$CLI_OBJ_TMP"
+  [ -z "$SIMD_OBJ_TMP" ] || rm -f "$SIMD_OBJ_TMP"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -407,6 +472,13 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   claim_target CLAIM_CLI "--cli-lib" "$CLI_LIB"
   check_not_same_existing "--rt-lib" "$RT_LIB" "--cli-lib" "$CLI_LIB"
 fi
+if [ "$BUILD_SIMD" -eq 1 ]; then
+  claim_target CLAIM_SIMD "--simd-lib" "$SIMD_LIB"
+  check_not_same_existing "--rt-lib" "$RT_LIB" "--simd-lib" "$SIMD_LIB"
+  if [ "$BUILD_CLI" -eq 1 ]; then
+    check_not_same_existing "--cli-lib" "$CLI_LIB" "--simd-lib" "$SIMD_LIB"
+  fi
+fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   claim_target CLAIM_RTO "pion_rt.o" "$RT_OBJ_OUT"
   check_not_same_existing "--rt-lib" "$RT_LIB" "pion_rt.o" "$RT_OBJ_OUT"
@@ -416,11 +488,18 @@ if [ -n "$PUBLISH_OBJ_DIR" ]; then
     check_not_same_existing "--rt-lib" "$RT_LIB" "pion_cli.o" "$CLI_OBJ_OUT"
     check_not_same_existing "--cli-lib" "$CLI_LIB" "pion_cli.o" "$CLI_OBJ_OUT"
   fi
+  if [ "$BUILD_SIMD" -eq 1 ]; then
+    claim_target CLAIM_SIMDO "pion_simd.o" "$SIMD_OBJ_OUT"
+    check_not_same_existing "--simd-lib" "$SIMD_LIB" "pion_simd.o" "$SIMD_OBJ_OUT"
+    check_not_same_existing "--rt-lib" "$RT_LIB" "pion_simd.o" "$SIMD_OBJ_OUT"
+  fi
 fi
 rmdir "$CLAIM_RT" && CLAIM_RT=""
 [ -z "$CLAIM_CLI" ] || { rmdir "$CLAIM_CLI" && CLAIM_CLI=""; }
+[ -z "$CLAIM_SIMD" ] || { rmdir "$CLAIM_SIMD" && CLAIM_SIMD=""; }
 [ -z "$CLAIM_RTO" ] || { rmdir "$CLAIM_RTO" && CLAIM_RTO=""; }
 [ -z "$CLAIM_CLIO" ] || { rmdir "$CLAIM_CLIO" && CLAIM_CLIO=""; }
+[ -z "$CLAIM_SIMDO" ] || { rmdir "$CLAIM_SIMDO" && CLAIM_SIMDO=""; }
 
 # MSYS2 CLANGARM64 ships llvm-ar, not binutils' ar.
 PION_AR="ar"
@@ -482,6 +561,25 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   pion_ar "$CLI_LIB_TMP" "$RT_OBJ" "$CLI_OBJ"
 fi
 
+SIMD_OBJ=""
+if [ "$BUILD_SIMD" -eq 1 ]; then
+  SIMD_OBJ="$WORK_DIR/pion_simd.o"
+  SIMD_FLAGS="$(printf '%s' "$RT_FLAGS" | awk '{for (i=1; i<=NF; i++) { if ($i == "-Os") $i = "-O2"; printf "%s%s", (i>1 ? " " : ""), $i }}')"
+  set -f
+  # shellcheck disable=SC2086
+  "$CC" $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_simd.c" -o "$SIMD_OBJ"
+  set +f
+  if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
+    strip -x "$SIMD_OBJ"
+  elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "$SIMD_OBJ"
+  fi
+  chmod 0644 "$SIMD_OBJ"
+  SIMD_LIB_TMP="${SIMD_LIB}.simd.tmp.$$"
+  rm -f "$SIMD_LIB_TMP"
+  pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
+fi
+
 # Stage loose .o files for --out-dir callers before atomic publication.
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   RT_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_rt.o.rto.tmp.$$"
@@ -489,6 +587,10 @@ if [ -n "$PUBLISH_OBJ_DIR" ]; then
   if [ "$BUILD_CLI" -eq 1 ]; then
     CLI_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_cli.o.clio.tmp.$$"
     cat "$CLI_OBJ" > "$CLI_OBJ_TMP"
+  fi
+  if [ "$BUILD_SIMD" -eq 1 ]; then
+    SIMD_OBJ_TMP="$PUBLISH_OBJ_DIR/pion_simd.o.simdo.tmp.$$"
+    cat "$SIMD_OBJ" > "$SIMD_OBJ_TMP"
   fi
 fi
 
@@ -499,11 +601,19 @@ if [ "$BUILD_CLI" -eq 1 ]; then
   mv -f "$CLI_LIB_TMP" "$CLI_LIB"
   CLI_LIB_TMP=""
 fi
+if [ "$BUILD_SIMD" -eq 1 ]; then
+  mv -f "$SIMD_LIB_TMP" "$SIMD_LIB"
+  SIMD_LIB_TMP=""
+fi
 if [ -n "$PUBLISH_OBJ_DIR" ]; then
   mv -f "$RT_OBJ_TMP" "$RT_OBJ_OUT"
   RT_OBJ_TMP=""
   if [ "$BUILD_CLI" -eq 1 ]; then
     mv -f "$CLI_OBJ_TMP" "$CLI_OBJ_OUT"
     CLI_OBJ_TMP=""
+  fi
+  if [ "$BUILD_SIMD" -eq 1 ]; then
+    mv -f "$SIMD_OBJ_TMP" "$SIMD_OBJ_OUT"
+    SIMD_OBJ_TMP=""
   fi
 fi
