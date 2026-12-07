@@ -206,61 +206,6 @@ fn pir_unqual_shallow_local_ty(g : QbeGen, ty : Ty) -> Ty {
 }
 
 ///|
-/// Fast O(1) local-first struct existence check (never deep-clones `StructInfo`).
-fn pir_struct_exists(g : QbeGen, name : String) -> Bool {
-  let norm = if starts_with_str(name, "@canon:") {
-    slice_str(name, 7, name.length())
-  } else {
-    name
-  }
-  if g.mono_pkg == "" {
-    let local_n = pir_strip_local_pkg_name(g, norm)
-    if g.tc.structs.contains(local_n) {
-      return true
-    }
-    let qp = split_qual_name(norm)
-    if qp.prefix != "" && qp.prefix != g.tc.pkg_name {
-      match lookup_imported_pkg_transitive(g.tc, qp.prefix) {
-        Some(ipkg) =>
-          if ipkg.tc.structs.contains(qp.name) {
-            return true
-          }
-        None => ()
-      }
-    }
-  }
-  match qbe_lookup_struct_info(g, name) {
-    Some(_) => true
-    None => false
-  }
-}
-
-///|
-/// Fast O(1) local-first enum existence check (never deep-clones `EnumInfo`).
-fn pir_enum_exists(g : QbeGen, name : String) -> Bool {
-  if g.mono_pkg == "" {
-    let local_n = pir_strip_local_pkg_name(g, name)
-    if g.tc.enums.contains(local_n) {
-      return true
-    }
-    let qp = split_qual_name(name)
-    if qp.prefix != "" && qp.prefix != g.tc.pkg_name {
-      match lookup_imported_pkg_transitive(g.tc, qp.prefix) {
-        Some(ipkg) =>
-          if ipkg.tc.enums.contains(qp.name) {
-            return true
-          }
-        None => ()
-      }
-    }
-  }
-  match qbe_lookup_enum_info(g, name) {
-    Some(_) => true
-    None => false
-  }
-}
-
-///|
 /// Fast local-first `StructInfo` lookup that avoids `qbe_qualify_struct_info`
 /// deep-cloning for current-package structs (`llbc.pion` qualifies local types
 /// as `<pkg>::Name`, while `g.tc.structs` already stores them in local scope).
@@ -5412,7 +5357,7 @@ fn pir_try_emit_sret_tuple_let_fused(
       }
     _ => return false
   }
-  if pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) {
+  if pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) >= 0 {
     return false
   }
   let spec = match pir_resolve_citem(g, pe.lg, key, targs, dicts) {
@@ -5645,16 +5590,10 @@ fn pir_emit_block_into_tuple_slots(
         inner_tmp.length() > 0 &&
         es2.length() == etys.length() &&
         !pe.mut_vars.contains(inner_tmp) => {
-        let pre_stmts : Array[LStmt] = []
-        let mut pi = 0
-        while pi < n - 1 {
-          pre_stmts.push(blk.stmts[pi])
-          pi = pi + 1
-        }
-        if !pir_block_mentions_from(pre_stmts, 0, None, inner_tmp) {
+        if !pir_stmts_mention_upto(blk.stmts, n - 1, inner_tmp) {
           let flat_cleanup : Array[String] = []
           let eph_cleanup : Array[String] = []
-          let _ = pir_emit_stmts_seq(pe, pre_stmts, None, flat_cleanup, eph_cleanup)
+          let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=n - 1)
           if !g.block_term {
             pir_emit_if_into_tuple_slots(pe, c2, tb2, eb2, etys, elem_slots)
           }
@@ -5772,7 +5711,7 @@ fn pir_try_emit_tuple_pair_fused(
       (match pir_packed_val_info(g, TTuple(es)) { None => true; Some(_) => false }) &&
       pir_arms_all_tuple_or_wild(arms, elems.length()) &&
       !pir_stmt_mentions_var(LSMatch(l_unit(), TUnit, arms, "", TUnit), tmp) &&
-      !pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) => {
+      pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
       pir_emit_tuple_match_elems(pe, elems, es, arms, dest, ty)
       return true
     }
@@ -5787,7 +5726,7 @@ fn pir_try_emit_tuple_pair_fused(
       tys.length() == es.length() &&
       !pe.mut_vars.contains(tmp) &&
       (match pir_packed_val_info(g, TTuple(es)) { None => true; Some(_) => false }) &&
-      !pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) => {
+      pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
       let vals : Array[String] = []
       let mut k = 0
       while k < elems.length() {
@@ -5813,7 +5752,7 @@ fn pir_try_emit_tuple_pair_fused(
       tys.length() == es.length() &&
       !pe.mut_vars.contains(tmp) &&
       (match pir_packed_val_info(g, TTuple(es)) { None => true; Some(_) => false }) &&
-      !pir_block_mentions_from_cached(stmts, next_idx, tail, tmp, mention_cache) => {
+      pir_block_last_mention_cached(stmts, next_idx, tail, tmp, mention_cache) < 0 => {
       let elem_slots : Array[String] = []
       let mut k = 0
       while k < es.length() {
@@ -5898,6 +5837,48 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
 }
 
 ///|
+/// Resolves an array-path borrow anchor `(anchor, has_mut_field, mut_root)` for
+/// Fusion 3 block-scoped borrowed `arr[idx]`. Empty `anchor` disables borrowing.
+fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String) {
+  match pir_borrowable_let_anchor(pe, e) {
+    Some(anc) => return (anc, false, "")
+    None => ()
+  }
+  let g = pe.g
+  match e {
+    LVar(v, _) =>
+      if pe.mut_vars.contains(v) && !pe.mut_param_set.contains(v) &&
+        !g.boxed_mut_vars.contains(v) && !pe.flat_elem_ptrs.contains(v) &&
+        !pe.ephemeral_borrows.contains(v) && pe.slots.contains(v) {
+        (v, false, v)
+      } else {
+        ("", false, "")
+      }
+    LField(obj, fname, sty, _) => {
+      match obj {
+        LVar(vn, _) =>
+          if pe.flat_elem_ptrs.contains(vn) || pe.flat_field_vals.contains(vn + "." + fname) {
+            return ("", false, "")
+          }
+        _ => ()
+      }
+      match pir_packed_val_info(g, sty) {
+        Some(_) => return ("", false, "")
+        None => ()
+      }
+      let (anc, _, mv) = pir_arr_borrow_anchor(pe, obj)
+      if anc.length() > 0 { (anc, true, mv) } else { ("", false, "") }
+    }
+    LTupleGet(obj, _, tty) =>
+      match pir_packed_val_info(g, tty) {
+        Some(_) => ("", false, "")
+        None => pir_arr_borrow_anchor(pe, obj)
+      }
+    _ => ("", false, "")
+  }
+}
+
+///|
 /// Emit an ephemeral borrowed `Array.get` and bind it to `tmp` without `rc_inc`.
 fn pir_emit_borrowed_arr_get(
   pe : PirEmit,
@@ -5909,7 +5890,10 @@ fn pir_emit_borrowed_arr_get(
   let e0 = match args[0] { AVal(x) | AMut(x) => x }
   let e1 = match args[1] { AVal(x) | AMut(x) => x }
   let temps : Array[(String, Ty)] = []
+  let saved_pin = pe.pin_mut_fields
+  pe.pin_mut_fields = false
   let av = pir_emit_expr_borrowed(pe, e0, temps)
+  pe.pin_mut_fields = saved_pin
   let elem = match av.ty {
     TArray(e) | TFixedArray(e) | TImmArray(e) => e
     _ => flat_ty
@@ -5963,6 +5947,8 @@ fn pir_emit_stmts_seq(
     stmts.length()
   }
   let mention_cache : Array[Map[String, Int]] = []
+  let mut borrow_vis : Option[Array[String]] = None
+  let mut borrow_st : Option[Array[Int]] = None
   let mut i = 0
   while i < limit {
     if g.block_term {
@@ -5995,7 +5981,7 @@ fn pir_emit_stmts_seq(
                     sb2 == "Pion.Array.set" || sb2 == "Pion.FixedArray.set"
                   ) &&
                     sargs2.length() == 3 &&
-                    !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache) =>
+                    pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 =>
                     match (sargs2[0], sargs2[1], sargs2[2]) {
                       (AVal(darr), AVal(didx), AVal(LVar(vn, _))) if vn == tmp &&
                         !l_expr_mentions(darr, tmp) &&
@@ -6016,7 +6002,7 @@ fn pir_emit_stmts_seq(
                         pir_expr_only_field_reads(ce, tmp)
                       _ => false
                     }) &&
-                    !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache)
+                    pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0
                   if next_ok {
                     let e0 = match args[0] {
                       AVal(x) | AMut(x) => x
@@ -6145,111 +6131,46 @@ fn pir_emit_stmts_seq(
               }
             }
             None =>
-              // Fusion 3: zero-RC borrowed `arr[idx]` temp(s) (single or back-to-back
-              // pair, e.g. `self.nodes[a].name == self.nodes[b].name`,
-              // `let n = self.nodes[id.at]; n.live && n.gen == id.gen`,
-              // `heap[h][idx]`, `sb.write_string(xs[i])`) when `arr` is a stable
-              // path and the temp(s) are only borrowed by the next stmt or block tail.
+              // Fusion 3: block-scoped zero-RC borrowed `arr[idx]` across
+              // non-mutating / type-disjoint / `no_arr_mut` regions up to `last_use`.
               if pir_needs_rc(g, flat_ty) {
-                let arr_stable = match args[0] {
-                  AVal(ae) => pir_is_stable_arr_path(ae)
-                  _ => false
-                }
-                if arr_stable {
-                  let mut did_f3 = false
-                  // 3a: single `arr[idx]` borrowed by `stmts[i + 1]` (skip if `stmts[i + 1]`
-                  // is itself a flat-pod `Array.get`, e.g. `mat[r][c].y`, so Fusion 1 can
-                  // scalarize the inner flat element without boxing it).
-                  let next_is_flat_get = if i + 1 < limit {
-                    match stmts[i + 1] {
-                      LSCall(_, fty2, CBuiltin(b2), _, _, false, _) if (
-                        b2 == "Pion.Array.get" ||
-                        b2 == "Pion.FixedArray.get" ||
-                        b2 == "Pion.ImmArray.get"
-                      ) =>
-                        match pir_flat_pod_struct_info(g, fty2) {
-                          Some(_) => true
-                          None => false
-                        }
-                      _ => false
+                match args[0] {
+                  AVal(ae) => {
+                    let (anchor, has_mut_field, mut_root) = match pir_borrowable_let_anchor(pe, ae) {
+                      Some(anc) => (anc, false, "")
+                      None => pir_arr_borrow_anchor(pe, ae)
                     }
-                  } else {
-                    false
-                  }
-                  if !next_is_flat_get &&
-                    i + 1 < limit &&
-                    pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp, flat_ty, stmts[i + 1]) &&
-                    !pir_block_mentions_from_cached(stmts, i + 2, tail, tmp, mention_cache) {
-                    pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                    pir_emit_stmt(pe, stmts[i + 1])
-                    pe.ephemeral_borrows.remove(tmp)
-                    did_f3 = true
-                    did_flat_peep = true
-                    i = i + 2
-                  }
-                  // 3b: single `arr[idx]` borrowed directly by `tail`
-                  if !did_f3 && i + 1 == stmts.length() {
-                    match tail {
-                      Some(te) =>
-                        if pir_tail_only_borrows_var(g, te, tmp) {
+                    if anchor.length() > 0 {
+                      let (base_kind, ety) = match l_expr_ty(ae) {
+                        TArray(e) => (1, e)
+                        TFixedArray(e) => (2, e)
+                        TImmArray(e) => (3, e)
+                        _ => (0, flat_ty)
+                      }
+                      if base_kind != 0 &&
+                        !qbe_needs_untyped_option_norm(g, ety, flat_ty) &&
+                        !qbe_needs_untyped_result_norm(g, ety, flat_ty) {
+                        let akind = if has_mut_field { base_kind | 4 } else { base_kind }
+                        let last_u = pir_block_last_mention_cached(stmts, i + 1, tail, tmp, mention_cache)
+                        let scan_end = if last_u < 0 { i + 1 } else if last_u < stmts.length() { last_u + 1 } else { stmts.length() }
+                        let scan_tail = if last_u == stmts.length() { tail } else { None }
+                        let bvis = match borrow_vis { Some(v) => v; None => { let v : Array[String] = []; borrow_vis = Some(v); v } }
+                        let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96]; borrow_st = Some(s); s } }
+                        bst[0] = 0
+                        bst[1] = 96
+                        if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, bvis, bst) {
+                          if !starts_with_str(anchor, "__") {
+                            pe.pinned_borrow_anchors.set(anchor, true)
+                          }
                           pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
                           eph_cleanup.push(tmp)
-                          did_f3 = true
                           did_flat_peep = true
                           i = i + 1
                         }
-                      None => ()
-                    }
-                  }
-                  // 3c: pair of back-to-back `arr[idx]` borrowed by `stmts[i + 2]` or `tail`
-                  if !did_f3 && i + 1 < limit {
-                    match stmts[i + 1] {
-                      LSCall(tmp2, flat_ty2, CBuiltin(b2), args2, _, false, _) if (
-                        b2 == "Pion.Array.get" ||
-                        b2 == "Pion.FixedArray.get" ||
-                        b2 == "Pion.ImmArray.get"
-                      ) &&
-                        args2.length() == 2 &&
-                        tmp2.length() > 0 &&
-                        tmp2 != tmp &&
-                        !pe.mut_vars.contains(tmp2) &&
-                        pir_needs_rc(g, flat_ty2) &&
-                        (match pir_flat_pod_struct_info(g, flat_ty2) { None => true; Some(_) => false }) &&
-                        (match args2[0] { AVal(ae2) => pir_is_stable_arr_path(ae2) && !l_expr_mentions(ae2, tmp); _ => false }) &&
-                        (match args2[1] { AVal(ie2) => !l_expr_mentions(ie2, tmp); _ => false }) => {
-                        let pair_next = i + 2 < limit &&
-                          pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp, flat_ty, stmts[i + 2]) &&
-                          pir_can_borrow_next_arr_get(g, pe.lfn.ret_ty, tmp2, flat_ty2, stmts[i + 2]) &&
-                          !pir_block_mentions_from_cached(stmts, i + 3, tail, tmp, mention_cache) &&
-                          !pir_block_mentions_from_cached(stmts, i + 3, tail, tmp2, mention_cache)
-                        let pair_tail = !pair_next &&
-                          i + 2 == stmts.length() &&
-                          (match tail {
-                            Some(te) =>
-                              pir_tail_only_borrows_var(g, te, tmp) &&
-                              pir_tail_only_borrows_var(g, te, tmp2)
-                            None => false
-                          })
-                        if pair_next || pair_tail {
-                          pir_emit_borrowed_arr_get(pe, tmp, flat_ty, args)
-                          pir_emit_borrowed_arr_get(pe, tmp2, flat_ty2, args2)
-                          if pair_next {
-                            pir_emit_stmt(pe, stmts[i + 2])
-                            pe.ephemeral_borrows.remove(tmp2)
-                            pe.ephemeral_borrows.remove(tmp)
-                            did_flat_peep = true
-                            i = i + 3
-                          } else {
-                            eph_cleanup.push(tmp)
-                            eph_cleanup.push(tmp2)
-                            did_flat_peep = true
-                            i = i + 2
-                          }
-                        }
                       }
-                      _ => ()
                     }
                   }
+                  _ => ()
                 }
               }
           }
@@ -6278,7 +6199,7 @@ fn pir_emit_stmts_seq(
         (LSLet(aname, TInt, LVar(src, TInt)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&
-          !pir_block_mentions_from_cached(stmts, i + 2, tail, aname, mention_cache) &&
+          pir_block_last_mention_cached(stmts, i + 2, tail, aname, mention_cache) < 0 &&
           !pir_block_mentions_from(tb.stmts, 0, tb.tail, aname) =>
           if pir_try_emit_int_switch_with_alias(pe, cond, tb, eb, dest, ity, aname, src) {
             i = i + 2
