@@ -527,6 +527,9 @@ static int run_sub_foreign_cpu(void) {
     assert(sigemptyset(&sigprof) == 0);
     assert(sigaddset(&sigprof, SIGPROF) == 0);
     assert(pthread_sigmask(SIG_BLOCK, &sigprof, NULL) == 0);
+    /* Discard any 4 kHz tick delivered to the registered main thread during startup
+     * before SIGPROF was blocked, so only foreign single-frame samples are asserted. */
+    pion_prof_reset();
     for (int round = 0; round < FOREIGN_ROUNDS; round++) {
         pthread_t threads[FOREIGN_LANES];
         /* Return registered stack slots to the pool before the next batch.

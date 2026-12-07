@@ -225,12 +225,16 @@ class AnchorState:
 
 
 def validate_mapping_key(raw_key: str, is_quoted: bool, ctx: str = "") -> str:
-    """Decode and validate a YAML mapping key, failing closed on key anchors/aliases/tags and `<<`."""
+    """Decode and validate a YAML mapping key, failing closed on key anchors/aliases/tags, explicit '?', and `<<`."""
     if not is_quoted:
         stripped = raw_key.strip()
         if stripped.startswith(("&", "*", "!")):
             raise YamlParseError(
                 f"{ctx}unsupported anchor/alias/tag on mapping key {stripped!r}"
+            )
+        if stripped == "?" or stripped.startswith(("? ", "?\t")):
+            raise YamlParseError(
+                f"{ctx}unsupported explicit YAML mapping key indicator '?' in {stripped!r}"
             )
         decoded = decode_scalar(stripped)
         key_str = "" if decoded is None else str(decoded)
@@ -342,7 +346,11 @@ class FlowParser:
             ch = self.text[self.pos]
             if ch in stop_chars:
                 break
-            if ch == ":" and ":" in stop_chars:
+            if ch == ":" and (
+                ":" in stop_chars
+                or self.pos + 1 == self.n
+                or self.text[self.pos + 1] in " \t\r\n,[]{}"
+            ):
                 break
             if ch == "#" and self.pos > start and self.text[self.pos - 1].isspace():
                 break
@@ -359,7 +367,51 @@ class FlowParser:
             if self.text[self.pos] == "]":
                 self.pos += 1
                 return items
-            items.append(self.parse_value())
+            ch = self.text[self.pos]
+            if ch in ("'", '"'):
+                raw_item = (
+                    self.parse_single_quoted()
+                    if ch == "'"
+                    else self.parse_double_quoted()
+                )
+                self.skip_ws_and_comments()
+                if self.pos < self.n and self.text[self.pos] == ":":
+                    key = validate_mapping_key(raw_item, True)
+                    self.pos += 1
+                    self.skip_ws_and_comments()
+                    val = (
+                        None
+                        if (self.pos < self.n and self.text[self.pos] in ",]")
+                        else self.parse_value()
+                    )
+                    items.append({key: val})
+                else:
+                    items.append(raw_item)
+            elif ch in ("{", "[", "&", "*"):
+                val = self.parse_value()
+                self.skip_ws_and_comments()
+                if self.pos < self.n and self.text[self.pos] == ":":
+                    raise YamlParseError(
+                        f"unsupported complex/anchored/aliased mapping key in flow sequence at pos {self.pos}"
+                    )
+                items.append(val)
+            else:
+                start = self.pos
+                raw_item = self.parse_plain(stop_chars=",]}")
+                raw_slice = self.text[start : self.pos].strip()
+                self.skip_ws_and_comments()
+                if self.pos < self.n and self.text[self.pos] == ":":
+                    key = validate_mapping_key(raw_slice, False)
+                    self.pos += 1
+                    self.skip_ws_and_comments()
+                    val = (
+                        None
+                        if (self.pos < self.n and self.text[self.pos] in ",]")
+                        else self.parse_value()
+                    )
+                    items.append({key: val})
+                else:
+                    items.append(raw_item)
             self.skip_ws_and_comments()
             if self.pos < self.n and self.text[self.pos] == ",":
                 self.pos += 1
@@ -1895,7 +1947,81 @@ jobs:
                 "alias expansion limit exceeded",
                 "name: bl\non:\n  pull_request:\njobs:\n  b:\n    env:\n      a: &a [x, x, x, x, x, x, x, x, x, x]\n      b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n      c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n      d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n      e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n      f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
             ),
+            (
+                "bad-flow-seq-multi-colon.yml",
+                "expected ',' or ']' in flow sequence",
+                "name: mc\non:\n  pull_request:\njobs:\n  b:\n    env:\n      x: [a: b: c]\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            ),
+            (
+                "bad-flow-seq-anchored-key.yml",
+                "unsupported complex/anchored/aliased mapping key in flow sequence",
+                "name: ak\non:\n  pull_request:\njobs:\n  b:\n    env:\n      x: [&k a: b]\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            ),
+            (
+                "bad-flow-seq-merge-key.yml",
+                "unsupported YAML merge key '<<'",
+                "name: mk\non:\n  pull_request:\njobs:\n  b:\n    env:\n      base: &base {k: v}\n      x: [<<: *base]\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            ),
+            (
+                "case-explicit-q-seq.yml",
+                "unsupported explicit YAML mapping key indicator '?'",
+                "name: eqs\non:\n  pull_request:\njobs:\n  b:\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps: [? run : echo ok]\n",
+            ),
+            (
+                "case-explicit-q-map.yml",
+                "unsupported explicit YAML mapping key indicator '?'",
+                "name: eqm\non:\n  pull_request:\njobs:\n  b:\n    env: {? k : v}\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            ),
         ]
+        # Verify YAML 1.2 single-pair inline mappings inside flow sequences ([a: b], ["a": 1], URLs preserved)
+        flow_pair_doc = parse_yaml(
+            "a: [k: v, 'q': 1, \"dq\": [2, 3], empty:, url: https://example.com/a:b, bare_url, https://x.test/p, ver: ubuntu:22.04]\n"
+            "b: [first: &v 42, second: *v]\n"
+        )
+        expected_flow_pair = {
+            "a": [
+                {"k": "v"},
+                {"q": "1"},
+                {"dq": ["2", "3"]},
+                {"empty": None},
+                {"url": "https://example.com/a:b"},
+                "bare_url",
+                "https://x.test/p",
+                {"ver": "ubuntu:22.04"},
+            ],
+            "b": [{"first": "42"}, {"second": "42"}],
+        }
+        if flow_pair_doc != expected_flow_pair:
+            print(
+                f"SELF-TEST FAIL (flow-sequence inline mapping mismatch: got {flow_pair_doc!r}, want {expected_flow_pair!r})",
+                file=sys.stderr,
+            )
+            return 1
+        # Policy bypass guard: use neutral filenames and assert exact policy rule tags!
+        bypass_path = os.path.join(wf_dir, "case_flow_policy_a.yml")
+        with open(bypass_path, "w", encoding="utf-8") as f:
+            f.write(
+                "name: fsw\non:\n  pull_request:\njobs:\n  b:\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps: [run: \"[ -n x ] && wait\"]\n"
+            )
+        errs_fsw = check_workflow_file(bypass_path, {})
+        if not any("[shell-wait]" in e for e in errs_fsw):
+            print(
+                f"SELF-TEST FAIL (flow-sequence [run: '[ -n x ] && wait'] must trigger [shell-wait], got {errs_fsw})",
+                file=sys.stderr,
+            )
+            return 1
+        bypass_mat_path = os.path.join(wf_dir, "case_flow_policy_b.yml")
+        with open(bypass_mat_path, "w", encoding="utf-8") as f:
+            f.write(
+                "name: fms\non:\n  pull_request:\njobs:\n  b:\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        include: [shard: 0, shard: 1]\n    steps:\n      - run: echo ok\n"
+            )
+        errs_fms = check_workflow_file(bypass_mat_path, {})
+        if not any("[no-shard]" in e for e in errs_fms):
+            print(
+                f"SELF-TEST FAIL (flow-sequence include: [shard: 0, shard: 1] must trigger [no-shard], got {errs_fms})",
+                file=sys.stderr,
+            )
+            return 1
         for fname, expect_sub, body in anchor_fail_cases:
             fpath = os.path.join(wf_dir, fname)
             with open(fpath, "w", encoding="utf-8") as f:
