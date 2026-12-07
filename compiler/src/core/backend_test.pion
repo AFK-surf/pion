@@ -18250,3 +18250,93 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   let fiu = j2_extract_fn(ssa_iu, "export function w $pion_fn_unit_neg_into(")
   assert_true(fiu.length() > 0 && fiu.contains("pion_rc_inc"), "unit_neg_into must keep rc_inc when sibling calls `into` param fn:\n" + fiu)
 }
+
+///|
+test "sig_feff_scan_fast: 3-segment alias early-exit and undo-log scope shadowing parity" {
+  // 1. 3-segment imported alias path (`e::T::m()`) must early-exit identically to 2-segment `e::f()`
+  //    before DFS-memoizing downstream pure chains that cross the depth-16 cutoff.
+  let ext_src =
+    #|pub struct T { v : Int }
+    #|pub fn T::m() -> Int { 1 }
+  let ext_cr = check_source_files_full("feff_ext3", ["ext.pion"], [ext_src])
+  assert_true(ext_cr.diagnostics.length() == 0, check_result_to_json(ext_cr.diagnostics))
+  let dep_src =
+    #|import "feff_ext3" as e
+    #|pub fn a_first(n : Int) -> Int {
+    #|  let _ = e::T::m()
+    #|  c10(n) + 1
+    #|}
+    #|pub fn b_x(n : Int) -> Int { c1(n) + 1 }
+    #|fn c1(n : Int) -> Int { c2(n) + 1 }
+    #|fn c2(n : Int) -> Int { c3(n) + 1 }
+    #|fn c3(n : Int) -> Int { c4(n) + 1 }
+    #|fn c4(n : Int) -> Int { c5(n) + 1 }
+    #|fn c5(n : Int) -> Int { c6(n) + 1 }
+    #|fn c6(n : Int) -> Int { c7(n) + 1 }
+    #|fn c7(n : Int) -> Int { c8(n) + 1 }
+    #|fn c8(n : Int) -> Int { c9(n) + 1 }
+    #|fn c9(n : Int) -> Int { c10(n) + 1 }
+    #|fn c10(n : Int) -> Int { c11(n) + 1 }
+    #|fn c11(n : Int) -> Int { c12(n) + 1 }
+    #|fn c12(n : Int) -> Int { c13(n) + 1 }
+    #|fn c13(n : Int) -> Int { c14(n) + 1 }
+    #|fn c14(n : Int) -> Int { c15(n) + 1 }
+    #|fn c15(n : Int) -> Int { c16(n) + 1 }
+    #|fn c16(n : Int) -> Int { c17(n) + 1 }
+    #|fn c17(n : Int) -> Int { c18(n) + 1 }
+    #|fn c18(n : Int) -> Int { c19(n) + 1 }
+    #|fn c19(n : Int) -> Int { c20(n) + 1 }
+    #|fn c20(n : Int) -> Int { n + 1 }
+    #|// 2. Undo-log scope restoration for block shadowing, `&&`, `guard is`, and `match` guard.
+    #|pub fn shadow_block_then_mut(xs : Array[Int], n : Int) -> Int {
+    #|  let s = {
+    #|    let xs = n + 1
+    #|    xs * 2
+    #|  }
+    #|  xs[0] = s
+    #|  xs[0]
+    #|}
+    #|pub fn shadow_and_then_mut(xs : Array[Int], o : Option[Int]) -> Int {
+    #|  let ok = (o is Some(xs)) && xs > 0
+    #|  if ok { xs[0] = 7 }
+    #|  xs[0]
+    #|}
+    #|pub fn shadow_guard_no_leak(xs : Array[Int], o : Option[Int]) -> Int {
+    #|  guard o is Some(xs) else {
+    #|    xs[0] = 3
+    #|    return 0
+    #|  }
+    #|  xs + 1
+    #|}
+    #|pub fn shadow_match_arm_then_mut(xs : Array[Int], o : Option[Int]) -> Int {
+    #|  let v = match o {
+    #|    Some(xs) if xs > 0 => xs + 1
+    #|    _ => 0
+    #|  }
+    #|  xs[0] = v
+    #|  xs[0]
+    #|}
+    #|pub fn shadow_pure_read(xs : Array[Int], n : Int) -> Int {
+    #|  let s : Int = {
+    #|    let xs = n + 1
+    #|    xs * 2
+    #|  }
+    #|  xs[0] + s
+    #|}
+  let dep_cr = check_source_files_with_imports(
+    "feff_dep3",
+    ["dep.pion"],
+    [dep_src],
+    [ImportedPkg::{ name: "feff_ext3", tc: ext_cr.tc }],
+    true,
+  )
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let stub = emit_pion_stub_ex(dep_cr.pkg, "", "")
+  assert_true(!stub.contains("// @pion-feff a_first|"), "3-segment alias caller must stay opaque:\n" + stub)
+  assert_true(!stub.contains("// @pion-feff b_x|"), "3-segment alias must early-exit before memoizing c10..c20:\n" + stub)
+  assert_true(stub.contains("// @pion-feff shadow_block_then_mut|A||\n"), "block shadow must restore xs:Array:\n" + stub)
+  assert_true(stub.contains("// @pion-feff shadow_and_then_mut|A|||a2\n"), "&& is-pattern shadow must restore xs:Array:\n" + stub)
+  assert_true(stub.contains("// @pion-feff shadow_guard_no_leak|A|||a2\n"), "guard else must still see outer xs:Array:\n" + stub)
+  assert_true(stub.contains("// @pion-feff shadow_match_arm_then_mut|A|||a2\n"), "match arm shadow must restore xs:Array:\n" + stub)
+  assert_true(stub.contains("// @pion-feff shadow_pure_read|||\n"), "pure read after block shadow must restore xs:Array and stay pure:\n" + stub)
+}
