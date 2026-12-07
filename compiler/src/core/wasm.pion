@@ -6288,6 +6288,131 @@ fn wasm_compute_needs_fwd_block(
 }
 
 ///|
+fn wasm_block_max_fwd_target(
+  f : WasmFunc,
+  fctx : WasmFnCtx,
+  bi : Int,
+  min_t : Int,
+  max_t : Int,
+) -> Int {
+  let mut best = -1
+  let insts = f.blocks[bi].insts
+  let mut ii = 0
+  while ii < insts.length() {
+    let inst = insts[ii]
+    let op = inst.op
+    if op == "jmp" && inst.args.length() > 0 {
+      let tidx = match fctx.block_idx.get(inst.args[0]) { Some(k) => k; None => 0 }
+      if tidx > min_t && tidx <= max_t && tidx > best {
+        best = tidx
+      }
+    } else if op == "jnz" && inst.args.length() >= 3 {
+      let t_idx = match fctx.block_idx.get(inst.args[1]) { Some(k) => k; None => 0 }
+      if t_idx > min_t && t_idx <= max_t && t_idx > best {
+        best = t_idx
+      }
+      let f_idx = match fctx.block_idx.get(inst.args[2]) { Some(k) => k; None => 0 }
+      if f_idx > min_t && f_idx <= max_t && f_idx > best {
+        best = f_idx
+      }
+    } else if op == "jtbl" && inst.args.length() >= 2 {
+      let mut ji = 1
+      while ji < inst.args.length() {
+        let c_idx = match fctx.block_idx.get(inst.args[ji]) { Some(k) => k; None => 0 }
+        if c_idx > min_t && c_idx <= max_t && c_idx > best {
+          best = c_idx
+        }
+        ji = ji + 1
+      }
+    }
+    ii = ii + 1
+  }
+  best
+}
+
+///|
+/// Scans forward-block branch targets of blocks `[b_lo..b_hi]` that fall in
+/// `[t_lo..t_hi]` and have `needs_fwd_block[t] == true`.
+/// Returns `-1` if none, `t` if every such target equals `t`, or `-2` if 2+ distinct.
+fn wasm_range_single_target(
+  f : WasmFunc,
+  fctx : WasmFnCtx,
+  needs_fwd_block : Array[Bool],
+  b_lo : Int,
+  b_hi : Int,
+  t_lo : Int,
+  t_hi : Int,
+) -> Int {
+  let mut found = -1
+  let mut bi = b_lo
+  while bi <= b_hi {
+    let insts = f.blocks[bi].insts
+    let mut ii = 0
+    while ii < insts.length() {
+      let inst = insts[ii]
+      let op = inst.op
+      if op == "jmp" && inst.args.length() > 0 {
+        let tidx = match fctx.block_idx.get(inst.args[0]) { Some(k) => k; None => 0 }
+        if tidx >= t_lo && tidx <= t_hi && needs_fwd_block[tidx] {
+          if found == -1 { found = tidx } else if found != tidx { return -2 }
+        }
+      } else if op == "jnz" && inst.args.length() >= 3 {
+        let t_idx = match fctx.block_idx.get(inst.args[1]) { Some(k) => k; None => 0 }
+        if t_idx >= t_lo && t_idx <= t_hi && needs_fwd_block[t_idx] {
+          if found == -1 { found = t_idx } else if found != t_idx { return -2 }
+        }
+        let f_idx = match fctx.block_idx.get(inst.args[2]) { Some(k) => k; None => 0 }
+        if f_idx >= t_lo && f_idx <= t_hi && needs_fwd_block[f_idx] {
+          if found == -1 { found = f_idx } else if found != f_idx { return -2 }
+        }
+      } else if op == "jtbl" && inst.args.length() >= 2 {
+        let mut ji = 1
+        while ji < inst.args.length() {
+          let c_idx = match fctx.block_idx.get(inst.args[ji]) { Some(k) => k; None => 0 }
+          if c_idx >= t_lo && c_idx <= t_hi && needs_fwd_block[c_idx] {
+            if found == -1 { found = c_idx } else if found != c_idx { return -2 }
+          }
+          ji = ji + 1
+        }
+      }
+      ii = ii + 1
+    }
+    bi = bi + 1
+  }
+  found
+}
+
+///|
+fn wasm_emit_structured_item(
+  ctx : WasmModCtx,
+  fctx : WasmFnCtx,
+  f : WasmFunc,
+  code : Array[Int],
+  start : Int,
+  end : Int,
+  is_loop : Bool,
+  loop_end : Array[Int],
+  needs_fwd_block : Array[Bool],
+  scope_is_loop : Array[Bool],
+  scope_target : Array[Int],
+) -> Unit {
+  if is_loop {
+    code.push(0x03) // loop $L_hdr
+    code.push(0x40) // void
+    scope_is_loop.push(true)
+    scope_target.push(start)
+    wasm_emit_structured_region(ctx, fctx, f, code, start, end, start, loop_end, needs_fwd_block, scope_is_loop, scope_target)
+    code.push(0x0B) // end loop $L_hdr
+    let _ = scope_is_loop.pop()
+    let _ = scope_target.pop()
+  } else if loop_end[start] == -2 {
+    code.push(0x00) // unreachable dead block
+  } else {
+    wasm_emit_structured_block(ctx, fctx, f, code, start, scope_is_loop, scope_target)
+  }
+}
+
+///|
 fn wasm_emit_structured_region(
   ctx : WasmModCtx,
   fctx : WasmFnCtx,
@@ -6322,43 +6447,166 @@ fn wasm_emit_structured_region(
   }
 
   let k = item_start.length()
-  // Open forward-target blocks only for items that are actual forward branch targets.
-  let mut idx = k - 1
-  while idx >= 1 {
-    if needs_fwd_block[item_start[idx]] {
+  // Compute each item's furthest forward branch target within (item_end[i], hi].
+  // Splitting into independent sequential chunks whenever no earlier branch
+  // crosses `item_start[seg_end + 1]` keeps Wasm block nesting depth O(1) on
+  // long sequences of flat `if` / `match` statements (preventing `wasm-opt`
+  // stack overflow on 200+ `is` chains and shrinking LEB128 branch depths).
+  let max_tgt : Array[Int] = []
+  let mut mi = 0
+  while mi < k {
+    let mut best = -1
+    let mut bi = item_start[mi]
+    while bi <= item_end[mi] {
+      let bt = wasm_block_max_fwd_target(f, fctx, bi, item_end[mi], hi)
+      if bt > best {
+        best = bt
+      }
+      bi = bi + 1
+    }
+    max_tgt.push(best)
+    mi = mi + 1
+  }
+
+  let mut seg_start = 0
+  while seg_start < k {
+    let mut reach = -1
+    let mut seg_end = seg_start
+    while seg_end + 1 < k {
+      if max_tgt[seg_end] > reach {
+        reach = max_tgt[seg_end]
+      }
+      if reach <= item_start[seg_end + 1] {
+        break
+      }
+      seg_end = seg_end + 1
+    }
+    let open_next = seg_end + 1 < k &&
+      reach == item_start[seg_end + 1] &&
+      needs_fwd_block[item_start[seg_end + 1]]
+    if open_next {
       code.push(0x02) // block
       code.push(0x40) // void
       scope_is_loop.push(false)
-      scope_target.push(item_start[idx])
+      scope_target.push(item_start[seg_end + 1])
     }
-    idx = idx - 1
-  }
-
-  // Emit each item; before item[idx] (for idx >= 1), close its block wrapper if opened
-  idx = 0
-  while idx < k {
-    if idx >= 1 && needs_fwd_block[item_start[idx]] {
-      code.push(0x0B) // end block for item_start[idx]
-      let _ = scope_is_loop.pop()
-      let _ = scope_target.pop()
-    }
-    if item_is_loop[idx] {
-      let hdr = item_start[idx]
-      let le = item_end[idx]
-      code.push(0x03) // loop $L_hdr
-      code.push(0x40) // void
-      scope_is_loop.push(true)
-      scope_target.push(hdr)
-      wasm_emit_structured_region(ctx, fctx, f, code, hdr, le, hdr, loop_end, needs_fwd_block, scope_is_loop, scope_target)
-      code.push(0x0B) // end loop $L_hdr
-      let _ = scope_is_loop.pop()
-      let _ = scope_target.pop()
-    } else if loop_end[item_start[idx]] == -2 {
-      code.push(0x00) // unreachable dead block
+    if seg_end == seg_start {
+      wasm_emit_structured_item(
+        ctx, fctx, f, code, item_start[seg_start], item_end[seg_start], item_is_loop[seg_start],
+        loop_end, needs_fwd_block, scope_is_loop, scope_target,
+      )
     } else {
-      wasm_emit_structured_block(ctx, fctx, f, code, item_start[idx], scope_is_loop, scope_target)
+      // Peel single-entry `if { <large body> } else { ... }` chunks recursively so
+      // long flat sequences inside a `then` branch stay O(1) depth instead of
+      // inheriting all inner `needs_fwd_block` wrappers up front.
+      let head_tgt = wasm_range_single_target(
+        f, fctx, needs_fwd_block, item_start[seg_start], item_end[seg_start], item_start[seg_start + 1], item_end[seg_end],
+      )
+      if head_tgt == -1 {
+        wasm_emit_structured_item(
+          ctx, fctx, f, code, item_start[seg_start], item_end[seg_start], item_is_loop[seg_start],
+          loop_end, needs_fwd_block, scope_is_loop, scope_target,
+        )
+        wasm_emit_structured_region(
+          ctx, fctx, f, code, item_start[seg_start + 1], item_end[seg_end], in_loop_hdr,
+          loop_end, needs_fwd_block, scope_is_loop, scope_target,
+        )
+      } else if head_tgt >= 0 {
+        let mut split_m = -1
+        let mut smi = seg_start + 1
+        while smi <= seg_end {
+          if item_start[smi] == head_tgt {
+            split_m = smi
+            break
+          }
+          smi = smi + 1
+        }
+        let can_peel = split_m > seg_start &&
+          (split_m == seg_end ||
+            wasm_range_single_target(
+              f, fctx, needs_fwd_block,
+              item_start[seg_start + 1], item_end[split_m - 1],
+              item_start[split_m] + 1, item_end[seg_end],
+            ) == -1)
+        if can_peel {
+          code.push(0x02) // block for item_start[split_m]
+          code.push(0x40) // void
+          scope_is_loop.push(false)
+          scope_target.push(item_start[split_m])
+          wasm_emit_structured_item(
+            ctx, fctx, f, code, item_start[seg_start], item_end[seg_start], item_is_loop[seg_start],
+            loop_end, needs_fwd_block, scope_is_loop, scope_target,
+          )
+          if split_m > seg_start + 1 {
+            wasm_emit_structured_region(
+              ctx, fctx, f, code, item_start[seg_start + 1], item_end[split_m - 1], in_loop_hdr,
+              loop_end, needs_fwd_block, scope_is_loop, scope_target,
+            )
+          }
+          code.push(0x0B) // end block for item_start[split_m]
+          let _ = scope_is_loop.pop()
+          let _ = scope_target.pop()
+          wasm_emit_structured_region(
+            ctx, fctx, f, code, item_start[split_m], item_end[seg_end], in_loop_hdr,
+            loop_end, needs_fwd_block, scope_is_loop, scope_target,
+          )
+        } else {
+          let mut idx = seg_end
+          while idx >= seg_start + 1 {
+            if needs_fwd_block[item_start[idx]] {
+              code.push(0x02) // block
+              code.push(0x40) // void
+              scope_is_loop.push(false)
+              scope_target.push(item_start[idx])
+            }
+            idx = idx - 1
+          }
+          idx = seg_start
+          while idx <= seg_end {
+            if idx >= seg_start + 1 && needs_fwd_block[item_start[idx]] {
+              code.push(0x0B) // end block for item_start[idx]
+              let _ = scope_is_loop.pop()
+              let _ = scope_target.pop()
+            }
+            wasm_emit_structured_item(
+              ctx, fctx, f, code, item_start[idx], item_end[idx], item_is_loop[idx],
+              loop_end, needs_fwd_block, scope_is_loop, scope_target,
+            )
+            idx = idx + 1
+          }
+        }
+      } else {
+        let mut idx = seg_end
+        while idx >= seg_start + 1 {
+          if needs_fwd_block[item_start[idx]] {
+            code.push(0x02) // block
+            code.push(0x40) // void
+            scope_is_loop.push(false)
+            scope_target.push(item_start[idx])
+          }
+          idx = idx - 1
+        }
+        idx = seg_start
+        while idx <= seg_end {
+          if idx >= seg_start + 1 && needs_fwd_block[item_start[idx]] {
+            code.push(0x0B) // end block for item_start[idx]
+            let _ = scope_is_loop.pop()
+            let _ = scope_target.pop()
+          }
+          wasm_emit_structured_item(
+            ctx, fctx, f, code, item_start[idx], item_end[idx], item_is_loop[idx],
+            loop_end, needs_fwd_block, scope_is_loop, scope_target,
+          )
+          idx = idx + 1
+        }
+      }
     }
-    idx = idx + 1
+    if open_next {
+      code.push(0x0B) // end block for item_start[seg_end + 1]
+      let _ = scope_is_loop.pop()
+      let _ = scope_target.pop()
+    }
+    seg_start = seg_end + 1
   }
 }
 

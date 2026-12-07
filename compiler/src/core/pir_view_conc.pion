@@ -1800,201 +1800,125 @@ fn l_collect_pat_binds(b : LB, pat : Pattern, st : Ty, out : Array[(String, Ty)]
 }
 
 ///|
-/// Loop-free, bounded-fan-in lowering for `terms[idx..]` of a long `&&` chain
-/// containing `is`-patterns. Runs of consecutive non-`is` terms are chunked
-/// into groups of up to 32 `LBin("&&", ...)` under a flat `__ok` guard (keeping
-/// every QBE join block's predecessor count <= 33 and stack depth O(1)), while
-/// `then_c` stays outside any synthetic `LSLoop` so `break`/`continue`/`guard`
-/// inside `then_c` or condition terms always target the enclosing user loop.
-fn lb_cond_flat_steps(
-  b : LB,
-  terms : Array[Expr],
-  idx : Int,
-  then_c : LCode,
-  res_v : String,
-  want : Bool,
-  ty : Ty,
-) -> Unit {
-  if idx >= terms.length() {
-    let tb = lb_code_block(b, then_c, ty)
-    let mut si = 0
-    while si < tb.stmts.length() {
-      lb_emit(b, tb.stmts[si])
-      si = si + 1
-    }
-    if want {
-      match tb.tail {
-        Some(tv) => lb_emit(b, LSAssign(res_v, LCtor("Option", "Some", [tv], TOption(ty))))
-        None => ()
-      }
-    } else {
-      lb_emit(b, LSAssign(res_v, l_bool(true)))
-    }
-    return
-  }
-  match terms[idx] {
-    EIs(x, pat, _) => {
-      let sv = lb_atom(b, lb_expr(b, x))
-      let st = l_expr_ty(sv)
-      let binds : Array[(String, Ty)] = []
-      l_collect_pat_binds(b, pat, st, binds)
-      if binds.length() == 0 {
-        let ok_b = lb_temp(b, TBool)
-        let arms : Array[LMArm] = [
-          LMArm::{ pat: pat, guard_e: None, code: LCValue(l_bool(true)), span: EMPTY_SPAN, or_group: 0 },
-          LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: LCValue(l_bool(false)), span: EMPTY_SPAN, or_group: 0 },
-        ]
-        lb_match_arms(b, sv, st, arms, 0, ok_b, TBool)
-        lb_open(b)
-        lb_cond_flat_steps(b, terms, idx + 1, then_c, res_v, want, ty)
-        let rest_blk = lb_close(b, None)
-        lb_emit(b, LSIf(LVar(ok_b, TBool), rest_blk, LBlock::{ stmts: [], tail: None }, "", TUnit))
-      } else if binds.length() == 1 {
-        let bn = binds[0].0
-        let bt = binds[0].1
-        let bw = l_wants_value(bt)
-        let mty = if bw { TOption(bt) } else { TBool }
-        let miss = if bw { LCtor("Option", "None", [], mty) } else { l_bool(false) }
-        let mdest = lb_temp(b, mty)
-        let arms : Array[LMArm] = [
-          LMArm::{ pat: pat, guard_e: None, code: LCWrapSome(LCExpr(EIdent(bn, EMPTY_SPAN)), bt), span: EMPTY_SPAN, or_group: 0 },
-          LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: LCValue(miss), span: EMPTY_SPAN, or_group: 0 },
-        ]
-        lb_match_arms(b, sv, st, arms, 0, mdest, mty)
-        if bw {
-          let dest_b = lb_fresh(b, bn)
-          b.var_tys.set(dest_b, bt)
-          lb_open(b)
-          lb_push_scope(b)
-          b.scopes[b.scopes.length() - 1].set(bn, dest_b)
-          lb_cond_flat_steps(b, terms, idx + 1, then_c, res_v, want, ty)
-          lb_pop_scope(b)
-          let rest_blk = lb_close(b, None)
-          let larms : Array[LArm] = [
-            LArm::{ pat: LPCtor("Option", "Some", [LPVar(dest_b, bt)]), body: rest_blk },
-            LArm::{ pat: LPWild, body: LBlock::{ stmts: [], tail: None } },
-          ]
-          lb_emit(b, LSMatch(LVar(mdest, mty), mty, larms, "", TUnit))
-        } else {
-          lb_open(b)
-          lb_push_scope(b)
-          let dest_b = lb_declare(b, bn, bt)
-          lb_emit(b, LSLet(dest_b, bt, l_unit()))
-          lb_cond_flat_steps(b, terms, idx + 1, then_c, res_v, want, ty)
-          lb_pop_scope(b)
-          let rest_blk = lb_close(b, None)
-          lb_emit(b, LSIf(LVar(mdest, TBool), rest_blk, LBlock::{ stmts: [], tail: None }, "", TUnit))
-        }
-      } else {
-        let es : Array[Expr] = []
-        let bts : Array[Ty] = []
-        let mut bi = 0
-        while bi < binds.length() {
-          es.push(EIdent(binds[bi].0, EMPTY_SPAN))
-          bts.push(binds[bi].1)
-          bi = bi + 1
-        }
-        let tty = TTuple(bts)
-        let mty = TOption(tty)
-        let mdest = lb_temp(b, mty)
-        let arms : Array[LMArm] = [
-          LMArm::{ pat: pat, guard_e: None, code: LCWrapSome(LCExpr(ETuple(es, EMPTY_SPAN)), tty), span: EMPTY_SPAN, or_group: 0 },
-          LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: LCValue(LCtor("Option", "None", [], mty)), span: EMPTY_SPAN, or_group: 0 },
-        ]
-        lb_match_arms(b, sv, st, arms, 0, mdest, mty)
-        let dest_t = lb_fresh(b, "__and_tup")
-        b.var_tys.set(dest_t, tty)
-        lb_open(b)
-        lb_push_scope(b)
-        let ns : Array[String] = []
-        bi = 0
-        while bi < binds.length() {
-          ns.push(lb_declare(b, binds[bi].0, bts[bi]))
-          bi = bi + 1
-        }
-        lb_emit(b, LSLetTuple(ns, bts, LVar(dest_t, tty)))
-        lb_cond_flat_steps(b, terms, idx + 1, then_c, res_v, want, ty)
-        lb_pop_scope(b)
-        let rest_blk = lb_close(b, None)
-        let larms : Array[LArm] = [
-          LArm::{ pat: LPCtor("Option", "Some", [LPVar(dest_t, tty)]), body: rest_blk },
-          LArm::{ pat: LPWild, body: LBlock::{ stmts: [], tail: None } },
-        ]
-        lb_emit(b, LSMatch(LVar(mdest, mty), mty, larms, "", TUnit))
+fn lb_collect_lcode_idents(used : Map[String, Bool], code : LCode) -> Unit {
+  match code {
+    LCStmts(ss) | LCDiverge(ss) | LCLoopBody(ss) => lint_collect_idents_stmts(used, ss)
+    LCExpr(x) => lint_collect_idents_expr(used, x)
+    LCRest(ss, start) => {
+      let mut i = start
+      while i < ss.length() {
+        lint_collect_idents_stmt(used, ss[i])
+        i = i + 1
       }
     }
-    _ => {
-      // Find maximal run of consecutive non-`is` terms `terms[idx .. end_idx)`.
-      let mut end_idx = idx
-      while end_idx < terms.length() {
-        match terms[end_idx] {
-          EIs(_, _, _) => break
-          _ => end_idx = end_idx + 1
-        }
-      }
-      let ok_v = lb_fresh(b, "__and_ok")
-      b.var_tys.set(ok_v, TBool)
-      lb_emit(b, LSLet(ok_v, TBool, l_bool(true)))
-      let fail_blk = LBlock::{ stmts: [LSAssign(ok_v, l_bool(false))], tail: None }
-      let empty_blk = LBlock::{ stmts: [], tail: None }
-      let mut k = idx
-      let mut first_chunk = true
-      while k < end_idx {
-        lb_open(b)
-        let mut acc = lb_expr(b, terms[k])
-        let first_div = lb_diverged(b)
-        let mut cnt = 1
-        let mut flushed = false
-        if first_div {
-          flushed = true
-        }
-        while !flushed && cnt < 32 && k + 1 < end_idx {
-          lb_open(b)
-          let rv = lb_expr(b, terms[k + 1])
-          let r_div = lb_diverged(b)
-          let rb = lb_close(b, Some(rv))
-          if rb.stmts.length() == 0 && !r_div {
-            acc = LBin("&&", acc, rv, TBool)
-            k = k + 1
-            cnt = cnt + 1
-          } else {
-            let rhs_stmts = rb.stmts
-            if !r_div {
-              rhs_stmts.push(LSIf(rv, empty_blk, fail_blk, "", TUnit))
-            }
-            lb_emit(b, LSIf(acc, LBlock::{ stmts: rhs_stmts, tail: None }, fail_blk, "", TUnit))
-            k = k + 1
-            flushed = true
-          }
-        }
-        if !flushed {
-          lb_emit(b, LSIf(acc, empty_blk, fail_blk, "", TUnit))
-        }
-        let chunk_blk = lb_close(b, None)
-        if first_chunk {
-          let mut ci = 0
-          while ci < chunk_blk.stmts.length() {
-            lb_emit(b, chunk_blk.stmts[ci])
-            ci = ci + 1
-          }
-          first_chunk = false
-        } else {
-          lb_emit(b, LSIf(LVar(ok_v, TBool), chunk_blk, empty_blk, "", TUnit))
-        }
-        k = k + 1
-      }
-      lb_open(b)
-      lb_cond_flat_steps(b, terms, end_idx, then_c, res_v, want, ty)
-      let rest_blk = lb_close(b, None)
-      lb_emit(b, LSIf(LVar(ok_v, TBool), rest_blk, empty_blk, "", TUnit))
+    LCCond(c, t, e) => {
+      lint_collect_idents_expr(used, c)
+      lb_collect_lcode_idents(used, t)
+      lb_collect_lcode_idents(used, e)
     }
+    LCWrapSome(c, _) => lb_collect_lcode_idents(used, c)
+    LCValue(_) | LCEmpty | LCBreak => ()
   }
 }
 
 ///|
-/// Loop-free constant-stack lowering for long `&&` chains containing
-/// `is`-pattern bindings (e.g. 2,500-term chains) without duplicating `else_c`
-/// or wrapping `then_c` in a synthetic loop.
+/// Unwraps only the active `is`-binding slots referenced by `used` into the
+/// current scope via flat 1-arm `LSMatch` (O(1) nesting depth).
+fn lb_cond_flat_unwrap_used(
+  b : LB,
+  slot_order : Array[String],
+  slot_map : Map[String, (String, Ty)],
+  used : Map[String, Bool],
+) -> Unit {
+  let mut i = 0
+  while i < slot_order.length() {
+    let bn = slot_order[i]
+    if used.contains(bn) {
+      match slot_map.get(bn) {
+        Some((slot_v, bt)) =>
+          if slot_v.length() > 0 {
+            let dest_b = lb_declare(b, bn, bt)
+            let vn = lb_fresh(b, "__and_u")
+            b.var_tys.set(vn, bt)
+            let uarms : Array[LArm] = [
+              LArm::{
+                pat: LPCtor("Option", "Some", [LPVar(vn, bt)]),
+                body: LBlock::{ stmts: [], tail: Some(LVar(vn, bt)) },
+              },
+            ]
+            lb_emit(b, LSMatch(LVar(slot_v, TOption(bt)), TOption(bt), uarms, dest_b, bt))
+          } else {
+            let dest_b = lb_declare(b, bn, bt)
+            lb_emit(b, LSLet(dest_b, bt, l_unit()))
+          }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn lb_cond_flat_record_slot(
+  slot_order : Array[String],
+  slot_map : Map[String, (String, Ty)],
+  bn : String,
+  slot_v : String,
+  bt : Ty,
+) -> Unit {
+  if !slot_map.contains(bn) {
+    slot_order.push(bn)
+  }
+  slot_map.set(bn, (slot_v, bt))
+}
+
+///|
+/// Emits a single bounded chunk (up to 32 pure terms) of consecutive non-`is`
+/// terms starting at `start_k` (`start_k < end_idx`), returning the next index
+/// after the last consumed term.
+fn lb_cond_flat_emit_chunk_body(
+  b : LB,
+  terms : Array[Expr],
+  start_k : Int,
+  end_idx : Int,
+  fail_blk : LBlock,
+  empty_blk : LBlock,
+) -> Int {
+  let mut k = start_k
+  let mut acc = lb_expr(b, terms[k])
+  let first_div = lb_diverged(b)
+  let mut cnt = 1
+  let mut flushed = first_div
+  while !flushed && cnt < 32 && k + 1 < end_idx {
+    lb_open(b)
+    let rv = lb_expr(b, terms[k + 1])
+    let r_div = lb_diverged(b)
+    let rb = lb_close(b, Some(rv))
+    if rb.stmts.length() == 0 && !r_div {
+      acc = LBin("&&", acc, rv, TBool)
+      k = k + 1
+      cnt = cnt + 1
+    } else {
+      let rhs_stmts = rb.stmts
+      if !r_div {
+        rhs_stmts.push(LSIf(rv, empty_blk, fail_blk, "", TUnit))
+      }
+      lb_emit(b, LSIf(acc, LBlock::{ stmts: rhs_stmts, tail: None }, fail_blk, "", TUnit))
+      k = k + 1
+      flushed = true
+    }
+  }
+  if !flushed {
+    lb_emit(b, LSIf(acc, empty_blk, fail_blk, "", TUnit))
+  }
+  k + 1
+}
+
+///|
+/// Loop-free, O(1)-depth lowering for long `&&` chains (> 64 terms) containing
+/// `is`-pattern bindings without duplicating `else_c`, nesting `LSMatch` per
+/// `is` item (which overflows `wasm-opt` on 200+ `is` items), or wrapping
+/// `then_c` in a synthetic loop.
 fn lb_cond_branch_flat(
   b : LB,
   terms : Array[Expr],
@@ -2003,35 +1927,288 @@ fn lb_cond_branch_flat(
   ty : Ty,
 ) -> LExpr {
   let want = l_wants_value(ty)
-  let res_opt_ty = TOption(ty)
-  let res_v = if want {
-    let n = lb_fresh(b, "__and_res")
-    b.var_tys.set(n, res_opt_ty)
-    lb_emit(b, LSLet(n, res_opt_ty, LCtor("Option", "None", [], res_opt_ty)))
-    n
-  } else {
-    let n = lb_fresh(b, "__and_ran")
-    b.var_tys.set(n, TBool)
-    lb_emit(b, LSLet(n, TBool, l_bool(false)))
-    n
+  let ok_v = lb_fresh(b, "__and_ok")
+  b.var_tys.set(ok_v, TBool)
+  lb_emit(b, LSLet(ok_v, TBool, l_bool(true)))
+  let fail_blk = LBlock::{ stmts: [LSAssign(ok_v, l_bool(false))], tail: None }
+  let empty_blk = LBlock::{ stmts: [], tail: None }
+  let slot_order : Array[String] = []
+  let slot_map : Map[String, (String, Ty)] = Map([])
+  let mut first_step = true
+  let mut idx = 0
+  while idx < terms.length() {
+    match terms[idx] {
+      EIs(x, pat, _) => {
+        let new_slots : Array[(String, Ty)] = []
+        let new_binds : Array[(String, String, Ty)] = []
+        let mut next_idx = idx + 1
+        lb_open(b)
+        lb_push_scope(b)
+        if slot_order.length() > 0 {
+          let used : Map[String, Bool] = Map([])
+          lint_collect_idents_expr(used, x)
+          lb_cond_flat_unwrap_used(b, slot_order, slot_map, used)
+        }
+        let sv = lb_atom(b, lb_expr(b, x))
+        let st = l_expr_ty(sv)
+        let binds : Array[(String, Ty)] = []
+        l_collect_pat_binds(b, pat, st, binds)
+        if binds.length() == 0 {
+          let ok_b = lb_temp(b, TBool)
+          let arms : Array[LMArm] = [
+            LMArm::{ pat: pat, guard_e: None, code: LCValue(l_bool(true)), span: EMPTY_SPAN, or_group: 0 },
+            LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: LCValue(l_bool(false)), span: EMPTY_SPAN, or_group: 0 },
+          ]
+          lb_match_arms(b, sv, st, arms, 0, ok_b, TBool)
+          lb_emit(b, LSIf(LVar(ok_b, TBool), empty_blk, fail_blk, "", TUnit))
+        } else if binds.length() == 1 {
+          let bn = binds[0].0
+          let bt = binds[0].1
+          let bw = l_wants_value(bt)
+          if bw {
+            let mty = TOption(bt)
+            // Direct `opt is Some(bn)` fast path avoids rebuilding `Some(bn)`.
+            let direct_opt = match (st, pat) {
+              (TOption(_), PVariant(q, vn, sub, _, _)) if (q == "" || q == "Option") && vn == "Some" && sub.length() == 1 =>
+                match sub[0] {
+                  PIdent(_, _) => true
+                  _ => false
+                }
+              _ => false
+            }
+            let src_opt = if direct_opt {
+              sv
+            } else {
+              let mdest = lb_temp(b, mty)
+              let arms : Array[LMArm] = [
+                LMArm::{
+                  pat: pat,
+                  guard_e: None,
+                  code: LCWrapSome(LCExpr(EIdent(bn, EMPTY_SPAN)), bt),
+                  span: EMPTY_SPAN,
+                  or_group: 0,
+                },
+                LMArm::{
+                  pat: PWild(expr_span(x)),
+                  guard_e: None,
+                  code: LCValue(LCtor("Option", "None", [], mty)),
+                  span: EMPTY_SPAN,
+                  or_group: 0,
+                },
+              ]
+              lb_match_arms(b, sv, st, arms, 0, mdest, mty)
+              LVar(mdest, mty)
+            }
+            let slot_v = lb_fresh(b, "__and_slot")
+            b.var_tys.set(slot_v, mty)
+            new_slots.push((slot_v, mty))
+            new_binds.push((bn, slot_v, bt))
+            // Fuse the first chunk of immediately-following non-`is` terms into
+            // the `Some(bn)` arm so `o is Some(a) && a >= 0` needs only 1 match.
+            let mut run_end = idx + 1
+            while run_end < terms.length() {
+              match terms[run_end] {
+                EIs(_, _, _) => break
+                _ => run_end = run_end + 1
+              }
+            }
+            let bind_v = lb_fresh(b, bn)
+            b.var_tys.set(bind_v, bt)
+            lb_open(b)
+            lb_emit(b, LSAssign(slot_v, src_opt))
+            if run_end > idx + 1 {
+              lb_push_scope(b)
+              if slot_order.length() > 0 {
+                let scan_end = if idx + 33 < run_end { idx + 33 } else { run_end }
+                let used : Map[String, Bool] = Map([])
+                let mut ui = idx + 1
+                while ui < scan_end {
+                  lint_collect_idents_expr(used, terms[ui])
+                  ui = ui + 1
+                }
+                used.remove(bn)
+                lb_cond_flat_unwrap_used(b, slot_order, slot_map, used)
+              }
+              b.scopes[b.scopes.length() - 1].set(bn, bind_v)
+              next_idx = lb_cond_flat_emit_chunk_body(b, terms, idx + 1, run_end, fail_blk, empty_blk)
+              lb_pop_scope(b)
+            }
+            let hit_blk = lb_close(b, None)
+            let chk_arms : Array[LArm] = [
+              LArm::{ pat: LPCtor("Option", "Some", [LPVar(bind_v, bt)]), body: hit_blk },
+              LArm::{ pat: LPWild, body: fail_blk },
+            ]
+            lb_emit(b, LSMatch(src_opt, mty, chk_arms, "", TUnit))
+          } else {
+            let mdest = lb_temp(b, TBool)
+            let arms : Array[LMArm] = [
+              LMArm::{
+                pat: pat,
+                guard_e: None,
+                code: LCWrapSome(LCExpr(EIdent(bn, EMPTY_SPAN)), bt),
+                span: EMPTY_SPAN,
+                or_group: 0,
+              },
+              LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: LCValue(l_bool(false)), span: EMPTY_SPAN, or_group: 0 },
+            ]
+            lb_match_arms(b, sv, st, arms, 0, mdest, TBool)
+            new_binds.push((bn, "", bt))
+            lb_emit(b, LSIf(LVar(mdest, TBool), empty_blk, fail_blk, "", TUnit))
+          }
+        } else {
+          let es : Array[Expr] = []
+          let bts : Array[Ty] = []
+          let mut bi = 0
+          while bi < binds.length() {
+            es.push(EIdent(binds[bi].0, EMPTY_SPAN))
+            bts.push(binds[bi].1)
+            bi = bi + 1
+          }
+          let tty = TTuple(bts)
+          let mty = TOption(tty)
+          let mdest = lb_temp(b, mty)
+          let arms : Array[LMArm] = [
+            LMArm::{
+              pat: pat,
+              guard_e: None,
+              code: LCWrapSome(LCExpr(ETuple(es, EMPTY_SPAN)), tty),
+              span: EMPTY_SPAN,
+              or_group: 0,
+            },
+            LMArm::{
+              pat: PWild(expr_span(x)),
+              guard_e: None,
+              code: LCValue(LCtor("Option", "None", [], mty)),
+              span: EMPTY_SPAN,
+              or_group: 0,
+            },
+          ]
+          lb_match_arms(b, sv, st, arms, 0, mdest, mty)
+          let dest_t = lb_fresh(b, "__and_tup")
+          b.var_tys.set(dest_t, tty)
+          let tns : Array[String] = []
+          let assign_stmts : Array[LStmt] = []
+          bi = 0
+          while bi < binds.length() {
+            let bn = binds[bi].0
+            let bt = bts[bi]
+            let tn = lb_fresh(b, "__and_el")
+            b.var_tys.set(tn, bt)
+            tns.push(tn)
+            if l_wants_value(bt) {
+              let sty_i = TOption(bt)
+              let slot_i = lb_fresh(b, "__and_slot")
+              b.var_tys.set(slot_i, sty_i)
+              new_slots.push((slot_i, sty_i))
+              new_binds.push((bn, slot_i, bt))
+              assign_stmts.push(LSAssign(slot_i, LCtor("Option", "Some", [LVar(tn, bt)], sty_i)))
+            } else {
+              new_binds.push((bn, "", bt))
+            }
+            bi = bi + 1
+          }
+          let unpack_stmts : Array[LStmt] = [LSLetTuple(tns, bts, LVar(dest_t, tty))]
+          let mut ai = 0
+          while ai < assign_stmts.length() {
+            unpack_stmts.push(assign_stmts[ai])
+            ai = ai + 1
+          }
+          let larms : Array[LArm] = [
+            LArm::{
+              pat: LPCtor("Option", "Some", [LPVar(dest_t, tty)]),
+              body: LBlock::{ stmts: unpack_stmts, tail: None },
+            },
+            LArm::{ pat: LPWild, body: fail_blk },
+          ]
+          lb_emit(b, LSMatch(LVar(mdest, mty), mty, larms, "", TUnit))
+        }
+        lb_pop_scope(b)
+        let step_blk = lb_close(b, None)
+        let mut nsi = 0
+        while nsi < new_slots.length() {
+          let (sv_n, sv_t) = new_slots[nsi]
+          lb_emit(b, LSLet(sv_n, sv_t, LCtor("Option", "None", [], sv_t)))
+          nsi = nsi + 1
+        }
+        if first_step {
+          let mut si = 0
+          while si < step_blk.stmts.length() {
+            lb_emit(b, step_blk.stmts[si])
+            si = si + 1
+          }
+          first_step = false
+        } else {
+          lb_emit(b, LSIf(LVar(ok_v, TBool), step_blk, empty_blk, "", TUnit))
+        }
+        let mut nbi = 0
+        while nbi < new_binds.length() {
+          let (bn, sv_n, bt) = new_binds[nbi]
+          lb_cond_flat_record_slot(slot_order, slot_map, bn, sv_n, bt)
+          nbi = nbi + 1
+        }
+        idx = next_idx
+      }
+      _ => {
+        let mut end_idx = idx
+        while end_idx < terms.length() {
+          match terms[end_idx] {
+            EIs(_, _, _) => break
+            _ => end_idx = end_idx + 1
+          }
+        }
+        let mut k = idx
+        while k < end_idx {
+          lb_open(b)
+          lb_push_scope(b)
+          if slot_order.length() > 0 {
+            let scan_end = if k + 32 < end_idx { k + 32 } else { end_idx }
+            let used : Map[String, Bool] = Map([])
+            let mut ui = k
+            while ui < scan_end {
+              lint_collect_idents_expr(used, terms[ui])
+              ui = ui + 1
+            }
+            lb_cond_flat_unwrap_used(b, slot_order, slot_map, used)
+          }
+          k = lb_cond_flat_emit_chunk_body(b, terms, k, end_idx, fail_blk, empty_blk)
+          lb_pop_scope(b)
+          let chunk_blk = lb_close(b, None)
+          if first_step {
+            let mut ci = 0
+            while ci < chunk_blk.stmts.length() {
+              lb_emit(b, chunk_blk.stmts[ci])
+              ci = ci + 1
+            }
+            first_step = false
+          } else {
+            lb_emit(b, LSIf(LVar(ok_v, TBool), chunk_blk, empty_blk, "", TUnit))
+          }
+        }
+        idx = end_idx
+      }
+    }
   }
-  lb_cond_flat_steps(b, terms, 0, then_c, res_v, want, ty)
+  lb_open(b)
+  lb_push_scope(b)
+  if slot_order.length() > 0 {
+    let then_used : Map[String, Bool] = Map([])
+    lb_collect_lcode_idents(then_used, then_c)
+    lb_cond_flat_unwrap_used(b, slot_order, slot_map, then_used)
+  }
+  let tb_inner = lb_code_block(b, then_c, ty)
+  let mut tsi = 0
+  while tsi < tb_inner.stmts.length() {
+    lb_emit(b, tb_inner.stmts[tsi])
+    tsi = tsi + 1
+  }
+  lb_pop_scope(b)
+  let then_blk = lb_close(b, tb_inner.tail)
   let eb = lb_code_block(b, else_c, ty)
+  let out_d = if want { lb_temp(b, ty) } else { "" }
+  lb_emit(b, LSIf(LVar(ok_v, TBool), then_blk, eb, out_d, ty))
   if want {
-    let out_d = lb_temp(b, ty)
-    let vn = lb_fresh(b, "__and_v")
-    b.var_tys.set(vn, ty)
-    let arms : Array[LArm] = [
-      LArm::{
-        pat: LPCtor("Option", "Some", [LPVar(vn, ty)]),
-        body: LBlock::{ stmts: [], tail: Some(LVar(vn, ty)) },
-      },
-      LArm::{ pat: LPWild, body: eb },
-    ]
-    lb_emit(b, LSMatch(LVar(res_v, res_opt_ty), res_opt_ty, arms, out_d, ty))
     LVar(out_d, ty)
   } else {
-    lb_emit(b, LSIf(LVar(res_v, TBool), LBlock::{ stmts: [], tail: None }, eb, "", TUnit))
     l_unit()
   }
 }
