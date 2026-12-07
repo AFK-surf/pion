@@ -8252,6 +8252,8 @@ pub struct SigFnEffect {
   has_arg_call : Bool
   written_fields : Array[String]
   callees : Array[String]
+  agg_noescape_mask : Int64
+  clo_noescape_mask : Int64
 }
 
 ///|
@@ -8742,7 +8744,7 @@ fn sig_feff_scan_expr(
           acc.has_custom_eq_risk = true
         }
       } else if op != "&&" && op != "||" {
-        if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, local_tys, tparams)) ||
+        if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, local_tys, tparams)) &&
           !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, local_tys, tparams)) {
           acc.writes_any = true
           acc.mutates_any_array = true
@@ -9133,51 +9135,686 @@ fn sig_format_fn_effect_line(
     pi = pi + 1
   }
   sig_feff_scan_stmts(fd.body, local_tys, tparams, acc)
+  let (agg_mask, clo_mask) = sig_feff_compute_noescape_masks(fd, self_ty, tparams)
+  let written_fields : Array[String] = if !acc.writes_any {
+    let fks = acc.written_fields.keys()
+    sig_sort_strs_fast(fks)
+    fks
+  } else {
+    []
+  }
+  let callees : Array[String] = if !(acc.writes_any && acc.mutates_any_array) {
+    let cks = acc.callees.keys()
+    sig_sort_strs_fast(cks)
+    cks
+  } else {
+    []
+  }
+  format_feff_effect_line(
+    fn_key,
+    SigFnEffect::{
+      writes_any: acc.writes_any,
+      mutates_any_array: acc.mutates_any_array,
+      has_custom_eq_risk: !(acc.writes_any && acc.mutates_any_array) && acc.has_custom_eq_risk,
+      has_arg_call: !(acc.writes_any && acc.mutates_any_array) && acc.has_arg_call,
+      written_fields: written_fields,
+      callees: callees,
+      agg_noescape_mask: agg_mask,
+      clo_noescape_mask: clo_mask,
+    },
+  )
+}
+
+///|
+/// Canonical `#feff` line formatter shared by `sig_format_fn_effect_line` and
+/// CLI `drv_fsum_encode` so unit `.sig` and `.fsum` stay 100% lossless and identical.
+pub fn format_feff_effect_line(fn_key : String, eff : SigFnEffect) -> String {
   let sb = StringBuilder()
   sb.write_string("#feff ")
   sb.write_string(fn_key)
   sb.write_string("|")
-  if acc.writes_any {
+  if eff.writes_any {
     sb.write_string("F")
   }
-  if acc.mutates_any_array {
+  if eff.mutates_any_array {
     sb.write_string("A")
   }
-  if !(acc.writes_any && acc.mutates_any_array) {
-    if acc.has_custom_eq_risk {
+  if !(eff.writes_any && eff.mutates_any_array) {
+    if eff.has_custom_eq_risk {
       sb.write_string("E")
     }
-    if acc.has_arg_call {
+    if eff.has_arg_call {
       sb.write_string("C")
     }
   }
   sb.write_string("|")
-  if !acc.writes_any {
-    let fks = acc.written_fields.keys()
-    sig_sort_strs_fast(fks)
+  if !eff.writes_any {
     let mut fi = 0
-    while fi < fks.length() {
+    while fi < eff.written_fields.length() {
       if fi > 0 {
         sb.write_string(",")
       }
-      sb.write_string(fks[fi])
+      sb.write_string(eff.written_fields[fi])
       fi = fi + 1
     }
   }
   sb.write_string("|")
-  if !(acc.writes_any && acc.mutates_any_array) {
-    let cks = acc.callees.keys()
-    sig_sort_strs_fast(cks)
+  if !(eff.writes_any && eff.mutates_any_array) {
     let mut ci = 0
-    while ci < cks.length() {
+    while ci < eff.callees.length() {
       if ci > 0 {
         sb.write_string(",")
       }
-      sb.write_string(cks[ci])
+      sb.write_string(eff.callees[ci])
       ci = ci + 1
     }
   }
+  if eff.agg_noescape_mask != 0L || eff.clo_noescape_mask != 0L {
+    sb.write_string("|")
+    if eff.agg_noescape_mask != 0L {
+      sb.write_string("a")
+      sb.write_string(eff.agg_noescape_mask.to_string())
+      if eff.clo_noescape_mask != 0L {
+        sb.write_string(",")
+      }
+    }
+    if eff.clo_noescape_mask != 0L {
+      sb.write_string("c")
+      sb.write_string(eff.clo_noescape_mask.to_string())
+    }
+  }
   sb.to_string()
+}
+
+///|
+fn sig_feff_noesc_clear_name(active : Int64, names : Array[String], target : String) -> Int64 {
+  if active == 0L || target.length() == 0 || target == "_" { return active }
+  let mut cur = active
+  let mut i = 0
+  while i < names.length() {
+    let bit = 1L << i.to_int64()
+    if (cur & bit) != 0L && names[i] == target {
+      cur = cur & (-1L ^ bit)
+    }
+    i = i + 1
+  }
+  cur
+}
+
+///|
+fn sig_feff_noesc_clear_names(active : Int64, names : Array[String], targets : Array[String]) -> Int64 {
+  let mut cur = active
+  let mut i = 0
+  while i < targets.length() && cur != 0L {
+    cur = sig_feff_noesc_clear_name(cur, names, targets[i])
+    i = i + 1
+  }
+  cur
+}
+
+///|
+fn sig_feff_noesc_find(active : Int64, names : Array[String], target : String) -> Int {
+  if active == 0L || target.length() == 0 { return -1 }
+  let mut i = 0
+  while i < names.length() {
+    let bit = 1L << i.to_int64()
+    if (active & bit) != 0L && names[i] == target { return i }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn sig_feff_noesc_escape(active : Int64, names : Array[String], target : String, masks : Array[Int64]) -> Unit {
+  let pi = sig_feff_noesc_find(active, names, target)
+  if pi >= 0 {
+    let clear = -1L ^ (1L << pi.to_int64())
+    masks[0] = masks[0] & clear
+    masks[1] = masks[1] & clear
+  }
+}
+
+///|
+fn sig_feff_noesc_pat_binds_top_var(p : Pattern, is_option : Bool) -> Bool {
+  match p {
+    PIdent(n, _) => !(is_option && n == "None")
+    _ => false
+  }
+}
+
+///|
+fn sig_feff_noesc_is_excluded_agg_ty(n : String) -> Bool {
+  n.length() == 0 ||
+  n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" ||
+  n == "Byte" || n == "Int8" || n == "Double" || n == "Float" || n == "Float32" ||
+  n == "Bool" || n == "Char" || n == "Unit" ||
+  n == "String" || n == "Bytes" || n == "StringBuilder" ||
+  n == "Array" || n == "FixedArray" || n == "ImmArray" || n == "Map" ||
+  n == "Channel" || n == "Mutex" || n == "AtomicInt" ||
+  n == "Ref" || n == "Weak" || n == "Ptr" || n == "World" || n == "Result"
+}
+
+///|
+fn sig_feff_noesc_scan_expr(
+  e : Expr,
+  active : Int64,
+  in_clo : Bool,
+  names : Array[String],
+  kinds : Array[Int],
+  masks : Array[Int64],
+) -> Unit {
+  if ((masks[0] | masks[1]) & active) == 0L { return }
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) |
+    EDouble(_, _) | EFloat(_, _) | EBool(_, _) | EByte(_, _) |
+    EChar(_, _) | EString(_, _) | EPath(_, _, _) | EUnit(_) => ()
+    EIdent(n, _) => sig_feff_noesc_escape(active, names, n, masks)
+    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) |
+    ETry(inner, _) | ENamedArg(_, _, inner, _) =>
+      sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks)
+    EMutArg(inner, _) =>
+      match inner {
+        EIdent(n, _) | EField(EIdent(n, _), _, _) =>
+          sig_feff_noesc_escape(active, names, n, masks)
+        _ => sig_feff_noesc_scan_expr(inner, active, in_clo, names, kinds, masks)
+      }
+    EField(obj, _, _) =>
+      match obj {
+        EIdent(n, _) if !in_clo => {
+          let pi = sig_feff_noesc_find(active, names, n)
+          if pi >= 0 { masks[1] = masks[1] & (-1L ^ (1L << pi.to_int64())) }
+        }
+        _ => sig_feff_noesc_scan_expr(obj, active, in_clo, names, kinds, masks)
+      }
+    EIndex(l, r, _) => {
+      match l {
+        EIdent(n, _) if !in_clo => {
+          let pi = sig_feff_noesc_find(active, names, n)
+          if pi >= 0 {
+            let clear = -1L ^ (1L << pi.to_int64())
+            masks[1] = masks[1] & clear
+            if kinds[pi] != 2 && kinds[pi] != 3 { masks[0] = masks[0] & clear }
+          }
+        }
+        _ => sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks)
+      }
+      sig_feff_noesc_scan_expr(r, active, in_clo, names, kinds, masks)
+    }
+    EBinary(op, l, r, _) => {
+      if (op == "==" || op == "!=") && !in_clo {
+        match l {
+          EIdent(ln, _) => {
+            let pi = sig_feff_noesc_find(active, names, ln)
+            if pi >= 0 {
+              let clear = -1L ^ (1L << pi.to_int64())
+              masks[1] = masks[1] & clear
+              if kinds[pi] == 0 { masks[0] = masks[0] & clear }
+            }
+          }
+          _ => sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks)
+        }
+        match r {
+          EIdent(rn, _) => {
+            let pi = sig_feff_noesc_find(active, names, rn)
+            if pi >= 0 {
+              let clear = -1L ^ (1L << pi.to_int64())
+              masks[1] = masks[1] & clear
+              if kinds[pi] == 0 { masks[0] = masks[0] & clear }
+            }
+          }
+          _ => sig_feff_noesc_scan_expr(r, active, in_clo, names, kinds, masks)
+        }
+      } else {
+        sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks)
+        let r_act = if op == "&&" {
+          let bs : Array[String] = []
+          sig_collect_cond_pat_binds(l, bs)
+          sig_feff_noesc_clear_names(active, names, bs)
+        } else {
+          active
+        }
+        sig_feff_noesc_scan_expr(r, r_act, in_clo, names, kinds, masks)
+      }
+    }
+    ECall(callee, args, _) => {
+      match callee {
+        EIdent(n, _) if !in_clo => {
+          let pi = sig_feff_noesc_find(active, names, n)
+          if pi >= 0 { masks[0] = masks[0] & (-1L ^ (1L << pi.to_int64())) }
+        }
+        _ => sig_feff_noesc_scan_expr(callee, active, in_clo, names, kinds, masks)
+      }
+      let mut i = 0
+      while i < args.length() {
+        sig_feff_noesc_scan_expr(args[i], active, in_clo, names, kinds, masks)
+        i = i + 1
+      }
+    }
+    EMethodCall(obj, mname, args, _) => {
+      match obj {
+        EIdent(n, _) if !in_clo => {
+          let pi = sig_feff_noesc_find(active, names, n)
+          if pi >= 0 {
+            let clear = -1L ^ (1L << pi.to_int64())
+            masks[1] = masks[1] & clear
+            let ok_agg = (kinds[pi] == 1 && (mname == "is_some" || mname == "is_none" || mname == "unwrap_or")) ||
+              (kinds[pi] == 2 && sig_feff_builtin_method_ret_ty("StrView", mname).length() > 0) ||
+              (kinds[pi] == 3 && sig_feff_builtin_method_ret_ty("BytesView", mname).length() > 0)
+            if !ok_agg { masks[0] = masks[0] & clear }
+          }
+        }
+        _ => sig_feff_noesc_scan_expr(obj, active, in_clo, names, kinds, masks)
+      }
+      let mut i = 0
+      while i < args.length() {
+        sig_feff_noesc_scan_expr(args[i], active, in_clo, names, kinds, masks)
+        i = i + 1
+      }
+    }
+    EArrayLit(elems, _) | ETuple(elems, _) | EDotVariant(_, elems, _) | EInterp(elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        sig_feff_noesc_scan_expr(elems[i], active, in_clo, names, kinds, masks)
+        i = i + 1
+      }
+    }
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(b) => sig_feff_noesc_scan_expr(b, active, in_clo, names, kinds, masks)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        sig_feff_noesc_scan_expr(fields[i].value, active, in_clo, names, kinds, masks)
+        i = i + 1
+      }
+    }
+    EScope(a, b, _) | ESpawn(a, b, _) => {
+      sig_feff_noesc_scan_expr(a, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(b, active, in_clo, names, kinds, masks)
+    }
+    EBlock(stmts, _) => {
+      let _ = sig_feff_noesc_scan_stmts(stmts, active, in_clo, names, kinds, masks)
+    }
+    EIf(cond, then_stmts, else_opt, _) => {
+      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
+      let bs : Array[String] = []
+      sig_collect_cond_pat_binds(cond, bs)
+      let _ = sig_feff_noesc_scan_stmts(
+        then_stmts,
+        sig_feff_noesc_clear_names(active, names, bs),
+        in_clo,
+        names,
+        kinds,
+        masks,
+      )
+      match else_opt {
+        Some(el) => sig_feff_noesc_scan_expr(el, active, in_clo, names, kinds, masks)
+        None => ()
+      }
+    }
+    EIs(scrut, pat, _) =>
+      match scrut {
+        EIdent(sn, _) if !in_clo => {
+          let pi = sig_feff_noesc_find(active, names, sn)
+          if pi >= 0 {
+            let clear = -1L ^ (1L << pi.to_int64())
+            masks[1] = masks[1] & clear
+            if sig_feff_noesc_pat_binds_top_var(pat, kinds[pi] == 1) { masks[0] = masks[0] & clear }
+          }
+        }
+        _ => sig_feff_noesc_scan_expr(scrut, active, in_clo, names, kinds, masks)
+      }
+    EMatch(scrut, arms, _) => {
+      match scrut {
+        EIdent(sn, _) if !in_clo => {
+          let pi = sig_feff_noesc_find(active, names, sn)
+          if pi >= 0 {
+            let clear = -1L ^ (1L << pi.to_int64())
+            masks[1] = masks[1] & clear
+            let is_opt = kinds[pi] == 1
+            let mut ai = 0
+            while ai < arms.length() {
+              if sig_feff_noesc_pat_binds_top_var(arms[ai].pat, is_opt) {
+                masks[0] = masks[0] & clear
+                break
+              }
+              ai = ai + 1
+            }
+          }
+        }
+        _ => sig_feff_noesc_scan_expr(scrut, active, in_clo, names, kinds, masks)
+      }
+      let mut ai = 0
+      while ai < arms.length() {
+        let pbs : Array[String] = []
+        sig_collect_pat_binds(arms[ai].pat, pbs)
+        let mut arm_act = sig_feff_noesc_clear_names(active, names, pbs)
+        match arms[ai].guard_expr {
+          Some(ge) => {
+            sig_feff_noesc_scan_expr(ge, arm_act, in_clo, names, kinds, masks)
+            let gbs : Array[String] = []
+            sig_collect_cond_pat_binds(ge, gbs)
+            arm_act = sig_feff_noesc_clear_names(arm_act, names, gbs)
+          }
+          None => ()
+        }
+        sig_feff_noesc_scan_expr(arms[ai].body, arm_act, in_clo, names, kinds, masks)
+        ai = ai + 1
+      }
+    }
+    EClosure(cparams, _, cbody, _) => {
+      let mut clo_act = active
+      let mut pi = 0
+      while pi < cparams.length() {
+        clo_act = sig_feff_noesc_clear_name(clo_act, names, cparams[pi].name)
+        pi = pi + 1
+      }
+      let _ = sig_feff_noesc_scan_stmts(cbody, clo_act, true, names, kinds, masks)
+    }
+  }
+}
+
+///|
+fn sig_feff_noesc_scan_stmt(
+  s : Stmt,
+  active : Int64,
+  in_clo : Bool,
+  names : Array[String],
+  kinds : Array[Int],
+  masks : Array[Int64],
+) -> Int64 {
+  if ((masks[0] | masks[1]) & active) == 0L { return active }
+  match s {
+    SLet(lname, _, _, init, _) => {
+      sig_feff_noesc_scan_expr(init, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_clear_name(active, names, lname)
+    }
+    SLetTuple(lnames, _, init, _) => {
+      match init {
+        EIdent(n, _) if !in_clo => {
+          let pi = sig_feff_noesc_find(active, names, n)
+          if pi >= 0 { masks[1] = masks[1] & (-1L ^ (1L << pi.to_int64())) }
+        }
+        _ => sig_feff_noesc_scan_expr(init, active, in_clo, names, kinds, masks)
+      }
+      sig_feff_noesc_clear_names(active, names, lnames)
+    }
+    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+      match lhs {
+        EIdent(n, _) | EField(EIdent(n, _), _, _) =>
+          sig_feff_noesc_escape(active, names, n, masks)
+        _ => sig_feff_noesc_scan_expr(lhs, active, in_clo, names, kinds, masks)
+      }
+      sig_feff_noesc_scan_expr(rhs, active, in_clo, names, kinds, masks)
+      active
+    }
+    SGuard(cond, else_body, _) => {
+      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmts(else_body, active, in_clo, names, kinds, masks)
+      let bs : Array[String] = []
+      sig_collect_cond_pat_binds(cond, bs)
+      sig_feff_noesc_clear_names(active, names, bs)
+    }
+    SWhile(cond, body, _) => {
+      sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
+      let bs : Array[String] = []
+      sig_collect_cond_pat_binds(cond, bs)
+      let _ = sig_feff_noesc_scan_stmts(
+        body,
+        sig_feff_noesc_clear_names(active, names, bs),
+        in_clo,
+        names,
+        kinds,
+        masks,
+      )
+      active
+    }
+    SBenchLoop(body, _) => {
+      let _ = sig_feff_noesc_scan_stmts(body, active, in_clo, names, kinds, masks)
+      active
+    }
+    SFor(init_s, cond, step_s, body, _) => {
+      let loop_act = sig_feff_noesc_scan_stmt(init_s, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(cond, loop_act, in_clo, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmt(step_s, loop_act, in_clo, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmts(body, loop_act, in_clo, names, kinds, masks)
+      active
+    }
+    SForRange(vname, start_e, end_e, _, body, _) => {
+      sig_feff_noesc_scan_expr(start_e, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(end_e, active, in_clo, names, kinds, masks)
+      let _ = sig_feff_noesc_scan_stmts(
+        body,
+        sig_feff_noesc_clear_name(active, names, vname),
+        in_clo,
+        names,
+        kinds,
+        masks,
+      )
+      active
+    }
+    SForIn(kname, vname, iter_e, body, _) => {
+      sig_feff_noesc_scan_expr(iter_e, active, in_clo, names, kinds, masks)
+      let b_act = sig_feff_noesc_clear_name(sig_feff_noesc_clear_name(active, names, kname), names, vname)
+      let _ = sig_feff_noesc_scan_stmts(body, b_act, in_clo, names, kinds, masks)
+      active
+    }
+    SReturn(opt, _) => {
+      match opt {
+        Some(e) => sig_feff_noesc_scan_expr(e, active, in_clo, names, kinds, masks)
+        None => ()
+      }
+      active
+    }
+    SBreak(_) | SContinue(_) => active
+    SDebugAssert(c, m, _) => {
+      sig_feff_noesc_scan_expr(c, active, in_clo, names, kinds, masks)
+      sig_feff_noesc_scan_expr(m, active, in_clo, names, kinds, masks)
+      active
+    }
+    SExpr(e, _) => {
+      sig_feff_noesc_scan_expr(e, active, in_clo, names, kinds, masks)
+      active
+    }
+  }
+}
+
+///|
+fn sig_feff_noesc_scan_stmts(
+  stmts : Array[Stmt],
+  active : Int64,
+  in_clo : Bool,
+  names : Array[String],
+  kinds : Array[Int],
+  masks : Array[Int64],
+) -> Int64 {
+  let mut cur = active
+  let mut i = 0
+  while i < stmts.length() && ((masks[0] | masks[1]) & cur) != 0L {
+    cur = sig_feff_noesc_scan_stmt(stmts[i], cur, in_clo, names, kinds, masks)
+    i = i + 1
+  }
+  cur
+}
+
+///|
+fn sig_feff_compute_noescape_masks(
+  fd : FnDecl,
+  self_ty : String,
+  tparams : Array[String],
+) -> (Int64, Int64) {
+  let np = if fd.params.length() < 62 { fd.params.length() } else { 62 }
+  if np == 0 { return (0L, 0L) }
+  let names : Array[String] = []
+  let kinds : Array[Int] = []
+  let mut agg_cand : Int64 = 0L
+  let mut clo_cand : Int64 = 0L
+  let mut pi = 0
+  while pi < np {
+    let p = fd.params[pi]
+    names.push(p.name)
+    let mut k = 0
+    if !p.is_mut && p.name != "_" {
+      let bit = 1L << pi.to_int64()
+      match p.ty {
+        TyFn(_, _, _) => clo_cand = clo_cand | bit
+        TyTuple(es, _) if es.length() >= 1 => agg_cand = agg_cand | bit
+        TyName(_, _, _) => {
+          let tn = sig_feff_ty_name(p.ty, tparams)
+          if !sig_feff_noesc_is_excluded_agg_ty(tn) {
+            agg_cand = agg_cand | bit
+            if tn == "Option" { k = 1 } else if tn == "StrView" { k = 2 } else if tn == "BytesView" { k = 3 }
+          }
+        }
+        TyMissing(_) if p.name == "self" && self_ty.length() > 0 && !str_arr_contains(tparams, self_ty) =>
+          if !sig_feff_noesc_is_excluded_agg_ty(self_ty) {
+            agg_cand = agg_cand | bit
+            if self_ty == "Option" { k = 1 } else if self_ty == "StrView" { k = 2 } else if self_ty == "BytesView" { k = 3 }
+          }
+        _ => ()
+      }
+    }
+    kinds.push(k)
+    pi = pi + 1
+  }
+  if agg_cand == 0L && clo_cand == 0L { return (0L, 0L) }
+  let masks : Array[Int64] = [agg_cand, clo_cand]
+  let active = agg_cand | clo_cand
+  pi = 0
+  while pi < fd.params.length() {
+    match fd.params[pi].default_expr {
+      Some(de) => sig_feff_noesc_scan_expr(de, active, false, names, kinds, masks)
+      None => ()
+    }
+    pi = pi + 1
+  }
+  let _ = sig_feff_noesc_scan_stmts(fd.body, active, false, names, kinds, masks)
+  (masks[0], masks[1])
+}
+
+///|
+fn sig_feff_has_file_alias(tc : TypeChecker, qual : String) -> Bool {
+  let fks = tc.file_import_aliases.keys()
+  let mut i = 0
+  while i < fks.length() {
+    match tc.file_import_aliases.get(fks[i]) {
+      Some(m) if m.contains(qual) => return true
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn sig_feff_is_safe_builtin_callee(tc : TypeChecker, c : String) -> Bool {
+  if tc.reexports.contains(c) { return false }
+  let qp = split_qual_name(c)
+  if qp.prefix.length() > 0 {
+    let q = qp.prefix
+    let m = qp.name
+    if tc.imported_pkgs.contains(q) || tc.all_imported_pkgs.contains(q) ||
+      tc.import_aliases.contains(q) || tc.dep_map.contains(q) ||
+      tc.reexports.contains(q) || sig_feff_has_file_alias(tc, q) {
+      return false
+    }
+    match tc.enums.get(q) {
+      Some(ei) => {
+        let mut vi = 0
+        while vi < ei.decl.variants.length() {
+          if ei.decl.variants[vi].name == m { return true }
+          vi = vi + 1
+        }
+        return false
+      }
+      None => ()
+    }
+    if tc.structs.contains(q) || tc.traits.contains(q) { return false }
+    if q == "Array" { return m == "new" || m == "with_capacity" || m == "make" }
+    if q == "FixedArray" { return m == "make" || m == "from_array" }
+    if q == "ImmArray" { return m == "new" || m == "make" || m == "from_array" }
+    if q == "StringBuilder" { return m == "new" || m == "with_capacity" }
+    if q == "Bytes" { return m == "new" }
+    if q == "Map" { return m == "new" }
+    if q == "Option" { return m == "Some" }
+    if q == "Result" { return m == "Ok" || m == "Err" }
+    if q == "Int" { return m == "from_int64" }
+    if q == "Int64" { return m == "from_int" }
+    if q == "Float" || q == "Float32" { return m == "from_int" || m == "from_double" || m == "from_bits" }
+    if q == "Double" { return m == "from_int" || m == "from_bits" }
+    if q == "Math" {
+      return m == "sqrt" || m == "sin" || m == "cos" || m == "tan" ||
+        m == "asin" || m == "acos" || m == "atan" || m == "atan2" ||
+        m == "exp" || m == "ln" || m == "pow" || m == "floor" ||
+        m == "ceil" || m == "round" || m == "trunc" || m == "abs" ||
+        m == "cbrt" || m == "min" || m == "max"
+    }
+    return false
+  }
+  if tc.extern_fns.contains(c) || tc.consts.contains(c) { return false }
+  if c == "Some" || c == "Ok" || c == "Err" || c == "panic" || c == "abort" { return true }
+  if c == "StringBuilder" { return !tc.structs.contains("StringBuilder") }
+  tc.variant_to_enum.contains(c)
+}
+
+///|
+/// Transitive `#feff` sound array-mutation check for sibling-file calls in unit
+/// mode (never inspects sibling AST bodies; fail-closed on missing/external/
+/// shadowed callees, cycles, or depth >= 16 without cache poisoning).
+pub fn sig_feff_no_arr_mut_vis(
+  effects : Map[String, SigFnEffect],
+  tc : TypeChecker,
+  cache : Map[String, Bool],
+  item : String,
+  vis : Array[String],
+  st : Array[Int],
+) -> Bool {
+  if effects.length() == 0 || tc.fns.contains("StringBuilder") || tc.structs.contains("StringBuilder") {
+    return false
+  }
+  if vis.length() >= 16 { st[0] = st[0] | 2; return false }
+  let key = "fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + item } else { item })
+  let mut vi = 0
+  while vi < vis.length() {
+    if vis[vi] == key { st[0] = st[0] | 1; return false }
+    vi = vi + 1
+  }
+  match cache.get(key) {
+    Some(v) => return v
+    None => ()
+  }
+  match effects.get(item) {
+    None => { cache.set(key, false); false }
+    Some(eff) => {
+      if eff.writes_any || eff.mutates_any_array || eff.has_custom_eq_risk {
+        cache.set(key, false)
+        return false
+      }
+      let had_cyc = st[0]
+      st[0] = 0
+      vis.push(key)
+      let mut ok = true
+      let mut ci = 0
+      while ci < eff.callees.length() {
+        let c = eff.callees[ci]
+        if effects.contains(c) || tc.fns.contains(c) || tc.methods.contains(c) {
+          if !sig_feff_no_arr_mut_vis(effects, tc, cache, c, vis, st) { ok = false; break }
+        } else if !sig_feff_is_safe_builtin_callee(tc, c) {
+          ok = false
+          break
+        }
+        ci = ci + 1
+      }
+      let _ = vis.pop()
+      let sub_cyc = st[0]
+      if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) {
+        cache.set(key, ok)
+      }
+      st[0] = had_cyc | sub_cyc
+      ok
+    }
+  }
 }
 
 ///|
@@ -9247,6 +9884,7 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
       let mut p1 = -1
       let mut p2 = -1
       let mut p3 = -1
+      let mut p4 = -1
       let mut j = 0
       while j < n {
         if rest.code_unit_at(j) == 124 {
@@ -9256,6 +9894,8 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
             p2 = j
           } else if p3 < 0 {
             p3 = j
+          } else if p4 < 0 {
+            p4 = j
             break
           }
         }
@@ -9265,7 +9905,25 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
         let fkey = slice_str(rest, 0, p1)
         let flags = slice_str(rest, p1 + 1, p2)
         let fields_s = slice_str(rest, p2 + 1, p3)
-        let callees_s = slice_str(rest, p3 + 1, n)
+        let callees_s = if p4 > p3 { slice_str(rest, p3 + 1, p4) } else { slice_str(rest, p3 + 1, n) }
+        let mut agg_mask : Int64 = 0L
+        let mut clo_mask : Int64 = 0L
+        if p4 > p3 && p4 + 1 < n {
+          let parts = sig_split_csv(slice_str(rest, p4 + 1, n))
+          let mut pi = 0
+          while pi < parts.length() {
+            let pt = parts[pi]
+            if pt.length() >= 2 {
+              let c0 = pt.code_unit_at(0)
+              match slice_str(pt, 1, pt.length()).to_int64() {
+                Some(v) if v > 0L =>
+                  if c0 == 97 { agg_mask = v } else if c0 == 99 { clo_mask = v }
+                _ => ()
+              }
+            }
+            pi = pi + 1
+          }
+        }
         let mut writes_any = false
         let mut mutates_any_array = false
         let mut has_custom_eq_risk = false
@@ -9295,6 +9953,8 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
             has_arg_call: has_arg_call,
             written_fields: written_fields,
             callees: callees,
+            agg_noescape_mask: agg_mask,
+            clo_noescape_mask: clo_mask,
           },
         )
       }

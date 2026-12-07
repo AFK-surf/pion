@@ -498,12 +498,84 @@ EOF
   P3_MANS="$(count_glob "$INC_CAS/obj" "*.objs")"
   echo "inc_cas_reg phase3 (P1 array-mut invalidation) -> $P3_OUT (obj=$P3_OBJS units=$P3_MANS)"
   [ "$P3_OUT" = "inc_ok f=8 a=10 h=replaced_301 n=65" ] || { echo "FAIL: phase3 mismatch ($P3_OUT)" >&2; exit 1; }
-  # Both units are re-emitted (manifests 5 -> 7); a.pion's SSA comes out
-  # byte-identical to phase 2 (its borrows were already conservative), so
-  # only b.pion's object is new (SSA-level early cutoff): P2_OBJS + 1.
-  WANT_P3_OBJS=$((P2_OBJS + 1))
+  # Both units are re-emitted (manifests 5 -> 7); under Step 3 W2A (#feff
+  # cross-file borrow-RC elimination), phase 1/2 elided RC in a.pion across
+  # pure helper_arr, so phase 3's array mutation MUST change a.pion's SSA to
+  # restore RC and emit both a new b.o and a new a.o: P2_OBJS + 2.
+  WANT_P3_OBJS=$((P2_OBJS + 2))
   [ "$P3_MANS" = "7" ] || { echo "FAIL: phase3 expected units=7 (a+b re-emitted), got $P3_MANS" >&2; exit 1; }
-  [ "$P3_OBJS" = "$WANT_P3_OBJS" ] || { echo "FAIL: phase3 expected obj=$WANT_P3_OBJS (b.o new, identical a.o reused), got $P3_OBJS" >&2; exit 1; }
+  [ "$P3_OBJS" = "$WANT_P3_OBJS" ] || { echo "FAIL: phase3 expected obj=$WANT_P3_OBJS (both b.o and RC-restored a.o new), got $P3_OBJS" >&2; exit 1; }
+
+  # Phase 4 (Step 3 W2A fsum2 round-trip + incremental == cold byte-for-byte parity
+  # for cross-file 24 B stack aggregates & 24 B stack closures under ASan):
+  FSUM_PKG="$TMP_DIR/fsum_pkg"
+  FSUM_INC_CAS="$TMP_DIR/fsum_inc_cas"
+  FSUM_COLD_CAS="$TMP_DIR/fsum_cold_cas"
+  mkdir -p "$FSUM_PKG/src" "$FSUM_INC_CAS" "$FSUM_COLD_CAS"
+  cat > "$FSUM_PKG/pion.toml" <<'EOF'
+[package]
+name = "fsum_w2a"
+version = "0.1.0"
+EOF
+  cat > "$FSUM_PKG/src/a.pion" <<'EOF'
+pub struct PairBox {
+  a : String
+  b : String
+  x : Int
+  y : Int
+}
+
+pub fn run_work(s : String, t : String, k : Int) -> Int {
+  let p = PairBox::{ a: s, b: t, x: 3, y: k }
+  let r1 = sum_pair(p) + read_sv(t.as_view())
+  let r2 = run_twice(fn(v : Int) { v + k }, 10)
+  r1 + r2
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, "fsum2=" + run_work("hello", "world", 7).to_string())
+  0
+}
+EOF
+  cat > "$FSUM_PKG/src/b.pion" <<'EOF'
+pub fn sum_pair(p : PairBox) -> Int {
+  p.a.length() + p.b.length() + p.x + p.y
+}
+
+pub fn read_sv(sv : StrView) -> Int {
+  if sv.length() > 0 { sv.code_unit_at(0) } else { 0 }
+}
+
+pub fn run_twice(f : (Int) -> Int, n : Int) -> Int {
+  f(n) + f(n + 1)
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_INC_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/fsum_p1" "$FSUM_PKG/src/a.pion" "$FSUM_PKG/src/b.pion"
+  F1_OUT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/fsum_p1")"
+  [ "$F1_OUT" = "fsum2=174" ] || { echo "FAIL: phase4 p1 mismatch ($F1_OUT)" >&2; exit 1; }
+
+  # Edit a.pion body ONLY (sigs_hash unchanged -> fsum2 HIT on rebuild):
+  sed 's/x: 3/x: 5/' "$FSUM_PKG/src/a.pion" > "$FSUM_PKG/src/a.pion.tmp"
+  mv "$FSUM_PKG/src/a.pion.tmp" "$FSUM_PKG/src/a.pion"
+  PION_CAS_TRACE=1 CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_INC_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/fsum_inc" "$FSUM_PKG/src/a.pion" "$FSUM_PKG/src/b.pion" > "$TMP_DIR/fsum_trace.log" 2>&1
+  grep -q 'fsum.*HIT' "$TMP_DIR/fsum_trace.log" || { echo "FAIL: phase4 expected fsum HIT"; cat "$TMP_DIR/fsum_trace.log"; exit 1; }
+  F2_INC="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/fsum_inc")"
+  [ "$F2_INC" = "fsum2=176" ] || { echo "FAIL: phase4 inc mismatch ($F2_INC)" >&2; exit 1; }
+
+  # Fresh cold build of exact same edited source MUST produce byte-identical binary/objects!
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$FSUM_COLD_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/fsum_cold" "$FSUM_PKG/src/a.pion" "$FSUM_PKG/src/b.pion"
+  F2_COLD="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/fsum_cold")"
+  [ "$F2_COLD" = "fsum2=176" ] || { echo "FAIL: phase4 cold mismatch ($F2_COLD)" >&2; exit 1; }
+  # Compare newest a.o in FSUM_INC_CAS vs matching .o in FSUM_COLD_CAS (exact byte parity on fsum2 HIT).
+  for cold_o in "$FSUM_COLD_CAS"/obj/*.o; do
+    base_o="$(basename "$cold_o")"
+    [ -f "$FSUM_INC_CAS/obj/$base_o" ] || { echo "FAIL: phase4 fsum2 HIT object key $base_o missing from incremental CAS (cold != inc!)" >&2; exit 1; }
+    cmp "$cold_o" "$FSUM_INC_CAS/obj/$base_o" || { echo "FAIL: phase4 fsum2 HIT object $base_o differs from cold build!" >&2; exit 1; }
+  done
+  echo "inc_cas_reg phase4 (fsum2 HIT agg+clo cold==inc parity) -> $F2_INC (PASS)"
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1
