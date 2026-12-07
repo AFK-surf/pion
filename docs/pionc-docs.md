@@ -146,7 +146,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 Owning handle observed by `Weak[T]` (one thread, no IO): `let s = Strong::new(node)`; `get() -> T`; `downgrade() -> Weak[T]`. The last `Strong` clone going away kills its weak handles at once.
 
 ### Weak | weak_ref,weakref,cycle,parent | §3.3 | Weak[T]
-Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_alive() -> Bool`, `Weak::empty()` / `Weak::empty[T]()` (already dead).
+Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_alive() -> Bool`, `Weak::empty()` (already dead; `Weak::empty() as Weak[T]` names `T`).
   let me = s.downgrade()
   node.on_tick = fn() { match me.upgrade() { Some(n) => n.tick(), None => () } }
 

@@ -31,8 +31,8 @@ test "weak: inference, explicit type arguments, #no_io / #render_thread" {
     "  let i : Int = s2.get()\n" +
     "  let w : Weak[Node] = s.downgrade()\n" +
     "  let e : Weak[Node] = Weak::empty()\n" +
-    "  let e2 = Weak::empty[Array[Node]]()\n" +
-    "  let s3 = Strong::new[Option[Int]](None)\n" +
+    "  let e2 = Weak::empty() as Weak[Array[Node]]\n" +
+    "  let s3 = Strong::new(None) as Strong[Option[Int]]\n" +
     "  let o : Option[Option[Int]] = s3.downgrade().upgrade()\n" +
     "  n.parent = e\n" +
     "  w.is_alive() && e2.upgrade() is None && i == 1 && o is Some(None)\n" +
@@ -54,7 +54,7 @@ test "weak: wrong arity, argument types, unknown members, unresolved T" {
   wk_one("empty arity", "pub fn f() -> Unit {\n  let _ : Weak[Int] = Weak::empty(1)\n}\n", "E_ARITY_MISMATCH", 2, "expects 0 arguments")
   wk_one("named", "pub fn f() -> Unit {\n  let _ = Strong::new(v=1)\n}\n", "E_TYPE_MISMATCH", 2, "does not accept named argument")
   wk_one("value type", "pub fn f() -> Unit {\n  let _ : Strong[Int] = Strong::new(\"a\")\n}\n", "E_TYPE_MISMATCH", 2, "Strong[Int]")
-  wk_one("explicit type", "pub fn f() -> Unit {\n  let _ = Strong::new[Int](\"a\")\n}\n", "E_TYPE_MISMATCH", 2, "Strong[String]")
+  wk_one("explicit type", "pub fn f() -> Unit {\n  let _ = Strong::new(\"a\") as Strong[Int]\n}\n", "E_TYPE_MISMATCH", 2, "Strong[String]")
   wk_one("type args", "pub fn f(s : Strong) -> Unit { ignore(s) }\n", "E_ARITY_MISMATCH", 1, "expects 1 type argument")
   wk_one("method args", "pub fn f(s : Strong[Int]) -> Int {\n  s.get(1)\n}\n", "E_TYPE_MISMATCH", 2, "takes no arguments")
   wk_one("strong is not weak", "pub fn f(s : Strong[Int]) -> Weak[Int] {\n  s\n}\n", "E_TYPE_MISMATCH", 1, "Weak[Int]")
@@ -273,13 +273,19 @@ test "weak: imported aliases, index expressions and diagnostics keep the user's 
   ok("alias constant index call", "arr", arr, "import \"arr\" as Weak\nlet I : Int = 0\npub fn f() -> Int { Weak::empty[I](1) }\n")
   let idx_dep = rx_t_check("arr2", "pub let empty : Array[(Int) -> Int] = [fn(x) { x }]\npub fn index() -> Int { 0 }\n", [])
   ok("alias call index", "arr2", idx_dep, "import \"arr2\" as Weak\npub fn f() -> Int { let idx = 0; Weak::empty[Weak::index()](4) + Weak::empty[idx](4) }\n")
-  wk_ok("lower-case type parameter", "pub fn wrap[t](x : t) -> Strong[t] { Strong::new[t](x) }\n")
+  let nested = rx_t_check("arr3", "pub let empty : Array[(Int) -> Int] = [fn(x) { x }, fn(x) { x + 1 }]\n", [])
+  let src = "import \"arr3\" as Weak\npub fn f(i : Int, idx : Array[Array[Int]]) -> Int { let g = fn() -> Int { Weak::empty[i](4) }; g() + Weak::empty[idx[i][0]](4) }\n"
+  ok("captured and nested index", "arr3", nested, src)
+  let cr = rx_t_check("app", src, [imported_pkg_new("arr3", nested.tc)])
+  assert_true(emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa.length() > 0, "captured index lowers")
+  assert_true(wk_diags("pub fn f() -> Bool { Weak::empty[Int]().is_alive() }\n").length() > 0, "calls take no type arguments")
+  wk_ok("lower-case type parameter", "pub fn wrap[t](x : t) -> Strong[t] { Strong::new(x) as Strong[t] }\n")
   // A type parameter named like a handle does not make the package use handles.
   let own_param = "pub fn id[Weak](x : Weak) -> Weak { x }\npub fn cell[T](x : T) -> Mutex[T] { Mutex::new(x) }\n"
   wk_ok("type parameter named Weak", own_param)
   assert_true(parse_source("a.pion", own_param).file.handle_mask == 0, "bare Weak is no handle")
   assert_true(parse_source("b.pion", "pub fn g[T](x : Weak[T]) -> Unit { ignore(x) }\n").file.handle_mask == 2, "Weak[T] is")
-  let js = check_result_to_json(wk_diags("pub fn f() -> Unit {\n  let _ = Strong::new[Int](\"a\")\n}\n"))
+  let js = check_result_to_json(wk_diags("pub fn f() -> Unit {\n  let _ = Strong::new(\"a\") as Strong[Int]\n}\n"))
   assert_true(!str_contains(js, "__h"), js)
 }
 
@@ -405,6 +411,6 @@ test "weak: codegen emits one destructor per representation and only when used" 
     str_contains(erased, "storel $pion_drop_strong_rc, ") && str_contains(erased, "storel $pion_drop_strong_val, "),
     erased,
   )
-  let none = counted_emit("pub fn f(w : Weak[Int]) -> Bool { w.is_alive() && Weak::empty[Int]().is_alive() }\n")
+  let none = counted_emit("pub fn f(w : Weak[Int]) -> Bool { w.is_alive() && (Weak::empty() as Weak[Int]).is_alive() }\n")
   assert_true(!str_contains(none, "$pion_drop_strong"), none)
 }

@@ -66,11 +66,11 @@ grep -q 'Weak\[Tree\]' "$PION_CACHE_DIR"/sig/*.pionsig || fail ".pionsig lacks W
 for FLAG in "" --release; do
   "$PIONC" build $FLAG -o "$TMP_DIR/aliased" "$P/aliased"
   GOT="$("$TMP_DIR/aliased")"
-  [ "$GOT" = "351" ] || fail "aliased $FLAG printed '$GOT'"
+  [ "$GOT" = "441" ] || fail "aliased $FLAG printed '$GOT'"
   if command -v node >/dev/null 2>&1; then
     "$PIONC" build $FLAG --target wasm32 -o "$TMP_DIR/aliased.wasm" "$P/aliased"
     GOT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/aliased.wasm")"
-    [ "$GOT" = "351" ] || fail "aliased wasm32 $FLAG printed '$GOT'"
+    [ "$GOT" = "441" ] || fail "aliased wasm32 $FLAG printed '$GOT'"
   fi
 done
 echo "p_weak_ref import aliases ok"
