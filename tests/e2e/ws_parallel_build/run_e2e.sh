@@ -2383,7 +2383,13 @@ done
 cp -R "$D8_DIR/monoid" "$D8_DIR/m10982"
 
 d8_build() {
-  (cd "$1" && PION_NO_WASM_OPT=1 PION_CACHE_DIR="$2" "$PIONC" build --release --target wasm32 --wasm-plugin --wasm-trap-panic --no-main -o "$3" "sub/$4") >/dev/null 2>&1
+  _log="${3}.log"
+  if ! (cd "$1" && PION_NO_WASM_OPT=1 PION_CACHE_DIR="$2" "$PIONC" build --release --target wasm32 --wasm-plugin --wasm-trap-panic --no-main -o "$3" "sub/$4") >"$_log" 2>&1; then
+    echo "FAIL [D.8-#474]: build failed for $4 in $1:" >&2
+    cat "$_log" >&2
+    return 1
+  fi
+  rm -f "$_log"
 }
 
 mkdir -p "$D8_DIR/out_solo" "$D8_DIR/out_ser" "$D8_DIR/out_m10982"
