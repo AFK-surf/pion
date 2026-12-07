@@ -72,6 +72,33 @@ fn test_strview() -> String {
   if "[\{sub1}]" != "[world]" {
     panic("StrView interpolation")
   }
+  // String::trim(chars=...) and StrView::trim(chars=...) (ASCII + UTF-8 + edge cases)
+  let t1 = " \t\n hello \r\n ".trim(chars=" \n\t\r")
+  if t1 != "hello" {
+    panic("String::trim(chars=ws): " + t1)
+  }
+  let chars = "xy"
+  if "xxyhelloyx".trim(chars~) != "hello" || "abhelloab".trim("ab") != "hello" {
+    panic("String::trim(chars~/pos)")
+  }
+  if "".trim(chars="abc") != "" || "abc".trim(chars="") != "abc" || "aaa".trim(chars="a") != "" || "abc".trim(chars="xyz") != "abc" {
+    panic("String::trim(chars) edge cases")
+  }
+  if "　你好　".trim(chars="　") != "你好" || "　あ　".trim(chars="　") != "あ" || "🎉hi🎉".trim(chars="🎉") != "hi" {
+    panic("String::trim(chars) UTF-8")
+  }
+  let sv_stack = ".,;world;.,".as_view().trim(chars=".,;")
+  if !sv_stack.eq_str("world") || sv_stack.length() != 5 {
+    panic("StrView::trim(chars) stack")
+  }
+  let sv_empty = "aaa".as_view().trim(chars="a")
+  if !sv_empty.is_empty() || sv_empty.length() != 0 || sv_empty != "".as_view() {
+    panic("StrView::trim(chars) all-trimmed")
+  }
+  let sv_u8 = "　あ　".as_view().trim(chars="　")
+  if !sv_u8.eq_str("あ") {
+    panic("StrView::trim(chars) UTF-8")
+  }
   sub1.to_string()
 }
 

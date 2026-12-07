@@ -14922,6 +14922,220 @@ fn qbe_emit_view_trim_parts(
 }
 
 ///|
+/// Emits on-demand file-local UTF-8 codepoint-accurate `trim(chars)` helpers
+/// shared across Native and Wasm32 (`libpionrt.a +0 B`).
+fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
+  if g.rgba8_emitted.contains("__pion_trim_chars_bounds") {
+    return
+  }
+  g.rgba8_emitted.set("__pion_trim_chars_bounds", true)
+  g.extra_fns.push(
+    #|function l $__pion_utf8_len(w %b0) {
+    #|@start
+    #|    %lt192 =w csltw %b0, 192
+    #|    jnz %lt192, @r1, @c2
+    #|@c2
+    #|    %lt224 =w csltw %b0, 224
+    #|    jnz %lt224, @r2, @c3
+    #|@c3
+    #|    %lt240 =w csltw %b0, 240
+    #|    jnz %lt240, @r3, @c4
+    #|@c4
+    #|    %lt248 =w csltw %b0, 248
+    #|    jnz %lt248, @r4, @r1
+    #|@r1
+    #|    ret 1
+    #|@r2
+    #|    ret 2
+    #|@r3
+    #|    ret 3
+    #|@r4
+    #|    ret 4
+    #|}
+    #|
+    #|function w $__pion_trim_has_cp(l %p, l %k, l %cptr, l %clen) {
+    #|@start
+    #|    jmp @loop
+    #|@loop
+    #|    %j =l phi @start 0, @next %j_next
+    #|    %cont =w csltl %j, %clen
+    #|    jnz %cont, @step, @no
+    #|@step
+    #|    %cp =l add %cptr, %j
+    #|    %b0 =w loadub %cp
+    #|    %ck0 =l call $__pion_utf8_len(w %b0)
+    #|    %je =l add %j, %ck0
+    #|    %ov =w csgtl %je, %clen
+    #|    jnz %ov, @clm, @nclm
+    #|@clm
+    #|    jmp @ckok
+    #|@nclm
+    #|    jmp @ckok
+    #|@ckok
+    #|    %ck =l phi @clm 1, @nclm %ck0
+    #|    %eqk =w ceql %ck, %k
+    #|    jnz %eqk, @cmp_i, @next
+    #|@cmp_i
+    #|    jmp @cmp_l
+    #|@cmp_l
+    #|    %ci =l phi @cmp_i 0, @cmp_s %ci1
+    #|    %cd =w csgel %ci, %k
+    #|    jnz %cd, @yes, @cmp_b
+    #|@cmp_b
+    #|    %ap =l add %p, %ci
+    #|    %bp =l add %cp, %ci
+    #|    %ab =w loadub %ap
+    #|    %bb =w loadub %bp
+    #|    %eq =w ceqw %ab, %bb
+    #|    jnz %eq, @cmp_s, @next
+    #|@cmp_s
+    #|    %ci1 =l add %ci, 1
+    #|    jmp @cmp_l
+    #|@next
+    #|    %j_next =l add %j, %ck
+    #|    jmp @loop
+    #|@yes
+    #|    ret 1
+    #|@no
+    #|    ret 0
+    #|}
+    #|
+    #|function $__pion_trim_chars_bounds(l %bptr, l %blen, l %chars, l %out) {
+    #|@start
+    #|    storel 0, %out
+    #|    %o8 =l add %out, 8
+    #|    storel %blen, %o8
+    #|    %be =w cslel %blen, 0
+    #|    jnz %be, @done, @chk_c
+    #|@chk_c
+    #|    %clen =l loadl %chars
+    #|    %ce =w cslel %clen, 0
+    #|    jnz %ce, @done, @fwd_i
+    #|@fwd_i
+    #|    %cptr =l add %chars, 8
+    #|    jmp @fwd
+    #|@fwd
+    #|    %lo =l phi @fwd_i 0, @fwd_adv %lo1
+    #|    %fmore =w csltl %lo, %blen
+    #|    jnz %fmore, @fwd_b, @bwd_i
+    #|@fwd_b
+    #|    %fp =l add %bptr, %lo
+    #|    %fb =w loadub %fp
+    #|    %fk0 =l call $__pion_utf8_len(w %fb)
+    #|    %fe =l add %lo, %fk0
+    #|    %fov =w csgtl %fe, %blen
+    #|    jnz %fov, @fcl, @fncl
+    #|@fcl
+    #|    jmp @fok
+    #|@fncl
+    #|    jmp @fok
+    #|@fok
+    #|    %fk =l phi @fcl 1, @fncl %fk0
+    #|    %fm =w call $__pion_trim_has_cp(l %fp, l %fk, l %cptr, l %clen)
+    #|    jnz %fm, @fwd_adv, @bwd_i
+    #|@fwd_adv
+    #|    %lo1 =l add %lo, %fk
+    #|    jmp @fwd
+    #|@bwd_i
+    #|    storel %lo, %out
+    #|    jmp @bwd
+    #|@bwd
+    #|    %hi =l phi @bwd_i %blen, @bwd_adv %bs
+    #|    %bmore =w csgtl %hi, %lo
+    #|    jnz %bmore, @bwd_b, @bwd_done
+    #|@bwd_b
+    #|    %s0 =l sub %hi, 1
+    #|    %p0 =l add %bptr, %s0
+    #|    %lb =w loadub %p0
+    #|    %asc =w csltw %lb, 128
+    #|    jnz %asc, @b_asc, @b_u8
+    #|@b_asc
+    #|    jmp @b_chk
+    #|@b_u8
+    #|    jmp @b_walk
+    #|@b_walk
+    #|    %ws =l phi @b_u8 %s0, @b_step %ws1
+    #|    %can =w csgtl %ws, %lo
+    #|    jnz %can, @b_w2, @b_eval
+    #|@b_w2
+    #|    %spn =l sub %hi, %ws
+    #|    %lt4 =w csltl %spn, 4
+    #|    jnz %lt4, @b_w3, @b_eval
+    #|@b_w3
+    #|    %wp =l add %bptr, %ws
+    #|    %wb =w loadub %wp
+    #|    %wm =w and %wb, 192
+    #|    %ic =w ceqw %wm, 128
+    #|    jnz %ic, @b_step, @b_eval
+    #|@b_step
+    #|    %ws1 =l sub %ws, 1
+    #|    jmp @b_walk
+    #|@b_eval
+    #|    %ep =l add %bptr, %ws
+    #|    %eb =w loadub %ep
+    #|    %ek =l call $__pion_utf8_len(w %eb)
+    #|    %esp =l sub %hi, %ws
+    #|    %eok =w ceql %ek, %esp
+    #|    jnz %eok, @b_u8ok, @b_u8fb
+    #|@b_u8ok
+    #|    jmp @b_chk
+    #|@b_u8fb
+    #|    jmp @b_chk
+    #|@b_chk
+    #|    %bs =l phi @b_asc %s0, @b_u8ok %ws, @b_u8fb %s0
+    #|    %bk =l phi @b_asc 1, @b_u8ok %esp, @b_u8fb 1
+    #|    %bp =l add %bptr, %bs
+    #|    %bm =w call $__pion_trim_has_cp(l %bp, l %bk, l %cptr, l %clen)
+    #|    jnz %bm, @bwd_adv, @bwd_done
+    #|@bwd_adv
+    #|    jmp @bwd
+    #|@bwd_done
+    #|    storel %hi, %o8
+    #|@done
+    #|    ret
+    #|}
+    #|
+    #|
+  )
+}
+
+///|
+fn qbe_emit_view_trim_chars_parts(
+  g : QbeGen,
+  bptr : String,
+  blen : String,
+  chars_val : String,
+) -> (String, String) {
+  qbe_ensure_trim_chars_helpers(g)
+  let out = qbe_alloc_raw_stack_buf(g, 16)
+  qbe_emit(g, "call $__pion_trim_chars_bounds(l " + bptr + ", l " + blen + ", l " + chars_val + ", l " + out + ")")
+  let lo = qbe_tmp(g)
+  let o8 = qbe_tmp(g)
+  let hi = qbe_tmp(g)
+  let nlen = qbe_tmp(g)
+  let isz = qbe_tmp(g)
+  let l_em = qbe_lbl(g, "svtc_em")
+  let l_ne = qbe_lbl(g, "svtc_ne")
+  let l_fin = qbe_lbl(g, "svtc_fin")
+  qbe_emit(g, lo + " =l loadl " + out)
+  qbe_emit(g, o8 + " =l add " + out + ", 8")
+  qbe_emit(g, hi + " =l loadl " + o8)
+  qbe_emit(g, nlen + " =l sub " + hi + ", " + lo)
+  qbe_emit(g, isz + " =w ceql " + nlen + ", 0")
+  qbe_emit_term(g, "jnz " + isz + ", " + l_em + ", " + l_ne)
+  qbe_emit_lbl(g, l_em)
+  qbe_emit_term(g, "jmp " + l_fin)
+  qbe_emit_lbl(g, l_ne)
+  let np = qbe_tmp(g)
+  qbe_emit(g, np + " =l add " + bptr + ", " + lo)
+  qbe_emit_term(g, "jmp " + l_fin)
+  qbe_emit_lbl(g, l_fin)
+  let fptr = qbe_tmp(g)
+  qbe_emit(g, fptr + " =l phi " + l_em + " 0, " + l_ne + " " + np)
+  (fptr, nlen)
+}
+
+///|
 fn qbe_emit_strview_eq_raw(
   g : QbeGen,
   p1 : String,
