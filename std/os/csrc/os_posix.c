@@ -243,9 +243,16 @@ int32_t pion_os_install_terminate(char *err_buf, int32_t err_cap) {
     sigfillset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     static const int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
+    struct sigaction old[3];
     for (int i = 0; i < 3; i++) {
-        if (sigaction(sigs[i], &sa, NULL) != 0) {
+        if (sigaction(sigs[i], &sa, &old[i]) != 0) {
             int e = errno;
+            /* Roll back: restore the earlier handlers, then drop the pipe. */
+            while (i-- > 0) (void)sigaction(sigs[i], &old[i], NULL);
+            g_term_pipe[0] = -1;
+            g_term_pipe[1] = -1;
+            close(fds[0]);
+            close(fds[1]);
             pthread_mutex_unlock(&g_term_mu);
             set_errno_err(err_buf, err_cap, "sigaction failed", e);
             return -1;

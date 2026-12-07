@@ -300,6 +300,8 @@ static BOOL CALLBACK install_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     g_term_ev = ev;
     if (!SetConsoleCtrlHandler(on_console_ctrl, TRUE)) {
         g_term_err = GetLastError();
+        g_term_ev = NULL;
+        CloseHandle(ev);
         return FALSE;
     }
     return TRUE;
