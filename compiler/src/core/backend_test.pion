@@ -17984,6 +17984,33 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     #|  while i < 6 { i = i + 1 }
     #|  f
     #|}
+    #|pub struct IntoTok { v : Int }
+    #|#into
+    #|pub fn IntoTok::from_arr(xs : Array[e::Item]) -> IntoTok {
+    #|  xs.clear()
+    #|  IntoTok::{ v: 7 }
+    #|}
+    #|#into
+    #|pub fn Store::to_tok(self : Store) -> IntoTok {
+    #|  self.data = FixedArray::make(8, b'\x09')
+    #|  IntoTok::{ v: 9 }
+    #|}
+    #|fn accept_into_tok(into t : IntoTok) -> Int {
+    #|  let mut s = t.v
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+    #|fn accept_into_opt(n : Int, into t? : IntoTok) -> Int {
+    #|  let mut s = n
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  match t { Some(tk) => s + tk.v; None => s }
+    #|}
+    #|fn mid_into_chain(xs : Array[e::Item]) -> Int { accept_into_tok(xs) }
+    #|pub fn dep_wrap_into(xs : Array[e::Item], n : Int) -> Int { accept_into_tok(xs) + n }
+    #|pub fn dep_wrap_into_chain(xs : Array[e::Item], n : Int) -> Int { mid_into_chain(xs) + n }
+    #|pub fn dep_wrap_into_store(st : Store, n : Int) -> Int { accept_into_opt(n, t=st) + 1 }
     #|pub fn Foo::bar(xs : Array[e::Item]) -> Int {
     #|  let mut s = xs.length()
     #|  let mut i = 0
@@ -18016,6 +18043,9 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   assert_true(!dep_stub.contains("// @pion-feff dep_alias_collide|"), "file-alias shadowed Foo::bar must fail closed:\n" + dep_stub)
   assert_true(!dep_stub.contains("// @pion-feff spoofed_mut|"), "spoofed source comment must not leak:\n" + dep_stub)
   assert_true(!dep_stub.contains("// @pion-feff dep_calls_ext|"), "call to external pkg fn must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into|"), "caller of `into` param fn must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into_chain|"), "2-hop caller of `into` param fn must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into_store|"), "caller of optional `into t?` param fn must fail closed:\n" + dep_stub)
 
   // Re-emitting a `.pionstub` from a stub-parsed package must preserve `// @pion-feff`
   // and NEVER mistake `{ panic() }` placeholder bodies for pure functions.
@@ -18117,6 +18147,21 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     #|  let k = d::dep_write_other(st, xs)
     #|  it.tag.length() + k
     #|}
+    #|pub fn neg_f3_into(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_wrap_into(xs, it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_into_chain(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_wrap_into_chain(xs, it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f4_into_store(st : d::Store) -> Int {
+    #|  let b = st.data
+    #|  let k = d::dep_wrap_into_store(st, 1)
+    #|  b[0].to_int() + k
+    #|}
     #|pub fn neg_xpkg_view_esc(s : String) -> StrView { d::dep_keep_view(s.as_view()) }
     #|pub fn neg_xpkg_clo_esc(k : Int) -> (Int) -> Int { d::dep_escape_cb(fn(v) { v + k }) }
   let app_src_cr = check_source_files_with_imports(
@@ -18157,7 +18202,7 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     assert_true(f.length() > 0 && !f.contains("pion_alloc_uninit") && !f.contains("_w_box") && f.contains("alloc8"), nm + " must stack-allocate across pkg:\n" + f)
   }
   // Verify every adversarial negative stayed fail-closed.
-  for nm in ["neg_f3_mut", "neg_f3_rx_mut", "neg_f3_cyc", "neg_f3_alias_collide", "neg_f3_spoof", "neg_f4_same_field", "neg_f3_req4_mut"] {
+  for nm in ["neg_f3_mut", "neg_f3_rx_mut", "neg_f3_cyc", "neg_f3_alias_collide", "neg_f3_spoof", "neg_f4_same_field", "neg_f3_req4_mut", "neg_f3_into", "neg_f3_into_chain", "neg_f4_into_store"] {
     let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
     assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must keep rc_inc (fail-closed):\n" + f)
   }
@@ -18165,4 +18210,28 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
     let f = j2_extract_fn(ssa_from_stub, "export function l " + apfx + nm + "(")
     assert_true(f.length() > 0 && !f.contains("alloc8") && (f.contains("pion_alloc_uninit") || f.contains("_w_box")), nm + " must heap-allocate escaping value:\n" + f)
   }
+
+  // Same-package multi-file unit mode (`#feff`) must ALSO fail closed on `into` param callees.
+  let into_ua =
+    #|pub struct UItem { x : Int, tag : String }
+    #|pub fn unit_neg_into(xs : Array[UItem]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = u_wrap_into(xs, it.x)
+    #|  it.tag.length() + k
+    #|}
+  let into_ub =
+    #|pub struct UTok { v : Int }
+    #|#into
+    #|pub fn UTok::from_arr(xs : Array[UItem]) -> UTok { xs.clear(); UTok::{ v: 7 } }
+    #|fn u_accept_tok(into t : UTok) -> Int {
+    #|  let mut s = t.v; let mut i = 0; while i < 6 { s = s + i; i = i + 1 }; s
+    #|}
+    #|pub fn u_wrap_into(xs : Array[UItem], n : Int) -> Int { u_accept_tok(xs) + n }
+  let prep_iu = match cli_prepare_qbe_units("s3w3b_iu", ["a.pion", "b.pion"], [into_ua, into_ub]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "s3w3b into unit prep failed: " + e); return }
+  }
+  let ssa_iu = emit_qbe_unit(prep_iu, 0, true)
+  let fiu = j2_extract_fn(ssa_iu, "export function w $pion_fn_unit_neg_into(")
+  assert_true(fiu.length() > 0 && fiu.contains("pion_rc_inc"), "unit_neg_into must keep rc_inc when sibling calls `into` param fn:\n" + fiu)
 }

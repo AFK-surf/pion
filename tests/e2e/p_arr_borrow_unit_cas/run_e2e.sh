@@ -828,6 +828,103 @@ EOF
   W3B_2="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_p2")"
   [ "$W3B_2" = "w3b=39:7:14" ] || { echo "FAIL: w3b phase6 p2 (flipped xpkg #feff -> ASan/LSan) mismatch ($W3B_2)" >&2; exit 1; }
   echo "inc_cas_reg phase6 (W3B xpkg .pionstub #feff ASan/LSan + stub_hashes invalidation) -> $W3B_1 / $W3B_2 (PASS)"
+
+  # Phase 7: Implicit `#into` conversion soundness across BOTH multi-package `.pionstub`
+  # and multi-file unit mode (`Fusion 3`, `Fusion 4` w/ `into t?`, and 2-hop private chain) under ASan/LSan.
+  INTO_WS="$TMP_DIR/w3b_into_ws"
+  INTO_CAS="$TMP_DIR/w3b_into_cas"
+  mkdir -p "$INTO_WS/dep/src" "$INTO_WS/app/src" "$INTO_WS/unit" "$INTO_CAS"
+  cat > "$INTO_WS/dep/pion.toml" <<'EOF'
+[package]
+name = "into_dep"
+version = "0.1.0"
+EOF
+  cat > "$INTO_WS/app/pion.toml" <<'EOF'
+[package]
+name = "into_app"
+version = "0.1.0"
+[dependencies]
+into_dep = { path = "../dep" }
+EOF
+  cat > "$INTO_WS/dep/src/lib.pion" <<'EOF'
+pub struct Item { x : Int, tag : String }
+pub struct Store { mut data : String, mut other : Int }
+pub struct Tok { v : Int }
+#into
+pub fn Tok::from_arr(xs : Array[Item]) -> Tok {
+  xs.clear()
+  let mut k = 0
+  while k < 8 { xs.push(Item::{ x: 100 + k, tag: "REFILLED_" + k.to_string() }); k = k + 1 }
+  Tok::{ v: 7 }
+}
+#into
+pub fn Store::to_tok(self : Store) -> Tok {
+  self.data = "REPLACED_" + self.other.to_string()
+  Tok::{ v: 9 }
+}
+fn accept_tok(into t : Tok) -> Int {
+  let mut s = t.v; let mut i = 0; while i < 6 { s = s + i; i = i + 1 }; s
+}
+fn accept_opt(n : Int, into t? : Tok) -> Int {
+  let mut s = n; let mut i = 0; while i < 6 { s = s + i; i = i + 1 }
+  match t { Some(tk) => s + tk.v; None => s }
+}
+fn mid_chain(xs : Array[Item]) -> Int { accept_tok(xs) }
+pub fn wrap_into(xs : Array[Item], n : Int) -> Int { accept_tok(xs) + n }
+pub fn sneaky_chain(xs : Array[Item], n : Int) -> Int { mid_chain(xs) + n }
+pub fn wrap_store(st : Store, n : Int) -> Int { accept_opt(n, t=st) + 1 }
+EOF
+  cat > "$INTO_WS/app/src/main.pion" <<'EOF'
+import "into_dep" as d
+fn run_f3(xs : Array[d::Item]) -> String {
+  let it = xs[0]
+  let k = d::wrap_into(xs, it.x)
+  it.tag + ":" + k.to_string() + ":" + it.x.to_string()
+}
+fn run_chain(xs : Array[d::Item]) -> String {
+  let it = xs[0]
+  let k = d::sneaky_chain(xs, it.x)
+  it.tag + ":" + k.to_string() + ":" + it.x.to_string()
+}
+fn run_f4(st : d::Store) -> String {
+  let b = st.data
+  let k = d::wrap_store(st, 1)
+  b + ":" + k.to_string()
+}
+pub fn main(w : World) -> Int {
+  let xs1 : Array[d::Item] = [d::Item::{ x: 3, tag: "hello_" + (10 + 2).to_string() }]
+  let xs2 : Array[d::Item] = [d::Item::{ x: 4, tag: "world_" + (10 + 3).to_string() }]
+  let st = d::Store::{ data: "orig_" + (10 + 2).to_string(), other: 5 }
+  io_println(w, run_f3(xs1) + "|" + run_chain(xs2) + "|" + run_f4(st))
+  0
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/xpkg" \
+    "$PIONC" build --release -o "$TMP_DIR/w3b_into_xpkg" "$INTO_WS/app"
+  INTO_XPKG="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_into_xpkg")"
+  [ "$INTO_XPKG" = "hello_12:25:3|world_13:26:4|orig_12:26" ] || {
+    echo "FAIL: w3b phase7 xpkg #into ASan mismatch ($INTO_XPKG)" >&2; exit 1
+  }
+  cp "$INTO_WS/dep/src/lib.pion" "$INTO_WS/unit/b.pion"
+  cat > "$INTO_WS/unit/a.pion" <<'EOF'
+fn run_u(xs : Array[Item]) -> String {
+  let it = xs[0]
+  let k = wrap_into(xs, it.x)
+  it.tag + ":" + k.to_string() + ":" + it.x.to_string()
+}
+pub fn main(w : World) -> Int {
+  let xs : Array[Item] = [Item::{ x: 3, tag: "hello_" + (10 + 2).to_string() }]
+  io_println(w, run_u(xs))
+  0
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/unit" \
+    "$PIONC" build --release -o "$TMP_DIR/w3b_into_unit" "$INTO_WS/unit/a.pion" "$INTO_WS/unit/b.pion"
+  INTO_UNIT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_into_unit")"
+  [ "$INTO_UNIT" = "hello_12:25:3" ] || {
+    echo "FAIL: w3b phase7 unit #into ASan mismatch ($INTO_UNIT)" >&2; exit 1
+  }
+  echo "inc_cas_reg phase7 (#into xpkg + unit Fusion 3/4/chain ASan/LSan) -> $INTO_XPKG / $INTO_UNIT (PASS)"
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1
