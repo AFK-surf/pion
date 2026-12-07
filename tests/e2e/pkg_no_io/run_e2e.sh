@@ -40,7 +40,7 @@ pub fn View::layout(self : View, cols : Int) -> Int {
 ///|
 pub fn render(v : View, ch : Channel[Int]) -> Int {
   let n = v.layout(4)
-  ch.send(n)
+  let _ = ch.send(n)
   n
 }
 PION

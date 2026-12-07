@@ -1,0 +1,1225 @@
+///|
+// =============================================================================
+// Rules 11-13: L_STRING_CONCAT_IN_LOOP, L_RC_STRUCT_CYCLE, L_IGNORED_MUST_CHECK
+// =============================================================================
+//
+// One walk of a function / method / test body (closures get a fresh walk):
+//
+// - L_STRING_CONCAT_IN_LOOP: `s = s + e`, `s = e + s` or `s += e` on a `String`
+//   local declared outside the loop that runs the assignment. Each such
+//   statement copies the whole accumulated string, so the loop is O(N^2).
+//   Not reported: locals declared inside the loop body, an assignment followed
+//   in its own block by an unconditional `return` (runs at most once) or `break`
+//   (runs once per iteration of the next loop out, which is then the one
+//   checked), and closures (their bodies are walked as fresh bodies). At most
+//   one report per (loop, variable).
+//
+// - L_RC_STRUCT_CYCLE: a write that provably closes a cycle of strong RC
+//   references between heap objects named by locals of this body. Never judged
+//   from type definitions (trees and lists are fine); only from the edges this
+//   body itself created:
+//     `let u = S::{ f: v }` / `S::{ f: Some(v) }` / `[v]`   u -> v
+//     `u.f = v` / `u.f = Some(v)` / `u.xs[i] = v`           u -> v
+//     `u.push(v)` / `u.set(k, v)` / `u.xs.push(v)` / ...   u -> v
+//   and reports the write `u -> v` when `v` already reaches `u` (or `v` is `u`).
+//   Only non-`val` structs, `Array`, `FixedArray` and `Map` are nodes: `Weak[T]`,
+//   `Strong[T]`, `.downgrade()` and scalars never make an edge. The edge set is a
+//   must-analysis (only edges that certainly still exist):
+//     * rebinding a name (`let`, `=`, pattern, loop variable, end of a block)
+//       drops every edge of that name;
+//     * a write to `... .f` (or a container mutation of `... .f`) drops every
+//       edge whose path contains `f` from every local (any local may alias it);
+//     * any call that can run user code, or mutate through an untracked root,
+//       drops every edge;
+//     * `if` / `match` keep the edges common to the branches that fall through;
+//       a loop body starts empty, and after the loop the pre-loop edges lose
+//       everything the body could have dropped.
+//
+// - L_IGNORED_MUST_CHECK: an expression statement whose value is dropped while
+//   it is must-check (`lint_is_must_check_expr`). `let _ = <must-check>` and
+//   `<must-check> |> ignore` are the explicit discards: neither this rule nor
+//   L_REDUNDANT_DISCARD reports them.
+
+///|
+/// Must-check values: dropping one silently loses an outcome.
+/// - `ch.send(v)` on a `Channel[T]`: `false` means the channel was closed and
+///   `v` was never delivered;
+/// - any `Result[T, E]`.
+/// Shared by L_IGNORED_MUST_CHECK (reports the bare statement) and
+/// L_REDUNDANT_DISCARD (keeps `let _ = ...` / `|> ignore` of such a value), so
+/// the two rules never disagree on one statement.
+fn lint_is_must_check_expr(tc : TypeChecker, e : Expr) -> Bool {
+  match e {
+    EMethodCall(obj, "send", args, _) if args.length() == 1 =>
+    match tc_expr_ty_get(tc, expr_span(obj)) {
+      Some(TChannel(_)) => return true
+      _ => ()
+    }
+    _ => ()
+  }
+  match tc_expr_ty_get(tc, expr_span(e)) {
+    Some(TResult(_, _)) => true
+    _ => false
+  }
+}
+
+///|
+/// A strong edge `from -> to` stored at field path `path` of `from`
+/// (segments joined by `.`, `[]` for a container element).
+struct AfEdge {
+  from : String
+  path : Array[String]
+  to : String
+}
+
+///|
+struct AfState {
+  mut edges : Array[AfEdge]
+  mut live : Bool
+}
+
+///|
+/// A recorded edge removal, replayed on the pre-loop graph after a loop.
+/// `kind == 0`: every edge; `1`: edges of name `s`; `2`: edges whose path
+/// contains segment `s`.
+struct AfKill {
+  kind : Int
+  s : String
+}
+
+///|
+/// An enclosing loop: `fixed` for `for i in <lit>..<<lit>` (a constant trip
+/// count), `cond` for the `while` / C-style `for` condition.
+struct AfLoop {
+  sp : Span
+  fixed : Bool
+  cond : Option[Expr]
+}
+
+///|
+struct AfCtx {
+  tc : TypeChecker
+  out : Array[Diagnostic]
+  /// Lexical scopes: local name -> loop depth of its declaration.
+  scopes : Array[Map[String, Int]]
+  /// The enclosing loops (index = depth - 1).
+  loops : Array[AfLoop]
+  /// Removals done since the outermost enclosing loop started.
+  mut kills : Array[AfKill]
+  /// `(loop, variable)` pairs already reported by L_STRING_CONCAT_IN_LOOP.
+  reported : Map[String, Bool]
+}
+
+///|
+fn af_copy(st : AfState) -> AfState {
+  AfState::{ edges: st.edges.copy(), live: st.live }
+}
+
+///|
+/// Element segments are `[<literal key>]` or `[]` (any element): `[]` on
+/// either side matches every element segment.
+fn af_path_has(path : Array[String], seg : String) -> Bool {
+  let elem = seg.starts_with("[")
+  for p in path {
+    if p == seg || (elem && p.starts_with("[") && (seg == "[]" || p == "[]")) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Path segment of the element at `key`: `[k]` for an integer or string
+/// literal key, `[]` otherwise.
+fn af_elem_seg(key : Expr) -> String {
+  match key {
+    EInt(v, _) | EInt64(v, _) | EUInt(v, _) | EUInt64(v, _) => "[" + v + "]"
+    EString(v, _) => "[\"" + v + "\"]"
+    _ => "[]"
+  }
+}
+
+///|
+fn af_apply_kill(st : AfState, k : AfKill) -> Unit {
+  if k.kind == 0 {
+    st.edges = []
+    return
+  }
+  let kept : Array[AfEdge] = []
+  for e in st.edges {
+    let hit = if k.kind == 1 {
+      e.from == k.s || e.to == k.s
+    } else {
+      af_path_has(e.path, k.s)
+    }
+    if !hit {
+      kept.push(e)
+    }
+  }
+  st.edges = kept
+}
+
+///|
+fn af_kill(ctx : AfCtx, st : AfState, kind : Int, s : String) -> Unit {
+  let k = AfKill::{ kind, s }
+  af_apply_kill(st, k)
+  if ctx.loops.length() > 0 {
+    ctx.kills.push(k)
+  }
+}
+
+///|
+fn af_havoc(ctx : AfCtx, st : AfState) -> Unit {
+  af_kill(ctx, st, 0, "")
+}
+
+///|
+/// Edge-set intersection: the edges that certainly exist after either path.
+fn af_merge(a : AfState, b : AfState) -> AfState {
+  if !a.live {
+    return af_copy(b)
+  }
+  if !b.live {
+    return af_copy(a)
+  }
+  if a.edges.length() == 0 || b.edges.length() == 0 {
+    return AfState::{ edges: [], live: true }
+  }
+  if af_edges_same(a.edges, b.edges) {
+    return af_copy(a)
+  }
+  let in_b : Map[String, Bool] = Map([])
+  for e in b.edges {
+    in_b.set(af_edge_key(e), true)
+  }
+  let kept : Array[AfEdge] = []
+  for e in a.edges {
+    if in_b.contains(af_edge_key(e)) {
+      kept.push(e)
+    }
+  }
+  AfState::{ edges: kept, live: true }
+}
+
+///|
+/// Most edges one body tracks: past it new edges are dropped (fail open: fewer
+/// edges only means fewer reports), so generated or very long bodies stay linear.
+let AF_MAX_EDGES : Int = 256
+
+///|
+fn af_add_edge(st : AfState, e : AfEdge) -> Unit {
+  if st.edges.length() < AF_MAX_EDGES && !af_has_edge(st, e) {
+    st.edges.push(e)
+  }
+}
+
+///|
+fn af_edge_key(e : AfEdge) -> String {
+  let sb = StringBuilder()
+  sb.write_string(e.from)
+  for p in e.path {
+    sb.write_string("\u{1}")
+    sb.write_string(p)
+  }
+  sb.write_string("\u{0}")
+  sb.write_string(e.to)
+  sb.to_string()
+}
+
+///|
+/// The branches usually leave the edge list untouched: same edges, same order.
+fn af_edges_same(a : Array[AfEdge], b : Array[AfEdge]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i].from != b[i].from || a[i].to != b[i].to || !af_path_eq(a[i].path, b[i].path) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn af_path_eq(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+fn af_has_edge(st : AfState, e : AfEdge) -> Bool {
+  for x in st.edges {
+    if x.from == e.from && x.to == e.to && af_path_eq(x.path, e.path) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// True when `from` reaches `to` over the recorded strong edges.
+fn af_reaches(st : AfState, from : String, to : String) -> Bool {
+  if from == to {
+    return true
+  }
+  let adj : Map[String, Array[String]] = Map([])
+  for e in st.edges {
+    match adj.get(e.from) {
+      Some(xs) => xs.push(e.to)
+      None => adj.set(e.from, [e.to])
+    }
+  }
+  let seen : Map[String, Bool] = Map([])
+  let work = [from]
+  seen.set(from, true)
+  while work.length() > 0 {
+    let n = work.pop().unwrap_or("")
+    match adj.get(n) {
+      Some(xs) => {
+        for t in xs {
+          if !seen.contains(t) {
+            if t == to {
+              return true
+            }
+            seen.set(t, true)
+            work.push(t)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+///|
+/// Heap types whose values are RC objects that can sit on a strong cycle.
+fn af_is_node_ty(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TArray(_) | TFixedArray(_) | TMap(_, _) => true
+    TStruct(sname, _) =>
+    match tc_lookup_struct_info(tc, sname) {
+      Some(si) => !si.decl.is_val
+      None => false
+    }
+    _ => false
+  }
+}
+
+///|
+fn af_is_local(ctx : AfCtx, name : String) -> Bool {
+  af_decl_depth(ctx, name) >= 0
+}
+
+///|
+/// Loop depth at which `name` was declared in this body, or `-1`.
+fn af_decl_depth(ctx : AfCtx, name : String) -> Int {
+  let mut i = ctx.scopes.length() - 1
+  while i >= 0 {
+    match ctx.scopes[i].get(name) {
+      Some(d) => return d
+      None => ()
+    }
+    i = i - 1
+  }
+  -1
+}
+
+///|
+/// `name` when `e` is a local of a node type.
+fn af_node_ident(ctx : AfCtx, e : Expr) -> Option[String] {
+  match e {
+    EIdent(n, sp) =>
+    if af_is_local(ctx, n) {
+      match tc_expr_ty_get(ctx.tc, sp) {
+        Some(t) => if af_is_node_ty(ctx.tc, t) { Some(n) } else { None }
+        None => None
+      }
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+fn af_is_ctor_name(ctx : AfCtx, callee : Expr) -> Bool {
+  match callee {
+    EIdent(n, _) =>
+    (n == "Some" || n == "Ok" || n == "Err") &&
+    !af_is_local(ctx, n) &&
+    !ctx.tc.fns.contains(n) &&
+    !ctx.tc.extern_fns.contains(n)
+    EPath(q, m, _) => (q == "Option" && m == "Some") || (q == "Result" && (m == "Ok" || m == "Err"))
+    _ => false
+  }
+}
+
+///|
+/// Locals of node type that `e` stores by strong reference when it is the value
+/// of a field / element: `v`, `Some(v)`, `Ok(v)`, `Err(v)`, `move v`, and the
+/// elements / fields of a fresh `[...]`, tuple or struct literal.
+fn af_stored_nodes(ctx : AfCtx, e : Expr, acc : Array[String]) -> Unit {
+  match e {
+    EIdent(_, _) =>
+    match af_node_ident(ctx, e) {
+      Some(n) => acc.push(n)
+      None => ()
+    }
+    EMove(x, _) => af_stored_nodes(ctx, x, acc)
+    ECall(callee, args, _) =>
+    if args.length() == 1 && af_is_ctor_name(ctx, callee) {
+      af_stored_nodes(ctx, args[0], acc)
+    }
+    EArrayLit(xs, _) | ETuple(xs, _) => {
+      for x in xs {
+        af_stored_nodes(ctx, x, acc)
+      }
+    }
+    EStructLit(_, _, fields, _) => {
+      for f in fields {
+        af_stored_nodes(ctx, f.value, acc)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Field path of a place rooted at a local: `u.a.b` -> (`u`, [a, b]),
+/// `u.xs[i]` -> (`u`, [xs, []]).
+fn af_place_path(ctx : AfCtx, place : Expr, segs : Array[String]) -> Option[String] {
+  match place {
+    EIdent(n, _) => if af_is_local(ctx, n) { Some(n) } else { None }
+    EField(base, f, _) => {
+      let r = af_place_path(ctx, base, segs)
+      segs.push(f)
+      r
+    }
+    EIndex(base, key, _) => {
+      let r = af_place_path(ctx, base, segs)
+      segs.push(af_elem_seg(key))
+      r
+    }
+    _ => None
+  }
+}
+
+///|
+fn af_root_is_node(ctx : AfCtx, place : Expr) -> Bool {
+  match place {
+    EIdent(_, _) => af_node_ident(ctx, place).is_some()
+    EField(base, _, _) | EIndex(base, _, _) => af_root_is_node(ctx, base)
+    _ => false
+  }
+}
+
+///|
+fn af_cycle_fix() -> String {
+  "make the back edge non-owning: keep the owner in a `Strong[T]` (`Strong::new(v)`) and store `s.downgrade()` (a `Weak[T]`) in the back field, or clear the link before the last owner goes away"
+}
+
+///|
+fn af_cycle_report(ctx : AfCtx, sp : Span, root : String, path : Array[String], v : String) -> Unit {
+  // `p.kids.push(c)` reads as storing into `p.kids`.
+  let n = if path.length() > 0 && path[path.length() - 1].starts_with("[") { path.length() - 1 } else { path.length() }
+  let sb = StringBuilder()
+  sb.write_string(root)
+  let mut i = 0
+  while i < n {
+    sb.write_string(if path[i].starts_with("[") { path[i] } else { "." + path[i] })
+    i = i + 1
+  }
+  let place = sb.to_string()
+  let msg = if v == root {
+    "storing `" + v + "` into `" + place + "` makes `" + root + "` hold a strong reference to itself: it is never freed unless that link is cleared first"
+  } else {
+    "storing `" + v + "` into `" + place + "` closes a strong RC cycle (`" + v + "` already reaches `" + root + "`): none of its objects is freed unless one of the links is cleared first"
+  }
+  ctx.out.push(
+    diag_new(
+      sp,
+      "L_RC_STRUCT_CYCLE",
+      msg,
+      "acyclic strong references (back edges through `Weak[T]`)",
+      "strong RC cycle through `" + root + "` and `" + v + "`",
+      af_cycle_fix(),
+    ),
+  )
+}
+
+///|
+/// Strong write `root.path = <value storing vs>` (`replace`: the place is
+/// overwritten, so the old edges at it are dropped first).
+fn af_store(
+  ctx : AfCtx,
+  st : AfState,
+  place : Expr,
+  vs : Array[String],
+  replace : Bool,
+  sp : Span,
+) -> Unit {
+  let segs : Array[String] = []
+  match af_place_path(ctx, place, segs) {
+    Some(root) => {
+      if replace && segs.length() > 0 {
+        af_kill(ctx, st, 2, segs[segs.length() - 1])
+      }
+      if af_root_is_node(ctx, place) && af_own_path(segs) {
+        let mut reported = false
+        for v in vs {
+          if !reported && af_reaches(st, v, root) {
+            af_cycle_report(ctx, sp, root, segs, v)
+            reported = true
+          }
+          af_add_edge(st, AfEdge::{ from: root, path: segs.copy(), to: v })
+        }
+      }
+    }
+    None =>
+    // Writes through an untracked root (a global, a call result) may reach
+    // any local's objects.
+    af_havoc(ctx, st)
+  }
+}
+
+///|
+/// The place is the root's own field or element (`u.f`, `u.xs`, `u[i]`,
+/// `u.xs[i]`), not a field of another object reached through it
+/// (`u.rt.ready`, `u.xs[i].f`): stores through another object register `u`
+/// with that object (a run queue, a shared group) and are not tracked.
+fn af_own_path(segs : Array[String]) -> Bool {
+  let n = if segs.length() > 0 && segs[segs.length() - 1].starts_with("[") { segs.length() - 1 } else { segs.length() }
+  n == 0 || (n == 1 && !segs[0].starts_with("["))
+}
+
+///|
+fn af_is_inert_ty(t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TUnit => true
+    TString | TStrView | TBytesView | TStringBuilder | TWorld => true
+    _ => false
+  }
+}
+
+///|
+fn af_all_inert(ctx : AfCtx, args : Array[Expr]) -> Bool {
+  for a in args {
+    match tc_expr_ty_get(ctx.tc, expr_span(a)) {
+      Some(t) => if !af_is_inert_ty(t) { return false }
+      None => return false
+    }
+  }
+  true
+}
+
+///|
+/// Effect of a method call on the edge graph (after its operands were walked).
+fn af_method_effect(ctx : AfCtx, st : AfState, obj : Expr, m : String, args : Array[Expr], sp : Span) -> Unit {
+  match tc_expr_ty_get(ctx.tc, expr_span(obj)) {
+    Some(TArray(_)) | Some(TFixedArray(_)) | Some(TMap(_, _)) =>
+    if !af_all_inert(ctx, args) && !(m == "push" || m == "set" || m == "insert" || m == "get" || m == "contains" || m == "contains_key" || m == "index_of") {
+      // Callbacks (`each`, `map`, `sort_by`, ...) can run any code.
+      af_havoc(ctx, st)
+    } else if m == "push" && args.length() == 1 {
+      let vs : Array[String] = []
+      af_stored_nodes(ctx, args[0], vs)
+      af_store(ctx, st, EIndex(obj, EUnit(sp), sp), vs, false, sp)
+    } else if (m == "set" || m == "insert") && args.length() == 2 {
+      // `set` replaces the element at its key; `Array::insert` shifts.
+      let vs : Array[String] = []
+      af_stored_nodes(ctx, args[1], vs)
+      af_store(ctx, st, EIndex(obj, args[0], sp), vs, m == "set", sp)
+    } else if m == "length" || m == "is_empty" || m == "get" || m == "contains" || m == "contains_key" || m == "index_of" || m == "keys" || m == "values" || m == "copy" || m == "to_imm" || m == "join" {
+      ()
+    } else {
+      // `pop`, `remove`, `clear`, `truncate`, `swap`, `sort`, ...: any element may go.
+      af_kill(ctx, st, 2, "[]")
+    }
+    Some(TStrong(_)) | Some(TWeak(_)) => ()
+    Some(t) => if !(af_is_inert_ty(t) && af_all_inert(ctx, args)) { af_havoc(ctx, st) }
+    None => af_havoc(ctx, st)
+  }
+}
+
+///|
+fn af_report_concat(ctx : AfCtx, name : String, sp : Span, depth_limit : Int) -> Unit {
+  let d = af_decl_depth(ctx, name)
+  if d < 0 || d >= depth_limit {
+    return
+  }
+  // The outermost loop that runs the assignment repeatedly without
+  // re-declaring `name`, skipping loops that cannot grow `name` without bound:
+  // a constant trip count, or a condition that reads `name` itself (padding to
+  // a width: `while s.length() < w { s = "0" + s }`).
+  let mut li = d
+  while li < depth_limit {
+    let lp = ctx.loops[li]
+    let bounded = lp.fixed ||
+    (match lp.cond {
+      Some(c) => af_expr_measures(c, name)
+      None => false
+    })
+    if !bounded {
+      break
+    }
+    li = li + 1
+  }
+  if li >= depth_limit {
+    return
+  }
+  let lsp = ctx.loops[li].sp
+  let key = lsp.file + ":" + lsp.line.to_string() + ":" + lsp.col.to_string() + ":" + name
+  if ctx.reported.contains(key) {
+    return
+  }
+  ctx.reported.set(key, true)
+  ctx.out.push(
+    diag_new(
+      sp,
+      "L_STRING_CONCAT_IN_LOOP",
+      "`" + name + "` is a `String` built by `+` inside the loop at line " + lsp.line.to_string() + ": every iteration copies the whole string, O(N^2) in total",
+      "one `StringBuilder` for the whole loop",
+      "`" + name + " = " + name + " + ...` in a loop",
+      "declare `let sb = StringBuilder()` before the loop, call `sb.write_string(...)` in it, and take `sb.to_string()` after it",
+    ),
+  )
+}
+
+///|
+fn af_is_int_lit(e : Expr) -> Bool {
+  match e {
+    EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) => true
+    _ => false
+  }
+}
+
+///|
+/// `e` reads the local `name` (closure bodies are not entered).
+fn af_expr_mentions(e : Expr, name : String) -> Bool {
+  match e {
+    EIdent(n, _) => n == name
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) =>
+    af_expr_mentions(x, name)
+    EBinary(_, l, r, _) | EIndex(l, r, _) => af_expr_mentions(l, name) || af_expr_mentions(r, name)
+    EMethodCall(obj, _, args, _) => af_expr_mentions(obj, name) || af_exprs_mention(args, name)
+    ECall(callee, args, _) => af_expr_mentions(callee, name) || af_exprs_mention(args, name)
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => af_exprs_mention(xs, name)
+    _ => false
+  }
+}
+
+///|
+/// `e` reads `name.length()` or `name.is_empty()`: a loop that grows `name`
+/// to a target size (padding), not by one piece per input element.
+fn af_expr_measures(e : Expr, name : String) -> Bool {
+  match e {
+    EMethodCall(EIdent(n, _), m, args, _) if n == name && args.length() == 0 && (m == "length" || m == "is_empty") =>
+    true
+    EUnary(_, x, _) | EAs(x, _, _) => af_expr_measures(x, name)
+    EBinary(_, l, r, _) => af_expr_measures(l, name) || af_expr_measures(r, name)
+    EMethodCall(obj, _, args, _) => {
+      if af_expr_measures(obj, name) {
+        return true
+      }
+      for a in args {
+        if af_expr_measures(a, name) {
+          return true
+        }
+      }
+      false
+    }
+    ECall(_, args, _) => {
+      for a in args {
+        if af_expr_measures(a, name) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn af_exprs_mention(es : Array[Expr], name : String) -> Bool {
+  for e in es {
+    if af_expr_mentions(e, name) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn af_is_string(ctx : AfCtx, e : Expr) -> Bool {
+  match tc_expr_ty_get(ctx.tc, expr_span(e)) {
+    Some(TString) => true
+    _ => false
+  }
+}
+
+///|
+/// The `EIdent(name)` occurrence at the left end or the right end of a `+` chain.
+fn af_concat_operand(e : Expr, name : String) -> Option[Expr] {
+  match e {
+    EBinary("+", l, r, _) => {
+      let mut x = l
+      while true {
+        match x {
+          EBinary("+", ll, _, _) => x = ll
+          _ => break
+        }
+      }
+      match x {
+        EIdent(n, _) if n == name => return Some(x)
+        _ => ()
+      }
+      match r {
+        EIdent(n, _) if n == name => Some(r)
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn af_has_continue(stmts : Array[Stmt]) -> Bool {
+  for s in stmts {
+    if af_stmt_has_continue(s) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn af_stmt_has_continue(s : Stmt) -> Bool {
+  match s {
+    SContinue(_) => true
+    SExpr(e, _) | SLet(_, _, _, e, _) | SLetTuple(_, _, e, _) | SAssign(_, e, _) | SCompoundAssign(_, _, e, _) | SReturn(Some(e), _) =>
+    af_expr_has_continue(e)
+    SGuard(_, b, _) => af_has_continue(b)
+    _ => false
+  }
+}
+
+///|
+fn af_expr_has_continue(e : Expr) -> Bool {
+  match e {
+    EBlock(b, _) => af_has_continue(b)
+    EIf(_, b, eo, _) =>
+    af_has_continue(b) ||
+    (match eo {
+      Some(x) => af_expr_has_continue(x)
+      None => false
+    })
+    EMatch(_, arms, _) => {
+      for a in arms {
+        if af_expr_has_continue(a.body) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// How many enclosing loops a statement at `stmts[i]` can repeat in:
+/// `-1` when a later statement of its block always returns before the next
+/// iteration, `depth - 1` when one always breaks out of the innermost loop.
+fn af_repeat_depth(stmts : Array[Stmt], i : Int, depth : Int) -> Int {
+  let mut j = i + 1
+  while j < stmts.length() {
+    match stmts[j] {
+      SReturn(_, _) => return -1
+      SBreak(_) => return depth - 1
+      SContinue(_) => return depth
+      s => if af_stmt_has_continue(s) { return depth }
+    }
+    j = j + 1
+  }
+  depth
+}
+
+///|
+fn af_check_concat(ctx : AfCtx, s : Stmt, limit : Int) -> Unit {
+  if limit <= 0 {
+    return
+  }
+  match s {
+    SAssign(EIdent(n, _), rhs, sp) =>
+    match af_concat_operand(rhs, n) {
+      Some(op) => if af_is_string(ctx, op) { af_report_concat(ctx, n, sp, limit) }
+      None => ()
+    }
+    SCompoundAssign("+", EIdent(n, isp), rhs, sp) =>
+    if af_is_string(ctx, rhs) || af_is_string(ctx, EIdent(n, isp)) {
+      af_report_concat(ctx, n, sp, limit)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn af_declare(ctx : AfCtx, st : AfState, name : String) -> Unit {
+  if ctx.scopes.length() > 0 {
+    ctx.scopes[ctx.scopes.length() - 1].set(name, ctx.loops.length())
+  }
+  af_kill(ctx, st, 1, name)
+}
+
+///|
+fn af_declare_pat(ctx : AfCtx, st : AfState, p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => af_declare(ctx, st, n)
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for q in ps {
+        af_declare_pat(ctx, st, q)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn af_unit_ret(t : TypeExpr) -> Bool {
+  match t {
+    TyMissing(_) => true
+    TyName("Unit", _, _) => true
+    TyTuple(ts, _) => ts.length() == 0
+    _ => false
+  }
+}
+
+///|
+fn af_report_must_check(ctx : AfCtx, e : Expr) -> Unit {
+  let is_send = match e {
+    EMethodCall(_, "send", _, _) => true
+    _ => false
+  }
+  let what = if is_send { "`Channel::send` result (`false`: the channel is closed and the value was dropped)" } else { "`Result`" }
+  ctx.out.push(
+    diag_new(
+      expr_span(e),
+      "L_IGNORED_MUST_CHECK",
+      "this " + what + " is silently dropped",
+      "checked value",
+      "ignored " + (if is_send { "`Bool` from `send`" } else { "`Result`" }),
+      if is_send {
+        "check it (`if !ch.send(v) { ... }`), or write `let _ = ch.send(v)` when a closed channel is fine"
+      } else {
+        "handle it with `match` / `?`, or write `let _ = ...` when the error is intentionally ignored"
+      },
+    ),
+  )
+}
+
+///|
+/// An expression whose value is dropped (statement, discarded block tail).
+fn af_walk_dropped(ctx : AfCtx, st : AfState, e : Expr) -> Unit {
+  if lint_is_must_check_expr(ctx.tc, e) {
+    af_report_must_check(ctx, e)
+    af_walk_expr(ctx, st, e)
+    return
+  }
+  match e {
+    EIf(cond, then_s, else_opt, _) => {
+      // `cond is P` binds only for `then_s`.
+      ctx.scopes.push(Map([]))
+      af_walk_expr(ctx, st, cond)
+      let a = af_copy(st)
+      af_walk_block(ctx, a, then_s, false)
+      af_end_scope(ctx, a)
+      match else_opt {
+        Some(ee) => af_walk_dropped(ctx, st, ee)
+        None => ()
+      }
+      let m = af_merge(a, st)
+      st.edges = m.edges
+      st.live = m.live
+    }
+    EMatch(scrut, arms, _) => af_walk_match(ctx, st, scrut, arms, true)
+    EBlock(stmts, _) => af_walk_block(ctx, st, stmts, false)
+    _ => af_walk_expr(ctx, st, e)
+  }
+}
+
+///|
+fn af_walk_match(ctx : AfCtx, st : AfState, scrut : Expr, arms : Array[MatchArm], dropped : Bool) -> Unit {
+  af_walk_expr(ctx, st, scrut)
+  let mut acc = AfState::{ edges: [], live: false }
+  for arm in arms {
+    let a = af_copy(st)
+    ctx.scopes.push(Map([]))
+    af_declare_pat(ctx, a, arm.pat)
+    match arm.guard_expr {
+      Some(ge) => af_walk_expr(ctx, a, ge)
+      None => ()
+    }
+    if dropped {
+      af_walk_dropped(ctx, a, arm.body)
+    } else {
+      af_walk_expr(ctx, a, arm.body)
+    }
+    af_end_scope(ctx, a)
+    if a.live && lint_expr_diverges(ctx.tc, arm.body) {
+      a.live = false
+    }
+    acc = af_merge(acc, a)
+  }
+  if arms.length() > 0 {
+    st.edges = acc.edges
+    st.live = acc.live
+  }
+}
+
+///|
+fn af_end_scope(ctx : AfCtx, st : AfState) -> Unit {
+  match ctx.scopes.pop() {
+    Some(m) => {
+      for n in m.keys() {
+        af_kill(ctx, st, 1, n)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn af_walk_exprs(ctx : AfCtx, st : AfState, es : Array[Expr]) -> Unit {
+  for e in es {
+    af_walk_expr(ctx, st, e)
+  }
+}
+
+///|
+/// A closure body is a separate body: fresh scopes, loops and edges.
+fn af_walk_closure(ctx : AfCtx, params : Array[Param], ret : TypeExpr, body : Array[Stmt], sp : Span) -> Unit {
+  let tail_dropped = match ret {
+    TyMissing(_) =>
+    match tc_expr_ty_get(ctx.tc, sp) {
+      Some(TFn(_, TUnit)) => true
+      _ => false
+    }
+    _ => af_unit_ret(ret)
+  }
+  af_walk_body(ctx.tc, ctx.out, ctx.reported, params, body, tail_dropped)
+}
+
+///|
+fn af_walk_expr(ctx : AfCtx, st : AfState, e : Expr) -> Unit {
+  match e {
+    EMethodCall(obj, m, args, sp) => {
+      af_walk_expr(ctx, st, obj)
+      af_walk_exprs(ctx, st, args)
+      af_method_effect(ctx, st, obj, m, args, sp)
+    }
+    ECall(callee, xs, _) => {
+      af_walk_expr(ctx, st, callee)
+      af_walk_exprs(ctx, st, xs)
+      if !af_is_ctor_name(ctx, callee) {
+        af_havoc(ctx, st)
+      }
+    }
+    EClosure(ps, ret, body, sp) => af_walk_closure(ctx, ps, ret, body, sp)
+    EIf(cond, then_s, else_opt, _) => {
+      // `cond is P` binds only for `then_s`.
+      ctx.scopes.push(Map([]))
+      af_walk_expr(ctx, st, cond)
+      let a = af_copy(st)
+      af_walk_block(ctx, a, then_s, true)
+      af_end_scope(ctx, a)
+      match else_opt {
+        Some(ee) => af_walk_expr(ctx, st, ee)
+        None => ()
+      }
+      let m = af_merge(a, st)
+      st.edges = m.edges
+      st.live = m.live
+    }
+    EMatch(scrut, arms, _) => af_walk_match(ctx, st, scrut, arms, false)
+    EBlock(stmts, _) => af_walk_block(ctx, st, stmts, true)
+    EIs(x, pat, _) => {
+      af_walk_expr(ctx, st, x)
+      af_declare_pat(ctx, st, pat)
+    }
+    EScope(l, r, _) | ESpawn(l, r, _) => {
+      af_walk_expr(ctx, st, l)
+      af_walk_expr(ctx, st, r)
+      af_havoc(ctx, st)
+    }
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => af_walk_exprs(ctx, st, xs)
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) => af_walk_expr(ctx, st, x)
+    ENamedArg(_, _, x, _) => af_walk_expr(ctx, st, x)
+    EMutArg(x, _) => {
+      af_walk_expr(ctx, st, x)
+      af_havoc(ctx, st)
+    }
+    EBinary(_, l, r, _) | EIndex(l, r, _) => {
+      af_walk_expr(ctx, st, l)
+      af_walk_expr(ctx, st, r)
+    }
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => af_walk_expr(ctx, st, b)
+        None => ()
+      }
+      for f in fields {
+        af_walk_expr(ctx, st, f.value)
+      }
+    }
+    _ => ()
+  }
+  if st.live && lint_expr_diverges(ctx.tc, e) {
+    st.live = false
+  }
+}
+
+///|
+fn af_walk_loop(ctx : AfCtx, st : AfState, body : Array[Stmt], step : Option[Stmt], lp : AfLoop) -> Unit {
+  let k0 = ctx.kills.length()
+  ctx.loops.push(lp)
+  let b = AfState::{ edges: [], live: true }
+  ctx.scopes.push(Map([]))
+  af_walk_block_ex(ctx, b, body, false, true)
+  match step {
+    Some(s) => af_walk_stmt_at(ctx, b, [s], 0)
+    None => ()
+  }
+  af_end_scope(ctx, b)
+  ctx.loops.pop()
+  let mut i = k0
+  while i < ctx.kills.length() {
+    af_apply_kill(st, ctx.kills[i])
+    i = i + 1
+  }
+  if ctx.loops.length() == 0 {
+    ctx.kills = []
+  }
+}
+
+///|
+fn af_walk_stmt_at(ctx : AfCtx, st : AfState, stmts : Array[Stmt], i : Int) -> Unit {
+  let s = stmts[i]
+  af_check_concat(ctx, s, af_repeat_depth(stmts, i, ctx.loops.length()))
+  match s {
+    SLet(name, _, _, init, _) => {
+      af_walk_expr(ctx, st, init)
+      af_declare(ctx, st, name)
+      af_bind_fresh(ctx, st, name, init)
+    }
+    SLetTuple(names, _, init, _) => {
+      af_walk_expr(ctx, st, init)
+      for n in names {
+        af_declare(ctx, st, n)
+      }
+    }
+    SAssign(lhs, rhs, sp) => {
+      af_walk_expr(ctx, st, rhs)
+      match lhs {
+        EIdent(n, _) => {
+          af_kill(ctx, st, 1, n)
+          af_bind_fresh(ctx, st, n, rhs)
+        }
+        _ => {
+          af_walk_place(ctx, st, lhs)
+          let vs : Array[String] = []
+          af_stored_nodes(ctx, rhs, vs)
+          af_store(ctx, st, lhs, vs, true, sp)
+        }
+      }
+    }
+    SCompoundAssign(_, lhs, rhs, _) => {
+      af_walk_expr(ctx, st, lhs)
+      af_walk_expr(ctx, st, rhs)
+    }
+    SDebugAssert(a, b, _) => {
+      af_walk_expr(ctx, st, a)
+      af_walk_expr(ctx, st, b)
+    }
+    SGuard(cond, else_s, _) => {
+      af_walk_expr(ctx, st, cond)
+      af_walk_block(ctx, af_copy(st), else_s, false)
+    }
+    SWhile(cond, body, sp) => {
+      // `while x is Some(v)` binds `v` afresh in every iteration.
+      let lp = AfLoop::{ sp, fixed: false, cond: Some(cond) }
+      ctx.loops.push(lp)
+      ctx.scopes.push(Map([]))
+      af_walk_expr(ctx, st, cond)
+      ctx.loops.pop()
+      af_walk_loop(ctx, st, body, None, lp)
+      af_end_scope(ctx, st)
+    }
+    SBenchLoop(body, sp) => af_walk_loop(ctx, st, body, None, AfLoop::{ sp, fixed: false, cond: None })
+    SFor(init, cond, step, body, sp) => {
+      ctx.scopes.push(Map([]))
+      af_walk_stmt_at(ctx, st, [init], 0)
+      af_walk_expr(ctx, st, cond)
+      af_walk_loop(ctx, st, body, Some(step), AfLoop::{ sp, fixed: false, cond: Some(cond) })
+      af_end_scope(ctx, st)
+    }
+    SForRange(name, a, b, _, body, sp) => {
+      af_walk_expr(ctx, st, a)
+      af_walk_expr(ctx, st, b)
+      let fixed = af_is_int_lit(a) && af_is_int_lit(b)
+      af_walk_loop_var(ctx, st, [name], body, AfLoop::{ sp, fixed, cond: None })
+    }
+    SForIn(n1, n2, e, body, sp) => {
+      af_walk_expr(ctx, st, e)
+      af_walk_loop_var(ctx, st, [n1, n2], body, AfLoop::{ sp, fixed: false, cond: None })
+    }
+    SReturn(v, _) => {
+      match v {
+        Some(x) => af_walk_expr(ctx, st, x)
+        None => ()
+      }
+      st.live = false
+    }
+    SBreak(_) | SContinue(_) => st.live = false
+    SExpr(e, _) => af_walk_dropped(ctx, st, e)
+  }
+}
+
+///|
+/// A loop whose variables are declared inside the loop (fresh each iteration).
+fn af_walk_loop_var(ctx : AfCtx, st : AfState, names : Array[String], body : Array[Stmt], lp : AfLoop) -> Unit {
+  ctx.loops.push(lp)
+  ctx.scopes.push(Map([]))
+  for n in names {
+    if n != "" && n != "_" {
+      af_declare(ctx, st, n)
+    }
+  }
+  ctx.loops.pop()
+  af_walk_loop(ctx, st, body, None, lp)
+  af_end_scope(ctx, st)
+}
+
+///|
+/// Operands evaluated while computing a place (`a[f(i)] = v`).
+fn af_walk_place(ctx : AfCtx, st : AfState, place : Expr) -> Unit {
+  match place {
+    EField(b, _, _) => af_walk_place(ctx, st, b)
+    EIndex(b, i, _) => {
+      af_walk_place(ctx, st, b)
+      af_walk_expr(ctx, st, i)
+    }
+    EIdent(_, _) => ()
+    other => af_walk_expr(ctx, st, other)
+  }
+}
+
+///|
+/// `name` was just bound to `init`: record the edges of a fresh literal.
+fn af_bind_fresh(ctx : AfCtx, st : AfState, name : String, init : Expr) -> Unit {
+  match tc_expr_ty_get(ctx.tc, expr_span(init)) {
+    Some(t) => if !af_is_node_ty(ctx.tc, t) { return }
+    None => return
+  }
+  match init {
+    EStructLit(_, _, fields, _) => {
+      for f in fields {
+        let vs : Array[String] = []
+        af_stored_nodes(ctx, f.value, vs)
+        for v in vs {
+          if v != name {
+            af_add_edge(st, AfEdge::{ from: name, path: [f.name], to: v })
+          }
+        }
+      }
+    }
+    EArrayLit(xs, _) => {
+      for x in xs {
+        let vs : Array[String] = []
+        af_stored_nodes(ctx, x, vs)
+        for v in vs {
+          if v != name {
+            af_add_edge(st, AfEdge::{ from: name, path: ["[]"], to: v })
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// `tail_dropped`: the last statement's value is discarded (`Unit` context).
+fn af_walk_block(ctx : AfCtx, st : AfState, stmts : Array[Stmt], tail_used : Bool) -> Unit {
+  af_walk_block_ex(ctx, st, stmts, tail_used, false)
+}
+
+///|
+/// `loop_body`: `stmts` is a loop body, where a top-level `s = <expr not
+/// reading s>` starts `s` afresh in every iteration (it then counts as
+/// declared in the loop for the statements after it).
+fn af_walk_block_ex(ctx : AfCtx, st : AfState, stmts : Array[Stmt], tail_used : Bool, loop_body : Bool) -> Unit {
+  ctx.scopes.push(Map([]))
+  let mut i = 0
+  while i < stmts.length() && st.live {
+    match stmts[i] {
+      SExpr(e, _) if tail_used && i == stmts.length() - 1 => af_walk_expr(ctx, st, e)
+      _ => af_walk_stmt_at(ctx, st, stmts, i)
+    }
+    if loop_body {
+      match stmts[i] {
+        SAssign(EIdent(n, _), rhs, _) =>
+        if !af_expr_mentions(rhs, n) && af_decl_depth(ctx, n) >= 0 {
+          ctx.scopes[ctx.scopes.length() - 1].set(n, ctx.loops.length())
+        }
+        _ => ()
+      }
+    }
+    if st.live && lint_stmt_diverges(ctx.tc, stmts[i]) {
+      st.live = false
+    }
+    i = i + 1
+  }
+  af_end_scope(ctx, st)
+}
+
+///|
+fn af_walk_body(
+  tc : TypeChecker,
+  out : Array[Diagnostic],
+  reported : Map[String, Bool],
+  params : Array[Param],
+  body : Array[Stmt],
+  tail_dropped : Bool,
+) -> Unit {
+  let ctx = AfCtx::{ tc, out, scopes: [Map([])], loops: [], kills: [], reported }
+  let st = AfState::{ edges: [], live: true }
+  for p in params {
+    af_declare(ctx, st, p.name)
+  }
+  af_walk_block(ctx, st, body, !tail_dropped)
+}
+
+///|
+/// Entry point: lints one function / method / test body (`ret` is its declared
+/// return type; a test body passes `TyMissing`).
+fn lint_check_antifootguns(
+  tc : TypeChecker,
+  params : Array[Param],
+  ret : TypeExpr,
+  body : Array[Stmt],
+  out : Array[Diagnostic],
+) -> Unit {
+  af_walk_body(tc, out, Map([]), params, body, af_unit_ret(ret))
+}
