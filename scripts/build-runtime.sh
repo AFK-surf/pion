@@ -295,6 +295,10 @@ case "$UNAME_S:$UNAME_M" in
     ;;
 esac
 
+# Disable implicit C floating-point contraction (FMA) across all targets so
+# scalar runtime math matches Wasm32 / x86_64 IEEE-754 rounding bit-for-bit.
+RT_PROBE_FLAGS="${RT_PROBE_FLAGS:+$RT_PROBE_FLAGS }-ffp-contract=off"
+
 for _rt_flag in $RT_PROBE_FLAGS; do
   if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
     RT_FLAGS="$RT_FLAGS $_rt_flag"
