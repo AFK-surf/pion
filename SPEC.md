@@ -682,11 +682,12 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
 - `void*   pion_ptr_alloc(int64_t bytes);` (`ptr_alloc(bytes : Int64) -> Ptr`, zeroed; FFI boundary, always uses libc `calloc` regardless of `PION_RT_*` overrides)
 - `void    pion_ptr_free(void *p);` (`ptr_free(p : Ptr) -> Unit`; FFI boundary, always uses libc `free` so host C `malloc`/`strdup` pointers can be freed safely)
 - Optional custom allocator overrides for `runtime/pion_rt.c` (`PION_RT_MALLOC`, `PION_RT_CALLOC`, `PION_RT_REALLOC`, `PION_RT_FREE`, with optional `-include <hdr>` or `-DPION_RT_ALLOC_HEADER="<hdr>"`, passed via whitespace-split `PION_RT_EXTRA_CFLAGS` — e.g. `PION_RT_EXTRA_CFLAGS='-DPION_RT_ALLOC_HEADER="alloc.h" -DPION_RT_MALLOC=...'`, with globbing disabled and no shell quote-parsing for spaces — to `scripts/build-runtime.sh`): all four must be defined together (partial definition fails at compile time); default expands directly to libc `malloc`/`calloc`/`realloc`/`free` (`0 B` overhead). Applies to C runtime-owned allocations (slab chunks, large RC objects, `Array`/`Bytes`/`StringBuilder`/string-keyed `Map` backings, drop worklist, `scope`/`Channel`/internal scratch); `pion_ptr_alloc`/`pion_ptr_free` (including compiler-emitted value-keyed `Map[K, V]` slot tables, which allocate via `pion_ptr_alloc`/`pion_ptr_free`) and libc `getline` buffers intentionally stay on libc.
-- `void*   pion_ptr_offset(void *p, int64_t off);` (`ptr_offset(p : Ptr, off : Int64) -> Ptr`)
-- `void*   pion_ptr_read_ptr(void *p, int64_t off);` / `void pion_ptr_write_ptr(void *p, int64_t off, void *v);` (`ptr_read_ptr` / `ptr_write_ptr`)
-- `int32_t pion_ptr_read_u8(void *p, int64_t off);` / `void pion_ptr_write_u8(void *p, int64_t off, int32_t v);` (`ptr_read_u8 -> Int` `0..255` / `ptr_write_u8`)
-- `int32_t pion_ptr_read_i32(void *p, int64_t off);` / `void pion_ptr_write_i32(void *p, int64_t off, int32_t v);` (`ptr_read_i32 -> Int` / `ptr_write_i32`)
-- `int64_t pion_ptr_read_i64(void *p, int64_t off);` / `void pion_ptr_write_i64(void *p, int64_t off, int64_t v);` (`ptr_read_i64 -> Int64` / `ptr_write_i64`)
+- Inline raw pointer offset & load/store builtins (inline QBE IR, 0 runtime bytes; `$pion_ptr_*` C symbols remain exported in `libpionrt.a` for C ABI compatibility):
+  - `ptr_offset(p : Ptr, off : Int64) -> Ptr`: returns `NULL` when `p == NULL` on all targets (Native & Wasm32), otherwise `(byte*)p + off` (folds `off == 0` to `p` directly).
+  - `ptr_read_ptr(p : Ptr, off : Int64) -> Ptr` / `ptr_write_ptr(p : Ptr, off : Int64, v : Ptr) -> Unit`
+  - `ptr_read_u8(p : Ptr, off : Int64) -> Int` (zero-extended `0..255`) / `ptr_write_u8(p : Ptr, off : Int64, v : Int) -> Unit` (truncates to low 8 bits)
+  - `ptr_read_i32(p : Ptr, off : Int64) -> Int` (sign-extended) / `ptr_write_i32(p : Ptr, off : Int64, v : Int) -> Unit`
+  - `ptr_read_i64(p : Ptr, off : Int64) -> Int64` / `ptr_write_i64(p : Ptr, off : Int64, v : Int64) -> Unit`
 - `void*   pion_cstr_to_str(void *cstr);` (`cstr_to_str(p : Ptr) -> String`, owned copy; `""` for NULL)
 
 **POSIX TCP & time (explicit `World` first argument; IPv4, `"localhost"` = `127.0.0.1`; `-1` on error with `errno` preserved):**

@@ -3122,7 +3122,7 @@ export function createPionRuntime(options = {}) {
   // --- Raw Pointer FFI ---
   function pion_ptr_alloc(bytes) { return pBig(rawAllocZero(Number(bytes))); }
   function pion_ptr_free(p) { rawFree(pNum(p)); }
-  function pion_ptr_offset(p, off) { return BigInt.asIntN(64, BigInt(p) + BigInt(off)); }
+  function pion_ptr_offset(p, off) { const bp = BigInt(p); return bp === 0n ? 0n : BigInt.asIntN(64, bp + BigInt(off)); }
   function pion_ptr_read_ptr(p, off) { syncViews(); return dv.getBigInt64(pNum(p) + Number(off), true); }
   function pion_ptr_write_ptr(p, off, v) { syncViews(); dv.setBigInt64(pNum(p) + Number(off), BigInt(v), true); }
   function pion_ptr_read_u8(p, off) { syncViews(); return u8[pNum(p) + Number(off)]; }

@@ -4094,4 +4094,103 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match + P5-4B 7-gap & retired-flag regression)"
+# Inline raw pointer semantics & Native/Wasm32 4-mode parity (u8 trunc/zext, i32 sext,
+# unaligned i32/i64/ptr, negative offsets, const/runtime NULL preservation, far ±2^32
+# roundtrip, and pure-read vs write cache coherence around array_data_ptr).
+cat > "$TMP_DIR/ptrsem.pion" <<'PION'
+fn must(c : Bool, msg : String) -> Unit {
+  if !c { panic("FAIL " + msg) }
+}
+fn sum_bytes(p : Ptr, n : Int64) -> Int64 {
+  let mut s = 0L
+  let mut i = 0L
+  while i < n {
+    s = s + ptr_read_u8(p, i).to_int64() * (i + 1L)
+    i = i + 1L
+  }
+  s
+}
+fn rd32(p : Ptr, off : Int64) -> Int { ptr_read_i32(p, off) }
+fn rd64(p : Ptr, off : Int64) -> Int64 { ptr_read_i64(p, off) }
+fn off_of(p : Ptr, off : Int64) -> Ptr { ptr_offset(p, off) }
+pub fn main(world : World) -> Int {
+  let buf = ptr_alloc(128L)
+  ptr_write_u8(buf, 0L, 0x1FF)
+  must(ptr_read_u8(buf, 0L) == 255, "u8 trunc 0x1FF")
+  ptr_write_u8(buf, 1L, -1)
+  must(ptr_read_u8(buf, 1L) == 255, "u8 -1")
+  ptr_write_u8(buf, 2L, 0x80)
+  must(ptr_read_u8(buf, 2L).to_int64() == 128L, "u8 zext 0x80")
+  ptr_write_i32(buf, 4L, -1)
+  must(ptr_read_i32(buf, 4L) == -1, "i32 -1")
+  must(ptr_read_i32(buf, 4L).to_int64() == -1L, "i32 sext to i64")
+  must(ptr_read_u8(buf, 7L) == 255, "i32 high byte")
+  ptr_write_i32(buf, 8L, 0x7FFFFFFF)
+  must(ptr_read_i32(buf, 8L) == 0x7FFFFFFF, "i32 max")
+  ptr_write_i32(buf, 8L, -2147483648)
+  must(ptr_read_i32(buf, 8L).to_int64() == -2147483648L, "i32 min sext")
+  ptr_write_i64(buf, 17L, 0x0102030405060708L)
+  must(ptr_read_i64(buf, 17L) == 0x0102030405060708L, "i64 unaligned 17")
+  must(ptr_read_u8(buf, 17L) == 8 && ptr_read_u8(buf, 24L) == 1, "i64 little endian")
+  ptr_write_i32(buf, 33L, -123456789)
+  must(ptr_read_i32(buf, 33L) == -123456789, "i32 unaligned 33")
+  ptr_write_i64(buf, 41L, -2L)
+  must(ptr_read_i64(buf, 41L) == -2L, "i64 neg unaligned")
+  ptr_write_ptr(buf, 51L, buf)
+  must(ptr_addr(ptr_read_ptr(buf, 51L)) == ptr_addr(buf), "ptr unaligned roundtrip")
+  let q = ptr_offset(buf, 64L)
+  must(ptr_read_i64(q, -47L) == 0x0102030405060708L, "neg off read")
+  ptr_write_i32(q, -4L, 77)
+  must(ptr_read_i32(buf, 60L) == 77, "neg off write")
+  must(ptr_addr(ptr_offset(q, -64L)) == ptr_addr(buf), "offset back to base")
+  must(ptr_is_null(ptr_offset(ptr_null(), 32L)), "null + 32")
+  must(ptr_is_null(ptr_offset(ptr_null(), 0L)), "null + 0")
+  must(ptr_is_null(off_of(ptr_null(), rd64(buf, 41L))), "null + runtime -2")
+  must(ptr_addr(off_of(buf, 0L)) == ptr_addr(buf), "p + runtime 0")
+  must(ptr_addr(ptr_offset(buf, 0L)) == ptr_addr(buf), "p + 0")
+  let mut k = 0L
+  while k < 16L {
+    ptr_write_u8(buf, 64L + k, (k * 13L).to_int())
+    k = k + 1L
+  }
+  let s = sum_bytes(ptr_offset(buf, 64L), 16L)
+  must(rd32(buf, 60L) == 77, "rd32 runtime")
+  let far = ptr_offset(buf, 4294967296L)
+  must(ptr_addr(ptr_offset(far, -4294967296L)) == ptr_addr(buf), "far roundtrip")
+  let xs : Array[Int] = [10, 20, 30, 40]
+  let dp = array_data_ptr(xs)
+  let a0 = xs[1]
+  let r0 = ptr_read_i32(dp, 8L)
+  let a1 = xs[1]
+  must(a0 == a1, "arr idx stable around pure read")
+  ptr_write_i32(dp, 8L, 99)
+  let a2 = xs[2]
+  must(a2 == 99, "write visible")
+  io_println(world, "s=" + s.to_string() + " r0=" + r0.to_string() + " a2=" + a2.to_string())
+  ptr_free(buf)
+  0
+}
+PION
+WANT_PTRSEM="s=17680 r0=30 a2=99"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  PTR_BIN="$TMP_DIR/ptrsem_${MODE}"
+  PION_CACHE_DIR="$TMP_DIR/cas_ptrsem_${MODE}" "$PIONC" build $FLAG -o "$PTR_BIN" "$TMP_DIR/ptrsem.pion"
+  GOT_PTR="$("$PTR_BIN" | tr -d '\r')"
+  if [ "$GOT_PTR" != "$WANT_PTRSEM" ]; then
+    echo "FAIL: ptrsem native $MODE mismatch: got=$GOT_PTR want=$WANT_PTRSEM" >&2
+    exit 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    PTR_WASM="$TMP_DIR/ptrsem_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_ptrsemw_${MODE}" "$PIONC" build $FLAG --target wasm32 -o "$PTR_WASM" "$TMP_DIR/ptrsem.pion"
+    GOT_PTRW="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PTR_WASM" | tr -d '\r')"
+    if [ "$GOT_PTRW" != "$WANT_PTRSEM" ]; then
+      echo "FAIL: ptrsem wasm32 $MODE mismatch: got=$GOT_PTRW want=$WANT_PTRSEM" >&2
+      exit 1
+    fi
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match + P5-4B 7-gap & retired-flag + Track 2B-1 inline ptrsem parity)"
