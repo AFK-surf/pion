@@ -1,6 +1,3 @@
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -6755,8 +6752,7 @@ PION_GRP(simd) PION_MINSIZE void pion_simd_i8_mv(
 }
 
 PION_GRP(simd) static PION_NOINLINE PION_MINSIZE float pion_simd_f32_tail(
-    float *pd, const float *pa, const float *pb, int32_t i, int32_t len, float s, int32_t op) {
-    float sum = 0.0f;
+    float *pd, const float *pa, const float *pb, int32_t i, int32_t len, float s, int32_t op, float sum) {
     for (; i < len; i++) {
         if (op == 0) sum += pd[i] * pa[i];
         else if (op == 1) pd[i] += s * pa[i];
@@ -6779,6 +6775,7 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
     float sum = 0.0f;
 #if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
     int32_t n4 = len & ~3;
+    int32_t n8 = len & ~7;
 #if defined(__aarch64__)
     float32x4_t vs = vdupq_n_f32(s);
     float32x4_t acc = vdupq_n_f32(0.0f);
@@ -6790,8 +6787,13 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
 #define PION_NO_UNROLL
 #endif
     if (op == 0) {
-        PION_NO_UNROLL for (; i < n4; i += 4)
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        PION_NO_UNROLL for (; i < n8; i += 8) {
             acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i)));
+            acc1 = vaddq_f32(acc1, vmulq_f32(vld1q_f32(pd + i + 4), vld1q_f32(pa + i + 4)));
+        }
+        if (i < n4) { acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i))); i += 4; }
+        acc = vaddq_f32(acc, acc1);
     }
     else if (op == 1) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vaddq_f32(vld1q_f32(pd + i), vmulq_f32(vs, vld1q_f32(pa + i)))); }
     else if (op == 2) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
@@ -6818,7 +6820,15 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
 #else
     __m128 vs = _mm_set1_ps(s);
     __m128 acc = _mm_setzero_ps();
-    if (op == 0) { for (; i < n4; i += 4) acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); }
+    if (op == 0) {
+        __m128 acc1 = _mm_setzero_ps();
+        for (; i < n8; i += 8) {
+            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)));
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(pd + i + 4), _mm_loadu_ps(pa + i + 4)));
+        }
+        if (i < n4) { acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); i += 4; }
+        acc = _mm_add_ps(acc, acc1);
+    }
     else if (op == 1) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)))); }
     else if (op == 2) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
     else if (op == 3) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
@@ -6830,7 +6840,7 @@ PION_GRP(simd) static PION_HOT float pion_simd_f32_kernel(
     sum = _mm_cvtss_f32(_mm_add_ss(p01_23, _mm_movehl_ps(p01_23, p01_23)));
 #endif
 #endif
-    if (i < len) sum += pion_simd_f32_tail(pd, pa, pb, i, len, s, op);
+    if (i < len) sum = pion_simd_f32_tail(pd, pa, pb, i, len, s, op, sum);
     return sum;
 }
 
