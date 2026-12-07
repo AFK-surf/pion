@@ -3646,4 +3646,56 @@ test "erased_poly_skip_closure_no_dangling_calls" {
   assert_true(!app_res.ssa.contains("call $pion_pkg_uipkg_m_Nav__cmp_p("), "app must not call erased-poly Nav::cmp_p")
   assert_true(app_res.ssa.contains("Nav__made_map__"), "app must define monomorphized Nav::made_map")
   assert_true(app_res.ssa.contains("Nav__wrap_cmp__"), "app must define monomorphized Nav::wrap_cmp")
+
+  // 5. Deep generic call chain (> 16 hops) diamond DAG (`c0` -> `a10..a17` AND `c0` -> `k0` -> `a1..a17`)
+  //    must be order-independent (no `call_depth` truncation causing dangling `call $pion_fn_k0`) AND
+  //    generic fn value reference (`let f = km; f(...)`) must also skip erased-poly caller.
+  let chain_src =
+    #|fn a17[T](x : T) -> T { x }
+    #|fn a16[T](x : T) -> T { a17(x) }
+    #|fn a15[T](x : T) -> T { a16(x) }
+    #|fn a14[T](x : T) -> T { a15(x) }
+    #|fn a13[T](x : T) -> T { a14(x) }
+    #|fn a12[T](x : T) -> T { a13(x) }
+    #|fn a11[T](x : T) -> T { a12(x) }
+    #|fn a10[T](x : T) -> T { a11(x) }
+    #|fn a9[T](x : T) -> T { a10(x) }
+    #|fn a8[T](x : T) -> T { a9(x) }
+    #|fn a7[T](x : T) -> T { a8(x) }
+    #|fn a6[T](x : T) -> T { a7(x) }
+    #|fn a5[T](x : T) -> T { a6(x) }
+    #|fn a4[T](x : T) -> T { a5(x) }
+    #|fn a3[T](x : T) -> T { a4(x) }
+    #|fn a2[T](x : T) -> T { a3(x) }
+    #|fn a1[T](x : T) -> T { a2(x) }
+    #|fn k0[T](x : T) -> T { a1(x) }
+    #|pub fn c0[T](x : T) -> T {
+    #|  let y = a10(x)
+    #|  k0(y)
+    #|}
+    #|fn km[T](x : T, k : String) -> Int {
+    #|  let _ = x
+    #|  let m : Map[String, Int] = Map([(k, 7)])
+    #|  match m.get(k) {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+    #|pub fn via_fnval[T](x : T, k : String) -> Int {
+    #|  let f = km
+    #|  f(x, k)
+    #|}
+    #|pub fn use_all() -> Int {
+    #|  let v = c0(10L)
+    #|  let w = via_fnval(v, "a")
+    #|  w + v.to_int()
+    #|}
+  let ch_cr = check_source_files_full("chainpkg", ["chain.pion"], [chain_src])
+  assert_true(ch_cr.diagnostics.length() == 0, check_result_to_json(ch_cr.diagnostics))
+  let ch_res = emit_qbe_package_with_tc_target(ch_cr.pkg, ch_cr.tc, false, "")
+  assert_true(ch_res.ssa.contains("function l $pion_fn_k0("), "k0 must be defined (no call_depth cutoff)")
+  assert_true(ch_res.ssa.contains("export function l $pion_fn_c0("), "c0 must be defined cleanly")
+  assert_true(!ch_res.ssa.contains("call $pion_fn_km("), "km must not be called as erased-poly")
+  assert_true(!ch_res.ssa.contains("function w $pion_fn_via_fnval("), "via_fnval must skip erased-poly when referencing Map-using fn value km")
+  assert_true(ch_res.ssa.contains("pion_fn_via_fnval__"), "use_all must monomorphize via_fnval[Int64]")
 }
