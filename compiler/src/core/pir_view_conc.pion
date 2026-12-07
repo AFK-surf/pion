@@ -97,7 +97,7 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
     TChannel(_) =>
       if nargs == 0 && (m == "recv" || m == "try_recv" || m == "close") {
         "Pion.Channel." + m
-      } else if nargs == 1 && (m == "send" || m == "recv_timeout") {
+      } else if nargs == 1 && (m == "send" || m == "recv_timeout") || nargs == 2 && m == "try_drain" {
         "Pion.Channel." + m
       } else {
         ""
@@ -261,7 +261,7 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
     if nargs == 2 {
       return m == "send" || m == "recv_timeout"
     }
-    return false
+    return nargs == 3 && m == "try_drain"
   }
   if starts_with_str(name, "Pion.Mutex.") {
     let m = slice_str(name, 11, name.length())
@@ -593,6 +593,17 @@ fn pir_emit_view_conc_builtin(
         let r = qbe_tmp(g)
         qbe_emit(g, r + " =l loadl " + res_slot)
         qval(r, TOption(raw_elem))
+      } else if m == "try_drain" {
+        // Packed `Result[Int, Unit]`: Ok(n) = zext n, Err(()) = 1 << 32 = zext(-1) + 1.
+        let dst_l = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
+        let max_l = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
+        let rc_w = qbe_tmp(g)
+        let (u, neg, r) = (qbe_tmp(g), qbe_tmp(g), qbe_tmp(g))
+        qbe_emit(g, rc_w + " =w call $pion_chan_try_drain(l " + obj_val + ", l " + dst_l + ", l " + max_l + ")")
+        qbe_emit(g, u + " =l extuw " + rc_w)
+        qbe_emit(g, neg + " =l csltw " + rc_w + ", 0")
+        qbe_emit(g, r + " =l add " + u + ", " + neg)
+        qval(r, TResult(TInt, TUnit))
       } else if m == "try_recv" || m == "recv_timeout" {
         let ms_l = if m == "recv_timeout" {
           qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))

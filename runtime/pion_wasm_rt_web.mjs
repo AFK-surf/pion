@@ -998,6 +998,23 @@ export function createPionRuntime(opts = {}) {
     su32(p + 8, (hd + 1) & (bc - 1)); su32(p, len - 1);
     if (op) s64(op, v); return 1;
   }
+  function pion_chan_try_drain(ch, a, maxN) {
+    const p = pNum(ch), mx = BigInt(maxN); sync();
+    if (!p || mx <= 0n) return 0;
+    const len = gu32(p); if (len === 0) return g32(p + 20) !== 0 ? -1 : 0;
+    const n = mx < BigInt(len) ? Number(mx) : len, ap = pNum(a);
+    for (let i = 0; i < n; i++) {
+      sync(); const bc = gu32(p + 4), hd = gu32(p + 8), v = g64(gu32(p + 16) + (hd << 3));
+      su32(p + 8, (hd + 1) & (bc - 1)); su32(p, len - 1 - i);
+      const st = g32(ap + 20); if (st < 16) { pion_arr_push_owned(a, v); continue; }
+      const l = Number(g64(ap)); arrEnsure(ap, l + 1); sync();
+      const ep = Number(g64(ap + 24)) + l * st, sp = pNum(v), mask = g32(ap + 16);
+      u8.copyWithin(ep, sp, sp + st); s64(ap, l + 1);
+      for (let k = 0; k < st >> 3; k++) { const f = g64(ep + k * 8); if (((mask >> k) & 1) && f !== 0n) pion_rc_inc(f); }
+      pion_rc_dec(v);
+    }
+    return n;
+  }
   function pion_chan_close(ch) { const p = pNum(ch); if (p) { sync(); s32(p + 20, 1); } }
   function pion_mutex_new(initVal, valIsObj) {
     const o = pion_alloc(16, TAG_MUTEX, 0n), p = pNum(o);
@@ -1131,7 +1148,7 @@ export function createPionRuntime(opts = {}) {
       pion_map_new, pion_map_new_int, pion_map_len, pion_map_set, pion_map_has,
       pion_map_get, pion_map_try_get, pion_map_remove, pion_map_clear, pion_map_copy, pion_map_keys,
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
       pion_tcp_shutdown_write: () => -1,
       pion_poll_wakeup_open: () => -1n,
       pion_poll_wakeup_signal: () => 0,
