@@ -958,16 +958,57 @@ export function createPionRuntime(options = {}) {
       if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
       return base + 8;
     }
-    const allocSz = need > 512 && hasSharedLargeFree
-      ? (() => {
-          const target = need - 16;
-          let p = 512;
-          while (p < target && p < 0x80000000) p *= 2;
-          const tq = (p >>> 1) + (p >>> 2);
-          return (target <= tq ? tq : p) + 16;
-        })()
-      : (cls >= 0 ? FREE_CLASSES[cls] : roundLargeSize(need));
-    if (need > 512 && hasSharedLargeFree) {
+    const isHuge = need > 196624 && hasSharedLargeFree;
+    const allocSz = isHuge
+      ? (((need + 4095) & ~4095) >>> 0)
+      : (need > 512 && hasSharedLargeFree
+          ? (() => {
+              const target = need - 16;
+              let p = 512;
+              while (p < target && p < 0x80000000) p *= 2;
+              const tq = (p >>> 1) + (p >>> 2);
+              return (target <= tq ? tq : p) + 16;
+            })()
+          : (cls >= 0 ? FREE_CLASSES[cls] : roundLargeSize(need)));
+    if (isHuge) {
+      let prev = 0;
+      let cur = dv.getUint32(slabCtl + 276, true);
+      let bestPrev = 0;
+      let bestCur = 0;
+      let bestSz = 0xFFFFFFFF;
+      while (cur !== 0) {
+        const blkSz = dv.getUint32(cur, true);
+        if (blkSz >= allocSz && blkSz < bestSz) {
+          bestPrev = prev;
+          bestCur = cur;
+          bestSz = blkSz;
+          if (blkSz === allocSz) break;
+        }
+        prev = cur;
+        cur = dv.getUint32(cur + 8, true);
+      }
+      if (bestCur !== 0) {
+        const rem = (bestSz - allocSz) >>> 0;
+        if (rem >= 200704) {
+          dv.setUint32(bestCur, rem, true);
+          const allocBase = (bestCur + rem) >>> 0;
+          dv.setUint32(allocBase, allocSz, true);
+          dv.setUint32(allocBase + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+          return allocBase + 8;
+        }
+        const nextPtr = dv.getUint32(bestCur + 8, true);
+        if (bestPrev !== 0) {
+          dv.setUint32(bestPrev + 8, nextPtr, true);
+        } else {
+          dv.setUint32(slabCtl + 276, nextPtr, true);
+        }
+        dv.setUint32(bestCur, bestSz, true);
+        dv.setUint32(bestCur + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(bestSz, backingTag);
+        return bestCur + 8;
+      }
+    } else if (need > 512 && hasSharedLargeFree) {
       const clsPay = (allocSz - 16) >>> 0;
       const msb = 31 - Math.clz32(clsPay);
       const bucket = ((msb - 9) << 1) | ((clsPay >>> (msb - 1)) & 1);
@@ -995,10 +1036,15 @@ export function createPionRuntime(options = {}) {
       const missing = hp + allocSz - heapEnd;
       const curPages = heapEnd >>> 16;
       const minGrow = Math.ceil(missing / PAGE_SIZE);
-      const expGrow = Math.min(curPages >>> 1, 512);
-      const maxAllowed = Math.max(0, 65535 - curPages);
-      const targetGrow = Math.max(16, minGrow, expGrow);
-      const growPages = minGrow > maxAllowed ? minGrow : Math.min(maxAllowed, targetGrow);
+      let growPages;
+      if (isHuge) {
+        growPages = minGrow;
+      } else {
+        const expGrow = Math.min(curPages >>> 1, 32);
+        const maxAllowed = Math.max(0, 65535 - curPages);
+        const targetGrow = Math.max(16, minGrow, expGrow);
+        growPages = minGrow > maxAllowed ? minGrow : Math.min(maxAllowed, targetGrow);
+      }
       memory.grow(growPages);
       syncViews();
       if (prof) prof.updateReserved(memory.buffer.byteLength);
@@ -1030,8 +1076,70 @@ export function createPionRuntime(options = {}) {
     if (allocSz < 16 || base + allocSz > hp) return;
     dv.setUint32(base + 4, FREE_MAGIC, true);
     if (prof && !isManaged) prof.onBackingFree(allocSz);
+    if (hasSharedLargeFree && allocSz >= 200704 && (allocSz & 4095) === 0) {
+      let mBase = base >>> 0;
+      let mSz = allocSz >>> 0;
+      let pprev = 0;
+      let prev = 0;
+      let cur = dv.getUint32(slabCtl + 276, true);
+      while (cur !== 0 && cur < mBase) {
+        pprev = prev;
+        prev = cur;
+        cur = dv.getUint32(cur + 8, true);
+      }
+      let mergedPrev = false;
+      if (prev !== 0) {
+        const prevSz = dv.getUint32(prev, true);
+        if (((prev + prevSz) >>> 0) === mBase) {
+          mBase = prev;
+          mSz = (prevSz + mSz) >>> 0;
+          mergedPrev = true;
+        }
+      }
+      if (cur !== 0 && ((mBase + mSz) >>> 0) === cur) {
+        mSz = (mSz + dv.getUint32(cur, true)) >>> 0;
+        cur = dv.getUint32(cur + 8, true);
+      }
+      if (((mBase + mSz) >>> 0) === hp) {
+        setHeapPtr(mBase);
+        if (mergedPrev) {
+          if (pprev !== 0) dv.setUint32(pprev + 8, cur, true);
+          else dv.setUint32(slabCtl + 276, cur, true);
+        } else if (prev !== 0) {
+          dv.setUint32(prev + 8, cur, true);
+        } else {
+          dv.setUint32(slabCtl + 276, cur, true);
+        }
+        return;
+      }
+      dv.setUint32(mBase, mSz, true);
+      dv.setUint32(mBase + 8, cur, true);
+      if (!mergedPrev) {
+        if (prev !== 0) dv.setUint32(prev + 8, mBase, true);
+        else dv.setUint32(slabCtl + 276, mBase, true);
+      }
+      return;
+    }
     if (base + allocSz === hp) {
-      setHeapPtr(base);
+      let newHp = base >>> 0;
+      if (hasSharedLargeFree) {
+        let cur = dv.getUint32(slabCtl + 276, true);
+        if (cur !== 0) {
+          let prev = 0;
+          while (true) {
+            const nxt = dv.getUint32(cur + 8, true);
+            if (nxt === 0) break;
+            prev = cur;
+            cur = nxt;
+          }
+          if (((cur + dv.getUint32(cur, true)) >>> 0) === newHp) {
+            newHp = cur;
+            if (prev !== 0) dv.setUint32(prev + 8, 0, true);
+            else dv.setUint32(slabCtl + 276, 0, true);
+          }
+        }
+      }
+      setHeapPtr(newHp);
       return;
     }
     const cls = getFreeClassIdx(allocSz);
