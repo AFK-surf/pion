@@ -724,7 +724,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p130_real_workload_data_opts/run_e2e.s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC"
 PION_SHARD=0/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC"
 PION_SHARD=3/5 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC"
-# P145: P2-1 Strangler-Fig PIR -> QBE differential parity across PION_PIR=0/1 x dev/--release (native) + Wasm32 (early-return inlining, packed <=8B val struct/Tuple, unit enum 1-based niche ABI, jtbl/BST/LIte switches, rotate fusion, Float::abs sNaN bit parity, bottom-tested loops, integer div/rem/shifts).
+# P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j4b_pkg_alias/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
@@ -921,7 +921,7 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p134_qbe_soundness/run_e2e.sh" "$PIONC
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC"
-# Track P3b: explicit single-symbol `pub use pkg::Symbol [as Alias]` re-exports across a 4-package chain (PIR, PION_PIR=0, --release, Wasm32, strict stubs, fmt/lint/query, negatives).
+# Track P3b: explicit single-symbol `pub use pkg::Symbol [as Alias]` re-exports across a 4-package chain (dev, --release, Wasm32, strict stubs, fmt/lint/query, negatives).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_pub_use/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_ror_bitops/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_compact_4b_arr/run_e2e.sh" "$PIONC"

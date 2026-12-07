@@ -50,8 +50,6 @@ for PROG in variant tuple fixed; do
     [ "$MODE" = "release" ] && FLAG="--release"
     BASE="$TMP_DIR/${PROG}_$MODE"
     "$PIONC" build $FLAG -o "$BASE" "$@"
-    PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$BASE.ssa" "$@"
-    python3 -E "$DIR/check.py" "$PROG" "$MODE" "$BASE.ssa"
     set +e
     # Compare the program's own streams only: the shell's "Aborted" notice
     # for a signalled child stays out of $BASE.err.

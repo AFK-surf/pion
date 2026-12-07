@@ -21,28 +21,6 @@ fn pir_fn_ref_is_nongeneric(g : QbeGen, lg : LG, key : String) -> Bool {
 }
 
 ///|
-fn pir_fn_ref_ok(g : QbeGen, lg : LG, key : String, fty : Ty) -> Bool {
-  if !pir_ty_ok(g, fty) { return false }
-  match pir_lookup_citem_fn(g, lg, key) {
-    Some((cpkg, _, _, fi)) => {
-      let fd = fi.decl
-      if fd.params.length() != fi.param_tys.length() { return false }
-      let mut i = 0
-      while i < fd.params.length() {
-        if fd.params[i].is_mut { return false }
-        i = i + 1
-      }
-      if cpkg != g.tc.pkg_name && !fd.is_pub && !qbe_pkg_exports_internals(g, cpkg) { return false }
-      if fd.type_params.length() > 0 || fd.type_bounds.length() > 0 {
-        return true
-      }
-      match pir_resolve_citem(g, lg, key, [], []) { Some(_) => true; None => false }
-    }
-    None => false
-  }
-}
-
-///|
 /// Emits a canonical named function reference (`LFnRef`) via shared `qbe_emit_fn_value`.
 fn pir_emit_fn_ref(pe : PirEmit, key : String, sp : Span, fn_ty : Ty) -> QbeVal {
   let g = pe.g
@@ -67,36 +45,6 @@ fn pir_emit_fn_ref(pe : PirEmit, key : String, sp : Span, fn_ty : Ty) -> QbeVal 
     (qbe_ext_fn_sym(cpkg, fd.name), "ef", qbe_mangle_qual_sym(cpkg + "::" + fd.name))
   }
   qbe_emit_fn_value(g, qfi, base_sym, wrap_kind, wrap_name, decl_pkg, Some(fn_ty), sp)
-}
-
-///|
-fn pir_closure_ok(
-  g : QbeGen,
-  lg : LG,
-  ps : Array[(String, Ty)],
-  rty : Ty,
-  caps : Array[(String, Ty)],
-  body : LBlock,
-  fty : Ty,
-) -> Bool {
-  if !pir_ty_ok(g, fty) || !pir_ty_ok(g, rty) {
-    return false
-  }
-  let mut i = 0
-  while i < ps.length() {
-    if !pir_ty_ok(g, ps[i].1) {
-      return false
-    }
-    i = i + 1
-  }
-  i = 0
-  while i < caps.length() {
-    if !pir_ty_ok(g, caps[i].1) {
-      return false
-    }
-    i = i + 1
-  }
-  pir_block_ok(g, lg, body, [false, false], false)
 }
 
 ///|
@@ -249,9 +197,7 @@ fn pir_add_noescape_cand(
   if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 {
     return
   }
-  if !pir_fn_has_fn_param(finfo) ||
-    !tc_pir_checked_fn_contains(g.tc, fd.span) ||
-    !pir_fn_sig_eligible(g, fd, finfo) {
+  if !pir_fn_has_fn_param(finfo) || !tc_pir_checked_fn_contains(g.tc, fd.span) {
     return
   }
   let item = if fd.receiver_type.length() > 0 {
@@ -1439,7 +1385,7 @@ fn pir_emit_closure_call(
       AVal(ae) => {
         let av = pir_emit_expr_borrowed(pe, ae, temps)
         let pty = if i < ptys.length() { ptys[i] } else { av.ty }
-        l_args.push(qbe_as_l(g, qval(qbe_coerce_val(g, av, pty), pty)))
+        l_args.push(qbe_as_l(g, qval(pir_coerce_borrowed(pe, av, pty, temps), pty)))
       }
       AMut(_) => ()
     }
@@ -1463,6 +1409,15 @@ fn pir_emit_closure_call(
   sb.write_string(")")
   qbe_emit(g, sb.to_string())
   pir_drop_temps(pe, temps)
-  let res = qbe_from_l(g, res_l, ret_ty)
+  let clo_ret = match cv.ty {
+    TFn(_, rt) =>
+      match rt {
+        TError => ret_ty
+        _ => rt
+      }
+    _ => ret_ty
+  }
+  let res0 = qbe_from_l(g, res_l, clo_ret)
+  let res = qbe_coerce_val(g, qval(res0, clo_ret), ret_ty)
   qval(res, ret_ty)
 }

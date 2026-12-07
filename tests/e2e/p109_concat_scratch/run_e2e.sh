@@ -31,45 +31,11 @@ check() {
   echo "p109 $1 ok"
 }
 
-# 1. SSA shape + native dev / --release output
+# 1. Native dev / --release output
 for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
   "$PIONC" build $FLAG -o "$TMP_DIR/p109_$MODE" "$SRC"
-  PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" "$SRC"
-  python3 - "$TMP_DIR/$MODE.ssa" "$MODE" <<'PYEOF'
-import re, sys
-ir, mode = open(sys.argv[1]).read(), sys.argv[2]
-funcs = {
-    m.group(1): m.group(0)
-    for m in re.finditer(r'^(?:export )?function [^\n]*\$pion_fn_(\w+)\([^\n]*\{.*?^\}', ir, re.M | re.S)
-}
-def body(name):
-    assert name in funcs, f"{mode}: $pion_fn_{name} missing (got {sorted(funcs)})"
-    return funcs[name]
-heap = ('$pion_int_to_str', '$pion_i64_to_str')
-want = {'hot3': 2, 'hot4': 2, 'hot5': 3, 'hot6': 3, 'hot7': 5, 'hot8': 4,
-        'same_recv': 4, 'method_recv': 3, 'ordered': 3, 'try_join': 2}
-for name, n in want.items():
-    b = body(name)
-    got = b.count('call $pion_strbuf_push_int(')
-    assert got == n, f"{mode}: {name} has {got} stack-formatted parts, want {n}"
-    for h in heap:
-        assert h not in b, f"{mode}: {name} still calls {h}"
-    assert b.count('call $pion_str_concat_n(') == 1, f"{mode}: {name} is not one concat_n chain"
-# Fallbacks: > 8 parts and trait dispatch keep the original lowering.
-w9 = body('wide9')
-assert '$pion_strbuf_push_int' not in w9 and w9.count('call $pion_int_to_str(') == 5, f"{mode}: wide9 must use heap temporaries"
-assert '$pion_strbuf_push_int' not in body('wrap__mono_Int'), f"{mode}: trait-dispatched to_string was rewritten"
-# Unsigned receivers (shifts with an `Int` count, `as` casts) keep their own
-# lowering: never `extsw`-truncated into the signed stack formatter. A generic
-# return (`id(..)`) or a trait method on `Int` returning a struct is probed as
-# `Int` but evaluates to another type: the heap fallback formats it once.
-for name in ('shr_u64', 'unsigned_parts', 'effect_u64', 'closure_u64', 'generic_u64', 'trait_ret'):
-    assert '$pion_strbuf_push_int' not in body(name), f"{mode}: unsigned receiver in {name} was stack-formatted"
-assert 'u64s_big' in body('shr_u64'), f"{mode}: shr_u64 lost the UInt64 to_string lowering"
-print(f"p109 {mode} SSA ok ({len(want)} stack-formatted chains, 8 fallbacks)")
-PYEOF
   "$TMP_DIR/p109_$MODE" > "$TMP_DIR/$MODE.out"
   check "native $MODE" "$TMP_DIR/$MODE.out"
 done

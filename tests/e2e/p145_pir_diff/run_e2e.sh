@@ -1,10 +1,9 @@
 #!/bin/sh
-# P145 E2E: Differential parity gate for P2-1 Strangler-Fig PIR -> QBE (`pir_qbe.pion`).
-# Compiles a comprehensive pilot corpus across ALL 4 native modes
-# (`PION_PIR=0/1` x `dev`/`--release`) plus Wasm32 (`PION_PIR=0/1` `--release`)
-# and asserts:
-#   1. `PION_PIR_STATS=1` confirms PIR actually compiled the pilot functions (hits >= 15);
-#   2. Every native and Wasm32 output matches byte-for-byte across PIR=0 and PIR=1
+# P145 E2E: End-to-end PIR -> QBE (`pir_qbe.pion`) parity gate across
+# native `dev`, native `--release`, and Wasm32 `--release`.
+# Asserts:
+#   1. `PION_PIR_STATS=1` confirms PIR compiled all pilot functions (hits >= 15);
+#   2. Native dev, native --release, and Wasm32 --release outputs match byte-for-byte
 #      (covering nested partial early-return inlining, full early-return guards,
 #       packed <=8B val struct & Tuple, unboxed unit enum & Option[UnitEnum] niche ABI,
 #       dense jtbl & sparse BST Int/LIte switches, u32/u64 rotate fusion, Float::abs
@@ -3799,8 +3798,9 @@ for row in btt:
     name = row.get("tag_name") or row.get("tag") or row.get("name")
     if name in ("String", "Struct", "Closure"):
         checked += 1
-        inuse = row.get("inuse_count", row.get("inuse", 0))
-        if inuse != 0:
+        if "inuse_count" not in row or "inuse_bytes" not in row:
+            raise SystemExit(f"FAIL: p54a_gaps wasm32 profile missing inuse_count/inuse_bytes for {name}: {row}")
+        if row["inuse_count"] != 0 or row["inuse_bytes"] != 0:
             raise SystemExit(f"FAIL: p54a_gaps wasm32 leaked {name}: {row}")
 if checked < 3:
     raise SystemExit(f"FAIL: p54a_gaps wasm32 profile missing String/Struct/Closure tags: {btt}")
@@ -3913,4 +3913,185 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match)"
+# ---------------------------------------------------------------------------
+# P5-4B regression: all 7 PIR lowering gaps closed before deleting legacy qbe:
+#   1. FixedArray::makei + FixedArray::blit_to (named args + overlap direction)
+#   2. Result::Ok(()) unit-tuple pattern match (`LPTuple([])` on `TUnit`)
+#   3. Unbound diverging return-only generic `T` (`halt_saying[T](...) -> T`)
+#   4. Top-level const array indexed write (`COUNTERS[0] = ...`)
+#   5. Local & cross-package static method + generic fn values (`Type::m`, `pkg::Type::m`, `id`)
+#   6. Cross-package trait-bounded generic monomorphization (`collections` + `view` impl)
+#   7. `PION_PIR=0` is retired (ignored; compiles via PIR with `fallbacks=0`)
+# ---------------------------------------------------------------------------
+mkdir -p "$TMP_DIR/p54b_gaps/pkg_lib" "$TMP_DIR/p54b_gaps/pkg_app"
+cat > "$TMP_DIR/p54b_gaps/pkg_lib/pion.toml" <<'TOML'
+[package]
+name = "p54b_lib"
+version = "0.1.0"
+TOML
+cat > "$TMP_DIR/p54b_gaps/pkg_lib/lib.pion" <<'PION'
+pub trait Keyed {
+  fn key_id(self) -> Int
+}
+
+pub fn sum_keys[T : Keyed](xs : Array[T]) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < xs.length() {
+    acc = acc + xs[i].key_id()
+    i = i + 1
+  }
+  acc
+}
+
+pub struct Tag {
+  pub v : Int
+}
+
+pub fn Tag::make(x : Int) -> Tag {
+  Tag::{ v: x * 10 }
+}
+
+pub fn map_tags(xs : Array[Int], f : (Int) -> Tag) -> Int {
+  let mut s = 0
+  let mut i = 0
+  while i < xs.length() {
+    s = s + f(xs[i]).v
+    i = i + 1
+  }
+  s
+}
+
+pub fn halt_saying[T](msg : String) -> T {
+  panic(msg)
+}
+PION
+cat > "$TMP_DIR/p54b_gaps/pkg_app/pion.toml" <<'TOML'
+[package]
+name = "p54b_app"
+version = "0.1.0"
+
+[dependencies]
+p54b_lib = { path = "../pkg_lib" }
+TOML
+cat > "$TMP_DIR/p54b_gaps/pkg_app/main.pion" <<'PION'
+import "p54b_lib" as lib
+
+let counters : Array[Int] = [0, 0]
+let double_fn : (Int) -> Int = fn(x : Int) -> Int { x * 2 }
+
+struct NodeId {
+  id : Int
+}
+
+impl lib::Keyed for NodeId {
+  fn key_id(self) -> Int {
+    self.id * 3
+  }
+}
+
+struct LocalBox {
+  n : Int
+}
+
+fn LocalBox::mk(x : Int) -> LocalBox {
+  LocalBox::{ n: x + 1 }
+}
+
+fn id_fn[T](x : T) -> T {
+  x
+}
+
+fn take_sv(into s : StrView) -> Int {
+  s.length()
+}
+
+fn check_ok_unit(flag : Bool) -> Result[Unit, String] {
+  if flag { Ok(()) } else { Err("bad") }
+}
+
+fn maybe_diverge(flag : Bool) -> Int {
+  if flag {
+    42
+  } else {
+    lib::halt_saying("unreachable")
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let fa = FixedArray::makei(5, fn(i : Int) -> Int { i + 1 })
+  let fb = FixedArray::make(5, 0)
+  fa.blit_to(fb, len=3, src_offset=1, dst_offset=2)
+  // Self-overlap forward/reverse blit check.
+  fb.blit_to(fb, len=3, src_offset=2, dst_offset=1)
+  let ok_s = match check_ok_unit(true) {
+    Ok(()) => "ok_unit"
+    Err(e) => e
+  }
+  counters[0] = counters[0] + 7
+  counters[1] = counters[0] + maybe_diverge(true)
+  let lb1 : (Int) -> LocalBox = LocalBox::mk
+  let lb2 : (Int) -> LocalBox = LocalBox::mk
+  let gid1 : (String) -> String = id_fn
+  let gid2 : (String) -> String = id_fn
+  let xpkg_fn = lib::map_tags([1, 2, 3], lib::Tag::make)
+  let xpkg_mono = lib::sum_keys([NodeId::{ id: 2 }, NodeId::{ id: 5 }])
+  let f2 : Float = 2.0
+  let f3 : Float = 3.0
+  let f0 : Float = 0.0
+  let dm : Int = (2.0.pow(3.0) + 27.0.cbrt()).round().to_int()
+  let fm : Int = (f2.pow(f3) + f0.cos()).round().to_int()
+  let extra = double_fn(6) + take_sv("hello") + dm + fm
+  io_println(w, "blit=" + fb[1].to_string() + "," + fb[2].to_string() + "," + fb[3].to_string() + "," + fb[4].to_string())
+  io_println(w, "ok=" + ok_s + " cnt=" + counters[0].to_string() + "," + counters[1].to_string())
+  io_println(w, "fnval=" + lb1(9).n.to_string() + "," + physical_equal(lb1, lb2).to_string() + "," + gid1("z") + "," + physical_equal(gid1, gid2).to_string())
+  io_println(w, "xpkg=" + xpkg_fn.to_string() + "," + xpkg_mono.to_string() + "," + extra.to_string())
+  0
+}
+PION
+WANT_P54B="$(cat <<'EOF'
+blit=2,3,4,4
+ok=ok_unit cnt=7,49
+fnval=10,true,z,true
+xpkg=60,21,37
+EOF
+)"
+for MODE in dev rel; do
+  FLAG=""
+  [ "$MODE" = "rel" ] && FLAG="--release"
+  P54B_BIN="$TMP_DIR/p54b_gaps_${MODE}"
+  P54B_STATS="$TMP_DIR/p54b_gaps_${MODE}.err"
+  # Also pass PION_PIR=0 on dev to confirm the retired flag still runs 100% PIR with fallbacks=0.
+  PIR_ENV=""
+  [ "$MODE" = "dev" ] && PIR_ENV="0"
+  if ! PION_CACHE_DIR="$TMP_DIR/cas_p54b_${MODE}" PION_PIR="$PIR_ENV" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$P54B_BIN" "$TMP_DIR/p54b_gaps/pkg_app" 2> "$P54B_STATS"; then
+    echo "FAIL: p54b_gaps native $MODE build failed:" >&2
+    cat "$P54B_STATS" >&2
+    exit 1
+  fi
+  if ! grep -qE '^\[pir\] hits=[1-9][0-9]* fallbacks=0$' "$P54B_STATS"; then
+    echo "FAIL: p54b_gaps $MODE missing expected [pir] hits>0 fallbacks=0 stats:" >&2
+    cat "$P54B_STATS" >&2
+    exit 1
+  fi
+  GOT_P54B="$("$P54B_BIN" | tr -d '\r')"
+  if [ "$GOT_P54B" != "$WANT_P54B" ]; then
+    echo "FAIL: p54b_gaps native $MODE mismatch" >&2
+    printf 'got:\n%s\nwant:\n%s\n' "$GOT_P54B" "$WANT_P54B" >&2
+    exit 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    P54B_WASM="$TMP_DIR/p54b_gaps_${MODE}.wasm"
+    PION_CACHE_DIR="$TMP_DIR/cas_p54bw_${MODE}" PION_PIR_STATS=1 \
+      "$PIONC" build $FLAG --target wasm32 -o "$P54B_WASM" "$TMP_DIR/p54b_gaps/pkg_app"
+    GOT_P54BW="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$P54B_WASM" | tr -d '\r')"
+    if [ "$GOT_P54BW" != "$WANT_P54B" ]; then
+      echo "FAIL: p54b_gaps wasm32 $MODE mismatch" >&2
+      printf 'got:\n%s\nwant:\n%s\n' "$GOT_P54BW" "$WANT_P54B" >&2
+      exit 1
+    fi
+  fi
+done
+
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match + P5-4B 7-gap & retired-flag regression)"

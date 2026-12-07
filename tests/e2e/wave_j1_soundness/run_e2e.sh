@@ -79,15 +79,184 @@ lines = [
 ]
 open(sys.argv[1], "w").write("\n".join(lines) + "\n")
 PY
+t0_and=$(date +%s)
 PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build -o "$TMP_DIR/and_nat" "$TMP_DIR/and_sc/main.pion"
+t1_and=$(date +%s)
+dt_and=$((t1_and - t0_and))
+test "$dt_and" -le 30
 set +e; "$TMP_DIR/and_nat"; rc_nat=$?; set -e
 test "$rc_nat" -eq 15
-echo "  native 2500-term &&+is short-circuit: exit=$rc_nat (OK)"
+echo "  native 2500-term &&+is short-circuit: exit=$rc_nat compile=${dt_and}s (OK)"
 if command -v node >/dev/null 2>&1; then
   PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build --target wasm32 -o "$TMP_DIR/and_sc.wasm" "$TMP_DIR/and_sc/main.pion"
   run_wasm "$TMP_DIR/and_sc.wasm" 15
   echo "  wasm32 2500-term &&+is short-circuit: exit=15 (OK)"
 fi
+
+# Regression: loop control (`guard ... else { break }`, expression `continue`, value `break` + RC + shadowed `Some`),
+# 70-term shadowing/else-isolation/side-effect/RC-mid-fail, and 200-`is` Wasm32 `--release` (`wasm-opt` O(1) depth)
+python3 - "$TMP_DIR/and_sc/loop_ctrl.pion" "$TMP_DIR/and_sc/is200.pion" <<'PY'
+import sys
+
+def pad_cond(var, n):
+    return " && ".join(f"{var} != -{k}" for k in range(1, n + 1))
+
+# 1. >64-term loop-ctrl + 70-term shadowing / else-isolation / side-effect / RC mid-chain fail
+p70_v = pad_cond("v", 66)
+p70_i = pad_cond("i", 66)
+p_mid1 = " && ".join(f"x != -{k}" for k in range(1, 35))
+p_mid2 = " && ".join(f"x != -{k}" for k in range(35, 65))
+loop_src = f'''fn test_guard_break() -> Int {{
+  let xs : Array[Option[Int]] = [Some(1), Some(10), Some(60), Some(20)]
+  let mut total = 0
+  let mut i = 0
+  while i < xs.length() {{
+    let o = xs[i]
+    i = i + 1
+    if o is Some(v) && v >= 0 && v < 1000 && {p70_v} {{
+      guard v < 50 else {{ break }}
+      total = total + v
+    }}
+  }}
+  total
+}}
+
+fn test_expr_continue() -> Int {{
+  let xs : Array[Option[Int]] = [Some(1), Some(10), Some(60), Some(20), Some(3000)]
+  let mut total = 0
+  let mut i = 0
+  while i < xs.length() {{
+    let o = xs[i]
+    i = i + 1
+    if o is Some(v) && v >= 0 && v < 10000 && {p70_v} {{
+      total = total + (if v == 60 {{ continue }} else {{ v }})
+    }}
+  }}
+  total
+}}
+
+fn test_val_break_and_shadow() -> Int {{
+  let Some = 100
+  let xs : Array[Option[(String, Option[Int])]] = [
+    Some(("a", Some(1))),
+    Some(("b", None)),
+    Some(("stop", Some(99))),
+    Some(("never", Some(2))),
+  ]
+  let mut len_sum = 0
+  let mut i = 0
+  while i < xs.length() {{
+    let o = xs[i]
+    i = i + 1
+    let piece = if o is Some((s, opt)) && s.length() > 0 && i > 0 && i < 100 && {p70_i} {{
+      match opt {{
+        Some(n) => if n == 99 {{ break }} else {{ s + ":" + n.to_string() }}
+        None => s + ":none"
+      }}
+    }} else {{
+      "miss"
+    }}
+    len_sum = len_sum + piece.length()
+  }}
+  len_sum + Some
+}}
+
+fn tick(log : Array[Int], tag : Int, ok : Bool) -> Bool {{
+  log.push(tag)
+  ok
+}}
+
+fn test_70_shadow_rc(
+  o1 : Option[(Int, String)],
+  o2 : Option[(Int, String)],
+  fail_mid : Bool,
+  fail_late : Bool,
+  early_ret : Bool,
+) -> String {{
+  let x = 99
+  let log : Array[Int] = []
+  let out = if o1 is Some((x, s1)) &&
+    tick(log, 1, s1.length() > 0) &&
+    {p_mid1} &&
+    tick(log, 2, !fail_mid) &&
+    o2 is Some((x, s2)) &&
+    tick(log, 3, s2.length() > 0) &&
+    {p_mid2} &&
+    tick(log, 4, !fail_late) {{
+    if early_ret {{
+      return "ret:" + x.to_string() + ":" + log.length().to_string()
+    }}
+    "inner:" + x.to_string() + ":" + s1 + ":" + s2 + "#" + log.length().to_string()
+  }} else {{
+    "outer:" + x.to_string() + "#" + log.length().to_string()
+  }}
+  out
+}}
+
+pub fn main(world : World) -> Int {{
+  let a = test_guard_break()
+  let b = test_expr_continue()
+  let c = test_val_break_and_shadow()
+  let s1 = test_70_shadow_rc(Some((2, "aa")), Some((6, "bb")), false, false, false)
+  let s2 = test_70_shadow_rc(Some((2, "aa")), Some((6, "bb")), true, false, false)
+  let s3 = test_70_shadow_rc(Some((2, "aa")), Some((6, "bb")), false, true, false)
+  let s4 = test_70_shadow_rc(Some((2, "aa")), None, false, false, false)
+  let s5 = test_70_shadow_rc(Some((2, "aa")), Some((6, "bb")), false, false, true)
+  let ok = a == 11 && b == 3031 && c == 109 &&
+    s1 == "inner:6:aa:bb#4" &&
+    s2 == "outer:99#2" &&
+    s3 == "outer:99#4" &&
+    s4 == "outer:99#2" &&
+    s5 == "ret:6:4"
+  if !ok {{
+    io_println(world, a.to_string() + " " + b.to_string() + " " + c.to_string() + " " + s1 + " " + s2 + " " + s3 + " " + s4 + " " + s5)
+    return 1
+  }}
+  42
+}}
+'''
+with open(sys.argv[1], "w") as f:
+    f.write(loop_src)
+
+# 2. 200 `is` items in one `&&` chain (400 terms) -> must build & run under Wasm32 `--release` (`wasm-opt`) + Native
+terms = []
+sum_expr = []
+for k in range(200):
+    terms.append(f"o is Some(a{k})")
+    terms.append(f"a{k} >= 0")
+    sum_expr.append(f"a{k}")
+cond_200 = " &&\n    ".join(terms)
+sum_200 = " + ".join(sum_expr)
+is200_src = f'''fn check200(o : Option[Int]) -> Int {{
+  if {cond_200} {{
+    ({sum_200}) / 200
+  }} else {{
+    7
+  }}
+}}
+
+pub fn main() -> Int {{
+  let r1 = check200(Some(35))
+  let r2 = check200(None)
+  r1 + r2
+}}
+'''
+with open(sys.argv[2], "w") as f:
+    f.write(is200_src)
+PY
+PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build -o "$TMP_DIR/and_lctrl" "$TMP_DIR/and_sc/loop_ctrl.pion"
+set +e; "$TMP_DIR/and_lctrl"; rc_lc=$?; set -e
+test "$rc_lc" -eq 42
+PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build --release -o "$TMP_DIR/and_is200" "$TMP_DIR/and_sc/is200.pion"
+set +e; "$TMP_DIR/and_is200"; rc_i200=$?; set -e
+test "$rc_i200" -eq 42
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build --target wasm32 -o "$TMP_DIR/and_lctrl.wasm" "$TMP_DIR/and_sc/loop_ctrl.pion"
+  run_wasm "$TMP_DIR/and_lctrl.wasm" 42
+  PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build --release --target wasm32 -o "$TMP_DIR/and_is200.wasm" "$TMP_DIR/and_sc/is200.pion"
+  run_wasm "$TMP_DIR/and_is200.wasm" 42
+fi
+echo "  >64-term &&+is loop-ctrl/shadow/RC + 200-is wasm32 --release: exit=42 (OK)"
 
 fi
 if shard_has 1; then

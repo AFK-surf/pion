@@ -292,16 +292,12 @@ for MODE in dev release; do
   "$QBE" -t amd64_sysv -o "$TMP_DIR/vm.s" "$IN"
   "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/vm.o" "$IN"
   python3 -E "$DIR/check_dispatch.py" "$TMP_DIR/vm_expect.txt" both "$TMP_DIR/vm.s" "$TMP_DIR/vm.o"
-  IN="$F/fannkuchredux_${MODE}_legacy.ssa"
-  FLAG=""
-  [ "$MODE" = release ] && FLAG="--release"
-  PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$IN" "$ROOT_DIR/benchmarks/pion/fannkuchredux.pion"
-  B=$(grep -c 'cslel .*, 2147483648$' "$IN") || fail "fannkuchredux $MODE: no widened bound in the SSA"
+  IN="$F/fannkuchredux_$MODE.ssa"
   "$QBE" -d G -o /dev/null "$IN" 2> "$TMP_DIR/fann.g"
   grep -q '> After GVN:' "$TMP_DIR/fann.g" || fail "fannkuchredux $MODE: no GVN dump"
   A=$(grep -c 'cslel .*, 2147483648$' "$TMP_DIR/fann.g" || true)
-  [ "$A" -eq 0 ] || fail "fannkuchredux $MODE: $A of $B widened bounds left after GVN"
-  echo "p118 fannkuchredux $MODE: $B widened bounds folded"
+  [ "$A" -eq 0 ] || fail "fannkuchredux $MODE: $A widened bounds left after GVN"
+  echo "p118 fannkuchredux $MODE: 0 widened bounds after GVN"
 done
 
 # 4. ASan + UBSan QBE (bounded parallel replay).

@@ -642,7 +642,6 @@ if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" address "$TMP_DIR/libpionrt_asa
     exit 1
   fi
   PION_CACHE_DIR="$CAS_DIR/asan_rel" "$PIONC" build --release --emit-obj "$TMP_DIR/p91_rel.o" "$PKG_DIR/src/main.pion"
-  PION_PIR=0 PION_CACHE_DIR="$CAS_DIR/asan_rel_legacy_ssa" "$PIONC" build --release --emit-ssa "$TMP_DIR/p91_rel.ssa" "$PKG_DIR/src/main.pion"
   "$CC_BIN" -fsanitize=address "$TMP_DIR/p91_rel.o" "$TMP_DIR/helper_asan.o" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/p91_asan_rel"
   ASAN_REL_OUT=$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/p91_asan_rel")
   echo "p91_data_ptr_safety ASan release ($UNAME_S) -> $ASAN_REL_OUT"
@@ -655,105 +654,7 @@ else
   exit 1
 fi
 
-# 4) SSA audits:
-#   - case8_let_match_fusion in --release actually fused (no call $make_opt_str)
-#   - case8_inline_owned_param actually inlined (no call $inl_owned_param_helper)
-#   - case9_and_rhs_shadow still early-drops outer `s` before `p91_c_str_sum` (not falsely pinned by && RHS `is`!)
-python3 - "$TMP_DIR/p91_rel.ssa" <<'PYEOF'
-import re, sys
-ssa = open(sys.argv[1]).read()
-def get_fn(name):
-    m = re.search(rf'function [^\n]*\$[A-Za-z0-9_]*{name}\([^)]*\)\s*\{{(.*?)\n\}}', ssa, re.S)
-    assert m, f"missing function *{name} in SSA"
-    return m.group(1)
-
-f_fus = get_fn("case8_let_match_fusion")
-assert "make_opt_str(" not in f_fus, f"expected let/match fusion in case8_let_match_fusion:\n{f_fus}"
-
-f_inl = get_fn("case8_inline_owned_param")
-assert "inl_owned_param_helper(" not in f_inl, f"expected inline expansion in case8_inline_owned_param:\n{f_inl}"
-
-# Trace back from each `call $p91_c_str_sum(l %arg)` to the exact `str_data_ptr` (`add %obj, 8`)
-# and its owner local slot (`%obj =l loadl %owner_slot`), verifying `storel 0, %owner_slot`
-# never fires between `add %obj, 8` and `call $p91_c_str_sum(l %arg)`.
-def verify_data_ptr_owner_pinned(body, label):
-    hits = list(re.finditer(r'call \$p91_c_str_sum\(l (%t\d+)\)', body))
-    assert hits, f"missing p91_c_str_sum in {label}"
-    for m_call in hits:
-        arg = m_call.group(1)
-        pos_c = m_call.start()
-        prefix = body[:pos_c]
-        # Unwrap optional loadl/storel through local slot `p` (e.g. `let p = str_data_ptr(s)`)
-        ptr_reg = arg
-        for _ in range(4):
-            m_ld = re.search(rf'{re.escape(ptr_reg)} =l loadl (%t\d+)\b', prefix)
-            if not m_ld:
-                break
-            p_slot = m_ld.group(1)
-            stores = list(re.finditer(rf'storel (%t\d+), {re.escape(p_slot)}\b', prefix))
-            assert stores, f"no storel into ptr slot {p_slot} before p91_c_str_sum in {label}"
-            ptr_reg = stores[-1].group(1)
-        m_add = re.search(rf'{re.escape(ptr_reg)} =l add (%t\d+), 8\b', prefix)
-        assert m_add, f"could not trace {arg}->{ptr_reg} to str_data_ptr `add %obj, 8` in {label}:\n{prefix[-600:]}"
-        obj_reg = m_add.group(1)
-        m_own = re.search(rf'{re.escape(obj_reg)} =l loadl (%t\d+)\b', prefix[:m_add.start()])
-        assert m_own, f"could not trace owner slot for {obj_reg} in {label}:\n{prefix[:m_add.start()][-400:]}"
-        owner_slot = m_own.group(1)
-        between = body[m_add.end():pos_c]
-        assert f"storel 0, {owner_slot}" not in between, (
-            f"unexpected owner slot zeroing `storel 0, {owner_slot}` between str_data_ptr and p91_c_str_sum in {label}:\n{between}"
-        )
-
-for fname in (
-    "case8_guard_ret",
-    "case8_let_match_fusion",
-    "case8_inline_owned_param",
-    "case8_match_arm_ret",
-    "case9b_and_cond_only_ptr",
-    "case9c_and3_early_ret",
-    "case10_scalar_opt_match",
-    "case10_jtbl_enum_match",
-    "case10c_tail_opt_slot_match",
-    "case11_c_for_init",
-):
-    verify_data_ptr_owner_pinned(get_fn(fname), fname)
-
-# Confirm case10_scalar_opt_match hit 2-arm scalarized Result match (`@scm_ok`, `@scm_err`, no call to make_res_str)
-f_sc2 = get_fn("case10_scalar_opt_match")
-assert "make_res_str(" not in f_sc2 and "@scm_ok" in f_sc2 and "@scm_err" in f_sc2, f"expected scalarized 2-arm Result match in case10_scalar_opt_match:\n{f_sc2}"
-# Confirm case10_jtbl_enum_match actually emitted an enum jump table (`jtbl `)
-f_jtbl = get_fn("case10_jtbl_enum_match")
-assert "jtbl " in f_jtbl, f"expected enum jump table `jtbl ` in case10_jtbl_enum_match:\n{f_jtbl}"
-# Confirm case10c_tail_opt_slot_match hit inner tail-slot Result match (`@scnm_ok` & `@scnm_err`, no call to make_res_str)
-# and audit BOTH inner arms individually!
-f_topt = get_fn("case10c_tail_opt_slot_match")
-assert "make_res_str(" not in f_topt, f"expected scalarized tail-slot Result match in case10c_tail_opt_slot_match:\n{f_topt}"
-m_ok = re.search(r'^@scnm_ok_\d+\n(.*?)^@scnm_err_\d+\n', f_topt, re.S | re.M)
-m_err = re.search(r'^@scnm_err_\d+\n(.*?)^@scnm_end_\d+\n', f_topt, re.S | re.M)
-assert m_ok and m_err, f"expected inner `@scnm_ok` and `@scnm_err` blocks in case10c_tail_opt_slot_match:\n{f_topt}"
-verify_data_ptr_owner_pinned(m_ok.group(1), "case10c_tail_opt_slot_match:@scnm_ok")
-verify_data_ptr_owner_pinned(m_err.group(1), "case10c_tail_opt_slot_match:@scnm_err")
-
-# Exact slot-level audit for case9_and_rhs_shadow:
-# - outer_slot (stored right after pion_str_concat) MUST have `storel 0, <outer_slot>` (early-dropped!)
-# - inner_slot (loaded right before `add %..., 8` for str_data_ptr(s)) MUST differ from outer_slot
-#   and MUST NOT have `storel 0, <inner_slot>` before p91_c_str_sum!
-f_and = get_fn("case9_and_rhs_shadow")
-m_out = re.search(r'(%t\d+) =l call \$pion_str_concat\([^\n]+\)\n\s+storel \1, (%t\d+)', f_and)
-assert m_out, f"could not locate outer `s` slot in case9_and_rhs_shadow:\n{f_and}"
-outer_slot = m_out.group(2)
-m_in = re.search(r'(%t\d+) =l loadl (%t\d+)\n\s+%t\d+ =l add \1, 8\n\s+%t\d+ =w call \$p91_c_str_sum\(', f_and)
-assert m_in, f"could not locate inner `s` slot in case9_and_rhs_shadow:\n{f_and}"
-inner_slot = m_in.group(2)
-assert outer_slot != inner_slot, f"expected distinct outer/inner slots, got {outer_slot}"
-pos_cat = m_out.end()
-pos_c = f_and.find("call $p91_c_str_sum(")
-assert f"storel 0, {outer_slot}" in f_and[pos_cat:], f"expected early-drop `storel 0, {outer_slot}` for outer `s`:\n{f_and[pos_cat:]}"
-assert f"storel 0, {inner_slot}" not in f_and[pos_cat:pos_c], f"unexpected early-drop `storel 0, {inner_slot}` for inner `s` before p91_c_str_sum"
-print(f"p91_data_ptr_safety SSA audits PASSED (outer={outer_slot} early-dropped, inner={inner_slot} pinned, 10x+scnm owner-pinned)")
-PYEOF
-
-# 5) Production vendor/qbe/load.c:icmp relational total-order C boundary unit test
+# 4) Production vendor/qbe/load.c:icmp relational total-order C boundary unit test
 # Directly #include "load.c" to test the real production `Insert` struct and `icmp` function!
 mkdir -p "$TMP_DIR/qbe_inc" "$TMP_DIR/qbe_objs/amd64" "$TMP_DIR/qbe_objs/arm64" "$TMP_DIR/qbe_objs/rv64"
 printf '#define Deftgt T_amd64_sysv\n' > "$TMP_DIR/qbe_inc/config.h"

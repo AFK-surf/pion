@@ -6,8 +6,7 @@
 #   2. Initializers that may leave early (`?`, `return`, `break`, `continue`)
 #      keep allocating after every initializer ran, on both taken and untaken
 #      exits.
-#   3. ASan/LSan (0 leaks), `--profile=alloc,rc` (`inuse=0`),
-#      `PION_J2_DISABLE=parent_first` and Wasm32 parity.
+#   3. ASan/LSan (0 leaks), `--profile=alloc,rc` (`inuse=0`), and Wasm32 parity.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -189,60 +188,15 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-# 1. Dev + release builds, release SSA shape.
+# 1. Dev + release builds.
 "$PIONC" build -o "$TMP_DIR/p143_dev" "$TMP_DIR/p143.pion"
 "$PIONC" build --release -o "$TMP_DIR/p143_rel" "$TMP_DIR/p143.pion"
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p143_rel.ssa" "$TMP_DIR/p143.pion"
-
-python3 - "$TMP_DIR/p143_rel.ssa" <<'PY'
-import re, sys
-ssa = open(sys.argv[1]).read()
-funcs = re.split(r'\n(?=export function |function )', ssa)
-def get_fn(name):
-    for f in funcs:
-        hdr = f.splitlines()[0] if f.splitlines() else ""
-        if re.search(r'\$\S*' + re.escape(name) + r'\(', hdr):
-            return f
-    raise AssertionError(f"missing function {name}")
-def first(body, pat):
-    m = re.search(pat, body)
-    return m.start() if m else -1
-ALLOC = r"call \$pion_alloc_uninit\("
-# Parent-first sites: the object is allocated before the first initializer call
-# that can allocate (calls into user code or string builders).
-for name, after in [("build_tree", r"call \$\S*build_tree\("),
-                    ("borrow_and_call", r"call \$pion_(str_concat|int_to_string)"),
-                    ("make_wide70", r"call \$pion_(str_concat|int_to_string)")]:
-    body = get_fn(name)
-    a, c = first(body, ALLOC), first(body, after)
-    assert a >= 0 and c > a, f"{name}: expected allocation before initializer calls:\n{body}"
-# Early-exit sites: allocation of the literal only after the initializers ran.
-for name, pat in [("try_pair", r"call \$pion_alloc_uninit\(w 16, w 4100, l 3\)"),
-                  ("ret_pair", r"call \$pion_alloc_uninit\(w 16, w 4100, l 3\)"),
-                  ("brk_sum", r"call \$pion_alloc_uninit\(w 16, w 4100, l 3\)"),
-                  ("cont_sum", r"call \$pion_alloc_uninit\(w 16, w 4100, l 3\)")]:
-    body = get_fn(name)
-    a = first(body, pat)
-    c = first(body, r"call \$pion_(str_concat|int_to_string)")
-    assert a >= 0 and c >= 0 and a > c, f"{name}: early-exit literal must allocate after its initializers:\n{body}"
-PY
 
 DEV_OUT="$("$TMP_DIR/p143_dev")"
 REL_OUT="$("$TMP_DIR/p143_rel")"
 echo "p143_struct_parent_first_alloc -> dev=$DEV_OUT release=$REL_OUT"
 [ "$DEV_OUT" = "p143_ok:3641" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
-
-# 1b. Verify PION_J2_DISABLE=parent_first CLI toggle on default PIR matches output,
-#     and restores allocate-after-fields on PION_PIR=0 SSA.
-PION_J2_DISABLE=parent_first "$PIONC" build --release -o "$TMP_DIR/p143_off" "$TMP_DIR/p143.pion"
-PION_PIR=0 PION_J2_DISABLE=parent_first "$PIONC" build --release --emit-ssa "$TMP_DIR/p143_off.ssa" "$TMP_DIR/p143.pion"
-if cmp -s "$TMP_DIR/p143_rel.ssa" "$TMP_DIR/p143_off.ssa"; then
-  echo "FAIL: PION_J2_DISABLE=parent_first did not change the release SSA" >&2
-  exit 1
-fi
-OFF_OUT="$("$TMP_DIR/p143_off")"
-[ "$OFF_OUT" = "$REL_OUT" ] || { echo "FAIL: PION_J2_DISABLE=parent_first output mismatch ($OFF_OUT vs $REL_OUT)" >&2; exit 1; }
 
 # 2. ASan/LSan (fail closed when PION_REQUIRE_SANITIZERS=1).
 CC_BIN="${CC:-cc}"
@@ -281,11 +235,9 @@ else
   echo "p143_struct_parent_first_alloc profile=alloc,rc: SKIP (no libpionrt_prof.a)"
 fi
 
-# 4. Wasm32: SSA unaffected by the toggle, identical output.
+# 4. Wasm32 parity.
 if command -v node >/dev/null 2>&1; then
   "$PIONC" build --release --target wasm32 --emit-ssa "$TMP_DIR/p143_wasm.ssa" -o "$TMP_DIR/p143.wasm" "$TMP_DIR/p143.pion"
-  PION_J2_DISABLE=parent_first "$PIONC" build --release --target wasm32 --emit-ssa "$TMP_DIR/p143_wasm_off.ssa" -o "$TMP_DIR/p143_off.wasm" "$TMP_DIR/p143.pion"
-  cmp -s "$TMP_DIR/p143_wasm.ssa" "$TMP_DIR/p143_wasm_off.ssa" || { echo "FAIL: wasm32 SSA depends on parent_first" >&2; exit 1; }
   WASM_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/p143.wasm")"
   [ "$WASM_OUT" = "$REL_OUT" ] || { echo "FAIL: wasm32 mismatch ($WASM_OUT vs $REL_OUT)" >&2; exit 1; }
   echo "p143_struct_parent_first_alloc Wasm32: OK"

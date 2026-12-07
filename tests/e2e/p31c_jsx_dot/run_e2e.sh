@@ -917,26 +917,22 @@ WANT_NESTED="Root()[Col(C1:2)[Row(R:8,10,8)[Leaf(A);Leaf(Tern!);Row(F:4,0,0)[Lea
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
-  for PIR in 0 1; do
-    NBIN="$TMP_DIR/p31c_nested_${PIR}_${MODE}"
-    NSTATS="$TMP_DIR/p31c_nested_${PIR}_${MODE}.err"
-    PION_CACHE_DIR="$CAS_DIR/nested_${PIR}_${MODE}" PION_PIR="$PIR" PION_PIR_STATS=1 \
-      "$PIONC" build $FLAG -o "$NBIN" "$TMP_DIR/p31c_pir_nested_jsx.pion" 2> "$NSTATS"
-    if [ "$PIR" = "1" ]; then
-      NHITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$NSTATS" | head -n 1)"
-      NFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$NSTATS" | head -n 1)"
-      if [ -z "$NHITS" ] || [ "$NHITS" -lt 5 ] || [ "$NFALLS" != "0" ]; then
-        cat "$NSTATS" >&2
-        echo "FAIL: p31c_pir_nested_jsx $MODE PIR=1 expected hits>=5 fallbacks=0, got hits='$NHITS' fallbacks='$NFALLS'" >&2
-        exit 1
-      fi
-    fi
-    NGOT="$("$NBIN")"
-    if [ "$NGOT" != "$WANT_NESTED" ]; then
-      echo "FAIL: p31c_pir_nested_jsx $MODE PIR=$PIR got '$NGOT', want '$WANT_NESTED'" >&2
-      exit 1
-    fi
-  done
+  NBIN="$TMP_DIR/p31c_nested_${MODE}"
+  NSTATS="$TMP_DIR/p31c_nested_${MODE}.err"
+  PION_CACHE_DIR="$CAS_DIR/nested_${MODE}" PION_PIR_STATS=1 \
+    "$PIONC" build $FLAG -o "$NBIN" "$TMP_DIR/p31c_pir_nested_jsx.pion" 2> "$NSTATS"
+  NHITS="$(sed -n 's/^\[pir\] hits=\([0-9]*\) fallbacks=.*/\1/p' "$NSTATS" | head -n 1)"
+  NFALLS="$(sed -n 's/^\[pir\] hits=[0-9]* fallbacks=\([0-9]*\).*/\1/p' "$NSTATS" | head -n 1)"
+  if [ -z "$NHITS" ] || [ "$NHITS" -lt 5 ] || [ "$NFALLS" != "0" ]; then
+    cat "$NSTATS" >&2
+    echo "FAIL: p31c_pir_nested_jsx $MODE expected hits>=5 fallbacks=0, got hits='$NHITS' fallbacks='$NFALLS'" >&2
+    exit 1
+  fi
+  NGOT="$("$NBIN")"
+  if [ "$NGOT" != "$WANT_NESTED" ]; then
+    echo "FAIL: p31c_pir_nested_jsx $MODE got '$NGOT', want '$WANT_NESTED'" >&2
+    exit 1
+  fi
 done
 if command -v node >/dev/null 2>&1; then
   NWASM="$TMP_DIR/p31c_nested.wasm"

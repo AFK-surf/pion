@@ -10,7 +10,7 @@ set -eu
 #   2. `v.align(.Center)`, `width(.Px(12.5))`, `width(.Auto)`, `opt(.Some(.End))`, `opt(.None)`
 #      reaching `Align` / `Len` / `Option[Align]` through `Live::of_value`, while `.Is(..)` /
 #      `.By(..)` keep meaning `Live`'s own variants.
-# Run on the default PIR backend, the legacy QBE backend (`PION_PIR=0`) and Wasm32 (Node.js) with
+# Run on Native (PIR) and Wasm32 (Node.js) with
 # identical output, plus `pionc fmt --check`.
 
 PIONC="${1:-}"
@@ -213,22 +213,13 @@ if [ "$NATIVE_OUT" != "$EXPECTED" ]; then
   exit 1
 fi
 
-LEGACY_OUT=$(PION_PIR=0 "$PIONC" run "$PROJ/pkg_c")
-echo "p_into_generic_dot native PION_PIR=0 -> $LEGACY_OUT"
-if [ "$LEGACY_OUT" != "$EXPECTED" ]; then
-  echo "FAIL: p_into_generic_dot PION_PIR=0 mismatch! expected='$EXPECTED' got='$LEGACY_OUT'" >&2
+EXPECTED_D='transitive g=true d=2 w=2.5'
+D_OUT=$("$PIONC" run "$PROJ/pkg_d")
+echo "p_into_generic_dot transitive -> $D_OUT"
+if [ "$D_OUT" != "$EXPECTED_D" ]; then
+  echo "FAIL: p_into_generic_dot transitive mismatch! expected='$EXPECTED_D' got='$D_OUT'" >&2
   exit 1
 fi
-
-EXPECTED_D='transitive g=true d=2 w=2.5'
-for MODE in 1 0; do
-  D_OUT=$(PION_PIR=$MODE "$PIONC" run "$PROJ/pkg_d")
-  echo "p_into_generic_dot transitive PION_PIR=$MODE -> $D_OUT"
-  if [ "$D_OUT" != "$EXPECTED_D" ]; then
-    echo "FAIL: p_into_generic_dot transitive mismatch (PION_PIR=$MODE)! expected='$EXPECTED_D' got='$D_OUT'" >&2
-    exit 1
-  fi
-done
 
 if command -v node >/dev/null 2>&1; then
   WASM_OUT=$(PION_WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PIONC" run --target wasm32 "$PROJ/pkg_c")

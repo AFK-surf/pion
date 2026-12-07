@@ -7,8 +7,7 @@
 #      evaluation-order preservation, and early-exit inside overrides.
 #   2. Single-threaded frozen-object fast paths in `pion_rc_mask` and
 #      `pion_rc_freeze` (plus multithreaded TSan verification).
-#   3. ASan/LSan, TSan, `--profile=alloc,rc` (`inuse=0`), `PION_J2_DISABLE=struct_reuse`,
-#      and Wasm32 parity.
+#   3. ASan/LSan, TSan, `--profile=alloc,rc` (`inuse=0`), and Wasm32 parity.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -386,51 +385,15 @@ pub fn main(world : World) -> Int {
 }
 PION
 
-# 1. Build dev + release native binaries and verify release SSA invariants.
+# 1. Build dev + release native binaries.
 "$PIONC" build -o "$TMP_DIR/p138_dev" "$TMP_DIR/p138.pion"
 "$PIONC" build --release -o "$TMP_DIR/p138_rel" "$TMP_DIR/p138.pion"
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p138_rel.ssa" "$TMP_DIR/p138.pion"
-
-python3 - "$TMP_DIR/p138_rel.ssa" <<'PY'
-import re, sys
-ssa = open(sys.argv[1]).read()
-funcs = re.split(r'\n(?=export function |function )', ssa)
-def get_fn(substr):
-    for f in funcs:
-        hdr = f.splitlines()[0] if f.splitlines() else ""
-        if substr in hdr:
-            return f
-    raise AssertionError(f"missing function {substr}")
-
-for name in ["test_dead_local", "test_self_assign_loop", "test_chained_temp", "test_self_swap", "test_wide70_cross_chunk_swap"]:
-    body = get_fn(name)
-    assert "@su_reuse_" in body, f"{name} must emit @su_reuse_:\n{body}"
-    assert "@su_alloc_" in body, f"{name} must emit @su_alloc_:\n{body}"
-
-w70 = get_fn("test_wide70_cross_chunk_swap")
-assert "call $pion_rc_dec_mask(" in w70, f"test_wide70_cross_chunk_swap must batch chunk RC decs:\n{w70}"
-
-for name in ["test_mut_eval_order", "test_mut_self_replace_assign", "mut_self_replace_ret_helper", "test_mut_setter_alias"]:
-    fn_body = get_fn(name)
-    assert "@su_reuse_" not in fn_body, f"{name} must NOT reuse:\n{fn_body}"
-PY
 
 DEV_OUT="$("$TMP_DIR/p138_dev")"
 REL_OUT="$("$TMP_DIR/p138_rel")"
 echo "p138_struct_reuse_and_st_frozen_rc -> dev=$DEV_OUT release=$REL_OUT"
 [ "$DEV_OUT" = "p138_ok:247" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
-
-# 1b. Verify PION_J2_DISABLE=struct_reuse CLI toggle on default PIR matches output,
-#     and disables legacy @su_reuse_ on PION_PIR=0 SSA.
-PION_J2_DISABLE=struct_reuse "$PIONC" build --release -o "$TMP_DIR/p138_noreuse" "$TMP_DIR/p138.pion"
-PION_PIR=0 PION_J2_DISABLE=struct_reuse "$PIONC" build --release --emit-ssa "$TMP_DIR/p138_noreuse.ssa" "$TMP_DIR/p138.pion"
-if grep -q "@su_reuse_" "$TMP_DIR/p138_noreuse.ssa"; then
-  echo "FAIL: PION_J2_DISABLE=struct_reuse still emitted @su_reuse_" >&2
-  exit 1
-fi
-NOREUSE_OUT="$("$TMP_DIR/p138_noreuse")"
-[ "$NOREUSE_OUT" = "$REL_OUT" ] || { echo "FAIL: PION_J2_DISABLE=struct_reuse output mismatch ($NOREUSE_OUT vs $REL_OUT)" >&2; exit 1; }
 
 # 2. ASan/LSan and TSan checks (fail closed when PION_REQUIRE_SANITIZERS=1).
 CC_BIN="${CC:-cc}"

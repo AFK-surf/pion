@@ -1,7 +1,7 @@
 #!/bin/sh
 # End-to-end verification for Track W1-B: Five RGBA8 Batch Rasterization Kernels.
 # Verifies:
-#   1. Exact bit-for-bit parity across Native (PION_PIR=1 & PION_PIR=0, dev & release)
+#   1. Exact bit-for-bit parity across Native (dev & release)
 #      and Wasm32 (+simd128) for all 5 kernels across lengths 0..1024, unaligned offsets,
 #      exhaustive 65,536 (a, m) pairs, contract counterexamples, non-premultiplied wrap,
 #      solid==buffer identity, in-place src==dst, and disjoint/read-only aliasing.
@@ -377,14 +377,7 @@ PION_PIR=1 "$PIONC" build --release -o "$TMP_DIR/parity_pir1_rel" "$TMP_DIR/pari
 OUT="$( "$TMP_DIR/parity_pir1_rel" )"
 [ "$OUT" = "W1B_PARITY_OK" ] || { echo "FAIL pir1_rel: $OUT" >&2; exit 1; }
 
-echo "=== 2. Native PION_PIR=0 (dev & release) ==="
-PION_PIR=0 "$PIONC" build -o "$TMP_DIR/parity_pir0_dev" "$TMP_DIR/parity.pion"
-OUT="$( "$TMP_DIR/parity_pir0_dev" )"
-[ "$OUT" = "W1B_PARITY_OK" ] || { echo "FAIL pir0_dev: $OUT" >&2; exit 1; }
-PION_PIR=0 "$PIONC" build --release -o "$TMP_DIR/parity_pir0_rel" "$TMP_DIR/parity.pion"
-OUT="$( "$TMP_DIR/parity_pir0_rel" )"
-[ "$OUT" = "W1B_PARITY_OK" ] || { echo "FAIL pir0_rel: $OUT" >&2; exit 1; }
-echo "PASS: Native PION_PIR=1 & PION_PIR=0 (dev & release) exact parity"
+echo "PASS: Native (dev & release) exact parity"
 
 # ── 3. Native OOB / overflow / overlap trap checks (exact diagnostic + setjmp hook) ─
 cat > "$TMP_DIR/traps.pion" <<'EOF'

@@ -626,11 +626,8 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
 
 ///|
 fn lb_err(b : LB, sp : Span, msg : String, found : String) -> Unit {
-  if b.g.pir_mode {
-    b.aborted = true
-    return
-  }
   lg_err(b.g, sp, "`" + b.fn_name + "`: " + msg, found)
+  if b.g.pir_mode { b.aborted = true }
 }
 
 ///|
@@ -646,41 +643,24 @@ fn lb_ty_of(b : LB, t : Ty) -> Ty {
 /// Checked type of an expression (globally qualified).
 fn lb_expr_ty(b : LB, e : Expr) -> Ty {
   let sp = expr_span(e)
-  let base = match tc_expr_ty_get(b.tc, sp) {
-    Some(t) => lb_ty_of(b, t)
-    None => TError
-  }
-  if !ty_has_unresolved(base) {
-    return base
-  }
   match e {
-    EArrayLit(_, asp) =>
-      match tc_let_infer_get(b.tc, asp, LI_TAG_ARR_ELEM) {
-        Some(et0) => {
-          let et = lb_ty_of(b, et0)
-          match base {
-            TFixedArray(_) => TFixedArray(et)
-            TImmArray(_) => TImmArray(et)
-            _ => TArray(et)
-          }
-        }
-        None => base
+    EIdent(_, esp) | EPath(_, _, esp) =>
+      match tc_let_infer_get(b.tc, esp, LI_TAG_FNVAL) { Some(t) => return lb_ty_of(b, t); None => () }
+    _ => ()
+  }
+  let base = match tc_expr_ty_get(b.tc, sp) { Some(t) => lb_ty_of(b, t); None => TError }
+  if !ty_has_unresolved(base) { return base }
+  match e {
+    EArrayLit(_, asp) => match tc_let_infer_get(b.tc, asp, LI_TAG_ARR_ELEM) {
+      Some(et0) => {
+        let et = lb_ty_of(b, et0)
+        match base { TFixedArray(_) => TFixedArray(et); TImmArray(_) => TImmArray(et); _ => TArray(et) }
       }
-    EIf(_, _, _, isp) =>
-      match tc_let_infer_get(b.tc, isp, LI_TAG_IF_TY) {
-        Some(t) => lb_ty_of(b, t)
-        None => base
-      }
-    EMatch(_, _, msp) =>
-      match tc_let_infer_get(b.tc, msp, LI_TAG_MATCH_TY) {
-        Some(t) => lb_ty_of(b, t)
-        None => base
-      }
-    ECall(_, _, csp) =>
-      match tc_let_infer_get(b.tc, csp, LI_TAG_MAP) {
-        Some(t) => lb_ty_of(b, t)
-        None => base
-      }
+      None => base
+    }
+    EIf(_, _, _, isp) => match tc_let_infer_get(b.tc, isp, LI_TAG_IF_TY) { Some(t) => lb_ty_of(b, t); None => base }
+    EMatch(_, _, msp) => match tc_let_infer_get(b.tc, msp, LI_TAG_MATCH_TY) { Some(t) => lb_ty_of(b, t); None => base }
+    ECall(_, _, csp) => match tc_let_infer_get(b.tc, csp, LI_TAG_MAP) { Some(t) => lb_ty_of(b, t); None => base }
     _ => base
   }
 }
@@ -701,9 +681,9 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
   match v {
     LArrayLit(es, vt) if es.length() == 0 && ty_has_unresolved(vt) =>
       LArrayLit(es, want)
-    LArrayLit(es, _) =>
+    LArrayLit(es, vt) =>
       match want {
-        TArray(et) | TFixedArray(et) | TImmArray(et) if ty_has_dyn(et) => {
+        TArray(et) | TFixedArray(et) | TImmArray(et) if ty_has_unresolved(vt) || ty_has_dyn(et) => {
           let out : Array[LExpr] = []
           let mut i = 0
           while i < es.length() {
@@ -714,8 +694,21 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
         }
         _ => v
       }
-    LPure(f, args, vt) if (f == "Pion.Map.new" || f == "Pion.Map.with_capacity") && ty_has_unresolved(vt) =>
-      LPure(f, args, want)
+    LPure(f, args, vt) if (f == "Pion.Map.new" ||
+      f == "Pion.Map.with_capacity" ||
+      f == "Pion.Array.new" ||
+      f == "Pion.Array.with_capacity" ||
+      f == "Pion.ImmArray.new" ||
+      f == "Pion.Array.make" ||
+      f == "Pion.FixedArray.make" ||
+      f == "Pion.ImmArray.make") &&
+      ty_has_unresolved(vt) =>
+      if args.length() == 2 &&
+        (f == "Pion.Array.make" || f == "Pion.FixedArray.make" || f == "Pion.ImmArray.make") {
+        LPure(f, [args[0], lb_refine_empty_init(args[1], l_elem_ty(want))], want)
+      } else {
+        LPure(f, args, want)
+      }
     LCtor(ek, c, args, vt) if ek == "Option" && c == "None" && args.length() == 0 && ty_has_unresolved(vt) =>
       LCtor(ek, c, args, want)
     LCtor(ek, c, args, vt) if ek == "Option" && c == "Some" && args.length() == 1 =>
@@ -755,7 +748,6 @@ fn lb_refine_empty_init(v : LExpr, want : Ty) -> LExpr {
   }
 }
 
-///|
 fn lb_refine_ctor_args(b : LB, ty : Ty, v : String, args : Array[LExpr]) -> Array[LExpr] {
   if args.length() == 0 { return args }
   match lb_variant_tys(b, ty, v) {
@@ -811,28 +803,6 @@ fn lb_lookup(b : LB, pion_name : String) -> Option[String] {
     match b.scopes[i].get(pion_name) {
       Some(n) => return Some(n)
       None => ()
-    }
-    i = i - 1
-  }
-  None
-}
-
-///|
-fn lb_find_world_local(b : LB) -> Option[String] {
-  let mut i = b.scopes.length() - 1
-  while i >= b.scope_floor {
-    let ks = b.scopes[i].keys()
-    let mut ki = ks.length() - 1
-    while ki >= 0 {
-      match b.scopes[i].get(ks[ki]) {
-        Some(ln) =>
-          match lb_var_ty(b, ln) {
-            TWorld => return Some(ln)
-            _ => ()
-          }
-        None => ()
-      }
-      ki = ki - 1
     }
     i = i - 1
   }
@@ -1633,10 +1603,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     EField(obj, f, sp) => {
       let ot = lb_expr_ty(b, obj)
       let ov = lb_expr(b, obj)
-      let oty = match ot {
-        TError => l_expr_ty(ov)
-        _ => ot
-      }
+      let oty = if ty_has_unresolved(ot) { l_expr_ty(ov) } else { ot }
       match oty {
         TTuple(_) =>
           match f.to_int() {
@@ -1828,33 +1795,43 @@ fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> O
     TFn(ps, _) => ps
     _ => return None
   }
-  let (pkg, fi_opt) = if q.length() == 0 {
-    (b.pkg, b.tc.fns.get(n))
+  let (pkg, item_n, fi_opt) = if q.length() == 0 {
+    (b.pkg, n, b.tc.fns.get(n))
   } else {
-    match resolve_alias_pkg(b.tc, q) {
-      Some(ip) => (ip.name, ip.tc.fns.get(n))
-      None => return None
+    let qp = split_qual_name(q)
+    let mut found : (String, String, Option[FnInfo]) = (b.pkg, q + "::" + n, None)
+    if qp.prefix.length() > 0 {
+      match resolve_pkg_for_lookup(b.tc, qp.prefix, false) {
+        Some(ip) => found = (ip.name, qp.name + "::" + n, lg_find_fn(b.g, ip.name, qp.name + "::" + n))
+        None => ()
+      }
+    }
+    match found.2 {
+      Some(_) => ()
+      None =>
+        match resolve_pkg_for_lookup(b.tc, q, false) {
+          Some(ip) =>
+            match ip.tc.fns.get(n) {
+              Some(fi) => found = (ip.name, n, Some(fi))
+              None => ()
+            }
+          None => ()
+        }
+    }
+    match found.2 {
+      Some(_) => found
+      None => (b.pkg, q + "::" + n, lg_find_fn(b.g, b.pkg, q + "::" + n))
     }
   }
   match fi_opt {
     Some(fi) => {
-      if fi.param_tys.length() != ptys.length() ||
-        fi.decl.params.length() != ptys.length() {
-        return None
-      }
+      if fi.param_tys.length() != ptys.length() || fi.decl.params.length() != ptys.length() { return None }
       let mut i = 0
-      while i < fi.decl.params.length() {
-        if fi.decl.params[i].is_mut {
-          return None
-        }
-        i = i + 1
-      }
-      let key = "fn:" + l_gq(pkg, n)
-      lg_enqueue(b.g, key)
-      l_push_unique(b.callees, key)
-      Some(LFnRef(key, sp, ty))
+      while i < fi.decl.params.length() { if fi.decl.params[i].is_mut { return None }; i = i + 1 }
+      let key = "fn:" + (if pkg.length() > 0 { pkg + "::" + item_n } else { item_n })
+      lg_enqueue(b.g, key); l_push_unique(b.callees, key); Some(LFnRef(key, sp, ty))
     }
-    None => None
+    None => lb_extern_fn_as_closure(b, q, n, ptys, ty, sp)
   }
 }
 
@@ -1865,7 +1842,7 @@ fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> O
 fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr, sp : Span) -> LExpr {
   let fn_ty0 = lb_expr_ty(b, e)
   let fn_ty = match fn_ty0 {
-    TFn(_, _) => fn_ty0
+    TFn(_, _) if !ty_has_unresolved(fn_ty0) => fn_ty0
     _ =>
       match tc_closure_infer_get(b.tc, sp) {
         Some(t) => lb_ty_of(b, t)
@@ -1875,19 +1852,19 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
   let (ptys, rty) = match fn_ty {
     TFn(ps, r) if ps.length() == params.length() => (ps, r)
     _ => {
-      b.aborted = true
+      lb_err(b, sp, "closure type mismatch or unresolved signature", ty_to_string(fn_ty))
       return l_unit()
     }
   }
-  if ty_has_unresolved(rty) {
-    b.aborted = true
+  if ty_has_unnormalizable_unresolved(rty) {
+    lb_err(b, sp, "unresolved closure return type", ty_to_string(rty))
     return l_unit()
   }
   let param_locals : Map[String, Bool] = Map([])
   let mut pi = 0
   while pi < params.length() {
     if params[pi].is_mut || ty_has_unresolved(ptys[pi]) {
-      b.aborted = true
+      lb_err(b, sp, "unsupported mut or unresolved closure parameter", params[pi].name)
       return l_unit()
     }
     param_locals.set(params[pi].name, true)
@@ -1907,7 +1884,7 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
         Some(lname) => {
           let cty = lb_var_ty(b, lname)
           if ty_has_unresolved(cty) {
-            b.aborted = true
+            lb_err(b, sp, "unresolved captured variable type", cname)
             return l_unit()
           }
           if b.mut_locals.contains(lname) {
@@ -1977,18 +1954,17 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
 ///|
 /// Lowers an indirect closure call `callee(raw_args...)` in `pir_mode`,
 /// preserving exact left-to-right argument and callee evaluation order.
-fn lb_call_closure(b : LB, callee : Expr, raw_args : Array[Expr], ty : Ty, sp : Span) -> LExpr {
-  let cv0 = lb_expr(b, callee)
+fn lb_call_closure_val(b : LB, cv0 : LExpr, raw_args : Array[Expr], ty : Ty, sp : Span) -> LExpr {
   let cty = l_expr_ty(cv0)
   let (ptys, rty) = match cty {
     TFn(ps, r) => (ps, r)
     _ => {
-      b.aborted = true
+      lb_err(b, sp, "indirect call target is not a function", ty_to_string(cty))
       return l_unit()
     }
   }
   if ptys.length() != raw_args.length() {
-    b.aborted = true
+    lb_err(b, sp, "indirect call arity mismatch", ty_to_string(cty))
     return l_unit()
   }
   let cv = lb_snap_for_exprs(b, b.tc, cv0, raw_args, 0)
@@ -1997,7 +1973,7 @@ fn lb_call_closure(b : LB, callee : Expr, raw_args : Array[Expr], ty : Ty, sp : 
   while i < raw_args.length() {
     match raw_args[i] {
       ENamedArg(_, _, _, _) | EMutArg(_, _) => {
-        b.aborted = true
+        lb_err(b, sp, "unsupported named or mut argument in closure call", "closure")
         return l_unit()
       }
       ae => {
@@ -2010,6 +1986,9 @@ fn lb_call_closure(b : LB, callee : Expr, raw_args : Array[Expr], ty : Ty, sp : 
   }
   let res_ty = if !ty_has_unresolved(ty) { ty } else { rty }
   lb_emit_call(b, res_ty, CClosure(cv), args, [])
+}
+fn lb_call_closure(b : LB, callee : Expr, raw_args : Array[Expr], ty : Ty, sp : Span) -> LExpr {
+  lb_call_closure_val(b, lb_expr(b, callee), raw_args, ty, sp)
 }
 
 ///|
@@ -2191,8 +2170,14 @@ fn lb_binary(b : LB, op : String, l : Expr, r : Expr, e : Expr, sp : Span) -> LE
     return LVar(n, TBool)
   }
   let lv0 = lb_expr(b, l)
-  let lv = lb_snap_for_expr(b, b.tc, lv0, r)
-  let rv = lb_expr(b, r)
+  let lv1 = lb_snap_for_expr(b, b.tc, lv0, r)
+  let rv0 = lb_expr(b, r)
+  let (lv, rv) = if op == "==" || op == "!=" {
+    let lt = l_expr_ty(lv1)
+    let rt = l_expr_ty(rv0)
+    (if ty_has_unresolved(lt) && !ty_has_unresolved(rt) { lb_refine_empty_init(lv1, rt) } else { lv1 },
+     if ty_has_unresolved(rt) && !ty_has_unresolved(lt) { lb_refine_empty_init(rv0, lt) } else { rv0 })
+  } else { (lv1, rv0) }
   lb_apply_binop(b, op, lv, rv, lb_expr_ty(b, e), sp)
 }
 
@@ -2369,9 +2354,9 @@ fn lb_place(b : LB, e : Expr) -> Option[LPlace] {
         None => None
       }
     EField(obj, f, _) => {
-      let base_pl : Option[LPlace] = match lb_place(b, obj) {
+      let base_pl = match lb_place(b, obj) {
         Some(pl) => Some(pl)
-        None => if b.g.pir_mode { let ov = lb_expr(b, obj); let bt = l_expr_ty(ov); match bt { TStruct(_, _) => { let tn = lb_temp(b, bt); lb_bind(b, tn, bt, ov); Some(LPlace::{ root: tn, root_ty: bt, projs: [] }) }; _ => None } } else { None }
+        None => lb_nonplace_container_temp(b, obj, true)
       }
       match base_pl {
         Some(pl) => {
@@ -2379,7 +2364,8 @@ fn lb_place(b : LB, e : Expr) -> Option[LPlace] {
           match bt {
             TStruct(_, _) => {
               let fty = match lb_expr_ty(b, e) { TError => lb_field_ty(b, bt, f); ft => ft }
-              pl.projs.push(LProj::{ kind: "field", field: f, index: l_unit(), base_ty: bt, ty: fty }); Some(pl)
+              pl.projs.push(LProj::{ kind: "field", field: f, index: l_unit(), base_ty: bt, ty: fty })
+              Some(pl)
             }
             _ => None
           }
@@ -2387,17 +2373,23 @@ fn lb_place(b : LB, e : Expr) -> Option[LPlace] {
         None => None
       }
     }
-    EIndex(obj, idx, _) =>
-      match lb_place(b, obj) {
+    EIndex(obj, idx, _) => {
+      let base_pl = match lb_place(b, obj) {
+        Some(pl) => Some(pl)
+        None => lb_nonplace_container_temp(b, obj, false)
+      }
+      match base_pl {
         Some(pl0) => {
           let pl = lb_snap_place_for(b, pl0, idx, true)
           let bt = l_place_ty(pl)
           let iv = lb_snapshot(b, lb_expr(b, idx))
           let ety = match lb_expr_ty(b, e) { TError => l_elem_ty(bt); t => t }
-          pl.projs.push(LProj::{ kind: "index", field: "", index: iv, base_ty: bt, ty: ety }); Some(pl)
+          pl.projs.push(LProj::{ kind: "index", field: "", index: iv, base_ty: bt, ty: ety })
+          Some(pl)
         }
         None => None
       }
+    }
     EMove(x, _) => lb_place(b, x)
     _ => None
   }
@@ -2563,7 +2555,10 @@ fn lg_find_fn(g : LG, pkg : String, rest : String) -> Option[FnInfo] {
   match lg_tc(g, pkg) {
     Some(tc) =>
       if has_qual_sep(rest) {
-        tc.methods.get(rest)
+        match tc.methods.get(rest) {
+          Some(fi) => Some(fi)
+          None => tc.fns.get(rest)
+        }
       } else {
         tc.fns.get(rest)
       }
@@ -2868,9 +2863,13 @@ fn lb_apply_into_conv(b : LB, v : LExpr, conv : IntoConv, sp : Span) -> LExpr {
       }
       _ => ("", "", None)
     }
+  } else if conv.kind == 0 && conv.name == "as_view" {
+    let n = lb_temp(b, rty)
+    let bi = CBuiltin(l_container_ns(src_ty) + ".as_view")
+    lb_emit(b, LSCall(n, rty, bi, [AVal(v)], [], false, sp))
+    return LVar(n, rty)
   } else {
-    lb_err(b, sp, "unsupported `#into` builtin conversion `" + conv.name + "`", conv.name)
-    return v
+    lb_err(b, sp, "unsupported `#into` builtin conversion `" + conv.name + "`", conv.name); return v
   }
   match fi_opt {
     Some(fi) => {
@@ -2997,6 +2996,7 @@ fn lb_call_user(
 ) -> LExpr {
   lg_enqueue(b.g, key)
   l_push_unique(b.callees, key)
+  let pir = b.g.pir_mode
   let tparams = finfo.decl.type_params
   let targs : Array[Ty] = []
   let subst : Map[String, Ty] = Map([])
@@ -3004,7 +3004,13 @@ fn lb_call_user(
     Some(ts) => {
       let mut i = 0
       while i < ts.length() {
-        let t = lb_ty_of(b, ts[i])
+        let t0 = lb_ty_of(b, ts[i])
+        let is_ret_only_err = pir &&
+          (match t0 {
+            TError => i < tparams.length() && !lb_tparam_in_params(finfo, tparams[i])
+            _ => false
+          })
+        let t = if is_ret_only_err { TUnit } else { t0 }
         targs.push(t)
         if i < tparams.length() {
           subst.set(tparams[i], t)
@@ -3153,7 +3159,6 @@ fn lb_call_user(
     ri = ri + 1
   }
   // 3. Assemble `args` and `places` in parameter order (evaluating omitted defaults).
-  let pir = b.g.pir_mode
   let mut last_default_k = -1
   k = 0
   while k < n {
@@ -3177,7 +3182,7 @@ fn lb_call_user(
           LVar(_, _) if !(pir && !recv_mut) => rv
           _ => {
             let t = l_expr_ty(rv)
-            let tn = lb_temp(b, t)
+            let tn = lb_pir_slot(b, t)
             lb_emit(b, LSLet(tn, t, rv))
             LVar(tn, t)
           }
@@ -3215,7 +3220,7 @@ fn lb_call_user(
           }
           _ => {
             let t = l_expr_ty(rv)
-            let tn = lb_temp(b, t)
+            let tn = lb_pir_slot(b, t)
             lb_emit(b, LSLet(tn, t, rv))
             param_bindings.set(params[offset + k].name, tn)
             LVar(tn, t)
@@ -3267,6 +3272,7 @@ fn lb_call_user(
           b.pkg = fpkg
           b.tc = def_tc
           b.type_subst = subst
+          let want_fn = pir && (match slot_tys[k] { TFn(_, _) => true; _ => false })
           let dv0 = lb_refine_empty_init(
             match d {
               EIdent("None", _) =>
@@ -3274,6 +3280,16 @@ fn lb_call_user(
                   lb_expr(b, d)
                 } else {
                   LCtor("Option", "None", [], slot_tys[k])
+                }
+              EIdent(dn, dsp) if want_fn && !param_bindings.contains(dn) =>
+                match lb_fn_ref_as_closure(b, "", dn, slot_tys[k], dsp) {
+                  Some(fr) => fr
+                  None => lb_expr(b, d)
+                }
+              EPath(dq, dm, dsp) if want_fn =>
+                match lb_fn_ref_as_closure(b, dq, dm, slot_tys[k], dsp) {
+                  Some(fr) => fr
+                  None => lb_expr(b, d)
                 }
               _ => lb_expr(b, d)
             },
@@ -3296,7 +3312,7 @@ fn lb_call_user(
               }
               _ => {
                 let t = l_expr_ty(dv)
-                let tn = lb_temp(b, t)
+                let tn = lb_pir_slot(b, t)
                 lb_emit(b, LSLet(tn, t, dv))
                 param_bindings.set(params[offset + k].name, tn)
                 LVar(tn, t)
@@ -3311,7 +3327,7 @@ fn lb_call_user(
         None => {
           let nv = LCtor("Option", "None", [], slot_tys[k])
           let nv_use = if has_any_default {
-            let tn = lb_temp(b, slot_tys[k])
+            let tn = lb_pir_slot(b, slot_tys[k])
             lb_emit(b, LSLet(tn, slot_tys[k], nv))
             param_bindings.set(params[offset + k].name, tn)
             LVar(tn, slot_tys[k])
@@ -3327,7 +3343,8 @@ fn lb_call_user(
     k = k + 1
   }
   let dicts = lb_collect_call_dicts(b, fpkg, finfo, subst, sp)
-  lb_emit_call(b, ret_ty, CItem(key, targs, dicts), args, places)
+  let eff_ret = if pir && (match ret_ty { TError => true; _ => false }) { subst_ty(l_gq_ty(fpkg, finfo.ret_ty), subst) } else { ret_ty }
+  lb_emit_call(b, eff_ret, CItem(key, targs, dicts), args, places)
 }
 
 ///|
@@ -3340,6 +3357,7 @@ fn lb_collect_call_dicts(
   subst : Map[String, Ty],
   sp : Span,
 ) -> Array[LDict] {
+  if b.g.pir_mode { return [] }
   let dicts : Array[LDict] = []
   match lg_tc(b.g, fpkg) {
     Some(ftc) => {
@@ -3369,28 +3387,6 @@ fn lb_collect_call_dicts(
     None => ()
   }
   dicts
-}
-
-///|
-fn lb_has_user_callee(b : LB, n : String, target : String, is_nonlocal_call : Bool) -> Bool {
-  if target.length() > 0 && !drv_l_starts_with(target, "builtin::") {
-    return true
-  }
-  if !is_nonlocal_call {
-    match lb_lookup(b, n) {
-      Some(ln) =>
-        match lb_var_ty(b, ln) {
-          TFn(_, _) => return true
-          _ => ()
-        }
-      None => ()
-    }
-  }
-  match b.tc.consts.get(n) {
-    Some(TFn(_, _)) => return true
-    _ => ()
-  }
-  b.tc.fns.contains(n) || b.tc.extern_fns.contains(n)
 }
 
 ///|
@@ -3435,9 +3431,20 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
   if !is_local && vname.length() > 0 {
     match lb_ctor_of(b, ty, vname) {
       Some(ek) => {
-        let is_fn = match callee {
-          EIdent(n, _) => b.tc.fns.contains(n)
-          _ => false
+        let is_fn = if drv_l_starts_with(target, "builtin::") {
+          false
+        } else {
+          match callee {
+            EIdent(n, _) => b.tc.fns.contains(n)
+            EPath(q, m, _) =>
+              b.tc.fns.contains(q + "::" + m) ||
+                (target.length() > 0 &&
+                  (match lg_find_fn(b.g, split_qual_name(target).prefix, split_qual_name(target).name) {
+                    Some(_) => true
+                    None => false
+                  }))
+            _ => false
+          }
         }
         if !is_fn {
           return LCtor(ek, vname, lb_refine_ctor_args(b, ty, vname, lb_exprs_into(b, raw_args, sp)), ty)
@@ -3456,7 +3463,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
   // Builtin statics and free builtins.
   match callee {
     EPath(q, m, _) =>
-      if q == "Array" ||
+      if (q == "Array" ||
         q == "FixedArray" ||
         q == "ImmArray" ||
         q == "Bytes" ||
@@ -3464,7 +3471,9 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
         q == "Map" ||
         q == "Double" ||
         (b.g.pir_mode &&
-          (q == "Float" || q == "Float32" || q == "Channel" || q == "Mutex" || q == "AtomicInt")) {
+          (q == "Float" || q == "Float32" || q == "Channel" || q == "Mutex" || q == "AtomicInt"))) &&
+        !b.tc.fns.contains(q + "::" + m) &&
+        (target.length() == 0 || drv_l_starts_with(target, "builtin::")) {
         return lb_builtin_static(b, q, m, raw_args, ty, sp)
       }
     EIdent(n, _) =>
@@ -3663,7 +3672,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
                 }
               }
             }
-            b.aborted = true
+            lb_err(b, sp, "unsupported panic arity", "panic")
             return l_unit()
           }
           let _ = lb_exprs(b, raw_args)
@@ -3840,23 +3849,33 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     }
     None => ()
   }
-  if target.length() == 0 || drv_l_starts_with(target, "builtin::") || drv_l_starts_with(target, "closure::") {
-    if b.g.pir_mode && !drv_l_starts_with(target, "builtin::") {
-      match lb_expr_ty(b, callee) {
-        TFn(_, _) => return lb_call_closure(b, callee, raw_args, ty, sp)
-        _ => ()
-      }
+  let pir = b.g.pir_mode
+  let try_clo = fn() -> Option[LExpr] {
+    if !pir { return None }
+    match lb_expr_ty(b, callee) { TFn(_, _) => return Some(lb_call_closure(b, callee, raw_args, ty, sp)); _ => () }
+    let cc = match callee { EIdent(cn, _) => lb_const_item(b, "", cn); EPath(cq, cm, _) => lb_const_item(b, cq, cm); _ => None }
+    match cc {
+      Some(cr) =>
+        match l_expr_ty(cr) {
+          TFn(_, _) => Some(lb_call_closure_val(b, cr, raw_args, ty, sp))
+          _ => None
+        }
+      None => None
     }
-    lb_err(b, sp, "unsupported call target `" + target + "`", target)
+  }
+  if target.length() == 0 || drv_l_starts_with(target, "builtin::") || drv_l_starts_with(target, "closure::") {
+    match try_clo() { Some(r) => return r; None => () }
+    let emsg = match callee {
+      EPath(q, m, _) if target.length() == 0 => "unresolved qualified_call qual=" + q + " mem=" + m
+      _ => "unsupported call target `" + target + "`"
+    }
+    lb_err(b, sp, emsg, target)
     return l_unit()
   }
   let qp = split_qual_name(target)
   match lg_find_fn(b.g, qp.prefix, qp.name) {
     Some(fi) => lb_call_user(b, "fn:" + target, qp.prefix, fi, raw_args, None, false, sp, ty)
-    None => {
-      lb_err(b, sp, "unknown callee `" + target + "`", target)
-      l_unit()
-    }
+    None => match try_clo() { Some(r) => r; None => { lb_err(b, sp, "unknown callee `" + target + "`", target); l_unit() } }
   }
 }
 
@@ -3896,15 +3915,18 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
       return LPure("Pion.Cast", vs, TFloat)
     }
     if q == "Channel" && m == "new" && vs.length() <= 1 {
+      let cty = lb_default_unres_res_pir(b, ty)
       let cap_v = if vs.length() == 1 { vs[0] } else { l_int_lit(0, TInt) }
-      let n = lb_temp(b, ty)
-      lb_emit(b, LSCall(n, ty, CBuiltin("Pion.Channel.new"), [AVal(cap_v)], [], false, sp))
-      return LVar(n, ty)
+      let n = lb_temp(b, cty)
+      lb_emit(b, LSCall(n, cty, CBuiltin("Pion.Channel.new"), [AVal(cap_v)], [], false, sp))
+      return LVar(n, cty)
     }
     if q == "Mutex" && m == "new" && vs.length() == 1 {
-      let n = lb_temp(b, ty)
-      lb_emit(b, LSCall(n, ty, CBuiltin("Pion.Mutex.new"), [AVal(lb_refine_empty_init(vs[0], l_elem_ty(ty)))], [], false, sp))
-      return LVar(n, ty)
+      let mty = lb_default_unres_res_pir(b, ty)
+      let n = lb_temp(b, mty)
+      let init_v = lb_refine_empty_init(vs[0], l_elem_ty(mty))
+      lb_emit(b, LSCall(n, mty, CBuiltin("Pion.Mutex.new"), [AVal(init_v)], [], false, sp))
+      return LVar(n, mty)
     }
     if q == "AtomicInt" && m == "new" && vs.length() == 1 {
       let n = lb_temp(b, TAtomicInt)
@@ -3929,6 +3951,9 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
   }
   if (q == "Array" || q == "FixedArray" || q == "ImmArray") && m == "make" && vs.length() == 2 {
     return LPure(ns + ".make", [vs[0], lb_refine_empty_init(vs[1], l_elem_ty(ty))], ty)
+  }
+  if q == "FixedArray" && m == "makei" && vs.length() == 2 {
+    return lb_emit_call(b, ty, CBuiltin("Pion.FixedArray.makei"), [AVal(vs[0]), AVal(vs[1])], [])
   }
   if (q == "FixedArray" || q == "ImmArray") && m == "from_array" && vs.length() == 1 {
     return LPure(ns + ".from_array", [lb_refine_empty_init(vs[0], TArray(l_elem_ty(ty)))], ty)
@@ -4026,7 +4051,8 @@ fn lb_builtin_method(
         }
         ui = ui + 1
       }
-      let vs = lb_exprs(b, unwrapped)
+      let vs0 = lb_exprs(b, unwrapped)
+      let vs = if vc_bname == "Pion.FixedArray.blit_to" { qbe_reorder_fixed_blit_vals(raw_args, vs0) } else { vs0 }
       let all : Array[LArg] = [AVal(ov2)]
       let mut i = 0
       while i < vs.length() {
@@ -4038,10 +4064,11 @@ fn lb_builtin_method(
         all.push(AVal(va))
         i = i + 1
       }
-      if l_wants_value(ty) {
-        let n = lb_temp(b, ty)
-        lb_emit(b, LSCall(n, ty, CBuiltin(vc_bname), all, [], false, sp))
-        return LVar(n, ty)
+      let call_ty = if vc_bname == "Pion.Mutex.lock" && ty_has_unresolved(ty) { l_elem_ty(l_expr_ty(ov2)) } else { ty }
+      if l_wants_value(call_ty) {
+        let n = lb_temp(b, call_ty)
+        lb_emit(b, LSCall(n, call_ty, CBuiltin(vc_bname), all, [], false, sp))
+        return LVar(n, call_ty)
       }
       lb_emit(b, LSCall("", TUnit, CBuiltin(vc_bname), all, [], false, sp))
       return l_unit()
@@ -4260,21 +4287,24 @@ fn lb_builtin_method(
         return LPure("Pion.Map." + m, all, res_ty)
       }
     }
-    TDouble => {
-      if (m == "to_bits" ||
-        m == "reinterpret_as_uint64" ||
-        m == "reinterpret_as_int64" ||
-        m == "is_nan" ||
-        m == "is_inf" ||
-        m == "is_finite") && raw_args.length() == 0 {
-        let ov = lb_expr(b, obj)
-        return LPure("Pion.Double." + m, [ov], ty)
+    TDouble | TFloat => {
+      let is_dbl_u = match rt {
+        TDouble =>
+          m == "to_bits" ||
+            m == "reinterpret_as_uint64" ||
+            m == "reinterpret_as_int64" ||
+            m == "is_nan" ||
+            m == "is_inf" ||
+            m == "is_finite"
+        _ => false
       }
-      if m == "compare" && raw_args.length() == 1 {
-        let ov = lb_expr(b, obj)
-        let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+      if is_dbl_u && raw_args.length() == 0 {
+        return LPure("Pion.Double." + m, [lb_expr(b, obj)], ty)
+      }
+      if ((match rt { TDouble => m == "compare"; _ => false }) || m == "pow" || m == "atan2") && raw_args.length() == 1 {
+        let ov2 = lb_snap_for_exprs(b, b.tc, lb_expr(b, obj), raw_args, 0)
         let vs = lb_exprs(b, raw_args)
-        return LPure("Pion.Double.compare", [ov2, vs[0]], ty)
+        return LPure((match rt { TDouble => "Pion.Double."; _ => "Pion.Float." }) + m, [ov2, vs[0]], ty)
       }
     }
     TOption(_) | TResult(_, _) => {
@@ -4323,6 +4353,11 @@ fn lb_builtin_method(
           let vs = lb_exprs(b, raw_args)
           return LPure(l_scalar_ns(rt) + "." + m, [ov2, vs[0]], ty)
         }
+      }
+      if b.g.pir_mode &&
+        (((m == "min" || m == "max") && raw_args.length() == 1) ||
+          (m == "clamp" && raw_args.length() == 2)) {
+        return lb_numeric_minmax_clamp(b, obj, m, raw_args, rt)
       }
     }
     _ => ()
@@ -4457,7 +4492,11 @@ fn lb_method(b : LB, e : Expr) -> LExpr {
       match lg_find_fn(b.g, qp.prefix, qp.name + "::" + m) {
         Some(fi) =>
           return lb_call_user(b, "fn:" + gname + "::" + m, qp.prefix, fi, raw_args, Some(obj), recv_mut, sp, ty)
-        None => ()
+        None => if b.g.pir_mode && (raw_rt is TStruct(_, _)) {
+          let oty = lb_ty_of(b, raw_rt)
+          let fty = lb_field_ty(b, oty, m)
+          if fty is TFn(_, _) { return lb_call_closure_val(b, lb_snapshot(b, LField(lb_expr(b, obj), m, oty, fty)), raw_args, ty, sp) }
+        }
       }
     }
     _ => ()
@@ -4618,6 +4657,13 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
   match cond {
     EBinary("&&", l, r, _) =>
       if l_cond_has_is(cond) {
+        if b.g.pir_mode {
+          let terms : Array[Expr] = []
+          l_flatten_and_terms(cond, terms)
+          if terms.length() > 64 {
+            return lb_cond_branch_flat(b, terms, then_c, else_c, ty)
+          }
+        }
         return lb_cond_branch(b, l, LCCond(r, then_c, else_c), else_c, ty)
       }
     EIs(x, pat, _) => {
@@ -5863,7 +5909,8 @@ fn lb_diverged(b : LB) -> Bool {
 /// Binds `v` to the new variable `n` (retargeting a just-emitted temporary).
 fn lb_bind(b : LB, n : String, ty : Ty, v : LExpr) -> Unit {
   match v {
-    LVar(t, _) => if lb_retarget(b, t, n, false) { return }
+    LVar(t, vt) if !(ty_has_unresolved(vt) && !ty_has_unresolved(ty)) =>
+      if lb_retarget(b, t, n, false) { return }
     _ => ()
   }
   lb_emit(b, LSLet(n, ty, v))
@@ -5937,7 +5984,7 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
         }
       }
       let v0 = lb_expr(b, init)
-      let ty = if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) }
+      let ty = lb_default_unres_res_pir(b, if !ty_has_unresolved(ty0) { ty0 } else { l_expr_ty(v0) })
       let v = lb_refine_empty_init(v0, ty)
       let n = lb_declare(b, name, ty)
       if is_mut { b.mut_locals.set(n, true) }
@@ -5946,10 +5993,18 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
     }
     SLetTuple(names, ty_ann, init, sp) => {
       let v0 = lb_expr(b, init)
-      let ann_ty = pir_resolve_ann_ty(b, ty_ann)
-      let ty = if !ty_has_error(ann_ty) { ann_ty } else {
-        match lb_expr_ty(b, init) { TError => l_expr_ty(v0); t => t }
+      if names.length() == 0 {
+        return
       }
+      let ann_ty = pir_resolve_ann_ty(b, ty_ann)
+      let ty = lb_default_unres_res_pir(
+        b,
+        if !ty_has_error(ann_ty) {
+          ann_ty
+        } else {
+          match lb_expr_ty(b, init) { TError => l_expr_ty(v0); t => t }
+        },
+      )
       let v = lb_refine_empty_init(v0, ty)
       let tys = match ty {
         TTuple(es) => es
@@ -6159,6 +6214,9 @@ fn lb_stmt(b : LB, s : Stmt) -> Unit {
       lb_open(b)
       lb_push_scope(b)
       let xv = lb_declare(b, var_name, et)
+      if var_name == "_" {
+        b.scopes[b.scopes.length() - 1].set("_", xv)
+      }
       lb_emit(b, LSCall(xv, et, CBuiltin(ns + ".get"), [AVal(av), AVal(LVar(ii, TInt))], [], false, EMPTY_SPAN))
       if idx_name.length() > 0 {
         let kv = lb_declare(b, idx_name, TInt)
@@ -6529,66 +6587,6 @@ fn lg_lower_fn(g : LG, tc : TypeChecker, key : String, lean_name : String, fi : 
     var_spans: b.var_spans,
     callees: b.callees,
   }
-}
-
-///|
-/// Builds a lightweight per-package lowering context for PIR codegen (reusing
-/// `llbc.pion` as the single source of truth shared with Lean 4 extraction).
-fn pir_lg_new(tc : TypeChecker, pir_release : Bool) -> LG {
-  let empty_pkg = Package::{ name: tc.pkg_name, files: [] }
-  let inputs : Array[LlbcInput] = [
-    LlbcInput::{ name: tc.pkg_name, pkg: empty_pkg, tc: tc, seed: false },
-  ]
-  let pkg_idx : Map[String, Int] = Map([])
-  pkg_idx.set(tc.pkg_name, 0)
-  let mut i = 0
-  while i < tc.all_imported_pkg_names.length() {
-    let pname = tc.all_imported_pkg_names[i]
-    if !pkg_idx.contains(pname) {
-      match tc.all_imported_pkgs.get(pname) {
-        Some(ipkg) => {
-          pkg_idx.set(pname, inputs.length())
-          inputs.push(
-            LlbcInput::{
-              name: pname,
-              pkg: Package::{ name: pname, files: [] },
-              tc: ipkg.tc,
-              seed: false,
-            },
-          )
-        }
-        None => ()
-      }
-    }
-    i = i + 1
-  }
-  LG::{
-    inputs: inputs,
-    pkg_idx: pkg_idx,
-    queued: Map([]),
-    work: [],
-    pkgs: [],
-    diags: [],
-    pir_mode: true,
-    pir_release: pir_release,
-    pir_fn_cache: Map([]),
-    pir_inline_cand_cache: Map([]),
-    pir_noescape_cache: Map([]),
-    pir_noescape_ready: false,
-    pir_agg_noescape_cache: Map([]),
-  }
-}
-
-///|
-/// Lowers a single non-generic function into PIR (`LFnDef`), returning `None`
-/// immediately on any construct outside the PIR lowering subset.
-fn pir_lower_fn(
-  g : LG,
-  tc : TypeChecker,
-  fd : FnDecl,
-  fi : FnInfo,
-) -> Option[LFnDef] {
-  pir_lower_fn_subst(g, tc, fd, fi, Map([]), "")
 }
 
 ///|

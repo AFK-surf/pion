@@ -80,12 +80,24 @@ for pat in (r'wrap_m_lf_second_of__mono_Int$', r'wrap_m_lf_second_elem__mono_\w*
 # Confirm Array[FlatEntry] actually uses flat 16B+RC stride (w 528 = (2 << 8) | 16)
 assert '$pion_arr_new(l 2, w 528)' in ir, f"{mode}: Array[FlatEntry] lost flat 16B+RC stride (w 528)"
 # `Float` / `UInt` / `Double` targets are called with their own ABI.
-for pat, abi in ((r'wrap_m_lf_same__mono_Float$', 's'), (r'wrap_lf_half$', 's'),
-                 (r'wrap_m_lf_same__mono_UInt$', 'w'), (r'wrap_lf_bump$', 'w'),
-                 (r'wrap_m_lf_same__mono_Double$', 'd')):
-    for w in wrap(pat):
-        body = wraps[w]
-        assert re.search(r'%rv =' + abi + r' call \$[^(]+\(' + abi + ' %ap0', body), f"{mode}: {w} lost the {abi} ABI:\n{body}"
+# In release mode, local non-escaping `let fh = half; fh(b)` / `let fb = bump; fb(...)`
+# may be beta-reduced and inlined by PIR, while `dev` always emits `wrap_lf_half` / `wrap_lf_bump`.
+for pat, abi, may_inline_in_release in (
+    (r'wrap_m_lf_same__mono_Float$', 's', False),
+    (r'wrap_lf_half$', 's', True),
+    (r'wrap_m_lf_same__mono_UInt$', 'w', False),
+    (r'wrap_lf_bump$', 'w', True),
+    (r'wrap_m_lf_same__mono_Double$', 'd', False),
+):
+    matched = [n for n in wraps if re.search(pat, n)]
+    if matched:
+        for w in matched:
+            body = wraps[w]
+            assert re.search(r'%rv =' + abi + r' call \$[^(]+\(' + abi + ' %ap0', body), f"{mode}: {w} lost the {abi} ABI:\n{body}"
+    elif mode == 'release' and may_inline_in_release:
+        pass
+    else:
+        raise AssertionError(f"{mode}: no fn value wrapper matching {pat} (got {sorted(wraps)})")
 # Polymorphic `first_of`: a constant flag at the concrete `String` site, an
 # env-loaded flag inside `poly_first[T]`, always after the value arguments
 # (`Array[Int]` is a compact 4-byte layout: that instance is monomorphized).
@@ -102,8 +114,9 @@ for w in fo:
     else:
         assert call.endswith('l ' + flag), f"{mode}: {w} passes the wrong flag: {call}"
 # `pick` (generic) and the user fns `pick__tp_0` / `pick__mono_Int` get
-# distinct thunks.
-for pat in (r'wrap_tp0_lf_pick$', r'wrap_lf_pick__tp_0$', r'wrap_lf_pick__mono_Int$'):
+# distinct thunks (in release mode PIR may beta-reduce/inline the local non-generic ones).
+pick_pats = (r'wrap_tp0_lf_pick$', r'wrap_lf_pick__tp_0$', r'wrap_lf_pick__mono_Int$') if mode == 'dev' else (r'wrap_tp0_lf_pick$',)
+for pat in pick_pats:
     assert len(wrap(pat)) == 1, f"{mode}: {pat}"
 # No thunk calls a generic fn without instantiating it.
 for w, body in wraps.items():
