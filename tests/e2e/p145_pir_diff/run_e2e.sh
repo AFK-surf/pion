@@ -4154,6 +4154,16 @@ pub fn main(world : World) -> Int {
   must(ptr_read_i64((addr64 + 17L) as Ptr, 0L) == 0x0102030405060708L, "Int64 as Ptr deref")
   must(ptr_is_null(0L as Ptr), "0L as Ptr")
   must((ptr_null() as UInt64) == 0UL, "null as UInt64")
+  must(((buf as UInt64) as Ptr) as Int64 == addr64, "UInt64 round trip")
+  must(ptr_addr(buf as Ptr) == addr64, "Ptr as Ptr")
+  let small = rd32(buf, 60L)
+  must(((small as Ptr) as Int) == 77, "Int as Ptr as Int")
+  must(((small as Ptr) as Int64) == 77L, "Int as Ptr as Int64")
+  let neg = -small
+  must(((neg as Ptr) as Int64) == -77L, "Int as Ptr sign-extends")
+  let big = 0xFFFFFFFFU
+  must(((big as Ptr) as Int64) == 4294967295L, "UInt as Ptr zero-extends")
+  must(((big as Ptr) as UInt) == big, "UInt as Ptr as UInt")
   let mut k = 0L
   while k < 16L {
     ptr_write_u8(buf, 64L + k, (k * 13L).to_int())
