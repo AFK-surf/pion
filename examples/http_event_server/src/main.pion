@@ -616,10 +616,195 @@ fn functional(world : World, failures : AtomicInt) -> Unit {
   expect(world, failures, c3 && n3 == 0 && u3 == 11 && out3.to_string().starts_with("HTTP/1.1 400"), "malformed: " + out3.to_string())
 }
 
+/// Waits up to 5 s for `fd` to report `bit` on `p`.
+fn wait_for(world : World, p : net::Poller, fd : Int, bit : Int) -> Bool {
+  let mut tries = 0
+  while tries < 50 {
+    let n = net::poller_wait(world, p, 100)
+    let mut i = 0
+    while i < n {
+      if p.fds[i] == fd && net::has_event(p.events[i], bit) {
+        return true
+      }
+      i = i + 1
+    }
+    tries = tries + 1
+  }
+  false
+}
+
+/// `std/net` over a real loopback pair: the `*_result` wrappers, a multi-chunk
+/// `WriteQueue` drained through `EV_WRITE` backpressure, EOF, and standalone
+/// `WakeHandle`s attached by a worker thread to its own poller.
+fn net_api(world : World, failures : AtomicInt) -> Unit {
+  let p = match net::poller_new(world) {
+    Ok(p) => p
+    Err(e) => {
+      expect(world, failures, false, "net poller: " + e)
+      return
+    }
+  }
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  expect(world, failures, lfd >= 0 && tcp_set_nonblock(world, lfd, true), "net listen")
+  let wb = net::tcp_accept_nb_result(world, lfd)
+  expect(world, failures, wb == net::AcceptResult::WouldBlock, "accept would block")
+  let cfd = tcp_connect(world, "127.0.0.1", tcp_local_port(world, lfd))
+  expect(world, failures, cfd >= 0 && net::poller_add(world, p, lfd, net::EV_READ), "net connect")
+  expect(world, failures, wait_for(world, p, lfd, net::EV_READ), "listener readable")
+  let sfd = match net::tcp_accept_nb_result(world, lfd) {
+    net::AcceptResult::Accepted(fd) => fd
+    net::AcceptResult::WouldBlock => -2
+    net::AcceptResult::Err => -1
+  }
+  expect(world, failures, sfd >= 0 && net::poller_add(world, p, sfd, net::EV_READ), "accepted " + sfd.to_string())
+  let sb = StringBuilder()
+  let rb = net::tcp_read_nb_result(world, sfd, sb, 4096)
+  expect(world, failures, rb == net::IoResult::WouldBlock, "read would block")
+  expect(world, failures, tcp_write(world, cfd, "ping") == 4, "client ping")
+  expect(world, failures, wait_for(world, p, sfd, net::EV_READ), "server readable")
+  let r1 = net::tcp_read_nb_result(world, sfd, sb, 4096)
+  expect(world, failures, r1 == net::IoResult::Bytes(4) && sb.to_string() == "ping", "read ping: " + sb.to_string())
+  let w1 = net::tcp_write_nb_result(world, sfd, "xpong", 1)
+  expect(world, failures, w1 == net::IoResult::Bytes(4), "write pong")
+  expect(world, failures, tcp_read(world, cfd, 4) == "pong", "client got pong")
+  // 16 MiB in 64 KiB, small and odd-sized pieces: more than loopback socket
+  // buffers hold on every OS, so the first flush must report backpressure.
+  let q = net::write_queue_new()
+  let want = StringBuilder()
+  let mut i = 0
+  while want.length() < 16 * 1024 * 1024 {
+    let size = if i % 3 == 0 { 65536 } else if i % 3 == 1 { 17 } else { 4099 }
+    let piece = StringBuilder()
+    piece.write_string("<" + i.to_string() + ">")
+    while piece.length() < size {
+      piece.write_byte(((i * 7 + piece.length()) % 26 + 97).to_byte())
+    }
+    let text = piece.to_string()
+    net::wq_push(q, text)
+    want.write_string(text)
+    i = i + 1
+  }
+  let total = want.length()
+  expect(world, failures, net::wq_pending(q) == total, "queued " + total.to_string())
+  let first = net::wq_flush_result(world, sfd, q)
+  expect(world, failures, first == net::FlushResult::WouldBlock && net::wq_pending(q) > 0, "flush hits backpressure")
+  let got = StringBuilder()
+  let mut stalls = 0
+  let mut rounds = 0
+  let mut flushed = first == net::FlushResult::Flushed
+  while got.length() < total && stalls == 0 {
+    // Read everything already sent, then wait for EV_WRITE and flush again.
+    while got.length() < total - net::wq_pending(q) && stalls == 0 {
+      let chunk = tcp_read(world, cfd, 1 << 20)
+      if chunk.length() == 0 {
+        stalls = 1
+      }
+      got.write_string(chunk)
+    }
+    if !flushed && stalls == 0 {
+      let _ = net::poller_mod(world, p, sfd, net::EV_READ | net::EV_WRITE)
+      if !wait_for(world, p, sfd, net::EV_WRITE) {
+        stalls = 2
+      }
+      let _ = net::poller_mod(world, p, sfd, net::EV_READ)
+      match net::wq_flush_result(world, sfd, q) {
+        net::FlushResult::Flushed => flushed = true
+        net::FlushResult::WouldBlock => ()
+        net::FlushResult::Err => stalls = 3
+      }
+      rounds = rounds + 1
+    }
+  }
+  expect(world, failures, stalls == 0 && flushed && net::wq_pending(q) == 0, "drained, stall " + stalls.to_string())
+  expect(world, failures, got.length() == total && got.to_string() == want.to_string(), "16 MiB intact after " + rounds.to_string() + " EV_WRITE rounds")
+  expect(world, failures, net::wq_flush(world, sfd, q) == 1, "empty flush")
+  tcp_close(world, cfd)
+  expect(world, failures, wait_for(world, p, sfd, net::EV_READ), "eof readable")
+  let eof = net::tcp_read_nb_result(world, sfd, sb, 4096)
+  expect(world, failures, eof == net::IoResult::Eof, "read eof")
+  let _ = net::poller_del(world, p, sfd)
+  tcp_close(world, sfd)
+  let _ = net::poller_del(world, p, lfd)
+  tcp_close(world, lfd)
+  net::poller_close(world, p)
+  // Wake handles made up front (as a server hands them to workers), each
+  // attached by its worker to the worker's own poller.
+  let handles : Array[net::WakeHandle] = []
+  let mut k = 0
+  while k < 2 {
+    match net::waker_new(world) {
+      Ok(h) => handles.push(h)
+      Err(e) => expect(world, failures, false, "waker_new: " + e)
+    }
+    k = k + 1
+  }
+  if handles.length() != 2 {
+    return
+  }
+  let shared = ImmArray::from_array(handles)
+  let ready : Channel[Int] = Channel::new(2)
+  let woke = AtomicInt::new(0)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut id = 0
+    while id < 2 {
+      let h = shared[id]
+      spawn(s, fn() -> Unit {
+        match net::poller_new(world) {
+          Ok(wp) => {
+            let ok = net::poller_attach_waker(world, wp, h)
+            ready.send(if ok { 1 } else { 0 })
+            if ok && wait_for(world, wp, net::waker_fd(h), net::EV_READ) && net::waker_drain(world, h) > 0 {
+              let _ = woke.fetch_add(1)
+            }
+            net::waker_close(world, wp, h)
+            net::poller_close(world, wp)
+          }
+          Err(_) => {
+            ready.send(0)
+            net::waker_close_unattached(world, h)
+          }
+        }
+      })
+      id = id + 1
+    }
+    let mut up = 0
+    let mut j = 0
+    while j < 2 {
+      up = up + match ready.recv() {
+        Some(v) => v
+        None => 0
+      }
+      j = j + 1
+    }
+    expect(world, failures, up == 2, "workers attached wakers: " + up.to_string())
+    let mut m = 0
+    while m < 2 {
+      expect(world, failures, net::waker_wake(world, shared[m]), "wake " + m.to_string())
+      m = m + 1
+    }
+  })
+  expect(world, failures, woke.load() == 2, "workers woken: " + woke.load().to_string())
+  expect(world, failures, !net::waker_wake(world, shared[0]), "closed waker refuses wake")
+  match net::waker_new(world) {
+    Ok(h) => {
+      net::waker_close_unattached(world, h)
+      net::waker_close_unattached(world, h)
+      expect(world, failures, !net::waker_wake(world, h) && net::waker_drain(world, h) == 0, "unattached close")
+    }
+    Err(e) => expect(world, failures, false, "waker_new: " + e)
+  }
+  io_println(
+    world,
+    "std/net: accept/read/write results, " + total.to_string() + " B WriteQueue over " + rounds.to_string() +
+    " EV_WRITE rounds, EOF, 2 cross-thread wakers",
+  )
+}
+
 fn self_test(world : World) -> Int {
   let failures = AtomicInt::new(0)
   functional(world, failures)
   loopback(world, failures)
+  net_api(world, failures)
   if failures.load() != 0 {
     io_eprintln(world, "self-test FAILED: " + failures.load().to_string() + " check(s)")
     return 1

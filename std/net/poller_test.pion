@@ -22,18 +22,144 @@ test "masks, interest and descriptions" {
   debug_assert(is_again(-2) && !is_again(-1) && !is_again(0), "again")
 }
 
+fn rep(s : String, n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_string(s)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Unsent bytes of `q` in order (test helper; seals nothing).
+fn wq_text(q : WriteQueue) -> String {
+  let sb = StringBuilder()
+  let mut i = q.head
+  while i < q.chunks.length() {
+    let c = q.chunks[i]
+    let from = if i == q.head { q.off } else { 0 }
+    sb.write_substring(c, from, c.length())
+    i = i + 1
+  }
+  let t = q.tail.to_string()
+  let from = if q.head >= q.chunks.length() { q.off } else { 0 }
+  sb.write_substring(t, from, t.length())
+  sb.to_string()
+}
+
 test "write queue keeps only unsent bytes" {
   let q = write_queue_new()
-  debug_assert(wq_pending(q) == 0, "empty")
+  debug_assert(wq_pending(q) == 0 && wq_text(q) == "", "empty")
+  wq_push(q, "")
+  debug_assert(wq_pending(q) == 0 && q.chunks.length() == 0, "empty push is a no-op")
   wq_push(q, "hello ")
   wq_push(q, "world")
-  debug_assert(wq_pending(q) == 11 && q.data == "hello world", "appended: " + q.data)
+  debug_assert(wq_pending(q) == 11 && wq_text(q) == "hello world", "appended: " + wq_text(q))
+  wq_advance(q, 0)
+  wq_advance(q, -3)
+  debug_assert(wq_pending(q) == 11, "n <= 0 is a no-op")
   wq_advance(q, 4)
-  debug_assert(wq_pending(q) == 7 && q.off == 4, "partial send")
+  debug_assert(wq_pending(q) == 7 && wq_text(q) == "o world", "partial send: " + wq_text(q))
   wq_push(q, "!")
-  debug_assert(q.data == "o world!" && q.off == 0, "compacted on push: " + q.data)
+  debug_assert(wq_pending(q) == 8 && wq_text(q) == "o world!", "push after partial send: " + wq_text(q))
   wq_advance(q, 8)
-  debug_assert(wq_pending(q) == 0 && q.data == "" && q.off == 0, "drained resets")
-  wq_push(q, "next")
-  debug_assert(q.data == "next", "reuse after drain")
+  debug_assert(wq_pending(q) == 0 && q.chunks.length() == 0 && q.head == 0 && q.off == 0, "drained resets")
+  let next = "next"
+  wq_push(q, next)
+  debug_assert(wq_text(q) == "next" && wq_pending(q) == 4, "reuse after drain")
+  debug_assert(q.chunks.length() == 1 && physical_equal(q.chunks[0], next), "push into an empty queue does not copy")
+  wq_advance(q, 100)
+  debug_assert(wq_pending(q) == 0 && wq_text(q) == "", "advance past the end drains")
+}
+
+test "write queue advances across large chunks" {
+  let q = write_queue_new()
+  let a = rep("a", 5000)
+  let b = rep("b", 6000)
+  let c = rep("c", 7000)
+  wq_push(q, a)
+  wq_push(q, "xy")
+  wq_push(q, b)
+  wq_push(q, c)
+  // `a`, sealed "xy", `b`, `c`: large pushes are stored without copying.
+  debug_assert(q.chunks.length() == 4 && q.chunks[1] == "xy", "segments: " + q.chunks.length().to_string())
+  debug_assert(wq_pending(q) == 18002, "pending")
+  wq_advance(q, 4999)
+  debug_assert(q.head == 0 && q.off == 4999 && wq_pending(q) == 13003, "inside first chunk")
+  wq_advance(q, 1 + 2 + 3000)
+  debug_assert(q.head == 2 && q.off == 3000 && q.chunks[0] == "" && q.chunks[1] == "", "crossed two chunks, released them")
+  debug_assert(wq_text(q) == rep("b", 3000) + c, "remaining text")
+  wq_advance(q, 3000 + 6999)
+  debug_assert(wq_pending(q) == 1 && wq_text(q) == "c", "one byte left")
+  wq_advance(q, 1)
+  debug_assert(wq_pending(q) == 0 && q.chunks.length() == 0, "drained")
+}
+
+test "write queue coalesces small pushes and seals the tail" {
+  let q = write_queue_new()
+  let mut i = 0
+  while i < 100 {
+    wq_push(q, "0123456789")
+    i = i + 1
+  }
+  // The first push into the empty queue is kept as-is, the rest coalesce.
+  debug_assert(q.chunks.length() == 1 && q.tail.length() == 990, "coalesced in the tail")
+  wq_advance(q, 15)
+  debug_assert(q.chunks.length() == 2 && q.head == 1 && q.tail.length() == 0 && q.off == 5, "sealed on send")
+  wq_push(q, "tail")
+  debug_assert(wq_pending(q) == 989 && wq_text(q).ends_with("89tail") && wq_text(q).starts_with("56789"), "order kept")
+  // A tail that reaches WQ_TAIL_MAX is sealed into its own chunk.
+  let big = rep("z", WQ_SMALL - 1)
+  let mut k = 0
+  while k < 17 {
+    wq_push(q, big)
+    k = k + 1
+  }
+  debug_assert(q.chunks.length() == 3 && q.tail.length() < WQ_TAIL_MAX, "tail sealed at the cap")
+  debug_assert(wq_pending(q) == 989 + 17 * (WQ_SMALL - 1), "pending after cap")
+}
+
+test "write queue under long backpressure stays linear and compacts" {
+  let q = write_queue_new()
+  let piece = rep("p", WQ_SMALL)
+  // 2,000 x 4 KiB = 8 MiB queued while the peer never reads; the old
+  // `data = data + s` queue copied ~8 GiB here.
+  let mut i = 0
+  while i < 2000 {
+    wq_push(q, piece)
+    i = i + 1
+  }
+  debug_assert(wq_pending(q) == 2000 * WQ_SMALL && q.chunks.length() == 2000, "queued")
+  // Drain in partial writes while pushing more: slots must be compacted away.
+  let mut j = 0
+  while j < 3000 {
+    wq_advance(q, WQ_SMALL + 1)
+    wq_push(q, piece)
+    debug_assert(q.head < 32 || q.head * 2 < q.chunks.length(), "compacted at " + j.to_string())
+    j = j + 1
+  }
+  debug_assert(wq_pending(q) == 2000 * WQ_SMALL - 3000, "pending after churn")
+  debug_assert(q.chunks.length() - q.head <= 2001 && q.chunks.length() <= 4002, "slots bounded: " + q.chunks.length().to_string())
+  let mut k = q.head
+  let mut sum = 0
+  while k < q.chunks.length() {
+    sum = sum + q.chunks[k].length()
+    k = k + 1
+  }
+  debug_assert(sum - q.off == wq_pending(q), "pending matches the live segments")
+  let mut z = 0
+  while z < q.head {
+    debug_assert(q.chunks[z] == "", "sent slot released")
+    z = z + 1
+  }
+  wq_advance(q, wq_pending(q))
+  debug_assert(wq_pending(q) == 0 && q.chunks.length() == 0, "fully drained")
+}
+
+test "result enums compare by variant" {
+  debug_assert(IoResult::Bytes(3) == IoResult::Bytes(3) && IoResult::Bytes(3) != IoResult::Bytes(4), "bytes")
+  debug_assert(IoResult::WouldBlock != IoResult::Eof && IoResult::Err == IoResult::Err, "io")
+  debug_assert(FlushResult::Flushed != FlushResult::WouldBlock, "flush")
+  debug_assert(AcceptResult::Accepted(7) == AcceptResult::Accepted(7) && AcceptResult::WouldBlock != AcceptResult::Err, "accept")
 }
