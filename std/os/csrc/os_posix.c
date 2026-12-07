@@ -70,9 +70,36 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
     if (!out) set_errno_err(err_buf, err_cap, "realpath(executable) failed", e);
     return out;
 #else
-    char *out = realpath("/proc/self/exe", NULL);
-    if (!out) set_errno_err(err_buf, err_cap, "realpath(/proc/self/exe) failed", errno);
-    return out;
+    /* readlink, not realpath: the link target stays readable after the
+     * binary was replaced or deleted (self-update), with " (deleted)". */
+    size_t cap = 256;
+    for (;;) {
+        char *buf = (char *)malloc(cap);
+        if (!buf) {
+            set_err(err_buf, err_cap, "out of memory");
+            return NULL;
+        }
+        ssize_t n = readlink("/proc/self/exe", buf, cap);
+        if (n < 0) {
+            int e = errno;
+            free(buf);
+            set_errno_err(err_buf, err_cap, "readlink(/proc/self/exe) failed", e);
+            return NULL;
+        }
+        if ((size_t)n < cap) {
+            static const char deleted[] = " (deleted)";
+            size_t dl = sizeof(deleted) - 1u;
+            if ((size_t)n > dl && memcmp(buf + n - dl, deleted, dl) == 0) n -= (ssize_t)dl;
+            buf[n] = '\0';
+            return buf;
+        }
+        free(buf);
+        if (cap >= (1u << 20)) {
+            set_err(err_buf, err_cap, "readlink(/proc/self/exe): path too long");
+            return NULL;
+        }
+        cap *= 2u;
+    }
 #endif
 }
 
@@ -244,11 +271,21 @@ int32_t pion_os_install_terminate(char *err_buf, int32_t err_cap) {
     sa.sa_flags = SA_RESTART;
     static const int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
     struct sigaction old[3];
+    int set[3] = {0, 0, 0};
     for (int i = 0; i < 3; i++) {
-        if (sigaction(sigs[i], &sa, &old[i]) != 0) {
+        /* A signal the process inherited as ignored (`nohup`, background
+         * jobs) stays ignored: it cannot terminate us, so nothing to catch. */
+        int rc = sigaction(sigs[i], NULL, &old[i]);
+        if (rc == 0 && old[i].sa_handler == SIG_IGN) continue;
+        if (rc == 0) rc = sigaction(sigs[i], &sa, NULL);
+        if (rc == 0) {
+            set[i] = 1;
+        } else {
             int e = errno;
-            /* Roll back: restore the earlier handlers, then drop the pipe. */
-            while (i-- > 0) (void)sigaction(sigs[i], &old[i], NULL);
+            /* Roll back: restore the handlers we replaced, then drop the pipe. */
+            while (i-- > 0) {
+                if (set[i]) (void)sigaction(sigs[i], &old[i], NULL);
+            }
             g_term_pipe[0] = -1;
             g_term_pipe[1] = -1;
             close(fds[0]);

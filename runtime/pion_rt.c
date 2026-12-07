@@ -3915,8 +3915,13 @@ PION_MINSIZE void *pion_world_init(int argc, char **argv) {
     pion_prof_init();
 #endif
 #ifdef _WIN32
+    /* Only the CRT's own argv (MinGW's crtexe hands main a copy of __argv,
+     * so compare contents): a host-synthesized one (`--entry-symbol`,
+     * `--no-main` embedders) is kept as given. */
+    int crt = argv && __argv && argc == __argc;
+    for (int i = 0; crt && i < argc; i++) crt = argv[i] && __argv[i] && !strcmp(argv[i], __argv[i]);
     int wargc = 0;
-    char **wargv = pion_win_argv(&wargc);
+    char **wargv = crt ? pion_win_argv(&wargc) : NULL;
     if (wargv) { argc = wargc; argv = wargv; }
 #endif
     PionWorld *w = (PionWorld *)pion_alloc((uint32_t)sizeof(PionWorld), PION_TAG_WORLD, NULL);

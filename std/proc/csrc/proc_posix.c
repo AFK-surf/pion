@@ -1117,7 +1117,7 @@ int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err
     int sig = force ? SIGKILL : SIGTERM;
     if (kill(target, sig) != 0) {
         if (errno != ESRCH) {
-            set_errno_err(err_buf, err_cap, "kill process group failed", errno);
+            set_errno_err(err_buf, err_cap, pgid > 0 ? "kill process group failed" : "kill child failed", errno);
             proc_release(p);
             return -1;
         }
