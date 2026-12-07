@@ -17558,3 +17558,280 @@ test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and
   }
   assert_true(checked_fns > 0 && checked_methods > 0, "AST<=PIR parity must cover both fns and methods")
 }
+
+///|
+test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-local RC elimination" {
+  // 1. Single-file release SSA: Folio hotspots (soft_mask_like, image_like, rect_like),
+  //    tuple match, unit-enum jtbl match, giant 65-arm match (> QBE NPred=63),
+  //    different-RC-field write, mut-local post-last-use reassign, and adversarial negatives.
+  let mut giant_arms = StringBuilder()
+  let mut gi = 0
+  while gi < 65 {
+    giant_arms.write_string("    " + gi.to_string() + " => a\n")
+    gi = gi + 1
+  }
+  let src =
+    #|struct Alphas {
+    #|  mut data : FixedArray[Byte]
+    #|  mut len : Int
+    #|  mut tag : String
+    #|}
+    #|struct Outer {
+    #|  mut inner : Alphas
+    #|}
+    #|enum MaskType { Alpha; Luminosity; Red; Green }
+    #|fn trunc_byte(x : Double) -> Byte { (x.to_int() & 255).to_byte() }
+    #|fn overwrite_data(a : Alphas) -> Unit { a.data = FixedArray::make(8, b'\x01') }
+    #|fn write_other_field(a : Alphas) -> Unit { a.tag = "ok_" + a.len.to_string() }
+    #|fn make_opt_bytes(k : Int) -> Option[Bytes] {
+    #|  if k > 0 { Some(Bytes::new(8)) } else { None }
+    #|}
+    #|fn decode_img(ok : Bool, raw : Bytes) -> Result[Bytes, String] {
+    #|  if ok { Ok(raw) } else { Err("bad") }
+    #|}
+    #|fn mask_lum(data : Bytes, i : Int) -> Byte {
+    #|  ((data[i].to_int() + data[i + 1].to_int() + data[i + 2].to_int()) / 3).to_byte()
+    #|}
+    #|fn sample_px(img : Bytes, i : Int) -> Int { img[i].to_int() }
+    #|
+    #|// Pos 1: Folio rect_like (mut FixedArray field + scalar field write + pure helper + data_ptr)
+    #|pub fn pos_rect_like(alphas : Alphas, n : Int, scale : Double) -> Int {
+    #|  let mut col = 0
+    #|  let mut sink = 0L
+    #|  while col < n {
+    #|    let d = alphas.data
+    #|    let o = alphas.len
+    #|    sink = sink + ptr_addr(fixed_array_data_ptr(d))
+    #|    for r in 0..<4 {
+    #|      d[o + r] = trunc_byte(scale + r.to_double())
+    #|    }
+    #|    alphas.len = o + 4
+    #|    col = col + 1
+    #|  }
+    #|  if sink == 0L { 0 } else { alphas.len }
+    #|}
+    #|// Pos 2: Folio soft_mask_like (LSMatch 4-arm unit-enum jtbl -> SSA phi -> 0 in-loop RC)
+    #|pub fn pos_soft_mask(mt : MaskType, a : Bytes, b : Bytes, lut : Option[Bytes], n : Int) -> Int {
+    #|  let bytes = match mt {
+    #|    MaskType::Alpha => a
+    #|    MaskType::Luminosity => b
+    #|    MaskType::Red => a
+    #|    MaskType::Green => b
+    #|  }
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let v = mask_lum(bytes, i)
+    #|    let v2 = match lut {
+    #|      Some(table) => table[v.to_int()]
+    #|      None => v
+    #|    }
+    #|    acc = acc + v2.to_int()
+    #|    i = i + 3
+    #|  }
+    #|  acc
+    #|}
+    #|// Pos 3: Folio image_like (`?` single-fallthrough LSMatch -> 0 phi, 0 alloc8, 0 in-loop RC)
+    #|pub fn pos_image_try(res : Result[Bytes, String], n : Int) -> Result[Int, String] {
+    #|  let img = res?
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    acc = acc + sample_px(img, i)
+    #|    i = i + 1
+    #|  }
+    #|  Ok(acc)
+    #|}
+    #|// Pos 4: Tuple match SSA phi promotion
+    #|pub fn pos_tuple_match(flag : Bool, a : Bytes, b : Bytes, n : Int) -> Int {
+    #|  let picked = match (flag, n > 0) {
+    #|    (true, true) => a
+    #|    (true, false) => b
+    #|    _ => a
+    #|  }
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    s = s + sample_px(picked, i)
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|// Pos 5: Giant 65-arm match (> QBE NPred=63) falls back cleanly to slot + single SSA load
+    #|pub fn pos_giant_match(k : Int, a : Bytes, b : Bytes, n : Int) -> Int {
+    #|  let picked = match k {
+    #|
+    + giant_arms.to_string() +
+    #|    _ => b
+    #|  }
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    s = s + sample_px(picked, i)
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|// Pos 6: Different RC field written (tag != data) + pure helper writing other field
+    #|pub fn pos_diff_field_rc(alphas : Alphas, other : Alphas) -> Int {
+    #|  let d = alphas.data
+    #|  other.tag = "fresh_" + alphas.len.to_string()
+    #|  write_other_field(other)
+    #|  d[0].to_int()
+    #|}
+    #|// Pos 7: mut local reassigned AFTER last use of borrowed alias
+    #|pub fn pos_mut_local_post(a : Bytes, b : Bytes) -> Int {
+    #|  let mut cur = a
+    #|  let d = cur
+    #|  let r = d[0].to_int() + d[1].to_int()
+    #|  cur = b
+    #|  r + cur[0].to_int()
+    #|}
+    #|// Neg 1: Direct overwrite of same mut field before last use MUST retain
+    #|pub fn neg_direct_overwrite(alphas : Alphas) -> Int {
+    #|  let d = alphas.data
+    #|  alphas.data = FixedArray::make(8, b'\x02')
+    #|  d[0].to_int()
+    #|}
+    #|// Neg 2: Aliased struct overwriting same field name `data` before last use MUST retain
+    #|pub fn neg_alias_overwrite(alphas : Alphas, other : Alphas) -> Int {
+    #|  let d = alphas.data
+    #|  other.data = FixedArray::make(8, b'\x02')
+    #|  d[0].to_int()
+    #|}
+    #|// Neg 3: Same-file helper overwriting `data` before last use MUST retain
+    #|pub fn neg_callee_overwrite(alphas : Alphas) -> Int {
+    #|  let d = alphas.data
+    #|  overwrite_data(alphas)
+    #|  d[0].to_int()
+    #|}
+    #|// Neg 4: Overwrite inside loop AFTER use inside same loop MUST retain
+    #|pub fn neg_loop_overwrite(alphas : Alphas, n : Int) -> Int {
+    #|  let d = alphas.data
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    acc = acc + d[0].to_int()
+    #|    alphas.data = FixedArray::make(8, b'\x03')
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|// Neg 5: Closure capturing `d` MUST retain
+    #|pub fn neg_closure_cap(alphas : Alphas) -> () -> Int {
+    #|  let d = alphas.data
+    #|  fn() { d[0].to_int() }
+    #|}
+    #|// Neg 6: mut local reassigned BEFORE last use MUST retain
+    #|pub fn neg_mut_local_pre(a : Bytes, b : Bytes) -> Int {
+    #|  let mut cur = a
+    #|  let d = cur
+    #|  cur = b
+    #|  d[0].to_int() + cur[0].to_int()
+    #|}
+    #|// Neg 7: 2+ mut fields on chain (`o.inner.data`) + any RC field write MUST retain
+    #|pub fn neg_two_mut_fields(o : Outer, other : Alphas) -> Int {
+    #|  let d = o.inner.data
+    #|  other.tag = "mut_" + other.len.to_string()
+    #|  d[0].to_int()
+    #|}
+    #|// Neg 8: 2+ direct RC aliases of `d` MUST fail regression guard (not trade 1 pair for 2)
+    #|pub fn neg_two_direct_aliases(alphas : Alphas) -> (FixedArray[Byte], FixedArray[Byte]) {
+    #|  let d = alphas.data
+    #|  let x = d
+    #|  let y = d
+    #|  (x, y)
+    #|}
+    #|// Neg 9: Temporary scrutinee `__mscrut` arm result MUST own (+1) before `__mscrut` drops
+    #|pub fn neg_temp_scrut_own(k : Int, fb : Bytes) -> Bytes {
+    #|  let res = match make_opt_bytes(k) {
+    #|    Some(x) => x
+    #|    None => fb
+    #|  }
+    #|  res
+    #|}
+  let cr = check_source_files_full("s3w3a", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let f_rect = j2_extract_fn(ssa, "export function w $pion_fn_pos_rect_like(")
+  assert_true(f_rect.length() > 0 && !f_rect.contains("pion_rc_inc") && !f_rect.contains("pion_rc_dec"), "pos_rect_like must have 0 RC ops:\n" + f_rect)
+  let f_mask = j2_extract_fn(ssa, "export function w $pion_fn_pos_soft_mask(")
+  assert_true(f_mask.length() > 0 && f_mask.contains("=l phi ") && !f_mask.contains("alloc8"), "pos_soft_mask must promote LSMatch dest to phi with 0 alloc8:\n" + f_mask)
+  let f_img = j2_extract_fn(ssa, "export function $pion_fn_pos_image_try(")
+  assert_true(f_img.length() > 0 && !f_img.contains("alloc8") && !f_img.contains("=l phi ") && !f_img.contains("@_rci_") && !f_img.contains("@_rcd_"), "pos_image_try single-fallthrough `?` must have 0 alloc8, 0 phi & 0 in-loop RC:\n" + f_img)
+  let f_tup = j2_extract_fn(ssa, "export function w $pion_fn_pos_tuple_match(")
+  assert_true(f_tup.length() > 0 && f_tup.contains("=l phi ") && !f_tup.contains("alloc8"), "pos_tuple_match must promote tuple match dest to phi:\n" + f_tup)
+  let f_giant = j2_extract_fn(ssa, "export function w $pion_fn_pos_giant_match(")
+  assert_true(f_giant.length() > 0 && !f_giant.contains("=l phi "), "pos_giant_match (65 arms > NPred=63) must fall back to slot + post-join SSA load:\n" + f_giant)
+  let f_diff = j2_extract_fn(ssa, "export function w $pion_fn_pos_diff_field_rc(")
+  assert_true(f_diff.length() > 0 && !f_diff.contains("pion_rc_inc"), "pos_diff_field_rc must elide rc_inc on d when only `tag` is written:\n" + f_diff)
+  let f_post = j2_extract_fn(ssa, "export function w $pion_fn_pos_mut_local_post(")
+  let f_pre = j2_extract_fn(ssa, "export function w $pion_fn_neg_mut_local_pre(")
+  assert_true(f_post.length() > 0 && f_pre.length() > 0, "mut_local_post/pre missing")
+  let post_incs = p58_count_substr(f_post, "pion_rc_inc")
+  let pre_incs = p58_count_substr(f_pre, "pion_rc_inc")
+  assert_true(post_incs == 2 && pre_incs == 3, "pos_mut_local_post must have 2 rc_inc (cur=a, cur=b) vs 3 in neg_mut_local_pre, got " + post_incs.to_string() + " vs " + pre_incs.to_string() + ":\n" + f_post)
+
+  let neg_fns : Array[(String, String)] = [
+    ("neg_direct_overwrite", "w"),
+    ("neg_alias_overwrite", "w"),
+    ("neg_callee_overwrite", "w"),
+    ("neg_loop_overwrite", "w"),
+    ("neg_closure_cap", "l"),
+    ("neg_mut_local_pre", "w"),
+    ("neg_two_mut_fields", "w"),
+    ("neg_two_direct_aliases", ""),
+    ("neg_temp_scrut_own", "l"),
+  ]
+  let mut ni = 0
+  while ni < neg_fns.length() {
+    let (nm, rty) = neg_fns[ni]
+    let pfx = if rty.length() > 0 { "export function " + rty + " $pion_fn_" + nm + "(" } else { "export function $pion_fn_" + nm + "(" }
+    let f = j2_extract_fn(ssa, pfx)
+    assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must keep rc_inc (fail-closed):\n" + f)
+    ni = ni + 1
+  }
+
+  // 2. Wasm32 multi-arm phi compilation check (must emit valid wasm binary with 0 errors).
+  let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  let wasm_bin = emit_wasm_from_ssa(wasm_ssa)
+  assert_true(wasm_bin.length() > 64, "wasm32 multi-arm LSMatch phi must emit valid wasm module")
+
+  // 3. Cross-file unit mode (`#feff`): pure / different-field / array-mutating sibling callees
+  //    must allow Fusion 4, while sibling writing `data` must fail-closed (keep rc_inc).
+  let ua =
+    #|pub struct Alphas {
+    #|  mut data : FixedArray[Byte]
+    #|  mut len : Int
+    #|  mut tag : String
+    #|}
+    #|pub fn unit_pos_pure(alphas : Alphas, xs : Array[Int]) -> Int {
+    #|  let d = alphas.data
+    #|  let k = sib_pure_and_arr(xs, alphas)
+    #|  d[0].to_int() + k
+    #|}
+    #|pub fn unit_neg_mut(alphas : Alphas) -> Int {
+    #|  let d = alphas.data
+    #|  sib_mut_data(alphas)
+    #|  d[0].to_int()
+    #|}
+  let ub =
+    #|pub fn sib_pure_and_arr(xs : Array[Int], a : Alphas) -> Int {
+    #|  xs[0] = 7
+    #|  a.len = a.len + 1
+    #|  a.tag = "other"
+    #|  xs[0]
+    #|}
+    #|pub fn sib_mut_data(a : Alphas) -> Unit {
+    #|  a.data = FixedArray::make(8, b'\x09')
+    #|}
+  let prep_u = match cli_prepare_qbe_units("s3w3a_u", ["a.pion", "b.pion"], [ua, ub]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "s3w3a unit prep failed: " + e); return }
+  }
+  let ssa_u = emit_qbe_unit(prep_u, 0, true)
+  let fu_pos = j2_extract_fn(ssa_u, "export function w $pion_fn_unit_pos_pure(")
+  let fu_neg = j2_extract_fn(ssa_u, "export function w $pion_fn_unit_neg_mut(")
+  assert_true(fu_pos.length() > 0 && !fu_pos.contains("pion_rc_inc"), "unit_pos_pure must elide rc_inc across #feff sibling:\n" + fu_pos)
+  assert_true(fu_neg.length() > 0 && fu_neg.contains("pion_rc_inc"), "unit_neg_mut must keep rc_inc when #feff sibling writes `data`:\n" + fu_neg)
+}
