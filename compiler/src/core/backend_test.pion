@@ -16996,3 +16996,121 @@ test "step3_w1: block-scoped borrowed-read RC elimination positives and adversar
   let f_gen = j2_extract_fn(ssa, "function w $pion_fn_generic_mut_inner")
   assert_true(f_gen.contains("call $pion_rc_inc"), "generic_mut_inner must fail-closed and retain RC:\n" + f_gen)
 }
+
+///|
+test "step3_w2b: named const jtbl across scalar int types, 200-arm dispatch, and unit isolation" {
+  let single_src =
+    #|pub let OP_0 : Int = 0
+    #|pub let OP_1 : Int = OP_0 + 1
+    #|pub let OP_2 : Int = 1 << 1
+    #|pub let OP_3 : Int = OP_2 | 1
+    #|pub let OP_4 : Int = 4
+    #|pub let B_A : Byte = b'A'
+    #|pub let B_B : Byte = b'B'
+    #|pub let B_C : Byte = b'C'
+    #|pub let B_D : Byte = b'D'
+    #|pub let C_0 : Char = '0'
+    #|pub let C_1 : Char = '1'
+    #|pub let C_2 : Char = '2'
+    #|pub let C_3 : Char = '3'
+    #|pub let I8_M4 : Int8 = -4
+    #|pub let I8_M3 : Int8 = -3
+    #|pub let I8_M2 : Int8 = -2
+    #|pub let I8_M1 : Int8 = -1
+    #|pub let U_0 : UInt = 10U
+    #|pub let U_1 : UInt = 11U
+    #|pub let U_2 : UInt = 12U
+    #|pub let U_3 : UInt = 13U
+    #|pub fn disp_int(op : Int) -> Int {
+    #|  match op {
+    #|    OP_0 => 100
+    #|    OP_1 => 101
+    #|    OP_2 => 102
+    #|    OP_3 => 103
+    #|    OP_4 => 104
+    #|    _ => -1
+    #|  }
+    #|}
+    #|pub fn disp_mut_int(op0 : Int) -> Int {
+    #|  let mut op = op0
+    #|  op = op + 0
+    #|  match op {
+    #|    OP_0 => 10
+    #|    OP_1 => 11
+    #|    OP_2 => 12
+    #|    OP_3 => 13
+    #|    _ => -1
+    #|  }
+    #|}
+    #|pub fn disp_byte(b : Byte) -> Int {
+    #|  match b {
+    #|    B_A => 1
+    #|    B_B => 2
+    #|    B_C => 3
+    #|    B_D => 4
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn disp_char(c : Char) -> Int {
+    #|  match c {
+    #|    C_0 => 10
+    #|    C_1 => 20
+    #|    C_2 => 30
+    #|    C_3 => 40
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn disp_i8(x : Int8) -> Int {
+    #|  match x {
+    #|    I8_M4 => 4
+    #|    I8_M3 => 3
+    #|    I8_M2 => 2
+    #|    I8_M1 => 1
+    #|    _ => 0
+    #|  }
+    #|}
+    #|pub fn disp_u32(u : UInt) -> Int {
+    #|  match u {
+    #|    U_0 => 1
+    #|    U_1 => 2
+    #|    U_2 => 3
+    #|    U_3 => 4
+    #|    _ => 99
+    #|  }
+    #|}
+  let p1 = match cli_prepare_qbe_units("s3w2b_vm", ["exec.pion"], [single_src]) {
+    Ok(p) => p
+    Err(e) => {
+      assert_true(false, "p1 failed: " + e)
+      return
+    }
+  }
+  let unit_ssa = emit_qbe_unit(p1, 0, true)
+  let fns : Array[String] = ["disp_int", "disp_mut_int", "disp_byte", "disp_char", "disp_i8", "disp_u32"]
+  let mut fi = 0
+  while fi < fns.length() {
+    let f = j2_extract_fn(unit_ssa, "export function w $pion_fn_" + fns[fi] + "(")
+    assert_true(f.length() > 0 && f.contains("jtbl ") && !f.contains("$pion_const_"), fns[fi] + " must emit jtbl with 0 const loads:\n" + f)
+    fi = fi + 1
+  }
+
+  // 200-arm dense named-const match (wasm_vm exec.pion shape, span 200 <= 256) must emit jtbl.
+  let big_sb = StringBuilder()
+  let mut k = 0
+  while k < 200 {
+    big_sb.write_string("pub let K" + k.to_string() + " : Int = " + k.to_string() + "\n")
+    k = k + 1
+  }
+  big_sb.write_string("pub fn disp200(op : Int) -> Int {\n  match op {\n")
+  k = 0
+  while k < 200 {
+    big_sb.write_string("    K" + k.to_string() + " => " + (k * 3 + 1).to_string() + "\n")
+    k = k + 1
+  }
+  big_sb.write_string("    _ => -1\n  }\n}\n")
+  let cr200 = check_source_files_full("s3w2b_200", ["big.pion"], [big_sb.to_string()])
+  assert_true(cr200.diagnostics.length() == 0, check_result_to_json(cr200.diagnostics))
+  let ssa200 = emit_qbe_package_with_tc(cr200.pkg, cr200.tc, true).ssa
+  let f200 = j2_extract_fn(ssa200, "export function w $pion_fn_disp200(")
+  assert_true(f200.length() > 0 && f200.contains("jtbl ") && !f200.contains("$pion_const_"), "disp200 must emit single jtbl:\n" + f200)
+}
