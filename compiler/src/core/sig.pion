@@ -11492,14 +11492,8 @@ fn xpkg_fn_is_inlinable_priv_leaf_view(view : XpkgSymView, fd : FnDecl) -> Bool 
   if (!is_opt_res && !is_prim_scalar) || xpkg_ty_has_qual(fd.ret_ty) {
     return false
   }
-  if !is_opt_res {
-    match view.pkg_syms {
-      Some(syms) =>
-        if !syms.has_pub_opt_res {
-          return false
-        }
-      None => ()
-    }
+  if !is_opt_res && !xpkg_sym_has_pub_opt_res(view) {
+    return false
   }
   let locals : Array[String] = []
   let mut pi = 0
@@ -11579,11 +11573,61 @@ pub fn xpkg_fn_is_inlinable_priv_leaf_tc(tc : TypeChecker, fd : FnDecl) -> Bool 
 }
 
 ///|
+fn xpkg_sym_has_pub_opt_res(view : XpkgSymView) -> Bool {
+  match view.pkg_syms {
+    Some(s) => s.has_pub_opt_res
+    None =>
+      match view.tc {
+        Some(tc) => {
+          if tc.xpkg_has_pub_opt_res_state == 0 {
+            let mut found = false
+            let fkeys = tc.fns.keys()
+            let mut i = 0
+            while !found && i < fkeys.length() {
+              match tc.fns.get(fkeys[i]) {
+                Some(fi) =>
+                  if fi.decl.is_pub && fi.decl.type_params.length() == 0 {
+                    match fi.decl.ret_ty {
+                      TyName("Option", _, _) | TyName("Result", _, _) =>
+                        found = true
+                      _ => ()
+                    }
+                  }
+                None => ()
+              }
+              i = i + 1
+            }
+            let mut mi = 0
+            while !found && mi < tc.method_names.length() {
+              match tc.methods.get(tc.method_names[mi]) {
+                Some(m) =>
+                  if m.decl.is_pub && m.decl.type_params.length() == 0 {
+                    match m.decl.ret_ty {
+                      TyName("Option", _, _) | TyName("Result", _, _) =>
+                        found = true
+                      _ => ()
+                    }
+                  }
+                None => ()
+              }
+              mi = mi + 1
+            }
+            tc.xpkg_has_pub_opt_res_state = if found { 2 } else { 1 }
+          }
+          tc.xpkg_has_pub_opt_res_state == 2
+        }
+        None => false
+      }
+  }
+}
+
+///|
 fn xpkg_fn_is_inlinable_view(view : XpkgSymView, fd : FnDecl) -> Bool {
   if !fd.is_pub ||
     fd.type_params.length() != 0 ||
     params_have_mut(fd.params) ||
-    fd.body.length() == 0 {
+    fd.body.length() == 0 ||
+    tc_is_stub_panic_body(fd.body) {
     return false
   }
   if xpkg_ty_has_qual(fd.ret_ty) {
@@ -11616,14 +11660,7 @@ fn xpkg_fn_is_inlinable_view(view : XpkgSymView, fd : FnDecl) -> Bool {
   } else {
     false
   }
-  let allow_pod_struct = if is_pub_struct_ret {
-    match view.pkg_syms {
-      Some(syms) => syms.has_pub_opt_res
-      None => true
-    }
-  } else {
-    false
-  }
+  let allow_pod_struct = is_pub_struct_ret && xpkg_sym_has_pub_opt_res(view)
   let max_cost = if is_opt_res {
     180
   } else if allow_pod_struct {
