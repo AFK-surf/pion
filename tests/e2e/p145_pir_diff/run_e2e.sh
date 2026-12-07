@@ -4148,6 +4148,12 @@ pub fn main(world : World) -> Int {
   must(ptr_is_null(off_of(ptr_null(), rd64(buf, 41L))), "null + runtime -2")
   must(ptr_addr(off_of(buf, 0L)) == ptr_addr(buf), "p + runtime 0")
   must(ptr_addr(ptr_offset(buf, 0L)) == ptr_addr(buf), "p + 0")
+  let addr64 = buf as Int64
+  must(addr64 == ptr_addr(buf), "Ptr as Int64")
+  must(ptr_addr(addr64 as Ptr) == ptr_addr(buf), "Int64 as Ptr")
+  must(ptr_read_i64((addr64 + 17L) as Ptr, 0L) == 0x0102030405060708L, "Int64 as Ptr deref")
+  must(ptr_is_null(0L as Ptr), "0L as Ptr")
+  must((ptr_null() as UInt64) == 0UL, "null as UInt64")
   let mut k = 0L
   while k < 16L {
     ptr_write_u8(buf, 64L + k, (k * 13L).to_int())
@@ -4193,4 +4199,4 @@ for MODE in dev rel; do
   fi
 done
 
-echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match + P5-4B 7-gap & retired-flag + Track 2B-1 inline ptrsem parity)"
+echo "PASS: p145_pir_diff (4x native + Wasm32 + 15x trap/BCE/pair-OOB/short-circuit/alias + P3-3 generics + P3-4 hotloops + P4 flat-copy-push + P5-1 TCO/TRMA + P5-2A runtime ops + boxed Array.pop None + P5-2B views/concurrency + P5-3A selfhost-100% + SForRange closure/BCE + P5-3B emitters/dyn + P5-4A poly/fill/interp/xpkg parity + guarded tuple-match + P5-4B 7-gap & retired-flag + Track 2B-1 inline ptrsem parity + Ptr/integer as casts)"
