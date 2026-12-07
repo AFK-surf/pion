@@ -3,7 +3,9 @@
 ///|
 ///| Every IO call takes the `World` capability first, so pure code cannot reach
 ///| the event loop. Non-blocking IO returns `>= 0` bytes (or an fd), `IO_AGAIN`
-///| when it would block, and `-1` on a real error.
+///| when it would block, and `-1` on a real error; the `*_result` wrappers
+///| (`IoResult`, `FlushResult`, `AcceptResult`) turn those codes into enums so a
+///| `match` cannot forget the would-block case.
 
 /// `poll_ctl` operations.
 pub let POLL_ADD : Int = 1
@@ -78,19 +80,39 @@ pub struct WakeHandle {
   closed : AtomicInt
 }
 
-/// Opens a wakeup handle and registers its read end on `p` with `EV_READ`.
-pub fn poller_waker_new(w : World, p : Poller) -> Result[WakeHandle, String] {
+/// Opens a wakeup handle that is not yet registered on any `Poller`, e.g. to
+/// hand it to a worker thread that attaches it to its own poller with
+/// `poller_attach_waker`.
+pub fn waker_new(w : World) -> Result[WakeHandle, String] {
   let packed = poll_wakeup_open(w)
   if packed < 0L {
     return Err("poll_wakeup_open failed")
   }
   let read_fd = ((packed >> 32L) & 0x7FFFFFFFL).to_int()
   let write_fd = (packed & 0x7FFFFFFFL).to_int()
-  if !poller_add(w, p, read_fd, EV_READ) {
-    poll_wakeup_close(w, read_fd, write_fd)
+  Ok(WakeHandle::{ read_fd: read_fd, write_fd: write_fd, closed: AtomicInt::new(0) })
+}
+
+/// Registers the read end of `h` on `p` with `EV_READ`. On `false` the handle
+/// stays open; release it with `waker_close_unattached`.
+pub fn poller_attach_waker(w : World, p : Poller, h : WakeHandle) -> Bool {
+  if h.closed.load() != 0 {
+    return false
+  }
+  poller_add(w, p, h.read_fd, EV_READ)
+}
+
+/// Opens a wakeup handle and registers its read end on `p` with `EV_READ`.
+pub fn poller_waker_new(w : World, p : Poller) -> Result[WakeHandle, String] {
+  let h = match waker_new(w) {
+    Ok(h) => h
+    Err(e) => return Err(e)
+  }
+  if !poller_attach_waker(w, p, h) {
+    waker_close_unattached(w, h)
     return Err("poller_add wakeup failed")
   }
-  Ok(WakeHandle::{ read_fd: read_fd, write_fd: write_fd, closed: AtomicInt::new(0) })
+  Ok(h)
 }
 
 /// Signals the poller to wake from `poller_wait` (safe from any thread holding `World`).
@@ -121,6 +143,15 @@ pub fn waker_fd(h : WakeHandle) -> Int {
 pub fn waker_close(w : World, p : Poller, h : WakeHandle) -> Unit {
   if h.closed.fetch_add(1) == 0 {
     let _ = poller_del(w, p, h.read_fd)
+    poll_wakeup_close(w, h.read_fd, h.write_fd)
+  }
+}
+
+/// Closes the OS descriptors of a handle that is not registered on any
+/// `Poller` (idempotent, shares the closed flag with `waker_close`). Call only
+/// after threads using `h` have stopped signaling.
+pub fn waker_close_unattached(w : World, h : WakeHandle) -> Unit {
+  if h.closed.fetch_add(1) == 0 {
     poll_wakeup_close(w, h.read_fd, h.write_fd)
   }
 }
@@ -160,55 +191,235 @@ pub fn describe_events(mask : Int) -> String {
   parts.join("|")
 }
 
-/// Bytes queued for a non-blocking socket: `data[off..]` is still unsent.
+/// Bytes queued for a non-blocking socket, kept as a FIFO of segments so a
+/// push never copies what is already queued (`O(1)` amortized even when the
+/// peer applies backpressure for a long time). `chunks[head]` is being sent
+/// from byte `off`; small pushes behind queued bytes are coalesced in `tail`
+/// (sealed into `chunks` before it is sent) so a flush issues few large writes.
 pub struct WriteQueue {
-  mut data : String
+  mut chunks : Array[String]
+  mut tail : StringBuilder
+  mut head : Int
   mut off : Int
+  mut pending : Int
 }
 
+/// Pushes shorter than this are copied into the coalescing tail.
+let WQ_SMALL : Int = 4096
+
+/// The tail is sealed into its own chunk once it reaches this size.
+let WQ_TAIL_MAX : Int = 65536
+
+/// A drained queue keeps its slot array only up to this many slots.
+let WQ_KEEP_SLOTS : Int = 64
+
 pub fn write_queue_new() -> WriteQueue {
-  WriteQueue::{ data: "", off: 0 }
+  WriteQueue::{ chunks: [], tail: StringBuilder(), head: 0, off: 0, pending: 0 }
 }
 
 /// Unsent bytes.
 pub fn wq_pending(q : WriteQueue) -> Int {
-  q.data.length() - q.off
+  q.pending
 }
 
-/// Appends `s`, dropping the bytes already sent so the queue never grows past
-/// what is unsent plus `s`.
-pub fn wq_push(q : WriteQueue, s : String) -> Unit {
-  if q.off >= q.data.length() {
-    q.data = s
-  } else if q.off == 0 {
-    q.data = q.data + s
-  } else {
-    q.data = q.data.slice(q.off, q.data.length()) + s
+/// Moves the coalesced tail into `chunks`. The builder is replaced rather than
+/// reset so an idle connection does not keep a 64 KiB buffer alive.
+fn wq_seal(q : WriteQueue) -> Unit {
+  if q.tail.length() > 0 {
+    q.chunks.push(q.tail.to_string())
+    q.tail = StringBuilder()
   }
-  q.off = 0
 }
 
-/// Marks `n` more bytes as sent.
+/// Appends `s` without copying the bytes already queued. Into an empty queue
+/// (the common send-right-away case) `s` is queued as-is, without a copy.
+pub fn wq_push(q : WriteQueue, s : String) -> Unit {
+  let n = s.length()
+  if n == 0 {
+    return
+  }
+  let was_empty = q.pending == 0
+  q.pending = q.pending + n
+  if n < WQ_SMALL && !was_empty {
+    // A lone small segment nothing was sent from joins the tail, so two small
+    // pushes before a flush still go out in one write.
+    if q.tail.length() == 0 && q.chunks.length() - q.head == 1 && q.off == 0 &&
+    q.chunks[q.head].length() < WQ_SMALL {
+      q.tail.write_string(q.chunks[q.head])
+      q.chunks.clear()
+      q.head = 0
+    }
+    q.tail.write_string(s)
+    if q.tail.length() >= WQ_TAIL_MAX {
+      wq_seal(q)
+    }
+  } else {
+    wq_seal(q)
+    q.chunks.push(s)
+  }
+}
+
+/// Drops the consumed slots `chunks[0..head)` once they are at least half of
+/// the array, moving the live ones into a right-sized array so neither the
+/// slots nor the old array's capacity outlive a backlog.
+fn wq_compact(q : WriteQueue) -> Unit {
+  let len = q.chunks.length()
+  let live : Array[String] = Array::with_capacity(len - q.head)
+  let mut i = q.head
+  while i < len {
+    live.push(q.chunks[i])
+    i = i + 1
+  }
+  q.chunks = live
+  q.head = 0
+}
+
+/// Marks `n` more bytes as sent (`n <= 0` is a no-op; past the end drains the queue).
 pub fn wq_advance(q : WriteQueue, n : Int) -> Unit {
-  q.off = q.off + n
-  if q.off >= q.data.length() {
-    q.data = ""
+  if n <= 0 {
+    return
+  }
+  if n >= q.pending {
+    // Keep a small slot array for reuse; drop one a backlog grew.
+    if q.chunks.length() > WQ_KEEP_SLOTS {
+      q.chunks = []
+    } else {
+      q.chunks.clear()
+    }
+    if q.tail.length() > 0 {
+      q.tail = StringBuilder()
+    }
+    q.head = 0
     q.off = 0
+    q.pending = 0
+    return
+  }
+  let mut left = n
+  // `n < pending`, so the loop stops inside a live segment.
+  while left > 0 {
+    if q.head >= q.chunks.length() {
+      wq_seal(q)
+    }
+    let rest = q.chunks[q.head].length() - q.off
+    if left < rest {
+      q.off = q.off + left
+      q.pending = q.pending - left
+      left = 0
+    } else {
+      left = left - rest
+      q.pending = q.pending - rest
+      // Release the sent segment now instead of when the slot is reused.
+      q.chunks[q.head] = ""
+      q.head = q.head + 1
+      q.off = 0
+    }
+  }
+  if q.head >= 32 && q.head * 2 >= q.chunks.length() {
+    wq_compact(q)
   }
 }
 
 /// Sends queued bytes until the socket would block: `1` when everything was
 /// sent, `0` when bytes remain (wait for `EV_WRITE`), `-1` on a socket error.
 pub fn wq_flush(w : World, fd : Int, q : WriteQueue) -> Int {
-  while wq_pending(q) > 0 {
-    let n = tcp_write_nb(w, fd, q.data, q.off)
+  match wq_flush_result(w, fd, q) {
+    FlushResult::Flushed => 1
+    FlushResult::WouldBlock => 0
+    FlushResult::Error => -1
+  }
+}
+
+/// Outcome of one non-blocking read or write.
+#derive(Eq)
+pub enum IoResult {
+  /// Bytes transferred (`> 0` for reads; writes may report `0` for an empty range).
+  Bytes(Int)
+  /// The socket would block: wait for readiness and retry.
+  WouldBlock
+  /// The peer closed its write side (reads only).
+  Eof
+  /// A real socket error: close the connection.
+  Error
+}
+
+/// Outcome of `wq_flush_result`.
+#derive(Eq)
+pub enum FlushResult {
+  /// Nothing is left queued.
+  Flushed
+  /// Bytes remain queued: wait for `EV_WRITE`.
+  WouldBlock
+  /// A real socket error: close the connection.
+  Error
+}
+
+/// Outcome of `tcp_accept_nb_result`.
+#derive(Eq)
+pub enum AcceptResult {
+  /// A new non-blocking connection fd.
+  Accepted(Int)
+  /// No pending connection.
+  WouldBlock
+  /// A real accept error.
+  Error
+}
+
+/// `tcp_read_nb` (appends up to `max_bytes` bytes into `sb`) as an `IoResult`;
+/// `max_bytes <= 0` is `Error` (a zero-byte read cannot be told from EOF).
+pub fn tcp_read_nb_result(w : World, fd : Int, sb : StringBuilder, max_bytes : Int) -> IoResult {
+  if max_bytes <= 0 {
+    return IoResult::Error
+  }
+  let n = tcp_read_nb(w, fd, sb, max_bytes)
+  if n > 0 {
+    IoResult::Bytes(n)
+  } else if n == 0 {
+    IoResult::Eof
+  } else if n == IO_AGAIN {
+    IoResult::WouldBlock
+  } else {
+    IoResult::Error
+  }
+}
+
+/// `tcp_write_nb` (sends from byte `offset` of `data`) as an `IoResult`.
+pub fn tcp_write_nb_result(w : World, fd : Int, data : String, offset : Int) -> IoResult {
+  let n = tcp_write_nb(w, fd, data, offset)
+  if n >= 0 {
+    IoResult::Bytes(n)
+  } else if n == IO_AGAIN {
+    IoResult::WouldBlock
+  } else {
+    IoResult::Error
+  }
+}
+
+/// `tcp_accept_nb` as an `AcceptResult`.
+pub fn tcp_accept_nb_result(w : World, listen_fd : Int) -> AcceptResult {
+  let fd = tcp_accept_nb(w, listen_fd)
+  if fd >= 0 {
+    AcceptResult::Accepted(fd)
+  } else if fd == IO_AGAIN {
+    AcceptResult::WouldBlock
+  } else {
+    AcceptResult::Error
+  }
+}
+
+/// Sends queued bytes until the socket would block.
+pub fn wq_flush_result(w : World, fd : Int, q : WriteQueue) -> FlushResult {
+  while q.pending > 0 {
+    if q.head >= q.chunks.length() {
+      wq_seal(q)
+    }
+    let n = tcp_write_nb(w, fd, q.chunks[q.head], q.off)
     if n > 0 {
       wq_advance(q, n)
     } else if n == IO_AGAIN {
-      return 0
+      return FlushResult::WouldBlock
     } else {
-      return -1
+      return FlushResult::Error
     }
   }
-  1
+  FlushResult::Flushed
 }
