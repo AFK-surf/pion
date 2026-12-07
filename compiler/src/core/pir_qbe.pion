@@ -1,10 +1,6 @@
-///| P2-1 Strangler-Fig PIR -> QBE emitter (scalar + pure-scalar packed `val struct` / `Tuple` / unit `enum` pilot).
-///|
-///| Consumes the exact same typed ANF `LFnDef` / `LBlock` / `LStmt` / `LExpr`
-///| produced by `llbc.pion` (shared single source of truth with Lean 4
-///| extraction). Functions outside the pilot subset fail-closed before touching
-///| `QbeGen` emission buffers and fall back to legacy `qbe_emit_fn_decl` in the
-///| same QBE module with identical calling convention and symbol names.
+///| PIR -> QBE emitter (the sole Pion -> QBE backend).
+///| Consumes typed ANF `LFnDef` / `LBlock` / `LStmt` / `LExpr` from `llbc.pion`
+///| (shared single source of truth with Lean 4 extraction).
 
 ///|
 let QBE_PIR_ENABLED : AtomicInt = AtomicInt::new(1)
@@ -572,7 +568,7 @@ fn pir_ty_ok_depth(g : QbeGen, raw_ty : Ty, depth : Int) -> Bool {
       }
       true
     }
-    TParam(tn) => qbe_tp_live(g, tn)
+    TParam(tn) => qbe_tp_live(g, tn) || tn.starts_with("@poly:")
     _ => false
   }
 }
@@ -651,8 +647,9 @@ fn pir_is_supported_pure_builtin(name : String, nargs : Int) -> Bool {
       let is_dbl = starts_with_str(name, "Pion.Double.")
       let m = slice_str(name, if is_dbl { 12 } else { 11 }, name.length())
       return m == "to_bits" || m == "is_nan" || m == "is_inf" || m == "is_finite" ||
-        m == "to_int" || m == "to_int64" || m == "to_int8" || m == "sqrt" ||
+        m == "to_int" || m == "to_int64" || m == "to_int8" || m == "sqrt" || m == "cbrt" ||
         m == "abs" || m == "floor" || m == "ceil" || m == "round" || m == "trunc" ||
+        m == "exp" || m == "ln" || m == "sin" || m == "cos" || m == "tan" || m == "asin" || m == "acos" || m == "atan" ||
         (if is_dbl { m == "to_float" || m == "reinterpret_as_uint64" || m == "reinterpret_as_int64" } else { m == "to_double" || m == "reinterpret_as_int" || m == "reinterpret_as_uint" })
     }
     let m = if starts_with_str(name, "Pion.I32.") || starts_with_str(name, "Pion.I64.") || starts_with_str(name, "Pion.U32.") || starts_with_str(name, "Pion.U64.") {
@@ -669,7 +666,9 @@ fn pir_is_supported_pure_builtin(name : String, nargs : Int) -> Bool {
       m == "count_ones" || m == "leading_zeros" || m == "trailing_zeros" || m == "to_string"
   }
   if nargs == 2 {
-    if name == "Pion.Double.compare" || name == "Pion.Option.unwrap_or" || name == "Pion.Res.unwrap_or" ||
+    if name == "Pion.Double.compare" || name == "Pion.Double.pow" || name == "Pion.Double.atan2" ||
+      name == "Pion.Float.pow" || name == "Pion.Float.atan2" ||
+      name == "Pion.Option.unwrap_or" || name == "Pion.Res.unwrap_or" ||
       name == "Pion.Map.get" || name == "Pion.Map.contains" ||
       name == "Pion.Array.make" || name == "Pion.FixedArray.make" || name == "Pion.ImmArray.make" {
       return true
@@ -714,9 +713,8 @@ fn pir_is_supported_fallible_builtin(name : String, nargs : Int) -> Bool {
       name == "Pion.Array.swap" ||
       name == "Pion.FixedArray.swap"
   }
-  if nargs == 4 {
-    return name == "Pion.StringBuilder.write_substring"
-  }
+  if nargs == 4 { return name == "Pion.StringBuilder.write_substring" }
+  if nargs == 5 { return name == "Pion.FixedArray.blit_to" }
   if nargs != 2 {
     return false
   }
@@ -736,7 +734,7 @@ fn pir_is_supported_fallible_builtin(name : String, nargs : Int) -> Bool {
     name == "Pion.Array.push" ||
     name == "Pion.Array.truncate" ||
     name == "Pion.Array.extend" ||
-    name == "Pion.FixedArray.fill" {
+    name == "Pion.FixedArray.fill" || name == "Pion.FixedArray.makei" {
     return true
   }
   let m = if starts_with_str(name, "Pion.I32.") {
@@ -1129,21 +1127,21 @@ fn pir_pat_ok(g : QbeGen, pat : LPat, scrut_ty : Ty) -> Bool {
         }
       }
     LPTuple(subs) =>
-      match scrut_ty {
-        TTuple(es) => {
-          if subs.length() != es.length() {
-            return false
-          }
-          let mut i = 0
-          while i < subs.length() {
-            if !pir_pat_ok(g, subs[i], es[i]) {
-              return false
+      if subs.length() == 0 {
+        match scrut_ty { TUnit => true; _ => false }
+      } else {
+        match scrut_ty {
+          TTuple(es) => {
+            if subs.length() != es.length() { return false }
+            let mut i = 0
+            while i < subs.length() {
+              if !pir_pat_ok(g, subs[i], es[i]) { return false }
+              i = i + 1
             }
-            i = i + 1
+            true
           }
-          true
+          _ => false
         }
-        _ => false
       }
     LPOr(alts) => {
       if alts.length() == 0 {
@@ -1240,9 +1238,10 @@ fn pir_stmt_ok(g : QbeGen, lg : LG, s : LStmt, flags : Array[Bool], in_loop : Bo
           if n_mut != 0 || !pir_is_supported_fallible_builtin(bname, args.length()) {
             return false
           }
-          if starts_with_str(bname, "Pion.Array.") ||
+          if bname != "Pion.FixedArray.makei" &&
+            (starts_with_str(bname, "Pion.Array.") ||
             starts_with_str(bname, "Pion.FixedArray.") ||
-            starts_with_str(bname, "Pion.ImmArray.") {
+            starts_with_str(bname, "Pion.ImmArray.")) {
             let a0_ty = match args[0] {
               AVal(ae) | AMut(ae) => l_expr_ty(ae)
             }
@@ -3213,14 +3212,15 @@ fn pir_emit_pure_builtin(
       let r = qbe_tmp(g)
       qbe_emit3(g, r, " =d sqrt ", dreg)
       qval(r, TDouble)
+    } else if m == "pow" || m == "atan2" {
+      let av = pir_emit_expr_borrowed(pe, args[1], temps)
+      let ad = qbe_coerce_val(g, av, TDouble); let r = qbe_tmp(g)
+      qbe_emit(g, r + " =d call $" + m + "(d " + dreg + ", d " + ad + ")"); qval(r, TDouble)
     } else if m == "abs" || m == "floor" || m == "ceil" {
-      let r = qbe_tmp(g)
-      pir_emit6(g, r, " =d call $pion_math_", m, "(d ", dreg, ")")
-      qval(r, TDouble)
+      let r = qbe_tmp(g); pir_emit6(g, r, " =d call $pion_math_", m, "(d ", dreg, ")"); qval(r, TDouble)
     } else {
-      let r = qbe_tmp(g)
-      pir_emit6(g, r, " =d call $", m, "(d ", dreg, ")")
-      qval(r, TDouble)
+      let cfn = if m == "ln" { "log" } else { m }; let r = qbe_tmp(g)
+      pir_emit6(g, r, " =d call $", cfn, "(d ", dreg, ")"); qval(r, TDouble)
     }
     pir_drop_temps(pe, temps)
     return res
@@ -3288,19 +3288,18 @@ fn pir_emit_pure_builtin(
       let r = qbe_tmp(g)
       qbe_emit3(g, r, " =s sqrt ", freg)
       qval(r, TFloat)
-    } else {
-      let ft = pir_as_temp(g, freg, "s")
-      let d0 = qbe_tmp(g)
-      qbe_emit3(g, d0, " =d exts ", ft)
+    } else if m == "pow" || m == "atan2" {
+      let av = pir_emit_expr_borrowed(pe, args[1], temps)
+      let af = qbe_coerce_val(g, av, TFloat); let r = qbe_tmp(g)
+      qbe_emit(g, r + " =s call $" + m + "f(s " + freg + ", s " + af + ")"); qval(r, TFloat)
+    } else if m == "floor" || m == "ceil" || m == "round" || m == "trunc" {
+      let ft = pir_as_temp(g, freg, "s"); let d0 = qbe_tmp(g); qbe_emit3(g, d0, " =d exts ", ft)
       let d1 = qbe_tmp(g)
-      if m == "floor" || m == "ceil" {
-        pir_emit6(g, d1, " =d call $pion_math_", m, "(d ", d0, ")")
-      } else {
-        pir_emit6(g, d1, " =d call $", m, "(d ", d0, ")")
-      }
-      let r = qbe_tmp(g)
-      qbe_emit3(g, r, " =s truncd ", d1)
-      qval(r, TFloat)
+      if m == "floor" || m == "ceil" { pir_emit6(g, d1, " =d call $pion_math_", m, "(d ", d0, ")") } else { pir_emit6(g, d1, " =d call $", m, "(d ", d0, ")") }
+      let r = qbe_tmp(g); qbe_emit3(g, r, " =s truncd ", d1); qval(r, TFloat)
+    } else {
+      let cfn = if m == "ln" { "logf" } else { m + "f" }; let r = qbe_tmp(g)
+      pir_emit6(g, r, " =s call $", cfn, "(s ", freg, ")"); qval(r, TFloat)
     }
     pir_drop_temps(pe, temps)
     return res
@@ -5825,15 +5824,33 @@ fn pir_emit_fallible_builtin(
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
   }
-  if bname == "Pion.FixedArray.fill" {
-    let e1 = match args[1] { AVal(x) | AMut(x) => x }
+  if bname == "Pion.FixedArray.blit_to" {
     let temps : Array[(String, Ty)] = []
-    let av = pir_emit_expr_borrowed(pe, e0, temps)
-    let elem = match av.ty { TFixedArray(e) => e; _ => TInt }
-    let vv = pir_emit_expr_borrowed(pe, e1, temps)
-    qbe_emit_fixed_array_fill_vals(g, av.reg, qbe_as_l(g, vv), elem)
+    let sv = pir_emit_expr_borrowed(pe, e0, temps)
+    let elem = match sv.ty { TFixedArray(e) => e; _ => TInt }
+    let dv = pir_emit_expr_borrowed(pe, match args[1] { AVal(x) | AMut(x) => x }, temps)
+    let ln = qbe_as_l(g, pir_emit_expr_borrowed(pe, match args[2] { AVal(x) | AMut(x) => x }, temps))
+    let so = qbe_as_l(g, pir_emit_expr_borrowed(pe, match args[3] { AVal(x) | AMut(x) => x }, temps))
+    let do_ = qbe_as_l(g, pir_emit_expr_borrowed(pe, match args[4] { AVal(x) | AMut(x) => x }, temps))
+    qbe_emit_fixed_array_blit_vals(g, sv.reg, dv.reg, ln, so, do_, elem)
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
+  }
+  if bname == "Pion.FixedArray.fill" || bname == "Pion.FixedArray.makei" {
+    let e1 = match args[1] { AVal(x) | AMut(x) => x }
+    let temps : Array[(String, Ty)] = []
+    let a0 = pir_emit_expr_borrowed(pe, e0, temps)
+    if bname == "Pion.FixedArray.fill" {
+      let elem = match a0.ty { TFixedArray(e) => e; _ => TInt }
+      qbe_emit_fixed_array_fill_vals(g, a0.reg, qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, temps)), elem)
+      pir_drop_temps(pe, temps)
+      return qval("0", TUnit)
+    }
+    let fn_v = match e1 { LClosure(ps, rt, caps, b, sp, fty) if g.live_tparams.length() == 0 => pir_emit_closure_val(pe, ps, rt, caps, b, sp, fty, true); _ => pir_emit_expr_borrowed(pe, e1, temps) }
+    let elem = match ty { TFixedArray(e) => e; _ => match fn_v.ty { TFn(_, rt) => rt; _ => TError } }
+    let arr = qbe_emit_fixed_array_makei_vals(g, qbe_as_l(g, a0), fn_v.reg, elem)
+    pir_drop_temps(pe, temps)
+    return qval(arr, TFixedArray(elem))
   }
   if bname == "Pion.Array.swap" || bname == "Pion.FixedArray.swap" {
     let e1 = match args[1] {

@@ -37,27 +37,9 @@ EXPECTED="p144_ok:31:2047:15"
 
 echo "=== E2E: p144_cmp_index_proj_borrow ==="
 
-# 1. Dev + release, and release SSA invariants.
+# 1. Dev + release builds.
 "$PIONC" build -o "$TMP_DIR/p144_dev" "$SRC"
 "$PIONC" build --release -o "$TMP_DIR/p144_rel" "$SRC"
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p144_rel.ssa" "$SRC"
-
-python3 - "$TMP_DIR/p144_rel.ssa" <<'PY'
-import re, sys
-ssa = open(sys.argv[1]).read()
-funcs = re.split(r'\n(?=export function |function )', ssa)
-def get_fn(substr):
-    for f in funcs:
-        hdr = f.splitlines()[0] if f.splitlines() else ""
-        if substr in hdr:
-            return f
-    raise AssertionError(f"missing function {substr}")
-
-for name in ["Tree__owned_by", "Tree__same_name", "Tree__cell_is", "Tree__owner_is_id_of"]:
-    body = get_fn(name)
-    assert "$pion_rc_inc" not in body, f"{name} must have 0 rc_inc:\n{body}"
-    assert "$pion_rc_dec" not in body, f"{name} must have 0 rc_dec:\n{body}"
-PY
 
 DEV_OUT="$("$TMP_DIR/p144_dev")"
 REL_OUT="$("$TMP_DIR/p144_rel")"

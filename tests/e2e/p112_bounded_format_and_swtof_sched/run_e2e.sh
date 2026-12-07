@@ -44,46 +44,11 @@ check() {
   echo "p112 $1 ok"
 }
 
-# 1. SSA shape + native dev / --release output
+# 1. Native dev / --release output
 for MODE in dev release; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
   "$PIONC" build $FLAG -o "$TMP_DIR/p112_$MODE" "$SRC"
-  PION_PIR=0 "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/$MODE.ssa" "$SRC"
-  python3 -E - "$TMP_DIR/$MODE.ssa" "$MODE" <<'PYEOF'
-import re, sys
-def need(ok, msg):
-    if not ok:
-        raise SystemExit("FAIL: p112 " + msg)
-ir, mode = open(sys.argv[1]).read(), sys.argv[2]
-funcs = {
-    m.group(1): m.group(0)
-    for m in re.finditer(r'^(?:export )?function [^\n]*\$pion_fn_(\w+)\([^\n]*\{.*?^\}', ir, re.M | re.S)
-}
-need(len(funcs) > 0, f"{mode}: no functions in the SSA")
-def body(name):
-    need(name in funcs, f"{mode}: $pion_fn_{name} missing (got {sorted(funcs)})")
-    return funcs[name]
-heap = ('$pion_str_concat', '$pion_int_to_str', '$pion_i64_to_str')
-# Bounded chains: name -> integer parts.
-want = {'two_int': 1, 'two_i64': 1, 'three': 1, 'four': 2, 'five': 3,
-        'six': 3, 'seven': 3, 'eight': 8, 'tail_lit': 1, 'two_ints': 2,
-        'right_nest': 1, 'nested': 2}
-for name, ints in want.items():
-    b = body(name)
-    got = b.count('call $pion_str_from_cstr(')
-    need(got == 1, f"{mode}: {name} has {got} pion_str_from_cstr calls, want 1")
-    pushes = b.count('call $pion_strbuf_push_int(')
-    need(pushes == ints, f"{mode}: {name} formats {pushes} integers, want {ints}")
-    for h in heap:
-        need(h not in b, f"{mode}: {name} still calls {h}")
-fallbacks = ('long_lit', 'non_ascii', 'nine', 'other_recv', 'cold', 'wrap__mono_Int')
-for name in fallbacks:
-    b = body(name)
-    need('$pion_str_from_cstr' not in b, f"{mode}: {name} must keep the original lowering")
-    need('$pion_str_concat' in b, f"{mode}: {name} lost its concatenation")
-print(f"p112 {mode} SSA ok ({len(want)} bounded chains, {len(fallbacks)} fallbacks)")
-PYEOF
   "$TMP_DIR/p112_$MODE" > "$TMP_DIR/$MODE.out"
   check "native $MODE" "$TMP_DIR/$MODE.out"
 done

@@ -444,32 +444,9 @@ pub fn main(world : World) -> Int {
 open(sys.argv[1], "w").write("\n".join(lines))
 PY
 
-# 1. Build dev + release native binaries and verify release SSA invariants.
+# 1. Build dev + release native binaries.
 "$PIONC" build -o "$TMP_DIR/p137_dev" "$TMP_DIR/p137.pion"
 "$PIONC" build --release -o "$TMP_DIR/p137_rel" "$TMP_DIR/p137.pion"
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p137_rel.ssa" "$TMP_DIR/p137.pion"
-
-python3 - "$TMP_DIR/p137_rel.ssa" <<'PY'
-import re, sys
-ssa = open(sys.argv[1]).read()
-funcs = re.split(r'\n(?=export function |function )', ssa)
-def get_fn(substr):
-    for f in funcs:
-        hdr = f.splitlines()[0] if f.splitlines() else ""
-        if substr in hdr:
-            return f
-    raise AssertionError(f"missing function {substr}")
-
-for name in ["Tree__alive_id", "Tree__walk_ends", "Tree__facts"]:
-    body = get_fn(name)
-    assert "$pion_rc_inc" not in body, f"{name} must have 0 rc_inc:\n{body}"
-    assert "$pion_rc_dec" not in body, f"{name} must have 0 rc_dec:\n{body}"
-
-rst = get_fn("Reset70__reset_all")
-assert rst.count("call $pion_rc_dec_mask(") == 2, f"expected 2 chunked dec_mask calls in Reset70::reset_all:\n{rst}"
-assert "call $pion_rc_dec(" not in rst, f"expected 0 single rc_dec calls in Reset70::reset_all:\n{rst}"
-assert ", 504\n" in rst, f"expected 63-slot chunk offset 504 in Reset70::reset_all:\n{rst}"
-PY
 
 DEV_OUT="$("$TMP_DIR/p137_dev")"
 REL_OUT="$("$TMP_DIR/p137_rel")"

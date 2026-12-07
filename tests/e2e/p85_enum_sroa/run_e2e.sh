@@ -318,7 +318,6 @@ pub fn main(world : World) -> Int {
 PION
 
 "$PIONC" build --release -o "$TMP_DIR/p85_rel" "$TMP_DIR/p85.pion"
-PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p85.ssa" "$TMP_DIR/p85.pion"
 "$PIONC" build -o "$TMP_DIR/p85_dev" "$TMP_DIR/p85.pion"
 
 REL_OUT="$("$TMP_DIR/p85_rel")"
@@ -333,21 +332,6 @@ case "$REL_OUT" in
   "p85 ok acc="*) ;;
   *) echo "FAIL: unexpected p85 output: $REL_OUT" >&2; exit 1 ;;
 esac
-
-# Release SSA audit: hot_nested_match, hot_two_step_match, hot_let_r_match, hot_opt_match have 0 $pion_alloc_uninit.
-python3 - "$TMP_DIR/p85.ssa" <<'PYEOF'
-import sys
-ssa = open(sys.argv[1]).read()
-funcs = ssa.split("function ")
-want_zero = ["hot_nested_match(", "hot_two_step_match(", "hot_let_r_match(", "hot_opt_match("]
-for name in want_zero:
-    matched = [f for f in funcs if name in f.splitlines()[0]]
-    assert matched, f"missing function {name}"
-    body = matched[0]
-    assert "$pion_alloc_uninit" not in body, f"{name} unexpectedly calls $pion_alloc_uninit:\n{body}"
-    assert "storeh 11," in body, f"{name} missing immortal stack enum header:\n{body}"
-print("p85 SSA audit: PASS (0 $pion_alloc_uninit + immortal header in all 4 hot functions)")
-PYEOF
 
 # ASan/LSan check (0 leaks, 0 UAF, 0 OOB read on unit variant).
 CC_BIN="${CC:-cc}"
@@ -491,7 +475,6 @@ WRAP
 chmod +x "$TMP_DIR/cc-guard"
 CC="$TMP_DIR/cc-guard" PION_CACHE_DIR="$TMP_DIR/cas_guard" \
   "$PIONC" build --release -o "$TMP_DIR/p85_guard" "$TMP_DIR/p85_guard.pion"
-  PION_PIR=0 "$PIONC" build --release --emit-ssa "$TMP_DIR/p85_guard.ssa" "$TMP_DIR/p85_guard.pion"
 GUARD_OUT="$("$TMP_DIR/p85_guard")"
 echo "p85 guard-page -> $GUARD_OUT"
 if [ "$GUARD_OUT" != "p85 guard ok r1=42 r2=9" ]; then
@@ -499,59 +482,4 @@ if [ "$GUARD_OUT" != "p85 guard ok r1=42 r2=9" ]; then
   exit 1
 fi
 
-# SSA structural negative control: in trigger_guarded_sroa_copy, payload +8/+16 loads from
-# the copied enum source pointer MUST only appear inside @cpe_hit_ blocks after ceql + jnz.
-python3 - "$TMP_DIR/p85_guard.ssa" <<'PYEOF'
-import re, sys
-ssa = open(sys.argv[1]).read()
-funcs = ssa.split("function ")
-matched = [f for f in funcs if "trigger_guarded_sroa_copy(" in f.splitlines()[0]]
-assert matched, "missing trigger_guarded_sroa_copy in p85_guard.ssa"
-body = matched[0]
-assert "@cpe_hit_" in body and "@cpe_next_" in body and "@cpe_done_" in body, \
-    f"trigger_guarded_sroa_copy did not emit qbe_emit_copy_pod_enum_slots:\n{body}"
-
-blocks = []
-cur_lbl = "@entry"
-cur_lines = []
-for ln in body.splitlines()[1:]:
-    s = ln.strip()
-    if s.startswith("@"):
-        blocks.append((cur_lbl, cur_lines))
-        cur_lbl = s
-        cur_lines = []
-    elif s and s != "}":
-        cur_lines.append(s)
-blocks.append((cur_lbl, cur_lines))
-
-# Locate the `cpe` source pointer: the register whose tag is loaded right before `ceql` + `jnz ..., @cpe_hit_`.
-cpe_src_ptrs = set()
-for lbl, lines in blocks:
-    last_load_src = {}
-    for idx, s in enumerate(lines):
-        m = re.match(r"(%\w+)\s*=l\s+loadl\s+(%\w+)$", s)
-        if m:
-            last_load_src[m.group(1)] = m.group(2)
-        m = re.match(r"(%\w+)\s*=w\s+ceql\s+(%\w+),\s+[12]$", s)
-        if m and m.group(2) in last_load_src and idx + 1 < len(lines) and "@cpe_hit_" in lines[idx + 1]:
-            cpe_src_ptrs.add(last_load_src[m.group(2)])
-
-assert cpe_src_ptrs, f"failed to locate cpe source pointer register in:\n{body}"
-
-# Verify that any `+ 8` or `+ 16` address computation on the copied source pointer ONLY occurs in @cpe_hit_ blocks!
-cpe_hit_payload_reads = 0
-for lbl, lines in blocks:
-    for s in lines:
-        m = re.match(r"(%\w+)\s*=l\s+add\s+(%\w+),\s+(8|16)$", s)
-        if m and m.group(2) in cpe_src_ptrs:
-            assert lbl.startswith("@cpe_hit_"), \
-                f"unconditional payload +{m.group(3)} read on cpe src ptr {m.group(2)} in {lbl}:\n{body}"
-            cpe_hit_payload_reads += 1
-
-assert cpe_hit_payload_reads >= 2, \
-    f"expected guarded +8/+16 reads inside @cpe_hit_ blocks, got {cpe_hit_payload_reads}:\n{body}"
-assert re.search(r"=w ceql %\w+, [12]\b", body), f"missing variant tag ceql guard:\n{body}"
-print(f"p85 guard-page SSA audit: PASS ({cpe_hit_payload_reads} payload reads strictly gated in @cpe_hit_ blocks)")
-PYEOF
-
-echo "PASS: p85_enum_sroa (Native rel+dev + SSA 0 alloc + ASan/LSan + Wasm32 + Guard-page & SSA negative control)"
+echo "PASS: p85_enum_sroa (Native rel+dev + ASan/LSan + Wasm32 + Guard-page)"

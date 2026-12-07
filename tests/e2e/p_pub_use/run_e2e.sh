@@ -3,7 +3,7 @@
 #   shapes (defines) <- facade (`pub use shapes::*Symbol*`) <- app_lib (imports
 #   only `facade`, re-exports a re-export) <- app (imports only `app_lib`).
 # Verifies:
-#   1. app prints expected.txt under default PIR, `PION_PIR=0`, `--release` and
+#   1. app prints expected.txt under Native dev, `--release` and
 #      Wasm32 (struct literals + spreads, static methods, `#into`, named/optional
 #      args, generic fns, consts, enum ctors + patterns + `.Case`, trait bounds,
 #      `impl facade::Area for Local`, nominal identity with `shapes::Point`).
@@ -86,9 +86,6 @@ if bad:
 PYEOF
 echo "p_pub_use zero-wrapper ssa ok"
 
-PION_PIR=0 "$PIONC" build -o "$TMP_DIR/app_legacy" "$P/app"
-"$TMP_DIR/app_legacy" > "$TMP_DIR/legacy.txt"
-check_out "native PION_PIR=0" "$TMP_DIR/legacy.txt"
 "$PIONC" build --release -o "$TMP_DIR/app_rel" "$P/app"
 "$TMP_DIR/app_rel" > "$TMP_DIR/rel.txt"
 check_out "native --release" "$TMP_DIR/rel.txt"

@@ -478,7 +478,7 @@ sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"
 PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=4/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
-# P145: P2-1 Strangler-Fig PIR -> QBE differential parity across PION_PIR=0/1 x dev/--release (native) + Wasm32 (early-return inlining, packed <=8B val struct/Tuple, unit enum 1-based niche ABI, jtbl/BST/LIte switches, rotate fusion, Float::abs sNaN bit parity, bottom-tested loops, integer div/rem/shifts).
+# P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.
 sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC2"
 # Gate [2/6] step [6/9], deferred by PION_DEFER_CORE_TEST=1: one long single-threaded build.
 PION_CACHE_DIR="$OUT_DIR/cas_core_test" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC2"; RC=$?; rm -rf "$OUT_DIR/cas_core_test"; exit $RC
@@ -638,7 +638,7 @@ sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC2"
 # `#into` on generic targets (`into key : Live[K]`) and leading-dot variants through one hop.
 sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC2"
-# Track P3b: explicit single-symbol `pub use pkg::Symbol [as Alias]` re-exports (PIR, PION_PIR=0, --release, Wasm32, strict stubs, fmt/lint/query, negatives).
+# Track P3b: explicit single-symbol `pub use pkg::Symbol [as Alias]` re-exports (dev, --release, Wasm32, strict stubs, fmt/lint/query, negatives).
 sh "$ROOT_DIR/tests/e2e/p_pub_use/run_e2e.sh" "$PIONC2"
 # P85: Hardware ROR + primitive bit-counting methods + struct/enum method call arity check.
 sh "$ROOT_DIR/tests/e2e/p85_ror_bitops/run_e2e.sh" "$PIONC2"

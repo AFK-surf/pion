@@ -23,17 +23,14 @@ for MODE in dev release; do
   SSA="$TMP_DIR/edges_$MODE.ssa"
   if [ "$MODE" = "release" ]; then
     "$PIONC" build --release --emit-ssa "$SSA" -o "$EXE" "$SRC"
-    PION_PIR=0 "$PIONC" build --release --emit-ssa "$SSA.legacy" "$SRC"
   else
     "$PIONC" build --emit-ssa "$SSA" -o "$EXE" "$SRC"
-    PION_PIR=0 "$PIONC" build --emit-ssa "$SSA.legacy" "$SRC"
   fi
-  python3 - "$SSA" "$SSA.legacy" "$EXE" "$MODE" <<'PYEOF'
+  python3 - "$SSA" "$EXE" "$MODE" <<'PYEOF'
 import re, resource, subprocess, sys
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-ssa_path, leg_path, exe, mode = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+ssa_path, exe, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 ir = open(ssa_path).read()
-leg_ir = open(leg_path).read()
 
 def parse_funcs(text):
     return {
@@ -42,17 +39,8 @@ def parse_funcs(text):
     }
 
 funcs = parse_funcs(ir)
-leg_funcs = parse_funcs(leg_ir)
-pairs = {k for k, v in leg_funcs.items() if '@pair_setup' in v and '@pair_oob' in v}
 scans = {k for k, v in funcs.items() if '@scan_fast' in v and 'call $memchr(' in v}
-leg_scans = {k for k, v in leg_funcs.items() if '@scan_fast' in v and 'call $memchr(' in v}
-
-want_pairs = {'pair_read', 'repeated', 'frozen_read', 'alias_store', 'views', 'pair_continue'}
-forbid_pairs = {'alias_push', 'byref', 'rebind'}
-assert want_pairs <= pairs, f"{mode}: missing pair_setup/pair_oob in {want_pairs - pairs} (got {sorted(pairs)})"
-assert not (forbid_pairs & pairs), f"{mode}: unexpectedly optimized {forbid_pairs & pairs}"
 assert 'scan' in scans, f"{mode}: default PIR scan missing @scan_fast / call $memchr (got {sorted(scans)})"
-assert 'scan' in leg_scans, f"{mode}: legacy scan missing @scan_fast / call $memchr (got {sorted(leg_scans)})"
 
 cases = {
     'ok': 24,

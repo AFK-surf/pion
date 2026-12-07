@@ -41,6 +41,7 @@ MAX_LIBPIONRT_BYTES = 65536       # AGENTS.md hard gate: < 64 KB
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
 MAX_PIR_TOTAL_LOC = 22000         # P5 bounded-retirement ceiling across all non-test pir_*.pion
 MAX_PIR_QBE_LOC = 10000           # Single-file pir_qbe.pion ceiling
+MAX_QBE_LOC = 25000               # Shared ABI/drop/vtable/driver qbe.pion ceiling (post P5-4B retirement)
 MAX_LLBC_LOC = 7300               # Bounded llbc.pion growth during P5 retirement
 MAX_LLBC_PIR_MODE = 75            # Bounded pir_mode branches in llbc.pion
 MAX_PIREMIT_FIELDS = 41           # Do not grow PirEmit state machine during P5 retirement
@@ -217,6 +218,14 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                 errors.append(
                     f"[pir-budget] compiler/src/core/llbc.pion has {pir_mode_cnt} pir_mode refs (limit <= {MAX_LLBC_PIR_MODE})"
                 )
+        qbe_p = os.path.join(core_dir, "qbe.pion")
+        if os.path.isfile(qbe_p):
+            with open(qbe_p, "r", encoding="utf-8", errors="replace") as f:
+                qbe_loc = sum(1 for _ in f)
+            if qbe_loc > MAX_QBE_LOC:
+                errors.append(
+                    f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC (limit <= {MAX_QBE_LOC})"
+                )
 
     return errors
 
@@ -312,7 +321,16 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch 166 LBlock fns", file=sys.stderr)
             return 1
 
-    print("[PASS] check-invariants.sh --self-test (clean + 7 violation gates)")
+        # Case 8: qbe.pion LOC ceiling (MAX_QBE_LOC pass, MAX_QBE_LOC + 1 fail).
+        qbe_test_f = os.path.join(tmp, "compiler", "src", "core", "qbe.pion")
+        with open(qbe_test_f, "w") as f:
+            f.write("\n" * (MAX_QBE_LOC + 1))
+        errs = check_repo(tmp)
+        if not any("qbe.pion is" in e for e in errs):
+            print("FAIL self-test: failed to catch qbe.pion LOC overflow", file=sys.stderr)
+            return 1
+
+    print("[PASS] check-invariants.sh --self-test (clean + 8 violation gates)")
     return 0
 
 
