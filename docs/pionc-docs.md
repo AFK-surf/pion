@@ -88,7 +88,7 @@ No `mut` fields, all fields `Send`; stored flat in arrays (no per-element alloca
 Trait objects; `x as dyn T`; object-safe traits only; `!Send`.
 
 ### Send | send,not_send | §1 | Send
-`!Send`: structs with `mut` fields, `Array`, `FixedArray`, `Map`, `Bytes`, `dyn Trait`; everything else immutable is `Send` (`Mutex[T]`, `Channel`, `AtomicInt` too). Capturing `!Send` in `spawn` is `E_NOT_SEND`: use `Mutex::new`, `AtomicInt` or `move`.
+`!Send`: structs with `mut` fields, `Array`, `FixedArray`, `Map`, `Bytes`, `dyn Trait`, `Strong`/`Weak` (not even with `move`); everything else immutable is `Send` (`Mutex[T]`, `Channel`, `AtomicInt` too). Capturing `!Send` in `spawn` is `E_NOT_SEND`: use `Mutex::new`, `AtomicInt` or `move`.
 
 ## verify — `#verify` and Lean 4 extraction
 
@@ -99,7 +99,7 @@ Trait objects; `x as dyn T`; object-safe traits only; `!Send`.
 `mut` params, loops, recursion, structs/enums/traits/generics, integers, `String`, `Option`/`Result`, containers, tuples; `Double` only as bits (`Double::from_bits`, `to_bits`).
 
 ### forbidden | unsupported,float,closures,world | §3.4 | Banned in `#verify`
-`E_VERIFY_UNSUPPORTED`: `World`, `Ptr`, `Scope`, `Channel`, `Mutex`, `AtomicInt`, `Float`, `dyn Trait`; `Double` literals/arithmetic/comparison; `physical_equal`, `black_box`. Unmarked callees: `E_VERIFY_UNVERIFIED_CALLEE`. Closures capture only immutable Copy values (`E_VERIFY_CLOSURE_CAPTURE`). Prefer data in/out over callbacks, `Int64` ms over `Double` time.
+`E_VERIFY_UNSUPPORTED`: `World`, `Ptr`, `Scope`, `Channel`, `Mutex`, `AtomicInt`, `Strong`, `Weak`, `Float`, `dyn Trait`; `Double` literals/arithmetic/comparison; `physical_equal`, `black_box`. Unmarked callees: `E_VERIFY_UNVERIFIED_CALLEE`. Closures capture only immutable Copy values (`E_VERIFY_CLOSURE_CAPTURE`). Prefer data in/out over callbacks, `Int64` ms over `Double` time.
 
 ### ownership | move,borrow,unique | §3.4 | Moves and borrows of Unique values
 Containers and `mut`-field structs are Unique: no use after move (`E_VERIFY_MOVE`); non-`mut` params are read-only, `.copy()` them (`E_VERIFY_BORROW_ESCAPE`, `E_VERIFY_MUT_ESCAPE`).
@@ -141,6 +141,14 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 
 ### Mutex | lock | §3.3 | Mutex[T]
 `Mutex::new(v)`; `with_lock(fn(v) { ... })`, or `lock()` / `set(v)` / `unlock()`.
+
+### Strong | rc,owner,handle | §3.3 | Strong[T]
+Owning handle observed by `Weak[T]` (one thread, no IO): `let s = Strong::new(node)`; `get() -> T`; `downgrade() -> Weak[T]`. The last `Strong` clone going away kills its weak handles at once.
+
+### Weak | weak_ref,weakref,cycle,parent | §3.3 | Weak[T]
+Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_alive() -> Bool`, `Weak::empty()` (already dead; `Weak::empty() as Weak[T]` names `T`).
+  let me = s.downgrade()
+  node.on_tick = fn() { match me.upgrade() { Some(n) => n.tick(), None => () } }
 
 ### AtomicInt | atomic | §3.3 | AtomicInt
 `AtomicInt::new(v)`; `fetch_add(d)` returns the old value.

@@ -1,0 +1,1156 @@
+///|
+// =============================================================================
+// `Strong[T]` / `Weak[T]` — deterministic single-threaded weak references
+// (SPEC.md §4.1.2). Zero bytes in `libpionrt.a`: everything below is type
+// checking plus a handful of inline QBE instructions shared by Native and Wasm32.
+//
+// Runtime layout (both `PION_TAG_STRUCT`):
+//   control block `cb` = the value of a `Weak[T]` (16 B, `drop_fn = 0`):
+//     +0  alive : l   (1 while a `Strong[T]` exists, 0 afterwards)
+//     +8  val   : l   (`qbe_as_l` encoding of `T`; 0 once dead)
+//   strong cell = the value of a `Strong[T]` (8 B, `drop_fn = $pion_drop_strong_*`):
+//     +0  cb : l      (owns one reference to `cb`)
+// Cloning a `Strong[T]` retains the strong cell, so its refcount is the strong
+// count; `cb`'s refcount is the weak count plus one. `cb` never drops `val`: the
+// strong cell's destructor does, after marking `cb` dead.
+// =============================================================================
+
+///|
+/// `Strong` / `Weak` name the built-in handles unless the package declares a
+/// struct or enum, or imports a package, under that name. Default arguments of an
+/// imported function keep their own package's meaning.
+fn tc_is_weak_builtin_name(tc : TypeChecker, name : String) -> Bool {
+  (name == "Strong" || name == "Weak") &&
+  (tc.in_imported_default_arg ||
+  (!tc.structs.contains(name) &&
+  !tc.enums.contains(name) &&
+  !tc.import_aliases.contains(name)))
+}
+
+///|
+/// Parser hook: remembers that the file writes `Strong` / `Weak` as a type or path.
+fn p_note_handle_name(p : Parser, name : String) -> Unit {
+  if name == "Strong" {
+    p.handle_mask = p.handle_mask | 1
+  } else if name == "Weak" {
+    p.handle_mask = p.handle_mask | 2
+  }
+}
+
+///|
+/// Built-in handle names `pkg` uses (bit 0 `Strong`, bit 1 `Weak`), minus those it
+/// declares or imports itself. Purely syntactic, so it does not depend on which
+/// files were type-checked or on whether bodies were loaded.
+fn pkg_handle_mask(pkg : Package) -> Int {
+  let mut mask = 0
+  let mut i = 0
+  while i < pkg.files.length() {
+    mask = mask | pkg.files[i].handle_mask
+    i = i + 1
+  }
+  if mask == 0 {
+    return 0
+  }
+  i = 0
+  while i < pkg.files.length() {
+    let f = pkg.files[i]
+    let mut k = 0
+    while k < f.imports.length() {
+      mask = drop_handle_name(mask, f.imports[k].alias_name)
+      k = k + 1
+    }
+    k = 0
+    while k < f.decls.length() {
+      match f.decls[k] {
+        DStruct(sd) => mask = drop_handle_name(mask, sd.name)
+        DEnum(ed) => mask = drop_handle_name(mask, ed.name)
+        _ => ()
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  mask
+}
+
+///|
+/// Compiler-only comment recording `mask` in generated signature and stub texts,
+/// which lose the bodies: dependents' release points and `Send` checks, and those of
+/// the package's other files, depend on it.
+let HANDLE_MARK : String = "// @pion-uses-handles "
+
+///|
+fn handle_mark_line(mask : Int) -> String {
+  if mask == 0 { "" } else { HANDLE_MARK + mask.to_string() + "\n" }
+}
+
+///|
+/// The mask of a marker at offset `at` of `text`, or 0.
+fn handle_mark_at(text : String, at : Int) -> Int {
+  let d = at + HANDLE_MARK.length()
+  if d < text.length() && lex_eq_at(text, at, HANDLE_MARK) {
+    (text.code_unit_at(d) - 48) & 3
+  } else {
+    0
+  }
+}
+
+///|
+/// Package mask of merged per-file signatures (`pkg_handle_mask` without imports,
+/// which that path does not have).
+fn sig_entries_handle_mask(raw : Int, entries : Array[SigEntry]) -> Int {
+  let mut mask = raw
+  let mut i = 0
+  while i < entries.length() && mask != 0 {
+    let e = entries[i]
+    if e.kind == "struct" || e.kind == "enum" {
+      mask = drop_handle_name(mask, e.name)
+    }
+    i = i + 1
+  }
+  mask
+}
+
+///|
+fn drop_handle_name(mask : Int, name : String) -> Int {
+  if name == "Strong" {
+    mask & 2
+  } else if name == "Weak" {
+    mask & 1
+  } else {
+    mask
+  }
+}
+
+///|
+/// Whether this package or anything it imports uses the handles.
+fn tc_graph_uses_handles(tc : TypeChecker) -> Bool {
+  if tc.uses_handles {
+    return true
+  }
+  let mut i = 0
+  while i < tc.all_imported_pkg_names.length() {
+    match tc.all_imported_pkgs.get(tc.all_imported_pkg_names[i]) {
+      Some(ip) => if ip.tc.uses_handles { return true }
+      None => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// The built-in static paths of this module.
+fn is_weak_static_path(qual : String, mem : String) -> Bool {
+  (qual == "Strong" && mem == "new") || (qual == "Weak" && mem == "empty")
+}
+
+///|
+/// Resolves `Strong[T]` / `Weak[T]` in type position.
+fn resolve_weak_type(
+  tc : TypeChecker,
+  name : String,
+  args : Array[Ty],
+  sp : Span,
+) -> Ty {
+  if args.length() != 1 {
+    tc_err(
+      tc,
+      sp,
+      "E_ARITY_MISMATCH",
+      "`" + name + "` expects 1 type argument, found " + args.length().to_string(),
+      "1 type arg",
+      args.length().to_string() + " type args",
+      "write `" + name + "[T]` with 1 type argument",
+    )
+    return TError
+  }
+  if name == "Strong" { TStrong(args[0]) } else { TWeak(args[0]) }
+}
+
+///|
+/// How a value relates to the single-threaded handles: it cannot hold one, its type
+/// hides what it holds (closure, `dyn Trait`, type parameter), or it holds one.
+let CROSS_PLAIN : Int = 0
+
+///|
+let CROSS_OPAQUE : Int = 1
+
+///|
+let CROSS_HANDLE : Int = 2
+
+///|
+/// Classifies `t`, written in package `pkg` (`""`: names as `tc` sees them). Type
+/// arguments are scanned where they are written and each declaration's fields once
+/// by name (its type parameters do not count there), so recursive generics that grow
+/// their argument terminate. Declarations of imported packages are read in their own
+/// package, private ones included. An element type that inference has not filled in
+/// yet may still become a handle.
+fn ty_cross_class(
+  tc : TypeChecker,
+  t : Ty,
+  in_decl : Bool,
+  seen : Map[String, Bool],
+  pkg~ : String = "",
+) -> Int {
+  match t {
+    TStrong(_) | TWeak(_) => CROSS_HANDLE
+    TFn(_, _) | TDynTrait(_) => CROSS_OPAQUE
+    TParam(_) => if in_decl { CROSS_PLAIN } else { CROSS_OPAQUE }
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+      tys_cross_class(tc, [e], in_decl, seen, pkg)
+    // Whatever is inside was checked on its way in.
+    TChannel(e) | TMutex(e) =>
+      if ty_cross_class(tc, e, in_decl, seen.copy(), pkg=pkg) == CROSS_HANDLE { CROSS_HANDLE } else { CROSS_PLAIN }
+    TResult(a, b) | TMap(a, b) => tys_cross_class(tc, [a, b], in_decl, seen, pkg)
+    TTuple(es) => tys_cross_class(tc, es, in_decl, seen, pkg)
+    TStruct(name, args) | TEnum(name, args) => {
+      let mut c = tys_cross_class(tc, args, in_decl, seen, pkg)
+      let qname = if pkg == "" || has_qual_sep(name) { name } else { pkg + "::" + name }
+      if c == CROSS_HANDLE || seen.contains(qname) {
+        return c
+      }
+      seen.set(qname, true)
+      let qp = split_qual_name(qname)
+      let (dtc, dname, dpkg) = if qp.prefix == "" || qp.prefix == tc.pkg_name {
+        (tc, qp.name, "")
+      } else {
+        match resolve_decl_pkg(tc, qp.prefix) {
+          Some(ip) => (ip.tc, qp.name, ip.name)
+          None => (tc, qname, "")
+        }
+      }
+      match dtc.structs.get(dname) {
+        Some(si) => c = int_max(c, tys_cross_class(tc, si.field_tys, true, seen, dpkg))
+        None => ()
+      }
+      match dtc.enums.get(dname) {
+        Some(ei) => {
+          let mut vi = 0
+          while vi < ei.variants.length() && c != CROSS_HANDLE {
+            c = int_max(c, tys_cross_class(tc, ei.variants[vi].field_tys, true, seen, dpkg))
+            vi = vi + 1
+          }
+        }
+        None => ()
+      }
+      c
+    }
+    _ => CROSS_PLAIN
+  }
+}
+
+///|
+/// The package a canonical (or `@canon:`) type prefix names.
+fn resolve_decl_pkg(tc : TypeChecker, prefix : String) -> Option[ImportedPkg] {
+  if starts_with_str(prefix, "@canon:") {
+    resolve_alias_pkg(tc, prefix)
+  } else {
+    lookup_imported_pkg_transitive(tc, prefix)
+  }
+}
+
+///|
+fn int_max(a : Int, b : Int) -> Int {
+  if a > b { a } else { b }
+}
+
+///|
+/// Worst class of the component types `tys`; an open one counts as opaque.
+fn tys_cross_class(
+  tc : TypeChecker,
+  tys : Array[Ty],
+  in_decl : Bool,
+  seen : Map[String, Bool],
+  pkg : String,
+) -> Int {
+  let mut c = CROSS_PLAIN
+  let mut i = 0
+  while i < tys.length() && c != CROSS_HANDLE {
+    let ci = match tys[i] {
+      TError => CROSS_OPAQUE
+      t => ty_cross_class(tc, t, in_decl, seen, pkg=pkg)
+    }
+    c = int_max(c, ci)
+    i = i + 1
+  }
+  c
+}
+
+///|
+/// Class of the local `name`: that of the closure literal it is bound to, if any.
+fn binding_cross_class(tc : TypeChecker, b : VarBinding) -> Int {
+  let k = span_idx_lookup_base(tc.span_idx, b.decl_span)
+  if !b.is_mut && k >= 0L {
+    match tc.closure_cross.get(k) {
+      Some(c) => return c
+      None => ()
+    }
+  }
+  ty_cross_class(tc, b.ty, false, Map([]))
+}
+
+///|
+/// Class of a closure literal: the worst of its captures.
+fn closure_cross_class(tc : TypeChecker, env : Env, params : Array[Param], body : Array[Stmt]) -> Int {
+  let locals : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < params.length() {
+    locals.set(params[i].name, true)
+    i = i + 1
+  }
+  let caps : Array[CaptureInfo] = []
+  collect_stmts_captures(body, locals, caps)
+  let mut c = CROSS_PLAIN
+  i = 0
+  while i < caps.length() && c != CROSS_HANDLE {
+    match env_lookup(env, caps[i].name) {
+      Some(b) => c = int_max(c, binding_cross_class(tc, b))
+      None => ()
+    }
+    i = i + 1
+  }
+  c
+}
+
+///|
+/// `let name = fn(...) { ... }`: remembers what the closure captures.
+fn note_closure_let(tc : TypeChecker, env : Env, init : Expr, is_mut : Bool, sp : Span) -> Unit {
+  match init {
+    EClosure(params, _, body, _) if !is_mut && tc_graph_uses_handles(tc) =>
+      tc.closure_cross.set(
+        span_idx_intern_base(tc.span_idx, sp),
+        closure_cross_class(tc, env, params, body),
+      )
+    _ => ()
+  }
+}
+
+///|
+/// Class of the expression `e` of type `t` handed to another thread. A function
+/// value is known when it is a closure literal, an immutable local bound to one, or
+/// a named function; everything else is judged by type.
+fn expr_cross_class(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Int {
+  match e {
+    EMove(inner, _) => expr_cross_class(tc, env, inner, t)
+    EClosure(params, _, body, _) => closure_cross_class(tc, env, params, body)
+    EIdent(name, _) =>
+      match env_lookup(env, name) {
+        Some(b) => binding_cross_class(tc, b)
+        None =>
+          if tc.fns.contains(name) || tc.extern_fns.contains(name) {
+            CROSS_PLAIN
+          } else {
+            ty_cross_class(tc, t, false, Map([]))
+          }
+      }
+    EPath(q, m, _) => {
+      let is_fn = tc.methods.contains(q + "::" + m) ||
+        (match resolve_alias_pkg(tc, q) {
+          Some(ip) => ip.tc.fns.contains(m) || ip.tc.extern_fns.contains(m)
+          None => false
+        })
+      if is_fn { CROSS_PLAIN } else { ty_cross_class(tc, t, false, Map([])) }
+    }
+    _ => ty_cross_class(tc, t, false, Map([]))
+  }
+}
+
+///|
+/// Reports `E_NOT_SEND` and returns true when a value of class `c` must not reach
+/// another thread: it holds a handle, or it may hide one and the package graph uses
+/// handles. `what` describes the attempt.
+fn check_cross_class(tc : TypeChecker, c : Int, t : Ty, sp : Span, what : String) -> Bool {
+  if c == CROSS_PLAIN || (c == CROSS_OPAQUE && !tc_graph_uses_handles(tc)) {
+    return false
+  }
+  if c == CROSS_HANDLE {
+    tc_err(
+      tc,
+      sp,
+      "E_NOT_SEND",
+      what + ": `Strong` / `Weak` handles belong to one thread, even with `move`",
+      "Send",
+      ty_to_string(t),
+      "keep `Strong` / `Weak` on the thread that created them and share plain `Send` data (e.g. an id) instead",
+    )
+  } else {
+    tc_err(
+      tc,
+      sp,
+      "E_NOT_SEND",
+      what + ": its type may hide a `Strong` / `Weak` handle, which belongs to one thread",
+      "Send",
+      ty_to_string(t),
+      "pass a closure literal (or an immutable local bound to one) or a named function, or share plain `Send` data instead",
+    )
+  }
+  true
+}
+
+///|
+/// `check_cross_class` for types that visibly contain a handle only.
+fn check_weak_stays_local(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Bool {
+  ty_cross_class(tc, t, false, Map([])) == CROSS_HANDLE &&
+  check_cross_class(tc, CROSS_HANDLE, t, sp, what)
+}
+
+///|
+/// Checks a new `Channel` / `Mutex` of type `t`. An element type that stays open
+/// (`Mutex::new([])` without an annotation) would accept a handle later on, so where
+/// handles exist it must be written out.
+fn check_shared_new(tc : TypeChecker, t : Ty, sp : Span, what : String) -> Unit {
+  if !check_weak_stays_local(tc, t, sp, "`" + what + "` cannot hold this value") &&
+    ty_has_unresolved(t) &&
+    tc_graph_uses_handles(tc) {
+    tc_err(
+      tc,
+      sp,
+      "E_MISSING_TYPE",
+      "cannot infer the element type of this `" + what + "`, which must not hold `Strong` / `Weak`",
+      what + "[T]",
+      what + "[?]",
+      "annotate the binding, e.g. `let x : " + what + "[T] = " + what + "::new(...)`",
+    )
+  }
+}
+
+///|
+/// Checks the value put into a `Mutex`. Only a plain function value can be vouched
+/// for by its literal: anything else may be changed in place later.
+fn check_mutex_value(tc : TypeChecker, env : Env, e : Expr, t : Ty) -> Bool {
+  let c = match t {
+    TFn(_, _) => expr_cross_class(tc, env, e, t)
+    _ => ty_cross_class(tc, t, false, Map([]))
+  }
+  check_cross_class(tc, c, t, expr_span(e), "cannot put this value in a `Mutex`")
+}
+
+///|
+/// `lock` / `with_lock` hand out the guarded value itself. A `Mutex` made by a package
+/// without handles may guard something a handle could be hidden in from here.
+fn check_mutex_access(tc : TypeChecker, elem : Ty, sp : Span) -> Unit {
+  if ty_has_unresolved(elem) {
+    // Reported where the `Mutex` was made.
+    return
+  }
+  let c = ty_cross_class(tc, elem, false, Map([]))
+  let _ = check_cross_class(tc, c, elem, sp, "cannot access the value of this `Mutex`")
+}
+
+///|
+/// Checks `Strong::new(v)` / `Weak::empty()`.
+fn check_weak_static(
+  tc : TypeChecker,
+  env : Env,
+  qual : String,
+  mem : String,
+  args : Array[Expr],
+  expected : Option[Ty],
+  sp : Span,
+) -> Ty {
+  let path = qual + "::" + mem
+  let is_strong = qual == "Strong"
+  let want = if is_strong { 1 } else { 0 }
+  let exp_inner : Option[Ty] = match expected {
+    Some(TStrong(e)) if is_strong => Some(e)
+    Some(TWeak(e)) if !is_strong => Some(e)
+    _ => None
+  }
+  let had_named = check_builtin_no_named_args(tc, env, args, path)
+  let mut inner = exp_inner.unwrap_or(TError)
+  if args.length() != want {
+    let want_s = if is_strong { "1 argument" } else { "0 arguments" }
+    tc_err(
+      tc,
+      sp,
+      "E_ARITY_MISMATCH",
+      "`" + path + "` expects " + want_s + ", found " + args.length().to_string(),
+      if is_strong { "1 arg" } else { "0 args" },
+      args.length().to_string() + " args",
+      if is_strong {
+        "call `Strong::new(value)` with 1 argument"
+      } else {
+        "call `Weak::empty()` with no arguments"
+      },
+    )
+    if !had_named {
+      let mut i = 0
+      while i < args.length() {
+        let _ = check_expr(tc, env, args[i], None)
+        i = i + 1
+      }
+    }
+  } else if is_strong && !had_named {
+    let vty = check_expr(tc, env, args[0], exp_inner)
+    inner = match exp_inner {
+      Some(e) if ty_has_unresolved(vty) && !ty_has_unresolved(e) && ty_compat(e, vty) => e
+      _ => vty
+    }
+  }
+  if is_strong { TStrong(inner) } else { TWeak(inner) }
+}
+
+///|
+/// Whether `mname` is a built-in (0-argument) method of the handle type `recv`.
+fn is_weak_method(recv : Ty, mname : String) -> Bool {
+  match recv {
+    TStrong(_) => mname == "get" || mname == "downgrade"
+    TWeak(_) => mname == "upgrade" || mname == "is_alive"
+    _ => false
+  }
+}
+
+///|
+/// PIR lowering of the static paths. `LSCall` rather than `LPure`: every call
+/// allocates a distinct control block.
+fn lb_weak_static(b : LB, q : String, vs : Array[LExpr], ty : Ty, sp : Span) -> LExpr {
+  let n = lb_temp(b, ty)
+  let args : Array[LArg] = if q == "Strong" {
+    [AVal(lb_refine_empty_init(vs[0], l_elem_ty(ty)))]
+  } else {
+    []
+  }
+  let bname = if q == "Strong" { "Pion.Strong.new" } else { "Pion.Weak.empty" }
+  lb_emit(b, LSCall(n, ty, CBuiltin(bname), args, [], false, sp))
+  LVar(n, ty)
+}
+
+///|
+/// `CBuiltin` name of a `Strong` / `Weak` method, or `""`.
+fn lb_weak_method_bname(recv : Ty, m : String, nargs : Int) -> String {
+  if nargs != 0 || !is_weak_method(recv, m) {
+    return ""
+  }
+  match recv {
+    TStrong(_) => "Pion.Strong." + m
+    _ => "Pion.Weak." + m
+  }
+}
+
+///|
+fn pir_is_weak_builtin(name : String) -> Bool {
+  starts_with_str(name, "Pion.Strong.") || starts_with_str(name, "Pion.Weak.")
+}
+
+///|
+/// Emits (once per unit, module-local) the strong cell destructor. `cb` is
+/// marked dead and emptied before `val` is released, so a `Weak[T]` reached from
+/// `val`'s own destructor sees a dead but still allocated `cb`: the strong cell
+/// keeps its reference to `cb` until the very end.
+fn qbe_ensure_strong_drop_fn(g : QbeGen, val_is_rc : Bool) -> String {
+  let sym = if val_is_rc { "$pion_drop_strong_rc" } else { "$pion_drop_strong_val" }
+  if g.eq_fn_seen.contains(sym) {
+    return sym
+  }
+  g.eq_fn_seen.set(sym, true)
+  qbe_record_sym(g, sym, if val_is_rc { "drop(Strong[rc])" } else { "drop(Strong[val])" }, "drop", "", 0)
+  let release = if val_is_rc {
+    "    %v =l loadl %vp\n    storel 0, %vp\n    %nz =w cnel %v, 0\n    jnz %nz, @dec, @done\n@dec\n    call $pion_rc_dec(l %v)\n@done\n"
+  } else {
+    "    storel 0, %vp\n"
+  }
+  g.extra_fns.push(
+    "function " +
+    sym +
+    "(l %p) {\n@start\n    %cb =l loadl %p\n    storel 0, %cb\n    %vp =l add %cb, 8\n" +
+    release +
+    "    call $pion_rc_dec(l %cb)\n    ret\n}\n\n",
+  )
+  sym
+}
+
+///|
+/// Destructor for a strong cell holding `elem`; in an erased generic body the
+/// choice depends on the type parameter's runtime `%tp_*` flag.
+fn qbe_strong_drop_val(g : QbeGen, elem : Ty) -> String {
+  match subst_ty(elem, g.cur_type_subst) {
+    TParam(tn) if qbe_tp_live(g, tn) => {
+      let rc_sym = qbe_ensure_strong_drop_fn(g, true)
+      let val_sym = qbe_ensure_strong_drop_fn(g, false)
+      let slot = qbe_alloc_slot(g)
+      let l_rc = qbe_lbl(g, "strong_rc")
+      let l_val = qbe_lbl(g, "strong_val")
+      let l_end = qbe_lbl(g, "strong_end")
+      qbe_emit_jnz_l(g, "%tp_" + tn, l_rc, l_val)
+      qbe_emit_lbl(g, l_rc)
+      qbe_emit(g, "storel " + rc_sym + ", " + slot)
+      qbe_emit_term(g, "jmp " + l_end)
+      qbe_emit_lbl(g, l_val)
+      qbe_emit(g, "storel " + val_sym + ", " + slot)
+      qbe_emit_term(g, "jmp " + l_end)
+      qbe_emit_lbl(g, l_end)
+      let r = qbe_tmp(g)
+      qbe_emit(g, r + " =l loadl " + slot)
+      r
+    }
+    t => qbe_ensure_strong_drop_fn(g, qbe_is_obj_ty(g, t))
+  }
+}
+
+///|
+fn qbe_emit_weak_cb(g : QbeGen, alive : String, val_l : String) -> String {
+  let cb = qbe_tmp(g)
+  let vp = qbe_tmp(g)
+  qbe_emit(
+    g,
+    cb + " =l call $pion_alloc_uninit(w 16, w 4, l 0)" + qbe_prof_site_suffix(g, "alloc:struct"),
+  )
+  qbe_emit(g, "storel " + alive + ", " + cb)
+  qbe_emit(g, vp + " =l add " + cb + ", 8")
+  qbe_emit(g, "storel " + val_l + ", " + vp)
+  cb
+}
+
+///|
+/// Emits every `Pion.Strong.*` / `Pion.Weak.*` builtin. All results are owned
+/// (`+1`); all of them invalidate cached loads like other runtime calls.
+fn pir_emit_weak_builtin(
+  pe : PirEmit,
+  bname : String,
+  args : Array[LArg],
+  ret_ty : Ty,
+) -> QbeVal {
+  let g = pe.g
+  let temps : Array[(String, Ty)] = []
+  let rv = if bname == "Pion.Weak.empty" {
+    qval(qbe_emit_weak_cb(g, "0", "0"), ret_ty)
+  } else {
+    let e0 = match args[0] {
+      AVal(e) | AMut(e) => e
+    }
+    if bname == "Pion.Strong.new" {
+      let elem = pir_unqual_local_ty(g, l_elem_ty(ret_ty))
+      let v = pir_emit_expr_owned(pe, e0)
+      let val_l = qbe_as_l(g, qval(qbe_coerce_val(g, v, elem), elem))
+      let drop_v = qbe_strong_drop_val(g, elem)
+      let cb = qbe_emit_weak_cb(g, "1", val_l)
+      let s = qbe_tmp(g)
+      qbe_emit(
+        g,
+        s +
+        " =l call $pion_alloc_uninit(w 8, w 4, l " +
+        drop_v +
+        ")" +
+        qbe_prof_site_suffix(g, "alloc:struct"),
+      )
+      qbe_emit(g, "storel " + cb + ", " + s)
+      qval(s, ret_ty)
+    } else {
+      let obj = pir_emit_expr_borrowed(pe, e0, temps)
+      let raw_elem = l_elem_ty(obj.ty)
+      let elem = pir_unqual_local_ty(g, raw_elem)
+      // `Strong[T]` -> `cb`, or the `alive` flag of a `Weak[T]`.
+      let w0 = qbe_tmp(g)
+      qbe_emit(g, w0 + " =l loadl " + obj.reg)
+      if bname == "Pion.Strong.downgrade" {
+        qbe_rc_inc(g, w0, TWeak(elem))
+        qval(w0, TWeak(raw_elem))
+      } else if bname == "Pion.Strong.get" {
+        let v = qbe_emit_weak_load_val(g, w0, elem)
+        qval(qbe_from_l(g, v, elem), raw_elem)
+      } else if bname == "Pion.Weak.is_alive" {
+        qval(w0, TBool)
+      } else {
+        let slot = qbe_alloc_slot(g)
+        let l_some = qbe_lbl(g, "weak_some")
+        let l_none = qbe_lbl(g, "weak_none")
+        let l_end = qbe_lbl(g, "weak_end")
+        qbe_emit_jnz_l(g, w0, l_some, l_none)
+        qbe_emit_lbl(g, l_some)
+        let some_v = qbe_emit_some(g, qbe_emit_weak_load_val(g, obj.reg, elem), elem)
+        qbe_emit(g, "storel " + some_v + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_none)
+        let none_v = qbe_emit_none(g, elem)
+        qbe_emit(g, "storel " + none_v + ", " + slot)
+        qbe_emit_term(g, "jmp " + l_end)
+        qbe_emit_lbl(g, l_end)
+        let r = qbe_tmp(g)
+        qbe_emit(g, r + " =l loadl " + slot)
+        qval(r, TOption(raw_elem))
+      }
+    }
+  }
+  pir_drop_temps(pe, temps)
+  pir_clear_oob_cache(pe)
+  pe.flat_field_vals = Map([])
+  pe.flat_elem_ptrs = Map([])
+  rv
+}
+
+///|
+/// Loads and retains `cb->val` (as `l`).
+fn qbe_emit_weak_load_val(g : QbeGen, cb : String, elem : Ty) -> String {
+  let vp = qbe_tmp(g)
+  let v = qbe_tmp(g)
+  qbe_emit(g, vp + " =l add " + cb + ", 8")
+  qbe_emit(g, v + " =l loadl " + vp)
+  qbe_rc_inc(g, v, elem)
+  v
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic release of values that keep a `Strong[T]` alive.
+//
+// `Weak::is_alive` makes the moment of release observable, so it must not depend
+// on how an expression was flattened or on the optimization level:
+//   - a temporary (or `_` binding) dies at the end of its statement (a plain `if` / `while` /
+//     `guard` condition: before the branch runs). Lowering names temporaries in
+//     the enclosing block's RC scope, so those that may hold a `Strong` are cleared
+//     explicitly: assigning null makes them ordinary `mut` locals, which no later
+//     pass borrows from, stack-allocates or forwards;
+//   - a named local dies at the end of its block. `{ ... }` expressions are
+//     flattened into the enclosing block, so one that may bind a `Strong` becomes
+//     `if true { ... }`, which has its own RC scope;
+//   - functions and closures that bind a `Strong` are never spliced into a
+//     caller, nor turned into a loop by tail-call elimination.
+// ---------------------------------------------------------------------------
+
+///|
+/// `tc_graph_uses_handles` of the package being compiled; if false, the release
+/// points below cost one lookup per statement.
+fn lg_uses_handles(g : LG) -> Bool {
+  let tc = g.inputs[0].tc
+  match tc.holds_strong.get("") {
+    Some(r) => r
+    None => {
+      let r = tc_graph_uses_handles(tc)
+      tc.holds_strong.set("", r)
+      r
+    }
+  }
+}
+
+///|
+/// Scans `t` (as written in package `pkg`) for something that may keep a `Strong`
+/// alive: a `Strong`, or a closure, `dyn Trait` or type parameter that may hide one.
+/// Collects the structs and enums `t` mentions. Inside a declaration type parameters
+/// do not count: the arguments are scanned where they are written. A `Weak` keeps
+/// nothing alive.
+fn l_ty_scan_strong(t : Ty, pkg : String, in_decl : Bool, decls : Array[String]) -> Bool {
+  match t {
+    TStrong(_) | TFn(_, _) | TDynTrait(_) => true
+    TParam(_) => !in_decl
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
+      l_ty_scan_strong(e, pkg, in_decl, decls)
+    TResult(a, b) | TMap(a, b) =>
+      l_ty_scan_strong(a, pkg, in_decl, decls) || l_ty_scan_strong(b, pkg, in_decl, decls)
+    TTuple(es) => l_tys_scan_strong(es, pkg, in_decl, decls)
+    TStruct(name, args) | TEnum(name, args) => {
+      decls.push(if has_qual_sep(name) || pkg == "" { name } else { pkg + "::" + name })
+      l_tys_scan_strong(args, pkg, in_decl, decls)
+    }
+    _ => false
+  }
+}
+
+///|
+fn l_tys_scan_strong(
+  ts : Array[Ty],
+  pkg : String,
+  in_decl : Bool,
+  decls : Array[String],
+) -> Bool {
+  let mut i = 0
+  while i < ts.length() {
+    if l_ty_scan_strong(ts[i], pkg, in_decl, decls) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Whether some declaration reachable from `gname` has such a field; memoized
+/// per package. Type arguments are judged where they are written.
+fn lg_decl_holds_strong(g : LG, gname : String) -> Bool {
+  let seen : Map[String, Bool] = Map([])
+  let order : Array[String] = []
+  let work : Array[String] = [gname]
+  let mut found = false
+  while !found {
+    let n = match work.pop() {
+      Some(n) => n
+      None => break
+    }
+    if seen.contains(n) {
+      continue
+    }
+    seen.set(n, true)
+    let qp = split_qual_name(n)
+    match lg_tc(g, qp.prefix) {
+      Some(tc) =>
+        match tc.holds_strong.get(qp.name) {
+          Some(r) => found = r
+          None => {
+            order.push(n)
+            match tc.structs.get(qp.name) {
+              Some(si) => found = l_tys_scan_strong(si.field_tys, qp.prefix, true, work)
+              None => ()
+            }
+            match tc.enums.get(qp.name) {
+              Some(ei) => {
+                let mut i = 0
+                while i < ei.variants.length() && !found {
+                  found = l_tys_scan_strong(ei.variants[i].field_tys, qp.prefix, true, work)
+                  i = i + 1
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      None => ()
+    }
+  }
+  // Nothing reachable holds one: that also settles every declaration visited.
+  let settled = if found { 1 } else { order.length() }
+  let mut i = 0
+  while i < settled && i < order.length() {
+    let qp = split_qual_name(order[i])
+    match lg_tc(g, qp.prefix) {
+      Some(tc) => tc.holds_strong.set(qp.name, found)
+      None => ()
+    }
+    i = i + 1
+  }
+  found
+}
+
+///|
+/// Whether a value of type `t` may keep a `Strong` alive.
+fn lg_ty_holds_strong(g : LG, t : Ty) -> Bool {
+  match t {
+    TStruct(_, _) | TEnum(_, _) | TTuple(_) | TOption(_) | TResult(_, _) | TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TChannel(_) | TMutex(_) => {
+      let decls : Array[String] = []
+      if l_ty_scan_strong(t, "", false, decls) {
+        return true
+      }
+      let mut i = 0
+      while i < decls.length() {
+        if lg_decl_holds_strong(g, decls[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TStrong(_) | TFn(_, _) | TDynTrait(_) | TParam(_) => true
+    _ => false
+  }
+}
+
+///|
+/// The variables `s` binds to values that may keep a `Strong` alive.
+fn lg_strong_bindings(g : LG, s : LStmt) -> Array[(String, Ty)] {
+  let out : Array[(String, Ty)] = []
+  match s {
+    LSLet(n, t, _) | LSIf(_, _, _, n, t) | LSMatch(_, _, _, n, t) | LSCall(n, t, _, _, _, false, _) =>
+      if n.length() > 0 && lg_ty_holds_strong(g, t) {
+        out.push((n, t))
+      }
+    LSLetTuple(ns, ts, _) => {
+      let mut i = 0
+      while i < ns.length() && i < ts.length() {
+        if lg_ty_holds_strong(g, ts[i]) {
+          out.push((ns[i], ts[i]))
+        }
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// Temporaries (and `_` bindings) bound since `mark` that may keep a `Strong` alive.
+fn lb_strong_temps(b : LB, mark : Int) -> Array[(String, Ty)] {
+  let out : Array[(String, Ty)] = []
+  if !b.g.pir_mode || !lg_uses_handles(b.g) {
+    return out
+  }
+  let cur = lb_cur(b)
+  let mut i = mark
+  while i < cur.length() {
+    let bs = lg_strong_bindings(b.g, cur[i])
+    let mut j = 0
+    while j < bs.length() {
+      if b.temps.contains(bs[j].0) {
+        out.push(bs[j])
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn lb_emit_releases(b : LB, rel : Array[(String, Ty)]) -> Unit {
+  let mut i = 0
+  while i < rel.length() {
+    lb_emit(b, LSAssign(rel[i].0, LLit("null", "0", rel[i].1)))
+    i = i + 1
+  }
+}
+
+///|
+/// Drops the temporaries bound since `mark` that may keep a `Strong` alive.
+fn lb_release_temps(b : LB, mark : Int) -> Unit {
+  if lb_diverged(b) {
+    return
+  }
+  let rel = lb_strong_temps(b, mark)
+  lb_emit_releases(b, rel)
+  let mut i = 0
+  while i < rel.length() {
+    b.temps.remove(rel[i].0)
+    i = i + 1
+  }
+}
+
+///|
+/// Lowers a branch condition whose temporaries die before the branch runs.
+fn lb_cond_expr(b : LB, cond : Expr) -> LExpr {
+  let mark = lb_cur(b).length()
+  let c = lb_expr(b, cond)
+  if lb_strong_temps(b, mark).length() == 0 {
+    return c
+  }
+  let v = lb_atom(b, c)
+  lb_release_temps(b, mark)
+  v
+}
+
+///|
+/// `e is P`: the temporaries of `e` (lowered since `mark`) that the failing branch
+/// must drop first, since it binds nothing from them.
+fn lb_else_releases(b : LB, mark : Int) -> Array[(String, Ty)] {
+  lb_strong_temps(b, mark)
+}
+
+///|
+fn l_else_releasing(code : LCode, rel : Array[(String, Ty)], depth : Int) -> LCode {
+  match code {
+    LCEmpty | LCBreak => code
+    LCRelease(rel0, depth0, inner) => {
+      let all = rel0.copy()
+      all.extend(rel)
+      LCRelease(all, if depth < depth0 { depth } else { depth0 }, inner)
+    }
+    _ => LCRelease(rel, depth, code)
+  }
+}
+
+///|
+/// The rest of an `&&` chain runs inside the success branch of `e is P`, but when it
+/// fails the variables `P` bound (scopes from `depth` on) are out of scope too.
+fn l_then_releasing(b : LB, code : LCode, rel : Array[(String, Ty)], depth : Int) -> LCode {
+  match code {
+    LCCond(c, t, e) if b.g.pir_mode && lg_uses_handles(b.g) =>
+      LCCond(c, l_then_releasing(b, t, rel, depth), l_else_releasing(e, rel, depth))
+    _ => code
+  }
+}
+
+///|
+fn lb_released_code(
+  b : LB,
+  rel : Array[(String, Ty)],
+  depth : Int,
+  inner : LCode,
+  ty : Ty,
+) -> Option[LExpr] {
+  lb_emit_releases(b, rel)
+  if b.g.pir_mode && lg_uses_handles(b.g) {
+    let mut d = depth
+    while d < b.scopes.length() {
+      let names = b.scopes[d].keys()
+      let mut i = 0
+      while i < names.length() {
+        match b.scopes[d].get(names[i]) {
+          Some(n) => {
+            let t = lb_var_ty(b, n)
+            if lg_ty_holds_strong(b.g, t) {
+              lb_emit(b, LSAssign(n, LLit("null", "0", t)))
+            }
+          }
+          None => ()
+        }
+        i = i + 1
+      }
+      d = d + 1
+    }
+  }
+  let blk = lb_code_block(b, inner, ty)
+  let mut i = 0
+  while i < blk.stmts.length() {
+    lb_emit(b, blk.stmts[i])
+    i = i + 1
+  }
+  blk.tail
+}
+
+///|
+/// Lowers `{ stmts }` in expression position.
+fn lb_block_expr(b : LB, stmts : Array[Stmt], ty : Ty) -> Option[LExpr] {
+  let mark = lb_cur(b).length()
+  lb_push_scope(b)
+  let tail = lb_stmts(b, stmts, 0, l_wants_value(ty))
+  lb_pop_scope(b)
+  lb_scoped(b, mark, tail, ty)
+}
+
+///|
+/// Ends the scope of the statements lowered into the current block since `mark`
+/// (a `{ ... }` or the arms of a `match`), whose value is `tail`. If they bind
+/// something that may keep a `Strong` alive they move into an `if true { ... }`,
+/// which has its own RC scope; otherwise they stay flattened.
+fn lb_scoped(b : LB, mark : Int, tail : Option[LExpr], ty : Ty) -> Option[LExpr] {
+  if !b.g.pir_mode || b.aborted || !lg_uses_handles(b.g) || lb_diverged(b) {
+    return tail
+  }
+  let tail_var = match tail {
+    Some(LVar(n, _)) => n
+    _ => ""
+  }
+  let cur = lb_cur(b)
+  let mut scoped = false
+  let mut i = mark
+  while i < cur.length() && !scoped {
+    let bs = lg_strong_bindings(b.g, cur[i])
+    let mut j = 0
+    while j < bs.length() && !scoped {
+      // The value itself may stay: from here on it is a temporary of the outer
+      // statement, provided nothing after its definition touches it.
+      scoped = bs[j].0 != tail_var ||
+        b.mut_locals.contains(tail_var) ||
+        !l_is_single_def(cur[i]) ||
+        l_stmts_touch(cur, i + 1, tail_var)
+      j = j + 1
+    }
+    i = i + 1
+  }
+  if !scoped {
+    if tail_var.length() > 0 {
+      i = mark
+      while i < cur.length() {
+        if lg_strong_bindings(b.g, cur[i]).length() > 0 {
+          b.temps.set(tail_var, true)
+        }
+        i = i + 1
+      }
+    }
+    return tail
+  }
+  let moved : Array[LStmt] = []
+  i = mark
+  while i < cur.length() {
+    moved.push(cur[i])
+    i = i + 1
+  }
+  while cur.length() > mark {
+    let _ = cur.pop()
+  }
+  let want = l_wants_value(ty)
+  let dest = if want { lb_temp(b, ty) } else { "" }
+  let body = LBlock::{
+    stmts: moved,
+    tail: match tail {
+      Some(v) => Some(lb_refine_empty_init(v, ty))
+      None => None
+    },
+  }
+  let dead = LBlock::{ stmts: [LSPanic("unreachable", EMPTY_SPAN)], tail: None }
+  lb_emit(b, LSIf(l_bool(true), body, dead, dest, ty))
+  if want { Some(LVar(dest, ty)) } else { None }
+}
+
+///|
+fn l_is_single_def(s : LStmt) -> Bool {
+  match s {
+    LSLetTuple(_, _, _) => false
+    _ => true
+  }
+}
+
+///|
+/// Whether `stmts[from..]` read, write or rebind `n`.
+fn l_stmts_touch(stmts : Array[LStmt], from : Int, n : String) -> Bool {
+  pir_block_mentions_from(stmts, from, None, n) || {
+    let rest : Array[LStmt] = []
+    let mut i = from
+    while i < stmts.length() {
+      rest.push(stmts[i])
+      i = i + 1
+    }
+    pir_count_var_defs_block(LBlock::{ stmts: rest, tail: None }, n) != 0
+  }
+}
+
+///|
+/// Whether `blk` (at any depth) binds a value that keeps a `Strong` alive.
+fn lg_block_binds_strong(g : LG, blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    let s = blk.stmts[i]
+    if lg_strong_bindings(g, s).length() > 0 {
+      return true
+    }
+    let nested = match s {
+      LSIf(_, tb, eb, _, _) => lg_block_binds_strong(g, tb) || lg_block_binds_strong(g, eb)
+      LSLoop(body) => lg_block_binds_strong(g, body)
+      LSMatch(_, st, arms, _, _) => {
+        // Pattern variables take their types from the scrutinee.
+        let mut hit = lg_ty_holds_strong(g, st)
+        let mut j = 0
+        while j < arms.length() && !hit {
+          hit = lg_block_binds_strong(g, arms[j].body)
+          j = j + 1
+        }
+        hit
+      }
+      _ => false
+    }
+    if nested {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn lg_fn_binds_strong(g : LG, f : LFnDef) -> Bool {
+  if !lg_uses_handles(g) {
+    return false
+  }
+  let mut i = 0
+  while i < f.params.length() {
+    if lg_ty_holds_strong(g, f.params[i].ty) {
+      return true
+    }
+    i = i + 1
+  }
+  lg_block_binds_strong(g, f.body)
+}
+
+///|
+fn lg_closure_binds_strong(g : LG, clo : LExpr) -> Bool {
+  match clo {
+    LClosure(params, _, _, body, _, _) if lg_uses_handles(g) => {
+      let mut i = 0
+      while i < params.length() {
+        if lg_ty_holds_strong(g, params[i].1) {
+          return true
+        }
+        i = i + 1
+      }
+      lg_block_binds_strong(g, body)
+    }
+    _ => false
+  }
+}

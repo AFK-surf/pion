@@ -42,6 +42,7 @@ scope(world, fn(s : Scope) -> Unit {
 - Keep pure domain logic free of `World` parameters so it is trivially unit-testable in `test "..." { ... }` blocks and reusable from both workers and tools.
 - Use `scope(world, fn(s : Scope) -> Unit { spawn(s, ...) })` for native multithreading; synchronize via `Channel[T]`, `Mutex[T]`, and `AtomicInt` — never `sleep_ms` in tests.
 - Prefer immutable `struct`/`enum` messages over `Channel[T]` so values satisfy `Send` without locking; wrap shared mutable containers (`Array`, `Map`) in `Mutex[...]` or transfer ownership with `move`.
+- Break reference cycles on one thread (parent links, callbacks stored in the object they touch) with `Strong[T]` / `Weak[T]`: the owner holds the `Strong`, everything pointing back captures `s.downgrade()` and calls `upgrade()`.
 - Scaffold background services with `pionc init --template service <dir>`.
 
 ## 3. Zero-Allocation Hot Paths & Scalarization

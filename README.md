@@ -29,6 +29,7 @@
 - Pure `Pion` self-hosted compiler (`compiler/src/core/` + `compiler/src/cli/`, zero `.mbt` files and zero external toolchain dependencies beyond a C11 compiler `cc`).
 - Data: `struct` / `val struct` (immutable, `Send`), `enum` ADTs, generics, tuples and destructuring, `Array`, `Map`, `Bytes`, `StringBuilder`, `Option` / `Result`.
 - Control flow: `match` with guards and exhaustiveness, postfix `?` on `Result` / `Option`, `for i in a..b`, `for x in arr`, string interpolation `"\{x}"`.
+- Deterministic single-threaded weak references: `Strong[T]` / `Weak[T]` (0 runtime bytes) for parent links and callbacks.
 - Concurrency: `scope` / `spawn` structured OS threads, `Channel[T]`, `Mutex[T]`, `AtomicInt`, compile-time `Send` checking.
 - Capabilities: IO, clocks, processes, TCP and sleeping require the explicit `World` value.
 - FFI: `extern "C" fn`, `Ptr` plus pointer/C-string helpers, `-l <lib>` / `pion.toml` `[link]`.

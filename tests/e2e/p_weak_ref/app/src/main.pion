@@ -1,0 +1,915 @@
+import "wfacade"
+
+///|
+trait Speak {
+  fn speak(self : Self) -> String
+}
+
+///|
+struct Dog {
+  name : String
+}
+
+///|
+impl Speak for Dog {
+  fn speak(self : Dog) -> String {
+    self.name + "!"
+  }
+}
+
+///|
+#derive(Eq)
+val struct Small {
+  a : Int
+  b : Int
+}
+
+///|
+val struct Wide {
+  s : String
+  x : Double
+  y : Int64
+}
+
+///|
+enum Color {
+  Red
+  Green
+  Blue
+}
+
+///|
+enum Expr {
+  Leaf
+  Num(Int)
+  Add(Expr, Expr)
+}
+
+///|
+struct Node {
+  id : Int
+  mut on_tick : () -> Int
+  sentinel : Strong[Int]
+}
+
+///|
+struct Chain {
+  id : Int
+  mut me : Weak[Chain]
+  mut other : Weak[Chain]
+  mut next : Option[Strong[Chain]]
+  payload : Strong[String]
+}
+
+///|
+fn show(w : World, label : String, ok : Bool) -> Unit {
+  io_println(w, label + " " + (if ok { "ok" } else { "FAIL" }))
+}
+
+///|
+fn lifecycle(w : World) -> Unit {
+  let mut a : Option[Strong[String]] = Some(Strong::new("he" + "llo"))
+  let mut b = a
+  let mut weak : Weak[String] = Weak::empty()
+  show(w, "empty", !weak.is_alive() && weak.upgrade() == None)
+  match a {
+    Some(s) => weak = s.downgrade()
+    None => ()
+  }
+  let weak2 = weak
+  show(w, "alive", weak.is_alive() && weak2.upgrade() == Some("hello") && weak.upgrade() == Some("hello"))
+  a = None
+  show(w, "one clone left", weak.is_alive() && weak2.is_alive())
+  b = None
+  show(w, "last strong gone", !weak.is_alive() && weak.upgrade() == None && weak2.upgrade() == None)
+  show(w, "options", a is None && b is None)
+}
+
+///|
+fn scope_end(w : World) -> Unit {
+  let mut seen : Weak[Int] = Weak::empty()
+  if true {
+    let s = Strong::new(7)
+    seen = s.downgrade()
+    // `s` is not mentioned again: it must still live until the end of its block.
+    show(w, "unused strong lives to scope end", seen.is_alive() && seen.upgrade() == Some(7))
+  }
+  show(w, "dropped at scope end", !seen.is_alive())
+  let mut i = 0
+  let hist : Array[Weak[Int]] = []
+  while i < 4 {
+    let s = Strong::new(i)
+    hist.push(s.downgrade())
+    show(w, "loop " + i.to_string(), hist[i].is_alive() && (i == 0 || !hist[i - 1].is_alive()))
+    i = i + 1
+  }
+  let orphan = Strong::new("tmp").downgrade()
+  show(w, "temporary", !orphan.is_alive())
+  show(w, "temporary within its statement", Strong::new("tmp").downgrade().is_alive())
+  show(w, "temporary get", Strong::new("t" + "mp").get() == "tmp")
+}
+
+///|
+/// The liveness flag is mutable state: reads around a release must not be merged.
+fn no_cse(w : World) -> Unit {
+  let slot : Array[Strong[Int]] = [Strong::new(1)]
+  let weak = slot[0].downgrade()
+  let before = weak.is_alive()
+  let up = weak.upgrade()
+  slot.pop()
+  let after = weak.is_alive()
+  let up2 = weak.upgrade()
+  show(w, "no cse", before && !after && up == Some(1) && up2 == None)
+  let mut n = 0
+  let mut i = 0
+  let slots : Array[Strong[Int]] = [Strong::new(5)]
+  let lw = slots[0].downgrade()
+  while i < 6 {
+    if lw.is_alive() {
+      n = n + 1
+    }
+    if i == 2 {
+      slots.clear()
+    }
+    i = i + 1
+  }
+  show(w, "no licm", n == 3)
+}
+
+///|
+struct Holder {
+  name : String
+  item : Strong[String]
+  cb : () -> Int
+}
+
+///|
+fn orphan_weak(n : Int) -> Weak[Int] {
+  let s = Strong::new(n)
+  s.downgrade()
+}
+
+///|
+fn holder_new(n : Int) -> Holder {
+  Holder::{ name: "h" + n.to_string(), item: Strong::new("i" + n.to_string()), cb: fn() { n } }
+}
+
+///|
+fn first_name(hs : Array[Strong[Holder]]) -> String {
+  hs[0].get().name
+}
+
+///|
+fn item_len(s : Strong[String]) -> Int {
+  s.get().length()
+}
+
+///|
+fn tail_alive(box : Array[Weak[Int]], n : Int) -> Bool {
+  if n == 0 {
+    return box[0].is_alive()
+  }
+  let s = Strong::new(n)
+  box[0] = s.downgrade()
+  tail_alive(box, n - 1)
+}
+
+///|
+fn apply_twice(f : (Int) -> Weak[Int]) -> Bool {
+  let a = f(1)
+  let b = f(2)
+  a.is_alive() || b.is_alive()
+}
+
+///|
+/// When a strong reference dies must not depend on temporaries, nested blocks,
+/// inlining or tail calls.
+fn release_points(w : World) -> Unit {
+  let mut seen : Weak[Int] = Weak::empty()
+  let v = {
+    let s = Strong::new(3)
+    seen = s.downgrade()
+    s.get() + 1
+  }
+  show(w, "block expression", v == 4 && !seen.is_alive())
+  let kept = {
+    let s = Strong::new(5)
+    seen = s.downgrade()
+    s
+  }
+  show(w, "block value", seen.is_alive() && kept.get() == 5)
+  show(w, "callee local", !orphan_weak(1).is_alive())
+  let o = orphan_weak(2)
+  show(w, "callee local bound", !o.is_alive())
+  let mk = fn(n : Int) -> Weak[Int] {
+    let s = Strong::new(n)
+    s.downgrade()
+  }
+  let c = mk(4)
+  show(w, "closure local", !c.is_alive() && !apply_twice(mk))
+  show(w, "closure argument", !apply_twice(fn(n) {
+    let s = Strong::new(n * 2)
+    s.downgrade()
+  }))
+  show(w, "tail call keeps locals", tail_alive([Weak::empty()], 5))
+
+  let hs = [Strong::new(holder_new(1)), Strong::new(holder_new(2))]
+  let h0 = hs[0].downgrade()
+  let i0 = hs[0].get().item.downgrade()
+  let name = hs[0].get().name
+  let pair = (hs[0].get().name, hs[0].get().item.get())
+  let cb = hs[0].get().cb
+  let n = first_name(hs).length() + item_len(hs[0].get().item) + hs[0].get().item.get().length()
+  if hs[0].get().item.get() == "i1" && h0.is_alive() {
+    hs[0] = hs[1]
+    show(w, "condition temporaries", !h0.is_alive() && !i0.is_alive())
+  }
+  show(w, "borrowed names survive", name == "h1" && pair.0 == "h1" && pair.1 == "i1" && cb() == 1 && n == 6)
+  let h1 = hs[1].downgrade()
+  match hs[1].get().name {
+    "h2" => ()
+    _ => show(w, "match", false)
+  }
+  for h in hs {
+    let _ = h.get().name
+  }
+  let mut k = 0
+  while hs[k].get().name == "h2" && k < 1 {
+    k = k + 1
+  }
+  hs.clear()
+  show(w, "all statement forms", !h1.is_alive() && k == 1)
+
+  let m : Map[String, Strong[Holder]] = Map([])
+  m.set("a", Strong::new(holder_new(7)))
+  let mw = match m.get("a") {
+    Some(s) => s.downgrade()
+    None => Weak::empty()
+  }
+  let got = m.get("a") is Some(s) && s.get().name == "h7"
+  m.remove("a")
+  show(w, "map", got && !mw.is_alive())
+  let _ = {
+    let s = Strong::new(1)
+    seen = s.downgrade()
+    s
+  }
+  let (_, tw) = local_wrap(6)
+  let (ts, _) = local_wrap("k" + "ept")
+  show(w, "discarded", !seen.is_alive() && !tw.is_alive() && ts.get() == "kept")
+}
+
+///|
+/// A node whose own callback reaches it weakly: releasing the only `Strong`
+/// must free the node (and thereby its sentinel) at once.
+fn self_cycle(w : World) -> Unit {
+  let mut probe : Weak[Int] = Weak::empty()
+  let mut node_weak : Weak[Node] = Weak::empty()
+  if true {
+    let sentinel = Strong::new(99)
+    probe = sentinel.downgrade()
+    let node = Strong::new(Node::{ id: 41, on_tick: fn() { 0 }, sentinel: sentinel })
+    let me = node.downgrade()
+    node_weak = me
+    node.get().on_tick = fn() -> Int {
+      match me.upgrade() {
+        Some(n) => n.id + n.sentinel.get()
+        None => -1
+      }
+    }
+    let f = node.get().on_tick
+    show(w, "callback", f() == 140 && probe.is_alive())
+  }
+  show(w, "cycle freed", !node_weak.is_alive() && !probe.is_alive())
+}
+
+///|
+fn chain_new(id : Int, next : Option[Strong[Chain]]) -> Strong[Chain] {
+  let s = Strong::new(
+    Chain::{
+      id: id,
+      me: Weak::empty(),
+      other: Weak::empty(),
+      next: next,
+      payload: Strong::new("p" + id.to_string()),
+    },
+  )
+  s.get().me = s.downgrade()
+  match next {
+    Some(n) => {
+      n.get().other = s.downgrade()
+      s.get().other = n.downgrade()
+    }
+    None => ()
+  }
+  s
+}
+
+///|
+/// Weak handles to dying cells are released from inside the destructor chain
+/// (200 levels: past the runtime's recursive drop limit).
+fn reentrant_drop(w : World) -> Unit {
+  let probes : Array[Weak[String]] = []
+  let nodes : Array[Weak[Chain]] = []
+  let mut head : Option[Strong[Chain]] = None
+  let mut i = 0
+  while i < 200 {
+    let c = chain_new(i, head)
+    probes.push(c.get().payload.downgrade())
+    nodes.push(c.downgrade())
+    head = Some(c)
+    i = i + 1
+  }
+  let mut live = 0
+  i = 0
+  while i < 200 {
+    if probes[i].is_alive() && nodes[i].upgrade() is Some(_) {
+      live = live + 1
+    }
+    i = i + 1
+  }
+  head = None
+  let mut dead = 0
+  i = 0
+  while i < 200 {
+    if !probes[i].is_alive() && nodes[i].upgrade() is None {
+      dead = dead + 1
+    }
+    i = i + 1
+  }
+  show(w, "reentrant drop", live == 200 && dead == 200 && head is None)
+  // Reuse the freed slots: a stale release would corrupt these.
+  let fresh : Array[Strong[String]] = []
+  i = 0
+  while i < 400 {
+    fresh.push(Strong::new("f" + i.to_string()))
+    i = i + 1
+  }
+  let mut good = 0
+  i = 0
+  while i < 400 {
+    if fresh[i].get() == "f" + i.to_string() {
+      good = good + 1
+    }
+    i = i + 1
+  }
+  show(w, "heap intact", good == 400)
+}
+
+///|
+fn scalars(w : World) -> Unit {
+  let si = Strong::new(-5)
+  show(w, "Int", si.get() == -5 && si.downgrade().upgrade() == Some(-5))
+  let sl = Strong::new(-5000000000L)
+  show(w, "Int64", sl.get() == -5000000000L && sl.downgrade().upgrade() == Some(-5000000000L))
+  let su = Strong::new((-1).to_uint())
+  show(w, "UInt", su.get().to_string() == "4294967295" && su.downgrade().upgrade() is Some(u) && u == su.get())
+  let sul = Strong::new((-1L).to_uint64())
+  show(w, "UInt64", sul.get().to_string() == "18446744073709551615" && sul.downgrade().is_alive())
+  let sd = Strong::new(-2.5)
+  show(w, "Double", sd.get() == -2.5 && sd.downgrade().upgrade() == Some(-2.5))
+  let sf = Strong::new(Float::from_double(1.25))
+  show(w, "Float", sf.get().to_double() == 1.25 && sf.downgrade().upgrade() is Some(f) && f.to_double() == 1.25)
+  let sb = Strong::new(false)
+  show(w, "Bool", !sb.get() && sb.downgrade().upgrade() == Some(false))
+  let s8 = Strong::new((-7).to_int8())
+  show(w, "Int8", s8.get().to_int() == -7 && s8.downgrade().upgrade() is Some(v) && v.to_int() == -7)
+  let sy = Strong::new((250).to_byte())
+  show(w, "Byte", sy.get().to_int() == 250 && sy.downgrade().upgrade() is Some(v) && v.to_int() == 250)
+  let sc = Strong::new('é')
+  show(w, "Char", sc.get() == 'é' && sc.downgrade().upgrade() == Some('é'))
+  let sn = Strong::new(())
+  sn.get()
+  show(w, "Unit", sn.downgrade().upgrade() is Some(_))
+  let se = Strong::new(Color::Blue)
+  show(w, "unit enum", se.get() is Blue && se.downgrade().upgrade() is Some(Blue))
+  let sp = Strong::new(Small::{ a: 3, b: -4 })
+  show(w, "packed val struct", sp.get().b == -4 && sp.downgrade().upgrade() is Some(v) && v.a == 3)
+}
+
+///|
+fn objects(w : World) -> Unit {
+  let sa = Strong::new([1, 2, 3])
+  sa.get().push(4)
+  show(w, "Array", sa.get().length() == 4 && sa.downgrade().upgrade() is Some(a) && a[3] == 4)
+  let sw = Strong::new(Wide::{ s: "w" + "ide", x: 1.5, y: 9L })
+  show(w, "heap val struct", sw.get().s == "wide" && sw.downgrade().upgrade() is Some(v) && v.x == 1.5 && v.y == 9L)
+  let sx = Strong::new(Expr::Add(Expr::Num(2), Expr::Leaf))
+  show(w, "enum", sx.downgrade().upgrade() is Some(Add(Num(2), Leaf)))
+  let leaf = Strong::new(Expr::Leaf)
+  show(w, "enum unit variant", leaf.get() is Leaf && leaf.downgrade().upgrade() is Some(Leaf))
+  let st = Strong::new((1, "t" + "up"))
+  show(w, "Tuple", st.get().1 == "tup" && st.downgrade().upgrade() is Some((1, _)))
+  let ok : Result[String, Int] = Ok("o" + "k")
+  let err : Result[String, Int] = Err(3)
+  let sr = Strong::new(ok)
+  let sq = Strong::new(err)
+  show(w, "Result", sr.downgrade().upgrade() is Some(Ok("ok")) && sq.downgrade().upgrade() is Some(Err(3)))
+  let k = 10
+  let sg = Strong::new(fn(x : Int) -> Int { x + k })
+  let g = sg.get()
+  show(w, "closure", g(5) == 15 && sg.downgrade().is_alive())
+  let sv : Strong[dyn Speak] = Strong::new(Dog::{ name: "rex" })
+  show(w, "dyn", sv.get().speak() == "rex!" && sv.downgrade().upgrade() is Some(d) && d.speak() == "rex!")
+  let sm : Strong[Map[String, Int]] = Strong::new(Map([]))
+  sm.get().set("k", 8)
+  show(w, "Map", sm.downgrade().upgrade() is Some(m) && m.get("k") == Some(8))
+  let ss : Strong[Strong[String]] = Strong::new(Strong::new("in" + "ner"))
+  let iw = ss.get().downgrade()
+  show(w, "nested strong", iw.upgrade() == Some("inner"))
+}
+
+///|
+fn nested_options(w : World) -> Unit {
+  let none_s : Strong[Option[String]] = Strong::new(None)
+  let some_s : Strong[Option[String]] = Strong::new(Some("x" + "y"))
+  let nw = none_s.downgrade()
+  show(w, "Some(None) string", nw.upgrade() is Some(None) && nw.is_alive() && none_s.get() is None)
+  show(w, "Some(Some) string", some_s.downgrade().upgrade() is Some(Some("xy")))
+  let none_i : Strong[Option[Int]] = Strong::new(None)
+  let some_i : Strong[Option[Int]] = Strong::new(Some(0))
+  show(w, "Some(None) int", none_i.downgrade().upgrade() is Some(None))
+  show(w, "Some(Some) int", some_i.downgrade().upgrade() is Some(Some(0)))
+  let none_l : Strong[Option[Int64]] = Strong::new(None)
+  show(w, "Some(None) int64", none_l.downgrade().upgrade() is Some(None))
+  let dead : Weak[Option[String]] = Weak::empty()
+  let dead_i = Weak::empty() as Weak[Option[Int]]
+  show(w, "dead option", dead.upgrade() is None && dead_i.upgrade() is None)
+  let mut ow : Option[Weak[String]] = None
+  show(w, "Option[Weak] none", ow is None)
+  let keep = Strong::new("k" + "ept")
+  ow = Some(keep.downgrade())
+  show(w, "Option[Weak] some", ow is Some(x) && x.upgrade() == Some("kept"))
+  let os : Option[Strong[String]] = Some(keep)
+  show(w, "Option[Strong]", os is Some(x) && physical_equal(x, keep))
+}
+
+///|
+fn local_wrap[T](x : T) -> (Strong[T], Weak[T]) {
+  let s = Strong::new(x)
+  (s, s.downgrade())
+}
+
+///|
+fn first[T](s : Strong[T]) -> T {
+  s.get()
+}
+
+///|
+fn alive[T](w : Weak[T]) -> Bool {
+  w.is_alive()
+}
+
+///|
+fn or_else[T](w : Weak[T], d : T) -> T {
+  w.upgrade().unwrap_or(d)
+}
+
+///|
+fn dead_handle[T]() -> Weak[T] {
+  Weak::empty()
+}
+
+///|
+fn same[T](x : T) -> T {
+  x
+}
+
+///|
+/// Temporaries of type `T` in the middle of a body (shared by RC and scalar `T`).
+fn shuffle[T](s : Strong[T], xs : Array[T]) -> Weak[T] {
+  xs.push(same(s.get()))
+  let t = Strong::new(same(s.get()))
+  xs.push(t.get())
+  let tw = t.downgrade()
+  xs.push(same(t.get()))
+  tw
+}
+
+///|
+/// The same, specialized per `T` (it mentions `Option`).
+fn shuffle_opt[T](w : Weak[T], xs : Array[T], d : T) -> Bool {
+  xs.push(same(w.upgrade().unwrap_or(d)))
+  let t = Strong::new(same(d))
+  xs.push(same(t.downgrade().upgrade().unwrap_or(d)))
+  match t.downgrade().upgrade() {
+    Some(v) => xs.push(v)
+    None => ()
+  }
+  t.downgrade().is_alive()
+}
+
+///|
+fn generic_bodies(w : World) -> Unit {
+  let a : Array[Int] = []
+  let b : Array[String] = []
+  let c : Array[Double] = []
+  let d : Array[Float] = []
+  let e : Array[Small] = []
+  let f : Array[Holder] = []
+  let si = Strong::new(4)
+  let ss = Strong::new("s" + "4")
+  let sd = Strong::new(4.5)
+  let sf = Strong::new(Float::from_double(0.25))
+  let sp = Strong::new(Small::{ a: 1, b: 2 })
+  let sh = Strong::new(holder_new(4))
+  let dead = !shuffle(si, a).is_alive() &&
+  !shuffle(ss, b).is_alive() &&
+  !shuffle(sd, c).is_alive() &&
+  !shuffle(sf, d).is_alive() &&
+  !shuffle(sp, e).is_alive() &&
+  !shuffle(sh, f).is_alive()
+  let alive = shuffle_opt(si.downgrade(), a, 9) &&
+  shuffle_opt(ss.downgrade(), b, "d" + "9") &&
+  shuffle_opt(sd.downgrade(), c, 9.5) &&
+  shuffle_opt(sf.downgrade(), d, Float::from_double(9.5)) &&
+  shuffle_opt(sp.downgrade(), e, Small::{ a: 9, b: 9 }) &&
+  shuffle_opt(sh.downgrade(), f, holder_new(9))
+  show(w, "generic bodies", dead && alive)
+  show(w, "generic Int", a == [4, 4, 4, 4, 9, 9])
+  show(w, "generic String", b == ["s4", "s4", "s4", "s4", "d9", "d9"])
+  show(w, "generic Double", c == [4.5, 4.5, 4.5, 4.5, 9.5, 9.5])
+  show(w, "generic Float", d.length() == 6 && d[2].to_double() == 0.25 && d[5].to_double() == 9.5)
+  show(w, "generic packed", e.length() == 6 && e[2].b == 2 && e[5].a == 9)
+  let hw = f[0].item.downgrade()
+  f.clear()
+  show(w, "generic struct", hw.is_alive() && sh.get().name == "h4")
+}
+
+///|
+/// A lower-case type parameter as explicit type argument.
+fn lower_wrap[t](x : t) -> Strong[t] {
+  Strong::new(x) as Strong[t]
+}
+
+///|
+fn generics(w : World) -> Unit {
+  show(w, "lower-case type parameter", lower_wrap(3).get() == 3 && lower_wrap("lo" + "w").get() == "low")
+  let mut kept_i : Weak[Int] = Weak::empty()
+  let mut kept_s : Weak[String] = Weak::empty()
+  let mut kept_n : Weak[Option[String]] = Weak::empty()
+  if true {
+    let (si, wi) = local_wrap(12)
+    let (ss, ws) = local_wrap("gen" + "eric")
+    let (sd, wd) = local_wrap(0.5)
+    let none : Option[String] = None
+    let (sn, wn) = local_wrap(none)
+    let (sp, wp) = local_wrap(Small::{ a: 8, b: 9 })
+    kept_i = wi
+    kept_s = ws
+    kept_n = wn
+    show(w, "generic get", first(si) == 12 && first(ss) == "generic" && first(sd) == 0.5 && first(sp).b == 9)
+    show(w, "generic alive", alive(wi) && alive(ws) && alive(wd) && alive(wn) && alive(wp))
+    show(w, "generic upgrade", or_else(wi, 0) == 12 && or_else(ws, "") == "generic" && wn.upgrade() is Some(None) && sn.get() is None)
+  }
+  show(w, "generic dead", !alive(kept_i) && !alive(kept_s) && !alive(kept_n))
+  show(w, "generic default", or_else(kept_i, -1) == -1 && or_else(kept_s, "d") == "d")
+  let dh : Weak[String] = dead_handle()
+  show(w, "generic empty", dh.upgrade() is None)
+}
+
+///|
+fn packages(w : World) -> Unit {
+  let mut leaf_weak : Weak[wfacade::Tree] = Weak::empty()
+  let mut root_weak : Weak[wfacade::Tree] = Weak::empty()
+  let mut kept : Option[Strong[wfacade::Tree]] = None
+  if true {
+    let root = wfacade::Tree::root("root")
+    let mid = wfacade::Tree::root("mid")
+    let leaf = wfacade::Tree::root("leaf")
+    wfacade::Tree::adopt(root, mid)
+    wfacade::Tree::adopt(mid, leaf)
+    leaf_weak = leaf.downgrade()
+    root_weak = root.downgrade()
+    kept = Some(mid)
+    show(w, "xpkg path", leaf.get().path() == "root/mid/leaf")
+    show(w, "xpkg observe", wfacade::observe(root_weak) == "alive:root")
+  }
+  show(w, "xpkg parent freed", wfacade::observe(root_weak) == "dead")
+  show(w, "xpkg subtree kept", leaf_weak.upgrade() is Some(l) && l.path() == "mid/leaf")
+  kept = None
+  show(w, "xpkg all freed", !leaf_weak.is_alive() && kept is None)
+  let (ps, pw) = wfacade::pair("x" + "pkg")
+  let (qs, qw) = wfacade::pair(77)
+  show(w, "xpkg generic", pw.upgrade() == Some("xpkg") && qw.upgrade() == Some(77) && ps.get() == "xpkg" && qs.get() == 77)
+  let h : wfacade::Ref[String] = wfacade::Ref::of("ha" + "ndle")
+  show(w, "xpkg struct", h.weak.upgrade() == Some("handle") && h.strong.get() == "handle")
+}
+
+///|
+struct Inner {
+  mut y : Int
+}
+
+///|
+struct BoxS {
+  mut x : Int
+  s : Strong[Int]
+  inner : Inner
+}
+
+///|
+fn mk_box(s : Strong[Int]) -> BoxS {
+  BoxS::{ x: 0, s: s, inner: Inner::{ y: 1 } }
+}
+
+///|
+/// A block's value is written after its definition.
+fn block_value_writes(w : World) -> Unit {
+  let s = Strong::new(5)
+  let a = {
+    let b = BoxS::{ x: 0, s: s, inner: Inner::{ y: 1 } }
+    b.x = 42
+    b
+  }
+  let c = {
+    let b = mk_box(s)
+    b.x = 43
+    b.inner.y = 99
+    b
+  }
+  let mut d = mk_box(s)
+  d = {
+    let b = mk_box(s)
+    b.x = 44
+    b
+  }
+  let e = match 1 {
+    k => {
+      let b = mk_box(s)
+      b.x = 45 + k
+      b
+    }
+  }
+  show(w, "block value written", a.x == 42 && c.x == 43 && c.inner.y == 99 && d.x == 44 && e.x == 46)
+  show(w, "block value strong", a.s.get() + c.s.get() + d.s.get() + e.s.get() == 20)
+}
+
+///|
+trait GetV {
+  fn get_v(self : Self) -> Int
+}
+
+///|
+struct Cell {
+  s : Strong[Int]
+}
+
+///|
+impl GetV for Cell {
+  fn get_v(self : Cell) -> Int {
+    self.s.get()
+  }
+}
+
+///|
+fn mk_dyn(out : Array[Weak[Int]]) -> dyn GetV {
+  let s = Strong::new(7)
+  out.push(s.downgrade())
+  Cell::{ s: s }
+}
+
+///|
+fn mk_clo(out : Array[Weak[Int]]) -> () -> Int {
+  let s = Strong::new(8)
+  out.push(s.downgrade())
+  fn() -> Int { s.get() }
+}
+
+///|
+fn helper_dyn(out : Array[Weak[Int]]) -> Int {
+  let d = mk_dyn(out)
+  d.get_v()
+}
+
+///|
+fn helper_clo(out : Array[Weak[Int]]) -> Int {
+  let f = mk_clo(out)
+  f()
+}
+
+///|
+fn mk_err(out : Array[Weak[Int]], ok : Bool) -> Result[() -> Int, () -> Int] {
+  if ok { Ok(mk_clo(out)) } else { Err(mk_clo(out)) }
+}
+
+///|
+fn guard_else(out : Array[Weak[Int]], ok : Bool) -> Int {
+  guard mk_err(out, ok) is Ok(f) else {
+    return if out[out.length() - 1].is_alive() { -1 } else { 100 }
+  }
+  f()
+}
+
+///|
+fn chain_else(out : Array[Weak[Int]], n : Int) -> Int {
+  if mk_err(out, n > 0) is Ok(f) && mk_err(out, n > 1) is Ok(g) && f() == g() {
+    1
+  } else if out[out.length() - 1].is_alive() || out[out.length() - 2].is_alive() {
+    -1
+  } else {
+    2
+  }
+}
+
+///|
+/// The variable bound by the first pattern is also captured by a closure.
+fn chain_capture(out : Array[Weak[Int]], fs : Array[() -> Int], n : Int) -> Int {
+  if mk_err(out, n > 0) is Ok(f) && mk_err(out, n > 1) is Ok(g) {
+    fs.push(fn() -> Int { f() + g() })
+    (fs[0])()
+  } else if out[out.length() - 1].is_alive() || out[out.length() - 2].is_alive() {
+    -1
+  } else {
+    2
+  }
+}
+
+///|
+fn make_pair() -> (() -> Int, Weak[Int]) {
+  let s = Strong::new(7)
+  (fn() -> Int { s.get() }, s.downgrade())
+}
+
+///|
+fn hold[T](x : T, out : Array[Weak[Int]]) -> Bool {
+  let before = {
+    let y = [x]
+    y.length()
+  }
+  before == 1 && out[0].is_alive()
+}
+
+///|
+/// Closures, `dyn Trait` and generic values hide the `Strong` they hold: their
+/// release points must be the same.
+fn hidden_strong(w : World) -> Unit {
+  let out : Array[Weak[Int]] = []
+  show(w, "dyn in callee", helper_dyn(out) == 7 && !out[0].is_alive())
+  show(w, "closure in callee", helper_clo(out) == 8 && !out[1].is_alive())
+  let observed = {
+    let (read, wk) = make_pair()
+    ignore(read())
+    wk
+  }
+  show(w, "closure from tuple in block", !observed.is_alive())
+  let dummy = (Strong::new(0), Strong::new(0))
+  let mut p1 = (Strong::new(1), Strong::new(2))
+  let w1 = p1.0.downgrade()
+  let w2 = p1.1.downgrade()
+  let x = {
+    let (x1, _s2) = p1
+    p1 = dummy
+    x1
+  }
+  show(w, "tuple second element", w1.is_alive() && !w2.is_alive() && x.get() == 1)
+  let mut p3 = (3, Strong::new(4))
+  let w4 = p3.1.downgrade()
+  let y = {
+    let (y1, _s) = p3
+    p3 = (0, dummy.0)
+    y1
+  }
+  show(w, "tuple scalar value", y == 3 && !w4.is_alive())
+  let n = {
+    let f = if y == 3 { mk_clo(out) } else { fn() -> Int { 0 } }
+    let d = match y {
+      3 => mk_dyn(out)
+      _ => Cell::{ s: dummy.0 }
+    }
+    f() + d.get_v()
+  }
+  show(w, "branch results in block", n == 15 && !out[2].is_alive() && !out[3].is_alive())
+  let _ : dyn GetV = mk_dyn(out)
+  let _ : () -> Int = mk_clo(out)
+  show(w, "discarded hidden", !out[4].is_alive() && !out[5].is_alive())
+  show(w, "guard else", guard_else(out, false) == 100 && guard_else(out, true) == 8)
+  show(w, "is chain else", chain_else(out, 2) == 1 && chain_else(out, 1) == 2)
+  let cs : Array[() -> Int] = []
+  show(w, "is chain captured", chain_capture(out, cs, 1) == 2 && chain_capture(out, cs, 2) == 16)
+  let captured = out[out.length() - 1]
+  show(w, "captured alive", captured.is_alive() && (cs[0])() == 16)
+  cs.clear()
+  show(w, "captured released", !captured.is_alive())
+  let fs = [mk_clo(out)]
+  let last = out[out.length() - 1]
+  show(w, "indexed call", (fs[0])() == 8)
+  let r = (fs[0])()
+  fs.clear()
+  show(w, "indexed closure", r == 8 && !last.is_alive())
+  let one : Array[Weak[Int]] = []
+  let keep = mk_clo(one)
+  show(w, "generic holder", hold(keep, one))
+}
+
+///|
+trait Len {
+  fn len(self : Self) -> Int
+}
+
+///|
+impl Len for String {
+  fn len(self : String) -> Int {
+    self.length()
+  }
+}
+
+///|
+struct Tag {
+  n : Int
+}
+
+///|
+#into
+fn Tag::from_strong[T : Len](s : Strong[T]) -> Tag {
+  Tag::{ n: s.get().len() }
+}
+
+///|
+struct Mark {
+  n : Int
+}
+
+///|
+#into
+fn Mark::from_weak[T : Len](w : Weak[T]) -> Mark {
+  match w.upgrade() {
+    Some(v) => Mark::{ n: v.len() }
+    None => Mark::{ n: -1 }
+  }
+}
+
+///|
+fn tag_n(into t : Tag) -> Int {
+  t.n
+}
+
+///|
+fn mark_n(into m : Mark) -> Int {
+  m.n
+}
+
+///|
+fn converters(w : World) -> Unit {
+  let s = Strong::new("four")
+  show(w, "#into handles", tag_n(s) == 4 && mark_n(s.downgrade()) == 4 && mark_n(Weak::empty() as Weak[String]) == -1)
+}
+
+///|
+/// Closures known not to capture a handle still run on other threads.
+fn threads(w : World) -> Unit {
+  let n = AtomicInt::new(0)
+  let add = fn() -> Unit { ignore(n.fetch_add(5)) }
+  let twice = fn() -> Unit {
+    add()
+    add()
+  }
+  let ch : Channel[() -> Unit] = Channel::new(1)
+  let sent = ch.send(move add)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, twice)
+    spawn(s, fn() -> Unit {
+      match (move ch).recv() {
+        Some(f) => f()
+        None => ()
+      }
+    })
+  })
+  show(w, "plain closures cross threads", sent && n.load() == 15)
+}
+
+///|
+#render_thread
+fn on_render(s : Strong[Int], w : Weak[Int]) -> Int {
+  let local = Strong::new(1)
+  let lw = local.downgrade()
+  match (w.upgrade(), lw.upgrade()) {
+    (Some(a), Some(b)) => a + b + s.get()
+    _ => -1
+  }
+}
+
+///|
+pub fn main(world : World) -> Int {
+  lifecycle(world)
+  scope_end(world)
+  no_cse(world)
+  release_points(world)
+  self_cycle(world)
+  reentrant_drop(world)
+  scalars(world)
+  objects(world)
+  nested_options(world)
+  generics(world)
+  generic_bodies(world)
+  packages(world)
+  block_value_writes(world)
+  hidden_strong(world)
+  converters(world)
+  threads(world)
+  let rs = Strong::new(20) as Strong[Int]
+  show(world, "render_thread", on_render(rs, rs.downgrade()) == 41)
+  let d1 = rs.downgrade()
+  show(world, "identity", physical_equal(d1, rs.downgrade()) && !physical_equal(rs, Strong::new(20)))
+  0
+}
