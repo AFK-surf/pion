@@ -121,10 +121,12 @@ case "$_PF_EXTRA" in
         ;;
 esac
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] && command -v otool >/dev/null 2>&1; then
-    if otool -tV "$OUT_DIR/pion_rt.o" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
-        echo "FAIL: Darwin arm64 pion_rt.o contains FMA instructions" >&2
-        exit 1
-    fi
+    for _OBJ in "$OUT_DIR/pion_rt.o" "$OUT_DIR/libpionrt_simd.a"; do
+        if [ -f "$_OBJ" ] && otool -tV "$_OBJ" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
+            echo "FAIL: Darwin arm64 $_OBJ contains FMA instructions" >&2
+            exit 1
+        fi
+    done
 fi
 CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
     sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks.a" --no-size-gate
