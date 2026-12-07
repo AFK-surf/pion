@@ -586,7 +586,10 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
   set +f
   if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
     strip -x "$SIMD_OBJ"
-  elif { [ "$STRIP_MODE" = "elf" ] || [ "$STRIP_MODE" = "coff" ]; } && command -v strip >/dev/null 2>&1; then
+  elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
+    # Never run GNU strip --strip-unneeded on COFF pion_simd.o: it preserves
+    # Windows SEH .pdata/.xdata unwind tables whose local symbol references
+    # binutils strip corrupts (causing UCRT RtlUnwindEx/longjmp SIGSEGV).
     strip --strip-unneeded "$SIMD_OBJ"
   fi
   chmod 0644 "$SIMD_OBJ"
