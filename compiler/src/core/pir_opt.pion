@@ -36,30 +36,38 @@ let PIR_INLINE_MAX_AST_COST_DEV : Int = 16
 let PIR_FIELD_USE_VISIT_BUDGET : Int = 256
 
 ///|
-fn pir_block_calls_key(blk : LBlock, key : String) -> Bool {
+/// Shared recursive `LBlock` statement predicate (`mode`: 0 = calls `CItem(key)`,
+/// 1 = contains `LSReturn`, 2 = contains `LSLoop`).
+fn pir_block_any_stmt(blk : LBlock, mode : Int, key : String) -> Bool {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSCall(_, _, CItem(k, _, _), _, _, _, _) => if k == key { return true }
+      LSCall(_, _, CItem(k, _, _), _, _, _, _) if mode == 0 && k == key => return true
+      LSReturn(_) if mode == 1 => return true
+      LSLoop(body) => if mode == 2 || pir_block_any_stmt(body, mode, key) { return true }
       LSIf(_, tb, eb, _, _) =>
-        if pir_block_calls_key(tb, key) || pir_block_calls_key(eb, key) {
+        if pir_block_any_stmt(tb, mode, key) || pir_block_any_stmt(eb, mode, key) {
           return true
         }
       LSMatch(_, _, arms, _, _) => {
         let mut j = 0
         while j < arms.length() {
-          if pir_block_calls_key(arms[j].body, key) {
+          if pir_block_any_stmt(arms[j].body, mode, key) {
             return true
           }
           j = j + 1
         }
       }
-      LSLoop(body) => if pir_block_calls_key(body, key) { return true }
       _ => ()
     }
     i = i + 1
   }
   false
+}
+
+///|
+fn pir_block_calls_key(blk : LBlock, key : String) -> Bool {
+  pir_block_any_stmt(blk, 0, key)
 }
 
 ///|
@@ -213,55 +221,12 @@ fn pir_block_cost(blk : LBlock) -> Int {
 
 ///|
 fn pir_block_has_return(blk : LBlock) -> Bool {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    match blk.stmts[i] {
-      LSReturn(_) => return true
-      LSIf(_, tb, eb, _, _) =>
-        if pir_block_has_return(tb) || pir_block_has_return(eb) {
-          return true
-        }
-      LSMatch(_, _, arms, _, _) => {
-        let mut j = 0
-        while j < arms.length() {
-          if pir_block_has_return(arms[j].body) {
-            return true
-          }
-          j = j + 1
-        }
-      }
-      LSLoop(body) => if pir_block_has_return(body) { return true }
-      _ => ()
-    }
-    i = i + 1
-  }
-  false
+  pir_block_any_stmt(blk, 1, "")
 }
 
 ///|
 fn pir_block_has_loop(blk : LBlock) -> Bool {
-  let mut i = 0
-  while i < blk.stmts.length() {
-    match blk.stmts[i] {
-      LSLoop(_) => return true
-      LSIf(_, tb, eb, _, _) =>
-        if pir_block_has_loop(tb) || pir_block_has_loop(eb) {
-          return true
-        }
-      LSMatch(_, _, arms, _, _) => {
-        let mut j = 0
-        while j < arms.length() {
-          if pir_block_has_loop(arms[j].body) {
-            return true
-          }
-          j = j + 1
-        }
-      }
-      _ => ()
-    }
-    i = i + 1
-  }
-  false
+  pir_block_any_stmt(blk, 2, "")
 }
 
 ///|
@@ -2242,8 +2207,12 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
-      if cpkg != g.tc.pkg_name || cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 || cfd.is_verify != g.in_verify {
+      if cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 || cfd.is_verify != g.in_verify {
         g.no_arr_mut_cache.set(ckey, false); return false
+      }
+      if cpkg != g.tc.pkg_name {
+        let ok = sig_feff_xpkg_borrow_safe(ctc, item, req_kind, mut_field)
+        g.no_arr_mut_cache.set(ckey, ok); return ok
       }
       if !pir_same_file_allowed(g, cpkg, item) {
         return sig_feff_borrow_safe_vis(g.unit_fn_effects, g.tc, g.no_arr_mut_cache, item, req_kind, mut_field, vis, st)

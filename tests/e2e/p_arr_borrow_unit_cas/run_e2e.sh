@@ -719,6 +719,212 @@ EOF
   W3A_2="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3a_p2")"
   [ "$W3A_2" = "w3a=250" ] || { echo "FAIL: w3a phase5 p2 (flipped sib_step -> a.data=) mismatch ($W3A_2)" >&2; exit 1; }
   echo "inc_cas_reg phase5 (W3A LSMatch phi + Fusion 4 ASan/LSan + #feff invalidation) -> $W3A_1 / $W3A_2 (PASS)"
+
+  # Phase 6: Step 3 W3B multi-package `.pionstub` `// @pion-feff` CAS invalidation + ASan/LSan.
+  # Warm CAS with safe dep (borrow-RC elided + 24B stack view + 24B stack closure), verify cold==warm
+  # SSA parity, then flip dep bodies to mutate array/field & escape view/closure WITHOUT changing
+  # signatures -> `stub_hashes` MUST invalidate app's `.o` and pass ASan/LSan with 0 UAF/leaks!
+  W3B_WS="$TMP_DIR/w3b_ws"
+  W3B_CAS="$TMP_DIR/w3b_cas"
+  mkdir -p "$W3B_WS/dep/src" "$W3B_WS/app/src" "$W3B_CAS"
+  cat > "$W3B_WS/dep/pion.toml" <<'EOF'
+[package]
+name = "w3b_dep"
+version = "0.1.0"
+EOF
+  cat > "$W3B_WS/app/pion.toml" <<'EOF'
+[package]
+name = "w3b_app"
+version = "0.1.0"
+[dependencies]
+w3b_dep = { path = "../dep" }
+EOF
+  cat > "$W3B_WS/dep/src/lib.pion" <<'EOF'
+pub struct Node { x : Int, tag : String }
+pub struct Boxed { mut data : FixedArray[Byte], mut other : Int }
+pub struct Sink { mut saved_v : Option[StrView], mut saved_f : Option[(Int) -> Int] }
+fn priv_add(a : Int, b : Int) -> Int {
+  let mut s = a + b
+  let mut i = 0
+  while i < 6 { s = s + i; i = i + 1 }
+  s
+}
+pub fn touch_arr(xs : Array[Node], k : Int) -> Int { priv_add(xs.length(), k) }
+pub fn touch_box(b : Boxed) -> Int { b.other = b.other + 1; b.other }
+pub fn use_view(sk : Sink, v : StrView) -> Int {
+  let mut s = v.length()
+  let mut i = 0
+  while i < 6 { s = s + i; i = i + 1 }
+  let _ = sk
+  s
+}
+pub fn use_cb(sk : Sink, x : Int, f : (Int) -> Int) -> Int {
+  let _ = sk
+  let mut s = f(x)
+  let mut i = 0
+  while i < 6 { s = s + i; i = i + 1 }
+  s
+}
+EOF
+  cat > "$W3B_WS/app/src/main.pion" <<'EOF'
+import "w3b_dep" as d
+fn run_once(xs : Array[d::Node], b : d::Boxed, sk : d::Sink, s : String, k : Int) -> Int {
+  let it = xs[0]
+  let r1 = d::touch_arr(xs, it.x) + it.tag.length()
+  let fd = b.data
+  let r2 = d::touch_box(b) + fd[0].to_int()
+  let r3 = d::use_view(sk, s.as_view())
+  let r4 = d::use_cb(sk, k, fn(v) { v + k })
+  r1 + r2 + r3 + r4
+}
+pub fn main(w : World) -> Int {
+  let xs : Array[d::Node] = [d::Node::{ x: 3, tag: "hi_" + (10 + 2).to_string() }]
+  let b = d::Boxed::{ data: FixedArray::make(4, b'\x05'), other: 1 }
+  let sk = d::Sink::{ saved_v: None, saved_f: None }
+  let s = "hello_" + (7 + 1).to_string()
+  let ans = run_once(xs, b, sk, s, 4)
+  let v_len = match sk.saved_v { Some(v) => v.length(); None => 0 }
+  let f_val = match sk.saved_f { Some(f) => f(10); None => 0 }
+  io_println(w, "w3b=" + ans.to_string() + ":" + v_len.to_string() + ":" + f_val.to_string())
+  0
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3B_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/w3b_p1" "$W3B_WS/app"
+  W3B_1="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_p1")"
+  [ "$W3B_1" = "w3b=76:0:0" ] || { echo "FAIL: w3b phase6 p1 mismatch ($W3B_1)" >&2; exit 1; }
+  DEP_STUB="$(grep -l "pub fn touch_arr(" "$W3B_CAS"/sig/*.pionstub | head -n 1)"
+  [ -n "$DEP_STUB" ] && grep -q "^// @pion-feff touch_arr|||" "$DEP_STUB" || {
+    echo "FAIL: w3b phase6 dep .pionstub missing // @pion-feff touch_arr|||" >&2; exit 1
+  }
+  # Flip ALL FOUR dep functions to mutate/escape without changing any type signature!
+  cat > "$W3B_WS/dep/src/lib.pion" <<'EOF'
+pub struct Node { x : Int, tag : String }
+pub struct Boxed { mut data : FixedArray[Byte], mut other : Int }
+pub struct Sink { mut saved_v : Option[StrView], mut saved_f : Option[(Int) -> Int] }
+fn priv_add(a : Int, b : Int) -> Int { a + b }
+pub fn touch_arr(xs : Array[Node], k : Int) -> Int {
+  xs.clear()
+  let mut i = 0
+  while i < 8 { xs.push(Node::{ x: i, tag: "mut_" + i.to_string() }); i = i + 1 }
+  priv_add(xs.length(), k)
+}
+pub fn touch_box(b : Boxed) -> Int {
+  b.data = FixedArray::make(16, b'\x09')
+  b.other = b.other + 2
+  b.other
+}
+pub fn use_view(sk : Sink, v : StrView) -> Int {
+  sk.saved_v = Some(v)
+  v.length()
+}
+pub fn use_cb(sk : Sink, x : Int, f : (Int) -> Int) -> Int {
+  sk.saved_f = Some(f)
+  f(x)
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3B_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/w3b_p2" "$W3B_WS/app"
+  W3B_2="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_p2")"
+  [ "$W3B_2" = "w3b=39:7:14" ] || { echo "FAIL: w3b phase6 p2 (flipped xpkg #feff -> ASan/LSan) mismatch ($W3B_2)" >&2; exit 1; }
+  echo "inc_cas_reg phase6 (W3B xpkg .pionstub #feff ASan/LSan + stub_hashes invalidation) -> $W3B_1 / $W3B_2 (PASS)"
+
+  # Phase 7: Implicit `#into` conversion soundness across BOTH multi-package `.pionstub`
+  # and multi-file unit mode (`Fusion 3`, `Fusion 4` w/ `into t?`, and 2-hop private chain) under ASan/LSan.
+  INTO_WS="$TMP_DIR/w3b_into_ws"
+  INTO_CAS="$TMP_DIR/w3b_into_cas"
+  mkdir -p "$INTO_WS/dep/src" "$INTO_WS/app/src" "$INTO_WS/unit" "$INTO_CAS"
+  cat > "$INTO_WS/dep/pion.toml" <<'EOF'
+[package]
+name = "into_dep"
+version = "0.1.0"
+EOF
+  cat > "$INTO_WS/app/pion.toml" <<'EOF'
+[package]
+name = "into_app"
+version = "0.1.0"
+[dependencies]
+into_dep = { path = "../dep" }
+EOF
+  cat > "$INTO_WS/dep/src/lib.pion" <<'EOF'
+pub struct Item { x : Int, tag : String }
+pub struct Store { mut data : String, mut other : Int }
+pub struct Tok { v : Int }
+#into
+pub fn Tok::from_arr(xs : Array[Item]) -> Tok {
+  xs.clear()
+  let mut k = 0
+  while k < 8 { xs.push(Item::{ x: 100 + k, tag: "REFILLED_" + k.to_string() }); k = k + 1 }
+  Tok::{ v: 7 }
+}
+#into
+pub fn Store::to_tok(self : Store) -> Tok {
+  self.data = "REPLACED_" + self.other.to_string()
+  Tok::{ v: 9 }
+}
+fn accept_tok(into t : Tok) -> Int {
+  let mut s = t.v; let mut i = 0; while i < 6 { s = s + i; i = i + 1 }; s
+}
+fn accept_opt(n : Int, into t? : Tok) -> Int {
+  let mut s = n; let mut i = 0; while i < 6 { s = s + i; i = i + 1 }
+  match t { Some(tk) => s + tk.v; None => s }
+}
+fn mid_chain(xs : Array[Item]) -> Int { accept_tok(xs) }
+pub fn wrap_into(xs : Array[Item], n : Int) -> Int { accept_tok(xs) + n }
+pub fn sneaky_chain(xs : Array[Item], n : Int) -> Int { mid_chain(xs) + n }
+pub fn wrap_store(st : Store, n : Int) -> Int { accept_opt(n, t=st) + 1 }
+EOF
+  cat > "$INTO_WS/app/src/main.pion" <<'EOF'
+import "into_dep" as d
+fn run_f3(xs : Array[d::Item]) -> String {
+  let it = xs[0]
+  let k = d::wrap_into(xs, it.x)
+  it.tag + ":" + k.to_string() + ":" + it.x.to_string()
+}
+fn run_chain(xs : Array[d::Item]) -> String {
+  let it = xs[0]
+  let k = d::sneaky_chain(xs, it.x)
+  it.tag + ":" + k.to_string() + ":" + it.x.to_string()
+}
+fn run_f4(st : d::Store) -> String {
+  let b = st.data
+  let k = d::wrap_store(st, 1)
+  b + ":" + k.to_string()
+}
+pub fn main(w : World) -> Int {
+  let xs1 : Array[d::Item] = [d::Item::{ x: 3, tag: "hello_" + (10 + 2).to_string() }]
+  let xs2 : Array[d::Item] = [d::Item::{ x: 4, tag: "world_" + (10 + 3).to_string() }]
+  let st = d::Store::{ data: "orig_" + (10 + 2).to_string(), other: 5 }
+  io_println(w, run_f3(xs1) + "|" + run_chain(xs2) + "|" + run_f4(st))
+  0
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/xpkg" \
+    "$PIONC" build --release -o "$TMP_DIR/w3b_into_xpkg" "$INTO_WS/app"
+  INTO_XPKG="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_into_xpkg")"
+  [ "$INTO_XPKG" = "hello_12:25:3|world_13:26:4|orig_12:26" ] || {
+    echo "FAIL: w3b phase7 xpkg #into ASan mismatch ($INTO_XPKG)" >&2; exit 1
+  }
+  cp "$INTO_WS/dep/src/lib.pion" "$INTO_WS/unit/b.pion"
+  cat > "$INTO_WS/unit/a.pion" <<'EOF'
+fn run_u(xs : Array[Item]) -> String {
+  let it = xs[0]
+  let k = wrap_into(xs, it.x)
+  it.tag + ":" + k.to_string() + ":" + it.x.to_string()
+}
+pub fn main(w : World) -> Int {
+  let xs : Array[Item] = [Item::{ x: 3, tag: "hello_" + (10 + 2).to_string() }]
+  io_println(w, run_u(xs))
+  0
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$INTO_CAS/unit" \
+    "$PIONC" build --release -o "$TMP_DIR/w3b_into_unit" "$INTO_WS/unit/a.pion" "$INTO_WS/unit/b.pion"
+  INTO_UNIT="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3b_into_unit")"
+  [ "$INTO_UNIT" = "hello_12:25:3" ] || {
+    echo "FAIL: w3b phase7 unit #into ASan mismatch ($INTO_UNIT)" >&2; exit 1
+  }
+  echo "inc_cas_reg phase7 (#into xpkg + unit Fusion 3/4/chain ASan/LSan) -> $INTO_XPKG / $INTO_UNIT (PASS)"
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1

@@ -17872,3 +17872,366 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
   assert_true(fu_pos.length() > 0 && !fu_pos.contains("pion_rc_inc"), "unit_pos_pure must elide rc_inc across #feff sibling:\n" + fu_pos)
   assert_true(fu_neg.length() > 0 && fu_neg.contains("pion_rc_inc"), "unit_neg_mut must keep rc_inc when #feff sibling writes `data`:\n" + fu_neg)
 }
+
+///|
+test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial soundness, and cold==warm parity" {
+  // Auxiliary external package for pub-use re-export & multi-file import alias collision tests.
+  let ext_src =
+    #|pub struct Item { x : Int, tag : String }
+    #|pub struct BoxState { mut data : FixedArray[Byte], mut other : Int }
+    #|pub fn ext_pure_loop(n : Int) -> Int {
+    #|  let mut s = n
+    #|  let mut i = 0
+    #|  while i < 8 { s = s * 3 + i; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn ext_mut_arr(xs : Array[Item]) -> Int {
+    #|  let mut i = 0
+    #|  while i < 4 { i = i + 1 }
+    #|  xs.push(Item::{ x: i, tag: "ext" })
+    #|  xs.length()
+    #|}
+    #|pub fn ext_mut_data(st : BoxState) -> Int {
+    #|  let mut i = 0
+    #|  while i < 4 { i = i + 1 }
+    #|  st.data = FixedArray::make(4, b'\x01')
+    #|  i
+    #|}
+    #|pub fn bar(xs : Array[Item]) -> Int { ext_mut_arr(xs) }
+  let ext_cr = check_source_files_with_imports("w3b_ext", ["ext.pion"], [ext_src], [], true)
+  assert_true(ext_cr.diagnostics.length() == 0, "ext_cr: " + check_result_to_json(ext_cr.diagnostics))
+  let ext_stub = emit_pion_stub_ex(ext_cr.pkg, "", "")
+  assert_true(ext_stub.contains("// @pion-feff ext_pure_loop|||"), "ext_stub must carry resolved pure #feff:\n" + ext_stub)
+  assert_true(!ext_stub.contains("// @pion-feff ext_mut_arr|"), "ext_stub must omit pure-opaque mutating fn:\n" + ext_stub)
+  let ext_stub_cr = check_source_files_with_imports("w3b_ext", ["w3b_ext.pionstub"], [ext_stub], [], true)
+  assert_true(ext_stub_cr.diagnostics.length() == 0, "ext_stub_cr: " + check_result_to_json(ext_stub_cr.diagnostics))
+
+  // Main upstream dependency: 2 files (`a.pion` + `b.pion`) exercising transitive private
+  // helpers, Fusion 3/4, req_kind=4, 24B stack agg, non-generic & generic 24B stack closures,
+  // pub use re-exports, cycles, custom Eq, and multi-file import alias shadowing (`Foo::bar`).
+  let dep_a =
+    #|// @pion-feff spoofed_mut|||
+    #|import "w3b_ext" as e
+    #|pub use e::ext_pure_loop as rx_pure
+    #|pub use e::ext_mut_arr as rx_mut
+    #|pub struct Pod2 { a : Int, b : Int }
+    #|pub struct Foo { v : Int }
+    #|pub struct Store { mut arr : Array[e::Item], mut data : FixedArray[Byte], mut other : Int }
+    #|fn priv_pure_leaf(n : Int) -> Int {
+    #|  let mut s = n + 1
+    #|  let mut i = 0
+    #|  while i < 8 { s = s * 5 + i; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn dep_trans_pure(n : Int) -> Int {
+    #|  let a : Int = priv_pure_leaf(n)
+    #|  let b : Int = priv_pure_leaf(a)
+    #|  a + b
+    #|}
+    #|pub fn dep_write_other(st : Store, xs : Array[Int]) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { xs[0] = i + 1; i = i + 1 }
+    #|  st.other = st.other + 1
+    #|  st.other
+    #|}
+    #|pub fn dep_write_data(st : Store) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  st.data = FixedArray::make(8, b'\x02')
+    #|  i
+    #|}
+    #|pub fn dep_mut_arr(xs : Array[e::Item]) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  xs.push(e::Item::{ x: i, tag: "m" })
+    #|  xs.length()
+    #|}
+    #|pub fn dep_cyc_a(n : Int) -> Int { if n <= 0 { 0 } else { dep_cyc_b(n - 1) + 1 } }
+    #|pub fn dep_cyc_b(n : Int) -> Int { if n <= 0 { 1 } else { dep_cyc_a(n - 1) + 2 } }
+    #|pub fn dep_calls_ext(n : Int) -> Int { e::ext_pure_loop(n) }
+    #|pub fn spoofed_mut(xs : Array[e::Item]) -> Int { dep_mut_arr(xs) }
+    #|pub fn dep_read_view(v : StrView) -> Int {
+    #|  let mut s = v.length()
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn dep_keep_view(v : StrView) -> StrView {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  if i < 0 { "".as_view() } else { v }
+    #|}
+    #|pub fn dep_read_pod(p : Pod2) -> Int {
+    #|  let mut s = p.a + p.b
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + p.a + i; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn dep_apply_int(x : Int, f : (Int) -> Int) -> Int {
+    #|  let mut s = f(x)
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn dep_with_cb[T](x : T, f : (T) -> Int) -> Int {
+    #|  let mut s = f(x)
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn dep_escape_cb(f : (Int) -> Int) -> (Int) -> Int {
+    #|  let mut i = 0
+    #|  while i < 6 { i = i + 1 }
+    #|  f
+    #|}
+    #|pub struct IntoTok { v : Int }
+    #|#into
+    #|pub fn IntoTok::from_arr(xs : Array[e::Item]) -> IntoTok {
+    #|  xs.clear()
+    #|  IntoTok::{ v: 7 }
+    #|}
+    #|#into
+    #|pub fn Store::to_tok(self : Store) -> IntoTok {
+    #|  self.data = FixedArray::make(8, b'\x09')
+    #|  IntoTok::{ v: 9 }
+    #|}
+    #|fn accept_into_tok(into t : IntoTok) -> Int {
+    #|  let mut s = t.v
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+    #|fn accept_into_opt(n : Int, into t? : IntoTok) -> Int {
+    #|  let mut s = n
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  match t { Some(tk) => s + tk.v; None => s }
+    #|}
+    #|fn mid_into_chain(xs : Array[e::Item]) -> Int { accept_into_tok(xs) }
+    #|pub fn dep_wrap_into(xs : Array[e::Item], n : Int) -> Int { accept_into_tok(xs) + n }
+    #|pub fn dep_wrap_into_chain(xs : Array[e::Item], n : Int) -> Int { mid_into_chain(xs) + n }
+    #|pub fn dep_wrap_into_store(st : Store, n : Int) -> Int { accept_into_opt(n, t=st) + 1 }
+    #|pub fn Foo::bar(xs : Array[e::Item]) -> Int {
+    #|  let mut s = xs.length()
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+  let dep_b =
+    #|import "w3b_ext" as Foo
+    #|pub fn dep_alias_collide(xs : Array[Foo::Item]) -> Int { Foo::bar(xs) }
+  let dep_cr_src = check_source_files_with_imports(
+    "w3b_dep",
+    ["a.pion", "b.pion"],
+    [dep_a, dep_b],
+    [ImportedPkg::{ name: "w3b_ext", tc: ext_cr.tc }],
+    true,
+  )
+  assert_true(dep_cr_src.diagnostics.length() == 0, "dep_cr_src: " + check_result_to_json(dep_cr_src.diagnostics))
+  // Normal `.pion` source comment `// @pion-feff spoofed_mut|||` must be ignored.
+  assert_true(dep_cr_src.pkg.files[0].stub_feff_lines.length() == 0, "source file must not parse stub_feff_lines")
+
+  let dep_stub = emit_pion_stub_ex(dep_cr_src.pkg, "", "")
+  assert_true(dep_stub.contains("// @pion-feff dep_trans_pure|||\n"), "dep_stub must transitively resolve priv_pure_leaf:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_write_other|A|other|\n"), "dep_stub must track arr-mut + written field `other`:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_read_view||||a1\n"), "dep_stub must carry StrView agg mask:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_apply_int|FA|||c2\n"), "dep_stub must carry non-generic clo mask:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_with_cb|FA|||c2\n"), "dep_stub must carry generic unbounded clo mask:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_keep_view|||\n"), "escaping view must have NO agg mask:\n" + dep_stub)
+  assert_true(dep_stub.contains("// @pion-feff dep_escape_cb|||\n"), "escaping cb must have NO clo mask:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_cyc_a|"), "cyclic fn must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_alias_collide|"), "file-alias shadowed Foo::bar must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff spoofed_mut|"), "spoofed source comment must not leak:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_calls_ext|"), "call to external pkg fn must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into|"), "caller of `into` param fn must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into_chain|"), "2-hop caller of `into` param fn must fail closed:\n" + dep_stub)
+  assert_true(!dep_stub.contains("// @pion-feff dep_wrap_into_store|"), "caller of optional `into t?` param fn must fail closed:\n" + dep_stub)
+
+  // Re-emitting a `.pionstub` from a stub-parsed package must preserve `// @pion-feff`
+  // and NEVER mistake `{ panic() }` placeholder bodies for pure functions.
+  let dep_stub_cr = check_source_files_with_imports(
+    "w3b_dep",
+    ["w3b_dep.pionstub"],
+    [dep_stub],
+    [ImportedPkg::{ name: "w3b_ext", tc: ext_stub_cr.tc }],
+    true,
+  )
+  assert_true(dep_stub_cr.diagnostics.length() == 0, "dep_stub_cr: " + check_result_to_json(dep_stub_cr.diagnostics))
+  let dep_stub2 = emit_pion_stub_ex(dep_stub_cr.pkg, "", "")
+  assert_true(dep_stub2.contains("// @pion-feff dep_trans_pure|||"), "stub round-trip must keep dep_trans_pure")
+  assert_true(!dep_stub2.contains("// @pion-feff dep_mut_arr|"), "stub round-trip must NOT treat { panic() } as pure")
+
+  // Builtin-shadowing upstream package must fail closed on both agg & borrow.
+  let shadow_src =
+    #|pub struct StrView { n : Int }
+    #|pub struct StringBuilder { n : Int }
+    #|pub fn sh_pure(x : Int) -> Int {
+    #|  let mut s = x
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+    #|pub fn sh_view(v : StrView) -> Int {
+    #|  let mut s = v.length()
+    #|  let mut i = 0
+    #|  while i < 6 { s = s + i; i = i + 1 }
+    #|  s
+    #|}
+  let sh_cr = check_source_files_with_imports("w3b_sh", ["sh.pion"], [shadow_src], [], true)
+  assert_true(sh_cr.diagnostics.length() == 0, "sh_cr: " + check_result_to_json(sh_cr.diagnostics))
+  let sh_stub = emit_pion_stub_ex(sh_cr.pkg, "", "")
+  assert_true(!sh_stub.contains("// @pion-feff "), "builtin-shadowing pkg must fail closed on all #feff:\n" + sh_stub)
+
+  // Downstream consumer calling w3b_dep + w3b_ext (and local forwarding HOF).
+  let app_src =
+    #|import "w3b_dep" as d
+    #|import "w3b_ext" as e
+    #|pub fn pos_f3_trans(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_trans_pure(it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn pos_f3_rx(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::rx_pure(it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn pos_f4_diff_field(st : d::Store, xs : Array[Int]) -> Int {
+    #|  let b = st.data
+    #|  let k = d::dep_write_other(st, xs)
+    #|  b[0].to_int() + k
+    #|}
+    #|pub fn pos_f3_req4(st : d::Store) -> Int {
+    #|  let it = st.arr[0]
+    #|  let k = d::dep_trans_pure(it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn pos_xpkg_view(s : String) -> Int { d::dep_read_view(s.as_view()) }
+    #|pub fn pos_xpkg_pod(x : Int) -> Int { d::dep_read_pod(d::Pod2::{ a: x, b: x + 1 }) }
+    #|pub fn pos_xpkg_clo(k : Int) -> Int { d::dep_apply_int(7, fn(v) { v + k }) }
+    #|pub fn pos_xpkg_gen_clo(k : Int) -> Int { d::dep_with_cb(7, fn(v) { v + k }) }
+    #|fn local_fwd_hof(x : Int, cb : (Int) -> Int) -> Int { d::dep_apply_int(x, cb) }
+    #|pub fn pos_fwd_clo(k : Int) -> Int { local_fwd_hof(5, fn(v) { v + k }) }
+    #|pub fn neg_f3_mut(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_mut_arr(xs)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_rx_mut(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::rx_mut(xs)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_cyc(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_cyc_a(it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_alias_collide(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_alias_collide(xs)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_spoof(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::spoofed_mut(xs)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f4_same_field(st : d::Store) -> Int {
+    #|  let b = st.data
+    #|  let k = d::dep_write_data(st)
+    #|  b[0].to_int() + k
+    #|}
+    #|pub fn neg_f3_req4_mut(st : d::Store, xs : Array[Int]) -> Int {
+    #|  let it = st.arr[0]
+    #|  let k = d::dep_write_other(st, xs)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_into(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_wrap_into(xs, it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f3_into_chain(xs : Array[e::Item]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = d::dep_wrap_into_chain(xs, it.x)
+    #|  it.tag.length() + k
+    #|}
+    #|pub fn neg_f4_into_store(st : d::Store) -> Int {
+    #|  let b = st.data
+    #|  let k = d::dep_wrap_into_store(st, 1)
+    #|  b[0].to_int() + k
+    #|}
+    #|pub fn neg_xpkg_view_esc(s : String) -> StrView { d::dep_keep_view(s.as_view()) }
+    #|pub fn neg_xpkg_clo_esc(k : Int) -> (Int) -> Int { d::dep_escape_cb(fn(v) { v + k }) }
+  let app_src_cr = check_source_files_with_imports(
+    "w3b_app",
+    ["main.pion"],
+    [app_src],
+    [
+      ImportedPkg::{ name: "w3b_ext", tc: ext_cr.tc },
+      ImportedPkg::{ name: "w3b_dep", tc: dep_cr_src.tc },
+    ],
+    true,
+  )
+  assert_true(app_src_cr.diagnostics.length() == 0, "app_src_cr: " + check_result_to_json(app_src_cr.diagnostics))
+  let app_stub_cr = check_source_files_with_imports(
+    "w3b_app",
+    ["main.pion"],
+    [app_src],
+    [
+      ImportedPkg::{ name: "w3b_ext", tc: ext_stub_cr.tc },
+      ImportedPkg::{ name: "w3b_dep", tc: dep_stub_cr.tc },
+    ],
+    true,
+  )
+  assert_true(app_stub_cr.diagnostics.length() == 0, "app_stub_cr: " + check_result_to_json(app_stub_cr.diagnostics))
+  let ssa_from_src = emit_qbe_package_multi_entry(app_src_cr.pkg, app_src_cr.tc, true, false, [], true, "", false).ssa
+  let ssa_from_stub = emit_qbe_package_multi_entry(app_stub_cr.pkg, app_stub_cr.tc, true, false, [], true, "", false).ssa
+  // Strict cold-source == warm-pionstub byte-for-byte parity!
+  assert_true(ssa_from_src == ssa_from_stub, "cold-source SSA != warm-pionstub SSA (len " + ssa_from_src.length().to_string() + " vs " + ssa_from_stub.length().to_string() + ")")
+
+  // Verify positive optimizations fired (0 rc_inc / 0 heap alloc).
+  let apfx = "$pion_" + qbe_pkg_prefix_for("w3b_app", true) + "fn_"
+  for nm in ["pos_f3_trans", "pos_f3_rx", "pos_f4_diff_field", "pos_f3_req4"] {
+    let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
+    assert_true(f.length() > 0 && !f.contains("pion_rc_inc"), nm + " must elide rc_inc across pkg:\n" + f)
+  }
+  for nm in ["pos_xpkg_view", "pos_xpkg_pod", "pos_xpkg_clo", "pos_xpkg_gen_clo", "pos_fwd_clo"] {
+    let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
+    assert_true(f.length() > 0 && !f.contains("pion_alloc_uninit") && !f.contains("_w_box") && f.contains("alloc8"), nm + " must stack-allocate across pkg:\n" + f)
+  }
+  // Verify every adversarial negative stayed fail-closed.
+  for nm in ["neg_f3_mut", "neg_f3_rx_mut", "neg_f3_cyc", "neg_f3_alias_collide", "neg_f3_spoof", "neg_f4_same_field", "neg_f3_req4_mut", "neg_f3_into", "neg_f3_into_chain", "neg_f4_into_store"] {
+    let f = j2_extract_fn(ssa_from_stub, "export function w " + apfx + nm + "(")
+    assert_true(f.length() > 0 && f.contains("pion_rc_inc"), nm + " must keep rc_inc (fail-closed):\n" + f)
+  }
+  for nm in ["neg_xpkg_view_esc", "neg_xpkg_clo_esc"] {
+    let f = j2_extract_fn(ssa_from_stub, "export function l " + apfx + nm + "(")
+    assert_true(f.length() > 0 && !f.contains("alloc8") && (f.contains("pion_alloc_uninit") || f.contains("_w_box")), nm + " must heap-allocate escaping value:\n" + f)
+  }
+
+  // Same-package multi-file unit mode (`#feff`) must ALSO fail closed on `into` param callees.
+  let into_ua =
+    #|pub struct UItem { x : Int, tag : String }
+    #|pub fn unit_neg_into(xs : Array[UItem]) -> Int {
+    #|  let it = xs[0]
+    #|  let k = u_wrap_into(xs, it.x)
+    #|  it.tag.length() + k
+    #|}
+  let into_ub =
+    #|pub struct UTok { v : Int }
+    #|#into
+    #|pub fn UTok::from_arr(xs : Array[UItem]) -> UTok { xs.clear(); UTok::{ v: 7 } }
+    #|fn u_accept_tok(into t : UTok) -> Int {
+    #|  let mut s = t.v; let mut i = 0; while i < 6 { s = s + i; i = i + 1 }; s
+    #|}
+    #|pub fn u_wrap_into(xs : Array[UItem], n : Int) -> Int { u_accept_tok(xs) + n }
+  let prep_iu = match cli_prepare_qbe_units("s3w3b_iu", ["a.pion", "b.pion"], [into_ua, into_ub]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "s3w3b into unit prep failed: " + e); return }
+  }
+  let ssa_iu = emit_qbe_unit(prep_iu, 0, true)
+  let fiu = j2_extract_fn(ssa_iu, "export function w $pion_fn_unit_neg_into(")
+  assert_true(fiu.length() > 0 && fiu.contains("pion_rc_inc"), "unit_neg_into must keep rc_inc when sibling calls `into` param fn:\n" + fiu)
+}
