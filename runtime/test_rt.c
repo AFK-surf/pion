@@ -40,6 +40,8 @@ static const char *pion_test_tmpdir(void) {
 #define _POSIX_C_SOURCE 200809L
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
+#include <mach/mach_init.h>
+#include <mach/task.h>
 #endif
 
 #include "pion_rt.h"
@@ -7523,6 +7525,240 @@ static void test_simd_no_fma_golden(void) {
     printf("[PASS] simd_no_fma_golden\n");
 }
 
+static void large_vm_mt_worker(void *arg) {
+    PionString *s = (PionString *)arg;
+    assert(s->len == 600000);
+    for (int64_t i = 0; i < s->len; i += 4093) {
+        assert((unsigned char)s->data[i] == (unsigned char)((i * 31 + 7) & 0xFF));
+    }
+    assert((unsigned char)s->data[s->len - 1] == (unsigned char)(((s->len - 1) * 31 + 7) & 0xFF));
+    pion_rc_dec(s);
+}
+
+#if defined(__APPLE__) && !defined(PION_RT_MALLOC)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PION_TEST_HAS_SAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define PION_TEST_HAS_SAN 1
+#endif
+#endif
+#ifndef PION_TEST_HAS_SAN
+static uint64_t pion_test_apple_phys_footprint(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
+    assert(kr == KERN_SUCCESS);
+    return (uint64_t)info.phys_footprint;
+}
+#endif
+#endif
+
+static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
+    /* 1. Large Array[Int64] growth across slab -> med -> >256 KiB -> 4 MiB (vm_copy on Apple). */
+    void *arr = pion_arr_new(0, 0);
+    const int64_t n_elems = 300000;
+    for (int64_t i = 0; i < n_elems; i++) {
+        pion_arr_push(arr, (i * 11400714819323198485ULL) ^ 0x55aa55aaULL);
+    }
+    assert(pion_arr_len(arr) == n_elems);
+    for (int64_t i = 0; i < n_elems; i++) {
+        int64_t want = (int64_t)((i * 11400714819323198485ULL) ^ 0x55aa55aaULL);
+        assert(pion_arr_get(arr, i) == want);
+    }
+    pion_rc_dec(arr);
+
+    /* 2. Large StringBuilder -> >256 KiB String (PION_FLAG_LARGE_VM) + cross-thread drop + take_bytes. */
+    const int64_t big_len = 600000;
+    char *raw = (char *)malloc((size_t)big_len);
+    assert(raw != NULL);
+    for (int64_t i = 0; i < big_len; i++) {
+        raw[i] = (char)((i * 31 + 7) & 0xFF);
+    }
+    void *sb = pion_strbuf_new(0);
+    for (int64_t off = 0; off < big_len; off += 4096) {
+        int64_t chunk = (big_len - off < 4096) ? (big_len - off) : 4096;
+        void *cs = pion_str_from_cstr(raw + off, chunk);
+        pion_strbuf_push_str(sb, cs);
+        pion_rc_dec(cs);
+    }
+    PionString *big_s = (PionString *)pion_strbuf_to_str(sb);
+    assert(big_s->len == big_len);
+    assert(memcmp(big_s->data, raw, (size_t)big_len) == 0);
+
+    /* Freeze and hand off large String to a worker thread to test cross-thread munmap. */
+    pion_rc_freeze(big_s);
+    void *sc = pion_scope_begin();
+    pion_scope_spawn(sc, large_vm_mt_worker, big_s);
+    pion_scope_end(sc);
+
+    /* take_bytes transfers >256 KiB StringBuilder backing directly to PionBytes. */
+    PionBytes *tb = (PionBytes *)pion_strbuf_take_bytes(sb);
+    assert(tb->len == big_len);
+    assert(memcmp(tb->data, raw, (size_t)big_len) == 0);
+    pion_rc_dec(tb);
+    pion_rc_dec(sb);
+
+    /* 3. Large fs_read_strict (>1 MiB) and non-Windows large pipe capture (>512 KiB). */
+    void *w = pion_world_init(argc, argv);
+    char fpath[512];
+    snprintf(fpath, sizeof(fpath), "%s/pion_large_vm_%d.bin", pion_test_tmpdir(), pion_test_getpid());
+    void *sp = pion_str_from_cstr(fpath, -1);
+    const int64_t file_sz = 1500000;
+    char *fbuf = (char *)malloc((size_t)file_sz);
+    assert(fbuf != NULL);
+    for (int64_t i = 0; i < file_sz; i++) fbuf[i] = (char)('A' + (i % 26));
+    void *fb_in = pion_bytes_from_ptr(fbuf, file_sz);
+    assert(pion_world_fs_write_bytes(w, sp, fb_in) == 1);
+    pion_rc_dec(fb_in);
+
+    int32_t st = 0;
+    PionBytes *fb_out = (PionBytes *)pion_world_fs_read_strict(w, sp, 1, &st);
+    assert(st == 1 && fb_out && fb_out->len == file_sz);
+    assert(memcmp(fb_out->data, fbuf, (size_t)file_sz) == 0);
+    pion_rc_dec(fb_out);
+
+    PionString *fs_out = (PionString *)pion_world_fs_read_strict(w, sp, 0, &st);
+    assert(st == 1 && fs_out && fs_out->len == file_sz);
+    assert(memcmp(fs_out->data, fbuf, (size_t)file_sz) == 0);
+    pion_rc_dec(fs_out);
+
+#ifndef _WIN32
+    {
+        void *argv_arr = pion_arr_new(3, 1);
+        void *a0 = pion_str_from_cstr("/bin/sh", -1);
+        void *a1 = pion_str_from_cstr("-c", -1);
+        void *a2 = pion_str_from_cstr("dd if=/dev/zero bs=65536 count=9 2>/dev/null", -1);
+        pion_arr_push(argv_arr, (int64_t)(uintptr_t)a0);
+        pion_arr_push(argv_arr, (int64_t)(uintptr_t)a1);
+        pion_arr_push(argv_arr, (int64_t)(uintptr_t)a2);
+        int32_t ec = -1;
+        PionBytes *pipe_out = (PionBytes *)pion_world_exec_capture_bytes(w, argv_arr, &ec);
+        assert(ec == 0 && pipe_out && pipe_out->len == 9 * 65536);
+        assert(pipe_out->data[0] == 0 && pipe_out->data[pipe_out->len - 1] == 0);
+        pion_rc_dec(pipe_out);
+        pion_rc_dec(a0);
+        pion_rc_dec(a1);
+        pion_rc_dec(a2);
+        pion_rc_dec(argv_arr);
+    }
+#endif
+
+#if defined(__APPLE__) && !defined(PION_RT_MALLOC) && !defined(PION_TEST_HAS_SAN)
+    /* 4. macOS Deferred Reclaim regression gate: 20 rounds of varying 3..6 MiB
+     *    Array + String + fs_read_bytes must not accumulate Malloc Large (empty)
+     *    dirty pages (unpatched grows >160 MiB; patched stays ~0 MiB). */
+    uint64_t base_fp = 0;
+    for (int round = 0; round < 21; round++) {
+        size_t sz = (size_t)(3 + (round % 4)) * (1024u * 1024u) + (size_t)(round * 32768);
+        void *la = pion_arr_new(0, 0);
+        int64_t elems = (int64_t)(sz / sizeof(int64_t));
+        for (int64_t k = 0; k < elems; k++) {
+            pion_arr_push(la, k);
+        }
+        assert(pion_arr_get(la, elems - 1) == elems - 1);
+        pion_rc_dec(la);
+
+        PionString *ls = (PionString *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionString) + sz + 1u), PION_TAG_STRING, NULL);
+        ls->len = (int64_t)sz;
+        memset(ls->data, (int)(round & 0x7F), sz);
+        ls->data[sz] = '\0';
+        assert(ls->data[sz - 1] == (char)(round & 0x7F));
+        pion_rc_dec(ls);
+
+        int32_t fst = 0;
+        PionBytes *fr = (PionBytes *)pion_world_fs_read_strict(w, sp, 1, &fst);
+        assert(fst == 1 && fr && fr->len == file_sz);
+        pion_rc_dec(fr);
+
+        if (round == 0) {
+            base_fp = pion_test_apple_phys_footprint();
+        }
+    }
+    uint64_t end_fp = pion_test_apple_phys_footprint();
+    uint64_t delta_fp = end_fp > base_fp ? (end_fp - base_fp) : 0;
+    if (delta_fp > (24ULL << 20)) {
+        fprintf(stderr, "FAIL: macOS large-VM footprint grew by %.1f MiB (base=%.1f end=%.1f)\n",
+                (double)delta_fp / (1024.0 * 1024.0),
+                (double)base_fp / (1024.0 * 1024.0),
+                (double)end_fp / (1024.0 * 1024.0));
+        assert(delta_fp <= (24ULL << 20));
+    }
+    /* 5. Verify 4-slot best-fit (<=1.5x) hit, >1.5x miss, in-place realloc within
+     *    reused slot, 5th-slot LRU eviction, >16 MiB bypass, and pion_rt_trim() drain. */
+    {
+        pion_rt_trim();
+        /* 4 MiB freed -> 3 MiB alloc reuses same 4 MiB slot (<=1.5x best-fit). */
+        PionBytes *b4 = (PionBytes *)pion_bytes_new(4 * 1024 * 1024);
+        uint8_t *p4 = b4->data;
+        p4[0] = 0x33;
+        pion_rc_dec(b4);
+        PionBytes *b3 = (PionBytes *)pion_bytes_new(3 * 1024 * 1024);
+        assert(b3->data == p4);
+        assert(b3->data[0] == 0);
+        /* >1.5x miss: 6 MiB freed, 3 MiB alloc must NOT reuse the 6 MiB slot. */
+        PionBytes *b6 = (PionBytes *)pion_bytes_new(6 * 1024 * 1024);
+        uint8_t *p6 = b6->data;
+        pion_rc_dec(b6);
+        PionBytes *b3b = (PionBytes *)pion_bytes_new(3 * 1024 * 1024);
+        assert(b3b->data != p6);
+        pion_rc_dec(b3b);
+        pion_rc_dec(b3);
+
+        /* Reused larger cached slot followed by Array growth across >256 KiB tiers. */
+        pion_rt_trim();
+        PionBytes *seed4 = (PionBytes *)pion_bytes_new(4 * 1024 * 1024);
+        uint8_t *pseed = seed4->data;
+        pion_rc_dec(seed4);
+        PionArray *ga = (PionArray *)pion_arr_new(384 * 1024, 0); /* 3 MiB reuses 4 MiB slot */
+        assert((uint8_t *)ga->data == pseed);
+        for (int64_t k = 0; k < 448 * 1024; k++) { /* triggers 3 MiB -> 6 MiB grow */
+            pion_arr_push(ga, k * 3 + 1);
+        }
+        assert(pion_arr_get(ga, 0) == 1 && pion_arr_get(ga, 448 * 1024 - 1) == (448 * 1024 - 1) * 3 + 1);
+        pion_rc_dec(ga);
+
+        /* 5th-slot LRU eviction: push 5 distinct sizes, oldest (1 MiB) is evicted,
+         * 4 newest (2..5 MiB) stay cached. */
+        pion_rt_trim();
+        void *ptrs[5];
+        for (int i = 0; i < 5; i++) {
+            PionBytes *bi = (PionBytes *)pion_bytes_new((int64_t)(i + 1) * (1024 * 1024));
+            ptrs[i] = bi->data;
+            pion_rc_dec(bi);
+        }
+        PionBytes *hit2 = (PionBytes *)pion_bytes_new(2 * 1024 * 1024);
+        assert(hit2->data == ptrs[1]);
+        pion_rc_dec(hit2);
+
+        size_t big20 = (size_t)20u << 20;
+        PionString *s20 = (PionString *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionString) + big20 + 1u), PION_TAG_STRING, NULL);
+        s20->len = (int64_t)big20;
+        memset(s20->data, 0x5A, big20);
+        s20->data[big20] = '\0';
+        assert(s20->data[big20 - 1] == 0x5A);
+        pion_rc_dec(s20);
+        uint64_t pre_trim_fp = pion_test_apple_phys_footprint();
+        pion_rt_trim();
+        uint64_t post_trim_fp = pion_test_apple_phys_footprint();
+        assert(post_trim_fp <= pre_trim_fp + (2ULL << 20));
+        assert(post_trim_fp <= base_fp + (4ULL << 20));
+    }
+    printf("[PASS] large_vm_reclaim_and_mt (Apple footprint delta=%.2f MiB across 20x 3..6 MiB rounds + trim drain)\n",
+           (double)delta_fp / (1024.0 * 1024.0));
+#else
+    printf("[PASS] large_vm_reclaim_and_mt (300k Array + 600 KiB String/MT/take_bytes + 1.5 MiB fs_read)\n");
+#endif
+
+    (void)pion_world_fs_remove(w, sp);
+    pion_rc_dec(sp);
+    pion_rc_dec(w);
+    free(fbuf);
+    free(raw);
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -7612,6 +7848,7 @@ int main(int argc, char **argv) {
     test_w3_rt_refactors(argc, argv);
     test_mt_slab_exit_handoff();
     test_simd_no_fma_golden();
+    test_large_vm_reclaim_and_mt(argc, argv);
 
     if (run_bench) {
         run_slab_bench();

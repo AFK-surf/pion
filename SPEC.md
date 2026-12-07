@@ -420,7 +420,7 @@ stalls) until reused by other threads or returned to the OS by an explicit
 `pion_rt_trim()` call. Surviving free slots on partially-occupied pages remain
 on the trimming thread's local freelist. Pages with live objects,
 slots held by other threads, or an active cursor on another thread can stay
-mapped until another trim. Custom allocator overrides retain their ordinary
+mapped until another trim. On Apple targets (`__APPLE__`) with default VM slab allocation (no `PION_RT_MALLOC` override), allocations strictly larger than `256 KiB` (container backings, large managed objects such as `String`, and large file/pipe read buffers) use `mmap`/`munmap` with a bounded 4-slot (`<= 16 MiB`/slot, best-fit `<= 1.5x`) LRU reuse cache that is drained by `pion_rt_trim()`, keeping steady-state and varying-size churn fast while preventing freed large buffers from accumulating as dirty `Malloc Large (empty)` regions under `libmalloc` deferred reclaim. Custom allocator overrides retain their ordinary
 small-block caching policy. On Wasm32 (and
 native builds without the slab allocator), `pion_rt_trim` is a no-op (lowered
 on demand to a 2-byte pure-Wasm internal helper with zero imports, and also
