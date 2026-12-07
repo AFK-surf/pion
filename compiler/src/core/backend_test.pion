@@ -18375,3 +18375,162 @@ test "sig_feff_scan_fast: 3-segment alias early-exit and undo-log scope shadowin
   assert_true(stub.contains("// @pion-feff shadow_match_arm_then_mut|A|||a2\n"), "match arm shadow must restore xs:Array:\n" + stub)
   assert_true(stub.contains("// @pion-feff shadow_pure_read|||\n"), "pure read after block shadow must restore xs:Array and stay pure:\n" + stub)
 }
+
+///|
+test "p474: cross-pkg cold-source vs warm-pionstub inline gate parity & EMPTY_SPAN cwd-agnostic panic path" {
+  // 1. Cross-pkg non-inlinable `pub fn` (qualified return type like `plugin_sdk::done -> plugin_proto::InvokeResult`)
+  //    and medium-cost `pub struct` fn without `has_pub_opt_res` MUST NOT be inlined from cold source,
+  //    matching warm `.pionstub` byte-for-byte.
+  let proto_src =
+    #|pub enum InvRes {
+    #|  Ok(Int)
+    #|  Fail(String)
+    #|}
+  let proto_cr = check_source_files_full("p474_proto", ["lib.pion"], [proto_src])
+  assert_true(proto_cr.diagnostics.length() == 0, check_result_to_json(proto_cr.diagnostics))
+  let proto_stub_cr = check_source_files_full("p474_proto", ["p474_proto.pionstub"], [emit_pion_stub_ex(proto_cr.pkg, "", "")])
+  assert_true(proto_stub_cr.diagnostics.length() == 0, check_result_to_json(proto_stub_cr.diagnostics))
+
+  let sdk_src =
+    #|import "p474_proto" as pr
+    #|pub struct Pod4 { a : Int, b : Int, c : Int, d : Int }
+    #|pub fn done(v : Int) -> pr::InvRes { pr::InvRes::Ok(v + 1) }
+    #|pub fn fail(msg : String) -> pr::InvRes { pr::InvRes::Fail(msg) }
+    #|pub fn make_pod(x : Int) -> Pod4 {
+    #|  let a = x + 1 + 2 + 3
+    #|  let b = a + x + 4 + 5
+    #|  let c = b + a + 6 + 7
+    #|  let d = c + b + 8 + 9
+    #|  Pod4::{ a: a, b: b, c: c, d: d }
+    #|}
+    #|pub fn tiny_add(x : Int, y : Int) -> Int { x + y }
+  let sdk_src_cr = check_source_files_with_imports(
+    "p474_sdk",
+    ["lib.pion"],
+    [sdk_src],
+    [ImportedPkg::{ name: "p474_proto", tc: proto_cr.tc }],
+    true,
+  )
+  assert_true(sdk_src_cr.diagnostics.length() == 0, check_result_to_json(sdk_src_cr.diagnostics))
+  let sdk_stub = emit_pion_stub_ex(sdk_src_cr.pkg, "", "")
+  let sdk_stub_cr = check_source_files_with_imports(
+    "p474_sdk",
+    ["p474_sdk.pionstub"],
+    [sdk_stub],
+    [ImportedPkg::{ name: "p474_proto", tc: proto_stub_cr.tc }],
+    true,
+  )
+  assert_true(sdk_stub_cr.diagnostics.length() == 0, check_result_to_json(sdk_stub_cr.diagnostics))
+
+  // Verify `xpkg_fn_is_inlinable_tc` matches `xpkg_fn_is_inlinable` (`emit_pion_stub`) on every fn!
+  let sdk_syms = xpkg_pub_syms_from_pkg(sdk_src_cr.pkg)
+  for nm in ["done", "fail", "make_pod", "tiny_add"] {
+    match sdk_src_cr.tc.fns.get(nm) {
+      Some(fi) => assert_eq(xpkg_fn_is_inlinable_tc(sdk_src_cr.tc, fi.decl), xpkg_fn_is_inlinable(sdk_syms, fi.decl))
+      None => assert_true(false, "missing fn " + nm)
+    }
+  }
+  match sdk_src_cr.tc.fns.get("make_pod") {
+    Some(fi) => assert_true(!xpkg_fn_is_inlinable_tc(sdk_src_cr.tc, fi.decl), "make_pod must not be inlinable without has_pub_opt_res")
+    None => ()
+  }
+
+  let app_src =
+    #|import "p474_proto" as pr
+    #|import "p474_sdk" as sdk
+    #|pub fn run_demo(x : Int, tag : String) -> Int {
+    #|  let r = if x > 0 { sdk::done(x) } else { sdk::fail(tag) }
+    #|  let p = sdk::make_pod(x)
+    #|  let base = sdk::tiny_add(p.a, p.d)
+    #|  match r {
+    #|    pr::InvRes::Ok(n) if n > 0 => n + base
+    #|    pr::InvRes::Fail(s) => s.length() + base
+    #|    pr::InvRes::Ok(n) => n - base
+    #|  }
+    #|}
+  let app_src_cr = check_source_files_with_imports(
+    "p474_app",
+    ["src/main.pion"],
+    [app_src],
+    [
+      ImportedPkg::{ name: "p474_proto", tc: proto_cr.tc },
+      ImportedPkg::{ name: "p474_sdk", tc: sdk_src_cr.tc },
+    ],
+    true,
+  )
+  assert_true(app_src_cr.diagnostics.length() == 0, check_result_to_json(app_src_cr.diagnostics))
+  app_src_cr.tc.pkg_root = "/work/monoid/pion/examples/p474_app"
+  app_src_cr.tc.pkg_cwd = "/work/monoid"
+
+  let app_stub_cr = check_source_files_with_imports(
+    "p474_app",
+    ["src/main.pion"],
+    [app_src],
+    [
+      ImportedPkg::{ name: "p474_proto", tc: proto_stub_cr.tc },
+      ImportedPkg::{ name: "p474_sdk", tc: sdk_stub_cr.tc },
+    ],
+    true,
+  )
+  assert_true(app_stub_cr.diagnostics.length() == 0, check_result_to_json(app_stub_cr.diagnostics))
+  app_stub_cr.tc.pkg_root = "/work/m10982/pion/examples/p474_app"
+  app_stub_cr.tc.pkg_cwd = "/work/m10982"
+
+  // Sanitizer must never leak checkout dir basename on EMPTY_SPAN (`""` / `"."`).
+  let g_m = qbe_new_for_target_name(app_stub_cr.tc, true, false, false, "")
+  assert_eq(qbe_sanitize_source_path(g_m, ""), "")
+  assert_eq(qbe_sanitize_source_path(g_m, "."), "")
+
+  let ssa_src = emit_qbe_package_multi_entry(app_src_cr.pkg, app_src_cr.tc, true, false, [], true, "", false).ssa
+  let ssa_stub = emit_qbe_package_multi_entry(app_stub_cr.pkg, app_stub_cr.tc, true, false, [], true, "", false).ssa
+  assert_true(ssa_src == ssa_stub, "p474 cold-source (monoid) SSA != warm-pionstub (m10982) SSA (len " + ssa_src.length().to_string() + " vs " + ssa_stub.length().to_string() + ")")
+  assert_true(!ssa_stub.contains("m10982"), "checkout dir m10982 leaked into SSA")
+  assert_true(!ssa_stub.contains("monoid"), "checkout dir monoid leaked into SSA")
+  let apfx = "$pion_" + qbe_pkg_prefix_for("p474_app", true) + "fn_"
+  let f_demo = j2_extract_fn(ssa_stub, "export function w " + apfx + "run_demo(")
+  assert_true(f_demo.length() > 0 && f_demo.contains("fn_done(") && f_demo.contains("fn_fail(") && f_demo.contains("fn_make_pod("), "non-inlinable xpkg fns must stay calls:\n" + f_demo)
+  assert_true(!f_demo.contains("fn_tiny_add("), "inlinable xpkg tiny_add must still inline:\n" + f_demo)
+}
+
+///|
+test "p474: imported pub Option method must not flip has_pub_opt_res parity" {
+  let proto_src =
+    #|pub struct Bx { v : Int }
+    #|pub fn Bx::get(self : Bx) -> Option[Int] { Some(self.v) }
+    #|pub fn mk_bx(v : Int) -> Bx { Bx::{ v: v } }
+  let proto_cr = check_source_files_full("rv474_proto", ["lib.pion"], [proto_src])
+  assert_true(proto_cr.diagnostics.length() == 0, check_result_to_json(proto_cr.diagnostics))
+  let sdk_src =
+    #|import "rv474_proto" as pr
+    #|pub struct Pod4 { a : Int, b : Int, c : Int, d : Int }
+    #|pub fn make_pod(x : Int) -> Pod4 {
+    #|  let a = x + 1 + 2 + 3
+    #|  let b = a + x + 4 + 5
+    #|  let c = b + a + 6 + 7
+    #|  let d = c + b + 8 + 9
+    #|  Pod4::{ a: a, b: b, c: c, d: d }
+    #|}
+    #|pub fn peek(x : Int) -> Int {
+    #|  match pr::mk_bx(x).get() {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+  let sdk_src_cr = check_source_files_with_imports(
+    "rv474_sdk",
+    ["lib.pion"],
+    [sdk_src],
+    [ImportedPkg::{ name: "rv474_proto", tc: proto_cr.tc }],
+    true,
+  )
+  assert_true(sdk_src_cr.diagnostics.length() == 0, check_result_to_json(sdk_src_cr.diagnostics))
+  let sdk_syms = xpkg_pub_syms_from_pkg(sdk_src_cr.pkg)
+  match sdk_src_cr.tc.fns.get("make_pod") {
+    Some(fi) => {
+      let a = xpkg_fn_is_inlinable_tc(sdk_src_cr.tc, fi.decl)
+      let b = xpkg_fn_is_inlinable(sdk_syms, fi.decl)
+      assert_true(a == b && !a, "make_pod parity mismatch: tc=" + a.to_string() + " syms=" + b.to_string())
+    }
+    None => assert_true(false, "missing make_pod")
+  }
+}

@@ -2325,6 +2325,105 @@ if [ "$D7M_OUT" != "d7m=30" ]; then
   exit 1
 fi
 
-echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation + dynamic non-direct-obj work-stealing): OK"
+# -----------------------------------------------------------------------------
+# Contract D.8 (#474): multi-process concurrent cold CAS Wasm32 plugin parity
+# + checkout-directory-name independence (solo vs serial vs concurrent vs dir).
+# -----------------------------------------------------------------------------
+D8_DIR="$TMP_DIR/d8_p474"
+mkdir -p "$D8_DIR/monoid/sub/proto/src" "$D8_DIR/monoid/sub/sdk/src"
+cat > "$D8_DIR/monoid/sub/proto/pion.toml" <<'EOF'
+[package]
+name = "d8_proto"
+EOF
+cat > "$D8_DIR/monoid/sub/proto/src/lib.pion" <<'EOF'
+pub enum InvRes {
+  Ok(Int)
+  Fail(String)
+}
+EOF
+cat > "$D8_DIR/monoid/sub/sdk/pion.toml" <<'EOF'
+[package]
+name = "d8_sdk"
+
+[dependencies]
+d8_proto = { path = "../proto" }
+EOF
+cat > "$D8_DIR/monoid/sub/sdk/src/lib.pion" <<'EOF'
+import "d8_proto" as pr
+pub fn done(v : Int) -> pr::InvRes { pr::InvRes::Ok(v + 7) }
+pub fn fail(msg : String) -> pr::InvRes { pr::InvRes::Fail(msg) }
+pub fn helper1(x : Int) -> Int { x * 2 + 1 }
+pub fn helper2(x : Int) -> Int { x * 3 + 2 }
+EOF
+for _a in app_a app_b app_c; do
+  mkdir -p "$D8_DIR/monoid/sub/$_a/src"
+  cat > "$D8_DIR/monoid/sub/$_a/pion.toml" <<EOF
+[package]
+name = "d8_${_a}"
+
+[dependencies]
+d8_proto = { path = "../proto" }
+d8_sdk = { path = "../sdk" }
+EOF
+  cat > "$D8_DIR/monoid/sub/$_a/src/lib.pion" <<EOF
+import "d8_proto" as pr
+import "d8_sdk" as sdk
+
+pub extern "C" fn run_plugin(x : Int) -> Int {
+  let r = if x > 0 { sdk::done(x) } else { sdk::fail("${_a}") }
+  let h = sdk::helper1(x) + sdk::helper2(x)
+  match r {
+    pr::InvRes::Ok(v) if v > 0 => v + h
+    pr::InvRes::Fail(s) => s.length() + h
+    pr::InvRes::Ok(v) => v - h
+  }
+}
+EOF
+done
+cp -R "$D8_DIR/monoid" "$D8_DIR/m10982"
+
+d8_build() {
+  _log="${3}.log"
+  if ! (cd "$1" && PION_NO_WASM_OPT=1 PION_CACHE_DIR="$2" "$PIONC" build --release --target wasm32 --wasm-plugin --wasm-trap-panic --no-main -o "$3" "sub/$4") >"$_log" 2>&1; then
+    echo "FAIL [D.8-#474]: build failed for $4 in $1:" >&2
+    cat "$_log" >&2
+    return 1
+  fi
+  rm -f "$_log"
+}
+
+mkdir -p "$D8_DIR/out_solo" "$D8_DIR/out_ser" "$D8_DIR/out_m10982"
+for _a in app_a app_b app_c; do
+  d8_build "$D8_DIR/monoid" "$D8_DIR/cas_solo_$_a" "$D8_DIR/out_solo/$_a.wasm" "$_a"
+done
+for _a in app_a app_b app_c; do
+  d8_build "$D8_DIR/monoid" "$D8_DIR/cas_ser" "$D8_DIR/out_ser/$_a.wasm" "$_a"
+done
+for _a in app_c app_b app_a; do
+  d8_build "$D8_DIR/m10982" "$D8_DIR/cas_m10982" "$D8_DIR/out_m10982/$_a.wasm" "$_a"
+done
+for _r in 1 2 3; do
+  mkdir -p "$D8_DIR/out_par_$_r"
+  _pids=""
+  for _a in app_a app_b app_c; do
+    d8_build "$D8_DIR/monoid" "$D8_DIR/cas_par_$_r" "$D8_DIR/out_par_$_r/$_a.wasm" "$_a" &
+    _pids="$_pids $!"
+  done
+  for _p in $_pids; do wait "$_p"; done
+done
+for _a in app_a app_b app_c; do
+  for _d in out_ser out_m10982 out_par_1 out_par_2 out_par_3; do
+    if ! cmp -s "$D8_DIR/out_solo/$_a.wasm" "$D8_DIR/$_d/$_a.wasm"; then
+      echo "FAIL [D.8-#474]: $_a.wasm differs between out_solo and $_d" >&2
+      exit 1
+    fi
+  done
+  if grep -a -q "m10982" "$D8_DIR/out_m10982/$_a.wasm" || grep -a -q "monoid" "$D8_DIR/out_solo/$_a.wasm"; then
+    echo "FAIL [D.8-#474]: checkout directory name leaked into $_a.wasm" >&2
+    exit 1
+  fi
+done
+
+echo "Contract D (overlapped QBE workers build/test CAS parity + zero .o on error + slot-reservation livelock + cold/warm CAS hermeticity & loc/syms parity + canonical topo & entry CAS isolation + dynamic non-direct-obj work-stealing + multi-process cold CAS & cwd-agnostic Wasm32 parity): OK"
 
 echo "PASS: ws_parallel_build (Contract A, Contract B, Contract C & Contract D)"
