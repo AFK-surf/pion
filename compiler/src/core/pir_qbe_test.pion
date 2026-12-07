@@ -3925,3 +3925,123 @@ test "pir_step2_w2_qbe_pools_lazy_inline_ctx_and_sd_rewrite" {
   assert_eq(drv_l_starts_with("builtin::add", "builtin::"), true)
   assert_eq(drv_l_starts_with("short", "longer_prefix"), false)
 }
+
+///|
+test "wasm32_compact_stack_clo_and_box_helpers" {
+  let src =
+    #|struct Pair { a : Int; b : Double }
+    #|struct Tri { a : Int; b : Int; c : Int }
+    #|struct Quad { a : Int; b : Float; c : Int; d : Int }
+    #|struct Five { a : Int; b : Int; c : Int; d : Int; e : Int }
+    #|fn use_cb(cb : (Int) -> Int) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < 2 { acc = acc + cb(i); i = i + 1 }
+    #|  acc
+    #|}
+    #|fn use_pair(p : Pair) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < 2 { acc = acc + p.a + p.b.to_int(); i = i + 1 }
+    #|  acc
+    #|}
+    #|fn use_tri(t : Tri) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < 2 { acc = acc + t.a + t.b + t.c; i = i + 1 }
+    #|  acc
+    #|}
+    #|fn use_quad(q : Quad) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < 2 { acc = acc + q.a + q.b.to_int() + q.c + q.d; i = i + 1 }
+    #|  acc
+    #|}
+    #|fn use_five(f : Five) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < 2 { acc = acc + f.a + f.b + f.c + f.d + f.e; i = i + 1 }
+    #|  acc
+    #|}
+    #|fn use_opt(o : Option[Int]) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < 2 {
+    #|    acc = acc + match o { Some(v) => v; None => 0 }
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn run_all(a : Int, b : Int, c : Int, d : Int, e : Int) -> Int {
+    #|  let r1 = use_cb(fn(x : Int) -> Int { x + a })
+    #|  let r2 = use_cb(fn(x : Int) -> Int { x + a + b })
+    #|  let r3 = use_cb(fn(x : Int) -> Int { x + a + b + c })
+    #|  let r4 = use_cb(fn(x : Int) -> Int { x + a + b + c + d })
+    #|  let r5 = use_cb(fn(x : Int) -> Int { x + a + b + c + d + e })
+    #|  let rp = use_pair(Pair::{ a: a, b: 2.5 })
+    #|  let rt = use_tri(Tri::{ a: a, b: b, c: c })
+    #|  let rq = use_quad(Quad::{ a: a, b: 3.5f, c: c, d: d })
+    #|  let rf = use_five(Five::{ a: a, b: b, c: c, d: d, e: e })
+    #|  let ro = use_opt(Some(a + 7))
+    #|  r1 + r2 + r3 + r4 + r5 + rp + rt + rq + rf + ro
+    #|}
+  let cr = check_source_files_full("p_wasm_stk", ["p_wasm_stk.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  assert_true(!res_nat.ssa.contains("$__pion_rtw2_stk_"), "native must not emit __pion_rtw2_stk_*")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_clo1("), "wasm emits stk_clo1")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_clo2("), "wasm emits stk_clo2")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_clo3("), "wasm emits stk_clo3")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_clo4("), "wasm emits stk_clo4")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_box2("), "wasm emits stk_box2")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_box3("), "wasm emits stk_box3")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_box4("), "wasm emits stk_box4")
+  assert_true(res_wasm.ssa.contains("$__pion_rtw2_stk_hdr("), "wasm emits stk_hdr for 5-cap/5-field")
+  // Normal, --profile=alloc,rc (prof_mask=3), and --wasm-plugin (flags=3) all compile cleanly.
+  let noop_stage = fn(_ : String) -> Unit { () }
+  match emit_wasm_from_ssa_units_prof_flags_checked([res_wasm.ssa], false, 0, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "normal wasm compiles")
+    Err(e) => assert_true(false, "normal wasm failed: " + e)
+  }
+  match emit_wasm_from_ssa_units_prof_flags_checked([res_wasm.ssa], false, 3, 0, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "prof wasm compiles")
+    Err(e) => assert_true(false, "prof wasm failed: " + e)
+  }
+  match emit_wasm_from_ssa_units_prof_flags_checked([res_wasm.ssa], false, 0, 3, noop_stage) {
+    Ok(bs) => assert_true(bs.length() > 8, "plugin wasm compiles")
+    Err(e) => assert_true(false, "plugin wasm failed: " + e)
+  }
+  // User extern "C" (bodied export or #wasm_import, same-pkg or downstream cross-pkg)
+  // must reject the compiler-reserved `__pion_rtw2_` prefix at typecheck time.
+  let clash_bodied =
+    #|pub extern "C" fn u_c1(x : Int) -> Int = "__pion_rtw2_stk_clo1" { x + 1 }
+    #|pub extern "C" fn u_hdr(x : Int) -> Int = "__pion_rtw2_stk_hdr" { x + 2 }
+  let cr_cb = check_source_files_full("p_wasm_stk_clash_b", ["b.pion"], [clash_bodied])
+  assert_true(cr_cb.diagnostics.length() == 2, "bodied __pion_rtw2_* must fail typecheck: " + check_result_to_json(cr_cb.diagnostics))
+  assert_true(cr_cb.diagnostics[0].message.contains("reserved internal runtime prefix `__pion_rtw2_`"), cr_cb.diagnostics[0].message)
+  let clash_imp =
+    #|import "p_wasm_stk" as lib
+    #|#wasm_import("host", "f")
+    #|extern "C" fn u_imp(x : Int) -> Int = "__pion_rtw2_stk_box2"
+    #|pub fn run_xpkg(a : Int) -> Int { lib::run_all(a, 1, 2, 3, 4) + u_imp(a) }
+  let cr_ci = check_source_files_with_imports(
+    "p_wasm_stk_clash_i",
+    ["i.pion"],
+    [clash_imp],
+    [ImportedPkg::{ name: "p_wasm_stk", tc: cr.tc }],
+    true,
+  )
+  assert_true(cr_ci.diagnostics.length() == 1, "cross-pkg #wasm_import __pion_rtw2_* must fail typecheck: " + check_result_to_json(cr_ci.diagnostics))
+  assert_true(cr_ci.diagnostics[0].message.contains("reserved internal runtime prefix `__pion_rtw2_`"), cr_ci.diagnostics[0].message)
+  // Demangler classifies __pion_rtw2_stk_* as runtime_mem.
+  assert_eq(classify_symbol("__pion_rtw2_stk_hdr"), "runtime_mem")
+  assert_eq(classify_symbol("__pion_rtw2_stk_clo1"), "runtime_mem")
+  // Lock packed little-endian header word (shared_rc=1, tag=6, flags=3) for flat closure helpers.
+  let clo_hdr_word = (3L << 48) | (6L << 32) | 1L
+  assert_true(
+    wasm_rt_ssa_template("__pion_rtw2_stk_clo1").contains("storel " + clo_hdr_word.to_string() + ","),
+    "stk_clo1 packed header word must equal (3<<48)|(6<<32)|1",
+  )
+  assert_eq(classify_symbol("__pion_rtw2_stk_box3"), "runtime_mem")
+}

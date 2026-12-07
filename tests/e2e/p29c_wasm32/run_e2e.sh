@@ -7567,6 +7567,111 @@ const { pathToFileURL } = require("url");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$WSZ_DIR/w3b_clash.wasm" "$PION_WASM_RT" "$W3B_CLASH_NAT"
 
+# Regression 9a2: Compact Wasm32 stack-immortal helpers (__pion_rtw2_stk_hdr/clo1..4/box2..4)
+# across dev/release, --profile=alloc,rc, --wasm-plugin (0 imports), and extern "C" clash.
+cat > "$WSZ_DIR/w3b_stk.pion" <<'EOF'
+struct Pair { a : Int; b : Double }
+struct Quad { a : Int; b : Float; c : Int; d : String }
+struct Five { a : Int; b : Int; c : Int; d : Int; e : Int }
+fn apply_cb(cb : (Int) -> Int) -> Int {
+  let mut s = 0; let mut i = 0
+  while i < 2 { s = s + cb(3 + i); i = i + 1 }
+  s
+}
+fn sum_pair(p : Pair) -> Int {
+  let mut s = 0; let mut i = 0
+  while i < 2 { s = s + p.a + (p.b * 2.0).to_int(); i = i + 1 }
+  s
+}
+fn sum_quad(q : Quad) -> Int {
+  let mut s = 0; let mut i = 0
+  while i < 2 { s = s + q.a + (q.b * 2.0f).to_int() + q.c + q.d.length(); i = i + 1 }
+  s
+}
+fn sum_five(f : Five) -> Int {
+  let mut s = 0; let mut i = 0
+  while i < 2 { s = s + f.a + f.b + f.c + f.d + f.e; i = i + 1 }
+  s
+}
+fn unwrap_opt(o : Option[Int]) -> Int {
+  let mut s = 0; let mut i = 0
+  while i < 2 { s = s + match o { Some(v) => v; None => -1 }; i = i + 1 }
+  s
+}
+fn view_len(v : StrView) -> Int {
+  let mut s = 0; let mut i = 0
+  while i < 2 { s = s + v.length(); i = i + 1 }
+  s
+}
+
+pub extern "C" fn stk_probe(k : Int) -> Int {
+  let s = "ab" + k.to_string()
+  let mut acc = 0
+  let mut i = 0
+  while i < 4 {
+    let a = k + i
+    let b = k + 1
+    let c = k + 2
+    let d = k + 3
+    let e = k + 4
+    acc = acc + apply_cb(fn(x : Int) -> Int { x + a })
+    acc = acc + apply_cb(fn(x : Int) -> Int { x + a + b })
+    acc = acc + apply_cb(fn(x : Int) -> Int { x + a + b + c })
+    acc = acc + apply_cb(fn(x : Int) -> Int { x + a + b + c + d })
+    acc = acc + apply_cb(fn(x : Int) -> Int { x + a + b + c + d + e })
+    acc = acc + sum_pair(Pair::{ a: a, b: 3.5 })
+    acc = acc + sum_quad(Quad::{ a: a, b: 2.5f, c: c, d: s })
+    acc = acc + sum_five(Five::{ a: a, b: b, c: c, d: d, e: e })
+    acc = acc + unwrap_opt(Some(a + 9))
+    acc = acc + view_len(s.view(1, s.length()))
+    i = i + 1
+  }
+  acc
+}
+
+pub fn main(world : World) -> Int {
+  io_println(world, stk_probe(10).to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WSZ_CAS/w3b_stk_nat" "$PIONC" build "$WSZ_DIR/w3b_stk.pion" -o "$WSZ_DIR/w3b_stk_nat"
+W3B_STK_NAT="$("$WSZ_DIR/w3b_stk_nat")"
+PION_CACHE_DIR="$WSZ_CAS/w3b_stk_rel" "$PIONC" build --release --target wasm32 "$WSZ_DIR/w3b_stk.pion" -o "$WSZ_DIR/w3b_stk_rel.wasm"
+PION_CACHE_DIR="$WSZ_CAS/w3b_stk_prof" "$PIONC" build --target wasm32 --profile=alloc,rc "$WSZ_DIR/w3b_stk.pion" -o "$WSZ_DIR/w3b_stk_prof.wasm"
+sed '/^pub fn main(/,$d' "$WSZ_DIR/w3b_stk.pion" > "$WSZ_DIR/w3b_stk_plug.pion"
+PION_CACHE_DIR="$WSZ_CAS/w3b_stk_plug" "$PIONC" build --release --target wasm32 --wasm-plugin --no-main "$WSZ_DIR/w3b_stk_plug.pion" -o "$WSZ_DIR/w3b_stk_plug.wasm"
+for rt_path in "$PION_WASM_RT" "$PION_WASM_RT_WEB"; do
+  node -e '
+const fs = require("fs");
+const { pathToFileURL } = require("url");
+(async () => {
+  const [relWasm, profWasm, plugWasm, rtPath, natOut] = process.argv.slice(1);
+  const mod = await import(pathToFileURL(rtPath).href);
+  for (const [label, wp] of [["rel", relWasm], ["prof", profWasm]]) {
+    const bytes = fs.readFileSync(wp);
+    if (!WebAssembly.validate(bytes)) { console.error("FAIL w3b_stk invalid:", label); process.exit(1); }
+    let out = "";
+    const rt = mod.createPionRuntime({ print: (s) => { out += s; }, println: (s) => { out += s + "\n"; } });
+    const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
+    rt.bindExports(instance.exports);
+    const rc = instance.exports.main(0, 0n);
+    if (rc !== 0 || out.trim() !== natOut.trim()) {
+      console.error("FAIL w3b_stk parity:", label, rc, JSON.stringify(out), JSON.stringify(natOut));
+      process.exit(1);
+    }
+  }
+  const plugBytes = fs.readFileSync(plugWasm);
+  const plugMod = await WebAssembly.compile(plugBytes);
+  const imps = WebAssembly.Module.imports(plugMod);
+  if (imps.length !== 0) { console.error("FAIL w3b_stk plugin imports:", imps); process.exit(1); }
+  const plugInst = await WebAssembly.instantiate(plugMod, {});
+  const pv = plugInst.exports.stk_probe(10);
+  if (String(pv) !== natOut.trim()) { console.error("FAIL w3b_stk plugin:", pv, natOut); process.exit(1); }
+  console.log("  wasm_size_opts (compact __pion_rtw2_stk_* rel+prof+0-import-plugin " + rtPath.split("/").pop() + " val=" + pv + "): OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+' "$WSZ_DIR/w3b_stk_rel.wasm" "$WSZ_DIR/w3b_stk_prof.wasm" "$WSZ_DIR/w3b_stk_plug.wasm" "$rt_path" "$W3B_STK_NAT"
+done
+
 # Regression 9b: Wasm32 --profile=alloc,rc classifies compiler w_clo*/w_box* helpers
 # as `runtime_mem` (never `external`) while preserving same-named user `extern "C"` exports,
 # across both single-file and multi-package (including pre-warmed non-profiled CAS).

@@ -1182,9 +1182,9 @@ fn pir_emit_closure_val(
 ) -> QbeVal {
   let g = pe.g
   let fn_sym = pir_emit_closure_body(pe, params, ret_ty, caps, body, sp)
-  let env_obj = qbe_tmp(g)
   let cap_tparams = g.live_tparams
   if caps.length() == 0 && cap_tparams.length() == 0 {
+    let env_obj = qbe_tmp(g)
     let clo_tag = slice_str(fn_sym, 10, fn_sym.length())
     let env_sym = "$__pion_clo_env_" + g.pkg_prefix + clo_tag + "_hdr"
     g.clo_env_consts.push(
@@ -1200,47 +1200,58 @@ fn pir_emit_closure_val(
   }
   if is_noescape && cap_tparams.length() == 0 {
     let total = 24 + 8 * (1 + caps.length())
-    let hdr = qbe_tmp(g)
-    let p_rc = qbe_tmp(g)
-    let p_tag = qbe_tmp(g)
-    let p_flg = qbe_tmp(g)
-    let p_drp = qbe_tmp(g)
-    g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n storel 0, " + hdr + "\n")
-    g.fn_allocs.write_string(" " + p_rc + " =l add " + hdr + ", 8\n storew 1, " + p_rc + "\n")
-    g.fn_allocs.write_string(" " + p_tag + " =l add " + hdr + ", 12\n storeh 6, " + p_tag + "\n")
-    g.fn_allocs.write_string(" " + p_flg + " =l add " + hdr + ", 14\n storeh 3, " + p_flg + "\n")
-    g.fn_allocs.write_string(" " + p_drp + " =l add " + hdr + ", 16\n storel 0, " + p_drp + "\n")
-    g.fn_allocs.write_string(" " + env_obj + " =l add " + hdr + ", 24\n storel " + fn_sym + ", " + env_obj + "\n")
-    // Store borrowed capture words (0 `pion_rc_inc`, 0 `pion_rc_dec`).
-    // Pin each captured anchor so it cannot be moved away while the stack
-    // closure is live in this scope.
+    let nat_obj = if !g.target_wasm {
+      let o = pir_alloc_stack_immortal_obj(g, 8 * (1 + caps.length()), 6, 3)
+      g.fn_allocs.write_string(" storel " + fn_sym + ", " + o + "\n")
+      o
+    } else { "" }
+    let cap_lvs : Array[String] = []
     let mut ci = 0
     while ci < caps.length() {
       let (cname, cty) = caps[ci]
       let lv = if g.boxed_mut_vars.contains(cname) {
-        let s = pir_get_slot(pe, cname, TString)
         let cp = qbe_tmp(g)
-        qbe_emit3(g, cp, " =l loadl ", s)
+        qbe_emit3(g, cp, " =l loadl ", pir_get_slot(pe, cname, TString))
         cp
       } else {
         let anc = pe.borrow_anchors.get(cname).unwrap_or(cname)
-        if anc.length() > 0 && !starts_with_str(anc, "__") {
-          pe.pinned_borrow_anchors.set(anc, true)
-        }
-        let cv = pir_emit_expr_borrowed(pe, LVar(cname, cty), [])
-        qbe_as_l(g, qval(qbe_coerce_val(g, cv, cty), cty))
+        if anc.length() > 0 && !starts_with_str(anc, "__") { pe.pinned_borrow_anchors.set(anc, true) }
+        qbe_as_l(g, qval(qbe_coerce_val(g, pir_emit_expr_borrowed(pe, LVar(cname, cty), []), cty), cty))
       }
-      let p = qbe_tmp(g)
-      let off = (ci + 1) * 8
-      qbe_emit5(g, p, " =l add ", env_obj, ", ", off.to_string())
-      qbe_emit4(g, "storel ", lv, ", ", p)
+      if !g.target_wasm {
+        let p = qbe_tmp(g)
+        qbe_emit5(g, p, " =l add ", nat_obj, ", ", ((ci + 1) * 8).to_string())
+        qbe_emit4(g, "storel ", lv, ", ", p)
+      } else { cap_lvs.push(lv) }
       ci = ci + 1
     }
-    g.immortal_regs.set(env_obj, true)
-    return qval(env_obj, fn_ty)
+    if !g.target_wasm { g.immortal_regs.set(nat_obj, true); return qval(nat_obj, fn_ty) }
+    if caps.length() >= 1 && caps.length() <= 4 {
+      let hdr = qbe_tmp(g)
+      let env_obj = qbe_tmp(g)
+      g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n")
+      let mut cs = env_obj + " =l call $__pion_rtw2_stk_clo" + caps.length().to_string() + "(l " + hdr + ", l " + fn_sym
+      ci = 0
+      while ci < cap_lvs.length() { cs = cs + ", l " + cap_lvs[ci]; ci = ci + 1 }
+      qbe_emit(g, cs + ")")
+      g.immortal_regs.set(env_obj, true)
+      return qval(env_obj, fn_ty)
+    }
+    let obj = pir_alloc_stack_immortal_obj(g, 8 * (1 + caps.length()), 6, 3)
+    qbe_emit4(g, "storel ", fn_sym, ", ", obj)
+    ci = 0
+    while ci < cap_lvs.length() {
+      let p = qbe_tmp(g)
+      qbe_emit5(g, p, " =l add ", obj, ", ", ((ci + 1) * 8).to_string())
+      qbe_emit4(g, "storel ", cap_lvs[ci], ", ", p)
+      ci = ci + 1
+    }
+    g.immortal_regs.set(obj, true)
+    return qval(obj, fn_ty)
   }
 
   // Escaping heap closure.
+  let env_obj = qbe_tmp(g)
   let n_slots = 1 + caps.length() + cap_tparams.length()
   let cap_drop_tys : Array[Ty] = []
   let mut ci = 0

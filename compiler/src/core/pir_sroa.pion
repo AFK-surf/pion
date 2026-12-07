@@ -1470,58 +1470,64 @@ fn pir_collect_noescape_local_aggs(
 }
 
 ///|
-/// Emits a 24-byte immortal stack object header in `@start` (`g.fn_allocs`)
-/// with `rc = 1`, `tag`, `flags` (`11` = `PION_FLAG_IMMORTAL | PION_FLAG_FROZEN |
-/// PION_FLAG_DEEP_FROZEN` for POD aggregates with 0 RC fields, `3` otherwise),
-/// `drop = 0`, returning the payload pointer `%obj = %hdr + 24`.
+/// Emits a 24-byte immortal stack object header with `rc = 1`, `tag`, `flags`
+/// (`11` = `PION_FLAG_IMMORTAL | PION_FLAG_FROZEN | PION_FLAG_DEEP_FROZEN` for
+/// POD aggregates with 0 RC fields, `3` otherwise), `drop = 0`, returning `%obj = %hdr + 24`.
 fn pir_alloc_stack_immortal_obj(g : QbeGen, payload_sz : Int, tag : Int, flags : Int) -> String {
   let total = 24 + payload_sz
   let hdr = qbe_tmp(g)
+  if g.target_wasm {
+    let obj = qbe_tmp(g)
+    let tf = (tag & 65535) | ((flags & 65535) << 16)
+    g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n")
+    qbe_emit(g, obj + " =l call $__pion_rtw2_stk_hdr(l " + hdr + ", w " + tf.to_string() + ")")
+    return obj
+  }
   let p_rc = qbe_tmp(g)
   let p_tag = qbe_tmp(g)
   let p_flg = qbe_tmp(g)
   let p_drp = qbe_tmp(g)
   let obj = qbe_tmp(g)
-  g.fn_allocs.write_string(" ")
-  g.fn_allocs.write_string(hdr)
-  g.fn_allocs.write_string(" =l alloc8 ")
-  g.fn_allocs.write_string(total.to_string())
-  g.fn_allocs.write_string("\n storel 0, ")
-  g.fn_allocs.write_string(hdr)
-  g.fn_allocs.write_string("\n ")
-  g.fn_allocs.write_string(p_rc)
-  g.fn_allocs.write_string(" =l add ")
-  g.fn_allocs.write_string(hdr)
-  g.fn_allocs.write_string(", 8\n storew 1, ")
-  g.fn_allocs.write_string(p_rc)
-  g.fn_allocs.write_string("\n ")
-  g.fn_allocs.write_string(p_tag)
-  g.fn_allocs.write_string(" =l add ")
-  g.fn_allocs.write_string(hdr)
-  g.fn_allocs.write_string(", 12\n storeh ")
-  g.fn_allocs.write_string(tag.to_string())
-  g.fn_allocs.write_string(", ")
-  g.fn_allocs.write_string(p_tag)
-  g.fn_allocs.write_string("\n ")
-  g.fn_allocs.write_string(p_flg)
-  g.fn_allocs.write_string(" =l add ")
-  g.fn_allocs.write_string(hdr)
-  g.fn_allocs.write_string(", 14\n storeh ")
-  g.fn_allocs.write_string(flags.to_string())
-  g.fn_allocs.write_string(", ")
-  g.fn_allocs.write_string(p_flg)
-  g.fn_allocs.write_string("\n ")
-  g.fn_allocs.write_string(p_drp)
-  g.fn_allocs.write_string(" =l add ")
-  g.fn_allocs.write_string(hdr)
-  g.fn_allocs.write_string(", 16\n storel 0, ")
-  g.fn_allocs.write_string(p_drp)
-  g.fn_allocs.write_string("\n ")
-  g.fn_allocs.write_string(obj)
-  g.fn_allocs.write_string(" =l add ")
-  g.fn_allocs.write_string(hdr)
-  g.fn_allocs.write_string(", 24\n")
+  g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n storel 0, " + hdr + "\n")
+  g.fn_allocs.write_string(" " + p_rc + " =l add " + hdr + ", 8\n storew 1, " + p_rc + "\n")
+  g.fn_allocs.write_string(" " + p_tag + " =l add " + hdr + ", 12\n storeh " + tag.to_string() + ", " + p_tag + "\n")
+  g.fn_allocs.write_string(" " + p_flg + " =l add " + hdr + ", 14\n storeh " + flags.to_string() + ", " + p_flg + "\n")
+  g.fn_allocs.write_string(" " + p_drp + " =l add " + hdr + ", 16\n storel 0, " + p_drp + "\n")
+  g.fn_allocs.write_string(" " + obj + " =l add " + hdr + ", 24\n")
   obj
+}
+
+///|
+fn pir_emit_wasm_stk_box(g : QbeGen, tag : Int, flags : Int, lvals : Array[String]) -> String {
+  let n = lvals.length()
+  let hdr = qbe_tmp(g)
+  let obj = qbe_tmp(g)
+  let tf = (tag & 65535) | ((flags & 65535) << 16)
+  g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + (24 + n * 8).to_string() + "\n")
+  let mut call_s = obj + " =l call $__pion_rtw2_stk_box" + n.to_string() + "(l " + hdr + ", w " + tf.to_string()
+  let mut i = 0
+  while i < n { call_s = call_s + ", l " + lvals[i]; i = i + 1 }
+  qbe_emit(g, call_s + ")")
+  obj
+}
+
+///|
+fn pir_emit_stack_fields_obj(g : QbeGen, tag : Int, flg : Int, vals : Array[String], tys : Array[Ty]) -> String {
+  let n = vals.length()
+  if g.target_wasm && n >= 2 && n <= 4 {
+    let lvals : Array[String] = []
+    let mut i = 0
+    while i < n { lvals.push(qbe_as_l(g, qval(vals[i], tys[i]))); i = i + 1 }
+    return pir_emit_wasm_stk_box(g, tag, flg, lvals)
+  }
+  let o = pir_alloc_stack_immortal_obj(g, if n == 0 { 8 } else { n * 8 }, tag, flg)
+  let mut i = 0
+  while i < n {
+    let fp = if i == 0 { o } else { let t = qbe_tmp(g); qbe_emit5(g, t, " =l add ", o, ", ", (i * 8).to_string()); t }
+    qbe_store_heap_slot(g, vals[i], fp, tys[i])
+    i = i + 1
+  }
+  o
 }
 
 ///|
@@ -1626,20 +1632,8 @@ fn pir_emit_stack_agg_val(
                 )
                 i = i + 1
               }
-              let payload_sz = if n_fields == 0 { 8 } else { n_fields * 8 }
-              let obj = pir_alloc_stack_immortal_obj(g, payload_sz, 4, if is_pod { 11 } else { 3 })
-              i = 0
-              while i < n_fields {
-                let fp = if i == 0 {
-                  obj
-                } else {
-                  let t = qbe_tmp(g)
-                  qbe_emit5(g, t, " =l add ", obj, ", ", (i * 8).to_string())
-                  t
-                }
-                qbe_store_heap_slot(g, vals[i], fp, sinfo.field_tys[i])
-                i = i + 1
-              }
+              let flg = if is_pod { 11 } else { 3 }
+              let obj = pir_emit_stack_fields_obj(g, 4, flg, vals, sinfo.field_tys)
               g.immortal_regs.set(obj, true)
               qval(obj, ty)
             }
@@ -1661,19 +1655,8 @@ fn pir_emit_stack_agg_val(
             vals.push(pir_emit_stack_agg_field(pe, elems[i], etys[i], use_call_temps, call_temps))
             i = i + 1
           }
-          let obj = pir_alloc_stack_immortal_obj(g, n * 8, 4, if is_pod { 11 } else { 3 })
-          i = 0
-          while i < n {
-            let fp = if i == 0 {
-              obj
-            } else {
-              let t = qbe_tmp(g)
-              qbe_emit5(g, t, " =l add ", obj, ", ", (i * 8).to_string())
-              t
-            }
-            qbe_store_heap_slot(g, vals[i], fp, etys[i])
-            i = i + 1
-          }
+          let flg = if is_pod { 11 } else { 3 }
+          let obj = pir_emit_stack_fields_obj(g, 4, flg, vals, etys)
           g.immortal_regs.set(obj, true)
           qval(obj, ty)
         }
@@ -1684,13 +1667,17 @@ fn pir_emit_stack_agg_val(
         TOption(inner) => {
           let preg = pir_emit_stack_agg_field(pe, args[0], inner, use_call_temps, call_temps)
           let pl = qbe_as_l(g, qval(preg, inner))
-          let obj = pir_alloc_stack_immortal_obj(g, 16, 5, if !pir_needs_rc(g, inner) { 11 } else { 3 })
-          g.fn_allocs.write_string(" storel 1, ")
-          g.fn_allocs.write_string(obj)
-          g.fn_allocs.write_string("\n")
-          let p1 = qbe_tmp(g)
-          qbe_emit4(g, p1, " =l add ", obj, ", 8")
-          qbe_emit4(g, "storel ", pl, ", ", p1)
+          let flg = if !pir_needs_rc(g, inner) { 11 } else { 3 }
+          let obj = if g.target_wasm {
+            pir_emit_wasm_stk_box(g, 5, flg, ["1", pl])
+          } else {
+            let o = pir_alloc_stack_immortal_obj(g, 16, 5, flg)
+            g.fn_allocs.write_string(" storel 1, " + o + "\n")
+            let p1 = qbe_tmp(g)
+            qbe_emit4(g, p1, " =l add ", o, ", 8")
+            qbe_emit4(g, "storel ", pl, ", ", p1)
+            o
+          }
           g.immortal_regs.set(obj, true)
           qval(obj, ty)
         }
