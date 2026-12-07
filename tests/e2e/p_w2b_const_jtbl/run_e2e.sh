@@ -138,18 +138,68 @@ for M in dev release; do
   fi
 done
 
-"$PIONC" build --release --emit-ssa "$TMP_DIR/rel.ssa" -o "$TMP_DIR/n_ssa" "$TMP_DIR/app/src"
-grep -q 'data \$pion_const_DF = align 8 { l -1 }' "$TMP_DIR/rel.ssa" || { echo "FAIL: DF not static l -1"; exit 1; }
+# Warm CAS (populated by n_release above without .ssa) + pion.toml package dir must still emit SSA & link!
+"$PIONC" build --release --emit-ssa "$TMP_DIR/rel.ssa" -o "$TMP_DIR/n_ssa" "$TMP_DIR/app"
+[ -s "$TMP_DIR/rel.ssa" ] || { echo "FAIL: --emit-ssa on pion.toml dir did not write rel.ssa"; exit 1; }
+"$TMP_DIR/n_ssa" > "$TMP_DIR/o_ssa.txt"
+diff -u "$TMP_DIR/expected.txt" "$TMP_DIR/o_ssa.txt"
+grep -q 'data \$pion_pkg_w2badv_const_DF = align 8 { l -1 }' "$TMP_DIR/rel.ssa" || { echo "FAIL: DF not static l -1"; exit 1; }
 for fn in d_byte d_i8 d_u2; do
-  body=$(awk -v f="\$pion_fn_${fn}(" 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")
+  body=$(awk -v f="\$pion_pkg_w2badv_fn_${fn}(" 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")
   echo "$body" | grep -q 'jtbl ' || { echo "FAIL: $fn missing jtbl"; exit 1; }
-  echo "$body" | grep -q '\$pion_const_' && { echo "FAIL: $fn loaded global const"; exit 1; }
+  echo "$body" | grep -q '\$pion_pkg_w2badv_const_' && { echo "FAIL: $fn loaded global const"; exit 1; }
 done
-body_der=$(awk -v f='$pion_fn_d_der(' 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")
+body_der=$(awk -v f='$pion_pkg_w2badv_fn_d_der(' 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")
 [ -n "$body_der" ] || { echo "FAIL: d_der missing from SSA"; exit 1; }
-echo "$body_der" | grep -q '\$pion_const_' && { echo "FAIL: d_der loaded global const"; exit 1; }
-body_257=$(awk -v f='$pion_fn_d_257(' 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")
+echo "$body_der" | grep -q '\$pion_pkg_w2badv_const_' && { echo "FAIL: d_der loaded global const"; exit 1; }
+body_257=$(awk -v f='$pion_pkg_w2badv_fn_d_257(' 'index($0, "function") > 0 && index($0, f) > 0 {p=1} p {print} p && /^}/ {p=0}' "$TMP_DIR/rel.ssa")
 [ -n "$body_257" ] || { echo "FAIL: d_257 missing from SSA"; exit 1; }
 echo "$body_257" | grep -q 'jtbl ' && { echo "FAIL: d_257 emitted jtbl for span 257"; exit 1; }
+
+# Multi-package workspace native --emit-ssa / --emit-asm (cold, warm HIT, warm-without-SSA re-emit, & wasm32 --emit-asm reject)
+mkdir -p "$TMP_DIR/ws/dep/src" "$TMP_DIR/ws/ws_app/src"
+cat > "$TMP_DIR/ws/dep/pion.toml" <<'EOF'
+[package]
+name = "wdep"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/ws/dep/src/lib.pion" <<'EOF'
+pub fn dep_magic(x : Int) -> Int { x * 3 + 7 }
+EOF
+cat > "$TMP_DIR/ws/ws_app/pion.toml" <<'EOF'
+[package]
+name = "wapp"
+version = "0.1.0"
+
+[dependencies]
+wdep = { path = "../dep" }
+EOF
+cat > "$TMP_DIR/ws/ws_app/src/main.pion" <<'EOF'
+import "wdep"
+pub fn app_magic(x : Int) -> Int { wdep::dep_magic(x) + 1 }
+pub fn main(world : World) -> Int {
+  io_println(world, app_magic(10).to_string())
+  0
+}
+EOF
+WS_CAS="$TMP_DIR/ws_cas"
+mkdir -p "$WS_CAS"
+PION_CACHE_DIR="$WS_CAS" "$PIONC" build --release -o "$TMP_DIR/ws_bin0" "$TMP_DIR/ws/ws_app"
+[ "$("$TMP_DIR/ws_bin0")" = "38" ] || { echo "FAIL: ws_bin0 output"; exit 1; }
+PION_CACHE_DIR="$WS_CAS" "$PIONC" build --release --emit-ssa "$TMP_DIR/ws_re.ssa" --emit-asm "$TMP_DIR/ws_re.s" "$TMP_DIR/ws/ws_app"
+[ -s "$TMP_DIR/ws_re.ssa" ] && [ -s "$TMP_DIR/ws_re.s" ] || { echo "FAIL: workspace --emit-ssa/--emit-asm missing output"; exit 1; }
+grep -q 'dep_magic' "$TMP_DIR/ws_re.ssa" && grep -q 'app_magic' "$TMP_DIR/ws_re.ssa" || { echo "FAIL: workspace SSA missing dep/app symbols"; exit 1; }
+grep -q 'dep_magic' "$TMP_DIR/ws_re.s" && grep -q 'app_magic' "$TMP_DIR/ws_re.s" || { echo "FAIL: workspace ASM missing dep/app symbols"; exit 1; }
+PION_CACHE_DIR="$WS_CAS" "$PIONC" build --release --emit-ssa "$TMP_DIR/ws_hit.ssa" --emit-asm "$TMP_DIR/ws_hit.s" "$TMP_DIR/ws/ws_app"
+cmp -s "$TMP_DIR/ws_re.ssa" "$TMP_DIR/ws_hit.ssa" || { echo "FAIL: warm HIT workspace SSA differs"; exit 1; }
+cmp -s "$TMP_DIR/ws_re.s" "$TMP_DIR/ws_hit.s" || { echo "FAIL: warm HIT workspace ASM differs"; exit 1; }
+for f in "$TMP_DIR"/ws_re.s.tmp.* "$TMP_DIR"/ws_hit.s.tmp.*; do
+  [ -e "$f" ] && { echo "FAIL: leaked temp asm file $f"; exit 1; }
+done
+if PION_CACHE_DIR="$WS_CAS" "$PIONC" build --target wasm32 --emit-asm "$TMP_DIR/wasm_bad.s" "$TMP_DIR/ws/ws_app" 2>/dev/null; then
+  echo "FAIL: --target wasm32 --emit-asm must fail" >&2
+  exit 1
+fi
+[ ! -e "$TMP_DIR/wasm_bad.s" ] || { echo "FAIL: wasm_bad.s must not exist"; exit 1; }
 
 echo "[PASS] p_w2b_const_jtbl"

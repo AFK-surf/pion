@@ -15558,6 +15558,7 @@ struct DrvWsBuilt {
   root_checked : Option[CheckedPackage]
   obj_paths : Array[String]
   syms_paths : Array[String]
+  ssa_paths : Array[String]
   dep_pkg_names : Array[String]
   link_key : String
   link_opts : DrvLinkOpts
@@ -19846,6 +19847,7 @@ fn drv_ws_run_dag(
   qbe_overlap_opt : Option[DrvWsQbeOverlap],
   init_symbol~ : String = "",
   use_ext_simd~ : Bool = false,
+  force_keep_ssa~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
   drv_ws_run_dag_ex(
     world,
@@ -19872,6 +19874,7 @@ fn drv_ws_run_dag(
     qbe_overlap_opt,
     init_symbol=init_symbol,
     use_ext_simd=use_ext_simd,
+    force_keep_ssa=force_keep_ssa,
   )
 }
 
@@ -19901,6 +19904,7 @@ fn drv_ws_run_dag_ex(
   qbe_overlap_opt : Option[DrvWsQbeOverlap],
   init_symbol~ : String = "",
   use_ext_simd~ : Bool = false,
+  force_keep_ssa~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
   let stage_root = cache_dir + "/ws_stage"
   drv_cleanup_stale_ws_stages(world, stage_root)
@@ -19916,7 +19920,7 @@ fn drv_ws_run_dag_ex(
   let trans_dep_names = trans.names
   let pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
   let j2_mask = drv_j2_disable_mask(world) | (if !is_wasm && use_ext_simd { 256 } else { 0 })
-  let keep_native_ssa = drv_keep_native_ssa(world)
+  let keep_native_ssa = force_keep_ssa || drv_keep_native_ssa(world)
   let ssa_tmp_tag = if !is_wasm && !keep_native_ssa {
     drv_tmp_tag(world, if is_lib_only { "test_ssa" } else { "nat_ssa" })
   } else {
@@ -20403,7 +20407,7 @@ fn drv_ws_run_dag_ex(
   }
 
   let batch_pin_ready_wave = fn() -> Unit {
-    if ready_queue.length() < 2 || (!is_wasm && pin.lock_handle < 0L) {
+    if ready_queue.length() < 2 || (!is_wasm && (pin.lock_handle < 0L || keep_native_ssa)) {
       return
     }
     // Once the head of `ready_queue` has been checked, defer batching any
@@ -20532,7 +20536,13 @@ fn drv_ws_run_dag_ex(
         }
         if already_pinned_ok ||
           (cas_hit_files_present(key, primary_path, sig_path, stub_path) &&
-            drv_cas_pin_and_verify(world, cache_dir, pin, [key], [primary_path])) {
+            drv_cas_pin_and_verify(
+              world,
+              cache_dir,
+              pin,
+              [key],
+              if !is_wasm && keep_native_ssa { [primary_path, ssa_path] } else { [primary_path] },
+            )) {
           let eff_primary = if !is_wasm && pin.lock_handle < 0L {
             match drv_read_chunk_meta(world, cache_dir, key) {
               Some((exp_sz, exp_sha)) =>
@@ -22287,6 +22297,8 @@ fn drv_build_workspace_objects_entry(
   allow_split~ : Bool = true,
   init_symbol~ : String = "",
   will_link~ : Bool = true,
+  force_keep_ssa~ : Bool = false,
+  skip_link_inputs~ : Bool = false,
 ) -> Result[DrvWsBuilt, String] {
   let ws = match drv_load_workspace_opts_target(
     world,
@@ -22318,6 +22330,8 @@ fn drv_build_workspace_objects_entry(
     allow_split=allow_split,
     init_symbol=init_symbol,
     will_link=will_link,
+    force_keep_ssa=force_keep_ssa,
+    skip_link_inputs=skip_link_inputs,
   )
 }
 
@@ -23144,6 +23158,8 @@ fn drv_build_nodes_objects_entry(
   allow_split~ : Bool = true,
   init_symbol~ : String = "",
   will_link~ : Bool = true,
+  force_keep_ssa~ : Bool = false,
+  skip_link_inputs~ : Bool = false,
 ) -> Result[DrvWsBuilt, String] {
   if root_tests && nodes.length() > 0 {
     // The root package is pushed last by the DFS; it is never CAS-cached here.
@@ -23181,9 +23197,11 @@ fn drv_build_nodes_objects_entry(
   let _ = fs_mkdir_p(world, cache_dir + "/bin")
 
   let qbe_target = drv_pick_target(world, target_override)
-  match drv_check_android_toolchain(world, qbe_target) {
-    Err(e) => return Err(e)
-    Ok(_) => ()
+  if !skip_link_inputs {
+    match drv_check_android_toolchain(world, qbe_target) {
+      Err(e) => return Err(e)
+      Ok(_) => ()
+    }
   }
   let qbe_bin = drv_resolve_qbe_bin(world)
   let rt_lib = match drv_resolve_rt_lib_for_pinned_ex(world, qbe_target, sysroot, false, pin, false) {
@@ -23204,7 +23222,7 @@ fn drv_build_nodes_objects_entry(
     io_eprintln(world, "[cas-topo] prod-only fallback: dev_deps prod topo_sort fell back to caller order")
   }
   debug_assert(!trans.prod_fallback, "prod-only topo_sort must succeed for acyclic graph")
-  let keep_native_ssa = drv_keep_native_ssa(world)
+  let keep_native_ssa = force_keep_ssa || drv_keep_native_ssa(world)
   let ssa_stage = if keep_native_ssa && !(direct_obj && allow_split) {
     WsStageHandle::{ dir: "", lock_fd: -1L }
   } else {
@@ -23246,6 +23264,7 @@ fn drv_build_nodes_objects_entry(
     qbe_overlap_opt,
     init_symbol=init_symbol,
     use_ext_simd=use_ext_simd,
+    force_keep_ssa=force_keep_ssa,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
@@ -23344,19 +23363,20 @@ fn drv_build_nodes_objects_entry(
   let file_hash_memo : Map[String, String] = Map([])
   let absent_memo : Map[String, Bool] = Map([])
   let mut has_local_cstub = false
+  if !skip_link_inputs {
     let cstub_objs : Array[String] = []
     let cstub_keys : Array[String] = []
-  match drv_compile_ws_c_sources(
+    match drv_compile_ws_c_sources(
       world,
-    nodes,
-    topo.order,
+      nodes,
+      topo.order,
       qbe_target,
       sysroot,
       need_pic,
       release,
       rt_lib,
       cache_dir,
-    jobs,
+      jobs,
       trace_cas,
       cc_ver_cache,
       file_hash_memo,
@@ -23384,38 +23404,39 @@ fn drv_build_nodes_objects_entry(
       link_key_sb.write_string(cstub_keys[ci])
       ci = ci + 1
     }
-  k = 0
-  while k < n {
-    let node = nodes[topo.order[k]]
-    drv_collect_node_link_opts(node, qbe_target, ws_link_opts)
-    let rc_objs : Array[String] = []
-    let rc_keys : Array[String] = []
-    match drv_compile_pkg_rc_sources(
-      world,
-      node,
-      qbe_target,
-      cache_dir,
-      trace_cas,
-      file_hash_memo,
-      rc_objs,
-      rc_keys,
-      cstub_new_keys,
-      cstub_new_sizes,
-      pin,
-      false,
-      false,
-    ) {
-      Err(e) => return Err(e)
-      Ok(_) => ()
+    k = 0
+    while k < n {
+      let node = nodes[topo.order[k]]
+      drv_collect_node_link_opts(node, qbe_target, ws_link_opts)
+      let rc_objs : Array[String] = []
+      let rc_keys : Array[String] = []
+      match drv_compile_pkg_rc_sources(
+        world,
+        node,
+        qbe_target,
+        cache_dir,
+        trace_cas,
+        file_hash_memo,
+        rc_objs,
+        rc_keys,
+        cstub_new_keys,
+        cstub_new_sizes,
+        pin,
+        false,
+        false,
+      ) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+      let mut rci = 0
+      while rci < rc_objs.length() {
+        push_unique_lib(ws_link_opts.objects, rc_objs[rci])
+        link_key_sb.write_string(":rc:")
+        link_key_sb.write_string(rc_keys[rci])
+        rci = rci + 1
+      }
+      k = k + 1
     }
-    let mut rci = 0
-    while rci < rc_objs.length() {
-      push_unique_lib(ws_link_opts.objects, rc_objs[rci])
-      link_key_sb.write_string(":rc:")
-      link_key_sb.write_string(rc_keys[rci])
-      rci = rci + 1
-    }
-    k = k + 1
   }
   let _ = drv_cas_pin_flush(world, pin)
   if cstub_new_keys.length() > 0 {
@@ -23437,11 +23458,23 @@ fn drv_build_nodes_objects_entry(
       ski = ski + 1
     }
   }
+  let ssa_paths : Array[String] = []
+  if keep_native_ssa {
+    k = 0
+    while k < n {
+      let is_entry = k == n - 1
+      if !(is_entry && !include_entry) && dag.pkg_ssa_paths[k].length() > 0 {
+        ssa_paths.push(dag.pkg_ssa_paths[k])
+      }
+      k = k + 1
+    }
+  }
   Ok(DrvWsBuilt::{
     root_pkg_name: root_pkg_name,
     root_checked: root_checked,
     obj_paths: obj_paths,
     syms_paths: syms_paths,
+    ssa_paths: ssa_paths,
     dep_pkg_names: dep_pkg_names,
     link_key: sha256_hex(link_key_sb.to_string()),
     link_opts: ws_link_opts,
@@ -26127,6 +26160,8 @@ fn drv_build_targets_with_pin(
           allow_split=emit_obj_path == "",
           init_symbol=init_symbol,
           will_link=emit_obj_path == "" && emit_staticlib_path == "",
+          force_keep_ssa=emit_ssa_path != "" || emit_asm_path != "",
+          skip_link_inputs=only_text_emit,
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -26135,6 +26170,83 @@ fn drv_build_targets_with_pin(
           Ok(v) => v
         }
         drv_diag_phase(world, diag, "workspace_objects", workspace_started)
+        if emit_obj_path != "" && built.obj_paths.length() != 1 {
+          drv_cas_pin_close(world, pin)
+          return Err(
+            "--emit-obj needs a single package; workspace has " +
+            built.obj_paths.length().to_string() +
+            " packages",
+          )
+        }
+        if emit_ssa_path != "" {
+          let ssa_sb = StringBuilder()
+          let mut si = 0
+          while si < built.ssa_paths.length() {
+            match fs_read(world, built.ssa_paths[si]) {
+              Err(msg) => {
+                drv_cas_pin_close(world, pin)
+                return Err("failed to read workspace ssa " + built.ssa_paths[si] + ": " + msg)
+              }
+              Ok(txt) => {
+                ssa_sb.write_string(txt)
+                ssa_sb.write_char('\n')
+              }
+            }
+            si = si + 1
+          }
+          drv_ensure_parent_dir(world, emit_ssa_path)
+          if !drv_write_text_atomic(world, emit_ssa_path, ssa_sb.to_string()) {
+            drv_cas_pin_close(world, pin)
+            return Err("failed to write --emit-ssa file: " + emit_ssa_path)
+          }
+        }
+        if emit_asm_path != "" {
+          let qbe_bin = drv_resolve_qbe_bin(world)
+          let qbe_arch = drv_target_qbe_arch(picked_target)
+          let qbe_seh = drv_win_seh(world, picked_target)
+          let asm_tag = drv_tmp_tag(world, "ws_asm")
+          let asm_sb = StringBuilder()
+          drv_ensure_parent_dir(world, emit_asm_path)
+          let mut si = 0
+          while si < built.ssa_paths.length() {
+            let tmp_s = emit_asm_path + ".tmp." + asm_tag + "." + si.to_string()
+            let rc_qbe = proc_exec(
+              world,
+              drv_qbe_text_argv(qbe_bin, qbe_arch, qbe_seh, tmp_s, built.ssa_paths[si]),
+            )
+            if rc_qbe != 0 {
+              let _ = fs_remove(world, tmp_s)
+              drv_cas_pin_close(world, pin)
+              return Err(
+                "qbe failed with exit code " +
+                rc_qbe.to_string() +
+                " on " +
+                built.ssa_paths[si],
+              )
+            }
+            match fs_read(world, tmp_s) {
+              Err(msg) => {
+                let _ = fs_remove(world, tmp_s)
+                drv_cas_pin_close(world, pin)
+                return Err("failed to read emitted asm: " + msg)
+              }
+              Ok(asm_txt) => {
+                let _ = fs_remove(world, tmp_s)
+                asm_sb.write_string(asm_txt)
+                asm_sb.write_char('\n')
+              }
+            }
+            si = si + 1
+          }
+          if !drv_write_text_atomic(world, emit_asm_path, asm_sb.to_string()) {
+            drv_cas_pin_close(world, pin)
+            return Err("failed to write --emit-asm file: " + emit_asm_path)
+          }
+        }
+        if only_text_emit {
+          drv_cas_post_run_evict(world, cache_dir, pin, [])
+          return Ok(if emit_asm_path != "" { emit_asm_path } else { emit_ssa_path })
+        }
         if emit_obj_path != "" {
           if built.obj_paths.length() != 1 {
             drv_cas_pin_close(world, pin)
@@ -43950,6 +44062,10 @@ fn drv_main_dispatch(world : World) -> Int {
         init_symbol +
         "` collides with a reserved Wasm32 export",
       )
+      return 1
+    }
+    if emit_asm != "" && drv_target_is_wasm(build_resolve_target) {
+      io_eprintln(world, "error: --emit-asm is not supported with --target wasm32")
       return 1
     }
     if emit_web_rt && !drv_target_is_wasm(build_resolve_target) {
