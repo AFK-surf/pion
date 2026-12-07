@@ -166,6 +166,54 @@ fn pir_emit_phi(
 }
 
 ///|
+fn pir_emit_multi_phi(
+  g : QbeGen,
+  ty : Ty,
+  preds : Array[String],
+  regs : Array[String],
+) -> String {
+  if regs.length() == 0 { return qbe_zero_reg(ty) }
+  if regs.length() == 1 { return regs[0] }
+  let p = qbe_tmp(g)
+  if !g.block_term {
+    let sb = StringBuilder()
+    sb.write_string(" "); sb.write_string(p); sb.write_string(" =")
+    sb.write_string(qbe_abi_ty(ty)); sb.write_string(" phi ")
+    let mut k = 0
+    while k < preds.length() {
+      if k > 0 { sb.write_string(", ") }
+      sb.write_string(preds[k]); sb.write_string(" "); sb.write_string(regs[k])
+      k = k + 1
+    }
+    sb.write_string("\n")
+    g.fn_body.write_string(sb.to_string())
+  }
+  p
+}
+
+///|
+fn pir_finish_match_dest(
+  pe : PirEmit,
+  dest : String,
+  ty : Ty,
+  immut_dest : Bool,
+  use_phi : Bool,
+  phi_reg : String,
+) -> Unit {
+  if dest.length() == 0 { return }
+  if use_phi {
+    pir_bind_var(pe, dest, ty, phi_reg)
+    pir_register_rc_local(pe, dest, ty, phi_reg)
+  } else if immut_dest {
+    let r = pir_load_slot(pe.g, pir_get_slot(pe, dest, ty), ty)
+    pir_bind_var(pe, dest, ty, r)
+    pir_register_rc_local(pe, dest, ty, r)
+  } else {
+    pir_register_rc_local(pe, dest, ty, "")
+  }
+}
+
+///|
 fn pir_strip_local_pkg_name(g : QbeGen, name : String) -> String {
   if g.mono_pkg != "" {
     return name
@@ -5837,11 +5885,13 @@ fn pir_borrowable_let_anchor(pe : PirEmit, e : LExpr) -> Option[String] {
 }
 
 ///|
-/// Resolves an array-path borrow anchor `(anchor, has_mut_field, mut_root, single_only)`
-/// for Fusion 3 block-scoped borrowed `arr[idx]`. Empty `anchor` disables borrowing.
-fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String, Bool) {
+/// Resolves a borrow anchor `(anchor, has_mut_field, mut_root, single_only, mut_field)`
+/// for block-scoped borrowed `arr[idx]` (Fusion 3) and borrowed `mut`-field /
+/// `mut`-local reads (Fusion 4). `mut_field` is the unique `mut` field name on
+/// the `LField` chain, `""` if none, or `"*"` if 2+ / unknown layout / boxed.
+fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String, Bool, String) {
   match pir_borrowable_let_anchor(pe, e) {
-    Some(anc) => return (anc, false, "", false)
+    Some(anc) => return (anc, false, "", false, "")
     None => ()
   }
   let g = pe.g
@@ -5849,31 +5899,61 @@ fn pir_arr_borrow_anchor(pe : PirEmit, e : LExpr) -> (String, Bool, String, Bool
     LVar(v, _) =>
       if (pe.mut_vars.contains(v) || pe.mut_param_set.contains(v)) && !pe.flat_elem_ptrs.contains(v) && !pe.ephemeral_borrows.contains(v) {
         if !pe.mut_param_set.contains(v) && !g.boxed_mut_vars.contains(v) && pe.slots.contains(v) {
-          (v, false, v, false)
+          (v, false, v, false, "")
         } else if pe.mut_param_set.contains(v) || g.boxed_mut_vars.contains(v) {
-          (v, true, v, true)
+          (v, true, v, true, "*")
         } else {
-          ("", false, "", false)
+          ("", false, "", false, "")
         }
       } else {
-        ("", false, "", false)
+        ("", false, "", false, "")
       }
     LField(obj, fname, sty, _) => {
       match obj {
         LVar(vn, _) if pe.flat_elem_ptrs.contains(vn) || pe.flat_field_vals.contains(vn + "." + fname) =>
-          return ("", false, "", false)
+          return ("", false, "", false, "")
         _ => ()
       }
-      if pir_packed_val_info(g, sty) is Some(_) { return ("", false, "", false) }
-      let (anc, _, mv, so) = pir_arr_borrow_anchor(pe, obj)
-      if anc.length() > 0 { (anc, true, mv, so) } else { ("", false, "", false) }
+      if pir_packed_val_info(g, sty) is Some(_) { return ("", false, "", false, "") }
+      let (anc, hm, mv, so, mf) = pir_arr_borrow_anchor(pe, obj)
+      if anc.length() == 0 { return ("", false, "", false, "") }
+      let is_mut = match sty {
+        TStruct(sn, _) =>
+          match pir_lookup_struct_layout(g, sn) {
+            Some(si) => { let fi = l_field_index(si, fname); fi < 0 || si.field_muts[fi] }
+            None => true
+          }
+        _ => true
+      }
+      let mf2 = if !is_mut { mf } else if mf.length() == 0 { fname } else { "*" }
+      (anc, hm || is_mut, mv, so, mf2)
     }
     LTupleGet(obj, _, tty) =>
-      if pir_packed_val_info(g, tty) is Some(_) { ("", false, "", false) } else {
-        let (anc, hm, mv, so) = pir_arr_borrow_anchor(pe, obj)
-        if anc.length() > 0 && !so { (anc, hm, mv, false) } else { ("", false, "", false) }
+      if pir_packed_val_info(g, tty) is Some(_) { ("", false, "", false, "") } else {
+        let (anc, hm, mv, so, mf) = pir_arr_borrow_anchor(pe, obj)
+        if anc.length() > 0 && !so { (anc, hm, mv, false, mf) } else { ("", false, "", false, "") }
       }
-    _ => ("", false, "", false)
+    _ => ("", false, "", false, "")
+  }
+}
+
+///|
+fn pir_emit_flat_arr_ep(
+  pe : PirEmit,
+  args : Array[LArg],
+  flat_ty : Ty,
+  stride : Int,
+  arr_temps : Array[(String, Ty)],
+) -> String {
+  let g = pe.g
+  let e0 = match args[0] { AVal(x) | AMut(x) => x }
+  let e1 = match args[1] { AVal(x) | AMut(x) => x }
+  let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
+  let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
+  if g.target_wasm {
+    qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
+  } else {
+    qbe_emit_arr_elem_addr(g, pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il), il, stride)
   }
 }
 
@@ -6008,69 +6088,31 @@ fn pir_emit_stmts_seq(
                     }) &&
                     pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0
                   if next_ok {
-                    let e0 = match args[0] {
-                      AVal(x) | AMut(x) => x
-                    }
-                    let e1 = match args[1] {
-                      AVal(x) | AMut(x) => x
-                    }
                     let arr_temps : Array[(String, Ty)] = []
-                    let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
-                    let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
-                    let ep = if g.target_wasm {
-                      qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
-                    } else {
-                      let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
-                      qbe_emit_arr_elem_addr(g, dp, il, stride)
-                    }
-                    let is_next_ret = match stmts[i + 1] {
-                      LSReturn(_) => true
-                      _ => false
-                    }
+                    let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
+                    let is_next_ret = match stmts[i + 1] { LSReturn(_) => true; _ => false }
                     if is_next_ret && arr_temps.length() > 0 && pe.rc_scopes.length() > 0 {
                       let mut ti = 0
                       while ti < arr_temps.length() {
-                        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-                          name: "__ftmp",
-                          ty: arr_temps[ti].1,
-                          is_slot: false,
-                          reg_or_slot: arr_temps[ti].0,
-                        })
+                        pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ftmp", ty: arr_temps[ti].1, is_slot: false, reg_or_slot: arr_temps[ti].0 })
                         ti = ti + 1
                       }
                     }
                     pe.flat_elem_ptrs.set(tmp, ep)
                     pir_emit_stmt(pe, stmts[i + 1])
                     pe.flat_elem_ptrs.remove(tmp)
-                    if !is_next_ret && !g.block_term {
-                      pir_drop_temps(pe, arr_temps)
-                    }
+                    if !is_next_ret && !g.block_term { pir_drop_temps(pe, arr_temps) }
                     did_flat_peep = true
                     i = i + 2
                   }
                 } else if limit == stmts.length() {
                   match tail {
-                    Some(te) =>
-                      if pir_expr_only_field_reads(te, tmp) {
-                        let e0 = match args[0] {
-                          AVal(x) | AMut(x) => x
-                        }
-                        let e1 = match args[1] {
-                          AVal(x) | AMut(x) => x
-                        }
-                        let arr_temps : Array[(String, Ty)] = []
-                        let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
-                        let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
-                        let ep = if g.target_wasm {
-                          qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
-                        } else {
-                          let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
-                          qbe_emit_arr_elem_addr(g, dp, il, stride)
-                        }
-                        pe.flat_elem_ptrs.set(tmp, ep)
-                        return Some((tmp, arr_temps))
-                      }
-                    None => ()
+                    Some(te) if pir_expr_only_field_reads(te, tmp) => {
+                      let arr_temps : Array[(String, Ty)] = []
+                      pe.flat_elem_ptrs.set(tmp, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps))
+                      return Some((tmp, arr_temps))
+                    }
+                    _ => ()
                   }
                 }
               }
@@ -6082,44 +6124,20 @@ fn pir_emit_stmts_seq(
                 let used_fields : Map[String, Bool] = Map([])
                 let budget : Array[Int] = [PIR_FIELD_USE_VISIT_BUDGET]
                 if pir_collect_field_uses_block(stmts, i + 1, tail, tmp, used_fields, budget) {
-                  let e0 = match args[0] {
-                    AVal(x) | AMut(x) => x
-                  }
-                  let e1 = match args[1] {
-                    AVal(x) | AMut(x) => x
-                  }
                   let arr_temps : Array[(String, Ty)] = []
-                  let av = pir_emit_expr_borrowed(pe, e0, arr_temps)
-                  let il = qbe_as_l(g, pir_emit_expr_borrowed(pe, e1, arr_temps))
-                  let ep = if g.target_wasm {
-                    qbe_emit_wasm_arr_ep(g, av.reg, il, flat_ty, stride)
-                  } else {
-                    let dp = pir_emit_arr_checked_dp(pe, e0, av.reg, e1, il)
-                    qbe_emit_arr_elem_addr(g, dp, il, stride)
-                  }
+                  let ep = pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps)
                   let ftys = qbe_flat_struct_field_tys(g, sinfo, flat_ty)
                   let mut fi = 0
                   while fi < sinfo.field_names.length() {
                     let fnm = sinfo.field_names[fi]
                     if used_fields.contains(fnm) {
-                      let fp = if fi == 0 {
-                        ep
-                      } else {
-                        let t = qbe_tmp(g)
-                        qbe_emit5(g, t, " =l add ", ep, ", ", (fi * 8).to_string())
-                        t
-                      }
+                      let fp = if fi == 0 { ep } else { let t = qbe_tmp(g); qbe_emit5(g, t, " =l add ", ep, ", ", (fi * 8).to_string()); t }
                       let fty = ftys[fi]
                       let freg = qbe_load_heap_slot(g, fp, fty)
                       if pir_needs_rc(g, fty) {
                         qbe_rc_inc(g, freg, fty)
                         if pe.rc_scopes.length() > 0 && freg != "0" && !g.immortal_regs.contains(freg) {
-                          pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-                            name: "__ff_" + tmp + "_" + fnm,
-                            ty: fty,
-                            is_slot: false,
-                            reg_or_slot: freg,
-                          })
+                          pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{ name: "__ff_" + tmp + "_" + fnm, ty: fty, is_slot: false, reg_or_slot: freg })
                         }
                       }
                       let fkey = tmp + "." + fnm
@@ -6140,19 +6158,14 @@ fn pir_emit_stmts_seq(
               if pir_needs_rc(g, flat_ty) {
                 match args[0] {
                   AVal(ae) => {
-                    let (anchor, has_mut_field, mut_root, single_only) = pir_arr_borrow_anchor(pe, ae)
+                    let (anchor, has_mut_field, mut_root, single_only, mut_field) = pir_arr_borrow_anchor(pe, ae)
                     if anchor.length() > 0 {
                       let (base_kind, ety) = match l_expr_ty(ae) {
-                        TArray(e) => (1, e)
-                        TFixedArray(e) => (2, e)
-                        TImmArray(e) => (3, e)
-                        _ => (0, flat_ty)
+                        TArray(e) => (1, e); TFixedArray(e) => (2, e); TImmArray(e) => (3, e); _ => (0, flat_ty)
                       }
-                      if base_kind != 0 &&
-                        !qbe_needs_untyped_option_norm(g, ety, flat_ty) &&
-                        !qbe_needs_untyped_result_norm(g, ety, flat_ty) {
+                      if base_kind != 0 && !qbe_needs_untyped_option_norm(g, ety, flat_ty) && !qbe_needs_untyped_result_norm(g, ety, flat_ty) {
                         let last_u = pir_block_last_mention_cached(stmts, i + 1, tail, tmp, mention_cache)
-                        let is_single = (last_u == i + 1 && i + 1 < stmts.length() && match stmts[i + 1] { LSIf(_, _, _, _, _) => false; LSMatch(_, _, _, _, _) => false; LSLoop(_) => false; _ => true }) ||
+                        let is_single = (last_u == i + 1 && i + 1 < stmts.length() && match stmts[i + 1] { LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => false; _ => true }) ||
                           (last_u == stmts.length() && i + 1 == stmts.length()) || last_u < 0
                         if !single_only || is_single {
                           let akind = (if has_mut_field { base_kind | 4 } else { base_kind }) | (if is_single { 8 } else { 0 })
@@ -6160,10 +6173,8 @@ fn pir_emit_stmts_seq(
                           let scan_tail = if last_u == stmts.length() { tail } else { None }
                           let bvis = match borrow_vis { Some(v) => v; None => { let v : Array[String] = []; borrow_vis = Some(v); v } }
                           let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
-                          bst[0] = 0
-                          bst[1] = 96
-                          bst[2] = 0
-                          if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, bvis, bst) {
+                          bst[0] = 0; bst[1] = 96; bst[2] = 0
+                          if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, ety, mut_field, bvis, bst) {
                             if !starts_with_str(anchor, "__") && !pe.pinned_borrow_anchors.contains(anchor) {
                               pe.pinned_borrow_anchors.set(anchor, true)
                               eph_cleanup.push("__pin:" + anchor)
@@ -6180,6 +6191,47 @@ fn pir_emit_stmts_seq(
                   _ => ()
                 }
               }
+          }
+        }
+      LSLet(tmp, ty, e) =>
+        // Fusion 4: block-scoped zero-RC borrowed `mut`-field / `mut`-local read
+        // (e.g. `let d = alphas.data`) across regions that do not overwrite `mut_field`.
+        if tmp.length() > 0 && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) &&
+          pir_needs_rc(g, ty) && !qbe_needs_untyped_option_norm(g, l_expr_ty(e), ty) &&
+          !qbe_needs_untyped_result_norm(g, l_expr_ty(e), ty) &&
+          (match e { LField(_, _, _, _) | LTupleGet(_, _, _) | LVar(_, _) => true; _ => false }) &&
+          (pir_borrowable_let_anchor(pe, e) is None) {
+          let (anchor, has_mut_field, mut_root, single_only, mut_field) = pir_arr_borrow_anchor(pe, e)
+          if anchor.length() > 0 {
+            let last_u = pir_block_last_mention_cached(stmts, i + 1, tail, tmp, mention_cache)
+            let is_single = (last_u == i + 1 && i + 1 < stmts.length() && match stmts[i + 1] { LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => false; _ => true }) ||
+              (last_u == stmts.length() && i + 1 == stmts.length()) || last_u < 0
+            if !single_only || is_single {
+              let akind = 16 | (if has_mut_field { 4 } else { 0 }) | (if is_single { 8 } else { 0 })
+              let scan_end = if last_u < 0 { i + 1 } else if last_u < stmts.length() { last_u + 1 } else { stmts.length() }
+              let scan_tail = if last_u == stmts.length() { tail } else { None }
+              let bvis = match borrow_vis { Some(v) => v; None => { let v : Array[String] = []; borrow_vis = Some(v); v } }
+              let bst = match borrow_st { Some(s) => s; None => { let s : Array[Int] = [0, 96, 0]; borrow_st = Some(s); s } }
+              bst[0] = 0; bst[1] = 96; bst[2] = 0
+              if pir_arr_borrow_scan_stmts(g, pe.lg, stmts, i + 1, scan_end, scan_tail, tmp, mut_root, akind, TUnit, mut_field, bvis, bst) {
+                if !starts_with_str(anchor, "__") && !pe.pinned_borrow_anchors.contains(anchor) {
+                  pe.pinned_borrow_anchors.set(anchor, true)
+                  eph_cleanup.push("__pin:" + anchor)
+                }
+                let btemps : Array[(String, Ty)] = []
+                let saved_pin = pe.pin_mut_fields
+                pe.pin_mut_fields = false
+                let bv = pir_emit_expr_borrowed(pe, e, btemps)
+                pe.pin_mut_fields = saved_pin
+                let reg = qbe_coerce_val(g, bv, ty)
+                pir_drop_temps(pe, btemps)
+                pir_bind_var(pe, tmp, ty, reg)
+                pe.ephemeral_borrows.set(tmp, true)
+                eph_cleanup.push(tmp)
+                did_flat_peep = true
+                i = i + 1
+              }
+            }
           }
         }
       _ => ()
@@ -6910,7 +6962,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         pir_clear_oob_cache(pe)
         return
       }
-      if dest.length() > 0 {
+      let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
+      let use_phi = immut_dest && arms.length() <= 62
+      if dest.length() > 0 && !use_phi {
         pir_ensure_dest_slot(pe, dest, ty)
       }
       // Synthetic wrapper scope holds any temporary RC scrutinee so early
@@ -6971,6 +7025,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         pe.pinned_borrow_anchors.set(match_anchor, true)
       }
       let l_end = qbe_lbl(g, "pir_mend")
+      let phi_preds : Array[String] = []
+      let phi_regs : Array[String] = []
       let mut any_fell = false
       let mut i = 0
       while i < arms.length() {
@@ -7033,19 +7089,25 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
           pir_pop_rc_scope_skip(pe, arm_moved)
           if dest.length() > 0 {
-            match arm_res {
-              Some(v) =>
-                if g.boxed_mut_vars.contains(dest) {
-                  pir_store_boxed_cell(pe, dest, ty, qbe_coerce_val(g, v, ty))
-                } else {
-                  let slot = pir_get_slot(pe, dest, ty)
-                  pir_store_slot(g, slot, ty, qbe_coerce_val(g, v, ty))
-                }
-              None => ()
+            if use_phi {
+              let r = match arm_res { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
+              if !g.block_term { phi_preds.push(g.cur_lbl); phi_regs.push(r) }
+            } else {
+              match arm_res {
+                Some(v) =>
+                  if g.boxed_mut_vars.contains(dest) {
+                    pir_store_boxed_cell(pe, dest, ty, qbe_coerce_val(g, v, ty))
+                  } else {
+                    pir_store_slot(g, pir_get_slot(pe, dest, ty), ty, qbe_coerce_val(g, v, ty))
+                  }
+                None => ()
+              }
             }
           }
-          any_fell = true
-          qbe_emit_term2(g, "jmp ", l_end)
+          if !g.block_term {
+            any_fell = true
+            qbe_emit_term2(g, "jmp ", l_end)
+          }
         } else {
           match tail_flat_opt {
             Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
@@ -7075,10 +7137,9 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       }
       if any_fell {
         qbe_emit_lbl(g, l_end)
+        let phi_reg = if use_phi { pir_emit_multi_phi(g, ty, phi_preds, phi_regs) } else { "" }
         pir_pop_rc_scope(pe)
-        if dest.length() > 0 {
-          pir_register_rc_local(pe, dest, ty, "")
-        }
+        pir_finish_match_dest(pe, dest, ty, immut_dest, use_phi, phi_reg)
       } else {
         g.block_term = true
         pir_pop_rc_scope(pe)
@@ -7665,40 +7726,20 @@ fn pir_try_emit_unit_enum_jtbl(
   let arm_bodies : Array[LBlock] = []
   let arm_key_map : Map[String, Int] = Map([])
   let seen_tags : Map[Int, Bool] = Map([])
+  let dup_flag : Array[Bool] = [false]
   let mut def_blk : Option[LBlock] = None
   let mut i = 0
   while i < arms.length() {
     match arms[i].pat {
       LPCtor(ek, vn, subs) => {
-        if subs.length() != 0 {
-          return false
-        }
+        if subs.length() != 0 { return false }
         let abi_v = pir_unit_enum_abi_val(g, ek, vn)
-        if abi_v <= 0 {
-          return false
-        }
+        if abi_v <= 0 { return false }
         let tag0 = abi_v - 1
         if !seen_tags.contains(tag0) {
           seen_tags.set(tag0, true)
-          let aidx = match pir_trivial_block_key(arms[i].body) {
-            Some(tk) =>
-              match arm_key_map.get(tk) {
-                Some(existing) => existing
-                None => {
-                  let ni = arm_bodies.length()
-                  arm_bodies.push(arms[i].body)
-                  arm_key_map.set(tk, ni)
-                  ni
-                }
-              }
-            None => {
-              let ni = arm_bodies.length()
-              arm_bodies.push(arms[i].body)
-              ni
-            }
-          }
           tags.push(tag0)
-          arm_idxs.push(aidx)
+          arm_idxs.push(pir_switch_intern_arm(arm_bodies, arm_key_map, arms[i].body, dup_flag))
         }
       }
       LPOr(alts) => {
@@ -7708,31 +7749,11 @@ fn pir_try_emit_unit_enum_jtbl(
           match alts[ai] {
             LPCtor(ek, vn, subs) if subs.length() == 0 => {
               let abi_v = pir_unit_enum_abi_val(g, ek, vn)
-              if abi_v <= 0 {
-                return false
-              }
+              if abi_v <= 0 { return false }
               let tag0 = abi_v - 1
               if !seen_tags.contains(tag0) {
                 seen_tags.set(tag0, true)
-                if aidx < 0 {
-                  aidx = match pir_trivial_block_key(arms[i].body) {
-                    Some(tk) =>
-                      match arm_key_map.get(tk) {
-                        Some(existing) => existing
-                        None => {
-                          let ni = arm_bodies.length()
-                          arm_bodies.push(arms[i].body)
-                          arm_key_map.set(tk, ni)
-                          ni
-                        }
-                      }
-                    None => {
-                      let ni = arm_bodies.length()
-                      arm_bodies.push(arms[i].body)
-                      ni
-                    }
-                  }
-                }
+                if aidx < 0 { aidx = pir_switch_intern_arm(arm_bodies, arm_key_map, arms[i].body, dup_flag) }
                 tags.push(tag0)
                 arm_idxs.push(aidx)
               }
@@ -7743,9 +7764,7 @@ fn pir_try_emit_unit_enum_jtbl(
         }
       }
       LPWild => {
-        if i != arms.length() - 1 {
-          return false
-        }
+        if i != arms.length() - 1 { return false }
         def_blk = Some(arms[i].body)
       }
       _ => return false
@@ -7753,28 +7772,20 @@ fn pir_try_emit_unit_enum_jtbl(
     i = i + 1
   }
   let n = tags.length()
-  if n < 4 {
-    return false
-  }
+  if n < 4 { return false }
   let mut min_t = tags[0]
   let mut max_t = tags[0]
   i = 1
   while i < n {
-    if tags[i] < min_t {
-      min_t = tags[i]
-    }
-    if tags[i] > max_t {
-      max_t = tags[i]
-    }
+    if tags[i] < min_t { min_t = tags[i] }
+    if tags[i] > max_t { max_t = tags[i] }
     i = i + 1
   }
   let span = max_t - min_t + 1
-  if span <= 0 || span > 256 || n * 2 < span {
-    return false
-  }
-  if dest.length() > 0 {
-    pir_ensure_dest_slot(pe, dest, ty)
-  }
+  if span <= 0 || span > 256 || n * 2 < span { return false }
+  let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
+  let use_phi = immut_dest && arm_bodies.length() <= 61
+  if dest.length() > 0 && !use_phi { pir_ensure_dest_slot(pe, dest, ty) }
   let stemps : Array[(String, Ty)] = []
   let sv = pir_emit_expr_borrowed(pe, scrut, stemps)
   let sreg = qbe_coerce_val(g, sv, sty)
@@ -7822,12 +7833,18 @@ fn pir_try_emit_unit_enum_jtbl(
   }
   qbe_emit_term(g, sb.to_string())
 
+  let phi_preds : Array[String] = []
+  let phi_regs : Array[String] = []
   let mut any_fell = false
   i = 0
   while i < arm_bodies.length() {
     qbe_emit_lbl(g, arm_lbls[i])
-    let _ = pir_emit_block(pe, arm_bodies[i], dest, ty, dest.length() > 0)
+    let av_opt = pir_emit_block(pe, arm_bodies[i], if use_phi { "" } else { dest }, ty, dest.length() > 0)
     if !g.block_term {
+      if use_phi {
+        let r = match av_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
+        phi_preds.push(g.cur_lbl); phi_regs.push(r)
+      }
       any_fell = true
       qbe_emit_term2(g, "jmp ", end_lbl)
     }
@@ -7836,8 +7853,12 @@ fn pir_try_emit_unit_enum_jtbl(
   qbe_emit_lbl(g, def_lbl)
   match def_blk {
     Some(db) => {
-      let _ = pir_emit_block(pe, db, dest, ty, dest.length() > 0)
+      let dv_opt = pir_emit_block(pe, db, if use_phi { "" } else { dest }, ty, dest.length() > 0)
       if !g.block_term {
+        if use_phi {
+          let r = match dv_opt { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
+          phi_preds.push(g.cur_lbl); phi_regs.push(r)
+        }
         any_fell = true
         qbe_emit_term2(g, "jmp ", end_lbl)
       }
@@ -7846,9 +7867,8 @@ fn pir_try_emit_unit_enum_jtbl(
   }
   if any_fell {
     qbe_emit_lbl(g, end_lbl)
-    if dest.length() > 0 {
-      pir_register_rc_local(pe, dest, ty, "")
-    }
+    let phi_reg = if use_phi { pir_emit_multi_phi(g, ty, phi_preds, phi_regs) } else { "" }
+    pir_finish_match_dest(pe, dest, ty, immut_dest, use_phi, phi_reg)
   } else {
     g.block_term = true
   }

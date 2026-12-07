@@ -2607,7 +2607,9 @@ fn pir_emit_tuple_match_elems(
 ) -> Unit {
   let g = pe.g
   pir_clear_oob_cache(pe)
-  if dest.length() > 0 {
+  let immut_dest = dest.length() > 0 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest)
+  let use_phi = immut_dest && arms.length() <= 62
+  if dest.length() > 0 && !use_phi {
     if g.boxed_mut_vars.contains(dest) {
       pir_ensure_boxed_cell(pe, dest, ty)
     } else {
@@ -2658,6 +2660,8 @@ fn pir_emit_tuple_match_elems(
     st_i = st_i + 1
   }
   let l_end = qbe_lbl(g, "pir_mend")
+  let phi_preds : Array[String] = []
+  let phi_regs : Array[String] = []
   let mut any_fell = false
   let mut i = 0
   while i < arms.length() {
@@ -2740,19 +2744,25 @@ fn pir_emit_tuple_match_elems(
       pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
       pir_pop_rc_scope_skip(pe, arm_moved)
       if dest.length() > 0 {
-        match arm_res {
-          Some(v) =>
-            if g.boxed_mut_vars.contains(dest) {
-              pir_store_boxed_cell(pe, dest, ty, qbe_coerce_val(g, v, ty))
-            } else {
-              let slot = pir_get_slot(pe, dest, ty)
-              pir_store_slot(g, slot, ty, qbe_coerce_val(g, v, ty))
-            }
-          None => ()
+        if use_phi {
+          let r = match arm_res { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
+          if !g.block_term { phi_preds.push(g.cur_lbl); phi_regs.push(r) }
+        } else {
+          match arm_res {
+            Some(v) =>
+              if g.boxed_mut_vars.contains(dest) {
+                pir_store_boxed_cell(pe, dest, ty, qbe_coerce_val(g, v, ty))
+              } else {
+                pir_store_slot(g, pir_get_slot(pe, dest, ty), ty, qbe_coerce_val(g, v, ty))
+              }
+            None => ()
+          }
         }
       }
-      any_fell = true
-      qbe_emit_term2(g, "jmp ", l_end)
+      if !g.block_term {
+        any_fell = true
+        qbe_emit_term2(g, "jmp ", l_end)
+      }
     } else {
       match tail_flat_opt {
         Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
@@ -2782,10 +2792,9 @@ fn pir_emit_tuple_match_elems(
   }
   if any_fell {
     qbe_emit_lbl(g, l_end)
+    let phi_reg = if use_phi { pir_emit_multi_phi(g, ty, phi_preds, phi_regs) } else { "" }
     pir_pop_rc_scope(pe)
-    if dest.length() > 0 {
-      pir_register_rc_local(pe, dest, ty, "")
-    }
+    pir_finish_match_dest(pe, dest, ty, immut_dest, use_phi, phi_reg)
   } else {
     g.block_term = true
     pir_pop_rc_scope(pe)

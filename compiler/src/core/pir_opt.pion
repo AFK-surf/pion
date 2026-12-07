@@ -1630,7 +1630,11 @@ fn pir_collect_mut_vars_block(
       LSMatch(sc, _, arms, dest, _) => {
         pir_collect_clo_caps_expr(sc, mut_vars, if_dest_writes, clo_caps)
         if dest.length() > 0 {
-          mut_vars.set(dest, true)
+          let prev = if_dest_writes.get(dest).unwrap_or(0)
+          if_dest_writes.set(dest, prev + 1)
+          if prev >= 1 {
+            mut_vars.set(dest, true)
+          }
         }
         let mut j = 0
         while j < arms.length() {
@@ -2156,10 +2160,13 @@ fn pir_collect_field_uses_block(
 }
 
 ///|
-/// Strict whitelist for block-scoped borrowed-read RC elimination (`Fusion 3`)
-/// and same-package `no_arr_mut` callee summaries (`arr_kind == 0`).
-/// `arr_kind` encodes `base_kind = arr_kind & 3` (`1=Array, 2=FixedArray, 3=ImmArray`)
-/// plus bit `4` (`no_field_mut` when the array path traverses a `mut` field).
+/// Strict whitelist for block-scoped borrowed-read RC elimination (`Fusion 3`
+/// & `Fusion 4`) and same-package callee summaries (`arr_kind == 0/4/20`).
+/// `arr_kind` encodes `base_kind = arr_kind & 3` (`1=Array, 2=FixedArray,
+/// 3=ImmArray`), bit `4` (`no_field_mut` on `mut`-field chains), bit `8`
+/// (`single_last_stmt`), and bit `16` (`field_borrow`, permitting array element
+/// mutations); pure whitelist also covers `Pion.Math.*` and read-only
+/// `Pion.Ptr.{addr,*_data_ptr}`.
 fn pir_ty_concrete_norm(g : QbeGen, ty : Ty) -> String {
   if !qbe_ty_has_param(ty) && !ty_has_dyn(ty) && !(ty is TNever) {
     ty_to_string(pir_unqual_local_ty(g, ty))
@@ -2178,7 +2185,10 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
     starts_with_str(bname, "Pion.Double.") || starts_with_str(bname, "Pion.Float.") ||
     starts_with_str(bname, "Pion.I32.") || starts_with_str(bname, "Pion.I64.") ||
     starts_with_str(bname, "Pion.U32.") || starts_with_str(bname, "Pion.U64.") ||
-    starts_with_str(bname, "Pion.Dyn.box:") || bname == "Pion.Cast" ||
+    starts_with_str(bname, "Pion.Math.") || starts_with_str(bname, "Pion.Dyn.box:") ||
+    bname == "Pion.Cast" || bname == "Pion.Ptr.addr" ||
+    bname == "Pion.Ptr.str_data_ptr" || bname == "Pion.Ptr.bytes_data_ptr" ||
+    bname == "Pion.Ptr.array_data_ptr" || bname == "Pion.Ptr.fixed_array_data_ptr" ||
     bname == "Pion.Array.get" || bname == "Pion.Array.length" ||
     bname == "Pion.Array.new" || bname == "Pion.Array.with_capacity" ||
     bname == "Pion.Array.make" || bname == "Pion.Array.is_empty" ||
@@ -2192,7 +2202,8 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
     return true
   }
   let base_kind = arr_kind & 3
-  if base_kind == 0 { return false }
+  let field_borrow = (arr_kind & 16) != 0
+  if base_kind == 0 && !field_borrow { return false }
   let mut_kind = if bname == "Pion.Array.push" || bname == "Pion.Array.set" ||
     bname == "Pion.Array.pop" || bname == "Pion.Array.clear" ||
     bname == "Pion.Array.truncate" || bname == "Pion.Array.extend" ||
@@ -2205,7 +2216,7 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
     0
   }
   if mut_kind == 0 { return false }
-  if base_kind != mut_kind { return true }
+  if field_borrow || base_kind != mut_kind { return true }
   let arr_elem_norm = pir_ty_concrete_norm(g, arr_elem_ty)
   if arr_elem_norm.length() == 0 { return false }
   match (match arg0_ty {
@@ -2222,37 +2233,38 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
 }
 
 ///|
-fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, vis : Array[String], st : Array[Int]) -> Bool {
+fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_field : String, vis : Array[String], st : Array[Int]) -> Bool {
   if vis.length() >= 16 { st[0] = st[0] | 2; return false }
+  let ckey = if req_kind == 0 { key } else if req_kind == 20 { "@fm:" + mut_field + ":" + key } else { "@afm:" + mut_field + ":" + key }
   let mut vi = 0
-  while vi < vis.length() { if vis[vi] == key { st[0] = st[0] | 1; return false }; vi = vi + 1 }
-  match g.no_arr_mut_cache.get(key) { Some(v) => return v; None => () }
+  while vi < vis.length() { if vis[vi] == ckey { st[0] = st[0] | 1; return false }; vi = vi + 1 }
+  match g.no_arr_mut_cache.get(ckey) { Some(v) => return v; None => () }
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
       if cpkg != g.tc.pkg_name || cfd.type_params.length() != 0 || cfd.type_bounds.length() != 0 || cfd.is_verify != g.in_verify {
-        g.no_arr_mut_cache.set(key, false); return false
+        g.no_arr_mut_cache.set(ckey, false); return false
       }
       if !pir_same_file_allowed(g, cpkg, item) {
-        return sig_feff_no_arr_mut_vis(g.unit_fn_effects, g.tc, g.no_arr_mut_cache, item, vis, st)
+        return sig_feff_borrow_safe_vis(g.unit_fn_effects, g.tc, g.no_arr_mut_cache, item, req_kind, mut_field, vis, st)
       }
-      if cfd.body.length() > 64 || !tc_pir_checked_fn_contains(ctc, cfd.span) { g.no_arr_mut_cache.set(key, false); return false }
+      if cfd.body.length() > 64 || !tc_pir_checked_fn_contains(ctc, cfd.span) { g.no_arr_mut_cache.set(ckey, false); return false }
       match pir_lower_fn_cached(lg, ctc, cfd, cfi, key) {
         Some(clfn) => {
           let had_cyc = st[0]; let saved_b = st[1]; let saved_d = st[2]
           st[0] = 0; st[1] = 256; st[2] = 0
-          vis.push(key)
-          let ok = pir_arr_borrow_scan_stmts(g, lg, clfn.body.stmts, 0, clfn.body.stmts.length(), clfn.body.tail, "", "", 0, TUnit, vis, st)
+          vis.push(ckey)
+          let ok = pir_arr_borrow_scan_stmts(g, lg, clfn.body.stmts, 0, clfn.body.stmts.length(), clfn.body.tail, "", "", req_kind, TUnit, mut_field, vis, st)
           let _ = vis.pop()
           let sub_cyc = st[0]
-          if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) { g.no_arr_mut_cache.set(key, ok) }
+          if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) { g.no_arr_mut_cache.set(ckey, ok) }
           st[0] = had_cyc | sub_cyc; st[1] = saved_b; st[2] = saved_d
           ok
         }
-        None => { g.no_arr_mut_cache.set(key, false); false }
+        None => { g.no_arr_mut_cache.set(ckey, false); false }
       }
     }
-    None => { g.no_arr_mut_cache.set(key, false); false }
+    None => { g.no_arr_mut_cache.set(ckey, false); false }
   }
 }
 
@@ -2305,13 +2317,14 @@ fn pir_arr_borrow_scan_expr(g : QbeGen, lg : LG, e : LExpr, tmp : String, arr_ki
 ///|
 fn pir_arr_borrow_scan_stmts(
   g : QbeGen, lg : LG, stmts : Array[LStmt], start_idx : Int, end_excl : Int, tail : Option[LExpr],
-  tmp : String, mut_root : String, arr_kind : Int, arr_elem_ty : Ty, vis : Array[String], st : Array[Int],
+  tmp : String, mut_root : String, arr_kind : Int, arr_elem_ty : Ty, mut_field : String, vis : Array[String], st : Array[Int],
 ) -> Bool {
   let check_tmp = tmp.length() > 0
   let check_mut = mut_root.length() > 0
   let no_field_mut = (arr_kind & 4) != 0
   let single_last_stmt = (arr_kind & 8) != 0
-  let sub_kind = arr_kind & 7
+  let field_borrow = (arr_kind & 16) != 0
+  let sub_kind = arr_kind & 23
   let mut i = start_idx
   while i < end_excl {
     let rem = st[1] - 1
@@ -2339,7 +2352,7 @@ fn pir_arr_borrow_scan_stmts(
                 }
               LTupleGet(obj, _, _) => cur = obj
               LVar(v, _) => {
-                if steps > 1 && v == tmp { st[2] = st[2] + 1; if st[2] >= 2 { return false } }
+                if v == tmp { st[2] = st[2] + 1; if st[2] >= 2 { return false } }
                 break
               }
               _ => break
@@ -2362,11 +2375,12 @@ fn pir_arr_borrow_scan_stmts(
         }
         if !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) { return false }
       }
-      LSSetField(_, _, _, _, e) =>
-        if (no_field_mut && !single_last_stmt && pir_needs_rc(g, l_expr_ty(e))) ||
-          !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) {
-          return false
-        }
+      LSSetField(_, _, path, _, e) => {
+        let wf = if path.length() > 0 { path[path.length() - 1] } else { "" }
+        let wf_hit = no_field_mut && !single_last_stmt && pir_needs_rc(g, l_expr_ty(e)) &&
+          (mut_field.length() == 0 || mut_field == "*" || wf.length() == 0 || wf == mut_field)
+        if wf_hit || !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) { return false }
+      }
       LSReturn(e) | LSAssert(e, _, _) =>
         if !pir_arr_borrow_scan_expr(g, lg, e, tmp, sub_kind, arr_elem_ty, vis, st) { return false }
       LSCall(dest, _, callee, args, mut_outs, _, _) => {
@@ -2397,9 +2411,12 @@ fn pir_arr_borrow_scan_stmts(
             if !pir_builtin_arr_borrow_safe(g, bname, a0, sub_kind, arr_elem_ty) { return false }
           }
           CItem(key, targs, dicts) =>
-            if no_field_mut || targs.length() != 0 || dicts.length() != 0 ||
-              starts_with_str(key, "ext:") || !pir_fn_no_arr_mut_vis(g, lg, key, vis, st) {
-              return false
+            if !(field_borrow && !no_field_mut) {
+              let req_k = if field_borrow { 20 } else if no_field_mut { 4 } else { 0 }
+              if targs.length() != 0 || dicts.length() != 0 ||
+                starts_with_str(key, "ext:") || !pir_fn_no_arr_mut_vis(g, lg, key, req_k, mut_field, vis, st) {
+                return false
+              }
             }
           _ => return false
         }
@@ -2410,10 +2427,10 @@ fn pir_arr_borrow_scan_stmts(
           return false
         }
         let d0 = st[2]
-        if !pir_arr_borrow_scan_stmts(g, lg, tb.stmts, 0, tb.stmts.length(), tb.tail, tmp, mut_root, sub_kind, arr_elem_ty, vis, st) { return false }
+        if !pir_arr_borrow_scan_stmts(g, lg, tb.stmts, 0, tb.stmts.length(), tb.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) { return false }
         let d1 = st[2]
         st[2] = d0
-        if !pir_arr_borrow_scan_stmts(g, lg, eb.stmts, 0, eb.stmts.length(), eb.tail, tmp, mut_root, sub_kind, arr_elem_ty, vis, st) { return false }
+        if !pir_arr_borrow_scan_stmts(g, lg, eb.stmts, 0, eb.stmts.length(), eb.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) { return false }
         if d1 > st[2] { st[2] = d1 }
       }
       LSMatch(sc, _, arms, dest, _) => {
@@ -2439,7 +2456,7 @@ fn pir_arr_borrow_scan_stmts(
           st[2] = d0
           if (check_tmp && pir_pat_binds_var(arms[ki].pat, tmp)) ||
             (check_mut && pir_pat_binds_var(arms[ki].pat, mut_root)) ||
-            !pir_arr_borrow_scan_stmts(g, lg, arms[ki].body.stmts, 0, arms[ki].body.stmts.length(), arms[ki].body.tail, tmp, mut_root, sub_kind, arr_elem_ty, vis, st) {
+            !pir_arr_borrow_scan_stmts(g, lg, arms[ki].body.stmts, 0, arms[ki].body.stmts.length(), arms[ki].body.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) {
             return false
           }
           if st[2] > dmax { dmax = st[2] }
@@ -2448,7 +2465,7 @@ fn pir_arr_borrow_scan_stmts(
         st[2] = dmax
       }
       LSLoop(body) =>
-        if !pir_arr_borrow_scan_stmts(g, lg, body.stmts, 0, body.stmts.length(), body.tail, tmp, mut_root, sub_kind, arr_elem_ty, vis, st) {
+        if !pir_arr_borrow_scan_stmts(g, lg, body.stmts, 0, body.stmts.length(), body.tail, tmp, mut_root, sub_kind, arr_elem_ty, mut_field, vis, st) {
           return false
         }
       LSBreak | LSContinue | LSPanic(_, _) => ()

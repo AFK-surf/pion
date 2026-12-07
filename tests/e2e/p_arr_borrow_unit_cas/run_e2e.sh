@@ -576,6 +576,149 @@ EOF
     cmp "$cold_o" "$FSUM_INC_CAS/obj/$base_o" || { echo "FAIL: phase4 fsum2 HIT object $base_o differs from cold build!" >&2; exit 1; }
   done
   echo "inc_cas_reg phase4 (fsum2 HIT agg+clo cold==inc parity) -> $F2_INC (PASS)"
+
+  # Phase 5 (Step 3 W3A): ASan+LSan runtime proof for LSMatch SSA phi promotion
+  # (incl. temporary __mscrut ownership, ? single-arm, tuple match, unit-enum jtbl,
+  # 65-arm giant match > QBE NPred=63) + Fusion 4 mut-field/mut-local borrow traps
+  # + cross-file #feff written_fields CAS invalidation.
+  W3A_PKG="$TMP_DIR/w3a_pkg"
+  W3A_CAS="$TMP_DIR/w3a_cas"
+  mkdir -p "$W3A_PKG/src" "$W3A_CAS"
+  cat > "$W3A_PKG/pion.toml" <<'EOF'
+[package]
+name = "w3a_e2e"
+version = "0.1.0"
+EOF
+  cat > "$W3A_PKG/src/a.pion" <<'EOF'
+pub struct Alphas {
+  mut data : FixedArray[Byte]
+  mut len : Int
+  mut tag : String
+}
+
+pub enum MaskType { Alpha; Luminosity; Red; Green }
+
+fn make_tmp_opt(k : Int) -> Option[Bytes] {
+  let b = Bytes::new(8)
+  b[0] = (k & 255).to_byte()
+  if k > 0 { Some(b) } else { None }
+}
+
+fn try_decode(ok : Bool, k : Int) -> Result[Bytes, String] {
+  if ok {
+    let b = Bytes::new(8)
+    b[0] = (k & 255).to_byte()
+    Ok(b)
+  } else {
+    Err("err_" + k.to_string())
+  }
+}
+
+fn run_try(ok : Bool, k : Int) -> Result[Int, String] {
+  let img = try_decode(ok, k)?
+  let mut s = 0
+  let mut i = 0
+  while i < 8 { s = s + img[0].to_int(); i = i + 1 }
+  Ok(s)
+}
+
+fn run_giant(k : Int, a : Bytes, b : Bytes) -> Int {
+  let picked = match k {
+    0 => a; 1 => a; 2 => a; 3 => a; 4 => a; 5 => a; 6 => a; 7 => a;
+    8 => a; 9 => a; 10 => a; 11 => a; 12 => a; 13 => a; 14 => a; 15 => a;
+    16 => a; 17 => a; 18 => a; 19 => a; 20 => a; 21 => a; 22 => a; 23 => a;
+    24 => a; 25 => a; 26 => a; 27 => a; 28 => a; 29 => a; 30 => a; 31 => a;
+    32 => a; 33 => a; 34 => a; 35 => a; 36 => a; 37 => a; 38 => a; 39 => a;
+    40 => a; 41 => a; 42 => a; 43 => a; 44 => a; 45 => a; 46 => a; 47 => a;
+    48 => a; 49 => a; 50 => a; 51 => a; 52 => a; 53 => a; 54 => a; 55 => a;
+    56 => a; 57 => a; 58 => a; 59 => a; 60 => a; 61 => a; 62 => a; 63 => a;
+    64 => a; _ => b
+  }
+  picked[0].to_int()
+}
+
+pub fn run_w3a(world : World) -> Int {
+  // 1. Borrowed mut field across pure sibling + scalar write
+  let a = Alphas::{ data: FixedArray::make(16, b'\x05'), len: 0, tag: "init" }
+  let xs = [1, 2, 3]
+  let mut sum = 0
+  let mut col = 0
+  while col < 4 {
+    let d = a.data
+    let o = a.len
+    let k = sib_step(xs, a)
+    d[o] = (k & 255).to_byte()
+    a.len = o + 1
+    sum = sum + d[o].to_int()
+    col = col + 1
+  }
+  // 2. UAF trap: direct overwrite of a.data while `d_trap` is still live
+  let d_trap = a.data
+  a.data = FixedArray::make(16, b'\x77')
+  sum = sum + d_trap[0].to_int()
+  // 3. UAF trap: mut local reassigned before last use
+  let b1 = Bytes::new(8); b1[0] = b'\x11'
+  let b2 = Bytes::new(8); b2[0] = b'\x22'
+  let mut cur = b1
+  let d_mut = cur
+  cur = b2
+  sum = sum + d_mut[0].to_int() + cur[0].to_int()
+  // 4. LSMatch phi + temporary __mscrut ownership + ? + tuple + jtbl + 65-arm match
+  let mut acc = 0
+  let mut iter = 0
+  while iter < 4 {
+    let owned = match make_tmp_opt(iter + 10) {
+      Some(x) => x
+      None => b1
+    }
+    let mt = if (iter & 1) == 0 { MaskType::Alpha } else { MaskType::Green }
+    let sel = match mt {
+      MaskType::Alpha => owned
+      MaskType::Luminosity => b1
+      MaskType::Red => b2
+      MaskType::Green => owned
+    }
+    let tup = match (iter == 0, iter == 1) {
+      (true, false) => sel
+      (false, true) => b2
+      _ => owned
+    }
+    acc = acc + tup[0].to_int() + run_giant(iter, sel, b2)
+    iter = iter + 1
+  }
+  let r_ok = match run_try(true, 7) { Ok(v) => v; Err(_) => -1 }
+  let r_err = match run_try(false, 7) { Ok(_) => -1; Err(e) => e.length() }
+  io_println(world, "w3a=" + (sum + acc + r_ok + r_err).to_string())
+  0
+}
+
+pub fn main(world : World) -> Int { run_w3a(world) }
+EOF
+  cat > "$W3A_PKG/src/b.pion" <<'EOF'
+pub fn sib_step(xs : Array[Int], a : Alphas) -> Int {
+  xs[0] = xs[0] + 1
+  a.tag = "step_" + xs[0].to_string()
+  xs[0]
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3A_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/w3a_p1" "$W3A_PKG/src/a.pion" "$W3A_PKG/src/b.pion"
+  W3A_1="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3a_p1")"
+  [ "$W3A_1" = "w3a=243" ] || { echo "FAIL: w3a phase5 p1 mismatch ($W3A_1)" >&2; exit 1; }
+
+  # Flip b.pion's sib_step to overwrite `a.data` (UAF if a.pion's cached unit wasn't invalidated by #feff!)
+  cat > "$W3A_PKG/src/b.pion" <<'EOF'
+pub fn sib_step(xs : Array[Int], a : Alphas) -> Int {
+  xs[0] = xs[0] + 1
+  a.data = FixedArray::make(16, b'\x09')
+  xs[0]
+}
+EOF
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$W3A_CAS" \
+    "$PIONC" build --release -o "$TMP_DIR/w3a_p2" "$W3A_PKG/src/a.pion" "$W3A_PKG/src/b.pion"
+  W3A_2="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/w3a_p2")"
+  [ "$W3A_2" = "w3a=250" ] || { echo "FAIL: w3a phase5 p2 (flipped sib_step -> a.data=) mismatch ($W3A_2)" >&2; exit 1; }
+  echo "inc_cas_reg phase5 (W3A LSMatch phi + Fusion 4 ASan/LSan + #feff invalidation) -> $W3A_1 / $W3A_2 (PASS)"
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1

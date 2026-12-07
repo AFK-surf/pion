@@ -9759,14 +9759,18 @@ fn sig_feff_is_safe_builtin_callee(tc : TypeChecker, c : String) -> Bool {
 }
 
 ///|
-/// Transitive `#feff` sound array-mutation check for sibling-file calls in unit
-/// mode (never inspects sibling AST bodies; fail-closed on missing/external/
-/// shadowed callees, cycles, or depth >= 16 without cache poisoning).
-pub fn sig_feff_no_arr_mut_vis(
+/// Transitive `#feff` sound array/field-mutation check for sibling-file calls
+/// in unit mode (never inspects sibling AST bodies; fail-closed on missing/
+/// external/shadowed callees, cycles, or depth >= 16 without cache poisoning).
+/// `req_kind`: `0` = `no_arr_mut`, `20` = `no_field_mut(mut_field)`,
+/// `4` = both `no_arr_mut` and `no_field_mut(mut_field)`.
+pub fn sig_feff_borrow_safe_vis(
   effects : Map[String, SigFnEffect],
   tc : TypeChecker,
   cache : Map[String, Bool],
   item : String,
+  req_kind : Int,
+  mut_field : String,
   vis : Array[String],
   st : Array[Int],
 ) -> Bool {
@@ -9774,7 +9778,14 @@ pub fn sig_feff_no_arr_mut_vis(
     return false
   }
   if vis.length() >= 16 { st[0] = st[0] | 2; return false }
-  let key = "fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + item } else { item })
+  let base_key = "fn:" + (if tc.pkg_name.length() > 0 { tc.pkg_name + "::" + item } else { item })
+  let key = if req_kind == 0 {
+    base_key
+  } else if req_kind == 20 {
+    "@fm:" + mut_field + ":" + base_key
+  } else {
+    "@afm:" + mut_field + ":" + base_key
+  }
   let mut vi = 0
   while vi < vis.length() {
     if vis[vi] == key { st[0] = st[0] | 1; return false }
@@ -9787,7 +9798,14 @@ pub fn sig_feff_no_arr_mut_vis(
   match effects.get(item) {
     None => { cache.set(key, false); false }
     Some(eff) => {
-      if eff.writes_any || eff.mutates_any_array || eff.has_custom_eq_risk {
+      let need_no_arr = (req_kind & 16) == 0
+      let need_no_field = (req_kind & 4) != 0
+      let field_conflict = need_no_field && (if mut_field.length() == 0 || mut_field == "*" {
+        eff.written_fields.length() > 0
+      } else {
+        str_arr_contains(eff.written_fields, mut_field)
+      })
+      if eff.writes_any || eff.has_custom_eq_risk || (need_no_arr && eff.mutates_any_array) || field_conflict {
         cache.set(key, false)
         return false
       }
@@ -9799,7 +9817,7 @@ pub fn sig_feff_no_arr_mut_vis(
       while ci < eff.callees.length() {
         let c = eff.callees[ci]
         if effects.contains(c) || tc.fns.contains(c) || tc.methods.contains(c) {
-          if !sig_feff_no_arr_mut_vis(effects, tc, cache, c, vis, st) { ok = false; break }
+          if !sig_feff_borrow_safe_vis(effects, tc, cache, c, req_kind, mut_field, vis, st) { ok = false; break }
         } else if !sig_feff_is_safe_builtin_callee(tc, c) {
           ok = false
           break
