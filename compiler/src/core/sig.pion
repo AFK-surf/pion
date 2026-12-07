@@ -8262,8 +8262,104 @@ struct SigFeffAcc {
   mut mutates_any_array : Bool
   mut has_custom_eq_risk : Bool
   mut has_arg_call : Bool
+  mut xpkg_mode : Bool
+  mut xpkg_aliases : Option[Map[String, Bool]]
   written_fields : Map[String, Bool]
   callees : Map[String, Bool]
+  local_tys : Map[String, String]
+  undo_k : Array[String]
+  undo_v : Array[Option[String]]
+}
+
+///|
+fn sig_feff_acc_new() -> SigFeffAcc {
+  SigFeffAcc::{
+    writes_any: false,
+    mutates_any_array: false,
+    has_custom_eq_risk: false,
+    has_arg_call: false,
+    xpkg_mode: false,
+    xpkg_aliases: None,
+    written_fields: Map([]),
+    callees: Map([]),
+    local_tys: Map([]),
+    undo_k: [],
+    undo_v: [],
+  }
+}
+
+///|
+fn sig_feff_scope_set(acc : SigFeffAcc, name : String, ty : String) -> Unit {
+  acc.undo_k.push(name)
+  acc.undo_v.push(acc.local_tys.get(name))
+  acc.local_tys.set(name, ty)
+}
+
+///|
+fn sig_feff_scope_restore(acc : SigFeffAcc, mark : Int) -> Unit {
+  while acc.undo_k.length() > mark {
+    let k = match acc.undo_k.pop() {
+      Some(s) => s
+      None => break
+    }
+    match acc.undo_v.pop() {
+      Some(Some(pv)) => acc.local_tys.set(k, pv)
+      _ => acc.local_tys.remove(k)
+    }
+  }
+}
+
+///|
+fn sig_feff_acc_reset(
+  acc : SigFeffAcc,
+  xpkg_mode : Bool,
+  xpkg_aliases : Option[Map[String, Bool]],
+) -> Unit {
+  acc.writes_any = false
+  acc.mutates_any_array = false
+  acc.has_custom_eq_risk = false
+  acc.has_arg_call = false
+  acc.xpkg_mode = xpkg_mode
+  acc.xpkg_aliases = xpkg_aliases
+  if acc.written_fields.length() > 0 { acc.written_fields.clear() }
+  if acc.callees.length() > 0 { acc.callees.clear() }
+  sig_feff_scope_restore(acc, 0)
+}
+
+///|
+fn sig_feff_bind_pat(pat : Pattern, acc : SigFeffAcc) -> Unit {
+  match pat {
+    PIdent(name, _) =>
+      if name != "_" {
+        sig_feff_scope_set(acc, name, "")
+      }
+    PVariant(_, _, sub, _, _) | PTuple(sub, _) => {
+      let mut i = 0
+      while i < sub.length() {
+        sig_feff_bind_pat(sub[i], acc)
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn sig_feff_bind_cond_pats(e : Expr, acc : SigFeffAcc) -> Unit {
+  let mut cur = e
+  while true {
+    match cur {
+      EIs(_, pat, _) => {
+        sig_feff_bind_pat(pat, acc)
+        return
+      }
+      EBinary("&&", l, r, _) => {
+        sig_feff_bind_cond_pats(r, acc)
+        cur = l
+      }
+      _ => return
+    }
+  }
 }
 
 ///|
@@ -8687,7 +8783,6 @@ fn sig_feff_place_has_index(e : Expr) -> Bool {
 ///|
 fn sig_feff_scan_expr(
   e : Expr,
-  local_tys : Map[String, String],
   tparams : Array[String],
   acc : SigFeffAcc,
 ) -> Unit {
@@ -8713,7 +8808,7 @@ fn sig_feff_scan_expr(
       acc.mutates_any_array = true
     }
     EUnary(_, inner, _) => {
-      let ut = sig_feff_infer_expr_ty(inner, local_tys, tparams)
+      let ut = sig_feff_infer_expr_ty(inner, acc.local_tys, tparams)
       if ut != "Int" &&
         ut != "Int64" &&
         ut != "UInt" &&
@@ -8728,54 +8823,50 @@ fn sig_feff_scan_expr(
         acc.mutates_any_array = true
         return
       }
-      sig_feff_scan_expr(inner, local_tys, tparams, acc)
+      sig_feff_scan_expr(inner, tparams, acc)
     }
     EMove(inner, _)
     | EAs(inner, _, _)
     | EField(inner, _, _)
     | ENamedArg(_, _, inner, _)
-    | EIs(inner, _, _) => sig_feff_scan_expr(inner, local_tys, tparams, acc)
+    | EIs(inner, _, _) => sig_feff_scan_expr(inner, tparams, acc)
     EBinary(op, l, r, _) => {
       if op == "==" || op == "!=" {
         if !sig_feff_is_prim_or_str_lit(l) &&
           !sig_feff_is_prim_or_str_lit(r) &&
-          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, local_tys, tparams)) &&
-          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, local_tys, tparams)) {
+          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, acc.local_tys, tparams)) &&
+          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, acc.local_tys, tparams)) {
           acc.has_custom_eq_risk = true
+          // Mirrors `sig_xpkg_resolve_borrow`'s opaque gate (`writes_any || has_custom_eq_risk || written_fields.length() > 12`).
+          if acc.xpkg_mode {
+            acc.writes_any = true
+            acc.mutates_any_array = true
+            return
+          }
         }
       } else if op != "&&" && op != "||" {
-        if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, local_tys, tparams)) &&
-          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, local_tys, tparams)) {
+        if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(l, acc.local_tys, tparams)) &&
+          !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(r, acc.local_tys, tparams)) {
           acc.writes_any = true
           acc.mutates_any_array = true
           return
         }
       }
-      sig_feff_scan_expr(l, local_tys, tparams, acc)
+      sig_feff_scan_expr(l, tparams, acc)
       if acc.writes_any && acc.mutates_any_array {
         return
       }
-      let r_tys = if op == "&&" {
-        let is_binds : Array[String] = []
-        sig_collect_cond_pat_binds(l, is_binds)
-        if is_binds.length() > 0 {
-          let nt = local_tys.copy()
-          let mut bi = 0
-          while bi < is_binds.length() {
-            nt.set(is_binds[bi], "")
-            bi = bi + 1
-          }
-          nt
-        } else {
-          local_tys
-        }
+      if op == "&&" {
+        let mark = acc.undo_k.length()
+        sig_feff_bind_cond_pats(l, acc)
+        sig_feff_scan_expr(r, tparams, acc)
+        sig_feff_scope_restore(acc, mark)
       } else {
-        local_tys
+        sig_feff_scan_expr(r, tparams, acc)
       }
-      sig_feff_scan_expr(r, r_tys, tparams, acc)
     }
     EIndex(l, r, _) => {
-      let lt = sig_feff_infer_expr_ty(l, local_tys, tparams)
+      let lt = sig_feff_infer_expr_ty(l, acc.local_tys, tparams)
       if lt != "Array" &&
         lt != "FixedArray" &&
         lt != "ImmArray" &&
@@ -8787,62 +8878,84 @@ fn sig_feff_scan_expr(
         acc.mutates_any_array = true
         return
       }
-      sig_feff_scan_expr(l, local_tys, tparams, acc)
-      sig_feff_scan_expr(r, local_tys, tparams, acc)
+      sig_feff_scan_expr(l, tparams, acc)
+      sig_feff_scan_expr(r, tparams, acc)
     }
     ECall(callee, args, _) => {
+      match callee {
+        EIdent(cname, _) =>
+          if acc.local_tys.contains(cname) {
+            acc.writes_any = true
+            acc.mutates_any_array = true
+            return
+          }
+        EPath(qual, _, _) =>
+          if acc.xpkg_mode {
+            match acc.xpkg_aliases {
+              Some(fa) => {
+                let first_seg = match qual.index_of("::") {
+                  i if i >= 0 => slice_str(qual, 0, i)
+                  _ => qual
+                }
+                if fa.contains(first_seg) {
+                  acc.writes_any = true
+                  acc.mutates_any_array = true
+                  return
+                }
+              }
+              None => ()
+            }
+          }
+        _ => {
+          acc.writes_any = true
+          acc.mutates_any_array = true
+          return
+        }
+      }
       if args.length() > 0 {
         acc.has_arg_call = true
       }
       let mut i = 0
       while i < args.length() {
-        sig_feff_scan_expr(args[i], local_tys, tparams, acc)
+        sig_feff_scan_expr(args[i], tparams, acc)
         if acc.writes_any && acc.mutates_any_array {
           return
         }
         i = i + 1
       }
       match callee {
-        EIdent(cname, _) =>
-          if local_tys.contains(cname) {
-            acc.writes_any = true
-            acc.mutates_any_array = true
-          } else {
-            acc.callees.set(cname, true)
-          }
+        EIdent(cname, _) => acc.callees.set(cname, true)
         EPath(qual, mem, _) => acc.callees.set(qual + "::" + mem, true)
-        _ => {
-          acc.writes_any = true
-          acc.mutates_any_array = true
-        }
+        _ => ()
       }
     }
     EMethodCall(obj, mname, args, _) => {
+      let ot = sig_feff_infer_expr_ty(obj, acc.local_tys, tparams)
+      if sig_feff_builtin_method_ret_ty(ot, mname).length() == 0 {
+        acc.writes_any = true
+        acc.mutates_any_array = true
+        return
+      }
       if args.length() > 0 {
         acc.has_arg_call = true
       }
-      sig_feff_scan_expr(obj, local_tys, tparams, acc)
+      sig_feff_scan_expr(obj, tparams, acc)
       if acc.writes_any && acc.mutates_any_array {
         return
       }
       let mut i = 0
       while i < args.length() {
-        sig_feff_scan_expr(args[i], local_tys, tparams, acc)
+        sig_feff_scan_expr(args[i], tparams, acc)
         if acc.writes_any && acc.mutates_any_array {
           return
         }
         i = i + 1
       }
-      let ot = sig_feff_infer_expr_ty(obj, local_tys, tparams)
-      if sig_feff_builtin_method_ret_ty(ot, mname).length() == 0 {
-        acc.writes_any = true
-        acc.mutates_any_array = true
-      }
     }
     EArrayLit(elems, _) | ETuple(elems, _) | EDotVariant(_, elems, _) => {
       let mut i = 0
       while i < elems.length() {
-        sig_feff_scan_expr(elems[i], local_tys, tparams, acc)
+        sig_feff_scan_expr(elems[i], tparams, acc)
         if acc.writes_any && acc.mutates_any_array {
           return
         }
@@ -8851,12 +8964,12 @@ fn sig_feff_scan_expr(
     }
     EStructLit(_, spread_opt, fields, _) => {
       match spread_opt {
-        Some(b) => sig_feff_scan_expr(b, local_tys, tparams, acc)
+        Some(b) => sig_feff_scan_expr(b, tparams, acc)
         None => ()
       }
       let mut i = 0
       while i < fields.length() {
-        sig_feff_scan_expr(fields[i].value, local_tys, tparams, acc)
+        sig_feff_scan_expr(fields[i].value, tparams, acc)
         if acc.writes_any && acc.mutates_any_array {
           return
         }
@@ -8864,63 +8977,49 @@ fn sig_feff_scan_expr(
       }
     }
     EBlock(stmts, _) => {
-      let sub_tys = local_tys.copy()
-      sig_feff_scan_stmts(stmts, sub_tys, tparams, acc)
+      let mark = acc.undo_k.length()
+      sig_feff_scan_stmts(stmts, tparams, acc)
+      sig_feff_scope_restore(acc, mark)
     }
     EIf(cond, then_stmts, else_opt, _) => {
-      sig_feff_scan_expr(cond, local_tys, tparams, acc)
+      sig_feff_scan_expr(cond, tparams, acc)
       if acc.writes_any && acc.mutates_any_array {
         return
       }
-      let then_tys = local_tys.copy()
-      let is_binds : Array[String] = []
-      sig_collect_cond_pat_binds(cond, is_binds)
-      let mut bi = 0
-      while bi < is_binds.length() {
-        then_tys.set(is_binds[bi], "")
-        bi = bi + 1
-      }
-      sig_feff_scan_stmts(then_stmts, then_tys, tparams, acc)
+      let mark = acc.undo_k.length()
+      sig_feff_bind_cond_pats(cond, acc)
+      sig_feff_scan_stmts(then_stmts, tparams, acc)
+      sig_feff_scope_restore(acc, mark)
       if acc.writes_any && acc.mutates_any_array {
         return
       }
       match else_opt {
-        Some(el) => sig_feff_scan_expr(el, local_tys, tparams, acc)
+        Some(el) => sig_feff_scan_expr(el, tparams, acc)
         None => ()
       }
     }
     EMatch(scrut, arms, _) => {
-      sig_feff_scan_expr(scrut, local_tys, tparams, acc)
+      sig_feff_scan_expr(scrut, tparams, acc)
       let mut i = 0
       while i < arms.length() {
         if acc.writes_any && acc.mutates_any_array {
           return
         }
-        let arm_tys = local_tys.copy()
-        let pbinds : Array[String] = []
-        sig_collect_pat_binds(arms[i].pat, pbinds)
-        let mut pi = 0
-        while pi < pbinds.length() {
-          arm_tys.set(pbinds[pi], "")
-          pi = pi + 1
-        }
+        let mark = acc.undo_k.length()
+        sig_feff_bind_pat(arms[i].pat, acc)
         match arms[i].guard_expr {
           Some(ge) => {
-            sig_feff_scan_expr(ge, arm_tys, tparams, acc)
+            sig_feff_scan_expr(ge, tparams, acc)
             if acc.writes_any && acc.mutates_any_array {
+              sig_feff_scope_restore(acc, mark)
               return
             }
-            let gbinds : Array[String] = []
-            sig_collect_cond_pat_binds(ge, gbinds)
-            let mut gi = 0
-            while gi < gbinds.length() {
-              arm_tys.set(gbinds[gi], "")
-              gi = gi + 1
-            }
+            sig_feff_bind_cond_pats(ge, acc)
           }
           None => ()
         }
-        sig_feff_scan_expr(arms[i].body, arm_tys, tparams, acc)
+        sig_feff_scan_expr(arms[i].body, tparams, acc)
+        sig_feff_scope_restore(acc, mark)
         i = i + 1
       }
     }
@@ -8935,7 +9034,6 @@ fn sig_feff_scan_expr(
 ///|
 fn sig_feff_scan_stmt(
   s : Stmt,
-  local_tys : Map[String, String],
   tparams : Array[String],
   acc : SigFeffAcc,
 ) -> Unit {
@@ -8944,19 +9042,25 @@ fn sig_feff_scan_stmt(
   }
   match s {
     SLet(lname, _, te, init, _) => {
-      sig_feff_scan_expr(init, local_tys, tparams, acc)
+      sig_feff_scan_expr(init, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
       if lname != "_" {
         let t0 = sig_feff_ty_name(te, tparams)
-        let ty = if t0.length() > 0 { t0 } else { sig_feff_infer_expr_ty(init, local_tys, tparams) }
-        local_tys.set(lname, ty)
+        let ty = if t0.length() > 0 { t0 } else { sig_feff_infer_expr_ty(init, acc.local_tys, tparams) }
+        sig_feff_scope_set(acc, lname, ty)
       }
     }
     SLetTuple(lnames, _, init, _) => {
-      sig_feff_scan_expr(init, local_tys, tparams, acc)
+      sig_feff_scan_expr(init, tparams, acc)
+      if acc.writes_any && acc.mutates_any_array {
+        return
+      }
       let mut i = 0
       while i < lnames.length() {
         if lnames[i] != "_" {
-          local_tys.set(lnames[i], "")
+          sig_feff_scope_set(acc, lnames[i], "")
         }
         i = i + 1
       }
@@ -8966,6 +9070,12 @@ fn sig_feff_scan_stmt(
         EIdent(_, _) => ()
         EField(_, fname, _) => {
           acc.written_fields.set(fname, true)
+          // Mirrors `sig_xpkg_resolve_borrow`'s opaque gate (`writes_any || has_custom_eq_risk || written_fields.length() > 12`).
+          if acc.xpkg_mode && acc.written_fields.length() > 12 {
+            acc.writes_any = true
+            acc.mutates_any_array = true
+            return
+          }
           if sig_feff_place_has_index(lhs) {
             acc.mutates_any_array = true
           }
@@ -8974,14 +9084,15 @@ fn sig_feff_scan_stmt(
         _ => {
           acc.writes_any = true
           acc.mutates_any_array = true
+          return
         }
       }
-      sig_feff_scan_expr(lhs, local_tys, tparams, acc)
-      sig_feff_scan_expr(rhs, local_tys, tparams, acc)
+      sig_feff_scan_expr(lhs, tparams, acc)
+      sig_feff_scan_expr(rhs, tparams, acc)
     }
     SCompoundAssign(_, lhs, rhs, _) => {
-      if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(lhs, local_tys, tparams)) ||
-        !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(rhs, local_tys, tparams)) {
+      if !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(lhs, acc.local_tys, tparams)) ||
+        !sig_feff_is_known_prim_ty(sig_feff_infer_expr_ty(rhs, acc.local_tys, tparams)) {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
@@ -8990,6 +9101,12 @@ fn sig_feff_scan_stmt(
         EIdent(_, _) => ()
         EField(_, fname, _) => {
           acc.written_fields.set(fname, true)
+          // Mirrors `sig_xpkg_resolve_borrow`'s opaque gate (`writes_any || has_custom_eq_risk || written_fields.length() > 12`).
+          if acc.xpkg_mode && acc.written_fields.length() > 12 {
+            acc.writes_any = true
+            acc.mutates_any_array = true
+            return
+          }
           if sig_feff_place_has_index(lhs) {
             acc.mutates_any_array = true
           }
@@ -8998,63 +9115,57 @@ fn sig_feff_scan_stmt(
         _ => {
           acc.writes_any = true
           acc.mutates_any_array = true
+          return
         }
       }
-      sig_feff_scan_expr(lhs, local_tys, tparams, acc)
-      sig_feff_scan_expr(rhs, local_tys, tparams, acc)
+      sig_feff_scan_expr(lhs, tparams, acc)
+      sig_feff_scan_expr(rhs, tparams, acc)
     }
     SGuard(cond, else_body, _) => {
-      sig_feff_scan_expr(cond, local_tys, tparams, acc)
+      sig_feff_scan_expr(cond, tparams, acc)
       if acc.writes_any && acc.mutates_any_array {
         return
       }
-      let eb_tys = local_tys.copy()
-      sig_feff_scan_stmts(else_body, eb_tys, tparams, acc)
-      let is_binds : Array[String] = []
-      sig_collect_cond_pat_binds(cond, is_binds)
-      let mut bi = 0
-      while bi < is_binds.length() {
-        local_tys.set(is_binds[bi], "")
-        bi = bi + 1
-      }
+      let mark = acc.undo_k.length()
+      sig_feff_scan_stmts(else_body, tparams, acc)
+      sig_feff_scope_restore(acc, mark)
+      sig_feff_bind_cond_pats(cond, acc)
     }
     SWhile(cond, body, _) => {
-      sig_feff_scan_expr(cond, local_tys, tparams, acc)
+      sig_feff_scan_expr(cond, tparams, acc)
       if acc.writes_any && acc.mutates_any_array {
         return
       }
-      let body_tys = local_tys.copy()
-      let is_binds : Array[String] = []
-      sig_collect_cond_pat_binds(cond, is_binds)
-      let mut bi = 0
-      while bi < is_binds.length() {
-        body_tys.set(is_binds[bi], "")
-        bi = bi + 1
-      }
-      sig_feff_scan_stmts(body, body_tys, tparams, acc)
+      let mark = acc.undo_k.length()
+      sig_feff_bind_cond_pats(cond, acc)
+      sig_feff_scan_stmts(body, tparams, acc)
+      sig_feff_scope_restore(acc, mark)
     }
     SBenchLoop(body, _) => {
-      let body_tys = local_tys.copy()
-      sig_feff_scan_stmts(body, body_tys, tparams, acc)
+      let mark = acc.undo_k.length()
+      sig_feff_scan_stmts(body, tparams, acc)
+      sig_feff_scope_restore(acc, mark)
     }
     SFor(init_s, cond, step_s, body, _) => {
-      let loop_tys = local_tys.copy()
-      sig_feff_scan_stmt(init_s, loop_tys, tparams, acc)
-      sig_feff_scan_expr(cond, loop_tys, tparams, acc)
-      sig_feff_scan_stmt(step_s, loop_tys, tparams, acc)
-      sig_feff_scan_stmts(body, loop_tys, tparams, acc)
+      let mark = acc.undo_k.length()
+      sig_feff_scan_stmt(init_s, tparams, acc)
+      sig_feff_scan_expr(cond, tparams, acc)
+      sig_feff_scan_stmt(step_s, tparams, acc)
+      sig_feff_scan_stmts(body, tparams, acc)
+      sig_feff_scope_restore(acc, mark)
     }
     SForRange(vname, start_e, end_e, _, body, _) => {
-      sig_feff_scan_expr(start_e, local_tys, tparams, acc)
-      sig_feff_scan_expr(end_e, local_tys, tparams, acc)
+      sig_feff_scan_expr(start_e, tparams, acc)
+      sig_feff_scan_expr(end_e, tparams, acc)
       if acc.writes_any && acc.mutates_any_array {
         return
       }
-      let loop_tys = local_tys.copy()
+      let mark = acc.undo_k.length()
       if vname != "_" {
-        loop_tys.set(vname, "Int")
+        sig_feff_scope_set(acc, vname, "Int")
       }
-      sig_feff_scan_stmts(body, loop_tys, tparams, acc)
+      sig_feff_scan_stmts(body, tparams, acc)
+      sig_feff_scope_restore(acc, mark)
     }
     SForIn(_, _, _, _, _) => {
       acc.writes_any = true
@@ -9062,22 +9173,21 @@ fn sig_feff_scan_stmt(
     }
     SReturn(opt, _) =>
       match opt {
-        Some(e) => sig_feff_scan_expr(e, local_tys, tparams, acc)
+        Some(e) => sig_feff_scan_expr(e, tparams, acc)
         None => ()
       }
     SBreak(_) | SContinue(_) => ()
     SDebugAssert(c, m, _) => {
-      sig_feff_scan_expr(c, local_tys, tparams, acc)
-      sig_feff_scan_expr(m, local_tys, tparams, acc)
+      sig_feff_scan_expr(c, tparams, acc)
+      sig_feff_scan_expr(m, tparams, acc)
     }
-    SExpr(e, _) => sig_feff_scan_expr(e, local_tys, tparams, acc)
+    SExpr(e, _) => sig_feff_scan_expr(e, tparams, acc)
   }
 }
 
 ///|
 fn sig_feff_scan_stmts(
   stmts : Array[Stmt],
-  local_tys : Map[String, String],
   tparams : Array[String],
   acc : SigFeffAcc,
 ) -> Unit {
@@ -9086,16 +9196,19 @@ fn sig_feff_scan_stmts(
     if acc.writes_any && acc.mutates_any_array {
       return
     }
-    sig_feff_scan_stmt(stmts[i], local_tys, tparams, acc)
+    sig_feff_scan_stmt(stmts[i], tparams, acc)
     i = i + 1
   }
 }
 
 ///|
-fn sig_compute_borrow_effect(
+fn sig_compute_borrow_effect_with_acc(
+  acc : SigFeffAcc,
   fd : FnDecl,
   self_ty : String,
   tparams : Array[String],
+  xpkg_mode : Bool,
+  xpkg_aliases : Option[Map[String, Bool]],
 ) -> SigFnEffect {
   let mut pi = 0
   while pi < fd.params.length() {
@@ -9104,20 +9217,16 @@ fn sig_compute_borrow_effect(
     }
     pi = pi + 1
   }
-  let acc = SigFeffAcc::{
-    writes_any: false,
-    mutates_any_array: false,
-    has_custom_eq_risk: false,
-    has_arg_call: false,
-    written_fields: Map([]),
-    callees: Map([]),
-  }
-  let local_tys : Map[String, String] = Map([])
+  sig_feff_acc_reset(acc, xpkg_mode, xpkg_aliases)
   pi = 0
   while pi < fd.params.length() {
     match fd.params[pi].default_expr {
-      Some(de) => sig_feff_scan_expr(de, local_tys, tparams, acc)
+      Some(de) => sig_feff_scan_expr(de, tparams, acc)
       None => ()
+    }
+    if acc.writes_any && acc.mutates_any_array {
+      sig_feff_scope_restore(acc, 0)
+      return sig_feff_opaque()
     }
     let pname = fd.params[pi].name
     if pname != "_" {
@@ -9125,19 +9234,23 @@ fn sig_compute_borrow_effect(
       if pty.length() == 0 && pname == "self" && self_ty.length() > 0 && !str_arr_contains(tparams, self_ty) {
         pty = if self_ty == "Float32" { "Float" } else { self_ty }
       }
-      local_tys.set(pname, pty)
+      sig_feff_scope_set(acc, pname, pty)
     }
     pi = pi + 1
   }
-  sig_feff_scan_stmts(fd.body, local_tys, tparams, acc)
-  let written_fields : Array[String] = if !acc.writes_any {
+  sig_feff_scan_stmts(fd.body, tparams, acc)
+  sig_feff_scope_restore(acc, 0)
+  if acc.writes_any && acc.mutates_any_array {
+    return sig_feff_opaque()
+  }
+  let written_fields : Array[String] = if !acc.writes_any && acc.written_fields.length() > 0 {
     let fks = acc.written_fields.keys()
     sig_sort_strs_fast(fks)
     fks
   } else {
     []
   }
-  let callees : Array[String] = if !(acc.writes_any && acc.mutates_any_array) {
+  let callees : Array[String] = if acc.callees.length() > 0 {
     let cks = acc.callees.keys()
     sig_sort_strs_fast(cks)
     cks
@@ -9147,8 +9260,8 @@ fn sig_compute_borrow_effect(
   SigFnEffect::{
     writes_any: acc.writes_any,
     mutates_any_array: acc.mutates_any_array,
-    has_custom_eq_risk: !(acc.writes_any && acc.mutates_any_array) && acc.has_custom_eq_risk,
-    has_arg_call: !(acc.writes_any && acc.mutates_any_array) && acc.has_arg_call,
+    has_custom_eq_risk: acc.has_custom_eq_risk,
+    has_arg_call: acc.has_arg_call,
     written_fields: written_fields,
     callees: callees,
     agg_noescape_mask: 0L,
@@ -9157,43 +9270,42 @@ fn sig_compute_borrow_effect(
 }
 
 ///|
-fn sig_compute_fn_effect(
+fn sig_compute_fn_effect_with_acc(
+  acc : SigFeffAcc,
   fd : FnDecl,
   self_ty : String,
   extra_tparams : Array[String],
 ) -> SigFnEffect {
-  let tparams : Array[String] = []
-  let mut ti = 0
-  while ti < extra_tparams.length() {
-    tparams.push(extra_tparams[ti])
-    ti = ti + 1
+  let tparams = if extra_tparams.length() == 0 {
+    fd.type_params
+  } else if fd.type_params.length() == 0 {
+    extra_tparams
+  } else {
+    let tp : Array[String] = []
+    let mut ti = 0
+    while ti < extra_tparams.length() {
+      tp.push(extra_tparams[ti])
+      ti = ti + 1
+    }
+    ti = 0
+    while ti < fd.type_params.length() {
+      tp.push(fd.type_params[ti])
+      ti = ti + 1
+    }
+    tp
   }
-  ti = 0
-  while ti < fd.type_params.length() {
-    tparams.push(fd.type_params[ti])
-    ti = ti + 1
+  let base = sig_compute_borrow_effect_with_acc(acc, fd, self_ty, tparams, false, None)
+  let (agg_mask, clo_mask) = sig_feff_compute_noescape_masks(fd, self_ty, tparams, false)
+  if agg_mask == 0L && clo_mask == 0L {
+    base
+  } else {
+    SigFnEffect::{ ..base, agg_noescape_mask: agg_mask, clo_noescape_mask: clo_mask }
   }
-  let base = sig_compute_borrow_effect(fd, self_ty, tparams)
-  let (agg_mask, clo_mask) = sig_feff_compute_noescape_masks(fd, self_ty, tparams)
-  SigFnEffect::{ ..base, agg_noescape_mask: agg_mask, clo_noescape_mask: clo_mask }
 }
 
 ///|
-fn sig_format_fn_effect_line(
-  fn_key : String,
-  fd : FnDecl,
-  self_ty : String,
-  extra_tparams : Array[String],
-) -> String {
-  format_feff_effect_line(fn_key, sig_compute_fn_effect(fd, self_ty, extra_tparams))
-}
-
-///|
-/// Canonical `#feff` line formatter shared by `sig_format_fn_effect_line` and
-/// CLI `drv_fsum_encode` so unit `.sig` and `.fsum` stay 100% lossless and identical.
-pub fn format_feff_effect_line(fn_key : String, eff : SigFnEffect) -> String {
-  let sb = StringBuilder()
-  sb.write_string("#feff ")
+fn write_feff_effect_line(sb : StringBuilder, prefix : String, fn_key : String, eff : SigFnEffect) -> Unit {
+  sb.write_string(prefix)
   sb.write_string(fn_key)
   sb.write_string("|")
   if eff.writes_any {
@@ -9246,6 +9358,14 @@ pub fn format_feff_effect_line(fn_key : String, eff : SigFnEffect) -> String {
       sb.write_string(eff.clo_noescape_mask.to_string())
     }
   }
+}
+
+///|
+/// Canonical `#feff` line formatter shared by unit `.sig` emission and
+/// CLI `drv_fsum_encode` so unit `.sig` and `.fsum` stay 100% lossless and identical.
+pub fn format_feff_effect_line(fn_key : String, eff : SigFnEffect) -> String {
+  let sb = StringBuilder()
+  write_feff_effect_line(sb, "#feff ", fn_key, eff)
   sb.to_string()
 }
 
@@ -9260,6 +9380,42 @@ fn sig_feff_noesc_clear_name(active : Int64, names : Array[String], target : Str
       cur = cur & (-1L ^ bit)
     }
     i = i + 1
+  }
+  cur
+}
+
+///|
+fn sig_feff_noesc_clear_pat(active : Int64, names : Array[String], pat : Pattern) -> Int64 {
+  if active == 0L { return 0L }
+  match pat {
+    PIdent(name, _) => sig_feff_noesc_clear_name(active, names, name)
+    PVariant(_, _, sub, _, _) | PTuple(sub, _) => {
+      let mut cur = active
+      let mut i = 0
+      while i < sub.length() && cur != 0L {
+        cur = sig_feff_noesc_clear_pat(cur, names, sub[i])
+        i = i + 1
+      }
+      cur
+    }
+    _ => active
+  }
+}
+
+///|
+fn sig_feff_noesc_clear_cond_pats(active : Int64, names : Array[String], e : Expr) -> Int64 {
+  if active == 0L { return 0L }
+  let mut cur = active
+  let mut node = e
+  while cur != 0L {
+    match node {
+      EIs(_, pat, _) => return sig_feff_noesc_clear_pat(cur, names, pat)
+      EBinary("&&", l, r, _) => {
+        cur = sig_feff_noesc_clear_cond_pats(cur, names, r)
+        node = l
+      }
+      _ => return cur
+    }
   }
   cur
 }
@@ -9390,9 +9546,7 @@ fn sig_feff_noesc_scan_expr(
       } else {
         sig_feff_noesc_scan_expr(l, active, in_clo, names, kinds, masks)
         let r_act = if op == "&&" {
-          let bs : Array[String] = []
-          sig_collect_cond_pat_binds(l, bs)
-          sig_feff_noesc_clear_names(active, names, bs)
+          sig_feff_noesc_clear_cond_pats(active, names, l)
         } else {
           active
         }
@@ -9461,11 +9615,9 @@ fn sig_feff_noesc_scan_expr(
     }
     EIf(cond, then_stmts, else_opt, _) => {
       sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
-      let bs : Array[String] = []
-      sig_collect_cond_pat_binds(cond, bs)
       let _ = sig_feff_noesc_scan_stmts(
         then_stmts,
-        sig_feff_noesc_clear_names(active, names, bs),
+        sig_feff_noesc_clear_cond_pats(active, names, cond),
         in_clo,
         names,
         kinds,
@@ -9510,15 +9662,11 @@ fn sig_feff_noesc_scan_expr(
       }
       let mut ai = 0
       while ai < arms.length() {
-        let pbs : Array[String] = []
-        sig_collect_pat_binds(arms[ai].pat, pbs)
-        let mut arm_act = sig_feff_noesc_clear_names(active, names, pbs)
+        let mut arm_act = sig_feff_noesc_clear_pat(active, names, arms[ai].pat)
         match arms[ai].guard_expr {
           Some(ge) => {
             sig_feff_noesc_scan_expr(ge, arm_act, in_clo, names, kinds, masks)
-            let gbs : Array[String] = []
-            sig_collect_cond_pat_binds(ge, gbs)
-            arm_act = sig_feff_noesc_clear_names(arm_act, names, gbs)
+            arm_act = sig_feff_noesc_clear_cond_pats(arm_act, names, ge)
           }
           None => ()
         }
@@ -9575,17 +9723,13 @@ fn sig_feff_noesc_scan_stmt(
     SGuard(cond, else_body, _) => {
       sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
       let _ = sig_feff_noesc_scan_stmts(else_body, active, in_clo, names, kinds, masks)
-      let bs : Array[String] = []
-      sig_collect_cond_pat_binds(cond, bs)
-      sig_feff_noesc_clear_names(active, names, bs)
+      sig_feff_noesc_clear_cond_pats(active, names, cond)
     }
     SWhile(cond, body, _) => {
       sig_feff_noesc_scan_expr(cond, active, in_clo, names, kinds, masks)
-      let bs : Array[String] = []
-      sig_collect_cond_pat_binds(cond, bs)
       let _ = sig_feff_noesc_scan_stmts(
         body,
-        sig_feff_noesc_clear_names(active, names, bs),
+        sig_feff_noesc_clear_cond_pats(active, names, cond),
         in_clo,
         names,
         kinds,
@@ -9666,42 +9810,54 @@ fn sig_feff_compute_noescape_masks(
   fd : FnDecl,
   self_ty : String,
   tparams : Array[String],
+  only_clo : Bool,
 ) -> (Int64, Int64) {
   let np = if fd.params.length() < 62 { fd.params.length() } else { 62 }
   if np == 0 { return (0L, 0L) }
-  let names : Array[String] = []
-  let kinds : Array[Int] = []
   let mut agg_cand : Int64 = 0L
   let mut clo_cand : Int64 = 0L
   let mut pi = 0
   while pi < np {
     let p = fd.params[pi]
-    names.push(p.name)
-    let mut k = 0
     if !p.is_mut && !p.is_into && p.name != "_" {
       let bit = 1L << pi.to_int64()
       match p.ty {
         TyFn(_, _, _) => clo_cand = clo_cand | bit
-        TyTuple(es, _) if es.length() >= 1 => agg_cand = agg_cand | bit
-        TyName(_, _, _) => {
+        TyTuple(es, _) if !only_clo && es.length() >= 1 => agg_cand = agg_cand | bit
+        TyName(_, _, _) if !only_clo => {
           let tn = sig_feff_ty_name(p.ty, tparams)
           if !sig_feff_noesc_is_excluded_agg_ty(tn) {
             agg_cand = agg_cand | bit
-            if tn == "Option" { k = 1 } else if tn == "StrView" { k = 2 } else if tn == "BytesView" { k = 3 }
           }
         }
-        TyMissing(_) if p.name == "self" && self_ty.length() > 0 && !str_arr_contains(tparams, self_ty) =>
+        TyMissing(_) if !only_clo && p.name == "self" && self_ty.length() > 0 && !str_arr_contains(tparams, self_ty) =>
           if !sig_feff_noesc_is_excluded_agg_ty(self_ty) {
             agg_cand = agg_cand | bit
-            if self_ty == "Option" { k = 1 } else if self_ty == "StrView" { k = 2 } else if self_ty == "BytesView" { k = 3 }
           }
         _ => ()
       }
     }
-    kinds.push(k)
     pi = pi + 1
   }
   if agg_cand == 0L && clo_cand == 0L { return (0L, 0L) }
+  let names : Array[String] = []
+  let kinds : Array[Int] = []
+  pi = 0
+  while pi < np {
+    let p = fd.params[pi]
+    names.push(p.name)
+    let mut k = 0
+    if (agg_cand & (1L << pi.to_int64())) != 0L {
+      let tn = match p.ty {
+        TyName(_, _, _) => sig_feff_ty_name(p.ty, tparams)
+        TyMissing(_) => self_ty
+        _ => ""
+      }
+      if tn == "Option" { k = 1 } else if tn == "StrView" { k = 2 } else if tn == "BytesView" { k = 3 }
+    }
+    kinds.push(k)
+    pi = pi + 1
+  }
   let masks : Array[Int64] = [agg_cand, clo_cand]
   let active = agg_cand | clo_cand
   pi = 0
@@ -9866,6 +10022,7 @@ pub fn sig_feff_borrow_safe_vis(
 ///|
 pub fn collect_pkg_feff_lines(pkg : Package) -> Array[String] {
   let out : Array[String] = []
+  let acc = sig_feff_acc_new()
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
@@ -9878,18 +10035,16 @@ pub fn collect_pkg_feff_lines(pkg : Package) -> Array[String] {
           } else {
             fd.name
           }
-          out.push(sig_format_fn_effect_line(fkey, fd, fd.receiver_type, []))
+          out.push(format_feff_effect_line(fkey, sig_compute_fn_effect_with_acc(acc, fd, fd.receiver_type, [])))
         }
         DImpl(id) => {
           let mut mi = 0
           while mi < id.methods.length() {
             let md = id.methods[mi]
             out.push(
-              sig_format_fn_effect_line(
+              format_feff_effect_line(
                 "impl:" + id.trait_name + "::" + id.target_type + "::" + md.name,
-                md,
-                id.target_type,
-                id.type_params,
+                sig_compute_fn_effect_with_acc(acc, md, id.target_type, id.type_params),
               ),
             )
             mi = mi + 1
@@ -10045,16 +10200,22 @@ fn feff_marks_at(path : String, text : String) -> Array[String] {
 
 ///|
 struct SigPkgFeffSyms {
-  structs : Map[String, Bool]
+  type_syms : Map[String, Bool]
   enums : Map[String, Array[String]]
-  traits : Map[String, Bool]
-  extern_fns : Map[String, Bool]
-  consts : Map[String, Bool]
+  val_syms : Map[String, Bool]
   variant_to_enum : Map[String, Bool]
   reexports : Map[String, Bool]
   import_aliases : Map[String, Bool]
   local_fns : Map[String, Bool]
   borrow_shadow : Bool
+}
+
+///|
+fn sig_is_borrow_shadow_name(name : String) -> Bool {
+  name == "StringBuilder" || name == "Array" || name == "FixedArray" ||
+  name == "ImmArray" || name == "String" || name == "StrView" ||
+  name == "Bytes" || name == "BytesView" || name == "Map" ||
+  name == "Option" || name == "Result" || name == "Math"
 }
 
 ///|
@@ -10069,12 +10230,12 @@ fn sig_feff_pkg_is_safe_builtin_callee(syms : SigPkgFeffSyms, c : String) -> Boo
       Some(vs) => return str_arr_contains(vs, m)
       None => ()
     }
-    if syms.structs.contains(q) || syms.traits.contains(q) { return false }
+    if syms.type_syms.contains(q) { return false }
     return sig_feff_is_safe_builtin_qual(q, m)
   }
-  if syms.extern_fns.contains(c) || syms.consts.contains(c) { return false }
+  if syms.val_syms.contains(c) { return false }
   if c == "Some" || c == "Ok" || c == "Err" || c == "panic" || c == "abort" { return true }
-  if c == "StringBuilder" { return !syms.structs.contains("StringBuilder") }
+  if c == "StringBuilder" { return !syms.type_syms.contains("StringBuilder") }
   syms.variant_to_enum.contains(c)
 }
 
@@ -10094,8 +10255,9 @@ fn sig_feff_opaque() -> SigFnEffect {
 
 ///|
 fn sig_xpkg_get_raw_borrow(
+  acc : SigFeffAcc,
   fn_decls : Map[String, (FnDecl, Int)],
-  file_alias_maps : Array[Map[String, Bool]],
+  file_alias_maps : Array[Option[Map[String, Bool]]],
   raw_cache : Map[String, SigFnEffect],
   fkey : String,
 ) -> Option[SigFnEffect] {
@@ -10105,21 +10267,8 @@ fn sig_xpkg_get_raw_borrow(
   }
   match fn_decls.get(fkey) {
     Some((fd, fidx)) if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 => {
-      let mut eff = sig_compute_borrow_effect(fd, fd.receiver_type, [])
-      if !eff.writes_any && fidx < file_alias_maps.length() {
-        let fa = file_alias_maps[fidx]
-        if fa.length() > 0 {
-          let mut ci = 0
-          while ci < eff.callees.length() {
-            let qp = split_qual_name(eff.callees[ci])
-            if qp.prefix.length() > 0 && fa.contains(qp.prefix) {
-              eff = sig_feff_opaque()
-              break
-            }
-            ci = ci + 1
-          }
-        }
-      }
+      let fa = if fidx < file_alias_maps.length() { file_alias_maps[fidx] } else { None }
+      let eff = sig_compute_borrow_effect_with_acc(acc, fd, fd.receiver_type, [], true, fa)
       raw_cache.set(fkey, eff)
       Some(eff)
     }
@@ -10135,8 +10284,9 @@ fn sig_xpkg_get_raw_borrow(
 /// sorted `export_keys`) though non-monotone on chains > 16 deep depending on
 /// whether an intermediate exported key was memoized earlier.
 fn sig_xpkg_resolve_borrow(
+  acc : SigFeffAcc,
   fn_decls : Map[String, (FnDecl, Int)],
-  file_alias_maps : Array[Map[String, Bool]],
+  file_alias_maps : Array[Option[Map[String, Bool]]],
   raw_cache : Map[String, SigFnEffect],
   syms : SigPkgFeffSyms,
   resolved : Map[String, SigFnEffect],
@@ -10149,7 +10299,7 @@ fn sig_xpkg_resolve_borrow(
   if vis.length() >= 16 { st[0] = st[0] | 2; return opaque }
   if str_arr_contains(vis, fkey) { st[0] = st[0] | 1; return opaque }
   match resolved.get(fkey) { Some(r) => return r; None => () }
-  match sig_xpkg_get_raw_borrow(fn_decls, file_alias_maps, raw_cache, fkey) {
+  match sig_xpkg_get_raw_borrow(acc, fn_decls, file_alias_maps, raw_cache, fkey) {
     None => opaque
     Some(eff) => {
       if eff.writes_any || eff.has_custom_eq_risk || eff.written_fields.length() > 12 {
@@ -10187,7 +10337,7 @@ fn sig_xpkg_resolve_borrow(
         if syms.reexports.contains(c) {
           writes_any = true; mut_arr = true; break
         } else if fn_decls.contains(c) {
-          let child = sig_xpkg_resolve_borrow(fn_decls, file_alias_maps, raw_cache, syms, resolved, c, vis, st)
+          let child = sig_xpkg_resolve_borrow(acc, fn_decls, file_alias_maps, raw_cache, syms, resolved, c, vis, st)
           if child.writes_any || child.has_custom_eq_risk {
             writes_any = true; mut_arr = true; break
           }
@@ -10231,19 +10381,6 @@ fn sig_xpkg_resolve_borrow(
 }
 
 ///|
-fn sig_fn_has_fn_type_param(fd : FnDecl) -> Bool {
-  let mut i = 0
-  while i < fd.params.length() && i < 62 {
-    let p = fd.params[i]
-    if !p.is_mut && !p.is_into && p.name != "_" {
-      match p.ty { TyFn(_, _, _) => return true; _ => () }
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
 fn sig_resolve_xpkg_feff_with_priv(
   pkg : Package,
   keep_priv_fns : Map[String, Bool],
@@ -10251,40 +10388,51 @@ fn sig_resolve_xpkg_feff_with_priv(
   if pkg.files.length() > 0 && pkg.files[0].path.ends_with(".pionstub") {
     return parse_feff_lines(pkg.files[0].stub_feff_lines)
   }
-  let structs : Map[String, Bool] = Map([])
+  let type_syms : Map[String, Bool] = Map([])
   let enums : Map[String, Array[String]] = Map([])
-  let traits : Map[String, Bool] = Map([])
-  let extern_fns : Map[String, Bool] = Map([])
-  let consts : Map[String, Bool] = Map([])
+  let val_syms : Map[String, Bool] = Map([])
   let variant_to_enum : Map[String, Bool] = Map([])
   let reexports : Map[String, Bool] = Map([])
   let import_aliases : Map[String, Bool] = Map([])
   let local_fns : Map[String, Bool] = Map([])
   let fn_decls : Map[String, (FnDecl, Int)] = Map([])
-  let file_alias_maps : Array[Map[String, Bool]] = []
+  let file_alias_maps : Array[Option[Map[String, Bool]]] = []
   let export_seen : Map[String, Bool] = Map([])
   let export_keys : Array[String] = []
+  let mut bt_shadow = false
+  let mut borrow_shadow = false
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
-    let file_aliases : Map[String, Bool] = Map([])
-    let mut ii = 0
-    while ii < f.imports.length() {
-      let al = f.imports[ii].alias_name
-      import_aliases.set(al, true)
-      file_aliases.set(al, true)
-      ii = ii + 1
+    if f.imports.length() > 0 {
+      let file_aliases : Map[String, Bool] = Map([])
+      let mut ii = 0
+      while ii < f.imports.length() {
+        let al = f.imports[ii].alias_name
+        import_aliases.set(al, true)
+        file_aliases.set(al, true)
+        ii = ii + 1
+      }
+      file_alias_maps.push(Some(file_aliases))
+    } else {
+      file_alias_maps.push(None)
     }
-    file_alias_maps.push(file_aliases)
     let mut ui = 0
     while ui < f.uses.length() {
-      reexports.set(f.uses[ui].export_name, true)
+      let en = f.uses[ui].export_name
+      reexports.set(en, true)
+      if en == "StrView" || en == "BytesView" || en == "Option" { bt_shadow = true }
+      if !borrow_shadow && sig_is_borrow_shadow_name(en) { borrow_shadow = true }
       ui = ui + 1
     }
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DStruct(sd) => structs.set(sd.name, true)
+        DStruct(sd) => {
+          type_syms.set(sd.name, true)
+          if sd.name == "StrView" || sd.name == "BytesView" || sd.name == "Option" { bt_shadow = true }
+          if !borrow_shadow && sig_is_borrow_shadow_name(sd.name) { borrow_shadow = true }
+        }
         DEnum(ed) => {
           let vs : Array[String] = []
           let mut vi = 0
@@ -10295,13 +10443,25 @@ fn sig_resolve_xpkg_feff_with_priv(
             vi = vi + 1
           }
           enums.set(ed.name, vs)
+          if ed.name == "Option" { bt_shadow = true }
+          if !borrow_shadow && sig_is_borrow_shadow_name(ed.name) { borrow_shadow = true }
         }
-        DTrait(td) => traits.set(td.name, true)
-        DExternFn(ed) => extern_fns.set(ed.name, true)
-        DConst(cd) => consts.set(cd.name, true)
+        DTrait(td) => {
+          type_syms.set(td.name, true)
+          if !borrow_shadow && sig_is_borrow_shadow_name(td.name) { borrow_shadow = true }
+        }
+        DExternFn(ed) => {
+          val_syms.set(ed.name, true)
+          if !borrow_shadow && sig_is_borrow_shadow_name(ed.name) { borrow_shadow = true }
+        }
+        DConst(cd) => {
+          val_syms.set(cd.name, true)
+          if !borrow_shadow && sig_is_borrow_shadow_name(cd.name) { borrow_shadow = true }
+        }
         DFn(fd) => {
           let fkey = stub_fn_key(fd)
           local_fns.set(fkey, true)
+          if !borrow_shadow && sig_is_borrow_shadow_name(fkey) { borrow_shadow = true }
           if fd.type_bounds.length() == 0 {
             fn_decls.set(fkey, (fd, fi))
             if (fd.is_pub || fd.is_into || keep_priv_fns.contains(fkey)) && !export_seen.contains(fkey) {
@@ -10319,59 +10479,47 @@ fn sig_resolve_xpkg_feff_with_priv(
   if export_keys.length() == 0 {
     return Map([])
   }
-  let bt_shadow = structs.contains("StrView") || structs.contains("BytesView") ||
-    structs.contains("Option") || enums.contains("Option") ||
-    reexports.contains("StrView") || reexports.contains("BytesView") || reexports.contains("Option")
-  let mut borrow_shadow = false
-  let shadow_names : Array[String] = [
-    "StringBuilder", "Array", "FixedArray", "ImmArray", "String", "StrView",
-    "Bytes", "BytesView", "Map", "Option", "Result", "Math",
-  ]
-  for sn in shadow_names {
-    if structs.contains(sn) || enums.contains(sn) || traits.contains(sn) ||
-      extern_fns.contains(sn) || consts.contains(sn) || reexports.contains(sn) || local_fns.contains(sn) {
-      borrow_shadow = true
-      break
-    }
-  }
   let syms = SigPkgFeffSyms::{
-    structs: structs,
+    type_syms: type_syms,
     enums: enums,
-    traits: traits,
-    extern_fns: extern_fns,
-    consts: consts,
+    val_syms: val_syms,
     variant_to_enum: variant_to_enum,
     reexports: reexports,
     import_aliases: import_aliases,
     local_fns: local_fns,
     borrow_shadow: borrow_shadow,
   }
+  let acc = sig_feff_acc_new()
   let raw_cache : Map[String, SigFnEffect] = Map([])
   let resolved_borrow : Map[String, SigFnEffect] = Map([])
   let out : Map[String, SigFnEffect] = Map([])
   sig_sort_strs_fast(export_keys)
+  let vis : Array[String] = []
+  let st : Array[Int] = [0]
   let mut ei = 0
   while ei < export_keys.length() {
     let fkey = export_keys[ei]
     match fn_decls.get(fkey) {
       Some((fd, _)) =>
         if fd.type_params.length() > 0 {
-          if sig_fn_has_fn_type_param(fd) {
-            let (_, clo_m) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, fd.type_params)
-            if clo_m != 0L {
-              out.set(fkey, SigFnEffect::{ ..sig_feff_opaque(), clo_noescape_mask: clo_m })
-            }
+          let (_, clo_m) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, fd.type_params, true)
+          if clo_m != 0L {
+            out.set(fkey, SigFnEffect::{ ..sig_feff_opaque(), clo_noescape_mask: clo_m })
           }
         } else {
-          let b = sig_xpkg_resolve_borrow(fn_decls, file_alias_maps, raw_cache, syms, resolved_borrow, fkey, [], [0])
-          let (raw_agg, clo_m) = if fd.params.length() > 0 {
-            sig_feff_compute_noescape_masks(fd, fd.receiver_type, [])
+          st[0] = 0
+          let b = if borrow_shadow {
+            sig_feff_opaque()
           } else {
-            (0L, 0L)
+            sig_xpkg_resolve_borrow(acc, fn_decls, file_alias_maps, raw_cache, syms, resolved_borrow, fkey, vis, st)
           }
-          let agg_m = if bt_shadow { 0L } else { raw_agg }
+          let (agg_m, clo_m) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, [], bt_shadow)
           if !b.writes_any || agg_m != 0L || clo_m != 0L {
-            out.set(fkey, SigFnEffect::{ ..b, agg_noescape_mask: agg_m, clo_noescape_mask: clo_m })
+            if agg_m == 0L && clo_m == 0L {
+              out.set(fkey, b)
+            } else {
+              out.set(fkey, SigFnEffect::{ ..b, agg_noescape_mask: agg_m, clo_noescape_mask: clo_m })
+            }
           }
         }
       None => ()
@@ -10513,6 +10661,7 @@ fn emit_file_sig_entries_impl(
   has_tc : Bool,
 ) -> String {
   let sb = StringBuilder()
+  let feff_acc = sig_feff_acc_new()
   let mut di = 0
   while di < f.decls.length() {
     match f.decls[di] {
@@ -10533,7 +10682,7 @@ fn emit_file_sig_entries_impl(
           fd.name
         }
         sig_emit_fn_dep_line(sb, fkey, fd, resolved_methods, has_tc)
-        sb.write_string(sig_format_fn_effect_line(fkey, fd, fd.receiver_type, []))
+        write_feff_effect_line(sb, "#feff ", fkey, sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, []))
         sb.write_string("\n")
       }
       DExternFn(ed) => {
@@ -10552,13 +10701,11 @@ fn emit_file_sig_entries_impl(
           let md = id.methods[mi]
           let mkey = id.target_type + "::" + md.name
           sig_emit_fn_dep_line(sb, mkey, md, resolved_methods, has_tc)
-          sb.write_string(
-            sig_format_fn_effect_line(
-              "impl:" + id.trait_name + "::" + id.target_type + "::" + md.name,
-              md,
-              id.target_type,
-              id.type_params,
-            ),
+          write_feff_effect_line(
+            sb,
+            "#feff ",
+            "impl:" + id.trait_name + "::" + id.target_type + "::" + md.name,
+            sig_compute_fn_effect_with_acc(feff_acc, md, id.target_type, id.type_params),
           )
           sb.write_string("\n")
           mi = mi + 1
@@ -13121,9 +13268,7 @@ fn emit_pion_stub_checked_impl(
     let fk = feff_keys[fki]
     match feff_map.get(fk) {
       Some(eff) => {
-        let line = format_feff_effect_line(fk, eff)
-        sb.write_string(FEFF_MARK)
-        sb.write_string(slice_str(line, 6, line.length()))
+        write_feff_effect_line(sb, FEFF_MARK, fk, eff)
         sb.write_string("\n")
       }
       None => ()
