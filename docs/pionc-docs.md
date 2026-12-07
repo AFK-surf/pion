@@ -204,6 +204,7 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 `--json` diagnostics carry `code`, `fixit`, `edits`; `--fix` applies them.
 
 ### lint | - | §5.6 | pionc lint
+13 mandatory `L_*` rules, no suppression; codes and fixes in `docs/diagnostics.md`.
 
 ### query | - | §5.2 | pionc query
 

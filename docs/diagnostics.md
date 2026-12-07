@@ -641,7 +641,7 @@ pub fn main() -> Int {
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 10 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 13 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -842,7 +842,7 @@ pub fn run_steps() -> Int {
 
 ### L_REDUNDANT_DISCARD
 
-A `let _ = <call>` or `<expr> |> ignore` statement explicitly discards a value that an expression statement already drops: only `Result` values must be discarded explicitly (`E_UNHANDLED_RESULT`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), `Result` values, values whose type is unknown or diverging, initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
+A `let _ = <call>` or `<expr> |> ignore` statement explicitly discards a value that an expression statement already drops: only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`), values whose type is unknown or diverging, initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
 
 ```pion before
 fn tick(n : Int) -> Int {
@@ -892,5 +892,96 @@ pub fn first(m : Mutex[Array[Int]]) -> Int {
     }
     v[0]
   })
+}
+```
+
+### L_STRING_CONCAT_IN_LOOP
+
+A `String` local declared outside a loop is grown with `s = s + e`, `s = e + s` or `s += e` inside it. Every such assignment allocates a new string and copies the whole accumulated text, so the loop costs O(N^2) in the final length. Build the text with one `StringBuilder` (`write_string`, then `to_string()` after the loop). Locals declared inside the loop body, an assignment followed in its block by an unconditional `return` (runs at most once) or `break` (then only an outer loop can repeat it), loops with a constant trip count (`for i in 0..<4`), loops whose condition reads the string itself (padding to a width: `while s.length() < w { s = "0" + s }`), closures, and non-`String` `+` are never reported. Each (loop, variable) pair is reported once, at its first such assignment.
+
+```pion before
+pub fn join(xs : Array[String]) -> String {
+  let mut s = ""
+  for x in xs {
+    s = s + x + ","
+  }
+  s
+}
+```
+
+```pion after
+pub fn join(xs : Array[String]) -> String {
+  let sb = StringBuilder()
+  for x in xs {
+    sb.write_string(x)
+    sb.write_string(",")
+  }
+  sb.to_string()
+}
+```
+
+### L_RC_STRUCT_CYCLE
+
+A write closes a cycle of strong references between heap objects named in one body, so reference counting never frees them (Pion has no cycle collector). The check never looks at type definitions alone (trees, lists and DOMs are fine); it follows only the strong edges the body itself creates: `let u = S::{ f: v }` (also `Some(v)`, `[v]`), `u.f = v`, `u.f = Some(v)`, `u.xs[i] = v`, `u.push(v)`, `u.set(k, v)`, `u.xs.push(v)`, `u.m.set(k, v)`, where `u` and `v` are locals or parameters of a non-`val` struct, `Array`, `FixedArray` or `Map` type. It reports the write that stores `v` into `u` when `v` already reaches `u` (or is `u`): `a.next = Some(a)`, `a.next = Some(b); b.prev = Some(a)`, `let c = Child::{ parent: p }; p.kids.push(c)`. Only edges that certainly still exist count: overwriting or clearing a field, container removals, any call that can run other code, rebinding a name, branches that disagree and loops drop them. Stores through a field of another object (`t.rt.ready.push(t)`, a run queue or registry) and `Weak[T]` / `Strong[T]` values are not tracked. Make the back edge a `Weak[T]` (`Strong::new(v)` owns the value, `s.downgrade()` goes in the back field).
+
+```pion before
+struct Parent {
+  name : String
+  kids : Array[Child]
+}
+
+struct Child {
+  parent : Parent
+}
+
+pub fn adopt(p : Parent) -> Int {
+  let c = Child::{ parent: p }
+  p.kids.push(c)
+  p.kids.length()
+}
+```
+
+```pion after
+struct Parent {
+  name : String
+  kids : Array[Child]
+}
+
+struct Child {
+  parent : Weak[Parent]
+}
+
+pub fn adopt(sp : Strong[Parent]) -> Int {
+  let p = sp.get()
+  let c = Child::{ parent: sp.downgrade() }
+  p.kids.push(c)
+  p.kids.length()
+}
+```
+
+### L_IGNORED_MUST_CHECK
+
+An expression statement drops a must-check value: the `Bool` of `Channel::send` (`false` means the channel was closed and the value was never delivered) or a `Result` in a position the checker's `E_UNHANDLED_RESULT` does not cover. Check it, or discard it explicitly with `let _ = ...` / `... |> ignore` when the outcome really does not matter. The same predicate exempts those explicit discards from `L_REDUNDANT_DISCARD`, so the two rules never disagree on one statement.
+
+```pion before
+pub fn produce(ch : Channel[Int], n : Int) -> Unit {
+  for i in 0..<n {
+    ch.send(i)
+  }
+  ch.close()
+}
+```
+
+```pion after
+pub fn produce(ch : Channel[Int], n : Int) -> Int {
+  let mut sent = 0
+  for i in 0..<n {
+    if !ch.send(i) {
+      break
+    }
+    sent = sent + 1
+  }
+  ch.close()
+  sent
 }
 ```

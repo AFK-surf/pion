@@ -1,0 +1,367 @@
+///|
+/// Tests for `lint_antifootgun.pion`: `L_STRING_CONCAT_IN_LOOP`,
+/// `L_RC_STRUCT_CYCLE`, `L_IGNORED_MUST_CHECK` and its complement with
+/// `L_REDUNDANT_DISCARD`.
+
+///|
+fn af_test_lines(src : String, code : String) -> Array[Int] {
+  let ds = lt_lint_one(src)
+  let lines : Array[Int] = []
+  for d in ds {
+    if d.code == code {
+      lines.push(d.line)
+    }
+  }
+  lines
+}
+
+///|
+fn af_test_fmt(xs : Array[Int]) -> String {
+  let sb = StringBuilder()
+  for x in xs {
+    sb.write_string(x.to_string() + " ")
+  }
+  sb.to_string()
+}
+
+///|
+test "lint: L_STRING_CONCAT_IN_LOOP reports outer String accumulation once per loop and variable" {
+  let src =
+  #|fn join(xs : Array[String]) -> String {
+  #|  let mut s = ""
+  #|  for x in xs {
+  #|    if s.length() > 0 {
+  #|      s = s + ","
+  #|    } else {
+  #|      s = s + "["
+  #|    }
+  #|    s = s + x
+  #|  }
+  #|  s
+  #|}
+  #|fn prepend(xs : Array[String]) -> String {
+  #|  let mut s = ""
+  #|  let mut i = 0
+  #|  while i < xs.length() {
+  #|    s = xs[i] + s
+  #|    i = i + 1
+  #|  }
+  #|  s
+  #|}
+  #|fn compound(n : Int, p : String) -> String {
+  #|  let mut s = p
+  #|  for i in 0..<n {
+  #|    s += i.to_string()
+  #|  }
+  #|  s
+  #|}
+  #|fn nested(rows : Array[Array[String]]) -> String {
+  #|  let mut s = ""
+  #|  for r in rows {
+  #|    for c in r {
+  #|      s = s + c + " "
+  #|    }
+  #|  }
+  #|  s
+  #|}
+  #|fn chain(xs : Array[String]) -> String {
+  #|  let mut s = ""
+  #|  for x in xs {
+  #|    s = s + x + ";"
+  #|  }
+  #|  s
+  #|}
+  // One report per (loop, variable) at the first assignment; `nested` reports
+  // against the outer loop (line 31), which repeats the inner one.
+  let lines = af_test_lines(src, "L_STRING_CONCAT_IN_LOOP")
+  lt_assert(lines == [5, 17, 25, 33, 41], af_test_fmt(lines))
+}
+
+///|
+test "lint: L_STRING_CONCAT_IN_LOOP zero false positives" {
+  let src =
+  #|fn inner(xs : Array[String]) -> Int {
+  #|  let mut n = 0
+  #|  for x in xs {
+  #|    let mut t = ""
+  #|    t = t + x
+  #|    t = t + "!"
+  #|    n = n + t.length()
+  #|  }
+  #|  n
+  #|}
+  #|fn ints(n : Int) -> Int {
+  #|  let mut acc = 0
+  #|  let mut d = 0.0
+  #|  for i in 0..<n {
+  #|    acc = acc + i
+  #|    d = d + 1.0
+  #|  }
+  #|  acc + d.to_int()
+  #|}
+  #|fn once_break(xs : Array[String]) -> String {
+  #|  let mut s = "x"
+  #|  for x in xs {
+  #|    if x == "a" {
+  #|      s = s + x
+  #|      break
+  #|    }
+  #|  }
+  #|  s
+  #|}
+  #|fn once_return(xs : Array[String]) -> String {
+  #|  let mut s = "x"
+  #|  for x in xs {
+  #|    if x == "a" {
+  #|      s = s + x
+  #|      return s
+  #|    }
+  #|  }
+  #|  s
+  #|}
+  #|fn pad(n : Int) -> String {
+  #|  let mut s = n.to_string()
+  #|  while s.length() < 8 {
+  #|    s = "0" + s
+  #|  }
+  #|  s
+  #|}
+  #|fn fixed() -> String {
+  #|  let mut s = ""
+  #|  for _ in 0..<4 {
+  #|    s = s + "  "
+  #|  }
+  #|  s
+  #|}
+  #|fn outside(a : String, b : String) -> String {
+  #|  let mut s = a
+  #|  s = s + b
+  #|  s += a
+  #|  s
+  #|}
+  #|fn closure(xs : Array[String]) -> Int {
+  #|  let mut n = 0
+  #|  for x in xs {
+  #|    let f = fn(p : String) -> String {
+  #|      let mut q = p
+  #|      q = q + x
+  #|      q
+  #|    }
+  #|    n = n + f("a").length()
+  #|  }
+  #|  n
+  #|}
+  #|fn builder(xs : Array[String]) -> String {
+  #|  let sb = StringBuilder()
+  #|  for x in xs {
+  #|    sb.write_string(x)
+  #|  }
+  #|  sb.to_string()
+  #|}
+  let ds = lt_lint_one(src)
+  lt_assert(!lt_has_code(ds, "L_STRING_CONCAT_IN_LOOP"), check_result_to_json(ds))
+}
+
+///|
+test "lint: L_STRING_CONCAT_IN_LOOP after break still repeats in the outer loop" {
+  let src =
+  #|fn outer(rows : Array[Array[String]]) -> String {
+  #|  let mut s = ""
+  #|  for r in rows {
+  #|    for c in r {
+  #|      s = s + c
+  #|      break
+  #|    }
+  #|  }
+  #|  s
+  #|}
+  let lines = af_test_lines(src, "L_STRING_CONCAT_IN_LOOP")
+  lt_assert(lines == [5], af_test_fmt(lines))
+}
+
+///|
+test "lint: L_RC_STRUCT_CYCLE self references, doubly linked nodes and parent back links" {
+  let src =
+  #|struct Node {
+  #|  name : String
+  #|  mut next : Option[Node]
+  #|  mut prev : Option[Node]
+  #|  kids : Array[Node]
+  #|}
+  #|struct Parent { kids : Array[Child] }
+  #|struct Child { parent : Parent }
+  #|fn selfy(a : Node) -> Unit {
+  #|  a.next = Some(a)
+  #|}
+  #|fn self_push(a : Node) -> Unit {
+  #|  a.kids.push(a)
+  #|}
+  #|struct Reg { m : Map[String, Reg] }
+  #|fn arr_self(xs : Array[Reg]) -> Unit {
+  #|  let r = Reg::{ m: Map([]) }
+  #|  r.m.set("me", r)
+  #|  xs.push(r)
+  #|}
+  #|fn map_self(r : Reg, s : Reg) -> Unit {
+  #|  r.m.set("s", s)
+  #|  s.m.set("r", r)
+  #|}
+  #|fn link(a : Node, b : Node) -> Unit {
+  #|  a.next = Some(b)
+  #|  b.prev = Some(a)
+  #|}
+  #|fn adopt(p : Parent) -> Unit {
+  #|  let c = Child::{ parent: p }
+  #|  p.kids.push(c)
+  #|}
+  #|fn ring(a : Node, b : Node, c : Node) -> Unit {
+  #|  a.next = Some(b)
+  #|  b.prev = Some(c)
+  #|  c.kids.push(a)
+  #|}
+  #|fn lit(a : Node) -> Unit {
+  #|  let b = Node::{ name: "b", next: Some(a), prev: None, kids: [] }
+  #|  a.kids.push(b)
+  #|}
+  let ds = lt_lint_one(src)
+  let lines : Array[Int] = []
+  for d in ds {
+    if d.code == "L_RC_STRUCT_CYCLE" {
+      lines.push(d.line)
+    }
+  }
+  lt_assert(lines == [10, 13, 18, 23, 27, 31, 36, 40], check_result_to_json(ds))
+}
+
+///|
+test "lint: L_RC_STRUCT_CYCLE zero false positives on trees, lists, Weak and cleared links" {
+  let src =
+  #|struct Node {
+  #|  name : String
+  #|  mut next : Option[Node]
+  #|  mut prev : Option[Node]
+  #|  kids : Array[Node]
+  #|}
+  #|struct WNode {
+  #|  mut next : Option[WNode]
+  #|  mut back : Option[Weak[WNode]]
+  #|}
+  #|struct Run { ready : Array[Task] }
+  #|struct Task { rt : Run }
+  #|fn tree(root : Node, a : Node, b : Node) -> Unit {
+  #|  root.kids.push(a)
+  #|  root.kids.push(b)
+  #|  a.kids.push(b)
+  #|}
+  #|fn list(a : Node, b : Node, c : Node) -> Unit {
+  #|  a.next = Some(b)
+  #|  b.next = Some(c)
+  #|}
+  #|fn cleared(a : Node, b : Node) -> Unit {
+  #|  a.next = Some(b)
+  #|  a.next = None
+  #|  b.prev = Some(a)
+  #|}
+  #|fn weak(sa : Strong[WNode], b : WNode) -> Unit {
+  #|  let a = sa.get()
+  #|  a.next = Some(b)
+  #|  b.back = Some(sa.downgrade())
+  #|}
+  #|fn branches(a : Node, b : Node, c : Bool) -> Unit {
+  #|  if c {
+  #|    a.next = Some(b)
+  #|  } else {
+  #|    b.prev = Some(a)
+  #|  }
+  #|}
+  #|fn branch_clear(a : Node, b : Node, c : Bool) -> Unit {
+  #|  a.next = Some(b)
+  #|  if c {
+  #|    a.next = None
+  #|  }
+  #|  b.prev = Some(a)
+  #|}
+  #|fn via_call(a : Node, b : Node) -> Unit {
+  #|  a.next = Some(b)
+  #|  unlink(a)
+  #|  b.prev = Some(a)
+  #|}
+  #|fn unlink(a : Node) -> Unit {
+  #|  a.next = None
+  #|}
+  #|fn rebound(a : Node, b : Node) -> Unit {
+  #|  let mut x = a
+  #|  x.next = Some(b)
+  #|  x = Node::{ name: "x", next: None, prev: None, kids: [] }
+  #|  b.prev = Some(x)
+  #|}
+  #|fn loop_clear(a : Node, b : Node, xs : Array[Int]) -> Unit {
+  #|  a.next = Some(b)
+  #|  for _ in xs {
+  #|    a.next = None
+  #|  }
+  #|  b.prev = Some(a)
+  #|}
+  #|fn queue(t : Task) -> Unit {
+  #|  t.rt.ready.push(t)
+  #|}
+  #|fn copy_in(a : Node) -> Unit {
+  #|  a.next = Some(Node::{ name: a.name, next: None, prev: None, kids: [] })
+  #|}
+  let ds = lt_lint_one(src)
+  lt_assert(!lt_has_code(ds, "L_RC_STRUCT_CYCLE"), check_result_to_json(ds))
+}
+
+///|
+test "lint: L_IGNORED_MUST_CHECK and L_REDUNDANT_DISCARD are complementary on Channel::send" {
+  let src =
+  #|struct Out { ch : Channel[Int] }
+  #|fn bare(ch : Channel[Int], o : Out, c : Bool) -> Unit {
+  #|  ch.send(1)
+  #|  o.ch.send(2)
+  #|  if c {
+  #|    ch.send(3)
+  #|  }
+  #|  ch.send(4)
+  #|}
+  #|fn explicit(ch : Channel[Int]) -> Unit {
+  #|  let _ = ch.send(1)
+  #|  ch.send(2) |> ignore
+  #|  if !ch.send(3) {
+  #|    return
+  #|  }
+  #|  let ok = ch.send(4)
+  #|  if ok {
+  #|    ch.close()
+  #|  }
+  #|}
+  #|fn tail(ch : Channel[Int]) -> Bool {
+  #|  ch.send(1)
+  #|}
+  #|fn in_closure(ch : Channel[Int], xs : Array[Int]) -> Unit {
+  #|  let f = fn(x : Int) -> Unit { ch.send(x) }
+  #|  let g = fn(x : Int) -> Bool { ch.send(x) }
+  #|  for x in xs {
+  #|    f(x)
+  #|    if !g(x) { return }
+  #|  }
+  #|}
+  #|fn pure_discard(xs : Array[Int]) -> Unit {
+  #|  let _ = xs.length()
+  #|  xs.clear()
+  #|}
+  let ds = lt_lint_one(src)
+  let must : Array[Int] = []
+  let redundant : Array[Int] = []
+  for d in ds {
+    if d.code == "L_IGNORED_MUST_CHECK" {
+      must.push(d.line)
+    } else if d.code == "L_REDUNDANT_DISCARD" {
+      redundant.push(d.line)
+    }
+  }
+  lt_assert(must == [3, 4, 6, 8, 25], check_result_to_json(ds))
+  // `let _ = ch.send(..)` / `ch.send(..) |> ignore` are the explicit discards;
+  // a plain value discard keeps its existing report.
+  lt_assert(redundant == [33], check_result_to_json(ds))
+}
