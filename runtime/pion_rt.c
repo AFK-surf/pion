@@ -3762,9 +3762,9 @@ PION_GRP(conc) PION_MINSIZE int32_t pion_chan_try_drain(void *ch_ptr, void *arr_
     PionChannel *c = (PionChannel *)ch_ptr;
     PionArray *a = (PionArray *)arr_ptr;
     if (max_n <= 0) return 0;
+    if (max_n > INT32_MAX) max_n = INT32_MAX;
     pion_mu_lock(&c->mu);
     int64_t n = c->count < max_n ? c->count : max_n;
-    if (n > INT32_MAX) n = INT32_MAX;
     int32_t res = n ? (int32_t)n : -c->closed;
     if (n > a->cap - a->len) pion_arr_reserve(a, a->len + n);
     for (int64_t i = 0; i < n; i++) {
@@ -3781,9 +3781,9 @@ PION_GRP(conc) PION_MINSIZE int32_t pion_chan_try_drain(void *ch_ptr, void *arr_
         }
     }
     c->count -= n;
-    int32_t wake = n && c->send_waiters > 0;
+    /* n slots freed: wake every blocked sender (one signal would strand the rest). */
+    if (n && c->send_waiters) pion_cv_broadcast(&c->not_full);
     pion_mu_unlock(&c->mu);
-    if (wake) pion_cv_broadcast(&c->not_full); /* n slots freed: wake every sender */
     return res;
 }
 
