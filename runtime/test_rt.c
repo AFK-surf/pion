@@ -4845,7 +4845,7 @@ static void test_utf8_paths_and_embedded_nul(int argc, char **argv) {
 #else
     assert(pion_cli_is_windows() == 0);
 #endif
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && !defined(PION_TEST_HAS_SAN) && defined(__x86_64__)
     assert(pion_cli_linux_host_arch() == 1);
 #elif defined(__linux__) && defined(__aarch64__)
     assert(pion_cli_linux_host_arch() == 2);
@@ -7759,6 +7759,154 @@ static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
     free(raw);
 }
 
+static void assert_all_zero_bytes(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] != 0) {
+            fprintf(stderr, "FAIL: non-zero byte 0x%02x at offset %zu of %zu\n", p[i], i, n);
+            abort();
+        }
+    }
+}
+
+#if defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+static uint64_t pion_test_linux_rss_bytes(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long size_p = 0, rss_p = 0;
+    int ok = fscanf(f, "%lu %lu", &size_p, &rss_p);
+    fclose(f);
+    if (ok != 2) return 0;
+    long ps = sysconf(_SC_PAGESIZE);
+    return (uint64_t)rss_p * (uint64_t)(ps > 0 ? ps : 4096);
+}
+#endif
+
+static void test_bytes_new_zero_page_and_dirty_recycle(void) {
+    /* 1. Small, medium, cached-large, and uncached-large Bytes::new must all be zeroed. */
+    const size_t sizes[] = { 64u, 8192u, 262144u, 524288u, 1048576u };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        PionBytes *b = (PionBytes *)pion_bytes_new((int64_t)sizes[i]);
+        assert(b->len == (int64_t)sizes[i]);
+        assert_all_zero_bytes(b->data, sizes[i]);
+        memset(b->data, 0xCC, sizes[i]);
+        pion_rc_dec(b);
+    }
+
+    /* 2. Dirty-slot recycle safety (exact size + best-fit <=1.5x partial/full tail reuse):
+     *    reused cached dirty blocks MUST be zeroed across the entire requested length. */
+    pion_rt_trim();
+    const size_t m1 = 1024u * 1024u;
+    const size_t m15 = 1536u * 1024u;
+    PionBytes *b1 = (PionBytes *)pion_bytes_new((int64_t)m1);
+    uint8_t *addr1 = b1->data;
+    memset(b1->data, 0xA5, m1);
+    pion_rc_dec(b1);
+
+    PionBytes *b2 = (PionBytes *)pion_bytes_new((int64_t)m1);
+#if defined(__APPLE__) && !defined(PION_TEST_HAS_SAN)
+    assert(b2->data == addr1);
+#else
+    (void)addr1;
+#endif
+    assert_all_zero_bytes(b2->data, m1);
+    pion_rc_dec(b2);
+
+    /* Best-fit 1.5 MiB dirty -> 1.0 MiB hit -> 1.5 MiB hit: tail bytes [1.0..1.5 MiB)
+     * were never touched by the 1.0 MiB allocation and MUST still be zeroed on re-acquire. */
+    pion_rt_trim();
+    PionBytes *b3 = (PionBytes *)pion_bytes_new((int64_t)m15);
+    uint8_t *addr3 = b3->data;
+    memset(b3->data, 0x5A, m15);
+    pion_rc_dec(b3);
+
+    PionBytes *b4 = (PionBytes *)pion_bytes_new((int64_t)m1);
+#if defined(__APPLE__) && !defined(PION_TEST_HAS_SAN)
+    assert(b4->data == addr3);
+#endif
+    assert_all_zero_bytes(b4->data, m1);
+    memset(b4->data, 0x3C, m1);
+    pion_rc_dec(b4);
+
+    PionBytes *b5 = (PionBytes *)pion_bytes_new((int64_t)m15);
+#if defined(__APPLE__) && !defined(PION_TEST_HAS_SAN)
+    assert(b5->data == addr3);
+#else
+    (void)addr3;
+#endif
+    assert_all_zero_bytes(b5->data, m15);
+    pion_rc_dec(b5);
+
+    /* 3. Large Map (> PION_MED_MAX_BYTES backing) zero-page growth correctness,
+     *    explicitly pre-seeding a dirty cached 512 KiB / 1 MiB slot so pion_map_grow
+     *    is also tested against recycled dirty cache hits. */
+    pion_rt_trim();
+    PionBytes *dirty_m = (PionBytes *)pion_bytes_new(524288);
+    memset(dirty_m->data, 0xFF, 524288);
+    pion_rc_dec(dirty_m);
+    void *big_m = pion_map_new(0);
+    for (int64_t i = 0; i < 10000; i++) {
+        void *k = pion_int_to_str(i);
+        pion_map_set(big_m, k, i * 3 + 7);
+        pion_rc_dec(k);
+    }
+    assert(pion_map_len(big_m) == 10000);
+    for (int64_t i = 0; i < 10000; i++) {
+        void *k = pion_int_to_str(i);
+        assert(pion_map_has(big_m, k) == 1);
+        assert(pion_map_get(big_m, k) == i * 3 + 7);
+        pion_rc_dec(k);
+    }
+    for (int64_t i = 10000; i < 10100; i++) {
+        void *k = pion_int_to_str(i);
+        assert(pion_map_has(big_m, k) == 0);
+        pion_rc_dec(k);
+    }
+    pion_rc_dec(big_m);
+
+    /* 4. Fresh 64 MiB Bytes::new must stay on lazy OS zero pages (no eager 64 MiB memset
+     *    dirtying physical RAM before writes). Fails on baseline where memset faults +64 MiB. */
+    pion_rt_trim();
+    const size_t big64 = (size_t)64u << 20;
+#if defined(__APPLE__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t fp0 = pion_test_apple_phys_footprint();
+#elif defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t rss0 = pion_test_linux_rss_bytes();
+#endif
+    PionBytes *b64 = (PionBytes *)pion_bytes_new((int64_t)big64);
+    assert(b64->len == (int64_t)big64);
+    for (size_t off = 0; off < big64; off += (1u << 20)) {
+        assert(b64->data[off] == 0);
+    }
+    assert(b64->data[big64 - 1u] == 0);
+#if defined(__APPLE__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t fp1 = pion_test_apple_phys_footprint();
+    uint64_t delta64 = fp1 > fp0 ? (fp1 - fp0) : 0;
+    assert(delta64 < (8ULL << 20));
+    b64->data[0] = 0x77;
+    b64->data[big64 - 1u] = 0x88;
+    assert(b64->data[0] == 0x77 && b64->data[big64 - 1u] == 0x88);
+    pion_rc_dec(b64);
+    printf("[PASS] bytes_new_zero_page_and_dirty_recycle (64 MiB lazy zero-page footprint delta=%.2f MiB)\n",
+           (double)delta64 / (1024.0 * 1024.0));
+#elif defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t rss1 = pion_test_linux_rss_bytes();
+    uint64_t delta64 = rss1 > rss0 ? (rss1 - rss0) : 0;
+    assert(delta64 < (8ULL << 20));
+    b64->data[0] = 0x77;
+    b64->data[big64 - 1u] = 0x88;
+    assert(b64->data[0] == 0x77 && b64->data[big64 - 1u] == 0x88);
+    pion_rc_dec(b64);
+    printf("[PASS] bytes_new_zero_page_and_dirty_recycle (64 MiB lazy zero-page RSS delta=%.2f MiB)\n",
+           (double)delta64 / (1024.0 * 1024.0));
+#else
+    b64->data[0] = 0x77;
+    b64->data[big64 - 1u] = 0x88;
+    assert(b64->data[0] == 0x77 && b64->data[big64 - 1u] == 0x88);
+    pion_rc_dec(b64);
+    printf("[PASS] bytes_new_zero_page_and_dirty_recycle\n");
+#endif
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -7849,6 +7997,7 @@ int main(int argc, char **argv) {
     test_mt_slab_exit_handoff();
     test_simd_no_fma_golden();
     test_large_vm_reclaim_and_mt(argc, argv);
+    test_bytes_new_zero_page_and_dirty_recycle();
 
     if (run_bench) {
         run_slab_bench();

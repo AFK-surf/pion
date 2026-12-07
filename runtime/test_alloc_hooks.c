@@ -183,6 +183,23 @@ int main(int argc, char **argv) {
     assert(pion_map_len(m) == 128);
     pion_rc_dec(m);
 
+    /* 4b. Large Bytes::new (> PION_MED_MAX_BYTES) MUST route through PION_RT_CALLOC
+     * rather than malloc + eager memset, returning zeroed memory and freeing via PION_RT_FREE. */
+    uint64_t c_bytes_before = atomic_load(&g_hook_calloc_cnt);
+    uint64_t f_bytes_before = atomic_load(&g_hook_free_cnt);
+    void *big_b = pion_bytes_new(300000);
+    assert(pion_bytes_len(big_b) == 300000);
+    assert(atomic_load(&g_hook_calloc_cnt) > c_bytes_before);
+    assert(pion_bytes_get(big_b, 0) == 0);
+    assert(pion_bytes_get(big_b, 150000) == 0);
+    assert(pion_bytes_get(big_b, 299999) == 0);
+    pion_bytes_set(big_b, 0, 0x42);
+    pion_bytes_set(big_b, 299999, 0x99);
+    assert(pion_bytes_get(big_b, 0) == 0x42);
+    assert(pion_bytes_get(big_b, 299999) == 0x99);
+    pion_rc_dec(big_b);
+    assert(atomic_load(&g_hook_free_cnt) > f_bytes_before);
+
     /* 5. Multithreaded scope + spawn + Channel (triggers TLS calloc + channel grow + cleanup) */
     void *ch = pion_chan_new(0, 1);
     void *sc = pion_scope_begin();

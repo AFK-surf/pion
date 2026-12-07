@@ -513,19 +513,24 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void slab_pages_unlock(void) { pthre
 #ifdef PION_LARGE_VM
 static struct { void *p; size_t sz; } g_lvm[PION_LVM_SLOTS];
 
+#define PION_LVM_OP_ALLOC      ((void *)0)
+#define PION_LVM_OP_DRAIN      ((void *)(uintptr_t)1)
+#define PION_LVM_OP_ALLOC_ZERO ((void *)(uintptr_t)2)
+
 /* Unified large-VM helper:
- *   ptr == NULL      : allocate `bytes` (16-byte size prefix, 4-slot <=16 MiB best-fit <=1.5x LRU cache)
- *   ptr == (void *)1 : drain all cached slots (called by pion_rt_trim under slab_pages_lock)
- *   otherwise        : free `ptr` back to LRU cache or munmap */
+ *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (16-byte size prefix, 4-slot <=16 MiB best-fit <=1.5x LRU cache)
+ *   ptr == PION_LVM_OP_ALLOC_ZERO : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
+ *   ptr == PION_LVM_OP_DRAIN      : drain all cached slots (called by pion_rt_trim under slab_pages_lock)
+ *   otherwise                     : free `ptr` back to LRU cache or munmap */
 static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, size_t bytes) {
-    if (ptr == (void *)(uintptr_t)1) {
+    if (ptr == PION_LVM_OP_DRAIN) {
         for (uint32_t i = 0; i < PION_LVM_SLOTS && g_lvm[i].p; i++) {
             (void)munmap(g_lvm[i].p, g_lvm[i].sz);
             g_lvm[i].p = NULL;
         }
         return NULL;
     }
-    if (ptr) {
+    if ((uintptr_t)ptr > (uintptr_t)PION_LVM_OP_ALLOC_ZERO) {
         char *base = (char *)ptr - 16;
         size_t sz = *(size_t *)base;
         void *evict = base;
@@ -569,7 +574,11 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
         }
         slab_pages_unlock();
     }
-    if (!base) {
+    if (base) {
+        if (ptr == PION_LVM_OP_ALLOC_ZERO) {
+            memset(base + 16, 0, bytes);
+        }
+    } else {
         void *p = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return NULL;
         base = (char *)p;
@@ -577,9 +586,10 @@ static PION_NOINLINE PION_COLD PION_MINSIZE void *pion_large_vm_op(void *ptr, si
     }
     return base + 16;
 }
-#define pion_large_vm_try_alloc(n) pion_large_vm_op(NULL, (n))
-#define pion_large_vm_free(p)      ((void)pion_large_vm_op((p), 0))
-#define pion_large_vm_drain()      ((void)pion_large_vm_op((void *)(uintptr_t)1, 0))
+#define pion_large_vm_try_alloc(n)      pion_large_vm_op(PION_LVM_OP_ALLOC, (n))
+#define pion_large_vm_try_alloc_zero(n) pion_large_vm_op(PION_LVM_OP_ALLOC_ZERO, (n))
+#define pion_large_vm_free(p)           ((void)pion_large_vm_op((p), 0))
+#define pion_large_vm_drain()           ((void)pion_large_vm_op(PION_LVM_OP_DRAIN, 0))
 #endif
 
 static PION_COLD PION_MINSIZE PionSlabPage *pion_slab_grow(uint32_t cls) {
@@ -952,16 +962,22 @@ size_t pion_test_slab_vm_page_count(void) {
 }
 #endif
 
-static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes) {
+static PION_NOINLINE PION_HOT void *pion_slab_raw_alloc(size_t bytes);
+
+static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes, int zero) {
 #if PION_USE_SLAB
     if (bytes <= PION_MED_MAX_BYTES) {
-        return pion_med_alloc(pion_med_cls_for(bytes));
+        void *p = (bytes <= PION_SLAB_MAX_TOTAL)
+            ? pion_slab_raw_alloc(bytes)
+            : pion_med_alloc(pion_med_cls_for(bytes));
+        if (zero) return memset(p, 0, bytes);
+        return p;
     }
 #endif
 #ifdef PION_LARGE_VM
-    void *p = pion_large_vm_try_alloc(bytes);
+    void *p = pion_large_vm_op(zero ? PION_LVM_OP_ALLOC_ZERO : PION_LVM_OP_ALLOC, bytes);
 #else
-    void *p = PION_RT_MALLOC(bytes);
+    void *p = zero ? PION_RT_CALLOC(1, bytes) : PION_RT_MALLOC(bytes);
 #endif
     if (__builtin_expect(!p, 0)) {
         pion_oom();
@@ -971,6 +987,18 @@ static PION_NOINLINE PION_MINSIZE void *pion_slab_raw_alloc_slow(size_t bytes) {
 #endif
     return p;
 }
+
+static inline __attribute__((always_inline)) void *pion_slab_raw_alloc_opt(size_t bytes, int zero) {
+    void *p = pion_slab_raw_alloc_slow(bytes, zero);
+#ifdef PION_PROF
+#if PION_USE_SLAB
+    if (bytes > PION_SLAB_MAX_TOTAL)
+#endif
+        pion_prof_on_backing_alloc(p, bytes);
+#endif
+    return p;
+}
+#define pion_slab_raw_alloc_zero(bytes) pion_slab_raw_alloc_opt((bytes), 1)
 
 static PION_NOINLINE PION_HOT void *pion_slab_raw_alloc(size_t bytes) {
 #if PION_USE_SLAB
@@ -990,11 +1018,11 @@ static PION_NOINLINE PION_HOT void *pion_slab_raw_alloc(size_t bytes) {
     }
 #endif
 #ifdef PION_PROF
-    void *res = pion_slab_raw_alloc_slow(bytes);
+    void *res = pion_slab_raw_alloc_slow(bytes, 0);
     pion_prof_on_backing_alloc(res, bytes);
     return res;
 #else
-    return pion_slab_raw_alloc_slow(bytes);
+    return pion_slab_raw_alloc_slow(bytes, 0);
 #endif
 }
 
@@ -1120,7 +1148,7 @@ static PION_NOINLINE PION_MINSIZE void *pion_alloc_uninit_slow(
 #endif
     {
         size_t total = sizeof(PionHeader) + (size_t)payload_size;
-        hdr = (PionHeader *)pion_slab_raw_alloc_slow(total);
+        hdr = (PionHeader *)pion_slab_raw_alloc_slow(total, 0);
 #if PION_USE_SLAB
         if (total <= PION_MED_MAX_BYTES) {
             uint32_t mcls = pion_med_cls_for(total);
@@ -2387,7 +2415,7 @@ PION_MINSIZE static void pion_bytes_drop(void *payload) {
     }
 }
 
-static __attribute__((noinline)) PION_MINSIZE PionBytes *pion_bytes_alloc_uninit(int64_t len) {
+static __attribute__((noinline)) PION_MINSIZE PionBytes *pion_bytes_alloc_impl(int64_t len, int zero) {
     if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
@@ -2395,22 +2423,19 @@ static __attribute__((noinline)) PION_MINSIZE PionBytes *pion_bytes_alloc_uninit
     b->len = len;
     b->cap = len;
     if (len > 0) {
-        b->data = (uint8_t *)pion_slab_raw_alloc((size_t)len);
+        b->data = (uint8_t *)pion_slab_raw_alloc_opt((size_t)len, zero);
     } else {
         b->data = NULL;
     }
     return b;
 }
+#define pion_bytes_alloc_uninit(len) pion_bytes_alloc_impl((len), 0)
 
 PION_MINSIZE void *pion_bytes_new(int64_t len) {
     if (__builtin_expect(len < 0, 0)) {
         PION_FAIL(bytes_length);
     }
-    PionBytes *b = pion_bytes_alloc_uninit(len);
-    if (len > 0) {
-        memset(b->data, 0, (size_t)len);
-    }
-    return b;
+    return pion_bytes_alloc_impl(len, 1);
 }
 
 PION_MINSIZE int64_t pion_bytes_len(void *b) {
@@ -3248,8 +3273,7 @@ PION_GRP(map) PION_MINSIZE static void pion_map_drop(void *payload) {
 PION_GRP(map) static PION_NOINLINE PION_MINSIZE void pion_map_grow(PionMap *m, int64_t new_cap) {
     pion_map_hint_invalidate(m);
     size_t new_bytes = (size_t)new_cap * sizeof(PionMapEntry);
-    PionMapEntry *ne = (PionMapEntry *)pion_slab_raw_alloc(new_bytes);
-    memset(ne, 0, new_bytes);
+    PionMapEntry *ne = (PionMapEntry *)pion_slab_raw_alloc_zero(new_bytes);
     uint64_t mask = (uint64_t)(new_cap - 1);
     for (int64_t i = 0; i < m->cap; i++) {
         if (m->entries[i].state == 1) {
