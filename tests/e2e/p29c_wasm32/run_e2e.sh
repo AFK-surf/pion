@@ -7988,7 +7988,8 @@ struct W3CHold { mut s : String }
 let W3C_HOLD : W3CHold = W3CHold::{ s: "" }
 
 pub extern "C" fn w3c_hold_one() -> Int = "w3c_hold_one" {
-  W3C_HOLD.s = "sens" + "itivity"
+  let p = "sens" + w3c_ping().to_string()
+  W3C_HOLD.s = p + "ivity"
   W3C_HOLD.s.length()
 }
 

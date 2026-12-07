@@ -13,74 +13,59 @@
 // ---------------------------------------------------------------------------
 
 ///|
-fn pir_fn_ref_ok(g : QbeGen, lg : LG, key : String, fty : Ty) -> Bool {
-  if !pir_ty_ok(g, fty) {
-    return false
-  }
+fn pir_fn_ref_is_nongeneric(g : QbeGen, lg : LG, key : String) -> Bool {
   match pir_lookup_citem_fn(g, lg, key) {
-    Some((_, _, _, fi)) =>
-      if fi.decl.type_params.length() != 0 || fi.decl.type_bounds.length() != 0 {
-        false
-      } else {
-        match pir_resolve_citem(g, lg, key, [], []) {
-          Some(spec) => {
-            let mut i = 0
-            while i < spec.param_is_mut.length() {
-              if spec.param_is_mut[i] {
-                return false
-              }
-              i = i + 1
-            }
-            true
-          }
-          None => false
-        }
-      }
+    Some((_, _, _, fi)) => fi.decl.type_params.length() == 0 && fi.decl.type_bounds.length() == 0
     None => false
   }
 }
 
 ///|
-/// Emits a canonical named function reference (`LFnRef`) using legacy
-/// `qbe_register_fn_wrapper` + `qbe_alloc_fn_value`, producing the exact
-/// deduplicated `$__pion_clo_env_fn_<wrap>_hdr` (`flags = 32771 = PION_FLAG_NAMED_FN |
-/// PION_FLAG_IMMORTAL | PION_FLAG_FROZEN`) and canonical target symbol at `+8`
-/// so `physical_equal` matches SPEC and `PIR=0` within and across packages.
-fn pir_emit_fn_ref(pe : PirEmit, key : String, _sp : Span, fn_ty : Ty) -> QbeVal {
+fn pir_fn_ref_ok(g : QbeGen, lg : LG, key : String, fty : Ty) -> Bool {
+  if !pir_ty_ok(g, fty) { return false }
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((cpkg, _, _, fi)) => {
+      let fd = fi.decl
+      if fd.params.length() != fi.param_tys.length() { return false }
+      let mut i = 0
+      while i < fd.params.length() {
+        if fd.params[i].is_mut { return false }
+        i = i + 1
+      }
+      if fd.type_params.length() > 0 || fd.type_bounds.length() > 0 {
+        return !(cpkg != g.tc.pkg_name && !fd.is_pub && qbe_fn_is_stub_body(fd.body))
+      }
+      match pir_resolve_citem(g, lg, key, [], []) { Some(_) => true; None => false }
+    }
+    None => false
+  }
+}
+
+///|
+/// Emits a canonical named function reference (`LFnRef`) via shared `qbe_emit_fn_value`.
+fn pir_emit_fn_ref(pe : PirEmit, key : String, sp : Span, fn_ty : Ty) -> QbeVal {
   let g = pe.g
   let (cpkg, _, _, fi) = match pir_lookup_citem_fn(g, pe.lg, key) {
     Some(r) => r
     None => panic("ICE: pir_emit_fn_ref unresolved key " + key)
   }
-  let spec = match pir_resolve_citem(g, pe.lg, key, [], []) {
-    Some(s) => s
-    None => panic("ICE: pir_emit_fn_ref unresolved spec " + key)
-  }
   let fd = fi.decl
-  let wrap_pre = "$pion_" + g.pkg_prefix + "wrap_"
-  // Note: `lm`/`em` branches are pre-wired for future static method refs (`Type::method`).
-  let (wrap_kind, wrap_name) = if fd.receiver_type.length() > 0 {
-    if cpkg == g.tc.pkg_name {
-      ("lm", qbe_mangle_qual_sym(fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
-    } else {
-      ("em", qbe_mangle_qual_sym(cpkg + "::" + fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
-    }
-  } else if cpkg == g.tc.pkg_name {
-    ("lf", qbe_mangle_pkg_sym(fd.name))
-  } else {
-    ("ef", qbe_mangle_qual_sym(cpkg + "::" + fd.name))
+  let decl_pkg = if cpkg == g.tc.pkg_name { "" } else { cpkg }
+  let qfi = if decl_pkg == "" { fi } else {
+    match g.tc.all_imported_pkgs.get(decl_pkg) { Some(ipkg) => qualify_fn_info(ipkg, fi); None => fi }
   }
-  let wrap = qbe_register_fn_wrapper(
-    g,
-    wrap_pre + wrap_kind + "_" + wrap_name,
-    spec.sym,
-    spec.param_tys,
-    spec.ret_ty,
-    [],
-    false,
-    spec.is_sret,
-  )
-  qbe_alloc_fn_value(g, wrap, spec.sym, [], fn_ty)
+  let (base_sym, wrap_kind, wrap_name) = if fd.receiver_type.length() > 0 {
+    if decl_pkg == "" {
+      (qbe_local_method_sym(g, fd.receiver_type, fd.name), "lm", qbe_mangle_qual_sym(fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
+    } else {
+      (qbe_ext_method_sym(cpkg, fd.receiver_type, fd.name), "em", qbe_mangle_qual_sym(cpkg + "::" + fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
+    }
+  } else if decl_pkg == "" {
+    (qbe_local_fn_sym(g, fd.name), "lf", qbe_mangle_pkg_sym(fd.name))
+  } else {
+    (qbe_ext_fn_sym(cpkg, fd.name), "ef", qbe_mangle_qual_sym(cpkg + "::" + fd.name))
+  }
+  qbe_emit_fn_value(g, qfi, base_sym, wrap_kind, wrap_name, decl_pkg, Some(fn_ty), sp)
 }
 
 ///|
@@ -729,7 +714,11 @@ fn pir_beta_reduce_block(
           }
           match resolved_clo {
             Some(LFnRef(fkey, _, _)) =>
-              out.push(LSCall(dest, ty, CItem(fkey, [], []), args, mut_outs, is_assign, sp))
+              if pir_fn_ref_is_nongeneric(ctx.g, ctx.lg, fkey) {
+                out.push(LSCall(dest, ty, CItem(fkey, [], []), args, mut_outs, is_assign, sp))
+              } else {
+                out.push(blk.stmts[i])
+              }
             Some(clo) =>
               if !pir_try_beta_reduce_call(ctx, dest, ty, clo, args, is_assign, out) {
                 if from_subst {

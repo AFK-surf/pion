@@ -3588,6 +3588,23 @@ fn poly_clo_mut[T](a : T, b : T, flip : Bool) -> (T, Int) {
   (cur, n2)
 }
 
+fn poly_id[T](v : T) -> T { v }
+
+fn poly_pass_fnref[T](x : T) -> T {
+  let f : (T) -> T = poly_id
+  f(x)
+}
+
+fn poly_pick3[A, B, C](a : A, b : B, c : C) -> () -> (C, B, A) {
+  fn() -> (C, B, A) { (c, b, a) }
+}
+
+fn poly_use3(i : Int) -> Int {
+  let f = poly_pick3(i.to_string(), i.to_int64(), i)
+  let t = f()
+  t.2.length()
+}
+
 pub fn run_p54a() -> String {
   // 1. FixedArray.fill: Int, Byte, String (RC), dyn Score (RC struct + Int)
   let fi = FixedArray::make(4, 1)
@@ -3617,8 +3634,11 @@ pub fn run_p54a() -> String {
   let pi = poly_struct_enum_tuple(11, 22)
   let cs = poly_clo_mut("s1" + "_x", "s2" + "_y", false)
   let ci = poly_clo_mut(33, 44, true)
+  let fnr = poly_pass_fnref("ok")
+  let mut s3 = 0
+  for i in 0..<20 { s3 += poly_use3(i) }
 
-  "\{msg}|np=\{ctr.calls}:\{it.x}:\{it.label}|poly=\{ps.0}:\{ps.1}:\{pi.0}:\{cs.0}:\{cs.1}:\{ci.0}:\{ci.1}"
+  "\{msg}|np=\{ctr.calls}:\{it.x}:\{it.label}|poly=\{ps.0}:\{ps.1}:\{pi.0}:\{cs.0}:\{cs.1}:\{ci.0}:\{ci.1}:\{fnr}:\{s3}"
 }
 
 pub fn main(w : World) -> Int {
@@ -3627,7 +3647,7 @@ pub fn main(w : World) -> Int {
 }
 PION
 
-WANT_P54A="fi=14,fb=9,fs=new_s,d=16:12,raw=3:128:255|np=2:25:done_1|poly=hello_a:bx:en:tp:11:s2_y:1:33:2"
+WANT_P54A="fi=14,fb=9,fs=new_s,d=16:12,raw=3:128:255|np=2:25:done_1|poly=hello_a:bx:en:tp:11:s2_y:1:33:2:ok:30"
 for MODE in dev rel; do
   FLAG=""
   [ "$MODE" = "rel" ] && FLAG="--release"
