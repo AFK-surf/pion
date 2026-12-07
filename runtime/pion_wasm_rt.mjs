@@ -9,7 +9,7 @@
 //   PionMap     (32B):    len:i64@0, cap:i64@8, val_is_obj:i32@16, key_is_int:i32@20, entries_ptr:i64@24
 //   PionMapEntry(32B):    key:i64@0, hash:u64@8, val:i64@16, state:u8@24
 
-export const PION_WASM_RT_ABI = 3;
+export const PION_WASM_RT_ABI = 4;
 
 const TAG_STRING  = 1;
 const TAG_BYTES   = 2;
@@ -3206,7 +3206,7 @@ export function createPionRuntime(options = {}) {
 
   const imports = {
     pion_rt: {
-      __pion_rt_abi_v3: () => {},
+      __pion_rt_abi_v4: () => {},
       pion_cur_tid, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
       pion_rt_trim: () => {},
