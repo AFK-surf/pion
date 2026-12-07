@@ -137,7 +137,7 @@ Immutable, `Send`: `ImmArray::from_array(a)` or `a.to_imm()`.
 `Bytes::new(len)`; views are zero-copy slices.
 
 ### Channel | chan | §3.3 | Channel[T]
-`Channel::new(cap)`; `send(v) -> Bool`; `recv() -> Option[T]` (None once closed and drained); `try_recv() -> Result[Option[T], Unit]`.
+`Channel::new(cap)`; `send(v) -> Bool`; `recv() -> Option[T]` (None once closed and drained); `try_recv() -> Result[Option[T], Unit]`; `try_drain(dst, max) -> Result[Int, Unit]` moves up to `max` buffered values into `dst` under one lock (`Ok(0)` open & empty, `Err(())` closed & empty).
 
 ### Mutex | lock | §3.3 | Mutex[T]
 `Mutex::new(v)`; `with_lock(fn(v) { ... })` (result must not reach `v`), `update(fn(v) { ... })`, or `lock()` / `set(v)` / `unlock()` / `unlock(v)` (store + release); a struct with `mut` fields of `Send` or shareable-container type can be guarded.

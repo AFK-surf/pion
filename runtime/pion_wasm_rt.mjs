@@ -2779,6 +2779,45 @@ export function createPionRuntime(options = {}) {
     if (op) dv.setBigInt64(op, v, true);
     return 1;
   }
+  // Channel::try_drain(dst, max): n > 0 moved, 0 open & empty (or max <= 0), -1 closed & empty.
+  // Ring references transfer to dst; flat val-struct arrays copy the boxed fields (+1 per RC field) and drop the box.
+  function pion_chan_try_drain(ch, a, maxN) {
+    const p = pNum(ch);
+    const mx = BigInt(maxN);
+    syncViews();
+    if (!p || mx <= 0n) return 0;
+    const len = dv.getUint32(p + 0, true);
+    if (len === 0) return dv.getInt32(p + 20, true) !== 0 ? -1 : 0;
+    const n = mx < BigInt(len) ? Number(mx) : len;
+    const ap = pNum(a);
+    for (let i = 0; i < n; i++) {
+      syncViews();
+      const bufCap = dv.getUint32(p + 4, true);
+      const head = dv.getUint32(p + 8, true);
+      const v = dv.getBigInt64(dv.getUint32(p + 16, true) + (head << 3), true);
+      dv.setUint32(p + 8, ((head + 1) & (bufCap - 1)) >>> 0, true);
+      dv.setUint32(p + 0, (len - 1 - i) >>> 0, true);
+      const stride = dv.getInt32(ap + 20, true);
+      if (stride < 16) {
+        pion_arr_push_owned(a, v);
+        continue;
+      }
+      const l = Number(dv.getBigInt64(ap, true));
+      arrEnsure(ap, l + 1);
+      syncViews();
+      const ep = Number(dv.getBigInt64(ap + 24, true)) + l * stride;
+      const sp = pNum(v);
+      const mask = dv.getInt32(ap + 16, true);
+      u8.copyWithin(ep, sp, sp + stride);
+      dv.setBigInt64(ap, BigInt(l + 1), true);
+      for (let k = 0; k < stride >> 3; k++) {
+        const f = dv.getBigInt64(ep + k * 8, true);
+        if (((mask >> k) & 1) && f !== 0n) pion_rc_inc(f);
+      }
+      pion_rc_dec(v);
+    }
+    return n;
+  }
   function pion_chan_close(ch) {
     const p = pNum(ch);
     if (p) { syncViews(); dv.setInt32(p + 20, 1, true); }
@@ -3271,7 +3310,7 @@ export function createPionRuntime(options = {}) {
 
       // Concurrency
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
-      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_close,
+      pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
       pion_tcp_shutdown_write: () => -1,
       pion_poll_wakeup_open: () => -1n,
       pion_poll_wakeup_signal: () => 0,

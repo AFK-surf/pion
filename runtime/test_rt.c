@@ -5609,6 +5609,111 @@ static void chan_timeout_worker(void *arg) {
     }
 }
 
+/* Channel::try_drain: one lock, values (and their ring references) move onto dst. */
+static void test_chan_try_drain(void) {
+    /* Scalars into a 4-byte-stride Array[Int]: empty, max <= 0, max < count,
+     * ring wrap-around, closed with data (Ok first), then closed & empty (-1). */
+    void *ch = pion_chan_new(4, 0);
+    PionArray *xs = (PionArray *)pion_arr_new(0, 4);
+    pion_arr_push(xs, -1);
+    assert(pion_chan_try_drain(ch, xs, 8) == 0);
+    for (int64_t i = 0; i < 3; i++) assert(pion_chan_send(ch, i) == 1);
+    assert(pion_chan_try_drain(ch, xs, 2) == 2);
+    for (int64_t i = 3; i < 6; i++) assert(pion_chan_send(ch, i) == 1); /* tail wraps */
+    assert(pion_chan_try_drain(ch, xs, 0) == 0 && pion_chan_try_drain(ch, xs, -7) == 0);
+    pion_chan_close(ch);
+    assert(pion_chan_try_drain(ch, xs, INT64_MAX) == 4);
+    assert(pion_chan_try_drain(ch, xs, 1) == -1);
+    assert(pion_chan_try_drain(ch, xs, 0) == 0); /* max <= 0 never reports close */
+    assert(xs->len == 7);
+    for (int64_t i = 0; i < 7; i++) assert((int32_t)pion_arr_get(xs, i) == i - 1); /* 4-byte slots */
+    pion_rc_dec(xs);
+    pion_rc_dec(ch);
+
+    /* RC objects: the ring's reference moves into dst (no extra inc/dec). */
+    atomic_store(&g_drop_count, 0);
+    void *och = pion_chan_new(0, 1);
+    for (int64_t i = 0; i < 5; i++) {
+        void *n = test_node_new(i, NULL);
+        assert(pion_chan_send(och, (int64_t)(uintptr_t)n) == 1);
+        pion_rc_dec(n);
+    }
+    PionArray *os = (PionArray *)pion_arr_new(0, 1);
+    assert(pion_chan_try_drain(och, os, 3) == 3 && pion_chan_try_drain(och, os, 3) == 2);
+    assert(atomic_load(&g_drop_count) == 0);
+    for (int64_t i = 0; i < 5; i++) assert(((TestNode *)(uintptr_t)pion_arr_get(os, i))->id == i);
+    pion_rc_dec(os);
+    assert(atomic_load(&g_drop_count) == 5);
+    /* Values still buffered when the channel dies are released by its drop. */
+    void *left = test_node_new(9, NULL);
+    assert(pion_chan_send(och, (int64_t)(uintptr_t)left) == 1);
+    pion_rc_dec(left);
+    pion_rc_dec(och);
+    assert(atomic_load(&g_drop_count) == 6);
+
+    /* Flat `val struct { id : Int64, child : Obj }` array (stride 16, RC mask 0b10):
+     * fields are copied out of the box, the RC field gains +1, the box is dropped. */
+    atomic_store(&g_drop_count, 0);
+    void *fch = pion_chan_new(2, 1);
+    void *leaf = test_node_new(42, NULL);
+    for (int64_t i = 0; i < 2; i++) {
+        void *box = test_node_new(100 + i, leaf);
+        assert(pion_chan_send(fch, (int64_t)(uintptr_t)box) == 1);
+        pion_rc_dec(box);
+    }
+    PionArray *fs = (PionArray *)pion_arr_new(0, 16 | (2 << 8));
+    assert(pion_chan_try_drain(fch, fs, 10) == 2);
+    assert(atomic_load(&g_drop_count) == 2); /* both boxes, not the shared leaf */
+    assert(fs->len == 2 && fs->data[0] == 100 && fs->data[2] == 101);
+    assert(fs->data[1] == (int64_t)(uintptr_t)leaf && fs->data[3] == (int64_t)(uintptr_t)leaf);
+    pion_rc_dec(leaf);
+    assert(atomic_load(&g_drop_count) == 2);
+    pion_rc_dec(fs); /* drops the last two references to leaf */
+    assert(atomic_load(&g_drop_count) == 3);
+    pion_rc_dec(fch);
+
+    /* Bounded channel, several blocked senders: every drain wakes all of them. */
+    enum { SENDERS = 4, PER = 5000 };
+    void *bch = pion_chan_new(3, 0);
+    void *sum = pion_atomic_new(0);
+    void *cnt = pion_atomic_new(0);
+    void *sc = pion_scope_begin();
+    for (int k = 0; k < SENDERS; k++) {
+        ChanEnv *e = (ChanEnv *)pion_alloc(sizeof(ChanEnv), PION_TAG_STRUCT, chan_env_drop);
+        pion_rc_inc(bch);
+        pion_rc_inc(sum);
+        pion_rc_inc(cnt);
+        e->ch = bch;
+        e->sum_atomic = sum;
+        e->cnt_atomic = cnt;
+        e->start = (int64_t)k * PER;
+        e->count = PER;
+        pion_scope_spawn(sc, chan_scalar_producer, e);
+        pion_rc_dec(e);
+    }
+    PionArray *got = (PionArray *)pion_arr_new(0, 0);
+    int64_t v = 0;
+    while (got->len < SENDERS * PER) {
+        assert(pion_chan_recv(bch, &v) == 1);
+        pion_arr_push(got, v);
+        int32_t r = pion_chan_try_drain(bch, got, 64);
+        assert(r >= 0 && r <= 3);
+        (void)r;
+    }
+    pion_scope_end(sc);
+    int64_t total = 0;
+    for (int64_t i = 0; i < got->len; i++) total += got->data[i];
+    assert(total == (int64_t)SENDERS * PER * (SENDERS * PER - 1) / 2);
+    (void)total;
+    pion_chan_close(bch);
+    assert(pion_chan_try_drain(bch, got, 64) == -1);
+    pion_rc_dec(got);
+    pion_rc_dec(cnt);
+    pion_rc_dec(sum);
+    pion_rc_dec(bch);
+    printf("  [PASS] Channel try_drain (FIFO wrap, close, RC move, flat val struct, MT wake)\n");
+}
+
 static void test_mt_chan_try_and_timeout(void) {
     /* 1. Non-blocking try_recv (ms=0 and ms=-5) on empty, buffered, and closed channels */
     void *ch = pion_chan_new(4, 0);
@@ -7499,6 +7604,7 @@ int main(int argc, char **argv) {
     test_tcp_loopback_mt(argc, argv);
     test_event_loop_nb(argc, argv);
     test_mt_chan_try_and_timeout();
+    test_chan_try_drain();
     test_mt_scope_auto_reap();
     test_mt_poll_wakeup_and_tcp_half_close(argc, argv);
     test_mt_deep_freeze_and_tls_hotpaths();

@@ -3627,7 +3627,7 @@ PION_GRP(conc) PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj
     return c;
 }
 
-PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
+PION_GRP(conc) PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     PionChannel *c = (PionChannel *)ch_ptr;
     if (c->elem_is_obj && val != 0) {
         pion_rc_freeze((void *)(uintptr_t)val);
@@ -3672,7 +3672,7 @@ PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64
     return 1;
 }
 
-PION_GRP(conc) static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_recv_impl(
+PION_GRP(conc) static PION_NOINLINE PION_MINSIZE int32_t pion_chan_recv_impl(
     void *ch_ptr, int64_t timeout_ms, int wait_forever, int64_t *out_val) {
     PionChannel *c = (PionChannel *)ch_ptr;
     pion_mu_lock(&c->mu);
@@ -3745,12 +3745,46 @@ PION_GRP(conc) static PION_NOINLINE PION_COLD PION_MINSIZE int32_t pion_chan_rec
     return 1;
 }
 
-PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
+PION_GRP(conc) PION_MINSIZE int32_t pion_chan_recv(void *ch_ptr, int64_t *out_val) {
     return pion_chan_recv_impl(ch_ptr, 0, 1, out_val);
 }
 
-PION_GRP(conc) PION_COLD PION_MINSIZE int32_t pion_chan_recv_timeout(void *ch_ptr, int64_t timeout_ms, int64_t *out_val) {
+PION_GRP(conc) PION_MINSIZE int32_t pion_chan_recv_timeout(void *ch_ptr, int64_t timeout_ms, int64_t *out_val) {
     return pion_chan_recv_impl(ch_ptr, timeout_ms, 0, out_val);
+}
+
+/* `Channel::try_drain(dst, max)`: move up to `max` buffered values into `dst`
+ * under one lock. `send` froze each value and the ring holds its reference, so
+ * it transfers to `dst` with no RC traffic; a flat `val struct` array copies
+ * the boxed fields (+1 each RC field) and drops the box. Returns n > 0, 0 when
+ * open & empty (or max <= 0), -1 when closed & empty. */
+PION_GRP(conc) PION_MINSIZE int32_t pion_chan_try_drain(void *ch_ptr, void *arr_ptr, int64_t max_n) {
+    PionChannel *c = (PionChannel *)ch_ptr;
+    PionArray *a = (PionArray *)arr_ptr;
+    if (max_n <= 0) return 0;
+    if (max_n > INT32_MAX) max_n = INT32_MAX;
+    pion_mu_lock(&c->mu);
+    int64_t n = c->count < max_n ? c->count : max_n;
+    int32_t res = n ? (int32_t)n : -c->closed;
+    if (n > a->cap - a->len) pion_arr_reserve(a, a->len + n);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t v = c->buf[c->head];
+        if (++c->head == c->cap) c->head = 0;
+        size_t st = (size_t)a->elem_stride;
+        if (st >= 16) {
+            void *ep = (char *)a->data + (size_t)a->len++ * st;
+            memcpy(ep, (void *)(uintptr_t)v, st);
+            pion_rc_inc_mask(ep, (uint64_t)(uint32_t)a->elem_is_obj);
+            pion_rc_dec((void *)(uintptr_t)v);
+        } else {
+            pion_arr_push_owned(a, v);
+        }
+    }
+    c->count -= n;
+    /* n slots freed: wake every blocked sender (one signal would strand the rest). */
+    if (n && c->send_waiters) pion_cv_broadcast(&c->not_full);
+    pion_mu_unlock(&c->mu);
+    return res;
 }
 
 PION_GRP(conc) PION_MINSIZE void pion_chan_close(void *ch_ptr) {

@@ -1,0 +1,266 @@
+#!/bin/sh
+# `Channel::try_drain(dst, max) -> Result[Int, Unit]`: single-lock batch receive
+# into an `Array[T]` for scalars, Strings, ImmArrays, pointer structs and flat
+# `val struct` arrays (dev, --release, Wasm32 SSA + JS runtimes, ASan, TSan),
+# exact alloc/RC balance under `--profile=alloc,rc`, a bounded channel whose
+# blocked senders must all be woken by one drain, and the type checker's
+# arity / argument diagnostics for every `Channel` method.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+CAS_DIR="$TMP_DIR/cas"
+mkdir -p "$CAS_DIR"
+export PION_CACHE_DIR="$CAS_DIR/dev"
+
+cat > "$TMP_DIR/st.pion" <<'EOF'
+val struct Pt {
+  id : Int
+  tag : String
+}
+
+struct Rec {
+  n : Int64
+  name : String
+}
+
+fn res(r : Result[Int, Unit]) -> String {
+  match r {
+    Ok(n) => "ok" + n.to_string()
+    Err(_) => "err"
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let mut out = ""
+  // Int: empty, max <= 0, max < count, wrap-around, closed with data, then Err.
+  let ch : Channel[Int] = Channel::new(4)
+  let xs : Array[Int] = [-1]
+  out = out + res(ch.try_drain(xs, 8)) + " "
+  let mut i = 0
+  while i < 3 {
+    let _ = ch.send(i)
+    i = i + 1
+  }
+  out = out + res(ch.try_drain(xs, 2)) + " "
+  while i < 6 {
+    let _ = ch.send(i)
+    i = i + 1
+  }
+  out = out + res(ch.try_drain(xs, 0)) + res(ch.try_drain(xs, -3)) + " "
+  ch.close()
+  out = out + res(ch.try_drain(xs, 100)) + " " + res(ch.try_drain(xs, 100)) + res(ch.try_drain(xs, 0)) + " ["
+  for x in xs {
+    out = out + x.to_string() + ","
+  }
+  out = out + "] "
+  // Int64 / Double / Bool on an unbounded channel that grows past its initial ring.
+  let c64 : Channel[Int64] = Channel::new(0)
+  let cd : Channel[Double] = Channel::new(0)
+  let cb : Channel[Bool] = Channel::new(0)
+  let mut j = 0
+  while j < 40 {
+    let _ = c64.send(j.to_int64() * 1000000000L)
+    let _ = cd.send(j.to_double() / 4.0)
+    let _ = cb.send(j % 3 == 0)
+    j = j + 1
+  }
+  let ls : Array[Int64] = []
+  let ds : Array[Double] = []
+  let bs : Array[Bool] = [false]
+  let _ = c64.try_drain(ls, 25)
+  let _ = c64.try_drain(ls, 25)
+  let _ = cd.try_drain(ds, 1000)
+  let _ = cb.try_drain(bs, 1000)
+  let mut nb = 0
+  for b in bs {
+    if b {
+      nb = nb + 1
+    }
+  }
+  out = out + ls.length().to_string() + ":" + ls[39].to_string() + " " + ds.length().to_string() + ":" +
+    ds[39].to_string() + " " + bs.length().to_string() + ":" + nb.to_string() + " "
+  // RC payloads: String, ImmArray[String], pointer struct, flat val struct.
+  let cs : Channel[String] = Channel::new(3)
+  let ci : Channel[ImmArray[String]] = Channel::new(0)
+  let cr : Channel[Rec] = Channel::new(0)
+  let cp : Channel[Pt] = Channel::new(2)
+  let ss : Array[String] = ["pre"]
+  let ims : Array[ImmArray[String]] = []
+  let rs : Array[Rec] = []
+  let ps : Array[Pt] = [Pt::{ id: -1, tag: "p" + (-1).to_string() }]
+  let mut k = 0
+  while k < 5 {
+    let _ = cs.send("s" + k.to_string())
+    let _ = ci.send(["a" + k.to_string(), "b" + k.to_string()])
+    let _ = cr.send(Rec::{ n: k.to_int64(), name: "r" + k.to_string() })
+    let _ = cp.send(Pt::{ id: k, tag: "t" + k.to_string() })
+    if k % 2 == 1 {
+      let _ = cs.try_drain(ss, 1)
+      let _ = cp.try_drain(ps, 2)
+    }
+    k = k + 1
+  }
+  cs.close()
+  cp.close()
+  out = out + res(cs.try_drain(ss, 64)) + res(cs.try_drain(ss, 64)) + res(cp.try_drain(ps, 64)) +
+    res(cp.try_drain(ps, 64)) + res(ci.try_drain(ims, 64)) + res(cr.try_drain(rs, 3)) + res(cr.try_drain(rs, 3)) + " "
+  for s in ss {
+    out = out + s
+  }
+  out = out + " "
+  for p in ps {
+    out = out + p.id.to_string() + p.tag
+  }
+  out = out + " " + ims[4][1] + ims[0][0] + " " + rs[4].name + rs[4].n.to_string() + rs.length().to_string()
+  io_println(w, out)
+  0
+}
+EOF
+EXPECT_ST="ok0 ok2 ok0ok0 ok4 errok0 [-1,0,1,2,3,4,5,] 40:39000000000 40:9.75 41:14 ok3errok1errok5ok3ok2 pres0s1s2s3s4 -1p-10t01t12t23t34t4 b4a0 r445"
+
+cat > "$TMP_DIR/mt.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  let senders = 6
+  let per = 3000
+  // Capacity 2: most senders are blocked in `send` whenever the consumer drains,
+  // so one drain must wake all of them (a single signal would strand the rest).
+  let ch : Channel[String] = Channel::new(2)
+  let done = AtomicInt::new(0)
+  let got : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    let mut k = 0
+    while k < senders {
+      let id = k
+      spawn(s, fn() -> Unit {
+        let mut i = 0
+        while i < per {
+          let _ = ch.send((id * per + i).to_string())
+          i = i + 1
+        }
+        if done.fetch_add(1) == senders - 1 {
+          ch.close()
+        }
+      })
+      k = k + 1
+    }
+    while true {
+      match ch.recv() {
+        Some(v) => got.push(v)
+        None => break
+      }
+      while true {
+        match ch.try_drain(got, 64) {
+          Ok(n) => if n == 0 { break }
+          Err(_) => break
+        }
+      }
+    }
+  })
+  let mut sum = 0
+  for v in got {
+    sum = sum + v.to_int().unwrap_or(0)
+  }
+  io_println(w, "MT n=" + got.length().to_string() + " sum=" + sum.to_string())
+  0
+}
+EOF
+EXPECT_MT="MT n=18000 sum=161991000"
+
+check_out() {
+  if [ "$3" != "$2" ]; then
+    echo "FAIL: channel_try_drain $1 output mismatch:" >&2
+    echo "  got:    $3" >&2
+    echo "  expect: $2" >&2
+    exit 1
+  fi
+  echo "channel_try_drain $1 -> ok"
+}
+
+for P in st mt; do
+  if [ "$P" = st ]; then EXPECT="$EXPECT_ST"; else EXPECT="$EXPECT_MT"; fi
+  check_out "$P dev" "$EXPECT" "$("$PIONC" run "$TMP_DIR/$P.pion")"
+  PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" build --release -o "$TMP_DIR/${P}_rel" "$TMP_DIR/$P.pion"
+  check_out "$P release" "$EXPECT" "$("$TMP_DIR/${P}_rel")"
+  if command -v node >/dev/null 2>&1; then
+    # In-module SSA template (no host import) ...
+    PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" build --target wasm32 -o "$TMP_DIR/$P.wasm" "$TMP_DIR/$P.pion"
+    if grep -q pion_chan_try_drain "$TMP_DIR/$P.wasm"; then
+      echo "FAIL: $P.wasm imports pion_chan_try_drain instead of materializing it" >&2
+      exit 1
+    fi
+    check_out "$P wasm32" "$EXPECT" "$(PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" run --target wasm32 "$TMP_DIR/$P.pion")"
+  else
+    echo "NOTE: node unavailable; skipping wasm32 run"
+  fi
+done
+
+# Exact alloc/RC balance: every value moved into `dst` (and every dropped
+# flat-struct box) is accounted for, natively and in the JS Wasm runtime.
+PROF_LIB="${PION_RT_PROF_LIB:-$ROOT_DIR/out/libpionrt_prof.a}"
+check_inuse() {
+  python3 - "$2" "$1" << 'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))["managed"]
+if m["inuse_count"] != 0 or m["inuse_bytes"] != 0 or m["alloc_count"] != m["free_count"]:
+    sys.exit("FAIL: channel_try_drain %s leaks: %s" % (sys.argv[2], m))
+print("channel_try_drain %s alloc/rc balanced: %d allocs, inuse=0" % (sys.argv[2], m["alloc_count"]))
+PY
+}
+if [ -s "$PROF_LIB" ]; then
+  env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/prof" \
+    "$PIONC" run --profile=alloc,rc --profile-out "$TMP_DIR/st.prof.json" "$TMP_DIR/st.pion" > /dev/null
+  check_inuse native "$TMP_DIR/st.prof.json"
+  if command -v node >/dev/null 2>&1; then
+    env -u PION_RT_LIB PION_RT_PROF_LIB="$PROF_LIB" PION_CACHE_DIR="$CAS_DIR/profw" \
+      "$PIONC" run --target wasm32 --profile=alloc,rc --profile-out "$TMP_DIR/stw.prof.json" "$TMP_DIR/st.pion" > /dev/null
+    check_inuse wasm32-js "$TMP_DIR/stw.prof.json"
+  fi
+else
+  echo "NOTE: no libpionrt_prof.a; skipping --profile=alloc,rc balance"
+fi
+
+CC_BIN="${CC:-cc}"
+for KIND in address thread; do
+  if CC="$CC_BIN" sh "$ROOT_DIR/scripts/san-rt.sh" "$KIND" "$TMP_DIR/libpionrt_$KIND.a"; then
+    printf '#!/bin/sh\nexec "%s" -fsanitize=%s "$@"\n' "$CC_BIN" "$KIND" > "$TMP_DIR/cc_$KIND.sh"
+    chmod +x "$TMP_DIR/cc_$KIND.sh"
+    for P in st mt; do
+      if [ "$P" = st ]; then EXPECT="$EXPECT_ST"; else EXPECT="$EXPECT_MT"; fi
+      CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
+        "$PIONC" build --release -o "$TMP_DIR/${P}_$KIND" "$TMP_DIR/$P.pion"
+      check_out "$P $KIND" "$EXPECT" "$("$TMP_DIR/${P}_$KIND")"
+    done
+  else
+    echo "NOTE: cc -fsanitize=$KIND unavailable; skipping"
+  fi
+done
+
+# Type checker: arity and argument types of try_drain, plus arity of the other methods.
+cat > "$TMP_DIR/bad.pion" <<'EOF'
+pub fn f(ch : Channel[Int], xs : Array[Int], ss : Array[String]) -> Unit {
+  let _ = ch.try_drain(xs)
+  let _ = ch.try_drain(ss, 4)
+  let _ = ch.try_drain(xs, 4L)
+  let _ = ch.send()
+  let _ = ch.send(1, 2)
+  let _ = ch.recv(1)
+  ch.close(xs)
+}
+EOF
+RC=0
+OUT="$("$PIONC" check --json "$TMP_DIR/bad.pion" 2>&1)" || RC=$?
+[ "$RC" -ne 0 ] || { echo "FAIL: bad.pion type-checked: $OUT" >&2; exit 1; }
+for want in '"line":2,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
+  '"line":3,"col":24,"code":"E_TYPE_MISMATCH"' \
+  '"line":4,"col":28,"code":"E_TYPE_MISMATCH"' \
+  '"line":5,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
+  '"line":6,"col":[0-9]*,"code":"E_ARITY_MISMATCH"' \
+  '"line":7,"col":[0-9]*,"code":"E_TYPE_MISMATCH"' \
+  '"line":8,"col":[0-9]*,"code":"E_TYPE_MISMATCH"'; do
+  printf '%s' "$OUT" | grep -Eq "$want" || { echo "FAIL: missing diagnostic /$want/: $OUT" >&2; exit 1; }
+done
+
+echo "[PASS] channel_try_drain (dev + release + wasm32 SSA/JS + alloc/rc balance + ASan + TSan + diagnostics)"
