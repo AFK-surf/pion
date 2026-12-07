@@ -13,74 +13,60 @@
 // ---------------------------------------------------------------------------
 
 ///|
-fn pir_fn_ref_ok(g : QbeGen, lg : LG, key : String, fty : Ty) -> Bool {
-  if !pir_ty_ok(g, fty) {
-    return false
-  }
+fn pir_fn_ref_is_nongeneric(g : QbeGen, lg : LG, key : String) -> Bool {
   match pir_lookup_citem_fn(g, lg, key) {
-    Some((_, _, _, fi)) =>
-      if fi.decl.type_params.length() != 0 || fi.decl.type_bounds.length() != 0 {
-        false
-      } else {
-        match pir_resolve_citem(g, lg, key, [], []) {
-          Some(spec) => {
-            let mut i = 0
-            while i < spec.param_is_mut.length() {
-              if spec.param_is_mut[i] {
-                return false
-              }
-              i = i + 1
-            }
-            true
-          }
-          None => false
-        }
-      }
+    Some((_, _, _, fi)) => fi.decl.type_params.length() == 0 && fi.decl.type_bounds.length() == 0
     None => false
   }
 }
 
 ///|
-/// Emits a canonical named function reference (`LFnRef`) using legacy
-/// `qbe_register_fn_wrapper` + `qbe_alloc_fn_value`, producing the exact
-/// deduplicated `$__pion_clo_env_fn_<wrap>_hdr` (`flags = 32771 = PION_FLAG_NAMED_FN |
-/// PION_FLAG_IMMORTAL | PION_FLAG_FROZEN`) and canonical target symbol at `+8`
-/// so `physical_equal` matches SPEC and `PIR=0` within and across packages.
-fn pir_emit_fn_ref(pe : PirEmit, key : String, _sp : Span, fn_ty : Ty) -> QbeVal {
+fn pir_fn_ref_ok(g : QbeGen, lg : LG, key : String, fty : Ty) -> Bool {
+  if !pir_ty_ok(g, fty) { return false }
+  match pir_lookup_citem_fn(g, lg, key) {
+    Some((cpkg, _, _, fi)) => {
+      let fd = fi.decl
+      if fd.params.length() != fi.param_tys.length() { return false }
+      let mut i = 0
+      while i < fd.params.length() {
+        if fd.params[i].is_mut { return false }
+        i = i + 1
+      }
+      if cpkg != g.tc.pkg_name && !fd.is_pub && !qbe_pkg_exports_internals(g, cpkg) { return false }
+      if fd.type_params.length() > 0 || fd.type_bounds.length() > 0 {
+        return true
+      }
+      match pir_resolve_citem(g, lg, key, [], []) { Some(_) => true; None => false }
+    }
+    None => false
+  }
+}
+
+///|
+/// Emits a canonical named function reference (`LFnRef`) via shared `qbe_emit_fn_value`.
+fn pir_emit_fn_ref(pe : PirEmit, key : String, sp : Span, fn_ty : Ty) -> QbeVal {
   let g = pe.g
   let (cpkg, _, _, fi) = match pir_lookup_citem_fn(g, pe.lg, key) {
     Some(r) => r
     None => panic("ICE: pir_emit_fn_ref unresolved key " + key)
   }
-  let spec = match pir_resolve_citem(g, pe.lg, key, [], []) {
-    Some(s) => s
-    None => panic("ICE: pir_emit_fn_ref unresolved spec " + key)
-  }
   let fd = fi.decl
-  let wrap_pre = "$pion_" + g.pkg_prefix + "wrap_"
-  // Note: `lm`/`em` branches are pre-wired for future static method refs (`Type::method`).
-  let (wrap_kind, wrap_name) = if fd.receiver_type.length() > 0 {
-    if cpkg == g.tc.pkg_name {
-      ("lm", qbe_mangle_qual_sym(fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
-    } else {
-      ("em", qbe_mangle_qual_sym(cpkg + "::" + fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
-    }
-  } else if cpkg == g.tc.pkg_name {
-    ("lf", qbe_mangle_pkg_sym(fd.name))
-  } else {
-    ("ef", qbe_mangle_qual_sym(cpkg + "::" + fd.name))
+  let decl_pkg = if cpkg == g.tc.pkg_name { "" } else { cpkg }
+  let qfi = if decl_pkg == "" { fi } else {
+    match g.tc.all_imported_pkgs.get(decl_pkg) { Some(ipkg) => qualify_fn_info(ipkg, fi); None => fi }
   }
-  let wrap = qbe_register_fn_wrapper(
-    g,
-    wrap_pre + wrap_kind + "_" + wrap_name,
-    spec.sym,
-    spec.param_tys,
-    spec.ret_ty,
-    [],
-    false,
-    spec.is_sret,
-  )
-  qbe_alloc_fn_value(g, wrap, spec.sym, [], fn_ty)
+  let (base_sym, wrap_kind, wrap_name) = if fd.receiver_type.length() > 0 {
+    if decl_pkg == "" {
+      (qbe_local_method_sym(g, fd.receiver_type, fd.name), "lm", qbe_mangle_qual_sym(fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
+    } else {
+      (qbe_ext_method_sym(cpkg, fd.receiver_type, fd.name), "em", qbe_mangle_qual_sym(cpkg + "::" + fd.receiver_type) + qbe_mangle_member_suffix(fd.name))
+    }
+  } else if decl_pkg == "" {
+    (qbe_local_fn_sym(g, fd.name), "lf", qbe_mangle_pkg_sym(fd.name))
+  } else {
+    (qbe_ext_fn_sym(cpkg, fd.name), "ef", qbe_mangle_qual_sym(cpkg + "::" + fd.name))
+  }
+  qbe_emit_fn_value(g, qfi, base_sym, wrap_kind, wrap_name, decl_pkg, Some(fn_ty), sp)
 }
 
 ///|
@@ -729,7 +715,11 @@ fn pir_beta_reduce_block(
           }
           match resolved_clo {
             Some(LFnRef(fkey, _, _)) =>
-              out.push(LSCall(dest, ty, CItem(fkey, [], []), args, mut_outs, is_assign, sp))
+              if pir_fn_ref_is_nongeneric(ctx.g, ctx.lg, fkey) {
+                out.push(LSCall(dest, ty, CItem(fkey, [], []), args, mut_outs, is_assign, sp))
+              } else {
+                out.push(blk.stmts[i])
+              }
             Some(clo) =>
               if !pir_try_beta_reduce_call(ctx, dest, ty, clo, args, is_assign, out) {
                 if from_subst {
@@ -805,30 +795,16 @@ fn pir_beta_reduce_block(
 /// by one or more closures, matching legacy `qbe.pion` ABI/drop/freeze layout.
 fn pir_alloc_mut_cell(g : QbeGen, ty : Ty) -> String {
   let cell_p = qbe_tmp(g)
-  if !g.target_wasm {
-    let darg = if pir_needs_rc(g, ty) {
-      QbeDropArg::{ tag_flags: 4096, drop_val: "1" }
-    } else {
-      QbeDropArg::{ tag_flags: 0, drop_val: "0" }
-    }
-    qbe_emit(
-      g,
-      cell_p +
-      " =l call $pion_alloc_uninit(w 8, w " +
-      (4 + darg.tag_flags).to_string() +
-      ", l " +
-      darg.drop_val +
-      ")" +
-      qbe_prof_site_suffix(g, "alloc:mut_cell"),
-    )
-  } else {
-    let drop_reg = if pir_needs_rc(g, ty) {
-      qbe_register_slot_drop(g, [0])
-    } else {
-      "0"
-    }
-    qbe_emit(g, cell_p + " =l call $pion_alloc_uninit(w 8, w 4, l " + drop_reg + ")")
-  }
+  let (obj_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, [ty], 0)
+  let darg = qbe_dynamic_slot_drop_arg_wide(g, 8, obj_slots, tp_names, tp_slots)
+  let alloc_sz = 8 + darg.tail_words.length() * 8
+  qbe_emit(
+    g,
+    cell_p + " =l call $pion_alloc_uninit(w " + alloc_sz.to_string() +
+    ", w " + (4 + darg.tag_flags).to_string() + ", l " + darg.drop_val + ")" +
+    qbe_prof_site_suffix(g, "alloc:mut_cell"),
+  )
+  qbe_emit_drop_tail_stores(g, cell_p, 8, darg.tail_words)
   cell_p
 }
 
@@ -1118,6 +1094,13 @@ fn pir_emit_closure_body(
     }
     ci = ci + 1
   }
+  let mut tpi = 0
+  while tpi < g.live_tparams.length() {
+    let p = qbe_tmp(g)
+    qbe_emit3(g, p, " =l add %env, ", ((1 + caps.length() + tpi) * 8).to_string())
+    qbe_emit3(g, "%tp_" + g.live_tparams[tpi], " =l loadl ", p)
+    tpi = tpi + 1
+  }
   // Unpack uniform `l` closure parameters `%p0, %p1, ...`.
   pi = 0
   while pi < params.length() {
@@ -1207,7 +1190,8 @@ fn pir_emit_closure_val(
   let g = pe.g
   let fn_sym = pir_emit_closure_body(pe, params, ret_ty, caps, body, sp)
   let env_obj = qbe_tmp(g)
-  if caps.length() == 0 {
+  let cap_tparams = g.live_tparams
+  if caps.length() == 0 && cap_tparams.length() == 0 {
     let clo_tag = slice_str(fn_sym, 10, fn_sym.length())
     let env_sym = "$__pion_clo_env_" + g.pkg_prefix + clo_tag + "_hdr"
     g.clo_env_consts.push(
@@ -1221,7 +1205,7 @@ fn pir_emit_closure_val(
     g.immortal_regs.set(env_obj, true)
     return qval(env_obj, fn_ty)
   }
-  if is_noescape {
+  if is_noescape && cap_tparams.length() == 0 {
     let total = 24 + 8 * (1 + caps.length())
     let hdr = qbe_tmp(g)
     let p_rc = qbe_tmp(g)
@@ -1297,21 +1281,17 @@ fn pir_emit_closure_val(
   }
 
   // Escaping heap closure.
-  let n_slots = 1 + caps.length()
-  let drop_slots : Array[Int] = []
+  let n_slots = 1 + caps.length() + cap_tparams.length()
+  let cap_drop_tys : Array[Ty] = []
   let mut ci = 0
   while ci < caps.length() {
-    if g.boxed_mut_vars.contains(caps[ci].0) || pir_needs_rc(g, caps[ci].1) {
-      drop_slots.push(ci + 1)
-    }
+    cap_drop_tys.push(if g.boxed_mut_vars.contains(caps[ci].0) { TString } else { caps[ci].1 })
     ci = ci + 1
   }
-  let drop_arg = if !g.target_wasm {
-    qbe_slot_drop_arg(g, drop_slots)
-  } else {
-    QbeDropArg::{ tag_flags: 0, drop_val: qbe_register_slot_drop(g, drop_slots) }
-  }
-  if g.target_wasm && caps.length() >= 1 && caps.length() <= 4 {
+  let (drop_slots, tp_names, tp_slots) = qbe_collect_slot_drops(g, cap_drop_tys, 1)
+  let payload_sz = n_slots * 8
+  let drop_arg = qbe_dynamic_slot_drop_arg_wide(g, payload_sz, drop_slots, tp_names, tp_slots)
+  if g.target_wasm && cap_tparams.length() == 0 && caps.length() >= 1 && caps.length() <= 4 {
     let cap_vals : Array[String] = []
     let mut rc_mask = 0
     ci = 0
@@ -1376,11 +1356,12 @@ fn pir_emit_closure_val(
     return qval(env_obj, fn_ty)
   }
 
+  let alloc_sz = payload_sz + drop_arg.tail_words.length() * 8
   qbe_emit(
     g,
     env_obj +
     " =l call $pion_alloc_uninit(w " +
-    (n_slots * 8).to_string() +
+    alloc_sz.to_string() +
     ", w " +
     (6 + drop_arg.tag_flags).to_string() +
     ", l " +
@@ -1420,6 +1401,14 @@ fn pir_emit_closure_val(
     qbe_emit4(g, "storel ", lv, ", ", p)
     ci = ci + 1
   }
+  let mut tpi = 0
+  while tpi < cap_tparams.length() {
+    let p = qbe_tmp(g)
+    qbe_emit5(g, p, " =l add ", env_obj, ", ", ((1 + caps.length() + tpi) * 8).to_string())
+    qbe_emit4(g, "storel %tp_", cap_tparams[tpi], ", ", p)
+    tpi = tpi + 1
+  }
+  qbe_emit_drop_tail_stores(g, env_obj, payload_sz, drop_arg.tail_words)
   qval(env_obj, fn_ty)
 }
 

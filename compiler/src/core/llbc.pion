@@ -1560,7 +1560,7 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     EByte(raw, _) => LLit("byte", qbe_parse_char_lit(raw).to_string(), TByte)
     EChar(raw, _) => LLit("char", qbe_parse_char_lit(raw).to_string(), TChar)
     EString(s, sp) => {
-      if l_str_has_raw_byte_pua(s) {
+      if !b.g.pir_mode && l_str_has_raw_byte_pua(s) {
         lb_err(b, sp, "non-UTF-8 raw byte escape (`\\x80`..`\\xFF`) in string literal is not extractable", "string literal")
         return LLit("string", "", TString)
       }
@@ -1709,9 +1709,21 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
     EIs(_, _, _) => lb_if(b, e, LCValue(l_bool(true)), LCValue(l_bool(false)), TBool)
     ETry(inner, sp) => lb_try(b, inner, sp)
     EMove(x, _) => lb_expr(b, x)
-    EInterp(_, sp) => {
-      lb_err(b, sp, "string interpolation is not extractable", "\"...\\{...}\"")
-      l_unit()
+    EInterp(parts, sp) => {
+      if !b.g.pir_mode { lb_err(b, sp, "string interpolation is not extractable", "\"...\\{...}\""); return l_unit() }
+      if parts.length() == 0 { return LLit("string", "", TString) }
+      let sb = lb_temp(b, TStringBuilder)
+      lb_emit(b, LSLet(sb, TStringBuilder, LPure("Pion.StringBuilder.new", [], TStringBuilder)))
+      let mut ii = 0
+      while ii < parts.length() {
+        let p = parts[ii]
+        let (m, av) = match p {
+          EString(s, _) => ("Pion.StringBuilder.write_string", LLit("string", s, TString))
+          _ => match lb_expr_ty(b, p) { TString => ("Pion.StringBuilder.write_string", lb_expr(b, p)); TChar => ("Pion.StringBuilder.write_char", lb_expr(b, p)); _ => ("Pion.StringBuilder.write_string", lb_builtin_method(b, p, "to_string", [], TString, sp)) }
+        }
+        lb_emit(b, LSCall("", TUnit, CBuiltin(m), [AVal(LVar(sb, TStringBuilder)), AVal(av)], [], false, sp)); ii = ii + 1
+      }
+      LPure("Pion.StringBuilder.to_string", [LVar(sb, TStringBuilder)], TString)
     }
     EAs(inner, _, sp) =>
       if b.g.pir_mode {
@@ -1826,9 +1838,7 @@ fn lb_fn_ref_as_closure(b : LB, q : String, n : String, ty : Ty, sp : Span) -> O
   }
   match fi_opt {
     Some(fi) => {
-      if fi.decl.type_params.length() != 0 ||
-        fi.decl.type_bounds.length() != 0 ||
-        fi.param_tys.length() != ptys.length() ||
+      if fi.param_tys.length() != ptys.length() ||
         fi.decl.params.length() != ptys.length() {
         return None
       }
@@ -2358,38 +2368,33 @@ fn lb_place(b : LB, e : Expr) -> Option[LPlace] {
         Some(ln) => Some(LPlace::{ root: ln, root_ty: lb_var_ty(b, ln), projs: [] })
         None => None
       }
-    EField(obj, f, _) =>
-      match lb_place(b, obj) {
+    EField(obj, f, _) => {
+      let base_pl : Option[LPlace] = match lb_place(b, obj) {
+        Some(pl) => Some(pl)
+        None => if b.g.pir_mode { let ov = lb_expr(b, obj); let bt = l_expr_ty(ov); match bt { TStruct(_, _) => { let tn = lb_temp(b, bt); lb_bind(b, tn, bt, ov); Some(LPlace::{ root: tn, root_ty: bt, projs: [] }) }; _ => None } } else { None }
+      }
+      match base_pl {
         Some(pl) => {
           let bt = l_place_ty(pl)
           match bt {
             TStruct(_, _) => {
-              let fty0 = lb_expr_ty(b, e)
-              let fty = match fty0 {
-                TError => lb_field_ty(b, bt, f)
-                _ => fty0
-              }
-              pl.projs.push(LProj::{ kind: "field", field: f, index: l_unit(), base_ty: bt, ty: fty })
-              Some(pl)
+              let fty = match lb_expr_ty(b, e) { TError => lb_field_ty(b, bt, f); ft => ft }
+              pl.projs.push(LProj::{ kind: "field", field: f, index: l_unit(), base_ty: bt, ty: fty }); Some(pl)
             }
             _ => None
           }
         }
         None => None
       }
+    }
     EIndex(obj, idx, _) =>
       match lb_place(b, obj) {
         Some(pl0) => {
           let pl = lb_snap_place_for(b, pl0, idx, true)
           let bt = l_place_ty(pl)
           let iv = lb_snapshot(b, lb_expr(b, idx))
-          let ety0 = lb_expr_ty(b, e)
-          let ety = match ety0 {
-            TError => l_elem_ty(bt)
-            _ => ety0
-          }
-          pl.projs.push(LProj::{ kind: "index", field: "", index: iv, base_ty: bt, ty: ety })
-          Some(pl)
+          let ety = match lb_expr_ty(b, e) { TError => l_elem_ty(bt); t => t }
+          pl.projs.push(LProj::{ kind: "index", field: "", index: iv, base_ty: bt, ty: ety }); Some(pl)
         }
         None => None
       }
@@ -4745,7 +4750,7 @@ fn lb_pat_into(b : LB, p : Pattern, st : Ty, checks : Array[LExpr]) -> LPat {
       LPVar(v, st)
     }
     PString(s, sp) => {
-      if l_str_has_raw_byte_pua(s) {
+      if !b.g.pir_mode && l_str_has_raw_byte_pua(s) {
         lb_err(b, sp, "non-UTF-8 raw byte escape (`\\x80`..`\\xFF`) in string pattern is not extractable", "string pattern")
       }
       let v = lb_temp(b, st)
