@@ -3447,9 +3447,21 @@ test "pir_noescape_local_closure_and_generic_hof" {
   }
   check_escapes("escape_via_leaky_local")
   check_escapes("escape_via_generic_ret")
-  // `shadowed`'s closure body allocates the escaping `fn() { k + 3 }` on the heap
-  let sh_idx = res_nat.ssa.index_of("function w $pion_fn_escape_via_shadowed_param(")
-  assert_true(sh_idx >= 0, "found escape_via_shadowed_param")
-  assert_true(has_clo_heap(res_nat.ssa.slice(0, sh_idx)), "shadowed closure body must heap-allocate escaping callback")
+  // Compile `escape_via_shadowed_param` in isolation so earlier escaping functions cannot satisfy the assertion.
+  // Returning `shadowed` prevents HOF beta-reduction so its closure body must heap-allocate `fn() { k + 3 }`.
+  let sh_src =
+    #|pub fn escape_via_shadowed_param(k : Int) -> ((() -> Int) -> Int) -> Int {
+    #|  let helper = fn(cb : () -> Int) -> Int { cb() }
+    #|  let _ = helper(fn() { k })
+    #|  fn(helper : (() -> Int) -> Int) -> Int { helper(fn() { k + 3 }) }
+    #|}
+  let sh_cr = check_source_files_full("p_noesc_shadow", ["p_noesc_shadow.pion"], [sh_src])
+  assert_true(sh_cr.diagnostics.length() == 0, check_result_to_json(sh_cr.diagnostics))
+  let sh_nat = emit_qbe_package_with_tc_target(sh_cr.pkg, sh_cr.tc, true, "")
+  let sh_clo_i = sh_nat.ssa.index_of("function l $pion_clo_")
+  assert_true(sh_clo_i >= 0, "found shadowed closure body")
+  let sh_fn_i = sh_nat.ssa.index_of("function l $pion_fn_escape_via_shadowed_param(")
+  assert_true(sh_fn_i > sh_clo_i, "shadowed closure body precedes outer fn")
+  assert_true(has_clo_heap(sh_nat.ssa.slice(sh_clo_i, sh_fn_i)), "shadowed closure body must heap-allocate escaping callback")
   assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "Wasm32 noescape ext compiles")
 }
