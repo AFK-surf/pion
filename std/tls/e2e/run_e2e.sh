@@ -311,4 +311,33 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 
+# Android (`[link.android]`): run the host-JVM SSLEngine E2E when a JDK is installed,
+# and verify `android_arm64` / `android_x64` cross-compilation when an Android NDK
+# supported by `pionc`'s host toolchain probe (`darwin-*` / `linux-x86_64`) is available.
+sh "$HERE/run_android_jvm_e2e.sh"
+
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+NDK_CLANG=""
+if [ -n "$NDK_DIR" ]; then
+  for _host_tag in linux-x86_64 darwin-arm64 darwin-x86_64; do
+    _cand="$NDK_DIR/toolchains/llvm/prebuilt/$_host_tag/bin/aarch64-linux-android24-clang"
+    if [ -x "$_cand" ]; then
+      NDK_CLANG="$_cand"
+      break
+    fi
+  done
+fi
+if [ -n "$NDK_CLANG" ]; then
+  for T in android_arm64 android_x64; do
+    "$PIONC" build --target "$T" -o "$TMP/tls_e2e_$T" "$HERE"
+    if [ ! -s "$TMP/tls_e2e_$T" ]; then
+      echo "FAIL: std/tls binary empty for $T" >&2
+      exit 1
+    fi
+    echo "[SUMMARY] std/tls android_cross_link target=$T bytes=$(wc -c < "$TMP/tls_e2e_$T" | tr -d ' ')"
+  done
+else
+  echo "[SUMMARY] std/tls android_cross_link=skipped reason=no-supported-host-ndk"
+fi
+
 echo "std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"
