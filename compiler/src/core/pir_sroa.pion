@@ -1470,21 +1470,13 @@ fn pir_collect_noescape_local_aggs(
 }
 
 ///|
-fn pir_can_wasm_stk(g : QbeGen, sym : String) -> Bool {
-  if !g.target_wasm { return false }
-  let taken = qbe_extern_c_syms(g)
-  !taken.contains("__pion_rtw2_stk_hdr") && !taken.contains(sym)
-}
-
-///|
-/// Emits a 24-byte immortal stack object header in `@start` (`g.fn_allocs`)
-/// with `rc = 1`, `tag`, `flags` (`11` = `PION_FLAG_IMMORTAL | PION_FLAG_FROZEN |
-/// PION_FLAG_DEEP_FROZEN` for POD aggregates with 0 RC fields, `3` otherwise),
-/// `drop = 0`, returning the payload pointer `%obj = %hdr + 24`.
+/// Emits a 24-byte immortal stack object header with `rc = 1`, `tag`, `flags`
+/// (`11` = `PION_FLAG_IMMORTAL | PION_FLAG_FROZEN | PION_FLAG_DEEP_FROZEN` for
+/// POD aggregates with 0 RC fields, `3` otherwise), `drop = 0`, returning `%obj = %hdr + 24`.
 fn pir_alloc_stack_immortal_obj(g : QbeGen, payload_sz : Int, tag : Int, flags : Int) -> String {
   let total = 24 + payload_sz
   let hdr = qbe_tmp(g)
-  if pir_can_wasm_stk(g, "__pion_rtw2_stk_hdr") {
+  if g.target_wasm {
     let obj = qbe_tmp(g)
     let tf = (tag & 65535) | ((flags & 65535) << 16)
     g.fn_allocs.write_string(" " + hdr + " =l alloc8 " + total.to_string() + "\n")
@@ -1522,7 +1514,7 @@ fn pir_emit_wasm_stk_box(g : QbeGen, tag : Int, flags : Int, lvals : Array[Strin
 ///|
 fn pir_emit_stack_fields_obj(g : QbeGen, tag : Int, flg : Int, vals : Array[String], tys : Array[Ty]) -> String {
   let n = vals.length()
-  if n >= 2 && n <= 4 && pir_can_wasm_stk(g, "__pion_rtw2_stk_box" + n.to_string()) {
+  if g.target_wasm && n >= 2 && n <= 4 {
     let lvals : Array[String] = []
     let mut i = 0
     while i < n { lvals.push(qbe_as_l(g, qval(vals[i], tys[i]))); i = i + 1 }
@@ -1676,15 +1668,11 @@ fn pir_emit_stack_agg_val(
           let preg = pir_emit_stack_agg_field(pe, args[0], inner, use_call_temps, call_temps)
           let pl = qbe_as_l(g, qval(preg, inner))
           let flg = if !pir_needs_rc(g, inner) { 11 } else { 3 }
-          let obj = if pir_can_wasm_stk(g, "__pion_rtw2_stk_box2") {
+          let obj = if g.target_wasm {
             pir_emit_wasm_stk_box(g, 5, flg, ["1", pl])
           } else {
             let o = pir_alloc_stack_immortal_obj(g, 16, 5, flg)
-            if g.target_wasm {
-              qbe_emit4(g, "storel 1, ", o, "", "")
-            } else {
-              g.fn_allocs.write_string(" storel 1, " + o + "\n")
-            }
+            g.fn_allocs.write_string(" storel 1, " + o + "\n")
             let p1 = qbe_tmp(g)
             qbe_emit4(g, p1, " =l add ", o, ", 8")
             qbe_emit4(g, "storel ", pl, ", ", p1)
