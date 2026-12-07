@@ -171,6 +171,9 @@ cp "$PIONC_BIN" "$PREFIX/bin/pionc${EXE_EXT}"
 cp "$QBE_BIN" "$PREFIX/bin/qbe${EXE_EXT}"
 chmod +x "$PREFIX/bin/pionc${EXE_EXT}" "$PREFIX/bin/qbe${EXE_EXT}"
 cp "$RT_LIB" "$PREFIX/lib/libpionrt.a"
+if [ -s "$OUT_DIR/libpionrt_simd.a" ]; then
+  cp "$OUT_DIR/libpionrt_simd.a" "$PREFIX/lib/libpionrt_simd.a"
+fi
 if [ -s "$OUT_DIR/libpionrt_prof.a" ]; then
   cp "$OUT_DIR/libpionrt_prof.a" "$PREFIX/lib/libpionrt_prof.a"
 fi
@@ -180,6 +183,9 @@ cp "$ROOT_DIR/runtime/pion_rt.c" "$PREFIX/share/pion/runtime/pion_rt.c"
 cp "$ROOT_DIR/runtime/pion_rt.h" "$PREFIX/share/pion/runtime/pion_rt.h"
 cp "$ROOT_DIR/runtime/pion_prof.c" "$PREFIX/share/pion/runtime/pion_prof.c"
 cp "$ROOT_DIR/runtime/pion_prof.h" "$PREFIX/share/pion/runtime/pion_prof.h"
+if [ -f "$ROOT_DIR/runtime/pion_simd.c" ]; then
+  cp "$ROOT_DIR/runtime/pion_simd.c" "$PREFIX/share/pion/runtime/pion_simd.c"
+fi
 
 echo "Installed Pion toolchain to $PREFIX"
 (

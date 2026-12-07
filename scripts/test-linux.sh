@@ -309,6 +309,9 @@ CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
   "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_linux.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive_linux"
 "$OUT_DIR/test_alloc_hooks_archive_linux"
+"$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_linux"
+"$OUT_DIR/test_simd_linux"
 if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
   echo "FAIL: partial PION_RT_MALLOC override compiled without error" >&2
   exit 1

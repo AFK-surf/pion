@@ -66,6 +66,10 @@ if [ ! -f "$QBE_BIN" ] && [ -f "$OUT_DIR/qbe" ]; then
   QBE_BIN="$OUT_DIR/qbe"
 fi
 RT_LIB="${PION_RT_LIB:-$OUT_DIR/libpionrt.a}"
+case "${PION_RT_SIMD_LIB:-}" in
+  ""|0|none) RT_SIMD_LIB="$OUT_DIR/libpionrt_simd.a" ;;
+  *) RT_SIMD_LIB="$PION_RT_SIMD_LIB" ;;
+esac
 RT_PROF_LIB="${PION_RT_PROF_LIB:-$OUT_DIR/libpionrt_prof.a}"
 WASM_RT="$ROOT_DIR/runtime/pion_wasm_rt.mjs"
 WASM_WEB_RT="$ROOT_DIR/runtime/pion_wasm_rt_web.mjs"
@@ -94,6 +98,9 @@ cp "$PIONC_BIN" "$STAGE/bin/pionc${EXE_EXT}"
 cp "$QBE_BIN" "$STAGE/bin/qbe${EXE_EXT}"
 chmod +x "$STAGE/bin/pionc${EXE_EXT}" "$STAGE/bin/qbe${EXE_EXT}"
 cp "$RT_LIB" "$STAGE/lib/libpionrt.a"
+if [ -s "$RT_SIMD_LIB" ]; then
+  cp "$RT_SIMD_LIB" "$STAGE/lib/libpionrt_simd.a"
+fi
 if [ -s "$RT_PROF_LIB" ]; then
   cp "$RT_PROF_LIB" "$STAGE/lib/libpionrt_prof.a"
 fi
@@ -103,6 +110,9 @@ cp "$RT_C" "$STAGE/share/pion/runtime/pion_rt.c"
 cp "$RT_H" "$STAGE/share/pion/runtime/pion_rt.h"
 cp "$PROF_C" "$STAGE/share/pion/runtime/pion_prof.c"
 cp "$PROF_H" "$STAGE/share/pion/runtime/pion_prof.h"
+if [ -f "$ROOT_DIR/runtime/pion_simd.c" ]; then
+  cp "$ROOT_DIR/runtime/pion_simd.c" "$STAGE/share/pion/runtime/pion_simd.c"
+fi
 cp "$QBE_LICENSE" "$STAGE/share/pion/licenses/QBE-LICENSE"
 [ -f "$ROOT_DIR/README.md" ] && cp "$ROOT_DIR/README.md" "$STAGE/README.md"
 cp "$LICENSE_FILE" "$STAGE/LICENSE"

@@ -1432,6 +1432,61 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   Ok("out/libpionrt.a")
 }
 
+/// Resolves the optional Native RGBA8 SIMD runtime archive (`libpionrt_simd.a`)
+/// matching `qbe_target`, returning `""` when unavailable or disabled
+/// (`PION_RT_SIMD_LIB=0|none`) so codegen falls back to on-demand scalar QBE SSA.
+fn drv_resolve_simd_rt_lib(
+  world : World,
+  qbe_target : String,
+  rt_lib : String,
+) -> String {
+  if qbe_target == "wasm32" || rt_lib.length() == 0 || drv_win_seh(world, qbe_target) {
+    return ""
+  }
+  let env_simd = drv_env_str(world, "PION_RT_SIMD_LIB")
+  if env_simd == "0" || env_simd == "none" {
+    return ""
+  }
+  if env_simd.length() > 0 {
+    if fs_exists(world, env_simd) &&
+      drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, env_simd), qbe_target) {
+      return env_simd
+    }
+    return ""
+  }
+  let cands : Array[String] = []
+  let (rt_dir, _) = drv_split_dir_base(world, rt_lib)
+  if rt_dir.length() > 0 {
+    cands.push(drv_join_path(rt_dir, "libpionrt_simd.a"))
+  }
+  let env_rt = drv_env_str(world, "PION_RT_LIB")
+  if env_rt.length() > 0 && env_rt != rt_lib {
+    let (ert_dir, _) = drv_split_dir_base(world, env_rt)
+    if ert_dir.length() > 0 {
+      cands.push(drv_join_path(ert_dir, "libpionrt_simd.a"))
+    }
+  }
+  if qbe_target == drv_resolve_qbe_target(world) {
+    let exe_dir = drv_self_exe_dir(world)
+    if exe_dir.length() > 0 {
+      cands.push(drv_parent_rel(exe_dir, "lib/libpionrt_simd.a"))
+      cands.push(drv_join_path(exe_dir, "libpionrt_simd.a"))
+    }
+    cands.push("out/libpionrt_simd.a")
+    cands.push("../out/libpionrt_simd.a")
+  }
+  let mut i = 0
+  while i < cands.length() {
+    let cand = cands[i]
+    if fs_exists(world, cand) &&
+      drv_rt_lib_tag_matches(drv_rt_lib_detect_target(world, cand), qbe_target) {
+      return cand
+    }
+    i = i + 1
+  }
+  ""
+}
+
 ///|
 /// Builds `libpionrt_prof.a` on demand into `$PION_CACHE_DIR/rt/` when no
 /// prebuilt profiled runtime archive is installed alongside `pionc`.
@@ -6913,6 +6968,7 @@ fn drv_compute_compiler_fp(
   qbe_target : String,
   sysroot : String,
   use_direct_obj : Bool,
+  use_ext_simd~ : Bool = false,
 ) -> String {
   let qsz = fs_size(world, qbe_bin)
   let rsz = fs_size(world, rt_lib)
@@ -6962,11 +7018,25 @@ fn drv_compute_compiler_fp(
   } else {
     ""
   }
+  let simd_tag = if use_ext_simd {
+    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+    if simd_rt.length() > 0 {
+      match drv_cas_sha256_file_uncached(simd_rt) {
+        Some(h) => "|extsimd:" + h
+        None => "|extsimd"
+      }
+    } else {
+      "|extsimd"
+    }
+  } else {
+    ""
+  }
   let obj_pol = "|objpol:k1a-v6" +
     as_tag +
     macos_ver_tag +
     no_dir_tag +
     (if drv_win_seh(world, qbe_target) { "|seh" } else { "" }) +
+    simd_tag +
     q_hash +
     r_hash
   let self_id = drv_self_image_id()
@@ -16444,6 +16514,15 @@ fn drv_bin_key(
     Some(h) => h
     None => "missing:" + rt_lib
   }
+  let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+  let simd_tag = if simd_rt.length() > 0 {
+    match drv_sha256_file(simd_rt, file_hash_memo) {
+      Some(h) => "|simdrt:" + h
+      None => "|simdrt:missing:" + simd_rt
+    }
+  } else {
+    ""
+  }
   let suffix = drv_link_opts_key_memo(world, opts, file_hash_memo)
   let ctx = drv_effective_link_context_key(
     world,
@@ -16453,7 +16532,7 @@ fn drv_bin_key(
     opts,
     cc_ver_cache,
   )
-  sha256_hex(key + "|rt:" + rt_hash + suffix + ctx)
+  sha256_hex(key + "|rt:" + rt_hash + simd_tag + suffix + ctx)
 }
 
 ///|
@@ -17651,6 +17730,10 @@ fn drv_link_shared_lib(
     }
   }
   let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, out_path)
+  let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+  if simd_rt.length() > 0 {
+    ld_argv.push(simd_rt)
+  }
   ld_argv.push(rt_lib)
   let mut exi = 0
   while exi < opts.objects.length() {
@@ -17943,6 +18026,10 @@ fn drv_link_objects_to(
       final_bin,
     ]
     let ld_fl = drv_append_apple_ld_objs_or_filelist(world, ld_argv, obj_paths, final_bin)
+    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+    if simd_rt.length() > 0 {
+      ld_argv.push(simd_rt)
+    }
     ld_argv.push(rt_lib)
     let mut li = 0
     while li < opts.libs.length() {
@@ -17968,6 +18055,10 @@ fn drv_link_objects_to(
       ld_argv.push(fast_ld_flag)
     }
     let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, final_bin)
+    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+    if simd_rt.length() > 0 {
+      ld_argv.push(simd_rt)
+    }
     ld_argv.push(rt_lib)
     let mut exi = 0
     while exi < opts.objects.length() {
@@ -19751,6 +19842,7 @@ fn drv_ws_run_dag(
   emit_syms : Bool,
   qbe_overlap_opt : Option[DrvWsQbeOverlap],
   init_symbol~ : String = "",
+  use_ext_simd~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
   drv_ws_run_dag_ex(
     world,
@@ -19776,6 +19868,7 @@ fn drv_ws_run_dag(
     false,
     qbe_overlap_opt,
     init_symbol=init_symbol,
+    use_ext_simd=use_ext_simd,
   )
 }
 
@@ -19804,6 +19897,7 @@ fn drv_ws_run_dag_ex(
   stub_first : Bool,
   qbe_overlap_opt : Option[DrvWsQbeOverlap],
   init_symbol~ : String = "",
+  use_ext_simd~ : Bool = false,
 ) -> Result[DrvWsDagOut, String] {
   let stage_root = cache_dir + "/ws_stage"
   drv_cleanup_stale_ws_stages(world, stage_root)
@@ -19818,7 +19912,7 @@ fn drv_ws_run_dag_ex(
   let trans_dep_topo = trans.topo
   let trans_dep_names = trans.names
   let pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-  let j2_mask = drv_j2_disable_mask(world)
+  let j2_mask = drv_j2_disable_mask(world) | (if !is_wasm && use_ext_simd { 256 } else { 0 })
   let keep_native_ssa = drv_keep_native_ssa(world)
   let ssa_tmp_tag = if !is_wasm && !keep_native_ssa {
     drv_tmp_tag(world, if is_lib_only { "test_ssa" } else { "nat_ssa" })
@@ -22189,6 +22283,7 @@ fn drv_build_workspace_objects_entry(
   diag~ : Option[DrvCompileDiag] = None,
   allow_split~ : Bool = true,
   init_symbol~ : String = "",
+  will_link~ : Bool = true,
 ) -> Result[DrvWsBuilt, String] {
   let ws = match drv_load_workspace_opts_target(
     world,
@@ -22219,6 +22314,7 @@ fn drv_build_workspace_objects_entry(
     diag=diag,
     allow_split=allow_split,
     init_symbol=init_symbol,
+    will_link=will_link,
   )
 }
 
@@ -23044,6 +23140,7 @@ fn drv_build_nodes_objects_entry(
   diag~ : Option[DrvCompileDiag] = None,
   allow_split~ : Bool = true,
   init_symbol~ : String = "",
+  will_link~ : Bool = true,
 ) -> Result[DrvWsBuilt, String] {
   if root_tests && nodes.length() > 0 {
     // The root package is pushed last by the DFS; it is never CAS-cached here.
@@ -23091,7 +23188,8 @@ fn drv_build_nodes_objects_entry(
     Ok(p) => p
   }
   let direct_obj = drv_direct_obj_target(world, qbe_target)
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, sysroot, direct_obj)
+  let use_ext_simd = will_link && drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, sysroot, direct_obj, use_ext_simd=use_ext_simd)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
@@ -23144,6 +23242,7 @@ fn drv_build_nodes_objects_entry(
     emit_syms,
     qbe_overlap_opt,
     init_symbol=init_symbol,
+    use_ext_simd=use_ext_simd,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, ssa_stage)
@@ -24821,8 +24920,9 @@ fn drv_emit_unit_file(
   no_inline_rc : Bool,
   syms_output : String,
   init_symbol~ : String = "",
+  use_ext_simd~ : Bool = false,
 ) -> Bool {
-  let mask = drv_j2_disable_mask(world)
+  let mask = drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 })
   let want_syms = syms_output.length() > 0
   let res = emit_qbe_unit_entry_target_opts_syms(
     prep,
@@ -26040,6 +26140,7 @@ fn drv_build_targets_with_pin(
           diag=diag,
           allow_split=emit_obj_path == "",
           init_symbol=init_symbol,
+          will_link=emit_obj_path == "" && emit_staticlib_path == "",
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -26225,7 +26326,12 @@ fn drv_build_targets_with_pin(
     }
   }
   let direct_obj = drv_direct_obj_target(world, qbe_target) && emit_asm_path == ""
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib_fp, qbe_target, sysroot, direct_obj)
+  let will_link_single = !only_text_emit &&
+    emit_obj_path == "" &&
+    emit_staticlib_path == "" &&
+    (!no_main || emit_cdylib_path != "")
+  let use_ext_simd = will_link_single && drv_resolve_simd_rt_lib(world, qbe_target, rt_lib_fp).length() > 0
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib_fp, qbe_target, sysroot, direct_obj, use_ext_simd=use_ext_simd)
   let fp_pre = drv_prefix16(compiler_fp)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let link_opts = drv_link_opts_from_libs(cli_libs)
@@ -26928,7 +27034,7 @@ fn drv_build_targets_with_pin(
           let idx = miss_indices[mi]
           let path = unit_ssa_paths[idx]
           let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if !drv_emit_unit_file(world, prep, idx, path, release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol) {
+          if !drv_emit_unit_file(world, prep, idx, path, release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) {
             cleanup_unit_ssas()
             return Err("failed to write CAS unit ssa: " + path)
           }
@@ -27077,7 +27183,7 @@ fn drv_build_targets_with_pin(
         Some(p) => p
         None => return Err("missing prepared package for unit emission")
       }
-      let mask = drv_j2_disable_mask(world)
+      let mask = drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 })
       let qmv = qbe_macos_ver
       let qseh = qbe_seh
       let qb = qbe_bin
@@ -27468,7 +27574,7 @@ fn drv_build_targets_with_pin(
         while r < redo.length() {
           let idx = miss_indices[redo[r]]
           let syms_out = if emit_syms { cache_dir + "/ssa/" + unit_keys[idx] + ".syms" } else { "" }
-          if !drv_emit_unit_file(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol) {
+          if !drv_emit_unit_file(world, prep, idx, unit_ssa_paths[idx], release, qbe_target, entry_symbol, no_main, no_inline_rc, syms_out, init_symbol=init_symbol, use_ext_simd=use_ext_simd) {
             cleanup_unit_ssas()
             return Err("failed to write CAS unit ssa: " + unit_ssa_paths[idx])
           }
@@ -27856,7 +27962,7 @@ fn drv_build_targets_with_pin(
       }
     }
   } else {
-    let j2_mask = drv_j2_disable_mask(world)
+    let j2_mask = drv_j2_disable_mask(world) | (if use_ext_simd { 256 } else { 0 })
     let mut compiled_sig = ""
     let mut compiled_ssa = ""
     let mut compiled_has_main = false
@@ -30728,7 +30834,8 @@ fn drv_build_needed_objects(
     Ok(p) => p
   }
   let direct_obj = drv_direct_obj_target(world, qbe_target)
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
+  let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
@@ -30776,6 +30883,7 @@ fn drv_build_needed_objects(
     true,
     true,
     qbe_overlap_opt,
+    use_ext_simd=use_ext_simd,
   ) {
     Err(e) => {
       drv_close_temp_ssa_stage(world, cache_dir, needed_ssa_stage)
@@ -32652,7 +32760,9 @@ fn drv_prepare_ws_tests_loaded(
   }
   let qbe_bin = drv_resolve_qbe_bin(world)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
+  let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
+  let nat_j2_mask = j2_mask | (if use_ext_simd { 256 } else { 0 })
+  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let tb_dir = cache_dir + "/testbin"
@@ -32956,12 +33066,12 @@ fn drv_prepare_ws_tests_loaded(
           drv_topo_names_of(nodes, topo.order, clos),
           qbe_target,
           release,
-          j2_mask,
+          nat_j2_mask,
         )
         let cleaned_ssa = if release {
-          inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, j2_mask, pass_m)
+          inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
         } else {
-          cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)
+          cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
         }
         if want_scale {
           let (sf, sb, sl) = scale_scan_ssa_stats(cleaned_ssa)
@@ -33130,7 +33240,7 @@ fn drv_prepare_ws_tests_loaded(
     let w_tb_dir = tb_dir
     let w_stamp = ssa_stamp
     let w_rel = release
-    let w_j2_mask = j2_mask
+    let w_j2_mask = nat_j2_mask
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
       while wi < nw {
@@ -34113,11 +34223,16 @@ fn drv_run_tests_cmd(
       let want_scale = scale_out.length() > 0
       let xpkg_before = if want_scale { drv_tc_xpkg_steps(cr.tc) } else { 0L }
       let pass_m : Array[Int64] = if want_scale { [0L, 0L] } else { [] }
-      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, j2_mask)
+      let test_rt = match drv_resolve_rt_lib_for_pinned_ex(world, active_target, "", as_json, pin, false) {
+        Ok(p) => p
+        Err(_) => ""
+      }
+      let nat_j2_mask = j2_mask | (if drv_resolve_simd_rt_lib(world, active_target, test_rt).length() > 0 { 256 } else { 0 })
+      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, nat_j2_mask)
       let cleaned_ssa = if release {
-        inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, j2_mask, pass_m)
+        inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
       } else {
-        cleanup_native_rc_ssa_opts(test_res.ssa, j2_mask)
+        cleanup_native_rc_ssa_opts(test_res.ssa, nat_j2_mask)
       }
       if want_scale {
         let (sf, sb, sl) = scale_scan_ssa_stats(cleaned_ssa)
@@ -48119,9 +48234,19 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         Ok(p) => p
       }
     }
+    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+    let bench_j2_mask = j2_mask | (if simd_rt.length() > 0 { 256 } else { 0 })
+    let simd_hash = if simd_rt.length() > 0 {
+      match drv_sha256_file(simd_rt, file_hash_memo) {
+        Some(h) => "|simdrt:" + h
+        None => "|simdrt:missing:" + simd_rt
+      }
+    } else {
+      ""
+    }
     let rt_hash = match drv_sha256_file(rt_lib, file_hash_memo) {
-      Some(h) => h
-      None => "missing:" + rt_lib
+      Some(h) => h + simd_hash
+      None => "missing:" + rt_lib + simd_hash
     }
     let apple_tools = drv_probe_apple_tools(world, qbe_target)
     let direct_obj = drv_direct_obj_target(world, qbe_target)
@@ -48193,6 +48318,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             prof_mask != 0,
             prof_mask != 0,
             prof_sites=no_inline_rc,
+            j2_disable_mask=bench_j2_mask,
           )
         None => {
           drv_cas_pin_close(world, pin)
@@ -48222,6 +48348,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         prof_mask != 0,
         prof_mask != 0,
         prof_sites=no_inline_rc,
+        j2_disable_mask=bench_j2_mask,
       )
     }
 

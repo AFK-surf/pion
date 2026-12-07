@@ -674,6 +674,23 @@ if grep -q ' MISS ' "$TMP_DIR/ws_warm.trace"; then
   cat "$TMP_DIR/ws_warm.trace" >&2
   fail "ws warm rebuild had unexpected CAS MISS"
 fi
+# Capture big_a's normal-build manifest before 6c (`--emit-staticlib` uses its
+# own scalar-fallback `compiler_fp` without `|extsimd` and writes a separate
+# `.objs` manifest in the shared CAS).
+PREV_BIG_A_MAN="$(python3 - "$WS_CAS4/obj" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[2])
+from objs_helper import keys_of
+obj = sys.argv[1]
+needle = b"stable$" + sys.argv[3].encode("ascii")
+for m in sorted(f for f in os.listdir(obj) if f.endswith(".objs")):
+    for k in keys_of(os.path.join(obj, m)):
+        if needle in open(os.path.join(obj, k + ".o"), "rb").read():
+            print(m)
+            sys.exit(0)
+sys.exit(1)
+PY
+)"
 
 # 6c. `--emit-staticlib -> --emit-obj -> --emit-staticlib` in a shared CAS must
 #     produce byte-identical multi-member archives (CAS key isolation).
@@ -719,20 +736,6 @@ PY
 PREV_MANS="$(python3 - "$WS_CAS4/obj" <<'PY'
 import os, sys
 print(" ".join(sorted(f for f in os.listdir(sys.argv[1]) if f.endswith(".objs"))))
-PY
-)"
-PREV_BIG_A_MAN="$(python3 - "$WS_CAS4/obj" "$TMP_DIR" "$DOLLAR_LOCAL_SYM" <<'PY'
-import os, sys
-sys.path.insert(0, sys.argv[2])
-from objs_helper import keys_of
-obj = sys.argv[1]
-needle = b"stable$" + sys.argv[3].encode("ascii")
-for m in sorted(f for f in os.listdir(obj) if f.endswith(".objs")):
-    for k in keys_of(os.path.join(obj, m)):
-        if needle in open(os.path.join(obj, k + ".o"), "rb").read():
-            print(m)
-            sys.exit(0)
-sys.exit(1)
 PY
 )"
 cp "$WS_CAS4/obj/$PREV_BIG_A_MAN" "$TMP_DIR/stale_big_a.objs"
