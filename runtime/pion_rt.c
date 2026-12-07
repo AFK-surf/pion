@@ -2429,15 +2429,18 @@ PION_MINSIZE void *pion_bytes_new(int64_t len) {
     if (__builtin_expect(len < 0, 0)) {
         PION_FAIL(bytes_length);
     }
+    if (__builtin_expect(len <= (int64_t)PION_MED_MAX_BYTES, 1)) {
+        PionBytes *b = pion_bytes_alloc_uninit(len);
+        if (len > 0) memset(b->data, 0, (size_t)len);
+        return b;
+    }
     if (__builtin_expect((uint64_t)len > (uint64_t)PION_MAX_CONTAINER_LEN, 0)) {
         pion_die_len();
     }
     PionBytes *b = pion_bytes_alloc_uninit(0);
-    if (len > 0) {
-        b->len = len;
-        b->cap = len;
-        b->data = (uint8_t *)pion_slab_raw_alloc_zero((size_t)len);
-    }
+    b->len = len;
+    b->cap = len;
+    b->data = (uint8_t *)pion_slab_raw_alloc_zero((size_t)len);
     return b;
 }
 
