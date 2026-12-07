@@ -103,10 +103,10 @@ test "write queue coalesces small pushes and seals the tail" {
     wq_push(q, "0123456789")
     i = i + 1
   }
-  // The first push into the empty queue is kept as-is, the rest coalesce.
-  debug_assert(q.chunks.length() == 1 && q.tail.length() == 990, "coalesced in the tail")
+  // The second push folds the unsent first segment into the tail as well.
+  debug_assert(q.chunks.length() == 0 && q.tail.length() == 1000, "coalesced in the tail")
   wq_advance(q, 15)
-  debug_assert(q.chunks.length() == 2 && q.head == 1 && q.tail.length() == 0 && q.off == 5, "sealed on send")
+  debug_assert(q.chunks.length() == 1 && q.head == 0 && q.tail.length() == 0 && q.off == 15, "sealed on send")
   wq_push(q, "tail")
   debug_assert(wq_pending(q) == 989 && wq_text(q).ends_with("89tail") && wq_text(q).starts_with("56789"), "order kept")
   // A tail that reaches WQ_TAIL_MAX is sealed into its own chunk.
@@ -116,7 +116,7 @@ test "write queue coalesces small pushes and seals the tail" {
     wq_push(q, big)
     k = k + 1
   }
-  debug_assert(q.chunks.length() == 3 && q.tail.length() < WQ_TAIL_MAX, "tail sealed at the cap")
+  debug_assert(q.chunks.length() == 2 && q.tail.length() < WQ_TAIL_MAX, "tail sealed at the cap")
   debug_assert(wq_pending(q) == 989 + 17 * (WQ_SMALL - 1), "pending after cap")
 }
 
@@ -157,9 +157,45 @@ test "write queue under long backpressure stays linear and compacts" {
   debug_assert(wq_pending(q) == 0 && q.chunks.length() == 0, "fully drained")
 }
 
+test "back-to-back small pushes leave in one segment" {
+  let q = write_queue_new()
+  let first = "GET /a HTTP/1.1\r\n\r\n"
+  wq_push(q, first)
+  debug_assert(q.chunks.length() == 1 && physical_equal(q.chunks[0], first), "first push kept as-is")
+  wq_push(q, "GET /b HTTP/1.1\r\n\r\n")
+  wq_advance(q, 1)
+  // Sealing happens when the bytes are next to send: one segment holds both.
+  debug_assert(q.chunks.length() == 1 && q.chunks[0].length() == 38 && q.off == 1, "one segment: " + q.chunks.length().to_string())
+  debug_assert(wq_text(q) == "ET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n", "order")
+  // A segment that already started sending or a large one is never folded.
+  wq_push(q, "x")
+  debug_assert(q.chunks.length() == 1 && q.tail.length() == 1, "started segment stays")
+  let big = write_queue_new()
+  wq_push(big, rep("b", WQ_SMALL))
+  wq_push(big, "y")
+  debug_assert(big.chunks.length() == 1 && big.tail.length() == 1, "large segment stays")
+}
+
+test "a drained backlog drops its slot array" {
+  let q = write_queue_new()
+  let piece = rep("p", WQ_SMALL)
+  let mut i = 0
+  while i < 1000 {
+    wq_push(q, piece)
+    i = i + 1
+  }
+  let grown = q.chunks
+  wq_advance(q, wq_pending(q))
+  debug_assert(q.chunks.length() == 0 && !physical_equal(q.chunks, grown), "backlog slots released")
+  wq_push(q, piece)
+  let small = q.chunks
+  wq_advance(q, WQ_SMALL)
+  debug_assert(physical_equal(q.chunks, small), "small slot array reused")
+}
+
 test "result enums compare by variant" {
   debug_assert(IoResult::Bytes(3) == IoResult::Bytes(3) && IoResult::Bytes(3) != IoResult::Bytes(4), "bytes")
-  debug_assert(IoResult::WouldBlock != IoResult::Eof && IoResult::Err == IoResult::Err, "io")
+  debug_assert(IoResult::WouldBlock != IoResult::Eof && IoResult::Error == IoResult::Error, "io")
   debug_assert(FlushResult::Flushed != FlushResult::WouldBlock, "flush")
-  debug_assert(AcceptResult::Accepted(7) == AcceptResult::Accepted(7) && AcceptResult::WouldBlock != AcceptResult::Err, "accept")
+  debug_assert(AcceptResult::Accepted(7) == AcceptResult::Accepted(7) && AcceptResult::WouldBlock != AcceptResult::Error, "accept")
 }

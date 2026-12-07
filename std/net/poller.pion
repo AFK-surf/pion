@@ -197,7 +197,7 @@ pub fn describe_events(mask : Int) -> String {
 /// from byte `off`; small pushes behind queued bytes are coalesced in `tail`
 /// (sealed into `chunks` before it is sent) so a flush issues few large writes.
 pub struct WriteQueue {
-  chunks : Array[String]
+  mut chunks : Array[String]
   mut tail : StringBuilder
   mut head : Int
   mut off : Int
@@ -209,6 +209,9 @@ let WQ_SMALL : Int = 4096
 
 /// The tail is sealed into its own chunk once it reaches this size.
 let WQ_TAIL_MAX : Int = 65536
+
+/// A drained queue keeps its slot array only up to this many slots.
+let WQ_KEEP_SLOTS : Int = 64
 
 pub fn write_queue_new() -> WriteQueue {
   WriteQueue::{ chunks: [], tail: StringBuilder(), head: 0, off: 0, pending: 0 }
@@ -238,6 +241,14 @@ pub fn wq_push(q : WriteQueue, s : String) -> Unit {
   let was_empty = q.pending == 0
   q.pending = q.pending + n
   if n < WQ_SMALL && !was_empty {
+    // A lone small segment nothing was sent from joins the tail, so two small
+    // pushes before a flush still go out in one write.
+    if q.tail.length() == 0 && q.chunks.length() - q.head == 1 && q.off == 0 &&
+    q.chunks[q.head].length() < WQ_SMALL {
+      q.tail.write_string(q.chunks[q.head])
+      q.chunks.clear()
+      q.head = 0
+    }
     q.tail.write_string(s)
     if q.tail.length() >= WQ_TAIL_MAX {
       wq_seal(q)
@@ -249,15 +260,17 @@ pub fn wq_push(q : WriteQueue, s : String) -> Unit {
 }
 
 /// Drops the consumed slots `chunks[0..head)` once they are at least half of
-/// the array, so a queue that never fully drains does not keep growing.
+/// the array, moving the live ones into a right-sized array so neither the
+/// slots nor the old array's capacity outlive a backlog.
 fn wq_compact(q : WriteQueue) -> Unit {
   let len = q.chunks.length()
+  let live : Array[String] = Array::with_capacity(len - q.head)
   let mut i = q.head
   while i < len {
-    q.chunks[i - q.head] = q.chunks[i]
+    live.push(q.chunks[i])
     i = i + 1
   }
-  q.chunks.truncate(len - q.head)
+  q.chunks = live
   q.head = 0
 }
 
@@ -267,7 +280,12 @@ pub fn wq_advance(q : WriteQueue, n : Int) -> Unit {
     return
   }
   if n >= q.pending {
-    q.chunks.clear()
+    // Keep a small slot array for reuse; drop one a backlog grew.
+    if q.chunks.length() > WQ_KEEP_SLOTS {
+      q.chunks = []
+    } else {
+      q.chunks.clear()
+    }
     if q.tail.length() > 0 {
       q.tail = StringBuilder()
     }
@@ -307,7 +325,7 @@ pub fn wq_flush(w : World, fd : Int, q : WriteQueue) -> Int {
   match wq_flush_result(w, fd, q) {
     FlushResult::Flushed => 1
     FlushResult::WouldBlock => 0
-    FlushResult::Err => -1
+    FlushResult::Error => -1
   }
 }
 
@@ -321,7 +339,7 @@ pub enum IoResult {
   /// The peer closed its write side (reads only).
   Eof
   /// A real socket error: close the connection.
-  Err
+  Error
 }
 
 /// Outcome of `wq_flush_result`.
@@ -332,7 +350,7 @@ pub enum FlushResult {
   /// Bytes remain queued: wait for `EV_WRITE`.
   WouldBlock
   /// A real socket error: close the connection.
-  Err
+  Error
 }
 
 /// Outcome of `tcp_accept_nb_result`.
@@ -343,11 +361,15 @@ pub enum AcceptResult {
   /// No pending connection.
   WouldBlock
   /// A real accept error.
-  Err
+  Error
 }
 
-/// `tcp_read_nb` (appends up to `max_bytes > 0` bytes into `sb`) as an `IoResult`.
+/// `tcp_read_nb` (appends up to `max_bytes` bytes into `sb`) as an `IoResult`;
+/// `max_bytes <= 0` is `Error` (a zero-byte read cannot be told from EOF).
 pub fn tcp_read_nb_result(w : World, fd : Int, sb : StringBuilder, max_bytes : Int) -> IoResult {
+  if max_bytes <= 0 {
+    return IoResult::Error
+  }
   let n = tcp_read_nb(w, fd, sb, max_bytes)
   if n > 0 {
     IoResult::Bytes(n)
@@ -356,7 +378,7 @@ pub fn tcp_read_nb_result(w : World, fd : Int, sb : StringBuilder, max_bytes : I
   } else if n == IO_AGAIN {
     IoResult::WouldBlock
   } else {
-    IoResult::Err
+    IoResult::Error
   }
 }
 
@@ -368,7 +390,7 @@ pub fn tcp_write_nb_result(w : World, fd : Int, data : String, offset : Int) -> 
   } else if n == IO_AGAIN {
     IoResult::WouldBlock
   } else {
-    IoResult::Err
+    IoResult::Error
   }
 }
 
@@ -380,7 +402,7 @@ pub fn tcp_accept_nb_result(w : World, listen_fd : Int) -> AcceptResult {
   } else if fd == IO_AGAIN {
     AcceptResult::WouldBlock
   } else {
-    AcceptResult::Err
+    AcceptResult::Error
   }
 }
 
@@ -396,7 +418,7 @@ pub fn wq_flush_result(w : World, fd : Int, q : WriteQueue) -> FlushResult {
     } else if n == IO_AGAIN {
       return FlushResult::WouldBlock
     } else {
-      return FlushResult::Err
+      return FlushResult::Error
     }
   }
   FlushResult::Flushed
