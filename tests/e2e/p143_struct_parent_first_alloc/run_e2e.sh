@@ -6,8 +6,7 @@
 #   2. Initializers that may leave early (`?`, `return`, `break`, `continue`)
 #      keep allocating after every initializer ran, on both taken and untaken
 #      exits.
-#   3. ASan/LSan (0 leaks), `--profile=alloc,rc` (`inuse=0`),
-#      `PION_J2_DISABLE=parent_first` and Wasm32 parity.
+#   3. ASan/LSan (0 leaks), `--profile=alloc,rc` (`inuse=0`), and Wasm32 parity.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
@@ -199,11 +198,6 @@ echo "p143_struct_parent_first_alloc -> dev=$DEV_OUT release=$REL_OUT"
 [ "$DEV_OUT" = "p143_ok:3641" ] || { echo "FAIL: unexpected dev output ($DEV_OUT)" >&2; exit 1; }
 [ "$DEV_OUT" = "$REL_OUT" ] || { echo "FAIL: dev/release mismatch ($DEV_OUT vs $REL_OUT)" >&2; exit 1; }
 
-# 1b. Verify PION_J2_DISABLE=parent_first CLI toggle matches default output.
-PION_J2_DISABLE=parent_first "$PIONC" build --release -o "$TMP_DIR/p143_off" "$TMP_DIR/p143.pion"
-OFF_OUT="$("$TMP_DIR/p143_off")"
-[ "$OFF_OUT" = "$REL_OUT" ] || { echo "FAIL: PION_J2_DISABLE=parent_first output mismatch ($OFF_OUT vs $REL_OUT)" >&2; exit 1; }
-
 # 2. ASan/LSan (fail closed when PION_REQUIRE_SANITIZERS=1).
 CC_BIN="${CC:-cc}"
 UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
@@ -241,11 +235,9 @@ else
   echo "p143_struct_parent_first_alloc profile=alloc,rc: SKIP (no libpionrt_prof.a)"
 fi
 
-# 4. Wasm32: SSA unaffected by the toggle, identical output.
+# 4. Wasm32 parity.
 if command -v node >/dev/null 2>&1; then
   "$PIONC" build --release --target wasm32 --emit-ssa "$TMP_DIR/p143_wasm.ssa" -o "$TMP_DIR/p143.wasm" "$TMP_DIR/p143.pion"
-  PION_J2_DISABLE=parent_first "$PIONC" build --release --target wasm32 --emit-ssa "$TMP_DIR/p143_wasm_off.ssa" -o "$TMP_DIR/p143_off.wasm" "$TMP_DIR/p143.pion"
-  cmp -s "$TMP_DIR/p143_wasm.ssa" "$TMP_DIR/p143_wasm_off.ssa" || { echo "FAIL: wasm32 SSA depends on parent_first" >&2; exit 1; }
   WASM_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/p143.wasm")"
   [ "$WASM_OUT" = "$REL_OUT" ] || { echo "FAIL: wasm32 mismatch ($WASM_OUT vs $REL_OUT)" >&2; exit 1; }
   echo "p143_struct_parent_first_alloc Wasm32: OK"

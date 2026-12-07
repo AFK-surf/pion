@@ -4776,29 +4776,36 @@ fn qbe_normalize_untyped_none_in_val(
 }
 
 ///|
-fn qbe_coerce_val(g : QbeGen, v : QbeVal, target_ty : Ty) -> String {
+fn qbe_coerce_val_ex(g : QbeGen, v : QbeVal, target_ty : Ty, is_owned : Bool) -> (String, Bool) {
   let mut cur_reg = v.reg
   let mut cur_ty = v.ty
+  let mut cur_owned = is_owned
+  let mut newly_owned = false
   if qbe_ty_has_untyped_option(cur_ty) && qbe_needs_untyped_option_norm(g, cur_ty, target_ty) {
     let norm_ty = qbe_merge_opt_norm_ty(g, cur_ty, target_ty)
-    cur_reg = qbe_normalize_untyped_none_in_val(g, cur_reg, Some(cur_ty), norm_ty, true)
+    cur_reg = qbe_normalize_untyped_none_in_val(g, cur_reg, Some(cur_ty), norm_ty, cur_owned)
     cur_ty = norm_ty
+    if !cur_owned {
+      cur_owned = true
+      newly_owned = true
+    }
   }
   if qbe_ty_has_untyped_result(cur_ty) && qbe_needs_untyped_result_norm(g, cur_ty, target_ty) {
-    return qbe_normalize_untyped_result_in_val(
+    let nr = qbe_normalize_untyped_result_in_val(
       g,
       cur_reg,
       Some(cur_ty),
       qbe_merge_norm_ty(g, cur_ty, target_ty),
-      true,
+      cur_owned,
     )
+    return (nr, !is_owned)
   }
-  if cur_reg != v.reg {
-    return cur_reg
+  if newly_owned || cur_reg != v.reg {
+    return (cur_reg, newly_owned)
   }
   let src_abi = qbe_abi_ty(v.ty)
   let dst_abi = qbe_abi_ty(target_ty)
-  if src_abi == dst_abi {
+  let reg = if src_abi == dst_abi {
     v.reg
   } else if src_abi == "d" && dst_abi == "l" {
     qbe_as_l(g, v)
@@ -4855,6 +4862,12 @@ fn qbe_coerce_val(g : QbeGen, v : QbeVal, target_ty : Ty) -> String {
     qbe_emit(g, wreg + " =w copy " + lreg)
     wreg
   }
+  (reg, false)
+}
+
+///|
+fn qbe_coerce_val(g : QbeGen, v : QbeVal, target_ty : Ty) -> String {
+  qbe_coerce_val_ex(g, v, target_ty, true).0
 }
 
 ///|
@@ -13218,9 +13231,13 @@ fn qbe_emit_fn_value(
     // once the enclosing call fixed every type param) wins over the
     // expected type, which a call may not know yet when it evaluates the
     // value (`use(second, identity(v=xs))`).
-    let inst = match qbe_call_infer(g, sp, "#fnval") {
-      Some(t) => if ty_has_unresolved(t) { expected } else { Some(t) }
-      None => expected
+    let inst = match expected {
+      Some(e) if !ty_has_unresolved(e) && !ty_has_tparam(e) => Some(e)
+      _ =>
+        match qbe_call_infer(g, sp, "#fnval") {
+          Some(t) => if ty_has_unresolved(t) { expected } else { Some(t) }
+          None => expected
+        }
     }
     match inst {
       Some(et) =>

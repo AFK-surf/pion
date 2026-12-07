@@ -86,73 +86,82 @@ fn pir_expr_cost(e : LExpr) -> Int {
 }
 
 ///|
-fn pir_expr_has_const_ref(e : LExpr) -> Bool {
+fn pir_expr_has_const_ref(g : QbeGen, lg : LG, e : LExpr) -> Bool {
   match e {
-    LConstRef(_, _) => true
-    LVar(_, _) | LLit(_, _, _) | LFnRef(_, _, _) => false
-    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_has_const_ref(x)
-    LBin(_, l, r, _) => pir_expr_has_const_ref(l) || pir_expr_has_const_ref(r)
+    LConstRef(_, _) | LFnRef(_, _, _) => true
+    LVar(_, _) | LLit(_, _, _) => false
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => pir_expr_has_const_ref(g, lg, x)
+    LBin(_, l, r, _) => pir_expr_has_const_ref(g, lg, l) || pir_expr_has_const_ref(g, lg, r)
     LIte(c, t, el, _) =>
-      pir_expr_has_const_ref(c) || pir_expr_has_const_ref(t) || pir_expr_has_const_ref(el)
+      pir_expr_has_const_ref(g, lg, c) ||
+      pir_expr_has_const_ref(g, lg, t) ||
+      pir_expr_has_const_ref(g, lg, el)
     LCtor(_, _, args, _) | LStruct(_, args, _) | LTuple(args, _) | LArrayLit(args, _) | LPure(_, args, _) => {
       let mut i = 0
       while i < args.length() {
-        if pir_expr_has_const_ref(args[i]) {
+        if pir_expr_has_const_ref(g, lg, args[i]) {
           return true
         }
         i = i + 1
       }
       false
     }
-    LClosure(_, _, _, body, _, _) => pir_block_has_const_ref(body)
+    LClosure(_, _, _, body, _, _) => pir_block_has_const_ref(g, lg, body)
   }
 }
 
 ///|
-fn pir_block_has_const_ref(blk : LBlock) -> Bool {
+fn pir_block_has_const_ref(g : QbeGen, lg : LG, blk : LBlock) -> Bool {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
       LSLet(_, _, e) | LSLetTuple(_, _, e) | LSAssign(_, e) | LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
-        if pir_expr_has_const_ref(e) {
+        if pir_expr_has_const_ref(g, lg, e) {
           return true
         }
       LSCall(_, _, callee, args, _, _, _) => {
         match callee {
-          CClosure(ce) => if pir_expr_has_const_ref(ce) { return true }
+          CClosure(ce) => if pir_expr_has_const_ref(g, lg, ce) { return true }
+          CItem(k, targs, dicts) =>
+            match pir_resolve_citem(g, lg, k, targs, dicts, emit_mono=false) {
+              Some(_) => ()
+              None => return true
+            }
           _ => ()
         }
         let mut j = 0
         while j < args.length() {
           match args[j] {
-            AVal(e) | AMut(e) => if pir_expr_has_const_ref(e) { return true }
+            AVal(e) | AMut(e) => if pir_expr_has_const_ref(g, lg, e) { return true }
           }
           j = j + 1
         }
       }
       LSIf(c, tb, eb, _, _) =>
-        if pir_expr_has_const_ref(c) || pir_block_has_const_ref(tb) || pir_block_has_const_ref(eb) {
+        if pir_expr_has_const_ref(g, lg, c) ||
+          pir_block_has_const_ref(g, lg, tb) ||
+          pir_block_has_const_ref(g, lg, eb) {
           return true
         }
       LSMatch(sc, _, arms, _, _) => {
-        if pir_expr_has_const_ref(sc) {
+        if pir_expr_has_const_ref(g, lg, sc) {
           return true
         }
         let mut j = 0
         while j < arms.length() {
-          if pir_block_has_const_ref(arms[j].body) {
+          if pir_block_has_const_ref(g, lg, arms[j].body) {
             return true
           }
           j = j + 1
         }
       }
-      LSLoop(body) => if pir_block_has_const_ref(body) { return true }
+      LSLoop(body) => if pir_block_has_const_ref(g, lg, body) { return true }
       _ => ()
     }
     i = i + 1
   }
   match blk.tail {
-    Some(e) => pir_expr_has_const_ref(e)
+    Some(e) => pir_expr_has_const_ref(g, lg, e)
     None => false
   }
 }
@@ -1091,8 +1100,7 @@ fn pir_get_inline_cand_in(
       } else {
         match pir_lower_fn_cached(ctx.lg, ctc, cfd, cfi, key) {
           Some(clfn) =>
-            if !pir_body_eligible(ctx.g, ctx.lg, clfn) ||
-              pir_block_has_loop(clfn.body) ||
+            if pir_block_has_loop(clfn.body) ||
               pir_block_calls_key(clfn.body, key) {
               None
             } else {
@@ -1138,7 +1146,7 @@ fn pir_get_inline_cand_in(
                     norm_body0
                   }
                   let cost = pir_block_cost(norm_body)
-                  if cost <= 36 && (!is_xpkg || !pir_block_has_const_ref(norm_body)) {
+                  if cost <= 36 && (!is_xpkg || !pir_block_has_const_ref(ctx.g, ctx.lg, norm_body)) {
                     Some(PirInlineCand::{
                       lfn: clfn,
                       body: norm_body,

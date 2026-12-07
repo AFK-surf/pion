@@ -426,7 +426,7 @@ ICE_RC=$?
 set -e
 echo "p134 backend ice rc=$ICE_RC out=$ICE_OUT"
 [ "$ICE_RC" -ne 0 ] || { echo "FAIL: expected ICE panic on unresolved binding with clean tc" >&2; exit 1; }
-printf '%s' "$ICE_OUT" | grep -q 'ICE: unresolved qualified_call qual=ghost_pkg mem=ghost_fn' || {
+printf '%s' "$ICE_OUT" | grep -qE 'ICE:.*unresolved qualified_call qual=ghost_pkg mem=ghost_fn' || {
   echo "FAIL: expected ICE diagnostic message, got: $ICE_OUT" >&2
   exit 1
 }

@@ -4071,8 +4071,8 @@ for MODE in dev rel; do
     cat "$P54B_STATS" >&2
     exit 1
   fi
-  if ! grep -q "fallbacks=0" "$P54B_STATS"; then
-    echo "FAIL: p54b_gaps $MODE had PIR fallbacks:" >&2
+  if ! grep -qE '^\[pir\] hits=[1-9][0-9]* fallbacks=0$' "$P54B_STATS"; then
+    echo "FAIL: p54b_gaps $MODE missing expected [pir] hits>0 fallbacks=0 stats:" >&2
     cat "$P54B_STATS" >&2
     exit 1
   fi
