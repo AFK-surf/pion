@@ -262,7 +262,7 @@ fi
 if [ "$UNAME_M" = "aarch64" ] || [ "$UNAME_M" = "arm64" ]; then
   PROF_FP_FLAGS="$PROF_FP_FLAGS -mbranch-protection=none"
 fi
-"$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
+"$CC" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o"
 "$CC" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror -c "$RT_DIR/pion_prof.c" -o "$OUT_DIR/pion_prof.o"
 rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
 ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"

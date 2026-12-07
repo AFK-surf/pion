@@ -107,12 +107,25 @@ fi
 _EXTRA_HOOK_FLAGS='-DPION_RT_ALLOC_HEADER="test_alloc_hooks.h" -DPION_RT_MALLOC=pion_test_hook_malloc -DPION_RT_CALLOC=pion_test_hook_calloc -DPION_RT_REALLOC=pion_test_hook_realloc -DPION_RT_FREE=pion_test_hook_free'
 _PF_EXTRA="$(CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags)"
 case "$_PF_EXTRA" in
+    *"-ffp-contract=off"*) ;;
+    *)
+        echo "FAIL: build-runtime.sh --print-flags missing -ffp-contract=off: $_PF_EXTRA" >&2
+        exit 1
+        ;;
+esac
+case "$_PF_EXTRA" in
     *"-DPION_RT_MALLOC=pion_test_hook_malloc"*) ;;
     *)
         echo "FAIL: build-runtime.sh --print-flags did not include PION_RT_EXTRA_CFLAGS" >&2
         exit 1
         ;;
 esac
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] && command -v otool >/dev/null 2>&1; then
+    if otool -tV "$OUT_DIR/pion_rt.o" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
+        echo "FAIL: Darwin arm64 pion_rt.o contains FMA instructions" >&2
+        exit 1
+    fi
+fi
 CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
     sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks.a" --no-size-gate
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
@@ -159,14 +172,14 @@ fi
 
 step_tsan() {
 echo "=== 3. Run ThreadSanitizer (-fsanitize=thread) ==="
-"$CC" -std=c11 -O1 -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=thread -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_tsan"
 "$OUT_DIR/test_rt_tsan"
 }
 
 step_asan() {
 echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
-"$CC" -std=c11 -O1 -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
+"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan"
 }
