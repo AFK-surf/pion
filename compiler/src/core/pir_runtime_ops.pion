@@ -187,6 +187,77 @@ fn pir_emit_extern_call(
 }
 
 ///|
+fn pir_emit_ptr_addr(g : QbeGen, p_reg : String, p_ty : Ty, off_reg : String, off_ty : Ty) -> String {
+  let pl = qbe_coerce_val(g, qval(p_reg, p_ty), TPtr)
+  let ol = qbe_coerce_val(g, qval(off_reg, off_ty), TInt64)
+  if ol == "0" { return pl }
+  let addr = qbe_tmp(g)
+  qbe_emit(g, addr + " =l add " + pl + ", " + ol)
+  addr
+}
+
+///|
+/// Lowers raw `Ptr` offset/read/write primitives directly to inline QBE SSA
+/// (`libpionrt.a +0 B`; `$pion_ptr_*` symbols remain exported for `c_fn_ptr`).
+fn pir_try_emit_inline_ptr_prim(
+  g : QbeGen,
+  pname : String,
+  arg_vals : Array[String],
+  arg_tys : Array[Ty],
+) -> Option[QbeVal] {
+  if pname == "ptr_offset" {
+    let pl = qbe_coerce_val(g, qval(arg_vals[0], arg_tys[0]), TPtr)
+    let ol = qbe_coerce_val(g, qval(arg_vals[1], arg_tys[1]), TInt64)
+    if ol == "0" { return Some(qval(pl, TPtr)) }
+    let nz = qbe_tmp(g)
+    let mask = qbe_tmp(g)
+    let sum = qbe_tmp(g)
+    let r = qbe_tmp(g)
+    qbe_emit(g, nz + " =l cnel " + pl + ", 0")
+    qbe_emit(g, mask + " =l sub 0, " + nz)
+    qbe_emit(g, sum + " =l add " + pl + ", " + ol)
+    qbe_emit(g, r + " =l and " + sum + ", " + mask)
+    return Some(qval(r, TPtr))
+  }
+  if pname == "ptr_read_u8" || pname == "ptr_read_i32" || pname == "ptr_read_i64" || pname == "ptr_read_ptr" {
+    let addr = pir_emit_ptr_addr(g, arg_vals[0], arg_tys[0], arg_vals[1], arg_tys[1])
+    let r = qbe_tmp(g)
+    if pname == "ptr_read_u8" {
+      qbe_emit(g, r + " =w loadub " + addr)
+      return Some(qval(r, TInt))
+    }
+    if pname == "ptr_read_i32" {
+      qbe_emit(g, r + " =w loadw " + addr)
+      return Some(qval(r, TInt))
+    }
+    qbe_emit(g, r + " =l loadl " + addr)
+    return Some(qval(r, if pname == "ptr_read_ptr" { TPtr } else { TInt64 }))
+  }
+  if pname == "ptr_write_u8" || pname == "ptr_write_i32" || pname == "ptr_write_i64" || pname == "ptr_write_ptr" {
+    let addr = pir_emit_ptr_addr(g, arg_vals[0], arg_tys[0], arg_vals[1], arg_tys[1])
+    if pname == "ptr_write_u8" || pname == "ptr_write_i32" {
+      let vw = qbe_coerce_val(g, qval(arg_vals[2], arg_tys[2]), TInt)
+      qbe_emit(g, (if pname == "ptr_write_u8" { "storeb " } else { "storew " }) + vw + ", " + addr)
+    } else {
+      let vl = qbe_coerce_val(g, qval(arg_vals[2], arg_tys[2]), if pname == "ptr_write_ptr" { TPtr } else { TInt64 })
+      qbe_emit(g, "storel " + vl + ", " + addr)
+    }
+    return Some(qval("0", TUnit))
+  }
+  None
+}
+
+///|
+fn pir_is_pure_ptr_read_builtin(bname : String) -> Bool {
+  bname == "Pion.RtPrim.ptr_offset" || bname == "Pion.RtPrim.ptr_read_u8" ||
+  bname == "Pion.RtPrim.ptr_read_i32" || bname == "Pion.RtPrim.ptr_read_i64" ||
+  bname == "Pion.RtPrim.ptr_read_ptr" || bname == "Pion.Ptr.read_f64" ||
+  bname == "Pion.Ptr.read_f32" || bname == "Pion.Ptr.str_data_ptr" ||
+  bname == "Pion.Ptr.bytes_data_ptr" || bname == "Pion.Ptr.array_data_ptr" ||
+  bname == "Pion.Ptr.fixed_array_data_ptr"
+}
+
+///|
 fn pir_emit_runtime_op_builtin(
   pe : PirEmit,
   bname : String,
@@ -310,9 +381,13 @@ fn pir_emit_runtime_op_builtin(
     qbe_emit_world_builtin_vals(g, wname, w_val, off, arg_vals, arg_tys)
   } else if starts_with_str(bname, "Pion.RtPrim.") {
     let pname = slice_str(bname, 12, bname.length())
-    match rt_prim_info(pname) {
-      Some(pr) => qbe_emit_rt_prim_call_vals(g, pr, arg_vals, arg_tys)
-      None => panic("pir internal error: unknown rt prim " + pname)
+    match pir_try_emit_inline_ptr_prim(g, pname, arg_vals, arg_tys) {
+      Some(v) => v
+      None =>
+        match rt_prim_info(pname) {
+          Some(pr) => qbe_emit_rt_prim_call_vals(g, pr, arg_vals, arg_tys)
+          None => panic("pir internal error: unknown rt prim " + pname)
+        }
     }
   } else if bname == "Pion.PhysicalEqual" {
     let lv = qval(arg_vals[0], arg_tys[0])
@@ -541,8 +616,10 @@ fn pir_emit_runtime_op_builtin(
   }
 
   pir_drop_temps(pe, call_temps)
-  pir_clear_oob_cache(pe)
-  pe.flat_field_vals = Map([])
-  pe.flat_elem_ptrs = Map([])
+  if !pir_is_pure_ptr_read_builtin(bname) {
+    pir_clear_oob_cache(pe)
+    pe.flat_field_vals = Map([])
+    pe.flat_elem_ptrs = Map([])
+  }
   rv
 }
