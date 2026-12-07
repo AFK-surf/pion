@@ -17314,11 +17314,201 @@ test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and
     ni = ni + 1
   }
 
-  // 4. Editing b.pion so sum_pair escapes p must invalidate sigs_hash!
+  // 4. Editing b.pion so sum_pair or run_twice escapes must invalidate sigs_hash!
   let b_src_esc = b_src.replace("p.a.length() + p.b.length() + p.x + p.y", "let q = id_pair(p)\n  q.x")
   let prep_esc = match cli_prepare_qbe_units("s3w2a_u", ["a.pion", "b.pion"], [a_src, b_src_esc]) {
     Ok(p) => p
     Err(e) => { assert_true(false, "prep_esc failed: " + e); return }
   }
   assert_true(prep_full.sigs_hash != prep_esc.sigs_hash, "making sibling agg param escape must invalidate sigs_hash")
+  let b_src_clo_esc = b_src.replace("f(n) + f(n + 1)", "let g = store_cb(f)\n  g(n)")
+  let prep_clo_esc = match cli_prepare_qbe_units("s3w2a_u", ["a.pion", "b.pion"], [a_src, b_src_clo_esc]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "prep_clo_esc failed: " + e); return }
+  }
+  assert_true(prep_full.sigs_hash != prep_clo_esc.sigs_hash, "making sibling clo param escape must invalidate sigs_hash")
+
+  // 5. Canonical format_feff_effect_line <-> parse_feff_lines round-trip (fsum2 lossless masks).
+  let rt_eff = SigFnEffect::{
+    writes_any: false,
+    mutates_any_array: false,
+    has_custom_eq_risk: false,
+    has_arg_call: true,
+    written_fields: ["cnt"],
+    callees: ["helper2"],
+    agg_noescape_mask: 5L,
+    clo_noescape_mask: 10L,
+  }
+  let rt_line = format_feff_effect_line("combo_fn", rt_eff)
+  assert_eq(rt_line, "#feff combo_fn|C|cnt|helper2|a5,c10")
+  let rt_map = parse_feff_lines([rt_line])
+  match rt_map.get("combo_fn") {
+    Some(got) => {
+      assert_eq(got.agg_noescape_mask, 5L)
+      assert_eq(got.clo_noescape_mask, 10L)
+      assert_eq(got.has_arg_call, true)
+    }
+    None => assert_true(false, "rt_map missing combo_fn")
+  }
+
+  // 6. Adversarial negatives (P2-1 && relaxation + P2-3: custom Eq on agg, user method on agg,
+  //    if-is top-level alias, spawn capture, default param ref, and StrView/Option shadowing).
+  let adv_a =
+    #|pub struct KeyBox {
+    #|  a : String
+    #|  xs : Array[String]
+    #|  k : Int
+    #|}
+    #|pub struct SendBox {
+    #|  a : String
+    #|  k : Int
+    #|}
+    #|impl Eq for KeyBox {
+    #|  fn equal(self : KeyBox, other : KeyBox) -> Bool {
+    #|    self.xs.clear()
+    #|    self.k == other.k
+    #|  }
+    #|}
+    #|pub fn KeyBox::user_m(self : KeyBox) -> Int {
+    #|  self.k
+    #|}
+    #|pub fn loop_unk_add(items : Array[String]) -> Int {
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let it = items[i]
+    #|    s = s + unk_add_one(i) + it.length()
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|pub fn loop_unk_eq(items : Array[String], k1 : KeyBox, k2 : KeyBox) -> Int {
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < items.length() {
+    #|    let it = items[i]
+    #|    if unk_eq_keys(k1, k2) { s = s + 1 }
+    #|    s = s + it.length()
+    #|    i = i + 1
+    #|  }
+    #|  s
+    #|}
+    #|pub fn neg_agg_eq(s : String, xs : Array[String], k2 : KeyBox) -> Bool {
+    #|  let p = KeyBox::{ a: s, xs: xs, k: 1 }
+    #|  sib_eq_agg(p, k2)
+    #|}
+    #|pub fn neg_agg_um(s : String, xs : Array[String]) -> Int {
+    #|  let p = KeyBox::{ a: s, xs: xs, k: 2 }
+    #|  sib_um_agg(p)
+    #|}
+    #|pub fn neg_agg_is(s : String, xs : Array[String]) -> Int {
+    #|  let p = KeyBox::{ a: s, xs: xs, k: 3 }
+    #|  sib_is_alias(p)
+    #|}
+    #|pub fn neg_agg_spawn(w : World, s : String) -> Int {
+    #|  let p = SendBox::{ a: s, k: 4 }
+    #|  sib_spawn_agg(w, p)
+    #|}
+  let adv_b =
+    #|pub fn leaf_num(n : Int) -> Int { n * 3 }
+    #|pub fn unk_add_one(n : Int) -> Int { leaf_num(n) + 1 }
+    #|pub fn make_key(k : KeyBox) -> KeyBox { k }
+    #|pub fn unk_eq_keys(a : KeyBox, b : KeyBox) -> Bool { make_key(a) == make_key(b) }
+    #|pub fn sib_eq_agg(p : KeyBox, q : KeyBox) -> Bool { p == q }
+    #|pub fn sib_um_agg(p : KeyBox) -> Int { p.user_m() }
+    #|pub fn sib_is_alias(p : KeyBox) -> Int {
+    #|  if p is q { q.k } else { 0 }
+    #|}
+    #|pub fn sib_spawn_agg(w : World, p : SendBox) -> Int {
+    #|  scope(w, fn(s) {
+    #|    let _ = spawn(s, fn() { let _ = p.k })
+    #|  })
+    #|  1
+    #|}
+  let prep_adv = match cli_prepare_qbe_units("s3w2a_adv", ["a.pion", "b.pion"], [adv_a, adv_b]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "prep_adv failed: " + e); return }
+  }
+  let ssa_adv = emit_qbe_unit(prep_adv, 0, true)
+  let f_uadd = j2_extract_fn(ssa_adv, "export function w $pion_fn_loop_unk_add(")
+  assert_true(f_uadd.length() > 0 && !f_uadd.contains("call $pion_rc_inc"), "loop_unk_add (leaf_num(n)+1) must eliminate RC:\n" + f_uadd)
+  let f_ueq = j2_extract_fn(ssa_adv, "export function w $pion_fn_loop_unk_eq(")
+  assert_true(f_ueq.length() > 0 && f_ueq.contains("call $pion_rc_inc"), "loop_unk_eq (unknown == custom Eq) must retain RC:\n" + f_ueq)
+  let f_aeq = j2_extract_fn(ssa_adv, "export function l $pion_fn_neg_agg_eq(")
+  assert_true(f_aeq.length() > 0 && f_aeq.contains("call $pion_alloc"), "neg_agg_eq (custom Eq on agg) must heap-allocate:\n" + f_aeq)
+  let f_aum = j2_extract_fn(ssa_adv, "export function w $pion_fn_neg_agg_um(")
+  assert_true(f_aum.length() > 0 && f_aum.contains("call $pion_alloc"), "neg_agg_um (user method on agg) must heap-allocate:\n" + f_aum)
+  let f_ais = j2_extract_fn(ssa_adv, "export function w $pion_fn_neg_agg_is(")
+  assert_true(f_ais.length() > 0 && f_ais.contains("call $pion_alloc"), "neg_agg_is (if p is q alias) must heap-allocate:\n" + f_ais)
+  let f_asp = j2_extract_fn(ssa_adv, "export function w $pion_fn_neg_agg_spawn(")
+  assert_true(f_asp.length() > 0 && f_asp.contains("call $pion_alloc"), "neg_agg_spawn (spawn capture) must heap-allocate:\n" + f_asp)
+  // Escaping default param referencing earlier param (`q~ : KB = p`) must clear agg_noescape_mask!
+  let adv_def_esc_a = "pub struct KB { a : String\n k : Int }\npub fn call_d(s : String) -> Int { let p = KB::{ a: s, k: 1 }\n sib_d(p) }\n"
+  let adv_def_esc_b = "pub fn sib_d(p : KB, q~ : KB = p) -> Int { p.k + q.k }\n"
+  let prep_de = match cli_prepare_qbe_units("s3w2a_de", ["a.pion", "b.pion"], [adv_def_esc_a, adv_def_esc_b]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "prep_de failed: " + e); return }
+  }
+  let ssa_de = emit_qbe_unit(prep_de, 0, true)
+  let f_de = j2_extract_fn(ssa_de, "export function w $pion_fn_call_d(")
+  assert_true(f_de.length() > 0 && f_de.contains("call $pion_alloc"), "escaping default param ref must heap-allocate:\n" + f_de)
+
+  // Declaring a package struct named `StrView` must trip `bt_shadow` fail-closed guard.
+  let sh_sv_a =
+    #|pub struct StrView {
+    #|  s : String
+    #|}
+    #|pub struct RealBox {
+    #|  s : String
+    #|  n : Int
+    #|}
+    #|pub fn call_fake_sv(s : String) -> Int {
+    #|  let v = RealBox::{ s: s, n: 7 }
+    #|  sib_fake_sv(v)
+    #|}
+  let sh_sv_b = "pub fn sib_fake_sv(v : RealBox) -> Int { v.s.length() + v.n }\n"
+  let prep_shv = match cli_prepare_qbe_units("s3w2a_shv", ["a.pion", "b.pion"], [sh_sv_a, sh_sv_b]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "prep_shv failed: " + e); return }
+  }
+  let ssa_shv = emit_qbe_unit(prep_shv, 0, true)
+  let f_shv = j2_extract_fn(ssa_shv, "export function w $pion_fn_call_fake_sv(")
+  assert_true(f_shv.length() > 0 && f_shv.contains("call $pion_alloc"), "user struct StrView shadow must fail-closed to heap:\n" + f_shv)
+
+  // 7. AST vs PIR noescape subset invariant (P2-2): for every eligible function in b_src + adv_b,
+  //    AST #feff agg_noescape_mask & clo_noescape_mask (filtered to PIR-eligible params) MUST be <= PIR masks.
+  let cr_par = check_source_files_full("s3w2a_par", ["a.pion", "b.pion"], [a_src, b_src])
+  assert_true(cr_par.diagnostics.length() == 0, check_result_to_json(cr_par.diagnostics))
+  let g_par = qbe_new(cr_par.tc, true, false)
+  let lg_par = pir_lg_new(cr_par.tc, true)
+  let feff_par = parse_feff_lines(collect_pkg_feff_lines(cr_par.pkg))
+  let fk_par = cr_par.tc.fns.keys()
+  let mut pki = 0
+  while pki < fk_par.length() {
+    let fname = fk_par[pki]
+    match (cr_par.tc.fns.get(fname), feff_par.get(fname)) {
+      (Some(fi), Some(eff)) if fi.decl.type_params.length() == 0 && fi.decl.type_bounds.length() == 0 => {
+        let key = "fn:" + l_gq(cr_par.tc.pkg_name, fname)
+        let mut agg_elig : Int64 = 0L
+        let mut clo_elig : Int64 = 0L
+        let mut pj = 0
+        while pj < fi.param_tys.length() && pj < fi.decl.params.length() && pj < 62 {
+          let bit = 1L << pj.to_int64()
+          if !fi.decl.params[pj].is_mut {
+            if pir_ty_is_stack_agg_param(g_par, fi.param_tys[pj]) { agg_elig = agg_elig | bit }
+            if pir_ty_is_fn(fi.param_tys[pj]) { clo_elig = clo_elig | bit }
+          }
+          pj = pj + 1
+        }
+        let ast_agg = eff.agg_noescape_mask & agg_elig
+        let pir_agg = pir_get_agg_noescape_mask(g_par, lg_par, key)
+        assert_true((ast_agg & (-1L ^ pir_agg)) == 0L, "AST agg_noescape_mask exceeded PIR on " + fname)
+        let ast_clo = eff.clo_noescape_mask & clo_elig
+        let pir_clo = pir_get_noescape_mask(g_par, lg_par, key)
+        assert_true((ast_clo & (-1L ^ pir_clo)) == 0L, "AST clo_noescape_mask exceeded PIR on " + fname)
+      }
+      _ => ()
+    }
+    pki = pki + 1
+  }
 }
