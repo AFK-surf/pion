@@ -365,3 +365,84 @@ test "lint: L_IGNORED_MUST_CHECK and L_REDUNDANT_DISCARD are complementary on Ch
   // a plain value discard keeps its existing report.
   lt_assert(redundant == [33], check_result_to_json(ds))
 }
+
+///|
+test "lint: L_STRING_CONCAT_IN_LOOP per-iteration reset, narrowed condition exemption, `is` scoping" {
+  let src =
+  #|fn reset(xs : Array[String]) -> Array[String] {
+  #|  let out : Array[String] = []
+  #|  let mut s = ""
+  #|  for x in xs {
+  #|    s = ""
+  #|    s = s + x
+  #|    s = s + "!"
+  #|    out.push(s)
+  #|  }
+  #|  out
+  #|}
+  #|fn stop_word(n : Int) -> String {
+  #|  let mut s = ""
+  #|  let mut i = 0
+  #|  while i < n && s != "stop" {
+  #|    s = s + "x"
+  #|    i = i + 1
+  #|  }
+  #|  s
+  #|}
+  #|fn pad(n : Int) -> String {
+  #|  let mut s = n.to_string()
+  #|  while s.length() < 8 {
+  #|    s = "0" + s
+  #|  }
+  #|  s
+  #|}
+  #|fn is_scope(xs : Array[Option[String]]) -> String {
+  #|  let mut s = ""
+  #|  let mut n = 0
+  #|  for o in xs {
+  #|    if o is Some(s) {
+  #|      n = n + s.length()
+  #|    }
+  #|    s = s + "y"
+  #|  }
+  #|  s + n.to_string()
+  #|}
+  #|fn reset_late(xs : Array[String]) -> String {
+  #|  let mut s = ""
+  #|  for x in xs {
+  #|    if x == "" {
+  #|      s = ""
+  #|    }
+  #|    s = s + x
+  #|  }
+  #|  s
+  #|}
+  // `reset` and `pad` are clean; a reset inside an `if` does not count.
+  let lines = af_test_lines(src, "L_STRING_CONCAT_IN_LOOP")
+  lt_assert(lines == [16, 35, 45], af_test_fmt(lines))
+}
+
+///|
+test "lint: L_RC_STRUCT_CYCLE stays linear on long generated bodies" {
+  let sb = StringBuilder()
+  sb.write_string("struct Node {\n  mut next : Option[Node]\n  kids : Array[Node]\n}\n")
+  sb.write_string("pub fn big(root : Node, c : Bool) -> Int {\n")
+  sb.write_string("  let a = Node::{ next: None, kids: [] }\n  a.next = Some(root)\n  root.kids.push(a)\n")
+  for i in 0..<2000 {
+    let n = "n" + i.to_string()
+    sb.write_string("  let " + n + " = Node::{ next: None, kids: [] }\n")
+    sb.write_string("  root.kids.push(" + n + ")\n")
+    sb.write_string("  if c {\n    " + n + ".kids.push(a)\n  }\n")
+  }
+  sb.write_string("  root.kids.length()\n}\n")
+  let ds = lt_lint_one(sb.to_string())
+  let lines : Array[Int] = []
+  for d in ds {
+    if d.code == "L_RC_STRUCT_CYCLE" {
+      lines.push(d.line)
+    }
+  }
+  // The real cycle at line 8 is found; past `AF_MAX_EDGES` edges the body
+  // stops adding edges (fewer reports, never wrong ones).
+  lt_assert(lines.length() > 1 && lines[0] == 8 && lines.length() < 300, af_test_fmt([lines.length()]))
+}

@@ -182,13 +182,64 @@ fn af_merge(a : AfState, b : AfState) -> AfState {
   if !b.live {
     return af_copy(a)
   }
+  if a.edges.length() == 0 || b.edges.length() == 0 {
+    return AfState::{ edges: [], live: true }
+  }
+  if af_edges_same(a.edges, b.edges) {
+    return af_copy(a)
+  }
+  let in_b : Map[String, Bool] = Map([])
+  for e in b.edges {
+    in_b.set(af_edge_key(e), true)
+  }
   let kept : Array[AfEdge] = []
   for e in a.edges {
-    if af_has_edge(b, e) {
+    if in_b.contains(af_edge_key(e)) {
       kept.push(e)
     }
   }
   AfState::{ edges: kept, live: true }
+}
+
+///|
+/// Most edges one body tracks: past it new edges are dropped (fail open: fewer
+/// edges only means fewer reports), so generated or very long bodies stay linear.
+let AF_MAX_EDGES : Int = 256
+
+///|
+fn af_add_edge(st : AfState, e : AfEdge) -> Unit {
+  if st.edges.length() < AF_MAX_EDGES && !af_has_edge(st, e) {
+    st.edges.push(e)
+  }
+}
+
+///|
+fn af_edge_key(e : AfEdge) -> String {
+  let sb = StringBuilder()
+  sb.write_string(e.from)
+  for p in e.path {
+    sb.write_string("\u{1}")
+    sb.write_string(p)
+  }
+  sb.write_string("\u{0}")
+  sb.write_string(e.to)
+  sb.to_string()
+}
+
+///|
+/// The branches usually leave the edge list untouched: same edges, same order.
+fn af_edges_same(a : Array[AfEdge], b : Array[AfEdge]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i].from != b[i].from || a[i].to != b[i].to || !af_path_eq(a[i].path, b[i].path) {
+      return false
+    }
+    i = i + 1
+  }
+  true
 }
 
 ///|
@@ -222,19 +273,31 @@ fn af_reaches(st : AfState, from : String, to : String) -> Bool {
   if from == to {
     return true
   }
+  let adj : Map[String, Array[String]] = Map([])
+  for e in st.edges {
+    match adj.get(e.from) {
+      Some(xs) => xs.push(e.to)
+      None => adj.set(e.from, [e.to])
+    }
+  }
   let seen : Map[String, Bool] = Map([])
   let work = [from]
   seen.set(from, true)
   while work.length() > 0 {
     let n = work.pop().unwrap_or("")
-    for e in st.edges {
-      if e.from == n && !seen.contains(e.to) {
-        if e.to == to {
-          return true
+    match adj.get(n) {
+      Some(xs) => {
+        for t in xs {
+          if !seen.contains(t) {
+            if t == to {
+              return true
+            }
+            seen.set(t, true)
+            work.push(t)
+          }
         }
-        seen.set(e.to, true)
-        work.push(e.to)
       }
+      None => ()
     }
   }
   false
@@ -420,7 +483,7 @@ fn af_store(
             af_cycle_report(ctx, sp, root, segs, v)
             reported = true
           }
-          st.edges.push(AfEdge::{ from: root, path: segs.copy(), to: v })
+          af_add_edge(st, AfEdge::{ from: root, path: segs.copy(), to: v })
         }
       }
     }
@@ -505,7 +568,7 @@ fn af_report_concat(ctx : AfCtx, name : String, sp : Span, depth_limit : Int) ->
     let lp = ctx.loops[li]
     let bounded = lp.fixed ||
     (match lp.cond {
-      Some(c) => af_expr_mentions(c, name)
+      Some(c) => af_expr_measures(c, name)
       None => false
     })
     if !bounded {
@@ -553,6 +616,38 @@ fn af_expr_mentions(e : Expr, name : String) -> Bool {
     EMethodCall(obj, _, args, _) => af_expr_mentions(obj, name) || af_exprs_mention(args, name)
     ECall(callee, args, _) => af_expr_mentions(callee, name) || af_exprs_mention(args, name)
     EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => af_exprs_mention(xs, name)
+    _ => false
+  }
+}
+
+///|
+/// `e` reads `name.length()` or `name.is_empty()`: a loop that grows `name`
+/// to a target size (padding), not by one piece per input element.
+fn af_expr_measures(e : Expr, name : String) -> Bool {
+  match e {
+    EMethodCall(EIdent(n, _), m, args, _) if n == name && args.length() == 0 && (m == "length" || m == "is_empty") =>
+    true
+    EUnary(_, x, _) | EAs(x, _, _) => af_expr_measures(x, name)
+    EBinary(_, l, r, _) => af_expr_measures(l, name) || af_expr_measures(r, name)
+    EMethodCall(obj, _, args, _) => {
+      if af_expr_measures(obj, name) {
+        return true
+      }
+      for a in args {
+        if af_expr_measures(a, name) {
+          return true
+        }
+      }
+      false
+    }
+    ECall(_, args, _) => {
+      for a in args {
+        if af_expr_measures(a, name) {
+          return true
+        }
+      }
+      false
+    }
     _ => false
   }
 }
@@ -744,9 +839,12 @@ fn af_walk_dropped(ctx : AfCtx, st : AfState, e : Expr) -> Unit {
   }
   match e {
     EIf(cond, then_s, else_opt, _) => {
+      // `cond is P` binds only for `then_s`.
+      ctx.scopes.push(Map([]))
       af_walk_expr(ctx, st, cond)
       let a = af_copy(st)
       af_walk_block(ctx, a, then_s, false)
+      af_end_scope(ctx, a)
       match else_opt {
         Some(ee) => af_walk_dropped(ctx, st, ee)
         None => ()
@@ -840,9 +938,12 @@ fn af_walk_expr(ctx : AfCtx, st : AfState, e : Expr) -> Unit {
     }
     EClosure(ps, ret, body, sp) => af_walk_closure(ctx, ps, ret, body, sp)
     EIf(cond, then_s, else_opt, _) => {
+      // `cond is P` binds only for `then_s`.
+      ctx.scopes.push(Map([]))
       af_walk_expr(ctx, st, cond)
       let a = af_copy(st)
       af_walk_block(ctx, a, then_s, true)
+      af_end_scope(ctx, a)
       match else_opt {
         Some(ee) => af_walk_expr(ctx, st, ee)
         None => ()
@@ -895,7 +996,7 @@ fn af_walk_loop(ctx : AfCtx, st : AfState, body : Array[Stmt], step : Option[Stm
   ctx.loops.push(lp)
   let b = AfState::{ edges: [], live: true }
   ctx.scopes.push(Map([]))
-  af_walk_block(ctx, b, body, false)
+  af_walk_block_ex(ctx, b, body, false, true)
   match step {
     Some(s) => af_walk_stmt_at(ctx, b, [s], 0)
     None => ()
@@ -956,8 +1057,14 @@ fn af_walk_stmt_at(ctx : AfCtx, st : AfState, stmts : Array[Stmt], i : Int) -> U
       af_walk_block(ctx, af_copy(st), else_s, false)
     }
     SWhile(cond, body, sp) => {
+      // `while x is Some(v)` binds `v` afresh in every iteration.
+      let lp = AfLoop::{ sp, fixed: false, cond: Some(cond) }
+      ctx.loops.push(lp)
+      ctx.scopes.push(Map([]))
       af_walk_expr(ctx, st, cond)
-      af_walk_loop(ctx, st, body, None, AfLoop::{ sp, fixed: false, cond: Some(cond) })
+      ctx.loops.pop()
+      af_walk_loop(ctx, st, body, None, lp)
+      af_end_scope(ctx, st)
     }
     SBenchLoop(body, sp) => af_walk_loop(ctx, st, body, None, AfLoop::{ sp, fixed: false, cond: None })
     SFor(init, cond, step, body, sp) => {
@@ -1032,7 +1139,7 @@ fn af_bind_fresh(ctx : AfCtx, st : AfState, name : String, init : Expr) -> Unit 
         af_stored_nodes(ctx, f.value, vs)
         for v in vs {
           if v != name {
-            st.edges.push(AfEdge::{ from: name, path: [f.name], to: v })
+            af_add_edge(st, AfEdge::{ from: name, path: [f.name], to: v })
           }
         }
       }
@@ -1043,7 +1150,7 @@ fn af_bind_fresh(ctx : AfCtx, st : AfState, name : String, init : Expr) -> Unit 
         af_stored_nodes(ctx, x, vs)
         for v in vs {
           if v != name {
-            st.edges.push(AfEdge::{ from: name, path: ["[]"], to: v })
+            af_add_edge(st, AfEdge::{ from: name, path: ["[]"], to: v })
           }
         }
       }
@@ -1055,12 +1162,29 @@ fn af_bind_fresh(ctx : AfCtx, st : AfState, name : String, init : Expr) -> Unit 
 ///|
 /// `tail_dropped`: the last statement's value is discarded (`Unit` context).
 fn af_walk_block(ctx : AfCtx, st : AfState, stmts : Array[Stmt], tail_used : Bool) -> Unit {
+  af_walk_block_ex(ctx, st, stmts, tail_used, false)
+}
+
+///|
+/// `loop_body`: `stmts` is a loop body, where a top-level `s = <expr not
+/// reading s>` starts `s` afresh in every iteration (it then counts as
+/// declared in the loop for the statements after it).
+fn af_walk_block_ex(ctx : AfCtx, st : AfState, stmts : Array[Stmt], tail_used : Bool, loop_body : Bool) -> Unit {
   ctx.scopes.push(Map([]))
   let mut i = 0
   while i < stmts.length() && st.live {
     match stmts[i] {
       SExpr(e, _) if tail_used && i == stmts.length() - 1 => af_walk_expr(ctx, st, e)
       _ => af_walk_stmt_at(ctx, st, stmts, i)
+    }
+    if loop_body {
+      match stmts[i] {
+        SAssign(EIdent(n, _), rhs, _) =>
+        if !af_expr_mentions(rhs, n) && af_decl_depth(ctx, n) >= 0 {
+          ctx.scopes[ctx.scopes.length() - 1].set(n, ctx.loops.length())
+        }
+        _ => ()
+      }
     }
     if st.live && lint_stmt_diverges(ctx.tc, stmts[i]) {
       st.live = false
