@@ -18624,3 +18624,58 @@ test "pir inline: zero-call Ptr and math_sqrt leaf helpers inline into huge hot-
   assert_true(!f.contains("call $pion_fn_offp("), "offp(ptr_offset) must inline into huge loop caller")
   assert_true(!f.contains("call $pion_fn_sq("), "sq(math_sqrt) must inline into huge loop caller")
 }
+
+///|
+test "pir closure capture: unannotated Result Ok/Err captured in closure (dual-flow, unconstrained, mut Array)" {
+  let src =
+    #|pub struct AskReply { pub status : Int, pub body : String }
+    #|pub fn refined_in_closure(held : String) -> Int {
+    #|  let reply = Ok(AskReply::{ status: 200, body: "ok" })
+    #|  let f : (String) -> Option[Result[AskReply, String]] = fn(u : String) -> Option[Result[AskReply, String]] {
+    #|    if u == held { None } else { Some(reply) }
+    #|  }
+    #|  match f("go") {
+    #|    Some(Ok(r)) => r.status + r.body.length()
+    #|    _ => -1
+    #|  }
+    #|}
+    #|pub fn unconstrained_in_closure() -> Int {
+    #|  let r = Ok(42)
+    #|  let f : () -> Int = fn() -> Int {
+    #|    match r {
+    #|      Ok(v) => v
+    #|      Err(_) => 0
+    #|    }
+    #|  }
+    #|  f()
+    #|}
+    #|pub fn mut_arr_in_closure() -> Int {
+    #|  let mut xs = []
+    #|  let push_one : (Int) -> Unit = fn(x : Int) -> Unit { xs.push(x) }
+    #|  push_one(7)
+    #|  xs.length()
+    #|}
+    #|pub enum SmallErr { Bad }
+    #|pub fn dual_flow_in_closure() -> Int {
+    #|  let r = Ok(1)
+    #|  let f : () -> Int = fn() -> Int {
+    #|    let p : Array[Result[Int, SmallErr]] = [r]
+    #|    let b : Array[Result[Int, String]] = [r]
+    #|    let a = match p[0] { Ok(v) => v; Err(_) => 0 }
+    #|    let c = match b[0] { Ok(v) => v; Err(_) => 0 }
+    #|    a + c
+    #|  }
+    #|  f()
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  let _ = w
+    #|  refined_in_closure("hold") + unconstrained_in_closure() + mut_arr_in_closure() + dual_flow_in_closure()
+    #|}
+  let cr = check_source_files_full("closure_res_cap", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res = emit_qbe_package_multi_entry(cr.pkg, cr.tc, true, false, [], true, "", false)
+  assert_true(res.ssa.contains("export function w $pion_fn_refined_in_closure("), "refined_in_closure must lower cleanly")
+  assert_true(res.ssa.contains("export function w $pion_fn_unconstrained_in_closure("), "unconstrained_in_closure must lower cleanly")
+  assert_true(res.ssa.contains("export function w $pion_fn_mut_arr_in_closure("), "mut_arr_in_closure must lower cleanly")
+  assert_true(res.ssa.contains("export function w $pion_fn_dual_flow_in_closure("), "dual_flow_in_closure must lower cleanly")
+}
