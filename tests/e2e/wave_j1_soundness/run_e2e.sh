@@ -79,15 +79,92 @@ lines = [
 ]
 open(sys.argv[1], "w").write("\n".join(lines) + "\n")
 PY
+t0_and=$(date +%s)
 PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build -o "$TMP_DIR/and_nat" "$TMP_DIR/and_sc/main.pion"
+t1_and=$(date +%s)
+dt_and=$((t1_and - t0_and))
+test "$dt_and" -le 30
 set +e; "$TMP_DIR/and_nat"; rc_nat=$?; set -e
 test "$rc_nat" -eq 15
-echo "  native 2500-term &&+is short-circuit: exit=$rc_nat (OK)"
+echo "  native 2500-term &&+is short-circuit: exit=$rc_nat compile=${dt_and}s (OK)"
 if command -v node >/dev/null 2>&1; then
   PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build --target wasm32 -o "$TMP_DIR/and_sc.wasm" "$TMP_DIR/and_sc/main.pion"
   run_wasm "$TMP_DIR/and_sc.wasm" 15
   echo "  wasm32 2500-term &&+is short-circuit: exit=15 (OK)"
 fi
+
+# Regression: loop control (`guard ... else { break }`, expression `continue`, value `break` + RC + shadowed `Some`) inside >8-term `is && ...` chains
+cat > "$TMP_DIR/and_sc/loop_ctrl.pion" <<'EOF'
+fn test_guard_break() -> Int {
+  let xs : Array[Option[Int]] = [Some(1), Some(10), Some(60), Some(20)]
+  let mut total = 0
+  let mut i = 0
+  while i < xs.length() {
+    let o = xs[i]
+    i = i + 1
+    if o is Some(v) && v >= 0 && v < 1000 && v != -1 && v != -2 && v != -3 && v != -4 && v != -5 && v != -6 && v != -7 {
+      guard v < 50 else { break }
+      total = total + v
+    }
+  }
+  total
+}
+
+fn test_expr_continue() -> Int {
+  let xs : Array[Option[Int]] = [Some(1), Some(10), Some(60), Some(20), Some(3000)]
+  let mut total = 0
+  let mut i = 0
+  while i < xs.length() {
+    let o = xs[i]
+    i = i + 1
+    if o is Some(v) && v >= 0 && v < 10000 && v != -1 && v != -2 && v != -3 && v != -4 && v != -5 && v != -6 && v != -7 {
+      total = total + (if v == 60 { continue } else { v })
+    }
+  }
+  total
+}
+
+fn test_val_break_and_shadow() -> Int {
+  let Some = 100
+  let xs : Array[Option[(String, Option[Int])]] = [
+    Some(("a", Some(1))),
+    Some(("b", None)),
+    Some(("stop", Some(99))),
+    Some(("never", Some(2))),
+  ]
+  let mut len_sum = 0
+  let mut i = 0
+  while i < xs.length() {
+    let o = xs[i]
+    i = i + 1
+    let piece = if o is Some((s, opt)) && s.length() > 0 && i > 0 && i < 100 && i != 99 && i != 98 && i != 97 && i != 96 && i != 95 && i != 94 {
+      match opt {
+        Some(n) => if n == 99 { break } else { s + ":" + n.to_string() }
+        None => s + ":none"
+      }
+    } else {
+      "miss"
+    }
+    len_sum = len_sum + piece.length()
+  }
+  len_sum + Some
+}
+
+pub fn main() -> Int {
+  let a = test_guard_break()
+  let b = test_expr_continue()
+  let c = test_val_break_and_shadow()
+  if a == 11 && b == 3031 && c == 109 { 42 } else { 1 }
+}
+EOF
+PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build -o "$TMP_DIR/and_lctrl" "$TMP_DIR/and_sc/loop_ctrl.pion"
+set +e; "$TMP_DIR/and_lctrl"; rc_lc=$?; set -e
+test "$rc_lc" -eq 42
+if command -v node >/dev/null 2>&1; then
+  PION_CACHE_DIR="$TMP_DIR/cas_and" "$PIONC" build --target wasm32 -o "$TMP_DIR/and_lctrl.wasm" "$TMP_DIR/and_sc/loop_ctrl.pion"
+  run_wasm "$TMP_DIR/and_lctrl.wasm" 42
+fi
+echo "  >8-term &&+is loop-ctrl (guard break / expr continue / val break + shadow Some): exit=42 (OK)"
 
 fi
 if shard_has 1; then

@@ -1,10 +1,9 @@
 #!/bin/sh
-# P145 E2E: Differential parity gate for P2-1 Strangler-Fig PIR -> QBE (`pir_qbe.pion`).
-# Compiles a comprehensive pilot corpus across ALL 4 native modes
-# (`PION_PIR=0/1` x `dev`/`--release`) plus Wasm32 (`PION_PIR=0/1` `--release`)
-# and asserts:
-#   1. `PION_PIR_STATS=1` confirms PIR actually compiled the pilot functions (hits >= 15);
-#   2. Every native and Wasm32 output matches byte-for-byte across PIR=0 and PIR=1
+# P145 E2E: End-to-end PIR -> QBE (`pir_qbe.pion`) parity gate across
+# native `dev`, native `--release`, and Wasm32 `--release`.
+# Asserts:
+#   1. `PION_PIR_STATS=1` confirms PIR compiled all pilot functions (hits >= 15);
+#   2. Native dev, native --release, and Wasm32 --release outputs match byte-for-byte
 #      (covering nested partial early-return inlining, full early-return guards,
 #       packed <=8B val struct & Tuple, unboxed unit enum & Option[UnitEnum] niche ABI,
 #       dense jtbl & sparse BST Int/LIte switches, u32/u64 rotate fusion, Float::abs
