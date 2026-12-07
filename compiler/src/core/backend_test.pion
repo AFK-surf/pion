@@ -16828,3 +16828,171 @@ test "p1d1: nested untyped None and Result in closures normalize recursively" {
   let wasm_bin = emit_wasm_from_ssa(wasm_ssa)
   assert_true(wasm_bin.length() >= 8 && wasm_bin[0].to_int() == 0x00, "nested norm wasm32 valid")
 }
+
+///|
+test "step3_w1: block-scoped borrowed-read RC elimination positives and adversarial negatives" {
+  let src =
+    #|struct MutArrHolder {
+    #|  mut xs : Array[String]
+    #|}
+    #|fn pure_prefix(s : String) -> Bool {
+    #|  s.length() > 0 && s.code_unit_at(0) == 65
+    #|}
+    #|pub fn pos_disjoint_and_helper(code : Array[String], hits : Array[Int]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < code.length() {
+    #|    let t = code[i]
+    #|    if pure_prefix(t) {
+    #|      hits.push(i)
+    #|      sum = sum + t.length()
+    #|    }
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn pos_imm_across_mut(imm : ImmArray[String], out : Array[String]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < imm.length() {
+    #|    let t = imm[i]
+    #|    out.push("other")
+    #|    sum = sum + t.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn pos_nested_arr_mut_inner(rows : Array[Array[String]]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < rows.length() {
+    #|    let row = rows[i]
+    #|    row.push("x")
+    #|    sum = sum + row.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn pos_mut_after_last_use(xs : Array[String]) -> Int {
+    #|  let t = xs[0]
+    #|  let n = t.length()
+    #|  xs.push("after")
+    #|  n
+    #|}
+    #|pub fn pos_early_ret_escape(xs : Array[String]) -> String {
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    let t = xs[i]
+    #|    if pure_prefix(t) {
+    #|      return t
+    #|    }
+    #|    i = i + 1
+    #|  }
+    #|  ""
+    #|}
+    #|pub fn neg_same_ty_push_before_use(xs : Array[String]) -> Int {
+    #|  let t = xs[0]
+    #|  xs.push("grow")
+    #|  t.length()
+    #|}
+    #|fn generic_mut_inner[T](strs : Array[String], xs : Array[T], v : T) -> Int {
+    #|  let t = strs[0]
+    #|  xs.push(v)
+    #|  t.length()
+    #|}
+    #|pub fn neg_generic_alias_mut(strs : Array[String], v : String) -> Int {
+    #|  generic_mut_inner(strs, strs, v)
+    #|}
+    #|pub fn neg_noescape_clo_cap(xs : Array[String]) -> Int {
+    #|  let t = xs[0]
+    #|  let f = fn() -> Int { t.length() }
+    #|  xs.clear()
+    #|  f()
+    #|}
+    #|pub fn neg_mut_field_overwrite(h : MutArrHolder) -> Int {
+    #|  let t = h.xs[0]
+    #|  h.xs = []
+    #|  t.length()
+    #|}
+    #|pub fn neg_mut_local_reassign(xs : Array[String]) -> Int {
+    #|  let mut a = xs
+    #|  let t = a[0]
+    #|  a = []
+    #|  t.length()
+    #|}
+    #|fn rec_a(n : Int) -> Int {
+    #|  if n <= 0 { 0 } else { rec_b(n - 1) }
+    #|}
+    #|fn rec_b(n : Int) -> Int {
+    #|  if n <= 0 { 1 } else { rec_a(n - 1) }
+    #|}
+    #|struct ArenaNode {
+    #|  mut x : Int
+    #|}
+    #|struct ArenaGraph {
+    #|  mut nodes : Array[ArenaNode]
+    #|}
+    #|struct DualRc {
+    #|  op : String
+    #|  args : Array[String]
+    #|}
+    #|pub fn pos_mut_field_scalar_write(g : ArenaGraph, i : Int, v : Int) -> Unit {
+    #|  g.nodes[i].x = v
+    #|}
+    #|pub fn pos_mut_param_single(mut xs : Array[String]) -> Int {
+    #|  xs[0].length()
+    #|}
+    #|pub fn pos_boxed_mut_single(seed : Array[String]) -> Int {
+    #|  let mut xs = seed
+    #|  let f = fn() -> Int { xs = []; 0 }
+    #|  let _ = black_box(f)
+    #|  xs[0].length()
+    #|}
+    #|pub fn pos_derived_rc_fields_owned(insts : Array[DualRc], i : Int) -> Int {
+    #|  let inst = insts[i]
+    #|  let op = inst.op
+    #|  let args = inst.args
+    #|  op.length() + args.length()
+    #|}
+    #|pub fn neg_rec_cycle(xs : Array[String], n : Int) -> Int {
+    #|  let t = xs[0]
+    #|  let k = rec_a(n)
+    #|  t.length() + k
+    #|}
+  let cr = check_source_files_full("s3w1_borrow", ["s3w1_borrow.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let f_pos1 = j2_extract_fn(ssa, "export function w $pion_fn_pos_disjoint_and_helper(")
+  assert_true(f_pos1.length() > 0 && !f_pos1.contains("call $pion_rc_inc") && !f_pos1.contains("call $pion_rc_dec"), "pos_disjoint_and_helper must be 0-RC:\n" + f_pos1)
+  let f_pos2 = j2_extract_fn(ssa, "export function w $pion_fn_pos_imm_across_mut(")
+  assert_true(f_pos2.length() > 0 && !f_pos2.contains("call $pion_rc_inc") && !f_pos2.contains("call $pion_rc_dec"), "pos_imm_across_mut must be 0-RC:\n" + f_pos2)
+  let f_pos3 = j2_extract_fn(ssa, "export function w $pion_fn_pos_nested_arr_mut_inner(")
+  assert_true(f_pos3.length() > 0 && !f_pos3.contains("call $pion_rc_inc") && !f_pos3.contains("call $pion_rc_dec"), "pos_nested_arr_mut_inner must be 0-RC:\n" + f_pos3)
+  let f_pos4 = j2_extract_fn(ssa, "export function w $pion_fn_pos_mut_after_last_use(")
+  assert_true(f_pos4.length() > 0 && !f_pos4.contains("call $pion_rc_inc") && !f_pos4.contains("call $pion_rc_dec"), "pos_mut_after_last_use must be 0-RC:\n" + f_pos4)
+  let f_pos5 = j2_extract_fn(ssa, "export function l $pion_fn_pos_early_ret_escape(")
+  assert_true(f_pos5.length() > 0 && f_pos5.contains("call $pion_rc_inc") && !f_pos5.contains("call $pion_rc_dec"), "pos_early_ret_escape must retain only on escape, 0 rc_dec:\n" + f_pos5)
+  let f_pos6 = j2_extract_fn(ssa, "export function l $pion_fn_pos_mut_field_scalar_write(")
+  assert_true(f_pos6.length() > 0 && !f_pos6.contains("call $pion_rc_inc") && !f_pos6.contains("call $pion_rc_dec"), "pos_mut_field_scalar_write must be 0-RC:\n" + f_pos6)
+  let f_pos7 = j2_extract_fn(ssa, "export function w $pion_fn_pos_mut_param_single(")
+  assert_eq(f_pos7.split("call $pion_rc_inc").length() - 1, 1)
+  let f_pos8 = j2_extract_fn(ssa, "export function w $pion_fn_pos_boxed_mut_single(")
+  assert_eq(f_pos8.split("call $pion_rc_inc").length() - 1, 4)
+  let f_pos9 = j2_extract_fn(ssa, "export function w $pion_fn_pos_derived_rc_fields_owned(")
+  assert_eq(f_pos9.split("call $pion_rc_inc").length() - 1, 1)
+  let negs : Array[String] = [
+    "neg_same_ty_push_before_use",
+    "neg_noescape_clo_cap",
+    "neg_mut_field_overwrite",
+    "neg_mut_local_reassign",
+    "neg_rec_cycle",
+  ]
+  let mut ni = 0
+  while ni < negs.length() {
+    let f = j2_extract_fn(ssa, "export function w $pion_fn_" + negs[ni] + "(")
+    assert_true(f.contains("call $pion_rc_inc"), negs[ni] + " must retain RC:\n" + f)
+    ni = ni + 1
+  }
+  let f_gen = j2_extract_fn(ssa, "function w $pion_fn_generic_mut_inner")
+  assert_true(f_gen.contains("call $pion_rc_inc"), "generic_mut_inner must fail-closed and retain RC:\n" + f_gen)
+}

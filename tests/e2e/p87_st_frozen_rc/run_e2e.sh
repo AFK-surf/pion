@@ -47,9 +47,10 @@ let g_cache : Array[Item] = []
 fn hot_frozen_loop(n : Int) -> Int {
   let mut acc = 0
   let mut i = 0
+  let mut cur : Item = g_cache[0]
   while i < n {
-    let it = g_cache[i % 4]
-    acc = acc + it.id + it.label.length()
+    cur = g_cache[i % 4]
+    acc = acc + cur.id + cur.label.length()
     i = i + 1
   }
   acc

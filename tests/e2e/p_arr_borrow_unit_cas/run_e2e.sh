@@ -216,6 +216,43 @@ fn run_adv_into() -> Int {
   sum
 }
 
+struct MutArrBox {
+  mut xs : Array[String]
+}
+
+fn run_adv_s3w1() -> Int {
+  // 1. noescape stack closure capturing borrowed element while array is cleared
+  let xs1 : Array[String] = ["clo_trap_" + (70 + 1).to_string()]
+  let t1 = xs1[0]
+  let f1 = fn() -> Int { t1.length() }
+  xs1.clear()
+  let a = f1()
+  // 2. mut field overwritten while element is still live
+  let h = MutArrBox::{ xs: ["mut_fld_" + (70 + 2).to_string()] }
+  let t2 = h.xs[0]
+  h.xs = []
+  let b = t2.length()
+  // 3. mut local array reassigned while element is still live
+  let mut arr = ["mut_loc_" + (70 + 3).to_string()]
+  let t3 = arr[0]
+  arr = []
+  let c = t3.length()
+  // 4. positive block-borrowed early-return escape + disjoint push
+  let xs4 : Array[String] = ["nope_" + (70 + 4).to_string(), "A_hit_" + (70 + 5).to_string()]
+  let hits : Array[Int] = []
+  let mut found = ""
+  let mut i = 0
+  while i < xs4.length() {
+    let s = xs4[i]
+    if s.length() > 0 && s.code_unit_at(0) == 65 {
+      hits.push(i)
+      found = s
+    }
+    i = i + 1
+  }
+  a + b + c + found.length() + hits.length()
+}
+
 pub fn main(world : World) -> Int {
   let items : Array[Item] = [
     Item::{ x: 5, tag: "a" },
@@ -233,6 +270,7 @@ pub fn main(world : World) -> Int {
   let r5 = run_adv_dyn()
   let r6 = run_adv_custom_eq()
   let r7 = run_adv_into()
+  let r8 = run_adv_s3w1()
   io_println(
     world,
     "arr_borrow_ok r1=" + r1.to_string() +
@@ -241,13 +279,14 @@ pub fn main(world : World) -> Int {
       " r4=" + r4.to_string() +
       " r5=" + r5.to_string() +
       " r6=" + r6.to_string() +
-      " r7=" + r7.to_string(),
+      " r7=" + r7.to_string() +
+      " r8=" + r8.to_string(),
   )
   0
 }
 EOF
 
-EXPECTED="arr_borrow_ok r1=12 r2=15 r3=8 r4=10 r5=8 r6=11 r7=14"
+EXPECTED="arr_borrow_ok r1=12 r2=15 r3=8 r4=10 r5=8 r6=11 r7=14 r8=40"
 
 DEV_OUT="$(PION_CACHE_DIR="$CAS_DIR/dev" "$PIONC" run "$TMP_DIR/arr_borrow_e2e.pion")"
 echo "p_arr_borrow_unit_cas dev -> $DEV_OUT"
