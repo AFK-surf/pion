@@ -14571,14 +14571,15 @@ fn qbe_rc_dec(g : QbeGen, vreg : String, raw_ty : Ty) -> Unit {
 
 ///|
 fn qbe_i64_in_ty(v : Int64, cty : Ty) -> Option[Int] {
-  let ok = match cty {
-    TInt => v >= -2147483648L && v <= 2147483647L
-    TByte => v >= 0L && v <= 255L
-    TInt8 => v >= -128L && v <= 127L
-    TUInt => v >= 0L && v <= 2147483647L
-    _ => false
+  match cty {
+    TInt => Some(v.to_int())
+    TInt8 => {
+      let b = (v & 255L).to_int()
+      Some(if b >= 128 { b - 256 } else { b })
+    }
+    TUInt if v >= 0L && v <= 2147483647L => Some(v.to_int())
+    _ => None
   }
-  if ok { Some(v.to_int()) } else { None }
 }
 
 ///|
@@ -14593,12 +14594,12 @@ fn qbe_eval_const_i32_decl(g : QbeGen, tc : TypeChecker, e : Expr, cty : Ty, dep
     EByte(raw, _) if cty is TByte => Some(qbe_parse_char_lit(raw) & 255)
     EChar(raw, _) if cty is TChar => Some(qbe_parse_char_lit(raw))
     EUInt(raw, _) if cty is TUInt => qbe_i64_in_ty(qbe_parse_int64_lit(raw), cty)
-    EInt(raw, _) => qbe_i64_in_ty(qbe_parse_int64_lit(raw), cty)
+    EInt(raw, _) if cty is TInt || cty is TInt8 => qbe_i64_in_ty(qbe_parse_int64_lit(raw), cty)
     EUnary("-", EInt(raw, _), _) if cty is TInt || cty is TInt8 =>
       qbe_i64_in_ty(0L - qbe_parse_int64_lit(raw), cty)
-    EUnary(op, inner, _) if cty is TInt =>
+    EUnary("-", inner, _) if cty is TInt =>
       match qbe_eval_const_i32_decl(g, tc, inner, TInt, depth + 1) {
-        Some(v) => if op == "-" { Some(0 - v) } else if op == "~" { Some(v ^ -1) } else { None }
+        Some(v) => Some(0 - v)
         None => None
       }
     EBinary(op, l, r, _) if cty is TInt =>
@@ -14664,29 +14665,30 @@ fn qbe_record_scalar_const_one(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty
 
 ///|
 fn qbe_record_pkg_scalar_consts(g : QbeGen, pkg : Package, tc : TypeChecker, only_unit : Int) -> Unit {
-  let mut pass = 0
-  while pass < 8 {
-    let mut changed = false
-    let mut fi = if only_unit >= 0 { only_unit } else { 0 }
-    let fi_end = if only_unit >= 0 { only_unit + 1 } else { pkg.files.length() }
-    while fi < fi_end {
-      let f = pkg.files[fi]
-      let mut di = 0
-      while di < f.decls.length() {
-        match f.decls[di] {
-          DConst(cd) =>
-            match tc.consts.get(cd.name) {
-              Some(cty) if qbe_record_scalar_const_one(g, tc, cd, cty, true) => changed = true
-              _ => ()
-            }
-          _ => ()
-        }
-        di = di + 1
+  let decls : Array[ConstDecl] = []
+  let mut fi = if only_unit >= 0 { only_unit } else { 0 }
+  let fi_end = if only_unit >= 0 { only_unit + 1 } else { pkg.files.length() }
+  while fi < fi_end {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DConst(cd) => decls.push(cd)
+        _ => ()
       }
-      fi = fi + 1
+      di = di + 1
     }
-    if !changed { break }
-    pass = pass + 1
+    fi = fi + 1
+  }
+  let ordered = qbe_order_const_decls(decls, tc.const_init_order)
+  let mut i = 0
+  while i < ordered.length() {
+    let cd = ordered[i]
+    match tc.consts.get(cd.name) {
+      Some(cty) => { let _ = qbe_record_scalar_const_one(g, tc, cd, cty, true) }
+      None => ()
+    }
+    i = i + 1
   }
 }
 

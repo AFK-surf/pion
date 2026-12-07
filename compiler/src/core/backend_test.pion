@@ -17113,4 +17113,39 @@ test "step3_w2b: named const jtbl across scalar int types, 200-arm dispatch, and
   let ssa200 = emit_qbe_package_with_tc(cr200.pkg, cr200.tc, true).ssa
   let f200 = j2_extract_fn(ssa200, "export function w $pion_fn_disp200(")
   assert_true(f200.length() > 0 && f200.contains("jtbl ") && !f200.contains("$pion_const_"), "disp200 must emit single jtbl:\n" + f200)
+
+  // Wrapping Int literal `0xFFFFFFFF` (-1) must remain static `l -1` and fold in `match` with 0 const loads;
+  // span 257 (`0..=256`) must fall back to BST (no `jtbl`).
+  let wrap_sb = StringBuilder()
+  wrap_sb.write_string("pub let WRAP_M : Int = 0xFFFFFFFF\n")
+  wrap_sb.write_string("pub let WRAP_Z : Int = 0\n")
+  wrap_sb.write_string("pub let WRAP_1 : Int = 1\n")
+  wrap_sb.write_string("pub let WRAP_2 : Int = 2\n")
+  wrap_sb.write_string("pub fn disp_wrap(x : Int) -> Int {\n  match x {\n    WRAP_M => 10\n    WRAP_Z => 20\n    WRAP_1 => 30\n    WRAP_2 => 40\n    _ => 0\n  }\n}\n")
+  wrap_sb.write_string("pub fn disp257(x : Int) -> Int {\n  match x {\n")
+  k = 0
+  while k <= 256 {
+    wrap_sb.write_string("    " + k.to_string() + " => " + (k + 1).to_string() + "\n")
+    k = k + 1
+  }
+  wrap_sb.write_string("    _ => -1\n  }\n}\n")
+  let cr_w = check_source_files_full("s3w2b_wrap", ["wrap.pion"], [wrap_sb.to_string()])
+  assert_true(cr_w.diagnostics.length() == 0, check_result_to_json(cr_w.diagnostics))
+  let ssa_w = emit_qbe_package_with_tc(cr_w.pkg, cr_w.tc, true).ssa
+  assert_true(ssa_w.contains("data $pion_const_WRAP_M = align 8 { l -1 }"), "0xFFFFFFFF Int const must emit static l -1:\n" + ssa_w)
+  let f_wrap = j2_extract_fn(ssa_w, "export function w $pion_fn_disp_wrap(")
+  assert_true(f_wrap.length() > 0 && f_wrap.contains("jtbl ") && !f_wrap.contains("$pion_const_"), "disp_wrap must fold WRAP_M with 0 const loads:\n" + f_wrap)
+  let f257 = j2_extract_fn(ssa_w, "export function w $pion_fn_disp257(")
+  assert_true(f257.length() > 0 && !f257.contains("jtbl "), "span 257 must fall back to BST without jtbl:\n" + f257)
+
+  // Unit-mode isolation: derived const in unit1 referencing const in unit0 must keep global load.
+  let xu0 = "pub let XA : Int = 10\n"
+  let xu1 = "pub let XB : Int = XA + 1\npub fn disp_xu(x : Int) -> Int {\n  match x {\n    XB => 1\n    12 => 2\n    13 => 3\n    14 => 4\n    _ => 0\n  }\n}\n"
+  let pxu = match cli_prepare_qbe_units("s3w2b_xu", ["u0.pion", "u1.pion"], [xu0, xu1]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, "pxu failed: " + e); return }
+  }
+  let ssa_xu1 = emit_qbe_unit(pxu, 1, true)
+  let f_xu = j2_extract_fn(ssa_xu1, "export function w $pion_fn_disp_xu(")
+  assert_true(f_xu.length() > 0 && f_xu.contains("$pion_const_XB"), "cross-unit derived const XB must keep global load in unit mode:\n" + f_xu)
 }
