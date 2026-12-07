@@ -259,6 +259,9 @@ Reuse registry packages before writing parsers or codecs.
 ### World | capability,io,main,fs,files,env,args | §1 | The `World` capability
 IO needs an explicit `World`: `pub fn main(world : World) -> Int { io_println(world, "hi"); 0 }`. Without one in scope: `E_CAPABILITY_MISSING` (edit adds `world : World`). Keep domain logic `World`-free. `fs_read(world, p) -> Result[String, String]`, `env_get(world, k) -> Option[String]`.
 
+### os-primitives | clock_monotonic_us,fs_mmap_ro,fs_write_atomic_bytes,monotonic,mmap | §3.1 | Library-mode OS primitives (no `World`)
+Usable without `World` (including `--emit-staticlib --no-main`): `clock_monotonic_us() -> Int64`, `fs_mmap_ro(path : String) -> Result[Bytes, String]` (read-only `mmap`-backed `Bytes`, mutation traps), `fs_write_atomic_bytes(path : String, data : Bytes) -> Result[Unit, String]` (temp file + `fsync` + atomic `rename`).
+
 ### #no_io | no_io,render_thread | §1 | `#no_io` / `#render_thread`
 No `World`, IO or `scope` inside (`E_NO_IO_VIOLATION`); move IO to a worker behind a `Channel`. Whole file: `#![no_io]` / `#![render_thread]`; whole package: `[no_io] enabled = true` (alias `[render_thread]`) in `pion.toml` (production sources only, not `*_test.pion`).
 
