@@ -225,12 +225,16 @@ class AnchorState:
 
 
 def validate_mapping_key(raw_key: str, is_quoted: bool, ctx: str = "") -> str:
-    """Decode and validate a YAML mapping key, failing closed on key anchors/aliases/tags and `<<`."""
+    """Decode and validate a YAML mapping key, failing closed on key anchors/aliases/tags, explicit '?', and `<<`."""
     if not is_quoted:
         stripped = raw_key.strip()
         if stripped.startswith(("&", "*", "!")):
             raise YamlParseError(
                 f"{ctx}unsupported anchor/alias/tag on mapping key {stripped!r}"
+            )
+        if stripped == "?" or stripped.startswith(("? ", "?\t")):
+            raise YamlParseError(
+                f"{ctx}unsupported explicit YAML mapping key indicator '?' in {stripped!r}"
             )
         decoded = decode_scalar(stripped)
         key_str = "" if decoded is None else str(decoded)
@@ -1958,6 +1962,16 @@ jobs:
                 "unsupported YAML merge key '<<'",
                 "name: mk\non:\n  pull_request:\njobs:\n  b:\n    env:\n      base: &base {k: v}\n      x: [<<: *base]\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
             ),
+            (
+                "case-explicit-q-seq.yml",
+                "unsupported explicit YAML mapping key indicator '?'",
+                "name: eqs\non:\n  pull_request:\njobs:\n  b:\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps: [? run : echo ok]\n",
+            ),
+            (
+                "case-explicit-q-map.yml",
+                "unsupported explicit YAML mapping key indicator '?'",
+                "name: eqm\non:\n  pull_request:\njobs:\n  b:\n    env: {? k : v}\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            ),
         ]
         # Verify YAML 1.2 single-pair inline mappings inside flow sequences ([a: b], ["a": 1], URLs preserved)
         flow_pair_doc = parse_yaml(
@@ -1983,28 +1997,28 @@ jobs:
                 file=sys.stderr,
             )
             return 1
-        # Policy bypass guard: flow-sequence inline mapping in steps/matrix must be inspected!
-        bypass_path = os.path.join(wf_dir, "bad-flow-seq-step-wait.yml")
+        # Policy bypass guard: use neutral filenames and assert exact policy rule tags!
+        bypass_path = os.path.join(wf_dir, "case_flow_policy_a.yml")
         with open(bypass_path, "w", encoding="utf-8") as f:
             f.write(
-                "name: fsw\non:\n  pull_request:\njobs:\n  b:\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps: [run: \"pionc test && wait\"]\n"
+                "name: fsw\non:\n  pull_request:\njobs:\n  b:\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    steps: [run: \"[ -n x ] && wait\"]\n"
             )
         errs_fsw = check_workflow_file(bypass_path, {})
-        if not any("wait" in e for e in errs_fsw):
+        if not any("[shell-wait]" in e for e in errs_fsw):
             print(
-                f"SELF-TEST FAIL (flow-sequence [run: ... && wait] must fail policy, got {errs_fsw})",
+                f"SELF-TEST FAIL (flow-sequence [run: '[ -n x ] && wait'] must trigger [shell-wait], got {errs_fsw})",
                 file=sys.stderr,
             )
             return 1
-        bypass_mat_path = os.path.join(wf_dir, "bad-flow-seq-matrix-shard.yml")
+        bypass_mat_path = os.path.join(wf_dir, "case_flow_policy_b.yml")
         with open(bypass_mat_path, "w", encoding="utf-8") as f:
             f.write(
                 "name: fms\non:\n  pull_request:\njobs:\n  b:\n    timeout-minutes: 3\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        include: [shard: 0, shard: 1]\n    steps:\n      - run: echo ok\n"
             )
         errs_fms = check_workflow_file(bypass_mat_path, {})
-        if not any("shard" in e.lower() for e in errs_fms):
+        if not any("[no-shard]" in e for e in errs_fms):
             print(
-                f"SELF-TEST FAIL (flow-sequence include: [shard: 0, shard: 1] must fail policy, got {errs_fms})",
+                f"SELF-TEST FAIL (flow-sequence include: [shard: 0, shard: 1] must trigger [no-shard], got {errs_fms})",
                 file=sys.stderr,
             )
             return 1

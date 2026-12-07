@@ -138,7 +138,9 @@ for M in dev release; do
   fi
 done
 
-# Warm CAS (populated by n_release above without .ssa) + pion.toml package dir must still emit SSA & link!
+# 1. Raw dir (--emit-ssa on app/src) AND 2. Warm CAS (populated by n_release without .ssa) on pion.toml package dir (app)
+"$PIONC" build --release --emit-ssa "$TMP_DIR/rel_src.ssa" -o "$TMP_DIR/n_ssa_src" "$TMP_DIR/app/src"
+grep -q 'data \$pion_const_DF = align 8 { l -1 }' "$TMP_DIR/rel_src.ssa" || { echo "FAIL: raw-dir DF not static l -1"; exit 1; }
 "$PIONC" build --release --emit-ssa "$TMP_DIR/rel.ssa" -o "$TMP_DIR/n_ssa" "$TMP_DIR/app"
 [ -s "$TMP_DIR/rel.ssa" ] || { echo "FAIL: --emit-ssa on pion.toml dir did not write rel.ssa"; exit 1; }
 "$TMP_DIR/n_ssa" > "$TMP_DIR/o_ssa.txt"
@@ -201,5 +203,26 @@ if PION_CACHE_DIR="$WS_CAS" "$PIONC" build --target wasm32 --emit-asm "$TMP_DIR/
   exit 1
 fi
 [ ! -e "$TMP_DIR/wasm_bad.s" ] || { echo "FAIL: wasm_bad.s must not exist"; exit 1; }
+
+# Text-only workspace --emit-ssa/--emit-asm must emit self-contained scalar SIMD fallback (no external libpionrt_simd.a required!)
+mkdir -p "$TMP_DIR/ws_simd/src"
+cat > "$TMP_DIR/ws_simd/pion.toml" <<'EOF'
+[package]
+name = "wsimd"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/ws_simd/src/main.pion" <<'EOF'
+pub fn main(world : World) -> Int {
+  let buf : FixedArray[Byte] = FixedArray::make(16, b'\x00')
+  simd_fill_rgba8(buf, 0, 4, 0x11223344U)
+  io_println(world, buf[0].to_int().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$WS_CAS" "$PIONC" build --release --emit-ssa "$TMP_DIR/wsimd.ssa" --emit-asm "$TMP_DIR/wsimd.s" "$TMP_DIR/ws_simd"
+grep -q 'function \$pion_simd_fill_rgba8(' "$TMP_DIR/wsimd.ssa" || { echo "FAIL: text-only workspace SSA missing self-contained scalar SIMD fallback"; exit 1; }
+CC_BIN="${CC:-cc}"
+"$CC_BIN" -o "$TMP_DIR/wsimd_bin" "$TMP_DIR/wsimd.s" "$RT_LIB" -lm -lpthread
+[ "$("$TMP_DIR/wsimd_bin")" = "68" ] || { echo "FAIL: standalone linked wsimd.s output mismatch"; exit 1; }
 
 echo "[PASS] p_w2b_const_jtbl"
