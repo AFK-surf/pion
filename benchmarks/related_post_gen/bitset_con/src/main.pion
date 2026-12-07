@@ -1,0 +1,639 @@
+import "json"
+
+struct Post {
+  id : String
+  title : String
+  tags : Array[String]
+}
+
+fn parse_posts(content : String) -> Array[Post] {
+  let posts : Array[Post] = []
+  let parsed = match json::parse(content) {
+    Ok(v) => v
+    Err(_) => return posts
+  }
+  let items = match json::as_arr(parsed) {
+    Some(a) => a
+    None => return posts
+  }
+  let n = items.length()
+  let mut i = 0
+  while i < n {
+    let item = items[i]
+    let id = match json::obj_get(item, "_id") {
+      Some(v) => json::as_str(v).unwrap_or("")
+      None => ""
+    }
+    let title = match json::obj_get(item, "title") {
+      Some(v) => json::as_str(v).unwrap_or("")
+      None => ""
+    }
+    let tags : Array[String] = []
+    match json::obj_get(item, "tags") {
+      Some(tv) => match json::as_arr(tv) {
+        Some(ts) => {
+          let tn = ts.length()
+          let mut j = 0
+          while j < tn {
+            match json::as_str(ts[j]) {
+              Some(s) => tags.push(s)
+              None => ()
+            }
+            j = j + 1
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+    posts.push(Post::{ id: id, title: title, tags: tags })
+    i = i + 1
+  }
+  posts
+}
+
+fn write_tags(sb : StringBuilder, tags : Array[String]) -> Unit {
+  sb.write_char('[')
+  let tn = tags.length()
+  let mut i = 0
+  while i < tn {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    json::write_json_string(sb, tags[i])
+    i = i + 1
+  }
+  sb.write_char(']')
+}
+
+fn stringify_post(p : Post) -> String {
+  let sb = StringBuilder::with_capacity(128)
+  sb.write_string("{\"_id\":")
+  json::write_json_string(sb, p.id)
+  sb.write_string(",\"title\":")
+  json::write_json_string(sb, p.title)
+  sb.write_string(",\"tags\":")
+  write_tags(sb, p.tags)
+  sb.write_char('}')
+  sb.to_string()
+}
+
+fn detect_cpus(world : World) -> Int {
+  match fs_read(world, "/proc/cpuinfo") {
+    Ok(text) => {
+      let lines = text.split("\n")
+      let mut count = 0
+      let mut i = 0
+      let n = lines.length()
+      while i < n {
+        if lines[i].starts_with("processor") {
+          count = count + 1
+        }
+        i = i + 1
+      }
+      if count > 0 { count } else { 8 }
+    }
+    Err(_) => 8
+  }
+}
+
+fn insert_top5(top5 : FixedArray[Int], c : Int, j : Int) -> Int {
+  let mut ub = 6
+  while ub >= 0 && c > top5[ub] {
+    top5[ub + 2] = top5[ub]
+    top5[ub + 3] = top5[ub + 1]
+    ub = ub - 2
+  }
+  let ip = ub + 2
+  top5[ip] = c
+  top5[ip + 1] = j
+  top5[8]
+}
+
+fn emit_hits_exact(
+  mask : UInt64,
+  score : Int,
+  base : Int,
+  n : Int,
+  self_idx : Int,
+  top5 : FixedArray[Int],
+  min_init : Int,
+) -> Int {
+  let mut min_tags = min_init
+  let mut m = mask
+  while m != 0UL && score > min_tags {
+    let bit = m.trailing_zeros()
+    let idx = base + bit
+    if idx != self_idx && idx < n {
+      min_tags = insert_top5(top5, score, idx)
+    }
+    m = m & (m - 1UL)
+  }
+  min_tags
+}
+
+fn emit_hits_csa(
+  hit : UInt64,
+  s0 : UInt64,
+  s1 : UInt64,
+  s2 : UInt64,
+  base : Int,
+  n : Int,
+  self_idx : Int,
+  top5 : FixedArray[Int],
+  min_init : Int,
+) -> Int {
+  let mut min_tags = min_init
+  let mut m = hit
+  while m != 0UL {
+    let bit = m.trailing_zeros()
+    let idx = base + bit
+    if idx != self_idx && idx < n {
+      let c = (((s2 >> bit) & 1UL).to_int() << 2) |
+      (((s1 >> bit) & 1UL).to_int() << 1) |
+      ((s0 >> bit) & 1UL).to_int()
+      if c > min_tags {
+        min_tags = insert_top5(top5, c, idx)
+      }
+    }
+    m = m & (m - 1UL)
+  }
+  min_tags
+}
+
+fn scan_bitset4(
+  a0 : FixedArray[UInt64],
+  a1 : FixedArray[UInt64],
+  a2 : FixedArray[UInt64],
+  a3 : FixedArray[UInt64],
+  n : Int,
+  self_idx : Int,
+  top5 : FixedArray[Int],
+) -> Unit {
+  top5[0] = 0
+  top5[1] = 0
+  top5[2] = 0
+  top5[3] = 0
+  top5[4] = 0
+  top5[5] = 0
+  top5[6] = 0
+  top5[7] = 0
+  top5[8] = 0
+  top5[9] = 0
+  let nw = a0.length()
+  let mut min_tags = 0
+  let mut w = 0
+  while w < nw && min_tags < 3 {
+    let b0 = a0[w]
+    let b1 = a1[w]
+    let b2 = a2[w]
+    let b3 = a3[w]
+    let p0 = b0 ^ b1
+    let c0 = b0 & b1
+    let p1 = b2 ^ b3
+    let c1 = b2 & b3
+    let s0 = p0 ^ p1
+    let c01 = p0 & p1
+    let s1 = c0 ^ c1 ^ c01
+    let s2 = (c0 & c1) | (c01 & (c0 ^ c1))
+    let hit = if min_tags == 2 {
+      s2 | (s1 & s0)
+    } else if min_tags == 1 {
+      s2 | s1
+    } else {
+      s2 | s1 | s0
+    }
+    if hit != 0UL {
+      min_tags = emit_hits_csa(hit, s0, s1, s2, w << 6, n, self_idx, top5, min_tags)
+      if min_tags == 4 {
+        return
+      }
+    }
+    w = w + 1
+  }
+  while w < nw {
+    let h4 = a0[w] & a1[w] & a2[w] & a3[w]
+    if h4 != 0UL {
+      min_tags = emit_hits_exact(h4, 4, w << 6, n, self_idx, top5, min_tags)
+      if min_tags == 4 {
+        return
+      }
+    }
+    w = w + 1
+  }
+}
+
+fn scan_bitset5(
+  a0 : FixedArray[UInt64],
+  a1 : FixedArray[UInt64],
+  a2 : FixedArray[UInt64],
+  a3 : FixedArray[UInt64],
+  a4 : FixedArray[UInt64],
+  n : Int,
+  self_idx : Int,
+  top5 : FixedArray[Int],
+) -> Unit {
+  top5[0] = 0
+  top5[1] = 0
+  top5[2] = 0
+  top5[3] = 0
+  top5[4] = 0
+  top5[5] = 0
+  top5[6] = 0
+  top5[7] = 0
+  top5[8] = 0
+  top5[9] = 0
+  let nw = a0.length()
+  let mut min_tags = 0
+  let mut w = 0
+  while w < nw && min_tags < 3 {
+    let b0 = a0[w]
+    let b1 = a1[w]
+    let b2 = a2[w]
+    let b3 = a3[w]
+    let b4 = a4[w]
+    let x01 = b0 ^ b1
+    let p0 = x01 ^ b2
+    let c0 = (b0 & b1) | (b2 & x01)
+    let p1 = b3 ^ b4
+    let c1 = b3 & b4
+    let s0 = p0 ^ p1
+    let c01 = p0 & p1
+    let s1 = c0 ^ c1 ^ c01
+    let s2 = (c0 & c1) | (c01 & (c0 ^ c1))
+    let hit = if min_tags == 2 {
+      s2 | (s1 & s0)
+    } else if min_tags == 1 {
+      s2 | s1
+    } else {
+      s2 | s1 | s0
+    }
+    if hit != 0UL {
+      min_tags = emit_hits_csa(hit, s0, s1, s2, w << 6, n, self_idx, top5, min_tags)
+      if min_tags == 5 {
+        return
+      }
+    }
+    w = w + 1
+  }
+  while w < nw && min_tags == 3 {
+    let b0 = a0[w]
+    let b1 = a1[w]
+    let b2 = a2[w]
+    let b3 = a3[w]
+    let b4 = a4[w]
+    let x01 = b0 ^ b1
+    let p0 = x01 ^ b2
+    let c0 = (b0 & b1) | (b2 & x01)
+    let p1 = b3 ^ b4
+    let c1 = b3 & b4
+    let c01 = p0 & p1
+    let s2 = (c0 & c1) | (c01 & (c0 ^ c1))
+    if s2 != 0UL {
+      let s0 = p0 ^ p1
+      let h5 = s2 & s0
+      if h5 != 0UL {
+        min_tags = emit_hits_exact(h5, 5, w << 6, n, self_idx, top5, min_tags)
+        if min_tags == 5 {
+          return
+        }
+      }
+      if min_tags == 3 {
+        let h4 = s2 & s0.lnot()
+        if h4 != 0UL {
+          min_tags = emit_hits_exact(h4, 4, w << 6, n, self_idx, top5, min_tags)
+        }
+      }
+    }
+    w = w + 1
+  }
+  while w < nw {
+    let h5 = a0[w] & a1[w] & a2[w] & a3[w] & a4[w]
+    if h5 != 0UL {
+      min_tags = emit_hits_exact(h5, 5, w << 6, n, self_idx, top5, min_tags)
+      if min_tags == 5 {
+        return
+      }
+    }
+    w = w + 1
+  }
+}
+
+fn scan_top5_bytes(counts : FixedArray[Byte], top5 : FixedArray[Int]) -> Unit {
+  top5[0] = 0
+  top5[1] = 0
+  top5[2] = 0
+  top5[3] = 0
+  top5[4] = 0
+  top5[5] = 0
+  top5[6] = 0
+  top5[7] = 0
+  top5[8] = 0
+  top5[9] = 0
+  let mut min_tags = 0
+  let n = counts.length()
+  let mut j = 0
+  while j < n {
+    let c = counts[j].to_int()
+    if c > min_tags {
+      min_tags = insert_top5(top5, c, j)
+    }
+    j = j + 1
+  }
+}
+
+fn worker_run(
+  n : Int,
+  nw : Int,
+  num_tags : Int,
+  use_bitsets : Bool,
+  bits_flat : ImmArray[UInt64],
+  tag_post_ids : ImmArray[Int],
+  tag_post_offsets : ImmArray[Int],
+  post_tag_ids : ImmArray[Int],
+  post_tag_offsets : ImmArray[Int],
+  next_idx : AtomicInt,
+  ch : Channel[ImmArray[Int]],
+) -> Unit {
+  // Copy compact bitsets (e.g. 28 * 7.5 KB = 210 KB at 60k) into thread-local FixedArrays once:
+  // gives 0 atomic RC ops, 0 cross-CCX traffic, and 100% PIR BCE in scan_bitset4/5.
+  let local_bits = if use_bitsets {
+    FixedArray::makei(num_tags, fn(ti : Int) -> FixedArray[UInt64] {
+      let base = ti * nw
+      let dst = FixedArray::make(nw, 0UL)
+      let mut w = 0
+      while w < nw {
+        dst[w] = bits_flat[base + w]
+        w = w + 1
+      }
+      dst
+    })
+  } else {
+    FixedArray::make(0, FixedArray::make(0, 0UL))
+  }
+  let counts = if use_bitsets { FixedArray::make(0, b'\x00') } else { FixedArray::make(n, b'\x00') }
+  let top5 = FixedArray::make(10, 0)
+  let out : Array[Int] = []
+  let chunk = 256
+  while true {
+    let start = next_idx.fetch_add(chunk)
+    if start >= n {
+      break
+    }
+    let end = if start + chunk < n { start + chunk } else { n }
+    let mut pi = start
+    while pi < end {
+      let t_start = post_tag_offsets[pi]
+      let t_end = post_tag_offsets[pi + 1]
+      let t_cnt = t_end - t_start
+      if use_bitsets && t_cnt == 4 {
+        scan_bitset4(
+          local_bits[post_tag_ids[t_start]],
+          local_bits[post_tag_ids[t_start + 1]],
+          local_bits[post_tag_ids[t_start + 2]],
+          local_bits[post_tag_ids[t_start + 3]],
+          n,
+          pi,
+          top5,
+        )
+      } else if use_bitsets && t_cnt == 5 {
+        scan_bitset5(
+          local_bits[post_tag_ids[t_start]],
+          local_bits[post_tag_ids[t_start + 1]],
+          local_bits[post_tag_ids[t_start + 2]],
+          local_bits[post_tag_ids[t_start + 3]],
+          local_bits[post_tag_ids[t_start + 4]],
+          n,
+          pi,
+          top5,
+        )
+      } else {
+        let local_counts = if counts.length() == n { counts } else { FixedArray::make(n, b'\x00') }
+        local_counts.fill(b'\x00')
+        let mut t = t_start
+        while t < t_end {
+          let tid = post_tag_ids[t]
+          let mut k = tag_post_offsets[tid]
+          let k_end = tag_post_offsets[tid + 1]
+          while k < k_end {
+            let other = tag_post_ids[k]
+            local_counts[other] = (local_counts[other].to_int() + 1).to_byte()
+            k = k + 1
+          }
+          t = t + 1
+        }
+        local_counts[pi] = b'\x00'
+        scan_top5_bytes(local_counts, top5)
+      }
+
+      out.push(pi)
+      out.push(top5[1])
+      out.push(top5[3])
+      out.push(top5[5])
+      out.push(top5[7])
+      out.push(top5[9])
+      pi = pi + 1
+    }
+  }
+  let _ = ch.send(out.to_imm())
+}
+
+fn compute_related_con(
+  world : World,
+  posts : Array[Post],
+  num_threads : Int,
+) -> FixedArray[Int] {
+  let n = posts.length()
+  let top_indices = FixedArray::make(n * 5, 0)
+  if n == 0 {
+    return top_indices
+  }
+
+  let tag_map : Map[String, Int] = Map::new()
+  let tag_posts_dyn : Array[Array[Int]] = []
+  let post_tag_offsets_arr : Array[Int] = [0]
+  let post_tag_ids_dyn : Array[Int] = []
+  let mut has_non_45 = false
+
+  let mut i = 0
+  while i < n {
+    let tags = posts[i].tags
+    let tn = tags.length()
+    if tn != 4 && tn != 5 {
+      has_non_45 = true
+    }
+    let mut j = 0
+    while j < tn {
+      let tag = tags[j]
+      let tid = match tag_map.get(tag) {
+        Some(id) => {
+          tag_posts_dyn[id].push(i)
+          id
+        }
+        None => {
+          let id = tag_posts_dyn.length()
+          tag_map.set(tag, id)
+          let list : Array[Int] = [i]
+          tag_posts_dyn.push(list)
+          id
+        }
+      }
+      post_tag_ids_dyn.push(tid)
+      j = j + 1
+    }
+    post_tag_offsets_arr.push(post_tag_ids_dyn.length())
+    i = i + 1
+  }
+
+  let num_tags = tag_posts_dyn.length()
+  let nw = (n + 63) >> 6
+  let use_bitsets = num_tags <= 512
+  let need_sparse = !use_bitsets || has_non_45
+
+  let bits_flat_arr = if use_bitsets { Array::make(num_tags * nw, 0UL) } else { [] }
+  let tag_post_offsets_arr : Array[Int] = [0]
+  let tag_post_ids_arr : Array[Int] = []
+  let mut ti = 0
+  while ti < num_tags {
+    let list = tag_posts_dyn[ti]
+    if use_bitsets {
+      let base = ti * nw
+      let m = list.length()
+      let mut k = 0
+      while k < m {
+        let idx = list[k]
+        let pos = base + (idx >> 6)
+        bits_flat_arr[pos] = bits_flat_arr[pos] | (1UL << (idx & 63))
+        k = k + 1
+      }
+    }
+    if need_sparse {
+      tag_post_ids_arr.extend(list)
+    }
+    tag_post_offsets_arr.push(tag_post_ids_arr.length())
+    ti = ti + 1
+  }
+
+  let bits_flat = bits_flat_arr.to_imm()
+  let tag_post_ids = tag_post_ids_arr.to_imm()
+  let tag_post_offsets = tag_post_offsets_arr.to_imm()
+  let post_tag_ids = post_tag_ids_dyn.to_imm()
+  let post_tag_offsets = post_tag_offsets_arr.to_imm()
+
+  let workers = if num_threads > 0 { num_threads } else { 1 }
+  let next_idx = AtomicInt::new(0)
+  let ch : Channel[ImmArray[Int]] = Channel::new(workers)
+
+  scope(world, fn(s : Scope) -> Unit {
+    let mut w = 0
+    while w < workers {
+      spawn(s, fn() -> Unit {
+        worker_run(
+          n,
+          nw,
+          num_tags,
+          use_bitsets,
+          bits_flat,
+          tag_post_ids,
+          tag_post_offsets,
+          post_tag_ids,
+          post_tag_offsets,
+          next_idx,
+          ch,
+        )
+      })
+      w = w + 1
+    }
+  })
+
+  let mut w = 0
+  while w < workers {
+    match ch.recv() {
+      Some(chunk) => {
+        let clen = chunk.length()
+        let mut p = 0
+        while p < clen {
+          let base = chunk[p] * 5
+          top_indices[base] = chunk[p + 1]
+          top_indices[base + 1] = chunk[p + 2]
+          top_indices[base + 2] = chunk[p + 3]
+          top_indices[base + 3] = chunk[p + 4]
+          top_indices[base + 4] = chunk[p + 5]
+          p = p + 6
+        }
+      }
+      None => ()
+    }
+    w = w + 1
+  }
+
+  top_indices
+}
+
+fn write_related(world : World, posts : Array[Post], top_indices : FixedArray[Int]) -> Int {
+  let n = posts.length()
+  let post_jsons = FixedArray::makei(n, fn(i : Int) -> String {
+    stringify_post(posts[i])
+  })
+  let sb = StringBuilder::with_capacity(n * 800)
+  sb.write_string("[")
+  let mut i = 0
+  while i < n {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    let p = posts[i]
+    let base = i * 5
+    sb.write_string("{\"_id\":")
+    json::write_json_string(sb, p.id)
+    sb.write_string(",\"tags\":")
+    write_tags(sb, p.tags)
+    sb.write_string(",\"related\":[")
+    sb.write_string(post_jsons[top_indices[base]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 1]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 2]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 3]])
+    sb.write_string(",")
+    sb.write_string(post_jsons[top_indices[base + 4]])
+    sb.write_string("]}")
+    i = i + 1
+  }
+  sb.write_string("]")
+  match fs_write(world, "../related_posts_pion_bitset_con.json", sb.to_string()) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "failed to write output: " + e)
+      1
+    }
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let num_threads = match env_get(world, "PION_THREADS") {
+    Some(s) => match s.to_int() {
+      Some(k) => if k > 0 { k } else { detect_cpus(world) }
+      None => detect_cpus(world)
+    }
+    None => detect_cpus(world)
+  }
+  let content = match fs_read(world, "../posts.json") {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln(world, "failed to read ../posts.json: " + e)
+      return 1
+    }
+  }
+  let posts = parse_posts(content)
+
+  let t0 = clock_now_ms(world)
+  let top_indices = compute_related_con(world, posts, num_threads)
+  let t1 = clock_now_ms(world)
+
+  let elapsed = t1 - t0
+  io_println(world, "Processing time (w/o IO): " + elapsed.to_string() + "ms")
+
+  write_related(world, posts, top_indices)
+}
