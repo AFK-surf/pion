@@ -480,6 +480,7 @@ PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=4/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 # P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.
 sh "$ROOT_DIR/tests/e2e/p145_pir_diff/run_e2e.sh" "$PIONC2"
+sh "$ROOT_DIR/tests/e2e/p_w2b_const_jtbl/run_e2e.sh" "$PIONC2"
 # Gate [2/6] step [6/9], deferred by PION_DEFER_CORE_TEST=1: one long single-threaded build.
 PION_CACHE_DIR="$OUT_DIR/cas_core_test" sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC2"; RC=$?; rm -rf "$OUT_DIR/cas_core_test"; exit $RC
 # Wave K1-A: Windows COFF per-symbol section GC, same-section jump tables, Mach-O .subsections_via_symbols & c_sources sections.

@@ -986,9 +986,9 @@ fn pir_emit_const_ref(pe : PirEmit, key : String, ty : Ty) -> QbeVal {
     Some((cpkg, cname, sym)) => {
       if cpkg == g.tc.pkg_name {
         match ty {
-          TInt =>
+          TInt | TByte | TChar | TInt8 | TUInt =>
             match g.const_int_vals.get(cname) {
-              Some(iv) => return qval(iv.to_string(), TInt)
+              Some(iv) => return qval(iv.to_string(), ty)
               None => ()
             }
           TInt64 =>
@@ -6203,7 +6203,9 @@ fn pir_emit_stmts_seq(
             i = i + 2
             continue
           }
-        (LSLet(aname, TInt, LVar(src, TInt)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
+        (LSLet(aname, aty, LVar(src, sty)), LSIf(cond, tb, eb, dest, ity)) if aname != src &&
+          pir_is_switch_int_ty(aty) &&
+          ty_compat_eq(aty, sty) &&
           !pe.mut_vars.contains(aname) &&
           pe.mut_vars.contains(src) &&
           pir_block_last_mention_cached(stmts, i + 2, tail, aname, mention_cache) < 0 &&
@@ -7158,51 +7160,58 @@ fn pir_trivial_block_key(blk : LBlock) -> Option[String] {
 }
 
 ///|
-fn pir_eval_const_i32(g : QbeGen, e : LExpr) -> Option[Int] {
-  match e {
-    LLit("int", txt, _) => {
-      let v = qbe_parse_int64_lit(txt)
-      if v >= -2147483648L && v <= 2147483647L {
-        Some(v.to_int())
-      } else {
-        None
-      }
-    }
-    LConstRef(key, TInt) =>
-      match pir_const_sym(g, key) {
-        Some((cpkg, cname, _)) =>
-          if cpkg == g.tc.pkg_name {
-            g.const_int_vals.get(cname)
-          } else {
-            None
-          }
-        None => None
-      }
-    _ => None
+fn pir_is_switch_int_ty(ty : Ty) -> Bool {
+  match ty { TInt | TByte | TChar | TInt8 | TUInt => true; _ => false }
+}
+
+///|
+fn pir_coerce_switch_w(g : QbeGen, sv : QbeVal, st : Ty) -> String {
+  let r = qbe_coerce_val(g, sv, st)
+  match st {
+    TInt | TUInt => r
+    _ => { let w = qbe_tmp(g); qbe_emit3(g, w, " =w copy ", r); w }
   }
 }
 
 ///|
-fn pir_match_eq_int_const(g : QbeGen, cond : LExpr, aliases : Map[String, String]) -> Option[(String, Int)] {
-  match cond {
-    LBin("==", lhs, rhs, _) =>
-      match (lhs, rhs) {
-        (LVar(vn, TInt), r) =>
-          match pir_eval_const_i32(g, r) {
-            Some(k) => Some((aliases.get(vn).unwrap_or(vn), k))
-            None => None
-          }
-        (l, LVar(vn, TInt)) =>
-          match pir_eval_const_i32(g, l) {
-            Some(k) => Some((aliases.get(vn).unwrap_or(vn), k))
-            None => None
-          }
+fn pir_eval_const_i32(g : QbeGen, e : LExpr) -> Option[Int] {
+  match e {
+    LLit(kind, txt, _) => {
+      let v = qbe_parse_int64_lit(txt)
+      let ok = (kind == "int" && v >= -2147483648L && v <= 2147483647L) ||
+        (kind == "byte" && v >= 0L && v <= 255L) ||
+        (kind == "char" && v >= 0L && v <= 1114111L) ||
+        (kind == "int8" && v >= -128L && v <= 127L) ||
+        (kind == "uint" && v >= 0L && v <= 2147483647L)
+      if ok { Some(v.to_int()) } else { None }
+    }
+    LConstRef(key, cty) if pir_is_switch_int_ty(cty) =>
+      match pir_const_sym(g, key) {
+        Some((cpkg, cname, _)) if cpkg == g.tc.pkg_name => g.const_int_vals.get(cname)
         _ => None
       }
     _ => None
   }
 }
 
+///|
+fn pir_switch_intern_arm(
+  arm_bodies : Array[LBlock],
+  arm_key_map : Map[String, Int],
+  tb : LBlock,
+  dup_flag : Array[Bool],
+) -> Int {
+  match pir_trivial_block_key(tb) {
+    Some(tk) =>
+      match arm_key_map.get(tk) {
+        Some(existing) => { dup_flag[0] = true; existing }
+        None => { let ni = arm_bodies.length(); arm_bodies.push(tb); arm_key_map.set(tk, ni); ni }
+      }
+    None => { let ni = arm_bodies.length(); arm_bodies.push(tb); ni }
+  }
+}
+
+///|
 fn pir_try_emit_lite_int_switch(
   pe : PirEmit,
   cond : LExpr,
@@ -7212,7 +7221,8 @@ fn pir_try_emit_lite_int_switch(
 ) -> Option[QbeVal] {
   let g = pe.g
   let aliases = pe.var_aliases
-  let (root_var, first_k) = match pir_match_eq_int_const(g, cond, aliases) {
+  let empty_extra : Map[String, String] = Map([])
+  let (root_var, first_k, root_ty) = match pir_match_eq_int_const2(g, cond, aliases, empty_extra) {
     Some(p) => p
     None => return None
   }
@@ -7227,35 +7237,15 @@ fn pir_try_emit_lite_int_switch(
   let seen_keys : Map[Int, Bool] = Map([])
   seen_keys.set(first_k, true)
   let mut cur_e = ee
-  let mut has_dup_arm = false
+  let dup_flag : Array[Bool] = [false]
   while true {
     match cur_e {
       LIte(c2, t2, e2, _) =>
-        match pir_match_eq_int_const(g, c2, aliases) {
-          Some((v2, k2)) =>
-            if v2 == root_var && !seen_keys.contains(k2) {
+        match pir_match_eq_int_const2(g, c2, aliases, empty_extra) {
+          Some((v2, k2, t2_ty)) =>
+            if v2 == root_var && ty_compat_eq(t2_ty, root_ty) && !seen_keys.contains(k2) {
               seen_keys.set(k2, true)
-              let tb2 = LBlock::{ stmts: [], tail: Some(t2) }
-              let aidx = match pir_trivial_block_key(tb2) {
-                Some(tk) =>
-                  match arm_key_map.get(tk) {
-                    Some(existing) => {
-                      has_dup_arm = true
-                      existing
-                    }
-                    None => {
-                      let ni = arm_bodies.length()
-                      arm_bodies.push(tb2)
-                      arm_key_map.set(tk, ni)
-                      ni
-                    }
-                  }
-                None => {
-                  let ni = arm_bodies.length()
-                  arm_bodies.push(tb2)
-                  ni
-                }
-              }
+              let aidx = pir_switch_intern_arm(arm_bodies, arm_key_map, LBlock::{ stmts: [], tail: Some(t2) }, dup_flag)
               keys.push(k2)
               arm_idxs.push(aidx)
               cur_e = e2
@@ -7269,12 +7259,12 @@ fn pir_try_emit_lite_int_switch(
     }
   }
   let n = keys.length()
-  if n < 4 && !(n >= 2 && has_dup_arm) {
+  if n < 4 && !(n >= 2 && dup_flag[0]) {
     return None
   }
   let res_slot = pir_alloc_rc_slot(pe, ty)
-  let sv = pir_emit_expr_borrowed(pe, LVar(root_var, TInt), [])
-  let sreg = qbe_coerce_val(g, sv, TInt)
+  let sv = pir_emit_expr_borrowed(pe, LVar(root_var, root_ty), [])
+  let sreg = pir_coerce_switch_w(g, sv, root_ty)
   pir_emit_int_switch_dispatch(
     pe,
     sreg,
@@ -7310,18 +7300,18 @@ fn pir_match_eq_int_const2(
   cond : LExpr,
   base : Map[String, String],
   extra : Map[String, String],
-) -> Option[(String, Int)] {
+) -> Option[(String, Int, Ty)] {
   match cond {
     LBin("==", lhs, rhs, _) =>
       match (lhs, rhs) {
-        (LVar(vn, TInt), r) =>
+        (LVar(vn, vt), r) if pir_is_switch_int_ty(vt) =>
           match pir_eval_const_i32(g, r) {
-            Some(k) => Some((pir_lookup_alias(base, extra, vn), k))
+            Some(k) => Some((pir_lookup_alias(base, extra, vn), k, vt))
             None => None
           }
-        (l, LVar(vn, TInt)) =>
+        (l, LVar(vn, vt)) if pir_is_switch_int_ty(vt) =>
           match pir_eval_const_i32(g, l) {
-            Some(k) => Some((pir_lookup_alias(base, extra, vn), k))
+            Some(k) => Some((pir_lookup_alias(base, extra, vn), k, vt))
             None => None
           }
         _ => None
@@ -7331,10 +7321,9 @@ fn pir_match_eq_int_const2(
 }
 
 ///|
-/// Unwinds an `LSIf` chain testing the same `Int` variable against constant
-/// values (covering both `if op == K { ... } else if ...` and `match op { K => ... }`
-/// after `llbc.pion` lowering) into dense `jtbl`, balanced binary search tree,
-/// or shared `@match_arm_` linear checks.
+/// Unwinds an `LSIf` chain testing the same `Int`/`Byte`/`Char`/`Int8`/`UInt`
+/// variable against constant values (covering `if op == K` and `match op { K => ... }`,
+/// including named `const`s) into dense `jtbl`, balanced BST, or shared linear checks.
 fn pir_try_emit_int_switch(
   pe : PirEmit,
   cond : LExpr,
@@ -7362,7 +7351,7 @@ fn pir_try_emit_int_switch_with_alias(
   if init_alias_k.length() > 0 && init_alias_v.length() > 0 {
     extra_aliases.set(init_alias_k, init_alias_v)
   }
-  let (root_var, first_k) = match pir_match_eq_int_const2(g, cond, pe.var_aliases, extra_aliases) {
+  let (root_var, first_k, root_ty) = match pir_match_eq_int_const2(g, cond, pe.var_aliases, extra_aliases) {
     Some(p) => p
     None => return false
   }
@@ -7379,7 +7368,7 @@ fn pir_try_emit_int_switch_with_alias(
 
   let mut cur_eb = eb
   let mut def_blk = eb
-  let mut has_dup_arm = false
+  let dup_flag : Array[Bool] = [false]
   while true {
     let mut step_if : Option[(LExpr, LBlock, LBlock)] = None
     if cur_eb.stmts.length() == 1 {
@@ -7389,7 +7378,7 @@ fn pir_try_emit_int_switch_with_alias(
       }
     } else if cur_eb.stmts.length() == 2 {
       match (cur_eb.stmts[0], cur_eb.stmts[1]) {
-        (LSLet(aname, TInt, LVar(src, TInt)), LSIf(c2, tb2, eb2, _, _)) => {
+        (LSLet(aname, aty, LVar(src, sty)), LSIf(c2, tb2, eb2, _, _)) if ty_compat_eq(aty, root_ty) && ty_compat_eq(sty, root_ty) => {
           let rsrc = pir_lookup_alias(pe.var_aliases, extra_aliases, src)
           if rsrc == root_var {
             extra_aliases.set(aname, root_var)
@@ -7402,29 +7391,10 @@ fn pir_try_emit_int_switch_with_alias(
     match step_if {
       Some((c2, tb2, eb2)) =>
         match pir_match_eq_int_const2(g, c2, pe.var_aliases, extra_aliases) {
-          Some((v2, k2)) =>
-            if v2 == root_var && !seen_keys.contains(k2) {
+          Some((v2, k2, t2_ty)) =>
+            if v2 == root_var && ty_compat_eq(t2_ty, root_ty) && !seen_keys.contains(k2) {
               seen_keys.set(k2, true)
-              let aidx = match pir_trivial_block_key(tb2) {
-                Some(tk) =>
-                  match arm_key_map.get(tk) {
-                    Some(existing) => {
-                      has_dup_arm = true
-                      existing
-                    }
-                    None => {
-                      let ni = arm_bodies.length()
-                      arm_bodies.push(tb2)
-                      arm_key_map.set(tk, ni)
-                      ni
-                    }
-                  }
-                None => {
-                  let ni = arm_bodies.length()
-                  arm_bodies.push(tb2)
-                  ni
-                }
-              }
+              let aidx = pir_switch_intern_arm(arm_bodies, arm_key_map, tb2, dup_flag)
               keys.push(k2)
               arm_idxs.push(aidx)
               cur_eb = eb2
@@ -7440,7 +7410,7 @@ fn pir_try_emit_int_switch_with_alias(
   }
 
   let n = keys.length()
-  if n < 4 && !(n >= 2 && has_dup_arm) {
+  if n < 4 && !(n >= 2 && dup_flag[0]) {
     return false
   }
   if init_alias_k.length() > 0 {
@@ -7466,8 +7436,8 @@ fn pir_try_emit_int_switch_with_alias(
   } else {
     ""
   }
-  let sv = pir_emit_expr_borrowed(pe, LVar(root_var, TInt), [])
-  let sreg = qbe_coerce_val(g, sv, TInt)
+  let sv = pir_emit_expr_borrowed(pe, LVar(root_var, root_ty), [])
+  let sreg = pir_coerce_switch_w(g, sv, root_ty)
   pir_emit_int_switch_dispatch(
     pe,
     sreg,
@@ -7553,7 +7523,7 @@ fn pir_emit_int_switch_dispatch(
     let min_k = skeys[0]
     let max_k = skeys[n - 1]
     let span_i64 = max_k.to_int64() - min_k.to_int64() + 1L
-    if !g.target_wasm && span_i64 > 0L && span_i64 <= 64L && n.to_int64() * 2L >= span_i64 {
+    if !g.target_wasm && span_i64 > 0L && span_i64 <= 256L && n.to_int64() * 2L >= span_i64 {
       let span = span_i64.to_int()
       let idx_reg = if min_k == 0 {
         sreg
@@ -7799,7 +7769,7 @@ fn pir_try_emit_unit_enum_jtbl(
     i = i + 1
   }
   let span = max_t - min_t + 1
-  if span <= 0 || span > 64 || n * 2 < span {
+  if span <= 0 || span > 256 || n * 2 < span {
     return false
   }
   if dest.length() > 0 {
