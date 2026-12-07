@@ -8,6 +8,7 @@
 set -eu
 
 exec python3 - "$@" <<'PYEOF'
+import copy
 import os
 import re
 import subprocess
@@ -29,6 +30,8 @@ END_TEST_WAIT_RE = re.compile(
     r"^\s*(?:\[\[.*?\]\]|\[[^\]]*\]|test\s+.+?)\s*&&\s*wait(?:\s|$)"
 )
 BLOCK_SCALAR_HDR_RE = re.compile(r"^([|>])([+-]?\d*|\d*[+-]?)$")
+YAML_ANCHOR_RE = re.compile(r"^&([^\s,\[\]\{\}]+)(?:\s+(.*))?$")
+YAML_ALIAS_RE = re.compile(r"^\*([^\s,\[\]\{\}]+)$")
 
 
 # ---------------------------------------------------------------------------
@@ -172,10 +175,11 @@ def find_mapping_colon(text: str) -> int:
 class FlowParser:
     """Recursive-descent parser for YAML flow collections ({...} and [...])."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, anchors=None):
         self.text = text
         self.n = len(text)
         self.pos = 0
+        self.anchors = anchors if anchors is not None else {}
 
     def skip_ws_and_comments(self):
         while self.pos < self.n:
@@ -201,6 +205,26 @@ class FlowParser:
         if self.pos >= self.n:
             return None
         ch = self.text[self.pos]
+        if ch == "&":
+            start = self.pos + 1
+            self.pos += 1
+            while self.pos < self.n and self.text[self.pos] not in " \t\r\n,[]{}":
+                self.pos += 1
+            aname = self.text[start : self.pos]
+            if not aname:
+                raise YamlParseError(f"empty YAML anchor in flow collection at pos {start}")
+            val = self.parse_value()
+            self.anchors[aname] = copy.deepcopy(val)
+            return val
+        if ch == "*":
+            start = self.pos + 1
+            self.pos += 1
+            while self.pos < self.n and self.text[self.pos] not in " \t\r\n,[]{}":
+                self.pos += 1
+            aname = self.text[start : self.pos]
+            if aname not in self.anchors:
+                raise YamlParseError(f"undefined YAML alias *{aname}")
+            return copy.deepcopy(self.anchors[aname])
         if ch == "{":
             return self.parse_mapping()
         if ch == "[":
@@ -279,6 +303,7 @@ class FlowParser:
     def parse_mapping(self):
         self.pos += 1  # skip {
         mapping = {}
+        explicit_keys = set()
         while True:
             self.skip_ws_and_comments()
             if self.pos >= self.n:
@@ -315,7 +340,7 @@ class FlowParser:
                     val = self.parse_value()
             else:
                 val = None
-            mapping[str(key)] = val
+            apply_mapping_entry(mapping, explicit_keys, str(key), val)
             self.skip_ws_and_comments()
             if self.pos < self.n and self.text[self.pos] == ",":
                 self.pos += 1
@@ -324,6 +349,20 @@ class FlowParser:
                 self.pos += 1
                 return mapping
             raise YamlParseError(f"expected ',' or '}}' in flow mapping at pos {self.pos}")
+
+
+def apply_mapping_entry(mapping: dict, explicit_keys: set, key: str, val):
+    """Apply a key/value entry into a YAML mapping, honoring YAML `<<` merge keys."""
+    if key == "<<":
+        sources = val if isinstance(val, list) else [val]
+        for src in sources:
+            if isinstance(src, dict):
+                for mk, mv in src.items():
+                    if mk not in explicit_keys and mk not in mapping:
+                        mapping[mk] = copy.deepcopy(mv)
+        return
+    mapping[key] = val
+    explicit_keys.add(key)
 
 
 def flow_balance_delta(text: str) -> int:
@@ -369,6 +408,7 @@ class YamlParser:
         self.lines = text.splitlines()
         self.n = len(self.lines)
         self.idx = 0
+        self.anchors = {}
 
     def skip_blank_and_comments(self):
         while self.idx < self.n:
@@ -419,7 +459,7 @@ class YamlParser:
             self.idx += 1
         if depth != 0:
             raise YamlParseError(f"unbalanced flow collection near line {self.idx}")
-        return FlowParser("\n".join(buf)).parse()
+        return FlowParser("\n".join(buf), self.anchors).parse()
 
     def parse_block_scalar(self, header: str, parent_indent: int) -> str:
         m = BLOCK_SCALAR_HDR_RE.match(header)
@@ -504,6 +544,21 @@ class YamlParser:
 
     def parse_inline_value(self, rest: str, parent_indent: int):
         rest_clean = strip_yaml_comment(rest).strip()
+        anchor_m = YAML_ANCHOR_RE.match(rest_clean)
+        if anchor_m:
+            aname = anchor_m.group(1)
+            rem = (anchor_m.group(2) or "").strip()
+            val = self.parse_inline_value(rem, parent_indent)
+            self.anchors[aname] = copy.deepcopy(val)
+            return val
+
+        alias_m = YAML_ALIAS_RE.match(rest_clean)
+        if alias_m:
+            aname = alias_m.group(1)
+            if aname not in self.anchors:
+                raise YamlParseError(f"line {self.idx}: undefined YAML alias *{aname}")
+            return copy.deepcopy(self.anchors[aname])
+
         if rest_clean == "":
             nxt_indent, nxt_text = self.peek_indent_and_text()
             if nxt_indent is None:
@@ -529,7 +584,7 @@ class YamlParser:
                 self.idx += 1
             if depth != 0:
                 raise YamlParseError(f"unbalanced flow collection near line {self.idx}")
-            return FlowParser("\n".join(buf)).parse()
+            return FlowParser("\n".join(buf), self.anchors).parse()
 
         # Check for multiline plain scalar continuation
         val_parts = [rest_clean]
@@ -553,9 +608,10 @@ class YamlParser:
 
     def parse_block_mapping(self, map_indent: int, initial_entry=None):
         mapping = {}
+        explicit_keys = set()
         if initial_entry is not None:
             k, v = initial_entry
-            mapping[str(k)] = v
+            apply_mapping_entry(mapping, explicit_keys, str(k), v)
 
         while True:
             indent, text = self.peek_indent_and_text()
@@ -574,7 +630,7 @@ class YamlParser:
             rest = text[colon + 1 :]
             self.idx += 1
             val = self.parse_inline_value(rest, map_indent)
-            mapping["" if key is None else str(key)] = val
+            apply_mapping_entry(mapping, explicit_keys, "" if key is None else str(key), val)
         return mapping
 
     def parse_block_sequence(self, seq_indent: int):
@@ -595,16 +651,39 @@ class YamlParser:
             self.idx += 1
 
             clean_after = strip_yaml_comment(after_dash_stripped).strip()
+            seq_anchor = None
+            seq_anchor_m = YAML_ANCHOR_RE.match(clean_after)
+            if seq_anchor_m:
+                seq_anchor = seq_anchor_m.group(1)
+                after_dash_stripped = (seq_anchor_m.group(2) or "").strip()
+                clean_after = strip_yaml_comment(after_dash_stripped).strip()
             if clean_after == "":
                 nxt_indent, _ = self.peek_indent_and_text()
                 if nxt_indent is not None and nxt_indent > seq_indent:
-                    items.append(self.parse_block_node(nxt_indent))
+                    item_val = self.parse_block_node(nxt_indent)
                 else:
-                    items.append(None)
+                    item_val = None
+                if seq_anchor is not None:
+                    self.anchors[seq_anchor] = copy.deepcopy(item_val)
+                items.append(item_val)
+                continue
+
+            seq_alias_m = YAML_ALIAS_RE.match(clean_after)
+            if seq_alias_m:
+                aname = seq_alias_m.group(1)
+                if aname not in self.anchors:
+                    raise YamlParseError(f"line {self.idx}: undefined YAML alias *{aname}")
+                item_val = copy.deepcopy(self.anchors[aname])
+                if seq_anchor is not None:
+                    self.anchors[seq_anchor] = copy.deepcopy(item_val)
+                items.append(item_val)
                 continue
 
             if BLOCK_SCALAR_HDR_RE.match(clean_after):
-                items.append(self.parse_block_scalar(clean_after, seq_indent))
+                item_val = self.parse_block_scalar(clean_after, seq_indent)
+                if seq_anchor is not None:
+                    self.anchors[seq_anchor] = copy.deepcopy(item_val)
+                items.append(item_val)
                 continue
 
             if clean_after.startswith("{") or clean_after.startswith("["):
@@ -617,7 +696,10 @@ class YamlParser:
                     self.idx += 1
                 if depth != 0:
                     raise YamlParseError(f"unbalanced flow collection near line {self.idx}")
-                items.append(FlowParser("\n".join(buf)).parse())
+                item_val = FlowParser("\n".join(buf), self.anchors).parse()
+                if seq_anchor is not None:
+                    self.anchors[seq_anchor] = copy.deepcopy(item_val)
+                items.append(item_val)
                 continue
 
             colon = find_mapping_colon(after_dash_stripped)
@@ -625,15 +707,19 @@ class YamlParser:
                 k = decode_scalar(after_dash_stripped[:colon].strip())
                 rest = after_dash_stripped[colon + 1 :]
                 first_val = self.parse_inline_value(rest, item_col)
-                items.append(
-                    self.parse_block_mapping(
-                        item_col, initial_entry=("" if k is None else str(k), first_val)
-                    )
+                item_val = self.parse_block_mapping(
+                    item_col, initial_entry=("" if k is None else str(k), first_val)
                 )
+                if seq_anchor is not None:
+                    self.anchors[seq_anchor] = copy.deepcopy(item_val)
+                items.append(item_val)
                 continue
 
             # Scalar sequence item
-            items.append(decode_scalar(clean_after))
+            item_val = decode_scalar(clean_after)
+            if seq_anchor is not None:
+                self.anchors[seq_anchor] = copy.deepcopy(item_val)
+            items.append(item_val)
         return items
 
 
@@ -1611,9 +1697,130 @@ jobs:
             print(f"SELF-TEST FAIL (4x2=8 must exceed cap=4, got {errs_8})", file=sys.stderr)
             return 1
 
+        # 6. YAML anchors (&name), aliases (*name), and merge keys (<<: *name / <<: [*a, *b])
+        anchor_good = os.path.join(wf_dir, "good-anchors.yml")
+        with open(anchor_good, "w", encoding="utf-8") as f:
+            f.write(
+                "name: anchored-ci\n"
+                "on:\n"
+                "  push:\n"
+                "    branches: [main]\n"
+                "  pull_request:\n"
+                "x-r2-config: &r2-update-config\n"
+                "  R2_BUCKET: releases\n"
+                "  R2_PREFIX: stable\n"
+                "x-timeout-defaults: &job-timeout\n"
+                "  timeout-minutes: 3\n"
+                "jobs:\n"
+                "  build:\n"
+                "    <<: *job-timeout\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                "      <<: [*r2-update-config]\n"
+                "      EXTRA: ok\n"
+                "    steps:\n"
+                "      - &start-step\n"
+                "        name: Record job start\n"
+                "        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n"
+                "      - &checkout-step\n"
+                "        uses: actions/checkout@v4\n"
+                "      - run: echo ok\n"
+                "      - &dur-step\n"
+                "        name: Check 60s duration target\n"
+                "        if: always()\n"
+                "        run: |\n"
+                "          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))\n"
+                "          if [ \"$ELAPSED\" -gt 60 ]; then echo \"::warning title=CI duration > 60s::took ${ELAPSED}s\"; fi\n"
+                "  verify:\n"
+                "    <<: *job-timeout\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - *start-step\n"
+                "      - *checkout-step\n"
+                "      - run: echo ok\n"
+                "      - *dur-step\n"
+            )
+        errs_anc_good = check_workflow_file(anchor_good, {})
+        if errs_anc_good:
+            print(f"SELF-TEST FAIL (good-anchors.yml should pass): {errs_anc_good}", file=sys.stderr)
+            return 1
+
+        # Anchored policy violation (excessive timeout inherited via <<) must still be caught
+        anchor_bad_timeout = os.path.join(wf_dir, "bad-anchor-timeout.yml")
+        with open(anchor_bad_timeout, "w", encoding="utf-8") as f:
+            f.write(
+                "name: anchored-bad\n"
+                "on:\n"
+                "  pull_request:\n"
+                "x-slow: &slow-job\n"
+                "  timeout-minutes: 20\n"
+                "jobs:\n"
+                "  build:\n"
+                "    <<: *slow-job\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: Record job start\n"
+                "        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n"
+                "      - run: echo ok\n"
+                "      - name: Check 60s duration target\n"
+                "        if: always()\n"
+                "        run: echo \"::warning title=CI duration > 60s::slow\"\n"
+            )
+        errs_anc_bad = check_workflow_file(anchor_bad_timeout, {})
+        if not any("[timeout]" in e for e in errs_anc_bad):
+            print(f"SELF-TEST FAIL (bad-anchor-timeout must trigger [timeout], got {errs_anc_bad})", file=sys.stderr)
+            return 1
+
+        # Explicit key must override merged anchor key (timeout-minutes: 3 overrides 20)
+        anchor_override = os.path.join(wf_dir, "good-anchor-override.yml")
+        with open(anchor_override, "w", encoding="utf-8") as f:
+            f.write(
+                "name: anchored-override\n"
+                "on:\n"
+                "  pull_request:\n"
+                "x-slow: &slow-job\n"
+                "  timeout-minutes: 20\n"
+                "jobs:\n"
+                "  build:\n"
+                "    <<: *slow-job\n"
+                "    timeout-minutes: 3\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: Record job start\n"
+                "        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n"
+                "      - run: echo ok\n"
+                "      - name: Check 60s duration target\n"
+                "        if: always()\n"
+                "        run: echo \"::warning title=CI duration > 60s::ok\"\n"
+            )
+        errs_anc_ovr = check_workflow_file(anchor_override, {})
+        if errs_anc_ovr:
+            print(f"SELF-TEST FAIL (good-anchor-override should pass): {errs_anc_ovr}", file=sys.stderr)
+            return 1
+
+        # Undefined alias must fail closed with yaml-parse
+        anchor_undef = os.path.join(wf_dir, "bad-anchor-undef.yml")
+        with open(anchor_undef, "w", encoding="utf-8") as f:
+            f.write(
+                "name: anchored-undef\n"
+                "on:\n"
+                "  pull_request:\n"
+                "jobs:\n"
+                "  build:\n"
+                "    <<: *missing-anchor\n"
+                "    timeout-minutes: 3\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            )
+        errs_anc_undef = check_workflow_file(anchor_undef, {})
+        if not any("YAML parse error" in e and "undefined YAML alias" in e for e in errs_anc_undef):
+            print(f"SELF-TEST FAIL (bad-anchor-undef must trigger YAML parse error, got {errs_anc_undef})", file=sys.stderr)
+            return 1
+
     print(
         f"PASS: check-ci-policy.sh --self-test "
-        f"({len(positives) + 1} positive + {len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES)} negative + branch & legacy-cap cases)"
+        f"({len(positives) + 3} positive + {len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES) + 2} negative + branch, legacy-cap & yaml-anchor cases)"
     )
     return 0
 
