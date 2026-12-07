@@ -8305,6 +8305,14 @@ pub extern "C" fn p1_block_size(sz : Int64) -> Int = "p1_block_size" {
   bsz
 }
 
+pub extern "C" fn p1_alloc(sz : Int64) -> Ptr = "p1_alloc" {
+  ptr_alloc(sz)
+}
+
+pub extern "C" fn p1_free(p : Ptr) -> Unit = "p1_free" {
+  ptr_free(p)
+}
+
 pub extern "C" fn p1_live_64k_peak(count : Int) -> Int = "p1_live_64k_peak" {
   let ptrs = ptr_alloc((count * 8).to_int64())
   let mut i = 0
@@ -8483,16 +8491,83 @@ const availOrig = dvOrig.getUint32(ctlOrig + 40, true) - dvOrig.getUint32(ctlOri
 const reqFirst = availOrig + 1024;
 const roundLarge = (bytes) => {
   const need = ((bytes + 7) & ~7) + 8;
+  if (need > 196624) return ((need + 4095) & ~4095) >>> 0;
   const target = need - 16;
   let sz = 512;
   while (sz < target) sz *= 2;
   const tq = (sz >>> 1) + (sz >>> 2);
   return (target <= tq ? tq : sz) + 16;
 };
-// 4b. Power-of-two large-block sizing (no +50% header blowup) + 14 simultaneous 64 KiB live buffers inside 19-page cap
-if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || exp.p1_block_size(524288n) !== 524304) {
-  console.error("FAIL Wave P1 pow2 block sizes:", exp.p1_block_size(4096n), exp.p1_block_size(65536n), exp.p1_block_size(524288n));
+// 4b. Power-of-two large-block sizing + 4 KiB-granular huge tier (>= 200,704 B) + 14 simultaneous 64 KiB live buffers inside 19-page cap
+if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || exp.p1_block_size(524288n) !== 528384 ||
+    exp.p1_block_size(27648000n) !== 27652096 || exp.p1_block_size(47185920n) !== 47190016) {
+  console.error("FAIL Wave P1/T2A block sizes:", exp.p1_block_size(4096n), exp.p1_block_size(65536n),
+    exp.p1_block_size(524288n), exp.p1_block_size(27648000n), exp.p1_block_size(47185920n));
   process.exit(1);
+}
+// 4c. Track 2A huge-block coalescing, back-carving split, cascade heap_ptr shrink & exact min_grow (zero 512-page overgrow)
+{
+  const hInst = new WebAssembly.Instance(mod, {});
+  const he = hInst.exports;
+  const hCtl = he.__pion_slab_ctl.value >>> 0;
+  const getDv = () => new DataView(he.memory.buffer);
+  const getHp = () => getDv().getUint32(hCtl + 36, true);
+  const getHugeHead = () => getDv().getUint32(hCtl + 276, true);
+  const pages = () => he.memory.buffer.byteLength >>> 16;
+  // Trigger any lazy extern_init once before snapshotting baseline heap_ptr
+  he.p1_free(he.p1_alloc(16n));
+  const hp0 = getHp();
+  const p0 = pages();
+  // Exact min_grow: allocating 4 MiB must grow by exact min pages (no +512-page overgrow!)
+  const a = he.p1_alloc(4194304n); // 4 MiB -> alloc_sz = 4,198,400 (64.0625 pages)
+  const expectedGrow = Math.ceil(Math.max(0, (hp0 + 4198400) - p0 * 65536) / 65536);
+  if (pages() !== p0 + expectedGrow) {
+    console.error("FAIL T2A exact min_grow:", pages(), p0 + expectedGrow);
+    process.exit(1);
+  }
+  const b = he.p1_alloc(2097152n); // 2 MiB -> 2,101,248
+  const c = he.p1_alloc(2097152n); // 2 MiB -> 2,101,248
+  const pin = he.p1_alloc(64n);    // pin heap top
+  const pagesPinned = pages();
+  // 3-way coalesce: free a, free c, then free b in between -> single coalesced node of 8,400,896 B
+  he.p1_free(a);
+  he.p1_free(c);
+  he.p1_free(b);
+  const head1 = getHugeHead();
+  if (head1 === 0 || getDv().getUint32(head1, true) !== 4198400 + 2101248 + 2101248 || getDv().getUint32(head1 + 8, true) !== 0) {
+    console.error("FAIL T2A 3-way coalesce:", head1, head1 ? getDv().getUint32(head1, true) : 0);
+    process.exit(1);
+  }
+  // Back-carving split: allocate 4 x 2,000,000 B inside the 8,400,896 B free block -> 0 new pages!
+  const s1 = he.p1_alloc(2000000n);
+  const s2 = he.p1_alloc(2000000n);
+  const s3 = he.p1_alloc(2000000n);
+  const s4 = he.p1_alloc(2000000n);
+  if (pages() !== pagesPinned) {
+    console.error("FAIL T2A split reuse grew pages:", pages(), pagesPinned);
+    process.exit(1);
+  }
+  // Free all 4 split blocks + unpin small tail -> cascade heap_ptr shrink all the way back to hp0 & huge_free_head == 0!
+  he.p1_free(s2);
+  he.p1_free(s4);
+  he.p1_free(s1);
+  he.p1_free(s3);
+  he.p1_free(pin);
+  if (getHp() !== hp0 || getHugeHead() !== 0) {
+    console.error("FAIL T2A cascade heap_ptr shrink:", getHp(), hp0, getHugeHead());
+    process.exit(1);
+  }
+  // Folio 4096 px framebuffer (27,648,000 B): must fit in exact min pages (<= p0 + 423 pages, vs old ~935 pages!)
+  const fb = he.p1_alloc(27648000n);
+  if (pages() > p0 + 423) {
+    console.error("FAIL T2A Folio 4096px page budget:", pages(), "vs", p0 + 423);
+    process.exit(1);
+  }
+  he.p1_free(fb);
+  if (getHp() !== hp0 || getHugeHead() !== 0) {
+    console.error("FAIL T2A Folio 4096px free shrink:", getHp(), hp0, getHugeHead());
+    process.exit(1);
+  }
 }
 {
   const initPagesPeak = pe.memory.buffer.byteLength >>> 16;
@@ -8621,7 +8696,52 @@ const { pathToFileURL } = require("url");
       process.exit(1);
     }
   }
-  console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1 + grow_oom_rc=ok): OK");
+  // 6c. Mixed JS <-> Wasm huge-block coalescing, split, whole-block reuse & cascade shrink parity
+  {
+    const rtH = mod.createPionRuntime({});
+    const { instance: instH } = await WebAssembly.instantiate(bytes, rtH.imports);
+    rtH.bindExports(instH.exports);
+    const prtH = rtH.imports.pion_rt;
+    const he = instH.exports;
+    const hCtl = he.__pion_slab_ctl.value >>> 0;
+    const getDv = () => new DataView(he.memory.buffer);
+    const getHp = () => getDv().getUint32(hCtl + 36, true);
+    const getHuge = () => getDv().getUint32(hCtl + 276, true);
+    const getPages = () => he.memory.buffer.byteLength >>> 16;
+    he.p1_free(he.p1_alloc(16n));
+    const hp0 = getHp();
+    // JS allocates A (2 MiB), Wasm allocates B (2 MiB), JS allocates C (2 MiB), Wasm pins top
+    const a = prtH.pion_ptr_alloc(2097152n);
+    const b = he.p1_alloc(2097152n);
+    const c = prtH.pion_ptr_alloc(2097152n);
+    const pin = he.p1_alloc(48n);
+    const pagesPinned = getPages();
+    // Cross-free in reverse-owner order: Wasm frees A, JS frees C, JS frees B -> single 3-way coalesced node!
+    he.p1_free(a);
+    prtH.pion_ptr_free(c);
+    prtH.pion_ptr_free(b);
+    const head = getHuge();
+    if (head === 0 || getDv().getUint32(head, true) !== 3 * 2101248 || getDv().getUint32(head + 8, true) !== 0) {
+      console.error("FAIL T2A mixed JS<->Wasm 3-way coalesce:", head, head ? getDv().getUint32(head, true) : 0);
+      process.exit(1);
+    }
+    // JS back-carving split + Wasm whole-block reuse (< 200704 remainder): 0 new pages!
+    const jsSplit = prtH.pion_ptr_alloc(2000000n);
+    const wasmWhole = he.p1_alloc(4200000n);
+    if (getPages() !== pagesPinned || getHuge() !== 0) {
+      console.error("FAIL T2A mixed split/whole reuse:", getPages(), pagesPinned, getHuge());
+      process.exit(1);
+    }
+    // Cross-free all + JS unpins Wasm small tail -> cascade heap_ptr shrink back to hp0!
+    he.p1_free(jsSplit);
+    prtH.pion_ptr_free(wasmWhole);
+    prtH.pion_ptr_free(pin);
+    if (getHp() !== hp0 || getHuge() !== 0) {
+      console.error("FAIL T2A mixed cascade shrink:", getHp(), hp0, getHuge());
+      process.exit(1);
+    }
+  }
+  console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1 + grow_oom_rc=ok + mixed_huge_coalesce=ok): OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 ' "$P1_DIR/pure_plugin_rel.wasm" "$rt_path"
 done
