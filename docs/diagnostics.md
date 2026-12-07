@@ -203,7 +203,7 @@ pub fn greet(world : World) -> Unit {
 
 ### E_NO_IO_VIOLATION
 
-A `#no_io` / `#render_thread` function (every function, method and `impl` method of a `#![no_io]` / `#![render_thread]` file or of a `[no_io] enabled = true` package counts as one), or a closure inside it, accepts `World` or calls a `World`-gated IO operation. Keep render-thread functions pure and offload IO to a worker thread via `Channel`.
+A `#no_io` / `#render_thread` function (every function, method and `impl` method of a `#![no_io]` / `#![render_thread]` file or of a `[no_io] enabled = true` package counts as one), or a closure inside it, accepts `World` or calls a `World`-gated or filesystem IO operation (including `fs_mmap_ro` and `fs_write_atomic_bytes`). Keep render-thread functions pure and offload IO to a worker thread via `Channel`.
 
 ```pion before
 #no_io

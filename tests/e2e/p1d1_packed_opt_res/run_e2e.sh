@@ -200,6 +200,20 @@ fn clo_both_res_and_opt() -> (Result[Int, CryptoErr], Option[Int]) {
 
 let BOXED_OPT_NONE_ARR : Array[Option[Option[Int]]] = [None, None]
 
+fn sink_int_res(r : Result[Int, Int]) -> Int {
+  match r {
+    Ok(v) => v
+    Err(e) => e
+  }
+}
+
+fn sink_str_res(r : Result[Int, String]) -> Int {
+  match r {
+    Ok(v) => v
+    Err(e) => e.length()
+  }
+}
+
 pub fn main(w : World) -> Int {
   must(make_opt_int(-1) == Some(-1), "opt int -1")
   must(make_opt_int(-2147483648) == Some(-2147483648), "opt int min")
@@ -414,6 +428,24 @@ pub fn main(w : World) -> Int {
   let dual_boxed : Array[Result[Int, String]] = [ur1]
   sink_check(dual_packed[0], 1, "dual packed")
   must(dual_boxed[0] == Ok(1), "dual boxed")
+  // Closure capturing unannotated `ur1` and flowing into BOTH packed & boxed Result (escaping heap closure)
+  let cap_dual : (Bool) -> Option[Result[Int, String]] = fn(packed : Bool) -> Option[Result[Int, String]] {
+    if packed {
+      let dp : Array[Result[Int, CryptoErr]] = [ur1]
+      sink_check(dp[0], 1, "closure captured dual packed")
+      None
+    } else {
+      Some(ur1)
+    }
+  }
+  must(cap_dual(true).is_none(), "closure captured dual packed branch")
+  must(cap_dual(false) == Some(Ok(1)), "closure captured dual boxed branch")
+  // Unannotated Result passed to an inlined callee expecting packed Result[Int, Int]
+  // (both directly and captured inside a closure flowing into packed + boxed callees).
+  let ur3 = Ok(3)
+  must(sink_int_res(ur3) == 3, "direct inlined packed Result[Int, Int] from untyped Ok")
+  let cap_int_dual : () -> Int = fn() -> Int { sink_int_res(ur3) + sink_str_res(ur3) }
+  must(cap_int_dual() == 6, "closure captured untyped Ok into packed Result[Int, Int] + boxed Result[Int, String]")
   // Unannotated array literal refined by second element (must not double-free element 0)
   let unann_arr = [ur1, Err(CryptoErr::BadTag)]
   sink_check(unann_arr[0], 1, "unann arr[0]")
