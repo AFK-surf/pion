@@ -14922,15 +14922,19 @@ fn qbe_emit_view_trim_parts(
 }
 
 ///|
-/// Emits on-demand file-local UTF-8 codepoint-accurate `trim(chars)` helpers
-/// shared across Native and Wasm32 (`libpionrt.a +0 B`).
-fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
-  if g.rgba8_emitted.contains("__pion_trim_chars_bounds") {
-    return
+/// Emits on-demand package-prefixed file-local UTF-8 codepoint-accurate
+/// `trim(chars)` helpers shared across Native and Wasm32 (`libpionrt.a +0 B`),
+/// returning the helper symbol `$__pion_<pkg>trim_chars_bounds`.
+fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> String {
+  let u8_sym = "$__pion_" + g.pkg_prefix + "utf8_len"
+  let has_sym = "$__pion_" + g.pkg_prefix + "trim_has_cp"
+  let bnd_sym = "$__pion_" + g.pkg_prefix + "trim_chars_bounds"
+  if g.rgba8_emitted.contains(bnd_sym) {
+    return bnd_sym
   }
-  g.rgba8_emitted.set("__pion_trim_chars_bounds", true)
-  g.extra_fns.push(
-    #|function l $__pion_utf8_len(w %b0) {
+  g.rgba8_emitted.set(bnd_sym, true)
+  let raw =
+    #|function l __U8__(w %b0) {
     #|@start
     #|    %lt192 =w csltw %b0, 192
     #|    jnz %lt192, @r1, @c2
@@ -14953,7 +14957,7 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|    ret 4
     #|}
     #|
-    #|function w $__pion_trim_has_cp(l %p, l %k, l %cptr, l %clen) {
+    #|function w __HAS__(l %p, l %k, l %cptr, l %clen) {
     #|@start
     #|    jmp @loop
     #|@loop
@@ -14963,7 +14967,7 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|@step
     #|    %cp =l add %cptr, %j
     #|    %b0 =w loadub %cp
-    #|    %ck0 =l call $__pion_utf8_len(w %b0)
+    #|    %ck0 =l call __U8__(w %b0)
     #|    %je =l add %j, %ck0
     #|    %ov =w csgtl %je, %clen
     #|    jnz %ov, @clm, @nclm
@@ -15000,7 +15004,7 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|    ret 0
     #|}
     #|
-    #|function $__pion_trim_chars_bounds(l %bptr, l %blen, l %chars, l %out) {
+    #|function __BND__(l %bptr, l %blen, l %chars, l %out) {
     #|@start
     #|    storel 0, %out
     #|    %o8 =l add %out, 8
@@ -15021,7 +15025,7 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|@fwd_b
     #|    %fp =l add %bptr, %lo
     #|    %fb =w loadub %fp
-    #|    %fk0 =l call $__pion_utf8_len(w %fb)
+    #|    %fk0 =l call __U8__(w %fb)
     #|    %fe =l add %lo, %fk0
     #|    %fov =w csgtl %fe, %blen
     #|    jnz %fov, @fcl, @fncl
@@ -15031,7 +15035,7 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|    jmp @fok
     #|@fok
     #|    %fk =l phi @fcl 1, @fncl %fk0
-    #|    %fm =w call $__pion_trim_has_cp(l %fp, l %fk, l %cptr, l %clen)
+    #|    %fm =w call __HAS__(l %fp, l %fk, l %cptr, l %clen)
     #|    jnz %fm, @fwd_adv, @bwd_i
     #|@fwd_adv
     #|    %lo1 =l add %lo, %fk
@@ -15073,7 +15077,7 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|@b_eval
     #|    %ep =l add %bptr, %ws
     #|    %eb =w loadub %ep
-    #|    %ek =l call $__pion_utf8_len(w %eb)
+    #|    %ek =l call __U8__(w %eb)
     #|    %esp =l sub %hi, %ws
     #|    %eok =w ceql %ek, %esp
     #|    jnz %eok, @b_u8ok, @b_u8fb
@@ -15085,7 +15089,7 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|    %bs =l phi @b_asc %s0, @b_u8ok %ws, @b_u8fb %s0
     #|    %bk =l phi @b_asc 1, @b_u8ok %esp, @b_u8fb 1
     #|    %bp =l add %bptr, %bs
-    #|    %bm =w call $__pion_trim_has_cp(l %bp, l %bk, l %cptr, l %clen)
+    #|    %bm =w call __HAS__(l %bp, l %bk, l %cptr, l %clen)
     #|    jnz %bm, @bwd_adv, @bwd_done
     #|@bwd_adv
     #|    jmp @bwd
@@ -15096,7 +15100,8 @@ fn qbe_ensure_trim_chars_helpers(g : QbeGen) -> Unit {
     #|}
     #|
     #|
-  )
+  g.extra_fns.push(raw.replace("__U8__", u8_sym).replace("__HAS__", has_sym).replace("__BND__", bnd_sym))
+  bnd_sym
 }
 
 ///|
@@ -15106,9 +15111,9 @@ fn qbe_emit_view_trim_chars_parts(
   blen : String,
   chars_val : String,
 ) -> (String, String) {
-  qbe_ensure_trim_chars_helpers(g)
+  let bnd_sym = qbe_ensure_trim_chars_helpers(g)
   let out = qbe_alloc_raw_stack_buf(g, 16)
-  qbe_emit(g, "call $__pion_trim_chars_bounds(l " + bptr + ", l " + blen + ", l " + chars_val + ", l " + out + ")")
+  qbe_emit(g, "call " + bnd_sym + "(l " + bptr + ", l " + blen + ", l " + chars_val + ", l " + out + ")")
   let lo = qbe_tmp(g)
   let o8 = qbe_tmp(g)
   let hi = qbe_tmp(g)
