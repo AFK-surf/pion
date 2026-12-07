@@ -369,14 +369,21 @@ fn {fn_name}(w : World) -> Int {{
                 rng.shuffle(blocks)
                 blocks = blocks[: rng.randint(2, 4)]
             joined_blocks = "\n".join(blocks)
+            bindings = []
+            for bname, bstmt in [
+                ("u_ok", f"  let u_ok = Ok({ok_v})"),
+                ("u_err_i", f"  let u_err_i = Err({err_v})"),
+                ("u_err_s", f'  let u_err_s = Err(make_fresh_str("boom", {err_v}))'),
+                ("u_none_i", "  let u_none_i = None"),
+                ("u_none_s", "  let u_none_s = None"),
+                ("u_pay", f"  let u_pay = Ok(make_payload({ok_v}))"),
+            ]:
+                if bname in joined_blocks:
+                    bindings.append(bstmt)
+            bindings_txt = "\n".join(bindings)
             out.append(f"""
 fn {fn_name}() -> Int {{
-  let u_ok = Ok({ok_v})
-  let u_err_i = Err({err_v})
-  let u_err_s = Err(make_fresh_str("boom", {err_v}))
-  let u_none_i = None
-  let u_none_s = None
-  let u_pay = Ok(make_payload({ok_v}))
+{bindings_txt}
   let mut acc = 0
 {joined_blocks}
   acc
