@@ -184,6 +184,19 @@ fn pir_var_noescape_in_block(
   match blk.tail { Some(te) => pir_expr_free_of(te, v); None => true }
 }
 
+fn pir_filter_feff_clo_mask(finfo : FnInfo, raw_mask : Int64) -> Int64 {
+  if raw_mask == 0L { return 0L }
+  let fd = finfo.decl
+  let mut m : Int64 = 0L
+  let mut pi = 0
+  while pi < finfo.param_tys.length() && pi < fd.params.length() && pi < 62 {
+    let bit = 1L << pi.to_int64()
+    if (raw_mask & bit) != 0L && !fd.params[pi].is_mut && pir_ty_is_fn(finfo.param_tys[pi]) { m = m | bit }
+    pi = pi + 1
+  }
+  m
+}
+
 fn pir_add_noescape_cand(g : QbeGen, lg : LG, finfo : FnInfo, fn_keys : Array[String], fn_defs : Array[LFnDef], masks : Map[String, Int64]) -> Unit {
   let fd = finfo.decl
   if fd.type_bounds.length() != 0 || !pir_fn_has_fn_param(finfo) { return }
@@ -191,17 +204,11 @@ fn pir_add_noescape_cand(g : QbeGen, lg : LG, finfo : FnInfo, fn_keys : Array[St
   let key = "fn:" + l_gq(g.tc.pkg_name, item)
   if !pir_same_file_allowed(g, g.tc.pkg_name, item) {
     match g.unit_fn_effects.get(item) {
-      Some(eff) if eff.clo_noescape_mask != 0L => {
-        let mut m : Int64 = 0L
-        let mut pi = 0
-        while pi < finfo.param_tys.length() && pi < fd.params.length() && pi < 62 {
-          let bit = 1L << pi.to_int64()
-          if (eff.clo_noescape_mask & bit) != 0L && !fd.params[pi].is_mut && pir_ty_is_fn(finfo.param_tys[pi]) { m = m | bit }
-          pi = pi + 1
-        }
+      Some(eff) => {
+        let m = pir_filter_feff_clo_mask(finfo, eff.clo_noescape_mask)
         if m != 0L { masks.set(key, m); lg.pir_noescape_cache.set(key, m) }
       }
-      _ => ()
+      None => ()
     }
     return
   }
@@ -231,17 +238,32 @@ fn pir_ensure_noescape_cache(g : QbeGen, lg : LG) -> Unit {
   let fn_keys : Array[String] = []
   let fn_defs : Array[LFnDef] = []
   let masks : Map[String, Int64] = Map([])
-  let fks = g.tc.fns.keys()
-  let mut fi = 0
-  while fi < fks.length() {
-    match g.tc.fns.get(fks[fi]) { Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks); None => () }
-    fi = fi + 1
+  for ipn in g.tc.all_imported_pkg_names {
+    match g.tc.all_imported_pkgs.get(ipn) {
+      Some(ipkg) => {
+        sig_ensure_xpkg_feff(ipkg.tc)
+        for item in ipkg.tc.xpkg_fn_effects.keys() {
+          match ipkg.tc.xpkg_fn_effects.get(item) {
+            Some(eff) if eff.clo_noescape_mask != 0L =>
+              match lg_find_fn(lg, ipn, item) {
+                Some(finfo) if finfo.decl.type_bounds.length() == 0 && pir_fn_has_fn_param(finfo) => {
+                  let m = pir_filter_feff_clo_mask(finfo, eff.clo_noescape_mask)
+                  if m != 0L { let k = "fn:" + l_gq(ipn, item); masks.set(k, m); lg.pir_noescape_cache.set(k, m) }
+                }
+                _ => ()
+              }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
   }
-  let mks = g.tc.methods.keys()
-  let mut mi = 0
-  while mi < mks.length() {
-    match g.tc.methods.get(mks[mi]) { Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks); None => () }
-    mi = mi + 1
+  for fk in g.tc.fns.keys() {
+    match g.tc.fns.get(fk) { Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks); None => () }
+  }
+  for mk in g.tc.methods.keys() {
+    match g.tc.methods.get(mk) { Some(finfo) => pir_add_noescape_cand(g, lg, finfo, fn_keys, fn_defs, masks); None => () }
   }
   if fn_keys.length() == 0 { return }
   let empty_local : Map[String, Int64] = Map([])

@@ -9092,12 +9092,11 @@ fn sig_feff_scan_stmts(
 }
 
 ///|
-fn sig_format_fn_effect_line(
-  fn_key : String,
+fn sig_compute_fn_effect(
   fd : FnDecl,
   self_ty : String,
   extra_tparams : Array[String],
-) -> String {
+) -> SigFnEffect {
   let tparams : Array[String] = []
   let mut ti = 0
   while ti < extra_tparams.length() {
@@ -9150,19 +9149,26 @@ fn sig_format_fn_effect_line(
   } else {
     []
   }
-  format_feff_effect_line(
-    fn_key,
-    SigFnEffect::{
-      writes_any: acc.writes_any,
-      mutates_any_array: acc.mutates_any_array,
-      has_custom_eq_risk: !(acc.writes_any && acc.mutates_any_array) && acc.has_custom_eq_risk,
-      has_arg_call: !(acc.writes_any && acc.mutates_any_array) && acc.has_arg_call,
-      written_fields: written_fields,
-      callees: callees,
-      agg_noescape_mask: agg_mask,
-      clo_noescape_mask: clo_mask,
-    },
-  )
+  SigFnEffect::{
+    writes_any: acc.writes_any,
+    mutates_any_array: acc.mutates_any_array,
+    has_custom_eq_risk: !(acc.writes_any && acc.mutates_any_array) && acc.has_custom_eq_risk,
+    has_arg_call: !(acc.writes_any && acc.mutates_any_array) && acc.has_arg_call,
+    written_fields: written_fields,
+    callees: callees,
+    agg_noescape_mask: agg_mask,
+    clo_noescape_mask: clo_mask,
+  }
+}
+
+///|
+fn sig_format_fn_effect_line(
+  fn_key : String,
+  fd : FnDecl,
+  self_ty : String,
+  extra_tparams : Array[String],
+) -> String {
+  format_feff_effect_line(fn_key, sig_compute_fn_effect(fd, self_ty, extra_tparams))
 }
 
 ///|
@@ -9708,6 +9714,30 @@ fn sig_feff_has_file_alias(tc : TypeChecker, qual : String) -> Bool {
 }
 
 ///|
+fn sig_feff_is_safe_builtin_qual(q : String, m : String) -> Bool {
+  if q == "Array" { return m == "new" || m == "with_capacity" || m == "make" }
+  if q == "FixedArray" { return m == "make" || m == "from_array" }
+  if q == "ImmArray" { return m == "new" || m == "make" || m == "from_array" }
+  if q == "StringBuilder" { return m == "new" || m == "with_capacity" }
+  if q == "Bytes" { return m == "new" }
+  if q == "Map" { return m == "new" }
+  if q == "Option" { return m == "Some" }
+  if q == "Result" { return m == "Ok" || m == "Err" }
+  if q == "Int" { return m == "from_int64" }
+  if q == "Int64" { return m == "from_int" }
+  if q == "Float" || q == "Float32" { return m == "from_int" || m == "from_double" || m == "from_bits" }
+  if q == "Double" { return m == "from_int" || m == "from_bits" }
+  if q == "Math" {
+    return m == "sqrt" || m == "sin" || m == "cos" || m == "tan" ||
+      m == "asin" || m == "acos" || m == "atan" || m == "atan2" ||
+      m == "exp" || m == "ln" || m == "pow" || m == "floor" ||
+      m == "ceil" || m == "round" || m == "trunc" || m == "abs" ||
+      m == "cbrt" || m == "min" || m == "max"
+  }
+  false
+}
+
+///|
 fn sig_feff_is_safe_builtin_callee(tc : TypeChecker, c : String) -> Bool {
   if tc.reexports.contains(c) { return false }
   let qp = split_qual_name(c)
@@ -9731,26 +9761,7 @@ fn sig_feff_is_safe_builtin_callee(tc : TypeChecker, c : String) -> Bool {
       None => ()
     }
     if tc.structs.contains(q) || tc.traits.contains(q) { return false }
-    if q == "Array" { return m == "new" || m == "with_capacity" || m == "make" }
-    if q == "FixedArray" { return m == "make" || m == "from_array" }
-    if q == "ImmArray" { return m == "new" || m == "make" || m == "from_array" }
-    if q == "StringBuilder" { return m == "new" || m == "with_capacity" }
-    if q == "Bytes" { return m == "new" }
-    if q == "Map" { return m == "new" }
-    if q == "Option" { return m == "Some" }
-    if q == "Result" { return m == "Ok" || m == "Err" }
-    if q == "Int" { return m == "from_int64" }
-    if q == "Int64" { return m == "from_int" }
-    if q == "Float" || q == "Float32" { return m == "from_int" || m == "from_double" || m == "from_bits" }
-    if q == "Double" { return m == "from_int" || m == "from_bits" }
-    if q == "Math" {
-      return m == "sqrt" || m == "sin" || m == "cos" || m == "tan" ||
-        m == "asin" || m == "acos" || m == "atan" || m == "atan2" ||
-        m == "exp" || m == "ln" || m == "pow" || m == "floor" ||
-        m == "ceil" || m == "round" || m == "trunc" || m == "abs" ||
-        m == "cbrt" || m == "min" || m == "max"
-    }
-    return false
+    return sig_feff_is_safe_builtin_qual(q, m)
   }
   if tc.extern_fns.contains(c) || tc.consts.contains(c) { return false }
   if c == "Some" || c == "Ok" || c == "Err" || c == "panic" || c == "abort" { return true }
@@ -9982,6 +9993,399 @@ pub fn parse_feff_lines(lines : Array[String]) -> Map[String, SigFnEffect] {
   out
 }
 
+///|
+/// Compiler-only comment prefix for transitively resolved cross-package `#feff`
+/// summaries embedded at the top of `.pionstub` files (mirrors `HANDLE_MARK`).
+let FEFF_MARK : String = "// @pion-feff "
+
+///|
+fn feff_marks_at(path : String, text : String) -> Array[String] {
+  if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
+    return []
+  }
+  let out : Array[String] = []
+  let n = text.length()
+  let mut pos = 0
+  while pos < n {
+    let mut eol = pos
+    while eol < n && text.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
+    if lex_eq_at(text, pos, HANDLE_MARK) {
+      pos = if eol < n { eol + 1 } else { n }
+      continue
+    }
+    if lex_eq_at(text, pos, FEFF_MARK) {
+      out.push("#feff " + slice_str(text, pos + FEFF_MARK.length(), line_end))
+      pos = if eol < n { eol + 1 } else { n }
+      continue
+    }
+    break
+  }
+  out
+}
+
+///|
+struct SigPkgFeffSyms {
+  structs : Map[String, Bool]
+  enums : Map[String, Array[String]]
+  traits : Map[String, Bool]
+  extern_fns : Map[String, Bool]
+  consts : Map[String, Bool]
+  variant_to_enum : Map[String, Bool]
+  reexports : Map[String, Bool]
+  import_aliases : Map[String, Bool]
+  local_fns : Map[String, Bool]
+  bt_shadow : Bool
+  borrow_shadow : Bool
+}
+
+///|
+fn sig_feff_pkg_has_shadow(syms_s : Map[String, Bool], syms_e : Map[String, Array[String]], syms_t : Map[String, Bool], syms_x : Map[String, Bool], syms_c : Map[String, Bool], syms_r : Map[String, Bool], syms_f : Map[String, Bool], name : String) -> Bool {
+  syms_s.contains(name) || syms_e.contains(name) || syms_t.contains(name) ||
+    syms_x.contains(name) || syms_c.contains(name) || syms_r.contains(name) || syms_f.contains(name)
+}
+
+///|
+fn sig_feff_pkg_is_safe_builtin_callee(syms : SigPkgFeffSyms, c : String) -> Bool {
+  if syms.reexports.contains(c) { return false }
+  let qp = split_qual_name(c)
+  if qp.prefix.length() > 0 {
+    let q = qp.prefix
+    let m = qp.name
+    if syms.import_aliases.contains(q) || syms.reexports.contains(q) { return false }
+    match syms.enums.get(q) {
+      Some(vs) => return str_arr_contains(vs, m)
+      None => ()
+    }
+    if syms.structs.contains(q) || syms.traits.contains(q) { return false }
+    return sig_feff_is_safe_builtin_qual(q, m)
+  }
+  if syms.extern_fns.contains(c) || syms.consts.contains(c) { return false }
+  if c == "Some" || c == "Ok" || c == "Err" || c == "panic" || c == "abort" { return true }
+  if c == "StringBuilder" { return !syms.structs.contains("StringBuilder") }
+  syms.variant_to_enum.contains(c)
+}
+
+///|
+fn sig_feff_opaque() -> SigFnEffect {
+  SigFnEffect::{
+    writes_any: true,
+    mutates_any_array: true,
+    has_custom_eq_risk: false,
+    has_arg_call: false,
+    written_fields: [],
+    callees: [],
+    agg_noescape_mask: 0L,
+    clo_noescape_mask: 0L,
+  }
+}
+
+///|
+fn sig_xpkg_resolve_borrow(
+  raw : Map[String, SigFnEffect],
+  syms : SigPkgFeffSyms,
+  resolved : Map[String, SigFnEffect],
+  fkey : String,
+  vis : Array[String],
+  st : Array[Int],
+) -> SigFnEffect {
+  let opaque = sig_feff_opaque()
+  if syms.borrow_shadow { return opaque }
+  if vis.length() >= 16 { st[0] = st[0] | 2; return opaque }
+  if str_arr_contains(vis, fkey) { st[0] = st[0] | 1; return opaque }
+  match resolved.get(fkey) { Some(r) => return r; None => () }
+  match raw.get(fkey) {
+    None => opaque
+    Some(eff) => {
+      if eff.writes_any || eff.has_custom_eq_risk {
+        resolved.set(fkey, opaque)
+        return opaque
+      }
+      let mut writes_any = false
+      let mut mut_arr = eff.mutates_any_array
+      let fields_map : Map[String, Bool] = Map([])
+      let mut fi = 0
+      while fi < eff.written_fields.length() {
+        fields_map.set(eff.written_fields[fi], true)
+        fi = fi + 1
+      }
+      if fields_map.length() > 12 { writes_any = true }
+      let had_st = st[0]
+      st[0] = 0
+      vis.push(fkey)
+      let mut ci = 0
+      while ci < eff.callees.length() && !writes_any {
+        let c = eff.callees[ci]
+        if syms.reexports.contains(c) {
+          writes_any = true; mut_arr = true; break
+        } else if raw.contains(c) {
+          let child = sig_xpkg_resolve_borrow(raw, syms, resolved, c, vis, st)
+          if child.writes_any || child.has_custom_eq_risk {
+            writes_any = true; mut_arr = true; break
+          }
+          if child.mutates_any_array { mut_arr = true }
+          let mut cfi = 0
+          while cfi < child.written_fields.length() {
+            fields_map.set(child.written_fields[cfi], true)
+            if fields_map.length() > 12 { writes_any = true; mut_arr = true; break }
+            cfi = cfi + 1
+          }
+        } else if syms.local_fns.contains(c) || !sig_feff_pkg_is_safe_builtin_callee(syms, c) {
+          writes_any = true; mut_arr = true; break
+        }
+        ci = ci + 1
+      }
+      let _ = vis.pop()
+      let sub_st = st[0]
+      let res = if writes_any {
+        opaque
+      } else {
+        let res_fields = fields_map.keys()
+        sig_sort_strs_fast(res_fields)
+        SigFnEffect::{
+          writes_any: false,
+          mutates_any_array: mut_arr,
+          has_custom_eq_risk: false,
+          has_arg_call: false,
+          written_fields: res_fields,
+          callees: [],
+          agg_noescape_mask: 0L,
+          clo_noescape_mask: 0L,
+        }
+      }
+      if (sub_st & 2) == 0 && (sub_st == 0 || vis.length() == 0) {
+        resolved.set(fkey, res)
+      }
+      st[0] = had_st | sub_st
+      res
+    }
+  }
+}
+
+///|
+fn sig_resolve_xpkg_feff_with_priv(
+  pkg : Package,
+  keep_priv_fns : Map[String, Bool],
+) -> Map[String, SigFnEffect] {
+  if pkg.files.length() > 0 && pkg.files[0].path.ends_with(".pionstub") {
+    return parse_feff_lines(pkg.files[0].stub_feff_lines)
+  }
+  let structs : Map[String, Bool] = Map([])
+  let enums : Map[String, Array[String]] = Map([])
+  let traits : Map[String, Bool] = Map([])
+  let extern_fns : Map[String, Bool] = Map([])
+  let consts : Map[String, Bool] = Map([])
+  let variant_to_enum : Map[String, Bool] = Map([])
+  let reexports : Map[String, Bool] = Map([])
+  let import_aliases : Map[String, Bool] = Map([])
+  let local_fns : Map[String, Bool] = Map([])
+  let raw : Map[String, SigFnEffect] = Map([])
+  let gen_clo : Map[String, Int64] = Map([])
+  let export_seen : Map[String, Bool] = Map([])
+  let export_keys : Array[String] = []
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let file_aliases : Map[String, Bool] = Map([])
+    let mut ii = 0
+    while ii < f.imports.length() {
+      let al = f.imports[ii].alias_name
+      import_aliases.set(al, true)
+      file_aliases.set(al, true)
+      ii = ii + 1
+    }
+    let mut ui = 0
+    while ui < f.uses.length() {
+      reexports.set(f.uses[ui].export_name, true)
+      ui = ui + 1
+    }
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DStruct(sd) => structs.set(sd.name, true)
+        DEnum(ed) => {
+          let vs : Array[String] = []
+          let mut vi = 0
+          while vi < ed.variants.length() {
+            let vn = ed.variants[vi].name
+            vs.push(vn)
+            variant_to_enum.set(vn, true)
+            vi = vi + 1
+          }
+          enums.set(ed.name, vs)
+        }
+        DTrait(td) => traits.set(td.name, true)
+        DExternFn(ed) => extern_fns.set(ed.name, true)
+        DConst(cd) => consts.set(cd.name, true)
+        DFn(fd) => {
+          let fkey = stub_fn_key(fd)
+          local_fns.set(fkey, true)
+          if fd.type_bounds.length() == 0 {
+            let is_exp = fd.is_pub || fd.is_into || keep_priv_fns.contains(fkey)
+            if fd.type_params.length() > 0 {
+              if is_exp {
+                let (_, clo_m) = sig_feff_compute_noescape_masks(fd, fd.receiver_type, fd.type_params)
+                if clo_m != 0L {
+                  gen_clo.set(fkey, clo_m)
+                  if !export_seen.contains(fkey) { export_seen.set(fkey, true); export_keys.push(fkey) }
+                }
+              }
+            } else {
+              let mut eff = sig_compute_fn_effect(fd, fd.receiver_type, [])
+              if !eff.writes_any && file_aliases.length() > 0 {
+                let mut ci = 0
+                while ci < eff.callees.length() {
+                  let qp = split_qual_name(eff.callees[ci])
+                  if qp.prefix.length() > 0 && file_aliases.contains(qp.prefix) {
+                    eff = SigFnEffect::{ ..eff, writes_any: true, mutates_any_array: true, written_fields: [], callees: [] }
+                    break
+                  }
+                  ci = ci + 1
+                }
+              }
+              raw.set(fkey, eff)
+              if is_exp && !export_seen.contains(fkey) { export_seen.set(fkey, true); export_keys.push(fkey) }
+            }
+          }
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  let bt_shadow = structs.contains("StrView") || structs.contains("BytesView") ||
+    structs.contains("Option") || enums.contains("Option") ||
+    reexports.contains("StrView") || reexports.contains("BytesView") || reexports.contains("Option")
+  let borrow_shadow =
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "StringBuilder") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "Array") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "FixedArray") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "ImmArray") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "String") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "StrView") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "Bytes") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "BytesView") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "Map") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "Option") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "Result") ||
+    sig_feff_pkg_has_shadow(structs, enums, traits, extern_fns, consts, reexports, local_fns, "Math")
+  let syms = SigPkgFeffSyms::{
+    structs: structs,
+    enums: enums,
+    traits: traits,
+    extern_fns: extern_fns,
+    consts: consts,
+    variant_to_enum: variant_to_enum,
+    reexports: reexports,
+    import_aliases: import_aliases,
+    local_fns: local_fns,
+    bt_shadow: bt_shadow,
+    borrow_shadow: borrow_shadow,
+  }
+  let resolved_borrow : Map[String, SigFnEffect] = Map([])
+  let out : Map[String, SigFnEffect] = Map([])
+  sig_sort_strs_fast(export_keys)
+  let mut ei = 0
+  while ei < export_keys.length() {
+    let fkey = export_keys[ei]
+    match raw.get(fkey) {
+      Some(r) => {
+        let b = sig_xpkg_resolve_borrow(raw, syms, resolved_borrow, fkey, [], [0])
+        let agg_m = if bt_shadow { 0L } else { r.agg_noescape_mask }
+        let clo_m = r.clo_noescape_mask
+        if !b.writes_any || agg_m != 0L || clo_m != 0L {
+          out.set(fkey, SigFnEffect::{ ..b, agg_noescape_mask: agg_m, clo_noescape_mask: clo_m })
+        }
+      }
+      None =>
+        match gen_clo.get(fkey) {
+          Some(clo_m) if clo_m != 0L =>
+            out.set(fkey, SigFnEffect::{ ..sig_feff_opaque(), clo_noescape_mask: clo_m })
+          _ => ()
+        }
+    }
+    ei = ei + 1
+  }
+  out
+}
+
+///|
+fn sig_resolve_xpkg_feff_from_pkg(checked_pkg : Package) -> Map[String, SigFnEffect] {
+  if checked_pkg.files.length() > 0 && checked_pkg.files[0].path.ends_with(".pionstub") {
+    return parse_feff_lines(checked_pkg.files[0].stub_feff_lines)
+  }
+  let pkg = source_view_pkg(checked_pkg)
+  let syms = xpkg_pub_syms_from_pkg(pkg)
+  let (keep_priv_fns, _) = stub_collect_reachable_priv_deps(pkg, Some(syms))
+  sig_resolve_xpkg_feff_with_priv(pkg, keep_priv_fns)
+}
+
+///|
+pub fn sig_ensure_xpkg_feff(ctc : TypeChecker) -> Unit {
+  if ctc.xpkg_fn_effects_ready { return }
+  ctc.xpkg_fn_effects_ready = true
+  if ctc.from_stub || ctc.xpkg_src_files.length() == 0 { return }
+  let pkg = Package::{ name: ctc.pkg_name, files: ctc.xpkg_src_files }
+  ctc.xpkg_fn_effects = sig_resolve_xpkg_feff_from_pkg(pkg)
+  ctc.xpkg_src_files = []
+}
+
+///|
+pub fn sig_ensure_all_xpkg_feff(tc : TypeChecker) -> Unit {
+  let mut i = 0
+  while i < tc.all_imported_pkg_names.length() {
+    match tc.all_imported_pkgs.get(tc.all_imported_pkg_names[i]) {
+      Some(ipkg) => sig_ensure_xpkg_feff(ipkg.tc)
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+pub fn sig_feff_xpkg_borrow_safe(
+  ctc : TypeChecker,
+  item : String,
+  req_kind : Int,
+  mut_field : String,
+) -> Bool {
+  sig_ensure_xpkg_feff(ctc)
+  match ctc.xpkg_fn_effects.get(item) {
+    None => false
+    Some(eff) => {
+      if eff.callees.length() > 0 || eff.writes_any || eff.has_custom_eq_risk {
+        return false
+      }
+      let need_no_arr = (req_kind & 16) == 0
+      let need_no_field = (req_kind & 4) != 0
+      if need_no_arr && eff.mutates_any_array {
+        return false
+      }
+      if need_no_field {
+        if mut_field.length() == 0 || mut_field == "*" {
+          if eff.written_fields.length() > 0 { return false }
+        } else if str_arr_contains(eff.written_fields, mut_field) {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+///|
+pub fn sig_xpkg_agg_noescape_mask(ctc : TypeChecker, item : String) -> Int64 {
+  sig_ensure_xpkg_feff(ctc)
+  match ctc.xpkg_fn_effects.get(item) {
+    Some(eff) => eff.agg_noescape_mask
+    None => 0L
+  }
+}
+
+///|
 fn emit_file_sig_entries_impl(
   f : SourceFile,
   resolved_methods : ResolvedMethodMap,
@@ -12547,6 +12951,26 @@ pub fn emit_pion_stub_checked(
   pkg_root : String,
   pkg_cwd : String,
 ) -> Result[String, String] {
+  emit_pion_stub_checked_impl(checked_pkg, None, pkg_root, pkg_cwd)
+}
+
+///|
+pub fn emit_pion_stub_checked_tc(
+  checked_pkg : Package,
+  tc : TypeChecker,
+  pkg_root : String,
+  pkg_cwd : String,
+) -> Result[String, String] {
+  emit_pion_stub_checked_impl(checked_pkg, Some(tc), pkg_root, pkg_cwd)
+}
+
+///|
+fn emit_pion_stub_checked_impl(
+  checked_pkg : Package,
+  tc_opt : Option[TypeChecker],
+  pkg_root : String,
+  pkg_cwd : String,
+) -> Result[String, String] {
   let pkg = source_view_pkg(checked_pkg)
   // Emit real bodies for generic fns / generic impls and real default-arg
   // expressions while folding non-generic bodies to `{ panic() }`. For tiny
@@ -12556,8 +12980,35 @@ pub fn emit_pion_stub_checked(
   if (pkg_has_pub_generic_fn(pkg) || pkg_has_generic_impl(pkg)) && ng_count < 4 {
     return Ok("")
   }
+  let syms = xpkg_pub_syms_from_pkg(pkg)
+  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
+  let feff_map = sig_resolve_xpkg_feff_with_priv(pkg, keep_priv_fns)
+  match tc_opt {
+    Some(tc) if !tc.from_stub => {
+      tc.xpkg_fn_effects = feff_map
+      tc.xpkg_fn_effects_ready = true
+      tc.xpkg_src_files = []
+    }
+    _ => ()
+  }
   let sb = StringBuilder()
   sb.write_string(handle_mark_line(pkg_handle_mask(pkg)))
+  let feff_keys = feff_map.keys()
+  sig_sort_strs_fast(feff_keys)
+  let mut fki = 0
+  while fki < feff_keys.length() {
+    let fk = feff_keys[fki]
+    match feff_map.get(fk) {
+      Some(eff) => {
+        let line = format_feff_effect_line(fk, eff)
+        sb.write_string(FEFF_MARK)
+        sb.write_string(slice_str(line, 6, line.length()))
+        sb.write_string("\n")
+      }
+      None => ()
+    }
+    fki = fki + 1
+  }
   let seen_imports : Map[String, Bool] = Map([])
   let mut fi = 0
   while fi < pkg.files.length() {
@@ -12611,8 +13062,6 @@ pub fn emit_pion_stub_checked(
     fi = fi + 1
   }
   sb.write_string(rx_lines.to_string())
-  let syms = xpkg_pub_syms_from_pkg(pkg)
-  let (keep_priv_fns, keep_priv_consts) = stub_collect_reachable_priv_deps(pkg, Some(syms))
   let loc = StubLocCtx::{
     enabled: true,
     pkg_name: pkg.name,
@@ -12637,6 +13086,19 @@ pub fn emit_pion_stub_ex(
   pkg_cwd : String,
 ) -> String {
   match emit_pion_stub_checked(pkg, pkg_root, pkg_cwd) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}
+
+///|
+pub fn emit_pion_stub_ex_tc(
+  pkg : Package,
+  tc : TypeChecker,
+  pkg_root : String,
+  pkg_cwd : String,
+) -> String {
+  match emit_pion_stub_checked_tc(pkg, tc, pkg_root, pkg_cwd) {
     Ok(s) => s
     Err(_) => ""
   }

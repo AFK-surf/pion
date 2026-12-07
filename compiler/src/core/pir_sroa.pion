@@ -1005,8 +1005,26 @@ fn pir_agg_var_noescape_in_block(
 }
 
 ///|
+fn pir_filter_feff_agg_mask(g : QbeGen, cpkg : String, finfo : FnInfo, raw_mask : Int64) -> Int64 {
+  if raw_mask == 0L { return 0L }
+  let fd = finfo.decl
+  let xpkg = cpkg != g.tc.pkg_name
+  let mut mask : Int64 = 0L
+  let mut pi = 0
+  while pi < finfo.param_tys.length() && pi < fd.params.length() && pi < 62 {
+    let bit = 1L << pi.to_int64()
+    if (raw_mask & bit) != 0L && !fd.params[pi].is_mut {
+      let pty = if xpkg { qualify_imported_ty(cpkg, finfo.param_tys[pi]) } else { finfo.param_tys[pi] }
+      if pir_ty_is_stack_agg_param(g, pty) { mask = mask | bit }
+    }
+    pi = pi + 1
+  }
+  mask
+}
+
+///|
 /// Demand-driven, memoized, cycle-safe non-escaping immutable-aggregate
-/// parameter bitmask for a single same-package PIR-eligible callee.
+/// parameter bitmask for a single same-package or cross-package PIR callee.
 /// Never scans unrelated functions in the package; recursive cycles or chains
 /// deeper than 3 conservatively return 0 without poisoning the cache.
 fn pir_get_agg_noescape_mask_in(
@@ -1022,23 +1040,20 @@ fn pir_get_agg_noescape_mask_in(
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, finfo)) => {
       let fd = finfo.decl
-      if cpkg != g.tc.pkg_name || fd.type_params.length() != 0 || fd.type_bounds.length() != 0 || !pir_fn_has_stack_agg_param(g, finfo) {
+      if fd.type_params.length() != 0 || fd.type_bounds.length() != 0 {
+        lg.pir_agg_noescape_cache.set(key, 0L); return 0L
+      }
+      if cpkg != g.tc.pkg_name {
+        let mask = pir_filter_feff_agg_mask(g, cpkg, finfo, sig_xpkg_agg_noescape_mask(ctc, item))
+        lg.pir_agg_noescape_cache.set(key, mask); return mask
+      }
+      if !pir_fn_has_stack_agg_param(g, finfo) {
         lg.pir_agg_noescape_cache.set(key, 0L); return 0L
       }
       if !pir_same_file_allowed(g, cpkg, item) {
-        let mut mask : Int64 = 0L
         let bt_shadow = g.tc.structs.contains("StrView") || g.tc.structs.contains("BytesView") || g.tc.structs.contains("Option") || g.tc.enums.contains("Option")
-        match g.unit_fn_effects.get(item) {
-          Some(eff) if !bt_shadow && eff.agg_noescape_mask != 0L => {
-            let mut pi = 0
-            while pi < finfo.param_tys.length() && pi < fd.params.length() && pi < 62 {
-              let bit = 1L << pi.to_int64()
-              if (eff.agg_noescape_mask & bit) != 0L && !fd.params[pi].is_mut && pir_ty_is_stack_agg_param(g, finfo.param_tys[pi]) { mask = mask | bit }
-              pi = pi + 1
-            }
-          }
-          _ => ()
-        }
+        let raw_mask = if bt_shadow { 0L } else { match g.unit_fn_effects.get(item) { Some(eff) => eff.agg_noescape_mask; None => 0L } }
+        let mask = pir_filter_feff_agg_mask(g, cpkg, finfo, raw_mask)
         lg.pir_agg_noescape_cache.set(key, mask); return mask
       }
       if fd.body.length() > PIR_LOWER_CACHE_MAX_AST_STMTS || !tc_pir_checked_fn_contains(ctc, fd.span) {
