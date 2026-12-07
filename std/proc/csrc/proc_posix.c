@@ -523,6 +523,135 @@ void *pion_proc_spawn(
     return handle;
 }
 
+/* Inherit mode: the child shares the caller's stdin/stdout/stderr (no pipes)
+ * and stays in the caller's process group, so a terminal's Ctrl+C reaches
+ * both and a foreground child may read the terminal; signal_tree() then
+ * signals the child's PID only (pgid = 0). */
+void *pion_proc_spawn_inherit(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env,
+    char *err_buf, int32_t err_cap) {
+
+    if (!argv || argc <= 0) {
+        set_err(err_buf, err_cap, "argv must not be empty");
+        return NULL;
+    }
+
+    char **c_argv = dup_argv(argv, argc, err_buf, err_cap);
+    if (!c_argv) return NULL;
+
+    char **c_envp = build_envp(env_set_keys, env_set_vals, env_set_count,
+                               env_unset_keys, env_unset_count, clear_env,
+                               err_buf, err_cap);
+    if (!c_envp) {
+        free_str_vec(c_argv);
+        return NULL;
+    }
+
+    char *exec_path = resolve_exec_path(c_argv[0], c_envp, clear_env, err_buf, err_cap);
+    if (!exec_path) {
+        free_str_vec(c_envp);
+        free_str_vec(c_argv);
+        return NULL;
+    }
+
+    int ctl_p[2] = {-1, -1};
+    if (make_pipe_cloexec(ctl_p) != 0) {
+        set_errno_err(err_buf, err_cap, "pipe failed", errno);
+        free(exec_path);
+        free_str_vec(c_envp);
+        free_str_vec(c_argv);
+        return NULL;
+    }
+
+    const char *child_cwd = (cwd && cwd[0] != '\0') ? cwd : NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        set_errno_err(err_buf, err_cap, "fork failed", errno);
+        close(ctl_p[0]); close(ctl_p[1]);
+        free(exec_path);
+        free_str_vec(c_envp);
+        free_str_vec(c_argv);
+        return NULL;
+    }
+
+    if (pid == 0) {
+        /* Child: strictly async-signal-safe calls only. execve() resets
+         * caught signals (e.g. std/os termination handlers) to SIG_DFL. */
+        (void)signal(SIGPIPE, SIG_DFL);
+        close(ctl_p[0]);
+        if (child_cwd && chdir(child_cwd) != 0) {
+            int e = errno;
+            (void)write(ctl_p[1], &e, sizeof(e));
+            _exit(127);
+        }
+        execve(exec_path, c_argv, c_envp);
+        int e = errno;
+        (void)write(ctl_p[1], &e, sizeof(e));
+        _exit(127);
+    }
+
+    /* Parent */
+    close(ctl_p[1]);
+    free(exec_path);
+    free_str_vec(c_envp);
+    free_str_vec(c_argv);
+
+    int child_err = 0;
+    ssize_t got = 0;
+    while (got < (ssize_t)sizeof(child_err)) {
+        ssize_t r = read(ctl_p[0], ((char *)&child_err) + got, sizeof(child_err) - (size_t)got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        got += r;
+    }
+    close(ctl_p[0]);
+
+    if (got == (ssize_t)sizeof(child_err)) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        set_errno_err(err_buf, err_cap, "spawn failed", child_err);
+        return NULL;
+    }
+
+    PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
+    if (!p) {
+        (void)kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        set_err(err_buf, err_cap, "out of memory");
+        return NULL;
+    }
+    pthread_mutex_init(&p->mu, NULL);
+    p->refcnt = 1;
+    p->pid = pid;
+    p->pgid = 0;
+    p->is_pty = 0;
+    p->stdin_fd = -1;
+    p->stdout_fd = -1;
+    p->stderr_fd = -1;
+    p->pty_fd = -1;
+
+    void *handle = slot_register(p);
+    if (!handle) {
+        (void)kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        pthread_mutex_destroy(&p->mu);
+        free(p);
+        set_err(err_buf, err_cap, "too many active child processes");
+        return NULL;
+    }
+    return handle;
+}
+
 void *pion_proc_pty_spawn(
     const char *const *argv, int32_t argc,
     int32_t cols, int32_t rows,
@@ -976,14 +1105,17 @@ int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err
     pthread_mutex_lock(&p->mu);
     int reaped = p->reaped;
     pid_t pgid = p->pgid;
+    pid_t pid = p->pid;
     pthread_mutex_unlock(&p->mu);
 
-    if (reaped || pgid <= 0) {
+    /* pgid == 0: inherit-mode child sharing the caller's group -> PID only. */
+    pid_t target = pgid > 0 ? -pgid : pid;
+    if (reaped || target == 0) {
         proc_release(p);
         return 0;
     }
     int sig = force ? SIGKILL : SIGTERM;
-    if (kill(-pgid, sig) != 0) {
+    if (kill(target, sig) != 0) {
         if (errno != ESRCH) {
             set_errno_err(err_buf, err_cap, "kill process group failed", errno);
             proc_release(p);

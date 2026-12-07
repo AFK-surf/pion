@@ -1,0 +1,99 @@
+///| std/os in-process tests (POSIX + Windows). `test` blocks have no `World`,
+///| so they drive the `*_impl` / C layer; cross-process cases (Unicode argv and
+///| env round trips through `env_get` in a real child, binary stdin, console
+///| control events, tty under a PTY, `std/proc` inherit mode) run in
+///| `std/os/e2e/run_e2e.sh`.
+
+extern "C" fn c_os_test_signal_self(sig : Int) -> Int = "pion_os_test_signal_self"
+
+fn is_absolute(p : String) -> Bool {
+  if is_windows() {
+    p.contains(":\\") || p.starts_with("\\\\")
+  } else {
+    p.starts_with("/")
+  }
+}
+
+fn expect_err(r : Result[Unit, String], what : String) -> Unit {
+  match r {
+    Ok(_) => debug_assert(false, what + " must fail")
+    Err(e) => debug_assert(e.length() > 0, what + " error message")
+  }
+}
+
+fn expect_ok(r : Result[Unit, String], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, what + " failed: " + e)
+  }
+}
+
+test "pid, current_exe and cwd describe this process" {
+  debug_assert(c_os_pid() > 0, "pid > 0")
+  match current_exe_impl() {
+    Ok(p) => debug_assert(is_absolute(p) && !p.contains("\u{0}"), "current_exe absolute: " + p)
+    Err(e) => debug_assert(false, "current_exe failed: " + e)
+  }
+  match cwd_impl() {
+    Ok(d) => debug_assert(is_absolute(d), "cwd absolute: " + d)
+    Err(e) => debug_assert(false, "cwd failed: " + e)
+  }
+}
+
+test "chdir validates its path and round-trips" {
+  let here = match cwd_impl() {
+    Ok(d) => d
+    Err(e) => {
+      debug_assert(false, "cwd failed: " + e)
+      return
+    }
+  }
+  expect_err(chdir_impl(""), "empty path")
+  expect_err(chdir_impl(here + "/pion-os-missing-dir-xyz"), "missing dir")
+  expect_err(chdir_impl("a\u{0}b"), "embedded NUL")
+  expect_ok(chdir_impl(here), "chdir(cwd)")
+  match cwd_impl() {
+    Ok(d) => debug_assert(d == here, "cwd unchanged: " + d)
+    Err(e) => debug_assert(false, "cwd failed: " + e)
+  }
+}
+
+test "env_set / env_unset validate keys and values" {
+  let key = "PION_OS_TEST_" + c_os_pid().to_string()
+  expect_ok(env_set_impl(key, "中文 ✓ value"), "env_set unicode")
+  expect_ok(env_set_impl(key, ""), "env_set empty value")
+  expect_ok(env_unset_impl(key), "env_unset")
+  expect_ok(env_unset_impl(key), "env_unset of a missing variable")
+  expect_err(env_set_impl("", "x"), "empty key")
+  expect_err(env_set_impl("A=B", "x"), "key with =")
+  expect_err(env_set_impl("A\u{0}B", "x"), "key with NUL")
+  expect_err(env_set_impl(key, "a\u{0}b"), "value with NUL")
+  expect_err(env_unset_impl(""), "unset empty key")
+  expect_err(env_unset_impl("A=B"), "unset key with =")
+}
+
+test "isatty rejects out-of-range fds and exit_code_for_signal follows 128 + sig" {
+  debug_assert(c_os_isatty(-1) == 0, "fd -1")
+  debug_assert(c_os_isatty(3) == 0, "fd 3")
+  debug_assert(c_os_isatty(1000) == 0, "fd 1000")
+  debug_assert(exit_code_for_signal(SIGINT) == 130, "SIGINT -> 130")
+  debug_assert(exit_code_for_signal(SIGTERM) == 143, "SIGTERM -> 143")
+  debug_assert(exit_code_for_signal(SIGHUP) == 129, "SIGHUP -> 129")
+}
+
+test "termination handler records the first signal and wakes wait_terminated" {
+  debug_assert(c_os_terminated_signal() == 0, "no signal before install")
+  expect_ok(install_terminate_impl(), "install")
+  expect_ok(install_terminate_impl(), "idempotent install")
+  debug_assert(c_os_wait_terminated(0) == 0, "poll before any signal")
+  debug_assert(c_os_wait_terminated(20) == 0, "timeout before any signal")
+  // POSIX: raise(SIGTERM). Windows: the registered handler routine run with
+  // CTRL_BREAK_EVENT (real console events are covered by the e2e).
+  debug_assert(c_os_test_signal_self(SIGTERM) == 0, "deliver SIGTERM to self")
+  let first = c_os_wait_terminated(-1)
+  let expect = if is_windows() { SIGINT } else { SIGTERM }
+  debug_assert(first == expect, "wait wakes with " + expect.to_string() + ", got " + first.to_string())
+  debug_assert(c_os_test_signal_self(SIGHUP) == 0, "deliver SIGHUP to self")
+  debug_assert(c_os_terminated_signal() == expect, "first signal wins")
+  debug_assert(c_os_wait_terminated(-1) == expect, "wait returns at once afterwards")
+}

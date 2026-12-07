@@ -16,6 +16,20 @@ extern "C" fn c_proc_spawn(
   err_cap : Int,
 ) -> Ptr = "pion_proc_spawn"
 
+extern "C" fn c_proc_spawn_inherit(
+  argv : Ptr,
+  argc : Int,
+  cwd : Ptr,
+  env_set_keys : Ptr,
+  env_set_vals : Ptr,
+  env_set_count : Int,
+  env_unset_keys : Ptr,
+  env_unset_count : Int,
+  clear_env : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_proc_spawn_inherit"
+
 extern "C" fn c_proc_pty_spawn(
   argv : Ptr,
   argc : Int,
@@ -234,6 +248,10 @@ fn signal_tree_impl(handle : Ptr, force : Int) -> Result[Unit, String] {
 }
 
 fn child_spawn_impl(argv : Array[String], opts : SpawnOptions) -> Result[Child, String] {
+  child_spawn_mode(argv, opts, false)
+}
+
+fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -> Result[Child, String] {
   if argv.length() == 0 {
     return Err("argv must not be empty")
   }
@@ -255,19 +273,35 @@ fn child_spawn_impl(argv : Array[String], opts : SpawnOptions) -> Result[Child, 
   let unset_ptr = alloc_cstr_array(opts.env_unset)
   let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
   let clear_flag = if opts.clear_env { 1 } else { 0 }
-  let h = c_proc_spawn(
-    argv_ptr,
-    argv.length(),
-    opts.cwd.as_cstr(),
-    set_k_ptr,
-    set_v_ptr,
-    set_keys.length(),
-    unset_ptr,
-    opts.env_unset.length(),
-    clear_flag,
-    err_buf,
-    ERR_BUF_CAP,
-  )
+  let h = if inherit {
+    c_proc_spawn_inherit(
+      argv_ptr,
+      argv.length(),
+      opts.cwd.as_cstr(),
+      set_k_ptr,
+      set_v_ptr,
+      set_keys.length(),
+      unset_ptr,
+      opts.env_unset.length(),
+      clear_flag,
+      err_buf,
+      ERR_BUF_CAP,
+    )
+  } else {
+    c_proc_spawn(
+      argv_ptr,
+      argv.length(),
+      opts.cwd.as_cstr(),
+      set_k_ptr,
+      set_v_ptr,
+      set_keys.length(),
+      unset_ptr,
+      opts.env_unset.length(),
+      clear_flag,
+      err_buf,
+      ERR_BUF_CAP,
+    )
+  }
   free_if_nonnull(argv_ptr)
   free_if_nonnull(set_k_ptr)
   free_if_nonnull(set_v_ptr)
@@ -290,6 +324,49 @@ pub fn child_spawn(
 ) -> Result[Child, String] {
   let _ = w
   child_spawn_impl(argv, opts)
+}
+
+/// Spawns a child process that shares the caller's `stdin`, `stdout` and
+/// `stderr` (no pipes: a terminal stays a terminal, redirections pass through)
+/// with the same resolution, environment and `cwd` rules as `child_spawn`.
+/// POSIX: the child stays in the caller's process group (a terminal Ctrl+C
+/// reaches both; `child_terminate_tree` / `child_kill_tree` signal the child
+/// PID only). Windows: the child shares the caller's console and runs in a
+/// kill-on-close Job Object (`child_terminate_tree` ends the whole tree).
+/// The `child_read_*` calls return `Eof` and `child_write_stdin*` fail; use
+/// `child_try_wait` / `child_wait` / `child_close`.
+pub fn child_spawn_inherit(
+  w : World,
+  argv : Array[String],
+  opts : SpawnOptions,
+) -> Result[Child, String] {
+  let _ = w
+  child_spawn_mode(argv, opts, true)
+}
+
+fn exec_inherit_impl(argv : Array[String], opts : SpawnOptions) -> Result[ExitStatus, String] {
+  let child = match child_spawn_mode(argv, opts, true) {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  let st = match wait_impl(child.handle, 1) {
+    Ok(Some(s)) => Ok(s)
+    Ok(None) => Err("blocking wait returned no exit status")
+    Err(e) => Err(e)
+  }
+  c_proc_close(child.handle)
+  st
+}
+
+/// Runs `argv` with inherited stdio (`child_spawn_inherit`) to completion and
+/// returns its exit status (`system()`-like, without a shell).
+pub fn exec_inherit(
+  w : World,
+  argv : Array[String],
+  opts : SpawnOptions,
+) -> Result[ExitStatus, String] {
+  let _ = w
+  exec_inherit_impl(argv, opts)
 }
 
 pub fn child_pid(child : Child) -> Int {

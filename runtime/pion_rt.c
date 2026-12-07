@@ -3859,9 +3859,65 @@ typedef struct PionWorld {
     char **argv;
 } PionWorld;
 
+#ifdef _WIN32
+/* UTF-8 argv from GetCommandLineW() (the CRT's narrow argv is in the ANSI
+ * code page: non-ASCII args turn into `?`). UCRT parse_cmdline rules:
+ * argv[0] ends at the first unquoted blank, quotes toggle, no escapes; then
+ * 2n backslashes + `"` -> n backslashes + toggle, 2n+1 -> n + literal `"`,
+ * `""` inside quotes -> literal `"`. One never-freed block; NULL on failure. */
+static PION_NOINLINE PION_MINSIZE char **pion_win_argv(int *argc_out) {
+    const wchar_t *p = GetCommandLineW();
+    size_t n = p ? wcslen(p) + 2 : 0;
+    if (!n || n > (1u << 24)) return NULL;
+    char **av = (char **)malloc(n * (sizeof(char *) + sizeof(wchar_t) + 3));
+    if (!av) return NULL;
+    wchar_t *buf = (wchar_t *)(av + n), *o = buf;
+    char *u = (char *)(buf + n), *ue = u + 3 * n;
+    int argc = 0, q = 0;
+    for (wchar_t c; (c = *p) != 0 && (q || (c != L' ' && c != L'\t')); p++) {
+        if (c == L'"') q = !q; else *o++ = c;
+    }
+    for (;;) {
+        *o++ = 0;
+        argc++;
+        while (*p == L' ' || *p == L'\t') p++;
+        if (!*p) break;
+        for (q = 0;;) {
+            size_t bs = 0;
+            while (*p == L'\\') p++, bs++;
+            if (*p == L'"') {
+                for (; bs >= 2; bs -= 2) *o++ = L'\\';
+                if (bs || (q && p[1] == L'"')) { *o++ = L'"'; p += 1 + !bs; continue; }
+                q = !q; p++;
+                continue;
+            }
+            while (bs) bs--, *o++ = L'\\';
+            if (!*p || (!q && (*p == L' ' || *p == L'\t'))) break;
+            *o++ = *p++;
+        }
+    }
+    o = buf;
+    for (int i = 0; i < argc; i++) {
+        int m = WideCharToMultiByte(CP_UTF8, 0, o, -1, u, (int)(ue - u), NULL, NULL);
+        if (m <= 0) { free(av); return NULL; }
+        av[i] = u;
+        u += m;
+        o += wcslen(o) + 1;
+    }
+    av[argc] = NULL;
+    *argc_out = argc;
+    return av;
+}
+#endif
+
 PION_MINSIZE void *pion_world_init(int argc, char **argv) {
 #ifdef PION_PROF
     pion_prof_init();
+#endif
+#ifdef _WIN32
+    int wargc = 0;
+    char **wargv = pion_win_argv(&wargc);
+    if (wargv) { argc = wargc; argv = wargv; }
 #endif
     PionWorld *w = (PionWorld *)pion_alloc((uint32_t)sizeof(PionWorld), PION_TAG_WORLD, NULL);
     w->argc = argc;
@@ -4784,11 +4840,37 @@ changed:
 PION_IO_FN void *pion_world_env_get(void *w_ptr, void *name_str, int32_t *ok_out) {
     (void)w_ptr;
     if (ok_out) *ok_out = 0;
+#ifdef _WIN32
+    /* UTF-16 environment: unset (ERROR_ENVVAR_NOT_FOUND) vs set-but-empty;
+     * a value that grew between the two calls is read again. */
+    wchar_t nb[PION_WBUF], vb[PION_WBUF];
+    wchar_t *wn = pion_wpath(name_str, nb), *v = vb;
+    void *out = NULL;
+    DWORD cap = PION_WBUF, r;
+    while (wn) {
+        SetLastError(0);
+        v[0] = 0;
+        r = GetEnvironmentVariableW(wn, v, cap);
+        if (r < cap) {
+            if (r || GetLastError() != ERROR_ENVVAR_NOT_FOUND) out = pion_wide_to_str(v);
+            break;
+        }
+        if (v != vb) PION_RT_FREE(v);
+        cap = r;
+        if (!(v = (wchar_t *)PION_RT_MALLOC(cap * sizeof(wchar_t)))) break;
+    }
+    if (v != vb) PION_RT_FREE(v);
+    pion_wfree(wn, nb);
+    if (!out) return pion_empty_str();
+    if (ok_out) *ok_out = 1;
+    return out;
+#else
     PionString *name = (PionString *)name_str;
     const char *v = name ? getenv(name->data) : NULL;
     if (!v) return pion_empty_str();
     if (ok_out) *ok_out = 1;
     return pion_str_from_cstr(v, (int64_t)strlen(v));
+#endif
 }
 
 PION_IO_FN int64_t pion_world_clock_ms(void *w_ptr) {

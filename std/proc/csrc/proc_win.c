@@ -566,29 +566,34 @@ static HANDLE create_kill_job(void) {
     return job;
 }
 
-void *pion_proc_spawn(
+/* argv (UTF-8) + env options -> CreateProcessW inputs: application name,
+ * command line (PATH + PATHEXT resolution, `.cmd`/`.bat` via cmd.exe /d /s /c
+ * with metacharacter escaping) and a sorted UTF-16 environment block. */
+static int prepare_win_launch(
     const char *const *argv, int32_t argc,
-    const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
     const char *const *env_unset_keys, int32_t env_unset_count,
     int32_t clear_env,
+    WCHAR **out_app, WCHAR **out_cmd, WCHAR **out_env,
     char *err_buf, int32_t err_cap) {
 
-    ensure_init();
+    *out_app = NULL;
+    *out_cmd = NULL;
+    *out_env = NULL;
     if (!argv || argc <= 0) {
         set_err(err_buf, err_cap, "argv must not be empty");
-        return NULL;
+        return 0;
     }
 
     WCHAR **wargv = (WCHAR **)calloc((size_t)argc, sizeof(WCHAR *));
-    if (!wargv) { set_err(err_buf, err_cap, "out of memory"); return NULL; }
+    if (!wargv) { set_err(err_buf, err_cap, "out of memory"); return 0; }
     for (int32_t i = 0; i < argc; i++) {
         wargv[i] = utf8_to_wide(argv[i]);
         if (!wargv[i]) {
             for (int32_t j = 0; j < i; j++) free(wargv[j]);
             free(wargv);
             set_err(err_buf, err_cap, "invalid UTF-8 in argv");
-            return NULL;
+            return 0;
         }
     }
 
@@ -600,7 +605,7 @@ void *pion_proc_spawn(
     if (!env_block) {
         for (int32_t i = 0; i < argc; i++) free(wargv[i]);
         free(wargv);
-        return NULL;
+        return 0;
     }
 
     WCHAR *resolved = resolve_win_program(wargv[0], path_env, pathext_env);
@@ -611,7 +616,7 @@ void *pion_proc_spawn(
         for (int32_t i = 0; i < argc; i++) free(wargv[i]);
         free(wargv);
         snprintf(err_buf, (size_t)err_cap, "executable not found: %s", argv[0]);
-        return NULL;
+        return 0;
     }
 
     WCHAR *app_name = NULL, *cmd_line = NULL;
@@ -620,11 +625,32 @@ void *pion_proc_spawn(
         for (int32_t i = 0; i < argc; i++) free(wargv[i]);
         free(wargv);
         set_err(err_buf, err_cap, "out of memory building command line");
-        return NULL;
+        return 0;
     }
     free(resolved);
     for (int32_t i = 0; i < argc; i++) free(wargv[i]);
     free(wargv);
+    *out_app = app_name;
+    *out_cmd = cmd_line;
+    *out_env = env_block;
+    return 1;
+}
+
+void *pion_proc_spawn(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env,
+    char *err_buf, int32_t err_cap) {
+
+    ensure_init();
+    WCHAR *app_name = NULL, *cmd_line = NULL, *env_block = NULL;
+    if (!prepare_win_launch(argv, argc, env_set_keys, env_set_vals, env_set_count,
+                            env_unset_keys, env_unset_count, clear_env,
+                            &app_name, &cmd_line, &env_block, err_buf, err_cap)) {
+        return NULL;
+    }
 
     WCHAR *wcwd = (cwd && cwd[0] != '\0') ? utf8_to_wide(cwd) : NULL;
 
@@ -719,6 +745,136 @@ void *pion_proc_spawn(
     return handle;
 }
 
+/* Inherit mode: the child gets inheritable duplicates of the caller's
+ * standard handles (console or redirected), whitelisted through
+ * PROC_THREAD_ATTRIBUTE_HANDLE_LIST so no other inheritable handle leaks,
+ * and shares the caller's console (Ctrl+C reaches both; CREATE_NO_WINDOW
+ * only when the caller has no console). Job Object tree cleanup as usual. */
+void *pion_proc_spawn_inherit(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env,
+    char *err_buf, int32_t err_cap) {
+
+    ensure_init();
+    WCHAR *app_name = NULL, *cmd_line = NULL, *env_block = NULL;
+    if (!prepare_win_launch(argv, argc, env_set_keys, env_set_vals, env_set_count,
+                            env_unset_keys, env_unset_count, clear_env,
+                            &app_name, &cmd_line, &env_block, err_buf, err_cap)) {
+        return NULL;
+    }
+    WCHAR *wcwd = (cwd && cwd[0] != '\0') ? utf8_to_wide(cwd) : NULL;
+
+    static const DWORD std_ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    HANDLE self = GetCurrentProcess();
+    HANDLE std_dup[3] = {NULL, NULL, NULL};
+    HANDLE inherit_list[3];
+    DWORD n_inherit = 0;
+    for (int i = 0; i < 3; i++) {
+        HANDLE h = GetStdHandle(std_ids[i]);
+        if (h && h != INVALID_HANDLE_VALUE &&
+            DuplicateHandle(self, h, self, &std_dup[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+            inherit_list[n_inherit++] = std_dup[i];
+        } else {
+            std_dup[i] = NULL;
+        }
+    }
+
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    if (n_inherit > 0) {
+        SIZE_T attr_size = 0;
+        InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+        attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+        if (!attr_list || !InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+            DWORD e = GetLastError();
+            free(attr_list);
+            for (int i = 0; i < 3; i++) if (std_dup[i]) CloseHandle(std_dup[i]);
+            free(wcwd); free(app_name); free(cmd_line); free(env_block);
+            set_win_err(err_buf, err_cap, "InitializeProcThreadAttributeList failed", e);
+            return NULL;
+        }
+        if (!UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                       inherit_list, n_inherit * sizeof(HANDLE), NULL, NULL)) {
+            DWORD e = GetLastError();
+            DeleteProcThreadAttributeList(attr_list);
+            free(attr_list);
+            for (int i = 0; i < 3; i++) if (std_dup[i]) CloseHandle(std_dup[i]);
+            free(wcwd); free(app_name); free(cmd_line); free(env_block);
+            set_win_err(err_buf, err_cap, "UpdateProcThreadAttribute failed", e);
+            return NULL;
+        }
+    }
+
+    STARTUPINFOEXW siex;
+    memset(&siex, 0, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(siex);
+    if (n_inherit > 0) {
+        siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdInput = std_dup[0];
+        siex.StartupInfo.hStdOutput = std_dup[1];
+        siex.StartupInfo.hStdError = std_dup[2];
+        siex.lpAttributeList = attr_list;
+    }
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    if (attr_list) flags |= EXTENDED_STARTUPINFO_PRESENT;
+    if (GetConsoleCP() == 0) flags |= CREATE_NO_WINDOW; /* caller has no console */
+    BOOL ok = CreateProcessW(app_name, cmd_line, NULL, NULL, n_inherit > 0 ? TRUE : FALSE,
+                             flags, env_block, wcwd, &siex.StartupInfo, &pi);
+    DWORD ce = ok ? 0 : GetLastError();
+
+    if (attr_list) {
+        DeleteProcThreadAttributeList(attr_list);
+        free(attr_list);
+    }
+    for (int i = 0; i < 3; i++) if (std_dup[i]) CloseHandle(std_dup[i]);
+    free(wcwd); free(app_name); free(cmd_line); free(env_block);
+
+    if (!ok) {
+        set_win_err(err_buf, err_cap, "CreateProcessW failed", ce);
+        return NULL;
+    }
+
+    HANDLE job = create_kill_job();
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = NULL;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
+    if (!p) {
+        if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
+        else TerminateProcess(pi.hProcess, 137);
+        CloseHandle(pi.hProcess);
+        set_err(err_buf, err_cap, "out of memory");
+        return NULL;
+    }
+    InitializeCriticalSection(&p->cs);
+    p->refcnt = 1;
+    p->pid = pi.dwProcessId;
+    p->h_proc = pi.hProcess;
+    p->h_job = job;
+    p->is_pty = 0;
+
+    void *handle = slot_register(p);
+    if (!handle) {
+        if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
+        else TerminateProcess(pi.hProcess, 137);
+        CloseHandle(pi.hProcess);
+        DeleteCriticalSection(&p->cs);
+        free(p);
+        set_err(err_buf, err_cap, "too many active child processes");
+        return NULL;
+    }
+    return handle;
+}
+
 void *pion_proc_pty_spawn(
     const char *const *argv, int32_t argc,
     int32_t cols, int32_t rows,
@@ -742,51 +898,12 @@ void *pion_proc_pty_spawn(
         return NULL;
     }
 
-    WCHAR **wargv = (WCHAR **)calloc((size_t)argc, sizeof(WCHAR *));
-    if (!wargv) { set_err(err_buf, err_cap, "out of memory"); return NULL; }
-    for (int32_t i = 0; i < argc; i++) {
-        wargv[i] = utf8_to_wide(argv[i]);
-        if (!wargv[i]) {
-            for (int32_t j = 0; j < i; j++) free(wargv[j]);
-            free(wargv);
-            set_err(err_buf, err_cap, "invalid UTF-8 in argv");
-            return NULL;
-        }
-    }
-
-    WCHAR *path_env = NULL, *pathext_env = NULL;
-    WCHAR *env_block = build_win_env_block(
-        env_set_keys, env_set_vals, env_set_count,
-        env_unset_keys, env_unset_count, clear_env,
-        &path_env, &pathext_env, err_buf, err_cap);
-    if (!env_block) {
-        for (int32_t i = 0; i < argc; i++) free(wargv[i]);
-        free(wargv);
+    WCHAR *app_name = NULL, *cmd_line = NULL, *env_block = NULL;
+    if (!prepare_win_launch(argv, argc, env_set_keys, env_set_vals, env_set_count,
+                            env_unset_keys, env_unset_count, clear_env,
+                            &app_name, &cmd_line, &env_block, err_buf, err_cap)) {
         return NULL;
     }
-
-    WCHAR *resolved = resolve_win_program(wargv[0], path_env, pathext_env);
-    free(path_env);
-    free(pathext_env);
-    if (!resolved) {
-        free(env_block);
-        for (int32_t i = 0; i < argc; i++) free(wargv[i]);
-        free(wargv);
-        snprintf(err_buf, (size_t)err_cap, "executable not found: %s", argv[0]);
-        return NULL;
-    }
-
-    WCHAR *app_name = NULL, *cmd_line = NULL;
-    if (!build_win_cmdline(resolved, wargv, argc, &app_name, &cmd_line)) {
-        free(resolved); free(env_block); free(app_name); free(cmd_line);
-        for (int32_t i = 0; i < argc; i++) free(wargv[i]);
-        free(wargv);
-        set_err(err_buf, err_cap, "out of memory building command line");
-        return NULL;
-    }
-    free(resolved);
-    for (int32_t i = 0; i < argc; i++) free(wargv[i]);
-    free(wargv);
 
     WCHAR *wcwd = (cwd && cwd[0] != '\0') ? utf8_to_wide(cwd) : NULL;
 
