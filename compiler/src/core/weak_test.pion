@@ -86,12 +86,157 @@ test "weak: handles never cross threads, not even with move" {
   let send_src = fn(arg : String) -> String {
     "pub fn f(ch : Channel[Strong[Int]], x : Strong[Int]) -> Unit {\n  let _ = ch.send(" + arg + ")\n}\n"
   }
-  wk_one("send", send_src("x"), "E_NOT_SEND", 2, "Channel")
-  wk_one("send move", send_src("move x"), "E_NOT_SEND", 2, "Channel")
+  wk_one("channel type", send_src("x"), "E_NOT_SEND", 1, "Channel")
+  wk_one("channel type, move", send_src("move x"), "E_NOT_SEND", 1, "Channel")
+  wk_one("mutex type", "pub fn f(m : Mutex[Array[Weak[Int]]]) -> Unit { ignore(m) }\n", "E_NOT_SEND", 1, "Mutex")
   wk_one("mutex", "pub fn f(x : Weak[Int]) -> Unit {\n  let m = Mutex::new([x])\n  ignore(m)\n}\n", "E_NOT_SEND", 2, "Mutex")
   wk_one("top-level let", "let REG : Array[Weak[Int]] = []\n", "E_NOT_SEND", 1, "visible to every thread")
   wk_one("val struct", "pub val struct V {\n  w : Weak[Int]\n}\n", "E_NOT_SEND", 2, "Weak[Int]")
   wk_ok("ImmArray on one thread", "pub fn f(x : Weak[Int]) -> Int {\n  let a : ImmArray[Weak[Int]] = [x]\n  a.length()\n}\n")
+}
+
+///|
+/// `body` inside a function that also owns `w : Weak[Int]`, `wk_fn` (named function),
+/// and takes an unknown closure, a `dyn` value and a generic value.
+fn wk_cross(body : String) -> String {
+  "trait Run { fn run(self : Self) -> Int }\n" +
+  "fn wk_fn() -> Unit { () }\n" +
+  "fn mk(w : Weak[Int]) -> () -> Unit { fn() -> Unit { ignore(w.is_alive()) } }\n" +
+  "struct Cb { f : () -> Unit }\n" +
+  "pub fn go[T](world : World, w : Weak[Int], unk : () -> Unit, dy : dyn Run, gen : T, cb : Cb) -> Unit {\n" +
+  "  let n = 3\n" +
+  "  let safe = fn() -> Unit { ignore(n) }\n" +
+  "  let safe2 = fn() -> Unit { safe() }\n" +
+  "  let bad = fn() -> Unit { ignore(w.is_alive()) }\n" +
+  "  let bad2 = fn() -> Unit { bad() }\n" +
+  "  scope(world, fn(s : Scope) -> Unit { " + body + " })\n" +
+  "  ignore(w)\n" +
+  "}\n"
+}
+
+///|
+test "weak: function values, dyn and generic values that may hide a handle stay local" {
+  let ok = [
+    "spawn(s, safe)", "spawn(s, move safe2)", "spawn(s, wk_fn)",
+    "spawn(s, fn() -> Unit { let g = move safe; g() })",
+    "let ch : Channel[() -> Unit] = Channel::new(1); let _ = ch.send(move safe)",
+    "let m = Mutex::new(move safe); m.set(wk_fn)",
+  ]
+  let bad = [
+    "spawn(s, bad)", "spawn(s, move bad2)", "spawn(s, unk)", "spawn(s, mk(w))", "spawn(s, cb.f)",
+    "spawn(s, fn() -> Unit { let g = move bad; g() })",
+    "spawn(s, fn() -> Unit { let g = move unk; g() })",
+    "spawn(s, fn() -> Unit { let g = move dy; ignore(g) })",
+    "spawn(s, fn() -> Unit { let g = move gen; ignore(g) })",
+    "spawn(s, fn() -> Unit { let g = move cb; ignore(g) })",
+    "let ch : Channel[() -> Unit] = Channel::new(1); let _ = ch.send(move bad)",
+    "let ch : Channel[() -> Unit] = Channel::new(1); let _ = ch.send(move unk)",
+    "let ch : Channel[T] = Channel::new(1); let _ = ch.send(move gen)",
+    "let ch : Channel[dyn Run] = Channel::new(1); let _ = ch.send(move dy)",
+    "let m = Mutex::new(move bad); ignore(m)", "let m = Mutex::new(gen); ignore(m)",
+    "let m = Mutex::new(dy); ignore(m)", "let m = Mutex::new(move safe); m.set(bad)",
+    "let m : Mutex[Option[() -> Unit]] = Mutex::new(None); ignore(m)",
+  ]
+  let mut i = 0
+  while i < ok.length() {
+    wk_ok(ok[i], wk_cross(ok[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < bad.length() {
+    let ds = wk_diags(wk_cross(bad[i]))
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_NOT_SEND" && ds[0].line == 11, bad[i] + ": " + js)
+    i = i + 1
+  }
+  // Without handles in the package graph the same code stays legal.
+  let plain = [
+    "pub fn a[T](ch : Channel[T], x : T) -> Unit { let _ = ch.send(move x) }\n",
+    "pub fn b(world : World, f : () -> Unit) -> Unit { scope(world, fn(s : Scope) -> Unit { spawn(s, move f) }) }\n",
+    "pub fn c[T](x : T) -> Mutex[T] { Mutex::new(x) }\n",
+    "pub fn d() -> Int { let m = Mutex::new([]); let v = m.lock(); v.push(1); m.unlock(v); 0 }\n",
+  ]
+  i = 0
+  while i < plain.length() {
+    wk_ok(plain[i], plain[i])
+    i = i + 1
+  }
+}
+
+///|
+test "weak: open Mutex / Channel element types cannot smuggle a handle" {
+  let srcs = [
+    "let m = Mutex::new([]); m.lock().push(w); ignore(m)",
+    "let m = Mutex::new(None); m.set(Some(w)); ignore(m)",
+    "let m = Mutex::new(Map([])); ignore((m, w))",
+    "let ch = Channel::new(1); ignore((ch, w))",
+  ]
+  let mut i = 0
+  while i < srcs.length() {
+    let ds = wk_diags("pub fn f(w : Weak[Int]) -> Unit {\n  " + srcs[i] + "\n}\n")
+    let js = check_result_to_json(ds)
+    assert_true(ds.length() >= 1 && ds[0].code == "E_MISSING_TYPE", srcs[i] + ": " + js)
+    i = i + 1
+  }
+  wk_ok("annotated", "pub fn f(w : Weak[Int]) -> Bool {\n  let m : Mutex[Array[Int]] = Mutex::new([])\n  m.lock().push(1)\n  w.is_alive()\n}\n")
+}
+
+///|
+test "weak: recursive generics that grow their argument terminate" {
+  wk_ok("no handle", "struct Grow[T] { v : Int, next : Option[Grow[Array[T]]] }\nlet G : Option[Grow[Int]] = None\npub fn f() -> Bool { G is None }\n")
+  wk_one("handle in another field", "struct Grow[T] { next : Option[Grow[Array[T]]], w : Option[Weak[Int]] }\nlet G : Option[Grow[Int]] = None\n", "E_NOT_SEND", 2, "visible to every thread")
+  wk_one("handle in an argument", "struct Grow[T] { next : Option[Grow[Array[T]]] }\nlet G : Option[Grow[Weak[Int]]] = None\n", "E_NOT_SEND", 2, "visible to every thread")
+}
+
+///|
+test "weak: #into converters over generic handles lower" {
+  let ssa = counted_emit(
+    "trait Len { fn len(self : Self) -> Int }\n" +
+    "impl Len for String { fn len(self : String) -> Int { self.length() } }\n" +
+    "struct Tag { n : Int }\n" +
+    "#into\npub fn Tag::from_strong[T : Len](s : Strong[T]) -> Tag { Tag::{ n: s.get().len() } }\n" +
+    "struct Tag2 { n : Int }\n" +
+    "#into\npub fn Tag2::from_weak[T : Len](w : Weak[T]) -> Tag2 { match w.upgrade() { Some(v) => Tag2::{ n: v.len() }; None => Tag2::{ n: 0 } } }\n" +
+    "fn a(into t : Tag) -> Int { t.n }\nfn b(into t : Tag2) -> Int { t.n }\n" +
+    "pub fn f(s : Strong[String]) -> Int { a(s) + b(s.downgrade()) }\n",
+  )
+  assert_true(str_contains(ssa, "$pion_"), ssa)
+}
+
+///|
+test "weak: imported aliases, index expressions and diagnostics keep the user's names" {
+  let m = rx_t_check(
+    "m",
+    "pub fn empty() -> Int { 4 }\npub let table : Int = 1\npub struct P { pub x : Int }\n",
+    [],
+  )
+  let arr = rx_t_check("arr", "pub let empty : Array[(Int) -> Int] = [fn(x) { x }]\npub let IDX : Int = 0\n", [])
+  assert_true(m.diagnostics.length() == 0 && arr.diagnostics.length() == 0, "deps")
+  let ok = fn(label : String, dep : String, cp : CheckedPackage, src : String) -> Unit {
+    let cr = rx_t_check("app", src, [imported_pkg_new(dep, cp.tc)])
+    assert_true(cr.diagnostics.length() == 0, label + ": " + check_result_to_json(cr.diagnostics))
+  }
+  ok("alias call", "m", m, "import \"m\" as Weak\npub fn f() -> Int { Weak::empty() + Weak::table }\n")
+  ok("alias index", "arr", arr, "import \"arr\" as Weak\npub fn f() -> Int { let g = Weak::empty[0]; g(1) }\n")
+  ok("alias index call", "arr", arr, "import \"arr\" as Weak\npub fn f() -> Int { Weak::empty[0](1) }\n")
+  ok("alias constant index call", "arr", arr, "import \"arr\" as Weak\nlet I : Int = 0\npub fn f() -> Int { Weak::empty[I](1) }\n")
+  let js = check_result_to_json(wk_diags("pub fn f() -> Unit {\n  let _ = Strong::new[Int](\"a\")\n}\n"))
+  assert_true(!str_contains(js, "__h"), js)
+}
+
+///|
+test "weak: handle use is part of the signature even when only bodies mention it" {
+  let plain = parse_package("p", ["p.pion"], ["pub fn f() -> Int { 1 }\npub fn a() -> Int { 1 }\npub fn b() -> Int { 1 }\npub fn c() -> Int { 1 }\n"])
+  let body = parse_package("p", ["p.pion"], ["pub fn f() -> Int { Strong::new(1).get() }\npub fn a() -> Int { 1 }\npub fn b() -> Int { 1 }\npub fn c() -> Int { 1 }\n"])
+  let own = parse_package("p", ["p.pion"], ["struct Strong { v : Int }\nfn Strong::new(v : Int) -> Strong { Strong::{ v: v } }\npub fn f() -> Int { Strong::new(1).v }\n"])
+  assert_true(pkg_handle_mask(plain) == 0 && pkg_handle_mask(body) == 1 && pkg_handle_mask(own) == 0, "masks")
+  assert_true(emit_pionsig(plain) != emit_pionsig(body) && emit_all_sigs(plain) != emit_all_sigs(body), "signatures differ")
+  let stub = emit_pion_stub(body)
+  assert_true(pkg_handle_mask(parse_package("p", ["p.pionstub"], [stub])) == 1, stub)
+  match parse_pionsig(emit_pionsig(body)) {
+    Ok(ps) => assert_true(serialize_pionsig(ps) == emit_pionsig(body), "pionsig round-trip")
+    Err(e) => assert_true(false, e)
+  }
 }
 
 ///|

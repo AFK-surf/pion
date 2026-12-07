@@ -590,6 +590,288 @@ fn packages(w : World) -> Unit {
 }
 
 ///|
+struct Inner {
+  mut y : Int
+}
+
+///|
+struct BoxS {
+  mut x : Int
+  s : Strong[Int]
+  inner : Inner
+}
+
+///|
+fn mk_box(s : Strong[Int]) -> BoxS {
+  BoxS::{ x: 0, s: s, inner: Inner::{ y: 1 } }
+}
+
+///|
+/// A block's value is written after its definition.
+fn block_value_writes(w : World) -> Unit {
+  let s = Strong::new(5)
+  let a = {
+    let b = BoxS::{ x: 0, s: s, inner: Inner::{ y: 1 } }
+    b.x = 42
+    b
+  }
+  let c = {
+    let b = mk_box(s)
+    b.x = 43
+    b.inner.y = 99
+    b
+  }
+  let mut d = mk_box(s)
+  d = {
+    let b = mk_box(s)
+    b.x = 44
+    b
+  }
+  let e = match 1 {
+    k => {
+      let b = mk_box(s)
+      b.x = 45 + k
+      b
+    }
+  }
+  show(w, "block value written", a.x == 42 && c.x == 43 && c.inner.y == 99 && d.x == 44 && e.x == 46)
+  show(w, "block value strong", a.s.get() + c.s.get() + d.s.get() + e.s.get() == 20)
+}
+
+///|
+trait GetV {
+  fn get_v(self : Self) -> Int
+}
+
+///|
+struct Cell {
+  s : Strong[Int]
+}
+
+///|
+impl GetV for Cell {
+  fn get_v(self : Cell) -> Int {
+    self.s.get()
+  }
+}
+
+///|
+fn mk_dyn(out : Array[Weak[Int]]) -> dyn GetV {
+  let s = Strong::new(7)
+  out.push(s.downgrade())
+  Cell::{ s: s }
+}
+
+///|
+fn mk_clo(out : Array[Weak[Int]]) -> () -> Int {
+  let s = Strong::new(8)
+  out.push(s.downgrade())
+  fn() -> Int { s.get() }
+}
+
+///|
+fn helper_dyn(out : Array[Weak[Int]]) -> Int {
+  let d = mk_dyn(out)
+  d.get_v()
+}
+
+///|
+fn helper_clo(out : Array[Weak[Int]]) -> Int {
+  let f = mk_clo(out)
+  f()
+}
+
+///|
+fn mk_err(out : Array[Weak[Int]], ok : Bool) -> Result[() -> Int, () -> Int] {
+  if ok { Ok(mk_clo(out)) } else { Err(mk_clo(out)) }
+}
+
+///|
+fn guard_else(out : Array[Weak[Int]], ok : Bool) -> Int {
+  guard mk_err(out, ok) is Ok(f) else {
+    return if out[out.length() - 1].is_alive() { -1 } else { 100 }
+  }
+  f()
+}
+
+///|
+fn chain_else(out : Array[Weak[Int]], n : Int) -> Int {
+  if mk_err(out, n > 0) is Ok(f) && mk_err(out, n > 1) is Ok(g) && f() == g() {
+    1
+  } else if out[out.length() - 1].is_alive() || out[out.length() - 2].is_alive() {
+    -1
+  } else {
+    2
+  }
+}
+
+///|
+/// The variable bound by the first pattern is also captured by a closure.
+fn chain_capture(out : Array[Weak[Int]], fs : Array[() -> Int], n : Int) -> Int {
+  if mk_err(out, n > 0) is Ok(f) && mk_err(out, n > 1) is Ok(g) {
+    fs.push(fn() -> Int { f() + g() })
+    (fs[0])()
+  } else if out[out.length() - 1].is_alive() || out[out.length() - 2].is_alive() {
+    -1
+  } else {
+    2
+  }
+}
+
+///|
+fn make_pair() -> (() -> Int, Weak[Int]) {
+  let s = Strong::new(7)
+  (fn() -> Int { s.get() }, s.downgrade())
+}
+
+///|
+fn hold[T](x : T, out : Array[Weak[Int]]) -> Bool {
+  let before = {
+    let y = [x]
+    y.length()
+  }
+  before == 1 && out[0].is_alive()
+}
+
+///|
+/// Closures, `dyn Trait` and generic values hide the `Strong` they hold: their
+/// release points must be the same.
+fn hidden_strong(w : World) -> Unit {
+  let out : Array[Weak[Int]] = []
+  show(w, "dyn in callee", helper_dyn(out) == 7 && !out[0].is_alive())
+  show(w, "closure in callee", helper_clo(out) == 8 && !out[1].is_alive())
+  let observed = {
+    let (read, wk) = make_pair()
+    ignore(read())
+    wk
+  }
+  show(w, "closure from tuple in block", !observed.is_alive())
+  let dummy = (Strong::new(0), Strong::new(0))
+  let mut p1 = (Strong::new(1), Strong::new(2))
+  let w1 = p1.0.downgrade()
+  let w2 = p1.1.downgrade()
+  let x = {
+    let (x1, _s2) = p1
+    p1 = dummy
+    x1
+  }
+  show(w, "tuple second element", w1.is_alive() && !w2.is_alive() && x.get() == 1)
+  let mut p3 = (3, Strong::new(4))
+  let w4 = p3.1.downgrade()
+  let y = {
+    let (y1, _s) = p3
+    p3 = (0, dummy.0)
+    y1
+  }
+  show(w, "tuple scalar value", y == 3 && !w4.is_alive())
+  let n = {
+    let f = if y == 3 { mk_clo(out) } else { fn() -> Int { 0 } }
+    let d = match y {
+      3 => mk_dyn(out)
+      _ => Cell::{ s: dummy.0 }
+    }
+    f() + d.get_v()
+  }
+  show(w, "branch results in block", n == 15 && !out[2].is_alive() && !out[3].is_alive())
+  let _ : dyn GetV = mk_dyn(out)
+  let _ : () -> Int = mk_clo(out)
+  show(w, "discarded hidden", !out[4].is_alive() && !out[5].is_alive())
+  show(w, "guard else", guard_else(out, false) == 100 && guard_else(out, true) == 8)
+  show(w, "is chain else", chain_else(out, 2) == 1 && chain_else(out, 1) == 2)
+  let cs : Array[() -> Int] = []
+  show(w, "is chain captured", chain_capture(out, cs, 1) == 2 && chain_capture(out, cs, 2) == 16)
+  let captured = out[out.length() - 1]
+  show(w, "captured alive", captured.is_alive() && (cs[0])() == 16)
+  cs.clear()
+  show(w, "captured released", !captured.is_alive())
+  let fs = [mk_clo(out)]
+  let last = out[out.length() - 1]
+  show(w, "indexed call", (fs[0])() == 8)
+  let r = (fs[0])()
+  fs.clear()
+  show(w, "indexed closure", r == 8 && !last.is_alive())
+  let one : Array[Weak[Int]] = []
+  let keep = mk_clo(one)
+  show(w, "generic holder", hold(keep, one))
+}
+
+///|
+trait Len {
+  fn len(self : Self) -> Int
+}
+
+///|
+impl Len for String {
+  fn len(self : String) -> Int {
+    self.length()
+  }
+}
+
+///|
+struct Tag {
+  n : Int
+}
+
+///|
+#into
+fn Tag::from_strong[T : Len](s : Strong[T]) -> Tag {
+  Tag::{ n: s.get().len() }
+}
+
+///|
+struct Mark {
+  n : Int
+}
+
+///|
+#into
+fn Mark::from_weak[T : Len](w : Weak[T]) -> Mark {
+  match w.upgrade() {
+    Some(v) => Mark::{ n: v.len() }
+    None => Mark::{ n: -1 }
+  }
+}
+
+///|
+fn tag_n(into t : Tag) -> Int {
+  t.n
+}
+
+///|
+fn mark_n(into m : Mark) -> Int {
+  m.n
+}
+
+///|
+fn converters(w : World) -> Unit {
+  let s = Strong::new("four")
+  show(w, "#into handles", tag_n(s) == 4 && mark_n(s.downgrade()) == 4 && mark_n(Weak::empty[String]()) == -1)
+}
+
+///|
+/// Closures known not to capture a handle still run on other threads.
+fn threads(w : World) -> Unit {
+  let n = AtomicInt::new(0)
+  let add = fn() -> Unit { ignore(n.fetch_add(5)) }
+  let twice = fn() -> Unit {
+    add()
+    add()
+  }
+  let ch : Channel[() -> Unit] = Channel::new(1)
+  let sent = ch.send(move add)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, twice)
+    spawn(s, fn() -> Unit {
+      match (move ch).recv() {
+        Some(f) => f()
+        None => ()
+      }
+    })
+  })
+  show(w, "plain closures cross threads", sent && n.load() == 15)
+}
+
+///|
 #render_thread
 fn on_render(s : Strong[Int], w : Weak[Int]) -> Int {
   let local = Strong::new(1)
@@ -614,6 +896,10 @@ pub fn main(world : World) -> Int {
   generics(world)
   generic_bodies(world)
   packages(world)
+  block_value_writes(world)
+  hidden_strong(world)
+  converters(world)
+  threads(world)
   let rs = Strong::new[Int](20)
   show(world, "render_thread", on_render(rs, rs.downgrade()) == 41)
   let d1 = rs.downgrade()

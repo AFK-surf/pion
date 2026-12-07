@@ -919,8 +919,8 @@ fn lb_retarget(b : LB, n : String, dest : String, assign : Bool) -> Bool {
   let mut at = cur.length() - 1
   while at > 0 {
     let skip = match cur[at] {
-      LSAssign(d, v) => d != dest && !l_expr_mentions(v, n)
-      LSSetField(d, _, _, _, v) => d != dest && !l_expr_mentions(v, n)
+      LSAssign(d, v) => d != dest && d != n && !l_expr_mentions(v, n)
+      LSSetField(d, _, _, _, v) => d != dest && d != n && !l_expr_mentions(v, n)
       _ => false
     }
     if !skip {
@@ -1690,13 +1690,13 @@ fn lb_expr(b : LB, e : Expr) -> LExpr {
       LPure("Pion.StringBuilder.to_string", [LVar(sb, TStringBuilder)], TString)
     }
     EAs(inner, _, sp) =>
-      if b.g.pir_mode {
+      if weak_index_call(b.tc, e) is Some(call) { lb_expr(b, call) } else if b.g.pir_mode {
         let rty = lb_expr_ty(b, e)
         let iv = lb_expr(b, inner)
         let ity = l_expr_ty(iv)
         if ty_is_cast_scalar(ity) && ty_is_cast_scalar(rty) {
           LPure("Pion.Cast", [iv], rty)
-        } else if rty is TDynTrait(_) {
+        } else if rty is TDynTrait(_) || rty is TStrong(_) || rty is TWeak(_) {
           lb_refine_empty_init(iv, rty)
         } else {
           lb_err(b, sp, "`as` conversions are not extractable", "as")
@@ -2839,6 +2839,10 @@ fn l_match_ty_params(pat : Ty, conc : Ty, subst : Map[String, Ty]) -> Unit {
         }
         _ => ()
       }
+    TStrong(a) => match conc { TStrong(c) => l_match_ty_params(a, c, subst); _ => () }
+    TWeak(a) => match conc { TWeak(c) => l_match_ty_params(a, c, subst); _ => () }
+    TChannel(a) => match conc { TChannel(c) => l_match_ty_params(a, c, subst); _ => () }
+    TMutex(a) => match conc { TMutex(c) => l_match_ty_params(a, c, subst); _ => () }
     _ => ()
   }
 }
@@ -4555,6 +4559,8 @@ enum LCode {
   /// Wraps a match arm body's value in `Some(v)` (or `true` for `Unit`) for
   /// guard-with-`is` dispatch without duplicating the fallback `rest`.
   LCWrapSome(LCode, Ty)
+  /// Clears the temporaries and the locals from this scope depth on first (`weak.pion`).
+  LCRelease(Array[(String, Ty)], Int, LCode)
 }
 
 ///|
@@ -4583,6 +4589,7 @@ fn lb_code_block(b : LB, code : LCode, ty : Ty) -> LBlock {
       }
     }
     LCValue(v) => if want { Some(v) } else { None }
+    LCRelease(rel, depth, inner) => lb_released_code(b, rel, depth, inner, ty)
     LCEmpty => None
     LCRest(ss, i) => lb_stmts(b, ss, i, want)
     LCCond(c, t, f) => {
@@ -4665,16 +4672,19 @@ fn lb_cond_branch(b : LB, cond : Expr, then_c : LCode, else_c : LCode, ty : Ty) 
         return lb_cond_branch(b, l, LCCond(r, then_c, else_c), else_c, ty)
       }
     EIs(x, pat, _) => {
+      let mark0 = lb_cur(b).length()
       let sv0 = lb_expr(b, x)
       let sv = lb_atom(b, sv0)
+      let rel = lb_else_releases(b, mark0)
+      let mark = lb_cur(b).length()
       let st = l_expr_ty(sv)
       let dest = if want { lb_temp(b, ty) } else { "" }
       let arms : Array[LMArm] = [
-        LMArm::{ pat: pat, guard_e: None, code: then_c, span: EMPTY_SPAN, or_group: 0 },
-        LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: else_c, span: EMPTY_SPAN, or_group: 0 },
+        LMArm::{ pat: pat, guard_e: None, code: l_then_releasing(b, then_c, rel, b.scopes.length()), span: EMPTY_SPAN, or_group: 0 },
+        LMArm::{ pat: PWild(expr_span(x)), guard_e: None, code: if rel.length() == 0 { else_c } else { l_else_releasing(else_c, rel, b.scopes.length()) }, span: EMPTY_SPAN, or_group: 0 },
       ]
       lb_match_arms(b, sv, st, arms, 0, dest, ty)
-      return if want { LVar(dest, ty) } else { l_unit() }
+      return lb_scoped(b, mark, if want { Some(LVar(dest, ty)) } else { None }, ty).unwrap_or(l_unit())
     }
     _ => ()
   }
@@ -5835,12 +5845,9 @@ fn lb_match(b : LB, scrut : Expr, arms : Array[MatchArm], ty : Ty) -> LExpr {
   }
   let want = l_wants_value(ty)
   let dest = if want { lb_temp(b, ty) } else { "" }
+  let mark = lb_cur(b).length()
   lb_match_arms(b, sv, st, marms, 0, dest, ty)
-  if want {
-    LVar(dest, ty)
-  } else {
-    l_unit()
-  }
+  lb_scoped(b, mark, if want { Some(LVar(dest, ty)) } else { None }, ty).unwrap_or(l_unit())
 }
 
 ///|
@@ -6400,7 +6407,7 @@ fn lg_collect_map_key_tparams(t : Ty, tps : Array[String], out : Array[String]) 
       lg_collect_map_key_tparams(k, tps, out)
       lg_collect_map_key_tparams(v, tps, out)
     }
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => lg_collect_map_key_tparams(e, tps, out)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => lg_collect_map_key_tparams(e, tps, out)
     TResult(a, b) => {
       lg_collect_map_key_tparams(a, tps, out)
       lg_collect_map_key_tparams(b, tps, out)
@@ -6903,7 +6910,7 @@ pub fn l_key_pkg(key : String) -> String {
 /// Packages a type mentions.
 fn l_ty_pkgs(t : Ty, out : Array[String]) -> Unit {
   match t {
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) => l_ty_pkgs(e, out)
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) => l_ty_pkgs(e, out)
     TResult(a, c) | TMap(a, c) => {
       l_ty_pkgs(a, out)
       l_ty_pkgs(c, out)
@@ -7158,7 +7165,7 @@ fn lg_collect_ty_tparams(t : Ty, allowed : Array[String], out : Array[String]) -
       } else {
         false
       }
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) =>
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
       lg_collect_ty_tparams(e, allowed, out)
     TResult(a, b) | TMap(a, b) => {
       let c1 = lg_collect_ty_tparams(a, allowed, out)

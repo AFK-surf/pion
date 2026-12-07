@@ -62,6 +62,19 @@ PION_STRICT_STUB=1 "$PIONC" build -o "$TMP_DIR/app_stub" "$P/app"
 check_out "strict stubs" "$TMP_DIR/stub.txt"
 grep -q 'Weak\[Tree\]' "$PION_CACHE_DIR"/sig/*.pionsig || fail ".pionsig lacks Weak[Tree]"
 
+# 2a. Import aliases named `Strong` / `Weak` win over the built-ins.
+for FLAG in "" --release; do
+  "$PIONC" build $FLAG -o "$TMP_DIR/aliased" "$P/aliased"
+  GOT="$("$TMP_DIR/aliased")"
+  [ "$GOT" = "176" ] || fail "aliased $FLAG printed '$GOT'"
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build $FLAG --target wasm32 -o "$TMP_DIR/aliased.wasm" "$P/aliased"
+    GOT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/aliased.wasm")"
+    [ "$GOT" = "176" ] || fail "aliased wasm32 $FLAG printed '$GOT'"
+  fi
+done
+echo "p_weak_ref import aliases ok"
+
 # 3. ASan + LSan.
 CC_BIN="${CC:-cc}"
 ASAN_LIB="${PION_ASAN_RT_LIB:-}"
@@ -99,7 +112,7 @@ grep -q 'pub tag' "$P/wcore/src/lib.pion" || fail "layout edit did not apply"
 check_out "rebuild after a wcore layout edit" "$TMP_DIR/layout.txt"
 
 # 4. Tooling.
-FMT="$("$PIONC" fmt --check --json "$DIR/wcore" "$DIR/wfacade" "$DIR/app" || :)"
+FMT="$("$PIONC" fmt --check --json "$DIR/wcore" "$DIR/wfacade" "$DIR/app" "$DIR/handlers" "$DIR/aliased" || :)"
 printf '%s' "$FMT" | grep -q '"ok":true' || fail "fmt --check: $FMT"
 for K in wcore wfacade app; do
   LINT="$("$PIONC" lint --json "$DIR/$K" || :)"
@@ -125,4 +138,17 @@ pub fn main(world : World) -> Int {
 PION
 NEG="$("$PIONC" check --json "$TMP_DIR/neg.pion" || :)"
 printf '%s' "$NEG" | grep -q '"code":"E_NOT_SEND"' || fail "spawn with move: $NEG"
+# `neg <label> <code> <statements>`: rejected by `check`, with `w : Weak[Int]` in scope.
+neg() {
+  printf 'pub fn main(world : World) -> Int {\n  let s = Strong::new(1)\n  let w = s.downgrade()\n  %s\n  0\n}\n' "$3" > "$TMP_DIR/neg.pion"
+  NEG="$("$PIONC" check --json "$TMP_DIR/neg.pion" || :)"
+  printf '%s' "$NEG" | grep -q "\"code\":\"$2\"" || fail "neg $1 expected $2: $NEG"
+  if "$PIONC" build -o "$TMP_DIR/neg" "$TMP_DIR/neg.pion" > "$TMP_DIR/neg.log" 2>&1; then fail "neg $1 built"; fi
+  if grep -q 'ICE' "$TMP_DIR/neg.log"; then fail "neg $1 reached the backend: $(cat "$TMP_DIR/neg.log")"; fi
+}
+neg closure_var E_NOT_SEND 'let f = fn() -> Unit { ignore(w.is_alive()) }; scope(world, fn(c : Scope) -> Unit { spawn(c, f) })'
+neg closure_move E_NOT_SEND 'let f = fn() -> Unit { ignore(w.is_alive()) }; let ch : Channel[() -> Unit] = Channel::new(1); ignore(ch.send(move f))'
+neg mutex_push E_MISSING_TYPE 'let m = Mutex::new([]); m.lock().push(w); scope(world, fn(c : Scope) -> Unit { spawn(c, fn() -> Unit { ignore(m.lock().length()) }) })'
+neg mutex_set E_MISSING_TYPE 'let m = Mutex::new(None); m.set(Some(w)); scope(world, fn(c : Scope) -> Unit { spawn(c, fn() -> Unit { ignore(m.lock()) }) })'
+neg channel_type E_NOT_SEND 'let ch : Channel[Weak[Int]] = Channel::new(1); ignore(ch.send(move w))'
 echo "p_weak_ref: all ok"

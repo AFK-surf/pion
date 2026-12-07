@@ -826,8 +826,10 @@ pub struct TypeChecker {
   /// Memo of `lg_decl_holds_strong` for this package's structs and enums, and of
   /// `lg_uses_handles` under `""`.
   holds_strong : Map[String, Bool]
-  /// Some type or call checked in this package named `Strong` / `Weak`.
-  mut uses_handles : Bool
+  /// `let` span -> `CROSS_*` class of the closure literal it binds.
+  closure_cross : Map[Int64, Int]
+  /// The package's source uses the built-in `Strong` / `Weak` (`pkg_handle_mask`).
+  uses_handles : Bool
   /// `span_idx(call span)` -> for each resolved parameter slot, the index of
   /// the written argument that fills it (-1: default value / implicit `None`).
   call_arg_order : Map[Int64, Array[Int]]
@@ -7156,11 +7158,11 @@ fn resolve_type_expr(
       }
       if name == "Channel" {
         let elem = if rargs.length() >= 1 { rargs[0] } else { TError }
-        return TChannel(elem)
+        return if check_weak_stays_local(tc, elem, sp, "`Channel` cannot carry this type") { TError } else { TChannel(elem) }
       }
       if name == "Mutex" {
         let elem = if rargs.length() >= 1 { rargs[0] } else { TError }
-        return TMutex(elem)
+        return if check_weak_stays_local(tc, elem, sp, "`Mutex` cannot guard this type") { TError } else { TMutex(elem) }
       }
       if tc_is_weak_builtin_name(tc, name) {
         return resolve_weak_type(tc, name, rargs, sp)
@@ -13758,6 +13760,7 @@ fn check_let(
     None => hint
   }
   let init_diag_mark = tc.diagnostics.length()
+  note_closure_let(tc, env, init, is_mut, sp)
   let init_ty = check_expr(tc, env, init, exp)
   let init_had_err = tc_has_err_since(tc, init_diag_mark)
   let mut final_ty = match ann_opt {
@@ -24710,7 +24713,7 @@ fn check_method_call(
               "send a value of type `" + ty_to_string(elem) + "`",
             )
           }
-          if !check_weak_stays_local(tc, aty, expr_span(arg), "cannot send this value over `Channel`") &&
+          if !check_cross_class(tc, expr_cross_class(tc, env, arg, aty), aty, expr_span(arg), "cannot send this value over `Channel`") &&
             !is_explicit_move &&
             !is_send_ty(tc, aty, []) {
             tc_err(
@@ -24773,6 +24776,7 @@ fn check_method_call(
       if method_name == "set" {
         if args.length() >= 1 {
           let aty = check_expr(tc, env, args[0], Some(elem))
+          let _ = check_mutex_value(tc, env, args[0], aty)
           if !ty_compat(elem, aty) {
             tc_err(
               tc,
@@ -29021,10 +29025,12 @@ fn check_expr_inner(
                 )
               }
             }
-            return match expected {
+            let chan_ty = match expected {
               Some(TChannel(e)) => TChannel(e)
               _ => TChannel(TError)
             }
+            check_shared_new(tc, chan_ty, sp, "Channel")
+            return chan_ty
           }
           if qual == "Mutex" && mem == "new" {
             let had_named = check_builtin_no_named_args(tc, env, args, "Mutex::new")
@@ -29066,7 +29072,9 @@ fn check_expr_inner(
               Some(e) if ty_has_unresolved(vty) && !ty_has_unresolved(e) && ty_compat(e, vty) => e
               _ => vty
             }
-            let _ = check_weak_stays_local(tc, final_inner, expr_span(args[0]), "cannot put this value in a `Mutex`")
+            if !had_named && !check_mutex_value(tc, env, args[0], final_inner) {
+              check_shared_new(tc, TMutex(final_inner), sp, "Mutex")
+            }
             return TMutex(final_inner)
           }
           if is_weak_static_path(qual, mem) && tc_is_weak_builtin_name(tc, qual) {
@@ -30977,7 +30985,9 @@ fn check_expr_inner(
             match env_lookup(env, cap.name) {
               Some(b) => {
                 checked.set(cap.name, true)
-                if check_weak_stays_local(tc, b.ty, cap.span, "cannot capture `" + cap.name + "` inside `spawn`") {
+                let cls = binding_cross_class(tc, b)
+                if (cls == CROSS_HANDLE || cap.is_moved) &&
+                  check_cross_class(tc, cls, b.ty, cap.span, "cannot capture `" + cap.name + "` inside `spawn`") {
                   ()
                 } else if cap.is_moved {
                   // Linear ownership transfer into spawned thread is allowed;
@@ -31062,17 +31072,24 @@ fn check_expr_inner(
             ci = ci + 1
           }
         }
-        _ => ()
+        _ => {
+          let fty = TFn([], TUnit)
+          let _ = check_cross_class(tc, expr_cross_class(tc, env, f_expr, fty), fty, expr_span(f_expr), "cannot run this function on another thread")
+        }
       }
       let _ = check_expr(tc, env, f_expr, Some(TFn([], TUnit)))
       TUnit
     }
     EAs(inner, target, sp) => {
+      match weak_index_call(tc, expr) {
+        Some(call) => return check_expr(tc, env, call, expected)
+        None => ()
+      }
       let rty = resolve_type_expr(tc, target, env.type_params)
       match rty {
         TDynTrait(_) => check_expr(tc, env, inner, Some(rty))
         _ => {
-          let ity = check_expr(tc, env, inner, None)
+          let ity = check_expr(tc, env, inner, if rty is TStrong(_) || rty is TWeak(_) { Some(rty) } else { None })
           let rty_err = match rty {
             TError => true
             _ => false
@@ -31976,7 +31993,8 @@ fn check_package_with_imports_mapped_plan_qt(
     call_targets: Map([]),
     call_type_args: Map([]),
     holds_strong: Map([]),
-    uses_handles: false,
+    closure_cross: Map([]),
+    uses_handles: pkg_handle_mask(pkg) != 0,
     call_arg_order: Map([]),
     mut_recv_calls: Map([]),
     record_analyze: record_analyze,

@@ -135,7 +135,7 @@ pub fn main() -> String {
 
 ### E_NOT_SEND
 
-A `spawn` closure captures a mutable or non-`Send` local variable, which would cause a data race across OS threads. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)` or transfer ownership with `move`. `Strong[T]` / `Weak[T]` handles belong to one thread: they are rejected in `spawn`, `Channel::send`, `Mutex::new` and top-level `let`, `move` or not.
+A `spawn` closure captures a mutable or non-`Send` local variable, which would cause a data race across OS threads. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)` or transfer ownership with `move`. `Strong[T]` / `Weak[T]` handles belong to one thread: they are rejected in `spawn`, `Channel`, `Mutex` and top-level `let`, `move` or not, and in packages that use them so are closures, `dyn Trait` and generic values that may hide one, unless the closure is a known literal that captures none.
 
 ```pion before
 pub fn run(world : World) -> Unit {
