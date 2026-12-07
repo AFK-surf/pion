@@ -576,6 +576,8 @@ struct LB {
   fn_name : String
   mut scopes : Array[Map[String, String]]
   used : Map[String, Bool]
+  mut next_t : Int
+  next_k : Map[String, Int]
   var_tys : Map[String, Ty]
   var_spans : Map[String, Span]
   mut_locals : Map[String, Bool]
@@ -607,6 +609,8 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     fn_name: fn_name,
     scopes: scopes,
     used: Map([]),
+    next_t: 0,
+    next_k: Map([]),
     var_tys: Map([]),
     var_spans: Map([]),
     mut_locals: Map([]),
@@ -763,12 +767,19 @@ fn lb_refine_ctor_args(b : LB, ty : Ty, v : String, args : Array[LExpr]) -> Arra
 
 ///|
 fn lb_fresh(b : LB, base : String) -> String {
-  let mut name = base
-  let mut k = 1
-  while b.used.contains(name) {
-    name = base + "_" + k.to_string()
-    k = k + 1
+  if base == "__t" {
+    let mut k = b.next_t
+    let mut name = if k == 0 { "__t" } else { "__t_" + k.to_string() }
+    while b.used.contains(name) { k = k + 1; name = "__t_" + k.to_string() }
+    b.next_t = k + 1
+    b.used.set(name, true)
+    return name
   }
+  if !b.used.contains(base) { b.used.set(base, true); return base }
+  let mut k = b.next_k.get(base).unwrap_or(1)
+  let mut name = base + "_" + k.to_string()
+  while b.used.contains(name) { k = k + 1; name = base + "_" + k.to_string() }
+  b.next_k.set(base, k + 1)
   b.used.set(name, true)
   name
 }
@@ -1903,6 +1914,8 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     fn_name: b.fn_name,
     scopes: [Map([])],
     used: b.used,
+    next_t: b.next_t,
+    next_k: b.next_k,
     var_tys: b.var_tys,
     var_spans: b.var_spans,
     mut_locals: Map([]),
@@ -1944,6 +1957,7 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     b.aborted = true
     return l_unit()
   }
+  b.next_t = sub.next_t
   let cbody = lb_close(sub, tail)
   LClosure(lparams, rty, captures, cbody, sp, fn_ty)
 }
@@ -5021,29 +5035,29 @@ fn l_lpat_covers_all(b : LB, p : LPat) -> Bool {
 }
 
 ///|
-/// Enumerates all constructors `(enum_key, variant_name, instantiated_field_tys)`
-/// for a finite sum type (`Bool`, `Option`, `Result`, or a known non-empty enum).
-/// Returns `[]` for non-sum or unknown types.
-fn l_type_all_ctors(b : LB, st : Ty) -> Array[(String, String, Array[Ty])] {
+/// Instantiates the field types of a single constructor `(ek, vn)` of `st`
+/// without allocating or qualifying sibling variants.
+fn l_type_ctor_field_tys(b : LB, st : Ty, ek : String, vn : String) -> Array[Ty] {
   match st {
-    TBool => [("Bool", "true", []), ("Bool", "false", [])]
-    TOption(e) => [("Option", "None", []), ("Option", "Some", [e])]
-    TResult(o, er) => [("Result", "Ok", [o]), ("Result", "Err", [er])]
-    TEnum(gname, args) =>
+    TOption(e) if ek == "Option" && vn == "Some" => [e]
+    TResult(o, _) if ek == "Result" && vn == "Ok" => [o]
+    TResult(_, er) if ek == "Result" && vn == "Err" => [er]
+    TEnum(gname, args) if gname == ek =>
       match lg_enum(b.g, gname) {
         Some(ei) => {
-          let out : Array[(String, String, Array[Ty])] = []
-          let qp = split_qual_name(gname)
+          let out : Array[Ty] = []
           let mut i = 0
           while i < ei.variants.length() {
             let v = ei.variants[i]
-            let tys : Array[Ty] = []
-            let mut j = 0
-            while j < v.field_tys.length() {
-              tys.push(l_inst(ei.decl.type_params, args, l_gq_ty(qp.prefix, v.field_tys[j])))
-              j = j + 1
+            if v.name == vn {
+              let qp = split_qual_name(gname)
+              let mut j = 0
+              while j < v.field_tys.length() {
+                out.push(l_inst(ei.decl.type_params, args, l_gq_ty(qp.prefix, v.field_tys[j])))
+                j = j + 1
+              }
+              break
             }
-            out.push((gname, v.name, tys))
             i = i + 1
           }
           out
@@ -5263,72 +5277,63 @@ fn l_matrix_useful(b : LB, tys : Array[Ty], rows : Array[Array[LPat]], vec : Arr
   }
   match l_lpat_ctor_name(p0) {
     Some((ek, vn, ps)) => {
-      let ctors = l_type_all_ctors(b, t0)
-      let mut arg_tys : Array[Ty] = []
-      let mut ci = 0
-      while ci < ctors.length() {
-        let (cek, cvn, ctys) = ctors[ci]
-        if cek == ek && cvn == vn {
-          arg_tys = ctys
-          break
-        }
-        ci = ci + 1
-      }
       let arity = ps.length()
-      let atys = if arg_tys.length() == arity {
-        arg_tys
-      } else {
+      let srows = l_spec_rows_ctor(rows, ek, vn, arity)
+      if srows.length() == 0 { return true }
+      let arg_tys = if arity == 0 { [] } else { l_type_ctor_field_tys(b, t0, ek, vn) }
+      let atys = if arg_tys.length() == arity { arg_tys } else {
         let fill : Array[Ty] = []
         let mut fi = 0
-        while fi < arity {
-          fill.push(TError)
-          fi = fi + 1
-        }
+        while fi < arity { fill.push(TError); fi = fi + 1 }
         fill
       }
-      return l_matrix_useful(
-        b,
-        l_concat_tys(atys, tys, 1),
-        l_spec_rows_ctor(rows, ek, vn, arity),
-        l_concat_lpats(ps, vec, 1),
-      )
+      return l_matrix_useful(b, l_concat_tys(atys, tys, 1), srows, l_concat_lpats(ps, vec, 1))
     }
     None => ()
   }
-  // `p0` is wildcard/var. Check whether column 0 of `rows` contains a complete
-  // signature of constructors for `t0`.
-  let ctors = l_type_all_ctors(b, t0)
-  if ctors.length() > 0 {
+  // `p0` is wildcard/var. Check constructor completeness before instantiating
+  // variant field types (avoiding work on partial matches).
+  let ctor_names : Array[(String, String)] = match t0 {
+    TBool if rows.length() >= 2 => [("Bool", "true"), ("Bool", "false")]
+    TOption(_) if rows.length() >= 2 => [("Option", "None"), ("Option", "Some")]
+    TResult(_, _) if rows.length() >= 2 => [("Result", "Ok"), ("Result", "Err")]
+    TEnum(gname, _) =>
+      match lg_enum(b.g, gname) {
+        Some(ei) if ei.variants.length() > 0 && rows.length() >= ei.variants.length() => {
+          let ns : Array[(String, String)] = []
+          let mut ci = 0
+          while ci < ei.variants.length() { ns.push((gname, ei.variants[ci].name)); ci = ci + 1 }
+          ns
+        }
+        _ => []
+      }
+    _ => []
+  }
+  if ctor_names.length() > 0 {
     let mut complete = true
     let mut ci = 0
-    while ci < ctors.length() {
-      let (cek, cvn, _) = ctors[ci]
+    while ci < ctor_names.length() {
+      let (cek, cvn) = ctor_names[ci]
       let mut seen = false
       let mut ri = 0
       while ri < rows.length() {
         match l_lpat_ctor_name(rows[ri][0]) {
-          Some((rek, rvn, _)) => if rek == cek && rvn == cvn { seen = true; break }
-          None => ()
+          Some((rek, rvn, _)) if rek == cek && rvn == cvn => { seen = true; break }
+          _ => ()
         }
         ri = ri + 1
       }
-      if !seen {
-        complete = false
-        break
-      }
+      if !seen { complete = false; break }
       ci = ci + 1
     }
     if complete {
       ci = 0
-      while ci < ctors.length() {
-        let (cek, cvn, ctys) = ctors[ci]
+      while ci < ctor_names.length() {
+        let (cek, cvn) = ctor_names[ci]
+        let ctys = l_type_ctor_field_tys(b, t0, cek, cvn)
         let arity = ctys.length()
-        if l_matrix_useful(
-          b,
-          l_concat_tys(ctys, tys, 1),
-          l_spec_rows_ctor(rows, cek, cvn, arity),
-          l_concat_lpats(l_wild_lpats(arity), vec, 1),
-        ) {
+        let srows = l_spec_rows_ctor(rows, cek, cvn, arity)
+        if l_matrix_useful(b, l_concat_tys(ctys, tys, 1), srows, l_concat_lpats(l_wild_lpats(arity), vec, 1)) {
           return true
         }
         ci = ci + 1

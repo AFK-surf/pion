@@ -1120,54 +1120,31 @@ fn pir_get_agg_noescape_mask(g : QbeGen, lg : LG, callee_key : String) -> Int64 
 }
 
 ///|
-fn pir_bump_def_count(counts : Map[String, Int], name : String) -> Unit {
-  if name.length() > 0 {
+fn pir_bump_def_count(counts : Map[String, Int], filter : Map[String, Bool], name : String) -> Unit {
+  if name.length() > 0 && filter.contains(name) {
     counts.set(name, counts.get(name).unwrap_or(0) + 1)
   }
 }
 
 ///|
-fn pir_bump_pat_def_counts(p : LPat, counts : Map[String, Int]) -> Unit {
-  let pvs : Array[String] = []
-  pir_collect_pat_vars(p, pvs)
-  let mut i = 0
-  while i < pvs.length() {
-    pir_bump_def_count(counts, pvs[i])
-    i = i + 1
-  }
-}
-
-///|
-/// Pass 1 (`O(|blk|)`): collect all immutable stack-aggregate candidates and
-/// count definitions per name (so shadowed names are conservatively skipped).
+/// Pass 1 (`O(|blk|)`): collect all immutable stack-aggregate candidates without
+/// allocating a full-function `def_counts` map.
 fn pir_collect_agg_cands_pass1(
   g : QbeGen,
   blk : LBlock,
   mut_vars : Map[String, Bool],
-  def_counts : Map[String, Int],
   cand_order : Array[String],
   cand_set : Map[String, Bool],
 ) -> Unit {
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
-      LSLet(n, _, e) => {
-        pir_bump_def_count(def_counts, n)
-        if !mut_vars.contains(n) && pir_can_stack_alloc_agg(g, e) && !cand_set.contains(n) {
+      LSLet(n, _, e) =>
+        if n.length() > 0 && !mut_vars.contains(n) && pir_can_stack_alloc_agg(g, e) && !cand_set.contains(n) {
           cand_set.set(n, true)
           cand_order.push(n)
         }
-      }
-      LSLetTuple(ns, _, _) => {
-        let mut j = 0
-        while j < ns.length() {
-          pir_bump_def_count(def_counts, ns[j])
-          j = j + 1
-        }
-      }
-      LSAssign(n, _) => pir_bump_def_count(def_counts, n)
-      LSCall(dest, ty, callee, args, mut_outs, is_assign, _) => {
-        pir_bump_def_count(def_counts, dest)
+      LSCall(dest, ty, callee, args, _, is_assign, _) =>
         if !is_assign &&
           dest.length() > 0 &&
           !mut_vars.contains(dest) &&
@@ -1201,28 +1178,19 @@ fn pir_collect_agg_cands_pass1(
             _ => ()
           }
         }
-        let mut j = 0
-        while j < mut_outs.length() {
-          pir_bump_def_count(def_counts, mut_outs[j])
-          j = j + 1
-        }
+      LSIf(_, tb, eb, _, _) => {
+        pir_collect_agg_cands_pass1(g, tb, mut_vars, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, eb, mut_vars, cand_order, cand_set)
       }
-      LSIf(_, tb, eb, dest, _) => {
-        pir_bump_def_count(def_counts, dest)
-        pir_collect_agg_cands_pass1(g, tb, mut_vars, def_counts, cand_order, cand_set)
-        pir_collect_agg_cands_pass1(g, eb, mut_vars, def_counts, cand_order, cand_set)
-      }
-      LSMatch(_, _, arms, dest, _) => {
-        pir_bump_def_count(def_counts, dest)
+      LSMatch(_, _, arms, _, _) => {
         let mut j = 0
         while j < arms.length() {
-          pir_bump_pat_def_counts(arms[j].pat, def_counts)
-          pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, def_counts, cand_order, cand_set)
+          pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, cand_order, cand_set)
           j = j + 1
         }
       }
       LSLoop(body) =>
-        pir_collect_agg_cands_pass1(g, body, mut_vars, def_counts, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, body, mut_vars, cand_order, cand_set)
       _ => ()
     }
     i = i + 1
@@ -1455,12 +1423,55 @@ fn pir_collect_noescape_local_aggs(
   mut_vars : Map[String, Bool],
 ) -> Map[String, Bool] {
   let out : Map[String, Bool] = Map([])
-  let def_counts : Map[String, Int] = Map([])
   let cand_order : Array[String] = []
   let raw_cands : Map[String, Bool] = Map([])
-  pir_collect_agg_cands_pass1(g, blk, mut_vars, def_counts, cand_order, raw_cands)
-  if cand_order.length() == 0 {
-    return out
+  pir_collect_agg_cands_pass1(g, blk, mut_vars, cand_order, raw_cands)
+  if cand_order.length() == 0 { return out }
+  let def_counts : Map[String, Int] = Map([])
+  let blk_work : Array[LBlock] = [blk]
+  let pat_work : Array[LPat] = []
+  while blk_work.length() > 0 {
+    match blk_work.pop() {
+      Some(cur) => {
+        let mut si = 0
+        while si < cur.stmts.length() {
+          match cur.stmts[si] {
+            LSLet(n, _, _) | LSAssign(n, _) => pir_bump_def_count(def_counts, raw_cands, n)
+            LSLetTuple(ns, _, _) => {
+              let mut j = 0
+              while j < ns.length() { pir_bump_def_count(def_counts, raw_cands, ns[j]); j = j + 1 }
+            }
+            LSCall(dest, _, _, _, mut_outs, _, _) => {
+              pir_bump_def_count(def_counts, raw_cands, dest)
+              let mut j = 0
+              while j < mut_outs.length() { pir_bump_def_count(def_counts, raw_cands, mut_outs[j]); j = j + 1 }
+            }
+            LSIf(_, tb, eb, dest, _) => {
+              pir_bump_def_count(def_counts, raw_cands, dest); blk_work.push(eb); blk_work.push(tb)
+            }
+            LSMatch(_, _, arms, dest, _) => {
+              pir_bump_def_count(def_counts, raw_cands, dest)
+              let mut j = arms.length() - 1
+              while j >= 0 { pat_work.push(arms[j].pat); blk_work.push(arms[j].body); j = j - 1 }
+            }
+            LSLoop(body) => blk_work.push(body)
+            _ => ()
+          }
+          si = si + 1
+        }
+        while pat_work.length() > 0 {
+          match pat_work.pop() {
+            Some(LPVar(pn, _)) => pir_bump_def_count(def_counts, raw_cands, pn)
+            Some(LPCtor(_, _, ps)) | Some(LPTuple(ps)) | Some(LPOr(ps)) => {
+              let mut pi = 0
+              while pi < ps.length() { pat_work.push(ps[pi]); pi = pi + 1 }
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
   }
   let cands : Map[String, Bool] = Map([])
   let active_order : Array[String] = []
