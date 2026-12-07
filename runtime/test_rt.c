@@ -4845,7 +4845,7 @@ static void test_utf8_paths_and_embedded_nul(int argc, char **argv) {
 #else
     assert(pion_cli_is_windows() == 0);
 #endif
-#if defined(__linux__) && !defined(PION_TEST_HAS_SAN) && defined(__x86_64__)
+#if defined(__linux__) && defined(__x86_64__)
     assert(pion_cli_linux_host_arch() == 1);
 #elif defined(__linux__) && defined(__aarch64__)
     assert(pion_cli_linux_host_arch() == 2);
@@ -7535,7 +7535,6 @@ static void large_vm_mt_worker(void *arg) {
     pion_rc_dec(s);
 }
 
-#if defined(__APPLE__) && !defined(PION_RT_MALLOC)
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define PION_TEST_HAS_SAN 1
 #elif defined(__has_feature)
@@ -7543,7 +7542,8 @@ static void large_vm_mt_worker(void *arg) {
 #define PION_TEST_HAS_SAN 1
 #endif
 #endif
-#ifndef PION_TEST_HAS_SAN
+
+#if defined(__APPLE__) && !defined(PION_RT_MALLOC) && !defined(PION_TEST_HAS_SAN)
 static uint64_t pion_test_apple_phys_footprint(void) {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -7551,7 +7551,6 @@ static uint64_t pion_test_apple_phys_footprint(void) {
     assert(kr == KERN_SUCCESS);
     return (uint64_t)info.phys_footprint;
 }
-#endif
 #endif
 
 static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
