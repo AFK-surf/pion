@@ -1592,3 +1592,7 @@ void pion_tls_listener_close(void *lh) {
 }
 
 #endif
+
+void pion_tls_android_set_vm(void *vm) {
+  (void)vm;
+}

@@ -311,4 +311,22 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 
+# Android (`[link.android]`): run the host-JVM SSLEngine E2E when a JDK is installed,
+# and verify `android_arm64` / `android_x64` staticlib cross-compilation when an Android NDK is available.
+sh "$HERE/run_android_jvm_e2e.sh"
+
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+if [ -n "$NDK_DIR" ] && [ -d "$NDK_DIR/toolchains/llvm/prebuilt" ]; then
+  for T in android_arm64 android_x64; do
+    "$PIONC" build --target "$T" -o "$TMP/tls_e2e_$T" "$HERE"
+    if [ ! -s "$TMP/tls_e2e_$T" ]; then
+      echo "FAIL: std/tls binary empty for $T" >&2
+      exit 1
+    fi
+    echo "std/tls links for $T ($(wc -c < "$TMP/tls_e2e_$T" | tr -d ' ') B)"
+  done
+else
+  echo "NOTE: Android NDK not installed; skipping android_arm64/android_x64 std/tls cross-link check"
+fi
+
 echo "std/tls e2e PASSED (server max TLS: $TLS_VERSIONS)"

@@ -58,6 +58,8 @@ void *pion_tls_accept(
 
 void pion_tls_listener_close(void *lh);
 
+void pion_tls_android_set_vm(void *vm);
+
 #ifdef __cplusplus
 }
 #endif
