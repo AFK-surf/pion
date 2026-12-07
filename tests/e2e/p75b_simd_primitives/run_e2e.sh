@@ -282,14 +282,30 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
-# 1. Native release + dev
-"$PIONC" build --release -o "$TMP_DIR/p75b_rel" "$TMP_DIR/main.pion"
+# 1. Native release + dev + scalar fallback (PION_RT_SIMD_LIB=0) + nm linkage proof
+PION_CACHE_DIR="$TMP_DIR/cas_simd" "$PIONC" build --release -o "$TMP_DIR/p75b_rel" "$TMP_DIR/main.pion"
 [ "$("$TMP_DIR/p75b_rel")" = "p75b_simd ok" ]
 echo "1a. Native release -> p75b_simd ok"
 
 "$PIONC" build -o "$TMP_DIR/p75b_dev" "$TMP_DIR/main.pion"
 [ "$("$TMP_DIR/p75b_dev")" = "p75b_simd ok" ]
 echo "1b. Native dev -> p75b_simd ok"
+
+PION_CACHE_DIR="$TMP_DIR/cas_scalar" PION_RT_SIMD_LIB=0 "$PIONC" build --release -o "$TMP_DIR/p75b_scalar" "$TMP_DIR/main.pion"
+[ "$("$TMP_DIR/p75b_scalar")" = "p75b_simd ok" ]
+RT_LIB_E2E="${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}"
+SIMD_LIB_E2E="${PION_RT_SIMD_LIB:-$(dirname "$RT_LIB_E2E")/libpionrt_simd.a}"
+if [ -s "$SIMD_LIB_E2E" ] && command -v nm >/dev/null 2>&1; then
+  if ! nm "$TMP_DIR/cas_simd/obj/"*.o 2>/dev/null | grep -Eq ' U _?pion_simd_i8_dot$'; then
+    echo "FAIL: default build did not leave pion_simd_i8_dot external for libpionrt_simd.a" >&2
+    exit 1
+  fi
+  if ! nm "$TMP_DIR/cas_scalar/obj/"*.o 2>/dev/null | grep -Eq ' [Tt] _?pion_simd_i8_dot$'; then
+    echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_i8_dot fallback" >&2
+    exit 1
+  fi
+fi
+echo "1c. Native scalar fallback (PION_RT_SIMD_LIB=0) + nm linkage proof -> OK"
 
 # 2. OOB negative checks (Native + Wasm32)
 check_oob() {
@@ -304,6 +320,11 @@ EOF
   "$PIONC" build --release -o "$TMP_DIR/oob_${label}" "$TMP_DIR/oob_${label}.pion"
   if "$TMP_DIR/oob_${label}" >/dev/null 2>&1; then
     echo "FAIL: native OOB case $label did not panic" >&2
+    exit 1
+  fi
+  PION_RT_SIMD_LIB=0 "$PIONC" build --release -o "$TMP_DIR/oob_${label}_scalar" "$TMP_DIR/oob_${label}.pion"
+  if "$TMP_DIR/oob_${label}_scalar" >/dev/null 2>&1; then
+    echo "FAIL: native scalar-fallback OOB case $label did not panic" >&2
     exit 1
   fi
   if command -v node >/dev/null 2>&1; then

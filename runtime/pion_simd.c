@@ -907,8 +907,9 @@ static void pion_matvec_i8_raw(
 #endif
 }
 
-#elif defined(PION_SIMD_AVX2_RUNTIME)
+#elif defined(PION_SIMD_SSE2)
 
+#if defined(PION_SIMD_AVX2_RUNTIME)
 __attribute__((target("avx2")))
 static PION_SIMD_NOINLINE int32_t pion_dot_i8_avx2(
     const int8_t * __restrict__ a, const int8_t * __restrict__ b, int32_t n) {
@@ -972,21 +973,49 @@ static PION_SIMD_NOINLINE void pion_matvec_i8_avx2(
         out[r] = (float)pion_dot_i8_avx2(w0, x, cols) * (sc[r] * x_scale);
     }
 }
+#endif
+
+/* Baseline x86-64 SSE2 16-wide INT8 dot (safe on Win64 MinGW without 32B YMM spills). */
+static PION_SIMD_NOINLINE int32_t pion_dot_i8_sse2(
+    const int8_t * __restrict__ a, const int8_t * __restrict__ b, int32_t n) {
+    __m128i zero = _mm_setzero_si128();
+    __m128i acc = _mm_setzero_si128();
+    int32_t n16 = n & ~15;
+    for (int32_t k = 0; k < n16; k += 16) {
+        __m128i va = _mm_loadu_si128((const __m128i *)(a + k));
+        __m128i vb = _mm_loadu_si128((const __m128i *)(b + k));
+        __m128i a_lo = _mm_srai_epi16(_mm_unpacklo_epi8(zero, va), 8);
+        __m128i b_lo = _mm_srai_epi16(_mm_unpacklo_epi8(zero, vb), 8);
+        __m128i a_hi = _mm_srai_epi16(_mm_unpackhi_epi8(zero, va), 8);
+        __m128i b_hi = _mm_srai_epi16(_mm_unpackhi_epi8(zero, vb), 8);
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(a_lo, b_lo));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(a_hi, b_hi));
+    }
+    __m128i s = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    int32_t sum = _mm_cvtsi128_si32(s);
+    if (n16 < n) sum += pion_dot_i8_scalar(a + n16, b + n16, n - n16);
+    return sum;
+}
 
 static int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
+#if defined(PION_SIMD_AVX2_RUNTIME)
     if (pion_has_avx2()) return pion_dot_i8_avx2(a, b, n);
-    return pion_dot_i8_scalar(a, b, n);
+#endif
+    return pion_dot_i8_sse2(a, b, n);
 }
 
 static void pion_matvec_i8_raw(
     float *out, const int8_t *w, const int8_t *x, const float *sc,
     float x_scale, int32_t rows, int32_t cols) {
+#if defined(PION_SIMD_AVX2_RUNTIME)
     if (pion_has_avx2()) {
         pion_matvec_i8_avx2(out, w, x, sc, x_scale, rows, cols);
         return;
     }
+#endif
     for (int32_t r = 0; r < rows; r++) {
-        out[r] = (float)pion_dot_i8_scalar(w + (size_t)r * (size_t)cols, x, cols) * (sc[r] * x_scale);
+        out[r] = (float)pion_dot_i8_sse2(w + (size_t)r * (size_t)cols, x, cols) * (sc[r] * x_scale);
     }
 }
 

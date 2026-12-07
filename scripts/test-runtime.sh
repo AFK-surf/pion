@@ -184,6 +184,9 @@ echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan"
+"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/pion_simd.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan"
+"$OUT_DIR/test_simd_asan"
 }
 
 step_smoke() {

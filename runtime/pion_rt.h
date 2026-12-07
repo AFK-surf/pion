@@ -408,7 +408,9 @@ int32_t  pion_poll_wakeup_signal(void *w_ptr, int32_t write_fd);
 int32_t  pion_poll_wakeup_drain(void *w_ptr, int32_t read_fd);
 void     pion_poll_wakeup_close(void *w_ptr, int32_t read_fd, int32_t write_fd);
 
-/* Portable SIMD Vector & Quantized INT8 Matvec Primitives (P75-B, 3-entrypoint ABI) */
+/* Portable SIMD Vector & Quantized INT8 Matvec Primitives (P75-B, 3-entrypoint ABI).
+ * Provided by the optional libpionrt_simd.a archive (not libpionrt.a); when
+ * libpionrt_simd.a is not linked, pionc emits file-local scalar QBE SSA fallbacks. */
 int32_t  pion_simd_i8_dot(void *a, int32_t a_is_bytes, int32_t a_off, void *b, int32_t b_off, int32_t len);
 void     pion_simd_i8_mv(void *out, int32_t out_off, void *w, int32_t w_is_bytes, int32_t w_off,
                          void *x, int32_t x_off, void *sc, int32_t s_off,
