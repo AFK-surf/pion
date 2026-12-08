@@ -96,6 +96,28 @@ def builtin_methods(types_src: str) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in out.items()}
 
 
+def check_tc_builtin_method_names(types_src: str, expected: dict[str, list[str]]) -> None:
+    """Ensure `tc_builtin_method_names` in types.pion never drifts from `check_method_call`."""
+    found: dict[str, set[str]] = {}
+    arm = None
+    for line in fn_body(types_src, "tc_builtin_method_names", TYPES):
+        m = re.match(r"^    (T[A-Za-z0-9]+)\b.*=>", line)
+        if m:
+            arm = TY_NAMES.get(m.group(1))
+        if arm:
+            for mm in re.finditer(r'"(\w+)"', line):
+                found.setdefault(arm, set()).add(mm.group(1))
+    for ty, exp_list in expected.items():
+        got = sorted(found.get(ty, set()))
+        if got != exp_list:
+            missing = sorted(set(exp_list) - set(got))
+            extra = sorted(set(got) - set(exp_list))
+            raise DocsError(
+                f"{TYPES}: `tc_builtin_method_names` drifted for `{ty}` "
+                f"(missing={missing}, extra={extra})"
+            )
+
+
 def world_builtins(types_src: str) -> list[str]:
     names = re.findall(r'name == "(\w+)"', "\n".join(fn_body(types_src, "is_world_builtin", TYPES)))
     if len(names) < 10:
@@ -203,6 +225,7 @@ def build() -> tuple[str, dict]:
     types_src = read(TYPES)
     main_src = read(MAIN)
     methods = builtin_methods(types_src)
+    check_tc_builtin_method_names(types_src, methods)
     wb = world_builtins(types_src)
     usage = usage_lines(main_src)
     codes = emitted_codes()

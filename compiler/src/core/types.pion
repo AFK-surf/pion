@@ -798,6 +798,8 @@ pub struct TypeChecker {
   resolved_trait_methods : Map[Int64, String]
   /// Dedup keys of machine-applicable edits already attached.
   edit_keys : Map[String, Bool]
+  /// Sparse dot-span -> member-ident-span map for `. <ws> ident` edits.
+  member_spans : Map[Int64, Span]
   /// `span_idx | LI_TAG_*` of an unannotated `let` / inferred expression -> inferred type
   /// (read by codegen, which shares this checker).
   let_infer : Map[Int64, Ty]
@@ -23234,6 +23236,42 @@ fn check_unwrap_or_arg(
 }
 
 ///|
+fn tc_numeric_arg_hint(tname : String) -> String {
+  let art = if tname == "Int" || tname == "Int8" || tname == "Int64" { "an" } else { "a" }
+  let ex = if tname == "Int64" {
+    " (e.g. `0L`)"
+  } else if tname == "UInt" {
+    " (e.g. `0U`)"
+  } else if tname == "UInt64" {
+    " (e.g. `0UL`)"
+  } else if tname == "Float" {
+    " (e.g. `0.0f`)"
+  } else {
+    ""
+  }
+  "pass " + art + " `" + tname + "` value" + ex
+}
+
+///|
+fn tc_builtin_shadow_note(tc : TypeChecker, recv_ty : Ty, method_name : String) -> String {
+  match find_impl_method(tc, recv_ty, method_name) {
+    Some(_) => {
+      let tr = find_impl_trait_name(tc, recv_ty, method_name)
+      " (note: built-in `" +
+      ty_to_string(recv_ty) +
+      "::" +
+      method_name +
+      "` shadows `impl " +
+      tr +
+      " for " +
+      ty_to_string(recv_ty) +
+      "` on direct calls)"
+    }
+    None => ""
+  }
+}
+
+///|
 /// Shared type-checker for numeric ordering methods (`min`, `max`, `clamp`,
 /// `compare`) across `Int`, `Int8`, `Int64`, `UInt`, `UInt64`, `Byte`,
 /// `Float`, and `Double`.
@@ -23255,7 +23293,7 @@ fn check_numeric_ord_method(
         "`" + tname + "::" + method_name + "` expects 1 argument",
         "1 argument",
         args.length().to_string() + " arguments",
-        "pass 1 `" + tname + "` argument",
+        "pass 1 `" + tname + "` argument" + tc_builtin_shadow_note(tc, recv_ty, method_name),
       )
     } else {
       let aty = check_expr(tc, env, args[0], Some(recv_ty))
@@ -23267,7 +23305,7 @@ fn check_numeric_ord_method(
           "`" + tname + "::" + method_name + "` expects `" + tname + "`",
           tname,
           ty_to_string(aty),
-          "pass a `" + tname + "` value",
+          tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name),
         )
       }
     }
@@ -23282,7 +23320,7 @@ fn check_numeric_ord_method(
         "`" + tname + "::clamp` expects 2 arguments (lo, hi)",
         "2 arguments",
         args.length().to_string() + " arguments",
-        "pass `(lo, hi)` of type `" + tname + "`",
+        "pass `(lo, hi)` of type `" + tname + "`" + tc_builtin_shadow_note(tc, recv_ty, method_name),
       )
     } else {
       let lo_ty = check_expr(tc, env, args[0], Some(recv_ty))
@@ -23294,7 +23332,7 @@ fn check_numeric_ord_method(
           "`" + tname + "::clamp` lower bound expects `" + tname + "`",
           tname,
           ty_to_string(lo_ty),
-          "pass a `" + tname + "` value",
+          tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name),
         )
       }
       let hi_ty = check_expr(tc, env, args[1], Some(recv_ty))
@@ -23306,7 +23344,7 @@ fn check_numeric_ord_method(
           "`" + tname + "::clamp` upper bound expects `" + tname + "`",
           tname,
           ty_to_string(hi_ty),
-          "pass a `" + tname + "` value",
+          tc_numeric_arg_hint(tname) + tc_builtin_shadow_note(tc, recv_ty, method_name),
         )
       }
     }
@@ -26470,7 +26508,7 @@ fn check_method_call(
     }
     None => ()
   }
-  let (fixit, auto_repl) = tc_unknown_method_hint(tc, recv_ty, method_name)
+  let (fixit, auto_repl, auto_app) = tc_unknown_method_hint(tc, recv_ty, method_name)
   tc_err(
     tc,
     sp,
@@ -26480,21 +26518,65 @@ fn check_method_call(
     method_name,
     fixit,
   )
-  if auto_repl != "" {
+  if auto_repl != "" && auto_app != "" {
+    let msp = tc_member_name_span(tc, sp)
     tc_add_edit(tc, TextEdit::{
-      file: sp.file,
-      line: sp.line,
-      col: sp.col + 1,
-      end_line: sp.line,
-      end_col: sp.col + 1 + method_name.length(),
+      file: msp.file,
+      line: msp.line,
+      col: msp.col,
+      end_line: msp.line,
+      end_col: msp.col + method_name.length(),
       replacement: auto_repl,
-      applicability: "machine",
+      applicability: auto_app,
     })
   }
   if tc.record_types {
     qt_record_call(tc, env, sp, "EMethodCall", "", "unresolved", [], [], TError)
   }
   TError
+}
+
+///|
+fn tc_member_name_span(tc : TypeChecker, dot_sp : Span) -> Span {
+  match tc.member_spans.get(span_idx_intern_base(tc.span_idx, dot_sp)) {
+    Some(msp) => msp
+    None => Span::{ file: dot_sp.file, line: dot_sp.line, col: dot_sp.col + 1 }
+  }
+}
+
+///|
+fn tc_builtin_ty_by_name(name : String) -> Option[Ty] {
+  match name {
+    "Int" => Some(TInt)
+    "Int8" => Some(TInt8)
+    "Int64" => Some(TInt64)
+    "UInt" => Some(TUInt)
+    "UInt64" => Some(TUInt64)
+    "Byte" => Some(TByte)
+    "Char" => Some(TChar)
+    "Bool" => Some(TBool)
+    "Float" | "Float32" => Some(TFloat)
+    "Double" => Some(TDouble)
+    "String" => Some(TString)
+    "StrView" => Some(TStrView)
+    "Bytes" => Some(TBytes)
+    "BytesView" => Some(TBytesView)
+    "ImmBytes" => Some(TImmBytes)
+    "ImmBytesView" => Some(TImmBytesView)
+    "StringBuilder" => Some(TStringBuilder)
+    "Array" => Some(TArray(TUnit))
+    "FixedArray" => Some(TFixedArray(TUnit))
+    "ImmArray" => Some(TImmArray(TUnit))
+    "Map" => Some(TMap(TUnit, TUnit))
+    "Option" => Some(TOption(TUnit))
+    "Result" => Some(TResult(TUnit, TUnit))
+    "Channel" => Some(TChannel(TUnit))
+    "Mutex" => Some(TMutex(TUnit))
+    "AtomicInt" => Some(TAtomicInt)
+    "Strong" => Some(TStrong(TUnit))
+    "Weak" => Some(TWeak(TUnit))
+    _ => None
+  }
 }
 
 ///|
@@ -26556,7 +26638,7 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
     TBool => ["to_string"]
     TChar => ["to_int", "to_string"]
     TString => [
-      "as_view", "code_unit_at", "contains", "ends_with", "index_of", "length",
+      "as_cstr", "as_view", "code_unit_at", "contains", "ends_with", "index_of", "length",
       "replace", "slice", "split", "starts_with", "to_bytes", "to_double",
       "to_int", "to_int64", "to_string", "trim", "view",
     ]
@@ -26574,6 +26656,7 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
     TStringBuilder => [
       "length", "reset", "take_bytes", "take_imm_bytes", "to_bytes", "to_string",
       "write_builder", "write_byte", "write_bytes", "write_char", "write_string",
+      "write_substring",
     ]
     TArray(_) => [
       "clear", "contains", "copy", "extend", "is_empty", "join", "length", "pop",
@@ -26581,7 +26664,7 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
     ]
     TFixedArray(_) => ["blit_to", "contains", "copy", "fill", "length", "swap", "to_imm"]
     TImmArray(_) => ["copy", "is_empty", "length", "to_array"]
-    TMap(_, _) => ["clear", "contains", "get", "keys", "length", "remove", "set"]
+    TMap(_, _) => ["clear", "contains", "copy", "get", "keys", "length", "remove", "set"]
     TOption(_) => ["is_none", "is_some", "unwrap_or"]
     TResult(_, _) => ["is_err", "is_ok", "unwrap_or"]
     TChannel(_) => ["close", "recv", "recv_timeout", "send", "try_drain", "try_recv"]
@@ -26594,80 +26677,116 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
 }
 
 ///|
-fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, String) {
+fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, String, String) {
   match recv_ty {
     TOption(_) =>
       if method_name == "unwrap" || method_name == "expect" {
-        ("Pion has no `Option::unwrap()`; use `.unwrap_or(default)`, `match`, or postfix `?`", "")
+        ("Pion has no `Option::unwrap()`; use `.unwrap_or(default)`, `match`, or postfix `?`", "", "")
       } else if method_name == "map" || method_name == "and_then" || method_name == "flat_map" {
-        ("use `match` or `if x is Some(v)` on `Option`", "")
+        ("use `match` or `if x is Some(v)` on `Option`", "", "")
       } else {
-        ("", "")
+        ("", "", "")
       }
     TResult(_, _) =>
       if method_name == "unwrap" || method_name == "expect" {
-        ("Pion has no `Result::unwrap()`; use `.unwrap_or(default)`, `match`, or postfix `?`", "")
+        ("Pion has no `Result::unwrap()`; use `.unwrap_or(default)`, `match`, or postfix `?`", "", "")
       } else {
-        ("", "")
+        ("", "", "")
       }
     TArray(_) =>
-      if method_name == "len" || method_name == "size" || method_name == "count" {
-        ("did you mean `length`?", "length")
+      if method_name == "len" || method_name == "size" {
+        ("did you mean `length`?", "length", "machine")
+      } else if method_name == "count" {
+        ("did you mean `length`?", "length", "maybe")
       } else if method_name == "append" || method_name == "add" {
-        ("use `.push(elem)` to append one item or `.extend(other)` for an array", "")
+        ("use `.push(elem)` to append one item or `.extend(other)` for an array", "", "")
       } else if method_name == "remove" || method_name == "splice" || method_name == "delete" {
-        ("`Array` has no `.remove()`; use `.pop()`, `.swap(i, last)` + `.pop()`, or an index loop", "")
+        ("`Array` has no `.remove()`; use `.pop()`, `.swap(i, last)` + `.pop()`, or an index loop", "", "")
       } else if method_name == "filter" ||
         method_name == "map" ||
         method_name == "flat_map" ||
         method_name == "fold" ||
         method_name == "reduce" ||
         method_name == "for_each" {
-        ("Pion arrays use explicit `for x in arr` loops instead of iterator chains", "")
+        ("Pion arrays use explicit `for x in arr` loops instead of iterator chains", "", "")
       } else if method_name == "index_of" || method_name == "find" || method_name == "position" {
-        ("use a `for i, x in arr` loop or `.contains(v)`", "")
+        ("use a `for i, x in arr` loop or `.contains(v)`", "", "")
       } else {
-        ("", "")
+        ("", "", "")
       }
     TFixedArray(_) | TImmArray(_) | TStrView | TBytes | TBytesView | TImmBytes | TImmBytesView =>
       if method_name == "len" || method_name == "size" {
-        ("did you mean `length`?", "length")
+        ("did you mean `length`?", "length", "machine")
       } else {
-        ("", "")
+        ("", "", "")
       }
     TString =>
       if method_name == "len" || method_name == "size" {
-        ("did you mean `length`?", "length")
+        ("did you mean `length`?", "length", "machine")
       } else if method_name == "substr" || method_name == "substring" {
-        ("did you mean `slice`?", "slice")
+        ("use `.slice(start, end)` (note: second argument is end index, not length)", "", "")
       } else if method_name == "find" {
-        ("did you mean `index_of`?", "index_of")
+        ("did you mean `index_of`? (returns `Int`, `-1` if not found)", "index_of", "maybe")
       } else {
-        ("", "")
+        ("", "", "")
       }
     TMap(_, _) =>
       if method_name == "len" || method_name == "size" {
-        ("did you mean `length`?", "length")
+        ("did you mean `length`?", "length", "machine")
       } else if method_name == "insert" || method_name == "put" {
-        ("did you mean `set`?", "set")
+        ("did you mean `set`?", "set", "machine")
       } else if method_name == "delete" || method_name == "erase" {
-        ("did you mean `remove`?", "remove")
+        ("did you mean `remove`?", "remove", "machine")
       } else if method_name == "has" || method_name == "contains_key" {
-        ("did you mean `contains`?", "contains")
+        ("did you mean `contains`?", "contains", "machine")
       } else {
-        ("", "")
+        ("", "", "")
       }
     TStringBuilder =>
       if method_name == "len" || method_name == "size" {
-        ("did you mean `length`?", "length")
+        ("did you mean `length`?", "length", "machine")
       } else if method_name == "push_str" || method_name == "append" || method_name == "write" {
-        ("did you mean `write_string`?", "write_string")
+        ("did you mean `write_string`?", "write_string", "maybe")
       } else if method_name == "push" {
-        ("did you mean `write_char`?", "write_char")
+        ("did you mean `write_char` (for `Char`) or `write_string` (for `String`)?", "write_char", "maybe")
       } else {
-        ("", "")
+        ("", "", "")
       }
-    _ => ("", "")
+    _ => ("", "", "")
+  }
+}
+
+///|
+fn tc_push_impl_method_names(
+  tc : TypeChecker,
+  tname : String,
+  seen : Map[String, Bool],
+  out : Array[String],
+) -> Unit {
+  match tc.impls_by_target.get(tname) {
+    Some(ikeys) => {
+      let mut j = 0
+      while j < ikeys.length() {
+        match tc.impls.get(ikeys[j]) {
+          Some(ii) =>
+            if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
+              let tms = ii.methods.keys()
+              let mut k = 0
+              while k < tms.length() {
+                let mn = tms[k]
+                if seen.get(mn) != Some(true) {
+                  seen.set(mn, true)
+                  out.push(mn)
+                }
+                k = k + 1
+              }
+            }
+          None => ()
+        }
+        j = j + 1
+      }
+    }
+    None => ()
   }
 }
 
@@ -26691,31 +26810,7 @@ fn tc_collect_user_method_names(tc : TypeChecker, recv_ty : Ty) -> Array[String]
         }
         i = i + 1
       }
-      match tc.impls_by_target.get(tname) {
-        Some(ikeys) => {
-          let mut j = 0
-          while j < ikeys.length() {
-            match tc.impls.get(ikeys[j]) {
-              Some(ii) =>
-                if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
-                  let tms = ii.methods.keys()
-                  let mut k = 0
-                  while k < tms.length() {
-                    let mn = tms[k]
-                    if seen.get(mn) != Some(true) {
-                      seen.set(mn, true)
-                      out.push(mn)
-                    }
-                    k = k + 1
-                  }
-                }
-              None => ()
-            }
-            j = j + 1
-          }
-        }
-        None => ()
-      }
+      tc_push_impl_method_names(tc, tname, seen, out)
     }
     TDynTrait(tname) =>
       match tc.traits.get(tname) {
@@ -26732,7 +26827,7 @@ fn tc_collect_user_method_names(tc : TypeChecker, recv_ty : Ty) -> Array[String]
         }
         None => ()
       }
-    _ => ()
+    _ => tc_push_impl_method_names(tc, ty_base_name(recv_ty), seen, out)
   }
   out.sort()
   out
@@ -26763,36 +26858,51 @@ fn tc_unknown_method_hint(
   tc : TypeChecker,
   recv_ty : Ty,
   method_name : String,
-) -> (String, String) {
-  let (alias_hint, alias_repl) = tc_builtin_method_alias_hint(recv_ty, method_name)
+) -> (String, String, String) {
+  let (alias_hint, alias_repl, alias_app) = tc_builtin_method_alias_hint(recv_ty, method_name)
   if alias_hint != "" {
-    return (alias_hint, alias_repl)
+    return (alias_hint, alias_repl, alias_app)
   }
   let is_builtin = tc_is_builtin_method_recv(recv_ty)
-  let cands = if is_builtin {
-    tc_builtin_method_names(recv_ty)
+  let cands : Array[String] = if is_builtin {
+    let base = tc_builtin_method_names(recv_ty)
+    let seen : Map[String, Bool] = Map::new()
+    let merged : Array[String] = []
+    let mut bi = 0
+    while bi < base.length() {
+      seen.set(base[bi], true)
+      merged.push(base[bi])
+      bi = bi + 1
+    }
+    let before = merged.length()
+    tc_push_impl_method_names(tc, ty_base_name(recv_ty), seen, merged)
+    if merged.length() > before {
+      merged.sort()
+    }
+    merged
   } else {
     tc_collect_user_method_names(tc, recv_ty)
   }
   match find_closest_name(method_name, cands, 2) {
-    Some(best) => return ("did you mean `" + best + "`?", best)
+    Some(best) => return ("did you mean `" + best + "`?", best, "maybe")
     None => ()
   }
   let tname = ty_to_string(recv_ty)
   if is_builtin {
     if cands.length() > 0 {
-      return ("available methods on `" + tname + "`: " + tc_format_method_sample(cands, 12), "")
+      return ("available methods on `" + tname + "`: " + tc_format_method_sample(cands, 12), "", "")
     }
-    return ("type `" + tname + "` has no built-in methods", "")
+    return ("type `" + tname + "` has no built-in methods", "", "")
   }
   if cands.length() > 0 {
     return (
       "define `fn " + tname + "::" + method_name + "` or check method name (available: " +
       tc_format_method_sample(cands, 8) + ")",
       "",
+      "",
     )
   }
-  ("define `fn " + tname + "::" + method_name + "` or check method name", "")
+  ("define `fn " + tname + "::" + method_name + "` or check method name", "", "")
 }
 
 ///|
@@ -31540,16 +31650,18 @@ fn check_expr_inner(
                 fix_hint,
               )
               match find_closest_name(field_name, sinfo.field_names, 2) {
-                Some(best) =>
+                Some(best) => {
+                  let msp = tc_member_name_span(tc, sp)
                   tc_add_edit(tc, TextEdit::{
-                    file: sp.file,
-                    line: sp.line,
-                    col: sp.col + 1,
-                    end_line: sp.line,
-                    end_col: sp.col + 1 + field_name.length(),
+                    file: msp.file,
+                    line: msp.line,
+                    col: msp.col,
+                    end_line: msp.line,
+                    end_col: msp.col + field_name.length(),
                     replacement: best,
                     applicability: "machine",
                   })
+                }
                 None => ()
               }
               TError
@@ -34124,6 +34236,7 @@ fn check_package_with_imports_mapped_plan_qt(
     span_idx: span_idx,
     resolved_trait_methods: Map([]),
     edit_keys: Map([]),
+    member_spans: Map([]),
     let_infer: Map([]),
     let_infer_targs: Map([]),
     shift_rhs_infer: Map([]),
@@ -34200,6 +34313,12 @@ fn check_package_with_imports_mapped_plan_qt(
   let mut fi_imp = 0
   while fi_imp < pkg.files.length() {
     let f = pkg.files[fi_imp]
+    let mut msi = 0
+    while msi < f.member_spans.length() {
+      let (dot_sp, ident_sp) = f.member_spans[msi]
+      tc.member_spans.set(span_idx_intern_base(tc.span_idx, dot_sp), ident_sp)
+      msi = msi + 1
+    }
     let mut ii = 0
     while ii < f.imports.length() {
       let imp = f.imports[ii]

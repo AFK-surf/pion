@@ -641,7 +641,7 @@ pub fn main() -> Int {
 
 ## Built-in Linter Diagnostics (`pionc lint`)
 
-The 13 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
+The 14 mandatory `L_*` codes below are checked by `pionc lint` (and verified by `compiler/src/core/diagnostics_doc_test.pion`).
 
 ### L_IMPLICIT_IMPORT
 
@@ -983,5 +983,33 @@ pub fn produce(ch : Channel[Int], n : Int) -> Int {
   }
   ch.close()
   sent
+}
+```
+
+### L_BUILTIN_METHOD_SHADOW
+
+A `trait` implementation for a built-in type (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) defines a method whose name collides with a built-in method on that type (such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`). Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Rename the trait method to avoid colliding with the built-in method name.
+
+```pion before
+trait CustomOrd {
+  fn compare(self : Self, other : Self) -> Int
+}
+
+impl CustomOrd for Int {
+  fn compare(self : Int, other : Int) -> Int {
+    other - self
+  }
+}
+```
+
+```pion after
+trait CustomOrd {
+  fn custom_cmp(self : Self, other : Self) -> Int
+}
+
+impl CustomOrd for Int {
+  fn custom_cmp(self : Int, other : Int) -> Int {
+    other - self
+  }
 }
 ```
