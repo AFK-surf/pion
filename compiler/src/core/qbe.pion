@@ -2301,21 +2301,248 @@ fn qbe_canon_init_is_prim_arr(
 }
 
 ///|
-fn qbe_canon_strip_escapes_expr(e : Expr, fresh : Map[String, Bool]) -> Unit {
+/// Shared AST traversal helper for QBE analysis predicates and collectors.
+/// `on_expr(e, depth)` and `on_stmt(st, depth)` return:
+///   `1`  -> match found (short-circuit and return `true`)
+///   `-1` -> prune subtree (return `false` without descending into children)
+///   `0`  -> continue descending into children
+/// When `max_depth >= 0 && depth > max_depth`, returns `over_ret`.
+fn qbe_ast_any_expr(
+  e : Expr,
+  depth : Int,
+  max_depth : Int,
+  over_ret : Bool,
+  on_expr : (Expr, Int) -> Int,
+  on_stmt : (Stmt, Int) -> Int,
+) -> Bool {
+  if max_depth >= 0 && depth > max_depth {
+    return over_ret
+  }
+  let act = on_expr(e, depth)
+  if act != 0 {
+    return act > 0
+  }
+  let nd = depth + 1
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EIdent(_, _)
+    | EPath(_, _, _)
+    | EUnit(_) => false
+    EUnary(_, inner, _)
+    | EMove(inner, _)
+    | ETry(inner, _)
+    | EField(inner, _, _)
+    | EAs(inner, _, _)
+    | EIs(inner, _, _)
+    | ENamedArg(_, _, inner, _)
+    | EMutArg(inner, _) =>
+      qbe_ast_any_expr(inner, nd, max_depth, over_ret, on_expr, on_stmt)
+    EBinary(_, l, r, _) =>
+      if max_depth < 0 {
+        let work : Array[Expr] = [r, l]
+        while work.length() > 0 {
+          match work.pop() {
+            Some(cur) =>
+              match cur {
+                EBinary(_, cl, cr, _) => {
+                  let ba = on_expr(cur, nd)
+                  if ba > 0 {
+                    return true
+                  } else if ba == 0 {
+                    work.push(cr)
+                    work.push(cl)
+                  }
+                }
+                _ =>
+                  if qbe_ast_any_expr(cur, nd, max_depth, over_ret, on_expr, on_stmt) {
+                    return true
+                  }
+              }
+            None => break
+          }
+        }
+        false
+      } else {
+        qbe_ast_any_expr(l, nd, max_depth, over_ret, on_expr, on_stmt) ||
+        qbe_ast_any_expr(r, nd, max_depth, over_ret, on_expr, on_stmt)
+      }
+    EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+      qbe_ast_any_expr(l, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_expr(r, nd, max_depth, over_ret, on_expr, on_stmt)
+    ECall(callee, args, _) =>
+      qbe_ast_any_expr(callee, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_exprs(args, nd, max_depth, over_ret, on_expr, on_stmt)
+    EMethodCall(obj, _, args, _) =>
+      qbe_ast_any_expr(obj, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_exprs(args, nd, max_depth, over_ret, on_expr, on_stmt)
+    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) | EDotVariant(_, es, _) =>
+      qbe_ast_any_exprs(es, nd, max_depth, over_ret, on_expr, on_stmt)
+    EStructLit(_, spread_opt, fields, _) => {
+      match spread_opt {
+        Some(sp_e) =>
+          if qbe_ast_any_expr(sp_e, nd, max_depth, over_ret, on_expr, on_stmt) {
+            return true
+          }
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        if qbe_ast_any_expr(fields[i].value, nd, max_depth, over_ret, on_expr, on_stmt) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EBlock(stmts, _) =>
+      qbe_ast_any_stmts(stmts, nd, max_depth, over_ret, on_expr, on_stmt)
+    EIf(cond, then_s, else_opt, _) => {
+      if qbe_ast_any_expr(cond, nd, max_depth, over_ret, on_expr, on_stmt) ||
+        qbe_ast_any_stmts(then_s, nd, max_depth, over_ret, on_expr, on_stmt) {
+        return true
+      }
+      match else_opt {
+        Some(el) => qbe_ast_any_expr(el, nd, max_depth, over_ret, on_expr, on_stmt)
+        None => false
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      if qbe_ast_any_expr(scrut, nd, max_depth, over_ret, on_expr, on_stmt) {
+        return true
+      }
+      let mut i = 0
+      while i < arms.length() {
+        match arms[i].guard_expr {
+          Some(ge) =>
+            if qbe_ast_any_expr(ge, nd, max_depth, over_ret, on_expr, on_stmt) {
+              return true
+            }
+          None => ()
+        }
+        if qbe_ast_any_expr(arms[i].body, nd, max_depth, over_ret, on_expr, on_stmt) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    EClosure(_, _, body, _) =>
+      qbe_ast_any_stmts(body, nd, max_depth, over_ret, on_expr, on_stmt)
+  }
+}
+
+///|
+fn qbe_ast_any_exprs(
+  es : Array[Expr],
+  depth : Int,
+  max_depth : Int,
+  over_ret : Bool,
+  on_expr : (Expr, Int) -> Int,
+  on_stmt : (Stmt, Int) -> Int,
+) -> Bool {
+  let mut i = 0
+  while i < es.length() {
+    if qbe_ast_any_expr(es[i], depth, max_depth, over_ret, on_expr, on_stmt) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qbe_ast_any_stmt(
+  st : Stmt,
+  depth : Int,
+  max_depth : Int,
+  over_ret : Bool,
+  on_expr : (Expr, Int) -> Int,
+  on_stmt : (Stmt, Int) -> Int,
+) -> Bool {
+  if max_depth >= 0 && depth > max_depth {
+    return over_ret
+  }
+  let act = on_stmt(st, depth)
+  if act != 0 {
+    return act > 0
+  }
+  let nd = depth + 1
+  match st {
+    SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
+      qbe_ast_any_expr(init, nd, max_depth, over_ret, on_expr, on_stmt)
+    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) =>
+      qbe_ast_any_expr(l, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_expr(r, nd, max_depth, over_ret, on_expr, on_stmt)
+    SWhile(c, body, _) | SGuard(c, body, _) =>
+      qbe_ast_any_expr(c, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_stmts(body, nd, max_depth, over_ret, on_expr, on_stmt)
+    SBenchLoop(body, _) =>
+      qbe_ast_any_stmts(body, nd, max_depth, over_ret, on_expr, on_stmt)
+    SFor(init, c, step, body, _) =>
+      qbe_ast_any_stmt(init, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_expr(c, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_stmt(step, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_stmts(body, nd, max_depth, over_ret, on_expr, on_stmt)
+    SForRange(_, a, b, _, body, _) =>
+      qbe_ast_any_expr(a, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_expr(b, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_stmts(body, nd, max_depth, over_ret, on_expr, on_stmt)
+    SForIn(_, _, it, body, _) =>
+      qbe_ast_any_expr(it, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_stmts(body, nd, max_depth, over_ret, on_expr, on_stmt)
+    SReturn(ro, _) =>
+      match ro {
+        Some(re) => qbe_ast_any_expr(re, nd, max_depth, over_ret, on_expr, on_stmt)
+        None => false
+      }
+    SBreak(_) | SContinue(_) => false
+    SDebugAssert(c, m, _) =>
+      qbe_ast_any_expr(c, nd, max_depth, over_ret, on_expr, on_stmt) ||
+      qbe_ast_any_expr(m, nd, max_depth, over_ret, on_expr, on_stmt)
+    SExpr(e, _) =>
+      qbe_ast_any_expr(e, nd, max_depth, over_ret, on_expr, on_stmt)
+  }
+}
+
+///|
+fn qbe_ast_any_stmts(
+  stmts : Array[Stmt],
+  depth : Int,
+  max_depth : Int,
+  over_ret : Bool,
+  on_expr : (Expr, Int) -> Int,
+  on_stmt : (Stmt, Int) -> Int,
+) -> Bool {
+  let mut i = 0
+  while i < stmts.length() {
+    if qbe_ast_any_stmt(stmts[i], depth, max_depth, over_ret, on_expr, on_stmt) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+fn qbe_canon_strip_escapes_cb_expr(e : Expr, _d : Int, fresh : Map[String, Bool]) -> Int {
   if fresh.length() == 0 {
-    return
+    return 1
   }
   match e {
     EIdent(name, _) => {
       if fresh.contains(name) {
         fresh.remove(name)
       }
-    }
-    EUnary(_, inner, _) | EMove(inner, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) | EField(inner, _, _) | EAs(inner, _, _) | EIs(inner, _, _) =>
-      qbe_canon_strip_escapes_expr(inner, fresh)
-    EBinary(_, l, r, _) => {
-      qbe_canon_strip_escapes_expr(l, fresh)
-      qbe_canon_strip_escapes_expr(r, fresh)
+      -1
     }
     EIndex(arr, idx, _) => {
       let keep_arr = match arr {
@@ -2326,14 +2553,7 @@ fn qbe_canon_strip_escapes_expr(e : Expr, fresh : Map[String, Bool]) -> Unit {
         qbe_canon_strip_escapes_expr(arr, fresh)
       }
       qbe_canon_strip_escapes_expr(idx, fresh)
-    }
-    ECall(callee, args, _) => {
-      qbe_canon_strip_escapes_expr(callee, fresh)
-      let mut i = 0
-      while i < args.length() {
-        qbe_canon_strip_escapes_expr(args[i], fresh)
-        i = i + 1
-      }
+      -1
     }
     EMethodCall(obj, mname, args, _) => {
       let safe_recv = match obj {
@@ -2346,68 +2566,24 @@ fn qbe_canon_strip_escapes_expr(e : Expr, fresh : Map[String, Bool]) -> Unit {
         qbe_canon_strip_escapes_expr(obj, fresh)
       }
       let mut i = 0
-      while i < args.length() {
+      while i < args.length() && fresh.length() > 0 {
         qbe_canon_strip_escapes_expr(args[i], fresh)
         i = i + 1
       }
+      -1
     }
-    EArrayLit(es, _) | ETuple(es, _) | EInterp(es, _) | EDotVariant(_, es, _) => {
-      let mut i = 0
-      while i < es.length() {
-        qbe_canon_strip_escapes_expr(es[i], fresh)
-        i = i + 1
-      }
-    }
-    EStructLit(_, spread, fields, _) => {
-      match spread {
-        Some(sp_e) => qbe_canon_strip_escapes_expr(sp_e, fresh)
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        qbe_canon_strip_escapes_expr(fields[i].value, fresh)
-        i = i + 1
-      }
-    }
-    EBlock(stmts, _) => qbe_canon_strip_escapes_stmts(stmts, fresh)
-    EIf(cond, then_stmts, else_opt, _) => {
-      qbe_canon_strip_escapes_expr(cond, fresh)
-      qbe_canon_strip_escapes_stmts(then_stmts, fresh)
-      match else_opt {
-        Some(el) => qbe_canon_strip_escapes_expr(el, fresh)
-        None => ()
-      }
-    }
-    EMatch(scrut, arms, _) => {
-      qbe_canon_strip_escapes_expr(scrut, fresh)
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) => qbe_canon_strip_escapes_expr(ge, fresh)
-          None => ()
-        }
-        qbe_canon_strip_escapes_expr(arms[i].body, fresh)
-        i = i + 1
-      }
-    }
-    EClosure(_, _, body, _) => {
-      // Closures may capture and share a local array across calls/threads.
+    EClosure(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) => {
       fresh.clear()
-      let _ = body
+      1
     }
-    EScope(a, b, _) | ESpawn(a, b, _) => {
-      fresh.clear()
-      let _ = a
-      let _ = b
-    }
-    _ => ()
+    _ => 0
   }
 }
 
 ///|
-fn qbe_canon_strip_escapes_stmt(st : Stmt, fresh : Map[String, Bool]) -> Unit {
+fn qbe_canon_strip_escapes_cb_stmt(st : Stmt, _d : Int, fresh : Map[String, Bool]) -> Int {
   if fresh.length() == 0 {
-    return
+    return 1
   }
   match st {
     SLet(name, _, _, init, _) => {
@@ -2415,53 +2591,55 @@ fn qbe_canon_strip_escapes_stmt(st : Stmt, fresh : Map[String, Bool]) -> Unit {
       if fresh.contains(name) {
         fresh.remove(name)
       }
+      -1
     }
-    SLetTuple(_, _, init, _) => qbe_canon_strip_escapes_expr(init, fresh)
-    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => {
-      qbe_canon_strip_escapes_expr(l, fresh)
-      qbe_canon_strip_escapes_expr(r, fresh)
-    }
-    SWhile(c, body, _) | SGuard(c, body, _) => {
-      qbe_canon_strip_escapes_expr(c, fresh)
-      qbe_canon_strip_escapes_stmts(body, fresh)
-    }
-    SBenchLoop(body, _) => qbe_canon_strip_escapes_stmts(body, fresh)
-    SFor(init, c, step, body, _) => {
-      qbe_canon_strip_escapes_stmt(init, fresh)
-      qbe_canon_strip_escapes_expr(c, fresh)
-      qbe_canon_strip_escapes_stmt(step, fresh)
-      qbe_canon_strip_escapes_stmts(body, fresh)
-    }
-    SForRange(_, a, b, _, body, _) => {
-      qbe_canon_strip_escapes_expr(a, fresh)
-      qbe_canon_strip_escapes_expr(b, fresh)
-      qbe_canon_strip_escapes_stmts(body, fresh)
-    }
-    SForIn(_, _, it, body, _) => {
-      qbe_canon_strip_escapes_expr(it, fresh)
-      qbe_canon_strip_escapes_stmts(body, fresh)
-    }
-    SReturn(ro, _) =>
-      match ro {
-        Some(re) => qbe_canon_strip_escapes_expr(re, fresh)
-        None => ()
-      }
-    SBreak(_) | SContinue(_) => ()
-    SDebugAssert(c, m, _) => {
-      qbe_canon_strip_escapes_expr(c, fresh)
-      qbe_canon_strip_escapes_expr(m, fresh)
-    }
-    SExpr(e, _) => qbe_canon_strip_escapes_expr(e, fresh)
+    _ => 0
   }
 }
 
 ///|
-fn qbe_canon_strip_escapes_stmts(stmts : Array[Stmt], fresh : Map[String, Bool]) -> Unit {
-  let mut i = 0
-  while i < stmts.length() && fresh.length() > 0 {
-    qbe_canon_strip_escapes_stmt(stmts[i], fresh)
-    i = i + 1
+fn qbe_canon_strip_escapes_expr(e : Expr, fresh : Map[String, Bool]) -> Unit {
+  if fresh.length() == 0 {
+    return
   }
+  let _ = qbe_ast_any_expr(
+    e,
+    0,
+    -1,
+    false,
+    fn(ce, d) { qbe_canon_strip_escapes_cb_expr(ce, d, fresh) },
+    fn(cs, d) { qbe_canon_strip_escapes_cb_stmt(cs, d, fresh) },
+  )
+}
+
+///|
+fn qbe_canon_strip_escapes_stmt(st : Stmt, fresh : Map[String, Bool]) -> Unit {
+  if fresh.length() == 0 {
+    return
+  }
+  let _ = qbe_ast_any_stmt(
+    st,
+    0,
+    -1,
+    false,
+    fn(ce, d) { qbe_canon_strip_escapes_cb_expr(ce, d, fresh) },
+    fn(cs, d) { qbe_canon_strip_escapes_cb_stmt(cs, d, fresh) },
+  )
+}
+
+///|
+fn qbe_canon_strip_escapes_stmts(stmts : Array[Stmt], fresh : Map[String, Bool]) -> Unit {
+  if fresh.length() == 0 {
+    return
+  }
+  let _ = qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(ce, d) { qbe_canon_strip_escapes_cb_expr(ce, d, fresh) },
+    fn(cs, d) { qbe_canon_strip_escapes_cb_stmt(cs, d, fresh) },
+  )
 }
 
 ///|
@@ -4722,23 +4900,6 @@ fn qbe_coerce_val(g : QbeGen, v : QbeVal, target_ty : Ty) -> String {
 }
 
 ///|
-fn qbe_load_local_slot(g : QbeGen, slot : String, ty : Ty) -> String {
-  let t = qbe_tmp(g)
-  if qbe_is_double_ty(ty) {
-    qbe_emit3(g, t, " =d loadd ", slot)
-  } else if qbe_is_float_ty(ty) {
-    qbe_emit3(g, t, " =s loads ", slot)
-  } else if qbe_is_int32_ty(ty) {
-    qbe_emit3(g, t, " =w loadsw ", slot)
-  } else if qbe_is_uint32_ty(ty) {
-    qbe_emit3(g, t, " =w loaduw ", slot)
-  } else {
-    qbe_emit3(g, t, " =l loadl ", slot)
-  }
-  t
-}
-
-///|
 fn qbe_store_heap_slot(g : QbeGen, reg : String, slot : String, ty : Ty) -> Unit {
   if qbe_is_double_ty(ty) {
     qbe_emit4(g, "stored ", reg, ", ", slot)
@@ -5238,234 +5399,6 @@ fn qbe_generic_add_method_key(
 }
 
 ///|
-fn qbe_scan_exprs_eq_arith(
-  g : QbeGen,
-  norm_pkg : String,
-  cur_tc : TypeChecker,
-  es : Array[Expr],
-  acc : QbeGenericScanAcc,
-) -> Unit {
-  let mut i = 0
-  while i < es.length() {
-    qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, es[i], acc)
-    i = i + 1
-  }
-}
-
-///|
-fn qbe_scan_expr_eq_arith(
-  g : QbeGen,
-  norm_pkg : String,
-  cur_tc : TypeChecker,
-  e : Expr,
-  acc : QbeGenericScanAcc,
-) -> Unit {
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => ()
-    EUnary(op, inner, _) => {
-      if op == "-" {
-        acc.local_arith = true
-      }
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, inner, acc)
-    }
-    EMove(inner, _) | EAs(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, inner, acc)
-    EBinary(op, l, r, _) => {
-      if op == "==" || op == "!=" {
-        acc.local_eq = true
-      } else if op == "+" ||
-        op == "-" ||
-        op == "*" ||
-        op == "/" ||
-        op == "%" ||
-        op == "&" ||
-        op == "|" ||
-        op == "^" ||
-        op == "<<" ||
-        op == ">>" ||
-        op == "<" ||
-        op == "<=" ||
-        op == ">" ||
-        op == ">=" {
-        acc.local_arith = true
-      }
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, l, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, r, acc)
-    }
-    EField(o, _, _) => qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, o, acc)
-    EIndex(o, i, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, o, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, i, acc)
-    }
-    ECall(callee, args, _) => {
-      match callee {
-        EIdent(cname, _) => {
-          if cname == "physical_equal" && !qbe_generic_has_user_callee_in(cur_tc, "physical_equal") {
-            acc.local_eq = true
-          }
-          match cur_tc.fns.get(cname) {
-            Some(fi) => qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, fi, acc)
-            None => ()
-          }
-        }
-        EPath(qual, mem, _) => {
-          let mut hit_fn = false
-          match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) {
-            Some(ipkg) =>
-              match ipkg.tc.fns.get(mem) {
-                Some(fi) => {
-                  hit_fn = true
-                  qbe_generic_add_callee_candidate(
-                    g,
-                    qbe_norm_mono_pkg(g, ipkg.name),
-                    ipkg.tc,
-                    fi,
-                    acc,
-                  )
-                }
-                None => ()
-              }
-            None => ()
-          }
-          if !hit_fn {
-            let _ = qbe_generic_add_method_key(g, norm_pkg, cur_tc, qual + "::" + mem, false, acc)
-          }
-        }
-        _ => ()
-      }
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, callee, acc)
-      qbe_scan_exprs_eq_arith(g, norm_pkg, cur_tc, args, acc)
-    }
-    EMethodCall(obj, mname, args, sp) => {
-      if mname == "contains" {
-        acc.local_eq = true
-      }
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, obj, acc)
-      qbe_scan_exprs_eq_arith(g, norm_pkg, cur_tc, args, acc)
-      let mut resolved = false
-      match rm_get_base(cur_tc.resolved_method_calls, qbe_span_base(g, cur_tc, sp), RM_TAG_BARE) {
-        Some(mk) => resolved = qbe_generic_add_method_key(g, norm_pkg, cur_tc, mk, true, acc)
-        None => ()
-      }
-      if !resolved {
-        let cands = qbe_generic_meth_candidates(g, norm_pkg, cur_tc, mname)
-        let mut ci = 0
-        while ci < cands.length() {
-          let _ = qbe_generic_add_method_key(g, norm_pkg, cur_tc, cands[ci], true, acc)
-          ci = ci + 1
-        }
-      }
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) =>
-      qbe_scan_exprs_eq_arith(g, norm_pkg, cur_tc, elems, acc)
-    EStructLit(_, spread, fields, _) => {
-      match spread {
-        Some(sp_e) => qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, sp_e, acc)
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, fields[i].value, acc)
-        i = i + 1
-      }
-    }
-    EBlock(stmts, _) => qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, stmts, acc)
-    EIf(cond, then_stmts, else_opt, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, cond, acc)
-      qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, then_stmts, acc)
-      match else_opt {
-        Some(el) => qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, el, acc)
-        None => ()
-      }
-    }
-    EIs(scrut, _, _) => qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, scrut, acc)
-    EMatch(scrut, arms, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, scrut, acc)
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) => qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, ge, acc)
-          None => ()
-        }
-        qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, arms[i].body, acc)
-        i = i + 1
-      }
-    }
-    EClosure(_, _, body, _) => qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, body, acc)
-    EScope(a, b, _) | ESpawn(a, b, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, a, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, b, acc)
-    }
-  }
-}
-
-///|
-fn qbe_scan_stmt_eq_arith(
-  g : QbeGen,
-  norm_pkg : String,
-  cur_tc : TypeChecker,
-  st : Stmt,
-  acc : QbeGenericScanAcc,
-) -> Unit {
-  match st {
-    SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, init, acc)
-    SAssign(l, r, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, l, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, r, acc)
-    }
-    SCompoundAssign(_, l, r, _) => {
-      acc.local_arith = true
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, l, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, r, acc)
-    }
-    SWhile(c, body, _) | SGuard(c, body, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, c, acc)
-      qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, body, acc)
-    }
-    SBenchLoop(body, _) => qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, body, acc)
-    SFor(init, c, step, body, _) => {
-      qbe_scan_stmt_eq_arith(g, norm_pkg, cur_tc, init, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, c, acc)
-      qbe_scan_stmt_eq_arith(g, norm_pkg, cur_tc, step, acc)
-      qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, body, acc)
-    }
-    SForRange(_, a, b, _, body, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, a, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, b, acc)
-      qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, body, acc)
-    }
-    SForIn(_, _, it, body, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, it, acc)
-      qbe_scan_stmts_eq_arith(g, norm_pkg, cur_tc, body, acc)
-    }
-    SReturn(ro, _) =>
-      match ro {
-        Some(re) => qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, re, acc)
-        None => ()
-      }
-    SBreak(_) | SContinue(_) => ()
-    SDebugAssert(c, m, _) => {
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, c, acc)
-      qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, m, acc)
-    }
-    SExpr(e, _) => qbe_scan_expr_eq_arith(g, norm_pkg, cur_tc, e, acc)
-  }
-}
-
-///|
 fn qbe_scan_stmts_eq_arith(
   g : QbeGen,
   norm_pkg : String,
@@ -5473,11 +5406,88 @@ fn qbe_scan_stmts_eq_arith(
   stmts : Array[Stmt],
   acc : QbeGenericScanAcc,
 ) -> Unit {
-  let mut i = 0
-  while i < stmts.length() {
-    qbe_scan_stmt_eq_arith(g, norm_pkg, cur_tc, stmts[i], acc)
-    i = i + 1
-  }
+  let _ = qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(e, _d) {
+      match e {
+        EUnary(op, _, _) => if op == "-" { acc.local_arith = true }
+        EBinary(op, _, _, _) =>
+          if op == "==" || op == "!=" {
+            acc.local_eq = true
+          } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+            op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" ||
+            op == "<" || op == "<=" || op == ">" || op == ">=" {
+            acc.local_arith = true
+          }
+        ECall(callee, _, _) =>
+          match callee {
+            EIdent(cname, _) => {
+              if cname == "physical_equal" && !qbe_generic_has_user_callee_in(cur_tc, "physical_equal") {
+                acc.local_eq = true
+              }
+              match cur_tc.fns.get(cname) {
+                Some(fi) => qbe_generic_add_callee_candidate(g, norm_pkg, cur_tc, fi, acc)
+                None => ()
+              }
+            }
+            EPath(qual, mem, _) => {
+              let mut hit_fn = false
+              match qbe_generic_resolve_pkg_in_tc(g, norm_pkg, cur_tc, qual) {
+                Some(ipkg) =>
+                  match ipkg.tc.fns.get(mem) {
+                    Some(fi) => {
+                      hit_fn = true
+                      qbe_generic_add_callee_candidate(
+                        g,
+                        qbe_norm_mono_pkg(g, ipkg.name),
+                        ipkg.tc,
+                        fi,
+                        acc,
+                      )
+                    }
+                    None => ()
+                  }
+                None => ()
+              }
+              if !hit_fn {
+                let _ = qbe_generic_add_method_key(g, norm_pkg, cur_tc, qual + "::" + mem, false, acc)
+              }
+            }
+            _ => ()
+          }
+        EMethodCall(_, mname, _, sp) => {
+          if mname == "contains" {
+            acc.local_eq = true
+          }
+          let mut resolved = false
+          match rm_get_base(cur_tc.resolved_method_calls, qbe_span_base(g, cur_tc, sp), RM_TAG_BARE) {
+            Some(mk) => resolved = qbe_generic_add_method_key(g, norm_pkg, cur_tc, mk, true, acc)
+            None => ()
+          }
+          if !resolved {
+            let cands = qbe_generic_meth_candidates(g, norm_pkg, cur_tc, mname)
+            let mut ci = 0
+            while ci < cands.length() {
+              let _ = qbe_generic_add_method_key(g, norm_pkg, cur_tc, cands[ci], true, acc)
+              ci = ci + 1
+            }
+          }
+        }
+        _ => ()
+      }
+      0
+    },
+    fn(st, _d) {
+      match st {
+        SCompoundAssign(_, _, _, _) => acc.local_arith = true
+        _ => ()
+      }
+      0
+    },
+  )
 }
 
 ///|
@@ -7267,258 +7277,128 @@ fn qbe_pat_has_option(pat : Pattern) -> Bool {
 }
 
 ///|
-fn qbe_expr_has_option(g : QbeGen, depth : Int, e : Expr) -> Bool {
-  if depth > 16 {
-    return false
-  }
-  match e {
-    EIdent(name, _) => name == "None"
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => false
-    ETry(_, _) => true
-    EUnary(_, inner, _) | EMove(inner, _) | EField(inner, _, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
-      qbe_expr_has_option(g, depth + 1, inner)
-    EAs(inner, ty, _) =>
-      qbe_type_expr_has_option(g, ty, 0) ||
-      qbe_expr_has_option(g, depth + 1, inner)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      qbe_expr_has_option(g, depth + 1, l) ||
-      qbe_expr_has_option(g, depth + 1, r)
-    ECall(callee, args, _) => {
-      match callee {
-        EIdent(cname, _) => {
-          if cname == "Some" || cname == "Ok" || cname == "Err" {
-            return true
-          }
-          if depth <= 12 {
-            let cf_opt : Option[FnInfo] = if g.mono_pkg != "" {
-              match g.tc.imported_pkgs.get(g.mono_pkg) {
-                Some(ipkg) => ipkg.tc.fns.get(cname)
-                None => g.tc.fns.get(cname)
+fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
+  qbe_ast_any_stmts(
+    stmts,
+    depth,
+    16,
+    false,
+    fn(e, d) {
+      match e {
+        EIdent(name, _) => if name == "None" { 1 } else { -1 }
+        ETry(_, _) => 1
+        EAs(_, ty, _) => if qbe_type_expr_has_option(g, ty, 0) { 1 } else { 0 }
+        ECall(callee, _, _) => {
+          match callee {
+            EIdent(cname, _) => {
+              if cname == "Some" || cname == "Ok" || cname == "Err" {
+                return 1
               }
-            } else {
-              g.tc.fns.get(cname)
-            }
-            match cf_opt {
-              Some(cf) =>
-                if cf.decl.type_params.length() > 0 &&
-                  qbe_fn_uses_option_depth(g, cf, g.mono_pkg, depth + 4) {
-                  return true
+              if d <= 12 {
+                let cf_opt : Option[FnInfo] = if g.mono_pkg != "" {
+                  match g.tc.imported_pkgs.get(g.mono_pkg) {
+                    Some(ipkg) => ipkg.tc.fns.get(cname)
+                    None => g.tc.fns.get(cname)
+                  }
+                } else {
+                  g.tc.fns.get(cname)
                 }
-              None => ()
+                match cf_opt {
+                  Some(cf) =>
+                    if cf.decl.type_params.length() > 0 &&
+                      qbe_fn_uses_option_depth(g, cf, g.mono_pkg, d + 4) {
+                      return 1
+                    }
+                  None => ()
+                }
+              }
             }
-          }
-        }
-        EPath(qual, mem, _) =>
-          if depth <= 12 {
-            let mut cf_opt : Option[FnInfo] = None
-            let mut cf_pkg = g.mono_pkg
-            let mkey = qual + "::" + mem
-            if g.mono_pkg != "" {
-              match g.tc.imported_pkgs.get(g.mono_pkg) {
-                Some(mpkg_info) =>
-                  match mpkg_info.tc.methods.get(mkey) {
+            EPath(qual, mem, _) =>
+              if d <= 12 {
+                let mut cf_opt : Option[FnInfo] = None
+                let mut cf_pkg = g.mono_pkg
+                let mkey = qual + "::" + mem
+                if g.mono_pkg != "" {
+                  match g.tc.imported_pkgs.get(g.mono_pkg) {
+                    Some(mpkg_info) =>
+                      match mpkg_info.tc.methods.get(mkey) {
+                        Some(mi) => cf_opt = Some(mi)
+                        None =>
+                          match resolve_alias_pkg(mpkg_info.tc, qual) {
+                            Some(ipkg) =>
+                              match ipkg.tc.fns.get(mem) {
+                                Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
+                                None => ()
+                              }
+                            None => ()
+                          }
+                      }
+                    None => ()
+                  }
+                } else {
+                  match g.tc.methods.get(mkey) {
                     Some(mi) => cf_opt = Some(mi)
                     None =>
-                      match resolve_alias_pkg(mpkg_info.tc, qual) {
+                      match qbe_resolve_pkg_in_scope(g, qual) {
                         Some(ipkg) =>
                           match ipkg.tc.fns.get(mem) {
-                            Some(fi) => {
-                              cf_opt = Some(fi)
-                              cf_pkg = ipkg.name
-                            }
+                            Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
                             None => ()
                           }
                         None => ()
                       }
                   }
-                None => ()
-              }
-            } else {
-              match g.tc.methods.get(mkey) {
-                Some(mi) => cf_opt = Some(mi)
-                None =>
-                  match qbe_resolve_pkg_in_scope(g, qual) {
-                    Some(ipkg) =>
-                      match ipkg.tc.fns.get(mem) {
-                        Some(fi) => {
-                          cf_opt = Some(fi)
-                          cf_pkg = ipkg.name
-                        }
-                        None => ()
-                      }
-                    None => ()
-                  }
-              }
-            }
-            match cf_opt {
-              Some(cf) =>
-                if cf.decl.type_params.length() > 0 &&
-                  qbe_fn_uses_option_depth(g, cf, cf_pkg, depth + 4) {
-                  return true
                 }
-              None => ()
-            }
+                match cf_opt {
+                  Some(cf) =>
+                    if cf.decl.type_params.length() > 0 &&
+                      qbe_fn_uses_option_depth(g, cf, cf_pkg, d + 4) {
+                      return 1
+                    }
+                  None => ()
+                }
+              }
+            _ => ()
           }
-        _ => ()
-      }
-      if qbe_expr_has_option(g, depth + 1, callee) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_option(g, depth + 1, args[i]) {
-          return true
+          0
         }
-        i = i + 1
-      }
-      false
-    }
-    EMethodCall(obj, mname, args, _) => {
-      if (mname == "upgrade" && args.length() == 0) || qbe_expr_has_option(g, depth + 1, obj) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_option(g, depth + 1, args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_option(g, depth + 1, elems[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, _spread, fields, _) => {
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_option(g, depth + 1, fields[i].value) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) => qbe_stmts_have_option(g, depth + 1, stmts)
-    EIf(cond, then_s, else_opt, _) => {
-      if qbe_expr_has_option(g, depth + 1, cond) ||
-        qbe_stmts_have_option(g, depth + 1, then_s) {
-        return true
-      }
-      match else_opt {
-        Some(ee) => qbe_expr_has_option(g, depth + 1, ee)
-        None => false
-      }
-    }
-    EIs(scrut, pat, _) => qbe_expr_has_option(g, depth + 1, scrut) || qbe_pat_has_option(pat)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_option(g, depth + 1, scrut) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        if qbe_pat_has_option(arms[i].pat) {
-          return true
-        }
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_option(g, depth + 1, ge) {
-              return true
+        EMethodCall(_, mname, args, _) =>
+          if mname == "upgrade" && args.length() == 0 { 1 } else { 0 }
+        EIs(_, pat, _) => if qbe_pat_has_option(pat) { 1 } else { 0 }
+        EMatch(_, arms, _) => {
+          let mut i = 0
+          while i < arms.length() {
+            if qbe_pat_has_option(arms[i].pat) {
+              return 1
             }
-          None => ()
+            i = i + 1
+          }
+          0
         }
-        if qbe_expr_has_option(g, depth + 1, arms[i].body) {
-          return true
+        EClosure(ps, rty, _, _) => {
+          if qbe_type_expr_has_option(g, rty, 0) {
+            return 1
+          }
+          let mut i = 0
+          while i < ps.length() {
+            if qbe_type_expr_has_option(g, ps[i].ty, 0) {
+              return 1
+            }
+            i = i + 1
+          }
+          0
         }
-        i = i + 1
+        _ => 0
       }
-      false
-    }
-    EClosure(ps, rty, body, _) => {
-      if qbe_type_expr_has_option(g, rty, 0) {
-        return true
+    },
+    fn(st, _d) {
+      match st {
+        SLet(_, _, ty, _, _) | SLetTuple(_, ty, _, _) =>
+          if qbe_type_expr_has_option(g, ty, 0) { 1 } else { 0 }
+        _ => 0
       }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_option(g, ps[i].ty, 0) {
-          return true
-        }
-        i = i + 1
-      }
-      qbe_stmts_have_option(g, depth + 1, body)
-    }
-  }
-}
-
-///|
-fn qbe_stmt_has_option(g : QbeGen, depth : Int, st : Stmt) -> Bool {
-  if depth > 16 {
-    return false
-  }
-  match st {
-    SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) =>
-      qbe_type_expr_has_option(g, ty, 0) ||
-      qbe_expr_has_option(g, depth + 1, init)
-    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) =>
-      qbe_expr_has_option(g, depth + 1, l) ||
-      qbe_expr_has_option(g, depth + 1, r)
-    SWhile(c, body, _) | SGuard(c, body, _) =>
-      qbe_expr_has_option(g, depth + 1, c) ||
-      qbe_stmts_have_option(g, depth + 1, body)
-    SBenchLoop(body, _) => qbe_stmts_have_option(g, depth + 1, body)
-    SFor(init, c, step, body, _) =>
-      qbe_stmt_has_option(g, depth + 1, init) ||
-      qbe_expr_has_option(g, depth + 1, c) ||
-      qbe_stmt_has_option(g, depth + 1, step) ||
-      qbe_stmts_have_option(g, depth + 1, body)
-    SForRange(_, a, b, _, body, _) =>
-      qbe_expr_has_option(g, depth + 1, a) ||
-      qbe_expr_has_option(g, depth + 1, b) ||
-      qbe_stmts_have_option(g, depth + 1, body)
-    SForIn(_, _, it, body, _) =>
-      qbe_expr_has_option(g, depth + 1, it) ||
-      qbe_stmts_have_option(g, depth + 1, body)
-    SReturn(ro, _) =>
-      match ro {
-        Some(re) => qbe_expr_has_option(g, depth + 1, re)
-        None => false
-      }
-    SBreak(_) | SContinue(_) => false
-    SDebugAssert(c, m, _) =>
-      qbe_expr_has_option(g, depth + 1, c) ||
-      qbe_expr_has_option(g, depth + 1, m)
-    SExpr(e, _) => qbe_expr_has_option(g, depth + 1, e)
-  }
-}
-
-///|
-fn qbe_stmts_have_option(g : QbeGen, depth : Int, stmts : Array[Stmt]) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    if qbe_stmt_has_option(g, depth, stmts[i]) {
-      return true
-    }
-    i = i + 1
-  }
-  false
+    },
+  )
 }
 
 ///|
@@ -7906,272 +7786,6 @@ fn qbe_sync_method_key_uses(
 }
 
 ///|
-fn qbe_expr_has_sync_or_container(
-  g : QbeGen,
-  depth : Int,
-  e : Expr,
-  include_read_arr : Bool,
-  call_depth : Int,
-  visited : Map[String, Bool],
-) -> Bool {
-  if call_depth > 8 {
-    return true
-  }
-  if depth > 16 {
-    return false
-  }
-  match e {
-    EScope(_, _, _) | ESpawn(_, _, _) => true
-    EPath(qual, _, _) => qual == "Mutex" || qual == "Channel"
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EUnit(_) => false
-    EUnary(_, inner, _)
-    | EMove(inner, _)
-    | ETry(inner, _)
-    | EField(inner, _, _)
-    | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, inner, include_read_arr, call_depth, visited)
-    EAs(inner, ty, _) =>
-      qbe_type_expr_has_sync_or_container(g, ty, 0, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, inner, include_read_arr, call_depth, visited)
-    EBinary(_, l, r, _) | EIndex(l, r, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, l, include_read_arr, call_depth, visited) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, r, include_read_arr, call_depth, visited)
-    ECall(callee, args, _) => {
-      if qbe_expr_has_sync_or_container(g, depth + 1, callee, include_read_arr, call_depth, visited) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, args[i], include_read_arr, call_depth, visited) {
-          return true
-        }
-        i = i + 1
-      }
-      let cur_tc = if g.mono_pkg != "" {
-        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-          Some(ipkg) => ipkg.tc
-          None => g.tc
-        }
-      } else {
-        g.tc
-      }
-      match callee {
-        EIdent(cname, _) =>
-          match cur_tc.fns.get(cname) {
-            Some(cf) =>
-              if cf.decl.type_params.length() > 0 &&
-                qbe_fn_uses_sync_or_container_inner(
-                  g, cf, g.mono_pkg, include_read_arr, call_depth + 1, visited,
-                ) {
-                return true
-              }
-            None => ()
-          }
-        EPath(qual, mem, _) => {
-          let mut cf_opt : Option[FnInfo] = None
-          let mut cf_pkg = g.mono_pkg
-          let mkey = qual + "::" + mem
-          match cur_tc.methods.get(mkey) {
-            Some(mi) => cf_opt = Some(mi)
-            None =>
-              match resolve_alias_pkg(cur_tc, qual) {
-                Some(ipkg) =>
-                  match ipkg.tc.fns.get(mem) {
-                    Some(fi) => {
-                      cf_opt = Some(fi)
-                      cf_pkg = ipkg.name
-                    }
-                    None => ()
-                  }
-                None => ()
-              }
-          }
-          match cf_opt {
-            Some(cf) =>
-              if cf.decl.type_params.length() > 0 &&
-                qbe_fn_uses_sync_or_container_inner(
-                  g, cf, cf_pkg, include_read_arr, call_depth + 1, visited,
-                ) {
-                return true
-              }
-            None =>
-              if qbe_sync_method_key_uses(
-                g, cur_tc, mkey, include_read_arr, call_depth, visited,
-              ) {
-                return true
-              }
-          }
-        }
-        _ => ()
-      }
-      false
-    }
-    EMethodCall(obj, mname, args, sp) => {
-      if mname == "push" ||
-        mname == "set" ||
-        mname == "send" ||
-        mname == "with_lock" {
-        return true
-      }
-      if qbe_expr_has_sync_or_container(g, depth + 1, obj, include_read_arr, call_depth, visited) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, args[i], include_read_arr, call_depth, visited) {
-          return true
-        }
-        i = i + 1
-      }
-      let cur_tc = if g.mono_pkg != "" {
-        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-          Some(ipkg) => ipkg.tc
-          None => g.tc
-        }
-      } else {
-        g.tc
-      }
-      match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
-        Some(mk) =>
-          if qbe_sync_method_key_uses(g, cur_tc, mk, include_read_arr, call_depth, visited) {
-            return true
-          }
-        None => ()
-      }
-      false
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, elems[i], include_read_arr, call_depth, visited) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(b) =>
-          if qbe_expr_has_sync_or_container(g, depth + 1, b, include_read_arr, call_depth, visited) {
-            return true
-          }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_sync_or_container(g, depth + 1, fields[i].value, include_read_arr, call_depth, visited) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) =>
-      qbe_stmts_have_sync_or_container(g, depth + 1, stmts, include_read_arr, call_depth, visited)
-    EIf(cond, then_s, else_opt, _) => {
-      if qbe_expr_has_sync_or_container(g, depth + 1, cond, include_read_arr, call_depth, visited) ||
-        qbe_stmts_have_sync_or_container(g, depth + 1, then_s, include_read_arr, call_depth, visited) {
-        return true
-      }
-      match else_opt {
-        Some(ee) => qbe_expr_has_sync_or_container(g, depth + 1, ee, include_read_arr, call_depth, visited)
-        None => false
-      }
-    }
-    EIs(scrut, _, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, scrut, include_read_arr, call_depth, visited)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_sync_or_container(g, depth + 1, scrut, include_read_arr, call_depth, visited) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_sync_or_container(g, depth + 1, ge, include_read_arr, call_depth, visited) {
-              return true
-            }
-          None => ()
-        }
-        if qbe_expr_has_sync_or_container(g, depth + 1, arms[i].body, include_read_arr, call_depth, visited) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EClosure(_, _, body, _) =>
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
-  }
-}
-
-///|
-fn qbe_stmt_has_sync_or_container(
-  g : QbeGen,
-  depth : Int,
-  st : Stmt,
-  include_read_arr : Bool,
-  call_depth : Int,
-  visited : Map[String, Bool],
-) -> Bool {
-  if call_depth > 8 {
-    return true
-  }
-  if depth > 16 {
-    return false
-  }
-  match st {
-    SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) =>
-      qbe_type_expr_has_sync_or_container(g, ty, 0, include_read_arr) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, init, include_read_arr, call_depth, visited)
-    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, l, include_read_arr, call_depth, visited) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, r, include_read_arr, call_depth, visited)
-    SWhile(c, body, _) | SGuard(c, body, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr, call_depth, visited) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
-    SBenchLoop(body, _) =>
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
-    SFor(init, c, step, body, _) =>
-      qbe_stmt_has_sync_or_container(g, depth + 1, init, include_read_arr, call_depth, visited) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr, call_depth, visited) ||
-      qbe_stmt_has_sync_or_container(g, depth + 1, step, include_read_arr, call_depth, visited) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
-    SForRange(_, a, b, _, body, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, a, include_read_arr, call_depth, visited) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, b, include_read_arr, call_depth, visited) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
-    SForIn(_, _, it, body, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, it, include_read_arr, call_depth, visited) ||
-      qbe_stmts_have_sync_or_container(g, depth + 1, body, include_read_arr, call_depth, visited)
-    SReturn(ro, _) =>
-      match ro {
-        Some(re) =>
-          qbe_expr_has_sync_or_container(g, depth + 1, re, include_read_arr, call_depth, visited)
-        None => false
-      }
-    SBreak(_) | SContinue(_) => false
-    SDebugAssert(c, m, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, c, include_read_arr, call_depth, visited) ||
-      qbe_expr_has_sync_or_container(g, depth + 1, m, include_read_arr, call_depth, visited)
-    SExpr(e, _) =>
-      qbe_expr_has_sync_or_container(g, depth + 1, e, include_read_arr, call_depth, visited)
-  }
-}
-
-///|
 fn qbe_stmts_have_sync_or_container(
   g : QbeGen,
   depth : Int,
@@ -8180,14 +7794,101 @@ fn qbe_stmts_have_sync_or_container(
   call_depth : Int,
   visited : Map[String, Bool],
 ) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    if qbe_stmt_has_sync_or_container(g, depth, stmts[i], include_read_arr, call_depth, visited) {
-      return true
-    }
-    i = i + 1
+  if call_depth > 8 {
+    return true
   }
-  false
+  let cur_tc = if g.mono_pkg != "" {
+    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
+      Some(ipkg) => ipkg.tc
+      None => g.tc
+    }
+  } else {
+    g.tc
+  }
+  qbe_ast_any_stmts(
+    stmts,
+    depth,
+    16,
+    false,
+    fn(e, _d) {
+      match e {
+        EScope(_, _, _) | ESpawn(_, _, _) => 1
+        EPath(qual, _, _) => if qual == "Mutex" || qual == "Channel" { 1 } else { -1 }
+        EAs(_, ty, _) =>
+          if qbe_type_expr_has_sync_or_container(g, ty, 0, include_read_arr) { 1 } else { 0 }
+        ECall(callee, _, _) => {
+          match callee {
+            EIdent(cname, _) =>
+              match cur_tc.fns.get(cname) {
+                Some(cf) =>
+                  if cf.decl.type_params.length() > 0 &&
+                    qbe_fn_uses_sync_or_container_inner(
+                      g, cf, g.mono_pkg, include_read_arr, call_depth + 1, visited,
+                    ) {
+                    return 1
+                  }
+                None => ()
+              }
+            EPath(qual, mem, _) => {
+              let mut cf_opt : Option[FnInfo] = None
+              let mut cf_pkg = g.mono_pkg
+              let mkey = qual + "::" + mem
+              match cur_tc.methods.get(mkey) {
+                Some(mi) => cf_opt = Some(mi)
+                None =>
+                  match resolve_alias_pkg(cur_tc, qual) {
+                    Some(ipkg) =>
+                      match ipkg.tc.fns.get(mem) {
+                        Some(fi) => { cf_opt = Some(fi); cf_pkg = ipkg.name }
+                        None => ()
+                      }
+                    None => ()
+                  }
+              }
+              match cf_opt {
+                Some(cf) =>
+                  if cf.decl.type_params.length() > 0 &&
+                    qbe_fn_uses_sync_or_container_inner(
+                      g, cf, cf_pkg, include_read_arr, call_depth + 1, visited,
+                    ) {
+                    return 1
+                  }
+                None =>
+                  if qbe_sync_method_key_uses(
+                    g, cur_tc, mkey, include_read_arr, call_depth, visited,
+                  ) {
+                    return 1
+                  }
+              }
+            }
+            _ => ()
+          }
+          0
+        }
+        EMethodCall(_, mname, _, sp) => {
+          if mname == "push" || mname == "set" || mname == "send" || mname == "with_lock" {
+            return 1
+          }
+          match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
+            Some(mk) =>
+              if qbe_sync_method_key_uses(g, cur_tc, mk, include_read_arr, call_depth, visited) {
+                return 1
+              }
+            None => ()
+          }
+          0
+        }
+        _ => 0
+      }
+    },
+    fn(st, _d) {
+      match st {
+        SLet(_, _, ty, _, _) | SLetTuple(_, ty, _, _) =>
+          if qbe_type_expr_has_sync_or_container(g, ty, 0, include_read_arr) { 1 } else { 0 }
+        _ => 0
+      }
+    },
+  )
 }
 
 ///|
@@ -8501,282 +8202,116 @@ fn qbe_map_method_key_uses(
 }
 
 ///|
-fn qbe_expr_has_map(
-  g : QbeGen,
-  depth : Int,
-  visited : Map[String, Bool],
-  e : Expr,
-) -> Bool {
-  if depth > 128 {
-    return true
-  }
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EUnit(_) => false
-    EIdent(cname, _) => {
-      if cname == "Map" {
-        return true
-      }
-      let cur_tc = if g.mono_pkg != "" {
-        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-          Some(ipkg) => ipkg.tc
-          None => g.tc
-        }
-      } else {
-        g.tc
-      }
-      match cur_tc.fns.get(cname) {
-        Some(cf) =>
-          cf.decl.type_params.length() > 0 &&
-          qbe_fn_uses_map_inner(g, cf, g.mono_pkg, visited)
-        None => false
-      }
-    }
-    EPath(qual, mem, _) => {
-      if qual == "Map" {
-        return true
-      }
-      let cur_tc = if g.mono_pkg != "" {
-        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-          Some(ipkg) => ipkg.tc
-          None => g.tc
-        }
-      } else {
-        g.tc
-      }
-      if qbe_map_method_key_uses(g, cur_tc, qual + "::" + mem, visited) {
-        return true
-      }
-      match resolve_alias_pkg(cur_tc, qual) {
-        Some(ipkg) =>
-          match ipkg.tc.fns.get(mem) {
-            Some(fi) =>
-              fi.decl.type_params.length() > 0 &&
-              qbe_fn_uses_map_inner(g, fi, ipkg.name, visited)
-            None => false
-          }
-        None => false
-      }
-    }
-    EUnary(_, inner, _)
-    | EMove(inner, _)
-    | ETry(inner, _)
-    | EField(inner, _, _)
-    | ENamedArg(_, _, inner, _)
-    | EMutArg(inner, _) => qbe_expr_has_map(g, depth + 1, visited, inner)
-    EAs(inner, ty, _) =>
-      qbe_type_expr_has_map(g, ty, 0) || qbe_expr_has_map(g, depth + 1, visited, inner)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      qbe_expr_has_map(g, depth + 1, visited, l) ||
-      qbe_expr_has_map(g, depth + 1, visited, r)
-    ECall(callee, args, _) => {
-      if qbe_expr_has_map(g, depth + 1, visited, callee) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_map(g, depth + 1, visited, args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EMethodCall(obj, mname, args, sp) => {
-      if qbe_expr_has_map(g, depth + 1, visited, obj) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_map(g, depth + 1, visited, args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      let cur_tc = if g.mono_pkg != "" {
-        match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
-          Some(ipkg) => ipkg.tc
-          None => g.tc
-        }
-      } else {
-        g.tc
-      }
-      match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
-        Some(mk) =>
-          if qbe_map_method_key_uses(g, cur_tc, mk, visited) {
-            return true
-          }
-        None => {
-          let recv_ty_opt = match tc_expr_ty_get(cur_tc, expr_span(obj)) {
-            Some(t) => Some(t)
-            None => qbe_probe_expr_ty(g, obj)
-          }
-          match recv_ty_opt {
-            Some(TStruct(sname, _)) | Some(TEnum(sname, _)) =>
-              match qbe_lookup_method_info(g, sname, mname) {
-                Some(mi) => {
-                  let qp = split_qual_name(sname)
-                  let mpkg = if qp.prefix != "" { qp.prefix } else { g.mono_pkg }
-                  if mi.decl.type_params.length() > 0 &&
-                    qbe_fn_uses_map_inner(g, mi, mpkg, visited) {
-                    return true
-                  }
-                }
-                None => ()
-              }
-            _ => ()
-          }
-        }
-      }
-      false
-    }
-    EArrayLit(elems, _)
-    | ETuple(elems, _)
-    | EInterp(elems, _)
-    | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_map(g, depth + 1, visited, elems[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(b) =>
-          if qbe_expr_has_map(g, depth + 1, visited, b) {
-            return true
-          }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_map(g, depth + 1, visited, fields[i].value) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) => qbe_stmts_have_map(g, depth + 1, visited, stmts)
-    EIf(cond, then_s, else_opt, _) => {
-      if qbe_expr_has_map(g, depth + 1, visited, cond) ||
-        qbe_stmts_have_map(g, depth + 1, visited, then_s) {
-        return true
-      }
-      match else_opt {
-        Some(ee) => qbe_expr_has_map(g, depth + 1, visited, ee)
-        None => false
-      }
-    }
-    EIs(scrut, _, _) => qbe_expr_has_map(g, depth + 1, visited, scrut)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_map(g, depth + 1, visited, scrut) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_map(g, depth + 1, visited, ge) {
-              return true
-            }
-          None => ()
-        }
-        if qbe_expr_has_map(g, depth + 1, visited, arms[i].body) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EClosure(ps, rty, body, _) => {
-      if qbe_type_expr_has_map(g, rty, 0) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_map(g, ps[i].ty, 0) {
-          return true
-        }
-        i = i + 1
-      }
-      qbe_stmts_have_map(g, depth + 1, visited, body)
-    }
-  }
-}
-
-///|
-fn qbe_stmt_has_map(
-  g : QbeGen,
-  depth : Int,
-  visited : Map[String, Bool],
-  st : Stmt,
-) -> Bool {
-  if depth > 128 {
-    return true
-  }
-  match st {
-    SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) =>
-      qbe_type_expr_has_map(g, ty, 0) || qbe_expr_has_map(g, depth + 1, visited, init)
-    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) =>
-      qbe_expr_has_map(g, depth + 1, visited, l) ||
-      qbe_expr_has_map(g, depth + 1, visited, r)
-    SWhile(c, body, _) | SGuard(c, body, _) =>
-      qbe_expr_has_map(g, depth + 1, visited, c) ||
-      qbe_stmts_have_map(g, depth + 1, visited, body)
-    SBenchLoop(body, _) => qbe_stmts_have_map(g, depth + 1, visited, body)
-    SFor(init, c, step, body, _) =>
-      qbe_stmt_has_map(g, depth + 1, visited, init) ||
-      qbe_expr_has_map(g, depth + 1, visited, c) ||
-      qbe_stmt_has_map(g, depth + 1, visited, step) ||
-      qbe_stmts_have_map(g, depth + 1, visited, body)
-    SForRange(_, a, b, _, body, _) =>
-      qbe_expr_has_map(g, depth + 1, visited, a) ||
-      qbe_expr_has_map(g, depth + 1, visited, b) ||
-      qbe_stmts_have_map(g, depth + 1, visited, body)
-    SForIn(_, _, it, body, _) =>
-      qbe_expr_has_map(g, depth + 1, visited, it) ||
-      qbe_stmts_have_map(g, depth + 1, visited, body)
-    SReturn(ro, _) =>
-      match ro {
-        Some(re) => qbe_expr_has_map(g, depth + 1, visited, re)
-        None => false
-      }
-    SBreak(_) | SContinue(_) => false
-    SDebugAssert(c, m, _) =>
-      qbe_expr_has_map(g, depth + 1, visited, c) ||
-      qbe_expr_has_map(g, depth + 1, visited, m)
-    SExpr(e, _) => qbe_expr_has_map(g, depth + 1, visited, e)
-  }
-}
-
-///|
 fn qbe_stmts_have_map(
   g : QbeGen,
   depth : Int,
   visited : Map[String, Bool],
   stmts : Array[Stmt],
 ) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    if qbe_stmt_has_map(g, depth, visited, stmts[i]) {
-      return true
+  let cur_tc = if g.mono_pkg != "" {
+    match lookup_imported_pkg_transitive(g.tc, g.mono_pkg) {
+      Some(ipkg) => ipkg.tc
+      None => g.tc
     }
-    i = i + 1
+  } else {
+    g.tc
   }
-  false
+  qbe_ast_any_stmts(
+    stmts,
+    depth,
+    128,
+    true,
+    fn(e, _d) {
+      match e {
+        EIdent(cname, _) => {
+          if cname == "Map" {
+            return 1
+          }
+          match cur_tc.fns.get(cname) {
+            Some(cf) =>
+              if cf.decl.type_params.length() > 0 &&
+                qbe_fn_uses_map_inner(g, cf, g.mono_pkg, visited) {
+                1
+              } else {
+                -1
+              }
+            None => -1
+          }
+        }
+        EPath(qual, mem, _) => {
+          if qual == "Map" || qbe_map_method_key_uses(g, cur_tc, qual + "::" + mem, visited) {
+            return 1
+          }
+          match resolve_alias_pkg(cur_tc, qual) {
+            Some(ipkg) =>
+              match ipkg.tc.fns.get(mem) {
+                Some(fi) =>
+                  if fi.decl.type_params.length() > 0 &&
+                    qbe_fn_uses_map_inner(g, fi, ipkg.name, visited) {
+                    1
+                  } else {
+                    -1
+                  }
+                None => -1
+              }
+            None => -1
+          }
+        }
+        EAs(_, ty, _) => if qbe_type_expr_has_map(g, ty, 0) { 1 } else { 0 }
+        EMethodCall(obj, mname, _, sp) => {
+          match rm_get(cur_tc.resolved_method_calls, sp, RM_TAG_BARE) {
+            Some(mk) =>
+              if qbe_map_method_key_uses(g, cur_tc, mk, visited) {
+                return 1
+              }
+            None => {
+              let recv_ty_opt = match tc_expr_ty_get(cur_tc, expr_span(obj)) {
+                Some(t) => Some(t)
+                None => qbe_probe_expr_ty(g, obj)
+              }
+              match recv_ty_opt {
+                Some(TStruct(sname, _)) | Some(TEnum(sname, _)) =>
+                  match qbe_lookup_method_info(g, sname, mname) {
+                    Some(mi) => {
+                      let qp = split_qual_name(sname)
+                      let mpkg = if qp.prefix != "" { qp.prefix } else { g.mono_pkg }
+                      if mi.decl.type_params.length() > 0 &&
+                        qbe_fn_uses_map_inner(g, mi, mpkg, visited) {
+                        return 1
+                      }
+                    }
+                    None => ()
+                  }
+                _ => ()
+              }
+            }
+          }
+          0
+        }
+        EClosure(ps, rty, _, _) => {
+          if qbe_type_expr_has_map(g, rty, 0) {
+            return 1
+          }
+          let mut i = 0
+          while i < ps.length() {
+            if qbe_type_expr_has_map(g, ps[i].ty, 0) {
+              return 1
+            }
+            i = i + 1
+          }
+          0
+        }
+        _ => 0
+      }
+    },
+    fn(st, _d) {
+      match st {
+        SLet(_, _, ty, _, _) | SLetTuple(_, ty, _, _) =>
+          if qbe_type_expr_has_map(g, ty, 0) { 1 } else { 0 }
+        _ => 0
+      }
+    },
+  )
 }
 
 ///|
@@ -9185,348 +8720,6 @@ fn qbe_is_builtin_scalar_method_for(ty : Ty, mname : String) -> Bool {
 }
 
 ///|
-fn qbe_stmts_rebind_name(stmts : Array[Stmt], name : String) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    match stmts[i] {
-      SLet(n, _, _, init, _) =>
-        if n == name || qbe_expr_rebinds_ident(init, name) {
-          return true
-        }
-      SLetTuple(ns, _, init, _) => {
-        let mut ni = 0
-        while ni < ns.length() {
-          if ns[ni] == name {
-            return true
-          }
-          ni = ni + 1
-        }
-        if qbe_expr_rebinds_ident(init, name) {
-          return true
-        }
-      }
-      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) =>
-        if qbe_expr_rebinds_ident(l, name) || qbe_expr_rebinds_ident(r, name) {
-          return true
-        }
-      SWhile(c, body, _) | SGuard(c, body, _) =>
-        if qbe_expr_rebinds_ident(c, name) || qbe_stmts_rebind_name(body, name) {
-          return true
-        }
-      SBenchLoop(body, _) =>
-        if qbe_stmts_rebind_name(body, name) {
-          return true
-        }
-      SFor(init, c, step, body, _) =>
-        if qbe_stmts_rebind_name([init], name) ||
-          qbe_expr_rebinds_ident(c, name) ||
-          qbe_stmts_rebind_name([step], name) ||
-          qbe_stmts_rebind_name(body, name) {
-          return true
-        }
-      SForRange(v, a, b, _, body, _) =>
-        if v == name ||
-          qbe_expr_rebinds_ident(a, name) ||
-          qbe_expr_rebinds_ident(b, name) ||
-          qbe_stmts_rebind_name(body, name) {
-          return true
-        }
-      SForIn(v1, v2, it, body, _) =>
-        if v1 == name ||
-          v2 == name ||
-          qbe_expr_rebinds_ident(it, name) ||
-          qbe_stmts_rebind_name(body, name) {
-          return true
-        }
-      SReturn(ro, _) =>
-        match ro {
-          Some(re) => if qbe_expr_rebinds_ident(re, name) { return true }
-          None => ()
-        }
-      SDebugAssert(c, m, _) =>
-        if qbe_expr_rebinds_ident(c, name) || qbe_expr_rebinds_ident(m, name) {
-          return true
-        }
-      SExpr(e, _) => if qbe_expr_rebinds_ident(e, name) { return true }
-      SBreak(_) | SContinue(_) => ()
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
-fn qbe_expr_has_array_layout(
-  g : QbeGen,
-  depth : Int,
-  call_depth : Int,
-  visited : Map[String, Bool],
-  scalar_params : Map[String, Ty],
-  e : Expr,
-) -> Bool {
-  if depth > 16 {
-    return true
-  }
-  match e {
-    EArrayLit(_, _) | EIndex(_, _, _) => true
-    EPath(qual, _, _) => qual == "Array" || qual == "FixedArray" || qual == "ImmArray"
-    EMethodCall(recv, mname, args, _) => {
-      let recv_scalar_ty : Option[Ty] = match recv {
-        EInt(_, _) => Some(TInt)
-        EInt64(_, _) => Some(TInt64)
-        EUInt(_, _) => Some(TUInt)
-        EUInt64(_, _) => Some(TUInt64)
-        EDouble(_, _) => Some(TDouble)
-        EFloat(_, _) => Some(TFloat)
-        EBool(_, _) => Some(TBool)
-        EByte(_, _) => Some(TByte)
-        EChar(_, _) => Some(TChar)
-        EIdent(vn, _) => scalar_params.get(vn)
-        _ => None
-      }
-      let is_builtin_scalar = match recv_scalar_ty {
-        Some(rty) => qbe_is_builtin_scalar_method_for(rty, mname)
-        None => false
-      }
-      if is_builtin_scalar {
-        if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, recv) {
-          return true
-        }
-        let mut i = 0
-        while i < args.length() {
-          if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, args[i]) {
-            return true
-          }
-          i = i + 1
-        }
-        false
-      } else {
-        true
-      }
-    }
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EUnit(_) => false
-    EUnary(_, inner, _)
-    | EMove(inner, _)
-    | ETry(inner, _)
-    | EField(inner, _, _)
-    | ENamedArg(_, _, inner, _)
-    | EMutArg(inner, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, inner)
-    EAs(inner, ty, _) =>
-      qbe_type_expr_has_array(g, ty, 0) ||
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, inner)
-    EBinary(_, l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, l) ||
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, r)
-    ECall(callee, args, _) => {
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      match callee {
-        EIdent(fnm, _) => {
-          let cur_tc = if g.mono_pkg != "" {
-            match g.tc.imported_pkgs.get(g.mono_pkg) {
-              Some(ipkg) => ipkg.tc
-              None => g.tc
-            }
-          } else {
-            g.tc
-          }
-          match cur_tc.fns.get(fnm) {
-            Some(cfi) =>
-              if cfi.decl.type_params.length() > 0 {
-                qbe_fn_uses_array_layout_inner(g, cfi, g.mono_pkg, call_depth + 1, visited)
-              } else {
-                false
-              }
-            None =>
-              // Unresolved callee (e.g. closure parameter or builtin): conservative.
-              fnm != "Some" && fnm != "Ok" && fnm != "Err" && fnm != "panic"
-          }
-        }
-        EPath(qual, fnm, _) => {
-          if qual == "Array" || qual == "FixedArray" || qual == "ImmArray" {
-            return true
-          }
-          if qual == "Option" || qual == "Result" {
-            return false
-          }
-          let cur_tc = if g.mono_pkg != "" {
-            match g.tc.imported_pkgs.get(g.mono_pkg) {
-              Some(ipkg) => ipkg.tc
-              None => g.tc
-            }
-          } else {
-            g.tc
-          }
-          let real_pkg = match cur_tc.import_aliases.get(qual) {
-            Some(pn) => pn
-            None => qual
-          }
-          let target_pkg_opt = match cur_tc.imported_pkgs.get(real_pkg) {
-            Some(ip) => Some(ip)
-            None => g.tc.all_imported_pkgs.get(real_pkg)
-          }
-          match target_pkg_opt {
-            Some(ipkg) =>
-              match ipkg.tc.fns.get(fnm) {
-                Some(cfi) =>
-                  if cfi.decl.type_params.length() > 0 {
-                    qbe_fn_uses_array_layout_inner(g, cfi, ipkg.name, call_depth + 1, visited)
-                  } else {
-                    false
-                  }
-                None => true
-              }
-            None => true
-          }
-        }
-        _ => true
-      }
-    }
-    ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, elems[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(b) =>
-          if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, b) {
-            return true
-          }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, fields[i].value) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) =>
-      qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, scalar_params, stmts)
-    EIf(cond, then_s, else_opt, _) => {
-      if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, cond) ||
-        qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, scalar_params, then_s) {
-        return true
-      }
-      match else_opt {
-        Some(ee) => qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, ee)
-        None => false
-      }
-    }
-    EIs(scrut, _, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, scrut)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, scrut) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, ge) {
-              return true
-            }
-          None => ()
-        }
-        if qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, arms[i].body) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EClosure(ps, rty, body, _) => {
-      if qbe_type_expr_has_array(g, rty, 0) {
-        return true
-      }
-      let mut i = 0
-      while i < ps.length() {
-        if qbe_type_expr_has_array(g, ps[i].ty, 0) {
-          return true
-        }
-        i = i + 1
-      }
-      qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, Map([]), body)
-    }
-  }
-}
-
-///|
-fn qbe_stmt_has_array_layout(
-  g : QbeGen,
-  depth : Int,
-  call_depth : Int,
-  visited : Map[String, Bool],
-  scalar_params : Map[String, Ty],
-  st : Stmt,
-) -> Bool {
-  if depth > 16 {
-    return true
-  }
-  match st {
-    SLet(_, _, ty, init, _) | SLetTuple(_, ty, init, _) =>
-      qbe_type_expr_has_array(g, ty, 0) ||
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, init)
-    SAssign(l, r, _) | SCompoundAssign(_, l, r, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, l) ||
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, r)
-    SWhile(c, body, _) | SGuard(c, body, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, c) ||
-      qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, scalar_params, body)
-    SBenchLoop(body, _) =>
-      qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, scalar_params, body)
-    SFor(init, c, step, body, _) =>
-      qbe_stmt_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, init) ||
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, c) ||
-      qbe_stmt_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, step) ||
-      qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, scalar_params, body)
-    SForRange(_, a, b, _, body, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, a) ||
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, b) ||
-      qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, scalar_params, body)
-    SForIn(_, _, it, body, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, it) ||
-      qbe_stmts_have_array_layout(g, depth + 1, call_depth, visited, scalar_params, body)
-    SReturn(ro, _) =>
-      match ro {
-        Some(re) => qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, re)
-        None => false
-      }
-    SBreak(_) | SContinue(_) => false
-    SDebugAssert(c, m, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, c) ||
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, m)
-    SExpr(e, _) =>
-      qbe_expr_has_array_layout(g, depth + 1, call_depth, visited, scalar_params, e)
-  }
-}
-
-///|
 fn qbe_stmts_have_array_layout(
   g : QbeGen,
   depth : Int,
@@ -9535,14 +8728,116 @@ fn qbe_stmts_have_array_layout(
   scalar_params : Map[String, Ty],
   stmts : Array[Stmt],
 ) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    if qbe_stmt_has_array_layout(g, depth, call_depth, visited, scalar_params, stmts[i]) {
-      return true
+  let cur_tc = if g.mono_pkg != "" {
+    match g.tc.imported_pkgs.get(g.mono_pkg) {
+      Some(ipkg) => ipkg.tc
+      None => g.tc
     }
-    i = i + 1
+  } else {
+    g.tc
   }
-  false
+  let on_stmt = fn(st : Stmt, _d : Int) -> Int {
+    match st {
+      SLet(_, _, ty, _, _) | SLetTuple(_, ty, _, _) =>
+        if qbe_type_expr_has_array(g, ty, 0) { 1 } else { 0 }
+      _ => 0
+    }
+  }
+  qbe_ast_any_stmts(
+    stmts,
+    depth,
+    16,
+    true,
+    fn(e, d) {
+      match e {
+        EArrayLit(_, _) | EIndex(_, _, _) => 1
+        EPath(qual, _, _) =>
+          if qual == "Array" || qual == "FixedArray" || qual == "ImmArray" { 1 } else { -1 }
+        EMethodCall(recv, mname, _, _) => {
+          let recv_scalar_ty : Option[Ty] = match recv {
+            EInt(_, _) => Some(TInt)
+            EInt64(_, _) => Some(TInt64)
+            EUInt(_, _) => Some(TUInt)
+            EUInt64(_, _) => Some(TUInt64)
+            EDouble(_, _) => Some(TDouble)
+            EFloat(_, _) => Some(TFloat)
+            EBool(_, _) => Some(TBool)
+            EByte(_, _) => Some(TByte)
+            EChar(_, _) => Some(TChar)
+            EIdent(vn, _) => scalar_params.get(vn)
+            _ => None
+          }
+          let is_builtin_scalar = match recv_scalar_ty {
+            Some(rty) => qbe_is_builtin_scalar_method_for(rty, mname)
+            None => false
+          }
+          if is_builtin_scalar { 0 } else { 1 }
+        }
+        EAs(_, ty, _) => if qbe_type_expr_has_array(g, ty, 0) { 1 } else { 0 }
+        ECall(callee, args, _) => {
+          let mut i = 0
+          while i < args.length() {
+            if qbe_stmts_have_array_layout(g, d, call_depth, visited, scalar_params, [SExpr(args[i], expr_span(args[i]))]) {
+              return 1
+            }
+            i = i + 1
+          }
+          let hit = match callee {
+            EIdent(fnm, _) =>
+              match cur_tc.fns.get(fnm) {
+                Some(cfi) =>
+                  cfi.decl.type_params.length() > 0 &&
+                  qbe_fn_uses_array_layout_inner(g, cfi, g.mono_pkg, call_depth + 1, visited)
+                None =>
+                  fnm != "Some" && fnm != "Ok" && fnm != "Err" && fnm != "panic"
+              }
+            EPath(qual, fnm, _) =>
+              if qual == "Array" || qual == "FixedArray" || qual == "ImmArray" {
+                true
+              } else if qual == "Option" || qual == "Result" {
+                false
+              } else {
+                let real_pkg = match cur_tc.import_aliases.get(qual) {
+                  Some(pn) => pn
+                  None => qual
+                }
+                let target_pkg_opt = match cur_tc.imported_pkgs.get(real_pkg) {
+                  Some(ip) => Some(ip)
+                  None => g.tc.all_imported_pkgs.get(real_pkg)
+                }
+                match target_pkg_opt {
+                  Some(ipkg) =>
+                    match ipkg.tc.fns.get(fnm) {
+                      Some(cfi) =>
+                        cfi.decl.type_params.length() > 0 &&
+                        qbe_fn_uses_array_layout_inner(g, cfi, ipkg.name, call_depth + 1, visited)
+                      None => true
+                    }
+                  None => true
+                }
+              }
+            _ => true
+          }
+          if hit { 1 } else { -1 }
+        }
+        EClosure(ps, rty, body, _) => {
+          if qbe_type_expr_has_array(g, rty, 0) {
+            return 1
+          }
+          let mut i = 0
+          while i < ps.length() {
+            if qbe_type_expr_has_array(g, ps[i].ty, 0) {
+              return 1
+            }
+            i = i + 1
+          }
+          if qbe_stmts_have_array_layout(g, d + 1, call_depth, visited, Map([]), body) { 1 } else { -1 }
+        }
+        _ => 0
+      }
+    },
+    on_stmt,
+  )
 }
 
 ///|
@@ -9578,7 +8873,7 @@ fn qbe_fn_uses_array_layout_inner(
     }
     if i < fd.params.length() &&
       qbe_is_prim_scalar_ty(finfo.param_tys[i]) &&
-      !qbe_stmts_rebind_name(fd.body, fd.params[i].name) {
+      !qbe_stmts_rebinds_ident(fd.body, fd.params[i].name) {
       scalar_params.set(fd.params[i].name, finfo.param_tys[i])
     }
     i = i + 1
@@ -9968,145 +9263,24 @@ fn qbe_mut_place_root(e : Expr) -> String {
 
 ///|
 fn qbe_expr_has_assign(e : Expr) -> Bool {
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => false
-    EMutArg(_, _) | EMove(_, _) => true
-    EUnary(_, inner, _) | EAs(inner, _, _) | ENamedArg(_, _, inner, _) =>
-      qbe_expr_has_assign(inner)
-    EBinary(_, l, r, _) => {
-      let work : Array[Expr] = [r, l]
-      while work.length() > 0 {
-        match work.pop() {
-          Some(cur) =>
-            match cur {
-              EBinary(_, cl, cr, _) => {
-                work.push(cr)
-                work.push(cl)
-              }
-              _ =>
-                if qbe_expr_has_assign(cur) {
-                  return true
-                }
-            }
-          None => break
-        }
+  qbe_ast_any_expr(
+    e,
+    0,
+    -1,
+    false,
+    fn(ce, _d) {
+      match ce {
+        EMutArg(_, _) | EMove(_, _) | EClosure(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) | ETry(_, _) => 1
+        _ => 0
       }
-      false
-    }
-    EField(o, _, _) => qbe_expr_has_assign(o)
-    EIndex(o, i, _) => qbe_expr_has_assign(o) || qbe_expr_has_assign(i)
-    ECall(callee, args, _) => {
-      if qbe_expr_has_assign(callee) {
-        return true
+    },
+    fn(st, _d) {
+      match st {
+        SExpr(_, _) => 0
+        _ => 1
       }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_assign(args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EMethodCall(obj, _, args, _) => {
-      if qbe_expr_has_assign(obj) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_assign(args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_assign(elems[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(b) => if qbe_expr_has_assign(b) { return true }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_assign(fields[i].value) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) => qbe_stmts_have_assign(stmts)
-    EIf(cond, then_stmts, else_opt, _) => {
-      if qbe_expr_has_assign(cond) || qbe_stmts_have_assign(then_stmts) {
-        return true
-      }
-      match else_opt {
-        None => false
-        Some(el) => qbe_expr_has_assign(el)
-      }
-    }
-    EIs(scrut, _, _) => qbe_expr_has_assign(scrut)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_assign(scrut) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_assign(ge) {
-              return true
-            }
-          None => ()
-        }
-        if qbe_expr_has_assign(arms[i].body) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EClosure(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) | ETry(_, _) =>
-      true
-  }
-}
-
-///|
-fn qbe_stmts_have_assign(stmts : Array[Stmt]) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    match stmts[i] {
-      SExpr(e, _) =>
-        if qbe_expr_has_assign(e) {
-          return true
-        }
-      _ => return true
-    }
-    i = i + 1
-  }
-  false
+    },
+  )
 }
 
 ///|
@@ -10209,8 +9383,6 @@ fn qbe_emit_bytes_read_core(
   g : QbeGen,
   is_view : Bool,
   obj_val : String,
-  obj_local_name : String,
-  bce_safe : Bool,
   method_name : String,
   il : String,
 ) -> Option[QbeVal] {
@@ -10237,28 +9409,26 @@ fn qbe_emit_bytes_read_core(
   }
   let pfx = if is_view { "bvr" } else { "br" }
   if width == 1 {
-    if !bce_safe {
-      let blen = if is_view {
-        let lp = qbe_tmp(g)
-        let t = qbe_tmp(g)
-        qbe_emit(g, lp + " =l add " + obj_val + ", 16")
-        qbe_emit(g, t + " =l loadl " + lp)
-        t
-      } else {
-        let t = qbe_tmp(g)
-        qbe_emit(g, t + " =l loadl " + obj_val)
-        t
-      }
-      let oob = qbe_tmp(g)
-      let l_oob = qbe_lbl(g, pfx + "1_oob")
-      let l_ok = qbe_lbl(g, pfx + "1_ok")
-      qbe_emit(g, oob + " =w cugel " + il + ", " + blen)
-      qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
-      qbe_emit_lbl(g, l_oob)
-      qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + blen + ")")
-      qbe_emit_term(g, "hlt")
-      qbe_emit_lbl(g, l_ok)
+    let blen = if is_view {
+      let lp = qbe_tmp(g)
+      let t = qbe_tmp(g)
+      qbe_emit(g, lp + " =l add " + obj_val + ", 16")
+      qbe_emit(g, t + " =l loadl " + lp)
+      t
+    } else {
+      let t = qbe_tmp(g)
+      qbe_emit(g, t + " =l loadl " + obj_val)
+      t
     }
+    let oob = qbe_tmp(g)
+    let l_oob = qbe_lbl(g, pfx + "1_oob")
+    let l_ok = qbe_lbl(g, pfx + "1_ok")
+    qbe_emit(g, oob + " =w cugel " + il + ", " + blen)
+    qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+    qbe_emit_lbl(g, l_oob)
+    qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + blen + ")")
+    qbe_emit_term(g, "hlt")
+    qbe_emit_lbl(g, l_ok)
   } else {
     let blen = if is_view {
       let lp = qbe_tmp(g)
@@ -10410,480 +9580,80 @@ fn qbe_fw_call_has_into_conv(cur_tc : TypeChecker, sp : Span, nargs : Int) -> Bo
 }
 
 ///|
-fn qbe_expr_rebinds_ident(e : Expr, name : String) -> Bool {
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => false
-    EMutArg(inner, _) =>
-      qbe_mut_place_root(inner) == name || qbe_expr_rebinds_ident(inner, name)
-    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | EField(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) =>
-      qbe_expr_rebinds_ident(inner, name)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      qbe_expr_rebinds_ident(l, name) || qbe_expr_rebinds_ident(r, name)
-    ECall(callee, args, _) => {
-      if qbe_expr_rebinds_ident(callee, name) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_rebinds_ident(args[i], name) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EMethodCall(obj, _, args, _) => {
-      if qbe_expr_rebinds_ident(obj, name) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_rebinds_ident(args[i], name) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_rebinds_ident(elems[i], name) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(sp_e) => if qbe_expr_rebinds_ident(sp_e, name) { return true }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_rebinds_ident(fields[i].value, name) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) => qbe_stmts_rebinds_ident(stmts, name)
-    EIf(cond, then_stmts, else_opt, _) => {
-      if qbe_expr_rebinds_ident(cond, name) || qbe_stmts_rebinds_ident(then_stmts, name) {
-        return true
-      }
-      match else_opt {
-        None => false
-        Some(el) => qbe_expr_rebinds_ident(el, name)
-      }
-    }
-    EIs(scrut, pat, _) => qbe_expr_rebinds_ident(scrut, name) || qbe_pat_binds_name(pat, name)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_rebinds_ident(scrut, name) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_rebinds_ident(ge, name) {
-              return true
-            }
-          None => ()
-        }
-        if qbe_pat_binds_name(arms[i].pat, name) ||
-          qbe_expr_rebinds_ident(arms[i].body, name) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EClosure(_, _, body, _) => qbe_stmts_rebinds_ident(body, name)
-  }
-}
-
-///|
-fn qbe_stmt_rebinds_ident(s : Stmt, name : String) -> Bool {
-  match s {
-    SLet(n, _, _, init, _) => n == name || qbe_expr_rebinds_ident(init, name)
-    SLetTuple(ns, _, init, _) =>
-      str_arr_contains(ns, name) || qbe_expr_rebinds_ident(init, name)
-    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) =>
-      qbe_expr_rebinds_ident(lhs, name) || qbe_expr_rebinds_ident(rhs, name)
-    SWhile(cond, body, _) | SGuard(cond, body, _) =>
-      qbe_expr_rebinds_ident(cond, name) || qbe_stmts_rebinds_ident(body, name)
-    SBenchLoop(body, _) => qbe_stmts_rebinds_ident(body, name)
-    SFor(init_s, cond, step_s, body, _) =>
-      qbe_stmt_rebinds_ident(init_s, name) ||
-      qbe_expr_rebinds_ident(cond, name) ||
-      qbe_stmt_rebinds_ident(step_s, name) ||
-      qbe_stmts_rebinds_ident(body, name)
-    SForRange(vname, start_e, end_e, _, body, _) =>
-      vname == name ||
-      qbe_expr_rebinds_ident(start_e, name) ||
-      qbe_expr_rebinds_ident(end_e, name) ||
-      qbe_stmts_rebinds_ident(body, name)
-    SForIn(_, vname, iter_e, body, _) =>
-      vname == name ||
-      qbe_expr_rebinds_ident(iter_e, name) ||
-      qbe_stmts_rebinds_ident(body, name)
-    SReturn(opt, _) =>
-      match opt {
-        None => false
-        Some(e) => qbe_expr_rebinds_ident(e, name)
-      }
-    SBreak(_) | SContinue(_) => false
-    SDebugAssert(c, m, _) =>
-      qbe_expr_rebinds_ident(c, name) || qbe_expr_rebinds_ident(m, name)
-    SExpr(e, _) => qbe_expr_rebinds_ident(e, name)
-  }
-}
-
-///|
 fn qbe_stmts_rebinds_ident(stmts : Array[Stmt], name : String) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    if qbe_stmt_rebinds_ident(stmts[i], name) {
-      return true
-    }
-    i = i + 1
-  }
-  false
-}
-
-///|
-fn qbe_expr_has_nested_loop(e : Expr) -> Bool {
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => false
-    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | EField(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
-      qbe_expr_has_nested_loop(inner)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      qbe_expr_has_nested_loop(l) || qbe_expr_has_nested_loop(r)
-    ECall(callee, args, _) => {
-      if qbe_expr_has_nested_loop(callee) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_nested_loop(args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EMethodCall(obj, _, args, _) => {
-      if qbe_expr_has_nested_loop(obj) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_nested_loop(args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_nested_loop(elems[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, _spread, fields, _) => {
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_nested_loop(fields[i].value) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) => qbe_stmts_has_nested_loop(stmts)
-    EIf(cond, then_stmts, else_opt, _) => {
-      if qbe_expr_has_nested_loop(cond) || qbe_stmts_has_nested_loop(then_stmts) {
-        return true
-      }
-      match else_opt {
-        None => false
-        Some(el) => qbe_expr_has_nested_loop(el)
-      }
-    }
-    EIs(scrut, _, _) => qbe_expr_has_nested_loop(scrut)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_nested_loop(scrut) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_nested_loop(ge) {
-              return true
+  qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(e, _d) {
+      match e {
+        EMutArg(inner, _) => if qbe_mut_place_root(inner) == name { 1 } else { 0 }
+        EIs(_, pat, _) => if qbe_pat_binds_name(pat, name) { 1 } else { 0 }
+        EMatch(_, arms, _) => {
+          let mut i = 0
+          while i < arms.length() {
+            if qbe_pat_binds_name(arms[i].pat, name) {
+              return 1
             }
-          None => ()
+            i = i + 1
+          }
+          0
         }
-        if qbe_expr_has_nested_loop(arms[i].body) {
-          return true
-        }
-        i = i + 1
+        _ => 0
       }
-      false
-    }
-    EClosure(_, _, body, _) => qbe_stmts_has_nested_loop(body)
-  }
-}
-
-///|
-fn qbe_stmt_has_nested_loop(s : Stmt) -> Bool {
-  match s {
-    SWhile(_, _, _) | SBenchLoop(_, _) | SFor(_, _, _, _, _) | SForRange(_, _, _, _, _, _) | SForIn(_, _, _, _, _) => true
-    SGuard(cond, body, _) => qbe_expr_has_nested_loop(cond) || qbe_stmts_has_nested_loop(body)
-    SLet(_, _, _, init, _) => qbe_expr_has_nested_loop(init)
-    SLetTuple(_, _, init, _) => qbe_expr_has_nested_loop(init)
-    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) =>
-      qbe_expr_has_nested_loop(lhs) || qbe_expr_has_nested_loop(rhs)
-    SReturn(opt, _) =>
-      match opt {
-        None => false
-        Some(e) => qbe_expr_has_nested_loop(e)
+    },
+    fn(s, _d) {
+      match s {
+        SLet(n, _, _, _, _) => if n == name { 1 } else { 0 }
+        SLetTuple(ns, _, _, _) => if str_arr_contains(ns, name) { 1 } else { 0 }
+        SForRange(vname, _, _, _, _, _) => if vname == name { 1 } else { 0 }
+        SForIn(v1, v2, _, _, _) => if v1 == name || v2 == name { 1 } else { 0 }
+        _ => 0
       }
-    SBreak(_) | SContinue(_) => false
-    SDebugAssert(c, m, _) =>
-      qbe_expr_has_nested_loop(c) || qbe_expr_has_nested_loop(m)
-    SExpr(e, _) => qbe_expr_has_nested_loop(e)
-  }
+    },
+  )
 }
 
 ///|
 fn qbe_stmts_has_nested_loop(stmts : Array[Stmt]) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    if qbe_stmt_has_nested_loop(stmts[i]) {
-      return true
-    }
-    i = i + 1
-  }
-  false
+  qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(_e, _d) { 0 },
+    fn(s, _d) {
+      match s {
+        SWhile(_, _, _) | SBenchLoop(_, _) | SFor(_, _, _, _, _) | SForRange(_, _, _, _, _, _) | SForIn(_, _, _, _, _) => 1
+        _ => 0
+      }
+    },
+  )
 }
 
 ///|
-fn qbe_expr_has_cf(
-  e : Expr,
-  check_break : Bool,
-  check_cont : Bool,
-  check_ret : Bool,
-) -> Bool {
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => false
-    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | EField(inner, _, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
-      qbe_expr_has_cf(inner, check_break, check_cont, check_ret)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
-      qbe_expr_has_cf(l, check_break, check_cont, check_ret) ||
-      qbe_expr_has_cf(r, check_break, check_cont, check_ret)
-    ECall(callee, args, _) => {
-      if qbe_expr_has_cf(callee, check_break, check_cont, check_ret) {
-        return true
+fn qbe_stmts_has_ret(stmts : Array[Stmt]) -> Bool {
+  qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(ce, _d) {
+      match ce {
+        ETry(_, _) => 1
+        EClosure(_, _, _, _) => -1
+        _ => 0
       }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_cf(args[i], check_break, check_cont, check_ret) {
-          return true
-        }
-        i = i + 1
+    },
+    fn(s, _d) {
+      match s {
+        SReturn(_, _) => 1
+        SBreak(_) | SContinue(_) => -1
+        _ => 0
       }
-      false
-    }
-    EMethodCall(obj, _, args, _) => {
-      if qbe_expr_has_cf(obj, check_break, check_cont, check_ret) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_cf(args[i], check_break, check_cont, check_ret) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_cf(elems[i], check_break, check_cont, check_ret) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(b) => if qbe_expr_has_cf(b, check_break, check_cont, check_ret) { return true }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_cf(fields[i].value, check_break, check_cont, check_ret) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) => qbe_stmts_has_cf(stmts, check_break, check_cont, check_ret)
-    EIf(cond, then_stmts, else_opt, _) => {
-      if qbe_expr_has_cf(cond, check_break, check_cont, check_ret) ||
-        qbe_stmts_has_cf(then_stmts, check_break, check_cont, check_ret) {
-        return true
-      }
-      match else_opt {
-        None => false
-        Some(el) => qbe_expr_has_cf(el, check_break, check_cont, check_ret)
-      }
-    }
-    EIs(scrut, _, _) => qbe_expr_has_cf(scrut, check_break, check_cont, check_ret)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_cf(scrut, check_break, check_cont, check_ret) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_cf(ge, check_break, check_cont, check_ret) {
-              return true
-            }
-          None => ()
-        }
-        if qbe_expr_has_cf(arms[i].body, check_break, check_cont, check_ret) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    ETry(inner, _) =>
-      check_ret || qbe_expr_has_cf(inner, check_break, check_cont, check_ret)
-    EClosure(_, _, _, _) => false
-  }
-}
-
-///|
-fn qbe_stmt_has_cf(
-  s : Stmt,
-  check_break : Bool,
-  check_cont : Bool,
-  check_ret : Bool,
-) -> Bool {
-  match s {
-    SBreak(_) => check_break
-    SContinue(_) => check_cont
-    SReturn(opt, _) =>
-      if check_ret {
-        true
-      } else {
-        match opt {
-          None => false
-          Some(e) => qbe_expr_has_cf(e, check_break, check_cont, check_ret)
-        }
-      }
-    SLet(_, _, _, init, _) =>
-      qbe_expr_has_cf(init, check_break, check_cont, check_ret)
-    SLetTuple(_, _, init, _) =>
-      qbe_expr_has_cf(init, check_break, check_cont, check_ret)
-    SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) =>
-      qbe_expr_has_cf(lhs, check_break, check_cont, check_ret) ||
-      qbe_expr_has_cf(rhs, check_break, check_cont, check_ret)
-    SGuard(cond, body, _) =>
-      qbe_expr_has_cf(cond, check_break, check_cont, check_ret) ||
-      qbe_stmts_has_cf(body, check_break, check_cont, check_ret)
-    // `break` / `continue` of an enclosing loop cannot appear in a `while` /
-    // C-style `for` condition or step (rejected by the type checker): only
-    // `init` (and range bounds / iterables below) can hold them.
-    SWhile(cond, body, _) =>
-      qbe_expr_has_cf(cond, false, false, check_ret) ||
-      qbe_stmts_has_cf(body, false, false, check_ret)
-    SBenchLoop(body, _) => qbe_stmts_has_cf(body, false, false, check_ret)
-    SFor(init_s, cond, step_s, body, _) =>
-      qbe_stmt_has_cf(init_s, check_break, check_cont, check_ret) ||
-      qbe_expr_has_cf(cond, false, false, check_ret) ||
-      qbe_stmt_has_cf(step_s, false, false, check_ret) ||
-      qbe_stmts_has_cf(body, false, false, check_ret)
-    SForRange(_, start_e, end_e, _, body, _) =>
-      qbe_expr_has_cf(start_e, check_break, check_cont, check_ret) ||
-      qbe_expr_has_cf(end_e, check_break, check_cont, check_ret) ||
-      qbe_stmts_has_cf(body, false, false, check_ret)
-    SForIn(_, _, iter_e, body, _) =>
-      qbe_expr_has_cf(iter_e, check_break, check_cont, check_ret) ||
-      qbe_stmts_has_cf(body, false, false, check_ret)
-    SDebugAssert(c, m, _) =>
-      qbe_expr_has_cf(c, check_break, check_cont, check_ret) ||
-      qbe_expr_has_cf(m, check_break, check_cont, check_ret)
-    SExpr(e, _) => qbe_expr_has_cf(e, check_break, check_cont, check_ret)
-  }
-}
-
-///|
-fn qbe_stmts_has_cf(
-  stmts : Array[Stmt],
-  check_break : Bool,
-  check_cont : Bool,
-  check_ret : Bool,
-) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    if qbe_stmt_has_cf(stmts[i], check_break, check_cont, check_ret) {
-      return true
-    }
-    i = i + 1
-  }
-  false
+    },
+  )
 }
 
 ///|
@@ -11210,7 +9980,7 @@ fn qbe_stmts_inline_cost_in_loops(
         if !in_loop &&
           loops_left[0] > 0 &&
           !qbe_stmts_has_nested_loop(wbody) &&
-          !qbe_stmts_has_cf(wbody, false, false, true) &&
+          !qbe_stmts_has_ret(wbody) &&
           qbe_expr_is_leaf_loop_pure(wcond) &&
           qbe_stmts_is_leaf_loop_pure(wbody) {
           loops_left[0] = loops_left[0] - 1
@@ -11283,160 +10053,20 @@ fn qbe_stmts_inline_cost_in(
 }
 
 ///|
-fn qbe_expr_has_nested_clo_or_conc(e : Expr) -> Bool {
-  match e {
-    EInt(_, _)
-    | EInt64(_, _)
-    | EUInt(_, _)
-    | EUInt64(_, _)
-    | EDouble(_, _)
-    | EFloat(_, _)
-    | EBool(_, _)
-    | EByte(_, _)
-    | EChar(_, _)
-    | EString(_, _)
-    | EIdent(_, _)
-    | EPath(_, _, _)
-    | EUnit(_) => false
-    EClosure(_, _, _, _) | EScope(_, _, _, ) | ESpawn(_, _, _) => true
-    EUnary(_, inner, _) | EMove(inner, _) | EAs(inner, _, _) | EField(inner, _, _) | ETry(inner, _) | ENamedArg(_, _, inner, _) | EMutArg(inner, _) =>
-      qbe_expr_has_nested_clo_or_conc(inner)
-    EBinary(_, l, r, _) | EIndex(l, r, _) =>
-      qbe_expr_has_nested_clo_or_conc(l) || qbe_expr_has_nested_clo_or_conc(r)
-    ECall(callee, args, _) => {
-      if qbe_expr_has_nested_clo_or_conc(callee) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_nested_clo_or_conc(args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EMethodCall(obj, _, args, _) => {
-      if qbe_expr_has_nested_clo_or_conc(obj) {
-        return true
-      }
-      let mut i = 0
-      while i < args.length() {
-        if qbe_expr_has_nested_clo_or_conc(args[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        if qbe_expr_has_nested_clo_or_conc(elems[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(se) =>
-          if qbe_expr_has_nested_clo_or_conc(se) {
-            return true
-          }
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        if qbe_expr_has_nested_clo_or_conc(fields[i].value) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EBlock(stmts, _) => qbe_stmts_has_nested_clo_or_conc(stmts)
-    EIf(cond, then_stmts, else_opt, _) =>
-      qbe_expr_has_nested_clo_or_conc(cond) ||
-      qbe_stmts_has_nested_clo_or_conc(then_stmts) ||
-      match else_opt {
-        None => false
-        Some(el) => qbe_expr_has_nested_clo_or_conc(el)
-      }
-    EIs(scrut, _, _) => qbe_expr_has_nested_clo_or_conc(scrut)
-    EMatch(scrut, arms, _) => {
-      if qbe_expr_has_nested_clo_or_conc(scrut) {
-        return true
-      }
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) =>
-            if qbe_expr_has_nested_clo_or_conc(ge) {
-              return true
-            }
-          None => ()
-        }
-        if qbe_expr_has_nested_clo_or_conc(arms[i].body) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    EInterp(parts, _) => {
-      let mut i = 0
-      while i < parts.length() {
-        if qbe_expr_has_nested_clo_or_conc(parts[i]) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-  }
-}
-
-///|
 fn qbe_stmts_has_nested_clo_or_conc(stmts : Array[Stmt]) -> Bool {
-  let mut i = 0
-  while i < stmts.length() {
-    let hit = match stmts[i] {
-      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
-        qbe_expr_has_nested_clo_or_conc(init)
-      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) =>
-        qbe_expr_has_nested_clo_or_conc(lhs) || qbe_expr_has_nested_clo_or_conc(rhs)
-      SExpr(e, _) => qbe_expr_has_nested_clo_or_conc(e)
-      SWhile(c, b, _) | SGuard(c, b, _) =>
-        qbe_expr_has_nested_clo_or_conc(c) || qbe_stmts_has_nested_clo_or_conc(b)
-      SBenchLoop(b, _) => qbe_stmts_has_nested_clo_or_conc(b)
-      SFor(is_, c, ss, b, _) =>
-        qbe_stmts_has_nested_clo_or_conc([is_]) ||
-        qbe_expr_has_nested_clo_or_conc(c) ||
-        qbe_stmts_has_nested_clo_or_conc([ss]) ||
-        qbe_stmts_has_nested_clo_or_conc(b)
-      SForRange(_, s, e, _, b, _) =>
-        qbe_expr_has_nested_clo_or_conc(s) ||
-        qbe_expr_has_nested_clo_or_conc(e) ||
-        qbe_stmts_has_nested_clo_or_conc(b)
-      SForIn(_, _, it, b, _) =>
-        qbe_expr_has_nested_clo_or_conc(it) || qbe_stmts_has_nested_clo_or_conc(b)
-      SReturn(opt, _) =>
-        match opt {
-          Some(e) => qbe_expr_has_nested_clo_or_conc(e)
-          None => false
-        }
-      SDebugAssert(c, m, _) =>
-        qbe_expr_has_nested_clo_or_conc(c) || qbe_expr_has_nested_clo_or_conc(m)
-      SBreak(_) | SContinue(_) => false
-    }
-    if hit {
-      return true
-    }
-    i = i + 1
-  }
-  false
+  qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(e, _d) {
+      match e {
+        EClosure(_, _, _, _) | EScope(_, _, _) | ESpawn(_, _, _) => 1
+        _ => 0
+      }
+    },
+    fn(_s, _d) { 0 },
+  )
 }
 
 ///|
@@ -13317,126 +11947,30 @@ fn qbe_emit_verify_arith_check(
 
 ///|
 fn qbe_collect_mut_decls_stmts(stmts : Array[Stmt], muts : Map[String, Bool]) -> Unit {
-  let mut i = 0
-  while i < stmts.length() {
-    match stmts[i] {
-      SLet(name, is_mut, _, init, _) => {
-        if is_mut && name != "_" {
-          muts.set(name, true)
+  let _ = qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(e, _d) {
+      match e {
+        EClosure(_, _, _, _) => -1
+        _ => 0
+      }
+    },
+    fn(st, _d) {
+      match st {
+        SLet(name, is_mut, _, _, _) => {
+          if is_mut && name != "_" {
+            muts.set(name, true)
+          }
+          0
         }
-        qbe_collect_mut_decls_expr(init, muts)
+        SBenchLoop(_, _) => -1
+        _ => 0
       }
-      SLetTuple(_, _, init, _) => qbe_collect_mut_decls_expr(init, muts)
-      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
-        qbe_collect_mut_decls_expr(lhs, muts)
-        qbe_collect_mut_decls_expr(rhs, muts)
-      }
-      SGuard(cond, else_body, _) => {
-        qbe_collect_mut_decls_expr(cond, muts)
-        qbe_collect_mut_decls_stmts(else_body, muts)
-      }
-      SWhile(cond, body, _) => {
-        qbe_collect_mut_decls_expr(cond, muts)
-        qbe_collect_mut_decls_stmts(body, muts)
-      }
-      SFor(init_s, cond, step_s, body, _) => {
-        qbe_collect_mut_decls_stmts([init_s], muts)
-        qbe_collect_mut_decls_expr(cond, muts)
-        qbe_collect_mut_decls_stmts([step_s], muts)
-        qbe_collect_mut_decls_stmts(body, muts)
-      }
-      SForRange(_, s, e, _, body, _) => {
-        qbe_collect_mut_decls_expr(s, muts)
-        qbe_collect_mut_decls_expr(e, muts)
-        qbe_collect_mut_decls_stmts(body, muts)
-      }
-      SForIn(_, _, iter_e, body, _) => {
-        qbe_collect_mut_decls_expr(iter_e, muts)
-        qbe_collect_mut_decls_stmts(body, muts)
-      }
-      SReturn(Some(e), _) | SExpr(e, _) => qbe_collect_mut_decls_expr(e, muts)
-      SDebugAssert(c, m, _) => {
-        qbe_collect_mut_decls_expr(c, muts)
-        qbe_collect_mut_decls_expr(m, muts)
-      }
-      _ => ()
-    }
-    i = i + 1
-  }
-}
-
-///|
-fn qbe_collect_mut_decls_expr(e : Expr, muts : Map[String, Bool]) -> Unit {
-  match e {
-    EBlock(stmts, _) => qbe_collect_mut_decls_stmts(stmts, muts)
-    EIf(c, then_s, else_opt, _) => {
-      qbe_collect_mut_decls_expr(c, muts)
-      qbe_collect_mut_decls_stmts(then_s, muts)
-      match else_opt {
-        Some(el) => qbe_collect_mut_decls_expr(el, muts)
-        None => ()
-      }
-    }
-    EMatch(scrut, arms, _) => {
-      qbe_collect_mut_decls_expr(scrut, muts)
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) => qbe_collect_mut_decls_expr(ge, muts)
-          None => ()
-        }
-        qbe_collect_mut_decls_expr(arms[i].body, muts)
-        i = i + 1
-      }
-    }
-    EUnary(_, inner, _)
-    | EMove(inner, _)
-    | EField(inner, _, _)
-    | EIs(inner, _, _)
-    | EAs(inner, _, _)
-    | ETry(inner, _)
-    | ENamedArg(_, _, inner, _) | EMutArg(inner, _) => qbe_collect_mut_decls_expr(inner, muts)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
-      qbe_collect_mut_decls_expr(l, muts)
-      qbe_collect_mut_decls_expr(r, muts)
-    }
-    ECall(callee, args, _) => {
-      qbe_collect_mut_decls_expr(callee, muts)
-      let mut i = 0
-      while i < args.length() {
-        qbe_collect_mut_decls_expr(args[i], muts)
-        i = i + 1
-      }
-    }
-    EMethodCall(obj, _, args, _) => {
-      qbe_collect_mut_decls_expr(obj, muts)
-      let mut i = 0
-      while i < args.length() {
-        qbe_collect_mut_decls_expr(args[i], muts)
-        i = i + 1
-      }
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        qbe_collect_mut_decls_expr(elems[i], muts)
-        i = i + 1
-      }
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(base) => qbe_collect_mut_decls_expr(base, muts)
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        qbe_collect_mut_decls_expr(fields[i].value, muts)
-        i = i + 1
-      }
-    }
-    EClosure(_, _, _, _) => ()
-    _ => ()
-  }
+    },
+  )
 }
 
 ///|
@@ -13445,142 +11979,41 @@ fn qbe_collect_closure_caps_stmts(
   muts : Map[String, Bool],
   out : Map[String, Bool],
 ) -> Unit {
-  let mut i = 0
-  while i < stmts.length() {
-    match stmts[i] {
-      SLet(_, _, _, init, _) | SLetTuple(_, _, init, _) =>
-        qbe_collect_closure_caps_expr(init, muts, out)
-      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
-        qbe_collect_closure_caps_expr(lhs, muts, out)
-        qbe_collect_closure_caps_expr(rhs, muts, out)
-      }
-      SGuard(cond, else_body, _) => {
-        qbe_collect_closure_caps_expr(cond, muts, out)
-        qbe_collect_closure_caps_stmts(else_body, muts, out)
-      }
-      SWhile(cond, body, _) => {
-        qbe_collect_closure_caps_expr(cond, muts, out)
-        qbe_collect_closure_caps_stmts(body, muts, out)
-      }
-      SFor(init_s, cond, step_s, body, _) => {
-        qbe_collect_closure_caps_stmts([init_s], muts, out)
-        qbe_collect_closure_caps_expr(cond, muts, out)
-        qbe_collect_closure_caps_stmts([step_s], muts, out)
-        qbe_collect_closure_caps_stmts(body, muts, out)
-      }
-      SForRange(_, s, e, _, body, _) => {
-        qbe_collect_closure_caps_expr(s, muts, out)
-        qbe_collect_closure_caps_expr(e, muts, out)
-        qbe_collect_closure_caps_stmts(body, muts, out)
-      }
-      SForIn(_, _, iter_e, body, _) => {
-        qbe_collect_closure_caps_expr(iter_e, muts, out)
-        qbe_collect_closure_caps_stmts(body, muts, out)
-      }
-      SReturn(Some(e), _) | SExpr(e, _) =>
-        qbe_collect_closure_caps_expr(e, muts, out)
-      SDebugAssert(c, m, _) => {
-        qbe_collect_closure_caps_expr(c, muts, out)
-        qbe_collect_closure_caps_expr(m, muts, out)
-      }
-      _ => ()
-    }
-    i = i + 1
-  }
-}
-
-///|
-fn qbe_collect_closure_caps_expr(
-  e : Expr,
-  muts : Map[String, Bool],
-  out : Map[String, Bool],
-) -> Unit {
-  match e {
-    EClosure(params, _, cbody, _) => {
-      let plocals : Map[String, Bool] = Map([])
-      let mut pi = 0
-      while pi < params.length() {
-        plocals.set(params[pi].name, true)
-        pi = pi + 1
-      }
-      let caps : Array[CaptureInfo] = []
-      collect_stmts_captures(cbody, plocals, caps)
-      let mut ci = 0
-      while ci < caps.length() {
-        if muts.contains(caps[ci].name) {
-          out.set(caps[ci].name, true)
+  let _ = qbe_ast_any_stmts(
+    stmts,
+    0,
+    -1,
+    false,
+    fn(e, _d) {
+      match e {
+        EClosure(params, _, cbody, _) => {
+          let plocals : Map[String, Bool] = Map([])
+          let mut pi = 0
+          while pi < params.length() {
+            plocals.set(params[pi].name, true)
+            pi = pi + 1
+          }
+          let caps : Array[CaptureInfo] = []
+          collect_stmts_captures(cbody, plocals, caps)
+          let mut ci = 0
+          while ci < caps.length() {
+            if muts.contains(caps[ci].name) {
+              out.set(caps[ci].name, true)
+            }
+            ci = ci + 1
+          }
+          -1
         }
-        ci = ci + 1
+        _ => 0
       }
-    }
-    EBlock(stmts, _) => qbe_collect_closure_caps_stmts(stmts, muts, out)
-    EIf(c, then_s, else_opt, _) => {
-      qbe_collect_closure_caps_expr(c, muts, out)
-      qbe_collect_closure_caps_stmts(then_s, muts, out)
-      match else_opt {
-        Some(el) => qbe_collect_closure_caps_expr(el, muts, out)
-        None => ()
+    },
+    fn(st, _d) {
+      match st {
+        SBenchLoop(_, _) => -1
+        _ => 0
       }
-    }
-    EMatch(scrut, arms, _) => {
-      qbe_collect_closure_caps_expr(scrut, muts, out)
-      let mut i = 0
-      while i < arms.length() {
-        match arms[i].guard_expr {
-          Some(ge) => qbe_collect_closure_caps_expr(ge, muts, out)
-          None => ()
-        }
-        qbe_collect_closure_caps_expr(arms[i].body, muts, out)
-        i = i + 1
-      }
-    }
-    EUnary(_, inner, _)
-    | EMove(inner, _)
-    | EField(inner, _, _)
-    | EIs(inner, _, _)
-    | EAs(inner, _, _)
-    | ETry(inner, _)
-    | ENamedArg(_, _, inner, _) | EMutArg(inner, _) => qbe_collect_closure_caps_expr(inner, muts, out)
-    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
-      qbe_collect_closure_caps_expr(l, muts, out)
-      qbe_collect_closure_caps_expr(r, muts, out)
-    }
-    ECall(callee, args, _) => {
-      qbe_collect_closure_caps_expr(callee, muts, out)
-      let mut i = 0
-      while i < args.length() {
-        qbe_collect_closure_caps_expr(args[i], muts, out)
-        i = i + 1
-      }
-    }
-    EMethodCall(obj, _, args, _) => {
-      qbe_collect_closure_caps_expr(obj, muts, out)
-      let mut i = 0
-      while i < args.length() {
-        qbe_collect_closure_caps_expr(args[i], muts, out)
-        i = i + 1
-      }
-    }
-    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) | EDotVariant(_, elems, _) => {
-      let mut i = 0
-      while i < elems.length() {
-        qbe_collect_closure_caps_expr(elems[i], muts, out)
-        i = i + 1
-      }
-    }
-    EStructLit(_, spread_opt, fields, _) => {
-      match spread_opt {
-        Some(base) => qbe_collect_closure_caps_expr(base, muts, out)
-        None => ()
-      }
-      let mut i = 0
-      while i < fields.length() {
-        qbe_collect_closure_caps_expr(fields[i].value, muts, out)
-        i = i + 1
-      }
-    }
-    _ => ()
-  }
+    },
+  )
 }
 
 ///|
@@ -14148,12 +12581,12 @@ fn qbe_eval_const_i32_decl(g : QbeGen, tc : TypeChecker, e : Expr, cty : Ty, dep
 }
 
 ///|
-fn qbe_record_scalar_const_one(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : Ty) -> Bool {
+fn qbe_record_scalar_const_one(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : Ty) -> Unit {
   match cty {
     TInt | TByte | TChar | TInt8 | TUInt if !g.const_int_vals.contains(cd.name) =>
       match qbe_eval_const_i32_decl(g, tc, cd.value, cty, 0) {
-        Some(iv) => { g.const_int_vals.set(cd.name, iv); true }
-        None => false
+        Some(iv) => g.const_int_vals.set(cd.name, iv)
+        None => ()
       }
     TInt64 if !g.const_i64_vals.contains(cd.name) => {
       let lv_opt = match cd.value {
@@ -14162,7 +12595,7 @@ fn qbe_record_scalar_const_one(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty
         EIdent(nm, _) if tc.consts.get(nm) is Some(TInt64) => g.const_i64_vals.get(nm)
         _ => None
       }
-      match lv_opt { Some(lv) => { g.const_i64_vals.set(cd.name, lv); true }; None => false }
+      match lv_opt { Some(lv) => g.const_i64_vals.set(cd.name, lv); None => () }
     }
     TBool if !g.const_bool_vals.contains(cd.name) => {
       let bv_opt = match cd.value {
@@ -14170,9 +12603,9 @@ fn qbe_record_scalar_const_one(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty
         EIdent(nm, _) if tc.consts.get(nm) is Some(TBool) => g.const_bool_vals.get(nm)
         _ => None
       }
-      match bv_opt { Some(bv) => { g.const_bool_vals.set(cd.name, bv); true }; None => false }
+      match bv_opt { Some(bv) => g.const_bool_vals.set(cd.name, bv); None => () }
     }
-    _ => false
+    _ => ()
   }
 }
 
@@ -14198,7 +12631,7 @@ fn qbe_record_pkg_scalar_consts(g : QbeGen, pkg : Package, tc : TypeChecker, onl
   while i < ordered.length() {
     let cd = ordered[i]
     match tc.consts.get(cd.name) {
-      Some(cty) => { let _ = qbe_record_scalar_const_one(g, tc, cd, cty) }
+      Some(cty) => qbe_record_scalar_const_one(g, tc, cd, cty)
       None => ()
     }
     i = i + 1
