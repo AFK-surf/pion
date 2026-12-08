@@ -2401,37 +2401,312 @@ static const uint32_t PION_CLI_SHA256_K[64] = {
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
 };
 
+#if !defined(PION_CLI_NO_HW_SHA256)
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include <cpuid.h>
+#include <immintrin.h>
+#include <stdatomic.h>
+#define PION_CLI_CAN_SHANI 1
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__)) && (defined(__APPLE__) || defined(__linux__)) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#include <arm_neon.h>
+#if defined(__linux__)
+#include <stdatomic.h>
+#include <sys/auxv.h>
+#endif
+#define PION_CLI_CAN_ARM_SHA2 1
+#endif
+#endif
+
 static inline uint32_t pion_cli_rotr32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
 }
 
-static void pion_cli_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
+static inline uint32_t pion_cli_load_be32(const uint8_t *p) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+#else
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+#endif
+}
+
+static void pion_cli_sha256_blocks_scalar(uint32_t st[8], const uint8_t *buf, size_t nblocks) {
     uint32_t w[64];
-    for (int i = 0; i < 16; i++) {
-        w[i] = ((uint32_t)blk[i * 4] << 24) |
-               ((uint32_t)blk[i * 4 + 1] << 16) |
-               ((uint32_t)blk[i * 4 + 2] << 8) |
-               (uint32_t)blk[i * 4 + 3];
+    for (size_t nb = 0; nb < nblocks; nb++, buf += 64) {
+        for (int i = 0; i < 16; i++) {
+            w[i] = pion_cli_load_be32(buf + (size_t)i * 4u);
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = pion_cli_rotr32(w[i - 15], 7) ^ pion_cli_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = pion_cli_rotr32(w[i - 2], 17) ^ pion_cli_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+        uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+#define PION_SHA_R(A, B, C, D, E, F, G, H, IDX) do { \
+            uint32_t S1_ = pion_cli_rotr32((E), 6) ^ pion_cli_rotr32((E), 11) ^ pion_cli_rotr32((E), 25); \
+            uint32_t ch_ = ((E) & (F)) ^ ((~(E)) & (G)); \
+            uint32_t t1_ = (H) + S1_ + ch_ + PION_CLI_SHA256_K[(IDX)] + w[(IDX)]; \
+            uint32_t S0_ = pion_cli_rotr32((A), 2) ^ pion_cli_rotr32((A), 13) ^ pion_cli_rotr32((A), 22); \
+            uint32_t maj_ = ((A) & (B)) ^ ((A) & (C)) ^ ((B) & (C)); \
+            (D) += t1_; \
+            (H) = t1_ + S0_ + maj_; \
+        } while (0)
+        for (int i = 0; i < 64; i += 8) {
+            PION_SHA_R(a, b, c, d, e, f, g, h, i + 0);
+            PION_SHA_R(h, a, b, c, d, e, f, g, i + 1);
+            PION_SHA_R(g, h, a, b, c, d, e, f, i + 2);
+            PION_SHA_R(f, g, h, a, b, c, d, e, i + 3);
+            PION_SHA_R(e, f, g, h, a, b, c, d, i + 4);
+            PION_SHA_R(d, e, f, g, h, a, b, c, i + 5);
+            PION_SHA_R(c, d, e, f, g, h, a, b, i + 6);
+            PION_SHA_R(b, c, d, e, f, g, h, a, i + 7);
+        }
+#undef PION_SHA_R
+        st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;
     }
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = pion_cli_rotr32(w[i - 15], 7) ^ pion_cli_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = pion_cli_rotr32(w[i - 2], 17) ^ pion_cli_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+}
+
+#ifdef PION_CLI_CAN_SHANI
+static int pion_cli_has_shani(void) {
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v;
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    int ok = 0;
+    if (__get_cpuid_max(0, NULL) >= 7) {
+        __cpuid(1, eax, ebx, ecx, edx);
+        int has_ssse3 = (ecx & (1u << 9)) != 0;
+        int has_sse41 = (ecx & (1u << 19)) != 0;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        int has_sha = (ebx & (1u << 29)) != 0;
+        ok = (has_ssse3 && has_sse41 && has_sha) ? 1 : 0;
     }
-    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
-    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1 = pion_cli_rotr32(e, 6) ^ pion_cli_rotr32(e, 11) ^ pion_cli_rotr32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + PION_CLI_SHA256_K[i] + w[i];
-        uint32_t S0 = pion_cli_rotr32(a, 2) ^ pion_cli_rotr32(a, 13) ^ pion_cli_rotr32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+    atomic_store_explicit(&cached, ok, memory_order_relaxed);
+    return ok;
+}
+
+__attribute__((target("sha,sse4.1,ssse3")))
+static void pion_cli_sha256_blocks_shani(uint32_t st[8], const uint8_t *buf, size_t nblocks) {
+    const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+    __m128i tmp = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)&st[0]), 0xB1);
+    __m128i efgh = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)&st[4]), 0x1B);
+    __m128i abef = _mm_alignr_epi8(tmp, efgh, 8);
+    __m128i cdgh = _mm_blend_epi16(efgh, tmp, 0xF0);
+
+    for (size_t nb = 0; nb < nblocks; nb++, buf += 64) {
+        __m128i abef_save = abef;
+        __m128i cdgh_save = cdgh;
+
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(buf + 0)), shuf_mask);
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(buf + 16)), shuf_mask);
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(buf + 32)), shuf_mask);
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(buf + 48)), shuf_mask);
+
+#define PION_SHANI_4(M, KOFF) do { \
+            __m128i wk_ = _mm_add_epi32((M), _mm_loadu_si128((const __m128i *)&PION_CLI_SHA256_K[(KOFF)])); \
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk_); \
+            wk_ = _mm_shuffle_epi32(wk_, 0x0E); \
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, wk_); \
+        } while (0)
+#define PION_SHANI_SCHED(M0, M1, M2, M3) do { \
+            (M0) = _mm_sha256msg1_epu32((M0), (M1)); \
+            __m128i t_ = _mm_alignr_epi8((M3), (M2), 4); \
+            (M0) = _mm_add_epi32((M0), t_); \
+            (M0) = _mm_sha256msg2_epu32((M0), (M3)); \
+        } while (0)
+
+        PION_SHANI_4(msg0, 0);
+        PION_SHANI_4(msg1, 4);
+        PION_SHANI_SCHED(msg0, msg1, msg2, msg3);
+        PION_SHANI_4(msg2, 8);
+        PION_SHANI_SCHED(msg1, msg2, msg3, msg0);
+        PION_SHANI_4(msg3, 12);
+        PION_SHANI_SCHED(msg2, msg3, msg0, msg1);
+
+        PION_SHANI_4(msg0, 16);
+        PION_SHANI_SCHED(msg3, msg0, msg1, msg2);
+        PION_SHANI_4(msg1, 20);
+        PION_SHANI_SCHED(msg0, msg1, msg2, msg3);
+        PION_SHANI_4(msg2, 24);
+        PION_SHANI_SCHED(msg1, msg2, msg3, msg0);
+        PION_SHANI_4(msg3, 28);
+        PION_SHANI_SCHED(msg2, msg3, msg0, msg1);
+
+        PION_SHANI_4(msg0, 32);
+        PION_SHANI_SCHED(msg3, msg0, msg1, msg2);
+        PION_SHANI_4(msg1, 36);
+        PION_SHANI_SCHED(msg0, msg1, msg2, msg3);
+        PION_SHANI_4(msg2, 40);
+        PION_SHANI_SCHED(msg1, msg2, msg3, msg0);
+        PION_SHANI_4(msg3, 44);
+        PION_SHANI_SCHED(msg2, msg3, msg0, msg1);
+
+        PION_SHANI_4(msg0, 48);
+        PION_SHANI_SCHED(msg3, msg0, msg1, msg2);
+        PION_SHANI_4(msg1, 52);
+        PION_SHANI_4(msg2, 56);
+        PION_SHANI_4(msg3, 60);
+
+#undef PION_SHANI_4
+#undef PION_SHANI_SCHED
+
+        abef = _mm_add_epi32(abef, abef_save);
+        cdgh = _mm_add_epi32(cdgh, cdgh_save);
     }
-    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
-    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+
+    tmp = _mm_shuffle_epi32(abef, 0x1B);
+    efgh = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128((__m128i *)&st[0], _mm_blend_epi16(tmp, efgh, 0xF0));
+    _mm_storeu_si128((__m128i *)&st[4], _mm_alignr_epi8(efgh, tmp, 8));
+}
+#endif
+
+#ifdef PION_CLI_CAN_ARM_SHA2
+static int pion_cli_has_arm_sha2(void) {
+#if defined(__APPLE__)
+    return 1;
+#else
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v >= 0) return v;
+    /* Linux ARM64 AT_HWCAP bit 6 = HWCAP_SHA2 */
+    int ok = ((getauxval(AT_HWCAP) & (1UL << 6)) != 0) ? 1 : 0;
+    atomic_store_explicit(&cached, ok, memory_order_relaxed);
+    return ok;
+#endif
+}
+
+#if !defined(__ARM_FEATURE_CRYPTO)
+__attribute__((target("+crypto")))
+#endif
+static void pion_cli_sha256_blocks_arm(uint32_t st[8], const uint8_t *buf, size_t nblocks) {
+    uint32x4_t abcd = vld1q_u32(&st[0]);
+    uint32x4_t efgh = vld1q_u32(&st[4]);
+    for (size_t nb = 0; nb < nblocks; nb++, buf += 64) {
+        uint32x4_t abcd0 = abcd;
+        uint32x4_t efgh0 = efgh;
+        uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(buf + 0)));
+        uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(buf + 16)));
+        uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(buf + 32)));
+        uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(buf + 48)));
+
+#define PION_ARM_SHA4(M, KOFF) do { \
+            uint32x4_t tmp_ = vaddq_u32((M), vld1q_u32(&PION_CLI_SHA256_K[(KOFF)])); \
+            uint32x4_t prev_ = abcd; \
+            abcd = vsha256hq_u32(abcd, efgh, tmp_); \
+            efgh = vsha256h2q_u32(efgh, prev_, tmp_); \
+        } while (0)
+#define PION_ARM_SCHED(M0, M1, M2, M3) do { \
+            (M0) = vsha256su1q_u32(vsha256su0q_u32((M0), (M1)), (M2), (M3)); \
+        } while (0)
+
+        PION_ARM_SHA4(m0, 0);
+        PION_ARM_SHA4(m1, 4);
+        PION_ARM_SCHED(m0, m1, m2, m3);
+        PION_ARM_SHA4(m2, 8);
+        PION_ARM_SCHED(m1, m2, m3, m0);
+        PION_ARM_SHA4(m3, 12);
+        PION_ARM_SCHED(m2, m3, m0, m1);
+
+        PION_ARM_SHA4(m0, 16);
+        PION_ARM_SCHED(m3, m0, m1, m2);
+        PION_ARM_SHA4(m1, 20);
+        PION_ARM_SCHED(m0, m1, m2, m3);
+        PION_ARM_SHA4(m2, 24);
+        PION_ARM_SCHED(m1, m2, m3, m0);
+        PION_ARM_SHA4(m3, 28);
+        PION_ARM_SCHED(m2, m3, m0, m1);
+
+        PION_ARM_SHA4(m0, 32);
+        PION_ARM_SCHED(m3, m0, m1, m2);
+        PION_ARM_SHA4(m1, 36);
+        PION_ARM_SCHED(m0, m1, m2, m3);
+        PION_ARM_SHA4(m2, 40);
+        PION_ARM_SCHED(m1, m2, m3, m0);
+        PION_ARM_SHA4(m3, 44);
+        PION_ARM_SCHED(m2, m3, m0, m1);
+
+        PION_ARM_SHA4(m0, 48);
+        PION_ARM_SCHED(m3, m0, m1, m2);
+        PION_ARM_SHA4(m1, 52);
+        PION_ARM_SHA4(m2, 56);
+        PION_ARM_SHA4(m3, 60);
+
+#undef PION_ARM_SHA4
+#undef PION_ARM_SCHED
+
+        abcd = vaddq_u32(abcd, abcd0);
+        efgh = vaddq_u32(efgh, efgh0);
+    }
+    vst1q_u32(&st[0], abcd);
+    vst1q_u32(&st[4], efgh);
+}
+#endif
+
+static void pion_cli_sha256_blocks(uint32_t st[8], const uint8_t *buf, size_t nblocks) {
+    if (nblocks == 0) return;
+#ifdef PION_CLI_CAN_SHANI
+    if (pion_cli_has_shani()) {
+        pion_cli_sha256_blocks_shani(st, buf, nblocks);
+        return;
+    }
+#elif defined(PION_CLI_CAN_ARM_SHA2)
+    if (pion_cli_has_arm_sha2()) {
+        pion_cli_sha256_blocks_arm(st, buf, nblocks);
+        return;
+    }
+#endif
+    pion_cli_sha256_blocks_scalar(st, buf, nblocks);
+}
+
+static void pion_cli_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
+    pion_cli_sha256_blocks(st, blk, 1);
+}
+
+char *pion_cli_sha256_bytes(const void *data, int64_t len) {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    const uint8_t *bytes = (data && len > 0) ? (const uint8_t *)data : (const uint8_t *)"";
+    size_t ulen = (data && len > 0) ? (size_t)len : 0u;
+    size_t nblocks = ulen >> 6;
+    if (nblocks > 0) {
+        pion_cli_sha256_blocks(state, bytes, nblocks);
+    }
+    size_t rem = ulen & 63u;
+    uint8_t tail[64];
+    if (rem > 0) {
+        memcpy(tail, bytes + (nblocks << 6), rem);
+    }
+    uint64_t bit_len = (uint64_t)ulen * 8ULL;
+    tail[rem++] = 0x80u;
+    if (rem > 56) {
+        memset(tail + rem, 0, 64 - rem);
+        pion_cli_sha256_block(state, tail);
+        rem = 0;
+    }
+    memset(tail + rem, 0, 56 - rem);
+    for (int i = 0; i < 8; i++) {
+        tail[56 + i] = (uint8_t)((bit_len >> (56 - i * 8)) & 0xFFu);
+    }
+    pion_cli_sha256_block(state, tail);
+
+    char *out = (char *)malloc(65);
+    if (!out) return NULL;
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 8; i++) {
+        uint32_t w = state[i];
+        for (int j = 0; j < 8; j++) {
+            out[i * 8 + j] = HEX[(w >> (28 - j * 4)) & 0xFu];
+        }
+    }
+    out[64] = '\0';
+    return out;
 }
 
 char *pion_cli_sha256_file(const char *path) {
@@ -2489,9 +2764,10 @@ char *pion_cli_sha256_file(const char *path) {
                     tail_len = 0;
                 }
             }
-            while (off + 64 <= n) {
-                pion_cli_sha256_block(state, io_buf + off);
-                off += 64;
+            size_t full = (n - off) >> 6;
+            if (full > 0) {
+                pion_cli_sha256_blocks(state, io_buf + off, full);
+                off += full << 6;
             }
             if (off < n) {
                 tail_len = n - off;
@@ -2588,9 +2864,10 @@ char *pion_cli_sha256_file_with_fp(const char *path, int64_t racy_ms) {
                     tail_len = 0;
                 }
             }
-            while (off + 64 <= n) {
-                pion_cli_sha256_block(state, io_buf + off);
-                off += 64;
+            size_t full = (n - off) >> 6;
+            if (full > 0) {
+                pion_cli_sha256_blocks(state, io_buf + off, full);
+                off += full << 6;
             }
             if (off < n) {
                 tail_len = n - off;

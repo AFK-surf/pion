@@ -2194,6 +2194,9 @@ extern "C" fn c_fs_canon_path(path : Ptr) -> Ptr = "pion_fs_canon_path"
 extern "C" fn c_cli_sha256_file(path : Ptr) -> Ptr = "pion_cli_sha256_file"
 
 ///|
+extern "C" fn c_cli_sha256_bytes(data : Ptr, len : Int64) -> Ptr = "pion_cli_sha256_bytes"
+
+///|
 extern "C" fn c_cli_path_change_ms(path : Ptr) -> Int64 = "pion_cli_path_change_ms"
 
 ///|
@@ -2443,6 +2446,27 @@ fn drv_fs_readlink(path : String) -> Option[String] {
     Some(res)
   } else {
     None
+  }
+}
+
+///|
+/// Hardware-accelerated SHA-256 for large in-memory CLI strings (SSA chunks,
+/// source files, `.usig`/`.stub` texts), falling back to `sha256_hex` for tiny keys.
+fn drv_sha256_str(s : String) -> String {
+  let n = s.length()
+  if n < 256 {
+    return sha256_hex(s)
+  }
+  let ptr = c_cli_sha256_bytes(str_data_ptr(s), n.to_int64())
+  if ptr_is_null(ptr) {
+    return sha256_hex(s)
+  }
+  let hex = cstr_to_str(ptr)
+  ptr_free(ptr)
+  if hex.length() == 64 {
+    hex
+  } else {
+    sha256_hex(s)
   }
 }
 
@@ -4279,7 +4303,7 @@ fn drv_chunk_prefix(pkg_name : String, unit_idx : Int) -> String {
 /// that shapes QBE's output (`chunk_fp`: compiler fingerprint, target and QBE
 /// flags).
 fn drv_chunk_key(chunk_fp : String, text : String) -> String {
-  sha256_hex("chunk-v1|" + chunk_fp + "|" + sha256_hex(text))
+  sha256_hex("chunk-v1|" + chunk_fp + "|" + drv_sha256_str(text))
 }
 
 ///|
@@ -5274,7 +5298,7 @@ fn drv_exec_file_task(world : World, idx : Int, task : DrvFileTask) -> DrvFileTa
   let empty_fmt : Array[DrvFmtResult] = []
   match task {
     HashStr(src) =>
-      DrvFileTaskOut::{ idx: idx, text: sha256_hex(src), fmt_results: empty_fmt.to_imm() }
+      DrvFileTaskOut::{ idx: idx, text: drv_sha256_str(src), fmt_results: empty_fmt.to_imm() }
     FmtBucket(paths, idxs, check_only) => {
       let res : Array[DrvFmtResult] = []
       let mut i = 0
@@ -18149,7 +18173,7 @@ fn drv_effective_sig_hash(
 ) -> String {
   let sb = StringBuilder()
   sb.write_string("esig-v1|")
-  sb.write_string(sha256_hex(sig_text))
+  sb.write_string(drv_sha256_str(sig_text))
   let pairs : Array[String] = []
   let mut i = 0
   while i < node.dep_aliases.length() && i < node.deps.length() {
@@ -22970,7 +22994,7 @@ fn drv_stub_err_diag(pkg_name : String, msg : String) -> Diagnostic {
 /// (e.g. `pub` generic fn loaded from source).
 fn drv_stub_hash(stub_text : String, node : PkgNodeInput) -> String {
   if stub_text.length() > 0 {
-    sha256_hex(stub_text)
+    drv_sha256_str(stub_text)
   } else {
     let rel_paths = drv_cas_rel_paths(node)
     let sb = StringBuilder()
@@ -24606,7 +24630,7 @@ fn drv_build_wasm_targets_ex(
       (if effective_wasm_names { "names|" } else { "" }) +
       (if wasm_flags != 0 { "wflags:" + wasm_flags.to_string() + "|" } else { "" }) +
       (if prof_mask != 0 {
-        "prof:" + prof_mask.to_string() + "|syms:" + sha256_hex(compiled_syms) + "|"
+        "prof:" + prof_mask.to_string() + "|syms:" + drv_sha256_str(compiled_syms) + "|"
       } else {
         ""
       }) +
@@ -25173,7 +25197,7 @@ fn drv_read_usig_sigh(world : World, cache_dir : String, usig_base : String) -> 
 /// Hashes a unit signature text and records it beside its `usig` entry,
 /// returning `(hash, wrote_new)`.
 fn drv_record_usig_sigh(world : World, cache_dir : String, usig_base : String, sig_txt : String) -> (String, Bool) {
-  let h = sha256_hex(sig_txt)
+  let h = drv_sha256_str(sig_txt)
   let p = drv_usig_sigh_path(cache_dir, usig_base)
   let mut wrote = false
   if !drv_is_regular_file(p) {
@@ -26589,7 +26613,7 @@ fn drv_build_targets_with_pin(
           }
           file_sigs[ui] = emit_file_sig_entries(pr.file)
           sig_loaded[ui] = true
-          sig_hashes[ui] = sha256_hex(file_sigs[ui])
+          sig_hashes[ui] = drv_sha256_str(file_sigs[ui])
           parsed_dirty.push(Some(pr.file))
         }
         ui = ui + 1
@@ -28743,7 +28767,7 @@ fn drv_compute_test_src_key(
   let mut i = 0
   while i < tpaths.length() {
     drv_hash_field(sb, pkg_rebase_rel_path(node.dir, tpaths[i]))
-    drv_hash_field(sb, sha256_hex(tsources[i]))
+    drv_hash_field(sb, drv_sha256_str(tsources[i]))
     i = i + 1
   }
   drv_hash_field(sb, trans_names.length().to_string())
@@ -29514,7 +29538,7 @@ fn drv_exec_test_jobs(
         "|" +
         qbe_macos_ver +
         (if release { "|rel|" } else { "|" }) +
-        sha256_hex(job.ssa),
+        drv_sha256_str(job.ssa),
       )
     }
     let dsb = StringBuilder()
@@ -32195,7 +32219,7 @@ fn drv_exec_wasm_test_units(
   ksb.write_string(if release { "|testwasm_rel|" } else { "|testwasm|" })
   let mut ui = 0
   while ui < ssa_units.length() {
-    ksb.write_string(sha256_hex(ssa_units[ui]))
+    ksb.write_string(drv_sha256_str(ssa_units[ui]))
     ksb.write_string("|")
     ui = ui + 1
   }
@@ -33218,7 +33242,7 @@ fn drv_prepare_ws_tests_loaded(
           "|" +
           qbe_macos_ver +
           (if release { "|rel|" } else { "|" }) +
-          sha256_hex(cleaned_ssa),
+          drv_sha256_str(cleaned_ssa),
         )
         let spath = tb_dir + "/" + okey + ".ssa.tmp." + ssa_stamp + "_" + cur_si.to_string()
         if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
@@ -33549,7 +33573,7 @@ fn drv_prepare_ws_tests_loaded(
                   "|" +
                   qmv +
                   (if w_rel { "|rel|" } else { "|" }) +
-                  sha256_hex(cleaned_ssa),
+                  drv_sha256_str(cleaned_ssa),
                 )
                 let spath = w_tb_dir + "/" + okey + ".ssa.tmp." + w_stamp + "_" + cur_si
                 if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
@@ -48362,14 +48386,14 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     key_sb.write_string(prof_mask.to_string())
     if prof_mask != 0 {
       key_sb.write_string("|syms:")
-      key_sb.write_string(sha256_hex(bench_syms_txt))
+      key_sb.write_string(drv_sha256_str(bench_syms_txt))
     }
     key_sb.write_string("|")
     key_sb.write_string(wopt_tag)
     let mut si = 0
     while si < bench_emit_ssas.length() {
       key_sb.write_string("|")
-      key_sb.write_string(sha256_hex(bench_emit_ssas[si]))
+      key_sb.write_string(drv_sha256_str(bench_emit_ssas[si]))
       si = si + 1
     }
     let wkey = drv_prefix16(sha256_hex(key_sb.to_string()))
@@ -48616,7 +48640,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     } else {
       base_final_ssa
     }
-    let ssa_hash = sha256_hex(final_ssa)
+    let ssa_hash = drv_sha256_str(final_ssa)
     let bench_cc_ver_cache : Map[String, String] = Map()
     let bench_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
     let (bench_fast_ld_flag, bench_fast_ld_fp) = drv_probe_linux_fast_ld(
