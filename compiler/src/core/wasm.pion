@@ -210,6 +210,12 @@ fn wasm_push_section(out : Array[Int], id : Int, body : Array[Int]) -> Unit {
 ///|
 fn wasm_trim(s : String) -> String {
   let n = s.length()
+  if n == 0 {
+    return s
+  }
+  if s.code_unit_at(0) > 32 && s.code_unit_at(n - 1) > 32 {
+    return s
+  }
   let mut a = 0
   while a < n {
     let c = s.code_unit_at(a)
@@ -4023,12 +4029,221 @@ fn wasm_eval_data_sym_expr(ctx : WasmModCtx, raw : String) -> Int64 {
 }
 
 ///|
+let WASM_RF_PARAM : Int = 1
+let WASM_RF_CONST_COPY : Int = 2
+let WASM_RF_ADDR_OFF : Int = 4
+let WASM_RF_ADDR_BASE : Int = 8
+let WASM_RF_PROMOTED : Int = 16
+let WASM_RF_ALLOC_OFF : Int = 32
+let WASM_RF_PHI_DST : Int = 64
+let WASM_RF_FWD : Int = 128
+let WASM_RF_PROMOTED_TOUCHED : Int = 256
+let WASM_RF_ADDR_CAND_OK : Int = 512
+let WASM_RF_SLOT_OK : Int = 1024
+
+///|
+/// Per-function dense integer register table for QBE SSA `%...` temporaries.
+/// Fast-paths `%t<N>` (93%+) and `%p<N>` (5%+) into direct array slots with zero
+/// string hashing or Map[String] lookups; arbitrary named `%...` regs fall back to `named_rid`.
+struct WasmRegTab {
+  t_to_rid : Array[Int]
+  p_to_rid : Array[Int]
+  named_rid : Map[String, Int]
+  mut n_regs : Int
+  mut typed_regs : Int
+  mut assigned_locals : Int
+  local_idx : Array[Int]
+  local_ty : Array[Int]
+  use_cnt : Array[Int]
+  def_cnt : Array[Int]
+  flags : Array[Int]
+}
+
+///|
+fn wasm_rt_new() -> WasmRegTab {
+  WasmRegTab::{
+    t_to_rid: [],
+    p_to_rid: [],
+    named_rid: Map([]),
+    n_regs: 0,
+    typed_regs: 0,
+    assigned_locals: 0,
+    local_idx: [],
+    local_ty: [],
+    use_cnt: [],
+    def_cnt: [],
+    flags: [],
+  }
+}
+
+///|
+fn wasm_rt_alloc_slot(rt : WasmRegTab) -> Int {
+  let rid = rt.n_regs
+  rt.n_regs = rid + 1
+  rt.local_idx.push(-1)
+  rt.local_ty.push(-1)
+  rt.use_cnt.push(0)
+  rt.def_cnt.push(0)
+  rt.flags.push(0)
+  rid
+}
+
+///|
+/// Parse canonical decimal suffix of `%t<N>` or `%p<N>` (`n >= 3`, caller checked prefix).
+/// Rejects leading zeros (`%t00`) and values `>= max_val` so they fall back to `named_rid`
+/// without aliasing canonical `%t0` or blowing up table size.
+fn wasm_rt_fast_num(s : String, max_val : Int) -> Int {
+  let n = s.length()
+  if n > 3 && s.code_unit_at(2) == 48 {
+    return -1
+  }
+  let mut num = 0
+  let mut i = 2
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return -1
+    }
+    num = num * 10 + (c - 48)
+    if num >= max_val {
+      return -1
+    }
+    i = i + 1
+  }
+  num
+}
+
+///|
+/// Look up a pre-trimmed QBE register name (`s` must start with `%`, else `-1`).
+fn wasm_rt_get_trimmed(rt : WasmRegTab, s : String) -> Int {
+  let n = s.length()
+  if n == 0 || s.code_unit_at(0) != 37 {
+    return -1
+  }
+  if n >= 3 {
+    let c1 = s.code_unit_at(1)
+    if c1 == 116 {
+      let num = wasm_rt_fast_num(s, 65536)
+      if num >= 0 {
+        return if num < rt.t_to_rid.length() { rt.t_to_rid[num] } else { -1 }
+      }
+    } else if c1 == 112 {
+      let num = wasm_rt_fast_num(s, 256)
+      if num >= 0 {
+        return if num < rt.p_to_rid.length() { rt.p_to_rid[num] } else { -1 }
+      }
+    }
+  }
+  if rt.named_rid.length() == 0 {
+    return -1
+  }
+  match rt.named_rid.get(s) {
+    Some(rid) => rid
+    None => -1
+  }
+}
+
+///|
+fn wasm_rt_get(rt : WasmRegTab, raw : String) -> Int {
+  let n0 = raw.length()
+  if n0 == 0 {
+    return -1
+  }
+  let c0 = raw.code_unit_at(0)
+  if c0 == 37 && raw.code_unit_at(n0 - 1) > 32 {
+    return wasm_rt_get_trimmed(rt, raw)
+  }
+  if c0 > 32 && c0 != 37 {
+    return -1
+  }
+  let s = wasm_trim(raw)
+  if s.length() == 0 || s.code_unit_at(0) != 37 {
+    return -1
+  }
+  wasm_rt_get_trimmed(rt, s)
+}
+
+///|
+/// Intern a pre-trimmed QBE register name (`s` must start with `%`, else `-1`).
+fn wasm_rt_intern_trimmed(rt : WasmRegTab, s : String) -> Int {
+  let n = s.length()
+  if n == 0 || s.code_unit_at(0) != 37 {
+    return -1
+  }
+  if n >= 3 {
+    let c1 = s.code_unit_at(1)
+    if c1 == 116 {
+      let num = wasm_rt_fast_num(s, 65536)
+      if num >= 0 {
+        if num < rt.t_to_rid.length() {
+          let existing = rt.t_to_rid[num]
+          if existing >= 0 {
+            return existing
+          }
+        } else {
+          while rt.t_to_rid.length() <= num {
+            rt.t_to_rid.push(-1)
+          }
+        }
+        let rid = wasm_rt_alloc_slot(rt)
+        rt.t_to_rid[num] = rid
+        return rid
+      }
+    } else if c1 == 112 {
+      let num = wasm_rt_fast_num(s, 256)
+      if num >= 0 {
+        if num < rt.p_to_rid.length() {
+          let existing = rt.p_to_rid[num]
+          if existing >= 0 {
+            return existing
+          }
+        } else {
+          while rt.p_to_rid.length() <= num {
+            rt.p_to_rid.push(-1)
+          }
+        }
+        let rid = wasm_rt_alloc_slot(rt)
+        rt.p_to_rid[num] = rid
+        return rid
+      }
+    }
+  }
+  match rt.named_rid.get(s) {
+    Some(rid) => rid
+    None => {
+      let rid = wasm_rt_alloc_slot(rt)
+      rt.named_rid.set(s, rid)
+      rid
+    }
+  }
+}
+
+///|
+fn wasm_rt_intern(rt : WasmRegTab, raw : String) -> Int {
+  let n0 = raw.length()
+  if n0 == 0 {
+    return -1
+  }
+  let c0 = raw.code_unit_at(0)
+  if c0 == 37 && raw.code_unit_at(n0 - 1) > 32 {
+    return wasm_rt_intern_trimmed(rt, raw)
+  }
+  if c0 > 32 && c0 != 37 {
+    return -1
+  }
+  let s = wasm_trim(raw)
+  if s.length() == 0 || s.code_unit_at(0) != 37 {
+    return -1
+  }
+  wasm_rt_intern_trimmed(rt, s)
+}
+
+///|
 struct WasmFnCtx {
-  local_idx : Map[String, Int]
-  local_ty : Map[String, Int]
+  rt : WasmRegTab
   extra_local_tys : Array[Int]
   n_params : Int
-  alloc_offsets : Map[String, Int]
+  alloc_offsets : Map[Int, Int]
   frame_size : Int
   fp_local : Int
   pc_local : Int
@@ -4046,19 +4261,16 @@ struct WasmFnCtx {
   phi_tmp_i64 : Int
   phi_tmp_f32 : Int
   phi_tmp_f64 : Int
-  use_counts : Map[String, Int]
-  def_counts : Map[String, Int]
-  promoted_alloc_ty : Map[String, Int]
-  promoted_alloc_lidx : Map[String, Int]
-  promoted_alloc_touched : Map[String, Bool]
+  promoted_alloc_ty : Map[Int, Int]
+  promoted_alloc_lidx : Map[Int, Int]
   blk0_is_target : Bool
   has_const_copies : Bool
-  const_copies : Map[String, String]
+  const_copies : Map[Int, String]
   has_addr_off : Bool
-  addr_off_base : Map[String, String]
-  addr_off_const : Map[String, Int]
+  addr_off_base : Map[Int, String]
+  addr_off_const : Map[Int, Int]
   has_fwd : Bool
-  fwd_expr : Map[String, WasmInst]
+  fwd_expr : Map[Int, WasmInst]
   hot_blk : Array[Bool]
   mut div_tmp_i32 : Int
   mut div_tmp_i64 : Int
@@ -4067,7 +4279,7 @@ struct WasmFnCtx {
   mut push_tmp_i64 : Int
   mut last_set_pos : Int
   mut last_set_end : Int
-  mut last_set_sym : String
+  mut last_set_rid : Int
   mut last_set_ty : Int
   mut last_set_lidx : Int
   mut last_set_fresh : Bool
@@ -4075,6 +4287,21 @@ struct WasmFnCtx {
   mut last_ext_pos : Int
   mut last_ret_pos : Int
   mut err : String
+}
+
+///|
+fn wasm_rt_const_copy_or(fctx : WasmFnCtx, s : String) -> String {
+  if !fctx.has_const_copies || s.length() == 0 || s.code_unit_at(0) != 37 {
+    return s
+  }
+  let rid = wasm_rt_get_trimmed(fctx.rt, s)
+  if rid >= 0 && (fctx.rt.flags[rid] & WASM_RF_CONST_COPY) != 0 {
+    match fctx.const_copies.get(rid) {
+      Some(imm) => return imm
+      None => ()
+    }
+  }
+  s
 }
 
 ///|
@@ -4127,7 +4354,14 @@ fn wasm_try_parse_nonneg_i32_const(raw : String) -> Int64 {
 fn wasm_try_parse_pos_i64_const(fctx : WasmFnCtx, raw : String) -> Int64 {
   let mut s = wasm_trim(raw)
   if s.length() > 0 && s.code_unit_at(0) == 37 {
-    match fctx.const_copies.get(s) {
+    if !fctx.has_const_copies {
+      return 0L
+    }
+    let rid = wasm_rt_get_trimmed(fctx.rt, s)
+    if rid < 0 || (fctx.rt.flags[rid] & WASM_RF_CONST_COPY) == 0 {
+      return 0L
+    }
+    match fctx.const_copies.get(rid) {
       Some(imm) => s = wasm_trim(imm)
       None => return 0L
     }
@@ -4319,7 +4553,14 @@ fn wasm_try_resolve_int_const(fctx : WasmFnCtx, raw : String) -> Option[Int64] {
     return None
   }
   if s.code_unit_at(0) == 37 {
-    match fctx.const_copies.get(s) {
+    if !fctx.has_const_copies {
+      return None
+    }
+    let rid = wasm_rt_get_trimmed(fctx.rt, s)
+    if rid < 0 || (fctx.rt.flags[rid] & WASM_RF_CONST_COPY) == 0 {
+      return None
+    }
+    match fctx.const_copies.get(rid) {
       Some(imm) => s = wasm_trim(imm)
       None => return None
     }
@@ -4341,7 +4582,11 @@ fn wasm_is_zero_int_const(fctx : WasmFnCtx, raw : String) -> Bool {
     if !fctx.has_const_copies {
       return false
     }
-    match fctx.const_copies.get(raw) {
+    let rid = wasm_rt_get(fctx.rt, raw)
+    if rid < 0 || (fctx.rt.flags[rid] & WASM_RF_CONST_COPY) == 0 {
+      return false
+    }
+    match fctx.const_copies.get(rid) {
       Some(imm) =>
       if imm == "0" {
         return true
@@ -4715,16 +4960,25 @@ fn wasm_emit_pure_expr_stack(
 }
 
 ///|
-fn wasm_fn_get_or_alloc_local(fctx : WasmFnCtx, sym : String, ty : Int) -> Int {
-  match fctx.local_idx.get(sym) {
-    Some(k) => k
-    None => {
-      let idx = fctx.n_params + fctx.extra_local_tys.length()
-      fctx.extra_local_tys.push(ty)
-      fctx.local_idx.set(sym, idx)
-      idx
-    }
+fn wasm_fn_get_or_alloc_local_rid(fctx : WasmFnCtx, rid : Int, ty : Int) -> Int {
+  let k = fctx.rt.local_idx[rid]
+  if k >= 0 {
+    return k
   }
+  let idx = fctx.n_params + fctx.extra_local_tys.length()
+  fctx.extra_local_tys.push(ty)
+  fctx.rt.local_idx[rid] = idx
+  fctx.rt.assigned_locals = fctx.rt.assigned_locals + 1
+  idx
+}
+
+///|
+fn wasm_fn_get_or_alloc_local(fctx : WasmFnCtx, sym : String, ty : Int) -> Int {
+  let rid = wasm_rt_intern(fctx.rt, sym)
+  if rid >= 0 {
+    return wasm_fn_get_or_alloc_local_rid(fctx, rid, ty)
+  }
+  wasm_fn_alloc_local(fctx, ty)
 }
 
 ///|
@@ -4746,34 +5000,40 @@ fn wasm_emit_set_local(
   sym : String,
   lty : Int,
 ) -> Unit {
-  let use_cnt = match fctx.use_counts.get(sym) {
-    Some(c) => c
-    None => 0
+  let rid = wasm_rt_intern(fctx.rt, sym)
+  if rid < 0 {
+    fctx.last_set_pos = -1
+    fctx.last_set_promoted = false
+    fctx.last_ext_pos = -1
+    code.push(0x1A)
+    return
   }
+  let use_cnt = fctx.rt.use_cnt[rid]
   let mut fresh = false
-  let lidx = match fctx.local_idx.get(sym) {
-    Some(k) => k
-    None => {
-      if use_cnt == 0 {
-        fctx.last_set_pos = -1
-        fctx.last_set_promoted = false
-        fctx.last_ext_pos = -1
-        code.push(0x1A) // drop unused value without allocating a local slot
-        return
-      }
-      fresh = true
-      let idx = fctx.n_params + fctx.extra_local_tys.length()
-      fctx.extra_local_tys.push(lty)
-      fctx.local_idx.set(sym, idx)
-      idx
+  let existing = fctx.rt.local_idx[rid]
+  let lidx = if existing >= 0 {
+    existing
+  } else {
+    if use_cnt == 0 {
+      fctx.last_set_pos = -1
+      fctx.last_set_promoted = false
+      fctx.last_ext_pos = -1
+      code.push(0x1A) // drop unused value without allocating a local slot
+      return
     }
+    fresh = true
+    let idx = fctx.n_params + fctx.extra_local_tys.length()
+    fctx.extra_local_tys.push(lty)
+    fctx.rt.local_idx[rid] = idx
+    fctx.rt.assigned_locals = fctx.rt.assigned_locals + 1
+    idx
   }
   let pos = code.length()
   code.push(0x21) // local.set
   wasm_push_u32(code, lidx)
   fctx.last_set_pos = pos
   fctx.last_set_end = code.length()
-  fctx.last_set_sym = sym
+  fctx.last_set_rid = rid
   fctx.last_set_ty = lty
   fctx.last_set_lidx = lidx
   fctx.last_set_fresh = fresh
@@ -4811,12 +5071,12 @@ fn wasm_emit_operand(
   let c0 = s.code_unit_at(0)
   // Local variable %...
   if c0 == 37 {
-    let lty = match fctx.local_ty.get(s) {
-      Some(t) => t
-      None => want_ty
-    }
-    if fctx.has_const_copies {
-      match fctx.const_copies.get(s) {
+    let rid = wasm_rt_intern_trimmed(fctx.rt, s)
+    let rflags = fctx.rt.flags[rid]
+    let raw_lty = fctx.rt.local_ty[rid]
+    let lty = if raw_lty >= 0 { raw_lty } else { want_ty }
+    if fctx.has_const_copies && (rflags & WASM_RF_CONST_COPY) != 0 {
+      match fctx.const_copies.get(rid) {
         Some(imm) => {
           fctx.last_set_pos = -1
           fctx.last_set_promoted = false
@@ -4841,8 +5101,8 @@ fn wasm_emit_operand(
       }
     }
     // AA1-Z1: Single-use pure same-block expression tree stack forwarding
-    if fctx.has_fwd {
-      match fctx.fwd_expr.get(s) {
+    if fctx.has_fwd && (rflags & WASM_RF_FWD) != 0 {
+      match fctx.fwd_expr.get(rid) {
         Some(finst) => {
           wasm_emit_pure_expr_stack(ctx, fctx, code, finst)
           if finst.dst_ty != want_ty {
@@ -4864,15 +5124,9 @@ fn wasm_emit_operand(
       }
     }
     if fctx.last_set_pos >= 0 && !fctx.last_set_promoted && code.length() == fctx.last_set_end &&
-    s == fctx.last_set_sym && lty == fctx.last_set_ty {
-      let use_cnt = match fctx.use_counts.get(s) {
-        Some(c) => c
-        None => 0
-      }
-      let def_cnt = match fctx.def_counts.get(s) {
-        Some(c) => c
-        None => 0
-      }
+    rid == fctx.last_set_rid && lty == fctx.last_set_ty {
+      let use_cnt = fctx.rt.use_cnt[rid]
+      let def_cnt = fctx.rt.def_cnt[rid]
       let set_pos = fctx.last_set_pos
       let set_end = fctx.last_set_end
       let set_lidx = fctx.last_set_lidx
@@ -4887,7 +5141,10 @@ fn wasm_emit_operand(
         }
         if set_fresh && set_lidx == fctx.n_params + fctx.extra_local_tys.length() - 1 {
           let _ = fctx.extra_local_tys.pop()
-          fctx.local_idx.remove(s)
+          if fctx.rt.local_idx[rid] >= 0 {
+            fctx.rt.local_idx[rid] = -1
+            fctx.rt.assigned_locals = fctx.rt.assigned_locals - 1
+          }
         }
       } else {
         // Multi-use adjacent read: convert local.set (0x21) -> local.tee (0x22)
@@ -4895,7 +5152,7 @@ fn wasm_emit_operand(
         code[set_pos] = 0x22
       }
     } else {
-      let idx = wasm_fn_get_or_alloc_local(fctx, s, lty)
+      let idx = wasm_fn_get_or_alloc_local_rid(fctx, rid, lty)
       if fctx.last_set_pos >= 0 && code.length() == fctx.last_set_end && idx == fctx.last_set_lidx {
         code[fctx.last_set_pos] = 0x22
         fctx.last_set_pos = -1
@@ -5129,9 +5386,11 @@ fn wasm_emit_inst(
   if op == "phi" {
     return false
   }
-  if fctx.has_fwd && inst.dst.length() > 0 && wasm_is_z1_pure_op(op, inst.dst_ty) &&
-  fctx.fwd_expr.contains(inst.dst) {
-    return false
+  if fctx.has_fwd && inst.dst.length() > 0 && wasm_is_z1_pure_op(op, inst.dst_ty) {
+    let drid = wasm_rt_get(fctx.rt, inst.dst)
+    if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_FWD) != 0 {
+      return false
+    }
   }
   if op == "hlt" {
     fctx.last_set_pos = -1
@@ -5162,9 +5421,11 @@ fn wasm_emit_inst(
     if multi_blk && inst.args.length() >= 3 {
       let cond_op = inst.args[0]
       let cond_ty = if cond_op.length() > 0 && cond_op.code_unit_at(0) == 37 {
-        match fctx.local_ty.get(cond_op) {
-          Some(t) => t
-          None => WASM_TY_I32
+        let crid = wasm_rt_get(fctx.rt, cond_op)
+        if crid >= 0 && fctx.rt.local_ty[crid] >= 0 {
+          fctx.rt.local_ty[crid]
+        } else {
+          WASM_TY_I32
         }
       } else {
         WASM_TY_I32
@@ -5233,27 +5494,24 @@ fn wasm_emit_inst(
   // Memory stores
   if op == "storel" || op == "storew" || op == "storeh" || op == "storeb" || op == "stores" || op == "stored" {
     if inst.args.length() >= 2 {
-      if op == "storel" || op == "storew" || op == "stores" || op == "stored" {
-        let addr = wasm_trim(inst.args[1])
-        match fctx.promoted_alloc_ty.get(addr) {
+      let addr_rid = wasm_rt_get(fctx.rt, inst.args[1])
+      if (op == "storel" || op == "storew" || op == "stores" || op == "stored") &&
+      addr_rid >= 0 && (fctx.rt.flags[addr_rid] & WASM_RF_PROMOTED) != 0 {
+        match fctx.promoted_alloc_ty.get(addr_rid) {
           Some(sty) => {
             if sty >= 0 {
-              let val_s = wasm_trim(inst.args[0])
-              let val_eff = match fctx.const_copies.get(val_s) {
-                Some(imm) => imm
-                None => val_s
-              }
-              if cur_blk == 0 && !fctx.blk0_is_target && !fctx.promoted_alloc_touched.contains(addr) &&
+              let val_eff = wasm_rt_const_copy_or(fctx, wasm_trim(inst.args[0]))
+              if cur_blk == 0 && !fctx.blk0_is_target && (fctx.rt.flags[addr_rid] & WASM_RF_PROMOTED_TOUCHED) == 0 &&
               (val_eff == "0" || val_eff == "d_0.0" || val_eff == "s_0.0") {
                 fctx.last_set_pos = -1
                 return false
               }
-              fctx.promoted_alloc_touched.set(addr, true)
-              let lidx = match fctx.promoted_alloc_lidx.get(addr) {
+              fctx.rt.flags[addr_rid] = fctx.rt.flags[addr_rid] | WASM_RF_PROMOTED_TOUCHED
+              let lidx = match fctx.promoted_alloc_lidx.get(addr_rid) {
                 Some(k) => k
                 None => {
                   let k = wasm_fn_alloc_local(fctx, sty)
-                  fctx.promoted_alloc_lidx.set(addr, k)
+                  fctx.promoted_alloc_lidx.set(addr_rid, k)
                   k
                 }
               }
@@ -5263,7 +5521,7 @@ fn wasm_emit_inst(
               wasm_push_u32(code, lidx)
               fctx.last_set_pos = pos
               fctx.last_set_end = code.length()
-              fctx.last_set_sym = addr
+              fctx.last_set_rid = addr_rid
               fctx.last_set_ty = sty
               fctx.last_set_lidx = lidx
               fctx.last_set_fresh = false
@@ -5279,17 +5537,20 @@ fn wasm_emit_inst(
           None => ()
         }
       }
-      let store_addr_key = wasm_trim(inst.args[1])
       let mut store_off = 0
-      match fctx.addr_off_base.get(store_addr_key) {
-        Some(base_op) => {
-          wasm_emit_addr(ctx, fctx, code, base_op)
-          store_off = match fctx.addr_off_const.get(store_addr_key) {
-            Some(c) => c
-            None => 0
+      if fctx.has_addr_off && addr_rid >= 0 && (fctx.rt.flags[addr_rid] & WASM_RF_ADDR_OFF) != 0 {
+        match fctx.addr_off_base.get(addr_rid) {
+          Some(base_op) => {
+            wasm_emit_addr(ctx, fctx, code, base_op)
+            store_off = match fctx.addr_off_const.get(addr_rid) {
+              Some(c) => c
+              None => 0
+            }
           }
+          None => wasm_emit_addr(ctx, fctx, code, inst.args[1])
         }
-        None => wasm_emit_addr(ctx, fctx, code, inst.args[1])
+      } else {
+        wasm_emit_addr(ctx, fctx, code, inst.args[1])
       }
       let mut align_log2 = 0
       if op == "storel" {
@@ -5349,12 +5610,9 @@ fn wasm_emit_inst(
     if is_hot_site && callee == "$pion_alloc_uninit" && inst.args.length() >= 4 && inst.dst.length() > 0 && inst.dst_ty == WASM_TY_I64 {
       match wasm_ctx_internal_get(ctx, "pion_alloc_uninit") {
         Some(alloc_u_fidx) => {
-          let raw_sz = wasm_trim(inst.args[1])
-          let sz_str = match fctx.const_copies.get(raw_sz) { Some(c) => c; None => raw_sz }
-          let raw_tag = wasm_trim(inst.args[2])
-          let tag_str = match fctx.const_copies.get(raw_tag) { Some(c) => c; None => raw_tag }
-          let raw_drop = wasm_trim(inst.args[3])
-          let drop_str = match fctx.const_copies.get(raw_drop) { Some(c) => c; None => raw_drop }
+          let sz_str = wasm_rt_const_copy_or(fctx, wasm_trim(inst.args[1]))
+          let tag_str = wasm_rt_const_copy_or(fctx, wasm_trim(inst.args[2]))
+          let drop_str = wasm_rt_const_copy_or(fctx, wasm_trim(inst.args[3]))
           let sz_v = wasm_try_parse_nonneg_i32_const(sz_str)
           let tag_v = wasm_try_parse_nonneg_i32_const(tag_str)
           let drop_is_const_or_sym = drop_str.length() > 0 && drop_str.code_unit_at(0) != 37
@@ -5638,12 +5896,17 @@ fn wasm_emit_inst(
   // Stack allocation: alloc4 / alloc8 / alloc16
   if op == "alloc4" || op == "alloc8" || op == "alloc16" {
     fctx.last_set_pos = -1
-    if fctx.promoted_alloc_ty.contains(inst.dst) {
+    let drid = wasm_rt_get(fctx.rt, inst.dst)
+    if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_PROMOTED) != 0 {
       return false
     }
-    let off = match fctx.alloc_offsets.get(inst.dst) {
-      Some(o) => o
-      None => 0
+    let off = if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_ALLOC_OFF) != 0 {
+      match fctx.alloc_offsets.get(drid) {
+        Some(o) => o
+        None => 0
+      }
+    } else {
+      0
     }
     code.push(0x20) // local.get $fp
     wasm_push_u32(code, fctx.fp_local)
@@ -5663,8 +5926,11 @@ fn wasm_emit_inst(
 
   // copy
   if op == "copy" {
-    if fctx.has_const_copies && fctx.const_copies.contains(inst.dst) {
-      return false
+    if fctx.has_const_copies {
+      let drid = wasm_rt_get(fctx.rt, inst.dst)
+      if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_CONST_COPY) != 0 {
+        return false
+      }
     }
     wasm_emit_operand(ctx, fctx, code, inst.args[0], dty)
     wasm_emit_set_local(fctx, code, inst.dst, dty)
@@ -5675,22 +5941,23 @@ fn wasm_emit_inst(
   if op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" ||
   op == "loadsh" || op == "loaduh" || op == "loadsb" || op == "loadub" ||
   op == "loads" || op == "loadd" {
-    if op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" || op == "loads" || op == "loadd" {
-      let addr = wasm_trim(inst.args[0])
-      match fctx.promoted_alloc_ty.get(addr) {
+    let addr_rid = wasm_rt_get(fctx.rt, inst.args[0])
+    if (op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" || op == "loads" || op == "loadd") &&
+    addr_rid >= 0 && (fctx.rt.flags[addr_rid] & WASM_RF_PROMOTED) != 0 {
+      match fctx.promoted_alloc_ty.get(addr_rid) {
         Some(sty) => {
           if sty >= 0 {
-            fctx.promoted_alloc_touched.set(addr, true)
-            let lidx = match fctx.promoted_alloc_lidx.get(addr) {
+            fctx.rt.flags[addr_rid] = fctx.rt.flags[addr_rid] | WASM_RF_PROMOTED_TOUCHED
+            let lidx = match fctx.promoted_alloc_lidx.get(addr_rid) {
               Some(k) => k
               None => {
                 let k = wasm_fn_alloc_local(fctx, sty)
-                fctx.promoted_alloc_lidx.set(addr, k)
+                fctx.promoted_alloc_lidx.set(addr_rid, k)
                 k
               }
             }
             if fctx.last_set_pos >= 0 && fctx.last_set_promoted &&
-            code.length() == fctx.last_set_end && addr == fctx.last_set_sym &&
+            code.length() == fctx.last_set_end && addr_rid == fctx.last_set_rid &&
             sty == fctx.last_set_ty && lidx == fctx.last_set_lidx {
               // AA1-Z2: Adjacent read after promoted-alloc store -> local.tee (keeps store!)
               code[fctx.last_set_pos] = 0x22
@@ -5721,12 +5988,11 @@ fn wasm_emit_inst(
       }
     }
     let mut load_off = 0
-    if fctx.has_addr_off {
-      let load_addr_key = wasm_trim(inst.args[0])
-      match fctx.addr_off_base.get(load_addr_key) {
+    if fctx.has_addr_off && addr_rid >= 0 && (fctx.rt.flags[addr_rid] & WASM_RF_ADDR_OFF) != 0 {
+      match fctx.addr_off_base.get(addr_rid) {
         Some(base_op) => {
           wasm_emit_addr(ctx, fctx, code, base_op)
-          load_off = match fctx.addr_off_const.get(load_addr_key) {
+          load_off = match fctx.addr_off_const.get(addr_rid) {
             Some(c) => c
             None => 0
           }
@@ -5902,8 +6168,11 @@ fn wasm_emit_inst(
     return false
   }
   if op == "cast" {
-    if fctx.has_const_copies && fctx.const_copies.contains(inst.dst) {
-      return false
+    if fctx.has_const_copies {
+      let drid = wasm_rt_get(fctx.rt, inst.dst)
+      if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_CONST_COPY) != 0 {
+        return false
+      }
     }
     if dty == WASM_TY_I32 {
       wasm_emit_operand(ctx, fctx, code, inst.args[0], WASM_TY_F32)
@@ -5926,8 +6195,11 @@ fn wasm_emit_inst(
   if op == "add" || op == "sub" || op == "mul" || op == "div" || op == "udiv" ||
   op == "rem" || op == "urem" || op == "and" || op == "or" || op == "xor" ||
   op == "shl" || op == "shr" || op == "sar" || op == "ror" {
-    if op == "add" && fctx.has_addr_off && inst.dst.length() > 0 && fctx.addr_off_base.contains(inst.dst) {
-      return false
+    if op == "add" && fctx.has_addr_off && inst.dst.length() > 0 {
+      let drid = wasm_rt_get(fctx.rt, inst.dst)
+      if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_ADDR_OFF) != 0 {
+        return false
+      }
     }
     // P42-C: Constant div/rem strength reduction (i32 & i64)
     if (dty == WASM_TY_I32 || dty == WASM_TY_I64) &&
@@ -6453,9 +6725,11 @@ fn wasm_emit_cond_i32(
   cond_op : String,
 ) -> Unit {
   let cond_ty = if cond_op.length() > 0 && cond_op.code_unit_at(0) == 37 {
-    match fctx.local_ty.get(cond_op) {
-      Some(t) => t
-      None => WASM_TY_I32
+    let crid = wasm_rt_get(fctx.rt, cond_op)
+    if crid >= 0 && fctx.rt.local_ty[crid] >= 0 {
+      fctx.rt.local_ty[crid]
+    } else {
+      WASM_TY_I32
     }
   } else {
     WASM_TY_I32
@@ -6496,8 +6770,9 @@ fn wasm_emit_structured_block(
       if inv_op.length() > 0 && inst.dst.length() > 0 && inst.args.length() >= 2 {
         let jnz = insts[ii + 1]
         if wasm_trim(jnz.args[0]) == inst.dst {
-          let ucnt = match fctx.use_counts.get(inst.dst) { Some(c) => c; None => 0 }
-          let dcnt = match fctx.def_counts.get(inst.dst) { Some(c) => c; None => 0 }
+          let drid = wasm_rt_get(fctx.rt, inst.dst)
+          let ucnt = if drid >= 0 { fctx.rt.use_cnt[drid] } else { 0 }
+          let dcnt = if drid >= 0 { fctx.rt.def_cnt[drid] } else { 0 }
           if ucnt == 1 && dcnt == 1 {
             let t_lbl = jnz.args[1]
             let f_lbl = jnz.args[2]
@@ -6524,10 +6799,12 @@ fn wasm_emit_structured_block(
         }
       }
     }
-    if fctx.has_fwd && inst.dst.length() > 0 && wasm_is_z1_pure_op(op, inst.dst_ty) &&
-    fctx.fwd_expr.contains(inst.dst) {
-      ii = ii + 1
-      continue
+    if fctx.has_fwd && inst.dst.length() > 0 && wasm_is_z1_pure_op(op, inst.dst_ty) {
+      let drid = wasm_rt_get(fctx.rt, inst.dst)
+      if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_FWD) != 0 {
+        ii = ii + 1
+        continue
+      }
     }
     if op == "jmp" {
       if inst.args.length() > 0 {
@@ -7051,82 +7328,28 @@ fn wasm_escape_slot(slot_ok : Map[String, Bool], raw : String) -> Unit {
 }
 
 ///|
-/// Fast zero-alloc check for `%`-prefixed temp operands in `wasm_build_fwd_exprs`.
-/// Returns `""` for non-temp operands without calling `wasm_trim`.
-fn wasm_fast_temp_arg(s : String) -> String {
-  let n = s.length()
-  if n == 0 {
-    return ""
-  }
-  let c0 = s.code_unit_at(0)
-  if c0 == 37 {
-    if s.code_unit_at(n - 1) > 32 {
-      return s
-    }
-    return wasm_trim(s)
-  }
-  if c0 > 32 {
-    return ""
-  }
-  let t = wasm_trim(s)
-  if t.length() > 0 && t.code_unit_at(0) == 37 {
-    t
-  } else {
-    ""
-  }
-}
-
-///|
 /// AA1-Z1: Collect strictly pure, single-use, same-block expression trees (depth <= 8)
 /// for direct stack forwarding, and record transitive leaf lifetime extensions in `fwd_leaf_ext`
 /// so local coloring never clobbers a forwarded leaf between producer `p` and root consumer `q`.
 fn wasm_build_fwd_exprs(
   f : WasmFunc,
-  param_set : Map[String, Bool],
-  def_counts : Map[String, Int],
-  use_counts : Map[String, Int],
-  const_copies : Map[String, String],
-  addr_off_base : Map[String, String],
-  promoted_alloc_ty : Map[String, Int],
-  alloc_offsets : Map[String, Int],
-  fwd_expr : Map[String, WasmInst],
-  fwd_leaf_ext : Map[String, Int],
+  rt : WasmRegTab,
+  has_addr_off : Bool,
+  addr_off_base_rid : Map[Int, Int],
+  fwd_expr : Map[Int, WasmInst],
+  fwd_leaf_ext : Array[Int],
 ) -> Unit {
   let nb = f.blocks.length()
-  let has_addr_off = addr_off_base.length() > 0
-  let has_const_copies = const_copies.length() > 0
-  let has_promoted = promoted_alloc_ty.length() > 0
-  let has_allocs = alloc_offsets.length() > 0
-  let has_params = param_set.length() > 0
-  // Never forward a temp that is used as a base pointer by `addr_off_base`
-  let addr_off_is_base : Map[String, Bool] = Map([])
-  let mut bi = 0
-  if has_addr_off {
-    while bi < nb {
-      let insts = f.blocks[bi].insts
-      let mut ii = 0
-      while ii < insts.length() {
-        let d = insts[ii].dst
-        if d.length() > 0 {
-          match addr_off_base.get(d) {
-            Some(b) => addr_off_is_base.set(b, true)
-            None => ()
-          }
-        }
-        ii = ii + 1
-      }
-      bi = bi + 1
-    }
-  }
+  let n_regs = rt.n_regs
+  let excl_mask = WASM_RF_PARAM | WASM_RF_CONST_COPY | WASM_RF_ADDR_OFF | WASM_RF_ADDR_BASE | WASM_RF_PROMOTED | WASM_RF_ALLOC_OFF
 
-  // Function-level single Map (every candidate has def_counts[d] == 1 so gpos is unique)
-  // and reusable per-block scratch arrays (zero per-block Map/Array allocations).
-  let cand_def_gpos : Map[String, Int] = Map([])
+  // Lazily-allocated dense arrays indexed by rid (0 allocs when function has no fwd candidates)
+  let cand_def_gpos : Array[Int] = []
   let cons_at : Array[Int] = []
   let depth_at : Array[Int] = []
   let root_at : Array[Int] = []
   let mut blk_pos = 0
-  bi = 0
+  let mut bi = 0
   while bi < nb {
     let insts = f.blocks[bi].insts
     let ni = insts.length()
@@ -7143,20 +7366,20 @@ fn wasm_build_fwd_exprs(
       let d = inst.dst
       if d.length() > 0 && inst.dst_ty != WASM_TY_VOID && inst.op != "phi" &&
       wasm_is_z1_pure_op(inst.op, inst.dst_ty) {
-        let ucnt = match use_counts.get(d) { Some(c) => c; None => 0 }
-        if ucnt == 1 {
-          let dcnt = match def_counts.get(d) { Some(c) => c; None => 0 }
-          if dcnt == 1 &&
-          (!has_params || !param_set.contains(d)) &&
-          (!has_const_copies || !const_copies.contains(d)) &&
-          (!has_addr_off || (!addr_off_base.contains(d) && !addr_off_is_base.contains(d))) &&
-          (!has_promoted || !promoted_alloc_ty.contains(d)) &&
-          (!has_allocs || !alloc_offsets.contains(d)) {
-            if first_cand < 0 {
-              first_cand = p
+        let drid = wasm_rt_get(rt, d)
+        if drid >= 0 && rt.use_cnt[drid] == 1 && rt.def_cnt[drid] == 1 &&
+        (rt.flags[drid] & excl_mask) == 0 {
+          if cand_def_gpos.length() == 0 {
+            let mut k = 0
+            while k < n_regs {
+              cand_def_gpos.push(-1)
+              k = k + 1
             }
-            cand_def_gpos.set(d, blk_pos + p)
           }
+          if first_cand < 0 {
+            first_cand = p
+          }
+          cand_def_gpos[drid] = blk_pos + p
         }
       }
       p = p + 1
@@ -7184,24 +7407,27 @@ fn wasm_build_fwd_exprs(
     let mut q = first_cand + 1
     while q < ni {
       let qinst = insts[q]
-      if qinst.op != "phi" &&
-      !(has_addr_off && qinst.dst.length() > 0 && addr_off_base.contains(qinst.dst)) {
+      let q_addr_off = if has_addr_off && qinst.dst.length() > 0 {
+        let qrid = wasm_rt_get(rt, qinst.dst)
+        qrid >= 0 && (rt.flags[qrid] & WASM_RF_ADDR_OFF) != 0
+      } else {
+        false
+      }
+      if qinst.op != "phi" && !q_addr_off {
         // Avoid duplicating a forwarded tree across both branches of inline pion_arr_push_owned
         let is_arr_push_owned = qinst.op == "call" && qinst.dst.length() == 0 &&
         qinst.args.length() >= 3 && qinst.args[0] == "$pion_arr_push_owned"
         let mut ai = 0
         while ai < qinst.args.length() {
           if !(is_arr_push_owned && ai == 2) {
-            let a = wasm_fast_temp_arg(qinst.args[ai])
-            if a.length() > 0 {
-              match cand_def_gpos.get(a) {
-                Some(gpos) => {
-                  let pidx = gpos - blk_pos
-                  if pidx >= first_cand && pidx < q {
-                    cons_at[pidx] = q
-                  }
+            let arid = wasm_rt_get(rt, qinst.args[ai])
+            if arid >= 0 {
+              let gpos = cand_def_gpos[arid]
+              if gpos >= 0 {
+                let pidx = gpos - blk_pos
+                if pidx >= first_cand && pidx < q {
+                  cons_at[pidx] = q
                 }
-                None => ()
               }
             }
           }
@@ -7220,41 +7446,42 @@ fn wasm_build_fwd_exprs(
         let mut max_d = 0
         let mut ai = 0
         while ai < inst.args.length() {
-          let a = wasm_fast_temp_arg(inst.args[ai])
-          if a.length() > 0 {
-            let ad = match cand_def_gpos.get(a) {
-              Some(gpos) =>
-              if gpos >= blk_pos {
-                depth_at[gpos - blk_pos]
-              } else {
-                0
-              }
-              None => 0
-            }
+          let arid = wasm_rt_get(rt, inst.args[ai])
+          if arid >= 0 {
+            let gpos = cand_def_gpos[arid]
+            let ad = if gpos >= blk_pos { depth_at[gpos - blk_pos] } else { 0 }
             if ad > 0 {
               if ad > max_d {
                 max_d = ad
               }
-            } else {
-              let adcnt = match def_counts.get(a) { Some(c) => c; None => 0 }
-              if adcnt != 1 || (has_promoted && promoted_alloc_ty.contains(a)) {
-                ok = false
-                break
-              }
+            } else if rt.def_cnt[arid] != 1 || (rt.flags[arid] & WASM_RF_PROMOTED) != 0 {
+              ok = false
+              break
             }
           }
           ai = ai + 1
         }
         if ok && max_d + 1 <= 8 {
-          fwd_expr.set(inst.dst, inst)
-          depth_at[p] = max_d + 1
-          any_fwd = true
+          let drid = wasm_rt_get(rt, inst.dst)
+          if drid >= 0 {
+            fwd_expr.set(drid, inst)
+            rt.flags[drid] = rt.flags[drid] | WASM_RF_FWD
+            depth_at[p] = max_d + 1
+            any_fwd = true
+          }
         }
       }
       p = p + 1
     }
 
     if any_fwd {
+      if fwd_leaf_ext.length() == 0 {
+        let mut k = 0
+        while k < n_regs {
+          fwd_leaf_ext.push(-1)
+          k = k + 1
+        }
+      }
       p = ni - 2
       while p >= first_cand {
         if depth_at[p] > 0 {
@@ -7268,21 +7495,18 @@ fn wasm_build_fwd_exprs(
           let inst = insts[p]
           let mut ai = 0
           while ai < inst.args.length() {
-            let s0 = wasm_fast_temp_arg(inst.args[ai])
-            if s0.length() > 0 {
-              let is_child_fwd = match cand_def_gpos.get(s0) {
-                Some(gpos) => gpos >= blk_pos && depth_at[gpos - blk_pos] > 0
-                None => false
-              }
+            let arid = wasm_rt_get(rt, inst.args[ai])
+            if arid >= 0 {
+              let gpos = cand_def_gpos[arid]
+              let is_child_fwd = gpos >= blk_pos && depth_at[gpos - blk_pos] > 0
               if !is_child_fwd {
-                let s = if has_addr_off {
-                  match addr_off_base.get(s0) { Some(b) => b; None => s0 }
+                let srid = if has_addr_off && (rt.flags[arid] & WASM_RF_ADDR_OFF) != 0 {
+                  match addr_off_base_rid.get(arid) { Some(b) => b; None => arid }
                 } else {
-                  s0
+                  arid
                 }
-                let prev = match fwd_leaf_ext.get(s) { Some(v) => v; None => -1 }
-                if rpos > prev {
-                  fwd_leaf_ext.set(s, rpos)
+                if rpos > fwd_leaf_ext[srid] {
+                  fwd_leaf_ext[srid] = rpos
                 }
               }
             }
@@ -7306,25 +7530,30 @@ fn wasm_build_fwd_exprs(
 fn wasm_assign_intrablock_colored_locals(
   f : WasmFunc,
   n_params : Int,
-  param_set : Map[String, Bool],
-  local_ty : Map[String, Int],
-  def_counts : Map[String, Int],
-  use_counts : Map[String, Int],
-  const_copies : Map[String, String],
-  addr_off_base : Map[String, String],
-  promoted_alloc_ty : Map[String, Int],
-  alloc_offsets : Map[String, Int],
-  fwd_expr : Map[String, WasmInst],
-  fwd_leaf_ext : Map[String, Int],
-  local_idx : Map[String, Int],
+  rt : WasmRegTab,
+  has_addr_off : Bool,
+  addr_off_base_rid : Map[Int, Int],
+  fwd_leaf_ext : Array[Int],
   extra_local_tys : Array[Int],
 ) -> Unit {
   let nb = f.blocks.length()
-  let has_fwd = fwd_expr.length() > 0
-  let phi_exclude : Map[String, Bool] = Map([])
-  let def_blk : Map[String, Int] = Map([])
-  let def_off : Map[String, Int] = Map([])
+  let n_regs = rt.n_regs
+  if n_regs == 0 {
+    return
+  }
+  let excl_mask = WASM_RF_PARAM | WASM_RF_CONST_COPY | WASM_RF_ADDR_OFF | WASM_RF_PROMOTED | WASM_RF_ALLOC_OFF | WASM_RF_FWD
+  let def_blk : Array[Int] = []
+  let def_off : Array[Int] = []
+  let last_use : Array[Int] = []
+  let mut k = 0
+  while k < n_regs {
+    def_blk.push(-1)
+    def_off.push(0)
+    last_use.push(-1)
+    k = k + 1
+  }
   let blk_start : Array[Int] = []
+  let mut n_cands = 0
   let mut gpos = 0
   let mut bi = 0
   while bi < nb {
@@ -7336,26 +7565,31 @@ fn wasm_assign_intrablock_colored_locals(
       let inst = insts[ii]
       if inst.op == "phi" {
         if inst.dst.length() > 0 {
-          phi_exclude.set(inst.dst, true)
+          let drid = wasm_rt_get(rt, inst.dst)
+          if drid >= 0 {
+            def_blk[drid] = -2
+          }
         }
         let mut pi = 0
         while pi + 1 < inst.args.length() {
-          let s0 = wasm_trim(inst.args[pi + 1])
-          let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-          if s.length() > 0 && s.code_unit_at(0) == 37 {
-            phi_exclude.set(s, true)
+          let r0 = wasm_rt_get(rt, inst.args[pi + 1])
+          if r0 >= 0 {
+            let srid = if has_addr_off && (rt.flags[r0] & WASM_RF_ADDR_OFF) != 0 {
+              match addr_off_base_rid.get(r0) { Some(b) => b; None => r0 }
+            } else {
+              r0
+            }
+            def_blk[srid] = -2
           }
           pi = pi + 2
         }
       } else if inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID {
-        let d = inst.dst
-        let dcnt = match def_counts.get(d) { Some(c) => c; None => 0 }
-        let ucnt = match use_counts.get(d) { Some(c) => c; None => 0 }
-        if dcnt == 1 && ucnt >= 1 && !param_set.contains(d) && !const_copies.contains(d) &&
-        !addr_off_base.contains(d) && !promoted_alloc_ty.contains(d) &&
-        !alloc_offsets.contains(d) && (!has_fwd || !fwd_expr.contains(d)) && !local_idx.contains(d) {
-          def_blk.set(d, bi)
-          def_off.set(d, ii)
+        let drid = wasm_rt_get(rt, inst.dst)
+        if drid >= 0 && def_blk[drid] == -1 && rt.def_cnt[drid] == 1 && rt.use_cnt[drid] >= 1 &&
+        (rt.flags[drid] & excl_mask) == 0 && rt.local_idx[drid] < 0 {
+          def_blk[drid] = bi
+          def_off[drid] = ii
+          n_cands = n_cands + 1
         }
       }
       ii = ii + 1
@@ -7363,12 +7597,10 @@ fn wasm_assign_intrablock_colored_locals(
     gpos = gpos + ni
     bi = bi + 1
   }
-  if def_blk.length() == 0 {
+  if n_cands == 0 {
     return
   }
 
-  let disqualified : Map[String, Bool] = Map([])
-  let last_use : Map[String, Int] = Map([])
   bi = 0
   while bi < nb {
     let insts = f.blocks[bi].insts
@@ -7379,21 +7611,21 @@ fn wasm_assign_intrablock_colored_locals(
       if inst.op != "phi" {
         let mut ai = 0
         while ai < inst.args.length() {
-          let s0 = wasm_trim(inst.args[ai])
-          let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-          match def_blk.get(s) {
-            Some(db) => {
-              let doff = match def_off.get(s) { Some(v) => v; None => 0 }
-              if db != bi || ii <= doff || phi_exclude.contains(s) {
-                disqualified.set(s, true)
-              } else {
-                let prev = match last_use.get(s) { Some(v) => v; None => -1 }
-                if ii > prev {
-                  last_use.set(s, ii)
-                }
+          let r0 = wasm_rt_get(rt, inst.args[ai])
+          if r0 >= 0 {
+            let srid = if has_addr_off && (rt.flags[r0] & WASM_RF_ADDR_OFF) != 0 {
+              match addr_off_base_rid.get(r0) { Some(b) => b; None => r0 }
+            } else {
+              r0
+            }
+            let db = def_blk[srid]
+            if db >= 0 {
+              if db != bi || ii <= def_off[srid] {
+                def_blk[srid] = -2
+              } else if ii > last_use[srid] {
+                last_use[srid] = ii
               }
             }
-            None => ()
           }
           ai = ai + 1
         }
@@ -7405,6 +7637,7 @@ fn wasm_assign_intrablock_colored_locals(
 
   // Reusable typed slot pool across blocks (reset slot_end to -1 per block since every
   // intra-block temp is written before any read within its defining block).
+  let has_fwd_ext = fwd_leaf_ext.length() > 0
   let slot_lidx : Array[Int] = []
   let slot_ty : Array[Int] = []
   let slot_end : Array[Int] = []
@@ -7421,40 +7654,50 @@ fn wasm_assign_intrablock_colored_locals(
     let mut ii = 0
     while ii < ni {
       let d = insts[ii].dst
-      if d.length() > 0 && def_blk.contains(d) && !phi_exclude.contains(d) && !disqualified.contains(d) {
-        let mut e_off = match last_use.get(d) { Some(v) => v; None => -1 }
-        match fwd_leaf_ext.get(d) {
-          Some(ext_gpos) => {
-            let ext_off = ext_gpos - b0
-            if ext_off < 0 || ext_off >= ni {
-              e_off = -1
-            } else if ext_off > e_off {
-              e_off = ext_off
+      if d.length() > 0 {
+        let drid = wasm_rt_get(rt, d)
+        if drid >= 0 && def_blk[drid] >= 0 {
+          let mut e_off = last_use[drid]
+          if has_fwd_ext {
+            let ext_gpos = fwd_leaf_ext[drid]
+            if ext_gpos >= 0 {
+              let ext_off = ext_gpos - b0
+              if ext_off < 0 || ext_off >= ni {
+                e_off = -1
+              } else if ext_off > e_off {
+                e_off = ext_off
+              }
             }
           }
-          None => ()
-        }
-        if e_off > ii {
-          let ty = match local_ty.get(d) { Some(t) => t; None => WASM_TY_I64 }
-          let mut found = -1
-          si = 0
-          while si < slot_lidx.length() {
-            if slot_ty[si] == ty && slot_end[si] < ii {
-              found = si
-              break
+          if e_off > ii {
+            let raw_ty = rt.local_ty[drid]
+            let ty = if raw_ty >= 0 { raw_ty } else { WASM_TY_I64 }
+            let mut found = -1
+            si = 0
+            while si < slot_lidx.length() {
+              if slot_ty[si] == ty && slot_end[si] < ii {
+                found = si
+                break
+              }
+              si = si + 1
             }
-            si = si + 1
-          }
-          if found >= 0 {
-            slot_end[found] = e_off
-            local_idx.set(d, slot_lidx[found])
-          } else {
-            let lidx = n_params + extra_local_tys.length()
-            extra_local_tys.push(ty)
-            slot_lidx.push(lidx)
-            slot_ty.push(ty)
-            slot_end.push(e_off)
-            local_idx.set(d, lidx)
+            if found >= 0 {
+              slot_end[found] = e_off
+              if rt.local_idx[drid] < 0 {
+                rt.assigned_locals = rt.assigned_locals + 1
+              }
+              rt.local_idx[drid] = slot_lidx[found]
+            } else {
+              let lidx = n_params + extra_local_tys.length()
+              extra_local_tys.push(ty)
+              slot_lidx.push(lidx)
+              slot_ty.push(ty)
+              slot_end.push(e_off)
+              if rt.local_idx[drid] < 0 {
+                rt.assigned_locals = rt.assigned_locals + 1
+              }
+              rt.local_idx[drid] = lidx
+            }
           }
         }
       }
@@ -7466,29 +7709,25 @@ fn wasm_assign_intrablock_colored_locals(
 
 ///|
 /// P45-A: Linear-scan live-range coloring for SSA locals in structured CFG functions.
-/// Pre-assigns reused typed local slots in `local_idx` / `extra_local_tys` so V8 Liftoff
+/// Pre-assigns reused typed local slots in `rt.local_idx` / `extra_local_tys` so V8 Liftoff
 /// sees a compact stack frame instead of 45..173 permanent slots.
 fn wasm_assign_colored_locals(
   f : WasmFunc,
   block_idx : Map[String, Int],
   loop_end : Array[Int],
   n_params : Int,
-  param_set : Map[String, Bool],
-  local_ty : Map[String, Int],
-  use_counts : Map[String, Int],
-  const_copies : Map[String, String],
-  addr_off_base : Map[String, String],
-  promoted_alloc_ty : Map[String, Int],
-  alloc_offsets : Map[String, Int],
-  fwd_expr : Map[String, WasmInst],
-  fwd_leaf_ext : Map[String, Int],
-  local_idx : Map[String, Int],
+  rt : WasmRegTab,
+  has_addr_off : Bool,
+  addr_off_base_rid : Map[Int, Int],
+  fwd_leaf_ext : Array[Int],
   extra_local_tys : Array[Int],
 ) -> Unit {
   let nb = f.blocks.length()
-  let has_fwd = fwd_expr.length() > 0
+  let n_regs = rt.n_regs
+  if n_regs == 0 {
+    return
+  }
   // Exclude phi destinations from sharing slots to avoid parallel-copy interference
-  let phi_dst_set : Map[String, Bool] = Map([])
   let blk_start : Array[Int] = []
   let blk_end : Array[Int] = []
   let mut pos = 0
@@ -7499,7 +7738,10 @@ fn wasm_assign_colored_locals(
     let mut ii = 0
     while ii < insts.length() {
       if insts[ii].op == "phi" && insts[ii].dst.length() > 0 {
-        phi_dst_set.set(insts[ii].dst, true)
+        let drid = wasm_rt_get(rt, insts[ii].dst)
+        if drid >= 0 {
+          rt.flags[drid] = rt.flags[drid] | WASM_RF_PHI_DST
+        }
       }
       pos = pos + 1
       ii = ii + 1
@@ -7508,11 +7750,18 @@ fn wasm_assign_colored_locals(
     bi = bi + 1
   }
 
-  let cand_syms : Array[String] = []
-  let cand_first : Map[String, Int] = Map([])
-  let cand_last : Map[String, Int] = Map([])
+  let excl_mask = WASM_RF_PARAM | WASM_RF_CONST_COPY | WASM_RF_ADDR_OFF | WASM_RF_PROMOTED | WASM_RF_ALLOC_OFF | WASM_RF_PHI_DST | WASM_RF_FWD
+  let cand_rids : Array[Int] = []
+  let cand_first : Array[Int] = []
+  let cand_last : Array[Int] = []
+  let mut k = 0
+  while k < n_regs {
+    cand_first.push(-1)
+    cand_last.push(-1)
+    k = k + 1
+  }
 
-  // Helper: record a definition or use at `p` for eligible SSA symbol `raw`
+  // Pass 1 (defs only): collect eligible SSA candidates in deterministic def order
   let mut cur_pos = 0
   bi = 0
   while bi < nb {
@@ -7521,51 +7770,18 @@ fn wasm_assign_colored_locals(
     while ii < insts.length() {
       let inst = insts[ii]
       if inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID {
-        let d = inst.dst
-        let ucnt = match use_counts.get(d) { Some(c) => c; None => 0 }
-        if ucnt >= 1 && !param_set.contains(d) && !const_copies.contains(d) &&
-        !addr_off_base.contains(d) && !promoted_alloc_ty.contains(d) &&
-        !alloc_offsets.contains(d) && !phi_dst_set.contains(d) &&
-        (!has_fwd || !fwd_expr.contains(d)) && !local_idx.contains(d) {
-          match cand_first.get(d) {
-            Some(f0) => {
-              if cur_pos < f0 { cand_first.set(d, cur_pos) }
-              let l0 = match cand_last.get(d) { Some(v) => v; None => cur_pos }
-              if cur_pos > l0 { cand_last.set(d, cur_pos) }
-            }
-            None => {
-              cand_syms.push(d)
-              cand_first.set(d, cur_pos)
-              cand_last.set(d, cur_pos)
-            }
+        let drid = wasm_rt_get(rt, inst.dst)
+        if drid >= 0 && rt.use_cnt[drid] >= 1 && (rt.flags[drid] & excl_mask) == 0 &&
+        rt.local_idx[drid] < 0 {
+          let f0 = cand_first[drid]
+          if f0 < 0 {
+            cand_rids.push(drid)
+            cand_first[drid] = cur_pos
+            cand_last[drid] = cur_pos
+          } else {
+            if cur_pos < f0 { cand_first[drid] = cur_pos }
+            if cur_pos > cand_last[drid] { cand_last[drid] = cur_pos }
           }
-        }
-      }
-      if inst.op == "phi" {
-        let mut pi = 0
-        while pi + 1 < inst.args.length() {
-          let pred_pos = match block_idx.get(inst.args[pi]) {
-            Some(pidx) => blk_end[pidx]
-            None => cur_pos
-          }
-          let s0 = wasm_trim(inst.args[pi + 1])
-          let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-          if cand_last.contains(s) {
-            let l0 = match cand_last.get(s) { Some(v) => v; None => -1 }
-            if pred_pos > l0 { cand_last.set(s, pred_pos) }
-          }
-          pi = pi + 2
-        }
-      } else {
-        let mut ai = 0
-        while ai < inst.args.length() {
-          let s0 = wasm_trim(inst.args[ai])
-          let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-          if cand_last.contains(s) {
-            let l0 = match cand_last.get(s) { Some(v) => v; None => -1 }
-            if cur_pos > l0 { cand_last.set(s, cur_pos) }
-          }
-          ai = ai + 1
         }
       }
       cur_pos = cur_pos + 1
@@ -7574,12 +7790,12 @@ fn wasm_assign_colored_locals(
     bi = bi + 1
   }
 
-  let nc = cand_syms.length()
+  let nc = cand_rids.length()
   if nc == 0 {
     return
   }
 
-  // Also do a second pass for any uses that appeared before first_def (e.g. back-edge phis / out-of-order)
+  // Pass 2 (uses only — single pass covers both forward and back-edge/out-of-order uses)
   cur_pos = 0
   bi = 0
   while bi < nb {
@@ -7590,30 +7806,40 @@ fn wasm_assign_colored_locals(
       if inst.op == "phi" {
         let mut pi = 0
         while pi + 1 < inst.args.length() {
-          let pred_pos = match block_idx.get(inst.args[pi]) {
-            Some(pidx) => blk_end[pidx]
-            None => cur_pos
-          }
-          let s0 = wasm_trim(inst.args[pi + 1])
-          let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-          if cand_first.contains(s) {
-            let f0 = match cand_first.get(s) { Some(v) => v; None => pred_pos }
-            if pred_pos < f0 { cand_first.set(s, pred_pos) }
-            let l0 = match cand_last.get(s) { Some(v) => v; None => -1 }
-            if pred_pos > l0 { cand_last.set(s, pred_pos) }
+          let r0 = wasm_rt_get(rt, inst.args[pi + 1])
+          if r0 >= 0 {
+            let srid = if has_addr_off && (rt.flags[r0] & WASM_RF_ADDR_OFF) != 0 {
+              match addr_off_base_rid.get(r0) { Some(b) => b; None => r0 }
+            } else {
+              r0
+            }
+            let f0 = cand_first[srid]
+            if f0 >= 0 {
+              let pred_pos = match block_idx.get(inst.args[pi]) {
+                Some(pidx) => blk_end[pidx]
+                None => cur_pos
+              }
+              if pred_pos < f0 { cand_first[srid] = pred_pos }
+              if pred_pos > cand_last[srid] { cand_last[srid] = pred_pos }
+            }
           }
           pi = pi + 2
         }
       } else {
         let mut ai = 0
         while ai < inst.args.length() {
-          let s0 = wasm_trim(inst.args[ai])
-          let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-          if cand_first.contains(s) {
-            let f0 = match cand_first.get(s) { Some(v) => v; None => cur_pos }
-            if cur_pos < f0 { cand_first.set(s, cur_pos) }
-            let l0 = match cand_last.get(s) { Some(v) => v; None => -1 }
-            if cur_pos > l0 { cand_last.set(s, cur_pos) }
+          let r0 = wasm_rt_get(rt, inst.args[ai])
+          if r0 >= 0 {
+            let srid = if has_addr_off && (rt.flags[r0] & WASM_RF_ADDR_OFF) != 0 {
+              match addr_off_base_rid.get(r0) { Some(b) => b; None => r0 }
+            } else {
+              r0
+            }
+            let f0 = cand_first[srid]
+            if f0 >= 0 {
+              if cur_pos < f0 { cand_first[srid] = cur_pos }
+              if cur_pos > cand_last[srid] { cand_last[srid] = cur_pos }
+            }
           }
           ai = ai + 1
         }
@@ -7634,17 +7860,20 @@ fn wasm_assign_colored_locals(
     bi = bi + 1
   }
   let nh = hdrs.length()
+  let has_fwd_ext = fwd_leaf_ext.length() > 0
+  let order : Array[Int] = []
+  let starts : Array[Int] = []
+  let ends : Array[Int] = []
   let mut ci = 0
   while ci < nc {
-    let sym = cand_syms[ci]
-    let f0 = match cand_first.get(sym) { Some(v) => v; None => 0 }
-    let mut l0 = match cand_last.get(sym) { Some(v) => v; None => f0 }
-    match fwd_leaf_ext.get(sym) {
-      Some(ext_p) =>
+    let rid = cand_rids[ci]
+    let f0 = cand_first[rid]
+    let mut l0 = cand_last[rid]
+    if has_fwd_ext {
+      let ext_p = fwd_leaf_ext[rid]
       if ext_p > l0 {
         l0 = ext_p
       }
-      None => ()
     }
     let mut hi = 0
     while hi < nh {
@@ -7656,21 +7885,13 @@ fn wasm_assign_colored_locals(
       }
       hi = hi + 1
     }
-    cand_last.set(sym, l0)
+    order.push(ci)
+    starts.push(f0)
+    ends.push(l0)
     ci = ci + 1
   }
 
   // Sort candidates by first_def ascending (insertion sort; nc is small per function)
-  let order : Array[Int] = []
-  let starts : Array[Int] = []
-  let ends : Array[Int] = []
-  ci = 0
-  while ci < nc {
-    order.push(ci)
-    starts.push(match cand_first.get(cand_syms[ci]) { Some(v) => v; None => 0 })
-    ends.push(match cand_last.get(cand_syms[ci]) { Some(v) => v; None => 0 })
-    ci = ci + 1
-  }
   let mut i = 1
   while i < nc {
     let key_idx = order[i]
@@ -7691,10 +7912,11 @@ fn wasm_assign_colored_locals(
   i = 0
   while i < nc {
     let idx = order[i]
-    let sym = cand_syms[idx]
+    let rid = cand_rids[idx]
     let s_pos = starts[idx]
     let e_pos = ends[idx]
-    let ty = match local_ty.get(sym) { Some(t) => t; None => WASM_TY_I64 }
+    let raw_ty = rt.local_ty[rid]
+    let ty = if raw_ty >= 0 { raw_ty } else { WASM_TY_I64 }
     let mut found = -1
     let mut si = 0
     while si < slot_lidx.length() {
@@ -7706,14 +7928,20 @@ fn wasm_assign_colored_locals(
     }
     if found >= 0 {
       slot_end[found] = e_pos
-      local_idx.set(sym, slot_lidx[found])
+      if rt.local_idx[rid] < 0 {
+        rt.assigned_locals = rt.assigned_locals + 1
+      }
+      rt.local_idx[rid] = slot_lidx[found]
     } else {
       let lidx = n_params + extra_local_tys.length()
       extra_local_tys.push(ty)
       slot_lidx.push(lidx)
       slot_ty.push(ty)
       slot_end.push(e_pos)
-      local_idx.set(sym, lidx)
+      if rt.local_idx[rid] < 0 {
+        rt.assigned_locals = rt.assigned_locals + 1
+      }
+      rt.local_idx[rid] = lidx
     }
     i = i + 1
   }
@@ -7909,24 +8137,29 @@ fn wasm_compile_func_checked(
   f : WasmFunc,
   cached_loop_end : Option[Array[Int]],
 ) -> (Array[Int], String) {
-  let local_idx : Map[String, Int] = Map([])
-  let local_ty : Map[String, Int] = Map([])
+  let rt = wasm_rt_new()
   let extra_local_tys : Array[Int] = []
-  let use_counts : Map[String, Int] = Map([])
-  let def_counts : Map[String, Int] = Map([])
-  let param_set : Map[String, Bool] = Map([])
   let n_params = f.param_names.length()
   let mut i = 0
   while i < n_params {
-    local_idx.set(f.param_names[i], i)
-    local_ty.set(f.param_names[i], f.param_tys[i])
-    param_set.set(f.param_names[i], true)
-    wasm_inc_sym_count(def_counts, f.param_names[i])
+    let prid = wasm_rt_intern(rt, f.param_names[i])
+    if prid >= 0 {
+      if rt.local_idx[prid] < 0 {
+        rt.assigned_locals = rt.assigned_locals + 1
+      }
+      rt.local_idx[prid] = i
+      if rt.local_ty[prid] < 0 {
+        rt.typed_regs = rt.typed_regs + 1
+      }
+      rt.local_ty[prid] = f.param_tys[i]
+      rt.flags[prid] = rt.flags[prid] | WASM_RF_PARAM
+      rt.def_cnt[prid] = rt.def_cnt[prid] + 1
+    }
     i = i + 1
   }
 
   let block_idx : Map[String, Int] = Map([])
-  let alloc_offsets : Map[String, Int] = Map([])
+  let alloc_offsets : Map[Int, Int] = Map([])
   let mut frame_off = 0
   let phi_preds : Array[Int] = []
   let phi_dsts : Array[Int] = []
@@ -7935,7 +8168,7 @@ fn wasm_compile_func_checked(
   let phi_src_ops : Array[String] = []
   let phi_edge_map : Map[Int64, Array[Int]] = Map([])
 
-  // Pass 1: map block labels, local types, def/use counts, and check whether any alloc exists
+  // Pass 1: map block labels, intern all %... registers, record local types & def/use counts
   // (Local indices are allocated lazily during emission so single-use adjacent temps consume 0 local slots.)
   let nb = f.blocks.length()
   let mut has_any_alloc = false
@@ -7950,32 +8183,45 @@ fn wasm_compile_func_checked(
         has_any_alloc = true
       }
       if inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID {
-        match local_ty.get(inst.dst) {
-          Some(_) => ()
-          None => local_ty.set(inst.dst, inst.dst_ty)
+        let drid = wasm_rt_intern(rt, inst.dst)
+        if drid >= 0 {
+          if rt.local_ty[drid] < 0 {
+            rt.local_ty[drid] = inst.dst_ty
+            rt.typed_regs = rt.typed_regs + 1
+          }
+          rt.def_cnt[drid] = rt.def_cnt[drid] + 1
         }
-        wasm_inc_sym_count(def_counts, inst.dst)
       }
       if inst.op == "phi" {
         let mut pi = 0
         while pi + 1 < inst.args.length() {
-          wasm_inc_sym_count(use_counts, inst.args[pi + 1])
+          let urid = wasm_rt_intern(rt, inst.args[pi + 1])
+          if urid >= 0 {
+            rt.use_cnt[urid] = rt.use_cnt[urid] + 1
+          }
           pi = pi + 2
         }
       } else if inst.op == "cos" || inst.op == "cod" || inst.op == "cuos" || inst.op == "cuod" {
         // Float ordered/unordered comparisons emit each operand twice (a == a && b == b)
         if inst.args.length() >= 1 {
-          wasm_inc_sym_count(use_counts, inst.args[0])
-          wasm_inc_sym_count(use_counts, inst.args[0])
+          let u0 = wasm_rt_intern(rt, inst.args[0])
+          if u0 >= 0 {
+            rt.use_cnt[u0] = rt.use_cnt[u0] + 2
+          }
         }
         if inst.args.length() >= 2 {
-          wasm_inc_sym_count(use_counts, inst.args[1])
-          wasm_inc_sym_count(use_counts, inst.args[1])
+          let u1 = wasm_rt_intern(rt, inst.args[1])
+          if u1 >= 0 {
+            rt.use_cnt[u1] = rt.use_cnt[u1] + 2
+          }
         }
       } else {
         let mut ai = 0
         while ai < inst.args.length() {
-          wasm_inc_sym_count(use_counts, inst.args[ai])
+          let urid = wasm_rt_intern(rt, inst.args[ai])
+          if urid >= 0 {
+            rt.use_cnt[urid] = rt.use_cnt[urid] + 1
+          }
           ai = ai + 1
         }
       }
@@ -7985,9 +8231,8 @@ fn wasm_compile_func_checked(
   }
 
   // Pass 1b: collect non-escaping scalar alloc candidates in block 0 + pure-constant copies
-  let cand_names : Array[String] = []
-  let slot_ok : Map[String, Bool] = Map([])
-  let slot_ty : Map[String, Int] = Map([])
+  let cand_rids : Array[Int] = []
+  let slot_ty : Map[Int, Int] = Map([])
   if has_any_alloc && nb > 0 {
     let b0_insts = f.blocks[0].insts
     let mut ii = 0
@@ -7999,25 +8244,22 @@ fn wasm_compile_func_checked(
         } else {
           8
         }
-        let dcnt = match def_counts.get(inst.dst) {
-          Some(c) => c
-          None => 0
-        }
-        if sz >= 1 && sz <= 8 && dcnt == 1 && !param_set.contains(inst.dst) {
-          cand_names.push(inst.dst)
-          slot_ok.set(inst.dst, true)
-          slot_ty.set(inst.dst, -1)
+        let drid = wasm_rt_get(rt, inst.dst)
+        if sz >= 1 && sz <= 8 && drid >= 0 && rt.def_cnt[drid] == 1 && (rt.flags[drid] & WASM_RF_PARAM) == 0 {
+          cand_rids.push(drid)
+          rt.flags[drid] = rt.flags[drid] | WASM_RF_SLOT_OK
+          slot_ty.set(drid, -1)
         }
       }
       ii = ii + 1
     }
   }
-  let has_cands = cand_names.length() > 0
+  let has_cands = cand_rids.length() > 0
 
   // Pass 2: escape & single-type consistency analysis, blk0_is_target, const_copies, and phi edges
   let blk0_lbl = if nb > 0 { f.blocks[0].label } else { "" }
   let mut blk0_is_target = false
-  let const_copies : Map[String, String] = Map([])
+  let const_copies : Map[Int, String] = Map([])
   bi = 0
   while bi < nb {
     let insts = f.blocks[bi].insts
@@ -8045,16 +8287,21 @@ fn wasm_compile_func_checked(
             None => ()
           }
           if has_cands {
-            wasm_escape_slot(slot_ok, inst.args[pi + 1])
+            let erid = wasm_rt_get(rt, inst.args[pi + 1])
+            if erid >= 0 && (rt.flags[erid] & WASM_RF_SLOT_OK) != 0 {
+              rt.flags[erid] = rt.flags[erid] - WASM_RF_SLOT_OK
+            }
           }
           pi = pi + 2
         }
       } else if has_cands && (op == "storel" || op == "storew" || op == "stores" || op == "stored") {
         if inst.args.length() >= 2 {
-          let v_op = wasm_trim(inst.args[0])
-          let a_op = wasm_trim(inst.args[1])
-          wasm_escape_slot(slot_ok, v_op)
-          if a_op != v_op {
+          let v_rid = wasm_rt_get(rt, inst.args[0])
+          let a_rid = wasm_rt_get(rt, inst.args[1])
+          if v_rid >= 0 && (rt.flags[v_rid] & WASM_RF_SLOT_OK) != 0 {
+            rt.flags[v_rid] = rt.flags[v_rid] - WASM_RF_SLOT_OK
+          }
+          if a_rid >= 0 && a_rid != v_rid && (rt.flags[a_rid] & WASM_RF_SLOT_OK) != 0 {
             let req_ty = if op == "storel" {
               WASM_TY_I64
             } else if op == "storew" {
@@ -8064,28 +8311,49 @@ fn wasm_compile_func_checked(
             } else {
               WASM_TY_F64
             }
-            wasm_mark_slot_type(slot_ok, slot_ty, a_op, req_ty)
+            match slot_ty.get(a_rid) {
+              Some(cur) =>
+              if cur == -1 {
+                slot_ty.set(a_rid, req_ty)
+              } else if cur != req_ty {
+                rt.flags[a_rid] = rt.flags[a_rid] - WASM_RF_SLOT_OK
+              }
+              None => ()
+            }
           }
         } else {
           let mut ai = 0
           while ai < inst.args.length() {
-            wasm_escape_slot(slot_ok, inst.args[ai])
+            let erid = wasm_rt_get(rt, inst.args[ai])
+            if erid >= 0 && (rt.flags[erid] & WASM_RF_SLOT_OK) != 0 {
+              rt.flags[erid] = rt.flags[erid] - WASM_RF_SLOT_OK
+            }
             ai = ai + 1
           }
         }
       } else if has_cands && (op == "loadl" || op == "loadw" || op == "loadsw" || op == "loaduw" || op == "loads" || op == "loadd") {
         if inst.args.length() >= 1 {
-          let a_op = wasm_trim(inst.args[0])
-          let req_ty = if op == "loadl" {
-            WASM_TY_I64
-          } else if op == "loads" {
-            WASM_TY_F32
-          } else if op == "loadd" {
-            WASM_TY_F64
-          } else {
-            WASM_TY_I32
+          let a_rid = wasm_rt_get(rt, inst.args[0])
+          if a_rid >= 0 && (rt.flags[a_rid] & WASM_RF_SLOT_OK) != 0 {
+            let req_ty = if op == "loadl" {
+              WASM_TY_I64
+            } else if op == "loads" {
+              WASM_TY_F32
+            } else if op == "loadd" {
+              WASM_TY_F64
+            } else {
+              WASM_TY_I32
+            }
+            match slot_ty.get(a_rid) {
+              Some(cur) =>
+              if cur == -1 {
+                slot_ty.set(a_rid, req_ty)
+              } else if cur != req_ty {
+                rt.flags[a_rid] = rt.flags[a_rid] - WASM_RF_SLOT_OK
+              }
+              None => ()
+            }
           }
-          wasm_mark_slot_type(slot_ok, slot_ty, a_op, req_ty)
         }
       } else {
         if op == "jmp" && inst.args.length() >= 1 {
@@ -8105,38 +8373,38 @@ fn wasm_compile_func_checked(
             ji = ji + 1
           }
         } else if op == "copy" && inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID && inst.args.length() >= 1 {
-          let dcnt = match def_counts.get(inst.dst) {
-            Some(c) => c
-            None => 0
-          }
+          let drid = wasm_rt_get(rt, inst.dst)
           let src = wasm_trim(inst.args[0])
-          if dcnt == 1 && !param_set.contains(inst.dst) && src.length() > 0 {
+          if drid >= 0 && rt.def_cnt[drid] == 1 && (rt.flags[drid] & WASM_RF_PARAM) == 0 && src.length() > 0 {
             let sc0 = src.code_unit_at(0)
             if sc0 != 37 && sc0 != 36 {
-              const_copies.set(inst.dst, src)
+              const_copies.set(drid, src)
+              rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
             }
           }
         } else if op == "cast" && inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID && inst.args.length() >= 1 {
-          let dcnt = match def_counts.get(inst.dst) {
-            Some(c) => c
-            None => 0
-          }
-          if dcnt == 1 && !param_set.contains(inst.dst) {
+          let drid = wasm_rt_get(rt, inst.dst)
+          if drid >= 0 && rt.def_cnt[drid] == 1 && (rt.flags[drid] & WASM_RF_PARAM) == 0 {
             let raw_src = wasm_trim(inst.args[0])
-            let src = match const_copies.get(raw_src) {
-              Some(c) => c
-              None => raw_src
+            let srid = wasm_rt_get(rt, raw_src)
+            let src = if srid >= 0 && (rt.flags[srid] & WASM_RF_CONST_COPY) != 0 {
+              match const_copies.get(srid) { Some(c) => c; None => raw_src }
+            } else {
+              raw_src
             }
             if inst.dst_ty == WASM_TY_I64 && src.starts_with("d_") {
               let bits = wasm_parse_double_bits(slice_str(src, 2, src.length()))
-              const_copies.set(inst.dst, bits.to_string())
+              const_copies.set(drid, bits.to_string())
+              rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
             } else if inst.dst_ty == WASM_TY_I32 && src.starts_with("s_") {
               let bits32 = wasm_f64_bits_to_f32_bits(wasm_parse_double_bits(slice_str(src, 2, src.length())))
-              const_copies.set(inst.dst, bits32.to_string())
+              const_copies.set(drid, bits32.to_string())
+              rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
             } else if (inst.dst_ty == WASM_TY_F64 || inst.dst_ty == WASM_TY_F32) && src.length() > 0 {
               let sc0 = src.code_unit_at(0)
               if sc0 != 37 && sc0 != 36 && !src.starts_with("d_") && !src.starts_with("s_") {
-                const_copies.set(inst.dst, src)
+                const_copies.set(drid, src)
+                rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
               }
             }
           }
@@ -8144,7 +8412,10 @@ fn wasm_compile_func_checked(
         if has_cands {
           let mut ai = 0
           while ai < inst.args.length() {
-            wasm_escape_slot(slot_ok, inst.args[ai])
+            let erid = wasm_rt_get(rt, inst.args[ai])
+            if erid >= 0 && (rt.flags[erid] & WASM_RF_SLOT_OK) != 0 {
+              rt.flags[erid] = rt.flags[erid] - WASM_RF_SLOT_OK
+            }
             ai = ai + 1
           }
         }
@@ -8154,28 +8425,26 @@ fn wasm_compile_func_checked(
     bi = bi + 1
   }
 
-  let promoted_alloc_ty : Map[String, Int] = Map([])
+  let promoted_alloc_ty : Map[Int, Int] = Map([])
   let mut ci = 0
-  while ci < cand_names.length() {
-    let cname = cand_names[ci]
-    match slot_ok.get(cname) {
-      Some(true) => {
-        let sty = match slot_ty.get(cname) {
-          Some(t) => t
-          None => -1
-        }
-        promoted_alloc_ty.set(cname, sty)
+  while ci < cand_rids.length() {
+    let crid = cand_rids[ci]
+    if (rt.flags[crid] & WASM_RF_SLOT_OK) != 0 {
+      let sty = match slot_ty.get(crid) {
+        Some(t) => t
+        None => -1
       }
-      _ => ()
+      promoted_alloc_ty.set(crid, sty)
+      rt.flags[crid] = rt.flags[crid] | WASM_RF_PROMOTED
     }
     ci = ci + 1
   }
 
   // Pass 2b (P42-C): fold `%p =l add %base, C` into load/store memarg.offset when all uses of %p are mem addresses
-  let addr_cand_names : Array[String] = []
-  let addr_cand_base : Map[String, String] = Map([])
-  let addr_cand_off : Map[String, Int] = Map([])
-  let addr_cand_ok : Map[String, Bool] = Map([])
+  let addr_cand_rids : Array[Int] = []
+  let addr_cand_base_rids : Array[Int] = []
+  let addr_cand_base_strs : Array[String] = []
+  let addr_cand_offs : Array[Int] = []
   bi = 0
   while bi < nb {
     let insts = f.blocks[bi].insts
@@ -8183,9 +8452,9 @@ fn wasm_compile_func_checked(
     while ii < insts.length() {
       let inst = insts[ii]
       if inst.op == "add" && inst.dst_ty == WASM_TY_I64 && inst.dst.length() > 0 && inst.args.length() >= 2 {
-        let dcnt = match def_counts.get(inst.dst) { Some(c) => c; None => 0 }
-        let ucnt = match use_counts.get(inst.dst) { Some(c) => c; None => 0 }
-        if dcnt == 1 && ucnt >= 1 && !param_set.contains(inst.dst) && !const_copies.contains(inst.dst) {
+        let drid = wasm_rt_get(rt, inst.dst)
+        if drid >= 0 && rt.def_cnt[drid] == 1 && rt.use_cnt[drid] >= 1 &&
+        (rt.flags[drid] & (WASM_RF_PARAM | WASM_RF_CONST_COPY)) == 0 {
           let a0 = wasm_trim(inst.args[0])
           let a1 = wasm_trim(inst.args[1])
           let mut base = ""
@@ -8204,14 +8473,17 @@ fn wasm_compile_func_checked(
               off = c0
             }
           }
-          if off >= 0L && base != inst.dst && !promoted_alloc_ty.contains(base) && !const_copies.contains(base) {
-            let b_dcnt = match def_counts.get(base) { Some(c) => c; None => 0 }
-            let b_ty = match local_ty.get(base) { Some(t) => t; None => -1 }
-            if b_dcnt == 1 && (b_ty == WASM_TY_I64 || b_ty == WASM_TY_I32) {
-              addr_cand_names.push(inst.dst)
-              addr_cand_base.set(inst.dst, base)
-              addr_cand_off.set(inst.dst, off.to_int())
-              addr_cand_ok.set(inst.dst, true)
+          if off >= 0L {
+            let brid = wasm_rt_get_trimmed(rt, base)
+            if brid >= 0 && brid != drid &&
+            (rt.flags[brid] & (WASM_RF_PROMOTED | WASM_RF_CONST_COPY)) == 0 &&
+            rt.def_cnt[brid] == 1 &&
+            (rt.local_ty[brid] == WASM_TY_I64 || rt.local_ty[brid] == WASM_TY_I32) {
+              addr_cand_rids.push(drid)
+              addr_cand_base_rids.push(brid)
+              addr_cand_base_strs.push(base)
+              addr_cand_offs.push(off.to_int())
+              rt.flags[drid] = rt.flags[drid] | WASM_RF_ADDR_CAND_OK
             }
           }
         }
@@ -8220,9 +8492,10 @@ fn wasm_compile_func_checked(
     }
     bi = bi + 1
   }
-  let addr_off_base : Map[String, String] = Map([])
-  let addr_off_const : Map[String, Int] = Map([])
-  if addr_cand_names.length() > 0 {
+  let addr_off_base_rid : Map[Int, Int] = Map([])
+  let addr_off_base : Map[Int, String] = Map([])
+  let addr_off_const : Map[Int, Int] = Map([])
+  if addr_cand_rids.length() > 0 {
     bi = 0
     while bi < nb {
       let insts = f.blocks[bi].insts
@@ -8233,9 +8506,9 @@ fn wasm_compile_func_checked(
         if op == "phi" {
           let mut pi = 0
           while pi + 1 < inst.args.length() {
-            let s = wasm_trim(inst.args[pi + 1])
-            if addr_cand_ok.contains(s) {
-              addr_cand_ok.set(s, false)
+            let srid = wasm_rt_get(rt, inst.args[pi + 1])
+            if srid >= 0 && (rt.flags[srid] & WASM_RF_ADDR_CAND_OK) != 0 {
+              rt.flags[srid] = rt.flags[srid] - WASM_RF_ADDR_CAND_OK
             }
             pi = pi + 2
           }
@@ -8245,17 +8518,17 @@ fn wasm_compile_func_checked(
         } else if wasm_is_mem_store_op(op) {
           // args[0] is stored value (NOT address), args[1] is valid memory address use
           if inst.args.length() >= 1 {
-            let s0 = wasm_trim(inst.args[0])
-            if addr_cand_ok.contains(s0) {
-              addr_cand_ok.set(s0, false)
+            let srid = wasm_rt_get(rt, inst.args[0])
+            if srid >= 0 && (rt.flags[srid] & WASM_RF_ADDR_CAND_OK) != 0 {
+              rt.flags[srid] = rt.flags[srid] - WASM_RF_ADDR_CAND_OK
             }
           }
         } else {
           let mut ai = 0
           while ai < inst.args.length() {
-            let s = wasm_trim(inst.args[ai])
-            if addr_cand_ok.contains(s) {
-              addr_cand_ok.set(s, false)
+            let srid = wasm_rt_get(rt, inst.args[ai])
+            if srid >= 0 && (rt.flags[srid] & WASM_RF_ADDR_CAND_OK) != 0 {
+              rt.flags[srid] = rt.flags[srid] - WASM_RF_ADDR_CAND_OK
             }
             ai = ai + 1
           }
@@ -8265,25 +8538,22 @@ fn wasm_compile_func_checked(
       bi = bi + 1
     }
     let mut ai = 0
-    while ai < addr_cand_names.length() {
-      let pname = addr_cand_names[ai]
-      match addr_cand_ok.get(pname) {
-        Some(true) => {
-          let base = match addr_cand_base.get(pname) { Some(b) => b; None => "" }
-          let off = match addr_cand_off.get(pname) { Some(o) => o; None => 0 }
-          if base.length() > 0 {
-            addr_off_base.set(pname, base)
-            addr_off_const.set(pname, off)
-            let p_uses = match use_counts.get(pname) { Some(c) => c; None => 1 }
-            let b_uses = match use_counts.get(base) { Some(c) => c; None => 0 }
-            use_counts.set(base, b_uses - 1 + p_uses)
-          }
-        }
-        _ => ()
+    while ai < addr_cand_rids.length() {
+      let prid = addr_cand_rids[ai]
+      if (rt.flags[prid] & WASM_RF_ADDR_CAND_OK) != 0 {
+        let brid = addr_cand_base_rids[ai]
+        rt.flags[prid] = rt.flags[prid] | WASM_RF_ADDR_OFF
+        rt.flags[brid] = rt.flags[brid] | WASM_RF_ADDR_BASE
+        addr_off_base_rid.set(prid, brid)
+        addr_off_base.set(prid, addr_cand_base_strs[ai])
+        addr_off_const.set(prid, addr_cand_offs[ai])
+        let p_uses = if rt.use_cnt[prid] > 0 { rt.use_cnt[prid] } else { 1 }
+        rt.use_cnt[brid] = rt.use_cnt[brid] - 1 + p_uses
       }
       ai = ai + 1
     }
   }
+  let has_addr_off = addr_off_base.length() > 0
 
   // Assign shadow-stack frame offsets ONLY for non-promoted allocs (skipped when function has no allocs)
   if has_any_alloc {
@@ -8293,23 +8563,28 @@ fn wasm_compile_func_checked(
       let mut ii = 0
       while ii < insts.length() {
         let inst = insts[ii]
-        if (inst.op == "alloc4" || inst.op == "alloc8" || inst.op == "alloc16") &&
-        !promoted_alloc_ty.contains(inst.dst) {
-          let align = if inst.op == "alloc16" {
-            16
-          } else if inst.op == "alloc8" {
-            8
-          } else {
-            4
+        if inst.op == "alloc4" || inst.op == "alloc8" || inst.op == "alloc16" {
+          let drid = wasm_rt_get(rt, inst.dst)
+          if drid < 0 || (rt.flags[drid] & WASM_RF_PROMOTED) == 0 {
+            let align = if inst.op == "alloc16" {
+              16
+            } else if inst.op == "alloc8" {
+              8
+            } else {
+              4
+            }
+            let sz = if inst.args.length() > 0 {
+              wasm_parse_int64(inst.args[0]).to_int()
+            } else {
+              8
+            }
+            frame_off = wasm_align_up(frame_off, align)
+            if drid >= 0 {
+              alloc_offsets.set(drid, frame_off)
+              rt.flags[drid] = rt.flags[drid] | WASM_RF_ALLOC_OFF
+            }
+            frame_off = frame_off + (if sz < 1 { 4 } else { sz })
           }
-          let sz = if inst.args.length() > 0 {
-            wasm_parse_int64(inst.args[0]).to_int()
-          } else {
-            8
-          }
-          frame_off = wasm_align_up(frame_off, align)
-          alloc_offsets.set(inst.dst, frame_off)
-          frame_off = frame_off + (if sz < 1 { 4 } else { sz })
         }
         ii = ii + 1
       }
@@ -8344,36 +8619,37 @@ fn wasm_compile_func_checked(
   }
   // AA1-Z1: Collect pure single-use same-block expression trees BEFORE local coloring
   // and extend transitive leaf live ranges so coloring never clobbers forwarded leaves.
-  let fwd_expr : Map[String, WasmInst] = Map([])
-  let fwd_leaf_ext : Map[String, Int] = Map([])
-  wasm_build_fwd_exprs(
-    f, param_set, def_counts, use_counts, const_copies, addr_off_base,
-    promoted_alloc_ty, alloc_offsets, fwd_expr, fwd_leaf_ext,
-  )
+  let fwd_expr : Map[Int, WasmInst] = Map([])
+  let fwd_leaf_ext : Array[Int] = []
+  wasm_build_fwd_exprs(f, rt, has_addr_off, addr_off_base_rid, fwd_expr, fwd_leaf_ext)
   if use_structured {
     wasm_assign_colored_locals(
-      f, block_idx, loop_end, n_params, param_set, local_ty, use_counts,
-      const_copies, addr_off_base, promoted_alloc_ty, alloc_offsets,
-      fwd_expr, fwd_leaf_ext, local_idx, extra_local_tys,
+      f, block_idx, loop_end, n_params, rt, has_addr_off, addr_off_base_rid,
+      fwd_leaf_ext, extra_local_tys,
     )
   } else if nb >= 1 {
     wasm_assign_intrablock_colored_locals(
-      f, n_params, param_set, local_ty, def_counts, use_counts,
-      const_copies, addr_off_base, promoted_alloc_ty, alloc_offsets,
-      fwd_expr, fwd_leaf_ext, local_idx, extra_local_tys,
+      f, n_params, rt, has_addr_off, addr_off_base_rid,
+      fwd_leaf_ext, extra_local_tys,
     )
   }
 
   // AA1-Z3: When total locals > 128, pre-allocate remaining locals & promoted allocs and
   // reorder extra locals so top-frequency locals occupy 1-byte LEB128 slots (< 128),
   // grouped by type within hot/cold partitions to keep local-decl RLE compact.
-  let promoted_alloc_lidx : Map[String, Int] = Map([])
-  let rem_unalloc_ub = local_ty.length() - local_idx.length()
+  let promoted_alloc_lidx : Map[Int, Int] = Map([])
+  let rem_unalloc_ub = rt.typed_regs - rt.assigned_locals
   let rem_ub = if rem_unalloc_ub > 0 { rem_unalloc_ub } else { 0 }
-  if n_params + extra_local_tys.length() + rem_ub + cand_names.length() + 4 > 128 {
+  if n_params + extra_local_tys.length() + rem_ub + cand_rids.length() + 4 > 128 {
+    let skip_mask = WASM_RF_CONST_COPY | WASM_RF_ADDR_OFF | WASM_RF_PROMOTED | WASM_RF_FWD
     let mut est_unalloc = 0
-    let unalloc_syms : Array[String] = []
-    let unalloc_seen : Map[String, Bool] = Map([])
+    let unalloc_rids : Array[Int] = []
+    let unalloc_seen : Array[Bool] = []
+    let mut uk = 0
+    while uk < rt.n_regs {
+      unalloc_seen.push(false)
+      uk = uk + 1
+    }
     bi = 0
     while bi < nb {
       let insts = f.blocks[bi].insts
@@ -8381,33 +8657,35 @@ fn wasm_compile_func_checked(
       let mut ii = 0
       while ii < ni {
         let d = insts[ii].dst
-        if d.length() > 0 && insts[ii].dst_ty != WASM_TY_VOID && !local_idx.contains(d) &&
-        !unalloc_seen.contains(d) && !const_copies.contains(d) && !addr_off_base.contains(d) &&
-        !promoted_alloc_ty.contains(d) && !fwd_expr.contains(d) {
-          let ucnt = match use_counts.get(d) { Some(c) => c; None => 0 }
-          let dcnt = match def_counts.get(d) { Some(c) => c; None => 0 }
-          // Do not pre-allocate single-use temps consumed immediately as first operand of next inst
-          // (they are elided without a local slot by the adjacent set;get peephole).
-          let mut adj_elided = false
-          if ucnt == 1 && dcnt == 1 && ii + 1 < ni {
-            let nx = insts[ii + 1]
-            if nx.op != "phi" && nx.args.length() > 0 {
-              let first_arg = if nx.op == "call" {
-                if nx.args.length() > 1 { wasm_trim(nx.args[1]) } else { "" }
-              } else if wasm_is_mem_store_op(nx.op) {
-                if nx.args.length() > 1 { wasm_trim(nx.args[1]) } else { "" }
-              } else {
-                wasm_trim(nx.args[0])
-              }
-              if first_arg == d {
-                adj_elided = true
+        if d.length() > 0 && insts[ii].dst_ty != WASM_TY_VOID {
+          let drid = wasm_rt_get(rt, d)
+          if drid >= 0 && rt.local_idx[drid] < 0 && !unalloc_seen[drid] &&
+          (rt.flags[drid] & skip_mask) == 0 {
+            let ucnt = rt.use_cnt[drid]
+            let dcnt = rt.def_cnt[drid]
+            // Do not pre-allocate single-use temps consumed immediately as first operand of next inst
+            // (they are elided without a local slot by the adjacent set;get peephole).
+            let mut adj_elided = false
+            if ucnt == 1 && dcnt == 1 && ii + 1 < ni {
+              let nx = insts[ii + 1]
+              if nx.op != "phi" && nx.args.length() > 0 {
+                let first_arg = if nx.op == "call" {
+                  if nx.args.length() > 1 { wasm_trim(nx.args[1]) } else { "" }
+                } else if wasm_is_mem_store_op(nx.op) {
+                  if nx.args.length() > 1 { wasm_trim(nx.args[1]) } else { "" }
+                } else {
+                  wasm_trim(nx.args[0])
+                }
+                if first_arg == d {
+                  adj_elided = true
+                }
               }
             }
-          }
-          if ucnt > 0 && !adj_elided {
-            unalloc_seen.set(d, true)
-            unalloc_syms.push(d)
-            est_unalloc = est_unalloc + 1
+            if ucnt > 0 && !adj_elided {
+              unalloc_seen[drid] = true
+              unalloc_rids.push(drid)
+              est_unalloc = est_unalloc + 1
+            }
           }
         }
         ii = ii + 1
@@ -8416,44 +8694,52 @@ fn wasm_compile_func_checked(
     }
     let mut est_promoted = 0
     ci = 0
-    while ci < cand_names.length() {
-      match promoted_alloc_ty.get(cand_names[ci]) {
-        Some(sty) =>
-        if sty >= 0 {
-          est_promoted = est_promoted + 1
+    while ci < cand_rids.length() {
+      let crid = cand_rids[ci]
+      if (rt.flags[crid] & WASM_RF_PROMOTED) != 0 {
+        match promoted_alloc_ty.get(crid) {
+          Some(sty) =>
+          if sty >= 0 {
+            est_promoted = est_promoted + 1
+          }
+          None => ()
         }
-        None => ()
       }
       ci = ci + 1
     }
     if n_params + extra_local_tys.length() + est_unalloc + est_promoted > 128 {
       let mut ui = 0
-      while ui < unalloc_syms.length() {
-        let sym = unalloc_syms[ui]
-        if !local_idx.contains(sym) {
-          let ty = match local_ty.get(sym) { Some(t) => t; None => WASM_TY_I64 }
+      while ui < unalloc_rids.length() {
+        let urid = unalloc_rids[ui]
+        if rt.local_idx[urid] < 0 {
+          let raw_ty = rt.local_ty[urid]
+          let ty = if raw_ty >= 0 { raw_ty } else { WASM_TY_I64 }
           let idx = n_params + extra_local_tys.length()
           extra_local_tys.push(ty)
-          local_idx.set(sym, idx)
+          rt.local_idx[urid] = idx
+          rt.assigned_locals = rt.assigned_locals + 1
         }
         ui = ui + 1
       }
       ci = 0
-      while ci < cand_names.length() {
-        let cname = cand_names[ci]
-        match promoted_alloc_ty.get(cname) {
-          Some(sty) =>
-          if sty >= 0 && !promoted_alloc_lidx.contains(cname) {
-            let idx = n_params + extra_local_tys.length()
-            extra_local_tys.push(sty)
-            promoted_alloc_lidx.set(cname, idx)
+      while ci < cand_rids.length() {
+        let crid = cand_rids[ci]
+        if (rt.flags[crid] & WASM_RF_PROMOTED) != 0 {
+          match promoted_alloc_ty.get(crid) {
+            Some(sty) =>
+            if sty >= 0 && !promoted_alloc_lidx.contains(crid) {
+              let idx = n_params + extra_local_tys.length()
+              extra_local_tys.push(sty)
+              promoted_alloc_lidx.set(crid, idx)
+            }
+            None => ()
           }
-          None => ()
         }
         ci = ci + 1
       }
       let n_extra = extra_local_tys.length()
       if n_params + n_extra > 128 && n_extra > 1 {
+        let dst_skip_mask = WASM_RF_FWD | WASM_RF_CONST_COPY | WASM_RF_ADDR_OFF
         let freq : Array[Int] = []
         let mut ei = 0
         while ei < n_extra {
@@ -8466,56 +8752,65 @@ fn wasm_compile_func_checked(
           let mut ii = 0
           while ii < insts.length() {
             let inst = insts[ii]
-            if inst.dst.length() > 0 && !fwd_expr.contains(inst.dst) &&
-            !const_copies.contains(inst.dst) && !addr_off_base.contains(inst.dst) {
-              match local_idx.get(inst.dst) {
-                Some(lidx) =>
+            if inst.dst.length() > 0 {
+              let drid = wasm_rt_get(rt, inst.dst)
+              if drid >= 0 && (rt.flags[drid] & dst_skip_mask) == 0 {
+                let lidx = rt.local_idx[drid]
                 if lidx >= n_params {
                   freq[lidx - n_params] = freq[lidx - n_params] + 1
                 }
-                None => ()
               }
             }
             if inst.op == "phi" {
               let mut pi = 0
               while pi + 1 < inst.args.length() {
-                let s0 = wasm_trim(inst.args[pi + 1])
-                let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-                match local_idx.get(s) {
-                  Some(lidx) =>
+                let r0 = wasm_rt_get(rt, inst.args[pi + 1])
+                if r0 >= 0 {
+                  let srid = if has_addr_off && (rt.flags[r0] & WASM_RF_ADDR_OFF) != 0 {
+                    match addr_off_base_rid.get(r0) { Some(b) => b; None => r0 }
+                  } else {
+                    r0
+                  }
+                  let lidx = rt.local_idx[srid]
                   if lidx >= n_params {
                     freq[lidx - n_params] = freq[lidx - n_params] + 1
                   }
-                  None => ()
                 }
                 pi = pi + 2
               }
             } else {
               let mut ai = 0
               while ai < inst.args.length() {
-                let s0 = wasm_trim(inst.args[ai])
-                match promoted_alloc_lidx.get(s0) {
-                  Some(plidx) =>
-                  if plidx >= n_params {
-                    freq[plidx - n_params] = freq[plidx - n_params] + 1
+                let r0 = wasm_rt_get(rt, inst.args[ai])
+                if r0 >= 0 {
+                  if (rt.flags[r0] & WASM_RF_PROMOTED) != 0 {
+                    match promoted_alloc_lidx.get(r0) {
+                      Some(plidx) =>
+                      if plidx >= n_params {
+                        freq[plidx - n_params] = freq[plidx - n_params] + 1
+                      }
+                      None => ()
+                    }
                   }
-                  None => ()
-                }
-                let s = match addr_off_base.get(s0) { Some(b) => b; None => s0 }
-                match local_idx.get(s) {
-                  Some(lidx) =>
+                  let srid = if has_addr_off && (rt.flags[r0] & WASM_RF_ADDR_OFF) != 0 {
+                    match addr_off_base_rid.get(r0) { Some(b) => b; None => r0 }
+                  } else {
+                    r0
+                  }
+                  let lidx = rt.local_idx[srid]
                   if lidx >= n_params {
                     freq[lidx - n_params] = freq[lidx - n_params] + 1
                   }
-                  None => ()
                 }
                 ai = ai + 1
               }
             }
             if fp_local >= n_params &&
-            (inst.op == "alloc4" || inst.op == "alloc8" || inst.op == "alloc16") &&
-            !promoted_alloc_ty.contains(inst.dst) {
-              freq[fp_local - n_params] = freq[fp_local - n_params] + 1
+            (inst.op == "alloc4" || inst.op == "alloc8" || inst.op == "alloc16") {
+              let drid = wasm_rt_get(rt, inst.dst)
+              if drid < 0 || (rt.flags[drid] & WASM_RF_PROMOTED) == 0 {
+                freq[fp_local - n_params] = freq[fp_local - n_params] + 1
+              }
             }
             if pc_local >= n_params &&
             (inst.op == "jmp" || inst.op == "jnz" || inst.op == "jtbl") {
@@ -8597,52 +8892,26 @@ fn wasm_compile_func_checked(
           pc_local = n_params + remap[pc_local - n_params]
         }
         ci = 0
-        while ci < cand_names.length() {
-          let cname = cand_names[ci]
-          match promoted_alloc_lidx.get(cname) {
-            Some(old_lidx) =>
-            if old_lidx >= n_params {
-              promoted_alloc_lidx.set(cname, n_params + remap[old_lidx - n_params])
+        while ci < cand_rids.length() {
+          let crid = cand_rids[ci]
+          if (rt.flags[crid] & WASM_RF_PROMOTED) != 0 {
+            match promoted_alloc_lidx.get(crid) {
+              Some(old_lidx) =>
+              if old_lidx >= n_params {
+                promoted_alloc_lidx.set(crid, n_params + remap[old_lidx - n_params])
+              }
+              None => ()
             }
-            None => ()
           }
           ci = ci + 1
         }
-        let remapped_sym : Map[String, Bool] = Map([])
-        bi = 0
-        while bi < nb {
-          let insts = f.blocks[bi].insts
-          let mut ii = 0
-          while ii < insts.length() {
-            let inst = insts[ii]
-            if inst.dst.length() > 0 && !remapped_sym.contains(inst.dst) {
-              remapped_sym.set(inst.dst, true)
-              match local_idx.get(inst.dst) {
-                Some(old_lidx) =>
-                if old_lidx >= n_params {
-                  local_idx.set(inst.dst, n_params + remap[old_lidx - n_params])
-                }
-                None => ()
-              }
-            }
-            let mut ai = 0
-            while ai < inst.args.length() {
-              let s = wasm_trim(inst.args[ai])
-              if s.length() > 0 && s.code_unit_at(0) == 37 && !remapped_sym.contains(s) {
-                remapped_sym.set(s, true)
-                match local_idx.get(s) {
-                  Some(old_lidx) =>
-                  if old_lidx >= n_params {
-                    local_idx.set(s, n_params + remap[old_lidx - n_params])
-                  }
-                  None => ()
-                }
-              }
-              ai = ai + 1
-            }
-            ii = ii + 1
+        let mut rid = 0
+        while rid < rt.n_regs {
+          let old_lidx = rt.local_idx[rid]
+          if old_lidx >= n_params {
+            rt.local_idx[rid] = n_params + remap[old_lidx - n_params]
           }
-          bi = bi + 1
+          rid = rid + 1
         }
       }
     }
@@ -8651,8 +8920,7 @@ fn wasm_compile_func_checked(
   let hot_blk = wasm_compute_hot_blocks(f, block_idx)
 
   let fctx = WasmFnCtx::{
-    local_idx: local_idx,
-    local_ty: local_ty,
+    rt: rt,
     extra_local_tys: extra_local_tys,
     n_params: n_params,
     alloc_offsets: alloc_offsets,
@@ -8672,15 +8940,12 @@ fn wasm_compile_func_checked(
     phi_tmp_i64: -1,
     phi_tmp_f32: -1,
     phi_tmp_f64: -1,
-    use_counts: use_counts,
-    def_counts: def_counts,
     promoted_alloc_ty: promoted_alloc_ty,
     promoted_alloc_lidx: promoted_alloc_lidx,
-    promoted_alloc_touched: Map([]),
     blk0_is_target: blk0_is_target,
     has_const_copies: const_copies.length() > 0,
     const_copies: const_copies,
-    has_addr_off: addr_off_base.length() > 0,
+    has_addr_off: has_addr_off,
     addr_off_base: addr_off_base,
     addr_off_const: addr_off_const,
     has_fwd: fwd_expr.length() > 0,
@@ -8693,7 +8958,7 @@ fn wasm_compile_func_checked(
     push_tmp_i64: -1,
     last_set_pos: -1,
     last_set_end: -1,
-    last_set_sym: "",
+    last_set_rid: -1,
     last_set_ty: -1,
     last_set_lidx: -1,
     last_set_fresh: false,
