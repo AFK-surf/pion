@@ -153,6 +153,8 @@ pub struct QbeGen {
   no_arr_mut_cache : Map[String, Bool]
   i32_literal_tables : Array[String]
   i32_literal_used_syms : Map[String, Bool]
+  imm_words_syms : Map[String, String]
+  const_static_syms : Map[String, Bool]
   mut entry_symbol : String
   mut init_symbol : String
   mut extern_c_syms : Option[Map[String, Bool]]
@@ -10411,6 +10413,8 @@ fn qbe_new_for_target_name(
     no_arr_mut_cache: Map([]),
     i32_literal_tables: [],
     i32_literal_used_syms: Map([]),
+    imm_words_syms: Map([]),
+    const_static_syms: Map([]),
     entry_symbol: "",
     init_symbol: "",
     extern_c_syms: None,
@@ -18542,6 +18546,36 @@ fn qbe_imm_data_sym(g : QbeGen, content_key : String) -> String {
 }
 
 ///|
+/// Interns a read-only static immortal element table (`_words`) by content key
+/// within the current compilation unit so identical constant `ImmArray` tables
+/// (including inlined copies) share one `_words` symbol while keeping distinct
+/// `_hdr` descriptors.
+fn qbe_intern_imm_words_sym(
+  g : QbeGen,
+  sym : String,
+  align_str : String,
+  is_rodata : Bool,
+  words_s : String,
+  data : StringBuilder,
+) -> String {
+  let wkey = align_str + "|" + (if is_rodata { "r|" } else { "d|" }) + words_s
+  match g.imm_words_syms.get(wkey) {
+    Some(existing) => existing
+    None => {
+      let wsym = sym + "_words"
+      if is_rodata {
+        data.write_string("section \".rodata\" ")
+      }
+      data.write_string("data " + wsym + " = align " + align_str + " { ")
+      data.write_string(words_s)
+      data.write_string(" }\n")
+      g.imm_words_syms.set(wkey, wsym)
+      wsym
+    }
+  }
+}
+
+///|
 fn qbe_clean_float_lit(raw : String) -> String {
   let sb = StringBuilder()
   let mut len = raw.length()
@@ -21089,15 +21123,10 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) 
   let n = n_elems.to_string()
   let data = StringBuilder()
   if n_elems > 0 {
-    if is_rodata {
-      data.write_string("section \".rodata\" ")
-    }
-    data.write_string("data " + sym + "_words = align " + align_str + " { ")
-    data.write_string(words_s)
-    data.write_string(" }\n")
+    let wsym = qbe_intern_imm_words_sym(g, sym, align_str, is_rodata, words_s, data)
     data.write_string(
       "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l " +
-      n + ", l " + n + ", w " + elem_is_obj + ", w " + stride_str + ", l " + sym + "_words }\n",
+      n + ", l " + n + ", w " + elem_is_obj + ", w " + stride_str + ", l " + wsym + " }\n",
     )
   } else {
     data.write_string(
@@ -21206,7 +21235,8 @@ fn qbe_builtin_is_const_free(g : QbeGen, bname : String, arg0_ty : Ty) -> Bool {
 fn qbe_lexpr_needs_init_consts(g : QbeGen, e : LExpr) -> Bool {
   match e {
     LVar(_, _) | LLit(_, _, _) => false
-    LConstRef(_, _) | LFnRef(_, _, _) | LClosure(_, _, _, _, _, _) => true
+    LConstRef(cname, _) => g.const_static_syms.get(cname) != Some(true)
+    LFnRef(_, _, _) | LClosure(_, _, _, _, _, _) => true
     LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => qbe_lexpr_needs_init_consts(g, x)
     LBin(op, l, r, _) =>
       ((op == "==" || op == "!=") &&
@@ -21736,6 +21766,7 @@ fn qbe_emit_init_consts_block(
     let srhs = qbe_try_static_const_data_rhs(g, cd, cty)
     if srhs.length() > 0 {
       static_rhs.set(cd.name, srhs)
+      g.const_static_syms.set("const:" + tc.pkg_name + "::" + cd.name, true)
     } else {
       runtime_consts.push(cd)
     }

@@ -661,9 +661,6 @@ fn doc_extract_first_comment(lines : Array[String], decl_line : Int) -> String {
     return ""
   }
   let mut idx = decl_line - 2
-  if idx >= lines.length() {
-    idx = lines.length() - 1
-  }
   while idx >= 0 {
     let t = lines[idx].trim()
     if t.starts_with("#") {
@@ -723,8 +720,6 @@ fn doc_package_items_resolved(
   file_lines : Map[String, Array[String]],
   file_sources : Map[String, String],
   dep_alias_to_idx : Map[String, Int],
-  name_to_idx : Map[String, Int],
-  use_name_fallback : Bool,
   resolved_maps : Array[Map[String, DocItem]],
 ) -> Array[DocItem] {
   let pkg = source_view_pkg(checked_pkg)
@@ -732,28 +727,14 @@ fn doc_package_items_resolved(
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
-    let file_imp_map : Map[String, String] = Map::new()
-    let mut ii = 0
-    while ii < f.imports.length() {
-      let imp = f.imports[ii]
-      file_imp_map.set(imp.alias_name, imp.path)
-      ii = ii + 1
-    }
     let mut ui = 0
     while ui < f.uses.length() {
       let u = f.uses[ui]
       let own_doc = doc_item_for_file(file_lines, file_sources, u.span.file, u.span.line)
       let mut tsig = ""
       let mut fdoc = own_doc
-      let imp_path = match file_imp_map.get(u.alias_name) {
-        Some(p) => p
-        None => u.alias_name
-      }
-      let dep_idx_opt = match dep_alias_to_idx.get(imp_path) {
-        Some(idx) => Some(idx)
-        None => if use_name_fallback { name_to_idx.get(imp_path) } else { None }
-      }
-      match dep_idx_opt {
+      let imp_path = use_import_path(f, u.alias_name)
+      match dep_alias_to_idx.get(imp_path) {
         Some(didx) =>
           if didx >= 0 && didx < resolved_maps.length() {
             match resolved_maps[didx].get(u.sym) {
@@ -882,7 +863,7 @@ fn doc_package_items_resolved(
 /// Public API surface of a package: every `pub use` re-export, `pub`
 /// struct/enum/trait/extern fn/fn/const and every `impl`, in declaration order.
 pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
-  doc_package_items_resolved(checked_pkg, Map::new(), Map::new(), Map::new(), Map::new(), false, [])
+  doc_package_items_resolved(checked_pkg, Map::new(), Map::new(), Map::new(), [])
 }
 
 ///|
@@ -1002,45 +983,17 @@ pub fn doc_packages_render(
   pkg_dep_aliases : Array[Array[String]],
   pkg_dep_targets : Array[Array[String]],
   file_sources : Map[String, String],
-  pkg_filters : Array[String],
+  selected : Array[Bool],
   sym_filter : String,
   as_json : Bool,
-) -> Result[String, String] {
+) -> String {
   let id_to_idx : Map[String, Int] = Map::new()
-  let name_to_idx : Map[String, Int] = Map::new()
   let mut i = 0
   while i < pkgs.length() {
     if i < pkg_ids.length() && pkg_ids[i] != "" {
       id_to_idx.set(pkg_ids[i], i)
     }
-    name_to_idx.set(pkgs[i].name, i)
     i = i + 1
-  }
-  let selected : Array[Bool] = []
-  i = 0
-  while i < pkgs.length() {
-    selected.push(pkg_filters.length() == 0)
-    i = i + 1
-  }
-  if pkg_filters.length() > 0 {
-    let mut fi = 0
-    while fi < pkg_filters.length() {
-      let pf = pkg_filters[fi]
-      let mut matched = false
-      let mut pi = 0
-      while pi < pkgs.length() {
-        let pid = if pi < pkg_ids.length() { pkg_ids[pi] } else { "" }
-        if pkgs[pi].name == pf || (pid != "" && pid == pf) {
-          selected[pi] = true
-          matched = true
-        }
-        pi = pi + 1
-      }
-      if !matched {
-        return Err("unknown package `" + pf + "`")
-      }
-      fi = fi + 1
-    }
   }
   let file_lines : Map[String, Array[String]] = Map::new()
   let all_items : Array[Array[DocItem]] = []
@@ -1065,8 +1018,6 @@ pub fn doc_packages_render(
       file_lines,
       file_sources,
       dep_alias_to_idx,
-      name_to_idx,
-      pkg_ids.length() == 0,
       resolved_maps,
     )
     let rmap : Map[String, DocItem] = Map::new()
@@ -1090,7 +1041,8 @@ pub fn doc_packages_render(
   let mut emitted_pkgs = 0
   i = 0
   while i < pkgs.length() {
-    if selected[i] {
+    let is_sel = selected.length() == 0 || (i < selected.length() && selected[i])
+    if is_sel {
       let src_items = all_items[i]
       let filtered : Array[DocItem] = []
       if needle == "" {
@@ -1147,7 +1099,7 @@ pub fn doc_packages_render(
   if as_json {
     sb.write_string("]}")
   }
-  Ok(sb.to_string())
+  sb.to_string()
 }
 
 ///|

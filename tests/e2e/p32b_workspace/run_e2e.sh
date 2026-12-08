@@ -221,8 +221,14 @@ printf '%s' "$DOC_FLT_OUT" | grep -q 'package ui' && printf '%s' "$DOC_FLT_OUT" 
   exit 1
 }
 
-if (cd "$WS" && "$PIONC" doc -p no_such_pkg --json >/dev/null 2>&1); then
-  echo "FAIL: pionc doc -p no_such_pkg should fail" >&2
+DOC_UNK_OUT="$(cd "$WS" && "$PIONC" doc -p no_such_pkg --json 2>&1 || true)"
+if (cd "$WS" && "$PIONC" doc -p no_such_pkg --json >/dev/null 2>&1) || ! printf '%s' "$DOC_UNK_OUT" | grep -q '"code":"E_UNKNOWN_PACKAGE"'; then
+  echo "FAIL: pionc doc -p no_such_pkg should fail with E_UNKNOWN_PACKAGE: $DOC_UNK_OUT" >&2
+  exit 1
+fi
+DOC_MISS_VAL="$(cd "$WS" && "$PIONC" doc -p --json 2>&1 || true)"
+if (cd "$WS" && "$PIONC" doc -p --json >/dev/null 2>&1) || ! printf '%s' "$DOC_MISS_VAL" | grep -q 'requires a value'; then
+  echo "FAIL: pionc doc -p --json should fail requiring a value: $DOC_MISS_VAL" >&2
   exit 1
 fi
 
