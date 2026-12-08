@@ -190,6 +190,26 @@ fn main(world : World) -> Unit {
   if dyn_f64_n.ceil().reinterpret_as_uint64() != ef64n || lit_f64_n.ceil().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN ceil") }
   if dyn_f64_n.trunc().reinterpret_as_uint64() != ef64n || lit_f64_n.trunc().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN trunc") }
 
+  // Constant-expression sNaN (folded by external wasm-opt): must ALWAYS be quiet NaN across all 6 ops.
+  let expr_f32_p = (0x7f800000U | 1U).reinterpret_as_float()
+  let expr_f32_n = (0xff800000U | 1U).reinterpret_as_float()
+  let expr_f64_p = (0x7ff0000000000000UL | 1UL).reinterpret_as_double()
+  let expr_f64_n = (0xfff0000000000000UL | 1UL).reinterpret_as_double()
+  let q32 = 0x7fc00000U
+  let q64 = 0x7ff8000000000000UL
+  if (expr_f32_p.floor().reinterpret_as_uint() & q32) != q32 { panic("expr f32 +sNaN floor not quiet") }
+  if (expr_f32_p.ceil().reinterpret_as_uint() & q32) != q32 { panic("expr f32 +sNaN ceil not quiet") }
+  if (expr_f32_p.trunc().reinterpret_as_uint() & q32) != q32 { panic("expr f32 +sNaN trunc not quiet") }
+  if (expr_f32_n.floor().reinterpret_as_uint() & q32) != q32 { panic("expr f32 -sNaN floor not quiet") }
+  if (expr_f32_n.ceil().reinterpret_as_uint() & q32) != q32 { panic("expr f32 -sNaN ceil not quiet") }
+  if (expr_f32_n.trunc().reinterpret_as_uint() & q32) != q32 { panic("expr f32 -sNaN trunc not quiet") }
+  if (expr_f64_p.floor().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 +sNaN floor not quiet") }
+  if (expr_f64_p.ceil().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 +sNaN ceil not quiet") }
+  if (expr_f64_p.trunc().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 +sNaN trunc not quiet") }
+  if (expr_f64_n.floor().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 -sNaN floor not quiet") }
+  if (expr_f64_n.ceil().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 -sNaN ceil not quiet") }
+  if (expr_f64_n.trunc().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 -sNaN trunc not quiet") }
+
   io_println(world, "const_nan_ok")
 }
 EOF
@@ -228,6 +248,8 @@ fi
 
 # 3. C host FE_INVALID / feenableexcept(FE_INVALID) gate on native staticlib (all 6 ops)
 cat <<'EOF' > "$TMP_DIR/p146_ops.pion"
+extern "C" fn p146_host_named(x : Double) -> Double = "__qbe_fp_floor_d"
+pub fn p146_host_ffi_call(x : Double) -> Double { p146_host_named(x) }
 pub fn p146_f32_floor(x : Float) -> Float { x.floor() }
 pub fn p146_f32_ceil(x : Float) -> Float { x.ceil() }
 pub fn p146_f32_trunc(x : Float) -> Float { x.trunc() }
@@ -329,6 +351,9 @@ extern double pion_fn_p146_f64_floor(double);
 extern double pion_fn_p146_f64_ceil(double);
 extern double pion_fn_p146_f64_trunc(double);
 extern double pion_fn_p146_dense64_floor(double);
+extern double pion_fn_p146_host_ffi_call(double);
+
+double __qbe_fp_floor_d(double x) { return x + 100.0; }
 
 static uint32_t f32b(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 static float b2f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
@@ -409,6 +434,10 @@ int main(void) {
     if (fetestexcept(FE_INVALID)) { fprintf(stderr, "FE_INVALID dense64 0x%016llx\n", (unsigned long long)dense_in[i]); return 9; }
     if (got != f64b(exp)) { fprintf(stderr, "dense64 mismatch on 0x%016llx\n", (unsigned long long)dense_in[i]); return 10; }
   }
+  if (f64b(pion_fn_p146_host_ffi_call(2.5)) != f64b(102.5)) {
+    fprintf(stderr, "FFI collision: __qbe_fp_floor_d shadowed by backend helper\n");
+    return 11;
+  }
   return 0;
 }
 EOF
@@ -416,18 +445,18 @@ EOF
   "$TMP_DIR/p146_fenv"
 fi
 
-# 3b. Verify x86_64 dense64 uses TU-local non-exported helper (bounded code size, 0 libm calls)
+# 3b. Verify x86_64 dense64 uses TU-local assembler-private helper (bounded code size, 0 libm calls, no C-symbol collision)
 "$PIONC" build --release --target amd64_sysv --emit-asm "$TMP_DIR/p146_x64_ops.s" "$TMP_DIR/p146_ops.pion"
 if grep -E 'callq?[[:space:]]+_?(floor|ceil|trunc|pion_math_floor|pion_math_ceil)f?([^A-Za-z0-9_]|$)' "$TMP_DIR/p146_x64_ops.s"; then
   echo "FAIL: x86_64 asm still emits libm floor/ceil/trunc call!"
   exit 1
 fi
-grep -q '^__qbe_fp_floor_d:' "$TMP_DIR/p146_x64_ops.s" || { echo "FAIL: x86_64 dense64 missing TU-local __qbe_fp_floor_d helper"; exit 1; }
-if grep -Eq '\.globl[[:space:]]+__qbe_fp_floor_d' "$TMP_DIR/p146_x64_ops.s"; then
-  echo "FAIL: __qbe_fp_floor_d must be TU-local (not .globl)"
+grep -q '^\.Lqbe\.fp\.floor\.d:' "$TMP_DIR/p146_x64_ops.s" || { echo "FAIL: x86_64 dense64 missing TU-local .Lqbe.fp.floor.d helper"; exit 1; }
+if grep -Eq '\.globl[[:space:]]+\.Lqbe\.fp\.floor\.d' "$TMP_DIR/p146_x64_ops.s"; then
+  echo "FAIL: .Lqbe.fp.floor.d must be TU-local (not .globl)"
   exit 1
 fi
-grep -Eq 'callq?[[:space:]]+__qbe_fp_floor_d' "$TMP_DIR/p146_x64_ops.s" || { echo "FAIL: x86_64 dense64 did not call __qbe_fp_floor_d"; exit 1; }
+grep -Eq 'callq?[[:space:]]+\.Lqbe\.fp\.floor\.d' "$TMP_DIR/p146_x64_ops.s" || { echo "FAIL: x86_64 dense64 did not call .Lqbe.fp.floor.d"; exit 1; }
 
 # 4. Persistent per-operation RV64 gate (distinguishes floor vs ceil vs trunc + operand order + sNaN fold)
 "$PIONC" build --release --target rv64 --emit-asm "$TMP_DIR/p146_rv64_ops.s" "$TMP_DIR/p146_ops.pion"
@@ -520,6 +549,9 @@ extern double pion_fn_p146_f64_floor(double);
 extern double pion_fn_p146_f64_ceil(double);
 extern double pion_fn_p146_f64_trunc(double);
 extern double pion_fn_p146_dense64_floor(double);
+extern double pion_fn_p146_host_ffi_call(double);
+
+double __qbe_fp_floor_d(double x) { return x + 100.0; }
 static uint32_t f32b(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 static float b2f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
 static uint64_t f64b(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }

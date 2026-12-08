@@ -1499,18 +1499,30 @@ enum {
 static uint amd64_fp_helpers_mask;
 
 static const struct {
-	const char *name;
+	const char *suffix;
 	int op;
 	int cls;
 	int jret;
 } amd64_fp_helper_specs[6] = {
-	{ "__qbe_fp_floor_s", Ofloor, Ks, Jrets },
-	{ "__qbe_fp_ceil_s",  Oceil,  Ks, Jrets },
-	{ "__qbe_fp_trunc_s", Otrunc, Ks, Jrets },
-	{ "__qbe_fp_floor_d", Ofloor, Kd, Jretd },
-	{ "__qbe_fp_ceil_d",  Oceil,  Kd, Jretd },
-	{ "__qbe_fp_trunc_d", Otrunc, Kd, Jretd },
+	{ "floor.s", Ofloor, Ks, Jrets },
+	{ "ceil.s",  Oceil,  Ks, Jrets },
+	{ "trunc.s", Otrunc, Ks, Jrets },
+	{ "floor.d", Ofloor, Kd, Jretd },
+	{ "ceil.d",  Oceil,  Kd, Jretd },
+	{ "trunc.d", Otrunc, Kd, Jretd },
 };
+
+/* Use an assembler-private dot-qualified symbol name that cannot collide with
+ * any valid C / Pion `extern "C"` identifier (ELF/COFF `.Lqbe.fp.*`, Mach-O
+ * quoted `"Lqbe.fp.*"` without the `_` C-symbol prefix). */
+static void
+amd64_fp_helper_name(int hid, char buf[32])
+{
+	if (T.apple)
+		snprintf(buf, 32, "\"Lqbe.fp.%s\"", amd64_fp_helper_specs[hid].suffix);
+	else
+		snprintf(buf, 32, ".Lqbe.fp.%s", amd64_fp_helper_specs[hid].suffix);
+}
 
 static int
 amd64_fp_helper_id(int op, int cls)
@@ -1566,7 +1578,11 @@ amd64_emit_fp_round_helpers(void (*emit_fn)(Fn *))
 		h->lnk = (Lnk){0};
 		h->leaf = 1;
 		h->retty = Kx;
-		h->name = pstrdup(PFn, amd64_fp_helper_specs[hid].name);
+		{
+			char hname[32];
+			amd64_fp_helper_name(hid, hname);
+			h->name = pstrdup(PFn, hname);
+		}
 		h->vararg = 0;
 
 		b = newblk();
@@ -1649,9 +1665,11 @@ amd64_lower_fp_round(Fn *fn)
 					continue;
 				}
 				int hid = amd64_fp_helper_id(orig.op, orig.cls);
+				char hname[32];
+				amd64_fp_helper_name(hid, hname);
 				amd64_fp_helpers_mask |= (1u << hid);
 				Con c = {.type = CAddr};
-				c.sym.id = intern((char *)amd64_fp_helper_specs[hid].name);
+				c.sym.id = intern(hname);
 				Ref fnref = newcon(&c, fn);
 				nb[nnb++] = (Ins){.op = Oarg, .cls = orig.cls, .to = R, .arg = {orig.arg[0], R}};
 				nb[nnb++] = (Ins){.op = Ocall, .cls = orig.cls, .to = orig.to, .arg = {fnref, R}};
