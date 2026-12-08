@@ -18679,3 +18679,156 @@ test "pir closure capture: unannotated Result Ok/Err captured in closure (dual-f
   assert_true(res.ssa.contains("export function w $pion_fn_mut_arr_in_closure("), "mut_arr_in_closure must lower cleanly")
   assert_true(res.ssa.contains("export function w $pion_fn_dual_flow_in_closure("), "dual_flow_in_closure must lower cleanly")
 }
+
+///|
+test "wasm32_prune_trivial_and_forwarding_init_consts_stubs" {
+  let unit_pkgs =
+    #|data $pion_pkg_deadpure_consts_inited = align 4 { z 4 }
+    #|data $pion_pkg_deadpure_const_dead = align 8 { z 8 }
+    #|function $pion_icp_pkg_deadpure_const_dead() {
+    #|@start
+    #|  storel 7, $pion_pkg_deadpure_const_dead
+    #|  ret
+    #|}
+    #|export function $pion_pkg_empty_init_consts() {
+    #|@start
+    #|  ret
+    #|}
+    #|export function $pion_pkg_deadpure_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $pion_pkg_deadpure_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $pion_pkg_deadpure_consts_inited
+    #|  call $pion_pkg_empty_init_consts()
+    #|  call $pion_icp_pkg_deadpure_const_dead()
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|data $pion_pkg_real_consts_inited = align 4 { z 4 }
+    #|data $pion_pkg_real_const_live = align 8 { z 8 }
+    #|export function $pion_pkg_real_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $pion_pkg_real_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $pion_pkg_real_consts_inited
+    #|  storel 42, $pion_pkg_real_const_live
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|data $pion_pkg_shell1_consts_inited = align 4 { z 4 }
+    #|export function $pion_pkg_shell1_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $pion_pkg_shell1_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $pion_pkg_shell1_consts_inited
+    #|  call $pion_pkg_empty_init_consts()
+    #|  call $pion_pkg_real_init_consts()
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|data $pion_pkg_shell2_consts_inited = align 4 { z 4 }
+    #|export function $pion_pkg_shell2_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $pion_pkg_shell2_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $pion_pkg_shell2_consts_inited
+    #|  call $pion_pkg_shell1_init_consts()
+    #|  call $pion_pkg_deadpure_init_consts()
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|export function $custom_init_consts() {
+    #|@start
+    #|  call $pion_pkg_empty_init_consts()
+    #|  ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  call $pion_pkg_empty_init_consts()
+    #|  call $pion_pkg_deadpure_init_consts()
+    #|  call $pion_pkg_real_init_consts()
+    #|  call $pion_pkg_shell1_init_consts()
+    #|  call $pion_pkg_shell2_init_consts()
+    #|  %v =l loadl $pion_pkg_real_const_live
+    #|  %r =w copy %v
+    #|  ret %r
+    #|}
+  let parsed = wasm_parse_ssa_live_units([unit_pkgs], fn(_) { () })
+  let mut has_empty = false
+  let mut has_deadpure = false
+  let mut has_shell1 = false
+  let mut has_shell2 = false
+  let mut has_real = false
+  let mut has_custom = false
+  let mut main_init_calls = 0
+  let mut i = 0
+  while i < parsed.funcs.length() {
+    let f = parsed.funcs[i]
+    if f.name == "pion_pkg_empty_init_consts" { has_empty = true }
+    if f.name == "pion_pkg_deadpure_init_consts" { has_deadpure = true }
+    if f.name == "pion_pkg_shell1_init_consts" { has_shell1 = true }
+    if f.name == "pion_pkg_shell2_init_consts" { has_shell2 = true }
+    if f.name == "pion_pkg_real_init_consts" { has_real = true }
+    if f.name == "custom_init_consts" { has_custom = true }
+    if f.name == "main" {
+      let mut bi = 0
+      while bi < f.blocks.length() {
+        let mut ii = 0
+        while ii < f.blocks[bi].insts.length() {
+          let inst = f.blocks[bi].insts[ii]
+          if inst.op == "call" && inst.args.length() == 1 && inst.args[0].ends_with("init_consts") {
+            main_init_calls = main_init_calls + 1
+            assert_eq(inst.args[0], "$pion_pkg_real_init_consts")
+          }
+          ii = ii + 1
+        }
+        bi = bi + 1
+      }
+    }
+    i = i + 1
+  }
+  assert_true(!has_empty, "empty init_consts must be eliminated")
+  assert_true(!has_deadpure, "dead-only pure-const init_consts must be eliminated")
+  assert_true(!has_shell1, "single-forwarding shell1 init_consts must be aliased away")
+  assert_true(!has_shell2, "chained forwarding shell2 init_consts must be aliased away")
+  assert_true(has_real, "non-trivial real init_consts must be preserved")
+  assert_true(has_custom, "exported custom_init_consts root must be preserved")
+  assert_eq(main_init_calls, 1)
+  // Also verify full binary emission succeeds with zero unresolved init_consts imports.
+  let has_ascii = fn(bs : Bytes, needle : String) -> Bool {
+    let n = bs.length()
+    let m = needle.length()
+    let mut k = 0
+    while k + m <= n {
+      let mut j = 0
+      while j < m && bs[k + j].to_int() == needle.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == m {
+        return true
+      }
+      k = k + 1
+    }
+    false
+  }
+  let bin = emit_wasm_from_ssa_units_opts([unit_pkgs], true, fn(_s : String) -> Unit { () })
+  assert_true(bin.length() > 16, "valid wasm binary emitted")
+  assert_true(!has_ascii(bin, "pion_pkg_empty_init_consts"), "empty stub name absent")
+  assert_true(!has_ascii(bin, "pion_pkg_deadpure_init_consts"), "deadpure stub name absent")
+  assert_true(!has_ascii(bin, "pion_pkg_shell1_init_consts"), "shell1 stub name absent")
+  assert_true(!has_ascii(bin, "pion_pkg_shell2_init_consts"), "shell2 stub name absent")
+  assert_true(has_ascii(bin, "pion_pkg_real_init_consts"), "real init_consts preserved")
+  assert_true(has_ascii(bin, "custom_init_consts"), "custom root init_consts preserved")
+  let imps = test_aa1_extract_import_names(bin)
+  for sym in imps {
+    assert_true(!sym.ends_with("init_consts"), "pruned init_consts leaked as host import: " + sym)
+  }
+}

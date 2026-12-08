@@ -1351,7 +1351,7 @@ struct WasmIndexedLive {
 
 ///|
 fn wasm_strip_dead_icp_calls(f : WasmFunc, dead_icp_names : Map[String, Bool]) -> Unit {
-  if dead_icp_names.length() == 0 || !f.name.ends_with("init_consts") {
+  if dead_icp_names.length() == 0 {
     return
   }
   let mut bi = 0
@@ -1364,10 +1364,53 @@ fn wasm_strip_dead_icp_calls(f : WasmFunc, dead_icp_names : Map[String, Bool]) -
     while ii < insts.length() {
       let inst = insts[ii]
       let mut drop_it = false
-      if inst.op == "call" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
+      if inst.op == "call" && inst.dst == "" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
         let csym = slice_str(inst.args[0], 1, inst.args[0].length())
-        if csym.starts_with("pion_icp_") && dead_icp_names.contains(csym) {
+        if (csym.starts_with("pion_icp_") || csym.ends_with("init_consts")) && dead_icp_names.contains(csym) {
           drop_it = true
+        }
+      }
+      if drop_it {
+        dropped = true
+      } else {
+        kept.push(inst)
+      }
+      ii = ii + 1
+    }
+    if dropped {
+      f.blocks[bi] = WasmBlock::{ label: blk.label, insts: kept }
+    }
+    bi = bi + 1
+  }
+}
+
+///|
+/// Deduplicates repeated void 0-arg `call $*init_consts()` instructions within
+/// a single basic block of `main` or an `init_consts` function after alias
+/// rewriting (all `init_consts` functions are idempotent).
+fn wasm_dedup_init_consts_calls(f : WasmFunc) -> Unit {
+  if f.name != "main" && !f.name.ends_with("init_consts") {
+    return
+  }
+  let mut bi = 0
+  while bi < f.blocks.length() {
+    let blk = f.blocks[bi]
+    let insts = blk.insts
+    let mut seen_init : Map[String, Bool] = Map([])
+    let mut dropped = false
+    let kept : Array[WasmInst] = []
+    let mut ii = 0
+    while ii < insts.length() {
+      let inst = insts[ii]
+      let mut drop_it = false
+      if inst.op == "call" && inst.dst == "" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
+        let csym = slice_str(inst.args[0], 1, inst.args[0].length())
+        if csym.ends_with("init_consts") {
+          if seen_init.contains(csym) {
+            drop_it = true
+          } else {
+            seen_init.set(csym, true)
+          }
         }
       }
       if drop_it {
@@ -1773,7 +1816,7 @@ fn wasm_fmap_str_get(fm : WasmFMapStr, key : String) -> Option[String] {
 
 ///|
 fn wasm_strip_dead_icp_calls_fmap(f : WasmFunc, dead_icp : WasmFMapInt) -> Unit {
-  if dead_icp.mask < 0 || !f.name.ends_with("init_consts") {
+  if dead_icp.mask < 0 {
     return
   }
   let mut bi = 0
@@ -1786,9 +1829,9 @@ fn wasm_strip_dead_icp_calls_fmap(f : WasmFunc, dead_icp : WasmFMapInt) -> Unit 
     while ii < insts.length() {
       let inst = insts[ii]
       let mut drop_it = false
-      if inst.op == "call" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
+      if inst.op == "call" && inst.dst == "" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
         let csym = slice_str(inst.args[0], 1, inst.args[0].length())
-        if csym.starts_with("pion_icp_") && wasm_fmap_int_contains(dead_icp, csym) {
+        if (csym.starts_with("pion_icp_") || csym.ends_with("init_consts")) && wasm_fmap_int_contains(dead_icp, csym) {
           drop_it = true
         }
       }
@@ -1895,6 +1938,7 @@ fn wasm_materialize_live_func_idx(
   )
   wasm_strip_dead_icp_calls_fmap(f, fidx.dead_icp)
   wasm_rewrite_func_sym_aliases_fmap(f, aliases)
+  wasm_dedup_init_consts_calls(f)
   f
 }
 
@@ -1918,6 +1962,7 @@ fn wasm_materialize_live_func(
   )
   wasm_strip_dead_icp_calls(f, idx_live.dead_icp_names)
   wasm_rewrite_func_sym_aliases(f, aliases)
+  wasm_dedup_init_consts_calls(f)
   f
 }
 
@@ -2731,6 +2776,99 @@ fn wasm_index_live_units_from_p1(
 }
 
 ///|
+/// Inspects an `init_consts` raw QBE SSA body. Returns `Some(dep_inits)` if the
+/// body performs NO work of its own beyond optional `consts_inited` guard checks,
+/// dead `$pion_icp_*` calls, and 0-arg calls to other `*init_consts` functions;
+/// returns `None` if it has any real initialization instruction.
+fn wasm_analyze_trivial_init_consts(
+  ssa : String,
+  ba : Int,
+  bb : Int,
+  dead_icp_names : Map[String, Bool],
+) -> Option[Array[String]] {
+  let deps : Array[String] = []
+  let mut p = ba
+  while p < bb {
+    let mut eol = p
+    while eol < bb && ssa.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let ce = wasm_strip_comment_end(ssa, p, eol)
+    let la = wasm_skip_ws_range(ssa, p, ce)
+    let lb = wasm_rtrim_ws_range(ssa, la, ce)
+    p = if eol < bb { eol + 1 } else { bb }
+    if lb <= la {
+      continue
+    }
+    let c0 = ssa.code_unit_at(la)
+    if c0 == 64 {
+      continue
+    }
+    let ln = lb - la
+    if ln == 3 && wasm_starts_with_at(ssa, la, lb, "ret") {
+      continue
+    }
+    if ln == 33 && wasm_starts_with_at(ssa, la, lb, "jnz %_ic_done, @_ic_ret, @_ic_run") {
+      continue
+    }
+    if ln > 34 && wasm_starts_with_at(ssa, la, lb, "%_ic_done =w loaduw $") &&
+      slice_str(ssa, lb - 13, lb) == "consts_inited" {
+      continue
+    }
+    if ln > 24 && wasm_starts_with_at(ssa, la, lb, "storew 1, $") &&
+      slice_str(ssa, lb - 13, lb) == "consts_inited" {
+      continue
+    }
+    if ln > 8 && wasm_starts_with_at(ssa, la, lb, "call $") &&
+      ssa.code_unit_at(lb - 2) == 40 && ssa.code_unit_at(lb - 1) == 41 {
+      let mut ok_sym = true
+      let mut si = la + 6
+      let send = lb - 2
+      while si < send {
+        if !wasm_is_qbe_ident_char(ssa.code_unit_at(si)) {
+          ok_sym = false
+          break
+        }
+        si = si + 1
+      }
+      if !ok_sym {
+        return None
+      }
+      let csym = slice_str(ssa, la + 6, send)
+      if dead_icp_names.contains(csym) {
+        continue
+      }
+      if csym.ends_with("init_consts") {
+        deps.push(csym)
+        continue
+      }
+      return None
+    }
+    return None
+  }
+  Some(deps)
+}
+
+///|
+fn wasm_resolve_init_alias(aliases : Map[String, String], sym : String, max_steps : Int) -> String {
+  let mut cur = sym
+  let mut steps = 0
+  while steps < max_steps {
+    match aliases.get(cur) {
+      Some(nxt) =>
+        if nxt == cur {
+          return cur
+        } else {
+          cur = nxt
+          steps = steps + 1
+        }
+      None => return cur
+    }
+  }
+  cur
+}
+
+///|
 fn wasm_index_live_units_p23(
   units : Array[String],
   raw_d_unit : Array[Int],
@@ -2854,6 +2992,131 @@ fn wasm_index_live_units_p23(
           )
         }
       }
+    }
+  }
+
+  // Pass 2a: Eliminate pure no-op and single-forwarding internal `init_consts` stubs
+  // (e.g. empty packages or `pub use` forwarding shells -> +0 B Wasm overhead).
+  let dead_icp_names : Map[String, Bool] = Map([])
+  fi = 0
+  while fi < nf {
+    if icp_target_data[fi] >= 0 && !live_funcs[fi] {
+      dead_icp_names.set(raw_f_name[fi], true)
+    }
+    fi = fi + 1
+  }
+  let pinned_init_syms : Map[String, Bool] = Map([])
+  di = 0
+  while di < nd {
+    if live_datas[di] {
+      let dssa = units[raw_d_unit[di]]
+      let lb = wasm_find_char_outside_str_range(dssa, 123, raw_d_a[di], raw_d_b[di])
+      if lb >= 0 {
+        let mut dp = lb + 1
+        let dend = raw_d_b[di]
+        while dp < dend {
+          if dssa.code_unit_at(dp) == 36 {
+            let s0 = dp + 1
+            let mut s1 = s0
+            while s1 < dend && wasm_is_qbe_ident_char(dssa.code_unit_at(s1)) {
+              s1 = s1 + 1
+            }
+            if s1 - s0 >= 11 && slice_str(dssa, s1 - 11, s1) == "init_consts" {
+              pinned_init_syms.set(slice_str(dssa, s0, s1), true)
+            }
+            dp = s1
+          } else {
+            dp = dp + 1
+          }
+        }
+      }
+    }
+    di = di + 1
+  }
+  let triv_fis : Array[Int] = []
+  let triv_deps : Array[Array[String]] = []
+  let triv_alive : Array[Bool] = []
+  fi = 0
+  while fi < nf {
+    if live_funcs[fi] {
+      let fname = raw_f_name[fi]
+      let is_root = fname == "main" || fname == "_start" ||
+        (raw_f_exp[fi] && (!has_explicit_roots || !wasm_is_internal_mangled_export(fname)))
+      if !is_root && fname.ends_with("init_consts") && !pinned_init_syms.contains(fname) {
+        match wasm_analyze_trivial_init_consts(
+          units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi], dead_icp_names,
+        ) {
+          Some(deps) => {
+            triv_fis.push(fi)
+            triv_deps.push(deps)
+            triv_alive.push(true)
+          }
+          None => ()
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  let init_aliases : Map[String, String] = Map([])
+  let init_alias_keys : Array[String] = []
+  let max_hop = triv_fis.length() + 2
+  let mut init_changed = triv_fis.length() > 0
+  while init_changed {
+    init_changed = false
+    let mut ti = 0
+    while ti < triv_fis.length() {
+      if triv_alive[ti] {
+        let cfi = triv_fis[ti]
+        let fname = raw_f_name[cfi]
+        let deps = triv_deps[ti]
+        let rem : Array[String] = []
+        let mut k = 0
+        while k < deps.length() {
+          let rc = wasm_resolve_init_alias(init_aliases, deps[k], max_hop)
+          if !dead_icp_names.contains(rc) && rc != fname {
+            let mut dup = false
+            let mut rj = 0
+            while rj < rem.length() {
+              if rem[rj] == rc {
+                dup = true
+                break
+              }
+              rj = rj + 1
+            }
+            if !dup {
+              rem.push(rc)
+            }
+          }
+          k = k + 1
+        }
+        if rem.length() == 0 {
+          dead_icp_names.set(fname, true)
+          live_funcs[cfi] = false
+          triv_alive[ti] = false
+          init_changed = true
+        } else if rem.length() == 1 {
+          let tgt = rem[0]
+          init_aliases.set(fname, tgt)
+          init_alias_keys.push(fname)
+          live_funcs[cfi] = false
+          triv_alive[ti] = false
+          init_changed = true
+        }
+      }
+      ti = ti + 1
+    }
+    let mut ai = 0
+    while ai < init_alias_keys.length() {
+      let ak = init_alias_keys[ai]
+      if !dead_icp_names.contains(ak) {
+        let tgt = wasm_resolve_init_alias(init_aliases, ak, max_hop)
+        if dead_icp_names.contains(tgt) {
+          init_aliases.remove(ak)
+          dead_icp_names.set(ak, true)
+          init_changed = true
+        }
+      }
+      ai = ai + 1
     }
   }
 
@@ -2988,6 +3251,24 @@ fn wasm_index_live_units_p23(
   raw_seen_fn.clear()
   raw_hash_cnt.clear()
   len_cnt.clear()
+  // Merge surviving single-forwarding `init_consts` aliases and flatten any
+  // multi-hop chain (e.g. `shell2 -> shell1 -> real` or Pass 2b canon target).
+  let mut iai = 0
+  while iai < init_alias_keys.length() {
+    let ak = init_alias_keys[iai]
+    if !dead_icp_names.contains(ak) {
+      let mid = wasm_resolve_init_alias(init_aliases, ak, max_hop)
+      let fin = match raw_fn_aliases.get(mid) {
+        Some(c) => c
+        None => mid
+      }
+      if !raw_fn_aliases.contains(ak) {
+        raw_fn_alias_keys.push(ak)
+      }
+      raw_fn_aliases.set(ak, fin)
+    }
+    iai = iai + 1
+  }
 
   // Pass 3: Parse ONLY live datas and unique live functions using zero-intermediate-slice span parser
   on_stage("parse_p2_raw_dce(raw_dedup=" + raw_fn_aliases.length().to_string() + ")")
@@ -3026,14 +3307,6 @@ fn wasm_index_live_units_p23(
     di = di + 1
   }
 
-  let dead_icp_names : Map[String, Bool] = Map([])
-  fi = 0
-  while fi < nf {
-    if icp_target_data[fi] >= 0 && !live_funcs[fi] {
-      dead_icp_names.set(raw_f_name[fi], true)
-    }
-    fi = fi + 1
-  }
   let live_f_unit : Array[Int] = []
   let live_f_name : Array[String] = []
   let live_f_exp : Array[Bool] = []
@@ -19278,10 +19551,10 @@ fn wasm_layout_scan_body_common(
             let callee_b = wasm_rtrim_ws_range(ssa, call_ac_a, lp)
             let raw_callee = slice_str(ssa, call_ac_a, callee_b)
             let mut drop_dead = false
-            if check_dead_icp && raw_callee.length() > 1 && raw_callee.code_unit_at(0) == 36 {
+            if check_dead_icp && call_dst_ty == WASM_TY_VOID && raw_callee.length() > 1 && raw_callee.code_unit_at(0) == 36 {
               if wasm_skip_ws_range(ssa, lp + 1, rp) == rp {
                 let raw_csym = slice_str(raw_callee, 1, raw_callee.length())
-                if raw_csym.starts_with("pion_icp_") {
+                if raw_csym.starts_with("pion_icp_") || raw_csym.ends_with("init_consts") {
                   let is_dead = if use_fmap {
                     wasm_fmap_int_contains(dead_icp_fmap, raw_csym)
                   } else {
@@ -19459,7 +19732,7 @@ pub fn wasm_layout_scan_range(inp : WasmLayoutScanInput, lo : Int, hi : Int) -> 
         inp.units[inp.fidx.f_unit[r]],
         inp.fidx.f_ba[r],
         inp.fidx.f_bb[r],
-        has_dead_icp && inp.slot_is_init_consts[fi],
+        has_dead_icp,
         true,
         empty_al,
         inp.aliases,
@@ -21358,7 +21631,7 @@ fn wasm_scan_span_imports_and_addrs(
     ssa,
     ba,
     bb,
-    dead_icp_names.length() > 0 && fname.ends_with("init_consts"),
+    dead_icp_names.length() > 0,
     false,
     aliases,
     empty_fstr,

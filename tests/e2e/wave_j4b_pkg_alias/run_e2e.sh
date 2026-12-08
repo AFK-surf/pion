@@ -1302,6 +1302,8 @@ pub fn read_tok(t : model::Token) -> Int {
 }
 EOF
 git -C "$GIT_SYM1" init -q
+git -C "$GIT_SYM1" config maintenance.auto false
+git -C "$GIT_SYM1" config gc.auto 0
 git -C "$GIT_SYM1" config user.email "test@pion.dev"
 git -C "$GIT_SYM1" config user.name "Pion Test"
 git -C "$GIT_SYM1" add .
