@@ -1165,6 +1165,10 @@ static void *android_wrap_fd_port(
   }
 
   session_strings(env, c);
+  if (deadline_ms > 0 && android_now_ms() >= deadline_ms) {
+    set_err(err_buf, err_cap, "TLS handshake: timed out");
+    goto fail;
+  }
   (*env)->PopLocalFrame(env, NULL);
   return c;
 

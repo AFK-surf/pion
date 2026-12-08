@@ -735,6 +735,22 @@ static int win_handshake_loop(
   return 1;
 }
 
+static int win_resume_renegotiate(
+    PionWinConn *c, ULONGLONG deadline, char *err_buf, int32_t err_cap) {
+  int hlr = win_handshake_loop(c, c->reneg_ss, "", -1, deadline, err_buf, err_cap);
+  if (hlr == -2) {
+    return -2;
+  }
+  if (hlr != 1) {
+    c->in_renegotiate = 0;
+    c->io_err = 1;
+    return -1;
+  }
+  c->in_renegotiate = 0;
+  QueryContextAttributesW(&c->ctxt, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
+  return 0;
+}
+
 static void *win_client_handshake(
     SOCKET sock,
     const char *host,
@@ -742,7 +758,6 @@ static void *win_client_handshake(
     int32_t verify_cert,
     ULONGLONG hs_deadline,
     const char *alpn_csv,
-    int restore_blocking_on_fail,
     char *err_buf,
     int32_t err_cap) {
   ensure_wsa();
@@ -757,7 +772,12 @@ static void *win_client_handshake(
   c->sock = sock;
   c->owns_sock = 0;
 
-  if (win_set_nonblocking(sock, 1) != 0) {
+  /* Only switch to non-blocking before the handshake when enforcing a deadline
+   * (pion_tls_connect_ex, which closes sock on failure). For hs_deadline == 0
+   * (including pion_tls_wrap_fd), leave the caller's socket mode untouched until
+   * ownership transfers on success so failures preserve both blocking and
+   * non-blocking sockets cleanly. */
+  if (hs_deadline > 0 && win_set_nonblocking(sock, 1) != 0) {
     set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
     free_win_conn(c);
     return NULL;
@@ -929,14 +949,19 @@ static void *win_client_handshake(
     set_err(err_buf, err_cap, "QueryContextAttributes(STREAM_SIZES) failed (0x%08lx)", (unsigned long)ss);
     goto fail;
   }
+  if (hs_deadline > 0 && GetTickCount64() >= hs_deadline) {
+    set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
+    goto fail;
+  }
+  if (hs_deadline == 0 && win_set_nonblocking(sock, 1) != 0) {
+    set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
+    goto fail;
+  }
 
   c->owns_sock = 1;
   return c;
 
 fail:
-  if (restore_blocking_on_fail) {
-    (void)win_set_nonblocking(sock, 0);
-  }
   free_win_conn(c);
   return NULL;
 }
@@ -1063,7 +1088,7 @@ void *pion_tls_connect_ex(
     return NULL;
   }
 
-  void *h = win_client_handshake(sock, host, port, verify_cert, deadline, alpn_csv, 0, err_buf, err_cap);
+  void *h = win_client_handshake(sock, host, port, verify_cert, deadline, alpn_csv, err_buf, err_cap);
   if (!h) {
     closesocket(sock);
     return NULL;
@@ -1094,7 +1119,7 @@ void *pion_tls_wrap_fd(
     set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
     return NULL;
   }
-  return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", -1, verify_cert, 0, NULL, 1, err_buf, err_cap);
+  return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
 }
 
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {
@@ -1151,8 +1176,22 @@ int32_t pion_tls_write_ex(
     return 0;
   }
   PionWinConn *c = (PionWinConn *)h;
+  if (c->io_err) {
+    set_err(err_buf, err_cap, "TLS write: previous transport error");
+    return -1;
+  }
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->write_timeout_ms : 0);
   ULONGLONG deadline = eff > 0 ? GetTickCount64() + (ULONGLONG)eff : 0;
+  if (c->in_renegotiate) {
+    int rr = win_resume_renegotiate(c, deadline, err_buf, err_cap);
+    if (rr == -2) {
+      set_err(err_buf, err_cap, "TLS write timed out");
+      return -1;
+    }
+    if (rr != 0) {
+      return -1;
+    }
+  }
   if (c->tx_off < c->tx_len) {
     int werr = 0;
     int fr = win_flush_tx_timed(c, deadline, &werr);
@@ -1273,17 +1312,13 @@ int32_t pion_tls_read_ex(
       return 0;
     }
     if (c->in_renegotiate) {
-      int hlr = win_handshake_loop(c, c->reneg_ss, "", -1, deadline, err_buf, err_cap);
-      if (hlr == -2) {
+      int rr = win_resume_renegotiate(c, deadline, err_buf, err_cap);
+      if (rr == -2) {
         return -2;
       }
-      if (hlr != 1) {
-        c->in_renegotiate = 0;
-        c->io_err = 1;
+      if (rr != 0) {
         return -1;
       }
-      c->in_renegotiate = 0;
-      QueryContextAttributesW(&c->ctxt, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
       continue;
     }
 

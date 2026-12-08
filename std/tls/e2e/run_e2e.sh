@@ -66,10 +66,29 @@ srv.settimeout(60)
 stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+stall_srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 stall_srv.bind(("127.0.0.1", 0))
 stall_srv.listen(8)
 stall_srv.settimeout(60)
-stall_held = []
+stall_workers = []
+def drain_slow(s):
+    try:
+        s.settimeout(5.0)
+        while True:
+            got = 0
+            while got < 65536:
+                chunk = s.recv(65536 - got)
+                if not chunk:
+                    return
+                got += len(chunk)
+            time.sleep(0.006)
+    except (ssl.SSLError, OSError):
+        pass
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
 def serve_stall():
     for _ in range(5):
         try:
@@ -78,8 +97,11 @@ def serve_stall():
             break
         try:
             c.settimeout(10)
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s = ctx.wrap_socket(c, server_side=True)
-            stall_held.append(s)
+            wt = threading.Thread(target=drain_slow, args=(s,), daemon=True)
+            wt.start()
+            stall_workers.append(wt)
         except (ssl.SSLError, OSError):
             try:
                 c.close()
@@ -89,6 +111,7 @@ stall_t = threading.Thread(target=serve_stall, daemon=True)
 stall_t.start()
 print("%d %d" % (srv.getsockname()[1], stall_srv.getsockname()[1]), flush=True)
 handshake_failures = 0
+badchunk_waited = False
 for _ in range(count):
     try:
         raw, _ = srv.accept()
@@ -175,12 +198,16 @@ for _ in range(count):
         socket.socket.close(s)
         continue
     if path == "/badchunk":
-        # Send malformed chunked response and keep TCP open so client must fail immediately.
+        # Send malformed chunked response and keep TCP open 4s: client must close first
+        # without waiting for server EOF (socket.timeout means client waited for EOF).
         try:
             s.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
-            s.settimeout(3.0)
+            s.settimeout(4.0)
             while s.recv(64):
                 pass
+        except socket.timeout:
+            badchunk_waited = True
+            print("server: /badchunk client waited for EOF!", flush=True)
         except (ssl.SSLError, OSError):
             pass
         s.close()
@@ -196,17 +223,14 @@ for _ in range(count):
         pass
     s.close()
 stall_t.join(timeout=2)
-for hs in stall_held:
-    try:
-        hs.close()
-    except OSError:
-        pass
+for wt in stall_workers:
+    wt.join(timeout=2)
 try:
     stall_srv.close()
 except OSError:
     pass
-print("server: done, handshake_failures=%d" % handshake_failures, flush=True)
-sys.exit(0 if handshake_failures == 2 else 1)
+print("server: done, handshake_failures=%d badchunk_waited=%s" % (handshake_failures, badchunk_waited), flush=True)
+sys.exit(0 if (handshake_failures == 2 and not badchunk_waited) else 1)
 PYEOF
 
 echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
