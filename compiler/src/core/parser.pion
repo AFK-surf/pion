@@ -28,6 +28,9 @@ pub struct Parser {
   bin_min_prec : Array[Int]
   mut handle_mask : Int
   member_spans : Array[(Span, Span)]
+  mut last_err_suppressed : Bool
+  lex_err_spans : Map[Int64, Bool]
+  seen_parse_errs : Map[String, Bool]
 }
 
 ///|
@@ -37,6 +40,15 @@ fn parser_new(
   tokens : Array[RawTok],
   diags : Array[Diagnostic],
 ) -> Parser {
+  let lex_err_spans : Map[Int64, Bool] = Map([])
+  let mut di = 0
+  while di < diags.length() {
+    let d = diags[di]
+    if d.code == "E_PARSE" {
+      lex_err_spans.set(stub_loc_key(d.line, d.col), true)
+    }
+    di = di + 1
+  }
   Parser::{
     file: file,
     source: source,
@@ -60,6 +72,9 @@ fn parser_new(
     bin_min_prec: [],
     handle_mask: 0,
     member_spans: [],
+    last_err_suppressed: false,
+    lex_err_spans: lex_err_spans,
+    seen_parse_errs: Map([]),
   }
 }
 
@@ -228,6 +243,18 @@ fn p_err(
   found : String,
   fixit : String,
 ) -> Unit {
+  let ek = stub_loc_key(span.line, span.col)
+  if p.lex_err_spans.get(ek) == Some(true) {
+    p.last_err_suppressed = true
+    return
+  }
+  let mk = span.line.to_string() + ":" + span.col.to_string() + ":" + msg
+  if p.seen_parse_errs.get(mk) == Some(true) {
+    p.last_err_suppressed = true
+    return
+  }
+  p.seen_parse_errs.set(mk, true)
+  p.last_err_suppressed = false
   p.diagnostics.push(diag_new(span, "E_PARSE", msg, expected, found, fixit))
 }
 
@@ -241,12 +268,13 @@ fn p_err_code(
   found : String,
   fixit : String,
 ) -> Unit {
+  p.last_err_suppressed = false
   p.diagnostics.push(diag_new(span, code, msg, expected, found, fixit))
 }
 
 ///|
 fn p_add_edit(p : Parser, edit : TextEdit) -> Unit {
-  if p.diagnostics.length() > 0 && edit.line > 0 && edit.col > 0 {
+  if !p.last_err_suppressed && p.diagnostics.length() > 0 && edit.line > 0 && edit.col > 0 {
     p.diagnostics[p.diagnostics.length() - 1].edits.push(edit)
   }
 }

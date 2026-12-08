@@ -21026,3 +21026,118 @@ test "numeric ord methods: Int/Int8/Int64/UInt/UInt64/Byte/Float/Double min/max/
   let vj = p35_json(vbad)
   assert_true(p35_count(vj, "E_VERIFY_UNSUPPORTED") == 2, "#verify rejects Int min/compare: " + vj)
 }
+
+///|
+test "E_PARSE cascade suppression: broken file drops downstream type errors while clean sibling & E_HABIT_JS_CONST keep theirs" {
+  // 1. Single file with syntax error: must report only E_PARSE (no cascading E_TYPE_MISMATCH / E_UNKNOWN_IDENT)
+  let broken =
+    #|pub fn main() -> Int {
+    #|  let x = (1 +
+    #|  let y : Int = "cascading_type_err"
+    #|  unknown_var + y
+    #|}
+  let (ok1, j1, d1) = check_one(broken)
+  assert_true(!ok1 && d1.length() >= 1, "broken file must fail: " + j1)
+  let mut i = 0
+  while i < d1.length() {
+    assert_true(d1[i].code == "E_PARSE", "broken file must not emit non-E_PARSE cascade: " + j1)
+    if i > 0 {
+      assert_true(
+        !(d1[i].line == d1[i - 1].line && d1[i].col == d1[i - 1].col),
+        "must not emit duplicate E_PARSE at identical (line, col): " + j1,
+      )
+    }
+    i = i + 1
+  }
+
+  // 2. Multi-file package: broken a.pion suppresses its own type errors, while clean b.pion still reports its E_TYPE_MISMATCH
+  let a_src =
+    #|fn bad_syntax() -> Int {
+    #|  let x = [1, 2
+    #|  let z : Int = true
+    #|  z
+    #|}
+  let b_src =
+    #|fn clean_file_type_err() -> Int {
+    #|  "not_an_int"
+    #|}
+  let cr = check_source_files("multi_cascade", ["a.pion", "b.pion"], [a_src, b_src])
+  let mj = check_result_to_json(cr.diagnostics)
+  let mut saw_a_parse = false
+  let mut saw_a_non_parse = false
+  let mut saw_b_type = false
+  let mut j = 0
+  while j < cr.diagnostics.length() {
+    let d = cr.diagnostics[j]
+    if d.file == "a.pion" {
+      if d.code == "E_PARSE" { saw_a_parse = true } else { saw_a_non_parse = true }
+    } else if d.file == "b.pion" && d.code == "E_TYPE_MISMATCH" {
+      saw_b_type = true
+    }
+    j = j + 1
+  }
+  assert_true(saw_a_parse && !saw_a_non_parse && saw_b_type, "multi-file isolation failed: " + mj)
+
+  // 3. Recoverable E_HABIT_JS_CONST (`const`) still runs type-checking so both diagnostics surface in one pass
+  let habit =
+    #|pub fn main() -> Int {
+    #|  const x = 1
+    #|  let s : String = x
+    #|  0
+    #|}
+  let (ok3, j3, d3) = check_one(habit)
+  let mut saw_habit = false
+  let mut saw_ty = false
+  let mut k = 0
+  while k < d3.length() {
+    if d3[k].code == "E_HABIT_JS_CONST" { saw_habit = true }
+    if d3[k].code == "E_TYPE_MISMATCH" { saw_ty = true }
+    k = k + 1
+  }
+  assert_true(!ok3 && saw_habit && saw_ty, "recoverable E_HABIT_JS_CONST must keep typechecking: " + j3)
+
+  // 4. Same-file unaffected sibling declaration keeps its real type error (and `val enum` keeps later decls)
+  let same_file_sib =
+    #|fn bad_decl() -> Int {
+    #|  let x = [1, 2
+    #|  let cascade : Int = "dropped"
+    #|  cascade
+    #|}
+    #|fn good_decl() -> Int {
+    #|  let s : String = 5
+    #|  s.length()
+    #|}
+  let (ok4, j4, d4) = check_one(same_file_sib)
+  let mut saw_bad_parse = false
+  let mut saw_bad_type = false
+  let mut saw_good_type = false
+  let mut m = 0
+  while m < d4.length() {
+    if d4[m].line <= 5 {
+      if d4[m].code == "E_PARSE" { saw_bad_parse = true } else { saw_bad_type = true }
+    } else if d4[m].code == "E_TYPE_MISMATCH" {
+      saw_good_type = true
+    }
+    m = m + 1
+  }
+  assert_true(
+    !ok4 && saw_bad_parse && !saw_bad_type && saw_good_type,
+    "same-file unaffected sibling decl must keep its type error: " + j4,
+  )
+
+  // 5. Distinct parser diagnostics at the same (line, col) (`mut into` closure param) are BOTH preserved
+  let dup_mod =
+    #|fn f() -> Unit {
+    #|  let _ = fn(mut into a : Int) -> Int { a }
+    #|}
+  let (ok5, j5, d5) = check_one(dup_mod)
+  let mut saw_mut_err = false
+  let mut saw_into_err = false
+  let mut n = 0
+  while n < d5.length() {
+    if d5[n].code == "E_PARSE" && str_contains(d5[n].message, "mut") { saw_mut_err = true }
+    if d5[n].code == "E_PARSE" && str_contains(d5[n].message, "into") { saw_into_err = true }
+    n = n + 1
+  }
+  assert_true(!ok5 && saw_mut_err && saw_into_err, "distinct same-span parser errors must both survive: " + j5)
+}
