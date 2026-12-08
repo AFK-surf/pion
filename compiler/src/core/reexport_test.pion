@@ -457,23 +457,72 @@ test "imported_private_type_static_method_rejected" {
   assert_true(ok.diagnostics.length() == 0, check_result_to_json(ok.diagnostics))
 
   // Negative: private struct/enum static method call & fn-value, plus private method on pub struct.
-  let neg_cases : Array[(String, String, String)] = [
-    ("priv_struct_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivS::make() }\n", "struct `dep::PrivS`"),
-    ("priv_struct_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivS::make\n g() }\n", "struct `dep::PrivS`"),
-    ("priv_enum_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivE::make() }\n", "enum `dep::PrivE`"),
-    ("priv_enum_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivE::make\n g() }\n", "enum `dep::PrivE`"),
-    ("pub_struct_priv_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PubS::secret() }\n", "fn `dep::PubS::secret`"),
-    ("pub_struct_priv_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PubS::secret\n g() }\n", "fn `dep::PubS::secret`"),
+  // Verify exact diagnostic count (1 for call sites) and `pub ` edit target pointing to `dep.pion`.
+  let neg_cases : Array[(String, String, String, Int)] = [
+    ("priv_struct_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivS::make() }\n", "struct `dep::PrivS`", 1),
+    ("priv_struct_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivS::make\n g() }\n", "struct `dep::PrivS`", 2),
+    ("priv_enum_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivE::make() }\n", "enum `dep::PrivE`", 1),
+    ("priv_enum_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivE::make\n g() }\n", "enum `dep::PrivE`", 2),
+    ("pub_struct_priv_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PubS::secret() }\n", "fn `dep::PubS::secret`", 1),
+    ("pub_struct_priv_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PubS::secret\n g() }\n", "fn `dep::PubS::secret`", 2),
+    // Case A: canonical package name bypassing explicit alias (`local_mi` fallback path).
+    ("canon_bypass_struct_call", "import \"dep\" as d\npub fn f() -> Int { dep::PrivS::make() }\n", "struct `dep::PrivS`", 1),
+    ("canon_bypass_struct_val", "import \"dep\" as d\npub fn f() -> Int { let g = dep::PrivS::make\n g() }\n", "struct `dep::PrivS`", 2),
+    ("canon_bypass_enum_call", "import \"dep\" as d\npub fn f() -> Int { dep::PrivE::make() }\n", "enum `dep::PrivE`", 1),
+    ("canon_bypass_enum_val", "import \"dep\" as d\npub fn f() -> Int { let g = dep::PrivE::make\n g() }\n", "enum `dep::PrivE`", 2),
   ]
   let mut i = 0
   while i < neg_cases.length() {
-    let (name, src, want_frag) = neg_cases[i]
+    let (name, src, want_frag, want_n) = neg_cases[i]
     let res = rx_t_check("app_" + name, src, imp)
     let j = check_result_to_json(res.diagnostics)
+    assert_eq(res.diagnostics.length(), want_n)
+    assert_true(j.contains("E_PRIVATE_SYMBOL"), name + " must report E_PRIVATE_SYMBOL, got: " + j)
+    assert_true(j.contains(want_frag), name + " must mention " + want_frag + ", got: " + j)
+    assert_true(j.contains("\"file\":\"dep.pion\""), name + " edit must point to dep.pion, got: " + j)
+    assert_true(j.contains("\"replacement\":\"pub \""), name + " edit must suggest pub, got: " + j)
+    i = i + 1
+  }
+
+  // Case B: transitive dependency (`app` imports `mid`, `mid` imports `dep`) must not
+  // bypass private struct/enum static-method checks through `tc.methods`.
+  let mid = rx_t_check("mid", "import \"dep\" as d\npub fn relay() -> Int { d::PubS::make() }\n", imp)
+  assert_true(mid.diagnostics.length() == 0, check_result_to_json(mid.diagnostics))
+  let imp_trans = [imported_pkg_new("mid", mid.tc)]
+  let trans_cases : Array[(String, String, String, Int)] = [
+    ("trans_struct_call", "import \"mid\" as m\npub fn f() -> Int { let _ = m::relay()\n dep::PrivS::make() }\n", "struct `dep::PrivS`", 1),
+    ("trans_struct_val", "import \"mid\" as m\npub fn f() -> Int { let _ = m::relay()\n let g = dep::PrivS::make\n g() }\n", "struct `dep::PrivS`", 2),
+    ("trans_enum_call", "import \"mid\" as m\npub fn f() -> Int { let _ = m::relay()\n dep::PrivE::make() }\n", "enum `dep::PrivE`", 1),
+    ("trans_enum_val", "import \"mid\" as m\npub fn f() -> Int { let _ = m::relay()\n let g = dep::PrivE::make\n g() }\n", "enum `dep::PrivE`", 2),
+  ]
+  i = 0
+  while i < trans_cases.length() {
+    let (name, src, want_frag, want_n) = trans_cases[i]
+    let res = rx_t_check("app_" + name, src, imp_trans)
+    let j = check_result_to_json(res.diagnostics)
+    assert_eq(res.diagnostics.length(), want_n)
     assert_true(j.contains("E_PRIVATE_SYMBOL"), name + " must report E_PRIVATE_SYMBOL, got: " + j)
     assert_true(j.contains(want_frag), name + " must mention " + want_frag + ", got: " + j)
     i = i + 1
   }
+
+  // `.pionstub` path (`from_stub == true`): must reject private struct/enum static methods
+  // without attaching a `pub ` edit pointing into synthetic stub spans.
+  let stub_src = emit_pion_stub(dep.pkg)
+  assert_true(stub_src.length() > 0, "dep stub must be non-empty")
+  let dep_stub = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_src], [], true)
+  assert_true(dep_stub.tc.from_stub, "checking .pionstub must mark from_stub=true")
+  let imp_stub = [imported_pkg_new("dep", dep_stub.tc)]
+  let stub_res = rx_t_check(
+    "app_stub_priv_static",
+    "import \"dep\" as d\npub fn f() -> Int { d::PrivS::make() + dep::PrivE::make() }\n",
+    imp_stub,
+  )
+  let stub_j = check_result_to_json(stub_res.diagnostics)
+  assert_eq(stub_res.diagnostics.length(), 2)
+  assert_true(stub_j.contains("struct `dep::PrivS`"), "stub must reject PrivS::make, got: " + stub_j)
+  assert_true(stub_j.contains("enum `dep::PrivE`"), "stub must reject PrivE::make, got: " + stub_j)
+  assert_true(!stub_j.contains("\"replacement\":\"pub \""), "from_stub must not emit pub edit, got: " + stub_j)
 
   // Sibling-file alias collision path (`@canon:` rewrite) must also enforce owning type privacy.
   let col_cases : Array[(String, String)] = [
