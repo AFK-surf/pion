@@ -12859,6 +12859,44 @@ fn qbe_i64_in_ty(v : Int64, cty : Ty) -> Option[Int] {
 }
 
 ///|
+fn qbe_eval_const_shift_rhs(
+  g : QbeGen,
+  tc : TypeChecker,
+  sp : Span,
+  r : Expr,
+  max_bits : Int,
+  depth : Int,
+) -> Option[Int] {
+  if tc.shift_rhs_infer.length() == 0 { return None }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L { return None }
+  let limit = max_bits.to_int64()
+  match tc.shift_rhs_infer.get(base) {
+    Some(TInt) =>
+      match qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1) {
+        Some(s) if s >= 0 && s < max_bits => Some(s)
+        _ => None
+      }
+    Some(TUInt) =>
+      match qbe_eval_const_u32_decl(g, tc, r, depth + 1) {
+        Some(u) if u >= 0L && u < limit => Some(u.to_int())
+        _ => None
+      }
+    Some(TInt64) =>
+      match qbe_eval_const_i64_decl(g, tc, r, false, depth + 1) {
+        Some(s64) if s64 >= 0L && s64 < limit => Some(s64.to_int())
+        _ => None
+      }
+    Some(TUInt64) =>
+      match qbe_eval_const_i64_decl(g, tc, r, true, depth + 1) {
+        Some(u64) if u64 >= 0L && u64 < limit => Some(u64.to_int())
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
 fn qbe_eval_const_i32_decl(g : QbeGen, tc : TypeChecker, e : Expr, cty : Ty, depth : Int) -> Option[Int] {
   if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
   match e {
@@ -12878,19 +12916,24 @@ fn qbe_eval_const_i32_decl(g : QbeGen, tc : TypeChecker, e : Expr, cty : Ty, dep
         Some(v) => Some(0 - v)
         None => None
       }
-    EBinary(op, l, r, _) if cty is TInt =>
-      match (qbe_eval_const_i32_decl(g, tc, l, TInt, depth + 1), qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1)) {
-        (Some(lv), Some(rv)) =>
-          if op == "+" { Some(lv + rv) }
-          else if op == "-" { Some(lv - rv) }
-          else if op == "*" { Some(lv * rv) }
-          else if op == "|" { Some(lv | rv) }
-          else if op == "&" { Some(lv & rv) }
-          else if op == "^" { Some(lv ^ rv) }
-          else if op == "<<" && rv >= 0 && rv < 32 { Some(lv << rv) }
-          else if op == ">>" && rv >= 0 && rv < 32 { Some(lv >> rv) }
-          else { None }
-        _ => None
+    EBinary(op, l, r, sp) if cty is TInt =>
+      if op == "<<" || op == ">>" {
+        match (qbe_eval_const_i32_decl(g, tc, l, TInt, depth + 1), qbe_eval_const_shift_rhs(g, tc, sp, r, 32, depth)) {
+          (Some(lv), Some(rv)) => if op == "<<" { Some(lv << rv) } else { Some(lv >> rv) }
+          _ => None
+        }
+      } else {
+        match (qbe_eval_const_i32_decl(g, tc, l, TInt, depth + 1), qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1)) {
+          (Some(lv), Some(rv)) =>
+            if op == "+" { Some(lv + rv) }
+            else if op == "-" { Some(lv - rv) }
+            else if op == "*" { Some(lv * rv) }
+            else if op == "|" { Some(lv | rv) }
+            else if op == "&" { Some(lv & rv) }
+            else if op == "^" { Some(lv ^ rv) }
+            else { None }
+          _ => None
+        }
       }
     _ => None
   }
@@ -12902,19 +12945,10 @@ fn qbe_eval_const_u32_decl(g : QbeGen, tc : TypeChecker, e : Expr, depth : Int) 
   match e {
     EIdent(nm, _) if tc.consts.get(nm) is Some(TUInt) => g.const_u32_vals.get(nm)
     EUInt(raw, _) | EInt(raw, _) => Some(qbe_parse_int64_lit(raw) & 4294967295L)
-    EBinary(op, l, r, _) =>
+    EBinary(op, l, r, sp) =>
       if op == "<<" || op == ">>" {
-        let lv_opt = qbe_eval_const_u32_decl(g, tc, l, depth + 1)
-        let rv_opt = match qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1) {
-          Some(s) => Some(s)
-          None =>
-            match qbe_eval_const_u32_decl(g, tc, r, depth + 1) {
-              Some(u) if u >= 0L && u < 32L => Some(u.to_int())
-              _ => None
-            }
-        }
-        match (lv_opt, rv_opt) {
-          (Some(lv), Some(rv)) if rv >= 0 && rv < 32 =>
+        match (qbe_eval_const_u32_decl(g, tc, l, depth + 1), qbe_eval_const_shift_rhs(g, tc, sp, r, 32, depth)) {
+          (Some(lv), Some(rv)) =>
             if op == "<<" { Some((lv << rv) & 4294967295L) } else { Some(lv >> rv) }
           _ => None
         }
@@ -12947,29 +12981,19 @@ fn qbe_eval_const_i64_decl(g : QbeGen, tc : TypeChecker, e : Expr, is_u64 : Bool
       } else {
         None
       }
-    EUInt64(raw, _) if is_u64 => Some(qbe_parse_int64_lit(raw))
-    EInt64(raw, _) => Some(qbe_parse_int64_lit(raw))
-    EInt(raw, _) => Some(qbe_parse_int64_lit(raw))
-    EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) if !is_u64 =>
+    EUInt64(raw, _) | EInt(raw, _) if is_u64 => Some(qbe_parse_int64_lit(raw))
+    EInt64(raw, _) if !is_u64 => Some(qbe_parse_int64_lit(raw))
+    EUnary("-", EInt64(raw, _), _) if !is_u64 =>
       Some(0L - qbe_parse_int64_lit(raw))
     EUnary("-", inner, _) if !is_u64 =>
       match qbe_eval_const_i64_decl(g, tc, inner, false, depth + 1) {
         Some(v) => Some(0L - v)
         None => None
       }
-    EBinary(op, l, r, _) =>
+    EBinary(op, l, r, sp) =>
       if op == "<<" || op == ">>" {
-        let lv_opt = qbe_eval_const_i64_decl(g, tc, l, is_u64, depth + 1)
-        let rv_opt = match qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1) {
-          Some(s) => Some(s)
-          None =>
-            match qbe_eval_const_i64_decl(g, tc, r, is_u64, depth + 1) {
-              Some(s64) if s64 >= 0L && s64 < 64L => Some(s64.to_int())
-              _ => None
-            }
-        }
-        match (lv_opt, rv_opt) {
-          (Some(lv), Some(rv)) if rv >= 0 && rv < 64 =>
+        match (qbe_eval_const_i64_decl(g, tc, l, is_u64, depth + 1), qbe_eval_const_shift_rhs(g, tc, sp, r, 64, depth)) {
+          (Some(lv), Some(rv)) =>
             if op == "<<" {
               Some(lv << rv)
             } else if is_u64 {
