@@ -859,7 +859,7 @@ static void test_array_and_map(void) {
         snprintf(mm_path, sizeof(mm_path), "%s/pion_rt_imm_bytes_mmap_%d.bin", tmp_base, (int)getpid());
         FILE *fp = fopen(mm_path, "wb");
         assert(fp != NULL);
-        const char payload[16] = "0123456789ABCDEF";
+        const char payload[] = "0123456789ABCDEF";
         assert(fwrite(payload, 1, 16, fp) == 16);
         fclose(fp);
         void *ps = pion_str_from_cstr(mm_path, (int64_t)strlen(mm_path));
