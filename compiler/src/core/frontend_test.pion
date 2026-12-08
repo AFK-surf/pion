@@ -1253,40 +1253,23 @@ test "p13a: pion.toml [link] libs and doc json" {
   let d_targets : Array[Array[String]] = [[], ["id_seq"], ["id_col"]]
 
   // 1. Package filter `-p app` resolves 2-hop chained `pub use` target_sig & doc
-  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, ["app"], "", true) {
-    Ok(out) => {
-      assert_true(!str_contains(out, "\"name\":\"seq\""), "filtered out seq: " + out)
-      assert_true(str_contains(out, "\"name\":\"app\""), "kept app: " + out)
-      assert_true(str_contains(out, "\"target_sig\":\"fn arr_remove[T](xs: Array[T], i: Int) -> T\""), "chained target_sig: " + out)
-      assert_true(str_contains(out, "\"doc\":\"Removes element at index preserving order.\""), "inherited doc: " + out)
-    }
-    Err(e) => abort("doc_packages_render -p app failed: " + e)
-  }
+  let out1 = doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, [false, false, true], "", true)
+  assert_true(!str_contains(out1, "\"name\":\"seq\""), "filtered out seq: " + out1)
+  assert_true(str_contains(out1, "\"name\":\"app\""), "kept app: " + out1)
+  assert_true(str_contains(out1, "\"target_sig\":\"fn arr_remove[T](xs: Array[T], i: Int) -> T\""), "chained target_sig: " + out1)
+  assert_true(str_contains(out1, "\"doc\":\"Removes element at index preserving order.\""), "inherited doc: " + out1)
   // 2. Text mode includes `// -> <target_sig> | <doc>`, `#derive` doc, blank-line doc, and `///|` boundary
-  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, [], "", false) {
-    Ok(out) => {
-      assert_true(str_contains(out, "pub use s::arr_remove as arr_remove  // -> fn arr_remove[T](xs: Array[T], i: Int) -> T | Removes element at index preserving order.\n"), "text reexport: " + out)
-      assert_true(str_contains(out, "pub use s::over_at as place_over  // -> fn over_at(x: Int) -> Int | Custom re-export doc.\n"), "text custom reexport doc: " + out)
-      assert_true(str_contains(out, "  fn bare_fn() -> Int\n"), "///| boundary stops prior doc: " + out)
-      assert_true(str_contains(out, "  fn over_at(x: Int) -> Int  // Four edges (left, top, right, bottom).\n"), "blank-line doc: " + out)
-      assert_true(str_contains(out, "  #derive(Eq) val struct Pt { x: Int }  // Value point.\n"), "attr doc: " + out)
-    }
-    Err(e) => abort("doc_packages_render text failed: " + e)
-  }
+  let out2 = doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, [], "", false)
+  assert_true(str_contains(out2, "pub use s::arr_remove as arr_remove  // -> fn arr_remove[T](xs: Array[T], i: Int) -> T | Removes element at index preserving order.\n"), "text reexport: " + out2)
+  assert_true(str_contains(out2, "pub use s::over_at as place_over  // -> fn over_at(x: Int) -> Int | Custom re-export doc.\n"), "text custom reexport doc: " + out2)
+  assert_true(str_contains(out2, "  fn bare_fn() -> Int\n"), "///| boundary stops prior doc: " + out2)
+  assert_true(str_contains(out2, "  fn over_at(x: Int) -> Int  // Four edges (left, top, right, bottom).\n"), "blank-line doc: " + out2)
+  assert_true(str_contains(out2, "  #derive(Eq) val struct Pt { x: Int }  // Value point.\n"), "attr doc: " + out2)
   // 3. Case-insensitive `--filter` matches `target_sig` and `doc`, omitting empty packages
-  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, [], "PRESERVING ORDER", true) {
-    Ok(out) => {
-      assert_true(str_contains(out, "\"name\":\"arr_remove\""), "matched orig: " + out)
-      assert_true(str_contains(out, "\"name\":\"remove_item\""), "matched chained reexport: " + out)
-      assert_true(!str_contains(out, "bare_fn"), "unmatched excluded: " + out)
-    }
-    Err(e) => abort("doc_packages_render --filter failed: " + e)
-  }
-  // 4. Unknown package fails cleanly
-  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, ["no_such_pkg"], "", true) {
-    Ok(out) => abort("unknown package must fail, got: " + out)
-    Err(e) => assert_true(str_contains(e, "unknown package `no_such_pkg`"), "err msg: " + e)
-  }
+  let out3 = doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, [], "PRESERVING ORDER", true)
+  assert_true(str_contains(out3, "\"name\":\"arr_remove\""), "matched orig: " + out3)
+  assert_true(str_contains(out3, "\"name\":\"remove_item\""), "matched chained reexport: " + out3)
+  assert_true(!str_contains(out3, "bare_fn"), "unmatched excluded: " + out3)
 }
 
 ///|
@@ -20803,4 +20786,37 @@ test "frontend hygiene: #no_io rejects fs_mmap_ro/fs_write_atomic_bytes & String
     assert_true(diags_sa[sai].code == "E_ARITY_MISMATCH", json_sa)
     sai = sai + 1
   }
+}
+
+///|
+test "generic Channel::send move allows composite Send+TParam tuple/struct and rejects non-Send component" {
+  let ok_src =
+    #|val struct CauseId { id : Int }
+    #|struct Env[Cmd] { cid : CauseId, cmd : Cmd }
+    #|fn fwd_tuple[Cmd](ch : Channel[(CauseId, Cmd)], cid : CauseId, cmd : Cmd) -> Bool {
+    #|  let pair = (cid, cmd)
+    #|  ch.send(move pair)
+    #|}
+    #|fn fwd_struct[Cmd](ch : Channel[Env[Cmd]], cid : CauseId, cmd : Cmd) -> Bool {
+    #|  let e = Env::{ cid: cid, cmd: cmd }
+    #|  ch.send(move e)
+    #|}
+  let (ok1, j1, d1) = check_one(ok_src)
+  assert_true(ok1 && d1.length() == 0, "composite Send+TParam move must pass: " + j1)
+
+  let bad_src =
+    #|struct MutEnv[Cmd] { mut cid : Int, cmd : Cmd }
+    #|fn bad_arr_tuple[Cmd](ch : Channel[(Array[Int], Cmd)], xs : Array[Int], cmd : Cmd) -> Bool {
+    #|  let pair = (xs, cmd)
+    #|  ch.send(move pair)
+    #|}
+    #|fn bad_mut_struct[Cmd](ch : Channel[MutEnv[Cmd]], cmd : Cmd) -> Bool {
+    #|  let e = MutEnv::{ cid: 1, cmd: cmd }
+    #|  let alias = e
+    #|  let _ = alias
+    #|  ch.send(move e)
+    #|}
+  let (ok2, j2, d2) = check_one(bad_src)
+  assert_true(!ok2 && d2.length() == 2, "non-Send concrete component with TParam must fail: " + j2)
+  assert_true(d2[0].code == "E_NOT_SEND" && d2[1].code == "E_NOT_SEND", j2)
 }

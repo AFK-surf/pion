@@ -9690,6 +9690,47 @@ fn is_mutex_inner_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bo
 
 ///|
 fn is_send_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
+  is_send_ty_impl(tc, t, visiting, false)
+}
+
+///|
+fn ty_contains_tparam(t : Ty) -> Bool {
+  match t {
+    TParam(_) => true
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+      ty_contains_tparam(e)
+    TResult(a, b) | TMap(a, b) => ty_contains_tparam(a) || ty_contains_tparam(b)
+    TTuple(es) | TStruct(_, es) | TEnum(_, es) => {
+      let mut i = 0
+      while i < es.length() {
+        if ty_contains_tparam(es[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      false
+    }
+    TFn(ps, r) => {
+      let mut i = 0
+      while i < ps.length() {
+        if ty_contains_tparam(ps[i]) {
+          return true
+        }
+        i = i + 1
+      }
+      ty_contains_tparam(r)
+    }
+    _ => false
+  }
+}
+
+///|
+fn is_send_ty_impl(
+  tc : TypeChecker,
+  t : Ty,
+  visiting : Array[String],
+  allow_tparam : Bool,
+) -> Bool {
   if visiting.length() > 32 {
     return false
   }
@@ -9703,19 +9744,20 @@ fn is_send_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
     TDynTrait(_) => false
     // Single-threaded handles with unsynchronized control blocks.
     TStrong(_) | TWeak(_) => false
-    TParam(_) => false
-    TImmArray(e) => is_send_ty(tc, e, visiting)
-    TOption(e) => is_send_ty(tc, e, visiting)
+    TParam(_) => allow_tparam
+    TImmArray(e) => is_send_ty_impl(tc, e, visiting, allow_tparam)
+    TOption(e) => is_send_ty_impl(tc, e, visiting, allow_tparam)
     TResult(ok, err) =>
-      is_send_ty(tc, ok, visiting) && is_send_ty(tc, err, visiting)
-    TChannel(e) => is_send_ty(tc, e, visiting)
+      is_send_ty_impl(tc, ok, visiting, allow_tparam) &&
+      is_send_ty_impl(tc, err, visiting, allow_tparam)
+    TChannel(e) => is_send_ty_impl(tc, e, visiting, allow_tparam)
     TMutex(e) =>
-      is_send_ty(tc, e, visiting) || is_mutex_inner_send(tc, e, visiting)
+      is_send_ty_impl(tc, e, visiting, allow_tparam) || is_mutex_inner_send(tc, e, visiting)
     TFn(_, _) => false
     TTuple(elems) => {
       let mut i = 0
       while i < elems.length() {
-        if !is_send_ty(tc, elems[i], visiting) {
+        if !is_send_ty_impl(tc, elems[i], visiting, allow_tparam) {
           return false
         }
         i = i + 1
@@ -9739,7 +9781,7 @@ fn is_send_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
               return false
             }
             let fty = subst_ty(sinfo.field_tys[i], subst)
-            if !is_send_ty(tc, fty, next_vis) {
+            if !is_send_ty_impl(tc, fty, next_vis, allow_tparam) {
               return false
             }
             i = i + 1
@@ -9765,7 +9807,7 @@ fn is_send_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
             let mut fi = 0
             while fi < v.field_tys.length() {
               let fty = subst_ty(v.field_tys[fi], subst)
-              if !is_send_ty(tc, fty, next_vis) {
+              if !is_send_ty_impl(tc, fty, next_vis, allow_tparam) {
                 return false
               }
               fi = fi + 1
@@ -25258,7 +25300,9 @@ fn check_method_call(
             )
           }
           let is_allowed_move = move_ident_name.length() > 0 &&
-            (move_was_unique || move_was_send_clo || (match aty { TParam(_) => true; _ => false }))
+            (move_was_unique ||
+              move_was_send_clo ||
+              (ty_contains_tparam(aty) && is_send_ty_impl(tc, aty, [], true)))
           if !check_cross_class(tc, expr_cross_class(tc, env, arg, ty_fill_unresolved(aty, elem)), aty, expr_span(arg), "cannot send this value over `Channel`") &&
             !is_allowed_move &&
             !is_send_ty(tc, aty, []) {

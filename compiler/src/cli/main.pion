@@ -34666,6 +34666,7 @@ fn drv_run_doc_cmd(
   let pkg_ids : Array[String] = []
   let pkg_dep_aliases : Array[Array[String]] = []
   let pkg_dep_targets : Array[Array[String]] = []
+  let pkg_selected : Array[Bool] = []
   let file_sources : Map[String, String] = Map::new()
   let diags : Array[Diagnostic] = []
   let mut handled_ws = false
@@ -34684,11 +34685,13 @@ fn drv_run_doc_cmd(
           Ok(v) => v
         }
         let needed : Array[Bool] = []
+        let chosen : Array[Bool] = []
         let id_to_ni : Map[String, Int] = Map::new()
         let mut ni = 0
         while ni < nodes.length() {
           id_to_ni.set(nodes[ni].name, ni)
           needed.push(pkg_filters.length() == 0)
+          chosen.push(pkg_filters.length() == 0)
           ni = ni + 1
         }
         if pkg_filters.length() > 0 {
@@ -34700,12 +34703,18 @@ fn drv_run_doc_cmd(
             while ni < nodes.length() {
               if nodes[ni].declared_name == pf || nodes[ni].name == pf {
                 needed[ni] = true
+                chosen[ni] = true
                 matched = true
               }
               ni = ni + 1
             }
             if !matched {
-              return drv_cmd_fail(world, as_json, "unknown package `" + pf + "`")
+              return drv_cmd_fail_code(
+                world,
+                as_json,
+                "E_UNKNOWN_PACKAGE",
+                "unknown package `" + pf + "`",
+              )
             }
             fi = fi + 1
           }
@@ -34749,6 +34758,7 @@ fn drv_run_doc_cmd(
             pkg_ids.push(node.name)
             pkg_dep_aliases.push(node.dep_aliases)
             pkg_dep_targets.push(node.deps)
+            pkg_selected.push(chosen[ni])
           }
           ni = ni + 1
         }
@@ -34762,6 +34772,20 @@ fn drv_run_doc_cmd(
         return drv_cmd_fail(world, as_json, msg)
       }
       Ok(loaded) => {
+        if pkg_filters.length() > 0 {
+          let mut fi = 0
+          while fi < pkg_filters.length() {
+            if pkg_filters[fi] != loaded.pkg_name {
+              return drv_cmd_fail_code(
+                world,
+                as_json,
+                "E_UNKNOWN_PACKAGE",
+                "unknown package `" + pkg_filters[fi] + "`",
+              )
+            }
+            fi = fi + 1
+          }
+        }
         let (pkg, pd) = parse_package_with_diagnostics(
           loaded.pkg_name,
           loaded.paths,
@@ -34778,6 +34802,7 @@ fn drv_run_doc_cmd(
           si = si + 1
         }
         pkgs.push(pkg)
+        pkg_selected.push(true)
       }
     }
   }
@@ -34785,26 +34810,22 @@ fn drv_run_doc_cmd(
     io_println(world, check_result_to_json(diags))
     return 1
   }
-  match doc_packages_render(
+  let out = doc_packages_render(
     pkgs,
     pkg_ids,
     pkg_dep_aliases,
     pkg_dep_targets,
     file_sources,
-    pkg_filters,
+    pkg_selected,
     sym_filter,
     as_json,
-  ) {
-    Err(msg) => drv_cmd_fail(world, as_json, msg)
-    Ok(out) => {
-      if as_json {
-        io_println(world, out)
-      } else {
-        io_print(world, out)
-      }
-      0
-    }
+  )
+  if as_json {
+    io_println(world, out)
+  } else {
+    io_print(world, out)
   }
+  0
 }
 
 ///|
@@ -44878,7 +44899,7 @@ fn drv_main_dispatch(world : World) -> Int {
       if args[i] == "--json" {
         as_json = true
       } else if args[i] == "-p" || args[i] == "--pkg" || args[i] == "--package" {
-        if i + 1 >= args.length() {
+        if i + 1 >= args.length() || drv_starts_with(args[i + 1], "-") {
           return drv_cmd_fail(world, as_json, args[i] + " requires a value")
         }
         pkg_filters.push(args[i + 1])
@@ -44890,7 +44911,7 @@ fn drv_main_dispatch(world : World) -> Int {
       } else if drv_starts_with(args[i], "--package=") {
         pkg_filters.push(slice_str(args[i], 10, args[i].length()))
       } else if args[i] == "--filter" {
-        if i + 1 >= args.length() {
+        if i + 1 >= args.length() || drv_starts_with(args[i + 1], "-") {
           return drv_cmd_fail(world, as_json, "--filter requires a value")
         }
         sym_filter = args[i + 1]
