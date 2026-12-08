@@ -210,9 +210,9 @@ static void test_simd_p75b_no_fma_golden(void) {
         float want = unfused_fma_f32(orig_d[i], alpha, buf_a[i]);
         assert(f32_bits(buf_d[i]) == f32_bits(want));
     }
-    int32_t lens[39];
+    int32_t lens[80];
     int32_t nlens = 0;
-    for (int32_t k = 0; k <= 35; k++) lens[nlens++] = k;
+    for (int32_t k = 0; k <= 70; k++) lens[nlens++] = k;
     lens[nlens++] = 1025; lens[nlens++] = 1026; lens[nlens++] = 1027;
     for (int32_t li = 0; li < nlens; li++) {
         int32_t cur = lens[li];
@@ -233,34 +233,63 @@ static void test_simd_p75b_no_fma_golden(void) {
                 assert(f32_bits(buf_d[i]) == f32_bits(wv));
             }
         }
-#if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         float d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
-        float m[4] = {0, 0, 0, 0}, a[4] = {0, 0, 0, 0};
-        int32_t cur4 = cur & ~3, cur8 = cur & ~7;
-        for (int32_t i = 0; i < cur8; i += 8) {
+        float d2[4] = {0, 0, 0, 0}, d3[4] = {0, 0, 0, 0};
+        float m0[4] = {0, 0, 0, 0}, m1[4] = {0, 0, 0, 0};
+        float a0[4] = {0, 0, 0, 0}, a1[4] = {0, 0, 0, 0};
+        int32_t cur4 = cur & ~3, cur8 = cur & ~7, cur16 = cur & ~15;
+        for (int32_t i = 0; i < cur16; i += 16) {
             for (int32_t j = 0; j < 4; j++) {
                 d0[j] = unfused_fma_f32(d0[j], orig_d[i + j], buf_a[i + j]);
                 d1[j] = unfused_fma_f32(d1[j], orig_d[i + 4 + j], buf_a[i + 4 + j]);
+                d2[j] = unfused_fma_f32(d2[j], orig_d[i + 8 + j], buf_a[i + 8 + j]);
+                d3[j] = unfused_fma_f32(d3[j], orig_d[i + 12 + j], buf_a[i + 12 + j]);
+            }
+        }
+        if (cur16 < cur8) {
+            for (int32_t j = 0; j < 4; j++) {
+                d0[j] = unfused_fma_f32(d0[j], orig_d[cur16 + j], buf_a[cur16 + j]);
+                d1[j] = unfused_fma_f32(d1[j], orig_d[cur16 + 4 + j], buf_a[cur16 + 4 + j]);
             }
         }
         if (cur8 < cur4) {
-            for (int32_t j = 0; j < 4; j++)
-                d0[j] = unfused_fma_f32(d0[j], orig_d[cur8 + j], buf_a[cur8 + j]);
-        }
-        for (int32_t j = 0; j < 4; j++) d0[j] = d0[j] + d1[j];
-        for (int32_t i = 0; i < cur4; i += 4) {
             for (int32_t j = 0; j < 4; j++) {
-                volatile float mv = orig_d[i + j] * buf_a[i + j];
-                m[j] = unfused_fma_f32(m[j], mv, buf_b[i + j]);
-                float av = unfused_fma_f32(orig_d[i + j], alpha, buf_a[i + j]);
-                a[j] = unfused_fma_f32(a[j], av, buf_b[i + j]);
+                d0[j] = unfused_fma_f32(d0[j], orig_d[cur8 + j], buf_a[cur8 + j]);
             }
+        }
+        for (int32_t i = 0; i < cur8; i += 8) {
+            for (int32_t j = 0; j < 4; j++) {
+                volatile float mv0 = orig_d[i + j] * buf_a[i + j];
+                volatile float mv1 = orig_d[i + 4 + j] * buf_a[i + 4 + j];
+                m0[j] = unfused_fma_f32(m0[j], mv0, buf_b[i + j]);
+                m1[j] = unfused_fma_f32(m1[j], mv1, buf_b[i + 4 + j]);
+                float av0 = unfused_fma_f32(orig_d[i + j], alpha, buf_a[i + j]);
+                float av1 = unfused_fma_f32(orig_d[i + 4 + j], alpha, buf_a[i + 4 + j]);
+                a0[j] = unfused_fma_f32(a0[j], av0, buf_b[i + j]);
+                a1[j] = unfused_fma_f32(a1[j], av1, buf_b[i + 4 + j]);
+            }
+        }
+        if (cur8 < cur4) {
+            for (int32_t j = 0; j < 4; j++) {
+                volatile float mv = orig_d[cur8 + j] * buf_a[cur8 + j];
+                m0[j] = unfused_fma_f32(m0[j], mv, buf_b[cur8 + j]);
+                float av = unfused_fma_f32(orig_d[cur8 + j], alpha, buf_a[cur8 + j]);
+                a0[j] = unfused_fma_f32(a0[j], av, buf_b[cur8 + j]);
+            }
+        }
+        for (int32_t j = 0; j < 4; j++) {
+            volatile float d02 = d0[j] + d2[j];
+            volatile float d13 = d1[j] + d3[j];
+            d0[j] = d02 + d13;
+            m0[j] = m0[j] + m1[j];
+            a0[j] = a0[j] + a1[j];
         }
         volatile float dl = d0[0] + d0[1], dr = d0[2] + d0[3];
         float want_dot = dl + dr;
-        volatile float ml = m[0] + m[1], mr = m[2] + m[3];
+        volatile float ml = m0[0] + m0[1], mr = m0[2] + m0[3];
         float want_mdot = ml + mr;
-        volatile float al = a[0] + a[1], ar = a[2] + a[3];
+        volatile float al = a0[0] + a0[1], ar = a0[2] + a0[3];
         float want_adot = al + ar;
         for (int32_t i = cur4; i < cur; i++) {
             want_dot = unfused_fma_f32(want_dot, orig_d[i], buf_a[i]);
@@ -304,15 +333,35 @@ static void test_simd_p75b_no_fma_golden(void) {
     const float xs = 0.031793f;
     pion_simd_i8_mv(&ao, 0, &aw, 0, 0, &ax, 0, &asc, 0, xs, rows, cols);
     for (int32_t r = 0; r < rows; r++) {
-        int32_t head = 0, tail = 0;
-        for (int32_t c = 0; c < 16; c++) head += (int32_t)pw[r * cols + c] * (int32_t)px[c];
-        for (int32_t c = 16; c < cols; c++) tail += (int32_t)pw[r * cols + c] * (int32_t)px[c];
+        int32_t total = 0;
+        for (int32_t c = 0; c < cols; c++) total += (int32_t)pw[r * cols + c] * (int32_t)px[c];
         volatile float s = psc[r] * xs;
-        volatile float h_f = (float)head * s;
-        volatile float t_f = (float)tail * s;
-        float want_split = h_f + t_f;
-        float want_whole = (float)(head + tail) * s;
-        assert(f32_bits(po[r]) == f32_bits(want_split) || f32_bits(po[r]) == f32_bits(want_whole));
+        float want_whole = (float)total * s;
+        assert(f32_bits(po[r]) == f32_bits(want_whole));
+    }
+    /* Exhaustive bit-exact single-rounding matvec parity over rows=1..9, cols=0..40. */
+    float po9[9], psc9[9];
+    int8_t pw9[9 * 40], px40[40];
+    for (int32_t c = 0; c < 40; c++) px40[c] = (int8_t)(((c * 37 + 11) % 251) - 125);
+    for (int32_t r = 0; r < 9; r++) {
+        psc9[r] = 0.007193f * (float)(r + 1);
+        for (int32_t c = 0; c < 40; c++) pw9[r * 40 + c] = (int8_t)(((r * 53 + c * 29 + 7) % 241) - 120);
+    }
+    for (int32_t rr = 1; rr <= 9; rr++) {
+        for (int32_t cc = 0; cc <= 40; cc++) {
+            PionArray ao9 = make_arr((uint8_t *)po9, rr, 4);
+            PionArray aw9 = make_arr((uint8_t *)pw9, rr * cc, 1);
+            PionArray ax9 = make_arr((uint8_t *)px40, cc, 1);
+            PionArray asc9 = make_arr((uint8_t *)psc9, rr, 4);
+            pion_simd_i8_mv(&ao9, 0, &aw9, 0, 0, &ax9, 0, &asc9, 0, xs, rr, cc);
+            for (int32_t r = 0; r < rr; r++) {
+                int32_t total = 0;
+                for (int32_t c = 0; c < cc; c++) total += (int32_t)pw9[r * cc + c] * (int32_t)px40[c];
+                volatile float s = psc9[r] * xs;
+                float want = (float)total * s;
+                assert(f32_bits(po9[r]) == f32_bits(want));
+            }
+        }
     }
     pion_simd_i8_mv(&ao, 0, &bw, 1, 0, &ax, 0, &asc, 0, xs, rows, 0);
     for (int32_t r = 0; r < rows; r++) assert(f32_bits(po[r]) == 0u);

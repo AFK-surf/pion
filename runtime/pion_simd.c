@@ -502,7 +502,6 @@ static inline void pion_over_solid_mask_rgba8_sse2(
     for (; i + 4 <= n; i += 4, pd += 16, pm += 4) {
         uint32_t m4;
         memcpy(&m4, pm, 4u);
-        if (__builtin_expect(m4 == 0u, 0)) continue;
         __m128i mlo, mhi;
         pion_sse2_unpack_mask4(m4, zero, &mlo, &mhi);
         __m128i klo = _mm_sub_epi16(v255, _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(vsa16, mlo), v255), 8));
@@ -530,7 +529,6 @@ static inline void pion_over_mask_rgba8_sse2(
     for (; i + 4 <= n; i += 4, pd += 16, ps += 16, pm += 4) {
         uint32_t m4;
         memcpy(&m4, pm, 4u);
-        if (__builtin_expect(m4 == 0u, 0)) continue;
         __m128i mlo, mhi;
         pion_sse2_unpack_mask4(m4, zero, &mlo, &mhi);
         __m128i vs = _mm_loadu_si128((const __m128i *)ps);
@@ -643,11 +641,7 @@ static void pion_over_solid_mask_rgba8_avx2(
     __m256i v255 = _mm256_set1_epi16(255);
     int32_t i = 0;
     for (; i + 8 <= n; i += 8, pd += 32, pm += 8) {
-        uint64_t m8;
-        memcpy(&m8, pm, 8u);
-        if (__builtin_expect(m8 == 0ull, 0)) continue;
-        __m256i vm_raw = _mm256_set1_epi64x((long long)m8);
-        __m256i vm8 = _mm256_shuffle_epi8(vm_raw, shuf_m);
+        __m256i vm8 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)pm)), shuf_m);
         __m256i mlo = _mm256_unpacklo_epi8(vm8, zero);
         __m256i mhi = _mm256_unpackhi_epi8(vm8, zero);
         __m256i klo = _mm256_sub_epi16(v255, _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsa16, mlo), v255), 8));
@@ -682,10 +676,7 @@ static void pion_over_mask_rgba8_avx2(
     __m256i v255 = _mm256_set1_epi16(255);
     int32_t i = 0;
     for (; i + 8 <= n; i += 8, pd += 32, ps += 32, pm += 8) {
-        uint64_t m8;
-        memcpy(&m8, pm, 8u);
-        if (__builtin_expect(m8 == 0ull, 0)) continue;
-        __m256i vm8 = _mm256_shuffle_epi8(_mm256_set1_epi64x((long long)m8), shuf_m);
+        __m256i vm8 = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i *)pm)), shuf_m);
         __m256i vs = _mm256_loadu_si256((const __m256i *)ps);
         __m256i vd = _mm256_loadu_si256((const __m256i *)pd);
         __m256i vsa8 = _mm256_shuffle_epi8(vs, shuf_a);
@@ -855,12 +846,10 @@ static PION_SIMD_NOINLINE int32_t pion_dot_i8_scalar(const int8_t *a, const int8
 }
 
 #if defined(PION_SIMD_NEON) || defined(PION_SIMD_SSE2)
-static PION_SIMD_NOINLINE void pion_matvec_i8_tail4(
-    float *out, const int8_t *w0, const int8_t *x, const float *sc,
-    float x_scale, int32_t cols, int32_t k) {
+static PION_SIMD_NOINLINE void pion_matvec_i8_tail4_i32(
+    int32_t t[4], const int8_t *w0, const int8_t *x, int32_t cols, int32_t k) {
     for (int j = 0; j < 4; j++) {
-        int32_t sv = pion_dot_i8_scalar(w0 + (size_t)j * (size_t)cols + k, x + k, cols - k);
-        out[j] += (float)sv * (sc[j] * x_scale);
+        t[j] = pion_dot_i8_scalar(w0 + (size_t)j * (size_t)cols + k, x + k, cols - k);
     }
 }
 #endif
@@ -951,8 +940,12 @@ static PION_SIMD_NOINLINE void pion_matvec_i8_sdot(
         int32x4_t a2 = vaddq_s32(a2a, a2b);
         int32x4_t a3 = vaddq_s32(a3a, a3b);
         int32x4_t sum4 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+        if (c16 < cols) {
+            int32_t t[4];
+            pion_matvec_i8_tail4_i32(t, w0, x, cols, c16);
+            sum4 = vaddq_s32(sum4, vld1q_s32(t));
+        }
         vst1q_f32(out + r, vmulq_f32(vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(sc + r), vxs)));
-        if (c16 < cols) pion_matvec_i8_tail4(out + r, w0, x, sc + r, x_scale, cols, c16);
     }
     for (; r < rows; r++, w0 += cols) {
         out[r] = (float)pion_dot_i8_sdot(w0, x, cols) * (sc[r] * x_scale);
@@ -1007,8 +1000,12 @@ static PION_SIMD_NOINLINE void pion_matvec_i8_neon(
             a3 = vpadalq_s16(a3, vmull_s8(vget_high_s8(r3), vx_hi));
         }
         int32x4_t sum4 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+        if (c16 < cols) {
+            int32_t t[4];
+            pion_matvec_i8_tail4_i32(t, w0, x, cols, c16);
+            sum4 = vaddq_s32(sum4, vld1q_s32(t));
+        }
         vst1q_f32(out + r, vmulq_f32(vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(sc + r), vxs)));
-        if (c16 < cols) pion_matvec_i8_tail4(out + r, w0, x, sc + r, x_scale, cols, c16);
     }
     for (; r < rows; r++, w0 += cols) {
         out[r] = (float)pion_dot_i8_neon(w0, x, cols) * (sc[r] * x_scale);
@@ -1116,8 +1113,12 @@ static PION_SIMD_NOINLINE void pion_matvec_i8_avx2(
         }
         __m256i t2 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
         __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(t2), _mm256_extracti128_si256(t2, 1));
+        if (c16 < cols) {
+            int32_t t[4];
+            pion_matvec_i8_tail4_i32(t, w0, x, cols, c16);
+            sum4 = _mm_add_epi32(sum4, _mm_loadu_si128((const __m128i *)t));
+        }
         _mm_storeu_ps(out + r, _mm_mul_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(_mm_loadu_ps(sc + r), vxs)));
-        if (c16 < cols) pion_matvec_i8_tail4(out + r, w0, x, sc + r, x_scale, cols, c16);
     }
     for (; r < rows; r++, w0 += cols) {
         out[r] = (float)pion_dot_i8_avx2(w0, x, cols) * (sc[r] * x_scale);
@@ -1188,8 +1189,12 @@ static PION_SIMD_NOINLINE void pion_matvec_i8_sse2(
         __m128i s01 = _mm_add_epi32(t0, t1);
         __m128i s23 = _mm_add_epi32(t2, t3);
         __m128i sum4 = _mm_add_epi32(_mm_unpacklo_epi64(s01, s23), _mm_unpackhi_epi64(s01, s23));
+        if (c16 < cols) {
+            int32_t t[4];
+            pion_matvec_i8_tail4_i32(t, w0, x, cols, c16);
+            sum4 = _mm_add_epi32(sum4, _mm_loadu_si128((const __m128i *)t));
+        }
         _mm_storeu_ps(out + r, _mm_mul_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(_mm_loadu_ps(sc + r), vxs)));
-        if (c16 < cols) pion_matvec_i8_tail4(out + r, w0, x, sc + r, x_scale, cols, c16);
     }
     for (; r < rows; r++, w0 += cols) {
         out[r] = (float)pion_dot_i8_sse2(w0, x, cols) * (sc[r] * x_scale);
@@ -1272,23 +1277,19 @@ static PION_SIMD_NOINLINE float pion_simd_f32_tail(
 }
 
 #if defined(PION_SIMD_NEON) || defined(PION_SIMD_SSE2)
-/* Exact forward-overlap guard (and bidirectional pd/pb overlap for fused op 5/6)
- * so SIMD matches scalar element-by-element order and Wasm32 +simd128 parity. */
+/* Exact partial-overlap guard (p1 != p2 && |p1 - p2| < len * 4) matching
+ * Wasm32 +simd128 (wsimd_emit_partial_overlap_i32) so overlapping write ops
+ * fall back to identical element-by-element scalar order on every backend. */
 static inline int pion_f32_has_overlap(
-    const float *pd, const float *pa, const float *pb, int32_t op, int32_t step_elems) {
+    const float *pd, const float *pa, const float *pb, int32_t op, int32_t len) {
     if (op == 0) return 0;
     uintptr_t ud = (uintptr_t)pd;
-    uintptr_t span = (uintptr_t)(uint32_t)step_elems * sizeof(float);
-    uintptr_t da = ud - (uintptr_t)pa;
-    if (da > 0u && da < span) return 1;
+    uintptr_t nb = (uintptr_t)(uint32_t)len * sizeof(float);
+    uintptr_t ua = (uintptr_t)pa;
+    if (ud != ua && ((uintptr_t)(ud - ua) < nb || (uintptr_t)(ua - ud) < nb)) return 1;
     if (pb) {
         uintptr_t ub = (uintptr_t)pb;
-        uintptr_t db = ud - ub;
-        if (db > 0u && db < span) return 1;
-        if (op >= 5) {
-            uintptr_t db_rev = ub - ud;
-            if (db_rev > 0u && db_rev < span) return 1;
-        }
+        if (ud != ub && ((uintptr_t)(ud - ub) < nb || (uintptr_t)(ub - ud) < nb)) return 1;
     }
     return 0;
 }
@@ -1298,30 +1299,29 @@ static inline int pion_f32_has_overlap(
 __attribute__((target("avx2")))
 static PION_SIMD_NOINLINE float pion_simd_f32_avx2(
     float *pd, const float *pa, const float *pb, int32_t len, float s, int32_t op) {
-    if (pion_f32_has_overlap(pd, pa, pb, op, 16)) {
-        return pion_simd_f32_tail(pd, pa, pb, 0, len, s, op, 0.0f);
-    }
     int32_t i = 0;
     int32_t n16 = len & ~15;
     int32_t n8 = len & ~7;
+    int32_t n4 = len & ~3;
     __m256 vs = _mm256_set1_ps(s);
     __m256 acc0 = _mm256_setzero_ps();
     __m256 acc1 = _mm256_setzero_ps();
+    __m128 lo_tail = _mm_setzero_ps();
     if (op == 0) {
-        __m256 acc2 = _mm256_setzero_ps();
-        __m256 acc3 = _mm256_setzero_ps();
-        int32_t n32 = len & ~31;
-        for (; i < n32; i += 32) {
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(pd + i),      _mm256_loadu_ps(pa + i)));
-            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(pd + i + 8),  _mm256_loadu_ps(pa + i + 8)));
-            acc2 = _mm256_add_ps(acc2, _mm256_mul_ps(_mm256_loadu_ps(pd + i + 16), _mm256_loadu_ps(pa + i + 16)));
-            acc3 = _mm256_add_ps(acc3, _mm256_mul_ps(_mm256_loadu_ps(pd + i + 24), _mm256_loadu_ps(pa + i + 24)));
+        /* 2x8 AVX2 accumulators: ymm0=[a0,a1], ymm1=[a2,a3]; bit-for-bit identical
+         * to canonical 4x4 (a0+a2)+(a1+a3) tree on NEON, SSE2, and Wasm32 +simd128. */
+        for (; i < n16; i += 16) {
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(pd + i),     _mm256_loadu_ps(pa + i)));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(pd + i + 8), _mm256_loadu_ps(pa + i + 8)));
         }
-        for (; i < n8; i += 8) {
+        if (i < n8) {
             acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(pd + i), _mm256_loadu_ps(pa + i)));
+            i += 8;
         }
-        acc0 = _mm256_add_ps(acc0, acc2);
-        acc1 = _mm256_add_ps(acc1, acc3);
+        if (i < n4) {
+            lo_tail = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i));
+            i += 4;
+        }
     } else if (op == 1) {
         for (; i < n16; i += 16) {
             __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(pd + i), _mm256_mul_ps(vs, _mm256_loadu_ps(pa + i)));
@@ -1367,42 +1367,45 @@ static PION_SIMD_NOINLINE float pion_simd_f32_avx2(
             i += 8;
         }
     } else if (op == 5) {
-        for (; i < n16; i += 16) {
-            __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(pd + i), _mm256_loadu_ps(pa + i));
-            _mm256_storeu_ps(pd + i, v0);
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(v0, _mm256_loadu_ps(pb + i)));
-            __m256 v1 = _mm256_mul_ps(_mm256_loadu_ps(pd + i + 8), _mm256_loadu_ps(pa + i + 8));
-            _mm256_storeu_ps(pd + i + 8, v1);
-            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(v1, _mm256_loadu_ps(pb + i + 8)));
+        /* 1x8 AVX2 accumulator: ymm0=[a0,a1], bit-for-bit identical to canonical 2x4 tree. */
+        for (; i < n8; i += 8) {
+            __m256 v = _mm256_mul_ps(_mm256_loadu_ps(pd + i), _mm256_loadu_ps(pa + i));
+            _mm256_storeu_ps(pd + i, v);
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(v, _mm256_loadu_ps(pb + i)));
         }
-        if (i < n8) {
-            __m256 v0 = _mm256_mul_ps(_mm256_loadu_ps(pd + i), _mm256_loadu_ps(pa + i));
-            _mm256_storeu_ps(pd + i, v0);
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(v0, _mm256_loadu_ps(pb + i)));
-            i += 8;
+        if (i < n4) {
+            __m128 v = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i));
+            _mm_storeu_ps(pd + i, v);
+            lo_tail = _mm_mul_ps(v, _mm_loadu_ps(pb + i));
+            i += 4;
         }
     } else {
-        for (; i < n16; i += 16) {
-            __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(pd + i), _mm256_mul_ps(vs, _mm256_loadu_ps(pa + i)));
-            _mm256_storeu_ps(pd + i, v0);
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(v0, _mm256_loadu_ps(pb + i)));
-            __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(pd + i + 8), _mm256_mul_ps(vs, _mm256_loadu_ps(pa + i + 8)));
-            _mm256_storeu_ps(pd + i + 8, v1);
-            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(v1, _mm256_loadu_ps(pb + i + 8)));
+        for (; i < n8; i += 8) {
+            __m256 v = _mm256_add_ps(_mm256_loadu_ps(pd + i), _mm256_mul_ps(vs, _mm256_loadu_ps(pa + i)));
+            _mm256_storeu_ps(pd + i, v);
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(v, _mm256_loadu_ps(pb + i)));
         }
-        if (i < n8) {
-            __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(pd + i), _mm256_mul_ps(vs, _mm256_loadu_ps(pa + i)));
-            _mm256_storeu_ps(pd + i, v0);
-            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(v0, _mm256_loadu_ps(pb + i)));
-            i += 8;
+        if (i < n4) {
+            __m128 vs4 = _mm_set1_ps(s);
+            __m128 v = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs4, _mm_loadu_ps(pa + i)));
+            _mm_storeu_ps(pd + i, v);
+            lo_tail = _mm_mul_ps(v, _mm_loadu_ps(pb + i));
+            i += 4;
         }
     }
     float sum = 0.0f;
     if (op == 0 || op >= 5) {
-        __m256 acc = _mm256_add_ps(acc0, acc1);
-        __m128 lo = _mm256_castps256_ps128(acc);
-        __m128 hi = _mm256_extractf128_ps(acc, 1);
-        __m128 s4 = _mm_add_ps(lo, hi);
+        __m128 a0 = _mm256_castps256_ps128(acc0);
+        __m128 a1 = _mm256_extractf128_ps(acc0, 1);
+        if (n8 < n4) a0 = _mm_add_ps(a0, lo_tail);
+        __m128 s4;
+        if (op == 0) {
+            __m128 a2 = _mm256_castps256_ps128(acc1);
+            __m128 a3 = _mm256_extractf128_ps(acc1, 1);
+            s4 = _mm_add_ps(_mm_add_ps(a0, a2), _mm_add_ps(a1, a3));
+        } else {
+            s4 = _mm_add_ps(a0, a1);
+        }
         __m128 sh1 = _mm_shuffle_ps(s4, s4, _MM_SHUFFLE(2, 3, 0, 1));
         __m128 p01_23 = _mm_add_ps(s4, sh1);
         sum = _mm_cvtss_f32(_mm_add_ss(p01_23, _mm_movehl_ps(p01_23, p01_23)));
@@ -1417,17 +1420,18 @@ static float pion_simd_f32_kernel(
     int32_t len, float s, int32_t op) {
     int32_t i = 0;
     float sum = 0.0f;
+#if defined(PION_SIMD_NEON) || defined(PION_SIMD_SSE2)
+    if (pion_f32_has_overlap(pd, pa, pb, op, len)) {
+        return pion_simd_f32_tail(pd, pa, pb, 0, len, s, op, 0.0f);
+    }
 #if defined(PION_SIMD_AVX2_RUNTIME)
     if (len >= 8 && pion_has_avx2()) {
         return pion_simd_f32_avx2(pd, pa, pb, len, s, op);
     }
 #endif
-#if defined(PION_SIMD_NEON) || defined(PION_SIMD_SSE2)
-    if (pion_f32_has_overlap(pd, pa, pb, op, 8)) {
-        return pion_simd_f32_tail(pd, pa, pb, 0, len, s, op, 0.0f);
-    }
     int32_t n4 = len & ~3;
     int32_t n8 = len & ~7;
+    int32_t n16 = len & ~15;
 #if defined(PION_SIMD_NEON)
     float32x4_t vs = vdupq_n_f32(s);
     float32x4_t acc = vdupq_n_f32(0.0f);
@@ -1435,15 +1439,20 @@ static float pion_simd_f32_kernel(
     if (op == 0) {
         float32x4_t acc2 = vdupq_n_f32(0.0f);
         float32x4_t acc3 = vdupq_n_f32(0.0f);
-        int32_t n16 = len & ~15;
         for (; i < n16; i += 16) {
             acc  = vaddq_f32(acc,  vmulq_f32(vld1q_f32(pd + i),      vld1q_f32(pa + i)));
             acc1 = vaddq_f32(acc1, vmulq_f32(vld1q_f32(pd + i + 4),  vld1q_f32(pa + i + 4)));
             acc2 = vaddq_f32(acc2, vmulq_f32(vld1q_f32(pd + i + 8),  vld1q_f32(pa + i + 8)));
             acc3 = vaddq_f32(acc3, vmulq_f32(vld1q_f32(pd + i + 12), vld1q_f32(pa + i + 12)));
         }
-        for (; i < n4; i += 4) {
+        if (i < n8) {
+            acc  = vaddq_f32(acc,  vmulq_f32(vld1q_f32(pd + i),     vld1q_f32(pa + i)));
+            acc1 = vaddq_f32(acc1, vmulq_f32(vld1q_f32(pd + i + 4), vld1q_f32(pa + i + 4)));
+            i += 8;
+        }
+        if (i < n4) {
             acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i)));
+            i += 4;
         }
         acc = vaddq_f32(acc, acc2);
         acc1 = vaddq_f32(acc1, acc3);
@@ -1512,7 +1521,7 @@ static float pion_simd_f32_kernel(
     }
     if (op == 0 || op >= 5) {
         acc = vaddq_f32(acc, acc1);
-        /* Match x86_64 SSE2 and Wasm32 +simd128 exact (lane0+lane1)+(lane2+lane3) order. */
+        /* Match x86_64 AVX2/SSE2 and Wasm32 +simd128 exact (lane0+lane1)+(lane2+lane3) order. */
         float32x2_t hp = vpadd_f32(vget_low_f32(acc), vget_high_f32(acc));
         sum = vget_lane_f32(hp, 0) + vget_lane_f32(hp, 1);
     }
@@ -1521,19 +1530,54 @@ static float pion_simd_f32_kernel(
     __m128 acc = _mm_setzero_ps();
     __m128 acc1 = _mm_setzero_ps();
     if (op == 0) {
-        for (; i < n8; i += 8) {
-            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)));
+        __m128 acc2 = _mm_setzero_ps();
+        __m128 acc3 = _mm_setzero_ps();
+        for (; i < n16; i += 16) {
+            acc  = _mm_add_ps(acc,  _mm_mul_ps(_mm_loadu_ps(pd + i),      _mm_loadu_ps(pa + i)));
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(pd + i + 4),  _mm_loadu_ps(pa + i + 4)));
+            acc2 = _mm_add_ps(acc2, _mm_mul_ps(_mm_loadu_ps(pd + i + 8),  _mm_loadu_ps(pa + i + 8)));
+            acc3 = _mm_add_ps(acc3, _mm_mul_ps(_mm_loadu_ps(pd + i + 12), _mm_loadu_ps(pa + i + 12)));
+        }
+        if (i < n8) {
+            acc  = _mm_add_ps(acc,  _mm_mul_ps(_mm_loadu_ps(pd + i),     _mm_loadu_ps(pa + i)));
             acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(pd + i + 4), _mm_loadu_ps(pa + i + 4)));
+            i += 8;
         }
         if (i < n4) { acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); i += 4; }
+        acc = _mm_add_ps(acc, acc2);
+        acc1 = _mm_add_ps(acc1, acc3);
     } else if (op == 1) {
-        for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i))));
+        for (; i < n8; i += 8) {
+            __m128 v0 = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)));
+            __m128 v1 = _mm_add_ps(_mm_loadu_ps(pd + i + 4), _mm_mul_ps(vs, _mm_loadu_ps(pa + i + 4)));
+            _mm_storeu_ps(pd + i, v0);
+            _mm_storeu_ps(pd + i + 4, v1);
+        }
+        if (i < n4) { _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)))); i += 4; }
     } else if (op == 2) {
-        for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i)));
+        for (; i < n8; i += 8) {
+            __m128 v0 = _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i));
+            __m128 v1 = _mm_mul_ps(_mm_loadu_ps(pa + i + 4), _mm_loadu_ps(pb + i + 4));
+            _mm_storeu_ps(pd + i, v0);
+            _mm_storeu_ps(pd + i + 4, v1);
+        }
+        if (i < n4) { _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); i += 4; }
     } else if (op == 3) {
-        for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i)));
+        for (; i < n8; i += 8) {
+            __m128 v0 = _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i));
+            __m128 v1 = _mm_add_ps(_mm_loadu_ps(pa + i + 4), _mm_loadu_ps(pb + i + 4));
+            _mm_storeu_ps(pd + i, v0);
+            _mm_storeu_ps(pd + i + 4, v1);
+        }
+        if (i < n4) { _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); i += 4; }
     } else if (op == 4) {
-        for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs));
+        for (; i < n8; i += 8) {
+            __m128 v0 = _mm_mul_ps(_mm_loadu_ps(pa + i), vs);
+            __m128 v1 = _mm_mul_ps(_mm_loadu_ps(pa + i + 4), vs);
+            _mm_storeu_ps(pd + i, v0);
+            _mm_storeu_ps(pd + i + 4, v1);
+        }
+        if (i < n4) { _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs)); i += 4; }
     } else if (op == 5) {
         for (; i < n8; i += 8) {
             __m128 v0 = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i));
