@@ -435,3 +435,66 @@ test "pub use: sibling file resolves re-exported symbols via package-level impor
     ci = ci + 1
   }
 }
+
+///|
+test "imported_private_type_static_method_rejected" {
+  let dep = rx_t_check(
+    "dep",
+    "struct PrivS { x : Int }\npub fn PrivS::make() -> Int { 42 }\nfn PrivS::hidden() -> Int { 7 }\nenum PrivE { A }\npub fn PrivE::make() -> Int { 99 }\nfn PrivE::hidden() -> Int { 8 }\npub struct PubS { pub x : Int }\npub fn PubS::make() -> Int { 11 }\nfn PubS::secret() -> Int { 12 }\npub fn with_default(a : Int = PrivS::make(), b : Int = PrivE::make()) -> Int { a + b }\n",
+    [],
+  )
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let other = rx_t_check("other", "pub fn ping() -> Int { 1 }\n", [])
+  assert_true(other.diagnostics.length() == 0, check_result_to_json(other.diagnostics))
+  let imp = [imported_pkg_new("dep", dep.tc), imported_pkg_new("other", other.tc)]
+
+  // Positive: public static method + default-arg expansion using private types' static methods.
+  let ok = rx_t_check(
+    "ok_app",
+    "import \"dep\" as d\npub fn main_val() -> Int {\n  let f = d::PubS::make\n  d::PubS::make() + f() + d::with_default()\n}\n",
+    imp,
+  )
+  assert_true(ok.diagnostics.length() == 0, check_result_to_json(ok.diagnostics))
+
+  // Negative: private struct/enum static method call & fn-value, plus private method on pub struct.
+  let neg_cases : Array[(String, String, String)] = [
+    ("priv_struct_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivS::make() }\n", "struct `dep::PrivS`"),
+    ("priv_struct_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivS::make\n g() }\n", "struct `dep::PrivS`"),
+    ("priv_enum_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivE::make() }\n", "enum `dep::PrivE`"),
+    ("priv_enum_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivE::make\n g() }\n", "enum `dep::PrivE`"),
+    ("pub_struct_priv_static_call", "import \"dep\" as d\npub fn f() -> Int { d::PubS::secret() }\n", "fn `dep::PubS::secret`"),
+    ("pub_struct_priv_static_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PubS::secret\n g() }\n", "fn `dep::PubS::secret`"),
+  ]
+  let mut i = 0
+  while i < neg_cases.length() {
+    let (name, src, want_frag) = neg_cases[i]
+    let res = rx_t_check("app_" + name, src, imp)
+    let j = check_result_to_json(res.diagnostics)
+    assert_true(j.contains("E_PRIVATE_SYMBOL"), name + " must report E_PRIVATE_SYMBOL, got: " + j)
+    assert_true(j.contains(want_frag), name + " must mention " + want_frag + ", got: " + j)
+    i = i + 1
+  }
+
+  // Sibling-file alias collision path (`@canon:` rewrite) must also enforce owning type privacy.
+  let col_cases : Array[(String, String)] = [
+    ("col_priv_struct_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivS::make() }\n"),
+    ("col_priv_struct_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivS::make\n g() }\n"),
+    ("col_priv_enum_call", "import \"dep\" as d\npub fn f() -> Int { d::PrivE::make() }\n"),
+    ("col_priv_enum_val", "import \"dep\" as d\npub fn f() -> Int { let g = d::PrivE::make\n g() }\n"),
+  ]
+  i = 0
+  while i < col_cases.length() {
+    let (name, src1) = col_cases[i]
+    let res = check_source_files_with_imports(
+      "app_" + name,
+      ["a1.pion", "a2.pion"],
+      [src1, "import \"other\" as d\npub fn g() -> Int { d::ping() }\n"],
+      imp,
+      true,
+    )
+    let j = check_result_to_json(res.diagnostics)
+    assert_true(j.contains("E_PRIVATE_SYMBOL"), name + " must report E_PRIVATE_SYMBOL, got: " + j)
+    assert_true(!j.contains("@canon:"), name + " must not leak @canon:, got: " + j)
+    i = i + 1
+  }
+}
