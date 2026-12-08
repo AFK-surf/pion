@@ -27,6 +27,7 @@ struct DiagNativePkg {
 ///|
 struct DiagNativeReport {
   format : String
+  symbol_bounds : String
   total_bytes : Int64
   text_bytes : Int64
   attributed_code_bytes : Int64
@@ -195,6 +196,7 @@ fn diag_native_strip_canon_hash(raw_pkg : String) -> (String, String) {
 fn diag_native_is_init_rest(rest : String) -> Bool {
   rest == "init_consts" ||
   drv_starts_with(rest, "init_consts_") ||
+  drv_starts_with(rest, "init_chunk_") ||
   drv_starts_with(rest, "ic_") ||
   drv_starts_with(rest, "icp_")
 }
@@ -228,8 +230,11 @@ fn diag_native_is_root_code_tail(tail : String) -> Bool {
   tail == "main" ||
   tail == "init_consts" ||
   drv_starts_with(tail, "init_consts_") ||
+  drv_starts_with(tail, "init_chunk_") ||
   drv_starts_with(tail, "fn_") ||
   drv_starts_with(tail, "m_") ||
+  drv_starts_with(tail, "impl_") ||
+  drv_starts_with(tail, "builtin_eq_") ||
   drv_starts_with(tail, "ic_") ||
   drv_starts_with(tail, "icp_") ||
   drv_starts_with(tail, "clo_") ||
@@ -238,40 +243,214 @@ fn diag_native_is_root_code_tail(tail : String) -> Bool {
 }
 
 ///|
+fn diag_native_resolve_pkg(
+  clean_raw : String,
+  root_anchors : Map[String, Bool],
+  colliding_bases : Map[String, Bool],
+) -> (String, String) {
+  if root_anchors.get(clean_raw) == Some(true) {
+    return (clean_raw, "")
+  }
+  let (base, cid) = diag_native_strip_canon_hash(clean_raw)
+  if cid.length() > 0 && colliding_bases.get(base) != Some(true) {
+    (base, cid)
+  } else {
+    (clean_raw, "")
+  }
+}
+
+///|
+/// Strips canonical `__<8hex>` source-hash suffixes from package qualifiers in
+/// a decoded identifier or `pkg::Item` path while preserving root-anchor names
+/// and ambiguous colliding names.
+fn diag_native_strip_qual_canon_hash(
+  x : String,
+  root_anchors : Map[String, Bool],
+  colliding_bases : Map[String, Bool],
+) -> String {
+  let n = x.length()
+  let mut sep = -1
+  let mut i = 0
+  while i + 1 < n {
+    if x.code_unit_at(i) == 58 && x.code_unit_at(i + 1) == 58 {
+      sep = i
+      break
+    }
+    i = i + 1
+  }
+  if sep > 0 {
+    let head = slice_str(x, 0, sep)
+    let rest = slice_str(x, sep + 2, n)
+    let (pkg, _) = diag_native_resolve_pkg(head, root_anchors, colliding_bases)
+    pkg + "::" + rest
+  } else {
+    let (pkg, _) = diag_native_resolve_pkg(x, root_anchors, colliding_bases)
+    pkg
+  }
+}
+
+///|
+fn diag_native_parse_uint_at(s : String, pos : Int) -> (Int, Int) {
+  let n = s.length()
+  let mut i = pos
+  let mut acc = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      if acc <= 100000 {
+        acc = acc * 10 + (c - 48)
+      }
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  (acc, i)
+}
+
+///|
+/// Normalizes nested length-prefixed QBE mangled segments (`0L<len>_...`,
+/// `0P<la>_<ea>_N<lb>_<eb>`, `_M<len>_<enc>`, `0N<len>_<enc>`) inside a symbol
+/// tail so `--diff` symbol identity stays stable across dependency canon-hash changes.
+fn diag_native_norm_diff_tail(
+  s : String,
+  root_anchors : Map[String, Bool],
+  colliding_bases : Map[String, Bool],
+  depth : Int,
+) -> String {
+  if depth > 16 {
+    return s
+  }
+  let n = s.length()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c == 48 && i + 2 < n {
+      let tag = s.code_unit_at(i + 1)
+      if tag == 76 {
+        // `0L<len>_<payload>`
+        let (plen, p1) = diag_native_parse_uint_at(s, i + 2)
+        if plen > 0 && plen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
+          let bstart = p1 + 1
+          let bend = bstart + plen
+          if bend <= n {
+            let sub = slice_str(s, bstart, bend)
+            let inner = diag_native_norm_diff_tail(sub, root_anchors, colliding_bases, depth + 1)
+            sb.write_string("0L(")
+            sb.write_string(inner)
+            sb.write_char(')')
+            i = bend
+            continue
+          }
+        }
+      } else if tag == 80 {
+        // `0P<la>_<ea>_N<lb>_<eb>`
+        let (la, p1) = diag_native_parse_uint_at(s, i + 2)
+        if la >= 0 && la <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
+          let astart = p1 + 1
+          let aend = astart + la
+          if aend + 2 < n && s.code_unit_at(aend) == 95 && s.code_unit_at(aend + 1) == 78 {
+            let (lb, p2) = diag_native_parse_uint_at(s, aend + 2)
+            if lb >= 0 && lb <= 100000 && p2 > aend + 2 && p2 < n && s.code_unit_at(p2) == 95 {
+              let bstart = p2 + 1
+              let bend = bstart + lb
+              if bend <= n {
+                let a = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, astart, aend)))
+                let b = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, bstart, bend)))
+                let an = diag_native_strip_qual_canon_hash(a, root_anchors, colliding_bases)
+                let bn = diag_native_strip_qual_canon_hash(b, root_anchors, colliding_bases)
+                sb.write_string("0P(")
+                sb.write_string(an)
+                sb.write_char(',')
+                sb.write_string(bn)
+                sb.write_char(')')
+                i = bend
+                continue
+              }
+            }
+          }
+        }
+      } else if tag == 78 {
+        // `0N<len>_<enc>`
+        let (nlen, p1) = diag_native_parse_uint_at(s, i + 2)
+        if nlen > 0 && nlen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
+          let nstart = p1 + 1
+          let nend = nstart + nlen
+          if nend <= n {
+            let nm = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, nstart, nend)))
+            sb.write_string("0N(")
+            sb.write_string(diag_native_strip_qual_canon_hash(nm, root_anchors, colliding_bases))
+            sb.write_char(')')
+            i = nend
+            continue
+          }
+        }
+      }
+    } else if c == 95 && i + 2 < n && s.code_unit_at(i + 1) == 77 {
+      // `_M<len>_<enc>`
+      let (mlen, p1) = diag_native_parse_uint_at(s, i + 2)
+      if mlen > 0 && mlen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
+        let mstart = p1 + 1
+        let mend = mstart + mlen
+        if mend <= n {
+          let mn = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, mstart, mend)))
+          sb.write_string("_M(")
+          sb.write_string(mn)
+          sb.write_char(')')
+          i = mend
+          continue
+        }
+      }
+    }
+    sb.write_byte((c & 255).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
 /// Classifies a sanitized native symbol into `(pkg_bucket, canon_id, diff_key, is_init_consts_body)`.
-fn diag_native_classify_sym(name : String) -> (String, String, String, Bool) {
+fn diag_native_classify_sym(
+  name : String,
+  root_anchors : Map[String, Bool],
+  colliding_bases : Map[String, Bool],
+) -> (String, String, String, Bool) {
   let s = diag_native_strip_chunk_prefix(name)
   if drv_starts_with(s, "pion_icp_") {
     let tail = slice_str(s, 9, s.length())
     let (raw_pkg, rest) = dm_decode_pkg_prefix(tail)
     if raw_pkg.length() > 0 {
       let clean_raw = diag_native_sanitize_utf8(raw_pkg)
-      let (pkg, cid) = diag_native_strip_canon_hash(clean_raw)
-      return (pkg, cid, "icp:" + pkg + "::" + rest, true)
+      let (pkg, cid) = diag_native_resolve_pkg(clean_raw, root_anchors, colliding_bases)
+      let norm_rest = diag_native_norm_diff_tail(rest, root_anchors, colliding_bases, 0)
+      return (pkg, cid, "icp:" + pkg + "::" + norm_rest, true)
     }
-    return ("<root>", "", s, true)
+    return ("<root>", "", diag_native_norm_diff_tail(s, root_anchors, colliding_bases, 0), true)
   }
   if drv_starts_with(s, "pion_") {
     let tail = slice_str(s, 5, s.length())
     let (raw_pkg, rest) = dm_decode_pkg_prefix(tail)
     if raw_pkg.length() > 0 {
       let clean_raw = diag_native_sanitize_utf8(raw_pkg)
-      let (pkg, cid) = diag_native_strip_canon_hash(clean_raw)
-      return (pkg, cid, pkg + "::" + rest, diag_native_is_init_rest(rest))
+      let (pkg, cid) = diag_native_resolve_pkg(clean_raw, root_anchors, colliding_bases)
+      let norm_rest = diag_native_norm_diff_tail(rest, root_anchors, colliding_bases, 0)
+      return (pkg, cid, pkg + "::" + norm_rest, diag_native_is_init_rest(rest))
     }
+    let norm_s = diag_native_norm_diff_tail(s, root_anchors, colliding_bases, 0)
     if diag_native_is_runtime_tail(tail) {
-      return ("<runtime>", "", s, false)
+      return ("<runtime>", "", norm_s, false)
     }
     if diag_native_is_synthetic_tail(tail) {
-      return ("<synthetic>", "", s, false)
+      return ("<synthetic>", "", norm_s, false)
     }
     if diag_native_is_root_code_tail(tail) {
-      return ("<root>", "", s, diag_native_is_init_rest(tail))
+      return ("<root>", "", norm_s, diag_native_is_init_rest(tail))
     }
-    return ("<runtime>", "", s, false)
+    return ("<runtime>", "", norm_s, false)
   }
   if drv_starts_with(s, "__pion_ol_") {
-    return ("<synthetic>", "", s, false)
+    return ("<synthetic>", "", diag_native_norm_diff_tail(s, root_anchors, colliding_bases, 0), false)
   }
   if drv_starts_with(s, "__pion_") {
     return ("<runtime>", "", s, false)
@@ -705,7 +884,7 @@ fn diag_native_find_exec_end(ranges : Array[(Int64, Int64)], addr : Int64) -> In
 
 ///|
 fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
-  let st = match symtab_parse(bytes) {
+  let st = match symtab_parse_for_size(bytes) {
     Ok(v) => v
     Err(e) => return Err(e)
   }
@@ -782,6 +961,59 @@ fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
   }
   let ordered = diag_native_sort_clamped(clamped)
 
+  // Pre-scan symbols to detect:
+  // (1) root-anchor package names (`is_root_anchor == true` in manifest.pion:640,
+  //     identifiable by owning `fn_main`/`main`), which keep their literal
+  //     declared name even if it ends with `__<8hex>` (e.g. `app__deadbeef`),
+  // (2) distinct packages within the same binary whose stripped base name would
+  //     collide, so we never silently merge two packages into one bucket.
+  let root_anchors : Map[String, Bool] = Map([])
+  let seen_raw_pkgs : Map[String, Bool] = Map([])
+  let raw_pkgs_list : Array[String] = []
+  i = 0
+  while i < ordered.length() {
+    let s = diag_native_strip_chunk_prefix(ordered[i].name)
+    let mut raw_pkg = ""
+    let mut rest = ""
+    if drv_starts_with(s, "pion_icp_") {
+      let (rp, rs) = dm_decode_pkg_prefix(slice_str(s, 9, s.length()))
+      raw_pkg = rp
+      rest = rs
+    } else if drv_starts_with(s, "pion_") {
+      let (rp, rs) = dm_decode_pkg_prefix(slice_str(s, 5, s.length()))
+      raw_pkg = rp
+      rest = rs
+    }
+    if raw_pkg.length() > 0 {
+      let clean_raw = diag_native_sanitize_utf8(raw_pkg)
+      if seen_raw_pkgs.get(clean_raw) != Some(true) {
+        seen_raw_pkgs.set(clean_raw, true)
+        raw_pkgs_list.push(clean_raw)
+      }
+      if rest == "fn_main" || rest == "main" {
+        root_anchors.set(clean_raw, true)
+      }
+    }
+    i = i + 1
+  }
+  let first_raw_for_base : Map[String, String] = Map([])
+  let colliding_bases : Map[String, Bool] = Map([])
+  i = 0
+  while i < raw_pkgs_list.length() {
+    let rp = raw_pkgs_list[i]
+    let base = if root_anchors.get(rp) == Some(true) {
+      rp
+    } else {
+      let (b, _) = diag_native_strip_canon_hash(rp)
+      b
+    }
+    match first_raw_for_base.get(base) {
+      Some(prev) => if prev != rp { colliding_bases.set(base, true) }
+      None => first_raw_for_base.set(base, rp)
+    }
+    i = i + 1
+  }
+
   // Sweep-line attribution: exact aliases keep the highest-priority name (already first);
   // nested and overlapping ranges only attribute uncovered bytes so attributed <= text_bytes.
   let pkg_map : Map[String, Int] = Map([])
@@ -804,7 +1036,7 @@ fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
     if eff_start < cur.end_addr {
       let sz = cur.end_addr - eff_start
       covered_end = cur.end_addr
-      let (pkg, cid, diff_key, is_init) = diag_native_classify_sym(cur.name)
+      let (pkg, cid, diff_key, is_init) = diag_native_classify_sym(cur.name, root_anchors, colliding_bases)
       let ds = DiagNativeSym::{
         name: cur.name,
         diff_key: diff_key,
@@ -850,8 +1082,17 @@ fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
   let sorted_syms = diag_native_sort_syms(syms)
   let sorted_init = diag_native_sort_syms(init_syms)
 
+  let sym_bounds = if st.format == "elf64" {
+    "exact"
+  } else if st.has_func_starts {
+    "func_starts"
+  } else {
+    "next_symbol"
+  }
+
   Ok(DiagNativeReport::{
     format: st.format,
+    symbol_bounds: sym_bounds,
     total_bytes: bytes.length().to_int64(),
     text_bytes: text_bytes,
     attributed_code_bytes: attributed,
@@ -1012,6 +1253,8 @@ fn diag_native_render_json(
   let sb = StringBuilder()
   sb.write_string("{\"ok\":true,\"format\":")
   sb.write_string(json_quote(rep.format))
+  sb.write_string(",\"symbol_bounds\":")
+  sb.write_string(json_quote(rep.symbol_bounds))
   sb.write_string(",\"total_bytes\":")
   sb.write_string(rep.total_bytes.to_string())
   sb.write_string(",\"text_bytes\":")
@@ -1164,6 +1407,7 @@ fn diag_native_render_text(
 ) -> String {
   let sb = StringBuilder()
   sb.write_string("format: " + rep.format +
+    "  bounds: " + rep.symbol_bounds +
     "  total: " + rep.total_bytes.to_string() + " B" +
     "  text: " + rep.text_bytes.to_string() + " B" +
     "  attributed: " + rep.attributed_code_bytes.to_string() + " B" +

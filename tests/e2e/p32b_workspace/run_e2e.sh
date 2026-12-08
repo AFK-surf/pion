@@ -429,6 +429,94 @@ hd = json.loads(h_out.decode("utf-8"))
 assert hd["ok"] is True and "usage" in hd, hd
 PYEOF
 
+# R3 regressions: (1) 48 runtime consts -> init_chunk_* counted in init_consts_body & <root>;
+# (2) root-package user trait impl classified into <root>, not <runtime>;
+# (3) literal root package `app__deadbeef` preserved without stripping;
+# (4) relocated dep with generics + cross-pkg trait impl + fn-value wrapper has 0 spurious symbol diff!
+R3_DIR="$TMP_DIR/ns_r3"
+mkdir -p "$R3_DIR"
+python3 - "$R3_DIR/chunks.pion" <<'PYEOF'
+import sys
+lines = ['fn mk(n : Int) -> String { "v_" + n.to_string() }']
+for i in range(48):
+    lines.append(f'let G_{i} : String = mk({i})')
+lines.append('trait Describe { fn desc(self : Self) -> String }')
+lines.append('struct Box1 { x : Int }')
+lines.append('impl Describe for Box1 { fn desc(self : Box1) -> String { "b:" + self.x.to_string() } }')
+lines.append('pub fn main(world : World) -> Int { let b = Box1::{ x: 7 }; io_println(world, G_0 + G_47 + b.desc()); 0 }')
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PYEOF
+"$PIONC" build -o "$R3_DIR/chunks_bin" "$R3_DIR/chunks.pion"
+NS_CHUNKS="$("$PIONC" diag native-size "$R3_DIR/chunks_bin" --top 50 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+assert d["symbol_bounds"] in ("exact", "func_starts", "next_symbol"), d
+assert d["init_consts_body_fns"] >= 4 and d["init_consts_body_bytes"] >= 400, d
+chunks = [s for s in d["top_init_consts_bodies"] if "init_chunk_" in s["name"]]
+assert len(chunks) >= 3 and all(s["pkg"] == "<root>" for s in chunks), chunks
+impls = [s for s in d["top_symbols"] if "impl_Describe_Box1" in s["name"]]
+assert len(impls) >= 1 and all(s["pkg"] == "<root>" for s in impls), impls
+' "$NS_CHUNKS"
+
+# (3)+(4): Relocated dep + literal root `app__deadbeef`
+mkdir -p "$R3_DIR/w1/sub_a/shapes/src" "$R3_DIR/w1/app/src" "$R3_DIR/w2/sub_b/shapes/src" "$R3_DIR/w2/app/src"
+for WROOT in "$R3_DIR/w1" "$R3_DIR/w2"; do
+  SUB="sub_a"
+  if [ "$WROOT" = "$R3_DIR/w2" ]; then SUB="sub_b"; fi
+  cat > "$WROOT/$SUB/shapes/pion.toml" <<'EOF'
+[package]
+name = "shapes"
+version = "0.1.0"
+EOF
+  cat > "$WROOT/$SUB/shapes/src/lib.pion" <<'EOF'
+pub trait Area { fn area(self : Self) -> Int }
+pub struct BoxS { pub w : Int }
+impl Area for BoxS { fn area(self : BoxS) -> Int { self.w * 2 } }
+pub fn total[T : Area](xs : Array[T]) -> Int {
+  let mut s = 0
+  for x in xs { s = s + x.area() }
+  s
+}
+pub fn add1(x : Int) -> Int { x + 1 }
+EOF
+  cat > "$WROOT/app/pion.toml" <<EOF
+[package]
+name = "app__deadbeef"
+version = "0.1.0"
+
+[dependencies]
+shapes = { path = "../$SUB/shapes" }
+EOF
+  cat > "$WROOT/app/src/main.pion" <<'EOF'
+import "shapes"
+struct Sq { s : Int }
+impl shapes::Area for Sq { fn area(self : Sq) -> Int { self.s * self.s } }
+fn apply(f : (Int) -> Int, x : Int) -> Int { f(x) }
+pub fn main(world : World) -> Int {
+  let a = shapes::total([shapes::BoxS::{ w: 3 }])
+  let b = shapes::total([Sq::{ s: 4 }])
+  let c = apply(shapes::add1, a + b)
+  io_println(world, c.to_string())
+  0
+}
+EOF
+done
+(cd "$R3_DIR/w1/app" && "$PIONC" build -o "$R3_DIR/reloc1")
+(cd "$R3_DIR/w2/app" && "$PIONC" build -o "$R3_DIR/reloc2")
+NS_RELOC="$("$PIONC" diag native-size "$R3_DIR/reloc2" --diff "$R3_DIR/reloc1" --top 20 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+pkgs = {p["pkg"]: p for p in d["packages"]}
+assert "app__deadbeef" in pkgs and pkgs["app__deadbeef"]["canon_ids"] == [], pkgs
+assert "shapes" in pkgs and len(pkgs["shapes"]["canon_ids"]) == 1, pkgs
+assert d["diff"]["packages"] == [], d["diff"]
+assert d["diff"]["top_symbol_changes"] == [], d["diff"]
+' "$NS_RELOC"
+
 NS_TXT="$("$PIONC" diag native-size "$APP_BIN" --top 5)"
 printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' && printf '%s' "$NS_TXT" | grep -q 'top init_consts bodies:' || {
   echo "FAIL: pionc diag native-size text output unexpected: $NS_TXT" >&2
