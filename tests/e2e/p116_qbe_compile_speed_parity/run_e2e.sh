@@ -176,7 +176,7 @@ if host_s in ("Linux", "Darwin"):
             proc.kill()
             raise SystemExit("FAIL: p116 pipe streaming: qbe -d P - stalled waiting for EOF")
         chunk = os.read(proc.stderr.fileno(), 4096)
-        if b"$pipe_fn" not in chunk:
+        if b"pipe_fn" not in chunk:
             proc.kill()
             raise SystemExit(f"FAIL: p116 pipe streaming: unexpected early stderr {chunk!r}")
         proc.stdin.close()
