@@ -4678,6 +4678,28 @@ static void test_fs_lstat_kind(void) {
         char *got = pion_cli_sha256_file(file);
         assert(got && strcmp(got, sha_cases[ci].hex) == 0);
         free(got);
+        char *got_mem = pion_cli_sha256_bytes(pat, (int64_t)sha_cases[ci].len);
+        assert(got_mem && strcmp(got_mem, sha_cases[ci].hex) == 0);
+        free(got_mem);
+    }
+    /* pion_cli_sha256_bytes: NULL/negative/zero -> empty, misaligned offsets match pion_sha256_hex */
+    {
+        char *h0 = pion_cli_sha256_bytes(NULL, 0);
+        assert(h0 && strcmp(h0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+        free(h0);
+        char *hn = pion_cli_sha256_bytes(pat, -5);
+        assert(hn && strcmp(hn, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+        free(hn);
+        for (size_t off = 1; off <= 3; off++) {
+            size_t sub_len = 4096 + off * 17;
+            void *ps = pion_str_from_cstr((const char *)(pat + off), (int64_t)sub_len);
+            void *ref = pion_sha256_hex(ps);
+            char *got_u = pion_cli_sha256_bytes(pat + off, (int64_t)sub_len);
+            assert(got_u && memcmp(got_u, ((PionString *)ref)->data, 64) == 0 && got_u[64] == '\0');
+            free(got_u);
+            pion_rc_dec(ref);
+            pion_rc_dec(ps);
+        }
     }
     free(pat);
     /* pion_cli_path_change_ms / pion_cli_lpath_change_ms */
