@@ -352,8 +352,7 @@ PION
 cat > "$F9/main.pion" <<'PION'
 pub fn main(w : World) -> Unit {
   let _ = K_ATOM.fetch_add(1)
-  let _ = K_MU.lock()
-  K_MU.unlock()
+  K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
   io_println(w, "coldfsum=" + K_SUM.to_string())
 }
 PION

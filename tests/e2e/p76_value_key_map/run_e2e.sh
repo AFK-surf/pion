@@ -280,20 +280,20 @@ fn test_mutex_mt(world : World) -> Unit {
       spawn(s, fn() -> Unit {
         let mut i = 0
         while i < 50 {
-          let m = mtx.lock()
-          m.set(Tri::{ w0: tid, w1: i, w2: tid + i }, "t" + tid.to_string() + "_" + i.to_string())
-          mtx.unlock()
+          mtx.with_lock(fn(m : Map[Tri, String]) -> Unit {
+            m.set(Tri::{ w0: tid, w1: i, w2: tid + i }, "t" + tid.to_string() + "_" + i.to_string())
+          })
           i += 1
         }
       })
       t += 1
     }
   })
-  let m = mtx.lock()
-  assert_eq(m.length(), 200, "mt_len")
-  assert_str(m[Tri::{ w0: 0, w1: 0, w2: 0 }], "t0_0", "mt_overwritten")
-  assert_str(m[Tri::{ w0: 3, w1: 49, w2: 52 }], "t3_49", "mt_last")
-  mtx.unlock()
+  mtx.with_lock(fn(m : Map[Tri, String]) -> Unit {
+    assert_eq(m.length(), 200, "mt_len")
+    assert_str(m[Tri::{ w0: 0, w1: 0, w2: 0 }], "t0_0", "mt_overwritten")
+    assert_str(m[Tri::{ w0: 3, w1: 49, w2: 52 }], "t3_49", "mt_last")
+  })
 
   // Also test Mutex[Map[Int, String]] scalar-key vmap MT stress
   let init_i : Map[Int, String] = Map::with_capacity(64)
@@ -306,20 +306,20 @@ fn test_mutex_mt(world : World) -> Unit {
       spawn(s, fn() -> Unit {
         let mut i = 0
         while i < 50 {
-          let mi = mtx_i.lock()
-          mi.set(tid * 100 + i, "s" + tid.to_string() + "_" + i.to_string())
-          mtx_i.unlock()
+          mtx_i.with_lock(fn(mi : Map[Int, String]) -> Unit {
+            mi.set(tid * 100 + i, "s" + tid.to_string() + "_" + i.to_string())
+          })
           i += 1
         }
       })
       t += 1
     }
   })
-  let mi = mtx_i.lock()
-  assert_eq(mi.length(), 200, "mt_i_len")
-  assert_str(mi[0], "s0_0", "mt_i_0")
-  assert_str(mi[349], "s3_49", "mt_i_last")
-  mtx_i.unlock()
+  mtx_i.with_lock(fn(mi : Map[Int, String]) -> Unit {
+    assert_eq(mi.length(), 200, "mt_i_len")
+    assert_str(mi[0], "s0_0", "mt_i_0")
+    assert_str(mi[349], "s3_49", "mt_i_last")
+  })
 }
 
 pub fn main(world : World) -> Int {

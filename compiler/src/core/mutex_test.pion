@@ -36,8 +36,7 @@ test "mutex: unlock(v) stores v, update(f) replaces the value under the lock" {
   assert_eq(s.with_lock(fn(x : String) -> String { x }), "abc")
   let a : Mutex[Array[Int]] = Mutex::new([1])
   let fresh = [7, 8]
-  let _ = a.lock()
-  a.unlock(fresh)
+  a.update(fn(_xs : Array[Int]) -> Array[Int] { fresh })
   a.update(fn(xs : Array[Int]) -> Array[Int] {
     xs.push(9)
     xs
@@ -55,9 +54,9 @@ test "mutex: unlock(v) stores v, update(f) replaces the value under the lock" {
     })
     i = i + 1
   }
-  let g = st.lock()
-  g.hits = g.hits + 100L
-  st.unlock(g)
+  st.with_lock(fn(g : MxStats) -> Unit {
+    g.hits = g.hits + 100L
+  })
   assert_eq(st.with_lock(fn(v : MxStats) -> Int64 { v.hits }), 110L)
   assert_eq(st.with_lock(fn(v : MxStats) -> String { v.last + "/" + v.log.length().to_string() }), "i9/10")
 }
@@ -119,8 +118,8 @@ test "mutex: Mutex[MutableStruct] is Send when every field is Send or shareable"
 ///|
 test "mutex: arity, value type and handle checks of unlock / set / update / with_lock" {
   let src =
-  #|pub fn f(m : Mutex[Array[Int]]) -> Unit {
-  #|  let a = m.lock()
+  #|pub fn f(m : Mutex[Array[Int]], ms : Mutex[Int]) -> Unit {
+  #|  let a : Array[Int] = []
   #|  m.unlock(a, a)
   #|  m.unlock("x")
   #|  m.set()
@@ -128,7 +127,7 @@ test "mutex: arity, value type and handle checks of unlock / set / update / with
   #|  m.update(fn(v : Array[Int]) -> Int { v.length() })
   #|  m.update()
   #|  m.with_lock()
-  #|  let _ = m.lock(1)
+  #|  let _ = ms.lock(1)
   #|}
   let codes = mx_codes(src)
   assert_true(
@@ -195,13 +194,13 @@ test "mutex: with_lock results must not reach the guarded value" {
 }
 
 ///|
-test "lint: L_MUTEX_LOCK_UNBALANCED early exits, re-locks and use after unlock" {
+test "lint: L_MUTEX_LOCK_UNBALANCED early exits and re-locks" {
   let src =
-  #|struct Box { m : Mutex[Array[Int]] }
-  #|fn early(m : Mutex[Array[Int]], x : Int) -> Int {
+  #|struct Box { m : Mutex[Int] }
+  #|fn early(m : Mutex[Int], x : Int) -> Int {
   #|  let v = m.lock()
   #|  if x > 0 {
-  #|    return v.length()
+  #|    return v
   #|  }
   #|  m.unlock()
   #|  0
@@ -212,16 +211,11 @@ test "lint: L_MUTEX_LOCK_UNBALANCED early exits, re-locks and use after unlock" 
   #|  m.unlock()
   #|  Ok(n)
   #|}
-  #|fn twice(b : Box) -> Unit {
+  #|fn twice(b : Box) -> Int {
   #|  let v = b.m.lock()
   #|  let w = b.m.lock()
-  #|  v.push(w.length())
   #|  b.m.unlock()
-  #|}
-  #|fn after(m : Mutex[Array[Int]]) -> Int {
-  #|  let v = m.lock()
-  #|  m.unlock()
-  #|  v.length()
+  #|  v + w
   #|}
   #|fn nested(m : Mutex[Int]) -> Unit {
   #|  m.with_lock(fn(x : Int) -> Unit {
@@ -243,12 +237,6 @@ test "lint: L_MUTEX_LOCK_UNBALANCED early exits, re-locks and use after unlock" 
   #|    m.unlock()
   #|  }
   #|}
-  #|fn reuse(m : Mutex[Array[Int]]) -> Int {
-  #|  let mut v = [1]
-  #|  v = m.lock()
-  #|  m.unlock()
-  #|  v.length()
-  #|}
   #|fn upd(m : Mutex[Int]) -> Unit {
   #|  let _v = m.lock()
   #|  m.update(fn(x : Int) -> Int { x + 1 })
@@ -261,7 +249,7 @@ test "lint: L_MUTEX_LOCK_UNBALANCED early exits, re-locks and use after unlock" 
       lines.push(d.line)
     }
   }
-  assert_true(lines == [5, 12, 18, 25, 29, 34, 42, 51, 55], check_result_to_json(ds))
+  assert_true(lines == [5, 12, 18, 24, 29, 37, 44], check_result_to_json(ds))
 }
 
 ///|
@@ -269,14 +257,13 @@ test "lint: L_MUTEX_LOCK_UNBALANCED stays quiet on balanced code" {
   let src =
   #|struct Box { m : Mutex[Array[Int]] }
   #|let once : Mutex[Option[Int]] = Mutex::new(None)
-  #|fn ok_pair(m : Mutex[Array[Int]]) -> Int {
+  #|fn ok_pair(m : Mutex[Int]) -> Int {
   #|  let v = m.lock()
-  #|  v.push(1)
-  #|  let n = v.length()
-  #|  m.unlock(v)
+  #|  let n = v + 1
+  #|  m.unlock(n)
   #|  n
   #|}
-  #|fn ok_branches(m : Mutex[Array[Int]], c : Bool) -> Int {
+  #|fn ok_branches(m : Mutex[String], c : Bool) -> Int {
   #|  let v = m.lock()
   #|  if c {
   #|    m.unlock()
@@ -291,15 +278,14 @@ test "lint: L_MUTEX_LOCK_UNBALANCED stays quiet on balanced code" {
   #|  m.unlock(v + 1)
   #|  v
   #|}
-  #|fn ok_break(m : Mutex[Array[Int]]) -> Int {
+  #|fn ok_break(m : Mutex[Int]) -> Int {
   #|  let mut n = 0
   #|  while true {
   #|    let v = m.lock()
-  #|    if v.length() > 3 {
+  #|    if v > 3 {
   #|      break
   #|    }
-  #|    v.push(n)
-  #|    m.unlock()
+  #|    m.unlock(v + n)
   #|    n = n + 1
   #|  }
   #|  m.unlock()
@@ -318,12 +304,11 @@ test "lint: L_MUTEX_LOCK_UNBALANCED stays quiet on balanced code" {
   #|    }
   #|  }
   #|}
-  #|fn ok_shadow(m : Mutex[Array[Int]]) -> Int {
-  #|  let v = [1, 2]
+  #|fn ok_shadow(m : Mutex[String]) -> Int {
+  #|  let v = "ab"
   #|  {
   #|    let v = m.lock()
-  #|    v.push(1)
-  #|    m.unlock()
+  #|    m.unlock(v + "x")
   #|  }
   #|  v.length()
   #|}
@@ -355,27 +340,24 @@ test "lint: L_MUTEX_LOCK_UNBALANCED stays quiet on balanced code" {
   #|  once.unlock()
   #|  t
   #|}
-  #|fn ok_spawned(world : World, m : Mutex[Array[Int]]) -> Unit {
+  #|fn ok_spawned(world : World, m : Mutex[Int]) -> Unit {
   #|  scope(world, fn(s : Scope) -> Unit {
   #|    spawn(s, fn() -> Unit {
   #|      let v = m.lock()
-  #|      v.push(1)
-  #|      m.unlock()
+  #|      m.unlock(v + 1)
   #|    })
   #|  })
   #|}
-  #|fn ok_match_rebind(m : Mutex[Array[Int]]) -> Int {
-  #|  let v = m.lock()
-  #|  let opt = v.pop()
+  #|fn ok_match_rebind(m : Mutex[Option[Int]]) -> Int {
+  #|  let opt = m.lock()
   #|  m.unlock()
   #|  match opt {
   #|    Some(v) => v + 1
   #|    None => 0
   #|  }
   #|}
-  #|fn ok_is_rebind(m : Mutex[Array[Int]]) -> Int {
-  #|  let v = m.lock()
-  #|  let opt = v.pop()
+  #|fn ok_is_rebind(m : Mutex[Option[Int]]) -> Int {
+  #|  let opt = m.lock()
   #|  m.unlock()
   #|  if opt is Some(v) {
   #|    return v + 1
@@ -383,23 +365,237 @@ test "lint: L_MUTEX_LOCK_UNBALANCED stays quiet on balanced code" {
   #|  guard opt is Some(v) else { return 0 }
   #|  v
   #|}
-  #|fn ok_reassign(m : Mutex[Array[Int]]) -> Int {
+  #|fn ok_reassign(m : Mutex[String]) -> Int {
   #|  let mut v = m.lock()
   #|  m.unlock()
-  #|  v = [3]
+  #|  v = "abc"
   #|  let n = v.length()
   #|  v = m.lock()
   #|  let k = v.length()
   #|  m.unlock(v)
   #|  n + k
   #|}
-  #|pub fn all(world : World, m : Mutex[Array[Int]], mi : Mutex[Int], b : Box) -> Int {
-  #|  ok_spawned(world, m)
-  #|  ok_match_rebind(m) + ok_is_rebind(m) + ok_reassign(m) + ok_pair(m) + ok_branches(m, true) + ok_send_guard(mi) + ok_break(m) + ok_match(mi, None) + ok_shadow(m) + ok_with(mi, b) + ok_panic(mi, false) + ok_once()
+  #|pub fn all(world : World, mi : Mutex[Int], ms : Mutex[String], mo : Mutex[Option[Int]], b : Box) -> Int {
+  #|  ok_spawned(world, mi)
+  #|  ok_match_rebind(mo) + ok_is_rebind(mo) + ok_reassign(ms) + ok_pair(mi) + ok_branches(ms, true) + ok_send_guard(mi) + ok_break(mi) + ok_match(mi, None) + ok_shadow(ms) + ok_with(mi, b) + ok_panic(mi, false) + ok_once()
   #|}
   let ds = lt_lint_one(src)
   assert_eq(lt_count_code(ds, "L_MUTEX_LOCK_UNBALANCED"), 0)
   assert_true(ds.length() == 0, check_result_to_json(ds))
+}
+
+///|
+test "issue 512: bare Mutex::lock() rejects !Send payloads with E_NOT_SEND and allows Send payloads" {
+  let bad_src =
+  #|struct MutBox { mut x : Int }
+  #|pub fn bad_all[T](
+  #|  ma : Mutex[Array[Int]],
+  #|  mb : Mutex[Bytes],
+  #|  mm : Mutex[Map[String, Int]],
+  #|  ms : Mutex[MutBox],
+  #|  mt : Mutex[T],
+  #|) -> Unit {
+  #|  let _ = ma.lock()
+  #|  let _ = mb.lock()
+  #|  let _ = mm.lock()
+  #|  let _ = ms.lock()
+  #|  let _ = mt.lock()
+  #|  let mu = Mutex::new([])
+  #|  let _ = mu.lock()
+  #|}
+  assert_eq(
+    mx_codes(bad_src),
+    [
+      "9:E_NOT_SEND",
+      "10:E_NOT_SEND",
+      "11:E_NOT_SEND",
+      "12:E_NOT_SEND",
+      "13:E_NOT_SEND",
+      "15:E_NOT_SEND",
+    ],
+  )
+  let ok_src =
+  #|pub val struct Stats { hits : Int, name : String }
+  #|pub fn ok_send(
+  #|  mi : Mutex[Int],
+  #|  ms : Mutex[String],
+  #|  mst : Mutex[Stats],
+  #|  mia : Mutex[Option[ImmArray[Int]]],
+  #|  mib : Mutex[ImmBytes],
+  #|) -> Int {
+  #|  let a = mi.lock()
+  #|  mi.unlock(a + 1)
+  #|  let b = ms.lock()
+  #|  ms.unlock()
+  #|  let c = mst.lock()
+  #|  mst.unlock()
+  #|  let d = mia.lock()
+  #|  mia.unlock()
+  #|  let e = mib.lock()
+  #|  mib.unlock()
+  #|  a + b.length() + c.hits + (match d { Some(xs) => xs.length(); None => 0 }) + e.length()
+  #|}
+  let (ok, js, _) = check_one(ok_src)
+  assert_true(ok, "Send payloads must still allow bare Mutex::lock(): " + js)
+
+  // Cross-package immutable pub struct/enum wrapping private types must remain Send (both cold and .pionstub),
+  // while a pub struct wrapping a private mutable/!Send type must still be rejected on bare lock().
+  let model_src =
+  #|struct PrivInner { n : Int }
+  #|enum PrivTag { A(PrivInner); B(String) }
+  #|struct PrivMut { mut xs : Array[Int] }
+  #|pub struct WrapOk { inner : PrivInner, tag : PrivTag }
+  #|pub enum EnumOk { V(PrivInner) }
+  #|pub struct WrapBad { inner : PrivMut }
+  #|pub fn mk_ok() -> WrapOk { WrapOk::{ inner: PrivInner::{ n: 1 }, tag: PrivTag::B("x") } }
+  #|pub fn mk_enum() -> EnumOk { EnumOk::V(PrivInner::{ n: 2 }) }
+  #|pub fn mk_bad() -> WrapBad { WrapBad::{ inner: PrivMut::{ xs: [] } } }
+  #|pub fn pad() -> Int { 0 }
+  let mod_cr = check_source_files_with_imports("model", ["model.pion"], [model_src], [], false)
+  assert_true(mod_cr.diagnostics.length() == 0, check_result_to_json(mod_cr.diagnostics))
+  let mod_stub = emit_pion_stub_ex_tc(mod_cr.pkg, mod_cr.tc, "", "")
+  assert_true(mod_stub.length() > 0, "model stub must be non-empty")
+  let mod_stub_cr = check_source_files_with_imports("model", ["model.pionstub"], [mod_stub], [], false)
+  let caller_ok =
+  #|import "model"
+  #|pub fn run(mw : Mutex[model::WrapOk], me : Mutex[model::EnumOk]) -> Unit {
+  #|  let _ = mw.lock()
+  #|  mw.unlock()
+  #|  let _ = me.lock()
+  #|  me.unlock()
+  #|}
+  let caller_bad =
+  #|import "model"
+  #|pub fn run(mb : Mutex[model::WrapBad]) -> Unit {
+  #|  let _ = mb.lock()
+  #|  mb.unlock()
+  #|}
+  for imp in [ImportedPkg::{ name: "model", tc: mod_cr.tc }, ImportedPkg::{ name: "model", tc: mod_stub_cr.tc }] {
+    let ok_cr = check_source_files_with_imports("caller_ok", ["caller_ok.pion"], [caller_ok], [imp], false)
+    assert_true(ok_cr.diagnostics.length() == 0, "xpkg private-field Send struct/enum lock() must pass: " + check_result_to_json(ok_cr.diagnostics))
+    let bad_cr = check_source_files_with_imports("caller_bad", ["caller_bad.pion"], [caller_bad], [imp], false)
+    assert_true(bad_cr.diagnostics.length() >= 1 && bad_cr.diagnostics[0].code == "E_NOT_SEND", "xpkg private-field !Send struct lock() must fail E_NOT_SEND: " + check_result_to_json(bad_cr.diagnostics))
+  }
+
+  // Deep non-recursive immutable wrapper chain (> 512 distinct structs) must remain Send without depth cutoffs.
+  let sb_deep = StringBuilder()
+  sb_deep.write_string("struct L0 { v : Int }\n")
+  let mut li = 1
+  while li <= 520 {
+    sb_deep.write_string("struct L" + li.to_string() + " { inner : L" + (li - 1).to_string() + " }\n")
+    li = li + 1
+  }
+  sb_deep.write_string("pub fn run(m : Mutex[L520]) -> Unit { let _ = m.lock(); m.unlock() }\n")
+  let (ok_deep, js_deep, _) = check_one(sb_deep.to_string())
+  assert_true(ok_deep, "520-layer finite distinct immutable struct chain must remain Send: " + js_deep)
+
+  // Wrapping `Mutex[Array[T]]` (or `Mutex[Array[Option[T]]]`) in an immutable generic struct
+  // `Cell[T]` must agree with the bare field in both strict (`allow_tparam = false`) and
+  // generic-move (`allow_tparam = true`) modes, while `Phantom[T]` remains unconditionally Send.
+  let cell_src =
+    #|struct Cell[T] { m : Mutex[Array[T]] }
+    #|struct Phantom[T] { n : Int }
+    #|pub fn keep(x : Int) -> Int { x }
+  let cell_cr = check_source_files_with_imports("cell_send", ["cell_send.pion"], [cell_src], [], false)
+  assert_true(cell_cr.diagnostics.length() == 0, check_result_to_json(cell_cr.diagnostics))
+  let t_param = TParam("T")
+  let bare_ma = TMutex(TArray(t_param))
+  let wrap_ma = TStruct("Cell", [t_param])
+  assert_true(!is_send_ty_impl(cell_cr.tc, bare_ma, [], false), "strict Mutex[Array[T]] must be false")
+  assert_true(!is_send_ty_impl(cell_cr.tc, wrap_ma, [], false), "strict Cell[T] must be false")
+  assert_true(!is_send_ty_impl(cell_cr.tc, bare_ma, [], true), "allow_tparam Mutex[Array[T]] must be false")
+  assert_true(!is_send_ty_impl(cell_cr.tc, wrap_ma, [], true), "allow_tparam Cell[T] must match bare Mutex[Array[T]] (false)")
+  let bare_opt_ma = TMutex(TArray(TOption(t_param)))
+  let wrap_opt_ma = TStruct("Cell", [TOption(t_param)])
+  assert_true(!is_send_ty_impl(cell_cr.tc, bare_opt_ma, [], true), "allow_tparam Mutex[Array[Option[T]]] must be false")
+  assert_true(!is_send_ty_impl(cell_cr.tc, wrap_opt_ma, [], true), "allow_tparam Cell[Option[T]] must be false")
+  let bare_ph_ma = TMutex(TArray(TStruct("Phantom", [t_param])))
+  let wrap_ph_ma = TStruct("Cell", [TStruct("Phantom", [t_param])])
+  assert_true(is_send_ty_impl(cell_cr.tc, bare_ph_ma, [], true), "allow_tparam Mutex[Array[Phantom[T]]] must be true")
+  assert_true(is_send_ty_impl(cell_cr.tc, wrap_ph_ma, [], true), "allow_tparam Cell[Phantom[T]] must be true")
+
+  let cell_chan_bad =
+    #|struct Cell[T] { m : Mutex[Array[T]] }
+    #|pub fn bad_send[T](ch : Channel[Cell[T]], c : Cell[T]) -> Bool { ch.send(move c) }
+  let (ok_cc, js_cc, _) = check_one(cell_chan_bad)
+  assert_true(!ok_cc && js_cc.contains("E_NOT_SEND"), "generic Channel::send(move Cell[T]) must reject Mutex[Array[T]]: " + js_cc)
+
+  // Deep same-name generic wrapper nesting (9 & 25 layers of struct Layer[T] and enum Tag[T])
+  // must remain Send for both bare Mutex::lock() and direct spawn capture; wrapping Array[Int]
+  // at depth 20 must stay !Send on bare lock() & direct spawn while Mutex[L20Arr] stays Send.
+  let mk_nested = fn(ctor : String, inner : String, depth : Int) -> String {
+    let sb = StringBuilder()
+    let mut k = 0
+    while k < depth {
+      sb.write_string(ctor + "[")
+      k = k + 1
+    }
+    sb.write_string(inner)
+    k = 0
+    while k < depth {
+      sb.write_string("]")
+      k = k + 1
+    }
+    sb.to_string()
+  }
+  let l9 = mk_nested("Layer", "Int", 9)
+  let l25 = mk_nested("Layer", "Int", 25)
+  let t9 = mk_nested("Tag", "Int", 9)
+  let t25 = mk_nested("Tag", "Int", 25)
+  let l20_arr = mk_nested("Layer", "Array[Int]", 20)
+  let gen_nest_ok =
+    "struct Layer[T] { item : T }\n" +
+    "enum Tag[T] { V(T) }\n" +
+    "struct Grow[T] { next : Option[Grow[ImmArray[T]]] }\n" +
+    "struct SendSelfChan { ch : Option[Channel[SendSelfChan]] }\n" +
+    "pub fn ok_all(w : World, ml9 : Mutex[" + l9 + "], vl9 : " + l9 + ", ml25 : Mutex[" + l25 + "], vl25 : " + l25 +
+    ", mt9 : Mutex[" + t9 + "], vt9 : " + t9 + ", mt25 : Mutex[" + t25 + "], vt25 : " + t25 +
+    ", mg : Mutex[Grow[Int]], vg : Grow[Int], msc : Mutex[SendSelfChan], m20a : Mutex[" + l20_arr + "]) -> Unit {\n" +
+    "  let _ = ml9.lock(); ml9.unlock()\n" +
+    "  let _ = ml25.lock(); ml25.unlock()\n" +
+    "  let _ = mt9.lock(); mt9.unlock()\n" +
+    "  let _ = mt25.lock(); mt25.unlock()\n" +
+    "  let _ = mg.lock(); mg.unlock()\n" +
+    "  let _ = msc.lock(); msc.unlock()\n" +
+    "  scope(w, fn(s : Scope) -> Unit {\n" +
+    "    spawn(s, fn() -> Unit {\n" +
+    "      let _ = (vl9, vl25, vt9, vt25, vg)\n" +
+    "      m20a.with_lock(fn(_x : " + l20_arr + ") -> Unit { () })\n" +
+    "    })\n" +
+    "  })\n" +
+    "}\n"
+  let (ok_gn, js_gn, _) = check_one(gen_nest_ok)
+  assert_true(ok_gn, "deep same-name generic Layer/Tag + Grow + SendSelfChan must stay Send: " + js_gn)
+
+  let gen_nest_bad_lock =
+    "struct Layer[T] { item : T }\n" +
+    "pub fn bad_lock(m : Mutex[" + l20_arr + "]) -> Unit { let _ = m.lock(); m.unlock() }\n"
+  let (ok_gnl, js_gnl, _) = check_one(gen_nest_bad_lock)
+  assert_true(!ok_gnl && js_gnl.contains("E_NOT_SEND"), "20-layer Layer[Array[Int]] bare lock must fail E_NOT_SEND: " + js_gnl)
+
+  let gen_nest_bad_spawn =
+    "struct Layer[T] { item : T }\n" +
+    "pub fn bad_spawn(w : World, v : " + l20_arr + ") -> Unit {\n" +
+    "  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = v }) })\n" +
+    "}\n"
+  let (ok_gns, js_gns, _) = check_one(gen_nest_bad_spawn)
+  assert_true(!ok_gns && js_gns.contains("E_NOT_SEND"), "20-layer Layer[Array[Int]] spawn capture must fail E_NOT_SEND: " + js_gns)
+
+  let gen_grow_bad =
+    #|struct GrowBad[T] { item : T, next : Option[GrowBad[Array[T]]] }
+    #|pub fn bad_grow(w : World, g : GrowBad[Int]) -> Unit {
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = g }) })
+    #|}
+  let (ok_gb, js_gb, _) = check_one(gen_grow_bad)
+  assert_true(!ok_gb && js_gb.contains("E_NOT_SEND"), "GrowBad must fail E_NOT_SEND: " + js_gb)
+
+  let bad_node_mutex =
+    #|struct BadNode { mut x : Int, ch : Option[Channel[BadNode]] }
+    #|pub fn bad_node(w : World, m : Mutex[BadNode]) -> Unit {
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = m }) })
+    #|}
+  let (ok_bn, js_bn, _) = check_one(bad_node_mutex)
+  assert_true(!ok_bn && js_bn.contains("E_NOT_SEND"), "Mutex[BadNode] must fail E_NOT_SEND: " + js_bn)
 }
 
 ///|
@@ -929,7 +1125,7 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
     #|  })
     #|  m.with_lock(fn(xs : Array[Int]) -> Unit { xs[0] = 3 })
     #|}
-  assert_eq(mx_codes(alias_steal_from_mutex), ["10:E_NOT_SEND"])
+  assert_eq(mx_codes(alias_steal_from_mutex), ["2:E_NOT_SEND", "10:E_NOT_SEND"])
 
   let alias_clo_factory =
     #|fn make_racer(a : Array[Int]) -> () -> Unit { fn() -> Unit { a.push(1) } }

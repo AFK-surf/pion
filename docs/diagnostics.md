@@ -135,7 +135,7 @@ pub fn main() -> String {
 
 ### E_NOT_SEND
 
-A `spawn` closure captures a mutable or non-`Send` local variable, which would cause a data race across OS threads. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)` or transfer ownership with `move`. `Strong[T]` / `Weak[T]` handles belong to one thread: they are rejected in `spawn`, `Channel`, `Mutex` and top-level `let`, `move` or not, and in packages that use them so are closures, `dyn Trait` and generic values that may hide one, unless the closure is a known literal that captures none.
+A `spawn` closure captures a mutable or non-`Send` local variable, or a bare `m.lock()` is called on a `Mutex[T]` whose `T` is non-`Send` (which would let a mutable reference escape past `unlock()`), or a `with_lock` callback returns a non-`Send` value that could alias the guarded payload. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)`, access non-`Send` mutex payloads through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`, or transfer ownership with `move`. `Strong[T]` / `Weak[T]` handles belong to one thread: they are rejected in `spawn`, `Channel`, `Mutex` and top-level `let`, `move` or not, and in packages that use them so are closures, `dyn Trait` and generic values that may hide one, unless the closure is a known literal that captures none.
 
 ```pion before
 pub fn run(world : World) -> Unit {
@@ -870,27 +870,26 @@ pub fn run(n : Int) -> Int {
 
 ### L_MUTEX_LOCK_UNBALANCED
 
-A bare `m.lock()` (on a `Mutex[T]`) is not matched by `m.unlock()` / `m.unlock(v)` on every path: a `return`, `?`, `continue` or the end of the body is reached while the lock is held, `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or the non-`Send` value bound by `let v = m.lock()` is used after `m.unlock(...)`. Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+A bare `m.lock()` (allowed on `Mutex[T]` when `T` is `Send`; non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`) is not matched by `m.unlock()` / `m.unlock(v)` on every path: a `return`, `?`, `continue` or the end of the body is reached while the lock is held, or `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
 
 ```pion before
-pub fn first(m : Mutex[Array[Int]]) -> Int {
+pub fn peek_nonzero(m : Mutex[Int]) -> Int {
   let v = m.lock()
-  if v.length() == 0 {
+  if v == 0 {
     return 0
   }
-  let x = v[0]
   m.unlock()
-  x
+  v
 }
 ```
 
 ```pion after
-pub fn first(m : Mutex[Array[Int]]) -> Int {
-  m.with_lock(fn(v : Array[Int]) -> Int {
-    if v.length() == 0 {
+pub fn peek_nonzero(m : Mutex[Int]) -> Int {
+  m.with_lock(fn(v : Int) -> Int {
+    if v == 0 {
       return 0
     }
-    v[0]
+    v
   })
 }
 ```

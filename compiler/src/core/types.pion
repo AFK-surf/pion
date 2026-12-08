@@ -9644,55 +9644,306 @@ fn tc_check_custom_eq_map_keys_in_ty(tc : TypeChecker, t : Ty, sp : Span) -> Uni
 }
 
 ///|
-fn is_mutex_inner_send(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
-  match t {
-    // `visiting` also carries this predicate's own struct keys, `~`-prefixed so that
-    // `is_send_ty` never mistakes a struct being checked here for a `Send` one.
-    TArray(e) | TFixedArray(e) | TOption(e) =>
-      is_send_ty(tc, e, visiting) || is_mutex_inner_send(tc, e, visiting)
-    TBytes => true
-    TMap(k, v) =>
-      (match k {
-        TString => true
-        _ => tc_is_hashable_scalar_ty(tc, k) || is_vmap_key_ty(tc, k)
-      }) &&
-      (is_send_ty(tc, v, visiting) || is_mutex_inner_send(tc, v, visiting))
-    // A struct with `mut` fields is shareable under a lock when every field is
-    // `Send` or itself shareable: the `Mutex` freezes it on the way in, and every
-    // object later stored into one of its fields is frozen on insertion.
-    TStruct(name, args) => {
-      let key = "~" + ty_to_string(t)
-      if visiting.length() > 32 {
+fn ty_exact_eq(a : Ty, b : Ty) -> Bool {
+  match (a, b) {
+    (TInt, TInt) | (TInt64, TInt64) | (TUInt, TUInt) | (TUInt64, TUInt64) => true
+    (TDouble, TDouble) | (TFloat, TFloat) | (TBool, TBool) | (TByte, TByte) => true
+    (TInt8, TInt8) | (TChar, TChar) | (TString, TString) | (TUnit, TUnit) => true
+    (TPtr, TPtr) | (TStringBuilder, TStringBuilder) | (TBytes, TBytes) => true
+    (TImmBytes, TImmBytes) | (TStrView, TStrView) | (TBytesView, TBytesView) => true
+    (TImmBytesView, TImmBytesView) | (TWorld, TWorld) | (TScope, TScope) => true
+    (TAtomicInt, TAtomicInt) | (TNever, TNever) | (TError, TError) => true
+    (TParam(p1), TParam(p2)) => p1 == p2
+    (TDynTrait(t1), TDynTrait(t2)) => t1 == t2
+    (TArray(e1), TArray(e2)) | (TFixedArray(e1), TFixedArray(e2)) => ty_exact_eq(e1, e2)
+    (TImmArray(e1), TImmArray(e2)) | (TOption(e1), TOption(e2)) => ty_exact_eq(e1, e2)
+    (TChannel(e1), TChannel(e2)) | (TMutex(e1), TMutex(e2)) => ty_exact_eq(e1, e2)
+    (TStrong(e1), TStrong(e2)) | (TWeak(e1), TWeak(e2)) => ty_exact_eq(e1, e2)
+    (TResult(o1, e1), TResult(o2, e2)) => ty_exact_eq(o1, o2) && ty_exact_eq(e1, e2)
+    (TMap(k1, v1), TMap(k2, v2)) => ty_exact_eq(k1, k2) && ty_exact_eq(v1, v2)
+    (TTuple(a1), TTuple(a2)) => {
+      if a1.length() != a2.length() {
         return false
       }
-      if str_arr_contains(visiting, key) {
-        return true
-      }
-      match tc.structs.get(name) {
-        None => false
-        Some(sinfo) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(sinfo.decl.type_params, args)
-          let mut i = 0
-          while i < sinfo.field_tys.length() {
-            let fty = subst_ty(sinfo.field_tys[i], subst)
-            if !is_send_ty(tc, fty, next_vis) && !is_mutex_inner_send(tc, fty, next_vis) {
-              return false
-            }
-            i = i + 1
-          }
-          true
+      let mut i = 0
+      while i < a1.length() {
+        if !ty_exact_eq(a1[i], a2[i]) {
+          return false
         }
+        i = i + 1
       }
+      true
+    }
+    (TStruct(n1, a1), TStruct(n2, a2)) | (TEnum(n1, a1), TEnum(n2, a2)) => {
+      if n1 != n2 || a1.length() != a2.length() {
+        return false
+      }
+      let mut i = 0
+      while i < a1.length() {
+        if !ty_exact_eq(a1[i], a2[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
+    }
+    (TFn(p1, r1), TFn(p2, r2)) => {
+      if p1.length() != p2.length() || !ty_exact_eq(r1, r2) {
+        return false
+      }
+      let mut i = 0
+      while i < p1.length() {
+        if !ty_exact_eq(p1[i], p2[i]) {
+          return false
+        }
+        i = i + 1
+      }
+      true
     }
     _ => false
   }
 }
 
 ///|
-fn is_send_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
-  is_send_ty_impl(tc, t, visiting, false)
+fn ty_arr_contains_exact(vis : Array[Ty], t : Ty) -> Bool {
+  let mut i = 0
+  while i < vis.length() {
+    if ty_exact_eq(t, vis[i]) {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+/// Single-pass 3-state Send classification (`2` = Send, `1` = mutex-inner-send
+/// only, `0` = neither) so deeply nested generic wrappers like
+/// `Layer[Layer[...Array[Int]...]]` run in linear time without re-abstracting
+/// inner type arguments twice.
+fn send_classify_ty(
+  tc : TypeChecker,
+  arg : Ty,
+  vis_send : Array[Ty],
+  vis_mutex : Array[Ty],
+  allow_tparam : Bool,
+) -> Int {
+  match arg {
+    TBytes => 1
+    TArray(e) | TFixedArray(e) =>
+      if send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1 { 1 } else { 0 }
+    TMap(k, v) =>
+      if (match k {
+        TString => true
+        _ => tc_is_hashable_scalar_ty(tc, k) || is_vmap_key_ty(tc, k)
+      }) && send_classify_ty(tc, v, vis_send, vis_mutex, false) >= 1 {
+        1
+      } else {
+        0
+      }
+    TOption(e) =>
+      if !allow_tparam {
+        send_classify_ty(tc, e, vis_send, vis_mutex, false)
+      } else if is_send_ty_rec(tc, e, vis_send, vis_mutex, true) {
+        2
+      } else if send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1 {
+        1
+      } else {
+        0
+      }
+    TStruct(name, args) =>
+      if !allow_tparam {
+        let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, false)
+        if is_send_struct_norm(tc, name, norm_args, vis_send, vis_mutex, false) {
+          2
+        } else if is_mutex_inner_struct_norm(tc, name, norm_args, vis_send, vis_mutex) {
+          1
+        } else {
+          0
+        }
+      } else {
+        let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, true)
+        if is_send_struct_norm(tc, name, norm_args, vis_send, vis_mutex, true) {
+          2
+        } else if is_mutex_inner_send_rec(tc, arg, vis_send, vis_mutex) {
+          1
+        } else {
+          0
+        }
+      }
+    _ => if is_send_ty_rec(tc, arg, vis_send, vis_mutex, allow_tparam) { 2 } else { 0 }
+  }
+}
+
+///|
+/// Compresses a generic type argument into the exact 6-element equivalence
+/// quotient observed by `is_send_ty` and `is_mutex_inner_send`:
+///   - `TInt`           : unconditionally `Send` and hashable scalar (valid inside tuple/struct `Map` keys)
+///   - `TString`        : unconditionally `Send` and direct `Map` key, not a hashable scalar
+///   - `TChannel(TInt)` : unconditionally `Send` and not a valid `Map` key
+///   - `TParam("_")`    : `Send` only when `allow_tparam` is true (never `Send` or mutex-inner in strict mode)
+///   - `TBytes`         : `!Send`, valid inside `Mutex[...]`
+///   - `TPtr`           : neither `Send` nor valid inside `Mutex[...]`
+/// Because every nominal type's arguments live in this finite 6-element domain,
+/// finite generic nesting, arbitrary-depth distinct struct chains, regular,
+/// stabilizing, permutative, and expansive polymorphic recursion all converge
+/// on exact `ty_exact_eq` cycles without arbitrary depth cutoffs.
+fn send_abstract_arg(
+  tc : TypeChecker,
+  arg : Ty,
+  vis_send : Array[Ty],
+  vis_mutex : Array[Ty],
+  allow_tparam : Bool,
+) -> Ty {
+  match arg {
+    TInt | TString | TBytes | TPtr => return arg
+    TChannel(TInt) => return arg
+    TParam(_) => return if allow_tparam { TParam("_") } else { TPtr }
+    _ => ()
+  }
+  let cls = send_classify_ty(tc, arg, vis_send, vis_mutex, allow_tparam)
+  if cls == 2 {
+    if allow_tparam && ty_contains_tparam(arg) && !is_send_ty_rec(tc, arg, vis_send, vis_mutex, false) {
+      return TParam("_")
+    }
+    if tc_is_hashable_scalar_ty(tc, arg) {
+      TInt
+    } else if is_vmap_key_ty(tc, arg) {
+      TString
+    } else {
+      TChannel(TInt)
+    }
+  } else if cls == 1 {
+    TBytes
+  } else {
+    TPtr
+  }
+}
+
+///|
+fn send_abstract_args(
+  tc : TypeChecker,
+  args : Array[Ty],
+  vis_send : Array[Ty],
+  vis_mutex : Array[Ty],
+  allow_tparam : Bool,
+) -> Array[Ty] {
+  if args.length() == 0 {
+    return args
+  }
+  let out : Array[Ty] = []
+  let mut i = 0
+  while i < args.length() {
+    out.push(send_abstract_arg(tc, args[i], vis_send, vis_mutex, allow_tparam))
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn is_send_struct_norm(
+  tc : TypeChecker,
+  name : String,
+  norm_args : Array[Ty],
+  vis_send : Array[Ty],
+  vis_mutex : Array[Ty],
+  allow_tparam : Bool,
+) -> Bool {
+  let norm_t = TStruct(name, norm_args)
+  if ty_arr_contains_exact(vis_send, norm_t) {
+    return true
+  }
+  match tc_lookup_struct_info(tc, name) {
+    None => false
+    Some(sinfo) => {
+      vis_send.push(norm_t)
+      let subst = make_subst(sinfo.decl.type_params, norm_args)
+      let mut ok = true
+      let mut i = 0
+      while i < sinfo.field_tys.length() {
+        if sinfo.field_muts[i] {
+          ok = false
+          break
+        }
+        let fty = subst_ty(sinfo.field_tys[i], subst)
+        if !is_send_ty_rec(tc, fty, vis_send, vis_mutex, allow_tparam) {
+          ok = false
+          break
+        }
+        i = i + 1
+      }
+      let _ = vis_send.pop()
+      ok
+    }
+  }
+}
+
+///|
+fn is_mutex_inner_struct_norm(
+  tc : TypeChecker,
+  name : String,
+  norm_args : Array[Ty],
+  vis_send : Array[Ty],
+  vis_mutex : Array[Ty],
+) -> Bool {
+  let norm_t = TStruct(name, norm_args)
+  if ty_arr_contains_exact(vis_mutex, norm_t) {
+    return true
+  }
+  match tc_lookup_struct_info(tc, name) {
+    None => false
+    Some(sinfo) => {
+      vis_mutex.push(norm_t)
+      let subst = make_subst(sinfo.decl.type_params, norm_args)
+      let mut ok = true
+      let mut i = 0
+      while i < sinfo.field_tys.length() {
+        let fty = subst_ty(sinfo.field_tys[i], subst)
+        if send_classify_ty(tc, fty, vis_send, vis_mutex, false) < 1 {
+          ok = false
+          break
+        }
+        i = i + 1
+      }
+      let _ = vis_mutex.pop()
+      ok
+    }
+  }
+}
+
+///|
+fn is_mutex_inner_send_rec(
+  tc : TypeChecker,
+  t : Ty,
+  vis_send : Array[Ty],
+  vis_mutex : Array[Ty],
+) -> Bool {
+  match t {
+    // `vis_mutex` is kept separate from `vis_send` so that `is_send_ty_rec`
+    // never mistakes a struct being checked under a lock for a bare `Send` one.
+    TArray(e) | TFixedArray(e) | TOption(e) =>
+      send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1
+    TBytes => true
+    TMap(k, v) =>
+      (match k {
+        TString => true
+        _ => tc_is_hashable_scalar_ty(tc, k) || is_vmap_key_ty(tc, k)
+      }) &&
+      send_classify_ty(tc, v, vis_send, vis_mutex, false) >= 1
+    // A struct with `mut` fields is shareable under a lock when every field is
+    // `Send` or itself shareable: the `Mutex` freezes it on the way in, and every
+    // object later stored into one of its fields is frozen on insertion.
+    TStruct(name, args) => {
+      let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, false)
+      is_mutex_inner_struct_norm(tc, name, norm_args, vis_send, vis_mutex)
+    }
+    _ => false
+  }
+}
+
+///|
+fn is_send_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
+  is_send_ty_rec(tc, t, [], [], false)
 }
 
 ///|
@@ -9730,12 +9981,20 @@ fn ty_contains_tparam(t : Ty) -> Bool {
 fn is_send_ty_impl(
   tc : TypeChecker,
   t : Ty,
-  visiting : Array[String],
+  _visiting : Array[String],
   allow_tparam : Bool,
 ) -> Bool {
-  if visiting.length() > 32 {
-    return false
-  }
+  is_send_ty_rec(tc, t, [], [], allow_tparam)
+}
+
+///|
+fn is_send_ty_rec(
+  tc : TypeChecker,
+  t : Ty,
+  vis_send : Array[Ty],
+  vis_mutex : Array[Ty],
+  allow_tparam : Bool,
+) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit => true
     TAtomicInt | TScope | TNever | TError => true
@@ -9747,19 +10006,24 @@ fn is_send_ty_impl(
     // Single-threaded handles with unsynchronized control blocks.
     TStrong(_) | TWeak(_) => false
     TParam(_) => allow_tparam
-    TImmArray(e) => is_send_ty_impl(tc, e, visiting, allow_tparam)
-    TOption(e) => is_send_ty_impl(tc, e, visiting, allow_tparam)
+    TImmArray(e) => is_send_ty_rec(tc, e, vis_send, vis_mutex, allow_tparam)
+    TOption(e) => is_send_ty_rec(tc, e, vis_send, vis_mutex, allow_tparam)
     TResult(ok, err) =>
-      is_send_ty_impl(tc, ok, visiting, allow_tparam) &&
-      is_send_ty_impl(tc, err, visiting, allow_tparam)
-    TChannel(e) => is_send_ty_impl(tc, e, visiting, allow_tparam)
+      is_send_ty_rec(tc, ok, vis_send, vis_mutex, allow_tparam) &&
+      is_send_ty_rec(tc, err, vis_send, vis_mutex, allow_tparam)
+    TChannel(e) => is_send_ty_rec(tc, e, vis_send, vis_mutex, allow_tparam)
     TMutex(e) =>
-      is_send_ty_impl(tc, e, visiting, allow_tparam) || is_mutex_inner_send(tc, e, visiting)
+      if !allow_tparam {
+        send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1
+      } else {
+        is_send_ty_rec(tc, e, vis_send, vis_mutex, true) ||
+        is_mutex_inner_send_rec(tc, e, vis_send, vis_mutex)
+      }
     TFn(_, _) => false
     TTuple(elems) => {
       let mut i = 0
       while i < elems.length() {
-        if !is_send_ty_impl(tc, elems[i], visiting, allow_tparam) {
+        if !is_send_ty_rec(tc, elems[i], vis_send, vis_mutex, allow_tparam) {
           return false
         }
         i = i + 1
@@ -9767,56 +10031,40 @@ fn is_send_ty_impl(
       true
     }
     TStruct(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
-        return true
-      }
-      match tc.structs.get(name) {
-        None => false
-        Some(sinfo) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(sinfo.decl.type_params, args)
-          let mut i = 0
-          while i < sinfo.field_tys.length() {
-            if sinfo.field_muts[i] {
-              return false
-            }
-            let fty = subst_ty(sinfo.field_tys[i], subst)
-            if !is_send_ty_impl(tc, fty, next_vis, allow_tparam) {
-              return false
-            }
-            i = i + 1
-          }
-          true
-        }
-      }
+      let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, allow_tparam)
+      is_send_struct_norm(tc, name, norm_args, vis_send, vis_mutex, allow_tparam)
     }
     TEnum(name, args) => {
-      let key = ty_to_string(t)
-      if str_arr_contains(visiting, key) {
+      let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, allow_tparam)
+      let norm_t = TEnum(name, norm_args)
+      if ty_arr_contains_exact(vis_send, norm_t) {
         return true
       }
-      match tc.enums.get(name) {
+      match tc_lookup_enum_info_qualified(tc, name) {
         None => false
         Some(einfo) => {
-          let next_vis = visiting.copy()
-          next_vis.push(key)
-          let subst = make_subst(einfo.decl.type_params, args)
+          vis_send.push(norm_t)
+          let subst = make_subst(einfo.decl.type_params, norm_args)
+          let mut ok = true
           let mut vi = 0
           while vi < einfo.variants.length() {
             let v = einfo.variants[vi]
             let mut fi = 0
             while fi < v.field_tys.length() {
               let fty = subst_ty(v.field_tys[fi], subst)
-              if !is_send_ty_impl(tc, fty, next_vis, allow_tparam) {
-                return false
+              if !is_send_ty_rec(tc, fty, vis_send, vis_mutex, allow_tparam) {
+                ok = false
+                break
               }
               fi = fi + 1
             }
+            if !ok {
+              break
+            }
             vi = vi + 1
           }
-          true
+          let _ = vis_send.pop()
+          ok
         }
       }
     }
@@ -25794,7 +26042,21 @@ fn check_method_call(
         if args.length() != 0 {
           check_mutex_arity(tc, env, method_name, args, sp)
         }
-        check_mutex_access(tc, elem, sp)
+        if !check_mutex_access(tc, elem, sp) && !is_send_ty(tc, elem, []) {
+          tc_err(
+            tc,
+            sp,
+            "E_NOT_SEND",
+            "`Mutex::lock()` cannot return non-`Send` payload `" +
+            ty_to_string(elem) +
+            "` by value because the reference could escape past `unlock()`",
+            "Send",
+            ty_to_string(elem),
+            "use `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })` to access `" +
+            ty_to_string(elem) +
+            "` under the lock, or store a `Send` type (e.g. `ImmArray`/`ImmBytes`)",
+          )
+        }
         return elem
       }
       if method_name == "set" || method_name == "unlock" {
@@ -25821,7 +26083,7 @@ fn check_method_call(
         return TUnit
       }
       if method_name == "update" {
-        check_mutex_access(tc, elem, sp)
+        let _ = check_mutex_access(tc, elem, sp)
         if args.length() != 1 {
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {
@@ -25842,7 +26104,7 @@ fn check_method_call(
         return TUnit
       }
       if method_name == "with_lock" {
-        check_mutex_access(tc, elem, sp)
+        let _ = check_mutex_access(tc, elem, sp)
         if args.length() != 1 {
           check_mutex_arity(tc, env, method_name, args, sp)
         } else {

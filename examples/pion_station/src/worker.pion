@@ -27,59 +27,59 @@ pub fn new_sse_hub() -> SseHub {
 /// Registers a new SSE subscriber channel and returns a snapshot of past frames.
 pub fn sse_subscribe(hub : SseHub) -> (Array[String], Channel[String]) {
   let ch : Channel[String] = Channel::new(512)
-  let h = hub.history.lock()
   let past : Array[String] = []
-  let mut i = 0
-  while i < h.length() {
-    past.push(h[i])
-    i = i + 1
-  }
-  let s = hub.subs.lock()
-  if hub.closed.load() != 0 {
-    ch.close()
-  } else {
-    s.push(ch)
-  }
-  hub.subs.unlock()
-  hub.history.unlock()
+  hub.history.with_lock(fn(h : Array[String]) -> Unit {
+    let mut i = 0
+    while i < h.length() {
+      past.push(h[i])
+      i = i + 1
+    }
+    hub.subs.with_lock(fn(s : Array[Channel[String]]) -> Unit {
+      if hub.closed.load() != 0 {
+        ch.close()
+      } else {
+        s.push(ch)
+      }
+    })
+  })
   (past, ch)
 }
 
 /// Records an SSE frame in history and broadcasts it to all active subscribers,
 /// dropping subscribers whose channel was closed (disconnected or `limit` reached).
 pub fn sse_broadcast(hub : SseHub, frame : String) -> Unit {
-  let h = hub.history.lock()
-  h.push(frame)
-  let s = hub.subs.lock()
-  let live : Array[Channel[String]] = []
-  let mut i = 0
-  while i < s.length() {
-    if s[i].send(frame) {
-      live.push(s[i])
-    }
-    i = i + 1
-  }
-  s.clear()
-  let mut j = 0
-  while j < live.length() {
-    s.push(live[j])
-    j = j + 1
-  }
-  hub.subs.unlock()
-  hub.history.unlock()
+  hub.history.with_lock(fn(h : Array[String]) -> Unit {
+    h.push(frame)
+    hub.subs.with_lock(fn(s : Array[Channel[String]]) -> Unit {
+      let live : Array[Channel[String]] = []
+      let mut i = 0
+      while i < s.length() {
+        if s[i].send(frame) {
+          live.push(s[i])
+        }
+        i = i + 1
+      }
+      s.clear()
+      let mut j = 0
+      while j < live.length() {
+        s.push(live[j])
+        j = j + 1
+      }
+    })
+  })
 }
 
 /// Closes all active subscriber channels on graceful shutdown.
 pub fn sse_close_all(hub : SseHub) -> Unit {
   hub.closed.store(1)
-  let s = hub.subs.lock()
-  let mut i = 0
-  while i < s.length() {
-    s[i].close()
-    i = i + 1
-  }
-  s.clear()
-  hub.subs.unlock()
+  hub.subs.with_lock(fn(s : Array[Channel[String]]) -> Unit {
+    let mut i = 0
+    while i < s.length() {
+      s[i].close()
+      i = i + 1
+    }
+    s.clear()
+  })
 }
 
 /// Deterministic FNV-1a-like 64-bit checksum for `compute` jobs.

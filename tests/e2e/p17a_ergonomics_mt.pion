@@ -249,32 +249,32 @@ pub fn main(world : World) -> Int {
         let mut i = 0
         while i < per {
           let item = "w" + wid.to_string() + ":" + i.to_string()
-          let l = log.lock()
-          l.push(item)
-          if i % 4 == 3 {
-            // Releases a string some other worker may have created.
-            match l.pop() {
-              Some(prev) => {
-                let _ = popped.fetch_add(1)
-                let _ = pop_len.fetch_add(prev.length())
+          log.with_lock(fn(l : Array[String]) -> Unit {
+            l.push(item)
+            if i % 4 == 3 {
+              // Releases a string some other worker may have created.
+              match l.pop() {
+                Some(prev) => {
+                  let _ = popped.fetch_add(1)
+                  let _ = pop_len.fetch_add(prev.length())
+                }
+                None => ()
               }
-              None => ()
             }
-          }
-          log.unlock()
-          let r = recs.lock()
-          r.push(Rec::{ id: wid * per + i, tag: "t" + i.to_string() })
-          if i % 8 == 7 {
-            r[0] = Rec::{ id: -1, tag: "replaced-" + wid.to_string() }
-          }
-          recs.unlock()
+          })
+          recs.with_lock(fn(r : Array[Rec]) -> Unit {
+            r.push(Rec::{ id: wid * per + i, tag: "t" + i.to_string() })
+            if i % 8 == 7 {
+              r[0] = Rec::{ id: -1, tag: "replaced-" + wid.to_string() }
+            }
+          })
           let key = "k" + (i % 16).to_string()
-          let m = index.lock()
-          match m.get(key) {
-            Some(bucket) => bucket.push(item)
-            None => m.set(key, [item])
-          }
-          index.unlock()
+          index.with_lock(fn(m : Map[String, Array[String]]) -> Unit {
+            match m.get(key) {
+              Some(bucket) => bucket.push(item)
+              None => m.set(key, [item])
+            }
+          })
           i = i + 1
         }
       })
@@ -282,32 +282,33 @@ pub fn main(world : World) -> Int {
     }
   })
 
-  let l = log.lock()
-  let log_len = l.length()
-  let mut log_sum = 0
-  for e in l {
-    log_sum = log_sum + e.length()
-  }
-  log.unlock()
-  let r = recs.lock()
-  let recs_len = r.length()
-  let mut tag_ok = 0
-  for rec in r {
-    if rec.tag.starts_with("t") || rec.tag.starts_with("replaced-") {
-      tag_ok = tag_ok + 1
+  let (log_len, log_sum) = log.with_lock(fn(l : Array[String]) -> (Int, Int) {
+    let mut sum = 0
+    for e in l {
+      sum = sum + e.length()
     }
-  }
-  recs.unlock()
-  let m = index.lock()
-  let mut idx_total = 0
-  let keys = m.keys()
-  for k in keys {
-    match m.get(k) {
-      Some(bucket) => idx_total = idx_total + bucket.length()
-      None => ()
+    (l.length(), sum)
+  })
+  let (recs_len, tag_ok) = recs.with_lock(fn(r : Array[Rec]) -> (Int, Int) {
+    let mut ok_n = 0
+    for rec in r {
+      if rec.tag.starts_with("t") || rec.tag.starts_with("replaced-") {
+        ok_n = ok_n + 1
+      }
     }
-  }
-  index.unlock()
+    (r.length(), ok_n)
+  })
+  let (idx_total, keys_len) = index.with_lock(fn(m : Map[String, Array[String]]) -> (Int, Int) {
+    let mut sum = 0
+    let ks = m.keys()
+    for k in ks {
+      match m.get(k) {
+        Some(bucket) => sum = sum + bucket.length()
+        None => ()
+      }
+    }
+    (sum, ks.length())
+  })
 
   let total = workers * per
   let pops = popped.load()
@@ -317,7 +318,7 @@ pub fn main(world : World) -> Int {
   recs_len == total &&
   tag_ok == total &&
   idx_total == total &&
-  keys.length() == 16 &&
+  keys_len == 16 &&
   bad == 0
   if ok {
     io_println(
@@ -329,7 +330,7 @@ pub fn main(world : World) -> Int {
       " index=" +
       idx_total.to_string() +
       " keys=" +
-      keys.length().to_string(),
+      keys_len.to_string(),
     )
     0
   } else {
