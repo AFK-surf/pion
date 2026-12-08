@@ -490,23 +490,39 @@ fi
 # 7. OOB trap parity (remove(-1), remove(len), insert(-1, v), insert(len+1, v))
 for CASE in "rem_neg" "rem_eq" "ins_neg" "ins_gt"; do
   case "$CASE" in
-    rem_neg) BODY='let a = [1, 2]; let _ = a.remove(-1)' ;;
-    rem_eq)  BODY='let a = [1, 2]; let _ = a.remove(2)' ;;
-    ins_neg) BODY='let a = [1, 2]; a.insert(-1, 9)' ;;
-    ins_gt)  BODY='let a = [1, 2]; a.insert(3, 9)' ;;
+    rem_neg) BODY='let a = [1, 2]; let _ = a.remove(-1)'; EXP_IDX='-1' ;;
+    rem_eq)  BODY='let a = [1, 2]; let _ = a.remove(2)';  EXP_IDX='2' ;;
+    ins_neg) BODY='let a = [1, 2]; a.insert(-1, 9)';      EXP_IDX='-1' ;;
+    ins_gt)  BODY='let a = [1, 2]; a.insert(3, 9)';       EXP_IDX='3' ;;
   esac
   printf 'pub fn main() -> Int { %s; 0 }\n' "$BODY" > "$TMP_DIR/oob_${CASE}.pion"
   "$PIONC" build --release -o "$TMP_DIR/oob_${CASE}" "$TMP_DIR/oob_${CASE}.pion"
-  if "$TMP_DIR/oob_${CASE}" >/dev/null 2>&1; then
+  if "$TMP_DIR/oob_${CASE}" >"$TMP_DIR/oob_${CASE}.nat.out" 2>"$TMP_DIR/oob_${CASE}.nat.err"; then
     echo "FAIL: native OOB case $CASE did not trap" >&2
     exit 1
   fi
+  NAT_ERR="$(cat "$TMP_DIR/oob_${CASE}.nat.err")"
+  case "$NAT_ERR" in
+    *"index ${EXP_IDX} out of bounds (len 2)"*) ;;
+    *)
+      echo "FAIL: native OOB case $CASE unexpected stderr: $NAT_ERR" >&2
+      exit 1
+      ;;
+  esac
   if command -v node >/dev/null 2>&1; then
     "$PIONC" build --release --target wasm32 -o "$TMP_DIR/oob_${CASE}.wasm" "$TMP_DIR/oob_${CASE}.pion"
-    if node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/oob_${CASE}.wasm" >/dev/null 2>&1; then
+    if node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/oob_${CASE}.wasm" >"$TMP_DIR/oob_${CASE}.wasm.out" 2>"$TMP_DIR/oob_${CASE}.wasm.err"; then
       echo "FAIL: wasm32 OOB case $CASE did not trap" >&2
       exit 1
     fi
+    WASM_ERR="$(cat "$TMP_DIR/oob_${CASE}.wasm.err")"
+    case "$WASM_ERR" in
+      *"index out of bounds: idx=${EXP_IDX}, len=2"*) ;;
+      *)
+        echo "FAIL: wasm32 OOB case $CASE unexpected stderr: $WASM_ERR" >&2
+        exit 1
+        ;;
+    esac
   fi
 done
 echo "6-7. Array remove/insert/index_of (1B/4B/8B/RC/flat/Eq/Imm/Fixed + ASan + Wasm32 + 4x OOB traps) -> OK"
