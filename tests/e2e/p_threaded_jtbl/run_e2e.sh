@@ -156,6 +156,100 @@ lines.append("  %bres =l loadl %acc_s")
 lines.append("  ret %bres")
 lines.append("}")
 
+# interp256_ub: 256-arm u8-loaded threaded Jjtbl; bounds are proven by loadub (0..255 < 256)
+# so cmp+jae/bhs must be elided on every target while op 255 returns.
+lines.append("")
+lines.append("export function l $interp256_ub(l %code, l %acc0) {")
+lines.append("@entry")
+lines.append("  %pc_s =l alloc8 8")
+lines.append("  %acc_s =l alloc8 8")
+lines.append("  storel 0, %pc_s")
+lines.append("  storel %acc0, %acc_s")
+lines.append("  jmp @dispatch")
+lines.append("@dispatch")
+lines.append("  %pc =l loadl %pc_s")
+lines.append("  %ptr =l add %code, %pc")
+lines.append("  %op0 =w loadub %ptr")
+lines.append("  %op1 =l extuw %op0")
+lines.append("  %op =w copy %op1")
+t256 = ", ".join(f"@u{i}" for i in range(256))
+lines.append(f"  jtbl %op, @udef, {t256}")
+for i in range(255):
+    lines.append(f"@u{i}")
+    lines.append(f"  %pc{i} =l add %pc, 1")
+    lines.append(f"  storel %pc{i}, %pc_s")
+    lines.append(f"  %acc{i}_in =l loadl %acc_s")
+    c = (i * 13 + 5) & 255
+    if (i & 1) == 0:
+        lines.append(f"  %acc{i} =l add %acc{i}_in, {c}")
+    else:
+        lines.append(f"  %acc{i} =l xor %acc{i}_in, {c}")
+    lines.append(f"  storel %acc{i}, %acc_s")
+    lines.append("  jmp @dispatch")
+lines.append("@u255")
+lines.append("@udef")
+lines.append("  %ures =l loadl %acc_s")
+lines.append("  ret %ures")
+lines.append("}")
+
+# interp64_mask: 64-arm Jjtbl with index masked by `and 63` (< 64); bounds proven.
+lines.append("")
+lines.append("export function l $interp64_mask(l %code, l %acc0) {")
+lines.append("@entry")
+lines.append("  %pc_s =l alloc8 8")
+lines.append("  %acc_s =l alloc8 8")
+lines.append("  storel 0, %pc_s")
+lines.append("  storel %acc0, %acc_s")
+lines.append("  jmp @dispatch")
+lines.append("@dispatch")
+lines.append("  %pc =l loadl %pc_s")
+lines.append("  %off =l shl %pc, 2")
+lines.append("  %ptr =l add %code, %off")
+lines.append("  %raw =w loaduw %ptr")
+lines.append("  %op =w and %raw, 63")
+m64 = ", ".join(f"@m{i}" for i in range(64))
+lines.append(f"  jtbl %op, @mdef, {m64}")
+for i in range(63):
+    lines.append(f"@m{i}")
+    lines.append(f"  %pc{i} =l add %pc, 1")
+    lines.append(f"  storel %pc{i}, %pc_s")
+    lines.append(f"  %acc{i}_in =l loadl %acc_s")
+    lines.append(f"  %acc{i} =l add %acc{i}_in, {i * 3 + 1}")
+    lines.append(f"  storel %acc{i}, %acc_s")
+    lines.append("  jmp @dispatch")
+lines.append("@m63")
+lines.append("@mdef")
+lines.append("  %mres =l loadl %acc_s")
+lines.append("  ret %mres")
+lines.append("}")
+
+# extuw_elide / extuw_keep_cast / extuw_keep_arg: verify redundant same-reg Oextuw
+# elision on amd64 is applied after loadub and NOT applied after Ocast or 64-bit arg.
+lines.append("")
+lines.append("export function l $extuw_elide(l %p, l %tbl) {")
+lines.append("@start")
+lines.append("  %b =w loadub %p")
+lines.append("  %x =l extuw %b")
+lines.append("  %s =l shl %x, 3")
+lines.append("  %q =l add %tbl, %s")
+lines.append("  %v =l loadl %q")
+lines.append("  ret %v")
+lines.append("}")
+lines.append("")
+lines.append("export function l $extuw_keep_cast(s %v) {")
+lines.append("@start")
+lines.append("  %w =w cast %v")
+lines.append("  %x =l extuw %w")
+lines.append("  ret %x")
+lines.append("}")
+lines.append("")
+lines.append("export function l $extuw_keep_arg(l %v) {")
+lines.append("@start")
+lines.append("  %w =w copy %v")
+lines.append("  %x =l extuw %w")
+lines.append("  ret %x")
+lines.append("}")
+
 with open(os.path.join(out_dir, "interp.ssa"), "w") as f:
     f.write("\n".join(lines) + "\n")
 
@@ -199,6 +293,11 @@ c_src = r'''
 extern int64_t interp64(const uint32_t *code, int64_t acc0);
 extern int64_t bigframe64(const uint32_t *code, int64_t acc0);
 extern int64_t small8(const uint32_t *code, int64_t acc0);
+extern int64_t interp256_ub(const uint8_t *code, int64_t acc0);
+extern int64_t interp64_mask(const uint32_t *code, int64_t acc0);
+extern int64_t extuw_elide(const uint8_t *p, const int64_t *tbl);
+extern int64_t extuw_keep_cast(double v);
+extern int64_t extuw_keep_arg(int64_t v);
 
 void touch_slots(void *pad, int64_t *pc_s, int64_t *acc_s) {
     (void)pad;
@@ -283,6 +382,57 @@ int main(void) {
         bad++;
     }
 
+    /* interp256_ub: exercise all 255 non-exit opcodes + 255 exit */
+    uint8_t *bprog = (uint8_t *)malloc(10001);
+    if (!bprog) return 2;
+    int64_t bwant = 17;
+    for (int i = 0; i < 10000; i++) {
+        uint8_t op = (uint8_t)(i < 255 ? i : ((i * 37 + 11) % 255));
+        bprog[i] = op;
+        int64_t c = (int64_t)((op * 13u + 5u) & 255u);
+        bwant = (op & 1u) ? (bwant ^ c) : (int64_t)((uint64_t)bwant + (uint64_t)c);
+    }
+    bprog[10000] = 255u;
+    int64_t bg = interp256_ub(bprog, 17);
+    if (bg != bwant) {
+        fprintf(stderr, "interp256_ub mismatch: got=%lld want=%lld\n", (long long)bg, (long long)bwant);
+        bad++;
+    }
+    free(bprog);
+
+    /* interp64_mask: dirty upper bits masked by 63, exit on 63 */
+    int64_t mwant = -123;
+    for (int i = 0; i < 4096; i++) {
+        uint32_t op = (uint32_t)(i < 63 ? i : ((i * 29 + 7) % 63));
+        prog[i] = 0xfeed0000u | (op + 64u * ((uint32_t)i & 3u));
+        mwant = (int64_t)((uint64_t)mwant + (uint64_t)(op * 3u + 1u));
+    }
+    prog[4096] = 0xcafe0000u | 63u | 128u;
+    int64_t mg = interp64_mask(prog, -123);
+    if (mg != mwant) {
+        fprintf(stderr, "interp64_mask mismatch: got=%lld want=%lld\n", (long long)mg, (long long)mwant);
+        bad++;
+    }
+
+    /* extuw elision & soundness checks (dirty upper 32 bits must be cleared!) */
+    int64_t tbl[256];
+    for (int i = 0; i < 256; i++) tbl[i] = (int64_t)i * 0x100000003LL + 7;
+    uint8_t idx_b = 0xf5u;
+    if (extuw_elide(&idx_b, tbl) != tbl[0xf5u]) {
+        fprintf(stderr, "extuw_elide mismatch\n");
+        bad++;
+    }
+    union { double d; uint64_t u; } u;
+    u.u = 0xdeadbeef87654321ULL;
+    if ((uint64_t)extuw_keep_cast(u.d) != 0x87654321ULL) {
+        fprintf(stderr, "extuw_keep_cast mismatch: got=0x%llx\n", (unsigned long long)extuw_keep_cast(u.d));
+        bad++;
+    }
+    if ((uint64_t)extuw_keep_arg((int64_t)0xcafebabe12345678ULL) != 0x12345678ULL) {
+        fprintf(stderr, "extuw_keep_arg mismatch: got=0x%llx\n", (unsigned long long)extuw_keep_arg((int64_t)0xcafebabe12345678ULL));
+        bad++;
+    }
+
     free(prog);
     printf("p_threaded_jtbl bad %d\n", bad);
     return bad ? 1 : 0;
@@ -324,6 +474,20 @@ for t in ("amd64_sysv", "amd64_win"):
     n_small_tbl = len(re.findall(r'^\.?L?jt\d+:', small, re.M))
     if n_small_jmp != 1 or n_small_tbl != 1:
         raise SystemExit(f"FAIL: p_threaded_jtbl {t} small8: jmp={n_small_jmp} tbl={n_small_tbl}")
+    # Unproven bounds (and 255 with njtbl=64) must keep cmpl+jae.
+    if big.count("cmpl $64") < 60 or big.count("jae ") < 60:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp64 missing bounds check")
+    # Proven bounds (256-arm loadub and 64-arm and 63) must elide cmpl+jae completely.
+    u256 = split_fn(s, "interp256_ub")
+    m64 = split_fn(s, "interp64_mask")
+    if u256.count("jmpq *%r11") < 250 or u256.count("cmpl ") != 0 or u256.count("jae ") != 0:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp256_ub: jmp={u256.count('jmpq *%r11')} cmpl={u256.count('cmpl ')} jae={u256.count('jae ')}")
+    if m64.count("jmpq *%r11") < 60 or m64.count("cmpl ") != 0 or m64.count("jae ") != 0:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp64_mask: jmp={m64.count('jmpq *%r11')} cmpl={m64.count('cmpl ')} jae={m64.count('jae ')}")
+    # Redundant same-reg Oextuw after loadub must be elided on amd64.
+    ee = split_fn(s, "extuw_elide")
+    if re.search(r'\bmovl\s+%e\w+,\s+%e\w+', ee):
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} extuw_elide kept redundant movl:\n{ee}")
 
 for t in ("arm64", "arm64_apple"):
     s = open(f"{td}/interp_{t}.s").read()
@@ -345,6 +509,15 @@ for t in ("arm64", "arm64_apple"):
     n_small_tbl = len(re.findall(r'^(?:\.L|L)jt\d+:', small, re.M))
     if n_small_br != 1 or n_small_tbl != 1:
         raise SystemExit(f"FAIL: p_threaded_jtbl {t} small8: br={n_small_br} tbl={n_small_tbl}")
+    # Unproven bounds must keep cmp+bhs; proven bounds (loadub 256 / and 63) must elide them.
+    if len(re.findall(r'\bbhs\b', big)) < 60:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp64 missing bhs bounds check")
+    u256 = split_fn(s, "interp256_ub")
+    m64 = split_fn(s, "interp64_mask")
+    if len(re.findall(r'\bbr\s+x17\b', u256)) < 250 or re.search(r'\b(cmp|bhs|bcc)\b', u256):
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp256_ub kept bounds check")
+    if len(re.findall(r'\bbr\s+x17\b', m64)) < 60 or re.search(r'\b(cmp|bhs|bcc)\b', m64):
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp64_mask kept bounds check")
 
 # Direct --obj byte checks across all 4 targets (ELF, COFF, Mach-O):
 for t in ("amd64_sysv", "amd64_win"):

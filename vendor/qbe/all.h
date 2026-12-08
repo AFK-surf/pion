@@ -745,3 +745,53 @@ qbe_threaded_jtbl_target(const Blk *b, const Fn *fn)
 		return ht;
 	return 0;
 }
+
+/* True when b->jmp.arg (as Kw) is statically guaranteed < b->njtbl by instructions
+ * inside b, so the range check (cmp + jae/bhs) before table lookup is dead. */
+static inline int
+qbe_jtbl_bounds_proven(const Blk *b, const Fn *fn)
+{
+	if (!b || b->jmp.type != Jjtbl || !isreg(b->jmp.arg) || b->njtbl == 0)
+		return 0;
+	Ref cur = b->jmp.arg;
+	for (uint n = b->nins; n; n--) {
+		const Ins *i = &b->ins[n - 1];
+		if (i->op == Onop || i->op == Odbgloc)
+			continue;
+		if (req(i->to, cur)) {
+			switch (i->op) {
+			case Oloadub:
+			case Oextub:
+				return b->njtbl >= 256u;
+			case Oloaduh:
+			case Oextuh:
+				return b->njtbl >= 65536u;
+			case Oand:
+				if (i->cls == Kw || i->cls == Kl) {
+					Ref cr = rtype(i->arg[1]) == RCon ? i->arg[1]
+						: (rtype(i->arg[0]) == RCon ? i->arg[0] : R);
+					if (rtype(cr) == RCon && fn->con[cr.val].type == CBits) {
+						uint32_t m = (uint32_t)fn->con[cr.val].bits.i;
+						return m < b->njtbl;
+					}
+				}
+				return 0;
+			case Oextuw:
+			case Oextsw:
+			case Ocopy:
+				if ((i->cls == Kw || i->cls == Kl) && isreg(i->arg[0])) {
+					cur = i->arg[0];
+					continue;
+				}
+				return 0;
+			default:
+				return 0;
+			}
+		}
+		if (i->op == Ocall || i->op == Oswap || i->op == Osign
+		|| i->op == Oxdiv || i->op == Oxidiv || i->op == Oximul
+		|| i->op == Odiv || i->op == Oudiv || i->op == Orem || i->op == Ourem)
+			return 0;
+	}
+	return 0;
+}

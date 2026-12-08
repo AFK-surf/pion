@@ -56,7 +56,8 @@ KINDS = [
     ('store', ['%i =w loadw %p', 'storew %arg, $p118_cell'], 'x', 0, 'w'),
     ('mul', ['%x =w copy %w', '%i =w mul %x, %arg'], 'x * y', 0, 'w'),
     ('shl', ['%x =w copy %w', '%i =w shl %x, 1'], 'x << 1', 0, 'w'),
-    ('urem', ['%x =w copy %w', '%d1 =w or %arg, 1', '%i =w urem %x, %d1'], 'x % (y | 1u)', 0, 'w'),
+    # urem lowers to divl + Kw Ocopy (%edx -> dst), whose 32-bit movl clears the high half.
+    ('urem', ['%x =w copy %w', '%d1 =w or %arg, 1', '%i =w urem %x, %d1'], 'x % (y | 1u)', 1, 'w'),
     ('loadsb', ['%i =w loadsb %p'], '(uint32_t)(int32_t)(int8_t)(uint8_t)x', 0, 'w'),
     ('loadsh', ['%i =w loadsh %p'], '(uint32_t)(int32_t)(int16_t)(uint16_t)x', 0, 'w'),
     ('loadl', ['%i =l loadl %p'], 'x', 0, 'l'),
@@ -306,7 +307,11 @@ def main():
     for kind, setup, _, proven, cls in KINDS:
         for live in (0, 1):
             ssa += jtbl_fun(kind, setup, live, cls)
-            expect.append(f'd_{kind}_{live} ' + (('live' if proven else 'livenorm') if live else ('direct' if proven else 'norm')) + f' {NTBL}')
+            # d_call_0 keeps %i in callee-saved %rbx across the call, then copies
+            # it into %r10d via Kw Ocopy (`movl %ebx, %r10d`), which zeroes the high half;
+            # d_call_1 stays in %rbx across the call and still requires normalization.
+            eff_proven = 1 if (kind == 'call' and live == 0) else proven
+            expect.append(f'd_{kind}_{live} ' + (('live' if eff_proven else 'livenorm') if live else ('direct' if eff_proven else 'norm')) + f' {NTBL}')
     ssa += press_fun(0) + press_fun(1) + ext_fun()
     expect += [f'press_0 direct {NTBL}', f'press_1 slot {NTBL}', f'ext_1 live {NTBL}']
     rows = bounds()

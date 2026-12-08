@@ -2023,15 +2023,17 @@ emitjtbl(Blk *b, EF *e, LayoutBlock *l, int emit_table)
 		idx_hw = hw_reg(b->jmp.arg.val);
 	}
 
-	/* cmpl $njtbl, %idx_d */
-	enc_alu_imm(0, 7, rm_reg(idx_hw), (int64_t)(int32_t)b->njtbl);
+	if (!qbe_jtbl_bounds_proven(b, e->fn)) {
+		/* cmpl $njtbl, %idx_d */
+		enc_alu_imm(0, 7, rm_reg(idx_hw), (int64_t)(int32_t)b->njtbl);
 
-	/* jae default_blk (b->s1) */
-	emit_u8(0x0f);
-	emit_u8((uint8_t)(0x80u | CC_AE));
-	uint32_t jae_disp = text_pos();
-	emit_u32(0);
-	ef_add_fixup(e, jae_disp, text_pos(), b->s1->id, 1, CC_AE);
+		/* jae default_blk (b->s1) */
+		emit_u8(0x0f);
+		emit_u8((uint8_t)(0x80u | CC_AE));
+		uint32_t jae_disp = text_pos();
+		emit_u32(0);
+		ef_add_fixup(e, jae_disp, text_pos(), b->s1->id, 1, CC_AE);
+	}
 
 	/* leaq tbl(%rip), %r11 */
 	uint8_t r11 = hw_reg(R11);
@@ -2492,11 +2494,15 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 				pc = (uint32_t)align_up(pc, 16);
 			l->new_start = pc;
 			if (l->has_jtbl) {
-				assert(l->limit == l->first + 1);
-				BrFixup *f = e->fixups + l->first;
-				uint32_t shrink = wide[l->first] ? 0u : 4u;
-				next[l->first] = l->new_start + (f->next_pc - l->start) - shrink;
-				pc = next[l->first] + (l->jtbl_tail_end - f->next_pc);
+				if (l->limit > l->first) {
+					assert(l->limit == l->first + 1);
+					BrFixup *f = e->fixups + l->first;
+					uint32_t shrink = wide[l->first] ? 0u : 4u;
+					next[l->first] = l->new_start + (f->next_pc - l->start) - shrink;
+					pc = next[l->first] + (l->jtbl_tail_end - f->next_pc);
+				} else {
+					pc = l->new_start + (l->jtbl_tail_end - l->start);
+				}
 				if (l->has_jtbl == 1) {
 					l->jtbl_new_base = (uint32_t)align_up(pc, 4);
 					pc = l->jtbl_new_base + l->jtbl_njtbl * 4u;
@@ -2528,7 +2534,7 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 	for (Blk *b = fn->start; b; b = b->link) {
 		LayoutBlock *l = blocks + b->id;
 		emit_nops(&out, l->new_start - out.len);
-		uint32_t stop = l->end;
+		uint32_t stop = (l->has_jtbl && l->first == l->limit) ? l->jtbl_tail_end : l->end;
 		if (l->first != l->limit) {
 			BrFixup *f = e->fixups + l->first;
 			stop = f->disp_off - (f->is_cond ? 2u : 1u);
@@ -2559,11 +2565,16 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 			assert(out.len == next[k]);
 		}
 		if (l->has_jtbl) {
-			BrFixup *f = e->fixups + l->first;
-			uint32_t tail_start = (uint32_t)out.len;
-			uint32_t tail_len = l->jtbl_tail_end - f->next_pc;
-			buf_put(&out, sec->buf.data + f->next_pc, tail_len);
-			uint32_t lea_disp_new = tail_start + (l->jtbl_lea_off - f->next_pc);
+			uint32_t lea_disp_new;
+			if (l->first != l->limit) {
+				BrFixup *f = e->fixups + l->first;
+				uint32_t tail_start = (uint32_t)out.len;
+				uint32_t tail_len = l->jtbl_tail_end - f->next_pc;
+				buf_put(&out, sec->buf.data + f->next_pc, tail_len);
+				lea_disp_new = tail_start + (l->jtbl_lea_off - f->next_pc);
+			} else {
+				lea_disp_new = l->new_start + (l->jtbl_lea_off - l->start);
+			}
 			uint32_t tbl_base;
 			if (l->has_jtbl == 1) {
 				tbl_base = l->jtbl_new_base;
@@ -2715,11 +2726,18 @@ amd64_elf_fn(Fn *fn)
 			|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl;
 		for (uint n = b->nins; n > 0; n--)
 			dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
+		uint32_t w32 = 0;
 		for (uint n = 0; n < b->nins; n++) {
 			Ins *i = &b->ins[n];
-			if (dead[n+1] && (emit_zero_idiom(i, fn) || emit_lea_add(i, fn)))
+			if (i->op == Oextuw && i->cls == Kl && isreg(i->to)
+			&& req(i->to, i->arg[0]) && (w32 & amd64_gpr_bit(i->to.val)))
 				continue;
+			if (dead[n+1] && (emit_zero_idiom(i, fn) || emit_lea_add(i, fn))) {
+				w32 = amd64_w32_update(i, w32);
+				continue;
+			}
 			emitins(*i, &e);
+			w32 = amd64_w32_update(i, w32);
 		}
 		free(dead);
 

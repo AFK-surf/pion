@@ -810,11 +810,19 @@ emitblk(Blk *b, E *e)
 		|| b->jmp.type == Jjmp || b->jmp.type == Jjtbl);
 	for (n = b->nins; n > 0; n--)
 		dead[n-1] = flags_dead_before(&b->ins[n-1], dead[n]);
+	uint32_t w32 = 0;
 	for (n = 0; n < b->nins; n++) {
-		if (dead[n+1] && (emit_zero_idiom(&b->ins[n], e)
-		|| emit_lea_add(&b->ins[n], e)))
+		Ins *i = &b->ins[n];
+		if (i->op == Oextuw && i->cls == Kl && isreg(i->to)
+		&& req(i->to, i->arg[0]) && (w32 & amd64_gpr_bit(i->to.val)))
 			continue;
-		emitins(b->ins[n], e);
+		if (dead[n+1] && (emit_zero_idiom(i, e)
+		|| emit_lea_add(i, e))) {
+			w32 = amd64_w32_update(i, w32);
+			continue;
+		}
+		emitins(*i, e);
+		w32 = amd64_w32_update(i, w32);
 	}
 	if (dead != sbuf)
 		free(dead);
@@ -836,8 +844,10 @@ emitjtbl(Blk *b, int id0, E *e, int emit_table)
 		assert(isreg(b->jmp.arg));
 		idx_reg = rname[b->jmp.arg.val][SWord];
 	}
-	fprintf(f, "\tcmpl $%"PRIu32", %%%s\n", b->njtbl, idx_reg);
-	fprintf(f, "\tjae %sbb%d\n", T.asloc, id0 + b->s1->id);
+	if (!qbe_jtbl_bounds_proven(b, e->fn)) {
+		fprintf(f, "\tcmpl $%"PRIu32", %%%s\n", b->njtbl, idx_reg);
+		fprintf(f, "\tjae %sbb%d\n", T.asloc, id0 + b->s1->id);
+	}
 	fprintf(f, "\tleaq %sjt%d(%%rip), %%r11\n", T.asloc, jtid);
 	if (amd64_table_word(b))
 		address_index = rname[b->jmp.arg.val][SLong];

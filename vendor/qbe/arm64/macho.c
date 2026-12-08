@@ -2487,20 +2487,22 @@ me_emit_jtbl_dispatch(Blk *b, ME *e, int is_owner)
 		assert(isreg(b->jmp.arg));
 		idx = greg(b->jmp.arg.val);
 	}
-	if (b->njtbl <= 4095) {
-		/* cmp w<idx>, #njtbl (subs wzr, w<idx>, #njtbl) */
-		emit_u32(0x7100001fu | (b->njtbl << 10) | (idx << 5));
-	} else if (b->njtbl <= 65535) {
-		enc_movz(0, 17, (uint16_t)b->njtbl, 0);
-		/* cmp w<idx>, w17 (subs wzr, w<idx>, w17) */
-		emit_u32(0x6b11001fu | (idx << 5));
-	} else {
-		enc_movz(0, 17, (uint16_t)(b->njtbl & 0xffffu), 0);
-		enc_movk(0, 17, (uint16_t)(b->njtbl >> 16), 1);
-		emit_u32(0x6b11001fu | (idx << 5));
+	if (!qbe_jtbl_bounds_proven(b, e->fn)) {
+		if (b->njtbl <= 4095) {
+			/* cmp w<idx>, #njtbl (subs wzr, w<idx>, #njtbl) */
+			emit_u32(0x7100001fu | (b->njtbl << 10) | (idx << 5));
+		} else if (b->njtbl <= 65535) {
+			enc_movz(0, 17, (uint16_t)b->njtbl, 0);
+			/* cmp w<idx>, w17 (subs wzr, w<idx>, w17) */
+			emit_u32(0x6b11001fu | (idx << 5));
+		} else {
+			enc_movz(0, 17, (uint16_t)(b->njtbl & 0xffffu), 0);
+			enc_movk(0, 17, (uint16_t)(b->njtbl >> 16), 1);
+			emit_u32(0x6b11001fu | (idx << 5));
+		}
+		/* b.hs <s1> (cond 0x2 = CS/HS) */
+		me_condbr(e, 0x54000002u, b->s1->id);
 	}
-	/* b.hs <s1> (cond 0x2 = CS/HS) */
-	me_condbr(e, 0x54000002u, b->s1->id);
 	if (is_owner) {
 		/* adr x17, .+16 */
 		emit_u32(0x10000091u);

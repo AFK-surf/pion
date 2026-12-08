@@ -1224,32 +1224,34 @@ arm64_emit_jtbl(Blk *b, int id0, int far, E *e, int emit_table)
 		assert(isreg(b->jmp.arg));
 		idx_r = b->jmp.arg.val;
 	}
-	if (b->njtbl <= 4095) {
-		fprintf(e->f, "\tcmp\t%s, #%"PRIu32"\n",
-			rname(idx_r, Kw), b->njtbl);
-	} else if (b->njtbl <= 65535) {
-		fprintf(e->f,
-			"\tmov\tw17, #%"PRIu32"\n"
-			"\tcmp\t%s, w17\n",
-			b->njtbl, rname(idx_r, Kw));
-	} else {
-		fprintf(e->f,
-			"\tmov\tw17, #%"PRIu32"\n"
-			"\tmovk\tw17, #%"PRIu32", lsl #16\n"
-			"\tcmp\t%s, w17\n",
-			b->njtbl & 0xffffu, b->njtbl >> 16,
-			rname(idx_r, Kw));
-	}
-	if (!far) {
-		fprintf(e->f,
-			"\tbhs\t%s%d\n",
-			T.asloc, id0 + b->s1->id);
-	} else {
-		fprintf(e->f,
-			"\tbcc\t1f\n"
-			"\tb\t%s%d\n"
-			"1:\n",
-			T.asloc, id0 + b->s1->id);
+	if (!qbe_jtbl_bounds_proven(b, e->fn)) {
+		if (b->njtbl <= 4095) {
+			fprintf(e->f, "\tcmp\t%s, #%"PRIu32"\n",
+				rname(idx_r, Kw), b->njtbl);
+		} else if (b->njtbl <= 65535) {
+			fprintf(e->f,
+				"\tmov\tw17, #%"PRIu32"\n"
+				"\tcmp\t%s, w17\n",
+				b->njtbl, rname(idx_r, Kw));
+		} else {
+			fprintf(e->f,
+				"\tmov\tw17, #%"PRIu32"\n"
+				"\tmovk\tw17, #%"PRIu32", lsl #16\n"
+				"\tcmp\t%s, w17\n",
+				b->njtbl & 0xffffu, b->njtbl >> 16,
+				rname(idx_r, Kw));
+		}
+		if (!far) {
+			fprintf(e->f,
+				"\tbhs\t%s%d\n",
+				T.asloc, id0 + b->s1->id);
+		} else {
+			fprintf(e->f,
+				"\tbcc\t1f\n"
+				"\tb\t%s%d\n"
+				"1:\n",
+				T.asloc, id0 + b->s1->id);
+		}
 	}
 	fprintf(e->f,
 		"\tadr\tx17, %sjt%d\n"
