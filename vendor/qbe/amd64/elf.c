@@ -1998,16 +1998,54 @@ typedef struct {
 	uint32_t before, start, end, new_start;
 	size_t first, limit;
 	int aligned;
-	int has_jtbl;
+	int has_jtbl; /* 0: none, 1: owns inline table, 2: threaded tail referencing jtbl_owner_bid */
 	uint32_t jtbl_lea_off;
 	uint32_t jtbl_tail_end;
 	uint32_t jtbl_njtbl;
+	uint32_t jtbl_base_off;
 	uint32_t jtbl_new_base;
+	uint32_t jtbl_owner_bid;
 	size_t jt_first, jt_limit;
 } LayoutBlock;
 
+static int
+amd64_ref_no_reloc(Ref r, Fn *fn)
+{
+	if (rtype(r) == RCon)
+		return fn->con[r.val].type == CBits;
+	if (rtype(r) == RMem)
+		return fn->mem[r.val].offset.type != CAddr;
+	return 1;
+}
+
+static int
+amd64_is_threaded_jtbl(Blk *h, Fn *fn)
+{
+	if (!h || h->jmp.type != Jjtbl || h->njtbl < 64)
+		return 0;
+	uint real = 0;
+	for (uint n = 0; n < h->nins; n++) {
+		Ins *i = &h->ins[n];
+		int op = i->op;
+		if (op == Onop || op == Odbgloc)
+			continue;
+		if (++real > 6)
+			return 0;
+		if (KBASE(i->cls) != 0)
+			return 0;
+		int ok = isload(op) || op == Ocopy || op == Oand || op == Oshl
+			|| op == Oshr || op == Osar || op == Oadd || op == Osub
+			|| (op >= Oextsb && op <= Oextuw);
+		if (!ok)
+			return 0;
+		if (!amd64_ref_no_reloc(i->arg[0], fn) || !amd64_ref_no_reloc(i->arg[1], fn))
+			return 0;
+	}
+	return 1;
+}
+
 static void
-emitjtbl(Blk *b, EF *e, LayoutBlock *l)
+emitjtbl(Blk *b, EF *e, LayoutBlock *l, int emit_table)
 {
 	uint8_t idx_hw;
 
@@ -2066,6 +2104,15 @@ emitjtbl(Blk *b, EF *e, LayoutBlock *l)
 
 	uint32_t tail_end = text_pos();
 
+	l->jtbl_lea_off = lea_disp_off;
+	l->jtbl_tail_end = tail_end;
+	l->jtbl_njtbl = b->njtbl;
+	if (!emit_table) {
+		l->has_jtbl = 2;
+		l->jtbl_owner_bid = b->id;
+		return;
+	}
+
 	/* Align inline 32-bit offset table to 4 bytes */
 	sec_align(E0.cur_text_sec, 4);
 	uint32_t tbl_base_off = text_pos();
@@ -2075,9 +2122,7 @@ emitjtbl(Blk *b, EF *e, LayoutBlock *l)
 		(uint32_t)(int32_t)(tbl_base_off - lea_next_pc));
 
 	l->has_jtbl = 1;
-	l->jtbl_lea_off = lea_disp_off;
-	l->jtbl_tail_end = tail_end;
-	l->jtbl_njtbl = b->njtbl;
+	l->jtbl_base_off = tbl_base_off;
 	l->jt_first = e->njtfixups;
 	for (uint32_t jk = 0; jk < b->njtbl; jk++) {
 		uint32_t entry_off = text_pos();
@@ -2488,8 +2533,10 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 				uint32_t shrink = wide[l->first] ? 0u : 4u;
 				next[l->first] = l->new_start + (f->next_pc - l->start) - shrink;
 				pc = next[l->first] + (l->jtbl_tail_end - f->next_pc);
-				l->jtbl_new_base = (uint32_t)align_up(pc, 4);
-				pc = l->jtbl_new_base + l->jtbl_njtbl * 4u;
+				if (l->has_jtbl == 1) {
+					l->jtbl_new_base = (uint32_t)align_up(pc, 4);
+					pc = l->jtbl_new_base + l->jtbl_njtbl * 4u;
+				}
 			} else {
 				pc += l->end - l->start;
 				uint32_t shrink = 0;
@@ -2553,16 +2600,27 @@ relaxloops(Fn *fn, EF *e, LayoutBlock *blocks)
 			uint32_t tail_len = l->jtbl_tail_end - f->next_pc;
 			buf_put(&out, sec->buf.data + f->next_pc, tail_len);
 			uint32_t lea_disp_new = tail_start + (l->jtbl_lea_off - f->next_pc);
-			patch_u32(out.data + lea_disp_new,
-				(uint32_t)(int32_t)((int64_t)l->jtbl_new_base - (int64_t)(lea_disp_new + 4u)));
-			while (out.len < l->jtbl_new_base)
-				buf_put_u8(&out, 0x00);
-			for (size_t jk = l->jt_first; jk < l->jt_limit; jk++) {
-				int64_t d = (int64_t)blocks[e->jtfixups[jk].target_bid].new_start
-					- (int64_t)l->jtbl_new_base;
-				if (!fits_i32(d))
-					die("elf: jtbl offset out of range in %s", fn->name);
-				buf_put_u32(&out, (uint32_t)(int32_t)d);
+			uint32_t tbl_base;
+			if (l->has_jtbl == 1) {
+				tbl_base = l->jtbl_new_base;
+			} else {
+				assert(blocks[l->jtbl_owner_bid].has_jtbl == 1);
+				tbl_base = blocks[l->jtbl_owner_bid].jtbl_new_base;
+			}
+			int64_t lea_d = (int64_t)tbl_base - (int64_t)(lea_disp_new + 4u);
+			if (!fits_i32(lea_d))
+				die("elf: jtbl lea out of range in %s", fn->name);
+			patch_u32(out.data + lea_disp_new, (uint32_t)(int32_t)lea_d);
+			if (l->has_jtbl == 1) {
+				while (out.len < l->jtbl_new_base)
+					buf_put_u8(&out, 0x00);
+				for (size_t jk = l->jt_first; jk < l->jt_limit; jk++) {
+					int64_t d = (int64_t)blocks[e->jtfixups[jk].target_bid].new_start
+						- (int64_t)l->jtbl_new_base;
+					if (!fits_i32(d))
+						die("elf: jtbl offset out of range in %s", fn->name);
+					buf_put_u32(&out, (uint32_t)(int32_t)d);
+				}
 			}
 		} else {
 			assert(stop == l->end);
@@ -2743,7 +2801,20 @@ amd64_elf_fn(Fn *fn)
 			emit_u8(0xc3); /* ret */
 			break;
 
-		case Jjmp:
+		case Jjmp: {
+			Blk *ht = b->s1;
+			for (int hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
+				ht = ht->s1;
+			if (b->s1 != b->link && ht != b && amd64_is_threaded_jtbl(ht, fn)) {
+				for (uint hn = 0; hn < ht->nins; hn++) {
+					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
+						continue;
+					emitins(ht->ins[hn], &e);
+				}
+				emitjtbl(ht, &e, l, 0);
+				break;
+			}
+		}
 		Jmp:
 			if (b->s1 != b->link) {
 				emit_u8(0xe9);
@@ -2756,7 +2827,7 @@ amd64_elf_fn(Fn *fn)
 			break;
 
 		case Jjtbl:
-			emitjtbl(b, &e, l);
+			emitjtbl(b, &e, l, 1);
 			break;
 
 		default: {
@@ -2805,6 +2876,18 @@ amd64_elf_fn(Fn *fn)
 			if (!fits_i32(diff))
 				die("elf: jtbl offset out of range in %s", fn->name);
 			patch_u32(code + jf->entry_off, (uint32_t)(int32_t)diff);
+		}
+		/* Patch threaded jtbl lea displacements */
+		for (Blk *b = fn->start; b; b = b->link) {
+			LayoutBlock *l = &layout[b->id];
+			if (l->has_jtbl == 2) {
+				assert(layout[l->jtbl_owner_bid].has_jtbl == 1);
+				int64_t diff = (int64_t)layout[l->jtbl_owner_bid].jtbl_base_off
+					- (int64_t)(l->jtbl_lea_off + 4u);
+				if (!fits_i32(diff))
+					die("elf: jtbl lea out of range in %s", fn->name);
+				patch_u32(code + l->jtbl_lea_off, (uint32_t)(int32_t)diff);
+			}
 		}
 	}
 

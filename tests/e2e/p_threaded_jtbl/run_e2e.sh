@@ -1,0 +1,373 @@
+#!/bin/sh
+# Shared-table threaded Jjtbl dispatch in QBE (amd64/arm64 text + --obj):
+#   When a large Jjtbl dispatch block (njtbl >= 64) has a tiny pure integer
+#   header (<= 6 non-nop GPR insns, no symbol relocations), unconditional Jjmp
+#   backedges to it (directly or through up to 3 empty forwarding blocks)
+#   replicate the dispatch sequence inline while sharing the single jump table.
+# Verifies:
+#   1. interp64 (64-arm interpreter loop with direct + forwarded backedges)
+#      emits >= 60 indirect jumps sharing 1 jump table on amd64_sysv, amd64_win,
+#      arm64, arm64_apple (text + amd64_sysv/arm64_apple --obj).
+#   2. small8 (8-arm loop, njtbl < 64) emits exactly 1 indirect jump (+0 B on
+#      non-interpreters).
+#   3. far_arm64 (> 1 MiB synthetic function with a 64-arm Jjtbl) cleanly falls
+#      back to far=1 on arm64 text, arm64_apple text and arm64_apple --obj.
+#   4. Host execution (text + --obj) matches C reference oracles across 50,000+
+#      interpreter steps and all small8 inputs (bad 0).
+#   5. ASan + UBSan QBE replays all inputs across all 4 targets (text + --obj)
+#      with zero diagnostics and byte-for-byte identity with out/qbe.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
+CC_BIN="${CC:-cc}"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+fail() {
+  echo "FAIL: p_threaded_jtbl $*" >&2
+  exit 1
+}
+[ -x "$QBE" ] || fail "QBE binary not found at $QBE"
+
+F="$TMP_DIR/fix"
+mkdir -p "$F"
+python3 -E - "$F" <<'PYEOF'
+import os, sys
+
+out_dir = sys.argv[1]
+
+# 1. interp64 + small8 SSA (use alloc8 so QBE mem.c promotes to 65-pred SSA phis)
+lines = []
+lines.append("export function l $interp64(l %code, l %acc0) {")
+lines.append("@entry")
+lines.append("  %pc_s =l alloc8 8")
+lines.append("  %acc_s =l alloc8 8")
+lines.append("  storel 0, %pc_s")
+lines.append("  storel %acc0, %acc_s")
+lines.append("  jmp @dispatch")
+lines.append("@dispatch")
+lines.append("  %pc =l loadl %pc_s")
+lines.append("  %off =l shl %pc, 2")
+lines.append("  %ptr =l add %code, %off")
+lines.append("  %raw =w loaduw %ptr")
+lines.append("  %op =w and %raw, 255")
+targets = ", ".join(f"@op{i}" for i in range(64))
+lines.append(f"  jtbl %op, @def, {targets}")
+for i in range(64):
+    lines.append(f"@op{i}")
+    lines.append(f"  %pc{i} =l add %pc, 1")
+    lines.append(f"  storel %pc{i}, %pc_s")
+    lines.append(f"  %acc{i}_in =l loadl %acc_s")
+    k = i % 4
+    c = (i * 7 + 3) & 255
+    if k == 0:
+        lines.append(f"  %acc{i} =l add %acc{i}_in, {c}")
+    elif k == 1:
+        lines.append(f"  %acc{i} =l xor %acc{i}_in, {c}")
+    elif k == 2:
+        lines.append(f"  %t{i} =l mul %acc{i}_in, 3")
+        lines.append(f"  %acc{i} =l add %t{i}, {c}")
+    else:
+        lines.append(f"  %acc{i} =l sub %acc{i}_in, {c}")
+    lines.append(f"  storel %acc{i}, %acc_s")
+    # Half jump directly to @dispatch, half through an empty forwarding block @fwd{i}.
+    if i % 2 == 0:
+        lines.append("  jmp @dispatch")
+    else:
+        lines.append(f"  jmp @fwd{i}")
+        lines.append(f"@fwd{i}")
+        lines.append("  jmp @dispatch")
+lines.append("@def")
+lines.append("  %res =l loadl %acc_s")
+lines.append("  ret %res")
+lines.append("}")
+lines.append("")
+
+# small8: 8-arm switch (< 64) must NOT be threaded
+lines.append("export function l $small8(l %code, l %acc0) {")
+lines.append("@entry")
+lines.append("  %pc_s =l alloc8 8")
+lines.append("  %acc_s =l alloc8 8")
+lines.append("  storel 0, %pc_s")
+lines.append("  storel %acc0, %acc_s")
+lines.append("  jmp @dispatch")
+lines.append("@dispatch")
+lines.append("  %pc =l loadl %pc_s")
+lines.append("  %off =l shl %pc, 2")
+lines.append("  %ptr =l add %code, %off")
+lines.append("  %raw =w loaduw %ptr")
+lines.append("  %op =w and %raw, 255")
+stargets = ", ".join(f"@s{i}" for i in range(8))
+lines.append(f"  jtbl %op, @sdef, {stargets}")
+for i in range(8):
+    lines.append(f"@s{i}")
+    lines.append(f"  %pc{i} =l add %pc, 1")
+    lines.append(f"  storel %pc{i}, %pc_s")
+    lines.append(f"  %acc{i}_in =l loadl %acc_s")
+    lines.append(f"  %acc{i} =l add %acc{i}_in, {i * 11 + 1}")
+    lines.append(f"  storel %acc{i}, %acc_s")
+    lines.append("  jmp @dispatch")
+lines.append("@sdef")
+lines.append("  %sres =l loadl %acc_s")
+lines.append("  ret %sres")
+lines.append("}")
+
+with open(os.path.join(out_dir, "interp.ssa"), "w") as f:
+    f.write("\n".join(lines) + "\n")
+
+# 2. far_arm64.ssa: > 1.1 MiB function with 64-arm jtbl to force ARM64 far=1 fallback.
+# Each `storel 0x123456789abcdef1, %sink` is 5 ARM64 insns (20 bytes) with 0 SSA temps,
+# so 64 * 900 = 57,600 ops produces > 1.15 MiB of ARM64 code in < 0.5 s.
+flines = []
+flines.append("export function l $far_interp64(l %code, l %sink) {")
+flines.append("@entry")
+flines.append("  %pc_s =l alloc8 8")
+flines.append("  storel 0, %pc_s")
+flines.append("  jmp @dispatch")
+flines.append("@dispatch")
+flines.append("  %pc =l loadl %pc_s")
+flines.append("  %off =l shl %pc, 2")
+flines.append("  %ptr =l add %code, %off")
+flines.append("  %op =w loaduw %ptr")
+flines.append(f"  jtbl %op, @def, {targets}")
+pad_c = 0x123456789abcdef1
+for i in range(64):
+    flines.append(f"@op{i}")
+    flines.append(f"  %pc{i} =l add %pc, 1")
+    flines.append(f"  storel %pc{i}, %pc_s")
+    c = pad_c ^ (i * 0x0001000100010001)
+    for _ in range(900):
+        flines.append(f"  storel {c}, %sink")
+    flines.append("  jmp @dispatch")
+flines.append("@def")
+flines.append("  %fres =l loadl %pc_s")
+flines.append("  ret %fres")
+flines.append("}")
+with open(os.path.join(out_dir, "far_arm64.ssa"), "w") as f:
+    f.write("\n".join(flines) + "\n")
+
+# 3. C oracle driver
+c_src = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern int64_t interp64(const uint32_t *code, int64_t acc0);
+extern int64_t small8(const uint32_t *code, int64_t acc0);
+
+static int64_t ref_interp64(const uint32_t *code, int64_t acc) {
+    size_t pc = 0;
+    for (;;) {
+        uint32_t op = code[pc] & 255u;
+        if (op >= 64u) return acc;
+        pc++;
+        int64_t c = (int64_t)((op * 7u + 3u) & 255u);
+        switch (op & 3u) {
+            case 0: acc = (int64_t)((uint64_t)acc + (uint64_t)c); break;
+            case 1: acc ^= c; break;
+            case 2: acc = (int64_t)((uint64_t)acc * 3ULL + (uint64_t)c); break;
+            case 3: acc = (int64_t)((uint64_t)acc - (uint64_t)c); break;
+        }
+    }
+}
+
+static int64_t ref_small8(const uint32_t *code, int64_t acc) {
+    size_t pc = 0;
+    for (;;) {
+        uint32_t op = code[pc] & 255u;
+        if (op >= 8u) return acc;
+        pc++;
+        acc = (int64_t)((uint64_t)acc + (uint64_t)(op * 11u + 1u));
+    }
+}
+
+int main(void) {
+    enum { N = 50000 };
+    uint32_t *prog = (uint32_t *)malloc((N + 1) * sizeof(uint32_t));
+    if (!prog) return 2;
+    uint64_t s = 0x123456789abcdef0ULL;
+    int bad = 0;
+
+    /* Full 50,000-step pseudo-random program with dirty upper 24 bits in opcodes */
+    for (int i = 0; i < N; i++) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        uint32_t op = (uint32_t)((s >> 32) & 63u);
+        uint32_t dirty = (uint32_t)(s & 0xffffff00u);
+        prog[i] = dirty | op;
+    }
+    prog[N] = 0xdeadbe00u | 64u;
+    int64_t got = interp64(prog, 42);
+    int64_t want = ref_interp64(prog, 42);
+    if (got != want) {
+        fprintf(stderr, "interp64 mismatch: got=%lld want=%lld\n", (long long)got, (long long)want);
+        bad++;
+    }
+
+    /* Every single opcode 0..63 individually + default 64..255 */
+    for (uint32_t op = 0; op < 80; op++) {
+        uint32_t tiny[3] = { 0xabc00000u | op, 0x12300000u | ((op * 13u) & 63u), 99u };
+        int64_t g = interp64(tiny, (int64_t)op - 100);
+        int64_t w = ref_interp64(tiny, (int64_t)op - 100);
+        if (g != w) {
+            fprintf(stderr, "interp64 op=%u mismatch: got=%lld want=%lld\n", op, (long long)g, (long long)w);
+            bad++;
+        }
+    }
+
+    /* small8 */
+    for (int i = 0; i < 4096; i++) {
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        prog[i] = (uint32_t)(s & 0xffffff00u) | (uint32_t)((s >> 32) & 7u);
+    }
+    prog[4096] = 8u;
+    int64_t sg = small8(prog, -7);
+    int64_t sw = ref_small8(prog, -7);
+    if (sg != sw) {
+        fprintf(stderr, "small8 mismatch: got=%lld want=%lld\n", (long long)sg, (long long)sw);
+        bad++;
+    }
+
+    free(prog);
+    printf("p_threaded_jtbl bad %d\n", bad);
+    return bad ? 1 : 0;
+}
+'''
+with open(os.path.join(out_dir, "driver.c"), "w") as f:
+    f.write(c_src)
+PYEOF
+
+# 1. Codegen checks across all 4 targets (text) + amd64_sysv / arm64_apple (--obj)
+for T in amd64_sysv amd64_win arm64 arm64_apple; do
+  "$QBE" -t "$T" -o "$TMP_DIR/interp_$T.s" "$F/interp.ssa"
+done
+"$QBE" -t amd64_sysv --obj -o "$TMP_DIR/interp_amd64_sysv.o" "$F/interp.ssa"
+"$QBE" -t arm64_apple --obj -o "$TMP_DIR/interp_arm64_apple.o" "$F/interp.ssa"
+
+python3 -E - "$TMP_DIR" <<'PYEOF'
+import re, sys
+
+td = sys.argv[1]
+
+def split_fn(text, name):
+    # Matches `name:` or `_name:` through `/* end function name */`
+    m = re.search(rf'^_?{name}:\n.*?/\* end function {name} \*/', text, re.M | re.S)
+    if not m:
+        raise SystemExit(f"FAIL: p_threaded_jtbl missing function {name}")
+    return m.group(0)
+
+for t in ("amd64_sysv", "amd64_win"):
+    s = open(f"{td}/interp_{t}.s").read()
+    big = split_fn(s, "interp64")
+    small = split_fn(s, "small8")
+    n_big_jmp = big.count("jmpq *%r11")
+    n_big_tbl = len(re.findall(r'^\.?L?jt\d+:', big, re.M))
+    n_small_jmp = small.count("jmpq *%r11")
+    n_small_tbl = len(re.findall(r'^\.?L?jt\d+:', small, re.M))
+    if n_big_jmp < 60 or n_big_tbl != 1:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp64: jmp={n_big_jmp} tbl={n_big_tbl}")
+    if n_small_jmp != 1 or n_small_tbl != 1:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} small8: jmp={n_small_jmp} tbl={n_small_tbl}")
+
+for t in ("arm64", "arm64_apple"):
+    s = open(f"{td}/interp_{t}.s").read()
+    big = split_fn(s, "interp64")
+    small = split_fn(s, "small8")
+    n_big_br = len(re.findall(r'\bbr\s+x17\b', big))
+    n_big_tbl = len(re.findall(r'^(?:\.L|L)jt\d+:', big, re.M))
+    n_small_br = len(re.findall(r'\bbr\s+x17\b', small))
+    n_small_tbl = len(re.findall(r'^(?:\.L|L)jt\d+:', small, re.M))
+    if n_big_br < 60 or n_big_tbl != 1:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} interp64: br={n_big_br} tbl={n_big_tbl}")
+    if n_small_br != 1 or n_small_tbl != 1:
+        raise SystemExit(f"FAIL: p_threaded_jtbl {t} small8: br={n_small_br} tbl={n_small_tbl}")
+
+# Direct --obj byte checks:
+# amd64_sysv: `jmpq *%r11` is 41 ff e3
+amd_obj = open(f"{td}/interp_amd64_sysv.o", "rb").read()
+n_amd_obj = amd_obj.count(b"\x41\xff\xe3")
+if n_amd_obj < 61:
+    raise SystemExit(f"FAIL: p_threaded_jtbl amd64_sysv --obj: expected >=61 jmpq *%r11, got {n_amd_obj}")
+# arm64_apple: `br x17` is 20 02 1f d6 (little-endian 0xd61f0220)
+arm_obj = open(f"{td}/interp_arm64_apple.o", "rb").read()
+n_arm_obj = arm_obj.count(b"\x20\x02\x1f\xd6")
+if n_arm_obj < 61:
+    raise SystemExit(f"FAIL: p_threaded_jtbl arm64_apple --obj: expected >=61 br x17, got {n_arm_obj}")
+print(f"p_threaded_jtbl codegen ok (amd64 --obj={n_amd_obj}, arm64 --obj={n_arm_obj})")
+PYEOF
+
+# 2. ARM64 > 1 MiB far fallback check (text + --obj)
+"$QBE" -t arm64 -o "$TMP_DIR/far_arm64.s" "$F/far_arm64.ssa"
+"$QBE" -t arm64_apple -o "$TMP_DIR/far_arm64_apple.s" "$F/far_arm64.ssa"
+"$QBE" -t arm64_apple --obj -o "$TMP_DIR/far_arm64_apple.o" "$F/far_arm64.ssa"
+python3 -E - "$TMP_DIR" <<'PYEOF'
+import re, sys
+td = sys.argv[1]
+for t in ("arm64", "arm64_apple"):
+    s = open(f"{td}/far_{t}.s").read()
+    n_br = len(re.findall(r'\bbr\s+x17\b', s))
+    if n_br != 1:
+        raise SystemExit(f"FAIL: p_threaded_jtbl far_{t}: expected far=1 fallback (1 br x17), got {n_br}")
+arm_obj = open(f"{td}/far_arm64_apple.o", "rb").read()
+n_br_obj = arm_obj.count(b"\x20\x02\x1f\xd6")
+if n_br_obj != 1:
+    raise SystemExit(f"FAIL: p_threaded_jtbl far_arm64_apple --obj: expected far=1 fallback (1 br x17), got {n_br_obj}")
+print("p_threaded_jtbl arm64 far=1 fallback ok")
+PYEOF
+
+# 3. Host execution against C oracle (text + --obj)
+HOST_S="$(uname -s)"
+HOST_M="$(uname -m)"
+OBJ=0
+case "$HOST_S/$HOST_M" in
+  Linux/x86_64|Linux/amd64) HT=amd64_sysv; OBJ=1 ;;
+  Linux/aarch64|Linux/arm64) HT=arm64 ;;
+  Darwin/arm64|Darwin/aarch64) HT=arm64_apple; OBJ=1 ;;
+  *) HT="" ;;
+esac
+
+if [ -n "$HT" ]; then
+  "$CC_BIN" -O1 "$F/driver.c" "$TMP_DIR/interp_$HT.s" -o "$TMP_DIR/run_text"
+  OUT=$("$TMP_DIR/run_text")
+  [ "$OUT" = "p_threaded_jtbl bad 0" ] || fail "host text: $OUT"
+  echo "p_threaded_jtbl host text ($HT): $OUT"
+  if [ "$OBJ" = 1 ]; then
+    "$CC_BIN" -O1 "$F/driver.c" "$TMP_DIR/interp_$HT.o" -o "$TMP_DIR/run_obj"
+    OUT=$("$TMP_DIR/run_obj")
+    [ "$OUT" = "p_threaded_jtbl bad 0" ] || fail "host obj: $OUT"
+    echo "p_threaded_jtbl host obj ($HT): $OUT"
+  fi
+fi
+
+# 4. ASan + UBSan QBE replay (text + --obj)
+SAN_QBE=""
+if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
+  SAN_QBE="$PION_QBE_SAN"
+else
+  SAN_RC=0
+  CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-qbe-san.sh" "$TMP_DIR/sanq" || SAN_RC=$?
+  if [ "$SAN_RC" -eq 0 ]; then
+    SAN_QBE="$TMP_DIR/sanq/qbe"
+  elif [ "$SAN_RC" -ne 77 ]; then
+    fail "ASan+UBSan QBE build failed (exit $SAN_RC)"
+  fi
+fi
+if [ -n "$SAN_QBE" ]; then
+  export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0:fast_unwind_on_malloc=0:quarantine_size_mb=16"
+  export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
+  for T in amd64_sysv amd64_win arm64 arm64_apple; do
+    "$SAN_QBE" -t "$T" -o "$TMP_DIR/san_$T.s" "$F/interp.ssa" 2> "$TMP_DIR/san_$T.err"
+    [ ! -s "$TMP_DIR/san_$T.err" ] || { cat "$TMP_DIR/san_$T.err" >&2; fail "san $T stderr"; }
+    cmp "$TMP_DIR/interp_$T.s" "$TMP_DIR/san_$T.s" || fail "san $T text mismatch"
+  done
+  for T in amd64_sysv arm64_apple; do
+    "$SAN_QBE" -t "$T" --obj -o "$TMP_DIR/san_$T.o" "$F/interp.ssa" 2> "$TMP_DIR/san_$T.o.err"
+    [ ! -s "$TMP_DIR/san_$T.o.err" ] || { cat "$TMP_DIR/san_$T.o.err" >&2; fail "san $T --obj stderr"; }
+    cmp "$TMP_DIR/interp_$T.o" "$TMP_DIR/san_$T.o" || fail "san $T --obj mismatch"
+  done
+  echo "p_threaded_jtbl ASan+UBSan QBE: 6 outputs clean and equal to out/qbe"
+elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
+  fail "needs ASan+UBSan (PION_REQUIRE_SANITIZERS=1)"
+fi
+
+echo "PASS: p_threaded_jtbl"

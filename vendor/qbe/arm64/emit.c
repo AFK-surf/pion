@@ -1182,6 +1182,55 @@ sat_mul_u64(uint64_t a, uint64_t b)
 	return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
 }
 
+static int
+arm64_emit_ref_no_reloc(Ref r, Fn *fn)
+{
+	if (rtype(r) == RCon)
+		return fn->con[r.val].type == CBits;
+	if (rtype(r) == RMem)
+		return fn->mem[r.val].offset.type != CAddr;
+	return 1;
+}
+
+static int
+arm64_emit_is_threaded_jtbl(Blk *h, Fn *fn)
+{
+	if (!h || h->jmp.type != Jjtbl || h->njtbl < 64)
+		return 0;
+	uint real = 0;
+	for (uint n = 0; n < h->nins; n++) {
+		Ins *i = &h->ins[n];
+		int op = i->op;
+		if (op == Onop || op == Odbgloc)
+			continue;
+		if (++real > 6)
+			return 0;
+		if (KBASE(i->cls) != 0)
+			return 0;
+		int ok = isload(op) || op == Ocopy || op == Oand || op == Oshl
+			|| op == Oshr || op == Osar || op == Oadd || op == Osub
+			|| (op >= Oextsb && op <= Oextuw);
+		if (!ok)
+			return 0;
+		if (!arm64_emit_ref_no_reloc(i->arg[0], fn) || !arm64_emit_ref_no_reloc(i->arg[1], fn))
+			return 0;
+	}
+	return 1;
+}
+
+static Blk *
+arm64_emit_threaded_target(Blk *b, Fn *fn)
+{
+	if (b->jmp.type != Jjmp || b->s1 == b->link)
+		return 0;
+	Blk *ht = b->s1;
+	for (int hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
+		ht = ht->s1;
+	if (ht != b && arm64_emit_is_threaded_jtbl(ht, fn))
+		return ht;
+	return 0;
+}
+
 static uint64_t
 arm64_est_fn_bytes(Fn *fn)
 {
@@ -1199,10 +1248,72 @@ arm64_est_fn_bytes(Fn *fn)
 					est = sat_add_u64(est, sat_mul_u64((uint64_t)sz, 4));
 			}
 		}
-		if (b->jmp.type == Jjtbl)
+		if (b->jmp.type == Jjtbl) {
 			est = sat_add_u64(est, sat_mul_u64((uint64_t)b->njtbl, 4));
+		} else if (b->jmp.type == Jjmp) {
+			Blk *ht = arm64_emit_threaded_target(b, fn);
+			if (ht)
+				est = sat_add_u64(est, sat_add_u64(40, sat_mul_u64((uint64_t)ht->nins, 40)));
+		}
 	}
 	return est;
+}
+
+static void
+arm64_emit_jtbl(Blk *b, int id0, int far, E *e, int emit_table)
+{
+	int jtid = id0 + b->id;
+	int idx_r;
+	uint32_t jk;
+	if (rtype(b->jmp.arg) == RSlot) {
+		Ins li = {Oload, Kw, TMP(IP0), {b->jmp.arg, R}};
+		emitins(&li, e);
+		idx_r = IP0;
+	} else {
+		assert(isreg(b->jmp.arg));
+		idx_r = b->jmp.arg.val;
+	}
+	if (b->njtbl <= 4095) {
+		fprintf(e->f, "\tcmp\t%s, #%"PRIu32"\n",
+			rname(idx_r, Kw), b->njtbl);
+	} else if (b->njtbl <= 65535) {
+		fprintf(e->f,
+			"\tmov\tw17, #%"PRIu32"\n"
+			"\tcmp\t%s, w17\n",
+			b->njtbl, rname(idx_r, Kw));
+	} else {
+		fprintf(e->f,
+			"\tmov\tw17, #%"PRIu32"\n"
+			"\tmovk\tw17, #%"PRIu32", lsl #16\n"
+			"\tcmp\t%s, w17\n",
+			b->njtbl & 0xffffu, b->njtbl >> 16,
+			rname(idx_r, Kw));
+	}
+	if (!far) {
+		fprintf(e->f,
+			"\tbhs\t%s%d\n",
+			T.asloc, id0 + b->s1->id);
+	} else {
+		fprintf(e->f,
+			"\tbcc\t1f\n"
+			"\tb\t%s%d\n"
+			"1:\n",
+			T.asloc, id0 + b->s1->id);
+	}
+	fprintf(e->f,
+		"\tadr\tx17, %sjt%d\n"
+		"\tldrsw\tx16, [x17, %s, uxtw #2]\n"
+		"\tadd\tx17, x17, x16\n"
+		"\tbr\tx17\n",
+		T.asloc, jtid,
+		rname(idx_r, Kw));
+	if (!emit_table)
+		return;
+	fprintf(e->f, "%sjt%d:\n", T.asloc, jtid);
+	for (jk = 0; jk < b->njtbl; jk++)
+		fprintf(e->f, "\t.long\t%s%d - %sjt%d\n",
+			T.asloc, id0 + b->jtbl[jk]->id,
+			T.asloc, jtid);
 }
 
 void
@@ -1596,7 +1707,17 @@ Body:
 				);
 			fprintf(e->f, "\tret\n");
 			break;
-		case Jjmp:
+		case Jjmp: {
+			Blk *ht = !far ? arm64_emit_threaded_target(b, fn) : 0;
+			if (ht) {
+				for (uint hn = 0; hn < ht->nins; hn++) {
+					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
+						continue;
+					emitins(&ht->ins[hn], e);
+				}
+				arm64_emit_jtbl(ht, id0, far, e, 0);
+				break;
+			}
 			if (b->s1 != b->link)
 				fprintf(e->f,
 					"\tb\t%s%d\n",
@@ -1605,61 +1726,10 @@ Body:
 			else
 				lbl = 0;
 			break;
-		case Jjtbl: {
-			static int jt0;
-			int jtid = jt0++;
-			int idx_r;
-			uint32_t jk;
-			if (rtype(b->jmp.arg) == RSlot) {
-				Ins li = {Oload, Kw, TMP(IP0), {b->jmp.arg, R}};
-				emitins(&li, e);
-				idx_r = IP0;
-			} else {
-				assert(isreg(b->jmp.arg));
-				idx_r = b->jmp.arg.val;
-			}
-			if (b->njtbl <= 4095) {
-				fprintf(e->f, "\tcmp\t%s, #%"PRIu32"\n",
-					rname(idx_r, Kw), b->njtbl);
-			} else if (b->njtbl <= 65535) {
-				fprintf(e->f,
-					"\tmov\tw17, #%"PRIu32"\n"
-					"\tcmp\t%s, w17\n",
-					b->njtbl, rname(idx_r, Kw));
-			} else {
-				fprintf(e->f,
-					"\tmov\tw17, #%"PRIu32"\n"
-					"\tmovk\tw17, #%"PRIu32", lsl #16\n"
-					"\tcmp\t%s, w17\n",
-					b->njtbl & 0xffffu, b->njtbl >> 16,
-					rname(idx_r, Kw));
-			}
-			if (!far) {
-				fprintf(e->f,
-					"\tbhs\t%s%d\n",
-					T.asloc, id0 + b->s1->id);
-			} else {
-				fprintf(e->f,
-					"\tbcc\t1f\n"
-					"\tb\t%s%d\n"
-					"1:\n",
-					T.asloc, id0 + b->s1->id);
-			}
-			fprintf(e->f,
-				"\tadr\tx17, %sjt%d\n"
-				"\tldrsw\tx16, [x17, %s, uxtw #2]\n"
-				"\tadd\tx17, x17, x16\n"
-				"\tbr\tx17\n"
-				"%sjt%d:\n",
-				T.asloc, jtid,
-				rname(idx_r, Kw),
-				T.asloc, jtid);
-			for (jk = 0; jk < b->njtbl; jk++)
-				fprintf(e->f, "\t.long\t%s%d - %sjt%d\n",
-					T.asloc, id0 + b->jtbl[jk]->id,
-					T.asloc, jtid);
-			break;
 		}
+		case Jjtbl:
+			arm64_emit_jtbl(b, id0, far, e, 1);
+			break;
 		default:
 			c = b->jmp.type - Jjf;
 			if (c < 0 || c > NCmp)
