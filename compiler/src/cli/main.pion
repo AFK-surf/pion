@@ -34650,15 +34650,23 @@ fn drv_run_fmt_cmd(
 }
 
 ///|
-/// `pionc doc [--json]`: public API of a file, directory or `pion.toml` workspace
-/// (every package, dependencies first).
+/// `pionc doc [-p <pkg>]... [--filter <substr>] [--target <t>] [--json]`:
+/// public API of a file, directory or `pion.toml` workspace (dependencies first),
+/// with single-pass parsing, inline resolved `pub use` signatures, and first-line
+/// `///` doc comments.
 fn drv_run_doc_cmd(
   world : World,
   targets : Array[String],
   as_json : Bool,
   target_override : String,
+  pkg_filters : Array[String],
+  sym_filter : String,
 ) -> Int {
   let pkgs : Array[Package] = []
+  let pkg_ids : Array[String] = []
+  let pkg_dep_aliases : Array[Array[String]] = []
+  let pkg_dep_targets : Array[Array[String]] = []
+  let file_sources : Map[String, String] = Map::new()
   let diags : Array[Diagnostic] = []
   let mut handled_ws = false
   if targets.length() == 1 {
@@ -34671,21 +34679,77 @@ fn drv_run_doc_cmd(
           drv_pick_target(world, target_override),
         ) {
           Err(msg) => {
-            io_eprintln(world, "error: " + msg)
-            return 1
+            return drv_cmd_fail(world, as_json, msg)
           }
           Ok(v) => v
         }
+        let needed : Array[Bool] = []
+        let id_to_ni : Map[String, Int] = Map::new()
         let mut ni = 0
         while ni < nodes.length() {
-          let node = nodes[ni]
-          let pd = parse_package_diagnostics(node.paths, node.sources)
-          let mut di = 0
-          while di < pd.length() {
-            diags.push(pd[di])
-            di = di + 1
+          id_to_ni.set(nodes[ni].name, ni)
+          needed.push(pkg_filters.length() == 0)
+          ni = ni + 1
+        }
+        if pkg_filters.length() > 0 {
+          let mut fi = 0
+          while fi < pkg_filters.length() {
+            let pf = pkg_filters[fi]
+            let mut matched = false
+            ni = 0
+            while ni < nodes.length() {
+              if nodes[ni].declared_name == pf || nodes[ni].name == pf {
+                needed[ni] = true
+                matched = true
+              }
+              ni = ni + 1
+            }
+            if !matched {
+              return drv_cmd_fail(world, as_json, "unknown package `" + pf + "`")
+            }
+            fi = fi + 1
           }
-          pkgs.push(parse_package(node.declared_name, node.paths, node.sources))
+          // Single backward pass over topological order marks transitive deps
+          // needed for `pub use` resolution without parsing unrelated packages.
+          ni = nodes.length() - 1
+          while ni >= 0 {
+            if needed[ni] {
+              let mut di = 0
+              while di < nodes[ni].deps.length() {
+                match id_to_ni.get(nodes[ni].deps[di]) {
+                  Some(dep_ni) => needed[dep_ni] = true
+                  None => ()
+                }
+                di = di + 1
+              }
+            }
+            ni = ni - 1
+          }
+        }
+        ni = 0
+        while ni < nodes.length() {
+          if needed[ni] {
+            let node = nodes[ni]
+            let (pkg, pd) = parse_package_with_diagnostics(
+              node.declared_name,
+              node.paths,
+              node.sources,
+            )
+            let mut di = 0
+            while di < pd.length() {
+              diags.push(pd[di])
+              di = di + 1
+            }
+            let mut si = 0
+            while si < node.paths.length() && si < node.sources.length() {
+              file_sources.set(node.paths[si], node.sources[si])
+              si = si + 1
+            }
+            pkgs.push(pkg)
+            pkg_ids.push(node.name)
+            pkg_dep_aliases.push(node.dep_aliases)
+            pkg_dep_targets.push(node.deps)
+          }
           ni = ni + 1
         }
       }
@@ -34695,17 +34759,25 @@ fn drv_run_doc_cmd(
   if !handled_ws {
     match drv_load_targets(world, targets) {
       Err(msg) => {
-        io_eprintln(world, "error: " + msg)
-        return 1
+        return drv_cmd_fail(world, as_json, msg)
       }
       Ok(loaded) => {
-        let pd = parse_package_diagnostics(loaded.paths, loaded.sources)
+        let (pkg, pd) = parse_package_with_diagnostics(
+          loaded.pkg_name,
+          loaded.paths,
+          loaded.sources,
+        )
         let mut di = 0
         while di < pd.length() {
           diags.push(pd[di])
           di = di + 1
         }
-        pkgs.push(parse_package(loaded.pkg_name, loaded.paths, loaded.sources))
+        let mut si = 0
+        while si < loaded.paths.length() && si < loaded.sources.length() {
+          file_sources.set(loaded.paths[si], loaded.sources[si])
+          si = si + 1
+        }
+        pkgs.push(pkg)
       }
     }
   }
@@ -34713,12 +34785,26 @@ fn drv_run_doc_cmd(
     io_println(world, check_result_to_json(diags))
     return 1
   }
-  if as_json {
-    io_println(world, doc_packages_json(pkgs))
-  } else {
-    io_print(world, doc_packages_text(pkgs))
+  match doc_packages_render(
+    pkgs,
+    pkg_ids,
+    pkg_dep_aliases,
+    pkg_dep_targets,
+    file_sources,
+    pkg_filters,
+    sym_filter,
+    as_json,
+  ) {
+    Err(msg) => drv_cmd_fail(world, as_json, msg)
+    Ok(out) => {
+      if as_json {
+        io_println(world, out)
+      } else {
+        io_print(world, out)
+      }
+      0
+    }
   }
-  0
 }
 
 ///|
@@ -42351,7 +42437,7 @@ fn drv_usage_text() -> String {
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
   "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input1 ...]\n" +
-  "  pionc doc [--target <target>] [--json] [input1 ...]\n" +
+  "  pionc doc [-p <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
   "  pionc init [--template cli|service|invar-app] [--json] <dir>\n" +
@@ -44784,11 +44870,33 @@ fn drv_main_dispatch(world : World) -> Int {
   } else if cmd == "doc" {
     let mut as_json = false
     let mut target_override = ""
+    let mut sym_filter = ""
+    let pkg_filters : Array[String] = []
     let targets : Array[String] = []
     let mut i = 2
     while i < args.length() {
       if args[i] == "--json" {
         as_json = true
+      } else if args[i] == "-p" || args[i] == "--pkg" || args[i] == "--package" {
+        if i + 1 >= args.length() {
+          return drv_cmd_fail(world, as_json, args[i] + " requires a value")
+        }
+        pkg_filters.push(args[i + 1])
+        i = i + 1
+      } else if drv_starts_with(args[i], "-p=") {
+        pkg_filters.push(slice_str(args[i], 3, args[i].length()))
+      } else if drv_starts_with(args[i], "--pkg=") {
+        pkg_filters.push(slice_str(args[i], 6, args[i].length()))
+      } else if drv_starts_with(args[i], "--package=") {
+        pkg_filters.push(slice_str(args[i], 10, args[i].length()))
+      } else if args[i] == "--filter" {
+        if i + 1 >= args.length() {
+          return drv_cmd_fail(world, as_json, "--filter requires a value")
+        }
+        sym_filter = args[i + 1]
+        i = i + 1
+      } else if drv_starts_with(args[i], "--filter=") {
+        sym_filter = slice_str(args[i], 9, args[i].length())
       } else if args[i] == "--target" {
         if i + 1 >= args.length() {
           return drv_cmd_fail(world, as_json, "--target requires a value")
@@ -44822,7 +44930,14 @@ fn drv_main_dispatch(world : World) -> Int {
         )
       }
     }
-    return drv_run_doc_cmd(world, targets, as_json, target_override)
+    return drv_run_doc_cmd(
+      world,
+      targets,
+      as_json,
+      target_override,
+      pkg_filters,
+      sym_filter,
+    )
   } else {
     drv_usage(world)
     return 1

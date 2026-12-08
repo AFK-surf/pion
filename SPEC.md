@@ -31,7 +31,7 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
    - `pionc check --json <path>` — compact JSON diagnostics (`file`, `line`, `col`, `code`, `message`, `expected`, `found`, `fixit`, plus machine-applicable `edits` when an exact patch is known), one object per diagnostic inside `{"ok":bool,"diagnostics":[...]}` (§5.1).
    - `pionc query defs|sig|callers|deps|analyze --json <path>` — structured symbol table, exported signatures, call graph, package dependency graph, and typed analysis export (`types`, `fns`, `closures`); `<path>` may be a file, a package directory, or a whole `pion.toml` workspace (§5.2).
    - `pionc test --json <workspace>` runs every local package's tests in one report (§5.3); `pionc init <dir>` scaffolds a package that is check/test/run/fmt-clean; `pionc fetch [dir]` resolves git dependencies and writes `pion.lock`; `pionc add [--dev]` / `pionc update` edit `pion.toml` (`[dependencies]` / test-only `[dev-dependencies]`) and re-resolve from paths, git URLs or a git-index registry, and `pionc search` queries a registry's package catalog (§6).
-   - `pionc doc [--json] <path>` — the public API (every `pub` struct/enum/trait/extern fn/fn/const and every `impl`) of a file, directory or whole `pion.toml` workspace in one call (§5.4).
+   - `pionc doc [-p <pkg>]... [--filter <substr>] [--target <t>] [--json] <path>` — the public API (every `pub use` with resolved target signature, `pub` struct/enum/trait/extern fn/fn/const, `impl`, and first-line `///` doc comments) of a file, directory or whole `pion.toml` workspace in one call (§5.4).
    - Contracts: `debug_assert(cond, msg)` — active in dev builds and default `pionc test`, stripped to 0 bytes in `--release` (`build --release`, `run --release`, `test --release`); it is an expression of type `Unit` and may stand in expression position (e.g. a `match` arm body).
 6. **Sub-150ms Incremental Compile, Tiny Binaries, Zero `target/`**:
    - Package-level separate compilation via `.pionsig` compact interface files: editing a function body without changing its `pub` signature yields 100% cache hit on downstream packages.
@@ -901,8 +901,11 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_DUPLICATE_C_SYMBOL`: two `extern "C" fn ... { ... }` definitions across packages export the same C symbol name.
   - `E_DUP_DEF`: duplicate top-level declaration, struct field, enum variant, trait/impl method, type parameter, non-wildcard (`_`) parameter name in a function, inherent/trait/impl method, `extern "C"` function, or closure, or duplicate non-wildcard (`_`) binding in a single `let (...)` tuple destructuring, `for idx, val in ...` loop, `match` arm pattern, or `is` pattern.
 
-### 5.4 `pionc doc [--json] <path>`
-- `{"packages":[{"name":"json","items":[{"kind":"struct|enum|trait|impl|extern_fn|fn|const","name":"...","sig":"...","file":"...","line":3}]}]}` — one entry per package (workspace: dependencies first); `impl` items are always listed, everything else only when `pub`.
+### 5.4 `pionc doc [-p/--pkg/--package <name>]... [--filter <substr>] [--target <t>] [--json] [path...]`
+- `{"packages":[{"name":"json","items":[{"kind":"use|struct|enum|trait|impl|extern_fn|fn|const","name":"...","sig":"...","file":"...","line":3}]}]}` — one entry per package (workspace: dependencies first); `impl` items are always listed, everything else only when `pub`.
+  - When a `pub use` re-export resolves to an item in a loaded dependency package (including chained `pub use`), JSON adds `"target_sig":"..."` and text appends `  // -> <target_sig>`.
+  - When an item (or a `pub use` target) has a `///` doc comment immediately above it (skipping `#...` attributes and bare `///|` separators), JSON adds `"doc":"..."` with the first non-empty doc line and text appends it inline (`// <doc>`, or `| <doc>` after `-> <target_sig>`). Both optional JSON fields are omitted when empty.
+- Filtering: repeatable `-p` / `--pkg` / `--package` selects packages by declared name or canonical ID (and in workspace mode parses only the selected packages plus their transitive dependencies; an unknown package name exits `1`); `--filter <substr>` keeps items matching `<substr>` case-insensitively in `name`, `sig`, `target_sig`, or `doc` and omits packages with zero matches.
 - Without `--json`: `package <name>` followed by one indented signature per item.
 - Not to be confused with `pionc docs` (§5.11), the built-in language quick reference.
 

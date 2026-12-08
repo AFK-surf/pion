@@ -4,14 +4,32 @@ pub fn parse_package(
   paths : Array[String],
   sources : Array[String],
 ) -> Package {
+  let (pkg, _) = parse_package_with_diagnostics(pkg_name, paths, sources)
+  pkg
+}
+
+///|
+/// Parses all files of a package once, returning both the parsed `Package`
+/// and any parse diagnostics in input order.
+pub fn parse_package_with_diagnostics(
+  pkg_name : String,
+  paths : Array[String],
+  sources : Array[String],
+) -> (Package, Array[Diagnostic]) {
   let files : Array[SourceFile] = []
+  let diags : Array[Diagnostic] = []
   let mut i = 0
   while i < paths.length() && i < sources.length() {
     let pr = parse_source(paths[i], sources[i])
     files.push(pr.file)
+    let mut di = 0
+    while di < pr.diagnostics.length() {
+      diags.push(pr.diagnostics[di])
+      di = di + 1
+    }
     i = i + 1
   }
-  Package::{ name: pkg_name, files: files }
+  (Package::{ name: pkg_name, files: files }, diags)
 }
 
 ///|
@@ -608,26 +626,156 @@ pub struct DocItem {
   sig : String
   file : String
   line : Int
+  doc : String
+  target_sig : String
 }
 
 ///|
-/// Public API surface of a package: every `pub use` re-export, `pub`
-/// struct/enum/trait/extern fn/fn/const and every `impl`, in declaration order.
-pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
+fn doc_ascii_lower(s : String) -> String {
+  let sb = StringBuilder()
+  let mut seg = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      if i > seg {
+        sb.write_string(s.slice(seg, i))
+      }
+      sb.write_char((c + 32).unsafe_to_char())
+      seg = i + 1
+    }
+    i = i + 1
+  }
+  if seg == 0 {
+    return s
+  }
+  if seg < s.length() {
+    sb.write_string(s.slice(seg, s.length()))
+  }
+  sb.to_string()
+}
+
+///|
+fn doc_extract_first_comment(lines : Array[String], decl_line : Int) -> String {
+  if decl_line < 2 || lines.length() == 0 {
+    return ""
+  }
+  let mut idx = decl_line - 2
+  if idx >= lines.length() {
+    idx = lines.length() - 1
+  }
+  while idx >= 0 {
+    let t = lines[idx].trim()
+    if t.starts_with("#") {
+      idx = idx - 1
+    } else {
+      break
+    }
+  }
+  if idx >= 1 && lines[idx].trim() == "" && lines[idx - 1].trim().starts_with("///") {
+    idx = idx - 1
+  }
+  let mut first = ""
+  while idx >= 0 {
+    let t = lines[idx].trim()
+    if !t.starts_with("///") {
+      break
+    }
+    if t == "///|" {
+      break
+    }
+    let body = t.slice(3, t.length()).trim()
+    if body != "" {
+      first = body
+    }
+    idx = idx - 1
+  }
+  first
+}
+
+///|
+fn doc_item_for_file(
+  file_lines : Map[String, Array[String]],
+  file_sources : Map[String, String],
+  file : String,
+  line : Int,
+) -> String {
+  if file_sources.length() == 0 {
+    return ""
+  }
+  match file_lines.get(file) {
+    Some(ls) => doc_extract_first_comment(ls, line)
+    None =>
+      match file_sources.get(file) {
+        Some(src) => {
+          let ls = src.split("\n")
+          file_lines.set(file, ls)
+          doc_extract_first_comment(ls, line)
+        }
+        None => ""
+      }
+  }
+}
+
+///|
+fn doc_package_items_resolved(
+  checked_pkg : Package,
+  file_lines : Map[String, Array[String]],
+  file_sources : Map[String, String],
+  dep_alias_to_idx : Map[String, Int],
+  name_to_idx : Map[String, Int],
+  use_name_fallback : Bool,
+  resolved_maps : Array[Map[String, DocItem]],
+) -> Array[DocItem] {
   let pkg = source_view_pkg(checked_pkg)
   let out : Array[DocItem] = []
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
+    let file_imp_map : Map[String, String] = Map::new()
+    let mut ii = 0
+    while ii < f.imports.length() {
+      let imp = f.imports[ii]
+      file_imp_map.set(imp.alias_name, imp.path)
+      ii = ii + 1
+    }
     let mut ui = 0
     while ui < f.uses.length() {
       let u = f.uses[ui]
+      let own_doc = doc_item_for_file(file_lines, file_sources, u.span.file, u.span.line)
+      let mut tsig = ""
+      let mut fdoc = own_doc
+      let imp_path = match file_imp_map.get(u.alias_name) {
+        Some(p) => p
+        None => u.alias_name
+      }
+      let dep_idx_opt = match dep_alias_to_idx.get(imp_path) {
+        Some(idx) => Some(idx)
+        None => if use_name_fallback { name_to_idx.get(imp_path) } else { None }
+      }
+      match dep_idx_opt {
+        Some(didx) =>
+          if didx >= 0 && didx < resolved_maps.length() {
+            match resolved_maps[didx].get(u.sym) {
+              Some(tgt) => {
+                tsig = if tgt.target_sig != "" { tgt.target_sig } else { tgt.sig }
+                if fdoc == "" {
+                  fdoc = tgt.doc
+                }
+              }
+              None => ()
+            }
+          }
+        None => ()
+      }
       out.push(DocItem::{
         kind: "use",
         name: u.export_name,
         sig: "pub " + format_use_sig(u),
         file: u.span.file,
         line: u.span.line,
+        doc: fdoc,
+        target_sig: tsig,
       })
       ui = ui + 1
     }
@@ -642,6 +790,8 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
               sig: format_struct_sig(sd),
               file: sd.span.file,
               line: sd.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, sd.span.file, sd.span.line),
+              target_sig: "",
             })
           }
         DEnum(ed) =>
@@ -652,6 +802,8 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
               sig: format_enum_sig(ed),
               file: ed.span.file,
               line: ed.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, ed.span.file, ed.span.line),
+              target_sig: "",
             })
           }
         DTrait(td) =>
@@ -662,6 +814,8 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
               sig: format_trait_sig(td),
               file: td.span.file,
               line: td.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, td.span.file, td.span.line),
+              target_sig: "",
             })
           }
         DImpl(id) =>
@@ -671,6 +825,8 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
             sig: format_impl_sig(id),
             file: id.span.file,
             line: id.span.line,
+            doc: doc_item_for_file(file_lines, file_sources, id.span.file, id.span.line),
+            target_sig: "",
           })
         DExternFn(ed) =>
           if ed.is_pub {
@@ -680,6 +836,8 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
               sig: format_extern_fn_sig(ed),
               file: ed.span.file,
               line: ed.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, ed.span.file, ed.span.line),
+              target_sig: "",
             })
           }
         DFn(fd) =>
@@ -695,6 +853,8 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
               sig: format_fn_sig(fd),
               file: fd.span.file,
               line: fd.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, fd.span.file, fd.span.line),
+              target_sig: "",
             })
           }
         DConst(cd) =>
@@ -705,6 +865,8 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
               sig: format_const_sig(cd),
               file: cd.span.file,
               line: cd.span.line,
+              doc: doc_item_for_file(file_lines, file_sources, cd.span.file, cd.span.line),
+              target_sig: "",
             })
           }
         DTest(_) => ()
@@ -717,6 +879,55 @@ pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
 }
 
 ///|
+/// Public API surface of a package: every `pub use` re-export, `pub`
+/// struct/enum/trait/extern fn/fn/const and every `impl`, in declaration order.
+pub fn doc_package_items(checked_pkg : Package) -> Array[DocItem] {
+  doc_package_items_resolved(checked_pkg, Map::new(), Map::new(), Map::new(), Map::new(), false, [])
+}
+
+///|
+fn doc_write_item_json(sb : StringBuilder, it : DocItem) -> Unit {
+  sb.write_string("{\"kind\":")
+  sb.write_string(json_quote(it.kind))
+  sb.write_string(",\"name\":")
+  sb.write_string(json_quote(it.name))
+  sb.write_string(",\"sig\":")
+  sb.write_string(json_quote(it.sig))
+  sb.write_string(",\"file\":")
+  sb.write_string(json_quote(it.file))
+  sb.write_string(",\"line\":")
+  sb.write_string(it.line.to_string())
+  if it.target_sig != "" {
+    sb.write_string(",\"target_sig\":")
+    sb.write_string(json_quote(it.target_sig))
+  }
+  if it.doc != "" {
+    sb.write_string(",\"doc\":")
+    sb.write_string(json_quote(it.doc))
+  }
+  sb.write_string("}")
+}
+
+///|
+fn doc_write_item_text(sb : StringBuilder, it : DocItem) -> Unit {
+  sb.write_string("  ")
+  sb.write_string(it.sig)
+  if it.target_sig != "" && it.doc != "" {
+    sb.write_string("  // -> ")
+    sb.write_string(it.target_sig)
+    sb.write_string(" | ")
+    sb.write_string(it.doc)
+  } else if it.target_sig != "" {
+    sb.write_string("  // -> ")
+    sb.write_string(it.target_sig)
+  } else if it.doc != "" {
+    sb.write_string("  // ")
+    sb.write_string(it.doc)
+  }
+  sb.write_string("\n")
+}
+
+///|
 /// `{"name":"pkg","items":[{"kind":..,"name":..,"sig":..,"file":..,"line":..}]}`
 pub fn doc_package_json(pkg : Package) -> String {
   let items = doc_package_items(pkg)
@@ -726,21 +937,10 @@ pub fn doc_package_json(pkg : Package) -> String {
   sb.write_string(",\"items\":[")
   let mut i = 0
   while i < items.length() {
-    let it = items[i]
     if i > 0 {
       sb.write_string(",")
     }
-    sb.write_string("{\"kind\":")
-    sb.write_string(json_quote(it.kind))
-    sb.write_string(",\"name\":")
-    sb.write_string(json_quote(it.name))
-    sb.write_string(",\"sig\":")
-    sb.write_string(json_quote(it.sig))
-    sb.write_string(",\"file\":")
-    sb.write_string(json_quote(it.file))
-    sb.write_string(",\"line\":")
-    sb.write_string(it.line.to_string())
-    sb.write_string("}")
+    doc_write_item_json(sb, items[i])
     i = i + 1
   }
   sb.write_string("]}")
@@ -757,9 +957,7 @@ pub fn doc_package_text(pkg : Package) -> String {
   sb.write_string("\n")
   let mut i = 0
   while i < items.length() {
-    sb.write_string("  ")
-    sb.write_string(items[i].sig)
-    sb.write_string("\n")
+    doc_write_item_text(sb, items[i])
     i = i + 1
   }
   sb.to_string()
@@ -791,6 +989,165 @@ pub fn doc_packages_text(pkgs : Array[Package]) -> String {
     i = i + 1
   }
   sb.to_string()
+}
+
+///|
+/// Renders `pionc doc` output across `pkgs` (dependencies first) with resolved
+/// `pub use` target signatures, first-line `///` doc comments, optional package
+/// filters (`-p`/`--pkg`/`--package`), and case-insensitive symbol/signature
+/// substring filtering (`--filter`).
+pub fn doc_packages_render(
+  pkgs : Array[Package],
+  pkg_ids : Array[String],
+  pkg_dep_aliases : Array[Array[String]],
+  pkg_dep_targets : Array[Array[String]],
+  file_sources : Map[String, String],
+  pkg_filters : Array[String],
+  sym_filter : String,
+  as_json : Bool,
+) -> Result[String, String] {
+  let id_to_idx : Map[String, Int] = Map::new()
+  let name_to_idx : Map[String, Int] = Map::new()
+  let mut i = 0
+  while i < pkgs.length() {
+    if i < pkg_ids.length() && pkg_ids[i] != "" {
+      id_to_idx.set(pkg_ids[i], i)
+    }
+    name_to_idx.set(pkgs[i].name, i)
+    i = i + 1
+  }
+  let selected : Array[Bool] = []
+  i = 0
+  while i < pkgs.length() {
+    selected.push(pkg_filters.length() == 0)
+    i = i + 1
+  }
+  if pkg_filters.length() > 0 {
+    let mut fi = 0
+    while fi < pkg_filters.length() {
+      let pf = pkg_filters[fi]
+      let mut matched = false
+      let mut pi = 0
+      while pi < pkgs.length() {
+        let pid = if pi < pkg_ids.length() { pkg_ids[pi] } else { "" }
+        if pkgs[pi].name == pf || (pid != "" && pid == pf) {
+          selected[pi] = true
+          matched = true
+        }
+        pi = pi + 1
+      }
+      if !matched {
+        return Err("unknown package `" + pf + "`")
+      }
+      fi = fi + 1
+    }
+  }
+  let file_lines : Map[String, Array[String]] = Map::new()
+  let all_items : Array[Array[DocItem]] = []
+  let resolved_maps : Array[Map[String, DocItem]] = []
+  i = 0
+  while i < pkgs.length() {
+    let dep_alias_to_idx : Map[String, Int] = Map::new()
+    if i < pkg_dep_aliases.length() && i < pkg_dep_targets.length() {
+      let als = pkg_dep_aliases[i]
+      let tgs = pkg_dep_targets[i]
+      let mut di = 0
+      while di < als.length() && di < tgs.length() {
+        match id_to_idx.get(tgs[di]) {
+          Some(tidx) => dep_alias_to_idx.set(als[di], tidx)
+          None => ()
+        }
+        di = di + 1
+      }
+    }
+    let items = doc_package_items_resolved(
+      pkgs[i],
+      file_lines,
+      file_sources,
+      dep_alias_to_idx,
+      name_to_idx,
+      pkg_ids.length() == 0,
+      resolved_maps,
+    )
+    let rmap : Map[String, DocItem] = Map::new()
+    let mut ii = 0
+    while ii < items.length() {
+      let it = items[ii]
+      if it.kind != "impl" {
+        rmap.set(it.name, it)
+      }
+      ii = ii + 1
+    }
+    all_items.push(items)
+    resolved_maps.push(rmap)
+    i = i + 1
+  }
+  let needle = doc_ascii_lower(sym_filter)
+  let sb = StringBuilder()
+  if as_json {
+    sb.write_string("{\"packages\":[")
+  }
+  let mut emitted_pkgs = 0
+  i = 0
+  while i < pkgs.length() {
+    if selected[i] {
+      let src_items = all_items[i]
+      let filtered : Array[DocItem] = []
+      if needle == "" {
+        let mut ii = 0
+        while ii < src_items.length() {
+          filtered.push(src_items[ii])
+          ii = ii + 1
+        }
+      } else {
+        let mut ii = 0
+        while ii < src_items.length() {
+          let it = src_items[ii]
+          if doc_ascii_lower(it.name).contains(needle) ||
+            doc_ascii_lower(it.sig).contains(needle) ||
+            (it.target_sig != "" && doc_ascii_lower(it.target_sig).contains(needle)) ||
+            (it.doc != "" && doc_ascii_lower(it.doc).contains(needle)) {
+            filtered.push(it)
+          }
+          ii = ii + 1
+        }
+      }
+      if needle == "" || filtered.length() > 0 {
+        if as_json {
+          if emitted_pkgs > 0 {
+            sb.write_string(",")
+          }
+          sb.write_string("{\"name\":")
+          sb.write_string(json_quote(pkgs[i].name))
+          sb.write_string(",\"items\":[")
+          let mut ii = 0
+          while ii < filtered.length() {
+            if ii > 0 {
+              sb.write_string(",")
+            }
+            doc_write_item_json(sb, filtered[ii])
+            ii = ii + 1
+          }
+          sb.write_string("]}")
+        } else {
+          sb.write_string("package ")
+          sb.write_string(pkgs[i].name)
+          sb.write_string("\n")
+          let mut ii = 0
+          while ii < filtered.length() {
+            doc_write_item_text(sb, filtered[ii])
+            ii = ii + 1
+          }
+        }
+        emitted_pkgs = emitted_pkgs + 1
+      }
+    }
+    i = i + 1
+  }
+  if as_json {
+    sb.write_string("]}")
+  }
+  Ok(sb.to_string())
 }
 
 ///|
