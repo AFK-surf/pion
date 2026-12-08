@@ -16,8 +16,12 @@ okbranch(Blk *b)
 		if (i->op != Odbgloc) {
 			if (pinned(i))
 				return 0;
-			if (i->op != Onop)
+			if (i->op != Onop) {
+				if (KBASE(i->cls) != 0
+				&& (i->op == Oadd || i->op == Osub || i->op == Omul || i->op == Odiv))
+					return 0;
 				n++;
+			}
 		}
 	return n <= MaxIns;
 }

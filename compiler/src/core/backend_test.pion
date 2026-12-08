@@ -19340,3 +19340,162 @@ test "qbe_ast_visitor_array_layout_call_depth_and_spread_option" {
   let ssa_opt = emit_qbe_package_multi(r_opt.pkg, r_opt.tc, false, false, []).ssa
   assert_true(ssa_opt.contains("upd__mono_Int"), "spread base Some(...) must be observed by have_option walker")
 }
+
+///|
+let SCF_U32_MAX : UInt = 0xFFFFFFFFU
+
+///|
+let SCF_U32_HI : UInt = 1U << 31
+
+///|
+let SCF_U32_SHR : UInt = SCF_U32_MAX >> 24
+
+///|
+let SCF_U64_LANES : UInt64 = 0x00FF00FF00FF00FFUL
+
+///|
+let SCF_U64_HI : UInt64 = 1UL << 63
+
+///|
+let SCF_U64_SHR1 : UInt64 = SCF_U64_HI >> 1
+
+///|
+let SCF_U64_SHR63 : UInt64 = SCF_U64_HI >> 63
+
+///|
+let SCF_U64_ALL_SHR8 : UInt64 = 0xFFFFFFFFFFFFFFFFUL >> 8
+
+///|
+let SCF_I64_EXPR : Int64 = -(1L << 40) + 7L
+
+///|
+let SCF_F32_HALF : Float = 0.5f
+
+///|
+let SCF_F32_NEG_ZERO : Float = -0.0f
+
+///|
+let SCF_F32_BITS_NEG0 : Float = Float::from_bits(-2147483648)
+
+///|
+let SCF_F32_BITS_ONE : Float = Float32::from_bits(0x3F800000)
+
+///|
+let SCF_F32_BITS_NEG_ONE : Float = -SCF_F32_BITS_ONE
+
+///|
+let SCF_F32_BITS_NAN : Float = Float::from_bits(0x7FC00000)
+
+///|
+let SCF_F64_PI : Double = 3.141592653589793
+
+///|
+let SCF_F64_NEG_ZERO : Double = -0.0
+
+///|
+let SCF_F64_BITS_NEG0 : Double = Double::from_bits(-9223372036854775807L - 1L)
+
+///|
+let SCF_F64_BITS_INF : Double = Double::from_bits(0x7FF0000000000000L)
+
+///|
+let SCF_F64_BITS_NEG_INF : Double = -SCF_F64_BITS_INF
+
+///|
+test "scalar_const_fold_all_types_runtime_ssa_unit_and_wasm" {
+  // 1. Runtime bit-exact execution of folded UInt, UInt64, Int64, Float, Double, from_bits
+  assert_eq(SCF_U32_MAX, 0xFFFFFFFFU)
+  assert_eq(SCF_U32_HI, 0x80000000U)
+  assert_eq(SCF_U32_SHR, 0xFFU)
+  assert_eq(SCF_U64_LANES, 0x00FF00FF00FF00FFUL)
+  assert_eq(SCF_U64_HI, 0x8000000000000000UL)
+  assert_eq(SCF_U64_SHR1, 0x4000000000000000UL)
+  assert_eq(SCF_U64_SHR63, 1UL)
+  assert_eq(SCF_U64_ALL_SHR8, 0x00FFFFFFFFFFFFFFUL)
+  assert_eq(SCF_I64_EXPR, -1099511627769L)
+  assert_eq(SCF_F32_HALF.to_bits(), 0x3F000000)
+  assert_eq(SCF_F32_NEG_ZERO.to_bits(), -2147483648)
+  assert_eq(SCF_F32_BITS_NEG0.to_bits(), -2147483648)
+  assert_eq(SCF_F32_BITS_ONE.to_bits(), 0x3F800000)
+  assert_eq(SCF_F32_BITS_NEG_ONE.to_bits(), -1082130432)
+  assert_true(SCF_F32_BITS_NAN != SCF_F32_BITS_NAN, "NaN must stay NaN")
+  assert_eq(SCF_F32_BITS_NAN.to_bits(), 0x7FC00000)
+  assert_eq(SCF_F64_PI.to_bits(), 0x400921FB54442D18L)
+  assert_eq(SCF_F64_NEG_ZERO.to_bits(), -9223372036854775807L - 1L)
+  assert_eq(SCF_F64_BITS_NEG0.to_bits(), -9223372036854775807L - 1L)
+  assert_eq(SCF_F64_BITS_INF.to_bits(), 0x7FF0000000000000L)
+  assert_eq(SCF_F64_BITS_NEG_INF.to_bits(), -4503599627370496L)
+
+  // 2. Whole-package SSA folding + static .data emission + zero init_consts stores + Wasm32 emit
+  let src_a =
+    #|let A_U64 : UInt64 = 0x00FF00FF00FF00FFUL
+    #|let A_U32 : UInt = 0xFFFFFFFFU
+    #|let A_F32 : Float = Float::from_bits(0x3F000000)
+    #|let A_F64 : Double = Double::from_bits(-9223372036854775807L - 1L)
+    #|let A_FLIT : Float = -0.5f
+    #|let A_DLIT : Double = -2.25
+    #|let A_U64_SHIFT : UInt64 = (1UL << 63) >> 63
+    #|pub fn f_a(x : UInt64, y : Float, z : Double) -> Int {
+    #|  let u = (x & A_U64) + A_U64_SHIFT
+    #|  let w = A_U32 >> 16
+    #|  let f = y + A_F32 + A_FLIT
+    #|  let d = z + A_F64 + A_DLIT
+    #|  u.reinterpret_as_int64().to_int() + w.reinterpret_as_int() + f.to_int() + d.to_int()
+    #|}
+  let src_b =
+    #|let B_F32 : Float = 0.25f
+    #|pub fn f_b(x : UInt64, y : Float) -> Int {
+    #|  let u = x & A_U64
+    #|  let f = y + A_F32 + B_F32
+    #|  u.reinterpret_as_int64().to_int() + f.to_int()
+    #|}
+  let cr = check_source_files_full("scf_pkg", ["a.pion", "b.pion"], [src_a, src_b])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let pkg_ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  let fa_s = p18_find_from(pkg_ssa, "function w $pion_fn_f_a(", 0)
+  let fa_e = p18_find_from(pkg_ssa, "\n}", fa_s)
+  assert_true(fa_s >= 0 && fa_e > fa_s, pkg_ssa)
+  let fa_const = p18_find_from(pkg_ssa, "$pion_const_", fa_s)
+  assert_true(fa_const < 0 || fa_const > fa_e, "f_a should fold all scalar consts:\n" + pkg_ssa)
+  let fb_s = p18_find_from(pkg_ssa, "function w $pion_fn_f_b(", 0)
+  let fb_e = p18_find_from(pkg_ssa, "\n}", fb_s)
+  assert_true(fb_s >= 0 && fb_e > fb_s, pkg_ssa)
+  let fb_const = p18_find_from(pkg_ssa, "$pion_const_", fb_s)
+  assert_true(fb_const < 0 || fb_const > fb_e, "f_b should fold cross-file scalar consts in whole-pkg mode:\n" + pkg_ssa)
+  // Static .data must initialize A_U64, A_U32, A_F32, A_F64, A_FLIT, A_DLIT, A_U64_SHIFT directly
+  assert_true(pkg_ssa.contains("data $pion_const_A_U64 = align 8 { l 71777214294589695 }"), pkg_ssa)
+  assert_true(pkg_ssa.contains("data $pion_const_A_U32 = align 8 { l 4294967295 }"), pkg_ssa)
+  assert_true(pkg_ssa.contains("data $pion_const_A_F32 = align 8 { w 1056964608, z 4 }"), pkg_ssa)
+  assert_true(pkg_ssa.contains("data $pion_const_A_F64 = align 8 { l -9223372036854775808 }"), pkg_ssa)
+  assert_true(pkg_ssa.contains("data $pion_const_A_FLIT = align 8 { s s_-0.5, z 4 }"), pkg_ssa)
+  assert_true(pkg_ssa.contains("data $pion_const_A_DLIT = align 8 { d d_-2.25 }"), pkg_ssa)
+  assert_true(pkg_ssa.contains("data $pion_const_A_U64_SHIFT = align 8 { l 1 }"), pkg_ssa)
+  // Wasm32 codegen must accept folded cast / u32 / u64 / -0.0 constants cleanly
+  match emit_wasm_from_ssa_units_prof_flags_checked([pkg_ssa], false, 0, 0, fn(_s : String) -> Unit { () }) {
+    Ok(bs) => assert_true(bs.length() > 100, "expected valid wasm module")
+    Err(msg) => assert_true(false, "wasm emit failed on folded scalar consts: " + msg)
+  }
+
+  // 3. Unit-mode isolation: file b must NOT fold file a's A_U64/A_F32, but MUST fold own B_F32
+  let prep = PreparedPackage::{
+    pkg: cr.pkg,
+    tc: cr.tc,
+    sig: "",
+    sigs_hash: "",
+    const_units: [0, 1],
+    const_init_order: cr.tc.const_init_order,
+    has_main: false,
+    unit_fn_effects: parse_feff_lines(collect_pkg_feff_lines(cr.pkg)),
+    pkg_fn_file: qbe_build_pkg_fn_files(cr.pkg),
+  }
+  let unit_b = emit_qbe_unit(prep, 1, true)
+  let ub_s = p18_find_from(unit_b, "function w $pion_fn_f_b(", 0)
+  let ub_e = p18_find_from(unit_b, "\n}", ub_s)
+  assert_true(ub_s >= 0 && ub_e > ub_s, unit_b)
+  let load_au64 = p18_find_from(unit_b, "$pion_const_A_U64", ub_s)
+  assert_true(load_au64 > ub_s && load_au64 < ub_e, "unit mode must load cross-file A_U64:\n" + unit_b)
+  let load_af32 = p18_find_from(unit_b, "$pion_const_A_F32", ub_s)
+  assert_true(load_af32 > ub_s && load_af32 < ub_e, "unit mode must load cross-file A_F32:\n" + unit_b)
+  let load_bf32 = p18_find_from(unit_b, "$pion_const_B_F32", ub_s)
+  assert_true(load_bf32 < 0 || load_bf32 > ub_e, "unit mode should fold same-file B_F32:\n" + unit_b)
+}
