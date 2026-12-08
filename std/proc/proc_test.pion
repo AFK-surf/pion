@@ -489,3 +489,107 @@ test "inherit mode: exec_inherit exit codes, no pipes, terminate_tree, spawn err
   c_proc_close(c.handle)
   c_proc_close(c.handle)
 }
+
+test "windows PATHEXT takes precedence over extensionless POSIX sh sibling" {
+  if !is_windows() {
+    return
+  }
+  // Discover %TEMP% via cmd.exe without needing a World capability.
+  let c_tmp = match child_spawn_impl(["cmd.exe", "/d", "/c", "echo %TEMP%"], spawn_options()) {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, "probe TEMP failed: " + e)
+      return
+    }
+  }
+  let raw_tmp = drain_stdout_str(c_tmp)
+  let _ = wait_impl(c_tmp.handle, 1)
+  c_proc_close(c_tmp.handle)
+  // Strip trailing CR/LF/spaces
+  let mut end = raw_tmp.length()
+  while end > 0 {
+    let ch = raw_tmp.code_unit_at(end - 1)
+    if ch == 10 || ch == 13 || ch == 32 || ch == 9 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  let tmp_root = raw_tmp.slice(0, end)
+  debug_assert(tmp_root.length() > 0, "non-empty TEMP dir")
+  let base_dir = tmp_root + "\\pion_proc_pathext_test"
+  let dir_same = base_dir + "\\same"
+  let dir_bare = base_dir + "\\bare_only"
+  let dir_cmd = base_dir + "\\cmd_only"
+  // Create fixture dirs:
+  // - same/: both extensionless POSIX sh `pion_fake_tool` and `pion_fake_tool.cmd`
+  // - bare_only/: only extensionless POSIX sh `pion_fake_tool`
+  // - cmd_only/: only `pion_fake_tool.cmd`
+  let setup_cmd =
+    "if exist \"" + base_dir + "\" rmdir /s /q \"" + base_dir + "\" & " +
+    "mkdir \"" + dir_same + "\" \"" + dir_bare + "\" \"" + dir_cmd + "\" & " +
+    "(echo #!/bin/sh)> \"" + dir_same + "\\pion_fake_tool\" & " +
+    "(echo @echo off& echo echo from_same_cmd)> \"" + dir_same + "\\pion_fake_tool.cmd\" & " +
+    "(echo #!/bin/sh)> \"" + dir_bare + "\\pion_fake_tool\" & " +
+    "(echo @echo off& echo echo from_dir2_cmd)> \"" + dir_cmd + "\\pion_fake_tool.cmd\""
+  match exec_inherit_impl(["cmd.exe", "/d", "/c", setup_cmd], spawn_options()) {
+    Ok(ExitStatus::Exited(0)) => ()
+    _ => {
+      debug_assert(false, "setup pathext fixture failed")
+      return
+    }
+  }
+  // 1. Bare name via PATH when dir has both extensionless POSIX sh and .cmd
+  let opts1 = spawn_options()
+  opts1.env_set.set("PATH", dir_same + ";C:\\Windows\\System32")
+  match child_spawn_impl(["pion_fake_tool"], opts1) {
+    Ok(c) => {
+      let out = drain_stdout_str(c)
+      match wait_impl(c.handle, 1) {
+        Ok(Some(ExitStatus::Exited(0))) => ()
+        _ => debug_assert(false, "case 1 exit != 0")
+      }
+      c_proc_close(c.handle)
+      debug_assert(out.contains("from_same_cmd"), "case 1 expected from_same_cmd, got: " + out)
+    }
+    Err(e) => debug_assert(false, "case 1 spawn failed: " + e)
+  }
+  // 2. Explicit path with separator but no extension when sibling .cmd exists
+  match child_spawn_impl([dir_same + "\\pion_fake_tool"], spawn_options()) {
+    Ok(c) => {
+      let out = drain_stdout_str(c)
+      match wait_impl(c.handle, 1) {
+        Ok(Some(ExitStatus::Exited(0))) => ()
+        _ => debug_assert(false, "case 2 exit != 0")
+      }
+      c_proc_close(c.handle)
+      debug_assert(out.contains("from_same_cmd"), "case 2 expected from_same_cmd, got: " + out)
+    }
+    Err(e) => debug_assert(false, "case 2 spawn failed: " + e)
+  }
+  // 3. Earlier PATH dir has only extensionless POSIX sh; later PATH dir has .cmd
+  let opts3 = spawn_options()
+  opts3.env_set.set("PATH", dir_bare + ";" + dir_cmd + ";C:\\Windows\\System32")
+  match child_spawn_impl(["pion_fake_tool"], opts3) {
+    Ok(c) => {
+      let out = drain_stdout_str(c)
+      match wait_impl(c.handle, 1) {
+        Ok(Some(ExitStatus::Exited(0))) => ()
+        _ => debug_assert(false, "case 3 exit != 0")
+      }
+      c_proc_close(c.handle)
+      debug_assert(out.contains("from_dir2_cmd"), "case 3 expected from_dir2_cmd, got: " + out)
+    }
+    Err(e) => debug_assert(false, "case 3 spawn failed: " + e)
+  }
+  // 4. exec_inherit with bare name resolves .cmd (non-zero exit proves execution)
+  let setup_inherit = "(echo @echo off& echo exit /b 42)> \"" + dir_same + "\\pion_fake_inherit.cmd\" & (echo #!/bin/sh)> \"" + dir_same + "\\pion_fake_inherit\""
+  let _ = exec_inherit_impl(["cmd.exe", "/d", "/c", setup_inherit], spawn_options())
+  match exec_inherit_impl(["pion_fake_inherit"], opts1) {
+    Ok(ExitStatus::Exited(code)) => debug_assert(code == 42, "case 4 expected 42, got " + code.to_string())
+    Ok(ExitStatus::Signaled(s)) => debug_assert(false, "case 4 unexpected signal " + s.to_string())
+    Err(e) => debug_assert(false, "case 4 exec_inherit failed: " + e)
+  }
+  // Cleanup
+  let _ = exec_inherit_impl(["cmd.exe", "/d", "/c", "rmdir /s /q \"" + base_dir + "\""], spawn_options())
+}
