@@ -3034,4 +3034,154 @@ test "sig_loop_fp_dirty_and_scratch_reset" {
   let sig_txt = emit_file_sig_entries(pr.file)
   assert_true(sig_txt.contains("#fdep big|C0|\n"), "big must depend on C0")
   assert_true(sig_txt.contains("#fdep small||\n"), "small must have empty deps after big reset")
+
+  // 4. Repeated tuple/variant destructuring of a parameter container must preserve
+  //    shared `cslots` identity: writing via `second[0] = read_b` must order B before A,
+  //    and writing `read_a` must detect `E_CONST_CYCLE`.
+  let src_tuple_re_destruct_order =
+    #|fn read_b() -> Int { B }
+    #|fn ok() -> Int { 7 }
+    #|fn helper(xs : Array[() -> Int]) -> Int {
+    #|  let boxed = (xs, 1)
+    #|  let (first, _) = boxed
+    #|  first.push(ok)
+    #|  let (second, _) = boxed
+    #|  second[0] = read_b
+    #|  first[0]()
+    #|}
+    #|let A : Int = helper([])
+    #|fn nine() -> Int { 9 }
+    #|let B : Int = nine()
+  let r_torder = sigt_assert_tc_and_ast_parity(
+    "sig_tuple_re_destruct_order",
+    ["sig_tuple_re_destruct_order.pion"],
+    [src_tuple_re_destruct_order],
+    false,
+  )
+  assert_true(
+    r_torder.plan.order.length() == 2 && r_torder.plan.order[0] == "B" && r_torder.plan.order[1] == "A",
+    "repeated tuple destructuring must order B before A",
+  )
+
+  let src_tuple_re_destruct_cycle =
+    #|fn read_a() -> Int { A }
+    #|fn ok() -> Int { 7 }
+    #|fn helper(xs : Array[() -> Int]) -> Int {
+    #|  let boxed = (xs, 1)
+    #|  let (first, _) = boxed
+    #|  first.push(ok)
+    #|  let (second, _) = boxed
+    #|  second[0] = read_a
+    #|  first[0]()
+    #|}
+    #|let A : Int = helper([])
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_tuple_re_destruct_cycle",
+    ["sig_tuple_re_destruct_cycle.pion"],
+    [src_tuple_re_destruct_cycle],
+    true,
+  )
+
+  let src_opt_re_destruct_order =
+    #|fn read_b() -> Int { B }
+    #|fn ok() -> Int { 7 }
+    #|fn helper(xs : Array[() -> Int]) -> Int {
+    #|  let boxed = Some(xs)
+    #|  match boxed {
+    #|    Some(first) => {
+    #|      first.push(ok)
+    #|      match boxed {
+    #|        Some(second) => { second[0] = read_b }
+    #|        None => ()
+    #|      }
+    #|      first[0]()
+    #|    }
+    #|    None => 0
+    #|  }
+    #|}
+    #|let A : Int = helper([])
+    #|fn nine() -> Int { 9 }
+    #|let B : Int = nine()
+  let r_oorder = sigt_assert_tc_and_ast_parity(
+    "sig_opt_re_destruct_order",
+    ["sig_opt_re_destruct_order.pion"],
+    [src_opt_re_destruct_order],
+    false,
+  )
+  assert_true(
+    r_oorder.plan.order.length() == 2 && r_oorder.plan.order[0] == "B" && r_oorder.plan.order[1] == "A",
+    "repeated variant destructuring must order B before A",
+  )
+
+  // 5. Closure inside loop capturing an outer parameter or outer non-slot local array
+  //    must converge without hitting the 64-iteration fallback (no false E_CONST_CYCLE
+  //    polluting unrelated `safe`/`danger` containers), while real shared mut-slot
+  //    mutations inside a loop closure still propagate cycles.
+  let src_loop_cb_capture_param =
+    #|fn read_a() -> Int { A }
+    #|fn ok() -> Int { 7 }
+    #|fn helper(xs : Array[() -> Int], n : Int) -> Int {
+    #|  let danger = [read_a]
+    #|  let safe = [ok]
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let work = fn() -> Unit { xs.push(ok) }
+    #|    work()
+    #|    i = i + 1
+    #|  }
+    #|  safe[0]() + danger.length()
+    #|}
+    #|let A : Int = helper([], 2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_loop_cb_capture_param",
+    ["sig_loop_cb_capture_param.pion"],
+    [src_loop_cb_capture_param],
+    false,
+  )
+
+  let src_loop_cb_capture_local =
+    #|fn read_a() -> Int { A }
+    #|fn ok() -> Int { 7 }
+    #|fn helper(xs : Array[() -> Int], n : Int) -> Int {
+    #|  let ys = xs
+    #|  let danger = [read_a]
+    #|  let safe = [ok]
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    let work = fn() -> Unit { ys.push(ok) }
+    #|    work()
+    #|    i = i + 1
+    #|  }
+    #|  safe[0]() + danger.length()
+    #|}
+    #|let A : Int = helper([], 2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_loop_cb_capture_local",
+    ["sig_loop_cb_capture_local.pion"],
+    [src_loop_cb_capture_local],
+    false,
+  )
+
+  let src_loop_cb_capture_mut_cycle =
+    #|fn read_a() -> Int { A }
+    #|fn ok() -> Int { 7 }
+    #|fn helper(n : Int) -> Int {
+    #|  let mut f = ok
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    acc = acc + f()
+    #|    let flip = fn() -> Unit { f = read_a }
+    #|    flip()
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+    #|let A : Int = helper(2)
+  let _ = sigt_assert_tc_and_ast_parity(
+    "sig_loop_cb_capture_mut_cycle",
+    ["sig_loop_cb_capture_mut_cycle.pion"],
+    [src_loop_cb_capture_mut_cycle],
+    true,
+  )
 }
