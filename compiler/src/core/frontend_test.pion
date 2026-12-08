@@ -1207,6 +1207,86 @@ test "p13a: pion.toml [link] libs and doc json" {
   assert_true(!str_contains(j, "hidden"), "private fn omitted")
   let t = doc_package_text(pkg)
   assert_true(str_contains(t, "package docpkg\n  struct P { x: Int }\n"), "doc text: " + t)
+
+  // Single-pass parse_package_with_diagnostics + resolved `pub use`, first-line
+  // `///` doc comments, `-p` package filter, and `--filter` substring match.
+  let seq_src =
+    "///|\n" +
+    "/// Removes element at index preserving order.\n" +
+    "/// Panics on out-of-bounds.\n" +
+    "pub fn arr_remove[T](xs : Array[T], i : Int) -> T {\n" +
+    "  xs[i]\n" +
+    "}\n" +
+    "///|\n" +
+    "/// Plain item after separator must not leak prior doc.\n" +
+    "///|\n" +
+    "pub fn bare_fn() -> Int { 1 }\n" +
+    "///|\n" +
+    "/// Four edges (left, top, right, bottom).\n" +
+    "\n" +
+    "pub fn over_at(x : Int) -> Int { x }\n" +
+    "/// Value point.\n" +
+    "#derive(Eq)\n" +
+    "pub val struct Pt { pub x : Int }\n"
+  let col_src =
+    "import \"seq\" as s\n" +
+    "pub use s::arr_remove\n" +
+    "/// Custom re-export doc.\n" +
+    "pub use s::over_at as place_over\n"
+  let app_src =
+    "import \"collections\"\n" +
+    "pub use collections::arr_remove as remove_item\n"
+  let (seq_pkg, seq_diags) = parse_package_with_diagnostics("seq", ["seq.pion"], [seq_src])
+  let (col_pkg, col_diags) = parse_package_with_diagnostics("collections", ["col.pion"], [col_src])
+  let (app_pkg, app_diags) = parse_package_with_diagnostics("app", ["app.pion"], [app_src])
+  assert_true(seq_diags.length() == 0 && col_diags.length() == 0 && app_diags.length() == 0, "clean parse")
+  let (_, bad_diags) = parse_package_with_diagnostics("bad", ["bad.pion"], ["pub fn broken( {"])
+  assert_true(bad_diags.length() > 0, "single-pass parse reports diagnostics")
+
+  let fsrc : Map[String, String] = Map::new()
+  fsrc.set("seq.pion", seq_src)
+  fsrc.set("col.pion", col_src)
+  fsrc.set("app.pion", app_src)
+  let pkgs = [seq_pkg, col_pkg, app_pkg]
+  let pids = ["id_seq", "id_col", "id_app"]
+  let d_aliases : Array[Array[String]] = [[], ["seq"], ["collections"]]
+  let d_targets : Array[Array[String]] = [[], ["id_seq"], ["id_col"]]
+
+  // 1. Package filter `-p app` resolves 2-hop chained `pub use` target_sig & doc
+  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, ["app"], "", true) {
+    Ok(out) => {
+      assert_true(!str_contains(out, "\"name\":\"seq\""), "filtered out seq: " + out)
+      assert_true(str_contains(out, "\"name\":\"app\""), "kept app: " + out)
+      assert_true(str_contains(out, "\"target_sig\":\"fn arr_remove[T](xs: Array[T], i: Int) -> T\""), "chained target_sig: " + out)
+      assert_true(str_contains(out, "\"doc\":\"Removes element at index preserving order.\""), "inherited doc: " + out)
+    }
+    Err(e) => abort("doc_packages_render -p app failed: " + e)
+  }
+  // 2. Text mode includes `// -> <target_sig> | <doc>`, `#derive` doc, blank-line doc, and `///|` boundary
+  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, [], "", false) {
+    Ok(out) => {
+      assert_true(str_contains(out, "pub use s::arr_remove as arr_remove  // -> fn arr_remove[T](xs: Array[T], i: Int) -> T | Removes element at index preserving order.\n"), "text reexport: " + out)
+      assert_true(str_contains(out, "pub use s::over_at as place_over  // -> fn over_at(x: Int) -> Int | Custom re-export doc.\n"), "text custom reexport doc: " + out)
+      assert_true(str_contains(out, "  fn bare_fn() -> Int\n"), "///| boundary stops prior doc: " + out)
+      assert_true(str_contains(out, "  fn over_at(x: Int) -> Int  // Four edges (left, top, right, bottom).\n"), "blank-line doc: " + out)
+      assert_true(str_contains(out, "  #derive(Eq) val struct Pt { x: Int }  // Value point.\n"), "attr doc: " + out)
+    }
+    Err(e) => abort("doc_packages_render text failed: " + e)
+  }
+  // 3. Case-insensitive `--filter` matches `target_sig` and `doc`, omitting empty packages
+  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, [], "PRESERVING ORDER", true) {
+    Ok(out) => {
+      assert_true(str_contains(out, "\"name\":\"arr_remove\""), "matched orig: " + out)
+      assert_true(str_contains(out, "\"name\":\"remove_item\""), "matched chained reexport: " + out)
+      assert_true(!str_contains(out, "bare_fn"), "unmatched excluded: " + out)
+    }
+    Err(e) => abort("doc_packages_render --filter failed: " + e)
+  }
+  // 4. Unknown package fails cleanly
+  match doc_packages_render(pkgs, pids, d_aliases, d_targets, fsrc, ["no_such_pkg"], "", true) {
+    Ok(out) => abort("unknown package must fail, got: " + out)
+    Err(e) => assert_true(str_contains(e, "unknown package `no_such_pkg`"), "err msg: " + e)
+  }
 }
 
 ///|

@@ -209,6 +209,83 @@ printf '%s' "$DOC_OUT" | grep -q '"compute"' && printf '%s' "$DOC_OUT" | grep -q
   exit 1
 }
 
+DOC_PKG_OUT="$(cd "$WS" && "$PIONC" doc -p ui --json)"
+printf '%s' "$DOC_PKG_OUT" | grep -q '"name":"ui"' && printf '%s' "$DOC_PKG_OUT" | grep -q '"render_score"' && ! printf '%s' "$DOC_PKG_OUT" | grep -q '"name":"app"' || {
+  echo "FAIL: pionc doc -p ui --json failed: $DOC_PKG_OUT" >&2
+  exit 1
+}
+
+DOC_FLT_OUT="$(cd "$WS" && "$PIONC" doc --filter RENDER_SCORE)"
+printf '%s' "$DOC_FLT_OUT" | grep -q 'package ui' && printf '%s' "$DOC_FLT_OUT" | grep -q 'render_score' && ! printf '%s' "$DOC_FLT_OUT" | grep -q 'package ext_math' || {
+  echo "FAIL: pionc doc --filter failed: $DOC_FLT_OUT" >&2
+  exit 1
+}
+
+if (cd "$WS" && "$PIONC" doc -p no_such_pkg --json >/dev/null 2>&1); then
+  echo "FAIL: pionc doc -p no_such_pkg should fail" >&2
+  exit 1
+fi
+
+# 2-hop chained `pub use` target_sig resolution + `///` doc comment inheritance + `-p` / `--filter`
+DOC_WS="$TMP_DIR/doc_reexport_ws"
+mkdir -p "$DOC_WS/seq/src" "$DOC_WS/col/src" "$DOC_WS/app/src"
+cat > "$DOC_WS/seq/pion.toml" <<'EOF'
+[package]
+name = "seq"
+version = "0.1.0"
+EOF
+cat > "$DOC_WS/seq/src/lib.pion" <<'EOF'
+///|
+/// Removes element at index preserving order.
+/// Panics if out of bounds.
+pub fn arr_remove[T](xs : Array[T], i : Int) -> T {
+  xs[i]
+}
+EOF
+cat > "$DOC_WS/col/pion.toml" <<'EOF'
+[package]
+name = "col"
+version = "0.1.0"
+
+[dependencies]
+seq = { path = "../seq" }
+EOF
+cat > "$DOC_WS/col/src/lib.pion" <<'EOF'
+import "seq"
+pub use seq::arr_remove
+EOF
+cat > "$DOC_WS/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+col = { path = "../col" }
+EOF
+cat > "$DOC_WS/app/src/main.pion" <<'EOF'
+import "col"
+pub use col::arr_remove as remove_item
+fn main(world : World) -> Int {
+  let _ = world
+  0
+}
+EOF
+DOC_RE_TXT="$("$PIONC" doc -p app "$DOC_WS/app")"
+printf '%s' "$DOC_RE_TXT" | grep -q 'pub use col::arr_remove as remove_item  // -> fn arr_remove\[T\](xs: Array\[T\], i: Int) -> T | Removes element at index preserving order\.' || {
+  echo "FAIL: pionc doc -p app chained pub use text failed: $DOC_RE_TXT" >&2
+  exit 1
+}
+DOC_RE_JSON="$("$PIONC" doc -p col --json "$DOC_WS/app")"
+printf '%s' "$DOC_RE_JSON" | grep -q '"target_sig":"fn arr_remove\[T\](xs: Array\[T\], i: Int) -> T"' && printf '%s' "$DOC_RE_JSON" | grep -q '"doc":"Removes element at index preserving order."' || {
+  echo "FAIL: pionc doc -p col --json failed: $DOC_RE_JSON" >&2
+  exit 1
+}
+DOC_RE_FLT="$("$PIONC" doc --filter PRESERVING "$DOC_WS/app")"
+printf '%s' "$DOC_RE_FLT" | grep -q 'package seq' && printf '%s' "$DOC_RE_FLT" | grep -q 'package col' && printf '%s' "$DOC_RE_FLT" | grep -q 'package app' || {
+  echo "FAIL: pionc doc --filter PRESERVING failed: $DOC_RE_FLT" >&2
+  exit 1
+}
+
 APP_BIN="$TMP_DIR/app_bin"
 (cd "$WS" && "$PIONC" build --package app -o "$APP_BIN")
 BIN_OUT="$("$APP_BIN")"
