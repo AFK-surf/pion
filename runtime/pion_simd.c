@@ -47,6 +47,32 @@
 #endif
 #endif
 
+static inline uint8_t *pion_rgba8_bytes_slice(void *obj, int32_t off, int32_t n) {
+    if (__builtin_expect(!obj, 0)) {
+        pion_panic_oob((int64_t)off, 0);
+    }
+    const PionBytes *b = (const PionBytes *)obj;
+    int64_t len = b->len;
+    if (__builtin_expect(n < 0, 0)) {
+        pion_panic_oob((int64_t)n, len);
+    }
+    if (__builtin_expect(off < 0 || (int64_t)off > len, 0)) {
+        pion_panic_oob((int64_t)off, len);
+    }
+    int64_t rem = len - (int64_t)off;
+    int64_t max_n = rem >> 2;
+    if (__builtin_expect((int64_t)n > max_n, 0)) {
+        pion_panic_oob((int64_t)off + (int64_t)n * 4, len);
+    }
+    if (__builtin_expect(b->cap < 0, 0)) {
+        pion_panic("cannot mutate read-only mmap Bytes", "runtime/pion_simd.c", __LINE__);
+    }
+    if (n == 0) {
+        return NULL;
+    }
+    return b->data + (int64_t)off;
+}
+
 static inline uint8_t *pion_rgba8_slice(void *obj, int32_t off, int32_t n, int32_t eb) {
     if (__builtin_expect(!obj, 0)) {
         pion_panic_oob((int64_t)off, 0);
@@ -706,6 +732,24 @@ static void pion_over_mask_rgba8_avx2(
 
 void pion_simd_fill_rgba8(void *dst, int32_t d_off, int32_t n, uint32_t rgba) {
     uint8_t *pd = pion_rgba8_slice(dst, d_off, n, 4);
+    if (n == 0) return;
+#if defined(PION_SIMD_NEON)
+    pion_fill_rgba8_neon(pd, n, rgba);
+#elif defined(PION_SIMD_SSE2)
+#if defined(PION_SIMD_AVX2_RUNTIME)
+    if (n >= 8 && pion_has_avx2()) {
+        pion_fill_rgba8_avx2(pd, n, rgba);
+        return;
+    }
+#endif
+    pion_fill_rgba8_sse2(pd, n, rgba);
+#else
+    pion_fill_rgba8_scalar(pd, n, rgba);
+#endif
+}
+
+void pion_simd_fill_rgba8_bytes(void *dst, int32_t d_off, int32_t n, uint32_t rgba) {
+    uint8_t *pd = pion_rgba8_bytes_slice(dst, d_off, n);
     if (n == 0) return;
 #if defined(PION_SIMD_NEON)
     pion_fill_rgba8_neon(pd, n, rgba);
