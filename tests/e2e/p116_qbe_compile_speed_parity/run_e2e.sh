@@ -109,7 +109,7 @@ echo "p116 lexer: --obj-batch == per-file --obj (amd64_sysv, arm64_apple)"
 
 # 1b2. Adjacent / whitespace float literals, pipe streaming, and loadopt rollback tmp-relocation alias parity.
 python3 -E - "$QBE" "$TMP_DIR" "$HOST_S" <<'PYEOF'
-import os, select, subprocess, sys
+import os, select, subprocess, sys, time
 
 qbe, tmp, host_s = sys.argv[1], sys.argv[2], sys.argv[3]
 
@@ -171,14 +171,24 @@ if host_s in ("Linux", "Darwin"):
     try:
         proc.stdin.write(b"export function w $pipe_fn() {\n@start\n\tret 7\n}\n")
         proc.stdin.flush()
-        ready, _, _ = select.select([proc.stderr], [], [], 2.0)
-        if not ready:
+        buf = b""
+        deadline = time.monotonic() + 2.0
+        while b"$pipe_fn" not in buf:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.kill()
+                raise SystemExit(f"FAIL: p116 pipe streaming: qbe -d P - stalled before $pipe_fn (got {buf!r})")
+            ready, _, _ = select.select([proc.stderr], [], [], rem)
+            if not ready:
+                proc.kill()
+                raise SystemExit(f"FAIL: p116 pipe streaming: timeout waiting for $pipe_fn (got {buf!r})")
+            chunk = os.read(proc.stderr.fileno(), 4096)
+            if not chunk:
+                break
+            buf += chunk
+        if b"$pipe_fn" not in buf:
             proc.kill()
-            raise SystemExit("FAIL: p116 pipe streaming: qbe -d P - stalled waiting for EOF")
-        chunk = os.read(proc.stderr.fileno(), 4096)
-        if b"pipe_fn" not in chunk:
-            proc.kill()
-            raise SystemExit(f"FAIL: p116 pipe streaming: unexpected early stderr {chunk!r}")
+            raise SystemExit(f"FAIL: p116 pipe streaming: unexpected early stderr {buf!r}")
         proc.stdin.close()
         rc = proc.wait(timeout=5)
         if rc != 0:
