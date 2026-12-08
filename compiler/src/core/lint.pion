@@ -4026,6 +4026,54 @@ fn lint_check_file_lengths_list(
 // =============================================================================
 
 ///|
+/// Returns true when a trait `impl` method on a built-in type is a pure
+/// identity-preserving forward to the built-in method of the same name
+/// (`self.<name>(p1, ...)` in exact parameter order, or `self` for
+/// `String::to_string`), so direct and generic calls are equivalent by
+/// construction.
+fn lint_is_pure_builtin_forward(target_type : String, md : FnDecl) -> Bool {
+  if md.body.length() != 1 || md.params.length() < 1 {
+    return false
+  }
+  let expr_opt : Option[Expr] = match md.body[0] {
+    SExpr(e, _) => Some(e)
+    SReturn(Some(e), _) => Some(e)
+    _ => None
+  }
+  match expr_opt {
+    None => false
+    Some(e) => {
+      let self_name = md.params[0].name
+      match e {
+        EIdent(v, _) =>
+          target_type == "String" &&
+          md.name == "to_string" &&
+          md.params.length() == 1 &&
+          v == self_name
+        EMethodCall(EIdent(recv_name, _), mname, args, _) => {
+          if recv_name != self_name || mname != md.name || args.length() != md.params.length() - 1 {
+            return false
+          }
+          let mut i = 0
+          while i < args.length() {
+            match args[i] {
+              EIdent(aname, _) =>
+                if aname != md.params[i + 1].name {
+                  return false
+                }
+              _ => return false
+            }
+            i = i + 1
+          }
+          true
+        }
+        _ => false
+      }
+    }
+  }
+}
+
+///|
 fn lint_check_impl_builtin_shadow(
   tc : TypeChecker,
   id : ImplDecl,
@@ -4040,7 +4088,7 @@ fn lint_check_impl_builtin_shadow(
       let mut mi = 0
       while mi < id.methods.length() {
         let md = id.methods[mi]
-        if str_arr_contains(builtins, md.name) {
+        if str_arr_contains(builtins, md.name) && !lint_is_pure_builtin_forward(id.target_type, md) {
           out.push(
             diag_new(
               md.span,

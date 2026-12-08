@@ -988,7 +988,7 @@ pub fn produce(ch : Channel[Int], n : Int) -> Int {
 
 ### L_BUILTIN_METHOD_SHADOW
 
-A `trait` implementation for a built-in type (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) defines a method whose name collides with a built-in method on that type (such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`). Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Rename the trait method to avoid colliding with the built-in method name.
+A `trait` implementation for a built-in type (`Int`, `Float`, `Double`, `String`, `Bytes`, etc.) defines a method whose name collides with a built-in method on that type (such as `min`, `max`, `clamp`, `compare`, `abs`, `to_string`, or `length`). Because built-in methods always take precedence on direct calls (`x.compare(y)`) while generic `[T : Trait]` calls dispatch to the trait `impl`, the two call forms can silently diverge or fail with unexpected arity/type errors. Pure single-expression forwarding impls (`self.<m>(params...)` in parameter order, or `self` for `String::to_string`) are exempt. Rename non-forwarding trait methods to avoid colliding with the built-in method name.
 
 ```pion before
 trait CustomOrd {
