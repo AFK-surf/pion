@@ -23498,3 +23498,71 @@ pub fn format_test_report_json(
   sb.to_string()
 }
 
+///|
+/// Lowers numeric `.min(b)`, `.max(b)`, `.clamp(lo, hi)`, and integer `.compare(b)`
+/// using single-eval atoms and `LIte` comparisons (works for `Int8`/`Byte`/`Int`/
+/// `Int64`/`UInt`/`UInt64`, plus NaN-propagating `Float`/`Double` `min`/`max`/`clamp`).
+fn lb_numeric_minmax_clamp(
+  b : LB,
+  obj : Expr,
+  m : String,
+  raw_args : Array[Expr],
+  rt : Ty,
+) -> LExpr {
+  let ov = lb_expr(b, obj)
+  let ov2 = lb_atom(b, lb_snap_for_exprs(b, b.tc, ov, raw_args, 0))
+  let vs = lb_exprs(b, raw_args)
+  if m == "compare" {
+    let bv = lb_atom(b, vs[0])
+    return LIte(
+      LBin("<", ov2, bv, TBool),
+      LUn("-", LLit("int", "1", TInt), TInt),
+      LIte(
+        LBin(">", ov2, bv, TBool),
+        LLit("int", "1", TInt),
+        LLit("int", "0", TInt),
+        TInt,
+      ),
+      TInt,
+    )
+  }
+  if m == "min" || m == "max" {
+    let bv = lb_atom(b, vs[0])
+    let op = if m == "min" { "<" } else { ">" }
+    let cmp = LIte(LBin(op, ov2, bv, TBool), ov2, bv, rt)
+    return match rt {
+      TFloat | TDouble =>
+        LIte(
+          LBin("!=", ov2, ov2, TBool),
+          ov2,
+          LIte(LBin("!=", bv, bv, TBool), bv, cmp, rt),
+          rt,
+        )
+      _ => cmp
+    }
+  }
+  let lov = lb_atom(b, vs[0])
+  let hiv = lb_atom(b, vs[1])
+  let core = LIte(
+    LBin("<", ov2, lov, TBool),
+    lov,
+    LIte(LBin(">", ov2, hiv, TBool), hiv, ov2, rt),
+    rt,
+  )
+  match rt {
+    TFloat | TDouble =>
+      LIte(
+        LBin("!=", ov2, ov2, TBool),
+        ov2,
+        LIte(
+          LBin("!=", lov, lov, TBool),
+          lov,
+          LIte(LBin("!=", hiv, hiv, TBool), hiv, core, rt),
+          rt,
+        ),
+        rt,
+      )
+    _ => core
+  }
+}
+

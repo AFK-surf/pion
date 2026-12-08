@@ -49,6 +49,7 @@ TY_NAMES = {
     "TAtomicInt": "AtomicInt", "TOption": "Option", "TResult": "Result",
 }
 BITOP_TYPES = ["Int", "Int64", "UInt", "UInt64"]
+NUMERIC_ORD_TYPES = ["Int", "Int8", "Int64", "UInt", "UInt64", "Byte", "Float", "Double"]
 
 
 class DocsError(Exception):
@@ -86,6 +87,9 @@ def builtin_methods(types_src: str) -> dict[str, list[str]]:
     bit = set(re.findall(r'method_name == "(\w+)"', "\n".join(fn_body(types_src, "check_int_bitop_method", TYPES))))
     for t in BITOP_TYPES:
         out.setdefault(t, set()).update(bit)
+    ord_m = set(re.findall(r'method_name == "(\w+)"', "\n".join(fn_body(types_src, "check_numeric_ord_method", TYPES))))
+    for t in NUMERIC_ORD_TYPES:
+        out.setdefault(t, set()).update(ord_m)
     for t in TY_NAMES.values():
         if t not in out:
             raise DocsError(f"{TYPES}: no built-in methods found for `{t}` (the extractor needs updating)")
