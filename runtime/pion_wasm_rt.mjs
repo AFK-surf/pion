@@ -1880,6 +1880,51 @@ export function createPionRuntime(options = {}) {
     return out;
   }
 
+  function pion_bytes_to_imm(b) {
+    const pb = pNum(b);
+    if (!pb) return pion_bytes_new(0n);
+    syncViews();
+    if (dv.getBigInt64(pb + 8, true) < 0n) {
+      pion_rc_inc(b);
+      return b;
+    }
+    const len = dv.getBigInt64(pb, true);
+    const dp = dv.getBigInt64(pb + 16, true);
+    return pion_bytes_from_ptr(dp, len);
+  }
+
+  function pion_bytes_take_imm(b) {
+    const pb = pNum(b);
+    if (!pb) return pion_bytes_new(0n);
+    syncViews();
+    const hdr = pb - 24;
+    const flags = dv.getUint16(hdr + 14, true);
+    const lrc = dv.getUint32(hdr + 4, true);
+    const src = dv.getUint32(hdr + 8, true);
+    const uniq = (flags & (FLAG_IMMORTAL | FLAG_FROZEN)) === 0 && lrc === 1 && src === 0;
+    const len = dv.getBigInt64(pb, true);
+    const cap = dv.getBigInt64(pb + 8, true);
+    const dp = dv.getBigInt64(pb + 16, true);
+    if (cap < 0n) pionDie("cannot mutate read-only mmap Bytes");
+    if (uniq && len > 0n && dp !== 0n &&
+        cap > 0n && !(cap > 64n && cap > len * 2n)) {
+      const out = pion_alloc_uninit(24, TAG_BYTES, 0n);
+      const po = pNum(out);
+      syncViews();
+      dv.setBigInt64(po, len, true);
+      dv.setBigInt64(po + 8, cap, true);
+      dv.setBigInt64(po + 16, dp, true);
+      dv.setBigInt64(pb, 0n, true);
+      dv.setBigInt64(pb + 8, 0n, true);
+      dv.setBigInt64(pb + 16, 0n, true);
+      return out;
+    }
+    const out = pion_bytes_from_ptr(dp, len);
+    syncViews();
+    if ((flags & FLAG_IMMORTAL) === 0) dv.setBigInt64(pb, 0n, true);
+    return out;
+  }
+
   function pion_bytes_copy_to_ptr(b, srcOff, dstPtr, len) {
     const pb = pNum(b);
     const dst = pNum(dstPtr);
@@ -2924,7 +2969,7 @@ export function createPionRuntime(options = {}) {
       if (data.length > 0) {
         const dp = Number(dv.getBigInt64(pb + 16, true));
         u8.set(data, dp);
-        dv.setBigInt64(pb + 8, -1n, true);
+        dv.setBigInt64(pb + 8, -BigInt(data.length), true);
       }
       if (op) dv.setInt32(op, 1, true);
       return b;
@@ -3295,7 +3340,7 @@ export function createPionRuntime(options = {}) {
 
       // Bytes
       pion_bytes_new, pion_bytes_len, pion_bytes_get, pion_bytes_set,
-      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_copy_to_ptr, pion_bytes_blit,
+      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_to_imm, pion_bytes_take_imm, pion_bytes_copy_to_ptr, pion_bytes_blit,
 
       // StringBuilder
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte,

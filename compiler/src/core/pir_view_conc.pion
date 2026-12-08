@@ -40,7 +40,7 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
     TStringBuilder =>
       if nargs == 0 && (m == "clear" || m == "reset") {
         "Pion.StringBuilder.clear"
-      } else if nargs == 0 && (m == "length" || m == "take_bytes") {
+      } else if nargs == 0 && (m == "length" || m == "take_bytes" || m == "take_imm_bytes") {
         "Pion.StringBuilder." + m
       } else if nargs == 1 &&
         (m == "write_string" ||
@@ -54,18 +54,11 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
       } else {
         ""
       }
-    TBytes =>
-      if nargs == 0 && (m == "as_view" || m == "to_string") {
-        "Pion.Bytes." + m
-      } else if nargs == 1 && (m == "concat" || is_bytes_read_method(m)) {
-        "Pion.Bytes." + m
-      } else if nargs == 2 && (m == "view" || m == "slice") {
-        "Pion.Bytes." + m
-      } else if nargs == 4 && (m == "blit_to" || m == "copy_from_string") {
-        "Pion.Bytes." + m
-      } else {
-        ""
-      }
+    TBytes | TImmBytes => {
+      let is_imm = rt is TImmBytes
+      let pfx = if is_imm { "Pion.ImmBytes." } else { "Pion.Bytes." }
+      if nargs == 0 && (m == "as_view" || m == "to_string") { pfx + m } else if nargs == 1 && (m == "concat" || is_bytes_read_method(m)) { pfx + m } else if nargs == 2 && (m == "view" || m == "slice") { pfx + m } else if nargs == 4 && (m == "blit_to" || (!is_imm && m == "copy_from_string")) { pfx + m } else { "" }
+    }
     TStrView =>
       if nargs == 0 && (m == "length" || m == "is_empty" || m == "trim" || m == "to_string") {
         "Pion.StrView." + m
@@ -82,18 +75,11 @@ fn lb_pir_view_conc_bname(rt : Ty, m : String, nargs : Int) -> String {
       } else {
         ""
       }
-    TBytesView =>
-      if nargs == 0 && (m == "length" || m == "is_empty" || m == "to_bytes" || m == "to_string") {
-        "Pion.BytesView." + m
-      } else if nargs == 1 && is_bytes_read_method(m) {
-        "Pion.BytesView." + m
-      } else if nargs == 2 && m == "subview" {
-        "Pion.BytesView.subview"
-      } else if nargs == 4 && m == "blit_to" {
-        "Pion.BytesView.blit_to"
-      } else {
-        ""
-      }
+    TBytesView | TImmBytesView => {
+      let is_imm = rt is TImmBytesView
+      let pfx = if is_imm { "Pion.ImmBytesView." } else { "Pion.BytesView." }
+      if nargs == 0 && (m == "length" || m == "is_empty" || m == "to_bytes" || m == "to_string" || (is_imm && m == "to_imm_bytes")) { pfx + m } else if nargs == 1 && is_bytes_read_method(m) { pfx + m } else if nargs == 2 && m == "subview" { pfx + "subview" } else if nargs == 4 && m == "blit_to" { pfx + "blit_to" } else { "" }
+    }
     TChannel(_) =>
       if nargs == 0 && (m == "recv" || m == "try_recv" || m == "close") {
         "Pion.Channel." + m
@@ -237,8 +223,8 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
     }
     return false
   }
-  if starts_with_str(name, "Pion.Bytes.") {
-    let m = slice_str(name, 11, name.length())
+  if starts_with_str(name, "Pion.Bytes.") || starts_with_str(name, "Pion.ImmBytes.") {
+    let m = slice_str(name, if starts_with_str(name, "Pion.ImmBytes.") { 14 } else { 11 }, name.length())
     if nargs == 1 {
       return m == "as_view" || m == "to_string"
     }
@@ -250,6 +236,22 @@ fn pir_is_view_conc_builtin(name : String, nargs : Int) -> Bool {
     }
     if nargs == 5 {
       return m == "blit_to" || m == "copy_from_string"
+    }
+    return false
+  }
+  if starts_with_str(name, "Pion.ImmBytesView.") {
+    let m = slice_str(name, 18, name.length())
+    if nargs == 1 {
+      return m == "length" || m == "is_empty" || m == "to_bytes" || m == "to_imm_bytes" || m == "to_string"
+    }
+    if nargs == 2 {
+      return m == "get" || is_bytes_read_method(m)
+    }
+    if nargs == 3 {
+      return m == "subview"
+    }
+    if nargs == 5 {
+      return m == "blit_to"
     }
     return false
   }
@@ -833,8 +835,9 @@ fn pir_emit_view_conc_builtin(
       qbe_emit(g, r + " =l call $pion_str_from_cstr(l " + vp + ", l " + vl + ")")
       qval(r, TString)
     }
-  } else if starts_with_str(bname, "Pion.BytesView.") {
-    let m = slice_str(bname, 15, bname.length())
+  } else if starts_with_str(bname, "Pion.BytesView.") || starts_with_str(bname, "Pion.ImmBytesView.") {
+    let is_imm_bv = starts_with_str(bname, "Pion.ImmBytesView.")
+    let m = slice_str(bname, if is_imm_bv { 18 } else { 15 }, bname.length())
     if m == "length" {
       let lp = qbe_tmp(g)
       let r64 = qbe_tmp(g)
@@ -919,8 +922,8 @@ fn pir_emit_view_conc_builtin(
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
       let (owner, bptr, blen) = pir_view_parts(g, obj_val)
-      qval(qbe_emit_view_slice(g, owner, bptr, blen, al, bl), TBytesView)
-    } else if m == "to_bytes" {
+      qval(qbe_emit_view_slice(g, owner, bptr, blen, al, bl), if is_imm_bv { TImmBytesView } else { TBytesView })
+    } else if m == "to_bytes" || m == "to_imm_bytes" {
       let pp = qbe_tmp(g)
       let vp = qbe_tmp(g)
       let lp = qbe_tmp(g)
@@ -931,7 +934,7 @@ fn pir_emit_view_conc_builtin(
       qbe_emit(g, lp + " =l add " + obj_val + ", 16")
       qbe_emit(g, vl + " =l loadl " + lp)
       qbe_emit(g, r + " =l call $pion_bytes_from_ptr(l " + vp + ", l " + vl + ")")
-      qval(r, TBytes)
+      qval(r, if m == "to_imm_bytes" { TImmBytes } else { TBytes })
     } else {
       let pp = qbe_tmp(g)
       let vp = qbe_tmp(g)
@@ -1197,7 +1200,8 @@ fn pir_emit_view_conc_builtin(
     qbe_emit(g, r + " =l call $__pion_int_to_str_radix(l " + v64 + ", l " + r64 + ", w " + sf + ")")
     qval(r, TString)
   } else {
-    let m = slice_str(bname, 11, bname.length())
+    let is_imm_b = starts_with_str(bname, "Pion.ImmBytes.")
+    let m = slice_str(bname, if is_imm_b { 14 } else { 11 }, bname.length())
     if m == "as_view" {
       let blen = qbe_tmp(g)
       let dp_p = qbe_tmp(g)
@@ -1205,7 +1209,7 @@ fn pir_emit_view_conc_builtin(
       qbe_emit(g, blen + " =l loadl " + obj_val)
       qbe_emit(g, dp_p + " =l add " + obj_val + ", 16")
       qbe_emit(g, bptr + " =l loadl " + dp_p)
-      qval(qbe_emit_view_alloc(g, obj_val, bptr, blen), TBytesView)
+      qval(qbe_emit_view_alloc(g, obj_val, bptr, blen), if is_imm_b { TImmBytesView } else { TBytesView })
     } else if m == "view" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
@@ -1215,13 +1219,13 @@ fn pir_emit_view_conc_builtin(
       qbe_emit(g, blen + " =l loadl " + obj_val)
       qbe_emit(g, dp_p + " =l add " + obj_val + ", 16")
       qbe_emit(g, bptr + " =l loadl " + dp_p)
-      qval(qbe_emit_view_slice(g, obj_val, bptr, blen, al, bl), TBytesView)
+      qval(qbe_emit_view_slice(g, obj_val, bptr, blen, al, bl), if is_imm_b { TImmBytesView } else { TBytesView })
     } else if m == "slice" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
       let r = qbe_tmp(g)
       qbe_emit(g, r + " =l call $pion_bytes_slice(l " + obj_val + ", l " + al + ", l " + bl + ")")
-      qval(r, TBytes)
+      qval(r, if is_imm_b { TImmBytes } else { TBytes })
     } else if m == "slice_to_string" {
       let al = qbe_as_l(g, qval(arg_vals[1], arg_tys[1]))
       let bl = qbe_as_l(g, qval(arg_vals[2], arg_tys[2]))
@@ -1293,7 +1297,7 @@ fn pir_emit_view_conc_builtin(
     } else if m == "concat" {
       let r = qbe_tmp(g)
       qbe_emit(g, r + " =l call $pion_bytes_concat(l " + obj_val + ", l " + arg_vals[1] + ")")
-      qval(r, TBytes)
+      qval(r, if is_imm_b { TImmBytes } else { TBytes })
     } else if m == "to_string" {
       let r = qbe_tmp(g)
       qbe_emit(g, r + " =l call $pion_bytes_to_str(l " + obj_val + ")")
@@ -1407,13 +1411,16 @@ fn pir_try_emit_view_stack_agg(
   }
   let is_unary = (bname == "Pion.String.as_view" ||
     bname == "Pion.Bytes.as_view" ||
+    bname == "Pion.ImmBytes.as_view" ||
     bname == "Pion.StrView.trim") &&
     args.length() == 1
   let is_trim_chars = bname == "Pion.StrView.trim" && args.length() == 2
   let is_slice = (bname == "Pion.String.view" ||
     bname == "Pion.Bytes.view" ||
+    bname == "Pion.ImmBytes.view" ||
     bname == "Pion.StrView.subview" ||
-    bname == "Pion.BytesView.subview") &&
+    bname == "Pion.BytesView.subview" ||
+    bname == "Pion.ImmBytesView.subview") &&
     args.length() == 3
   if !is_unary && !is_trim_chars && !is_slice {
     return false
@@ -1423,13 +1430,17 @@ fn pir_try_emit_view_stack_agg(
   }
   let g = pe.g
   let is_str = bname == "Pion.String.as_view" || bname == "Pion.String.view"
-  let is_bytes = bname == "Pion.Bytes.as_view" || bname == "Pion.Bytes.view"
+  let is_bytes = bname == "Pion.Bytes.as_view" || bname == "Pion.Bytes.view" || bname == "Pion.ImmBytes.as_view" || bname == "Pion.ImmBytes.view"
   let recv_ty = if is_str {
     TString
+  } else if bname == "Pion.ImmBytes.as_view" || bname == "Pion.ImmBytes.view" {
+    TImmBytes
   } else if is_bytes {
     TBytes
   } else if bname == "Pion.BytesView.subview" {
     TBytesView
+  } else if bname == "Pion.ImmBytesView.subview" {
+    TImmBytesView
   } else {
     TStrView
   }

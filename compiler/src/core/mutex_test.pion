@@ -505,15 +505,137 @@ test "issue500_phase1: Mutex[Bytes], BytesView escape guard, FixedArray::to_imm,
   match cli_prepare_qbe_units("p501_feff", ["a.pion", "b.pion"], [unit_a, unit_b]) {
     Ok(prep) => {
       let u0 = emit_qbe_unit(prep, 0, true)
+      let fn_body = j2_extract_fn(u0, "export function w $pion_fn_unit_take(")
       assert_true(
-        u0.contains("call $pion_rc_inc("),
-        "cross-file Fusion 3 borrow across sibling take_imm MUST retain rc_inc:\n" + u0,
+        fn_body.contains("call $pion_rc_inc("),
+        "cross-file Fusion 3 borrow across sibling take_imm MUST retain rc_inc:\n" + fn_body,
       )
       let stub = emit_pion_stub(prep.pkg)
       assert_true(
         !stub.contains("@pion-feff sib_take"),
         "stub must not mark sib_take pure in @pion-feff:\n" + stub,
       )
+    }
+    Err(e) => assert_true(false, "cli_prepare_qbe_units failed: " + e)
+  }
+}
+
+///|
+test "issue500_phase2: ImmBytes & ImmBytesView Send, immutability, #into, #feff, pure-Wasm 0-import" {
+  // 1. Positive: Send, val struct, Channel, Mutex, #into, read-only consumers, methods
+  let src_ok =
+    #|val struct Packet {
+    #|  buf : ImmBytes
+    #|  hdr : ImmBytesView
+    #|}
+    #|fn read_view(into v : ImmBytesView) -> Int {
+    #|  let sub = v.subview(0, v.length())
+    #|  let _ = sub.to_bytes()
+    #|  let _ = sub.to_imm_bytes()
+    #|  let _ = sub.to_string()
+    #|  sub.length() + (if sub.is_empty() { 0 } else { sub[0].to_int() })
+    #|}
+    #|fn ok(w : World) -> Int {
+    #|  let b = Bytes::new(8)
+    #|  let _ = b.is_empty()
+    #|  let im1 : ImmBytes = b.to_imm()
+    #|  let im2 : ImmBytes = b.take_imm()
+    #|  let sb = StringBuilder::new()
+    #|  sb.write_bytes(im1)
+    #|  let im3 : ImmBytes = sb.take_imm_bytes()
+    #|  let im4 : ImmBytes = ImmBytes::from_string("hi")
+    #|  let im5 : ImmBytes = ImmBytes::from_bytes(b)
+    #|  let im6 : ImmBytes = ImmBytes::new()
+    #|  let c = im4.concat(im6).slice(0, 2).copy()
+    #|  let v1 : ImmBytesView = c.as_view()
+    #|  let v2 : ImmBytesView = c.view(0, 1)
+    #|  let dst = Bytes::new(4)
+    #|  c.blit_to(dst, 0, 0, 2)
+    #|  v1.blit_to(dst, 0, 2, 2)
+    #|  let _ = fs_write_bytes(w, "/tmp/x", c)
+    #|  let _ = fs_write_atomic_bytes("/tmp/x2", c)
+    #|  let _ = read_view(c)
+    #|  let ch : Channel[ImmBytes] = Channel::new(2)
+    #|  let chv : Channel[ImmBytesView] = Channel::new(2)
+    #|  let m : Mutex[ImmBytes] = Mutex::new(c)
+    #|  let pkt = Packet::{ buf: im2, hdr: v2 }
+    #|  scope(w, fn(s) {
+    #|    spawn(s, fn() {
+    #|      let _ = ch.send(pkt.buf)
+    #|      let _ = chv.send(pkt.hdr)
+    #|      let _ = m.with_lock(fn(x) { x.length() + im3.length() + im5.length() })
+    #|    })
+    #|  })
+    #|  c.length() + (if c == im4 { 1 } else { 0 })
+    #|}
+  let r_ok = check_source_files_with_imports("t_ib_ok", ["ok.pion"], [src_ok], [], true)
+  assert_true(r_ok.diagnostics.length() == 0, "valid ImmBytes/ImmBytesView should pass: " + check_result_to_json(r_ok.diagnostics))
+
+  // 2. Negative: all mutating ops & writable bytes_data_ptr rejected
+  let negs : Array[String] = [
+    "fn bad() -> Unit { let b = ImmBytes::from_string(\"ab\"); b[0] = b'x' }",
+    "fn bad() -> Unit { let b = ImmBytes::from_string(\"ab\"); b[0] += b'\\x01' }",
+    "fn bad() -> Unit { let b = ImmBytes::from_string(\"ab\"); let v = b.as_view(); v[0] = b'x' }",
+    "fn bad() -> Unit { let b = ImmBytes::from_string(\"ab\"); b.copy_from_string(0, \"x\", 0, 1) }",
+    "fn bad() -> Unit { let b = ImmBytes::from_string(\"ab\"); let _ = bytes_data_ptr(b) }",
+    "fn bad() -> Unit { let a = Bytes::new(4); let b = ImmBytes::from_string(\"abcd\"); a.blit_to(b, 0, 0, 2) }",
+  ]
+  for i, ns in negs {
+    let rn = check_source_files_with_imports("t_ib_neg", ["neg.pion"], [ns], [], true)
+    assert_true(rn.diagnostics.length() > 0, "neg case " + i.to_string() + " must be rejected")
+  }
+
+  // 3. Pure-Wasm 0-import check for pion_bytes_to_imm & pion_bytes_take_imm
+  let wsrc =
+    #|pub fn main(w : World) -> Int {
+    #|  let _ = w
+    #|  let b = Bytes::new(4)
+    #|  b[0] = b'Z'
+    #|  let im1 = b.to_imm()
+    #|  let im2 = b.take_imm()
+    #|  let sb = StringBuilder::new()
+    #|  sb.write_bytes(im1)
+    #|  let im3 = sb.take_imm_bytes()
+    #|  im1.length() + im2.length() + im3.length()
+    #|}
+  let wp = check_source_files_with_imports("t_ib_wasm", ["w.pion"], [wsrc], [], true)
+  assert_true(wp.diagnostics.length() == 0, check_result_to_json(wp.diagnostics))
+  let ssa = emit_qbe_package_multi_for_target(wp.pkg, wp.tc, true, true, [], true).ssa
+  assert_true(ssa.contains("call $pion_bytes_to_imm("), "expected pion_bytes_to_imm in SSA")
+  assert_true(ssa.contains("call $pion_bytes_take_imm("), "expected pion_bytes_take_imm in SSA")
+  let wbin = emit_wasm_from_ssa_units_opts([ssa], false, fn(_ : String) -> Unit { () })
+  assert_true(wbin.length() > 16, "wasm binary emitted")
+  let imps = test_aa1_extract_import_names(wbin)
+  for sym in imps {
+    assert_true(sym != "pion_bytes_to_imm" && sym != "pion_bytes_take_imm", "ImmBytes helpers must be pure-Wasm, not host import: " + sym)
+  }
+
+  // 4. Cross-file #feff regression: Bytes::take_imm & StringBuilder::take_imm_bytes MUST NOT be pure
+  let ua =
+    #|pub struct Bag { pub items : Array[String] }
+    #|pub fn unit_btake(b : Bag, x : Bytes) -> Int {
+    #|  let s = b.items[0]
+    #|  let k = sib_btake(x)
+    #|  s.length() + k
+    #|}
+    #|pub fn unit_sbtake(b : Bag, sb : StringBuilder) -> Int {
+    #|  let s = b.items[0]
+    #|  let k = sib_sbtake(sb)
+    #|  s.length() + k
+    #|}
+  let ub =
+    #|pub fn sib_btake(x : Bytes) -> Int { let im = x.take_imm(); im.length() }
+    #|pub fn sib_sbtake(sb : StringBuilder) -> Int { let im = sb.take_imm_bytes(); im.length() }
+  match cli_prepare_qbe_units("p500p2_feff", ["a.pion", "b.pion"], [ua, ub]) {
+    Ok(prep) => {
+      let u0 = emit_qbe_unit(prep, 0, true)
+      let f1 = j2_extract_fn(u0, "export function w $pion_fn_unit_btake(")
+      let f2 = j2_extract_fn(u0, "export function w $pion_fn_unit_sbtake(")
+      assert_true(f1.contains("call $pion_rc_inc("), "unit_btake must retain rc_inc:\n" + f1)
+      assert_true(f2.contains("call $pion_rc_inc("), "unit_sbtake must retain rc_inc:\n" + f2)
+      let stub = emit_pion_stub(prep.pkg)
+      assert_true(!stub.contains("@pion-feff sib_btake"), "stub must not mark sib_btake pure")
+      assert_true(!stub.contains("@pion-feff sib_sbtake"), "stub must not mark sib_sbtake pure")
     }
     Err(e) => assert_true(false, "cli_prepare_qbe_units failed: " + e)
   }

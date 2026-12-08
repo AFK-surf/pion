@@ -626,6 +626,28 @@ export function createPionRuntime(opts = {}) {
     const n = Number(lb), o = pion_bytes_new(lb), src = pNum(ptr); sync();
     if (n && src) u8.copyWithin(Number(g64(pNum(o) + 16)), src, src + n); return o;
   }
+  function pion_bytes_to_imm(b) {
+    const p = pNum(b); if (!p) return pion_bytes_new(0n);
+    sync(); if (g64(p + 8) < 0n) { pion_rc_inc(b); return b; }
+    return pion_bytes_from_ptr(g64(p + 16), g64(p));
+  }
+  function pion_bytes_take_imm(b) {
+    const p = pNum(b); if (!p) return pion_bytes_new(0n);
+    sync();
+    const h = p - HDR, f = dv.getUint16(h + 14, true), lrc = dv.getUint32(h + 4, true), src = dv.getUint32(h + 8, true);
+    const uniq = !(f & (FLAG_IMMORTAL | FLAG_FROZEN)) && lrc === 1 && src === 0;
+    const len = g64(p), cap = g64(p + 8), dp = g64(p + 16);
+    if (cap < 0n) pionDie("cannot mutate read-only mmap Bytes");
+    if (uniq && len > 0n && dp !== 0n && cap > 0n && !(cap > 64n && cap > len * 2n)) {
+      const o = pion_alloc_uninit(24, TAG_BYTES, 0n), po = pNum(o); sync();
+      s64(po, len); s64(po + 8, cap); s64(po + 16, dp);
+      s64(p, 0n); s64(p + 8, 0n); s64(p + 16, 0n);
+      return o;
+    }
+    const o = pion_bytes_from_ptr(dp, len); sync();
+    if (!(f & FLAG_IMMORTAL)) s64(p, 0n);
+    return o;
+  }
   function pion_bytes_copy_to_ptr(b, off, dp0, len) {
     const pb = pNum(b), dst = pNum(dp0), n = Math.max(0, Number(len)), o = Math.max(0, Number(off)); sync();
     const src = Number(g64(pb + 16)); if (n && dst && src) u8.copyWithin(dst, src + o, src + o + n);
@@ -1141,7 +1163,7 @@ export function createPionRuntime(opts = {}) {
       pion_str_starts_with, pion_str_ends_with, pion_str_contains, pion_str_index_of,
       pion_str_trim, pion_str_split, pion_str_replace, pion_str_to_bytes, pion_bytes_to_str,
       pion_bytes_new, pion_bytes_len, pion_bytes_get, pion_bytes_set,
-      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_copy_to_ptr, pion_bytes_blit,
+      pion_bytes_slice, pion_bytes_concat, pion_bytes_from_ptr, pion_bytes_to_imm, pion_bytes_take_imm, pion_bytes_copy_to_ptr, pion_bytes_blit,
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte, pion_strbuf_push_char,
       pion_strbuf_push_int, pion_strbuf_reset, pion_strbuf_to_str, pion_strbuf_to_bytes, pion_strbuf_take_bytes, pion_strbuf_push_buf,
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow, pion_arr_get,

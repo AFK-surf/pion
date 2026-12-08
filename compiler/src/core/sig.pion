@@ -2003,7 +2003,8 @@ fn sig_is_fresh_container_ctor(callee : Expr, bound : Map[String, Int]) -> Bool 
       (qual == "Array" && (mem == "new" || mem == "with_capacity" || mem == "make")) ||
       (qual == "FixedArray" && mem == "make") ||
       (qual == "Map" && (mem == "new" || mem == "with_capacity")) ||
-      (qual == "Bytes" && mem == "new")
+      (qual == "Bytes" && mem == "new") ||
+      (qual == "ImmBytes" && (mem == "new" || mem == "from_string" || mem == "from_bytes"))
     _ => false
   }
 }
@@ -7834,9 +7835,11 @@ fn sig_type_expr_is_noncallable(te : TypeExpr, tparams : Array[String]) -> Bool 
       name == "Double" ||
       name == "String" ||
       name == "Bytes" ||
+      name == "ImmBytes" ||
       name == "StringBuilder" ||
       name == "StrView" ||
       name == "BytesView" ||
+      name == "ImmBytesView" ||
       name == "Unit" ||
       name == "World" ||
       name == "AtomicInt"
@@ -8447,7 +8450,9 @@ fn sig_feff_is_known_prim_ty(ty : String) -> Bool {
   ty == "String" ||
   ty == "StrView" ||
   ty == "Bytes" ||
-  ty == "BytesView"
+  ty == "ImmBytes" ||
+  ty == "BytesView" ||
+  ty == "ImmBytesView"
 }
 
 ///|
@@ -8509,6 +8514,7 @@ fn sig_feff_builtin_method_ret_ty(raw_ty : String, mname : String) -> String {
     }
     if mname == "to_string" { return "String" }
     if mname == "to_bytes" || mname == "take_bytes" { return "Bytes" }
+    if mname == "take_imm_bytes" { return "ImmBytes" }
     if mname == "length" { return "Int" }
     return ""
   }
@@ -8659,9 +8665,20 @@ fn sig_feff_builtin_method_ret_ty(raw_ty : String, mname : String) -> String {
   }
   if ty == "Bytes" {
     if mname == "length" { return "Int" }
+    if mname == "is_empty" { return "Bool" }
     if mname == "slice" || mname == "concat" { return "Bytes" }
     if mname == "to_string" { return "String" }
     if mname == "as_view" || mname == "view" { return "BytesView" }
+    if mname == "to_imm" || mname == "take_imm" { return "ImmBytes" }
+    return sig_feff_bytes_read_ret_ty(mname)
+  }
+  if ty == "ImmBytes" {
+    if mname == "length" { return "Int" }
+    if mname == "is_empty" { return "Bool" }
+    if mname == "copy" || mname == "slice" || mname == "concat" { return "ImmBytes" }
+    if mname == "to_bytes" { return "Bytes" }
+    if mname == "to_string" { return "String" }
+    if mname == "as_view" || mname == "view" { return "ImmBytesView" }
     return sig_feff_bytes_read_ret_ty(mname)
   }
   if ty == "BytesView" {
@@ -8669,6 +8686,15 @@ fn sig_feff_builtin_method_ret_ty(raw_ty : String, mname : String) -> String {
     if mname == "is_empty" { return "Bool" }
     if mname == "subview" { return "BytesView" }
     if mname == "to_bytes" { return "Bytes" }
+    if mname == "to_string" { return "String" }
+    return sig_feff_bytes_read_ret_ty(mname)
+  }
+  if ty == "ImmBytesView" {
+    if mname == "length" { return "Int" }
+    if mname == "is_empty" { return "Bool" }
+    if mname == "subview" { return "ImmBytesView" }
+    if mname == "to_bytes" { return "Bytes" }
+    if mname == "to_imm_bytes" { return "ImmBytes" }
     if mname == "to_string" { return "String" }
     return sig_feff_bytes_read_ret_ty(mname)
   }
@@ -8752,6 +8778,8 @@ fn sig_feff_infer_expr_ty(
         "StringBuilder"
       } else if qual == "Bytes" && mem == "new" {
         "Bytes"
+      } else if qual == "ImmBytes" && (mem == "new" || mem == "from_string" || mem == "from_bytes") {
+        "ImmBytes"
       } else if qual == "Array" && (mem == "new" || mem == "with_capacity" || mem == "make") {
         "Array"
       } else if qual == "FixedArray" && (mem == "make" || mem == "makei" || mem == "from_array") {
@@ -8874,7 +8902,9 @@ fn sig_feff_scan_expr(
         lt != "String" &&
         lt != "StrView" &&
         lt != "Bytes" &&
-        lt != "BytesView" {
+        lt != "ImmBytes" &&
+        lt != "BytesView" &&
+        lt != "ImmBytesView" {
         acc.writes_any = true
         acc.mutates_any_array = true
         return
@@ -8934,6 +8964,7 @@ fn sig_feff_scan_expr(
       let ot = sig_feff_infer_expr_ty(obj, acc.local_tys, tparams)
       if mname == "take_imm" ||
         mname == "take_bytes" ||
+        mname == "take_imm_bytes" ||
         sig_feff_builtin_method_ret_ty(ot, mname).length() == 0 {
         acc.writes_any = true
         acc.mutates_any_array = true
@@ -9470,7 +9501,7 @@ fn sig_feff_noesc_is_excluded_agg_ty(n : String) -> Bool {
   n == "Int" || n == "Int64" || n == "UInt" || n == "UInt64" ||
   n == "Byte" || n == "Int8" || n == "Double" || n == "Float" || n == "Float32" ||
   n == "Bool" || n == "Char" || n == "Unit" ||
-  n == "String" || n == "Bytes" || n == "StringBuilder" ||
+  n == "String" || n == "Bytes" || n == "ImmBytes" || n == "StringBuilder" ||
   n == "Array" || n == "FixedArray" || n == "ImmArray" || n == "Map" ||
   n == "Channel" || n == "Mutex" || n == "AtomicInt" ||
   n == "Ref" || n == "Weak" || n == "Ptr" || n == "World" || n == "Result"
@@ -9579,7 +9610,8 @@ fn sig_feff_noesc_scan_expr(
             masks[1] = masks[1] & clear
             let ok_agg = (kinds[pi] == 1 && (mname == "is_some" || mname == "is_none" || mname == "unwrap_or")) ||
               (kinds[pi] == 2 && sig_feff_builtin_method_ret_ty("StrView", mname).length() > 0) ||
-              (kinds[pi] == 3 && sig_feff_builtin_method_ret_ty("BytesView", mname).length() > 0)
+              (kinds[pi] == 3 && sig_feff_builtin_method_ret_ty("BytesView", mname).length() > 0) ||
+              (kinds[pi] == 4 && sig_feff_builtin_method_ret_ty("ImmBytesView", mname).length() > 0)
             if !ok_agg { masks[0] = masks[0] & clear }
           }
         }
@@ -9856,7 +9888,7 @@ fn sig_feff_compute_noescape_masks(
         TyMissing(_) => self_ty
         _ => ""
       }
-      if tn == "Option" { k = 1 } else if tn == "StrView" { k = 2 } else if tn == "BytesView" { k = 3 }
+      if tn == "Option" { k = 1 } else if tn == "StrView" { k = 2 } else if tn == "BytesView" { k = 3 } else if tn == "ImmBytesView" { k = 4 }
     }
     kinds.push(k)
     pi = pi + 1
@@ -9896,6 +9928,7 @@ fn sig_feff_is_safe_builtin_qual(q : String, m : String) -> Bool {
   if q == "ImmArray" { return m == "new" || m == "make" || m == "from_array" }
   if q == "StringBuilder" { return m == "new" || m == "with_capacity" }
   if q == "Bytes" { return m == "new" }
+  if q == "ImmBytes" { return m == "new" || m == "from_string" || m == "from_bytes" }
   if q == "Map" { return m == "new" }
   if q == "Option" { return m == "Some" }
   if q == "Result" { return m == "Ok" || m == "Err" }
@@ -10217,7 +10250,7 @@ struct SigPkgFeffSyms {
 fn sig_is_borrow_shadow_name(name : String) -> Bool {
   name == "StringBuilder" || name == "Array" || name == "FixedArray" ||
   name == "ImmArray" || name == "String" || name == "StrView" ||
-  name == "Bytes" || name == "BytesView" || name == "Map" ||
+  name == "Bytes" || name == "ImmBytes" || name == "BytesView" || name == "ImmBytesView" || name == "Map" ||
   name == "Option" || name == "Result" || name == "Math"
 }
 
@@ -10424,7 +10457,7 @@ fn sig_resolve_xpkg_feff_with_priv(
     while ui < f.uses.length() {
       let en = f.uses[ui].export_name
       reexports.set(en, true)
-      if en == "StrView" || en == "BytesView" || en == "Option" { bt_shadow = true }
+      if en == "StrView" || en == "BytesView" || en == "ImmBytesView" || en == "Option" { bt_shadow = true }
       if !borrow_shadow && sig_is_borrow_shadow_name(en) { borrow_shadow = true }
       ui = ui + 1
     }
@@ -10433,7 +10466,7 @@ fn sig_resolve_xpkg_feff_with_priv(
       match f.decls[di] {
         DStruct(sd) => {
           type_syms.set(sd.name, true)
-          if sd.name == "StrView" || sd.name == "BytesView" || sd.name == "Option" { bt_shadow = true }
+          if sd.name == "StrView" || sd.name == "BytesView" || sd.name == "ImmBytesView" || sd.name == "Option" { bt_shadow = true }
           if !borrow_shadow && sig_is_borrow_shadow_name(sd.name) { borrow_shadow = true }
         }
         DEnum(ed) => {
@@ -11097,6 +11130,7 @@ fn xpkg_is_builtin_type_qual(q : String) -> Bool {
   q == "FixedArray" ||
   q == "ImmArray" ||
   q == "Bytes" ||
+  q == "ImmBytes" ||
   q == "StringBuilder" ||
   q == "Map" ||
   q == "Int" ||
@@ -13815,6 +13849,7 @@ fn sig_is_builtin_type_qual(qual : String) -> Bool {
   qual == "ImmArray" ||
   qual == "Map" ||
   qual == "Bytes" ||
+  qual == "ImmBytes" ||
   qual == "StringBuilder" ||
   qual == "Double" ||
   qual == "Float" ||
@@ -13834,6 +13869,7 @@ fn sig_is_builtin_type_qual(qual : String) -> Bool {
   qual == "String" ||
   qual == "StrView" ||
   qual == "BytesView" ||
+  qual == "ImmBytesView" ||
   qual == "Char" ||
   qual == "Bool" ||
   qual == "Byte" ||

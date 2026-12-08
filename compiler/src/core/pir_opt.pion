@@ -673,10 +673,14 @@ fn pir_block_has_real_call(blk : LBlock) -> Bool {
           bn != "Pion.String.code_unit_at" &&
           bn != "Pion.Bytes.length" &&
           bn != "Pion.Bytes.get" &&
+          bn != "Pion.ImmBytes.length" &&
+          bn != "Pion.ImmBytes.get" &&
           bn != "Pion.StrView.length" &&
           bn != "Pion.StrView.code_unit_at" &&
           bn != "Pion.BytesView.length" &&
           bn != "Pion.BytesView.get" &&
+          bn != "Pion.ImmBytesView.length" &&
+          bn != "Pion.ImmBytesView.get" &&
           !pir_is_inline_ptr_builtin(bn) &&
           bn != "Pion.Math.math_sqrt" &&
           !bn.ends_with(".shl") &&
@@ -2146,14 +2150,22 @@ fn pir_ty_concrete_norm(g : QbeGen, ty : Ty) -> String {
 
 ///|
 fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kind : Int, arr_elem_ty : Ty) -> Bool {
+  if (arr_kind & 32) != 0 {
+    return bname != "Pion.Bytes.take_imm" && bname != "Pion.Scope" &&
+      bname != "Pion.Spawn" && bname != "Pion.FixedArray.makei" &&
+      !starts_with_str(bname, "Pion.Dyn.call:") && !bname.ends_with(".with_lock")
+  }
   if starts_with_str(bname, "Pion.String.") || starts_with_str(bname, "Pion.StrView.") ||
-    starts_with_str(bname, "Pion.StringBuilder.") || starts_with_str(bname, "Pion.Bytes.") ||
-    starts_with_str(bname, "Pion.BytesView.") || starts_with_str(bname, "Pion.Map.") ||
+    starts_with_str(bname, "Pion.StringBuilder.") ||
+    (starts_with_str(bname, "Pion.Bytes.") && bname != "Pion.Bytes.take_imm") ||
+    starts_with_str(bname, "Pion.ImmBytes.") || starts_with_str(bname, "Pion.BytesView.") ||
+    starts_with_str(bname, "Pion.ImmBytesView.") || starts_with_str(bname, "Pion.Map.") ||
     starts_with_str(bname, "Pion.Option.") || starts_with_str(bname, "Pion.Res.") ||
     starts_with_str(bname, "Pion.Bool.") || starts_with_str(bname, "Pion.Char.") ||
     starts_with_str(bname, "Pion.Double.") || starts_with_str(bname, "Pion.Float.") ||
     starts_with_str(bname, "Pion.I32.") || starts_with_str(bname, "Pion.I64.") ||
     starts_with_str(bname, "Pion.U32.") || starts_with_str(bname, "Pion.U64.") ||
+    starts_with_str(bname, "Pion.U8.") || starts_with_str(bname, "Pion.I8.") ||
     starts_with_str(bname, "Pion.Math.") || starts_with_str(bname, "Pion.Dyn.box:") ||
     bname == "Pion.Cast" || bname == "Pion.Ptr.addr" ||
     bname == "Pion.Ptr.str_data_ptr" || bname == "Pion.Ptr.bytes_data_ptr" ||
@@ -2244,6 +2256,14 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
 }
 
 ///|
+/// Per-callsite `#feff`-guided check for whether `blk` may invoke
+/// `Bytes::take_imm` (directly, transitively via an impure/opaque callee,
+/// closure, dynamic trait dispatch, callback builtin, or custom `Eq`).
+fn pir_block_may_take_imm_bytes(g : QbeGen, lg : LG, blk : LBlock) -> Bool {
+  !pir_arr_borrow_scan_stmts(g, lg, blk.stmts, 0, blk.stmts.length(), blk.tail, "", "", 32, TUnit, "", [], [0, 4096, 0])
+}
+
+///|
 fn pir_arr_borrow_scan_expr(g : QbeGen, lg : LG, e : LExpr, tmp : String, arr_kind : Int, arr_elem_ty : Ty, vis : Array[String], st : Array[Int]) -> Bool {
   match e {
     LVar(_, _) | LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => true
@@ -2299,7 +2319,7 @@ fn pir_arr_borrow_scan_stmts(
   let no_field_mut = (arr_kind & 4) != 0
   let single_last_stmt = (arr_kind & 8) != 0
   let field_borrow = (arr_kind & 16) != 0
-  let sub_kind = arr_kind & 23
+  let sub_kind = arr_kind & 55
   let mut i = start_idx
   while i < end_excl {
     let rem = st[1] - 1
@@ -2565,10 +2585,13 @@ fn pir_loop_scan_block(
               bname == "Pion.Bytes.get" ||
               bname == "Pion.Bytes.set" ||
               bname == "Pion.Bytes.length" ||
+              bname == "Pion.ImmBytes.get" ||
+              bname == "Pion.ImmBytes.length" ||
               bname == "Pion.String.code_unit_at" ||
               bname == "Pion.String.length"
-            let is_arr_resize = starts_with_str(bname, "Pion.Array.") &&
-              !pir_is_non_resizing_array_builtin(bname)
+            let is_arr_resize = (starts_with_str(bname, "Pion.Array.") &&
+              !pir_is_non_resizing_array_builtin(bname)) ||
+              bname == "Pion.Bytes.take_imm"
             if is_hdr_use && args.length() > 0 {
               match args[0] {
                 AVal(LVar(aname, _)) => {
@@ -2595,6 +2618,7 @@ fn pir_loop_scan_block(
                 match l_expr_ty(aexpr) {
                   TArray(et) | TFixedArray(et) | TImmArray(et) =>
                     resized_etys.set(ty_to_string(pir_unqual_local_ty(pe.g, et)), true)
+                  TBytes => resized_etys.set("Bytes", true)
                   _ => opaque_flag[0] = true
                 }
               }
@@ -2658,6 +2682,7 @@ fn pir_is_pure_while_cond_prefix_stmt(s : LStmt) -> Bool {
         bname == "Pion.FixedArray.length" ||
         bname == "Pion.ImmArray.length" ||
         bname == "Pion.Bytes.length" ||
+        bname == "Pion.ImmBytes.length" ||
         bname == "Pion.String.length") &&
       (match args[0] {
         AVal(LVar(_, _)) => true
@@ -2821,6 +2846,7 @@ fn pir_is_bce_index_builtin(bname : String) -> Bool {
   bname == "Pion.ImmArray.get" ||
   bname == "Pion.Bytes.get" ||
   bname == "Pion.Bytes.set" ||
+  bname == "Pion.ImmBytes.get" ||
   bname == "Pion.String.code_unit_at"
 }
 
@@ -3079,7 +3105,8 @@ fn pir_block_can_unroll4(g : QbeGen, blk : LBlock) -> Bool {
           bn != "Pion.FixedArray.set" &&
           bn != "Pion.ImmArray.get" &&
           bn != "Pion.Bytes.get" &&
-          bn != "Pion.Bytes.set" {
+          bn != "Pion.Bytes.set" &&
+          bn != "Pion.ImmBytes.get" {
           return false
         }
         let mut j = 0

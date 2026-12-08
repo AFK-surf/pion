@@ -1149,7 +1149,7 @@ fn l_is_sb_mutating(m : String) -> Bool {
   m == "write_int" ||
   m == "write_bytes" ||
   m == "write_builder" ||
-  m == "take_bytes" ||
+  m == "take_bytes" || m == "take_imm_bytes" ||
   m == "clear" ||
   m == "reset"
 }
@@ -1354,8 +1354,8 @@ fn l_lexpr_reads_mut_heap(b : LB, v : LExpr) -> Bool {
       if pname.starts_with("Pion.Array.") ||
         pname.starts_with("Pion.FixedArray.") ||
         pname.starts_with("Pion.Map.") ||
-        pname.starts_with("Pion.Bytes.") ||
-        pname.starts_with("Pion.BytesView.") ||
+        pname.starts_with("Pion.Bytes.") || pname.starts_with("Pion.ImmBytes.") ||
+        pname.starts_with("Pion.BytesView.") || pname.starts_with("Pion.ImmBytesView.") ||
         pname.starts_with("Pion.StringBuilder.") {
         return true
       }
@@ -1753,9 +1753,11 @@ pub fn l_container_ns(t : Ty) -> String {
     TFixedArray(_) => "Pion.FixedArray"
     TImmArray(_) => "Pion.ImmArray"
     TBytes => "Pion.Bytes"
+    TImmBytes => "Pion.ImmBytes"
     TString => "Pion.String"
     TStrView => "Pion.StrView"
     TBytesView => "Pion.BytesView"
+    TImmBytesView => "Pion.ImmBytesView"
     _ => "Pion.Array"
   }
 }
@@ -3475,7 +3477,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
       if (q == "Array" ||
         q == "FixedArray" ||
         q == "ImmArray" ||
-        q == "Bytes" ||
+        q == "Bytes" || q == "ImmBytes" ||
         q == "StringBuilder" ||
         q == "Map" ||
         q == "Double" ||
@@ -3968,12 +3970,10 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
   if (q == "FixedArray" || q == "ImmArray") && m == "from_array" && vs.length() == 1 {
     return LPure(ns + ".from_array", [lb_refine_empty_init(vs[0], TArray(l_elem_ty(ty)))], ty)
   }
-  if q == "Bytes" && m == "new" {
-    if vs.length() == 0 {
-      return LPure("Pion.Bytes.new", [l_int_lit(0, TInt)], ty)
-    }
-    return LPure("Pion.Bytes.new", vs, ty)
-  }
+  if q == "Bytes" && m == "new" { return LPure("Pion.Bytes.new", if vs.length() == 0 { [l_int_lit(0, TInt)] } else { vs }, ty) }
+  if q == "ImmBytes" && m == "new" { return LPure("Pion.ImmBytes.new", [], ty) }
+  if q == "ImmBytes" && m == "from_string" && vs.length() == 1 { return LPure("Pion.ImmBytes.from_string", vs, ty) }
+  if q == "ImmBytes" && m == "from_bytes" && vs.length() == 1 { return LPure("Pion.Bytes.to_imm", vs, ty) }
   lb_err(b, sp, "unsupported builtin `" + q + "::" + m + "`", q + "::" + m)
   l_unit()
 }
@@ -3982,7 +3982,7 @@ fn lb_builtin_static(b : LB, q : String, m : String, raw_args : Array[Expr], ty 
 fn l_elem_ty(t : Ty) -> Ty {
   match t {
     TArray(e) | TFixedArray(e) | TImmArray(e) => e
-    TBytes | TBytesView => TByte
+    TBytes | TImmBytes | TBytesView | TImmBytesView => TByte
     TString | TStrView => TInt
     TMap(_, v) => v
     TMutex(e) | TChannel(e) | TStrong(e) | TWeak(e) => e
@@ -4021,13 +4021,10 @@ fn lb_builtin_method(
   if pir {
     let vc_bname = lb_pir_view_conc_bname(rt, m, raw_args.length())
     if vc_bname.length() > 0 {
-      if vc_bname == "Pion.Bytes.to_string" {
+      if vc_bname == "Pion.Bytes.to_string" || vc_bname == "Pion.ImmBytes.to_string" {
         match obj {
           EMethodCall(inner, "slice", slice_args, slice_sp) if slice_args.length() == 2 => {
-            let is_bytes_inner = match lb_expr_ty(b, inner) {
-              TBytes => true
-              _ => false
-            }
+            let is_bytes_inner = match lb_expr_ty(b, inner) { TBytes | TImmBytes => true; _ => false }
             let trait_sk = if b.tc.resolved_trait_methods.length() == 0 {
               -1L
             } else {
@@ -4092,7 +4089,7 @@ fn lb_builtin_method(
     }
   }
   match rt {
-    TArray(_) | TFixedArray(_) | TImmArray(_) | TBytes => {
+    TArray(_) | TFixedArray(_) | TImmArray(_) | TBytes | TImmBytes => {
       let ns = l_container_ns(rt)
       let mutating = l_is_arr_mutating(m)
       if mutating {
@@ -4113,8 +4110,8 @@ fn lb_builtin_method(
             i = i + 1
           }
           if m == "pop" || m == "take_imm" {
-            let ret_t = if m == "pop" { TOption(l_elem_ty(rt)) } else { TImmArray(et) }
-            let bn = if m == "pop" { ns + ".pop" } else { "Pion.Array.take_imm" }
+            let ret_t = if m == "pop" { TOption(l_elem_ty(rt)) } else if rt is TBytes { TImmBytes } else { TImmArray(et) }
+            let bn = if m == "pop" { ns + ".pop" } else if rt is TBytes { "Pion.Bytes.take_imm" } else { "Pion.Array.take_imm" }
             let n = lb_temp(b, ret_t)
             lb_emit(b, LSCall(n, ret_t, CBuiltin(bn), args, [], false, sp))
             return LVar(n, ret_t)
@@ -4122,7 +4119,7 @@ fn lb_builtin_method(
           lb_emit(b, LSCall("", TUnit, CBuiltin(ns + "." + m), args, [], false, sp))
           return l_unit()
         }
-        if m == "take_imm" { lb_err(b, sp, "Array.take_imm is not supported in Lean extraction", "take_imm"); return l_unit() }
+        if m == "take_imm" { lb_err(b, sp, (if rt is TBytes { "Bytes" } else { "Array" }) + ".take_imm is not supported in Lean extraction", "take_imm"); return l_unit() }
         let pl = match lb_place(b, obj) {
           Some(p) => p
           None => {
@@ -4186,14 +4183,11 @@ fn lb_builtin_method(
         return LPure(ns + "." + m, all, res_ty)
       }
       match rt {
-        TImmArray(_) =>
-          if m == "is_empty" || m == "to_array" {
-            return LPure(ns + "." + m, all, ty)
-          }
+        TImmArray(_) => if m == "is_empty" || m == "to_array" { return LPure(ns + "." + m, all, ty) }
         TArray(_) | TFixedArray(_) =>
-          if m == "to_imm" {
-            return LPure(if rt is TFixedArray(_) { "Pion.FixedArray.to_imm" } else { "Pion.ImmArray.from_array" }, all, ty)
-          } else if m == "is_empty" && rt is TArray(_) { return LPure(ns + "." + m, all, ty) }
+          if m == "to_imm" { return LPure(if rt is TFixedArray(_) { "Pion.FixedArray.to_imm" } else { "Pion.ImmArray.from_array" }, all, ty) } else if m == "is_empty" && rt is TArray(_) { return LPure(ns + "." + m, all, ty) }
+        TBytes => if m == "to_imm" || m == "is_empty" { return LPure(ns + "." + m, all, ty) }
+        TImmBytes => if m == "is_empty" || m == "to_bytes" { return LPure(ns + "." + m, all, ty) }
         _ => ()
       }
     }

@@ -2402,7 +2402,7 @@ PION_MINSIZE void *pion_str_replace(void *s, void *from, void *to) {
 PION_MINSIZE static void pion_bytes_drop(void *payload) {
     PionBytes *b = (PionBytes *)payload;
     if (b->data) {
-        size_t bytes = (size_t)(b->cap > 0 ? b->cap : b->len);
+        size_t bytes = (size_t)(b->cap > 0 ? b->cap : (b->cap < 0 ? -b->cap : b->len));
         pion_slab_raw_free(b->data, bytes,
                            (pion_hdr(b)->flags & PION_FLAG_FROZEN) != 0);
         b->data = NULL;
@@ -2474,6 +2474,43 @@ PION_MINSIZE void *pion_bytes_from_ptr(void *p, int64_t len) {
     if (len < 0 || !p) len = 0;
     PionBytes *out = pion_bytes_alloc_uninit(len);
     if (len > 0) memcpy(out->data, p, (size_t)len);
+    return out;
+}
+
+PION_MINSIZE void *pion_bytes_to_imm(void *b_ptr) {
+    PionBytes *b = (PionBytes *)b_ptr;
+    if (!b) return pion_bytes_alloc_uninit(0);
+    if (b->cap < 0) {
+        pion_rc_inc(b);
+        return b;
+    }
+    return pion_bytes_from_ptr(b->data, b->len);
+}
+
+PION_MINSIZE void *pion_bytes_take_imm(void *b_ptr) {
+    PionBytes *b = (PionBytes *)b_ptr;
+    if (!b) return pion_bytes_alloc_uninit(0);
+    if (__builtin_expect(b->cap < 0, 0)) PION_FAIL(mmap_write);
+    PionHeader *hdr = pion_hdr(b);
+    int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_tls_raw()->tid;
+    int uniq = !(hdr->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) &&
+        hdr->owner_tid == cur_tid && cur_tid != 0u && hdr->local_rc == 1u &&
+        atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u;
+    if (uniq && b->len > 0 && b->data &&
+        b->cap > 0 && !(b->cap > 64 && b->cap > b->len * 2)) {
+        PionBytes *out = (PionBytes *)pion_alloc_uninit(
+            (uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_drop);
+        out->len = b->len;
+        out->cap = b->cap;
+        out->data = b->data;
+        b->data = NULL;
+        b->len = 0;
+        b->cap = 0;
+        return out;
+    }
+    void *out = pion_bytes_from_ptr(b->data, b->len);
+    if (!(hdr->flags & PION_FLAG_IMMORTAL)) b->len = 0;
     return out;
 }
 
@@ -5042,8 +5079,8 @@ PION_IO_FN int64_t pion_world_clock_ms(void *w_ptr) {
 #ifndef _WIN32
 PION_IO_FN static void pion_bytes_mmap_drop(void *payload) {
     PionBytes *b = (PionBytes *)payload;
-    if (b->data && b->len > 0) {
-        munmap(b->data, (size_t)b->len);
+    if (b->data && b->cap < 0) {
+        munmap(b->data, (size_t)(-b->cap));
     }
     b->data = NULL;
 }
@@ -5054,7 +5091,8 @@ PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
 #ifdef _WIN32
     void *res = pion_read_file_obj(path_str, 1, ok_out);
     if (ok_out && *ok_out) {
-        ((PionBytes *)res)->cap = -1;
+        PionBytes *mb = (PionBytes *)res;
+        if (mb->len > 0) mb->cap = -mb->len;
         return res;
     }
     pion_rc_dec(res);
@@ -5076,7 +5114,7 @@ PION_IO_FN void *pion_fs_mmap_ro(void *path_str, int32_t *ok_out) {
     if (addr == MAP_FAILED) goto fail;
     PionBytes *b = (PionBytes *)pion_alloc_raw((uint32_t)sizeof(PionBytes), PION_TAG_BYTES, pion_bytes_mmap_drop);
     b->len = sz;
-    b->cap = -1;
+    b->cap = -sz;
     b->data = (uint8_t *)addr;
     if (ok_out) *ok_out = 1;
     return b;

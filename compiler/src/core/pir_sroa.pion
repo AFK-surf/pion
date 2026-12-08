@@ -598,7 +598,7 @@ fn pir_ty_is_stack_agg_param(g : QbeGen, ty : Ty) -> Bool {
         None => true
       })
     TOption(inner) => !qbe_is_niche_opt_inner(g, inner) && !qbe_is_packed_opt_inner(g, inner)
-    TStrView | TBytesView => true
+    TStrView | TBytesView | TImmBytesView => true
     _ => false
   }
 }
@@ -629,7 +629,10 @@ fn pir_call_arg_is_flat_copy(
 ) -> Bool {
   match callee {
     CBuiltin(bname) => {
-      if ai == 0 && (starts_with_str(bname, "Pion.StrView.") || starts_with_str(bname, "Pion.BytesView.")) {
+      if ai == 0 &&
+        (starts_with_str(bname, "Pion.StrView.") ||
+          starts_with_str(bname, "Pion.BytesView.") ||
+          starts_with_str(bname, "Pion.ImmBytesView.")) {
         return true
       }
       let ok_pos = (bname == "Pion.Array.push" && ai == 1 && args.length() >= 2) ||
@@ -810,11 +813,11 @@ fn pir_agg_expr_noescape(e : LExpr, v : String) -> Bool {
     LBin(op, l, r, _) => {
       let opt_eq = op == "==" || op == "!="
       let lok = match l {
-        LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) if vn == v && opt_eq => true
+        LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) | LVar(vn, TImmBytesView) if vn == v && opt_eq => true
         _ => pir_agg_expr_noescape(l, v)
       }
       let rok = match r {
-        LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) if vn == v && opt_eq => true
+        LVar(vn, TOption(_)) | LVar(vn, TStrView) | LVar(vn, TBytesView) | LVar(vn, TImmBytesView) if vn == v && opt_eq => true
         _ => pir_agg_expr_noescape(r, v)
       }
       lok && rok
@@ -1083,6 +1086,7 @@ fn pir_collect_agg_cands_pass1(
   g : QbeGen,
   blk : LBlock,
   mut_vars : Map[String, Bool],
+  bv_cands : Array[String],
   cand_order : Array[String],
   cand_set : Map[String, Bool],
 ) -> Unit {
@@ -1106,16 +1110,20 @@ fn pir_collect_agg_cands_pass1(
               pir_flat_pod_is_zero_rc(g, ty)) ||
               ((bname == "Pion.String.as_view" ||
                 bname == "Pion.Bytes.as_view" ||
+                bname == "Pion.ImmBytes.as_view" ||
                 bname == "Pion.StrView.trim") &&
                 args.length() == 1) ||
               (bname == "Pion.StrView.trim" && args.length() == 2) ||
               ((bname == "Pion.String.view" ||
                 bname == "Pion.Bytes.view" ||
+                bname == "Pion.ImmBytes.view" ||
                 bname == "Pion.StrView.subview" ||
-                bname == "Pion.BytesView.subview") &&
+                bname == "Pion.BytesView.subview" ||
+                bname == "Pion.ImmBytesView.subview") &&
                 args.length() == 3) => {
               cand_set.set(dest, true)
               cand_order.push(dest)
+              if bname == "Pion.Bytes.as_view" || bname == "Pion.Bytes.view" || bname == "Pion.BytesView.subview" { bv_cands.push(dest) }
             }
             CItem(_, targs, dicts) if targs.length() == 0 && dicts.length() == 0 =>
               match qbe_sret_result_tys(g, ty) {
@@ -1129,18 +1137,18 @@ fn pir_collect_agg_cands_pass1(
           }
         }
       LSIf(_, tb, eb, _, _) => {
-        pir_collect_agg_cands_pass1(g, tb, mut_vars, cand_order, cand_set)
-        pir_collect_agg_cands_pass1(g, eb, mut_vars, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, tb, mut_vars, bv_cands, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, eb, mut_vars, bv_cands, cand_order, cand_set)
       }
       LSMatch(_, _, arms, _, _) => {
         let mut j = 0
         while j < arms.length() {
-          pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, cand_order, cand_set)
+          pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, bv_cands, cand_order, cand_set)
           j = j + 1
         }
       }
       LSLoop(body) =>
-        pir_collect_agg_cands_pass1(g, body, mut_vars, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, body, mut_vars, bv_cands, cand_order, cand_set)
       _ => ()
     }
     i = i + 1
@@ -1204,11 +1212,11 @@ fn pir_mark_agg_escapes_expr(
     LBin(op, l, r, _) => {
       let opt_eq = op == "==" || op == "!="
       match l {
-        LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) if opt_eq => ()
+        LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) | LVar(_, TImmBytesView) if opt_eq => ()
         _ => pir_mark_agg_escapes_expr(l, cands, escaped)
       }
       match r {
-        LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) if opt_eq => ()
+        LVar(_, TOption(_)) | LVar(_, TStrView) | LVar(_, TBytesView) | LVar(_, TImmBytesView) if opt_eq => ()
         _ => pir_mark_agg_escapes_expr(r, cands, escaped)
       }
     }
@@ -1375,8 +1383,12 @@ fn pir_collect_noescape_local_aggs(
   let out : Map[String, Bool] = Map([])
   let cand_order : Array[String] = []
   let raw_cands : Map[String, Bool] = Map([])
-  pir_collect_agg_cands_pass1(g, blk, mut_vars, cand_order, raw_cands)
-  if cand_order.length() == 0 { return out }
+  let bv_cands : Array[String] = []
+  pir_collect_agg_cands_pass1(g, blk, mut_vars, bv_cands, cand_order, raw_cands)
+  if bv_cands.length() > 0 && pir_block_may_take_imm_bytes(g, lg, blk) {
+    for bv in bv_cands { raw_cands.remove(bv) }
+  }
+  if raw_cands.length() == 0 { return out }
   let def_counts : Map[String, Int] = Map([])
   let blk_work : Array[LBlock] = [blk]
   let pat_work : Array[LPat] = []
@@ -1428,7 +1440,7 @@ fn pir_collect_noescape_local_aggs(
   let mut i = 0
   while i < cand_order.length() {
     let n = cand_order[i]
-    if def_counts.get(n).unwrap_or(0) == 1 {
+    if raw_cands.contains(n) && def_counts.get(n).unwrap_or(0) == 1 {
       cands.set(n, true)
       active_order.push(n)
     }
@@ -2099,7 +2111,8 @@ fn pir_bound_container_before(
           bname == "Pion.FixedArray.length" ||
           bname == "Pion.ImmArray.length" ||
           bname == "Pion.Array.length" ||
-          bname == "Pion.Bytes.length"
+          bname == "Pion.Bytes.length" ||
+          bname == "Pion.ImmBytes.length"
         ) =>
         match args[0] {
           AVal(LVar(cname, _)) => {
@@ -2108,7 +2121,8 @@ fn pir_bound_container_before(
             }
             let immut_len = bname == "Pion.String.length" ||
               bname == "Pion.FixedArray.length" ||
-              bname == "Pion.ImmArray.length"
+              bname == "Pion.ImmArray.length" ||
+              bname == "Pion.ImmBytes.length"
             if immut_len || !had_call_after {
               return cname
             }

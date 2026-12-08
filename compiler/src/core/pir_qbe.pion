@@ -411,8 +411,10 @@ fn pir_needs_rc(g : QbeGen, ty : Ty) -> Bool {
     TString
     | TStringBuilder
     | TBytes
+    | TImmBytes
     | TStrView
     | TBytesView
+    | TImmBytesView
     | TAtomicInt
     | TScope
     | TChannel(_)
@@ -2013,7 +2015,27 @@ fn pir_emit_pure_builtin(
     qbe_emit4(g, r, " =l call $pion_bytes_new(l ", nl, ")")
     return qval(r, TBytes)
   }
-  if name == "Pion.Bytes.copy" {
+  if name == "Pion.ImmBytes.new" {
+    let r = qbe_tmp(g)
+    qbe_emit2(g, r, " =l call $pion_bytes_new(l 0)")
+    return qval(r, TImmBytes)
+  }
+  if name == "Pion.ImmBytes.from_string" || name == "Pion.Bytes.to_imm" || name == "Pion.ImmBytes.copy" {
+    let temps : Array[(String, Ty)] = []
+    let av = pir_emit_expr_borrowed(pe, args[0], temps)
+    let out = if name == "Pion.ImmBytes.copy" {
+      qbe_emit3(g, "call $pion_rc_inc(l ", av.reg, ")")
+      av.reg
+    } else {
+      let r = qbe_tmp(g)
+      let fn_sym = if name == "Pion.ImmBytes.from_string" { " =l call $pion_str_to_bytes(l " } else { " =l call $pion_bytes_to_imm(l " }
+      qbe_emit4(g, r, fn_sym, av.reg, ")")
+      r
+    }
+    pir_drop_temps(pe, temps)
+    return qval(out, TImmBytes)
+  }
+  if name == "Pion.Bytes.copy" || name == "Pion.ImmBytes.to_bytes" {
     let temps : Array[(String, Ty)] = []
     let bv = pir_emit_expr_borrowed(pe, args[0], temps)
     let blen = qbe_tmp(g)
@@ -2024,7 +2046,9 @@ fn pir_emit_pure_builtin(
     return qval(r, TBytes)
   }
   if name == "Pion.Array.is_empty" ||
-    name == "Pion.ImmArray.is_empty" {
+    name == "Pion.ImmArray.is_empty" ||
+    name == "Pion.Bytes.is_empty" ||
+    name == "Pion.ImmBytes.is_empty" {
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, args[0], temps)
     let len = qbe_tmp(g)
@@ -4229,6 +4253,7 @@ fn pir_emit_fallible_builtin(
     bname == "Pion.FixedArray.length" ||
     bname == "Pion.ImmArray.length" ||
     bname == "Pion.Bytes.length" ||
+    bname == "Pion.ImmBytes.length" ||
     bname == "Pion.String.length" {
     match e0 {
       LVar(aname, _) =>
@@ -4245,6 +4270,7 @@ fn pir_emit_fallible_builtin(
   }
   if bname == "Pion.String.length" ||
     bname == "Pion.Bytes.length" ||
+    bname == "Pion.ImmBytes.length" ||
     bname == "Pion.StringBuilder.length" ||
     bname == "Pion.Map.length" ||
     bname == "Pion.Array.length" ||
@@ -4511,13 +4537,13 @@ fn pir_emit_fallible_builtin(
     pir_drop_temps(pe, temps)
     return qval("0", TUnit)
   }
-  if bname == "Pion.StringBuilder.take_bytes" {
+  if bname == "Pion.StringBuilder.take_bytes" || bname == "Pion.StringBuilder.take_imm_bytes" {
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, e0, temps)
     let r = qbe_tmp(g)
     qbe_emit4(g, r, " =l call $pion_strbuf_take_bytes(l ", ov.reg, ")")
     pir_drop_temps(pe, temps)
-    return qval(r, TBytes)
+    return qval(r, if bname == "Pion.StringBuilder.take_imm_bytes" { TImmBytes } else { TBytes })
   }
   if bname == "Pion.Map.set" {
     let e1 = match args[1] {
@@ -4659,7 +4685,7 @@ fn pir_emit_fallible_builtin(
     pir_drop_temps(pe, temps)
     return qval(r, TString)
   }
-  if bname == "Pion.Bytes.get" {
+  if bname == "Pion.Bytes.get" || bname == "Pion.ImmBytes.get" {
     let e1 = match args[1] {
       AVal(x) | AMut(x) => x
     }
@@ -5024,6 +5050,14 @@ fn pir_emit_fallible_builtin(
     qbe_emit4(g, r, " =l call $pion_arr_take_imm(l ", av.reg, ")")
     pir_drop_temps(pe, temps)
     return qval(r, ty)
+  }
+  if bname == "Pion.Bytes.take_imm" {
+    let temps : Array[(String, Ty)] = []
+    let bv = pir_emit_expr_borrowed(pe, e0, temps)
+    let r = qbe_tmp(g)
+    qbe_emit4(g, r, " =l call $pion_bytes_take_imm(l ", bv.reg, ")")
+    pir_drop_temps(pe, temps)
+    return qval(r, TImmBytes)
   }
   if bname == "Pion.Array.truncate" {
     let e1 = match args[1] {
@@ -6651,7 +6685,8 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         }
         CBuiltin(bname) => {
           let r = pir_emit_fallible_builtin(pe, bname, args, ty, sp)
-          if starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname) {
+          if (starts_with_str(bname, "Pion.Array.") && !pir_is_non_resizing_array_builtin(bname)) ||
+            bname == "Pion.Bytes.take_imm" {
             pir_clear_oob_cache(pe)
           }
           r
@@ -7944,6 +7979,8 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
     }
   }
   let mut i = 0
+  let mut bytes_take_checked = false
+  let mut bytes_may_take = false
   while i < used_arrs.length() && hoisted.length() < 3 {
     let aname = used_arrs[i]
     if !pe.mut_vars.contains(aname) &&
@@ -7962,15 +7999,18 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
               pe.hoisted_arr_hdrs.set(aname, (hlen, hdp))
               hoisted.push(aname)
             }
-            TBytes => {
-              let hlen = qbe_tmp(g)
-              let hdpp = qbe_tmp(g)
-              let hdp = qbe_tmp(g)
-              qbe_emit3(g, hlen, " =l loadl ", areg)
-              qbe_emit4(g, hdpp, " =l add ", areg, ", 16")
-              qbe_emit3(g, hdp, " =l loadl ", hdpp)
-              pe.hoisted_arr_hdrs.set(aname, (hlen, hdp))
-              hoisted.push(aname)
+            TBytes | TImmBytes => {
+              let can_hoist = (aty is TImmBytes) || (!resized_etys.contains("Bytes") && {
+                if !bytes_take_checked { bytes_take_checked = true; bytes_may_take = pir_block_may_take_imm_bytes(g, pe.lg, body) }
+                !bytes_may_take
+              })
+              if can_hoist {
+                let hlen = qbe_tmp(g); let hdpp = qbe_tmp(g); let hdp = qbe_tmp(g)
+                qbe_emit3(g, hlen, " =l loadl ", areg)
+                qbe_emit4(g, hdpp, " =l add ", areg, ", 16")
+                qbe_emit3(g, hdp, " =l loadl ", hdpp)
+                pe.hoisted_arr_hdrs.set(aname, (hlen, hdp)); hoisted.push(aname)
+              }
             }
             TString => {
               let hlen = qbe_tmp(g)
@@ -8203,7 +8243,8 @@ fn pir_try_emit_while_bce(
                 pbname == "Pion.Array.length" ||
                 pbname == "Pion.FixedArray.length" ||
                 pbname == "Pion.ImmArray.length" ||
-                pbname == "Pion.Bytes.length"
+                pbname == "Pion.Bytes.length" ||
+                pbname == "Pion.ImmBytes.length"
               ) {
               match pargs[0] {
                 AVal(LVar(aname, _)) =>

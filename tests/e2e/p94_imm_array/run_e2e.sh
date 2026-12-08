@@ -1782,4 +1782,493 @@ echo "$LEAN_JSON" | grep -q '"ok":true' || { echo "FAIL: extract-lean: $LEAN_JSO
 grep -q "Pion.ImmArray" "$TMP_DIR/lean_out/ImmLean/Funs.lean" || { echo "FAIL: missing Pion.ImmArray in Funs.lean" >&2; exit 1; }
 echo "PASS: J3 extract-lean CLI"
 
+# =====================================================================
+# Part 6: Issue #500 Phase 2 — ImmBytes & ImmBytesView (Native dev+rel+MT+mmap + Wasm32 + pure-Wasm 0-import)
+# =====================================================================
+cat > "$TMP_DIR/ib_core.pion" <<'EOF'
+#derive(Eq)
+val struct BinMsg {
+  buf : ImmBytes
+  slice : ImmBytesView
+}
+
+fn sum_view(into v : ImmBytesView) -> Int {
+  let mut s = 0
+  let mut i = 0
+  while i < v.length() {
+    s = s + v[i].to_int()
+    i = i + 1
+  }
+  s
+}
+
+fn check(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("ib_core: " + msg) }
+}
+
+pub fn main(w : World) -> Int {
+  // 1. Basic ImmBytes & ImmBytesView ops (Native dev+rel + Wasm32 parity)
+  let e = ImmBytes::new()
+  check(e.is_empty() && e.length() == 0, "empty ImmBytes")
+  let b = Bytes::new(8)
+  b[0] = b'\x01'; b[1] = b'\x02'; b[2] = b'\x03'; b[3] = b'\x04'
+  b[4] = b'A'; b[5] = b'B'; b[6] = b'C'; b[7] = b'D'
+  check(!b.is_empty(), "b non-empty")
+  let im1 = b.to_imm()
+  b[0] = b'\x99'
+  check(im1[0] == b'\x01' && im1.read_u32_le(0) == 0x04030201U, "to_imm isolated + read_u32_le")
+  let im2 = b.take_imm()
+  check(b.is_empty() && b.length() == 0, "take_imm clears receiver")
+  check(im2.length() == 8 && im2[0] == b'\x99' && im2[4] == b'A', "take_imm contents")
+
+  // Aliased take_imm
+  let ba = Bytes::new(4)
+  ba[0] = b'X'; ba[1] = b'Y'; ba[2] = b'Z'; ba[3] = b'!'
+  let ba_alias = ba
+  let ima = ba.take_imm()
+  check(ba.length() == 0 && ba_alias.length() == 0, "aliased take_imm clears")
+  check(ima.to_string() == "XYZ!", "aliased take_imm contents")
+
+  // StringBuilder::take_imm_bytes + write_bytes(ImmBytes) + reuse
+  let sb = StringBuilder::new()
+  sb.write_string("hello ")
+  sb.write_bytes(ima)
+  let sb_im = sb.take_imm_bytes()
+  check(sb.length() == 0, "take_imm_bytes clears sb")
+  check(sb_im.to_string() == "hello XYZ!", "take_imm_bytes contents")
+  sb.write_string("reused")
+  check(sb.to_string() == "reused" && sb_im.to_string() == "hello XYZ!", "sb reuse isolated")
+
+  // Slice, concat, copy, to_bytes, blit_to, ImmBytesView & #into
+  let s1 = ImmBytes::from_string("ab")
+  let s2 = ImmBytes::from_string("cd")
+  let s12 = s1.concat(s2)
+  check(s12 == ImmBytes::from_string("abcd") && s12 != s1, "ImmBytes eq/concat")
+  check(s12.slice(1, 3).to_string() == "bc", "ImmBytes slice")
+  let s12_cp = s12.copy()
+  check(s12_cp == s12, "ImmBytes copy")
+  let mut_copy = s12.to_bytes()
+  mut_copy[0] = b'Z'
+  check(s12[0] == b'a' && mut_copy[0] == b'Z', "to_bytes isolated")
+
+  let v1 = s12.as_view()
+  let v2 = s12.view(1, 4).subview(0, 2)
+  check(v1.length() == 4 && v2.length() == 2 && v2.to_string() == "bc", "ImmBytesView subview")
+  check(v2 == s12.view(1, 3) && v2 != v1, "ImmBytesView eq")
+  check(v2.to_imm_bytes() == ImmBytes::from_string("bc"), "to_imm_bytes")
+  check(v2.to_bytes().to_string() == "bc", "view to_bytes")
+  check(sum_view(s12) == 97 + 98 + 99 + 100, "#into ImmBytes -> ImmBytesView")
+
+  let dst = Bytes::new(4)
+  s12.blit_to(dst, 2, 0, 2)
+  v2.blit_to(dst, 0, 2, 2)
+  check(dst.to_string() == "cdbc", "blit_to")
+
+  // SIMD read-only consumer on ImmBytes
+  let qb = Bytes::new(4)
+  qb[0] = b'\x02'; qb[1] = b'\x03'; qb[2] = b'\x04'; qb[3] = b'\x05'
+  let qim = qb.take_imm()
+  let xv : Array[Int8] = [10, 20, 30, 40]
+  let dot = simd_dot_i8_bytes(qim, 0, xv, 0, 4)
+  check(dot == 20 + 60 + 120 + 200, "simd_dot_i8_bytes(ImmBytes)")
+
+  io_println(w, "IB_CORE_OK:" + s12.to_string() + ":" + dot.to_string())
+  0
+}
+EOF
+"$PIONC" build -o "$TMP_DIR/ib_core_dev" "$TMP_DIR/ib_core.pion"
+IB_DEV="$("$TMP_DIR/ib_core_dev")"
+[ "$IB_DEV" = "IB_CORE_OK:abcd:400" ] || { echo "FAIL: ib_core dev: $IB_DEV" >&2; exit 1; }
+"$PIONC" build --release -o "$TMP_DIR/ib_core_rel" "$TMP_DIR/ib_core.pion"
+IB_REL="$("$TMP_DIR/ib_core_rel")"
+[ "$IB_REL" = "IB_CORE_OK:abcd:400" ] || { echo "FAIL: ib_core rel: $IB_REL" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 --release -o "$TMP_DIR/ib_core.wasm" "$TMP_DIR/ib_core.pion"
+  IB_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/ib_core.wasm")"
+  [ "$IB_WASM" = "IB_CORE_OK:abcd:400" ] || { echo "FAIL: ib_core wasm32: $IB_WASM" >&2; exit 1; }
+fi
+
+# Native MT + fs_mmap_ro O(1) to_imm + unique mmap take_imm + ImmBytesView deep-freeze across threads
+cat > "$TMP_DIR/ib_mt.pion" <<'EOF'
+val struct Job {
+  data : ImmBytes
+  window : ImmBytesView
+}
+
+fn check_mt(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("ib_mt: " + msg) }
+}
+
+pub fn main(w : World) -> Int {
+  let path = match env_get(w, "PION_IB_MMAP_FILE") {
+    Some(p) => p
+    None => panic("missing PION_IB_MMAP_FILE")
+  }
+  let payload = ImmBytes::from_string("0123456789ABCDEF0123456789ABCDEF")
+  let wr = fs_write_atomic_bytes(path, payload)
+  check_mt(wr.is_ok(), "fs_write_atomic_bytes(ImmBytes)")
+
+  let mm = match fs_mmap_ro(path) {
+    Ok(b) => b
+    Err(e) => panic("fs_mmap_ro: " + e)
+  }
+  let im_mm = mm.to_imm()
+  let full_view = im_mm.view(4, 20)
+  let ch : Channel[Int] = Channel::new(16)
+  let m : Mutex[ImmBytes] = Mutex::new(im_mm)
+  scope(w, fn(s) {
+    let mut t = 0
+    while t < 4 {
+      let off = t * 4
+      let j = Job::{ data: im_mm, window: full_view.subview(off, off + 4) }
+      spawn(s, fn() {
+        let mut acc = 0
+        let mut r = 0
+        while r < 25 {
+          let lb = Bytes::new(8)
+          lb[0] = b'\x07'
+          let li = lb.take_imm()
+          acc = acc + li[0].to_int() + j.window[0].to_int() + j.data[r].to_int()
+          r = r + 1
+        }
+        let mlen = m.with_lock(fn(x) { x.length() })
+        let _ = ch.send(acc + mlen)
+      })
+      t = t + 1
+    }
+  })
+  let mut ok_cnt = 0
+  let mut i = 0
+  while i < 4 {
+    let v = match ch.recv() {
+      Some(x) => x
+      None => 0
+    }
+    if v > 0 { ok_cnt = ok_cnt + 1 }
+    i = i + 1
+  }
+  check_mt(ok_cnt == 4, "4 workers finished")
+
+  // Second fs_mmap_ro -> O(1) to_imm() + independent mutable to_bytes()
+  let mm2 = match fs_mmap_ro(path) {
+    Ok(b) => b
+    Err(e) => panic("fs_mmap_ro2: " + e)
+  }
+  let shared2 = mm2.to_imm()
+  check_mt(shared2 == payload, "mmap to_imm matches payload")
+  let mut_b = shared2.to_bytes()
+  mut_b[0] = b'!'
+  check_mt(shared2[0] == b'0' && mut_b[0] == b'!', "mmap ImmBytes to_bytes is writable copy")
+  io_println(w, "IB_MT_OK:" + ok_cnt.to_string())
+  0
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/ib_mt_rel" "$TMP_DIR/ib_mt.pion"
+IB_MT_OUT="$(PION_IB_MMAP_FILE="$TMP_DIR/ib_mmap.bin" "$TMP_DIR/ib_mt_rel")"
+[ "$IB_MT_OUT" = "IB_MT_OK:4" ] || { echo "FAIL: ib_mt_rel: $IB_MT_OUT" >&2; exit 1; }
+
+# Adversarial: fs_mmap_ro Bytes::take_imm MUST trap deterministically (read-only mmap cannot be mutated)
+cat > "$TMP_DIR/ib_mmap_alias_trap.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  let path = match env_get(w, "PION_IB_MMAP_FILE") {
+    Some(p) => p
+    None => panic("missing PION_IB_MMAP_FILE")
+  }
+  let mm = match fs_mmap_ro(path) {
+    Ok(b) => b
+    Err(e) => panic("fs_mmap_ro: " + e)
+  }
+  let _bad = mm.take_imm()
+  0
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/ib_mmap_trap" "$TMP_DIR/ib_mmap_alias_trap.pion"
+if PION_IB_MMAP_FILE="$TMP_DIR/ib_mmap.bin" "$TMP_DIR/ib_mmap_trap" >/dev/null 2>&1; then
+  echo "FAIL: aliased mmap Bytes::take_imm should have trapped" >&2
+  exit 1
+fi
+
+# Adversarial: cross-fn BytesView + take_imm (no UAF on stack-agg view),
+# loop callee steal(b) + while-BCE / header hoisting, and same-fn aliased take_imm
+cat > "$TMP_DIR/ib_xcall_uaf.pion" <<'EOF'
+fn steal_bytes(b : Bytes) -> Int {
+  let im = b.take_imm()
+  im.length()
+}
+
+pub fn main(w : World) -> Int {
+  // 1. Cross-fn take_imm while BytesView is live (view MUST retain owner RC)
+  let b1 = Bytes::new(32)
+  b1[0] = b'\x07'
+  let v1 = b1.as_view()
+  let n1 = steal_bytes(b1)
+  let x1 = Bytes::new(32)
+  x1[0] = b'\x55'
+  let before1 = v1[0].to_int()
+  x1[0] = b'\x66'
+  let after1 = v1[0].to_int()
+
+  // 2. While loop calling steal_bytes(b) (must not hoist stale len/data across call)
+  let b2 = Bytes::new(64)
+  let mut k = 0
+  while k < 64 { b2[k] = b'\x01'; k = k + 1 }
+  let mut s2 = 0
+  let mut i = 0
+  let n2 = b2.length()
+  while i < n2 {
+    if i == 3 {
+      s2 = s2 + steal_bytes(b2) * 1000
+      let x2 = Bytes::new(64)
+      x2[10] = b'\x55'
+      s2 = s2 + x2.length() * 0
+    }
+    if i < b2.length() { s2 = s2 + b2[i].to_int() } else { s2 = s2 + 0 }
+    i = i + 1
+  }
+  let c2 = Bytes::new(64)
+  let mut q = 0
+  while q < 64 { c2[q] = b'\x02'; q = q + 1 }
+  let mut j = 0
+  let mut t2 = 0
+  while j < c2.length() {
+    t2 = t2 + c2[j].to_int()
+    if j == 5 { t2 = t2 + steal_bytes(c2) * 1000 }
+    j = j + 1
+  }
+
+  // 3. Aliased Bytes + loop callee steal_bytes(b)
+  let b3 = Bytes::new(64)
+  let alias3 = b3
+  let mut k3 = 0
+  while k3 < 64 { b3[k3] = b'\x01'; k3 = k3 + 1 }
+  let mut s3 = 0
+  let mut i3 = 0
+  while i3 < b3.length() {
+    s3 = s3 + b3[i3].to_int()
+    if i3 == 3 { s3 = s3 + steal_bytes(b3) * 1000 }
+    i3 = i3 + 1
+  }
+
+  // 4. Same-fn aliased take_imm inside while loop
+  let b4 = Bytes::new(64)
+  let alias4 = b4
+  let mut k4 = 0
+  while k4 < 64 { b4[k4] = b'\x01'; k4 = k4 + 1 }
+  let mut s4 = 0
+  let mut i4 = 0
+  while i4 < b4.length() {
+    s4 = s4 + b4[i4].to_int()
+    if i4 == 2 {
+      let im4 = alias4.take_imm()
+      s4 = s4 + im4.length() * 1000
+    }
+    i4 = i4 + 1
+  }
+
+  io_println(
+    w,
+    "IB_XCALL:" +
+      before1.to_string() + "," + after1.to_string() + "," + n1.to_string() +
+      "|" + s2.to_string() + ":" + t2.to_string() +
+      "|" + s3.to_string() + ":" + alias3.length().to_string() +
+      "|" + s4.to_string() + ":" + alias4.length().to_string(),
+  )
+  0
+}
+EOF
+EXP_XCALL="IB_XCALL:7,7,32|64003:64012|64004:0|64003:0"
+"$PIONC" build -o "$TMP_DIR/ib_xcall_dev" "$TMP_DIR/ib_xcall_uaf.pion"
+GOT_XCALL_DEV="$("$TMP_DIR/ib_xcall_dev")"
+[ "$GOT_XCALL_DEV" = "$EXP_XCALL" ] || { echo "FAIL: ib_xcall dev: got $GOT_XCALL_DEV expected $EXP_XCALL" >&2; exit 1; }
+"$PIONC" build --release -o "$TMP_DIR/ib_xcall_rel" "$TMP_DIR/ib_xcall_uaf.pion"
+GOT_XCALL_REL="$("$TMP_DIR/ib_xcall_rel")"
+[ "$GOT_XCALL_REL" = "$EXP_XCALL" ] || { echo "FAIL: ib_xcall rel: got $GOT_XCALL_REL expected $EXP_XCALL" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 --release -o "$TMP_DIR/ib_xcall.wasm" "$TMP_DIR/ib_xcall_uaf.pion"
+  GOT_XCALL_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/ib_xcall.wasm")"
+  [ "$GOT_XCALL_WASM" = "$EXP_XCALL" ] || { echo "FAIL: ib_xcall wasm32: got $GOT_XCALL_WASM expected $EXP_XCALL" >&2; exit 1; }
+fi
+
+# Adversarial: straight-line OOB cache MUST clear after Bytes::take_imm
+cat > "$TMP_DIR/ib_oob_after_take.pion" <<'EOF'
+pub fn main(w : World) -> Int {
+  let b = Bytes::new(8)
+  b[0] = b'\x41'
+  let first = b[0].to_int()
+  let _im = b.take_imm()
+  let bad = b[0].to_int()
+  io_println(w, (first + bad).to_string())
+  0
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/ib_oob_after_take" "$TMP_DIR/ib_oob_after_take.pion"
+if "$TMP_DIR/ib_oob_after_take" >/dev/null 2>&1; then
+  echo "FAIL: indexing Bytes after take_imm should have panicked OOB" >&2
+  exit 1
+fi
+
+# Adversarial: multi-hop, closure, struct-field, view+owner callee, and cross-callee OOB
+cat > "$TMP_DIR/ib_xcall_deep.pion" <<'EOF'
+fn consume(b : Bytes) -> Int { let im = b.take_imm(); im.length() }
+fn mid(b : Bytes) -> Int { consume(b) + 1 }
+struct Holder { buf : Bytes }
+fn hconsume(h : Holder) -> Int { let im = h.buf.take_imm(); im.length() }
+fn peek(v : BytesView, b : Bytes) -> Int {
+  let k = consume(b)
+  let x = Bytes::new(32)
+  x[0] = b'\x55'
+  v[0].to_int() * 1000 + k + x[0].to_int() * 0
+}
+fn steal2(b : Bytes) -> Int { consume(b) }
+fn hsteal(h : Holder) -> Int { let im = h.buf.take_imm(); im.length() }
+
+pub fn main(w : World) -> Int {
+  // A: view in outer block, take_imm via 2-level call in nested if
+  let b = Bytes::new(32)
+  b[0] = b'\x07'
+  let v = b.as_view()
+  let mut n = 0
+  if v.length() > 0 { n = mid(b) }
+  let x = Bytes::new(32)
+  x[0] = b'\x55'
+  let ra = v[0].to_int()
+  // B: closure performs take_imm
+  let c = Bytes::new(32)
+  c[0] = b'\x08'
+  let cv = c.view(0, 4)
+  let f = fn() -> Int { consume(c) }
+  let nb = f()
+  let y = Bytes::new(32)
+  y[0] = b'\x66'
+  let rb = cv[0].to_int()
+  // C: view passed with owner; callee takes and frees before reading view
+  let d = Bytes::new(32)
+  d[0] = b'\x09'
+  let rc = peek(d.as_view(), d)
+  // D: struct field Bytes, view of field, take via holder
+  let h = Holder::{ buf: Bytes::new(32) }
+  h.buf[0] = b'\x0a'
+  let hv = h.buf.as_view()
+  let nh = hconsume(h)
+  let z = Bytes::new(32)
+  z[0] = b'\x77'
+  let rd = hv[0].to_int()
+  // E: 2-level call and struct-field take_imm inside while loops
+  let lb = Bytes::new(64)
+  let mut k = 0
+  while k < 64 { lb[k] = b'\x01'; k = k + 1 }
+  let mut ls = 0
+  let mut i = 0
+  while i < lb.length() {
+    ls = ls + lb[i].to_int()
+    if i == 3 { ls = ls + steal2(lb) * 1000; let g = Bytes::new(64); g[1] = b'\x55'; ls = ls + g.length() * 0 }
+    i = i + 1
+  }
+  let lh = Holder::{ buf: Bytes::new(64) }
+  let mut q = 0
+  while q < 64 { lh.buf[q] = b'\x02'; q = q + 1 }
+  let mut lt = 0
+  let mut j = 0
+  while j < lh.buf.length() {
+    lt = lt + lh.buf[j].to_int()
+    if j == 5 { lt = lt + hsteal(lh) * 1000 }
+    j = j + 1
+  }
+  io_println(
+    w,
+    "IB_DEEP:" +
+      ra.to_string() + "," + n.to_string() +
+      "|" + rb.to_string() + "," + nb.to_string() +
+      "|" + rc.to_string() +
+      "|" + rd.to_string() + "," + nh.to_string() +
+      "|" + ls.to_string() + ":" + lt.to_string() +
+      "|" + x[0].to_int().to_string() + y[0].to_int().to_string() + z[0].to_int().to_string(),
+  )
+  0
+}
+EOF
+EXP_DEEP="IB_DEEP:7,33|8,32|9032|10,32|64004:64012|85102119"
+"$PIONC" build -o "$TMP_DIR/ib_deep_dev" "$TMP_DIR/ib_xcall_deep.pion"
+GOT_DEEP_DEV="$("$TMP_DIR/ib_deep_dev")"
+[ "$GOT_DEEP_DEV" = "$EXP_DEEP" ] || { echo "FAIL: ib_deep dev: got $GOT_DEEP_DEV expected $EXP_DEEP" >&2; exit 1; }
+"$PIONC" build --release -o "$TMP_DIR/ib_deep_rel" "$TMP_DIR/ib_xcall_deep.pion"
+GOT_DEEP_REL="$("$TMP_DIR/ib_deep_rel")"
+[ "$GOT_DEEP_REL" = "$EXP_DEEP" ] || { echo "FAIL: ib_deep rel: got $GOT_DEEP_REL expected $EXP_DEEP" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 --release -o "$TMP_DIR/ib_deep.wasm" "$TMP_DIR/ib_xcall_deep.pion"
+  GOT_DEEP_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/ib_deep.wasm")"
+  [ "$GOT_DEEP_WASM" = "$EXP_DEEP" ] || { echo "FAIL: ib_deep wasm32: got $GOT_DEEP_WASM expected $EXP_DEEP" >&2; exit 1; }
+fi
+
+cat > "$TMP_DIR/ib_xcall_oob.pion" <<'EOF'
+fn steal(b : Bytes) -> Int { let im = b.take_imm(); im.length() }
+pub fn main(w : World) -> Int {
+  let e = Bytes::new(8)
+  e[2] = b'\x03'
+  let a = e[2].to_int()
+  let _ = steal(e)
+  let z = e[2].to_int()
+  io_println(w, "bad:" + a.to_string() + z.to_string())
+  0
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/ib_xcall_oob_rel" "$TMP_DIR/ib_xcall_oob.pion"
+if "$TMP_DIR/ib_xcall_oob_rel" >/dev/null 2>&1; then
+  echo "FAIL: indexing Bytes after callee take_imm should have panicked OOB" >&2
+  exit 1
+fi
+
+# Deterministic perf gate: pure callees (sum4/tick/clock_monotonic_us/io_println)
+# MUST keep zero-RC stack BytesView (0 heap view allocs) AND TBytes loop hoisting
+cat > "$TMP_DIR/ib_bv_stack_gate.pion" <<'EOF'
+fn sum4(v : BytesView) -> Int { v[0].to_int() + v[1].to_int() + v[2].to_int() + v[3].to_int() }
+fn tick(x : Int) -> Int { if x % 1000003 == 0 { x + 1 } else { x } }
+fn scan_pure_bytes(b : Bytes) -> Int {
+  let mut s = 0
+  let mut i = 0
+  while i < b.length() {
+    s = tick(s + b[i].to_int())
+    i = i + 1
+  }
+  s
+}
+pub fn main(w : World) -> Int {
+  let b = Bytes::new(256)
+  let mut k = 0
+  while k < 256 { b[k] = (k % 251).to_byte(); k = k + 1 }
+  let t0 = clock_monotonic_us()
+  let mut acc = 0
+  let mut r = 0
+  while r < 4 {
+    let mut i = 0
+    while i + 4 <= 256 {
+      let v = b.view(i, i + 4)
+      acc = acc + sum4(v)
+      i = i + 4
+    }
+    acc = tick(acc)
+    r = r + 1
+  }
+  let s2 = scan_pure_bytes(b)
+  let t1 = clock_monotonic_us()
+  io_println(w, "BV_GATE:" + acc.to_string() + ":" + s2.to_string() + ":" + (t1 >= t0).to_string())
+  0
+}
+EOF
+"$PIONC" build --release --emit-ssa "$TMP_DIR/ib_bv_stack_gate.ssa" -o "$TMP_DIR/ib_bv_stack_gate_bin" "$TMP_DIR/ib_bv_stack_gate.pion"
+GOT_BV_GATE="$("$TMP_DIR/ib_bv_stack_gate_bin")"
+[ "$GOT_BV_GATE" = "BV_GATE:125540:31386:true" ] || { echo "FAIL: ib_bv_stack_gate: $GOT_BV_GATE" >&2; exit 1; }
+BV_MAIN_SSA="$(awk '/function .* \$pion_fn_main\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_bv_stack_gate.ssa")"
+BV_VIEW_ALLOCS="$(printf '%s\n' "$BV_MAIN_SSA" | grep -c 'pion_alloc_uninit(w 24, w 4' || true)"
+if [ "$BV_VIEW_ALLOCS" -ne 0 ]; then
+  echo "FAIL: pure-callee BytesView loop regressed to heap view allocs (got $BV_VIEW_ALLOCS)" >&2
+  exit 1
+fi
+BV_SCAN_SSA="$(awk '/function .* \$pion_fn_scan_pure_bytes\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_bv_stack_gate.ssa")"
+if ! printf '%s\n' "$BV_SCAN_SSA" | grep -q '@wh_fast_'; then
+  echo "FAIL: pure-callee TBytes loop lost while-BCE hoisting" >&2
+  exit 1
+fi
+echo "PASS: Issue #500 Phase 2 ImmBytes & ImmBytesView (Native dev+rel+MT+mmap+trap+xcall+deep+oob+bv_gate + Wasm32)"
+
 echo "=== ALL J3 ImmArray E2E CHECKS PASSED ==="

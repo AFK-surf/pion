@@ -272,6 +272,10 @@ structure Bytes where
   val : List Std.U8
 deriving Repr, BEq, DecidableEq
 
+structure ImmBytes where
+  val : List Std.U8
+deriving Repr, BEq, DecidableEq
+
 instance {α : Type u} [BEq α] : Pion.Eq (Pion.Array α) := { toBEq := inferInstance }
 instance {α : Type u} [BEq α] : Pion.Eq (Pion.ImmArray α) := { toBEq := inferInstance }
 instance {α : Type u} {β : Type v} [BEq α] [BEq β] : Pion.Eq (α × β) := { toBEq := inferInstance }
@@ -279,6 +283,7 @@ instance {α : Type u} [BEq α] : Pion.Eq (_root_.Option α) := { toBEq := infer
 instance {α : Type u} {ε : Type v} [BEq α] [BEq ε] : Pion.Eq (Pion.Res α ε) := { toBEq := inferInstance }
 instance {α : Type u} [BEq α] : Pion.Eq (Pion.FixedArray α) := { toBEq := inferInstance }
 instance : Pion.Eq Pion.Bytes := { toBEq := inferInstance }
+instance : Pion.Eq Pion.ImmBytes := { toBEq := inferInstance }
 
 /-- Index check shared by every container: `0 ≤ i < n`. -/
 @[simp] def inBounds (i : Std.I32) (n : Nat) : Prop := 0 ≤ i.val ∧ i.val < n
@@ -378,7 +383,19 @@ def set (b : Pion.Bytes) (i : Std.I32) (x : Std.U8) : Result Pion.Bytes := do
   let l ← listSet b.val i x
   ok ⟨l⟩
 @[simp] def copy (b : Pion.Bytes) : Pion.Bytes := b
+@[simp] def is_empty (b : Pion.Bytes) : Bool := b.val.isEmpty
+@[simp] def to_imm (b : Pion.Bytes) : Pion.ImmBytes := ⟨b.val⟩
 end Bytes
+
+namespace ImmBytes
+@[simp] def new : Pion.ImmBytes := ⟨[]⟩
+@[simp] def from_string (s : _root_.String) : Pion.ImmBytes := ⟨s.toUTF8.data.toList.map fun b => b.toUInt8⟩
+@[simp] def to_bytes (b : Pion.ImmBytes) : Pion.Bytes := ⟨b.val⟩
+def length (b : Pion.ImmBytes) : Result Std.I32 := lengthOf b.val.length
+@[simp] def is_empty (b : Pion.ImmBytes) : Bool := b.val.isEmpty
+def get (b : Pion.ImmBytes) (i : Std.I32) : Result Std.U8 := listGet b.val i
+@[simp] def copy (b : Pion.ImmBytes) : Pion.ImmBytes := b
+end ImmBytes
 
 /-! ## Double (bit-pattern representation) -/
 
