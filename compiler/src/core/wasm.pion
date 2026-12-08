@@ -2987,9 +2987,10 @@ fn wasm_analyze_trivial_init_consts(
 /// `init_consts` functions at the entry of a compiler `init_consts` function
 /// (inside `@_ic_run` after its once-guard store when guarded, or from `@start`
 /// otherwise), stopping at the first non-init instruction or subsequent label.
-/// Returns `None` if `has_once_guard` is true but `@start`/`@_ic_run` does not
-/// strictly match the canonical compiler once-guard header (e.g. side effects
-/// before `jnz` or mismatched guard symbols).
+/// Returns `Some((guard_sym, deps))` on success (`guard_sym == ""` when unguarded),
+/// or `None` if `has_once_guard` is true but `@start`/`@_ic_run`/`@_ic_ret` does
+/// not strictly match the canonical compiler once-guard structure (e.g. side
+/// effects before `jnz`, mismatched guard symbols, or non-empty `@_ic_ret`).
 fn wasm_leading_init_consts_calls(
   ssa : String,
   ba : Int,
@@ -2997,7 +2998,7 @@ fn wasm_leading_init_consts_calls(
   has_once_guard : Bool,
   dead_icp_names : Map[String, Bool],
   func_by_name : Map[String, Int],
-) -> Option[Array[String]] {
+) -> Option[(String, Array[String])] {
   let deps : Array[String] = []
   let mut p = ba
   let mut in_run = !has_once_guard
@@ -3006,6 +3007,10 @@ fn wasm_leading_init_consts_calls(
   let mut seen_guard_jnz = false
   let mut seen_guard_store = !has_once_guard
   let mut guard_sym = ""
+  let mut scanning_deps = true
+  let mut in_ret = false
+  let mut seen_ic_ret = false
+  let mut ret_has_ret = false
   while p < bb {
     let mut eol = p
     while eol < bb && ssa.code_unit_at(eol) != 10 {
@@ -3056,12 +3061,44 @@ fn wasm_leading_init_consts_calls(
       }
       return None
     }
+    if in_ret {
+      if c0 == 64 {
+        in_ret = false
+        continue
+      }
+      if !ret_has_ret && ln == 3 && wasm_starts_with_at(ssa, la, lb, "ret") {
+        ret_has_ret = true
+        continue
+      }
+      return None
+    }
+    if !scanning_deps {
+      if c0 == 64 && ln == 8 && wasm_starts_with_at(ssa, la, lb, "@_ic_ret") {
+        if seen_ic_ret {
+          return None
+        }
+        seen_ic_ret = true
+        in_ret = true
+      }
+      continue
+    }
     if c0 == 64 {
       if !seen_entry_label && !has_once_guard {
         seen_entry_label = true
         continue
       }
-      break
+      scanning_deps = false
+      if !has_once_guard {
+        break
+      }
+      if ln == 8 && wasm_starts_with_at(ssa, la, lb, "@_ic_ret") {
+        if seen_ic_ret {
+          return None
+        }
+        seen_ic_ret = true
+        in_ret = true
+      }
+      continue
     }
     if !seen_guard_store {
       if ln > 24 && wasm_starts_with_at(ssa, la, lb, "storew 1, $") &&
@@ -3085,7 +3122,9 @@ fn wasm_leading_init_consts_calls(
         si = si + 1
       }
       if !ok_sym {
-        break
+        scanning_deps = false
+        if !has_once_guard { break }
+        continue
       }
       let csym = slice_str(ssa, la + 6, send)
       if dead_icp_names.contains(csym) {
@@ -3095,14 +3134,17 @@ fn wasm_leading_init_consts_calls(
         deps.push(csym)
         continue
       }
-      break
+      scanning_deps = false
+      if !has_once_guard { break }
+      continue
     }
-    break
+    scanning_deps = false
+    if !has_once_guard { break }
   }
-  if has_once_guard && (!in_run || !seen_guard_store) {
+  if has_once_guard && (!in_run || !seen_guard_store || !seen_ic_ret || !ret_has_ret) {
     return None
   }
-  Some(deps)
+  Some((guard_sym, deps))
 }
 
 ///|
@@ -3122,7 +3164,6 @@ fn wasm_init_leading_postorder(
   let state : Map[String, Int] = Map([]) // 1 = visiting, 2 = done
   let stk_sym : Array[String] = []
   let stk_idx : Array[Int] = []
-  let mut steps = 0
   let mut ri = 0
   while ri < roots.length() {
     let r = wasm_resolve_init_alias(init_aliases, roots[ri], max_hop)
@@ -3143,10 +3184,6 @@ fn wasm_init_leading_postorder(
     stk_sym.push(r)
     stk_idx.push(0)
     while stk_sym.length() > 0 {
-      steps = steps + 1
-      if steps > 1024 {
-        return None
-      }
       let top = stk_sym.length() - 1
       let cur = stk_sym[top]
       let ci = stk_idx[top]
@@ -3374,6 +3411,7 @@ fn wasm_index_live_units_p23(
   let triv_deps : Array[Array[String]] = []
   let triv_alive : Array[Bool] = []
   let init_once_guarded : Map[String, Bool] = Map([])
+  let init_guard_owner : Map[String, String] = Map([])
   let init_leading_deps : Map[String, Array[String]] = Map([])
   fi = 0
   while fi < nf {
@@ -3387,9 +3425,22 @@ fn wasm_index_live_units_p23(
         match wasm_leading_init_consts_calls(
           units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi], has_og, dead_icp_names, func_by_name,
         ) {
-          Some(ldeps) => {
-            if has_og {
-              init_once_guarded.set(fname, true)
+          Some((gsym, ldeps)) => {
+            if has_og && gsym != "" {
+              match init_guard_owner.get(gsym) {
+                None => {
+                  init_guard_owner.set(gsym, fname)
+                  init_once_guarded.set(fname, true)
+                }
+                Some(prev_owner) => {
+                  // Shared once-guard across distinct init_consts breaks idempotency
+                  // independence: disqualify every function sharing `gsym`.
+                  if prev_owner != "" {
+                    init_once_guarded.remove(prev_owner)
+                    init_guard_owner.set(gsym, "")
+                  }
+                }
+              }
             }
             init_leading_deps.set(fname, ldeps)
           }
@@ -3466,25 +3517,14 @@ fn wasm_index_live_units_p23(
             Some(po_full) =>
               if po_full.length() >= 2 {
                 let cand = po_full[po_full.length() - 1]
-                let mut cand_in_rem = false
-                let mut rj = 0
-                while rj < rem.length() {
-                  if rem[rj] == cand {
-                    cand_in_rem = true
+                let mut all_earlier_og = true
+                let mut pj = 0
+                while pj + 1 < po_full.length() {
+                  if !init_once_guarded.contains(po_full[pj]) {
+                    all_earlier_og = false
                     break
                   }
-                  rj = rj + 1
-                }
-                let mut all_earlier_og = cand_in_rem
-                if all_earlier_og {
-                  let mut pj = 0
-                  while pj + 1 < po_full.length() {
-                    if !init_once_guarded.contains(po_full[pj]) {
-                      all_earlier_og = false
-                      break
-                    }
-                    pj = pj + 1
-                  }
+                  pj = pj + 1
                 }
                 if all_earlier_og {
                   match wasm_init_leading_postorder(
@@ -3493,13 +3533,13 @@ fn wasm_index_live_units_p23(
                     Some(po_cand) =>
                       if po_cand.length() == po_full.length() {
                         let mut same = true
-                        let mut pj = 0
-                        while pj < po_full.length() {
-                          if po_cand[pj] != po_full[pj] {
+                        let mut cj = 0
+                        while cj < po_full.length() {
+                          if po_cand[cj] != po_full[cj] {
                             same = false
                             break
                           }
-                          pj = pj + 1
+                          cj = cj + 1
                         }
                         if same {
                           init_aliases.set(fname, cand)
