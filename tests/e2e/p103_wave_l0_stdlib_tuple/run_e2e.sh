@@ -374,14 +374,15 @@ if command -v node >/dev/null 2>&1; then
   done
 fi
 
-# 4. Astra #3 regression: user trait method `Int.compare(b)` mutating aliased array via `truncate(0)`
-#    must NOT be misclassified as a pure builtin (must panic OOB instead of reusing stale length).
+# 4. Astra #3 regression: user trait method `Int.floor(b)` (sharing a Double builtin name)
+#    mutating aliased array via `truncate(0)` must NOT be misclassified as a pure builtin
+#    (must panic OOB instead of reusing stale length).
 cat > "$TMP_DIR/bad_cmp.pion" <<'EOF'
 trait BadCmp {
-  fn compare(self : Self, b : Array[Int]) -> Int
+  fn floor(self : Self, b : Array[Int]) -> Int
 }
 impl BadCmp for Int {
-  fn compare(self : Int, b : Array[Int]) -> Int {
+  fn floor(self : Int, b : Array[Int]) -> Int {
     b.truncate(0)
     self
   }
@@ -390,7 +391,7 @@ fn run_aliased(a : Array[Int], b : Array[Int]) -> Int {
   let mut i = 0
   let mut s = 0
   while i < a.length() {
-    let _ = i.compare(b)
+    let _ = i.floor(b)
     s = s + a[i]
     i = i + 1
   }

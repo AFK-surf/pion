@@ -49,6 +49,7 @@ TY_NAMES = {
     "TAtomicInt": "AtomicInt", "TOption": "Option", "TResult": "Result",
 }
 BITOP_TYPES = ["Int", "Int64", "UInt", "UInt64"]
+NUMERIC_ORD_TYPES = ["Int", "Int8", "Int64", "UInt", "UInt64", "Byte", "Float", "Double"]
 
 
 class DocsError(Exception):
@@ -86,10 +87,35 @@ def builtin_methods(types_src: str) -> dict[str, list[str]]:
     bit = set(re.findall(r'method_name == "(\w+)"', "\n".join(fn_body(types_src, "check_int_bitop_method", TYPES))))
     for t in BITOP_TYPES:
         out.setdefault(t, set()).update(bit)
+    ord_m = set(re.findall(r'method_name == "(\w+)"', "\n".join(fn_body(types_src, "check_numeric_ord_method", TYPES))))
+    for t in NUMERIC_ORD_TYPES:
+        out.setdefault(t, set()).update(ord_m)
     for t in TY_NAMES.values():
         if t not in out:
             raise DocsError(f"{TYPES}: no built-in methods found for `{t}` (the extractor needs updating)")
     return {k: sorted(v) for k, v in out.items()}
+
+
+def check_tc_builtin_method_names(types_src: str, expected: dict[str, list[str]]) -> None:
+    """Ensure `tc_builtin_method_names` in types.pion never drifts from `check_method_call`."""
+    found: dict[str, set[str]] = {}
+    arm = None
+    for line in fn_body(types_src, "tc_builtin_method_names", TYPES):
+        m = re.match(r"^    (T[A-Za-z0-9]+)\b.*=>", line)
+        if m:
+            arm = TY_NAMES.get(m.group(1))
+        if arm:
+            for mm in re.finditer(r'"(\w+)"', line):
+                found.setdefault(arm, set()).add(mm.group(1))
+    for ty, exp_list in expected.items():
+        got = sorted(found.get(ty, set()))
+        if got != exp_list:
+            missing = sorted(set(exp_list) - set(got))
+            extra = sorted(set(got) - set(exp_list))
+            raise DocsError(
+                f"{TYPES}: `tc_builtin_method_names` drifted for `{ty}` "
+                f"(missing={missing}, extra={extra})"
+            )
 
 
 def world_builtins(types_src: str) -> list[str]:
@@ -199,6 +225,7 @@ def build() -> tuple[str, dict]:
     types_src = read(TYPES)
     main_src = read(MAIN)
     methods = builtin_methods(types_src)
+    check_tc_builtin_method_names(types_src, methods)
     wb = world_builtins(types_src)
     usage = usage_lines(main_src)
     codes = emitted_codes()

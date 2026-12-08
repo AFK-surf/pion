@@ -4224,6 +4224,7 @@ test "p35a: call_arg_order preserves raw_idx when two args share a span" {
     src_decls: [],
     handle_mask: 0,
     stub_feff_lines: [],
+    member_spans: [],
   }
   let cr = check_package_full(Package::{ name: "p35_dup", files: [sf] })
   debug_assert(cr.diagnostics.length() == 0, "check dup span: " + check_result_to_json(cr.diagnostics))
@@ -20819,4 +20820,209 @@ test "generic Channel::send move allows composite Send+TParam tuple/struct and r
   let (ok2, j2, d2) = check_one(bad_src)
   assert_true(!ok2 && d2.length() == 2, "non-Send concrete component with TParam must fail: " + j2)
   assert_true(d2[0].code == "E_NOT_SEND" && d2[1].code == "E_NOT_SEND", j2)
+}
+
+///|
+test "unknown method diagnostics: aliases, safe applicability, whitespace span, and trait impls" {
+  let src =
+    #|struct ViewBox {
+    #|  w : Int
+    #|}
+    #|fn ViewBox::render(self : ViewBox) -> Int { self.w }
+    #|fn ViewBox::resize(self : ViewBox, n : Int) -> Int { self.w + n }
+    #|trait Twice {
+    #|  fn twice(self : Self) -> Int
+    #|}
+    #|impl Twice for Int {
+    #|  fn twice(self : Int) -> Int { self * 2 }
+    #|}
+    #|fn bad_methods(opt : Option[Int], xs : Array[Int], m : Map[String, Int], s : String, sb : StringBuilder, vb : ViewBox, d : Double) -> Unit {
+    #|  let _ = opt.unwrap()
+    #|  let _ = xs.remove(0)
+    #|  let _ = xs .  len()
+    #|  let _ = xs.pusk(1)
+    #|  let _ = xs.zzz_unknown()
+    #|  let _ = m.insert("k", 1)
+    #|  let _ = s.substr(0, 1)
+    #|  let _ = s.find("a")
+    #|  let _ = sb.push("ab")
+    #|  let _ = d.sinh()
+    #|  let _ = (3).twcie()
+    #|  let _ = vb.rendr()
+    #|  let _ = vb.qqq_unknown()
+    #|}
+  let (ok, json, diags) = check_one(src)
+  assert_true(!ok && diags.length() == 13, "expected 13 method diags: " + json)
+  assert_true(str_contains(diags[0].fixit, "Option::unwrap()"), "opt.unwrap fixit: " + diags[0].fixit)
+  assert_true(!str_contains(diags[0].fixit, "define `fn Option"), "no define fn on Option: " + diags[0].fixit)
+  assert_true(str_contains(diags[1].fixit, "has no `.remove()`"), "arr.remove fixit: " + diags[1].fixit)
+  assert_true(!str_contains(diags[1].fixit, "define `fn Array"), "no define fn on Array: " + diags[1].fixit)
+  // Whitespace after `.` must land edit on `len` (col 17..20), not on spaces after `.`
+  assert_true(str_contains(diags[2].fixit, "did you mean `length`?"), "arr.len fixit: " + diags[2].fixit)
+  assert_true(
+    diags[2].edits.length() == 1 &&
+    diags[2].edits[0].replacement == "length" &&
+    diags[2].edits[0].applicability == "machine" &&
+    diags[2].edits[0].col == 17 &&
+    diags[2].edits[0].end_col == 20,
+    "arr .  len exact span+machine edit: " + json,
+  )
+  // Levenshtein closest match must be `maybe`, never `machine`
+  assert_true(str_contains(diags[3].fixit, "did you mean `push`?"), "arr.pusk fixit: " + diags[3].fixit)
+  assert_true(
+    diags[3].edits.length() == 1 &&
+    diags[3].edits[0].replacement == "push" &&
+    diags[3].edits[0].applicability == "maybe",
+    "arr.pusk maybe edit: " + json,
+  )
+  assert_true(str_contains(diags[4].fixit, "available methods on `Array[Int]`"), "arr.zzz available: " + diags[4].fixit)
+  assert_true(!str_contains(diags[4].fixit, "define `fn Array"), "no define fn on Array unknown: " + diags[4].fixit)
+  assert_true(
+    str_contains(diags[5].fixit, "did you mean `set`?") &&
+    diags[5].edits.length() == 1 &&
+    diags[5].edits[0].replacement == "set" &&
+    diags[5].edits[0].applicability == "machine",
+    "map.insert machine edit: " + json,
+  )
+  // `substr` takes (start, len), `slice` takes (start, end): explain end-index and emit no blind edit
+  assert_true(
+    str_contains(diags[6].fixit, "end index, not length") && diags[6].edits.length() == 0,
+    "str.substr no blind edit: " + json,
+  )
+  // `find`, `sb.push`, `d.sinh()` must never be `machine`
+  assert_true(
+    diags[7].edits.length() == 1 &&
+    diags[7].edits[0].replacement == "index_of" &&
+    diags[7].edits[0].applicability == "maybe",
+    "str.find maybe edit: " + json,
+  )
+  assert_true(
+    diags[8].edits.length() == 1 &&
+    diags[8].edits[0].replacement == "write_char" &&
+    diags[8].edits[0].applicability == "maybe",
+    "sb.push maybe edit: " + json,
+  )
+  assert_true(
+    diags[9].edits.length() == 1 &&
+    diags[9].edits[0].replacement == "sin" &&
+    diags[9].edits[0].applicability == "maybe",
+    "d.sinh maybe edit: " + json,
+  )
+  // Built-in receiver includes user trait impl methods (`impl Twice for Int`)
+  assert_true(
+    str_contains(diags[10].fixit, "did you mean `twice`?") &&
+    diags[10].edits.length() == 1 &&
+    diags[10].edits[0].replacement == "twice" &&
+    diags[10].edits[0].applicability == "maybe",
+    "primitive user trait typo: " + json,
+  )
+  assert_true(
+    str_contains(diags[11].fixit, "did you mean `render`?") &&
+    diags[11].edits.length() == 1 &&
+    diags[11].edits[0].replacement == "render" &&
+    diags[11].edits[0].applicability == "maybe",
+    "user typo maybe edit: " + json,
+  )
+  assert_true(str_contains(diags[12].fixit, "define `fn ViewBox::qqq_unknown`") && str_contains(diags[12].fixit, "`render`"), "user unknown lists available: " + diags[12].fixit)
+
+  // Int64 type mismatch uses `an` + literal suffix hint; L_BUILTIN_METHOD_SHADOW catches shadowing trait impls
+  let d25 = "fn f(x : Int64) -> Int64 { x.min(3) }"
+  let (ok25, j25, ds25) = check_one(d25)
+  assert_true(!ok25 && ds25.length() == 1 && str_contains(ds25[0].fixit, "pass an `Int64` value (e.g. `0L`)"), "d25 fixit: " + j25)
+
+  let shadow_src =
+    #|trait MyOrd { fn compare(self : Self, other : Self) -> Int }
+    #|impl MyOrd for Int { fn compare(self : Int, other : Int) -> Int { other - self } }
+    #|trait MyAbs { fn abs(self : Self) -> Self }
+    #|impl MyAbs for Int { fn abs(self : Int) -> Int { self } }
+    #|trait Show { fn to_string(self : Self) -> String }
+    #|impl Show for Int { fn to_string(self : Int) -> String { self.to_string() } }
+    #|impl Show for String { fn to_string(self : String) -> String { self } }
+    #|trait StdOrd { fn compare(self : Self, other : Self) -> Int }
+    #|impl StdOrd for Int64 { fn compare(self : Int64, other : Int64) -> Int { self.compare(other) } }
+    #|trait OkTrait { fn custom_op(self : Self) -> Int }
+    #|impl OkTrait for Int { fn custom_op(self : Int) -> Int { self + 1 } }
+    #|pub fn main() -> Int { (1).custom_op() }
+  let ldiags = lint_source_files_with_imports("shadow_t", ["main.pion"], [shadow_src], [], false)
+  let mut sh_cnt = 0
+  let mut li = 0
+  while li < ldiags.length() {
+    if ldiags[li].code == "L_BUILTIN_METHOD_SHADOW" {
+      sh_cnt = sh_cnt + 1
+    }
+    li = li + 1
+  }
+  assert_true(sh_cnt == 2, "expected 2 L_BUILTIN_METHOD_SHADOW diags (forwarding Show/StdOrd exempt), got " + sh_cnt.to_string())
+}
+
+///|
+test "numeric ord methods: Int/Int8/Int64/UInt/UInt64/Byte/Float/Double min/max/clamp/compare" {
+  // 1. Runtime execution across all 8 numeric types including extreme bounds & NaN
+  let i_min = -2147483647 - 1
+  let i_max = 2147483647
+  assert_true(i_min.min(i_max) == i_min && i_min.max(i_max) == i_max, "Int min/max")
+  assert_true(i_min.compare(i_max) == -1 && i_max.compare(i_min) == 1 && (5).compare(5) == 0, "Int compare overflow-free")
+  assert_true((-5).clamp(0, 10) == 0 && (5).clamp(0, 10) == 5 && (15).clamp(0, 10) == 10, "Int clamp")
+
+  let i8a = (-128).to_int8()
+  let i8b = (127).to_int8()
+  assert_true(i8a.min(i8b) == i8a && i8a.max(i8b) == i8b, "Int8 min/max")
+  assert_true(i8a.compare(i8b) == -1 && i8b.compare(i8a) == 1 && i8a.compare(i8a) == 0, "Int8 compare")
+  assert_true((10).to_int8().clamp((-5).to_int8(), (5).to_int8()) == (5).to_int8(), "Int8 clamp")
+
+  let i64_min = -9223372036854775807L - 1L
+  let i64_max = 9223372036854775807L
+  assert_true(i64_min.min(i64_max) == i64_min && i64_min.max(i64_max) == i64_max, "Int64 min/max")
+  assert_true(i64_min.compare(i64_max) == -1 && i64_max.compare(i64_min) == 1 && 7L.compare(7L) == 0, "Int64 compare")
+  assert_true(100L.clamp(-10L, 10L) == 10L, "Int64 clamp")
+
+  let u0 = 0U
+  let umax = 4294967295U
+  assert_true(u0.min(umax) == u0 && u0.max(umax) == umax, "UInt min/max")
+  assert_true(u0.compare(umax) == -1 && umax.compare(u0) == 1 && 9U.compare(9U) == 0, "UInt compare unsigned")
+  assert_true(3000000000U.clamp(10U, 2000000000U) == 2000000000U, "UInt clamp unsigned")
+
+  let u64_0 = 0UL
+  let u64_max = 18446744073709551615UL
+  assert_true(u64_0.min(u64_max) == u64_0 && u64_0.max(u64_max) == u64_max, "UInt64 min/max")
+  assert_true(u64_0.compare(u64_max) == -1 && u64_max.compare(u64_0) == 1 && 3UL.compare(3UL) == 0, "UInt64 compare unsigned")
+  assert_true(u64_max.clamp(1UL, 99UL) == 99UL, "UInt64 clamp unsigned")
+
+  let b0 = b'\x00'
+  let bff = b'\xFF'
+  assert_true(b0.min(bff) == b0 && b0.max(bff) == bff, "Byte min/max")
+  assert_true(b0.compare(bff) == -1 && bff.compare(b0) == 1 && b'\x7F'.compare(b'\x7F') == 0, "Byte compare")
+  assert_true(b'\xF0'.clamp(b'\x10', b'\x80') == b'\x80', "Byte clamp")
+
+  let dnan = 0.0 / 0.0
+  assert_true((1.5).min(2.5) == 1.5 && (1.5).max(2.5) == 2.5, "Double min/max")
+  assert_true((5.0).clamp(0.0, 3.0) == 3.0 && (-1.0).clamp(0.0, 3.0) == 0.0, "Double clamp")
+  assert_true(dnan.min(1.0).is_nan() && (1.0).min(dnan).is_nan(), "Double min NaN propagation")
+  assert_true(dnan.max(1.0).is_nan() && (1.0).max(dnan).is_nan(), "Double max NaN propagation")
+  assert_true(dnan.clamp(0.0, 1.0).is_nan() && (0.5).clamp(dnan, 1.0).is_nan() && (0.5).clamp(0.0, dnan).is_nan(), "Double clamp NaN")
+
+  let fnan = 0.0f / 0.0f
+  assert_true((1.5f).min(2.5f) == 1.5f && (1.5f).max(2.5f) == 2.5f, "Float min/max")
+  assert_true((5.0f).clamp(0.0f, 3.0f) == 3.0f && (-1.0f).clamp(0.0f, 3.0f) == 0.0f, "Float clamp")
+  assert_true((1.0f).compare(2.0f) == -1 && (2.0f).compare(1.0f) == 1 && (-0.0f).compare(0.0f) == 0, "Float compare")
+  assert_true(fnan.compare(fnan) == 0 && fnan.compare(1.0f) == 1 && (1.0f).compare(fnan) == -1, "Float compare NaN total order")
+  assert_true(fnan.min(1.0f).is_nan() && (1.0f).min(fnan).is_nan() && fnan.clamp(0.0f, 1.0f).is_nan(), "Float NaN propagation")
+
+  // Single-evaluation of receiver and arguments
+  let log : Array[Int] = []
+  let bump = fn(v : Int) -> Int {
+    log.push(v)
+    v
+  }
+  assert_true(bump(7).clamp(bump(1), bump(5)) == 5 && log.length() == 3, "clamp single-eval")
+  assert_true(bump(3).compare(bump(9)) == -1 && log.length() == 5, "compare single-eval")
+
+  // 2. `#verify` rejects unsupported integer min/max/clamp/compare cleanly
+  let vbad =
+    #|#verify
+    #|fn v_int_ord(a : Int, b : Int) -> Int {
+    #|  a.min(b) + a.compare(b)
+    #|}
+  let vj = p35_json(vbad)
+  assert_true(p35_count(vj, "E_VERIFY_UNSUPPORTED") == 2, "#verify rejects Int min/compare: " + vj)
 }

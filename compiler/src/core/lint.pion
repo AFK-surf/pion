@@ -4022,11 +4022,114 @@ fn lint_check_file_lengths_list(
 
 ///|
 // =============================================================================
+// Rule 14: L_BUILTIN_METHOD_SHADOW
+// =============================================================================
+
+///|
+/// Returns true when a trait `impl` method on a built-in type is a pure
+/// identity-preserving forward to the built-in method of the same name
+/// (`self.<name>(p1, ...)` in exact parameter order, or `self` for
+/// `String::to_string`), so direct and generic calls are equivalent by
+/// construction.
+fn lint_is_pure_builtin_forward(target_type : String, md : FnDecl) -> Bool {
+  if md.body.length() != 1 || md.params.length() < 1 {
+    return false
+  }
+  let expr_opt : Option[Expr] = match md.body[0] {
+    SExpr(e, _) => Some(e)
+    SReturn(Some(e), _) => Some(e)
+    _ => None
+  }
+  match expr_opt {
+    None => false
+    Some(e) => {
+      let self_name = md.params[0].name
+      match e {
+        EIdent(v, _) =>
+          target_type == "String" &&
+          md.name == "to_string" &&
+          md.params.length() == 1 &&
+          v == self_name
+        EMethodCall(EIdent(recv_name, _), mname, args, _) => {
+          if recv_name != self_name || mname != md.name || args.length() != md.params.length() - 1 {
+            return false
+          }
+          let mut i = 0
+          while i < args.length() {
+            match args[i] {
+              EIdent(aname, _) =>
+                if aname != md.params[i + 1].name {
+                  return false
+                }
+              _ => return false
+            }
+            i = i + 1
+          }
+          true
+        }
+        _ => false
+      }
+    }
+  }
+}
+
+///|
+fn lint_check_impl_builtin_shadow(
+  tc : TypeChecker,
+  id : ImplDecl,
+  out : Array[Diagnostic],
+) -> Unit {
+  if canon_trait_name(tc, id.trait_name) == "@builtin:Eq" {
+    return
+  }
+  match tc_builtin_ty_by_name(id.target_type) {
+    Some(target_ty) => {
+      let builtins = tc_builtin_method_names(target_ty)
+      let mut mi = 0
+      while mi < id.methods.length() {
+        let md = id.methods[mi]
+        if str_arr_contains(builtins, md.name) && !lint_is_pure_builtin_forward(id.target_type, md) {
+          out.push(
+            diag_new(
+              md.span,
+              "L_BUILTIN_METHOD_SHADOW",
+              "trait `impl " +
+              id.trait_name +
+              " for " +
+              id.target_type +
+              "` method `" +
+              md.name +
+              "` is shadowed by built-in `" +
+              id.target_type +
+              "::" +
+              md.name +
+              "` on direct calls",
+              "trait method name not colliding with built-in `" + id.target_type + "` methods",
+              id.target_type + "::" + md.name,
+              "rename trait method `" +
+              md.name +
+              "` so direct calls on `" +
+              id.target_type +
+              "` and generic `[T : " +
+              id.trait_name +
+              "]` calls resolve consistently",
+            ),
+          )
+        }
+        mi = mi + 1
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+// =============================================================================
 // Public Entry Points
 // =============================================================================
 
 ///|
-/// Runs all 13 mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
+/// Runs all 14 mandatory lint rules (`L_*`) on a type-checked package (`pkg`, `tc`).
 /// `raw_sources` maps each file path to its original on-disk source (without any
 /// injected `#![verify]` suffix). `extra_import_files` holds parsed `SourceFile`s
 /// for any additional `.pion` files in the same package (e.g. inactive `[targets]`
@@ -4073,6 +4176,7 @@ pub fn lint_package_full(
         DExternFn(ef) => lint_check_extern_fn_decl(tc, has_target_rules, ef, raw_sources, idx_cache, out)
         DTrait(_) => ()
         DImpl(id) => {
+          lint_check_impl_builtin_shadow(tc, id, out)
           let mut mi = 0
           while mi < id.methods.length() {
             lint_check_fn_decl(tc, has_target_rules, id.methods[mi], raw_sources, idx_cache, out)
