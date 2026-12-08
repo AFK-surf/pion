@@ -154,8 +154,8 @@ def lang_run_test(lang, src, workdir):
         d = src
         rc, so, se, ms = run([PIONC2, "run", d], d)
         runr = {"rc": rc, "stdout": so, "stderr": se, "ms": ms}
-        # One workspace-wide `pionc2 test` covers every local package (P17-B).
-        trc, tso, tse, tms = run([PIONC2, "test", "--json", d], d)
+        # `--deps` tests every local path-dependency package in one pass (SPEC §5.3).
+        trc, tso, tse, tms = run([PIONC2, "test", "--deps", "--json", d], d)
         passed = failed = 0
         ok = trc == 0
         try:
@@ -609,9 +609,9 @@ def cmd_dim2(args):
 T06 = os.path.join(AE, "tasks", "t06_multi_pkg_refactor")
 
 TEST_CMDS = {
-    # `pionc2 test <workspace>` runs every local package's tests in one report, like
-    # cargo --workspace / go ./... / moon test.
-    "pion": lambda d: [PIONC2, "test", "--json", d],
+    # `pionc2 test --deps` runs the root package plus its local path-dependency packages
+    # in one report, matching cargo --workspace / go ./... / moon test (SPEC §5.3).
+    "pion": lambda d: [PIONC2, "test", "--deps", "--json", d],
     "moonbit": lambda d: ["moon", "test", "--target", "native"],
     "rust": lambda d: ["cargo", "test", "-q", "--offline", "--workspace"],
     "go": lambda d: ["go", "test", "./..."],
@@ -623,11 +623,28 @@ CHECK3_CMDS = {
     "go": lambda d: ["go", "vet", "./..."],
 }
 TEST_CMD_TEXT = {
-    "pion": "pionc2 test --json <dir>",
+    "pion": "pionc2 test --deps --json <dir>",
     "moonbit": "moon test --target native",
     "rust": "cargo test -q --offline --workspace",
     "go": "go test ./...",
 }
+
+def t06_test_pkg_count(lang, out):
+    """Number of t06 packages/tests verified in dim3 output (expect 3 across all 4 langs)."""
+    if lang == "pion":
+        try:
+            j = json.loads(out.strip().splitlines()[-1])
+            return len(j.get("tests", [])) if j.get("deps_skipped", 0) == 0 else -1
+        except (ValueError, IndexError):
+            return 0
+    if lang == "moonbit":
+        m = re.search(r"Total tests:\s*(\d+),\s*passed:\s*(\d+),\s*failed:\s*0", out)
+        return int(m.group(2)) if m else 0
+    if lang == "rust":
+        return sum(int(x) for x in re.findall(r"test result: ok\.\s+(\d+)\s+passed", out))
+    if lang == "go":
+        return len(re.findall(r"^ok\s+", out, re.M))
+    return 0
 
 EDIT_MARK = {"body": "AE_EDIT_BODY", "iface": "AE_EDIT_IFACE"}
 
@@ -674,6 +691,7 @@ def du_bytes(path):
 
 def cmd_dim3(args):
     runs = args.runs
+    nonce_base = (int(time.time()) % 90000) + 10000
     res = {"project": "tasks/t06_multi_pkg_refactor", "test_commands": TEST_CMD_TEXT, "loadavg_start": loadavg()}
 
     # 3.1 edit -> test loop (body-only edit and exported-interface edit)
@@ -681,32 +699,42 @@ def cmd_dim3(args):
     for lang in LANGS:
         d = fresh_copy(os.path.join(T06, lang), os.path.join(WORK, "dim3", "loop", lang))
         env = dict(ENV)
+        # Stamp a never-seen-before body edit so cold builds emit fresh binaries
+        # (avoiding macOS Mach-O first-launch cache hits from dim1 across all languages).
+        cold_hits = apply_edit(d, EDIT_MARK["body"], nonce_base)
         # cold = fresh copy *and* fresh global caches (Pion CAS, Go build/test cache)
         for c in ("pioncas", "gocache"):
             shutil.rmtree(os.path.join(WORK, "dim3", "loop", c), ignore_errors=True)
         env["PION_CACHE_DIR"] = os.path.join(WORK, "dim3", "loop", "pioncas")
         env["GOCACHE"] = os.path.join(WORK, "dim3", "loop", "gocache")
         rc, so, se, cold_ms = run(TEST_CMDS[lang](d), d, env=env)
-        entry = {"cold_test_ms": round(cold_ms, 1), "cold_ok": rc == 0}
+        cold_n = t06_test_pkg_count(lang, so + se)
+        entry = {
+            "cold_test_ms": round(cold_ms, 1),
+            "cold_ok": rc == 0 and cold_hits > 0 and cold_n == 3,
+            "cold_tests_counted": cold_n,
+            "loadavg_after_cold": loadavg(),
+        }
         for kind in ("body", "iface"):
             samples = []
             ok = True
             for i in range(runs + 1):
-                hits = apply_edit(d, EDIT_MARK[kind], 1000 * (1 if kind == "body" else 2) + i)
+                hits = apply_edit(d, EDIT_MARK[kind], nonce_base + 1000 * (1 if kind == "body" else 2) + i)
                 if hits == 0:
                     ok = False
                 rc, so, se, ms = run(TEST_CMDS[lang](d), d, env=env)
-                if rc != 0:
+                n_cnt = t06_test_pkg_count(lang, so + se)
+                if rc != 0 or n_cnt != 3:
                     ok = False
-                    entry[kind + "_fail_tail"] = (so + se)[-2000:]
+                    entry[kind + "_fail_tail"] = ("counted=%d\n" % n_cnt) + (so + se)[-2000:]
                 if i > 0:
                     samples.append(ms)
             entry[kind + "_edit"] = dict(median_stats(samples), ok=ok)
             entry[kind + "_last_output"] = (so + se)[-400:]
         loop[lang] = entry
-        print("[dim3] loop %-7s cold=%.0fms body=%.0fms iface=%.0fms ok=%s/%s" % (
-            lang, cold_ms, entry["body_edit"]["median_ms"], entry["iface_edit"]["median_ms"],
-            entry["body_edit"]["ok"], entry["iface_edit"]["ok"]), flush=True)
+        print("[dim3] loop %-7s cold=%.0fms(n=%d) body=%.0fms iface=%.0fms ok=%s/%s/%s" % (
+            lang, cold_ms, cold_n, entry["body_edit"]["median_ms"], entry["iface_edit"]["median_ms"],
+            entry["cold_ok"], entry["body_edit"]["ok"], entry["iface_edit"]["ok"]), flush=True)
     res["edit_test_loop"] = loop
 
     # 3.2 API exploration token cost
@@ -775,6 +803,8 @@ def cmd_dim3(args):
     for lang in LANGS:
         walls = []
         last = None
+        all_runs_ok = True
+        load_before = loadavg()
         for i in range(runs + 1):
             base = os.path.join(WORK, "dim3", "wt", lang)
             if os.path.exists(base):
@@ -784,6 +814,11 @@ def cmd_dim3(args):
             env["PION_CACHE_DIR"] = os.path.join(base, "_global_pioncas")
             env["GOCACHE"] = os.path.join(base, "_global_gocache")
             wts = [fresh_copy(os.path.join(T06, lang), os.path.join(base, "wt%d" % k)) for k in range(5)]
+            # Stamp the same iteration-unique body nonce across all 5 worktrees so they still
+            # share one global cache per iteration, while every iteration builds never-launched binaries.
+            for w in wts:
+                if apply_edit(w, EDIT_MARK["body"], nonce_base + 5000 + i) == 0:
+                    all_runs_ok = False
             src_bytes = du_bytes(wts[0])
             t0 = time.perf_counter()
             procs = []
@@ -795,14 +830,21 @@ def cmd_dim3(args):
             outs = [p.communicate()[0].decode("utf-8", "replace") for p in procs]
             wall = (time.perf_counter() - t0) * 1000.0
             rcs = [p.returncode for p in procs]
+            counts = [t06_test_pkg_count(lang, o) for o in outs]
+            if not (all(r == 0 for r in rcs) and all(c == 3 for c in counts)):
+                all_runs_ok = False
             in_tree = [du_bytes(w) - src_bytes for w in wts]
             glob = du_bytes(env["PION_CACHE_DIR"]) + du_bytes(env["GOCACHE"])
-            last = {"rcs": rcs, "in_tree_bytes": in_tree, "global_cache_bytes": glob, "sample": outs[0][-600:],
-                    "fail_tail": [o[-1500:] for o, r in zip(outs, rcs) if r != 0][:1]}
+            last = {"rcs": rcs, "counts": counts, "in_tree_bytes": in_tree, "global_cache_bytes": glob,
+                    "sample": outs[0][-600:],
+                    "fail_tail": [o[-1500:] for o, r, c in zip(outs, rcs, counts) if r != 0 or c != 3][:1]}
             if i > 0:
                 walls.append(wall)
         e = dict(median_stats(walls))
-        e["all_ok"] = all(r == 0 for r in last["rcs"])
+        e["all_ok"] = all_runs_ok
+        e["tests_counted_per_wt"] = last["counts"]
+        e["loadavg_before"] = load_before
+        e["loadavg_after"] = loadavg()
         e["in_tree_bytes_total"] = sum(last["in_tree_bytes"])
         e["in_tree_mb_total"] = round(sum(last["in_tree_bytes"]) / 1048576.0, 2)
         e["global_cache_mb"] = round(last["global_cache_bytes"] / 1048576.0, 2)
@@ -810,13 +852,14 @@ def cmd_dim3(args):
         if not e["all_ok"]:
             e["fail_tail"] = last["fail_tail"]
         conc[lang] = e
-        print("[dim3] 5wt %-7s wall=%.0fms in_tree=%.2fMB global=%.2fMB ok=%s" % (
-            lang, e["median_ms"], e["in_tree_mb_total"], e["global_cache_mb"], e["all_ok"]), flush=True)
+        print("[dim3] 5wt %-7s wall=%.0fms in_tree=%.2fMB global=%.2fMB counts=%s ok=%s load=%s->%s" % (
+            lang, e["median_ms"], e["in_tree_mb_total"], e["global_cache_mb"], e["tests_counted_per_wt"],
+            e["all_ok"], load_before[0], e["loadavg_after"][0]), flush=True)
         shutil.rmtree(os.path.join(WORK, "dim3", "wt", lang), ignore_errors=True)
     res["concurrent_worktrees"] = conc
     res["loadavg_end"] = loadavg()
     write_json(os.path.join(OUT, "dim3.json"), res)
-    ok = all(v["body_edit"]["ok"] and v["iface_edit"]["ok"] for v in loop.values()) and \
+    ok = all(v["cold_ok"] and v["body_edit"]["ok"] and v["iface_edit"]["ok"] for v in loop.values()) and \
         all(v["all_ok"] for v in conc.values()) and all(v["api_ok"] for v in explore.values())
     print("[dim3] gate %s" % ("PASS" if ok else "FAIL"), flush=True)
     return 0 if ok else 1
