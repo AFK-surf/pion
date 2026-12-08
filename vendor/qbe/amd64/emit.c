@@ -820,42 +820,6 @@ emitblk(Blk *b, E *e)
 		free(dead);
 }
 
-static int
-amd64_emit_ref_no_reloc(Ref r, Fn *fn)
-{
-	if (rtype(r) == RCon)
-		return fn->con[r.val].type == CBits;
-	if (rtype(r) == RMem)
-		return fn->mem[r.val].offset.type != CAddr;
-	return 1;
-}
-
-static int
-amd64_emit_is_threaded_jtbl(Blk *h, Fn *fn)
-{
-	if (!h || h->jmp.type != Jjtbl || h->njtbl < 64)
-		return 0;
-	uint real = 0;
-	for (uint n = 0; n < h->nins; n++) {
-		Ins *i = &h->ins[n];
-		int op = i->op;
-		if (op == Onop || op == Odbgloc)
-			continue;
-		if (++real > 6)
-			return 0;
-		if (KBASE(i->cls) != 0)
-			return 0;
-		int ok = isload(op) || op == Ocopy || op == Oand || op == Oshl
-			|| op == Oshr || op == Osar || op == Oadd || op == Osub
-			|| (op >= Oextsb && op <= Oextuw);
-		if (!ok)
-			return 0;
-		if (!amd64_emit_ref_no_reloc(i->arg[0], fn) || !amd64_emit_ref_no_reloc(i->arg[1], fn))
-			return 0;
-	}
-	return 1;
-}
-
 static void
 emitjtbl(Blk *b, int id0, E *e, int emit_table)
 {
@@ -996,10 +960,8 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 			fputs("\tret\n", f);
 			break;
 		case Jjmp: {
-			Blk *ht = b->s1;
-			for (int hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
-				ht = ht->s1;
-			if (b->s1 != b->link && ht != b && amd64_emit_is_threaded_jtbl(ht, fn)) {
+			Blk *ht = qbe_threaded_jtbl_target(b, fn);
+			if (ht) {
 				for (uint hn = 0; hn < ht->nins; hn++) {
 					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
 						continue;
@@ -1281,10 +1243,8 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 			winabi_epilogue(fn, e);
 			break;
 		case Jjmp: {
-			Blk *ht = b->s1;
-			for (int hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
-				ht = ht->s1;
-			if (b->s1 != b->link && ht != b && amd64_emit_is_threaded_jtbl(ht, fn)) {
+			Blk *ht = qbe_threaded_jtbl_target(b, fn);
+			if (ht) {
 				for (uint hn = 0; hn < ht->nins; hn++) {
 					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
 						continue;

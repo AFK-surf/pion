@@ -695,3 +695,53 @@ void amd64_coff_begin(void);
 void amd64_coff_dat(Dat *);
 void amd64_coff_fn(Fn *);
 void amd64_coff_finish(FILE *);
+
+/* Shared-table threaded Jjtbl dispatch predicate used by all amd64/arm64 emitters. */
+static inline int
+qbe_ref_no_reloc(Ref r, const Fn *fn)
+{
+	if (rtype(r) == RCon)
+		return fn->con[r.val].type == CBits;
+	if (rtype(r) == RMem)
+		return fn->mem[r.val].offset.type != CAddr;
+	return 1;
+}
+
+static inline int
+qbe_is_threaded_jtbl(const Blk *h, const Fn *fn)
+{
+	if (!h || h->jmp.type != Jjtbl || h->njtbl < 64)
+		return 0;
+	uint real = 0;
+	for (uint n = 0; n < h->nins; n++) {
+		const Ins *i = &h->ins[n];
+		int op = i->op;
+		if (op == Onop || op == Odbgloc)
+			continue;
+		if (++real > 6)
+			return 0;
+		if (KBASE(i->cls) != 0)
+			return 0;
+		int ok = isload(op) || op == Ocopy || op == Oand || op == Oshl
+			|| op == Oshr || op == Osar || op == Oadd || op == Osub
+			|| (op >= Oextsb && op <= Oextuw);
+		if (!ok)
+			return 0;
+		if (!qbe_ref_no_reloc(i->arg[0], fn) || !qbe_ref_no_reloc(i->arg[1], fn))
+			return 0;
+	}
+	return 1;
+}
+
+static inline Blk *
+qbe_threaded_jtbl_target(const Blk *b, const Fn *fn)
+{
+	if (b->jmp.type != Jjmp || b->s1 == b->link)
+		return 0;
+	Blk *ht = b->s1;
+	for (int hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
+		ht = ht->s1;
+	if (ht != b && qbe_is_threaded_jtbl(ht, fn))
+		return ht;
+	return 0;
+}

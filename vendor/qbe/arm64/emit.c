@@ -1182,55 +1182,6 @@ sat_mul_u64(uint64_t a, uint64_t b)
 	return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
 }
 
-static int
-arm64_emit_ref_no_reloc(Ref r, Fn *fn)
-{
-	if (rtype(r) == RCon)
-		return fn->con[r.val].type == CBits;
-	if (rtype(r) == RMem)
-		return fn->mem[r.val].offset.type != CAddr;
-	return 1;
-}
-
-static int
-arm64_emit_is_threaded_jtbl(Blk *h, Fn *fn)
-{
-	if (!h || h->jmp.type != Jjtbl || h->njtbl < 64)
-		return 0;
-	uint real = 0;
-	for (uint n = 0; n < h->nins; n++) {
-		Ins *i = &h->ins[n];
-		int op = i->op;
-		if (op == Onop || op == Odbgloc)
-			continue;
-		if (++real > 6)
-			return 0;
-		if (KBASE(i->cls) != 0)
-			return 0;
-		int ok = isload(op) || op == Ocopy || op == Oand || op == Oshl
-			|| op == Oshr || op == Osar || op == Oadd || op == Osub
-			|| (op >= Oextsb && op <= Oextuw);
-		if (!ok)
-			return 0;
-		if (!arm64_emit_ref_no_reloc(i->arg[0], fn) || !arm64_emit_ref_no_reloc(i->arg[1], fn))
-			return 0;
-	}
-	return 1;
-}
-
-static Blk *
-arm64_emit_threaded_target(Blk *b, Fn *fn)
-{
-	if (b->jmp.type != Jjmp || b->s1 == b->link)
-		return 0;
-	Blk *ht = b->s1;
-	for (int hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
-		ht = ht->s1;
-	if (ht != b && arm64_emit_is_threaded_jtbl(ht, fn))
-		return ht;
-	return 0;
-}
-
 static uint64_t
 arm64_est_fn_bytes(Fn *fn)
 {
@@ -1251,7 +1202,7 @@ arm64_est_fn_bytes(Fn *fn)
 		if (b->jmp.type == Jjtbl) {
 			est = sat_add_u64(est, sat_mul_u64((uint64_t)b->njtbl, 4));
 		} else if (b->jmp.type == Jjmp) {
-			Blk *ht = arm64_emit_threaded_target(b, fn);
+			Blk *ht = qbe_threaded_jtbl_target(b, fn);
 			if (ht)
 				est = sat_add_u64(est, sat_add_u64(40, sat_mul_u64((uint64_t)ht->nins, 40)));
 		}
@@ -1631,7 +1582,8 @@ Body:
 				}
 			}
 			int next_w32 = w32_def_reg(i, last_w32);
-			emitins(i, e);
+			Ins tmp = *i;
+			emitins(&tmp, e);
 			last_w32 = next_w32;
 		}
 		lbl = 1;
@@ -1708,12 +1660,13 @@ Body:
 			fprintf(e->f, "\tret\n");
 			break;
 		case Jjmp: {
-			Blk *ht = !far ? arm64_emit_threaded_target(b, fn) : 0;
+			Blk *ht = !far ? qbe_threaded_jtbl_target(b, fn) : 0;
 			if (ht) {
 				for (uint hn = 0; hn < ht->nins; hn++) {
 					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
 						continue;
-					emitins(&ht->ins[hn], e);
+					Ins tmp = ht->ins[hn];
+					emitins(&tmp, e);
 				}
 				arm64_emit_jtbl(ht, id0, far, e, 0);
 				break;

@@ -1053,42 +1053,6 @@ me_add_adrfixup(ME *e, uint32_t pc_off, uint32_t owner_bid)
 	f->owner_bid = owner_bid;
 }
 
-static int
-arm64_macho_ref_no_reloc(Ref r, Fn *fn)
-{
-	if (rtype(r) == RCon)
-		return fn->con[r.val].type == CBits;
-	if (rtype(r) == RMem)
-		return fn->mem[r.val].offset.type != CAddr;
-	return 1;
-}
-
-static int
-arm64_macho_is_threaded_jtbl(Blk *h, Fn *fn)
-{
-	if (!h || h->jmp.type != Jjtbl || h->njtbl < 64)
-		return 0;
-	uint real = 0;
-	for (uint n = 0; n < h->nins; n++) {
-		Ins *i = &h->ins[n];
-		int op = i->op;
-		if (op == Onop || op == Odbgloc)
-			continue;
-		if (++real > 6)
-			return 0;
-		if (KBASE(i->cls) != 0)
-			return 0;
-		int ok = isload(op) || op == Ocopy || op == Oand || op == Oshl
-			|| op == Oshr || op == Osar || op == Oadd || op == Osub
-			|| (op >= Oextsb && op <= Oextuw);
-		if (!ok)
-			return 0;
-		if (!arm64_macho_ref_no_reloc(i->arg[0], fn) || !arm64_macho_ref_no_reloc(i->arg[1], fn))
-			return 0;
-	}
-	return 1;
-}
-
 static void
 me_add_fixup(ME *e, uint32_t pc_off, uint32_t target_bid, uint32_t base, uint8_t is_imm19)
 {
@@ -2511,6 +2475,47 @@ coff_emit_fn_seh(ME *e, int text_sec)
 	}
 }
 
+static void
+me_emit_jtbl_dispatch(Blk *b, ME *e, int is_owner)
+{
+	uint32_t idx;
+	if (rtype(b->jmp.arg) == RSlot) {
+		Ins li = { .op = Oload, .cls = Kw, .to = TMP(IP0), .arg = { b->jmp.arg, R } };
+		me_emitins(&li, e);
+		idx = greg(IP0);
+	} else {
+		assert(isreg(b->jmp.arg));
+		idx = greg(b->jmp.arg.val);
+	}
+	if (b->njtbl <= 4095) {
+		/* cmp w<idx>, #njtbl (subs wzr, w<idx>, #njtbl) */
+		emit_u32(0x7100001fu | (b->njtbl << 10) | (idx << 5));
+	} else if (b->njtbl <= 65535) {
+		enc_movz(0, 17, (uint16_t)b->njtbl, 0);
+		/* cmp w<idx>, w17 (subs wzr, w<idx>, w17) */
+		emit_u32(0x6b11001fu | (idx << 5));
+	} else {
+		enc_movz(0, 17, (uint16_t)(b->njtbl & 0xffffu), 0);
+		enc_movk(0, 17, (uint16_t)(b->njtbl >> 16), 1);
+		emit_u32(0x6b11001fu | (idx << 5));
+	}
+	/* b.hs <s1> (cond 0x2 = CS/HS) */
+	me_condbr(e, 0x54000002u, b->s1->id);
+	if (is_owner) {
+		/* adr x17, .+16 */
+		emit_u32(0x10000091u);
+	} else {
+		me_add_adrfixup(e, text_pos(), b->id);
+		emit_u32(0x10000011u); /* adr x17, placeholder */
+	}
+	/* ldrsw x16, [x17, w<idx>, uxtw #2] */
+	emit_u32(0xb8a05a30u | (idx << 16));
+	/* add x17, x17, x16 */
+	emit_u32(0x8b100231u);
+	/* br x17 */
+	emit_u32(0xd61f0220u);
+}
+
 static int
 arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 {
@@ -2902,40 +2907,15 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 			break;
 		}
 		case Jjmp: {
-			Blk *ht = b->s1;
-			for (int hop = 0; hop < 3 && ht && ht->nins == 0 && ht->jmp.type == Jjmp && ht->s1 != ht; hop++)
-				ht = ht->s1;
-			if (!far && b->s1 != b->link && ht != b && arm64_macho_is_threaded_jtbl(ht, fn)) {
+			Blk *ht = !far ? qbe_threaded_jtbl_target(b, fn) : 0;
+			if (ht) {
 				for (uint hn = 0; hn < ht->nins; hn++) {
 					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
 						continue;
-					me_emitins(&ht->ins[hn], &e);
+					Ins tmp = ht->ins[hn];
+					me_emitins(&tmp, &e);
 				}
-				uint32_t idx;
-				if (rtype(ht->jmp.arg) == RSlot) {
-					Ins li = { .op = Oload, .cls = Kw, .to = TMP(IP0), .arg = { ht->jmp.arg, R } };
-					me_emitins(&li, &e);
-					idx = greg(IP0);
-				} else {
-					assert(isreg(ht->jmp.arg));
-					idx = greg(ht->jmp.arg.val);
-				}
-				if (ht->njtbl <= 4095) {
-					emit_u32(0x7100001fu | (ht->njtbl << 10) | (idx << 5));
-				} else if (ht->njtbl <= 65535) {
-					enc_movz(0, 17, (uint16_t)ht->njtbl, 0);
-					emit_u32(0x6b11001fu | (idx << 5));
-				} else {
-					enc_movz(0, 17, (uint16_t)(ht->njtbl & 0xffffu), 0);
-					enc_movk(0, 17, (uint16_t)(ht->njtbl >> 16), 1);
-					emit_u32(0x6b11001fu | (idx << 5));
-				}
-				me_condbr(&e, 0x54000002u, ht->s1->id);
-				me_add_adrfixup(&e, text_pos(), ht->id);
-				emit_u32(0x10000011u); /* adr x17, placeholder */
-				emit_u32(0xb8a05a30u | (idx << 16));
-				emit_u32(0x8b100231u);
-				emit_u32(0xd61f0220u);
+				me_emit_jtbl_dispatch(ht, &e, 0);
 				break;
 			}
 			if (b->s1 != b->link) {
@@ -2945,37 +2925,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 			break;
 		}
 		case Jjtbl: {
-			uint32_t idx;
-			if (rtype(b->jmp.arg) == RSlot) {
-				Ins li = { .op = Oload, .cls = Kw, .to = TMP(IP0), .arg = { b->jmp.arg, R } };
-				me_emitins(&li, &e);
-				idx = greg(IP0);
-			} else {
-				assert(isreg(b->jmp.arg));
-				idx = greg(b->jmp.arg.val);
-			}
-			if (b->njtbl <= 4095) {
-				/* cmp w<idx>, #njtbl (subs wzr, w<idx>, #njtbl) */
-				emit_u32(0x7100001fu | (b->njtbl << 10) | (idx << 5));
-			} else if (b->njtbl <= 65535) {
-				enc_movz(0, 17, (uint16_t)b->njtbl, 0);
-				/* cmp w<idx>, w17 (subs wzr, w<idx>, w17) */
-				emit_u32(0x6b11001fu | (idx << 5));
-			} else {
-				enc_movz(0, 17, (uint16_t)(b->njtbl & 0xffffu), 0);
-				enc_movk(0, 17, (uint16_t)(b->njtbl >> 16), 1);
-				emit_u32(0x6b11001fu | (idx << 5));
-			}
-			/* b.hs <s1> (cond 0x2 = CS/HS) */
-			me_condbr(&e, 0x54000002u, b->s1->id);
-			/* adr x17, .+16 */
-			emit_u32(0x10000091u);
-			/* ldrsw x16, [x17, w<idx>, uxtw #2] */
-			emit_u32(0xb8a05a30u | (idx << 16));
-			/* add x17, x17, x16 */
-			emit_u32(0x8b100231u);
-			/* br x17 */
-			emit_u32(0xd61f0220u);
+			me_emit_jtbl_dispatch(b, &e, 1);
 			uint32_t tbl_base = text_pos();
 			jtbl_base[b->id] = tbl_base;
 			jtbl_has_base[b->id] = 1;
