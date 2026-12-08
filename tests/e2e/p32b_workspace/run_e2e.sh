@@ -793,11 +793,11 @@ p_new = os.path.join(tmp, "zero_pkg_new.elf")
 # New binary: `models__11223344` gains a 31 B function while runner grows by 7 B (total +38 B).
 with open(p_old, "wb") as f:
     f.write(make_elf([
-        ("pion_pkg_runner_impl_0_0P4_Area_N27_models_u_u11223344_c_cBoxed_M4_area", 0x0, 20, 1),
+        ("pion_pkg_runner_impl_0_0P4_Area_N31_models_u_u11223344_x3a_x3aBoxed_M4_area", 0x0, 20, 1),
     ]))
 with open(p_new, "wb") as f:
     f.write(make_elf([
-        ("pion_pkg_runner_impl_0_0P4_Area_N27_models_u_u11223344_c_cBoxed_M4_area", 0x0, 27, 1),
+        ("pion_pkg_runner_impl_0_0P4_Area_N31_models_u_u11223344_x3a_x3aBoxed_M4_area", 0x0, 27, 1),
         ("pion_pkg_0L18_models_u_u11223344_fn_helper", 0x40, 31, 1),
     ]))
 r_old = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_old, "--json"]))
