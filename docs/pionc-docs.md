@@ -226,6 +226,7 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### fmt | - | - | pionc fmt
 
 ### test | - | §5.3 | pionc test
+`--no-run [-o <out>]` builds test binaries and prints paths + ordered test names (`--json`) without running tests.
 
 ### doc | - | §5.4 | pionc doc
 
@@ -249,6 +250,7 @@ Reuse registry packages before writing parsers or codecs.
 ### doctor | - | - | pionc doctor
 
 ### cache | - | §6 | pionc cache
+`$PION_CACHE_DIR` holds build CAS; `$PION_DEP_CACHE_DIR` (or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`) decouples git/registry dependency downloads from build CAS.
 
 ### clean | - | §6 | pionc clean
 
