@@ -20,12 +20,15 @@
 
 ///|
 struct RxCtx {
-  tc : TypeChecker
+  tc : Option[TypeChecker]
   /// File import alias -> imported package that declares re-exports.
   pkgs : Map[String, ImportedPkg]
   /// File import alias -> imported package shadowed by a sibling file's import
   /// of the same alias (`file_import_aliases[f.path][al] != import_aliases[al]`).
   alias_pkgs : Map[String, ImportedPkg]
+  /// Pure alias rename map (`old_alias -> new_alias`) used when emitting a
+  /// single-file `.pionstub` for a package with colliding file-local aliases.
+  rename_aliases : Map[String, String]
   mut hits : Int
 }
 
@@ -294,7 +297,7 @@ fn tc_rewrite_reexport_refs(tc : TypeChecker, pkg : Package) -> Unit {
       continue
     }
     let base = if f.src_decls.length() > 0 { f.src_decls } else { f.decls }
-    let ctx = RxCtx::{ tc: tc, pkgs: pkgs, alias_pkgs: alias_pkgs, hits: 0 }
+    let ctx = RxCtx::{ tc: Some(tc), pkgs: pkgs, alias_pkgs: alias_pkgs, rename_aliases: Map([]), hits: 0 }
     let out : Array[Decl] = []
     let mut di = 0
     while di < base.length() {
@@ -364,6 +367,27 @@ pub fn source_view_pkg(pkg : Package) -> Package {
   Package::{ name: pkg.name, files: files }
 }
 
+/// Rewrites file-local import alias prefixes in `f.decls` according to `renames`
+/// (`old_alias -> new_alias`) without mutating `f` in place. Used by
+/// `emit_pion_stub_checked_impl` so sibling files binding the same alias to
+/// different packages never collide inside a single-file `.pionstub`.
+fn rx_rewrite_file_aliases(f : SourceFile, renames : Map[String, String]) -> SourceFile {
+  if renames.length() == 0 {
+    return f
+  }
+  let ctx = RxCtx::{ tc: None, pkgs: Map([]), alias_pkgs: Map([]), rename_aliases: renames, hits: 0 }
+  let out : Array[Decl] = []
+  let mut di = 0
+  while di < f.decls.length() {
+    out.push(rx_decl(ctx, f.decls[di]))
+    di = di + 1
+  }
+  if ctx.hits == 0 {
+    return f
+  }
+  SourceFile::{ ..f, decls: out }
+}
+
 ///|
 fn rx_lookup(ctx : RxCtx, alias_name : String, sym : String) -> Option[ReexportTarget] {
   match ctx.pkgs.get(alias_name) {
@@ -394,12 +418,24 @@ fn rx_type_name(ctx : RxCtx, name : String, sp : Span, check_priv : Bool) -> Str
       }
     None => ()
   }
+  match ctx.rename_aliases.get(qp.prefix) {
+    Some(new_al) => {
+      ctx.hits = ctx.hits + 1
+      return new_al + "::" + qp.name
+    }
+    None => ()
+  }
   match ctx.alias_pkgs.get(qp.prefix) {
     Some(ip) => {
       if check_priv {
-        let (kind, is_pub, decl_sp) = rx_kind_of_target(ip, qp.name)
-        if (kind == "struct" || kind == "enum" || kind == "trait") && !is_pub {
-          emit_private_err_at(ctx.tc, sp, kind, ip.name, qp.name, decl_sp, ip.tc.from_stub)
+        match ctx.tc {
+          Some(tc) => {
+            let (kind, is_pub, decl_sp) = rx_kind_of_target(ip, qp.name)
+            if (kind == "struct" || kind == "enum" || kind == "trait") && !is_pub {
+              emit_private_err_at(tc, sp, kind, ip.name, qp.name, decl_sp, ip.tc.from_stub)
+            }
+          }
+          None => ()
         }
       }
       ctx.hits = ctx.hits + 1
@@ -604,11 +640,23 @@ fn rx_pat(ctx : RxCtx, p : Pattern) -> Pattern {
             }
           None => ()
         }
+        match ctx.rename_aliases.get(en) {
+          Some(new_al) => {
+            ctx.hits = ctx.hits + 1
+            return PVariant(new_al, vn, qs, false, sp)
+          }
+          None => ()
+        }
         match ctx.alias_pkgs.get(en) {
           Some(ip) => {
-            let (kind, is_pub, decl_sp) = rx_kind_of_target(ip, vn)
-            if kind == "const" && !is_pub {
-              emit_private_err_at(ctx.tc, sp, "let", ip.name, vn, decl_sp, ip.tc.from_stub)
+            match ctx.tc {
+              Some(tc) => {
+                let (kind, is_pub, decl_sp) = rx_kind_of_target(ip, vn)
+                if kind == "const" && !is_pub {
+                  emit_private_err_at(tc, sp, "let", ip.name, vn, decl_sp, ip.tc.from_stub)
+                }
+              }
+              None => ()
             }
             ctx.hits = ctx.hits + 1
             return PVariant("@canon:" + ip.name, vn, qs, false, sp)
@@ -646,6 +694,13 @@ fn rx_path(ctx : RxCtx, qual : String, mem : String, sp : Span) -> Expr {
         ctx.hits = ctx.hits + 1
         return EPath("@canon:" + t.pkg, t.name, sp)
       }
+    None => ()
+  }
+  match ctx.rename_aliases.get(qual) {
+    Some(new_al) => {
+      ctx.hits = ctx.hits + 1
+      return EPath(new_al, mem, sp)
+    }
     None => ()
   }
   match ctx.alias_pkgs.get(qual) {

@@ -140,19 +140,34 @@ mk_pkg pb ""
 printf '///|\npub struct T {\n  pub tag : String\n  pub y : Int\n}\n\n///|\npub fn shared() -> Int {\n  222\n}\n\n///|\npub fn compute(x : Int) -> String {\n  x.to_string()\n}\n' > "$P/pb/src/lib.pion"
 DEPS='\n[dependencies]\npa = { path = "../pa" }\npb = { path = "../pb" }\n'
 mk_pkg multi "$DEPS"
-printf 'import "pa" as dep\n\npub use dep::shared as from_a\n\n///|\npub fn use_a(t : dep::T) -> Int {\n  t.x + dep::shared()\n}\n\n///|\npub fn wrap_a[U](u : U) -> Int {\n  let _ = u\n  dep::shared()\n}\n' > "$P/multi/src/a.pion"
-printf 'import "pb" as dep\n\npub use dep::shared as from_b\n\n///|\npub fn use_b(t : dep::T) -> String {\n  t.tag + ":" + (t.y + dep::shared()).to_string()\n}\n\n///|\npub fn wrap_b[U](u : U) -> Int {\n  let _ = u\n  dep::shared()\n}\n' > "$P/multi/src/b.pion"
+printf 'import "pa" as dep\n\npub use dep::shared as from_a\n\n///|\npub fn use_a(t : dep::T) -> Int {\n  t.x + dep::shared()\n}\n\n///|\npub fn wrap_a[U](u : U) -> Int {\n  let _ = u\n  dep::shared()\n}\n\n///|\npub fn m1() -> Int {\n  1\n}\n\n///|\npub fn m2() -> Int {\n  2\n}\n' > "$P/multi/src/a.pion"
+printf 'import "pb" as dep\n\npub use dep::shared as from_b\n\n///|\npub fn use_b(t : dep::T) -> String {\n  t.tag + ":" + (t.y + dep::shared()).to_string()\n}\n\n///|\npub fn wrap_b[U](u : U) -> Int {\n  let _ = u\n  dep::shared()\n}\n\n///|\npub fn m3() -> Int {\n  3\n}\n\n///|\npub fn m4() -> Int {\n  4\n}\n' > "$P/multi/src/b.pion"
 mk_pkg multi_app '\n[dependencies]\npa = { path = "../pa" }\npb = { path = "../pb" }\nmulti = { path = "../multi" }\n'
 printf 'import "pa"\nimport "pb"\nimport "multi"\n\n///|\npub fn main(world : World) -> Int {\n  let a = pa::T::{ x: 5 }\n  let b = pb::T::{ tag: "pb", y: 7 }\n  io_println(world, multi::from_a().to_string() + " " + multi::from_b().to_string() + " " + multi::use_a(a).to_string() + " " + multi::use_b(b) + " " + multi::wrap_a(1).to_string() + " " + multi::wrap_b("ok").to_string())\n  0\n}\n' > "$P/multi_app/src/main.pion"
 WANT_MULTI="111 222 116 pb:229 111 222"
 for MODE in cold hot strict; do
   if [ "$MODE" = strict ]; then
+    # Touch consumer source so strict mode actually re-typechecks & compiles
+    # against `multi`'s `.pionstub` instead of hitting `multi_app`'s own cache.
+    printf '\n// force strict-stub rebuild\n' >> "$P/multi_app/src/main.pion"
+    STRICT_MULTI="$(PION_STRICT_STUB=1 "$PIONC" check --json "$P/multi_app")"
+    printf '%s' "$STRICT_MULTI" | grep -q '"ok":true' || { echo "FAIL: p_pub_use same-alias multi-file strict check: $STRICT_MULTI" >&2; exit 1; }
     PION_STRICT_STUB=1 "$PIONC" build -o "$TMP_DIR/multi_$MODE" "$P/multi_app"
   else
     "$PIONC" build -o "$TMP_DIR/multi_$MODE" "$P/multi_app"
   fi
   GOT="$("$TMP_DIR/multi_$MODE")"
   [ "$GOT" = "$WANT_MULTI" ] || { echo "FAIL: p_pub_use same-alias multi-file $MODE printed '$GOT' (want '$WANT_MULTI')" >&2; exit 1; }
+done
+MULTI_STUBS="$(grep -l 'fn wrap_a' "$PION_CACHE_DIR"/sig/*.pionstub || true)"
+[ -n "$MULTI_STUBS" ] || { echo "FAIL: p_pub_use same-alias multi-file expected non-empty .pionstub containing fn wrap_a" >&2; exit 1; }
+for MULTI_STUB in $MULTI_STUBS; do
+  grep -q 'import "pa" as __pion_al_' "$MULTI_STUB" || { echo "FAIL: multi .pionstub ($MULTI_STUB) missing disambiguated import \"pa\" as __pion_al_*" >&2; exit 1; }
+  grep -q 'import "pb" as dep' "$MULTI_STUB" || { echo "FAIL: multi .pionstub ($MULTI_STUB) missing import \"pb\" as dep" >&2; exit 1; }
+  if grep -q 'import "pa" as dep' "$MULTI_STUB"; then
+    echo "FAIL: multi .pionstub ($MULTI_STUB) still contains colliding import \"pa\" as dep" >&2
+    exit 1
+  fi
 done
 if command -v node >/dev/null 2>&1; then
   PION_NO_WASM_OPT=1 "$PIONC" build --target wasm32 -o "$TMP_DIR/multi.wasm" "$P/multi_app"

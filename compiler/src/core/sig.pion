@@ -13314,24 +13314,72 @@ fn emit_pion_stub_checked_impl(
     }
     fki = fki + 1
   }
-  let seen_imports : Map[String, Bool] = Map([])
+  // Track the last package path bound to each import alias across files (matching
+  // package-level `tc.import_aliases`). When an earlier file binds the same alias
+  // to a different package path, give that path a dedicated `__pion_al_<k>` alias
+  // in the single-file stub and rename its references in that file so separate
+  // compilation / `PION_STRICT_STUB=1` never conflates sibling-file aliases.
+  let last_path_for_alias : Map[String, String] = Map([])
+  let used_stub_aliases : Map[String, Bool] = Map([])
   let mut fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
     let mut ii = 0
     while ii < f.imports.length() {
       let imp = f.imports[ii]
-      let key = imp.path + "\n" + imp.alias_name
+      last_path_for_alias.set(imp.alias_name, imp.path)
+      used_stub_aliases.set(imp.alias_name, true)
+      ii = ii + 1
+    }
+    fi = fi + 1
+  }
+  let shadowed_alias_for_path : Map[String, String] = Map([])
+  let file_stub_renames : Array[Map[String, String]] = []
+  let mut al_n = 0
+  let seen_imports : Map[String, Bool] = Map([])
+  fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let renames : Map[String, String] = Map([])
+    let mut ii = 0
+    while ii < f.imports.length() {
+      let imp = f.imports[ii]
+      let is_shadowed = match last_path_for_alias.get(imp.alias_name) {
+        Some(lp) => lp != imp.path
+        None => false
+      }
+      let emit_al = if is_shadowed {
+        let al = match shadowed_alias_for_path.get(imp.path) {
+          Some(existing) => existing
+          None => {
+            let mut cand = "__pion_al_" + al_n.to_string()
+            al_n = al_n + 1
+            while used_stub_aliases.contains(cand) {
+              cand = "__pion_al_" + al_n.to_string()
+              al_n = al_n + 1
+            }
+            used_stub_aliases.set(cand, true)
+            shadowed_alias_for_path.set(imp.path, cand)
+            cand
+          }
+        }
+        renames.set(imp.alias_name, al)
+        al
+      } else {
+        imp.alias_name
+      }
+      let key = imp.path + "\n" + emit_al
       if !seen_imports.contains(key) {
         seen_imports.set(key, true)
         sb.write_string("import ")
         sb.write_string(json_quote(imp.path))
         sb.write_string(" as ")
-        sb.write_string(imp.alias_name)
+        sb.write_string(emit_al)
         sb.write_string("\n")
       }
       ii = ii + 1
     }
+    file_stub_renames.push(renames)
     fi = fi + 1
   }
   // `pub use` lines go through one dedicated alias per imported package path:
@@ -13378,7 +13426,8 @@ fn emit_pion_stub_checked_impl(
   }
   fi = 0
   while fi < pkg.files.length() {
-    sb.write_string(emit_file_stub_with_syms(pkg.files[fi], Some(syms), keep_priv_fns, keep_priv_consts, true, loc))
+    let sf = rx_rewrite_file_aliases(pkg.files[fi], file_stub_renames[fi])
+    sb.write_string(emit_file_stub_with_syms(sf, Some(syms), keep_priv_fns, keep_priv_consts, true, loc))
     fi = fi + 1
   }
   stub_validate_roundtrip(pkg.name, sb.to_string(), ng_count)
