@@ -4,9 +4,10 @@
 # gen.py writes the programs and their reference outputs:
 #   1. strings: long Base64 / quote / backslash / UTF-8 / escape literals are
 #      emitted as quoted byte runs `b "..."` next to numeric bytes;
-#   2. ints: 1,024+ element Array / FixedArray / ImmArray[Int] literals
-#      (0, +/-, INT32_MIN / INT32_MAX, hex, underscores) copy a private word
-#      table with `$pion_arr_copy`; every call returns a fresh mutable array;
+#   2. ints: 1,024+ element Array / FixedArray[Int] literals (0, +/-,
+#      INT32_MIN / INT32_MAX, hex, underscores) copy a private word table with
+#      `$pion_arr_copy` (fresh mutable copy per call), while ImmArray[Int]
+#      materializes as a zero-copy static immortal `.rodata` word table;
 #      a 1,100 element literal with side-effecting elements keeps in-order
 #      element evaluation;
 #   3. records: 128+ row tables of all-String records are written straight

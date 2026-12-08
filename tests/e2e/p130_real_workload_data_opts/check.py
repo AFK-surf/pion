@@ -10,9 +10,11 @@ ssa: checks the QBE text SSA that `pionc build --emit-ssa` wrote for PROGRAM
     `b 36`, `b 240`); no quoted item contains a byte outside the plain
     alphabet.
   ints / sparse / sparsecap / collide / edges: make_array, make_fixed,
-    make_imm, table, table_a, table_b and edge_big each copy a
-    private word table (`call $pion_arr_copy`) and store no element; the
-    tables hold -2147483648 and 2147483647 as `w` words with an
+    table, table_a, table_b and edge_big each copy a private word table
+    (`call $pion_arr_copy`) and store no element; make_imm returns a
+    zero-copy static immortal `$__pion_imm_*_hdr + 24` descriptor backed
+    by a `.rodata` word table (no `$pion_arr_copy`, no element stores);
+    the tables hold -2147483648 and 2147483647 as `w` words with an
     `l N, l N, w 0, w 4` descriptor; dyn_array keeps its 1,100 element
     stores and copies no table (the in-order tick log is checked at run
     time). edges: edge_small (<8 elements per literal) keeps its stores. collide:
@@ -76,7 +78,7 @@ def check_ssa(prog, path, gen):
         if 'b "row 0", b 58, b 32, b 34, b "quoted", b 34' not in ssa:
             fail('strings: mixed row is not split at its quotes')
         return
-    tables = {'ints': ['make_array', 'make_fixed', 'make_imm'], 'sparse': ['table'],
+    tables = {'ints': ['make_array', 'make_fixed'], 'sparse': ['table'],
               'sparsecap': ['table'], 'collide': ['table_a', 'table_b'], 'edges': ['edge_big']}
     if prog in tables:
         names = tables[prog]
@@ -99,6 +101,21 @@ def check_ssa(prog, path, gen):
         if prog == 'ints':
             if not any('w -2147483648' in b and 'w 2147483647' in b for _, b in words):
                 fail('ints: INT32_MIN / INT32_MAX words missing')
+            imm_body = fn_body(fns, 'make_imm')
+            if 'pion_arr_copy' in imm_body or 'storew' in imm_body:
+                fail('ints: make_imm should be zero-copy static immortal without copy/stores')
+            imm_ref = re.search(r'add \$(\S*__pion_imm_[0-9a-f]+(?:_\d+)?)_hdr, 24', imm_body)
+            if not imm_ref:
+                fail('ints: make_imm does not reference a static immortal descriptor')
+            imm_words = re.findall(r'^section "\.rodata" data \$(\S*__pion_imm_[0-9a-f]+(?:_\d+)?)_words = align 4 \{ (.*) \}$', ssa, re.M)
+            imm_hdrs = re.findall(r'^data \$(\S*__pion_imm_[0-9a-f]+(?:_\d+)?)_hdr = align 8 \{ w 0, w 0, w 1, h 3, h 11, l 0, l (\d+), l (\d+), w 0, w 4, l \$(\S+) \}$', ssa, re.M)
+            if len(imm_words) != 1 or len(imm_hdrs) != 1:
+                fail('ints: expected 1 static immortal word table / header, got %d / %d' % (len(imm_words), len(imm_hdrs)))
+            isym, in_len, icap, iwsym = imm_hdrs[0]
+            if isym != imm_ref.group(1) or isym != imm_words[0][0] or in_len != icap or iwsym != isym + '_words' or len(imm_words[0][1].split(', ')) != int(in_len) or int(in_len) < 1024:
+                fail('ints: static immortal descriptor %s does not match its table' % isym)
+            if 'w -2147483648' not in imm_words[0][1] or 'w 2147483647' not in imm_words[0][1]:
+                fail('ints: make_imm INT32_MIN / INT32_MAX words missing')
             dyn = fn_body(fns, 'dyn_array')
             if 'arr_copy' in dyn or 'i32_literal_' in dyn or dyn.count('storew ') < 1100:
                 fail('ints: dyn_array does not keep element evaluation')
