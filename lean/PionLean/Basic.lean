@@ -389,7 +389,7 @@ end Bytes
 
 namespace ImmBytes
 @[simp] def new : Pion.ImmBytes := ⟨[]⟩
-@[simp] def from_string (s : _root_.String) : Pion.ImmBytes := ⟨s.toUTF8.data.toList.map fun b => b.toUInt8⟩
+@[simp] def from_string (s : _root_.String) : Pion.ImmBytes := ⟨s.toUTF8.data.toList.map fun b => ⟨b.toBitVec⟩⟩
 @[simp] def to_bytes (b : Pion.ImmBytes) : Pion.Bytes := ⟨b.val⟩
 def length (b : Pion.ImmBytes) : Result Std.I32 := lengthOf b.val.length
 @[simp] def is_empty (b : Pion.ImmBytes) : Bool := b.val.isEmpty
