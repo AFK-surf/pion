@@ -92,11 +92,18 @@ amd64_table_word(const Blk *b)
 		switch (i->op) {
 		case Onop: case Odbgloc:
 			continue;
-		case Oloaduw:
+		case Oloaduw: case Oloadub: case Oloaduh:
+		case Oextuw: case Oextub: case Oextuh:
 			if (req(i->to, idx))
 				return 1;
 			break;
-		case Oload: case Oloadsw: case Oloadub: case Oloaduh:
+		case Ocopy:
+			if (req(i->to, i->arg[0]))
+				continue;
+			if (req(i->to, idx))
+				return i->cls == Kw && !req(i->arg[0], R);
+			break;
+		case Oload: case Oloadsw:
 		case Oadd: case Osub: case Oand: case Oor: case Oxor:
 			if (req(i->to, idx))
 				return i->cls == Kw;
@@ -106,6 +113,71 @@ amd64_table_word(const Blk *b)
 		}
 	}
 	return 0;
+}
+
+static inline uint32_t
+amd64_gpr_bit(int r)
+{
+	if (r >= RAX && r <= R15 && r != RSP)
+		return 1u << (r - RAX);
+	return 0u;
+}
+
+/* Tracks GPRs whose upper 32 bits are guaranteed zero by a preceding instruction
+ * in the current basic block, allowing redundant same-register Oextuw (movl r,r)
+ * elision. */
+static inline uint32_t
+amd64_w32_update(const Ins *i, uint32_t mask)
+{
+	if (i->op == Onop || i->op == Odbgloc)
+		return mask;
+	if (i->op == Ocopy && (req(i->to, i->arg[0]) || req(i->arg[0], R)))
+		return mask;
+	if (i->op == Ocall)
+		return 0u;
+	if (i->op == Oswap) {
+		if (isreg(i->arg[0]))
+			mask &= ~amd64_gpr_bit(i->arg[0].val);
+		if (isreg(i->arg[1]))
+			mask &= ~amd64_gpr_bit(i->arg[1].val);
+		return mask;
+	}
+	if (i->op == Osign)
+		mask &= ~amd64_gpr_bit(RDX);
+	if (i->op == Oxdiv || i->op == Oxidiv || i->op == Oximul
+	|| i->op == Odiv || i->op == Oudiv || i->op == Orem || i->op == Ourem)
+		mask &= ~(amd64_gpr_bit(RAX) | amd64_gpr_bit(RDX));
+	if (!isreg(i->to))
+		return mask;
+	uint32_t bit = amd64_gpr_bit(i->to.val);
+	if (!bit)
+		return mask;
+	switch (i->op) {
+	case Oloadub:
+	case Oloaduh:
+	case Oloaduw:
+	case Oextub:
+	case Oextuh:
+	case Oextuw:
+		return mask | bit;
+	case Oadd:
+	case Osub:
+	case Oneg:
+	case Oand:
+	case Oor:
+	case Oxor:
+	case Omul:
+	case Oload:
+	case Oloadsw:
+	case Ostosi:
+	case Odtosi:
+	case Ocopy:
+		return i->cls == Kw ? (mask | bit) : (mask & ~bit);
+	default:
+		if (INRANGE(i->op, Oflag, Oflag1))
+			return mask | bit;
+		return mask & ~bit;
+	}
 }
 
 /* targ.c */
