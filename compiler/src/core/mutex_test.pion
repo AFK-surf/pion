@@ -401,3 +401,90 @@ test "lint: L_MUTEX_LOCK_UNBALANCED stays quiet on balanced code" {
   assert_eq(lt_count_code(ds, "L_MUTEX_LOCK_UNBALANCED"), 0)
   assert_true(ds.length() == 0, check_result_to_json(ds))
 }
+
+///|
+test "issue500_phase1: Mutex[Bytes], BytesView escape guard, FixedArray::to_imm, Array::take_imm" {
+  // 1. Mutex[Bytes] and struct containing Bytes are Send; Bytes & BytesView cannot escape with_lock.
+  let ok_mutex_bytes =
+    #|struct BufHolder { buf : Bytes, mut count : Int }
+    #|pub fn ok_mb(world : World) -> Int {
+    #|  let m : Mutex[Bytes] = Mutex::new(Bytes::new(16))
+    #|  let h : Mutex[BufHolder] = Mutex::new(BufHolder::{ buf: Bytes::new(8), count: 0 })
+    #|  scope(world, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let _ = m.with_lock(fn(b : Bytes) -> Int { b[0] = b'\x2a'; b.length() })
+    #|      let _ = h.with_lock(fn(x : BufHolder) -> Int { x.count = x.count + 1; x.buf.length() })
+    #|    })
+    #|  })
+    #|  m.with_lock(fn(b : Bytes) -> Int { b[0].to_int() }) + h.with_lock(fn(x : BufHolder) -> Int { x.count })
+    #|}
+  let (mb_ok, mb_js, _) = check_one(ok_mutex_bytes)
+  assert_true(mb_ok, mb_js)
+
+  let esc_bytes =
+    #|pub fn leak_bytes(m : Mutex[Bytes]) -> Int {
+    #|  let b = m.with_lock(fn(v : Bytes) -> Bytes { v })
+    #|  let bv = m.with_lock(fn(v : Bytes) -> BytesView { v.as_view() })
+    #|  let obv = m.with_lock(fn(v : Bytes) -> Option[BytesView] { Some(v.view(0, 1)) })
+    #|  let s = match obv { Some(x) => x.length(); None => 0 }
+    #|  b.length() + bv.length() + s
+    #|}
+  assert_eq(mx_codes(esc_bytes), ["2:E_NOT_SEND", "3:E_NOT_SEND", "4:E_NOT_SEND"])
+
+  // 2. FixedArray::to_imm and Array::take_imm typechecking, Send capture, arity & method rejection.
+  let ok_imm =
+    #|pub fn f(world : World) -> Int {
+    #|  let fa : FixedArray[Byte] = FixedArray::make(4, b'\x07')
+    #|  let fi : ImmArray[Byte] = fa.to_imm()
+    #|  let arr : Array[Int] = [10, 20, 30]
+    #|  let ai : ImmArray[Int] = arr.take_imm()
+    #|  let ch : Channel[ImmArray[Int]] = Channel::new(2)
+    #|  scope(world, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let _ = ch.send(ai)
+    #|      let _ = fi[0]
+    #|    })
+    #|  })
+    #|  arr.length() + fi.length()
+    #|}
+  let imm_pkg = check_source_files_with_imports("t_imm", ["t_imm.pion"], [ok_imm], [], true)
+  assert_true(imm_pkg.diagnostics.length() == 0, check_result_to_json(imm_pkg.diagnostics))
+  let qbe = emit_qbe_package_multi(imm_pkg.pkg, imm_pkg.tc, false, false, [])
+  assert_true(qbe.ssa.contains("call $pion_arr_copy("), "FixedArray::to_imm must call pion_arr_copy:\n" + qbe.ssa)
+  assert_true(qbe.ssa.contains("call $pion_arr_take_imm("), "Array::take_imm must call pion_arr_take_imm:\n" + qbe.ssa)
+
+  // Arity errors & FixedArray::take_imm rejection.
+  let bad_arity =
+    #|pub fn g() -> Int {
+    #|  let a = [1, 2]
+    #|  let fa = FixedArray::make(2, 1)
+    #|  let _ = a.take_imm(1)
+    #|  let _ = fa.to_imm(1)
+    #|  let _ = fa.take_imm()
+    #|  0
+    #|}
+  let (_, bad_js, _) = check_one(bad_arity)
+  assert_true(bad_js.contains("`Array::take_imm` expects 0 arguments"), bad_js)
+  assert_true(bad_js.contains("`FixedArray::to_imm` expects 0 arguments"), bad_js)
+  assert_true(bad_js.contains("unknown method `take_imm` on type `FixedArray[Int]`"), bad_js)
+
+  // 3. Wasm32 lowering of Array::take_imm uses pure-Wasm wasm_rt_ssa template (0 host imports).
+  let wasm_src =
+    #|pub fn main() -> Int {
+    #|  let a = [3, 4, 5]
+    #|  let im = a.take_imm()
+    #|  let fa = FixedArray::make(2, 9)
+    #|  let fim = fa.to_imm()
+    #|  im[0] + im[2] + a.length() + fim[1]
+    #|}
+  let wp = check_source_files_with_imports("t_wasm", ["t_wasm.pion"], [wasm_src], [], true)
+  assert_true(wp.diagnostics.length() == 0, check_result_to_json(wp.diagnostics))
+  let wssa = emit_qbe_package_multi_for_target(wp.pkg, wp.tc, true, true, [], true).ssa
+  assert_true(wssa.contains("call $pion_arr_take_imm("), wssa)
+  let wbin = emit_wasm_from_ssa_units_opts([wssa], false, fn(_ : String) -> Unit { () })
+  assert_true(wbin.length() > 16, "wasm binary emitted")
+  let imps = test_aa1_extract_import_names(wbin)
+  for sym in imps {
+    assert_true(sym != "pion_arr_take_imm", "pion_arr_take_imm must be pure-Wasm, not host import")
+  }
+}

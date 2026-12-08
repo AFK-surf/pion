@@ -778,6 +778,9 @@ export function createPionRuntime(opts = {}) {
     if (l) { u8.copyWithin(dst, src, src + l * esz); arrRcAll(dst, l, isObj, st, true); }
     s64(po, l); return o;
   }
+  function pion_arr_take_imm(a) {
+    const o = pion_arr_copy(a); pion_arr_clear(a); return o;
+  }
   function pion_arr_extend(dst, src) {
     const pd = pNum(dst), ps = pNum(src); sync();
     const sl = Number(g64(ps)); if (sl <= 0) return;
@@ -1142,7 +1145,7 @@ export function createPionRuntime(opts = {}) {
       pion_strbuf_new, pion_strbuf_push_str, pion_strbuf_push_slice, pion_strbuf_push_byte, pion_strbuf_push_char,
       pion_strbuf_push_int, pion_strbuf_reset, pion_strbuf_to_str, pion_strbuf_to_bytes, pion_strbuf_take_bytes, pion_strbuf_push_buf,
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow, pion_arr_get,
-      pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_extend, pion_arr_clear, pion_arr_truncate, pion_arr_reverse,
+      pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_take_imm, pion_arr_extend, pion_arr_clear, pion_arr_truncate, pion_arr_reverse,
       pion_arr_join, pion_arr_sort_int, pion_arr_sort_str,
       pion_simd_i8_dot, pion_simd_i8_mv, pion_simd_f32,
       pion_map_new, pion_map_new_int, pion_map_len, pion_map_set, pion_map_has,
