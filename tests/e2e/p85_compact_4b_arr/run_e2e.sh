@@ -337,4 +337,178 @@ else
   echo "5. Wasm32 -> SKIP (no node)"
 fi
 
+# 6. Array::remove / Array::insert / {Array,FixedArray,ImmArray}::index_of + ImmArray::contains
+#    across 1B (Byte/Bool), 4B (Int/Float), 8B (Int64/Double), RC (String + self-alias),
+#    wide flat-POD val struct, generics, custom impl Eq, ASan/LSan, Wasm32, and OOB trap parity.
+cat > "$TMP_DIR/arr_ops.pion" <<'EOF'
+#derive(Eq)
+val struct Wide {
+  a : Int64
+  b : Int64
+  c : Int64
+}
+
+struct ModKey {
+  v : Int
+}
+
+impl Eq for ModKey {
+  fn equal(self : ModKey, other : ModKey) -> Bool {
+    (self.v % 10) == (other.v % 10)
+  }
+}
+
+fn gen_insert_remove[T](xs : Array[T], idx : Int, v : T) -> T {
+  xs.insert(idx, v)
+  xs.remove(idx)
+}
+
+fn gen_index_of[T](xs : Array[T], v : T) -> Option[Int] {
+  xs.index_of(v)
+}
+
+fn opt_str(o : Option[Int]) -> String {
+  match o {
+    Some(i) => "S(\{i})"
+    None => "N"
+  }
+}
+
+pub fn main(world : World) -> Int {
+  // 1B Byte/Bool
+  let bs : Array[Byte] = [b'a', b'c', b'e']
+  bs.insert(1, b'b')
+  bs.insert(3, b'd')
+  bs.insert(5, b'f')
+  bs.insert(0, b'0')
+  let r0 = bs.remove(0)
+  let r2 = bs.remove(2)
+  let rlast = bs.remove(bs.length() - 1)
+  let b_iof = opt_str(bs.index_of(b'd')) + "," + opt_str(bs.index_of(b'z'))
+
+  // 4B Int + empty-array inference
+  let inf = []
+  inf.insert(0, 20)
+  inf.insert(0, 10)
+  inf.insert(2, 30)
+  inf.insert(1, 15)
+  let rem15 = inf.remove(1)
+  let i_iof = opt_str(inf.index_of(30)) + "," + opt_str(inf.index_of(99))
+  let mut isum = 0
+  for x in inf { isum = isum * 100 + x }
+
+  // 4B Float + 8B Double
+  let fs : Array[Float] = [1.5f, 3.5f]
+  fs.insert(1, 2.5f)
+  let rf = fs.remove(1)
+  let f_iof = opt_str(fs.index_of(3.5f))
+
+  // RC String + self-alias + generic _ZO/_ZD + grow past initial cap
+  let ss : Array[String] = []
+  let mut k = 0
+  while k < 10 {
+    ss.insert(0, "s" + k.to_string())
+    k += 1
+  }
+  ss.insert(0, ss[0])
+  let dup0 = ss.remove(0)
+  let mid_s = ss.remove(5)
+  let gen_s = gen_insert_remove(ss, 2, "gen_tmp")
+  let s_iof = opt_str(gen_index_of(ss, "s0")) + "," + opt_str(ss.index_of("missing"))
+
+  // Wide flat-POD val struct (24B stride) + growth
+  let ws : Array[Wide] = []
+  let mut wi = 0L
+  while wi < 6L {
+    ws.insert(0, Wide::{ a: wi, b: wi * 10L, c: wi * 100L })
+    wi += 1L
+  }
+  ws.insert(3, Wide::{ a: 99L, b: 990L, c: 9900L })
+  let w_rem = ws.remove(3)
+  let w_head = ws.remove(0)
+  let w_iof = opt_str(ws.index_of(Wide::{ a: 2L, b: 20L, c: 200L }))
+
+  // Custom impl Eq
+  let mk : Array[ModKey] = [ModKey::{ v: 11 }, ModKey::{ v: 22 }, ModKey::{ v: 33 }]
+  let mk_iof = opt_str(mk.index_of(ModKey::{ v: 92 })) + "," + opt_str(mk.index_of(ModKey::{ v: 7 }))
+
+  // FixedArray::index_of + ImmArray::contains & ImmArray::index_of
+  let fa : FixedArray[Int] = [4, 8, 12, 8]
+  let ia : ImmArray[String] = ["alpha", "beta", "gamma"]
+  let fa_iof = opt_str(fa.index_of(8)) + "," + opt_str(fa.index_of(5))
+  let ia_res = ia.contains("beta").to_string() + "," + ia.contains("delta").to_string() + "," +
+    opt_str(ia.index_of("gamma")) + "," + opt_str(ia.index_of("delta"))
+
+  io_println(world, "1b:\{r0.to_int()},\{r2.to_int()},\{rlast.to_int()},\{bs.length()},\{b_iof}")
+  io_println(world, "4b:\{rem15},\{isum},\{i_iof}|\{rf.to_int()},\{f_iof}")
+  io_println(world, "rc:\{dup0},\{mid_s},\{gen_s},\{ss.length()},\{s_iof}")
+  io_println(world, "flat:\{w_rem.a},\{w_rem.c},\{w_head.a},\{ws.length()},\{w_iof}")
+  io_println(world, "eq:\{mk_iof}|fa:\{fa_iof}|ia:\{ia_res}")
+  0
+}
+EOF
+EXP_OPS="$(cat <<'EOF'
+1b:48,99,102,4,S(2),N
+4b:15,102030,S(2),N|2,S(1)
+rc:s9,s4,gen_tmp,9,S(8),N
+flat:99,9900,5,5,S(2)
+eq:S(1),N|fa:S(1),N|ia:true,false,S(2),N
+EOF
+)"
+"$PIONC" build --release -o "$TMP_DIR/arr_ops_rel" "$TMP_DIR/arr_ops.pion"
+OUT_OPS_REL="$("$TMP_DIR/arr_ops_rel")"
+if [ "$OUT_OPS_REL" != "$EXP_OPS" ]; then
+  echo "FAIL: arr_ops native release mismatch" >&2
+  echo "--- expected ---" >&2; printf '%s\n' "$EXP_OPS" >&2
+  echo "--- got ---" >&2; printf '%s\n' "$OUT_OPS_REL" >&2
+  exit 1
+fi
+"$PIONC" build -o "$TMP_DIR/arr_ops_dev" "$TMP_DIR/arr_ops.pion"
+OUT_OPS_DEV="$("$TMP_DIR/arr_ops_dev")"
+if [ "$OUT_OPS_DEV" != "$EXP_OPS" ]; then
+  echo "FAIL: arr_ops native dev mismatch" >&2
+  exit 1
+fi
+if [ -f "$TMP_DIR/libpionrt_asan.a" ]; then
+  "$PIONC" build --release --emit-asm "$TMP_DIR/arr_ops.s" "$TMP_DIR/arr_ops.pion"
+  "$CC_BIN" -fsanitize=address -g -O1 "$TMP_DIR/arr_ops.s" "$TMP_DIR/libpionrt_asan.a" -lm -lpthread -o "$TMP_DIR/arr_ops_asan"
+  OUT_OPS_ASAN="$("$TMP_DIR/arr_ops_asan")"
+  if [ "$OUT_OPS_ASAN" != "$EXP_OPS" ]; then
+    echo "FAIL: arr_ops ASan mismatch" >&2
+    exit 1
+  fi
+fi
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/arr_ops.wasm" "$TMP_DIR/arr_ops.pion"
+  OUT_OPS_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/arr_ops.wasm")"
+  if [ "$OUT_OPS_WASM" != "$EXP_OPS" ]; then
+    echo "FAIL: arr_ops Wasm32 mismatch: $OUT_OPS_WASM" >&2
+    exit 1
+  fi
+fi
+
+# 7. OOB trap parity (remove(-1), remove(len), insert(-1, v), insert(len+1, v))
+for CASE in "rem_neg" "rem_eq" "ins_neg" "ins_gt"; do
+  case "$CASE" in
+    rem_neg) BODY='let a = [1, 2]; let _ = a.remove(-1)' ;;
+    rem_eq)  BODY='let a = [1, 2]; let _ = a.remove(2)' ;;
+    ins_neg) BODY='let a = [1, 2]; a.insert(-1, 9)' ;;
+    ins_gt)  BODY='let a = [1, 2]; a.insert(3, 9)' ;;
+  esac
+  printf 'pub fn main() -> Int { %s; 0 }\n' "$BODY" > "$TMP_DIR/oob_${CASE}.pion"
+  "$PIONC" build --release -o "$TMP_DIR/oob_${CASE}" "$TMP_DIR/oob_${CASE}.pion"
+  if "$TMP_DIR/oob_${CASE}" >/dev/null 2>&1; then
+    echo "FAIL: native OOB case $CASE did not trap" >&2
+    exit 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    "$PIONC" build --release --target wasm32 -o "$TMP_DIR/oob_${CASE}.wasm" "$TMP_DIR/oob_${CASE}.pion"
+    if node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/oob_${CASE}.wasm" >/dev/null 2>&1; then
+      echo "FAIL: wasm32 OOB case $CASE did not trap" >&2
+      exit 1
+    fi
+  fi
+done
+echo "6-7. Array remove/insert/index_of (1B/4B/8B/RC/flat/Eq/Imm/Fixed + ASan + Wasm32 + 4x OOB traps) -> OK"
+
 echo "PASS: p85_compact_4b_arr"

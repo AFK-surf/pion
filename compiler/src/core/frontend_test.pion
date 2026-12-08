@@ -20838,7 +20838,7 @@ test "unknown method diagnostics: aliases, safe applicability, whitespace span, 
     #|}
     #|fn bad_methods(opt : Option[Int], xs : Array[Int], m : Map[String, Int], s : String, sb : StringBuilder, vb : ViewBox, d : Double) -> Unit {
     #|  let _ = opt.unwrap()
-    #|  let _ = xs.remove(0)
+    #|  let _ = xs.splice(0)
     #|  let _ = xs .  len()
     #|  let _ = xs.pusk(1)
     #|  let _ = xs.zzz_unknown()
@@ -20855,7 +20855,7 @@ test "unknown method diagnostics: aliases, safe applicability, whitespace span, 
   assert_true(!ok && diags.length() == 13, "expected 13 method diags: " + json)
   assert_true(str_contains(diags[0].fixit, "Option::unwrap()"), "opt.unwrap fixit: " + diags[0].fixit)
   assert_true(!str_contains(diags[0].fixit, "define `fn Option"), "no define fn on Option: " + diags[0].fixit)
-  assert_true(str_contains(diags[1].fixit, "has no `.remove()`"), "arr.remove fixit: " + diags[1].fixit)
+  assert_true(str_contains(diags[1].fixit, "has no `.splice()`"), "arr.splice fixit: " + diags[1].fixit)
   assert_true(!str_contains(diags[1].fixit, "define `fn Array"), "no define fn on Array: " + diags[1].fixit)
   // Whitespace after `.` must land edit on `len` (col 17..20), not on spaces after `.`
   assert_true(str_contains(diags[2].fixit, "did you mean `length`?"), "arr.len fixit: " + diags[2].fixit)
@@ -21140,4 +21140,64 @@ test "E_PARSE cascade suppression: broken file drops downstream type errors whil
     n = n + 1
   }
   assert_true(!ok5 && saw_mut_err && saw_into_err, "distinct same-span parser errors must both survive: " + j5)
+}
+
+///|
+test "array remove, insert, and index_of typechecking, inference, and negative guards" {
+  // 1. Valid usages: empty-array inference, FixedArray/ImmArray index_of, generic [T]
+  let good =
+    #|#derive(Eq)
+    #|val struct Pair { a : Int, b : Int, c : Int }
+    #|fn pop_first[T](xs : Array[T]) -> T { xs.remove(0) }
+    #|fn push_front[T](xs : Array[T], v : T) -> Unit { xs.insert(0, v) }
+    #|fn locate[T](xs : Array[T], v : T) -> Option[Int] { xs.index_of(v) }
+    #|pub fn main() -> Int {
+    #|  let a = []
+    #|  a.insert(0, 42)
+    #|  let b = []
+    #|  let _ : Option[Int] = b.index_of("hi")
+    #|  let x : Int = pop_first(a)
+    #|  push_front(a, x)
+    #|  let fa : FixedArray[Pair] = FixedArray::make(2, Pair::{ a: 1, b: 2, c: 3 })
+    #|  let ia : ImmArray[Int] = [10, 20, 30]
+    #|  let _ = fa.index_of(Pair::{ a: 1, b: 2, c: 3 })
+    #|  let _ = ia.contains(20)
+    #|  let _ = ia.index_of(20)
+    #|  let _ = locate(a, 42)
+    #|  0
+    #|}
+  let (ok_g, j_g, _) = check_one(good)
+  assert_true(ok_g, "valid remove/insert/index_of should pass: " + j_g)
+
+  // 2. Negative checks: arity/type errors, non-Eq index_of, ImmArray mutation, alias hints
+  let bad =
+    #|struct NoEq { v : Int }
+    #|fn bad_ops(xs : Array[Int], ne : Array[NoEq], fne : FixedArray[NoEq], ine : ImmArray[NoEq], ia : ImmArray[Int]) -> Unit {
+    #|  let _ = xs.remove()
+    #|  let _ = xs.remove("x")
+    #|  xs.insert(0)
+    #|  xs.insert("x", 1)
+    #|  xs.insert(0, "x")
+    #|  let _ = ne.index_of(NoEq::{ v: 1 })
+    #|  let _ = fne.index_of(NoEq::{ v: 1 })
+    #|  let _ = ine.index_of(NoEq::{ v: 1 })
+    #|  let _ = ine.contains(NoEq::{ v: 1 })
+    #|  let _ = ia.remove(0)
+    #|  ia.insert(0, 1)
+    #|  let _ = xs.delete(0)
+    #|  let _ = xs.find(1)
+    #|}
+  let (ok_b, j_b, d_b) = check_one(bad)
+  assert_true(!ok_b && d_b.length() >= 13, "expected >=13 errors for invalid array ops: " + j_b)
+  let mut saw_del_hint = false
+  let mut saw_find_hint = false
+  let mut saw_noeq_err = false
+  let mut i = 0
+  while i < d_b.length() {
+    if str_contains(d_b[i].fixit, "did you mean `remove`?") { saw_del_hint = true }
+    if str_contains(d_b[i].fixit, "did you mean `index_of`?") { saw_find_hint = true }
+    if str_contains(d_b[i].message, "non-`Eq`") { saw_noeq_err = true }
+    i = i + 1
+  }
+  assert_true(saw_del_hint && saw_find_hint && saw_noeq_err, "expected delete/find hints and non-Eq error: " + j_b)
 }
