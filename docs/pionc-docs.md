@@ -216,6 +216,7 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### run | - | §5.10 | pionc run
 
 ### diag | - | - | pionc diag
+`wasm-size` attributes Wasm32 code/dominator/what-if-cut bytes; `native-size` attributes ELF64/Mach-O64 sections, per-package `.text` bytes, `init_consts` footprint, and `--diff` deltas.
 
 ### profile | - | §5.9 | pionc profile
 

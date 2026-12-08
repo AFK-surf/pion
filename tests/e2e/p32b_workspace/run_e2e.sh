@@ -305,6 +305,41 @@ grep -q 'name = "ext_aux"' "$WS/pion.lock" || {
   exit 1
 }
 
+# `pionc diag native-size` on the built multi-package native binary (ELF64 / Mach-O64)
+NS_JSON="$("$PIONC" diag native-size "$APP_BIN" --top 10 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+assert d["format"] in ("elf64", "macho64"), d
+assert d["total_bytes"] > 0 and d["text_bytes"] > 0, d
+assert d["attributed_code_bytes"] > 0 and d["attributed_code_bytes"] <= d["text_bytes"], d
+pkgs = {p["pkg"]: p for p in d["packages"]}
+for want in ("ext_math", "core", "ui"):
+    matched = [p for k, p in pkgs.items() if k == want or k.startswith(want + "__")]
+    assert len(matched) >= 1 and sum(p["code_bytes"] for p in matched) > 0, (want, pkgs)
+assert len(d["sections"]) > 0 and len(d["top_symbols"]) > 0, d
+assert len(d["top_symbols"]) <= 10, len(d["top_symbols"])
+' "$NS_JSON"
+NS_DIFF="$("$PIONC" diag native-size "$APP_BIN" --diff "$APP_BIN" --top 0 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["top_symbols"] == [], d
+assert d["diff"]["delta_total_bytes"] == 0 and d["diff"]["delta_text_bytes"] == 0, d["diff"]
+assert d["diff"]["packages"] == [], d["diff"]
+' "$NS_DIFF"
+NS_TXT="$("$PIONC" diag native-size "$APP_BIN" --top 5)"
+printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' || {
+  echo "FAIL: pionc diag native-size text output unexpected: $NS_TXT" >&2
+  exit 1
+}
+NS_BAD="$("$PIONC" diag native-size --top bad "$APP_BIN" --json 2>&1 || true)"
+if "$PIONC" diag native-size --top bad "$APP_BIN" --json >/dev/null 2>&1 || ! printf '%s' "$NS_BAD" | grep -q '"ok":false'; then
+  echo "FAIL: pionc diag native-size --top bad --json should return JSON error: $NS_BAD" >&2
+  exit 1
+fi
+
 RUN_P_OUT="$(cd "$WS" && "$PIONC" run -p app)"
 if [ "$RUN_P_OUT" != "score=31 raw=21" ]; then
   echo "FAIL: pionc run -p app output mismatch: '$RUN_P_OUT'" >&2

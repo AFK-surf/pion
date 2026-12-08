@@ -29,6 +29,14 @@ pub struct SymMatch {
 }
 
 ///|
+pub struct BinSection {
+  name : String
+  bytes : Int64
+  is_alloc : Bool
+  is_exec : Bool
+}
+
+///|
 fn sym_u8(data : Bytes, off : Int) -> Int {
   data[off].to_int() & 0xFF
 }
@@ -562,4 +570,132 @@ pub fn symtab_resolve(
     })
   }
   None
+}
+
+///|
+/// Parses ELF64 or Mach-O 64-bit section headers for binary size attribution.
+pub fn symtab_parse_sections(data : Bytes) -> Result[Array[BinSection], String] {
+  let n = data.length().to_int64()
+  if n < 4L {
+    return Err("binary too small to identify format")
+  }
+  let b0 = sym_u8(data, 0)
+  let b1 = sym_u8(data, 1)
+  let b2 = sym_u8(data, 2)
+  let b3 = sym_u8(data, 3)
+  if b0 == 0x7F && b1 == 0x45 && b2 == 0x4C && b3 == 0x46 {
+    if n < 64L {
+      return Err("truncated ELF64 header")
+    }
+    if sym_u8(data, 4) != 2 || sym_u8(data, 5) != 1 {
+      return Err("unsupported ELF class/endianness (expected little-endian ELF64)")
+    }
+    let e_shoff = sym_u64_le(data, 40)
+    let e_shentsize = sym_u16_le(data, 58).to_int64()
+    let e_shnum = sym_u16_le(data, 60).to_int64()
+    let e_shstrndx = sym_u16_le(data, 62).to_int64()
+    if e_shoff <= 0L || e_shnum <= 0L || e_shentsize < 64L {
+      return Err("ELF64 binary has no valid section header table")
+    }
+    if e_shnum > 65536L || !sym_range_ok(n, e_shoff, e_shnum * e_shentsize) {
+      return Err("ELF64 section header table out of bounds")
+    }
+    let mut shstr_off = 0L
+    let mut shstr_size = 0L
+    if e_shstrndx > 0L && e_shstrndx < e_shnum {
+      let shs_hdr = (e_shoff + e_shstrndx * e_shentsize).to_int()
+      let so = sym_u64_le(data, shs_hdr + 24)
+      let ss = sym_u64_le(data, shs_hdr + 32)
+      if sym_range_ok(n, so, ss) {
+        shstr_off = so
+        shstr_size = ss
+      }
+    }
+    let out : Array[BinSection] = []
+    let mut si = 0L
+    while si < e_shnum {
+      let sh_off = (e_shoff + si * e_shentsize).to_int()
+      let sh_name = sym_u32_le(data, sh_off)
+      let sh_type = sym_u32_le(data, sh_off + 4)
+      let sh_flags = sym_u64_le(data, sh_off + 8)
+      let sh_size = sym_u64_le(data, sh_off + 32)
+      if sh_type != 0L && sh_size > 0L {
+        let name = if shstr_size > 0L && sh_name < shstr_size {
+          sym_read_cstr(data, (shstr_off + sh_name).to_int(), (shstr_off + shstr_size).to_int())
+        } else {
+          "section_" + si.to_string()
+        }
+        let sname = if name.length() > 0 { name } else { "section_" + si.to_string() }
+        out.push(BinSection::{
+          name: sname,
+          bytes: sh_size,
+          is_alloc: (sh_flags & 2L) != 0L,
+          is_exec: (sh_flags & 4L) != 0L,
+        })
+      }
+      si = si + 1L
+    }
+    return Ok(out)
+  }
+  if b0 == 0xCF && b1 == 0xFA && b2 == 0xED && b3 == 0xFE {
+    if n < 32L {
+      return Err("truncated Mach-O 64-bit header")
+    }
+    let ncmds = sym_u32_le(data, 16)
+    let sizeofcmds = sym_u32_le(data, 20)
+    if !sym_range_ok(n, 32L, sizeofcmds) {
+      return Err("Mach-O load commands out of bounds")
+    }
+    let cmds_end = 32L + sizeofcmds
+    let mut off = 32L
+    let out : Array[BinSection] = []
+    let mut ci = 0L
+    while ci < ncmds {
+      if off + 8L > cmds_end {
+        return Err("truncated Mach-O load command header")
+      }
+      let off_i = off.to_int()
+      let cmd = sym_u32_le(data, off_i)
+      let cmdsize = sym_u32_le(data, off_i + 4)
+      if cmdsize < 8L || !sym_range_ok(cmds_end, off, cmdsize) {
+        return Err("Mach-O load command size out of bounds")
+      }
+      if cmd == 0x19L {
+        if cmdsize < 72L {
+          return Err("truncated LC_SEGMENT_64 command")
+        }
+        let segname = sym_read_fixed_cstr(data, off_i + 8, 16)
+        let nsects = sym_u32_le(data, off_i + 64)
+        if nsects > 65536L || 72L + nsects * 80L > cmdsize {
+          return Err("LC_SEGMENT_64 sections out of bounds")
+        }
+        let mut si = 0L
+        while si < nsects {
+          let sec_off = (off + 72L + si * 80L).to_int()
+          let sectname = sym_read_fixed_cstr(data, sec_off, 16)
+          let sec_segname = sym_read_fixed_cstr(data, sec_off + 16, 16)
+          let sec_size = sym_u64_le(data, sec_off + 40)
+          if sec_size > 0L {
+            let eff_seg = if sec_segname.length() > 0 { sec_segname } else { segname }
+            let full_name = if eff_seg.length() > 0 { eff_seg + "," + sectname } else { sectname }
+            out.push(BinSection::{
+              name: full_name,
+              bytes: sec_size,
+              is_alloc: true,
+              is_exec: eff_seg == "__TEXT" && sectname == "__text",
+            })
+          }
+          si = si + 1L
+        }
+      }
+      off = off + cmdsize
+      ci = ci + 1L
+    }
+    return Ok(out)
+  }
+  if (b0 == 0xCA && b1 == 0xFE && b2 == 0xBA && (b3 == 0xBE || b3 == 0xBF)) ||
+  ((b0 == 0xBE || b0 == 0xBF) && b1 == 0xBA && b2 == 0xFE && b3 == 0xCA) {
+    return Err("fat Mach-O binary is not supported; extract a single architecture slice first")
+  }
+  Err("unsupported executable format (expected ELF64 or Mach-O 64-bit)")
 }
