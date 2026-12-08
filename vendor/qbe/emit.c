@@ -33,6 +33,19 @@ emitlnk(char *n, Lnk *l, int s, FILE *f)
 	};
 	char *pfx, *sfx;
 
+	if (l->priv) {
+		if (T.apple)
+			fputs(".section __TEXT,__qbe_fp,regular,pure_instructions\n", f);
+		else if (T.windows)
+			fputs(".text\n", f);
+		else
+			fputs(".section .text,\"ax\",%progbits\n", f);
+		if (l->align)
+			fprintf(f, ".balign %d\n", l->align);
+		fprintf(f, "%d:\n", 990000 + (int)l->priv);
+		return;
+	}
+
 	pfx = n[0] == '"' ? "" : T.assym;
 	sfx = "";
 	if (T.apple && l->thread) {

@@ -234,6 +234,7 @@ loadaddr(Con *c, char *rn, FILE *f)
 
 	switch (c->sym.type) {
 	case SGlo:
+	case SPriv:
 		fprintf(f, "\tlui %s, %%hi(", rn);
 		emitaddr(c, f);
 		fprintf(f, ")\n\taddi %s, %s, %%lo(", rn, rn);

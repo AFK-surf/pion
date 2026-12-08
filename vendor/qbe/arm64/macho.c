@@ -1465,6 +1465,18 @@ me_emitins(Ins *i, ME *e)
 		emit_u32(0x1e21c000u | (ftype << 22) | (freg(i->arg[0].val) << 5) | freg(i->to.val));
 		break;
 
+	case Ofloor:
+		emit_u32(0x1e254000u | (ftype << 22) | (freg(i->arg[0].val) << 5) | freg(i->to.val));
+		break;
+
+	case Oceil:
+		emit_u32(0x1e24c000u | (ftype << 22) | (freg(i->arg[0].val) << 5) | freg(i->to.val));
+		break;
+
+	case Otrunc:
+		emit_u32(0x1e25c000u | (ftype << 22) | (freg(i->arg[0].val) << 5) | freg(i->to.val));
+		break;
+
 	case Oand:
 	case Oor:
 	case Oxor: {

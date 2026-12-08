@@ -3534,9 +3534,10 @@ test "pir_scalar_leaf_hot_inline_and_f32_math" {
   assert_true(!hk_ssa.contains("$pion_math_floor"), "Float::floor must not call pion_math_floor")
   assert_true(!hk_ssa.contains("$pion_math_ceil"), "Float::ceil must not call pion_math_ceil")
   assert_true(!hk_ssa.contains("$pion_math_abs"), "Double::abs must inline bitwise on Native")
-  assert_true(hk_ssa.contains("call $floorf("), "Float::floor emits floorf")
-  assert_true(hk_ssa.contains("call $ceilf("), "Float::ceil emits ceilf")
-  assert_true(hk_ssa.contains("call $truncf("), "Float::trunc emits truncf")
+  assert_true(hk_ssa.contains("=s floor "), "Float::floor emits QBE floor")
+  assert_true(hk_ssa.contains("=s ceil "), "Float::ceil emits QBE ceil")
+  assert_true(hk_ssa.contains("=s trunc "), "Float::trunc emits QBE trunc")
+  assert_true(!hk_ssa.contains("call $floorf(") && !hk_ssa.contains("call $ceilf(") && !hk_ssa.contains("call $truncf("), "Float floor/ceil/trunc must not call libm")
   assert_true(hk_ssa.contains("call $roundf("), "Float::round emits roundf")
   assert_true(res_wasm.ssa.contains("call $fabsf("), "Wasm32 Float::abs emits fabsf -> f32.abs")
   assert_true(res_wasm.ssa.contains("call $pion_math_abs("), "Wasm32 Double::abs emits pion_math_abs -> f64.abs")
@@ -4453,4 +4454,220 @@ test "bulk FixedArray::blit_to memmove, Bytes::copy_from_fixed_array, and simd_f
   assert_eq(px.read_u32_le(4), 0xAABBCCDDU)
   assert_eq(px.read_u32_le(12), 0xAABBCCDDU)
   assert_eq(px.read_u32_le(16), 0U)
+}
+
+///|
+test "p146_fp_directed_rounding_ssa_wasm_and_inline" {
+  let src =
+    #|fn tile_coord(x : Float) -> Int {
+    #|  x.floor().to_int() + x.ceil().to_int() + x.trunc().to_int()
+    #|}
+    #|pub fn kernel(xs : FixedArray[Float], ds : FixedArray[Double]) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    let k = tile_coord(xs[i])
+    #|    let d = ds[i]
+    #|    acc = acc + k.to_double() + d.floor() + d.ceil() + d.trunc() + math_floor(d) + math_ceil(d) + math_trunc(d)
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+  let cr = check_source_files_full("p146_rnd", ["p146_rnd.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let kf = pir_test_extract_fn_ssa(res_nat.ssa, "$pion_fn_kernel(")
+  let kf_w = pir_test_extract_fn_ssa(res_wasm.ssa, "$pion_fn_kernel(")
+  assert_true(!kf.contains("call $pion_fn_tile_coord("), "leaf helper calling floor/ceil/trunc must inline into loop")
+  assert_true(kf.contains("=s floor ") && kf.contains("=s ceil ") && kf.contains("=s trunc "), "Native Float floor/ceil/trunc emit QBE ops")
+  assert_true(kf.contains("=d floor ") && kf.contains("=d ceil ") && kf.contains("=d trunc "), "Native Double/math floor/ceil/trunc emit QBE ops")
+  assert_true(kf_w.contains("=s floor ") && kf_w.contains("=s ceil ") && kf_w.contains("=s trunc "), "Wasm32 Float floor/ceil/trunc emit QBE ops")
+  assert_true(kf_w.contains("=d floor ") && kf_w.contains("=d ceil ") && kf_w.contains("=d trunc "), "Wasm32 Double/math floor/ceil/trunc emit QBE ops")
+  assert_true(!kf.contains("call $floorf(") && !kf.contains("call $ceilf(") && !kf.contains("call $truncf("), "no libm float calls")
+  assert_true(!kf.contains("call $pion_math_floor(") && !kf.contains("call $pion_math_ceil(") && !kf.contains("call $trunc("), "no libm/rt double calls")
+  let wasm = emit_wasm_from_ssa(res_wasm.ssa)
+  assert_true(wasm.length() > 16, "Wasm32 emission succeeds")
+  // Parse Wasm sections (Import=2, Export=7, Code=10) and decode `pion_fn_kernel`
+  // instruction-by-instruction so immediates/data cannot false-match opcodes.
+  let read_uleb = fn(buf : Bytes, start : Int) -> (Int, Int) {
+    let mut v = 0
+    let mut shift = 0
+    let mut p = start
+    while p < buf.length() {
+      let b = buf[p].to_int()
+      p = p + 1
+      v = v | ((b & 0x7F) << shift)
+      if (b & 0x80) == 0 {
+        return (v, p)
+      }
+      shift = shift + 7
+    }
+    (v, p)
+  }
+  let skip_leb = fn(buf : Bytes, start : Int) -> Int {
+    let mut p = start
+    while p < buf.length() {
+      let b = buf[p].to_int()
+      p = p + 1
+      if (b & 0x80) == 0 {
+        return p
+      }
+    }
+    p
+  }
+  let mut pos = 8
+  let mut n_imp_funcs = 0
+  let mut kernel_func_idx = -1
+  let mut found_kernel_body = false
+  let mut n_f32_floor = 0
+  let mut n_f32_ceil = 0
+  let mut n_f32_trunc = 0
+  let mut n_f64_floor = 0
+  let mut n_f64_ceil = 0
+  let mut n_f64_trunc = 0
+  while pos < wasm.length() {
+    let sec_id = wasm[pos].to_int()
+    pos = pos + 1
+    let (sec_len, sec_start) = read_uleb(wasm, pos)
+    let sec_end = sec_start + sec_len
+    if sec_id == 2 {
+      let (n_imp, p0) = read_uleb(wasm, sec_start)
+      let mut p = p0
+      let mut ii = 0
+      while ii < n_imp {
+        let (mlen, p1) = read_uleb(wasm, p)
+        let (flen, p2) = read_uleb(wasm, p1 + mlen)
+        p = p2 + flen
+        let kind = wasm[p].to_int()
+        p = p + 1
+        if kind == 0 {
+          n_imp_funcs = n_imp_funcs + 1
+          p = skip_leb(wasm, p)
+        } else if kind == 1 {
+          p = p + 1
+          let flags = wasm[p].to_int()
+          p = skip_leb(wasm, p + 1)
+          if (flags & 1) != 0 { p = skip_leb(wasm, p) }
+        } else if kind == 2 {
+          let flags = wasm[p].to_int()
+          p = skip_leb(wasm, p + 1)
+          if (flags & 1) != 0 { p = skip_leb(wasm, p) }
+        } else if kind == 3 {
+          p = p + 2
+        }
+        ii = ii + 1
+      }
+    } else if sec_id == 7 {
+      let (n_exp, p0) = read_uleb(wasm, sec_start)
+      let mut p = p0
+      let mut ei = 0
+      while ei < n_exp {
+        let (nlen, p1) = read_uleb(wasm, p)
+        let ename = wasm.slice(p1, p1 + nlen).to_string()
+        p = p1 + nlen
+        let kind = wasm[p].to_int()
+        let (idx, p2) = read_uleb(wasm, p + 1)
+        p = p2
+        if kind == 0 && ename == "pion_fn_kernel" {
+          kernel_func_idx = idx
+        }
+        ei = ei + 1
+      }
+    } else if sec_id == 10 {
+      assert_true(kernel_func_idx >= n_imp_funcs, "pion_fn_kernel export must resolve to a defined Wasm function")
+      let target_def = kernel_func_idx - n_imp_funcs
+      let (n_bodies, p0) = read_uleb(wasm, sec_start)
+      let mut p = p0
+      let mut bi = 0
+      while bi < n_bodies {
+        let (blen, bstart) = read_uleb(wasm, p)
+        let bend = bstart + blen
+        if bi == target_def {
+          found_kernel_body = true
+          let (n_locs, ip0) = read_uleb(wasm, bstart)
+          let mut ip = ip0
+          let mut li = 0
+          while li < n_locs {
+            ip = skip_leb(wasm, ip) + 1
+            li = li + 1
+          }
+          while ip < bend {
+            let op = wasm[ip].to_int()
+            ip = ip + 1
+            if op == 0x00 || op == 0x01 || op == 0x05 || op == 0x0B || op == 0x0F || op == 0x1A || op == 0x1B {
+              ()
+            } else if op == 0x02 || op == 0x03 || op == 0x04 {
+              if (wasm[ip].to_int() & 0x80) != 0 {
+                ip = skip_leb(wasm, ip)
+              } else {
+                ip = ip + 1
+              }
+            } else if op == 0x0C || op == 0x0D || op == 0x10 || (op >= 0x20 && op <= 0x24) {
+              ip = skip_leb(wasm, ip)
+            } else if op == 0x0E {
+              let (nt, tp0) = read_uleb(wasm, ip)
+              let mut tp = tp0
+              let mut ti = 0
+              while ti <= nt {
+                tp = skip_leb(wasm, tp)
+                ti = ti + 1
+              }
+              ip = tp
+            } else if op == 0x11 {
+              ip = skip_leb(wasm, skip_leb(wasm, ip))
+            } else if op == 0x1C {
+              let (nt, tp) = read_uleb(wasm, ip)
+              ip = tp + nt
+            } else if op >= 0x28 && op <= 0x3E {
+              ip = skip_leb(wasm, skip_leb(wasm, ip))
+            } else if op == 0x3F || op == 0x40 {
+              ip = ip + 1
+            } else if op == 0x41 || op == 0x42 {
+              ip = skip_leb(wasm, ip)
+            } else if op == 0x43 {
+              ip = ip + 4
+            } else if op == 0x44 {
+              ip = ip + 8
+            } else if op >= 0x45 && op <= 0xC4 {
+              if op == 0x8E { n_f32_floor = n_f32_floor + 1 }
+              if op == 0x8D { n_f32_ceil = n_f32_ceil + 1 }
+              if op == 0x8F { n_f32_trunc = n_f32_trunc + 1 }
+              if op == 0x9C { n_f64_floor = n_f64_floor + 1 }
+              if op == 0x9B { n_f64_ceil = n_f64_ceil + 1 }
+              if op == 0x9D { n_f64_trunc = n_f64_trunc + 1 }
+            } else if op == 0xFC {
+              let (sub, sp) = read_uleb(wasm, ip)
+              if sub <= 7 {
+                ip = sp
+              } else if sub == 8 {
+                ip = skip_leb(wasm, sp) + 1
+              } else if sub == 9 {
+                ip = skip_leb(wasm, sp)
+              } else if sub == 10 {
+                ip = sp + 2
+              } else if sub == 11 {
+                ip = sp + 1
+              } else {
+                assert_true(false, "unexpected 0xFC sub-opcode " + sub.to_string())
+              }
+            } else {
+              assert_true(false, "unexpected Wasm opcode " + op.to_string())
+            }
+          }
+          assert_eq(ip, bend)
+        }
+        p = bend
+        bi = bi + 1
+      }
+    }
+    pos = sec_end
+  }
+  assert_true(found_kernel_body, "must locate and decode pion_fn_kernel Code body")
+  assert_eq(n_f32_floor, 1)
+  assert_eq(n_f32_ceil, 1)
+  assert_eq(n_f32_trunc, 1)
+  assert_eq(n_f64_floor, 2)
+  assert_eq(n_f64_ceil, 2)
+  assert_eq(n_f64_trunc, 2)
 }

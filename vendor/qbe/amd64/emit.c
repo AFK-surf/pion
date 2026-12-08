@@ -214,6 +214,8 @@ emitcon(Con *con, E *e)
 		if (con->sym.type == SThr) {
 			assert(!T.apple);
 			fprintf(e->f, "%%fs:%s%s@tpoff", p, l);
+		} else if (con->sym.type == SPriv) {
+			fprintf(e->f, "%df", 990001 + amd64_fp_priv_id(l));
 		} else {
 			assert((con->sym.type & ~SExt) == SGlo);
 			fprintf(e->f, "%s%s", p, l);
@@ -1009,7 +1011,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 		}
 	}
 	id0 += fn->nblk;
-	if (!T.apple)
+	if (!T.apple && !fn->lnk.priv)
 		elf_emitfnfin(fn->name, f);
 }
 
