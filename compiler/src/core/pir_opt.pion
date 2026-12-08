@@ -2150,12 +2150,7 @@ fn pir_ty_concrete_norm(g : QbeGen, ty : Ty) -> String {
 
 ///|
 fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kind : Int, arr_elem_ty : Ty) -> Bool {
-  if (arr_kind & 32) != 0 {
-    return bname != "Pion.Bytes.take_imm" && bname != "Pion.Scope" &&
-      bname != "Pion.Spawn" && bname != "Pion.FixedArray.makei" &&
-      !starts_with_str(bname, "Pion.Dyn.call:") && !bname.ends_with(".with_lock")
-  }
-  if starts_with_str(bname, "Pion.String.") || starts_with_str(bname, "Pion.StrView.") ||
+  let is_pure_prefix = starts_with_str(bname, "Pion.String.") || starts_with_str(bname, "Pion.StrView.") ||
     starts_with_str(bname, "Pion.StringBuilder.") ||
     (starts_with_str(bname, "Pion.Bytes.") && bname != "Pion.Bytes.take_imm") ||
     starts_with_str(bname, "Pion.ImmBytes.") || starts_with_str(bname, "Pion.BytesView.") ||
@@ -2169,7 +2164,26 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
     starts_with_str(bname, "Pion.Math.") || starts_with_str(bname, "Pion.Dyn.box:") ||
     bname == "Pion.Cast" || bname == "Pion.Ptr.addr" ||
     bname == "Pion.Ptr.str_data_ptr" || bname == "Pion.Ptr.bytes_data_ptr" ||
-    bname == "Pion.Ptr.array_data_ptr" || bname == "Pion.Ptr.fixed_array_data_ptr" ||
+    bname == "Pion.Ptr.array_data_ptr" || bname == "Pion.Ptr.fixed_array_data_ptr"
+  if (arr_kind & 32) != 0 {
+    // Fail-closed whitelist for `pir_block_may_take_imm_bytes`: any callback-taking
+    // builtin (Mutex::{update,with_lock}, FixedArray::makei, Scope, Spawn, Dyn.call),
+    // Mutex/Channel handoff, Bytes::take_imm, or unknown future builtin returns false.
+    return is_pure_prefix ||
+      starts_with_str(bname, "Pion.Array.") ||
+      (starts_with_str(bname, "Pion.FixedArray.") && bname != "Pion.FixedArray.makei") ||
+      starts_with_str(bname, "Pion.ImmArray.") ||
+      starts_with_str(bname, "Pion.Ptr.") ||
+      starts_with_str(bname, "Pion.World.") ||
+      starts_with_str(bname, "Pion.AtomicInt.") ||
+      starts_with_str(bname, "Pion.Bench.") ||
+      starts_with_str(bname, "Pion.RtPrim.") ||
+      bname == "Pion.BlackBox" || bname == "Pion.DebugAssert" ||
+      bname == "Pion.Panic" || bname == "Pion.PhysicalEqual" ||
+      bname == "Pion.Sha256Hex" || bname == "Pion.FsMmapRo" ||
+      bname == "Pion.FsWriteAtomicBytes"
+  }
+  if is_pure_prefix ||
     bname == "Pion.Array.get" || bname == "Pion.Array.length" ||
     bname == "Pion.Array.new" || bname == "Pion.Array.with_capacity" ||
     bname == "Pion.Array.make" || bname == "Pion.Array.is_empty" ||
@@ -2279,6 +2293,16 @@ fn pir_arr_borrow_scan_expr(g : QbeGen, lg : LG, e : LExpr, tmp : String, arr_ki
       pir_arr_borrow_scan_expr(g, lg, t, tmp, arr_kind, arr_elem_ty, vis, st) &&
       pir_arr_borrow_scan_expr(g, lg, el, tmp, arr_kind, arr_elem_ty, vis, st)
     LPure(pname, args, _) => {
+      if (arr_kind & 32) != 0 {
+        let mut ci = 0
+        while ci < args.length() {
+          match l_expr_ty(args[ci]) {
+            TFn(_, _) | TDynTrait(_) => return false
+            _ => ()
+          }
+          ci = ci + 1
+        }
+      }
       let a0 = if args.length() > 0 { l_expr_ty(args[0]) } else { TUnit }
       if !pir_builtin_arr_borrow_safe(g, pname, a0, arr_kind, arr_elem_ty) { return false }
       let mut i = 0
@@ -2402,6 +2426,16 @@ fn pir_arr_borrow_scan_stmts(
         }
         match callee {
           CBuiltin(bname) => {
+            if (sub_kind & 32) != 0 {
+              let mut ci = 0
+              while ci < args.length() {
+                match l_expr_ty(match args[ci] { AVal(x) | AMut(x) => x }) {
+                  TFn(_, _) | TDynTrait(_) => return false
+                  _ => ()
+                }
+                ci = ci + 1
+              }
+            }
             let a0 = if args.length() > 0 { l_expr_ty(match args[0] { AVal(x) | AMut(x) => x }) } else { TUnit }
             if !pir_builtin_arr_borrow_safe(g, bname, a0, sub_kind, arr_elem_ty) { return false }
           }

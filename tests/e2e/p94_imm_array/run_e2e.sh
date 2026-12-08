@@ -2269,6 +2269,82 @@ if ! printf '%s\n' "$BV_SCAN_SSA" | grep -q '@wh_fast_'; then
   echo "FAIL: pure-callee TBytes loop lost while-BCE hoisting" >&2
   exit 1
 fi
-echo "PASS: Issue #500 Phase 2 ImmBytes & ImmBytesView (Native dev+rel+MT+mmap+trap+xcall+deep+oob+bv_gate + Wasm32)"
+
+# t11/t12/t13: Mutex::update callback stealing Bytes via take_imm while BytesView is live
+# must NOT allow stack-elided BytesView (must emit heap `$pion_alloc_uninit(w 24, w 4, ...)`).
+cat > "$TMP_DIR/ib_mutex_update.pion" <<'EOF'
+fn check_block_update(b : Bytes, m : Mutex[Int]) -> Int {
+  let r = {
+    let v = b.view(0, 4)
+    m.update(fn(cur : Int) -> Int {
+      let im = b.take_imm()
+      cur + im.length()
+    })
+    let g = Bytes::new(64)
+    g[0] = b'\x7F'
+    v[0].to_int() * 1000 + g[0].to_int()
+  }
+  r
+}
+fn check_loop_update(b : Bytes, m : Mutex[Int]) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < 1 {
+    let v = b.view(0, 4)
+    m.update(fn(cur : Int) -> Int {
+      let im = b.take_imm()
+      cur + im.length()
+    })
+    let g = Bytes::new(64)
+    g[0] = b'\x55'
+    acc = acc + v[0].to_int() * 1000 + g[0].to_int()
+    i = i + 1
+  }
+  acc
+}
+pub fn main(w : World) -> Int {
+  let b1 = Bytes::new(64)
+  b1[0] = b'\x2A'
+  let m1 : Mutex[Int] = Mutex::new(0)
+  let r1 = check_block_update(b1, m1)
+  let b2 = Bytes::new(64)
+  b2[0] = b'\x2B'
+  let m2 : Mutex[Int] = Mutex::new(0)
+  let r2 = check_loop_update(b2, m2)
+  let m1v = m1.with_lock(fn(x : Int) -> Int { x })
+  let m2v = m2.with_lock(fn(x : Int) -> Int { x })
+  io_println(
+    w,
+    "T11:" + r1.to_string() + ":" + r2.to_string() + ":" + m1v.to_string() + ":" + m2v.to_string() + ":" + b1.length().to_string() + ":" + b2.length().to_string(),
+  )
+  0
+}
+EOF
+EXP_T11="T11:42127:43085:64:64:0:0"
+"$PIONC" build -o "$TMP_DIR/ib_t11_dev" "$TMP_DIR/ib_mutex_update.pion"
+GOT_T11_DEV="$("$TMP_DIR/ib_t11_dev")"
+[ "$GOT_T11_DEV" = "$EXP_T11" ] || { echo "FAIL: ib_t11 dev: got $GOT_T11_DEV expected $EXP_T11" >&2; exit 1; }
+"$PIONC" build --release --emit-ssa "$TMP_DIR/ib_t11_rel.ssa" -o "$TMP_DIR/ib_t11_rel" "$TMP_DIR/ib_mutex_update.pion"
+GOT_T11_REL="$("$TMP_DIR/ib_t11_rel")"
+[ "$GOT_T11_REL" = "$EXP_T11" ] || { echo "FAIL: ib_t11 rel: got $GOT_T11_REL expected $EXP_T11" >&2; exit 1; }
+# Mutation-proof SSA gate: BOTH check_block_update and check_loop_update MUST heap-allocate BytesView
+T11_BLK_SSA="$(awk '/function .* \$pion_fn_check_block_update\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_t11_rel.ssa")"
+T11_BLK_ALLOCS="$(printf '%s\n' "$T11_BLK_SSA" | grep -c 'pion_alloc_uninit(w 24, w 4' || true)"
+if [ "$T11_BLK_ALLOCS" -lt 1 ]; then
+  echo "FAIL: check_block_update stack-elided BytesView across Mutex::update (expected >=1 heap view alloc, got $T11_BLK_ALLOCS)" >&2
+  exit 1
+fi
+T11_LOOP_SSA="$(awk '/function .* \$pion_fn_check_loop_update\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_t11_rel.ssa")"
+T11_LOOP_ALLOCS="$(printf '%s\n' "$T11_LOOP_SSA" | grep -c 'pion_alloc_uninit(w 24, w 4' || true)"
+if [ "$T11_LOOP_ALLOCS" -lt 1 ]; then
+  echo "FAIL: check_loop_update stack-elided BytesView across Mutex::update (expected >=1 heap view alloc, got $T11_LOOP_ALLOCS)" >&2
+  exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 --release -o "$TMP_DIR/ib_t11.wasm" "$TMP_DIR/ib_mutex_update.pion"
+  GOT_T11_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/ib_t11.wasm")"
+  [ "$GOT_T11_WASM" = "$EXP_T11" ] || { echo "FAIL: ib_t11 wasm32: got $GOT_T11_WASM expected $EXP_T11" >&2; exit 1; }
+fi
+echo "PASS: Issue #500 Phase 2 ImmBytes & ImmBytesView (Native dev+rel+MT+mmap+trap+xcall+deep+oob+bv_gate+t11_ssa + Wasm32)"
 
 echo "=== ALL J3 ImmArray E2E CHECKS PASSED ==="
