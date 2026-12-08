@@ -2374,4 +2374,79 @@ if command -v node >/dev/null 2>&1; then
 fi
 echo "PASS: Issue #500 Phase 2 ImmBytes & ImmBytesView (Native dev+rel+MT+mmap+trap+xcall+deep+oob+bv_gate+t11_ssa + Wasm32)"
 
+# Static immortal top-level ImmArray/ImmBytes + pure extern "C" init_consts elision (Native + Wasm32 --wasm-plugin)
+cat > "$TMP_DIR/static_imm_ext.pion" <<'EOF'
+let S_EMPTY : ImmArray[Int] = []
+let S_NEW : ImmArray[String] = ImmArray::new()
+let S_FROM : ImmArray[Int] = ImmArray::from_array([10, -20, 30])
+let S_I1 : ImmArray[Int] = [1, 2, 3]
+let S_I2 : ImmArray[Int] = [1, 2, 3]
+let S_BYTES : ImmArray[Byte] = [b'\x00', b'\x2A', b'\xFF']
+let S_DBL : ImmArray[Double] = [0.0, -0.0]
+let S_FLT : ImmArray[Float] = [0.0f, -0.0f]
+let S_STR : ImmArray[String] = ["hi", "pion", "中文"]
+let S_IB0 : ImmBytes = ImmBytes::new()
+let S_IB1 : ImmBytes = ImmBytes::from_string("pion")
+let S_IB2 : ImmBytes = ImmBytes::from_string("你好")
+
+fn make_init_cnt() -> Array[Int] {
+  let a : Array[Int] = [77]
+  a
+}
+let DYN_INIT_MARK : Array[Int] = make_init_cnt()
+
+pub extern "C" fn pure_abi() -> Int { 42 }
+pub extern "C" fn read_static() -> Int {
+  let loc : ImmArray[Int] = [5, 6]
+  let copy = S_FROM.to_array()
+  copy[0] = 999
+  let eq_ok = if S_I1 == S_I2 && !physical_equal(S_I1, S_I2) { 1 } else { 0 }
+  let neg0_ok = if S_DBL[1].reinterpret_as_uint64() == 0x8000000000000000UL &&
+    S_FLT[1].reinterpret_as_uint() == 0x80000000U { 1 } else { 0 }
+  let ib_ok = if S_IB0.length() == 0 && S_IB1.to_string() == "pion" &&
+    S_IB2.length() == 6 && S_IB1.as_view().subview(1, 3).to_string() == "io" { 1 } else { 0 }
+  S_EMPTY.length() + S_NEW.length() + S_FROM[0] + S_FROM[1] + S_FROM[2] +
+    S_BYTES[1].to_int() + S_STR[2].length() + loc[1] + eq_ok + neg0_ok + ib_ok +
+    DYN_INIT_MARK[0]
+}
+pub fn main(w : World) -> Int {
+  let acc = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut t = 0
+    while t < 4 {
+      spawn(s, fn() -> Unit {
+        let _ = acc.fetch_add(S_FROM[2] + S_STR[1].length() + S_IB1.length())
+      })
+      t = t + 1
+    }
+  })
+  io_println(w, "SIMM:" + pure_abi().to_string() + ":" + read_static().to_string() + ":" + acc.load().to_string())
+  0
+}
+EOF
+EXP_SIMM="SIMM:42:154:152"
+"$PIONC" build -o "$TMP_DIR/static_imm_dev" "$TMP_DIR/static_imm_ext.pion"
+GOT_SIMM_DEV="$("$TMP_DIR/static_imm_dev")"
+[ "$GOT_SIMM_DEV" = "$EXP_SIMM" ] || { echo "FAIL: static_imm dev: got $GOT_SIMM_DEV expected $EXP_SIMM" >&2; exit 1; }
+"$PIONC" build --release --emit-ssa "$TMP_DIR/static_imm_rel.ssa" -o "$TMP_DIR/static_imm_rel" "$TMP_DIR/static_imm_ext.pion"
+GOT_SIMM_REL="$("$TMP_DIR/static_imm_rel")"
+[ "$GOT_SIMM_REL" = "$EXP_SIMM" ] || { echo "FAIL: static_imm rel: got $GOT_SIMM_REL expected $EXP_SIMM" >&2; exit 1; }
+PURE_ABI_SSA="$(awk '/export function w \$pure_abi\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/static_imm_rel.ssa")"
+if printf '%s\n' "$PURE_ABI_SSA" | grep -q 'init_consts'; then
+  echo "FAIL: pure_abi must omit init_consts prologue" >&2
+  exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 --wasm-plugin --release -o "$TMP_DIR/static_imm_plug.wasm" "$TMP_DIR/static_imm_ext.pion"
+  GOT_SIMM_WASM="$(node -e '
+    const fs = require("fs");
+    const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+    if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("expected 0 imports");
+    const inst = new WebAssembly.Instance(mod, {});
+    console.log(inst.exports.pure_abi() + ":" + inst.exports.read_static());
+  ' "$TMP_DIR/static_imm_plug.wasm")"
+  [ "$GOT_SIMM_WASM" = "42:154" ] || { echo "FAIL: static_imm wasm plugin: got $GOT_SIMM_WASM expected 42:154" >&2; exit 1; }
+fi
+echo "PASS: static immortal ImmArray/ImmBytes + pure extern C init_consts elision (Native dev+rel+MT+SSA + Wasm32 0-import)"
+
 echo "=== ALL J3 ImmArray E2E CHECKS PASSED ==="

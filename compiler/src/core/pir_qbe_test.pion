@@ -4246,3 +4246,114 @@ test "pir_arr_make_zero_and_fill_unrolled" {
   assert_eq(big8[0], 99L)
   assert_eq(big8[39999], 99L)
 }
+
+///|
+fn pir_test_extract_fn_ssa(ssa : String, hdr : String) -> String {
+  let idx = ssa.index_of(hdr)
+  if idx < 0 {
+    return ""
+  }
+  let rest = slice_str(ssa, idx, ssa.length())
+  let end_i = rest.index_of("\n}\n")
+  if end_i < 0 {
+    rest
+  } else {
+    slice_str(rest, 0, end_i + 2)
+  }
+}
+
+///|
+test "pir_static_imm_arr_bytes_and_pure_extern_init" {
+  // 1. All-static package: top-level ImmArray (all 11 elem types + empty + new + from_array)
+  //    and ImmBytes (new + ASCII + UTF-8) compile to static immortal descriptors with empty `init_consts`.
+  let src_static =
+    #|let IA_EMPTY : ImmArray[Int] = []
+    #|let IA_NEW : ImmArray[String] = ImmArray::new()
+    #|let IA_FROM : ImmArray[Int] = ImmArray::from_array([10, -20, 30])
+    #|let IA_INT : ImmArray[Int] = [0, -1, -2147483648, 2147483647]
+    #|let IA_UINT : ImmArray[UInt] = [0U, 4294967295U]
+    #|let IA_CHAR : ImmArray[Char] = ['A', '\n']
+    #|let IA_I64 : ImmArray[Int64] = [0L, -1L, 0x123456789AL]
+    #|let IA_U64 : ImmArray[UInt64] = [0UL, 99UL]
+    #|let IA_DBL : ImmArray[Double] = [0.0, -0.0, 3.25]
+    #|let IA_FLT : ImmArray[Float] = [0.0f, -0.0f, 1.5f]
+    #|let IA_BYTE : ImmArray[Byte] = [b'\x00', b'\xFF', b'\x2A']
+    #|let IA_I8 : ImmArray[Int8] = [-128, 0, 127]
+    #|let IA_BOOL : ImmArray[Bool] = [false, true, false]
+    #|let IA_STR : ImmArray[String] = ["alpha", "beta", "中文"]
+    #|let IB_EMPTY : ImmBytes = ImmBytes::new()
+    #|let IB_ASCII : ImmBytes = ImmBytes::from_string("pion")
+    #|let IB_UTF8 : ImmBytes = ImmBytes::from_string("你好")
+    #|pub extern "C" fn abi_ver() -> Int { 7 }
+    #|pub fn read_all() -> Int {
+    #|  let loc_imm : ImmArray[Int] = [1, 2, 3, 4]
+    #|  let loc_empty : ImmArray[Byte] = []
+    #|  IA_EMPTY.length() + IA_NEW.length() + IA_FROM[1] + IA_INT[3] +
+    #|  IA_UINT.length() + IA_CHAR.length() + IA_I64.length() + IA_U64.length() +
+    #|  IA_DBL.length() + IA_FLT.length() + IA_BYTE.length() + IA_I8.length() +
+    #|  IA_BOOL.length() + IA_STR.length() + IB_EMPTY.length() + IB_ASCII.length() +
+    #|  IB_UTF8.length() + loc_imm[2] + loc_empty.length()
+    #|}
+  let cr1 = check_source_files_full("imm_static_pkg", ["main.pion"], [src_static])
+  assert_true(cr1.diagnostics.length() == 0, check_result_to_json(cr1.diagnostics))
+  let nat1 = emit_qbe_package_with_tc_target(cr1.pkg, cr1.tc, true, "")
+  let wasm1 = emit_qbe_package_with_tc_target(cr1.pkg, cr1.tc, true, "wasm32")
+  assert_true(nat1.ssa.contains("function $pion_init_consts() {\n@start\n    ret\n}"), "all-static ImmArray/ImmBytes has empty init_consts")
+  assert_true(nat1.ssa.contains("$__pion_imm_"), "emits $__pion_imm_ static descriptors")
+  assert_true(!nat1.ssa.contains("call $pion_arr_copy("), "zero pion_arr_copy for static ImmArray consts & literals")
+  assert_true(!nat1.ssa.contains("call $pion_rc_immortalize("), "zero pion_rc_immortalize for static ImmArray/ImmBytes")
+  assert_true(emit_wasm_from_ssa(wasm1.ssa).length() > 8, "Wasm32 compiles all static ImmArray/ImmBytes")
+
+  // 2. Extern C `init_consts` elision: pure/const-free exports omit guard; const-ref,
+  //    helper-call, closure, and custom-Eq `contains` exports keep guard.
+  let src_ext =
+    #|struct CKey { x : Int }
+    #|impl Eq for CKey { fn equal(a : CKey, b : CKey) -> Bool { a.x == b.x } }
+    #|let RUNTIME_ARR : Array[Int] = [1, 2, 3]
+    #|fn helper_read() -> Int { RUNTIME_ARR.length() }
+    #|pub extern "C" fn ext_pure(a : Int, b : Int) -> Int {
+    #|  if a > b { a - b } else { b - a + 1 }
+    #|}
+    #|pub extern "C" fn ext_const_ref() -> Int { RUNTIME_ARR.length() }
+    #|pub extern "C" fn ext_calls_helper() -> Int { helper_read() }
+    #|pub extern "C" fn ext_custom_eq_contains(x : Int) -> Int {
+    #|  let ks : Array[CKey] = [CKey::{ x: x }]
+    #|  if ks.contains(CKey::{ x: 1 }) { 1 } else { 0 }
+    #|}
+  let cr2 = check_source_files_full("ext_init_pkg", ["main.pion"], [src_ext])
+  assert_true(cr2.diagnostics.length() == 0, check_result_to_json(cr2.diagnostics))
+  let nat2 = emit_qbe_package_with_tc_target(cr2.pkg, cr2.tc, true, "")
+  let wasm2 = emit_qbe_package_with_tc_target(cr2.pkg, cr2.tc, true, "wasm32")
+  assert_true(emit_wasm_from_ssa(wasm2.ssa).length() > 8, "Wasm32 compiles extern init elision")
+  // Extract individual extern fn bodies from SSA
+  let fn_pure = pir_test_extract_fn_ssa(nat2.ssa, "export function w $ext_pure(")
+  let fn_cref = pir_test_extract_fn_ssa(nat2.ssa, "export function w $ext_const_ref(")
+  let fn_help = pir_test_extract_fn_ssa(nat2.ssa, "export function w $ext_calls_helper(")
+  let fn_ceq = pir_test_extract_fn_ssa(nat2.ssa, "export function w $ext_custom_eq_contains(")
+  assert_true(!fn_pure.contains("init_consts"), "pure extern C must omit init_consts prologue")
+  assert_true(fn_cref.contains("init_consts"), "const-reading extern C must keep init_consts")
+  assert_true(fn_help.contains("init_consts"), "helper-calling extern C must keep init_consts")
+  assert_true(fn_ceq.contains("init_consts"), "custom-Eq contains extern C must keep init_consts")
+
+  // 3. Runtime execution of static immortal ImmArray & ImmBytes literals inside test runner
+  let a1 : ImmArray[Int] = [10, -20, 30]
+  let a2 : ImmArray[Int] = [10, -20, 30]
+  let a_empty : ImmArray[Int] = []
+  let a_str : ImmArray[String] = ["hi", "pion"]
+  let a_dbl : ImmArray[Double] = [0.0, -0.0]
+  let a_flt : ImmArray[Float] = [0.0f, -0.0f]
+  assert_eq(a1.length(), 3)
+  assert_eq(a1[1], -20)
+  assert_true(a1 == a2, "ImmArray value eq")
+  assert_true(!physical_equal(a1, a2), "distinct syntactic ImmArray literal sites have distinct addresses")
+  assert_eq(a_empty.length(), 0)
+  assert_eq(a_str[1], "pion")
+  assert_eq(a_dbl[0].reinterpret_as_uint64(), 0UL)
+  assert_eq(a_dbl[1].reinterpret_as_uint64(), 0x8000000000000000UL)
+  assert_eq(a_flt[0].reinterpret_as_uint(), 0U)
+  assert_eq(a_flt[1].reinterpret_as_uint(), 0x80000000U)
+  let mut_copy = a1.to_array()
+  mut_copy[0] = 999
+  assert_eq(a1[0], 10)
+  assert_eq(mut_copy[0], 999)
+}

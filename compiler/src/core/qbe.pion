@@ -18521,6 +18521,27 @@ fn qbe_i32_literal_sym(g : QbeGen, content_key : String) -> String {
 }
 
 ///|
+/// Content-addressed free `__pion_imm_<pkg><hash8>[_<k>]` base symbol (without
+/// `$`): checked against user C symbols (`_hdr` & `_words`) and prior tables.
+/// `$__pion_imm_*_hdr` is recognized by `inline_rc` as statically immortal.
+fn qbe_imm_data_sym(g : QbeGen, content_key : String) -> String {
+  let taken = qbe_extern_c_syms(g)
+  let prefix = "__pion_imm_" + g.pkg_prefix
+  let base = qbe_fn_hash8(content_key)
+  let mut cand = prefix + base
+  let mut k = 1
+  while g.i32_literal_used_syms.contains(cand) ||
+    taken.contains(cand) ||
+    taken.contains(cand + "_hdr") ||
+    taken.contains(cand + "_words") {
+    cand = prefix + base + "_" + k.to_string()
+    k = k + 1
+  }
+  g.i32_literal_used_syms.set(cand, true)
+  cand
+}
+
+///|
 fn qbe_clean_float_lit(raw : String) -> String {
   let sb = StringBuilder()
   let mut len = raw.length()
@@ -20824,7 +20845,446 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
         EUnit(_) => "z 8"
         _ => ""
       }
+    TImmArray(elem_ty) => qbe_try_static_const_imm_array_rhs(g, cd, elem_ty)
+    TImmBytes => qbe_try_static_const_imm_bytes_rhs(g, cd)
     _ => ""
+  }
+}
+
+///|
+/// Materializes a top-level `const ImmArray[scalar/String]` (`[...]`,
+/// `ImmArray::new()`, or `ImmArray::from_array([...])`) as a static immortal
+/// `PionHeader + PionArray` descriptor (`flags = FROZEN | IMMORTAL | DEEP_FROZEN`)
+/// so `init_consts` runs zero code (`0` `pion_arr_copy`, `0` `pion_rc_immortalize`).
+fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) -> String {
+  if qbe_is_packed_val_ty(g, elem_ty) || qbe_lookup_try_into_conv(g, expr_span(cd.value)) is Some(_) {
+    return ""
+  }
+  let elems_opt : Option[Array[Expr]] = match cd.value {
+    EArrayLit(es, _) => Some(es)
+    ECall(EPath("ImmArray", "new", _), args, _) if args.length() == 0 => Some([])
+    ECall(EPath("ImmArray", "from_array", _), args, _) if args.length() == 1 =>
+      match args[0] {
+        EArrayLit(es, lit_sp) if qbe_lookup_try_into_conv(g, lit_sp) is None => Some(es)
+        _ => None
+      }
+    _ => None
+  }
+  let elems = match elems_opt {
+    Some(es) => es
+    None => return ""
+  }
+  let n_elems = elems.length()
+  let mut align_str = ""
+  let mut elem_is_obj = "0"
+  let mut stride_str = ""
+  let mut is_rodata = true
+  let words = StringBuilder()
+  let mut ci = 0
+  while ci < n_elems {
+    if qbe_lookup_try_into_conv(g, expr_span(elems[ci])) is Some(_) {
+      return ""
+    }
+    ci = ci + 1
+  }
+  match elem_ty {
+    TInt => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let word = match elems[i] {
+          EInt(raw, _) => qbe_parse_int64_lit(raw).to_int()
+          EUnary("-", EInt(raw, _), _) => (0L - qbe_parse_int64_lit(raw)).to_int()
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("w ")
+        words.write_string(word.to_string())
+        i = i + 1
+      }
+    }
+    TUInt => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let word = match elems[i] {
+          EUInt(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw).to_int()
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("w ")
+        words.write_string(word.to_string())
+        i = i + 1
+      }
+    }
+    TChar => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let word = match elems[i] {
+          EChar(raw, _) => qbe_parse_char_lit(raw)
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("w ")
+        words.write_string(word.to_string())
+        i = i + 1
+      }
+    }
+    TInt64 => {
+      align_str = "8"
+      stride_str = "0"
+      let mut i = 0
+      while i < n_elems {
+        let v = match elems[i] {
+          EInt64(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw)
+          EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) =>
+            0L - qbe_parse_int64_lit(raw)
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("l ")
+        words.write_string(v.to_string())
+        i = i + 1
+      }
+    }
+    TUInt64 => {
+      align_str = "8"
+      stride_str = "0"
+      let mut i = 0
+      while i < n_elems {
+        let v = match elems[i] {
+          EUInt64(raw, _) | EInt64(raw, _) | EInt(raw, _) => qbe_parse_int64_lit(raw)
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("l ")
+        words.write_string(v.to_string())
+        i = i + 1
+      }
+    }
+    TDouble => {
+      align_str = "8"
+      stride_str = "0"
+      let mut i = 0
+      while i < n_elems {
+        let lit = match elems[i] {
+          EDouble(raw, _) => qbe_clean_float_lit(raw)
+          EUnary("-", EDouble(raw, _), _) => {
+            let c = qbe_clean_float_lit(raw)
+            if c.starts_with("-") { return "" } else { "-" + c }
+          }
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("d d_")
+        words.write_string(lit)
+        i = i + 1
+      }
+    }
+    TFloat => {
+      align_str = "4"
+      stride_str = "4"
+      let mut i = 0
+      while i < n_elems {
+        let lit = match elems[i] {
+          EFloat(raw, _) | EDouble(raw, _) => qbe_clean_float_lit(raw)
+          EUnary("-", EFloat(raw, _), _) | EUnary("-", EDouble(raw, _), _) => {
+            let c = qbe_clean_float_lit(raw)
+            if c.starts_with("-") { return "" } else { "-" + c }
+          }
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("s s_")
+        words.write_string(lit)
+        i = i + 1
+      }
+    }
+    TByte => {
+      align_str = "1"
+      stride_str = "1"
+      let mut i = 0
+      while i < n_elems {
+        let bv = match elems[i] {
+          EByte(raw, _) => qbe_parse_char_lit(raw) & 255
+          EInt(raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("b ")
+        words.write_string(bv.to_string())
+        i = i + 1
+      }
+    }
+    TInt8 => {
+      align_str = "1"
+      stride_str = "1"
+      let mut i = 0
+      while i < n_elems {
+        let bv = match elems[i] {
+          EInt(raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
+          EUnary("-", EInt(raw, _), _) => ((0L - qbe_parse_int64_lit(raw)) & 255L).to_int()
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("b ")
+        words.write_string(bv.to_string())
+        i = i + 1
+      }
+    }
+    TBool => {
+      align_str = "1"
+      stride_str = "1"
+      let mut i = 0
+      while i < n_elems {
+        let bv = match elems[i] {
+          EBool(b, _) => if b { 1 } else { 0 }
+          _ => return ""
+        }
+        if i > 0 { words.write_string(", ") }
+        words.write_string("b ")
+        words.write_string(bv.to_string())
+        i = i + 1
+      }
+    }
+    TString => {
+      let mut vi = 0
+      while vi < n_elems {
+        match elems[vi] {
+          EString(_, _) => ()
+          _ => return ""
+        }
+        vi = vi + 1
+      }
+      align_str = "8"
+      elem_is_obj = "1"
+      stride_str = "0"
+      is_rodata = false
+      let mut i = 0
+      while i < n_elems {
+        match elems[i] {
+          EString(s, _) => {
+            let sid = qbe_intern_string(g, s)
+            if i > 0 { words.write_string(", ") }
+            words.write_string("l $pion_str_")
+            words.write_string(sid.to_string())
+            words.write_string("_hdr + 24")
+          }
+          _ => return ""
+        }
+        i = i + 1
+      }
+    }
+    _ => return ""
+  }
+  let words_s = words.to_string()
+  let sym = "$" + qbe_imm_data_sym(
+    g,
+    "ci|" + cd.name + "|" + align_str + "|" + elem_is_obj + "|" + stride_str + "|" + n_elems.to_string(),
+  )
+  let n = n_elems.to_string()
+  let data = StringBuilder()
+  if n_elems > 0 {
+    if is_rodata {
+      data.write_string("section \".rodata\" ")
+    }
+    data.write_string("data " + sym + "_words = align " + align_str + " { ")
+    data.write_string(words_s)
+    data.write_string(" }\n")
+    data.write_string(
+      "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l " +
+      n + ", l " + n + ", w " + elem_is_obj + ", w " + stride_str + ", l " + sym + "_words }\n",
+    )
+  } else {
+    data.write_string(
+      "section \".rodata\" data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l 0, l 0, w " +
+      elem_is_obj + ", w " + stride_str + ", l 0 }\n",
+    )
+  }
+  g.i32_literal_tables.push(data.to_string())
+  "l " + sym + "_hdr + 24"
+}
+
+///|
+/// Materializes a top-level `const ImmBytes` (`ImmBytes::new()` or
+/// `ImmBytes::from_string("...")`) as a static immortal `PionHeader + PionBytes`
+/// descriptor (`PION_TAG_BYTES = 2`, `flags = FROZEN | IMMORTAL | DEEP_FROZEN`).
+fn qbe_try_static_const_imm_bytes_rhs(g : QbeGen, cd : ConstDecl) -> String {
+  if qbe_lookup_try_into_conv(g, expr_span(cd.value)) is Some(_) {
+    return ""
+  }
+  let s_opt : Option[String] = match cd.value {
+    ECall(EPath("ImmBytes", "new", _), args, _) if args.length() == 0 => Some("")
+    ECall(EPath("ImmBytes", "from_string", _), args, _) if args.length() == 1 =>
+      match args[0] {
+        EString(s, arg_sp) if qbe_lookup_try_into_conv(g, arg_sp) is None => Some(s)
+        _ => None
+      }
+    _ => None
+  }
+  let s = match s_opt {
+    Some(v) => v
+    None => return ""
+  }
+  let sym = "$" + qbe_imm_data_sym(g, "cb|" + cd.name + "|" + s.length().to_string())
+  let data = StringBuilder()
+  if s.length() == 0 {
+    data.write_string(
+      "section \".rodata\" data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l 0, l 0, l 0 }\n",
+    )
+  } else {
+    let nbytes = if qbe_str_is_ascii(s) {
+      s.length()
+    } else {
+      str_to_utf8_ints(s).length()
+    }
+    let n = nbytes.to_string()
+    data.write_string("section \".rodata\" data " + sym + "_words = align 1 { ")
+    qbe_emit_str_bytes_data(data, s)
+    data.write_string(" }\n")
+    data.write_string(
+      "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l " +
+      n + ", l " + n + ", l " + sym + "_words }\n",
+    )
+  }
+  g.i32_literal_tables.push(data.to_string())
+  "l " + sym + "_hdr + 24"
+}
+
+///|
+/// Fail-closed check for whether an `extern "C" fn` body can possibly observe
+/// any module-level constant (directly via `LConstRef`, or transitively via any
+/// user/extern/indirect/callback/custom-`Eq` call or escaped function/closure).
+/// Purely self-contained constant-free exports (e.g. `abi_version() -> Int { 1 }`)
+/// return `false` and skip the `init_consts` prologue for zero startup latency.
+fn qbe_builtin_is_const_free(g : QbeGen, bname : String, arg0_ty : Ty) -> Bool {
+  if bname == "Pion.Array.contains" || bname == "Pion.FixedArray.contains" ||
+    bname == "Pion.ImmArray.contains" {
+    return match arg0_ty {
+      TArray(et) | TFixedArray(et) | TImmArray(et) => !qbe_ty_has_custom_eq_fast(g, et, 0)
+      _ => false
+    }
+  }
+  starts_with_str(bname, "Pion.I32.") || starts_with_str(bname, "Pion.I64.") ||
+  starts_with_str(bname, "Pion.U32.") || starts_with_str(bname, "Pion.U64.") ||
+  starts_with_str(bname, "Pion.U8.") || starts_with_str(bname, "Pion.I8.") ||
+  starts_with_str(bname, "Pion.Double.") || starts_with_str(bname, "Pion.Float.") ||
+  starts_with_str(bname, "Pion.Bool.") || starts_with_str(bname, "Pion.Char.") ||
+  starts_with_str(bname, "Pion.Math.") || starts_with_str(bname, "Pion.Ptr.") ||
+  starts_with_str(bname, "Pion.String.") || starts_with_str(bname, "Pion.StrView.") ||
+  starts_with_str(bname, "Pion.Bytes.") || starts_with_str(bname, "Pion.BytesView.") ||
+  starts_with_str(bname, "Pion.ImmBytes.") || starts_with_str(bname, "Pion.ImmBytesView.") ||
+  bname == "Pion.Array.new" || bname == "Pion.Array.with_capacity" ||
+  bname == "Pion.Array.make" || bname == "Pion.Array.get" ||
+  bname == "Pion.Array.length" || bname == "Pion.Array.is_empty" ||
+  bname == "Pion.Array.copy" || bname == "Pion.Array.push" ||
+  bname == "Pion.Array.set" || bname == "Pion.Array.pop" ||
+  bname == "Pion.Array.clear" || bname == "Pion.Array.truncate" ||
+  bname == "Pion.Array.extend" || bname == "Pion.Array.reverse" ||
+  bname == "Pion.Array.swap" || bname == "Pion.Array.sort" ||
+  bname == "Pion.Array.take_imm" || bname == "Pion.Array.join" ||
+  bname == "Pion.FixedArray.make" || bname == "Pion.FixedArray.get" ||
+  bname == "Pion.FixedArray.length" || bname == "Pion.FixedArray.copy" ||
+  bname == "Pion.FixedArray.from_array" || bname == "Pion.FixedArray.to_imm" ||
+  bname == "Pion.FixedArray.set" || bname == "Pion.FixedArray.reverse" ||
+  bname == "Pion.FixedArray.fill" || bname == "Pion.FixedArray.swap" ||
+  bname == "Pion.FixedArray.blit_to" ||
+  bname == "Pion.ImmArray.new" || bname == "Pion.ImmArray.make" ||
+  bname == "Pion.ImmArray.get" || bname == "Pion.ImmArray.length" ||
+  bname == "Pion.ImmArray.is_empty" || bname == "Pion.ImmArray.copy" ||
+  bname == "Pion.ImmArray.from_array" || bname == "Pion.ImmArray.to_array" ||
+  starts_with_str(bname, "Pion.Option.") || starts_with_str(bname, "Pion.Res.") ||
+  bname == "Pion.Cast" || bname == "Pion.PhysicalEqual" ||
+  bname == "Pion.DebugAssert" || bname == "Pion.Panic" || bname == "Pion.BlackBox"
+}
+
+///|
+fn qbe_lexpr_needs_init_consts(g : QbeGen, e : LExpr) -> Bool {
+  match e {
+    LVar(_, _) | LLit(_, _, _) => false
+    LConstRef(_, _) | LFnRef(_, _, _) | LClosure(_, _, _, _, _, _) => true
+    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) => qbe_lexpr_needs_init_consts(g, x)
+    LBin(op, l, r, _) =>
+      ((op == "==" || op == "!=") &&
+        (qbe_ty_has_custom_eq_fast(g, l_expr_ty(l), 0) || qbe_ty_has_custom_eq_fast(g, l_expr_ty(r), 0))) ||
+      qbe_lexpr_needs_init_consts(g, l) || qbe_lexpr_needs_init_consts(g, r)
+    LIte(c, t, el, _) =>
+      qbe_lexpr_needs_init_consts(g, c) || qbe_lexpr_needs_init_consts(g, t) || qbe_lexpr_needs_init_consts(g, el)
+    LPure(pname, args, _) => {
+      let a0 = if args.length() > 0 { l_expr_ty(args[0]) } else { TUnit }
+      if !qbe_builtin_is_const_free(g, pname, a0) { return true }
+      let mut i = 0
+      while i < args.length() {
+        match l_expr_ty(args[i]) { TFn(_, _) | TDynTrait(_) => return true; _ => () }
+        if qbe_lexpr_needs_init_consts(g, args[i]) { return true }
+        i = i + 1
+      }
+      false
+    }
+    LCtor(_, _, es, _) | LStruct(_, es, _) | LTuple(es, _) | LArrayLit(es, _) => {
+      let mut i = 0
+      while i < es.length() {
+        if qbe_lexpr_needs_init_consts(g, es[i]) { return true }
+        i = i + 1
+      }
+      false
+    }
+  }
+}
+
+///|
+fn qbe_lblock_needs_init_consts(g : QbeGen, blk : LBlock) -> Bool {
+  let mut i = 0
+  while i < blk.stmts.length() {
+    let hit = match blk.stmts[i] {
+      LSLet(_, _, e) | LSAssign(_, e) | LSLetTuple(_, _, e) |
+      LSSetField(_, _, _, _, e) | LSReturn(e) | LSAssert(e, _, _) =>
+        qbe_lexpr_needs_init_consts(g, e)
+      LSIf(c, tb, eb, _, _) =>
+        qbe_lexpr_needs_init_consts(g, c) ||
+        qbe_lblock_needs_init_consts(g, tb) || qbe_lblock_needs_init_consts(g, eb)
+      LSMatch(scrut, _, arms, _, _) => {
+        let mut bad = qbe_lexpr_needs_init_consts(g, scrut)
+        let mut ai = 0
+        while !bad && ai < arms.length() {
+          if qbe_lblock_needs_init_consts(g, arms[ai].body) { bad = true }
+          ai = ai + 1
+        }
+        bad
+      }
+      LSLoop(body) => qbe_lblock_needs_init_consts(g, body)
+      LSBreak | LSContinue | LSPanic(_, _) => false
+      LSCall(_, _, callee, args, _, _, _) =>
+        match callee {
+          CBuiltin(bname) => {
+            let a0 = if args.length() > 0 { l_expr_ty(match args[0] { AVal(x) | AMut(x) => x }) } else { TUnit }
+            if !qbe_builtin_is_const_free(g, bname, a0) {
+              true
+            } else {
+              let mut bad = false
+              let mut ai = 0
+              while ai < args.length() {
+                let ae = match args[ai] { AVal(x) | AMut(x) => x }
+                match l_expr_ty(ae) { TFn(_, _) | TDynTrait(_) => { bad = true; break }; _ => () }
+                if qbe_lexpr_needs_init_consts(g, ae) { bad = true; break }
+                ai = ai + 1
+              }
+              bad
+            }
+          }
+          _ => true
+        }
+    }
+    if hit { return true }
+    i = i + 1
+  }
+  match blk.tail {
+    Some(e) => qbe_lexpr_needs_init_consts(g, e)
+    None => false
   }
 }
 
@@ -20974,6 +21434,7 @@ fn qbe_is_builtin_static_path(qual : String, mem : String) -> Bool {
     (mem == "from_double" || mem == "from_int" || mem == "from_bits")) ||
   (qual == "StringBuilder" && (mem == "new" || mem == "with_capacity")) ||
   (qual == "Bytes" && mem == "new") ||
+  (qual == "ImmBytes" && (mem == "new" || mem == "from_string" || mem == "from_bytes")) ||
   (qual == "Map" && (mem == "new" || mem == "with_capacity")) ||
   ((qual == "Array" || qual == "ImmArray") && mem == "new") ||
   (qual == "Array" && mem == "with_capacity") ||
