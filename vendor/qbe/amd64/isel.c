@@ -1492,45 +1492,213 @@ retarget_phis(Blk *succ, Blk *old_pred, Blk *new_pred)
 				p->blk[m] = new_pred;
 }
 
-/* Lower Ofloor/Oceil/Otrunc on amd64 (baseline SSE2, no SSE4.1) into a
- * single predicted fast/slow diamond:
- *   - Hot fall-through @fast handles |x| < 2^23 (f32) / 2^52 (f64) directly
- *     via cvtt*2si + cvtsi2* (+ ucomis* + seta + add/sub + cvtsi2* for
- *     floor/ceil) + sign-bit OR (preserving -0.0). Because @fast only runs
- *     when |x| < 2^23 / 2^52, cvtt*2si and ucomis* can never raise FE_INVALID
- *     or SIGFPE on large integers, +-Inf, or NaN.
- *   - Out-of-line cold @slow handles |x| >= 2^23 / 2^52, +-Inf, and NaN,
- *     setting the IEEE-754 quiet bit on sNaN while preserving sign & payload
- *     (matching ARM64 frint* and QBE fold.c). */
+enum {
+	AMD64_FP_INLINE_MAX = 8,
+};
+
+static uint amd64_fp_helpers_mask;
+
+static const struct {
+	const char *name;
+	int op;
+	int cls;
+	int jret;
+} amd64_fp_helper_specs[6] = {
+	{ "__qbe_fp_floor_s", Ofloor, Ks, Jrets },
+	{ "__qbe_fp_ceil_s",  Oceil,  Ks, Jrets },
+	{ "__qbe_fp_trunc_s", Otrunc, Ks, Jrets },
+	{ "__qbe_fp_floor_d", Ofloor, Kd, Jretd },
+	{ "__qbe_fp_ceil_d",  Oceil,  Kd, Jretd },
+	{ "__qbe_fp_trunc_d", Otrunc, Kd, Jretd },
+};
+
+static int
+amd64_fp_helper_id(int op, int cls)
+{
+	int base = (cls == Kd) ? 3 : 0;
+	if (op == Ofloor)
+		return base + 0;
+	if (op == Oceil)
+		return base + 1;
+	return base + 2;
+}
+
+void
+amd64_reset_fp_round_helpers(void)
+{
+	amd64_fp_helpers_mask = 0;
+}
+
+void
+amd64_emit_fp_round_helpers(void (*emit_fn)(Fn *))
+{
+	uint mask = amd64_fp_helpers_mask;
+	int hid, i;
+
+	amd64_fp_helpers_mask = 0;
+	if (!mask)
+		return;
+	for (hid = 0; hid < 6; hid++) {
+		Fn *h;
+		Blk *b;
+		Ref px, pr;
+		int cls, op, jret;
+
+		if (!(mask & (1u << hid)))
+			continue;
+		cls = amd64_fp_helper_specs[hid].cls;
+		op = amd64_fp_helper_specs[hid].op;
+		jret = amd64_fp_helper_specs[hid].jret;
+
+		h = alloc(sizeof *h);
+		h->ntmp = 0;
+		h->ncon = 2;
+		h->tmp = vnew(0, sizeof h->tmp[0], PFn);
+		h->con = vnew(2, sizeof h->con[0], PFn);
+		for (i = 0; i < Tmp0; ++i)
+			if (T.fpr0 <= i && i < T.fpr0 + T.nfpr)
+				newtmp(0, Kd, h);
+			else
+				newtmp(0, Kl, h);
+		h->con[0].type = CBits;
+		h->con[0].bits.i = 0xdeaddead;
+		h->con[1].type = CBits;
+		h->lnk = (Lnk){0};
+		h->leaf = 1;
+		h->retty = Kx;
+		h->name = pstrdup(PFn, amd64_fp_helper_specs[hid].name);
+		h->vararg = 0;
+
+		b = newblk();
+		b->name = pstrdup(PFn, "start");
+		px = newtmp("x", cls, h);
+		pr = newtmp("r", cls, h);
+		b->ins = vnew(2, sizeof(Ins), PFn);
+		b->ins[0] = (Ins){.op = Opar, .cls = cls, .to = px, .arg = {R, R}};
+		b->ins[1] = (Ins){.op = op, .cls = cls, .to = pr, .arg = {px, R}};
+		b->nins = 2;
+		b->jmp.type = jret;
+		b->jmp.arg = pr;
+
+		h->start = b;
+		h->mem = vnew(0, sizeof h->mem[0], PFn);
+		h->nmem = 0;
+		h->nblk = 1;
+		h->rpo = vnew(1, sizeof h->rpo[0], PFn);
+		emit_fn(h);
+	}
+}
+
+/* Lower Ofloor/Oceil/Otrunc on amd64 (baseline SSE2, no SSE4.1) before T.abi1:
+ *   - Functions with <= AMD64_FP_INLINE_MAX live rounding sites inline a single
+ *     predicted fast/slow diamond in a single O(N) pass per block (zero O(N^2)
+ *     suffix re-copying):
+ *       * Hot fall-through @fast handles |x| < 2^23 (f32) / 2^52 (f64) directly
+ *         via cvtt*2si + cvtsi2* (+ ucomis* + seta + add/sub + cvtsi2* for
+ *         floor/ceil) + sign-bit OR (preserving -0.0), without ever raising
+ *         FE_INVALID or SIGFPE on large integers, +-Inf, or NaN.
+ *       * Out-of-line cold @slow handles |x| >= 2^23 / 2^52, +-Inf, and NaN,
+ *         setting the IEEE-754 quiet bit on sNaN while preserving sign & payload
+ *         (matching ARM64 frint* and QBE fold.c).
+ *   - Functions with > AMD64_FP_INLINE_MAX live rounding sites rewrite each op
+ *     in-place to a call to a TU-local non-exported helper ($__qbe_fp_*),
+ *     emitted at most once per TU by amd64_emit_fp_round_helpers() and lowered
+ *     by T.abi1 automatically for both SysV and Win64 ABIs, keeping code size
+ *     and compile time O(N) with ~1x overhead even on 512-site dense kernels. */
 void
 amd64_lower_fp_round(Fn *fn)
 {
 	Blk *b, *fast, *slow, *done, *cold_head, *cold_tail, *tail;
-	uint idx, m, ntail, seq;
-	int found = 0;
+	uint idx, m, seq, nsites;
 
-	for (b = fn->start; b; b = b->link)
-		for (idx = 0; idx < b->nins; idx++)
-			if (b->ins[idx].op == Ofloor
-			 || b->ins[idx].op == Oceil
-			 || b->ins[idx].op == Otrunc) {
-				found = 1;
-				break;
-			}
-	if (!found)
-		return;
-
-	cold_head = cold_tail = 0;
-	seq = 0;
+	nsites = 0;
 	for (b = fn->start; b; b = b->link) {
 		for (idx = 0; idx < b->nins; idx++) {
-			Ins orig = b->ins[idx];
-			if (orig.op != Ofloor && orig.op != Oceil && orig.op != Otrunc)
+			int op = b->ins[idx].op;
+			if (op != Ofloor && op != Oceil && op != Otrunc)
 				continue;
-			if (req(orig.to, R)) {
+			if (req(b->ins[idx].to, R)) {
 				b->ins[idx] = (Ins){.op = Onop};
 				continue;
 			}
+			nsites++;
+		}
+	}
+	if (nsites == 0)
+		return;
+
+	/* Dense functions (> AMD64_FP_INLINE_MAX sites): call TU-local helpers
+	 * in O(N) without splitting blocks or inflating code size. */
+	if (nsites > AMD64_FP_INLINE_MAX) {
+		fn->leaf = 0;
+		for (b = fn->start; b; b = b->link) {
+			uint bsites = 0;
+			for (idx = 0; idx < b->nins; idx++) {
+				int op = b->ins[idx].op;
+				if (op == Ofloor || op == Oceil || op == Otrunc)
+					bsites++;
+			}
+			if (bsites == 0)
+				continue;
+			Ins *nb = vnew(b->nins + bsites, sizeof(Ins), PFn);
+			uint nnb = 0;
+			for (idx = 0; idx < b->nins; idx++) {
+				Ins orig = b->ins[idx];
+				if (orig.op != Ofloor && orig.op != Oceil && orig.op != Otrunc) {
+					nb[nnb++] = orig;
+					continue;
+				}
+				int hid = amd64_fp_helper_id(orig.op, orig.cls);
+				amd64_fp_helpers_mask |= (1u << hid);
+				Con c = {.type = CAddr};
+				c.sym.id = intern((char *)amd64_fp_helper_specs[hid].name);
+				Ref fnref = newcon(&c, fn);
+				nb[nnb++] = (Ins){.op = Oarg, .cls = orig.cls, .to = R, .arg = {orig.arg[0], R}};
+				nb[nnb++] = (Ins){.op = Ocall, .cls = orig.cls, .to = orig.to, .arg = {fnref, R}};
+			}
+			b->ins = nb;
+			b->nins = nnb;
+		}
+		return;
+	}
+
+	/* Small site count (<= AMD64_FP_INLINE_MAX): inline via single-pass O(N)
+	 * block splitting so each original instruction is copied at most once. */
+	cold_head = cold_tail = 0;
+	seq = 0;
+	for (b = fn->start; b; ) {
+		Blk *orig_next = b->link;
+		int has_round = 0;
+		for (idx = 0; idx < b->nins; idx++) {
+			int op = b->ins[idx].op;
+			if (op == Ofloor || op == Oceil || op == Otrunc) {
+				has_round = 1;
+				break;
+			}
+		}
+		if (!has_round) {
+			b = orig_next;
+			continue;
+		}
+
+		Ins *orig_ins = b->ins;
+		uint orig_nins = b->nins;
+		short orig_jtype = b->jmp.type;
+		Ref orig_jarg = b->jmp.arg;
+		Blk *orig_s1 = b->s1;
+		Blk *orig_s2 = b->s2;
+		Blk **orig_jtbl = b->jtbl;
+		uint orig_njtbl = b->njtbl;
+		Blk *cur = b;
+		uint seg_start = 0;
+		Ins lead_cast = {0};
+		int has_lead_cast = 0;
+
+		for (idx = 0; idx < orig_nins; idx++) {
+			Ins orig = orig_ins[idx];
+			if (orig.op != Ofloor && orig.op != Oceil && orig.op != Otrunc)
+				continue;
+
 			int k = orig.cls;
 			int isd = (k == Kd);
 			int ik = isd ? Kl : Kw;
@@ -1560,8 +1728,8 @@ amd64_lower_fp_round(Fn *fn)
 			Ref rs = newtmp("rnd", ik, fn);
 			Ref rbits = newtmp("rnd", ik, fn);
 			Phi *p;
-			Ins *nb, *nf, *ns, *nd;
-			uint nnb, nnf, nns;
+			Ins *nb, *nf, *ns;
+			uint seg_len, nnb, nnf, nns;
 
 			fast = newblk();
 			slow = newblk();
@@ -1575,44 +1743,16 @@ amd64_lower_fp_round(Fn *fn)
 			seq++;
 			fn->nblk += 3;
 
-			/* Build @done with phi + cast + original suffix of b. */
-			p = alloc(sizeof *p);
-			p->cls = ik;
-			p->to = rbits;
-			p->narg = 2;
-			p->arg = vnew(2, sizeof p->arg[0], PFn);
-			p->blk = vnew(2, sizeof p->blk[0], PFn);
-			p->arg[0] = rf;
-			p->blk[0] = fast;
-			p->arg[1] = rs;
-			p->blk[1] = slow;
-			p->link = 0;
-			done->phi = p;
-
-			ntail = b->nins - (idx + 1);
-			nd = vnew(1 + ntail, sizeof(Ins), PFn);
-			nd[0] = (Ins){.op = Ocast, .cls = k, .to = orig.to, .arg = {rbits, R}};
-			if (ntail > 0)
-				memcpy(&nd[1], &b->ins[idx + 1], ntail * sizeof(Ins));
-			done->ins = nd;
-			done->nins = 1 + ntail;
-			done->jmp = b->jmp;
-			done->s1 = b->s1;
-			done->s2 = b->s2;
-			done->jtbl = b->jtbl;
-			done->njtbl = b->njtbl;
-
-			retarget_phis(done->s1, b, done);
-			retarget_phis(done->s2, b, done);
-			if (done->jmp.type == Jjtbl)
-				for (m = 0; m < done->njtbl; m++)
-					retarget_phis(done->jtbl[m], b, done);
-
-			/* Rebuild b prefix + range guard -> @fast / @slow. */
-			nb = vnew(idx + 4, sizeof(Ins), PFn);
-			if (idx > 0)
-				memcpy(nb, b->ins, idx * sizeof(Ins));
-			nnb = idx;
+			/* Build current segment + range guard -> @fast / @slow. */
+			seg_len = idx - seg_start;
+			nb = vnew((has_lead_cast ? 1u : 0u) + seg_len + 4u, sizeof(Ins), PFn);
+			nnb = 0;
+			if (has_lead_cast)
+				nb[nnb++] = lead_cast;
+			if (seg_len > 0) {
+				memcpy(&nb[nnb], &orig_ins[seg_start], seg_len * sizeof(Ins));
+				nnb += seg_len;
+			}
 			if (rtype(rx) != RTmp) {
 				Ref tmp_x = newtmp("rnd", k, fn);
 				emit_blk_ins(nb, &nnb, Ocopy, k, tmp_x, rx, R);
@@ -1621,14 +1761,14 @@ amd64_lower_fp_round(Fn *fn)
 			emit_blk_ins(nb, &nnb, Ocast, ik, bits, rx, R);
 			emit_blk_ins(nb, &nnb, Oand, ik, abs, bits, getcon(abs_mask, fn));
 			emit_blk_ins(nb, &nnb, cmp_ge, Kw, outrng, abs, getcon(thresh, fn));
-			b->ins = nb;
-			b->nins = nnb;
-			b->jmp.type = Jjnz;
-			b->jmp.arg = outrng;
-			b->s1 = slow;
-			b->s2 = fast;
-			b->jtbl = 0;
-			b->njtbl = 0;
+			cur->ins = nb;
+			cur->nins = nnb;
+			cur->jmp.type = Jjnz;
+			cur->jmp.arg = outrng;
+			cur->s1 = slow;
+			cur->s2 = fast;
+			cur->jtbl = 0;
+			cur->njtbl = 0;
 
 			/* Hot fall-through @fast: |rx| < 2^23 / 2^52 guaranteed. */
 			nf = vnew(10, sizeof(Ins), PFn);
@@ -1675,19 +1815,63 @@ amd64_lower_fp_round(Fn *fn)
 			slow->jmp.arg = R;
 			slow->s1 = done;
 
-			/* Link hot path fall-through: b -> fast -> done -> old_next. */
-			fast->link = done;
-			done->link = b->link;
-			b->link = fast;
+			/* Join phi at @done; defer cast + remainder to next segment/tail. */
+			p = alloc(sizeof *p);
+			p->cls = ik;
+			p->to = rbits;
+			p->narg = 2;
+			p->arg = vnew(2, sizeof p->arg[0], PFn);
+			p->blk = vnew(2, sizeof p->blk[0], PFn);
+			p->arg[0] = rf;
+			p->blk[0] = fast;
+			p->arg[1] = rs;
+			p->blk[1] = slow;
+			p->link = 0;
+			done->phi = p;
 
-			/* Defer @slow to end of function. */
+			cur->link = fast;
+			fast->link = done;
+
 			if (cold_tail)
 				cold_tail->link = slow;
 			else
 				cold_head = slow;
 			cold_tail = slow;
-			break;
+
+			lead_cast = (Ins){.op = Ocast, .cls = k, .to = orig.to, .arg = {rbits, R}};
+			has_lead_cast = 1;
+			cur = done;
+			seg_start = idx + 1;
 		}
+
+		/* Finalize tail block `cur` with remaining original suffix + terminator. */
+		uint tail_len = orig_nins - seg_start;
+		Ins *nt = vnew((has_lead_cast ? 1u : 0u) + tail_len, sizeof(Ins), PFn);
+		uint nnt = 0;
+		if (has_lead_cast)
+			nt[nnt++] = lead_cast;
+		if (tail_len > 0) {
+			memcpy(&nt[nnt], &orig_ins[seg_start], tail_len * sizeof(Ins));
+			nnt += tail_len;
+		}
+		cur->ins = nt;
+		cur->nins = nnt;
+		cur->jmp.type = orig_jtype;
+		cur->jmp.arg = orig_jarg;
+		cur->s1 = orig_s1;
+		cur->s2 = orig_s2;
+		cur->jtbl = orig_jtbl;
+		cur->njtbl = orig_njtbl;
+		cur->link = orig_next;
+
+		if (cur != b) {
+			retarget_phis(cur->s1, b, cur);
+			retarget_phis(cur->s2, b, cur);
+			if (cur->jmp.type == Jjtbl)
+				for (m = 0; m < cur->njtbl; m++)
+					retarget_phis(cur->jtbl[m], b, cur);
+		}
+		b = orig_next;
 	}
 	if (cold_head) {
 		tail = fn->start;

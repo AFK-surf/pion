@@ -241,6 +241,74 @@ pub fn p146_rv_fold_check() -> UInt64 {
   let d = 0x7ff0000000000001UL.reinterpret_as_double().floor().reinterpret_as_uint64()
   a ^ (b << 1) ^ (c << 2) ^ d
 }
+pub fn p146_dense64_floor(x : Double) -> Double {
+  let mut y = x
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y
+}
 EOF
 
 if command -v cc >/dev/null 2>&1; then
@@ -260,6 +328,7 @@ extern float pion_fn_p146_f32_trunc(float);
 extern double pion_fn_p146_f64_floor(double);
 extern double pion_fn_p146_f64_ceil(double);
 extern double pion_fn_p146_f64_trunc(double);
+extern double pion_fn_p146_dense64_floor(double);
 
 static uint32_t f32b(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 static float b2f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
@@ -326,12 +395,39 @@ int main(void) {
       return 8;
     }
   }
+  double (*volatile fd_dense)(double) = pion_fn_p146_dense64_floor;
+  const uint64_t dense_in[] = {
+    0x0000000000000000ULL, 0x3ff4000000000000ULL, 0xbfe0000000000000ULL,
+    0x4630000000000000ULL, 0x7ff0000000000000ULL, 0xfff0000000000000ULL
+  };
+  for (size_t i = 0; i < sizeof(dense_in)/sizeof(dense_in[0]); i++) {
+    double x = b2f64(dense_in[i]);
+    double exp = x;
+    for (int k = 0; k < 64; k++) exp = floor(exp + 0.125);
+    feclearexcept(FE_ALL_EXCEPT);
+    uint64_t got = f64b(fd_dense(x));
+    if (fetestexcept(FE_INVALID)) { fprintf(stderr, "FE_INVALID dense64 0x%016llx\n", (unsigned long long)dense_in[i]); return 9; }
+    if (got != f64b(exp)) { fprintf(stderr, "dense64 mismatch on 0x%016llx\n", (unsigned long long)dense_in[i]); return 10; }
+  }
   return 0;
 }
 EOF
   cc -O2 "$TMP_DIR/p146_fenv.c" "$TMP_DIR/libp146ops.a" -lm -o "$TMP_DIR/p146_fenv"
   "$TMP_DIR/p146_fenv"
 fi
+
+# 3b. Verify x86_64 dense64 uses TU-local non-exported helper (bounded code size, 0 libm calls)
+"$PIONC" build --release --target amd64_sysv --emit-asm "$TMP_DIR/p146_x64_ops.s" "$TMP_DIR/p146_ops.pion"
+if grep -E 'callq?[[:space:]]+_?(floor|ceil|trunc|pion_math_floor|pion_math_ceil)f?([^A-Za-z0-9_]|$)' "$TMP_DIR/p146_x64_ops.s"; then
+  echo "FAIL: x86_64 asm still emits libm floor/ceil/trunc call!"
+  exit 1
+fi
+grep -q '^__qbe_fp_floor_d:' "$TMP_DIR/p146_x64_ops.s" || { echo "FAIL: x86_64 dense64 missing TU-local __qbe_fp_floor_d helper"; exit 1; }
+if grep -Eq '\.globl[[:space:]]+__qbe_fp_floor_d' "$TMP_DIR/p146_x64_ops.s"; then
+  echo "FAIL: __qbe_fp_floor_d must be TU-local (not .globl)"
+  exit 1
+fi
+grep -Eq 'callq?[[:space:]]+__qbe_fp_floor_d' "$TMP_DIR/p146_x64_ops.s" || { echo "FAIL: x86_64 dense64 did not call __qbe_fp_floor_d"; exit 1; }
 
 # 4. Persistent per-operation RV64 gate (distinguishes floor vs ceil vs trunc + operand order + sNaN fold)
 "$PIONC" build --release --target rv64 --emit-asm "$TMP_DIR/p146_rv64_ops.s" "$TMP_DIR/p146_ops.pion"
@@ -423,6 +519,7 @@ extern float pion_fn_p146_f32_trunc(float);
 extern double pion_fn_p146_f64_floor(double);
 extern double pion_fn_p146_f64_ceil(double);
 extern double pion_fn_p146_f64_trunc(double);
+extern double pion_fn_p146_dense64_floor(double);
 static uint32_t f32b(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
 static float b2f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
 static uint64_t f64b(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }
@@ -468,12 +565,14 @@ if command -v node >/dev/null 2>&1; then
     diff -u "$TMP_DIR/out_rel.txt" "$TMP_DIR/out_wasm.txt" || true
     exit 1
   }
-  # Also verify Wasm32 dev + no-wasm-opt release parity on literal+dynamic sNaN
+  # Also verify Wasm32 dev + DEFAULT release (with wasm-opt) + no-wasm-opt release parity on literal+dynamic sNaN
   "$PIONC" build --target wasm32 "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_dev.wasm"
   [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_dev.wasm")" = "const_nan_ok" ] || { echo "FAIL: wasm32 dev const sNaN parity"; exit 1; }
+  "$PIONC" build --target wasm32 --release "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_rel_opt.wasm"
+  [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_rel_opt.wasm")" = "const_nan_ok" ] || { echo "FAIL: wasm32 default release (wasm-opt) const sNaN parity"; exit 1; }
   PION_NO_WASM_OPT=1 "$PIONC" build --target wasm32 --release "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_rel.wasm"
   [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_rel.wasm")" = "const_nan_ok" ] || { echo "FAIL: wasm32 release (no-wasm-opt) const sNaN parity"; exit 1; }
-  echo "PASS: p146_fp_round_native_wasm (Native dev+rel == Wasm32 bit-for-bit, sNaN quiet parity, 0 FE_INVALID, RV64 per-op gate, 0 libm calls)"
+  echo "PASS: p146_fp_round_native_wasm (Native dev+rel == Wasm32 bit-for-bit, default wasm-opt sNaN quiet parity, 0 FE_INVALID, dense64, RV64 per-op gate, 0 libm calls)"
 else
   echo "PASS: p146_fp_round_native_wasm (Native dev+rel bit-for-bit, sNaN quiet parity, 0 FE_INVALID, RV64 per-op gate, 0 libm calls; node unavailable)"
 fi

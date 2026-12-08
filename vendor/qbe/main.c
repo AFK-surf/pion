@@ -702,10 +702,10 @@ func(Fn *fn)
 		filldom(fn);
 		ssacheck(fn);
 	}
-	T.abi1(fn);
-	simpl(fn);
 	if (strncmp(T.name, "amd64", 5) == 0)
 		amd64_lower_fp_round(fn);
+	T.abi1(fn);
+	simpl(fn);
 	fillcfg(fn);
 	filluse(fn);
 	T.isel(fn);
@@ -968,6 +968,7 @@ main(int ac, char *av[])
 			}
 			emit_reset();
 			util_reset();
+			amd64_reset_fp_round_helpers();
 			if (!dbg) {
 				if (is_arm64_macho)
 					arm64_macho_begin(macho_platform, macho_ver);
@@ -982,6 +983,8 @@ main(int ac, char *av[])
 			}
 			parse(inf, in_p, dbgfile, data, func);
 			fclose(inf);
+			if (strncmp(T.name, "amd64", 5) == 0)
+				amd64_emit_fp_round_helpers(func);
 			if (!dbg) {
 				if (is_arm64_macho)
 					arm64_macho_finish(outf);
@@ -1025,6 +1028,7 @@ main(int ac, char *av[])
 	if (nfiles == 0)
 		files[nfiles++] = "-";
 
+	amd64_reset_fp_round_helpers();
 	for (i = 0; i < nfiles; i++) {
 		f = files[i];
 		if (!f || strcmp(f, "-") == 0) {
@@ -1041,6 +1045,8 @@ main(int ac, char *av[])
 		if (inf != stdin)
 			fclose(inf);
 	}
+	if (strncmp(T.name, "amd64", 5) == 0)
+		amd64_emit_fp_round_helpers(func);
 
 	if (!dbg) {
 		if (objmode) {
