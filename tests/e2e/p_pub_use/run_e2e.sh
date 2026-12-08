@@ -126,22 +126,25 @@ if printf '%s' "$AN" | grep -q '@canon'; then
 fi
 echo "p_pub_use fmt/lint/query ok"
 
-# 4b. Two files of one package bind the same alias to different packages: the
-#     re-exports keep their targets from source, hot CAS and strict stubs.
+# 4b. Two files of one package bind the same alias to different packages: both
+#     re-exports AND direct `dep::*` references (distinct struct layouts, pub
+#     fn params, generic helpers) keep their targets across cold/hot/strict-stub
+#     and wasm32 builds.
 mk_pkg() {
   mkdir -p "$P/$1/src"
   printf '[package]\nname = "%s"\nversion = "0.1.0"\n%b' "$1" "$2" > "$P/$1/pion.toml"
 }
 mk_pkg pa ""
-printf '///|\npub fn shared() -> Int {\n  111\n}\n\n///|\npub fn compute(x : Int) -> Int {\n  x + 1\n}\n' > "$P/pa/src/lib.pion"
+printf '///|\npub struct T {\n  pub x : Int\n}\n\n///|\npub fn shared() -> Int {\n  111\n}\n\n///|\npub fn compute(x : Int) -> Int {\n  x + 1\n}\n' > "$P/pa/src/lib.pion"
 mk_pkg pb ""
-printf '///|\npub fn shared() -> Int {\n  222\n}\n\n///|\npub fn compute(x : Int) -> String {\n  x.to_string()\n}\n' > "$P/pb/src/lib.pion"
+printf '///|\npub struct T {\n  pub tag : String\n  pub y : Int\n}\n\n///|\npub fn shared() -> Int {\n  222\n}\n\n///|\npub fn compute(x : Int) -> String {\n  x.to_string()\n}\n' > "$P/pb/src/lib.pion"
 DEPS='\n[dependencies]\npa = { path = "../pa" }\npb = { path = "../pb" }\n'
 mk_pkg multi "$DEPS"
-printf 'import "pa" as dep\n\npub use dep::shared as from_a\n\n///|\npub fn m1() -> Int {\n  1\n}\n\n///|\npub fn m2() -> Int {\n  2\n}\n' > "$P/multi/src/a.pion"
-printf 'import "pb" as dep\n\npub use dep::shared as from_b\n\n///|\npub fn m3() -> Int {\n  3\n}\n\n///|\npub fn m4() -> Int {\n  4\n}\n' > "$P/multi/src/b.pion"
-mk_pkg multi_app '\n[dependencies]\nmulti = { path = "../multi" }\n'
-printf 'import "multi"\n\n///|\npub fn main(world : World) -> Int {\n  io_println(world, multi::from_a().to_string() + " " + multi::from_b().to_string())\n  0\n}\n' > "$P/multi_app/src/main.pion"
+printf 'import "pa" as dep\n\npub use dep::shared as from_a\n\n///|\npub fn use_a(t : dep::T) -> Int {\n  t.x + dep::shared()\n}\n\n///|\npub fn wrap_a[U](u : U) -> Int {\n  let _ = u\n  dep::shared()\n}\n' > "$P/multi/src/a.pion"
+printf 'import "pb" as dep\n\npub use dep::shared as from_b\n\n///|\npub fn use_b(t : dep::T) -> String {\n  t.tag + ":" + (t.y + dep::shared()).to_string()\n}\n\n///|\npub fn wrap_b[U](u : U) -> Int {\n  let _ = u\n  dep::shared()\n}\n' > "$P/multi/src/b.pion"
+mk_pkg multi_app '\n[dependencies]\npa = { path = "../pa" }\npb = { path = "../pb" }\nmulti = { path = "../multi" }\n'
+printf 'import "pa"\nimport "pb"\nimport "multi"\n\n///|\npub fn main(world : World) -> Int {\n  let a = pa::T::{ x: 5 }\n  let b = pb::T::{ tag: "pb", y: 7 }\n  io_println(world, multi::from_a().to_string() + " " + multi::from_b().to_string() + " " + multi::use_a(a).to_string() + " " + multi::use_b(b) + " " + multi::wrap_a(1).to_string() + " " + multi::wrap_b("ok").to_string())\n  0\n}\n' > "$P/multi_app/src/main.pion"
+WANT_MULTI="111 222 116 pb:229 111 222"
 for MODE in cold hot strict; do
   if [ "$MODE" = strict ]; then
     PION_STRICT_STUB=1 "$PIONC" build -o "$TMP_DIR/multi_$MODE" "$P/multi_app"
@@ -149,9 +152,14 @@ for MODE in cold hot strict; do
     "$PIONC" build -o "$TMP_DIR/multi_$MODE" "$P/multi_app"
   fi
   GOT="$("$TMP_DIR/multi_$MODE")"
-  [ "$GOT" = "111 222" ] || { echo "FAIL: p_pub_use same-alias multi-file $MODE printed '$GOT'" >&2; exit 1; }
+  [ "$GOT" = "$WANT_MULTI" ] || { echo "FAIL: p_pub_use same-alias multi-file $MODE printed '$GOT' (want '$WANT_MULTI')" >&2; exit 1; }
 done
-echo "p_pub_use same-alias multi-file cold/hot/strict ok"
+if command -v node >/dev/null 2>&1; then
+  PION_NO_WASM_OPT=1 "$PIONC" build --target wasm32 -o "$TMP_DIR/multi.wasm" "$P/multi_app"
+  GOT_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/multi.wasm")"
+  [ "$GOT_WASM" = "$WANT_MULTI" ] || { echo "FAIL: p_pub_use same-alias multi-file wasm32 printed '$GOT_WASM' (want '$WANT_MULTI')" >&2; exit 1; }
+fi
+echo "p_pub_use same-alias multi-file cold/hot/strict/wasm32 ok"
 
 # 4c. Retargeting `import "pa" as dep` to `pb` changes the facade's signature:
 #     a hot `pionc check` of the consumer must see the new (incompatible) type.
