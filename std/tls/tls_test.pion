@@ -92,3 +92,63 @@ test "a file that is not PEM is rejected as a certificate" {
     debug_assert(e.starts_with("loading certificate chain `/dev/null` failed"), e)
   }
 }
+
+test "TlsConfig default and ALPN validation" {
+  let cfg = tls_config_default()
+  debug_assert(cfg.verify_cert, "default verifies cert")
+  debug_assert(cfg.connect_timeout_ms == 0 && cfg.read_timeout_ms == 0 && cfg.write_timeout_ms == 0, "default no timeouts")
+  debug_assert(cfg.alpn.length() == 0, "default no alpn")
+  match encode_alpn_csv([]) {
+    Ok(s) => debug_assert(s == "", "empty alpn")
+    Err(e) => debug_assert(false, e)
+  }
+  match encode_alpn_csv(["h2", "http/1.1"]) {
+    Ok(s) => debug_assert(s == "h2,http/1.1", "encoded: " + s)
+    Err(e) => debug_assert(false, e)
+  }
+  match encode_alpn_csv([""]) {
+    Ok(_) => debug_assert(false, "empty proto accepted")
+    Err(_) => ()
+  }
+  match encode_alpn_csv(["h2,http/1.1"]) {
+    Ok(_) => debug_assert(false, "comma in proto accepted")
+    Err(_) => ()
+  }
+  match encode_alpn_csv(["a\x00b"]) {
+    Ok(_) => debug_assert(false, "NUL in proto accepted")
+    Err(_) => ()
+  }
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 256 {
+    sb.write_string("a")
+    i = i + 1
+  }
+  match encode_alpn_csv([sb.to_string()]) {
+    Ok(_) => debug_assert(false, "256-byte proto accepted")
+    Err(_) => ()
+  }
+}
+
+test "TlsReadResult variants and HTTP framing helper" {
+  debug_assert(TlsReadResult::Eof != TlsReadResult::Timeout, "eof != timeout")
+  debug_assert(TlsReadResult::Error("a") == TlsReadResult::Error("a"), "error eq")
+  debug_assert(TlsTextReadResult::Data("hi") == TlsTextReadResult::Data("hi"), "text data eq")
+  debug_assert(TlsTextReadResult::Timeout != TlsTextReadResult::Eof, "text timeout != eof")
+  let cl_head = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"
+  debug_assert(tls_inspect_http_framing(cl_head) == cl_head.length() + 42, "content-length framing")
+  let ch_head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n"
+  debug_assert(tls_inspect_http_framing(ch_head) == -2, "chunked framing")
+  let eof_head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+  debug_assert(tls_inspect_http_framing(eof_head) == -1, "eof framing")
+  let lf_head = "HTTP/1.1 200 OK\ncontent-length: 7\n\n"
+  debug_assert(tls_inspect_http_framing(lf_head) == lf_head.length() + 7, "lf framing")
+}
+
+test "closed TLS handles report closed and guard queries" {
+  let c = TlsConn::{ handle: ptr_null(), fd: -1, host: "", closed: AtomicInt::new(0) }
+  debug_assert(tls_is_closed(c), "null handle is closed")
+  debug_assert(tls_protocol(c) == "" && tls_cipher(c) == "" && tls_alpn(c) == "", "closed queries empty")
+  let l = TlsListener::{ handle: ptr_null(), fd: -1, port: 0, closed: AtomicInt::new(0) }
+  debug_assert(tls_listener_is_closed(l), "null listener is closed")
+}

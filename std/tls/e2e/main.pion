@@ -150,6 +150,120 @@ fn run(world : World, port : Int, want_proto : String) -> Result[Unit, String] {
       io_println(world, "tls_wrap_fd rejects 127.0.0.1 (caller closed fd): " + e)
     }
   }
+
+  // 7. tls_connect_with (ALPN + connect/read timeouts), ImmBytes/BytesView/ImmBytesView writes,
+  //    TlsTextReadResult (Data + Eof), and idempotent double tls_close + post-close error checks.
+  let cfg7 = tls::TlsConfig::{
+    verify_cert: true,
+    connect_timeout_ms: 5000,
+    read_timeout_ms: 5000,
+    write_timeout_ms: 5000,
+    alpn: ["h2", "http/1.1"],
+  }
+  let c7 = tls::tls_connect_with(world, "localhost", port, cfg7)?
+  let alpn7 = tls::tls_alpn(c7)
+  let req7 = http::format_request("GET", "localhost", port, "/info", "")
+  let r7b = req7.to_bytes()
+  let r7ib = ImmBytes::from_bytes(r7b)
+  let split1 = 10
+  let split2 = 24
+  let _ = tls::tls_write_imm_bytes_view(world, c7, r7ib.view(0, split1))?
+  let _ = tls::tls_write_bytes_view(world, c7, r7b.view(split1, split2))?
+  let tail_ib = ImmBytes::from_bytes(r7b.slice(split2, r7b.length()))
+  let _ = tls::tls_write_imm_bytes(world, c7, tail_ib)?
+  let sb7 = StringBuilder()
+  let mut saw_eof7 = false
+  while true {
+    match tls::tls_read_result(world, c7, 1024, 0) {
+      tls::TlsTextReadResult::Data(s) => sb7.write_string(s)
+      tls::TlsTextReadResult::Eof => {
+        saw_eof7 = true
+        break
+      }
+      tls::TlsTextReadResult::Timeout => {
+        tls::tls_close(world, c7)
+        return Err("unexpected timeout on conn 7")
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        tls::tls_close(world, c7)
+        return Err("unexpected error on conn 7: " + e)
+      }
+    }
+  }
+  tls::tls_close(world, c7)
+  tls::tls_close(world, c7)
+  if !tls::tls_is_closed(c7) {
+    return Err("tls_is_closed false after close")
+  }
+  match tls::tls_read_bytes_result(world, c7, 16, 100) {
+    tls::TlsReadResult::Error(_) => ()
+    _ => return Err("post-close tls_read_bytes_result did not return Error")
+  }
+  match tls::tls_write(world, c7, "x") {
+    Err(_) => ()
+    Ok(_) => return Err("post-close tls_write succeeded")
+  }
+  let info7 = http::parse_response(sb7.to_string())?
+  let srv_alpn7 = str_field(info7.body, "alpn")
+  if !saw_eof7 || alpn7 != "http/1.1" || srv_alpn7 != "http/1.1" {
+    return Err("conn 7 ALPN/EOF mismatch: client_alpn=" + alpn7 + " server_alpn=" + srv_alpn7)
+  }
+  io_println(world, "tls_connect_with ALPN=" + alpn7 + ", views/ImmBytes writes, double-close ok")
+
+  // 8. Per-call read timeout returns TlsReadResult::Timeout, and the same connection remains usable.
+  let c8 = tls::tls_connect(world, "localhost", port, true)?
+  let req8 = http::format_request("GET", "localhost", port, "/delay", "")
+  let _ = tls::tls_write(world, c8, req8)?
+  match tls::tls_read_bytes_result(world, c8, 4096, 80) {
+    tls::TlsReadResult::Timeout => ()
+    tls::TlsReadResult::Data(_) => {
+      tls::tls_close(world, c8)
+      return Err("expected Timeout on /delay, got immediate Data")
+    }
+    tls::TlsReadResult::Eof => {
+      tls::tls_close(world, c8)
+      return Err("expected Timeout on /delay, got Eof")
+    }
+    tls::TlsReadResult::Error(e) => {
+      tls::tls_close(world, c8)
+      return Err("expected Timeout on /delay, got Error: " + e)
+    }
+  }
+  let sb8 = StringBuilder()
+  while true {
+    match tls::tls_read_result(world, c8, 4096, 5000) {
+      tls::TlsTextReadResult::Data(s) => sb8.write_string(s)
+      tls::TlsTextReadResult::Eof => break
+      tls::TlsTextReadResult::Timeout => {
+        tls::tls_close(world, c8)
+        return Err("second read on /delay timed out")
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        tls::tls_close(world, c8)
+        return Err("second read on /delay error: " + e)
+      }
+    }
+  }
+  tls::tls_close(world, c8)
+  let r8 = http::parse_response(sb8.to_string())?
+  if r8.status != 200 || r8.body != "delayed-ok" {
+    return Err("post-timeout response mismatch: " + r8.body)
+  }
+  io_println(world, "tls_read_bytes_result Timeout + reusable read ok")
+
+  // 9. Large 128 KiB POST /echo through https_request (O(N) framing + bounded 64 KiB write scratch).
+  let big_sb = StringBuilder()
+  let mut bi = 0
+  while bi < 4096 {
+    big_sb.write_string("0123456789abcdef0123456789ABCDEF")
+    bi = bi + 1
+  }
+  let big_body = big_sb.to_string()
+  let r9 = tls::https_request(world, "localhost", port, "POST", "/echo", big_body, true)?
+  if r9.status != 200 || r9.body.length() != big_body.length() || r9.body != big_body {
+    return Err("128 KiB echo mismatch: len=" + r9.body.length().to_string())
+  }
+  io_println(world, "https_request 128 KiB POST /echo ok")
   Ok(())
 }
 

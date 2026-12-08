@@ -361,7 +361,63 @@ int main(int argc, char **argv) {
     die("fqdn GET failed");
   }
 
-  printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s version=%s\n", proto, cipher, v1);
+  /* 12. pion_tls_connect_ex with ALPN ("h2,http/1.1" -> "http/1.1") and timeout. */
+  h = pion_tls_connect_ex("localhost", port, 1, 5000, "h2,http/1.1", &fd, err, sizeof err);
+  if (!h) {
+    fprintf(stderr, "connect_ex ALPN failed: %s\n", err);
+    die("connect_ex ALPN failed");
+  }
+  char alpn[64];
+  pion_tls_alpn(h, alpn, sizeof alpn);
+  if (strcmp(alpn, "http/1.1") != 0) {
+    fprintf(stderr, "expected alpn=http/1.1, got '%s'\n", alpn);
+    pion_tls_close(h);
+    die("ALPN mismatch");
+  }
+  if (pion_tls_set_timeout(h, 5000, 5000) != 0) die("set_timeout failed");
+  if (pion_tls_write(h, (const uint8_t *)req, (int32_t)strlen(req), err, sizeof err) != (int32_t)strlen(req)) {
+    pion_tls_close(h);
+    die("ALPN GET write failed");
+  }
+  rn = read_all(h, resp, sizeof resp);
+  pion_tls_close(h);
+  if (rn <= 0 || !strstr(resp, "200 OK")) die("ALPN GET failed");
+
+  /* 13. pion_tls_read_ex returns -2 (Timeout) on /delay and keeps the connection usable. */
+  h = pion_tls_connect_ex("localhost", port, 1, 5000, NULL, &fd, err, sizeof err);
+  if (!h) die("delay connect failed");
+  const char *delay_req = "GET /delay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  if (pion_tls_write(h, (const uint8_t *)delay_req, (int32_t)strlen(delay_req), err, sizeof err) != (int32_t)strlen(delay_req)) {
+    pion_tls_close(h);
+    die("delay write failed");
+  }
+  uint8_t dbuf[1024];
+  int32_t tr = pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, 70, err, sizeof err);
+  if (tr != -2) {
+    fprintf(stderr, "expected -2 timeout on /delay, got %d (err=%s)\n", tr, err);
+    pion_tls_close(h);
+    die("read_ex did not return -2 on timeout");
+  }
+  int dtotal = 0;
+  char dresp[2048];
+  for (;;) {
+    int32_t n = pion_tls_read_ex(h, (uint8_t *)(dresp + dtotal), (int32_t)sizeof(dresp) - 1 - dtotal, 5000, err, sizeof err);
+    if (n < 0) {
+      fprintf(stderr, "post-timeout read_ex error %d: %s\n", n, err);
+      pion_tls_close(h);
+      die("post-timeout read_ex failed");
+    }
+    if (n == 0) break;
+    dtotal += n;
+  }
+  dresp[dtotal] = '\0';
+  pion_tls_close(h);
+  if (!strstr(dresp, "delayed-ok")) {
+    fprintf(stderr, "bad delayed resp: %s\n", dresp);
+    die("post-timeout read_ex payload mismatch");
+  }
+
+  printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s alpn=%s version=%s\n", proto, cipher, alpn, v1);
   (*vm)->DestroyJavaVM(vm);
   return 0;
 }
@@ -381,6 +437,7 @@ ctx.load_cert_chain(cert, key)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 if maxver == "1.2":
     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+ctx.set_alpn_protocols(["http/1.1"])
 seen = {"sni": ""}
 def on_sni(sslobj, name, c):
     seen["sni"] = name or ""
@@ -432,7 +489,10 @@ for _ in range(count):
             pass
         s.close()
         continue
-    if path == "/echo" and method == "POST":
+    if path == "/delay":
+        time.sleep(0.30)
+        out = b"delayed-ok"
+    elif path == "/echo" and method == "POST":
         out = body
     else:
         out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0]}).encode()
@@ -452,7 +512,7 @@ fi
 
 for VER in $TLS_VERSIONS; do
   rm -f "$TMP/server.rc" "$TMP/client.rc" "$TMP/driver.log"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 8; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 10; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       set +e

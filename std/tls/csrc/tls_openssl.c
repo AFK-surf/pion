@@ -4,10 +4,12 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -15,7 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -24,12 +28,16 @@ typedef struct {
   int fd;
   int owns_ctx;
   int owns_fd;
+  int32_t read_timeout_ms;
+  int32_t write_timeout_ms;
 } PionTlsConn;
 
 typedef struct {
   SSL_CTX *ctx;
   int fd;
   int port;
+  uint8_t *alpn_wire;
+  size_t alpn_wire_len;
 } PionTlsListener;
 
 static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
@@ -109,6 +117,131 @@ static int is_ip_literal(const char *host) {
   return 0;
 }
 
+static int64_t now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int apply_sock_timeout(int fd, int opt, int32_t ms) {
+  struct timeval tv;
+  if (ms > 0) {
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+  } else {
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+  }
+  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv));
+}
+
+static int wait_fd_poll(int fd, short events, int32_t timeout_ms) {
+  int64_t deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
+  for (;;) {
+    int rem = -1;
+    if (timeout_ms > 0) {
+      int64_t diff = deadline - now_ms();
+      if (diff <= 0) {
+        return 0;
+      }
+      rem = (diff > 2147483647LL) ? 2147483647 : (int)diff;
+    }
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, rem);
+    if (pr < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    return pr;
+  }
+}
+
+static int encode_alpn_wire(
+    const char *csv,
+    uint8_t **out_wire,
+    size_t *out_len,
+    char *err_buf,
+    int32_t err_cap) {
+  *out_wire = NULL;
+  *out_len = 0;
+  if (!csv || !csv[0]) {
+    return 0;
+  }
+  size_t total = 0;
+  const char *p = csv;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    if (len == 0 || len > 255) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol entry (must be 1..255 bytes)");
+      return -1;
+    }
+    total += 1 + len;
+    if (!comma) {
+      break;
+    }
+    p = comma + 1;
+    if (!*p) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol list: trailing comma");
+      return -1;
+    }
+  }
+  uint8_t *buf = (uint8_t *)malloc(total);
+  if (!buf) {
+    set_err(err_buf, err_cap, "out of memory");
+    return -1;
+  }
+  size_t pos = 0;
+  p = csv;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    buf[pos++] = (uint8_t)len;
+    memcpy(buf + pos, p, len);
+    pos += len;
+    if (!comma) {
+      break;
+    }
+    p = comma + 1;
+  }
+  *out_wire = buf;
+  *out_len = total;
+  return 0;
+}
+
+static int server_alpn_select_cb(
+    SSL *ssl,
+    const unsigned char **out,
+    unsigned char *outlen,
+    const unsigned char *in,
+    unsigned int inlen,
+    void *arg) {
+  (void)ssl;
+  PionTlsListener *l = (PionTlsListener *)arg;
+  if (!l || !l->alpn_wire || l->alpn_wire_len == 0) {
+    return SSL_TLSEXT_ERR_NOACK;
+  }
+  unsigned char *selected = NULL;
+  unsigned char selected_len = 0;
+  if (SSL_select_next_proto(
+          &selected,
+          &selected_len,
+          l->alpn_wire,
+          (unsigned int)l->alpn_wire_len,
+          in,
+          inlen) == OPENSSL_NPN_NEGOTIATED) {
+    *out = selected;
+    *outlen = selected_len;
+    return SSL_TLSEXT_ERR_OK;
+  }
+  return SSL_TLSEXT_ERR_NOACK;
+}
+
 const char *pion_tls_version(void) {
   return OpenSSL_version(OPENSSL_VERSION);
 }
@@ -118,15 +251,24 @@ static void *openssl_client_handshake(
     const char *host,
     int32_t port,
     int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   drain_openssl_errors(NULL, 0);
 
+  uint8_t *alpn_wire = NULL;
+  size_t alpn_wire_len = 0;
+  if (encode_alpn_wire(alpn_csv, &alpn_wire, &alpn_wire_len, err_buf, err_cap) != 0) {
+    return NULL;
+  }
+
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
   if (!ctx) {
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    free(alpn_wire);
     set_err(err_buf, err_cap, "SSL_CTX_new failed: %s", errs);
     return NULL;
   }
@@ -135,6 +277,7 @@ static void *openssl_client_handshake(
     if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
       char errs[256];
       drain_openssl_errors(errs, sizeof(errs));
+      free(alpn_wire);
       set_err(err_buf, err_cap, "loading the default CA store failed: %s", errs);
       SSL_CTX_free(ctx);
       return NULL;
@@ -148,6 +291,7 @@ static void *openssl_client_handshake(
   if (!ssl) {
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    free(alpn_wire);
     set_err(err_buf, err_cap, "SSL_new failed: %s", errs);
     SSL_CTX_free(ctx);
     return NULL;
@@ -165,6 +309,11 @@ static void *openssl_client_handshake(
       ok = (SSL_set1_host(ssl, host) == 1);
     }
   }
+  if (ok && alpn_wire && alpn_wire_len > 0) {
+    /* SSL_set_alpn_protos returns 0 on success (non-standard OpenSSL convention). */
+    ok = (SSL_set_alpn_protos(ssl, alpn_wire, (unsigned int)alpn_wire_len) == 0);
+  }
+  free(alpn_wire);
   if (!ok) {
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
@@ -174,12 +323,34 @@ static void *openssl_client_handshake(
     return NULL;
   }
 
+  if (timeout_ms > 0) {
+    apply_sock_timeout(fd, SO_RCVTIMEO, timeout_ms);
+    apply_sock_timeout(fd, SO_SNDTIMEO, timeout_ms);
+  }
   int rc = SSL_connect(ssl);
+  int hs_errno = errno;
+  if (timeout_ms > 0) {
+    apply_sock_timeout(fd, SO_RCVTIMEO, 0);
+    apply_sock_timeout(fd, SO_SNDTIMEO, 0);
+  }
   if (rc != 1) {
     int ssl_err = SSL_get_error(ssl, rc);
     long vr = SSL_get_verify_result(ssl);
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    if (timeout_ms > 0 &&
+        (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE ||
+         (ssl_err == SSL_ERROR_SYSCALL &&
+          (hs_errno == EAGAIN || hs_errno == EWOULDBLOCK || hs_errno == ETIMEDOUT)))) {
+      if (port >= 0) {
+        set_err(err_buf, err_cap, "TLS handshake with %s:%d timed out", host ? host : "", (int)port);
+      } else {
+        set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
+      }
+      SSL_free(ssl);
+      SSL_CTX_free(ctx);
+      return NULL;
+    }
     if (port >= 0) {
       if (verify_cert && vr != X509_V_OK) {
         set_err(
@@ -251,10 +422,12 @@ static void *openssl_client_handshake(
   return c;
 }
 
-void *pion_tls_connect(
+void *pion_tls_connect_ex(
     const char *host,
     int32_t port,
     int32_t verify_cert,
+    int32_t connect_timeout_ms,
+    const char *alpn_csv,
     int32_t *out_fd,
     char *err_buf,
     int32_t err_cap) {
@@ -282,29 +455,93 @@ void *pion_tls_connect(
     return NULL;
   }
 
+  int64_t deadline = connect_timeout_ms > 0 ? now_ms() + connect_timeout_ms : 0;
   int fd = -1;
   int last_errno = 0;
+  int timed_out = 0;
   for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
     int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
     if (s < 0) {
       last_errno = errno;
       continue;
     }
-    if (connect(s, ai->ai_addr, ai->ai_addrlen) == 0) {
+    if (connect_timeout_ms <= 0) {
+      if (connect(s, ai->ai_addr, ai->ai_addrlen) == 0) {
+        fd = s;
+        break;
+      }
+      last_errno = errno;
+      close(s);
+    } else {
+      int64_t rem = deadline - now_ms();
+      if (rem <= 0) {
+        close(s);
+        timed_out = 1;
+        break;
+      }
+      int fl = fcntl(s, F_GETFL, 0);
+      if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) {
+        last_errno = errno;
+        close(s);
+        continue;
+      }
+      int cr = connect(s, ai->ai_addr, ai->ai_addrlen);
+      if (cr == 0) {
+        (void)fcntl(s, F_SETFL, fl);
+        fd = s;
+        break;
+      }
+      if (errno != EINPROGRESS) {
+        last_errno = errno;
+        close(s);
+        continue;
+      }
+      int pr = wait_fd_poll(s, POLLOUT, (rem > 2147483647LL) ? 2147483647 : (int32_t)rem);
+      if (pr == 0) {
+        close(s);
+        timed_out = 1;
+        break;
+      }
+      if (pr < 0) {
+        last_errno = errno;
+        close(s);
+        continue;
+      }
+      int so_err = 0;
+      socklen_t slen = sizeof(so_err);
+      if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+        last_errno = so_err ? so_err : errno;
+        close(s);
+        continue;
+      }
+      (void)fcntl(s, F_SETFL, fl);
       fd = s;
       break;
     }
-    last_errno = errno;
-    close(s);
   }
   freeaddrinfo(res);
 
   if (fd < 0) {
-    set_err(err_buf, err_cap, "connect to %s:%d failed: %s", host, (int)port, strerror(last_errno));
+    if (timed_out) {
+      set_err(err_buf, err_cap, "connect to %s:%d timed out", host, (int)port);
+    } else {
+      set_err(err_buf, err_cap, "connect to %s:%d failed: %s", host, (int)port, strerror(last_errno));
+    }
     return NULL;
   }
 
-  void *h = openssl_client_handshake(fd, host, port, verify_cert, err_buf, err_cap);
+  int32_t hs_timeout = 0;
+  if (connect_timeout_ms > 0) {
+    int64_t rem = deadline - now_ms();
+    if (rem <= 0) {
+      close(fd);
+      set_err(err_buf, err_cap, "TLS handshake with %s:%d timed out", host, (int)port);
+      return NULL;
+    }
+    hs_timeout = (rem > 2147483647LL) ? 2147483647 : (int32_t)rem;
+  }
+
+  void *h = openssl_client_handshake(fd, host, port, verify_cert, hs_timeout, alpn_csv, err_buf, err_cap);
   if (!h) {
     close(fd);
     return NULL;
@@ -313,6 +550,16 @@ void *pion_tls_connect(
     *out_fd = fd;
   }
   return h;
+}
+
+void *pion_tls_connect(
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t *out_fd,
+    char *err_buf,
+    int32_t err_cap) {
+  return pion_tls_connect_ex(host, port, verify_cert, 0, NULL, out_fd, err_buf, err_cap);
 }
 
 void *pion_tls_wrap_fd(
@@ -325,7 +572,7 @@ void *pion_tls_wrap_fd(
     set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
     return NULL;
   }
-  return openssl_client_handshake((int)fd, host ? host : "", -1, verify_cert, err_buf, err_cap);
+  return openssl_client_handshake((int)fd, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
 }
 
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {
@@ -357,6 +604,45 @@ int32_t pion_tls_peer_sni(void *h, char *buf, int32_t cap) {
   return copy_cstr(sni ? sni : "", buf, cap);
 }
 
+int32_t pion_tls_alpn(void *h, char *buf, int32_t cap) {
+  if (!h || !buf || cap <= 0) {
+    return copy_cstr("", buf, cap);
+  }
+  PionTlsConn *c = (PionTlsConn *)h;
+  const unsigned char *proto = NULL;
+  unsigned int len = 0;
+  SSL_get0_alpn_selected(c->ssl, &proto, &len);
+  if (!proto || len == 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  size_t take = (size_t)len;
+  if (take >= (size_t)cap) {
+    take = (size_t)cap - 1;
+  }
+  memcpy(buf, proto, take);
+  buf[take] = '\0';
+  return (int32_t)take;
+}
+
+int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_timeout_ms) {
+  if (!h) {
+    return -1;
+  }
+  PionTlsConn *c = (PionTlsConn *)h;
+  c->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
+  c->write_timeout_ms = write_timeout_ms > 0 ? write_timeout_ms : 0;
+  if (c->fd >= 0) {
+    if (apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms) != 0) {
+      return -1;
+    }
+    if (apply_sock_timeout(c->fd, SO_SNDTIMEO, c->write_timeout_ms) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
 int32_t pion_tls_write(
     void *h,
     const uint8_t *data,
@@ -379,12 +665,23 @@ int32_t pion_tls_write(
       total += rc;
       continue;
     }
+    int saved_errno = errno;
     int ssl_err = SSL_get_error(c->ssl, rc);
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+      if (c->write_timeout_ms > 0 &&
+          (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+        set_err(err_buf, err_cap, "TLS write timed out");
+        return -1;
+      }
       continue;
     }
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    if (c->write_timeout_ms > 0 && ssl_err == SSL_ERROR_SYSCALL &&
+        (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+      set_err(err_buf, err_cap, "TLS write timed out");
+      return -1;
+    }
     set_err(
         err_buf,
         err_cap,
@@ -398,26 +695,118 @@ int32_t pion_tls_write(
   return total;
 }
 
-int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
-  if (!h || !buf || max_bytes <= 0) {
+int32_t pion_tls_read_ex(
+    void *h,
+    uint8_t *buf,
+    int32_t max_bytes,
+    int32_t timeout_ms,
+    char *err_buf,
+    int32_t err_cap) {
+  if (err_buf && err_cap > 0) {
+    err_buf[0] = '\0';
+  }
+  if (!h) {
+    set_err(err_buf, err_cap, "TLS read on closed connection");
+    return -1;
+  }
+  if (!buf || max_bytes <= 0) {
     return 0;
   }
   PionTlsConn *c = (PionTlsConn *)h;
+  int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
+  int64_t deadline = eff > 0 ? now_ms() + eff : 0;
+  int restored_sock = 0;
+
+  if (eff > 0 && c->fd >= 0 && SSL_pending(c->ssl) == 0) {
+    int pr = wait_fd_poll(c->fd, POLLIN, eff);
+    if (pr == 0) {
+      return -2;
+    }
+    if (pr < 0) {
+      set_err(err_buf, err_cap, "TLS read poll failed: %s", strerror(errno));
+      return -1;
+    }
+  }
+
   for (;;) {
+    if (eff > 0 && c->fd >= 0) {
+      int64_t rem = deadline - now_ms();
+      if (rem <= 0) {
+        if (restored_sock) {
+          apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
+        }
+        return -2;
+      }
+      int32_t rem32 = (rem > 2147483647LL) ? 2147483647 : (int32_t)rem;
+      apply_sock_timeout(c->fd, SO_RCVTIMEO, rem32);
+      restored_sock = 1;
+    }
+    errno = 0;
     int n = SSL_read(c->ssl, buf, (int)max_bytes);
+    int saved_errno = errno;
     if (n > 0) {
+      if (restored_sock) {
+        apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
+      }
       return (int32_t)n;
     }
     int ssl_err = SSL_get_error(c->ssl, n);
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+      if (eff > 0 && c->fd >= 0) {
+        int64_t rem = deadline - now_ms();
+        if (rem <= 0) {
+          if (restored_sock) {
+            apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
+          }
+          return -2;
+        }
+        int pr = wait_fd_poll(
+            c->fd,
+            ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN,
+            (rem > 2147483647LL) ? 2147483647 : (int32_t)rem);
+        if (pr == 0) {
+          if (restored_sock) {
+            apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
+          }
+          return -2;
+        }
+        if (pr < 0) {
+          if (restored_sock) {
+            apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
+          }
+          set_err(err_buf, err_cap, "TLS read poll failed: %s", strerror(errno));
+          return -1;
+        }
+      }
       continue;
     }
-    drain_openssl_errors(NULL, 0);
-    if (ssl_err == SSL_ERROR_ZERO_RETURN || n == 0) {
+    if (restored_sock) {
+      apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
+    }
+    if (eff > 0 && ssl_err == SSL_ERROR_SYSCALL &&
+        (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+      drain_openssl_errors(NULL, 0);
+      return -2;
+    }
+    char errs[256];
+    drain_openssl_errors(errs, sizeof(errs));
+    if (ssl_err == SSL_ERROR_ZERO_RETURN || (n == 0 && ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0)) {
       return 0;
+    }
+    if (errs[0]) {
+      set_err(err_buf, err_cap, "SSL_read failed (rc=%d, ssl_error=%d): %s", n, ssl_err, errs);
+    } else if (saved_errno != 0) {
+      set_err(err_buf, err_cap, "SSL_read failed: %s", strerror(saved_errno));
+    } else {
+      set_err(err_buf, err_cap, "SSL_read failed (rc=%d, ssl_error=%d)", n, ssl_err);
     }
     return -1;
   }
+}
+
+int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
+  int32_t n = pion_tls_read_ex(h, buf, max_bytes, 0, NULL, 0);
+  return (n == -2) ? -1 : n;
 }
 
 void pion_tls_close(void *h) {
@@ -439,11 +828,12 @@ void pion_tls_close(void *h) {
   free(c);
 }
 
-void *pion_tls_listen(
+void *pion_tls_listen_ex(
     const char *host,
     int32_t port,
     const char *cert_pem,
     const char *key_pem,
+    const char *alpn_csv,
     int32_t *out_fd,
     int32_t *out_port,
     char *err_buf,
@@ -457,10 +847,17 @@ void *pion_tls_listen(
   }
   drain_openssl_errors(NULL, 0);
 
+  uint8_t *alpn_wire = NULL;
+  size_t alpn_wire_len = 0;
+  if (encode_alpn_wire(alpn_csv, &alpn_wire, &alpn_wire_len, err_buf, err_cap) != 0) {
+    return NULL;
+  }
+
   SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
   if (!ctx) {
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    free(alpn_wire);
     set_err(err_buf, err_cap, "SSL_CTX_new failed: %s", errs);
     return NULL;
   }
@@ -469,6 +866,7 @@ void *pion_tls_listen(
   if (SSL_CTX_use_certificate_chain_file(ctx, cert_pem) != 1) {
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    free(alpn_wire);
     set_err(err_buf, err_cap, "loading certificate chain `%s` failed: %s", cert_pem, errs);
     SSL_CTX_free(ctx);
     return NULL;
@@ -476,6 +874,7 @@ void *pion_tls_listen(
   if (SSL_CTX_use_PrivateKey_file(ctx, key_pem, SSL_FILETYPE_PEM) != 1) {
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    free(alpn_wire);
     set_err(err_buf, err_cap, "loading private key `%s` failed: %s", key_pem, errs);
     SSL_CTX_free(ctx);
     return NULL;
@@ -483,6 +882,7 @@ void *pion_tls_listen(
   if (SSL_CTX_check_private_key(ctx) != 1) {
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
+    free(alpn_wire);
     set_err(
         err_buf,
         err_cap,
@@ -496,6 +896,7 @@ void *pion_tls_listen(
 
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
+    free(alpn_wire);
     set_err(err_buf, err_cap, "listen on %s:%d failed: %s", host ? host : "", (int)port, strerror(errno));
     SSL_CTX_free(ctx);
     return NULL;
@@ -513,6 +914,7 @@ void *pion_tls_listen(
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   } else if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
     close(fd);
+    free(alpn_wire);
     SSL_CTX_free(ctx);
     set_err(err_buf, err_cap, "listen on %s:%d failed: invalid bind address", host, (int)port);
     return NULL;
@@ -521,6 +923,7 @@ void *pion_tls_listen(
   if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 128) != 0) {
     int e = errno;
     close(fd);
+    free(alpn_wire);
     SSL_CTX_free(ctx);
     set_err(err_buf, err_cap, "listen on %s:%d failed: %s", host ? host : "", (int)port, strerror(e));
     return NULL;
@@ -536,6 +939,7 @@ void *pion_tls_listen(
   PionTlsListener *l = (PionTlsListener *)calloc(1, sizeof(PionTlsListener));
   if (!l) {
     close(fd);
+    free(alpn_wire);
     SSL_CTX_free(ctx);
     set_err(err_buf, err_cap, "out of memory");
     return NULL;
@@ -543,6 +947,11 @@ void *pion_tls_listen(
   l->ctx = ctx;
   l->fd = fd;
   l->port = bound_port;
+  l->alpn_wire = alpn_wire;
+  l->alpn_wire_len = alpn_wire_len;
+  if (l->alpn_wire && l->alpn_wire_len > 0) {
+    SSL_CTX_set_alpn_select_cb(ctx, server_alpn_select_cb, l);
+  }
   if (out_fd) {
     *out_fd = fd;
   }
@@ -550,6 +959,18 @@ void *pion_tls_listen(
     *out_port = bound_port;
   }
   return l;
+}
+
+void *pion_tls_listen(
+    const char *host,
+    int32_t port,
+    const char *cert_pem,
+    const char *key_pem,
+    int32_t *out_fd,
+    int32_t *out_port,
+    char *err_buf,
+    int32_t err_cap) {
+  return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
 void *pion_tls_accept(
@@ -644,6 +1065,7 @@ void pion_tls_listener_close(void *lh) {
   if (l->fd >= 0) {
     close(l->fd);
   }
+  free(l->alpn_wire);
   free(l);
 }
 

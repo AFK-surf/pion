@@ -30,10 +30,12 @@ pub let MAX_EVENTS : Int = 256
 
 /// One kqueue/epoll instance and its reusable ready lists: after `poller_wait`
 /// returns `n`, `fds[i]` is ready with mask `events[i]` for `i < n` (one entry per fd).
+/// Closing via `poller_close` is idempotent.
 pub struct Poller {
   pub pfd : Int
   pub fds : Array[Int]
   pub events : Array[Int]
+  closed : AtomicInt
 }
 
 /// Opens a poller.
@@ -42,33 +44,75 @@ pub fn poller_new(w : World) -> Result[Poller, String] {
   if pfd < 0 {
     return Err("poll_create failed")
   }
-  Ok(Poller::{ pfd: pfd, fds: [], events: [] })
+  Ok(Poller::{ pfd: pfd, fds: [], events: [], closed: AtomicInt::new(0) })
+}
+
+/// True after `poller_close` has been called on `p`.
+pub fn poller_is_closed(p : Poller) -> Bool {
+  p.closed.load() != 0 || p.pfd < 0
 }
 
 /// Starts watching `fd` for `interest` (`EV_READ`, `EV_WRITE` or both).
 pub fn poller_add(w : World, p : Poller, fd : Int, interest : Int) -> Bool {
+  if poller_is_closed(p) {
+    return false
+  }
   poll_ctl(w, p.pfd, POLL_ADD, fd, interest)
 }
 
 /// Replaces the interest of a watched `fd`.
 pub fn poller_mod(w : World, p : Poller, fd : Int, interest : Int) -> Bool {
+  if poller_is_closed(p) {
+    return false
+  }
   poll_ctl(w, p.pfd, POLL_MOD, fd, interest)
 }
 
 /// Stops watching `fd` (do it before closing `fd`).
 pub fn poller_del(w : World, p : Poller, fd : Int) -> Bool {
+  if poller_is_closed(p) {
+    return false
+  }
   poll_ctl(w, p.pfd, POLL_DEL, fd, 0)
 }
 
 /// Waits up to `timeout_ms` (`-1` forever, `0` poll) and returns how many fds
-/// are ready (listed in `p.fds` / `p.events`), or -1 on error.
+/// are ready (listed in `p.fds` / `p.events`), or -1 on error (including closed poller).
 pub fn poller_wait(w : World, p : Poller, timeout_ms : Int) -> Int {
+  if poller_is_closed(p) {
+    return -1
+  }
   poll_wait(w, p.pfd, p.fds, p.events, MAX_EVENTS, timeout_ms)
 }
 
-/// Closes the poller (watched sockets stay open).
+/// Outcome of `poller_wait_result`.
+#derive(Eq)
+pub enum WaitResult {
+  /// One or more watched fds are ready (`p.fds[0..n)` / `p.events[0..n)`).
+  Ready(Int)
+  /// Timeout elapsed with no ready fds.
+  Timeout
+  /// OS poll error or closed poller.
+  Error
+}
+
+/// `poller_wait` as a `WaitResult` so callers cannot confuse timeout with error.
+pub fn poller_wait_result(w : World, p : Poller, timeout_ms : Int) -> WaitResult {
+  let n = poller_wait(w, p, timeout_ms)
+  if n > 0 {
+    WaitResult::Ready(n)
+  } else if n == 0 {
+    WaitResult::Timeout
+  } else {
+    WaitResult::Error
+  }
+}
+
+/// Closes the poller (watched sockets stay open; idempotent).
 pub fn poller_close(w : World, p : Poller) -> Unit {
-  poll_close(w, p.pfd)
+  if p.closed.fetch_add(1) == 0 && p.pfd >= 0 {
+    poll_close(w, p.pfd)
+  }
 }
 
 /// Cross-thread wakeup handle registered on a `Poller` (eventfd on Linux,
@@ -222,6 +266,16 @@ pub fn wq_pending(q : WriteQueue) -> Int {
   q.pending
 }
 
+/// True when no bytes are queued.
+pub fn wq_is_empty(q : WriteQueue) -> Bool {
+  q.pending == 0
+}
+
+/// Drops all queued bytes immediately and releases any backlog slots.
+pub fn wq_clear(q : WriteQueue) -> Unit {
+  wq_advance(q, q.pending)
+}
+
 /// Moves the coalesced tail into `chunks`. The builder is replaced rather than
 /// reset so an idle connection does not keep a 64 KiB buffer alive.
 fn wq_seal(q : WriteQueue) -> Unit {
@@ -256,6 +310,56 @@ pub fn wq_push(q : WriteQueue, s : String) -> Unit {
   } else {
     wq_seal(q)
     q.chunks.push(s)
+  }
+}
+
+/// Appends binary `Bytes` (NUL-safe) to `q`, coalescing small pushes behind
+/// queued bytes directly into the tail builder without an extra intermediate copy.
+pub fn wq_push_bytes(q : WriteQueue, data : Bytes) -> Unit {
+  let n = data.length()
+  if n == 0 {
+    return
+  }
+  let was_empty = q.pending == 0
+  if n < WQ_SMALL && !was_empty {
+    q.pending = q.pending + n
+    if q.tail.length() == 0 && q.chunks.length() - q.head == 1 && q.off == 0 &&
+    q.chunks[q.head].length() < WQ_SMALL {
+      q.tail.write_string(q.chunks[q.head])
+      q.chunks.clear()
+      q.head = 0
+    }
+    q.tail.write_bytes(data)
+    if q.tail.length() >= WQ_TAIL_MAX {
+      wq_seal(q)
+    }
+  } else {
+    wq_push(q, data.to_string())
+  }
+}
+
+/// Appends immutable binary `ImmBytes` (NUL-safe) to `q`, coalescing small pushes
+/// behind queued bytes directly into the tail builder without an extra copy.
+pub fn wq_push_imm_bytes(q : WriteQueue, data : ImmBytes) -> Unit {
+  let n = data.length()
+  if n == 0 {
+    return
+  }
+  let was_empty = q.pending == 0
+  if n < WQ_SMALL && !was_empty {
+    q.pending = q.pending + n
+    if q.tail.length() == 0 && q.chunks.length() - q.head == 1 && q.off == 0 &&
+    q.chunks[q.head].length() < WQ_SMALL {
+      q.tail.write_string(q.chunks[q.head])
+      q.chunks.clear()
+      q.head = 0
+    }
+    q.tail.write_bytes(data)
+    if q.tail.length() >= WQ_TAIL_MAX {
+      wq_seal(q)
+    }
+  } else {
+    wq_push(q, data.to_string())
   }
 }
 

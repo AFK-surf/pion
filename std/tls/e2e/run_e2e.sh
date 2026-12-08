@@ -43,13 +43,14 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 "$PIONC" build -o "$TMP/tls_e2e" "$HERE"
 
 cat > "$TMP/server.py" <<'PYEOF'
-import json, socket, ssl, sys
+import json, socket, ssl, sys, time
 cert, key, maxver, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 if maxver == "1.2":
     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+ctx.set_alpn_protocols(["http/1.1"])
 seen = {"sni": ""}
 def on_sni(sslobj, name, c):
     seen["sni"] = name or ""
@@ -102,10 +103,13 @@ for _ in range(count):
             clen = int(v.strip())
     while len(body) < clen:
         body += s.recv(65536)
-    if path == "/echo" and method == "POST":
+    if path == "/delay":
+        time.sleep(0.35)
+        out = b"delayed-ok"
+    elif path == "/echo" and method == "POST":
         out = body
     else:
-        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0]}).encode()
+        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0], "alpn": s.selected_alpn_protocol() or ""}).encode()
     s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(out) + out)
     try:
         s.unwrap()
@@ -120,7 +124,7 @@ echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
 for VER in $TLS_VERSIONS; do
   echo "=== std/tls e2e: server max TLS $VER ==="
   rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 6; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 9; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       if command -v cygpath >/dev/null 2>&1; then
@@ -293,7 +297,7 @@ if [ "$(uname -s)" = Darwin ]; then
     codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
     VER="${TLS_VERSIONS%% *}"
     rm -f "$TMP/server.rc" "$TMP/client.rc"
-    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 6; echo $? > "$TMP/server.rc"; } | {
+    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 9; echo $? > "$TMP/server.rc"; } | {
       if read PORT && [ -n "$PORT" ]; then
         PORT="$(printf '%s' "$PORT" | tr -d '\r')"
         set +e

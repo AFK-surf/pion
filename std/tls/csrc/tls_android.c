@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -34,6 +35,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Android NDK AttachCurrentThread takes JNIEnv**; standard JDK takes void**. */
@@ -142,8 +145,8 @@ static struct {
   jmethodID ctx_default, ctx_get_inst, ctx_init, ctx_create_engine, ctx_provider;
   jmethodID eng_client_mode, eng_get_params, eng_set_params, eng_supported_protos,
       eng_set_enabled_protos, eng_begin, eng_hs, eng_wrap, eng_unwrap, eng_task,
-      eng_session, eng_close_out;
-  jmethodID params_ident, params_server_names;
+      eng_session, eng_close_out, eng_get_alpn;
+  jmethodID params_ident, params_server_names, params_set_alpn;
   jmethodID res_status, res_hs, res_consumed, res_produced;
   jmethodID enum_ordinal;
   jmethodID sess_protocol, sess_cipher, sess_packet, sess_app;
@@ -344,6 +347,18 @@ static int ensure_jni_init(char *err_buf, int32_t err_cap) {
   MID(tmf_init, tmf_cls, "init", "(Ljava/security/KeyStore;)V");
   MID(tmf_get_tms, tmf_cls, "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;");
 
+  /* Optional Java 9+ / Android API 29+ ALPN methods (non-fatal if absent). */
+  J.params_set_alpn = (*env)->GetMethodID(env, J.params, "setApplicationProtocols", "([Ljava/lang/String;)V");
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    J.params_set_alpn = NULL;
+  }
+  J.eng_get_alpn = (*env)->GetMethodID(env, J.engine, "getApplicationProtocol", "()Ljava/lang/String;");
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    J.eng_get_alpn = NULL;
+  }
+
   /* On Android, also verify via the platform default HostnameVerifier (OkHostnameVerifier). */
   J.android_build = global_class(env, "android/os/Build");
 
@@ -414,13 +429,75 @@ typedef struct {
   int fd;
   int eof;
   int io_err;
+  int32_t read_timeout_ms;
+  int32_t write_timeout_ms;
   jobject engine;
   JBuf net_in, net_out, app_in;
   pthread_mutex_t rd, wr;
   char host[256];
   char protocol[32];
   char cipher[96];
+  char alpn[128];
 } AConn;
+
+static int64_t android_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int android_apply_sock_timeout(int fd, int opt, int32_t ms) {
+  struct timeval tv;
+  if (ms > 0) {
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+  } else {
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+  }
+  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv));
+}
+
+static int android_wait_fd(int fd, short events, int64_t deadline_ms) {
+  for (;;) {
+    int rem = -1;
+    if (deadline_ms > 0) {
+      int64_t diff = deadline_ms - android_now_ms();
+      if (diff <= 0) return 0;
+      rem = (diff > 2147483647LL) ? 2147483647 : (int)diff;
+    }
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, rem);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    return pr;
+  }
+}
+
+static int android_validate_alpn_csv(const char *csv, char *err_buf, int32_t err_cap) {
+  if (!csv || !csv[0]) return 0;
+  const char *p = csv;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    if (len == 0 || len > 255) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol entry (must be 1..255 bytes)");
+      return -1;
+    }
+    if (!comma) break;
+    p = comma + 1;
+    if (!*p) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol list: trailing comma");
+      return -1;
+    }
+  }
+  return 0;
+}
 
 enum { HS_NOT = 0, HS_FINISHED = 1, HS_TASK = 2, HS_WRAP = 3, HS_UNWRAP = 4, HS_UNWRAP_AGAIN = 5 };
 enum { ST_UNDERFLOW = 0, ST_OVERFLOW = 1, ST_OK = 2, ST_CLOSED = 3 };
@@ -518,13 +595,27 @@ static int send_all(int fd, const uint8_t *p, int32_t n) {
   return 0;
 }
 
-static int recv_more(JNIEnv *env, AConn *c) {
+/* Returns > 0 if bytes read, 0 on EOF, -2 on timeout, -1 on error (errno set). */
+static int recv_more_timed(JNIEnv *env, AConn *c, int64_t deadline_ms) {
   JBuf *b = &c->net_in;
-  if (b->len == b->cap && jbuf_init(env, b, b->cap * 2) != 0) return -1;
+  if (b->len == b->cap && jbuf_init(env, b, b->cap * 2) != 0) {
+    errno = ENOMEM;
+    return -1;
+  }
+  if (deadline_ms > 0) {
+    int pr = android_wait_fd(c->fd, POLLIN, deadline_ms);
+    if (pr == 0) return -2;
+    if (pr < 0) return -1;
+  }
   for (;;) {
     ssize_t r = recv(c->fd, b->mem + b->len, (size_t)(b->cap - b->len), 0);
     if (r < 0 && errno == EINTR) continue;
-    if (r < 0) return -1;
+    if (r < 0) {
+      if (deadline_ms > 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
+        return -2;
+      }
+      return -1;
+    }
     if (r == 0) return 0;
     b->len += (int32_t)r;
     return 1;
@@ -808,9 +899,21 @@ static void session_strings(JNIEnv *env, AConn *c) {
   snprintf(c->cipher, sizeof c->cipher, "%s", ks ? ks : "");
   if (ps) (*env)->ReleaseStringUTFChars(env, p, ps);
   if (ks) (*env)->ReleaseStringUTFChars(env, k, ks);
+  if (J.eng_get_alpn) {
+    jstring ap = (jstring)(*env)->CallObjectMethod(env, c->engine, J.eng_get_alpn);
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionClear(env);
+    } else if (ap) {
+      const char *as = (*env)->GetStringUTFChars(env, ap, NULL);
+      if (as) {
+        snprintf(c->alpn, sizeof c->alpn, "%s", as);
+        (*env)->ReleaseStringUTFChars(env, ap, as);
+      }
+    }
+  }
 }
 
-static int handshake(JNIEnv *env, AConn *c, char *err, int32_t cap) {
+static int handshake(JNIEnv *env, AConn *c, int64_t deadline_ms, char *err, int32_t cap) {
   (*env)->CallVoidMethod(env, c->engine, J.eng_begin);
   if (describe_exception(env, err, cap, "TLS handshake")) return -1;
   for (int guard = 0; guard < 100000; guard++) {
@@ -835,7 +938,11 @@ static int handshake(JNIEnv *env, AConn *c, char *err, int32_t cap) {
       case HS_UNWRAP:
       case HS_UNWRAP_AGAIN: {
         if (c->net_in.len == 0 && hs == HS_UNWRAP) {
-          int r = recv_more(env, c);
+          int r = recv_more_timed(env, c, deadline_ms);
+          if (r == -2) {
+            set_err(err, cap, "TLS handshake: timed out");
+            return -1;
+          }
           if (r <= 0) {
             set_err(err, cap, "TLS handshake: server closed the connection");
             return -1;
@@ -847,7 +954,11 @@ static int handshake(JNIEnv *env, AConn *c, char *err, int32_t cap) {
         }
         if (unwrap_once(env, c, &res, err, cap) != 0) return -1;
         if (res.status == ST_UNDERFLOW) {
-          int r = recv_more(env, c);
+          int r = recv_more_timed(env, c, deadline_ms);
+          if (r == -2) {
+            set_err(err, cap, "TLS handshake: timed out");
+            return -1;
+          }
           if (r <= 0) {
             set_err(err, cap, "TLS handshake: server closed the connection");
             return -1;
@@ -868,7 +979,14 @@ static int handshake(JNIEnv *env, AConn *c, char *err, int32_t cap) {
 }
 
 static void *android_wrap_fd_port(
-    int32_t fd, const char *host, int32_t port, int32_t verify_cert, char *err_buf, int32_t err_cap) {
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int64_t deadline_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap) {
 #ifdef PION_NEED_SIGPIPE_IGNORE
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
 #endif
@@ -879,6 +997,9 @@ static void *android_wrap_fd_port(
   }
   if (!verify_cert) {
     set_err(err_buf, err_cap, "unsupported: Android TLS always verifies the server");
+    return NULL;
+  }
+  if (android_validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
     return NULL;
   }
   JNIEnv *env = ready(err_buf, err_cap);
@@ -937,6 +1058,31 @@ static void *android_wrap_fd_port(
     (*env)->CallVoidMethod(env, params, J.params_server_names, list);
     if (describe_exception(env, err_buf, err_cap, "SNI")) goto fail;
   }
+  if (alpn_csv && alpn_csv[0] && J.params_set_alpn) {
+    jsize count = 1;
+    for (const char *p = alpn_csv; *p; p++) {
+      if (*p == ',') count++;
+    }
+    jobjectArray arr = (*env)->NewObjectArray(env, count, J.string, NULL);
+    if (describe_exception(env, err_buf, err_cap, "ALPN") || !arr) goto fail;
+    jsize idx = 0;
+    const char *p = alpn_csv;
+    while (*p && idx < count) {
+      const char *comma = strchr(p, ',');
+      size_t len = comma ? (size_t)(comma - p) : strlen(p);
+      char tok[256];
+      memcpy(tok, p, len);
+      tok[len] = '\0';
+      jstring jtok = (*env)->NewStringUTF(env, tok);
+      if (describe_exception(env, err_buf, err_cap, "ALPN") || !jtok) goto fail;
+      (*env)->SetObjectArrayElement(env, arr, idx++, jtok);
+      (*env)->DeleteLocalRef(env, jtok);
+      if (!comma) break;
+      p = comma + 1;
+    }
+    (*env)->CallVoidMethod(env, params, J.params_set_alpn, arr);
+    if (describe_exception(env, err_buf, err_cap, "ALPN")) goto fail;
+  }
   (*env)->CallVoidMethod(env, eng, J.eng_set_params, params);
   if (describe_exception(env, err_buf, err_cap, "SSLParameters")) goto fail;
 
@@ -954,7 +1100,7 @@ static void *android_wrap_fd_port(
     goto fail;
   }
 
-  if (handshake(env, c, err_buf, err_cap) != 0) goto fail;
+  if (handshake(env, c, deadline_ms, err_buf, err_cap) != 0) goto fail;
 
   if (J.android_build) {
     jobject hv = (*env)->CallStaticObjectMethod(env, J.hv_cls, J.hv_default);
@@ -983,13 +1129,15 @@ fail:
 
 void *pion_tls_wrap_fd(
     int32_t fd, const char *host, int32_t verify_cert, char *err_buf, int32_t err_cap) {
-  return android_wrap_fd_port(fd, host, 443, verify_cert, err_buf, err_cap);
+  return android_wrap_fd_port(fd, host, 443, verify_cert, 0, NULL, err_buf, err_cap);
 }
 
-void *pion_tls_connect(
+void *pion_tls_connect_ex(
     const char *host,
     int32_t port,
     int32_t verify_cert,
+    int32_t connect_timeout_ms,
+    const char *alpn_csv,
     int32_t *out_fd,
     char *err_buf,
     int32_t err_cap) {
@@ -1010,6 +1158,9 @@ void *pion_tls_connect(
     set_err(err_buf, err_cap, "unsupported: Android TLS always verifies the server");
     return NULL;
   }
+  if (android_validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
+    return NULL;
+  }
   if (!ensure_jni_init(err_buf, err_cap)) {
     return NULL;
   }
@@ -1023,7 +1174,9 @@ void *pion_tls_connect(
     set_err(err_buf, err_cap, "cannot resolve %s", host);
     return NULL;
   }
+  int64_t deadline_ms = connect_timeout_ms > 0 ? android_now_ms() + connect_timeout_ms : 0;
   int fd = -1;
+  int timed_out = 0;
   for (struct addrinfo *a = res; a; a = a->ai_next) {
 #ifdef SOCK_CLOEXEC
     fd = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC, a->ai_protocol);
@@ -1032,22 +1185,82 @@ void *pion_tls_connect(
     if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
     if (fd < 0) continue;
-    if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
-    close(fd);
-    fd = -1;
+    if (connect_timeout_ms <= 0) {
+      if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) break;
+      close(fd);
+      fd = -1;
+    } else {
+      if (android_now_ms() >= deadline_ms) {
+        close(fd);
+        fd = -1;
+        timed_out = 1;
+        break;
+      }
+      int fl = fcntl(fd, F_GETFL, 0);
+      if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        close(fd);
+        fd = -1;
+        continue;
+      }
+      int cr = connect(fd, a->ai_addr, a->ai_addrlen);
+      if (cr == 0) {
+        (void)fcntl(fd, F_SETFL, fl);
+        break;
+      }
+      if (errno != EINPROGRESS) {
+        close(fd);
+        fd = -1;
+        continue;
+      }
+      int pr = android_wait_fd(fd, POLLOUT, deadline_ms);
+      if (pr == 0) {
+        close(fd);
+        fd = -1;
+        timed_out = 1;
+        break;
+      }
+      if (pr < 0) {
+        close(fd);
+        fd = -1;
+        continue;
+      }
+      int so_err = 0;
+      socklen_t slen = sizeof so_err;
+      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+        close(fd);
+        fd = -1;
+        continue;
+      }
+      (void)fcntl(fd, F_SETFL, fl);
+      break;
+    }
   }
   freeaddrinfo(res);
   if (fd < 0) {
-    set_err(err_buf, err_cap, "cannot connect to %s:%d", host, (int)port);
+    if (timed_out) {
+      set_err(err_buf, err_cap, "connect to %s:%d timed out", host, (int)port);
+    } else {
+      set_err(err_buf, err_cap, "cannot connect to %s:%d", host, (int)port);
+    }
     return NULL;
   }
-  void *h = android_wrap_fd_port(fd, host, port, verify_cert, err_buf, err_cap);
+  void *h = android_wrap_fd_port(fd, host, port, verify_cert, deadline_ms, alpn_csv, err_buf, err_cap);
   if (!h) {
     close(fd);
     return NULL;
   }
   if (out_fd) *out_fd = fd;
   return h;
+}
+
+void *pion_tls_connect(
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t *out_fd,
+    char *err_buf,
+    int32_t err_cap) {
+  return pion_tls_connect_ex(host, port, verify_cert, 0, NULL, out_fd, err_buf, err_cap);
 }
 
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {
@@ -1060,6 +1273,22 @@ int32_t pion_tls_cipher(void *h, char *buf, int32_t cap) {
 
 int32_t pion_tls_peer_sni(void *h, char *buf, int32_t cap) {
   return copy_cstr(h ? ((AConn *)h)->host : "", buf, cap);
+}
+
+int32_t pion_tls_alpn(void *h, char *buf, int32_t cap) {
+  return copy_cstr(h ? ((AConn *)h)->alpn : "", buf, cap);
+}
+
+int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_timeout_ms) {
+  AConn *c = (AConn *)h;
+  if (!c) return -1;
+  c->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
+  c->write_timeout_ms = write_timeout_ms > 0 ? write_timeout_ms : 0;
+  if (c->fd >= 0) {
+    if (android_apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms) != 0) return -1;
+    if (android_apply_sock_timeout(c->fd, SO_SNDTIMEO, c->write_timeout_ms) != 0) return -1;
+  }
+  return 0;
 }
 
 int32_t pion_tls_write(
@@ -1114,18 +1343,31 @@ int32_t pion_tls_write(
   return done;
 }
 
-int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
+int32_t pion_tls_read_ex(
+    void *h,
+    uint8_t *buf,
+    int32_t max_bytes,
+    int32_t timeout_ms,
+    char *err_buf,
+    int32_t err_cap) {
+  if (err_buf && err_cap > 0) err_buf[0] = '\0';
   AConn *c = (AConn *)h;
-  if (!c || !buf || max_bytes <= 0) return -1;
-  JNIEnv *env = ready(NULL, 0);
+  if (!c) {
+    set_err(err_buf, err_cap, "TLS read on closed connection");
+    return -1;
+  }
+  if (!buf || max_bytes <= 0) return 0;
+  JNIEnv *env = ready(err_buf, err_cap);
   if (!env) return -1;
   if ((*env)->PushLocalFrame(env, 32) != 0) {
     (*env)->ExceptionClear(env);
+    set_err(err_buf, err_cap, "JNI out of memory");
     return -1;
   }
   pthread_mutex_lock(&c->rd);
+  int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
+  int64_t deadline_ms = eff > 0 ? android_now_ms() + eff : 0;
   int32_t out = -1;
-  char err[8];
   for (int guard = 0; guard < 1000000; guard++) {
     int32_t held = c->app_in.len - c->app_in.off;
     if (held > 0) {
@@ -1136,6 +1378,7 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
       break;
     }
     if (c->io_err) {
+      set_err(err_buf, err_cap, "TLS read: previous transport error");
       out = -1;
       break;
     }
@@ -1144,16 +1387,23 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
       break;
     }
     if (c->net_in.len == 0) {
-      int r = recv_more(env, c);
+      int r = recv_more_timed(env, c, deadline_ms);
+      if (r == -2) {
+        out = -2;
+        break;
+      }
       if (r <= 0) {
         if (r == 0) c->eof = 1;
-        else c->io_err = 1;
+        else {
+          c->io_err = 1;
+          set_err(err_buf, err_cap, "TLS read: %s", strerror(errno));
+        }
         out = (r == 0) ? 0 : -1;
         break;
       }
     }
     Res res;
-    if (unwrap_once(env, c, &res, err, (int32_t)sizeof err) != 0) {
+    if (unwrap_once(env, c, &res, err_buf, err_cap) != 0) {
       c->io_err = 1;
       break;
     }
@@ -1165,13 +1415,14 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
     }
     if (res.hs == HS_TASK) {
       run_tasks(env, c);
-      if ((*env)->ExceptionCheck(env)) {
+      if (describe_exception(env, err_buf, err_cap, "TLS read task")) {
         c->io_err = 1;
         break;
       }
     }
     int hs_after = engine_hs(env, c);
     if (hs_after < 0) {
+      set_err(err_buf, err_cap, "TLS read: engine handshake error");
       c->io_err = 1;
       break;
     }
@@ -1179,7 +1430,7 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
       /* Post-handshake flight (e.g. TLS 1.3 KeyUpdate) sent under write lock. */
       Res wr;
       pthread_mutex_lock(&c->wr);
-      int32_t w = wrap_send(env, c, NULL, 0, &wr, err, (int32_t)sizeof err);
+      int32_t w = wrap_send(env, c, NULL, 0, &wr, err_buf, err_cap);
       pthread_mutex_unlock(&c->wr);
       if (w < 0) {
         c->io_err = 1;
@@ -1187,10 +1438,17 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
       }
     }
     if (res.status == ST_UNDERFLOW || (res.consumed == 0 && res.produced == 0)) {
-      int r = recv_more(env, c);
+      int r = recv_more_timed(env, c, deadline_ms);
+      if (r == -2) {
+        out = -2;
+        break;
+      }
       if (r <= 0) {
         if (r == 0) c->eof = 1;
-        else c->io_err = 1;
+        else {
+          c->io_err = 1;
+          set_err(err_buf, err_cap, "TLS read: %s", strerror(errno));
+        }
         out = (r == 0) ? 0 : -1;
         break;
       }
@@ -1200,6 +1458,12 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
   (*env)->ExceptionClear(env);
   (*env)->PopLocalFrame(env, NULL);
   return out;
+}
+
+int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
+  if (!h || !buf || max_bytes <= 0) return -1;
+  int32_t n = pion_tls_read_ex(h, buf, max_bytes, 0, NULL, 0);
+  return (n == -2) ? -1 : n;
 }
 
 void pion_tls_close(void *h) {
@@ -1222,6 +1486,27 @@ void pion_tls_close(void *h) {
   conn_free(env, c);
 }
 
+void *pion_tls_listen_ex(
+    const char *host,
+    int32_t port,
+    const char *cert_pem,
+    const char *key_pem,
+    const char *alpn_csv,
+    int32_t *out_fd,
+    int32_t *out_port,
+    char *err_buf,
+    int32_t err_cap) {
+  (void)host;
+  (void)port;
+  (void)cert_pem;
+  (void)key_pem;
+  (void)alpn_csv;
+  if (out_fd) *out_fd = -1;
+  if (out_port) *out_port = 0;
+  set_err(err_buf, err_cap, "unsupported: no TLS server on Android");
+  return NULL;
+}
+
 void *pion_tls_listen(
     const char *host,
     int32_t port,
@@ -1231,14 +1516,7 @@ void *pion_tls_listen(
     int32_t *out_port,
     char *err_buf,
     int32_t err_cap) {
-  (void)host;
-  (void)port;
-  (void)cert_pem;
-  (void)key_pem;
-  if (out_fd) *out_fd = -1;
-  if (out_port) *out_port = 0;
-  set_err(err_buf, err_cap, "unsupported: no TLS server on Android");
-  return NULL;
+  return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
 void *pion_tls_accept(
