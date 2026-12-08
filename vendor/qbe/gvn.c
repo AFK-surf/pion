@@ -37,7 +37,13 @@ ieq(Ins *ia, Ins *ib)
 	return 0;
 }
 
-static Ins **gvntbl;
+typedef struct GvnEnt GvnEnt;
+struct GvnEnt {
+	Ins *ins;
+	Ins *loc;
+};
+
+static GvnEnt *gvntbl;
 static uint gvntbln;
 
 static int
@@ -53,42 +59,29 @@ gvnmergeok(Fn *fn, Blk *b, Blk *b1)
 }
 
 static Ins *
-gvndup(Fn *fn, Blk *b, Ins *i, int insert)
+gvndup(Fn *fn, Blk *b, Ins *i)
 {
 	uint idx;
-	Ins *ii;
+	GvnEnt *e;
 
 	idx = ihash(i) % gvntbln;
 	for (;;) {
-		ii = gvntbl[idx];
-		if (!ii)
-			break;
-		if (ieq(i, ii)
-		&& gvnmergeok(fn, b, fn->rpo[fn->tmp[ii->to.val].bid]))
-			return ii;
-
-		idx++;
-		if (gvntbln <= idx)
-			idx = 0;
-	}
-	if (insert)
-		gvntbl[idx] = i;
-	return 0;
-}
-
-static int
-gvnintbl(Ins *i)
-{
-	uint idx;
-	Ins *ii;
-
-	idx = ihash(i) % gvntbln;
-	for (;;) {
-		ii = gvntbl[idx];
-		if (!ii)
+		e = &gvntbl[idx];
+		if (!e->ins) {
+			e->ins = i;
+			e->loc = 0;
+			fn->tmp[i->to.val].visit = 1;
 			return 0;
-		if (ii == i)
-			return 1;
+		}
+		if (ieq(i, e->ins)) {
+			if (gvnmergeok(fn, b, fn->rpo[fn->tmp[e->ins->to.val].bid]))
+				return e->ins;
+			if (e->loc && gvnmergeok(fn, b, fn->rpo[fn->tmp[e->loc->to.val].bid]))
+				return e->loc;
+			e->loc = i;
+			fn->tmp[i->to.val].visit = 1;
+			return 0;
+		}
 
 		idx++;
 		if (gvntbln <= idx)
@@ -354,7 +347,7 @@ dedupins(Fn *fn, Blk *b, Ins *i)
 		killins(fn, i, r);
 		return;
 	}
-	i1 = gvndup(fn, b, i, 1);
+	i1 = gvndup(fn, b, i);
 	if (i1) {
 		killins(fn, i, i1->to);
 		return;
@@ -580,8 +573,9 @@ rebuildcfg(Fn *fn)
 		/* blk unreachable after GVN */
 		assert(b != s);
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
-			if (!optab[i->op].pinned)
-			if (gvnintbl(i))
+			if (!optab[i->op].pinned
+			&& rtype(i->to) == RTmp
+			&& fn->tmp[i->to.val].visit)
 				addins(&s->ins, &s->nins, i);
 	}
 	free(rpo);
@@ -612,6 +606,8 @@ gvn(Fn *fn)
 	filluse(fn);
 	ssacheck(fn);
 
+	for (n=0; n<(uint)fn->ntmp; n++)
+		fn->tmp[n].visit = 0;
 	nins = 0;
 	for (b=fn->start; b; b=b->link) {
 		b->visit = 0;
