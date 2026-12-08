@@ -50,7 +50,8 @@ ctx.load_cert_chain(cert, key)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 if maxver == "1.2":
     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-ctx.set_alpn_protocols(["http/1.1"])
+LONG_ALPN = "p" + ("a" * 254)
+ctx.set_alpn_protocols([LONG_ALPN, "http/1.1"])
 seen = {"sni": ""}
 def on_sni(sslobj, name, c):
     seen["sni"] = name or ""
@@ -103,10 +104,53 @@ for _ in range(count):
             clen = int(v.strip())
     while len(body) < clen:
         body += s.recv(65536)
-    if path == "/delay":
-        time.sleep(0.35)
-        out = b"delayed-ok"
-    elif path == "/echo" and method == "POST":
+    if path == "/gate":
+        # Block until client explicitly releases after observing Timeout (zero sleep race).
+        buf = b""
+        while b"\n" not in buf:
+            ch = s.recv(64)
+            if not ch:
+                break
+            buf += ch
+        out = b"gated-ok"
+        s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(out) + out)
+        # Send TLS close_notify while keeping TCP open until client closes so client verifies sticky Eof.
+        s.settimeout(0.05)
+        try:
+            s.unwrap()
+        except (ssl.SSLError, OSError):
+            pass
+        socket.socket.settimeout(s, 3.0)
+        try:
+            while socket.socket.recv(s, 64):
+                pass
+        except OSError:
+            pass
+        s.close()
+        continue
+    if path == "/chunked":
+        s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        # 32 x 1024-byte chunks each containing blank lines (\r\n\r\n) to exercise O(N) streaming framing.
+        unit = b"abcd\r\n\r\n" * 128
+        hdr = ("%x\r\n" % len(unit)).encode()
+        for _ in range(32):
+            s.sendall(hdr + unit + b"\r\n")
+        s.sendall(b"0\r\nX-Trailer: ok\r\n\r\n")
+        try:
+            s.unwrap()
+        except (ssl.SSLError, OSError):
+            pass
+        s.close()
+        continue
+    if path == "/trunc":
+        # Send a truncated raw TLS record header + 5 bytes and close TCP without close_notify.
+        try:
+            socket.socket.sendall(s, b"\x17\x03\x03\x00\x20\xaa\xaa\xaa\xaa\xaa")
+        except OSError:
+            pass
+        socket.socket.close(s)
+        continue
+    if path == "/echo" and method == "POST":
         out = body
     else:
         out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0], "alpn": s.selected_alpn_protocol() or ""}).encode()
@@ -124,7 +168,7 @@ echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
 for VER in $TLS_VERSIONS; do
   echo "=== std/tls e2e: server max TLS $VER ==="
   rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 9; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 12; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       if command -v cygpath >/dev/null 2>&1; then
@@ -297,7 +341,7 @@ if [ "$(uname -s)" = Darwin ]; then
     codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
     VER="${TLS_VERSIONS%% *}"
     rm -f "$TMP/server.rc" "$TMP/client.rc"
-    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 9; echo $? > "$TMP/server.rc"; } | {
+    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 12; echo $? > "$TMP/server.rc"; } | {
       if read PORT && [ -n "$PORT" ]; then
         PORT="$(printf '%s' "$PORT" | tr -d '\r')"
         set +e

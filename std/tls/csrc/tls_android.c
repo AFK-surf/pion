@@ -437,7 +437,7 @@ typedef struct {
   char host[256];
   char protocol[32];
   char cipher[96];
-  char alpn[128];
+  char alpn[256];
 } AConn;
 
 static int64_t android_now_ms(void) {
@@ -446,16 +446,13 @@ static int64_t android_now_ms(void) {
   return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
-static int android_apply_sock_timeout(int fd, int opt, int32_t ms) {
-  struct timeval tv;
-  if (ms > 0) {
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-  } else {
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
-  }
-  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv));
+static int android_set_nonblocking(int fd, int on, int *saved_flags) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0) return -1;
+  if (saved_flags) *saved_flags = fl;
+  int next = on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK);
+  if (next != fl && fcntl(fd, F_SETFL, next) < 0) return -1;
+  return 0;
 }
 
 static int android_wait_fd(int fd, short events, int64_t deadline_ms) {
@@ -580,10 +577,17 @@ static void run_tasks(JNIEnv *env, AConn *c) {
   }
 }
 
-static int send_all(int fd, const uint8_t *p, int32_t n) {
+/* Returns 0 on success, -2 on timeout, -1 on error (errno set). */
+static int send_all_timed(int fd, const uint8_t *p, int32_t n, int64_t deadline_ms) {
   while (n > 0) {
     ssize_t w = send(fd, p, (size_t)n, MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) continue;
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int pr = android_wait_fd(fd, POLLOUT, deadline_ms);
+      if (pr == 0) return -2;
+      if (pr < 0) return -1;
+      continue;
+    }
     if (w == 0) {
       errno = EPIPE;
       return -1;
@@ -602,20 +606,16 @@ static int recv_more_timed(JNIEnv *env, AConn *c, int64_t deadline_ms) {
     errno = ENOMEM;
     return -1;
   }
-  if (deadline_ms > 0) {
-    int pr = android_wait_fd(c->fd, POLLIN, deadline_ms);
-    if (pr == 0) return -2;
-    if (pr < 0) return -1;
-  }
   for (;;) {
     ssize_t r = recv(c->fd, b->mem + b->len, (size_t)(b->cap - b->len), 0);
     if (r < 0 && errno == EINTR) continue;
-    if (r < 0) {
-      if (deadline_ms > 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-        return -2;
-      }
-      return -1;
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int pr = android_wait_fd(c->fd, POLLIN, deadline_ms);
+      if (pr == 0) return -2;
+      if (pr < 0) return -1;
+      continue;
     }
+    if (r < 0) return -1;
     if (r == 0) return 0;
     b->len += (int32_t)r;
     return 1;
@@ -648,7 +648,14 @@ fail:
 }
 
 static int32_t wrap_send(
-    JNIEnv *env, AConn *c, const uint8_t *src, int32_t len, Res *res, char *err, int32_t cap) {
+    JNIEnv *env,
+    AConn *c,
+    const uint8_t *src,
+    int32_t len,
+    int64_t deadline_ms,
+    Res *res,
+    char *err,
+    int32_t cap) {
   static uint8_t empty_mem[1];
   jobject in = (*env)->NewDirectByteBuffer(
       env, src && len > 0 ? (void *)src : (void *)empty_mem, src && len > 0 ? len : 0);
@@ -692,9 +699,16 @@ static int32_t wrap_send(
     break;
   }
   (*env)->DeleteLocalRef(env, in);
-  if (res->produced > 0 && send_all(c->fd, c->net_out.mem, res->produced) != 0) {
-    set_err(err, cap, "TLS write: connection broken (%s)", strerror(errno));
-    return -1;
+  if (res->produced > 0) {
+    int sr = send_all_timed(c->fd, c->net_out.mem, res->produced, deadline_ms);
+    if (sr == -2) {
+      set_err(err, cap, "TLS write timed out");
+      return -1;
+    }
+    if (sr != 0) {
+      set_err(err, cap, "TLS write: connection broken (%s)", strerror(errno));
+      return -1;
+    }
   }
   if (res->status == ST_CLOSED && res->produced == 0 && len > 0) {
     set_err(err, cap, "TLS write: connection closed");
@@ -929,7 +943,7 @@ static int handshake(JNIEnv *env, AConn *c, int64_t deadline_ms, char *err, int3
         if (describe_exception(env, err, cap, "TLS handshake")) return -1;
         break;
       case HS_WRAP:
-        if (wrap_send(env, c, NULL, 0, &res, err, cap) < 0) return -1;
+        if (wrap_send(env, c, NULL, 0, deadline_ms, &res, err, cap) < 0) return -1;
         if (res.status == ST_CLOSED) {
           set_err(err, cap, "TLS handshake: engine closed");
           return -1;
@@ -1016,6 +1030,7 @@ static void *android_wrap_fd_port(
     return NULL;
   }
   c->fd = fd;
+  int saved_fl = -1;
   pthread_mutex_init(&c->rd, NULL);
   pthread_mutex_init(&c->wr, NULL);
   snprintf(c->host, sizeof c->host, "%s", host ? host : "");
@@ -1100,6 +1115,10 @@ static void *android_wrap_fd_port(
     goto fail;
   }
 
+  if (android_set_nonblocking(fd, 1, &saved_fl) != 0) {
+    set_err(err_buf, err_cap, "TLS socket setup failed: %s", strerror(errno));
+    goto fail;
+  }
   if (handshake(env, c, deadline_ms, err_buf, err_cap) != 0) goto fail;
 
   if (J.android_build) {
@@ -1120,6 +1139,7 @@ static void *android_wrap_fd_port(
   return c;
 
 fail:
+  if (saved_fl >= 0) (void)fcntl(fd, F_SETFL, saved_fl);
   if (err_buf && err_cap > 0 && !err_buf[0]) set_err(err_buf, err_cap, "TLS handshake failed");
   (*env)->ExceptionClear(env);
   (*env)->PopLocalFrame(env, NULL);
@@ -1284,10 +1304,6 @@ int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_tim
   if (!c) return -1;
   c->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
   c->write_timeout_ms = write_timeout_ms > 0 ? write_timeout_ms : 0;
-  if (c->fd >= 0) {
-    if (android_apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms) != 0) return -1;
-    if (android_apply_sock_timeout(c->fd, SO_SNDTIMEO, c->write_timeout_ms) != 0) return -1;
-  }
   return 0;
 }
 
@@ -1312,11 +1328,12 @@ int32_t pion_tls_write(
     return -1;
   }
   pthread_mutex_lock(&c->wr);
+  int64_t deadline_ms = c->write_timeout_ms > 0 ? android_now_ms() + c->write_timeout_ms : 0;
   int32_t done = 0;
   int zero_spins = 0;
   while (done < len) {
     Res res;
-    int32_t n = wrap_send(env, c, data + done, len - done, &res, err_buf, err_cap);
+    int32_t n = wrap_send(env, c, data + done, len - done, deadline_ms, &res, err_buf, err_cap);
     if (n < 0) {
       done = -1;
       break;
@@ -1430,7 +1447,7 @@ int32_t pion_tls_read_ex(
       /* Post-handshake flight (e.g. TLS 1.3 KeyUpdate) sent under write lock. */
       Res wr;
       pthread_mutex_lock(&c->wr);
-      int32_t w = wrap_send(env, c, NULL, 0, &wr, err_buf, err_cap);
+      int32_t w = wrap_send(env, c, NULL, 0, deadline_ms, &wr, err_buf, err_cap);
       pthread_mutex_unlock(&c->wr);
       if (w < 0) {
         c->io_err = 1;
@@ -1444,12 +1461,20 @@ int32_t pion_tls_read_ex(
         break;
       }
       if (r <= 0) {
-        if (r == 0) c->eof = 1;
-        else {
+        if (r == 0) {
+          if (c->net_in.len > 0) {
+            c->io_err = 1;
+            set_err(err_buf, err_cap, "TLS read truncated: unexpected EOF mid-record");
+            out = -1;
+          } else {
+            c->eof = 1;
+            out = 0;
+          }
+        } else {
           c->io_err = 1;
           set_err(err_buf, err_cap, "TLS read: %s", strerror(errno));
+          out = -1;
         }
-        out = (r == 0) ? 0 : -1;
         break;
       }
     }
@@ -1476,7 +1501,7 @@ void pion_tls_close(void *h) {
     pthread_mutex_lock(&c->wr);
     (*env)->CallVoidMethod(env, c->engine, J.eng_close_out);
     if (!(*env)->ExceptionCheck(env)) {
-      (void)wrap_send(env, c, NULL, 0, &res, err, (int32_t)sizeof err);
+      (void)wrap_send(env, c, NULL, 0, android_now_ms() + 500, &res, err, (int32_t)sizeof err);
     }
     pthread_mutex_unlock(&c->wr);
     (*env)->ExceptionClear(env);

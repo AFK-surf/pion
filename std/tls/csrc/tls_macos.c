@@ -586,7 +586,7 @@ typedef struct {
   char protocol[32];
   char cipher[64];
   char peer_sni[256];
-  char alpn[128];
+  char alpn[256];
   int32_t read_timeout_ms;
   int32_t write_timeout_ms;
   uint8_t *rx_buf;
@@ -927,8 +927,20 @@ static void attach_state_handler(PionMacConn *c) {
         } else {
           copy_cstr("connection failed", c->hs_err, (int32_t)sizeof(c->hs_err));
         }
-        pthread_cond_broadcast(&c->cv);
+      } else if (!c->rx_err) {
+        c->rx_err = 1;
+        if (error) {
+          snprintf(
+              c->rx_err_msg,
+              sizeof(c->rx_err_msg),
+              "nw_connection failed (domain=%d, code=%d)",
+              (int)nw_error_get_error_domain(error),
+              (int)nw_error_get_error_code(error));
+        } else {
+          copy_cstr("nw_connection failed", c->rx_err_msg, (int32_t)sizeof(c->rx_err_msg));
+        }
       }
+      pthread_cond_broadcast(&c->cv);
       nw_connection_cancel(c->conn);
     } else if (state == nw_connection_state_cancelled) {
       if (!c->hs_done) {

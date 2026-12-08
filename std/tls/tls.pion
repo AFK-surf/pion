@@ -114,6 +114,8 @@ extern "C" fn c_tls_android_set_vm(vm : Ptr) -> Unit = "pion_tls_android_set_vm"
 /// preference list (e.g. `["h2", "http/1.1"]`).
 pub struct TlsConfig {
   pub verify_cert : Bool
+  /// TCP connect + TLS handshake timeout in ms (<= 0 = no timeout).
+  /// Note: on POSIX/Windows backends synchronous DNS (`getaddrinfo`) is not bounded by this timer.
   pub connect_timeout_ms : Int
   pub read_timeout_ms : Int
   pub write_timeout_ms : Int
@@ -403,13 +405,16 @@ pub fn tls_cipher(conn : TlsConn) -> String {
 }
 
 /// Negotiated ALPN application protocol, e.g. `h2` or `http/1.1` (`""` if none).
+/// OpenSSL, Windows Schannel, and Android `SSLEngine` preserve full RFC 7301
+/// 1..255-byte protocol IDs; Apple `Network.framework` truncates reported ALPN
+/// metadata at 127 bytes inside `sec_protocol_metadata`.
 pub fn tls_alpn(conn : TlsConn) -> String {
   if tls_is_closed(conn) {
     return ""
   }
-  let buf = ptr_alloc(128L)
+  let buf = ptr_alloc(256L)
   ptr_write_i32(buf, 0L, 0)
-  let n = c_tls_alpn(conn.handle, buf, 128)
+  let n = c_tls_alpn(conn.handle, buf, 256)
   let s = if n > 0 { cstr_to_str(buf) } else { "" }
   ptr_free(buf)
   s
@@ -686,9 +691,11 @@ fn tls_has_head_sep(window : String) -> Bool {
 }
 
 /// Inspects a complete HTTP head (already containing `\r\n\r\n` or `\n\n`) once
-/// to return `>= 0` exact expected message length (Content-Length), `-2` for
-/// chunked transfer encoding, or `-1` for read-until-EOF.
-fn tls_inspect_http_framing(head_buf : String) -> Int {
+/// to return `(expected_len, body_at)`:
+/// - `expected_len >= 0`: exact total message length (Content-Length)
+/// - `expected_len == -2`: chunked transfer encoding starting at `body_at`
+/// - `expected_len == -1`: read-until-EOF
+fn tls_inspect_http_framing(head_buf : String) -> (Int, Int) {
   let crlf = head_buf.index_of("\r\n\r\n")
   let lf = head_buf.index_of("\n\n")
   let mut he = -1
@@ -701,7 +708,7 @@ fn tls_inspect_http_framing(head_buf : String) -> Int {
     sep = 2
   }
   if he < 0 {
-    return -1
+    return (-1, 0)
   }
   let body_at = he + sep
   let head = head_buf.slice(0, he)
@@ -734,11 +741,146 @@ fn tls_inspect_http_framing(head_buf : String) -> Int {
     i = i + 1
   }
   if chunked {
-    -2
+    (-2, body_at)
   } else if content_len >= 0 {
-    body_at + content_len
+    (body_at + content_len, body_at)
   } else {
+    (-1, body_at)
+  }
+}
+
+/// Incremental O(N) chunked transfer-encoding framing state machine.
+/// States: 0=SIZE_LINE, 1=DATA, 2=DATA_CRLF, 3=TRAILERS, 4=FALLBACK, 5=DONE.
+struct ChunkedFraming {
+  mut state : Int
+  mut size_acc : Int
+  mut has_digit : Bool
+  mut seen_post_ws : Bool
+  mut in_ext : Bool
+  mut rem : Int
+  mut seen_cr : Bool
+  mut trailer_len : Int
+}
+
+fn chunked_framing_new() -> ChunkedFraming {
+  ChunkedFraming::{
+    state: 0,
+    size_acc: 0,
+    has_digit: false,
+    seen_post_ws: false,
+    in_ext: false,
+    rem: 0,
+    seen_cr: false,
+    trailer_len: 0,
+  }
+}
+
+/// Feeds `s[from..]` into `st` in O(s.length() - from) time without copying.
+/// Returns `1` when complete, `0` when more bytes are needed, `-1` on malformed framing.
+fn chunked_framing_feed(st : ChunkedFraming, s : String, from : Int) -> Int {
+  let n = s.length()
+  let mut i = from
+  while i < n {
+    if st.state == 5 {
+      return 1
+    }
+    if st.state == 4 {
+      return -1
+    }
+    if st.state == 1 {
+      let avail = n - i
+      let take = if avail < st.rem { avail } else { st.rem }
+      i = i + take
+      st.rem = st.rem - take
+      if st.rem == 0 {
+        st.state = 2
+        st.seen_cr = false
+      }
+      continue
+    }
+    let c = s.code_unit_at(i)
+    i = i + 1
+    if st.state == 0 {
+      if c == 10 {
+        if !st.has_digit {
+          st.state = 4
+          return -1
+        }
+        if st.size_acc == 0 {
+          st.state = 3
+          st.trailer_len = 0
+        } else {
+          st.rem = st.size_acc
+          st.state = 1
+        }
+        continue
+      }
+      if c == 13 || st.in_ext {
+        if c == 13 {
+          st.seen_post_ws = true
+        }
+        continue
+      }
+      if c == 59 {
+        st.in_ext = true
+        continue
+      }
+      if c == 32 || c == 9 {
+        if st.has_digit {
+          st.seen_post_ws = true
+        }
+        continue
+      }
+      if st.seen_post_ws {
+        st.state = 4
+        return -1
+      }
+      let h = if c >= 48 && c <= 57 {
+        c - 48
+      } else if c >= 97 && c <= 102 {
+        c - 87
+      } else if c >= 65 && c <= 70 {
+        c - 55
+      } else {
+        -1
+      }
+      if h < 0 || st.size_acc > http::MAX_MESSAGE_BYTES {
+        st.state = 4
+        return -1
+      }
+      st.size_acc = st.size_acc * 16 + h
+      st.has_digit = true
+    } else if st.state == 2 {
+      if c == 13 && !st.seen_cr {
+        st.seen_cr = true
+      } else if c == 10 {
+        st.state = 0
+        st.size_acc = 0
+        st.has_digit = false
+        st.seen_post_ws = false
+        st.in_ext = false
+      } else {
+        st.state = 4
+        return -1
+      }
+    } else if st.state == 3 {
+      if c == 10 {
+        if st.trailer_len == 0 {
+          st.state = 5
+          return 1
+        }
+        st.trailer_len = 0
+      } else if c != 13 {
+        st.trailer_len = st.trailer_len + 1
+      }
+    }
+  }
+  if st.state == 5 {
+    1
+  } else if st.state == 4 {
     -1
+  } else {
+    0
   }
 }
 
@@ -785,6 +927,7 @@ fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[Str
   let mut head_done = false
   let mut expected_len = -1
   let mut prev_tail = ""
+  let chunked_st = chunked_framing_new()
   while true {
     let chunk = match tls_read_result(w, conn, 65536, 0) {
       TlsTextReadResult::Data(s) => s
@@ -796,17 +939,31 @@ fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[Str
     if sb.length() > http::MAX_MESSAGE_BYTES {
       return Err(if is_request { "request too large" } else { "response too large" })
     }
-    let window = if prev_tail.length() > 0 { prev_tail + chunk } else { chunk }
-    prev_tail = tls_tail3(window)
     if !head_done {
+      let window = if prev_tail.length() > 0 { prev_tail + chunk } else { chunk }
+      prev_tail = tls_tail3(window)
       if tls_has_head_sep(window) {
         head_done = true
+        prev_tail = ""
         buf = sb.to_string()
         let n = if is_request { http::request_len(buf) } else { http::response_len(buf) }
         if n >= 0 {
           return Ok(buf.slice(0, n))
         }
-        expected_len = tls_inspect_http_framing(buf)
+        let framing = tls_inspect_http_framing(buf)
+        expected_len = framing.0
+        if expected_len == -2 {
+          let cf = chunked_framing_feed(chunked_st, buf, framing.1)
+          if cf == 1 {
+            let cn = if is_request { http::request_len(buf) } else { http::response_len(buf) }
+            if cn >= 0 {
+              return Ok(buf.slice(0, cn))
+            }
+            expected_len = -1
+          } else if cf < 0 {
+            expected_len = -1
+          }
+        }
       }
     } else if expected_len >= 0 {
       if sb.length() >= expected_len {
@@ -815,14 +972,19 @@ fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[Str
         if n >= 0 {
           return Ok(buf.slice(0, n))
         }
+        expected_len = -1
       }
     } else if expected_len == -2 {
-      if tls_has_head_sep(window) {
+      let cf = chunked_framing_feed(chunked_st, chunk, 0)
+      if cf == 1 {
         buf = sb.to_string()
         let n = if is_request { http::request_len(buf) } else { http::response_len(buf) }
         if n >= 0 {
           return Ok(buf.slice(0, n))
         }
+        expected_len = -1
+      } else if cf < 0 {
+        expected_len = -1
       }
     }
   }

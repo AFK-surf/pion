@@ -210,46 +210,67 @@ fn run(world : World, port : Int, want_proto : String) -> Result[Unit, String] {
   }
   io_println(world, "tls_connect_with ALPN=" + alpn7 + ", views/ImmBytes writes, double-close ok")
 
-  // 8. Per-call read timeout returns TlsReadResult::Timeout, and the same connection remains usable.
+  // 8. Deterministic gated read timeout (zero sleep race), default timeout override with
+  //    timeout_ms = -1, reusable connection after Timeout, and sticky close_notify Eof.
   let c8 = tls::tls_connect(world, "localhost", port, true)?
-  let req8 = http::format_request("GET", "localhost", port, "/delay", "")
+  let _ = tls::tls_set_timeout(world, c8, 25, 5000)?
+  let req8 = http::format_request("GET", "localhost", port, "/gate", "")
   let _ = tls::tls_write(world, c8, req8)?
-  match tls::tls_read_bytes_result(world, c8, 4096, 80) {
+  match tls::tls_read_bytes_result(world, c8, 4096, 0) {
     tls::TlsReadResult::Timeout => ()
     tls::TlsReadResult::Data(_) => {
       tls::tls_close(world, c8)
-      return Err("expected Timeout on /delay, got immediate Data")
+      return Err("expected Timeout on /gate, got immediate Data")
     }
     tls::TlsReadResult::Eof => {
       tls::tls_close(world, c8)
-      return Err("expected Timeout on /delay, got Eof")
+      return Err("expected Timeout on /gate, got Eof")
     }
     tls::TlsReadResult::Error(e) => {
       tls::tls_close(world, c8)
-      return Err("expected Timeout on /delay, got Error: " + e)
+      return Err("expected Timeout on /gate, got Error: " + e)
     }
   }
+  // Release the server gate on the same connection after Timeout.
+  let _ = tls::tls_write(world, c8, "GO\n")?
   let sb8 = StringBuilder()
   while true {
-    match tls::tls_read_result(world, c8, 4096, 5000) {
+    // Explicit timeout_ms = -1 overrides the 25 ms default read timeout.
+    match tls::tls_read_result(world, c8, 4096, -1) {
       tls::TlsTextReadResult::Data(s) => sb8.write_string(s)
       tls::TlsTextReadResult::Eof => break
       tls::TlsTextReadResult::Timeout => {
         tls::tls_close(world, c8)
-        return Err("second read on /delay timed out")
+        return Err("post-gate read timed out under timeout_ms=-1")
       }
       tls::TlsTextReadResult::Error(e) => {
         tls::tls_close(world, c8)
-        return Err("second read on /delay error: " + e)
+        return Err("post-gate read error: " + e)
       }
+    }
+  }
+  // Second read after close_notify (with TCP still open) must return sticky Eof, not Timeout.
+  match tls::tls_read_bytes_result(world, c8, 64, 120) {
+    tls::TlsReadResult::Eof => ()
+    tls::TlsReadResult::Timeout => {
+      tls::tls_close(world, c8)
+      return Err("second read after close_notify returned Timeout instead of sticky Eof")
+    }
+    tls::TlsReadResult::Data(_) => {
+      tls::tls_close(world, c8)
+      return Err("second read after close_notify returned Data")
+    }
+    tls::TlsReadResult::Error(e) => {
+      tls::tls_close(world, c8)
+      return Err("second read after close_notify returned Error: " + e)
     }
   }
   tls::tls_close(world, c8)
   let r8 = http::parse_response(sb8.to_string())?
-  if r8.status != 200 || r8.body != "delayed-ok" {
+  if r8.status != 200 || r8.body != "gated-ok" {
     return Err("post-timeout response mismatch: " + r8.body)
   }
-  io_println(world, "tls_read_bytes_result Timeout + reusable read ok")
+  io_println(world, "deterministic gated Timeout + reuse + timeout_ms=-1 + sticky Eof ok")
 
   // 9. Large 128 KiB POST /echo through https_request (O(N) framing + bounded 64 KiB write scratch).
   let big_sb = StringBuilder()
@@ -264,6 +285,87 @@ fn run(world : World, port : Int, want_proto : String) -> Result[Unit, String] {
     return Err("128 KiB echo mismatch: len=" + r9.body.length().to_string())
   }
   io_println(world, "https_request 128 KiB POST /echo ok")
+
+  // 10. Full-length 255-byte RFC 7301 ALPN round-trip (must not truncate at 128 B).
+  let alpn_sb = StringBuilder()
+  alpn_sb.write_string("p")
+  let mut ai = 0
+  while ai < 254 {
+    alpn_sb.write_string("a")
+    ai = ai + 1
+  }
+  let long_alpn = alpn_sb.to_string()
+  let cfg10 = tls::TlsConfig::{
+    verify_cert: true,
+    connect_timeout_ms: 5000,
+    read_timeout_ms: 5000,
+    write_timeout_ms: 5000,
+    alpn: [long_alpn],
+  }
+  let c10 = tls::tls_connect_with(world, "localhost", port, cfg10)?
+  let got_alpn10 = tls::tls_alpn(c10)
+  let _ = tls::tls_write(world, c10, http::format_request("GET", "localhost", port, "/info", ""))?
+  let sb10 = StringBuilder()
+  while true {
+    match tls::tls_read_result(world, c10, 4096, 5000) {
+      tls::TlsTextReadResult::Data(s) => sb10.write_string(s)
+      tls::TlsTextReadResult::Eof => break
+      tls::TlsTextReadResult::Timeout => {
+        tls::tls_close(world, c10)
+        return Err("conn 10 timed out")
+      }
+      tls::TlsTextReadResult::Error(e) => {
+        tls::tls_close(world, c10)
+        return Err("conn 10 error: " + e)
+      }
+    }
+  }
+  tls::tls_close(world, c10)
+  let info10 = http::parse_response(sb10.to_string())?
+  let srv_alpn10 = str_field(info10.body, "alpn")
+  let is_apple = tls::tls_version().contains("Apple")
+  let want_client_alpn10 = if is_apple { long_alpn.slice(0, 127) } else { long_alpn }
+  if got_alpn10 != want_client_alpn10 || srv_alpn10 != long_alpn {
+    return Err(
+      "255-byte ALPN mismatch: client_len=" +
+      got_alpn10.length().to_string() +
+      " want_client_len=" +
+      want_client_alpn10.length().to_string() +
+      " server_len=" +
+      srv_alpn10.length().to_string(),
+    )
+  }
+  io_println(world, "255-byte RFC 7301 ALPN wire round-trip ok (client_len=" + got_alpn10.length().to_string() + ")")
+
+  // 11. Streaming O(N) chunked response with blank lines inside every chunk + trailer.
+  let r11 = tls::https_request(world, "localhost", port, "GET", "/chunked", "", true)?
+  if r11.status != 200 || r11.body.length() != 32768 || !r11.body.starts_with("abcd\r\n\r\nabcd") {
+    return Err("chunked response mismatch: status=" + r11.status.to_string() + " len=" + r11.body.length().to_string())
+  }
+  io_println(world, "https_request 32 KiB chunked with blank lines ok")
+
+  // 12. Truncated mid-record TLS EOF must report Error on OpenSSL/Schannel/Android
+  //     (Apple Network.framework's nw_connection_receive reports abrupt mid-record FIN as Eof).
+  let c12 = tls::tls_connect(world, "localhost", port, true)?
+  let _ = tls::tls_write(world, c12, http::format_request("GET", "localhost", port, "/trunc", ""))?
+  match tls::tls_read_bytes_result(world, c12, 4096, 5000) {
+    tls::TlsReadResult::Error(_) => ()
+    tls::TlsReadResult::Eof =>
+    if !is_apple {
+      tls::tls_close(world, c12)
+      return Err("truncated mid-record EOF reported as clean Eof")
+    }
+    tls::TlsReadResult::Timeout => {
+      tls::tls_close(world, c12)
+      return Err("truncated mid-record EOF timed out")
+    }
+    tls::TlsReadResult::Data(_) => {
+      tls::tls_close(world, c12)
+      return Err("truncated mid-record EOF returned Data")
+    }
+  }
+  tls::tls_close(world, c12)
+  io_println(world, "truncated mid-record TLS EOF check ok")
   Ok(())
 }
 

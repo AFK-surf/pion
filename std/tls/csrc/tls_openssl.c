@@ -28,6 +28,7 @@ typedef struct {
   int fd;
   int owns_ctx;
   int owns_fd;
+  int eof;
   int32_t read_timeout_ms;
   int32_t write_timeout_ms;
 } PionTlsConn;
@@ -123,24 +124,26 @@ static int64_t now_ms(void) {
   return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
-static int apply_sock_timeout(int fd, int opt, int32_t ms) {
-  struct timeval tv;
-  if (ms > 0) {
-    tv.tv_sec = ms / 1000;
-    tv.tv_usec = (ms % 1000) * 1000;
-  } else {
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
+static int set_nonblocking(int fd, int on, int *saved_flags) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0) {
+    return -1;
   }
-  return setsockopt(fd, SOL_SOCKET, opt, &tv, sizeof(tv));
+  if (saved_flags) {
+    *saved_flags = fl;
+  }
+  int next = on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK);
+  if (next != fl && fcntl(fd, F_SETFL, next) < 0) {
+    return -1;
+  }
+  return 0;
 }
 
-static int wait_fd_poll(int fd, short events, int32_t timeout_ms) {
-  int64_t deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
+static int wait_fd_deadline(int fd, short events, int64_t deadline_ms) {
   for (;;) {
     int rem = -1;
-    if (timeout_ms > 0) {
-      int64_t diff = deadline - now_ms();
+    if (deadline_ms > 0) {
+      int64_t diff = deadline_ms - now_ms();
       if (diff <= 0) {
         return 0;
       }
@@ -323,30 +326,60 @@ static void *openssl_client_handshake(
     return NULL;
   }
 
-  if (timeout_ms > 0) {
-    apply_sock_timeout(fd, SO_RCVTIMEO, timeout_ms);
-    apply_sock_timeout(fd, SO_SNDTIMEO, timeout_ms);
+  int saved_fl = -1;
+  if (set_nonblocking(fd, 1, &saved_fl) != 0) {
+    set_err(err_buf, err_cap, "TLS session setup for %s failed: %s", host ? host : "", strerror(errno));
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return NULL;
   }
-  int rc = SSL_connect(ssl);
-  int hs_errno = errno;
-  if (timeout_ms > 0) {
-    apply_sock_timeout(fd, SO_RCVTIMEO, 0);
-    apply_sock_timeout(fd, SO_SNDTIMEO, 0);
+
+  int64_t hs_deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
+  int rc = 0;
+  int hs_timed_out = 0;
+  int hs_poll_err = 0;
+  for (;;) {
+    errno = 0;
+    rc = SSL_connect(ssl);
+    if (rc == 1) {
+      break;
+    }
+    int ssl_err = SSL_get_error(ssl, rc);
+    if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+      int pr = wait_fd_deadline(
+          fd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, hs_deadline);
+      if (pr == 0) {
+        hs_timed_out = 1;
+        break;
+      }
+      if (pr < 0) {
+        hs_poll_err = errno;
+        break;
+      }
+      continue;
+    }
+    break;
   }
   if (rc != 1) {
     int ssl_err = SSL_get_error(ssl, rc);
     long vr = SSL_get_verify_result(ssl);
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
-    if (timeout_ms > 0 &&
-        (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE ||
-         (ssl_err == SSL_ERROR_SYSCALL &&
-          (hs_errno == EAGAIN || hs_errno == EWOULDBLOCK || hs_errno == ETIMEDOUT)))) {
+    if (saved_fl >= 0) {
+      (void)fcntl(fd, F_SETFL, saved_fl);
+    }
+    if (hs_timed_out) {
       if (port >= 0) {
         set_err(err_buf, err_cap, "TLS handshake with %s:%d timed out", host ? host : "", (int)port);
       } else {
         set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
       }
+      SSL_free(ssl);
+      SSL_CTX_free(ctx);
+      return NULL;
+    }
+    if (hs_poll_err != 0) {
+      set_err(err_buf, err_cap, "TLS handshake poll failed: %s", strerror(hs_poll_err));
       SSL_free(ssl);
       SSL_CTX_free(ctx);
       return NULL;
@@ -496,7 +529,7 @@ void *pion_tls_connect_ex(
         close(s);
         continue;
       }
-      int pr = wait_fd_poll(s, POLLOUT, (rem > 2147483647LL) ? 2147483647 : (int32_t)rem);
+      int pr = wait_fd_deadline(s, POLLOUT, deadline);
       if (pr == 0) {
         close(s);
         timed_out = 1;
@@ -632,14 +665,6 @@ int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_tim
   PionTlsConn *c = (PionTlsConn *)h;
   c->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
   c->write_timeout_ms = write_timeout_ms > 0 ? write_timeout_ms : 0;
-  if (c->fd >= 0) {
-    if (apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms) != 0) {
-      return -1;
-    }
-    if (apply_sock_timeout(c->fd, SO_SNDTIMEO, c->write_timeout_ms) != 0) {
-      return -1;
-    }
-  }
   return 0;
 }
 
@@ -658,8 +683,10 @@ int32_t pion_tls_write(
   }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   PionTlsConn *c = (PionTlsConn *)h;
+  int64_t deadline = c->write_timeout_ms > 0 ? now_ms() + c->write_timeout_ms : 0;
   int32_t total = 0;
   while (total < len) {
+    errno = 0;
     int rc = SSL_write(c->ssl, data + total, (int)(len - total));
     if (rc > 0) {
       total += rc;
@@ -668,28 +695,33 @@ int32_t pion_tls_write(
     int saved_errno = errno;
     int ssl_err = SSL_get_error(c->ssl, rc);
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
-      if (c->write_timeout_ms > 0 &&
-          (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
+      int pr = wait_fd_deadline(
+          c->fd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, deadline);
+      if (pr == 0) {
         set_err(err_buf, err_cap, "TLS write timed out");
+        return -1;
+      }
+      if (pr < 0) {
+        set_err(err_buf, err_cap, "TLS write poll failed: %s", strerror(errno));
         return -1;
       }
       continue;
     }
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
-    if (c->write_timeout_ms > 0 && ssl_err == SSL_ERROR_SYSCALL &&
-        (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
-      set_err(err_buf, err_cap, "TLS write timed out");
-      return -1;
+    if (errs[0]) {
+      set_err(
+          err_buf,
+          err_cap,
+          "SSL_write failed (rc=%d, ssl_error=%d): %s",
+          rc,
+          ssl_err,
+          errs);
+    } else if (saved_errno != 0) {
+      set_err(err_buf, err_cap, "SSL_write failed: %s", strerror(saved_errno));
+    } else {
+      set_err(err_buf, err_cap, "SSL_write failed (rc=%d, ssl_error=%d)", rc, ssl_err);
     }
-    set_err(
-        err_buf,
-        err_cap,
-        "SSL_write failed (rc=%d, ssl_error=%d)%s%s",
-        rc,
-        ssl_err,
-        errs[0] ? ": " : "",
-        errs);
     return -1;
   }
   return total;
@@ -713,84 +745,40 @@ int32_t pion_tls_read_ex(
     return 0;
   }
   PionTlsConn *c = (PionTlsConn *)h;
+  if (c->eof) {
+    return 0;
+  }
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
   int64_t deadline = eff > 0 ? now_ms() + eff : 0;
-  int restored_sock = 0;
-
-  if (eff > 0 && c->fd >= 0 && SSL_pending(c->ssl) == 0) {
-    int pr = wait_fd_poll(c->fd, POLLIN, eff);
-    if (pr == 0) {
-      return -2;
-    }
-    if (pr < 0) {
-      set_err(err_buf, err_cap, "TLS read poll failed: %s", strerror(errno));
-      return -1;
-    }
-  }
 
   for (;;) {
-    if (eff > 0 && c->fd >= 0) {
-      int64_t rem = deadline - now_ms();
-      if (rem <= 0) {
-        if (restored_sock) {
-          apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
-        }
-        return -2;
-      }
-      int32_t rem32 = (rem > 2147483647LL) ? 2147483647 : (int32_t)rem;
-      apply_sock_timeout(c->fd, SO_RCVTIMEO, rem32);
-      restored_sock = 1;
-    }
     errno = 0;
     int n = SSL_read(c->ssl, buf, (int)max_bytes);
     int saved_errno = errno;
     if (n > 0) {
-      if (restored_sock) {
-        apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
-      }
       return (int32_t)n;
     }
     int ssl_err = SSL_get_error(c->ssl, n);
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+      c->eof = 1;
+      return 0;
+    }
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
-      if (eff > 0 && c->fd >= 0) {
-        int64_t rem = deadline - now_ms();
-        if (rem <= 0) {
-          if (restored_sock) {
-            apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
-          }
-          return -2;
-        }
-        int pr = wait_fd_poll(
-            c->fd,
-            ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN,
-            (rem > 2147483647LL) ? 2147483647 : (int32_t)rem);
-        if (pr == 0) {
-          if (restored_sock) {
-            apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
-          }
-          return -2;
-        }
-        if (pr < 0) {
-          if (restored_sock) {
-            apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
-          }
-          set_err(err_buf, err_cap, "TLS read poll failed: %s", strerror(errno));
-          return -1;
-        }
+      int pr = wait_fd_deadline(
+          c->fd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, deadline);
+      if (pr == 0) {
+        return -2;
+      }
+      if (pr < 0) {
+        set_err(err_buf, err_cap, "TLS read poll failed: %s", strerror(errno));
+        return -1;
       }
       continue;
     }
-    if (restored_sock) {
-      apply_sock_timeout(c->fd, SO_RCVTIMEO, c->read_timeout_ms);
-    }
-    if (eff > 0 && ssl_err == SSL_ERROR_SYSCALL &&
-        (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == ETIMEDOUT)) {
-      drain_openssl_errors(NULL, 0);
-      return -2;
-    }
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
-    if (ssl_err == SSL_ERROR_ZERO_RETURN || (n == 0 && ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0)) {
+    if (n == 0 && ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0 && !errs[0]) {
+      c->eof = 1;
       return 0;
     }
     if (errs[0]) {
@@ -1014,7 +1002,30 @@ void *pion_tls_accept(
     set_err(err_buf, err_cap, "SSL_set_fd failed: %s", errs);
     return NULL;
   }
-  int rc = SSL_accept(ssl);
+  if (set_nonblocking(cfd, 1, NULL) != 0) {
+    SSL_free(ssl);
+    close(cfd);
+    set_err(err_buf, err_cap, "TLS server handshake failed: %s", strerror(errno));
+    return NULL;
+  }
+  int rc = 0;
+  for (;;) {
+    errno = 0;
+    rc = SSL_accept(ssl);
+    if (rc == 1) {
+      break;
+    }
+    int ssl_err = SSL_get_error(ssl, rc);
+    if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+      int pr = wait_fd_deadline(
+          cfd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, 0);
+      if (pr < 0) {
+        break;
+      }
+      continue;
+    }
+    break;
+  }
   if (rc != 1) {
     int ssl_err = SSL_get_error(ssl, rc);
     char errs[256];

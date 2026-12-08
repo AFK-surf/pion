@@ -361,18 +361,22 @@ int main(int argc, char **argv) {
     die("fqdn GET failed");
   }
 
-  /* 12. pion_tls_connect_ex with ALPN ("h2,http/1.1" -> "http/1.1") and timeout. */
-  h = pion_tls_connect_ex("localhost", port, 1, 5000, "h2,http/1.1", &fd, err, sizeof err);
+  /* 12. pion_tls_connect_ex with 255-byte ALPN and timeout. */
+  char long_alpn[256];
+  long_alpn[0] = 'p';
+  memset(long_alpn + 1, 'a', 254);
+  long_alpn[255] = '\0';
+  h = pion_tls_connect_ex("localhost", port, 1, 5000, long_alpn, &fd, err, sizeof err);
   if (!h) {
-    fprintf(stderr, "connect_ex ALPN failed: %s\n", err);
-    die("connect_ex ALPN failed");
+    fprintf(stderr, "connect_ex 255B ALPN failed: %s\n", err);
+    die("connect_ex 255B ALPN failed");
   }
-  char alpn[64];
-  pion_tls_alpn(h, alpn, sizeof alpn);
-  if (strcmp(alpn, "http/1.1") != 0) {
-    fprintf(stderr, "expected alpn=http/1.1, got '%s'\n", alpn);
+  char alpn[256];
+  int32_t alpn_len = pion_tls_alpn(h, alpn, (int32_t)sizeof alpn);
+  if (alpn_len != 255 || strcmp(alpn, long_alpn) != 0) {
+    fprintf(stderr, "expected 255B ALPN, got len=%d\n", alpn_len);
     pion_tls_close(h);
-    die("ALPN mismatch");
+    die("255B ALPN mismatch");
   }
   if (pion_tls_set_timeout(h, 5000, 5000) != 0) die("set_timeout failed");
   if (pion_tls_write(h, (const uint8_t *)req, (int32_t)strlen(req), err, sizeof err) != (int32_t)strlen(req)) {
@@ -383,41 +387,63 @@ int main(int argc, char **argv) {
   pion_tls_close(h);
   if (rn <= 0 || !strstr(resp, "200 OK")) die("ALPN GET failed");
 
-  /* 13. pion_tls_read_ex returns -2 (Timeout) on /delay and keeps the connection usable. */
+  /* 13. Deterministic gated Timeout (25 ms default) + reuse + timeout_ms=-1 infinite override. */
   h = pion_tls_connect_ex("localhost", port, 1, 5000, NULL, &fd, err, sizeof err);
-  if (!h) die("delay connect failed");
-  const char *delay_req = "GET /delay HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-  if (pion_tls_write(h, (const uint8_t *)delay_req, (int32_t)strlen(delay_req), err, sizeof err) != (int32_t)strlen(delay_req)) {
+  if (!h) die("gate connect failed");
+  if (pion_tls_set_timeout(h, 25, 5000) != 0) die("set_timeout(25) failed");
+  const char *gate_req = "GET /gate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  if (pion_tls_write(h, (const uint8_t *)gate_req, (int32_t)strlen(gate_req), err, sizeof err) != (int32_t)strlen(gate_req)) {
     pion_tls_close(h);
-    die("delay write failed");
+    die("gate write failed");
   }
   uint8_t dbuf[1024];
-  int32_t tr = pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, 70, err, sizeof err);
+  int32_t tr = pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, 0, err, sizeof err);
   if (tr != -2) {
-    fprintf(stderr, "expected -2 timeout on /delay, got %d (err=%s)\n", tr, err);
+    fprintf(stderr, "expected -2 timeout on /gate, got %d (err=%s)\n", tr, err);
     pion_tls_close(h);
     die("read_ex did not return -2 on timeout");
+  }
+  const char *go = "GO\n";
+  if (pion_tls_write(h, (const uint8_t *)go, 3, err, sizeof err) != 3) {
+    pion_tls_close(h);
+    die("gate GO write failed");
   }
   int dtotal = 0;
   char dresp[2048];
   for (;;) {
-    int32_t n = pion_tls_read_ex(h, (uint8_t *)(dresp + dtotal), (int32_t)sizeof(dresp) - 1 - dtotal, 5000, err, sizeof err);
+    /* timeout_ms = -1 must override the 25 ms default without returning EAGAIN. */
+    int32_t n = pion_tls_read_ex(h, (uint8_t *)(dresp + dtotal), (int32_t)sizeof(dresp) - 1 - dtotal, -1, err, sizeof err);
     if (n < 0) {
-      fprintf(stderr, "post-timeout read_ex error %d: %s\n", n, err);
+      fprintf(stderr, "post-timeout read_ex(-1) error %d: %s\n", n, err);
       pion_tls_close(h);
-      die("post-timeout read_ex failed");
+      die("post-timeout read_ex(-1) failed");
     }
     if (n == 0) break;
     dtotal += n;
   }
   dresp[dtotal] = '\0';
   pion_tls_close(h);
-  if (!strstr(dresp, "delayed-ok")) {
-    fprintf(stderr, "bad delayed resp: %s\n", dresp);
+  if (!strstr(dresp, "gated-ok")) {
+    fprintf(stderr, "bad gated resp: %s\n", dresp);
     die("post-timeout read_ex payload mismatch");
   }
 
-  printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s alpn=%s version=%s\n", proto, cipher, alpn, v1);
+  /* 14. Truncated mid-record EOF must return -1 (Error), not 0 (clean Eof). */
+  h = pion_tls_connect_ex("localhost", port, 1, 5000, NULL, &fd, err, sizeof err);
+  if (!h) die("trunc connect failed");
+  const char *trunc_req = "GET /trunc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  if (pion_tls_write(h, (const uint8_t *)trunc_req, (int32_t)strlen(trunc_req), err, sizeof err) != (int32_t)strlen(trunc_req)) {
+    pion_tls_close(h);
+    die("trunc write failed");
+  }
+  int32_t trunc_r = pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, 5000, err, sizeof err);
+  pion_tls_close(h);
+  if (trunc_r != -1) {
+    fprintf(stderr, "expected -1 error on /trunc, got %d (err=%s)\n", trunc_r, err);
+    die("truncated mid-record EOF did not return -1");
+  }
+
+  printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s alpn_len=%d version=%s\n", proto, cipher, alpn_len, v1);
   (*vm)->DestroyJavaVM(vm);
   return 0;
 }
@@ -437,7 +463,8 @@ ctx.load_cert_chain(cert, key)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 if maxver == "1.2":
     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
-ctx.set_alpn_protocols(["http/1.1"])
+LONG_ALPN = "p" + ("a" * 254)
+ctx.set_alpn_protocols([LONG_ALPN, "http/1.1"])
 seen = {"sni": ""}
 def on_sni(sslobj, name, c):
     seen["sni"] = name or ""
@@ -489,9 +516,23 @@ for _ in range(count):
             pass
         s.close()
         continue
-    if path == "/delay":
-        time.sleep(0.30)
-        out = b"delayed-ok"
+    if path == "/gate":
+        buf = b""
+        while b"\n" not in buf:
+            ch = s.recv(64)
+            if not ch:
+                break
+            buf += ch
+        # Sleep 120 ms (> 25 ms default timeout) to prove timeout_ms=-1 overrides default cleanly.
+        time.sleep(0.12)
+        out = b"gated-ok"
+    elif path == "/trunc":
+        try:
+            socket.socket.sendall(s, b"\x17\x03\x03\x00\x20\xaa\xaa\xaa\xaa\xaa")
+        except OSError:
+            pass
+        socket.socket.close(s)
+        continue
     elif path == "/echo" and method == "POST":
         out = body
     else:
@@ -512,7 +553,7 @@ fi
 
 for VER in $TLS_VERSIONS; do
   rm -f "$TMP/server.rc" "$TMP/client.rc" "$TMP/driver.log"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 10; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 11; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       set +e

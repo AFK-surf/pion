@@ -124,13 +124,106 @@ typedef struct {
   size_t dec_cap;
   char protocol[32];
   char cipher[64];
-  char alpn[128];
+  char alpn[256];
   WCHAR *target_w;
 } PionWinConn;
 
-static int win_apply_sock_timeout(SOCKET sock, int opt, int32_t ms) {
-  DWORD val = (ms > 0) ? (DWORD)ms : 0;
-  return setsockopt(sock, SOL_SOCKET, opt, (const char *)&val, (int)sizeof(val));
+static int win_set_nonblocking(SOCKET sock, int on) {
+  u_long mode = on ? 1UL : 0UL;
+  return ioctlsocket(sock, FIONBIO, &mode);
+}
+
+/* Returns > 0 if ready, 0 on timeout, < 0 on WSA error. */
+static int win_wait_sock(SOCKET sock, int for_write, ULONGLONG deadline) {
+  for (;;) {
+    fd_set fds;
+    fd_set efds;
+    FD_ZERO(&fds);
+    FD_ZERO(&efds);
+    FD_SET(sock, &fds);
+    FD_SET(sock, &efds);
+    struct timeval tv;
+    struct timeval *tvp = NULL;
+    if (deadline > 0) {
+      ULONGLONG now = GetTickCount64();
+      if (now >= deadline) {
+        return 0;
+      }
+      ULONGLONG rem = deadline - now;
+      tv.tv_sec = (long)(rem / 1000ULL);
+      tv.tv_usec = (long)((rem % 1000ULL) * 1000ULL);
+      tvp = &tv;
+    }
+    int sr = select(0, for_write ? NULL : &fds, for_write ? &fds : NULL, &efds, tvp);
+    if (sr == SOCKET_ERROR) {
+      if (WSAGetLastError() == WSAEINTR) {
+        continue;
+      }
+      return -1;
+    }
+    return sr;
+  }
+}
+
+/* Non-blocking recv bounded by monotonic deadline (0 = infinite).
+ * Returns > 0 bytes, 0 EOF, -2 timeout (socket intact & reusable), -1 error. */
+static int win_recv_timed(SOCKET sock, char *buf, int cap, ULONGLONG deadline, int *out_wsa) {
+  for (;;) {
+    int n = recv(sock, buf, cap, 0);
+    if (n >= 0) {
+      return n;
+    }
+    int werr = WSAGetLastError();
+    if (werr == WSAEINTR) {
+      continue;
+    }
+    if (werr == WSAEWOULDBLOCK) {
+      int pr = win_wait_sock(sock, 0, deadline);
+      if (pr == 0) {
+        return -2;
+      }
+      if (pr < 0) {
+        if (out_wsa) *out_wsa = WSAGetLastError();
+        return -1;
+      }
+      continue;
+    }
+    if (out_wsa) *out_wsa = werr;
+    return -1;
+  }
+}
+
+/* Non-blocking send_all bounded by monotonic deadline (0 = infinite).
+ * Returns 0 on success, -2 on timeout, -1 on error. */
+static int win_send_all_timed(
+    SOCKET sock, const uint8_t *buf, size_t len, ULONGLONG deadline, int *out_wsa) {
+  size_t off = 0;
+  while (off < len) {
+    int chunk = (len - off > 65536) ? 65536 : (int)(len - off);
+    int n = send(sock, (const char *)(buf + off), chunk, 0);
+    if (n > 0) {
+      off += (size_t)n;
+      continue;
+    }
+    int werr = (n < 0) ? WSAGetLastError() : WSAECONNRESET;
+    if (werr == WSAEINTR) {
+      continue;
+    }
+    if (werr == WSAEWOULDBLOCK) {
+      int pr = win_wait_sock(sock, 1, deadline);
+      if (pr == 0) {
+        return -2;
+      }
+      if (pr < 0) {
+        if (out_wsa) *out_wsa = WSAGetLastError();
+        return -1;
+      }
+      continue;
+    }
+    if (out_wsa) *out_wsa = werr;
+    return -1;
+  }
+  return 0;
 }
 
 static int win_validate_alpn_csv(const char *csv, char *err_buf, int32_t err_cap) {
@@ -210,18 +303,6 @@ static uint8_t *win_build_alpn_ext(const char *csv, uint32_t *out_len) {
   return buf;
 }
 #endif
-
-static int send_all(SOCKET sock, const uint8_t *buf, size_t len) {
-  size_t sent = 0;
-  while (sent < len) {
-    int n = send(sock, (const char *)(buf + sent), (int)(len - sent), 0);
-    if (n <= 0) {
-      return -1;
-    }
-    sent += (size_t)n;
-  }
-  return 0;
-}
 
 static int ensure_enc_cap(PionWinConn *c, size_t need) {
   if (need <= c->enc_cap) {
@@ -453,6 +534,7 @@ static int win_handshake_loop(
     SECURITY_STATUS init_ss,
     const char *host,
     int32_t port,
+    ULONGLONG deadline,
     char *err_buf,
     int32_t err_cap) {
   ULONG req_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
@@ -466,14 +548,15 @@ static int win_handshake_loop(
         set_err(err_buf, err_cap, "out of memory");
         return 0;
       }
-      int n = recv(c->sock, (char *)(c->enc_buf + c->enc_len), (int)(c->enc_cap - c->enc_len), 0);
+      int werr = 0;
+      int n = win_recv_timed(
+          c->sock, (char *)(c->enc_buf + c->enc_len), (int)(c->enc_cap - c->enc_len), deadline, &werr);
+      if (n == -2) {
+        set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
+        return 0;
+      }
       if (n <= 0) {
-        int werr = (n < 0) ? WSAGetLastError() : 0;
-        if (werr == WSAETIMEDOUT) {
-          set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
-        } else {
-          set_err(err_buf, err_cap, "TLS handshake with %s failed: peer closed", host ? host : "");
-        }
+        set_err(err_buf, err_cap, "TLS handshake with %s failed: peer closed", host ? host : "");
         return 0;
       }
       c->enc_len += (size_t)n;
@@ -509,12 +592,18 @@ static int win_handshake_loop(
 
     if (out_bufs[0].pvBuffer) {
       int sr = 0;
+      int werr = 0;
       if (out_bufs[0].cbBuffer > 0) {
-        sr = send_all(c->sock, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer);
+        sr = win_send_all_timed(
+            c->sock, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer, deadline, &werr);
       }
       FreeContextBuffer(out_bufs[0].pvBuffer);
+      if (sr == -2) {
+        set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
+        return 0;
+      }
       if (sr != 0) {
-        set_err(err_buf, err_cap, "TLS handshake with %s failed: send error", host ? host : "");
+        set_err(err_buf, err_cap, "TLS handshake with %s failed: send error (WSA %d)", host ? host : "", werr);
         return 0;
       }
     }
@@ -561,9 +650,11 @@ static void *win_client_handshake(
   c->sock = sock;
   c->owns_sock = 0;
 
-  if (timeout_ms > 0) {
-    win_apply_sock_timeout(sock, SO_RCVTIMEO, timeout_ms);
-    win_apply_sock_timeout(sock, SO_SNDTIMEO, timeout_ms);
+  ULONGLONG hs_deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
+  if (win_set_nonblocking(sock, 1) != 0) {
+    set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
+    free_win_conn(c);
+    return NULL;
   }
 
   SECURITY_STATUS ss;
@@ -590,6 +681,7 @@ static void *win_client_handshake(
       NULL, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &cred_cfg, NULL, NULL, &c->cred, NULL);
 #endif
   if (ss != SEC_E_OK) {
+    if (!owns_sock_on_success) (void)win_set_nonblocking(sock, 0);
     set_err(err_buf, err_cap, "AcquireCredentialsHandleW failed (0x%08lx)", (unsigned long)ss);
     free_win_conn(c);
     return NULL;
@@ -633,10 +725,7 @@ static void *win_client_handshake(
   free(alpn_ext);
 #endif
   if (ss != SEC_I_CONTINUE_NEEDED && ss != SEC_E_OK) {
-    if (timeout_ms > 0) {
-      win_apply_sock_timeout(sock, SO_RCVTIMEO, 0);
-      win_apply_sock_timeout(sock, SO_SNDTIMEO, 0);
-    }
+    if (!owns_sock_on_success) (void)win_set_nonblocking(sock, 0);
     set_err(err_buf, err_cap, "TLS handshake with %s failed (0x%08lx)", host ? host : "", (unsigned long)ss);
     free_win_conn(c);
     return NULL;
@@ -645,32 +734,28 @@ static void *win_client_handshake(
 
   if (out_bufs[0].pvBuffer) {
     int sr = 0;
+    int werr = 0;
     if (out_bufs[0].cbBuffer > 0) {
-      sr = send_all(c->sock, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer);
+      sr = win_send_all_timed(
+          c->sock, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer, hs_deadline, &werr);
     }
     FreeContextBuffer(out_bufs[0].pvBuffer);
     if (sr != 0) {
-      if (timeout_ms > 0) {
-        win_apply_sock_timeout(sock, SO_RCVTIMEO, 0);
-        win_apply_sock_timeout(sock, SO_SNDTIMEO, 0);
+      if (!owns_sock_on_success) (void)win_set_nonblocking(sock, 0);
+      if (sr == -2) {
+        set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
+      } else {
+        set_err(err_buf, err_cap, "TLS handshake with %s failed: send error (WSA %d)", host ? host : "", werr);
       }
-      set_err(err_buf, err_cap, "TLS handshake with %s failed: send error", host ? host : "");
       free_win_conn(c);
       return NULL;
     }
   }
 
-  if (!win_handshake_loop(c, ss, host, port, err_buf, err_cap)) {
-    if (timeout_ms > 0) {
-      win_apply_sock_timeout(sock, SO_RCVTIMEO, 0);
-      win_apply_sock_timeout(sock, SO_SNDTIMEO, 0);
-    }
+  if (!win_handshake_loop(c, ss, host, port, hs_deadline, err_buf, err_cap)) {
+    if (!owns_sock_on_success) (void)win_set_nonblocking(sock, 0);
     free_win_conn(c);
     return NULL;
-  }
-  if (timeout_ms > 0) {
-    win_apply_sock_timeout(sock, SO_RCVTIMEO, 0);
-    win_apply_sock_timeout(sock, SO_SNDTIMEO, 0);
   }
 
 #ifdef SECPKG_ATTR_APPLICATION_PROTOCOL
@@ -696,6 +781,7 @@ static void *win_client_handshake(
     } else if (ci.dwProtocol & SP_PROT_TLS1_2_CLIENT) {
       copy_cstr("TLSv1.2", c->protocol, (int32_t)sizeof(c->protocol));
     } else {
+      if (!owns_sock_on_success) (void)win_set_nonblocking(sock, 0);
       set_err(err_buf, err_cap, "TLS handshake with %s failed: negotiated protocol below TLS 1.2 (0x%lx)", host ? host : "", (unsigned long)ci.dwProtocol);
       free_win_conn(c);
       return NULL;
@@ -725,6 +811,7 @@ static void *win_client_handshake(
             host ? host : "",
             verr);
       }
+      if (!owns_sock_on_success) (void)win_set_nonblocking(sock, 0);
       free_win_conn(c);
       return NULL;
     }
@@ -732,6 +819,7 @@ static void *win_client_handshake(
 
   ss = QueryContextAttributesW(&c->ctxt, SECPKG_ATTR_STREAM_SIZES, &c->sizes);
   if (ss != SEC_E_OK) {
+    if (!owns_sock_on_success) (void)win_set_nonblocking(sock, 0);
     set_err(err_buf, err_cap, "QueryContextAttributes(STREAM_SIZES) failed (0x%08lx)", (unsigned long)ss);
     free_win_conn(c);
     return NULL;
@@ -939,14 +1027,6 @@ int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_tim
   PionWinConn *c = (PionWinConn *)h;
   c->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
   c->write_timeout_ms = write_timeout_ms > 0 ? write_timeout_ms : 0;
-  if (c->sock != INVALID_SOCKET) {
-    if (win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms) != 0) {
-      return -1;
-    }
-    if (win_apply_sock_timeout(c->sock, SO_SNDTIMEO, c->write_timeout_ms) != 0) {
-      return -1;
-    }
-  }
   return 0;
 }
 
@@ -964,6 +1044,7 @@ int32_t pion_tls_write(
     return 0;
   }
   PionWinConn *c = (PionWinConn *)h;
+  ULONGLONG deadline = c->write_timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)c->write_timeout_ms : 0;
   size_t max_msg = c->sizes.cbMaximumMessage ? (size_t)c->sizes.cbMaximumMessage : 16384;
   size_t msg_cap = (size_t)c->sizes.cbHeader + max_msg + (size_t)c->sizes.cbTrailer;
   uint8_t *msg = (uint8_t *)malloc(msg_cap);
@@ -1006,9 +1087,15 @@ int32_t pion_tls_write(
       return -1;
     }
     size_t total_out = (size_t)bufs[0].cbBuffer + (size_t)bufs[1].cbBuffer + (size_t)bufs[2].cbBuffer;
-    if (send_all(c->sock, msg, total_out) != 0) {
+    int werr = 0;
+    int sr = win_send_all_timed(c->sock, msg, total_out, deadline, &werr);
+    if (sr != 0) {
       free(msg);
-      set_err(err_buf, err_cap, "TLS write send failed (WSA %d)", WSAGetLastError());
+      if (sr == -2) {
+        set_err(err_buf, err_cap, "TLS write timed out");
+      } else {
+        set_err(err_buf, err_cap, "TLS write send failed (WSA %d)", werr);
+      }
       return -1;
     }
     off += (int32_t)chunk;
@@ -1037,7 +1124,6 @@ int32_t pion_tls_read_ex(
   PionWinConn *c = (PionWinConn *)h;
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
   ULONGLONG deadline = eff > 0 ? GetTickCount64() + (ULONGLONG)eff : 0;
-  int sock_tmo_changed = 0;
 
   for (;;) {
     size_t avail = c->dec_len - c->dec_off;
@@ -1048,15 +1134,9 @@ int32_t pion_tls_read_ex(
       if (c->dec_off == c->dec_len) {
         c->dec_off = c->dec_len = 0;
       }
-      if (sock_tmo_changed) {
-        win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
-      }
       return (int32_t)take;
     }
     if (c->eof) {
-      if (sock_tmo_changed) {
-        win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
-      }
       return 0;
     }
 
@@ -1083,7 +1163,6 @@ int32_t pion_tls_read_ex(
         }
         if (data_b && data_b->cbBuffer > 0) {
           if (!append_dec(c, (const uint8_t *)data_b->pvBuffer, (size_t)data_b->cbBuffer)) {
-            if (sock_tmo_changed) win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
             set_err(err_buf, err_cap, "out of memory");
             return -1;
           }
@@ -1113,8 +1192,7 @@ int32_t pion_tls_read_ex(
         } else {
           c->enc_len = 0;
         }
-        if (!win_handshake_loop(c, SEC_I_CONTINUE_NEEDED, "", -1, err_buf, err_cap)) {
-          if (sock_tmo_changed) win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
+        if (!win_handshake_loop(c, SEC_I_CONTINUE_NEEDED, "", -1, deadline, err_buf, err_cap)) {
           c->eof = 1;
           return -1;
         }
@@ -1122,7 +1200,6 @@ int32_t pion_tls_read_ex(
         continue;
       }
       if (ss != SEC_E_INCOMPLETE_MESSAGE) {
-        if (sock_tmo_changed) win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
         c->eof = 1;
         set_err(err_buf, err_cap, "DecryptMessage failed (0x%08lx)", (unsigned long)ss);
         return -1;
@@ -1130,35 +1207,24 @@ int32_t pion_tls_read_ex(
     }
 
     if (!ensure_enc_cap(c, c->enc_len + 16384)) {
-      if (sock_tmo_changed) win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
       set_err(err_buf, err_cap, "out of memory");
       return -1;
     }
-    if (eff > 0) {
-      ULONGLONG now = GetTickCount64();
-      if (now >= deadline) {
-        if (sock_tmo_changed) win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
-        return -2;
-      }
-      ULONGLONG rem = deadline - now;
-      win_apply_sock_timeout(c->sock, SO_RCVTIMEO, (rem > 2147483647ULL) ? 2147483647 : (int32_t)rem);
-      sock_tmo_changed = 1;
-    } else if (timeout_ms < 0 && c->read_timeout_ms > 0) {
-      win_apply_sock_timeout(c->sock, SO_RCVTIMEO, 0);
-      sock_tmo_changed = 1;
+    int werr = 0;
+    int n = win_recv_timed(
+        c->sock, (char *)(c->enc_buf + c->enc_len), (int)(c->enc_cap - c->enc_len), deadline, &werr);
+    if (n == -2) {
+      return -2;
     }
-    int n = recv(c->sock, (char *)(c->enc_buf + c->enc_len), (int)(c->enc_cap - c->enc_len), 0);
     if (n == 0) {
-      if (sock_tmo_changed) win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
       c->eof = 1;
+      if (c->enc_len > 0) {
+        set_err(err_buf, err_cap, "TLS read truncated: unexpected EOF mid-record");
+        return -1;
+      }
       return 0;
     }
     if (n < 0) {
-      int werr = WSAGetLastError();
-      if (sock_tmo_changed) win_apply_sock_timeout(c->sock, SO_RCVTIMEO, c->read_timeout_ms);
-      if (eff > 0 && werr == WSAETIMEDOUT) {
-        return -2;
-      }
       c->eof = 1;
       set_err(err_buf, err_cap, "TLS read recv failed (WSA %d)", werr);
       return -1;
@@ -1202,7 +1268,8 @@ void pion_tls_close(void *h) {
       SECURITY_STATUS sh_ss = InitializeSecurityContextW(
           &c->cred, &c->ctxt, NULL, req_flags, 0, 0, NULL, 0, &c->ctxt, &out_d, &out_flags, NULL);
       if ((sh_ss == SEC_E_OK || sh_ss == SEC_I_CONTEXT_EXPIRED) && out_b.pvBuffer && out_b.cbBuffer > 0) {
-        send_all(c->sock, (const uint8_t *)out_b.pvBuffer, (size_t)out_b.cbBuffer);
+        (void)win_send_all_timed(
+            c->sock, (const uint8_t *)out_b.pvBuffer, (size_t)out_b.cbBuffer, GetTickCount64() + 500ULL, NULL);
       }
       if (out_b.pvBuffer) {
         FreeContextBuffer(out_b.pvBuffer);
