@@ -361,14 +361,16 @@ new_em = [p for p in new_d["packages"] if p.get("base_name") == "ext_math"][0]
 # Raw pkg ID changed across git rev bump, yet Phase-2 joint diff paired them cleanly!
 assert old_em["pkg"] != new_em["pkg"], (old_em, new_em)
 diff_pkgs = {p["pkg"]: p for p in new_d["diff"]["packages"]}
-assert "ext_math" in diff_pkgs, diff_pkgs
-assert diff_pkgs["ext_math"]["old_bytes"] == old_em["code_bytes"], diff_pkgs["ext_math"]
-assert diff_pkgs["ext_math"]["new_bytes"] == new_em["code_bytes"], diff_pkgs["ext_math"]
-assert diff_pkgs["ext_math"]["delta_bytes"] == new_em["code_bytes"] - old_em["code_bytes"], diff_pkgs["ext_math"]
-assert diff_pkgs["ext_math"]["old_bytes"] > 0 and diff_pkgs["ext_math"]["delta_bytes"] > 0, diff_pkgs["ext_math"]
+em_key = new_em["pkg"]
+assert em_key in diff_pkgs, diff_pkgs
+assert diff_pkgs[em_key]["old_bytes"] == old_em["code_bytes"], diff_pkgs[em_key]
+assert diff_pkgs[em_key]["new_bytes"] == new_em["code_bytes"], diff_pkgs[em_key]
+assert diff_pkgs[em_key]["delta_bytes"] == new_em["code_bytes"] - old_em["code_bytes"], diff_pkgs[em_key]
+assert diff_pkgs[em_key]["old_bytes"] > 0 and diff_pkgs[em_key]["delta_bytes"] > 0, diff_pkgs[em_key]
 sym_changes = {s["name"]: s for s in new_d["diff"]["top_symbol_changes"]}
-assert "ext_math::fn_triple" in sym_changes, sym_changes
-assert sym_changes["ext_math::fn_triple"]["old_bytes"] > 0 and sym_changes["ext_math::fn_triple"]["delta_bytes"] > 0, sym_changes["ext_math::fn_triple"]
+fn_key = em_key + "::fn_triple"
+assert fn_key in sym_changes, sym_changes
+assert sym_changes[fn_key]["old_bytes"] > 0 and sym_changes[fn_key]["delta_bytes"] > 0, sym_changes[fn_key]
 ' "$NS_JSON" "$NS_DIFF2"
 
 # Synthetic ELF64 adversarial checks: overlapping/nested aliases, bucket classification, UTF-8 sanitization, -h --json
@@ -619,6 +621,133 @@ for label, dd in (("add", add_d), ("del", del_d)):
     assert not any("fn_score" in n for n in ds), (label, ds)
     assert any(p != orig_math and p.startswith("math__") for p in dp), (label, dp)
 ' "$NS_MM1" "$NS_MM_ADD" "$NS_MM_DEL"
+
+# (7): Root `math` + relocated dep `math` with opposite `score` deltas keep distinct pkg & sym keys
+mkdir -p "$R3_DIR/coll/d1/src" "$R3_DIR/coll/d2/src" "$R3_DIR/coll/root1/src" "$R3_DIR/coll/root2/src"
+cat > "$R3_DIR/coll/d1/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+EOF
+cat > "$R3_DIR/coll/d1/src/lib.pion" <<'EOF'
+pub fn score(x : Int) -> Int {
+  let a = x * 3 + 1
+  let b = a * 5 + 2
+  let c = b * 7 + 3
+  let d = c * 11 + 4
+  d - a - b - c + x
+}
+EOF
+cat > "$R3_DIR/coll/d2/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+EOF
+cat > "$R3_DIR/coll/d2/src/lib.pion" <<'EOF'
+pub fn score(x : Int) -> Int { x + 1 }
+EOF
+cat > "$R3_DIR/coll/root1/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+[dependencies]
+dep = { package = "math", path = "../d1" }
+EOF
+cat > "$R3_DIR/coll/root1/src/main.pion" <<'EOF'
+import "dep"
+fn score(x : Int) -> Int { x + 2 }
+pub fn main(world : World) -> Int { io_println(world, (score(3) + dep::score(4)).to_string()); 0 }
+EOF
+cat > "$R3_DIR/coll/root2/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+[dependencies]
+dep = { package = "math", path = "../d2" }
+EOF
+cat > "$R3_DIR/coll/root2/src/main.pion" <<'EOF'
+import "dep"
+fn score(x : Int) -> Int {
+  let a = x * 13 + 7
+  let b = a * 17 + 9
+  let c = b * 19 + 11
+  let d = c * 23 + 13
+  a + b + c + d
+}
+pub fn main(world : World) -> Int { io_println(world, (score(3) + dep::score(4)).to_string()); 0 }
+EOF
+(cd "$R3_DIR/coll/root1" && "$PIONC" build -o "$R3_DIR/coll_bin1")
+(cd "$R3_DIR/coll/root2" && "$PIONC" build -o "$R3_DIR/coll_bin2")
+NS_COLL="$("$PIONC" diag native-size "$R3_DIR/coll_bin2" --diff "$R3_DIR/coll_bin1" --top 50 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+dp = d["diff"]["packages"]
+pkg_keys = [p["pkg"] for p in dp]
+assert len(pkg_keys) == len(set(pkg_keys)), dp
+assert "math" in pkg_keys and any(k.startswith("math__") for k in pkg_keys), dp
+scores = [s for s in d["diff"]["top_symbol_changes"] if "fn_score" in s["name"]]
+assert any(s["pkg"] == "math" and s["delta_bytes"] > 0 for s in scores), scores
+assert any(s["pkg"].startswith("math__") and s["delta_bytes"] < 0 for s in scores), scores
+' "$NS_COLL"
+
+# (8): Local trait impl for relocated foreign type `models::Boxed` has 0 diff; type rename keeps 2 syms
+mkdir -p "$R3_DIR/tr/m1/src" "$R3_DIR/tr/m2/src" "$R3_DIR/tr/m3/src" "$R3_DIR/tr/r1/src" "$R3_DIR/tr/r2/src" "$R3_DIR/tr/r3/src"
+for M in m1 m2; do
+  cat > "$R3_DIR/tr/$M/pion.toml" <<'EOF'
+[package]
+name = "models"
+version = "0.1.0"
+EOF
+  cat > "$R3_DIR/tr/$M/src/lib.pion" <<'EOF'
+pub struct Boxed { pub w : Int, pub h : Int }
+EOF
+done
+cat > "$R3_DIR/tr/m3/pion.toml" <<'EOF'
+[package]
+name = "models"
+version = "0.1.0"
+EOF
+cat > "$R3_DIR/tr/m3/src/lib.pion" <<'EOF'
+pub struct Box__cafebabe { pub w : Int, pub h : Int }
+EOF
+for PAIR in "r1:m1:Boxed" "r2:m2:Boxed" "r3:m3:Box__cafebabe"; do
+  R="${PAIR%%:*}"
+  REST="${PAIR#*:}"
+  M="${REST%%:*}"
+  TY="${REST#*:}"
+  cat > "$R3_DIR/tr/$R/pion.toml" <<EOF
+[package]
+name = "runner"
+version = "0.1.0"
+[dependencies]
+models = { path = "../$M" }
+EOF
+  cat > "$R3_DIR/tr/$R/src/main.pion" <<EOF
+import "models"
+trait Area { fn area(self) -> Int }
+impl Area for models::$TY { fn area(self) -> Int { self.w * self.h } }
+fn measure[T : Area](x : T) -> Int { x.area() }
+pub fn main(world : World) -> Int {
+  let b = models::$TY::{ w: 4, h: 6 }
+  io_println(world, measure(b).to_string())
+  0
+}
+EOF
+done
+(cd "$R3_DIR/tr/r1" && "$PIONC" build -o "$R3_DIR/tr_bin1")
+(cd "$R3_DIR/tr/r2" && "$PIONC" build -o "$R3_DIR/tr_bin2")
+(cd "$R3_DIR/tr/r3" && "$PIONC" build -o "$R3_DIR/tr_bin3")
+NS_TR_MOVE="$("$PIONC" diag native-size "$R3_DIR/tr_bin2" --diff "$R3_DIR/tr_bin1" --top 50 --json)"
+NS_TR_REN="$("$PIONC" diag native-size "$R3_DIR/tr_bin3" --diff "$R3_DIR/tr_bin2" --top 50 --json)"
+python3 -c '
+import json, sys
+mv = json.loads(sys.argv[1])
+rn = json.loads(sys.argv[2])
+assert mv["diff"]["packages"] == [] and mv["diff"]["top_symbol_changes"] == [], mv["diff"]
+rnames = [s["name"] for s in rn["diff"]["top_symbol_changes"]]
+assert any("Boxed" in n for n in rnames) and any("Box__cafebabe" in n for n in rnames), rnames
+' "$NS_TR_MOVE" "$NS_TR_REN"
 
 NS_TXT="$("$PIONC" diag native-size "$APP_BIN" --top 5)"
 printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' && printf '%s' "$NS_TXT" | grep -q 'top init_consts bodies:' || {
