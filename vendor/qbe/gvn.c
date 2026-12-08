@@ -602,9 +602,10 @@ gvn(Fn *fn)
 			p->visit = 0;
 
 	fillloop(fn);
-	narrowpars(fn);
-	filluse(fn);
-	ssacheck(fn);
+	if (narrowpars(fn)) {
+		filluse(fn);
+		ssacheck(fn);
+	}
 
 	for (n=0; n<(uint)fn->ntmp; n++)
 		fn->tmp[n].visit = 0;

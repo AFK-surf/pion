@@ -656,17 +656,18 @@ func(Fn *fn)
 	T.abi0(fn);
 	fillcfg(fn);
 	filluse(fn);
-	promote(fn);
-	filluse(fn);
-	ssa(fn);
-	filluse(fn);
+	if (promote(fn))
+		filluse(fn);
+	if (ssa(fn))
+		filluse(fn);
 	ssacheck(fn);
 	fillalias(fn);
-	loadopt(fn);
-	filluse(fn);
-	fillalias(fn);
-	coalesce(fn);
-	filluse(fn);
+	if (loadopt(fn)) {
+		filluse(fn);
+		fillalias(fn);
+	}
+	if (coalesce(fn))
+		filluse(fn);
 	filldom(fn);
 	ssacheck(fn);
 	rewrite_const_rem(fn);
@@ -694,8 +695,7 @@ func(Fn *fn)
 		filluse(fn);
 		ssacheck(fn);
 	}
-	if (T.cansel) {
-		ifconvert(fn);
+	if (T.cansel && ifconvert(fn)) {
 		fillcfg(fn);
 		filluse(fn);
 		filldom(fn);
@@ -707,17 +707,16 @@ func(Fn *fn)
 	filluse(fn);
 	T.isel(fn);
 	fillcfg(fn);
-	if (strncmp(T.name, "arm64", 5) == 0) {
-		filldom(fn);
-		fillloop(fn);
-		arm64_hoist_consts(fn);
-	} else if (strncmp(T.name, "amd64", 5) == 0) {
-		filldom(fn);
-		fillloop(fn);
-		amd64_hoist_consts(fn);
+	if (fillloop(fn)) {
+		if (strncmp(T.name, "arm64", 5) == 0) {
+			filldom(fn);
+			arm64_hoist_consts(fn);
+		} else if (strncmp(T.name, "amd64", 5) == 0) {
+			filldom(fn);
+			amd64_hoist_consts(fn);
+		}
 	}
 	filllive(fn);
-	fillloop(fn);
 	fillcost(fn);
 	spill(fn);
 	rega(fn);

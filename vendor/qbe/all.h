@@ -414,6 +414,9 @@ struct Fn {
 	int ntmp;
 	int ncon;
 	int nmem;
+	int *conh;
+	int conhcap;
+	int conh_n;
 	uint nblk;
 	uint reachgen;
 	int retty; /* index in typ[], -1 if no aggregate return */
@@ -491,6 +494,23 @@ typedef enum {
 	PFn, /* discarded after processing the function */
 } Pool;
 
+typedef struct Vec Vec;
+struct Vec {
+	ulong mag;
+	Pool pool;
+	size_t esz;
+	ulong cap;
+	union {
+		long long ll;
+		long double ld;
+		void *ptr;
+	} align[];
+};
+
+enum {
+	VMag = 0xcabba9e,
+};
+
 extern Typ *typ;
 extern Ins insb[NIns], *curi;
 uint32_t hash(char *);
@@ -508,16 +528,50 @@ void freeall(void);
 void util_reset(void);
 void *vnew(ulong, size_t, Pool);
 void vfree(void *);
-void vgrow(void *, ulong);
+void vgrow_slow(void *, ulong);
+static inline void
+vgrow(void *vp, ulong len)
+{
+	Vec *v = *(Vec **)vp - 1;
+	assert(v + 1 && v->mag == VMag);
+	if (v->cap >= len)
+		return;
+	vgrow_slow(vp, len);
+}
 void addins(Ins **, uint *, Ins *);
 void addbins(Ins **, uint *, Blk *);
 char *pstrdup(Pool, const char *);
 char *strf(Pool, char *, ...);
 uint32_t intern(char *);
 char *str(uint32_t);
-int argcls(Ins *, int);
-int isreg(Ref);
-int iscmp(int, int *, int *);
+static inline int
+isreg(Ref r)
+{
+	return rtype(r) == RTmp && r.val < Tmp0;
+}
+static inline int
+iscmp(int op, int *pk, int *pc)
+{
+	if (Ocmpw <= op && op <= Ocmpw1) {
+		*pc = op - Ocmpw;
+		*pk = Kw;
+	}
+	else if (Ocmpl <= op && op <= Ocmpl1) {
+		*pc = op - Ocmpl;
+		*pk = Kl;
+	}
+	else if (Ocmps <= op && op <= Ocmps1) {
+		*pc = NCmpI + op - Ocmps;
+		*pk = Ks;
+	}
+	else if (Ocmpd <= op && op <= Ocmpd1) {
+		*pc = NCmpI + op - Ocmpd;
+		*pk = Kd;
+	}
+	else
+		return 0;
+	return 1;
+}
 void igroup(Blk *, Ins *, Ins **, Ins **);
 void emit(int, int, Ref, Ref, Ref);
 void emiti(Ins);
@@ -526,12 +580,23 @@ Ins *icpy(Ins *, Ins *, ulong);
 int cmpop(int);
 int cmpwlneg(int);
 int clsmerge(short *, short);
-int phicls(int, Tmp *);
+int phicls_slow(int, Tmp *);
+static inline int
+phicls(int t, Tmp *tmp)
+{
+	if (!tmp[t].phi)
+		return t;
+	return phicls_slow(t, tmp);
+}
 uint phiargn(Phi *, Blk *);
 Ref phiarg(Phi *, Blk *);
 Ref newtmp(char *, int, Fn *);
 void chuse(Ref, int, Fn *);
-int symeq(Sym, Sym);
+static inline int
+symeq(Sym s0, Sym s1)
+{
+	return s0.type == s1.type && s0.id == s1.id;
+}
 Ref newcon(Con *, Fn *);
 Ref getcon(int64_t, Fn *);
 int addcon(Con *, Con *, int);
@@ -547,16 +612,158 @@ void salloc(Ref, Ref, Fn *);
 void dumpts(BSet *, Tmp *, FILE *);
 void runmatch(uchar *, Num *, Ref, Ref *);
 void bsinit(BSet *, uint);
-void bszero(BSet *);
-uint bscount(BSet *);
-void bsset(BSet *, uint);
-void bsclr(BSet *, uint);
-void bscopy(BSet *, BSet *);
-void bsunion(BSet *, BSet *);
-void bsinter(BSet *, BSet *);
-void bsdiff(BSet *, BSet *);
-int bsequal(BSet *, BSet *);
-int bsiter(BSet *, int *);
+
+MAKESURE(NBit_is_64, NBit == 64);
+
+static inline uint
+bs_popcnt(bits b)
+{
+#if (defined(__GNUC__) || defined(__clang__)) && \
+	(defined(__POPCNT__) || defined(__aarch64__) || defined(_M_ARM64))
+	return (uint)__builtin_popcountll(b);
+#else
+	b -= (b >> 1) & 0x5555555555555555ULL;
+	b = (b & 0x3333333333333333ULL) + ((b >> 2) & 0x3333333333333333ULL);
+	b = (b + (b >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+	return (uint)((b * 0x0101010101010101ULL) >> 56);
+#endif
+}
+
+static inline int
+bs_firstbit(bits b)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	/* bsiter only calls bs_firstbit on a nonzero word. */
+	return __builtin_ctzll(b);
+#else
+	int n = 0;
+	if (!(b & 0xffffffff)) {
+		n += 32;
+		b >>= 32;
+	}
+	if (!(b & 0xffff)) {
+		n += 16;
+		b >>= 16;
+	}
+	if (!(b & 0xff)) {
+		n += 8;
+		b >>= 8;
+	}
+	if (!(b & 0xf)) {
+		n += 4;
+		b >>= 4;
+	}
+	n += (char[16]){4,0,1,0,2,0,1,0,3,0,1,0,2,0,1,0}[b & 0xf];
+	return n;
+#endif
+}
+
+static inline uint
+bsmax(BSet *bs)
+{
+	return bs->nt * NBit;
+}
+
+static inline void
+bszero(BSet *bs)
+{
+	if (bs->nt)
+		memset(bs->t, 0, bs->nt * sizeof bs->t[0]);
+}
+
+static inline uint
+bscount(BSet *bs)
+{
+	uint i, n = 0;
+	for (i = 0; i < bs->nt; i++)
+		n += bs_popcnt(bs->t[i]);
+	return n;
+}
+
+static inline void
+bsset(BSet *bs, uint elt)
+{
+	assert(elt < bsmax(bs));
+	bs->t[elt/NBit] |= BIT(elt%NBit);
+}
+
+static inline void
+bsclr(BSet *bs, uint elt)
+{
+	assert(elt < bsmax(bs));
+	bs->t[elt/NBit] &= ~BIT(elt%NBit);
+}
+
+static inline void
+bscopy(BSet *a, BSet *b)
+{
+	assert(a->nt == b->nt);
+	if (a->nt && a->t != b->t)
+		memmove(a->t, b->t, a->nt * sizeof a->t[0]);
+}
+
+static inline void
+bsunion(BSet *a, BSet *b)
+{
+	uint i;
+	assert(a->nt == b->nt);
+	for (i = 0; i < a->nt; i++)
+		a->t[i] |= b->t[i];
+}
+
+static inline void
+bsinter(BSet *a, BSet *b)
+{
+	uint i;
+	assert(a->nt == b->nt);
+	for (i = 0; i < a->nt; i++)
+		a->t[i] &= b->t[i];
+}
+
+static inline void
+bsdiff(BSet *a, BSet *b)
+{
+	uint i;
+	assert(a->nt == b->nt);
+	for (i = 0; i < a->nt; i++)
+		a->t[i] &= ~b->t[i];
+}
+
+static inline int
+bsequal(BSet *a, BSet *b)
+{
+	assert(a->nt == b->nt);
+	return !a->nt || !memcmp(a->t, b->t, a->nt * sizeof a->t[0]);
+}
+
+/* iterates on a bitset:
+ *   for (i=0; bsiter(set, &i); i++)
+ *       use(i);
+ */
+static inline int
+bsiter(BSet *bs, int *elt)
+{
+	bits b;
+	uint t, i;
+
+	i = *elt;
+	t = i / NBit;
+	if (t >= bs->nt)
+		return 0;
+	b = bs->t[t];
+	b &= ~(BIT(i % NBit) - 1);
+	while (!b) {
+		++t;
+		while (t < bs->nt && bs->nt - t >= 4 &&
+		       !(bs->t[t] | bs->t[t+1] | bs->t[t+2] | bs->t[t+3]))
+			t += 4;
+		if (t >= bs->nt)
+			return 0;
+		b = bs->t[t];
+	}
+	*elt = NBit * t + bs_firstbit(b);
+	return 1;
+}
 
 static inline int
 bshas(BSet *bs, uint elt)
@@ -567,6 +774,11 @@ bshas(BSet *bs, uint elt)
 
 /* parse.c */
 extern Op optab[NOp];
+static inline int
+argcls(Ins *i, int n)
+{
+	return optab[i->op].argcls[n][i->cls];
+}
 void parse(FILE *, char *, void (char *), void (Dat *), void (Fn *));
 void printfn(Fn *, FILE *);
 void printref(Ref, Fn *, FILE *);
@@ -586,7 +798,7 @@ void fillfron(Fn *);
 void loopiter(Fn *, void (*)(Blk *, Blk *));
 void filldepth(Fn *);
 Blk *lca(Blk *, Blk *);
-void fillloop(Fn *);
+int fillloop(Fn *);
 void simpljmp(Fn *);
 int reaches(Fn *, Blk *, Blk *);
 int reachesnotvia(Fn *, Blk *, Blk *, Blk *);
@@ -594,8 +806,8 @@ int ifgraph(Blk *, Blk **, Blk **, Blk **);
 void simplcfg(Fn *);
 
 /* mem.c */
-void promote(Fn *);
-void coalesce(Fn *);
+int promote(Fn *);
+int coalesce(Fn *);
 
 /* alias.c */
 void fillalias(Fn *);
@@ -606,16 +818,16 @@ int escapes(Ref, Fn *);
 /* load.c */
 int loadsz(Ins *);
 int storesz(Ins *);
-void loadopt(Fn *);
+int loadopt(Fn *);
 
 /* ssa.c */
 void adduse(Tmp *, int, Blk *, ...);
 void filluse(Fn *);
-void ssa(Fn *);
+int ssa(Fn *);
 void ssacheck(Fn *);
 
 /* copy.c */
-void narrowpars(Fn *fn);
+int narrowpars(Fn *fn);
 Ref copyref(Fn *, Blk *, Ins *);
 Ref phicopyref(Fn *, Blk *, Phi *);
 
@@ -634,7 +846,7 @@ int pinned_fn(Fn *, Ins *);
 void gcm(Fn *);
 
 /* ifopt.c */
-void ifconvert(Fn *fn);
+int ifconvert(Fn *fn);
 
 /* simpl.c */
 void simpl(Fn *);

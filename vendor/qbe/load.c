@@ -447,12 +447,13 @@ icmp(const void *pa, const void *pb)
 }
 
 /* require rpo ssa alias */
-void
+int
 loadopt(Fn *fn)
 {
 	Ins *i, *ib;
 	Blk *b;
-	int sz;
+	Tmp *tmp0 = fn->tmp;
+	int sz, changed = 0;
 	uint n, ni, ext, nt;
 	Insert *ist;
 	Slice sl;
@@ -470,7 +471,19 @@ loadopt(Fn *fn)
 			l = (Loc){LRoot, i-b->ins, b};
 			rebase(&sl);
 			i->arg[1] = def(sl, MASK(sz), b, i, &l);
+			if (!req(i->arg[1], R))
+				changed = 1;
 		}
+	if (!changed && nlog == 0) {
+		vfree(ilog);
+		if (debug['M']) {
+			fprintf(stderr, "\n> After load elimination:\n");
+			printfn(fn, stderr);
+		}
+		/* Speculative def() may grow fn->tmp before rolling back ntmp,
+		 * invalidating Alias.slot pointers into the old fn->tmp table. */
+		return fn->tmp != tmp0;
+	}
 	qsort(ilog, nlog, sizeof ilog[0], icmp);
 	vgrow(&ilog, nlog+1);
 	ilog[nlog].bid = fn->nblk; /* add a sentinel */
@@ -528,4 +541,5 @@ loadopt(Fn *fn)
 		fprintf(stderr, "\n> After load elimination:\n");
 		printfn(fn, stderr);
 	}
+	return 1;
 }

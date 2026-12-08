@@ -259,24 +259,27 @@ latejmp(Blk *b, Ref r)
 	}
 }
 
-static void
+static int
 lateblk(Fn *fn, uint bid)
 {
 	Blk *b;
 	Phi **pp;
 	Ins *i;
+	int changed = 0;
 
 	b = fn->rpo[bid];
 	for (pp=&b->phi; *(pp);)
 		if (schedlate(fn, (*pp)->to) == NOBID) {
 			(*pp)->narg = 0; /* mark unused */
 			*pp = (*pp)->link; /* remove phi */
+			changed = 1;
 		} else
 			pp = &(*pp)->link;
 
 	for (i=b->ins; i<&b->ins[b->nins]; i++)
 		if (pinned_fn(fn, i))
 			schedlate(fn, i->to);
+	return changed;
 }
 
 static void
@@ -298,12 +301,13 @@ addgcmins(Fn *fn, Ins *vins, uint nins)
  * end of their target block; use-
  * before-def errors are fixed by
  * schedblk */
-static void
+static int
 gcmmove(Fn *fn)
 {
 	Tmp *t;
 	Ins *vins, *i;
 	uint nins;
+	int changed = 0;
 
 	nins = 0;
 	vins = vnew(nins, sizeof vins[0], PFn);
@@ -321,8 +325,10 @@ gcmmove(Fn *fn)
 		if (t->gcmbid != NOBID)
 			addins(&vins, &nins, i);
 		*i = (Ins){.op = Onop};
+		changed = 1;
 	}
 	addgcmins(fn, vins, nins);
+	return changed;
 }
 
 /* dfs ordering */
@@ -578,14 +584,17 @@ gcm(Fn *fn)
 	}
 	for (bid=0; bid<fn->nblk; bid++)
 		earlyblk(fn, bid);
+	int chg = 0;
 	for (bid=0; bid<fn->nblk; bid++)
-		lateblk(fn, bid);
+		chg |= lateblk(fn, bid);
 
-	gcmmove(fn);
-	filluse(fn);
+	chg |= gcmmove(fn);
+	if (chg)
+		filluse(fn);
 	curi = &insb[NIns];
 	sink(fn);
-	filluse(fn);
+	if (curi != &insb[NIns])
+		filluse(fn);
 	elimsunk(fn);
 	schedblk(fn);
 	for (Blk *b = fn->start; b; b = b->link)
