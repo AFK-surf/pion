@@ -18835,6 +18835,241 @@ test "wasm32_prune_trivial_and_forwarding_init_consts_stubs" {
 }
 
 ///|
+test "wasm32_collapse_multi_transitive_init_consts_shells" {
+  // Multi-transitive-dep `pub use` compat-shell dedup (Invar #702 P2-1):
+  // - `log` is a once-guarded non-trivial init_consts leaf.
+  // - `base` is a once-guarded non-trivial init_consts (with entry alloc8) that runs `log` first.
+  // - `right` is a once-guarded non-trivial init_consts that runs `log` then `base` first.
+  // - `fwd_chain` is a trivial shell calling `[log, base, right]` -> MUST collapse to `right`.
+  // - `fwd_diamond` is a trivial shell calling `[log, base]` -> MUST collapse to `base`.
+  // - `reord` calls `[other, log]` -> `fwd_bad_order` calling `[log, reord]` must NOT collapse.
+  // - `ug` has NO once-guard -> `fwd_ug` calling `[ug, cu]` must NOT collapse.
+  // - `preeff` has a pre-guard side effect in `@start` -> `fwd_preeff` calling `[log, preeff]` must NOT collapse.
+  let ssa =
+    #|data $__pion_pkg_log_consts_inited = align 4 { w 0 }
+    #|data $__pion_pkg_base_consts_inited = align 4 { w 0 }
+    #|data $__pion_pkg_right_consts_inited = align 4 { w 0 }
+    #|data $__pion_pkg_other_consts_inited = align 4 { w 0 }
+    #|data $__pion_pkg_reord_consts_inited = align 4 { w 0 }
+    #|data $__pion_pkg_preeff_consts_inited = align 4 { w 0 }
+    #|data $__pion_pkg_cu_consts_inited = align 4 { w 0 }
+    #|data $__pion_pkg_cp_consts_inited = align 4 { w 0 }
+    #|data $g_log = align 4 { w 0 }
+    #|data $g_base = align 4 { w 0 }
+    #|data $g_right = align 4 { w 0 }
+    #|data $g_other = align 4 { w 0 }
+    #|data $g_reord = align 4 { w 0 }
+    #|data $g_ug = align 4 { w 0 }
+    #|data $g_cu = align 4 { w 0 }
+    #|data $g_pe = align 4 { w 0 }
+    #|data $g_cp = align 4 { w 0 }
+    #|
+    #|export function $pion_pkg_log_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $__pion_pkg_log_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_log_consts_inited
+    #|  storew 1, $g_log
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_base_init_consts() {
+    #|@start
+    #|  %tmp =l alloc8 8
+    #|  %_ic_done =w loaduw $__pion_pkg_base_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_base_consts_inited
+    #|  call $pion_pkg_log_init_consts()
+    #|  storew 2, $g_base
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_right_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $__pion_pkg_right_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_right_consts_inited
+    #|  call $pion_pkg_log_init_consts()
+    #|  call $pion_pkg_base_init_consts()
+    #|  storew 3, $g_right
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_fwd_chain_init_consts() {
+    #|@start
+    #|  call $pion_pkg_log_init_consts()
+    #|  call $pion_pkg_base_init_consts()
+    #|  call $pion_pkg_right_init_consts()
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_fwd_diamond_init_consts() {
+    #|@start
+    #|  call $pion_pkg_log_init_consts()
+    #|  call $pion_pkg_base_init_consts()
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_other_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $__pion_pkg_other_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_other_consts_inited
+    #|  storew 4, $g_other
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_reord_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $__pion_pkg_reord_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_reord_consts_inited
+    #|  call $pion_pkg_other_init_consts()
+    #|  call $pion_pkg_log_init_consts()
+    #|  storew 5, $g_reord
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_fwd_bad_order_init_consts() {
+    #|@start
+    #|  call $pion_pkg_log_init_consts()
+    #|  call $pion_pkg_reord_init_consts()
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_ug_init_consts() {
+    #|@start
+    #|  storew 6, $g_ug
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_cu_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $__pion_pkg_cu_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_cu_consts_inited
+    #|  call $pion_pkg_ug_init_consts()
+    #|  storew 7, $g_cu
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_fwd_ug_init_consts() {
+    #|@start
+    #|  call $pion_pkg_ug_init_consts()
+    #|  call $pion_pkg_cu_init_consts()
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_preeff_init_consts() {
+    #|@start
+    #|  storew 8, $g_pe
+    #|  %_ic_done =w loaduw $__pion_pkg_preeff_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_preeff_consts_inited
+    #|  call $pion_pkg_log_init_consts()
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_fwd_preeff_init_consts() {
+    #|@start
+    #|  call $pion_pkg_log_init_consts()
+    #|  call $pion_pkg_preeff_init_consts()
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_calls_preeff_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $__pion_pkg_cp_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $__pion_pkg_cp_consts_inited
+    #|  call $pion_pkg_preeff_init_consts()
+    #|  storew 9, $g_cp
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|
+    #|export function $pion_pkg_fwd_preeff_first_init_consts() {
+    #|@start
+    #|  call $pion_pkg_preeff_init_consts()
+    #|  call $pion_pkg_calls_preeff_init_consts()
+    #|  ret
+    #|}
+    #|
+    #|export function w $main() {
+    #|@start
+    #|  call $pion_pkg_fwd_chain_init_consts()
+    #|  call $pion_pkg_fwd_diamond_init_consts()
+    #|  call $pion_pkg_fwd_bad_order_init_consts()
+    #|  call $pion_pkg_fwd_ug_init_consts()
+    #|  call $pion_pkg_fwd_preeff_init_consts()
+    #|  call $pion_pkg_fwd_preeff_first_init_consts()
+    #|  %v =w loaduw $g_right
+    #|  ret %v
+    #|}
+    #|
+  let parsed = wasm_parse_ssa_live_units([ssa], fn(_) { () })
+  let mut has_chain = false
+  let mut has_diamond = false
+  let mut has_bad_order = false
+  let mut has_fwd_ug = false
+  let mut has_fwd_preeff = false
+  let mut has_fwd_preeff_first = false
+  let main_calls : Array[String] = []
+  for f in parsed.funcs {
+    if f.name == "pion_pkg_fwd_chain_init_consts" { has_chain = true }
+    if f.name == "pion_pkg_fwd_diamond_init_consts" { has_diamond = true }
+    if f.name == "pion_pkg_fwd_bad_order_init_consts" { has_bad_order = true }
+    if f.name == "pion_pkg_fwd_ug_init_consts" { has_fwd_ug = true }
+    if f.name == "pion_pkg_fwd_preeff_init_consts" { has_fwd_preeff = true }
+    if f.name == "pion_pkg_fwd_preeff_first_init_consts" { has_fwd_preeff_first = true }
+    if f.name == "main" {
+      for b in f.blocks {
+        for inst in b.insts {
+          if inst.op == "call" && inst.args.length() == 1 {
+            main_calls.push(inst.args[0])
+          }
+        }
+      }
+    }
+  }
+  assert_true(!has_chain, "fwd_chain [log, base, right] must collapse to right")
+  assert_true(!has_diamond, "fwd_diamond [log, base] must collapse to base")
+  assert_true(has_bad_order, "fwd_bad_order [log, reord] must NOT collapse (order differs)")
+  assert_true(has_fwd_ug, "fwd_ug [ug, cu] must NOT collapse (ug not once-guarded)")
+  assert_true(has_fwd_preeff, "fwd_preeff [log, preeff] must NOT collapse (pre-guard side effect)")
+  assert_true(has_fwd_preeff_first, "fwd_preeff_first [preeff, calls_preeff] must NOT collapse (preeff not idempotent)")
+  assert_eq(main_calls.length(), 6)
+  assert_eq(main_calls[0], "$pion_pkg_right_init_consts")
+  assert_eq(main_calls[1], "$pion_pkg_base_init_consts")
+  assert_eq(main_calls[2], "$pion_pkg_fwd_bad_order_init_consts")
+  assert_eq(main_calls[3], "$pion_pkg_fwd_ug_init_consts")
+  assert_eq(main_calls[4], "$pion_pkg_fwd_preeff_init_consts")
+  assert_eq(main_calls[5], "$pion_pkg_fwd_preeff_first_init_consts")
+
+  let bin = emit_wasm_from_ssa_units_opts([ssa], true, fn(_s : String) -> Unit { () })
+  assert_true(bin.length() > 16, "valid wasm binary emitted")
+  let imps = test_aa1_extract_import_names(bin)
+  for sym in imps {
+    assert_true(!sym.ends_with("init_consts"), "init_consts leaked as host import: " + sym)
+  }
+}
+
+///|
 test "wasm32_init_consts_dedup_never_drops_user_side_effect_calls" {
   // Regression for PR #491 R1 P1: user extern/import functions whose names end
   // in `init_consts` (or even collide with `pion_init_consts` / `pion_pkg_*_init_consts`
