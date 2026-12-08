@@ -47,6 +47,15 @@ int32_t pion_tls_write(
     char *err_buf,
     int32_t err_cap);
 
+/* timeout_ms: > 0 per-call ms, 0 use connection write_timeout_ms, < 0 wait forever. */
+int32_t pion_tls_write_ex(
+    void *h,
+    const uint8_t *data,
+    int32_t len,
+    int32_t timeout_ms,
+    char *err_buf,
+    int32_t err_cap);
+
 int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes);
 
 /* Return values: > 0 bytes read, 0 clean EOF, -2 timeout, -1 error (err_buf).

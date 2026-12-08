@@ -43,7 +43,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 "$PIONC" build -o "$TMP/tls_e2e" "$HERE"
 
 cat > "$TMP/server.py" <<'PYEOF'
-import json, socket, ssl, sys, time
+import json, socket, ssl, sys, threading, time
 cert, key, maxver, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
@@ -63,7 +63,31 @@ srv.listen(8)
 # Only a failure path waits this long: a client that died early sends no more
 # connections, and the server must not block the run forever.
 srv.settimeout(60)
-print(srv.getsockname()[1], flush=True)
+stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+stall_srv.bind(("127.0.0.1", 0))
+stall_srv.listen(8)
+stall_srv.settimeout(60)
+stall_held = []
+def serve_stall():
+    for _ in range(5):
+        try:
+            c, _ = stall_srv.accept()
+        except OSError:
+            break
+        try:
+            c.settimeout(10)
+            s = ctx.wrap_socket(c, server_side=True)
+            stall_held.append(s)
+        except (ssl.SSLError, OSError):
+            try:
+                c.close()
+            except OSError:
+                pass
+stall_t = threading.Thread(target=serve_stall, daemon=True)
+stall_t.start()
+print("%d %d" % (srv.getsockname()[1], stall_srv.getsockname()[1]), flush=True)
 handshake_failures = 0
 for _ in range(count):
     try:
@@ -150,6 +174,17 @@ for _ in range(count):
             pass
         socket.socket.close(s)
         continue
+    if path == "/badchunk":
+        # Send malformed chunked response and keep TCP open so client must fail immediately.
+        try:
+            s.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+            s.settimeout(3.0)
+            while s.recv(64):
+                pass
+        except (ssl.SSLError, OSError):
+            pass
+        s.close()
+        continue
     if path == "/echo" and method == "POST":
         out = body
     else:
@@ -160,6 +195,16 @@ for _ in range(count):
     except (ssl.SSLError, OSError):
         pass
     s.close()
+stall_t.join(timeout=2)
+for hs in stall_held:
+    try:
+        hs.close()
+    except OSError:
+        pass
+try:
+    stall_srv.close()
+except OSError:
+    pass
 print("server: done, handshake_failures=%d" % handshake_failures, flush=True)
 sys.exit(0 if handshake_failures == 2 else 1)
 PYEOF
@@ -168,16 +213,17 @@ echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
 for VER in $TLS_VERSIONS; do
   echo "=== std/tls e2e: server max TLS $VER ==="
   rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 12; echo $? > "$TMP/server.rc"; } | {
-    if read PORT && [ -n "$PORT" ]; then
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
+    if read PORT STALL_PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
+      STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
       if command -v cygpath >/dev/null 2>&1; then
         CERT_ENV="$(cygpath -w "$TMP/cert.pem")"
       else
         CERT_ENV="$TMP/cert.pem"
       fi
       set +e
-      SSL_CERT_FILE="$CERT_ENV" "$TMP/tls_e2e" "$PORT" "TLSv$VER"
+      SSL_CERT_FILE="$CERT_ENV" "$TMP/tls_e2e" "$PORT" "TLSv$VER" "$STALL_PORT"
       echo $? > "$TMP/client.rc"
       set -e
     else
@@ -341,11 +387,12 @@ if [ "$(uname -s)" = Darwin ]; then
     codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
     VER="${TLS_VERSIONS%% *}"
     rm -f "$TMP/server.rc" "$TMP/client.rc"
-    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 12; echo $? > "$TMP/server.rc"; } | {
-      if read PORT && [ -n "$PORT" ]; then
+    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
+      if read PORT STALL_PORT && [ -n "$PORT" ]; then
         PORT="$(printf '%s' "$PORT" | tr -d '\r')"
+        STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
         set +e
-        SIMCTL_CHILD_SSL_CERT_FILE="$TMP/cert.pem" xcrun simctl spawn "${PION_TLS_IOS_SIM_DEVICE:-booted}" "$TMP/tls_e2e_ios_sim_arm64" "$PORT" "TLSv$VER"
+        SIMCTL_CHILD_SSL_CERT_FILE="$TMP/cert.pem" xcrun simctl spawn "${PION_TLS_IOS_SIM_DEVICE:-booted}" "$TMP/tls_e2e_ios_sim_arm64" "$PORT" "TLSv$VER" "$STALL_PORT"
         echo $? > "$TMP/client.rc"
         set -e
       fi

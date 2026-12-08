@@ -67,6 +67,14 @@ extern "C" fn c_tls_write(
   err_buf : Ptr,
   err_cap : Int,
 ) -> Int = "pion_tls_write"
+extern "C" fn c_tls_write_ex(
+  h : Ptr,
+  data : Ptr,
+  len : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_tls_write_ex"
 extern "C" fn c_tls_read(h : Ptr, buf : Ptr, max_bytes : Int) -> Int = "pion_tls_read"
 extern "C" fn c_tls_read_ex(
   h : Ptr,
@@ -167,6 +175,7 @@ pub struct TlsConn {
   pub fd : Int
   pub host : String
   closed : AtomicInt
+  write_timeout_ms : AtomicInt
 }
 
 /// A listening TLS server socket. `port` is the bound port (the ephemeral one
@@ -306,7 +315,13 @@ pub fn tls_connect_with(
     )
   }
   ptr_free(err_buf)
-  let conn = TlsConn::{ handle: h, fd: fd, host: host, closed: AtomicInt::new(0) }
+  let conn = TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+  }
   if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0 {
     match tls_set_timeout(w, conn, cfg.read_timeout_ms, cfg.write_timeout_ms) {
       Ok(_) => ()
@@ -375,7 +390,13 @@ pub fn tls_wrap_fd(
     )
   }
   ptr_free(err_buf)
-  Ok(TlsConn::{ handle: h, fd: fd, host: host, closed: AtomicInt::new(0) })
+  Ok(TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+  })
 }
 
 /// Negotiated protocol, e.g. `TLSv1.3` or `TLSv1.2`.
@@ -405,9 +426,10 @@ pub fn tls_cipher(conn : TlsConn) -> String {
 }
 
 /// Negotiated ALPN application protocol, e.g. `h2` or `http/1.1` (`""` if none).
-/// OpenSSL, Windows Schannel, and Android `SSLEngine` preserve full RFC 7301
-/// 1..255-byte protocol IDs; Apple `Network.framework` truncates reported ALPN
-/// metadata at 127 bytes inside `sec_protocol_metadata`.
+/// The CSV ALPN interface accepts 1..255-byte non-empty protocol IDs without
+/// `,` or NUL. OpenSSL, Windows Schannel, and Android `SSLEngine` preserve all
+/// 1..255 bytes; Apple `Network.framework` truncates reported ALPN metadata at
+/// 127 bytes inside `sec_protocol_metadata`.
 pub fn tls_alpn(conn : TlsConn) -> String {
   if tls_is_closed(conn) {
     return ""
@@ -434,7 +456,27 @@ pub fn tls_set_timeout(
   if c_tls_set_timeout(conn.handle, read_timeout_ms, write_timeout_ms) != 0 {
     return Err("TLS set_timeout failed")
   }
+  conn.write_timeout_ms.store(if write_timeout_ms > 0 { write_timeout_ms } else { 0 })
   Ok(())
+}
+
+/// Computes the remaining millisecond budget for the next 64 KiB write chunk:
+/// returns `0` when no write timeout is configured, `> 0` remaining ms, or `-1`
+/// when `deadline_us` has already expired.
+fn tls_write_chunk_timeout_ms(wt : Int, deadline_us : Int64) -> Int {
+  if wt <= 0 {
+    return 0
+  }
+  let rem_us = deadline_us - clock_monotonic_us()
+  if rem_us <= 0L {
+    return -1
+  }
+  let rem_ms = (rem_us + 999L) / 1000L
+  if rem_ms > 2147483647L {
+    2147483647
+  } else {
+    rem_ms.to_int()
+  }
 }
 
 /// Sends every byte of `data`; returns the number of bytes written.
@@ -470,16 +512,24 @@ pub fn tls_write_bytes(w : World, conn : TlsConn, data : Bytes) -> Result[Int, S
   if n == 0 {
     return Ok(0)
   }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
   let chunk_cap = if n < 65536 { n } else { 65536 }
   let buf = ptr_alloc(chunk_cap.to_int64())
   let err_buf = ptr_alloc(512L)
   ptr_write_i32(err_buf, 0L, 0)
   let mut off = 0
   while off < n {
+    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      ptr_free(buf)
+      ptr_free(err_buf)
+      return Err("TLS write timed out")
+    }
     let rem = n - off
     let take = if rem < chunk_cap { rem } else { chunk_cap }
     bytes_copy_to_ptr(data, off, buf, take)
-    let rc = c_tls_write(conn.handle, buf, take, err_buf, 512)
+    let rc = c_tls_write_ex(conn.handle, buf, take, chunk_tmo, err_buf, 512)
     if rc != take {
       let msg = cstr_to_str(err_buf)
       ptr_free(buf)
@@ -503,16 +553,24 @@ pub fn tls_write_imm_bytes(w : World, conn : TlsConn, data : ImmBytes) -> Result
   if n == 0 {
     return Ok(0)
   }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
   let chunk_cap = if n < 65536 { n } else { 65536 }
   let buf = ptr_alloc(chunk_cap.to_int64())
   let err_buf = ptr_alloc(512L)
   ptr_write_i32(err_buf, 0L, 0)
   let mut off = 0
   while off < n {
+    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      ptr_free(buf)
+      ptr_free(err_buf)
+      return Err("TLS write timed out")
+    }
     let rem = n - off
     let take = if rem < chunk_cap { rem } else { chunk_cap }
     bytes_copy_to_ptr(data, off, buf, take)
-    let rc = c_tls_write(conn.handle, buf, take, err_buf, 512)
+    let rc = c_tls_write_ex(conn.handle, buf, take, chunk_tmo, err_buf, 512)
     if rc != take {
       let msg = cstr_to_str(err_buf)
       ptr_free(buf)
@@ -536,16 +594,23 @@ pub fn tls_write_bytes_view(w : World, conn : TlsConn, data : BytesView) -> Resu
   if n == 0 {
     return Ok(0)
   }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
   let chunk_cap = if n < 65536 { n } else { 65536 }
   let scratch = Bytes::new(chunk_cap)
   let err_buf = ptr_alloc(512L)
   ptr_write_i32(err_buf, 0L, 0)
   let mut off = 0
   while off < n {
+    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      ptr_free(err_buf)
+      return Err("TLS write timed out")
+    }
     let rem = n - off
     let take = if rem < chunk_cap { rem } else { chunk_cap }
     data.blit_to(scratch, off, 0, take)
-    let rc = c_tls_write(conn.handle, bytes_data_ptr(scratch), take, err_buf, 512)
+    let rc = c_tls_write_ex(conn.handle, bytes_data_ptr(scratch), take, chunk_tmo, err_buf, 512)
     if rc != take {
       let msg = cstr_to_str(err_buf)
       ptr_free(err_buf)
@@ -571,16 +636,23 @@ pub fn tls_write_imm_bytes_view(
   if n == 0 {
     return Ok(0)
   }
+  let wt = conn.write_timeout_ms.load()
+  let deadline_us = if wt > 0 { clock_monotonic_us() + wt.to_int64() * 1000L } else { 0L }
   let chunk_cap = if n < 65536 { n } else { 65536 }
   let scratch = Bytes::new(chunk_cap)
   let err_buf = ptr_alloc(512L)
   ptr_write_i32(err_buf, 0L, 0)
   let mut off = 0
   while off < n {
+    let chunk_tmo = tls_write_chunk_timeout_ms(wt, deadline_us)
+    if chunk_tmo < 0 {
+      ptr_free(err_buf)
+      return Err("TLS write timed out")
+    }
     let rem = n - off
     let take = if rem < chunk_cap { rem } else { chunk_cap }
     data.blit_to(scratch, off, 0, take)
-    let rc = c_tls_write(conn.handle, bytes_data_ptr(scratch), take, err_buf, 512)
+    let rc = c_tls_write_ex(conn.handle, bytes_data_ptr(scratch), take, chunk_tmo, err_buf, 512)
     if rc != take {
       let msg = cstr_to_str(err_buf)
       ptr_free(err_buf)
@@ -961,7 +1033,7 @@ fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[Str
             }
             expected_len = -1
           } else if cf < 0 {
-            expected_len = -1
+            return Ok(buf)
           }
         }
       }
@@ -984,7 +1056,7 @@ fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[Str
         }
         expected_len = -1
       } else if cf < 0 {
-        expected_len = -1
+        return Ok(sb.to_string())
       }
     }
   }
@@ -1141,7 +1213,13 @@ pub fn tls_accept(w : World, listener : TlsListener) -> Result[TlsConn, String] 
   let host = cstr_to_str(sni_buf)
   ptr_free(sni_buf)
   ptr_free(err_buf)
-  Ok(TlsConn::{ handle: h, fd: fd, host: host, closed: AtomicInt::new(0) })
+  Ok(TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+  })
 }
 
 /// Closes the TLS listener and releases its resources (idempotent).

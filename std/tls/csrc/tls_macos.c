@@ -1319,10 +1319,11 @@ typedef struct {
   char err[256];
 } SendState;
 
-int32_t pion_tls_write(
+int32_t pion_tls_write_ex(
     void *h,
     const uint8_t *data,
     int32_t len,
+    int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
   if (!h) {
@@ -1341,7 +1342,7 @@ int32_t pion_tls_write(
   dispatch_data_t ddata = dispatch_data_create(data, (size_t)len, c->queue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 
   pthread_mutex_lock(&c->mu);
-  int32_t wtimeout = c->write_timeout_ms;
+  int32_t wtimeout = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->write_timeout_ms : 0);
   c->tx_inflight++;
   pthread_mutex_unlock(&c->mu);
 
@@ -1410,6 +1411,15 @@ int32_t pion_tls_write(
     return -1;
   }
   return len;
+}
+
+int32_t pion_tls_write(
+    void *h,
+    const uint8_t *data,
+    int32_t len,
+    char *err_buf,
+    int32_t err_cap) {
+  return pion_tls_write_ex(h, data, len, 0, err_buf, err_cap);
 }
 
 static void mac_start_receive_locked(PionMacConn *c) {
