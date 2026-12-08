@@ -1346,7 +1346,16 @@ struct WasmIndexedLive {
   raw_fn_aliases : Map[String, String]
   raw_fn_alias_keys : Array[String]
   dead_icp_names : Map[String, Bool]
+  idempotent_init_names : Map[String, Bool]
   has_explicit_roots : Bool
+}
+
+///|
+/// True only for compiler-generated package `init_consts` symbols
+/// (`pion_init_consts` or `pion_pkg_<mangled>_init_consts`).
+fn wasm_is_compiler_init_consts_sym(name : String) -> Bool {
+  name == "pion_init_consts" ||
+    (name.starts_with("pion_pkg_") && name.ends_with("_init_consts"))
 }
 
 ///|
@@ -1366,7 +1375,8 @@ fn wasm_strip_dead_icp_calls(f : WasmFunc, dead_icp_names : Map[String, Bool]) -
       let mut drop_it = false
       if inst.op == "call" && inst.dst == "" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
         let csym = slice_str(inst.args[0], 1, inst.args[0].length())
-        if (csym.starts_with("pion_icp_") || csym.ends_with("init_consts")) && dead_icp_names.contains(csym) {
+        if (csym.starts_with("pion_icp_") || wasm_is_compiler_init_consts_sym(csym)) &&
+          dead_icp_names.contains(csym) {
           drop_it = true
         }
       }
@@ -1385,18 +1395,22 @@ fn wasm_strip_dead_icp_calls(f : WasmFunc, dead_icp_names : Map[String, Bool]) -
 }
 
 ///|
-/// Deduplicates repeated void 0-arg `call $*init_consts()` instructions within
-/// a single basic block of `main` or an `init_consts` function after alias
-/// rewriting (all `init_consts` functions are idempotent).
-fn wasm_dedup_init_consts_calls(f : WasmFunc) -> Unit {
-  if f.name != "main" && !f.name.ends_with("init_consts") {
+/// Deduplicates repeated void 0-arg calls to verified idempotent compiler
+/// `init_consts` functions within a single basic block of `main` or another
+/// compiler `init_consts` function after alias rewriting.
+fn wasm_dedup_init_consts_calls(
+  f : WasmFunc,
+  idempotent_inits : Map[String, Bool],
+) -> Unit {
+  if idempotent_inits.length() == 0 ||
+    (f.name != "main" && !wasm_is_compiler_init_consts_sym(f.name)) {
     return
   }
   let mut bi = 0
   while bi < f.blocks.length() {
     let blk = f.blocks[bi]
     let insts = blk.insts
-    let mut seen_init : Map[String, Bool] = Map([])
+    let seen_init : Map[String, Bool] = Map([])
     let mut dropped = false
     let kept : Array[WasmInst] = []
     let mut ii = 0
@@ -1405,7 +1419,51 @@ fn wasm_dedup_init_consts_calls(f : WasmFunc) -> Unit {
       let mut drop_it = false
       if inst.op == "call" && inst.dst == "" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
         let csym = slice_str(inst.args[0], 1, inst.args[0].length())
-        if csym.ends_with("init_consts") {
+        if idempotent_inits.contains(csym) {
+          if seen_init.contains(csym) {
+            drop_it = true
+          } else {
+            seen_init.set(csym, true)
+          }
+        }
+      }
+      if drop_it {
+        dropped = true
+      } else {
+        kept.push(inst)
+      }
+      ii = ii + 1
+    }
+    if dropped {
+      f.blocks[bi] = WasmBlock::{ label: blk.label, insts: kept }
+    }
+    bi = bi + 1
+  }
+}
+
+///|
+fn wasm_dedup_init_consts_calls_fmap(
+  f : WasmFunc,
+  idempotent_inits : WasmFMapInt,
+) -> Unit {
+  if idempotent_inits.mask < 0 ||
+    (f.name != "main" && !wasm_is_compiler_init_consts_sym(f.name)) {
+    return
+  }
+  let mut bi = 0
+  while bi < f.blocks.length() {
+    let blk = f.blocks[bi]
+    let insts = blk.insts
+    let seen_init : Map[String, Bool] = Map([])
+    let mut dropped = false
+    let kept : Array[WasmInst] = []
+    let mut ii = 0
+    while ii < insts.length() {
+      let inst = insts[ii]
+      let mut drop_it = false
+      if inst.op == "call" && inst.dst == "" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
+        let csym = slice_str(inst.args[0], 1, inst.args[0].length())
+        if wasm_fmap_int_contains(idempotent_inits, csym) {
           if seen_init.contains(csym) {
             drop_it = true
           } else {
@@ -1831,7 +1889,8 @@ fn wasm_strip_dead_icp_calls_fmap(f : WasmFunc, dead_icp : WasmFMapInt) -> Unit 
       let mut drop_it = false
       if inst.op == "call" && inst.dst == "" && inst.args.length() == 1 && inst.args[0].code_unit_at(0) == 36 {
         let csym = slice_str(inst.args[0], 1, inst.args[0].length())
-        if (csym.starts_with("pion_icp_") || csym.ends_with("init_consts")) && wasm_fmap_int_contains(dead_icp, csym) {
+        if (csym.starts_with("pion_icp_") || wasm_is_compiler_init_consts_sym(csym)) &&
+          wasm_fmap_int_contains(dead_icp, csym) {
           drop_it = true
         }
       }
@@ -1916,6 +1975,7 @@ pub struct WasmLiveFuncIdx {
   f_ba : ImmArray[Int]
   f_bb : ImmArray[Int]
   dead_icp : WasmFMapInt
+  idempotent_inits : WasmFMapInt
 }
 
 ///|
@@ -1938,7 +1998,7 @@ fn wasm_materialize_live_func_idx(
   )
   wasm_strip_dead_icp_calls_fmap(f, fidx.dead_icp)
   wasm_rewrite_func_sym_aliases_fmap(f, aliases)
-  wasm_dedup_init_consts_calls(f)
+  wasm_dedup_init_consts_calls_fmap(f, fidx.idempotent_inits)
   f
 }
 
@@ -1962,7 +2022,7 @@ fn wasm_materialize_live_func(
   )
   wasm_strip_dead_icp_calls(f, idx_live.dead_icp_names)
   wasm_rewrite_func_sym_aliases(f, aliases)
-  wasm_dedup_init_consts_calls(f)
+  wasm_dedup_init_consts_calls(f, idx_live.idempotent_init_names)
   f
 }
 
@@ -2776,15 +2836,64 @@ fn wasm_index_live_units_from_p1(
 }
 
 ///|
-/// Inspects an `init_consts` raw QBE SSA body. Returns `Some(dep_inits)` if the
-/// body performs NO work of its own beyond optional `consts_inited` guard checks,
-/// dead `$pion_icp_*` calls, and 0-arg calls to other `*init_consts` functions;
-/// returns `None` if it has any real initialization instruction.
+fn wasm_is_void_zero_arg_hdr(ssa : String, ha : Int, hb : Int) -> Bool {
+  let dollar = wasm_find_char_range(ssa, 36, ha, hb)
+  if dollar < 0 || wasm_parse_qbe_ty_span(ssa, ha, dollar) != WASM_TY_VOID {
+    return false
+  }
+  let lp = wasm_find_char_range(ssa, 40, dollar + 1, hb)
+  if lp < 0 {
+    return false
+  }
+  let rp = wasm_find_char_range(ssa, 41, lp + 1, hb)
+  rp > lp && wasm_skip_ws_range(ssa, lp + 1, rp) == rp
+}
+
+///|
+/// True if a raw QBE SSA body contains the compiler's own `consts_inited`
+/// once-guard (`loaduw`/`jnz`/`storew 1`), proving repeated calls are idempotent.
+fn wasm_has_init_consts_once_guard(ssa : String, ba : Int, bb : Int) -> Bool {
+  let mut has_load = false
+  let mut has_jnz = false
+  let mut has_store = false
+  let mut p = ba
+  while p < bb {
+    let mut eol = p
+    while eol < bb && ssa.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let ce = wasm_strip_comment_end(ssa, p, eol)
+    let la = wasm_skip_ws_range(ssa, p, ce)
+    let lb = wasm_rtrim_ws_range(ssa, la, ce)
+    p = if eol < bb { eol + 1 } else { bb }
+    let ln = lb - la
+    if ln == 33 && wasm_starts_with_at(ssa, la, lb, "jnz %_ic_done, @_ic_ret, @_ic_run") {
+      has_jnz = true
+    } else if ln > 39 && wasm_starts_with_at(ssa, la, lb, "%_ic_done =w loaduw $pion_") &&
+      slice_str(ssa, lb - 13, lb) == "consts_inited" {
+      has_load = true
+    } else if ln > 29 && wasm_starts_with_at(ssa, la, lb, "storew 1, $pion_") &&
+      slice_str(ssa, lb - 13, lb) == "consts_inited" {
+      has_store = true
+    }
+    if has_load && has_jnz && has_store {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Inspects a compiler `init_consts` raw QBE SSA body. Returns `Some(dep_inits)`
+/// if the body performs NO work of its own beyond optional compiler `consts_inited`
+/// guard checks, dead `$pion_icp_*` calls, and 0-arg calls to other internally
+/// defined compiler `init_consts` functions; returns `None` otherwise.
 fn wasm_analyze_trivial_init_consts(
   ssa : String,
   ba : Int,
   bb : Int,
   dead_icp_names : Map[String, Bool],
+  func_by_name : Map[String, Int],
 ) -> Option[Array[String]] {
   let deps : Array[String] = []
   let mut p = ba
@@ -2811,11 +2920,11 @@ fn wasm_analyze_trivial_init_consts(
     if ln == 33 && wasm_starts_with_at(ssa, la, lb, "jnz %_ic_done, @_ic_ret, @_ic_run") {
       continue
     }
-    if ln > 34 && wasm_starts_with_at(ssa, la, lb, "%_ic_done =w loaduw $") &&
+    if ln > 39 && wasm_starts_with_at(ssa, la, lb, "%_ic_done =w loaduw $pion_") &&
       slice_str(ssa, lb - 13, lb) == "consts_inited" {
       continue
     }
-    if ln > 24 && wasm_starts_with_at(ssa, la, lb, "storew 1, $") &&
+    if ln > 29 && wasm_starts_with_at(ssa, la, lb, "storew 1, $pion_") &&
       slice_str(ssa, lb - 13, lb) == "consts_inited" {
       continue
     }
@@ -2838,7 +2947,7 @@ fn wasm_analyze_trivial_init_consts(
       if dead_icp_names.contains(csym) {
         continue
       }
-      if csym.ends_with("init_consts") {
+      if wasm_is_compiler_init_consts_sym(csym) && func_by_name.contains(csym) {
         deps.push(csym)
         continue
       }
@@ -3042,9 +3151,10 @@ fn wasm_index_live_units_p23(
       let fname = raw_f_name[fi]
       let is_root = fname == "main" || fname == "_start" ||
         (raw_f_exp[fi] && (!has_explicit_roots || !wasm_is_internal_mangled_export(fname)))
-      if !is_root && fname.ends_with("init_consts") && !pinned_init_syms.contains(fname) {
+      if !is_root && wasm_is_compiler_init_consts_sym(fname) && !pinned_init_syms.contains(fname) &&
+        wasm_is_void_zero_arg_hdr(units[raw_f_unit[fi]], raw_f_ha[fi], raw_f_hb[fi]) {
         match wasm_analyze_trivial_init_consts(
-          units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi], dead_icp_names,
+          units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi], dead_icp_names, func_by_name,
         ) {
           Some(deps) => {
             triv_fis.push(fi)
@@ -3314,11 +3424,19 @@ fn wasm_index_live_units_p23(
   let live_f_hb : Array[Int] = []
   let live_f_ba : Array[Int] = []
   let live_f_bb : Array[Int] = []
+  let idempotent_init_names : Map[String, Bool] = Map([])
   fi = 0
   while fi < nf {
     if live_funcs[fi] {
+      let fname = raw_f_name[fi]
+      let u = units[raw_f_unit[fi]]
+      if wasm_is_compiler_init_consts_sym(fname) &&
+        wasm_is_void_zero_arg_hdr(u, raw_f_ha[fi], raw_f_hb[fi]) &&
+        wasm_has_init_consts_once_guard(u, raw_f_ba[fi], raw_f_bb[fi]) {
+        idempotent_init_names.set(fname, true)
+      }
       live_f_unit.push(raw_f_unit[fi])
-      live_f_name.push(raw_f_name[fi])
+      live_f_name.push(fname)
       live_f_exp.push(raw_f_exp[fi])
       live_f_ha.push(raw_f_ha[fi])
       live_f_hb.push(raw_f_hb[fi])
@@ -3357,6 +3475,7 @@ fn wasm_index_live_units_p23(
     raw_fn_aliases: raw_fn_aliases,
     raw_fn_alias_keys: raw_fn_alias_keys,
     dead_icp_names: dead_icp_names,
+    idempotent_init_names: idempotent_init_names,
     has_explicit_roots: has_explicit_roots,
   }
 }
@@ -18387,7 +18506,6 @@ pub struct WasmLayoutScanInput {
   internal_defs : WasmFMapInt
   data_addrs : WasmFMapInt
   custom_imp_names : WasmFMapInt
-  slot_is_init_consts : ImmArray[Bool]
   slot_ref : ImmArray[Int]
   slot_skip : ImmArray[Bool]
 }
@@ -19554,7 +19672,7 @@ fn wasm_layout_scan_body_common(
             if check_dead_icp && call_dst_ty == WASM_TY_VOID && raw_callee.length() > 1 && raw_callee.code_unit_at(0) == 36 {
               if wasm_skip_ws_range(ssa, lp + 1, rp) == rp {
                 let raw_csym = slice_str(raw_callee, 1, raw_callee.length())
-                if raw_csym.starts_with("pion_icp_") || raw_csym.ends_with("init_consts") {
+                if raw_csym.starts_with("pion_icp_") || wasm_is_compiler_init_consts_sym(raw_csym) {
                   let is_dead = if use_fmap {
                     wasm_fmap_int_contains(dead_icp_fmap, raw_csym)
                   } else {
@@ -19958,6 +20076,7 @@ fn wasm_stream_dedup_and_prepare(
       f_ba: ImmArray::from_array(idx_live.f_ba),
       f_bb: ImmArray::from_array(idx_live.f_bb),
       dead_icp: wasm_fmap_int_from_bool_map(idx_live.dead_icp_names),
+      idempotent_inits: wasm_fmap_int_from_bool_map(idx_live.idempotent_init_names),
     }
   } else {
     WasmLiveFuncIdx::{
@@ -19969,6 +20088,7 @@ fn wasm_stream_dedup_and_prepare(
       f_ba: ImmArray::new(),
       f_bb: ImmArray::new(),
       dead_icp: wasm_fmap_int_empty(),
+      idempotent_inits: wasm_fmap_int_empty(),
     }
   }
   let cfg_cache : Map[String, Array[Int]] = Map([])
@@ -22160,12 +22280,10 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       cki = cki + 1
     }
     let slot_skip : Array[Bool] = []
-    let slot_is_init_consts : Array[Bool] = []
     fi = 0
     while fi < n_funcs {
       let skip = stream.slot_is_extra[fi] || stream.outlined_overrides.contains(stream.slot_ref[fi])
       slot_skip.push(skip)
-      slot_is_init_consts.push(!skip && stream.f_names[fi].ends_with("init_consts"))
       fi = fi + 1
     }
     let l_chunks = (par_hooks.run_layout_scan)(
@@ -22176,7 +22294,6 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
         internal_defs: wasm_fmap_int_from_int_map(internal_def_set),
         data_addrs: pre_data_addrs,
         custom_imp_names: wasm_fmap_int_from_bool_map(custom_imp_b),
-        slot_is_init_consts: ImmArray::from_array(slot_is_init_consts),
         slot_ref: ImmArray::from_array(stream.slot_ref),
         slot_skip: ImmArray::from_array(slot_skip),
       },
@@ -24086,6 +24203,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
           f_ba: ImmArray::from_array(idx_live.f_ba),
           f_bb: ImmArray::from_array(idx_live.f_bb),
           dead_icp: wasm_fmap_int_from_bool_map(idx_live.dead_icp_names),
+          idempotent_inits: wasm_fmap_int_from_bool_map(idx_live.idempotent_init_names),
         }
       }
       let compile_aliases = if stream.units_imm.length() > 0 {
@@ -24225,6 +24343,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       f_ba: ImmArray::new(),
       f_bb: ImmArray::new(),
       dead_icp: wasm_fmap_int_empty(),
+      idempotent_inits: wasm_fmap_int_empty(),
     },
     aliases_fmap: wasm_fmap_str_empty(),
   }
@@ -24241,6 +24360,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     raw_fn_aliases: Map([]),
     raw_fn_alias_keys: [],
     dead_icp_names: Map([]),
+    idempotent_init_names: Map([]),
     has_explicit_roots: false,
   }
   on_stage("wasm_compile_func(n=" + user_code_bodies.length().to_string() + ")")
