@@ -598,6 +598,7 @@ pub struct Env {
   mut pat_bind_fresh : Bool
   mut branch_depth : Int
   mut uniq_repeat_depth : Int
+  mut uniq_last_recv_ty : Ty
   mut next_clo_once : Bool
 }
 
@@ -979,6 +980,7 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     pat_bind_fresh: false,
     branch_depth: 0,
     uniq_repeat_depth: 0,
+    uniq_last_recv_ty: TError,
     next_clo_once: false,
   }
 }
@@ -15070,6 +15072,9 @@ fn check_stmt(
             }
             TMap(kty, vty) => {
               let ity = check_expr(tc, env, idx, Some(kty))
+              if env.track_unique && (!uniq_ty_builtin_eq(kty) || !ty_is_pure_immut_send(tc, kty, [])) {
+                uniq_invalidate_place(env, obj)
+              }
               if !ty_compat(kty, ity) {
                 tc_err(
                   tc,
@@ -15263,6 +15268,9 @@ fn check_stmt(
             }
             TMap(kty, vty) => {
               let ity = check_expr(tc, env, idx, Some(kty))
+              if env.track_unique && (!uniq_ty_builtin_eq(kty) || !ty_is_pure_immut_send(tc, kty, [])) {
+                uniq_invalidate_place(env, obj)
+              }
               if !ty_compat(kty, ity) {
                 tc_err(
                   tc,
@@ -18025,6 +18033,9 @@ fn check_mut_place(tc : TypeChecker, env : Env, e : Expr, check_index : Bool) ->
               tc_add_edit(tc, text_edit_insert(b.decl_span, 4, "mut "))
             }
           }
+          if env.track_unique {
+            b.is_unique = false
+          }
           b.ty
         }
         None => {
@@ -18223,6 +18234,11 @@ fn check_call_arg(
           _ => ()
         }
         tc_record_ty(tc, env, arg, ty)
+        if env.track_unique {
+          let pf = ty_is_pure_immut_send(tc, ty, [])
+          env.last_expr_fresh = pf
+          env.children_all_fresh = env.children_all_fresh && pf
+        }
         ty
       } else {
         tc_err(
@@ -19746,6 +19762,7 @@ fn make_default_arg_env(
     pat_bind_fresh: false,
     branch_depth: 0,
     uniq_repeat_depth: 0,
+    uniq_last_recv_ty: TError,
     next_clo_once: false,
   }
 }
@@ -27390,6 +27407,15 @@ fn uniq_exprs_mention_ident(es : Array[Expr], target : String) -> Bool {
 }
 
 ///|
+fn uniq_ty_builtin_eq(t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar
+    | TString | TStrView | TBytes | TBytesView | TImmBytes | TImmBytesView | TUnit | TPtr => true
+    _ => false
+  }
+}
+
+///|
 fn uniq_method_preserves_recv(
   tc : TypeChecker,
   env : Env,
@@ -27400,43 +27426,97 @@ fn uniq_method_preserves_recv(
   last_arg_fresh : Bool,
   last_arg_pure_send_clo : Bool,
 ) -> Bool {
+  // Fail-closed: only built-in runtime methods (exact names handled by check_method_call)
+  // that execute zero user code (no user traits/callbacks) and cannot alias the receiver
+  // or escape its `!Send` elements preserve receiver uniqueness.
+  let safe_last_fresh = last_arg_fresh && args.length() > 0 && (match args[args.length() - 1] {
+    ENamedArg(_, _, _, _) => false
+    _ => true
+  })
   match rty {
-    TBytes =>
-      return mname != "as_view" && mname != "view" && mname != "subview"
-    TStringBuilder => return true
     TMutex(_) =>
       return (mname == "with_lock" || mname == "update") &&
-        is_send_ty(tc, ret_ty, []) &&
+        ty_is_pure_immut_send(tc, ret_ty, []) &&
         last_arg_pure_send_clo
     TChannel(et) => {
-      if mname == "send" || mname == "try_send" {
-        return is_send_ty(tc, et, []) || last_arg_fresh
+      if mname == "send" {
+        return is_send_ty(tc, et, []) || safe_last_fresh
       }
-      if mname == "close" || mname == "is_closed" || mname == "len" || mname == "length" {
+      if mname == "close" {
         return true
       }
-      return is_send_ty(tc, ret_ty, [])
+      if mname == "recv" || mname == "try_recv" || mname == "try_drain" || mname == "recv_timeout" {
+        return ty_is_pure_immut_send(tc, et, [])
+      }
+      return false
     }
-    TArray(et) | TFixedArray(et) | TMap(_, et) => {
+    TBytes =>
+      return mname == "length" || mname == "is_empty" ||
+        mname == "slice" || mname == "concat" || mname == "to_string" ||
+        mname == "to_imm" || mname == "take_imm" || mname == "blit_to" ||
+        mname == "copy_from_string" ||
+        (match bytes_read_ret_ty(mname) { Some(_) => true; None => false })
+    TStringBuilder =>
+      return mname == "length" || mname == "reset" ||
+        mname == "write_string" || mname == "write_substring" ||
+        mname == "write_byte" || mname == "write_char" ||
+        mname == "write_bytes" || mname == "write_builder" ||
+        mname == "to_string" || mname == "to_bytes" ||
+        mname == "take_bytes" || mname == "take_imm_bytes"
+    TArray(et) => {
       if mname == "length" || mname == "is_empty" || mname == "clear" ||
-        mname == "truncate" || mname == "reverse" || mname == "swap" || mname == "sort" ||
-        mname == "contains" || mname == "contains_key" || mname == "keys" {
+        mname == "truncate" || mname == "reverse" || mname == "swap" || mname == "join" {
         return true
       }
-      if mname == "push" || mname == "set" || mname == "insert" || mname == "fill" {
-        return is_send_ty(tc, et, []) || last_arg_fresh
+      if mname == "contains" || mname == "sort" {
+        return uniq_ty_builtin_eq(et)
       }
-      if mname == "get" || mname == "first" || mname == "last" || mname == "pop" ||
-        mname == "remove" || mname == "swap_remove" || mname == "copy" ||
-        mname == "slice" || mname == "values" || mname == "to_array" ||
-        mname == "extend" || mname == "blit_to" || mname == "to_imm" || mname == "take_imm" {
-        return is_send_ty(tc, et, [])
+      if mname == "push" {
+        return is_send_ty(tc, et, []) || safe_last_fresh
+      }
+      if mname == "pop" || mname == "copy" || mname == "extend" ||
+        mname == "to_imm" || mname == "take_imm" {
+        return ty_is_pure_immut_send(tc, et, [])
+      }
+      return false
+    }
+    TFixedArray(et) => {
+      if mname == "length" || mname == "swap" {
+        return true
+      }
+      if mname == "contains" {
+        return uniq_ty_builtin_eq(et)
+      }
+      if mname == "fill" {
+        return is_send_ty(tc, et, []) || safe_last_fresh
+      }
+      if mname == "copy" || mname == "to_imm" || mname == "blit_to" {
+        return ty_is_pure_immut_send(tc, et, [])
+      }
+      return false
+    }
+    TMap(kt, et) => {
+      if mname == "length" || mname == "clear" {
+        return true
+      }
+      if !uniq_ty_builtin_eq(kt) || !ty_is_pure_immut_send(tc, kt, []) {
+        return false
+      }
+      if mname == "contains" || mname == "keys" {
+        return true
+      }
+      if mname == "set" {
+        return is_send_ty(tc, et, []) || safe_last_fresh
+      }
+      if mname == "get" || mname == "remove" || mname == "copy" {
+        return ty_is_pure_immut_send(tc, et, [])
       }
       return false
     }
     _ => ()
   }
-  if !ty_is_pure_immut_send(tc, ret_ty, []) || is_mutex_inner_send(tc, rty, []) {
+  // Opaque immutable-Ptr OS/FFI handles (no mutable fields, no RC buffers) called with pure-Send args.
+  if !uniq_ty_is_opaque_ptr_handle(tc, rty) || !ty_is_pure_immut_send(tc, ret_ty, []) {
     return false
   }
   let mut i = 0
@@ -27543,18 +27623,17 @@ fn uniq_call_preserves_arg(
         cname == "simd_dot_i8_bytes" ||
         cname == "simd_matvec_i8_bytes_f32" ||
         cname == "physical_equal" ||
-        cname == "ignore" ||
-        cname == "println" ||
-        cname == "io_println" ||
-        cname == "io_eprintln" ||
-        cname == "debug_assert" {
+        cname == "ignore" {
         return true
       }
     _ => ()
   }
+  if !uniq_ty_is_opaque_ptr_handle(tc, arg_ty) {
+    return false
+  }
   let ret_ok = ty_is_pure_immut_send(tc, ret_ty, []) ||
-    (uniq_ty_is_opaque_ptr_handle(tc, arg_ty) && uniq_ty_no_ptr_or_opaque(tc, ret_ty, []))
-  if !ret_ok || is_mutex_inner_send(tc, arg_ty, []) {
+    uniq_ty_no_ptr_or_opaque(tc, ret_ty, [])
+  if !ret_ok {
     return false
   }
   let mut i = 0
@@ -27572,7 +27651,7 @@ fn uniq_tys_non_send_count(tc : TypeChecker, tys : Array[Ty]) -> Int {
   let mut cnt = 0
   let mut i = 0
   while i < tys.length() {
-    if !is_send_ty(tc, tys[i], []) {
+    if !ty_is_pure_immut_send(tc, tys[i], []) {
       cnt = cnt + 1
     }
     i = i + 1
@@ -27624,25 +27703,28 @@ fn uniq_call_returns_fresh(
   if ty_is_pure_immut_send(tc, ret_ty, []) {
     return true
   }
-  if children_fresh {
-    return true
-  }
-  // Allow top-level factory functions taking an opaque OS/FFI handle (e.g. `tls_accept(world, listener)`)
-  // to return a distinct fresh non-closure handle type (e.g. `Result[TlsConn, String]`).
   let is_direct_fn = match callee {
     EIdent(name, _) =>
       match env_lookup(env, name) {
-        None => true
+        None => !tc.consts.contains(name)
         Some(_) => false
       }
     EPath(_, _, _) => true
     _ => false
   }
+  if !is_direct_fn {
+    return false
+  }
+  if children_fresh {
+    return true
+  }
+  // Allow top-level factory functions taking an opaque OS/FFI handle (e.g. `tls_accept(world, listener)`)
+  // to return a distinct fresh non-closure handle type (e.g. `Result[TlsConn, String]`).
   let ret_is_fn = match ret_ty {
     TFn(_, _) => true
     _ => false
   }
-  if !is_direct_fn || ret_is_fn {
+  if ret_is_fn {
     return false
   }
   let ret_s = ty_to_string(ret_ty)
@@ -27811,12 +27893,22 @@ fn check_expr(
         let (ln, lu) = uniq_save_ident(env, l)
         let (rn, ru) = uniq_save_ident(env, r)
         if ln.length() > 0 && !uniq_expr_mentions_ident(r, ln) {
-          u_saved_name = ln
-          u_saved_u = lu
+          match env_lookup(env, ln) {
+            Some(lb) if uniq_ty_builtin_eq(lb.ty) => {
+              u_saved_name = ln
+              u_saved_u = lu
+            }
+            _ => ()
+          }
         }
         if rn.length() > 0 && !uniq_expr_mentions_ident(l, rn) {
-          u_saved_r_name = rn
-          u_saved_r_u = ru
+          match env_lookup(env, rn) {
+            Some(rb) if uniq_ty_builtin_eq(rb.ty) => {
+              u_saved_r_name = rn
+              u_saved_r_u = ru
+            }
+            _ => ()
+          }
         }
       }
       _ => ()
@@ -27858,7 +27950,19 @@ fn check_expr(
       }
       EIndex(obj, _, _) => {
         let send_e = ty_is_pure_immut_send(tc, ty, [])
-        if send_e {
+        let idx_safe = if send_e && u_saved_name.length() > 0 {
+          match env_lookup(env, u_saved_name) {
+            Some(ob) =>
+              match ob.ty {
+                TMap(kt, _) => uniq_ty_builtin_eq(kt)
+                _ => true
+              }
+            None => false
+          }
+        } else {
+          false
+        }
+        if idx_safe {
           uniq_restore_ident(env, u_saved_name, u_saved_u)
         } else {
           match obj {
@@ -27883,8 +27987,14 @@ fn check_expr(
         let non_fresh_m = mname == "as_view" || mname == "view" || mname == "subview" ||
           mname == "get" || mname == "first" || mname == "last" || mname == "pop" ||
           mname == "remove" || mname == "swap_remove" || mname == "lock"
-        let copy_m = mname == "copy" || mname == "slice" || mname == "to_array" ||
-          mname == "values" || mname == "clone"
+        let builtin_copy_recv = match env.uniq_last_recv_ty {
+          TBytes | TBytesView | TImmBytes | TImmBytesView | TStringBuilder | TArray(_)
+          | TFixedArray(_) | TImmArray(_) | TMap(_, _) => true
+          _ => false
+        }
+        let copy_m = builtin_copy_recv && (mname == "copy" || mname == "slice" ||
+          mname == "concat" || mname == "to_array" || mname == "to_bytes" ||
+          mname == "take_bytes")
         env.last_expr_fresh = if ty_is_pure_immut_send(tc, ty, []) {
           true
         } else if non_fresh_m {
@@ -27940,7 +28050,7 @@ fn check_expr(
           uniq_restore_ident(env, u_saved_name, u_saved_u)
           uniq_restore_ident(env, u_saved_r_name, u_saved_r_u)
         }
-        env.last_expr_fresh = true
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
       }
       EClosure(_, _, _, _) => {
         let mut ci = 0
@@ -27952,14 +28062,23 @@ fn check_expr(
         env.last_expr_pure_send_clo = u_clo_pure_send
         env.last_expr_fresh = u_clo_all_owned
       }
-      EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _) =>
+      EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _)
+      | EUnary(_, _, _) | EAs(_, _, _) | ETry(_, _) | ENamedArg(_, _, _, _) =>
         env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
+      EMutArg(place, _) => {
+        uniq_invalidate_place(env, place)
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
+      }
       EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => ()
       EPath(_, _, _) => {
         env.last_expr_pure_send_clo = match ty { TFn(_, _) => true; _ => false }
         env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
       }
-      _ => env.last_expr_fresh = true
+      EInt(_, _) | EInt64(_, _) | EUInt(_, _) | EUInt64(_, _) | EDouble(_, _) | EFloat(_, _)
+      | EBool(_, _) | EByte(_, _) | EChar(_, _) | EString(_, _) | EInterp(_, _)
+      | EIs(_, _, _) | ESpawn(_, _, _) | EUnit(_) =>
+        env.last_expr_fresh = true
+      _ => env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
     }
     env.children_all_fresh = u_parent_children_fresh && env.last_expr_fresh
   }
@@ -31232,6 +31351,7 @@ fn check_expr_inner(
         }
         check_mut_call_aliasing(tc, all_args, muts, method_name)
       }
+      env.uniq_last_recv_ty = oty
       rty
     }
     EIndex(obj, idx, sp) => {

@@ -1094,6 +1094,132 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
   let (rc_ok, rc_js, _) = check_one(repeatable_clo_move)
   assert_true(!rc_ok && rc_js.contains("E_NOT_SEND"), rc_js)
 
+  // R3 adversarial regressions: Mutex inside destructuring, custom Eq ==, Array::contains custom Eq.
+  let g1_tuple_mutex =
+    #|fn dup() -> (Bytes, Mutex[Bytes]) { let t = Bytes::new(8); (t, Mutex::new(t)) }
+    #|pub fn f(w : World) -> Unit {
+    #|  let (a, m) = dup()
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move a; z[0] = (1).to_byte() })
+    #|    let _ = m.with_lock(fn(v : Bytes) -> Int { v[0].to_int() })
+    #|  })
+    #|}
+  let (g1_ok, g1_js, _) = check_one(g1_tuple_mutex)
+  assert_true(!g1_ok && g1_js.contains("E_NOT_SEND"), g1_js)
+
+  let g2_enum_mutex =
+    #|enum PairM { Two(Bytes, Mutex[Bytes]) }
+    #|fn dup() -> PairM { let t = Bytes::new(8); PairM::Two(t, Mutex::new(t)) }
+    #|pub fn f(w : World) -> Unit {
+    #|  match dup() {
+    #|    Two(a, m) => {
+    #|      scope(w, fn(s : Scope) -> Unit {
+    #|        spawn(s, fn() -> Unit { let z = move a; z[0] = (1).to_byte() })
+    #|        let _ = m.with_lock(fn(v : Bytes) -> Int { v[0].to_int() })
+    #|      })
+    #|    }
+    #|  }
+    #|}
+  let (g2_ok, g2_js, _) = check_one(g2_enum_mutex)
+  assert_true(!g2_ok && g2_js.contains("E_NOT_SEND"), g2_js)
+
+  let g6_custom_eq =
+    #|struct EqLeak { buf : Bytes, log : Array[Bytes] }
+    #|impl Eq for EqLeak {
+    #|  fn equal(a : EqLeak, b : EqLeak) -> Bool { a.log.push(b.buf); true }
+    #|}
+    #|pub fn f(w : World) -> Unit {
+    #|  let a = EqLeak::{ buf: Bytes::new(8), log: [] }
+    #|  let b = EqLeak::{ buf: Bytes::new(8), log: [] }
+    #|  let _ = a == b
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move b; z.buf[0] = (1).to_byte() })
+    #|    let _ = a.log[0][0]
+    #|  })
+    #|}
+  let (g6_ok, g6_js, _) = check_one(g6_custom_eq)
+  assert_true(!g6_ok && g6_js.contains("E_NOT_SEND"), g6_js)
+
+  let g7_contains_eq =
+    #|struct EqLeak2 { buf : Bytes, log : Array[Bytes] }
+    #|impl Eq for EqLeak2 {
+    #|  fn equal(a : EqLeak2, b : EqLeak2) -> Bool { a.log.push(b.buf); true }
+    #|}
+    #|pub fn f(w : World) -> Unit {
+    #|  let arr : Array[EqLeak2] = [EqLeak2::{ buf: Bytes::new(8), log: [] }]
+    #|  let p = EqLeak2::{ buf: Bytes::new(8), log: [] }
+    #|  let _ = arr.contains(p)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move arr; z[0].log[0][0] = (1).to_byte() })
+    #|    let _ = p.buf[0]
+    #|  })
+    #|}
+  let (g7_ok, g7_js, _) = check_one(g7_contains_eq)
+  assert_true(!g7_ok && g7_js.contains("E_NOT_SEND"), g7_js)
+
+  // R3 fail-closed self-audit regressions: user `.copy()`, `ETry` (`?`), `EMutArg` (`mut`), `ENamedArg`.
+  let s1_user_copy =
+    #|struct Holder { buf : Bytes }
+    #|fn Holder::copy(self : Holder) -> Bytes { self.buf }
+    #|pub fn f(w : World) -> Unit {
+    #|  let h = Holder::{ buf: Bytes::new(8) }
+    #|  let alias = h.copy()
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move alias; z[0] = (1).to_byte() })
+    #|    let _ = h.buf[0]
+    #|  })
+    #|}
+  let (s1_ok, s1_js, _) = check_one(s1_user_copy)
+  assert_true(!s1_ok && s1_js.contains("E_NOT_SEND"), s1_js)
+
+  let s2_try_alias =
+    #|fn unwrap_alias(b : Bytes) -> Result[Bytes, String] {
+    #|  let res : Result[Bytes, String] = Ok(b)
+    #|  let x = res?
+    #|  Ok(x)
+    #|}
+    #|pub fn f(w : World) -> Result[Unit, String] {
+    #|  let b = Bytes::new(8)
+    #|  let res : Result[Bytes, String] = Ok(b)
+    #|  let alias = res?
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move alias; z[0] = (1).to_byte() })
+    #|    let _ = b[0]
+    #|  })
+    #|  let _ = unwrap_alias(b)
+    #|  Ok(())
+    #|}
+  let (s2_ok, s2_js, _) = check_one(s2_try_alias)
+  assert_true(!s2_ok && s2_js.contains("E_NOT_SEND"), s2_js)
+
+  let s3_mut_arg =
+    #|fn alias_via_mut(mut b : Bytes, log : Array[Bytes]) -> Unit { log.push(b) }
+    #|pub fn f(w : World) -> Unit {
+    #|  let mut b = Bytes::new(8)
+    #|  let log : Array[Bytes] = []
+    #|  alias_via_mut(mut b, log)
+    #|  let t = move b
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move t; z[0] = (1).to_byte() })
+    #|    let _ = log[0][0]
+    #|  })
+    #|}
+  let (s3_ok, s3_js, _) = check_one(s3_mut_arg)
+  assert_true(!s3_ok && s3_js.contains("E_NOT_SEND"), s3_js)
+
+  let s4_named_arg =
+    #|fn id_named(buf~ : Bytes) -> Bytes { buf }
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(8)
+    #|  let alias = id_named(buf=b)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move alias; z[0] = (1).to_byte() })
+    #|    let _ = b[0]
+    #|  })
+    #|}
+  let (s4_ok, s4_js, _) = check_one(s4_named_arg)
+  assert_true(!s4_ok && s4_js.contains("E_NOT_SEND"), s4_js)
+
   // 6. Valid unique `move` patterns MUST stay accepted (fresh containers, Send reads, non-escaping Ptr/IO, generic TParam, single-!Send tuple).
   let ok_unique =
     #|struct Boxed { mut count : Int, buf : Bytes }
