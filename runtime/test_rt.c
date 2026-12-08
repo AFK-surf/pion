@@ -7974,6 +7974,78 @@ static void test_bytes_new_zero_page_and_dirty_recycle(void) {
 #endif
 }
 
+static void test_arr_new_zero_flag(void) {
+    const int32_t ZFLAG = 0x40000000;
+    /* 1. cap <= 0 with zero flag must stay empty (len == 0, cap == 0, data == NULL). */
+    PionArray *a0 = (PionArray *)pion_arr_new(0, 4 | ZFLAG);
+    assert(a0->len == 0 && a0->cap == 0 && a0->data == NULL && a0->elem_stride == 4 && a0->elem_is_obj == 0);
+    pion_rc_dec(a0);
+    PionArray *aneg = (PionArray *)pion_arr_new(-7, 0 | ZFLAG);
+    assert(aneg->len == 0 && aneg->cap == 0 && aneg->data == NULL && aneg->elem_stride == 0 && aneg->elem_is_obj == 0);
+    pion_rc_dec(aneg);
+
+    /* 2. Small (slab), medium (<= 256 KiB), and large (> 256 KiB) dirty-recycle zeroing
+     *    for 1B (flags=2), 4B (flags=4), 8B (flags=0), and 16B flat POD (flags=16). */
+    const int32_t flag_cases[4] = { 2, 4, 0, 16 };
+    const size_t strides[4] = { 1, 4, 8, 16 };
+    const int64_t caps[3] = { 17, 4096, 131072 }; /* small, med, large (>256 KiB for 4B/8B/16B) */
+    for (int fi = 0; fi < 4; fi++) {
+        for (int ci = 0; ci < 3; ci++) {
+            int64_t cap = caps[ci];
+            if (fi == 0 && ci == 2) cap = 524288; /* > 256 KiB for 1B stride too */
+            size_t nbytes = (size_t)cap * strides[fi];
+            PionArray *dirty = (PionArray *)pion_arr_new(cap, flag_cases[fi]);
+            assert(dirty->len == 0 && dirty->cap == cap && dirty->data != NULL);
+            memset(dirty->data, 0xA5, nbytes);
+            dirty->len = cap;
+            pion_rc_dec(dirty);
+
+            PionArray *z = (PionArray *)pion_arr_new(cap, flag_cases[fi] | ZFLAG);
+            assert(z->len == cap && z->cap == cap && z->data != NULL);
+            assert(z->elem_is_obj == 0);
+            int32_t exp_stride = (flag_cases[fi] == 2) ? 1 : (flag_cases[fi] > 2 ? flag_cases[fi] : 0);
+            assert(z->elem_stride == exp_stride);
+            assert_all_zero_bytes((const uint8_t *)z->data, nbytes);
+            pion_rc_dec(z);
+        }
+    }
+
+    /* 3. Fresh 64 MiB 4B array (16M Ints) must stay on lazy OS zero pages (< 8 MiB RSS delta). */
+    pion_rt_trim();
+    const int64_t big16m = 16 * 1024 * 1024;
+    const size_t big64 = (size_t)big16m * 4u;
+#if defined(__APPLE__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t fp0 = pion_test_apple_phys_footprint();
+#elif defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t rss0 = pion_test_linux_rss_bytes();
+#endif
+    PionArray *a64 = (PionArray *)pion_arr_new(big16m, 4 | ZFLAG);
+    assert(a64->len == big16m && a64->cap == big16m && a64->elem_stride == 4 && a64->elem_is_obj == 0);
+    const uint8_t *bp = (const uint8_t *)a64->data;
+    for (size_t off = 0; off < big64; off += (1u << 20)) {
+        assert(bp[off] == 0);
+    }
+    assert(bp[big64 - 1u] == 0);
+#if defined(__APPLE__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t fp1 = pion_test_apple_phys_footprint();
+    uint64_t delta64 = fp1 > fp0 ? (fp1 - fp0) : 0;
+    assert(delta64 < (8ULL << 20));
+    pion_rc_dec(a64);
+    printf("[PASS] arr_new_zero_flag (64 MiB lazy zero-page footprint delta=%.2f MiB)\n",
+           (double)delta64 / (1024.0 * 1024.0));
+#elif defined(__linux__) && !defined(PION_TEST_HAS_SAN)
+    uint64_t rss1 = pion_test_linux_rss_bytes();
+    uint64_t delta64 = rss1 > rss0 ? (rss1 - rss0) : 0;
+    assert(delta64 < (8ULL << 20));
+    pion_rc_dec(a64);
+    printf("[PASS] arr_new_zero_flag (64 MiB lazy zero-page RSS delta=%.2f MiB)\n",
+           (double)delta64 / (1024.0 * 1024.0));
+#else
+    pion_rc_dec(a64);
+    printf("[PASS] arr_new_zero_flag\n");
+#endif
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -8064,6 +8136,7 @@ int main(int argc, char **argv) {
     test_mt_slab_exit_handoff();
     test_large_vm_reclaim_and_mt(argc, argv);
     test_bytes_new_zero_page_and_dirty_recycle();
+    test_arr_new_zero_flag();
 
     if (run_bench) {
         run_slab_bench();

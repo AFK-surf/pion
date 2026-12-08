@@ -2922,6 +2922,8 @@ static PION_NOINLINE PION_MINSIZE void pion_arr_grow(PionArray *a) {
 }
 
 PION_HOT void *pion_arr_new(int64_t cap, int32_t elem_flags) {
+    int zero = (elem_flags & 0x40000000) != 0;
+    elem_flags &= ~0x40000000;
     int32_t elem_stride = (elem_flags == 2) ? 1 : ((elem_flags > 2) ? (elem_flags & 0xFF) : 0);
     size_t stride = elem_stride ? (size_t)elem_stride : sizeof(int64_t);
     if (__builtin_expect(cap > PION_MAX_CONTAINER_LEN || (sizeof(size_t) < 8 && cap > 0 && (size_t)cap > SIZE_MAX / stride), 0)) {
@@ -2932,8 +2934,10 @@ PION_HOT void *pion_arr_new(int64_t cap, int32_t elem_flags) {
     a->elem_is_obj = (elem_flags > 2) ? (elem_flags >> 8) : ((elem_flags == 1) ? 1 : 0);
     a->elem_stride = elem_stride;
     if (cap > 0) {
-        a->data = (int64_t *)pion_slab_raw_alloc((size_t)cap * stride);
+        size_t nbytes = (size_t)cap * stride;
+        a->data = (int64_t *)(zero ? pion_slab_raw_alloc_zero(nbytes) : pion_slab_raw_alloc(nbytes));
         a->cap = cap;
+        if (zero) a->len = cap;
     } else {
         a->data = NULL;
         a->cap = 0;
