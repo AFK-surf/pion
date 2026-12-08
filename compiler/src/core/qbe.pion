@@ -116,7 +116,13 @@ pub struct QbeGen {
   enum_order : Array[String]
   const_order : Array[String]
   const_int_vals : Map[String, Int]
+  const_u32_vals : Map[String, Int64]
   const_i64_vals : Map[String, Int64]
+  const_u64_vals : Map[String, Int64]
+  const_f32_lits : Map[String, String]
+  const_f32_bits : Map[String, Int]
+  const_f64_lits : Map[String, String]
+  const_f64_bits : Map[String, Int64]
   const_bool_vals : Map[String, Bool]
   vmap_seen : Map[String, Bool]
   vmap_get_or_seen : Map[String, Bool]
@@ -10412,7 +10418,13 @@ fn qbe_new_for_target_name(
     enum_order: [],
     const_order: [],
     const_int_vals: Map([]),
+    const_u32_vals: Map([]),
     const_i64_vals: Map([]),
+    const_u64_vals: Map([]),
+    const_f32_lits: Map([]),
+    const_f32_bits: Map([]),
+    const_f64_lits: Map([]),
+    const_f64_bits: Map([]),
     const_bool_vals: Map([]),
     vmap_seen: Map([]),
     vmap_get_or_seen: Map([]),
@@ -12847,8 +12859,46 @@ fn qbe_i64_in_ty(v : Int64, cty : Ty) -> Option[Int] {
 }
 
 ///|
+fn qbe_eval_const_shift_rhs(
+  g : QbeGen,
+  tc : TypeChecker,
+  sp : Span,
+  r : Expr,
+  max_bits : Int,
+  depth : Int,
+) -> Option[Int] {
+  if tc.shift_rhs_infer.length() == 0 { return None }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L { return None }
+  let limit = max_bits.to_int64()
+  match tc.shift_rhs_infer.get(base) {
+    Some(TInt) =>
+      match qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1) {
+        Some(s) if s >= 0 && s < max_bits => Some(s)
+        _ => None
+      }
+    Some(TUInt) =>
+      match qbe_eval_const_u32_decl(g, tc, r, depth + 1) {
+        Some(u) if u >= 0L && u < limit => Some(u.to_int())
+        _ => None
+      }
+    Some(TInt64) =>
+      match qbe_eval_const_i64_decl(g, tc, r, false, depth + 1) {
+        Some(s64) if s64 >= 0L && s64 < limit => Some(s64.to_int())
+        _ => None
+      }
+    Some(TUInt64) =>
+      match qbe_eval_const_i64_decl(g, tc, r, true, depth + 1) {
+        Some(u64) if u64 >= 0L && u64 < limit => Some(u64.to_int())
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
 fn qbe_eval_const_i32_decl(g : QbeGen, tc : TypeChecker, e : Expr, cty : Ty, depth : Int) -> Option[Int] {
-  if depth > 16 { return None }
+  if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
   match e {
     EIdent(nm, _) =>
       match tc.consts.get(nm) {
@@ -12866,19 +12916,188 @@ fn qbe_eval_const_i32_decl(g : QbeGen, tc : TypeChecker, e : Expr, cty : Ty, dep
         Some(v) => Some(0 - v)
         None => None
       }
-    EBinary(op, l, r, _) if cty is TInt =>
-      match (qbe_eval_const_i32_decl(g, tc, l, TInt, depth + 1), qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1)) {
-        (Some(lv), Some(rv)) =>
-          if op == "+" { Some(lv + rv) }
-          else if op == "-" { Some(lv - rv) }
-          else if op == "*" { Some(lv * rv) }
-          else if op == "|" { Some(lv | rv) }
-          else if op == "&" { Some(lv & rv) }
-          else if op == "^" { Some(lv ^ rv) }
-          else if op == "<<" && rv >= 0 && rv < 32 { Some(lv << rv) }
-          else if op == ">>" && rv >= 0 && rv < 32 { Some(lv >> rv) }
-          else { None }
-        _ => None
+    EBinary(op, l, r, sp) if cty is TInt =>
+      if op == "<<" || op == ">>" {
+        match (qbe_eval_const_i32_decl(g, tc, l, TInt, depth + 1), qbe_eval_const_shift_rhs(g, tc, sp, r, 32, depth)) {
+          (Some(lv), Some(rv)) => if op == "<<" { Some(lv << rv) } else { Some(lv >> rv) }
+          _ => None
+        }
+      } else {
+        match (qbe_eval_const_i32_decl(g, tc, l, TInt, depth + 1), qbe_eval_const_i32_decl(g, tc, r, TInt, depth + 1)) {
+          (Some(lv), Some(rv)) =>
+            if op == "+" { Some(lv + rv) }
+            else if op == "-" { Some(lv - rv) }
+            else if op == "*" { Some(lv * rv) }
+            else if op == "|" { Some(lv | rv) }
+            else if op == "&" { Some(lv & rv) }
+            else if op == "^" { Some(lv ^ rv) }
+            else { None }
+          _ => None
+        }
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_eval_const_u32_decl(g : QbeGen, tc : TypeChecker, e : Expr, depth : Int) -> Option[Int64] {
+  if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
+  match e {
+    EIdent(nm, _) if tc.consts.get(nm) is Some(TUInt) => g.const_u32_vals.get(nm)
+    EUInt(raw, _) | EInt(raw, _) => Some(qbe_parse_int64_lit(raw) & 4294967295L)
+    EBinary(op, l, r, sp) =>
+      if op == "<<" || op == ">>" {
+        match (qbe_eval_const_u32_decl(g, tc, l, depth + 1), qbe_eval_const_shift_rhs(g, tc, sp, r, 32, depth)) {
+          (Some(lv), Some(rv)) =>
+            if op == "<<" { Some((lv << rv) & 4294967295L) } else { Some(lv >> rv) }
+          _ => None
+        }
+      } else {
+        match (qbe_eval_const_u32_decl(g, tc, l, depth + 1), qbe_eval_const_u32_decl(g, tc, r, depth + 1)) {
+          (Some(lv), Some(rv)) =>
+            if op == "+" { Some((lv + rv) & 4294967295L) }
+            else if op == "-" { Some((lv - rv) & 4294967295L) }
+            else if op == "*" { Some((lv * rv) & 4294967295L) }
+            else if op == "|" { Some((lv | rv) & 4294967295L) }
+            else if op == "&" { Some((lv & rv) & 4294967295L) }
+            else if op == "^" { Some((lv ^ rv) & 4294967295L) }
+            else { None }
+          _ => None
+        }
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_eval_const_i64_decl(g : QbeGen, tc : TypeChecker, e : Expr, is_u64 : Bool, depth : Int) -> Option[Int64] {
+  if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
+  match e {
+    EIdent(nm, _) =>
+      if is_u64 {
+        if tc.consts.get(nm) is Some(TUInt64) { g.const_u64_vals.get(nm) } else { None }
+      } else if tc.consts.get(nm) is Some(TInt64) {
+        g.const_i64_vals.get(nm)
+      } else {
+        None
+      }
+    EUInt64(raw, _) | EInt(raw, _) if is_u64 => Some(qbe_parse_int64_lit(raw))
+    EInt64(raw, _) if !is_u64 => Some(qbe_parse_int64_lit(raw))
+    EUnary("-", EInt64(raw, _), _) if !is_u64 =>
+      Some(0L - qbe_parse_int64_lit(raw))
+    EUnary("-", inner, _) if !is_u64 =>
+      match qbe_eval_const_i64_decl(g, tc, inner, false, depth + 1) {
+        Some(v) => Some(0L - v)
+        None => None
+      }
+    EBinary(op, l, r, sp) =>
+      if op == "<<" || op == ">>" {
+        match (qbe_eval_const_i64_decl(g, tc, l, is_u64, depth + 1), qbe_eval_const_shift_rhs(g, tc, sp, r, 64, depth)) {
+          (Some(lv), Some(rv)) =>
+            if op == "<<" {
+              Some(lv << rv)
+            } else if is_u64 {
+              Some(if rv == 0 { lv } else { ((lv >> 1) & 9223372036854775807L) >> (rv - 1) })
+            } else {
+              Some(lv >> rv)
+            }
+          _ => None
+        }
+      } else {
+        match (qbe_eval_const_i64_decl(g, tc, l, is_u64, depth + 1), qbe_eval_const_i64_decl(g, tc, r, is_u64, depth + 1)) {
+          (Some(lv), Some(rv)) =>
+            if op == "+" { Some(lv + rv) }
+            else if op == "-" { Some(lv - rv) }
+            else if op == "*" { Some(lv * rv) }
+            else if op == "|" { Some(lv | rv) }
+            else if op == "&" { Some(lv & rv) }
+            else if op == "^" { Some(lv ^ rv) }
+            else { None }
+          _ => None
+        }
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_neg_qbe_float_lit(s : String) -> Option[String] {
+  if s.starts_with("s_-") {
+    Some("s_" + slice_str(s, 3, s.length()))
+  } else if s.starts_with("s_") {
+    Some("s_-" + slice_str(s, 2, s.length()))
+  } else if s.starts_with("d_-") {
+    Some("d_" + slice_str(s, 3, s.length()))
+  } else if s.starts_with("d_") {
+    Some("d_-" + slice_str(s, 2, s.length()))
+  } else {
+    None
+  }
+}
+
+///|
+fn qbe_eval_const_f32_lit_decl(g : QbeGen, tc : TypeChecker, e : Expr, depth : Int) -> Option[String] {
+  if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
+  match e {
+    EFloat(raw, _) | EDouble(raw, _) => {
+      let c = qbe_clean_float_lit(raw)
+      if c.length() == 0 || c.starts_with("-") { None } else { Some("s_" + c) }
+    }
+    EIdent(nm, _) if tc.consts.get(nm) is Some(TFloat) => g.const_f32_lits.get(nm)
+    EUnary("-", inner, _) =>
+      match qbe_eval_const_f32_lit_decl(g, tc, inner, depth + 1) {
+        Some(s) => qbe_neg_qbe_float_lit(s)
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_eval_const_f32_bits_decl(g : QbeGen, tc : TypeChecker, e : Expr, depth : Int) -> Option[Int] {
+  if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
+  match e {
+    ECall(EPath(qual, "from_bits", _), args, _) if (qual == "Float" || qual == "Float32") && args.length() == 1 =>
+      qbe_eval_const_i32_decl(g, tc, args[0], TInt, depth + 1)
+    EIdent(nm, _) if tc.consts.get(nm) is Some(TFloat) => g.const_f32_bits.get(nm)
+    EUnary("-", inner, _) =>
+      match qbe_eval_const_f32_bits_decl(g, tc, inner, depth + 1) {
+        Some(bits) => Some(bits ^ (-2147483647 - 1))
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_eval_const_f64_lit_decl(g : QbeGen, tc : TypeChecker, e : Expr, depth : Int) -> Option[String] {
+  if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
+  match e {
+    EDouble(raw, _) => {
+      let c = qbe_clean_float_lit(raw)
+      if c.length() == 0 || c.starts_with("-") { None } else { Some("d_" + c) }
+    }
+    EIdent(nm, _) if tc.consts.get(nm) is Some(TDouble) => g.const_f64_lits.get(nm)
+    EUnary("-", inner, _) =>
+      match qbe_eval_const_f64_lit_decl(g, tc, inner, depth + 1) {
+        Some(s) => qbe_neg_qbe_float_lit(s)
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn qbe_eval_const_f64_bits_decl(g : QbeGen, tc : TypeChecker, e : Expr, depth : Int) -> Option[Int64] {
+  if depth > 16 || qbe_lookup_try_into_conv(g, expr_span(e)) is Some(_) { return None }
+  match e {
+    ECall(EPath("Double", "from_bits", _), args, _) if args.length() == 1 =>
+      qbe_eval_const_i64_decl(g, tc, args[0], false, depth + 1)
+    EIdent(nm, _) if tc.consts.get(nm) is Some(TDouble) => g.const_f64_bits.get(nm)
+    EUnary("-", inner, _) =>
+      match qbe_eval_const_f64_bits_decl(g, tc, inner, depth + 1) {
+        Some(bits) => Some(bits ^ (-9223372036854775807L - 1L))
+        None => None
       }
     _ => None
   }
@@ -12886,21 +13105,51 @@ fn qbe_eval_const_i32_decl(g : QbeGen, tc : TypeChecker, e : Expr, cty : Ty, dep
 
 ///|
 fn qbe_record_scalar_const_one(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty : Ty) -> Unit {
+  if qbe_lookup_try_into_conv(g, expr_span(cd.value)) is Some(_) { return }
   match cty {
-    TInt | TByte | TChar | TInt8 | TUInt if !g.const_int_vals.contains(cd.name) =>
+    TInt | TByte | TChar | TInt8 if !g.const_int_vals.contains(cd.name) =>
       match qbe_eval_const_i32_decl(g, tc, cd.value, cty, 0) {
         Some(iv) => g.const_int_vals.set(cd.name, iv)
         None => ()
       }
-    TInt64 if !g.const_i64_vals.contains(cd.name) => {
-      let lv_opt = match cd.value {
-        EInt64(raw, _) | EInt(raw, _) => Some(qbe_parse_int64_lit(raw))
-        EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) => Some(0L - qbe_parse_int64_lit(raw))
-        EIdent(nm, _) if tc.consts.get(nm) is Some(TInt64) => g.const_i64_vals.get(nm)
-        _ => None
+    TUInt if !g.const_u32_vals.contains(cd.name) =>
+      match qbe_eval_const_u32_decl(g, tc, cd.value, 0) {
+        Some(uv) => {
+          g.const_u32_vals.set(cd.name, uv)
+          if uv >= 0L && uv <= 2147483647L && !g.const_int_vals.contains(cd.name) {
+            g.const_int_vals.set(cd.name, uv.to_int())
+          }
+        }
+        None => ()
       }
-      match lv_opt { Some(lv) => g.const_i64_vals.set(cd.name, lv); None => () }
-    }
+    TInt64 if !g.const_i64_vals.contains(cd.name) =>
+      match qbe_eval_const_i64_decl(g, tc, cd.value, false, 0) {
+        Some(lv) => g.const_i64_vals.set(cd.name, lv)
+        None => ()
+      }
+    TUInt64 if !g.const_u64_vals.contains(cd.name) =>
+      match qbe_eval_const_i64_decl(g, tc, cd.value, true, 0) {
+        Some(uv) => g.const_u64_vals.set(cd.name, uv)
+        None => ()
+      }
+    TFloat if !g.const_f32_lits.contains(cd.name) && !g.const_f32_bits.contains(cd.name) =>
+      match qbe_eval_const_f32_lit_decl(g, tc, cd.value, 0) {
+        Some(lit) => g.const_f32_lits.set(cd.name, lit)
+        None =>
+          match qbe_eval_const_f32_bits_decl(g, tc, cd.value, 0) {
+            Some(bits) => g.const_f32_bits.set(cd.name, bits)
+            None => ()
+          }
+      }
+    TDouble if !g.const_f64_lits.contains(cd.name) && !g.const_f64_bits.contains(cd.name) =>
+      match qbe_eval_const_f64_lit_decl(g, tc, cd.value, 0) {
+        Some(lit) => g.const_f64_lits.set(cd.name, lit)
+        None =>
+          match qbe_eval_const_f64_bits_decl(g, tc, cd.value, 0) {
+            Some(bits) => g.const_f64_bits.set(cd.name, bits)
+            None => ()
+          }
+      }
     TBool if !g.const_bool_vals.contains(cd.name) => {
       let bv_opt = match cd.value {
         EBool(b, _) => Some(b)
@@ -12910,6 +13159,74 @@ fn qbe_record_scalar_const_one(g : QbeGen, tc : TypeChecker, cd : ConstDecl, cty
       match bv_opt { Some(bv) => g.const_bool_vals.set(cd.name, bv); None => () }
     }
     _ => ()
+  }
+}
+
+///|
+fn qbe_try_emit_folded_const(g : QbeGen, cname : String, ty : Ty) -> Option[QbeVal] {
+  match ty {
+    TInt | TByte | TChar | TInt8 =>
+      match g.const_int_vals.get(cname) {
+        Some(iv) => Some(qval(iv.to_string(), ty))
+        None => None
+      }
+    TUInt =>
+      match g.const_u32_vals.get(cname) {
+        Some(uv) => Some(qval(uv.to_string(), TUInt))
+        None =>
+          match g.const_int_vals.get(cname) {
+            Some(iv) => Some(qval(iv.to_string(), TUInt))
+            None => None
+          }
+      }
+    TInt64 =>
+      match g.const_i64_vals.get(cname) {
+        Some(lv) => Some(qval(lv.to_string(), TInt64))
+        None => None
+      }
+    TUInt64 =>
+      match g.const_u64_vals.get(cname) {
+        Some(uv) => Some(qval(uv.to_string(), TUInt64))
+        None => None
+      }
+    TFloat =>
+      match g.const_f32_lits.get(cname) {
+        Some(lit) => Some(qval(lit, TFloat))
+        None =>
+          match g.const_f32_bits.get(cname) {
+            Some(bits) =>
+              if bits == 0 {
+                Some(qval("s_0.0", TFloat))
+              } else {
+                let r = qbe_tmp(g)
+                qbe_emit3(g, r, " =s cast ", bits.to_string())
+                Some(qval(r, TFloat))
+              }
+            None => None
+          }
+      }
+    TDouble =>
+      match g.const_f64_lits.get(cname) {
+        Some(lit) => Some(qval(lit, TDouble))
+        None =>
+          match g.const_f64_bits.get(cname) {
+            Some(bits) =>
+              if bits == 0L {
+                Some(qval("d_0.0", TDouble))
+              } else {
+                let r = qbe_tmp(g)
+                qbe_emit3(g, r, " =d cast ", bits.to_string())
+                Some(qval(r, TDouble))
+              }
+            None => None
+          }
+      }
+    TBool =>
+      match g.const_bool_vals.get(cname) {
+        Some(bv) => Some(qval(if bv { "1" } else { "0" }, TBool))
+        None => None
+      }
+    _ => None
   }
 }
 
@@ -21249,6 +21566,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
 
 ///|
 fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String {
+  if qbe_lookup_try_into_conv(g, expr_span(cd.value)) is Some(_) { return "" }
   match cty {
     TString =>
       match cd.value {
@@ -21269,24 +21587,32 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
         None => ""
       }
     TUInt =>
-      match g.const_int_vals.get(cd.name) {
-        Some(v) => if v == 0 { "z 8" } else { "l " + v.to_int64().to_string() }
+      match g.const_u32_vals.get(cd.name) {
+        Some(v) => if v == 0L { "z 8" } else { "l " + v.to_string() }
+        None =>
+          match g.const_int_vals.get(cd.name) {
+            Some(v) => if v == 0 { "z 8" } else { "l " + v.to_int64().to_string() }
+            None =>
+              match cd.value {
+                EUInt(raw, _) | EInt(raw, _) => {
+                  let v = qbe_parse_int64_lit(raw) & 4294967295L
+                  if v == 0L { "z 8" } else { "l " + v.to_string() }
+                }
+                _ => ""
+              }
+          }
+      }
+    TUInt64 =>
+      match g.const_u64_vals.get(cd.name) {
+        Some(v) => if v == 0L { "z 8" } else { "l " + v.to_string() }
         None =>
           match cd.value {
-            EUInt(raw, _) | EInt(raw, _) => {
-              let v = qbe_parse_int64_lit(raw) & 4294967295L
+            EUInt64(raw, _) | EInt64(raw, _) | EInt(raw, _) => {
+              let v = qbe_parse_int64_lit(raw)
               if v == 0L { "z 8" } else { "l " + v.to_string() }
             }
             _ => ""
           }
-      }
-    TUInt64 =>
-      match cd.value {
-        EUInt64(raw, _) | EInt64(raw, _) | EInt(raw, _) => {
-          let v = qbe_parse_int64_lit(raw)
-          if v == 0L { "z 8" } else { "l " + v.to_string() }
-        }
-        _ => ""
       }
     TBool =>
       match g.const_bool_vals.get(cd.name) {
@@ -21294,22 +21620,43 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
         None => ""
       }
     TDouble =>
-      match cd.value {
-        EDouble(raw, _) => "d d_" + qbe_clean_float_lit(raw)
-        EUnary("-", EDouble(raw, _), _) => {
-          let c = qbe_clean_float_lit(raw)
-          if c.starts_with("-") { "" } else { "d d_-" + c }
-        }
-        _ => ""
+      match g.const_f64_lits.get(cd.name) {
+        Some(lit) => "d " + lit
+        None =>
+          match g.const_f64_bits.get(cd.name) {
+            Some(bits) => if bits == 0L { "z 8" } else { "l " + bits.to_string() }
+            None =>
+              match cd.value {
+                EDouble(raw, _) => "d d_" + qbe_clean_float_lit(raw)
+                EUnary("-", EDouble(raw, _), _) => {
+                  let c = qbe_clean_float_lit(raw)
+                  if c.starts_with("-") { "" } else { "d d_-" + c }
+                }
+                _ => ""
+              }
+          }
       }
     TFloat =>
-      match cd.value {
-        EFloat(raw, _) | EDouble(raw, _) => "s s_" + qbe_clean_float_lit(raw) + ", z 4"
-        EUnary("-", EFloat(raw, _), _) | EUnary("-", EDouble(raw, _), _) => {
-          let c = qbe_clean_float_lit(raw)
-          if c.starts_with("-") { "" } else { "s s_-" + c + ", z 4" }
-        }
-        _ => ""
+      match g.const_f32_lits.get(cd.name) {
+        Some(lit) => "s " + lit + ", z 4"
+        None =>
+          match g.const_f32_bits.get(cd.name) {
+            Some(bits) =>
+              if bits == 0 {
+                "z 8"
+              } else {
+                "w " + (bits.to_int64() & 4294967295L).to_string() + ", z 4"
+              }
+            None =>
+              match cd.value {
+                EFloat(raw, _) | EDouble(raw, _) => "s s_" + qbe_clean_float_lit(raw) + ", z 4"
+                EUnary("-", EFloat(raw, _), _) | EUnary("-", EDouble(raw, _), _) => {
+                  let c = qbe_clean_float_lit(raw)
+                  if c.starts_with("-") { "" } else { "s s_-" + c + ", z 4" }
+                }
+                _ => ""
+              }
+          }
       }
     TUnit =>
       match cd.value {

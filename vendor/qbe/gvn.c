@@ -37,30 +37,56 @@ ieq(Ins *ia, Ins *ib)
 	return 0;
 }
 
-static Ins **gvntbl;
+typedef struct GvnEnt GvnEnt;
+struct GvnEnt {
+	Ins *ins;
+	Ins *loc;
+};
+
+static GvnEnt *gvntbl;
 static uint gvntbln;
 
+static int
+gvnmergeok(Fn *fn, Blk *b, Blk *b1)
+{
+	Blk *d;
+
+	if (dom(b1, b) || dom(b, b1))
+		return 1;
+	d = b->idom;
+	return d && d == b1->idom && d->jmp.type == Jjnz
+		&& ((d->s1 == b && d->s2 == b1) || (d->s1 == b1 && d->s2 == b));
+}
+
 static Ins *
-gvndup(Ins *i, int insert)
+gvndup(Fn *fn, Blk *b, Ins *i)
 {
 	uint idx;
-	Ins *ii;
+	GvnEnt *e;
 
 	idx = ihash(i) % gvntbln;
 	for (;;) {
-		ii = gvntbl[idx];
-		if (!ii)
-			break;
-		if (ieq(i, ii))
-			return ii;
+		e = &gvntbl[idx];
+		if (!e->ins) {
+			e->ins = i;
+			e->loc = 0;
+			fn->tmp[i->to.val].visit = 1;
+			return 0;
+		}
+		if (ieq(i, e->ins)) {
+			if (gvnmergeok(fn, b, fn->rpo[fn->tmp[e->ins->to.val].bid]))
+				return e->ins;
+			if (e->loc && gvnmergeok(fn, b, fn->rpo[fn->tmp[e->loc->to.val].bid]))
+				return e->loc;
+			e->loc = i;
+			fn->tmp[i->to.val].visit = 1;
+			return 0;
+		}
 
 		idx++;
 		if (gvntbln <= idx)
 			idx = 0;
 	}
-	if (insert)
-		gvntbl[idx] = i;
-	return 0;
 }
 
 static void
@@ -321,15 +347,8 @@ dedupins(Fn *fn, Blk *b, Ins *i)
 		killins(fn, i, r);
 		return;
 	}
-	i1 = gvndup(i, 1);
+	i1 = gvndup(fn, b, i);
 	if (i1) {
-		Blk *b1 = fn->rpo[fn->tmp[i1->to.val].bid];
-		if (!dom(b1, b) && !dom(b, b1)) {
-			Blk *d;
-			for (d = b->idom; d; d = d->idom)
-				if (d->jmp.type == Jjtbl && dom(d, b1))
-					return;
-		}
 		killins(fn, i, i1->to);
 		return;
 	}
@@ -554,8 +573,9 @@ rebuildcfg(Fn *fn)
 		/* blk unreachable after GVN */
 		assert(b != s);
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
-			if (!optab[i->op].pinned)
-			if (gvndup(i, 0) == i)
+			if (!optab[i->op].pinned
+			&& rtype(i->to) == RTmp
+			&& fn->tmp[i->to.val].visit)
 				addins(&s->ins, &s->nins, i);
 	}
 	free(rpo);
@@ -586,13 +606,15 @@ gvn(Fn *fn)
 	filluse(fn);
 	ssacheck(fn);
 
+	for (n=0; n<(uint)fn->ntmp; n++)
+		fn->tmp[n].visit = 0;
 	nins = 0;
 	for (b=fn->start; b; b=b->link) {
 		b->visit = 0;
 		nins += b->nins;
 	}
 
-	gvntbln = nins + nins/2;
+	gvntbln = nins + nins/2 + 1;
 	gvntbl = emalloc(gvntbln * sizeof gvntbl[0]);
 	for (n=0; n<fn->nblk; n++) {
 		b = fn->rpo[n];
