@@ -36548,27 +36548,140 @@ pub fn check_source_files_with_imports_mapped(
 }
 
 ///|
+fn tc_decl_start_line(d : Decl) -> Int {
+  match d {
+    DStruct(sd) => sd.span.line
+    DEnum(ed) => ed.span.line
+    DFn(fd) => fd.span.line
+    DExternFn(ef) => ef.span.line
+    DTrait(td) => td.span.line
+    DImpl(id) => id.span.line
+    DConst(cd) => cd.span.line
+    DTest(td) => td.span.line
+  }
+}
+
+///|
 /// Appends type-checker diagnostics onto `all_diags`, suppressing noisy
-/// cascading type errors on files that already reported `E_PARSE` syntax
-/// errors (recoverable `E_FOREIGN_SYNTAX` / `E_UNKNOWN_ATTRIBUTE` files keep
-/// full type-checking diagnostics and `--fix` edits).
+/// cascading type errors within the enclosing top-level declaration line range
+/// of each `E_PARSE` syntax error. Unaffected sibling declarations in the same
+/// file, clean sibling files, and recoverable `E_HABIT_*` diagnostics keep full
+/// type-checking diagnostics and `--fix` edits.
 fn tc_append_non_parse_diags(
+  pkg : Package,
   all_diags : Array[Diagnostic],
   tc_diags : Array[Diagnostic],
 ) -> Unit {
-  let parse_files : Map[String, Bool] = Map([])
+  let parse_by_file : Map[String, Array[Int]] = Map([])
+  let mut has_parse_err = false
   let mut i = 0
   while i < all_diags.length() {
     let d = all_diags[i]
     if d.code == "E_PARSE" && d.file.length() > 0 {
-      parse_files.set(d.file, true)
+      has_parse_err = true
+      match parse_by_file.get(d.file) {
+        Some(arr) => arr.push(d.line)
+        None => parse_by_file.set(d.file, [d.line])
+      }
     }
     i = i + 1
+  }
+  if !has_parse_err {
+    let mut k = 0
+    while k < tc_diags.length() {
+      all_diags.push(tc_diags[k])
+      k = k + 1
+    }
+    return
+  }
+  let blocked_ranges : Map[String, Array[(Int, Int)]] = Map([])
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    match parse_by_file.get(f.path) {
+      Some(err_lines) => {
+        let starts : Array[Int] = []
+        let mut ii = 0
+        while ii < f.imports.length() {
+          if f.imports[ii].span.line > 0 {
+            starts.push(f.imports[ii].span.line)
+          }
+          ii = ii + 1
+        }
+        let mut ui = 0
+        while ui < f.uses.length() {
+          if f.uses[ui].span.line > 0 {
+            starts.push(f.uses[ui].span.line)
+          }
+          ui = ui + 1
+        }
+        let mut di = 0
+        while di < f.decls.length() {
+          let ln = tc_decl_start_line(f.decls[di])
+          if ln > 0 {
+            starts.push(ln)
+          }
+          di = di + 1
+        }
+        starts.sort()
+        let uniq : Array[Int] = []
+        let mut si = 0
+        while si < starts.length() {
+          if uniq.length() == 0 || starts[si] != uniq[uniq.length() - 1] {
+            uniq.push(starts[si])
+          }
+          si = si + 1
+        }
+        let ranges : Array[(Int, Int)] = []
+        let mut ei = 0
+        while ei < err_lines.length() {
+          let el = err_lines[ei]
+          let mut owner = -1
+          let mut j = 0
+          while j < uniq.length() {
+            if uniq[j] <= el {
+              owner = j
+            } else {
+              break
+            }
+            j = j + 1
+          }
+          let lo = if owner >= 0 { uniq[owner] } else { 1 }
+          let hi = if owner >= 0 {
+            if owner + 1 < uniq.length() { uniq[owner + 1] } else { 2147483647 }
+          } else if uniq.length() > 0 {
+            uniq[0]
+          } else {
+            2147483647
+          }
+          ranges.push((lo, hi))
+          ei = ei + 1
+        }
+        blocked_ranges.set(f.path, ranges)
+      }
+      None => ()
+    }
+    fi = fi + 1
   }
   let mut k = 0
   while k < tc_diags.length() {
     let d = tc_diags[k]
-    if parse_files.get(d.file) != Some(true) {
+    let mut drop = false
+    match blocked_ranges.get(d.file) {
+      Some(ranges) => {
+        let mut ri = 0
+        while ri < ranges.length() {
+          let (lo, hi) = ranges[ri]
+          if d.line >= lo && d.line < hi {
+            drop = true
+            break
+          }
+          ri = ri + 1
+        }
+      }
+      None => ()
+    }
+    if !drop {
       all_diags.push(d)
     }
     k = k + 1
@@ -36616,7 +36729,7 @@ fn check_source_files_with_imports_mapped_plan(
     record_analyze,
     plan_out,
   )
-  tc_append_non_parse_diags(all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
   match on_phase {
     Some(observe) => observe("typecheck")
     None => ()
@@ -36699,7 +36812,7 @@ pub fn check_source_files_with_imports_mapped_dep(
     Map([]),
     true,
   )
-  tc_append_non_parse_diags(all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -36743,7 +36856,7 @@ pub fn check_source_files_with_imports_types(
     qt_filter_files,
     false,
   )
-  tc_append_non_parse_diags(all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -36775,7 +36888,7 @@ pub fn check_parsed_files_with_imports_mapped(
     record_analyze,
     None,
   )
-  tc_append_non_parse_diags(all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
@@ -36812,7 +36925,7 @@ pub fn check_parsed_files_with_imports_types(
     qt_filter_files,
     false,
   )
-  tc_append_non_parse_diags(all_diags, cr.diagnostics)
+  tc_append_non_parse_diags(pkg, all_diags, cr.diagnostics)
   CheckedPackage::{ pkg: pkg, tc: cr.tc, diagnostics: all_diags }
 }
 
