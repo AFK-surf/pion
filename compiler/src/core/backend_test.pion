@@ -19013,3 +19013,21 @@ test "wasm32_reg_tab_fast_paths_and_non_aliasing_edges" {
     bi = bi + 1
   }
 }
+
+///|
+test "qbe_ast_visitor_array_layout_call_depth_and_spread_option" {
+  // P2-1 regression: 8-level nested generic call must stay within depth <= 16
+  // and NOT spuriously monomorphize `nest8__mono_Int` for array-layout reasons.
+  let src_nest = "fn idg[T](x : T) -> T { x }\nfn nest8[T](x : T) -> T { idg(idg(idg(idg(idg(idg(idg(idg(x)))))))) }\npub fn entry() -> Int { nest8(42) }\n"
+  let r_nest = check_source_files_with_imports("nest8_pkg", ["nest8.pion"], [src_nest], [], true)
+  assert_true(r_nest.diagnostics.length() == 0, check_result_to_json(r_nest.diagnostics))
+  let ssa_nest = emit_qbe_package_multi(r_nest.pkg, r_nest.tc, false, false, []).ssa
+  assert_true(!ssa_nest.contains("nest8__mono_Int"), "8-level nested generic call must not trigger depth>16 mono")
+  // P2-2 regression: `have_option` inspects struct spread `..base`, so a generic
+  // helper constructing `Box::{ ..mk(b, Some(5)), v: b.v }` monomorphizes cleanly.
+  let src_opt = "struct Box { v : Int\n o : Option[Int] }\nfn mk[T](b : Box, o : Option[T]) -> Box { match o { Some(_) => b\n None => b } }\nfn upd[T](b : Box, x : T) -> Box { let _ = x\n Box::{ ..mk(b, Some(5)), v: b.v } }\npub fn entry() -> Int {\n  let b = Box::{ v: 1, o: None }\n  let r = upd(b, 7)\n  r.v\n}\n"
+  let r_opt = check_source_files_with_imports("spread_opt_pkg", ["spread_opt.pion"], [src_opt], [], true)
+  assert_true(r_opt.diagnostics.length() == 0, check_result_to_json(r_opt.diagnostics))
+  let ssa_opt = emit_qbe_package_multi(r_opt.pkg, r_opt.tc, false, false, []).ssa
+  assert_true(ssa_opt.contains("upd__mono_Int"), "spread base Some(...) must be observed by have_option walker")
+}
