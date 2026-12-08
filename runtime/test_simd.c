@@ -143,6 +143,9 @@ static void run_oob_case(int id) {
         case 9: g_exp_idx = 0; g_exp_len = 4; pion_simd_over_solid_mask_rgba8(&ad, 0, &ad, 0, 4, 0xFFFFFFFFu); break;
         case 10: g_exp_idx = 0; g_exp_len = 4; pion_simd_over_solid_mask_rgba8(&ad, 0, &ad, 15, 4, 0xFFFFFFFFu); break;
         case 11: g_exp_idx = 0; g_exp_len = 4; pion_simd_over_mask_rgba8(&ad, 0, &ad, 0, &ad, 8, 4); break;
+        case 12: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_i8_dot(&bad_stride, 0, 0, &ad, 0, 1); break;
+        case 13: g_exp_idx = 5; g_exp_len = 0; (void)pion_simd_f32(0, NULL, 2, &bad_stride, 0, NULL, 0, 0.0f, 3); break;
+        case 14: g_exp_idx = -1; g_exp_len = 64; pion_simd_i8_mv(&bad_stride, 0, &ad, 0, 0, &ad, 0, &bad_stride, 0, 1.0f, 1, -1); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -172,6 +175,147 @@ static void check_oob_case(const char *self_exe, int id) {
         abort();
     }
 #endif
+}
+
+static uint32_t f32_bits(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static float unfused_fma_f32(float a, float b, float c) {
+    volatile float prod = b * c;
+    return a + prod;
+}
+
+static void test_simd_p75b_no_fma_golden(void) {
+    const int32_t n = 1027;
+    float orig_d[1027], buf_d[1027], buf_a[1027], buf_b[1027];
+    PionArray ad = make_arr((uint8_t *)buf_d, n, 4);
+    PionArray aa = make_arr((uint8_t *)buf_a, n, 4);
+    PionArray ab = make_arr((uint8_t *)buf_b, n, 4);
+    uint32_t rng = 0x12345678u;
+    for (int32_t i = 0; i < n; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        orig_d[i] = ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f;
+        rng = rng * 1664525u + 1013904223u;
+        buf_a[i] = ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f;
+        rng = rng * 1664525u + 1013904223u;
+        buf_b[i] = ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f;
+    }
+    const float alpha = 1.3728193f;
+    memcpy(buf_d, orig_d, sizeof(orig_d));
+    (void)pion_simd_f32(1, &ad, 0, &aa, 0, NULL, 0, alpha, n);
+    for (int32_t i = 0; i < n; i++) {
+        float want = unfused_fma_f32(orig_d[i], alpha, buf_a[i]);
+        assert(f32_bits(buf_d[i]) == f32_bits(want));
+    }
+    int32_t lens[39];
+    int32_t nlens = 0;
+    for (int32_t k = 0; k <= 35; k++) lens[nlens++] = k;
+    lens[nlens++] = 1025; lens[nlens++] = 1026; lens[nlens++] = 1027;
+    for (int32_t li = 0; li < nlens; li++) {
+        int32_t cur = lens[li];
+        memcpy(buf_d, orig_d, (size_t)cur * sizeof(float));
+        float got_dot = pion_simd_f32(0, &ad, 0, &aa, 0, NULL, 0, 0.0f, cur);
+        float got_mdot = pion_simd_f32(5, &ad, 0, &aa, 0, &ab, 0, 0.0f, cur);
+        if (cur == n) {
+            for (int32_t i = 0; i < cur; i++) {
+                volatile float wv = orig_d[i] * buf_a[i];
+                assert(f32_bits(buf_d[i]) == f32_bits(wv));
+            }
+        }
+        memcpy(buf_d, orig_d, (size_t)cur * sizeof(float));
+        float got_adot = pion_simd_f32(6, &ad, 0, &aa, 0, &ab, 0, alpha, cur);
+        if (cur == n) {
+            for (int32_t i = 0; i < cur; i++) {
+                float wv = unfused_fma_f32(orig_d[i], alpha, buf_a[i]);
+                assert(f32_bits(buf_d[i]) == f32_bits(wv));
+            }
+        }
+#if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
+        float d0[4] = {0, 0, 0, 0}, d1[4] = {0, 0, 0, 0};
+        float m[4] = {0, 0, 0, 0}, a[4] = {0, 0, 0, 0};
+        int32_t cur4 = cur & ~3, cur8 = cur & ~7;
+        for (int32_t i = 0; i < cur8; i += 8) {
+            for (int32_t j = 0; j < 4; j++) {
+                d0[j] = unfused_fma_f32(d0[j], orig_d[i + j], buf_a[i + j]);
+                d1[j] = unfused_fma_f32(d1[j], orig_d[i + 4 + j], buf_a[i + 4 + j]);
+            }
+        }
+        if (cur8 < cur4) {
+            for (int32_t j = 0; j < 4; j++)
+                d0[j] = unfused_fma_f32(d0[j], orig_d[cur8 + j], buf_a[cur8 + j]);
+        }
+        for (int32_t j = 0; j < 4; j++) d0[j] = d0[j] + d1[j];
+        for (int32_t i = 0; i < cur4; i += 4) {
+            for (int32_t j = 0; j < 4; j++) {
+                volatile float mv = orig_d[i + j] * buf_a[i + j];
+                m[j] = unfused_fma_f32(m[j], mv, buf_b[i + j]);
+                float av = unfused_fma_f32(orig_d[i + j], alpha, buf_a[i + j]);
+                a[j] = unfused_fma_f32(a[j], av, buf_b[i + j]);
+            }
+        }
+        volatile float dl = d0[0] + d0[1], dr = d0[2] + d0[3];
+        float want_dot = dl + dr;
+        volatile float ml = m[0] + m[1], mr = m[2] + m[3];
+        float want_mdot = ml + mr;
+        volatile float al = a[0] + a[1], ar = a[2] + a[3];
+        float want_adot = al + ar;
+        for (int32_t i = cur4; i < cur; i++) {
+            want_dot = unfused_fma_f32(want_dot, orig_d[i], buf_a[i]);
+            volatile float mv = orig_d[i] * buf_a[i];
+            want_mdot = unfused_fma_f32(want_mdot, mv, buf_b[i]);
+            float av = unfused_fma_f32(orig_d[i], alpha, buf_a[i]);
+            want_adot = unfused_fma_f32(want_adot, av, buf_b[i]);
+        }
+        assert(f32_bits(got_dot) == f32_bits(want_dot));
+        assert(f32_bits(got_mdot) == f32_bits(want_mdot));
+        assert(f32_bits(got_adot) == f32_bits(want_adot));
+#else
+        (void)got_dot; (void)got_mdot; (void)got_adot;
+#endif
+    }
+    /* pion_simd_i8_dot & pion_simd_i8_mv (Array and Bytes, cols=19 tail4, cols=0 zeroing). */
+    const int32_t rows = 4, cols = 19;
+    float po[4], psc[4];
+    int8_t pw[4 * 19], px[19];
+    PionArray ao = make_arr((uint8_t *)po, rows, 4);
+    PionArray aw = make_arr((uint8_t *)pw, rows * cols, 1);
+    PionArray ax = make_arr((uint8_t *)px, cols, 1);
+    PionArray asc = make_arr((uint8_t *)psc, rows, 4);
+    PionBytes bw;
+    bw.len = rows * cols;
+    bw.cap = rows * cols;
+    bw.data = (uint8_t *)pw;
+    for (int32_t c = 0; c < cols; c++) px[c] = (int8_t)((c * 17 - 93) & 0x7F);
+    for (int32_t r = 0; r < rows; r++) {
+        psc[r] = 0.013729f * (float)(r + 1);
+        for (int32_t c = 0; c < cols; c++) {
+            pw[r * cols + c] = (int8_t)(((r * 31 + c * 19) % 121) - 60);
+        }
+    }
+    int32_t want_dot_i8 = 0;
+    for (int32_t c = 0; c < cols; c++) want_dot_i8 += (int32_t)pw[c] * (int32_t)px[c];
+    assert(pion_simd_i8_dot(&aw, 0, 0, &ax, 0, cols) == want_dot_i8);
+    assert(pion_simd_i8_dot(&bw, 1, 0, &ax, 0, cols) == want_dot_i8);
+    assert(pion_simd_i8_dot(&aw, 0, 0, &ax, 0, 0) == 0);
+
+    const float xs = 0.031793f;
+    pion_simd_i8_mv(&ao, 0, &aw, 0, 0, &ax, 0, &asc, 0, xs, rows, cols);
+    for (int32_t r = 0; r < rows; r++) {
+        int32_t head = 0, tail = 0;
+        for (int32_t c = 0; c < 16; c++) head += (int32_t)pw[r * cols + c] * (int32_t)px[c];
+        for (int32_t c = 16; c < cols; c++) tail += (int32_t)pw[r * cols + c] * (int32_t)px[c];
+        volatile float s = psc[r] * xs;
+        volatile float h_f = (float)head * s;
+        volatile float t_f = (float)tail * s;
+        float want_split = h_f + t_f;
+        float want_whole = (float)(head + tail) * s;
+        assert(f32_bits(po[r]) == f32_bits(want_split) || f32_bits(po[r]) == f32_bits(want_whole));
+    }
+    pion_simd_i8_mv(&ao, 0, &bw, 1, 0, &ax, 0, &asc, 0, xs, rows, 0);
+    for (int32_t r = 0; r < rows; r++) assert(f32_bits(po[r]) == 0u);
 }
 
 int main(int argc, char **argv) {
@@ -264,10 +408,11 @@ int main(int argc, char **argv) {
     /* n == 0 on NULL data with len == 0 is valid no-op. */
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 11; id++) {
+    for (int id = 1; id <= 14; id++) {
         check_oob_case(argv[0], id);
     }
 
-    printf("PASS test_simd (all 5 RGBA8 kernels + OOB/overlap parity)\n");
+    test_simd_p75b_no_fma_golden();
+    printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 no-FMA kernels + OOB/overlap parity)\n");
     return 0;
 }

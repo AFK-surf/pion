@@ -19,6 +19,24 @@ fn qbe_ensure_rgba8_native_helper(g : QbeGen, sym : String) -> Unit {
   if g.target_wasm || (g.j2_disable_mask & 256) != 0 {
     return
   }
+  if sym == "pion_simd_i8_dot" || sym == "pion_simd_i8_mv" || sym == "pion_simd_f32" {
+    if !g.rgba8_emitted.contains("__pion_simd_slice") {
+      g.rgba8_emitted.set("__pion_simd_slice", true)
+      g.extra_fns.push(qbe_simd_slice_ssa())
+    }
+    if g.rgba8_emitted.contains(sym) {
+      return
+    }
+    g.rgba8_emitted.set(sym, true)
+    if sym == "pion_simd_i8_dot" {
+      g.extra_fns.push(qbe_simd_i8_dot_ssa())
+    } else if sym == "pion_simd_i8_mv" {
+      g.extra_fns.push(qbe_simd_i8_mv_ssa())
+    } else {
+      g.extra_fns.push(qbe_simd_f32_ssa())
+    }
+    return
+  }
   if sym != "pion_simd_fill_rgba8" &&
   sym != "pion_simd_over_solid_rgba8" &&
   sym != "pion_simd_over_rgba8" &&
@@ -45,6 +63,277 @@ fn qbe_ensure_rgba8_native_helper(g : QbeGen, sym : String) -> Unit {
   } else if sym == "pion_simd_over_mask_rgba8" {
     g.extra_fns.push(qbe_simd_over_mask_rgba8_ssa())
   }
+}
+
+///|
+/// Shared Native QBE SSA slice validator for P75-B `pion_simd_{i8_dot,i8_mv,f32}`.
+/// `kind = (elem_stride << 1) | is_bytes`.
+fn qbe_simd_slice_ssa() -> String {
+  #|function l $__pion_simd_slice(l %obj, w %kind, w %off, l %need) {
+  #|@start
+  #|    %off64 =l extsw %off
+  #|    %es =w shr %kind, 1
+  #|    %es64 =l extuw %es
+  #|    %z =w ceql %obj, 0
+  #|    jnz %z, @oob_null, @chk_kind
+  #|@oob_null
+  #|    %bad0 =l add %off64, %need
+  #|    call $pion_panic_oob(l %bad0, l 0)
+  #|    hlt
+  #|@chk_kind
+  #|    %len =l loadl %obj
+  #|    %is_b =w and %kind, 1
+  #|    jnz %is_b, @bytes_data, @arr_chk
+  #|@bytes_data
+  #|    %bdp =l add %obj, 16
+  #|    %bdata =l loadl %bdp
+  #|    jmp @chk_bounds
+  #|@arr_chk
+  #|    %sp =l add %obj, 20
+  #|    %st =w loadw %sp
+  #|    %st_ok =w ceqw %st, %es
+  #|    jnz %st_ok, @arr_data, @oob_st
+  #|@oob_st
+  #|    call $pion_panic_oob(l -1, l %len)
+  #|    hlt
+  #|@arr_data
+  #|    %adp =l add %obj, 24
+  #|    %adata =l loadl %adp
+  #|    jmp @chk_bounds
+  #|@chk_bounds
+  #|    %data =l phi @bytes_data %bdata, @arr_data %adata
+  #|    %off_neg =w csltw %off, 0
+  #|    jnz %off_neg, @oob, @chk_need_neg
+  #|@chk_need_neg
+  #|    %need_neg =w csltl %need, 0
+  #|    jnz %need_neg, @oob, @chk_off_hi
+  #|@chk_off_hi
+  #|    %off_hi =w csgtl %off64, %len
+  #|    jnz %off_hi, @oob, @chk_rem
+  #|@chk_rem
+  #|    %rem =l sub %len, %off64
+  #|    %need_hi =w csgtl %need, %rem
+  #|    jnz %need_hi, @oob, @chk_zero
+  #|@oob
+  #|    %bad =l add %off64, %need
+  #|    call $pion_panic_oob(l %bad, l %len)
+  #|    hlt
+  #|@chk_zero
+  #|    %nz =w cnel %need, 0
+  #|    jnz %nz, @ok, @ret_null
+  #|@ret_null
+  #|    ret 0
+  #|@ok
+  #|    %boff =l mul %off64, %es64
+  #|    %res =l add %data, %boff
+  #|    ret %res
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_i8_dot_ssa() -> String {
+  #|function w $pion_simd_i8_dot(l %a, w %a_is_bytes, w %a_off, l %b, w %b_off, w %len) {
+  #|@start
+  #|    %len64 =l extsw %len
+  #|    %ab =w cnew %a_is_bytes, 0
+  #|    %ak =w or 2, %ab
+  #|    %pa =l call $__pion_simd_slice(l %a, w %ak, w %a_off, l %len64)
+  #|    %pb =l call $__pion_simd_slice(l %b, w 2, w %b_off, l %len64)
+  #|    jmp @loop
+  #|@loop
+  #|    %i =w phi @start 0, @body %inext
+  #|    %sum =w phi @start 0, @body %snext
+  #|    %cond =w csltw %i, %len
+  #|    jnz %cond, @body, @done
+  #|@body
+  #|    %i64 =l extsw %i
+  #|    %ap =l add %pa, %i64
+  #|    %bp =l add %pb, %i64
+  #|    %va =w loadsb %ap
+  #|    %vb =w loadsb %bp
+  #|    %prod =w mul %va, %vb
+  #|    %snext =w add %sum, %prod
+  #|    %inext =w add %i, 1
+  #|    jmp @loop
+  #|@done
+  #|    ret %sum
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_i8_mv_ssa() -> String {
+  #|function $pion_simd_i8_mv(l %out, w %out_off, l %w, w %w_is_bytes, w %w_off, l %x, w %x_off, l %sc, w %s_off, s %x_scale, w %rows, w %cols) {
+  #|@start
+  #|    %rows64 =l extsw %rows
+  #|    %cols64 =l extsw %cols
+  #|    %rc64 =l mul %rows64, %cols64
+  #|    %wb =w cnew %w_is_bytes, 0
+  #|    %wk =w or 2, %wb
+  #|    %po =l call $__pion_simd_slice(l %out, w 8, w %out_off, l %rows64)
+  #|    %px =l call $__pion_simd_slice(l %x, w 2, w %x_off, l %cols64)
+  #|    %pw =l call $__pion_simd_slice(l %w, w %wk, w %w_off, l %rc64)
+  #|    %ps =l call $__pion_simd_slice(l %sc, w 8, w %s_off, l %rows64)
+  #|    %rz =w ceqw %rows, 0
+  #|    jnz %rz, @done, @chk_cols
+  #|@chk_cols
+  #|    %cz =w ceqw %cols, 0
+  #|    jnz %cz, @zloop, @rloop
+  #|@zloop
+  #|    %zr =w phi @chk_cols 0, @zbody %zr_next
+  #|    %zcond =w csltw %zr, %rows
+  #|    jnz %zcond, @zbody, @done
+  #|@zbody
+  #|    %zr64 =l extsw %zr
+  #|    %zoff =l shl %zr64, 2
+  #|    %zp =l add %po, %zoff
+  #|    storew 0, %zp
+  #|    %zr_next =w add %zr, 1
+  #|    jmp @zloop
+  #|@rloop
+  #|    %r =w phi @chk_cols 0, @rstore %r_next
+  #|    %rcond =w csltw %r, %rows
+  #|    jnz %rcond, @rinit, @done
+  #|@rinit
+  #|    %r64 =l extsw %r
+  #|    %woff =l mul %r64, %cols64
+  #|    %wrow =l add %pw, %woff
+  #|    jmp @cloop
+  #|@cloop
+  #|    %c =w phi @rinit 0, @cbody %c_next
+  #|    %acc =w phi @rinit 0, @cbody %acc_next
+  #|    %ccond =w csltw %c, %cols
+  #|    jnz %ccond, @cbody, @rstore
+  #|@cbody
+  #|    %c64 =l extsw %c
+  #|    %wp =l add %wrow, %c64
+  #|    %xp =l add %px, %c64
+  #|    %vw =w loadsb %wp
+  #|    %vx =w loadsb %xp
+  #|    %pr =w mul %vw, %vx
+  #|    %acc_next =w add %acc, %pr
+  #|    %c_next =w add %c, 1
+  #|    jmp @cloop
+  #|@rstore
+  #|    %foff =l shl %r64, 2
+  #|    %sp =l add %ps, %foff
+  #|    %op =l add %po, %foff
+  #|    %scr =s loads %sp
+  #|    %scale =s mul %scr, %x_scale
+  #|    %af =s swtof %acc
+  #|    %val =s mul %af, %scale
+  #|    stores %val, %op
+  #|    %r_next =w add %r, 1
+  #|    jmp @rloop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_f32_ssa() -> String {
+  #|function s $pion_simd_f32(w %op, l %dst, w %d_off, l %a, w %a_off, l %b, w %b_off, s %alpha, w %len) {
+  #|@start
+  #|    %len64 =l extsw %len
+  #|    %pd =l call $__pion_simd_slice(l %dst, w 8, w %d_off, l %len64)
+  #|    %pa =l call $__pion_simd_slice(l %a, w 8, w %a_off, l %len64)
+  #|    %is2 =w ceqw %op, 2
+  #|    %is3 =w ceqw %op, 3
+  #|    %ge5 =w csgew %op, 5
+  #|    %need_b0 =w or %is2, %is3
+  #|    %need_b =w or %need_b0, %ge5
+  #|    jnz %need_b, @get_b, @no_b
+  #|@get_b
+  #|    %pb_yes =l call $__pion_simd_slice(l %b, w 8, w %b_off, l %len64)
+  #|    jmp @loop
+  #|@no_b
+  #|    jmp @loop
+  #|@loop
+  #|    %pb =l phi @get_b %pb_yes, @no_b 0, @next %pb
+  #|    %i =w phi @get_b 0, @no_b 0, @next %inext
+  #|    %sum =s phi @get_b s_0.0, @no_b s_0.0, @next %snext
+  #|    %cond =w csltw %i, %len
+  #|    jnz %cond, @body, @done
+  #|@body
+  #|    %i64 =l extsw %i
+  #|    %off =l shl %i64, 2
+  #|    %dp =l add %pd, %off
+  #|    %ap =l add %pa, %off
+  #|    %va =s loads %ap
+  #|    %op0 =w ceqw %op, 0
+  #|    jnz %op0, @do0, @c1
+  #|@do0
+  #|    %vd0 =s loads %dp
+  #|    %p0 =s mul %vd0, %va
+  #|    %s0 =s add %sum, %p0
+  #|    jmp @next
+  #|@c1
+  #|    %op1 =w ceqw %op, 1
+  #|    jnz %op1, @do1, @c2
+  #|@do1
+  #|    %vd1 =s loads %dp
+  #|    %p1 =s mul %alpha, %va
+  #|    %r1 =s add %vd1, %p1
+  #|    stores %r1, %dp
+  #|    jmp @next
+  #|@c2
+  #|    %op2 =w ceqw %op, 2
+  #|    jnz %op2, @do2, @c3
+  #|@do2
+  #|    %bp2 =l add %pb, %off
+  #|    %vb2 =s loads %bp2
+  #|    %r2 =s mul %va, %vb2
+  #|    stores %r2, %dp
+  #|    jmp @next
+  #|@c3
+  #|    %op3 =w ceqw %op, 3
+  #|    jnz %op3, @do3, @c4
+  #|@do3
+  #|    %bp3 =l add %pb, %off
+  #|    %vb3 =s loads %bp3
+  #|    %r3 =s add %va, %vb3
+  #|    stores %r3, %dp
+  #|    jmp @next
+  #|@c4
+  #|    %op4 =w ceqw %op, 4
+  #|    jnz %op4, @do4, @c5
+  #|@do4
+  #|    %r4 =s mul %va, %alpha
+  #|    stores %r4, %dp
+  #|    jmp @next
+  #|@c5
+  #|    %bp5 =l add %pb, %off
+  #|    %vb5 =s loads %bp5
+  #|    %vd5 =s loads %dp
+  #|    %op5 =w ceqw %op, 5
+  #|    jnz %op5, @do5, @do6
+  #|@do5
+  #|    %v5 =s mul %vd5, %va
+  #|    stores %v5, %dp
+  #|    %p5 =s mul %v5, %vb5
+  #|    %s5 =s add %sum, %p5
+  #|    jmp @next
+  #|@do6
+  #|    %p6a =s mul %alpha, %va
+  #|    %v6 =s add %vd5, %p6a
+  #|    stores %v6, %dp
+  #|    %p6b =s mul %v6, %vb5
+  #|    %s6 =s add %sum, %p6b
+  #|    jmp @next
+  #|@next
+  #|    %snext =s phi @do0 %s0, @do1 %sum, @do2 %sum, @do3 %sum, @do4 %sum, @do5 %s5, @do6 %s6
+  #|    %inext =w add %i, 1
+  #|    jmp @loop
+  #|@done
+  #|    ret %sum
+  #|}
+  #|
+  #|
 }
 
 ///|

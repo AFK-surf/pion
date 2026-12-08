@@ -22,6 +22,9 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #define PION_SIMD_NEON 1
+#if defined(__linux__) && !defined(__ARM_FEATURE_DOTPROD)
+#include <sys/auxv.h>
+#endif
 #elif defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 #define PION_SIMD_SSE2 1
@@ -719,4 +722,442 @@ void pion_simd_over_mask_rgba8(
 #else
     pion_over_mask_rgba8_scalar(pd, ps, pm, n);
 #endif
+}
+
+/* ============================================================================
+ * Portable SIMD Vector & 4-Row Tiled INT8 Matvec Primitives (P75-B)
+ * ============================================================================ */
+
+#if defined(__GNUC__) || defined(__clang__)
+#define PION_SIMD_NOINLINE __attribute__((noinline))
+#else
+#define PION_SIMD_NOINLINE
+#endif
+
+static PION_SIMD_NOINLINE void *pion_simd_slice(
+    void *obj, int32_t kind, int32_t off, int64_t need) {
+    int32_t elem_stride = kind >> 1;
+    int64_t len;
+    uint8_t *data;
+    if (!obj) pion_panic_oob((int64_t)off + need, 0);
+    if (kind & 1) {
+        const PionBytes *b = (const PionBytes *)obj;
+        len = b->len;
+        data = b->data;
+    } else {
+        const PionArray *a = (const PionArray *)obj;
+        if (a->elem_stride != elem_stride) pion_panic_oob(-1, a->len);
+        len = a->len;
+        data = (uint8_t *)a->data;
+    }
+    if (off < 0 || need < 0 || (int64_t)off > len || need > len - (int64_t)off) {
+        pion_panic_oob((int64_t)off + need, len);
+    }
+    if (need == 0) return NULL;
+    return data + (size_t)off * (size_t)elem_stride;
+}
+
+static PION_SIMD_NOINLINE int32_t pion_dot_i8_scalar(const int8_t *a, const int8_t *b, int32_t n) {
+    int32_t sum = 0;
+    for (int32_t k = 0; k < n; k++) sum += (int32_t)a[k] * (int32_t)b[k];
+    return sum;
+}
+
+#if (defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || \
+    (defined(__linux__) && (defined(__GNUC__) || defined(__clang__))))) || \
+    defined(PION_SIMD_AVX2_RUNTIME)
+static PION_SIMD_NOINLINE void pion_matvec_i8_tail4(
+    float *out, const int8_t *w0, const int8_t *x, const float *sc,
+    float x_scale, int32_t cols, int32_t k) {
+    for (int j = 0; j < 4; j++) {
+        int32_t sv = pion_dot_i8_scalar(w0 + (size_t)j * (size_t)cols + k, x + k, cols - k);
+        out[j] += (float)sv * (sc[j] * x_scale);
+    }
+}
+#endif
+
+#if defined(__aarch64__)
+
+#if defined(__ARM_FEATURE_DOTPROD) || (defined(__linux__) && (defined(__GNUC__) || defined(__clang__)))
+#if !defined(__ARM_FEATURE_DOTPROD)
+static PION_SIMD_NOINLINE int pion_arm64_has_dotprod(void) {
+    static int8_t cached = 0;
+    if (!cached) cached = (getauxval(AT_HWCAP) & (1UL << 20)) ? 1 : -1;
+    return cached > 0;
+}
+#define PION_SDOT_ATTR __attribute__((target("+dotprod")))
+#else
+#define PION_SDOT_ATTR
+#endif
+
+PION_SDOT_ATTR
+static PION_SIMD_NOINLINE int32_t pion_dot_i8_sdot(
+    const int8_t * __restrict__ a, const int8_t * __restrict__ b, int32_t n) {
+    int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+    int32_t n32 = n & ~31;
+    int32_t k = 0;
+    for (; k < n32; k += 32) {
+        acc0 = vdotq_s32(acc0, vld1q_s8(a + k), vld1q_s8(b + k));
+        acc1 = vdotq_s32(acc1, vld1q_s8(a + k + 16), vld1q_s8(b + k + 16));
+    }
+    if (k + 16 <= n) {
+        acc0 = vdotq_s32(acc0, vld1q_s8(a + k), vld1q_s8(b + k));
+        k += 16;
+    }
+    int32_t sum = vaddvq_s32(vaddq_s32(acc0, acc1));
+    if (k < n) sum += pion_dot_i8_scalar(a + k, b + k, n - k);
+    return sum;
+}
+
+PION_SDOT_ATTR
+static PION_SIMD_NOINLINE void pion_matvec_i8_sdot(
+    float * __restrict__ out, const int8_t * __restrict__ w,
+    const int8_t * __restrict__ x, const float * __restrict__ sc,
+    float x_scale, int32_t rows, int32_t cols) {
+    float32x4_t vxs = vdupq_n_f32(x_scale);
+    int32_t c32 = cols & ~31;
+    int32_t c16 = cols & ~15;
+    int32_t r = 0;
+    const int8_t *w0 = w;
+    for (; r + 4 <= rows; r += 4, w0 += (size_t)cols * 4u) {
+        const int8_t *w1 = w0 + cols;
+        const int8_t *w2 = w1 + cols;
+        const int8_t *w3 = w2 + cols;
+        int32x4_t a0a = vdupq_n_s32(0), a0b = vdupq_n_s32(0);
+        int32x4_t a1a = vdupq_n_s32(0), a1b = vdupq_n_s32(0);
+        int32x4_t a2a = vdupq_n_s32(0), a2b = vdupq_n_s32(0);
+        int32x4_t a3a = vdupq_n_s32(0), a3b = vdupq_n_s32(0);
+        int32_t k = 0;
+        for (; k < c32; k += 32) {
+            int8x16_t vx0 = vld1q_s8(x + k);
+            int8x16_t vx1 = vld1q_s8(x + k + 16);
+            a0a = vdotq_s32(a0a, vld1q_s8(w0 + k), vx0);
+            a1a = vdotq_s32(a1a, vld1q_s8(w1 + k), vx0);
+            a2a = vdotq_s32(a2a, vld1q_s8(w2 + k), vx0);
+            a3a = vdotq_s32(a3a, vld1q_s8(w3 + k), vx0);
+            a0b = vdotq_s32(a0b, vld1q_s8(w0 + k + 16), vx1);
+            a1b = vdotq_s32(a1b, vld1q_s8(w1 + k + 16), vx1);
+            a2b = vdotq_s32(a2b, vld1q_s8(w2 + k + 16), vx1);
+            a3b = vdotq_s32(a3b, vld1q_s8(w3 + k + 16), vx1);
+        }
+        if (k + 16 <= cols) {
+            int8x16_t vx = vld1q_s8(x + k);
+            a0a = vdotq_s32(a0a, vld1q_s8(w0 + k), vx);
+            a1a = vdotq_s32(a1a, vld1q_s8(w1 + k), vx);
+            a2a = vdotq_s32(a2a, vld1q_s8(w2 + k), vx);
+            a3a = vdotq_s32(a3a, vld1q_s8(w3 + k), vx);
+        }
+        int32x4_t a0 = vaddq_s32(a0a, a0b);
+        int32x4_t a1 = vaddq_s32(a1a, a1b);
+        int32x4_t a2 = vaddq_s32(a2a, a2b);
+        int32x4_t a3 = vaddq_s32(a3a, a3b);
+        int32x4_t sum4 = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+        vst1q_f32(out + r, vmulq_f32(vcvtq_f32_s32(sum4), vmulq_f32(vld1q_f32(sc + r), vxs)));
+        if (c16 < cols) pion_matvec_i8_tail4(out + r, w0, x, sc + r, x_scale, cols, c16);
+    }
+    for (; r < rows; r++, w0 += cols) {
+        out[r] = (float)pion_dot_i8_sdot(w0, x, cols) * (sc[r] * x_scale);
+    }
+}
+#undef PION_SDOT_ATTR
+#endif
+
+#if !defined(__ARM_FEATURE_DOTPROD)
+static PION_SIMD_NOINLINE int32_t pion_dot_i8_neon(const int8_t *a, const int8_t *b, int32_t n) {
+    int32x4_t acc = vdupq_n_s32(0);
+    int32_t n16 = n & ~15;
+    for (int32_t k = 0; k < n16; k += 16) {
+        int8x16_t va = vld1q_s8(a + k);
+        int8x16_t vb = vld1q_s8(b + k);
+        acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(va), vget_low_s8(vb)));
+        acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(va), vget_high_s8(vb)));
+    }
+    int32_t sum = vaddvq_s32(acc);
+    if (n16 < n) sum += pion_dot_i8_scalar(a + n16, b + n16, n - n16);
+    return sum;
+}
+#endif
+
+static int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    return pion_dot_i8_sdot(a, b, n);
+#else
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    if (pion_arm64_has_dotprod()) return pion_dot_i8_sdot(a, b, n);
+#endif
+    return pion_dot_i8_neon(a, b, n);
+#endif
+}
+
+static void pion_matvec_i8_raw(
+    float *out, const int8_t *w, const int8_t *x, const float *sc,
+    float x_scale, int32_t rows, int32_t cols) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    pion_matvec_i8_sdot(out, w, x, sc, x_scale, rows, cols);
+#else
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    if (pion_arm64_has_dotprod()) {
+        pion_matvec_i8_sdot(out, w, x, sc, x_scale, rows, cols);
+        return;
+    }
+#endif
+    for (int32_t r = 0; r < rows; r++) {
+        out[r] = (float)pion_dot_i8_neon(w + (size_t)r * (size_t)cols, x, cols) * (sc[r] * x_scale);
+    }
+#endif
+}
+
+#elif defined(PION_SIMD_SSE2)
+
+#if defined(PION_SIMD_AVX2_RUNTIME)
+__attribute__((target("avx2")))
+static PION_SIMD_NOINLINE int32_t pion_dot_i8_avx2(
+    const int8_t * __restrict__ a, const int8_t * __restrict__ b, int32_t n) {
+    __m256i acc = _mm256_setzero_si256();
+    int32_t n16 = n & ~15;
+    for (int32_t k = 0; k < n16; k += 16) {
+        __m256i va = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(a + k)));
+        __m256i vb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(b + k)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va, vb));
+    }
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    int32_t sum = _mm_cvtsi128_si32(s);
+    if (n16 < n) sum += pion_dot_i8_scalar(a + n16, b + n16, n - n16);
+    return sum;
+}
+
+__attribute__((target("avx2")))
+static PION_SIMD_NOINLINE void pion_matvec_i8_avx2(
+    float * __restrict__ out, const int8_t * __restrict__ w,
+    const int8_t * __restrict__ x, const float * __restrict__ sc,
+    float x_scale, int32_t rows, int32_t cols) {
+    __m128 vxs = _mm_set1_ps(x_scale);
+    int32_t c32 = cols & ~31;
+    int32_t c16 = cols & ~15;
+    int32_t r = 0;
+    const int8_t *w0 = w;
+    for (; r + 4 <= rows; r += 4, w0 += (size_t)cols * 4u) {
+        const int8_t *w1 = w0 + cols;
+        const int8_t *w2 = w1 + cols;
+        const int8_t *w3 = w2 + cols;
+        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+        int32_t k = 0;
+        for (; k < c32; k += 32) {
+            __m256i vx0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(x + k)));
+            __m256i vx1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(x + k + 16)));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w0 + k))), vx0));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w1 + k))), vx0));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w2 + k))), vx0));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w3 + k))), vx0));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w0 + k + 16))), vx1));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w1 + k + 16))), vx1));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w2 + k + 16))), vx1));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w3 + k + 16))), vx1));
+        }
+        if (k + 16 <= cols) {
+            __m256i vx = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(x + k)));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w0 + k))), vx));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w1 + k))), vx));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w2 + k))), vx));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w3 + k))), vx));
+        }
+        __m256i t2 = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
+        __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(t2), _mm256_extracti128_si256(t2, 1));
+        _mm_storeu_ps(out + r, _mm_mul_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(_mm_loadu_ps(sc + r), vxs)));
+        if (c16 < cols) pion_matvec_i8_tail4(out + r, w0, x, sc + r, x_scale, cols, c16);
+    }
+    for (; r < rows; r++, w0 += cols) {
+        out[r] = (float)pion_dot_i8_avx2(w0, x, cols) * (sc[r] * x_scale);
+    }
+}
+#endif
+
+/* Baseline x86-64 SSE2 16-wide INT8 dot (safe on Win64 MinGW without 32B YMM spills). */
+static PION_SIMD_NOINLINE int32_t pion_dot_i8_sse2(
+    const int8_t * __restrict__ a, const int8_t * __restrict__ b, int32_t n) {
+    __m128i zero = _mm_setzero_si128();
+    __m128i acc = _mm_setzero_si128();
+    int32_t n16 = n & ~15;
+    for (int32_t k = 0; k < n16; k += 16) {
+        __m128i va = _mm_loadu_si128((const __m128i *)(a + k));
+        __m128i vb = _mm_loadu_si128((const __m128i *)(b + k));
+        __m128i a_lo = _mm_srai_epi16(_mm_unpacklo_epi8(zero, va), 8);
+        __m128i b_lo = _mm_srai_epi16(_mm_unpacklo_epi8(zero, vb), 8);
+        __m128i a_hi = _mm_srai_epi16(_mm_unpackhi_epi8(zero, va), 8);
+        __m128i b_hi = _mm_srai_epi16(_mm_unpackhi_epi8(zero, vb), 8);
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(a_lo, b_lo));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(a_hi, b_hi));
+    }
+    __m128i s = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    int32_t sum = _mm_cvtsi128_si32(s);
+    if (n16 < n) sum += pion_dot_i8_scalar(a + n16, b + n16, n - n16);
+    return sum;
+}
+
+static int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
+#if defined(PION_SIMD_AVX2_RUNTIME)
+    if (pion_has_avx2()) return pion_dot_i8_avx2(a, b, n);
+#endif
+    return pion_dot_i8_sse2(a, b, n);
+}
+
+static void pion_matvec_i8_raw(
+    float *out, const int8_t *w, const int8_t *x, const float *sc,
+    float x_scale, int32_t rows, int32_t cols) {
+#if defined(PION_SIMD_AVX2_RUNTIME)
+    if (pion_has_avx2()) {
+        pion_matvec_i8_avx2(out, w, x, sc, x_scale, rows, cols);
+        return;
+    }
+#endif
+    for (int32_t r = 0; r < rows; r++) {
+        out[r] = (float)pion_dot_i8_sse2(w + (size_t)r * (size_t)cols, x, cols) * (sc[r] * x_scale);
+    }
+}
+
+#else
+
+static int32_t pion_dot_i8_raw(const int8_t *a, const int8_t *b, int32_t n) {
+    return pion_dot_i8_scalar(a, b, n);
+}
+
+static void pion_matvec_i8_raw(
+    float *out, const int8_t *w, const int8_t *x, const float *sc,
+    float x_scale, int32_t rows, int32_t cols) {
+    for (int32_t r = 0; r < rows; r++) {
+        out[r] = (float)pion_dot_i8_scalar(w + (size_t)r * (size_t)cols, x, cols) * (sc[r] * x_scale);
+    }
+}
+
+#endif
+
+int32_t pion_simd_i8_dot(
+    void *a, int32_t a_is_bytes, int32_t a_off, void *b, int32_t b_off, int32_t len) {
+    const int8_t *pa = (const int8_t *)pion_simd_slice(a, 2 | (a_is_bytes != 0), a_off, (int64_t)len);
+    const int8_t *pb = (const int8_t *)pion_simd_slice(b, 2, b_off, (int64_t)len);
+    return len > 0 ? pion_dot_i8_raw(pa, pb, len) : 0;
+}
+
+void pion_simd_i8_mv(
+    void *out, int32_t out_off, void *w, int32_t w_is_bytes, int32_t w_off,
+    void *x, int32_t x_off, void *sc, int32_t s_off,
+    float x_scale, int32_t rows, int32_t cols) {
+    float *po = (float *)pion_simd_slice(out, 8, out_off, (int64_t)rows);
+    const int8_t *px = (const int8_t *)pion_simd_slice(x, 2, x_off, (int64_t)cols);
+    const int8_t *pw = (const int8_t *)pion_simd_slice(w, 2 | (w_is_bytes != 0), w_off, (int64_t)rows * (int64_t)cols);
+    const float *ps = (const float *)pion_simd_slice(sc, 8, s_off, (int64_t)rows);
+    if (rows == 0) return;
+    if (cols == 0) {
+        memset(po, 0, (size_t)rows * sizeof(float));
+        return;
+    }
+    pion_matvec_i8_raw(po, pw, px, ps, x_scale, rows, cols);
+}
+
+static PION_SIMD_NOINLINE float pion_simd_f32_tail(
+    float *pd, const float *pa, const float *pb, int32_t i, int32_t len, float s, int32_t op, float sum) {
+    for (; i < len; i++) {
+        if (op == 0) sum += pd[i] * pa[i];
+        else if (op == 1) pd[i] += s * pa[i];
+        else if (op == 2) pd[i] = pa[i] * pb[i];
+        else if (op == 3) pd[i] = pa[i] + pb[i];
+        else if (op == 4) pd[i] = pa[i] * s;
+        else {
+            float v = (op == 5) ? (pd[i] * pa[i]) : (pd[i] + s * pa[i]);
+            pd[i] = v;
+            sum += v * pb[i];
+        }
+    }
+    return sum;
+}
+
+static float pion_simd_f32_kernel(
+    float * __restrict__ pd, const float * __restrict__ pa, const float * __restrict__ pb,
+    int32_t len, float s, int32_t op) {
+    int32_t i = 0;
+    float sum = 0.0f;
+#if defined(__aarch64__) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER))
+    int32_t n4 = len & ~3;
+    int32_t n8 = len & ~7;
+#if defined(__aarch64__)
+    float32x4_t vs = vdupq_n_f32(s);
+    float32x4_t acc = vdupq_n_f32(0.0f);
+#if defined(__clang__)
+#define PION_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#define PION_NO_UNROLL _Pragma("GCC unroll 1")
+#else
+#define PION_NO_UNROLL
+#endif
+    if (op == 0) {
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        PION_NO_UNROLL for (; i < n8; i += 8) {
+            acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i)));
+            acc1 = vaddq_f32(acc1, vmulq_f32(vld1q_f32(pd + i + 4), vld1q_f32(pa + i + 4)));
+        }
+        if (i < n4) { acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i))); i += 4; }
+        acc = vaddq_f32(acc, acc1);
+    }
+    else if (op == 1) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vaddq_f32(vld1q_f32(pd + i), vmulq_f32(vs, vld1q_f32(pa + i)))); }
+    else if (op == 2) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
+    else if (op == 3) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vaddq_f32(vld1q_f32(pa + i), vld1q_f32(pb + i))); }
+    else if (op == 4) { PION_NO_UNROLL for (; i < n4; i += 4) vst1q_f32(pd + i, vmulq_f32(vld1q_f32(pa + i), vs)); }
+    else if (op == 5) {
+        PION_NO_UNROLL for (; i < n4; i += 4) {
+            float32x4_t v = vmulq_f32(vld1q_f32(pd + i), vld1q_f32(pa + i));
+            vst1q_f32(pd + i, v);
+            acc = vaddq_f32(acc, vmulq_f32(v, vld1q_f32(pb + i)));
+        }
+    }
+    else {
+        PION_NO_UNROLL for (; i < n4; i += 4) {
+            float32x4_t v = vaddq_f32(vld1q_f32(pd + i), vmulq_f32(vs, vld1q_f32(pa + i)));
+            vst1q_f32(pd + i, v);
+            acc = vaddq_f32(acc, vmulq_f32(v, vld1q_f32(pb + i)));
+        }
+    }
+#undef PION_NO_UNROLL
+    /* Match x86_64 SSE2 and Wasm32 +simd128 exact (lane0+lane1)+(lane2+lane3) order. */
+    float32x2_t hp = vpadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+    sum = vget_lane_f32(hp, 0) + vget_lane_f32(hp, 1);
+#else
+    __m128 vs = _mm_set1_ps(s);
+    __m128 acc = _mm_setzero_ps();
+    if (op == 0) {
+        __m128 acc1 = _mm_setzero_ps();
+        for (; i < n8; i += 8) {
+            acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)));
+            acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(pd + i + 4), _mm_loadu_ps(pa + i + 4)));
+        }
+        if (i < n4) { acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i))); i += 4; }
+        acc = _mm_add_ps(acc, acc1);
+    }
+    else if (op == 1) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i)))); }
+    else if (op == 2) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
+    else if (op == 3) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_add_ps(_mm_loadu_ps(pa + i), _mm_loadu_ps(pb + i))); }
+    else if (op == 4) { for (; i < n4; i += 4) _mm_storeu_ps(pd + i, _mm_mul_ps(_mm_loadu_ps(pa + i), vs)); }
+    else if (op == 5) { for (; i < n4; i += 4) { __m128 v = _mm_mul_ps(_mm_loadu_ps(pd + i), _mm_loadu_ps(pa + i)); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
+    else { for (; i < n4; i += 4) { __m128 v = _mm_add_ps(_mm_loadu_ps(pd + i), _mm_mul_ps(vs, _mm_loadu_ps(pa + i))); _mm_storeu_ps(pd + i, v); acc = _mm_add_ps(acc, _mm_mul_ps(v, _mm_loadu_ps(pb + i))); } }
+    __m128 sh1 = _mm_shuffle_ps(acc, acc, _MM_SHUFFLE(2, 3, 0, 1));
+    __m128 p01_23 = _mm_add_ps(acc, sh1);
+    sum = _mm_cvtss_f32(_mm_add_ss(p01_23, _mm_movehl_ps(p01_23, p01_23)));
+#endif
+#endif
+    if (i < len) sum = pion_simd_f32_tail(pd, pa, pb, i, len, s, op, sum);
+    return sum;
+}
+
+float pion_simd_f32(
+    int32_t op, void *dst, int32_t d_off, void *a, int32_t a_off,
+    void *b, int32_t b_off, float alpha, int32_t len) {
+    float *pd = (float *)pion_simd_slice(dst, 8, d_off, (int64_t)len);
+    const float *pa = (const float *)pion_simd_slice(a, 8, a_off, (int64_t)len);
+    const float *pb = (op == 2 || op == 3 || op >= 5)
+        ? (const float *)pion_simd_slice(b, 8, b_off, (int64_t)len)
+        : NULL;
+    return pion_simd_f32_kernel(pd, pa, pb, len, alpha, op);
 }

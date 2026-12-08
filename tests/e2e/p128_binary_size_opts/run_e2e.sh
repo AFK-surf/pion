@@ -108,7 +108,7 @@ for MODE in dev release; do
   echo "p128 panics $MODE: in-bounds native and Wasm32 output 'bc 42 2'"
 done
 
-# 1b. Pooled panics through the runtime ABI (15 cases, 14 of the 16 texts).
+# 1b. Pooled panics through the runtime ABI (14 cases, 13 of the 15 texts).
 "$CC_BIN" -std=c11 -O2 -I"$ROOT_DIR/runtime" "$DIR/pool.c" "$RT_LIB" -lm -lpthread -o "$TMP_DIR/pool"
 [ "$("$TMP_DIR/pool" ok)" = "ok 99 42 9 9" ] || fail "pool ok printed '$("$TMP_DIR/pool" ok)'"
 N=0
@@ -126,7 +126,6 @@ for CASE in \
   "spawn:invalid scope_spawn" \
   "argv_index:argv index out of bounds" \
   "length:container length exceeds maximum" \
-  "stride:simd stride mismatch" \
   "mmap_write:cannot mutate read-only mmap Bytes"; do
   ARG=${CASE%%:*}
   MSG=${CASE#*:}
@@ -137,7 +136,7 @@ for CASE in \
   expect_trap "pool $ARG" "$MSG" "$TMP_DIR/c.out" "$TMP_DIR/c.err" "$RC" ""
   N=$((N + 1))
 done
-[ "$N" -eq 15 ]
+[ "$N" -eq 14 ]
 
 # 2. Programs with and without host file I/O (ptr: Ptr / C string / SHA-256
 #    helpers, which are not host I/O).
@@ -158,8 +157,8 @@ cmp -s "$DIR/ptr.expected" "$TMP_DIR/ptr.out" || {
 }
 echo "p128 hello / fileio / ptr: reference output"
 if [ "$LINUX_X64" -eq 1 ]; then
-  # The archive stays in budget and defines every runtime entry point that
-  # runtime/pion_rt.h declares (the runtime/pion_cli.c helpers excluded).
+  # The archive stays in budget and defines every core runtime entry point that
+  # runtime/pion_rt.h declares (runtime/pion_cli.c and optional runtime/pion_simd.c excluded).
   RT_SIZE=$(wc -c < "$RT_LIB" | tr -d ' ')
   [ "$RT_SIZE" -lt 65536 ] || fail "libpionrt.a is $RT_SIZE bytes"
   nm -g --defined-only "$RT_LIB" > "$TMP_DIR/rt.syms"
@@ -168,18 +167,20 @@ import re, sys
 rt = sys.argv[1]
 h = open(rt + '/pion_rt.h').read()
 cli = open(rt + '/pion_cli.c').read()
+simd = open(rt + '/pion_simd.c').read()
 decl = set(re.findall(r'^[A-Za-z_][\w \*]*?\b(pion_[a-z0-9_]+)\s*\(', h, re.M))
-decl = {n for n in decl if not re.search(r'^[^\n;]*\b%s\s*\([^;]*\{' % n, cli, re.M)}
+decl = {n for n in decl if not re.search(r'^[^\n;]*\b%s\s*\([^;]*\{' % n, cli, re.M)
+        and not re.search(r'^[^\n;]*\b%s\s*\([^;]*\{' % n, simd, re.M)}
 syms = set()
 for line in open(sys.argv[2]):
     f = line.split()
     if len(f) == 3 and f[1] in 'TDRB':
         syms.add(f[2])
 missing = sorted(decl - syms)
-if len(decl) < 150 or missing:
+if len(decl) < 145 or missing:
     print('declared %d, missing %r' % (len(decl), missing), file=sys.stderr)
     sys.exit(1)
-print('p128 libpionrt.a: %d exported symbols, all %d declared runtime entry points defined'
+print('p128 libpionrt.a: %d exported symbols, all %d declared core runtime entry points defined'
       % (len(syms), len(decl)))
 PY
   echo "p128 libpionrt.a: $RT_SIZE bytes (< 65536)"
@@ -199,15 +200,15 @@ PY
       hello:removed|fileio:kept|ptr:removed) echo "p128 $PROG: .text.pion_io $GC by --gc-sections" ;;
       *) cat "$TMP_DIR/$PROG.gc.log" >&2; fail "$PROG: .text.pion_io $GC" ;;
     esac
-    # Verify optional subsystem GC groups (map, conc, sha, simd) and no libgcc __cpu_model.
-    for GRP in map conc sha simd; do
+    # Verify optional subsystem GC groups (map, conc, sha) and no libgcc __cpu_model.
+    for GRP in map conc sha; do
       if grep -q "removing unused section '\.text\.pion_${GRP}'" "$TMP_DIR/$PROG.gc.log"; then
         GGC=removed
       else
         GGC=kept
       fi
       case "$PROG:$GRP:$GGC" in
-        hello:*:removed|fileio:*:removed|ptr:sha:kept|ptr:map:removed|ptr:conc:removed|ptr:simd:removed) ;;
+        hello:*:removed|fileio:*:removed|ptr:sha:kept|ptr:map:removed|ptr:conc:removed) ;;
         *) cat "$TMP_DIR/$PROG.gc.log" >&2; fail "$PROG: .text.pion_${GRP} $GGC" ;;
       esac
     done
@@ -215,7 +216,7 @@ PY
       fail "$PROG.gc unexpectedly links libgcc __cpu_model"
     fi
   done
-  echo "p128 hello / fileio / ptr: optional GC groups (map/conc/sha/simd) & no __cpu_model OK"
+  echo "p128 hello / fileio / ptr: optional GC groups (map/conc/sha) & no __cpu_model OK"
   [ "$("$TMP_DIR/hello.gc")" = "hello, p128" ] || fail "hello.gc output"
   "$TMP_DIR/fileio.gc" "$TMP_DIR/io2.txt" > "$TMP_DIR/fileio.gc.out"
   cmp -s "$DIR/fileio.expected" "$TMP_DIR/fileio.gc.out" || fail "fileio.gc output"

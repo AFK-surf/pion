@@ -121,10 +121,12 @@ case "$_PF_EXTRA" in
         ;;
 esac
 if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] && command -v otool >/dev/null 2>&1; then
-    if otool -tV "$OUT_DIR/pion_rt.o" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
-        echo "FAIL: Darwin arm64 pion_rt.o contains FMA instructions" >&2
-        exit 1
-    fi
+    for _OBJ in "$OUT_DIR/pion_rt.o" "$OUT_DIR/libpionrt_simd.a"; do
+        if [ -f "$_OBJ" ] && otool -tV "$_OBJ" | grep -Eq '[[:space:]](fmadd|fmsub|fnmadd|fnmsub|fmla|fmls)([.[:space:]]|$)'; then
+            echo "FAIL: Darwin arm64 $_OBJ contains FMA instructions" >&2
+            exit 1
+        fi
+    done
 fi
 CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
     sh "$ROOT_DIR/scripts/build-runtime.sh" --rt-lib "$OUT_DIR/libpionrt_hooks.a" --no-size-gate
@@ -182,6 +184,9 @@ echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address -DPION_TEST_SCOPE_REAP_HOOK -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan"
+"$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
+    "$RT_DIR/pion_simd.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan"
+"$OUT_DIR/test_simd_asan"
 }
 
 step_smoke() {
