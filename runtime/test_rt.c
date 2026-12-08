@@ -761,7 +761,20 @@ static void test_array_and_map(void) {
         assert(pion_arr_len(aimm) == 0 && pion_arr_len(out_aimm) == 1 && pion_arr_get(out_aimm, 0) == 44);
         pion_rc_dec(out_aimm);
 
-        /* 6. Empty & NULL */
+        /* 6. Heavily over-allocated (cap > 64 && cap > 2 * len): copy+clear shrinks cap */
+        void *abig = pion_arr_new(256, 4);
+        for (int64_t k = 0; k < 200; k++) pion_arr_push(abig, k + 1);
+        pion_arr_truncate(abig, 3);
+        void *orig_big = ((PionArray *)abig)->data;
+        void *immbig = pion_arr_take_imm(abig);
+        assert(((PionArray *)immbig)->data != orig_big);
+        assert(pion_arr_len(immbig) == 3 && ((PionArray *)immbig)->cap == 3);
+        assert(pion_arr_get(immbig, 0) == 1 && pion_arr_get(immbig, 2) == 3);
+        assert(pion_arr_len(abig) == 0);
+        pion_rc_dec(abig);
+        pion_rc_dec(immbig);
+
+        /* 7. Empty & NULL */
         void *aemp = pion_arr_new(0, 2);
         void *out_emp = pion_arr_take_imm(aemp);
         assert(pion_arr_len(out_emp) == 0 && ((PionArray *)out_emp)->elem_stride == 1);

@@ -335,7 +335,17 @@ pub fn main(w : World) -> Int {
           b[tid] = (tid + 10).to_byte()
           b.length()
         })
-        let mut local_sum = 0
+        // Exercise MT (`g_pion_mt != 0` / `pion_tls_raw()->tid`) O(1) take_imm steal on worker threads.
+        let mut mt_tk_sum = 0
+        let mut mr = 0
+        while mr < 50 {
+          let local_a : Array[Int] = [tid + 1, mr, tid + mr]
+          let local_imm = local_a.take_imm()
+          debug_assert(local_a.length() == 0 && local_imm.length() == 3, "worker take_imm")
+          mt_tk_sum = mt_tk_sum + local_imm[0] + local_imm[2] - local_imm[0] - local_imm[2]
+          mr = mr + 1
+        }
+        let mut local_sum = mt_tk_sum
         let mut round = 0
         while round < 50 {
           let mut j = 0

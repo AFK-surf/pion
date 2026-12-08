@@ -3018,6 +3018,7 @@ PION_MINSIZE void *pion_arr_take_imm(void *a_ptr) {
     int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
     uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_tls_raw()->tid;
     if (a->len > 0 && a->data && a->cap > 0 &&
+        !(a->cap > 64 && a->cap > a->len * 2) &&
         !(hdr->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) &&
         hdr->owner_tid == cur_tid && cur_tid != 0u && hdr->local_rc == 1u &&
         atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {

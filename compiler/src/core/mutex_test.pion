@@ -487,4 +487,34 @@ test "issue500_phase1: Mutex[Bytes], BytesView escape guard, FixedArray::to_imm,
   for sym in imps {
     assert_true(sym != "pion_arr_take_imm", "pion_arr_take_imm must be pure-Wasm, not host import")
   }
+
+  // 4. P0 regression: `take_imm` mutates receiver so `#feff` summary must NEVER mark
+  //    a sibling/cross-pkg callee containing `ys.take_imm()` as pure / array-borrow-safe.
+  let unit_a =
+    #|pub struct Bag { pub items : Array[String] }
+    #|pub fn unit_take(b : Bag, ys : Array[String]) -> Int {
+    #|  let s = b.items[0]
+    #|  let k = sib_take(ys)
+    #|  s.length() + k
+    #|}
+  let unit_b =
+    #|pub fn sib_take(ys : Array[String]) -> Int {
+    #|  let im = ys.take_imm()
+    #|  im.length()
+    #|}
+  match cli_prepare_qbe_units("p501_feff", ["a.pion", "b.pion"], [unit_a, unit_b]) {
+    Ok(prep) => {
+      let u0 = emit_qbe_unit(prep, 0, true)
+      assert_true(
+        u0.contains("call $pion_rc_inc("),
+        "cross-file Fusion 3 borrow across sibling take_imm MUST retain rc_inc:\n" + u0,
+      )
+      let stub = emit_pion_stub(prep.pkg)
+      assert_true(
+        !stub.contains("@pion-feff sib_take"),
+        "stub must not mark sib_take pure in @pion-feff:\n" + stub,
+      )
+    }
+    Err(e) => assert_true(false, "cli_prepare_qbe_units failed: " + e)
+  }
 }
