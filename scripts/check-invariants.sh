@@ -26,6 +26,11 @@ ALLOWED_IMPL_KEYS_ACCESS = frozenset({
 
 FN_DECL_RE = re.compile(r"^\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 IMPL_KEYS_ACCESS_RE = re.compile(r"\.impl_keys\b")
+PIN_MUT_FIELDS_WRITE_RE = re.compile(r"\.pin_mut_fields\s*=(?!=)")
+PIR_SPLIT_UNTYPED_NORM_RE = re.compile(r"\bqbe_needs_untyped_(?:option|result)_norm\b")
+ALLOWED_PIN_MUT_FIELDS_WRITE = frozenset({
+    ("compiler/src/core/pir_qbe.pion", "pir_emit_expr_borrowed_pin"),
+})
 
 BANNED_QBE_RE = re.compile(
     r"\b(?:slp_vectorize|auto_vectorize|LLVMCreate|llvm_config|Kvec|Ksimd)\b"
@@ -85,6 +90,26 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                                 f"[no-quadratic-scan] unindexed `.impl_keys` access in "
                                 f"{rel}:{idx} (fn `{cur_fn}`); index via `tc.impls_by_target` instead"
                             )
+                    if (
+                        not is_test_file
+                        and not stripped_c.startswith("//")
+                        and PIN_MUT_FIELDS_WRITE_RE.search(line)
+                    ):
+                        if (rel, cur_fn) not in ALLOWED_PIN_MUT_FIELDS_WRITE:
+                            errors.append(
+                                f"[pir-pin-scope] direct `.pin_mut_fields =` write in "
+                                f"{rel}:{idx} (fn `{cur_fn}`); use `pir_emit_expr_borrowed_pin` instead"
+                            )
+                    if (
+                        not is_test_file
+                        and not stripped_c.startswith("//")
+                        and fname.startswith("pir_")
+                        and PIR_SPLIT_UNTYPED_NORM_RE.search(line)
+                    ):
+                        errors.append(
+                            f"[pir-untyped-norm] split untyped norm predicate in "
+                            f"{rel}:{idx} (fn `{cur_fn}`); use `qbe_needs_untyped_val_norm` instead"
+                        )
 
     # 2. vendor/qbe constitution guard: no auto-vectorization / wide vector regclass / LLVM.
     qbe_dir = os.path.join(repo_root, "vendor", "qbe")
@@ -330,7 +355,23 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch qbe.pion LOC overflow", file=sys.stderr)
             return 1
 
-    print("[PASS] check-invariants.sh --self-test (clean + 8 violation gates)")
+        # Case 9: direct `.pin_mut_fields =` write outside pir_emit_expr_borrowed_pin must fail.
+        with open(os.path.join(tmp, "compiler", "src", "core", "pir_bad_pin.pion"), "w") as f:
+            f.write("fn bad_pin(pe : PirEmit) -> Unit {\n  pe.pin_mut_fields = true\n}\n")
+        errs = check_repo(tmp)
+        if not any("[pir-pin-scope]" in e for e in errs):
+            print("FAIL self-test: failed to catch direct .pin_mut_fields write", file=sys.stderr)
+            return 1
+
+        # Case 10: split qbe_needs_untyped_{option,result}_norm in pir_*.pion must fail.
+        with open(os.path.join(tmp, "compiler", "src", "core", "pir_bad_norm.pion"), "w") as f:
+            f.write("fn bad_norm(g : QbeGen, a : Ty, b : Ty) -> Bool {\n  qbe_needs_untyped_option_norm(g, a, b)\n}\n")
+        errs = check_repo(tmp)
+        if not any("[pir-untyped-norm]" in e for e in errs):
+            print("FAIL self-test: failed to catch split untyped norm predicate in pir_*.pion", file=sys.stderr)
+            return 1
+
+    print("[PASS] check-invariants.sh --self-test (clean + 10 violation gates)")
     return 0
 
 

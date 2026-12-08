@@ -67,8 +67,8 @@ struct PirEmit {
   loop_scope_depths : Array[Int]
   mut rc_slot_registered : Map[String, Bool]
   mut_param_set : Map[String, Bool]
-  mut flat_elem_ptrs : Map[String, String]
-  mut flat_field_vals : Map[String, String]
+  flat_elem_ptrs : Map[String, String]
+  flat_field_vals : Map[String, String]
   mut pin_mut_fields : Bool
   hoisted_arr_hdrs : Map[String, (String, String)]
   mut checked_arr_oob : Map[String, Bool]
@@ -3222,6 +3222,23 @@ fn pir_emit_string_add(
 }
 
 ///|
+/// Evaluates `e` in borrowed mode with `pe.pin_mut_fields` scoped to `pin`,
+/// restoring the prior value on return. Single authorized writer of
+/// `pe.pin_mut_fields` (enforced by `scripts/check-invariants.sh`).
+fn pir_emit_expr_borrowed_pin(
+  pe : PirEmit,
+  e : LExpr,
+  temps : Array[(String, Ty)],
+  pin : Bool,
+) -> QbeVal {
+  let saved_pin = pe.pin_mut_fields
+  pe.pin_mut_fields = pin
+  let v = pir_emit_expr_borrowed(pe, e, temps)
+  pe.pin_mut_fields = saved_pin
+  v
+}
+
+///|
 /// Evaluates `e` in **borrowed** mode: returns a `QbeVal` guaranteed alive
 /// until `pir_drop_temps(pe, temps)` is called. Any newly allocated temporary
 /// RC values created during evaluation are appended to `temps`.
@@ -5422,8 +5439,6 @@ fn pir_try_emit_sret_tuple_let_fused(
   let arg_abis : Array[String] = ["l"]
   let arg_regs : Array[String] = [sret_buf]
   let has_mut_arg = mut_outs.length() > 0
-  let saved_pin = pe.pin_mut_fields
-  pe.pin_mut_fields = true
   let mut i = 0
   while i < args.length() {
     match args[i] {
@@ -5433,7 +5448,7 @@ fn pir_try_emit_sret_tuple_let_fused(
           pir_push_temp(pe, call_temps, ov.reg, ov.ty)
           ov
         } else {
-          pir_emit_expr_borrowed(pe, ae, call_temps)
+          pir_emit_expr_borrowed_pin(pe, ae, call_temps, true)
         }
         arg_abis.push(qbe_abi_ty(spec.param_tys[i]))
         arg_regs.push(pir_coerce_borrowed(pe, av, spec.param_tys[i], call_temps))
@@ -5451,7 +5466,6 @@ fn pir_try_emit_sret_tuple_let_fused(
     }
     i = i + 1
   }
-  pe.pin_mut_fields = saved_pin
   pir_clear_oob_cache(pe)
   let sb = StringBuilder()
   sb.write_string("call ")
@@ -5648,8 +5662,7 @@ fn pir_emit_block_into_tuple_slots(
           if !g.block_term {
             pir_emit_if_into_tuple_slots(pe, c2, tb2, eb2, etys, elem_slots)
           }
-          pir_clear_flat_field_vals(pe, flat_cleanup)
-          pir_clear_ephemeral_borrows(pe, eph_cleanup)
+          pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
           pir_clear_oob_cache(pe)
           pir_pop_rc_scope(pe)
           return
@@ -5662,12 +5675,7 @@ fn pir_emit_block_into_tuple_slots(
   let eph_cleanup : Array[String] = []
   let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup)
   if g.block_term {
-    match tail_flat_opt {
-      Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
-      None => ()
-    }
-    pir_clear_flat_field_vals(pe, flat_cleanup)
-    pir_clear_ephemeral_borrows(pe, eph_cleanup)
+    pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
     pir_clear_oob_cache(pe)
     pir_pop_rc_scope(pe)
     return
@@ -5692,15 +5700,7 @@ fn pir_emit_block_into_tuple_slots(
     Some(other) => pir_emit_expr_into_tuple_slots(pe, other, etys, elem_slots)
     None => ()
   }
-  match tail_flat_opt {
-    Some((tname, arr_temps)) => {
-      pe.flat_elem_ptrs.remove(tname)
-      pir_drop_temps(pe, arr_temps)
-    }
-    None => ()
-  }
-  pir_clear_flat_field_vals(pe, flat_cleanup)
-  pir_clear_ephemeral_borrows(pe, eph_cleanup)
+  pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, true)
   pir_clear_oob_cache(pe)
   pir_pop_rc_scope_skip(pe, moved)
 }
@@ -5972,10 +5972,7 @@ fn pir_emit_borrowed_arr_get(
   let e0 = match args[0] { AVal(x) | AMut(x) => x }
   let e1 = match args[1] { AVal(x) | AMut(x) => x }
   let temps : Array[(String, Ty)] = []
-  let saved_pin = pe.pin_mut_fields
-  pe.pin_mut_fields = false
-  let av = pir_emit_expr_borrowed(pe, e0, temps)
-  pe.pin_mut_fields = saved_pin
+  let av = pir_emit_expr_borrowed_pin(pe, e0, temps, false)
   let elem = match av.ty {
     TArray(e) | TFixedArray(e) | TImmArray(e) => e
     _ => flat_ty
@@ -5991,6 +5988,27 @@ fn pir_emit_borrowed_arr_get(
   pir_drop_temps(pe, temps)
   pir_bind_var(pe, tmp, flat_ty, qbe_coerce_val(g, qval(vreg, elem), flat_ty))
   pe.ephemeral_borrows.set(tmp, true)
+}
+
+///|
+fn pir_end_block_borrows(
+  pe : PirEmit,
+  tail_flat_opt : Option[(String, Array[(String, Ty)])],
+  flat_cleanup : Array[String],
+  eph_cleanup : Array[String],
+  drop_tail_temps : Bool,
+) -> Unit {
+  match tail_flat_opt {
+    Some((tname, arr_temps)) => {
+      pe.flat_elem_ptrs.remove(tname)
+      if drop_tail_temps {
+        pir_drop_temps(pe, arr_temps)
+      }
+    }
+    None => ()
+  }
+  pir_clear_flat_field_vals(pe, flat_cleanup)
+  pir_clear_ephemeral_borrows(pe, eph_cleanup)
 }
 
 ///|
@@ -6166,7 +6184,7 @@ fn pir_emit_stmts_seq(
                       let (base_kind, ety) = match l_expr_ty(ae) {
                         TArray(e) => (1, e); TFixedArray(e) => (2, e); TImmArray(e) => (3, e); _ => (0, flat_ty)
                       }
-                      if base_kind != 0 && !qbe_needs_untyped_option_norm(g, ety, flat_ty) && !qbe_needs_untyped_result_norm(g, ety, flat_ty) {
+                      if base_kind != 0 && !qbe_needs_untyped_val_norm(g, ety, flat_ty) {
                         let last_u = pir_block_last_mention_cached(stmts, i + 1, tail, tmp, mention_cache)
                         let is_single = (last_u == i + 1 && i + 1 < stmts.length() && match stmts[i + 1] { LSIf(_, _, _, _, _) | LSMatch(_, _, _, _, _) | LSLoop(_) => false; _ => true }) ||
                           (last_u == stmts.length() && i + 1 == stmts.length()) || last_u < 0
@@ -6200,8 +6218,7 @@ fn pir_emit_stmts_seq(
         // Fusion 4: block-scoped zero-RC borrowed `mut`-field / `mut`-local read
         // (e.g. `let d = alphas.data`) across regions that do not overwrite `mut_field`.
         if tmp.length() > 0 && !pe.mut_vars.contains(tmp) && !g.boxed_mut_vars.contains(tmp) &&
-          pir_needs_rc(g, ty) && !qbe_needs_untyped_option_norm(g, l_expr_ty(e), ty) &&
-          !qbe_needs_untyped_result_norm(g, l_expr_ty(e), ty) &&
+          pir_needs_rc(g, ty) && !qbe_needs_untyped_val_norm(g, l_expr_ty(e), ty) &&
           (match e { LField(_, _, _, _) | LTupleGet(_, _, _) | LVar(_, _) => true; _ => false }) &&
           (pir_borrowable_let_anchor(pe, e) is None) {
           let (anchor, has_mut_field, mut_root, single_only, mut_field) = pir_arr_borrow_anchor(pe, e)
@@ -6222,10 +6239,7 @@ fn pir_emit_stmts_seq(
                   eph_cleanup.push("__pin:" + anchor)
                 }
                 let btemps : Array[(String, Ty)] = []
-                let saved_pin = pe.pin_mut_fields
-                pe.pin_mut_fields = false
-                let bv = pir_emit_expr_borrowed(pe, e, btemps)
-                pe.pin_mut_fields = saved_pin
+                let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false)
                 let reg = qbe_coerce_val(g, bv, ty)
                 pir_drop_temps(pe, btemps)
                 pir_bind_var(pe, tmp, ty, reg)
@@ -6296,12 +6310,7 @@ fn pir_emit_block(
   let eph_cleanup : Array[String] = []
   let tail_flat_opt = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup)
   if g.block_term {
-    match tail_flat_opt {
-      Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
-      None => ()
-    }
-    pir_clear_flat_field_vals(pe, flat_cleanup)
-    pir_clear_ephemeral_borrows(pe, eph_cleanup)
+    pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, false)
     pir_clear_oob_cache(pe)
     pir_pop_rc_scope(pe)
     return None
@@ -6320,15 +6329,7 @@ fn pir_emit_block(
       }
     None => None
   }
-  match tail_flat_opt {
-    Some((tname, arr_temps)) => {
-      pe.flat_elem_ptrs.remove(tname)
-      pir_drop_temps(pe, arr_temps)
-    }
-    None => ()
-  }
-  pir_clear_flat_field_vals(pe, flat_cleanup)
-  pir_clear_ephemeral_borrows(pe, eph_cleanup)
+  pir_end_block_borrows(pe, tail_flat_opt, flat_cleanup, eph_cleanup, true)
   pir_clear_oob_cache(pe)
   pir_pop_rc_scope_skip(pe, moved)
   match res_opt {
@@ -6366,8 +6367,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       let let_et = l_expr_ty(e)
       if is_immut &&
         pir_needs_rc(g, ty) &&
-        !qbe_needs_untyped_option_norm(g, let_et, ty) &&
-        !qbe_needs_untyped_result_norm(g, let_et, ty) {
+        !qbe_needs_untyped_val_norm(g, let_et, ty) {
         match pir_borrowable_let_anchor(pe, e) {
           Some(anchor) => borrowed_anchor = anchor
           None => ()
@@ -6375,10 +6375,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
       }
       if borrowed_anchor.length() > 0 {
         let btemps : Array[(String, Ty)] = []
-        let saved_pin = pe.pin_mut_fields
-        pe.pin_mut_fields = false
-        let bv = pir_emit_expr_borrowed(pe, e, btemps)
-        pe.pin_mut_fields = saved_pin
+        let bv = pir_emit_expr_borrowed_pin(pe, e, btemps, false)
         let reg = qbe_coerce_val(g, bv, ty)
         pir_drop_temps(pe, btemps)
         pir_bind_var(pe, name, ty, reg)
@@ -6697,8 +6694,6 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                 0L
               }
               let has_mut_arg = mut_outs.length() > 0
-              let saved_pin = pe.pin_mut_fields
-              pe.pin_mut_fields = true
               let mut i = 0
               while i < args.length() {
                 match args[i] {
@@ -6719,7 +6714,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                           pir_push_temp(pe, call_temps, ov.reg, ov.ty)
                           ov
                         } else {
-                          pir_emit_expr_borrowed(pe, ae, call_temps)
+                          pir_emit_expr_borrowed_pin(pe, ae, call_temps, true)
                         }
                     }
                     let p_abi = spec.param_abi_tys[i]
@@ -6747,7 +6742,6 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
                 arg_regs.push(spec.poly_tp_flags[tpi])
                 tpi = tpi + 1
               }
-              pe.pin_mut_fields = saved_pin
               pir_clear_oob_cache(pe)
               let sb = StringBuilder()
               let is_void_call = spec.is_extern_void || spec.is_sret
@@ -6985,10 +6979,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
         }
         mbi = mbi + 1
       }
-      let saved_pin = pe.pin_mut_fields
-      pe.pin_mut_fields = match_binds_any
-      let sv = pir_emit_expr_borrowed(pe, scrut, scrut_temps)
-      pe.pin_mut_fields = saved_pin
+      let sv = pir_emit_expr_borrowed_pin(pe, scrut, scrut_temps, match_binds_any)
       let sreg = qbe_coerce_val(g, sv, sty)
       let mut sv_in_temps = false
       let mut st_i = 0
@@ -7081,15 +7072,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
               }
             None => None
           }
-          match tail_flat_opt {
-            Some((tname, arr_temps)) => {
-              pe.flat_elem_ptrs.remove(tname)
-              pir_drop_temps(pe, arr_temps)
-            }
-            None => ()
-          }
-          pir_clear_flat_field_vals(pe, arm_flat_cleanup)
-          pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
+          pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, true)
           pir_pop_rc_scope_skip(pe, arm_moved)
           if dest.length() > 0 {
             if use_phi {
@@ -7112,12 +7095,7 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
             qbe_emit_term2(g, "jmp ", l_end)
           }
         } else {
-          match tail_flat_opt {
-            Some((tname, _)) => pe.flat_elem_ptrs.remove(tname)
-            None => ()
-          }
-          pir_clear_flat_field_vals(pe, arm_flat_cleanup)
-          pir_clear_ephemeral_borrows(pe, arm_eph_cleanup)
+          pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, false)
           pir_pop_rc_scope(pe)
         }
         if match_anchor.length() > 0 {
