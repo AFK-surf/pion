@@ -21375,4 +21375,72 @@ test "typecheck fast paths: has_move_or_spawn, send_cache SCC safety, pooled Env
     i = i + 1
   }
   assert_true(dn_err >= 1, "expected cross-pkg dyn_dep E_NOT_SEND for STATE, got: " + check_result_to_json(cr_dn.diagnostics))
+
+  // 6. Static method param-0 default & labeled-arg flags (Astra R1 P1):
+  //    both local and cross-package static methods must preserve param-0 defaults,
+  //    labeled requirements, and mut_global default-arg taint propagation.
+  let sm_ok_src =
+    #|struct K {}
+    #|fn K::pick(n : Int = 7) -> Int { n }
+    #|fn K::labeled(n~ : Int) -> Int { n }
+    #|fn ok() -> Int { K::pick() + K::labeled(n=3) }
+  let cr_sm_ok = check_source_files("sm_ok", ["sm.pion"], [sm_ok_src])
+  assert_true(
+    cr_sm_ok.diagnostics.length() == 0,
+    "expected static method param-0 default/labeled to pass, got: " + check_result_to_json(cr_sm_ok.diagnostics),
+  )
+
+  let sm_bad_src =
+    #|struct K {}
+    #|fn K::labeled(n~ : Int) -> Int { n }
+    #|fn bad() -> Int { K::labeled(7) }
+  let cr_sm_bad = check_source_files("sm_bad", ["sm_bad.pion"], [sm_bad_src])
+  assert_true(
+    cr_sm_bad.diagnostics.length() >= 1,
+    "expected positional call to labeled static method param-0 to fail",
+  )
+
+  let sm_mg_src =
+    #|let G : Array[Int] = []
+    #|struct K {}
+    #|fn K::with_tainted_def(n : Int = G.length()) -> Int { n }
+    #|fn touch() -> Unit { G.push(1) }
+    #|fn bad_spawn(w : World) -> Unit {
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let _ = K::with_tainted_def() })
+    #|  })
+    #|}
+  let cr_sm_mg = check_source_files("sm_mg", ["sm_mg.pion"], [sm_mg_src])
+  let mut sm_mg_err = 0
+  i = 0
+  while i < cr_sm_mg.diagnostics.length() {
+    if cr_sm_mg.diagnostics[i].code == "E_NOT_SEND" && str_contains(cr_sm_mg.diagnostics[i].message, "`let G`") {
+      sm_mg_err = sm_mg_err + 1
+    }
+    i = i + 1
+  }
+  assert_true(
+    sm_mg_err >= 1,
+    "expected static method param-0 tainted default to report E_NOT_SEND, got: " + check_result_to_json(cr_sm_mg.diagnostics),
+  )
+
+  let sm_lib_src =
+    #|pub struct K {}
+    #|pub fn K::pick(n : Int = 7) -> Int { n }
+  let cr_sm_lib = check_source_files_full("sm_lib", ["lib.pion"], [sm_lib_src])
+  assert_eq(cr_sm_lib.diagnostics.length(), 0)
+  let sm_use_src =
+    #|import "sm_lib" as l
+    #|fn main() -> Int { l::K::pick() }
+  let cr_sm_use = check_source_files_with_imports(
+    "sm_use",
+    ["use.pion"],
+    [sm_use_src],
+    [ImportedPkg::{ name: "sm_lib", tc: cr_sm_lib.tc }],
+    true,
+  )
+  assert_true(
+    cr_sm_use.diagnostics.length() == 0,
+    "expected cross-pkg static method param-0 default to pass, got: " + check_result_to_json(cr_sm_use.diagnostics),
+  )
 }
