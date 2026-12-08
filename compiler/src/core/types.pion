@@ -13321,7 +13321,7 @@ fn infer_refine_call(
   tc.infer_hit.clear()
   let new_ty = match recv_ty {
     TArray(_) =>
-      if (method_name == "push" || method_name == "contains" || method_name == "extend") && hit.length() == 1 {
+      if (method_name == "push" || method_name == "insert" || method_name == "contains" || method_name == "index_of" || method_name == "extend") && hit.length() == 1 {
         TArray(hit[0])
       } else {
         TError
@@ -17453,10 +17453,10 @@ fn qt_record_builtin_method_sig(
         method_name == "sort" {
         targs = [elem]
         Some([])
-      } else if method_name == "truncate" {
+      } else if method_name == "truncate" || method_name == "remove" {
         targs = [elem]
         Some([TInt])
-      } else if method_name == "push" || method_name == "contains" {
+      } else if method_name == "push" || method_name == "contains" || method_name == "index_of" {
         let pe = if ty_has_unresolved(elem) && tc.infer_hit.length() >= 1 {
           tc.infer_hit[0]
         } else {
@@ -17464,6 +17464,14 @@ fn qt_record_builtin_method_sig(
         }
         targs = [pe]
         Some([pe])
+      } else if method_name == "insert" {
+        let pe = if ty_has_unresolved(elem) && tc.infer_hit.length() >= 1 {
+          tc.infer_hit[0]
+        } else {
+          elem
+        }
+        targs = [pe]
+        Some([TInt, pe])
       } else if method_name == "extend" {
         let pe = if ty_has_unresolved(elem) && tc.infer_hit.length() >= 1 {
           tc.infer_hit[0]
@@ -17488,7 +17496,7 @@ fn qt_record_builtin_method_sig(
       } else if method_name == "swap" {
         targs = [elem]
         Some([TInt, TInt])
-      } else if method_name == "contains" || method_name == "fill" {
+      } else if method_name == "contains" || method_name == "index_of" || method_name == "fill" {
         targs = [elem]
         Some([elem])
       } else if method_name == "blit_to" {
@@ -17504,6 +17512,9 @@ fn qt_record_builtin_method_sig(
         method_name == "to_array" {
         targs = [elem]
         Some([])
+      } else if method_name == "contains" || method_name == "index_of" {
+        targs = [elem]
+        Some([elem])
       } else {
         None
       }
@@ -24900,6 +24911,77 @@ fn check_method_call(
         }
         return TUnit
       }
+      if method_name == "remove" {
+        if args.length() != 1 {
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY_MISMATCH",
+            "`Array::remove` expects 1 argument, found " + args.length().to_string(),
+            "1 arg",
+            args.length().to_string() + " args",
+            "pass 1 `Int` index argument",
+          )
+        } else {
+          let aty = check_expr(tc, env, args[0], Some(TInt))
+          if !ty_compat(TInt, aty) {
+            tc_err(
+              tc,
+              expr_span(args[0]),
+              "E_TYPE_MISMATCH",
+              "`Array::remove` expects `Int`",
+              "Int",
+              ty_to_string(aty),
+              "pass an `Int` index",
+            )
+          }
+        }
+        return elem
+      }
+      if method_name == "insert" {
+        if args.length() != 2 {
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY_MISMATCH",
+            "`Array::insert` expects 2 arguments, found " + args.length().to_string(),
+            "2 args",
+            args.length().to_string() + " args",
+            "pass `(index : Int, value)` to `.insert(...)`",
+          )
+        } else {
+          let ity = check_expr(tc, env, args[0], Some(TInt))
+          if !ty_compat(TInt, ity) {
+            tc_err(
+              tc,
+              expr_span(args[0]),
+              "E_TYPE_MISMATCH",
+              "`Array::insert` index expects `Int`",
+              "Int",
+              ty_to_string(ity),
+              "pass an `Int` index",
+            )
+          }
+          let arg_exp : Option[Ty] = if ty_has_unresolved(elem) { None } else { Some(elem) }
+          let vty = check_expr(tc, env, args[1], arg_exp)
+          if !ty_compat(elem, vty) {
+            tc_err(
+              tc,
+              expr_span(args[1]),
+              "E_TYPE_MISMATCH",
+              "`Array::insert` element type mismatch",
+              ty_to_string(elem),
+              ty_to_string(vty),
+              "pass a value of type `" + ty_to_string(elem) + "`",
+            )
+          }
+          if ty_has_unresolved(elem) && !ty_has_unresolved(vty) && !ty_contains_never(vty) {
+            tc.infer_hit.clear()
+            tc.infer_hit.push(vty)
+          }
+        }
+        return TUnit
+      }
       if method_name == "push" {
         if args.length() >= 1 {
           let aty = check_expr(tc, env, args[0], Some(elem))
@@ -24977,7 +25059,8 @@ fn check_method_call(
         }
         return TImmArray(elem)
       }
-      if method_name == "contains" {
+      if method_name == "contains" || method_name == "index_of" {
+        let is_iof = method_name == "index_of"
         if !ty_has_unresolved(elem) && env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
           let tps : Array[String] = []
           collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
@@ -24993,7 +25076,29 @@ fn check_method_call(
           }
           let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
         }
-        if args.length() >= 1 {
+        if is_iof && !ty_has_unresolved(elem) && !eq_comparable(tc, elem) {
+          let ename = ty_to_string(elem)
+          tc_err(
+            tc,
+            sp,
+            "E_TYPE_MISMATCH",
+            "`Array::index_of` is not supported on non-`Eq` element type `" + ename + "`",
+            "value-comparable type",
+            ename,
+            "derive `Eq` or implement `Eq` for `" + ename + "`",
+          )
+        }
+        if args.length() != 1 {
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY_MISMATCH",
+            "`Array::" + method_name + "` expects 1 argument, found " + args.length().to_string(),
+            "1 arg",
+            args.length().to_string() + " args",
+            "pass a value of type `" + ty_to_string(elem) + "`",
+          )
+        } else {
           let arg_exp : Option[Ty] = if ty_has_unresolved(elem) { None } else { Some(elem) }
           let aty = check_expr(tc, env, args[0], arg_exp)
           if !ty_compat(elem, aty) {
@@ -25001,7 +25106,7 @@ fn check_method_call(
               tc,
               sp,
               "E_TYPE_MISMATCH",
-              "`Array::contains` element type mismatch",
+              "`Array::" + method_name + "` element type mismatch",
               ty_to_string(elem),
               ty_to_string(aty),
               "pass a value of type `" + ty_to_string(elem) + "`",
@@ -25010,6 +25115,18 @@ fn check_method_call(
           if ty_has_unresolved(elem) &&
             !ty_has_unresolved(aty) &&
             !ty_contains_never(aty) {
+            if is_iof && !eq_comparable(tc, aty) {
+              let ename = ty_to_string(aty)
+              tc_err(
+                tc,
+                sp,
+                "E_TYPE_MISMATCH",
+                "`Array::index_of` is not supported on non-`Eq` element type `" + ename + "`",
+                "value-comparable type",
+                ename,
+                "derive `Eq` or implement `Eq` for `" + ename + "`",
+              )
+            }
             if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(aty) {
               let tps : Array[String] = []
               collect_eq_tparams_in_ty(tc, aty, tps, Map([]))
@@ -25029,7 +25146,7 @@ fn check_method_call(
             tc.infer_hit.push(aty)
           }
         }
-        return TBool
+        return if is_iof { TOption(TInt) } else { TBool }
       }
       if method_name == "clear" || method_name == "reverse" {
         return TUnit
@@ -25110,7 +25227,8 @@ fn check_method_call(
         check_swap_args(tc, env, args, sp)
         return TUnit
       }
-      if method_name == "contains" {
+      if method_name == "contains" || method_name == "index_of" {
+        let is_iof = method_name == "index_of"
         if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
           let tps : Array[String] = []
           collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
@@ -25126,21 +25244,43 @@ fn check_method_call(
           }
           let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
         }
-        if args.length() >= 1 {
+        if is_iof && !ty_has_unresolved(elem) && !eq_comparable(tc, elem) {
+          let ename = ty_to_string(elem)
+          tc_err(
+            tc,
+            sp,
+            "E_TYPE_MISMATCH",
+            "`FixedArray::index_of` is not supported on non-`Eq` element type `" + ename + "`",
+            "value-comparable type",
+            ename,
+            "derive `Eq` or implement `Eq` for `" + ename + "`",
+          )
+        }
+        if args.length() != 1 {
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY_MISMATCH",
+            "`FixedArray::" + method_name + "` expects 1 argument, found " + args.length().to_string(),
+            "1 arg",
+            args.length().to_string() + " args",
+            "pass a value of type `" + ty_to_string(elem) + "`",
+          )
+        } else {
           let aty = check_expr(tc, env, args[0], Some(elem))
           if !ty_compat(elem, aty) {
             tc_err(
               tc,
               sp,
               "E_TYPE_MISMATCH",
-              "`FixedArray::contains` element type mismatch",
+              "`FixedArray::" + method_name + "` element type mismatch",
               ty_to_string(elem),
               ty_to_string(aty),
               "pass a value of type `" + ty_to_string(elem) + "`",
             )
           }
         }
-        return TBool
+        return if is_iof { TOption(TInt) } else { TBool }
       }
       if method_name == "fill" {
         if args.length() >= 1 {
@@ -25253,6 +25393,61 @@ fn check_method_call(
           return TImmArray(elem)
         }
         return TArray(elem)
+      }
+      if method_name == "contains" || method_name == "index_of" {
+        let is_iof = method_name == "index_of"
+        if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
+          let tps : Array[String] = []
+          collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
+          let mut cti = 0
+          while cti < tps.length() {
+            if str_arr_contains(env.type_params, tps[cti]) {
+              let _ = eq_tparams_add(tc, env.fn_key, tps[cti])
+              if env.in_verify {
+                let _ = verify_eq_tparams_add(tc, env.fn_key, tps[cti])
+              }
+            }
+            cti = cti + 1
+          }
+          let _ = record_eq_trait_obligations(tc, env.fn_key, elem)
+        }
+        if !ty_has_unresolved(elem) && !eq_comparable(tc, elem) {
+          let ename = ty_to_string(elem)
+          tc_err(
+            tc,
+            sp,
+            "E_TYPE_MISMATCH",
+            "`ImmArray::" + method_name + "` is not supported on non-`Eq` element type `" + ename + "`",
+            "value-comparable type",
+            ename,
+            "derive `Eq` or implement `Eq` for `" + ename + "`",
+          )
+        }
+        if args.length() != 1 {
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY_MISMATCH",
+            "`ImmArray::" + method_name + "` expects 1 argument, found " + args.length().to_string(),
+            "1 arg",
+            args.length().to_string() + " args",
+            "pass a value of type `" + ty_to_string(elem) + "`",
+          )
+        } else {
+          let aty = check_expr(tc, env, args[0], Some(elem))
+          if !ty_compat(elem, aty) {
+            tc_err(
+              tc,
+              sp,
+              "E_TYPE_MISMATCH",
+              "`ImmArray::" + method_name + "` element type mismatch",
+              ty_to_string(elem),
+              ty_to_string(aty),
+              "pass a value of type `" + ty_to_string(elem) + "`",
+            )
+          }
+        }
+        return if is_iof { TOption(TInt) } else { TBool }
       }
     }
     TMap(kty, vty) => {
@@ -26659,11 +26854,11 @@ fn tc_builtin_method_names(recv_ty : Ty) -> Array[String] {
       "write_substring",
     ]
     TArray(_) => [
-      "clear", "contains", "copy", "extend", "is_empty", "join", "length", "pop",
-      "push", "reverse", "sort", "swap", "take_imm", "to_imm", "truncate",
+      "clear", "contains", "copy", "extend", "index_of", "insert", "is_empty", "join", "length",
+      "pop", "push", "remove", "reverse", "sort", "swap", "take_imm", "to_imm", "truncate",
     ]
-    TFixedArray(_) => ["blit_to", "contains", "copy", "fill", "length", "swap", "to_imm"]
-    TImmArray(_) => ["copy", "is_empty", "length", "to_array"]
+    TFixedArray(_) => ["blit_to", "contains", "copy", "fill", "index_of", "length", "swap", "to_imm"]
+    TImmArray(_) => ["contains", "copy", "index_of", "is_empty", "length", "to_array"]
     TMap(_, _) => ["clear", "contains", "copy", "get", "keys", "length", "remove", "set"]
     TOption(_) => ["is_none", "is_some", "unwrap_or"]
     TResult(_, _) => ["is_err", "is_ok", "unwrap_or"]
@@ -26700,8 +26895,10 @@ fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, 
         ("did you mean `length`?", "length", "maybe")
       } else if method_name == "append" || method_name == "add" {
         ("use `.push(elem)` to append one item or `.extend(other)` for an array", "", "")
-      } else if method_name == "remove" || method_name == "splice" || method_name == "delete" {
-        ("`Array` has no `.remove()`; use `.pop()`, `.swap(i, last)` + `.pop()`, or an index loop", "", "")
+      } else if method_name == "delete" || method_name == "erase" {
+        ("did you mean `remove`?", "remove", "maybe")
+      } else if method_name == "splice" {
+        ("Pion `Array` has no `.splice()`; use `.remove(i)` or `.insert(i, v)`", "", "")
       } else if method_name == "filter" ||
         method_name == "map" ||
         method_name == "flat_map" ||
@@ -26709,8 +26906,8 @@ fn tc_builtin_method_alias_hint(recv_ty : Ty, method_name : String) -> (String, 
         method_name == "reduce" ||
         method_name == "for_each" {
         ("Pion arrays use explicit `for x in arr` loops instead of iterator chains", "", "")
-      } else if method_name == "index_of" || method_name == "find" || method_name == "position" {
-        ("use a `for i, x in arr` loop or `.contains(v)`", "", "")
+      } else if method_name == "find" || method_name == "position" {
+        ("did you mean `index_of`? (returns `Option[Int]`)", "index_of", "maybe")
       } else {
         ("", "", "")
       }
@@ -27953,13 +28150,13 @@ fn uniq_method_preserves_recv(
         mname == "truncate" || mname == "reverse" || mname == "swap" || mname == "join" {
         return true
       }
-      if mname == "contains" || mname == "sort" {
+      if mname == "contains" || mname == "index_of" || mname == "sort" {
         return uniq_ty_builtin_eq(et)
       }
-      if mname == "push" {
+      if mname == "push" || mname == "insert" {
         return is_send_ty(tc, et, []) || safe_last_fresh
       }
-      if mname == "pop" || mname == "copy" || mname == "extend" ||
+      if mname == "pop" || mname == "remove" || mname == "copy" || mname == "extend" ||
         mname == "to_imm" || mname == "take_imm" {
         return ty_is_pure_immut_send(tc, et, [])
       }
@@ -27969,7 +28166,7 @@ fn uniq_method_preserves_recv(
       if mname == "length" || mname == "swap" {
         return true
       }
-      if mname == "contains" {
+      if mname == "contains" || mname == "index_of" {
         return uniq_ty_builtin_eq(et)
       }
       if mname == "fill" {
