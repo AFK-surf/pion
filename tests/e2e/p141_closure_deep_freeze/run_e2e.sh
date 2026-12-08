@@ -162,68 +162,55 @@ fn wrap_parcel_getter[T](p : Parcel[T]) -> () -> T {
   fn() -> T { p.item }
 }
 
-fn enqueue_forwarded_parcel[T](w : World, p : Parcel[T]) -> Int {
-  let f = fn() -> Int {
+fn enqueue_forwarded_parcel[T](p : Parcel[T]) -> () -> Int {
+  fn() -> Int {
     let copy_p = p
     let _ = copy_p.item
     43
   }
-  let out : Channel[Int] = Channel::new(2)
-  scope(w, fn(sc : Scope) -> Unit {
-    spawn(sc, fn() -> Unit {
-      let g = move f
-      let ch2 : Channel[() -> Int] = Channel::new(2)
-      let _ = ch2.send(move g)
-      match ch2.try_recv() {
-        Ok(Some(g2)) => {
-          let _ = out.send(g2())
-        }
-        _ => ()
-      }
-    })
-  })
-  match out.try_recv() {
-    Ok(Some(v)) => v
-    _ => panic("t12a empty")
-  }
 }
 
-fn submit_forwarded_parcel[T](w : World, p : Parcel[T]) -> Int {
-  enqueue_forwarded_parcel(w, p)
+fn submit_forwarded_parcel[T](p : Parcel[T]) -> () -> Int {
+  enqueue_forwarded_parcel(p)
 }
 
-fn relay_forwarded_parcel[T](w : World, p : Parcel[T]) -> Int {
-  submit_forwarded_parcel(w, p)
+fn relay_forwarded_parcel[T](p : Parcel[T]) -> () -> Int {
+  submit_forwarded_parcel(p)
 }
 
-fn Parcel::send_via_worker[T](self : Parcel[T], w : World) -> Int {
-  let f = fn() -> Int {
+fn Parcel::send_via_worker[T](self : Parcel[T]) -> () -> Int {
+  fn() -> Int {
     let copy_p = self
     let _ = copy_p.item
     47
   }
-  let out : Channel[Int] = Channel::new(2)
-  scope(w, fn(sc : Scope) -> Unit {
-    spawn(sc, fn() -> Unit {
-      let g = move f
-      let ch2 : Channel[() -> Int] = Channel::new(2)
-      let _ = ch2.send(move g)
-      match ch2.try_recv() {
-        Ok(Some(g2)) => {
-          let _ = out.send(g2())
-        }
-        _ => ()
-      }
-    })
-  })
-  match out.try_recv() {
-    Ok(Some(v)) => v
-    _ => panic("t12b empty")
+}
+
+fn forward_method_parcel[T](p : Parcel[T]) -> () -> Int {
+  p.send_via_worker()
+}
+
+fn make_mut_clo(tag0 : String, data0 : String) -> (String) -> Inner {
+  let mut cell_b = Inner::{ tag: tag0, data: data0 }
+  fn(next : String) -> Inner {
+    let prev = cell_b
+    cell_b = Inner::{ tag: next, data: prev.data + "!" }
+    cell_b
   }
 }
 
-fn forward_method_parcel[T](w : World, p : Parcel[T]) -> Int {
-  p.send_via_worker(w)
+fn make_viewer_cb() -> (Req) -> String {
+  let vh = ViewerHolder::{ viewer_of: top_viewer }
+  fn(req : Req) -> String {
+    let v = (vh.viewer_of)(req)
+    v.name + ":" + v.workspace
+  }
+}
+
+fn make_bv_getter(s : String) -> () -> BytesView {
+  let b = s.to_bytes()
+  let bv = b.as_view()
+  fn() -> BytesView { bv }
 }
 
 fn make_const_clo(s : String) -> () -> String {
@@ -246,21 +233,23 @@ fn main(w : World) -> Unit {
   // 1. Struct -> closure -> nested closure -> struct -> String across 2 hops of spawn
   let p = "p" + (10 + 2).to_string()
   let s = "s" + (30 + 4).to_string()
-  let routes = make_routes(p, s)
   let out1 : Channel[String] = Channel::new(16)
   scope(w, fn(sc : Scope) -> Unit {
-    spawn(sc, fn() -> Unit {
-      let r = move routes
-      let mut i = 0
-      while i < 16 {
-        let handler = (r.decide)("req" + i.to_string())
+    let mut i = 0
+    while i < 16 {
+      let routes = make_routes(p, s)
+      let req = "req" + i.to_string()
+      spawn(sc, fn() -> Unit {
+        let r = move routes
         spawn(sc, fn() -> Unit {
-          let res = (move handler)()
+          let r2 = move r
+          let handler = (r2.decide)(req)
+          let res = handler()
           let _ = out1.send(res)
         })
-        i = i + 1
-      }
-    })
+      })
+      i = i + 1
+    }
   })
   let mut c1 = 0
   while c1 < 16 {
@@ -349,12 +338,7 @@ fn main(w : World) -> Unit {
   }
 
   // 5. Closure capturing a `mut` cell of RC type (`Inner`), moved across threads, read + mutated + sent
-  let mut cell_b = Inner::{ tag: "m0_" + (1 + 1).to_string(), data: "d0_" + (2 + 2).to_string() }
-  let mut_clo = fn(next : String) -> Inner {
-    let prev = cell_b
-    cell_b = Inner::{ tag: next, data: prev.data + "!" }
-    cell_b
-  }
+  let mut_clo = make_mut_clo("m0_" + (1 + 1).to_string(), "d0_" + (2 + 2).to_string())
   let ch5 : Channel[Inner] = Channel::new(4)
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit {
@@ -396,11 +380,7 @@ fn main(w : World) -> Unit {
   }
 
   // 7. Named top-level function value stored in struct, captured by closure, invoked across threads
-  let vh = ViewerHolder::{ viewer_of: top_viewer }
-  let vcb = fn(req : Req) -> String {
-    let v = (vh.viewer_of)(req)
-    v.name + ":" + v.workspace
-  }
+  let vcb = make_viewer_cb()
   let ch7 : Channel[String] = Channel::new(8)
   scope(w, fn(sc : Scope) -> Unit {
     spawn(sc, fn() -> Unit {
@@ -525,10 +505,8 @@ fn main(w : World) -> Unit {
   }
 
   // 11. BytesView captured in direct closure + generic closure + module-level dynamic BytesView const
-  let dyn_b11 = ("bv11_" + (17 + 18).to_string()).to_bytes()
-  let bv11a = dyn_b11.as_view()
-  let bv11b = ("bv11g_" + (19 + 20).to_string()).to_bytes().as_view()
-  let f11a = fn() -> BytesView { bv11a }
+  let f11a = make_bv_getter("bv11_" + (17 + 18).to_string())
+  let bv11b = ("bv11g_" + (19 + 20).to_string()).to_bytes().to_imm().as_view()
   let f11b = make_generic_getter(bv11b)
   let ch11 : Channel[String] = Channel::new(8)
   scope(w, fn(sc : Scope) -> Unit {
@@ -580,11 +558,29 @@ fn main(w : World) -> Unit {
   //     to the inner closure-creating helper: worker extracts p.item and re-sends it.
   let p12a = Parcel::{ item: "fwd12a_" + (21 + 22).to_string() }
   let p12b = Parcel::{ item: "fwd12b_" + (23 + 24).to_string() }
-  let r12a = relay_forwarded_parcel(w, p12a)
+  let f12a = relay_forwarded_parcel(p12a)
+  let f12b = forward_method_parcel(p12b)
+  let out12a : Channel[Int] = Channel::new(2)
+  let out12b : Channel[Int] = Channel::new(2)
+  scope(w, fn(sc : Scope) -> Unit {
+    spawn(sc, fn() -> Unit {
+      let g = move f12a
+      let ch2 : Channel[() -> Int] = Channel::new(2)
+      let _ = ch2.send(move g)
+      match ch2.try_recv() { Ok(Some(g2)) => { let _ = out12a.send(g2()) }; _ => () }
+    })
+    spawn(sc, fn() -> Unit {
+      let g = move f12b
+      let ch2 : Channel[() -> Int] = Channel::new(2)
+      let _ = ch2.send(move g)
+      match ch2.try_recv() { Ok(Some(g2)) => { let _ = out12b.send(g2()) }; _ => () }
+    })
+  })
+  let r12a = match out12a.try_recv() { Ok(Some(v)) => v; _ => panic("t12a empty") }
   if r12a != 43 {
     panic("t12a bad: " + r12a.to_string())
   }
-  let r12b = forward_method_parcel(w, p12b)
+  let r12b = match out12b.try_recv() { Ok(Some(v)) => v; _ => panic("t12b empty") }
   if r12b != 47 {
     panic("t12b bad: " + r12b.to_string())
   }
@@ -641,7 +637,9 @@ fn main(w : World) -> Unit {
   let d15_obj : dyn Label = Inner::{ tag: "dyn_" + (10 + 5).to_string(), data: "ok" }
   let d15_int : dyn Label = 99
   let f15 : () -> String = fn() -> String {
-    d15_obj.label() + "|" + d15_int.label()
+    let o = move d15_obj
+    let i = move d15_int
+    o.label() + "|" + i.label()
   }
   let ch15 : Channel[String] = Channel::new(4)
   scope(w, fn(sc : Scope) -> Unit {
