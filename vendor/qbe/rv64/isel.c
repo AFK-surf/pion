@@ -194,6 +194,8 @@ sel(Ins i, Fn *fn)
 		int ik = isd ? Kl : Kw;
 		int64_t abs_mask = isd ? 0x7fffffffffffffffLL : 0x7fffffffLL;
 		int64_t thresh = isd ? 0x4330000000000000LL : 0x4b000000LL;
+		int64_t inf_bits = isd ? 0x7ff0000000000000LL : 0x7f800000LL;
+		int64_t qbit = isd ? 0x0008000000000000LL : 0x00400000LL;
 		int ftoi_op = isd ? Odtosi : Ostosi;
 		int itof_op = isd ? Osltof : Oswtof;
 		int fgt_op = isd ? Ocgtd : Ocgts;
@@ -203,24 +205,34 @@ sel(Ins i, Fn *fn)
 		Ref sign = newtmp("rnd", ik, fn);
 		Ref inrng = newtmp("rnd", ik, fn);
 		Ref mask = newtmp("rnd", ik, fn);
+		Ref safe_bits = newtmp("rnd", ik, fn);
+		Ref rx_safe = newtmp("rnd", k, fn);
 		Ref iv = newtmp("rnd", ik, fn);
 		Ref t0 = newtmp("rnd", k, fn);
 		Ref tbits = newtmp("rnd", ik, fn);
 		Ref tsign = newtmp("rnd", ik, fn);
+		Ref is_nan = newtmp("rnd", ik, fn);
+		Ref nan_mask = newtmp("rnd", ik, fn);
+		Ref nan_q = newtmp("rnd", ik, fn);
+		Ref fb = newtmp("rnd", ik, fn);
 		Ref diff = newtmp("rnd", ik, fn);
 		Ref masked = newtmp("rnd", ik, fn);
 		Ref rbits = newtmp("rnd", ik, fn);
 
 		emit(Ocast, k, i.to, rbits, R);
-		emit(Oxor, ik, rbits, bits, masked);
+		emit(Oxor, ik, rbits, fb, masked);
 		emit(Oand, ik, masked, diff, mask);
-		emit(Oxor, ik, diff, tsign, bits);
-		emit(Osub, ik, mask, CON_Z, inrng);
-		i0 = curi;
-		fixarg(&i0->arg[0], ik, i0, fn);
-		emit(Ocultl, ik, inrng, abs, getcon(thresh, fn));
+		emit(Oxor, ik, diff, tsign, fb);
+		emit(Oor, ik, fb, bits, nan_q);
+		emit(Oand, ik, nan_q, nan_mask, getcon(qbit, fn));
 		i0 = curi;
 		fixarg(&i0->arg[1], ik, i0, fn);
+		emit(Osub, ik, nan_mask, CON_Z, is_nan);
+		i0 = curi;
+		fixarg(&i0->arg[0], ik, i0, fn);
+		emit(Ocultl, ik, is_nan, getcon(inf_bits, fn), abs);
+		i0 = curi;
+		fixarg(&i0->arg[0], ik, i0, fn);
 		emit(Oor, ik, tsign, tbits, sign);
 		if (i.op != Otrunc) {
 			Ref adj = newtmp("rnd", ik, fn);
@@ -230,14 +242,22 @@ sel(Ins i, Fn *fn)
 			emit(itof_op, k, t, iv2, R);
 			emit(i.op == Ofloor ? Osub : Oadd, ik, iv2, iv, adj);
 			if (i.op == Ofloor)
-				emit(fgt_op, ik, adj, t0, rx);
+				emit(fgt_op, ik, adj, t0, rx_safe);
 			else
-				emit(fgt_op, ik, adj, rx, t0);
+				emit(fgt_op, ik, adj, rx_safe, t0);
 		} else {
 			emit(Ocast, ik, tbits, t0, R);
 		}
 		emit(itof_op, k, t0, iv, R);
-		emit(ftoi_op, ik, iv, rx, R);
+		emit(ftoi_op, ik, iv, rx_safe, R);
+		emit(Ocast, k, rx_safe, safe_bits, R);
+		emit(Oand, ik, safe_bits, bits, mask);
+		emit(Osub, ik, mask, CON_Z, inrng);
+		i0 = curi;
+		fixarg(&i0->arg[0], ik, i0, fn);
+		emit(Ocultl, ik, inrng, abs, getcon(thresh, fn));
+		i0 = curi;
+		fixarg(&i0->arg[1], ik, i0, fn);
 		emit(Oxor, ik, sign, bits, abs);
 		emit(Oand, ik, abs, bits, getcon(abs_mask, fn));
 		i0 = curi;

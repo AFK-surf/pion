@@ -879,6 +879,7 @@ void pe_emitfin(FILE *);
 void arm64_hoist_consts(Fn *);
 
 /* amd64/isel.c */
+void amd64_lower_fp_round(Fn *);
 void amd64_hoist_consts(Fn *);
 
 /* arm64/macho.c (Mach-O for arm64_apple/ios_arm64/ios_sim_arm64 + PE/COFF for arm64_win + ELF64 for arm64) */

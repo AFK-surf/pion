@@ -201,8 +201,11 @@ f32_round_bits(uint32_t bits, int op)
 	uint32_t sign = bits & 0x80000000u;
 	uint32_t mag = bits & 0x7fffffffu;
 	int exp = (int)(mag >> 23) - 127;
-	if (exp >= 23)
+	if (exp >= 23) {
+		if (mag > 0x7f800000u)
+			return bits | 0x00400000u;
 		return bits;
+	}
 	if (exp < 0) {
 		if (mag == 0)
 			return bits;
@@ -228,8 +231,11 @@ f64_round_bits(uint64_t bits, int op)
 	uint64_t sign = bits & 0x8000000000000000ULL;
 	uint64_t mag = bits & 0x7fffffffffffffffULL;
 	int exp = (int)(mag >> 52) - 1023;
-	if (exp >= 52)
+	if (exp >= 52) {
+		if (mag > 0x7ff0000000000000ULL)
+			return bits | 0x0008000000000000ULL;
 		return bits;
+	}
 	if (exp < 0) {
 		if (mag == 0)
 			return bits;

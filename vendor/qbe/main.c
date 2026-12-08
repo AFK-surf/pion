@@ -141,7 +141,8 @@ is_cold_rc_or_hlt(const Blk *b)
 		return 0;
 	return strncmp(b->name, "_rci_slow_", 10) == 0
 		|| strncmp(b->name, "_rcd_slow_", 10) == 0
-		|| strncmp(b->name, "_rcd_drop_", 10) == 0;
+		|| strncmp(b->name, "_rcd_drop_", 10) == 0
+		|| strncmp(b->name, "rnds.", 5) == 0;
 }
 
 static int
@@ -703,6 +704,8 @@ func(Fn *fn)
 	}
 	T.abi1(fn);
 	simpl(fn);
+	if (strncmp(T.name, "amd64", 5) == 0)
+		amd64_lower_fp_round(fn);
 	fillcfg(fn);
 	filluse(fn);
 	T.isel(fn);
