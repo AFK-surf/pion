@@ -1451,3 +1451,365 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
   let (ok_u, ok_u_js, _) = check_one(ok_unique)
   assert_true(ok_u, ok_u_js)
 }
+
+///|
+test "mutex: ty_nonsend_parts bounded on expansive recursion and cross-pkg private types" {
+  // 1. Expansive polymorphic struct & enum recursion must fail closed within bounded
+  // memory/time instead of blowing up `subst_ty` / `ty_to_string` exponentially (OOM).
+  let grow_ok =
+    #|struct Grow[T] { v : T, next : Option[Grow[(T, T)]] }
+    #|enum EGrow[T] { Leaf(T), More(EGrow[(T, T)]) }
+    #|pub fn f(
+    #|  m1 : Mutex[Grow[Array[Int]]],
+    #|  m2 : Mutex[Grow[Int]],
+    #|  m3 : Mutex[EGrow[Array[Int]]],
+    #|) -> Int {
+    #|  let a = m1.with_lock(fn(g : Grow[Array[Int]]) -> Int { g.v.length() })
+    #|  let b = m2.with_lock(fn(g : Grow[Int]) -> Grow[Int] { g })
+    #|  let c = m3.with_lock(fn(e : EGrow[Array[Int]]) -> Int {
+    #|    match e { Leaf(xs) => xs.length(); More(_) => 0 }
+    #|  })
+    #|  a + b.v + c
+    #|}
+  let (g_ok, g_js, _) = check_one(grow_ok)
+  assert_true(g_ok, "Send returns from expansive Grow/EGrow Mutex must pass: " + g_js)
+
+  let grow_bad =
+    #|struct Grow[T] { v : T, next : Option[Grow[(T, T)]] }
+    #|enum EGrow[T] { Leaf(T), More(EGrow[(T, T)]) }
+    #|pub fn f(
+    #|  m1 : Mutex[Grow[Array[Int]]],
+    #|  m2 : Mutex[EGrow[Array[Int]]],
+    #|) -> Int {
+    #|  let a = m1.with_lock(fn(g : Grow[Array[Int]]) -> Array[Int] { g.v })
+    #|  let b = m1.with_lock(fn(g : Grow[Array[Int]]) -> Grow[Array[Int]] { g })
+    #|  let c = m2.with_lock(fn(e : EGrow[Array[Int]]) -> EGrow[Array[Int]] { e })
+    #|  ignore(b)
+    #|  ignore(c)
+    #|  a.length()
+    #|}
+  assert_eq(mx_codes(grow_bad), ["7:E_NOT_SEND", "8:E_NOT_SEND", "9:E_NOT_SEND"])
+
+  // 2. Regular recursive generics and finite deep generic nesting stay precise (non-opaque):
+  // disjoint `!Send` returns stay allowed while aliasing parts are rejected.
+  let chain_ok =
+    #|struct Chain[T] { v : T, next : Option[Chain[T]] }
+    #|struct Layer[T] { v : T }
+    #|pub fn f(
+    #|  mc : Mutex[Chain[Array[Int]]],
+    #|  ml : Mutex[Layer[Layer[Layer[Layer[Layer[Layer[Layer[Layer[Array[Int]]]]]]]]]],
+    #|) -> Int {
+    #|  let b1 = mc.with_lock(fn(_c : Chain[Array[Int]]) -> Bytes { Bytes::new(0) })
+    #|  let b2 = ml.with_lock(fn(_l : Layer[Layer[Layer[Layer[Layer[Layer[Layer[Layer[Array[Int]]]]]]]]]) -> Bytes { Bytes::new(0) })
+    #|  b1.length() + b2.length()
+    #|}
+  let (ch_ok, ch_js, _) = check_one(chain_ok)
+  assert_true(ch_ok, "regular recursive & finite nested Mutex with disjoint !Send return must pass: " + ch_js)
+
+  let chain_bad =
+    #|struct Chain[T] { v : T, next : Option[Chain[T]] }
+    #|struct Layer[T] { v : T }
+    #|pub fn f(
+    #|  mc : Mutex[Chain[Array[Int]]],
+    #|  ml : Mutex[Layer[Layer[Layer[Layer[Layer[Layer[Layer[Layer[Array[Int]]]]]]]]]],
+    #|) -> Int {
+    #|  let a1 = mc.with_lock(fn(c : Chain[Array[Int]]) -> Array[Int] { c.v })
+    #|  let a2 = ml.with_lock(fn(l : Layer[Layer[Layer[Layer[Layer[Layer[Layer[Layer[Array[Int]]]]]]]]]) -> Array[Int] {
+    #|    l.v.v.v.v.v.v.v.v
+    #|  })
+    #|  a1.length() + a2.length()
+    #|}
+  assert_eq(mx_codes(chain_bad), ["7:E_NOT_SEND", "8:E_NOT_SEND"])
+
+  // 3. Cross-package private struct/enum fields (cold source AND warm `.pionstub`) +
+  // transitive alias lookup must resolve via `tc_lookup_struct_info` / `tc_lookup_enum_info_qualified`.
+  let dep_src =
+    #|struct PrivBuf { xs : Array[Int] }
+    #|enum PrivKind { One(Array[Int]), Empty }
+    #|pub struct PubBox { priv inner : PrivBuf }
+    #|pub struct PubEnumBox { priv kind : PrivKind }
+    #|pub struct Counter { mut n : Int }
+    #|pub fn leak_box(b : PubBox) -> Array[Int] { b.inner.xs }
+    #|pub fn leak_enum(b : PubEnumBox) -> Array[Int] {
+    #|  match b.kind { One(xs) => xs; Empty => [] }
+    #|}
+  let dep_cr = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], false)
+  assert_true(dep_cr.diagnostics.length() == 0, check_result_to_json(dep_cr.diagnostics))
+  let dep_stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  let dep_stub_cr = check_source_files_with_imports("dep", ["dep.pionstub"], [dep_stub], [], false)
+  assert_true(dep_stub_cr.diagnostics.length() == 0, check_result_to_json(dep_stub_cr.diagnostics))
+
+  let mid_src =
+    #|import "dep" as d
+    #|pub struct Wrap { c : d::Counter }
+  let mid_cr = check_source_files_with_imports(
+    "mid",
+    ["mid.pion"],
+    [mid_src],
+    [ImportedPkg::{ name: "dep", tc: dep_cr.tc }],
+    false,
+  )
+  assert_true(mid_cr.diagnostics.length() == 0, check_result_to_json(mid_cr.diagnostics))
+  let mid_stub = emit_pion_stub_ex_tc(mid_cr.pkg, mid_cr.tc, "", "")
+  let mid_stub_cr = check_source_files_with_imports(
+    "mid",
+    ["mid.pionstub"],
+    [mid_stub],
+    [ImportedPkg::{ name: "dep", tc: dep_stub_cr.tc }],
+    false,
+  )
+  assert_true(mid_stub_cr.diagnostics.length() == 0, check_result_to_json(mid_stub_cr.diagnostics))
+
+  let xpkg_ok =
+    #|import "dep" as dep
+    #|import "mid" as mid
+    #|pub fn f(
+    #|  mb : Mutex[dep::PubBox],
+    #|  me : Mutex[dep::PubEnumBox],
+    #|  mw : Mutex[mid::Wrap],
+    #|) -> Int {
+    #|  let b1 = mb.with_lock(fn(_b : dep::PubBox) -> Bytes { Bytes::new(0) })
+    #|  let b2 = me.with_lock(fn(_e : dep::PubEnumBox) -> Bytes { Bytes::new(0) })
+    #|  let b3 = mw.with_lock(fn(_w : mid::Wrap) -> Bytes { Bytes::new(0) })
+    #|  b1.length() + b2.length() + b3.length()
+    #|}
+  let xpkg_transitive_ok =
+    #|import "mid" as mid
+    #|pub fn f(mw : Mutex[mid::Wrap]) -> Int {
+    #|  let b = mw.with_lock(fn(_w : mid::Wrap) -> Bytes { Bytes::new(0) })
+    #|  b.length()
+    #|}
+  let xpkg_bad =
+    #|import "dep" as d
+    #|import "mid" as mid
+    #|pub fn f(
+    #|  mb : Mutex[d::PubBox],
+    #|  me : Mutex[d::PubEnumBox],
+    #|  mw : Mutex[mid::Wrap],
+    #|) -> Int {
+    #|  let a1 = mb.with_lock(fn(b : d::PubBox) -> Array[Int] { d::leak_box(b) })
+    #|  let a2 = me.with_lock(fn(e : d::PubEnumBox) -> Array[Int] { d::leak_enum(e) })
+    #|  let c3 = mw.with_lock(fn(w : mid::Wrap) -> d::Counter { w.c })
+    #|  a1.length() + a2.length() + c3.n
+    #|}
+  for pair in [
+    (ImportedPkg::{ name: "dep", tc: dep_cr.tc }, ImportedPkg::{ name: "mid", tc: mid_cr.tc }),
+    (ImportedPkg::{ name: "dep", tc: dep_stub_cr.tc }, ImportedPkg::{ name: "mid", tc: mid_stub_cr.tc }),
+  ] {
+    let (dimp, mimp) = pair
+    let ok_cr = check_source_files_with_imports("caller_ok", ["caller_ok.pion"], [xpkg_ok], [dimp, mimp], false)
+    assert_true(
+      ok_cr.diagnostics.length() == 0,
+      "xpkg private-field & transitive Mutex disjoint !Send return must pass: " + check_result_to_json(ok_cr.diagnostics),
+    )
+    let tr_cr = check_source_files_with_imports("caller_tr", ["caller_tr.pion"], [xpkg_transitive_ok], [mimp], false)
+    assert_true(
+      tr_cr.diagnostics.length() == 0,
+      "transitive-only Mutex disjoint !Send return must pass: " + check_result_to_json(tr_cr.diagnostics),
+    )
+    let bad_cr = check_source_files_with_imports("caller_bad", ["caller_bad.pion"], [xpkg_bad], [dimp, mimp], false)
+    assert_true(
+      bad_cr.diagnostics.length() == 3,
+      "xpkg private-field & aliased transitive Mutex escapes must all be rejected: " + check_result_to_json(bad_cr.diagnostics),
+    )
+    for d in bad_cr.diagnostics {
+      assert_eq(d.code, "E_NOT_SEND")
+    }
+  }
+
+  // 4. Tagged structural identity: a type parameter shadowing `Bytes` (or `Array[Bytes]`)
+  // must stay opaque even after built-in `Bytes` / `Array[Bytes]` was already visited.
+  let shadow_tparam =
+    #|struct ShadowPair[Bytes] { a : Array[Int], b : Bytes }
+    #|struct ConcreteBytes { b : Array[Int] }
+    #|pub fn f[Bytes](m : Mutex[(Array[Int], Bytes)]) -> Array[String] {
+    #|  m.with_lock(fn(_v : (Array[Int], Bytes)) -> Array[String] { [] })
+    #|}
+    #|pub fn g[Bytes](m : Mutex[(Bytes, Array[Bytes])]) -> Array[String] {
+    #|  m.with_lock(fn(_v : (Bytes, Array[Bytes])) -> Array[String] { [] })
+    #|}
+    #|pub fn h[Bytes](m : Mutex[ShadowPair[Bytes]]) -> Array[String] {
+    #|  m.with_lock(fn(_v : ShadowPair[Bytes]) -> Array[String] { [] })
+    #|}
+  assert_eq(mx_codes(shadow_tparam), ["4:E_NOT_SEND", "7:E_NOT_SEND", "10:E_NOT_SEND"])
+
+  // Also test built-in `Bytes` visited BEFORE shadowed `TParam("Bytes")` via a wrapper struct.
+  let shadow_bytes_order =
+    #|struct BuiltinBuf { raw : Bytes }
+    #|struct WithShadow[Bytes] { first : BuiltinBuf, second : Array[Bytes] }
+    #|pub fn f[Bytes](m : Mutex[WithShadow[Bytes]]) -> Array[Int] {
+    #|  m.with_lock(fn(_v : WithShadow[Bytes]) -> Array[Int] { [] })
+    #|}
+  assert_eq(mx_codes(shadow_bytes_order), ["4:E_NOT_SEND"])
+
+  // 5. Finite compatibility parity:
+  // (a) 256/257-element all-Int tuple inside a mutable struct (and generic `Big[T]` at `Int`)
+  // must remain accepted when returning disjoint `Bytes`.
+  let sb_tup = StringBuilder()
+  sb_tup.write_string("struct WidePad { mut x : Int, pad : (")
+  let mut ti = 0
+  while ti < 257 {
+    if ti > 0 {
+      sb_tup.write_string(", ")
+    }
+    sb_tup.write_string("Int")
+    ti = ti + 1
+  }
+  sb_tup.write_string(") }\n")
+  sb_tup.write_string("struct WideGen[T] { mut x : Int, pad : (")
+  ti = 0
+  while ti < 257 {
+    if ti > 0 {
+      sb_tup.write_string(", ")
+    }
+    sb_tup.write_string("T")
+    ti = ti + 1
+  }
+  sb_tup.write_string(") }\n")
+  sb_tup.write_string("pub fn f(m1 : Mutex[WidePad], m2 : Mutex[WideGen[Int]]) -> Int {\n")
+  sb_tup.write_string("  let b1 = m1.with_lock(fn(_v : WidePad) -> Bytes { Bytes::new(0) })\n")
+  sb_tup.write_string("  let b2 = m2.with_lock(fn(_v : WideGen[Int]) -> Bytes { Bytes::new(0) })\n")
+  sb_tup.write_string("  b1.length() + b2.length()\n}\n")
+  let (ok_tup, js_tup, _) = check_one(sb_tup.to_string())
+  assert_true(ok_tup, "257-element Send tuple field in mut/generic struct must pass: " + js_tup)
+
+  // (b) 65 distinct non-Send parts (matching baseline `out.length() > 64`) passes; 66 fails closed.
+  let sb_65 = StringBuilder()
+  sb_65.write_string("struct C0 { xs : Array[Int] }\n")
+  let mut ci = 1
+  while ci <= 63 {
+    sb_65.write_string("struct C" + ci.to_string() + " { next : C" + (ci - 1).to_string() + " }\n")
+    ci = ci + 1
+  }
+  sb_65.write_string("struct C64 { next : C63 }\n")
+  sb_65.write_string("pub fn ok65(m : Mutex[C63]) -> Bytes { m.with_lock(fn(_v : C63) -> Bytes { Bytes::new(0) }) }\n")
+  let (ok_65, js_65, _) = check_one(sb_65.to_string())
+  assert_true(ok_65, "65 non-Send parts (C63..C0 + Array[Int]) must pass: " + js_65)
+  sb_65.write_string("pub fn bad66(m : Mutex[C64]) -> Bytes { m.with_lock(fn(_v : C64) -> Bytes { Bytes::new(0) }) }\n")
+  let (ok_66, js_66, _) = check_one(sb_65.to_string())
+  assert_true(!ok_66 && js_66.contains("E_NOT_SEND"), "66 non-Send parts must fail closed: " + js_66)
+
+  // 6. Finite diamond DAG (40 deep, 2^40 paths) + self-recursive diamond DAG + mutual bad cycle
+  // must classify in linear time without premature cycle caching.
+  let sb_dag = StringBuilder()
+  sb_dag.write_string("struct S0 { v : Int }\n")
+  sb_dag.write_string("struct M0 { xs : Array[Int] }\n")
+  sb_dag.write_string("struct R0 { next : Option[R0] }\n")
+  let mut di = 1
+  while di <= 40 {
+    let p = (di - 1).to_string()
+    let c = di.to_string()
+    sb_dag.write_string("struct S" + c + " { a : S" + p + ", b : S" + p + " }\n")
+    sb_dag.write_string("struct M" + c + " { a : M" + p + ", b : M" + p + " }\n")
+    sb_dag.write_string("struct R" + c + " { a : R" + p + ", b : R" + p + " }\n")
+    di = di + 1
+  }
+  sb_dag.write_string("pub fn f(ms : Mutex[S40], mm : Mutex[M40], mr : Mutex[R40]) -> Int {\n")
+  sb_dag.write_string("  let s = ms.with_lock(fn(v : S40) -> S40 { v })\n")
+  sb_dag.write_string("  let n = mm.with_lock(fn(_v : M40) -> Int { 1 })\n")
+  sb_dag.write_string("  let r = mr.with_lock(fn(v : R40) -> R40 { v })\n")
+  sb_dag.write_string("  ignore(s); ignore(r); n\n}\n")
+  let (ok_dag, js_dag, _) = check_one(sb_dag.to_string())
+  assert_true(ok_dag, "40-deep diamond DAG Send/Mutex/self-recursive must pass linearly: " + js_dag)
+
+  // Mutual cycle A <-> B where A has a non-Send field: B must NOT be prematurely cached as Send
+  // even within a single `is_send_ty` call (`CycWrap` checks `Mutex[CycA]` first, then `CycB`).
+  let bad_cyc =
+    #|struct CycA { b : Option[CycB], bad : Array[Int] }
+    #|struct CycB { a : Option[CycA] }
+    #|struct CycWrap { m : Mutex[CycA], b : CycB }
+    #|pub fn f(ma : Mutex[CycA], mb : Mutex[CycB], mw : Mutex[CycWrap]) -> Int {
+    #|  let _ = ma.with_lock(fn(a : CycA) -> CycA { a })
+    #|  let _ = mb.with_lock(fn(b : CycB) -> CycB { b })
+    #|  let _ = mw.with_lock(fn(w : CycWrap) -> CycWrap { w })
+    #|  0
+    #|}
+  assert_eq(mx_codes(bad_cyc), ["5:E_NOT_SEND", "6:E_NOT_SEND", "7:E_NOT_SEND"])
+
+  // 7. Partially-inferred `Result`/`Option`/`Tuple` callback returns (e.g. `Ok(v)` / `Err(v)` /
+  // `(v, None)` where the unconstructed branch stays unresolved) must still reject aliasing payloads
+  // while accepting Send or disjoint !Send payloads.
+  let partial_bad =
+    #|pub fn f(m : Mutex[Array[Int]]) -> Unit {
+    #|  let _ = m.with_lock(fn(v) { Ok(v) })
+    #|  let _ = m.with_lock(fn(v) { Err(v) })
+    #|  let _ = m.with_lock(fn(v) { (v, None) })
+    #|  let _ = m.with_lock(fn(v) { Ok(fn() -> Int { v.length() }) })
+    #|}
+  assert_eq(mx_codes(partial_bad), ["2:E_NOT_SEND", "3:E_NOT_SEND", "4:E_NOT_SEND", "5:E_NOT_SEND"])
+
+  let partial_ok =
+    #|pub fn f(m : Mutex[Array[Int]]) -> Unit {
+    #|  let _ = m.with_lock(fn(v) { Ok(v.length()) })
+    #|  let _ = m.with_lock(fn(_v) { Ok(Bytes::new(0)) })
+    #|  let _ = m.with_lock(fn(_v) { None })
+    #|}
+  let (pok, pjs, _) = check_one(partial_ok)
+  assert_true(pok, "partially-inferred non-aliasing with_lock returns must pass: " + pjs)
+
+  // 8. Finite non-recursive 12-layer 4-tuple phantom/payload generic chain (4^12 = 16M leaves)
+  // must stay O(DAG size) with hash-consed `TyIntern` and never hit a false node cutoff.
+  let sb_q = StringBuilder()
+  sb_q.write_string("struct Q0[T] { mut x : Int }\n")
+  let mut qi = 1
+  while qi <= 12 {
+    sb_q.write_string("struct Q" + qi.to_string() + "[T] { f : Q" + (qi - 1).to_string() + "[(T, T, T, T)] }\n")
+    qi = qi + 1
+  }
+  sb_q.write_string("pub fn f(m : Mutex[Q12[Int]]) -> Bytes {\n")
+  sb_q.write_string("  m.with_lock(fn(_v : Q12[Int]) -> Bytes { Bytes::new(0) })\n}\n")
+  let (qok, qjs, _) = check_one(sb_q.to_string())
+  assert_true(qok, "12-layer 4-tuple finite generic chain must pass via DAG interning: " + qjs)
+
+  // 9. Single dense 40-layer SCC diamond (`H40 -> (H39, H39) -> ... -> H0 -> H40`, 2^40 paths
+  // inside ONE SCC!) must classify in linear visits (<= 41), not exponential.
+  let sb_scc = StringBuilder()
+  sb_scc.write_string("struct H0 { root : Option[H40] }\n")
+  let mut hi = 1
+  while hi <= 40 {
+    let p = (hi - 1).to_string()
+    let c = hi.to_string()
+    sb_scc.write_string("struct H" + c + " { a : H" + p + ", b : H" + p + " }\n")
+    hi = hi + 1
+  }
+  sb_scc.write_string("pub fn keep(m : Mutex[H40]) -> H40 { m.with_lock(fn(v : H40) -> H40 { v }) }\n")
+  let scc_cr = check_source_files_with_imports("scc_dag", ["scc_dag.pion"], [sb_scc.to_string()], [], false)
+  assert_true(scc_cr.diagnostics.length() == 0, "40-layer single-SCC diamond must pass: " + check_result_to_json(scc_cr.diagnostics))
+  let (h40_send, h40_visits) = is_send_ty_count_visits(scc_cr.tc, TStruct("H40", []))
+  assert_true(h40_send, "H40 single-SCC diamond must be Send")
+  assert_true(h40_visits <= 41, "H40 single-SCC diamond must classify in <= 41 visits, got " + h40_visits.to_string())
+
+  // 10. Leaf quotient parity (`ty_intern_leaf` delegates to `send_abstract_arg_with_state`):
+  // Float/Double and their tuple Map keys inside an inner `Mutex[Map[K, Bytes]]` stay `Send`,
+  // and every leaf `Ty` quotient matches `send_abstract_arg_with_state` identically.
+  let float_map_ok =
+    #|struct MF { mut n : Int, m : Mutex[Map[Float, Bytes]] }
+    #|struct MD { mut n : Int, m : Mutex[Map[Double, Bytes]] }
+    #|struct MFF { mut n : Int, m : Mutex[Map[(Float, Float), Bytes]] }
+    #|struct MDD { mut n : Int, m : Mutex[Map[(Double, Double), Bytes]] }
+    #|pub fn f(a : Mutex[MF], b : Mutex[MD], c : Mutex[MFF], d : Mutex[MDD]) -> Int {
+    #|  let b1 = a.with_lock(fn(_v : MF) -> Bytes { Bytes::new(0) })
+    #|  let b2 = b.with_lock(fn(_v : MD) -> Bytes { Bytes::new(0) })
+    #|  let b3 = c.with_lock(fn(_v : MFF) -> Bytes { Bytes::new(0) })
+    #|  let b4 = d.with_lock(fn(_v : MDD) -> Bytes { Bytes::new(0) })
+    #|  b1.length() + b2.length() + b3.length() + b4.length()
+    #|}
+  let (fm_ok, fm_js, _) = check_one(float_map_ok)
+  assert_true(fm_ok, "Float/Double and tuple Map keys inside Mutex[Map[K, Bytes]] must stay Send: " + fm_js)
+
+  let all_leaves : Array[Ty] = [
+    TInt, TInt64, TUInt, TUInt64, TDouble, TFloat, TBool, TByte, TInt8, TChar,
+    TString, TUnit, TPtr, TStringBuilder, TBytes, TImmBytes, TStrView, TBytesView,
+    TImmBytesView, TWorld, TScope, TAtomicInt, TNever, TError,
+  ]
+  let parity_intern = ty_intern_new()
+  let parity_empty : Map[String, Int] = Map([])
+  for lt in all_leaves {
+    let lid = ty_intern_ty(scc_cr.tc, parity_intern, lt, parity_empty)
+    let want_q = send_abstract_arg_with_state(scc_cr.tc, lt, send_state_new())
+    assert_true(
+      ty_exact_eq(parity_intern.quots[lid], want_q),
+      "leaf quotient drift on " + ty_to_string(lt),
+    )
+  }
+}
