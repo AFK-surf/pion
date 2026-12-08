@@ -481,6 +481,8 @@ pub struct FnInfo {
   param_tys : Array[Ty]
   ret_ty : Ty
   is_imported : Bool
+  last_named_or_default_idx : Int
+  has_default : Bool
 }
 
 ///|
@@ -919,12 +921,25 @@ pub struct TypeChecker {
   mut_global_exports : Map[String, Bool]
   /// Lightweight side tables for `mut_global` concurrency analysis (independent of `record_pir_tys`).
   mut track_mg_tys : Bool
+  mut track_mg_non_send : Bool
+  mut cur_decl_in_pass3 : Bool
+  mut cur_decl_has_mg_boundary : Bool
+  decl_non_send_spans : Array[Span]
+  mg_boundary_decls : Map[Int64, Bool]
   mg_non_send_spans : Map[Int64, Bool]
   mg_boundaries : Map[Int64, Int]
   dyn_method_calls : Map[Int64, String]
   tparam_trait_calls : Map[Int64, String]
   mg_tp_obligs : Map[String, Array[String]]
   mg_tp_inst_tys : Array[Ty]
+  /// Package-wide memo for non-generic `TStruct`/`TEnum` `is_send_ty` during Pass 3.
+  send_cache : Map[String, Bool]
+  /// Reusable `Env` scope maps shared across Pass 3 declarations.
+  env_scope_pool : Array[Map[String, VarBinding]]
+  env_moved_shadow_pool : Array[Map[String, Span]]
+  /// Fast-path flags for `mut_global` edge collection.
+  mut has_eq_op_infer : Bool
+  mut has_any_default_param : Bool
 }
 
 ///|
@@ -994,6 +1009,92 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     uniq_repeat_depth: 0,
     uniq_last_recv_ty: TError,
     next_clo_once: false,
+  }
+}
+
+///|
+fn env_new_pooled(
+  tc : TypeChecker,
+  ret_ty : Ty,
+  type_params : Array[String],
+) -> Env {
+  let sc0 = match tc.env_scope_pool.pop() {
+    Some(m) => m
+    None => Map([])
+  }
+  let sh0 = match tc.env_moved_shadow_pool.pop() {
+    Some(m) => m
+    None => Map([])
+  }
+  Env::{
+    scopes: [sc0],
+    moved: Map([]),
+    has_world: false,
+    ret_ty: ret_ty,
+    type_params: type_params,
+    type_bounds: Map([]),
+    fn_key: "",
+    fn_lparen_span: span_empty(),
+    fn_has_params: false,
+    closure_scope_floor: 0,
+    in_loop_depth: 0,
+    in_bench_top: false,
+    bench_loop_count: 0,
+    in_bench_loop: false,
+    inferred_ret: None,
+    in_default_arg: false,
+    in_default_expr: false,
+    in_no_io: false,
+    no_io_fn_name: "",
+    in_verify: false,
+    verify_fn_name: "",
+    record_pir_tys: false,
+    mut_params: Map([]),
+    moved_shadow_stack: [sh0],
+    scope_pool: tc.env_scope_pool,
+    moved_shadow_pool: tc.env_moved_shadow_pool,
+    track_unique: false,
+    last_expr_fresh: true,
+    last_expr_send_clo: false,
+    last_expr_pure_send_clo: false,
+    children_all_fresh: true,
+    pat_bind_fresh: false,
+    branch_depth: 0,
+    uniq_repeat_depth: 0,
+    uniq_last_recv_ty: TError,
+    next_clo_once: false,
+  }
+}
+
+///|
+fn env_release(tc : TypeChecker, env : Env) -> Unit {
+  while env.scopes.length() > 0 {
+    match env.scopes.pop() {
+      Some(m) => {
+        let slen = m.length()
+        if slen <= 32 && tc.env_scope_pool.length() < 16 {
+          if slen > 0 {
+            m.clear()
+          }
+          tc.env_scope_pool.push(m)
+        }
+      }
+      None => ()
+    }
+  }
+  while env.moved_shadow_stack.length() > 0 {
+    match env.moved_shadow_stack.pop() {
+      Some(m) => {
+        let mlen = m.length()
+        if mlen <= 32 && tc.env_moved_shadow_pool.length() < 16 {
+          if mlen > 0 {
+            m.clear()
+          }
+          tc.env_moved_shadow_pool.push(m)
+        }
+      }
+      None => ()
+    }
   }
 }
 
@@ -1152,7 +1253,8 @@ fn env_define_line(
   decl_line : Int,
 ) -> Unit {
   let top = env.scopes[env.scopes.length() - 1]
-  let already_in_top = top.contains(name)
+  let has_moved = env.moved.length() > 0
+  let already_in_top = if has_moved { top.contains(name) } else { false }
   top.set(name, VarBinding::{
     name: name,
     ty: ty,
@@ -1173,7 +1275,9 @@ fn env_define_line(
     TWorld => env.has_world = true
     _ => ()
   }
-  env_record_define_moved_shadow(env, name, already_in_top)
+  if has_moved {
+    env_record_define_moved_shadow(env, name, already_in_top)
+  }
 }
 
 ///|
@@ -1201,7 +1305,8 @@ fn env_define_param(
   decl_line : Int,
 ) -> Unit {
   let top = env.scopes[env.scopes.length() - 1]
-  let already_in_top = top.contains(name)
+  let has_moved = env.moved.length() > 0
+  let already_in_top = if has_moved { top.contains(name) } else { false }
   top.set(name, VarBinding::{
     name: name,
     ty: ty,
@@ -1222,7 +1327,9 @@ fn env_define_param(
     TWorld => env.has_world = true
     _ => ()
   }
-  env_record_define_moved_shadow(env, name, already_in_top)
+  if has_moved {
+    env_record_define_moved_shadow(env, name, already_in_top)
+  }
 }
 
 ///|
@@ -1234,7 +1341,8 @@ fn env_define_param_at(
   decl_span : Span,
 ) -> Unit {
   let top = env.scopes[env.scopes.length() - 1]
-  let already_in_top = top.contains(name)
+  let has_moved = env.moved.length() > 0
+  let already_in_top = if has_moved { top.contains(name) } else { false }
   top.set(name, VarBinding::{
     name: name,
     ty: ty,
@@ -1255,7 +1363,9 @@ fn env_define_param_at(
     TWorld => env.has_world = true
     _ => ()
   }
-  env_record_define_moved_shadow(env, name, already_in_top)
+  if has_moved {
+    env_record_define_moved_shadow(env, name, already_in_top)
+  }
 }
 
 ///|
@@ -1330,7 +1440,8 @@ fn env_define_let(
   init_end_col : Int,
 ) -> Unit {
   let top = env.scopes[env.scopes.length() - 1]
-  let already_in_top = top.contains(name)
+  let has_moved = env.moved.length() > 0
+  let already_in_top = if has_moved { top.contains(name) } else { false }
   top.set(name, VarBinding::{
     name: name,
     ty: ty,
@@ -1351,7 +1462,9 @@ fn env_define_let(
     TWorld => env.has_world = true
     _ => ()
   }
-  env_record_define_moved_shadow(env, name, already_in_top)
+  if has_moved {
+    env_record_define_moved_shadow(env, name, already_in_top)
+  }
 }
 
 ///|
@@ -2543,11 +2656,16 @@ fn qualify_fn_info(ipkg : ImportedPkg, fi : FnInfo) -> FnInfo {
     param_tys: ptys,
     ret_ty: qualify_imported_ty(pkg_name, fi.ret_ty),
     is_imported: true,
+    last_named_or_default_idx: fi.last_named_or_default_idx,
+    has_default: fi.has_default,
   }
 }
 
 ///|
 fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
+  if ipkg.tc.has_any_default_param {
+    tc.has_any_default_param = true
+  }
   if !tc.imported_pkgs.contains(ipkg.name) {
     tc.imported_pkg_names.push(ipkg.name)
   }
@@ -2562,6 +2680,9 @@ fn import_pkg_into_tc(tc : TypeChecker, ipkg : ImportedPkg) -> Unit {
     if !tc.all_imported_pkgs.contains(aname) {
       match ipkg.tc.all_imported_pkgs.get(aname) {
         Some(apkg) => {
+          if apkg.tc.has_any_default_param {
+            tc.has_any_default_param = true
+          }
           tc.all_imported_pkg_names.push(aname)
           tc.all_imported_pkgs.set(aname, apkg)
         }
@@ -2935,6 +3056,9 @@ fn tc_ensure_priv_struct_registered(
       },
     )
     tc.priv_imported_types.set(qk, true)
+    if tc.send_cache.length() > 0 {
+      tc.send_cache.clear()
+    }
   }
 }
 
@@ -2963,6 +3087,9 @@ fn tc_ensure_priv_enum_registered(
     tc.enum_names.push(qk)
     tc.enums.set(qk, EnumInfo::{ decl: ei.decl, variants: qvars })
     tc.priv_imported_types.set(qk, true)
+    if tc.send_cache.length() > 0 {
+      tc.send_cache.clear()
+    }
   }
 }
 
@@ -3335,6 +3462,9 @@ pub fn rm_contains_base(rm : ResolvedMethodMap, base : Int64, tag : Int64) -> Bo
 
 ///|
 fn tc_let_infer_set(tc : TypeChecker, sp : Span, tag : Int64, ty : Ty) -> Unit {
+  if tag == LI_TAG_EQ_OP {
+    tc.has_eq_op_infer = true
+  }
   tc.let_infer.set(span_idx_intern_base(tc.span_idx, sp) | tag, ty)
 }
 
@@ -9732,6 +9862,7 @@ struct SendState {
   mut vis_mutex : Option[Map[String, Int]]
   mut cur_depth : Int
   mut visits : Int
+  mut use_tc_cache : Bool
   mut memo : Option[Map[String, Bool]]
   comp_stack : Array[String]
   mut comp_set : Option[Map[String, Int]]
@@ -9744,6 +9875,7 @@ fn send_state_new() -> SendState {
     vis_mutex: None,
     cur_depth: 0,
     visits: 0,
+    use_tc_cache: true,
     memo: None,
     comp_stack: [],
     comp_set: None,
@@ -10054,6 +10186,13 @@ fn is_send_struct_norm(
   mut min_depth : Int,
 ) -> Bool {
   let vkey = send_norm_key("S:", name, norm_args)
+  let can_tc_cache = tc.in_pass3 && !allow_tparam && norm_args.length() == 0 && st.use_tc_cache
+  if can_tc_cache {
+    match tc.send_cache.get(vkey) {
+      Some(res) => return res
+      None => ()
+    }
+  }
   match send_vis_get(st, false, vkey) {
     Some(hd) => {
       if hd < min_depth {
@@ -10104,6 +10243,9 @@ fn is_send_struct_norm(
       send_vis_remove(st, false, vkey)
       st.cur_depth = my_depth
       send_comp_settle(st, comp_mark, mkey, ok, my_depth, sub_depth, mut min_depth)
+      if can_tc_cache && my_depth == 0 {
+        tc.send_cache.set(vkey, ok)
+      }
       ok
     }
   }
@@ -10202,6 +10344,7 @@ fn is_mutex_inner_send_rec(
 ///|
 fn is_send_ty_count_visits(tc : TypeChecker, t : Ty) -> (Bool, Int) {
   let st = send_state_new()
+  st.use_tc_cache = false
   let mut md = 999999
   let res = is_send_ty_rec(tc, t, false, st, mut md)
   (res, st.visits)
@@ -10212,6 +10355,30 @@ fn is_send_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TScope | TWorld | TNever | TError => true
     TPtr | TBytes | TBytesView | TStringBuilder | TArray(_) | TFixedArray(_) | TMap(_, _) | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) => false
+    TStruct(name, args) if args.length() == 0 && tc.in_pass3 => {
+      let key = "S:" + name
+      match tc.send_cache.get(key) {
+        Some(res) => res
+        None => {
+          let mut md = 999999
+          let res = is_send_ty_rec(tc, t, false, send_state_new(), mut md)
+          tc.send_cache.set(key, res)
+          res
+        }
+      }
+    }
+    TEnum(name, args) if args.length() == 0 && tc.in_pass3 => {
+      let key = "E:" + name
+      match tc.send_cache.get(key) {
+        Some(res) => res
+        None => {
+          let mut md = 999999
+          let res = is_send_ty_rec(tc, t, false, send_state_new(), mut md)
+          tc.send_cache.set(key, res)
+          res
+        }
+      }
+    }
     _ => {
       let mut md = 999999
       is_send_ty_rec(tc, t, false, send_state_new(), mut md)
@@ -10311,6 +10478,13 @@ fn is_send_ty_rec(
     TEnum(name, args) => {
       let norm_args = send_abstract_args(tc, args, allow_tparam, st, mut min_depth)
       let vkey = send_norm_key("E:", name, norm_args)
+      let can_tc_cache = tc.in_pass3 && !allow_tparam && norm_args.length() == 0 && st.use_tc_cache
+      if can_tc_cache {
+        match tc.send_cache.get(vkey) {
+          Some(res) => return res
+          None => ()
+        }
+      }
       match send_vis_get(st, false, vkey) {
         Some(hd) => {
           if hd < min_depth {
@@ -10365,6 +10539,9 @@ fn is_send_ty_rec(
           send_vis_remove(st, false, vkey)
           st.cur_depth = my_depth
           send_comp_settle(st, comp_mark, mkey, ok, my_depth, sub_depth, mut min_depth)
+          if can_tc_cache && my_depth == 0 {
+            tc.send_cache.set(vkey, ok)
+          }
           ok
         }
       }
@@ -19947,6 +20124,47 @@ pub struct ResolvedCallArgs {
 }
 
 ///|
+fn fn_params_flags(params : Array[Param]) -> (Int, Bool) {
+  let mut last_named_or_def = -1
+  let mut has_def = false
+  let mut pi = 0
+  while pi < params.length() {
+    let p = params[pi]
+    if p.label_kind != 0 {
+      last_named_or_def = pi
+    }
+    match p.default_expr {
+      Some(_) => {
+        last_named_or_def = pi
+        has_def = true
+      }
+      None => ()
+    }
+    pi = pi + 1
+  }
+  (last_named_or_def, has_def)
+}
+
+///|
+fn fn_need_named_resolution(
+  has_named_or_default : Bool,
+  raw_args : Array[Expr],
+) -> Bool {
+  if has_named_or_default {
+    return true
+  }
+  let mut i = 0
+  while i < raw_args.length() {
+    match raw_args[i] {
+      ENamedArg(_, _, _, _) => return true
+      _ => ()
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 fn params_need_named_resolution(
   params : Array[Param],
   param_offset : Int,
@@ -23048,9 +23266,6 @@ fn tc_check_moves_fn_decl(
   params : Array[Param],
   body : Array[Stmt],
 ) -> Unit {
-  if !params_has_move(params) && !stmts_has_move(body) {
-    return
-  }
   let ms = move_state_new()
   let mut pi = 0
   while pi < params.length() {
@@ -23085,7 +23300,7 @@ fn check_fn_call(
   sp : Span,
   target : String,
 ) -> Ty {
-  let use_named = params_need_named_resolution(finfo.decl.params, 0, args)
+  let use_named = fn_need_named_resolution(finfo.last_named_or_default_idx >= 0, args)
   if !use_named &&
     finfo.decl.type_params.length() == 0 &&
     finfo.decl.receiver_type == "" {
@@ -26218,6 +26433,7 @@ fn check_method_call(
     TChannel(elem) => {
       if method_name == "send" {
         if tc.track_mg_tys {
+          tc.cur_decl_has_mg_boundary = true
           tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp), 1)
         }
         if args.length() != 1 {
@@ -26387,6 +26603,7 @@ fn check_method_call(
       }
       if method_name == "set" || method_name == "unlock" {
         if tc.track_mg_tys {
+          tc.cur_decl_has_mg_boundary = true
           tc.mg_boundaries.set(
             span_idx_intern_base(tc.span_idx, sp),
             if method_name == "set" { 2 } else { 3 },
@@ -26512,7 +26729,7 @@ fn check_method_call(
             None => ()
           }
           // Skip `self` parameter (index 0)
-          let use_named = params_need_named_resolution(minfo.decl.params, 1, args)
+          let use_named = fn_need_named_resolution(minfo.last_named_or_default_idx >= 1, args)
           let mut resolved_args = args
           let mut missing_flags : Array[Bool] = []
           let mut default_flags : Array[Bool] = []
@@ -29502,8 +29719,8 @@ fn check_expr(
     tc.expr_tys.set(span_idx_intern_base(tc.span_idx, expr_span(expr)), rec_ty)
     tc_record_fallback_target(tc, env, expr)
   }
-  if tc.track_mg_tys && !is_send_ty_quick(tc, ty) {
-    tc.mg_non_send_spans.set(span_idx_intern_base(tc.span_idx, expr_span(expr)), true)
+  if tc.track_mg_non_send && !is_send_ty_quick(tc, ty) {
+    tc_record_mg_non_send(tc, expr_span(expr))
   }
   if tc.record_types {
     match expr {
@@ -30434,8 +30651,8 @@ fn check_expr_inner(
               TError
             }
           }
-          if tc.track_mg_tys && !is_send_ty_quick(tc, ty) {
-            tc.mg_non_send_spans.set(span_idx_intern_base(tc.span_idx, isp), true)
+          if tc.track_mg_non_send && !is_send_ty_quick(tc, ty) {
+            tc_record_mg_non_send(tc, isp)
           }
           ty
         }
@@ -32108,6 +32325,7 @@ fn check_expr_inner(
           }
           if qual == "Mutex" && mem == "new" {
             if tc.track_mg_tys {
+              tc.cur_decl_has_mg_boundary = true
               tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp), 4)
             }
             let had_named = check_builtin_no_named_args(tc, env, args, "Mutex::new")
@@ -34107,6 +34325,9 @@ fn check_expr_inner(
       TUnit
     }
     ESpawn(s_expr, f_expr, sp) => {
+      if tc.track_mg_tys {
+        tc.cur_decl_has_mg_boundary = true
+      }
       let sty = check_expr(tc, env, s_expr, Some(TScope))
       if !ty_compat(TScope, sty) {
         tc_err(
@@ -35235,12 +35456,22 @@ fn check_package_with_imports_mapped_plan_qt(
     eq_expansive_cache: Map([]),
     mut_global_exports: if is_stub { parse_mut_global_marks(pkg.files[0].stub_mut_globals) } else { Map([]) },
     track_mg_tys: !is_stub,
+    track_mg_non_send: false,
+    cur_decl_in_pass3: false,
+    cur_decl_has_mg_boundary: false,
+    decl_non_send_spans: [],
+    mg_boundary_decls: Map([]),
     mg_non_send_spans: Map([]),
     mg_boundaries: Map([]),
     dyn_method_calls: Map([]),
     tparam_trait_calls: Map([]),
     mg_tp_obligs: Map([]),
     mg_tp_inst_tys: [],
+    send_cache: Map([]),
+    env_scope_pool: [],
+    env_moved_shadow_pool: [],
+    has_eq_op_infer: false,
+    has_any_default_param: false,
   }
 
   let mut ipi = 0
@@ -35496,7 +35727,18 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             _ => resolve_type_expr(tc, fd.ret_ty, fd.type_params)
           }
-          let finfo = FnInfo::{ decl: fd, param_tys: ptys, ret_ty: rty, is_imported: false }
+          let (last_named_or_def, has_def) = fn_params_flags(fd.params)
+          if has_def {
+            tc.has_any_default_param = true
+          }
+          let finfo = FnInfo::{
+            decl: fd,
+            param_tys: ptys,
+            ret_ty: rty,
+            is_imported: false,
+            last_named_or_default_idx: last_named_or_def,
+            has_default: has_def,
+          }
           let mut bi = 0
           while bi < fd.type_bounds.length() {
             let tb = fd.type_bounds[bi]
@@ -36374,10 +36616,21 @@ fn check_package_with_imports_mapped_plan_qt(
                     } else {
                       md
                     }
+                    let (eq_last_named_or_def, eq_has_def) = fn_params_flags(md_for_fi.params)
+                    if eq_has_def {
+                      tc.has_any_default_param = true
+                    }
                     impl_mnames.push("equal")
                     impl_methods.set(
                       "equal",
-                      FnInfo::{ decl: md_for_fi, param_tys: ptys, ret_ty: rty, is_imported: false },
+                      FnInfo::{
+                        decl: md_for_fi,
+                        param_tys: ptys,
+                        ret_ty: rty,
+                        is_imported: false,
+                        last_named_or_default_idx: eq_last_named_or_def,
+                        has_default: eq_has_def,
+                      },
                     )
                   }
                   mi = mi + 1
@@ -36457,7 +36710,18 @@ fn check_package_with_imports_mapped_plan_qt(
             }
             let raw_r = resolve_type_expr(tc, md.ret_ty, self_tp)
             let rty = subst_ty(raw_r, self_subst)
-            let finfo = FnInfo::{ decl: md, param_tys: ptys, ret_ty: rty, is_imported: false }
+            let (md_last_named_or_def, md_has_def) = fn_params_flags(md.params)
+            if md_has_def {
+              tc.has_any_default_param = true
+            }
+            let finfo = FnInfo::{
+              decl: md,
+              param_tys: ptys,
+              ret_ty: rty,
+              is_imported: false,
+              last_named_or_default_idx: md_last_named_or_def,
+              has_default: md_has_def,
+            }
             if !impl_methods.contains(md.name) {
               impl_mnames.push(md.name)
             } else {
@@ -36838,6 +37102,7 @@ fn check_package_with_imports_mapped_plan_qt(
 
   // Pass 3: type-check function bodies and constant initializers
   tc.in_pass3 = true
+  tc.track_mg_non_send = !is_stub && mg_pkg_has_potential_taint(pkg, tc)
   // Dependency-load fast path: non-generic `{ panic() }` / `= panic()` stub
   // items (with no param defaults, no `#verify`, no `#no_io`, and unshadowed
   // builtin `panic`) produce zero diagnostics and zero downstream side-table
@@ -36876,7 +37141,8 @@ fn check_package_with_imports_mapped_plan_qt(
           }
           match finfo_opt {
             Some(finfo) => {
-              let env = env_new(finfo.ret_ty, fd.type_params)
+              let env = env_new_pooled(tc, finfo.ret_ty, fd.type_params)
+              tc_begin_decl_mg(tc)
               env.fn_lparen_span = fd.lparen_span
               env.fn_has_params = fd.params.length() > 0
               env.in_no_io = fd.no_io
@@ -36950,9 +37216,12 @@ fn check_package_with_imports_mapped_plan_qt(
                 }
                 pi = pi + 1
               }
-              env.track_unique = stmts_has_move(fd.body)
+              let body_has_move = if f.has_move_or_spawn { stmts_has_move(fd.body) } else { false }
+              env.track_unique = body_has_move
               let body_ty = check_stmts(tc, env, fd.body, Some(finfo.ret_ty))
-              tc_check_moves_fn_decl(tc, fd.params, fd.body)
+              if f.has_move_or_spawn && (body_has_move || params_has_move(fd.params)) {
+                tc_check_moves_fn_decl(tc, fd.params, fd.body)
+              }
               if fd.is_verify {
                 verify_check_fn(tc, fd, finfo, env.verify_fn_name, env.fn_key)
               }
@@ -37027,6 +37296,8 @@ fn check_package_with_imports_mapped_plan_qt(
                 }
               }
               tc.cur_fn_key = saved_fn_key
+              tc_end_decl_mg(tc, fi, di, 0)
+              env_release(tc, env)
             }
             None => ()
           }
@@ -37039,7 +37310,8 @@ fn check_package_with_imports_mapped_plan_qt(
               tc_is_stub_panic_body(ed.body)) {
             match tc.extern_fns.get(ed.name) {
               Some(einfo) => {
-                let env = env_new(einfo.ret_ty, [])
+                let env = env_new_pooled(tc, einfo.ret_ty, [])
+                tc_begin_decl_mg(tc)
                 env.in_no_io = ed.no_io
                 env.no_io_fn_name = ed.name
                 if qbe_pir_is_enabled() && ed.span.line > 0 {
@@ -37059,9 +37331,12 @@ fn check_package_with_imports_mapped_plan_qt(
                   }
                   pi = pi + 1
                 }
-                env.track_unique = stmts_has_move(ed.body)
+                let ed_has_move = if f.has_move_or_spawn { stmts_has_move(ed.body) } else { false }
+                env.track_unique = ed_has_move
                 let body_ty = check_stmts(tc, env, ed.body, Some(einfo.ret_ty))
-                tc_check_moves_fn_decl(tc, ed.params, ed.body)
+                if f.has_move_or_spawn && (ed_has_move || params_has_move(ed.params)) {
+                  tc_check_moves_fn_decl(tc, ed.params, ed.body)
+                }
                 if !ty_compat(einfo.ret_ty, body_ty) {
                   tc_err(
                     tc,
@@ -37073,6 +37348,8 @@ fn check_package_with_imports_mapped_plan_qt(
                     "return a value of type `" + ty_to_string(einfo.ret_ty) + "`",
                   )
                 }
+                tc_end_decl_mg(tc, fi, di, 0)
+                env_release(tc, env)
               }
               None => ()
             }
@@ -37104,7 +37381,8 @@ fn check_package_with_imports_mapped_plan_qt(
                     } else {
                       md.type_params
                     }
-                    let env = env_new(finfo.ret_ty, impl_tps)
+                    let env = env_new_pooled(tc, finfo.ret_ty, impl_tps)
+                    tc_begin_decl_mg(tc)
                     env.fn_key = span_key(md.span)
                     let saved_fn_key = tc.cur_fn_key
                     tc.cur_fn_key = env.fn_key
@@ -37186,9 +37464,12 @@ fn check_package_with_imports_mapped_plan_qt(
                       }
                       pi = pi + 1
                     }
-                    env.track_unique = stmts_has_move(md.body)
+                    let md_has_move = if f.has_move_or_spawn { stmts_has_move(md.body) } else { false }
+                    env.track_unique = md_has_move
                     let body_ty = check_stmts(tc, env, md.body, Some(finfo.ret_ty))
-                    tc_check_moves_fn_decl(tc, md.params, md.body)
+                    if f.has_move_or_spawn && (md_has_move || params_has_move(md.params)) {
+                      tc_check_moves_fn_decl(tc, md.params, md.body)
+                    }
                     if md.is_verify {
                       verify_check_fn(tc, md, finfo, env.verify_fn_name, env.fn_key)
                     }
@@ -37228,6 +37509,8 @@ fn check_package_with_imports_mapped_plan_qt(
                       )
                     }
                     tc.cur_fn_key = saved_fn_key
+                    tc_end_decl_mg(tc, fi, di, mi)
+                    env_release(tc, env)
                   }
                   None => ()
                 }
@@ -37246,7 +37529,8 @@ fn check_package_with_imports_mapped_plan_qt(
             Some(t) => t
             None => TError
           }
-          let env = env_new(TUnit, [])
+          let env = env_new_pooled(tc, TUnit, [])
+          tc_begin_decl_mg(tc)
           env.in_no_io = cd.no_io
           env.no_io_fn_name = cd.name
           if qbe_pir_is_enabled() && cd.span.line > 0 {
@@ -37257,9 +37541,10 @@ fn check_package_with_imports_mapped_plan_qt(
             qt_record_binding(tc, env, cd.span, "const", 0, cd.name, cty)
           }
           let _ = check_weak_stays_local(tc, cty, cd.span, "top-level `" + cd.name + "` is visible to every thread")
-          env.track_unique = expr_has_move(cd.value)
+          let cd_has_move = if f.has_move_or_spawn { expr_has_move(cd.value) } else { false }
+          env.track_unique = cd_has_move
           let vty = check_expr(tc, env, cd.value, Some(cty))
-          if expr_has_move(cd.value) {
+          if cd_has_move {
             let cms = move_state_new()
             tc_check_moves_in_expr(tc, cms, cd.value)
           }
@@ -37274,9 +37559,12 @@ fn check_package_with_imports_mapped_plan_qt(
               "initialize `" + cd.name + "` with a value of type `" + ty_to_string(cty) + "`",
             )
           }
+          tc_end_decl_mg(tc, fi, di, 0)
+          env_release(tc, env)
         }
         DTest(td) => {
-          let env = env_new(TUnit, [])
+          let env = env_new_pooled(tc, TUnit, [])
+          tc_begin_decl_mg(tc)
           if td.is_bench {
             env.in_bench_top = true
           }
@@ -37284,12 +37572,15 @@ fn check_package_with_imports_mapped_plan_qt(
             env.record_pir_tys = true
             tc.pir_checked_fns.set(span_idx_intern_base(tc.span_idx, td.span), true)
           }
-          env.track_unique = stmts_has_move(td.body)
+          let td_has_move = if f.has_move_or_spawn { stmts_has_move(td.body) } else { false }
+          env.track_unique = td_has_move
           let _ = check_stmts_ex(tc, env, td.body, None, false)
-          if stmts_has_move(td.body) {
+          if td_has_move {
             let tms = move_state_new()
             tc_check_moves_in_stmts(tc, tms, td.body)
           }
+          tc_end_decl_mg(tc, fi, di, 0)
+          env_release(tc, env)
         }
         _ => ()
       }
