@@ -252,6 +252,110 @@ fn test_f32_ops() -> Unit {
 
     li += 1
   }
+
+  // 8. Native / Wasm32 parity: cols==0 matvec preserves NaN & -0.0f, and forward / pd-pb overlap
+  //    across all 6 write f32 ops matches element-by-element scalar order (shifts 1..17).
+  let nan_v = 0.0f / 0.0f
+  let mv_o : Array[Float] = [9.0f, 9.0f, 9.0f]
+  let mv_w : Array[Int8] = []
+  let mv_x : Array[Int8] = []
+  let mv_s : Array[Float] = [nan_v, -1.0f, 1.0f]
+  simd_matvec_i8_f32(mv_o, 0, mv_w, 0, mv_x, 0, mv_s, 0, 1.0f, 3, 0)
+  if mv_o[0] == mv_o[0] {
+    panic("cols==0 matvec must preserve NaN")
+  }
+  if mv_o[1].to_bits() != (-0.0f).to_bits() || mv_o[2].to_bits() != (0.0f).to_bits() {
+    panic("cols==0 matvec must preserve -0.0f / +0.0f sign bit")
+  }
+
+  let ov_len = 33
+  let aux : Array[Float] = Array::make(64, 0.0f)
+  let mut k = 0
+  while k < 64 {
+    aux[k] = Float::from_int((k % 7) - 3) * 0.25f + 0.5f
+    k += 1
+  }
+  let shifts : Array[Int] = [1, 3, 4, 7, 8, 15, 16, 17]
+  let mut si = 0
+  while si < shifts.length() {
+    let sh = shifts[si]
+    // axpy forward overlap
+    let f1 : Array[Float] = Array::make(64, 0.0f)
+    let f2 : Array[Float] = Array::make(64, 0.0f)
+    k = 0
+    while k < 64 {
+      let v = Float::from_int((k % 9) - 4) * 0.5f + 1.0f
+      f1[k] = v; f2[k] = v
+      k += 1
+    }
+    simd_axpy_f32(f1, sh, f1, 0, 1.5f, ov_len)
+    k = 0
+    while k < ov_len { f2[sh + k] = f2[sh + k] + 1.5f * f2[k]; k += 1 }
+    k = 0
+    while k < 64 { assert_near(f1[k], f2[k], 1e-4f, "ov_axpy"); k += 1 }
+
+    // mul forward overlap
+    let m1 = f2.copy(); let m2 = f2.copy()
+    simd_mul_f32(m1, sh, m1, 0, aux, 0, ov_len)
+    k = 0
+    while k < ov_len { m2[sh + k] = m2[k] * aux[k]; k += 1 }
+    k = 0
+    while k < 64 { assert_near(m1[k], m2[k], 1e-3f, "ov_mul"); k += 1 }
+
+    // add forward overlap (with b)
+    let a1 = aux.copy(); let a2 = aux.copy()
+    simd_add_f32(a1, sh, aux, 0, a1, 0, ov_len)
+    k = 0
+    while k < ov_len { a2[sh + k] = aux[k] + a2[k]; k += 1 }
+    k = 0
+    while k < 64 { assert_near(a1[k], a2[k], 1e-4f, "ov_add"); k += 1 }
+
+    // scale forward overlap
+    let s1 = aux.copy(); let s2 = aux.copy()
+    simd_scale_f32(s1, sh, s1, 0, 1.25f, ov_len)
+    k = 0
+    while k < ov_len { s2[sh + k] = s2[k] * 1.25f; k += 1 }
+    k = 0
+    while k < 64 { assert_near(s1[k], s2[k], 1e-3f, "ov_scale"); k += 1 }
+
+    // mul_dot forward overlap + backward pd/pb overlap
+    let md1 = aux.copy(); let md2 = aux.copy()
+    let got_md = simd_mul_dot_f32(md1, sh, md1, 0, aux, 0, ov_len)
+    let mut want_md = 0.0f
+    k = 0
+    while k < ov_len {
+      let v = md2[sh + k] * md2[k]
+      md2[sh + k] = v
+      want_md += v * aux[k]
+      k += 1
+    }
+    assert_near(got_md, want_md, 1e-2f, "ov_mul_dot_fwd")
+    let md3 = aux.copy(); let md4 = aux.copy()
+    let got_mdb = simd_mul_dot_f32(md3, 0, aux, 0, md3, sh, ov_len)
+    let mut want_mdb = 0.0f
+    k = 0
+    while k < ov_len {
+      let v = md4[k] * aux[k]
+      md4[k] = v
+      want_mdb += v * md4[sh + k]
+      k += 1
+    }
+    assert_near(got_mdb, want_mdb, 1e-2f, "ov_mul_dot_bwd")
+
+    // axpy_dot backward pd/pb overlap
+    let ad3 = aux.copy(); let ad4 = aux.copy()
+    let got_adb = simd_axpy_dot_f32(ad3, 0, aux, 0, 1.5f, ad3, sh, ov_len)
+    let mut want_adb = 0.0f
+    k = 0
+    while k < ov_len {
+      let v = ad4[k] + 1.5f * aux[k]
+      ad4[k] = v
+      want_adb += v * ad4[sh + k]
+      k += 1
+    }
+    assert_near(got_adb, want_adb, 1e-2f, "ov_axpy_dot_bwd")
+    si += 1
+  }
 }
 
 fn test_med_cache_f32_copy() -> Unit {
