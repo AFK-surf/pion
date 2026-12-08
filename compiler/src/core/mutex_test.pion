@@ -640,3 +640,369 @@ test "issue500_phase2: ImmBytes & ImmBytesView Send, immutability, #into, #feff,
     Err(e) => assert_true(false, "cli_prepare_qbe_units failed: " + e)
   }
 }
+
+///|
+test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, valid unique moves)" {
+  // 1. Classic local aliasing via `let b = a`: neither `move b` nor `move a` is unique.
+  let alias_b =
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1, 2, 3]
+    #|  let b = a
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let xs = move b; xs.push(4) })
+    #|  })
+    #|  ignore(a)
+    #|}
+  assert_eq(mx_codes(alias_b), ["5:E_NOT_SEND"])
+
+  let alias_a =
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1, 2, 3]
+    #|  let b = a
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let xs = move a; xs.push(4) })
+    #|  })
+    #|  ignore(b)
+    #|}
+  assert_eq(mx_codes(alias_a), ["5:E_NOT_SEND"])
+
+  // 2. Container element, struct field, parameter, closure capture, view, escaping call, identity call aliases.
+  let alias_elem =
+    #|pub fn f(w : World) -> Unit {
+    #|  let bufs : Array[Bytes] = [Bytes::new(4)]
+    #|  let x = bufs[0]
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let b = move x; b[0] = b'a' })
+    #|  })
+    #|  ignore(bufs)
+    #|}
+  assert_eq(mx_codes(alias_elem), ["5:E_NOT_SEND"])
+
+  let alias_field =
+    #|struct Holder { b : Bytes }
+    #|pub fn f(w : World) -> Unit {
+    #|  let h = Holder::{ b: Bytes::new(4) }
+    #|  let x = h.b
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let b = move x; b[0] = b'a' })
+    #|  })
+    #|  ignore(h)
+    #|}
+  assert_eq(mx_codes(alias_field), ["6:E_NOT_SEND"])
+
+  let alias_param =
+    #|pub fn f(w : World, a : Array[Int]) -> Unit {
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let xs = move a; xs.push(1) })
+    #|  })
+    #|}
+  assert_eq(mx_codes(alias_param), ["3:E_NOT_SEND"])
+
+  let alias_clo =
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let g = fn() -> Int { a.length() }
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let xs = move a; xs.push(2) })
+    #|  })
+    #|  ignore(g())
+    #|}
+  assert_eq(mx_codes(alias_clo), ["5:E_NOT_SEND"])
+
+  let alias_view =
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(8)
+    #|  let v = b.as_view()
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let x = move b; x[0] = b'z' })
+    #|  })
+    #|  ignore(v)
+    #|}
+  assert_eq(mx_codes(alias_view), ["5:E_NOT_SEND"])
+
+  let alias_call_ret_non_send =
+    #|fn id(a : Array[Int]) -> Array[Int] { a }
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let c = id(a)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let xs = move a; xs.push(2) })
+    #|  })
+    #|  ignore(c)
+    #|}
+  assert_eq(mx_codes(alias_call_ret_non_send), ["6:E_NOT_SEND"])
+
+  let alias_call_stash_mut_arg =
+    #|fn stash(a : Array[Int], dst : Array[Array[Int]]) -> Unit { dst.push(a) }
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let dst : Array[Array[Int]] = []
+    #|  stash(a, dst)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let xs = move a; xs.push(2) })
+    #|  })
+    #|  ignore(dst)
+    #|}
+  assert_eq(mx_codes(alias_call_stash_mut_arg), ["7:E_NOT_SEND"])
+
+  let alias_call_mutex_stash =
+    #|fn stash_m(a : Array[Int], m : Mutex[Array[Array[Int]]]) -> Unit {
+    #|  m.with_lock(fn(dst : Array[Array[Int]]) -> Unit { dst.push(a) })
+    #|}
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let m : Mutex[Array[Array[Int]]] = Mutex::new([])
+    #|  stash_m(a, m)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let xs = move a; xs.push(2) })
+    #|  })
+    #|}
+  assert_eq(mx_codes(alias_call_mutex_stash), ["9:E_NOT_SEND"])
+
+  let alias_spawn_non_lit =
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let work = fn() -> Unit { a.push(2) }
+    #|  let copy_work = work
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, move work)
+    #|  })
+    #|  copy_work()
+    #|}
+  assert_eq(mx_codes(alias_spawn_non_lit), ["6:E_NOT_SEND"])
+
+  // 2b. Closure capturing non-moved !Send `a` cannot be spawned with or without `move`.
+  let alias_clo_nonmoved_move =
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let work = fn() -> Unit { a.push(2) }
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, move work)
+    #|  })
+    #|  a.push(3)
+    #|}
+  assert_eq(mx_codes(alias_clo_nonmoved_move), ["5:E_NOT_SEND"])
+
+  let alias_clo_nonmoved_nomove =
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let work = fn() -> Unit { a.push(2) }
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, work)
+    #|  })
+    #|  a.push(3)
+    #|}
+  assert_eq(mx_codes(alias_clo_nonmoved_nomove), ["5:E_NOT_SEND"])
+
+  // 2c. Deep uniqueness: storing an unmoved !Send value inside a struct/array literal,
+  //     push/index-assign/field-assign, shallow copy of Array[Bytes], or closure factory
+  //     MUST invalidate uniqueness so no inner alias can race across `spawn`.
+  let alias_struct_lit =
+    #|struct Holder { b : Bytes }
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(4)
+    #|  let h = Holder::{ b: b }
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let h2 = move h; h2.b[0] = b'x' })
+    #|  })
+    #|  b[0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_struct_lit), ["6:E_NOT_SEND"])
+
+  let alias_arr_lit =
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(4)
+    #|  let arr : Array[Bytes] = [b]
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let a2 = move arr; a2[0][0] = b'x' })
+    #|  })
+    #|  b[0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_arr_lit), ["5:E_NOT_SEND"])
+
+  let alias_arr_push =
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(4)
+    #|  let arr : Array[Bytes] = []
+    #|  arr.push(b)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let a2 = move arr; a2[0][0] = b'x' })
+    #|  })
+    #|  b[0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_arr_push), ["6:E_NOT_SEND"])
+
+  let alias_arr_idx_assign =
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(4)
+    #|  let arr : Array[Bytes] = [Bytes::new(4)]
+    #|  arr[0] = b
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let a2 = move arr; a2[0][0] = b'x' })
+    #|  })
+    #|  b[0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_arr_idx_assign), ["6:E_NOT_SEND"])
+
+  let alias_field_assign =
+    #|struct Holder { mut b : Bytes }
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(4)
+    #|  let h = Holder::{ b: Bytes::new(4) }
+    #|  h.b = b
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let h2 = move h; h2.b[0] = b'x' })
+    #|  })
+    #|  b[0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_field_assign), ["7:E_NOT_SEND"])
+
+  let alias_shallow_copy =
+    #|pub fn f(w : World) -> Unit {
+    #|  let arr : Array[Bytes] = [Bytes::new(4)]
+    #|  let cp = arr.copy()
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let a2 = move arr; a2[0][0] = b'x' })
+    #|  })
+    #|  cp[0][0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_shallow_copy), ["5:E_NOT_SEND"])
+
+  let alias_shallow_copy_move_cp =
+    #|pub fn f(w : World) -> Unit {
+    #|  let arr : Array[Bytes] = [Bytes::new(4)]
+    #|  let cp = arr.copy()
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let a2 = move cp; a2[0][0] = b'x' })
+    #|  })
+    #|  arr[0][0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_shallow_copy_move_cp), ["5:E_NOT_SEND"])
+
+  let alias_id_field =
+    #|struct Holder { b : Bytes }
+    #|fn id_b(x : Bytes) -> Bytes { x }
+    #|pub fn f(w : World) -> Unit {
+    #|  let h = Holder::{ b: Bytes::new(4) }
+    #|  let b2 = id_b(h.b)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let b3 = move b2; b3[0] = b'x' })
+    #|  })
+    #|  h.b[0] = b'y'
+    #|}
+  assert_eq(mx_codes(alias_id_field), ["7:E_NOT_SEND"])
+
+  let alias_mutex_smuggle =
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let m : Mutex[Array[() -> Int]] = Mutex::new([])
+    #|  m.with_lock(fn(xs : Array[() -> Int]) -> Unit { xs.push(fn() -> Int { a[0] }) })
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let m2 = move m; ignore(m2) })
+    #|  })
+    #|  a[0] = 9
+    #|}
+  assert_eq(mx_codes(alias_mutex_smuggle), ["6:E_NOT_SEND"])
+
+  let alias_mutex_leak_ret =
+    #|pub fn f(w : World) -> Unit {
+    #|  let m : Mutex[Array[Int]] = Mutex::new([1])
+    #|  let leaked = m.with_lock(fn(xs : Array[Int]) -> Array[Int] { xs })
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let a2 = move leaked; a2[0] = 2 })
+    #|  })
+    #|  m.with_lock(fn(xs : Array[Int]) -> Unit { xs[0] = 3 })
+    #|}
+  assert_eq(mx_codes(alias_mutex_leak_ret), ["3:E_NOT_SEND", "5:E_NOT_SEND"])
+
+  let alias_steal_from_mutex =
+    #|fn steal(m : Mutex[Array[Int]]) -> Array[Int] {
+    #|  let xs = m.lock()
+    #|  m.unlock()
+    #|  xs
+    #|}
+    #|pub fn f(w : World) -> Unit {
+    #|  let m : Mutex[Array[Int]] = Mutex::new([1])
+    #|  let leaked = steal(m)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let a2 = move leaked; a2[0] = 2 })
+    #|  })
+    #|  m.with_lock(fn(xs : Array[Int]) -> Unit { xs[0] = 3 })
+    #|}
+  assert_eq(mx_codes(alias_steal_from_mutex), ["10:E_NOT_SEND"])
+
+  let alias_clo_factory =
+    #|fn make_racer(a : Array[Int]) -> () -> Unit { fn() -> Unit { a.push(1) } }
+    #|pub fn f(w : World) -> Unit {
+    #|  let a : Array[Int] = [1]
+    #|  let g = make_racer(a)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, move g)
+    #|  })
+    #|  a.push(2)
+    #|}
+  assert_eq(mx_codes(alias_clo_factory), ["6:E_NOT_SEND"])
+
+  // 3. `Channel::send(move x)` MUST reject aliased !Send values with E_NOT_SEND.
+  let chan_move_aliased_bytes =
+    #|pub fn f() -> Unit {
+    #|  let ch : Channel[Bytes] = Channel::new(2)
+    #|  let b = Bytes::new(4)
+    #|  let alias = b
+    #|  let _ = ch.send(move b)
+    #|  ignore(alias)
+    #|}
+  let (_, cm_js, _) = check_one(chan_move_aliased_bytes)
+  assert_true(cm_js.contains("E_NOT_SEND"), cm_js)
+
+  let chan_bytes_spawn =
+    #|pub fn f(w : World) -> Unit {
+    #|  let ch : Channel[Bytes] = Channel::new(2)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { ignore(ch.recv()) })
+    #|  })
+    #|}
+  assert_eq(mx_codes(chan_bytes_spawn), ["4:E_NOT_SEND"])
+
+  // 4. `EMove(non-ident)` MUST be rejected (not silently ignored).
+  let bad_move_non_ident =
+    #|pub fn f() -> Int {
+    #|  let bufs : Array[Bytes] = [Bytes::new(4)]
+    #|  let x = move bufs[0]
+    #|  x.length()
+    #|}
+  let (ni_ok, ni_js, _) = check_one(bad_move_non_ident)
+  assert_true(!ni_ok && ni_js.contains("E_TYPE_MISMATCH") && ni_js.contains("identifier"), ni_js)
+
+  // 5. Valid unique `move` patterns MUST stay accepted (fresh containers, Send reads, non-escaping Ptr/IO, generic TParam).
+  let ok_unique =
+    #|struct Boxed { mut count : Int, buf : Bytes }
+    #|struct Opaque { fd : Ptr }
+    #|fn read_tag(o : Opaque) -> Int { let _ = ptr_is_null(o.fd); 1 }
+    #|fn forward_send[T](ch : Channel[T], v : T) -> Bool { ch.send(move v) }
+    #|pub fn f(w : World) -> Int {
+    #|  let a : Array[Int] = [1, 2, 3]
+    #|  a.push(4)
+    #|  let n = a.length()
+    #|  let x = a[0]
+    #|  let b = Bytes::new(8)
+    #|  b[0] = b'A'
+    #|  let bx = Boxed::{ count: n + x, buf: move b }
+    #|  bx.count = bx.count + 1
+    #|  let o = Opaque::{ fd: ptr_null() }
+    #|  let tag = read_tag(o)
+    #|  let ch : Channel[Int] = Channel::new(4)
+    #|  let _ = forward_send(ch, tag)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let xs = move a
+    #|      let box2 = move bx
+    #|      let o2 = move o
+    #|      xs.push(box2.count + (if ptr_is_null(o2.fd) { 1 } else { 0 }))
+    #|    })
+    #|  })
+    #|  tag
+    #|}
+  let (ok_u, ok_u_js, _) = check_one(ok_unique)
+  assert_true(ok_u, ok_u_js)
+}
