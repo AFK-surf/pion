@@ -170,20 +170,20 @@ static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_mt(void) {
 #define PION_TLS_HOT() (&tls_state)
 #endif
 
-static PION_SIZE_SHARED uint32_t pion_cur_tid_mt(void) {
-    return pion_tls_mt()->tid;
-}
-
-static PION_SIZE_SHARED uint32_t pion_cur_tid_fast(void) {
+/* Hot: inline RC prologues call it once per function in MT mode to cache the
+ * thread's non-zero tid (lazily assigned here for foreign threads). */
+PION_HOT uint64_t pion_cur_tid(void) {
     if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
         return 1u;
     }
-    return pion_cur_tid_mt();
+    uint32_t t = PION_TLS_HOT()->tid;
+    if (__builtin_expect(t == 0u, 0)) {
+        t = pion_tls_mt()->tid;
+    }
+    return (uint64_t)t;
 }
 
-PION_MINSIZE uint64_t pion_cur_tid(void) {
-    return (uint64_t)pion_cur_tid_fast();
-}
+
 
 static inline PionHeader *pion_hdr(void *obj) {
     return ((PionHeader *)obj) - 1;

@@ -7,9 +7,12 @@
 ///| 2. `inline_native_rc_ssa` (native `--release` only):
 ///|    - Runs `cleanup_native_rc_ssa` per function,
 ///|    - Enforces `Int64` product budget `est_blk * est_tmp <= 2^28`,
-///|    - Expands remaining RC ops with zero-extra-block `phi` fast path covering
-///|      both `owner_tid != 0` (`local_rc` at `-20`) and single-threaded frozen
-///|      objects (`owner_tid == 0 && !(flags & 2)`, `shared_rc` at `-16`).
+///|    - Caches `%_rc_tid` once per function in the entry block (`1` in ST,
+///|      `pion_cur_tid()` in MT) and expands remaining RC ops with a `phi` fast
+///|      path covering both thread-owned objects (`owner_tid == %_rc_tid`,
+///|      `local_rc` at `-20`, ST and MT alike) and single-threaded frozen
+///|      objects (`owner_tid == 0 && !(flags & 2)`, `shared_rc` at `-16`);
+///|      MT misses call `pion_rc_inc` / `pion_rc_dec`.
 ///| Stage-0 bootstrap safe (pure Pion, zero external dependencies).
 
 ///|
@@ -6901,8 +6904,12 @@ fn irc_within_inline_budget_mask_code(
   if nblk == 0L {
     nblk = 1L
   }
-  let est_blk = nblk + 6L * ninc + 7L * ndec
-  let est_tmp = ntmp + 12L * (ninc + ndec)
+  // Per expanded site (`irc_write_rc_site`): inc adds 6 blocks + 13 temps,
+  // dec adds 7 blocks + 13 temps; the `%_rc_tid` prologue
+  // (`irc_write_rc_prologue`) adds 3 blocks + 3 temps once per function.
+  let prologue = if ninc + ndec > 0L { 3L } else { 0L }
+  let est_blk = nblk + prologue + 6L * ninc + 7L * ndec
+  let est_tmp = ntmp + prologue + 13L * (ninc + ndec)
   let limit = 268435456L
   est_blk <= limit && est_tmp <= limit && est_blk * est_tmp <= limit
 }
@@ -7037,9 +7044,156 @@ fn irc_emit_mapped_lbl(
 }
 
 ///|
+/// Entry-block position of the per-function cached-tid prologue: the index of
+/// the first expanded RC site or terminator of the entry block (or the index of
+/// the next label / `n` when the entry block falls through). Returns `-1` when
+/// no selected site is a valid RC call (no prologue, no expansion).
+fn irc_rc_prologue_at(code : Array[String], expand_mask : Array[Bool]) -> Int {
+  let n = code.length()
+  let mut has_site = false
+  let mut i = 0
+  while i < n && i < expand_mask.length() {
+    if expand_mask[i] {
+      let t = code[i]
+      if !(t.length() > 1 && t.code_unit_at(0) == 64) &&
+        irc_match_rc_call(t) != 0 &&
+        irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
+        has_site = true
+        break
+      }
+    }
+    i = i + 1
+  }
+  if !has_site {
+    return -1
+  }
+  let mut seen_lbl = false
+  i = 0
+  while i < n {
+    let t = code[i]
+    let ln = t.length()
+    if ln > 1 && t.code_unit_at(0) == 64 {
+      if seen_lbl {
+        return i
+      }
+      seen_lbl = true
+    } else if ln > 0 {
+      if i < expand_mask.length() &&
+        expand_mask[i] &&
+        irc_match_rc_call(t) != 0 &&
+        irc_is_valid_qbe_val(irc_extract_rc_arg(t)) {
+        return i
+      }
+      let c0 = t.code_unit_at(0)
+      if (c0 == 104 && t == "hlt") ||
+        (c0 == 114 && (t == "ret" || irc_has_kw_sep(t, "ret"))) ||
+        (c0 == 106 &&
+        (irc_has_kw_sep(t, "jmp") || irc_has_kw_sep(t, "jnz") || irc_has_kw_sep(t, "jtbl"))) {
+        return i
+      }
+    }
+    i = i + 1
+  }
+  n
+}
+
+///|
+/// Per-function cached RC thread id `%_rc_tid` (dominates every expanded site):
+/// `1` while single-threaded (`pion_mt_flag == 0`), else `pion_cur_tid()`, which
+/// lazily assigns a non-zero tid, so `%_rc_tid` never matches a frozen or
+/// immortal header (`owner_tid == 0`).
+fn irc_write_rc_prologue(has_remap : Bool, tail_map : Map[String, String], out : StringBuilder) -> Unit {
+  out.write_string("    %_rc_mf =w loaduw $pion_mt_flag\n")
+  out.write_string("    jnz %_rc_mf, @_rct_mt, @_rct_st\n")
+  out.write_string("@_rct_mt\n")
+  out.write_string("    %_rc_tm =l call $pion_cur_tid()\n")
+  out.write_string("    jmp @_rct_j\n")
+  out.write_string("@_rct_st\n")
+  out.write_string("@_rct_j\n")
+  out.write_string("    %_rc_tid =l phi ")
+  irc_emit_mapped_lbl("@_rct_mt", has_remap, tail_map, out)
+  out.write_string(" %_rc_tm, ")
+  irc_emit_mapped_lbl("@_rct_st", has_remap, tail_map, out)
+  out.write_string(" 1\n")
+}
+
+///|
+/// Write template `tpl`, substituting `id_s` for every `` ` `` and `arg` for every `~`.
+fn irc_write_tpl(out : StringBuilder, tpl : String, id_s : String, arg : String) -> Unit {
+  let n = tpl.length()
+  let mut st = 0
+  let mut k = 0
+  while k < n {
+    let c = tpl.code_unit_at(k)
+    if c == 96 || c == 126 {
+      if k > st {
+        out.write_substring(tpl, st, k)
+      }
+      out.write_string(if c == 96 { id_s } else { arg })
+      st = k + 1
+    }
+    k = k + 1
+  }
+  if n > st {
+    out.write_substring(tpl, st, n)
+  }
+}
+
+///|
+/// One expanded RC site (`kind` 1 = inc, 2 = dec) on `arg`:
+/// - `owner_tid == %_rc_tid`: non-atomic `local_rc` (`arg - 20`) update, in ST
+///   and MT alike (every thread-owned object);
+/// - otherwise, re-read `pion_mt_flag` (MT may have been entered after the
+///   prologue): MT -> full `pion_rc_inc` / `pion_rc_dec`; ST -> immortal check,
+///   then non-atomic frozen `shared_rc` (`arg - 16`) update.
+/// A decrement that would reach zero stores nothing and calls `pion_rc_dec`
+/// on the untouched header, which owns the drop (and its MT `shared_rc` guard).
+fn irc_write_rc_site(
+  kind : Int,
+  id_s : String,
+  arg : String,
+  has_remap : Bool,
+  tail_map : Map[String, String],
+  out : StringBuilder,
+) -> Unit {
+  if kind == 1 {
+    irc_write_tpl(
+      out,
+      "    %_rci_nz_` =w cnel ~, 0\n    jnz %_rci_nz_`, @_rci_nn_`, @_rci_end_`\n@_rci_nn_`\n    %_rci_oa_` =l add ~, -24\n    %_rci_ot_` =w loaduw %_rci_oa_`\n    %_rci_la_` =l add ~, -20\n    %_rci_hit_` =w ceqw %_rci_ot_`, %_rc_tid\n    jnz %_rci_hit_`, @_rci_fast_`, @_rci_miss_`\n@_rci_miss_`\n    %_rci_mt_` =w loaduw $pion_mt_flag\n    jnz %_rci_mt_`, @_rci_slow_`, @_rci_imm_`\n@_rci_imm_`\n    %_rci_fa_` =l add ~, -10\n    %_rci_fl_` =w loaduh %_rci_fa_`\n    %_rci_im_` =w and %_rci_fl_`, 2\n    %_rci_sa_` =l add ~, -16\n    jnz %_rci_im_`, @_rci_end_`, @_rci_fast_`\n@_rci_fast_`\n    %_rci_ra_` =l phi ",
+      id_s,
+      arg,
+    )
+    irc_emit_mapped_lbl("@_rci_nn_" + id_s, has_remap, tail_map, out)
+    irc_write_tpl(out, " %_rci_la_`, ", id_s, arg)
+    irc_emit_mapped_lbl("@_rci_imm_" + id_s, has_remap, tail_map, out)
+    irc_write_tpl(
+      out,
+      " %_rci_sa_`\n    %_rci_rc_` =w loaduw %_rci_ra_`\n    %_rci_r1_` =w add %_rci_rc_`, 1\n    storew %_rci_r1_`, %_rci_ra_`\n    jmp @_rci_end_`\n@_rci_slow_`\n    call $pion_rc_inc(l ~)\n@_rci_end_`\n",
+      id_s,
+      arg,
+    )
+  } else {
+    irc_write_tpl(
+      out,
+      "    %_rcd_nz_` =w cnel ~, 0\n    jnz %_rcd_nz_`, @_rcd_nn_`, @_rcd_end_`\n@_rcd_nn_`\n    %_rcd_oa_` =l add ~, -24\n    %_rcd_ot_` =w loaduw %_rcd_oa_`\n    %_rcd_la_` =l add ~, -20\n    %_rcd_hit_` =w ceqw %_rcd_ot_`, %_rc_tid\n    jnz %_rcd_hit_`, @_rcd_fast_`, @_rcd_miss_`\n@_rcd_miss_`\n    %_rcd_mt_` =w loaduw $pion_mt_flag\n    jnz %_rcd_mt_`, @_rcd_slow_`, @_rcd_imm_`\n@_rcd_imm_`\n    %_rcd_fa_` =l add ~, -10\n    %_rcd_fl_` =w loaduh %_rcd_fa_`\n    %_rcd_im_` =w and %_rcd_fl_`, 2\n    %_rcd_sa_` =l add ~, -16\n    jnz %_rcd_im_`, @_rcd_end_`, @_rcd_fast_`\n@_rcd_fast_`\n    %_rcd_ra_` =l phi ",
+      id_s,
+      arg,
+    )
+    irc_emit_mapped_lbl("@_rcd_nn_" + id_s, has_remap, tail_map, out)
+    irc_write_tpl(out, " %_rcd_la_`, ", id_s, arg)
+    irc_emit_mapped_lbl("@_rcd_imm_" + id_s, has_remap, tail_map, out)
+    irc_write_tpl(
+      out,
+      " %_rcd_sa_`\n    %_rcd_rc_` =w loaduw %_rcd_ra_`\n    %_rcd_r1_` =w sub %_rcd_rc_`, 1\n    jnz %_rcd_r1_`, @_rcd_st_`, @_rcd_slow_`\n@_rcd_st_`\n    storew %_rcd_r1_`, %_rcd_ra_`\n    jmp @_rcd_end_`\n@_rcd_slow_`\n    call $pion_rc_dec(l ~)\n@_rcd_end_`\n",
+      id_s,
+      arg,
+    )
+  }
+}
+
+///|
 /// Stream-expand selected RC sites directly from `(ssa, raw_starts, raw_ends, code)`
-/// into `out` without allocating an intermediate `out_lines` array or per-instruction
-/// concatenated `String`s.
+/// into `out` without allocating an intermediate `out_lines` array.
 fn irc_expand_fn_body_mask_spans(
   ssa : String,
   raw_starts : Array[Int],
@@ -7053,10 +7207,14 @@ fn irc_expand_fn_body_mask_spans(
   let mut cur_orig = ""
   let mut cur_tail = ""
   let mut rc_id = 0
+  let pro_at = irc_rc_prologue_at(code, expand_mask)
 
   // Pass 1: compute block-tail remap table without allocating expanded lines.
   let mut i = 0
   while i < n {
+    if i == pro_at {
+      cur_tail = "@_rct_j"
+    }
     let t = code[i]
     if t.length() > 1 && t.code_unit_at(0) == 64 {
       if cur_orig.length() > 0 && cur_tail != cur_orig {
@@ -7078,6 +7236,9 @@ fn irc_expand_fn_body_mask_spans(
     }
     i = i + 1
   }
+  if pro_at == n {
+    cur_tail = "@_rct_j"
+  }
   if cur_orig.length() > 0 && cur_tail != cur_orig {
     tail_map.set(cur_orig, cur_tail)
   }
@@ -7088,6 +7249,9 @@ fn irc_expand_fn_body_mask_spans(
   rc_id = 0
   i = 0
   while i < n {
+    if i == pro_at {
+      irc_write_rc_prologue(has_remap, tail_map, out)
+    }
     let t = code[i]
     if !(t.length() > 1 && t.code_unit_at(0) == 64) &&
       i < expand_mask.length() &&
@@ -7098,70 +7262,7 @@ fn irc_expand_fn_body_mask_spans(
         if irc_is_valid_qbe_val(arg) {
           let id_s = rc_id.to_string()
           rc_id = rc_id + 1
-          if kind == 1 {
-            out.write_string("    %_rci_nz_"); out.write_string(id_s); out.write_string(" =w cnel "); out.write_string(arg); out.write_string(", 0\n")
-            out.write_string("    jnz %_rci_nz_"); out.write_string(id_s); out.write_string(", @_rci_nn_"); out.write_string(id_s); out.write_string(", @_rci_end_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rci_nn_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_mt_"); out.write_string(id_s); out.write_string(" =w loaduw $pion_mt_flag\n")
-            out.write_string("    jnz %_rci_mt_"); out.write_string(id_s); out.write_string(", @_rci_slow_"); out.write_string(id_s); out.write_string(", @_rci_st_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rci_st_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_oa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 24\n")
-            out.write_string("    %_rci_ot_"); out.write_string(id_s); out.write_string(" =w loaduw %_rci_oa_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_la_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 20\n")
-            out.write_string("    jnz %_rci_ot_"); out.write_string(id_s); out.write_string(", @_rci_fast_"); out.write_string(id_s); out.write_string(", @_rci_imm_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rci_imm_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_fa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 10\n")
-            out.write_string("    %_rci_fl_"); out.write_string(id_s); out.write_string(" =w loaduh %_rci_fa_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_im_"); out.write_string(id_s); out.write_string(" =w and %_rci_fl_"); out.write_string(id_s); out.write_string(", 2\n")
-            out.write_string("    %_rci_sa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 16\n")
-            out.write_string("    jnz %_rci_im_"); out.write_string(id_s); out.write_string(", @_rci_end_"); out.write_string(id_s); out.write_string(", @_rci_fast_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rci_fast_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_ra_"); out.write_string(id_s); out.write_string(" =l phi ")
-            irc_emit_mapped_lbl("@_rci_st_" + id_s, has_remap, tail_map, out)
-            out.write_string(" %_rci_la_"); out.write_string(id_s); out.write_string(", ")
-            irc_emit_mapped_lbl("@_rci_imm_" + id_s, has_remap, tail_map, out)
-            out.write_string(" %_rci_sa_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_rc_"); out.write_string(id_s); out.write_string(" =w loaduw %_rci_ra_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rci_r1_"); out.write_string(id_s); out.write_string(" =w add %_rci_rc_"); out.write_string(id_s); out.write_string(", 1\n")
-            out.write_string("    storew %_rci_r1_"); out.write_string(id_s); out.write_string(", %_rci_ra_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    jmp @_rci_end_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rci_slow_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    call $pion_rc_inc(l "); out.write_string(arg); out.write_string(")\n")
-            out.write_string("@_rci_end_"); out.write_string(id_s); out.write_char('\n')
-          } else {
-            out.write_string("    %_rcd_nz_"); out.write_string(id_s); out.write_string(" =w cnel "); out.write_string(arg); out.write_string(", 0\n")
-            out.write_string("    jnz %_rcd_nz_"); out.write_string(id_s); out.write_string(", @_rcd_nn_"); out.write_string(id_s); out.write_string(", @_rcd_end_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rcd_nn_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_mt_"); out.write_string(id_s); out.write_string(" =w loaduw $pion_mt_flag\n")
-            out.write_string("    jnz %_rcd_mt_"); out.write_string(id_s); out.write_string(", @_rcd_slow_"); out.write_string(id_s); out.write_string(", @_rcd_st_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rcd_st_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_oa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 24\n")
-            out.write_string("    %_rcd_ot_"); out.write_string(id_s); out.write_string(" =w loaduw %_rcd_oa_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_la_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 20\n")
-            out.write_string("    jnz %_rcd_ot_"); out.write_string(id_s); out.write_string(", @_rcd_fast_"); out.write_string(id_s); out.write_string(", @_rcd_imm_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rcd_imm_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_fa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 10\n")
-            out.write_string("    %_rcd_fl_"); out.write_string(id_s); out.write_string(" =w loaduh %_rcd_fa_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_im_"); out.write_string(id_s); out.write_string(" =w and %_rcd_fl_"); out.write_string(id_s); out.write_string(", 2\n")
-            out.write_string("    %_rcd_sa_"); out.write_string(id_s); out.write_string(" =l sub "); out.write_string(arg); out.write_string(", 16\n")
-            out.write_string("    jnz %_rcd_im_"); out.write_string(id_s); out.write_string(", @_rcd_end_"); out.write_string(id_s); out.write_string(", @_rcd_fast_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rcd_fast_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_ra_"); out.write_string(id_s); out.write_string(" =l phi ")
-            irc_emit_mapped_lbl("@_rcd_st_" + id_s, has_remap, tail_map, out)
-            out.write_string(" %_rcd_la_"); out.write_string(id_s); out.write_string(", ")
-            irc_emit_mapped_lbl("@_rcd_imm_" + id_s, has_remap, tail_map, out)
-            out.write_string(" %_rcd_sa_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_rc_"); out.write_string(id_s); out.write_string(" =w loaduw %_rcd_ra_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    %_rcd_r1_"); out.write_string(id_s); out.write_string(" =w sub %_rcd_rc_"); out.write_string(id_s); out.write_string(", 1\n")
-            out.write_string("    storew %_rcd_r1_"); out.write_string(id_s); out.write_string(", %_rcd_ra_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    jnz %_rcd_r1_"); out.write_string(id_s); out.write_string(", @_rcd_end_"); out.write_string(id_s); out.write_string(", @_rcd_drop_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rcd_drop_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    call $pion_destroy_obj(l "); out.write_string(arg); out.write_string(")\n")
-            out.write_string("    jmp @_rcd_end_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("@_rcd_slow_"); out.write_string(id_s); out.write_char('\n')
-            out.write_string("    call $pion_rc_dec(l "); out.write_string(arg); out.write_string(")\n")
-            out.write_string("@_rcd_end_"); out.write_string(id_s); out.write_char('\n')
-          }
+          irc_write_rc_site(kind, id_s, arg, has_remap, tail_map, out)
           i = i + 1
           continue
         }
@@ -7174,6 +7275,9 @@ fn irc_expand_fn_body_mask_spans(
     }
     out.write_char('\n')
     i = i + 1
+  }
+  if pro_at == n {
+    irc_write_rc_prologue(has_remap, tail_map, out)
   }
 }
 
@@ -7188,10 +7292,26 @@ fn irc_emit_lines(lines : Array[String], out : StringBuilder) -> Unit {
 }
 
 ///|
-/// Step 4: Expand RC calls selected in `expand_mask` with zero-extra-block `phi`
-/// fast path (reusing `@_rci_fast_` / `@_rcd_fast_` for both `local_rc` at `-20`
-/// and single-threaded frozen `shared_rc` at `-16`). Unselected RC calls stay as
-/// compact `call $pion_rc_*` without splitting their basic block.
+fn irc_push_sb_lines(sb : StringBuilder, out_lines : Array[String]) -> Unit {
+  let s = sb.to_string()
+  let mut st = 0
+  let mut k = 0
+  while k < s.length() {
+    if s.code_unit_at(k) == 10 {
+      out_lines.push(irc_slice(s, st, k))
+      st = k + 1
+    }
+    k = k + 1
+  }
+}
+
+///|
+/// Step 4: Expand RC calls selected in `expand_mask` (line-array form of
+/// `irc_expand_fn_body_mask_spans`, byte-for-byte identical output): a cached
+/// `%_rc_tid` entry-block prologue, then per site an `owner_tid == %_rc_tid`
+/// `local_rc` fast path, an ST frozen `shared_rc` fast path, and compact
+/// `call $pion_rc_*` slow paths. Unselected RC calls stay compact
+/// `call $pion_rc_*` without splitting their basic block.
 fn irc_expand_fn_body_mask_code(
   fn_lines : Array[String],
   code : Array[String],
@@ -7203,9 +7323,17 @@ fn irc_expand_fn_body_mask_code(
   let mut cur_orig = ""
   let mut cur_tail = ""
   let mut rc_id = 0
+  let n = fn_lines.length()
+  let pro_at = irc_rc_prologue_at(code, expand_mask)
 
   let mut i = 0
-  while i < fn_lines.length() {
+  while i < n {
+    if i == pro_at {
+      let sb = StringBuilder()
+      irc_write_rc_prologue(false, tail_map, sb)
+      irc_push_sb_lines(sb, out_lines)
+      cur_tail = "@_rct_j"
+    }
     let line = fn_lines[i]
     let t = code[i]
     if t.length() > 1 && t.code_unit_at(0) == 64 {
@@ -7224,104 +7352,10 @@ fn irc_expand_fn_body_mask_code(
           if irc_is_valid_qbe_val(arg) {
             let id_s = rc_id.to_string()
             rc_id = rc_id + 1
-            if kind == 1 {
-              out_lines.push("    %_rci_nz_" + id_s + " =w cnel " + arg + ", 0")
-              out_lines.push(
-                "    jnz %_rci_nz_" + id_s + ", @_rci_nn_" + id_s + ", @_rci_end_" + id_s,
-              )
-              out_lines.push("@_rci_nn_" + id_s)
-              out_lines.push("    %_rci_mt_" + id_s + " =w loaduw $pion_mt_flag")
-              out_lines.push(
-                "    jnz %_rci_mt_" + id_s + ", @_rci_slow_" + id_s + ", @_rci_st_" + id_s,
-              )
-              out_lines.push("@_rci_st_" + id_s)
-              out_lines.push("    %_rci_oa_" + id_s + " =l sub " + arg + ", 24")
-              out_lines.push("    %_rci_ot_" + id_s + " =w loaduw %_rci_oa_" + id_s)
-              out_lines.push("    %_rci_la_" + id_s + " =l sub " + arg + ", 20")
-              out_lines.push(
-                "    jnz %_rci_ot_" + id_s + ", @_rci_fast_" + id_s + ", @_rci_imm_" + id_s,
-              )
-              out_lines.push("@_rci_imm_" + id_s)
-              out_lines.push("    %_rci_fa_" + id_s + " =l sub " + arg + ", 10")
-              out_lines.push("    %_rci_fl_" + id_s + " =w loaduh %_rci_fa_" + id_s)
-              out_lines.push("    %_rci_im_" + id_s + " =w and %_rci_fl_" + id_s + ", 2")
-              out_lines.push("    %_rci_sa_" + id_s + " =l sub " + arg + ", 16")
-              out_lines.push(
-                "    jnz %_rci_im_" + id_s + ", @_rci_end_" + id_s + ", @_rci_fast_" + id_s,
-              )
-              out_lines.push("@_rci_fast_" + id_s)
-              out_lines.push(
-                "    %_rci_ra_" +
-                id_s +
-                " =l phi @_rci_st_" +
-                id_s +
-                " %_rci_la_" +
-                id_s +
-                ", @_rci_imm_" +
-                id_s +
-                " %_rci_sa_" +
-                id_s,
-              )
-              out_lines.push("    %_rci_rc_" + id_s + " =w loaduw %_rci_ra_" + id_s)
-              out_lines.push("    %_rci_r1_" + id_s + " =w add %_rci_rc_" + id_s + ", 1")
-              out_lines.push("    storew %_rci_r1_" + id_s + ", %_rci_ra_" + id_s)
-              out_lines.push("    jmp @_rci_end_" + id_s)
-              out_lines.push("@_rci_slow_" + id_s)
-              out_lines.push("    call $pion_rc_inc(l " + arg + ")")
-              out_lines.push("@_rci_end_" + id_s)
-              cur_tail = "@_rci_end_" + id_s
-            } else {
-              out_lines.push("    %_rcd_nz_" + id_s + " =w cnel " + arg + ", 0")
-              out_lines.push(
-                "    jnz %_rcd_nz_" + id_s + ", @_rcd_nn_" + id_s + ", @_rcd_end_" + id_s,
-              )
-              out_lines.push("@_rcd_nn_" + id_s)
-              out_lines.push("    %_rcd_mt_" + id_s + " =w loaduw $pion_mt_flag")
-              out_lines.push(
-                "    jnz %_rcd_mt_" + id_s + ", @_rcd_slow_" + id_s + ", @_rcd_st_" + id_s,
-              )
-              out_lines.push("@_rcd_st_" + id_s)
-              out_lines.push("    %_rcd_oa_" + id_s + " =l sub " + arg + ", 24")
-              out_lines.push("    %_rcd_ot_" + id_s + " =w loaduw %_rcd_oa_" + id_s)
-              out_lines.push("    %_rcd_la_" + id_s + " =l sub " + arg + ", 20")
-              out_lines.push(
-                "    jnz %_rcd_ot_" + id_s + ", @_rcd_fast_" + id_s + ", @_rcd_imm_" + id_s,
-              )
-              out_lines.push("@_rcd_imm_" + id_s)
-              out_lines.push("    %_rcd_fa_" + id_s + " =l sub " + arg + ", 10")
-              out_lines.push("    %_rcd_fl_" + id_s + " =w loaduh %_rcd_fa_" + id_s)
-              out_lines.push("    %_rcd_im_" + id_s + " =w and %_rcd_fl_" + id_s + ", 2")
-              out_lines.push("    %_rcd_sa_" + id_s + " =l sub " + arg + ", 16")
-              out_lines.push(
-                "    jnz %_rcd_im_" + id_s + ", @_rcd_end_" + id_s + ", @_rcd_fast_" + id_s,
-              )
-              out_lines.push("@_rcd_fast_" + id_s)
-              out_lines.push(
-                "    %_rcd_ra_" +
-                id_s +
-                " =l phi @_rcd_st_" +
-                id_s +
-                " %_rcd_la_" +
-                id_s +
-                ", @_rcd_imm_" +
-                id_s +
-                " %_rcd_sa_" +
-                id_s,
-              )
-              out_lines.push("    %_rcd_rc_" + id_s + " =w loaduw %_rcd_ra_" + id_s)
-              out_lines.push("    %_rcd_r1_" + id_s + " =w sub %_rcd_rc_" + id_s + ", 1")
-              out_lines.push("    storew %_rcd_r1_" + id_s + ", %_rcd_ra_" + id_s)
-              out_lines.push(
-                "    jnz %_rcd_r1_" + id_s + ", @_rcd_end_" + id_s + ", @_rcd_drop_" + id_s,
-              )
-              out_lines.push("@_rcd_drop_" + id_s)
-              out_lines.push("    call $pion_destroy_obj(l " + arg + ")")
-              out_lines.push("    jmp @_rcd_end_" + id_s)
-              out_lines.push("@_rcd_slow_" + id_s)
-              out_lines.push("    call $pion_rc_dec(l " + arg + ")")
-              out_lines.push("@_rcd_end_" + id_s)
-              cur_tail = "@_rcd_end_" + id_s
-            }
+            let sb = StringBuilder()
+            irc_write_rc_site(kind, id_s, arg, false, tail_map, sb)
+            irc_push_sb_lines(sb, out_lines)
+            cur_tail = if kind == 1 { "@_rci_end_" + id_s } else { "@_rcd_end_" + id_s }
             i = i + 1
             continue
           }
@@ -7330,6 +7364,12 @@ fn irc_expand_fn_body_mask_code(
       out_lines.push(line)
     }
     i = i + 1
+  }
+  if pro_at == n {
+    let sb = StringBuilder()
+    irc_write_rc_prologue(false, tail_map, sb)
+    irc_push_sb_lines(sb, out_lines)
+    cur_tail = "@_rct_j"
   }
 
   if cur_orig.length() > 0 && cur_tail != cur_orig {

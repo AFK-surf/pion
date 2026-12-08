@@ -2300,17 +2300,29 @@ test "p30d_inline_native_rc_ssa_phi_and_immortal" {
   assert_eq(out.contains("call $pion_rc_dec(l %lit2)"), false)
   assert_eq(out.contains("call $pion_rc_inc(l %none)"), false)
   assert_eq(out.contains("call $pion_rc_dec(l %en)"), false)
-  // Dynamic RC inc/dec must expand with pion_mt_flag + owner_tid + flags + phi(-20/-16) + destroy_obj
-  assert_true(out.contains("loaduw $pion_mt_flag"), out)
-  assert_true(out.contains("sub %x, 24"), out)
-  assert_true(out.contains("sub %x, 10"), out)
-  assert_true(out.contains("sub %x, 20"), out)
-  assert_true(out.contains("sub %x, 16"), out)
-  assert_true(out.contains("%_rci_ra_0 =l phi @_rci_st_0 %_rci_la_0, @_rci_imm_0 %_rci_sa_0"), out)
-  assert_true(out.contains("%_rcd_ra_1 =l phi @_rcd_st_1 %_rcd_la_1, @_rcd_imm_1 %_rcd_sa_1"), out)
+  // Entry-block prologue caches the RC thread id once (1 in ST, pion_cur_tid() in MT),
+  // right before the entry terminator.
+  assert_true(
+    out.contains(
+      "    %_rc_mf =w loaduw $pion_mt_flag\n    jnz %_rc_mf, @_rct_mt, @_rct_st\n@_rct_mt\n    %_rc_tm =l call $pion_cur_tid()\n    jmp @_rct_j\n@_rct_st\n@_rct_j\n    %_rc_tid =l phi @_rct_mt %_rc_tm, @_rct_st 1\n    jnz %cond, @b1, @b10\n",
+    ),
+    out,
+  )
+  // Dynamic RC inc/dec must expand with owner_tid == %_rc_tid + pion_mt_flag (miss only)
+  // + flags + phi(-20/-16), and leave the zero drop to pion_rc_dec.
+  assert_true(out.contains("%_rci_hit_0 =w ceqw %_rci_ot_0, %_rc_tid"), out)
+  assert_true(out.contains("jnz %_rci_hit_0, @_rci_fast_0, @_rci_miss_0\n@_rci_miss_0\n    %_rci_mt_0 =w loaduw $pion_mt_flag"), out)
+  assert_true(out.contains("%_rcd_hit_1 =w ceqw %_rcd_ot_1, %_rc_tid"), out)
+  assert_true(out.contains("add %x, -24"), out)
+  assert_true(out.contains("add %x, -10"), out)
+  assert_true(out.contains("add %x, -20"), out)
+  assert_true(out.contains("add %x, -16"), out)
+  assert_true(out.contains("%_rci_ra_0 =l phi @_rci_nn_0 %_rci_la_0, @_rci_imm_0 %_rci_sa_0"), out)
+  assert_true(out.contains("%_rcd_ra_1 =l phi @_rcd_nn_1 %_rcd_la_1, @_rcd_imm_1 %_rcd_sa_1"), out)
   assert_true(out.contains("jnz %_rci_im_0, @_rci_end_0, @_rci_fast_0"), out)
   assert_true(out.contains("jnz %_rcd_im_1, @_rcd_end_1, @_rcd_fast_1"), out)
-  assert_true(out.contains("call $pion_destroy_obj(l %x)"), out)
+  assert_true(out.contains("jnz %_rcd_r1_1, @_rcd_st_1, @_rcd_slow_1\n@_rcd_st_1\n    storew %_rcd_r1_1, %_rcd_ra_1\n"), out)
+  assert_eq(out.contains("pion_destroy_obj"), false)
   // Phi predecessor labels @b1 and @b10 must be remapped cleanly without prefix collision
   assert_true(out.contains("%res =l phi @_rci_end_0 %x, @_rcd_end_1 %lit"), out)
   // Branch targets to block entries @b1 and @b10 must stay unchanged
@@ -2423,16 +2435,19 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   assert_eq(rev_out.contains("call $pion_rc_inc(l %c500)"), false)
   assert_eq(rev_out.contains("call $pion_rc_dec(l %c500)"), false)
 
-  // 4. Exact 12L Int64 product budget boundary (inside a loop so selective inline_rc selects all K blocks):
-  // For K loop blocks with 1 inc + storel + 1 dec, 2 params, plus @start and @done:
-  //   est_blk = (2 + K) + 13*K = 2 + 14*K
-  //   est_tmp = 2 + 12*(2*K) = 2 + 24*K
-  //   K = 893 -> 12504 * 21434 = 268,010,736 <= 268,435,456 (expands)
-  //   K = 894 -> 12518 * 21458 = 268,611,244 >  268,435,456 (skips; 11L would wrongly expand!)
+  // 4. Exact Int64 product budget boundary (inside a loop so selective inline_rc selects all K blocks):
+  // For K loop blocks with 1 inc + storel + 1 dec, 2 params, plus @start and @done,
+  // each inc site adding 6 blocks + 13 temps, each dec site 7 blocks + 13 temps,
+  // and the `%_rc_tid` prologue 3 blocks + 3 temps:
+  //   est_blk = (2 + K) + 3 + 13*K = 5 + 14*K
+  //   est_tmp = 2 + 3 + 13*(2*K) = 5 + 26*K
+  //   K = 858 -> 12017 * 22313 = 268,135,321 <= 268,435,456 (expands)
+  //   K = 859 -> 12031 * 22339 = 268,760,509 >  268,435,456 (skips; the old
+  //   12-temps-per-site formula without the prologue would wrongly expand it)
   let under_sb = StringBuilder()
   under_sb.write_string("export function w $under(l %x, l %p) {\n@start\n")
   let mut bi = 0
-  while bi < 893 {
+  while bi < 858 {
     under_sb.write_string("@b")
     under_sb.write_string(bi.to_string())
     under_sb.write_string("\n    call $pion_rc_inc(l %x)\n    storel %x, %p\n    call $pion_rc_dec(l %x)\n")
@@ -2440,12 +2455,12 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   }
   under_sb.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
   let under_out = inline_native_rc_ssa(under_sb.to_string())
-  assert_true(under_out.contains("@_rci_fast_0"), "K=893 must expand under 12L budget")
+  assert_true(under_out.contains("@_rci_fast_0"), "K=858 must expand within the budget")
 
   let over_sb = StringBuilder()
   over_sb.write_string("export function w $over(l %x, l %p) {\n@start\n")
   bi = 0
-  while bi < 894 {
+  while bi < 859 {
     over_sb.write_string("@b")
     over_sb.write_string(bi.to_string())
     over_sb.write_string("\n    call $pion_rc_inc(l %x) # retain\n    storel %x, %p\n    call $pion_rc_dec(l %x) # release\n")
@@ -2454,7 +2469,7 @@ test "p87_cleanup_rc_cancel_immortal_and_budget" {
   over_sb.write_string("    jnz %x, @b0, @done\n@done\n    ret 0\n}\n")
   let over_out = inline_native_rc_ssa(over_sb.to_string())
   assert_eq(over_out.contains("@_rci_fast_"), false)
-  assert_true(over_out.contains("call $pion_rc_inc(l %x) # retain"), "K=894 must skip under 12L budget")
+  assert_true(over_out.contains("call $pion_rc_inc(l %x) # retain"), "K=859 must skip over the budget")
 
   // 5. Mixed-function module: pure compute (fast path 1), RC-only without _hdr (fast path 2),
   //    and immortal _hdr + dynamic RC with phi remap.
@@ -8083,10 +8098,12 @@ test "k1b_selective_inline_rc_cfg_scc_called_in_loop" {
   // Cold entry & cold exit must retain compact `call $pion_rc_*` (not expanded):
   assert_true(out_mix.contains("@entry\n    call $pion_rc_inc(l %a)\n"), out_mix)
   assert_true(out_mix.contains("    call $pion_rc_dec(l %res)\n    storel %res, %slot\n"), out_mix)
-  // Mixed cold/hot phi predecessors: `@entry` MUST stay `@entry`, `@loop_body` MUST rewrite to `@_rcd_end_1`:
-  assert_true(out_mix.contains("%i =w phi @entry 0, @_rcd_end_1 %i1"), out_mix)
-  assert_true(out_mix.contains("%cur =l phi @entry %a, @_rcd_end_1 %next"), out_mix)
-  assert_true(out_mix.contains("%res =l phi @entry %a, @_rcd_end_1 %cur"), out_mix)
+  // The cached-tid prologue sits right before the entry terminator, so `@entry`'s
+  // tail becomes `@_rct_j` and `@loop_body` MUST rewrite to `@_rcd_end_1`:
+  assert_true(out_mix.contains("    %_rc_tid =l phi @_rct_mt %_rc_tm, @_rct_st 1\n    jnz %has_work, @loop_hdr, @exit\n"), out_mix)
+  assert_true(out_mix.contains("%i =w phi @_rct_j 0, @_rcd_end_1 %i1"), out_mix)
+  assert_true(out_mix.contains("%cur =l phi @_rct_j %a, @_rcd_end_1 %next"), out_mix)
+  assert_true(out_mix.contains("%res =l phi @_rct_j %a, @_rcd_end_1 %cur"), out_mix)
 
   // 2. Large cold straight-line function (>10 RC calls, acyclic, not called in loop)
   //    MUST stay compact `call $pion_rc_*` (zero expansion).
