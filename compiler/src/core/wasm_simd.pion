@@ -693,8 +693,9 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   // i32 (6):  9=pd, 10=pa, 11=pb, 12=bo, 13=n4b, 14=nb
   // i64 (1):  15=n64
   // f32 (2):  16=sum, 17=vs_scalar
-  // v128 (3): 18=acc, 19=vs, 20=vv
-  let b : Array[Int] = [0x04, 0x06, 0x7F, 0x01, 0x7E, 0x02, 0x7D, 0x03, 0x7B]
+  // v128 (5): 18=acc0, 19=vs/acc1, 20=vv, 21=acc2/acc1_fused, 22=acc3
+  // i32 (1):  23=nblk
+  let b : Array[Int] = [0x05, 0x06, 0x7F, 0x01, 0x7E, 0x02, 0x7D, 0x05, 0x7B, 0x01, 0x7F]
   // n64 = extend_s(len)
   wsimd_local_get(b, 8); b.push(0xAC); wsimd_local_set(b, 15)
   // pd = slice(dst, 0, 4, d_off, n64)
@@ -733,15 +734,47 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   b.push(0x0B)
   b.push(0x0B)
 
-  // ── op == 0: dot(dst, a) -> f32 (2x4-lane acc0+acc1 matching ARM64 NEON / x86_64 SSE2) ──
+  // ── op == 0: dot(dst, a) -> f32 (canonical 4x4-lane (a0+a2)+(a1+a3) matching NEON/AVX2/SSE2) ──
   wsimd_local_get(b, 0); b.push(0x45) // op == 0
   b.push(0x04); b.push(0x40)
   wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 18) // acc0
-  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 19) // acc1 (reuses unused vs)
-  // n8b = n4b & -32 (reuses unused local 11 pb)
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 19) // acc1
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 21) // acc2
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 22) // acc3
+  // n8b = n4b & -32 (local 11), n16b = n4b & -64 (local 23)
   wsimd_local_get(b, 13); wsimd_i32_const(b, -32); b.push(0x71); wsimd_local_set(b, 11)
+  wsimd_local_get(b, 13); wsimd_i32_const(b, -64); b.push(0x71); wsimd_local_set(b, 23)
   b.push(0x02); b.push(0x40); b.push(0x03); b.push(0x40)
-  wsimd_local_get(b, 12); wsimd_local_get(b, 11); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
+  wsimd_local_get(b, 12); wsimd_local_get(b, 23); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
+  wsimd_local_get(b, 18)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 18)
+  wsimd_local_get(b, 19)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 19)
+  wsimd_local_get(b, 21)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 32)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 32)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 21)
+  wsimd_local_get(b, 22)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 48)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 48)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 22)
+  wsimd_local_get(b, 12); wsimd_i32_const(b, 64); b.push(0x6A); wsimd_local_set(b, 12)
+  b.push(0x0C); wasm_push_u32(b, 0); b.push(0x0B); b.push(0x0B)
+  // Remainder 8-lane block when (len & 8) != 0
+  wsimd_local_get(b, 12); wsimd_local_get(b, 11); b.push(0x49) // bo < n8b (i32.lt_u)
+  b.push(0x04); b.push(0x40)
   wsimd_local_get(b, 18)
   wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
   wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
@@ -755,7 +788,7 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
   wsimd_local_set(b, 19)
   wsimd_local_get(b, 12); wsimd_i32_const(b, 32); b.push(0x6A); wsimd_local_set(b, 12)
-  b.push(0x0C); wasm_push_u32(b, 0); b.push(0x0B); b.push(0x0B)
+  b.push(0x0B)
   // Remainder 4-lane block when (len & 4) != 0
   wsimd_local_get(b, 12); wsimd_local_get(b, 13); b.push(0x49) // bo < n4b (i32.lt_u)
   b.push(0x04); b.push(0x40)
@@ -767,8 +800,10 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   wsimd_local_set(b, 18)
   wsimd_local_get(b, 12); wsimd_i32_const(b, 16); b.push(0x6A); wsimd_local_set(b, 12)
   b.push(0x0B)
-  // acc0 = acc0 + acc1
-  wsimd_local_get(b, 18); wsimd_local_get(b, 19); wasm_simd_op(b, WASM_SIMD_F32X4_ADD); wsimd_local_set(b, 18)
+  // acc0 = (acc0 + acc2) + (acc1 + acc3)
+  wsimd_local_get(b, 18); wsimd_local_get(b, 21); wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_get(b, 19); wsimd_local_get(b, 22); wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD); wsimd_local_set(b, 18)
   wsimd_emit_hsum_f32x4(b, 18); wsimd_local_set(b, 16)
   b.push(0x02); b.push(0x40); b.push(0x03); b.push(0x40)
   wsimd_local_get(b, 12); wsimd_local_get(b, 14); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
@@ -882,12 +917,45 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   wsimd_f32_zero(b); b.push(0x0F)
   b.push(0x0B)
 
-  // ── op == 5: mul_dot(v = dst * a; dst = v; sum += v * b) ───────────────
+  // ── op == 5: mul_dot(v = dst * a; dst = v; sum += v * b) (canonical 2x4-lane a0+a1) ──
   wsimd_local_get(b, 0); wsimd_i32_const(b, 5); b.push(0x46)
   b.push(0x04); b.push(0x40)
-  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 18)
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 18) // acc0
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 21) // acc1
+  wsimd_local_get(b, 13); wsimd_i32_const(b, -32); b.push(0x71); wsimd_local_set(b, 23) // n8b
   b.push(0x02); b.push(0x40); b.push(0x03); b.push(0x40)
-  wsimd_local_get(b, 12); wsimd_local_get(b, 13); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
+  wsimd_local_get(b, 12); wsimd_local_get(b, 23); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_set(b, 20)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A)
+  wsimd_local_get(b, 20)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 2, 0)
+  wsimd_local_get(b, 18)
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 11); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 18)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wsimd_local_set(b, 20)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A)
+  wsimd_local_get(b, 20)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 2, 16)
+  wsimd_local_get(b, 21)
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 11); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 21)
+  wsimd_local_get(b, 12); wsimd_i32_const(b, 32); b.push(0x6A); wsimd_local_set(b, 12)
+  b.push(0x0C); wasm_push_u32(b, 0); b.push(0x0B); b.push(0x0B)
+  // Remainder 4-lane block when (len & 4) != 0
+  wsimd_local_get(b, 12); wsimd_local_get(b, 13); b.push(0x49) // bo < n4b (i32.lt_u)
+  b.push(0x04); b.push(0x40)
   wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
   wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
   wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
@@ -902,7 +970,8 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
   wsimd_local_set(b, 18)
   wsimd_local_get(b, 12); wsimd_i32_const(b, 16); b.push(0x6A); wsimd_local_set(b, 12)
-  b.push(0x0C); wasm_push_u32(b, 0); b.push(0x0B); b.push(0x0B)
+  b.push(0x0B)
+  wsimd_local_get(b, 18); wsimd_local_get(b, 21); wasm_simd_op(b, WASM_SIMD_F32X4_ADD); wsimd_local_set(b, 18)
   wsimd_emit_hsum_f32x4(b, 18); wsimd_local_set(b, 16)
   b.push(0x02); b.push(0x40); b.push(0x03); b.push(0x40)
   wsimd_local_get(b, 12); wsimd_local_get(b, 14); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
@@ -920,11 +989,48 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   wsimd_local_get(b, 16); b.push(0x0F)
   b.push(0x0B)
 
-  // ── op >= 6: axpy_dot(v = dst + alpha * a; dst = v; sum += v * b) ──────
+  // ── op >= 6: axpy_dot(v = dst + alpha * a; dst = v; sum += v * b) (canonical 2x4-lane a0+a1) ──
   wsimd_local_get(b, 7); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 19)
-  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 18)
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 18) // acc0
+  wsimd_f32_zero(b); wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT); wsimd_local_set(b, 21) // acc1
+  wsimd_local_get(b, 13); wsimd_i32_const(b, -32); b.push(0x71); wsimd_local_set(b, 23) // n8b
   b.push(0x02); b.push(0x40); b.push(0x03); b.push(0x40)
-  wsimd_local_get(b, 12); wsimd_local_get(b, 13); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
+  wsimd_local_get(b, 12); wsimd_local_get(b, 23); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wsimd_local_get(b, 19)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 20)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A)
+  wsimd_local_get(b, 20)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 2, 0)
+  wsimd_local_get(b, 18)
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 11); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 18)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wsimd_local_get(b, 19)
+  wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 20)
+  wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A)
+  wsimd_local_get(b, 20)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 2, 16)
+  wsimd_local_get(b, 21)
+  wsimd_local_get(b, 20)
+  wsimd_local_get(b, 11); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 16)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_set(b, 21)
+  wsimd_local_get(b, 12); wsimd_i32_const(b, 32); b.push(0x6A); wsimd_local_set(b, 12)
+  b.push(0x0C); wasm_push_u32(b, 0); b.push(0x0B); b.push(0x0B)
+  // Remainder 4-lane block when (len & 4) != 0
+  wsimd_local_get(b, 12); wsimd_local_get(b, 13); b.push(0x49) // bo < n4b (i32.lt_u)
+  b.push(0x04); b.push(0x40)
   wsimd_local_get(b, 9); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
   wsimd_local_get(b, 19)
   wsimd_local_get(b, 10); wsimd_local_get(b, 12); b.push(0x6A); wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
@@ -941,7 +1047,8 @@ fn wasm_build_simd_f32_body(slice_idx : Int) -> Array[Int] {
   wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
   wsimd_local_set(b, 18)
   wsimd_local_get(b, 12); wsimd_i32_const(b, 16); b.push(0x6A); wsimd_local_set(b, 12)
-  b.push(0x0C); wasm_push_u32(b, 0); b.push(0x0B); b.push(0x0B)
+  b.push(0x0B)
+  wsimd_local_get(b, 18); wsimd_local_get(b, 21); wasm_simd_op(b, WASM_SIMD_F32X4_ADD); wsimd_local_set(b, 18)
   wsimd_emit_hsum_f32x4(b, 18); wsimd_local_set(b, 16)
   b.push(0x02); b.push(0x40); b.push(0x03); b.push(0x40)
   wsimd_local_get(b, 12); wsimd_local_get(b, 14); b.push(0x4F); b.push(0x0D); wasm_push_u32(b, 1)
