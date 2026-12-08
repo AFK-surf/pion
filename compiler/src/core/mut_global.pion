@@ -1,0 +1,3378 @@
+///|
+// =============================================================================
+// Top-level mutable `!Send` global concurrency soundness (Issue #511).
+//
+// Top-level `let` bindings are process-global immortal values shared across all
+// threads. Accessing a `!Send` top-level `let` that is mutated or escapes
+// mutably (directly, via a helper function, via a top-level function value, via
+// a local/top-level closure, via a trait/inherent method, or cross-package) from
+// `spawn`, or shipping a closure/value that retains such access over `Channel` /
+// `Mutex`, is a data race and is rejected with `E_NOT_SEND`.
+//
+// Private top-level `Array[T]` / `FixedArray[T]` / `Bytes` lookup tables whose
+// element type is `Send` and whose every reference in the package is strictly
+// read-only (`G[i]` rvalue, `.length()`, `.is_empty()`, `.contains(...)`,
+// `.index_of(...)`, `.copy()`, `.to_imm()`, `.to_array()`, `.to_bytes()`,
+// `.slice(...)`, `.get(...)`, or `for x in G`) remain permitted so existing
+// single-threaded code and read-only multi-threaded lookup tables have zero
+// breakage.
+// =============================================================================
+
+///|
+/// Compiler-only comment prefix for exported functions/consts/methods/impls that
+/// transitively access a mutable top-level `!Send` global, persisted at the top
+/// of `.pionstub` files (mirrors `HANDLE_MARK` and `FEFF_MARK`).
+let MUT_GLOBAL_MARK : String = "// @pion-mut-global "
+
+///|
+fn mut_global_marks_at(path : String, text : String) -> Array[String] {
+  if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
+    return []
+  }
+  let out : Array[String] = []
+  let n = text.length()
+  let mut pos = 0
+  while pos < n {
+    let mut eol = pos
+    while eol < n && text.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
+    if lex_eq_at(text, pos, HANDLE_MARK) || lex_eq_at(text, pos, FEFF_MARK) {
+      pos = if eol < n { eol + 1 } else { n }
+      continue
+    }
+    if lex_eq_at(text, pos, MUT_GLOBAL_MARK) {
+      let item = slice_str(text, pos + MUT_GLOBAL_MARK.length(), line_end)
+      if item.length() > 0 {
+        out.push(item)
+      }
+      pos = if eol < n { eol + 1 } else { n }
+      continue
+    }
+    break
+  }
+  out
+}
+
+///|
+fn parse_mut_global_marks(lines : Array[String]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < lines.length() {
+    if lines[i].length() > 0 {
+      out.set(lines[i], true)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn mg_shadow_push(sh : Map[String, Int], name : String) -> Unit {
+  if name.length() == 0 || name == "_" {
+    return
+  }
+  let cur = match sh.get(name) {
+    Some(c) => c
+    None => 0
+  }
+  sh.set(name, cur + 1)
+}
+
+///|
+fn mg_shadow_pop(sh : Map[String, Int], name : String) -> Unit {
+  if name.length() == 0 || name == "_" {
+    return
+  }
+  match sh.get(name) {
+    Some(c) =>
+    if c <= 1 {
+      sh.remove(name)
+    } else {
+      sh.set(name, c - 1)
+    }
+    None => ()
+  }
+}
+
+///|
+fn mg_is_shadowed(sh : Map[String, Int], name : String) -> Bool {
+  match sh.get(name) {
+    Some(c) => c > 0
+    None => false
+  }
+}
+
+///|
+fn mg_pat_collect_names(p : Pattern, out : Array[String]) -> Unit {
+  match p {
+    PIdent(name, _) =>
+    if name.length() > 0 && name != "_" {
+      out.push(name)
+    }
+    PVariant(_, _, sub, _, _) => {
+      let mut i = 0
+      while i < sub.length() {
+        mg_pat_collect_names(sub[i], out)
+        i = i + 1
+      }
+    }
+    PTuple(sub, _) => {
+      let mut i = 0
+      while i < sub.length() {
+        mg_pat_collect_names(sub[i], out)
+        i = i + 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn mg_is_ro_seq_method(m : String) -> Bool {
+  m == "length" ||
+  m == "is_empty" ||
+  m == "contains" ||
+  m == "index_of" ||
+  m == "copy" ||
+  m == "to_imm" ||
+  m == "to_array" ||
+  m == "to_bytes" ||
+  m == "slice" ||
+  m == "get"
+}
+
+///|
+fn mg_ro_scan_expr(
+  e : Expr,
+  ro_cands : Map[String, Bool],
+  mut_globals : Map[String, Bool],
+  sh : Map[String, Int],
+  in_lhs : Bool,
+) -> Unit {
+  match e {
+    EIdent(name, _) =>
+    if !mg_is_shadowed(sh, name) && ro_cands.contains(name) {
+      mut_globals.set(name, true)
+    }
+    EIndex(obj, idx, _) => {
+      if !in_lhs {
+        match obj {
+          EIdent(name, _) if !mg_is_shadowed(sh, name) && ro_cands.contains(name) => ()
+          _ => mg_ro_scan_expr(obj, ro_cands, mut_globals, sh, false)
+        }
+      } else {
+        mg_ro_scan_expr(obj, ro_cands, mut_globals, sh, true)
+      }
+      mg_ro_scan_expr(idx, ro_cands, mut_globals, sh, false)
+    }
+    EMethodCall(obj, m, args, _) => {
+      match obj {
+        EIdent(name, _) if !mg_is_shadowed(sh, name) && ro_cands.contains(name) && mg_is_ro_seq_method(m) => ()
+        _ => mg_ro_scan_expr(obj, ro_cands, mut_globals, sh, false)
+      }
+      let mut i = 0
+      while i < args.length() {
+        mg_ro_scan_expr(args[i], ro_cands, mut_globals, sh, false)
+        i = i + 1
+      }
+    }
+    EUnary(_, sub, _) => mg_ro_scan_expr(sub, ro_cands, mut_globals, sh, false)
+    EBinary(_, l, r, _) => {
+      mg_ro_scan_expr(l, ro_cands, mut_globals, sh, false)
+      mg_ro_scan_expr(r, ro_cands, mut_globals, sh, false)
+    }
+    ECall(callee, args, _) => {
+      mg_ro_scan_expr(callee, ro_cands, mut_globals, sh, false)
+      let mut i = 0
+      while i < args.length() {
+        mg_ro_scan_expr(args[i], ro_cands, mut_globals, sh, false)
+        i = i + 1
+      }
+    }
+    EDotVariant(_, args, _) => {
+      let mut i = 0
+      while i < args.length() {
+        mg_ro_scan_expr(args[i], ro_cands, mut_globals, sh, false)
+        i = i + 1
+      }
+    }
+    EField(obj, _, _) => mg_ro_scan_expr(obj, ro_cands, mut_globals, sh, in_lhs)
+    EArrayLit(elems, _) | ETuple(elems, _) | EInterp(elems, _) => {
+      let mut i = 0
+      while i < elems.length() {
+        mg_ro_scan_expr(elems[i], ro_cands, mut_globals, sh, false)
+        i = i + 1
+      }
+    }
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(se) => mg_ro_scan_expr(se, ro_cands, mut_globals, sh, false)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        mg_ro_scan_expr(fields[i].value, ro_cands, mut_globals, sh, false)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => mg_ro_scan_stmts(stmts, ro_cands, mut_globals, sh)
+    EIf(cond, then_s, else_opt, _) => {
+      mg_ro_scan_expr(cond, ro_cands, mut_globals, sh, false)
+      let is_names : Array[String] = []
+      mg_collect_is_bindings(cond, is_names)
+      let mut ni = 0
+      while ni < is_names.length() {
+        mg_shadow_push(sh, is_names[ni])
+        ni = ni + 1
+      }
+      mg_ro_scan_stmts(then_s, ro_cands, mut_globals, sh)
+      ni = is_names.length() - 1
+      while ni >= 0 {
+        mg_shadow_pop(sh, is_names[ni])
+        ni = ni - 1
+      }
+      match else_opt {
+        Some(ee) => mg_ro_scan_expr(ee, ro_cands, mut_globals, sh, false)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      mg_ro_scan_expr(scrut, ro_cands, mut_globals, sh, false)
+      let mut i = 0
+      while i < arms.length() {
+        let pnames : Array[String] = []
+        mg_pat_collect_names(arms[i].pat, pnames)
+        let mut ni = 0
+        while ni < pnames.length() {
+          mg_shadow_push(sh, pnames[ni])
+          ni = ni + 1
+        }
+        match arms[i].guard_expr {
+          Some(ge) => mg_ro_scan_expr(ge, ro_cands, mut_globals, sh, false)
+          None => ()
+        }
+        mg_ro_scan_expr(arms[i].body, ro_cands, mut_globals, sh, false)
+        ni = pnames.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, pnames[ni])
+          ni = ni - 1
+        }
+        i = i + 1
+      }
+    }
+    EIs(sub, _, _) => mg_ro_scan_expr(sub, ro_cands, mut_globals, sh, false)
+    EClosure(params, _, body, _) => {
+      let mut i = 0
+      while i < params.length() {
+        mg_shadow_push(sh, params[i].name)
+        i = i + 1
+      }
+      mg_ro_scan_stmts(body, ro_cands, mut_globals, sh)
+      i = params.length() - 1
+      while i >= 0 {
+        mg_shadow_pop(sh, params[i].name)
+        i = i - 1
+      }
+    }
+    EScope(a, b, _) | ESpawn(a, b, _) => {
+      mg_ro_scan_expr(a, ro_cands, mut_globals, sh, false)
+      mg_ro_scan_expr(b, ro_cands, mut_globals, sh, false)
+    }
+    EMove(sub, _) | EAs(sub, _, _) | ETry(sub, _) | ENamedArg(_, _, sub, _) =>
+    mg_ro_scan_expr(sub, ro_cands, mut_globals, sh, false)
+    EMutArg(sub, _) => mg_ro_scan_expr(sub, ro_cands, mut_globals, sh, true)
+    _ => ()
+  }
+}
+
+///|
+fn mg_collect_is_bindings(e : Expr, out : Array[String]) -> Unit {
+  match e {
+    EIs(_, pat, _) => mg_pat_collect_names(pat, out)
+    EBinary(op, l, r, _) if op == "&&" => {
+      mg_collect_is_bindings(l, out)
+      mg_collect_is_bindings(r, out)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn mg_ro_scan_stmts(
+  stmts : Array[Stmt],
+  ro_cands : Map[String, Bool],
+  mut_globals : Map[String, Bool],
+  sh : Map[String, Int],
+) -> Unit {
+  let pushed : Array[String] = []
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SLet(name, _, _, init, _) => {
+        mg_ro_scan_expr(init, ro_cands, mut_globals, sh, false)
+        mg_shadow_push(sh, name)
+        pushed.push(name)
+      }
+      SLetTuple(names, _, init, _) => {
+        mg_ro_scan_expr(init, ro_cands, mut_globals, sh, false)
+        let mut ni = 0
+        while ni < names.length() {
+          mg_shadow_push(sh, names[ni])
+          pushed.push(names[ni])
+          ni = ni + 1
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        mg_ro_scan_expr(lhs, ro_cands, mut_globals, sh, true)
+        mg_ro_scan_expr(rhs, ro_cands, mut_globals, sh, false)
+      }
+      SGuard(cond, else_b, _) => {
+        mg_ro_scan_expr(cond, ro_cands, mut_globals, sh, false)
+        mg_ro_scan_stmts(else_b, ro_cands, mut_globals, sh)
+        let is_names : Array[String] = []
+        mg_collect_is_bindings(cond, is_names)
+        let mut ni = 0
+        while ni < is_names.length() {
+          mg_shadow_push(sh, is_names[ni])
+          pushed.push(is_names[ni])
+          ni = ni + 1
+        }
+      }
+      SWhile(cond, body, _) => {
+        mg_ro_scan_expr(cond, ro_cands, mut_globals, sh, false)
+        mg_ro_scan_stmts(body, ro_cands, mut_globals, sh)
+      }
+      SBenchLoop(body, _) => mg_ro_scan_stmts(body, ro_cands, mut_globals, sh)
+      SFor(init, cond, step, body, _) => {
+        let fp : Array[String] = []
+        match init {
+          SLet(n, _, _, rhs, _) => {
+            mg_ro_scan_expr(rhs, ro_cands, mut_globals, sh, false)
+            mg_shadow_push(sh, n)
+            fp.push(n)
+          }
+          _ => mg_ro_scan_stmts([init], ro_cands, mut_globals, sh)
+        }
+        mg_ro_scan_expr(cond, ro_cands, mut_globals, sh, false)
+        mg_ro_scan_stmts([step], ro_cands, mut_globals, sh)
+        mg_ro_scan_stmts(body, ro_cands, mut_globals, sh)
+        let mut ni = fp.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, fp[ni])
+          ni = ni - 1
+        }
+      }
+      SForRange(v, s, e, _, body, _) => {
+        mg_ro_scan_expr(s, ro_cands, mut_globals, sh, false)
+        mg_ro_scan_expr(e, ro_cands, mut_globals, sh, false)
+        mg_shadow_push(sh, v)
+        mg_ro_scan_stmts(body, ro_cands, mut_globals, sh)
+        mg_shadow_pop(sh, v)
+      }
+      SForIn(k, v, iter, body, _) => {
+        match iter {
+          EIdent(name, _) if !mg_is_shadowed(sh, name) && ro_cands.contains(name) => ()
+          _ => mg_ro_scan_expr(iter, ro_cands, mut_globals, sh, false)
+        }
+        mg_shadow_push(sh, k)
+        mg_shadow_push(sh, v)
+        mg_ro_scan_stmts(body, ro_cands, mut_globals, sh)
+        mg_shadow_pop(sh, v)
+        mg_shadow_pop(sh, k)
+      }
+      SReturn(opt, _) =>
+      match opt {
+        Some(e) => mg_ro_scan_expr(e, ro_cands, mut_globals, sh, false)
+        None => ()
+      }
+      SDebugAssert(a, b, _) => {
+        mg_ro_scan_expr(a, ro_cands, mut_globals, sh, false)
+        mg_ro_scan_expr(b, ro_cands, mut_globals, sh, false)
+      }
+      SExpr(e, _) => mg_ro_scan_expr(e, ro_cands, mut_globals, sh, false)
+      _ => ()
+    }
+    i = i + 1
+  }
+  let mut pi = pushed.length() - 1
+  while pi >= 0 {
+    mg_shadow_pop(sh, pushed[pi])
+    pi = pi - 1
+  }
+}
+
+///|
+fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
+  let mut_globals : Map[String, Bool] = Map([])
+  let ro_cands : Map[String, Bool] = Map([])
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DConst(cd) =>
+        match tc.consts.get(cd.name) {
+          Some(cty) =>
+          if !is_send_ty(tc, cty, []) {
+            match cty {
+              TFn(_, _) => ()
+              TBytes =>
+              if !cd.is_pub {
+                ro_cands.set(cd.name, true)
+              } else {
+                mut_globals.set(cd.name, true)
+              }
+              TArray(el) | TFixedArray(el) =>
+              if !cd.is_pub && is_send_ty(tc, el, []) {
+                ro_cands.set(cd.name, true)
+              } else {
+                mut_globals.set(cd.name, true)
+              }
+              _ => mut_globals.set(cd.name, true)
+            }
+          }
+          None => ()
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  if ro_cands.length() > 0 {
+    fi = 0
+    while fi < pkg.files.length() {
+      let f = pkg.files[fi]
+      let mut di = 0
+      while di < f.decls.length() {
+        let sh : Map[String, Int] = Map([])
+        match f.decls[di] {
+          DFn(fd) => {
+            let mut pi = 0
+            while pi < fd.params.length() {
+              match fd.params[pi].default_expr {
+                Some(dv) => mg_ro_scan_expr(dv, ro_cands, mut_globals, sh, false)
+                None => ()
+              }
+              mg_shadow_push(sh, fd.params[pi].name)
+              pi = pi + 1
+            }
+            mg_ro_scan_stmts(fd.body, ro_cands, mut_globals, sh)
+          }
+          DExternFn(ed) if ed.has_body => {
+            let mut pi = 0
+            while pi < ed.params.length() {
+              mg_shadow_push(sh, ed.params[pi].name)
+              pi = pi + 1
+            }
+            mg_ro_scan_stmts(ed.body, ro_cands, mut_globals, sh)
+          }
+          DImpl(id) => {
+            let mut mi = 0
+            while mi < id.methods.length() {
+              let md = id.methods[mi]
+              let msh : Map[String, Int] = Map([])
+              let mut pi = 0
+              while pi < md.params.length() {
+                match md.params[pi].default_expr {
+                  Some(dv) => mg_ro_scan_expr(dv, ro_cands, mut_globals, msh, false)
+                  None => ()
+                }
+                mg_shadow_push(msh, md.params[pi].name)
+                pi = pi + 1
+              }
+              mg_ro_scan_stmts(md.body, ro_cands, mut_globals, msh)
+              mi = mi + 1
+            }
+          }
+          DConst(cd) => mg_ro_scan_expr(cd.value, ro_cands, mut_globals, sh, false)
+          DTest(td) => mg_ro_scan_stmts(td.body, ro_cands, mut_globals, sh)
+          _ => ()
+        }
+        di = di + 1
+      }
+      fi = fi + 1
+    }
+  }
+  mut_globals
+}
+
+///|
+fn mg_resolve_pkg_alias(tc : TypeChecker, alias_name : String) -> Option[ImportedPkg] {
+  match resolve_alias_pkg(tc, alias_name) {
+    Some(ip) => Some(ip)
+    None =>
+    match lookup_imported_pkg_transitive(tc, alias_name) {
+      Some(ip) => Some(ip)
+      None => resolve_decl_pkg(tc, alias_name)
+    }
+  }
+}
+
+///|
+fn mg_split_first_qual(s : String) -> (String, String) {
+  let n = s.length()
+  let mut i = 0
+  while i + 1 < n {
+    if s.code_unit_at(i) == 58 && s.code_unit_at(i + 1) == 58 {
+      return (slice_str(s, 0, i), slice_str(s, i + 2, n))
+    }
+    i = i + 1
+  }
+  ("", s)
+}
+
+///|
+fn is_send_ty_quick(tc : TypeChecker, t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TScope | TWorld | TNever | TError =>
+    true
+    TPtr | TArray(_) | TFixedArray(_) | TBytes | TBytesView | TMap(_, _) | TStringBuilder | TDynTrait(_) | TStrong(_) | TWeak(_) | TFn(_, _) =>
+    false
+    _ => is_send_ty(tc, t, [])
+  }
+}
+
+///|
+fn mg_add_method_edges(
+  tc : TypeChecker,
+  sp : Span,
+  m : String,
+  edges : Array[String],
+  unchecked_file : Bool,
+) -> Unit {
+  if tc.dyn_method_calls.length() > 0 {
+    let base = span_idx_lookup_base(tc.span_idx, sp)
+    if base >= 0L {
+      match tc.dyn_method_calls.get(base) {
+        Some(dk) => {
+          edges.push("dyn_m:" + dk)
+          return
+        }
+        None => ()
+      }
+    }
+  }
+  if tc.tparam_trait_calls.length() > 0 {
+    let base = span_idx_lookup_base(tc.span_idx, sp)
+    if base >= 0L {
+      match tc.tparam_trait_calls.get(base) {
+        Some(tpc) => {
+          edges.push("tpc:" + tpc)
+          return
+        }
+        None => ()
+      }
+    }
+  }
+  match rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) {
+    Some(rm) => {
+      if starts_with_str(rm, "__builtin__::") || starts_with_str(rm, "@field::") {
+        return
+      }
+      edges.push("m:" + rm)
+      edges.push("i:" + rm)
+      let (p1, rest1) = mg_split_first_qual(rm)
+      if p1.length() > 0 && has_qual_sep(rest1) {
+        let ip_opt = match mg_resolve_pkg_alias(tc, p1) {
+          Some(ip) => Some(ip)
+          None => lookup_imported_pkg_transitive(tc, p1)
+        }
+        match ip_opt {
+          Some(ip) => {
+            edges.push("ext:" + ip.name + ":m:" + rest1)
+            edges.push("ext:" + ip.name + ":i:" + rest1)
+          }
+          None => ()
+        }
+      }
+    }
+    None =>
+    if unchecked_file {
+      edges.push("mname:" + m)
+    }
+  }
+}
+
+///|
+fn mg_lookup_custom_eq_impl(
+  tc : TypeChecker,
+  name : String,
+  ip_opt : Option[ImportedPkg],
+  rest1 : String,
+) -> Option[(ImplInfo, Option[ImportedPkg])] {
+  match ip_opt {
+    Some(ip) =>
+    match ip.tc.impls.get("@builtin:Eq::" + rest1) {
+      Some(ii) => return Some((ii, Some(ip)))
+      None => ()
+    }
+    None => ()
+  }
+  match tc_lookup_builtin_eq_impl(tc, name) {
+    Some(ii) => Some((ii, None))
+    None => None
+  }
+}
+
+///|
+fn mg_add_eq_slot_arg_edges(
+  tc : TypeChecker,
+  slot : String,
+  targ : Ty,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  if for_summary {
+    match targ {
+      TParam(u) => edges.push("tpf:" + u + "|" + slot)
+      _ => {
+        let idx = tc.mg_tp_inst_tys.length()
+        tc.mg_tp_inst_tys.push(targ)
+        edges.push("tpi_ty:" + idx.to_string() + "|" + slot)
+      }
+    }
+  } else {
+    match tc.mg_tp_obligs.get(slot) {
+      Some(tms) => {
+        let mut mi = 0
+        while mi < tms.length() {
+          if tms[mi] == "@builtin:Eq::equal" {
+            mg_collect_eq_ty_edges(tc, targ, edges, false)
+          } else {
+            let cbase = mg_canon_ty_base(tc, targ)
+            if cbase.length() > 0 {
+              let (ctr, mn) = mg_split_last_qual(tms[mi])
+              if ctr.length() > 0 && mn.length() > 0 {
+                edges.push("it:" + ctr + "|" + cbase + "|" + mn)
+              }
+            }
+          }
+          mi = mi + 1
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+fn mg_add_custom_eq_impl_tparam_edges(
+  tc : TypeChecker,
+  ii : ImplInfo,
+  owner_ip : Option[ImportedPkg],
+  name : String,
+  rest1 : String,
+  args : Array[Ty],
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  if args.length() == 0 || ii.decl.type_params.length() == 0 {
+    return
+  }
+  let impl_base = match owner_ip {
+    Some(ip) => "ext:" + ip.name + ":it:@builtin:Eq|" + rest1 + "|equal"
+    None => "it:@builtin:Eq|" + name + "|equal"
+  }
+  let decl_tps = ii.decl.type_params
+  let target_pns = ii.target_param_names
+  let mut ti = 0
+  while ti < decl_tps.length() {
+    let tp = decl_tps[ti]
+    // Map impl type parameter `tp` to its target argument position via
+    // `ii.target_param_names` so reordered impl headers like
+    // `impl[B : Eq, A] Eq for Pair[A, B]` bind `B -> args[1]`, `A -> args[0]`.
+    let mut arg_idx = -1
+    if target_pns.length() > 0 {
+      let mut pi = 0
+      while pi < target_pns.length() && pi < args.length() {
+        if target_pns[pi] == tp {
+          arg_idx = pi
+          break
+        }
+        pi = pi + 1
+      }
+    } else if ti < args.length() {
+      arg_idx = ti
+    }
+    if arg_idx >= 0 && arg_idx < args.length() {
+      let slot = impl_base + "#" + ti.to_string()
+      mg_add_eq_slot_arg_edges(tc, slot, args[arg_idx], edges, for_summary)
+    }
+    ti = ti + 1
+  }
+}
+
+///|
+/// Collects equality effect edges for `t` by treating both explicit `impl Eq`
+/// and structural `#derive(Eq)` structs/enums uniformly as generic nodes
+/// (`it:@builtin:Eq|<name>|equal` vs `eq_s:<name>` / `eq_e:<name>`).
+/// Because nominal fields are analyzed once in their unsubstituted declaration
+/// form and every use site only binds strictly smaller immediate type arguments
+/// `args[i]`, finite generic nesting (e.g. `Duo[Duo[Int, U], Int]`) and
+/// expansive recursion (`Bad[Int] -> Grow[Bad[Option[T]]]`) are both exact and
+/// guaranteed to terminate by `ty_size` without `subst_ty` or ancestor cutoffs.
+fn mg_collect_eq_ty_edges(
+  tc : TypeChecker,
+  t : Ty,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  match t {
+    TParam(tp_name) =>
+    if for_summary {
+      edges.push("tpc:" + tp_name + "|@builtin:Eq::equal")
+    }
+    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) | TStrong(e) | TWeak(e) =>
+    mg_collect_eq_ty_edges(tc, e, edges, for_summary)
+    TResult(a, b) | TMap(a, b) => {
+      mg_collect_eq_ty_edges(tc, a, edges, for_summary)
+      mg_collect_eq_ty_edges(tc, b, edges, for_summary)
+    }
+    TTuple(es) => {
+      let mut i = 0
+      while i < es.length() {
+        mg_collect_eq_ty_edges(tc, es[i], edges, for_summary)
+        i = i + 1
+      }
+    }
+    TStruct(name, args) => {
+      let (p1, rest1) = mg_split_first_qual(name)
+      let ip_opt = if p1.length() > 0 {
+        match mg_resolve_pkg_alias(tc, p1) {
+          Some(ip) => Some(ip)
+          None => lookup_imported_pkg_transitive(tc, p1)
+        }
+      } else {
+        None
+      }
+      match mg_lookup_custom_eq_impl(tc, name, ip_opt, rest1) {
+        Some((ii, owner_ip)) => {
+          edges.push("it:@builtin:Eq|" + name + "|equal")
+          match owner_ip {
+            Some(ip) => edges.push("ext:" + ip.name + ":it:@builtin:Eq|" + rest1 + "|equal")
+            None => ()
+          }
+          mg_add_custom_eq_impl_tparam_edges(
+            tc,
+            ii,
+            owner_ip,
+            name,
+            rest1,
+            args,
+            edges,
+            for_summary,
+          )
+          return
+        }
+        None => ()
+      }
+      let nom_key = "eq_s:" + name
+      edges.push(nom_key)
+      let mut ai = 0
+      while ai < args.length() {
+        mg_add_eq_slot_arg_edges(tc, nom_key + "#" + ai.to_string(), args[ai], edges, for_summary)
+        ai = ai + 1
+      }
+    }
+    TEnum(name, args) => {
+      let (p1, rest1) = mg_split_first_qual(name)
+      let ip_opt = if p1.length() > 0 {
+        match mg_resolve_pkg_alias(tc, p1) {
+          Some(ip) => Some(ip)
+          None => lookup_imported_pkg_transitive(tc, p1)
+        }
+      } else {
+        None
+      }
+      match mg_lookup_custom_eq_impl(tc, name, ip_opt, rest1) {
+        Some((ii, owner_ip)) => {
+          edges.push("it:@builtin:Eq|" + name + "|equal")
+          match owner_ip {
+            Some(ip) => edges.push("ext:" + ip.name + ":it:@builtin:Eq|" + rest1 + "|equal")
+            None => ()
+          }
+          mg_add_custom_eq_impl_tparam_edges(
+            tc,
+            ii,
+            owner_ip,
+            name,
+            rest1,
+            args,
+            edges,
+            for_summary,
+          )
+          return
+        }
+        None => ()
+      }
+      let nom_key = "eq_e:" + name
+      edges.push(nom_key)
+      let mut ai = 0
+      while ai < args.length() {
+        mg_add_eq_slot_arg_edges(tc, nom_key + "#" + ai.to_string(), args[ai], edges, for_summary)
+        ai = ai + 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn mg_add_eq_op_edges(
+  tc : TypeChecker,
+  sp : Span,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  match tc_let_infer_get(tc, sp, LI_TAG_EQ_OP) {
+    Some(op_ty) => mg_collect_eq_ty_edges(tc, op_ty, edges, for_summary)
+    None => ()
+  }
+}
+
+///|
+fn mg_add_into_conv_edges(
+  tc : TypeChecker,
+  conv : IntoConv,
+  edges : Array[String],
+) -> Unit {
+  if (conv.kind == 1 || conv.kind == 2) && conv.qual.length() > 0 && conv.name.length() > 0 {
+    let rm = conv.qual + "::" + conv.name
+    edges.push("m:" + rm)
+    edges.push("i:" + rm)
+    let (p1, rest1) = mg_split_first_qual(conv.qual)
+    if p1.length() > 0 {
+      match mg_resolve_pkg_alias(tc, p1) {
+        Some(ip) => {
+          edges.push("ext:" + ip.name + ":m:" + rest1 + "::" + conv.name)
+          edges.push("ext:" + ip.name + ":i:" + rest1 + "::" + conv.name)
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+///|
+fn mg_add_call_into_edges(
+  tc : TypeChecker,
+  args : Array[Expr],
+  sp : Span,
+  edges : Array[String],
+) -> Unit {
+  if tc.call_into_convs.length() == 0 {
+    return
+  }
+  let sk = span_key(sp)
+  let mut i = 0
+  while i < args.length() {
+    match tc.call_into_convs.get(sk + "#" + i.to_string()) {
+      Some(conv) => mg_add_into_conv_edges(tc, conv, edges)
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn mg_add_try_into_edges(tc : TypeChecker, sp : Span, edges : Array[String]) -> Unit {
+  if tc.try_into_convs.length() == 0 {
+    return
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L {
+    return
+  }
+  match tc.try_into_convs.get(base) {
+    Some(conv) => mg_add_into_conv_edges(tc, conv, edges)
+    None => ()
+  }
+}
+
+///|
+/// Resolves a method key (`Type::method` or `<pkg>::Type::method`) to its owning
+/// canonical package name ("" for local), canonical method key (`m:Type::method`),
+/// and `FnInfo`. Always checks package qualification BEFORE `tc.methods` because
+/// imported methods are also registered in `tc.methods` under `<pkg>::Type::method`.
+fn mg_resolve_method_key(
+  tc : TypeChecker,
+  rm : String,
+) -> Option[(String, String, FnInfo)] {
+  if starts_with_str(rm, "__builtin__::") || starts_with_str(rm, "@field::") {
+    return None
+  }
+  let (p1, rest1) = mg_split_first_qual(rm)
+  if p1.length() > 0 && has_qual_sep(rest1) {
+    let ip_opt = match mg_resolve_pkg_alias(tc, p1) {
+      Some(ip) => Some(ip)
+      None => lookup_imported_pkg_transitive(tc, p1)
+    }
+    match ip_opt {
+      Some(ip) =>
+      match ip.tc.methods.get(rest1) {
+        Some(fi) => return Some((ip.name, "m:" + rest1, fi))
+        None =>
+        match tc.methods.get(rm) {
+          Some(fi) => return Some((ip.name, "m:" + rest1, fi))
+          None => return None
+        }
+      }
+      None => ()
+    }
+  }
+  match tc.methods.get(rm) {
+    Some(fi) => Some(("", "m:" + rm, fi))
+    None => None
+  }
+}
+
+///|
+fn mg_resolve_call_fn_info(
+  tc : TypeChecker,
+  callee : Expr,
+  sh : Map[String, Int],
+) -> Option[(String, String, FnInfo)] {
+  match callee {
+    EIdent(name, _) =>
+    if mg_is_shadowed(sh, name) {
+      None
+    } else {
+      match tc.fns.get(name) {
+        Some(fi) => Some(("", "f:" + name, fi))
+        None => None
+      }
+    }
+    EPath(qual, mem, _) =>
+    match mg_resolve_pkg_alias(tc, qual) {
+      Some(ip) =>
+      match ip.tc.fns.get(mem) {
+        Some(fi) => Some((ip.name, "f:" + mem, fi))
+        None => None
+      }
+      None => mg_resolve_method_key(tc, qual + "::" + mem)
+    }
+    _ => None
+  }
+}
+
+///|
+fn mg_resolve_method_fn_info(
+  tc : TypeChecker,
+  sp : Span,
+) -> Option[(String, String, FnInfo)] {
+  match rm_get(tc.resolved_method_calls, sp, RM_TAG_BARE) {
+    Some(rm) => mg_resolve_method_key(tc, rm)
+    None => None
+  }
+}
+
+///|
+fn mg_is_builtin_ty_name(s : String) -> Bool {
+  s == "Int" ||
+  s == "Int64" ||
+  s == "UInt" ||
+  s == "UInt64" ||
+  s == "Double" ||
+  s == "Float" ||
+  s == "Bool" ||
+  s == "Byte" ||
+  s == "Int8" ||
+  s == "Char" ||
+  s == "String" ||
+  s == "Unit" ||
+  s == "Bytes" ||
+  s == "ImmBytes" ||
+  s == "StrView" ||
+  s == "BytesView" ||
+  s == "ImmBytesView" ||
+  s == "Array" ||
+  s == "FixedArray" ||
+  s == "ImmArray" ||
+  s == "Map" ||
+  s == "Option" ||
+  s == "Result" ||
+  s == "Channel" ||
+  s == "Mutex" ||
+  s == "StringBuilder" ||
+  s == "Strong" ||
+  s == "Weak" ||
+  s == "AtomicInt" ||
+  s == "World" ||
+  s == "Scope" ||
+  s == "Ptr" ||
+  s == "Never"
+}
+
+///|
+fn mg_add_slot_targ_edges(
+  tc : TypeChecker,
+  target_key : String,
+  sp : Span,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  let targs = match tc_call_type_args_get(tc, sp) {
+    Some(ts) => ts
+    None => return
+  }
+  let mut i = 0
+  while i < targs.length() {
+    let slot = target_key + "#" + i.to_string()
+    match targs[i] {
+      TParam(tp_name) =>
+      if for_summary {
+        edges.push("tpf:" + tp_name + "|" + slot)
+      }
+      _ =>
+      if for_summary {
+        let idx = tc.mg_tp_inst_tys.length()
+        tc.mg_tp_inst_tys.push(targs[i])
+        edges.push("tpi_ty:" + idx.to_string() + "|" + slot)
+      } else {
+        match tc.mg_tp_obligs.get(slot) {
+          Some(tms) => {
+            let mut ti = 0
+            while ti < tms.length() {
+              if tms[ti] == "@builtin:Eq::equal" {
+                mg_collect_eq_ty_edges(tc, targs[i], edges, false)
+              } else {
+                let cbase = mg_canon_ty_base(tc, targs[i])
+                if cbase.length() > 0 {
+                  let (ctr, mn) = mg_split_last_qual(tms[ti])
+                  if ctr.length() > 0 && mn.length() > 0 {
+                    edges.push("it:" + ctr + "|" + cbase + "|" + mn)
+                  }
+                }
+              }
+              ti = ti + 1
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn mg_add_omitted_default_edges(
+  tc : TypeChecker,
+  params : Array[Param],
+  args : Array[Expr],
+  sp : Span,
+  param_start : Int,
+  dprefix : String,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  let mut has_any_default = false
+  let mut pi = param_start
+  while pi < params.length() {
+    if params[pi].default_expr is Some(_) {
+      has_any_default = true
+      break
+    }
+    pi = pi + 1
+  }
+  if !has_any_default {
+    return
+  }
+  match tc_call_arg_order_get(tc, sp) {
+    Some(order) if order.length() + param_start == params.length() => {
+      pi = param_start
+      while pi < params.length() {
+        if params[pi].default_expr is Some(_) && order[pi - param_start] < 0 {
+          let dkey = dprefix + "#" + pi.to_string()
+          edges.push(dkey)
+          mg_add_slot_targ_edges(tc, dkey, sp, edges, for_summary)
+        }
+        pi = pi + 1
+      }
+      return
+    }
+    _ => ()
+  }
+  let supplied : Array[Bool] = []
+  let mut si = 0
+  while si < params.length() {
+    supplied.push(si < param_start)
+    si = si + 1
+  }
+  let mut next_pos = param_start
+  let mut ai = 0
+  while ai < args.length() {
+    match args[ai] {
+      ENamedArg(label, _, _, _) => {
+        let mut pj = param_start
+        while pj < params.length() {
+          if params[pj].name == label {
+            supplied[pj] = true
+            break
+          }
+          pj = pj + 1
+        }
+      }
+      _ => {
+        while next_pos < params.length() && supplied[next_pos] {
+          next_pos = next_pos + 1
+        }
+        if next_pos < params.length() {
+          supplied[next_pos] = true
+          next_pos = next_pos + 1
+        }
+      }
+    }
+    ai = ai + 1
+  }
+  pi = param_start
+  while pi < params.length() {
+    if params[pi].default_expr is Some(_) && !supplied[pi] {
+      let dkey = dprefix + "#" + pi.to_string()
+      edges.push(dkey)
+      mg_add_slot_targ_edges(tc, dkey, sp, edges, for_summary)
+    }
+    pi = pi + 1
+  }
+}
+
+///|
+fn mg_add_resolved_fn_default_edges(
+  tc : TypeChecker,
+  pkg_name : String,
+  fn_key : String,
+  fi : FnInfo,
+  args : Array[Expr],
+  sp : Span,
+  param_start : Int,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  let dprefix = if pkg_name.length() > 0 {
+    "ext:" + pkg_name + ":d:" + fn_key
+  } else {
+    "d:" + fn_key
+  }
+  mg_add_omitted_default_edges(tc, fi.decl.params, args, sp, param_start, dprefix, edges, for_summary)
+}
+
+///|
+fn mg_add_call_default_edges(
+  tc : TypeChecker,
+  callee : Expr,
+  sh : Map[String, Int],
+  args : Array[Expr],
+  sp : Span,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  match mg_resolve_call_fn_info(tc, callee, sh) {
+    Some((pkg_name, fn_key, fi)) =>
+    mg_add_resolved_fn_default_edges(tc, pkg_name, fn_key, fi, args, sp, 0, edges, for_summary)
+    None => ()
+  }
+}
+
+///|
+fn mg_add_method_default_edges(
+  tc : TypeChecker,
+  sp : Span,
+  args : Array[Expr],
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  match mg_resolve_method_fn_info(tc, sp) {
+    Some((pkg_name, fn_key, fi)) =>
+    mg_add_resolved_fn_default_edges(tc, pkg_name, fn_key, fi, args, sp, 1, edges, for_summary)
+    None => ()
+  }
+}
+
+///|
+fn mg_canon_ty_base(tc : TypeChecker, t : Ty) -> String {
+  let base = ty_base_name(t)
+  if base.length() == 0 {
+    return ""
+  }
+  let (p1, rest1) = mg_split_first_qual(base)
+  if p1.length() > 0 && rest1.length() > 0 {
+    match mg_resolve_pkg_alias(tc, p1) {
+      Some(ip) => return ip.name + "::" + rest1
+      None => ()
+    }
+  }
+  base
+}
+
+///|
+fn mg_split_pipe(s : String) -> (String, String) {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(i) == 124 {
+      return (slice_str(s, 0, i), slice_str(s, i + 1, n))
+    }
+    i = i + 1
+  }
+  ("", "")
+}
+
+///|
+fn mg_split_last_qual(s : String) -> (String, String) {
+  let n = s.length()
+  let mut i = n - 2
+  while i >= 0 {
+    if s.code_unit_at(i) == 58 && s.code_unit_at(i + 1) == 58 {
+      return (slice_str(s, 0, i), slice_str(s, i + 2, n))
+    }
+    i = i - 1
+  }
+  ("", s)
+}
+
+///|
+fn mg_split_hash(s : String) -> (String, String) {
+  let n = s.length()
+  let mut i = n - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == 35 {
+      return (slice_str(s, 0, i), slice_str(s, i + 1, n))
+    }
+    i = i - 1
+  }
+  ("", "")
+}
+
+///|
+fn mg_add_resolved_fn_targ_edges(
+  tc : TypeChecker,
+  pkg_name : String,
+  fn_key : String,
+  fi : FnInfo,
+  sp : Span,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  if fi.decl.type_params.length() == 0 {
+    return
+  }
+  let callee_full = if pkg_name.length() > 0 { "ext:" + pkg_name + ":" + fn_key } else { fn_key }
+  if callee_full.length() > 0 {
+    mg_add_slot_targ_edges(tc, callee_full, sp, edges, for_summary)
+  }
+}
+
+///|
+fn mg_add_call_targ_edges(
+  tc : TypeChecker,
+  callee : Expr,
+  sh : Map[String, Int],
+  sp : Span,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  match mg_resolve_call_fn_info(tc, callee, sh) {
+    Some((pkg_name, fn_key, fi)) =>
+    mg_add_resolved_fn_targ_edges(tc, pkg_name, fn_key, fi, sp, edges, for_summary)
+    None =>
+    match callee {
+      EIdent(_, _) | EPath(_, _, _) => ()
+      _ => {
+        let targs = match tc_call_type_args_get(tc, sp) {
+          Some(ts) => ts
+          None => return
+        }
+        let mut i = 0
+        while i < targs.length() {
+          let base = ty_base_name(targs[i])
+          if base.length() > 0 {
+            edges.push("impl_ty:" + base)
+            let (p1, rest1) = mg_split_first_qual(base)
+            if p1.length() > 0 {
+              match mg_resolve_pkg_alias(tc, p1) {
+                Some(ip) => edges.push("ext_impl_ty:" + ip.name + ":" + rest1)
+                None => ()
+              }
+            }
+          }
+          i = i + 1
+        }
+      }
+    }
+  }
+}
+
+///|
+fn mg_add_method_targ_edges(
+  tc : TypeChecker,
+  sp : Span,
+  edges : Array[String],
+  for_summary : Bool,
+) -> Unit {
+  match mg_resolve_method_fn_info(tc, sp) {
+    Some((pkg_name, fn_key, fi)) =>
+    mg_add_resolved_fn_targ_edges(tc, pkg_name, fn_key, fi, sp, edges, for_summary)
+    None => ()
+  }
+}
+
+///|
+fn mg_find_first_tainted_edge(
+  edges : Array[String],
+  tainted : Map[String, String],
+  sp : Span,
+) -> Option[(String, Span)] {
+  let mut i = 0
+  while i < edges.length() {
+    match tainted.get(edges[i]) {
+      Some(orig) => return Some((orig, sp))
+      None => ()
+    }
+    i = i + 1
+  }
+  None
+}
+
+///|
+fn mg_collect_edges_expr(
+  tc : TypeChecker,
+  e : Expr,
+  sh : Map[String, Int],
+  edges : Array[String],
+  unchecked_file : Bool,
+) -> Unit {
+  match e {
+    EIdent(name, _) =>
+    if !mg_is_shadowed(sh, name) {
+      if tc.consts.contains(name) {
+        edges.push("c:" + name)
+      }
+      if tc.fns.contains(name) {
+        edges.push("f:" + name)
+      }
+    }
+    EPath(qual, mem, _) =>
+    match mg_resolve_pkg_alias(tc, qual) {
+      Some(ip) => {
+        edges.push("ext:" + ip.name + ":c:" + mem)
+        edges.push("ext:" + ip.name + ":f:" + mem)
+      }
+      None => {
+        let (p1, ty_part) = mg_split_first_qual(qual)
+        if p1.length() > 0 && ty_part.length() > 0 {
+          match mg_resolve_pkg_alias(tc, p1) {
+            Some(ip) => {
+              edges.push("ext:" + ip.name + ":m:" + ty_part + "::" + mem)
+              edges.push("ext:" + ip.name + ":i:" + ty_part + "::" + mem)
+            }
+            None => ()
+          }
+        }
+        if tc.structs.contains(qual) || tc.enums.contains(qual) {
+          edges.push("m:" + qual + "::" + mem)
+          edges.push("i:" + qual + "::" + mem)
+        }
+      }
+    }
+    ECall(callee, args, sp) => {
+      mg_collect_edges_expr(tc, callee, sh, edges, unchecked_file)
+      mg_add_call_targ_edges(tc, callee, sh, sp, edges, true)
+      mg_add_call_default_edges(tc, callee, sh, args, sp, edges, true)
+      mg_add_eq_op_edges(tc, sp, edges, true)
+      mg_add_call_into_edges(tc, args, sp, edges)
+      let mut i = 0
+      while i < args.length() {
+        mg_collect_edges_expr(tc, args[i], sh, edges, unchecked_file)
+        i = i + 1
+      }
+    }
+    EMethodCall(obj, m, args, sp) => {
+      mg_collect_edges_expr(tc, obj, sh, edges, unchecked_file)
+      mg_add_method_edges(tc, sp, m, edges, unchecked_file)
+      mg_add_method_targ_edges(tc, sp, edges, true)
+      mg_add_method_default_edges(tc, sp, args, edges, true)
+      mg_add_eq_op_edges(tc, sp, edges, true)
+      mg_add_call_into_edges(tc, args, sp, edges)
+      let mut i = 0
+      while i < args.length() {
+        mg_collect_edges_expr(tc, args[i], sh, edges, unchecked_file)
+        i = i + 1
+      }
+    }
+    EDotVariant(_, args, _) | EArrayLit(args, _) | ETuple(args, _) | EInterp(args, _) => {
+      let mut i = 0
+      while i < args.length() {
+        mg_collect_edges_expr(tc, args[i], sh, edges, unchecked_file)
+        i = i + 1
+      }
+    }
+    ETry(sub, sp) => {
+      mg_add_try_into_edges(tc, sp, edges)
+      mg_collect_edges_expr(tc, sub, sh, edges, unchecked_file)
+    }
+    EUnary(_, sub, _) | EField(sub, _, _) | EIs(sub, _, _) | EMove(sub, _) | EAs(sub, _, _) | ENamedArg(_, _, sub, _) | EMutArg(sub, _) =>
+    mg_collect_edges_expr(tc, sub, sh, edges, unchecked_file)
+    EBinary(op, l, r, sp) => {
+      if op == "==" || op == "!=" {
+        mg_add_eq_op_edges(tc, sp, edges, true)
+      }
+      mg_collect_edges_expr(tc, l, sh, edges, unchecked_file)
+      mg_collect_edges_expr(tc, r, sh, edges, unchecked_file)
+    }
+    EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => {
+      mg_collect_edges_expr(tc, l, sh, edges, unchecked_file)
+      mg_collect_edges_expr(tc, r, sh, edges, unchecked_file)
+    }
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(se) => mg_collect_edges_expr(tc, se, sh, edges, unchecked_file)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        mg_collect_edges_expr(tc, fields[i].value, sh, edges, unchecked_file)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => mg_collect_edges_stmts(tc, stmts, sh, edges, unchecked_file)
+    EIf(cond, then_s, else_opt, _) => {
+      mg_collect_edges_expr(tc, cond, sh, edges, unchecked_file)
+      let is_names : Array[String] = []
+      mg_collect_is_bindings(cond, is_names)
+      let mut ni = 0
+      while ni < is_names.length() {
+        mg_shadow_push(sh, is_names[ni])
+        ni = ni + 1
+      }
+      mg_collect_edges_stmts(tc, then_s, sh, edges, unchecked_file)
+      ni = is_names.length() - 1
+      while ni >= 0 {
+        mg_shadow_pop(sh, is_names[ni])
+        ni = ni - 1
+      }
+      match else_opt {
+        Some(ee) => mg_collect_edges_expr(tc, ee, sh, edges, unchecked_file)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      mg_collect_edges_expr(tc, scrut, sh, edges, unchecked_file)
+      let mut i = 0
+      while i < arms.length() {
+        let pnames : Array[String] = []
+        mg_pat_collect_names(arms[i].pat, pnames)
+        let mut ni = 0
+        while ni < pnames.length() {
+          mg_shadow_push(sh, pnames[ni])
+          ni = ni + 1
+        }
+        match arms[i].guard_expr {
+          Some(ge) => mg_collect_edges_expr(tc, ge, sh, edges, unchecked_file)
+          None => ()
+        }
+        mg_collect_edges_expr(tc, arms[i].body, sh, edges, unchecked_file)
+        ni = pnames.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, pnames[ni])
+          ni = ni - 1
+        }
+        i = i + 1
+      }
+    }
+    EClosure(params, _, body, _) => {
+      let mut i = 0
+      while i < params.length() {
+        mg_shadow_push(sh, params[i].name)
+        i = i + 1
+      }
+      mg_collect_edges_stmts(tc, body, sh, edges, unchecked_file)
+      i = params.length() - 1
+      while i >= 0 {
+        mg_shadow_pop(sh, params[i].name)
+        i = i - 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn mg_collect_edges_stmts(
+  tc : TypeChecker,
+  stmts : Array[Stmt],
+  sh : Map[String, Int],
+  edges : Array[String],
+  unchecked_file : Bool,
+) -> Unit {
+  let pushed : Array[String] = []
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SLet(name, _, _, init, _) => {
+        mg_collect_edges_expr(tc, init, sh, edges, unchecked_file)
+        mg_shadow_push(sh, name)
+        pushed.push(name)
+      }
+      SLetTuple(names, _, init, _) => {
+        mg_collect_edges_expr(tc, init, sh, edges, unchecked_file)
+        let mut ni = 0
+        while ni < names.length() {
+          mg_shadow_push(sh, names[ni])
+          pushed.push(names[ni])
+          ni = ni + 1
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        mg_collect_edges_expr(tc, lhs, sh, edges, unchecked_file)
+        mg_collect_edges_expr(tc, rhs, sh, edges, unchecked_file)
+      }
+      SGuard(cond, else_b, _) => {
+        mg_collect_edges_expr(tc, cond, sh, edges, unchecked_file)
+        mg_collect_edges_stmts(tc, else_b, sh, edges, unchecked_file)
+        let is_names : Array[String] = []
+        mg_collect_is_bindings(cond, is_names)
+        let mut ni = 0
+        while ni < is_names.length() {
+          mg_shadow_push(sh, is_names[ni])
+          pushed.push(is_names[ni])
+          ni = ni + 1
+        }
+      }
+      SWhile(cond, body, _) => {
+        mg_collect_edges_expr(tc, cond, sh, edges, unchecked_file)
+        mg_collect_edges_stmts(tc, body, sh, edges, unchecked_file)
+      }
+      SBenchLoop(body, _) => mg_collect_edges_stmts(tc, body, sh, edges, unchecked_file)
+      SFor(init, cond, step, body, _) => {
+        let fp : Array[String] = []
+        match init {
+          SLet(n, _, _, rhs, _) => {
+            mg_collect_edges_expr(tc, rhs, sh, edges, unchecked_file)
+            mg_shadow_push(sh, n)
+            fp.push(n)
+          }
+          _ => mg_collect_edges_stmts(tc, [init], sh, edges, unchecked_file)
+        }
+        mg_collect_edges_expr(tc, cond, sh, edges, unchecked_file)
+        mg_collect_edges_stmts(tc, [step], sh, edges, unchecked_file)
+        mg_collect_edges_stmts(tc, body, sh, edges, unchecked_file)
+        let mut ni = fp.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, fp[ni])
+          ni = ni - 1
+        }
+      }
+      SForRange(v, s, e, _, body, _) => {
+        mg_collect_edges_expr(tc, s, sh, edges, unchecked_file)
+        mg_collect_edges_expr(tc, e, sh, edges, unchecked_file)
+        mg_shadow_push(sh, v)
+        mg_collect_edges_stmts(tc, body, sh, edges, unchecked_file)
+        mg_shadow_pop(sh, v)
+      }
+      SForIn(k, v, iter, body, _) => {
+        mg_collect_edges_expr(tc, iter, sh, edges, unchecked_file)
+        mg_shadow_push(sh, k)
+        mg_shadow_push(sh, v)
+        mg_collect_edges_stmts(tc, body, sh, edges, unchecked_file)
+        mg_shadow_pop(sh, v)
+        mg_shadow_pop(sh, k)
+      }
+      SReturn(opt, _) =>
+      match opt {
+        Some(e) => mg_collect_edges_expr(tc, e, sh, edges, unchecked_file)
+        None => ()
+      }
+      SDebugAssert(a, b, _) => {
+        mg_collect_edges_expr(tc, a, sh, edges, unchecked_file)
+        mg_collect_edges_expr(tc, b, sh, edges, unchecked_file)
+      }
+      SExpr(e, _) => mg_collect_edges_expr(tc, e, sh, edges, unchecked_file)
+      _ => ()
+    }
+    i = i + 1
+  }
+  let mut pi = pushed.length() - 1
+  while pi >= 0 {
+    mg_shadow_pop(sh, pushed[pi])
+    pi = pi - 1
+  }
+}
+
+///|
+fn mg_find_taint_in_expr(
+  tc : TypeChecker,
+  e : Expr,
+  sh : Map[String, Int],
+  tainted : Map[String, String],
+  tainted_locals : Map[String, String],
+  deferred : Bool,
+) -> Option[(String, Span)] {
+  // Eagerly evaluated `Send` sub-expressions outside a closure/spawn run on the
+  // current thread and yield a `Send` value, so they cannot carry a `!Send` alias
+  // or tainted closure into a local binding, `Channel::send`, or `Mutex::new`.
+  if !deferred && mg_expr_is_send_ty(tc, e) {
+    return None
+  }
+  match e {
+    EIdent(name, sp) =>
+    if mg_is_shadowed(sh, name) {
+      match tainted_locals.get(name) {
+        Some(orig) => Some((orig, sp))
+        None => None
+      }
+    } else {
+      match tainted.get("c:" + name) {
+        Some(orig) => Some((orig, sp))
+        None =>
+        match tainted.get("f:" + name) {
+          Some(orig) => Some((orig, sp))
+          None => None
+        }
+      }
+    }
+    EPath(qual, mem, sp) =>
+    match mg_resolve_pkg_alias(tc, qual) {
+      Some(ip) =>
+      match tainted.get("ext:" + ip.name + ":c:" + mem) {
+        Some(orig) => Some((orig, sp))
+        None =>
+        match tainted.get("ext:" + ip.name + ":f:" + mem) {
+          Some(orig) => Some((orig, sp))
+          None => None
+        }
+      }
+      None => {
+        let (p1, ty_part) = mg_split_first_qual(qual)
+        if p1.length() > 0 && ty_part.length() > 0 {
+          match mg_resolve_pkg_alias(tc, p1) {
+            Some(ip) => {
+              match tainted.get("ext:" + ip.name + ":m:" + ty_part + "::" + mem) {
+                Some(orig) => return Some((orig, sp))
+                None => ()
+              }
+              match tainted.get("ext:" + ip.name + ":i:" + ty_part + "::" + mem) {
+                Some(orig) => return Some((orig, sp))
+                None => ()
+              }
+            }
+            None => ()
+          }
+        }
+        match tainted.get("m:" + qual + "::" + mem) {
+          Some(orig) => Some((orig, sp))
+          None =>
+          match tainted.get("i:" + qual + "::" + mem) {
+            Some(orig) => Some((orig, sp))
+            None => None
+          }
+        }
+      }
+    }
+    ECall(callee, args, sp) => {
+      match mg_find_taint_in_expr(tc, callee, sh, tainted, tainted_locals, true) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      let extra : Array[String] = []
+      mg_add_call_targ_edges(tc, callee, sh, sp, extra, false)
+      mg_add_call_default_edges(tc, callee, sh, args, sp, extra, false)
+      mg_add_eq_op_edges(tc, sp, extra, false)
+      mg_add_call_into_edges(tc, args, sp, extra)
+      match mg_find_first_tainted_edge(extra, tainted, sp) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      let mut i = 0
+      while i < args.length() {
+        match mg_find_taint_in_expr(tc, args[i], sh, tainted, tainted_locals, deferred) {
+          Some(hit) => return Some(hit)
+          None => ()
+        }
+        i = i + 1
+      }
+      None
+    }
+    EMethodCall(obj, m, args, sp) => {
+      match mg_find_taint_in_expr(tc, obj, sh, tainted, tainted_locals, deferred) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      let extra : Array[String] = []
+      mg_add_method_edges(tc, sp, m, extra, false)
+      mg_add_method_targ_edges(tc, sp, extra, false)
+      mg_add_method_default_edges(tc, sp, args, extra, false)
+      mg_add_eq_op_edges(tc, sp, extra, false)
+      mg_add_call_into_edges(tc, args, sp, extra)
+      match mg_find_first_tainted_edge(extra, tainted, sp) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      let mut i = 0
+      while i < args.length() {
+        match mg_find_taint_in_expr(tc, args[i], sh, tainted, tainted_locals, deferred) {
+          Some(hit) => return Some(hit)
+          None => ()
+        }
+        i = i + 1
+      }
+      None
+    }
+    EDotVariant(_, args, _) | EArrayLit(args, _) | ETuple(args, _) | EInterp(args, _) => {
+      let mut i = 0
+      while i < args.length() {
+        match mg_find_taint_in_expr(tc, args[i], sh, tainted, tainted_locals, deferred) {
+          Some(hit) => return Some(hit)
+          None => ()
+        }
+        i = i + 1
+      }
+      None
+    }
+    ETry(sub, sp) => {
+      let extra : Array[String] = []
+      mg_add_try_into_edges(tc, sp, extra)
+      match mg_find_first_tainted_edge(extra, tainted, sp) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      mg_find_taint_in_expr(tc, sub, sh, tainted, tainted_locals, deferred)
+    }
+    EUnary(_, sub, _) | EField(sub, _, _) | EIs(sub, _, _) | EMove(sub, _) | EAs(sub, _, _) | ENamedArg(_, _, sub, _) | EMutArg(sub, _) =>
+    mg_find_taint_in_expr(tc, sub, sh, tainted, tainted_locals, deferred)
+    EBinary(op, l, r, sp) => {
+      if op == "==" || op == "!=" {
+        let extra : Array[String] = []
+        mg_add_eq_op_edges(tc, sp, extra, false)
+        match mg_find_first_tainted_edge(extra, tainted, sp) {
+          Some(hit) => return Some(hit)
+          None => ()
+        }
+      }
+      match mg_find_taint_in_expr(tc, l, sh, tainted, tainted_locals, deferred) {
+        Some(hit) => Some(hit)
+        None => mg_find_taint_in_expr(tc, r, sh, tainted, tainted_locals, deferred)
+      }
+    }
+    EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) =>
+    match mg_find_taint_in_expr(tc, l, sh, tainted, tainted_locals, deferred) {
+      Some(hit) => Some(hit)
+      None => mg_find_taint_in_expr(tc, r, sh, tainted, tainted_locals, deferred)
+    }
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(se) =>
+        match mg_find_taint_in_expr(tc, se, sh, tainted, tainted_locals, deferred) {
+          Some(hit) => return Some(hit)
+          None => ()
+        }
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        match mg_find_taint_in_expr(tc, fields[i].value, sh, tainted, tainted_locals, deferred) {
+          Some(hit) => return Some(hit)
+          None => ()
+        }
+        i = i + 1
+      }
+      None
+    }
+    EBlock(stmts, _) => mg_find_taint_in_stmts(tc, stmts, sh, tainted, tainted_locals, deferred)
+    EIf(cond, then_s, else_opt, _) => {
+      match mg_find_taint_in_expr(tc, cond, sh, tainted, tainted_locals, deferred) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      let is_names : Array[String] = []
+      mg_collect_is_bindings(cond, is_names)
+      let mut ni = 0
+      while ni < is_names.length() {
+        mg_shadow_push(sh, is_names[ni])
+        ni = ni + 1
+      }
+      let thit = mg_find_taint_in_stmts(tc, then_s, sh, tainted, tainted_locals, deferred)
+      ni = is_names.length() - 1
+      while ni >= 0 {
+        mg_shadow_pop(sh, is_names[ni])
+        ni = ni - 1
+      }
+      match thit {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      match else_opt {
+        Some(ee) => mg_find_taint_in_expr(tc, ee, sh, tainted, tainted_locals, deferred)
+        None => None
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      match mg_find_taint_in_expr(tc, scrut, sh, tainted, tainted_locals, deferred) {
+        Some(hit) => return Some(hit)
+        None => ()
+      }
+      let mut i = 0
+      while i < arms.length() {
+        let pnames : Array[String] = []
+        mg_pat_collect_names(arms[i].pat, pnames)
+        let mut ni = 0
+        while ni < pnames.length() {
+          mg_shadow_push(sh, pnames[ni])
+          ni = ni + 1
+        }
+        let mut hit : Option[(String, Span)] = match arms[i].guard_expr {
+          Some(ge) => mg_find_taint_in_expr(tc, ge, sh, tainted, tainted_locals, deferred)
+          None => None
+        }
+        if hit is None {
+          hit = mg_find_taint_in_expr(tc, arms[i].body, sh, tainted, tainted_locals, deferred)
+        }
+        ni = pnames.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, pnames[ni])
+          ni = ni - 1
+        }
+        if hit is Some(_) {
+          return hit
+        }
+        i = i + 1
+      }
+      None
+    }
+    EClosure(params, _, body, _) => {
+      let mut i = 0
+      while i < params.length() {
+        mg_shadow_push(sh, params[i].name)
+        i = i + 1
+      }
+      let hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, true)
+      i = params.length() - 1
+      while i >= 0 {
+        mg_shadow_pop(sh, params[i].name)
+        i = i - 1
+      }
+      hit
+    }
+    _ => None
+  }
+}
+
+///|
+fn mg_find_taint_in_stmts(
+  tc : TypeChecker,
+  stmts : Array[Stmt],
+  sh : Map[String, Int],
+  tainted : Map[String, String],
+  tainted_locals : Map[String, String],
+  deferred : Bool,
+) -> Option[(String, Span)] {
+  let pushed : Array[String] = []
+  let mut hit : Option[(String, Span)] = None
+  let mut i = 0
+  while i < stmts.length() && hit is None {
+    match stmts[i] {
+      SLet(name, _, _, init, _) => {
+        hit = mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, deferred)
+        mg_shadow_push(sh, name)
+        pushed.push(name)
+      }
+      SLetTuple(names, _, init, _) => {
+        hit = mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, deferred)
+        let mut ni = 0
+        while ni < names.length() {
+          mg_shadow_push(sh, names[ni])
+          pushed.push(names[ni])
+          ni = ni + 1
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        hit = mg_find_taint_in_expr(tc, lhs, sh, tainted, tainted_locals, deferred)
+        if hit is None {
+          hit = mg_find_taint_in_expr(tc, rhs, sh, tainted, tainted_locals, deferred)
+        }
+      }
+      SGuard(cond, else_b, _) => {
+        hit = mg_find_taint_in_expr(tc, cond, sh, tainted, tainted_locals, deferred)
+        if hit is None {
+          hit = mg_find_taint_in_stmts(tc, else_b, sh, tainted, tainted_locals, deferred)
+        }
+        let is_names : Array[String] = []
+        mg_collect_is_bindings(cond, is_names)
+        let mut ni = 0
+        while ni < is_names.length() {
+          mg_shadow_push(sh, is_names[ni])
+          pushed.push(is_names[ni])
+          ni = ni + 1
+        }
+      }
+      SWhile(cond, body, _) => {
+        hit = mg_find_taint_in_expr(tc, cond, sh, tainted, tainted_locals, deferred)
+        if hit is None {
+          hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
+        }
+      }
+      SBenchLoop(body, _) => hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
+      SFor(init, cond, step, body, _) => {
+        let fp : Array[String] = []
+        match init {
+          SLet(n, _, _, rhs, _) => {
+            hit = mg_find_taint_in_expr(tc, rhs, sh, tainted, tainted_locals, deferred)
+            mg_shadow_push(sh, n)
+            fp.push(n)
+          }
+          _ => hit = mg_find_taint_in_stmts(tc, [init], sh, tainted, tainted_locals, deferred)
+        }
+        if hit is None {
+          hit = mg_find_taint_in_expr(tc, cond, sh, tainted, tainted_locals, deferred)
+        }
+        if hit is None {
+          hit = mg_find_taint_in_stmts(tc, [step], sh, tainted, tainted_locals, deferred)
+        }
+        if hit is None {
+          hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
+        }
+        let mut ni = fp.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, fp[ni])
+          ni = ni - 1
+        }
+      }
+      SForRange(v, s, e, _, body, _) => {
+        hit = mg_find_taint_in_expr(tc, s, sh, tainted, tainted_locals, deferred)
+        if hit is None {
+          hit = mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, deferred)
+        }
+        mg_shadow_push(sh, v)
+        if hit is None {
+          hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
+        }
+        mg_shadow_pop(sh, v)
+      }
+      SForIn(k, v, iter, body, _) => {
+        hit = mg_find_taint_in_expr(tc, iter, sh, tainted, tainted_locals, deferred)
+        mg_shadow_push(sh, k)
+        mg_shadow_push(sh, v)
+        if hit is None {
+          hit = mg_find_taint_in_stmts(tc, body, sh, tainted, tainted_locals, deferred)
+        }
+        mg_shadow_pop(sh, v)
+        mg_shadow_pop(sh, k)
+      }
+      SReturn(opt, _) =>
+      match opt {
+        Some(e) => hit = mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, deferred)
+        None => ()
+      }
+      SDebugAssert(a, b, _) => {
+        hit = mg_find_taint_in_expr(tc, a, sh, tainted, tainted_locals, deferred)
+        if hit is None {
+          hit = mg_find_taint_in_expr(tc, b, sh, tainted, tainted_locals, deferred)
+        }
+      }
+      SExpr(e, _) => hit = mg_find_taint_in_expr(tc, e, sh, tainted, tainted_locals, deferred)
+      _ => ()
+    }
+    i = i + 1
+  }
+  let mut pi = pushed.length() - 1
+  while pi >= 0 {
+    mg_shadow_pop(sh, pushed[pi])
+    pi = pi - 1
+  }
+  hit
+}
+
+///|
+fn mg_expr_is_send_ty(tc : TypeChecker, e : Expr) -> Bool {
+  if !tc.track_mg_tys {
+    return false
+  }
+  match e {
+    ENamedArg(_, _, inner, _) | EMutArg(inner, _) => return mg_expr_is_send_ty(tc, inner)
+    _ => ()
+  }
+  let base = span_idx_lookup_base(tc.span_idx, expr_span(e))
+  if base < 0L {
+    return true
+  }
+  !tc.mg_non_send_spans.contains(base)
+}
+
+///|
+fn mg_boundary_kind(tc : TypeChecker, sp : Span) -> Int {
+  if tc.mg_boundaries.length() == 0 {
+    return 0
+  }
+  let base = span_idx_lookup_base(tc.span_idx, sp)
+  if base < 0L {
+    return 0
+  }
+  match tc.mg_boundaries.get(base) {
+    Some(k) => k
+    None => 0
+  }
+}
+
+///|
+fn mg_report_boundary_err(
+  tc : TypeChecker,
+  sp : Span,
+  origin : String,
+  boundary : String,
+) -> Unit {
+  tc_err(
+    tc,
+    sp,
+    "E_NOT_SEND",
+    "cannot access mutable top-level `let " + origin + "` across " + boundary,
+    "Send (or synchronized top-level state)",
+    "top-level `!Send` binding `" + origin + "`",
+    "wrap `" + origin + "` in `Mutex::new(...)`, `AtomicInt::new(...)`, or use an immutable `ImmArray` / `ImmBytes`",
+  )
+}
+
+///|
+fn mg_check_boundaries_expr(
+  tc : TypeChecker,
+  e : Expr,
+  sh : Map[String, Int],
+  tainted : Map[String, String],
+  tainted_locals : Map[String, String],
+) -> Unit {
+  match e {
+    ESpawn(sc, f_expr, _) => {
+      mg_check_boundaries_expr(tc, sc, sh, tainted, tainted_locals)
+      match mg_find_taint_in_expr(tc, f_expr, sh, tainted, tainted_locals, true) {
+        Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`spawn`")
+        None => mg_check_boundaries_expr(tc, f_expr, sh, tainted, tainted_locals)
+      }
+    }
+    EMethodCall(obj, m, args, sp) => {
+      mg_check_boundaries_expr(tc, obj, sh, tainted, tainted_locals)
+      let mut i = 0
+      while i < args.length() {
+        mg_check_boundaries_expr(tc, args[i], sh, tainted, tainted_locals)
+        i = i + 1
+      }
+      let bkind = mg_boundary_kind(tc, sp)
+      if bkind == 1 && args.length() >= 1 {
+        if !mg_expr_is_send_ty(tc, args[0]) {
+          match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
+            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Channel::send`")
+            None => ()
+          }
+        }
+      }
+      if (bkind == 2 || bkind == 3) && args.length() >= 1 {
+        if !mg_expr_is_send_ty(tc, args[0]) {
+          match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
+            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Mutex::" + m + "`")
+            None => ()
+          }
+        }
+      }
+      // Track taint flowing into a local mutable container via `xs.push(v)` / `xs.insert(_, v)` / `xs.set(_, v)`.
+      if m == "push" || m == "insert" || m == "set" {
+        match obj {
+          EIdent(oname, _) if mg_is_shadowed(sh, oname) && !mg_expr_is_send_ty(tc, obj) => {
+            let mut ai = 0
+            while ai < args.length() {
+              if !mg_expr_is_send_ty(tc, args[ai]) {
+                match mg_find_taint_in_expr(tc, args[ai], sh, tainted, tainted_locals, false) {
+                  Some((orig, _)) => tainted_locals.set(oname, orig)
+                  None => ()
+                }
+              }
+              ai = ai + 1
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    ECall(callee, args, sp) => {
+      mg_check_boundaries_expr(tc, callee, sh, tainted, tainted_locals)
+      let mut i = 0
+      while i < args.length() {
+        mg_check_boundaries_expr(tc, args[i], sh, tainted, tainted_locals)
+        i = i + 1
+      }
+      if mg_boundary_kind(tc, sp) == 4 && args.length() >= 1 {
+        if !mg_expr_is_send_ty(tc, args[0]) {
+          match mg_find_taint_in_expr(tc, args[0], sh, tainted, tainted_locals, false) {
+            Some((orig, hsp)) => mg_report_boundary_err(tc, hsp, orig, "`Mutex::new`")
+            None => ()
+          }
+        }
+      }
+    }
+    EDotVariant(_, args, _) | EArrayLit(args, _) | ETuple(args, _) | EInterp(args, _) => {
+      let mut i = 0
+      while i < args.length() {
+        mg_check_boundaries_expr(tc, args[i], sh, tainted, tainted_locals)
+        i = i + 1
+      }
+    }
+    EUnary(_, sub, _) | EField(sub, _, _) | EIs(sub, _, _) | EMove(sub, _) | EAs(sub, _, _) | ETry(sub, _) | ENamedArg(_, _, sub, _) | EMutArg(sub, _) =>
+    mg_check_boundaries_expr(tc, sub, sh, tainted, tainted_locals)
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) => {
+      mg_check_boundaries_expr(tc, l, sh, tainted, tainted_locals)
+      mg_check_boundaries_expr(tc, r, sh, tainted, tainted_locals)
+    }
+    EStructLit(_, spread, fields, _) => {
+      match spread {
+        Some(se) => mg_check_boundaries_expr(tc, se, sh, tainted, tainted_locals)
+        None => ()
+      }
+      let mut i = 0
+      while i < fields.length() {
+        mg_check_boundaries_expr(tc, fields[i].value, sh, tainted, tainted_locals)
+        i = i + 1
+      }
+    }
+    EBlock(stmts, _) => mg_check_boundaries_stmts(tc, stmts, sh, tainted, tainted_locals)
+    EIf(cond, then_s, else_opt, _) => {
+      mg_check_boundaries_expr(tc, cond, sh, tainted, tainted_locals)
+      let is_names : Array[String] = []
+      mg_collect_is_bindings(cond, is_names)
+      let mut ni = 0
+      while ni < is_names.length() {
+        mg_shadow_push(sh, is_names[ni])
+        ni = ni + 1
+      }
+      mg_check_boundaries_stmts(tc, then_s, sh, tainted, tainted_locals)
+      ni = is_names.length() - 1
+      while ni >= 0 {
+        mg_shadow_pop(sh, is_names[ni])
+        ni = ni - 1
+      }
+      match else_opt {
+        Some(ee) => mg_check_boundaries_expr(tc, ee, sh, tainted, tainted_locals)
+        None => ()
+      }
+    }
+    EMatch(scrut, arms, _) => {
+      mg_check_boundaries_expr(tc, scrut, sh, tainted, tainted_locals)
+      let mut i = 0
+      while i < arms.length() {
+        let pnames : Array[String] = []
+        mg_pat_collect_names(arms[i].pat, pnames)
+        let mut ni = 0
+        while ni < pnames.length() {
+          mg_shadow_push(sh, pnames[ni])
+          ni = ni + 1
+        }
+        match arms[i].guard_expr {
+          Some(ge) => mg_check_boundaries_expr(tc, ge, sh, tainted, tainted_locals)
+          None => ()
+        }
+        mg_check_boundaries_expr(tc, arms[i].body, sh, tainted, tainted_locals)
+        ni = pnames.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, pnames[ni])
+          ni = ni - 1
+        }
+        i = i + 1
+      }
+    }
+    EClosure(params, _, body, _) => {
+      let mut i = 0
+      while i < params.length() {
+        mg_shadow_push(sh, params[i].name)
+        i = i + 1
+      }
+      mg_check_boundaries_stmts(tc, body, sh, tainted, tainted_locals)
+      i = params.length() - 1
+      while i >= 0 {
+        mg_shadow_pop(sh, params[i].name)
+        i = i - 1
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn mg_check_boundaries_stmts(
+  tc : TypeChecker,
+  stmts : Array[Stmt],
+  sh : Map[String, Int],
+  tainted : Map[String, String],
+  tainted_locals : Map[String, String],
+) -> Unit {
+  let pushed : Array[String] = []
+  let prev_taint : Array[(String, Option[String])] = []
+  let mut i = 0
+  while i < stmts.length() {
+    match stmts[i] {
+      SLet(name, _, _, init, _) => {
+        mg_check_boundaries_expr(tc, init, sh, tainted, tainted_locals)
+        let rhs_hit = if !mg_expr_is_send_ty(tc, init) {
+          mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, false)
+        } else {
+          None
+        }
+        prev_taint.push((name, tainted_locals.get(name)))
+        match rhs_hit {
+          Some((orig, _)) => tainted_locals.set(name, orig)
+          None => tainted_locals.remove(name)
+        }
+        mg_shadow_push(sh, name)
+        pushed.push(name)
+      }
+      SLetTuple(names, _, init, _) => {
+        mg_check_boundaries_expr(tc, init, sh, tainted, tainted_locals)
+        let rhs_hit = if !mg_expr_is_send_ty(tc, init) {
+          mg_find_taint_in_expr(tc, init, sh, tainted, tainted_locals, false)
+        } else {
+          None
+        }
+        let mut ni = 0
+        while ni < names.length() {
+          let nm = names[ni]
+          prev_taint.push((nm, tainted_locals.get(nm)))
+          match rhs_hit {
+            Some((orig, _)) => tainted_locals.set(nm, orig)
+            None => tainted_locals.remove(nm)
+          }
+          mg_shadow_push(sh, nm)
+          pushed.push(nm)
+          ni = ni + 1
+        }
+      }
+      SAssign(lhs, rhs, _) | SCompoundAssign(_, lhs, rhs, _) => {
+        mg_check_boundaries_expr(tc, lhs, sh, tainted, tainted_locals)
+        mg_check_boundaries_expr(tc, rhs, sh, tainted, tainted_locals)
+        if !mg_expr_is_send_ty(tc, rhs) {
+          match mg_find_taint_in_expr(tc, rhs, sh, tainted, tainted_locals, false) {
+            Some((orig, _)) => {
+              let mut cur = lhs
+              let mut done = false
+              while !done {
+                match cur {
+                  EIdent(nm, _) if mg_is_shadowed(sh, nm) => {
+                    tainted_locals.set(nm, orig)
+                    done = true
+                  }
+                  EIndex(o, _, _) | EField(o, _, _) => cur = o
+                  _ => done = true
+                }
+              }
+            }
+            None => ()
+          }
+        }
+      }
+      SGuard(cond, else_b, _) => {
+        mg_check_boundaries_expr(tc, cond, sh, tainted, tainted_locals)
+        mg_check_boundaries_stmts(tc, else_b, sh, tainted, tainted_locals)
+        let is_names : Array[String] = []
+        mg_collect_is_bindings(cond, is_names)
+        let mut ni = 0
+        while ni < is_names.length() {
+          mg_shadow_push(sh, is_names[ni])
+          pushed.push(is_names[ni])
+          ni = ni + 1
+        }
+      }
+      SWhile(cond, body, _) => {
+        mg_check_boundaries_expr(tc, cond, sh, tainted, tainted_locals)
+        mg_check_boundaries_stmts(tc, body, sh, tainted, tainted_locals)
+      }
+      SBenchLoop(body, _) => mg_check_boundaries_stmts(tc, body, sh, tainted, tainted_locals)
+      SFor(init, cond, step, body, _) => {
+        let fp : Array[String] = []
+        match init {
+          SLet(n, _, _, rhs, _) => {
+            mg_check_boundaries_expr(tc, rhs, sh, tainted, tainted_locals)
+            mg_shadow_push(sh, n)
+            fp.push(n)
+          }
+          _ => mg_check_boundaries_stmts(tc, [init], sh, tainted, tainted_locals)
+        }
+        mg_check_boundaries_expr(tc, cond, sh, tainted, tainted_locals)
+        mg_check_boundaries_stmts(tc, [step], sh, tainted, tainted_locals)
+        mg_check_boundaries_stmts(tc, body, sh, tainted, tainted_locals)
+        let mut ni = fp.length() - 1
+        while ni >= 0 {
+          mg_shadow_pop(sh, fp[ni])
+          ni = ni - 1
+        }
+      }
+      SForRange(v, s, e, _, body, _) => {
+        mg_check_boundaries_expr(tc, s, sh, tainted, tainted_locals)
+        mg_check_boundaries_expr(tc, e, sh, tainted, tainted_locals)
+        mg_shadow_push(sh, v)
+        mg_check_boundaries_stmts(tc, body, sh, tainted, tainted_locals)
+        mg_shadow_pop(sh, v)
+      }
+      SForIn(k, v, iter, body, _) => {
+        mg_check_boundaries_expr(tc, iter, sh, tainted, tainted_locals)
+        mg_shadow_push(sh, k)
+        mg_shadow_push(sh, v)
+        mg_check_boundaries_stmts(tc, body, sh, tainted, tainted_locals)
+        mg_shadow_pop(sh, v)
+        mg_shadow_pop(sh, k)
+      }
+      SReturn(opt, _) =>
+      match opt {
+        Some(e) => mg_check_boundaries_expr(tc, e, sh, tainted, tainted_locals)
+        None => ()
+      }
+      SDebugAssert(a, b, _) => {
+        mg_check_boundaries_expr(tc, a, sh, tainted, tainted_locals)
+        mg_check_boundaries_expr(tc, b, sh, tainted, tainted_locals)
+      }
+      SExpr(e, _) => mg_check_boundaries_expr(tc, e, sh, tainted, tainted_locals)
+      _ => ()
+    }
+    i = i + 1
+  }
+  let mut pi = pushed.length() - 1
+  while pi >= 0 {
+    mg_shadow_pop(sh, pushed[pi])
+    pi = pi - 1
+  }
+  pi = prev_taint.length() - 1
+  while pi >= 0 {
+    let (nm, old_v) = prev_taint[pi]
+    match old_v {
+      Some(ov) => tainted_locals.set(nm, ov)
+      None => tainted_locals.remove(nm)
+    }
+    pi = pi - 1
+  }
+}
+
+///|
+///|
+fn mg_canon_dyn_tail(ip_name : String, tail : String) -> String {
+  if starts_with_str(tail, "@builtin:") {
+    return tail
+  }
+  let (_, rest_d) = mg_split_first_qual(tail)
+  if has_qual_sep(rest_d) {
+    tail
+  } else {
+    ip_name + "::" + tail
+  }
+}
+
+///|
+fn mg_split_arrow(s : String) -> (String, String) {
+  let n = s.length()
+  let mut i = 0
+  while i + 1 < n {
+    if s.code_unit_at(i) == 45 && s.code_unit_at(i + 1) == 62 {
+      return (slice_str(s, 0, i), slice_str(s, i + 2, n))
+    }
+    i = i + 1
+  }
+  ("", "")
+}
+
+///|
+fn mg_split_first_colon(s : String) -> (String, String) {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(i) == 58 {
+      return (slice_str(s, 0, i), slice_str(s, i + 1, n))
+    }
+    i = i + 1
+  }
+  ("", "")
+}
+
+///|
+fn mg_rev_edge_add(rev_edges : Map[String, Array[String]], dep : String, caller : String) -> Unit {
+  match rev_edges.get(dep) {
+    Some(list) => list.push(caller)
+    None => rev_edges.set(dep, [caller])
+  }
+}
+
+///|
+fn mg_mark_ext_derived(
+  tainted : Map[String, String],
+  worklist : Array[String],
+  ip_name : String,
+  ek : String,
+  orig : String,
+) -> Unit {
+  if starts_with_str(ek, "i:") {
+    let tail = slice_str(ek, 2, ek.length())
+    let (ty_part, m_part) = mg_split_first_qual(tail)
+    if ty_part.length() > 0 {
+      let tk = "ext_impl_ty:" + ip_name + ":" + ty_part
+      if !tainted.contains(tk) {
+        tainted.set(tk, orig)
+        worklist.push(tk)
+      }
+    }
+    if m_part.length() > 0 {
+      let mk = "mname:" + m_part
+      if !tainted.contains(mk) {
+        tainted.set(mk, orig)
+        worklist.push(mk)
+      }
+    }
+  } else if starts_with_str(ek, "m:") {
+    let tail = slice_str(ek, 2, ek.length())
+    let (_, m_part) = mg_split_first_qual(tail)
+    if m_part.length() > 0 {
+      let mk = "mname:" + m_part
+      if !tainted.contains(mk) {
+        tainted.set(mk, orig)
+        worklist.push(mk)
+      }
+    }
+  } else if starts_with_str(ek, "it:") {
+    let (tr_part, rest_it) = mg_split_pipe(slice_str(ek, 3, ek.length()))
+    let (ty_part, m_part) = mg_split_pipe(rest_it)
+    if tr_part.length() > 0 && ty_part.length() > 0 && m_part.length() > 0 {
+      let canon_tr = if has_qual_sep(tr_part) || tr_part == "@builtin:Eq" {
+        tr_part
+      } else {
+        ip_name + "::" + tr_part
+      }
+      let canon_ty = if has_qual_sep(ty_part) || mg_is_builtin_ty_name(ty_part) {
+        ty_part
+      } else {
+        ip_name + "::" + ty_part
+      }
+      let itk = "it:" + canon_tr + "|" + canon_ty + "|" + m_part
+      if !tainted.contains(itk) {
+        tainted.set(itk, orig)
+        worklist.push(itk)
+      }
+    }
+  } else if starts_with_str(ek, "dyn_m:") {
+    let tail = slice_str(ek, 6, ek.length())
+    let dkey = "dyn_m:" + mg_canon_dyn_tail(ip_name, tail)
+    if !tainted.contains(dkey) {
+      tainted.set(dkey, orig)
+      worklist.push(dkey)
+    }
+  }
+}
+
+///|
+/// Runs the post-typecheck mutable top-level global concurrency analysis:
+/// computes `tc.mut_global_exports` for downstream consumers and rejects any
+/// thread-crossing access (`spawn`, `Channel::send`, `Mutex::new`) to a mutable
+/// top-level `!Send` global (direct or transitive).
+fn tc_check_mut_globals_concurrency(
+  pkg : Package,
+  tc : TypeChecker,
+  check_file : Array[Bool],
+) -> Unit {
+  let mut_globals = mg_find_mut_globals(pkg, tc)
+  let mut has_imported_marks = false
+  let mut ii = 0
+  while ii < tc.all_imported_pkg_names.length() {
+    match tc.all_imported_pkgs.get(tc.all_imported_pkg_names[ii]) {
+      Some(ip) =>
+      if ip.tc.mut_global_exports.length() > 0 {
+        has_imported_marks = true
+        break
+      }
+      None => ()
+    }
+    ii = ii + 1
+  }
+  if mut_globals.length() == 0 &&
+  !has_imported_marks &&
+  tc.dyn_method_calls.length() == 0 &&
+  tc.tparam_trait_calls.length() == 0 &&
+  tc.eq_tparams.length() == 0 {
+    return
+  }
+
+  // Seed taint map: node_key -> origin global name, and collect conditional
+  // cross-package `dyn_dep:` reverse edges (`dyn_m:<trait>::<method> -> ext:...`)
+  // and `tp_dep:` generic trait-method obligations (`fn_key#idx -> <trait>::<method>`).
+  let tainted : Map[String, String] = Map([])
+  let imported_dyn_edges : Array[(String, String)] = []
+  let tp_obligs : Map[String, Array[String]] = Map([])
+  let seed_work : Array[String] = []
+  let mg_keys = mut_globals.keys()
+  let mut i = 0
+  while i < mg_keys.length() {
+    let ck = "c:" + mg_keys[i]
+    tainted.set(ck, mg_keys[i])
+    seed_work.push(ck)
+    i = i + 1
+  }
+  ii = 0
+  while ii < tc.all_imported_pkg_names.length() {
+    match tc.all_imported_pkgs.get(tc.all_imported_pkg_names[ii]) {
+      Some(ip) => {
+        let eks = ip.tc.mut_global_exports.keys()
+        let mut ei = 0
+        while ei < eks.length() {
+          let ek = eks[ei]
+          if starts_with_str(ek, "dyn_dep:") {
+            let (lhs, rhs) = mg_split_arrow(slice_str(ek, 8, ek.length()))
+            if lhs.length() > 0 && rhs.length() > 0 {
+              let rhs_dmk = "dyn_m:" + mg_canon_dyn_tail(ip.name, rhs)
+              let lhs_key = if starts_with_str(lhs, "dyn_m:") {
+                "dyn_m:" + mg_canon_dyn_tail(ip.name, slice_str(lhs, 6, lhs.length()))
+              } else {
+                "ext:" + ip.name + ":" + lhs
+              }
+              imported_dyn_edges.push((rhs_dmk, lhs_key))
+            }
+          } else if starts_with_str(ek, "tp_dep:") {
+            let (lhs, rhs) = mg_split_arrow(slice_str(ek, 7, ek.length()))
+            if lhs.length() > 0 && rhs.length() > 0 {
+              let slot = "ext:" + ip.name + ":" + lhs
+              let ctm = mg_canon_dyn_tail(ip.name, rhs)
+              match tp_obligs.get(slot) {
+                Some(list) =>
+                if !str_arr_contains(list, ctm) {
+                  list.push(ctm)
+                }
+                None => tp_obligs.set(slot, [ctm])
+              }
+            }
+          } else {
+            let orig = ip.name + "::" + ek
+            let extk = "ext:" + ip.name + ":" + ek
+            if !tainted.contains(extk) {
+              tainted.set(extk, orig)
+              seed_work.push(extk)
+            }
+            mg_mark_ext_derived(tainted, seed_work, ip.name, ek, orig)
+          }
+          ei = ei + 1
+        }
+      }
+      None => ()
+    }
+    ii = ii + 1
+  }
+
+  // Build declaration edge table + metadata for pub export & impl propagation.
+  let node_keys : Array[String] = []
+  let node_edges : Array[Array[String]] = []
+  let pub_nodes : Map[String, Bool] = Map([])
+  let impl_by_key : Map[String, (String, String, String)] = Map([]) // key -> (target_ty, trait_name, method_name)
+  let method_by_key : Map[String, String] = Map([]) // key -> method_name
+  let decl_tps_by_key : Map[String, Array[String]] = Map([])
+
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let unchecked_file = fi < check_file.length() && !check_file[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) => {
+          let key = if fd.receiver_type != "" {
+            "m:" + fd.receiver_type + "::" + fd.name
+          } else {
+            "f:" + fd.name
+          }
+          if fd.is_pub {
+            pub_nodes.set(key, true)
+          }
+          if fd.receiver_type != "" {
+            method_by_key.set(key, fd.name)
+          }
+          if fd.type_params.length() > 0 {
+            decl_tps_by_key.set(key, fd.type_params)
+          }
+          let edges : Array[String] = []
+          let sh : Map[String, Int] = Map([])
+          let mut pi = 0
+          while pi < fd.params.length() {
+            match fd.params[pi].default_expr {
+              Some(dv) => {
+                let dkey = "d:" + key + "#" + pi.to_string()
+                if fd.is_pub {
+                  pub_nodes.set(dkey, true)
+                }
+                if fd.type_params.length() > 0 {
+                  decl_tps_by_key.set(dkey, fd.type_params)
+                }
+                let dedges : Array[String] = []
+                mg_collect_edges_expr(tc, dv, sh, dedges, unchecked_file)
+                node_keys.push(dkey)
+                node_edges.push(dedges)
+              }
+              None => ()
+            }
+            mg_shadow_push(sh, fd.params[pi].name)
+            pi = pi + 1
+          }
+          mg_collect_edges_stmts(tc, fd.body, sh, edges, unchecked_file)
+          node_keys.push(key)
+          node_edges.push(edges)
+        }
+        DExternFn(ed) if ed.has_body => {
+          let key = "f:" + ed.name
+          if ed.is_pub {
+            pub_nodes.set(key, true)
+          }
+          let edges : Array[String] = []
+          let sh : Map[String, Int] = Map([])
+          let mut pi = 0
+          while pi < ed.params.length() {
+            mg_shadow_push(sh, ed.params[pi].name)
+            pi = pi + 1
+          }
+          mg_collect_edges_stmts(tc, ed.body, sh, edges, unchecked_file)
+          node_keys.push(key)
+          node_edges.push(edges)
+        }
+        DImpl(id) => {
+          let ctarget = canon_target_type_name(tc, id.target_type)
+          let ctrait = canon_trait_name(tc, id.trait_name)
+          let mut mi = 0
+          while mi < id.methods.length() {
+            let md = id.methods[mi]
+            // Key each impl method by full canonical `(trait, target, method)` so
+            // implementing two traits with the same method name on the same type
+            // never overwrites or swaps trait identity regardless of declaration order.
+            let key = "it:" + ctrait + "|" + ctarget + "|" + md.name
+            let legacy_key = "i:" + ctarget + "::" + md.name
+            pub_nodes.set(key, true)
+            impl_by_key.set(key, (ctarget, ctrait, md.name))
+            let all_tps = id.type_params.copy()
+            let mut tpi = 0
+            while tpi < md.type_params.length() {
+              all_tps.push(md.type_params[tpi])
+              tpi = tpi + 1
+            }
+            if all_tps.length() > 0 {
+              decl_tps_by_key.set(key, all_tps)
+            }
+            let edges : Array[String] = []
+            let sh : Map[String, Int] = Map([])
+            let mut pi = 0
+            while pi < md.params.length() {
+              match md.params[pi].default_expr {
+                Some(dv) => {
+                  let dkey = "d:" + legacy_key + "#" + pi.to_string()
+                  pub_nodes.set(dkey, true)
+                  if all_tps.length() > 0 {
+                    decl_tps_by_key.set(dkey, all_tps)
+                  }
+                  let dedges : Array[String] = []
+                  mg_collect_edges_expr(tc, dv, sh, dedges, unchecked_file)
+                  node_keys.push(dkey)
+                  node_edges.push(dedges)
+                }
+                None => ()
+              }
+              mg_shadow_push(sh, md.params[pi].name)
+              pi = pi + 1
+            }
+            mg_collect_edges_stmts(tc, md.body, sh, edges, unchecked_file)
+            node_keys.push(key)
+            node_edges.push(edges)
+            mi = mi + 1
+          }
+        }
+        DConst(cd) => {
+          let key = "c:" + cd.name
+          if cd.is_pub {
+            pub_nodes.set(key, true)
+          }
+          if !tainted.contains(key) {
+            let is_non_send = match tc.consts.get(cd.name) {
+              Some(cty) => !is_send_ty(tc, cty, [])
+              None => false
+            }
+            if is_non_send {
+              let edges : Array[String] = []
+              let sh : Map[String, Int] = Map([])
+              mg_collect_edges_expr(tc, cd.value, sh, edges, unchecked_file)
+              node_keys.push(key)
+              node_edges.push(edges)
+            }
+          }
+        }
+        DTest(td) if !unchecked_file => {
+          let key = "test:" + fi.to_string() + ":" + di.to_string()
+          let edges : Array[String] = []
+          let sh : Map[String, Int] = Map([])
+          mg_collect_edges_stmts(tc, td.body, sh, edges, false)
+          node_keys.push(key)
+          node_edges.push(edges)
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+
+  // Solve generic type-parameter trait-method & structural-Eq obligations
+  // (`tpc:` / `tpf:` / `tpi_ty:`) before main taint propagation so calling a
+  // generic function, custom `impl Eq`, or structural `#derive(Eq)` struct/enum
+  // connects only to the exact obligations exercised by its definition.
+  let tp_fwd : Map[String, Array[String]] = Map([])
+  let tp_insts : Array[(String, String, Ty)] = [] // (caller, callee_slot, targ_ty)
+  let tp_insts_by_slot : Map[String, Array[Int]] = Map([])
+  let tp_inst_seen : Map[String, Bool] = Map([])
+  let eq_nom_built : Map[String, Bool] = Map([])
+  // Every `tpi_ty:` either comes from a finite AST call site or binds an
+  // immediate type argument `args[i]` (`ty_size(args[i]) < ty_size(t)`) of a
+  // custom or structural nominal type whose unsubstituted fields are materialized
+  // once in `eq_nom_built`. Thus exact `(caller, callee_slot, targ_ty)` dedup
+  // terminates by `ty_size` with no capacity cap and no false ancestor cutoff.
+  let add_tp_inst = fn(caller : String, callee_slot : String, targ_ty : Ty) -> Bool {
+    let ikey = caller + "\t" + callee_slot + "\t" + ty_to_string(targ_ty)
+    if tp_inst_seen.contains(ikey) {
+      return false
+    }
+    tp_inst_seen.set(ikey, true)
+    let idx = tp_insts.length()
+    tp_insts.push((caller, callee_slot, targ_ty))
+    match tp_insts_by_slot.get(callee_slot) {
+      Some(l) => l.push(idx)
+      None => tp_insts_by_slot.set(callee_slot, [idx])
+    }
+    true
+  }
+  let ensure_eq_nom = fn(raw_key : String) -> Unit {
+    let (base_k, _) = mg_split_hash(raw_key)
+    let nom_key = if base_k.length() > 0 { base_k } else { raw_key }
+    if eq_nom_built.contains(nom_key) {
+      return
+    }
+    if starts_with_str(nom_key, "eq_s:") {
+      eq_nom_built.set(nom_key, true)
+      let sname = slice_str(nom_key, 5, nom_key.length())
+      let nom_edges : Array[String] = []
+      match tc_lookup_struct_info(tc, sname) {
+        Some(si) => {
+          if si.decl.type_params.length() > 0 {
+            decl_tps_by_key.set(nom_key, si.decl.type_params)
+          }
+          let mut fidx = 0
+          while fidx < si.field_tys.length() {
+            mg_collect_eq_ty_edges(tc, si.field_tys[fidx], nom_edges, true)
+            fidx = fidx + 1
+          }
+        }
+        None => ()
+      }
+      node_keys.push(nom_key)
+      node_edges.push(nom_edges)
+    } else if starts_with_str(nom_key, "eq_e:") {
+      eq_nom_built.set(nom_key, true)
+      let ename = slice_str(nom_key, 5, nom_key.length())
+      let nom_edges : Array[String] = []
+      match tc_lookup_enum_info_qualified(tc, ename) {
+        Some(ei) => {
+          if ei.decl.type_params.length() > 0 {
+            decl_tps_by_key.set(nom_key, ei.decl.type_params)
+          }
+          let mut vidx = 0
+          while vidx < ei.variants.length() {
+            let v = ei.variants[vidx]
+            let mut fidx = 0
+            while fidx < v.field_tys.length() {
+              mg_collect_eq_ty_edges(tc, v.field_tys[fidx], nom_edges, true)
+              fidx = fidx + 1
+            }
+            vidx = vidx + 1
+          }
+        }
+        None => ()
+      }
+      node_keys.push(nom_key)
+      node_edges.push(nom_edges)
+    }
+  }
+  let tp_q : Array[String] = []
+  let tp_in_q : Map[String, Bool] = Map([])
+  let tp_q_push = fn(s : String) -> Unit {
+    if !tp_in_q.contains(s) {
+      tp_in_q.set(s, true)
+      tp_q.push(s)
+    }
+  }
+  let tp_seed_keys = tp_obligs.keys()
+  let mut tski = 0
+  while tski < tp_seed_keys.length() {
+    tp_q_push(tp_seed_keys[tski])
+    tski = tski + 1
+  }
+  let propagate_tp_obligs_to = fn(tms : Array[String], dst : String) -> Unit {
+    let mut changed = false
+    let mut mi = 0
+    while mi < tms.length() {
+      let ctm = tms[mi]
+      match tp_obligs.get(dst) {
+        Some(dl) =>
+        if !str_arr_contains(dl, ctm) {
+          dl.push(ctm)
+          changed = true
+        }
+        None => {
+          tp_obligs.set(dst, [ctm])
+          changed = true
+        }
+      }
+      mi = mi + 1
+    }
+    if changed {
+      tp_q_push(dst)
+    }
+  }
+  let mut ni = 0
+  let drain_pending_nodes = fn() -> Unit {
+    while ni < node_keys.length() {
+      let caller = node_keys[ni]
+      let es = node_edges[ni]
+      let caller_tps = match decl_tps_by_key.get(caller) {
+        Some(ts) => ts
+        None => []
+      }
+      let mut ei = 0
+      while ei < es.length() {
+        let dep = es[ei]
+        if starts_with_str(dep, "tpc:") {
+          let (tp_name, ctm) = mg_split_pipe(slice_str(dep, 4, dep.length()))
+          let mut ti = 0
+          while ti < caller_tps.length() {
+            if caller_tps[ti] == tp_name {
+              let slot = caller + "#" + ti.to_string()
+              let mut changed = false
+              match tp_obligs.get(slot) {
+                Some(list) =>
+                if !str_arr_contains(list, ctm) {
+                  list.push(ctm)
+                  changed = true
+                }
+                None => {
+                  tp_obligs.set(slot, [ctm])
+                  changed = true
+                }
+              }
+              if changed {
+                tp_q_push(slot)
+              }
+              break
+            }
+            ti = ti + 1
+          }
+        } else if starts_with_str(dep, "tpf:") {
+          let (tp_name, callee_slot) = mg_split_pipe(slice_str(dep, 4, dep.length()))
+          ensure_eq_nom(callee_slot)
+          let mut ti = 0
+          while ti < caller_tps.length() {
+            if caller_tps[ti] == tp_name {
+              let dst = caller + "#" + ti.to_string()
+              mg_rev_edge_add(tp_fwd, callee_slot, dst)
+              match tp_obligs.get(callee_slot) {
+                Some(existing) => propagate_tp_obligs_to(existing, dst)
+                None => ()
+              }
+              break
+            }
+            ti = ti + 1
+          }
+        } else if starts_with_str(dep, "tpi_ty:") {
+          let (idx_s, callee_slot) = mg_split_pipe(slice_str(dep, 7, dep.length()))
+          if callee_slot.length() > 0 && idx_s.length() > 0 {
+            ensure_eq_nom(callee_slot)
+            match idx_s.to_int() {
+              Some(ti_idx) if ti_idx >= 0 && ti_idx < tc.mg_tp_inst_tys.length() =>
+              if add_tp_inst(caller, callee_slot, tc.mg_tp_inst_tys[ti_idx]) {
+                match tp_obligs.get(callee_slot) {
+                  Some(sub_tms) if str_arr_contains(sub_tms, "@builtin:Eq::equal") =>
+                  tp_q_push(callee_slot)
+                  _ => ()
+                }
+              }
+              _ => ()
+            }
+          }
+        } else if starts_with_str(dep, "eq_s:") || starts_with_str(dep, "eq_e:") {
+          ensure_eq_nom(dep)
+        }
+        ei = ei + 1
+      }
+      ni = ni + 1
+    }
+  }
+  drain_pending_nodes()
+  let tp_eq_expanded_len : Map[String, Int] = Map([])
+  let eq_extra_rev : Array[(String, String)] = []
+  let mut tqi = 0
+  while tqi < tp_q.length() {
+    let slot = tp_q[tqi]
+    tqi = tqi + 1
+    tp_in_q.remove(slot)
+    let tms = match tp_obligs.get(slot) {
+      Some(l) => l
+      None => continue
+    }
+    match tp_fwd.get(slot) {
+      Some(dsts) => {
+        let mut di = 0
+        while di < dsts.length() {
+          propagate_tp_obligs_to(tms, dsts[di])
+          di = di + 1
+        }
+      }
+      None => ()
+    }
+    if str_arr_contains(tms, "@builtin:Eq::equal") {
+      match tp_insts_by_slot.get(slot) {
+        Some(idxs) => {
+          let start_idx = match tp_eq_expanded_len.get(slot) {
+            Some(n) => n
+            None => 0
+          }
+          if start_idx < idxs.length() {
+            tp_eq_expanded_len.set(slot, idxs.length())
+            let mut ii = start_idx
+            while ii < idxs.length() {
+              let (caller, _, targ_ty) = tp_insts[idxs[ii]]
+              let caller_tps = match decl_tps_by_key.get(caller) {
+                Some(ts) => ts
+                None => []
+              }
+              let eq_es : Array[String] = []
+              mg_collect_eq_ty_edges(tc, targ_ty, eq_es, true)
+              let mut eqi = 0
+              while eqi < eq_es.length() {
+                let dep = eq_es[eqi]
+                if starts_with_str(dep, "tpc:") {
+                  let (tp_name, ctm) = mg_split_pipe(slice_str(dep, 4, dep.length()))
+                  let mut ti = 0
+                  while ti < caller_tps.length() {
+                    if caller_tps[ti] == tp_name {
+                      let cslot = caller + "#" + ti.to_string()
+                      let mut changed = false
+                      match tp_obligs.get(cslot) {
+                        Some(list) =>
+                        if !str_arr_contains(list, ctm) {
+                          list.push(ctm)
+                          changed = true
+                        }
+                        None => {
+                          tp_obligs.set(cslot, [ctm])
+                          changed = true
+                        }
+                      }
+                      if changed {
+                        tp_q_push(cslot)
+                      }
+                      break
+                    }
+                    ti = ti + 1
+                  }
+                } else if starts_with_str(dep, "tpf:") {
+                  let (tp_name, sub_slot) = mg_split_pipe(slice_str(dep, 4, dep.length()))
+                  ensure_eq_nom(sub_slot)
+                  drain_pending_nodes()
+                  let mut ti = 0
+                  while ti < caller_tps.length() {
+                    if caller_tps[ti] == tp_name {
+                      let dst = caller + "#" + ti.to_string()
+                      mg_rev_edge_add(tp_fwd, sub_slot, dst)
+                      match tp_obligs.get(sub_slot) {
+                        Some(existing) => propagate_tp_obligs_to(existing, dst)
+                        None => ()
+                      }
+                      break
+                    }
+                    ti = ti + 1
+                  }
+                } else if starts_with_str(dep, "tpi_ty:") {
+                  let (idx_s, sub_slot) = mg_split_pipe(slice_str(dep, 7, dep.length()))
+                  if sub_slot.length() > 0 && idx_s.length() > 0 {
+                    ensure_eq_nom(sub_slot)
+                    drain_pending_nodes()
+                    match idx_s.to_int() {
+                      Some(ti_idx) if ti_idx >= 0 && ti_idx < tc.mg_tp_inst_tys.length() =>
+                      if add_tp_inst(caller, sub_slot, tc.mg_tp_inst_tys[ti_idx]) {
+                        match tp_obligs.get(sub_slot) {
+                          Some(sub_tms) if str_arr_contains(sub_tms, "@builtin:Eq::equal") =>
+                          tp_q_push(sub_slot)
+                          _ => ()
+                        }
+                      }
+                      _ => ()
+                    }
+                  }
+                } else {
+                  if starts_with_str(dep, "eq_s:") || starts_with_str(dep, "eq_e:") {
+                    ensure_eq_nom(dep)
+                    drain_pending_nodes()
+                  }
+                  eq_extra_rev.push((dep, caller))
+                }
+                eqi = eqi + 1
+              }
+              ii = ii + 1
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  tc.mg_tp_inst_tys.clear()
+  // Persist solved generic trait-method obligations for boundary checking and export pub ones.
+  let tp_all_slots = tp_obligs.keys()
+  let mut tsi = 0
+  while tsi < tp_all_slots.length() {
+    let slot = tp_all_slots[tsi]
+    match tp_obligs.get(slot) {
+      Some(tms) => {
+        tc.mg_tp_obligs.set(slot, tms)
+        let (fn_key, idx_s) = mg_split_hash(slot)
+        if fn_key.length() > 0 && idx_s.length() > 0 && pub_nodes.contains(fn_key) {
+          let mut mi = 0
+          while mi < tms.length() {
+            tc.mut_global_exports.set("tp_dep:" + slot + "->" + tms[mi], true)
+            mi = mi + 1
+          }
+        }
+      }
+      None => ()
+    }
+    tsi = tsi + 1
+  }
+
+  // Linear-time O(V + E) reverse-edge worklist propagation.
+  let rev_edges : Map[String, Array[String]] = Map([])
+  let dyn_dep_roots : Map[String, Bool] = Map([])
+  ni = 0
+  while ni < node_keys.length() {
+    let caller = node_keys[ni]
+    let es = node_edges[ni]
+    let mut ei = 0
+    while ei < es.length() {
+      let dep = es[ei]
+      if !starts_with_str(dep, "tpc:") &&
+      !starts_with_str(dep, "tpf:") &&
+      !starts_with_str(dep, "tpi_ty:") {
+        mg_rev_edge_add(rev_edges, dep, caller)
+        if starts_with_str(dep, "dyn_m:") {
+          dyn_dep_roots.set(dep, true)
+        }
+      }
+      ei = ei + 1
+    }
+    ni = ni + 1
+  }
+  let mut eqri = 0
+  while eqri < eq_extra_rev.length() {
+    let (dep, caller) = eq_extra_rev[eqri]
+    mg_rev_edge_add(rev_edges, dep, caller)
+    eqri = eqri + 1
+  }
+  let mut tii = 0
+  while tii < tp_insts.length() {
+    let (caller, callee_slot, targ_ty) = tp_insts[tii]
+    match tp_obligs.get(callee_slot) {
+      Some(tms) => {
+        let mut mi = 0
+        while mi < tms.length() {
+          if tms[mi] != "@builtin:Eq::equal" {
+            let cbase = mg_canon_ty_base(tc, targ_ty)
+            if cbase.length() > 0 {
+              let (ctr, mn) = mg_split_last_qual(tms[mi])
+              if ctr.length() > 0 && mn.length() > 0 {
+                mg_rev_edge_add(rev_edges, "it:" + ctr + "|" + cbase + "|" + mn, caller)
+              }
+            }
+          }
+          mi = mi + 1
+        }
+      }
+      None => ()
+    }
+    tii = tii + 1
+  }
+  let mut idi = 0
+  while idi < imported_dyn_edges.length() {
+    let (rhs_dmk, lhs_key) = imported_dyn_edges[idi]
+    mg_rev_edge_add(rev_edges, rhs_dmk, lhs_key)
+    dyn_dep_roots.set(rhs_dmk, true)
+    idi = idi + 1
+  }
+  let worklist = seed_work
+  let mut wi = 0
+  while wi < worklist.length() {
+    let cur = worklist[wi]
+    wi = wi + 1
+    let orig = match tainted.get(cur) {
+      Some(o) => o
+      None => continue
+    }
+    if starts_with_str(cur, "ext:") {
+      let (ext_pkg, ext_ek) = mg_split_first_colon(slice_str(cur, 4, cur.length()))
+      if ext_pkg.length() > 0 && ext_ek.length() > 0 {
+        mg_mark_ext_derived(tainted, worklist, ext_pkg, ext_ek, orig)
+      }
+    }
+    match impl_by_key.get(cur) {
+      Some((ctarget, ctrait, mname)) => {
+        let ik = "i:" + ctarget + "::" + mname
+        pub_nodes.set(ik, true)
+        if !tainted.contains(ik) {
+          tainted.set(ik, orig)
+          worklist.push(ik)
+        }
+        let itk = "impl_ty:" + ctarget
+        if !tainted.contains(itk) {
+          tainted.set(itk, orig)
+          worklist.push(itk)
+        }
+        let mnk = "mname:" + mname
+        if !tainted.contains(mnk) {
+          tainted.set(mnk, orig)
+          worklist.push(mnk)
+        }
+        if ctrait.length() > 0 && ctrait != "@builtin:Eq" {
+          let dmk = "dyn_m:" + ctrait + "::" + mname
+          pub_nodes.set(dmk, true)
+          if !tainted.contains(dmk) {
+            tainted.set(dmk, orig)
+            worklist.push(dmk)
+          }
+        }
+      }
+      None => ()
+    }
+    match method_by_key.get(cur) {
+      Some(mname) => {
+        let mnk = "mname:" + mname
+        if !tainted.contains(mnk) {
+          tainted.set(mnk, orig)
+          worklist.push(mnk)
+        }
+      }
+      None => ()
+    }
+    match rev_edges.get(cur) {
+      Some(callers) => {
+        let mut ci = 0
+        while ci < callers.length() {
+          let caller = callers[ci]
+          if !tainted.contains(caller) {
+            tainted.set(caller, orig)
+            worklist.push(caller)
+          }
+          ci = ci + 1
+        }
+      }
+      None => ()
+    }
+  }
+
+  // Record public tainted exports for downstream packages (both cold source and `.pionstub`).
+  let tks = tainted.keys()
+  i = 0
+  while i < tks.length() {
+    let tk = tks[i]
+    if pub_nodes.contains(tk) {
+      tc.mut_global_exports.set(tk, true)
+    }
+    i = i + 1
+  }
+
+  // Export conditional `dyn_dep:<pub_node>-><trait>::<method>` obligations for
+  // untainted dynamic trait calls so downstream packages implementing the trait
+  // with mutable global effects propagate taint through upstream library callers.
+  let ddr_keys = dyn_dep_roots.keys()
+  let mut dri = 0
+  while dri < ddr_keys.length() {
+    let dmk = ddr_keys[dri]
+    if !tainted.contains(dmk) {
+      let tail = slice_str(dmk, 6, dmk.length())
+      let seen : Map[String, Bool] = Map([(dmk, true)])
+      let dyn_pub_nodes : Map[String, Bool] = Map([])
+      let q : Array[String] = [dmk]
+      let mut qi = 0
+      while qi < q.length() {
+        let cur = q[qi]
+        qi = qi + 1
+        if starts_with_str(cur, "ext:") {
+          let (ext_pkg, ext_ek) = mg_split_first_colon(slice_str(cur, 4, cur.length()))
+          if ext_pkg.length() > 0 && starts_with_str(ext_ek, "i:") {
+            let etail = slice_str(ext_ek, 2, ext_ek.length())
+            let (ty_part, m_part) = mg_split_first_qual(etail)
+            if ty_part.length() > 0 {
+              let tk = "ext_impl_ty:" + ext_pkg + ":" + ty_part
+              if !seen.contains(tk) {
+                seen.set(tk, true)
+                q.push(tk)
+              }
+            }
+            if m_part.length() > 0 {
+              let mk = "mname:" + m_part
+              if !seen.contains(mk) {
+                seen.set(mk, true)
+                q.push(mk)
+              }
+            }
+          } else if ext_pkg.length() > 0 && starts_with_str(ext_ek, "m:") {
+            let etail = slice_str(ext_ek, 2, ext_ek.length())
+            let (_, m_part) = mg_split_first_qual(etail)
+            if m_part.length() > 0 {
+              let mk = "mname:" + m_part
+              if !seen.contains(mk) {
+                seen.set(mk, true)
+                q.push(mk)
+              }
+            }
+          }
+        }
+        match impl_by_key.get(cur) {
+          Some((ctarget, ctrait, mname)) => {
+            let ik = "i:" + ctarget + "::" + mname
+            dyn_pub_nodes.set(ik, true)
+            if !seen.contains(ik) {
+              seen.set(ik, true)
+              q.push(ik)
+            }
+            let itk = "impl_ty:" + ctarget
+            if !seen.contains(itk) {
+              seen.set(itk, true)
+              q.push(itk)
+            }
+            let mnk = "mname:" + mname
+            if !seen.contains(mnk) {
+              seen.set(mnk, true)
+              q.push(mnk)
+            }
+            if ctrait.length() > 0 && ctrait != "@builtin:Eq" {
+              let next_dmk = "dyn_m:" + ctrait + "::" + mname
+              dyn_pub_nodes.set(next_dmk, true)
+              if !seen.contains(next_dmk) {
+                seen.set(next_dmk, true)
+                q.push(next_dmk)
+              }
+            }
+          }
+          None => ()
+        }
+        match method_by_key.get(cur) {
+          Some(mname) => {
+            let mnk = "mname:" + mname
+            if !seen.contains(mnk) {
+              seen.set(mnk, true)
+              q.push(mnk)
+            }
+          }
+          None => ()
+        }
+        match rev_edges.get(cur) {
+          Some(callers) => {
+            let mut ci = 0
+            while ci < callers.length() {
+              let caller = callers[ci]
+              if !seen.contains(caller) {
+                seen.set(caller, true)
+                q.push(caller)
+              }
+              ci = ci + 1
+            }
+          }
+          None => ()
+        }
+      }
+      let sks = seen.keys()
+      let mut si = 0
+      while si < sks.length() {
+        let sk = sks[si]
+        if sk != dmk &&
+        !tainted.contains(sk) &&
+        (pub_nodes.contains(sk) || dyn_pub_nodes.contains(sk)) {
+          tc.mut_global_exports.set("dyn_dep:" + sk + "->" + tail, true)
+        }
+        si = si + 1
+      }
+    }
+    dri = dri + 1
+  }
+
+  if tainted.length() == 0 {
+    return
+  }
+
+  // Enforce at all thread-crossing boundaries in active files.
+  fi = 0
+  while fi < pkg.files.length() {
+    if fi < check_file.length() && !check_file[fi] {
+      fi = fi + 1
+      continue
+    }
+    let f = pkg.files[fi]
+    let mut di = 0
+    while di < f.decls.length() {
+      match f.decls[di] {
+        DFn(fd) => {
+          let sh : Map[String, Int] = Map([])
+          let tl : Map[String, String] = Map([])
+          let mut pi = 0
+          while pi < fd.params.length() {
+            match fd.params[pi].default_expr {
+              Some(dv) => mg_check_boundaries_expr(tc, dv, sh, tainted, tl)
+              None => ()
+            }
+            mg_shadow_push(sh, fd.params[pi].name)
+            pi = pi + 1
+          }
+          mg_check_boundaries_stmts(tc, fd.body, sh, tainted, tl)
+        }
+        DExternFn(ed) if ed.has_body => {
+          let sh : Map[String, Int] = Map([])
+          let tl : Map[String, String] = Map([])
+          let mut pi = 0
+          while pi < ed.params.length() {
+            mg_shadow_push(sh, ed.params[pi].name)
+            pi = pi + 1
+          }
+          mg_check_boundaries_stmts(tc, ed.body, sh, tainted, tl)
+        }
+        DImpl(id) => {
+          let mut mi = 0
+          while mi < id.methods.length() {
+            let md = id.methods[mi]
+            let sh : Map[String, Int] = Map([])
+            let tl : Map[String, String] = Map([])
+            let mut pi = 0
+            while pi < md.params.length() {
+              match md.params[pi].default_expr {
+                Some(dv) => mg_check_boundaries_expr(tc, dv, sh, tainted, tl)
+                None => ()
+              }
+              mg_shadow_push(sh, md.params[pi].name)
+              pi = pi + 1
+            }
+            mg_check_boundaries_stmts(tc, md.body, sh, tainted, tl)
+            mi = mi + 1
+          }
+        }
+        DConst(cd) => {
+          let sh : Map[String, Int] = Map([])
+          let tl : Map[String, String] = Map([])
+          mg_check_boundaries_expr(tc, cd.value, sh, tainted, tl)
+        }
+        DTest(td) => {
+          let sh : Map[String, Int] = Map([])
+          let tl : Map[String, String] = Map([])
+          mg_check_boundaries_stmts(tc, td.body, sh, tainted, tl)
+        }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+}
