@@ -821,10 +821,9 @@ emitblk(Blk *b, E *e)
 }
 
 static void
-emitjtbl(Blk *b, int id0, E *e)
+emitjtbl(Blk *b, int id0, E *e, int emit_table)
 {
-	static int jt0;
-	int jtid = jt0++;
+	int jtid = id0 + b->id;
 	FILE *f = e->f;
 	char *idx_reg, *address_index = rname[R10][SLong];
 	uint32_t jk;
@@ -847,6 +846,8 @@ emitjtbl(Blk *b, int id0, E *e)
 	fprintf(f, "\tmovslq (%%r11,%%%s,4), %%r10\n", address_index);
 	fprintf(f, "\taddq %%r10, %%r11\n");
 	fprintf(f, "\tjmpq *%%r11\n");
+	if (!emit_table)
+		return;
 	if (!T.windows) {
 		if (T.apple)
 			fprintf(f, ".section __TEXT,__const\n");
@@ -958,7 +959,18 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 					e->fsz);
 			fputs("\tret\n", f);
 			break;
-		case Jjmp:
+		case Jjmp: {
+			Blk *ht = qbe_threaded_jtbl_target(b, fn);
+			if (ht) {
+				for (uint hn = 0; hn < ht->nins; hn++) {
+					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
+						continue;
+					emitins(ht->ins[hn], e);
+				}
+				emitjtbl(ht, id0, e, 0);
+				break;
+			}
+		}
 		Jmp:
 			if (b->s1 != b->link)
 				fprintf(f, "\tjmp %sbb%d\n",
@@ -967,7 +979,7 @@ amd64_sysv_emitfn(Fn *fn, FILE *f)
 				lbl = 0;
 			break;
 		case Jjtbl:
-			emitjtbl(b, id0, e);
+			emitjtbl(b, id0, e, 1);
 			break;
 		default:
 			c = b->jmp.type - Jjf;
@@ -1230,7 +1242,18 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 		case Jret0:
 			winabi_epilogue(fn, e);
 			break;
-		case Jjmp:
+		case Jjmp: {
+			Blk *ht = qbe_threaded_jtbl_target(b, fn);
+			if (ht) {
+				for (uint hn = 0; hn < ht->nins; hn++) {
+					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
+						continue;
+					emitins(ht->ins[hn], e);
+				}
+				emitjtbl(ht, id0, e, 0);
+				break;
+			}
+		}
 		Jmp:
 			if (b->s1 != b->link)
 				fprintf(f, "\tjmp %sbb%d\n",
@@ -1239,7 +1262,7 @@ amd64_winabi_emitfn(Fn *fn, FILE *f)
 				lbl = 0;
 			break;
 		case Jjtbl:
-			emitjtbl(b, id0, e);
+			emitjtbl(b, id0, e, 1);
 			break;
 		default:
 			c = b->jmp.type - Jjf;

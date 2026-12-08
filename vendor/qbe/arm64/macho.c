@@ -373,6 +373,11 @@ typedef struct {
 	uint32_t target_bid;
 } JtblFixup;
 
+typedef struct {
+	uint32_t pc_off;
+	uint32_t owner_bid;
+} AdrFixup;
+
 enum {
 	SEC_TEXT = 0,
 	SEC_CONST,
@@ -1005,6 +1010,9 @@ typedef struct {
 	JtblFixup *jtfixups;
 	size_t njtfixups;
 	size_t cap_jtfixups;
+	AdrFixup *adrfixups;
+	size_t nadrfixups;
+	size_t cap_adrfixups;
 	/* ARM64 Windows SEH unwind recording (used only when M.is_coff && win_seh) */
 	UnwOp pro_ops[64];
 	int n_pro_ops;
@@ -1029,6 +1037,20 @@ me_add_jtfixup(ME *e, uint32_t entry_off, uint32_t tbl_base_off, uint32_t target
 	f->entry_off = entry_off;
 	f->tbl_base_off = tbl_base_off;
 	f->target_bid = target_bid;
+}
+
+static void
+me_add_adrfixup(ME *e, uint32_t pc_off, uint32_t owner_bid)
+{
+	if (e->nadrfixups == e->cap_adrfixups) {
+		e->cap_adrfixups = e->cap_adrfixups ? e->cap_adrfixups * 2 : 64;
+		e->adrfixups = realloc(e->adrfixups, e->cap_adrfixups * sizeof *e->adrfixups);
+		if (!e->adrfixups)
+			die("out of memory");
+	}
+	AdrFixup *f = &e->adrfixups[e->nadrfixups++];
+	f->pc_off = pc_off;
+	f->owner_bid = owner_bid;
 }
 
 static void
@@ -2453,6 +2475,47 @@ coff_emit_fn_seh(ME *e, int text_sec)
 	}
 }
 
+static void
+me_emit_jtbl_dispatch(Blk *b, ME *e, int is_owner)
+{
+	uint32_t idx;
+	if (rtype(b->jmp.arg) == RSlot) {
+		Ins li = { .op = Oload, .cls = Kw, .to = TMP(IP0), .arg = { b->jmp.arg, R } };
+		me_emitins(&li, e);
+		idx = greg(IP0);
+	} else {
+		assert(isreg(b->jmp.arg));
+		idx = greg(b->jmp.arg.val);
+	}
+	if (b->njtbl <= 4095) {
+		/* cmp w<idx>, #njtbl (subs wzr, w<idx>, #njtbl) */
+		emit_u32(0x7100001fu | (b->njtbl << 10) | (idx << 5));
+	} else if (b->njtbl <= 65535) {
+		enc_movz(0, 17, (uint16_t)b->njtbl, 0);
+		/* cmp w<idx>, w17 (subs wzr, w<idx>, w17) */
+		emit_u32(0x6b11001fu | (idx << 5));
+	} else {
+		enc_movz(0, 17, (uint16_t)(b->njtbl & 0xffffu), 0);
+		enc_movk(0, 17, (uint16_t)(b->njtbl >> 16), 1);
+		emit_u32(0x6b11001fu | (idx << 5));
+	}
+	/* b.hs <s1> (cond 0x2 = CS/HS) */
+	me_condbr(e, 0x54000002u, b->s1->id);
+	if (is_owner) {
+		/* adr x17, .+16 */
+		emit_u32(0x10000091u);
+	} else {
+		me_add_adrfixup(e, text_pos(), b->id);
+		emit_u32(0x10000011u); /* adr x17, placeholder */
+	}
+	/* ldrsw x16, [x17, w<idx>, uxtw #2] */
+	emit_u32(0xb8a05a30u | (idx << 16));
+	/* add x17, x17, x16 */
+	emit_u32(0x8b100231u);
+	/* br x17 */
+	emit_u32(0xd61f0220u);
+}
+
 static int
 arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 {
@@ -2522,6 +2585,10 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 	}
 
 	uint32_t *blk_off = emalloc((size_t)(fn->nblk + 1) * sizeof *blk_off);
+	uint32_t *jtbl_base = calloc((size_t)(fn->nblk + 1), sizeof *jtbl_base);
+	uint8_t *jtbl_has_base = calloc((size_t)(fn->nblk + 1), sizeof *jtbl_has_base);
+	if (!jtbl_base || !jtbl_has_base)
+		die("out of memory");
 
 	for (Blk *b = fn->start; b; b = b->link) {
 		uint64_t live_out = gpr_out[b->id];
@@ -2839,45 +2906,29 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 			emit_u32(0xd65f03c0u); /* ret */
 			break;
 		}
-		case Jjmp:
+		case Jjmp: {
+			Blk *ht = !far ? qbe_threaded_jtbl_target(b, fn) : 0;
+			if (ht) {
+				for (uint hn = 0; hn < ht->nins; hn++) {
+					if (ht->ins[hn].op == Onop || ht->ins[hn].op == Odbgloc)
+						continue;
+					Ins tmp = ht->ins[hn];
+					me_emitins(&tmp, &e);
+				}
+				me_emit_jtbl_dispatch(ht, &e, 0);
+				break;
+			}
 			if (b->s1 != b->link) {
 				me_add_fixup(&e, text_pos(), b->s1->id, 0x14000000u, 0);
 				emit_u32(0x14000000u); /* b placeholder */
 			}
 			break;
+		}
 		case Jjtbl: {
-			uint32_t idx;
-			if (rtype(b->jmp.arg) == RSlot) {
-				Ins li = { .op = Oload, .cls = Kw, .to = TMP(IP0), .arg = { b->jmp.arg, R } };
-				me_emitins(&li, &e);
-				idx = greg(IP0);
-			} else {
-				assert(isreg(b->jmp.arg));
-				idx = greg(b->jmp.arg.val);
-			}
-			if (b->njtbl <= 4095) {
-				/* cmp w<idx>, #njtbl (subs wzr, w<idx>, #njtbl) */
-				emit_u32(0x7100001fu | (b->njtbl << 10) | (idx << 5));
-			} else if (b->njtbl <= 65535) {
-				enc_movz(0, 17, (uint16_t)b->njtbl, 0);
-				/* cmp w<idx>, w17 (subs wzr, w<idx>, w17) */
-				emit_u32(0x6b11001fu | (idx << 5));
-			} else {
-				enc_movz(0, 17, (uint16_t)(b->njtbl & 0xffffu), 0);
-				enc_movk(0, 17, (uint16_t)(b->njtbl >> 16), 1);
-				emit_u32(0x6b11001fu | (idx << 5));
-			}
-			/* b.hs <s1> (cond 0x2 = CS/HS) */
-			me_condbr(&e, 0x54000002u, b->s1->id);
-			/* adr x17, .+16 */
-			emit_u32(0x10000091u);
-			/* ldrsw x16, [x17, w<idx>, uxtw #2] */
-			emit_u32(0xb8a05a30u | (idx << 16));
-			/* add x17, x17, x16 */
-			emit_u32(0x8b100231u);
-			/* br x17 */
-			emit_u32(0xd61f0220u);
+			me_emit_jtbl_dispatch(b, &e, 1);
 			uint32_t tbl_base = text_pos();
+			jtbl_base[b->id] = tbl_base;
+			jtbl_has_base[b->id] = 1;
 			if (M.obj_fmt == OBJ_ELF && !M.layout_only) {
 				Sec *ts = &M.secs[M.cur_text_sec];
 				if (ts->n_elf_maps + 2 > ts->cap_elf_maps) {
@@ -2938,7 +2989,7 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 		}
 	}
 
-	/* Check if any 19-bit conditional branch exceeds +-1MB before patching */
+	/* Check if any 19-bit conditional branch or 21-bit adr exceeds +-1MB before patching */
 	if (!far) {
 		for (size_t k = 0; k < e.nfixups; k++) {
 			BrFixup *f = &e.fixups[k];
@@ -2946,11 +2997,29 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 				int64_t diff = ((int64_t)blk_off[f->target_bid] - (int64_t)f->pc_off) / 4;
 				if (diff < -262144 || diff > 262143) {
 					free(blk_off);
+					free(jtbl_base);
+					free(jtbl_has_base);
 					free(e.fixups);
 					free(e.jtfixups);
+					free(e.adrfixups);
 					free(e.epi_starts);
 					return 1;
 				}
+			}
+		}
+		for (size_t k = 0; k < e.nadrfixups; k++) {
+			AdrFixup *af = &e.adrfixups[k];
+			assert(jtbl_has_base[af->owner_bid]);
+			int64_t diff = (int64_t)jtbl_base[af->owner_bid] - (int64_t)af->pc_off;
+			if (diff < -1048576 || diff > 1048575) {
+				free(blk_off);
+				free(jtbl_base);
+				free(jtbl_has_base);
+				free(e.fixups);
+				free(e.jtfixups);
+				free(e.adrfixups);
+				free(e.epi_starts);
+				return 1;
 			}
 		}
 	}
@@ -2987,12 +3056,30 @@ arm64_macho_fn1(Fn *fn, int far, uint64_t *gpr_out)
 		code[jf->entry_off + 3] = (uint8_t)((u >> 24) & 0xffu);
 	}
 
+	/* Patch threaded jtbl adr x17 instructions */
+	for (size_t k = 0; k < e.nadrfixups; k++) {
+		AdrFixup *af = &e.adrfixups[k];
+		assert(jtbl_has_base[af->owner_bid]);
+		int64_t diff = (int64_t)jtbl_base[af->owner_bid] - (int64_t)af->pc_off;
+		if (diff < -1048576 || diff > 1048575)
+			die("macho: threaded jtbl adr out of 1MB range in %s", fn->name);
+		uint32_t imm = (uint32_t)diff;
+		uint32_t insn = 0x10000011u | ((imm & 3u) << 29) | (((imm >> 2) & 0x7ffffu) << 5);
+		code[af->pc_off + 0] = (uint8_t)(insn & 0xffu);
+		code[af->pc_off + 1] = (uint8_t)((insn >> 8) & 0xffu);
+		code[af->pc_off + 2] = (uint8_t)((insn >> 16) & 0xffu);
+		code[af->pc_off + 3] = (uint8_t)((insn >> 24) & 0xffu);
+	}
+
 	if (M.obj_fmt == OBJ_COFF && win_seh)
 		coff_emit_fn_seh(&e, M.cur_text_sec);
 
 	free(blk_off);
+	free(jtbl_base);
+	free(jtbl_has_base);
 	free(e.fixups);
 	free(e.jtfixups);
+	free(e.adrfixups);
 	free(e.epi_starts);
 	return 0;
 }
