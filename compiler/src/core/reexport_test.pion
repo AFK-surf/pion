@@ -347,3 +347,39 @@ test "pub use: .pionsig records the imported package path; stub aliases never co
   let two = rx_t_check("f", "import \"pkg_b\" as dep\npub use dep::shared\n", imp)
   assert_true(emit_pionsig(one.pkg) != emit_pionsig(two.pkg), "alias retarget changes .pionsig")
 }
+
+///|
+test "pub use: sibling file resolves re-exported symbols via package-level import alias" {
+  let pa = rx_t_check("pkg_a", "pub struct Boxed { pub v : Int }\npub fn f() -> Int { 7 }\npub const K : Int = 5\n", [])
+  let pb = rx_t_check(
+    "pkg_b",
+    "import \"pkg_a\"\npub use pkg_a::Boxed\npub use pkg_a::f\npub use pkg_a::K\n",
+    [imported_pkg_new("pkg_a", pa.tc)],
+  )
+  assert_true(pb.diagnostics.length() == 0, check_result_to_json(pb.diagnostics))
+  let imp = [imported_pkg_new("pkg_a", pa.tc), imported_pkg_new("pkg_b", pb.tc)]
+  let srcs = [
+    "import \"pkg_b\" as b\npub fn g() -> Int { b::f() }\n",
+    // Sibling file does not repeat `import "pkg_b" as b`, matching normal `pub fn` package-level alias rules.
+    "pub fn h(x : b::Boxed) -> Int { b::f() + x.v + b::K }\n",
+  ]
+  let pc = check_source_files_with_imports("pkg_c", ["c1.pion", "c2.pion"], srcs, imp, true)
+  assert_true(pc.diagnostics.length() == 0, check_result_to_json(pc.diagnostics))
+  // File-local alias prevents fallback to a sibling file's re-exporting alias:
+  // put `plain` BEFORE `pkg_b` so package-level `tc.import_aliases["b"]` points
+  // at `pkg_b`; `a1.pion` must NOT silently rewrite `b::f()` to `pkg_a::f`.
+  let plain = rx_t_check("plain", "pub fn only_plain() -> Int { 1 }\n", [])
+  let imp2 = [
+    imported_pkg_new("pkg_a", pa.tc),
+    imported_pkg_new("pkg_b", pb.tc),
+    imported_pkg_new("plain", plain.tc),
+  ]
+  let srcs2 = [
+    "import \"plain\" as b\npub fn s() -> Int { b::f() }\n",
+    "import \"pkg_b\" as b\npub fn g() -> Int { b::f() }\n",
+  ]
+  let pc2 = check_source_files_with_imports("pkg_c2", ["a1.pion", "a2.pion"], srcs2, imp2, true)
+  assert_true(pc2.diagnostics.length() > 0, "a1.pion must not fall back to sibling pkg_b re-export")
+  assert_true(pc2.pkg.files[0].src_decls.length() == 0, "a1.pion must have zero re-export rewrites")
+  assert_true(pc2.pkg.files[1].src_decls.length() > 0, "a2.pion must still rewrite its own pkg_b re-export")
+}
