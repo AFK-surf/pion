@@ -227,7 +227,7 @@ let CONST_CLO : () -> String = make_const_clo("k_" + (5 + 6).to_string())
 
 let CONST_SV : StrView = ("const_sv_" + (7 + 8).to_string()).as_view()
 
-let CONST_BV : BytesView = ("const_bv_" + (9 + 10).to_string()).to_bytes().as_view()
+let CONST_BV : ImmBytesView = ("const_bv_" + (9 + 10).to_string()).to_bytes().to_imm().as_view()
 
 fn main(w : World) -> Unit {
   // 1. Struct -> closure -> nested closure -> struct -> String across 2 hops of spawn

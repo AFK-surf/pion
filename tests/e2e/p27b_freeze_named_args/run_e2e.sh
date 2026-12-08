@@ -120,6 +120,7 @@ fn main(world : World) -> Unit {
   n3.children.push(n1)
   n1.parent = Some(n3)
   GLOBAL_DOM.push(n1)
+  debug_assert(GLOBAL_DOM[1].children[0].children[0].id == 303, "bug5 GLOBAL_DOM 3-node cycle")
   let mx : Mutex[DomNode] = Mutex::new(n1)
   mx.with_lock(fn(locked_root : DomNode) -> Unit {
     debug_assert(locked_root.children[0].children[0].id == 303, "bug5 Mutex 3-node cycle")
@@ -129,10 +130,12 @@ fn main(world : World) -> Unit {
     let mut t = 0
     while t < 4 {
       spawn(s, fn() -> Unit {
-        let root = GLOBAL_DOM[1]
-        let c = root.children[0].children[0]
-        let back_id = c.children[0].id
-        let _ = acc.fetch_add(c.id + back_id)
+        let sum = mx.with_lock(fn(root : DomNode) -> Int {
+          let c = root.children[0].children[0]
+          let back_id = c.children[0].id
+          c.id + back_id
+        })
+        let _ = acc.fetch_add(sum)
       })
       t = t + 1
     }

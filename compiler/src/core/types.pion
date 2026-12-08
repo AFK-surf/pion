@@ -915,6 +915,16 @@ pub struct TypeChecker {
   mut eq_cache_stamp : Int
   eq_comparable_cache : Map[String, Bool]
   eq_expansive_cache : Map[String, Bool]
+  /// Public consts/fns/methods/impls that transitively access a mutable top-level `!Send` global.
+  mut_global_exports : Map[String, Bool]
+  /// Lightweight side tables for `mut_global` concurrency analysis (independent of `record_pir_tys`).
+  mut track_mg_tys : Bool
+  mg_non_send_spans : Map[Int64, Bool]
+  mg_boundaries : Map[Int64, Int]
+  dyn_method_calls : Map[Int64, String]
+  tparam_trait_calls : Map[Int64, String]
+  mg_tp_obligs : Map[String, Array[String]]
+  mg_tp_inst_tys : Array[Ty]
 }
 
 ///|
@@ -18592,7 +18602,7 @@ fn tc_record_arg_order(
   raw_indices : Array[Int],
   n_args : Int,
 ) -> Unit {
-  if !env.in_verify && !env.record_pir_tys {
+  if !env.in_verify && !env.record_pir_tys && !(tc.track_mg_tys && use_named) {
     return
   }
   let order : Array[Int] = if use_named {
@@ -18671,12 +18681,14 @@ fn tc_record_call(
   tparams : Array[String],
   subst : Map[String, Ty],
 ) -> Unit {
-  if !env.in_verify && !tc.record_analyze && !env.record_pir_tys {
+  if !env.in_verify && !tc.record_analyze && !env.record_pir_tys && !(tc.track_mg_tys && tparams.length() > 0) {
     return
   }
   let k = span_idx_intern_base(tc.span_idx, sp)
-  tc.call_targets.set(k, target)
-  if (env.in_verify || env.record_pir_tys) && tparams.length() > 0 {
+  if env.in_verify || tc.record_analyze || env.record_pir_tys {
+    tc.call_targets.set(k, target)
+  }
+  if (env.in_verify || env.record_pir_tys || tc.track_mg_tys) && tparams.length() > 0 {
     let targs : Array[Ty] = []
     let mut i = 0
     while i < tparams.length() {
@@ -19421,11 +19433,13 @@ fn tc_refine_relay(
   tc_check_type_bounds(tc, env, cf.decl, fresh, call_sp, cf.is_imported)
   tc_push_eq_uses(tc, env, cf.decl, cf.decl.name, fresh, call_sp)
   tc.let_infer.set(key, TTuple(targs))
-  if tc.record_analyze || env.in_verify || env.record_pir_tys {
+  if tc.record_analyze || env.in_verify || env.record_pir_tys || tc.track_mg_tys {
     let ck = span_idx_intern_base(tc.span_idx, call_sp)
     tc.call_type_args.set(ck, targs)
-    let rty = subst_ty(cf.ret_ty, cs)
-    if !ty_has_unresolved(rty) { tc.expr_tys.set(ck, rty) }
+    if tc.record_analyze || env.in_verify || env.record_pir_tys {
+      let rty = subst_ty(cf.ret_ty, cs)
+      if !ty_has_unresolved(rty) { tc.expr_tys.set(ck, rty) }
+    }
   }
   // Bind arguments to parameters exactly like the call did (named, optional
   // `v=x` wrapped as `Some(x)`, positional skipping labelled params); no
@@ -20809,7 +20823,7 @@ fn resolve_into_conversion_impl(
                       tier1.push(IntoCandidate::{
                         conv: IntoConv::{
                           kind: 2,
-                          qual: "",
+                          qual: src_base,
                           name: mname,
                           target_ty: cand_target,
                         },
@@ -25376,6 +25390,12 @@ fn check_method_call(
       }
       if method_name == "contains" || method_name == "index_of" {
         let is_iof = method_name == "index_of"
+        if !ty_has_unresolved(elem) {
+          match elem {
+            TError | TNever => ()
+            _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, elem)
+          }
+        }
         if !ty_has_unresolved(elem) && env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
           let tps : Array[String] = []
           collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
@@ -25544,6 +25564,12 @@ fn check_method_call(
       }
       if method_name == "contains" || method_name == "index_of" {
         let is_iof = method_name == "index_of"
+        if !ty_has_unresolved(elem) {
+          match elem {
+            TError | TNever => ()
+            _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, elem)
+          }
+        }
         if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
           let tps : Array[String] = []
           collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
@@ -25777,6 +25803,12 @@ fn check_method_call(
       }
       if method_name == "contains" || method_name == "index_of" {
         let is_iof = method_name == "index_of"
+        if !ty_has_unresolved(elem) {
+          match elem {
+            TError | TNever => ()
+            _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, elem)
+          }
+        }
         if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
           let tps : Array[String] = []
           collect_eq_tparams_in_ty(tc, elem, tps, Map([]))
@@ -25894,6 +25926,9 @@ fn check_method_call(
     }
     TChannel(elem) => {
       if method_name == "send" {
+        if tc.track_mg_tys {
+          tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp), 1)
+        }
         if args.length() != 1 {
           tc_err(
             tc,
@@ -26060,6 +26095,12 @@ fn check_method_call(
         return elem
       }
       if method_name == "set" || method_name == "unlock" {
+        if tc.track_mg_tys {
+          tc.mg_boundaries.set(
+            span_idx_intern_base(tc.span_idx, sp),
+            if method_name == "set" { 2 } else { 3 },
+          )
+        }
         // `m.unlock(v)` stores `v` and releases the lock in one step, so it is
         // checked exactly like `m.set(v)`.
         let want = if method_name == "set" { 1 } else { args.length() }
@@ -26865,6 +26906,12 @@ fn check_method_call(
           while mi < tinfo.methods.length() {
             let tm = tinfo.methods[mi]
             if tm.name == method_name {
+              if tc.track_mg_tys {
+                tc.dyn_method_calls.set(
+                  span_idx_intern_base(tc.span_idx, sp),
+                  canon_trait_name(tc, tname) + "::" + method_name,
+                )
+              }
               let want_args = if tm.param_tys.length() > 0 {
                 tm.param_tys.length() - 1
               } else {
@@ -26988,10 +27035,10 @@ fn check_method_call(
                       }
                       ai = ai + 1
                     }
-                    tc.resolved_trait_methods.set(
-                      span_idx_intern_base(tc.span_idx, sp),
-                      canon_trait_name(tc, bound_traits[bi]),
-                    )
+                    let c_bound_tr = canon_trait_name(tc, bound_traits[bi])
+                    let sp_base = span_idx_intern_base(tc.span_idx, sp)
+                    tc.resolved_trait_methods.set(sp_base, c_bound_tr)
+                    tc.tparam_trait_calls.set(sp_base, tp_name + "|" + c_bound_tr + "::" + method_name)
                     if env.in_verify || tc.record_analyze || env.record_pir_tys {
                       tc.call_targets.set(
                         span_idx_intern_base(tc.span_idx, sp),
@@ -29164,6 +29211,9 @@ fn check_expr(
     tc.expr_tys.set(span_idx_intern_base(tc.span_idx, expr_span(expr)), rec_ty)
     tc_record_fallback_target(tc, env, expr)
   }
+  if tc.track_mg_tys && !is_send_ty_quick(tc, ty) {
+    tc.mg_non_send_spans.set(span_idx_intern_base(tc.span_idx, expr_span(expr)), true)
+  }
   if tc.record_types {
     match expr {
       EMethodCall(_, _, _, msp) =>
@@ -30092,6 +30142,9 @@ fn check_expr_inner(
               )
               TError
             }
+          }
+          if tc.track_mg_tys && !is_send_ty_quick(tc, ty) {
+            tc.mg_non_send_spans.set(span_idx_intern_base(tc.span_idx, isp), true)
           }
           ty
         }
@@ -31763,6 +31816,9 @@ fn check_expr_inner(
             return chan_ty
           }
           if qual == "Mutex" && mem == "new" {
+            if tc.track_mg_tys {
+              tc.mg_boundaries.set(span_idx_intern_base(tc.span_idx, sp), 4)
+            }
             let had_named = check_builtin_no_named_args(tc, env, args, "Mutex::new")
             let exp_inner : Option[Ty] = match expected {
               Some(TMutex(e)) => Some(e)
@@ -34886,6 +34942,14 @@ fn check_package_with_imports_mapped_plan_qt(
     eq_cache_stamp: -1,
     eq_comparable_cache: Map([]),
     eq_expansive_cache: Map([]),
+    mut_global_exports: if is_stub { parse_mut_global_marks(pkg.files[0].stub_mut_globals) } else { Map([]) },
+    track_mg_tys: !is_stub,
+    mg_non_send_spans: Map([]),
+    mg_boundaries: Map([]),
+    dyn_method_calls: Map([]),
+    tparam_trait_calls: Map([]),
+    mg_tp_obligs: Map([]),
+    mg_tp_inst_tys: [],
   }
 
   let mut ipi = 0
@@ -36990,6 +37054,9 @@ fn check_package_with_imports_mapped_plan_qt(
   resolve_pending_gcalls(tc)
   resolve_unres_closures(tc)
   resolve_eq_uses(tc)
+  if !is_stub {
+    tc_check_mut_globals_concurrency(pkg, tc, check_file)
+  }
   // Verify that generic built-in `impl Eq` bodies do not compare unbounded type parameters.
   fi = 0
   while fi < pkg.files.length() {

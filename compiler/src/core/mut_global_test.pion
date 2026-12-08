@@ -1,0 +1,1184 @@
+///|
+fn mg_test_has_not_send(diags : Array[Diagnostic]) -> Bool {
+  let mut i = 0
+  while i < diags.length() {
+    if diags[i].code == "E_NOT_SEND" {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
+test "issue 511: reject direct and transitive mutable top-level let access from spawn" {
+  // 1. Direct mutation inside spawn
+  let s1 =
+  #|let G : Array[Int] = []
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { G.push(1) })
+  #|  })
+  #|  0
+  #|}
+  let (ok1, j1, d1) = check_one(s1)
+  assert_true(!ok1 && mg_test_has_not_send(d1), "direct spawn G.push must fail E_NOT_SEND: " + j1)
+
+  // 2. 1-hop helper function
+  let s2 =
+  #|let G : Array[Int] = []
+  #|fn add(i : Int) -> Unit { G.push(i) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { add(1) })
+  #|  })
+  #|  0
+  #|}
+  let (ok2, j2, d2) = check_one(s2)
+  assert_true(!ok2 && mg_test_has_not_send(d2), "1-hop helper add() must fail E_NOT_SEND: " + j2)
+
+  // 3. Passing top-level function directly: spawn(s, work)
+  let s3 =
+  #|let G : Array[Int] = []
+  #|fn work() -> Unit { G.push(1) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, work)
+  #|  })
+  #|  0
+  #|}
+  let (ok3, j3, d3) = check_one(s3)
+  assert_true(!ok3 && mg_test_has_not_send(d3), "spawn(s, work) must fail E_NOT_SEND: " + j3)
+
+  // 4a. Local closure capturing G (including with `move f`)
+  let s4a =
+  #|let G : Array[Int] = []
+  #|pub fn main(w : World) -> Int {
+  #|  let f = fn() -> Unit { G.push(1) }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, move f)
+  #|  })
+  #|  0
+  #|}
+  let (ok4a, j4a, d4a) = check_one(s4a)
+  assert_true(!ok4a && mg_test_has_not_send(d4a), "spawn(s, move f) must fail E_NOT_SEND: " + j4a)
+
+  // 4b. Top-level closure `let ADD = fn(i) { G.push(i) }`
+  let s4b =
+  #|let G : Array[Int] = []
+  #|let ADD : (Int) -> Unit = fn(i : Int) -> Unit { G.push(i) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { ADD(1) })
+  #|  })
+  #|  0
+  #|}
+  let (ok4b, j4b, d4b) = check_one(s4b)
+  assert_true(!ok4b && mg_test_has_not_send(d4b), "top-level closure ADD must fail E_NOT_SEND: " + j4b)
+
+  // 5. Returning a mutable top-level struct from a helper and calling a mutating method
+  let s5 =
+  #|struct Box { mut n : Int }
+  #|fn Box::bump(self : Box) -> Unit { self.n = self.n + 1 }
+  #|let GB : Box = Box::{ n: 0 }
+  #|fn get_box() -> Box { GB }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { get_box().bump() })
+  #|  })
+  #|  0
+  #|}
+  let (ok5, j5, d5) = check_one(s5)
+  assert_true(!ok5 && mg_test_has_not_send(d5), "get_box().bump() must fail E_NOT_SEND: " + j5)
+
+  // 6. Main mutates G while spawn only reads G (reader/writer race)
+  let s6 =
+  #|let G : Array[Int] = [1, 2]
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = G.length() })
+  #|    G.push(3)
+  #|  })
+  #|  0
+  #|}
+  let (ok6, j6, d6) = check_one(s6)
+  assert_true(!ok6 && mg_test_has_not_send(d6), "main writes + spawn reads G must fail E_NOT_SEND: " + j6)
+
+  // 7. Shipping a closure that touches G over Channel::send or into Mutex::new
+  let s7 =
+  #|let G : Array[Int] = []
+  #|pub fn main() -> Int {
+  #|  let ch : Channel[() -> Unit] = Channel::new(1)
+  #|  let f = fn() -> Unit { G.push(1) }
+  #|  let _ = ch.send(move f)
+  #|  let _ = Mutex::new(fn() -> Unit { G.push(2) })
+  #|  0
+  #|}
+  let (ok7, j7, d7) = check_one(s7)
+  let mut ns7 = 0
+  let mut i = 0
+  while i < d7.length() {
+    if d7[i].code == "E_NOT_SEND" { ns7 = ns7 + 1 }
+    i = i + 1
+  }
+  assert_true(!ok7 && ns7 >= 2, "Channel::send and Mutex::new of tainted closure must fail E_NOT_SEND: " + j7)
+}
+
+///|
+test "issue 511: allow safe patterns (single-thread, read-only LUT, Send globals, eager Send values)" {
+  let ok_src =
+  #|let ST_ONLY : Array[Int] = []
+  #|let LUT : FixedArray[Int] = [10, 20, 30]
+  #|let SAFE_IMM : ImmArray[Int] = [1, 2, 3]
+  #|let SAFE_MU : Mutex[Array[Int]] = Mutex::new([])
+  #|let SAFE_ATOM : AtomicInt = AtomicInt::new(0)
+  #|fn use_st() -> Unit { ST_ONLY.push(1) }
+  #|fn lookup(i : Int) -> Int { LUT[i] + LUT.length() }
+  #|pub fn main(w : World) -> Int {
+  #|  use_st()
+  #|  let snap_len : Int = ST_ONLY.length()
+  #|  let local_copy = [ST_ONLY[0]]
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit {
+  #|      let _ = lookup(1) + SAFE_IMM[0] + snap_len + SAFE_ATOM.load()
+  #|      SAFE_MU.with_lock(fn(xs : Array[Int]) -> Unit { xs.push(1) })
+  #|      let lc = move local_copy
+  #|      lc.push(9)
+  #|    })
+  #|  })
+  #|  0
+  #|}
+  let (ok, j, _) = check_one(ok_src)
+  assert_true(ok, "safe single-threaded, read-only LUT, Mutex/Atomic/ImmArray, and eager Send capture should pass: " + j)
+}
+
+///|
+test "issue 511: cross-package taint persists across cold source and warm .pionstub" {
+  let dep_src =
+  #|let G : Array[Int] = []
+  #|pub fn record(x : Int) -> Unit { G.push(x) }
+  #|pub fn pure_add(x : Int) -> Int { x + 1 }
+  #|pub fn helper_a() -> Unit { () }
+  #|pub fn helper_b() -> Unit { () }
+  #|pub fn helper_c() -> Unit { () }
+  let dep_cr = check_source_files_with_imports("dep", ["dep.pion"], [dep_src], [], true)
+  assert_true(dep_cr.diagnostics.length() == 0, "dep should typecheck cleanly")
+  assert_true(dep_cr.tc.mut_global_exports.contains("f:record"), "dep must export f:record as tainted")
+  assert_true(!dep_cr.tc.mut_global_exports.contains("f:pure_add"), "dep must not taint pure_add")
+
+  // Verify cold source imported package rejects spawn calling dep::record and accepts dep::pure_add
+  let app_bad_src =
+  #|import "dep"
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { dep::record(1) })
+  #|  })
+  #|  0
+  #|}
+  let app_ok_src =
+  #|import "dep"
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = dep::pure_add(1) })
+  #|  })
+  #|  0
+  #|}
+  let ip_cold = ImportedPkg::{ name: "dep", tc: dep_cr.tc }
+  let cr_bad_cold = check_source_files_with_imports("app", ["app.pion"], [app_bad_src], [ip_cold], true)
+  assert_true(mg_test_has_not_send(cr_bad_cold.diagnostics), "cold xpkg dep::record in spawn must fail E_NOT_SEND")
+  let cr_ok_cold = check_source_files_with_imports("app", ["app.pion"], [app_ok_src], [ip_cold], true)
+  assert_true(cr_ok_cold.diagnostics.length() == 0, "cold xpkg dep::pure_add in spawn must pass")
+
+  // Verify warm .pionstub round-trip preserves exact same taint
+  let stub_txt = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  assert_true(str_contains(stub_txt, "// @pion-mut-global f:record"), "stub must persist mut-global marker: " + stub_txt)
+  let stub_cr = check_source_files_with_imports("dep", ["dep.pionstub"], [stub_txt], [], true)
+  assert_true(stub_cr.tc.mut_global_exports.contains("f:record"), "stub tc must restore mut_global_exports")
+  let ip_stub = ImportedPkg::{ name: "dep", tc: stub_cr.tc }
+  let cr_bad_stub = check_source_files_with_imports("app", ["app.pion"], [app_bad_src], [ip_stub], true)
+  assert_true(mg_test_has_not_send(cr_bad_stub.diagnostics), "warm stub xpkg dep::record in spawn must fail E_NOT_SEND")
+  let cr_ok_stub = check_source_files_with_imports("app", ["app.pion"], [app_ok_src], [ip_stub], true)
+  assert_true(cr_ok_stub.diagnostics.length() == 0, "warm stub xpkg dep::pure_add in spawn must pass")
+}
+
+///|
+test "issue 511: trait-bounded generic calls and Mutex::set reject tainted impls/closures without false positives on unconstrained generics" {
+  let bad_tr =
+  #|let G : Array[Int] = []
+  #|trait Worker { fn run(self) -> Unit }
+  #|struct Bad { x : Int }
+  #|impl Worker for Bad { fn run(self) -> Unit { G.push(self.x) } }
+  #|fn go[W : Worker](w : W) -> Unit { w.run() }
+  #|pub fn main(w : World) -> Int {
+  #|  let b = Bad::{ x: 7 }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { go(b) })
+  #|  })
+  #|  0
+  #|}
+  let (ok_tr, j_tr, d_tr) = check_one(bad_tr)
+  assert_true(!ok_tr && mg_test_has_not_send(d_tr), "trait-bounded go(b) in spawn must fail E_NOT_SEND: " + j_tr)
+
+  let ok_unbounded =
+  #|let G : Array[Int] = []
+  #|trait Worker { fn run(self) -> Unit }
+  #|struct Bad { x : Int }
+  #|impl Worker for Bad { fn run(self) -> Unit { G.push(self.x) } }
+  #|fn id[T](x : T) -> T { x }
+  #|pub fn main(w : World) -> Int {
+  #|  let b = Bad::{ x: 7 }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = id(b) })
+  #|  })
+  #|  0
+  #|}
+  let (ok_ub, j_ub, _) = check_one(ok_unbounded)
+  assert_true(ok_ub, "unbounded generic id(b) in spawn must not false-positive: " + j_ub)
+
+  let bad_mset =
+  #|let G : Array[Int] = []
+  #|pub fn main() -> Int {
+  #|  let m : Mutex[() -> Unit] = Mutex::new(fn() -> Unit { () })
+  #|  m.set(fn() -> Unit { G.push(1) })
+  #|  0
+  #|}
+  let (ok_ms, j_ms, d_ms) = check_one(bad_mset)
+  assert_true(!ok_ms && mg_test_has_not_send(d_ms), "Mutex::set of tainted closure must fail E_NOT_SEND: " + j_ms)
+}
+
+///|
+test "issue 511: custom Eq, Array::contains/index_of, default param omission, pionsig invalidation, and reverse chain" {
+  // Custom impl Eq for Item via ==, !=, nested struct, generic eq_tparams, and Array::contains
+  let bad_eq_direct =
+  #|let LOG : Array[Int] = []
+  #|struct Item { x : Int }
+  #|impl Eq for Item { fn equal(self : Item, other : Item) -> Bool { LOG.push(self.x); self.x == other.x } }
+  #|pub fn cmp_items(a : Item, b : Item) -> Bool { a == b }
+  #|pub fn main(w : World) -> Int {
+  #|  let a = Item::{ x: 1 }
+  #|  let b = Item::{ x: 2 }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = cmp_items(a, b) })
+  #|  })
+  #|  0
+  #|}
+  let (ok_eq1, j_eq1, d_eq1) = check_one(bad_eq_direct)
+  assert_true(!ok_eq1 && mg_test_has_not_send(d_eq1), "custom Eq via helper == in spawn must fail E_NOT_SEND: " + j_eq1)
+
+  let bad_eq_nested =
+  #|let LOG : Array[Int] = []
+  #|struct Item { x : Int }
+  #|impl Eq for Item { fn equal(self : Item, other : Item) -> Bool { LOG.push(self.x); self.x == other.x } }
+  #|#derive(Eq)
+  #|struct Outer { item : Item }
+  #|pub fn main(w : World) -> Int {
+  #|  let a = Outer::{ item: Item::{ x: 1 } }
+  #|  let b = Outer::{ item: Item::{ x: 1 } }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = a != b })
+  #|  })
+  #|  0
+  #|}
+  let (ok_eq2, j_eq2, d_eq2) = check_one(bad_eq_nested)
+  assert_true(!ok_eq2 && mg_test_has_not_send(d_eq2), "nested struct custom Eq != in spawn must fail E_NOT_SEND: " + j_eq2)
+
+  let bad_eq_generic =
+  #|let LOG : Array[Int] = []
+  #|struct Item { x : Int }
+  #|impl Eq for Item { fn equal(self : Item, other : Item) -> Bool { LOG.push(self.x); self.x == other.x } }
+  #|fn same[T](a : T, b : T) -> Bool { a == b }
+  #|pub fn main(w : World) -> Int {
+  #|  let a = Item::{ x: 1 }
+  #|  let b = Item::{ x: 1 }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = same(a, b) })
+  #|  })
+  #|  0
+  #|}
+  let (ok_eq3, j_eq3, d_eq3) = check_one(bad_eq_generic)
+  assert_true(!ok_eq3 && mg_test_has_not_send(d_eq3), "generic eq_tparams same(a, b) in spawn must fail E_NOT_SEND: " + j_eq3)
+
+  let bad_eq_contains =
+  #|let LOG : Array[Int] = []
+  #|struct Item { x : Int }
+  #|impl Eq for Item { fn equal(self : Item, other : Item) -> Bool { LOG.push(self.x); self.x == other.x } }
+  #|pub fn main(w : World) -> Int {
+  #|  let xs = [Item::{ x: 1 }].to_imm()
+  #|  let k = Item::{ x: 1 }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = xs.contains(k) })
+  #|  })
+  #|  0
+  #|}
+  let (ok_eq4, j_eq4, d_eq4) = check_one(bad_eq_contains)
+  assert_true(!ok_eq4 && mg_test_has_not_send(d_eq4), "ImmArray::contains on custom Eq in spawn must fail E_NOT_SEND: " + j_eq4)
+
+  // Default parameter expression: explicit argument passes; omitted argument fails
+  let ok_def_explicit =
+  #|let G : Array[Int] = []
+  #|fn pick(x~ : Int = G.length()) -> Int { x }
+  #|pub fn main(w : World) -> Int {
+  #|  G.push(1)
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = pick(x=7) })
+  #|  })
+  #|  0
+  #|}
+  let (ok_de, j_de, _) = check_one(ok_def_explicit)
+  assert_true(ok_de, "explicit arg bypassing tainted default expr must pass: " + j_de)
+
+  let bad_def_omitted =
+  #|let G : Array[Int] = []
+  #|fn pick(x~ : Int = G.length()) -> Int { x }
+  #|pub fn main(w : World) -> Int {
+  #|  G.push(1)
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = pick() })
+  #|  })
+  #|  0
+  #|}
+  let (ok_do, j_do, d_do) = check_one(bad_def_omitted)
+  assert_true(!ok_do && mg_test_has_not_send(d_do), "omitted tainted default expr in spawn must fail E_NOT_SEND: " + j_do)
+
+  // emit_pionsig_tc changes when body mut-global effect changes and round-trips via parse_pionsig
+  let clean_lib =
+  #|let G : Array[Int] = []
+  #|pub fn count() -> Int { 1 }
+  let dirty_lib =
+  #|let G : Array[Int] = []
+  #|pub fn count() -> Int { G.push(1); G.length() }
+  let cr_clean = check_source_files_with_imports("lib", ["lib.pion"], [clean_lib], [], true)
+  let cr_dirty = check_source_files_with_imports("lib", ["lib.pion"], [dirty_lib], [], true)
+  let sig_clean = emit_pionsig_tc(cr_clean.pkg, cr_clean.tc)
+  let sig_dirty = emit_pionsig_tc(cr_dirty.pkg, cr_dirty.tc)
+  assert_true(sig_clean != sig_dirty, "emit_pionsig_tc must differ when mut-global effect changes")
+  assert_true(str_contains(sig_dirty, "// @pion-mut-global f:count"), "dirty pionsig must contain marker")
+  match parse_pionsig(sig_dirty) {
+    Ok(_) => ()
+    Err(e) => assert_true(false, "parse_pionsig must accept mut-global marker: " + e)
+  }
+
+  // Reverse-ordered chain propagates via worklist
+  let rev_chain =
+  #|let G : Array[Int] = []
+  #|fn f0() -> Int { f1() }
+  #|fn f1() -> Int { f2() }
+  #|fn f2() -> Int { f3() }
+  #|fn f3() -> Int { f4() }
+  #|fn f4() -> Int { f5() }
+  #|fn f5() -> Int { G.push(1); G.length() }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = f0() })
+  #|  })
+  #|  0
+  #|}
+  let (ok_rc, j_rc, d_rc) = check_one(rev_chain)
+  assert_true(!ok_rc && mg_test_has_not_send(d_rc), "reverse-order call chain must fail E_NOT_SEND: " + j_rc)
+
+  // `?` instance #into conversion on Result error type must propagate effect
+  let bad_try_into =
+  #|let LOG : Array[Int] = []
+  #|struct ErrA { code : Int }
+  #|struct ErrB { code : Int }
+  #|#into
+  #|fn ErrA::to_b(self : ErrA) -> ErrB { LOG.push(self.code); ErrB::{ code: self.code } }
+  #|fn step() -> Result[Int, ErrA] { Err(ErrA::{ code: 1 }) }
+  #|pub fn wrap_try() -> Result[Int, ErrB] { let v = step()?; Ok(v) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = wrap_try() })
+  #|  })
+  #|  0
+  #|}
+  let (ok_ti, j_ti, d_ti) = check_one(bad_try_into)
+  assert_true(!ok_ti && mg_test_has_not_send(d_ti), "`?` instance #into conversion in spawn must fail E_NOT_SEND: " + j_ti)
+
+  // Deeply nested derived Eq (>32 layers) must still propagate inner custom Eq effect
+  let sb_deep = StringBuilder()
+  sb_deep.write_string("let LOG : Array[Int] = []\n")
+  sb_deep.write_string("struct Leaf { x : Int }\n")
+  sb_deep.write_string("impl Eq for Leaf { fn equal(self : Leaf, other : Leaf) -> Bool { LOG.push(self.x); self.x == other.x } }\n")
+  let mut di = 0
+  while di < 36 {
+    let prev = if di == 0 { "Leaf" } else { "Wrap" + (di - 1).to_string() }
+    sb_deep.write_string("#derive(Eq)\nstruct Wrap" + di.to_string() + " { v : " + prev + " }\n")
+    di = di + 1
+  }
+  sb_deep.write_string("pub fn cmp35(a : Wrap35, b : Wrap35) -> Bool { a == b }\n")
+  let cr_deep = check_source_files_with_imports("deep", ["deep.pion"], [sb_deep.to_string()], [], true)
+  assert_true(cr_deep.diagnostics.length() == 0, "deep derive Eq lib must check cleanly")
+  assert_true(cr_deep.tc.mut_global_exports.contains("f:cmp35"), "36-layer nested derive Eq must still export f:cmp35 effect")
+
+  // Outer explicit `impl Eq` that ignores inner custom-Eq field must NOT false-positive
+  let ok_outer_eq =
+  #|let LOG : Array[Int] = []
+  #|struct Inner { x : Int }
+  #|impl Eq for Inner { fn equal(self : Inner, other : Inner) -> Bool { LOG.push(self.x); self.x == other.x } }
+  #|struct Outer { id : Int, inner : Inner }
+  #|impl Eq for Outer { fn equal(self : Outer, other : Outer) -> Bool { self.id == other.id } }
+  #|pub fn cmp_outer(a : Outer, b : Outer) -> Bool { a == b }
+  #|pub fn main(w : World) -> Int {
+  #|  let a = Outer::{ id: 1, inner: Inner::{ x: 10 } }
+  #|  let b = Outer::{ id: 1, inner: Inner::{ x: 20 } }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = cmp_outer(a, b) })
+  #|  })
+  #|  0
+  #|}
+  let (ok_oe, j_oe, _) = check_one(ok_outer_eq)
+  assert_true(ok_oe, "outer custom Eq ignoring inner custom Eq field must not false-positive: " + j_oe)
+
+  // Real check-mode (`record_pir_tys == false`): `?` instance `#into`, `Channel::send`,
+  // generic custom `Eq`, `dyn Trait` dispatch, and expansive recursive cycle termination!
+  let cr_try_nopir = check_source_files_with_imports("t_try", ["t.pion"], [bad_try_into], [], false)
+  assert_true(mg_test_has_not_send(cr_try_nopir.diagnostics), "`?` instance #into must fail E_NOT_SEND even when record_pir_tys == false")
+
+  let gen_eq_src =
+  #|let LOG : Array[Int] = []
+  #|struct Leaf { x : Int }
+  #|impl Eq for Leaf { fn equal(self : Leaf, other : Leaf) -> Bool { LOG.push(self.x); self.x == other.x } }
+  #|struct Holder[T] { v : T }
+  #|impl[T : Eq] Eq for Holder[T] { fn equal(self : Holder[T], other : Holder[T]) -> Bool { self.v == other.v } }
+  #|struct Keyed[T] { k : Int, v : T }
+  #|impl[T] Eq for Keyed[T] { fn equal(self : Keyed[T], other : Keyed[T]) -> Bool { self.k == other.k } }
+  #|pub fn cmp_holder_leaf(a : Holder[Leaf], b : Holder[Leaf]) -> Bool { a == b }
+  #|pub fn cmp_holder_int(a : Holder[Int], b : Holder[Int]) -> Bool { a == b }
+  #|pub fn cmp_keyed_leaf(a : Keyed[Leaf], b : Keyed[Leaf]) -> Bool { a == b }
+  let cr_geq = check_source_files_with_imports("t_geq", ["t.pion"], [gen_eq_src], [], false)
+  assert_true(cr_geq.diagnostics.length() == 0, "generic custom Eq lib must check cleanly")
+  assert_true(cr_geq.tc.mut_global_exports.contains("f:cmp_holder_leaf"), "Holder[Leaf] == must export effect")
+  assert_true(!cr_geq.tc.mut_global_exports.contains("f:cmp_holder_int"), "Holder[Int] == must NOT export effect")
+  assert_true(!cr_geq.tc.mut_global_exports.contains("f:cmp_keyed_leaf"), "Keyed[Leaf] == (key-only) must NOT export effect")
+
+  let dyn_src =
+  #|let LOG : Array[Int] = []
+  #|trait Read { fn read(self) -> Int }
+  #|struct R { n : Int }
+  #|impl Read for R { fn read(self) -> Int { LOG.push(self.n); LOG.length() } }
+  #|pub fn dynamic_size() -> Int {
+  #|  let r : dyn Read = R::{ n: 1 }
+  #|  r.read()
+  #|}
+  let cr_dyn = check_source_files_with_imports("t_dyn", ["t.pion"], [dyn_src], [], false)
+  assert_true(cr_dyn.diagnostics.length() == 0, "dyn Read lib must check cleanly")
+  assert_true(cr_dyn.tc.mut_global_exports.contains("f:dynamic_size"), "dyn Read dispatch must export f:dynamic_size effect")
+
+  // Expansive recursive type in invalid == must terminate cleanly without hanging
+  let exp_src =
+  #|let LOG : Array[Int] = []
+  #|#derive(Eq)
+  #|enum Grow[T] { Stop; Step(Grow[(T, T)]) }
+  #|pub fn bad_cmp(a : Grow[Int], b : Grow[Int]) -> Bool { a == b }
+  let cr_exp = check_source_files_with_imports("t_exp", ["t.pion"], [exp_src], [], false)
+  assert_true(cr_exp.diagnostics.length() > 0, "expansive recursive Eq must terminate and keep original diagnostic")
+
+  // Regular recursive `Send` container (`Mutex[T]` inside `Chain[T]`) + expansive `Grow[(T, T)]`
+  let chain_ok_src =
+  #|enum Chain[T] {
+  #|  Nil
+  #|  Node(Mutex[T], Chain[T])
+  #|}
+  #|enum Grow[T] {
+  #|  Stop
+  #|  Step(Grow[(T, T)])
+  #|}
+  #|pub fn main() -> Int {
+  #|  let ch : Channel[Chain[Array[Int]]] = Channel::new(1)
+  #|  let m : Mutex[Array[Int]] = Mutex::new([1, 2])
+  #|  let _ = ch.send(Chain::Node(m, Chain::Nil))
+  #|  let cg : Channel[Grow[Int]] = Channel::new(1)
+  #|  let _ = cg.send(Grow::Stop)
+  #|  0
+  #|}
+  let (ok_chain, j_chain, _) = check_one(chain_ok_src)
+  assert_true(ok_chain, "regular recursive Chain[Array[Int]] with Mutex[T] and Grow[Int] must be Send: " + j_chain)
+
+  let chain_bad_src =
+  #|enum BadChain[T] {
+  #|  Nil
+  #|  Node(T, BadChain[T])
+  #|}
+  #|pub fn main() -> Int {
+  #|  let ch : Channel[BadChain[Array[Int]]] = Channel::new(1)
+  #|  let _ = ch.send(BadChain::Node([1], BadChain::Nil))
+  #|  0
+  #|}
+  let (ok_bchain, _, d_bchain) = check_one(chain_bad_src)
+  assert_true(!ok_bchain && mg_test_has_not_send(d_bchain), "BadChain[Array[Int]] without Mutex must be rejected")
+
+  let grow_bad_src =
+  #|enum GrowBad[T] {
+  #|  Stop
+  #|  Step(Mutex[T], GrowBad[(T, T)])
+  #|}
+  #|pub fn main() -> Int {
+  #|  let ch : Channel[GrowBad[Array[Int]]] = Channel::new(1)
+  #|  let _ = ch.send(GrowBad::Stop)
+  #|  0
+  #|}
+  let (ok_gbad, _, d_gbad) = check_one(grow_bad_src)
+  assert_true(!ok_gbad && mg_test_has_not_send(d_gbad), "GrowBad[Array[Int]] must terminate and be rejected")
+
+  // Cross-package upstream `dyn Trait` caller + downstream `impl` (including 3-hop `up -> mid -> down` and stub round-trip)
+  let up_dyn_src =
+  #|pub trait Reader {
+  #|  fn read(self) -> Int
+  #|}
+  #|pub fn inspect(r : dyn Reader) -> Int {
+  #|  r.read()
+  #|}
+  let up_cr = check_source_files_with_imports("up", ["up.pion"], [up_dyn_src], [], false)
+  assert_true(up_cr.diagnostics.length() == 0, "up dyn lib must check cleanly")
+  assert_true(
+    up_cr.tc.mut_global_exports.contains("dyn_dep:f:inspect->Reader::read"),
+    "up must export dyn_dep:f:inspect->Reader::read",
+  )
+  let up_stub_src = emit_pion_stub_ex_tc(up_cr.pkg, up_cr.tc, "", "")
+  let up_stub_cr = check_source_files_with_imports("up", ["up.pionstub"], [up_stub_src], [], false)
+  assert_true(
+    up_stub_cr.tc.mut_global_exports.contains("dyn_dep:f:inspect->Reader::read"),
+    "up stub must preserve dyn_dep:f:inspect->Reader::read",
+  )
+  let up_imp = ImportedPkg::{ name: "up", tc: up_stub_cr.tc }
+
+  let mid_dyn_src =
+  #|import "up"
+  #|pub fn relay(r : dyn up::Reader) -> Int {
+  #|  up::inspect(r)
+  #|}
+  let mid_cr = check_source_files_with_imports("mid", ["mid.pion"], [mid_dyn_src], [up_imp], false)
+  assert_true(mid_cr.diagnostics.length() == 0, "mid dyn relay must check cleanly")
+  assert_true(
+    mid_cr.tc.mut_global_exports.contains("dyn_dep:f:relay->up::Reader::read"),
+    "mid must transitively export dyn_dep:f:relay->up::Reader::read",
+  )
+  let mid_stub_src = emit_pion_stub_ex_tc(mid_cr.pkg, mid_cr.tc, "", "")
+  let mid_stub_cr = check_source_files_with_imports("mid", ["mid.pionstub"], [mid_stub_src], [up_imp], false)
+  let mid_imp = ImportedPkg::{ name: "mid", tc: mid_stub_cr.tc }
+
+  let down_bad_src =
+  #|import "up"
+  #|import "mid"
+  #|let LOG : Array[Int] = []
+  #|pub struct BadReader { pub n : Int }
+  #|impl up::Reader for BadReader {
+  #|  fn read(self : BadReader) -> Int {
+  #|    LOG.push(self.n)
+  #|    LOG.length()
+  #|  }
+  #|}
+  #|pub fn through_library() -> Int {
+  #|  let r : dyn up::Reader = BadReader::{ n: 1 }
+  #|  up::inspect(r)
+  #|}
+  #|pub fn through_mid() -> Int {
+  #|  let r : dyn up::Reader = BadReader::{ n: 2 }
+  #|  mid::relay(r)
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = through_library() })
+  #|  })
+  #|  0
+  #|}
+  let down_bad_cr = check_source_files_with_imports("down", ["down.pion"], [down_bad_src], [up_imp, mid_imp], false)
+  assert_true(
+    down_bad_cr.tc.mut_global_exports.contains("f:through_library"),
+    "down must export f:through_library when BadReader taints up::Reader::read",
+  )
+  assert_true(
+    down_bad_cr.tc.mut_global_exports.contains("f:through_mid"),
+    "down must export f:through_mid across 3-hop up->mid->down",
+  )
+  assert_true(
+    mg_test_has_not_send(down_bad_cr.diagnostics),
+    "spawn calling through_library must be rejected with E_NOT_SEND",
+  )
+
+  let down_ok_src =
+  #|import "up"
+  #|import "mid"
+  #|pub struct GoodReader { pub n : Int }
+  #|impl up::Reader for GoodReader {
+  #|  fn read(self : GoodReader) -> Int { self.n + 1 }
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit {
+  #|      let r1 : dyn up::Reader = GoodReader::{ n: 1 }
+  #|      let _ = up::inspect(r1)
+  #|      let r2 : dyn up::Reader = GoodReader::{ n: 2 }
+  #|      let _ = mid::relay(r2)
+  #|    })
+  #|  })
+  #|  0
+  #|}
+  let down_ok_cr = check_source_files_with_imports("down_ok", ["down_ok.pion"], [down_ok_src], [up_imp, mid_imp], false)
+  assert_true(
+    down_ok_cr.diagnostics.length() == 0,
+    "clean downstream impl passed to upstream dyn Trait must not false-positive",
+  )
+
+  // Same type implementing two traits with the same method name (`First::read` tainted vs
+  // `Second::read` pure): declaration order must not swap or misattribute trait identity!
+  let dual_up_src =
+  #|pub trait First {
+  #|  fn read(self) -> Int
+  #|}
+  #|pub trait Second {
+  #|  fn read(self) -> Int
+  #|}
+  #|pub fn inspect_first(r : dyn First) -> Int { r.read() }
+  #|pub fn inspect_second(r : dyn Second) -> Int { r.read() }
+  let dup_cr = check_source_files_with_imports("dup", ["dup.pion"], [dual_up_src], [], false)
+  assert_true(dup_cr.diagnostics.length() == 0, "dual_up must check cleanly")
+  let dup_stub = emit_pion_stub_ex_tc(dup_cr.pkg, dup_cr.tc, "", "")
+  let dup_stub_cr = check_source_files_with_imports("dup", ["dup.pionstub"], [dup_stub], [], false)
+  let dup_imp = ImportedPkg::{ name: "dup", tc: dup_stub_cr.tc }
+
+  let dual_down_order1 =
+  #|import "dup"
+  #|let LOG : Array[Int] = []
+  #|pub struct Dual { pub n : Int }
+  #|impl dup::First for Dual {
+  #|  fn read(self : Dual) -> Int { LOG.push(self.n); LOG.length() }
+  #|}
+  #|impl dup::Second for Dual {
+  #|  fn read(self : Dual) -> Int { self.n + 1 }
+  #|}
+  #|pub fn call_first() -> Int { let r : dyn dup::First = Dual::{ n: 1 }; dup::inspect_first(r) }
+  #|pub fn call_second() -> Int { let r : dyn dup::Second = Dual::{ n: 1 }; dup::inspect_second(r) }
+  let dual_down_order2 =
+  #|import "dup"
+  #|let LOG : Array[Int] = []
+  #|pub struct Dual { pub n : Int }
+  #|impl dup::Second for Dual {
+  #|  fn read(self : Dual) -> Int { self.n + 1 }
+  #|}
+  #|impl dup::First for Dual {
+  #|  fn read(self : Dual) -> Int { LOG.push(self.n); LOG.length() }
+  #|}
+  #|pub fn call_first() -> Int { let r : dyn dup::First = Dual::{ n: 1 }; dup::inspect_first(r) }
+  #|pub fn call_second() -> Int { let r : dyn dup::Second = Dual::{ n: 1 }; dup::inspect_second(r) }
+  let dd1 = check_source_files_with_imports("dd1", ["dd.pion"], [dual_down_order1], [dup_imp], false)
+  let dd2 = check_source_files_with_imports("dd2", ["dd.pion"], [dual_down_order2], [dup_imp], false)
+  assert_true(dd1.tc.mut_global_exports.contains("f:call_first"), "order1: call_first must be tainted")
+  assert_true(!dd1.tc.mut_global_exports.contains("f:call_second"), "order1: call_second must NOT be tainted")
+  assert_true(dd2.tc.mut_global_exports.contains("f:call_first"), "order2: call_first must be tainted")
+  assert_true(!dd2.tc.mut_global_exports.contains("f:call_second"), "order2: call_second must NOT be tainted")
+  assert_true(
+    mut_global_mark_lines(dd1.pkg, Some(dd1.tc)) == mut_global_mark_lines(dd2.pkg, Some(dd2.tc)),
+    "impl declaration order must produce identical mut-global marks",
+  )
+
+  // Finite 3-layer nesting of non-recursive Mutex wrapper, 3-param rotating recursion,
+  // and once-growing stabilizing recursion (`Chain[Int] -> Chain[Array[Int]] -> Chain[Array[Int]]`)
+  // must all be Send!
+  let finite_and_rot_src =
+  #|enum BoxM[T] {
+  #|  Wrap(Mutex[T])
+  #|}
+  #|enum Rot[A, B, C] {
+  #|  End
+  #|  Step(Mutex[A], Rot[B, C, A])
+  #|}
+  #|enum StabChain[T] {
+  #|  End
+  #|  Step(Mutex[T], StabChain[Array[Int]])
+  #|}
+  #|enum Stab3[A, B, C] {
+  #|  End
+  #|  Step(Mutex[A], Stab3[B, C, Array[Int]])
+  #|}
+  #|pub fn main() -> Int {
+  #|  let c1 : Channel[BoxM[BoxM[BoxM[Array[Int]]]]] = Channel::new(1)
+  #|  let m0 : Mutex[Array[Int]] = Mutex::new([1])
+  #|  let m1 : Mutex[BoxM[Array[Int]]] = Mutex::new(BoxM::Wrap(m0))
+  #|  let m2 : Mutex[BoxM[BoxM[Array[Int]]]] = Mutex::new(BoxM::Wrap(m1))
+  #|  let _ = c1.send(BoxM::Wrap(m2))
+  #|  let c2 : Channel[Rot[Array[Int], Array[Int], Int]] = Channel::new(1)
+  #|  let _ = c2.send(Rot::End)
+  #|  let c3 : Channel[StabChain[Int]] = Channel::new(1)
+  #|  let _ = c3.send(StabChain::End)
+  #|  let c4 : Channel[Stab3[Int, Int, Int]] = Channel::new(1)
+  #|  let _ = c4.send(Stab3::End)
+  #|  0
+  #|}
+  let (ok_fr, j_fr, _) = check_one(finite_and_rot_src)
+  assert_true(ok_fr, "finite 3-layer BoxM, 3-param rotating Rot, StabChain, and 3-step Stab3 must be Send: " + j_fr)
+
+  // Generic default parameter trait-method obligation + cross-package builtin impl (`impl Reader for Int`)
+  // Include 4 tiny non-generic fns so `emit_pion_stub_ex_tc` emits a real non-empty `.pionstub`.
+  let bi_up_src =
+  #|let LOG : Array[Int] = []
+  #|pub trait Reader {
+  #|  fn read(self) -> Int
+  #|}
+  #|impl Reader for Int {
+  #|  fn read(self : Int) -> Int { LOG.push(self); LOG.length() }
+  #|}
+  #|pub fn h1() -> Int { 1 }
+  #|pub fn h2() -> Int { 2 }
+  #|pub fn h3() -> Int { 3 }
+  #|pub fn h4() -> Int { 4 }
+  #|pub fn direct[T : Reader](x : T) -> Int { x.read() }
+  #|pub fn pick[T : Reader](x : T, n~ : Int = x.read()) -> Int { n }
+  let bi_up_cr = check_source_files_with_imports("biup", ["biup.pion"], [bi_up_src], [], false)
+  assert_true(bi_up_cr.diagnostics.length() == 0, "biup must check cleanly")
+  assert_true(bi_up_cr.tc.mut_global_exports.contains("tp_dep:d:f:pick#1#0->Reader::read"), "biup must export generic default tp_dep")
+  let bi_up_stub = emit_pion_stub_ex_tc(bi_up_cr.pkg, bi_up_cr.tc, "", "")
+  assert_true(bi_up_stub.length() > 0, "biup stub must be non-empty")
+  let bi_up_stub_cr = check_source_files_with_imports("biup", ["biup.pionstub"], [bi_up_stub], [], false)
+  assert_true(bi_up_stub_cr.tc.mut_global_exports.contains("tp_dep:d:f:pick#1#0->Reader::read"), "biup stub must preserve generic default tp_dep")
+  let bi_up_imp = ImportedPkg::{ name: "biup", tc: bi_up_stub_cr.tc }
+
+  let bi_down_src =
+  #|import "biup"
+  #|pub fn imported_int() -> Int { biup::direct(2) }
+  #|pub fn omitted_default() -> Int { biup::pick(2) }
+  #|pub fn explicit_default() -> Int { biup::pick(2, n=9) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = explicit_default() + biup::pick(2, n=11) })
+  #|  })
+  #|  0
+  #|}
+  let bi_down_cr = check_source_files_with_imports("bidown", ["bidown.pion"], [bi_down_src], [bi_up_imp], false)
+  assert_true(bi_down_cr.diagnostics.length() == 0, "explicit default must not false-positive")
+  assert_true(bi_down_cr.tc.mut_global_exports.contains("f:imported_int"), "cross-pkg builtin impl Reader for Int must taint f:imported_int")
+  assert_true(bi_down_cr.tc.mut_global_exports.contains("f:omitted_default"), "omitted generic default calling x.read() must taint f:omitted_default")
+  assert_true(!bi_down_cr.tc.mut_global_exports.contains("f:explicit_default"), "explicit default must NOT taint f:explicit_default")
+
+  let bi_down_bad_spawn =
+  #|import "biup"
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = biup::pick(2) })
+  #|  })
+  #|  0
+  #|}
+  let bi_down_bad_cr = check_source_files_with_imports("bidown_bad", ["bidown_bad.pion"], [bi_down_bad_spawn], [bi_up_imp], false)
+  assert_true(mg_test_has_not_send(bi_down_bad_cr.diagnostics), "direct spawn calling biup::pick(2) with omitted default must fail E_NOT_SEND")
+
+  // Unified 3-call-form parity: free function, static `Type::method`, and dot `v.method(...)`
+  // for generic method body obligations, generic method default obligations, and ordinary
+  // method default taints — both same-package and cross-package (summary + direct spawn).
+  let meth_up_src =
+  #|let MLOG : Array[Int] = []
+  #|pub trait Reader {
+  #|  fn read(self) -> Int
+  #|}
+  #|pub struct Inspector { pub tag : Int }
+  #|fn record_default() -> Int { MLOG.push(1); MLOG.length() }
+  #|pub fn free_measure[T : Reader](x : T) -> Int { x.read() }
+  #|pub fn free_choose[T : Reader](x : T, n~ : Int = x.read()) -> Int { n }
+  #|pub fn free_ordinary(n~ : Int = record_default()) -> Int { n }
+  #|pub fn Inspector::measure[T : Reader](self : Inspector, x : T) -> Int { self.tag + x.read() }
+  #|pub fn Inspector::choose[T : Reader](self : Inspector, x : T, n~ : Int = x.read()) -> Int { self.tag + n }
+  #|pub fn Inspector::ordinary(self : Inspector, n~ : Int = record_default()) -> Int { self.tag + n }
+  #|pub fn mk_inspector() -> Inspector { Inspector::{ tag: 1 } }
+  #|pub fn pad1() -> Int { 1 }
+  #|pub fn pad2() -> Int { 2 }
+  #|pub fn pad3() -> Int { 3 }
+  #|pub fn pad4() -> Int { 4 }
+  let meth_up_cr = check_source_files_with_imports("mup", ["mup.pion"], [meth_up_src], [], false)
+  assert_true(meth_up_cr.diagnostics.length() == 0, "mup must check cleanly")
+  assert_true(meth_up_cr.tc.mut_global_exports.contains("tp_dep:m:Inspector::measure#0->Reader::read"), "mup must export method body tp_dep")
+  assert_true(meth_up_cr.tc.mut_global_exports.contains("tp_dep:d:m:Inspector::choose#2#0->Reader::read"), "mup must export method default tp_dep")
+  assert_true(meth_up_cr.tc.mut_global_exports.contains("d:m:Inspector::ordinary#1"), "mup must export ordinary method default taint")
+  let meth_up_stub = emit_pion_stub_ex_tc(meth_up_cr.pkg, meth_up_cr.tc, "", "")
+  assert_true(meth_up_stub.length() > 0, "mup stub must be non-empty")
+  let meth_up_stub_cr = check_source_files_with_imports("mup", ["mup.pionstub"], [meth_up_stub], [], false)
+  let meth_up_imp = ImportedPkg::{ name: "mup", tc: meth_up_stub_cr.tc }
+
+  let meth_down_src =
+  #|import "mup"
+  #|let DLOG : Array[Int] = []
+  #|pub struct Item { pub v : Int }
+  #|impl mup::Reader for Item {
+  #|  fn read(self : Item) -> Int { DLOG.push(self.v); DLOG.length() }
+  #|}
+  #|pub struct LocalView { pub tag : Int }
+  #|fn local_def() -> Int { DLOG.push(2); DLOG.length() }
+  #|pub fn LocalView::measure[T : mup::Reader](self : LocalView, x : T) -> Int { self.tag + x.read() }
+  #|pub fn LocalView::choose[T : mup::Reader](self : LocalView, x : T, n~ : Int = x.read()) -> Int { self.tag + n }
+  #|pub fn LocalView::ordinary(self : LocalView, n~ : Int = local_def()) -> Int { self.tag + n }
+  #|// Cross-package: free, static, dot — generic body
+  #|pub fn xp_free_measure() -> Int { mup::free_measure(Item::{ v: 1 }) }
+  #|pub fn xp_static_measure() -> Int { mup::Inspector::measure(mup::mk_inspector(), Item::{ v: 1 }) }
+  #|pub fn xp_dot_measure() -> Int { let view = mup::mk_inspector(); view.measure(Item::{ v: 1 }) }
+  #|// Cross-package: free, static, dot — generic default omitted vs explicit
+  #|pub fn xp_free_choose_omit() -> Int { mup::free_choose(Item::{ v: 1 }) }
+  #|pub fn xp_static_choose_omit() -> Int { mup::Inspector::choose(mup::mk_inspector(), Item::{ v: 1 }) }
+  #|pub fn xp_dot_choose_omit() -> Int { let view = mup::mk_inspector(); view.choose(Item::{ v: 1 }) }
+  #|pub fn xp_free_choose_expl() -> Int { mup::free_choose(Item::{ v: 1 }, n=7) }
+  #|pub fn xp_static_choose_expl() -> Int { mup::Inspector::choose(mup::mk_inspector(), Item::{ v: 1 }, n=7) }
+  #|pub fn xp_dot_choose_expl() -> Int { let view = mup::mk_inspector(); view.choose(Item::{ v: 1 }, n=7) }
+  #|// Cross-package: free, static, dot — ordinary default omitted vs explicit
+  #|pub fn xp_free_ord_omit() -> Int { mup::free_ordinary() }
+  #|pub fn xp_static_ord_omit() -> Int { mup::Inspector::ordinary(mup::mk_inspector()) }
+  #|pub fn xp_dot_ord_omit() -> Int { let view = mup::mk_inspector(); view.ordinary() }
+  #|pub fn xp_free_ord_expl() -> Int { mup::free_ordinary(n=3) }
+  #|pub fn xp_static_ord_expl() -> Int { mup::Inspector::ordinary(mup::mk_inspector(), n=3) }
+  #|pub fn xp_dot_ord_expl() -> Int { let view = mup::mk_inspector(); view.ordinary(n=3) }
+  #|// Same-package: static & dot — generic body, generic default, ordinary default
+  #|pub fn loc_static_measure() -> Int { LocalView::measure(LocalView::{ tag: 1 }, Item::{ v: 1 }) }
+  #|pub fn loc_dot_measure() -> Int { let v = LocalView::{ tag: 1 }; v.measure(Item::{ v: 1 }) }
+  #|pub fn loc_dot_choose_omit() -> Int { let v = LocalView::{ tag: 1 }; v.choose(Item::{ v: 1 }) }
+  #|pub fn loc_dot_choose_expl() -> Int { let v = LocalView::{ tag: 1 }; v.choose(Item::{ v: 1 }, n=5) }
+  #|pub fn loc_dot_ord_omit() -> Int { let v = LocalView::{ tag: 1 }; v.ordinary() }
+  #|pub fn loc_dot_ord_expl() -> Int { let v = LocalView::{ tag: 1 }; v.ordinary(n=5) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit {
+  #|      let _ = xp_free_choose_expl() + xp_static_choose_expl() + xp_dot_choose_expl() +
+  #|        xp_free_ord_expl() + xp_static_ord_expl() + xp_dot_ord_expl() +
+  #|        loc_dot_choose_expl() + loc_dot_ord_expl()
+  #|    })
+  #|  })
+  #|  0
+  #|}
+  let meth_down_cr = check_source_files_with_imports("mdown", ["mdown.pion"], [meth_down_src], [meth_up_imp], false)
+  assert_true(meth_down_cr.diagnostics.length() == 0, "explicit method defaults must not false-positive")
+  for bad_k in [
+    "f:xp_free_measure",
+    "f:xp_static_measure",
+    "f:xp_dot_measure",
+    "f:xp_free_choose_omit",
+    "f:xp_static_choose_omit",
+    "f:xp_dot_choose_omit",
+    "f:xp_free_ord_omit",
+    "f:xp_static_ord_omit",
+    "f:xp_dot_ord_omit",
+    "f:loc_static_measure",
+    "f:loc_dot_measure",
+    "f:loc_dot_choose_omit",
+    "f:loc_dot_ord_omit",
+  ] {
+    assert_true(meth_down_cr.tc.mut_global_exports.contains(bad_k), "missing taint for " + bad_k)
+  }
+  for ok_k in [
+    "f:xp_free_choose_expl",
+    "f:xp_static_choose_expl",
+    "f:xp_dot_choose_expl",
+    "f:xp_free_ord_expl",
+    "f:xp_static_ord_expl",
+    "f:xp_dot_ord_expl",
+    "f:loc_dot_choose_expl",
+    "f:loc_dot_ord_expl",
+  ] {
+    assert_true(!meth_down_cr.tc.mut_global_exports.contains(ok_k), "false-positive taint for " + ok_k)
+  }
+  // Direct spawn boundary checks for dot generic body, dot generic omitted default, dot ordinary omitted default
+  for direct_case in [
+    "let view = mup::mk_inspector(); let _ = view.measure(Item::{ v: 1 })",
+    "let view = mup::mk_inspector(); let _ = view.choose(Item::{ v: 1 })",
+    "let view = mup::mk_inspector(); let _ = view.ordinary()",
+  ] {
+    let sp_src =
+    "import \"mup\"\nlet DLOG : Array[Int] = []\npub struct Item { pub v : Int }\n" +
+    "impl mup::Reader for Item { fn read(self : Item) -> Int { DLOG.push(self.v); DLOG.length() } }\n" +
+    "pub fn main(w : World) -> Int { scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { " +
+    direct_case + " }) }); 0 }\n"
+    let sp_cr = check_source_files_with_imports("mdown_sp", ["mdown_sp.pion"], [sp_src], [meth_up_imp], false)
+    assert_true(mg_test_has_not_send(sp_cr.diagnostics), "direct spawn dot call must fail E_NOT_SEND: " + direct_case)
+  }
+
+  // R10 regressions:
+  // (1) Local parameter/binding shadowing a top-level function with a tainted default must NOT
+  //     inherit the shadowed top-level function's default or generic obligations.
+  // (2) Custom `Eq` (`x == y`) used ONLY inside a default parameter must be attributed to that
+  //     default slot (`d:...`) so explicit argument supply stays clean while omission taints,
+  //     and composite `Array[U]` / `Outer` structural `Eq` still propagates soundly.
+  let r10_up_src =
+  #|pub fn compare[T : Eq](x : T, y : T, yes~ : Bool = x == y) -> Bool { yes }
+  #|pub fn always_eq[T : Eq](x : T, y : T) -> Bool { x == y }
+  #|pub fn relay_arr[U](xs : Array[U], ys : Array[U]) -> Bool { always_eq(xs, ys) }
+  #|pub fn pad1() -> Int { 1 }
+  #|pub fn pad2() -> Int { 2 }
+  #|pub fn pad3() -> Int { 3 }
+  #|pub fn pad4() -> Int { 4 }
+  let r10_up_cr = check_source_files_with_imports("eqdefup", ["eqdefup.pion"], [r10_up_src], [], false)
+  assert_true(r10_up_cr.diagnostics.length() == 0, "eqdefup must check cleanly")
+  assert_true(r10_up_cr.tc.mut_global_exports.contains("tp_dep:d:f:compare#2#0->@builtin:Eq::equal"), "eqdefup must export default-only Eq tp_dep")
+  assert_true(!r10_up_cr.tc.mut_global_exports.contains("tp_dep:f:compare#0->@builtin:Eq::equal"), "compare body does NOT compare T")
+  assert_true(r10_up_cr.tc.mut_global_exports.contains("tp_dep:f:always_eq#0->@builtin:Eq::equal"), "always_eq must export body Eq tp_dep")
+  assert_true(r10_up_cr.tc.mut_global_exports.contains("tp_dep:f:relay_arr#0->@builtin:Eq::equal"), "relay_arr[U] must propagate Eq through Array[U]")
+  let r10_up_stub = emit_pion_stub_ex_tc(r10_up_cr.pkg, r10_up_cr.tc, "", "")
+  assert_true(r10_up_stub.length() > 0, "eqdefup stub must be non-empty")
+  let r10_up_stub_cr = check_source_files_with_imports("eqdefup", ["eqdefup.pionstub"], [r10_up_stub], [], false)
+  let r10_up_imp = ImportedPkg::{ name: "eqdefup", tc: r10_up_stub_cr.tc }
+
+  let r10_down_src =
+  #|import "eqdefup"
+  #|let LOG : Array[Int] = []
+  #|fn touch() -> Int { LOG.push(1); LOG.length() }
+  #|pub fn choose(n~ : Int = touch()) -> Int { n }
+  #|pub fn from_local(choose : () -> Int) -> Int { choose() }
+  #|pub fn pure_cb() -> Int { from_local(fn() -> Int { 7 }) }
+  #|pub struct Item { pub v : Int }
+  #|impl Eq for Item {
+  #|  fn equal(self : Item, other : Item) -> Bool { LOG.push(self.v); self.v == other.v }
+  #|}
+  #|pub fn eq_supplied() -> Bool { eqdefup::compare(Item::{ v: 1 }, Item::{ v: 2 }, yes=true) }
+  #|pub fn eq_omitted() -> Bool { eqdefup::compare(Item::{ v: 1 }, Item::{ v: 2 }) }
+  #|pub fn eq_relay_arr() -> Bool { eqdefup::relay_arr([Item::{ v: 1 }], [Item::{ v: 2 }]) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit {
+  #|      let _ = pure_cb()
+  #|      let _ = eq_supplied()
+  #|      let _ = eqdefup::compare(Item::{ v: 1 }, Item::{ v: 2 }, yes=true)
+  #|    })
+  #|  })
+  #|  0
+  #|}
+  let r10_down_cr = check_source_files_with_imports("eqdefdown", ["eqdefdown.pion"], [r10_down_src], [r10_up_imp], false)
+  assert_true(r10_down_cr.diagnostics.length() == 0, "shadowed callback and explicit Eq default must not false-positive")
+  assert_true(!r10_down_cr.tc.mut_global_exports.contains("f:from_local"), "shadowed local callback must not inherit top-level choose default")
+  assert_true(!r10_down_cr.tc.mut_global_exports.contains("f:pure_cb"), "pure_cb calling shadowed local callback must stay clean")
+  assert_true(!r10_down_cr.tc.mut_global_exports.contains("f:eq_supplied"), "explicit yes=true must NOT taint f:eq_supplied")
+  assert_true(r10_down_cr.tc.mut_global_exports.contains("f:eq_omitted"), "omitted Eq default MUST taint f:eq_omitted")
+  assert_true(r10_down_cr.tc.mut_global_exports.contains("f:eq_relay_arr"), "composite Array[Item] Eq relay MUST taint f:eq_relay_arr")
+
+  let r10_bad_spawn =
+  #|import "eqdefup"
+  #|let LOG : Array[Int] = []
+  #|pub struct Item { pub v : Int }
+  #|impl Eq for Item {
+  #|  fn equal(self : Item, other : Item) -> Bool { LOG.push(self.v); self.v == other.v }
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = eqdefup::compare(Item::{ v: 1 }, Item::{ v: 2 }) })
+  #|  })
+  #|  0
+  #|}
+  let r10_bad_cr = check_source_files_with_imports("eqdefbad", ["eqdefbad.pion"], [r10_bad_spawn], [r10_up_imp], false)
+  assert_true(mg_test_has_not_send(r10_bad_cr.diagnostics), "direct spawn calling eqdefup::compare with omitted Eq default must fail E_NOT_SEND")
+
+  // Verify 5-element quotient handles both hashable scalar (`Int`) and direct Map key (`String`)
+  let map_key_quot_ok =
+  #|struct HoldMap[K] { m : Mutex[Map[K, Int]] }
+  #|pub fn main() -> Int {
+  #|  let c1 : Channel[HoldMap[Int]] = Channel::new(1)
+  #|  let c2 : Channel[HoldMap[String]] = Channel::new(1)
+  #|  let _ = (c1, c2)
+  #|  0
+  #|}
+  let (ok_mkq, j_mkq, _) = check_one(map_key_quot_ok)
+  assert_true(ok_mkq, "HoldMap[Int] and HoldMap[String] must be Send: " + j_mkq)
+
+  // Trait-bounded generic functions that do NOT call a tainted trait method (or call only a pure
+  // trait method on a multi-trait type) must NOT inherit unrelated tainted impls; calling the
+  // tainted trait method (directly or transitively) MUST be rejected!
+  let gen_dual_src =
+  #|import "dup"
+  #|let LOG : Array[Int] = []
+  #|pub struct Dual { pub n : Int }
+  #|impl dup::First for Dual {
+  #|  fn read(self : Dual) -> Int { LOG.push(self.n); LOG.length() }
+  #|}
+  #|impl dup::Second for Dual {
+  #|  fn read(self : Dual) -> Int { self.n + 1 }
+  #|}
+  #|fn ignore_second[T : dup::Second](_x : T) -> Int { 7 }
+  #|fn use_second[T : dup::Second](x : T) -> Int { x.read() }
+  #|fn use_first[T : dup::First](x : T) -> Int { x.read() }
+  #|fn relay_first[U : dup::First](u : U) -> Int { use_first(u) }
+  #|pub fn constant_only() -> Int { ignore_second(Dual::{ n: 1 }) }
+  #|pub fn pure_second() -> Int { use_second(Dual::{ n: 1 }) }
+  #|pub fn bad_first() -> Int { use_first(Dual::{ n: 1 }) }
+  #|pub fn bad_relay() -> Int { relay_first(Dual::{ n: 1 }) }
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit { let _ = constant_only() + pure_second() })
+  #|  })
+  #|  0
+  #|}
+  let gd_cr = check_source_files_with_imports("gd", ["gd.pion"], [gen_dual_src], [dup_imp], false)
+  assert_true(gd_cr.diagnostics.length() == 0, "bounded generic ignoring/using pure trait must not false-positive")
+  assert_true(!gd_cr.tc.mut_global_exports.contains("f:constant_only"), "constant_only must NOT be tainted")
+  assert_true(!gd_cr.tc.mut_global_exports.contains("f:pure_second"), "pure_second must NOT be tainted")
+  assert_true(gd_cr.tc.mut_global_exports.contains("f:bad_first"), "bad_first MUST be tainted")
+  assert_true(gd_cr.tc.mut_global_exports.contains("f:bad_relay"), "bad_relay MUST be tainted")
+
+  // R11: custom `impl Eq` with:
+  //   1) reordered type params `impl[B : Eq, A] Eq for Pair[A, B]` (only compares `second : B`)
+  //   2) non-Eq trait obligation `impl[T : Value] Eq for ByValue[T]` calling `T::value()`
+  //   3) `impl[T : Eq] Eq for Keyed[T]` (body ignores `T`) forwarded through `same(a, b)`
+  let r11_up_src =
+  #|pub trait Value { fn value(self) -> Int }
+  #|pub struct Pair[A, B] { pub first : A, pub second : B }
+  #|impl[B : Eq, A] Eq for Pair[A, B] {
+  #|  fn equal(self : Pair[A, B], other : Pair[A, B]) -> Bool { self.second == other.second }
+  #|}
+  #|pub struct ByValue[T] { pub v : T }
+  #|impl[T : Value] Eq for ByValue[T] {
+  #|  fn equal(self : ByValue[T], other : ByValue[T]) -> Bool { self.v.value() == other.v.value() }
+  #|}
+  #|pub struct Keyed[T] { pub k : Int, pub v : T }
+  #|impl[T : Eq] Eq for Keyed[T] {
+  #|  fn equal(self : Keyed[T], other : Keyed[T]) -> Bool { self.k == other.k }
+  #|}
+  #|pub fn same[U : Eq](a : U, b : U) -> Bool { a == b }
+  #|pub fn keys_relay[T : Eq](a : Keyed[T], b : Keyed[T]) -> Bool { same(a, b) }
+  #|pub fn by_val_relay[T : Value](a : ByValue[T], b : ByValue[T]) -> Bool { same(a, b) }
+  #|pub fn pad1() -> Int { 1 }
+  #|pub fn pad2() -> Int { 2 }
+  #|pub fn pad3() -> Int { 3 }
+  #|pub fn pad4() -> Int { 4 }
+  let r11_up_cr = check_source_files_with_imports("eqr11up", ["eqr11up.pion"], [r11_up_src], [], false)
+  assert_true(r11_up_cr.diagnostics.length() == 0, "r11_up must check cleanly")
+  assert_true(
+    !r11_up_cr.tc.mut_global_exports.contains("tp_dep:f:keys_relay#0->@builtin:Eq::equal"),
+    "keys_relay must NOT inherit unused Keyed[T] T:Eq bound",
+  )
+  assert_true(
+    r11_up_cr.tc.mut_global_exports.contains("tp_dep:it:@builtin:Eq|ByValue|equal#0->Value::value"),
+    "ByValue::equal must export Value::value obligation",
+  )
+  assert_true(
+    r11_up_cr.tc.mut_global_exports.contains("tp_dep:f:by_val_relay#0->Value::value"),
+    "by_val_relay through same() must inherit ByValue's Value::value obligation",
+  )
+  let r11_up_stub = emit_pion_stub_ex_tc(r11_up_cr.pkg, r11_up_cr.tc, "", "")
+  assert_true(r11_up_stub.length() > 0, "r11_up stub must be non-empty")
+  let r11_up_stub_cr = check_source_files_with_imports("eqr11up", ["eqr11up.pionstub"], [r11_up_stub], [], false)
+  let r11_down_src =
+  #|import "eqr11up"
+  #|let LOG : Array[Int] = []
+  #|pub struct Item { pub v : Int }
+  #|impl Eq for Item {
+  #|  fn equal(self : Item, other : Item) -> Bool { LOG.push(self.v); self.v == other.v }
+  #|}
+  #|impl eqr11up::Value for Item {
+  #|  fn value(self : Item) -> Int { LOG.push(self.v); self.v }
+  #|}
+  #|pub fn first_item(a : eqr11up::Pair[Item, Int], b : eqr11up::Pair[Item, Int]) -> Bool { a == b }
+  #|pub fn second_item(a : eqr11up::Pair[Int, Item], b : eqr11up::Pair[Int, Item]) -> Bool { a == b }
+  #|pub fn by_value_direct(a : eqr11up::ByValue[Item], b : eqr11up::ByValue[Item]) -> Bool { a == b }
+  #|pub fn by_value_via_same(a : eqr11up::ByValue[Item], b : eqr11up::ByValue[Item]) -> Bool { eqr11up::same(a, b) }
+  #|pub fn by_value_via_relay(a : eqr11up::ByValue[Item], b : eqr11up::ByValue[Item]) -> Bool { eqr11up::by_val_relay(a, b) }
+  #|pub fn keyed_via_relay(a : eqr11up::Keyed[Item], b : eqr11up::Keyed[Item]) -> Bool { eqr11up::keys_relay(a, b) }
+  #|pub fn main(w : World) -> Int {
+  #|  let p1 = eqr11up::Pair::{ first: Item::{ v: 1 }, second: 10 }
+  #|  let p2 = eqr11up::Pair::{ first: Item::{ v: 2 }, second: 10 }
+  #|  let k1 = eqr11up::Keyed::{ k: 1, v: Item::{ v: 1 } }
+  #|  let k2 = eqr11up::Keyed::{ k: 1, v: Item::{ v: 2 } }
+  #|  scope(w, fn(s : Scope) -> Unit {
+  #|    spawn(s, fn() -> Unit {
+  #|      let _ = first_item(p1, p2)
+  #|      let _ = p1 == p2
+  #|      let _ = keyed_via_relay(k1, k2)
+  #|      let _ = eqr11up::keys_relay(k1, k2)
+  #|    })
+  #|  })
+  #|  0
+  #|}
+  for imp in [ImportedPkg::{ name: "eqr11up", tc: r11_up_cr.tc }, ImportedPkg::{ name: "eqr11up", tc: r11_up_stub_cr.tc }] {
+    let d_cr = check_source_files_with_imports("eqr11down", ["eqr11down.pion"], [r11_down_src], [imp], false)
+    assert_true(d_cr.diagnostics.length() == 0, "r11_down pure Pair[Item, Int] & Keyed[Item] relay must pass: " + check_result_to_json(d_cr.diagnostics))
+    assert_true(!d_cr.tc.mut_global_exports.contains("f:first_item"), "first_item must NOT be tainted")
+    assert_true(d_cr.tc.mut_global_exports.contains("f:second_item"), "second_item MUST be tainted")
+    assert_true(d_cr.tc.mut_global_exports.contains("f:by_value_direct"), "by_value_direct MUST be tainted")
+    assert_true(d_cr.tc.mut_global_exports.contains("f:by_value_via_same"), "by_value_via_same MUST be tainted")
+    assert_true(d_cr.tc.mut_global_exports.contains("f:by_value_via_relay"), "by_value_via_relay MUST be tainted")
+    assert_true(!d_cr.tc.mut_global_exports.contains("f:keyed_via_relay"), "keyed_via_relay must NOT be tainted")
+
+    let d_bad_byval =
+    #|import "eqr11up"
+    #|let LOG : Array[Int] = []
+    #|pub struct Item { pub v : Int }
+    #|impl eqr11up::Value for Item {
+    #|  fn value(self : Item) -> Int { LOG.push(self.v); self.v }
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  let a = eqr11up::ByValue::{ v: Item::{ v: 1 } }
+    #|  let b = eqr11up::ByValue::{ v: Item::{ v: 2 } }
+    #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = a == b }) })
+    #|  0
+    #|}
+    let db_cr = check_source_files_with_imports("eqr11bad", ["eqr11bad.pion"], [d_bad_byval], [imp], false)
+    assert_true(mg_test_has_not_send(db_cr.diagnostics), "direct spawn ByValue[Item] == must fail E_NOT_SEND")
+  }
+
+  // R12: >4096 distinct generic instantiation records in a single package must not be
+  // silently dropped (order-independent completeness across 4200 distinct callers).
+  let sb_big = StringBuilder()
+  sb_big.write_string("let LOG : Array[Int] = []\n")
+  sb_big.write_string("pub trait Read { fn read(self) -> Int }\n")
+  sb_big.write_string("pub struct Bad { pub n : Int }\n")
+  sb_big.write_string("impl Read for Bad { fn read(self : Bad) -> Int { LOG.push(self.n); self.n } }\n")
+  sb_big.write_string("pub fn use_r[T : Read](x : T) -> Int { x.read() }\n")
+  let mut bi = 0
+  while bi < 4200 {
+    sb_big.write_string("pub fn call_" + bi.to_string() + "(b : Bad) -> Int { use_r(b) }\n")
+    bi = bi + 1
+  }
+  let big_cr = check_source_files_with_imports("bigtp", ["bigtp.pion"], [sb_big.to_string()], [], false)
+  assert_true(big_cr.diagnostics.length() == 0, "4200-caller generic package must check cleanly")
+  assert_true(big_cr.tc.mut_global_exports.contains("f:call_0"), "first generic caller must be tainted")
+  assert_true(big_cr.tc.mut_global_exports.contains("f:call_4199"), "caller past 4096 must NOT be dropped")
+
+  // R13: finite nested structural `#derive(Eq)` generic type `Duo[Duo[Int, U], Int]`
+  // whose left field delegates to custom Eq (`Boxed[A]`) and right field delegates to
+  // non-Eq trait (`ByValue[B]` -> `B::value()`) must export ONLY `Value::value` (never
+  // `@builtin:Eq::equal`) at both 1-layer and 2-layer nesting, across cold source and `.pionstub`.
+  let duo_up_src =
+  #|pub trait Value { fn value(self) -> Int }
+  #|impl Value for Int { fn value(self : Int) -> Int { self } }
+  #|pub struct Boxed[A] { pub v : A }
+  #|impl[A : Eq] Eq for Boxed[A] {
+  #|  fn equal(self : Boxed[A], other : Boxed[A]) -> Bool { self.v == other.v }
+  #|}
+  #|pub struct ByValue[B] { pub v : B }
+  #|impl[B : Value] Eq for ByValue[B] {
+  #|  fn equal(self : ByValue[B], other : ByValue[B]) -> Bool { self.v.value() == other.v.value() }
+  #|}
+  #|#derive(Eq)
+  #|pub struct Duo[A, B] { pub left : Boxed[A], pub right : ByValue[B] }
+  #|pub fn single[U : Value](x : Duo[Int, U], y : Duo[Int, U]) -> Bool { x == y }
+  #|pub fn nested[U : Value](x : Duo[Duo[Int, U], Int], y : Duo[Duo[Int, U], Int]) -> Bool { x == y }
+  #|pub fn pad1() -> Int { 1 }
+  #|pub fn pad2() -> Int { 2 }
+  #|pub fn pad3() -> Int { 3 }
+  #|pub fn pad4() -> Int { 4 }
+  let duo_up_cr = check_source_files_with_imports("duoup", ["duoup.pion"], [duo_up_src], [], false)
+  assert_true(duo_up_cr.diagnostics.length() == 0, "duo_up must check cleanly")
+  assert_true(duo_up_cr.tc.mut_global_exports.contains("tp_dep:f:single#0->Value::value"), "single must export Value::value")
+  assert_true(!duo_up_cr.tc.mut_global_exports.contains("tp_dep:f:single#0->@builtin:Eq::equal"), "single must NOT export Eq::equal")
+  assert_true(duo_up_cr.tc.mut_global_exports.contains("tp_dep:f:nested#0->Value::value"), "nested Duo[Duo[Int, U], Int] must export Value::value")
+  assert_true(!duo_up_cr.tc.mut_global_exports.contains("tp_dep:f:nested#0->@builtin:Eq::equal"), "nested Duo[Duo[Int, U], Int] must NOT export Eq::equal")
+  let duo_up_stub = emit_pion_stub_ex_tc(duo_up_cr.pkg, duo_up_cr.tc, "", "")
+  assert_true(duo_up_stub.length() > 0, "duo_up stub must be non-empty")
+  let duo_up_stub_cr = check_source_files_with_imports("duoup", ["duoup.pionstub"], [duo_up_stub], [], false)
+  let duo_down_src =
+  #|import "duoup"
+  #|let LOG : Array[Int] = []
+  #|pub struct ValBad { pub n : Int }
+  #|impl duoup::Value for ValBad {
+  #|  fn value(self : ValBad) -> Int { LOG.push(self.n); self.n }
+  #|}
+  #|pub fn via_nested(x : duoup::Duo[duoup::Duo[Int, ValBad], Int], y : duoup::Duo[duoup::Duo[Int, ValBad], Int]) -> Bool {
+  #|  duoup::nested(x, y)
+  #|}
+  #|pub fn via_direct(x : duoup::Duo[duoup::Duo[Int, ValBad], Int], y : duoup::Duo[duoup::Duo[Int, ValBad], Int]) -> Bool {
+  #|  x == y
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  let d = duoup::Duo::{
+  #|    left: duoup::Boxed::{ v: duoup::Duo::{ left: duoup::Boxed::{ v: 1 }, right: duoup::ByValue::{ v: ValBad::{ n: 2 } } } },
+  #|    right: duoup::ByValue::{ v: 3 },
+  #|  }
+  #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = d == d }) })
+  #|  0
+  #|}
+  for imp in [ImportedPkg::{ name: "duoup", tc: duo_up_cr.tc }, ImportedPkg::{ name: "duoup", tc: duo_up_stub_cr.tc }] {
+    let dd_cr = check_source_files_with_imports("duodown", ["duodown.pion"], [duo_down_src], [imp], false)
+    assert_true(dd_cr.tc.mut_global_exports.contains("f:via_nested"), "via_nested must be tainted by ValBad::value")
+    assert_true(dd_cr.tc.mut_global_exports.contains("f:via_direct"), "via_direct must be tainted by ValBad::value")
+    assert_true(mg_test_has_not_send(dd_cr.diagnostics), "direct spawn d == d on Duo[Duo[Int, ValBad], Int] must fail E_NOT_SEND")
+  }
+}
