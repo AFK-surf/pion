@@ -2302,6 +2302,23 @@ fn check_loop_update(b : Bytes, m : Mutex[Int]) -> Int {
   }
   acc
 }
+struct CustomEqBox { buf : Bytes }
+impl Eq for CustomEqBox {
+  fn equal(a : CustomEqBox, b : CustomEqBox) -> Bool {
+    let im = a.buf.take_imm()
+    im.length() == b.buf.length()
+  }
+}
+fn check_contains_custom_eq(b : Bytes, ks : Array[CustomEqBox]) -> Int {
+  let r = {
+    let v = b.view(0, 4)
+    let hit = ks.contains(CustomEqBox::{ buf: Bytes::new(3) })
+    let g = Bytes::new(64)
+    g[0] = b'\x7F'
+    v[0].to_int() * 1000 + g[0].to_int() + (if hit { 1 } else { 0 })
+  }
+  r
+}
 pub fn main(w : World) -> Int {
   let b1 = Bytes::new(64)
   b1[0] = b'\x2A'
@@ -2311,23 +2328,27 @@ pub fn main(w : World) -> Int {
   b2[0] = b'\x2B'
   let m2 : Mutex[Int] = Mutex::new(0)
   let r2 = check_loop_update(b2, m2)
+  let b3 = Bytes::new(64)
+  b3[0] = b'\x2C'
+  let ks : Array[CustomEqBox] = [CustomEqBox::{ buf: b3 }]
+  let r3 = check_contains_custom_eq(b3, ks)
   let m1v = m1.with_lock(fn(x : Int) -> Int { x })
   let m2v = m2.with_lock(fn(x : Int) -> Int { x })
   io_println(
     w,
-    "T11:" + r1.to_string() + ":" + r2.to_string() + ":" + m1v.to_string() + ":" + m2v.to_string() + ":" + b1.length().to_string() + ":" + b2.length().to_string(),
+    "T11:" + r1.to_string() + ":" + r2.to_string() + ":" + r3.to_string() + ":" + m1v.to_string() + ":" + m2v.to_string() + ":" + b1.length().to_string() + ":" + b2.length().to_string() + ":" + b3.length().to_string(),
   )
   0
 }
 EOF
-EXP_T11="T11:42127:43085:64:64:0:0"
+EXP_T11="T11:42127:43085:44127:64:64:0:0:0"
 "$PIONC" build -o "$TMP_DIR/ib_t11_dev" "$TMP_DIR/ib_mutex_update.pion"
 GOT_T11_DEV="$("$TMP_DIR/ib_t11_dev")"
 [ "$GOT_T11_DEV" = "$EXP_T11" ] || { echo "FAIL: ib_t11 dev: got $GOT_T11_DEV expected $EXP_T11" >&2; exit 1; }
 "$PIONC" build --release --emit-ssa "$TMP_DIR/ib_t11_rel.ssa" -o "$TMP_DIR/ib_t11_rel" "$TMP_DIR/ib_mutex_update.pion"
 GOT_T11_REL="$("$TMP_DIR/ib_t11_rel")"
 [ "$GOT_T11_REL" = "$EXP_T11" ] || { echo "FAIL: ib_t11 rel: got $GOT_T11_REL expected $EXP_T11" >&2; exit 1; }
-# Mutation-proof SSA gate: BOTH check_block_update and check_loop_update MUST heap-allocate BytesView
+# Mutation-proof SSA gate: check_block_update, check_loop_update, and check_contains_custom_eq MUST heap-allocate BytesView
 T11_BLK_SSA="$(awk '/function .* \$pion_fn_check_block_update\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_t11_rel.ssa")"
 T11_BLK_ALLOCS="$(printf '%s\n' "$T11_BLK_SSA" | grep -c 'pion_alloc_uninit(w 24, w 4' || true)"
 if [ "$T11_BLK_ALLOCS" -lt 1 ]; then
@@ -2338,6 +2359,12 @@ T11_LOOP_SSA="$(awk '/function .* \$pion_fn_check_loop_update\(/ { p=1 } p { pri
 T11_LOOP_ALLOCS="$(printf '%s\n' "$T11_LOOP_SSA" | grep -c 'pion_alloc_uninit(w 24, w 4' || true)"
 if [ "$T11_LOOP_ALLOCS" -lt 1 ]; then
   echo "FAIL: check_loop_update stack-elided BytesView across Mutex::update (expected >=1 heap view alloc, got $T11_LOOP_ALLOCS)" >&2
+  exit 1
+fi
+T11_CONT_SSA="$(awk '/function .* \$pion_fn_check_contains_custom_eq\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_t11_rel.ssa")"
+T11_CONT_ALLOCS="$(printf '%s\n' "$T11_CONT_SSA" | grep -c 'pion_alloc_uninit(w 24, w 4' || true)"
+if [ "$T11_CONT_ALLOCS" -lt 1 ]; then
+  echo "FAIL: check_contains_custom_eq stack-elided BytesView across custom-Eq Array::contains (expected >=1 heap view alloc, got $T11_CONT_ALLOCS)" >&2
   exit 1
 fi
 if command -v node >/dev/null 2>&1; then
