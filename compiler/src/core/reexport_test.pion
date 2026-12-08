@@ -365,10 +365,17 @@ test "pub use: sibling file resolves re-exported symbols via package-level impor
   ]
   let pc = check_source_files_with_imports("pkg_c", ["c1.pion", "c2.pion"], srcs, imp, true)
   assert_true(pc.diagnostics.length() == 0, check_result_to_json(pc.diagnostics))
-  // File-local alias prevents fallback to a sibling file's re-exporting alias:
+  // File-local alias prevents fallback to a sibling file's re-exporting alias
+  // AND resolves direct symbols against this file's own package even when a
+  // later sibling file binds the same alias name to another package:
   // put `plain` BEFORE `pkg_b` so package-level `tc.import_aliases["b"]` points
-  // at `pkg_b`; `a1.pion` must NOT silently rewrite `b::f()` to `pkg_a::f`.
-  let plain = rx_t_check("plain", "pub fn only_plain() -> Int { 1 }\n", [])
+  // at `pkg_b`; `a1.pion` must resolve `b::*` against `plain`, NOT `pkg_b`.
+  let plain = rx_t_check(
+    "plain",
+    "pub struct PS { pub n : Int }\nstruct PrivS { n : Int }\npub enum PE { A(Int)\n B }\nenum PrivE { X }\npub trait PT { fn id(self) -> Int }\ntrait PrivT { fn id(self) -> Int }\npub let PK : Int = 7\nlet PRIV_K : Int = 9\npub fn only_plain() -> Int { 1 }\nfn priv_fn() -> Int { 2 }\n",
+    [],
+  )
+  assert_true(plain.diagnostics.length() == 0, check_result_to_json(plain.diagnostics))
   let imp2 = [
     imported_pkg_new("pkg_a", pa.tc),
     imported_pkg_new("pkg_b", pb.tc),
@@ -380,6 +387,51 @@ test "pub use: sibling file resolves re-exported symbols via package-level impor
   ]
   let pc2 = check_source_files_with_imports("pkg_c2", ["a1.pion", "a2.pion"], srcs2, imp2, true)
   assert_true(pc2.diagnostics.length() > 0, "a1.pion must not fall back to sibling pkg_b re-export")
-  assert_true(pc2.pkg.files[0].src_decls.length() == 0, "a1.pion must have zero re-export rewrites")
+  let pc2_json = check_result_to_json(pc2.diagnostics)
+  assert_true(pc2_json.contains("plain"), "a1.pion error must name plain, got: " + pc2_json)
+  assert_true(!pc2_json.contains("@canon:"), "diagnostics must never leak @canon:, got: " + pc2_json)
   assert_true(pc2.pkg.files[1].src_decls.length() > 0, "a2.pion must still rewrite its own pkg_b re-export")
+
+  // Positive: both sibling files use the same alias `b` for different packages
+  // (`plain` vs `pkg_b`) across functions, structs, enums, traits, consts, and
+  // match patterns; full typecheck + source_view_pkg + QBE SSA must succeed.
+  let srcs_ok = [
+    "import \"plain\" as b\nstruct LocalImpl { v : Int }\nimpl b::PT for LocalImpl { fn id(self) -> Int { self.v } }\npub fn use_plain(s : b::PS, e : b::PE, x : Int) -> Int {\n  let m = match e { b::PE::A(k) => k\n b::PE::B => 0 }\n  let c = match x { b::PK => 10\n _ => 0 }\n  let li = LocalImpl::{ v: s.n }\n  b::only_plain() + m + c + b::PK + li.id()\n}\n",
+    "import \"pkg_b\" as b\npub fn use_reexport(x : b::Boxed) -> Int { b::f() + x.v + b::K }\n",
+  ]
+  let pc_ok = check_source_files_with_imports("pkg_c_ok", ["a1.pion", "a2.pion"], srcs_ok, imp2, true)
+  assert_true(pc_ok.diagnostics.length() == 0, check_result_to_json(pc_ok.diagnostics))
+  let sv = source_view_pkg(pc_ok.pkg)
+  assert_true(sv.files[0].src_decls.length() == 0, "source_view_pkg must restore a1.pion decls")
+  let ssa_ok = emit_qbe_package_multi(pc_ok.pkg, pc_ok.tc, false, false, []).ssa
+  assert_true(ssa_ok.length() > 0, "QBE SSA emission must succeed for colliding sibling aliases")
+
+  // Privacy: colliding file-local alias rewrite onto `@canon:` must NEVER bypass
+  // `E_PRIVATE_SYMBOL` for private structs, enums, traits, fns, or consts.
+  let priv_cases : Array[(String, String)] = [
+    ("priv_struct_ty", "import \"plain\" as b\npub fn f(x : b::PrivS) -> Int { 0 }\n"),
+    ("priv_struct_lit", "import \"plain\" as b\npub fn f() -> Int { let _ = b::PrivS::{ n: 1 }\n 0 }\n"),
+    ("priv_enum_ty", "import \"plain\" as b\npub fn f(x : b::PrivE) -> Int { 0 }\n"),
+    ("priv_enum_ctor", "import \"plain\" as b\npub fn f() -> Int { let _ = b::PrivE::X\n 0 }\n"),
+    ("priv_trait_dyn", "import \"plain\" as b\npub fn f(x : dyn b::PrivT) -> Int { 0 }\n"),
+    ("priv_trait_bound", "import \"plain\" as b\npub fn f[T : b::PrivT](x : T) -> Int { 0 }\n"),
+    ("priv_fn_call", "import \"plain\" as b\npub fn f() -> Int { b::priv_fn() }\n"),
+    ("priv_const_ref", "import \"plain\" as b\npub fn f() -> Int { b::PRIV_K }\n"),
+    ("priv_const_pat", "import \"plain\" as b\npub fn f(x : Int) -> Int { match x { b::PRIV_K => 1\n _ => 0 } }\n"),
+  ]
+  let mut ci = 0
+  while ci < priv_cases.length() {
+    let (cname, src1) = priv_cases[ci]
+    let pr = check_source_files_with_imports(
+      "pkg_priv_" + cname,
+      ["a1.pion", "a2.pion"],
+      [src1, "import \"pkg_b\" as b\npub fn g() -> Int { b::f() }\n"],
+      imp2,
+      true,
+    )
+    let pj = check_result_to_json(pr.diagnostics)
+    assert_true(pj.contains("E_PRIVATE_SYMBOL"), cname + " must report E_PRIVATE_SYMBOL, got: " + pj)
+    assert_true(!pj.contains("@canon:"), cname + " must not leak @canon:, got: " + pj)
+    ci = ci + 1
+  }
 }
