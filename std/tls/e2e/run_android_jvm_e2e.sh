@@ -361,7 +361,12 @@ int main(int argc, char **argv) {
     die("fqdn GET failed");
   }
 
-  /* 12. pion_tls_connect_ex with 255-byte ALPN and timeout. */
+  /* 12. Non-ASCII ALPN rejected early; 255-byte ASCII ALPN round-trips verbatim on the wire. */
+  if (pion_tls_connect_ex("localhost", port, 1, 5000, "h2\xc3\xa9", &fd, err, sizeof err) != NULL ||
+      !strstr(err, "ASCII")) {
+    fprintf(stderr, "non-ASCII ALPN was not rejected with ASCII error: %s\n", err);
+    die("non-ASCII ALPN rejection failed");
+  }
   char long_alpn[256];
   long_alpn[0] = 'p';
   memset(long_alpn + 1, 'a', 254);
@@ -385,7 +390,10 @@ int main(int argc, char **argv) {
   }
   rn = read_all(h, resp, sizeof resp);
   pion_tls_close(h);
-  if (rn <= 0 || !strstr(resp, "200 OK")) die("ALPN GET failed");
+  if (rn <= 0 || !strstr(resp, "200 OK") || !strstr(resp, long_alpn)) {
+    fprintf(stderr, "ALPN GET resp missing server ALPN: %s\n", resp);
+    die("ALPN GET failed");
+  }
 
   /* 13. Deterministic gated Timeout (25 ms default) + reuse + timeout_ms=-1 infinite override. */
   h = pion_tls_connect_ex("localhost", port, 1, 5000, NULL, &fd, err, sizeof err);
@@ -536,7 +544,7 @@ for _ in range(count):
     elif path == "/echo" and method == "POST":
         out = body
     else:
-        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0]}).encode()
+        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0], "alpn": s.selected_alpn_protocol() or ""}).encode()
     s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(out) + out)
     try:
         s.unwrap()

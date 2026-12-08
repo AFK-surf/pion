@@ -185,6 +185,12 @@ static int encode_alpn_wire(
       set_err(err_buf, err_cap, "invalid ALPN protocol entry (must be 1..255 bytes)");
       return -1;
     }
+    for (size_t i = 0; i < len; i++) {
+      if ((unsigned char)p[i] > 0x7f) {
+        set_err(err_buf, err_cap, "invalid ALPN protocol entry (must be ASCII)");
+        return -1;
+      }
+    }
     total += 1 + len;
     if (!comma) {
       break;
