@@ -4045,3 +4045,204 @@ test "wasm32_compact_stack_clo_and_box_helpers" {
   )
   assert_eq(classify_symbol("__pion_rtw2_stk_box3"), "runtime_mem")
 }
+
+///|
+val struct PirArrPack1 {
+  b : Byte
+}
+
+///|
+val struct PirArrPack4 {
+  a : Byte
+  b : Byte
+  c : Byte
+  d : Byte
+}
+
+///|
+val struct PirArrPack8 {
+  x : Int
+  y : Int
+}
+
+///|
+enum PirArrUnitEnum {
+  PauA
+  PauB
+  PauC
+}
+
+///|
+test "pir_arr_make_zero_and_fill_unrolled" {
+  // 1. SSA contract: Native emits zero-init bit 30 (0x40000000) for 1B/4B/8B non-RC
+  //    Array/FixedArray/ImmArray::make (1-call fast path on literal 0), never for String
+  //    or unresolved generic TParam, and never on Wasm32 (Wasm32 keeps ABI untouched and
+  //    uses memset for 8B zero + 4x-unrolled storel for 4B/8B non-zero).
+  let src =
+    #|pub fn mk_zero_lit(n : Int) -> Int {
+    #|  let a : Array[Byte] = Array::make(n, b'\x00')
+    #|  let b : FixedArray[Int] = FixedArray::make(n, 0)
+    #|  let c : ImmArray[Int64] = ImmArray::make(n, 0L)
+    #|  a.length() + b.length() + c.length()
+    #|}
+    #|pub fn mk_dyn_4b_8b(n : Int, v4 : Int, v8 : Int64) -> Int64 {
+    #|  let a = FixedArray::make(n, v4)
+    #|  let b = FixedArray::make(n, v8)
+    #|  a.fill(v4)
+    #|  b.fill(v8)
+    #|  a[0].to_int64() + b[0]
+    #|}
+    #|pub fn mk_rc_and_generic[T](n : Int, s : String, x : T) -> Int {
+    #|  let a = Array::make(n, s)
+    #|  let b = Array::make(n, x)
+    #|  a.length() + b.length()
+    #|}
+  let cr = check_source_files_full("p_arr_zf", ["p_arr_zf.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  assert_true(res_nat.ssa.contains(", w 1073741826)"), "native 1B zero-init flag")
+  assert_true(res_nat.ssa.contains(", w 1073741828)"), "native 4B zero-init flag")
+  assert_true(res_nat.ssa.contains(", w 1073741824)"), "native 8B zero-init flag")
+  assert_true(res_nat.ssa.contains("@fw_ub_"), "native unrolled fill loop")
+  assert_true(!res_wasm.ssa.contains("1073741824"), "wasm32 must not emit 0x40000000")
+  assert_true(!res_wasm.ssa.contains("1073741826"), "wasm32 must not emit 0x40000002")
+  assert_true(!res_wasm.ssa.contains("1073741828"), "wasm32 must not emit 0x40000004")
+  assert_true(res_wasm.ssa.contains("@fw_ub_"), "wasm32 unrolled fill loop")
+  assert_true(emit_wasm_from_ssa(res_wasm.ssa).length() > 8, "wasm32 compiles cleanly")
+
+  // 2. Runtime correctness across boundary lengths (0..65 + >256 KiB), 1B/4B/8B/packed/enum,
+  //    signed IEEE-754 -0.0f / -0.0 bit preservation, and FixedArray::fill.
+  let lens : Array[Int] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65]
+  let mut li = 0
+  while li < lens.length() {
+    let n = lens[li]
+    // 1B (Byte, Bool, Int8, 1B packed val struct)
+    let ab0 = FixedArray::make(n, b'\x00')
+    let ab1 = FixedArray::make(n, b'\x5A')
+    let ap1 = FixedArray::make(n, PirArrPack1::{ b: b'\x3C' })
+    assert_eq(ab0.length(), n)
+    assert_eq(ab1.length(), n)
+    assert_eq(ap1.length(), n)
+    let mut i = 0
+    while i < n {
+      assert_eq(ab0[i], b'\x00')
+      assert_eq(ab1[i], b'\x5A')
+      assert_eq(ap1[i].b, b'\x3C')
+      i += 1
+    }
+    ab1.fill(b'\x00')
+    ab0.fill(b'\xA5')
+    i = 0
+    while i < n {
+      assert_eq(ab1[i], b'\x00')
+      assert_eq(ab0[i], b'\xA5')
+      i += 1
+    }
+
+    // 4B (Int, Float +0.0f / -0.0f / non-zero, 4B packed val struct)
+    let ai0 = FixedArray::make(n, 0)
+    let ai1 = FixedArray::make(n, -0x1234567)
+    let afp0 = FixedArray::make(n, 0.0f)
+    let afn0 = FixedArray::make(n, -0.0f)
+    let af1 = FixedArray::make(n, 3.25f)
+    let ap4 = FixedArray::make(n, PirArrPack4::{ a: b'\x11', b: b'\x22', c: b'\x33', d: b'\x44' })
+    assert_eq(ai0.length(), n)
+    assert_eq(ai1.length(), n)
+    assert_eq(afp0.length(), n)
+    assert_eq(afn0.length(), n)
+    assert_eq(af1.length(), n)
+    assert_eq(ap4.length(), n)
+    i = 0
+    while i < n {
+      assert_eq(ai0[i], 0)
+      assert_eq(ai1[i], -0x1234567)
+      assert_eq(afp0[i].reinterpret_as_uint(), 0U)
+      assert_eq(afn0[i].reinterpret_as_uint(), 0x80000000U)
+      assert_eq(af1[i].reinterpret_as_uint(), (3.25f).reinterpret_as_uint())
+      assert_eq(ap4[i].a, b'\x11')
+      assert_eq(ap4[i].d, b'\x44')
+      i += 1
+    }
+    ai1.fill(0)
+    ai0.fill(0x7654321)
+    afp0.fill(-0.0f)
+    afn0.fill(0.0f)
+    i = 0
+    while i < n {
+      assert_eq(ai1[i], 0)
+      assert_eq(ai0[i], 0x7654321)
+      assert_eq(afp0[i].reinterpret_as_uint(), 0x80000000U)
+      assert_eq(afn0[i].reinterpret_as_uint(), 0U)
+      i += 1
+    }
+
+    // 8B (Int64, Double +0.0 / -0.0 / non-zero, 8B packed val struct, unit enum, ImmArray)
+    let al0 = FixedArray::make(n, 0L)
+    let al1 = FixedArray::make(n, 0x0123456789ABCDEFL)
+    let adp0 = FixedArray::make(n, 0.0)
+    let adn0 = FixedArray::make(n, -0.0)
+    let ad1 = FixedArray::make(n, -12.5)
+    let ap8 = FixedArray::make(n, PirArrPack8::{ x: 111, y: -222 })
+    let aen = FixedArray::make(n, PirArrUnitEnum::PauC)
+    let aimm = ImmArray::make(n, 0L)
+    assert_eq(al0.length(), n)
+    assert_eq(al1.length(), n)
+    assert_eq(adp0.length(), n)
+    assert_eq(adn0.length(), n)
+    assert_eq(ad1.length(), n)
+    assert_eq(ap8.length(), n)
+    assert_eq(aen.length(), n)
+    assert_eq(aimm.length(), n)
+    i = 0
+    while i < n {
+      assert_eq(al0[i], 0L)
+      assert_eq(al1[i], 0x0123456789ABCDEFL)
+      assert_eq(adp0[i].reinterpret_as_uint64(), 0UL)
+      assert_eq(adn0[i].reinterpret_as_uint64(), 0x8000000000000000UL)
+      assert_eq(ad1[i].reinterpret_as_uint64(), (-12.5).reinterpret_as_uint64())
+      assert_eq(ap8[i].x, 111)
+      assert_eq(ap8[i].y, -222)
+      let ok_en = match aen[i] {
+        PauC => true
+        _ => false
+      }
+      assert_true(ok_en, "unit enum fill")
+      assert_eq(aimm[i], 0L)
+      i += 1
+    }
+    al1.fill(0L)
+    al0.fill(-0x1122334455667788L)
+    adp0.fill(-0.0)
+    adn0.fill(0.0)
+    i = 0
+    while i < n {
+      assert_eq(al1[i], 0L)
+      assert_eq(al0[i], -0x1122334455667788L)
+      assert_eq(adp0[i].reinterpret_as_uint64(), 0x8000000000000000UL)
+      assert_eq(adn0[i].reinterpret_as_uint64(), 0UL)
+      i += 1
+    }
+    li += 1
+  }
+
+  // 3. Negative length & > 256 KiB zero-page arrays
+  let neg4 = FixedArray::make(-5, 0)
+  let neg8 = Array::make(-3, 0L)
+  assert_eq(neg4.length(), 0)
+  assert_eq(neg8.length(), 0)
+  let big4 = FixedArray::make(100000, 0) // 400 KiB
+  let big8 = FixedArray::make(40000, 0L) // 320 KiB
+  assert_eq(big4.length(), 100000)
+  assert_eq(big8.length(), 40000)
+  assert_eq(big4[0], 0)
+  assert_eq(big4[99999], 0)
+  assert_eq(big8[0], 0L)
+  assert_eq(big8[39999], 0L)
+  big4.fill(42)
+  big8.fill(99L)
+  assert_eq(big4[0], 42)
+  assert_eq(big4[99999], 42)
+  assert_eq(big8[0], 99L)
+  assert_eq(big8[39999], 99L)
+}
