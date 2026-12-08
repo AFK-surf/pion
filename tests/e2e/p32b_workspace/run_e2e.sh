@@ -764,6 +764,54 @@ rnames = [s["name"] for s in rn["diff"]["top_symbol_changes"]]
 assert any("Boxed" in n for n in rnames) and any("Box__cafebabe" in n for n in rnames), rnames
 ' "$NS_TR_MOVE" "$NS_TR_REN"
 
+# (9): Package diff sum conservation (`sum(pkg_deltas) == new_attr - old_attr`) including 0 <-> non-zero package transition (forward + reverse)
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, struct, subprocess, sys
+pionc, tmp = sys.argv[1], sys.argv[2]
+def make_elf(syms, text_size=0x300):
+    shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    strtab = b"\0"; symtab = b"\0" * 24
+    for name, off, sz, bind in syms:
+        noff = len(strtab); strtab += name.encode("utf-8") + b"\0"
+        symtab += struct.pack("<IBBHQQ", noff, (bind << 4) | 2, 0, 1, 0x1000 + off, sz)
+    o_text = 0x100; o_sym = o_text + text_size; o_str = o_sym + len(symtab); o_shs = o_str + len(strtab)
+    o_sh = (o_shs + len(shstr) + 7) & ~7
+    ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\0"*9, 2, 62, 1, 0x1000, 0, o_sh, 0, 64, 0, 0, 64, 5, 4)
+    shdrs = b"".join([
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0x1000, o_text, text_size, 0, 0, 16, 0),
+        struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, o_sym, len(symtab), 3, 1, 8, 24),
+        struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, o_str, len(strtab), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, o_shs, len(shstr), 0, 0, 1, 0),
+    ])
+    pad = b"\0" * (o_sh - (o_shs + len(shstr)))
+    return ehdr + b"\0" * (o_text - 64) + b"\x90" * text_size + symtab + strtab + shstr + pad + shdrs
+
+p_old = os.path.join(tmp, "zero_pkg_old.elf")
+p_new = os.path.join(tmp, "zero_pkg_new.elf")
+# Old binary: runner references `models__11223344::Boxed` in a trait impl, while `models__11223344` has 0 .text bytes.
+# New binary: `models__11223344` gains a 31 B function while runner grows by 7 B (total +38 B).
+with open(p_old, "wb") as f:
+    f.write(make_elf([
+        ("pion_pkg_runner_impl_0_0P4_Area_N27_models_u_u11223344_c_cBoxed_M4_area", 0x0, 20, 1),
+    ]))
+with open(p_new, "wb") as f:
+    f.write(make_elf([
+        ("pion_pkg_runner_impl_0_0P4_Area_N27_models_u_u11223344_c_cBoxed_M4_area", 0x0, 27, 1),
+        ("pion_pkg_0L18_models_u_u11223344_fn_helper", 0x40, 31, 1),
+    ]))
+r_old = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_old, "--json"]))
+r_new = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_new, "--json"]))
+fwd = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_new, "--diff", p_old, "--top", "20", "--json"]))
+rev = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_old, "--diff", p_new, "--top", "20", "--json"]))
+assert sum(p["delta_bytes"] for p in fwd["diff"]["packages"]) == r_new["attributed_code_bytes"] - r_old["attributed_code_bytes"], fwd["diff"]
+assert sum(p["delta_bytes"] for p in rev["diff"]["packages"]) == r_old["attributed_code_bytes"] - r_new["attributed_code_bytes"], rev["diff"]
+fwd_pkgs = {p["pkg"]: p["delta_bytes"] for p in fwd["diff"]["packages"]}
+rev_pkgs = {p["pkg"]: p["delta_bytes"] for p in rev["diff"]["packages"]}
+assert fwd_pkgs.get("models__11223344") == 31 and fwd_pkgs.get("runner") == 7, fwd_pkgs
+assert rev_pkgs.get("models__11223344") == -31 and rev_pkgs.get("runner") == -7, rev_pkgs
+PYEOF
+
 NS_TXT="$("$PIONC" diag native-size "$APP_BIN" --top 5)"
 printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' && printf '%s' "$NS_TXT" | grep -q 'top init_consts bodies:' || {
   echo "FAIL: pionc diag native-size text output unexpected: $NS_TXT" >&2

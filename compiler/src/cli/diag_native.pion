@@ -192,12 +192,6 @@ fn diag_native_strip_canon_hash(raw_pkg : String) -> (String, String) {
 }
 
 ///|
-fn diag_native_split_pkg_hash(raw_pkg : String) -> String {
-  let (base, canon) = diag_native_strip_canon_hash(raw_pkg)
-  if canon.length() > 0 { base } else { "" }
-}
-
-///|
 fn diag_native_is_init_rest(rest : String) -> Bool {
   rest == "init_consts" ||
   drv_starts_with(rest, "init_consts_") ||
@@ -315,122 +309,6 @@ fn diag_native_parse_uint_at(s : String, pos : Int) -> (Int, Int) {
     }
   }
   (acc, i)
-}
-
-///|
-/// Collects referenced hashed package IDs (`pkg__<8hex>`) that appear at explicit
-/// `pkg::` qualifier positions inside `0L`/`0P`/`0N` segments (plus bare `a` in `0P`
-/// for `builtin_eq_` / `drop_enum_` where `qbe_mangle_qual_sym` encodes `(pkg, Type)`).
-/// This allows type-only packages (0 `.text` bytes of their own) to participate in
-/// Phase 1 / Phase 2 `--diff` pairing without adding fake rows to `diff.packages`.
-fn diag_native_add_ref_pkg_from_prefix(x : String, out : Map[String, Bool]) -> Unit {
-  let n = x.length()
-  let mut sep = -1
-  let mut i = 0
-  while i + 1 < n {
-    if x.code_unit_at(i) == 58 && x.code_unit_at(i + 1) == 58 {
-      sep = i
-      break
-    }
-    i = i + 1
-  }
-  if sep > 0 {
-    let head = slice_str(x, 0, sep)
-    if diag_native_split_pkg_hash(head).length() > 0 {
-      out.set(head, true)
-    }
-  }
-}
-
-///|
-fn diag_native_scan_ref_pkgs_tail(
-  s : String,
-  bare_0p_a_is_pkg : Bool,
-  out : Map[String, Bool],
-  depth : Int,
-) -> Unit {
-  if depth > 16 {
-    return
-  }
-  let n = s.length()
-  let mut i = 0
-  while i < n {
-    let c = s.code_unit_at(i)
-    if c == 48 && i + 2 < n {
-      let tag = s.code_unit_at(i + 1)
-      if tag == 76 {
-        let (plen, p1) = diag_native_parse_uint_at(s, i + 2)
-        if plen > 0 && plen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-          let bstart = p1 + 1
-          let bend = bstart + plen
-          if bend <= n {
-            diag_native_scan_ref_pkgs_tail(slice_str(s, bstart, bend), false, out, depth + 1)
-            i = bend
-            continue
-          }
-        }
-      } else if tag == 80 {
-        let (la, p1) = diag_native_parse_uint_at(s, i + 2)
-        if la >= 0 && la <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-          let astart = p1 + 1
-          let aend = astart + la
-          if aend + 2 < n && s.code_unit_at(aend) == 95 && s.code_unit_at(aend + 1) == 78 {
-            let (lb, p2) = diag_native_parse_uint_at(s, aend + 2)
-            if lb >= 0 && lb <= 100000 && p2 > aend + 2 && p2 < n && s.code_unit_at(p2) == 95 {
-              let bstart = p2 + 1
-              let bend = bstart + lb
-              if bend <= n {
-                let a = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, astart, aend)))
-                let b = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, bstart, bend)))
-                if bare_0p_a_is_pkg && diag_native_split_pkg_hash(a).length() > 0 {
-                  out.set(a, true)
-                } else {
-                  diag_native_add_ref_pkg_from_prefix(a, out)
-                }
-                diag_native_add_ref_pkg_from_prefix(b, out)
-                i = bend
-                continue
-              }
-            }
-          }
-        }
-      } else if tag == 78 {
-        let (nlen, p1) = diag_native_parse_uint_at(s, i + 2)
-        if nlen > 0 && nlen <= 100000 && p1 > i + 2 && p1 < n && s.code_unit_at(p1) == 95 {
-          let nstart = p1 + 1
-          let nend = nstart + nlen
-          if nend <= n {
-            let nm = diag_native_sanitize_utf8(dm_decode_ident_rev(slice_str(s, nstart, nend)))
-            diag_native_add_ref_pkg_from_prefix(nm, out)
-            i = nend
-            continue
-          }
-        }
-      }
-    }
-    i = i + 1
-  }
-}
-
-///|
-fn diag_native_collect_ref_pkg_ids(rep : DiagNativeReport) -> Array[String] {
-  let seen : Map[String, Bool] = Map([])
-  let mut i = 0
-  while i < rep.symbols.length() {
-    let s = diag_native_strip_chunk_prefix(rep.symbols[i].name)
-    let mut tail = s
-    if drv_starts_with(s, "pion_icp_") {
-      let (_, rest) = dm_decode_pkg_prefix(slice_str(s, 9, s.length()))
-      tail = rest
-    } else if drv_starts_with(s, "pion_") {
-      let (rp, rest) = dm_decode_pkg_prefix(slice_str(s, 5, s.length()))
-      tail = if rp.length() > 0 { rest } else { slice_str(s, 5, s.length()) }
-    }
-    let bare_a = drv_starts_with(tail, "builtin_eq_") || drv_starts_with(tail, "drop_enum_")
-    diag_native_scan_ref_pkgs_tail(tail, bare_a, seen, 0)
-    i = i + 1
-  }
-  seen.keys()
 }
 
 ///|
@@ -1234,105 +1112,60 @@ fn diag_native_compute_pkg_diff(
     }
     i = i + 1
   }
-  // Phase 2: unique base-name pairing among remaining unmatched hashed packages
-  // (including type-only packages referenced solely via explicit `pkg::` qualifiers).
-  let old_ref_ids = diag_native_collect_ref_pkg_ids(old)
-  let cur_ref_ids = diag_native_collect_ref_pkg_ids(cur)
-  let old_all_ids : Map[String, Bool] = Map([])
-  i = 0
-  while i < old.packages.length() {
-    old_all_ids.set(old.packages[i].pkg, true)
-    i = i + 1
-  }
-  i = 0
-  while i < old_ref_ids.length() {
-    old_all_ids.set(old_ref_ids[i], true)
-    i = i + 1
-  }
-  let cur_all_ids : Map[String, Bool] = Map([])
-  i = 0
-  while i < cur.packages.length() {
-    cur_all_ids.set(cur.packages[i].pkg, true)
-    i = i + 1
-  }
-  i = 0
-  while i < cur_ref_ids.length() {
-    cur_all_ids.set(cur_ref_ids[i], true)
-    i = i + 1
-  }
-  let cur_id_list = cur_all_ids.keys()
-  let old_id_list = old_all_ids.keys()
-  // Exact match on type-only referenced package IDs too so unchanged deps never pair away.
-  i = 0
-  while i < cur_id_list.length() {
-    let cid = cur_id_list[i]
-    if old_all_ids.get(cid) == Some(true) {
-      matched_cur.set(cid, true)
-      matched_old.set(cid, true)
-    }
-    i = i + 1
-  }
+  // Phase 2: unique base-name pairing among remaining unmatched hashed packages.
+  // Operating strictly on `old.packages` / `cur.packages` partitions every package
+  // into exactly one bucket so sum(pkg_deltas) == cur.attributed - old.attributed.
   let old_base_cnt : Map[String, Int] = Map([])
   let old_base_raw : Map[String, String] = Map([])
   i = 0
-  while i < old_id_list.length() {
-    let oid = old_id_list[i]
-    if matched_old.get(oid) != Some(true) {
-      let bn = diag_native_split_pkg_hash(oid)
-      if bn.length() > 0 {
-        let c = match old_base_cnt.get(bn) {
-          Some(v) => v + 1
-          None => 1
-        }
-        old_base_cnt.set(bn, c)
-        old_base_raw.set(bn, oid)
+  while i < old.packages.length() {
+    let p = old.packages[i]
+    if matched_old.get(p.pkg) != Some(true) && p.base_name.length() > 0 {
+      let c = match old_base_cnt.get(p.base_name) {
+        Some(v) => v + 1
+        None => 1
       }
+      old_base_cnt.set(p.base_name, c)
+      old_base_raw.set(p.base_name, p.pkg)
     }
     i = i + 1
   }
   let cur_base_cnt : Map[String, Int] = Map([])
   let cur_base_raw : Map[String, String] = Map([])
   i = 0
-  while i < cur_id_list.length() {
-    let cid = cur_id_list[i]
-    if matched_cur.get(cid) != Some(true) {
-      let bn = diag_native_split_pkg_hash(cid)
-      if bn.length() > 0 {
-        let c = match cur_base_cnt.get(bn) {
-          Some(v) => v + 1
-          None => 1
-        }
-        cur_base_cnt.set(bn, c)
-        cur_base_raw.set(bn, cid)
+  while i < cur.packages.length() {
+    let p = cur.packages[i]
+    if matched_cur.get(p.pkg) != Some(true) && p.base_name.length() > 0 {
+      let c = match cur_base_cnt.get(p.base_name) {
+        Some(v) => v + 1
+        None => 1
       }
+      cur_base_cnt.set(p.base_name, c)
+      cur_base_raw.set(p.base_name, p.pkg)
     }
     i = i + 1
   }
   let old_remap : Map[String, String] = Map([])
   i = 0
-  while i < cur_id_list.length() {
-    let cid = cur_id_list[i]
-    if matched_cur.get(cid) != Some(true) {
-      let bn = diag_native_split_pkg_hash(cid)
-      if bn.length() > 0 && cur_base_cnt.get(bn) == Some(1) && old_base_cnt.get(bn) == Some(1) {
+  while i < cur.packages.length() {
+    let p = cur.packages[i]
+    if matched_cur.get(p.pkg) != Some(true) && p.base_name.length() > 0 {
+      let bn = p.base_name
+      if cur_base_cnt.get(bn) == Some(1) && old_base_cnt.get(bn) == Some(1) {
         match old_base_raw.get(bn) {
           Some(old_raw) => {
-            matched_cur.set(cid, true)
+            matched_cur.set(p.pkg, true)
             matched_old.set(old_raw, true)
-            // Use the new-side canonical raw ID `cid` as the pair identity so Phase 2
+            // Use the new-side canonical raw ID `p.pkg` as the pair identity so Phase 2
             // keys are strictly disjoint from Phase 1 IDs (e.g. root `math` vs relocated `math__<hash>`).
-            old_remap.set(old_raw, cid)
+            old_remap.set(old_raw, p.pkg)
             let ob = match old_map.get(old_raw) {
               Some(v) => v
               None => 0L
             }
-            let nb = match cur_map.get(cid) {
-              Some(v) => v
-              None => 0L
-            }
-            let delta = nb - ob
+            let delta = p.code_bytes - ob
             if delta != 0L {
-              out.push((cid, ob, nb, delta))
+              out.push((p.pkg, ob, p.code_bytes, delta))
             }
           }
           None => ()
