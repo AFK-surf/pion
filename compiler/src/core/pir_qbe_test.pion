@@ -3534,9 +3534,10 @@ test "pir_scalar_leaf_hot_inline_and_f32_math" {
   assert_true(!hk_ssa.contains("$pion_math_floor"), "Float::floor must not call pion_math_floor")
   assert_true(!hk_ssa.contains("$pion_math_ceil"), "Float::ceil must not call pion_math_ceil")
   assert_true(!hk_ssa.contains("$pion_math_abs"), "Double::abs must inline bitwise on Native")
-  assert_true(hk_ssa.contains("call $floorf("), "Float::floor emits floorf")
-  assert_true(hk_ssa.contains("call $ceilf("), "Float::ceil emits ceilf")
-  assert_true(hk_ssa.contains("call $truncf("), "Float::trunc emits truncf")
+  assert_true(hk_ssa.contains("=s floor "), "Float::floor emits QBE floor")
+  assert_true(hk_ssa.contains("=s ceil "), "Float::ceil emits QBE ceil")
+  assert_true(hk_ssa.contains("=s trunc "), "Float::trunc emits QBE trunc")
+  assert_true(!hk_ssa.contains("call $floorf(") && !hk_ssa.contains("call $ceilf(") && !hk_ssa.contains("call $truncf("), "Float floor/ceil/trunc must not call libm")
   assert_true(hk_ssa.contains("call $roundf("), "Float::round emits roundf")
   assert_true(res_wasm.ssa.contains("call $fabsf("), "Wasm32 Float::abs emits fabsf -> f32.abs")
   assert_true(res_wasm.ssa.contains("call $pion_math_abs("), "Wasm32 Double::abs emits pion_math_abs -> f64.abs")
@@ -4453,4 +4454,57 @@ test "bulk FixedArray::blit_to memmove, Bytes::copy_from_fixed_array, and simd_f
   assert_eq(px.read_u32_le(4), 0xAABBCCDDU)
   assert_eq(px.read_u32_le(12), 0xAABBCCDDU)
   assert_eq(px.read_u32_le(16), 0U)
+}
+
+///|
+test "p146_fp_directed_rounding_ssa_wasm_and_inline" {
+  let src =
+    #|fn tile_coord(x : Float) -> Int {
+    #|  x.floor().to_int() + x.ceil().to_int() + x.trunc().to_int()
+    #|}
+    #|pub fn kernel(xs : FixedArray[Float], ds : FixedArray[Double]) -> Double {
+    #|  let mut acc = 0.0
+    #|  let mut i = 0
+    #|  while i < xs.length() {
+    #|    let k = tile_coord(xs[i])
+    #|    let d = ds[i]
+    #|    acc = acc + k.to_double() + d.floor() + d.ceil() + d.trunc() + math_floor(d) + math_ceil(d) + math_trunc(d)
+    #|    i = i + 1
+    #|  }
+    #|  acc
+    #|}
+  let cr = check_source_files_full("p146_rnd", ["p146_rnd.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res_nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let res_wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  let kf = pir_test_extract_fn_ssa(res_nat.ssa, "$pion_fn_kernel(")
+  let kf_w = pir_test_extract_fn_ssa(res_wasm.ssa, "$pion_fn_kernel(")
+  assert_true(!kf.contains("call $pion_fn_tile_coord("), "leaf helper calling floor/ceil/trunc must inline into loop")
+  assert_true(kf.contains("=s floor ") && kf.contains("=s ceil ") && kf.contains("=s trunc "), "Native Float floor/ceil/trunc emit QBE ops")
+  assert_true(kf.contains("=d floor ") && kf.contains("=d ceil ") && kf.contains("=d trunc "), "Native Double/math floor/ceil/trunc emit QBE ops")
+  assert_true(kf_w.contains("=s floor ") && kf_w.contains("=s ceil ") && kf_w.contains("=s trunc "), "Wasm32 Float floor/ceil/trunc emit QBE ops")
+  assert_true(kf_w.contains("=d floor ") && kf_w.contains("=d ceil ") && kf_w.contains("=d trunc "), "Wasm32 Double/math floor/ceil/trunc emit QBE ops")
+  assert_true(!kf.contains("call $floorf(") && !kf.contains("call $ceilf(") && !kf.contains("call $truncf("), "no libm float calls")
+  assert_true(!kf.contains("call $pion_math_floor(") && !kf.contains("call $pion_math_ceil(") && !kf.contains("call $trunc("), "no libm/rt double calls")
+  let wasm = emit_wasm_from_ssa(res_wasm.ssa)
+  assert_true(wasm.length() > 16, "Wasm32 emission succeeds")
+  let mut has_f32_floor = false
+  let mut has_f32_ceil = false
+  let mut has_f32_trunc = false
+  let mut has_f64_floor = false
+  let mut has_f64_ceil = false
+  let mut has_f64_trunc = false
+  let mut bi = 0
+  while bi < wasm.length() {
+    let b = wasm[bi].to_int()
+    if b == 0x8E { has_f32_floor = true }
+    if b == 0x8D { has_f32_ceil = true }
+    if b == 0x8F { has_f32_trunc = true }
+    if b == 0x9C { has_f64_floor = true }
+    if b == 0x9B { has_f64_ceil = true }
+    if b == 0x9D { has_f64_trunc = true }
+    bi = bi + 1
+  }
+  assert_true(has_f32_floor && has_f32_ceil && has_f32_trunc, "Wasm32 emits f32 floor/ceil/trunc opcodes")
+  assert_true(has_f64_floor && has_f64_ceil && has_f64_trunc, "Wasm32 emits f64 floor/ceil/trunc opcodes")
 }

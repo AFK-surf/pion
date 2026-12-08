@@ -195,6 +195,60 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 	return 0;
 }
 
+static uint32_t
+f32_round_bits(uint32_t bits, int op)
+{
+	uint32_t sign = bits & 0x80000000u;
+	uint32_t mag = bits & 0x7fffffffu;
+	int exp = (int)(mag >> 23) - 127;
+	if (exp >= 23)
+		return bits;
+	if (exp < 0) {
+		if (mag == 0)
+			return bits;
+		if (op == Ofloor)
+			return sign ? 0xbf800000u : 0x00000000u;
+		if (op == Oceil)
+			return sign ? 0x80000000u : 0x3f800000u;
+		return sign;
+	}
+	uint32_t step = 1u << (23 - exp);
+	uint32_t frac_mask = step - 1u;
+	if ((mag & frac_mask) == 0)
+		return bits;
+	uint32_t trunc_bits = bits & ~frac_mask;
+	if ((op == Ofloor && sign != 0) || (op == Oceil && sign == 0))
+		trunc_bits += step;
+	return trunc_bits;
+}
+
+static uint64_t
+f64_round_bits(uint64_t bits, int op)
+{
+	uint64_t sign = bits & 0x8000000000000000ULL;
+	uint64_t mag = bits & 0x7fffffffffffffffULL;
+	int exp = (int)(mag >> 52) - 1023;
+	if (exp >= 52)
+		return bits;
+	if (exp < 0) {
+		if (mag == 0)
+			return bits;
+		if (op == Ofloor)
+			return sign ? 0xbff0000000000000ULL : 0x0000000000000000ULL;
+		if (op == Oceil)
+			return sign ? 0x8000000000000000ULL : 0x3ff0000000000000ULL;
+		return sign;
+	}
+	uint64_t step = 1ULL << (52 - exp);
+	uint64_t frac_mask = step - 1ULL;
+	if ((mag & frac_mask) == 0)
+		return bits;
+	uint64_t trunc_bits = bits & ~frac_mask;
+	if ((op == Ofloor && sign != 0) || (op == Oceil && sign == 0))
+		trunc_bits += step;
+	return trunc_bits;
+}
+
 static int
 foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 {
@@ -219,6 +273,15 @@ foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 		case Oneg: xd = -ld; break;
 		case Odiv: xd = ld / rd; break;
 		case Omul: xd = ld * rd; break;
+		case Ofloor:
+		case Oceil:
+		case Otrunc: {
+			uint64_t lb, rb;
+			memcpy(&lb, &ld, sizeof(lb));
+			rb = f64_round_bits(lb, op);
+			memcpy(&xd, &rb, sizeof(xd));
+			break;
+		}
 		case Oswtof: xd = (int32_t)cl->bits.i; break;
 		case Ouwtof: xd = (uint32_t)cl->bits.i; break;
 		case Osltof: xd = (int64_t)cl->bits.i; break;
@@ -238,6 +301,15 @@ foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 		case Oneg: xs = -ls; break;
 		case Odiv: xs = ls / rs; break;
 		case Omul: xs = ls * rs; break;
+		case Ofloor:
+		case Oceil:
+		case Otrunc: {
+			uint32_t lb, rb;
+			memcpy(&lb, &ls, sizeof(lb));
+			rb = f32_round_bits(lb, op);
+			memcpy(&xs, &rb, sizeof(xs));
+			break;
+		}
 		case Oswtof: xs = (int32_t)cl->bits.i; break;
 		case Ouwtof: xs = (uint32_t)cl->bits.i; break;
 		case Osltof: xs = (int64_t)cl->bits.i; break;

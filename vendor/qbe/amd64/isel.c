@@ -548,6 +548,70 @@ Emit:
 		fixarg(&i1->arg[0], argcls(&i, 0), i1, fn);
 		fixarg(&i1->arg[1], argcls(&i, 1), i1, fn);
 		break;
+	case Ofloor:
+	case Oceil:
+	case Otrunc: {
+		/* Branchless baseline-SSE2 IEEE-754 directed rounding (no libm call,
+		 * no SSE4.1 requirement). For |x| < 2^23 (f32) / 2^52 (f64), exact
+		 * integer conversion + optional floor/ceil +-1 adjustment + sign-bit
+		 * OR (preserving -0.0); for |x| >= 2^23/2^52, +-Inf, or NaN, select
+		 * original bit pattern unchanged via cmovb. */
+		int isd = (k == Kd);
+		int ik = isd ? Kl : Kw;
+		int64_t abs_mask = isd ? 0x7fffffffffffffffLL : 0x7fffffffLL;
+		int64_t thresh = isd ? 0x4330000000000000LL : 0x4b000000LL;
+		int ftoi_op = isd ? Odtosi : Ostosi;
+		int itof_op = isd ? Osltof : Oswtof;
+		Ref rx = (rtype(i.arg[0]) == RTmp) ? i.arg[0] : newtmp("rnd", k, fn);
+		Ref bits = newtmp("rnd", ik, fn);
+		Ref abs = newtmp("rnd", ik, fn);
+		Ref sign = newtmp("rnd", ik, fn);
+		Ref iv = newtmp("rnd", ik, fn);
+		Ref t0 = newtmp("rnd", k, fn);
+		Ref t = t0;
+		Ref tbits = newtmp("rnd", ik, fn);
+		Ref tsign = newtmp("rnd", ik, fn);
+		Ref rbits = newtmp("rnd", ik, fn);
+		Ref cr_rng[2] = { abs, getcon(thresh, fn) };
+
+		emit(Ocast, k, i.to, rbits, R);
+		emit(Oxsel + Ciult, ik, rbits, tsign, bits);
+		selcmp(cr_rng, ik, 0, fn);
+		emit(Oor, ik, tsign, tbits, sign);
+		if (i.op != Otrunc) {
+			Ref adj = newtmp("rnd", ik, fn);
+			Ref iv2 = newtmp("rnd", ik, fn);
+			Ref cr_fp[2];
+			t = newtmp("rnd", k, fn);
+			emit(Ocast, ik, tbits, t, R);
+			emit(itof_op, k, t, iv2, R);
+			emit(i.op == Ofloor ? Osub : Oadd, ik, iv2, iv, adj);
+			emit(Oflag + NCmpI + Cfgt, ik, adj, R, R);
+			if (i.op == Ofloor) {
+				cr_fp[0] = t0;
+				cr_fp[1] = rx;
+			} else {
+				cr_fp[0] = rx;
+				cr_fp[1] = t0;
+			}
+			selcmp(cr_fp, k, 0, fn);
+		} else {
+			emit(Ocast, ik, tbits, t0, R);
+		}
+		emit(itof_op, k, t0, iv, R);
+		emit(ftoi_op, ik, iv, rx, R);
+		emit(Oxor, ik, sign, bits, abs);
+		emit(Oand, ik, abs, bits, getcon(abs_mask, fn));
+		i1 = curi;
+		fixarg(&i1->arg[1], ik, i1, fn);
+		emit(Ocast, ik, bits, rx, R);
+		if (!req(rx, i.arg[0])) {
+			emit(Ocopy, k, rx, i.arg[0], R);
+			i1 = curi;
+			fixarg(&i1->arg[0], k, i1, fn);
+		}
+		break;
+	}
 	case Oalloc4:
 	case Oalloc8:
 	case Oalloc16:

@@ -188,6 +188,68 @@ sel(Ins i, Fn *fn)
 		selcmp(i, ck, cc, fn);
 		return;
 	}
+	if (i.op == Ofloor || i.op == Oceil || i.op == Otrunc) {
+		int k = i.cls;
+		int isd = (k == Kd);
+		int ik = isd ? Kl : Kw;
+		int64_t abs_mask = isd ? 0x7fffffffffffffffLL : 0x7fffffffLL;
+		int64_t thresh = isd ? 0x4330000000000000LL : 0x4b000000LL;
+		int ftoi_op = isd ? Odtosi : Ostosi;
+		int itof_op = isd ? Osltof : Oswtof;
+		int fgt_op = isd ? Ocgtd : Ocgts;
+		Ref rx = (rtype(i.arg[0]) == RTmp) ? i.arg[0] : newtmp("rnd", k, fn);
+		Ref bits = newtmp("rnd", ik, fn);
+		Ref abs = newtmp("rnd", ik, fn);
+		Ref sign = newtmp("rnd", ik, fn);
+		Ref inrng = newtmp("rnd", ik, fn);
+		Ref mask = newtmp("rnd", ik, fn);
+		Ref iv = newtmp("rnd", ik, fn);
+		Ref t0 = newtmp("rnd", k, fn);
+		Ref tbits = newtmp("rnd", ik, fn);
+		Ref tsign = newtmp("rnd", ik, fn);
+		Ref diff = newtmp("rnd", ik, fn);
+		Ref masked = newtmp("rnd", ik, fn);
+		Ref rbits = newtmp("rnd", ik, fn);
+
+		emit(Ocast, k, i.to, rbits, R);
+		emit(Oxor, ik, rbits, bits, masked);
+		emit(Oand, ik, masked, diff, mask);
+		emit(Oxor, ik, diff, tsign, bits);
+		emit(Osub, ik, mask, CON_Z, inrng);
+		i0 = curi;
+		fixarg(&i0->arg[0], ik, i0, fn);
+		emit(Ocultl, ik, inrng, abs, getcon(thresh, fn));
+		i0 = curi;
+		fixarg(&i0->arg[1], ik, i0, fn);
+		emit(Oor, ik, tsign, tbits, sign);
+		if (i.op != Otrunc) {
+			Ref adj = newtmp("rnd", ik, fn);
+			Ref iv2 = newtmp("rnd", ik, fn);
+			Ref t = newtmp("rnd", k, fn);
+			emit(Ocast, ik, tbits, t, R);
+			emit(itof_op, k, t, iv2, R);
+			emit(i.op == Ofloor ? Osub : Oadd, ik, iv2, iv, adj);
+			if (i.op == Ofloor)
+				emit(fgt_op, ik, adj, t0, rx);
+			else
+				emit(fgt_op, ik, adj, rx, t0);
+		} else {
+			emit(Ocast, ik, tbits, t0, R);
+		}
+		emit(itof_op, k, t0, iv, R);
+		emit(ftoi_op, ik, iv, rx, R);
+		emit(Oxor, ik, sign, bits, abs);
+		emit(Oand, ik, abs, bits, getcon(abs_mask, fn));
+		i0 = curi;
+		fixarg(&i0->arg[1], ik, i0, fn);
+		emit(Ocast, ik, bits, rx, R);
+		if (!req(rx, i.arg[0])) {
+			emit(Ocopy, k, rx, i.arg[0], R);
+			i0 = curi;
+			fixarg(&i0->arg[0], k, i0, fn);
+		}
+		return;
+	}
 	if (i.op == Oror) {
 		int k = i.cls;
 		int W = KWIDE(k) ? 64 : 32;
