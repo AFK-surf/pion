@@ -296,6 +296,10 @@ fn st_make_synth_macho64() -> Bytes {
     b.push(strtab[i])
     i = i + 1
   }
+  // Pad buffer to cover the 0x200-byte __text section starting at offset 0.
+  while b.length() < 0x200 {
+    b.push(0)
+  }
   st_arr_to_bytes(b)
 }
 
@@ -456,4 +460,281 @@ test "symtab: rejects fat macho, truncated, and malformed binaries safely" {
     Ok(_) => abort("expected truncated Mach-O error")
     Err(_) => ()
   }
+}
+
+///|
+test "symtab: symtab_parse_sections reads ELF64 and Mach-O64 sections safely" {
+  let elf = st_make_synth_elf64(true)
+  match symtab_parse_sections(elf) {
+    Ok(secs) => {
+      assert_true(secs.length() == 2, "expected .symtab + .strtab non-empty sections")
+      assert_true(secs[0].bytes == 120L, "expected 120B .symtab section")
+    }
+    Err(e) => abort("symtab_parse_sections(elf) failed: " + e)
+  }
+  let mo = st_make_synth_macho64()
+  match symtab_parse_sections(mo) {
+    Ok(secs) => {
+      let mut saw_text = false
+      let mut i = 0
+      while i < secs.length() {
+        if secs[i].name == "__TEXT,__text" && secs[i].is_exec && secs[i].bytes == 0x200L {
+          saw_text = true
+        }
+        i = i + 1
+      }
+      assert_true(saw_text, "expected __TEXT,__text 0x200B exec section in Mach-O64")
+    }
+    Err(e) => abort("symtab_parse_sections(mo) failed: " + e)
+  }
+  match symtab_parse_sections(Bytes::new(2)) {
+    Ok(_) => abort("expected error on truncated input")
+    Err(_) => ()
+  }
+}
+
+///|
+test "symtab: rejects out-of-bounds ELF PROGBITS section and detects Mach-O __stubs exec" {
+  // Build an ELF64 with a SHT_PROGBITS section claiming size 0x100000 past EOF.
+  let b : Array[Int] = []
+  b.push(0x7F)
+  b.push(0x45)
+  b.push(0x4C)
+  b.push(0x46)
+  b.push(2)
+  b.push(1)
+  b.push(1)
+  st_push_zeros(b, 9)
+  st_push_u16_le(b, 3)
+  st_push_u16_le(b, 62)
+  st_push_u32_le(b, 1L)
+  st_push_u64_le(b, 0L)
+  st_push_u64_le(b, 0L)
+  st_push_u64_le(b, 64L) // e_shoff
+  st_push_u32_le(b, 0L)
+  st_push_u16_le(b, 64)
+  st_push_u16_le(b, 0)
+  st_push_u16_le(b, 0)
+  st_push_u16_le(b, 64)
+  st_push_u16_le(b, 2) // e_shnum
+  st_push_u16_le(b, 0)
+  st_push_zeros(b, 64) // SHT_NULL
+  st_push_u32_le(b, 0L)
+  st_push_u32_le(b, 1L) // SHT_PROGBITS
+  st_push_u64_le(b, 6L) // SHF_ALLOC | SHF_EXECINSTR
+  st_push_u64_le(b, 0x400000L)
+  st_push_u64_le(b, 0L)
+  st_push_u64_le(b, 0x100000L) // way past EOF
+  st_push_u32_le(b, 0L)
+  st_push_u32_le(b, 0L)
+  st_push_u64_le(b, 16L)
+  st_push_u64_le(b, 0L)
+  match symtab_parse_sections(st_arr_to_bytes(b)) {
+    Ok(_) => abort("expected out-of-bounds SHT_PROGBITS rejection")
+    Err(_) => ()
+  }
+  // Mach-O64 with __TEXT,__stubs carrying S_ATTR_PURE_INSTRUCTIONS (0x80000000)
+  let mo : Array[Int] = []
+  let sizeofcmds = 152L
+  st_push_u32_le(mo, 0xFEEDFACFL)
+  st_push_u32_le(mo, 0x0100000CL)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 2L)
+  st_push_u32_le(mo, 1L)
+  st_push_u32_le(mo, sizeofcmds)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0x19L)
+  st_push_u32_le(mo, 152L)
+  st_push_fixed_str(mo, "__TEXT", 16)
+  st_push_u64_le(mo, 0x100000000L)
+  st_push_u64_le(mo, 0x4000L)
+  st_push_u64_le(mo, 0L)
+  st_push_u64_le(mo, 0x4000L)
+  st_push_u32_le(mo, 5L)
+  st_push_u32_le(mo, 5L)
+  st_push_u32_le(mo, 1L)
+  st_push_u32_le(mo, 0L)
+  st_push_fixed_str(mo, "__stubs", 16)
+  st_push_fixed_str(mo, "__TEXT", 16)
+  st_push_u64_le(mo, 0x100003000L)
+  st_push_u64_le(mo, 0x40L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 2L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0x80000408L) // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS | S_SYMBOL_STUBS
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  // Pad file so [fileoff=0, size=0x40) lies inside the buffer
+  while mo.length() < 0x100 {
+    mo.push(0)
+  }
+  match symtab_parse_sections(st_arr_to_bytes(mo)) {
+    Ok(secs) => {
+      assert_eq(secs.length(), 1)
+      assert_eq(secs[0].name, "__TEXT,__stubs")
+      assert_eq(secs[0].is_exec, true)
+      assert_eq(secs[0].addr, 0x100003000L)
+      assert_eq(secs[0].bytes, 0x40L)
+    }
+    Err(e) => abort("Mach-O __stubs section parse failed: " + e)
+  }
+  // Mach-O file-backed section with fileoff=0 and size past EOF MUST be rejected!
+  let mo_oob : Array[Int] = []
+  st_push_u32_le(mo_oob, 0xFEEDFACFL)
+  st_push_u32_le(mo_oob, 0x0100000CL)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 2L)
+  st_push_u32_le(mo_oob, 1L)
+  st_push_u32_le(mo_oob, 152L)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 0x19L)
+  st_push_u32_le(mo_oob, 152L)
+  st_push_fixed_str(mo_oob, "__TEXT", 16)
+  st_push_u64_le(mo_oob, 0x100000000L)
+  st_push_u64_le(mo_oob, 0x100000L)
+  st_push_u64_le(mo_oob, 0L)
+  st_push_u64_le(mo_oob, 0x100000L)
+  st_push_u32_le(mo_oob, 5L)
+  st_push_u32_le(mo_oob, 5L)
+  st_push_u32_le(mo_oob, 1L)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_fixed_str(mo_oob, "__text", 16)
+  st_push_fixed_str(mo_oob, "__TEXT", 16)
+  st_push_u64_le(mo_oob, 0x100004000L)
+  st_push_u64_le(mo_oob, 0x100000L) // past EOF even with fileoff == 0
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 2L)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 0x80000400L)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 0L)
+  st_push_u32_le(mo_oob, 0L)
+  match symtab_parse_sections(st_arr_to_bytes(mo_oob)) {
+    Ok(_) => abort("expected Mach-O fileoff=0 OOB section rejection")
+    Err(_) => ()
+  }
+  // Mach-O multi-exec sections (__text + __fast) + LC_FUNCTION_STARTS clamping after strip -x
+  let mo2 : Array[Int] = []
+  let str2 : Array[Int] = [0]
+  let o_fa = str2.length().to_int64()
+  st_push_str(str2, "_pion_fn_a")
+  str2.push(0)
+  let o_fast = str2.length().to_int64()
+  st_push_str(str2, "_pion_fn_fast")
+  str2.push(0)
+  // LC_SEGMENT_64 (72 + 2*80 = 232) + LC_SYMTAB (24) + LC_FUNCTION_STARTS (16) = 272
+  let cmds2 = 232L + 24L + 16L
+  let symoff2 = 32L + cmds2
+  let stroff2 = symoff2 + 2L * 16L
+  let fsoff2 = stroff2 + str2.length().to_int64()
+  // LC_FUNCTION_STARTS deltas from __TEXT vmaddr 0x100000000:
+  //   0x100000400 (delta 0x400 = 1024 -> ULEB128 0x80, 0x08) = pion_fn_a
+  //   0x100000404 (delta 4 -> 0x04) = stripped local helper (264 B)
+  //   0x10000050C (delta 0x108 = 264 -> 0x88, 0x02) = end / next fn
+  //   0x00 terminator
+  let fs_bytes : Array[Int] = [0x80, 0x08, 0x04, 0x88, 0x02, 0x00]
+  st_push_u32_le(mo2, 0xFEEDFACFL)
+  st_push_u32_le(mo2, 0x0100000CL)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 2L)
+  st_push_u32_le(mo2, 3L) // ncmds = 3
+  st_push_u32_le(mo2, cmds2)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0L)
+  // LC_SEGMENT_64 __TEXT with 2 exec sections
+  st_push_u32_le(mo2, 0x19L)
+  st_push_u32_le(mo2, 232L)
+  st_push_fixed_str(mo2, "__TEXT", 16)
+  st_push_u64_le(mo2, 0x100000000L)
+  st_push_u64_le(mo2, 0x2000L)
+  st_push_u64_le(mo2, 0L)
+  st_push_u64_le(mo2, 0x2000L)
+  st_push_u32_le(mo2, 5L)
+  st_push_u32_le(mo2, 5L)
+  st_push_u32_le(mo2, 2L)
+  st_push_u32_le(mo2, 0L)
+  // sect 1: __text [0x100000400, 0x10000050C) size 268
+  st_push_fixed_str(mo2, "__text", 16)
+  st_push_fixed_str(mo2, "__TEXT", 16)
+  st_push_u64_le(mo2, 0x100000400L)
+  st_push_u64_le(mo2, 268L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 2L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0x80000400L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0L)
+  // sect 2: __fast [0x100000600, 0x100000608) size 8
+  st_push_fixed_str(mo2, "__fast", 16)
+  st_push_fixed_str(mo2, "__TEXT", 16)
+  st_push_u64_le(mo2, 0x100000600L)
+  st_push_u64_le(mo2, 8L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 2L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0x80000400L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0L)
+  st_push_u32_le(mo2, 0L)
+  // LC_SYMTAB
+  st_push_u32_le(mo2, 0x02L)
+  st_push_u32_le(mo2, 24L)
+  st_push_u32_le(mo2, symoff2)
+  st_push_u32_le(mo2, 2L)
+  st_push_u32_le(mo2, stroff2)
+  st_push_u32_le(mo2, str2.length().to_int64())
+  // LC_FUNCTION_STARTS
+  st_push_u32_le(mo2, 0x26L)
+  st_push_u32_le(mo2, 16L)
+  st_push_u32_le(mo2, fsoff2)
+  st_push_u32_le(mo2, fs_bytes.length().to_int64())
+  // sym 0: _pion_fn_a in sect 1 @ 0x100000400
+  st_push_u32_le(mo2, o_fa)
+  mo2.push(0x0F)
+  mo2.push(1)
+  st_push_u16_le(mo2, 0)
+  st_push_u64_le(mo2, 0x100000400L)
+  // sym 1: _pion_fn_fast in sect 2 @ 0x100000600
+  st_push_u32_le(mo2, o_fast)
+  mo2.push(0x0F)
+  mo2.push(2)
+  st_push_u16_le(mo2, 0)
+  st_push_u64_le(mo2, 0x100000600L)
+  let mut k2 = 0
+  while k2 < str2.length() { mo2.push(str2[k2]); k2 = k2 + 1 }
+  k2 = 0
+  while k2 < fs_bytes.length() { mo2.push(fs_bytes[k2]); k2 = k2 + 1 }
+  while mo2.length() < 0x300 { mo2.push(0) }
+  match symtab_parse_for_size(st_arr_to_bytes(mo2)) {
+    Ok(st2) => {
+      assert_eq(st2.has_func_starts, true)
+      assert_eq(st2.entries.length(), 2)
+      assert_eq(st2.entries[0].name, "pion_fn_a")
+      // LC_FUNCTION_STARTS clamps pion_fn_a to 4 B instead of absorbing the 264 B stripped helper!
+      assert_eq(st2.entries[0].end_addr - st2.entries[0].addr, 4L)
+      assert_eq(st2.entries[1].name, "pion_fn_fast")
+      assert_eq(st2.entries[1].end_addr - st2.entries[1].addr, 8L)
+    }
+    Err(e) => abort("symtab_parse_for_size multi-exec + func_starts failed: " + e)
+  }
+  // Hardened dm_decode_pkg_prefix edge cases
+  let (p1, r1) = dm_decode_pkg_prefix("pkg_0L9_ext_umath_fn_triple")
+  assert_eq(p1, "ext_math")
+  assert_eq(r1, "fn_triple")
+  let (p2, _) = dm_decode_pkg_prefix("pkg_0L999999999_x_fn_y")
+  assert_eq(p2, "")
+  let (p3, _) = dm_decode_pkg_prefix("pkg_0L_x_fn_y")
+  assert_eq(p3, "")
+  let (p4, _) = dm_decode_pkg_prefix("pkg_0L3_ab")
+  assert_eq(p4, "")
+  let (p5, _) = dm_decode_pkg_prefix("pkg__fn_x")
+  assert_eq(p5, "")
 }

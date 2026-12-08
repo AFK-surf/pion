@@ -15,6 +15,7 @@ pub struct SymTab {
   entries : Array[SymEntry]
   by_name : Map[String, Int64]
   has_local_syms : Bool
+  has_func_starts : Bool
   text_start : Int64
   text_end : Int64
   has_text_bounds : Bool
@@ -26,6 +27,14 @@ pub struct SymMatch {
   offset : Int64
   sym_addr : Int64
   is_external : Bool
+}
+
+///|
+pub struct BinSection {
+  name : String
+  addr : Int64
+  bytes : Int64
+  is_exec : Bool
 }
 
 ///|
@@ -286,6 +295,7 @@ pub fn symtab_parse_elf64(data : Bytes) -> Result[SymTab, String] {
     entries: sorted,
     by_name: by_name,
     has_local_syms: has_local,
+    has_func_starts: true,
     text_start: 0L,
     text_end: 0L,
     has_text_bounds: false,
@@ -293,7 +303,73 @@ pub fn symtab_parse_elf64(data : Bytes) -> Result[SymTab, String] {
 }
 
 ///|
-pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
+/// Decodes Mach-O `LC_FUNCTION_STARTS` ULEB128 delta-encoded function starts.
+fn sym_decode_macho_func_starts(
+  data : Bytes,
+  off : Int64,
+  size : Int64,
+  base_vmaddr : Int64,
+) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let start_i = off.to_int()
+  let end_i = (off + size).to_int()
+  let mut p = start_i
+  let mut cur = base_vmaddr
+  while p < end_i {
+    let mut delta = 0L
+    let mut shift = 0
+    let mut ok = false
+    while p < end_i {
+      let b = sym_u8(data, p)
+      p = p + 1
+      if shift < 63 {
+        delta = delta | ((b & 0x7F).to_int64() << shift)
+      }
+      if (b & 0x80) == 0 {
+        ok = true
+        break
+      }
+      shift = shift + 7
+      if shift >= 63 {
+        break
+      }
+    }
+    if !ok || delta <= 0L {
+      break
+    }
+    if cur < 0L || delta > 0x7FFFFFFFFFFFFFFFL - cur {
+      break
+    }
+    cur = cur + delta
+    out.push(cur)
+  }
+  out
+}
+
+///|
+/// Binary searches strictly increasing `starts` for the smallest entry `> addr`,
+/// or `-1L` if none exists.
+fn sym_next_func_start(starts : Array[Int64], addr : Int64) -> Int64 {
+  let mut lo = 0
+  let mut hi = starts.length() - 1
+  let mut ans = -1L
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    if starts[mid] > addr {
+      ans = starts[mid]
+      hi = mid - 1
+    } else {
+      lo = mid + 1
+    }
+  }
+  ans
+}
+
+///|
+fn symtab_parse_macho64_impl(
+  data : Bytes,
+  all_exec_sects : Bool,
+) -> Result[SymTab, String] {
   let n = data.length().to_int64()
   if n < 32L {
     return Err("truncated Mach-O 64-bit header")
@@ -313,12 +389,19 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
   let mut text_sect_idx = -1
   let mut text_start = 0L
   let mut text_end = 0L
+  let mut text_seg_vmaddr = 0L
   let mut found_text = false
+  let mut found_text_seg = false
   let mut found_symtab = false
   let mut symoff = 0L
   let mut nsyms = 0L
   let mut stroff = 0L
   let mut strsize = 0L
+  let mut found_func_starts = false
+  let mut fs_off = 0L
+  let mut fs_size = 0L
+  let exec_sect_start : Map[Int, Int64] = Map([])
+  let exec_sect_end : Map[Int, Int64] = Map([])
   let mut ci = 0L
   while ci < ncmds {
     if off + 8L > cmds_end {
@@ -336,6 +419,10 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
         return Err("truncated LC_SEGMENT_64 command")
       }
       let segname = sym_read_fixed_cstr(data, off_i + 8, 16)
+      if segname == "__TEXT" {
+        text_seg_vmaddr = sym_u64_le(data, off_i + 24)
+        found_text_seg = true
+      }
       let nsects = sym_u32_le(data, off_i + 64)
       if nsects > 65536L || 72L + nsects * 80L > cmdsize {
         return Err("LC_SEGMENT_64 sections out of bounds")
@@ -346,9 +433,12 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
         let sec_off = (off + 72L + si * 80L).to_int()
         let sectname = sym_read_fixed_cstr(data, sec_off, 16)
         let sec_segname = sym_read_fixed_cstr(data, sec_off + 16, 16)
-        if (segname == "__TEXT" || sec_segname == "__TEXT") && sectname == "__text" {
-          let sec_addr = sym_u64_le(data, sec_off + 32)
-          let sec_size = sym_u64_le(data, sec_off + 40)
+        let sec_addr = sym_u64_le(data, sec_off + 32)
+        let sec_size = sym_u64_le(data, sec_off + 40)
+        let sec_flags = sym_u32_le(data, sec_off + 64)
+        let is_main_text = (segname == "__TEXT" || sec_segname == "__TEXT") && sectname == "__text"
+        let is_exec = (sec_flags & 0x80000400L) != 0L || is_main_text
+        if is_main_text {
           if sec_addr < 0L || sec_size < 0L || sec_size > 0x7FFFFFFFFFFFFFFFL - sec_addr {
             return Err("Mach-O __text address range overflow")
           }
@@ -356,6 +446,13 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
           text_start = sec_addr
           text_end = sec_addr + sec_size
           found_text = true
+        }
+        if all_exec_sects && is_exec && sec_size > 0L {
+          if sec_addr < 0L || sec_size < 0L || sec_size > 0x7FFFFFFFFFFFFFFFL - sec_addr {
+            return Err("Mach-O executable section address range overflow")
+          }
+          exec_sect_start.set(sect_idx, sec_addr)
+          exec_sect_end.set(sect_idx, sec_addr + sec_size)
         }
         si = si + 1L
       }
@@ -369,11 +466,18 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
       stroff = sym_u32_le(data, off_i + 16)
       strsize = sym_u32_le(data, off_i + 20)
       found_symtab = true
+    } else if cmd == 0x26L {
+      // LC_FUNCTION_STARTS
+      if cmdsize >= 16L {
+        fs_off = sym_u32_le(data, off_i + 8)
+        fs_size = sym_u32_le(data, off_i + 12)
+        found_func_starts = true
+      }
     }
     off = off + cmdsize
     ci = ci + 1L
   }
-  if !found_text {
+  if !found_text && (!all_exec_sects || exec_sect_start.length() == 0) {
     return Err("Mach-O binary has no __TEXT,__text section")
   }
   if !found_symtab {
@@ -384,6 +488,15 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
   }
   if !sym_range_ok(n, stroff, strsize) {
     return Err("Mach-O string table out of bounds")
+  }
+  let func_starts : Array[Int64] = if all_exec_sects &&
+    found_func_starts &&
+    found_text_seg &&
+    fs_size > 0L &&
+    sym_range_ok(n, fs_off, fs_size) {
+    sym_decode_macho_func_starts(data, fs_off, fs_size, text_seg_vmaddr)
+  } else {
+    []
   }
   let str_off_i = stroff.to_int()
   let str_end_i = (stroff + strsize).to_int()
@@ -398,20 +511,38 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
     let n_sect = sym_u8(data, e_off + 5)
     let n_value = sym_u64_le(data, e_off + 8)
     // N_SECT = 0x0e, N_STAB mask = 0xe0, N_EXT = 0x01
-    if (n_type & 0x0E) == 0x0E &&
-    n_sect == text_sect_idx &&
-    (n_type & 0xE0) == 0 &&
-    n_strx < strsize {
-      let raw_name = sym_read_cstr(data, str_off_i + n_strx.to_int(), str_end_i)
-      let name = sym_strip_macho_underscore(raw_name)
-      if name.length() > 0 && n_value >= text_start && n_value < text_end {
-        let is_local = (n_type & 0x01) == 0
-        if is_local {
-          has_local = true
+    if (n_type & 0x0E) == 0x0E && (n_type & 0xE0) == 0 && n_strx < strsize {
+      let mut sec_ok = false
+      let mut s_start = text_start
+      let mut s_end = text_end
+      if all_exec_sects {
+        match exec_sect_start.get(n_sect) {
+          Some(st_v) =>
+            match exec_sect_end.get(n_sect) {
+              Some(en_v) => {
+                s_start = st_v
+                s_end = en_v
+                sec_ok = true
+              }
+              None => ()
+            }
+          None => ()
         }
-        raw_entries.push(SymEntry::{ addr: n_value, end_addr: text_end, name: name, is_local: is_local })
-        if !by_name.contains(name) || !is_local {
-          by_name.set(name, n_value)
+      } else if n_sect == text_sect_idx {
+        sec_ok = true
+      }
+      if sec_ok && n_value >= s_start && n_value < s_end {
+        let raw_name = sym_read_cstr(data, str_off_i + n_strx.to_int(), str_end_i)
+        let name = sym_strip_macho_underscore(raw_name)
+        if name.length() > 0 {
+          let is_local = (n_type & 0x01) == 0
+          if is_local {
+            has_local = true
+          }
+          raw_entries.push(SymEntry::{ addr: n_value, end_addr: s_end, name: name, is_local: is_local })
+          if !by_name.contains(name) || !is_local {
+            by_name.set(name, n_value)
+          }
         }
       }
     }
@@ -422,17 +553,25 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
   let next_addrs : Array[Int64] = []
   let mut j = 0
   while j < m {
-    next_addrs.push(text_end)
+    next_addrs.push(sorted[j].end_addr)
     j = j + 1
   }
-  // O(N) reverse pass: every symbol shares the next strictly greater address (clamped to text_end)
-  let mut next_distinct = text_end
+  // O(N) reverse pass: clamp each symbol to min(own section end, next strictly
+  // greater symbol address, next LC_FUNCTION_STARTS entry when present).
+  let mut next_distinct = 0x7FFFFFFFFFFFFFFFL
   let mut r = m - 1
   while r >= 0 {
     if r + 1 < m && sorted[r + 1].addr > sorted[r].addr {
       next_distinct = sorted[r + 1].addr
     }
-    let na = if next_distinct > text_end { text_end } else { next_distinct }
+    let sec_end = sorted[r].end_addr
+    let mut na = if next_distinct < sec_end { next_distinct } else { sec_end }
+    if func_starts.length() > 0 {
+      let nfs = sym_next_func_start(func_starts, sorted[r].addr)
+      if nfs > sorted[r].addr && nfs < na {
+        na = nfs
+      }
+    }
     next_addrs[r] = na
     r = r - 1
   }
@@ -453,10 +592,41 @@ pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
     entries: bounded,
     by_name: by_name,
     has_local_syms: has_local,
+    has_func_starts: func_starts.length() > 0,
     text_start: text_start,
     text_end: text_end,
-    has_text_bounds: true,
+    has_text_bounds: found_text,
   })
+}
+
+///|
+pub fn symtab_parse_macho64(data : Bytes) -> Result[SymTab, String] {
+  symtab_parse_macho64_impl(data, false)
+}
+
+///|
+/// Parses ELF64 or Mach-O 64-bit symbol tables for size attribution: includes
+/// symbols across all executable Mach-O sections and clamps symbol sizes using
+/// `LC_FUNCTION_STARTS` when present.
+pub fn symtab_parse_for_size(data : Bytes) -> Result[SymTab, String] {
+  if data.length() < 4 {
+    return Err("binary too small to identify format")
+  }
+  let b0 = sym_u8(data, 0)
+  let b1 = sym_u8(data, 1)
+  let b2 = sym_u8(data, 2)
+  let b3 = sym_u8(data, 3)
+  if b0 == 0x7F && b1 == 0x45 && b2 == 0x4C && b3 == 0x46 {
+    return symtab_parse_elf64(data)
+  }
+  if b0 == 0xCF && b1 == 0xFA && b2 == 0xED && b3 == 0xFE {
+    return symtab_parse_macho64_impl(data, true)
+  }
+  if (b0 == 0xCA && b1 == 0xFE && b2 == 0xBA && (b3 == 0xBE || b3 == 0xBF)) ||
+  ((b0 == 0xBE || b0 == 0xBF) && b1 == 0xBA && b2 == 0xFE && b3 == 0xCA) {
+    return Err("fat Mach-O binary is not supported; extract a single architecture slice first")
+  }
+  Err("unsupported executable format (expected ELF64 or Mach-O 64-bit)")
 }
 
 ///|
@@ -562,4 +732,156 @@ pub fn symtab_resolve(
     })
   }
   None
+}
+
+///|
+/// Parses ELF64 or Mach-O 64-bit section headers for binary size attribution.
+pub fn symtab_parse_sections(data : Bytes) -> Result[Array[BinSection], String] {
+  let n = data.length().to_int64()
+  if n < 4L {
+    return Err("binary too small to identify format")
+  }
+  let b0 = sym_u8(data, 0)
+  let b1 = sym_u8(data, 1)
+  let b2 = sym_u8(data, 2)
+  let b3 = sym_u8(data, 3)
+  if b0 == 0x7F && b1 == 0x45 && b2 == 0x4C && b3 == 0x46 {
+    if n < 64L {
+      return Err("truncated ELF64 header")
+    }
+    if sym_u8(data, 4) != 2 || sym_u8(data, 5) != 1 {
+      return Err("unsupported ELF class/endianness (expected little-endian ELF64)")
+    }
+    let e_shoff = sym_u64_le(data, 40)
+    let e_shentsize = sym_u16_le(data, 58).to_int64()
+    let e_shnum = sym_u16_le(data, 60).to_int64()
+    let e_shstrndx = sym_u16_le(data, 62).to_int64()
+    if e_shoff <= 0L || e_shnum <= 0L || e_shentsize < 64L {
+      return Err("ELF64 binary has no valid section header table")
+    }
+    if e_shnum > 65536L || !sym_range_ok(n, e_shoff, e_shnum * e_shentsize) {
+      return Err("ELF64 section header table out of bounds")
+    }
+    let mut shstr_off = 0L
+    let mut shstr_size = 0L
+    if e_shstrndx > 0L && e_shstrndx < e_shnum {
+      let shs_hdr = (e_shoff + e_shstrndx * e_shentsize).to_int()
+      let so = sym_u64_le(data, shs_hdr + 24)
+      let ss = sym_u64_le(data, shs_hdr + 32)
+      if sym_range_ok(n, so, ss) {
+        shstr_off = so
+        shstr_size = ss
+      }
+    }
+    let out : Array[BinSection] = []
+    let mut si = 0L
+    while si < e_shnum {
+      let sh_off = (e_shoff + si * e_shentsize).to_int()
+      let sh_name = sym_u32_le(data, sh_off)
+      let sh_type = sym_u32_le(data, sh_off + 4)
+      let sh_flags = sym_u64_le(data, sh_off + 8)
+      let sh_addr = sym_u64_le(data, sh_off + 16)
+      let sh_offset = sym_u64_le(data, sh_off + 24)
+      let sh_size = sym_u64_le(data, sh_off + 32)
+      if sh_type != 0L {
+        if sh_size < 0L {
+          return Err("ELF64 section size overflow")
+        }
+        // Validate file-backed sections (all non-SHT_NOBITS sections) against file bounds.
+        if sh_type != 8L && sh_size > 0L && !sym_range_ok(n, sh_offset, sh_size) {
+          return Err("ELF64 section out of bounds")
+        }
+        if sh_size > 0L {
+          let name = if shstr_size > 0L && sh_name < shstr_size {
+            sym_read_cstr(data, (shstr_off + sh_name).to_int(), (shstr_off + shstr_size).to_int())
+          } else {
+            "section_" + si.to_string()
+          }
+          let sname = if name.length() > 0 { name } else { "section_" + si.to_string() }
+          out.push(BinSection::{
+            name: sname,
+            addr: sh_addr,
+            bytes: sh_size,
+            is_exec: (sh_flags & 4L) != 0L,
+          })
+        }
+      }
+      si = si + 1L
+    }
+    return Ok(out)
+  }
+  if b0 == 0xCF && b1 == 0xFA && b2 == 0xED && b3 == 0xFE {
+    if n < 32L {
+      return Err("truncated Mach-O 64-bit header")
+    }
+    let ncmds = sym_u32_le(data, 16)
+    let sizeofcmds = sym_u32_le(data, 20)
+    if !sym_range_ok(n, 32L, sizeofcmds) {
+      return Err("Mach-O load commands out of bounds")
+    }
+    let cmds_end = 32L + sizeofcmds
+    let mut off = 32L
+    let out : Array[BinSection] = []
+    let mut ci = 0L
+    while ci < ncmds {
+      if off + 8L > cmds_end {
+        return Err("truncated Mach-O load command header")
+      }
+      let off_i = off.to_int()
+      let cmd = sym_u32_le(data, off_i)
+      let cmdsize = sym_u32_le(data, off_i + 4)
+      if cmdsize < 8L || !sym_range_ok(cmds_end, off, cmdsize) {
+        return Err("Mach-O load command size out of bounds")
+      }
+      if cmd == 0x19L {
+        if cmdsize < 72L {
+          return Err("truncated LC_SEGMENT_64 command")
+        }
+        let segname = sym_read_fixed_cstr(data, off_i + 8, 16)
+        let nsects = sym_u32_le(data, off_i + 64)
+        if nsects > 65536L || 72L + nsects * 80L > cmdsize {
+          return Err("LC_SEGMENT_64 sections out of bounds")
+        }
+        let mut si = 0L
+        while si < nsects {
+          let sec_off = (off + 72L + si * 80L).to_int()
+          let sectname = sym_read_fixed_cstr(data, sec_off, 16)
+          let sec_segname = sym_read_fixed_cstr(data, sec_off + 16, 16)
+          let sec_addr = sym_u64_le(data, sec_off + 32)
+          let sec_size = sym_u64_le(data, sec_off + 40)
+          let sec_fileoff = sym_u32_le(data, sec_off + 48)
+          let sec_flags = sym_u32_le(data, sec_off + 64)
+          if sec_size < 0L || sec_addr < 0L || sec_size > 0x7FFFFFFFFFFFFFFFL - sec_addr {
+            return Err("Mach-O section address range overflow")
+          }
+          let sec_type = sec_flags & 0xFFL
+          let is_zerofill = sec_type == 1L || sec_type == 12L || sec_type == 18L
+          if sec_size > 0L && !is_zerofill && !sym_range_ok(n, sec_fileoff, sec_size) {
+            return Err("Mach-O section out of bounds")
+          }
+          if sec_size > 0L {
+            let eff_seg = if sec_segname.length() > 0 { sec_segname } else { segname }
+            let full_name = if eff_seg.length() > 0 { eff_seg + "," + sectname } else { sectname }
+            // S_ATTR_PURE_INSTRUCTIONS (0x80000000) | S_ATTR_SOME_INSTRUCTIONS (0x00000400)
+            let is_exec = (sec_flags & 0x80000400L) != 0L || (eff_seg == "__TEXT" && sectname == "__text")
+            out.push(BinSection::{
+              name: full_name,
+              addr: sec_addr,
+              bytes: sec_size,
+              is_exec: is_exec,
+            })
+          }
+          si = si + 1L
+        }
+      }
+      off = off + cmdsize
+      ci = ci + 1L
+    }
+    return Ok(out)
+  }
+  if (b0 == 0xCA && b1 == 0xFE && b2 == 0xBA && (b3 == 0xBE || b3 == 0xBF)) ||
+  ((b0 == 0xBE || b0 == 0xBF) && b1 == 0xBA && b2 == 0xFE && b3 == 0xCA) {
+    return Err("fat Mach-O binary is not supported; extract a single architecture slice first")
+  }
+  Err("unsupported executable format (expected ELF64 or Mach-O 64-bit)")
 }

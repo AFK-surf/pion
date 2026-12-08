@@ -320,6 +320,509 @@ grep -q 'name = "ext_aux"' "$WS/pion.lock" || {
   exit 1
 }
 
+# `pionc diag native-size` on the built multi-package native binary (ELF64 / Mach-O64)
+NS_JSON="$("$PIONC" diag native-size "$APP_BIN" --top 10 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+assert d["format"] in ("elf64", "macho64"), d
+assert d["total_bytes"] > 0 and d["text_bytes"] > 0, d
+assert d["attributed_code_bytes"] > 0 and d["attributed_code_bytes"] <= d["text_bytes"], d
+assert "init_consts_body_bytes" in d and "init_consts_body_fns" in d, d
+assert "top_init_consts_bodies" in d, d
+# Single report keeps raw canonical package IDs verbatim with `base_name` for __<8hex> pkgs
+for want in ("ext_math", "core", "ui"):
+    matched = [p for p in d["packages"] if p["pkg"] == want or p.get("base_name") == want]
+    assert len(matched) == 1 and matched[0]["code_bytes"] > 0, (want, d["packages"])
+assert len(d["sections"]) > 0 and len(d["top_symbols"]) > 0, d
+assert len(d["top_symbols"]) <= 10, len(d["top_symbols"])
+' "$NS_JSON"
+NS_DIFF="$("$PIONC" diag native-size "$APP_BIN" --diff "$APP_BIN" --top 0 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["top_symbols"] == [], d
+assert d["diff"]["delta_total_bytes"] == 0 and d["diff"]["delta_text_bytes"] == 0, d["diff"]
+assert d["diff"]["delta_init_consts_body_bytes"] == 0, d["diff"]
+assert d["diff"]["packages"] == [] and d["diff"]["top_symbol_changes"] == [], d["diff"]
+' "$NS_DIFF"
+
+# Real modify-dep + git-rev-change (changing canon_id hash!) + rebuild --diff test
+WS_V2="$TMP_DIR/ws_v2"
+cp -R "$WS" "$WS_V2"
+cat > "$EXT_REPO/crates/ext_math/src/lib.pion" <<'EOF'
+pub fn triple(x : Int) -> Int {
+  let a = x * 3
+  let b = a + x - x
+  if b > 1000000 { b + 1 } else if b < -1000000 { b - 1 } else { b }
+}
+EOF
+git -C "$EXT_REPO" add .
+git -C "$EXT_REPO" commit -q -m "grow ext_math::triple"
+EXT_REV2="$(git -C "$EXT_REPO" rev-parse HEAD)"
+sed "s/$EXT_REV/$EXT_REV2/g" "$WS/pion.toml" > "$WS_V2/pion.toml"
+rm -f "$WS_V2/pion.lock"
+APP_BIN_V2="$TMP_DIR/app_bin_v2"
+(cd "$WS_V2" && "$PIONC" build --package app -o "$APP_BIN_V2")
+NS_DIFF2="$("$PIONC" diag native-size "$APP_BIN_V2" --diff "$APP_BIN" --top 10 --json)"
+python3 -c '
+import json, sys
+old_d = json.loads(sys.argv[1])
+new_d = json.loads(sys.argv[2])
+assert new_d["ok"] is True, new_d
+old_em = [p for p in old_d["packages"] if p.get("base_name") == "ext_math"][0]
+new_em = [p for p in new_d["packages"] if p.get("base_name") == "ext_math"][0]
+# Raw pkg ID changed across git rev bump, yet Phase-2 joint diff paired them cleanly!
+assert old_em["pkg"] != new_em["pkg"], (old_em, new_em)
+diff_pkgs = {p["pkg"]: p for p in new_d["diff"]["packages"]}
+em_key = new_em["pkg"]
+assert em_key in diff_pkgs, diff_pkgs
+assert diff_pkgs[em_key]["old_bytes"] == old_em["code_bytes"], diff_pkgs[em_key]
+assert diff_pkgs[em_key]["new_bytes"] == new_em["code_bytes"], diff_pkgs[em_key]
+assert diff_pkgs[em_key]["delta_bytes"] == new_em["code_bytes"] - old_em["code_bytes"], diff_pkgs[em_key]
+assert diff_pkgs[em_key]["old_bytes"] > 0 and diff_pkgs[em_key]["delta_bytes"] > 0, diff_pkgs[em_key]
+sym_changes = {s["name"]: s for s in new_d["diff"]["top_symbol_changes"]}
+fn_key = em_key + "::fn_triple"
+assert fn_key in sym_changes, sym_changes
+assert sym_changes[fn_key]["old_bytes"] > 0 and sym_changes[fn_key]["delta_bytes"] > 0, sym_changes[fn_key]
+' "$NS_JSON" "$NS_DIFF2"
+
+# Synthetic ELF64 adversarial checks: overlapping/nested aliases, bucket classification, UTF-8 sanitization, -h --json
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, struct, subprocess, sys
+pionc, tmp = sys.argv[1], sys.argv[2]
+def make_elf(syms, text_size=0x300):
+    shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    strtab = b"\0"; symtab = b"\0" * 24
+    for (nm, val, sz, bind) in syms:
+        o = len(strtab); strtab += nm + b"\0"
+        symtab += struct.pack("<IBBHQQ", o, (bind << 4) | 2, 0, 1, val, sz)
+    body = bytearray(64)
+    text_off = len(body); body += b"\xcc" * text_size
+    st_off = len(body); body += symtab
+    str_off = len(body); body += strtab
+    shs_off = len(body); body += shstr
+    while len(body) % 8: body += b"\0"
+    shoff = len(body)
+    sh = [
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0x400000, text_off, text_size, 0, 0, 16, 0),
+        struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, st_off, len(symtab), 3, 1, 8, 24),
+        struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, shs_off, len(shstr), 0, 0, 1, 0),
+    ]
+    body += b"".join(sh)
+    hdr = bytearray(b"\x7fELF" + bytes([2, 1, 1]) + b"\0" * 9)
+    hdr += struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0x400000, 0, shoff, 0, 64, 56, 0, 64, len(sh), 4)
+    body[0:64] = hdr
+    return bytes(body)
+
+T = 0x400000
+p = os.path.join(tmp, "adv_overlap_buckets.elf")
+with open(p, "wb") as f:
+    f.write(make_elf([
+        (b"pion_fn_a", T, 0x100, 1),
+        (b"a_alias", T, 0x100, 1),
+        (b"a_short", T, 0x60, 0),
+        (b"a_inner", T + 0x40, 0x20, 0),
+        (b"pion_drop_struct_ui_Foo", T + 0x100, 0x40, 1),
+        (b"pion_drop_worklist_drain", T + 0x140, 0x40, 1),
+        (b"pion_freeze_children", T + 0x180, 0x40, 1),
+        (b"\xff\xfe_bad_utf8", T + 0x1c0, 0x40, 1),
+    ], text_size=0x200))
+out = subprocess.check_output([pionc, "diag", "native-size", p, "--json", "--top", "20"])
+d = json.loads(out.decode("utf-8"))
+assert d["ok"] is True and d["text_bytes"] == 0x200 and d["attributed_code_bytes"] == 0x200, d
+by_name = {s["name"]: s for s in d["top_symbols"]}
+assert by_name["pion_fn_a"]["pkg"] == "<root>" and by_name["pion_fn_a"]["bytes"] == 0x100, by_name
+assert by_name["pion_drop_struct_ui_Foo"]["pkg"] == "<synthetic>", by_name
+assert by_name["pion_drop_worklist_drain"]["pkg"] == "<runtime>", by_name
+assert by_name["pion_freeze_children"]["pkg"] == "<runtime>", by_name
+assert "\ufffd\ufffd_bad_utf8" in by_name and by_name["\ufffd\ufffd_bad_utf8"]["pkg"] == "<external>", by_name
+h_out = subprocess.check_output([pionc, "diag", "native-size", "-h", "--json"])
+hd = json.loads(h_out.decode("utf-8"))
+assert hd["ok"] is True and "usage" in hd, hd
+PYEOF
+
+# R3/R4 regressions:
+# (1) 48 runtime consts -> init_chunk_* counted in init_consts_body & <root>;
+# (2) root-package user trait impl classified into <root>, not <runtime>;
+# (3) literal root package `app__deadbeef` preserved verbatim;
+# (4) relocated dep with generics + cross-pkg trait impl + fn-value wrapper has 0 spurious diff;
+# (5) virtual workspace member moved from cmd/app -> srcapp/app has 0 package/symbol diff;
+# (6) adding/removing a second same-named `math` dep never causes spurious diff on unchanged `math__...`;
+# (7) renaming user type `Shape__deadbeef` -> `Shape__cafebabe` in generic arg IS reported in symbol diff!
+R3_DIR="$TMP_DIR/ns_r3"
+mkdir -p "$R3_DIR"
+python3 - "$R3_DIR/chunks.pion" <<'PYEOF'
+import sys
+lines = ['fn mk(n : Int) -> String { "v_" + n.to_string() }']
+for i in range(48):
+    lines.append(f'let G_{i} : String = mk({i})')
+lines.append('trait Describe { fn desc(self : Self) -> String }')
+lines.append('struct Box1 { x : Int }')
+lines.append('impl Describe for Box1 { fn desc(self : Box1) -> String { "b:" + self.x.to_string() } }')
+lines.append('pub fn main(world : World) -> Int { let b = Box1::{ x: 7 }; io_println(world, G_0 + G_47 + b.desc()); 0 }')
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PYEOF
+"$PIONC" build -o "$R3_DIR/chunks_bin" "$R3_DIR/chunks.pion"
+NS_CHUNKS="$("$PIONC" diag native-size "$R3_DIR/chunks_bin" --top 250 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+assert d["symbol_bounds"] in ("exact", "func_starts", "next_symbol"), d
+assert d["init_consts_body_fns"] >= 4 and d["init_consts_body_bytes"] >= 400, d
+chunks = [s for s in d["top_init_consts_bodies"] if "init_chunk_" in s["name"]]
+assert len(chunks) >= 3 and all(s["pkg"] == "<root>" for s in chunks), chunks
+impls = [s for s in d["top_symbols"] if "impl_Describe_Box1" in s["name"]]
+assert len(impls) >= 1 and all(s["pkg"] == "<root>" for s in impls), impls
+' "$NS_CHUNKS"
+
+# (3)+(4)+(7): Relocated dep + literal root `app__deadbeef` + type rename Shape__deadbeef -> Shape__cafebabe
+mkdir -p "$R3_DIR/w1/sub_a/shapes/src" "$R3_DIR/w1/app/src" "$R3_DIR/w2/sub_b/shapes/src" "$R3_DIR/w2/app/src" "$R3_DIR/w3/sub_b/shapes/src" "$R3_DIR/w3/app/src"
+for IDX in 1 2 3; do
+  WROOT="$R3_DIR/w$IDX"
+  SUB="sub_b"
+  if [ "$IDX" = "1" ]; then SUB="sub_a"; fi
+  TNAME="Shape__deadbeef"
+  if [ "$IDX" = "3" ]; then TNAME="Shape__cafebabe"; fi
+  cat > "$WROOT/$SUB/shapes/pion.toml" <<'EOF'
+[package]
+name = "shapes"
+version = "0.1.0"
+EOF
+  cat > "$WROOT/$SUB/shapes/src/lib.pion" <<EOF
+pub trait Area { fn area(self : Self) -> Int }
+pub struct $TNAME { pub w : Int }
+impl Area for $TNAME { fn area(self : $TNAME) -> Int { self.w * 2 } }
+pub fn total[T : Area](xs : Array[T]) -> Int {
+  let mut s = 0
+  for x in xs { s = s + x.area() }
+  s
+}
+pub fn add1(x : Int) -> Int { x + 1 }
+EOF
+  cat > "$WROOT/app/pion.toml" <<EOF
+[package]
+name = "app__deadbeef"
+version = "0.1.0"
+
+[dependencies]
+shapes = { path = "../$SUB/shapes" }
+EOF
+  cat > "$WROOT/app/src/main.pion" <<EOF
+import "shapes"
+struct Sq { s : Int }
+impl shapes::Area for Sq { fn area(self : Sq) -> Int { self.s * self.s } }
+fn apply(f : (Int) -> Int, x : Int) -> Int { f(x) }
+pub fn main(world : World) -> Int {
+  let a = shapes::total([shapes::$TNAME::{ w: 3 }])
+  let b = shapes::total([Sq::{ s: 4 }])
+  let c = apply(shapes::add1, a + b)
+  io_println(world, c.to_string())
+  0
+}
+EOF
+done
+(cd "$R3_DIR/w1/app" && "$PIONC" build -o "$R3_DIR/reloc1")
+(cd "$R3_DIR/w2/app" && "$PIONC" build -o "$R3_DIR/reloc2")
+(cd "$R3_DIR/w3/app" && "$PIONC" build -o "$R3_DIR/reloc3")
+NS_RELOC="$("$PIONC" diag native-size "$R3_DIR/reloc2" --diff "$R3_DIR/reloc1" --top 20 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+pkgs = {p["pkg"]: p for p in d["packages"]}
+assert "app__deadbeef" in pkgs, pkgs
+assert d["diff"]["packages"] == [], d["diff"]
+assert d["diff"]["top_symbol_changes"] == [], d["diff"]
+' "$NS_RELOC"
+NS_TREN="$("$PIONC" diag native-size "$R3_DIR/reloc3" --diff "$R3_DIR/reloc2" --top 20 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+names = [s["name"] for s in d["diff"]["top_symbol_changes"]]
+assert any("Shape__deadbeef" in n for n in names) and any("Shape__cafebabe" in n for n in names), names
+' "$NS_TREN"
+
+# (5): Virtual workspace moving entry member `cmd/app` -> `srcapp/app` has 0 package/symbol diff
+mkdir -p "$R3_DIR/vw1/cmd/app/src" "$R3_DIR/vw2/srcapp/app/src"
+cat > "$R3_DIR/vw1/pion.toml" <<'EOF'
+[workspace]
+members = ["cmd/app"]
+EOF
+cat > "$R3_DIR/vw2/pion.toml" <<'EOF'
+[workspace]
+members = ["srcapp/app"]
+EOF
+for D in "$R3_DIR/vw1/cmd/app" "$R3_DIR/vw2/srcapp/app"; do
+  cat > "$D/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+EOF
+  cat > "$D/src/main.pion" <<'EOF'
+pub fn main(world : World) -> Int { io_println(world, "ok"); 0 }
+EOF
+done
+(cd "$R3_DIR/vw1" && "$PIONC" build -p app -o "$R3_DIR/vw_bin1")
+(cd "$R3_DIR/vw2" && "$PIONC" build -p app -o "$R3_DIR/vw_bin2")
+NS_VW="$("$PIONC" diag native-size "$R3_DIR/vw_bin2" --diff "$R3_DIR/vw_bin1" --top 20 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["diff"]["packages"] == [] and d["diff"]["top_symbol_changes"] == [], d["diff"]
+' "$NS_VW"
+
+# (6): Adding/removing a second same-named `math` dep preserves unchanged `math__...` with 0 diff
+mkdir -p "$R3_DIR/mm/m1/src" "$R3_DIR/mm/m2/src" "$R3_DIR/mm/app1/src" "$R3_DIR/mm/app2/src"
+cat > "$R3_DIR/mm/m1/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+EOF
+cat > "$R3_DIR/mm/m1/src/lib.pion" <<'EOF'
+pub fn score(x : Int) -> Int { x * 7 + 1 }
+EOF
+cat > "$R3_DIR/mm/m2/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.2.0"
+EOF
+cat > "$R3_DIR/mm/m2/src/lib.pion" <<'EOF'
+pub fn bonus(x : Int) -> Int { x * 11 + 3 }
+EOF
+cat > "$R3_DIR/mm/app1/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+math = { path = "../m1" }
+EOF
+cat > "$R3_DIR/mm/app1/src/main.pion" <<'EOF'
+import "math"
+pub fn main(world : World) -> Int { io_println(world, math::score(5).to_string()); 0 }
+EOF
+cat > "$R3_DIR/mm/app2/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+[dependencies]
+math = { path = "../m1" }
+math2 = { package = "math", path = "../m2" }
+EOF
+cat > "$R3_DIR/mm/app2/src/main.pion" <<'EOF'
+import "math"
+import "math2"
+pub fn main(world : World) -> Int { io_println(world, (math::score(5) + math2::bonus(2)).to_string()); 0 }
+EOF
+(cd "$R3_DIR/mm/app1" && "$PIONC" build -o "$R3_DIR/mm_bin1")
+(cd "$R3_DIR/mm/app2" && "$PIONC" build -o "$R3_DIR/mm_bin2")
+NS_MM1="$("$PIONC" diag native-size "$R3_DIR/mm_bin1" --json)"
+NS_MM_ADD="$("$PIONC" diag native-size "$R3_DIR/mm_bin2" --diff "$R3_DIR/mm_bin1" --top 20 --json)"
+NS_MM_DEL="$("$PIONC" diag native-size "$R3_DIR/mm_bin1" --diff "$R3_DIR/mm_bin2" --top 20 --json)"
+python3 -c '
+import json, sys
+b1 = json.loads(sys.argv[1])
+add_d = json.loads(sys.argv[2])
+del_d = json.loads(sys.argv[3])
+orig_math = [p["pkg"] for p in b1["packages"] if p.get("base_name") == "math"][0]
+for label, dd in (("add", add_d), ("del", del_d)):
+    dp = [p["pkg"] for p in dd["diff"]["packages"]]
+    ds = [s["name"] for s in dd["diff"]["top_symbol_changes"]]
+    assert orig_math not in dp, (label, orig_math, dd["diff"]["packages"])
+    assert not any("fn_score" in n for n in ds), (label, ds)
+    assert any(p != orig_math and p.startswith("math__") for p in dp), (label, dp)
+' "$NS_MM1" "$NS_MM_ADD" "$NS_MM_DEL"
+
+# (7): Root `math` + relocated dep `math` with opposite `score` deltas keep distinct pkg & sym keys
+mkdir -p "$R3_DIR/coll/d1/src" "$R3_DIR/coll/d2/src" "$R3_DIR/coll/root1/src" "$R3_DIR/coll/root2/src"
+cat > "$R3_DIR/coll/d1/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+EOF
+cat > "$R3_DIR/coll/d1/src/lib.pion" <<'EOF'
+pub fn score(x : Int) -> Int {
+  let a = x * 3 + 1
+  let b = a * 5 + 2
+  let c = b * 7 + 3
+  let d = c * 11 + 4
+  d - a - b - c + x
+}
+EOF
+cat > "$R3_DIR/coll/d2/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+EOF
+cat > "$R3_DIR/coll/d2/src/lib.pion" <<'EOF'
+pub fn score(x : Int) -> Int { x + 1 }
+EOF
+cat > "$R3_DIR/coll/root1/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+[dependencies]
+dep = { package = "math", path = "../d1" }
+EOF
+cat > "$R3_DIR/coll/root1/src/main.pion" <<'EOF'
+import "dep"
+fn score(x : Int) -> Int { x + 2 }
+pub fn main(world : World) -> Int { io_println(world, (score(3) + dep::score(4)).to_string()); 0 }
+EOF
+cat > "$R3_DIR/coll/root2/pion.toml" <<'EOF'
+[package]
+name = "math"
+version = "0.1.0"
+[dependencies]
+dep = { package = "math", path = "../d2" }
+EOF
+cat > "$R3_DIR/coll/root2/src/main.pion" <<'EOF'
+import "dep"
+fn score(x : Int) -> Int {
+  let a = x * 13 + 7
+  let b = a * 17 + 9
+  let c = b * 19 + 11
+  let d = c * 23 + 13
+  a + b + c + d
+}
+pub fn main(world : World) -> Int { io_println(world, (score(3) + dep::score(4)).to_string()); 0 }
+EOF
+(cd "$R3_DIR/coll/root1" && "$PIONC" build -o "$R3_DIR/coll_bin1")
+(cd "$R3_DIR/coll/root2" && "$PIONC" build -o "$R3_DIR/coll_bin2")
+NS_COLL="$("$PIONC" diag native-size "$R3_DIR/coll_bin2" --diff "$R3_DIR/coll_bin1" --top 50 --json)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+dp = d["diff"]["packages"]
+pkg_keys = [p["pkg"] for p in dp]
+assert len(pkg_keys) == len(set(pkg_keys)), dp
+assert "math" in pkg_keys and any(k.startswith("math__") for k in pkg_keys), dp
+scores = [s for s in d["diff"]["top_symbol_changes"] if "fn_score" in s["name"]]
+assert any(s["pkg"] == "math" and s["delta_bytes"] > 0 for s in scores), scores
+assert any(s["pkg"].startswith("math__") and s["delta_bytes"] < 0 for s in scores), scores
+' "$NS_COLL"
+
+# (8): Local trait impl for relocated foreign type `models::Boxed` has 0 diff; type rename keeps 2 syms
+mkdir -p "$R3_DIR/tr/m1/src" "$R3_DIR/tr/m2/src" "$R3_DIR/tr/m3/src" "$R3_DIR/tr/r1/src" "$R3_DIR/tr/r2/src" "$R3_DIR/tr/r3/src"
+for M in m1 m2; do
+  cat > "$R3_DIR/tr/$M/pion.toml" <<'EOF'
+[package]
+name = "models"
+version = "0.1.0"
+EOF
+  cat > "$R3_DIR/tr/$M/src/lib.pion" <<'EOF'
+pub struct Boxed { pub w : Int, pub h : Int }
+EOF
+done
+cat > "$R3_DIR/tr/m3/pion.toml" <<'EOF'
+[package]
+name = "models"
+version = "0.1.0"
+EOF
+cat > "$R3_DIR/tr/m3/src/lib.pion" <<'EOF'
+pub struct Box__cafebabe { pub w : Int, pub h : Int }
+EOF
+for PAIR in "r1:m1:Boxed" "r2:m2:Boxed" "r3:m3:Box__cafebabe"; do
+  R="${PAIR%%:*}"
+  REST="${PAIR#*:}"
+  M="${REST%%:*}"
+  TY="${REST#*:}"
+  cat > "$R3_DIR/tr/$R/pion.toml" <<EOF
+[package]
+name = "runner"
+version = "0.1.0"
+[dependencies]
+models = { path = "../$M" }
+EOF
+  cat > "$R3_DIR/tr/$R/src/main.pion" <<EOF
+import "models"
+trait Area { fn area(self) -> Int }
+impl Area for models::$TY { fn area(self) -> Int { self.w * self.h } }
+fn measure[T : Area](x : T) -> Int { x.area() }
+pub fn main(world : World) -> Int {
+  let b = models::$TY::{ w: 4, h: 6 }
+  io_println(world, measure(b).to_string())
+  0
+}
+EOF
+done
+(cd "$R3_DIR/tr/r1" && "$PIONC" build -o "$R3_DIR/tr_bin1")
+(cd "$R3_DIR/tr/r2" && "$PIONC" build -o "$R3_DIR/tr_bin2")
+(cd "$R3_DIR/tr/r3" && "$PIONC" build -o "$R3_DIR/tr_bin3")
+NS_TR_MOVE="$("$PIONC" diag native-size "$R3_DIR/tr_bin2" --diff "$R3_DIR/tr_bin1" --top 50 --json)"
+NS_TR_REN="$("$PIONC" diag native-size "$R3_DIR/tr_bin3" --diff "$R3_DIR/tr_bin2" --top 50 --json)"
+python3 -c '
+import json, sys
+mv = json.loads(sys.argv[1])
+rn = json.loads(sys.argv[2])
+assert mv["diff"]["packages"] == [] and mv["diff"]["top_symbol_changes"] == [], mv["diff"]
+rnames = [s["name"] for s in rn["diff"]["top_symbol_changes"]]
+assert any("Boxed" in n for n in rnames) and any("Box__cafebabe" in n for n in rnames), rnames
+' "$NS_TR_MOVE" "$NS_TR_REN"
+
+# (9): Package diff sum conservation (`sum(pkg_deltas) == new_attr - old_attr`) including 0 <-> non-zero package transition (forward + reverse)
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, struct, subprocess, sys
+pionc, tmp = sys.argv[1], sys.argv[2]
+def make_elf(syms, text_size=0x300):
+    shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    strtab = b"\0"; symtab = b"\0" * 24
+    for name, off, sz, bind in syms:
+        noff = len(strtab); strtab += name.encode("utf-8") + b"\0"
+        symtab += struct.pack("<IBBHQQ", noff, (bind << 4) | 2, 0, 1, 0x1000 + off, sz)
+    o_text = 0x100; o_sym = o_text + text_size; o_str = o_sym + len(symtab); o_shs = o_str + len(strtab)
+    o_sh = (o_shs + len(shstr) + 7) & ~7
+    ehdr = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\0"*9, 2, 62, 1, 0x1000, 0, o_sh, 0, 64, 0, 0, 64, 5, 4)
+    shdrs = b"".join([
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0x1000, o_text, text_size, 0, 0, 16, 0),
+        struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, o_sym, len(symtab), 3, 1, 8, 24),
+        struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, o_str, len(strtab), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, o_shs, len(shstr), 0, 0, 1, 0),
+    ])
+    pad = b"\0" * (o_sh - (o_shs + len(shstr)))
+    return ehdr + b"\0" * (o_text - 64) + b"\x90" * text_size + symtab + strtab + shstr + pad + shdrs
+
+p_old = os.path.join(tmp, "zero_pkg_old.elf")
+p_new = os.path.join(tmp, "zero_pkg_new.elf")
+# Old binary: runner references `models__11223344::Boxed` in a trait impl, while `models__11223344` has 0 .text bytes.
+# New binary: `models__11223344` gains a 31 B function while runner grows by 7 B (total +38 B).
+with open(p_old, "wb") as f:
+    f.write(make_elf([
+        ("pion_pkg_runner_impl_0_0P4_Area_N31_models_u_u11223344_x3a_x3aBoxed_M4_area", 0x0, 20, 1),
+    ]))
+with open(p_new, "wb") as f:
+    f.write(make_elf([
+        ("pion_pkg_runner_impl_0_0P4_Area_N31_models_u_u11223344_x3a_x3aBoxed_M4_area", 0x0, 27, 1),
+        ("pion_pkg_0L18_models_u_u11223344_fn_helper", 0x40, 31, 1),
+    ]))
+r_old = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_old, "--json"]))
+r_new = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_new, "--json"]))
+fwd = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_new, "--diff", p_old, "--top", "20", "--json"]))
+rev = json.loads(subprocess.check_output([pionc, "diag", "native-size", p_old, "--diff", p_new, "--top", "20", "--json"]))
+assert sum(p["delta_bytes"] for p in fwd["diff"]["packages"]) == r_new["attributed_code_bytes"] - r_old["attributed_code_bytes"], fwd["diff"]
+assert sum(p["delta_bytes"] for p in rev["diff"]["packages"]) == r_old["attributed_code_bytes"] - r_new["attributed_code_bytes"], rev["diff"]
+fwd_pkgs = {p["pkg"]: p["delta_bytes"] for p in fwd["diff"]["packages"]}
+rev_pkgs = {p["pkg"]: p["delta_bytes"] for p in rev["diff"]["packages"]}
+assert fwd_pkgs.get("models__11223344") == 31 and fwd_pkgs.get("runner") == 7, fwd_pkgs
+assert rev_pkgs.get("models__11223344") == -31 and rev_pkgs.get("runner") == -7, rev_pkgs
+PYEOF
+
+NS_TXT="$("$PIONC" diag native-size "$APP_BIN" --top 5)"
+printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' && printf '%s' "$NS_TXT" | grep -q 'top init_consts bodies:' || {
+  echo "FAIL: pionc diag native-size text output unexpected: $NS_TXT" >&2
+  exit 1
+}
+NS_BAD="$("$PIONC" diag native-size --top bad "$APP_BIN" --json 2>&1 || true)"
+if "$PIONC" diag native-size --top bad "$APP_BIN" --json >/dev/null 2>&1 || ! printf '%s' "$NS_BAD" | grep -q '"ok":false'; then
+  echo "FAIL: pionc diag native-size --top bad --json should return JSON error: $NS_BAD" >&2
+  exit 1
+fi
+
 RUN_P_OUT="$(cd "$WS" && "$PIONC" run -p app)"
 if [ "$RUN_P_OUT" != "score=31 raw=21" ]; then
   echo "FAIL: pionc run -p app output mismatch: '$RUN_P_OUT'" >&2

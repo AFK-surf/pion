@@ -141,14 +141,14 @@ Run `pionc --help` or `pionc docs cli` for every flag.
 | Command | Purpose |
 |---|---|
 | `pionc check [--fix] [--json]` | Type, exhaustiveness, `Result`, `Send`, `World`, `#no_io`, and `#verify` checks with machine-applicable `edits` |
-| `pionc lint [--fix] [--json]` | 13 mandatory anti-footgun lint rules (`L_*`, no suppression; [`docs/diagnostics.md`](docs/diagnostics.md)) |
+| `pionc lint [--fix] [--json]` | 14 mandatory anti-footgun lint rules (`L_*`, no suppression; [`docs/diagnostics.md`](docs/diagnostics.md)) |
 | `pionc build [--release] [--target <t>]` | Build native binaries, `.o`, `.a`, `.dylib`/`.so`/`.dll`, `.wasm`, or zero-JS-glue `--wasm-plugin` / `--emit-web-rt` |
 | `pionc run [--release] [-e <code> \| - \| path]` | Build and run a package, workspace member, file, or AOT script (`-e`, stdin `-`, shebang) |
 | `pionc test [--release] [--json] [--filter <s>]` | Parallel CAS-cached workspace/package test runner (`--no-deps`, `--only-pkg`, `--isolate`) |
 | `pionc bench [--save \| --compare] [--profile]` / `pionc profile` | Clean `--release` benchmarks (`±3%` noise band) and CPU/alloc/RC profiling with `hints[]` |
 | `pionc query defs\|sig\|callers\|deps\|analyze` / `doc` / `docs` | Workspace symbol/call-graph/type queries, public API JSON, and built-in offline reference |
 | `pionc extract-lean --out <dir>` | Extract `#verify` functions to Lean 4 (`Aeneas.Std` + `lean/PionLean`) |
-| `pionc diag wasm-size <file.wasm>` | Inspect, diff, and simulate cuts on `.wasm` section and function sizes |
+| `pionc diag wasm-size <file.wasm>` / `native-size <bin>` | Inspect and diff `.wasm` or native ELF64/Mach-O64 section, package, and symbol sizes |
 | `pionc fmt` / `init` / `search` / `add` / `remove` / `update` / `fetch` / `doctor` / `cache` | Formatter, templates (`cli`, `service`, `invar-app`), registry package management, and CAS maintenance |
 
 ## Targets, Standard Library & Ecosystem
