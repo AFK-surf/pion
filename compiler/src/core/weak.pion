@@ -459,63 +459,517 @@ fn check_mutex_arity(tc : TypeChecker, env : Env, m : String, args : Array[Expr]
   )
 }
 
+let TY_NONSEND_MAX_PARTS : Int = 64
+let TY_NONSEND_MAX_DISP : Int = 120
+
 ///|
-/// Collects into `out` the non-`Send` types `t` is built from (itself included),
-/// following containers, tuples, `Option` / `Result` and struct / enum fields.
+/// Hash-consed shallow type node for `ty_nonsend_parts`: children are integer
+/// IDs so DAG-shared generic expansions (`Grow[(T, T)]` or finite 4-tuple chains)
+/// stay O(DAG size) with zero tree flattening and exact constructor-tagged
+/// structural identity (e.g. `ITParam("Bytes")` never collides with `ITLeaf("b")`).
+enum InternTy {
+  ITLeaf(String, String)
+  ITParam(String)
+  ITDyn(String)
+  ITUnary(String, Int)
+  ITBinary(String, Int, Int)
+  ITTuple(Array[Int])
+  ITFn(Array[Int], Int)
+  ITStruct(String, Array[Int])
+  ITEnum(String, Array[Int])
+}
+
+///|
+struct TyIntern {
+  key_to_id : Map[String, Int]
+  nodes : Array[InternTy]
+  quots : Array[Ty]
+  send_st : SendState
+}
+
+///|
+fn ty_intern_new() -> TyIntern {
+  TyIntern::{
+    key_to_id: Map([]),
+    nodes: [],
+    quots: [],
+    send_st: send_state_new(),
+  }
+}
+
+///|
+fn ty_intern_add(
+  intern : TyIntern,
+  key : String,
+  node : InternTy,
+  quot : Ty,
+) -> Int {
+  match intern.key_to_id.get(key) {
+    Some(id) => id
+    None => {
+      let id = intern.nodes.length()
+      intern.key_to_id.set(key, id)
+      intern.nodes.push(node)
+      intern.quots.push(quot)
+      id
+    }
+  }
+}
+
+///|
+fn ty_intern_ids_key(prefix : String, ids : Array[Int]) -> String {
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  sb.write_string(ids.length().to_string())
+  let mut i = 0
+  while i < ids.length() {
+    sb.write_string(",")
+    sb.write_string(ids[i].to_string())
+    i = i + 1
+  }
+  sb.write_string(")")
+  sb.to_string()
+}
+
+///|
+fn ty_intern_quots(intern : TyIntern, ids : Array[Int]) -> Array[Ty] {
+  let out : Array[Ty] = Array::with_capacity(ids.length())
+  let mut i = 0
+  while i < ids.length() {
+    out.push(intern.quots[ids[i]])
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn ty_intern_leaf(
+  tc : TypeChecker,
+  intern : TyIntern,
+  key : String,
+  disp : String,
+  t : Ty,
+) -> Int {
+  match intern.key_to_id.get(key) {
+    Some(id) => id
+    None => {
+      let q = send_abstract_arg_with_state(tc, t, intern.send_st)
+      ty_intern_add(intern, key, ITLeaf(key, disp), q)
+    }
+  }
+}
+
+///|
+fn ty_intern_ty(
+  tc : TypeChecker,
+  intern : TyIntern,
+  t : Ty,
+  subst : Map[String, Int],
+) -> Int {
+  match t {
+    TInt => ty_intern_leaf(tc, intern, "i", "Int", t)
+    TInt64 => ty_intern_leaf(tc, intern, "i64", "Int64", t)
+    TUInt => ty_intern_leaf(tc, intern, "u", "UInt", t)
+    TUInt64 => ty_intern_leaf(tc, intern, "u64", "UInt64", t)
+    TDouble => ty_intern_leaf(tc, intern, "f64", "Double", t)
+    TFloat => ty_intern_leaf(tc, intern, "f32", "Float", t)
+    TBool => ty_intern_leaf(tc, intern, "bl", "Bool", t)
+    TByte => ty_intern_leaf(tc, intern, "u8", "Byte", t)
+    TInt8 => ty_intern_leaf(tc, intern, "i8", "Int8", t)
+    TChar => ty_intern_leaf(tc, intern, "c", "Char", t)
+    TString => ty_intern_leaf(tc, intern, "str", "String", t)
+    TUnit => ty_intern_leaf(tc, intern, "unit", "Unit", t)
+    TPtr => ty_intern_leaf(tc, intern, "ptr", "Ptr", t)
+    TStringBuilder => ty_intern_leaf(tc, intern, "sb", "StringBuilder", t)
+    TBytes => ty_intern_leaf(tc, intern, "b", "Bytes", t)
+    TImmBytes => ty_intern_leaf(tc, intern, "ib", "ImmBytes", t)
+    TStrView => ty_intern_leaf(tc, intern, "sv", "StrView", t)
+    TBytesView => ty_intern_leaf(tc, intern, "bv", "BytesView", t)
+    TImmBytesView => ty_intern_leaf(tc, intern, "ibv", "ImmBytesView", t)
+    TWorld => ty_intern_leaf(tc, intern, "w", "World", t)
+    TScope => ty_intern_leaf(tc, intern, "sc", "Scope", t)
+    TAtomicInt => ty_intern_leaf(tc, intern, "ai", "AtomicInt", t)
+    TNever => ty_intern_leaf(tc, intern, "nev", "Never", t)
+    TError => ty_intern_leaf(tc, intern, "err", "<error>", t)
+    TParam(name) =>
+      match subst.get(name) {
+        Some(id) => id
+        None => {
+          let key = "p(" + name.length().to_string() + ":" + name + ")"
+          ty_intern_add(intern, key, ITParam(name), TPtr)
+        }
+      }
+    TDynTrait(name) => {
+      let key = "dyn(" + name.length().to_string() + ":" + name + ")"
+      ty_intern_add(intern, key, ITDyn(name), TPtr)
+    }
+    TArray(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "a(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TArray(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Array", eid), q)
+        }
+      }
+    }
+    TFixedArray(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "fa(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TFixedArray(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("FixedArray", eid), q)
+        }
+      }
+    }
+    TImmArray(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "ia(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TImmArray(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("ImmArray", eid), q)
+        }
+      }
+    }
+    TOption(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "o(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TOption(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Option", eid), q)
+        }
+      }
+    }
+    TChannel(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "ch(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TChannel(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Channel", eid), q)
+        }
+      }
+    }
+    TMutex(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "mx(" + eid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(tc, TMutex(intern.quots[eid]), intern.send_st)
+          ty_intern_add(intern, key, ITUnary("Mutex", eid), q)
+        }
+      }
+    }
+    TStrong(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "st(" + eid.to_string() + ")"
+      ty_intern_add(intern, key, ITUnary("Strong", eid), TPtr)
+    }
+    TWeak(e) => {
+      let eid = ty_intern_ty(tc, intern, e, subst)
+      let key = "wk(" + eid.to_string() + ")"
+      ty_intern_add(intern, key, ITUnary("Weak", eid), TPtr)
+    }
+    TResult(a, b) => {
+      let aid = ty_intern_ty(tc, intern, a, subst)
+      let bid = ty_intern_ty(tc, intern, b, subst)
+      let key = "r(" + aid.to_string() + "," + bid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TResult(intern.quots[aid], intern.quots[bid]),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITBinary("Result", aid, bid), q)
+        }
+      }
+    }
+    TMap(a, b) => {
+      let aid = ty_intern_ty(tc, intern, a, subst)
+      let bid = ty_intern_ty(tc, intern, b, subst)
+      let key = "m(" + aid.to_string() + "," + bid.to_string() + ")"
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TMap(intern.quots[aid], intern.quots[bid]),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITBinary("Map", aid, bid), q)
+        }
+      }
+    }
+    TTuple(es) => {
+      let eids : Array[Int] = Array::with_capacity(es.length())
+      let mut i = 0
+      while i < es.length() {
+        eids.push(ty_intern_ty(tc, intern, es[i], subst))
+        i = i + 1
+      }
+      let key = ty_intern_ids_key("tu(", eids)
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TTuple(ty_intern_quots(intern, eids)),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITTuple(eids), q)
+        }
+      }
+    }
+    TFn(ps, r) => {
+      let pids : Array[Int] = Array::with_capacity(ps.length())
+      let mut i = 0
+      while i < ps.length() {
+        pids.push(ty_intern_ty(tc, intern, ps[i], subst))
+        i = i + 1
+      }
+      let rid = ty_intern_ty(tc, intern, r, subst)
+      let key = ty_intern_ids_key("fn(" + rid.to_string() + ";", pids)
+      ty_intern_add(intern, key, ITFn(pids, rid), TPtr)
+    }
+    TStruct(name, args) => {
+      let canon = eq_canonical_nominal_name(tc, true, name)
+      let aids : Array[Int] = Array::with_capacity(args.length())
+      let mut i = 0
+      while i < args.length() {
+        aids.push(ty_intern_ty(tc, intern, args[i], subst))
+        i = i + 1
+      }
+      let prefix = "s(" + canon.length().to_string() + ":" + canon + ";"
+      let key = ty_intern_ids_key(prefix, aids)
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TStruct(canon, ty_intern_quots(intern, aids)),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITStruct(canon, aids), q)
+        }
+      }
+    }
+    TEnum(name, args) => {
+      let canon = eq_canonical_nominal_name(tc, false, name)
+      let aids : Array[Int] = Array::with_capacity(args.length())
+      let mut i = 0
+      while i < args.length() {
+        aids.push(ty_intern_ty(tc, intern, args[i], subst))
+        i = i + 1
+      }
+      let prefix = "e(" + canon.length().to_string() + ":" + canon + ";"
+      let key = ty_intern_ids_key(prefix, aids)
+      match intern.key_to_id.get(key) {
+        Some(id) => id
+        None => {
+          let q = send_abstract_arg_with_state(
+            tc,
+            TEnum(canon, ty_intern_quots(intern, aids)),
+            intern.send_st,
+          )
+          ty_intern_add(intern, key, ITEnum(canon, aids), q)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn ty_intern_is_send(intern : TyIntern, id : Int) -> Bool {
+  match intern.quots[id] {
+    TInt | TString | TChannel(_) => true
+    _ => false
+  }
+}
+
+///|
+fn make_subst_ids(tparams : Array[String], aids : Array[Int]) -> Map[String, Int] {
+  let out : Map[String, Int] = Map([])
+  let mut i = 0
+  while i < tparams.length() && i < aids.length() {
+    out.set(tparams[i], aids[i])
+    i = i + 1
+  }
+  out
+}
+
+///|
+fn ty_intern_write_capped(sb : StringBuilder, s : String, mut rem : Int) -> Unit {
+  if rem <= 0 {
+    return
+  }
+  if s.length() > rem {
+    sb.write_string("...")
+    rem = -1
+  } else {
+    sb.write_string(s)
+    rem = rem - s.length()
+  }
+}
+
+///|
+fn ty_intern_disp_buf(intern : TyIntern, id : Int, sb : StringBuilder, mut rem : Int) -> Unit {
+  if rem <= 0 {
+    if rem == 0 {
+      sb.write_string("...")
+      rem = -1
+    }
+    return
+  }
+  match intern.nodes[id] {
+    ITLeaf(_, disp) => ty_intern_write_capped(sb, disp, mut rem)
+    ITParam(name) => ty_intern_write_capped(sb, name, mut rem)
+    ITDyn(name) => ty_intern_write_capped(sb, "dyn " + name, mut rem)
+    ITUnary(cname, eid) => {
+      ty_intern_write_capped(sb, cname + "[", mut rem)
+      ty_intern_disp_buf(intern, eid, sb, mut rem)
+      ty_intern_write_capped(sb, "]", mut rem)
+    }
+    ITBinary(cname, aid, bid) => {
+      ty_intern_write_capped(sb, cname + "[", mut rem)
+      ty_intern_disp_buf(intern, aid, sb, mut rem)
+      ty_intern_write_capped(sb, ", ", mut rem)
+      ty_intern_disp_buf(intern, bid, sb, mut rem)
+      ty_intern_write_capped(sb, "]", mut rem)
+    }
+    ITTuple(eids) => {
+      ty_intern_write_capped(sb, "(", mut rem)
+      let mut i = 0
+      while i < eids.length() && rem > 0 {
+        if i > 0 {
+          ty_intern_write_capped(sb, ", ", mut rem)
+        }
+        ty_intern_disp_buf(intern, eids[i], sb, mut rem)
+        i = i + 1
+      }
+      ty_intern_write_capped(sb, ")", mut rem)
+    }
+    ITFn(pids, rid) => {
+      ty_intern_write_capped(sb, "(", mut rem)
+      let mut i = 0
+      while i < pids.length() && rem > 0 {
+        if i > 0 {
+          ty_intern_write_capped(sb, ", ", mut rem)
+        }
+        ty_intern_disp_buf(intern, pids[i], sb, mut rem)
+        i = i + 1
+      }
+      ty_intern_write_capped(sb, ") -> ", mut rem)
+      ty_intern_disp_buf(intern, rid, sb, mut rem)
+    }
+    ITStruct(name, aids) | ITEnum(name, aids) => {
+      ty_intern_write_capped(sb, name, mut rem)
+      if aids.length() > 0 {
+        ty_intern_write_capped(sb, "[", mut rem)
+        let mut i = 0
+        while i < aids.length() && rem > 0 {
+          if i > 0 {
+            ty_intern_write_capped(sb, ", ", mut rem)
+          }
+          ty_intern_disp_buf(intern, aids[i], sb, mut rem)
+          i = i + 1
+        }
+        ty_intern_write_capped(sb, "]", mut rem)
+      }
+    }
+  }
+}
+
+///|
+fn ty_intern_display(intern : TyIntern, id : Int) -> String {
+  let sb = StringBuilder()
+  let mut rem = TY_NONSEND_MAX_DISP
+  ty_intern_disp_buf(intern, id, sb, mut rem)
+  sb.to_string()
+}
+
+///|
+/// Collects into `out` (keyed by hash-consed `TyIntern` ID) the non-`Send` types
+/// `id` is built from (itself included), following containers, tuples, `Option` /
+/// `Result` and struct / enum fields without flattening DAG-shared type arguments.
 /// Returns true when one of them is opaque: a function, `dyn Trait`, type
 /// parameter, `Ptr` or handle, which may reach anything.
-fn ty_nonsend_parts(tc : TypeChecker, t : Ty, out : Map[String, Bool]) -> Bool {
-  if is_send_ty(tc, t, []) {
+fn ty_nonsend_parts_id(
+  tc : TypeChecker,
+  intern : TyIntern,
+  id : Int,
+  out : Map[Int, Bool],
+) -> Bool {
+  if ty_intern_is_send(intern, id) {
     return false
   }
-  if out.length() > 64 {
+  match intern.nodes[id] {
+    ITFn(_, _) | ITDyn(_) | ITParam(_) | ITLeaf("ptr", _) | ITUnary("Strong", _) | ITUnary("Weak", _) =>
+      return true
+    _ => ()
+  }
+  if out.contains(id) {
+    return false
+  }
+  if out.length() > TY_NONSEND_MAX_PARTS {
     // Too wide or deep to follow: assume it may reach anything (fail closed).
     return true
   }
-  let key = ty_to_string(t)
-  if out.contains(key) {
-    return false
-  }
-  out.set(key, true)
-  match t {
-    TFn(_, _) | TDynTrait(_) | TParam(_) | TPtr | TStrong(_) | TWeak(_) => true
-    TBytesView => {
-      out.set("Bytes", true)
+  out.set(id, true)
+  match intern.nodes[id] {
+    ITLeaf("bv", _) => {
+      let bid = ty_intern_ty(tc, intern, TBytes, Map([]))
+      out.set(bid, true)
       false
     }
-    TArray(e) | TFixedArray(e) | TImmArray(e) | TOption(e) | TChannel(e) | TMutex(e) =>
-      ty_nonsend_parts(tc, e, out)
-    TMap(a, b) | TResult(a, b) => ty_nonsend_parts(tc, a, out) || ty_nonsend_parts(tc, b, out)
-    TTuple(es) => {
-      let mut op = false
-      for e in es {
-        op = ty_nonsend_parts(tc, e, out) || op
+    ITUnary(_, eid) => ty_nonsend_parts_id(tc, intern, eid, out)
+    ITBinary(_, aid, bid) =>
+      ty_nonsend_parts_id(tc, intern, aid, out) || ty_nonsend_parts_id(tc, intern, bid, out)
+    ITTuple(eids) => {
+      for eid in eids {
+        if ty_nonsend_parts_id(tc, intern, eid, out) {
+          return true
+        }
       }
-      op
+      false
     }
-    TStruct(name, args) =>
-      match tc.structs.get(name) {
+    ITStruct(canon, aids) =>
+      match tc_lookup_struct_info(tc, canon) {
         Some(si) => {
-          let subst = make_subst(si.decl.type_params, args)
-          let mut op = false
+          let subst = make_subst_ids(si.decl.type_params, aids)
           for f in si.field_tys {
-            op = ty_nonsend_parts(tc, subst_ty(f, subst), out) || op
+            let fid = ty_intern_ty(tc, intern, f, subst)
+            if ty_nonsend_parts_id(tc, intern, fid, out) {
+              return true
+            }
           }
-          op
+          false
         }
         None => true
       }
-    TEnum(name, args) =>
-      match tc.enums.get(name) {
+    ITEnum(canon, aids) =>
+      match tc_lookup_enum_info_qualified(tc, canon) {
         Some(ei) => {
-          let subst = make_subst(ei.decl.type_params, args)
-          let mut op = false
+          let subst = make_subst_ids(ei.decl.type_params, aids)
           for v in ei.variants {
             for f in v.field_tys {
-              op = ty_nonsend_parts(tc, subst_ty(f, subst), out) || op
+              let fid = ty_intern_ty(tc, intern, f, subst)
+              if ty_nonsend_parts_id(tc, intern, fid, out) {
+                return true
+              }
             }
           }
-          op
+          false
         }
         None => true
       }
@@ -529,20 +983,27 @@ fn ty_nonsend_parts(tc : TypeChecker, t : Ty, out : Map[String, Bool]) -> Bool {
 /// closure, `dyn Trait`, type parameter or `Ptr` may capture anything) or when one
 /// of its mutable parts has a type that also occurs inside the guarded value.
 fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span) -> Unit {
-  if ty_has_unresolved(ret) ||
-    is_send_ty(tc, ret, []) ||
+  match ret {
+    TError => return
+    _ => ()
+  }
+  if is_send_ty(tc, ret, []) ||
     check_weak_stays_local(tc, ret, sp, "`Mutex::with_lock` cannot return this value") {
     return
   }
-  let rp : Map[String, Bool] = Map([])
-  let ep : Map[String, Bool] = Map([])
-  let opaque = ty_nonsend_parts(tc, ret, rp)
+  let intern = ty_intern_new()
+  let empty : Map[String, Int] = Map([])
+  let ret_id = ty_intern_ty(tc, intern, ret, empty)
+  let elem_id = ty_intern_ty(tc, intern, elem, empty)
+  let rp : Map[Int, Bool] = Map([])
+  let ep : Map[Int, Bool] = Map([])
+  let opaque = ty_nonsend_parts_id(tc, intern, ret_id, rp)
   // An opaque guarded value (type parameter, closure, ...) may reach any type.
-  let elem_opaque = ty_nonsend_parts(tc, elem, ep)
+  let elem_opaque = ty_nonsend_parts_id(tc, intern, elem_id, ep)
   let mut shared = ""
-  for k in rp.keys() {
-    if shared == "" && ep.contains(k) {
-      shared = k
+  for id in rp.keys() {
+    if shared == "" && ep.contains(id) {
+      shared = ty_intern_display(intern, id)
     }
   }
   if opaque || elem_opaque || shared != "" {
@@ -556,7 +1017,7 @@ fn check_with_lock_ret(tc : TypeChecker, elem : Ty, ret : Ty, sp : Span) -> Unit
       (if shared != "" { " (`" + shared + "`)" } else { "" }) +
       ", which would escape the lock",
       "Send",
-      ty_to_string(ret),
+      ty_intern_display(intern, ret_id),
       "return only `Send` data from `with_lock`: a scalar or `Send` field (e.g. `v.length()`), or an immutable snapshot such as `v.to_imm()`; a `.copy()` keeps the container's type and is rejected too",
     )
   }

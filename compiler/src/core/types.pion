@@ -9727,6 +9727,194 @@ fn ty_arr_contains_exact(vis : Array[Ty], t : Ty) -> Bool {
 }
 
 ///|
+struct SendState {
+  mut vis_send : Option[Map[String, Int]]
+  mut vis_mutex : Option[Map[String, Int]]
+  mut cur_depth : Int
+  mut visits : Int
+  mut memo : Option[Map[String, Bool]]
+  comp_stack : Array[String]
+  mut comp_set : Option[Map[String, Int]]
+}
+
+///|
+fn send_state_new() -> SendState {
+  SendState::{
+    vis_send: None,
+    vis_mutex: None,
+    cur_depth: 0,
+    visits: 0,
+    memo: None,
+    comp_stack: [],
+    comp_set: None,
+  }
+}
+
+///|
+fn send_vis_get(st : SendState, is_mutex : Bool, key : String) -> Option[Int] {
+  let opt = if is_mutex { st.vis_mutex } else { st.vis_send }
+  match opt {
+    Some(m) => m.get(key)
+    None => None
+  }
+}
+
+///|
+fn send_vis_set(st : SendState, is_mutex : Bool, key : String, depth : Int) -> Unit {
+  if is_mutex {
+    match st.vis_mutex {
+      Some(m) => m.set(key, depth)
+      None => {
+        let m : Map[String, Int] = Map([])
+        m.set(key, depth)
+        st.vis_mutex = Some(m)
+      }
+    }
+  } else {
+    match st.vis_send {
+      Some(m) => m.set(key, depth)
+      None => {
+        let m : Map[String, Int] = Map([])
+        m.set(key, depth)
+        st.vis_send = Some(m)
+      }
+    }
+  }
+}
+
+///|
+fn send_vis_remove(st : SendState, is_mutex : Bool, key : String) -> Unit {
+  let opt = if is_mutex { st.vis_mutex } else { st.vis_send }
+  match opt {
+    Some(m) => m.remove(key)
+    None => ()
+  }
+}
+
+///|
+fn send_memo_get(st : SendState, key : String) -> Option[Bool] {
+  match st.memo {
+    Some(m) => m.get(key)
+    None => None
+  }
+}
+
+///|
+fn send_memo_set(st : SendState, key : String, res : Bool) -> Unit {
+  match st.memo {
+    Some(m) => m.set(key, res)
+    None => {
+      let m : Map[String, Bool] = Map([])
+      m.set(key, res)
+      st.memo = Some(m)
+    }
+  }
+}
+
+///|
+fn send_comp_get(st : SendState, key : String) -> Option[Int] {
+  match st.comp_set {
+    Some(m) => m.get(key)
+    None => None
+  }
+}
+
+///|
+fn send_comp_push(st : SendState, key : String, dep_depth : Int) -> Unit {
+  st.comp_stack.push(key)
+  match st.comp_set {
+    Some(m) => m.set(key, dep_depth)
+    None => {
+      let m : Map[String, Int] = Map([])
+      m.set(key, dep_depth)
+      st.comp_set = Some(m)
+    }
+  }
+}
+
+///|
+fn send_comp_settle(
+  st : SendState,
+  comp_mark : Int,
+  key : String,
+  ok : Bool,
+  my_depth : Int,
+  sub_depth : Int,
+  mut min_depth : Int,
+) -> Unit {
+  if !ok {
+    match st.comp_set {
+      Some(m) => {
+        while st.comp_stack.length() > comp_mark {
+          match st.comp_stack.pop() {
+            Some(ck) => m.remove(ck)
+            None => ()
+          }
+        }
+      }
+      None => {
+        while st.comp_stack.length() > comp_mark {
+          let _ = st.comp_stack.pop()
+        }
+      }
+    }
+    send_memo_set(st, key, false)
+  } else if sub_depth >= my_depth {
+    match st.comp_set {
+      Some(m) => {
+        while st.comp_stack.length() > comp_mark {
+          match st.comp_stack.pop() {
+            Some(ck) => {
+              m.remove(ck)
+              send_memo_set(st, ck, true)
+            }
+            None => ()
+          }
+        }
+      }
+      None => {
+        while st.comp_stack.length() > comp_mark {
+          match st.comp_stack.pop() {
+            Some(ck) => send_memo_set(st, ck, true)
+            None => ()
+          }
+        }
+      }
+    }
+    send_memo_set(st, key, true)
+  } else {
+    send_comp_push(st, key, sub_depth)
+    if sub_depth < min_depth {
+      min_depth = sub_depth
+    }
+  }
+}
+
+///|
+fn send_norm_key(prefix : String, name : String, norm_args : Array[Ty]) -> String {
+  if norm_args.length() == 0 {
+    return prefix + name
+  }
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  sb.write_string(name)
+  sb.write_string(";")
+  let mut i = 0
+  while i < norm_args.length() {
+    match norm_args[i] {
+      TInt => sb.write_string("i")
+      TString => sb.write_string("s")
+      TChannel(_) => sb.write_string("c")
+      TParam(_) => sb.write_string("t")
+      TBytes => sb.write_string("b")
+      _ => sb.write_string("p")
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
 /// Single-pass 3-state Send classification (`2` = Send, `1` = mutex-inner-send
 /// only, `0` = neither) so deeply nested generic wrappers like
 /// `Layer[Layer[...Array[Int]...]]` run in linear time without re-abstracting
@@ -9734,54 +9922,54 @@ fn ty_arr_contains_exact(vis : Array[Ty], t : Ty) -> Bool {
 fn send_classify_ty(
   tc : TypeChecker,
   arg : Ty,
-  vis_send : Array[Ty],
-  vis_mutex : Array[Ty],
   allow_tparam : Bool,
+  st : SendState,
+  mut min_depth : Int,
 ) -> Int {
   match arg {
     TBytes => 1
     TArray(e) | TFixedArray(e) =>
-      if send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1 { 1 } else { 0 }
+      if send_classify_ty(tc, e, false, st, mut min_depth) >= 1 { 1 } else { 0 }
     TMap(k, v) =>
       if (match k {
         TString => true
         _ => tc_is_hashable_scalar_ty(tc, k) || is_vmap_key_ty(tc, k)
-      }) && send_classify_ty(tc, v, vis_send, vis_mutex, false) >= 1 {
+      }) && send_classify_ty(tc, v, false, st, mut min_depth) >= 1 {
         1
       } else {
         0
       }
     TOption(e) =>
       if !allow_tparam {
-        send_classify_ty(tc, e, vis_send, vis_mutex, false)
-      } else if is_send_ty_rec(tc, e, vis_send, vis_mutex, true) {
+        send_classify_ty(tc, e, false, st, mut min_depth)
+      } else if is_send_ty_rec(tc, e, true, st, mut min_depth) {
         2
-      } else if send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1 {
+      } else if send_classify_ty(tc, e, false, st, mut min_depth) >= 1 {
         1
       } else {
         0
       }
     TStruct(name, args) =>
       if !allow_tparam {
-        let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, false)
-        if is_send_struct_norm(tc, name, norm_args, vis_send, vis_mutex, false) {
+        let norm_args = send_abstract_args(tc, args, false, st, mut min_depth)
+        if is_send_struct_norm(tc, name, norm_args, false, st, mut min_depth) {
           2
-        } else if is_mutex_inner_struct_norm(tc, name, norm_args, vis_send, vis_mutex) {
+        } else if is_mutex_inner_struct_norm(tc, name, norm_args, st, mut min_depth) {
           1
         } else {
           0
         }
       } else {
-        let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, true)
-        if is_send_struct_norm(tc, name, norm_args, vis_send, vis_mutex, true) {
+        let norm_args = send_abstract_args(tc, args, true, st, mut min_depth)
+        if is_send_struct_norm(tc, name, norm_args, true, st, mut min_depth) {
           2
-        } else if is_mutex_inner_send_rec(tc, arg, vis_send, vis_mutex) {
+        } else if is_mutex_inner_send_rec(tc, arg, st, mut min_depth) {
           1
         } else {
           0
         }
       }
-    _ => if is_send_ty_rec(tc, arg, vis_send, vis_mutex, allow_tparam) { 2 } else { 0 }
+    _ => if is_send_ty_rec(tc, arg, allow_tparam, st, mut min_depth) { 2 } else { 0 }
   }
 }
 
@@ -9801,9 +9989,9 @@ fn send_classify_ty(
 fn send_abstract_arg(
   tc : TypeChecker,
   arg : Ty,
-  vis_send : Array[Ty],
-  vis_mutex : Array[Ty],
   allow_tparam : Bool,
+  st : SendState,
+  mut min_depth : Int,
 ) -> Ty {
   match arg {
     TInt | TString | TBytes | TPtr => return arg
@@ -9811,9 +9999,9 @@ fn send_abstract_arg(
     TParam(_) => return if allow_tparam { TParam("_") } else { TPtr }
     _ => ()
   }
-  let cls = send_classify_ty(tc, arg, vis_send, vis_mutex, allow_tparam)
+  let cls = send_classify_ty(tc, arg, allow_tparam, st, mut min_depth)
   if cls == 2 {
-    if allow_tparam && ty_contains_tparam(arg) && !is_send_ty_rec(tc, arg, vis_send, vis_mutex, false) {
+    if allow_tparam && ty_contains_tparam(arg) && !is_send_ty_rec(tc, arg, false, st, mut min_depth) {
       return TParam("_")
     }
     if tc_is_hashable_scalar_ty(tc, arg) {
@@ -9834,9 +10022,9 @@ fn send_abstract_arg(
 fn send_abstract_args(
   tc : TypeChecker,
   args : Array[Ty],
-  vis_send : Array[Ty],
-  vis_mutex : Array[Ty],
   allow_tparam : Bool,
+  st : SendState,
+  mut min_depth : Int,
 ) -> Array[Ty] {
   if args.length() == 0 {
     return args
@@ -9844,10 +10032,16 @@ fn send_abstract_args(
   let out : Array[Ty] = []
   let mut i = 0
   while i < args.length() {
-    out.push(send_abstract_arg(tc, args[i], vis_send, vis_mutex, allow_tparam))
+    out.push(send_abstract_arg(tc, args[i], allow_tparam, st, mut min_depth))
     i = i + 1
   }
   out
+}
+
+///|
+fn send_abstract_arg_with_state(tc : TypeChecker, arg : Ty, st : SendState) -> Ty {
+  let mut md = 999999
+  send_abstract_arg(tc, arg, false, st, mut md)
 }
 
 ///|
@@ -9855,20 +10049,45 @@ fn is_send_struct_norm(
   tc : TypeChecker,
   name : String,
   norm_args : Array[Ty],
-  vis_send : Array[Ty],
-  vis_mutex : Array[Ty],
   allow_tparam : Bool,
+  st : SendState,
+  mut min_depth : Int,
 ) -> Bool {
-  let norm_t = TStruct(name, norm_args)
-  if ty_arr_contains_exact(vis_send, norm_t) {
-    return true
+  let vkey = send_norm_key("S:", name, norm_args)
+  match send_vis_get(st, false, vkey) {
+    Some(hd) => {
+      if hd < min_depth {
+        min_depth = hd
+      }
+      return true
+    }
+    None => ()
+  }
+  let mkey = (if allow_tparam { "1:" } else { "0:" }) + vkey
+  match send_memo_get(st, mkey) {
+    Some(res) => return res
+    None => ()
+  }
+  match send_comp_get(st, mkey) {
+    Some(dep_d) => {
+      if dep_d < min_depth {
+        min_depth = dep_d
+      }
+      return true
+    }
+    None => ()
   }
   match tc_lookup_struct_info(tc, name) {
     None => false
     Some(sinfo) => {
-      vis_send.push(norm_t)
+      st.visits = st.visits + 1
+      let my_depth = st.cur_depth
+      let comp_mark = st.comp_stack.length()
+      send_vis_set(st, false, vkey, my_depth)
+      st.cur_depth = my_depth + 1
       let subst = make_subst(sinfo.decl.type_params, norm_args)
       let mut ok = true
+      let mut sub_depth = 999999
       let mut i = 0
       while i < sinfo.field_tys.length() {
         if sinfo.field_muts[i] {
@@ -9876,13 +10095,15 @@ fn is_send_struct_norm(
           break
         }
         let fty = subst_ty(sinfo.field_tys[i], subst)
-        if !is_send_ty_rec(tc, fty, vis_send, vis_mutex, allow_tparam) {
+        if !is_send_ty_rec(tc, fty, allow_tparam, st, mut sub_depth) {
           ok = false
           break
         }
         i = i + 1
       }
-      let _ = vis_send.pop()
+      send_vis_remove(st, false, vkey)
+      st.cur_depth = my_depth
+      send_comp_settle(st, comp_mark, mkey, ok, my_depth, sub_depth, mut min_depth)
       ok
     }
   }
@@ -9893,29 +10114,56 @@ fn is_mutex_inner_struct_norm(
   tc : TypeChecker,
   name : String,
   norm_args : Array[Ty],
-  vis_send : Array[Ty],
-  vis_mutex : Array[Ty],
+  st : SendState,
+  mut min_depth : Int,
 ) -> Bool {
-  let norm_t = TStruct(name, norm_args)
-  if ty_arr_contains_exact(vis_mutex, norm_t) {
-    return true
+  let vkey = send_norm_key("S:", name, norm_args)
+  match send_vis_get(st, true, vkey) {
+    Some(hd) => {
+      if hd < min_depth {
+        min_depth = hd
+      }
+      return true
+    }
+    None => ()
+  }
+  let mkey = "2:" + vkey
+  match send_memo_get(st, mkey) {
+    Some(res) => return res
+    None => ()
+  }
+  match send_comp_get(st, mkey) {
+    Some(dep_d) => {
+      if dep_d < min_depth {
+        min_depth = dep_d
+      }
+      return true
+    }
+    None => ()
   }
   match tc_lookup_struct_info(tc, name) {
     None => false
     Some(sinfo) => {
-      vis_mutex.push(norm_t)
+      st.visits = st.visits + 1
+      let my_depth = st.cur_depth
+      let comp_mark = st.comp_stack.length()
+      send_vis_set(st, true, vkey, my_depth)
+      st.cur_depth = my_depth + 1
       let subst = make_subst(sinfo.decl.type_params, norm_args)
       let mut ok = true
+      let mut sub_depth = 999999
       let mut i = 0
       while i < sinfo.field_tys.length() {
         let fty = subst_ty(sinfo.field_tys[i], subst)
-        if send_classify_ty(tc, fty, vis_send, vis_mutex, false) < 1 {
+        if send_classify_ty(tc, fty, false, st, mut sub_depth) < 1 {
           ok = false
           break
         }
         i = i + 1
       }
-      let _ = vis_mutex.pop()
+      send_vis_remove(st, true, vkey)
+      st.cur_depth = my_depth
+      send_comp_settle(st, comp_mark, mkey, ok, my_depth, sub_depth, mut min_depth)
       ok
     }
   }
@@ -9925,35 +10173,50 @@ fn is_mutex_inner_struct_norm(
 fn is_mutex_inner_send_rec(
   tc : TypeChecker,
   t : Ty,
-  vis_send : Array[Ty],
-  vis_mutex : Array[Ty],
+  st : SendState,
+  mut min_depth : Int,
 ) -> Bool {
   match t {
     // `vis_mutex` is kept separate from `vis_send` so that `is_send_ty_rec`
     // never mistakes a struct being checked under a lock for a bare `Send` one.
     TArray(e) | TFixedArray(e) | TOption(e) =>
-      send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1
+      send_classify_ty(tc, e, false, st, mut min_depth) >= 1
     TBytes => true
     TMap(k, v) =>
       (match k {
         TString => true
         _ => tc_is_hashable_scalar_ty(tc, k) || is_vmap_key_ty(tc, k)
       }) &&
-      send_classify_ty(tc, v, vis_send, vis_mutex, false) >= 1
+      send_classify_ty(tc, v, false, st, mut min_depth) >= 1
     // A struct with `mut` fields is shareable under a lock when every field is
     // `Send` or itself shareable: the `Mutex` freezes it on the way in, and every
     // object later stored into one of its fields is frozen on insertion.
     TStruct(name, args) => {
-      let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, false)
-      is_mutex_inner_struct_norm(tc, name, norm_args, vis_send, vis_mutex)
+      let norm_args = send_abstract_args(tc, args, false, st, mut min_depth)
+      is_mutex_inner_struct_norm(tc, name, norm_args, st, mut min_depth)
     }
     _ => false
   }
 }
 
 ///|
+fn is_send_ty_count_visits(tc : TypeChecker, t : Ty) -> (Bool, Int) {
+  let st = send_state_new()
+  let mut md = 999999
+  let res = is_send_ty_rec(tc, t, false, st, mut md)
+  (res, st.visits)
+}
+
+///|
 fn is_send_ty(tc : TypeChecker, t : Ty, _visiting : Array[String]) -> Bool {
-  is_send_ty_rec(tc, t, [], [], false)
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit | TAtomicInt | TScope | TWorld | TNever | TError => true
+    TPtr | TBytes | TBytesView | TStringBuilder | TArray(_) | TFixedArray(_) | TMap(_, _) | TDynTrait(_) | TStrong(_) | TWeak(_) | TParam(_) | TFn(_, _) => false
+    _ => {
+      let mut md = 999999
+      is_send_ty_rec(tc, t, false, send_state_new(), mut md)
+    }
+  }
 }
 
 ///|
@@ -9994,16 +10257,17 @@ fn is_send_ty_impl(
   _visiting : Array[String],
   allow_tparam : Bool,
 ) -> Bool {
-  is_send_ty_rec(tc, t, [], [], allow_tparam)
+  let mut md = 999999
+  is_send_ty_rec(tc, t, allow_tparam, send_state_new(), mut md)
 }
 
 ///|
 fn is_send_ty_rec(
   tc : TypeChecker,
   t : Ty,
-  vis_send : Array[Ty],
-  vis_mutex : Array[Ty],
   allow_tparam : Bool,
+  st : SendState,
+  mut min_depth : Int,
 ) -> Bool {
   match t {
     TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit => true
@@ -10016,24 +10280,24 @@ fn is_send_ty_rec(
     // Single-threaded handles with unsynchronized control blocks.
     TStrong(_) | TWeak(_) => false
     TParam(_) => allow_tparam
-    TImmArray(e) => is_send_ty_rec(tc, e, vis_send, vis_mutex, allow_tparam)
-    TOption(e) => is_send_ty_rec(tc, e, vis_send, vis_mutex, allow_tparam)
+    TImmArray(e) => is_send_ty_rec(tc, e, allow_tparam, st, mut min_depth)
+    TOption(e) => is_send_ty_rec(tc, e, allow_tparam, st, mut min_depth)
     TResult(ok, err) =>
-      is_send_ty_rec(tc, ok, vis_send, vis_mutex, allow_tparam) &&
-      is_send_ty_rec(tc, err, vis_send, vis_mutex, allow_tparam)
-    TChannel(e) => is_send_ty_rec(tc, e, vis_send, vis_mutex, allow_tparam)
+      is_send_ty_rec(tc, ok, allow_tparam, st, mut min_depth) &&
+      is_send_ty_rec(tc, err, allow_tparam, st, mut min_depth)
+    TChannel(e) => is_send_ty_rec(tc, e, allow_tparam, st, mut min_depth)
     TMutex(e) =>
       if !allow_tparam {
-        send_classify_ty(tc, e, vis_send, vis_mutex, false) >= 1
+        send_classify_ty(tc, e, false, st, mut min_depth) >= 1
       } else {
-        is_send_ty_rec(tc, e, vis_send, vis_mutex, true) ||
-        is_mutex_inner_send_rec(tc, e, vis_send, vis_mutex)
+        is_send_ty_rec(tc, e, true, st, mut min_depth) ||
+        is_mutex_inner_send_rec(tc, e, st, mut min_depth)
       }
     TFn(_, _) => false
     TTuple(elems) => {
       let mut i = 0
       while i < elems.length() {
-        if !is_send_ty_rec(tc, elems[i], vis_send, vis_mutex, allow_tparam) {
+        if !is_send_ty_rec(tc, elems[i], allow_tparam, st, mut min_depth) {
           return false
         }
         i = i + 1
@@ -10041,28 +10305,53 @@ fn is_send_ty_rec(
       true
     }
     TStruct(name, args) => {
-      let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, allow_tparam)
-      is_send_struct_norm(tc, name, norm_args, vis_send, vis_mutex, allow_tparam)
+      let norm_args = send_abstract_args(tc, args, allow_tparam, st, mut min_depth)
+      is_send_struct_norm(tc, name, norm_args, allow_tparam, st, mut min_depth)
     }
     TEnum(name, args) => {
-      let norm_args = send_abstract_args(tc, args, vis_send, vis_mutex, allow_tparam)
-      let norm_t = TEnum(name, norm_args)
-      if ty_arr_contains_exact(vis_send, norm_t) {
-        return true
+      let norm_args = send_abstract_args(tc, args, allow_tparam, st, mut min_depth)
+      let vkey = send_norm_key("E:", name, norm_args)
+      match send_vis_get(st, false, vkey) {
+        Some(hd) => {
+          if hd < min_depth {
+            min_depth = hd
+          }
+          return true
+        }
+        None => ()
+      }
+      let mkey = (if allow_tparam { "1:" } else { "0:" }) + vkey
+      match send_memo_get(st, mkey) {
+        Some(res) => return res
+        None => ()
+      }
+      match send_comp_get(st, mkey) {
+        Some(dep_d) => {
+          if dep_d < min_depth {
+            min_depth = dep_d
+          }
+          return true
+        }
+        None => ()
       }
       match tc_lookup_enum_info_qualified(tc, name) {
         None => false
         Some(einfo) => {
-          vis_send.push(norm_t)
+          st.visits = st.visits + 1
+          let my_depth = st.cur_depth
+          let comp_mark = st.comp_stack.length()
+          send_vis_set(st, false, vkey, my_depth)
+          st.cur_depth = my_depth + 1
           let subst = make_subst(einfo.decl.type_params, norm_args)
           let mut ok = true
+          let mut sub_depth = 999999
           let mut vi = 0
           while vi < einfo.variants.length() {
             let v = einfo.variants[vi]
             let mut fi = 0
             while fi < v.field_tys.length() {
               let fty = subst_ty(v.field_tys[fi], subst)
-              if !is_send_ty_rec(tc, fty, vis_send, vis_mutex, allow_tparam) {
+              if !is_send_ty_rec(tc, fty, allow_tparam, st, mut sub_depth) {
                 ok = false
                 break
               }
@@ -10073,7 +10362,9 @@ fn is_send_ty_rec(
             }
             vi = vi + 1
           }
-          let _ = vis_send.pop()
+          send_vis_remove(st, false, vkey)
+          st.cur_depth = my_depth
+          send_comp_settle(st, comp_mark, mkey, ok, my_depth, sub_depth, mut min_depth)
           ok
         }
       }
