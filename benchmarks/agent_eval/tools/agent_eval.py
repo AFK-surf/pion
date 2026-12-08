@@ -699,8 +699,8 @@ def cmd_dim3(args):
     for lang in LANGS:
         d = fresh_copy(os.path.join(T06, lang), os.path.join(WORK, "dim3", "loop", lang))
         env = dict(ENV)
-        # Stamp a never-seen-before body edit so cold builds emit fresh binaries
-        # (avoiding macOS Mach-O first-launch cache hits from dim1 across all languages).
+        # Stamp a never-seen-before body edit so Pion/Rust/MoonBit cold builds emit fresh
+        # binaries (avoiding macOS Mach-O launch-cache hits from dim1; Go folds `n+1 - n`).
         cold_hits = apply_edit(d, EDIT_MARK["body"], nonce_base)
         # cold = fresh copy *and* fresh global caches (Pion CAS, Go build/test cache)
         for c in ("pioncas", "gocache"):
@@ -815,7 +815,8 @@ def cmd_dim3(args):
             env["GOCACHE"] = os.path.join(base, "_global_gocache")
             wts = [fresh_copy(os.path.join(T06, lang), os.path.join(base, "wt%d" % k)) for k in range(5)]
             # Stamp the same iteration-unique body nonce across all 5 worktrees so they still
-            # share one global cache per iteration, while every iteration builds never-launched binaries.
+            # share one global cache per iteration, while Pion/Rust/MoonBit emit fresh binaries
+            # each iteration (Go folds `n+1 - n` to an identical binary).
             for w in wts:
                 if apply_edit(w, EDIT_MARK["body"], nonce_base + 5000 + i) == 0:
                     all_runs_ok = False

@@ -111,11 +111,11 @@ Full mode (1 warmup + 5 runs, median; host 1-min load 6.6–6.7); checksums iden
 | `mt_log_pipeline_4t` | 49.03 (18.9) | N/A (1T) | 52.06 (18.9) | 54.11 (19.2) | **33.02** (41.8) | 44.66 (35.4) |
 | 3 binaries total (stripped) | **101.1 KB** | 739.5 KB | 493.2 KB | 1.11 MB | 6.83 MB | 218.7 KB |
 
-Strengths: Pion beats C, Rust, Zig, and MoonBit on `bytecode_vm`, beats C, Zig, and Rust on `mt_log_pipeline_4t`, and emits `218.7 KB` total stripped across all 3 binaries (`hello` stripped: `50.1 KB`, second only to C). Weaknesses: Pion ranks 5th of 6 on `json_query` (`52.59 ms`, 28% slower than Rust) and `mt_log_pipeline_1t` (`49.99 ms`, 41% slower than Go), trails Go by 35% on `mt_log_pipeline_4t`, uses higher peak RSS on `json_query` (`119.6 MB`) and `mt_log_pipeline` (`35.4 MB`), and does not perform automatic SIMD vectorization in QBE (explicit `simd_*` primitives are provided instead).
+Strengths: Pion beats C, Rust, Zig, and MoonBit on `bytecode_vm`, beats C, Zig, and Rust on `mt_log_pipeline_4t`, and emits `218.7 KB` total stripped across all 3 binaries (second only to C; `hello` stripped: `50.1 KB`). Weaknesses: Pion ranks 5th of 6 on `json_query` (`52.59 ms`, 28% slower than Rust) and `mt_log_pipeline_1t` (`49.99 ms`, 41% slower than Go), trails Go by 35% on `mt_log_pipeline_4t`, uses higher peak RSS on `json_query` (`119.6 MB`) and `mt_log_pipeline` (`35.4 MB`), and does not perform automatic SIMD vectorization in QBE (explicit `simd_*` primitives are provided instead).
 
 ### 3. Agent-in-the-Loop Evaluation (`sh benchmarks/agent_eval/run.sh`)
 
-12 engineering tasks and 12 error-class probes per language (`48/48` tasks pass, `48/48` probes verified; `t06` tests all 3 packages across all 4 languages via `pionc2 test --deps`, with unique per-run source edits so cold builds never hit prior Mach-O launch caches; full report in [`benchmarks/agent_eval/SUMMARY.md`](benchmarks/agent_eval/SUMMARY.md)). Shared-host 1-min load was elevated (`63–95`, run in order Pion → MoonBit → Rust → Go; per-language loads in `results.json`) — compare ratios rather than absolute ms. Best per row in **bold**.
+12 engineering tasks and 12 error-class probes per language (`48/48` tasks pass, `48/48` probes verified; `t06` tests all 3 packages across all 4 languages via `pionc2 test --deps`, with unique per-run source edits so Pion/Rust/MoonBit cold binaries are never-launched — Go folds `n+1 - n` to an identical binary; full report in [`benchmarks/agent_eval/SUMMARY.md`](benchmarks/agent_eval/SUMMARY.md)). Shared-host 1-min load was elevated (run in order Pion → MoonBit → Rust → Go; edit loop: ~40 for Pion/MoonBit/Rust, ~95 for Go; 5-worktree phase: 63–95; per-language loads in `results.json`) — compare ratios rather than absolute ms. Best per row in **bold**.
 
 | Metric | **Pion (`pionc2`)** | MoonBit | Rust | Go |
 |---|---:|---:|---:|---:|
@@ -128,7 +128,7 @@ Strengths: Pion beats C, Rust, Zig, and MoonBit on `bytecode_vm`, beats C, Zig, 
 | 5 worktrees check+test concurrently, cold (ms) | **577.8** | 8,052.7 | 4,188.6 | 29,158.3 |
 | Build artifacts inside 5 worktrees (MB) | **0.0** | 42.0 | 63.8 | **0.0** |
 
-3 of Pion's 12 machine edits require a second step (`e07` trait impl body, `e08` locked access inside `Mutex`, `e10` caller passing `world`), and Go's cached single-worktree private-body edit loop remains faster than macOS Mach-O relink + ad-hoc launch.
+3 of Pion's 12 machine edits require a second step (`e07` trait impl body, `e08` locked access inside `Mutex`, `e10` caller passing `world`), and Pion vs Go ordering on single-worktree edit→test loops varies with host load (Go's cached private-body edit loop is faster here than macOS Mach-O relink + ad-hoc launch).
 
 > **More benchmarks & dogfood apps**: see [`benchmarks/README.md`](benchmarks/README.md) (V1 classic kernels, 10k LOC compile, and Linux/macOS dogfood servers `http_event_server`, `http_kv_service`, `pion_station`), [`benchmarks/related_post_gen/README.md`](benchmarks/related_post_gen/README.md), and [`examples/`](examples/).
 
