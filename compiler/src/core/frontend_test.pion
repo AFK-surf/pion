@@ -20838,7 +20838,7 @@ test "unknown method diagnostics: aliases, safe applicability, whitespace span, 
     #|}
     #|fn bad_methods(opt : Option[Int], xs : Array[Int], m : Map[String, Int], s : String, sb : StringBuilder, vb : ViewBox, d : Double) -> Unit {
     #|  let _ = opt.unwrap()
-    #|  let _ = xs.remove(0)
+    #|  let _ = xs.splice(0)
     #|  let _ = xs .  len()
     #|  let _ = xs.pusk(1)
     #|  let _ = xs.zzz_unknown()
@@ -20855,7 +20855,7 @@ test "unknown method diagnostics: aliases, safe applicability, whitespace span, 
   assert_true(!ok && diags.length() == 13, "expected 13 method diags: " + json)
   assert_true(str_contains(diags[0].fixit, "Option::unwrap()"), "opt.unwrap fixit: " + diags[0].fixit)
   assert_true(!str_contains(diags[0].fixit, "define `fn Option"), "no define fn on Option: " + diags[0].fixit)
-  assert_true(str_contains(diags[1].fixit, "has no `.remove()`"), "arr.remove fixit: " + diags[1].fixit)
+  assert_true(str_contains(diags[1].fixit, "has no `.splice()`"), "arr.splice fixit: " + diags[1].fixit)
   assert_true(!str_contains(diags[1].fixit, "define `fn Array"), "no define fn on Array: " + diags[1].fixit)
   // Whitespace after `.` must land edit on `len` (col 17..20), not on spaces after `.`
   assert_true(str_contains(diags[2].fixit, "did you mean `length`?"), "arr.len fixit: " + diags[2].fixit)
@@ -21025,4 +21025,214 @@ test "numeric ord methods: Int/Int8/Int64/UInt/UInt64/Byte/Float/Double min/max/
     #|}
   let vj = p35_json(vbad)
   assert_true(p35_count(vj, "E_VERIFY_UNSUPPORTED") == 2, "#verify rejects Int min/compare: " + vj)
+}
+
+///|
+test "E_PARSE cascade suppression: broken file drops downstream type errors while clean sibling & E_HABIT_JS_CONST keep theirs" {
+  // 1. Single file with syntax error: must report only E_PARSE (no cascading E_TYPE_MISMATCH / E_UNKNOWN_IDENT)
+  let broken =
+    #|pub fn main() -> Int {
+    #|  let x = (1 +
+    #|  let y : Int = "cascading_type_err"
+    #|  unknown_var + y
+    #|}
+  let (ok1, j1, d1) = check_one(broken)
+  assert_true(!ok1 && d1.length() >= 1, "broken file must fail: " + j1)
+  let mut i = 0
+  while i < d1.length() {
+    assert_true(d1[i].code == "E_PARSE", "broken file must not emit non-E_PARSE cascade: " + j1)
+    if i > 0 {
+      assert_true(
+        !(d1[i].line == d1[i - 1].line && d1[i].col == d1[i - 1].col),
+        "must not emit duplicate E_PARSE at identical (line, col): " + j1,
+      )
+    }
+    i = i + 1
+  }
+
+  // 2. Multi-file package: broken a.pion suppresses its own type errors, while clean b.pion still reports its E_TYPE_MISMATCH
+  let a_src =
+    #|fn bad_syntax() -> Int {
+    #|  let x = [1, 2
+    #|  let z : Int = true
+    #|  z
+    #|}
+  let b_src =
+    #|fn clean_file_type_err() -> Int {
+    #|  "not_an_int"
+    #|}
+  let cr = check_source_files("multi_cascade", ["a.pion", "b.pion"], [a_src, b_src])
+  let mj = check_result_to_json(cr.diagnostics)
+  let mut saw_a_parse = false
+  let mut saw_a_non_parse = false
+  let mut saw_b_type = false
+  let mut j = 0
+  while j < cr.diagnostics.length() {
+    let d = cr.diagnostics[j]
+    if d.file == "a.pion" {
+      if d.code == "E_PARSE" { saw_a_parse = true } else { saw_a_non_parse = true }
+    } else if d.file == "b.pion" && d.code == "E_TYPE_MISMATCH" {
+      saw_b_type = true
+    }
+    j = j + 1
+  }
+  assert_true(saw_a_parse && !saw_a_non_parse && saw_b_type, "multi-file isolation failed: " + mj)
+
+  // 3. Recoverable E_HABIT_JS_CONST (`const`) still runs type-checking so both diagnostics surface in one pass
+  let habit =
+    #|pub fn main() -> Int {
+    #|  const x = 1
+    #|  let s : String = x
+    #|  0
+    #|}
+  let (ok3, j3, d3) = check_one(habit)
+  let mut saw_habit = false
+  let mut saw_ty = false
+  let mut k = 0
+  while k < d3.length() {
+    if d3[k].code == "E_HABIT_JS_CONST" { saw_habit = true }
+    if d3[k].code == "E_TYPE_MISMATCH" { saw_ty = true }
+    k = k + 1
+  }
+  assert_true(!ok3 && saw_habit && saw_ty, "recoverable E_HABIT_JS_CONST must keep typechecking: " + j3)
+
+  // 4. Same-file unaffected sibling declaration keeps its real type error (and `val enum` keeps later decls)
+  let same_file_sib =
+    #|fn bad_decl() -> Int {
+    #|  let x = [1, 2
+    #|  let cascade : Int = "dropped"
+    #|  cascade
+    #|}
+    #|fn good_decl() -> Int {
+    #|  let s : String = 5
+    #|  s.length()
+    #|}
+  let (ok4, j4, d4) = check_one(same_file_sib)
+  let mut saw_bad_parse = false
+  let mut saw_bad_type = false
+  let mut saw_good_type = false
+  let mut m = 0
+  while m < d4.length() {
+    if d4[m].line <= 5 {
+      if d4[m].code == "E_PARSE" { saw_bad_parse = true } else { saw_bad_type = true }
+    } else if d4[m].code == "E_TYPE_MISMATCH" {
+      saw_good_type = true
+    }
+    m = m + 1
+  }
+  assert_true(
+    !ok4 && saw_bad_parse && !saw_bad_type && saw_good_type,
+    "same-file unaffected sibling decl must keep its type error: " + j4,
+  )
+
+  // 5. Distinct parser diagnostics at the same (line, col) (`mut into` closure param) are BOTH preserved
+  let dup_mod =
+    #|fn f() -> Unit {
+    #|  let _ = fn(mut into a : Int) -> Int { a }
+    #|}
+  let (ok5, j5, d5) = check_one(dup_mod)
+  let mut saw_mut_err = false
+  let mut saw_into_err = false
+  let mut n = 0
+  while n < d5.length() {
+    if d5[n].code == "E_PARSE" && str_contains(d5[n].message, "mut") { saw_mut_err = true }
+    if d5[n].code == "E_PARSE" && str_contains(d5[n].message, "into") { saw_into_err = true }
+    n = n + 1
+  }
+  assert_true(!ok5 && saw_mut_err && saw_into_err, "distinct same-span parser errors must both survive: " + j5)
+}
+
+///|
+test "array remove, insert, and index_of typechecking, inference, and negative guards" {
+  // 1. Valid usages: empty-array inference, FixedArray/ImmArray index_of, generic [T]
+  let good =
+    #|#derive(Eq)
+    #|val struct Pair { a : Int, b : Int, c : Int }
+    #|fn pop_first[T](xs : Array[T]) -> T { xs.remove(0) }
+    #|fn push_front[T](xs : Array[T], v : T) -> Unit { xs.insert(0, v) }
+    #|fn locate[T](xs : Array[T], v : T) -> Option[Int] { xs.index_of(v) }
+    #|pub fn main() -> Int {
+    #|  let a = []
+    #|  a.insert(0, 42)
+    #|  let b = []
+    #|  let _ : Option[Int] = b.index_of("hi")
+    #|  let x : Int = pop_first(a)
+    #|  push_front(a, x)
+    #|  let fa : FixedArray[Pair] = FixedArray::make(2, Pair::{ a: 1, b: 2, c: 3 })
+    #|  let ia : ImmArray[Int] = [10, 20, 30]
+    #|  let _ = fa.index_of(Pair::{ a: 1, b: 2, c: 3 })
+    #|  let _ = ia.contains(20)
+    #|  let _ = ia.index_of(20)
+    #|  let _ = locate(a, 42)
+    #|  0
+    #|}
+  let (ok_g, j_g, _) = check_one(good)
+  assert_true(ok_g, "valid remove/insert/index_of should pass: " + j_g)
+
+  // 2. Negative checks: arity/type errors, non-Eq index_of, ImmArray mutation, alias hints
+  let bad =
+    #|struct NoEq { v : Int }
+    #|fn bad_ops(xs : Array[Int], fa : FixedArray[Int], ne : Array[NoEq], fne : FixedArray[NoEq], ine : ImmArray[NoEq], ia : ImmArray[Int]) -> Unit {
+    #|  let _ = xs.remove()
+    #|  let _ = xs.remove("x")
+    #|  xs.insert(0)
+    #|  xs.insert("x", 1)
+    #|  xs.insert(0, "x")
+    #|  let _ = xs.index_of()
+    #|  let _ = xs.index_of(1, 2)
+    #|  let _ = fa.index_of()
+    #|  let _ = fa.index_of(1, 2)
+    #|  let _ = ia.index_of()
+    #|  let _ = ia.index_of(1, 2)
+    #|  let _ = ne.index_of(NoEq::{ v: 1 })
+    #|  let _ = fne.index_of(NoEq::{ v: 1 })
+    #|  let _ = ine.index_of(NoEq::{ v: 1 })
+    #|  let _ = ine.contains(NoEq::{ v: 1 })
+    #|  let _ = ia.remove(0)
+    #|  ia.insert(0, 1)
+    #|  let _ = xs.delete(0)
+    #|  let _ = xs.find(1)
+    #|}
+  let (ok_b, j_b, d_b) = check_one(bad)
+  assert_true(!ok_b && d_b.length() >= 19, "expected >=19 errors for invalid array ops: " + j_b)
+  let mut saw_del_hint = false
+  let mut saw_find_hint = false
+  let mut saw_noeq_err = false
+  let mut arity_cnt = 0
+  let mut i = 0
+  while i < d_b.length() {
+    if str_contains(d_b[i].fixit, "did you mean `remove`?") { saw_del_hint = true }
+    if str_contains(d_b[i].fixit, "did you mean `index_of`?") { saw_find_hint = true }
+    if str_contains(d_b[i].message, "non-`Eq`") { saw_noeq_err = true }
+    if d_b[i].code == "E_ARITY_MISMATCH" { arity_cnt = arity_cnt + 1 }
+    i = i + 1
+  }
+  assert_true(saw_del_hint && saw_find_hint && saw_noeq_err && arity_cnt >= 8, "expected delete/find hints, non-Eq error, and >=8 arity errors: " + j_b)
+
+  // 3. #verify rejects custom impl Eq and float element types for index_of across all 3 array types
+  let bad_verify =
+    #|struct CustomK { v : Int }
+    #|impl Eq for CustomK {
+    #|  fn equal(self : CustomK, other : CustomK) -> Bool { self.v == other.v }
+    #|}
+    #|#verify
+    #|pub fn v_arr_eq(xs : Array[CustomK], k : CustomK) -> Option[Int] { xs.index_of(k) }
+    #|#verify
+    #|pub fn v_fa_eq(xs : FixedArray[CustomK], k : CustomK) -> Option[Int] { xs.index_of(k) }
+    #|#verify
+    #|pub fn v_ia_eq(xs : ImmArray[CustomK], k : CustomK) -> Option[Int] { xs.index_of(k) }
+    #|#verify
+    #|pub fn v_arr_flt(xs : Array[Double], k : Double) -> Option[Int] { xs.index_of(k) }
+    #|#verify
+    #|pub fn v_fa_flt(xs : FixedArray[Float], k : Float) -> Option[Int] { xs.index_of(k) }
+    #|#verify
+    #|pub fn v_ia_flt(xs : ImmArray[Double], k : Double) -> Option[Int] { xs.index_of(k) }
+  let (ok_v, j_v, d_v) = check_one(bad_verify)
+  let mut v_unsup = 0
+  let mut vi = 0
+  while vi < d_v.length() {
+    if d_v[vi].code == "E_VERIFY_UNSUPPORTED" { v_unsup = v_unsup + 1 }
+    vi = vi + 1
+  }
+  assert_true(!ok_v && v_unsup >= 6, "expected 6 E_VERIFY_UNSUPPORTED for index_of with custom Eq / float: " + j_v)
 }

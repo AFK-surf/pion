@@ -12362,6 +12362,272 @@ fn qbe_emit_arr_reverse_flat_wide(
 }
 
 ///|
+/// Removes and returns element at `il` (`0 <= il < len`), shifting trailing
+/// elements left by one slot with zero RC traffic and `libpionrt.a +0 B`.
+fn qbe_emit_arr_remove(
+  g : QbeGen,
+  av_reg : String,
+  il : String,
+  raw_elem : Ty,
+) -> QbeVal {
+  let elem = subst_ty(raw_elem, g.cur_type_subst)
+  let alen = qbe_tmp(g)
+  qbe_emit(g, alen + " =l loadl " + av_reg)
+  let oob = qbe_tmp(g)
+  let l_oob = qbe_lbl(g, "arm_oob")
+  let l_ok = qbe_lbl(g, "arm_ok")
+  qbe_emit(g, oob + " =w cugel " + il + ", " + alen)
+  qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+  qbe_emit_lbl(g, l_oob)
+  qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + alen + ")")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_ok)
+  let dpp = qbe_tmp(g)
+  let dp = qbe_tmp(g)
+  let n1 = qbe_tmp(g)
+  qbe_emit(g, dpp + " =l add " + av_reg + ", 24")
+  qbe_emit(g, dp + " =l loadl " + dpp)
+  qbe_emit(g, n1 + " =l sub " + alen + ", 1")
+  let flat_info = qbe_flat_pod_struct_info(g, elem)
+  let flat_stride = match flat_info {
+    Some(si) => si.field_names.length() * 8
+    None => 0
+  }
+  let res_reg = match flat_info {
+    Some(sinfo) => {
+      let ep = qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
+      qbe_emit_flat_materialize(g, ep, sinfo, elem, false)
+    }
+    None => {
+      let ep = qbe_emit_arr_ep_ty(g, dp, il, elem)
+      qbe_load_arr_elem(g, ep, elem)
+    }
+  }
+  let tail_cnt = qbe_tmp(g)
+  let has_tail = qbe_tmp(g)
+  let l_shift = qbe_lbl(g, "arm_sh")
+  let l_loop = qbe_lbl(g, "arm_lp")
+  let l_body = qbe_lbl(g, "arm_bd")
+  let l_done = qbe_lbl(g, "arm_dn")
+  qbe_emit(g, tail_cnt + " =l sub " + n1 + ", " + il)
+  qbe_emit(g, has_tail + " =w csgtl " + tail_cnt + ", 0")
+  qbe_emit_term(g, "jnz " + has_tail + ", " + l_shift + ", " + l_done)
+  qbe_emit_lbl(g, l_shift)
+  let (elem_stride, step_bytes, load_op, store_op) = if flat_stride > 0 {
+    (flat_stride, 8, " =l loadl ", "storel ")
+  } else if qbe_is_u8_array_elem(g, elem) {
+    (1, 1, " =w loadub ", "storeb ")
+  } else if qbe_is_4b_array_elem(g, elem) {
+    (4, 4, " =w loaduw ", "storew ")
+  } else {
+    (8, 8, " =l loadl ", "storel ")
+  }
+  let dst_base = if flat_stride > 0 {
+    qbe_emit_arr_elem_addr(g, dp, il, flat_stride)
+  } else {
+    qbe_emit_arr_ep_ty(g, dp, il, elem)
+  }
+  let src_base = qbe_tmp(g)
+  let nbytes = qbe_tmp(g)
+  let off_slot = qbe_alloc_slot(g)
+  qbe_emit(g, src_base + " =l add " + dst_base + ", " + elem_stride.to_string())
+  if elem_stride == 1 {
+    qbe_emit(g, nbytes + " =l copy " + tail_cnt)
+  } else {
+    qbe_emit(g, nbytes + " =l mul " + tail_cnt + ", " + elem_stride.to_string())
+  }
+  qbe_emit(g, "storel 0, " + off_slot)
+  qbe_emit_term(g, "jmp " + l_loop)
+  qbe_emit_lbl(g, l_loop)
+  let off = qbe_tmp(g)
+  let lt = qbe_tmp(g)
+  qbe_emit(g, off + " =l loadl " + off_slot)
+  qbe_emit(g, lt + " =w csltl " + off + ", " + nbytes)
+  qbe_emit_term(g, "jnz " + lt + ", " + l_body + ", " + l_done)
+  qbe_emit_lbl(g, l_body)
+  let sp = qbe_tmp(g)
+  let dptr = qbe_tmp(g)
+  let ev = qbe_tmp(g)
+  let noff = qbe_tmp(g)
+  qbe_emit(g, sp + " =l add " + src_base + ", " + off)
+  qbe_emit(g, dptr + " =l add " + dst_base + ", " + off)
+  qbe_emit(g, ev + load_op + sp)
+  qbe_emit(g, store_op + ev + ", " + dptr)
+  qbe_emit(g, noff + " =l add " + off + ", " + step_bytes.to_string())
+  qbe_emit(g, "storel " + noff + ", " + off_slot)
+  qbe_emit_term(g, "jmp " + l_loop)
+  qbe_emit_lbl(g, l_done)
+  qbe_emit(g, "storel " + n1 + ", " + av_reg)
+  qval(res_reg, elem)
+}
+
+///|
+/// Inserts `vl` at index `il` (`0 <= il <= len`), shifting `[il .. len)` right
+/// by one slot with zero new runtime symbols (`libpionrt.a +0 B`, Native == Wasm32).
+fn qbe_emit_arr_insert(
+  g : QbeGen,
+  av_reg : String,
+  il : String,
+  vl : String,
+  raw_elem : Ty,
+  is_rc_elem : Bool,
+) -> Unit {
+  let elem = subst_ty(raw_elem, g.cur_type_subst)
+  let old_len = qbe_tmp(g)
+  qbe_emit(g, old_len + " =l loadl " + av_reg)
+  let oob = qbe_tmp(g)
+  let l_oob = qbe_lbl(g, "ain_oob")
+  let l_ok = qbe_lbl(g, "ain_ok")
+  // Unsigned `il > old_len` catches both `il < 0` and `il > old_len` while permitting `il == old_len`.
+  qbe_emit(g, oob + " =w cugtl " + il + ", " + old_len)
+  qbe_emit_term(g, "jnz " + oob + ", " + l_oob + ", " + l_ok)
+  qbe_emit_lbl(g, l_oob)
+  qbe_emit(g, "call $pion_panic_oob(l " + il + ", l " + old_len + ")")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_ok)
+  match qbe_flat_pod_struct_info(g, elem) {
+    Some(sinfo) => {
+      let stride = sinfo.field_names.length() * 8
+      let cap_p = qbe_tmp(g)
+      let acap = qbe_tmp(g)
+      let has_cap = qbe_tmp(g)
+      let l_grow = qbe_lbl(g, "ain_fg")
+      let l_ready = qbe_lbl(g, "ain_fr")
+      qbe_emit(g, cap_p + " =l add " + av_reg + ", 8")
+      qbe_emit(g, acap + " =l loadl " + cap_p)
+      qbe_emit(g, has_cap + " =w csltl " + old_len + ", " + acap)
+      qbe_emit_term(g, "jnz " + has_cap + ", " + l_ready + ", " + l_grow)
+      qbe_emit_lbl(g, l_grow)
+      let _ = qbe_tmp(g)
+      qbe_emit(g, "call $pion_arr_push_flat_grow(l " + av_reg + ")")
+      qbe_emit_term(g, "jmp " + l_ready)
+      qbe_emit_lbl(g, l_ready)
+      let dpp = qbe_tmp(g)
+      let dp = qbe_tmp(g)
+      qbe_emit(g, dpp + " =l add " + av_reg + ", 24")
+      qbe_emit(g, dp + " =l loadl " + dpp)
+      let tail_cnt = qbe_tmp(g)
+      let has_tail = qbe_tmp(g)
+      let l_sh = qbe_lbl(g, "ain_fsh")
+      let l_lp = qbe_lbl(g, "ain_flp")
+      let l_bd = qbe_lbl(g, "ain_fbd")
+      let l_st = qbe_lbl(g, "ain_fst")
+      qbe_emit(g, tail_cnt + " =l sub " + old_len + ", " + il)
+      qbe_emit(g, has_tail + " =w csgtl " + tail_cnt + ", 0")
+      qbe_emit_term(g, "jnz " + has_tail + ", " + l_sh + ", " + l_st)
+      qbe_emit_lbl(g, l_sh)
+      let src_base = qbe_emit_arr_elem_addr(g, dp, il, stride)
+      let dst_base = qbe_tmp(g)
+      let nbytes = qbe_tmp(g)
+      let start_off = qbe_tmp(g)
+      let off_slot = qbe_alloc_slot(g)
+      qbe_emit(g, dst_base + " =l add " + src_base + ", " + stride.to_string())
+      qbe_emit(g, nbytes + " =l mul " + tail_cnt + ", " + stride.to_string())
+      qbe_emit(g, start_off + " =l sub " + nbytes + ", 8")
+      qbe_emit(g, "storel " + start_off + ", " + off_slot)
+      qbe_emit_term(g, "jmp " + l_lp)
+      qbe_emit_lbl(g, l_lp)
+      let off = qbe_tmp(g)
+      let ge0 = qbe_tmp(g)
+      qbe_emit(g, off + " =l loadl " + off_slot)
+      qbe_emit(g, ge0 + " =w csgel " + off + ", 0")
+      qbe_emit_term(g, "jnz " + ge0 + ", " + l_bd + ", " + l_st)
+      qbe_emit_lbl(g, l_bd)
+      let sp = qbe_tmp(g)
+      let dptr = qbe_tmp(g)
+      let wv = qbe_tmp(g)
+      let noff = qbe_tmp(g)
+      qbe_emit(g, sp + " =l add " + src_base + ", " + off)
+      qbe_emit(g, dptr + " =l add " + dst_base + ", " + off)
+      qbe_emit(g, wv + " =l loadl " + sp)
+      qbe_emit(g, "storel " + wv + ", " + dptr)
+      qbe_emit(g, noff + " =l sub " + off + ", 8")
+      qbe_emit(g, "storel " + noff + ", " + off_slot)
+      qbe_emit_term(g, "jmp " + l_lp)
+      qbe_emit_lbl(g, l_st)
+      let ep = qbe_emit_arr_elem_addr(g, dp, il, stride)
+      qbe_emit_flat_copy_slots_rc(g, ep, vl, sinfo, elem, true, false, av_reg)
+      let nlen = qbe_tmp(g)
+      qbe_emit(g, nlen + " =l add " + old_len + ", 1")
+      qbe_emit(g, "storel " + nlen + ", " + av_reg)
+    }
+    None => {
+      // Adopt only after the OOB check succeeds so an out-of-bounds insert never freezes `vl`.
+      if is_rc_elem {
+        qbe_emit_adopt_if_frozen(g, av_reg, vl, elem, true)
+      }
+      // Reuse existing push helper for capacity growth, elem_flags encoding, and RC ownership.
+      if is_rc_elem {
+        qbe_emit(g, "call $pion_arr_push_owned(l " + av_reg + ", l " + vl + ")")
+      } else {
+        qbe_emit(g, "call $pion_arr_push(l " + av_reg + ", l " + vl + ")")
+      }
+      let tail_cnt = qbe_tmp(g)
+      let has_tail = qbe_tmp(g)
+      let l_sh = qbe_lbl(g, "ain_sh")
+      let l_lp = qbe_lbl(g, "ain_lp")
+      let l_bd = qbe_lbl(g, "ain_bd")
+      let l_put = qbe_lbl(g, "ain_pt")
+      let l_done = qbe_lbl(g, "ain_dn")
+      qbe_emit(g, tail_cnt + " =l sub " + old_len + ", " + il)
+      qbe_emit(g, has_tail + " =w csgtl " + tail_cnt + ", 0")
+      qbe_emit_term(g, "jnz " + has_tail + ", " + l_sh + ", " + l_done)
+      qbe_emit_lbl(g, l_sh)
+      let dpp = qbe_tmp(g)
+      let dp = qbe_tmp(g)
+      qbe_emit(g, dpp + " =l add " + av_reg + ", 24")
+      qbe_emit(g, dp + " =l loadl " + dpp)
+      let (step, load_op, store_op) = if qbe_is_u8_array_elem(g, elem) {
+        (1, " =w loadub ", "storeb ")
+      } else if qbe_is_4b_array_elem(g, elem) {
+        (4, " =w loaduw ", "storew ")
+      } else {
+        (8, " =l loadl ", "storel ")
+      }
+      let end_ep = qbe_emit_arr_ep_ty(g, dp, old_len, elem)
+      let saved = qbe_tmp(g)
+      qbe_emit(g, saved + load_op + end_ep)
+      let src_base = qbe_emit_arr_ep_ty(g, dp, il, elem)
+      let dst_base = qbe_tmp(g)
+      let nbytes = qbe_tmp(g)
+      let start_off = qbe_tmp(g)
+      let off_slot = qbe_alloc_slot(g)
+      qbe_emit(g, dst_base + " =l add " + src_base + ", " + step.to_string())
+      if step == 1 {
+        qbe_emit(g, nbytes + " =l copy " + tail_cnt)
+      } else {
+        qbe_emit(g, nbytes + " =l mul " + tail_cnt + ", " + step.to_string())
+      }
+      qbe_emit(g, start_off + " =l sub " + nbytes + ", " + step.to_string())
+      qbe_emit(g, "storel " + start_off + ", " + off_slot)
+      qbe_emit_term(g, "jmp " + l_lp)
+      qbe_emit_lbl(g, l_lp)
+      let off = qbe_tmp(g)
+      let ge0 = qbe_tmp(g)
+      qbe_emit(g, off + " =l loadl " + off_slot)
+      qbe_emit(g, ge0 + " =w csgel " + off + ", 0")
+      qbe_emit_term(g, "jnz " + ge0 + ", " + l_bd + ", " + l_put)
+      qbe_emit_lbl(g, l_bd)
+      let sp = qbe_tmp(g)
+      let dptr = qbe_tmp(g)
+      let wv = qbe_tmp(g)
+      let noff = qbe_tmp(g)
+      qbe_emit(g, sp + " =l add " + src_base + ", " + off)
+      qbe_emit(g, dptr + " =l add " + dst_base + ", " + off)
+      qbe_emit(g, wv + load_op + sp)
+      qbe_emit(g, store_op + wv + ", " + dptr)
+      qbe_emit(g, noff + " =l sub " + off + ", " + step.to_string())
+      qbe_emit(g, "storel " + noff + ", " + off_slot)
+      qbe_emit_term(g, "jmp " + l_lp)
+      qbe_emit_lbl(g, l_put)
+      qbe_emit(g, store_op + saved + ", " + src_base)
+      qbe_emit_term(g, "jmp " + l_done)
+      qbe_emit_lbl(g, l_done)
+    }
+  }
+}
+
+///|
 fn qbe_emit_flat_copy_slots_rc(
   g : QbeGen,
   dst_ep : String,
@@ -21222,7 +21488,8 @@ fn qbe_try_static_const_imm_bytes_rhs(g : QbeGen, cd : ConstDecl) -> String {
 /// return `false` and skip the `init_consts` prologue for zero startup latency.
 fn qbe_builtin_is_const_free(g : QbeGen, bname : String, arg0_ty : Ty) -> Bool {
   if bname == "Pion.Array.contains" || bname == "Pion.FixedArray.contains" ||
-    bname == "Pion.ImmArray.contains" {
+    bname == "Pion.ImmArray.contains" || bname == "Pion.Array.index_of" ||
+    bname == "Pion.FixedArray.index_of" || bname == "Pion.ImmArray.index_of" {
     return match arg0_ty {
       TArray(et) | TFixedArray(et) | TImmArray(et) => !qbe_ty_has_custom_eq_fast(g, et, 0)
       _ => false
@@ -21242,6 +21509,7 @@ fn qbe_builtin_is_const_free(g : QbeGen, bname : String, arg0_ty : Ty) -> Bool {
   bname == "Pion.Array.length" || bname == "Pion.Array.is_empty" ||
   bname == "Pion.Array.copy" || bname == "Pion.Array.push" ||
   bname == "Pion.Array.set" || bname == "Pion.Array.pop" ||
+  bname == "Pion.Array.remove" || bname == "Pion.Array.insert" ||
   bname == "Pion.Array.clear" || bname == "Pion.Array.truncate" ||
   bname == "Pion.Array.extend" || bname == "Pion.Array.reverse" ||
   bname == "Pion.Array.swap" || bname == "Pion.Array.sort" ||

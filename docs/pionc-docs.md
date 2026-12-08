@@ -122,7 +122,7 @@ Conversions are explicit (`to_int64()`, `to_double()`); `to_string(radix=16)`; `
 `StringBuilder()`, `StringBuilder::with_capacity(n)`.
 
 ### Array | vec,list | §4.2 | Array[T]
-`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`.
+`[1, 2]`, `Array::new()`, `Array::make(n, v)`; `pop() -> Option[T]`, `remove(i) -> T`, `insert(i, v)`, `index_of(v) -> Option[Int]`.
 
 ### FixedArray | fixed_array | §3.3 | FixedArray[T]
 `FixedArray::make(n, v)`, `FixedArray::makei(n, f)`, `FixedArray::from_array(a)`.

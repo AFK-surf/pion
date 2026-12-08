@@ -231,6 +231,21 @@ if (cd "$WS" && "$PIONC" doc -p --json >/dev/null 2>&1) || ! printf '%s' "$DOC_M
   echo "FAIL: pionc doc -p --json should fail requiring a value: $DOC_MISS_VAL" >&2
   exit 1
 fi
+DOC_FLT_MISS="$(cd "$WS" && "$PIONC" doc --filter --json 2>&1 || true)"
+if (cd "$WS" && "$PIONC" doc --filter --json >/dev/null 2>&1) || ! printf '%s' "$DOC_FLT_MISS" | grep -q 'requires a value'; then
+  echo "FAIL: pionc doc --filter --json should fail requiring a value: $DOC_FLT_MISS" >&2
+  exit 1
+fi
+DOC_FLT_TYPO="$(cd "$WS" && "$PIONC" doc --filter --jsno . 2>&1 || true)"
+if (cd "$WS" && "$PIONC" doc --filter --jsno . >/dev/null 2>&1) || ! printf '%s' "$DOC_FLT_TYPO" | grep -q 'requires a value'; then
+  echo "FAIL: pionc doc --filter --jsno . should fail requiring a value: $DOC_FLT_TYPO" >&2
+  exit 1
+fi
+DOC_FLT_RET="$(cd "$WS" && "$PIONC" doc --filter '-> Int')"
+printf '%s' "$DOC_FLT_RET" | grep -q 'fn compute(x: Int) -> Int' && printf '%s' "$DOC_FLT_RET" | grep -q 'fn triple(x: Int) -> Int' || {
+  echo "FAIL: pionc doc --filter '-> Int' should match return type: $DOC_FLT_RET" >&2
+  exit 1
+}
 
 # 2-hop chained `pub use` target_sig resolution + `///` doc comment inheritance + `-p` / `--filter`
 DOC_WS="$TMP_DIR/doc_reexport_ws"
