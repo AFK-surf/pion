@@ -1,5 +1,11 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L /* getc_unlocked, fileno under -std=c99 */
+#endif
 #include "all.h"
 #include <stdarg.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 int strict_jnz;
 int win_seh;
@@ -162,7 +168,12 @@ static uchar lexh[1 << (32-M)];
 static uchar cclass[256];
 static FILE *inf;
 static uchar inbuf[65536];
-static size_t inpos, inlen;
+static uchar *inptr, *inend;
+static uchar *saved_ptr, *saved_end;
+static uchar *pbbuf;
+static size_t pbcap;
+static int in_pb;
+static int in_regfile;
 static int lookbyte;
 static char *inpath;
 static int thead;
@@ -235,20 +246,74 @@ lexinit()
 	done = 1;
 }
 
+static void
+pushback(const char *s, size_t n, int extra)
+{
+	size_t ex = (extra != EOF) ? 1 : 0;
+	size_t rem = in_pb ? (size_t)(inend - inptr) : 0;
+	size_t tot = n + ex + rem;
+
+	if (tot == 0)
+		return;
+	if (!in_pb) {
+		saved_ptr = inptr;
+		saved_end = inend;
+	}
+	if (tot > pbcap) {
+		size_t ncap = pbcap ? pbcap * 2 : 256;
+		while (ncap < tot)
+			ncap *= 2;
+		uchar *nb = emalloc(ncap);
+		if (rem)
+			memcpy(nb + n + ex, inptr, rem);
+		free(pbbuf);
+		pbbuf = nb;
+		pbcap = ncap;
+	} else if (rem) {
+		memmove(pbbuf + n + ex, inptr, rem);
+	}
+	if (n)
+		memcpy(pbbuf, s, n);
+	if (ex)
+		pbbuf[n] = (uchar)extra;
+	inptr = pbbuf;
+	inend = pbbuf + tot;
+	in_pb = 1;
+}
+
 static int
 refillbyte(void)
 {
-	inlen = fread(inbuf, 1, sizeof inbuf, inf);
-	inpos = 0;
-	return inlen ? inbuf[inpos++] : EOF;
+	if (in_pb) {
+		in_pb = 0;
+		inptr = saved_ptr;
+		inend = saved_end;
+		saved_ptr = saved_end = 0;
+		if (inptr < inend)
+			return *inptr++;
+	}
+	if (in_regfile) {
+		size_t n = fread(inbuf, 1, sizeof inbuf, inf);
+		if (!n)
+			return EOF;
+		inptr = inbuf;
+		inend = inbuf + n;
+		return *inptr++;
+	}
+#if (defined(__linux__) || defined(__APPLE__)) && \
+	(!defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE + 0) >= 199506L)
+	return getc_unlocked(inf);
+#else
+	return fgetc(inf);
+#endif
 }
 
 /* parse() owns its input stream until the end of this unit. */
 static inline int
 nextbyte(void)
 {
-	if (inpos < inlen)
-		return inbuf[inpos++];
+	if (inptr < inend)
+		return *inptr++;
 	return refillbyte();
 }
 
@@ -319,6 +384,10 @@ lex()
 			int fc = nextbyte();
 			int fi = 0;
 			char *end = 0;
+			/* Match legacy fscanf("%f"/"%lf"): skip leading whitespace. */
+			while (fc == ' ' || fc == '\t' || fc == '\n'
+			|| fc == '\r' || fc == '\v' || fc == '\f')
+				fc = nextbyte();
 			while (fc != EOF && (
 				(cclass[(uchar)fc] & CC_FLT) ||
 				((fc == '+' || fc == '-') && (fi == 0 ||
@@ -330,36 +399,40 @@ lex()
 				tokval.str[fi++] = fc;
 				fc = nextbyte();
 			}
-			tokval.str[fi] = 0;
-			if (fi > 0) {
-				if (c == 's') {
-					tokval.flts = strtof(tokval.str, &end);
-					if (end != tokval.str && *end == 0) {
-						lookbyte = fc;
-						return Tflts;
+			/* Support C99 nan(n-char-sequence) without swallowing ')' after normal floats. */
+			if (fc == '(' && (fi == 3 || (fi == 4 && (tokval.str[0] == '+' || tokval.str[0] == '-')))) {
+				int off = fi - 3;
+				if ((tokval.str[off] == 'n' || tokval.str[off] == 'N')
+				&& (tokval.str[off+1] == 'a' || tokval.str[off+1] == 'A')
+				&& (tokval.str[off+2] == 'n' || tokval.str[off+2] == 'N')) {
+					while (fc != EOF) {
+						if (fi >= 127)
+							vgrow(&tokval.str, fi + 2);
+						tokval.str[fi++] = fc;
+						int prev = fc;
+						fc = nextbyte();
+						if (prev == ')')
+							break;
 					}
-				} else {
-					tokval.fltd = strtod(tokval.str, &end);
-					if (end != tokval.str && *end == 0) {
-						lookbyte = fc;
-						return Tfltd;
-					}
-				}
-				if (end != tokval.str) {
-					lookbyte = fc;
-					err("invalid float literal %c_%s", c, tokval.str);
 				}
 			}
-			/* Match legacy fscanf fallback: treat leading s/d + unconsumed chars as keyword. */
-			if (fi + 1 >= 127)
-				vgrow(&tokval.str, fi + 3);
-			memmove(tokval.str + 1, tokval.str, (size_t)fi + 1);
-			tokval.str[0] = c;
-			h = 0;
-			for (i = 0; i <= fi; i++)
-				h = (uint32_t)(uchar)tokval.str[i] + 17u * h;
-			c = fc;
-			goto More;
+			tokval.str[fi] = 0;
+			if (fi > 0) {
+				if (c == 's')
+					tokval.flts = strtof(tokval.str, &end);
+				else
+					tokval.fltd = strtod(tokval.str, &end);
+				if (end != tokval.str) {
+					if (*end == 0)
+						lookbyte = fc;
+					else
+						pushback(end, (size_t)((tokval.str + fi) - end), fc);
+					return c == 's' ? Tflts : Tfltd;
+				}
+			}
+			/* Match legacy fscanf fallback: restore unread bytes and fall through to Alpha. */
+			pushback(tokval.str, (size_t)fi, fc);
+			break;
 		}
 	case '%':
 		t = Ttmp;
@@ -1429,8 +1502,19 @@ parse(FILE *f, char *path, void dbgfile(char *), void data(Dat *), void func(Fn 
 
 	lexinit();
 	inf = f;
-	inpos = 0;
-	inlen = 0;
+	inptr = inend = 0;
+	saved_ptr = saved_end = 0;
+	in_pb = 0;
+	in_regfile = 0;
+#ifndef _WIN32
+	{
+		struct stat st;
+		if (fstat(fileno(f), &st) == 0 && S_ISREG(st.st_mode))
+			in_regfile = 1;
+	}
+#else
+	in_regfile = (f != stdin);
+#endif
 	lookbyte = EOF;
 	inpath = path;
 	lnum = 1;

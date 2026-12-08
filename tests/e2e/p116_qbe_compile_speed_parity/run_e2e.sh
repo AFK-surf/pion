@@ -107,6 +107,90 @@ for T in amd64_sysv arm64_apple; do
 done
 echo "p116 lexer: --obj-batch == per-file --obj (amd64_sysv, arm64_apple)"
 
+# 1b2. Adjacent / whitespace float literals, pipe streaming, and loadopt rollback tmp-relocation alias parity.
+python3 -E - "$QBE" "$TMP_DIR" "$HOST_S" <<'PYEOF'
+import os, select, subprocess, sys
+
+qbe, tmp, host_s = sys.argv[1], sys.argv[2], sys.argv[3]
+
+# Adjacent and whitespace-separated float literals (match legacy fscanf boundaries)
+flt_cases = [
+    ("data $tbl = { d d_0.5d_0.25 }\n", ["4602678819172646912", "4598175219545276416"]),
+    ("data $tbl = { s s_2s_3 }\n", ["1073741824", "1077936128"]),
+    ("data $tbl = { d d_0x1.9p3d_0.25 }\n", ["4623226492472524800", "4598175219545276416"]),
+    ("export function d $f() {\n@start\n\tret d_ 1.25\n}\n", ["4608308318706860032"]),
+]
+for idx, (src, expects) in enumerate(flt_cases):
+    p = os.path.join(tmp, f"flt_edge_{idx}.ssa")
+    open(p, "w").write(src)
+    r = subprocess.run([qbe, "-t", "amd64_sysv", p], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"FAIL: p116 float edge {idx} exit {r.returncode}: {r.stderr}")
+    for want in expects:
+        if want not in r.stdout:
+            raise SystemExit(f"FAIL: p116 float edge {idx} missing {want} in:\n{r.stdout}")
+
+# Speculative loadopt rollback that grows fn->tmp must keep Alias.slot valid for coalesce()
+alias_lines = [
+    "export function w $f(w %x, l %p) {",
+    "@start",
+    "\t%a =l alloc8 8",
+    "\t%q =l add %a, 4",
+    "\tstorew 673, %q",
+]
+for k in range(59):
+    alias_lines.append(f"\t%pad{k} =w add %x, {k + 1}")
+alias_lines += [
+    "\tjnz %x, @a, @b",
+    "@a",
+    "\tcall $g()",
+    "\tjmp @join",
+    "@b",
+    "\tcall $h()",
+    "\tjmp @join",
+    "@join",
+    "\t%r =w loadw %p",
+    "\tret %r",
+    "}",
+]
+alias_p = os.path.join(tmp, "alias_rollback.ssa")
+open(alias_p, "w").write("\n".join(alias_lines) + "\n")
+for tgt in ("amd64_sysv", "arm64_apple", "arm64", "amd64_win", "arm64_win"):
+    r = subprocess.run([qbe, "-t", tgt, alias_p], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"FAIL: p116 alias_rollback {tgt} exit {r.returncode}: {r.stderr}")
+    if "673" in r.stdout:
+        raise SystemExit(f"FAIL: p116 alias_rollback {tgt}: dead store 673 not eliminated by coalesce:\n{r.stdout}")
+
+# Streaming pipe input on POSIX: qbe -d P - must flush parsed function before EOF
+if host_s in ("Linux", "Darwin"):
+    proc = subprocess.Popen(
+        [qbe, "-t", "amd64_sysv", "-d", "P", "-o", "/dev/null", "-"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        proc.stdin.write(b"export function w $pipe_fn() {\n@start\n\tret 7\n}\n")
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stderr], [], [], 2.0)
+        if not ready:
+            proc.kill()
+            raise SystemExit("FAIL: p116 pipe streaming: qbe -d P - stalled waiting for EOF")
+        chunk = os.read(proc.stderr.fileno(), 4096)
+        if b"$pipe_fn" not in chunk:
+            proc.kill()
+            raise SystemExit(f"FAIL: p116 pipe streaming: unexpected early stderr {chunk!r}")
+        proc.stdin.close()
+        rc = proc.wait(timeout=5)
+        if rc != 0:
+            raise SystemExit(f"FAIL: p116 pipe streaming exit {rc}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+print("p116 extra: adjacent/ws floats, loadopt tmp-reloc alias parity (5 targets), pipe streaming OK")
+PYEOF
+
 # 1c + 2. Host execution against the C references.
 EXPECT_RUN="lex 40
 multifile 59

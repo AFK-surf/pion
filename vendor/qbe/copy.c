@@ -275,7 +275,7 @@ int
 narrowpars(Fn *fn)
 {
 	Blk *b;
-	int loop, has_kw, changed = 0;
+	int loop, changed = 0;
 	Ins ext, *i, *ins;
 	uint npar, nins;
 	Ref r;
@@ -293,12 +293,9 @@ narrowpars(Fn *fn)
 	b = fn->start;
 
 	npar = 0;
-	has_kw = 0;
 	for (i=b->ins; i<&b->ins[b->nins]; i++) {
 		if (!ispar(i->op))
 			break;
-		if (i->cls == Kw)
-			has_kw = 1;
 		npar++;
 	}
 	int need = 0;

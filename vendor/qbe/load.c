@@ -452,6 +452,7 @@ loadopt(Fn *fn)
 {
 	Ins *i, *ib;
 	Blk *b;
+	Tmp *tmp0 = fn->tmp;
 	int sz, changed = 0;
 	uint n, ni, ext, nt;
 	Insert *ist;
@@ -479,7 +480,9 @@ loadopt(Fn *fn)
 			fprintf(stderr, "\n> After load elimination:\n");
 			printfn(fn, stderr);
 		}
-		return 0;
+		/* Speculative def() may grow fn->tmp before rolling back ntmp,
+		 * invalidating Alias.slot pointers into the old fn->tmp table. */
+		return fn->tmp != tmp0;
 	}
 	qsort(ilog, nlog, sizeof ilog[0], icmp);
 	vgrow(&ilog, nlog+1);
