@@ -5149,166 +5149,6 @@ fn wasm_emit_int_cmp_stack(
 }
 
 ///|
-fn wasm_f32_round_bits(bits : UInt, op : String) -> UInt {
-  let sign = bits & 0x80000000U
-  let mag = bits & 0x7fffffffU
-  let exp = (mag >> 23).to_int() - 127
-  if exp >= 23 {
-    if mag > 0x7f800000U {
-      return bits | 0x00400000U
-    }
-    return bits
-  }
-  if exp < 0 {
-    if mag == 0U {
-      return bits
-    }
-    if op == "floor" {
-      return if sign != 0U { 0xbf800000U } else { 0x00000000U }
-    }
-    if op == "ceil" {
-      return if sign != 0U { 0x80000000U } else { 0x3f800000U }
-    }
-    return sign
-  }
-  let step = 1U << (23 - exp)
-  let frac_mask = step - 1U
-  if (mag & frac_mask) == 0U {
-    return bits
-  }
-  let mut trunc_bits = bits & (0xffffffffU - frac_mask)
-  if (op == "floor" && sign != 0U) || (op == "ceil" && sign == 0U) {
-    trunc_bits = trunc_bits + step
-  }
-  trunc_bits
-}
-
-///|
-fn wasm_f64_round_bits(bits : UInt64, op : String) -> UInt64 {
-  let sign = bits & 0x8000000000000000UL
-  let mag = bits & 0x7fffffffffffffffUL
-  let exp = (mag >> 52).to_int() - 1023
-  if exp >= 52 {
-    if mag > 0x7ff0000000000000UL {
-      return bits | 0x0008000000000000UL
-    }
-    return bits
-  }
-  if exp < 0 {
-    if mag == 0UL {
-      return bits
-    }
-    if op == "floor" {
-      return if sign != 0UL { 0xbff0000000000000UL } else { 0x0000000000000000UL }
-    }
-    if op == "ceil" {
-      return if sign != 0UL { 0x8000000000000000UL } else { 0x3ff0000000000000UL }
-    }
-    return sign
-  }
-  let step = 1UL << (52 - exp)
-  let frac_mask = step - 1UL
-  if (mag & frac_mask) == 0UL {
-    return bits
-  }
-  let mut trunc_bits = bits & (0xffffffffffffffffUL - frac_mask)
-  if (op == "floor" && sign != 0UL) || (op == "ceil" && sign == 0UL) {
-    trunc_bits = trunc_bits + step
-  }
-  trunc_bits
-}
-
-///|
-fn wasm_is_plain_int_const(s : String) -> Bool {
-  if s.length() == 0 {
-    return false
-  }
-  let c0 = s.code_unit_at(0)
-  (c0 >= 48 && c0 <= 57) || c0 == 45 || c0 == 43
-}
-
-///|
-fn wasm_try_fold_int_unop(op : String, src : String, dty : Int) -> Option[String] {
-  if op != "neg" || (dty != WASM_TY_I32 && dty != WASM_TY_I64) || !wasm_is_plain_int_const(src) {
-    return None
-  }
-  let v = wasm_parse_int64(src)
-  Some(if dty == WASM_TY_I32 { (0 - v.to_int()).to_string() } else { (0L - v).to_string() })
-}
-
-///|
-fn wasm_try_fold_int_binop(op : String, s0 : String, s1 : String, dty : Int) -> Option[String] {
-  if (dty != WASM_TY_I32 && dty != WASM_TY_I64) ||
-  !wasm_is_plain_int_const(s0) || !wasm_is_plain_int_const(s1) {
-    return None
-  }
-  let v0 = wasm_parse_int64(s0)
-  let v1 = wasm_parse_int64(s1)
-  if dty == WASM_TY_I32 {
-    let a = v0.to_int()
-    let b = v1.to_int()
-    let sh = b & 31
-    if op == "add" { return Some((a + b).to_string()) }
-    if op == "sub" { return Some((a - b).to_string()) }
-    if op == "mul" { return Some((a * b).to_string()) }
-    if op == "and" { return Some((a & b).to_string()) }
-    if op == "or" { return Some((a | b).to_string()) }
-    if op == "xor" { return Some((a ^ b).to_string()) }
-    if op == "shl" { return Some((a << sh).to_string()) }
-    if op == "shr" { return Some((a.reinterpret_as_uint() >> sh).reinterpret_as_int().to_string()) }
-    if op == "sar" { return Some((a >> sh).to_string()) }
-    return None
-  }
-  let sh = (v1 & 63L).to_int()
-  if op == "add" { return Some((v0 + v1).to_string()) }
-  if op == "sub" { return Some((v0 - v1).to_string()) }
-  if op == "mul" { return Some((v0 * v1).to_string()) }
-  if op == "and" { return Some((v0 & v1).to_string()) }
-  if op == "or" { return Some((v0 | v1).to_string()) }
-  if op == "xor" { return Some((v0 ^ v1).to_string()) }
-  if op == "shl" { return Some((v0 << sh).to_string()) }
-  if op == "shr" { return Some((v0.reinterpret_as_uint64() >> sh).reinterpret_as_int64().to_string()) }
-  if op == "sar" { return Some((v0 >> sh).to_string()) }
-  None
-}
-
-///|
-fn wasm_try_fold_fp_round_const(src : String, op : String, dty : Int) -> Option[String] {
-  if src.length() == 0 {
-    return None
-  }
-  let sc0 = src.code_unit_at(0)
-  if sc0 == 37 || sc0 == 36 {
-    return None
-  }
-  if dty == WASM_TY_F32 {
-    if src.starts_with("d_") {
-      return None
-    }
-    let bits32 = if src.starts_with("s_") {
-      wasm_f64_bits_to_f32_bits(wasm_parse_double_bits(slice_str(src, 2, src.length()))).reinterpret_as_uint()
-    } else {
-      wasm_parse_int64(src).to_int().reinterpret_as_uint()
-    }
-    let r32 = wasm_f32_round_bits(bits32, op)
-    return Some(r32.reinterpret_as_int().to_string())
-  }
-  if dty == WASM_TY_F64 {
-    if src.starts_with("s_") {
-      return None
-    }
-    let bits64 = if src.starts_with("d_") {
-      wasm_parse_double_bits(slice_str(src, 2, src.length())).reinterpret_as_uint64()
-    } else {
-      wasm_parse_int64(src).reinterpret_as_uint64()
-    }
-    let r64 = wasm_f64_round_bits(bits64, op)
-    return Some(r64.reinterpret_as_int64().to_string())
-  }
-  None
-}
-
-///|
 fn wasm_emit_pure_expr_stack(
   ctx : WasmModCtx,
   fctx : WasmFnCtx,
@@ -5339,28 +5179,17 @@ fn wasm_emit_pure_expr_stack(
     return
   }
   if op == "sqrt" || op == "floor" || op == "ceil" || op == "trunc" {
-    if op != "sqrt" {
-      let resolved = wasm_rt_const_copy_or(fctx, wasm_trim(inst.args[0]))
-      match wasm_try_fold_fp_round_const(resolved, op, dty) {
-        Some(folded) => {
-          wasm_emit_operand(ctx, fctx, code, folded, dty)
-          return
-        }
-        None => ()
-      }
-    }
     wasm_emit_operand(ctx, fctx, code, inst.args[0], dty)
     fctx.last_ext_pos = -1
-    let wop = if op == "sqrt" {
-      if dty == WASM_TY_F32 { 0x91 } else { 0x9F }
+    if op == "sqrt" {
+      code.push(if dty == WASM_TY_F32 { 0x91 } else { 0x9F })
     } else if op == "floor" {
-      if dty == WASM_TY_F32 { 0x8E } else { 0x9C }
+      code.push(if dty == WASM_TY_F32 { 0x8E } else { 0x9C })
     } else if op == "ceil" {
-      if dty == WASM_TY_F32 { 0x8D } else { 0x9B }
+      code.push(if dty == WASM_TY_F32 { 0x8D } else { 0x9B })
     } else {
-      if dty == WASM_TY_F32 { 0x8F } else { 0x9D }
+      code.push(if dty == WASM_TY_F32 { 0x8F } else { 0x9D })
     }
-    code.push(wop)
     return
   }
   if op == "stosi" {
@@ -6550,12 +6379,6 @@ fn wasm_emit_inst(
 
   // Unary ops: neg, sqrt, extsw, extuw, extsh, extuh, extsb, extub, exts, truncd, stosi, stoui, dtosi, dtoui, swtof, uwtof, sltof, ultof, cast
   if op == "neg" {
-    if fctx.has_const_copies {
-      let drid = wasm_rt_get(fctx.rt, inst.dst)
-      if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_CONST_COPY) != 0 {
-        return false
-      }
-    }
     if dty == WASM_TY_I32 {
       fctx.last_set_pos = -1
       code.push(0x41)
@@ -6580,34 +6403,16 @@ fn wasm_emit_inst(
   }
 
   if op == "sqrt" || op == "floor" || op == "ceil" || op == "trunc" {
-    if op != "sqrt" {
-      if fctx.has_const_copies {
-        let drid = wasm_rt_get(fctx.rt, inst.dst)
-        if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_CONST_COPY) != 0 {
-          return false
-        }
-      }
-      let resolved = wasm_rt_const_copy_or(fctx, wasm_trim(inst.args[0]))
-      match wasm_try_fold_fp_round_const(resolved, op, dty) {
-        Some(folded) => {
-          wasm_emit_operand(ctx, fctx, code, folded, dty)
-          wasm_emit_set_local(fctx, code, inst.dst, dty)
-          return false
-        }
-        None => ()
-      }
-    }
     wasm_emit_operand(ctx, fctx, code, inst.args[0], dty)
-    let wop = if op == "sqrt" {
-      if dty == WASM_TY_F32 { 0x91 } else { 0x9F }
+    if op == "sqrt" {
+      code.push(if dty == WASM_TY_F32 { 0x91 } else { 0x9F })
     } else if op == "floor" {
-      if dty == WASM_TY_F32 { 0x8E } else { 0x9C }
+      code.push(if dty == WASM_TY_F32 { 0x8E } else { 0x9C })
     } else if op == "ceil" {
-      if dty == WASM_TY_F32 { 0x8D } else { 0x9B }
+      code.push(if dty == WASM_TY_F32 { 0x8D } else { 0x9B })
     } else {
-      if dty == WASM_TY_F32 { 0x8F } else { 0x9D }
+      code.push(if dty == WASM_TY_F32 { 0x8F } else { 0x9D })
     }
-    code.push(wop)
     wasm_emit_set_local(fctx, code, inst.dst, dty)
     return false
   }
@@ -6733,12 +6538,6 @@ fn wasm_emit_inst(
   if op == "add" || op == "sub" || op == "mul" || op == "div" || op == "udiv" ||
   op == "rem" || op == "urem" || op == "and" || op == "or" || op == "xor" ||
   op == "shl" || op == "shr" || op == "sar" || op == "ror" {
-    if fctx.has_const_copies && inst.dst.length() > 0 {
-      let drid = wasm_rt_get(fctx.rt, inst.dst)
-      if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_CONST_COPY) != 0 {
-        return false
-      }
-    }
     if op == "add" && fctx.has_addr_off && inst.dst.length() > 0 {
       let drid = wasm_rt_get(fctx.rt, inst.dst)
       if drid >= 0 && (fctx.rt.flags[drid] & WASM_RF_ADDR_OFF) != 0 {
@@ -8918,13 +8717,7 @@ fn wasm_compile_func_checked(
           }
         } else if op == "copy" && inst.dst.length() > 0 && inst.dst_ty != WASM_TY_VOID && inst.args.length() >= 1 {
           let drid = wasm_rt_get(rt, inst.dst)
-          let raw_src = wasm_trim(inst.args[0])
-          let srid = wasm_rt_get(rt, raw_src)
-          let src = if srid >= 0 && (rt.flags[srid] & WASM_RF_CONST_COPY) != 0 && rt.local_ty[srid] == inst.dst_ty {
-            match const_copies.get(srid) { Some(c) => c; None => raw_src }
-          } else {
-            raw_src
-          }
+          let src = wasm_trim(inst.args[0])
           if drid >= 0 && rt.def_cnt[drid] == 1 && (rt.flags[drid] & WASM_RF_PARAM) == 0 && src.length() > 0 {
             let sc0 = src.code_unit_at(0)
             if sc0 != 37 && sc0 != 36 {
@@ -8950,85 +8743,12 @@ fn wasm_compile_func_checked(
               let bits32 = wasm_f64_bits_to_f32_bits(wasm_parse_double_bits(slice_str(src, 2, src.length())))
               const_copies.set(drid, bits32.to_string())
               rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
-            } else if (inst.dst_ty == WASM_TY_F64 || inst.dst_ty == WASM_TY_F32 ||
-                inst.dst_ty == WASM_TY_I64 || inst.dst_ty == WASM_TY_I32) && src.length() > 0 {
+            } else if (inst.dst_ty == WASM_TY_F64 || inst.dst_ty == WASM_TY_F32) && src.length() > 0 {
               let sc0 = src.code_unit_at(0)
               if sc0 != 37 && sc0 != 36 && !src.starts_with("d_") && !src.starts_with("s_") {
-                let cval = if inst.dst_ty == WASM_TY_I32 {
-                  wasm_parse_int64(src).to_int().to_string()
-                } else {
-                  src
-                }
-                const_copies.set(drid, cval)
+                const_copies.set(drid, src)
                 rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
               }
-            }
-          }
-        } else if (op == "floor" || op == "ceil" || op == "trunc") && inst.dst.length() > 0 &&
-            (inst.dst_ty == WASM_TY_F32 || inst.dst_ty == WASM_TY_F64) && inst.args.length() >= 1 {
-          let drid = wasm_rt_get(rt, inst.dst)
-          if drid >= 0 && rt.def_cnt[drid] == 1 && (rt.flags[drid] & WASM_RF_PARAM) == 0 {
-            let raw_src = wasm_trim(inst.args[0])
-            let srid = wasm_rt_get(rt, raw_src)
-            let src = if srid >= 0 && (rt.flags[srid] & WASM_RF_CONST_COPY) != 0 {
-              match const_copies.get(srid) { Some(c) => c; None => raw_src }
-            } else {
-              raw_src
-            }
-            match wasm_try_fold_fp_round_const(src, op, inst.dst_ty) {
-              Some(folded) => {
-                const_copies.set(drid, folded)
-                rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
-              }
-              None => ()
-            }
-          }
-        } else if op == "neg" &&
-            inst.dst.length() > 0 && (inst.dst_ty == WASM_TY_I32 || inst.dst_ty == WASM_TY_I64) &&
-            inst.args.length() >= 1 {
-          let drid = wasm_rt_get(rt, inst.dst)
-          if drid >= 0 && rt.def_cnt[drid] == 1 && (rt.flags[drid] & WASM_RF_PARAM) == 0 {
-            let raw_src = wasm_trim(inst.args[0])
-            let srid = wasm_rt_get(rt, raw_src)
-            let src = if srid >= 0 && (rt.flags[srid] & WASM_RF_CONST_COPY) != 0 {
-              match const_copies.get(srid) { Some(c) => c; None => raw_src }
-            } else {
-              raw_src
-            }
-            match wasm_try_fold_int_unop(op, src, inst.dst_ty) {
-              Some(folded) => {
-                const_copies.set(drid, folded)
-                rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
-              }
-              None => ()
-            }
-          }
-        } else if (op == "add" || op == "sub" || op == "mul" || op == "and" ||
-            op == "or" || op == "xor" || op == "shl" || op == "shr" || op == "sar") &&
-            inst.dst.length() > 0 && (inst.dst_ty == WASM_TY_I32 || inst.dst_ty == WASM_TY_I64) &&
-            inst.args.length() >= 2 {
-          let drid = wasm_rt_get(rt, inst.dst)
-          if drid >= 0 && rt.def_cnt[drid] == 1 && (rt.flags[drid] & WASM_RF_PARAM) == 0 {
-            let raw0 = wasm_trim(inst.args[0])
-            let raw1 = wasm_trim(inst.args[1])
-            let rid0 = wasm_rt_get(rt, raw0)
-            let rid1 = wasm_rt_get(rt, raw1)
-            let s0 = if rid0 >= 0 && (rt.flags[rid0] & WASM_RF_CONST_COPY) != 0 {
-              match const_copies.get(rid0) { Some(c) => c; None => raw0 }
-            } else {
-              raw0
-            }
-            let s1 = if rid1 >= 0 && (rt.flags[rid1] & WASM_RF_CONST_COPY) != 0 {
-              match const_copies.get(rid1) { Some(c) => c; None => raw1 }
-            } else {
-              raw1
-            }
-            match wasm_try_fold_int_binop(op, s0, s1, inst.dst_ty) {
-              Some(folded) => {
-                const_copies.set(drid, folded)
-                rt.flags[drid] = rt.flags[drid] | WASM_RF_CONST_COPY
-              }
-              None => ()
             }
           }
         }
