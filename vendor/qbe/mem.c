@@ -5,14 +5,14 @@ typedef struct Store Store;
 typedef struct Slot Slot;
 
 /* require use, maintains use counts */
-void
+int
 promote(Fn *fn)
 {
 	Blk *b;
 	Ins *i, *l;
 	Tmp *t;
 	Use *u, *ue;
-	int s, k;
+	int s, k, changed = 0;
 
 	/* promote uniform stack slots to temporaries */
 	b = fn->start;
@@ -56,6 +56,7 @@ promote(Fn *fn)
 				goto Skip;
 		}
 		/* get rid of the alloc and replace uses */
+		changed = 1;
 		*i = (Ins){.op = Onop};
 		t->ndef--;
 		ue = &t->use[t->nuse];
@@ -102,6 +103,7 @@ promote(Fn *fn)
 		fprintf(stderr, "\n> After slot promotion:\n");
 		printfn(fn, stderr);
 	}
+	return changed;
 }
 
 /* [a, b) with 0 <= a */
@@ -137,7 +139,7 @@ rovlap(Range r0, Range r1)
 	return r0.b && r1.b && r0.a < r1.b && r1.a < r0.b;
 }
 
-static void
+static inline void
 radd(Range *r, int n)
 {
 	if (!r->b)
@@ -148,19 +150,25 @@ radd(Range *r, int n)
 		r->b = n+1;
 }
 
-static int
+static inline int
 slot(Slot **ps, int64_t *off, Ref r, Fn *fn, Slot *sl)
 {
-	Alias a;
+	Alias *a;
 	Tmp *t;
+	int at;
 
-	getalias(&a, r, fn);
-	if (a.type != ALoc)
+	if (rtype(r) != RTmp)
 		return 0;
-	t = &fn->tmp[a.base];
+	a = &fn->tmp[r.val].alias;
+	at = a->type;
+	if (astack(at))
+		at = a->slot->type;
+	if (at != ALoc)
+		return 0;
+	t = &fn->tmp[a->base];
 	if (t->visit < 0)
 		return 0;
-	*off = a.offset;
+	*off = a->offset;
 	*ps = &sl[t->visit];
 	return 1;
 }
@@ -217,7 +225,7 @@ maxrpo(Blk *hd, Blk *b)
 		hd->loop = b->id;
 }
 
-void
+int
 coalesce(Fn *fn)
 {
 	Range r, *br;
@@ -229,7 +237,7 @@ coalesce(Fn *fn)
 	Ref *arg;
 	bits x;
 	int64_t off0, off1;
-	int n, m, ip, sz, nsl, nbl, *stk;
+	int n, m, ip, sz, nsl, nbl, *stk, changed = 0;
 	uint total, freed, fused;
 
 	/* minimize the stack usage
@@ -254,6 +262,10 @@ coalesce(Fn *fn)
 			s->st = vnew(0, sizeof s->st[0], PHeap);
 			s->nst = 0;
 		}
+	}
+	if (nsl == 0 && !debug['M']) {
+		vfree(sl);
+		return 0;
 	}
 
 	/* one-pass liveness analysis */
@@ -337,6 +349,7 @@ coalesce(Fn *fn)
 				if (i->op == Oblit0)
 					*(i+1) = (Ins){.op = Onop};
 				*i = (Ins){.op = Onop};
+				changed = 1;
 			}
 
 	/* kill slots with an empty live range */
@@ -365,6 +378,8 @@ coalesce(Fn *fn)
 			fputs(" ]\n", stderr);
 		}
 	}
+	if (n > 0)
+		changed = 1;
 	while (n--) {
 		t = &fn->tmp[stk[n]];
 		assert(t->ndef == 1 && t->def);
@@ -440,6 +455,7 @@ coalesce(Fn *fn)
 		assert(t->ndef == 1 && t->def);
 		if (s->s == s)
 			continue;
+		changed = 1;
 		*t->def = (Ins){.op = Onop};
 		ts = &fn->tmp[s->s->t];
 		assert(t->bid == ts->bid);
@@ -477,9 +493,11 @@ coalesce(Fn *fn)
 				sz = rsval((i+1)->arg[0]);
 				assert(sz >= 0);
 				(i+1)->arg[0] = INT(-sz);
+				changed = 1;
 			} else if (off0 == off1) {
 				*i = (Ins){.op = Onop};
 				*(i+1) = (Ins){.op = Onop};
+				changed = 1;
 			}
 		}
 	}
@@ -510,4 +528,5 @@ coalesce(Fn *fn)
 	for (s=sl; s<&sl[nsl]; s++)
 		vfree(s->st);
 	vfree(sl);
+	return changed;
 }

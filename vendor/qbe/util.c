@@ -3,20 +3,7 @@
 #include <stdarg.h>
 
 typedef struct Bitset Bitset;
-typedef struct Vec Vec;
 typedef struct Bucket Bucket;
-
-struct Vec {
-	ulong mag;
-	Pool pool;
-	size_t esz;
-	ulong cap;
-	union {
-		long long ll;
-		long double ld;
-		void *ptr;
-	} align[];
-};
 
 struct Bucket {
 	uint nstr;
@@ -25,7 +12,6 @@ struct Bucket {
 
 enum {
 	VMin = 2,
-	VMag = 0xcabba9e,
 	ChunkBytes = 32 * 1024,
 	IBits = 12,
 	IMask = (1<<IBits) - 1,
@@ -177,15 +163,13 @@ vfree(void *p)
 }
 
 void
-vgrow(void *vp, ulong len)
+vgrow_slow(void *vp, ulong len)
 {
 	Vec *v;
 	void *v1;
 
 	v = *(Vec **)vp - 1;
 	assert(v+1 && v->mag == VMag);
-	if (v->cap >= len)
-		return;
 	v1 = vnew(len, v->esz, v->pool);
 	memcpy(v1, v+1, v->cap * v->esz);
 	vfree(v+1);
@@ -292,36 +276,6 @@ str(uint32_t id)
 	return itbl[id&IMask].str[id>>IBits];
 }
 
-int
-isreg(Ref r)
-{
-	return rtype(r) == RTmp && r.val < Tmp0;
-}
-
-int
-iscmp(int op, int *pk, int *pc)
-{
-	if (Ocmpw <= op && op <= Ocmpw1) {
-		*pc = op - Ocmpw;
-		*pk = Kw;
-	}
-	else if (Ocmpl <= op && op <= Ocmpl1) {
-		*pc = op - Ocmpl;
-		*pk = Kl;
-	}
-	else if (Ocmps <= op && op <= Ocmps1) {
-		*pc = NCmpI + op - Ocmps;
-		*pk = Ks;
-	}
-	else if (Ocmpd <= op && op <= Ocmpd1) {
-		*pc = NCmpI + op - Ocmpd;
-		*pk = Kd;
-	}
-	else
-		return 0;
-	return 1;
-}
-
 void
 igroup(Blk *b, Ins *i, Ins **i0, Ins **i1)
 {
@@ -376,12 +330,6 @@ igroup(Blk *b, Ins *i, Ins **i0, Ins **i1)
 		*i1 = i + 1;
 		return;
 	}
-}
-
-int
-argcls(Ins *i, int n)
-{
-	return optab[i->op].argcls[n][i->cls];
 }
 
 void
@@ -474,14 +422,14 @@ clsmerge(short *pk, short k)
 }
 
 int
-phicls(int t, Tmp *tmp)
+phicls_slow(int t, Tmp *tmp)
 {
 	int t1;
 
 	t1 = tmp[t].phi;
 	if (!t1)
 		return t;
-	t1 = phicls(t1, tmp);
+	t1 = phicls_slow(t1, tmp);
 	tmp[t].phi = t1;
 	return t1;
 }
@@ -532,10 +480,51 @@ chuse(Ref r, int du, Fn *fn)
 		fn->tmp[r.val].nuse += du;
 }
 
-int
-symeq(Sym s0, Sym s1)
+static inline uint32_t
+conhash(int type, Sym sym, int64_t bits_i)
 {
-	return s0.type == s1.type && s0.id == s1.id;
+	uint64_t h = (uint64_t)bits_i * 11400714819323198485ULL;
+	h ^= ((uint64_t)(uint32_t)type << 48)
+		^ ((uint64_t)(uint32_t)sym.type << 32)
+		^ (uint64_t)sym.id;
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	return (uint32_t)h;
+}
+
+static void
+conh_insert(Fn *fn, int idx)
+{
+	Con *c0 = &fn->con[idx];
+	uint32_t mask = (uint32_t)(fn->conhcap - 1);
+	uint32_t h = conhash(c0->type, c0->sym, c0->bits.i) & mask;
+	for (; fn->conh[h]; h = (h + 1) & mask) {
+		Con *c1 = &fn->con[fn->conh[h]];
+		if (c0->type == c1->type
+		&& symeq(c0->sym, c1->sym)
+		&& c0->bits.i == c1->bits.i)
+			return; /* keep lowest index for exact linear-scan parity */
+	}
+	fn->conh[h] = idx;
+}
+
+static void
+conh_sync(Fn *fn)
+{
+	int need = fn->ncon * 2 + 16;
+	if (fn->conhcap < need) {
+		int cap = fn->conhcap ? fn->conhcap : 64;
+		while (cap < need)
+			cap <<= 1;
+		fn->conh = alloc((size_t)cap * sizeof fn->conh[0]);
+		fn->conhcap = cap;
+		fn->conh_n = 1;
+	}
+	while (fn->conh_n < fn->ncon) {
+		conh_insert(fn, fn->conh_n);
+		fn->conh_n++;
+	}
 }
 
 Ref
@@ -544,6 +533,25 @@ newcon(Con *c0, Fn *fn)
 	Con *c1;
 	int i;
 
+	if (fn->ncon >= 32) {
+		conh_sync(fn);
+		uint32_t mask = (uint32_t)(fn->conhcap - 1);
+		uint32_t h = conhash(c0->type, c0->sym, c0->bits.i) & mask;
+		for (; fn->conh[h]; h = (h + 1) & mask) {
+			i = fn->conh[h];
+			c1 = &fn->con[i];
+			if (c0->type == c1->type
+			&& symeq(c0->sym, c1->sym)
+			&& c0->bits.i == c1->bits.i)
+				return CON(i);
+		}
+		i = fn->ncon;
+		vgrow(&fn->con, ++fn->ncon);
+		fn->con[i] = *c0;
+		fn->conh[h] = i;
+		fn->conh_n = fn->ncon;
+		return CON(i);
+	}
 	for (i=1; i<fn->ncon; i++) {
 		c1 = &fn->con[i];
 		if (c0->type == c1->type
@@ -561,6 +569,24 @@ getcon(int64_t val, Fn *fn)
 {
 	int c;
 
+	if (fn->ncon >= 32) {
+		Con c0 = {.type = CBits, .bits.i = val};
+		conh_sync(fn);
+		uint32_t mask = (uint32_t)(fn->conhcap - 1);
+		uint32_t h = conhash(CBits, c0.sym, val) & mask;
+		for (; fn->conh[h]; h = (h + 1) & mask) {
+			c = fn->conh[h];
+			if (fn->con[c].type == CBits
+			&& fn->con[c].bits.i == val)
+				return CON(c);
+		}
+		c = fn->ncon;
+		vgrow(&fn->con, ++fn->ncon);
+		fn->con[c] = c0;
+		fn->conh[h] = c;
+		fn->conh_n = fn->ncon;
+		return CON(c);
+	}
 	for (c=1; c<fn->ncon; c++)
 		if (fn->con[c].type == CBits
 		&& fn->con[c].bits.i == val)
@@ -707,152 +733,6 @@ bsinit(BSet *bs, uint n)
 	n = (n + NBit-1) / NBit;
 	bs->nt = n;
 	bs->t = alloc(n * sizeof bs->t[0]);
-}
-
-MAKESURE(NBit_is_64, NBit == 64);
-inline static uint
-popcnt(bits b)
-{
-#if defined(__GNUC__) || defined(__clang__)
-	return (uint)__builtin_popcountll(b);
-#else
-	b = (b & 0x5555555555555555) + ((b>>1) & 0x5555555555555555);
-	b = (b & 0x3333333333333333) + ((b>>2) & 0x3333333333333333);
-	b = (b & 0x0f0f0f0f0f0f0f0f) + ((b>>4) & 0x0f0f0f0f0f0f0f0f);
-	b += (b>>8);
-	b += (b>>16);
-	b += (b>>32);
-	return b & 0xff;
-#endif
-}
-
-inline static int
-firstbit(bits b)
-{
-#if defined(__GNUC__) || defined(__clang__)
-	/* bsiter only calls firstbit on a nonzero word. */
-	return __builtin_ctzll(b);
-#else
-	int n;
-
-	n = 0;
-	if (!(b & 0xffffffff)) {
-		n += 32;
-		b >>= 32;
-	}
-	if (!(b & 0xffff)) {
-		n += 16;
-		b >>= 16;
-	}
-	if (!(b & 0xff)) {
-		n += 8;
-		b >>= 8;
-	}
-	if (!(b & 0xf)) {
-		n += 4;
-		b >>= 4;
-	}
-	n += (char[16]){4,0,1,0,2,0,1,0,3,0,1,0,2,0,1,0}[b & 0xf];
-	return n;
-#endif
-}
-
-uint
-bscount(BSet *bs)
-{
-	uint i, n;
-
-	n = 0;
-	for (i=0; i<bs->nt; i++)
-		n += popcnt(bs->t[i]);
-	return n;
-}
-
-static inline uint
-bsmax(BSet *bs)
-{
-	return bs->nt * NBit;
-}
-
-void
-bsset(BSet *bs, uint elt)
-{
-	assert(elt < bsmax(bs));
-	bs->t[elt/NBit] |= BIT(elt%NBit);
-}
-
-void
-bsclr(BSet *bs, uint elt)
-{
-	assert(elt < bsmax(bs));
-	bs->t[elt/NBit] &= ~BIT(elt%NBit);
-}
-
-#define BSOP(f, op)                           \
-	void                                  \
-	f(BSet *a, BSet *b)                   \
-	{                                     \
-		uint i;                       \
-		                              \
-		assert(a->nt == b->nt);       \
-		for (i=0; i<a->nt; i++)       \
-			a->t[i] op b->t[i];   \
-	}
-
-void
-bscopy(BSet *a, BSet *b)
-{
-	assert(a->nt == b->nt);
-	if (a->nt && a->t != b->t)
-		memmove(a->t, b->t, a->nt * sizeof a->t[0]);
-}
-
-BSOP(bsunion, |=)
-BSOP(bsinter, &=)
-BSOP(bsdiff, &= ~)
-
-int
-bsequal(BSet *a, BSet *b)
-{
-	assert(a->nt == b->nt);
-	return !a->nt || !memcmp(a->t, b->t, a->nt * sizeof a->t[0]);
-}
-
-void
-bszero(BSet *bs)
-{
-	memset(bs->t, 0, bs->nt * sizeof bs->t[0]);
-}
-
-/* iterates on a bitset, use as follows
- *
- * 	for (i=0; bsiter(set, &i); i++)
- * 		use(i);
- *
- */
-int
-bsiter(BSet *bs, int *elt)
-{
-	bits b;
-	uint t, i;
-
-	i = *elt;
-	t = i/NBit;
-	if (t >= bs->nt)
-		return 0;
-	b = bs->t[t];
-	b &= ~(BIT(i%NBit) - 1);
-	while (!b) {
-		++t;
-		while (t < bs->nt && bs->nt - t >= 4 &&
-		       !(bs->t[t] | bs->t[t+1] | bs->t[t+2] | bs->t[t+3]))
-			t += 4;
-		if (t >= bs->nt)
-			return 0;
-		b = bs->t[t];
-	}
-	*elt = NBit*t + firstbit(b);
-	return 1;
 }
 
 void

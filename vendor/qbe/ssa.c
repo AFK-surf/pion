@@ -31,6 +31,53 @@ adduse(Tmp *tmp, int ty, Blk *b, ...)
 	va_end(ap);
 }
 
+static inline void
+pushuse_phi(Tmp *tmp, Blk *b, Phi *p)
+{
+	Use *u;
+	uint n;
+
+	if (!tmp->use)
+		return;
+	n = tmp->nuse;
+	vgrow(&tmp->use, ++tmp->nuse);
+	u = &tmp->use[n];
+	u->type = UPhi;
+	u->bid = b->id;
+	u->u.phi = p;
+}
+
+static inline void
+pushuse_ins(Tmp *tmp, Blk *b, Ins *i)
+{
+	Use *u;
+	uint n;
+
+	if (!tmp->use)
+		return;
+	n = tmp->nuse;
+	vgrow(&tmp->use, ++tmp->nuse);
+	u = &tmp->use[n];
+	u->type = UIns;
+	u->bid = b->id;
+	u->u.ins = i;
+}
+
+static inline void
+pushuse_jmp(Tmp *tmp, Blk *b)
+{
+	Use *u;
+	uint n;
+
+	if (!tmp->use)
+		return;
+	n = tmp->nuse;
+	vgrow(&tmp->use, ++tmp->nuse);
+	u = &tmp->use[n];
+	u->type = UJmp;
+	u->bid = b->id;
+}
+
 /* fill usage, width, phi, and class information
  * must not change .visit fields
  */
@@ -67,7 +114,7 @@ filluse(Fn *fn)
 			for (a=0; a<p->narg; a++)
 				if (rtype(p->arg[a]) == RTmp) {
 					t = p->arg[a].val;
-					adduse(&tmp[t], UPhi, b, p);
+					pushuse_phi(&tmp[t], b, p);
 					t = phicls(t, fn->tmp);
 					if (t != tp)
 						tmp[t].phi = tp;
@@ -77,16 +124,17 @@ filluse(Fn *fn)
 			if (!req(i->to, R)) {
 				assert(rtype(i->to) == RTmp);
 				w = WFull;
-				if (isparbh(i->op))
-					w = Wsb + (i->op - Oparsb);
-				if (isload(i->op) && i->op != Oload)
-					w = Wsb + (i->op - Oloadsb);
-				if (isext(i->op))
+				if (isload(i->op)) {
+					if (i->op != Oload)
+						w = Wsb + (i->op - Oloadsb);
+				} else if (isext(i->op)) {
 					w = Wsb + (i->op - Oextsb);
-				if (iscmp(i->op, &x, &x))
+				} else if (iscmp(i->op, &x, &x)) {
 					w = Wub;
-				if (w == Wsw || w == Wuw)
-				if (i->cls == Kw)
+				} else if (isparbh(i->op)) {
+					w = Wsb + (i->op - Oparsb);
+				}
+				if ((w == Wsw || w == Wuw) && i->cls == Kw)
 					w = WFull;
 				t = i->to.val;
 				tmp[t].width = w;
@@ -96,13 +144,13 @@ filluse(Fn *fn)
 				tmp[t].cls = i->cls;
 			}
 			for (m=0; m<2; m++)
-				if (rtype(i->arg[m]) == RTmp) {
+				if (rtype(i->arg[m]) == RTmp && i->arg[m].val >= Tmp0) {
 					t = i->arg[m].val;
-					adduse(&tmp[t], UIns, b, i);
+					pushuse_ins(&tmp[t], b, i);
 				}
 		}
-		if (rtype(b->jmp.arg) == RTmp)
-			adduse(&tmp[b->jmp.arg.val], UJmp, b);
+		if (rtype(b->jmp.arg) == RTmp && b->jmp.arg.val >= Tmp0)
+			pushuse_jmp(&tmp[b->jmp.arg.val], b);
 	}
 }
 
@@ -178,6 +226,13 @@ philive(Fn *f)
 		}
 		index[t] = slots++;
 	}
+	if (slots == 1) {
+		for (Blk *b=f->start; b; b=b->link) {
+			bsinit(b->in, 1);
+			bsinit(b->out, 1);
+		}
+		return index;
+	}
 	flow = alloc(f->nblk * sizeof *flow);
 	for (Blk *b=f->start; b; b=b->link) {
 		bsinit(b->in, slots);
@@ -227,6 +282,8 @@ General:
 	return 0;
 }
 
+static int phiins_changed;
+
 static void
 phiins(Fn *fn, int *ti)
 {
@@ -243,6 +300,8 @@ phiins(Fn *fn, int *ti)
 	Blk **storage, *single;
 	uint *seen, j, count;
 	size_t cap;
+
+	phiins_changed = 0;
 
 	bsinit(u, fn->nblk);
 	bsinit(defs, fn->nblk);
@@ -305,6 +364,7 @@ phiins(Fn *fn, int *ti)
 					if (!bshas(b->out, ti ? ti[t] : t)) {
 						r = refindex(t, fn);
 						i->to = r;
+						phiins_changed = 1;
 					} else {
 						if (!bshas(u, b->id)) {
 							bsset(u, b->id);
@@ -321,6 +381,7 @@ phiins(Fn *fn, int *ti)
 		bscopy(defs, u);
 		while (bp != be) {
 			fn->tmp[t].visit = t;
+			phiins_changed = 1;
 			b = *bp++;
 			bsclr(u, b->id);
 			for (n=0; n<b->nfron; n++) {
@@ -479,7 +540,7 @@ renblk(Blk *b, Name **stk, Fn *fn)
 }
 
 /* require rpo and use */
-void
+int
 ssa(Fn *fn)
 {
 	Name **stk, *n;
@@ -487,7 +548,6 @@ ssa(Fn *fn)
 	Blk *b, *b1;
 
 	nt = fn->ntmp;
-	stk = emalloc(nt * sizeof stk[0]);
 	d = debug['L'];
 	debug['L'] = 0;
 	filldom(fn);
@@ -504,18 +564,22 @@ ssa(Fn *fn)
 	}
 	fillfron(fn);
 	phiins(fn, philive(fn));
-	renblk(fn->start, stk, fn);
-	while (nt--)
-		while ((n=stk[nt])) {
-			stk[nt] = n->up;
-			nfree(n);
-		}
+	if (phiins_changed) {
+		stk = emalloc(nt * sizeof stk[0]);
+		renblk(fn->start, stk, fn);
+		while (nt--)
+			while ((n=stk[nt])) {
+				stk[nt] = n->up;
+				nfree(n);
+			}
+		free(stk);
+	}
 	debug['L'] = d;
-	free(stk);
 	if (debug['N']) {
 		fprintf(stderr, "\n> After SSA construction:\n");
 		printfn(fn, stderr);
 	}
+	return phiins_changed;
 }
 
 static int

@@ -323,21 +323,26 @@ lca(Blk *b1, Blk *b2)
 	return b1;
 }
 
+static int loop_found;
+
 void
 multloop(Blk *hd, Blk *b)
 {
 	(void)hd;
 	b->loop *= 10;
+	loop_found = 1;
 }
 
-void
+int
 fillloop(Fn *fn)
 {
 	Blk *b;
 
 	for (b=fn->start; b; b=b->link)
 		b->loop = 1;
+	loop_found = 0;
 	loopiter(fn, multloop);
+	return loop_found;
 }
 
 static void

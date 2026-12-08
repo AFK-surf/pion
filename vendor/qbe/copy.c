@@ -271,11 +271,11 @@ isw1(Fn *fn, Ref r)
  *
  * needs use; breaks use
  */
-void
+int
 narrowpars(Fn *fn)
 {
 	Blk *b;
-	int loop;
+	int loop, has_kw, changed = 0;
 	Ins ext, *i, *ins;
 	uint npar, nins;
 	Ref r;
@@ -288,18 +288,27 @@ narrowpars(Fn *fn)
 			break;
 		}
 	if (!loop)
-		return;
+		return 0;
 
 	b = fn->start;
 
 	npar = 0;
+	has_kw = 0;
 	for (i=b->ins; i<&b->ins[b->nins]; i++) {
 		if (!ispar(i->op))
 			break;
+		if (i->cls == Kw)
+			has_kw = 1;
 		npar++;
 	}
-	if (npar == 0)
-		return;
+	int need = 0;
+	for (i=b->ins; i<&b->ins[npar]; i++)
+		if (i->cls == Kw && usewidthle(fn, i->to, 16)) {
+			need = 1;
+			break;
+		}
+	if (!need)
+		return 0;
 
 	nins = b->nins + npar;
 	ins = vnew(nins, sizeof ins[0], PFn);
@@ -322,9 +331,11 @@ narrowpars(Fn *fn)
 			ext.to = i->to;
 			ext.arg[0] = r;
 			i->to = r;
+			changed = 1;
 		}
 		*(i+npar) = ext;
 	}
+	return changed;
 }
 
 /* The signed long interval of a widened word and an optional small

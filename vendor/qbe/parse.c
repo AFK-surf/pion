@@ -1,8 +1,4 @@
-#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L /* getc_unlocked under -std=c99 */
-#endif
 #include "all.h"
-#include <ctype.h>
 #include <stdarg.h>
 
 int strict_jnz;
@@ -150,15 +146,23 @@ static char *kwmap[Ntok] = {
 enum {
 	NPred = 63,
 
-	TMask = 16383, /* for temps hash */
-	BMask = 8191, /* for blocks hash */
+	TInitCap = 256, /* initial per-function temps hash */
+	BInitCap = 64,  /* initial per-function blocks hash */
+
+	CC_ID0 = 1, /* [A-Za-z._] */
+	CC_ID  = 2, /* [A-Za-z0-9._$] */
+	CC_DIG = 4, /* [0-9] */
+	CC_FLT = 8, /* [0-9A-Za-z.] */
 
 	K = 11183273, /* found using tools/lexh.c */
 	M = 23,
 };
 
 static uchar lexh[1 << (32-M)];
+static uchar cclass[256];
 static FILE *inf;
+static uchar inbuf[65536];
+static size_t inpos, inlen;
 static int lookbyte;
 static char *inpath;
 static int thead;
@@ -168,16 +172,21 @@ static struct {
 	float flts;
 	int64_t num;
 	char *str;
+	size_t len;
+	uint32_t hash;
 } tokval;
 static int lnum;
 
 static Fn *curf;
 static int *tmph;
-static int tmphcap;
+static int cur_tmphcap;
+static int tmph_alloc;
 static Phi **plink;
 static Blk *curb;
 static Blk **blink;
-static Blk *blkh[BMask+1];
+static Blk **blkh;
+static int cur_blkhcap;
+static int blkh_alloc;
 static int nblk;
 static int rcls;
 static uint ntyp;
@@ -214,20 +223,33 @@ lexinit()
 			assert(lexh[h] == Txxx);
 			lexh[h] = i;
 		}
+	for (i='a'; i<='z'; ++i)
+		cclass[i] = CC_ID0 | CC_ID | CC_FLT;
+	for (i='A'; i<='Z'; ++i)
+		cclass[i] = CC_ID0 | CC_ID | CC_FLT;
+	for (i='0'; i<='9'; ++i)
+		cclass[i] = CC_ID | CC_DIG | CC_FLT;
+	cclass['.'] = CC_ID0 | CC_ID | CC_FLT;
+	cclass['_'] = CC_ID0 | CC_ID;
+	cclass['$'] = CC_ID;
 	done = 1;
+}
+
+static int
+refillbyte(void)
+{
+	inlen = fread(inbuf, 1, sizeof inbuf, inf);
+	inpos = 0;
+	return inlen ? inbuf[inpos++] : EOF;
 }
 
 /* parse() owns its input stream until the end of this unit. */
 static inline int
 nextbyte(void)
 {
-/* POSIX.1c introduced getc_unlocked; an explicit lower level hides it. */
-#if (defined(__linux__) || defined(__APPLE__)) && \
-	(!defined(_POSIX_C_SOURCE) || (_POSIX_C_SOURCE + 0) >= 199506L)
-	return getc_unlocked(inf);
-#else
-	return fgetc(inf);
-#endif
+	if (inpos < inlen)
+		return inbuf[inpos++];
+	return refillbyte();
 }
 
 static int64_t
@@ -240,13 +262,13 @@ getint(int c)
 	m = (c == '-');
 	if (m) {
 		c = nextbyte();
-		if (!isdigit(c))
+		if ((unsigned)(c - '0') >= 10u)
 			err("integer expected");
 	}
 	do {
-		n = 10*n + (c - '0');
+		n = 10*n + (unsigned)(c - '0');
 		c = nextbyte();
-	} while (isdigit(c));
+	} while ((unsigned)(c - '0') < 10u);
 	lookbyte = c;
 	if (m)
 		n = 1 + ~n;
@@ -258,10 +280,11 @@ lex()
 {
 	int c, i, esc;
 	int t;
+	uint32_t h;
 
 	c = lookbyte == EOF ? nextbyte() : lookbyte;
 	lookbyte = EOF;
-	while (isblank(c))
+	while (c == ' ' || c == '\t')
 		c = nextbyte();
 	t = Txxx;
 	tokval.chr = c;
@@ -287,16 +310,57 @@ lex()
 		i = nextbyte();
 		if (i != '_') {
 			tokval.str[0] = c;
+			h = (uint32_t)(uchar)c;
 			c = i;
 			i = 1;
 			goto More;
 		}
-		if (c == 's') {
-			if (fscanf(inf, "%f", &tokval.flts) == 1)
-				return Tflts;
-		} else if (fscanf(inf, "%lf", &tokval.fltd) == 1)
-			return Tfltd;
-		break;
+		{
+			int fc = nextbyte();
+			int fi = 0;
+			char *end = 0;
+			while (fc != EOF && (
+				(cclass[(uchar)fc] & CC_FLT) ||
+				((fc == '+' || fc == '-') && (fi == 0 ||
+					tokval.str[fi-1] == 'e' || tokval.str[fi-1] == 'E' ||
+					tokval.str[fi-1] == 'p' || tokval.str[fi-1] == 'P'))
+			)) {
+				if (fi >= 127)
+					vgrow(&tokval.str, fi + 2);
+				tokval.str[fi++] = fc;
+				fc = nextbyte();
+			}
+			tokval.str[fi] = 0;
+			if (fi > 0) {
+				if (c == 's') {
+					tokval.flts = strtof(tokval.str, &end);
+					if (end != tokval.str && *end == 0) {
+						lookbyte = fc;
+						return Tflts;
+					}
+				} else {
+					tokval.fltd = strtod(tokval.str, &end);
+					if (end != tokval.str && *end == 0) {
+						lookbyte = fc;
+						return Tfltd;
+					}
+				}
+				if (end != tokval.str) {
+					lookbyte = fc;
+					err("invalid float literal %c_%s", c, tokval.str);
+				}
+			}
+			/* Match legacy fscanf fallback: treat leading s/d + unconsumed chars as keyword. */
+			if (fi + 1 >= 127)
+				vgrow(&tokval.str, fi + 3);
+			memmove(tokval.str + 1, tokval.str, (size_t)fi + 1);
+			tokval.str[0] = c;
+			h = 0;
+			for (i = 0; i <= fi; i++)
+				h = (uint32_t)(uchar)tokval.str[i] + 17u * h;
+			c = fc;
+			goto More;
+		}
 	case '%':
 		t = Ttmp;
 		c = nextbyte();
@@ -322,7 +386,7 @@ lex()
 		lnum++;
 		return Tnl;
 	}
-	if (isdigit(c) || c == '-') {
+	if ((unsigned)(c - '0') < 10u || c == '-') {
 		tokval.num = getint(c);
 		return Tint;
 	}
@@ -340,30 +404,35 @@ lex()
 			tokval.str[i] = c;
 			if (c == '"' && !esc) {
 				tokval.str[i+1] = 0;
+				tokval.len = (size_t)(i + 1);
 				return t;
 			}
 			esc = (c == '\\' && !esc);
 		}
 	}
 Alpha:
-	if (!isalpha(c) && c != '.' && c != '_')
+	if (c == EOF || !(cclass[(uchar)c] & CC_ID0))
 		err("invalid character %c (%d)", c, c);
 	tokval.str[0] = c;
+	h = (uint32_t)(uchar)c;
 	i = 1;
 	c = nextbyte();
 More:
-	while (isalpha(c) || c == '$' || c == '.' || c == '_' || isdigit(c)) {
+	while (c != EOF && (cclass[(uchar)c] & CC_ID)) {
 		if (i >= 127)
 			vgrow(&tokval.str, i+2);
 		tokval.str[i++] = c;
+		h = (uint32_t)(uchar)c + 17u * h;
 		c = nextbyte();
 	}
 	tokval.str[i] = 0;
+	tokval.len = (size_t)i;
+	tokval.hash = h;
 	lookbyte = c;
 	if (t != Txxx) {
 		return t;
 	}
-	t = lexh[hash(tokval.str)*K >> M];
+	t = lexh[h*K >> M];
 	if (t == Txxx || strcmp(kwmap[t], tokval.str) != 0) {
 		err("unknown keyword %s", tokval.str);
 		return Txxx;
@@ -428,21 +497,29 @@ expect(int t)
 static Ref
 tmpref()
 {
-	int t, i;
+	int t;
+	uint32_t i, mask;
 
-	if (tmphcap/2 <= curf->ntmp-Tmp0) {
-		free(tmph);
-		tmphcap = tmphcap ? tmphcap*2 : TMask+1;
-		tmph = emalloc(tmphcap * sizeof tmph[0]);
+	if (cur_tmphcap/2 <= curf->ntmp-Tmp0) {
+		cur_tmphcap *= 2;
+		if (cur_tmphcap > tmph_alloc) {
+			free(tmph);
+			tmph_alloc = cur_tmphcap;
+			tmph = emalloc((size_t)tmph_alloc * sizeof tmph[0]);
+		} else {
+			memset(tmph, 0, (size_t)cur_tmphcap * sizeof tmph[0]);
+		}
+		mask = (uint32_t)(cur_tmphcap - 1);
 		for (t=Tmp0; t<curf->ntmp; t++) {
-			i = hash(curf->tmp[t].name) & (tmphcap-1);
-			for (; tmph[i]; i=(i+1) & (tmphcap-1))
+			i = hash(curf->tmp[t].name) & mask;
+			for (; tmph[i]; i=(i+1) & mask)
 				;
 			tmph[i] = t;
 		}
 	}
-	i = hash(tokval.str) & (tmphcap-1);
-	for (; tmph[i]; i=(i+1) & (tmphcap-1)) {
+	mask = (uint32_t)(cur_tmphcap - 1);
+	i = tokval.hash & mask;
+	for (; tmph[i]; i=(i+1) & mask) {
 		t = tmph[i];
 		if (strcmp(curf->tmp[t].name, tokval.str) == 0)
 			return TMP(t);
@@ -450,7 +527,7 @@ tmpref()
 	t = curf->ntmp;
 	tmph[i] = t;
 	newtmp(0, Kx, curf);
-	curf->tmp[t].name = pstrdup(PFn, tokval.str);
+	curf->tmp[t].name = memcpy(alloc(tokval.len + 1), tokval.str, tokval.len + 1);
 	return TMP(t);
 }
 
@@ -617,13 +694,54 @@ findblk()
 	Blk *b;
 	uint32_t h;
 
-	h = hash(tokval.str) & BMask;
+	if (nblk >= cur_blkhcap) {
+		int oldcap = cur_blkhcap;
+		int newcap = oldcap * 2;
+		int k;
+		if (newcap > blkh_alloc) {
+			Blk **nb = emalloc((size_t)newcap * sizeof nb[0]);
+			uint32_t nmask = (uint32_t)(newcap - 1);
+			for (k = 0; k < oldcap; k++) {
+				Blk *p = blkh[k], *nx;
+				while (p) {
+					nx = p->dlink;
+					uint32_t bh = hash(p->name) & nmask;
+					p->dlink = nb[bh];
+					nb[bh] = p;
+					p = nx;
+				}
+			}
+			free(blkh);
+			blkh = nb;
+			blkh_alloc = newcap;
+		} else {
+			memset(blkh + oldcap, 0, (size_t)oldcap * sizeof blkh[0]);
+			for (k = 0; k < oldcap; k++) {
+				Blk *p = blkh[k], *nx, *lo = 0, *hi = 0;
+				while (p) {
+					nx = p->dlink;
+					if (hash(p->name) & (uint32_t)oldcap) {
+						p->dlink = hi;
+						hi = p;
+					} else {
+						p->dlink = lo;
+						lo = p;
+					}
+					p = nx;
+				}
+				blkh[k] = lo;
+				blkh[k + oldcap] = hi;
+			}
+		}
+		cur_blkhcap = newcap;
+	}
+	h = tokval.hash & (uint32_t)(cur_blkhcap - 1);
 	for (b=blkh[h]; b; b=b->dlink)
 		if (strcmp(b->name, tokval.str) == 0)
 			return b;
 	b = newblk();
 	b->id = nblk++;
-	b->name = pstrdup(PFn, tokval.str);
+	b->name = memcpy(alloc(tokval.len + 1), tokval.str, tokval.len + 1);
 	b->dlink = blkh[h];
 	blkh[h] = b;
 	return b;
@@ -989,6 +1107,22 @@ parsefn(Lnk *lnk)
 	curb = 0;
 	nblk = 0;
 	curi = insb;
+	if (tmph_alloc < TInitCap) {
+		free(tmph);
+		tmph_alloc = TInitCap;
+		tmph = emalloc((size_t)tmph_alloc * sizeof tmph[0]);
+	} else {
+		memset(tmph, 0, TInitCap * sizeof tmph[0]);
+	}
+	cur_tmphcap = TInitCap;
+	if (blkh_alloc < BInitCap) {
+		free(blkh);
+		blkh_alloc = BInitCap;
+		blkh = emalloc((size_t)blkh_alloc * sizeof blkh[0]);
+	} else {
+		memset(blkh, 0, BInitCap * sizeof blkh[0]);
+	}
+	cur_blkhcap = BInitCap;
 	curf = alloc(sizeof *curf);
 	curf->ntmp = 0;
 	curf->ncon = 2;
@@ -1030,10 +1164,6 @@ parsefn(Lnk *lnk)
 	curf->rpo = vnew(nblk, sizeof curf->rpo[0], PFn);
 	for (b=curf->start; b; b=b->link)
 		b->dlink = 0; /* was trashed by findblk() */
-	for (i=0; i<BMask+1; ++i)
-		blkh[i] = 0;
-	if (tmphcap) /* memset(NULL, 0, 0) is UB: a function may use no temps */
-		memset(tmph, 0, tmphcap * sizeof tmph[0]);
 	typecheck(curf);
 	return curf;
 }
@@ -1299,6 +1429,8 @@ parse(FILE *f, char *path, void dbgfile(char *), void data(Dat *), void func(Fn 
 
 	lexinit();
 	inf = f;
+	inpos = 0;
+	inlen = 0;
 	lookbyte = EOF;
 	inpath = path;
 	lnum = 1;
