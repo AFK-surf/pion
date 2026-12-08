@@ -4216,6 +4216,7 @@ test "p35a: call_arg_order preserves raw_idx when two args share a span" {
     stub_feff_lines: [],
     stub_mut_globals: [],
     member_spans: [],
+    has_move_or_spawn: false,
   }
   let cr = check_package_full(Package::{ name: "p35_dup", files: [sf] })
   debug_assert(cr.diagnostics.length() == 0, "check dup span: " + check_result_to_json(cr.diagnostics))
@@ -21222,4 +21223,156 @@ test "array remove, insert, and index_of typechecking, inference, and negative g
     vi = vi + 1
   }
   assert_true(!ok_v && v_unsup >= 6, "expected 6 E_VERIFY_UNSUPPORTED for index_of with custom Eq / float: " + j_v)
+}
+
+///|
+test "typecheck fast paths: has_move_or_spawn, send_cache SCC safety, pooled Env isolation, mut_global boundaries" {
+  // 1. SourceFile.has_move_or_spawn parser flag: false when absent, true on `move` or `spawn`,
+  //    and double-move diagnostics remain enforced in fns, default params, consts, and tests.
+  let plain_src =
+    #|fn add(a : Int, b : Int) -> Int { a + b }
+  let pr_plain = parse_source("plain.pion", plain_src)
+  assert_eq(pr_plain.file.has_move_or_spawn, false)
+
+  let move_src =
+    #|fn bad_move() -> Int {
+    #|  let xs : Array[Int] = [1]
+    #|  let a = move xs
+    #|  let b = move xs
+    #|  a.length() + b.length()
+    #|}
+    #|fn bad_def(n : Int = { let ys : Array[Int] = [1]; let p = move ys; let q = move ys; p.length() + q.length() }) -> Int { n }
+  let pr_move = parse_source("mv.pion", move_src)
+  assert_eq(pr_move.file.has_move_or_spawn, true)
+  let cr_move = check_source_files("mv_pkg", ["mv.pion"], [move_src])
+  let mut mv_errs = 0
+  let mut i = 0
+  while i < cr_move.diagnostics.length() {
+    if cr_move.diagnostics[i].code == "E_USE_AFTER_MOVE" {
+      mv_errs = mv_errs + 1
+    }
+    i = i + 1
+  }
+  assert_true(mv_errs >= 2, "expected >=2 E_USE_AFTER_MOVE, got: " + check_result_to_json(cr_move.diagnostics))
+
+  let spawn_src =
+    #|fn bad_spawn(w : World) -> Unit {
+    #|  let xs : Array[Int] = [1]
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let _ = xs.length() })
+    #|  })
+    #|}
+  let pr_spawn = parse_source("sp.pion", spawn_src)
+  assert_eq(pr_spawn.file.has_move_or_spawn, true)
+  let cr_spawn = check_source_files("sp_pkg", ["sp.pion"], [spawn_src])
+  assert_true(
+    cr_spawn.diagnostics.length() > 0 && cr_spawn.diagnostics[0].code == "E_NOT_SEND",
+    "expected E_NOT_SEND on spawn without move, got: " + check_result_to_json(cr_spawn.diagnostics),
+  )
+
+  // 2. tc.send_cache cycle safety: mutually recursive A -> B -> A where A has a !Send field
+  //    must NEVER cache tentative `true` for B when queried starting from A.
+  let cyc_src =
+    #|struct SendA { b : Option[SendB] }
+    #|struct SendB { a : Option[SendA] }
+    #|struct BadA { b : Option[BadB], xs : Array[Int] }
+    #|struct BadB { a : Option[BadA] }
+    #|fn touch(a : SendA, b : SendB, ba : BadA, bb : BadB) -> Int {
+    #|  let _ = a; let _ = b; let _ = ba; let _ = bb
+    #|  0
+    #|}
+  let cr_cyc = check_source_files_full("cyc_send", ["cyc.pion"], [cyc_src])
+  assert_eq(cr_cyc.diagnostics.length(), 0)
+  assert_eq(is_send_ty(cr_cyc.tc, TStruct("BadA", []), []), false)
+  assert_eq(is_send_ty(cr_cyc.tc, TStruct("BadB", []), []), false)
+  assert_eq(is_send_ty(cr_cyc.tc, TStruct("SendA", []), []), true)
+  assert_eq(is_send_ty(cr_cyc.tc, TStruct("SendB", []), []), true)
+
+  // 3. Cross-decl Env scope pooling isolation: bindings from fn1 never leak into fn2
+  let pool_src =
+    #|fn fn1(secret_a : Int) -> Int {
+    #|  let secret_b = secret_a + 1
+    #|  secret_b
+    #|}
+    #|fn fn2() -> Int {
+    #|  secret_b
+    #|}
+  let cr_pool = check_source_files("pool_iso", ["p.pion"], [pool_src])
+  assert_true(
+    cr_pool.diagnostics.length() == 1 && str_contains(cr_pool.diagnostics[0].message, "secret_b"),
+    "expected undefined secret_b in fn2, got: " + check_result_to_json(cr_pool.diagnostics),
+  )
+
+  // 4. mut_global per-decl boundary & deferred decl_non_send_spans:
+  //    a package with !Send global + boundary in only one decl (and dyn Trait coercion)
+  //    must still reject E_NOT_SEND on the boundary decl and allow Send values.
+  let mg_src =
+    #|trait Runner { fn run(self) -> Unit }
+    #|struct S { n : Int }
+    #|impl Runner for S {
+    #|  fn run(self) -> Unit { let _ = self.n; G.push(1) }
+    #|}
+    #|let G : Array[Int] = []
+    #|fn pure_helper(x : Int) -> Int { x + 1 }
+    #|fn ok_send(ch : Channel[Int]) -> Unit {
+    #|  let v = pure_helper(1)
+    #|  ch.send(v)
+    #|}
+    #|fn bad_mutex() -> Mutex[() -> Unit] {
+    #|  let r : dyn Runner = S::{ n: 1 }
+    #|  let f : () -> Unit = fn() -> Unit { r.run() }
+    #|  Mutex::new(f)
+    #|}
+  let cr_mg = check_source_files_full("mg_fast", ["mg.pion"], [mg_src])
+  assert_eq(cr_mg.tc.track_mg_non_send, true)
+  assert_eq(cr_mg.tc.mg_boundary_decls.length(), 2)
+  let mut mg_err = 0
+  i = 0
+  while i < cr_mg.diagnostics.length() {
+    if cr_mg.diagnostics[i].code == "E_NOT_SEND" && str_contains(cr_mg.diagnostics[i].message, "`let G`") {
+      mg_err = mg_err + 1
+    }
+    i = i + 1
+  }
+  assert_true(mg_err >= 1, "expected E_NOT_SEND for mutable global G via Mutex::new, got: " + check_result_to_json(cr_mg.diagnostics))
+
+  // 5. Cross-package dyn_dep export when upstream package has NO !Send globals (`track_mg_non_send == false`):
+  //    downstream implementing trait with mutable global must still be rejected.
+  let up_src =
+    #|pub trait Hook { fn call(self) -> Unit }
+    #|pub fn invoke(h : dyn Hook) -> Unit { h.call() }
+  let cr_up = check_source_files_full("up_dyn", ["up.pion"], [up_src])
+  assert_eq(cr_up.diagnostics.length(), 0)
+  assert_eq(cr_up.tc.track_mg_non_send, false)
+  let dn_src =
+    #|import "up_dyn"
+    #|let STATE : Array[Int] = []
+    #|struct H { id : Int }
+    #|impl up_dyn::Hook for H {
+    #|  fn call(self) -> Unit { STATE.push(self.id) }
+    #|}
+    #|fn run(w : World) -> Unit {
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit {
+    #|      let h : dyn up_dyn::Hook = H::{ id: 1 }
+    #|      up_dyn::invoke(h)
+    #|    })
+    #|  })
+    #|}
+  let cr_dn = check_source_files_with_imports(
+    "dn_dyn",
+    ["dn.pion"],
+    [dn_src],
+    [ImportedPkg::{ name: "up_dyn", tc: cr_up.tc }],
+    true,
+  )
+  let mut dn_err = 0
+  i = 0
+  while i < cr_dn.diagnostics.length() {
+    if cr_dn.diagnostics[i].code == "E_NOT_SEND" && str_contains(cr_dn.diagnostics[i].message, "`let STATE`") {
+      dn_err = dn_err + 1
+    }
+    i = i + 1
+  }
+  assert_true(dn_err >= 1, "expected cross-pkg dyn_dep E_NOT_SEND for STATE, got: " + check_result_to_json(cr_dn.diagnostics))
 }
