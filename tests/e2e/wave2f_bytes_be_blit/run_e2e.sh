@@ -364,12 +364,12 @@ fi
 cat > "$TMP_DIR/mt_mmap.pion" <<EOF
 pub fn main(w : World) -> Int {
   let m = Mutex::new("abcdefgh".to_bytes())
-  let b = m.lock()
-  let src = "XYZ".to_bytes()
-  src.blit_to(b, 0, 2, 3)
-  b.copy_from_string(5, "123", 0, 3)
-  let s = b.to_string()
-  m.unlock()
+  let s = m.with_lock(fn(b : Bytes) -> String {
+    let src = "XYZ".to_bytes()
+    src.blit_to(b, 0, 2, 3)
+    b.copy_from_string(5, "123", 0, 3)
+    b.to_string()
+  })
   if s != "abXYZ123" {
     panic("mutex bytes mismatch: " + s)
   }

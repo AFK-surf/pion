@@ -259,23 +259,24 @@ fn test_early_return_in_override(seed : Int, bail : Bool) -> Int {
 //      cloning/updating/dropping frozen structs, then releasing the container).
 fn test_st_frozen_rc(seed : Int) -> Int {
   let mx : Mutex[Holder] = Mutex::new(Holder::{ items: [] })
-  let h = mx.lock()
-  let mut i = 0
-  while i < 16 {
-    let st = make_style(seed + i)
-    h.items.push(st)
-    i = i + 1
-  }
-  // Spread-updating a frozen struct must take `@su_alloc` without corrupting frozen copy.
-  let fr = h.items[0]
-  let updated = Style::{ ..fr, w: 555.0, a: "fr_new" }
-  let ok_fr = fr.w == seed.to_double() &&
-    fr.a == "s_" + seed.to_string() + "_a" &&
-    updated.w == 555.0 &&
-    updated.a == "fr_new"
-  // Drop all frozen structs via `clear()` (exercises `pion_rc_dec_mask` on frozen children).
-  h.items.clear()
-  mx.unlock()
+  let ok_fr = mx.with_lock(fn(h : Holder) -> Bool {
+    let mut i = 0
+    while i < 16 {
+      let st = make_style(seed + i)
+      h.items.push(st)
+      i = i + 1
+    }
+    // Spread-updating a frozen struct must take `@su_alloc` without corrupting frozen copy.
+    let fr = h.items[0]
+    let updated = Style::{ ..fr, w: 555.0, a: "fr_new" }
+    let ok = fr.w == seed.to_double() &&
+      fr.a == "s_" + seed.to_string() + "_a" &&
+      updated.w == 555.0 &&
+      updated.a == "fr_new"
+    // Drop all frozen structs via `clear()` (exercises `pion_rc_dec_mask` on frozen children).
+    h.items.clear()
+    ok
+  })
   if ok_fr { 25 } else { 0 }
 }
 

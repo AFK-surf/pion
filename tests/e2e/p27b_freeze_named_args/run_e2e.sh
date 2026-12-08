@@ -121,9 +121,9 @@ fn main(world : World) -> Unit {
   n1.parent = Some(n3)
   GLOBAL_DOM.push(n1)
   let mx : Mutex[DomNode] = Mutex::new(n1)
-  let locked_root = mx.lock()
-  debug_assert(locked_root.children[0].children[0].id == 303, "bug5 Mutex 3-node cycle")
-  mx.unlock(locked_root)
+  mx.with_lock(fn(locked_root : DomNode) -> Unit {
+    debug_assert(locked_root.children[0].children[0].id == 303, "bug5 Mutex 3-node cycle")
+  })
   let acc = AtomicInt::new(0)
   scope(world, fn(s) -> Unit {
     let mut t = 0
@@ -146,10 +146,10 @@ fn main(world : World) -> Unit {
   m1.children.push(m2)
   m.set("root", m1)
   let mmx : Mutex[Map[String, DomNode]] = Mutex::new(m)
-  let mv = mmx.lock()
-  let got_root = mv.get("root")
-  debug_assert(got_root.is_some(), "bug5 map freeze")
-  mmx.unlock(mv)
+  mmx.with_lock(fn(mv : Map[String, DomNode]) -> Unit {
+    let got_root = mv.get("root")
+    debug_assert(got_root.is_some(), "bug5 map freeze")
+  })
 
   // 4. Named & optional default params: same-package
   debug_assert(local_box() == "10x20:none:-", "local all defaults")

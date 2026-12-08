@@ -351,9 +351,7 @@ fn run_workers(
         if lfd >= 0 {
           let n = run_loop(world, svc, lfd, max_reqs, peak)
           tcp_close(world, lfd)
-          let a = answered.lock()
-          a.push(n)
-          answered.unlock()
+          answered.with_lock(fn(a : Array[Int]) -> Unit { a.push(n) })
         }
       })
       wi = wi + 1
@@ -416,17 +414,18 @@ fn serve(world : World, opts : Options) -> Int {
   if failed.load() != 0 {
     return 1
   }
-  let per = answered.lock()
-  let mut parts = ""
-  let mut i = 0
-  while i < per.length() {
-    if i > 0 {
-      parts = parts + ","
+  let parts = answered.with_lock(fn(per : Array[Int]) -> String {
+    let mut parts = ""
+    let mut i = 0
+    while i < per.length() {
+      if i > 0 {
+        parts = parts + ","
+      }
+      parts = parts + per[i].to_string()
+      i = i + 1
     }
-    parts = parts + per[i].to_string()
-    i = i + 1
-  }
-  answered.unlock()
+    parts
+  })
   io_eprintln(world, "per-worker requests: [" + parts + "] peak open conns (sum of worker peaks): " + peak.load().to_string())
   io_println(world, json::encode(stats(svc)))
   0
@@ -580,15 +579,15 @@ fn loopback(world : World, failures : AtomicInt) -> Unit {
     // Releases the workers even when a check failed before `total` was reached.
     svc.stop.store(1)
   })
-  let per = answered.lock()
-  let mut sum = 0
-  let mut i = 0
-  while i < per.length() {
-    sum = sum + per[i]
-    i = i + 1
-  }
-  let nworkers = per.length()
-  answered.unlock()
+  let (sum, nworkers) = answered.with_lock(fn(per : Array[Int]) -> (Int, Int) {
+    let mut sum = 0
+    let mut i = 0
+    while i < per.length() {
+      sum = sum + per[i]
+      i = i + 1
+    }
+    (sum, per.length())
+  })
   expect(world, failures, nworkers == 2 && sum == total, "workers answered " + sum.to_string() + " of " + total.to_string())
   expect(world, failures, peak.load() >= conns, "peak open conns " + peak.load().to_string())
   io_println(

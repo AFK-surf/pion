@@ -944,16 +944,14 @@ fn main(world : World) -> Unit {
           let _ = local_b.slice(0, 4).to_string()
           r = r + 1
         }
-        let acc = mx.lock()
-        acc.push(fsb.to_string())
-        mx.unlock(acc)
+        mx.with_lock(fn(acc : Array[String]) -> Unit {
+          acc.push(fsb.to_string())
+        })
       })
       t = t + 1
     }
   })
-  let final_acc = mx.lock()
-  let final_len = final_acc.length()
-  mx.unlock(final_acc)
+  let final_len = mx.with_lock(fn(final_acc : Array[String]) -> Int { final_acc.length() })
   if final_len != 4 {
     panic("p83 mt final_len != 4")
   }

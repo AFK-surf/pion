@@ -59,10 +59,12 @@ pub fn main(world : World) -> Int {
             }
             v.by_key.set(key, v.by_key.get(key).unwrap_or(0) + 1)
           })
-          // `mut` write-back into fields, then store + release in one step.
-          let mut g = m.lock()
-          bump(mut g.hits, mut g.last, id)
-          m.unlock(g)
+          // `mut` write-back into fields inside `update` (store + release in one step).
+          m.update(fn(g0 : Stats) -> Stats {
+            let mut g = g0
+            bump(mut g.hits, mut g.last, id)
+            g
+          })
           rows.with_lock(fn(rs : Array[Inner]) -> Unit {
             if rs.length() < 32 {
               rs.push(Inner::{ name: key, tags: [] })
@@ -143,21 +145,20 @@ done
 
 # `pionc lint`: an early return while locked is reported; the balanced form is clean.
 cat > "$TMP_DIR/lint_bad.pion" <<'EOF'
-pub fn first(m : Mutex[Array[Int]]) -> Int {
+pub fn first(m : Mutex[Int]) -> Int {
   let v = m.lock()
-  if v.length() == 0 {
+  if v == 0 {
     return 0
   }
-  let x = v[0]
   m.unlock()
-  x
+  v
 }
 EOF
 cat > "$TMP_DIR/lint_ok.pion" <<'EOF'
-pub fn first(m : Mutex[Array[Int]]) -> Int {
+pub fn first(m : Mutex[Int]) -> Int {
   let v = m.lock()
-  let x = if v.length() == 0 { 0 } else { v[0] }
-  m.unlock(v)
+  let x = if v == 0 { 0 } else { v + 1 }
+  m.unlock(x)
   x
 }
 EOF
@@ -168,4 +169,58 @@ printf '%s' "$BAD" | grep -q '"line":4,"col":5,"code":"L_MUTEX_LOCK_UNBALANCED"'
   { echo "FAIL: lint_bad missing L_MUTEX_LOCK_UNBALANCED at 4:5: $BAD" >&2; exit 1; }
 OK="$("$PIONC" lint --json "$TMP_DIR/lint_ok.pion")" || { echo "FAIL: lint_ok not clean: $OK" >&2; exit 1; }
 
-echo "[PASS] mutex_struct_update (dev + release + wasm32 + ASan + TSan + lint)"
+# Cross-package private-field Send struct + cold/warm CAS check for bare Mutex::lock()
+XP_DIR="$TMP_DIR/xp_ws"
+mkdir -p "$XP_DIR/packages/model/src" "$XP_DIR/packages/app/src"
+cat > "$XP_DIR/pion.toml" <<'EOF'
+[workspace]
+members = ["packages/model", "packages/app"]
+EOF
+cat > "$XP_DIR/packages/model/pion.toml" <<'EOF'
+[package]
+name = "model"
+EOF
+cat > "$XP_DIR/packages/model/src/lib.pion" <<'EOF'
+struct PrivInner { n : Int }
+struct PrivBad { mut xs : Array[Int] }
+pub struct WrapOk { inner : PrivInner }
+pub struct WrapBad { inner : PrivBad }
+pub fn mk_ok() -> WrapOk { WrapOk::{ inner: PrivInner::{ n: 42 } } }
+pub fn mk_bad() -> WrapBad { WrapBad::{ inner: PrivBad::{ xs: [] } } }
+pub fn p1() -> Int { 1 }
+pub fn p2() -> Int { 2 }
+pub fn p3() -> Int { 3 }
+pub fn p4() -> Int { 4 }
+EOF
+cat > "$XP_DIR/packages/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+[dependencies]
+model = { path = "../model" }
+EOF
+cat > "$XP_DIR/packages/app/src/main.pion" <<'EOF'
+import "model"
+pub fn main() -> Int {
+  let m : Mutex[model::WrapOk] = Mutex::new(model::mk_ok())
+  let _ = m.lock()
+  m.unlock()
+  0
+}
+EOF
+PION_CACHE_DIR="$CAS_DIR/xp" "$PIONC" check "$XP_DIR/packages/app" >/dev/null
+PION_CACHE_DIR="$CAS_DIR/xp" "$PIONC" check "$XP_DIR/packages/app" >/dev/null
+cat > "$XP_DIR/packages/app/src/main.pion" <<'EOF'
+import "model"
+pub fn main() -> Int {
+  let m : Mutex[model::WrapBad] = Mutex::new(model::mk_bad())
+  let _ = m.lock()
+  m.unlock()
+  0
+}
+EOF
+XP_BAD_RC=0
+XP_BAD_OUT="$(PION_CACHE_DIR="$CAS_DIR/xp" "$PIONC" check "$XP_DIR/packages/app" 2>&1)" || XP_BAD_RC=$?
+[ "$XP_BAD_RC" -ne 0 ] && printf '%s' "$XP_BAD_OUT" | grep -q '"code":"E_NOT_SEND"' ||
+  { echo "FAIL: xpkg WrapBad bare lock() expected E_NOT_SEND, got rc=$XP_BAD_RC: $XP_BAD_OUT" >&2; exit 1; }
+
+echo "[PASS] mutex_struct_update (dev + release + wasm32 + ASan + TSan + lint + xpkg-lock)"

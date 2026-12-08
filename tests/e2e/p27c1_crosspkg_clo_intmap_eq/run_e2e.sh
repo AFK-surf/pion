@@ -286,14 +286,14 @@ fn main(world : World) -> Unit {
   let mx : Mutex[Map[Int, String]] = Mutex::new(shared_m)
   scope(world, fn(s) -> Unit {
     spawn(s, fn() -> Unit {
-      let locked = mx.lock()
-      locked.set(1, "worker")
-      mx.unlock(locked)
+      mx.with_lock(fn(locked : Map[Int, String]) -> Unit {
+        locked.set(1, "worker")
+      })
     })
   })
-  let locked2 = mx.lock()
-  debug_assert(locked2[0] == "init" && locked2[1] == "worker", "mutex map int")
-  mx.unlock(locked2)
+  mx.with_lock(fn(locked2 : Map[Int, String]) -> Unit {
+    debug_assert(locked2[0] == "init" && locked2[1] == "worker", "mutex map int")
+  })
 
   // 4. #derive(Eq) (struct, nested struct, cross-pkg NodeId, payload enum, generic eq_test[T])
   let n1 = im::NodeId::{ pkg: "ui", id: 7 }

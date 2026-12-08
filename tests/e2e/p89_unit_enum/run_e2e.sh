@@ -537,10 +537,10 @@ pub fn main(world : World) -> Int {
       let _ = och.send(None)
       let _ = och.send(cap_o)
       mx.set(Color::Green)
-      let m = mm.lock()
-      m.set(Color::Red, 10)
-      m.set(cap_c, 30)
-      mm.unlock()
+      mm.with_lock(fn(m : Map[Color, Int]) -> Unit {
+        m.set(Color::Red, 10)
+        m.set(cap_c, 30)
+      })
       ()
     })
     ()
@@ -554,9 +554,9 @@ pub fn main(world : World) -> Int {
   let o2 = och.recv().unwrap_or(None)
   let mv = mx.lock()
   mx.unlock()
-  let m = mm.lock()
-  let msum = m.get(Color::Red).unwrap_or(0) + m.get(Color::Blue).unwrap_or(0)
-  mm.unlock()
+  let msum = mm.with_lock(fn(m : Map[Color, Int]) -> Int {
+    m.get(Color::Red).unwrap_or(0) + m.get(Color::Blue).unwrap_or(0)
+  })
 
   let o1v = match o1 {
     None => 5
