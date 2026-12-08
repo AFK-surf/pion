@@ -40,14 +40,15 @@ scope(world, fn(s : Scope) -> Unit {
 ## 2. Explicit `World` Capability & Structured Concurrency
 
 - Keep pure domain logic free of `World` parameters so it is trivially unit-testable in `test "..." { ... }` blocks and reusable from both workers and tools.
-- Use `scope(world, fn(s : Scope) -> Unit { spawn(s, ...) })` for native multithreading; synchronize via `Channel[T]`, `Mutex[T]`, and `AtomicInt` — never `sleep_ms` in tests.
-- Prefer immutable `struct`/`enum` messages over `Channel[T]` so values satisfy `Send` without locking; wrap shared mutable containers (`Array`, `Map`) in `Mutex[...]` or transfer ownership with `move`.
+- Use `scope(world, fn(s : Scope) -> Unit { spawn(s, ...) })` for native multithreading; synchronize via `Channel[T]` (use `try_drain(dst, max)` to batch-receive under a single lock), `Mutex[T]`, and `AtomicInt` — never `sleep_ms` in tests.
+- Prefer immutable `Send` values (`struct`/`enum`, `ImmArray[T]` for `T : Send`, `ImmBytes`, `ImmBytesView`) across `Channel[T]` and `spawn` captures so threads share read-only data without locking: steal uniquely owned mutable buffers in O(1) via `arr.take_imm()`, `bytes.take_imm()`, or `sb.take_imm_bytes()` (or snapshot via `.to_imm()` on `Array`/`FixedArray`/`Bytes`, which is also O(1) zero-copy on `fs_mmap_ro` `Bytes`).
+- For shared mutable state, wrap `Array`, `FixedArray`, `Bytes`, `Map`, or a mutable `struct` in `Mutex[...]` and prefer `with_lock(fn(v) { ... })` / `update(fn(v) { ... })` over manual `lock()`/`unlock()` (checked by `L_MUTEX_LOCK_UNBALANCED`); or transfer ownership cleanly with `move`.
 - Break reference cycles on one thread (parent links, callbacks stored in the object they touch) with `Strong[T]` / `Weak[T]`: the owner holds the `Strong`, everything pointing back captures `s.downgrade()` and calls `upgrade()`.
 - Scaffold background services with `pionc init --template service <dir>`.
 
 ## 3. Zero-Allocation Hot Paths & Scalarization
 
-- Avoid allocating temporary `String`s or heap objects inside tight loops: reuse buffers (`StringBuilder`, pre-sized `Array`), index bytes directly with `str_code_at` / `code_unit_at`, and pass slices `(buf, start, end)` instead of substring copies.
+- Avoid allocating temporary `String`s or heap objects inside tight loops: slice without copying bytes via views (`StrView` via `s.as_view()` / `s.view(start, end)` / `subview` / `trim`, `BytesView`, `ImmBytesView` — zero allocation when kept local or inlined, though views are 24-byte RC objects if passed to non-inlined callees, so pass `(buf, start, end)` across non-inlined hot calls), reuse buffers (`StringBuilder`, pre-sized `Array`), and index bytes directly with `code_unit_at` / `s[i]`.
 - Prefer explicit `val struct` (zero `mut` fields and all fields `Send`) for hot value records (points, rects, tokens, spans, match records). **Only** explicit `val struct`s are stored **flat inline** inside `Array[T]`, `FixedArray[T]`, and `ImmArray[T]` (contiguous `N * 8`-byte elements, zero per-element heap allocation) when they satisfy the field/RC caps in `SPEC.md` §4.1: **2..=6 fields** (any mix of scalars, unit enums, or concrete `Send` RC objects excluding `dyn Trait`), **7..=8 fields** with **at most 3 `Send` RC object fields**, or **9..=16 pure-scalar / unit-enum fields** (`0` RC fields). Plain `struct`s (declared without `val`) are always heap-object pointer-stored in arrays and preserve `physical_equal` object identity. On flat `val struct` arrays, prefer `arr[i].field`, `arr.push(S::{ ... })`, `arr[i] = S::{ ... }`, or field-only `let n = arr[i]; n.a + n.b` (all zero-boxing; pure-scalar `2..=16`-field `val struct`s also stack-copy safely across array mutations/calls); avoid manually splitting records into parallel SoA arrays unless the struct exceeds those caps or needs `mut`/non-`Send` fields, and avoid materializing `let s = arr[i]` across function boundaries in hot loops (which boxes a standalone heap copy).
 - Keep `mut` locals scalarized (`Int`, `Int64`, `Double`, `Float`) inside inner loops; lift invariant lookups out of loops.
 - Use `debug_assert(cond, msg)` liberally for invariants — active in `pionc test`, stripped to 0 bytes in `pionc build --release`.
@@ -55,10 +56,12 @@ scope(world, fn(s : Scope) -> Unit {
 
 ## 4. Agent Verification Loop
 
-Always close the loop with structured CLI tools before reporting done:
+Consult `pionc docs` before guessing syntax or error codes, and always close the loop with structured CLI tools before reporting done:
 
 ```sh
+pionc docs <topic|symbol>        # built-in offline quick reference (or `pionc docs search <words>`)
 pionc check --json <path>        # compact diagnostics with stable `code`, `fixit`, and machine-applicable `edits`
+pionc lint --json <path>         # 13 mandatory `L_*` rules (`--fix` applies safe machine edits)
 pionc query defs --json <path>   # inspect symbols/signatures across a package or workspace
 pionc query callers --json <path># inspect call graph before refactoring
 pionc fmt --check <path>         # verify canonical formatting
