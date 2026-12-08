@@ -1086,7 +1086,7 @@ fn pir_collect_agg_cands_pass1(
   g : QbeGen,
   blk : LBlock,
   mut_vars : Map[String, Bool],
-  allow_bv : Bool,
+  bv_cands : Array[String],
   cand_order : Array[String],
   cand_set : Map[String, Bool],
 ) -> Unit {
@@ -1109,20 +1109,21 @@ fn pir_collect_agg_cands_pass1(
               bname == "Pion.ImmArray.get") &&
               pir_flat_pod_is_zero_rc(g, ty)) ||
               ((bname == "Pion.String.as_view" ||
-                (allow_bv && bname == "Pion.Bytes.as_view") ||
+                bname == "Pion.Bytes.as_view" ||
                 bname == "Pion.ImmBytes.as_view" ||
                 bname == "Pion.StrView.trim") &&
                 args.length() == 1) ||
               (bname == "Pion.StrView.trim" && args.length() == 2) ||
               ((bname == "Pion.String.view" ||
-                (allow_bv && bname == "Pion.Bytes.view") ||
+                bname == "Pion.Bytes.view" ||
                 bname == "Pion.ImmBytes.view" ||
                 bname == "Pion.StrView.subview" ||
-                (allow_bv && bname == "Pion.BytesView.subview") ||
+                bname == "Pion.BytesView.subview" ||
                 bname == "Pion.ImmBytesView.subview") &&
                 args.length() == 3) => {
               cand_set.set(dest, true)
               cand_order.push(dest)
+              if bname == "Pion.Bytes.as_view" || bname == "Pion.Bytes.view" || bname == "Pion.BytesView.subview" { bv_cands.push(dest) }
             }
             CItem(_, targs, dicts) if targs.length() == 0 && dicts.length() == 0 =>
               match qbe_sret_result_tys(g, ty) {
@@ -1136,18 +1137,18 @@ fn pir_collect_agg_cands_pass1(
           }
         }
       LSIf(_, tb, eb, _, _) => {
-        pir_collect_agg_cands_pass1(g, tb, mut_vars, allow_bv, cand_order, cand_set)
-        pir_collect_agg_cands_pass1(g, eb, mut_vars, allow_bv, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, tb, mut_vars, bv_cands, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, eb, mut_vars, bv_cands, cand_order, cand_set)
       }
       LSMatch(_, _, arms, _, _) => {
         let mut j = 0
         while j < arms.length() {
-          pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, allow_bv, cand_order, cand_set)
+          pir_collect_agg_cands_pass1(g, arms[j].body, mut_vars, bv_cands, cand_order, cand_set)
           j = j + 1
         }
       }
       LSLoop(body) =>
-        pir_collect_agg_cands_pass1(g, body, mut_vars, allow_bv, cand_order, cand_set)
+        pir_collect_agg_cands_pass1(g, body, mut_vars, bv_cands, cand_order, cand_set)
       _ => ()
     }
     i = i + 1
@@ -1382,9 +1383,12 @@ fn pir_collect_noescape_local_aggs(
   let out : Map[String, Bool] = Map([])
   let cand_order : Array[String] = []
   let raw_cands : Map[String, Bool] = Map([])
-  let allow_bv = !pir_block_has_real_call(blk)
-  pir_collect_agg_cands_pass1(g, blk, mut_vars, allow_bv, cand_order, raw_cands)
-  if cand_order.length() == 0 { return out }
+  let bv_cands : Array[String] = []
+  pir_collect_agg_cands_pass1(g, blk, mut_vars, bv_cands, cand_order, raw_cands)
+  if bv_cands.length() > 0 && pir_block_may_take_imm_bytes(g, lg, blk) {
+    for bv in bv_cands { raw_cands.remove(bv) }
+  }
+  if raw_cands.length() == 0 { return out }
   let def_counts : Map[String, Int] = Map([])
   let blk_work : Array[LBlock] = [blk]
   let pat_work : Array[LPat] = []
@@ -1436,7 +1440,7 @@ fn pir_collect_noescape_local_aggs(
   let mut i = 0
   while i < cand_order.length() {
     let n = cand_order[i]
-    if def_counts.get(n).unwrap_or(0) == 1 {
+    if raw_cands.contains(n) && def_counts.get(n).unwrap_or(0) == 1 {
       cands.set(n, true)
       active_order.push(n)
     }

@@ -2106,6 +2106,169 @@ if "$TMP_DIR/ib_oob_after_take" >/dev/null 2>&1; then
   echo "FAIL: indexing Bytes after take_imm should have panicked OOB" >&2
   exit 1
 fi
-echo "PASS: Issue #500 Phase 2 ImmBytes & ImmBytesView (Native dev+rel+MT+mmap+trap+xcall+oob + Wasm32)"
+
+# Adversarial: multi-hop, closure, struct-field, view+owner callee, and cross-callee OOB
+cat > "$TMP_DIR/ib_xcall_deep.pion" <<'EOF'
+fn consume(b : Bytes) -> Int { let im = b.take_imm(); im.length() }
+fn mid(b : Bytes) -> Int { consume(b) + 1 }
+struct Holder { buf : Bytes }
+fn hconsume(h : Holder) -> Int { let im = h.buf.take_imm(); im.length() }
+fn peek(v : BytesView, b : Bytes) -> Int {
+  let k = consume(b)
+  let x = Bytes::new(32)
+  x[0] = b'\x55'
+  v[0].to_int() * 1000 + k + x[0].to_int() * 0
+}
+fn steal2(b : Bytes) -> Int { consume(b) }
+fn hsteal(h : Holder) -> Int { let im = h.buf.take_imm(); im.length() }
+
+pub fn main(w : World) -> Int {
+  // A: view in outer block, take_imm via 2-level call in nested if
+  let b = Bytes::new(32)
+  b[0] = b'\x07'
+  let v = b.as_view()
+  let mut n = 0
+  if v.length() > 0 { n = mid(b) }
+  let x = Bytes::new(32)
+  x[0] = b'\x55'
+  let ra = v[0].to_int()
+  // B: closure performs take_imm
+  let c = Bytes::new(32)
+  c[0] = b'\x08'
+  let cv = c.view(0, 4)
+  let f = fn() -> Int { consume(c) }
+  let nb = f()
+  let y = Bytes::new(32)
+  y[0] = b'\x66'
+  let rb = cv[0].to_int()
+  // C: view passed with owner; callee takes and frees before reading view
+  let d = Bytes::new(32)
+  d[0] = b'\x09'
+  let rc = peek(d.as_view(), d)
+  // D: struct field Bytes, view of field, take via holder
+  let h = Holder::{ buf: Bytes::new(32) }
+  h.buf[0] = b'\x0a'
+  let hv = h.buf.as_view()
+  let nh = hconsume(h)
+  let z = Bytes::new(32)
+  z[0] = b'\x77'
+  let rd = hv[0].to_int()
+  // E: 2-level call and struct-field take_imm inside while loops
+  let lb = Bytes::new(64)
+  let mut k = 0
+  while k < 64 { lb[k] = b'\x01'; k = k + 1 }
+  let mut ls = 0
+  let mut i = 0
+  while i < lb.length() {
+    ls = ls + lb[i].to_int()
+    if i == 3 { ls = ls + steal2(lb) * 1000; let g = Bytes::new(64); g[1] = b'\x55'; ls = ls + g.length() * 0 }
+    i = i + 1
+  }
+  let lh = Holder::{ buf: Bytes::new(64) }
+  let mut q = 0
+  while q < 64 { lh.buf[q] = b'\x02'; q = q + 1 }
+  let mut lt = 0
+  let mut j = 0
+  while j < lh.buf.length() {
+    lt = lt + lh.buf[j].to_int()
+    if j == 5 { lt = lt + hsteal(lh) * 1000 }
+    j = j + 1
+  }
+  io_println(
+    w,
+    "IB_DEEP:" +
+      ra.to_string() + "," + n.to_string() +
+      "|" + rb.to_string() + "," + nb.to_string() +
+      "|" + rc.to_string() +
+      "|" + rd.to_string() + "," + nh.to_string() +
+      "|" + ls.to_string() + ":" + lt.to_string() +
+      "|" + x[0].to_int().to_string() + y[0].to_int().to_string() + z[0].to_int().to_string(),
+  )
+  0
+}
+EOF
+EXP_DEEP="IB_DEEP:7,33|8,32|9032|10,32|64004:64012|85102119"
+"$PIONC" build -o "$TMP_DIR/ib_deep_dev" "$TMP_DIR/ib_xcall_deep.pion"
+GOT_DEEP_DEV="$("$TMP_DIR/ib_deep_dev")"
+[ "$GOT_DEEP_DEV" = "$EXP_DEEP" ] || { echo "FAIL: ib_deep dev: got $GOT_DEEP_DEV expected $EXP_DEEP" >&2; exit 1; }
+"$PIONC" build --release -o "$TMP_DIR/ib_deep_rel" "$TMP_DIR/ib_xcall_deep.pion"
+GOT_DEEP_REL="$("$TMP_DIR/ib_deep_rel")"
+[ "$GOT_DEEP_REL" = "$EXP_DEEP" ] || { echo "FAIL: ib_deep rel: got $GOT_DEEP_REL expected $EXP_DEEP" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 --release -o "$TMP_DIR/ib_deep.wasm" "$TMP_DIR/ib_xcall_deep.pion"
+  GOT_DEEP_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/ib_deep.wasm")"
+  [ "$GOT_DEEP_WASM" = "$EXP_DEEP" ] || { echo "FAIL: ib_deep wasm32: got $GOT_DEEP_WASM expected $EXP_DEEP" >&2; exit 1; }
+fi
+
+cat > "$TMP_DIR/ib_xcall_oob.pion" <<'EOF'
+fn steal(b : Bytes) -> Int { let im = b.take_imm(); im.length() }
+pub fn main(w : World) -> Int {
+  let e = Bytes::new(8)
+  e[2] = b'\x03'
+  let a = e[2].to_int()
+  let _ = steal(e)
+  let z = e[2].to_int()
+  io_println(w, "bad:" + a.to_string() + z.to_string())
+  0
+}
+EOF
+"$PIONC" build --release -o "$TMP_DIR/ib_xcall_oob_rel" "$TMP_DIR/ib_xcall_oob.pion"
+if "$TMP_DIR/ib_xcall_oob_rel" >/dev/null 2>&1; then
+  echo "FAIL: indexing Bytes after callee take_imm should have panicked OOB" >&2
+  exit 1
+fi
+
+# Deterministic perf gate: pure callees (sum4/tick/clock_monotonic_us/io_println)
+# MUST keep zero-RC stack BytesView (0 heap view allocs) AND TBytes loop hoisting
+cat > "$TMP_DIR/ib_bv_stack_gate.pion" <<'EOF'
+fn sum4(v : BytesView) -> Int { v[0].to_int() + v[1].to_int() + v[2].to_int() + v[3].to_int() }
+fn tick(x : Int) -> Int { if x % 1000003 == 0 { x + 1 } else { x } }
+fn scan_pure_bytes(b : Bytes) -> Int {
+  let mut s = 0
+  let mut i = 0
+  while i < b.length() {
+    s = tick(s + b[i].to_int())
+    i = i + 1
+  }
+  s
+}
+pub fn main(w : World) -> Int {
+  let b = Bytes::new(256)
+  let mut k = 0
+  while k < 256 { b[k] = (k % 251).to_byte(); k = k + 1 }
+  let t0 = clock_monotonic_us()
+  let mut acc = 0
+  let mut r = 0
+  while r < 4 {
+    let mut i = 0
+    while i + 4 <= 256 {
+      let v = b.view(i, i + 4)
+      acc = acc + sum4(v)
+      i = i + 4
+    }
+    acc = tick(acc)
+    r = r + 1
+  }
+  let s2 = scan_pure_bytes(b)
+  let t1 = clock_monotonic_us()
+  io_println(w, "BV_GATE:" + acc.to_string() + ":" + s2.to_string() + ":" + (t1 >= t0).to_string())
+  0
+}
+EOF
+"$PIONC" build --release --emit-ssa "$TMP_DIR/ib_bv_stack_gate.ssa" -o "$TMP_DIR/ib_bv_stack_gate_bin" "$TMP_DIR/ib_bv_stack_gate.pion"
+GOT_BV_GATE="$("$TMP_DIR/ib_bv_stack_gate_bin")"
+[ "$GOT_BV_GATE" = "BV_GATE:125540:31386:true" ] || { echo "FAIL: ib_bv_stack_gate: $GOT_BV_GATE" >&2; exit 1; }
+BV_MAIN_SSA="$(awk '/function .* \$pion_fn_main\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_bv_stack_gate.ssa")"
+BV_VIEW_ALLOCS="$(printf '%s\n' "$BV_MAIN_SSA" | grep -c 'pion_alloc_uninit(w 24, w 4' || true)"
+if [ "$BV_VIEW_ALLOCS" -ne 0 ]; then
+  echo "FAIL: pure-callee BytesView loop regressed to heap view allocs (got $BV_VIEW_ALLOCS)" >&2
+  exit 1
+fi
+BV_SCAN_SSA="$(awk '/function .* \$pion_fn_scan_pure_bytes\(/ { p=1 } p { print } p && /^}/ { p=0 }' "$TMP_DIR/ib_bv_stack_gate.ssa")"
+if ! printf '%s\n' "$BV_SCAN_SSA" | grep -q '@wh_fast_'; then
+  echo "FAIL: pure-callee TBytes loop lost while-BCE hoisting" >&2
+  exit 1
+fi
+echo "PASS: Issue #500 Phase 2 ImmBytes & ImmBytesView (Native dev+rel+MT+mmap+trap+xcall+deep+oob+bv_gate + Wasm32)"
 
 echo "=== ALL J3 ImmArray E2E CHECKS PASSED ==="

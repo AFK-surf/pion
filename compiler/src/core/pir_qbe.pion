@@ -2020,28 +2020,20 @@ fn pir_emit_pure_builtin(
     qbe_emit2(g, r, " =l call $pion_bytes_new(l 0)")
     return qval(r, TImmBytes)
   }
-  if name == "Pion.ImmBytes.from_string" {
+  if name == "Pion.ImmBytes.from_string" || name == "Pion.Bytes.to_imm" || name == "Pion.ImmBytes.copy" {
     let temps : Array[(String, Ty)] = []
-    let sv = pir_emit_expr_borrowed(pe, args[0], temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_str_to_bytes(l ", sv.reg, ")")
+    let av = pir_emit_expr_borrowed(pe, args[0], temps)
+    let out = if name == "Pion.ImmBytes.copy" {
+      qbe_emit3(g, "call $pion_rc_inc(l ", av.reg, ")")
+      av.reg
+    } else {
+      let r = qbe_tmp(g)
+      let fn_sym = if name == "Pion.ImmBytes.from_string" { " =l call $pion_str_to_bytes(l " } else { " =l call $pion_bytes_to_imm(l " }
+      qbe_emit4(g, r, fn_sym, av.reg, ")")
+      r
+    }
     pir_drop_temps(pe, temps)
-    return qval(r, TImmBytes)
-  }
-  if name == "Pion.Bytes.to_imm" {
-    let temps : Array[(String, Ty)] = []
-    let bv = pir_emit_expr_borrowed(pe, args[0], temps)
-    let r = qbe_tmp(g)
-    qbe_emit4(g, r, " =l call $pion_bytes_to_imm(l ", bv.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(r, TImmBytes)
-  }
-  if name == "Pion.ImmBytes.copy" {
-    let temps : Array[(String, Ty)] = []
-    let bv = pir_emit_expr_borrowed(pe, args[0], temps)
-    qbe_emit3(g, "call $pion_rc_inc(l ", bv.reg, ")")
-    pir_drop_temps(pe, temps)
-    return qval(bv.reg, TImmBytes)
+    return qval(out, TImmBytes)
   }
   if name == "Pion.Bytes.copy" || name == "Pion.ImmBytes.to_bytes" {
     let temps : Array[(String, Ty)] = []
@@ -7987,6 +7979,8 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
     }
   }
   let mut i = 0
+  let mut bytes_take_checked = false
+  let mut bytes_may_take = false
   while i < used_arrs.length() && hoisted.length() < 3 {
     let aname = used_arrs[i]
     if !pe.mut_vars.contains(aname) &&
@@ -8005,27 +7999,19 @@ fn pir_hoist_loop_arr_hdrs(pe : PirEmit, body : LBlock) -> Array[String] {
               pe.hoisted_arr_hdrs.set(aname, (hlen, hdp))
               hoisted.push(aname)
             }
-            TImmBytes => {
-              let hlen = qbe_tmp(g)
-              let hdpp = qbe_tmp(g)
-              let hdp = qbe_tmp(g)
-              qbe_emit3(g, hlen, " =l loadl ", areg)
-              qbe_emit4(g, hdpp, " =l add ", areg, ", 16")
-              qbe_emit3(g, hdp, " =l loadl ", hdpp)
-              pe.hoisted_arr_hdrs.set(aname, (hlen, hdp))
-              hoisted.push(aname)
-            }
-            TBytes =>
-              if !opaque_flag[0] && !resized_etys.contains("Bytes") {
-                let hlen = qbe_tmp(g)
-                let hdpp = qbe_tmp(g)
-                let hdp = qbe_tmp(g)
+            TBytes | TImmBytes => {
+              let can_hoist = (aty is TImmBytes) || (!resized_etys.contains("Bytes") && {
+                if !bytes_take_checked { bytes_take_checked = true; bytes_may_take = pir_block_may_take_imm_bytes(g, pe.lg, body) }
+                !bytes_may_take
+              })
+              if can_hoist {
+                let hlen = qbe_tmp(g); let hdpp = qbe_tmp(g); let hdp = qbe_tmp(g)
                 qbe_emit3(g, hlen, " =l loadl ", areg)
                 qbe_emit4(g, hdpp, " =l add ", areg, ", 16")
                 qbe_emit3(g, hdp, " =l loadl ", hdpp)
-                pe.hoisted_arr_hdrs.set(aname, (hlen, hdp))
-                hoisted.push(aname)
+                pe.hoisted_arr_hdrs.set(aname, (hlen, hdp)); hoisted.push(aname)
               }
+            }
             TString => {
               let hlen = qbe_tmp(g)
               let hdp = qbe_tmp(g)
