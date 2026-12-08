@@ -974,12 +974,133 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
   let (ni_ok, ni_js, _) = check_one(bad_move_non_ident)
   assert_true(!ni_ok && ni_js.contains("E_TYPE_MISMATCH") && ni_js.contains("identifier"), ni_js)
 
-  // 5. Valid unique `move` patterns MUST stay accepted (fresh containers, Send reads, non-escaping Ptr/IO, generic TParam).
+  // 5. Adversarial R2 regressions: multi-!Send tuple/match destructuring, loop back-edge,
+  //    wrapped shared Mutex, escaped `let mut` closure cell, `spawn` `move` of outer `let mut`,
+  //    and repeatable closure moving outer `!Send`.
+  let h1_tuple_dup =
+    #|fn dup() -> (Bytes, Bytes) { let t = Bytes::new(8); (t, t) }
+    #|pub fn f(w : World) -> Unit {
+    #|  let (a, b) = dup()
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let y = move b; y[0] = (1).to_byte() })
+    #|    let _ = a[0]
+    #|  })
+    #|}
+  let (h1_ok, h1_js, _) = check_one(h1_tuple_dup)
+  assert_true(!h1_ok && h1_js.contains("E_NOT_SEND"), h1_js)
+
+  let h2_match_dup =
+    #|enum PairE { Two(Bytes, Bytes) }
+    #|fn dup() -> PairE { let t = Bytes::new(8); PairE::Two(t, t) }
+    #|pub fn f(w : World) -> Unit {
+    #|  match dup() {
+    #|    Two(x, y) => {
+    #|      scope(w, fn(s : Scope) -> Unit {
+    #|        spawn(s, fn() -> Unit { let z = move y; z[0] = (1).to_byte() })
+    #|        let _ = x[0]
+    #|      })
+    #|    }
+    #|  }
+    #|}
+  let (h2_ok, h2_js, _) = check_one(h2_match_dup)
+  assert_true(!h2_ok && h2_js.contains("E_NOT_SEND"), h2_js)
+
+  let h14c_loop_backedge =
+    #|pub fn f(w : World) -> Unit {
+    #|  let keep : Array[Bytes] = []
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    let mut b = Bytes::new(8)
+    #|    let mut i = 0
+    #|    while i < 2 {
+    #|      if i == 1 {
+    #|        let t = move b
+    #|        spawn(s, fn() -> Unit { let z = move t; z[0] = (1).to_byte() })
+    #|        b = Bytes::new(1)
+    #|      } else {
+    #|        keep.push(b)
+    #|      }
+    #|      i = i + 1
+    #|    }
+    #|  })
+    #|  ignore(keep)
+    #|}
+  let (h14_ok, h14_js, _) = check_one(h14c_loop_backedge)
+  assert_true(!h14_ok && h14_js.contains("E_NOT_SEND"), h14_js)
+
+  let h5_block_mutex =
+    #|fn take(m : Mutex[Array[Bytes]]) -> Bytes { let v = m.lock(); let b = v[0]; m.unlock(v); b }
+    #|pub fn f(w : World) -> Unit {
+    #|  let m : Mutex[Array[Bytes]] = Mutex::new([Bytes::new(8)])
+    #|  let b = take({ m })
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move b; z[0] = (1).to_byte() })
+    #|    let _ = take(m)[0]
+    #|  })
+    #|}
+  let (h5_ok, h5_js, _) = check_one(h5_block_mutex)
+  assert_true(!h5_ok && h5_js.contains("E_NOT_SEND"), h5_js)
+
+  let h6_some_mutex =
+    #|fn take(o : Option[Mutex[Array[Bytes]]]) -> Bytes {
+    #|  match o { Some(m) => { let v = m.lock(); let b = v[0]; m.unlock(v); b } None => Bytes::new(1) }
+    #|}
+    #|pub fn f(w : World) -> Unit {
+    #|  let m : Mutex[Array[Bytes]] = Mutex::new([Bytes::new(8)])
+    #|  let b = take(Some(m))
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move b; z[0] = (1).to_byte() })
+    #|    let _ = take(Some(m))[0]
+    #|  })
+    #|}
+  let (h6_ok, h6_js, _) = check_one(h6_some_mutex)
+  assert_true(!h6_ok && h6_js.contains("E_NOT_SEND"), h6_js)
+
+  let h17_mut_cell_closure =
+    #|pub fn f(w : World) -> Unit {
+    #|  let mut b = Bytes::new(1)
+    #|  let g = fn() -> Bytes { b }
+    #|  b = Bytes::new(8)
+    #|  let t = move b
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move t; z[0] = (1).to_byte() })
+    #|    let _ = g()[0]
+    #|  })
+    #|}
+  let (h17_ok, h17_js, _) = check_one(h17_mut_cell_closure)
+  assert_true(!h17_ok && h17_js.contains("E_NOT_SEND"), h17_js)
+
+  let pre_spawn_move_mut =
+    #|pub fn f(w : World) -> Unit {
+    #|  let mut b = Bytes::new(8)
+    #|  scope(w, fn(s : Scope) -> Unit {
+    #|    spawn(s, fn() -> Unit { let z = move b; z[0] = (1).to_byte() })
+    #|    b = Bytes::new(1)
+    #|  })
+    #|}
+  let (pm_ok, pm_js, _) = check_one(pre_spawn_move_mut)
+  assert_true(!pm_ok && pm_js.contains("E_NOT_SEND"), pm_js)
+
+  let repeatable_clo_move =
+    #|pub fn f(w : World) -> Unit {
+    #|  let b = Bytes::new(8)
+    #|  let run = fn() -> Unit {
+    #|    let t = move b
+    #|    scope(w, fn(s : Scope) -> Unit {
+    #|      spawn(s, fn() -> Unit { let z = move t; z[0] = (1).to_byte() })
+    #|    })
+    #|  }
+    #|  run(); run()
+    #|}
+  let (rc_ok, rc_js, _) = check_one(repeatable_clo_move)
+  assert_true(!rc_ok && rc_js.contains("E_NOT_SEND"), rc_js)
+
+  // 6. Valid unique `move` patterns MUST stay accepted (fresh containers, Send reads, non-escaping Ptr/IO, generic TParam, single-!Send tuple).
   let ok_unique =
     #|struct Boxed { mut count : Int, buf : Bytes }
     #|struct Opaque { fd : Ptr }
     #|fn read_tag(o : Opaque) -> Int { let _ = ptr_is_null(o.fd); 1 }
     #|fn forward_send[T](ch : Channel[T], v : T) -> Bool { ch.send(move v) }
+    #|fn make_pair() -> (Bytes, Int) { (Bytes::new(4), 7) }
     #|pub fn f(w : World) -> Int {
     #|  let a : Array[Int] = [1, 2, 3]
     #|  a.push(4)
@@ -987,7 +1108,8 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
     #|  let x = a[0]
     #|  let b = Bytes::new(8)
     #|  b[0] = b'A'
-    #|  let bx = Boxed::{ count: n + x, buf: move b }
+    #|  let (pb, pk) = make_pair()
+    #|  let bx = Boxed::{ count: n + x + pk, buf: move b }
     #|  bx.count = bx.count + 1
     #|  let o = Opaque::{ fd: ptr_null() }
     #|  let tag = read_tag(o)
@@ -998,7 +1120,8 @@ test "issue503: move uniqueness soundness (aliasing rejects, EMove non-ident, va
     #|      let xs = move a
     #|      let box2 = move bx
     #|      let o2 = move o
-    #|      xs.push(box2.count + (if ptr_is_null(o2.fd) { 1 } else { 0 }))
+    #|      let p2 = move pb
+    #|      xs.push(box2.count + p2.length() + (if ptr_is_null(o2.fd) { 1 } else { 0 }))
     #|    })
     #|  })
     #|  tag

@@ -541,6 +541,8 @@ pub struct VarBinding {
   init_end_col : Int
   mut is_unique : Bool
   mut is_send_clo : Bool
+  mut is_escaped : Bool
+  repeat_depth : Int
 }
 
 ///|
@@ -595,6 +597,8 @@ pub struct Env {
   mut children_all_fresh : Bool
   mut pat_bind_fresh : Bool
   mut branch_depth : Int
+  mut uniq_repeat_depth : Int
+  mut next_clo_once : Bool
 }
 
 ///|
@@ -974,6 +978,8 @@ fn env_new(ret_ty : Ty, type_params : Array[String]) -> Env {
     children_all_fresh: true,
     pat_bind_fresh: false,
     branch_depth: 0,
+    uniq_repeat_depth: 0,
+    next_clo_once: false,
   }
 }
 
@@ -1146,6 +1152,8 @@ fn env_define_line(
     init_end_col: -1,
     is_unique: false,
     is_send_clo: false,
+    is_escaped: false,
+    repeat_depth: env.uniq_repeat_depth,
   })
   match ty {
     TWorld => env.has_world = true
@@ -1193,6 +1201,8 @@ fn env_define_param(
     init_end_col: -1,
     is_unique: false,
     is_send_clo: false,
+    is_escaped: false,
+    repeat_depth: env.uniq_repeat_depth,
   })
   match ty {
     TWorld => env.has_world = true
@@ -1224,6 +1234,8 @@ fn env_define_param_at(
     init_end_col: -1,
     is_unique: false,
     is_send_clo: false,
+    is_escaped: false,
+    repeat_depth: env.uniq_repeat_depth,
   })
   match ty {
     TWorld => env.has_world = true
@@ -1258,6 +1270,8 @@ fn env_update_closure_param_ty(
             init_end_col: b.init_end_col,
             is_unique: b.is_unique,
             is_send_clo: b.is_send_clo,
+            is_escaped: b.is_escaped,
+            repeat_depth: b.repeat_depth,
           })
         }
         return
@@ -1316,6 +1330,8 @@ fn env_define_let(
     init_end_col: init_end_col,
     is_unique: false,
     is_send_clo: false,
+    is_escaped: false,
+    repeat_depth: env.uniq_repeat_depth,
   })
   match ty {
     TWorld => env.has_world = true
@@ -11293,11 +11309,16 @@ fn bind_pattern(
               "match the tuple pattern length to `" + ty_to_string(scrut_ty) + "`",
             )
           }
+          let saved_pbf = env.pat_bind_fresh
+          if env.track_unique && env.pat_bind_fresh && uniq_tys_non_send_count(tc, elems) > 1 {
+            env.pat_bind_fresh = false
+          }
           let mut i = 0
           while i < sub.length() && i < elems.length() {
             bind_pattern(tc, env, sub[i], elems[i])
             i = i + 1
           }
+          env.pat_bind_fresh = saved_pbf
         }
         TUnit =>
           if sub.length() != 0 {
@@ -11507,12 +11528,22 @@ fn bind_pattern(
                         "match the pattern count to variant `" + vname + "`",
                       )
                     }
+                    let sub_tys : Array[Ty] = []
                     let mut fi = 0
                     while fi < sub.length() && fi < v.field_tys.length() {
-                      let fty = subst_ty(v.field_tys[fi], subst)
-                      bind_pattern(tc, env, sub[fi], fty)
+                      sub_tys.push(subst_ty(v.field_tys[fi], subst))
                       fi = fi + 1
                     }
+                    let saved_pbf = env.pat_bind_fresh
+                    if env.track_unique && env.pat_bind_fresh && uniq_tys_non_send_count(tc, sub_tys) > 1 {
+                      env.pat_bind_fresh = false
+                    }
+                    fi = 0
+                    while fi < sub_tys.length() {
+                      bind_pattern(tc, env, sub[fi], sub_tys[fi])
+                      fi = fi + 1
+                    }
+                    env.pat_bind_fresh = saved_pbf
                     break
                   }
                   vi = vi + 1
@@ -13291,6 +13322,8 @@ fn infer_refine_binding(tc : TypeChecker, env : Env, name : String, new_ty : Ty)
             init_end_col: b.init_end_col,
             is_unique: b.is_unique,
             is_send_clo: b.is_send_clo,
+            is_escaped: b.is_escaped,
+            repeat_depth: b.repeat_depth,
           })
           if tc.record_types {
             qt_refine_let(tc, env, b.decl_span, b.init_span, new_ty)
@@ -14560,11 +14593,13 @@ fn check_stmt(
                 "add a type annotation `let (...) : (...) = ...` or annotate the polymorphic element",
               )
             }
+            let tuple_elem_fresh = init_fresh &&
+              (!env.track_unique || uniq_tys_non_send_count(tc, elem_tys) <= 1)
             let mut ni = 0
             while ni < names.length() {
               if names[ni] != "_" {
                 env_define_line(env, names[ni], elem_tys[ni], false, sp.line)
-                if env.track_unique && init_fresh {
+                if env.track_unique && tuple_elem_fresh {
                   env_set_unique(env, names[ni], true)
                 }
                 if tc.record_types {
@@ -14636,10 +14671,10 @@ fn check_stmt(
               let rty = check_expr(tc, env, rhs, if is_pending { None } else { Some(b.ty) })
               if env.track_unique {
                 let r_fresh = env.last_expr_fresh
-                b.is_unique = if env.branch_depth == 0 && env.in_loop_depth == 0 {
+                b.is_unique = if !b.is_escaped && env.branch_depth == 0 && env.uniq_repeat_depth == b.repeat_depth {
                   r_fresh
                 } else {
-                  b.is_unique && r_fresh
+                  !b.is_escaped && b.is_unique && r_fresh
                 }
               }
               if !ty_compat(b.ty, rty) {
@@ -15378,6 +15413,7 @@ fn check_stmt(
       // directly in it are rejected (loops nested inside it count from 0).
       let cond_outer_depth = env.in_loop_depth
       env.in_loop_depth = 0
+      env.uniq_repeat_depth = env.uniq_repeat_depth + 1
       let cty = check_cond_with_bindings(tc, env, cond)
       env.in_loop_depth = cond_outer_depth
       if !ty_compat(TBool, cty) {
@@ -15393,6 +15429,7 @@ fn check_stmt(
       }
       env.in_loop_depth = env.in_loop_depth + 1
       let _ = check_stmts_ex(tc, env, body, None, false)
+      env.uniq_repeat_depth = env.uniq_repeat_depth - 1
       env.in_loop_depth = env.in_loop_depth - 1
       env_pop(env)
       TUnit
@@ -15424,9 +15461,11 @@ fn check_stmt(
       let saved_loop_depth = env.in_loop_depth
       env.in_bench_loop = true
       env.in_loop_depth = 0
+      env.uniq_repeat_depth = env.uniq_repeat_depth + 1
       env_push(env)
       let _ = check_stmts_ex(tc, env, body, None, false)
       env_pop(env)
+      env.uniq_repeat_depth = env.uniq_repeat_depth - 1
       env.in_bench_loop = saved_in_bench_loop
       env.in_loop_depth = saved_loop_depth
       TUnit
@@ -15438,6 +15477,7 @@ fn check_stmt(
       let _ = check_stmt(tc, env, init_s, None)
       let for_outer_depth = env.in_loop_depth
       env.in_loop_depth = 0
+      env.uniq_repeat_depth = env.uniq_repeat_depth + 1
       let cty = check_expr(tc, env, cond, Some(TBool))
       if !ty_compat(TBool, cty) {
         tc_err(
@@ -15454,6 +15494,7 @@ fn check_stmt(
       env.in_loop_depth = for_outer_depth
       env.in_loop_depth = env.in_loop_depth + 1
       let _ = check_stmts_ex(tc, env, body, None, false)
+      env.uniq_repeat_depth = env.uniq_repeat_depth - 1
       env.in_loop_depth = env.in_loop_depth - 1
       env_pop(env)
       TUnit
@@ -15498,7 +15539,9 @@ fn check_stmt(
         qt_record_binding(tc, env, sp, "for_range", 0, vname, loop_var_ty)
       }
       env.in_loop_depth = env.in_loop_depth + 1
+      env.uniq_repeat_depth = env.uniq_repeat_depth + 1
       let _ = check_stmts_ex(tc, env, body, None, false)
+      env.uniq_repeat_depth = env.uniq_repeat_depth - 1
       env.in_loop_depth = env.in_loop_depth - 1
       env_pop(env)
       TUnit
@@ -15545,7 +15588,9 @@ fn check_stmt(
         qt_record_binding(tc, env, sp, "for_in", vidx, vname, elem_ty)
       }
       env.in_loop_depth = env.in_loop_depth + 1
+      env.uniq_repeat_depth = env.uniq_repeat_depth + 1
       let _ = check_stmts_ex(tc, env, body, None, false)
+      env.uniq_repeat_depth = env.uniq_repeat_depth - 1
       env.in_loop_depth = env.in_loop_depth - 1
       env_pop(env)
       TUnit
@@ -19621,6 +19666,8 @@ fn make_default_arg_env(
         init_end_col: 0,
         is_unique: false,
         is_send_clo: false,
+        is_escaped: false,
+        repeat_depth: 0,
       },
     )
     j = j + 1
@@ -19698,6 +19745,8 @@ fn make_default_arg_env(
     children_all_fresh: true,
     pat_bind_fresh: false,
     branch_depth: 0,
+    uniq_repeat_depth: 0,
+    next_clo_once: false,
   }
 }
 
@@ -25173,7 +25222,7 @@ fn check_method_call(
           if move_ident_name.length() > 0 {
             match env_lookup(env, move_ident_name) {
               Some(mb) => {
-                move_was_unique = mb.is_unique
+                move_was_unique = mb.is_unique && mb.repeat_depth >= env.uniq_repeat_depth
                 move_was_send_clo = mb.is_send_clo
               }
               None => ()
@@ -27519,30 +27568,16 @@ fn uniq_call_preserves_arg(
 }
 
 ///|
-fn uniq_expr_has_shared_sync(tc : TypeChecker, env : Env, e : Expr) -> Bool {
-  match e {
-    ENamedArg(_, _, inner, _) => uniq_expr_has_shared_sync(tc, env, inner)
-    EMove(_, _) => false
-    EIdent(name, _) =>
-      match env_lookup(env, name) {
-        Some(b) => is_send_ty(tc, b.ty, []) && !ty_is_pure_immut_send(tc, b.ty, [])
-        None => false
-      }
-    EField(inner, _, _) | EIndex(inner, _, _) => uniq_expr_has_shared_sync(tc, env, inner)
-    _ => false
-  }
-}
-
-///|
-fn uniq_args_no_shared_sync(tc : TypeChecker, env : Env, args : Array[Expr]) -> Bool {
+fn uniq_tys_non_send_count(tc : TypeChecker, tys : Array[Ty]) -> Int {
+  let mut cnt = 0
   let mut i = 0
-  while i < args.length() {
-    if uniq_expr_has_shared_sync(tc, env, args[i]) {
-      return false
+  while i < tys.length() {
+    if !is_send_ty(tc, tys[i], []) {
+      cnt = cnt + 1
     }
     i = i + 1
   }
-  true
+  cnt
 }
 
 ///|
@@ -27586,11 +27621,11 @@ fn uniq_call_returns_fresh(
   ret_ty : Ty,
   children_fresh : Bool,
 ) -> Bool {
-  if is_send_ty(tc, ret_ty, []) {
+  if ty_is_pure_immut_send(tc, ret_ty, []) {
     return true
   }
   if children_fresh {
-    return uniq_args_no_shared_sync(tc, env, args)
+    return true
   }
   // Allow top-level factory functions taking an opaque OS/FFI handle (e.g. `tls_accept(world, listener)`)
   // to return a distinct fresh non-closure handle type (e.g. `Result[TlsConn, String]`).
@@ -27674,7 +27709,7 @@ fn check_expr(
       EMove(EIdent(mn, _), _) =>
         match env_lookup(env, mn) {
           Some(mb) => {
-            u_move_was_u = mb.is_unique
+            u_move_was_u = mb.is_unique && mb.repeat_depth >= env.uniq_repeat_depth
             u_move_was_sc = mb.is_send_clo
           }
           None => ()
@@ -27695,15 +27730,17 @@ fn check_expr(
         while ci < caps.length() {
           match env_lookup(env, caps[ci].name) {
             Some(cb) => {
+              cb.is_escaped = true
               let cap_send = !cb.is_mut && (is_send_ty(tc, cb.ty, []) || cb.is_send_clo)
-              if !(!cb.is_mut && ty_is_pure_immut_send(tc, cb.ty, [])) {
+              let cap_pure_send = !cb.is_mut && ty_is_pure_immut_send(tc, cb.ty, [])
+              if !cap_pure_send {
                 u_clo_pure_send = false
+                if !(caps[ci].is_moved && !cb.is_mut && cb.is_unique && cb.repeat_depth >= env.uniq_repeat_depth) {
+                  u_clo_all_owned = false
+                }
               }
               if !cap_send {
                 u_clo_all_send = false
-                if !(caps[ci].is_moved && cb.is_unique) {
-                  u_clo_all_owned = false
-                }
               }
               if !caps[ci].is_moved {
                 u_clo_nonmoved.push(caps[ci].name)
@@ -27806,21 +27843,21 @@ fn check_expr(
             env.last_expr_pure_send_clo = is_top_fn
           }
         }
-        env.last_expr_fresh = is_send_ty(tc, ty, [])
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
       }
       EMove(_, _) => {
         env.last_expr_send_clo = u_move_was_sc
-        env.last_expr_fresh = u_move_was_u || u_move_was_sc || is_send_ty(tc, ty, [])
+        env.last_expr_fresh = u_move_was_u || u_move_was_sc || ty_is_pure_immut_send(tc, ty, [])
       }
       EField(_, _, _) => {
-        let send_f = is_send_ty(tc, ty, [])
+        let send_f = ty_is_pure_immut_send(tc, ty, [])
         if send_f {
           uniq_restore_ident(env, u_saved_name, u_saved_u)
         }
         env.last_expr_fresh = send_f
       }
       EIndex(obj, _, _) => {
-        let send_e = is_send_ty(tc, ty, [])
+        let send_e = ty_is_pure_immut_send(tc, ty, [])
         if send_e {
           uniq_restore_ident(env, u_saved_name, u_saved_u)
         } else {
@@ -27831,7 +27868,7 @@ fn check_expr(
         }
         env.last_expr_fresh = send_e
       }
-      EMethodCall(obj, mname, args, _) => {
+      EMethodCall(_, mname, args, _) => {
         if u_saved_name.length() > 0 && u_saved_u {
           match env_lookup(env, u_saved_name) {
             Some(rb) =>
@@ -27848,20 +27885,18 @@ fn check_expr(
           mname == "remove" || mname == "swap_remove" || mname == "lock"
         let copy_m = mname == "copy" || mname == "slice" || mname == "to_array" ||
           mname == "values" || mname == "clone"
-        env.last_expr_fresh = if is_send_ty(tc, ty, []) {
+        env.last_expr_fresh = if ty_is_pure_immut_send(tc, ty, []) {
           true
         } else if non_fresh_m {
           false
         } else if copy_m {
           match ty {
             TBytes | TStringBuilder => true
-            TArray(et) | TFixedArray(et) | TMap(_, et) => is_send_ty(tc, et, [])
+            TArray(et) | TFixedArray(et) | TMap(_, et) => ty_is_pure_immut_send(tc, et, [])
             _ => false
           }
         } else {
-          u_children_fresh &&
-          !uniq_expr_has_shared_sync(tc, env, obj) &&
-          uniq_args_no_shared_sync(tc, env, args)
+          u_children_fresh
         }
       }
       ECall(callee, args, _) => {
@@ -27895,7 +27930,7 @@ fn check_expr(
           _ => false
         }
         env.last_expr_fresh = if is_ctor_call {
-          is_send_ty(tc, ty, []) || u_children_fresh
+          ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
         } else {
           uniq_call_returns_fresh(tc, env, callee, args, ty, u_children_fresh)
         }
@@ -27918,11 +27953,11 @@ fn check_expr(
         env.last_expr_fresh = u_clo_all_owned
       }
       EArrayLit(_, _) | ETuple(_, _) | EStructLit(_, _, _, _) | EDotVariant(_, _, _) =>
-        env.last_expr_fresh = is_send_ty(tc, ty, []) || u_children_fresh
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, []) || u_children_fresh
       EBlock(_, _) | EIf(_, _, _, _) | EMatch(_, _, _) => ()
       EPath(_, _, _) => {
         env.last_expr_pure_send_clo = match ty { TFn(_, _) => true; _ => false }
-        env.last_expr_fresh = is_send_ty(tc, ty, [])
+        env.last_expr_fresh = ty_is_pure_immut_send(tc, ty, [])
       }
       _ => env.last_expr_fresh = true
     }
@@ -32255,6 +32290,9 @@ fn check_expr_inner(
       let saved_inferred_ret = env.inferred_ret
       let saved_closure_floor = env.closure_scope_floor
       let saved_loop_depth = env.in_loop_depth
+      let saved_repeat_depth = env.uniq_repeat_depth
+      let is_once_clo = env.next_clo_once
+      env.next_clo_once = false
       let saved_in_bench_top = env.in_bench_top
       let saved_in_bench_loop = env.in_bench_loop
       let saved_in_def_expr = env.in_default_expr
@@ -32265,6 +32303,9 @@ fn check_expr_inner(
       env.inferred_ret = None
       env.closure_scope_floor = env.scopes.length()
       env.in_loop_depth = 0
+      if !is_once_clo {
+        env.uniq_repeat_depth = env.uniq_repeat_depth + 1
+      }
       env.in_bench_top = false
       env.in_bench_loop = false
       env.in_default_expr = false
@@ -32383,6 +32424,7 @@ fn check_expr_inner(
       }
       env.closure_scope_floor = saved_closure_floor
       env.in_loop_depth = saved_loop_depth
+      env.uniq_repeat_depth = saved_repeat_depth
       env.in_bench_top = saved_in_bench_top
       env.in_bench_loop = saved_in_bench_loop
       env.in_default_expr = saved_in_def_expr
@@ -32513,7 +32555,9 @@ fn check_expr_inner(
           "pass `world : World` to `scope(world, fn(s : Scope) -> Unit { ... })`",
         )
       }
+      env.next_clo_once = true
       let _ = check_expr(tc, env, f_expr, Some(TFn([TScope], TUnit)))
+      env.next_clo_once = false
       TUnit
     }
     ESpawn(s_expr, f_expr, sp) => {
@@ -32555,20 +32599,6 @@ fn check_expr_inner(
                 if (cls == CROSS_HANDLE || cap.is_moved) &&
                   check_cross_class(tc, cls, b.ty, cap.span, "cannot capture `" + cap.name + "` inside `spawn`") {
                   ()
-                } else if cap.is_moved {
-                  // Linear ownership transfer into spawned thread requires either `Send`
-                  // (or a provably Send-only closure) or provably unique local ownership.
-                  if !is_send_ty(tc, b.ty, []) && !b.is_send_clo && !b.is_unique {
-                    tc_err(
-                      tc,
-                      cap.span,
-                      "E_NOT_SEND",
-                      "cannot move non-Send value `" + cap.name + "` into `spawn`: value may be aliased",
-                      "uniquely owned value or Send",
-                      ty_to_string(b.ty),
-                      "convert to a `Send` type (e.g. `ImmBytes`/`ImmArray`), wrap in `Mutex::new(...)`, or move a freshly created unaliased local",
-                    )
-                  }
                 } else if b.is_mut {
                   tc_err(
                     tc,
@@ -32602,6 +32632,21 @@ fn check_expr_inner(
                       replacement: ")",
                       applicability: "maybe",
                     })
+                  }
+                } else if cap.is_moved {
+                  // Linear ownership transfer into spawned thread requires either `Send`
+                  // (or a Send-only closure) or uniquely owned local at the same loop/closure depth.
+                  if !is_send_ty(tc, b.ty, []) && !b.is_send_clo &&
+                    !(b.is_unique && b.repeat_depth >= env.uniq_repeat_depth) {
+                    tc_err(
+                      tc,
+                      cap.span,
+                      "E_NOT_SEND",
+                      "cannot move non-Send value `" + cap.name + "` into `spawn`: value may be aliased",
+                      "uniquely owned value or Send",
+                      ty_to_string(b.ty),
+                      "convert to a `Send` type (e.g. `ImmBytes`/`ImmArray`), wrap in `Mutex::new(...)`, or move a freshly created unaliased local",
+                    )
                   }
                 } else if !is_send_ty(tc, b.ty, []) {
                   tc_err(
@@ -32655,7 +32700,8 @@ fn check_expr_inner(
               EMove(EIdent(fname, fsp), _) =>
                 match env_lookup(env, fname) {
                   Some(fb) =>
-                    if !is_send_ty(tc, fb.ty, []) && !fb.is_send_clo && !fb.is_unique {
+                    if !is_send_ty(tc, fb.ty, []) && !fb.is_send_clo &&
+                      !(fb.is_unique && fb.repeat_depth >= env.uniq_repeat_depth) {
                       tc_err(
                         tc,
                         fsp,
@@ -32689,7 +32735,9 @@ fn check_expr_inner(
           }
         }
       }
+      env.next_clo_once = true
       let _ = check_expr(tc, env, f_expr, Some(TFn([], TUnit)))
+      env.next_clo_once = false
       TUnit
     }
     EAs(inner, target, sp) => {
