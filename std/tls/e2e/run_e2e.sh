@@ -43,13 +43,15 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 "$PIONC" build -o "$TMP/tls_e2e" "$HERE"
 
 cat > "$TMP/server.py" <<'PYEOF'
-import json, socket, ssl, sys
+import json, socket, ssl, sys, threading, time
 cert, key, maxver, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 if maxver == "1.2":
     ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+LONG_ALPN = "p" + ("a" * 254)
+ctx.set_alpn_protocols([LONG_ALPN, "http/1.1"])
 seen = {"sni": ""}
 def on_sni(sslobj, name, c):
     seen["sni"] = name or ""
@@ -61,8 +63,55 @@ srv.listen(8)
 # Only a failure path waits this long: a client that died early sends no more
 # connections, and the server must not block the run forever.
 srv.settimeout(60)
-print(srv.getsockname()[1], flush=True)
+stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+stall_srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+stall_srv.bind(("127.0.0.1", 0))
+stall_srv.listen(8)
+stall_srv.settimeout(60)
+stall_workers = []
+def drain_slow(s):
+    try:
+        s.settimeout(5.0)
+        while True:
+            got = 0
+            while got < 65536:
+                chunk = s.recv(65536 - got)
+                if not chunk:
+                    return
+                got += len(chunk)
+            time.sleep(0.006)
+    except (ssl.SSLError, OSError):
+        pass
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+def serve_stall():
+    for _ in range(5):
+        try:
+            c, _ = stall_srv.accept()
+        except OSError:
+            break
+        try:
+            c.settimeout(10)
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s = ctx.wrap_socket(c, server_side=True)
+            wt = threading.Thread(target=drain_slow, args=(s,), daemon=True)
+            wt.start()
+            stall_workers.append(wt)
+        except (ssl.SSLError, OSError):
+            try:
+                c.close()
+            except OSError:
+                pass
+stall_t = threading.Thread(target=serve_stall, daemon=True)
+stall_t.start()
+print("%d %d" % (srv.getsockname()[1], stall_srv.getsockname()[1]), flush=True)
 handshake_failures = 0
+badchunk_waited = False
 for _ in range(count):
     try:
         raw, _ = srv.accept()
@@ -102,34 +151,103 @@ for _ in range(count):
             clen = int(v.strip())
     while len(body) < clen:
         body += s.recv(65536)
+    if path == "/gate":
+        # Block until client explicitly releases after observing Timeout (zero sleep race).
+        buf = b""
+        while b"\n" not in buf:
+            ch = s.recv(64)
+            if not ch:
+                break
+            buf += ch
+        out = b"gated-ok"
+        s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(out) + out)
+        # Send TLS close_notify while keeping TCP open until client closes so client verifies sticky Eof.
+        s.settimeout(0.05)
+        try:
+            s.unwrap()
+        except (ssl.SSLError, OSError):
+            pass
+        socket.socket.settimeout(s, 3.0)
+        try:
+            while socket.socket.recv(s, 64):
+                pass
+        except OSError:
+            pass
+        s.close()
+        continue
+    if path == "/chunked":
+        s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        # 32 x 1024-byte chunks each containing blank lines (\r\n\r\n) to exercise O(N) streaming framing.
+        unit = b"abcd\r\n\r\n" * 128
+        hdr = ("%x\r\n" % len(unit)).encode()
+        for _ in range(32):
+            s.sendall(hdr + unit + b"\r\n")
+        s.sendall(b"0\r\nX-Trailer: ok\r\n\r\n")
+        try:
+            s.unwrap()
+        except (ssl.SSLError, OSError):
+            pass
+        s.close()
+        continue
+    if path == "/trunc":
+        # Send a truncated raw TLS record header + 5 bytes and close TCP without close_notify.
+        try:
+            socket.socket.sendall(s, b"\x17\x03\x03\x00\x20\xaa\xaa\xaa\xaa\xaa")
+        except OSError:
+            pass
+        socket.socket.close(s)
+        continue
+    if path == "/badchunk":
+        # Send malformed chunked response and keep TCP open 4s: client must close first
+        # without waiting for server EOF (socket.timeout means client waited for EOF).
+        try:
+            s.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+            s.settimeout(4.0)
+            while s.recv(64):
+                pass
+        except socket.timeout:
+            badchunk_waited = True
+            print("server: /badchunk client waited for EOF!", flush=True)
+        except (ssl.SSLError, OSError):
+            pass
+        s.close()
+        continue
     if path == "/echo" and method == "POST":
         out = body
     else:
-        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0]}).encode()
+        out = json.dumps({"version": s.version(), "sni": seen["sni"], "cipher": s.cipher()[0], "alpn": s.selected_alpn_protocol() or ""}).encode()
     s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(out) + out)
     try:
         s.unwrap()
     except (ssl.SSLError, OSError):
         pass
     s.close()
-print("server: done, handshake_failures=%d" % handshake_failures, flush=True)
-sys.exit(0 if handshake_failures == 2 else 1)
+stall_t.join(timeout=2)
+for wt in stall_workers:
+    wt.join(timeout=2)
+try:
+    stall_srv.close()
+except OSError:
+    pass
+print("server: done, handshake_failures=%d badchunk_waited=%s" % (handshake_failures, badchunk_waited), flush=True)
+sys.exit(0 if (handshake_failures == 2 and not badchunk_waited) else 1)
 PYEOF
 
 echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
 for VER in $TLS_VERSIONS; do
   echo "=== std/tls e2e: server max TLS $VER ==="
   rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 6; echo $? > "$TMP/server.rc"; } | {
-    if read PORT && [ -n "$PORT" ]; then
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
+    if read PORT STALL_PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
+      STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
       if command -v cygpath >/dev/null 2>&1; then
         CERT_ENV="$(cygpath -w "$TMP/cert.pem")"
       else
         CERT_ENV="$TMP/cert.pem"
       fi
       set +e
-      SSL_CERT_FILE="$CERT_ENV" "$TMP/tls_e2e" "$PORT" "TLSv$VER"
+      SSL_CERT_FILE="$CERT_ENV" "$TMP/tls_e2e" "$PORT" "TLSv$VER" "$STALL_PORT"
       echo $? > "$TMP/client.rc"
       set -e
     else
@@ -293,11 +411,12 @@ if [ "$(uname -s)" = Darwin ]; then
     codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
     VER="${TLS_VERSIONS%% *}"
     rm -f "$TMP/server.rc" "$TMP/client.rc"
-    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 6; echo $? > "$TMP/server.rc"; } | {
-      if read PORT && [ -n "$PORT" ]; then
+    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
+      if read PORT STALL_PORT && [ -n "$PORT" ]; then
         PORT="$(printf '%s' "$PORT" | tr -d '\r')"
+        STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
         set +e
-        SIMCTL_CHILD_SSL_CERT_FILE="$TMP/cert.pem" xcrun simctl spawn "${PION_TLS_IOS_SIM_DEVICE:-booted}" "$TMP/tls_e2e_ios_sim_arm64" "$PORT" "TLSv$VER"
+        SIMCTL_CHILD_SSL_CERT_FILE="$TMP/cert.pem" xcrun simctl spawn "${PION_TLS_IOS_SIM_DEVICE:-booted}" "$TMP/tls_e2e_ios_sim_arm64" "$PORT" "TLSv$VER" "$STALL_PORT"
         echo $? > "$TMP/client.rc"
         set -e
       fi

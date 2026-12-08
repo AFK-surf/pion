@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #if !TARGET_OS_IPHONE
@@ -584,12 +586,120 @@ typedef struct {
   char protocol[32];
   char cipher[64];
   char peer_sni[256];
+  char alpn[256];
+  int32_t read_timeout_ms;
+  int32_t write_timeout_ms;
+  uint8_t *rx_buf;
+  size_t rx_off;
+  size_t rx_len;
+  size_t rx_cap;
+  int rx_pending;
+  int rx_err;
+  char rx_err_msg[256];
+  int tx_inflight;
   int has_relay;
   int owns_user_fd;
   FdRelay *relay;
   char *host_copy;
   char *ca_copy;
+  char *alpn_csv_copy;
 } PionMacConn;
+
+static int64_t mac_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int mac_cond_wait_ms(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t rem_ms) {
+  if (rem_ms <= 0) {
+    return ETIMEDOUT;
+  }
+  struct timespec rel;
+  rel.tv_sec = (time_t)(rem_ms / 1000LL);
+  rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
+  return pthread_cond_timedwait_relative_np(cv, mu, &rel);
+}
+
+static int validate_alpn_csv(const char *csv, char *err_buf, int32_t err_cap) {
+  if (!csv || !csv[0]) {
+    return 0;
+  }
+  const char *p = csv;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    if (len == 0 || len > 255) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol entry (must be 1..255 bytes)");
+      return -1;
+    }
+    for (size_t i = 0; i < len; i++) {
+      if ((unsigned char)p[i] > 0x7f) {
+        set_err(err_buf, err_cap, "invalid ALPN protocol entry (must be ASCII)");
+        return -1;
+      }
+    }
+    if (!comma) {
+      break;
+    }
+    p = comma + 1;
+    if (!*p) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol list: trailing comma");
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static void add_alpn_csv(sec_protocol_options_t sec_opts, const char *csv) {
+  if (!csv || !csv[0]) {
+    return;
+  }
+  const char *p = csv;
+  while (*p) {
+    const char *comma = strchr(p, ',');
+    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+    if (len > 0 && len <= 255) {
+      char tok[256];
+      memcpy(tok, p, len);
+      tok[len] = '\0';
+      sec_protocol_options_add_tls_application_protocol(sec_opts, tok);
+    }
+    if (!comma) {
+      break;
+    }
+    p = comma + 1;
+  }
+}
+
+static int mac_rx_append_locked(PionMacConn *c, const uint8_t *data, size_t len) {
+  if (len == 0) {
+    return 1;
+  }
+  size_t unread = c->rx_len - c->rx_off;
+  if (c->rx_off > 0) {
+    if (unread > 0) {
+      memmove(c->rx_buf, c->rx_buf + c->rx_off, unread);
+    }
+    c->rx_off = 0;
+    c->rx_len = unread;
+  }
+  if (c->rx_len + len > c->rx_cap) {
+    size_t ncap = c->rx_cap ? c->rx_cap * 2 : 32768;
+    while (ncap < c->rx_len + len) {
+      ncap *= 2;
+    }
+    uint8_t *p = (uint8_t *)realloc(c->rx_buf, ncap);
+    if (!p) {
+      return 0;
+    }
+    c->rx_buf = p;
+    c->rx_cap = ncap;
+  }
+  memcpy(c->rx_buf + c->rx_len, data, len);
+  c->rx_len += len;
+  return 1;
+}
 
 static void *relay_thread_main(void *arg) {
   FdRelay *r = (FdRelay *)arg;
@@ -743,8 +853,10 @@ static void populate_tls_metadata(PionMacConn *c) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
   const char *sni = sec_protocol_metadata_get_server_name(sec_meta);
+  const char *alpn = sec_protocol_metadata_get_negotiated_protocol(sec_meta);
 #pragma clang diagnostic pop
   copy_cstr(sni ? sni : "", c->peer_sni, (int32_t)sizeof(c->peer_sni));
+  copy_cstr(alpn ? alpn : "", c->alpn, (int32_t)sizeof(c->alpn));
   sec_release(sec_meta);
 }
 
@@ -755,7 +867,7 @@ static void destroy_conn(PionMacConn *c) {
   if (c->conn) {
     nw_connection_cancel(c->conn);
     pthread_mutex_lock(&c->mu);
-    while (!c->cancelled) {
+    while (!c->cancelled || c->rx_pending || c->tx_inflight > 0) {
       pthread_cond_wait(&c->cv, &c->mu);
     }
     pthread_mutex_unlock(&c->mu);
@@ -767,10 +879,14 @@ static void destroy_conn(PionMacConn *c) {
     c->queue = NULL;
   }
   stop_relay(c);
+  free(c->rx_buf);
+  c->rx_buf = NULL;
   free(c->host_copy);
   c->host_copy = NULL;
   free(c->ca_copy);
   c->ca_copy = NULL;
+  free(c->alpn_csv_copy);
+  c->alpn_csv_copy = NULL;
   pthread_cond_destroy(&c->cv);
   pthread_mutex_destroy(&c->mu);
   free(c);
@@ -817,8 +933,20 @@ static void attach_state_handler(PionMacConn *c) {
         } else {
           copy_cstr("connection failed", c->hs_err, (int32_t)sizeof(c->hs_err));
         }
-        pthread_cond_broadcast(&c->cv);
+      } else if (!c->rx_err) {
+        c->rx_err = 1;
+        if (error) {
+          snprintf(
+              c->rx_err_msg,
+              sizeof(c->rx_err_msg),
+              "nw_connection failed (domain=%d, code=%d)",
+              (int)nw_error_get_error_domain(error),
+              (int)nw_error_get_error_code(error));
+        } else {
+          copy_cstr("nw_connection failed", c->rx_err_msg, (int32_t)sizeof(c->rx_err_msg));
+        }
       }
+      pthread_cond_broadcast(&c->cv);
       nw_connection_cancel(c->conn);
     } else if (state == nw_connection_state_cancelled) {
       if (!c->hs_done) {
@@ -841,9 +969,14 @@ static PionMacConn *macos_client_connect_endpoint(
     const char *tls_host,
     int32_t display_port,
     int32_t verify_cert,
+    int32_t connect_timeout_ms,
+    const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
+  if (validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
+    return NULL;
+  }
   PionMacConn *c = (PionMacConn *)calloc(1, sizeof(PionMacConn));
   if (!c) {
     set_err(err_buf, err_cap, "out of memory");
@@ -857,6 +990,7 @@ static PionMacConn *macos_client_connect_endpoint(
   int is_ip = is_ip_literal(c->host_copy);
   const char *ca_env = getenv("SSL_CERT_FILE");
   c->ca_copy = (ca_env && ca_env[0]) ? strdup(ca_env) : NULL;
+  c->alpn_csv_copy = (alpn_csv && alpn_csv[0]) ? strdup(alpn_csv) : NULL;
 
   nw_parameters_configure_protocol_block_t configure_tls = ^(nw_protocol_options_t tls_options) {
     sec_protocol_options_t sec_opts = nw_tls_copy_sec_protocol_options(tls_options);
@@ -864,6 +998,9 @@ static PionMacConn *macos_client_connect_endpoint(
     sec_protocol_options_set_max_tls_protocol_version(sec_opts, tls_protocol_version_TLSv13);
     if (!is_ip && c->host_copy && c->host_copy[0]) {
       sec_protocol_options_set_tls_server_name(sec_opts, c->host_copy);
+    }
+    if (c->alpn_csv_copy) {
+      add_alpn_csv(sec_opts, c->alpn_csv_copy);
     }
     sec_protocol_options_set_verify_block(
         sec_opts,
@@ -942,11 +1079,23 @@ static PionMacConn *macos_client_connect_endpoint(
   attach_state_handler(c);
   nw_connection_start(c->conn);
 
+  int timed_out = 0;
+  int64_t deadline = connect_timeout_ms > 0 ? mac_now_ms() + connect_timeout_ms : 0;
   pthread_mutex_lock(&c->mu);
   while (!c->hs_done) {
-    pthread_cond_wait(&c->cv, &c->mu);
+    if (connect_timeout_ms > 0) {
+      int64_t rem = deadline - mac_now_ms();
+      if (rem <= 0 || mac_cond_wait_ms(&c->cv, &c->mu, rem) == ETIMEDOUT) {
+        if (!c->hs_done) {
+          timed_out = 1;
+          break;
+        }
+      }
+    } else {
+      pthread_cond_wait(&c->cv, &c->mu);
+    }
   }
-  int ok = c->hs_ok;
+  int ok = !timed_out && c->hs_ok;
   int vfail = c->verify_failed;
   char verr[256];
   char herr[256];
@@ -955,7 +1104,13 @@ static PionMacConn *macos_client_connect_endpoint(
   pthread_mutex_unlock(&c->mu);
 
   if (!ok) {
-    if (display_port >= 0) {
+    if (timed_out) {
+      if (display_port >= 0) {
+        set_err(err_buf, err_cap, "TLS handshake with %s:%d timed out", tls_host ? tls_host : "", (int)display_port);
+      } else {
+        set_err(err_buf, err_cap, "TLS handshake with %s timed out", tls_host ? tls_host : "");
+      }
+    } else if (display_port >= 0) {
       if (vfail) {
         set_err(
             err_buf,
@@ -998,10 +1153,12 @@ static PionMacConn *macos_client_connect_endpoint(
   return c;
 }
 
-void *pion_tls_connect(
+void *pion_tls_connect_ex(
     const char *host,
     int32_t port,
     int32_t verify_cert,
+    int32_t connect_timeout_ms,
+    const char *alpn_csv,
     int32_t *out_fd,
     char *err_buf,
     int32_t err_cap) {
@@ -1012,7 +1169,18 @@ void *pion_tls_connect(
     set_err(err_buf, err_cap, "connect to %s:%d failed: invalid host or port", host ? host : "", (int)port);
     return NULL;
   }
-  return macos_client_connect_endpoint(host, port, host, port, verify_cert, err_buf, err_cap);
+  return macos_client_connect_endpoint(
+      host, port, host, port, verify_cert, connect_timeout_ms, alpn_csv, err_buf, err_cap);
+}
+
+void *pion_tls_connect(
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t *out_fd,
+    char *err_buf,
+    int32_t err_cap) {
+  return pion_tls_connect_ex(host, port, verify_cert, 0, NULL, out_fd, err_buf, err_cap);
 }
 
 void *pion_tls_wrap_fd(
@@ -1085,7 +1253,7 @@ void *pion_tls_wrap_fd(
   relay->started = 1;
 
   PionMacConn *c = macos_client_connect_endpoint(
-      "127.0.0.1", local_port, host ? host : "", -1, verify_cert, err_buf, err_cap);
+      "127.0.0.1", local_port, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
   if (!c) {
     /* Handshake failed: tear down local relay, do NOT close user_fd! */
     relay->stop = 1;
@@ -1130,16 +1298,38 @@ int32_t pion_tls_peer_sni(void *h, char *buf, int32_t cap) {
   return copy_cstr(c->peer_sni, buf, cap);
 }
 
-typedef struct {
-  int ok;
-  char err[256];
-  dispatch_semaphore_t sem;
-} SendWait;
+int32_t pion_tls_alpn(void *h, char *buf, int32_t cap) {
+  if (!h) {
+    return copy_cstr("", buf, cap);
+  }
+  PionMacConn *c = (PionMacConn *)h;
+  return copy_cstr(c->alpn, buf, cap);
+}
 
-int32_t pion_tls_write(
+int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_timeout_ms) {
+  if (!h) {
+    return -1;
+  }
+  PionMacConn *c = (PionMacConn *)h;
+  pthread_mutex_lock(&c->mu);
+  c->read_timeout_ms = read_timeout_ms > 0 ? read_timeout_ms : 0;
+  c->write_timeout_ms = write_timeout_ms > 0 ? write_timeout_ms : 0;
+  pthread_mutex_unlock(&c->mu);
+  return 0;
+}
+
+typedef struct {
+  int done;
+  int ok;
+  int owner_gone;
+  char err[256];
+} SendState;
+
+int32_t pion_tls_write_ex(
     void *h,
     const uint8_t *data,
     int32_t len,
+    int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
   if (!h) {
@@ -1150,11 +1340,17 @@ int32_t pion_tls_write(
     return 0;
   }
   PionMacConn *c = (PionMacConn *)h;
+  SendState *st = (SendState *)calloc(1, sizeof(SendState));
+  if (!st) {
+    set_err(err_buf, err_cap, "out of memory");
+    return -1;
+  }
   dispatch_data_t ddata = dispatch_data_create(data, (size_t)len, c->queue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-  SendWait sw;
-  memset(&sw, 0, sizeof(sw));
-  sw.sem = dispatch_semaphore_create(0);
-  SendWait *swp = &sw;
+
+  pthread_mutex_lock(&c->mu);
+  int32_t wtimeout = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->write_timeout_ms : 0);
+  c->tx_inflight++;
+  pthread_mutex_unlock(&c->mu);
 
   nw_connection_send(
       c->conn,
@@ -1162,94 +1358,179 @@ int32_t pion_tls_write(
       NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,
       true,
       ^(nw_error_t error) {
+        pthread_mutex_lock(&c->mu);
         if (error) {
-          swp->ok = 0;
+          st->ok = 0;
           snprintf(
-              swp->err,
-              sizeof(swp->err),
+              st->err,
+              sizeof(st->err),
               "nw_connection_send failed (domain=%d, code=%d)",
               (int)nw_error_get_error_domain(error),
               (int)nw_error_get_error_code(error));
         } else {
-          swp->ok = 1;
+          st->ok = 1;
         }
-        dispatch_semaphore_signal(swp->sem);
+        st->done = 1;
+        c->tx_inflight--;
+        int free_now = st->owner_gone;
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
+        if (free_now) {
+          free(st);
+        }
       });
 
-  dispatch_semaphore_wait(sw.sem, DISPATCH_TIME_FOREVER);
+  int timed_out = 0;
+  int64_t deadline = wtimeout > 0 ? mac_now_ms() + wtimeout : 0;
+  pthread_mutex_lock(&c->mu);
+  while (!st->done) {
+    if (wtimeout > 0) {
+      int64_t rem = deadline - mac_now_ms();
+      if (rem <= 0 || mac_cond_wait_ms(&c->cv, &c->mu, rem) == ETIMEDOUT) {
+        if (!st->done) {
+          timed_out = 1;
+          st->owner_gone = 1;
+          break;
+        }
+      }
+    } else {
+      pthread_cond_wait(&c->cv, &c->mu);
+    }
+  }
+  int ok = !timed_out && st->ok;
+  char err_copy[256];
+  err_copy[0] = '\0';
+  if (!timed_out) {
+    copy_cstr(st->err, err_copy, (int32_t)sizeof(err_copy));
+  }
+  pthread_mutex_unlock(&c->mu);
   dispatch_release(ddata);
-  dispatch_release(sw.sem);
 
-  if (!sw.ok) {
-    set_err(err_buf, err_cap, "%s", sw.err[0] ? sw.err : "TLS write failed");
+  if (timed_out) {
+    nw_connection_cancel(c->conn);
+    set_err(err_buf, err_cap, "TLS write timed out");
+    return -1;
+  }
+  free(st);
+  if (!ok) {
+    set_err(err_buf, err_cap, "%s", err_copy[0] ? err_copy : "TLS write failed");
     return -1;
   }
   return len;
 }
 
-typedef struct {
-  uint8_t *dst;
-  size_t cap;
-  size_t copied;
-  int is_eof;
-  int has_err;
-  dispatch_semaphore_t sem;
-} RecvWait;
+int32_t pion_tls_write(
+    void *h,
+    const uint8_t *data,
+    int32_t len,
+    char *err_buf,
+    int32_t err_cap) {
+  return pion_tls_write_ex(h, data, len, 0, err_buf, err_cap);
+}
 
-int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
-  if (!h || !buf || max_bytes <= 0) {
-    return 0;
+static void mac_start_receive_locked(PionMacConn *c) {
+  if (c->rx_pending || c->eof || c->rx_err || c->cancelled || !c->conn) {
+    return;
   }
-  PionMacConn *c = (PionMacConn *)h;
-  if (c->eof) {
-    return 0;
-  }
-  RecvWait rw;
-  memset(&rw, 0, sizeof(rw));
-  rw.dst = buf;
-  rw.cap = (size_t)max_bytes;
-  rw.sem = dispatch_semaphore_create(0);
-  RecvWait *rwp = &rw;
-
+  c->rx_pending = 1;
   nw_connection_receive(
       c->conn,
       1,
-      (uint32_t)max_bytes,
+      65536,
       ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
         (void)context;
+        pthread_mutex_lock(&c->mu);
         if (content) {
           dispatch_data_apply(content, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
             (void)region;
             (void)offset;
-            size_t avail = rwp->cap - rwp->copied;
-            size_t take = (size < avail) ? size : avail;
-            if (take > 0) {
-              memcpy(rwp->dst + rwp->copied, buffer, take);
-              rwp->copied += take;
+            if (!mac_rx_append_locked(c, (const uint8_t *)buffer, size)) {
+              c->rx_err = 1;
+              copy_cstr("out of memory", c->rx_err_msg, (int32_t)sizeof(c->rx_err_msg));
+              return false;
             }
-            return rwp->copied < rwp->cap;
+            return true;
           });
         }
         if (is_complete) {
-          rwp->is_eof = 1;
+          c->eof = 1;
         }
         if (error) {
-          rwp->has_err = 1;
+          c->rx_err = 1;
+          snprintf(
+              c->rx_err_msg,
+              sizeof(c->rx_err_msg),
+              "nw_connection_receive failed (domain=%d, code=%d)",
+              (int)nw_error_get_error_domain(error),
+              (int)nw_error_get_error_code(error));
         }
-        dispatch_semaphore_signal(rwp->sem);
+        c->rx_pending = 0;
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
       });
+}
 
-  dispatch_semaphore_wait(rw.sem, DISPATCH_TIME_FOREVER);
-  dispatch_release(rw.sem);
-
-  if (rw.copied > 0) {
-    if (rw.is_eof) {
-      c->eof = 1;
-    }
-    return (int32_t)rw.copied;
+int32_t pion_tls_read_ex(
+    void *h,
+    uint8_t *buf,
+    int32_t max_bytes,
+    int32_t timeout_ms,
+    char *err_buf,
+    int32_t err_cap) {
+  if (err_buf && err_cap > 0) {
+    err_buf[0] = '\0';
   }
-  c->eof = 1;
-  return rw.has_err ? -1 : 0;
+  if (!h) {
+    set_err(err_buf, err_cap, "TLS read on closed connection");
+    return -1;
+  }
+  if (!buf || max_bytes <= 0) {
+    return 0;
+  }
+  PionMacConn *c = (PionMacConn *)h;
+  pthread_mutex_lock(&c->mu);
+  int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
+  int64_t deadline = eff > 0 ? mac_now_ms() + eff : 0;
+
+  for (;;) {
+    size_t avail = c->rx_len - c->rx_off;
+    if (avail > 0) {
+      size_t take = (avail < (size_t)max_bytes) ? avail : (size_t)max_bytes;
+      memcpy(buf, c->rx_buf + c->rx_off, take);
+      c->rx_off += take;
+      if (c->rx_off == c->rx_len) {
+        c->rx_off = c->rx_len = 0;
+      }
+      pthread_mutex_unlock(&c->mu);
+      return (int32_t)take;
+    }
+    if (c->rx_err) {
+      set_err(err_buf, err_cap, "%s", c->rx_err_msg[0] ? c->rx_err_msg : "TLS read failed");
+      pthread_mutex_unlock(&c->mu);
+      return -1;
+    }
+    if (c->eof || c->cancelled) {
+      pthread_mutex_unlock(&c->mu);
+      return 0;
+    }
+    mac_start_receive_locked(c);
+    if (eff > 0) {
+      int64_t rem = deadline - mac_now_ms();
+      if (rem <= 0 || mac_cond_wait_ms(&c->cv, &c->mu, rem) == ETIMEDOUT) {
+        if (c->rx_len == c->rx_off && !c->rx_err && !c->eof && !c->cancelled) {
+          pthread_mutex_unlock(&c->mu);
+          return -2;
+        }
+      }
+    } else {
+      pthread_cond_wait(&c->cv, &c->mu);
+    }
+  }
+}
+
+int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
+  int32_t n = pion_tls_read_ex(h, buf, max_bytes, 0, NULL, 0);
+  return (n == -2) ? -1 : n;
 }
 
 void pion_tls_close(void *h) {
@@ -1259,13 +1540,18 @@ void pion_tls_close(void *h) {
 #if TARGET_OS_IPHONE
 /* Server side: not on iOS (SecIdentityCreate is macOS-only); clients only.   */
 
-void *pion_tls_listen(const char *host, int32_t port, const char *cert_pem, const char *key_pem, int32_t *out_fd,
-                      int32_t *out_port, char *err_buf, int32_t err_cap) {
-  (void)host; (void)port; (void)cert_pem; (void)key_pem;
+void *pion_tls_listen_ex(const char *host, int32_t port, const char *cert_pem, const char *key_pem,
+                         const char *alpn_csv, int32_t *out_fd, int32_t *out_port, char *err_buf, int32_t err_cap) {
+  (void)host; (void)port; (void)cert_pem; (void)key_pem; (void)alpn_csv;
   if (out_fd) *out_fd = -1;
   if (out_port) *out_port = 0;
   set_err(err_buf, err_cap, "unsupported: no TLS server on iOS");
   return NULL;
+}
+
+void *pion_tls_listen(const char *host, int32_t port, const char *cert_pem, const char *key_pem, int32_t *out_fd,
+                      int32_t *out_port, char *err_buf, int32_t err_cap) {
+  return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
 void *pion_tls_accept(void *lh, int32_t *out_fd, char *sni_buf, int32_t sni_cap, char *err_buf, int32_t err_cap) {
@@ -1300,11 +1586,12 @@ typedef struct {
   PendingConnNode *tail;
 } PionMacListener;
 
-void *pion_tls_listen(
+void *pion_tls_listen_ex(
     const char *host,
     int32_t port,
     const char *cert_pem,
     const char *key_pem,
+    const char *alpn_csv,
     int32_t *out_fd,
     int32_t *out_port,
     char *err_buf,
@@ -1315,6 +1602,9 @@ void *pion_tls_listen(
   }
   if (out_port) {
     *out_port = 0;
+  }
+  if (validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
+    return NULL;
   }
 
   char detail[256] = {0};
@@ -1367,16 +1657,21 @@ void *pion_tls_listen(
     return NULL;
   }
 
+  char *alpn_copy = (alpn_csv && alpn_csv[0]) ? strdup(alpn_csv) : NULL;
   nw_parameters_configure_protocol_block_t configure_tls = ^(nw_protocol_options_t tls_options) {
     sec_protocol_options_t sec_opts = nw_tls_copy_sec_protocol_options(tls_options);
     sec_protocol_options_set_local_identity(sec_opts, sec_id);
     sec_protocol_options_set_min_tls_protocol_version(sec_opts, tls_protocol_version_TLSv12);
     sec_protocol_options_set_max_tls_protocol_version(sec_opts, tls_protocol_version_TLSv13);
+    if (alpn_copy) {
+      add_alpn_csv(sec_opts, alpn_copy);
+    }
     sec_release(sec_opts);
   };
 
   nw_parameters_t params = nw_parameters_create_secure_tcp(
       configure_tls, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+  free(alpn_copy);
   sec_release(sec_id);
 
   nw_parameters_set_reuse_local_address(params, true);
@@ -1479,6 +1774,18 @@ void *pion_tls_listen(
     *out_port = (int32_t)bound;
   }
   return l;
+}
+
+void *pion_tls_listen(
+    const char *host,
+    int32_t port,
+    const char *cert_pem,
+    const char *key_pem,
+    int32_t *out_fd,
+    int32_t *out_port,
+    char *err_buf,
+    int32_t err_cap) {
+  return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
 void *pion_tls_accept(

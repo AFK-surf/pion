@@ -504,6 +504,68 @@ fn self_test(world : World, opts : Options) -> Int {
     expect(world, failures, q == "200 {\"ok\":true,\"quit\":true}", "quit: " + q)
   })
   expect(world, failures, server_rc.load() == 0, "server thread rc " + server_rc.load().to_string())
+
+  // Server-side ALPN negotiation + idempotent listener/conn close checks.
+  match tls::tls_listen_with_alpn(world, "127.0.0.1", 0, cert, key, ["http/1.1", "pion-test"]) {
+    Ok(l) => {
+      let port = l.port
+      let cli_alpn : Channel[String] = Channel::new(1)
+      scope(world, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit {
+          let cfg = tls::TlsConfig::{
+            verify_cert: true,
+            connect_timeout_ms: 5000,
+            read_timeout_ms: 5000,
+            write_timeout_ms: 5000,
+            alpn: ["http/1.1"],
+          }
+          match tls::tls_connect_with(world, "localhost", port, cfg) {
+            Ok(cc) => {
+              let _ = cli_alpn.send(tls::tls_alpn(cc))
+              let _ = tls::tls_write(world, cc, http::format_request("GET", "localhost", port, "/health", ""))
+              let _ = tls::tls_read_result(world, cc, 4096, 5000)
+              tls::tls_close(world, cc)
+              tls::tls_close(world, cc)
+            }
+            Err(e) => {
+              expect(world, failures, false, "alpn client connect: " + e)
+              let _ = cli_alpn.send("")
+            }
+          }
+        })
+        match tls::tls_accept(world, l) {
+          Ok(c) => {
+            let salpn = tls::tls_alpn(c)
+            let _ = tls::tls_read_http_request(world, c)
+            let _ = tls::tls_write_http_response(world, c, 200, "application/json", "{\"ok\":true}")
+            tls::tls_close(world, c)
+            tls::tls_close(world, c)
+            let calpn = match cli_alpn.recv() {
+              Some(v) => v
+              None => ""
+            }
+            expect(
+              world,
+              failures,
+              calpn == "http/1.1" && salpn == "http/1.1",
+              "server ALPN mismatch client=" + calpn + " server=" + salpn,
+            )
+            io_println(world, "server ALPN ok: " + calpn)
+          }
+          Err(e) => expect(world, failures, false, "alpn accept: " + e)
+        }
+      })
+      tls::tls_listener_close(world, l)
+      tls::tls_listener_close(world, l)
+      expect(world, failures, tls::tls_listener_is_closed(l), "listener should report closed")
+      match tls::tls_accept(world, l) {
+        Ok(_) => expect(world, failures, false, "accept succeeded after listener close")
+        Err(_) => ()
+      }
+    }
+    Err(e) => expect(world, failures, false, "tls_listen_with_alpn: " + e)
+  }
+
   if failures.load() != 0 {
     io_eprintln(world, "self-test FAILED: " + failures.load().to_string() + " check(s)")
     return 1
