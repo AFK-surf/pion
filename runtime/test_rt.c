@@ -785,6 +785,111 @@ static void test_array_and_map(void) {
         pion_rc_dec(out_null);
     }
 
+    /* pion_bytes_to_imm & pion_bytes_take_imm (Issue #500 Phase 2) */
+    {
+        /* 1. Heap Bytes::to_imm -> independent copy */
+        void *b1 = pion_bytes_new(8);
+        pion_bytes_set(b1, 0, 0x41);
+        pion_bytes_set(b1, 7, 0x5A);
+        void *im1 = pion_bytes_to_imm(b1);
+        assert(im1 != b1 && ((PionBytes *)im1)->data != ((PionBytes *)b1)->data);
+        pion_bytes_set(b1, 0, 0xFF);
+        assert(pion_bytes_len(im1) == 8 && pion_bytes_get(im1, 0) == 0x41 && pion_bytes_get(im1, 7) == 0x5A);
+        pion_rc_dec(b1);
+        pion_rc_dec(im1);
+
+        /* 2. Unique heap Bytes::take_imm -> O(1) zero-copy steal */
+        void *b2 = pion_bytes_new(16);
+        pion_bytes_set(b2, 3, 0x77);
+        uint8_t *orig_p = ((PionBytes *)b2)->data;
+        void *im2 = pion_bytes_take_imm(b2);
+        assert(((PionBytes *)im2)->data == orig_p);
+        assert(pion_bytes_len(im2) == 16 && pion_bytes_get(im2, 3) == 0x77);
+        assert(pion_bytes_len(b2) == 0 && ((PionBytes *)b2)->data == NULL && ((PionBytes *)b2)->cap == 0);
+        pion_rc_dec(b2);
+        pion_rc_dec(im2);
+
+        /* 3. Heavily over-allocated heap Bytes (cap > 64 && cap > 2*len) -> copy+clear shrinks cap */
+        void *sb = pion_strbuf_new(256);
+        pion_strbuf_push_byte(sb, 0x11);
+        pion_strbuf_push_byte(sb, 0x22);
+        pion_strbuf_push_byte(sb, 0x33);
+        void *b_over = pion_strbuf_take_bytes(sb);
+        pion_rc_dec(sb);
+        assert(((PionBytes *)b_over)->cap >= 256 && pion_bytes_len(b_over) == 3);
+        uint8_t *orig_over = ((PionBytes *)b_over)->data;
+        void *im_over = pion_bytes_take_imm(b_over);
+        assert(((PionBytes *)im_over)->data != orig_over);
+        assert(pion_bytes_len(im_over) == 3 && ((PionBytes *)im_over)->cap == 3);
+        assert(pion_bytes_get(im_over, 0) == 0x11 && pion_bytes_get(im_over, 2) == 0x33);
+        assert(pion_bytes_len(b_over) == 0);
+        pion_rc_dec(b_over);
+        pion_rc_dec(im_over);
+
+        /* 4. Aliased heap Bytes::take_imm -> copy + clear */
+        void *b_al = pion_bytes_new(4);
+        pion_bytes_set(b_al, 1, 0x99);
+        pion_rc_inc(b_al);
+        uint8_t *orig_al = ((PionBytes *)b_al)->data;
+        void *im_al = pion_bytes_take_imm(b_al);
+        assert(((PionBytes *)im_al)->data != orig_al);
+        assert(pion_bytes_len(im_al) == 4 && pion_bytes_get(im_al, 1) == 0x99);
+        assert(pion_bytes_len(b_al) == 0);
+        pion_rc_dec(b_al);
+        pion_rc_dec(b_al);
+        pion_rc_dec(im_al);
+
+        /* 5. Frozen heap Bytes::take_imm -> copy + clear */
+        void *b_fr = pion_bytes_new(4);
+        pion_bytes_set(b_fr, 2, 0x55);
+        pion_rc_freeze(b_fr);
+        uint8_t *orig_fr = ((PionBytes *)b_fr)->data;
+        void *im_fr = pion_bytes_take_imm(b_fr);
+        assert(((PionBytes *)im_fr)->data != orig_fr);
+        assert(pion_bytes_len(im_fr) == 4 && pion_bytes_get(im_fr, 2) == 0x55);
+        assert(pion_bytes_len(b_fr) == 0);
+        pion_rc_dec(b_fr);
+        pion_rc_dec(im_fr);
+
+        /* 6. fs_mmap_ro -> O(1) to_imm (same pointer, works cleanly after drop of mm1) */
+        const char *tmp_base = getenv("TMPDIR");
+        if (!tmp_base || !tmp_base[0]) tmp_base = getenv("TEMP");
+        if (!tmp_base || !tmp_base[0]) tmp_base = "/tmp";
+        char mm_path[512];
+        snprintf(mm_path, sizeof(mm_path), "%s/pion_rt_imm_bytes_mmap_%d.bin", tmp_base, (int)getpid());
+        FILE *fp = fopen(mm_path, "wb");
+        assert(fp != NULL);
+        const char payload[16] = "0123456789ABCDEF";
+        assert(fwrite(payload, 1, 16, fp) == 16);
+        fclose(fp);
+        void *ps = pion_str_from_cstr(mm_path, (int64_t)strlen(mm_path));
+        int32_t ok = 0;
+        void *mm1 = pion_fs_mmap_ro(ps, &ok);
+        assert(ok == 1 && pion_bytes_len(mm1) == 16 && ((PionBytes *)mm1)->cap == -16);
+        void *imm_mm = pion_bytes_to_imm(mm1);
+        assert(imm_mm == mm1);
+        assert(pion_bytes_get(imm_mm, 0) == '0' && pion_bytes_get(imm_mm, 15) == 'F');
+        pion_rc_dec(mm1);
+        /* imm_mm remains valid after mm1 is dropped and munmaps cleanly on final dec */
+        assert(pion_bytes_len(imm_mm) == 16 && pion_bytes_get(imm_mm, 15) == 'F');
+        pion_rc_dec(imm_mm);
+        pion_rc_dec(ps);
+        remove(mm_path);
+
+        /* 7. Empty & NULL */
+        void *be = pion_bytes_new(0);
+        void *ime = pion_bytes_to_imm(be);
+        void *imt = pion_bytes_take_imm(be);
+        void *imn1 = pion_bytes_to_imm(NULL);
+        void *imn2 = pion_bytes_take_imm(NULL);
+        assert(pion_bytes_len(ime) == 0 && pion_bytes_len(imt) == 0 && pion_bytes_len(imn1) == 0 && pion_bytes_len(imn2) == 0);
+        pion_rc_dec(be);
+        pion_rc_dec(ime);
+        pion_rc_dec(imt);
+        pion_rc_dec(imn1);
+        pion_rc_dec(imn2);
+    }
+
     /* pion_arr_extend: 8B POD, 4B compact, 1B compact, RC objects, flat RC struct,
      * self-alias (dst == src), empty dst/src, and frozen dst adopting unfrozen src. */
     {

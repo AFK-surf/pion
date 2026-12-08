@@ -15,8 +15,10 @@ pub enum Ty {
   TPtr
   TStringBuilder
   TBytes
+  TImmBytes
   TStrView
   TBytesView
+  TImmBytesView
   TWorld
   TScope
   TAtomicInt
@@ -58,8 +60,10 @@ pub fn ty_to_string(t : Ty) -> String {
     TPtr => "Ptr"
     TStringBuilder => "StringBuilder"
     TBytes => "Bytes"
+    TImmBytes => "ImmBytes"
     TStrView => "StrView"
     TBytesView => "BytesView"
+    TImmBytesView => "ImmBytesView"
     TWorld => "World"
     TScope => "Scope"
     TAtomicInt => "AtomicInt"
@@ -1684,6 +1688,7 @@ fn qualify_imported_path(
       ) ||
       (qual == "StringBuilder" && (mem == "new" || mem == "with_capacity")) ||
       (qual == "Bytes" && mem == "new") ||
+      (qual == "ImmBytes" && (mem == "new" || mem == "from_string" || mem == "from_bytes")) ||
       (qual == "Map" && (mem == "new" || mem == "with_capacity")) ||
       (
         qual == "Array" &&
@@ -3763,7 +3768,7 @@ fn tc_render_ty_for_file(
   file : String,
 ) -> Option[String] {
   match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TBytesView | TStringBuilder | TUnit | TNever | TWorld | TScope | TAtomicInt | TPtr | TError =>
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TImmBytes | TBytesView | TImmBytesView | TStringBuilder | TUnit | TNever | TWorld | TScope | TAtomicInt | TPtr | TError =>
       Some(ty_to_string(t))
     TParam(n) => Some(n)
     TArray(e) =>
@@ -4715,8 +4720,10 @@ fn ty_write_structural_key(sb : StringBuilder, t : Ty) -> Unit {
     TPtr => sb.write_string("p")
     TStringBuilder => sb.write_string("sb")
     TBytes => sb.write_string("by")
+    TImmBytes => sb.write_string("ib")
     TStrView => sb.write_string("sv")
     TBytesView => sb.write_string("bv")
+    TImmBytesView => sb.write_string("iv")
     TWorld => sb.write_string("w")
     TScope => sb.write_string("sc")
     TAtomicInt => sb.write_string("ai")
@@ -7039,10 +7046,14 @@ fn resolve_builtin_scalar_type(name : String) -> Option[Ty] {
     Some(TStringBuilder)
   } else if name == "Bytes" {
     Some(TBytes)
+  } else if name == "ImmBytes" {
+    Some(TImmBytes)
   } else if name == "StrView" {
     Some(TStrView)
   } else if name == "BytesView" {
     Some(TBytesView)
+  } else if name == "ImmBytesView" {
+    Some(TImmBytesView)
   } else if name == "World" {
     Some(TWorld)
   } else if name == "Scope" {
@@ -8963,6 +8974,11 @@ fn ty_compat(expected : Ty, found : Ty) -> Bool {
         TBytes => true
         _ => false
       }
+    TImmBytes =>
+      match found {
+        TImmBytes => true
+        _ => false
+      }
     TStrView =>
       match found {
         TStrView => true
@@ -8971,6 +8987,11 @@ fn ty_compat(expected : Ty, found : Ty) -> Bool {
     TBytesView =>
       match found {
         TBytesView => true
+        _ => false
+      }
+    TImmBytesView =>
+      match found {
+        TImmBytesView => true
         _ => false
       }
     TWorld =>
@@ -9152,8 +9173,10 @@ fn ty_compat_eq(a : Ty, b : Ty) -> Bool {
     TPtr => match b { TPtr => true; _ => false }
     TStringBuilder => match b { TStringBuilder => true; _ => false }
     TBytes => match b { TBytes => true; _ => false }
+    TImmBytes => match b { TImmBytes => true; _ => false }
     TStrView => match b { TStrView => true; _ => false }
     TBytesView => match b { TBytesView => true; _ => false }
+    TImmBytesView => match b { TImmBytesView => true; _ => false }
     TWorld => match b { TWorld => true; _ => false }
     TScope => match b { TScope => true; _ => false }
     TAtomicInt => match b { TAtomicInt => true; _ => false }
@@ -9610,7 +9633,7 @@ fn is_send_ty(tc : TypeChecker, t : Ty, visiting : Array[String]) -> Bool {
     return false
   }
   match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TUnit => true
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TImmBytes | TImmBytesView | TUnit => true
     TAtomicInt | TScope | TNever | TError => true
     // The `World` capability is a frozen, immutable handle whose IO/TCP
     // primitives are thread-safe syscalls: spawned workers may capture it.
@@ -9935,7 +9958,14 @@ fn check_rt_prim_call(
     if pi < pr.param_tys.length() {
       let pty = pr.param_tys[pi]
       let aty = check_expr(tc, env, args[i], Some(pty))
-      if !ty_compat(pty, aty) {
+      let ro_imm_ok = match (pty, aty) {
+        (TBytes, TImmBytes) =>
+          name == "bytes_copy_to_ptr" ||
+          name == "simd_dot_i8_bytes" ||
+          name == "simd_matvec_i8_bytes_f32"
+        _ => false
+      }
+      if !ty_compat(pty, aty) && !ro_imm_ok {
         tc_err(
           tc,
           expr_span(args[i]),
@@ -10075,7 +10105,7 @@ fn check_world_builtin_call(
     }
     TResult(TBytes, TString)
   } else if name == "fs_write_bytes" {
-    if arg_tys.length() > offset + 1 && !ty_compat(TBytes, arg_tys[offset + 1]) {
+    if arg_tys.length() > offset + 1 && !ty_compat(TBytes, arg_tys[offset + 1]) && !ty_compat(TImmBytes, arg_tys[offset + 1]) {
       tc_err(
         tc,
         sp,
@@ -13296,8 +13326,8 @@ fn infer_non_indexable_pending(
     Some(b) =>
       if tc_is_infer_pending(tc, b.decl_span) {
         match b.ty {
-          TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TBytes => false
-          TString | TStrView | TBytesView => for_assign
+          TArray(_) | TFixedArray(_) | TImmArray(_) | TMap(_, _) | TBytes | TImmBytes => false
+          TString | TStrView | TBytesView | TImmBytesView => for_assign
           _ => true
         }
       } else {
@@ -13410,7 +13440,7 @@ fn eq_comparable_path(
 ) -> Bool {
   let _ = depth
   match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TBytesView | TPtr => true
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TImmBytes | TBytesView | TImmBytesView | TPtr => true
     TUnit | TParam(_) | TNever | TError => true
     TImmArray(e) | TOption(e) =>
       eq_comparable_path(tc, e, depth + 1, stack_keys, stack_mut, ok_cache, min_back)
@@ -13653,7 +13683,7 @@ fn eq_comparable_path(
 ///|
 fn eq_comparable(tc : TypeChecker, t : Ty) -> Bool {
   match t {
-    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TBytesView | TPtr | TUnit | TParam(_) | TNever | TError =>
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar | TString | TStrView | TBytes | TImmBytes | TBytesView | TImmBytesView | TPtr | TUnit | TParam(_) | TNever | TError =>
       return true
     _ => ()
   }
@@ -13960,8 +13990,10 @@ fn ty_mentions_tparam(ty : Ty, tp : String) -> Bool {
     | TPtr
     | TStringBuilder
     | TBytes
+    | TImmBytes
     | TStrView
     | TBytesView
+    | TImmBytesView
     | TWorld
     | TScope
     | TAtomicInt
@@ -14924,6 +14956,19 @@ fn check_stmt(
               let _ = check_expr(tc, env, idx, Some(TInt))
               TByte
             }
+            TImmBytes | TImmBytesView => {
+              let _ = check_expr(tc, env, idx, Some(TInt))
+              tc_err(
+                tc,
+                lsp,
+                "E_TYPE_MISMATCH",
+                "cannot assign to element of immutable `" + ty_to_string(oty) + "`",
+                "mutable Bytes",
+                ty_to_string(oty),
+                "convert to a mutable `Bytes` with `.to_bytes()` before modifying bytes",
+              )
+              TByte
+            }
             TError => {
               let _ = check_expr(tc, env, idx, None)
               TError
@@ -15092,6 +15137,19 @@ fn check_stmt(
             }
             TBytes => {
               let _ = check_expr(tc, env, idx, Some(TInt))
+              TByte
+            }
+            TImmBytes | TImmBytesView => {
+              let _ = check_expr(tc, env, idx, Some(TInt))
+              tc_err(
+                tc,
+                lsp,
+                "E_TYPE_MISMATCH",
+                "cannot assign to element of immutable `" + ty_to_string(oty) + "`",
+                "mutable Bytes",
+                ty_to_string(oty),
+                "convert to a mutable `Bytes` with `.to_bytes()` before modifying bytes",
+              )
               TByte
             }
             TError => {
@@ -15921,8 +15979,10 @@ pub fn ty_base_name(t : Ty) -> String {
     TPtr => "Ptr"
     TStringBuilder => "StringBuilder"
     TBytes => "Bytes"
+    TImmBytes => "ImmBytes"
     TStrView => "StrView"
     TBytesView => "BytesView"
+    TImmBytesView => "ImmBytesView"
     TWorld => "World"
     TScope => "Scope"
     TAtomicInt => "AtomicInt"
@@ -17095,7 +17155,7 @@ fn qt_record_builtin_method_sig(
         None
       }
     TBytes =>
-      if method_name == "length" || method_name == "to_string" || method_name == "as_view" {
+      if method_name == "length" || method_name == "is_empty" || method_name == "to_string" || method_name == "as_view" || method_name == "to_imm" || method_name == "take_imm" {
         Some([])
       } else if method_name == "slice" || method_name == "view" {
         Some([TInt, TInt])
@@ -17110,10 +17170,40 @@ fn qt_record_builtin_method_sig(
       } else {
         None
       }
+    TImmBytes =>
+      if method_name == "length" || method_name == "is_empty" || method_name == "copy" || method_name == "to_bytes" || method_name == "to_string" || method_name == "as_view" {
+        Some([])
+      } else if method_name == "slice" || method_name == "view" {
+        Some([TInt, TInt])
+      } else if method_name == "concat" {
+        Some([TImmBytes])
+      } else if is_bytes_read_method(method_name) {
+        Some([TInt])
+      } else if method_name == "blit_to" {
+        Some([TBytes, TInt, TInt, TInt])
+      } else {
+        None
+      }
     TBytesView =>
       if method_name == "length" ||
         method_name == "is_empty" ||
         method_name == "to_bytes" ||
+        method_name == "to_string" {
+        Some([])
+      } else if is_bytes_read_method(method_name) {
+        Some([TInt])
+      } else if method_name == "subview" {
+        Some([TInt, TInt])
+      } else if method_name == "blit_to" {
+        Some([TBytes, TInt, TInt, TInt])
+      } else {
+        None
+      }
+    TImmBytesView =>
+      if method_name == "length" ||
+        method_name == "is_empty" ||
+        method_name == "to_bytes" ||
+        method_name == "to_imm_bytes" ||
         method_name == "to_string" {
         Some([])
       } else if is_bytes_read_method(method_name) {
@@ -17141,6 +17231,7 @@ fn qt_record_builtin_method_sig(
       } else if method_name == "to_string" ||
         method_name == "to_bytes" ||
         method_name == "take_bytes" ||
+        method_name == "take_imm_bytes" ||
         method_name == "length" ||
         method_name == "reset" {
         Some([])
@@ -17356,6 +17447,12 @@ fn qt_record_builtin_call_sig(
         Some([TInt])
       } else if qual == "Bytes" && mem == "from_string" {
         Some([TString])
+      } else if qual == "ImmBytes" && mem == "new" {
+        Some([])
+      } else if qual == "ImmBytes" && mem == "from_string" {
+        Some([TString])
+      } else if qual == "ImmBytes" && mem == "from_bytes" {
+        Some([TBytes])
       } else if (qual == "Map" || qual == "Array" || qual == "ImmArray") && mem == "new" {
         Some([])
       } else if (qual == "Map" || qual == "Array") && mem == "with_capacity" {
@@ -20272,6 +20369,21 @@ fn resolve_into_conversion_impl(
               target_ty: TBytesView,
             },
             display_name: "Bytes::as_view",
+            finfo: None,
+          })
+        _ => ()
+      }
+    TImmBytes =>
+      match target_ty {
+        TImmBytesView =>
+          tier1.push(IntoCandidate::{
+            conv: IntoConv::{
+              kind: 0,
+              qual: "",
+              name: "as_view",
+              target_ty: TImmBytesView,
+            },
+            display_name: "ImmBytes::as_view",
             finfo: None,
           })
         _ => ()
@@ -23870,15 +23982,15 @@ fn check_method_call(
       if method_name == "write_bytes" {
         if args.length() >= 1 {
           let aty = check_expr(tc, env, args[0], Some(TBytes))
-          if !ty_compat(TBytes, aty) {
+          if !ty_compat(TBytes, aty) && !ty_compat(TImmBytes, aty) {
             tc_err(
               tc,
               sp,
               "E_TYPE_MISMATCH",
-              "`StringBuilder::write_bytes` expects `Bytes`",
+              "`StringBuilder::write_bytes` expects `Bytes` or `ImmBytes`",
               "Bytes",
               ty_to_string(aty),
-              "pass a `Bytes`",
+              "pass a `Bytes` or `ImmBytes`",
             )
           }
         }
@@ -23941,6 +24053,20 @@ fn check_method_call(
           )
         }
         return TBytes
+      }
+      if method_name == "take_imm_bytes" {
+        if args.length() != 0 {
+          tc_err(
+            tc,
+            sp,
+            "E_ARITY",
+            "`StringBuilder::take_imm_bytes` expects 0 arguments",
+            "0 arguments",
+            args.length().to_string() + " arguments",
+            "call `sb.take_imm_bytes()`",
+          )
+        }
+        return TImmBytes
       }
       if method_name == "length" {
         return TInt
@@ -24130,6 +24256,113 @@ fn check_method_call(
         }
         return TBytesView
       }
+      if method_name == "is_empty" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`Bytes::is_empty` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `b.is_empty()`")
+        }
+        return TBool
+      }
+      if method_name == "to_imm" || method_name == "take_imm" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`Bytes::" + method_name + "` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `b." + method_name + "()`")
+        }
+        return TImmBytes
+      }
+    }
+    TImmBytes => {
+      if method_name == "length" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::length` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `b.length()`")
+        }
+        return TInt
+      }
+      if method_name == "is_empty" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::is_empty` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `b.is_empty()`")
+        }
+        return TBool
+      }
+      if method_name == "copy" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::copy` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `b.copy()`")
+        }
+        return TImmBytes
+      }
+      if method_name == "slice" {
+        if args.length() >= 1 {
+          let _ = check_expr(tc, env, args[0], Some(TInt))
+        }
+        if args.length() >= 2 {
+          let _ = check_expr(tc, env, args[1], Some(TInt))
+        }
+        return TImmBytes
+      }
+      if method_name == "concat" {
+        if args.length() >= 1 {
+          let aty = check_expr(tc, env, args[0], Some(TImmBytes))
+          if !ty_compat(TImmBytes, aty) {
+            tc_err(tc, sp, "E_TYPE_MISMATCH", "`ImmBytes::concat` expects `ImmBytes`", "ImmBytes", ty_to_string(aty), "pass an `ImmBytes` value")
+          }
+        }
+        return TImmBytes
+      }
+      if method_name == "to_bytes" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::to_bytes` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `b.to_bytes()`")
+        }
+        return TBytes
+      }
+      if method_name == "to_string" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::to_string` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `b.to_string()`")
+        }
+        return TString
+      }
+      match bytes_read_ret_ty(method_name) {
+        Some(rty2) => {
+          if args.length() != 1 {
+            tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::" + method_name + "` expects 1 argument (offset)", "1 argument", args.length().to_string() + " arguments", "pass an `Int` byte offset")
+          } else {
+            let aty = check_expr(tc, env, args[0], Some(TInt))
+            if !ty_compat(TInt, aty) {
+              tc_err(tc, expr_span(args[0]), "E_TYPE_MISMATCH", "`ImmBytes::" + method_name + "` expects `Int` offset", "Int", ty_to_string(aty), "pass an `Int` byte offset")
+            }
+          }
+          return rty2
+        }
+        None => ()
+      }
+      if method_name == "blit_to" {
+        if args.length() != 4 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::blit_to` expects 4 arguments (dst, src_off, dst_off, len)", "4 arguments", args.length().to_string() + " arguments", "call `src.blit_to(dst, src_off, dst_off, len)`")
+        } else {
+          let dty = check_expr(tc, env, args[0], Some(TBytes))
+          if !ty_compat(TBytes, dty) {
+            tc_err(tc, expr_span(args[0]), "E_TYPE_MISMATCH", "`ImmBytes::blit_to` expects `Bytes` destination", "Bytes", ty_to_string(dty), "pass a `Bytes` destination")
+          }
+          let mut ai = 1
+          while ai < 4 {
+            let ity = check_expr(tc, env, args[ai], Some(TInt))
+            if !ty_compat(TInt, ity) {
+              tc_err(tc, expr_span(args[ai]), "E_TYPE_MISMATCH", "`ImmBytes::blit_to` offset/length expects `Int`", "Int", ty_to_string(ity), "pass an `Int` value")
+            }
+            ai = ai + 1
+          }
+        }
+        return TUnit
+      }
+      if method_name == "as_view" {
+        return TImmBytesView
+      }
+      if method_name == "view" {
+        if args.length() >= 1 {
+          let _ = check_expr(tc, env, args[0], Some(TInt))
+        }
+        if args.length() >= 2 {
+          let _ = check_expr(tc, env, args[1], Some(TInt))
+        }
+        return TImmBytesView
+      }
     }
     TStrView => {
       if method_name == "length" {
@@ -24236,7 +24469,9 @@ fn check_method_call(
         return TString
       }
     }
-    TBytesView => {
+    TBytesView | TImmBytesView => {
+      let is_imm_bv = match recv_ty { TImmBytesView => true; _ => false }
+      let bv_name = if is_imm_bv { "ImmBytesView" } else { "BytesView" }
       if method_name == "length" {
         return TInt
       }
@@ -24244,13 +24479,13 @@ fn check_method_call(
         return TBool
       }
       match bytes_read_ret_ty(method_name) {
-        Some(rty) => {
+        Some(rty2) => {
           if args.length() != 1 {
             tc_err(
               tc,
               sp,
               "E_ARITY_MISMATCH",
-              "`BytesView::" + method_name + "` expects 1 argument (offset)",
+              "`" + bv_name + "::" + method_name + "` expects 1 argument (offset)",
               "1 argument",
               args.length().to_string() + " arguments",
               "pass an `Int` byte offset",
@@ -24262,14 +24497,14 @@ fn check_method_call(
                 tc,
                 expr_span(args[0]),
                 "E_TYPE_MISMATCH",
-                "`BytesView::" + method_name + "` expects `Int` offset",
+                "`" + bv_name + "::" + method_name + "` expects `Int` offset",
                 "Int",
                 ty_to_string(aty),
                 "pass an `Int` byte offset",
               )
             }
           }
-          return rty
+          return rty2
         }
         None => ()
       }
@@ -24279,7 +24514,7 @@ fn check_method_call(
             tc,
             sp,
             "E_ARITY_MISMATCH",
-            "`BytesView::blit_to` expects 4 arguments (dst, src_off, dst_off, len)",
+            "`" + bv_name + "::blit_to` expects 4 arguments (dst, src_off, dst_off, len)",
             "4 arguments",
             args.length().to_string() + " arguments",
             "call `view.blit_to(dst, src_off, dst_off, len)`",
@@ -24291,7 +24526,7 @@ fn check_method_call(
               tc,
               expr_span(args[0]),
               "E_TYPE_MISMATCH",
-              "`BytesView::blit_to` expects `Bytes` destination",
+              "`" + bv_name + "::blit_to` expects `Bytes` destination",
               "Bytes",
               ty_to_string(dty),
               "pass a `Bytes` destination",
@@ -24305,7 +24540,7 @@ fn check_method_call(
                 tc,
                 expr_span(args[ai]),
                 "E_TYPE_MISMATCH",
-                "`BytesView::blit_to` offset/length expects `Int`",
+                "`" + bv_name + "::blit_to` offset/length expects `Int`",
                 "Int",
                 ty_to_string(ity),
                 "pass an `Int` value",
@@ -24323,10 +24558,16 @@ fn check_method_call(
         if args.length() >= 2 {
           let _ = check_expr(tc, env, args[1], Some(TInt))
         }
-        return TBytesView
+        return if is_imm_bv { TImmBytesView } else { TBytesView }
       }
       if method_name == "to_bytes" {
         return TBytes
+      }
+      if is_imm_bv && method_name == "to_imm_bytes" {
+        if args.length() != 0 {
+          tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytesView::to_imm_bytes` expects 0 arguments", "0 arguments", args.length().to_string() + " arguments", "call `v.to_imm_bytes()`")
+        }
+        return TImmBytes
       }
       if method_name == "to_string" {
         return TString
@@ -27848,15 +28089,15 @@ fn check_expr_inner(
             }
             if args.length() >= 2 {
               let dty = check_expr(tc, env, args[1], Some(TBytes))
-              if !ty_compat(TBytes, dty) {
+              if !ty_compat(TBytes, dty) && !ty_compat(TImmBytes, dty) {
                 tc_err(
                   tc,
                   expr_span(args[1]),
                   "E_TYPE_MISMATCH",
-                  "`fs_write_atomic_bytes` expects `Bytes` data",
+                  "`fs_write_atomic_bytes` expects `Bytes` or `ImmBytes` data",
                   "Bytes",
                   ty_to_string(dty),
-                  "pass a `Bytes` value",
+                  "pass a `Bytes` or `ImmBytes` value",
                 )
               }
             }
@@ -28887,6 +29128,44 @@ fn check_expr_inner(
               }
             }
             return TBytes
+          }
+          if qual == "ImmBytes" && mem == "new" {
+            let had_named = check_builtin_no_named_args(tc, env, args, "ImmBytes::new")
+            if args.length() != 0 {
+              tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::new` expects 0 arguments, found " + args.length().to_string(), "0 args", args.length().to_string() + " args", "call `ImmBytes::new()`")
+              if !had_named {
+                let mut ai = 0
+                while ai < args.length() {
+                  let _ = check_expr(tc, env, args[ai], None)
+                  ai = ai + 1
+                }
+              }
+            }
+            return TImmBytes
+          }
+          if qual == "ImmBytes" && mem == "from_string" {
+            let had_named = check_builtin_no_named_args(tc, env, args, "ImmBytes::from_string")
+            if args.length() != 1 {
+              tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::from_string` expects 1 argument, found " + args.length().to_string(), "1 arg", args.length().to_string() + " args", "call `ImmBytes::from_string(s)`")
+            } else if !had_named {
+              let sty = check_expr(tc, env, args[0], Some(TString))
+              if !ty_compat(TString, sty) {
+                tc_err(tc, expr_span(args[0]), "E_TYPE_MISMATCH", "`ImmBytes::from_string` expects `String`", "String", ty_to_string(sty), "pass a `String`")
+              }
+            }
+            return TImmBytes
+          }
+          if qual == "ImmBytes" && mem == "from_bytes" {
+            let had_named = check_builtin_no_named_args(tc, env, args, "ImmBytes::from_bytes")
+            if args.length() != 1 {
+              tc_err(tc, sp, "E_ARITY_MISMATCH", "`ImmBytes::from_bytes` expects 1 argument, found " + args.length().to_string(), "1 arg", args.length().to_string() + " args", "call `ImmBytes::from_bytes(b)`")
+            } else if !had_named {
+              let bty = check_expr(tc, env, args[0], Some(TBytes))
+              if !ty_compat(TBytes, bty) {
+                tc_err(tc, expr_span(args[0]), "E_TYPE_MISMATCH", "`ImmBytes::from_bytes` expects `Bytes`", "Bytes", ty_to_string(bty), "pass a `Bytes`")
+              }
+            }
+            return TImmBytes
           }
           if qual == "Map" && mem == "new" {
             let had_named = check_builtin_no_named_args(tc, env, args, "Map::new")
@@ -30061,7 +30340,7 @@ fn check_expr_inner(
           let _ = check_expr(tc, env, idx, Some(TInt))
           TInt
         }
-        TBytes | TBytesView => {
+        TBytes | TImmBytes | TBytesView | TImmBytesView => {
           tc_let_infer_set(tc, sp, LI_TAG_IDX_OBJ, oty)
           let _ = check_expr(tc, env, idx, Some(TInt))
           TByte

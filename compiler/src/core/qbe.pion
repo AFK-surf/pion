@@ -1079,8 +1079,10 @@ fn qbe_is_niche_opt_inner(g : QbeGen, raw_t : Ty) -> Bool {
     | TImmArray(_)
     | TMap(_, _)
     | TBytes
+    | TImmBytes
     | TStrView
     | TBytesView
+    | TImmBytesView
     | TStringBuilder
     | TChannel(_)
     | TMutex(_)
@@ -1577,7 +1579,7 @@ fn qbe_canon_rc_tag(g : QbeGen, t : Ty) -> String {
     return ""
   }
   match t {
-    TMap(_, _) | TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TStrView | TBytesView | TDynTrait(_) =>
+    TMap(_, _) | TChannel(_) | TMutex(_) | TStrong(_) | TWeak(_) | TStrView | TBytesView | TImmBytesView | TDynTrait(_) =>
       return ""
     TOption(inner) => {
       match inner {
@@ -7451,7 +7453,7 @@ fn qbe_ty_needs_deep_freeze_resolved(g : QbeGen, ty : Ty, depth : Int) -> Bool {
     return false
   }
   match ty {
-    TDynTrait(_) | TStrView | TBytesView => true
+    TDynTrait(_) | TStrView | TBytesView | TImmBytesView => true
     TOption(inner) =>
       if qbe_is_niche_opt_inner(g, inner) {
         qbe_ty_needs_deep_freeze_resolved(g, inner, depth + 1)
@@ -12731,8 +12733,10 @@ fn qbe_freeze_ty_key_inner(ty : Ty) -> String {
     TChar => "ch"
     TString => "str"
     TBytes => "bytes"
+    TImmBytes => "immbytes"
     TStrView => "strview"
     TBytesView => "bytesview"
+    TImmBytesView => "immbytesview"
     TStringBuilder => "sb"
     TPtr => "ptr"
     TUnit => "u"
@@ -13669,7 +13673,7 @@ fn qbe_type_needs_eq_fn(g : QbeGen, ty : Ty) -> Bool {
         Some(pinfo) => pinfo.has_float || pinfo.has_custom_eq
         None => true
       }
-    TStrView | TBytes | TBytesView => true
+    TStrView | TBytes | TImmBytes | TBytesView | TImmBytesView => true
     TStruct(sname, _) =>
       match qbe_lookup_builtin_eq_impl(g, rty) {
         Some(_) => true
@@ -13760,7 +13764,7 @@ fn qbe_emit_eq_field_cmp_ptrs(
       sb.write_string("    %bv_" + pfx + " =l loadl " + bp + "\n")
       sb.write_string("    %ok_" + pfx + " =w call $pion_str_eq(l %av_" + pfx + ", l %bv_" + pfx + ")\n")
     }
-    TStrView | TBytesView => {
+    TStrView | TBytesView | TImmBytesView => {
       let eq_bytes_sym = qbe_ensure_view_eq_bytes_fn(g)
       sb.write_string("    %av_" + pfx + " =l loadl " + ap + "\n")
       sb.write_string("    %bv_" + pfx + " =l loadl " + bp + "\n")
@@ -14057,10 +14061,10 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
     // never `cap`; `StrView` / `BytesView` (`+0` owner, `+8` ptr, `+16` len)
     // compare the viewed range. `view_eq_bytes` returns 1 for `n == 0` before
     // touching data.
-    TBytes | TStrView | TBytesView => {
+    TBytes | TImmBytes | TStrView | TBytesView | TImmBytesView => {
       let eq_bytes_sym = qbe_ensure_view_eq_bytes_fn(g)
       let is_view = match rty {
-        TStrView | TBytesView => true
+        TStrView | TBytesView | TImmBytesView => true
         _ => false
       }
       let data_off = if is_view { "8" } else { "16" }
@@ -14138,7 +14142,7 @@ fn qbe_ensure_eq_fn_resolved(g : QbeGen, rty : Ty) -> String {
           match inner {
             TString =>
               sb.write_string("    %ok =w call $pion_str_eq(l %a, l %b)\n    ret %ok\n")
-            TStrView | TBytesView => {
+            TStrView | TBytesView | TImmBytesView => {
               let eq_bytes_sym = qbe_ensure_view_eq_bytes_fn(g)
               sb.write_string("    %l1p =l add %a, 16\n    %l1 =l loadl %l1p\n")
               sb.write_string("    %l2p =l add %b, 16\n    %l2 =l loadl %l2p\n")
@@ -17388,7 +17392,7 @@ fn qbe_probe_expr_ty_with(
           } else {
             None
           }
-        Some(TBytes) =>
+        Some(TBytes) | Some(TImmBytes) =>
           if mname == "length" {
             Some(TInt)
           } else if is_bytes_read_method(mname) {
@@ -17406,7 +17410,7 @@ fn qbe_probe_expr_ty_with(
           } else {
             None
           }
-        Some(TBytesView) =>
+        Some(TBytesView) | Some(TImmBytesView) =>
           if mname == "length" {
             Some(TInt)
           } else if is_bytes_read_method(mname) {
@@ -17513,7 +17517,7 @@ fn qbe_probe_expr_ty_with(
       match qbe_probe_expr_ty_with(g, obj, hints) {
         Some(TArray(et)) | Some(TFixedArray(et)) | Some(TImmArray(et)) =>
           if !ty_has_unresolved(et) { Some(et) } else { None }
-        Some(TBytes) => Some(TByte)
+        Some(TBytes) | Some(TImmBytes) | Some(TBytesView) | Some(TImmBytesView) => Some(TByte)
         _ => None
       }
     EUnary(op, inner, _) =>
