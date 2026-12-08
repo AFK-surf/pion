@@ -992,6 +992,44 @@ static void test_sha256(void) {
         pion_rc_dec(h);
         pion_rc_dec(exp);
     }
+    /* Cross-check hardware-accelerated pion_cli_sha256_buf against NIST vectors
+     * and pion_sha256_hex across empty, block-boundary, unaligned, and multi-block inputs. */
+    extern char *pion_cli_sha256_buf(const char *data, int64_t len);
+    for (size_t i = 0; i < sizeof(vecs) / sizeof(vecs[0]); i++) {
+        char *ch = pion_cli_sha256_buf(vecs[i].in, (int64_t)strlen(vecs[i].in));
+        assert(ch != NULL && strcmp(ch, vecs[i].hex) == 0);
+        free(ch);
+    }
+    {
+        char *emp = pion_cli_sha256_buf(NULL, 0);
+        assert(emp != NULL && strcmp(emp, vecs[0].hex) == 0);
+        free(emp);
+        assert(pion_cli_sha256_buf(NULL, 1) == NULL);
+        assert(pion_cli_sha256_buf("", -1) == NULL);
+    }
+    for (size_t i = 0; i < sizeof(bvecs) / sizeof(bvecs[0]); i++) {
+        char *ch = pion_cli_sha256_buf(bbuf, (int64_t)bvecs[i].len);
+        assert(ch != NULL && strcmp(ch, bvecs[i].hex) == 0);
+        free(ch);
+    }
+    const int64_t big_lens[] = {1, 63, 64, 65, 127, 128, 129, 1024, 65537};
+    char *big_buf = (char *)malloc(65540);
+    assert(big_buf != NULL);
+    for (int i = 0; i < 65540; i++) {
+        big_buf[i] = (char)((i * 131 + 17) & 0xFF);
+    }
+    for (size_t i = 0; i < sizeof(big_lens) / sizeof(big_lens[0]); i++) {
+        int64_t n = big_lens[i];
+        int off = (int)(i & 3u);
+        void *s = pion_str_from_cstr(big_buf + off, n);
+        void *h_rt = pion_sha256_hex(s);
+        char *h_cli = pion_cli_sha256_buf(big_buf + off, n);
+        assert(h_cli != NULL && strcmp(h_cli, ((PionString *)h_rt)->data) == 0);
+        free(h_cli);
+        pion_rc_dec(h_rt);
+        pion_rc_dec(s);
+    }
+    free(big_buf);
     printf("[PASS] sha256\n");
 }
 

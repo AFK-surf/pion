@@ -899,6 +899,9 @@ struct SigDepCtx {
   shared_ctx_seq : Array[Int]
   mut local_gen : Int
   shared_slot_gen : Array[Int]
+  /// Shared `[cslot_gen, cached_cslot_gen, cached_cslot_val, cb_gen, cached_cb_gen, cached_cb_val]`
+  /// for O(1) `sig_outer_cslots_fp` caching across loop fixed-point checks.
+  shared_fp_state : Array[Int]
   slot_birth : Map[String, Int]
   outer_slot_watermark : Int
 }
@@ -1081,6 +1084,7 @@ fn sig_dep_ctx_new(
     shared_ctx_seq: [1],
     local_gen: 0,
     shared_slot_gen: [0],
+    shared_fp_state: [0, -1, 0, 0, -1, 0],
     slot_birth: Map([]),
     outer_slot_watermark: 1000000000,
   }
@@ -1158,6 +1162,7 @@ fn sig_dep_ctx_child_for_cb(
     shared_ctx_seq: parent.shared_ctx_seq,
     local_gen: 0,
     shared_slot_gen: parent.shared_slot_gen,
+    shared_fp_state: parent.shared_fp_state,
     slot_birth: parent.slot_birth,
     outer_slot_watermark: parent.slot_birth.length(),
   }
@@ -1200,6 +1205,9 @@ fn sig_local_callable_get_entry(
   ctx : SigDepCtx,
   name : String,
 ) -> Option[SigLocalCallable] {
+  if ctx.local_callables.length() == 0 {
+    return None
+  }
   let d = sig_bound_depth(bound, name)
   if d <= 0 {
     return None
@@ -1283,6 +1291,7 @@ fn sig_union_str_array_changed(cur : Array[String], extra : Array[String]) -> Bo
 ///|
 fn sig_bump_slot_gen(ctx : SigDepCtx, sk : String) -> Unit {
   ctx.local_gen = ctx.local_gen + 1
+  ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
   match ctx.slot_birth.get(sk) {
     Some(b) =>
       if b < ctx.outer_slot_watermark {
@@ -1362,6 +1371,7 @@ fn sig_cslot_new(ctx : SigDepCtx) -> String {
   ctx.cslot_dirty.set(ck, false)
   ctx.cslot_order.push(ck)
   ctx.slot_birth.set(ck, ctx.slot_birth.length())
+  ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
   ck
 }
 
@@ -1382,6 +1392,7 @@ fn sig_add_slot_mut_link(ctx : SigDepCtx, link : String) -> Unit {
   if !ctx.slot_mut_links_seen.contains(link) {
     ctx.slot_mut_links_seen.set(link, true)
     ctx.slot_mut_links.push(link)
+    ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
   }
 }
 
@@ -1392,6 +1403,7 @@ fn sig_mark_all_cslots_dirty(ctx : SigDepCtx) -> Unit {
     ctx.cslot_dirty_prefix_max[0] = n
     ctx.local_gen = ctx.local_gen + 1
     ctx.shared_slot_gen[0] = ctx.shared_slot_gen[0] + 1
+    ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
   }
 }
 
@@ -1409,6 +1421,7 @@ fn sig_ensure_cslot_hub(ctx : SigDepCtx) -> String {
   if !ctx.cslot_hub_seen.contains(n) {
     ctx.cslot_hub_seen.set(n, true)
     ctx.cslot_hub_lens.push(n)
+    ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
   }
   sig_cslot_hub_key(ctx, n)
 }
@@ -1474,8 +1487,11 @@ fn sig_cslot_add_targets_mode(
       arr.length() > 0
     }
   }
-  if bump && changed {
-    sig_bump_slot_gen(ctx, ck)
+  if changed {
+    ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
+    if bump {
+      sig_bump_slot_gen(ctx, ck)
+    }
   }
 }
 
@@ -1515,8 +1531,11 @@ fn sig_cslot_add_field_mode(
       true
     }
   }
-  if bump && changed {
-    sig_bump_slot_gen(ctx, ck)
+  if changed {
+    ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
+    if bump {
+      sig_bump_slot_gen(ctx, ck)
+    }
   }
 }
 
@@ -1528,8 +1547,14 @@ fn sig_cslot_add_field(ctx : SigDepCtx, ck : String, fkey : String, ts : Array[S
 ///|
 fn sig_cslot_record_ref(ctx : SigDepCtx, ck : String, fkey : String) -> Unit {
   match ctx.cslot_ref_keys.get(ck) {
-    Some(cur) => sig_union_str_array(cur, [fkey])
-    None => ctx.cslot_ref_keys.set(ck, [fkey])
+    Some(cur) =>
+      if sig_union_str_array_changed(cur, [fkey]) {
+        ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
+      }
+    None => {
+      ctx.cslot_ref_keys.set(ck, [fkey])
+      ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
+    }
   }
 }
 
@@ -2119,6 +2144,7 @@ fn sig_eval_local_let_rhs(
             sig_cslot_mark_dirty(ctx, ck)
           } else {
             ctx.cslot_dirty.set(ck, true)
+            ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
           }
           sig_collect_expr_param_srcs(se, bound, ctx, param_srcs)
           let st : Array[String] = []
@@ -2226,6 +2252,7 @@ fn sig_eval_local_let_rhs(
                 sig_cslot_mark_dirty(ctx, ck)
               } else {
                 ctx.cslot_dirty.set(ck, true)
+                ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
               }
             }
           _ => ()
@@ -3435,6 +3462,9 @@ fn sig_local_callable_prune(
   ctx : SigDepCtx,
   name : String,
 ) -> Unit {
+  if ctx.local_callables.length() == 0 {
+    return
+  }
   let d = sig_bound_depth(bound, name)
   match ctx.local_callables.get(name) {
     Some(stack) => {
@@ -3458,6 +3488,9 @@ fn sig_unshadowed_param_idx(
   param_depth : Map[String, Int],
   name : String,
 ) -> Int {
+  if param_idx.length() == 0 {
+    return -1
+  }
   match param_idx.get(name) {
     Some(pi) => {
       let want = match param_depth.get(name) {
@@ -3979,6 +4012,7 @@ fn sig_materialize_closure(
           }
           ctx.cb_states.set(existing_key, fresh)
           ctx.cb_order.push(existing_key)
+          ctx.shared_fp_state[3] = ctx.shared_fp_state[3] + 1
           fresh
         }
       }
@@ -4018,6 +4052,7 @@ fn sig_materialize_closure(
       ctx.cb_by_site.set(csite, cb_key)
       ctx.cb_states.set(cb_key, fresh)
       ctx.cb_order.push(cb_key)
+      ctx.shared_fp_state[3] = ctx.shared_fp_state[3] + 1
       fresh
     }
   }
@@ -4205,6 +4240,7 @@ fn sig_materialize_closure(
       panic("PION_SIG_VERIFY_CB_CACHE mismatch on " + st.cb_key + " (site=" + csite + ")")
     }
   }
+  ctx.shared_fp_state[3] = ctx.shared_fp_state[3] + 1
   if ctx.shared_slot_gen[0] == slot_gen_before && ctx.cslot_order.length() == cslot_n_before {
     st.last_ctx_id = ctx.ctx_id
     st.last_local_gen = ctx.local_gen
@@ -5473,31 +5509,48 @@ fn sig_collect_expr_deps(
     | EUnit(_)
     | EPath(_, _, _) => return
     EIdent(name, _) => {
-      let pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, name)
-      if pidx >= 0 {
-        ctx.direct_callp.set(pidx, true)
-      } else if sig_is_bound(bound, name) {
-        match sig_local_callable_get_entry(bound, ctx, name) {
-          Some(entry) => {
-            let psrcs = sig_entry_all_param_srcs(entry, ctx)
-            if psrcs.length() > 0 {
-              sig_mark_param_srcs_direct_call(psrcs, ctx)
-            }
-            if sig_entry_may_have_cb(entry, ctx) {
-              let cb_ts : Array[String] = []
-              sig_collect_entry_cb_targets(entry, ctx, cb_ts)
-              let mut cbi = 0
-              while cbi < cb_ts.length() {
-                let desc = cb_ts[cbi] + "@0"
-                if !calls.contains(desc) {
-                  calls.set(desc, true)
-                  call_list.push(desc)
-                }
-                cbi = cbi + 1
+      let bd = sig_bound_depth(bound, name)
+      if bd > 0 {
+        if ctx.param_idx.length() > 0 {
+          match ctx.param_idx.get(name) {
+            Some(pidx) => {
+              let want = match ctx.param_depth.get(name) {
+                Some(d) => d
+                None => 1
+              }
+              if bd == want {
+                ctx.direct_callp.set(pidx, true)
+                return
               }
             }
+            None => ()
           }
-          None => ()
+        }
+        if ctx.local_callables.length() > 0 {
+          match ctx.local_callables.get(name) {
+            Some(stack) =>
+              if stack.length() > 0 && stack[stack.length() - 1].depth == bd {
+                let entry = stack[stack.length() - 1]
+                let psrcs = sig_entry_all_param_srcs(entry, ctx)
+                if psrcs.length() > 0 {
+                  sig_mark_param_srcs_direct_call(psrcs, ctx)
+                }
+                if sig_entry_may_have_cb(entry, ctx) {
+                  let cb_ts : Array[String] = []
+                  sig_collect_entry_cb_targets(entry, ctx, cb_ts)
+                  let mut cbi = 0
+                  while cbi < cb_ts.length() {
+                    let desc = cb_ts[cbi] + "@0"
+                    if !calls.contains(desc) {
+                      calls.set(desc, true)
+                      call_list.push(desc)
+                    }
+                    cbi = cbi + 1
+                  }
+                }
+              }
+            None => ()
+          }
         }
       } else if !idents.contains(name) {
         idents.set(name, true)
@@ -5554,31 +5607,49 @@ fn sig_collect_expr_deps(
     }
     match cur {
       EIdent(name, _) => {
-        let pidx = sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, name)
-        if pidx >= 0 {
-          ctx.direct_callp.set(pidx, true)
-        } else if sig_is_bound(bound, name) {
-          match sig_local_callable_get_entry(bound, ctx, name) {
-            Some(entry) => {
-              let psrcs = sig_entry_all_param_srcs(entry, ctx)
-              if psrcs.length() > 0 {
-                sig_mark_param_srcs_direct_call(psrcs, ctx)
-              }
-              if sig_entry_may_have_cb(entry, ctx) {
-                let cb_ts : Array[String] = []
-                sig_collect_entry_cb_targets(entry, ctx, cb_ts)
-                let mut cbi = 0
-                while cbi < cb_ts.length() {
-                  let desc = cb_ts[cbi] + "@0"
-                  if !calls.contains(desc) {
-                    calls.set(desc, true)
-                    call_list.push(desc)
-                  }
-                  cbi = cbi + 1
+        let bd = sig_bound_depth(bound, name)
+        if bd > 0 {
+          let mut hit_param = false
+          if ctx.param_idx.length() > 0 {
+            match ctx.param_idx.get(name) {
+              Some(pidx) => {
+                let want = match ctx.param_depth.get(name) {
+                  Some(d) => d
+                  None => 1
+                }
+                if bd == want {
+                  ctx.direct_callp.set(pidx, true)
+                  hit_param = true
                 }
               }
+              None => ()
             }
-            None => ()
+          }
+          if !hit_param && ctx.local_callables.length() > 0 {
+            match ctx.local_callables.get(name) {
+              Some(stack) =>
+                if stack.length() > 0 && stack[stack.length() - 1].depth == bd {
+                  let entry = stack[stack.length() - 1]
+                  let psrcs = sig_entry_all_param_srcs(entry, ctx)
+                  if psrcs.length() > 0 {
+                    sig_mark_param_srcs_direct_call(psrcs, ctx)
+                  }
+                  if sig_entry_may_have_cb(entry, ctx) {
+                    let cb_ts : Array[String] = []
+                    sig_collect_entry_cb_targets(entry, ctx, cb_ts)
+                    let mut cbi = 0
+                    while cbi < cb_ts.length() {
+                      let desc = cb_ts[cbi] + "@0"
+                      if !calls.contains(desc) {
+                        calls.set(desc, true)
+                        call_list.push(desc)
+                      }
+                      cbi = cbi + 1
+                    }
+                  }
+                }
+              None => ()
+            }
           }
         } else if !idents.contains(name) {
           idents.set(name, true)
@@ -6473,19 +6544,43 @@ fn sig_outer_cslots_fp(
   bound : Map[String, Int],
   ctx : SigDepCtx,
 ) -> Int {
-  let mut fp = ctx.cslot_order.length() * 8 +
-    ctx.cslot_dirty_prefix_max[0] * 3 +
-    ctx.cslot_hub_lens.length() * 5 +
-    ctx.slot_mut_links.length() * 2
-  let mut hi_fp = 0
-  while hi_fp < ctx.cslot_hub_lens.length() {
-    let hkey = sig_cslot_hub_key(ctx, ctx.cslot_hub_lens[hi_fp])
-    match ctx.cslot_targets.get(hkey) {
-      Some(ts) => fp = fp + ts.length() * 2
-      None => ()
+  let cslot_fp = if ctx.shared_fp_state[1] == ctx.shared_fp_state[0] {
+    ctx.shared_fp_state[2]
+  } else {
+    let mut cfp = ctx.cslot_order.length() * 8 +
+      ctx.cslot_dirty_prefix_max[0] * 3 +
+      ctx.cslot_hub_lens.length() * 5 +
+      ctx.slot_mut_links.length() * 2
+    let mut hi_fp = 0
+    while hi_fp < ctx.cslot_hub_lens.length() {
+      let hkey = sig_cslot_hub_key(ctx, ctx.cslot_hub_lens[hi_fp])
+      match ctx.cslot_targets.get(hkey) {
+        Some(ts) => cfp = cfp + ts.length() * 2
+        None => ()
+      }
+      hi_fp = hi_fp + 1
     }
-    hi_fp = hi_fp + 1
+    let mut ci = 0
+    while ci < ctx.cslot_order.length() {
+      let ck = ctx.cslot_order[ci]
+      match ctx.cslot_targets.get(ck) {
+        Some(ts) => cfp = cfp + ts.length() * 2
+        None => ()
+      }
+      match ctx.cslot_ref_keys.get(ck) {
+        Some(rs) => cfp = cfp + rs.length()
+        None => ()
+      }
+      if sig_cslot_is_dirty(ctx, ck) {
+        cfp = cfp + 1
+      }
+      ci = ci + 1
+    }
+    ctx.shared_fp_state[1] = ctx.shared_fp_state[0]
+    ctx.shared_fp_state[2] = cfp
+    cfp
   }
+  let mut fp = cslot_fp
   let mut i = 0
   while i < outer_keys.length() {
     match sig_local_callable_get_entry(bound, ctx, outer_keys[i]) {
@@ -6509,59 +6604,55 @@ fn sig_outer_cslots_fp(
     }
     i = i + 1
   }
-  let mut ci = 0
-  while ci < ctx.cslot_order.length() {
-    let ck = ctx.cslot_order[ci]
-    match ctx.cslot_targets.get(ck) {
-      Some(ts) => fp = fp + ts.length() * 2
-      None => ()
-    }
-    match ctx.cslot_ref_keys.get(ck) {
-      Some(rs) => fp = fp + rs.length()
-      None => ()
-    }
-    if sig_cslot_is_dirty(ctx, ck) {
-      fp = fp + 1
-    }
-    ci = ci + 1
-  }
-  let mut cbi = 0
-  while cbi < ctx.cb_order.length() {
-    match ctx.cb_states.get(ctx.cb_order[cbi]) {
-      Some(st) => {
-        fp = fp +
-          st.ident_list.length() * 2 +
-          st.call_list.length() * 2 +
-          st.direct_callp.length() +
-          st.fwd_callp_list.length() +
-          st.mut_param_fwds.length() +
-          st.cb_mut_fwds.length() +
-          st.cb_param_calls.length() +
-          st.cb_param_fwds.length()
-        let mpkeys = st.mut_param_writes.keys()
-        let mut mpi = 0
-        while mpi < mpkeys.length() {
-          match st.mut_param_writes.get(mpkeys[mpi]) {
-            Some(vs) => fp = fp + vs.length()
-            None => ()
+  let cb_fp = if ctx.shared_fp_state[4] == ctx.shared_fp_state[3] {
+    ctx.shared_fp_state[5]
+  } else {
+    let mut bfp = 0
+    let mut cbi = 0
+    while cbi < ctx.cb_order.length() {
+      match ctx.cb_states.get(ctx.cb_order[cbi]) {
+        Some(st) => {
+          bfp = bfp +
+            st.ident_list.length() * 2 +
+            st.call_list.length() * 2 +
+            st.direct_callp.length() +
+            st.fwd_callp_list.length() +
+            st.mut_param_fwds.length() +
+            st.cb_mut_fwds.length() +
+            st.cb_param_calls.length() +
+            st.cb_param_fwds.length()
+          if st.mut_param_writes.length() > 0 {
+            let mpkeys = st.mut_param_writes.keys()
+            let mut mpi = 0
+            while mpi < mpkeys.length() {
+              match st.mut_param_writes.get(mpkeys[mpi]) {
+                Some(vs) => bfp = bfp + vs.length()
+                None => ()
+              }
+              mpi = mpi + 1
+            }
           }
-          mpi = mpi + 1
-        }
-        let cmkeys = st.cb_mut_writes.keys()
-        let mut cmi = 0
-        while cmi < cmkeys.length() {
-          match st.cb_mut_writes.get(cmkeys[cmi]) {
-            Some(vs) => fp = fp + vs.length()
-            None => ()
+          if st.cb_mut_writes.length() > 0 {
+            let cmkeys = st.cb_mut_writes.keys()
+            let mut cmi = 0
+            while cmi < cmkeys.length() {
+              match st.cb_mut_writes.get(cmkeys[cmi]) {
+                Some(vs) => bfp = bfp + vs.length()
+                None => ()
+              }
+              cmi = cmi + 1
+            }
           }
-          cmi = cmi + 1
         }
+        None => ()
       }
-      None => ()
+      cbi = cbi + 1
     }
-    cbi = cbi + 1
+    ctx.shared_fp_state[4] = ctx.shared_fp_state[3]
+    ctx.shared_fp_state[5] = bfp
+    bfp
   }
-  fp
+  fp + cb_fp
 }
 
 ///|
@@ -6572,6 +6663,7 @@ fn sig_fallback_dirty_outer_cslots(
 ) -> Unit {
   ctx.local_gen = ctx.local_gen + 1
   ctx.shared_slot_gen[0] = ctx.shared_slot_gen[0] + 1
+  ctx.shared_fp_state[0] = ctx.shared_fp_state[0] + 1
   let all_mut_targets : Array[String] = []
   let all_mut_psrcs : Array[String] = []
   let mut i = 0
@@ -7416,11 +7508,19 @@ fn sig_collect_stmts_deps_impl(
       }
       SWhile(cond, body, _) => {
         sig_collect_expr_deps(cond, bound, idents, ident_list, calls, call_list, ctx)
-        let outer_keys = ctx.local_callables.keys()
+        let outer_keys = if ctx.local_callables.length() == 0 {
+          ctx.empty_strs
+        } else {
+          ctx.local_callables.keys()
+        }
         ctx.cond_depth = ctx.cond_depth + 1
         let mut iter = 0
         let mut fp_before = sig_outer_cslots_fp(outer_keys, bound, ctx)
         while iter < 64 {
+          let lg0 = ctx.local_gen
+          let sg0 = ctx.shared_slot_gen[0]
+          let cg0 = ctx.shared_fp_state[0]
+          let cbg0 = ctx.shared_fp_state[3]
           let pbinds : Array[String] = []
           sig_bind_cond_pat_from_expr(cond, bound, ctx, pbinds)
           sig_collect_stmts_deps(body, bound, idents, ident_list, calls, call_list, ctx)
@@ -7431,6 +7531,12 @@ fn sig_collect_stmts_deps_impl(
             bi = bi + 1
           }
           sig_collect_expr_deps(cond, bound, idents, ident_list, calls, call_list, ctx)
+          if ctx.local_gen == lg0 &&
+            ctx.shared_slot_gen[0] == sg0 &&
+            ctx.shared_fp_state[0] == cg0 &&
+            ctx.shared_fp_state[3] == cbg0 {
+            break
+          }
           let fp_after = sig_outer_cslots_fp(outer_keys, bound, ctx)
           if fp_after == fp_before {
             break
@@ -7481,15 +7587,29 @@ fn sig_collect_stmts_deps_impl(
           _ => sig_collect_stmts_deps([init_s], bound, idents, ident_list, calls, call_list, ctx)
         }
         sig_collect_expr_deps(cond, bound, idents, ident_list, calls, call_list, ctx)
-        let outer_keys = ctx.local_callables.keys()
+        let outer_keys = if ctx.local_callables.length() == 0 {
+          ctx.empty_strs
+        } else {
+          ctx.local_callables.keys()
+        }
         let step_stmts : Array[Stmt] = [step_s]
         ctx.cond_depth = ctx.cond_depth + 1
         let mut iter = 0
         let mut fp_before = sig_outer_cslots_fp(outer_keys, bound, ctx)
         while iter < 64 {
+          let lg0 = ctx.local_gen
+          let sg0 = ctx.shared_slot_gen[0]
+          let cg0 = ctx.shared_fp_state[0]
+          let cbg0 = ctx.shared_fp_state[3]
           sig_collect_stmts_deps(body, bound, idents, ident_list, calls, call_list, ctx)
           sig_collect_stmts_deps(step_stmts, bound, idents, ident_list, calls, call_list, ctx)
           sig_collect_expr_deps(cond, bound, idents, ident_list, calls, call_list, ctx)
+          if ctx.local_gen == lg0 &&
+            ctx.shared_slot_gen[0] == sg0 &&
+            ctx.shared_fp_state[0] == cg0 &&
+            ctx.shared_fp_state[3] == cbg0 {
+            break
+          }
           let fp_after = sig_outer_cslots_fp(outer_keys, bound, ctx)
           if fp_after == fp_before {
             break
@@ -7511,13 +7631,27 @@ fn sig_collect_stmts_deps_impl(
       SForRange(vname, s_e, e_e, _, body, _) => {
         sig_collect_expr_deps(s_e, bound, idents, ident_list, calls, call_list, ctx)
         sig_collect_expr_deps(e_e, bound, idents, ident_list, calls, call_list, ctx)
-        let outer_keys = ctx.local_callables.keys()
+        let outer_keys = if ctx.local_callables.length() == 0 {
+          ctx.empty_strs
+        } else {
+          ctx.local_callables.keys()
+        }
         sig_bound_push(bound, vname)
         ctx.cond_depth = ctx.cond_depth + 1
         let mut iter = 0
         let mut fp_before = sig_outer_cslots_fp(outer_keys, bound, ctx)
         while iter < 64 {
+          let lg0 = ctx.local_gen
+          let sg0 = ctx.shared_slot_gen[0]
+          let cg0 = ctx.shared_fp_state[0]
+          let cbg0 = ctx.shared_fp_state[3]
           sig_collect_stmts_deps(body, bound, idents, ident_list, calls, call_list, ctx)
+          if ctx.local_gen == lg0 &&
+            ctx.shared_slot_gen[0] == sg0 &&
+            ctx.shared_fp_state[0] == cg0 &&
+            ctx.shared_fp_state[3] == cbg0 {
+            break
+          }
           let fp_after = sig_outer_cslots_fp(outer_keys, bound, ctx)
           if fp_after == fp_before {
             break
@@ -7534,14 +7668,28 @@ fn sig_collect_stmts_deps_impl(
       }
       SForIn(iname, vname, iter_e, body, _) => {
         sig_collect_expr_deps(iter_e, bound, idents, ident_list, calls, call_list, ctx)
-        let outer_keys = ctx.local_callables.keys()
+        let outer_keys = if ctx.local_callables.length() == 0 {
+          ctx.empty_strs
+        } else {
+          ctx.local_callables.keys()
+        }
         sig_bound_push(bound, iname)
         sig_bound_push(bound, vname)
         ctx.cond_depth = ctx.cond_depth + 1
         let mut iter = 0
         let mut fp_before = sig_outer_cslots_fp(outer_keys, bound, ctx)
         while iter < 64 {
+          let lg0 = ctx.local_gen
+          let sg0 = ctx.shared_slot_gen[0]
+          let cg0 = ctx.shared_fp_state[0]
+          let cbg0 = ctx.shared_fp_state[3]
           sig_collect_stmts_deps(body, bound, idents, ident_list, calls, call_list, ctx)
+          if ctx.local_gen == lg0 &&
+            ctx.shared_slot_gen[0] == sg0 &&
+            ctx.shared_fp_state[0] == cg0 &&
+            ctx.shared_fp_state[3] == cbg0 {
+            break
+          }
           let fp_after = sig_outer_cslots_fp(outer_keys, bound, ctx)
           if fp_after == fp_before {
             break
@@ -7903,11 +8051,9 @@ fn sig_emit_fn_dep_line(
 ) -> Unit {
   let bound : Map[String, Int] = Map([])
   let param_idx : Map[String, Int] = Map([])
-  let param_callable : Map[Int, Bool] = Map([])
-  let param_noncallable : Map[Int, Bool] = Map([])
   let ctx = sig_dep_ctx_new(resolved_methods, has_tc, "fn_" + fn_key + "_", fn_key, param_idx)
-  ctx.param_callable = param_callable
-  ctx.param_noncallable = param_noncallable
+  let param_callable = ctx.param_callable
+  let param_noncallable = ctx.param_noncallable
   let mut pi = 0
   while pi < fd.params.length() {
     match fd.params[pi].default_expr {
