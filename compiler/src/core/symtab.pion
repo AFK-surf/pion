@@ -31,8 +31,8 @@ pub struct SymMatch {
 ///|
 pub struct BinSection {
   name : String
+  addr : Int64
   bytes : Int64
-  is_alloc : Bool
   is_exec : Bool
 }
 
@@ -618,20 +618,31 @@ pub fn symtab_parse_sections(data : Bytes) -> Result[Array[BinSection], String] 
       let sh_name = sym_u32_le(data, sh_off)
       let sh_type = sym_u32_le(data, sh_off + 4)
       let sh_flags = sym_u64_le(data, sh_off + 8)
+      let sh_addr = sym_u64_le(data, sh_off + 16)
+      let sh_offset = sym_u64_le(data, sh_off + 24)
       let sh_size = sym_u64_le(data, sh_off + 32)
-      if sh_type != 0L && sh_size > 0L {
-        let name = if shstr_size > 0L && sh_name < shstr_size {
-          sym_read_cstr(data, (shstr_off + sh_name).to_int(), (shstr_off + shstr_size).to_int())
-        } else {
-          "section_" + si.to_string()
+      if sh_type != 0L {
+        if sh_size < 0L {
+          return Err("ELF64 section size overflow")
         }
-        let sname = if name.length() > 0 { name } else { "section_" + si.to_string() }
-        out.push(BinSection::{
-          name: sname,
-          bytes: sh_size,
-          is_alloc: (sh_flags & 2L) != 0L,
-          is_exec: (sh_flags & 4L) != 0L,
-        })
+        // Validate file-backed sections (all non-SHT_NOBITS sections) against file bounds.
+        if sh_type != 8L && sh_size > 0L && !sym_range_ok(n, sh_offset, sh_size) {
+          return Err("ELF64 section out of bounds")
+        }
+        if sh_size > 0L {
+          let name = if shstr_size > 0L && sh_name < shstr_size {
+            sym_read_cstr(data, (shstr_off + sh_name).to_int(), (shstr_off + shstr_size).to_int())
+          } else {
+            "section_" + si.to_string()
+          }
+          let sname = if name.length() > 0 { name } else { "section_" + si.to_string() }
+          out.push(BinSection::{
+            name: sname,
+            addr: sh_addr,
+            bytes: sh_size,
+            is_exec: (sh_flags & 4L) != 0L,
+          })
+        }
       }
       si = si + 1L
     }
@@ -674,15 +685,28 @@ pub fn symtab_parse_sections(data : Bytes) -> Result[Array[BinSection], String] 
           let sec_off = (off + 72L + si * 80L).to_int()
           let sectname = sym_read_fixed_cstr(data, sec_off, 16)
           let sec_segname = sym_read_fixed_cstr(data, sec_off + 16, 16)
+          let sec_addr = sym_u64_le(data, sec_off + 32)
           let sec_size = sym_u64_le(data, sec_off + 40)
+          let sec_fileoff = sym_u32_le(data, sec_off + 48)
+          let sec_flags = sym_u32_le(data, sec_off + 64)
+          if sec_size < 0L || sec_addr < 0L || sec_size > 0x7FFFFFFFFFFFFFFFL - sec_addr {
+            return Err("Mach-O section address range overflow")
+          }
+          let sec_type = sec_flags & 0xFFL
+          if sec_size > 0L && sec_fileoff > 0L && sec_type != 1L && sec_type != 12L &&
+            !sym_range_ok(n, sec_fileoff, sec_size) {
+            return Err("Mach-O section out of bounds")
+          }
           if sec_size > 0L {
             let eff_seg = if sec_segname.length() > 0 { sec_segname } else { segname }
             let full_name = if eff_seg.length() > 0 { eff_seg + "," + sectname } else { sectname }
+            // S_ATTR_PURE_INSTRUCTIONS (0x80000000) | S_ATTR_SOME_INSTRUCTIONS (0x00000400)
+            let is_exec = (sec_flags & 0x80000400L) != 0L || (eff_seg == "__TEXT" && sectname == "__text")
             out.push(BinSection::{
               name: full_name,
+              addr: sec_addr,
               bytes: sec_size,
-              is_alloc: true,
-              is_exec: eff_seg == "__TEXT" && sectname == "__text",
+              is_exec: is_exec,
             })
           }
           si = si + 1L

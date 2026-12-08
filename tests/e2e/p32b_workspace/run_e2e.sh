@@ -314,10 +314,13 @@ assert d["ok"] is True, d
 assert d["format"] in ("elf64", "macho64"), d
 assert d["total_bytes"] > 0 and d["text_bytes"] > 0, d
 assert d["attributed_code_bytes"] > 0 and d["attributed_code_bytes"] <= d["text_bytes"], d
+assert "init_consts_body_bytes" in d and "init_consts_body_fns" in d, d
+assert "top_init_consts_bodies" in d, d
 pkgs = {p["pkg"]: p for p in d["packages"]}
+# Declared package names must have canonical __<8hex> hashes stripped into canon_ids
 for want in ("ext_math", "core", "ui"):
-    matched = [p for k, p in pkgs.items() if k == want or k.startswith(want + "__")]
-    assert len(matched) >= 1 and sum(p["code_bytes"] for p in matched) > 0, (want, pkgs)
+    assert want in pkgs and pkgs[want]["code_bytes"] > 0, (want, pkgs)
+    assert isinstance(pkgs[want]["canon_ids"], list), pkgs[want]
 assert len(d["sections"]) > 0 and len(d["top_symbols"]) > 0, d
 assert len(d["top_symbols"]) <= 10, len(d["top_symbols"])
 ' "$NS_JSON"
@@ -327,10 +330,107 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["top_symbols"] == [], d
 assert d["diff"]["delta_total_bytes"] == 0 and d["diff"]["delta_text_bytes"] == 0, d["diff"]
-assert d["diff"]["packages"] == [], d["diff"]
+assert d["diff"]["delta_init_consts_body_bytes"] == 0, d["diff"]
+assert d["diff"]["packages"] == [] and d["diff"]["top_symbol_changes"] == [], d["diff"]
 ' "$NS_DIFF"
+
+# Real modify-dep + git-rev-change (changing canon_id hash!) + rebuild --diff test
+WS_V2="$TMP_DIR/ws_v2"
+cp -R "$WS" "$WS_V2"
+cat > "$EXT_REPO/crates/ext_math/src/lib.pion" <<'EOF'
+pub fn triple(x : Int) -> Int {
+  let a = x * 3
+  let b = a + x - x
+  if b > 1000000 { b + 1 } else if b < -1000000 { b - 1 } else { b }
+}
+EOF
+git -C "$EXT_REPO" add .
+git -C "$EXT_REPO" commit -q -m "grow ext_math::triple"
+EXT_REV2="$(git -C "$EXT_REPO" rev-parse HEAD)"
+sed "s/$EXT_REV/$EXT_REV2/g" "$WS/pion.toml" > "$WS_V2/pion.toml"
+rm -f "$WS_V2/pion.lock"
+APP_BIN_V2="$TMP_DIR/app_bin_v2"
+(cd "$WS_V2" && "$PIONC" build --package app -o "$APP_BIN_V2")
+NS_DIFF2="$("$PIONC" diag native-size "$APP_BIN_V2" --diff "$APP_BIN" --top 10 --json)"
+python3 -c '
+import json, sys
+old_d = json.loads(sys.argv[1])
+new_d = json.loads(sys.argv[2])
+assert new_d["ok"] is True, new_d
+old_em = [p for p in old_d["packages"] if p["pkg"] == "ext_math"][0]
+new_em = [p for p in new_d["packages"] if p["pkg"] == "ext_math"][0]
+# canon_id changed across git rev bump, yet declared pkg key matched cleanly!
+assert old_em["canon_ids"] != new_em["canon_ids"], (old_em, new_em)
+diff_pkgs = {p["pkg"]: p for p in new_d["diff"]["packages"]}
+assert "ext_math" in diff_pkgs, diff_pkgs
+assert diff_pkgs["ext_math"]["old_bytes"] == old_em["code_bytes"], diff_pkgs["ext_math"]
+assert diff_pkgs["ext_math"]["new_bytes"] == new_em["code_bytes"], diff_pkgs["ext_math"]
+assert diff_pkgs["ext_math"]["delta_bytes"] == new_em["code_bytes"] - old_em["code_bytes"], diff_pkgs["ext_math"]
+assert diff_pkgs["ext_math"]["old_bytes"] > 0 and diff_pkgs["ext_math"]["delta_bytes"] > 0, diff_pkgs["ext_math"]
+sym_changes = {s["name"]: s for s in new_d["diff"]["top_symbol_changes"]}
+assert "ext_math::fn_triple" in sym_changes, sym_changes
+assert sym_changes["ext_math::fn_triple"]["old_bytes"] > 0 and sym_changes["ext_math::fn_triple"]["delta_bytes"] > 0, sym_changes["ext_math::fn_triple"]
+' "$NS_JSON" "$NS_DIFF2"
+
+# Synthetic ELF64 adversarial checks: overlapping/nested aliases, bucket classification, UTF-8 sanitization, -h --json
+python3 - "$PIONC" "$TMP_DIR" <<'PYEOF'
+import json, os, struct, subprocess, sys
+pionc, tmp = sys.argv[1], sys.argv[2]
+def make_elf(syms, text_size=0x300):
+    shstr = b"\0.text\0.symtab\0.strtab\0.shstrtab\0"
+    strtab = b"\0"; symtab = b"\0" * 24
+    for (nm, val, sz, bind) in syms:
+        o = len(strtab); strtab += nm + b"\0"
+        symtab += struct.pack("<IBBHQQ", o, (bind << 4) | 2, 0, 1, val, sz)
+    body = bytearray(64)
+    text_off = len(body); body += b"\xcc" * text_size
+    st_off = len(body); body += symtab
+    str_off = len(body); body += strtab
+    shs_off = len(body); body += shstr
+    while len(body) % 8: body += b"\0"
+    shoff = len(body)
+    sh = [
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0x400000, text_off, text_size, 0, 0, 16, 0),
+        struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, st_off, len(symtab), 3, 1, 8, 24),
+        struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, shs_off, len(shstr), 0, 0, 1, 0),
+    ]
+    body += b"".join(sh)
+    hdr = bytearray(b"\x7fELF" + bytes([2, 1, 1]) + b"\0" * 9)
+    hdr += struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0x400000, 0, shoff, 0, 64, 56, 0, 64, len(sh), 4)
+    body[0:64] = hdr
+    return bytes(body)
+
+T = 0x400000
+p = os.path.join(tmp, "adv_overlap_buckets.elf")
+with open(p, "wb") as f:
+    f.write(make_elf([
+        (b"pion_fn_a", T, 0x100, 1),
+        (b"a_alias", T, 0x100, 1),
+        (b"a_short", T, 0x60, 0),
+        (b"a_inner", T + 0x40, 0x20, 0),
+        (b"pion_drop_struct_ui_Foo", T + 0x100, 0x40, 1),
+        (b"pion_drop_worklist_drain", T + 0x140, 0x40, 1),
+        (b"pion_freeze_children", T + 0x180, 0x40, 1),
+        (b"\xff\xfe_bad_utf8", T + 0x1c0, 0x40, 1),
+    ], text_size=0x200))
+out = subprocess.check_output([pionc, "diag", "native-size", p, "--json", "--top", "20"])
+d = json.loads(out.decode("utf-8"))
+assert d["ok"] is True and d["text_bytes"] == 0x200 and d["attributed_code_bytes"] == 0x200, d
+by_name = {s["name"]: s for s in d["top_symbols"]}
+assert by_name["pion_fn_a"]["pkg"] == "<root>" and by_name["pion_fn_a"]["bytes"] == 0x100, by_name
+assert by_name["pion_drop_struct_ui_Foo"]["pkg"] == "<synthetic>", by_name
+assert by_name["pion_drop_worklist_drain"]["pkg"] == "<runtime>", by_name
+assert by_name["pion_freeze_children"]["pkg"] == "<runtime>", by_name
+assert "\ufffd\ufffd_bad_utf8" in by_name and by_name["\ufffd\ufffd_bad_utf8"]["pkg"] == "<external>", by_name
+h_out = subprocess.check_output([pionc, "diag", "native-size", "-h", "--json"])
+hd = json.loads(h_out.decode("utf-8"))
+assert hd["ok"] is True and "usage" in hd, hd
+PYEOF
+
 NS_TXT="$("$PIONC" diag native-size "$APP_BIN" --top 5)"
-printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' || {
+printf '%s' "$NS_TXT" | grep -q 'ext_math' && printf '%s' "$NS_TXT" | grep -q 'packages (by .text bytes):' && printf '%s' "$NS_TXT" | grep -q 'top init_consts bodies:' || {
   echo "FAIL: pionc diag native-size text output unexpected: $NS_TXT" >&2
   exit 1
 }

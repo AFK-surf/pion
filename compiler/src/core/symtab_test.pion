@@ -488,3 +488,101 @@ test "symtab: symtab_parse_sections reads ELF64 and Mach-O64 sections safely" {
     Err(_) => ()
   }
 }
+
+///|
+test "symtab: rejects out-of-bounds ELF PROGBITS section and detects Mach-O __stubs exec" {
+  // Build an ELF64 with a SHT_PROGBITS section claiming size 0x100000 past EOF.
+  let b : Array[Int] = []
+  b.push(0x7F)
+  b.push(0x45)
+  b.push(0x4C)
+  b.push(0x46)
+  b.push(2)
+  b.push(1)
+  b.push(1)
+  st_push_zeros(b, 9)
+  st_push_u16_le(b, 3)
+  st_push_u16_le(b, 62)
+  st_push_u32_le(b, 1L)
+  st_push_u64_le(b, 0L)
+  st_push_u64_le(b, 0L)
+  st_push_u64_le(b, 64L) // e_shoff
+  st_push_u32_le(b, 0L)
+  st_push_u16_le(b, 64)
+  st_push_u16_le(b, 0)
+  st_push_u16_le(b, 0)
+  st_push_u16_le(b, 64)
+  st_push_u16_le(b, 2) // e_shnum
+  st_push_u16_le(b, 0)
+  st_push_zeros(b, 64) // SHT_NULL
+  st_push_u32_le(b, 0L)
+  st_push_u32_le(b, 1L) // SHT_PROGBITS
+  st_push_u64_le(b, 6L) // SHF_ALLOC | SHF_EXECINSTR
+  st_push_u64_le(b, 0x400000L)
+  st_push_u64_le(b, 0L)
+  st_push_u64_le(b, 0x100000L) // way past EOF
+  st_push_u32_le(b, 0L)
+  st_push_u32_le(b, 0L)
+  st_push_u64_le(b, 16L)
+  st_push_u64_le(b, 0L)
+  match symtab_parse_sections(st_arr_to_bytes(b)) {
+    Ok(_) => abort("expected out-of-bounds SHT_PROGBITS rejection")
+    Err(_) => ()
+  }
+  // Mach-O64 with __TEXT,__stubs carrying S_ATTR_PURE_INSTRUCTIONS (0x80000000)
+  let mo : Array[Int] = []
+  let sizeofcmds = 152L
+  st_push_u32_le(mo, 0xFEEDFACFL)
+  st_push_u32_le(mo, 0x0100000CL)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 2L)
+  st_push_u32_le(mo, 1L)
+  st_push_u32_le(mo, sizeofcmds)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0x19L)
+  st_push_u32_le(mo, 152L)
+  st_push_fixed_str(mo, "__TEXT", 16)
+  st_push_u64_le(mo, 0x100000000L)
+  st_push_u64_le(mo, 0x4000L)
+  st_push_u64_le(mo, 0L)
+  st_push_u64_le(mo, 0x4000L)
+  st_push_u32_le(mo, 5L)
+  st_push_u32_le(mo, 5L)
+  st_push_u32_le(mo, 1L)
+  st_push_u32_le(mo, 0L)
+  st_push_fixed_str(mo, "__stubs", 16)
+  st_push_fixed_str(mo, "__TEXT", 16)
+  st_push_u64_le(mo, 0x100003000L)
+  st_push_u64_le(mo, 0x40L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 2L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0x80000408L) // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS | S_SYMBOL_STUBS
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  st_push_u32_le(mo, 0L)
+  match symtab_parse_sections(st_arr_to_bytes(mo)) {
+    Ok(secs) => {
+      assert_eq(secs.length(), 1)
+      assert_eq(secs[0].name, "__TEXT,__stubs")
+      assert_eq(secs[0].is_exec, true)
+      assert_eq(secs[0].addr, 0x100003000L)
+      assert_eq(secs[0].bytes, 0x40L)
+    }
+    Err(e) => abort("Mach-O __stubs section parse failed: " + e)
+  }
+  // Hardened dm_decode_pkg_prefix edge cases
+  let (p1, r1) = dm_decode_pkg_prefix("pkg_0L9_ext_umath_fn_triple")
+  assert_eq(p1, "ext_math")
+  assert_eq(r1, "fn_triple")
+  let (p2, _) = dm_decode_pkg_prefix("pkg_0L999999999_x_fn_y")
+  assert_eq(p2, "")
+  let (p3, _) = dm_decode_pkg_prefix("pkg_0L_x_fn_y")
+  assert_eq(p3, "")
+  let (p4, _) = dm_decode_pkg_prefix("pkg_0L3_ab")
+  assert_eq(p4, "")
+  let (p5, _) = dm_decode_pkg_prefix("pkg__fn_x")
+  assert_eq(p5, "")
+}
