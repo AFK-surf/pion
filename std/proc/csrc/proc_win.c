@@ -418,31 +418,58 @@ fail:
     return NULL;
 }
 
+static int win_prog_ends_with_pathext(const WCHAR *prog, const WCHAR *exts) {
+    size_t sl = wcslen(prog);
+    const WCHAR *cur = exts;
+    while (*cur != L'\0') {
+        const WCHAR *semi = wcschr(cur, L';');
+        size_t el = semi ? (size_t)(semi - cur) : wcslen(cur);
+        if (el > 0 && sl >= el && _wcsnicmp(prog + sl - el, cur, el) == 0) {
+            return 1;
+        }
+        if (!semi) break;
+        cur = semi + 1;
+    }
+    return 0;
+}
+
+static WCHAR *resolve_win_try_exts(const WCHAR *base, const WCHAR *exts) {
+    const WCHAR *cur = exts;
+    while (*cur != L'\0') {
+        const WCHAR *semi = wcschr(cur, L';');
+        size_t el = semi ? (size_t)(semi - cur) : wcslen(cur);
+        if (el > 0) {
+            WBuf cand = {0, 0, 0};
+            wbuf_push_str(&cand, base);
+            for (size_t i = 0; i < el; i++) wbuf_push(&cand, cur[i]);
+            if (cand.data && file_exists_non_dir(cand.data)) return cand.data;
+            free(cand.data);
+        }
+        if (!semi) break;
+        cur = semi + 1;
+    }
+    return NULL;
+}
+
 static WCHAR *resolve_win_program(const WCHAR *prog, const WCHAR *path_env, const WCHAR *pathext_env) {
     if (!prog || prog[0] == L'\0') return NULL;
     int has_sep = (wcschr(prog, L'\\') != NULL || wcschr(prog, L'/') != NULL || wcschr(prog, L':') != NULL);
     const WCHAR *exts = (pathext_env && pathext_env[0] != L'\0') ? pathext_env : L".COM;.EXE;.BAT;.CMD";
+    int has_pathext = win_prog_ends_with_pathext(prog, exts);
 
     if (has_sep) {
-        if (file_exists_non_dir(prog)) return _wcsdup(prog);
-        const WCHAR *cur = exts;
-        while (*cur != L'\0') {
-            const WCHAR *semi = wcschr(cur, L';');
-            size_t el = semi ? (size_t)(semi - cur) : wcslen(cur);
-            if (el > 0) {
-                WBuf b = {0, 0, 0};
-                wbuf_push_str(&b, prog);
-                for (size_t i = 0; i < el; i++) wbuf_push(&b, cur[i]);
-                if (b.data && file_exists_non_dir(b.data)) return b.data;
-                free(b.data);
-            }
-            if (!semi) break;
-            cur = semi + 1;
+        if (has_pathext) {
+            if (file_exists_non_dir(prog)) return _wcsdup(prog);
+            return resolve_win_try_exts(prog, exts);
         }
+        WCHAR *with_ext = resolve_win_try_exts(prog, exts);
+        if (with_ext) return with_ext;
+        if (file_exists_non_dir(prog)) return _wcsdup(prog);
         return NULL;
     }
 
     if (!path_env || path_env[0] == L'\0') return NULL;
+    WCHAR *bare_fallback = NULL;
     const WCHAR *pcur = path_env;
     while (*pcur != L'\0') {
         const WCHAR *psemi = wcschr(pcur, L';');
@@ -454,30 +481,38 @@ static WCHAR *resolve_win_program(const WCHAR *prog, const WCHAR *path_env, cons
                 wbuf_push(&base, L'\\');
             }
             wbuf_push_str(&base, prog);
-            if (base.data && file_exists_non_dir(base.data)) return base.data;
-            const WCHAR *ecur = exts;
-            while (*ecur != L'\0') {
-                const WCHAR *esemi = wcschr(ecur, L';');
-                size_t el = esemi ? (size_t)(esemi - ecur) : wcslen(ecur);
-                if (el > 0) {
-                    WBuf cand = {0, 0, 0};
-                    wbuf_push_str(&cand, base.data);
-                    for (size_t i = 0; i < el; i++) wbuf_push(&cand, ecur[i]);
-                    if (cand.data && file_exists_non_dir(cand.data)) {
-                        free(base.data);
-                        return cand.data;
+            if (base.data) {
+                if (has_pathext) {
+                    if (file_exists_non_dir(base.data)) {
+                        free(bare_fallback);
+                        return base.data;
                     }
-                    free(cand.data);
+                    WCHAR *cand = resolve_win_try_exts(base.data, exts);
+                    if (cand) {
+                        free(bare_fallback);
+                        free(base.data);
+                        return cand;
+                    }
+                    free(base.data);
+                } else {
+                    WCHAR *cand = resolve_win_try_exts(base.data, exts);
+                    if (cand) {
+                        free(bare_fallback);
+                        free(base.data);
+                        return cand;
+                    }
+                    if (!bare_fallback && file_exists_non_dir(base.data)) {
+                        bare_fallback = base.data;
+                    } else {
+                        free(base.data);
+                    }
                 }
-                if (!esemi) break;
-                ecur = esemi + 1;
             }
-            free(base.data);
         }
         if (!psemi) break;
         pcur = psemi + 1;
     }
-    return NULL;
+    return bare_fallback;
 }
 
 static int build_win_cmdline(const WCHAR *resolved_exe, WCHAR **wargv, int32_t argc,
