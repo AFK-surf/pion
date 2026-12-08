@@ -218,4 +218,39 @@ neg identity E_TYPE_MISMATCH "shapes::Point" 'import "facade"
 pub fn g(p : facade::Point) -> facade::Figure {
   p
 }'
+
+# 6. Wasm32 pub use compat-shell +0 B overhead: chained forwarding & 0-const
+#    init_consts stubs must be eliminated completely, producing byte-identical
+#    output to importing the target packages directly.
+for mode in direct shells; do
+  W="$P/wasm_$mode"
+  mkdir -p "$W/ra/src" "$W/rb/src" "$W/app/src"
+  printf '[package]\nname = "ra"\nversion = "0.1.0"\n' > "$W/ra/pion.toml"
+  printf 'pub fn add1(x : Int) -> Int { x + 1 }\n' > "$W/ra/src/lib.pion"
+  printf '[package]\nname = "rb"\nversion = "0.1.0"\n' > "$W/rb/pion.toml"
+  printf 'pub let BASE : Array[Int] = [10, 20, 30]\npub fn get_base(i : Int) -> Int { BASE[i] }\n' > "$W/rb/src/lib.pion"
+  if [ "$mode" = "direct" ]; then
+    printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nra = { path = "../ra" }\nrb = { path = "../rb" }\n' > "$W/app/pion.toml"
+    printf 'import "ra"\nimport "rb"\n\npub fn main(w : World) -> Int {\n  let _ = w\n  ra::add1(rb::get_base(1))\n}\n' > "$W/app/src/main.pion"
+  else
+    mkdir -p "$W/sh1/src" "$W/sh2/src"
+    printf '[package]\nname = "sh1"\nversion = "0.1.0"\n\n[dependencies]\nra = { path = "../ra" }\nrb = { path = "../rb" }\n' > "$W/sh1/pion.toml"
+    printf 'import "ra"\nimport "rb"\npub use ra::add1\npub use rb::get_base\n' > "$W/sh1/src/lib.pion"
+    printf '[package]\nname = "sh2"\nversion = "0.1.0"\n\n[dependencies]\nsh1 = { path = "../sh1" }\n' > "$W/sh2/pion.toml"
+    printf 'import "sh1"\npub use sh1::add1\npub use sh1::get_base\n' > "$W/sh2/src/lib.pion"
+    printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nsh2 = { path = "../sh2" }\n' > "$W/app/pion.toml"
+    printf 'import "sh2"\n\npub fn main(w : World) -> Int {\n  let _ = w\n  sh2::add1(sh2::get_base(1))\n}\n' > "$W/app/src/main.pion"
+  fi
+  PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 -o "$P/wasm_${mode}.wasm" "$W/app"
+done
+cmp "$P/wasm_direct.wasm" "$P/wasm_shells.wasm" || {
+  echo "FAIL: p_pub_use wasm32 pub use shells diverged from direct ($(wc -c < "$P/wasm_direct.wasm") vs $(wc -c < "$P/wasm_shells.wasm") B)" >&2
+  exit 1
+}
+PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-names -o "$P/wasm_shells_named.wasm" "$P/wasm_shells/app"
+if grep -a -qE 'sh[12]_init_consts|ra_init_consts' "$P/wasm_shells_named.wasm"; then
+  echo "FAIL: p_pub_use wasm32 left empty/forwarding init_consts stub in output" >&2
+  exit 1
+fi
+echo "p_pub_use wasm32 compat-shell +0 B ok ($(wc -c < "$P/wasm_shells.wasm") B)"
 echo "p_pub_use: all ok"

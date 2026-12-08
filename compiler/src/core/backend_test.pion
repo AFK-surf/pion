@@ -16051,6 +16051,7 @@ test "wasm_parallel_emit_parity_and_first_error_determinism" {
     f_ba: ImmArray::from_array(jnz_idx.f_ba),
     f_bb: ImmArray::from_array(jnz_idx.f_bb),
     dead_icp: wasm_fmap_int_empty(),
+    idempotent_inits: wasm_fmap_int_empty(),
   }
   let jnz_inp = WasmDedupR0Input::{
     units: ImmArray::from_array([jnz_ssa]),
@@ -18678,4 +18679,255 @@ test "pir closure capture: unannotated Result Ok/Err captured in closure (dual-f
   assert_true(res.ssa.contains("export function w $pion_fn_unconstrained_in_closure("), "unconstrained_in_closure must lower cleanly")
   assert_true(res.ssa.contains("export function w $pion_fn_mut_arr_in_closure("), "mut_arr_in_closure must lower cleanly")
   assert_true(res.ssa.contains("export function w $pion_fn_dual_flow_in_closure("), "dual_flow_in_closure must lower cleanly")
+}
+
+///|
+test "wasm32_prune_trivial_and_forwarding_init_consts_stubs" {
+  let unit_pkgs =
+    #|data $p_deadpure__pion_pkg_deadpure_consts_inited = align 4 { z 4 }
+    #|data $pion_pkg_deadpure_const_dead = align 8 { z 8 }
+    #|function $pion_icp_pkg_deadpure_const_dead() {
+    #|@start
+    #|  storel 7, $pion_pkg_deadpure_const_dead
+    #|  ret
+    #|}
+    #|export function $pion_pkg_empty_init_consts() {
+    #|@start
+    #|  ret
+    #|}
+    #|export function $pion_pkg_deadpure_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $p_deadpure__pion_pkg_deadpure_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $p_deadpure__pion_pkg_deadpure_consts_inited
+    #|  call $pion_pkg_empty_init_consts()
+    #|  call $pion_icp_pkg_deadpure_const_dead()
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|data $p_real__pion_pkg_real_consts_inited = align 4 { z 4 }
+    #|data $pion_pkg_real_const_live = align 8 { z 8 }
+    #|export function $pion_pkg_real_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $p_real__pion_pkg_real_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $p_real__pion_pkg_real_consts_inited
+    #|  storel 42, $pion_pkg_real_const_live
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|data $p_shell1__pion_pkg_shell1_consts_inited = align 4 { z 4 }
+    #|export function $pion_pkg_shell1_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $p_shell1__pion_pkg_shell1_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $p_shell1__pion_pkg_shell1_consts_inited
+    #|  call $pion_pkg_empty_init_consts()
+    #|  call $pion_pkg_real_init_consts()
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|data $p_shell2__pion_pkg_shell2_consts_inited = align 4 { z 4 }
+    #|export function $pion_pkg_shell2_init_consts() {
+    #|@start
+    #|  %_ic_done =w loaduw $p_shell2__pion_pkg_shell2_consts_inited
+    #|  jnz %_ic_done, @_ic_ret, @_ic_run
+    #|@_ic_run
+    #|  storew 1, $p_shell2__pion_pkg_shell2_consts_inited
+    #|  call $pion_pkg_shell1_init_consts()
+    #|  call $pion_pkg_deadpure_init_consts()
+    #|  ret
+    #|@_ic_ret
+    #|  ret
+    #|}
+    #|export function $custom_init_consts() {
+    #|@start
+    #|  call $pion_pkg_empty_init_consts()
+    #|  ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  call $pion_pkg_empty_init_consts()
+    #|  call $pion_pkg_deadpure_init_consts()
+    #|  call $pion_pkg_real_init_consts()
+    #|  call $pion_pkg_shell1_init_consts()
+    #|  call $pion_pkg_shell2_init_consts()
+    #|  %v =l loadl $pion_pkg_real_const_live
+    #|  %r =w copy %v
+    #|  ret %r
+    #|}
+  let parsed = wasm_parse_ssa_live_units([unit_pkgs], fn(_) { () })
+  let mut has_empty = false
+  let mut has_deadpure = false
+  let mut has_shell1 = false
+  let mut has_shell2 = false
+  let mut has_real = false
+  let mut has_custom = false
+  let mut main_init_calls = 0
+  let mut i = 0
+  while i < parsed.funcs.length() {
+    let f = parsed.funcs[i]
+    if f.name == "pion_pkg_empty_init_consts" { has_empty = true }
+    if f.name == "pion_pkg_deadpure_init_consts" { has_deadpure = true }
+    if f.name == "pion_pkg_shell1_init_consts" { has_shell1 = true }
+    if f.name == "pion_pkg_shell2_init_consts" { has_shell2 = true }
+    if f.name == "pion_pkg_real_init_consts" { has_real = true }
+    if f.name == "custom_init_consts" { has_custom = true }
+    if f.name == "main" {
+      let mut bi = 0
+      while bi < f.blocks.length() {
+        let mut ii = 0
+        while ii < f.blocks[bi].insts.length() {
+          let inst = f.blocks[bi].insts[ii]
+          if inst.op == "call" && inst.args.length() == 1 && inst.args[0].ends_with("init_consts") {
+            main_init_calls = main_init_calls + 1
+            assert_eq(inst.args[0], "$pion_pkg_real_init_consts")
+          }
+          ii = ii + 1
+        }
+        bi = bi + 1
+      }
+    }
+    i = i + 1
+  }
+  assert_true(!has_empty, "empty init_consts must be eliminated")
+  assert_true(!has_deadpure, "dead-only pure-const init_consts must be eliminated")
+  assert_true(!has_shell1, "single-forwarding shell1 init_consts must be aliased away")
+  assert_true(!has_shell2, "chained forwarding shell2 init_consts must be aliased away")
+  assert_true(has_real, "non-trivial real init_consts must be preserved")
+  assert_true(has_custom, "exported custom_init_consts root must be preserved")
+  assert_eq(main_init_calls, 1)
+  // Also verify full binary emission succeeds with zero unresolved init_consts imports.
+  let has_ascii = fn(bs : Bytes, needle : String) -> Bool {
+    let n = bs.length()
+    let m = needle.length()
+    let mut k = 0
+    while k + m <= n {
+      let mut j = 0
+      while j < m && bs[k + j].to_int() == needle.code_unit_at(j) {
+        j = j + 1
+      }
+      if j == m {
+        return true
+      }
+      k = k + 1
+    }
+    false
+  }
+  let bin = emit_wasm_from_ssa_units_opts([unit_pkgs], true, fn(_s : String) -> Unit { () })
+  assert_true(bin.length() > 16, "valid wasm binary emitted")
+  assert_true(!has_ascii(bin, "pion_pkg_empty_init_consts"), "empty stub name absent")
+  assert_true(!has_ascii(bin, "pion_pkg_deadpure_init_consts"), "deadpure stub name absent")
+  assert_true(!has_ascii(bin, "pion_pkg_shell1_init_consts"), "shell1 stub name absent")
+  assert_true(!has_ascii(bin, "pion_pkg_shell2_init_consts"), "shell2 stub name absent")
+  assert_true(has_ascii(bin, "pion_pkg_real_init_consts"), "real init_consts preserved")
+  assert_true(has_ascii(bin, "custom_init_consts"), "custom root init_consts preserved")
+  let imps = test_aa1_extract_import_names(bin)
+  for sym in imps {
+    assert_true(!sym.ends_with("init_consts"), "pruned init_consts leaked as host import: " + sym)
+  }
+}
+
+///|
+test "wasm32_init_consts_dedup_never_drops_user_side_effect_calls" {
+  // Regression for PR #491 R1 P1: user extern/import functions whose names end
+  // in `init_consts` (or even collide with `pion_init_consts` / `pion_pkg_*_init_consts`
+  // without the compiler's `consts_inited` once-guard) must NEVER be deduplicated
+  // or dropped, on either serial or parallel (`WasmLiveFuncIdx`) materialization paths.
+  let ssa =
+    #|#wasm_import tick_init_consts host tick
+    #|#wasm_import pion_init_consts host tick2
+    #|#wasm_import host_bump host bump
+    #|export function $run_init_consts() {
+    #|@start
+    #|  call $tick_init_consts()
+    #|  call $tick_init_consts()
+    #|  ret
+    #|}
+    #|export function $pion_pkg_user_init_consts() {
+    #|@start
+    #|  call $host_bump()
+    #|  ret
+    #|}
+    #|export function w $main(w %argc, l %argv) {
+    #|@start
+    #|  call $tick_init_consts()
+    #|  call $tick_init_consts()
+    #|  call $pion_init_consts()
+    #|  call $pion_init_consts()
+    #|  call $pion_pkg_user_init_consts()
+    #|  call $pion_pkg_user_init_consts()
+    #|  ret 0
+    #|}
+  let count_calls = fn(f : WasmFunc, target : String) -> Int {
+    let mut n = 0
+    let mut bi = 0
+    while bi < f.blocks.length() {
+      let mut ii = 0
+      while ii < f.blocks[bi].insts.length() {
+        let inst = f.blocks[bi].insts[ii]
+        if inst.op == "call" && inst.args.length() == 1 && inst.args[0] == target {
+          n = n + 1
+        }
+        ii = ii + 1
+      }
+      bi = bi + 1
+    }
+    n
+  }
+  let parsed = wasm_parse_ssa_live_units([ssa], fn(_) { () })
+  let mut run_ticks = -1
+  let mut main_ticks = -1
+  let mut main_pion_inits = -1
+  let mut main_user_inits = -1
+  let mut i = 0
+  while i < parsed.funcs.length() {
+    let f = parsed.funcs[i]
+    if f.name == "run_init_consts" {
+      run_ticks = count_calls(f, "$tick_init_consts")
+    } else if f.name == "main" {
+      main_ticks = count_calls(f, "$tick_init_consts")
+      main_pion_inits = count_calls(f, "$pion_init_consts")
+      main_user_inits = count_calls(f, "$pion_pkg_user_init_consts")
+    }
+    i = i + 1
+  }
+  assert_eq(run_ticks, 2)
+  assert_eq(main_ticks, 2)
+  assert_eq(main_pion_inits, 2)
+  assert_eq(main_user_inits, 2)
+  // Also exercise the parallel `WasmLiveFuncIdx` materialization path directly.
+  let idx = wasm_index_live_units([ssa], fn(_) { () })
+  let fidx = WasmLiveFuncIdx::{
+    f_unit: ImmArray::from_array(idx.f_unit),
+    f_name: ImmArray::from_array(idx.f_name),
+    f_exp: ImmArray::from_array(idx.f_exp),
+    f_ha: ImmArray::from_array(idx.f_ha),
+    f_hb: ImmArray::from_array(idx.f_hb),
+    f_ba: ImmArray::from_array(idx.f_ba),
+    f_bb: ImmArray::from_array(idx.f_bb),
+    dead_icp: wasm_fmap_int_from_bool_map(idx.dead_icp_names),
+    idempotent_inits: wasm_fmap_int_from_bool_map(idx.idempotent_init_names),
+  }
+  let units_imm = ImmArray::from_array([ssa])
+  let al_fmap = wasm_fmap_str_from_map(idx.raw_fn_aliases)
+  let empty_tys : Array[Int] = []
+  let mut fi = 0
+  while fi < idx.f_name.length() {
+    let pf = wasm_materialize_live_func_idx(units_imm, fidx, fi, al_fmap, empty_tys)
+    if pf.name == "run_init_consts" {
+      assert_eq(count_calls(pf, "$tick_init_consts"), 2)
+    } else if pf.name == "main" {
+      assert_eq(count_calls(pf, "$tick_init_consts"), 2)
+      assert_eq(count_calls(pf, "$pion_init_consts"), 2)
+      assert_eq(count_calls(pf, "$pion_pkg_user_init_consts"), 2)
+    }
+    fi = fi + 1
+  }
 }
