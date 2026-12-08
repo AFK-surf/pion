@@ -350,6 +350,7 @@ def swap (a : Pion.FixedArray α) (i j : Std.I32) : Result (Pion.FixedArray α) 
 @[simp] def reverse (a : Pion.FixedArray α) : Pion.FixedArray α := ⟨a.val.reverse⟩
 @[simp] def fill (a : Pion.FixedArray α) (x : α) : Pion.FixedArray α := ⟨a.val.map (fun _ => x)⟩
 @[simp] def contains [BEq α] (a : Pion.FixedArray α) (x : α) : Bool := a.val.contains x
+@[simp] def to_imm (a : Pion.FixedArray α) : Pion.ImmArray α := ⟨a.val⟩
 end FixedArray
 
 namespace ImmArray

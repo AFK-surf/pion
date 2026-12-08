@@ -211,6 +211,7 @@ int64_t  pion_arr_get(void *a, int64_t idx);
 void     pion_arr_set(void *a, int64_t idx, int64_t val);
 int64_t  pion_arr_pop(void *a);
 void*    pion_arr_copy(void *a);
+void*    pion_arr_take_imm(void *a);
 void     pion_arr_extend(void *dst, void *src);
 void     pion_arr_clear(void *a);
 void     pion_arr_truncate(void *a, int64_t new_len);

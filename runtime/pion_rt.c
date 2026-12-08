@@ -3011,6 +3011,34 @@ PION_MINSIZE void *pion_arr_copy(void *a_ptr) {
     return cp;
 }
 
+PION_MINSIZE void *pion_arr_take_imm(void *a_ptr) {
+    PionArray *a = (PionArray *)a_ptr;
+    if (!a) return pion_arr_new(0, 0);
+    PionHeader *hdr = pion_hdr(a);
+    int mt = atomic_load_explicit(&g_pion_mt, memory_order_relaxed);
+    uint32_t cur_tid = __builtin_expect(!mt, 1) ? 1u : pion_tls_raw()->tid;
+    if (a->len > 0 && a->data && a->cap > 0 &&
+        !(a->cap > 64 && a->cap > a->len * 2) &&
+        !(hdr->flags & (PION_FLAG_IMMORTAL | PION_FLAG_FROZEN)) &&
+        hdr->owner_tid == cur_tid && cur_tid != 0u && hdr->local_rc == 1u &&
+        atomic_load_explicit(&hdr->shared_rc, memory_order_acquire) == 0u) {
+        PionArray *out = (PionArray *)pion_alloc_uninit(
+            (uint32_t)sizeof(PionArray), PION_TAG_ARRAY, pion_arr_drop);
+        out->len = a->len;
+        out->cap = a->cap;
+        out->elem_is_obj = a->elem_is_obj;
+        out->elem_stride = a->elem_stride;
+        out->data = a->data;
+        a->data = NULL;
+        a->len = 0;
+        a->cap = 0;
+        return out;
+    }
+    void *out = pion_arr_copy(a_ptr);
+    pion_arr_clear(a_ptr);
+    return out;
+}
+
 PION_MINSIZE void pion_arr_extend(void *dst_ptr, void *src_ptr) {
     PionArray *dst = (PionArray *)dst_ptr;
     PionArray *src = (PionArray *)src_ptr;

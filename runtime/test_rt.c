@@ -679,6 +679,112 @@ static void test_array_and_map(void) {
     pion_rc_dec(oarr_cp);
     assert(atomic_load(&g_drop_count) == 21);
 
+    /* pion_arr_take_imm: O(1) zero-copy steal when uniquely owned, copy+clear fallback otherwise. */
+    {
+        /* 1. Uniquely owned 4B Int array: O(1) backing steal + safe reuse after clear */
+        void *ai = pion_arr_new(8, 4);
+        for (int64_t k = 0; k < 8; k++) pion_arr_push(ai, k * 10 + 1);
+        void *orig_ptr = ((PionArray *)ai)->data;
+        void *imm = pion_arr_take_imm(ai);
+        assert(((PionArray *)imm)->data == orig_ptr);
+        assert(pion_arr_len(imm) == 8);
+        assert(pion_arr_len(ai) == 0 && ((PionArray *)ai)->data == NULL && ((PionArray *)ai)->cap == 0);
+        for (int64_t k = 0; k < 8; k++) assert(pion_arr_get(imm, k) == k * 10 + 1);
+        pion_arr_push(ai, 999);
+        assert(pion_arr_len(ai) == 1 && pion_arr_get(ai, 0) == 999);
+        assert(pion_arr_get(imm, 0) == 1);
+        pion_rc_dec(imm);
+        pion_rc_dec(ai);
+
+        /* 2. Uniquely owned 1B Byte array: O(1) steal preserves elem_stride == 1 */
+        void *ab = pion_arr_new(4, 2);
+        pion_arr_push(ab, 10);
+        pion_arr_push(ab, 255);
+        void *orig_b = ((PionArray *)ab)->data;
+        void *immb = pion_arr_take_imm(ab);
+        assert(((PionArray *)immb)->data == orig_b && ((PionArray *)immb)->elem_stride == 1);
+        assert(pion_arr_len(immb) == 2 && pion_arr_get(immb, 0) == 10 && pion_arr_get(immb, 1) == 255);
+        assert(pion_arr_len(ab) == 0 && ((PionArray *)ab)->elem_stride == 1);
+        pion_arr_push(ab, 7);
+        assert(pion_arr_get(ab, 0) == 7 && pion_arr_get(immb, 0) == 10);
+        pion_rc_dec(immb);
+        pion_rc_dec(ab);
+
+        /* 3. Uniquely owned Object array (Strings): O(1) steal conserves element RC */
+        void *ao = pion_arr_new(2, 1);
+        void *s0 = pion_str_from_cstr("alpha", 5);
+        void *s1 = pion_str_from_cstr("beta", 4);
+        pion_arr_push(ao, (int64_t)(uintptr_t)s0);
+        pion_arr_push(ao, (int64_t)(uintptr_t)s1);
+        pion_rc_dec(s0);
+        pion_rc_dec(s1);
+        void *orig_o = ((PionArray *)ao)->data;
+        void *immo = pion_arr_take_imm(ao);
+        assert(((PionArray *)immo)->data == orig_o && ((PionArray *)immo)->elem_is_obj == 1);
+        assert(pion_arr_len(ao) == 0 && pion_arr_len(immo) == 2);
+        assert(strcmp(((PionString *)(uintptr_t)pion_arr_get(immo, 0))->data, "alpha") == 0);
+        assert(strcmp(((PionString *)(uintptr_t)pion_arr_get(immo, 1))->data, "beta") == 0);
+        pion_rc_dec(ao);
+        pion_rc_dec(immo);
+
+        /* 4. Aliased (local_rc == 2): copy + clear fallback */
+        void *al = pion_arr_new(4, 4);
+        pion_arr_push(al, 11);
+        pion_arr_push(al, 22);
+        pion_rc_inc(al);
+        void *orig_al = ((PionArray *)al)->data;
+        void *immal = pion_arr_take_imm(al);
+        assert(((PionArray *)immal)->data != orig_al);
+        assert(pion_arr_len(al) == 0 && pion_arr_len(immal) == 2);
+        assert(pion_arr_get(immal, 0) == 11 && pion_arr_get(immal, 1) == 22);
+        pion_rc_dec(al);
+        pion_rc_dec(al);
+        pion_rc_dec(immal);
+
+        /* 5. Frozen & immortal arrays: copy + clear fallback */
+        void *af = pion_arr_new(2, 4);
+        pion_arr_push(af, 33);
+        pion_rc_freeze(af);
+        void *orig_af = ((PionArray *)af)->data;
+        void *immaf = pion_arr_take_imm(af);
+        assert(((PionArray *)immaf)->data != orig_af);
+        assert(pion_arr_len(af) == 0 && pion_arr_len(immaf) == 1 && pion_arr_get(immaf, 0) == 33);
+        pion_rc_dec(af);
+        pion_rc_dec(immaf);
+
+        void *aimm = pion_arr_new(2, 4);
+        pion_arr_push(aimm, 44);
+        pion_rc_immortalize(aimm);
+        void *orig_aimm = ((PionArray *)aimm)->data;
+        void *out_aimm = pion_arr_take_imm(aimm);
+        assert(((PionArray *)out_aimm)->data != orig_aimm);
+        assert(pion_arr_len(aimm) == 0 && pion_arr_len(out_aimm) == 1 && pion_arr_get(out_aimm, 0) == 44);
+        pion_rc_dec(out_aimm);
+
+        /* 6. Heavily over-allocated (cap > 64 && cap > 2 * len): copy+clear shrinks cap */
+        void *abig = pion_arr_new(256, 4);
+        for (int64_t k = 0; k < 200; k++) pion_arr_push(abig, k + 1);
+        pion_arr_truncate(abig, 3);
+        void *orig_big = ((PionArray *)abig)->data;
+        void *immbig = pion_arr_take_imm(abig);
+        assert(((PionArray *)immbig)->data != orig_big);
+        assert(pion_arr_len(immbig) == 3 && ((PionArray *)immbig)->cap == 3);
+        assert(pion_arr_get(immbig, 0) == 1 && pion_arr_get(immbig, 2) == 3);
+        assert(pion_arr_len(abig) == 0);
+        pion_rc_dec(abig);
+        pion_rc_dec(immbig);
+
+        /* 7. Empty & NULL */
+        void *aemp = pion_arr_new(0, 2);
+        void *out_emp = pion_arr_take_imm(aemp);
+        assert(pion_arr_len(out_emp) == 0 && ((PionArray *)out_emp)->elem_stride == 1);
+        pion_rc_dec(aemp);
+        pion_rc_dec(out_emp);
+        void *out_null = pion_arr_take_imm(NULL);
+        assert(pion_arr_len(out_null) == 0);
+        pion_rc_dec(out_null);
+    }
+
     /* pion_arr_extend: 8B POD, 4B compact, 1B compact, RC objects, flat RC struct,
      * self-alias (dst == src), empty dst/src, and frozen dst adopting unfrozen src. */
     {

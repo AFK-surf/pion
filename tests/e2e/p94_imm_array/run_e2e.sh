@@ -164,6 +164,35 @@ pub fn main(w : World) -> Int {
   debug_assert(same_imm(id_imm(xs), [10, 20, 30]), "generic imm eq")
   debug_assert(same_imm(rs, ["alpha", "beta", "gamma"]), "generic str imm eq")
 
+  // 8. Issue #500 Phase 1: FixedArray::to_imm & Array::take_imm (Native + Wasm32 parity)
+  let fa_b : FixedArray[Byte] = FixedArray::make(4, b'\x05')
+  fa_b[2] = b'\x7f'
+  let fi_b : ImmArray[Byte] = fa_b.to_imm()
+  fa_b[0] = b'\xff'
+  debug_assert(fi_b.length() == 4 && fi_b[0] == b'\x05' && fi_b[2] == b'\x7f', "FixedArray::to_imm isolated")
+
+  let tk_i : Array[Int] = [100, 200, 300]
+  let ti_i : ImmArray[Int] = tk_i.take_imm()
+  debug_assert(tk_i.length() == 0 && tk_i.is_empty(), "Array::take_imm clears receiver")
+  debug_assert(ti_i == [100, 200, 300], "Array::take_imm preserves ints")
+  tk_i.push(777)
+  debug_assert(tk_i.length() == 1 && tk_i[0] == 777 && ti_i[0] == 100, "Array::take_imm reuse isolated")
+
+  // Aliased Array::take_imm falls back to copy + clear cleanly
+  let tk_a : Array[String] = ["one" + "!", "two" + "!"]
+  let tk_alias = tk_a
+  let ti_a = tk_a.take_imm()
+  debug_assert(tk_a.length() == 0 && tk_alias.length() == 0, "aliased take_imm clears shared receiver")
+  debug_assert(ti_a == ["one!", "two!"], "aliased take_imm preserves strings")
+
+  // Flat MixedRc struct Array::take_imm conserves element RC
+  let tk_rc : Array[MixedRc] = [
+    MixedRc::{ label: "k" + "1", n: 1 },
+    MixedRc::{ label: "k" + "2", n: 2 },
+  ]
+  let ti_rc = tk_rc.take_imm()
+  debug_assert(tk_rc.length() == 0 && ti_rc.length() == 2 && ti_rc[1].label == "k2", "mixed rc take_imm")
+
   io_println(w, "J3_CORE_OK")
   0
 }
@@ -234,6 +263,8 @@ for AR_CASE in \
   'pub fn main() -> Int { let _ = ImmArray::make(1); 0 }' \
   'pub fn main() -> Int { let _ = ImmArray::from_array(); 0 }' \
   'pub fn main() -> Int { let a : Array[Int] = [1]; let _ = a.to_imm(1); 0 }' \
+  'pub fn main() -> Int { let a : Array[Int] = [1]; let _ = a.take_imm(1); 0 }' \
+  'pub fn main() -> Int { let fa = FixedArray::make(2, 1); let _ = fa.to_imm(1); 0 }' \
   'pub fn main() -> Int { let xs : ImmArray[Int] = [1]; xs.length(1) }' \
   'pub fn main(xs : ImmArray[Int, Bool]) -> Int { 0 }'
 do
@@ -289,6 +320,10 @@ pub fn main(w : World) -> Int {
   let pkt = Packet::{ id: 7, words: words, leaves: leaves }
   let ch : Channel[Packet] = Channel::new(8)
   let m : Mutex[ImmArray[String]] = Mutex::new(words)
+  let mb : Mutex[Bytes] = Mutex::new(Bytes::new(16))
+  let tk_mt : Array[Int] = [1, 2, 3, 4]
+  let taken_mt : ImmArray[Int] = tk_mt.take_imm()
+  debug_assert(tk_mt.length() == 0 && taken_mt.length() == 4, "mt take_imm")
   let acc = AtomicInt::new(0)
 
   scope(w, fn(s : Scope) -> Unit {
@@ -296,7 +331,21 @@ pub fn main(w : World) -> Int {
     while t < 4 {
       let tid = t
       spawn(s, fn() -> Unit {
-        let mut local_sum = 0
+        let _ = mb.with_lock(fn(b : Bytes) -> Int {
+          b[tid] = (tid + 10).to_byte()
+          b.length()
+        })
+        // Exercise MT (`g_pion_mt != 0` / `pion_tls_raw()->tid`) O(1) take_imm steal on worker threads.
+        let mut mt_tk_sum = 0
+        let mut mr = 0
+        while mr < 50 {
+          let local_a : Array[Int] = [tid + 1, mr, tid + mr]
+          let local_imm = local_a.take_imm()
+          debug_assert(local_a.length() == 0 && local_imm.length() == 3, "worker take_imm")
+          mt_tk_sum = mt_tk_sum + local_imm[0] + local_imm[2] - local_imm[0] - local_imm[2]
+          mr = mr + 1
+        }
+        let mut local_sum = mt_tk_sum
         let mut round = 0
         while round < 50 {
           let mut j = 0
@@ -313,7 +362,7 @@ pub fn main(w : World) -> Int {
           local_sum = local_sum + mlen
           round = round + 1
         }
-        let _ = acc.fetch_add(local_sum)
+        let _ = acc.fetch_add(local_sum + taken_mt[tid] - taken_mt[tid])
         if tid == 0 {
           ch.send(pkt)
         }
@@ -321,6 +370,11 @@ pub fn main(w : World) -> Int {
       t = t + 1
     }
   })
+
+  let mb_sum = mb.with_lock(fn(b : Bytes) -> Int {
+    b[0].to_int() + b[1].to_int() + b[2].to_int() + b[3].to_int()
+  })
+  debug_assert(mb_sum == 46, "Mutex[Bytes] concurrent writes")
 
   let got = match ch.recv() {
     Some(p) => p

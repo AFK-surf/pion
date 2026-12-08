@@ -2283,6 +2283,12 @@ export function createPionRuntime(options = {}) {
     return out;
   }
 
+  function pion_arr_take_imm(a) {
+    const out = pion_arr_copy(a);
+    pion_arr_clear(a);
+    return out;
+  }
+
   function pion_arr_extend(dst, src) {
     const pd = pNum(dst);
     const ps = pNum(src);
@@ -3298,7 +3304,7 @@ export function createPionRuntime(options = {}) {
 
       // Array
       pion_arr_new, pion_arr_len, pion_arr_push, pion_arr_push_owned, pion_arr_push_flat_grow,
-      pion_arr_get, pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_extend,
+      pion_arr_get, pion_arr_set, pion_arr_pop, pion_arr_copy, pion_arr_take_imm, pion_arr_extend,
       pion_arr_clear, pion_arr_truncate, pion_arr_reverse, pion_arr_join,
       pion_arr_sort_int, pion_arr_sort_str,
       pion_simd_i8_dot, pion_simd_i8_mv, pion_simd_f32,
