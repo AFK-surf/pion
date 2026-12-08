@@ -2983,6 +2983,247 @@ fn wasm_analyze_trivial_init_consts(
 }
 
 ///|
+/// Extracts the unconditional leading 0-arg calls to internally defined compiler
+/// `init_consts` functions at the entry of a compiler `init_consts` function
+/// (inside `@_ic_run` after its once-guard store when guarded, or from `@start`
+/// otherwise), stopping at the first non-init instruction or subsequent label.
+/// Returns `Some((guard_sym, deps))` on success (`guard_sym == ""` when unguarded),
+/// or `None` if `has_once_guard` is true but `@start`/`@_ic_run`/`@_ic_ret` does
+/// not strictly match the canonical compiler once-guard structure (e.g. side
+/// effects before `jnz`, mismatched guard symbols, or non-empty `@_ic_ret`).
+fn wasm_leading_init_consts_calls(
+  ssa : String,
+  ba : Int,
+  bb : Int,
+  has_once_guard : Bool,
+  dead_icp_names : Map[String, Bool],
+  func_by_name : Map[String, Int],
+) -> Option[(String, Array[String])] {
+  let deps : Array[String] = []
+  let mut p = ba
+  let mut in_run = !has_once_guard
+  let mut seen_entry_label = false
+  let mut seen_guard_load = false
+  let mut seen_guard_jnz = false
+  let mut seen_guard_store = !has_once_guard
+  let mut guard_sym = ""
+  let mut scanning_deps = true
+  let mut in_ret = false
+  let mut seen_ic_ret = false
+  let mut ret_has_ret = false
+  while p < bb {
+    let mut eol = p
+    while eol < bb && ssa.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let ce = wasm_strip_comment_end(ssa, p, eol)
+    let la = wasm_skip_ws_range(ssa, p, ce)
+    let lb = wasm_rtrim_ws_range(ssa, la, ce)
+    p = if eol < bb { eol + 1 } else { bb }
+    if lb <= la {
+      continue
+    }
+    let ln = lb - la
+    let c0 = ssa.code_unit_at(la)
+    if !in_run {
+      if ln == 8 && wasm_starts_with_at(ssa, la, lb, "@_ic_run") {
+        if !seen_guard_load || !seen_guard_jnz {
+          return None
+        }
+        in_run = true
+        continue
+      }
+      if c0 == 64 {
+        if !seen_entry_label {
+          seen_entry_label = true
+          continue
+        }
+        return None
+      }
+      if !seen_guard_load && !seen_guard_jnz &&
+        ln > 34 && wasm_starts_with_at(ssa, la, lb, "%_ic_done =w loaduw $") &&
+        wasm_is_compiler_consts_inited_sym(ssa, la + 21, lb) {
+        guard_sym = slice_str(ssa, la + 21, lb)
+        seen_guard_load = true
+        continue
+      }
+      if seen_guard_load && !seen_guard_jnz &&
+        ln == 33 && wasm_starts_with_at(ssa, la, lb, "jnz %_ic_done, @_ic_ret, @_ic_run") {
+        seen_guard_jnz = true
+        continue
+      }
+      // Allow pure stack slot `alloc4`/`alloc8`/`alloc16` in `@start` before the once-guard.
+      if c0 == 37 && !seen_guard_load && !seen_guard_jnz {
+        let eq = wasm_find_char_range(ssa, 61, la, lb)
+        if eq > la && eq + 8 < lb && wasm_starts_with_at(ssa, eq, lb, "=l alloc") {
+          continue
+        }
+      }
+      return None
+    }
+    if in_ret {
+      if c0 == 64 {
+        in_ret = false
+        continue
+      }
+      if !ret_has_ret && ln == 3 && wasm_starts_with_at(ssa, la, lb, "ret") {
+        ret_has_ret = true
+        continue
+      }
+      return None
+    }
+    if !scanning_deps {
+      if c0 == 64 && ln == 8 && wasm_starts_with_at(ssa, la, lb, "@_ic_ret") {
+        if seen_ic_ret {
+          return None
+        }
+        seen_ic_ret = true
+        in_ret = true
+      }
+      continue
+    }
+    if c0 == 64 {
+      if !seen_entry_label && !has_once_guard {
+        seen_entry_label = true
+        continue
+      }
+      scanning_deps = false
+      if !has_once_guard {
+        break
+      }
+      if ln == 8 && wasm_starts_with_at(ssa, la, lb, "@_ic_ret") {
+        if seen_ic_ret {
+          return None
+        }
+        seen_ic_ret = true
+        in_ret = true
+      }
+      continue
+    }
+    if !seen_guard_store {
+      if ln > 24 && wasm_starts_with_at(ssa, la, lb, "storew 1, $") &&
+        wasm_is_compiler_consts_inited_sym(ssa, la + 11, lb) &&
+        slice_str(ssa, la + 11, lb) == guard_sym {
+        seen_guard_store = true
+        continue
+      }
+      return None
+    }
+    if ln > 8 && wasm_starts_with_at(ssa, la, lb, "call $") &&
+      ssa.code_unit_at(lb - 2) == 40 && ssa.code_unit_at(lb - 1) == 41 {
+      let mut ok_sym = true
+      let mut si = la + 6
+      let send = lb - 2
+      while si < send {
+        if !wasm_is_qbe_ident_char(ssa.code_unit_at(si)) {
+          ok_sym = false
+          break
+        }
+        si = si + 1
+      }
+      if !ok_sym {
+        scanning_deps = false
+        if !has_once_guard { break }
+        continue
+      }
+      let csym = slice_str(ssa, la + 6, send)
+      if dead_icp_names.contains(csym) {
+        continue
+      }
+      if wasm_is_compiler_init_consts_sym(csym) && func_by_name.contains(csym) {
+        deps.push(csym)
+        continue
+      }
+      scanning_deps = false
+      if !has_once_guard { break }
+      continue
+    }
+    scanning_deps = false
+    if !has_once_guard { break }
+  }
+  if has_once_guard && (!in_run || !seen_guard_store || !seen_ic_ret || !ret_has_ret) {
+    return None
+  }
+  Some((guard_sym, deps))
+}
+
+///|
+/// Computes the deduplicated post-order sequence of internal compiler
+/// `init_consts` executions induced by running `roots` in order, expanding only
+/// each function's unconditional leading `init_consts` calls. Returns `None` on
+/// cycles, unknown functions, self-reference to `forbid_sym`, or depth overflow.
+fn wasm_init_leading_postorder(
+  roots : Array[String],
+  leading_map : Map[String, Array[String]],
+  init_aliases : Map[String, String],
+  dead_icp_names : Map[String, Bool],
+  forbid_sym : String,
+  max_hop : Int,
+) -> Option[Array[String]] {
+  let out : Array[String] = []
+  let state : Map[String, Int] = Map([]) // 1 = visiting, 2 = done
+  let stk_sym : Array[String] = []
+  let stk_idx : Array[Int] = []
+  let mut ri = 0
+  while ri < roots.length() {
+    let r = wasm_resolve_init_alias(init_aliases, roots[ri], max_hop)
+    ri = ri + 1
+    if dead_icp_names.contains(r) {
+      continue
+    }
+    if r == forbid_sym {
+      return None
+    }
+    if state.get(r) == Some(2) {
+      continue
+    }
+    if !leading_map.contains(r) {
+      return None
+    }
+    state.set(r, 1)
+    stk_sym.push(r)
+    stk_idx.push(0)
+    while stk_sym.length() > 0 {
+      let top = stk_sym.length() - 1
+      let cur = stk_sym[top]
+      let ci = stk_idx[top]
+      let kids = match leading_map.get(cur) {
+        Some(ks) => ks
+        None => return None
+      }
+      if ci < kids.length() {
+        stk_idx[top] = ci + 1
+        let kid = wasm_resolve_init_alias(init_aliases, kids[ci], max_hop)
+        if dead_icp_names.contains(kid) {
+          continue
+        }
+        if kid == forbid_sym {
+          return None
+        }
+        match state.get(kid) {
+          Some(2) => continue
+          Some(1) => return None
+          _ => {
+            if !leading_map.contains(kid) {
+              return None
+            }
+            state.set(kid, 1)
+            stk_sym.push(kid)
+            stk_idx.push(0)
+          }
+        }
+      } else {
+        let _ = stk_sym.pop()
+        let _ = stk_idx.pop()
+        state.set(cur, 2)
+        out.push(cur)
+      }
+    }
+  }
+  Some(out)
+}
+
+///|
 fn wasm_resolve_init_alias(aliases : Map[String, String], sym : String, max_steps : Int) -> String {
   let mut cur = sym
   let mut steps = 0
@@ -3169,23 +3410,53 @@ fn wasm_index_live_units_p23(
   let triv_fis : Array[Int] = []
   let triv_deps : Array[Array[String]] = []
   let triv_alive : Array[Bool] = []
+  let init_once_guarded : Map[String, Bool] = Map([])
+  let init_guard_owner : Map[String, String] = Map([])
+  let init_leading_deps : Map[String, Array[String]] = Map([])
   fi = 0
   while fi < nf {
     if live_funcs[fi] {
       let fname = raw_f_name[fi]
       let is_root = fname == "main" || fname == "_start" ||
         (raw_f_exp[fi] && (!has_explicit_roots || !wasm_is_internal_mangled_export(fname)))
-      if !is_root && wasm_is_compiler_init_consts_sym(fname) && !pinned_init_syms.contains(fname) &&
+      if wasm_is_compiler_init_consts_sym(fname) &&
         wasm_is_void_zero_arg_hdr(units[raw_f_unit[fi]], raw_f_ha[fi], raw_f_hb[fi]) {
-        match wasm_analyze_trivial_init_consts(
-          units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi], dead_icp_names, func_by_name,
+        let has_og = wasm_has_init_consts_once_guard(units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi])
+        match wasm_leading_init_consts_calls(
+          units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi], has_og, dead_icp_names, func_by_name,
         ) {
-          Some(deps) => {
-            triv_fis.push(fi)
-            triv_deps.push(deps)
-            triv_alive.push(true)
+          Some((gsym, ldeps)) => {
+            if has_og && gsym != "" {
+              match init_guard_owner.get(gsym) {
+                None => {
+                  init_guard_owner.set(gsym, fname)
+                  init_once_guarded.set(fname, true)
+                }
+                Some(prev_owner) => {
+                  // Shared once-guard across distinct init_consts breaks idempotency
+                  // independence: disqualify every function sharing `gsym`.
+                  if prev_owner != "" {
+                    init_once_guarded.remove(prev_owner)
+                    init_guard_owner.set(gsym, "")
+                  }
+                }
+              }
+            }
+            init_leading_deps.set(fname, ldeps)
           }
           None => ()
+        }
+        if !is_root && !pinned_init_syms.contains(fname) {
+          match wasm_analyze_trivial_init_consts(
+            units[raw_f_unit[fi]], raw_f_ba[fi], raw_f_bb[fi], dead_icp_names, func_by_name,
+          ) {
+            Some(deps) => {
+              triv_fis.push(fi)
+              triv_deps.push(deps)
+              triv_alive.push(true)
+            }
+            None => ()
+          }
         }
       }
     }
@@ -3235,6 +3506,55 @@ fn wasm_index_live_units_p23(
           live_funcs[cfi] = false
           triv_alive[ti] = false
           init_changed = true
+        } else {
+          // Multi-dep forwarding shell (e.g. `pub use` compat pkg calling `[log, base]`
+          // where `base` already unconditionally runs `log` first): collapse `fname -> cand`
+          // iff running `[cand]` produces the exact same deduplicated post-order sequence
+          // as running `rem`, and every earlier node is once-guarded (idempotent).
+          match wasm_init_leading_postorder(
+            rem, init_leading_deps, init_aliases, dead_icp_names, fname, max_hop,
+          ) {
+            Some(po_full) =>
+              if po_full.length() >= 2 {
+                let cand = po_full[po_full.length() - 1]
+                let mut all_earlier_og = true
+                let mut pj = 0
+                while pj + 1 < po_full.length() {
+                  if !init_once_guarded.contains(po_full[pj]) {
+                    all_earlier_og = false
+                    break
+                  }
+                  pj = pj + 1
+                }
+                if all_earlier_og {
+                  match wasm_init_leading_postorder(
+                    [cand], init_leading_deps, init_aliases, dead_icp_names, fname, max_hop,
+                  ) {
+                    Some(po_cand) =>
+                      if po_cand.length() == po_full.length() {
+                        let mut same = true
+                        let mut cj = 0
+                        while cj < po_full.length() {
+                          if po_cand[cj] != po_full[cj] {
+                            same = false
+                            break
+                          }
+                          cj = cj + 1
+                        }
+                        if same {
+                          init_aliases.set(fname, cand)
+                          init_alias_keys.push(fname)
+                          live_funcs[cfi] = false
+                          triv_alive[ti] = false
+                          init_changed = true
+                        }
+                      }
+                    None => ()
+                  }
+                }
+              }
+            None => ()
+          }
         }
       }
       ti = ti + 1
