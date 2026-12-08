@@ -20,16 +20,36 @@
 #endif
 
 extern void pion_simd_fill_rgba8(void *dst, int32_t d_off, int32_t n, uint32_t rgba);
+extern void pion_simd_fill_rgba8_bytes(void *dst, int32_t d_off, int32_t n, uint32_t rgba);
 extern void pion_simd_over_solid_rgba8(void *dst, int32_t d_off, int32_t n, uint32_t rgba);
 extern void pion_simd_over_rgba8(void *dst, int32_t d_off, void *src, int32_t s_off, int32_t n);
 extern void pion_simd_over_solid_mask_rgba8(void *dst, int32_t d_off, void *mask, int32_t m_off, int32_t n, uint32_t rgba);
 extern void pion_simd_over_mask_rgba8(void *dst, int32_t d_off, void *src, int32_t s_off, void *mask, int32_t m_off, int32_t n);
 
 static int g_oob_armed = 0;
+static int g_panic_armed = 0;
 static int64_t g_exp_idx = 0;
 static int64_t g_exp_len = 0;
 static const uint8_t *g_oob_dst_got = NULL;
 static const uint8_t *g_oob_dst_ref = NULL;
+
+void pion_panic(const char *msg, const char *file, int32_t line) {
+    (void)file;
+    (void)line;
+    if (g_panic_armed) {
+        if (!msg || strstr(msg, "read-only mmap Bytes") == NULL) {
+            fprintf(stderr, "FAIL: unexpected pion_panic(%s)\n", msg ? msg : "(null)");
+            _Exit(94);
+        }
+        if (g_oob_dst_got && g_oob_dst_ref && memcmp(g_oob_dst_got, g_oob_dst_ref, 64) != 0) {
+            fprintf(stderr, "FAIL: dst mutated before pion_panic\n");
+            _Exit(97);
+        }
+        _Exit(42);
+    }
+    fprintf(stderr, "UNEXPECTED pion_panic(%s)\n", msg ? msg : "(null)");
+    abort();
+}
 
 void pion_panic_oob(int64_t idx, int64_t len) {
     if (g_oob_armed) {
@@ -127,6 +147,8 @@ static void run_oob_case(int id) {
     memset(dst_ref, 0x5A, sizeof(dst_ref));
     PionArray ad = make_arr(dst_got, 64, 1);
     PionArray bad_stride = make_arr(dst_got, 64, 4);
+    PionBytes bd = { 64, 64, dst_got };
+    PionBytes bd_ro = { 64, -1, dst_got };
 
     g_oob_dst_got = dst_got;
     g_oob_dst_ref = dst_ref;
@@ -146,6 +168,12 @@ static void run_oob_case(int id) {
         case 12: g_exp_idx = -1; g_exp_len = 64; (void)pion_simd_i8_dot(&bad_stride, 0, 0, &ad, 0, 1); break;
         case 13: g_exp_idx = 5; g_exp_len = 0; (void)pion_simd_f32(0, NULL, 2, &bad_stride, 0, NULL, 0, 0.0f, 3); break;
         case 14: g_exp_idx = -1; g_exp_len = 64; pion_simd_i8_mv(&bad_stride, 0, &ad, 0, 0, &ad, 0, &bad_stride, 0, 1.0f, 1, -1); break;
+        case 15: g_exp_idx = 5; g_exp_len = 0; pion_simd_fill_rgba8_bytes(NULL, 5, 1, 0u); break;
+        case 16: g_exp_idx = -2; g_exp_len = 64; pion_simd_fill_rgba8_bytes(&bd, 0, -2, 0u); break;
+        case 17: g_exp_idx = -1; g_exp_len = 64; pion_simd_fill_rgba8_bytes(&bd, -1, 1, 0u); break;
+        case 18: g_exp_idx = 65; g_exp_len = 64; pion_simd_fill_rgba8_bytes(&bd, 65, 0, 0u); break;
+        case 19: g_exp_idx = 68; g_exp_len = 64; pion_simd_fill_rgba8_bytes(&bd, 4, 16, 0u); break;
+        case 20: g_oob_armed = 0; g_panic_armed = 1; pion_simd_fill_rgba8_bytes(&bd_ro, 0, 0, 0u); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -404,11 +432,18 @@ int main(int argc, char **argv) {
             PionArray ad = make_arr(dst_got, 600, 1);
             PionArray as = make_arr(src_buf, 600, 1);
             PionArray am = make_arr(mask_buf, 200, 1);
+            PionBytes bd = { 600, 600, dst_got };
 
             for (size_t ri = 0; ri < sizeof(rgbas) / sizeof(rgbas[0]); ri++) {
                 uint32_t rgba = rgbas[ri];
                 memcpy(dst_ref, dst_got, 600);
                 pion_simd_fill_rgba8(&ad, off, n, rgba);
+                ref_fill(dst_ref + off, n, rgba);
+                assert(memcmp(dst_got, dst_ref, 600) == 0);
+
+                for (int i = 0; i < 600; i++) dst_got[i] = (uint8_t)rng_next(&seed);
+                memcpy(dst_ref, dst_got, 600);
+                pion_simd_fill_rgba8_bytes(&bd, off, n, rgba);
                 ref_fill(dst_ref + off, n, rgba);
                 assert(memcmp(dst_got, dst_ref, 600) == 0);
 
@@ -453,11 +488,13 @@ int main(int argc, char **argv) {
 
     /* OOB & overlap panic parity tests (isolated child exits, zero longjmp). */
     PionArray empty = make_arr(NULL, 0, 1);
+    PionBytes empty_b = { 0, 0, NULL };
 
     /* n == 0 on NULL data with len == 0 is valid no-op. */
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
+    pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 14; id++) {
+    for (int id = 1; id <= 20; id++) {
         check_oob_case(argv[0], id);
     }
 

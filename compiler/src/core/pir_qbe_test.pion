@@ -4374,3 +4374,83 @@ test "pir_static_imm_arr_bytes_and_pure_extern_init" {
   assert_eq(a1[0], 10)
   assert_eq(mut_copy[0], 999)
 }
+
+///|
+test "bulk FixedArray::blit_to memmove, Bytes::copy_from_fixed_array, and simd_fill_rgba8_bytes" {
+  let src =
+    #|val struct Pair { a : Int; b : Int }
+    #|pub fn blit_bytes(s : FixedArray[Byte], d : FixedArray[Byte], n : Int) -> Unit {
+    #|  s.blit_to(d, len=n, src_offset=1, dst_offset=2)
+    #|}
+    #|pub fn blit_ints(s : FixedArray[Int], d : FixedArray[Int], n : Int) -> Unit {
+    #|  s.blit_to(d, len=n)
+    #|}
+    #|pub fn blit_pairs(s : FixedArray[Pair], d : FixedArray[Pair], n : Int) -> Unit {
+    #|  s.blit_to(d, len=n)
+    #|}
+    #|pub fn blit_strs(s : FixedArray[String], d : FixedArray[String], n : Int) -> Unit {
+    #|  s.blit_to(d, len=n)
+    #|}
+    #|pub fn copy_fa(dst : Bytes, src : FixedArray[Byte], n : Int) -> Unit {
+    #|  dst.copy_from_fixed_array(4, src, 2, n)
+    #|}
+    #|pub fn fill_b(dst : Bytes, n : Int, c : UInt) -> Unit {
+    #|  simd_fill_rgba8_bytes(dst, 4, n, c)
+    #|}
+  let cr = check_source_files_full("bulk_blit_pkg", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let res = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let wres = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  assert_true(emit_wasm_from_ssa(wres.ssa).length() > 8, "Wasm32 compiles bulk blit/copy/fill")
+  let fn_b = pir_test_extract_fn_ssa(res.ssa, "$pion_fn_blit_bytes(")
+  let fn_i = pir_test_extract_fn_ssa(res.ssa, "$pion_fn_blit_ints(")
+  let fn_p = pir_test_extract_fn_ssa(res.ssa, "$pion_fn_blit_pairs(")
+  let fn_s = pir_test_extract_fn_ssa(res.ssa, "$pion_fn_blit_strs(")
+  let fn_c = pir_test_extract_fn_ssa(res.ssa, "$pion_fn_copy_fa(")
+  let fn_f = pir_test_extract_fn_ssa(res.ssa, "$pion_fn_fill_b(")
+  assert_true(fn_b.contains("call $memmove(") && fn_b.contains("call $pion_panic_oob("), "FixedArray[Byte]::blit_to must use memmove + OOB check")
+  assert_true(fn_i.contains("call $memmove("), "FixedArray[Int]::blit_to must use memmove")
+  assert_true(fn_p.contains("call $memmove("), "FixedArray[Pair]::blit_to must use memmove")
+  assert_true(!fn_s.contains("call $memmove(") && fn_s.contains("call $pion_arr_set(") && fn_s.contains("call $pion_panic_oob("), "FixedArray[String]::blit_to must keep RC loop + OOB check")
+  assert_true(fn_c.contains("call $pion_bytes_blit("), "Bytes::copy_from_fixed_array must call pion_bytes_blit")
+  assert_true(fn_f.contains("call $pion_simd_fill_rgba8_bytes("), "simd_fill_rgba8_bytes must emit call")
+
+  // Negative type checks: ImmBytes, FixedArray[Int], and invalid FixedArray::blit_to arity/labels rejected
+  let bad_imm = check_source_files_with_imports("t", ["t.pion"], ["fn f(b : ImmBytes, s : FixedArray[Byte]) -> Unit { b.copy_from_fixed_array(0, s, 0, 1) }"], [], true)
+  assert_true(bad_imm.diagnostics.length() > 0, "ImmBytes::copy_from_fixed_array must be rejected")
+  let bad_src = check_source_files_with_imports("t", ["t.pion"], ["fn f(b : Bytes, s : FixedArray[Int]) -> Unit { b.copy_from_fixed_array(0, s, 0, 1) }"], [], true)
+  assert_true(bad_src.diagnostics.length() > 0, "Bytes::copy_from_fixed_array(FixedArray[Int]) must be rejected")
+  let bad_blit_no_dst = check_source_files_with_imports("t", ["t.pion"], ["fn f(a : FixedArray[Int]) -> Unit { a.blit_to(len=1) }"], [], true)
+  assert_true(bad_blit_no_dst.diagnostics.length() > 0 && bad_blit_no_dst.diagnostics[0].code == "E_ARITY_MISMATCH", "FixedArray::blit_to missing dst must emit E_ARITY_MISMATCH")
+  let bad_blit_no_len = check_source_files_with_imports("t", ["t.pion"], ["fn f(a : FixedArray[Int], b : FixedArray[Int]) -> Unit { a.blit_to(b) }"], [], true)
+  assert_true(bad_blit_no_len.diagnostics.length() > 0 && bad_blit_no_len.diagnostics[0].code == "E_ARITY_MISMATCH", "FixedArray::blit_to missing len must emit E_ARITY_MISMATCH")
+  let bad_blit_dup = check_source_files_with_imports("t", ["t.pion"], ["fn f(a : FixedArray[Int], b : FixedArray[Int]) -> Unit { a.blit_to(b, dst=b, len=1) }"], [], true)
+  assert_true(bad_blit_dup.diagnostics.length() > 0 && bad_blit_dup.diagnostics[0].code == "E_ARITY_MISMATCH", "FixedArray::blit_to duplicate dst must emit E_ARITY_MISMATCH")
+  let bad_blit_unk = check_source_files_with_imports("t", ["t.pion"], ["fn f(a : FixedArray[Int], b : FixedArray[Int]) -> Unit { a.blit_to(b, 1, nope=0) }"], [], true)
+  assert_true(bad_blit_unk.diagnostics.length() > 0 && bad_blit_unk.diagnostics[0].code == "E_ARITY_MISMATCH", "FixedArray::blit_to unknown label must emit E_ARITY_MISMATCH")
+  let bad_blit_extra = check_source_files_with_imports("t", ["t.pion"], ["fn f(a : FixedArray[Int], b : FixedArray[Int]) -> Unit { a.blit_to(b, 1, 0, 0, 0) }"], [], true)
+  assert_true(bad_blit_extra.diagnostics.length() > 0 && bad_blit_extra.diagnostics[0].code == "E_ARITY_MISMATCH", "FixedArray::blit_to excess arg must emit E_ARITY_MISMATCH")
+  let ok_blit_mixed = check_source_files_with_imports("t", ["t.pion"], ["fn f(a : FixedArray[Int], b : FixedArray[Int]) -> Unit { a.blit_to(dst=b, len=1); a.blit_to(len=1, b) }"], [], true)
+  assert_eq(ok_blit_mixed.diagnostics.length(), 0)
+
+  // Runtime execution in core test runner
+  let fa = FixedArray::makei(10, fn(i : Int) -> Byte { (65 + i).to_byte() })
+  fa.blit_to(fa, len=6, src_offset=1, dst_offset=3)
+  assert_eq(fa[3].to_int(), 66)
+  assert_eq(fa[8].to_int(), 71)
+  let fa2 = FixedArray::make(4, b'\x00')
+  fa.blit_to(len=3, fa2)
+  assert_eq(fa2[0].to_int(), 65)
+  assert_eq(fa2[2].to_int(), 67)
+  assert_eq(fa2[3].to_int(), 0)
+  fa.blit_to(fa, len=0, src_offset=10, dst_offset=10)
+  let out = Bytes::new(8)
+  out.copy_from_fixed_array(1, fa, 3, 6)
+  assert_eq(out.slice(1, 7).to_string(), "BCDEFG")
+  let px = Bytes::new(20)
+  simd_fill_rgba8_bytes(px, 4, 3, 0xAABBCCDDU)
+  assert_eq(px.read_u32_le(0), 0U)
+  assert_eq(px.read_u32_le(4), 0xAABBCCDDU)
+  assert_eq(px.read_u32_le(12), 0xAABBCCDDU)
+  assert_eq(px.read_u32_le(16), 0U)
+}

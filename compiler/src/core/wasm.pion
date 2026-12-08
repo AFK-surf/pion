@@ -15439,6 +15439,19 @@ fn wasm_build_memset_body() -> Array[Int] {
 }
 
 ///|
+/// Pure-Wasm internal `memmove(dst: i64, src: i64, n: i64) -> i64` via `memory.copy` (overlap-safe, returns `dst`).
+fn wasm_build_memmove_body() -> Array[Int] {
+  let body : Array[Int] = [0x00]
+  body.push(0x20); wasm_push_u32(body, 0); body.push(0xA7) // dst: i32
+  body.push(0x20); wasm_push_u32(body, 1); body.push(0xA7) // src: i32
+  body.push(0x20); wasm_push_u32(body, 2); body.push(0xA7) // n: i32
+  body.push(0xFC); wasm_push_u32(body, 10); body.push(0x00); body.push(0x00) // memory.copy 0 0
+  body.push(0x20); wasm_push_u32(body, 0) // return original dst: i64
+  body.push(0x0B)
+  body
+}
+
+///|
 /// Wave P2: Pure-Wasm internal `__pion_memcpy(dst: i32, src: i32, n: i32) -> void` via `memory.copy` (overlap-safe).
 fn wasm_build_memcpy_body() -> Array[Int] {
   [0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFC, 0x0A, 0x00, 0x00, 0x0B]
@@ -20058,6 +20071,7 @@ fn wasm_is_special_addr_sym(sym : String) -> Bool {
   if sym.starts_with("pion_") ||
     sym.starts_with("__pion_rtw2_") ||
     sym == "memset" ||
+    sym == "memmove" ||
     sym == "fflush" ||
     sym == "round" ||
     sym == "roundf" {
@@ -21601,6 +21615,7 @@ struct WasmBuiltinUses {
   mut ptr_write_i64 : Bool
   mut ptr_write_ptr : Bool
   mut memset : Bool
+  mut memmove : Bool
   mut bb_w : Bool
   mut bb_l : Bool
   mut bb_s : Bool
@@ -21626,6 +21641,7 @@ struct WasmBuiltinUses {
   mut simd_i8_mv : Bool
   mut simd_f32 : Bool
   mut simd_fill_rgba8 : Bool
+  mut simd_fill_rgba8_bytes : Bool
   mut simd_over_solid_rgba8 : Bool
   mut simd_over_rgba8 : Bool
   mut simd_over_solid_mask_rgba8 : Bool
@@ -22132,6 +22148,8 @@ fn wasm_record_ext_call_sym(
     u.ptr_write_ptr = true
   } else if sym == "memset" {
     u.memset = true
+  } else if sym == "memmove" {
+    u.memmove = true
   } else if sym == "__pion_bb_w" {
     u.bb_w = true
   } else if sym == "__pion_bb_l" {
@@ -22219,6 +22237,11 @@ fn wasm_record_ext_call_sym(
     } else if sym == "pion_simd_fill_rgba8" {
       if !custom_imports.contains(sym) {
         u.simd_fill_rgba8 = true
+        skip_imp = true
+      }
+    } else if sym == "pion_simd_fill_rgba8_bytes" {
+      if !custom_imports.contains(sym) {
+        u.simd_fill_rgba8_bytes = true
         skip_imp = true
       }
     } else if sym == "pion_simd_over_solid_rgba8" {
@@ -22837,6 +22860,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     ptr_write_i64: false,
     ptr_write_ptr: false,
     memset: false,
+    memmove: false,
     bb_w: false,
     bb_l: false,
     bb_s: false,
@@ -22862,6 +22886,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     simd_i8_mv: false,
     simd_f32: false,
     simd_fill_rgba8: false,
+    simd_fill_rgba8_bytes: false,
     simd_over_solid_rgba8: false,
     simd_over_rgba8: false,
     simd_over_solid_mask_rgba8: false,
@@ -23198,6 +23223,8 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
                 u.math_round = true
               } else if sym == "roundf" {
                 u.math_roundf = true
+              } else if sym == "memmove" {
+                u.memmove = true
               } else if sym == "fflush" {
                 u.fflush = true
               } else if sym == "pion_rt_trim" {
@@ -23244,6 +23271,8 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
                 if !prof_alloc && !prof_rc { u.simd_f32 = true } else { wasm_add_import(imp_order, imp_param_tys, imp_ret_ty, custom_imports, u, sym, [WASM_TY_I32, WASM_TY_I64, WASM_TY_I32, WASM_TY_I64, WASM_TY_I32, WASM_TY_I64, WASM_TY_I32, WASM_TY_F32, WASM_TY_I32], WASM_TY_F32) }
               } else if sym == "pion_simd_fill_rgba8" {
                 u.simd_fill_rgba8 = true
+              } else if sym == "pion_simd_fill_rgba8_bytes" {
+                u.simd_fill_rgba8_bytes = true
               } else if sym == "pion_simd_over_solid_rgba8" {
                 u.simd_over_solid_rgba8 = true
               } else if sym == "pion_simd_over_rgba8" {
@@ -23456,6 +23485,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let uses_ptr_write_i64 = u.ptr_write_i64
   let uses_ptr_write_ptr = u.ptr_write_ptr
   let uses_memset = u.memset
+  let uses_memmove = u.memmove
   let uses_bb_w = u.bb_w
   let uses_bb_l = u.bb_l
   let uses_bb_s = u.bb_s
@@ -23481,6 +23511,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let uses_simd_i8_mv = u.simd_i8_mv
   let uses_simd_f32 = u.simd_f32
   let uses_simd_fill_rgba8 = u.simd_fill_rgba8
+  let uses_simd_fill_rgba8_bytes = u.simd_fill_rgba8_bytes
   let uses_simd_over_solid_rgba8 = u.simd_over_solid_rgba8
   let uses_simd_over_rgba8 = u.simd_over_rgba8
   let uses_simd_over_solid_mask_rgba8 = u.simd_over_solid_mask_rgba8
@@ -23689,7 +23720,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       )
     }
   }
-  if uses_arr_set || uses_arr_pop || uses_rgba8_any {
+  if uses_arr_set || uses_arr_pop || uses_rgba8_any || uses_simd_fill_rgba8_bytes {
     if trap_panic && !internal_def_set.contains("pion_panic_oob") && !custom_imports.contains("pion_panic_oob") {
       uses_trap_panic_oob = true
     } else if !internal_def_set.contains("pion_panic_oob") {
@@ -24398,6 +24429,15 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     )
     def_func_names.push("memset")
   }
+  if uses_memmove {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("memmove", idx)
+    ctx.internal_ret_tys.set("memmove", WASM_TY_I64)
+    internal_sig_idxs.push(
+      wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I64], WASM_TY_I64),
+    )
+    def_func_names.push("memmove")
+  }
   if uses_w2_memcpy {
     let idx = num_imports + internal_sig_idxs.length()
     ctx.internal_map.set("__pion_memcpy", idx)
@@ -24579,6 +24619,20 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     ctx.internal_ret_tys.set("pion_simd_fill_rgba8", WASM_TY_VOID)
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_VOID))
     def_func_names.push("pion_simd_fill_rgba8")
+  }
+  let mut rgba8_bytes_slice_internal_idx = -1
+  if uses_simd_fill_rgba8_bytes {
+    let sidx = num_imports + internal_sig_idxs.length()
+    rgba8_bytes_slice_internal_idx = sidx
+    ctx.internal_map.set("__pion_rgba8_bytes_slice", sidx)
+    ctx.internal_ret_tys.set("__pion_rgba8_bytes_slice", WASM_TY_I32)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_I32))
+    def_func_names.push("__pion_rgba8_bytes_slice")
+    let fidx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_simd_fill_rgba8_bytes", fidx)
+    ctx.internal_ret_tys.set("pion_simd_fill_rgba8_bytes", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_VOID))
+    def_func_names.push("pion_simd_fill_rgba8_bytes")
   }
   if uses_simd_over_solid_rgba8 {
     let idx = num_imports + internal_sig_idxs.length()
@@ -25135,7 +25189,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     )
   }
   let mut arr_panic_oob_idx = -1
-  if uses_arr_set || uses_arr_pop || uses_rgba8_any {
+  if uses_arr_set || uses_arr_pop || uses_rgba8_any || uses_simd_fill_rgba8_bytes {
     let raw_oob_idx = if trap_panic_oob_internal_idx >= 0 {
       trap_panic_oob_internal_idx
     } else {
@@ -25361,6 +25415,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   if uses_memset {
     code_bodies.push(wasm_build_memset_body())
   }
+  if uses_memmove {
+    code_bodies.push(wasm_build_memmove_body())
+  }
   if uses_w2_memcpy {
     code_bodies.push(wasm_build_memcpy_body())
   }
@@ -25440,9 +25497,13 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     }
   }
   if uses_rgba8_any {
-    code_bodies.push(wasm_build_rgba8_slice_body(arr_panic_oob_idx))
+    code_bodies.push(wasm_build_rgba8_slice_body(arr_panic_oob_idx, false))
     if uses_simd_fill_rgba8 {
       code_bodies.push(wasm_build_simd_fill_rgba8_body(rgba8_slice_internal_idx))
+    }
+    if uses_simd_fill_rgba8_bytes {
+      code_bodies.push(wasm_build_rgba8_slice_body(arr_panic_oob_idx, true))
+      code_bodies.push(wasm_build_simd_fill_rgba8_body(rgba8_bytes_slice_internal_idx))
     }
     if uses_simd_over_solid_rgba8 {
       code_bodies.push(wasm_build_simd_over_solid_rgba8_body(rgba8_slice_internal_idx))
@@ -25456,6 +25517,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     if uses_simd_over_mask_rgba8 {
       code_bodies.push(wasm_build_simd_over_mask_rgba8_body(rgba8_slice_internal_idx, arr_panic_oob_idx))
     }
+  } else if uses_simd_fill_rgba8_bytes {
+    code_bodies.push(wasm_build_rgba8_slice_body(arr_panic_oob_idx, true))
+    code_bodies.push(wasm_build_simd_fill_rgba8_body(rgba8_bytes_slice_internal_idx))
   }
   if emit_plugin_alloc {
     let raw_pa_idx = match ctx.internal_map.get("pion_ptr_alloc") {

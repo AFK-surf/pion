@@ -16874,21 +16874,52 @@ fn qbe_emit_fixed_array_makei_vals(g : QbeGen, len_l : String, fn_reg : String, 
 }
 
 ///|
-fn qbe_reorder_fixed_blit_vals(raw_args : Array[Expr], vs : Array[LExpr]) -> Array[LExpr] {
-  let z = l_int_lit(0, TInt)
-  let out : Array[LExpr] = [z, z, z, z]
+fn fixed_blit_named_slot(lbl : String) -> Int {
+  if lbl == "dst" {
+    0
+  } else if lbl == "len" {
+    1
+  } else if lbl == "src_offset" {
+    2
+  } else if lbl == "dst_offset" {
+    3
+  } else {
+    -1
+  }
+}
+
+///|
+/// Shared slot mapping `[dst, len, src_offset, dst_offset]` -> arg index (`-1` if omitted),
+/// used identically by type checking, `#verify` borrow checks, and QBE lowering.
+fn fixed_blit_arg_slots(raw_args : Array[Expr]) -> Array[Int] {
+  let slots : Array[Int] = [-1, -1, -1, -1]
   let mut pos = 0
   let mut i = 0
-  while i < raw_args.length() && i < vs.length() {
+  while i < raw_args.length() {
     match raw_args[i] {
-      ENamedArg(lbl, _, _, _) =>
-        if lbl == "dst" { out[0] = vs[i] }
-        else if lbl == "len" { out[1] = vs[i] }
-        else if lbl == "src_offset" { out[2] = vs[i] }
-        else if lbl == "dst_offset" { out[3] = vs[i] }
-      _ => { if pos < 4 { out[pos] = vs[i] }; pos = pos + 1 }
+      ENamedArg(lbl, _, _, _) => {
+        let slot = fixed_blit_named_slot(lbl)
+        if slot >= 0 { slots[slot] = i }
+      }
+      _ => {
+        while pos < 4 && slots[pos] >= 0 { pos = pos + 1 }
+        if pos < 4 { slots[pos] = i; pos = pos + 1 }
+      }
     }
     i = i + 1
+  }
+  slots
+}
+
+///|
+fn qbe_reorder_fixed_blit_vals(raw_args : Array[Expr], vs : Array[LExpr]) -> Array[LExpr] {
+  let slots = fixed_blit_arg_slots(raw_args)
+  let z = l_int_lit(0, TInt)
+  let out : Array[LExpr] = [z, z, z, z]
+  let mut k = 0
+  while k < 4 {
+    if slots[k] >= 0 && slots[k] < vs.length() { out[k] = vs[slots[k]] }
+    k = k + 1
   }
   out
 }
@@ -16907,6 +16938,80 @@ fn qbe_emit_fixed_array_blit_vals(
   let is_4b = qbe_is_4b_array_elem(g, elem)
   let is_prim = qbe_is_prim_array_elem(elem) || qbe_is_packed_val_ty(g, elem)
   let flat_stride = qbe_flat_pod_stride(g, elem)
+  let is_flat_pod = flat_stride > 0 && qbe_flat_struct_obj_mask(g, elem) == 0
+  // Overflow-safe bounds checks matching `pion_bytes_blit`:
+  // reject negative len/offsets and ranges exceeding src or dst length.
+  let slen = qbe_tmp(g)
+  let dlen = qbe_tmp(g)
+  qbe_emit(g, slen + " =l loadl " + src_v)
+  qbe_emit(g, dlen + " =l loadl " + dst_v)
+  let l_chk_so = qbe_lbl(g, "blt_so")
+  let l_chk_sr = qbe_lbl(g, "blt_sr")
+  let l_chk_do = qbe_lbl(g, "blt_do")
+  let l_chk_dr = qbe_lbl(g, "blt_dr")
+  let l_chk_pos = qbe_lbl(g, "blt_pos")
+  let l_oob_len = qbe_lbl(g, "blt_ol")
+  let l_oob_so = qbe_lbl(g, "blt_oso")
+  let l_oob_sr = qbe_lbl(g, "blt_osr")
+  let l_oob_do = qbe_lbl(g, "blt_odo")
+  let l_oob_dr = qbe_lbl(g, "blt_odr")
+  let l_work = qbe_lbl(g, "blt_w")
+  let l_end = qbe_lbl(g, "blt_e")
+  let len_neg = qbe_tmp(g)
+  qbe_emit(g, len_neg + " =w csltl " + len_l + ", 0")
+  qbe_emit_term(g, "jnz " + len_neg + ", " + l_oob_len + ", " + l_chk_so)
+  qbe_emit_lbl(g, l_oob_len)
+  qbe_emit(g, "call $pion_panic_oob(l " + len_l + ", l " + slen + ")")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_chk_so)
+  let so_neg = qbe_tmp(g)
+  let so_hi = qbe_tmp(g)
+  let so_bad = qbe_tmp(g)
+  qbe_emit(g, so_neg + " =w csltl " + soff_l + ", 0")
+  qbe_emit(g, so_hi + " =w csgtl " + soff_l + ", " + slen)
+  qbe_emit(g, so_bad + " =w or " + so_neg + ", " + so_hi)
+  qbe_emit_term(g, "jnz " + so_bad + ", " + l_oob_so + ", " + l_chk_sr)
+  qbe_emit_lbl(g, l_oob_so)
+  qbe_emit(g, "call $pion_panic_oob(l " + soff_l + ", l " + slen + ")")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_chk_sr)
+  let srem = qbe_tmp(g)
+  let sr_bad = qbe_tmp(g)
+  qbe_emit(g, srem + " =l sub " + slen + ", " + soff_l)
+  qbe_emit(g, sr_bad + " =w csgtl " + len_l + ", " + srem)
+  qbe_emit_term(g, "jnz " + sr_bad + ", " + l_oob_sr + ", " + l_chk_do)
+  qbe_emit_lbl(g, l_oob_sr)
+  let ssum = qbe_tmp(g)
+  qbe_emit(g, ssum + " =l add " + soff_l + ", " + len_l)
+  qbe_emit(g, "call $pion_panic_oob(l " + ssum + ", l " + slen + ")")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_chk_do)
+  let do_neg = qbe_tmp(g)
+  let do_hi = qbe_tmp(g)
+  let do_bad = qbe_tmp(g)
+  qbe_emit(g, do_neg + " =w csltl " + doff_l + ", 0")
+  qbe_emit(g, do_hi + " =w csgtl " + doff_l + ", " + dlen)
+  qbe_emit(g, do_bad + " =w or " + do_neg + ", " + do_hi)
+  qbe_emit_term(g, "jnz " + do_bad + ", " + l_oob_do + ", " + l_chk_dr)
+  qbe_emit_lbl(g, l_oob_do)
+  qbe_emit(g, "call $pion_panic_oob(l " + doff_l + ", l " + dlen + ")")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_chk_dr)
+  let drem = qbe_tmp(g)
+  let dr_bad = qbe_tmp(g)
+  qbe_emit(g, drem + " =l sub " + dlen + ", " + doff_l)
+  qbe_emit(g, dr_bad + " =w csgtl " + len_l + ", " + drem)
+  qbe_emit_term(g, "jnz " + dr_bad + ", " + l_oob_dr + ", " + l_chk_pos)
+  qbe_emit_lbl(g, l_oob_dr)
+  let dsum = qbe_tmp(g)
+  qbe_emit(g, dsum + " =l add " + doff_l + ", " + len_l)
+  qbe_emit(g, "call $pion_panic_oob(l " + dsum + ", l " + dlen + ")")
+  qbe_emit_term(g, "hlt")
+  qbe_emit_lbl(g, l_chk_pos)
+  let has_pos = qbe_tmp(g)
+  qbe_emit(g, has_pos + " =w csgtl " + len_l + ", 0")
+  qbe_emit_term(g, "jnz " + has_pos + ", " + l_work + ", " + l_end)
+  qbe_emit_lbl(g, l_work)
   let sdp_p = qbe_tmp(g)
   let sdp = qbe_tmp(g)
   let ddp_p = qbe_tmp(g)
@@ -16915,6 +17020,58 @@ fn qbe_emit_fixed_array_blit_vals(
   qbe_emit(g, sdp + " =l loadl " + sdp_p)
   qbe_emit(g, ddp_p + " =l add " + dst_v + ", 24")
   qbe_emit(g, ddp + " =l loadl " + ddp_p)
+  // Fast bulk overlap-safe `memmove` (Native libc NEON/AVX2; Wasm32 `memory.copy`)
+  // for all POD element types (`Byte`/`Bool`/`Int8`, 4B, 8B prim/packed, RC-free flat POD).
+  if is_u8 || is_4b || is_prim || is_flat_pod {
+    let (sp_ptr, dp_ptr, byte_len) = if is_u8 {
+      let sp = qbe_tmp(g)
+      let dp = qbe_tmp(g)
+      qbe_emit(g, sp + " =l add " + sdp + ", " + soff_l)
+      qbe_emit(g, dp + " =l add " + ddp + ", " + doff_l)
+      (sp, dp, len_l)
+    } else if is_4b {
+      let sb = qbe_tmp(g)
+      let db = qbe_tmp(g)
+      let sp = qbe_tmp(g)
+      let dp = qbe_tmp(g)
+      let bl = qbe_tmp(g)
+      qbe_emit(g, sb + " =l shl " + soff_l + ", 2")
+      qbe_emit(g, db + " =l shl " + doff_l + ", 2")
+      qbe_emit(g, sp + " =l add " + sdp + ", " + sb)
+      qbe_emit(g, dp + " =l add " + ddp + ", " + db)
+      qbe_emit(g, bl + " =l shl " + len_l + ", 2")
+      (sp, dp, bl)
+    } else if is_flat_pod {
+      let st_s = flat_stride.to_string()
+      let sb = qbe_tmp(g)
+      let db = qbe_tmp(g)
+      let sp = qbe_tmp(g)
+      let dp = qbe_tmp(g)
+      let bl = qbe_tmp(g)
+      qbe_emit(g, sb + " =l mul " + soff_l + ", " + st_s)
+      qbe_emit(g, db + " =l mul " + doff_l + ", " + st_s)
+      qbe_emit(g, sp + " =l add " + sdp + ", " + sb)
+      qbe_emit(g, dp + " =l add " + ddp + ", " + db)
+      qbe_emit(g, bl + " =l mul " + len_l + ", " + st_s)
+      (sp, dp, bl)
+    } else {
+      let sb = qbe_tmp(g)
+      let db = qbe_tmp(g)
+      let sp = qbe_tmp(g)
+      let dp = qbe_tmp(g)
+      let bl = qbe_tmp(g)
+      qbe_emit(g, sb + " =l shl " + soff_l + ", 3")
+      qbe_emit(g, db + " =l shl " + doff_l + ", 3")
+      qbe_emit(g, sp + " =l add " + sdp + ", " + sb)
+      qbe_emit(g, dp + " =l add " + ddp + ", " + db)
+      qbe_emit(g, bl + " =l shl " + len_l + ", 3")
+      (sp, dp, bl)
+    }
+    qbe_emit(g, "call $memmove(l " + dp_ptr + ", l " + sp_ptr + ", l " + byte_len + ")")
+    qbe_emit_term(g, "jmp " + l_end)
+    qbe_emit_lbl(g, l_end)
+    return
+  }
   let same_p = qbe_tmp(g)
   let gt_off = qbe_tmp(g)
   let rev_f = qbe_tmp(g)
@@ -16925,7 +17082,6 @@ fn qbe_emit_fixed_array_blit_vals(
   let l_fwd = qbe_lbl(g, "blt_f")
   let l_cond = qbe_lbl(g, "blt_c")
   let l_body = qbe_lbl(g, "blt_b")
-  let l_end = qbe_lbl(g, "blt_e")
   qbe_emit(g, "storel " + len_l + ", " + rem_s)
   qbe_emit(g, same_p + " =w ceql " + src_v + ", " + dst_v)
   qbe_emit(g, gt_off + " =w csgtl " + doff_l + ", " + soff_l)
@@ -16954,19 +17110,7 @@ fn qbe_emit_fixed_array_blit_vals(
   qbe_emit(g, ci + " =l loadl " + idx_s)
   qbe_emit(g, si + " =l add " + soff_l + ", " + ci)
   qbe_emit(g, di + " =l add " + doff_l + ", " + ci)
-  if is_u8 {
-    let sp = qbe_tmp(g); let dp = qbe_tmp(g); let bv = qbe_tmp(g)
-    qbe_emit(g, sp + " =l add " + sdp + ", " + si)
-    qbe_emit(g, bv + " =w loadub " + sp)
-    qbe_emit(g, dp + " =l add " + ddp + ", " + di)
-    qbe_emit(g, "storeb " + bv + ", " + dp)
-  } else if is_4b {
-    let sp = qbe_emit_arr_ep_ty(g, sdp, si, elem)
-    let dp = qbe_emit_arr_ep_ty(g, ddp, di, elem)
-    let wv = qbe_tmp(g)
-    qbe_emit(g, wv + " =w loaduw " + sp)
-    qbe_emit(g, "storew " + wv + ", " + dp)
-  } else if flat_stride > 0 {
+  if flat_stride > 0 {
     let sp = qbe_emit_arr_elem_addr(g, sdp, si, flat_stride)
     let dp = qbe_emit_arr_elem_addr(g, ddp, di, flat_stride)
     match qbe_flat_pod_struct_info(g, elem) {
@@ -16977,13 +17121,8 @@ fn qbe_emit_fixed_array_blit_vals(
     let sp = qbe_emit_arr_ep_ty(g, sdp, si, elem)
     let lv = qbe_tmp(g)
     qbe_emit(g, lv + " =l loadl " + sp)
-    if is_prim {
-      let dp = qbe_emit_arr_ep_ty(g, ddp, di, elem)
-      qbe_emit(g, "storel " + lv + ", " + dp)
-    } else {
-      qbe_emit_adopt_if_frozen(g, dst_v, lv, elem, true)
-      qbe_emit(g, "call $pion_arr_set(l " + dst_v + ", l " + di + ", l " + lv + ")")
-    }
+    qbe_emit_adopt_if_frozen(g, dst_v, lv, elem, true)
+    qbe_emit(g, "call $pion_arr_set(l " + dst_v + ", l " + di + ", l " + lv + ")")
   }
   let st = qbe_tmp(g); let ni = qbe_tmp(g); let nr = qbe_tmp(g)
   qbe_emit(g, st + " =l loadl " + step_s)

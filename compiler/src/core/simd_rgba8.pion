@@ -37,6 +37,17 @@ fn qbe_ensure_rgba8_native_helper(g : QbeGen, sym : String) -> Unit {
     }
     return
   }
+  if sym == "pion_simd_fill_rgba8_bytes" {
+    if !g.rgba8_emitted.contains("__pion_rgba8_bytes_slice") {
+      g.rgba8_emitted.set("__pion_rgba8_bytes_slice", true)
+      g.extra_fns.push(qbe_rgba8_bytes_slice_ssa())
+    }
+    if !g.rgba8_emitted.contains(sym) {
+      g.rgba8_emitted.set(sym, true)
+      g.extra_fns.push(qbe_simd_fill_rgba8_bytes_ssa())
+    }
+    return
+  }
   if sym != "pion_simd_fill_rgba8" &&
   sym != "pion_simd_over_solid_rgba8" &&
   sym != "pion_simd_over_rgba8" &&
@@ -386,6 +397,100 @@ fn qbe_rgba8_slice_ssa() -> String {
   #|    %dp =l loadl %dp_p
   #|    %res =l add %dp, %off64
   #|    ret %res
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_rgba8_bytes_slice_ssa() -> String {
+  #|data $__pion_simd_mmap_ro_msg = { b "cannot mutate read-only mmap Bytes", b 0 }
+  #|data $__pion_simd_mmap_ro_file = { b "runtime/pion_simd.c", b 0 }
+  #|function l $__pion_rgba8_bytes_slice(l %obj, w %off, w %n, w %eb) {
+  #|@start
+  #|    %off64 =l extsw %off
+  #|    %n64 =l extsw %n
+  #|    %isnull =w ceql %obj, 0
+  #|    jnz %isnull, @oob_null, @chk_n
+  #|@oob_null
+  #|    call $pion_panic_oob(l %off64, l 0)
+  #|    hlt
+  #|@chk_n
+  #|    %len =l loadl %obj
+  #|    %n_neg =w csltw %n, 0
+  #|    jnz %n_neg, @oob_n, @chk_off_lo
+  #|@oob_n
+  #|    call $pion_panic_oob(l %n64, l %len)
+  #|    hlt
+  #|@chk_off_lo
+  #|    %off_neg =w csltw %off, 0
+  #|    jnz %off_neg, @oob_off, @chk_off_hi
+  #|@chk_off_hi
+  #|    %off_hi =w csgtl %off64, %len
+  #|    jnz %off_hi, @oob_off, @chk_rem
+  #|@oob_off
+  #|    call $pion_panic_oob(l %off64, l %len)
+  #|    hlt
+  #|@chk_rem
+  #|    %rem =l sub %len, %off64
+  #|    %is4 =w ceqw %eb, 4
+  #|    jnz %is4, @div4, @div1
+  #|@div4
+  #|    %max4 =l shr %rem, 2
+  #|    jmp @cmp_n
+  #|@div1
+  #|    %max1 =l copy %rem
+  #|    jmp @cmp_n
+  #|@cmp_n
+  #|    %max_n =l phi @div4 %max4, @div1 %max1
+  #|    %n_hi =w csgtl %n64, %max_n
+  #|    jnz %n_hi, @oob_rng, @chk_ro
+  #|@oob_rng
+  #|    %eb64 =l extuw %eb
+  #|    %n_bytes =l mul %n64, %eb64
+  #|    %bad =l add %off64, %n_bytes
+  #|    call $pion_panic_oob(l %bad, l %len)
+  #|    hlt
+  #|@chk_ro
+  #|    %cap_p =l add %obj, 8
+  #|    %cap =l loadl %cap_p
+  #|    %ro =w csltl %cap, 0
+  #|    jnz %ro, @oob_ro, @ok
+  #|@oob_ro
+  #|    call $pion_panic(l $__pion_simd_mmap_ro_msg, l $__pion_simd_mmap_ro_file, w 0)
+  #|    hlt
+  #|@ok
+  #|    %dp_p =l add %obj, 16
+  #|    %dp =l loadl %dp_p
+  #|    %res =l add %dp, %off64
+  #|    ret %res
+  #|}
+  #|
+  #|
+}
+
+///|
+fn qbe_simd_fill_rgba8_bytes_ssa() -> String {
+  #|function $pion_simd_fill_rgba8_bytes(l %dst, w %d_off, w %n, w %rgba) {
+  #|@start
+  #|    %pd =l call $__pion_rgba8_bytes_slice(l %dst, w %d_off, w %n, w 4)
+  #|    %z =w ceqw %n, 0
+  #|    jnz %z, @done, @loop_init
+  #|@loop_init
+  #|    %n64 =l extsw %n
+  #|    %bytes =l shl %n64, 2
+  #|    %end =l add %pd, %bytes
+  #|    jmp @loop
+  #|@loop
+  #|    %p =l phi @loop_init %pd, @body %p_next
+  #|    %cont =w cultl %p, %end
+  #|    jnz %cont, @body, @done
+  #|@body
+  #|    storew %rgba, %p
+  #|    %p_next =l add %p, 4
+  #|    jmp @loop
+  #|@done
+  #|    ret
   #|}
   #|
   #|
@@ -758,10 +863,11 @@ fn qbe_simd_over_mask_rgba8_ssa() -> String {
 
 ///|
 /// Shared Wasm32 slice validator:
-/// `__pion_rgba8_slice(obj: i64, off: i32, n: i32, eb: i32) -> i32`.
-/// Checks `obj != 0`, `elem_stride == 1`, `n >= 0`, `0 <= off <= len`,
-/// and overflow-free `n <= (len - off) / eb`. Returns `i32` byte address `data + off`.
-fn wasm_build_rgba8_slice_body(panic_oob_idx : Int) -> Array[Int] {
+/// `__pion_rgba8_slice(obj: i64, off: i32, n: i32, eb: i32) -> i32` (`is_bytes = false`, `PionArray`),
+/// or `__pion_rgba8_bytes_slice(...)` (`is_bytes = true`, `PionBytes` with `cap < 0` read-only trap).
+/// Checks `obj != 0`, `n >= 0`, `0 <= off <= len`, and overflow-free `n <= (len - off) / eb`.
+/// Returns `i32` byte address `data + off`.
+fn wasm_build_rgba8_slice_body(panic_oob_idx : Int, is_bytes : Bool) -> Array[Int] {
   let b : Array[Int] = []
   // Params: 0=obj(i64), 1=off(i32), 2=n(i32), 3=eb(i32)
   // Locals: 4=p32(i32), 5=len(i64), 6=off64(i64), 7=n64(i64), 8=rem(i64), 9=max_n(i64)
@@ -800,21 +906,23 @@ fn wasm_build_rgba8_slice_body(panic_oob_idx : Int) -> Array[Int] {
   b.push(0x00)
   wsimd_local_set(b, 5)
 
-  // if i32.load(p32, 20) != 1 { pion_panic_oob(-1, len); unreachable }
-  wsimd_local_get(b, 4)
-  b.push(0x28) // i32.load
-  b.push(0x02)
-  wasm_push_u32(b, 20)
-  wsimd_i32_const(b, 1)
-  b.push(0x47) // i32.ne
-  b.push(0x04)
-  b.push(0x40)
-  b.push(0x42)
-  wasm_push_s64(b, -1L)
-  wsimd_local_get(b, 5)
-  wsimd_call(b, panic_oob_idx)
-  b.push(0x00)
-  b.push(0x0B)
+  if !is_bytes {
+    // if i32.load(p32, 20) != 1 { pion_panic_oob(-1, len); unreachable }
+    wsimd_local_get(b, 4)
+    b.push(0x28) // i32.load
+    b.push(0x02)
+    wasm_push_u32(b, 20)
+    wsimd_i32_const(b, 1)
+    b.push(0x47) // i32.ne
+    b.push(0x04)
+    b.push(0x40)
+    b.push(0x42)
+    wasm_push_s64(b, -1L)
+    wsimd_local_get(b, 5)
+    wsimd_call(b, panic_oob_idx)
+    b.push(0x00)
+    b.push(0x0B)
+  }
 
   // if n < 0 { pion_panic_oob(n64, len); unreachable }
   wsimd_local_get(b, 2)
@@ -883,11 +991,26 @@ fn wasm_build_rgba8_slice_body(panic_oob_idx : Int) -> Array[Int] {
   b.push(0x00)
   b.push(0x0B)
 
-  // return i32.wrap_i64(i64.load(p32, 24)) + off
+  if is_bytes {
+    // if i64.load(p32, 8) < 0 { unreachable } (read-only mmap Bytes guard)
+    wsimd_local_get(b, 4)
+    b.push(0x29) // i64.load
+    b.push(0x03)
+    wasm_push_u32(b, 8)
+    b.push(0x42)
+    wasm_push_s64(b, 0L)
+    b.push(0x53) // i64.lt_s
+    b.push(0x04)
+    b.push(0x40)
+    b.push(0x00) // unreachable
+    b.push(0x0B)
+  }
+
+  // return i32.wrap_i64(i64.load(p32, is_bytes ? 16 : 24)) + off
   wsimd_local_get(b, 4)
   b.push(0x29) // i64.load
   b.push(0x03)
-  wasm_push_u32(b, 24)
+  wasm_push_u32(b, if is_bytes { 16 } else { 24 })
   b.push(0xA7) // i32.wrap_i64
   wsimd_local_get(b, 1)
   b.push(0x6A) // i32.add

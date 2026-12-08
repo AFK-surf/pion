@@ -233,7 +233,57 @@ fn check_blit_and_copy() -> Unit {
   empty.copy_from_string(0, "", 0, 0)
   sb.blit_to(sb, 12, 12, 0)
   sb.copy_from_string(12, "abc", 3, 0)
+
+  // 7. Bytes::copy_from_fixed_array + FixedArray::blit_to (Byte/Int/Int64/overlap) + simd_fill_rgba8_bytes
+  let fa = FixedArray::makei(12, fn(i : Int) -> Byte { (48 + i).to_byte() }) // "0123456789:;"
+  let fb = Bytes::new(10)
+  fb.copy_from_fixed_array(2, fa, 3, 6) // "345678"
+  must(fb.slice(2, 8).to_string() == "345678", "copy_from_fixed_array slice")
+  let empty_fa : FixedArray[Byte] = FixedArray::make(0, b'\x00')
+  empty.copy_from_fixed_array(0, empty_fa, 0, 0)
+  fb.copy_from_fixed_array(10, fa, 12, 0)
+
+  // FixedArray::blit_to overlap right & left (memmove on Native + memory.copy on Wasm32)
+  let fa_ov = FixedArray::makei(10, fn(i : Int) -> Byte { (48 + i).to_byte() })
+  fa_ov.blit_to(fa_ov, len=6, src_offset=1, dst_offset=3)
+  let ov_b = Bytes::new(10)
+  ov_b.copy_from_fixed_array(0, fa_ov, 0, 10)
+  must(ov_b.to_string() == "0121234569", "FixedArray[Byte]::blit_to overlap right: " + ov_b.to_string())
+  fa_ov.blit_to(fa_ov, len=5, src_offset=4, dst_offset=1)
+  ov_b.copy_from_fixed_array(0, fa_ov, 0, 10)
+  must(ov_b.to_string() == "0234564569", "FixedArray[Byte]::blit_to overlap left: " + ov_b.to_string())
+  fa_ov.blit_to(fa_ov, len=0, src_offset=10, dst_offset=10)
+
+  let ints = FixedArray::makei(8, fn(i : Int) -> Int { i + 10 })
+  ints.blit_to(ints, len=4, src_offset=1, dst_offset=3)
+  must(ints[3] == 11 && ints[4] == 12 && ints[5] == 13 && ints[6] == 14 && ints[7] == 17, "FixedArray[Int]::blit_to overlap")
+  let longs = FixedArray::makei(6, fn(i : Int) -> Int64 { (i + 100).to_int64() })
+  let longs_d = FixedArray::make(6, 0L)
+  longs.blit_to(longs_d, len=4, src_offset=2, dst_offset=1)
+  must(longs_d[0] == 0L && longs_d[1] == 102L && longs_d[4] == 105L && longs_d[5] == 0L, "FixedArray[Int64]::blit_to")
+
+  // simd_fill_rgba8_bytes across vector + tail + unaligned offsets
+  let px = Bytes::new(260)
+  let mut k = 0
+  while k < 260 {
+    px[k] = b'\x5a'
+    k += 1
+  }
+  simd_fill_rgba8_bytes(px, 3, 21, 0x11223344U)
+  must(px[2] == b'\x5a' && px[3 + 21 * 4] == b'\x5a', "simd_fill_rgba8_bytes guards")
+  must(px.read_u32_le(3) == 0x11223344U && px.read_u32_le(3 + 20 * 4) == 0x11223344U, "simd_fill_rgba8_bytes payload")
+  simd_fill_rgba8_bytes(empty, 0, 0, 0xFFFFFFFFU)
+
+  // Standard C memmove return value parity across Native and Wasm32 (even for len=0)
+  let mp = ptr_alloc(16L)
+  let ma = ptr_addr(mp)
+  must(ma != 0L, "ptr_alloc non-null")
+  let mret = memmove(mp, mp, 0L)
+  must(ptr_addr(mret) == ma, "memmove(p, p, 0) must return dst pointer")
+  ptr_free(mp)
 }
+
+extern "C" fn memmove(dst : Ptr, src : Ptr, n : Int64) -> Ptr
 
 pub fn main(w : World) -> Int {
   let b = make_test_buf()
@@ -251,7 +301,10 @@ DEV_OUT="$("$PIONC" run "$TMP_DIR/main.pion")"
 "$PIONC" build --release -o "$TMP_DIR/main_rel" "$TMP_DIR/main.pion"
 REL_OUT="$("$TMP_DIR/main_rel")"
 [ "$REL_OUT" = "wave2f_ok" ] || { echo "FAIL: native release output=$REL_OUT" >&2; exit 1; }
-echo "1. Native dev & release -> OK"
+PION_RT_SIMD_LIB=0 "$PIONC" build --release -o "$TMP_DIR/main_scalar" "$TMP_DIR/main.pion"
+SCALAR_OUT="$("$TMP_DIR/main_scalar")"
+[ "$SCALAR_OUT" = "wave2f_ok" ] || { echo "FAIL: native scalar fallback output=$SCALAR_OUT" >&2; exit 1; }
+echo "1. Native dev, release & PION_RT_SIMD_LIB=0 scalar fallback -> OK"
 
 # 2. Wasm32 Node + Web runtime parity
 if command -v node >/dev/null 2>&1; then
@@ -273,6 +326,38 @@ if command -v node >/dev/null 2>&1; then
   ' "$TMP_DIR/main.wasm" "$ROOT_DIR/runtime/pion_wasm_rt_web.mjs")"
   [ "$WEB_OUT" = "wave2f_ok" ] || { echo "FAIL: wasm32 web output=$WEB_OUT" >&2; exit 1; }
   echo "2. Wasm32 Node & Web runtime parity -> OK"
+
+  # 2b. Address-taken-only memmove in a separate module (no direct call $memmove):
+  # must register internal memmove in Wasm table (non-zero slot) and return original dst via indirect call.
+  cat > "$TMP_DIR/mm_addr_plug.pion" <<'EOF'
+extern "C" fn memmove(dst : Ptr, src : Ptr, n : Int64) -> Ptr
+
+pub extern "C" fn get_mm() -> Int64 = "get_mm" {
+  ptr_addr(c_fn_ptr(memmove))
+}
+EOF
+  "$PIONC" build --release --target wasm32 --wasm-plugin --wasm-trap-panic -o "$TMP_DIR/mm_addr_plug.wasm" "$TMP_DIR/mm_addr_plug.pion"
+  MM_PLUG_OUT="$(node --input-type=module -e '
+    import fs from "node:fs";
+    const bytes = fs.readFileSync(process.argv[1]);
+    const mod = await WebAssembly.compile(bytes);
+    if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("expected 0 imports");
+    const inst = await WebAssembly.instantiate(mod, {});
+    const slot = Number(inst.exports.get_mm());
+    if (slot <= 0) throw new Error("expected non-zero table slot, got " + slot);
+    const tbl = inst.exports.__indirect_function_table;
+    if (!tbl || tbl.length <= slot) throw new Error("missing table entry for slot " + slot);
+    const fn = tbl.get(slot);
+    if (typeof fn !== "function") throw new Error("table slot is not a function");
+    const ret = fn(128n, 128n, 0n);
+    if (ret !== 128n) throw new Error("expected memmove(128,128,0) === 128n, got " + ret);
+    console.log("mm_plug_ok:" + slot);
+  ' "$TMP_DIR/mm_addr_plug.wasm")"
+  case "$MM_PLUG_OUT" in
+    mm_plug_ok:*) ;;
+    *) echo "FAIL: wasm32 mm_addr_plug output=$MM_PLUG_OUT" >&2; exit 1 ;;
+  esac
+  echo "2b. Wasm32 address-taken-only memmove table slot & return value ($MM_PLUG_OUT) -> OK"
 fi
 
 # 3. Mutex[Bytes] lock-held mutation + read-only fs_mmap_ro trap (Native)
@@ -317,7 +402,35 @@ if [ "$MMAP_RC" -eq 0 ] || ! printf '%s' "$MMAP_ERR" | grep -qi 'read-only mmap'
   echo "FAIL: expected mmap_ro blit_to to trap with read-only mmap (rc=$MMAP_RC, err=$MMAP_ERR)" >&2
   exit 1
 fi
-echo "3. Mutex[Bytes] lock-held mutation & fs_mmap_ro write trap -> OK (rc=$MMAP_RC)"
+for kind in copy_fa fill_rgba8_simd fill_rgba8_scalar; do
+  if [ "$kind" = "copy_fa" ]; then
+    STMT='let src = FixedArray::make(4, b'\''A'\''); ro.copy_from_fixed_array(0, src, 0, 4)'
+  else
+    STMT='simd_fill_rgba8_bytes(ro, 0, 0, 0U)'
+  fi
+  cat > "$TMP_DIR/mmap_${kind}.pion" <<EOF
+pub fn main() -> Int {
+  match fs_mmap_ro("$TMP_DIR/ro.bin") {
+    Ok(ro) => { $STMT; 0 }
+    Err(e) => { panic("mmap failed: " + e); 1 }
+  }
+}
+EOF
+  if [ "$kind" = "fill_rgba8_scalar" ]; then
+    PION_RT_SIMD_LIB=0 "$PIONC" build -o "$TMP_DIR/mmap_${kind}" "$TMP_DIR/mmap_${kind}.pion"
+  else
+    "$PIONC" build -o "$TMP_DIR/mmap_${kind}" "$TMP_DIR/mmap_${kind}.pion"
+  fi
+  set +e
+  MERR="$("$TMP_DIR/mmap_${kind}" 2>&1)"
+  MRC=$?
+  set -e
+  if [ "$MRC" -eq 0 ] || ! printf '%s' "$MERR" | grep -qi 'read-only mmap'; then
+    echo "FAIL: expected mmap_ro $kind to trap with read-only mmap (rc=$MRC, err=$MERR)" >&2
+    exit 1
+  fi
+done
+echo "3. Mutex[Bytes] lock-held mutation & fs_mmap_ro write traps -> OK (rc=$MMAP_RC)"
 
 # 4. OOB / negative / INT_MAX overflow panic cases (Native + Wasm32)
 check_oob() {
@@ -360,5 +473,10 @@ check_oob "blit_neg_len" 'let a = Bytes::new(8); let b = Bytes::new(8); a.blit_t
 check_oob "blit_imax" 'let a = Bytes::new(8); let b = Bytes::new(8); a.blit_to(b, 4, 0, 2147483647)'
 check_oob "blit_dst_oob" 'let a = Bytes::new(8); let b = Bytes::new(4); a.blit_to(b, 0, 1, 4)'
 check_oob "cstr_oob" 'let b = Bytes::new(8); b.copy_from_string(0, "abc", 1, 3)'
-echo "4. 9 OOB / INT_MAX overflow panic cases (Native + Wasm32) -> OK"
+check_oob "cfa_oob" 'let b = Bytes::new(8); let a = FixedArray::make(3, b'\''x'\''); b.copy_from_fixed_array(0, a, 1, 3)'
+check_oob "fa_blit_neg" 'let a = FixedArray::make(8, b'\''x'\''); a.blit_to(a, len=-1)'
+check_oob "fa_blit_src_oob" 'let a = FixedArray::make(4, 0); let b = FixedArray::make(8, 0); a.blit_to(b, len=3, src_offset=2)'
+check_oob "fa_blit_dst_oob" 'let a = FixedArray::make(8, 0); let b = FixedArray::make(4, 0); a.blit_to(b, len=3, dst_offset=2)'
+check_oob "simd_fill_bytes_oob" 'let b = Bytes::new(12); simd_fill_rgba8_bytes(b, 4, 3, 0U)'
+echo "4. 14 OOB / INT_MAX overflow panic cases (Native + Wasm32) -> OK"
 echo "=== Wave 2 PR F E2E: ALL PASSED ==="

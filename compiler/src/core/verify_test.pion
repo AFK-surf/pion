@@ -117,6 +117,36 @@ test "verify: shallow-copy / aliasing builtins require Copy element/value types"
   let jok = vt_json(ok)
   debug_assert(jok == "{\"ok\":true,\"diagnostics\":[]}", "Copy builtins ok: " + jok)
 
+  // Named-first FixedArray::blit_to must check the actual `dst` slot (both owned pass and borrowed reject).
+  let ok_named_blit =
+    #|#verify
+    #|fn g2(s : FixedArray[Int]) -> Int {
+    #|  let d = FixedArray::make(2, 0)
+    #|  s.blit_to(len=0, d)
+    #|  s.blit_to(len=0, dst=d)
+    #|  d[0]
+    #|}
+  let jnb = vt_json(ok_named_blit)
+  debug_assert(jnb == "{\"ok\":true,\"diagnostics\":[]}", "FixedArray::blit_to named-first owned dst ok: " + jnb)
+
+  let bad_named_blit_pos =
+    #|#verify
+    #|fn bad_nb1(s : FixedArray[Int], ro : FixedArray[Int]) -> Unit {
+    #|  s.blit_to(len=0, ro)
+    #|}
+  let j_nb1 = vt_json(bad_named_blit_pos)
+  vt_assert_code(j_nb1, "E_VERIFY_BORROW_ESCAPE", 1, "FixedArray::blit_to(len=0, borrowed dst)")
+  debug_assert(j_nb1.contains("\"col\":20"), "diagnostic must point at `ro` (col 20), got: " + j_nb1)
+
+  let bad_named_blit_lbl =
+    #|#verify
+    #|fn bad_nb2(s : FixedArray[Int], ro : FixedArray[Int]) -> Unit {
+    #|  s.blit_to(len=0, dst=ro)
+    #|}
+  let j_nb2 = vt_json(bad_named_blit_lbl)
+  vt_assert_code(j_nb2, "E_VERIFY_BORROW_ESCAPE", 1, "FixedArray::blit_to(len=0, dst=borrowed)")
+  debug_assert(j_nb2.contains("\"col\":24"), "diagnostic must point at `ro` (col 24), got: " + j_nb2)
+
   // Read-only Bytes parameter must reject copy_from_string and blit_to destination mutation.
   let bad_bytes_cstr =
     #|#verify
@@ -124,6 +154,13 @@ test "verify: shallow-copy / aliasing builtins require Copy element/value types"
     #|  b.copy_from_string(0, s, 0, 1)
     #|}
   vt_assert_code(vt_json(bad_bytes_cstr), "E_VERIFY_BORROW_ESCAPE", 1, "Bytes::copy_from_string(borrowed)")
+
+  let bad_bytes_cfa =
+    #|#verify
+    #|fn f(b : Bytes, s : FixedArray[Byte]) -> Unit {
+    #|  b.copy_from_fixed_array(0, s, 0, 1)
+    #|}
+  vt_assert_code(vt_json(bad_bytes_cfa), "E_VERIFY_BORROW_ESCAPE", 1, "Bytes::copy_from_fixed_array(borrowed)")
 
   let bad_bytes_blit =
     #|#verify
@@ -936,4 +973,18 @@ test "verify: UInt/UInt64/Int/Int64 rotate_left and rotate_right extract to Pion
   let man_fn = j2_extract_fn(ssa, "function w $pion_fn_manual_shift_checked(")
   debug_assert(!man_fn.contains(" ror "), "manual shift idiom in #verify must not bypass checks:\n" + man_fn)
   debug_assert(man_fn.contains("pion_panic"), "manual shift idiom in #verify must keep shift checks:\n" + man_fn)
+}
+
+///|
+test "verify rejects simd_fill_rgba8_bytes as E_VERIFY_UNSUPPORTED without spurious E_VERIFY_MOVE" {
+  let src =
+    #|#verify
+    #|pub fn bad_simd_fill() -> Byte {
+    #|  let b = Bytes::new(8)
+    #|  simd_fill_rgba8_bytes(b, 0, 2, 0x11223344U)
+    #|  b[0]
+    #|}
+  let j = vt_json(src)
+  vt_assert_code(j, "E_VERIFY_UNSUPPORTED", 1, "simd_fill_rgba8_bytes unsupported in #verify")
+  vt_assert_code(j, "E_VERIFY_MOVE", 0, "simd_fill_rgba8_bytes must not emit spurious E_VERIFY_MOVE")
 }
