@@ -248,7 +248,11 @@ cmp "$P/wasm_direct.wasm" "$P/wasm_shells.wasm" || {
   exit 1
 }
 PION_NO_WASM_OPT=1 "$PIONC" build --release --target wasm32 --wasm-names -o "$P/wasm_shells_named.wasm" "$P/wasm_shells/app"
-if grep -a -qE 'sh[12]_init_consts|ra_init_consts' "$P/wasm_shells_named.wasm"; then
+if ! grep -a -qE '_rb_u_u[0-9a-f]+_init_consts' "$P/wasm_shells_named.wasm"; then
+  echo "FAIL: p_pub_use wasm32 expected live rb init_consts symbol in --wasm-names output" >&2
+  exit 1
+fi
+if grep -a -qE '_(sh[12]|ra)_u_u[0-9a-f]+_init_consts' "$P/wasm_shells_named.wasm"; then
   echo "FAIL: p_pub_use wasm32 left empty/forwarding init_consts stub in output" >&2
   exit 1
 fi

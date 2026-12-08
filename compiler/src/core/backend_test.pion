@@ -18931,3 +18931,66 @@ test "wasm32_init_consts_dedup_never_drops_user_side_effect_calls" {
     fi = fi + 1
   }
 }
+
+///|
+test "wasm32_reg_tab_fast_paths_and_non_aliasing_edges" {
+  let rt = wasm_rt_new()
+  assert_eq(wasm_rt_get(rt, ""), -1)
+  assert_eq(wasm_rt_get(rt, "0"), -1)
+  assert_eq(wasm_rt_get(rt, "$sym"), -1)
+  assert_eq(wasm_rt_get(rt, "@lbl"), -1)
+  let r_t0 = wasm_rt_intern(rt, "%t0")
+  let r_t00 = wasm_rt_intern(rt, "%t00")
+  let r_t0_ws = wasm_rt_intern(rt, " %t0 ")
+  let r_t65535 = wasm_rt_intern(rt, "%t65535")
+  let r_t65536 = wasm_rt_intern(rt, "%t65536")
+  let r_p0 = wasm_rt_intern(rt, "%p0")
+  let r_p00 = wasm_rt_intern(rt, "%p00")
+  let r_p256 = wasm_rt_intern(rt, "%p256")
+  let r_named = wasm_rt_intern(rt, "%__sret")
+  assert_eq(r_t0, r_t0_ws)
+  assert_true(r_t0 >= 0 && r_t00 >= 0 && r_t0 != r_t00, "%t0 and %t00 must not alias")
+  assert_true(r_p0 >= 0 && r_p00 >= 0 && r_p0 != r_p00, "%p0 and %p00 must not alias")
+  assert_true(r_t65535 >= 0 && r_t65536 >= 0 && r_t65535 != r_t65536, "%t65535 and %t65536 must be distinct")
+  assert_true(r_p256 >= 0 && r_named >= 0 && r_p256 != r_named, "%p256 and %__sret must fall back to named_rid")
+  assert_eq(rt.t_to_rid.length(), 65536)
+  assert_eq(rt.p_to_rid.length(), 1)
+  assert_eq(wasm_rt_get(rt, "%t00"), r_t00)
+  assert_eq(wasm_rt_get(rt, "%t65536"), r_t65536)
+  assert_eq(wasm_rt_get(rt, " %p256 "), r_p256)
+  // Emit a real Wasm32 module exercising %t0/%t00/%t65536/%p0/%p00, promoted alloc,
+  // const copy, addr_off, fwd_expr, and >128 live locals hot/cold reordering.
+  let sb = StringBuilder::new()
+  sb.write_string("export function w $mix(w %p0, w %p00) {\n@start\n")
+  sb.write_string("  %slot =l alloc8 8\n")
+  sb.write_string("  %c =w copy 7\n")
+  sb.write_string("  %t0 =w add %p0, %c\n")
+  sb.write_string("  %t00 =w add %p00, 3\n")
+  sb.write_string("  %t65536 =w add %t0, %t00\n")
+  sb.write_string("  storew %t65536, %slot\n")
+  sb.write_string("  %loaded =w loadsw %slot\n")
+  let mut k = 0
+  while k < 135 {
+    sb.write_string("  %x" + k.to_string() + " =w add %loaded, " + k.to_string() + "\n")
+    k = k + 1
+  }
+  sb.write_string("  %acc =w copy 0\n")
+  k = 0
+  while k < 135 {
+    sb.write_string("  %acc =w add %acc, %x" + k.to_string() + "\n")
+    k = k + 1
+  }
+  sb.write_string("  ret %acc\n}\n")
+  let wasm_bytes = match emit_wasm_from_ssa_units_prof_flags_checked([sb.to_string()], false, 0, 0, fn(_s : String) -> Unit { () }) {
+    Ok(bs) => bs
+    Err(msg) => {
+      assert_true(false, "unexpected wasm emit error: " + msg)
+      Bytes::new(0)
+    }
+  }
+  assert_true(wasm_bytes.length() > 32, "mixed reg-tab Wasm32 module must emit non-empty binary")
+  assert_eq(wasm_bytes[0].to_int(), 0x00)
+  assert_eq(wasm_bytes[1].to_int(), 0x61)
+  assert_eq(wasm_bytes[2].to_int(), 0x73)
+  assert_eq(wasm_bytes[3].to_int(), 0x6D)
+}
