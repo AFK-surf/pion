@@ -306,6 +306,7 @@ struct Sym {
 		SThr  = 1, /* local-exec TLS */
 		SExt  = 2, /* GOT/PLT access */
 		SExtThr = SExt|SThr, /* initial-exec TLS */
+		SPriv = 4, /* compiler-private TU-local symbol (distinct from user symbols) */
 	} type;
 	uint32_t id;
 };
@@ -402,6 +403,7 @@ struct Lnk {
 	char thread;
 	char common;
 	char align;
+	char priv;
 	char *sec;
 	char *secf;
 };
@@ -882,6 +884,7 @@ void arm64_hoist_consts(Fn *);
 void amd64_lower_fp_round(Fn *);
 void amd64_reset_fp_round_helpers(void);
 void amd64_emit_fp_round_helpers(void (*)(Fn *));
+int amd64_fp_priv_id(const char *);
 void amd64_hoist_consts(Fn *);
 
 /* arm64/macho.c (Mach-O for arm64_apple/ios_arm64/ios_sim_arm64 + PE/COFF for arm64_win + ELF64 for arm64) */

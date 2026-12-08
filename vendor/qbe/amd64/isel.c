@@ -1524,6 +1524,20 @@ amd64_fp_helper_name(int hid, char buf[32])
 		snprintf(buf, 32, ".Lqbe.fp.%s", amd64_fp_helper_specs[hid].suffix);
 }
 
+int
+amd64_fp_priv_id(const char *raw)
+{
+	int hid;
+	char buf[32];
+
+	for (hid = 0; hid < 6; hid++) {
+		amd64_fp_helper_name(hid, buf);
+		if (strcmp(raw, buf) == 0)
+			return hid;
+	}
+	die("amd64: unknown private fp helper %s", raw);
+}
+
 static int
 amd64_fp_helper_id(int op, int cls)
 {
@@ -1576,6 +1590,7 @@ amd64_emit_fp_round_helpers(void (*emit_fn)(Fn *))
 		h->con[0].bits.i = 0xdeaddead;
 		h->con[1].type = CBits;
 		h->lnk = (Lnk){0};
+		h->lnk.priv = (char)(hid + 1);
 		h->leaf = 1;
 		h->retty = Kx;
 		{
@@ -1669,6 +1684,7 @@ amd64_lower_fp_round(Fn *fn)
 				amd64_fp_helper_name(hid, hname);
 				amd64_fp_helpers_mask |= (1u << hid);
 				Con c = {.type = CAddr};
+				c.sym.type = SPriv;
 				c.sym.id = intern(hname);
 				Ref fnref = newcon(&c, fn);
 				nb[nnb++] = (Ins){.op = Oarg, .cls = orig.cls, .to = R, .arg = {orig.arg[0], R}};

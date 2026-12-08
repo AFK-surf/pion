@@ -198,6 +198,7 @@ typedef struct {
 	uint64_t offset;       /* offset in section, or alignment if common */
 	uint64_t size;         /* st_size */
 	int keep_name;         /* referenced by a non-linear relocation */
+	int is_priv;           /* compiler-private TU-local symbol (excluded from sym_ht) */
 } SymEnt;
 
 typedef struct {
@@ -236,6 +237,9 @@ typedef struct {
 
 	uint32_t *sym_ht;
 	size_t sym_ht_cap;
+	/* 1-based SymEnt indices for compiler-private TU-local FP rounding helpers
+	 * (never inserted into sym_ht, so user FFI symbols with any name stay distinct). */
+	uint32_t priv_syms[6];
 
 	/* Current data definition state */
 	char *dat_name;
@@ -515,6 +519,8 @@ sym_ht_rehash(size_t ncap)
 		die("elf: out of memory");
 	size_t mask = ncap - 1;
 	for (size_t i = 0; i < E0.nsyms; i++) {
+		if (E0.syms[i].is_priv)
+			continue;
 		size_t sl = fnv1a(E0.syms[i].name) & mask;
 		while (nt[sl] != 0)
 			sl = (sl + 1) & mask;
@@ -586,6 +592,33 @@ sym_ref_qbe(const char *raw)
 {
 	char buf[1024];
 	return sym_intern(format_elf_sym(raw, buf, sizeof buf));
+}
+
+static uint32_t
+sym_priv_get(int hid, const char *raw)
+{
+	assert(hid >= 0 && hid < 6);
+	if (E0.priv_syms[hid] != 0)
+		return E0.priv_syms[hid] - 1;
+	char buf[1024];
+	const char *name = format_elf_sym(raw, buf, sizeof buf);
+	if (E0.nsyms == E0.cap_syms) {
+		E0.cap_syms = E0.cap_syms ? E0.cap_syms * 2 : 128;
+		E0.syms = realloc(E0.syms, E0.cap_syms * sizeof *E0.syms);
+		if (!E0.syms)
+			die("elf: out of memory");
+	}
+	uint32_t idx = (uint32_t)E0.nsyms++;
+	SymEnt *e = &E0.syms[idx];
+	memset(e, 0, sizeof *e);
+	size_t nlen = strlen(name) + 1;
+	e->name = emalloc(nlen);
+	memcpy(e->name, name, nlen);
+	e->sec_idx = -1;
+	e->st_type = STT_NOTYPE;
+	e->is_priv = 1;
+	E0.priv_syms[hid] = idx + 1;
+	return idx;
 }
 
 static uint32_t
@@ -1926,7 +1959,9 @@ emitins(Ins i, EF *e)
 		case RCon: {
 			Con *con = &e->fn->con[i.arg[0].val];
 			assert(con->type == CAddr);
-			uint32_t sym = sym_ref_qbe(str(con->sym.id));
+			uint32_t sym = (con->sym.type == SPriv)
+				? sym_priv_get(amd64_fp_priv_id(str(con->sym.id)), str(con->sym.id))
+				: sym_ref_qbe(str(con->sym.id));
 			emit_u8(0xe8);
 			uint32_t disp_off = text_pos();
 			if (E0.is_coff) {
@@ -2625,7 +2660,7 @@ amd64_elf_fn(Fn *fn)
 			fn_sec = coff_resolve_custom_sec(fn->lnk.sec, fn->lnk.secf, 1);
 		} else {
 			uint32_t tfl = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
-			is_coff_comdat = (fn->name[0] != '"' && fn->name[0] != '\0');
+			is_coff_comdat = (fn->lnk.priv == 0 && fn->name[0] != '"' && fn->name[0] != '\0');
 			fn_sec = coff_add_sec(".text", tfl | (is_coff_comdat ? IMAGE_SCN_LNK_COMDAT : 0u), al, 0);
 			if (is_coff_comdat)
 				E0.secs[fn_sec].coff_comdat_sel = IMAGE_COMDAT_SELECT_NODUPLICATES;
@@ -2646,7 +2681,21 @@ amd64_elf_fn(Fn *fn)
 		&& (E0.is_coff || E0.cur_text_sec != SEC_TEXT)
 		&& fn_start == 0 && E0.secs[E0.cur_text_sec].nrelocs == 0);
 	LayoutBlock *layout = emalloc((fn->nblk ? fn->nblk : 1) * sizeof *layout);
-	uint32_t fn_sym = sym_define(fn->name, E0.cur_text_sec, fn_start, fn->lnk.export, STT_FUNC);
+	uint32_t fn_sym;
+	if (fn->lnk.priv > 0) {
+		fn_sym = sym_priv_get(fn->lnk.priv - 1, fn->name);
+		SymEnt *pe = &E0.syms[fn_sym];
+		pe->defined = 1;
+		pe->is_common = 0;
+		pe->is_export = 0;
+		pe->sec_idx = E0.cur_text_sec;
+		pe->offset = fn_start;
+		pe->st_type = STT_FUNC;
+		if (E0.cur_text_sec >= 0)
+			E0.secs[E0.cur_text_sec].has_sym = 1;
+	} else {
+		fn_sym = sym_define(fn->name, E0.cur_text_sec, fn_start, fn->lnk.export, STT_FUNC);
+	}
 	if (is_coff_comdat)
 		E0.secs[E0.cur_text_sec].coff_comdat_sym = (int)fn_sym;
 

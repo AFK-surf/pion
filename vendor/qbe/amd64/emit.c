@@ -215,7 +215,7 @@ emitcon(Con *con, E *e)
 			assert(!T.apple);
 			fprintf(e->f, "%%fs:%s%s@tpoff", p, l);
 		} else {
-			assert((con->sym.type & ~SExt) == SGlo);
+			assert((con->sym.type & ~SExt) == SGlo || con->sym.type == SPriv);
 			fprintf(e->f, "%s%s", p, l);
 		}
 		if (con->bits.i)

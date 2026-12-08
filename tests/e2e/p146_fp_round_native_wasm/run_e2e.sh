@@ -155,11 +155,22 @@ fn main(world : World) -> Unit {
 }
 EOF
 
-# Literal vs runtime sNaN/qNaN constant-folding parity test
+# Literal, constant-expression & runtime sNaN/qNaN parity test
 cat <<'EOF' > "$TMP_DIR/p146_const_nan.pion"
+fn is_qnan_f32(u : UInt) -> Bool {
+  (u & 0x7fc00000U) == 0x7fc00000U
+}
+fn is_qnan_f64(u : UInt64) -> Bool {
+  (u & 0x7ff8000000000000UL) == 0x7ff8000000000000UL
+}
 fn main(world : World) -> Unit {
-  let d1_u32 = world_args(world).length() as UInt
-  let d1_u64 = world_args(world).length() as UInt64
+  let argc = world_args(world).length()
+  // Native runs pass 0 extra args (argc == 1 -> strict bit-for-bit dynamic NaN check).
+  // Wasm runs pass 1 extra arg (argc == 2 -> runtime NaN checks quiet NaN per Wasm aux-nans,
+  // while compile-time folded literal & expression NaNs remain bit-for-bit exact).
+  let wasm_dyn = argc > 1
+  let d1_u32 = (if wasm_dyn { argc - 1 } else { argc }) as UInt
+  let d1_u64 = (if wasm_dyn { argc - 1 } else { argc }) as UInt64
 
   let dyn_f32_p = (0x7f800000U + d1_u32).reinterpret_as_float()
   let dyn_f32_n = (0xff800000U + d1_u32).reinterpret_as_float()
@@ -176,39 +187,48 @@ fn main(world : World) -> Unit {
   let ef64p = 0x7ff8000000000001UL
   let ef64n = 0xfff8000000000001UL
 
-  if dyn_f32_p.floor().reinterpret_as_uint() != ef32p || lit_f32_p.floor().reinterpret_as_uint() != ef32p { panic("f32 +sNaN floor") }
-  if dyn_f32_p.ceil().reinterpret_as_uint() != ef32p || lit_f32_p.ceil().reinterpret_as_uint() != ef32p { panic("f32 +sNaN ceil") }
-  if dyn_f32_p.trunc().reinterpret_as_uint() != ef32p || lit_f32_p.trunc().reinterpret_as_uint() != ef32p { panic("f32 +sNaN trunc") }
-  if dyn_f32_n.floor().reinterpret_as_uint() != ef32n || lit_f32_n.floor().reinterpret_as_uint() != ef32n { panic("f32 -sNaN floor") }
-  if dyn_f32_n.ceil().reinterpret_as_uint() != ef32n || lit_f32_n.ceil().reinterpret_as_uint() != ef32n { panic("f32 -sNaN ceil") }
-  if dyn_f32_n.trunc().reinterpret_as_uint() != ef32n || lit_f32_n.trunc().reinterpret_as_uint() != ef32n { panic("f32 -sNaN trunc") }
+  let chk32 = fn(got : UInt, exp : UInt) -> Bool {
+    if wasm_dyn { is_qnan_f32(got) } else { got == exp }
+  }
+  let chk64 = fn(got : UInt64, exp : UInt64) -> Bool {
+    if wasm_dyn { is_qnan_f64(got) } else { got == exp }
+  }
 
-  if dyn_f64_p.floor().reinterpret_as_uint64() != ef64p || lit_f64_p.floor().reinterpret_as_uint64() != ef64p { panic("f64 +sNaN floor") }
-  if dyn_f64_p.ceil().reinterpret_as_uint64() != ef64p || lit_f64_p.ceil().reinterpret_as_uint64() != ef64p { panic("f64 +sNaN ceil") }
-  if dyn_f64_p.trunc().reinterpret_as_uint64() != ef64p || lit_f64_p.trunc().reinterpret_as_uint64() != ef64p { panic("f64 +sNaN trunc") }
-  if dyn_f64_n.floor().reinterpret_as_uint64() != ef64n || lit_f64_n.floor().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN floor") }
-  if dyn_f64_n.ceil().reinterpret_as_uint64() != ef64n || lit_f64_n.ceil().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN ceil") }
-  if dyn_f64_n.trunc().reinterpret_as_uint64() != ef64n || lit_f64_n.trunc().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN trunc") }
+  if !chk32(dyn_f32_p.floor().reinterpret_as_uint(), ef32p) || lit_f32_p.floor().reinterpret_as_uint() != ef32p { panic("f32 +sNaN floor") }
+  if !chk32(dyn_f32_p.ceil().reinterpret_as_uint(), ef32p) || lit_f32_p.ceil().reinterpret_as_uint() != ef32p { panic("f32 +sNaN ceil") }
+  if !chk32(dyn_f32_p.trunc().reinterpret_as_uint(), ef32p) || lit_f32_p.trunc().reinterpret_as_uint() != ef32p { panic("f32 +sNaN trunc") }
+  if !chk32(dyn_f32_n.floor().reinterpret_as_uint(), ef32n) || lit_f32_n.floor().reinterpret_as_uint() != ef32n { panic("f32 -sNaN floor") }
+  if !chk32(dyn_f32_n.ceil().reinterpret_as_uint(), ef32n) || lit_f32_n.ceil().reinterpret_as_uint() != ef32n { panic("f32 -sNaN ceil") }
+  if !chk32(dyn_f32_n.trunc().reinterpret_as_uint(), ef32n) || lit_f32_n.trunc().reinterpret_as_uint() != ef32n { panic("f32 -sNaN trunc") }
 
-  // Constant-expression sNaN (folded by external wasm-opt): must ALWAYS be quiet NaN across all 6 ops.
+  if !chk64(dyn_f64_p.floor().reinterpret_as_uint64(), ef64p) || lit_f64_p.floor().reinterpret_as_uint64() != ef64p { panic("f64 +sNaN floor") }
+  if !chk64(dyn_f64_p.ceil().reinterpret_as_uint64(), ef64p) || lit_f64_p.ceil().reinterpret_as_uint64() != ef64p { panic("f64 +sNaN ceil") }
+  if !chk64(dyn_f64_p.trunc().reinterpret_as_uint64(), ef64p) || lit_f64_p.trunc().reinterpret_as_uint64() != ef64p { panic("f64 +sNaN trunc") }
+  if !chk64(dyn_f64_n.floor().reinterpret_as_uint64(), ef64n) || lit_f64_n.floor().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN floor") }
+  if !chk64(dyn_f64_n.ceil().reinterpret_as_uint64(), ef64n) || lit_f64_n.ceil().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN ceil") }
+  if !chk64(dyn_f64_n.trunc().reinterpret_as_uint64(), ef64n) || lit_f64_n.trunc().reinterpret_as_uint64() != ef64n { panic("f64 -sNaN trunc") }
+
+  // Constant-expression sNaN (folded by Pion before external wasm-opt): bit-for-bit quiet across all 6 ops.
   let expr_f32_p = (0x7f800000U | 1U).reinterpret_as_float()
   let expr_f32_n = (0xff800000U | 1U).reinterpret_as_float()
   let expr_f64_p = (0x7ff0000000000000UL | 1UL).reinterpret_as_double()
   let expr_f64_n = (0xfff0000000000000UL | 1UL).reinterpret_as_double()
-  let q32 = 0x7fc00000U
-  let q64 = 0x7ff8000000000000UL
-  if (expr_f32_p.floor().reinterpret_as_uint() & q32) != q32 { panic("expr f32 +sNaN floor not quiet") }
-  if (expr_f32_p.ceil().reinterpret_as_uint() & q32) != q32 { panic("expr f32 +sNaN ceil not quiet") }
-  if (expr_f32_p.trunc().reinterpret_as_uint() & q32) != q32 { panic("expr f32 +sNaN trunc not quiet") }
-  if (expr_f32_n.floor().reinterpret_as_uint() & q32) != q32 { panic("expr f32 -sNaN floor not quiet") }
-  if (expr_f32_n.ceil().reinterpret_as_uint() & q32) != q32 { panic("expr f32 -sNaN ceil not quiet") }
-  if (expr_f32_n.trunc().reinterpret_as_uint() & q32) != q32 { panic("expr f32 -sNaN trunc not quiet") }
-  if (expr_f64_p.floor().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 +sNaN floor not quiet") }
-  if (expr_f64_p.ceil().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 +sNaN ceil not quiet") }
-  if (expr_f64_p.trunc().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 +sNaN trunc not quiet") }
-  if (expr_f64_n.floor().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 -sNaN floor not quiet") }
-  if (expr_f64_n.ceil().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 -sNaN ceil not quiet") }
-  if (expr_f64_n.trunc().reinterpret_as_uint64() & q64) != q64 { panic("expr f64 -sNaN trunc not quiet") }
+  let add_f32_p = (0x7f800000U + 1U).reinterpret_as_float()
+  let add_f64_p = (0x7ff0000000000000UL + 1UL).reinterpret_as_double()
+  if expr_f32_p.floor().reinterpret_as_uint() != ef32p { panic("expr f32 +sNaN floor") }
+  if expr_f32_p.ceil().reinterpret_as_uint() != ef32p { panic("expr f32 +sNaN ceil") }
+  if expr_f32_p.trunc().reinterpret_as_uint() != ef32p { panic("expr f32 +sNaN trunc") }
+  if expr_f32_n.floor().reinterpret_as_uint() != ef32n { panic("expr f32 -sNaN floor") }
+  if expr_f32_n.ceil().reinterpret_as_uint() != ef32n { panic("expr f32 -sNaN ceil") }
+  if expr_f32_n.trunc().reinterpret_as_uint() != ef32n { panic("expr f32 -sNaN trunc") }
+  if expr_f64_p.floor().reinterpret_as_uint64() != ef64p { panic("expr f64 +sNaN floor") }
+  if expr_f64_p.ceil().reinterpret_as_uint64() != ef64p { panic("expr f64 +sNaN ceil") }
+  if expr_f64_p.trunc().reinterpret_as_uint64() != ef64p { panic("expr f64 +sNaN trunc") }
+  if expr_f64_n.floor().reinterpret_as_uint64() != ef64n { panic("expr f64 -sNaN floor") }
+  if expr_f64_n.ceil().reinterpret_as_uint64() != ef64n { panic("expr f64 -sNaN ceil") }
+  if expr_f64_n.trunc().reinterpret_as_uint64() != ef64n { panic("expr f64 -sNaN trunc") }
+  if add_f32_p.floor().reinterpret_as_uint() != ef32p { panic("add f32 +sNaN floor") }
+  if add_f64_p.floor().reinterpret_as_uint64() != ef64p { panic("add f64 +sNaN floor") }
 
   io_println(world, "const_nan_ok")
 }
@@ -443,6 +463,61 @@ int main(void) {
 EOF
   cc -O2 "$TMP_DIR/p146_fenv.c" "$TMP_DIR/libp146ops.a" -lm -o "$TMP_DIR/p146_fenv"
   "$TMP_DIR/p146_fenv"
+
+  # 3a. Two-object FFI non-collision regression: even if user Pion code exports and imports
+  # the exact internal helper spelling `.Lqbe.fp.floor.d` across two objects, private symbol
+  # identity in direct --obj keeps user FFI and backend helper 100% distinct (both fn orders).
+  cat <<'EOF' > "$TMP_DIR/p146_ffi_provider.pion"
+extern "C" fn provided(x : Double) -> Double = ".Lqbe.fp.floor.d" { x + 100.0 }
+EOF
+  cat <<'EOF' > "$TMP_DIR/p146_ffi_caller.pion"
+extern "C" fn named(x : Double) -> Double = ".Lqbe.fp.floor.d"
+pub fn dense_before(x : Double) -> Double {
+  let mut y = x
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y
+}
+pub fn host_call(x : Double) -> Double { named(x) }
+pub fn dense_after(x : Double) -> Double {
+  let mut y = x
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y = (y + 0.125).floor()
+  y
+}
+EOF
+  cat <<'EOF' > "$TMP_DIR/p146_ffi_show.c"
+#include <stdio.h>
+extern double pion_fn_host_call(double), pion_fn_dense_before(double), pion_fn_dense_after(double);
+int main(void) {
+  double h = pion_fn_host_call(2.5);
+  double b = pion_fn_dense_before(2.5);
+  double a = pion_fn_dense_after(2.5);
+  if (h != 102.5 || b != 2.0 || a != 2.0) {
+    fprintf(stderr, "two-obj FFI collision: host=%g before=%g after=%g\n", h, b, a);
+    return 1;
+  }
+  return 0;
+}
+EOF
+  "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/p146_ffi_provider.o" "$TMP_DIR/p146_ffi_provider.pion"
+  "$PIONC" build --release --no-main --emit-obj "$TMP_DIR/p146_ffi_caller.o" "$TMP_DIR/p146_ffi_caller.pion"
+  cc -O2 "$TMP_DIR/p146_ffi_show.c" "$TMP_DIR/p146_ffi_caller.o" "$TMP_DIR/p146_ffi_provider.o" -lm -o "$TMP_DIR/p146_ffi_show"
+  "$TMP_DIR/p146_ffi_show"
 fi
 
 # 3b. Verify x86_64 dense64 uses TU-local assembler-private helper (bounded code size, 0 libm calls, no C-symbol collision)
@@ -597,13 +672,13 @@ if command -v node >/dev/null 2>&1; then
     diff -u "$TMP_DIR/out_rel.txt" "$TMP_DIR/out_wasm.txt" || true
     exit 1
   }
-  # Also verify Wasm32 dev + DEFAULT release (with wasm-opt) + no-wasm-opt release parity on literal+dynamic sNaN
+  # Also verify Wasm32 dev + DEFAULT release (with wasm-opt) + no-wasm-opt release parity on literal+expr+dynamic sNaN
   "$PIONC" build --target wasm32 "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_dev.wasm"
-  [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_dev.wasm")" = "const_nan_ok" ] || { echo "FAIL: wasm32 dev const sNaN parity"; exit 1; }
+  [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_dev.wasm" --wasm)" = "const_nan_ok" ] || { echo "FAIL: wasm32 dev const sNaN parity"; exit 1; }
   "$PIONC" build --target wasm32 --release "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_rel_opt.wasm"
-  [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_rel_opt.wasm")" = "const_nan_ok" ] || { echo "FAIL: wasm32 default release (wasm-opt) const sNaN parity"; exit 1; }
+  [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_rel_opt.wasm" --wasm)" = "const_nan_ok" ] || { echo "FAIL: wasm32 default release (wasm-opt) const sNaN parity"; exit 1; }
   PION_NO_WASM_OPT=1 "$PIONC" build --target wasm32 --release "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_rel.wasm"
-  [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_rel.wasm")" = "const_nan_ok" ] || { echo "FAIL: wasm32 release (no-wasm-opt) const sNaN parity"; exit 1; }
+  [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_rel.wasm" --wasm)" = "const_nan_ok" ] || { echo "FAIL: wasm32 release (no-wasm-opt) const sNaN parity"; exit 1; }
   echo "PASS: p146_fp_round_native_wasm (Native dev+rel == Wasm32 bit-for-bit, default wasm-opt sNaN quiet parity, 0 FE_INVALID, dense64, RV64 per-op gate, 0 libm calls)"
 else
   echo "PASS: p146_fp_round_native_wasm (Native dev+rel bit-for-bit, sNaN quiet parity, 0 FE_INVALID, RV64 per-op gate, 0 libm calls; node unavailable)"
