@@ -58,7 +58,8 @@ int32_t pion_tls_write_ex(
 
 int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes);
 
-/* Return values: > 0 bytes read, 0 clean EOF, -2 timeout, -1 error (err_buf).
+/* Return values: > 0 bytes read, 0 clean EOF, -2 timeout, -3 woken by
+ * pion_tls_wake, -1 error (err_buf).
  * timeout_ms: > 0 per-call ms, 0 use connection read_timeout_ms, < 0 wait forever. */
 int32_t pion_tls_read_ex(
     void *h,
@@ -67,6 +68,19 @@ int32_t pion_tls_read_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap);
+
+/* Interrupts a blocked (or upcoming) pion_tls_read_ex with -3 (Woken) without
+ * closing or corrupting the TLS connection. Safe to call from another thread
+ * while pion_tls_read_ex runs (caller must synchronize with pion_tls_close).
+ * Does not interrupt pion_tls_write_ex. Returns 0 on success, -1 on error. */
+int32_t pion_tls_wake(void *h);
+
+/* Generation-tagged wake token for UAF-free cross-thread wakeups without
+ * holding a raw pointer. `pion_tls_wake_token_of(h)` returns a positive token
+ * for an open connection (0 on NULL); `pion_tls_wake_token(token)` signals the
+ * connection if it is still open and returns 0, or -1 once closed. */
+int64_t pion_tls_wake_token_of(void *h);
+int32_t pion_tls_wake_token(int64_t token);
 
 void pion_tls_close(void *h);
 

@@ -135,6 +135,16 @@ static void *shutdown_later(void *arg) {
   return NULL;
 }
 
+static void *wake_later(void *arg) {
+  void *h = arg;
+  struct timespec ts = {0, 60000000}; /* 60 ms */
+  nanosleep(&ts, NULL);
+  if (pion_tls_wake(h) != 0) {
+    die("pion_tls_wake failed in background thread");
+  }
+  return NULL;
+}
+
 struct WorkerArgs {
   int port;
   int ok;
@@ -451,6 +461,96 @@ int main(int argc, char **argv) {
     die("truncated mid-record EOF did not return -1");
   }
 
+  /* 15. Cross-thread pion_tls_wake: pre-armed coalesced wake, blocked infinite read
+   *     woken cleanly with -3, session reuse after wake, plus > 65535-byte ALPN rejection. */
+  {
+    size_t big_sz = 256 * 256;
+    char *big_alpn = (char *)malloc(big_sz);
+    if (!big_alpn) die("oom");
+    size_t pos = 0;
+    for (int i = 0; i < 256; i++) {
+      if (i > 0) big_alpn[pos++] = ',';
+      memset(big_alpn + pos, 'a', 255);
+      pos += 255;
+    }
+    big_alpn[pos] = '\0';
+    if (pion_tls_connect_ex("localhost", port, 1, 5000, big_alpn, &fd, err, sizeof err) != NULL ||
+        !strstr(err, "65535")) {
+      fprintf(stderr, "expected 65535 ALPN error, got: %s\n", err);
+      free(big_alpn);
+      die("oversized ALPN was not rejected");
+    }
+    free(big_alpn);
+  }
+  h = pion_tls_connect_ex("localhost", port, 1, 5000, NULL, &fd, err, sizeof err);
+  if (!h) die("wake connect failed");
+  if (pion_tls_write(h, (const uint8_t *)gate_req, (int32_t)strlen(gate_req), err, sizeof err) != (int32_t)strlen(gate_req)) {
+    pion_tls_close(h);
+    die("wake gate write failed");
+  }
+  /* 15a. Pre-armed coalesced wake -> immediate -3. */
+  if (pion_tls_wake(h) != 0 || pion_tls_wake(h) != 0) {
+    pion_tls_close(h);
+    die("pre-armed pion_tls_wake failed");
+  }
+  int32_t wr1 = pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, -1, err, sizeof err);
+  if (wr1 != -3) {
+    fprintf(stderr, "expected -3 pre-armed wake, got %d (err=%s)\n", wr1, err);
+    pion_tls_close(h);
+    die("pre-armed wake did not return -3");
+  }
+  /* 15b. Blocked infinite read woken from another thread via generation-tagged token after 60 ms -> -3. */
+  int64_t tok15 = pion_tls_wake_token_of(h);
+  if (tok15 <= 0) {
+    pion_tls_close(h);
+    die("pion_tls_wake_token_of returned non-positive token");
+  }
+  pthread_t wkt;
+  if (pthread_create(&wkt, NULL, wake_later, h) != 0) {
+    pion_tls_close(h);
+    die("pthread_create wake_later failed");
+  }
+  int32_t wr2 = pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, -1, err, sizeof err);
+  pthread_join(wkt, NULL);
+  if (wr2 != -3) {
+    fprintf(stderr, "expected -3 blocked wake, got %d (err=%s)\n", wr2, err);
+    pion_tls_close(h);
+    die("blocked wake did not return -3");
+  }
+  if (pion_tls_wake_token(tok15) != 0) {
+    pion_tls_close(h);
+    die("pion_tls_wake_token failed on open handle");
+  }
+  if (pion_tls_read_ex(h, dbuf, (int32_t)sizeof dbuf, -1, err, sizeof err) != -3) {
+    pion_tls_close(h);
+    die("pion_tls_wake_token did not produce -3");
+  }
+  /* 15c. Session remains reusable after wake. */
+  if (pion_tls_write(h, (const uint8_t *)go, 3, err, sizeof err) != 3) {
+    pion_tls_close(h);
+    die("post-wake GO write failed");
+  }
+  dtotal = 0;
+  for (;;) {
+    int32_t n = pion_tls_read_ex(h, (uint8_t *)(dresp + dtotal), (int32_t)sizeof(dresp) - 1 - dtotal, -1, err, sizeof err);
+    if (n < 0) {
+      fprintf(stderr, "post-wake read_ex error %d: %s\n", n, err);
+      pion_tls_close(h);
+      die("post-wake read_ex failed");
+    }
+    if (n == 0) break;
+    dtotal += n;
+  }
+  dresp[dtotal] = '\0';
+  pion_tls_close(h);
+  if (pion_tls_wake_token(tok15) != -1) {
+    die("stale pion_tls_wake_token succeeded after pion_tls_close");
+  }
+  if (!strstr(dresp, "gated-ok")) {
+    fprintf(stderr, "bad post-wake resp: %s\n", dresp);
+    die("post-wake payload mismatch");
+  }
+
   printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s alpn_len=%d version=%s\n", proto, cipher, alpn_len, v1);
   (*vm)->DestroyJavaVM(vm);
   return 0;
@@ -561,7 +661,7 @@ fi
 
 for VER in $TLS_VERSIONS; do
   rm -f "$TMP/server.rc" "$TMP/client.rc" "$TMP/driver.log"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 11; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 12; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       set +e

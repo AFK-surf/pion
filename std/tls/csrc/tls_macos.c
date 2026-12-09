@@ -1,5 +1,6 @@
 #include <TargetConditionals.h>
 #include "tls_abi.h"
+#include "tls_wake_reg.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <Network/Network.h>
@@ -289,6 +290,7 @@ static CFMutableArrayRef load_pem_certificates(
   return arr;
 }
 
+#if !TARGET_OS_IPHONE
 static int der_read_tlv(
     const uint8_t *buf,
     size_t len,
@@ -533,6 +535,7 @@ static int cert_matches_private_key(SecCertificateRef cert, SecKeyRef priv_key) 
   CFRelease(priv_pub);
   return same;
 }
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Cipher suite & protocol metadata helpers                                  */
@@ -595,6 +598,8 @@ typedef struct {
   size_t rx_cap;
   int rx_pending;
   int rx_err;
+  int wake_pending;
+  int64_t wake_token;
   char rx_err_msg[256];
   int tx_inflight;
   int has_relay;
@@ -625,6 +630,7 @@ static int validate_alpn_csv(const char *csv, char *err_buf, int32_t err_cap) {
   if (!csv || !csv[0]) {
     return 0;
   }
+  size_t total = 0;
   const char *p = csv;
   while (*p) {
     const char *comma = strchr(p, ',');
@@ -638,6 +644,11 @@ static int validate_alpn_csv(const char *csv, char *err_buf, int32_t err_cap) {
         set_err(err_buf, err_cap, "invalid ALPN protocol entry (must be ASCII)");
         return -1;
       }
+    }
+    total += 1 + len;
+    if (total > 65535) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol list (total wire length exceeds 65535 bytes)");
+      return -1;
     }
     if (!comma) {
       break;
@@ -863,6 +874,10 @@ static void populate_tls_metadata(PionMacConn *c) {
 static void destroy_conn(PionMacConn *c) {
   if (!c) {
     return;
+  }
+  if (c->wake_token != 0) {
+    pion_tls_wake_reg_remove(c->wake_token);
+    c->wake_token = 0;
   }
   if (c->conn) {
     nw_connection_cancel(c->conn);
@@ -1150,6 +1165,12 @@ static PionMacConn *macos_client_connect_endpoint(
   }
 
   populate_tls_metadata(c);
+  c->wake_token = pion_tls_wake_reg_add(c);
+  if (c->wake_token == 0) {
+    set_err(err_buf, err_cap, "out of memory");
+    destroy_conn(c);
+    return NULL;
+  }
   return c;
 }
 
@@ -1513,11 +1534,21 @@ int32_t pion_tls_read_ex(
       pthread_mutex_unlock(&c->mu);
       return 0;
     }
+    if (c->wake_pending) {
+      c->wake_pending = 0;
+      pthread_mutex_unlock(&c->mu);
+      return -3;
+    }
     mac_start_receive_locked(c);
     if (eff > 0) {
       int64_t rem = deadline - mac_now_ms();
       if (rem <= 0 || mac_cond_wait_ms(&c->cv, &c->mu, rem) == ETIMEDOUT) {
         if (c->rx_len == c->rx_off && !c->rx_err && !c->eof && !c->cancelled) {
+          if (c->wake_pending) {
+            c->wake_pending = 0;
+            pthread_mutex_unlock(&c->mu);
+            return -3;
+          }
           pthread_mutex_unlock(&c->mu);
           return -2;
         }
@@ -1530,7 +1561,23 @@ int32_t pion_tls_read_ex(
 
 int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
   int32_t n = pion_tls_read_ex(h, buf, max_bytes, 0, NULL, 0);
-  return (n == -2) ? -1 : n;
+  return (n == -2 || n == -3) ? -1 : n;
+}
+
+int32_t pion_tls_wake(void *h) {
+  if (!h) {
+    return -1;
+  }
+  PionMacConn *c = (PionMacConn *)h;
+  pthread_mutex_lock(&c->mu);
+  c->wake_pending = 1;
+  pthread_cond_broadcast(&c->cv);
+  pthread_mutex_unlock(&c->mu);
+  return 0;
+}
+
+int64_t pion_tls_wake_token_of(void *h) {
+  return h ? ((PionMacConn *)h)->wake_token : 0;
 }
 
 void pion_tls_close(void *h) {
@@ -1857,6 +1904,12 @@ void *pion_tls_accept(
   }
 
   populate_tls_metadata(c);
+  c->wake_token = pion_tls_wake_reg_add(c);
+  if (c->wake_token == 0) {
+    set_err(err_buf, err_cap, "out of memory");
+    destroy_conn(c);
+    return NULL;
+  }
   copy_cstr(c->peer_sni, sni_buf, sni_cap);
   return c;
 }

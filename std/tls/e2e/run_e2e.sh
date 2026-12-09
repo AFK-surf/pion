@@ -237,7 +237,7 @@ echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
 for VER in $TLS_VERSIONS; do
   echo "=== std/tls e2e: server max TLS $VER ==="
   rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 15; echo $? > "$TMP/server.rc"; } | {
     if read PORT STALL_PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
@@ -411,7 +411,7 @@ if [ "$(uname -s)" = Darwin ]; then
     codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
     VER="${TLS_VERSIONS%% *}"
     rm -f "$TMP/server.rc" "$TMP/client.rc"
-    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
+    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 15; echo $? > "$TMP/server.rc"; } | {
       if read PORT STALL_PORT && [ -n "$PORT" ]; then
         PORT="$(printf '%s' "$PORT" | tr -d '\r')"
         STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
