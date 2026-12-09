@@ -7511,15 +7511,91 @@ fn drv_git_cache_root_raw(world : World) -> String {
 }
 
 ///|
-/// Git dependency cache: `$PION_GIT_CACHE_DIR`, else `$PION_DEP_CACHE_DIR/git`,
-/// else `$PION_CACHE_DIR/git`, else `$HOME/.cache/pion/git`.
-/// `repos/<sha256(url)>.git` are bare mirrors, `checkouts/<rev>` the shared
-/// read-only source trees every worktree builds from.
-fn drv_git_cache_root(world : World) -> String {
-  let raw = drv_git_cache_root_raw(world)
-  match drv_canon_out_path(world, raw) {
-    Ok(cp) => cp
-    Err(_) => raw
+/// Validates and resolves a cache root path preserving leaf symlink identity
+/// and strict OS traversal semantics for any `..` segments:
+/// - If `raw` contains `..`, the prefix through the last `..` MUST already
+///   exist as a real directory (`drv_lstat_kind == 2`), rejecting non-existent
+///   (`absent/..`), non-directory (`file/..`), or cyclic (`ELOOP`) ancestors
+///   instead of lexically folding them away.
+/// - Cold cache directories without invalid `..` ancestors are allowed and
+///   created on demand by `fetch`.
+fn drv_validate_cache_root_nofollow(
+  world : World,
+  raw : String,
+) -> Result[String, String] {
+  let is_win = c_cli_is_windows() != 0
+  let cleaned = drv_clean_cache_root_nofollow(raw)
+  let n = cleaned.length()
+  let mut last_dd_end = -1
+  let mut i = 0
+  while i < n {
+    while i < n && drv_is_host_path_sep(is_win, str_code_at(cleaned, i)) {
+      i = i + 1
+    }
+    let start = i
+    while i < n && !drv_is_host_path_sep(is_win, str_code_at(cleaned, i)) {
+      i = i + 1
+    }
+    if i - start == 2 && str_code_at(cleaned, start) == 46 && str_code_at(cleaned, start + 1) == 46 {
+      last_dd_end = i
+    }
+  }
+  let resolved = if last_dd_end > 0 {
+    let prefix = slice_str(cleaned, 0, last_dd_end)
+    if drv_lstat_kind(prefix) != 2 {
+      return Err(
+        "invalid cache directory `" +
+        raw +
+        "`: parent path `" +
+        prefix +
+        "` is not an accessible directory",
+      )
+    }
+    let canon_prefix = match drv_canon_out_path(world, prefix) {
+      Ok(cp) => cp
+      Err(e) => return Err(e)
+    }
+    let mut rest_i = last_dd_end
+    while rest_i < n && drv_is_host_path_sep(is_win, str_code_at(cleaned, rest_i)) {
+      rest_i = rest_i + 1
+    }
+    if rest_i < n {
+      drv_join_native_child(is_win, canon_prefix, slice_str(cleaned, rest_i, n))
+    } else {
+      canon_prefix
+    }
+  } else {
+    cleaned
+  }
+  if drv_lstat_kind(resolved) < 0 {
+    return Err("cannot access cache directory `" + raw + "`")
+  }
+  Ok(resolved)
+}
+
+///|
+fn drv_git_cache_root_nofollow_checked(world : World) -> Result[String, String] {
+  drv_validate_cache_root_nofollow(world, drv_git_cache_root_raw(world))
+}
+
+///|
+fn drv_registry_cache_root_nofollow_checked(world : World) -> Result[String, String] {
+  drv_validate_cache_root_nofollow(world, drv_registry_cache_root(world))
+}
+
+///|
+/// Validated canonical git dependency cache root for `fetch` / workspace loading
+/// and `cache prune`: rejects invalid `..` ancestors identically to `cache stats`
+/// and `cache clear --all`, then resolves existing ancestor symlinks (e.g. macOS
+/// `/var -> /private/var`) so `ws.git_root` matches canonical checkout paths.
+fn drv_git_cache_root_checked(world : World) -> Result[String, String] {
+  let valid = match drv_git_cache_root_nofollow_checked(world) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  match drv_canon_out_path(world, valid) {
+    Ok(cp) => Ok(cp)
+    Err(_) => Ok(valid)
   }
 }
 
@@ -12430,8 +12506,12 @@ fn drv_load_workspace_core_ex(
   } else {
     drv_resolve_qbe_target(world)
   }
+  let git_root_resolved = match drv_git_cache_root_checked(world) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
   let ctx = DrvGitCtx::{
-    git_root: drv_git_cache_root(world),
+    git_root: git_root_resolved,
     old_lock: old_lock,
     new_lock: [],
     fetched: Map([]),
@@ -12909,7 +12989,13 @@ fn drv_load_workspace_nodes(
 ///|
 /// Packages fetched into the git cache are external: `pionc test` skips them.
 fn drv_is_external_pkg(git_root : String, dir : String) -> Bool {
-  drv_starts_with(drv_normalize_path(dir) + "/", git_root + "/")
+  let nd = drv_normalize_path(dir) + "/"
+  let ng = drv_normalize_path(git_root) + "/"
+  if c_cli_is_windows() != 0 {
+    drv_starts_with(drv_ascii_lower(nd), drv_ascii_lower(ng))
+  } else {
+    drv_starts_with(nd, ng)
+  }
 }
 
 ///|
@@ -42758,14 +42844,16 @@ fn drv_cache_clear_impl(
   as_json : Bool,
 ) -> Int {
   let cache_dir = drv_resolve_cache_dir(world)
+  let mut git_root_all = ""
+  let mut reg_root_all = ""
   if clear_all {
-    let git_root_chk = drv_git_cache_root_raw(world)
-    if drv_lstat_kind(git_root_chk) < 0 {
-      return drv_cmd_fail(world, as_json, "cannot access git cache directory " + git_root_chk)
+    git_root_all = match drv_git_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
     }
-    let reg_root_chk = drv_registry_cache_root(world)
-    if drv_lstat_kind(reg_root_chk) < 0 {
-      return drv_cmd_fail(world, as_json, "cannot access registry cache directory " + reg_root_chk)
+    reg_root_all = match drv_registry_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
     }
   }
   // Under the index lock, so a concurrent build cannot publish an index
@@ -42845,16 +42933,14 @@ fn drv_cache_clear_impl(
   }
   c_fs_unlock(lk)
   if clear_all {
-    let git_root = drv_git_cache_root_raw(world)
-    let (sg, git_ok) = drv_clear_git_cache_root(world, git_root)
+    let (sg, git_ok) = drv_clear_git_cache_root(world, git_root_all)
     removed_files = removed_files + sg.files
     removed_bytes = removed_bytes + sg.bytes
-    let reg_root = drv_registry_cache_root(world)
-    let (sr, reg_ok) = drv_clear_registry_cache_root(world, reg_root)
+    let (sr, reg_ok) = drv_clear_registry_cache_root(world, reg_root_all)
     removed_files = removed_files + sr.files
     removed_bytes = removed_bytes + sr.bytes
     if !git_ok || !reg_ok {
-      let failed_dir = if !git_ok { git_root } else { reg_root }
+      let failed_dir = if !git_ok { git_root_all } else { reg_root_all }
       return drv_cmd_fail(
         world,
         as_json,
@@ -42997,13 +43083,13 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let s_sig3 = drv_bucket_stats(world, cache_dir, "ssa")
     let s_ccver = drv_bucket_stats(world, cache_dir, "ccver")
     let s_hstat = drv_bucket_stats(world, cache_dir, "hstat")
-    let git_root = drv_git_cache_root_raw(world)
-    let reg_root = drv_registry_cache_root(world)
-    if drv_lstat_kind(git_root) < 0 {
-      return drv_cmd_fail(world, as_json, "cannot inspect git cache directory " + git_root)
+    let git_root = match drv_git_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
     }
-    if drv_lstat_kind(reg_root) < 0 {
-      return drv_cmd_fail(world, as_json, "cannot inspect registry cache directory " + reg_root)
+    let reg_root = match drv_registry_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
     }
     let (s_git, s_git_co, s_git_sp) = drv_git_cache_stats(world, git_root)
     let bin_files = s_bin1.files + s_bin2.files + s_bin3.files + s_tmeta.files
@@ -43217,7 +43303,10 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     )
     let orph_priv = drv_cleanup_stale_ws_stages_stats(world, cache_dir + "/priv_obj")
     drv_cleanup_stale_ws_stages(world, cache_dir + "/ssa_tmp")
-    let git_root = drv_git_cache_root(world)
+    let git_root = match drv_git_cache_root_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
     let git_max_bytes = match drv_resolve_git_cache_max_bytes(world, max_bytes, cli_git_max_mb) {
       Err(e) => return drv_cmd_fail(world, as_json, e)
       Ok(v) => v

@@ -810,6 +810,33 @@ if PION_CACHE_DIR="$CAS_ELOOP" PION_GIT_CACHE_DIR="$ELOOP_DIR/a/../real_b" "$PIO
 fi
 [ -f "$ELOOP_DIR/real_b/checkouts/$FAKE_REV.ro" ]
 
+# Non-existent or regular-file `..` ancestors (`absent/../git`, `regfile/../git`)
+# must fail consistently across fetch, cache stats, cache prune, and cache clear --all
+# without lexically folding `..` into a different directory!
+BAD_PAR="$TMP/bad_parent"
+mkdir -p "$BAD_PAR"
+printf 'not-a-dir\n' > "$BAD_PAR/regfile"
+CAS_BAD="$TMP/cas_bad"
+for BAD_ROOT in "$BAD_PAR/absent/../git" "$BAD_PAR/regfile/../git"; do
+  if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" fetch --json "$APP_GIT" > "$TMP/bad_fetch.json" 2>&1; then
+    echo "FAIL: fetch unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
+    exit 1
+  fi
+  if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" cache stats --json > "$TMP/bad_stats.json" 2>&1; then
+    echo "FAIL: cache stats unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
+    exit 1
+  fi
+  if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" cache prune --json > "$TMP/bad_prune.json" 2>&1; then
+    echo "FAIL: cache prune unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
+    exit 1
+  fi
+  if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" cache clear --all --json > "$TMP/bad_clear.json" 2>&1; then
+    echo "FAIL: cache clear --all unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
+    exit 1
+  fi
+done
+[ ! -e "$BAD_PAR/git" ]
+
 # Shared `PION_GIT_CACHE_DIR` containing ONLY non-Pion user files must report 0 git bytes in
 # `cache stats --json` (consistent with `cache clear --all` leaving them untouched).
 NOTES_GIT="$TMP/notes_only_git"
