@@ -707,6 +707,8 @@ sh "$ROOT_DIR/tests/e2e/cas_singleflight/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"
 # E2E: `pionc test --release` / `--dev` (debug_assert stripping, RC inlining, -O3 c_sources, CAS sharing & isolation).
 sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC2"
+# E2E: batched + parallel `pionc test --target wasm32` (fresh instance per test, deterministic order, crash fallback).
+sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC2"
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"
 # E2E: `[link.<target>]`, `[link.test]`, `[link.test.<os>]`, `[link.test.<target>]` native link sections.
