@@ -33841,12 +33841,147 @@ struct DrvWasmTestJob {
 }
 
 ///|
+/// One receipt of `node pion_wasm_rt.mjs --pion-test-batch`: `pos` indexes the
+/// job's `run_idx`, `rc` is `0` (pass) or `1` (fail), `chunks` the test's
+/// captured output (`o<hex>` stdout / `e<hex>` stderr line, comma-separated).
+struct DrvWasmTestRes {
+  pos : Int
+  rc : Int
+  chunks : String
+}
+
+///|
+/// Positions `ui, ui + n_units, ...` of `0..n`: interleaved so heavy adjacent
+/// tests spread across workers.
+fn drv_wasm_unit_positions(n : Int, n_units : Int, ui : Int) -> Array[Int] {
+  let out : Array[Int] = []
+  let mut p = ui
+  while p < n {
+    out.push(p)
+    p = p + n_units
+  }
+  out
+}
+
+///|
+fn drv_hex_decode_str(s : String, start : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = start
+  while i + 1 < s.length() {
+    let hi = drv_hex_val(str_code_at(s, i))
+    let lo = drv_hex_val(str_code_at(s, i + 1))
+    if hi < 0 || lo < 0 {
+      break
+    }
+    sb.write_byte((hi * 16 + lo).to_byte())
+    i = i + 2
+  }
+  sb.to_string()
+}
+
+///|
+/// Replays a batched wasm test's captured output in emission order: stdout
+/// chunks (text mode only, like the per-test runner whose stdout `--json`
+/// discards) and stderr lines.
+fn drv_replay_wasm_test_chunks(world : World, chunks : String, as_json : Bool) -> Unit {
+  if chunks.length() == 0 {
+    return
+  }
+  let parts = drv_split_char(chunks, 44)
+  let mut i = 0
+  while i < parts.length() {
+    let p = parts[i]
+    if p.length() > 0 {
+      let kind = str_code_at(p, 0)
+      if kind == 111 {
+        if !as_json {
+          io_print(world, drv_hex_decode_str(p, 1))
+        }
+      } else if kind == 101 {
+        io_eprintln(world, drv_hex_decode_str(p, 1))
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Runs the tests at `positions` of `run_idx` in one Node process that compiles
+/// the module once and gives each test a fresh `WebAssembly.Instance`, sending
+/// one `DrvWasmTestRes` per receipt. Receipts must arrive in order with the
+/// expected index; when the process dies before test `m` reports, `m` gets no
+/// result (the caller re-runs it alone) and `m+1..` resume in a new process,
+/// unless that continuation also dies before its first receipt, in which case
+/// all of the rest is left to the caller's per-test fallback.
+fn drv_run_wasm_test_batch(
+  world : World,
+  rt_mjs : String,
+  wasm_path : String,
+  run_idx : ImmArray[Int],
+  positions : Array[Int],
+  out : Channel[DrvWasmTestRes],
+) -> Unit {
+  let mut rest = positions
+  let mut is_cont = false
+  while rest.length() > 0 {
+    let tok = "__PION_WASM_TEST_" +
+      drv_prefix16(sha256_hex(wasm_path + "|" + drv_tmp_tag(world, "wtok")))
+    let argv : Array[String] = ["node", rt_mjs, "--pion-test-batch", tok, wasm_path]
+    let mut k = 0
+    while k < rest.length() {
+      argv.push(run_idx[rest[k]].to_string())
+      k = k + 1
+    }
+    let raw = match proc_exec_capture(world, argv) {
+      Ok(o) => o
+      Err(e) => {
+        let sep = drv_find_substr(e, ": ", 0)
+        if sep < 0 {
+          ""
+        } else {
+          slice_str(e, sep + 2, e.length())
+        }
+      }
+    }
+    let prefix = tok + "\t"
+    let lines = drv_split_char(raw, 10)
+    let mut got = 0
+    let mut li = 0
+    // The piece after the last `\n` is never a complete receipt.
+    while li + 1 < lines.length() && got < rest.length() {
+      let line = lines[li]
+      li = li + 1
+      if !drv_starts_with(line, prefix) {
+        continue
+      }
+      let f = drv_split_char(line, 9)
+      if f.length() != 4 || f[1] != run_idx[rest[got]].to_string() {
+        break
+      }
+      let _ = out.send(DrvWasmTestRes::{
+        pos: rest[got],
+        rc: if f[2] == "0" { 0 } else { 1 },
+        chunks: f[3],
+      })
+      got = got + 1
+    }
+    if got >= rest.length() || (is_cont && got == 0) {
+      return
+    }
+    rest = drv_slice_ints(rest, got + 1, rest.length())
+    is_cont = true
+  }
+}
+
+///|
 fn drv_exec_wasm_test_units(
   world : World,
   label : String,
   ssa_units : Array[String],
   tnames : Array[String],
   run_idx : Array[Int],
+  jobs : Int,
+  isolate : Bool,
   as_json : Bool,
   release : Bool,
   no_run : Bool,
@@ -33954,11 +34089,86 @@ fn drv_exec_wasm_test_units(
     Err(e) => return Err("wasm32 test runner unavailable: node not found (" + e + ")")
     Ok(_) => ()
   }
+  let n = run_idx.length()
+  // Batched path: every test still runs in its own fresh `WebAssembly.Instance`
+  // (see `drv_run_wasm_test_batch`), so batch boundaries never change results
+  // and may depend on `--jobs`. `--isolate` / `PION_TEST_ISOLATE=1` keep one
+  // Node process per test.
+  let use_batch = n > 1 && !isolate && drv_env_str(world, "PION_TEST_ISOLATE") != "1"
+  let res_rc : Array[Int] = []
+  let res_chunks : Array[String] = []
+  let mut pi = 0
+  while pi < n {
+    res_rc.push(-1)
+    res_chunks.push("")
+    pi = pi + 1
+  }
+  if use_batch {
+    let nw_max = if jobs > 0 { jobs } else { drv_default_jobs(world) }
+    // One batch costs one Node start + module compile, so a batch gets at
+    // least `min_batch` tests; interleaving already spreads heavy neighbours.
+    let min_batch = 64
+    let max_by_size = (n + min_batch - 1) / min_batch
+    let want_units = if nw_max <= 1 {
+      1
+    } else if nw_max < max_by_size {
+      nw_max
+    } else {
+      max_by_size
+    }
+    // At most 256 test indices per Node command line (Windows caps it at 32K chars).
+    let min_units = (n + 255) / 256
+    let n_units = if want_units < min_units { min_units } else { want_units }
+    let nw = if nw_max < n_units { nw_max } else { n_units }
+    let run_imm = run_idx.to_imm()
+    let res_ch : Channel[DrvWasmTestRes] = Channel::new(n + 1)
+    let wpath = active_wasm_path
+    if nw <= 1 {
+      let mut ui = 0
+      while ui < n_units {
+        drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch)
+        ui = ui + 1
+      }
+    } else {
+      let next_unit = AtomicInt::new(0)
+      scope(world, fn(s : Scope) -> Unit {
+        let mut wi = 0
+        while wi < nw {
+          spawn(s, fn() -> Unit {
+            while true {
+              let ui = next_unit.fetch_add(1)
+              if ui >= n_units {
+                break
+              }
+              drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch)
+            }
+          })
+          wi = wi + 1
+        }
+      })
+    }
+    res_ch.close()
+    while true {
+      match res_ch.recv() {
+        Some(r) =>
+          if r.pos >= 0 && r.pos < n {
+            res_rc[r.pos] = r.rc
+            res_chunks[r.pos] = r.chunks
+          }
+        None => break
+      }
+    }
+  }
   let mut ri = 0
-  while ri < run_idx.length() {
+  while ri < n {
     let tidx = run_idx[ri]
     let tname = tnames[tidx]
-    let rc = if as_json {
+    let rc = if res_rc[ri] >= 0 {
+      drv_replay_wasm_test_chunks(world, res_chunks[ri], as_json)
+      res_rc[ri]
+    } else if as_json {
+      // No batch receipt (single test, `--isolate`, or its batch process
+      // died): run it alone exactly as `node <rt> <wasm> <idx>`.
       match proc_exec_capture(world, ["node", rt_mjs, active_wasm_path, tidx.to_string()]) {
         Ok(_) => 0
         Err(_) => 1
@@ -36041,6 +36251,8 @@ fn drv_run_tests_cmd(
           wjob.ssa_units,
           wjob.names,
           wjob.run_idx,
+          jobs,
+          isolate,
           as_json,
           release,
           no_run,
@@ -36260,6 +36472,8 @@ fn drv_run_tests_cmd(
         [cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask)],
         tnames,
         run_idx,
+        jobs,
+        isolate,
         as_json,
         release,
         no_run,

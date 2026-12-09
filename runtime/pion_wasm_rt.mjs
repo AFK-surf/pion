@@ -3555,6 +3555,57 @@ export async function runWasmFile(wasmPath, args = [], options = {}) {
   return runWasmBytes(wasmBytes, args, { fs, crypto, inspector, ...options });
 }
 
+// Internal `pionc test --target wasm32` batch protocol (not a user CLI):
+//   node pion_wasm_rt.mjs --pion-test-batch <token> <module.wasm> <idx>...
+// Compiles the module once, then runs every `<idx>` in a brand-new runtime +
+// `WebAssembly.Instance` (fresh linear memory, globals and data segments) with
+// the same argv as `node pion_wasm_rt.mjs <module.wasm> <idx>`. Each test's
+// stdout/stderr is captured (in emission order) instead of written, and one
+// receipt line per test is written to stdout right after it finishes:
+//   <token>\t<idx>\t<exit code>\t<chunks>\n
+// where `<chunks>` is a comma-separated list of `o<hex>` (stdout bytes) and
+// `e<hex>` (one stderr line, without its newline). A thrown error or trap
+// (panic, `unreachable`, OOB, stack overflow) is exit code 1 with its stack as
+// a final `e` chunk. Tests that never get a receipt (the process died) are
+// re-run one by one by `pionc`.
+export async function runPionTestBatch(argv, fs) {
+  const [token, wasmPath, ...idxs] = argv;
+  if (!token || !wasmPath) {
+    process.stderr.write("usage: node pion_wasm_rt.mjs --pion-test-batch <token> <module.wasm> <idx>...\n");
+    return 2;
+  }
+  const wasmBytes = fs.readFileSync(wasmPath);
+  // Same host modules as `runWasmFile` gives the per-test runner.
+  const crypto = HAS_GET_BUILTIN ? undefined : await import("node:crypto");
+  const mod = await WebAssembly.compile(wasmBytes);
+  const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+  for (const idx of idxs) {
+    const chunks = [];
+    const out = (s) => { if (s.length > 0) chunks.push("o" + hex(s)); };
+    const args = [wasmPath, idx];
+    let code;
+    try {
+      const rt = createPionRuntime({
+        fs, crypto, args, wasmBytes,
+        print: out,
+        println: (s) => out(s + "\n"),
+        eprintln: (s) => { chunks.push("e" + hex(s)); },
+      });
+      const instance = await WebAssembly.instantiate(mod, rt.imports);
+      rt.bindExports(instance.exports);
+      const mainFn = instance.exports.main || instance.exports._start || instance.exports.pion_main;
+      if (typeof mainFn !== "function") throw new Error("Wasm module does not export main()");
+      const rc = mainFn(args.length | 0, 0n);
+      code = typeof rc === "number" ? rc | 0 : 0;
+    } catch (err) {
+      chunks.push("e" + hex(err && err.stack ? err.stack : String(err)));
+      code = 1;
+    }
+    process.stdout.write(`${token}\t${idx}\t${code}\t${chunks.join(",")}\n`);
+  }
+  return 0;
+}
+
 // CLI Runner: `node runtime/pion_wasm_rt.mjs <app.wasm> [args...]`
 if (IS_NODE_ENV && process.argv[1]) {
   const urlMod = getBuiltin("node:url");
@@ -3574,25 +3625,35 @@ if (IS_NODE_ENV && process.argv[1]) {
         process.stderr.write("usage: node pion_wasm_rt.mjs <module.wasm> [args...]\n");
         process.exit(2);
       }
-      const progArgs = process.argv.slice(2);
-      try {
-        const fs = fsMod || getBuiltin("node:fs");
-        const wasmBytes = fs.readFileSync(wasmPath);
-        if (wasmBytes.byteLength <= SYNC_INSTANTIATE_LIMIT) {
-          const { exitCode } = runWasmBytesSync(wasmBytes, progArgs, { fs });
-          process.exitCode = exitCode | 0;
-        } else {
-          runWasmBytes(wasmBytes, progArgs, { fs }).then(
-            ({ exitCode }) => { process.exitCode = exitCode | 0; },
-            (err) => {
-              process.stderr.write((err && err.stack ? err.stack : String(err)) + "\n");
-              process.exitCode = 1;
-            },
-          );
+      if (wasmPath === "--pion-test-batch") {
+        runPionTestBatch(process.argv.slice(3), fsMod || getBuiltin("node:fs")).then(
+          (code) => { process.exitCode = code; },
+          (err) => {
+            process.stderr.write((err && err.stack ? err.stack : String(err)) + "\n");
+            process.exitCode = 1;
+          },
+        );
+      } else {
+        const progArgs = process.argv.slice(2);
+        try {
+          const fs = fsMod || getBuiltin("node:fs");
+          const wasmBytes = fs.readFileSync(wasmPath);
+          if (wasmBytes.byteLength <= SYNC_INSTANTIATE_LIMIT) {
+            const { exitCode } = runWasmBytesSync(wasmBytes, progArgs, { fs });
+            process.exitCode = exitCode | 0;
+          } else {
+            runWasmBytes(wasmBytes, progArgs, { fs }).then(
+              ({ exitCode }) => { process.exitCode = exitCode | 0; },
+              (err) => {
+                process.stderr.write((err && err.stack ? err.stack : String(err)) + "\n");
+                process.exitCode = 1;
+              },
+            );
+          }
+        } catch (err) {
+          process.stderr.write((err && err.stack ? err.stack : String(err)) + "\n");
+          process.exit(1);
         }
-      } catch (err) {
-        process.stderr.write((err && err.stack ? err.stack : String(err)) + "\n");
-        process.exit(1);
       }
     }
   } else {
@@ -3607,6 +3668,10 @@ if (IS_NODE_ENV && process.argv[1]) {
         process.exit(2);
       }
       const progArgs = process.argv.slice(2);
+      if (wasmPath === "--pion-test-batch") {
+        process.exitCode = await runPionTestBatch(process.argv.slice(3), fsAsync);
+        return;
+      }
       const { exitCode } = await runWasmFile(wasmPath, progArgs);
       process.exitCode = exitCode | 0;
     })().catch((err) => {
