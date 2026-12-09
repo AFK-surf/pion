@@ -967,6 +967,113 @@ PION_CACHE_DIR="$CAS_SH_P" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" build "$SH
 [ "$("$TMP/cons_iso")" = "1" ]
 [ "$("$TMP/cons_sh")" = "1" ]
 
+# Consumer workspace OUTSIDE `shared` depending by explicit `path` on a second
+# workspace INSIDE `shared/worktrees/lib-ws/consumer` must ALSO produce `1`
+# (identical between isolated git root and `PION_GIT_CACHE_DIR=shared`).
+OUT_CLIENT="$TMP/client_ws_out"
+LIB_WS_IN="$SHARED_ROOT/worktrees/lib_ws"
+mkdir -p "$OUT_CLIENT/app/src" "$OUT_CLIENT/choice/src" "$LIB_WS_IN/consumer/src" "$LIB_WS_IN/vendor/choice/src"
+cat > "$OUT_CLIENT/pion.toml" <<'EOF'
+[workspace]
+members = ["app", "choice"]
+EOF
+cat > "$OUT_CLIENT/choice/pion.toml" <<'EOF'
+[package]
+name = "choice"
+version = "0.1.0"
+EOF
+echo 'pub fn pick() -> Int { 42 }' > "$OUT_CLIENT/choice/src/lib.pion"
+cat > "$LIB_WS_IN/pion.toml" <<'EOF'
+[workspace]
+members = ["consumer", "vendor/choice"]
+EOF
+cat > "$LIB_WS_IN/vendor/choice/pion.toml" <<'EOF'
+[package]
+name = "choice"
+version = "0.1.0"
+EOF
+echo 'pub fn pick() -> Int { 1 }' > "$LIB_WS_IN/vendor/choice/src/lib.pion"
+cat > "$LIB_WS_IN/consumer/pion.toml" <<'EOF'
+[package]
+name = "lib_consumer"
+version = "0.1.0"
+
+[dependencies]
+choice = { path = "../vendor/choice" }
+EOF
+cat > "$LIB_WS_IN/consumer/src/lib.pion" <<'EOF'
+import "choice"
+pub fn get_pick() -> Int { choice::pick() }
+EOF
+cat > "$OUT_CLIENT/app/pion.toml" <<EOF
+[package]
+name = "client_app"
+version = "0.1.0"
+
+[dependencies]
+lib_consumer = { path = "$LIB_WS_IN/consumer" }
+EOF
+cat > "$OUT_CLIENT/app/src/main.pion" <<'EOF'
+import "lib_consumer"
+pub fn main(world : World) -> Int {
+  io_println(world, lib_consumer::get_pick().to_string())
+  0
+}
+EOF
+PION_CACHE_DIR="$TMP/cas_xws_iso" PION_GIT_CACHE_DIR="$TMP/iso_git_xws" "$PIONC" build "$OUT_CLIENT/app" -o "$TMP/xws_iso"
+PION_CACHE_DIR="$TMP/cas_xws_sh" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" build "$OUT_CLIENT/app" -o "$TMP/xws_sh"
+[ "$("$TMP/xws_iso")" = "1" ]
+[ "$("$TMP/xws_sh")" = "1" ]
+
+# `[link.test]` with `search_paths` + `libs` (external static archive `libpayload.a`):
+# 1) Updating `lib/libpayload.a` from returning 7 to returning 8 must invalidate
+#    warm CAS (`testmeta` and `testbin`) so `test --no-run -o` exports a fresh
+#    binary whose assertion fails rather than replaying the stale 7-returning binary.
+# 2) Exporting `-o lib/libpayload.a` (overlapping the linked archive) must be
+#    refused without overwriting `lib/libpayload.a`.
+LIB_PKG="$TMP/link_archive_pkg"
+mkdir -p "$LIB_PKG/src" "$LIB_PKG/lib"
+cat > "$LIB_PKG/pion.toml" <<'EOF'
+[package]
+name = "link_archive_pkg"
+version = "0.1.0"
+
+[link.test]
+search_paths = ["lib"]
+libs = ["payload"]
+EOF
+echo 'pub fn ok() -> Int { 1 }' > "$LIB_PKG/src/lib.pion"
+cat > "$LIB_PKG/archive_test.pion" <<'EOF'
+extern "C" fn payload_val() -> Int
+
+test "payload_is_7" {
+  debug_assert(payload_val() == 7, "expected 7")
+}
+EOF
+printf 'int payload_val(void) { return 7; }\n' > "$TMP/payload7.c"
+cc -c "$TMP/payload7.c" -o "$TMP/payload7.o"
+ar rcs "$LIB_PKG/lib/libpayload.a" "$TMP/payload7.o"
+CAS_LIB="$TMP/cas_link_archive"
+PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$TMP/arch_bin_v1" "$LIB_PKG" > /dev/null
+"$TMP/arch_bin_v1" 0 > /dev/null
+# Refuses to overwrite existing archive `lib/libpayload.a`!
+cp "$LIB_PKG/lib/libpayload.a" "$TMP/libpayload.a.orig"
+if PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$LIB_PKG/lib/libpayload.a" "$LIB_PKG" > /dev/null 2>&1; then
+  echo "FAIL: test --no-run -o unexpectedly overwrote linked static archive lib/libpayload.a" >&2
+  exit 1
+fi
+cmp -s "$TMP/libpayload.a.orig" "$LIB_PKG/lib/libpayload.a"
+# Rebuild archive returning 8 and verify warm CAS re-links fresh binary that FAILS!
+printf 'int payload_val(void) { return 8; }\n' > "$TMP/payload8.c"
+cc -c "$TMP/payload8.c" -o "$TMP/payload8.o"
+rm -f "$LIB_PKG/lib/libpayload.a"
+ar rcs "$LIB_PKG/lib/libpayload.a" "$TMP/payload8.o"
+PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$TMP/arch_bin_v2" "$LIB_PKG" > /dev/null
+if "$TMP/arch_bin_v2" 0 > /dev/null 2>&1; then
+  echo "FAIL: warm CAS test --no-run -o exported stale binary after libpayload.a changed 7 -> 8" >&2
+  exit 1
+fi
+
 # `cache prune` and git `fetch` must preserve non-Pion files in `pins/` (`team.pin`,
 # `team.pin.lock`, `team.pin.tmp.1`) AND preserve non-Pion bare repos in `repos-v2/`
 # (`team.git/config` byte-identical), while still reaping stale Pion `<pid>_<ts>_<seq>.pin*`.

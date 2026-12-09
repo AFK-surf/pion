@@ -7941,6 +7941,7 @@ enum DrvPinOutcome {
 struct DrvGitCtx {
   git_root : String
   git_root_canon : String
+  explicit_git_root : Bool
   old_lock : Array[LockEntry]
   new_lock : Array[LockEntry]
   fetched : Map[String, Bool]
@@ -8167,7 +8168,7 @@ fn drv_resolve_root_pin(
           ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
           return Ok(None)
         }
-        if !drv_is_external_pkg(ctx, pdir) {
+        if !drv_is_external_pkg(world, ctx, pdir) {
           has_local_path = true
         }
       }
@@ -11454,7 +11455,7 @@ fn drv_load_dep_edges(
     // onto a same-named consumer root pin.
     let is_ext_git_pkg = match git_origin {
       Some(_) => true
-      None => drv_is_external_pkg(ctx, norm_dir)
+      None => drv_is_external_pkg(world, ctx, norm_dir)
     }
     let mut used_root_pin = false
     if !raw_dep.workspace &&
@@ -12042,7 +12043,7 @@ fn drv_same_pin_workspace(
   raw_child_dir : String,
   canon_child_dir : String,
 ) -> Bool {
-  if drv_is_external_pkg(ctx, canon_child_dir) {
+  if drv_is_external_pkg(world, ctx, canon_child_dir) {
     return false
   }
   if ctx.ws_member_canon.contains(canon_child_dir) {
@@ -12516,9 +12517,12 @@ fn drv_load_workspace_core_ex(
     Err(e) => return Err(e)
   }
   let git_root_canon = drv_canon_dir(world, git_root_resolved)
+  let explicit_git_root = drv_env_str(world, "PION_GIT_CACHE_DIR").length() > 0 ||
+    drv_env_str(world, "PION_DEP_CACHE_DIR").length() > 0
   let ctx = DrvGitCtx::{
     git_root: git_root_resolved,
     git_root_canon: git_root_canon,
+    explicit_git_root: explicit_git_root,
     old_lock: old_lock,
     new_lock: [],
     fetched: Map([]),
@@ -13054,13 +13058,14 @@ fn drv_is_pion_git_checkout_path(ng : String, nd : String) -> Bool {
 ///|
 /// Classifies whether canonical package directory `dir` belongs to an external
 /// git cache checkout for root-pin resolution. Explicit workspace members are
-/// never external; when `PION_GIT_CACHE_DIR` is a shared ancestor containing
-/// `ctx.anchor_root`, only real Pion `{checkouts,sparse}/<hex-oid>/` buckets
-/// count as external so user projects and sibling path deps under the shared
-/// root preserve identical build semantics. When `ctx.anchor_root` is outside
-/// `git_root`, any path under `git_root` remains eligible (preserving synthetic
-/// external cache paths).
-fn drv_is_external_pkg(ctx : DrvGitCtx, dir : String) -> Bool {
+/// never external. Real Pion `{checkouts,sparse}/<40|64hex>/` trees are always
+/// external. When `PION_GIT_CACHE_DIR` or `PION_DEP_CACHE_DIR` is explicitly
+/// set, only those Pion checkout buckets count as external so user projects
+/// and sibling/external workspaces under a shared directory never silently
+/// change dependency resolution. Under the default private `$PION_CACHE_DIR/git`
+/// bucket, non-workspace synthetic paths remain eligible when `ctx.anchor_root`
+/// is outside `git_root`.
+fn drv_is_external_pkg(world : World, ctx : DrvGitCtx, dir : String) -> Bool {
   if ctx.ws_member_canon.contains(dir) {
     return false
   }
@@ -13070,11 +13075,20 @@ fn drv_is_external_pkg(ctx : DrvGitCtx, dir : String) -> Bool {
   if drv_is_pion_git_checkout_path(ng, nd) {
     return true
   }
+  if ctx.explicit_git_root {
+    return false
+  }
   let na = drv_slash_key(is_win, ctx.anchor_root) + "/"
   if drv_starts_with(na, ng + "/") {
     return false
   }
-  drv_starts_with(nd, ng + "/")
+  if !drv_starts_with(nd, ng + "/") {
+    return false
+  }
+  match drv_find_enclosing_workspace(world, dir) {
+    Some(_) => false
+    None => true
+  }
 }
 
 ///|
@@ -16888,6 +16902,17 @@ fn drv_bin_cache_eligible(
     if win_lib.length() > 0 && !drv_win_lib_env_is_system_only(world, win_lib) {
       return false
     }
+  }
+  let mut li = 0
+  while li < opts.libs.length() {
+    let lib = opts.libs[li]
+    if drv_find_substr(lib, "/", 0) >= 0 ||
+      drv_find_substr(lib, "\\", 0) >= 0 ||
+      drv_find_substr(lib, ".", 0) >= 0 ||
+      drv_find_substr(lib, ":", 0) >= 0 {
+      return false
+    }
+    li = li + 1
   }
   let mut i = 0
   while i < opts.flags.length() {
@@ -30298,7 +30323,8 @@ fn drv_exec_test_jobs(
     gi_base = gi_base + job.run_idx.length()
     let job_units = if no_run { [] } else { drv_plan_job_units(job, job_gi, isolate_eff, usep) }
     all_units.push(job_units)
-    if job.cached_bin.length() > 0 {
+    let job_bin_cache_ok = !use_priv_tb && drv_bin_cache_eligible(world, qbe_target, job.link_opts)
+    if job.cached_bin.length() > 0 && job_bin_cache_ok {
       bins.push(job.cached_bin)
       if trace_cas {
         io_eprintln(world, "[cas] test=" + job.label + " HIT cached_bin")
@@ -30352,17 +30378,22 @@ fn drv_exec_test_jobs(
         link_cc_ver_cache,
       ),
     )
-    let bkey = sha256_hex(dsb.to_string())
+    let raw_bkey = sha256_hex(dsb.to_string())
+    let bkey = if job_bin_cache_ok {
+      raw_bkey
+    } else {
+      sha256_hex(raw_bkey + "|uncached|" + drv_tmp_tag(world, raw_bkey + "_" + j.to_string()))
+    }
     let obj_path = tb_dir + "/" + okey + ".o"
     let bkey_file = drv_linked_exe_path(qbe_target, bkey)
     let bin_path = drv_linked_exe_path(qbe_target, tb_dir + "/" + bkey)
     bins.push(bin_path)
-    if !use_priv_tb && job.test_src_key.length() > 0 {
+    if job_bin_cache_ok && job.test_src_key.length() > 0 {
       pending_meta_keys.push(job.test_src_key)
       pending_meta_bkeys.push(bkey_file)
       pending_meta_job_idx.push(j)
     }
-    let bin_hit = !use_priv_tb &&
+    let bin_hit = job_bin_cache_ok &&
       drv_is_nonempty_regular_file(world, bin_path) &&
       drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + bkey_file], [bin_path])
     if bin_hit {
@@ -33849,35 +33880,43 @@ fn drv_prepare_ws_tests_loaded(
       cli_libs,
     )
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
-    let test_src_key = drv_compute_test_src_key(
-      world,
-      cache_dir,
-      compiler_fp,
-      qbe_target,
-      qbe_macos_ver,
-      release,
-      tview,
-      pkg_root,
-      ws_pkg_cwd,
-      tpaths,
-      tsources,
-      drv_sorted_copy(drv_topo_names_of(nodes, topo.order, clos)),
-      drv_topo_names_of(nodes, topo.order, clos),
-      built.sig_hashes,
-      built.stub_hashes,
-      deps.dep_objs,
-      deps.dep_obj_keys,
-      deps.link_opts,
-      file_hash_memo,
-      link_cc_ver_cache,
-    )
+    let bin_cache_ok = drv_bin_cache_eligible(world, qbe_target, deps.link_opts)
+    if !bin_cache_ok && out_inputs_incomplete.length() > 0 {
+      out_inputs_incomplete[0] = true
+    }
+    let test_src_key = if bin_cache_ok {
+      drv_compute_test_src_key(
+        world,
+        cache_dir,
+        compiler_fp,
+        qbe_target,
+        qbe_macos_ver,
+        release,
+        tview,
+        pkg_root,
+        ws_pkg_cwd,
+        tpaths,
+        tsources,
+        drv_sorted_copy(drv_topo_names_of(nodes, topo.order, clos)),
+        drv_topo_names_of(nodes, topo.order, clos),
+        built.sig_hashes,
+        built.stub_hashes,
+        deps.dep_objs,
+        deps.dep_obj_keys,
+        deps.link_opts,
+        file_hash_memo,
+        link_cc_ver_cache,
+      )
+    } else {
+      ""
+    }
     let meta_file = test_src_key + ".tsv"
     let meta_path = tm_dir + "/" + meta_file
     let mut parsed_meta : Option[DrvTestMeta] = None
     let mut cand_bin = ""
     let mut p_start = -1
     let mut p_cnt = 0
-    if pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
+    if bin_cache_ok && pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
       match fs_read(world, meta_path) {
         Ok(meta_txt) =>
         match drv_testmeta_parse(meta_txt) {
@@ -33992,7 +34031,9 @@ fn drv_prepare_ws_tests_loaded(
       if need[tk] &&
         tpaths.length() == node.paths.length() &&
         !drv_sources_may_have_tests(tsources) {
-        zero_meta_keys.push(test_src_key)
+        if test_src_key.length() > 0 {
+          zero_meta_keys.push(test_src_key)
+        }
       } else {
         miss_si.push(si)
         miss_tpaths.push(tpaths)
@@ -35341,8 +35382,17 @@ fn drv_run_tests_cmd(
     }
     ti = ti + 1
   }
+  let single_link_opts = drv_link_opts_from_libs(cli_libs)
+  let single_inputs_incomplete = !drv_target_is_wasm(active_target) &&
+    !drv_bin_cache_eligible(world, active_target, single_link_opts)
   if no_run && out_bin_arg.length() > 0 {
-    match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, loaded.paths, false) {
+    match drv_check_test_norun_out_overlap(
+      world,
+      out_bin_arg,
+      active_target,
+      loaded.paths,
+      single_inputs_incomplete,
+    ) {
       Err(e) => return drv_test_fail(world, as_json, e)
       Ok(_) => ()
     }
@@ -35484,7 +35534,7 @@ fn drv_run_tests_cmd(
         out_bin_arg,
         active_target,
         loaded.paths,
-        false,
+        single_inputs_incomplete,
       ) {
         Err(e) => {
           drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
