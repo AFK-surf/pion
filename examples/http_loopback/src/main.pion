@@ -112,13 +112,15 @@ fn streaming_loopback(world : World) -> Int {
         let burst = "\r\n\r\nPUT /a HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello" +
         "GET /b HTTP/1.1\r\n\r\n" +
         "\r\nPOST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
-        let _ = tcp_write(world, c1, burst)
+        tcp_write(world, c1, burst)
         tcp_close(world, c1)
       }
       // 2. Oversized Content-Length rejected upfront with 0 body bytes sent.
+      // Half-close write side after sending so a regression fails immediately instead of hanging.
       let c2 = tcp_connect(world, "127.0.0.1", port)
       if c2 >= 0 {
-        let _ = tcp_write(world, c2, "POST /huge HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n")
+        tcp_write(world, c2, "POST /huge HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n")
+        tcp_shutdown_write(world, c2)
         if tcp_read(world, c2, 64) == "TOO_LARGE" {
           let _ = ok_cnt.fetch_add(1)
         }
@@ -127,7 +129,8 @@ fn streaming_loopback(world : World) -> Int {
       // 3. Malformed chunk rejected immediately without waiting for EOF.
       let c3 = tcp_connect(world, "127.0.0.1", port)
       if c3 >= 0 {
-        let _ = tcp_write(world, c3, "POST /bad HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+        tcp_write(world, c3, "POST /bad HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+        tcp_shutdown_write(world, c3)
         if tcp_read(world, c3, 64) == "BAD_CHUNK" {
           let _ = ok_cnt.fetch_add(1)
         }
@@ -136,13 +139,13 @@ fn streaming_loopback(world : World) -> Int {
       // 4. Multi-segment 512 KiB chunked upload (128 x 4 KiB chunks).
       let c4 = tcp_connect(world, "127.0.0.1", port)
       if c4 >= 0 {
-        let _ = tcp_write(world, c4, "POST /big HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+        tcp_write(world, c4, "POST /big HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
         let mut k = 0
         while k < 128 {
-          let _ = tcp_write(world, c4, "1000\r\n" + piece + "\r\n")
+          tcp_write(world, c4, "1000\r\n" + piece + "\r\n")
           k = k + 1
         }
-        let _ = tcp_write(world, c4, "0\r\n\r\n")
+        tcp_write(world, c4, "0\r\n\r\n")
         if tcp_read(world, c4, 64) == "BIG_524288" {
           let _ = ok_cnt.fetch_add(1)
         }

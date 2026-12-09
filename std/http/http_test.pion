@@ -243,38 +243,171 @@ test "pipelined requests split without losing bytes" {
   debug_assert(response_len("HTTP/1.1 200 OK\r\n\r\nstreaming") == -1, "unframed response runs to close")
 }
 
-test "ChunkedFraming streaming, pipelined stop, and bounds" {
-  // 1-byte-at-a-time feed stops at exact end of trailer CRLF, leaving pipelined next request untouched.
+test "HttpFramer streaming, pipelined stop, EOF modes, and bounds" {
+  // 1-byte-at-a-time chunked feed stops at exact end of trailer CRLF, preserving pipelined next request.
+  let head = "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
   let wire = "a;ext=1\r\n12\r\n\r\n7890\r\n4\r\nab\n\n\r\n0\r\nX-Tr: 1\r\n\r\n"
   let next_req = "GET /next HTTP/1.1\r\n\r\n"
-  let combined = wire + next_req
-  let st = chunked_framing_new()
-  let r = chunked_framing_feed(st, combined, 0)
-  debug_assert(r == 1, "chunked_framing_feed complete")
-  debug_assert(chunked_framing_consumed(st) == wire.length(), "exact consumed offset excludes pipelined bytes")
+  let full = head + wire + next_req
+  let f = http_framer_new(true)
+  let mut i = 0
+  let mut got_raw = ""
+  let mut got_tail = ""
+  let mut completed_at = -1
+  while i < full.length() {
+    match http_framer_feed(f, full.slice(i, i + 1)) {
+      HttpFrameStep::NeedMore => ()
+      HttpFrameStep::Complete(raw, tail) => {
+        got_raw = raw
+        got_tail = tail
+        completed_at = i
+        break
+      }
+      HttpFrameStep::Error(e) => debug_assert(false, "unexpected framer error: " + e)
+    }
+    i = i + 1
+  }
+  debug_assert(completed_at == head.length() + wire.length() - 1, "must complete on final trailer LF")
+  debug_assert(got_raw == head + wire, "complete raw excludes pipelined bytes")
+  debug_assert(got_tail == "", "1-byte feed stops before next request")
+  // Reuse after Complete fails closed.
+  match http_framer_feed(f, "GET / HTTP/1.1\r\n\r\n") {
+    HttpFrameStep::Error(_) => ()
+    _ => debug_assert(false, "reuse after Complete must error")
+  }
 
-  // Rejects >7 hex digits (matching hex_value) and oversized chunk sizes immediately.
+  // Single-chunk feed with leading blank lines + pipelined next request returns exact tail.
+  let f2 = http_framer_new(true)
+  match http_framer_feed(f2, "\r\n\r\n" + full) {
+    HttpFrameStep::Complete(raw, tail) => {
+      debug_assert(raw == head + wire, "leading blank lines stripped")
+      debug_assert(tail == next_req, "pipelined tail preserved")
+    }
+    _ => debug_assert(false, "single-chunk complete expected")
+  }
+
+  // Upfront Content-Length > MAX_MESSAGE_BYTES rejection with 0 body bytes.
+  let f_big = http_framer_new(true)
+  debug_assert(
+    http_framer_feed(f_big, "POST /x HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n") ==
+    HttpFrameStep::Error("request too large"),
+    "oversized CL rejected upfront",
+  )
+
+  // Malformed header & invalid Content-Length return Error immediately.
+  let f_bad_h = http_framer_new(true)
+  match http_framer_feed(f_bad_h, "GET / HTTP/1.1\r\nbroken\r\n\r\n") {
+    HttpFrameStep::Error(e) => debug_assert(e.contains("malformed header"), "bad header err: " + e)
+    _ => debug_assert(false, "malformed header must error")
+  }
+  let f_bad_cl = http_framer_new(true)
+  match http_framer_feed(f_bad_cl, "POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n") {
+    HttpFrameStep::Error(e) => debug_assert(e.contains("invalid content-length"), "bad CL err: " + e)
+    _ => debug_assert(false, "invalid CL must error")
+  }
+
+  // 204 No Content response completes immediately without waiting for EOF.
+  let r204 = "HTTP/1.1 204 No Content\r\n\r\n"
+  let f_204 = http_framer_new(false)
+  debug_assert(http_framer_feed(f_204, r204) == HttpFrameStep::Complete(r204, ""), "204 immediate")
+
+  // Unframed response completes on EOF; truncated request reports Truncated; blank-only reports Empty.
+  let f_unframed = http_framer_new(false)
+  let raw_eof = "HTTP/1.1 200 OK\r\n\r\nstream"
+  debug_assert(http_framer_feed(f_unframed, raw_eof) == HttpFrameStep::NeedMore, "unframed waits")
+  debug_assert(http_framer_finish_eof(f_unframed) == HttpEof::Complete(raw_eof), "unframed EOF complete")
+
+  let f_blank = http_framer_new(true)
+  debug_assert(http_framer_feed(f_blank, "\r\n\r\n") == HttpFrameStep::NeedMore, "blank waits")
+  debug_assert(http_framer_finish_eof(f_blank) == HttpEof::Empty, "blank-only EOF empty")
+
+  let f_trunc = http_framer_new(true)
+  let partial = "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhi"
+  debug_assert(http_framer_feed(f_trunc, partial) == HttpFrameStep::NeedMore, "partial waits")
+  debug_assert(http_framer_finish_eof(f_trunc) == HttpEof::Truncated(partial), "partial EOF truncated")
+
+  // Rejects >7 hex digits, oversized chunked body, and leading/stray CR in chunk-size line.
   let st_long = chunked_framing_new()
   debug_assert(chunked_framing_feed(st_long, "00000005\r\n", 0) == -1, "8 hex digits rejected")
   let st_big = chunked_framing_new()
   debug_assert(chunked_framing_feed(st_big, "800001\r\n", 0) == -1, "body > MAX_MESSAGE_BYTES rejected")
 
-  // inspect_http_framing skips leading blank lines on requests and identifies 204/304/chunked/CL/EOF/bad.
-  let lead = "\r\n\r\nPOST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
-  let f_req = inspect_http_framing(lead, true)
-  debug_assert(f_req.0 == lead.length(), "request with leading blank lines")
-  let f_bad = inspect_http_framing("GET / HTTP/1.1\r\nbroken\r\n\r\n", true)
-  debug_assert(f_bad.0 == -4, "malformed header flagged -4")
-  let f_bad_cl = inspect_http_framing("POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n", true)
-  debug_assert(f_bad_cl.0 == -4, "invalid content-length flagged -4")
-  let f_inc = inspect_http_framing("\r\n\r\n", true)
-  debug_assert(f_inc.0 == -3, "only blank lines stays incomplete -3")
-  let f_204 = inspect_http_framing("HTTP/1.1 204 No Content\r\n\r\n", false)
-  debug_assert(f_204.0 == 27 && f_204.1 == 27, "204 has zero-length body")
+  // Regression: leading CR on chunk-size line MUST be rejected by both decode_chunked and HttpFramer
+  // so pipelined requests after a malformed chunk can never be silently swallowed.
+  let smuggle = "POST /a HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\r3\r\nabc\r\n0\r\n\r\n" +
+  next_req
+  debug_assert(req_err(smuggle).contains("invalid chunk size"), "parse_request rejects leading CR chunk")
+  let f_smug = http_framer_new(true)
+  match http_framer_feed(f_smug, smuggle) {
+    HttpFrameStep::Error(e) => debug_assert(e.contains("invalid chunk size"), "framer rejects leading CR: " + e)
+    _ => debug_assert(false, "framer must reject leading CR chunk, never Complete")
+  }
+  let f_smug_1b = http_framer_new(true)
+  let mut smug_errored = false
+  let mut si = 0
+  while si < smuggle.length() {
+    match http_framer_feed(f_smug_1b, smuggle.slice(si, si + 1)) {
+      HttpFrameStep::NeedMore => ()
+      HttpFrameStep::Error(_) => {
+        smug_errored = true
+        break
+      }
+      HttpFrameStep::Complete(_, _) => debug_assert(false, "1-byte framer must never Complete leading CR chunk")
+    }
+    si = si + 1
+  }
+  debug_assert(smug_errored, "1-byte framer must error on leading CR chunk")
 
   // Double-CR trailer line `\r\r\n` is NOT an empty trailer line (matches decode_chunked line_at).
   let st_cr = chunked_framing_new()
   debug_assert(chunked_framing_feed(st_cr, "0\r\n\r\r\n", 0) == 0, "double-CR trailer stays incomplete")
   debug_assert(chunked_framing_feed(st_cr, "\r\n", 0) == 1, "following CRLF completes trailer")
-  debug_assert(chunked_framing_consumed(st_cr) == 8, "consumed all 8 trailer bytes")
+  debug_assert(st_cr.consumed == 8, "consumed all 8 trailer bytes")
+}
+
+test "ChunkedFraming differential equivalence with decode_chunked" {
+  let tokens : Array[String] = [
+    "0", "1", "2", "3", "a", "0000001", "00000001", " ", "\t", ";ext=1", ";e\r",
+    "\r", "\n", "\r\n", "\r\r\n", "x", "abc", "X-T: 1\r\n", "z",
+  ]
+  let mut rng = 123456789
+  let mut iter = 0
+  while iter < 4000 {
+    rng = (rng * 1103515245 + 12345) & 2147483647
+    let k = 2 + (rng % 8)
+    let sb = StringBuilder()
+    let mut t = 0
+    while t < k {
+      rng = (rng * 1103515245 + 12345) & 2147483647
+      sb.write_string(tokens[rng % tokens.length()])
+      t = t + 1
+    }
+    let s = sb.to_string()
+    let st_whole = chunked_framing_new()
+    let r_whole = chunked_framing_feed(st_whole, s, 0)
+    // Verify 2-piece split produces identical verdict & consumed length.
+    rng = (rng * 1103515245 + 12345) & 2147483647
+    let cut = if s.length() > 0 { rng % s.length() } else { 0 }
+    let st_split = chunked_framing_new()
+    let r1 = chunked_framing_feed(st_split, s.slice(0, cut), 0)
+    let r_split = if r1 == 0 { chunked_framing_feed(st_split, s.slice(cut, s.length()), 0) } else { r1 }
+    debug_assert(r_whole == r_split, "split verdict mismatch on iter " + iter.to_string())
+    if r_whole == 1 {
+      debug_assert(st_whole.consumed == st_split.consumed, "split consumed mismatch")
+    }
+    // Verify exact agreement with decode_chunked.
+    match decode_chunked(s) {
+      Ok(pair) => {
+        debug_assert(r_whole == 1, "decode_chunked Ok but framing returned " + r_whole.to_string())
+        debug_assert(st_whole.consumed == pair.1, "consumed mismatch vs decode_chunked")
+      }
+      Err(e) => {
+        debug_assert(r_whole != 1, "decode_chunked Err(" + e + ") but framing returned Complete")
+        if e != "incomplete chunked body" {
+          debug_assert(r_whole == -1, "decode_chunked malformed(" + e + ") but framing returned " + r_whole.to_string())
+        }
+      }
+    }
+    iter = iter + 1
+  }
 }

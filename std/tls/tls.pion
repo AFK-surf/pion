@@ -820,32 +820,10 @@ pub fn tls_close(w : World, conn : TlsConn) -> Unit {
   }
 }
 
-fn tls_tail3(s : String) -> String {
-  let n = s.length()
-  if n <= 3 {
-    s
-  } else {
-    s.slice(n - 3, n)
-  }
-}
-
-fn tls_has_head_sep(window : String) -> Bool {
-  window.contains("\r\n\r\n") || window.contains("\n\n")
-}
-
 /// Reads one HTTP message (request if `is_request`, else response) from `conn`
-/// in O(N) total copies without rebuilding the buffer on every TLS record.
+/// in O(N) total copies via `http::HttpFramer`.
 fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[String, String] {
-  let too_large = if is_request { "request too large" } else { "response too large" }
-  let sb = StringBuilder()
-  let mut buf = ""
-  let mut head_done = false
-  let mut expected_len = -1
-  let mut body_at = 0
-  let mut msg_start = 0
-  let mut seen_non_blank = !is_request
-  let mut prev_tail = ""
-  let chunked_st = http::chunked_framing_new()
+  let framer = http::http_framer_new(is_request)
   while true {
     let chunk = match tls_read_result(w, conn, 65536, 0) {
       TlsTextReadResult::Data(s) => s
@@ -854,97 +832,24 @@ fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[Str
       TlsTextReadResult::Woken => return Err("TLS read woken")
       TlsTextReadResult::Error(e) => return Err(e)
     }
-    sb.write_string(chunk)
-    if sb.length() > http::MAX_MESSAGE_BYTES {
-      return Err(too_large)
-    }
-    if !head_done {
-      let scan = if !seen_non_blank {
-        let nb = http::skip_blank_lines(chunk)
-        if nb < chunk.length() {
-          seen_non_blank = true
-          if nb == 0 { chunk } else { chunk.slice(nb, chunk.length()) }
-        } else {
-          ""
-        }
-      } else {
-        chunk
-      }
-      if scan.length() > 0 {
-        let window = if prev_tail.length() > 0 { prev_tail + scan } else { scan }
-        prev_tail = tls_tail3(window)
-        if tls_has_head_sep(window) {
-          buf = sb.to_string()
-          let framing = http::inspect_http_framing(buf, is_request)
-          if framing.0 != -3 {
-            head_done = true
-            prev_tail = ""
-            msg_start = if is_request { http::skip_blank_lines(buf) } else { 0 }
-            expected_len = framing.0
-            body_at = framing.1
-            if expected_len == -4 {
-              return Ok(buf.slice(msg_start, buf.length()))
-            }
-            if expected_len >= 0 {
-              if expected_len - msg_start > http::MAX_MESSAGE_BYTES {
-                return Err(too_large)
-              }
-              if buf.length() >= expected_len {
-                return Ok(buf.slice(msg_start, expected_len))
-              }
-            } else if expected_len == -2 {
-              let cf = http::chunked_framing_feed(chunked_st, buf, body_at)
-              if cf == 1 {
-                let end = body_at + http::chunked_framing_consumed(chunked_st)
-                return Ok(buf.slice(msg_start, end))
-              } else if cf < 0 {
-                return Ok(buf.slice(msg_start, buf.length()))
-              }
-            }
-          }
-        }
-      }
-    } else if expected_len >= 0 {
-      if sb.length() >= expected_len {
-        buf = sb.to_string()
-        return Ok(buf.slice(msg_start, expected_len))
-      }
-    } else if expected_len == -2 {
-      let cf = http::chunked_framing_feed(chunked_st, chunk, 0)
-      if cf == 1 {
-        buf = sb.to_string()
-        let end = body_at + http::chunked_framing_consumed(chunked_st)
-        return Ok(buf.slice(msg_start, end))
-      } else if cf < 0 {
-        buf = sb.to_string()
-        return Ok(buf.slice(msg_start, buf.length()))
-      }
+    match http::http_framer_feed(framer, chunk) {
+      http::HttpFrameStep::NeedMore => ()
+      http::HttpFrameStep::Complete(raw, _) => return Ok(raw)
+      http::HttpFrameStep::Error(e) => return Err(e)
     }
   }
-  if sb.length() == 0 {
-    return Err(
+  match http::http_framer_finish_eof(framer) {
+    http::HttpEof::Empty =>
+    Err(
       if is_request {
         "connection closed before request"
       } else {
         "connection closed before response"
       },
     )
+    http::HttpEof::Complete(raw) => Ok(raw)
+    http::HttpEof::Truncated(raw) => Ok(raw)
   }
-  if buf.length() != sb.length() {
-    buf = sb.to_string()
-  }
-  let start = if is_request { http::skip_blank_lines(buf) } else { 0 }
-  if start == buf.length() {
-    return Err(
-      if is_request {
-        "connection closed before request"
-      } else {
-        "connection closed before response"
-      },
-    )
-  }
-  let n = if is_request { http::request_len(buf) } else { http::response_len(buf) }
-  Ok(if n >= start { buf.slice(start, n) } else { buf.slice(start, buf.length()) })
 }
 
 /// Blocking HTTPS/1.1 call (`std/http` framing over `tls_connect`): send one
