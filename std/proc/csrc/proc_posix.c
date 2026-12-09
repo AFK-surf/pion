@@ -88,12 +88,28 @@ static int set_cloexec(int fd) {
     return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
+/* Moves `fd` to the lowest free descriptor >= 3 (close-on-exec) when it is
+ * 0, 1 or 2, i.e. when the caller had closed a standard stream: a child
+ * later dup2()s its own targets onto 0/1/2 in order, and a target already
+ * sitting there would be overwritten before it is used. -1 on failure (fd
+ * is closed). */
+static int fd_above_std(int fd) {
+    if (fd > 2) return fd;
+    int hi = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    int e = errno;
+    close(fd);
+    errno = e;
+    return hi;
+}
+
 static int make_pipe_cloexec(int fds[2]) {
     if (pipe(fds) != 0) return -1;
-    if (set_cloexec(fds[0]) != 0 || set_cloexec(fds[1]) != 0) {
+    if (set_cloexec(fds[0]) != 0 || set_cloexec(fds[1]) != 0 ||
+        (fds[0] = fd_above_std(fds[0])) < 0 || (fds[1] = fd_above_std(fds[1])) < 0) {
         int e = errno;
-        close(fds[0]);
-        close(fds[1]);
+        if (fds[0] >= 0) close(fds[0]);
+        if (fds[1] >= 0) close(fds[1]);
+        fds[0] = fds[1] = -1;
         errno = e;
         return -1;
     }
@@ -582,6 +598,7 @@ static int stdio_open(PionStdio *s, const int32_t kinds[3], const char *const pa
         do {
             fd = open(path, flags | O_CLOEXEC | O_NOCTTY, 0666);
         } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) fd = fd_above_std(fd);
         if (fd < 0) {
             int e = errno;
             snprintf(err_buf, (size_t)err_cap, "%s redirect: open %s failed: %s", names[i], path, strerror(e));
@@ -595,14 +612,9 @@ static int stdio_open(PionStdio *s, const int32_t kinds[3], const char *const pa
 
 /* Child side (async-signal-safe): dup2 the redirect targets onto 0/1/2. */
 static int stdio_apply_child(const PionStdio *s) {
+    /* Every target is >= 3 (fd_above_std): no dup2 overwrites another. */
     for (int i = 0; i < 3; i++) {
-        if (s->fd[i] < 0) continue;
-        if (s->fd[i] == i) {
-            /* Opened onto a closed standard fd: keep it across execve. */
-            if (fcntl(i, F_SETFD, 0) < 0) return -1;
-        } else if (dup2(s->fd[i], i) < 0) {
-            return -1;
-        }
+        if (s->fd[i] >= 0 && dup2(s->fd[i], i) < 0) return -1;
     }
     return 0;
 }
@@ -1333,12 +1345,19 @@ int32_t pion_proc_exec_replace(
     int std_was_closed[3] = {0, 0, 0};
     struct sigaction old_pipe;
     int have_old_pipe = 0;
+    pid_t old_pgid = -1;
     int e = 0;
     const char *what = "execve failed";
 
     (void)fflush(NULL);
     if (cwd && cwd[0] != '\0') {
+        /* Without a way back, do not move: a failure must leave the cwd. */
         saved_cwd = open(".", O_RDONLY | O_CLOEXEC);
+        if (saved_cwd < 0) {
+            e = errno;
+            what = "exec: cannot save the current directory";
+            goto undo;
+        }
         if (chdir(cwd) != 0) {
             e = errno;
             what = "exec: chdir failed";
@@ -1346,18 +1365,7 @@ int32_t pion_proc_exec_replace(
         }
     }
     for (int i = 0; i < 3; i++) {
-        if (sio.fd[i] < 0) continue;
-        if (sio.fd[i] == i) {
-            /* Opened onto a closed standard fd: it already sits in place
-             * and only has to survive execve (closed again on failure). */
-            std_was_closed[i] = 1;
-            if (fcntl(i, F_SETFD, 0) < 0) {
-                e = errno;
-                what = "exec: redirect failed";
-                goto undo;
-            }
-            continue;
-        }
+        if (sio.fd[i] < 0) continue; /* sio.fd[i] >= 3 (fd_above_std) */
         saved_std[i] = fcntl(i, F_DUPFD_CLOEXEC, 3);
         if (saved_std[i] < 0) {
             if (errno != EBADF) {
@@ -1373,7 +1381,10 @@ int32_t pion_proc_exec_replace(
             goto undo;
         }
     }
-    if (flags & 1) (void)setpgid(0, 0);
+    if (flags & 1) {
+        pid_t before = getpgrp();
+        if (before != getpid() && setpgid(0, 0) == 0) old_pgid = before;
+    }
     {
         struct sigaction dfl;
         memset(&dfl, 0, sizeof(dfl));
@@ -1386,6 +1397,7 @@ int32_t pion_proc_exec_replace(
 
 undo:
     if (have_old_pipe) (void)sigaction(SIGPIPE, &old_pipe, NULL);
+    if (old_pgid > 0) (void)setpgid(0, old_pgid);
     for (int i = 0; i < 3; i++) {
         if (saved_std[i] >= 0) {
             (void)dup2(saved_std[i], i);
@@ -1784,6 +1796,12 @@ int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
 int32_t pion_proc_test_job_limit_flags(void *h) {
     (void)h;
     return -1;
+}
+
+/* Test hook (not part of the Pion API): close(fd), like a daemon that shed
+ * its standard streams. */
+int32_t pion_proc_test_close_fd(int32_t fd) {
+    return close(fd) == 0 ? 0 : -1;
 }
 
 /* Test hook (not part of the Pion API): this process's process group. */

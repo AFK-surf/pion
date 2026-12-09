@@ -372,6 +372,24 @@ fn stdio_path(s : Stdio) -> String {
   }
 }
 
+/// `cwd` and `Stdio` paths are C strings: an embedded NUL would silently
+/// cut the path short, so it is an error.
+fn check_paths(opts : SpawnOptions) -> Option[String] {
+  if opts.cwd.contains("\u{0}") {
+    return Some("cwd must not contain NUL")
+  }
+  let names = ["stdin", "stdout", "stderr"]
+  let streams = [opts.stdin, opts.stdout, opts.stderr]
+  let mut i = 0
+  while i < 3 {
+    if stdio_path(streams[i]).contains("\u{0}") {
+      return Some(names[i] + " redirect: path must not contain NUL")
+    }
+    i = i + 1
+  }
+  None
+}
+
 fn has_redirect(opts : SpawnOptions) -> Bool {
   stdio_kind(opts.stdin) != 0 || stdio_kind(opts.stdout) != 0 || stdio_kind(opts.stderr) != 0
 }
@@ -390,6 +408,10 @@ let LAUNCH_DETACHED : Int = 3
 fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr, Int), String] {
   if argv.length() == 0 {
     return Err("argv must not be empty")
+  }
+  match check_paths(opts) {
+    Some(e) => return Err(e)
+    None => ()
   }
   if mode == LAUNCH_PIPED && has_redirect(opts) {
     return Err("child_spawn pipes stdin/stdout/stderr: Stdio redirection is only for child_spawn_inherit, exec_inherit, exec_replace and spawn_detached")
@@ -581,7 +603,8 @@ fn exec_replace_impl(argv : Array[String], opts : SpawnOptions) -> Result[Unit, 
 
 /// Replaces this process with `argv` (Rust `CommandExt::exec`, Go
 /// `syscall.Exec`) and does not return on success; returns `Err` only when
-/// the program could not be started, with this process unchanged. `opts`
+/// the program could not be started, with this process unchanged (cwd,
+/// standard fds, process group and `SIGPIPE` put back). `opts`
 /// resolve, set up the environment, `cwd`, redirections and process group as
 /// for `child_spawn_inherit`. Buffered C stdio is flushed first. POSIX:
 /// `execve` keeps the PID, open stdio, and ignored signals except `SIGPIPE`
@@ -661,8 +684,11 @@ fn pid_wait_exit_impl(pid : Int, timeout_ms : Int) -> Result[Bool, String] {
 
 /// Waits until process `pid` is gone (`pid_alive` false): `Ok(true)` when it
 /// is, `Ok(false)` when `timeout_ms` passed first (`< 0` waits forever, `0`
-/// only checks). POSIX polls with a 1 ms .. 20 ms backoff (`pid` need not be
-/// our child); Windows waits on the process handle. `Err` for `pid <= 0`.
+/// only checks). `pid` need not be our child. Blocks on the kernel's exit
+/// notification: Linux `pidfd_open` + `poll`, macOS `kqueue` `NOTE_EXIT`,
+/// Windows the process handle; polls `pid_alive` with a 1 ms .. 20 ms
+/// backoff only where none is available (old kernel, seccomp, a Windows
+/// process we may not open for waiting). `Err` for `pid <= 0`.
 pub fn pid_wait_exit(w : World, pid : Int, timeout_ms : Int) -> Result[Bool, String] {
   let _ = w
   pid_wait_exit_impl(pid, timeout_ms)
@@ -676,7 +702,18 @@ fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, String] {
     Ok(_) => ()
     Err(e) => if pid_alive_impl(pid) { return Err(e) } else { return Ok(()) }
   }
-  match pid_wait_exit_impl(pid, grace_ms) {
+  // A negative grace never means "wait forever": it would never escalate.
+  let grace = if grace_ms < 0 { 0 } else { grace_ms }
+  if c_proc_is_windows() != 0 {
+    // SIGTERM already was TerminateProcess; a second one on a process that
+    // is still being torn down fails with access denied. Just wait.
+    return match pid_wait_exit_impl(pid, if grace > 5000 { grace } else { 5000 }) {
+      Ok(true) => Ok(())
+      Ok(false) => Err("process " + pid.to_string() + " still alive after TerminateProcess")
+      Err(e) => Err(e)
+    }
+  }
+  match pid_wait_exit_impl(pid, grace) {
     Ok(true) => return Ok(())
     Ok(false) => ()
     Err(e) => return Err(e)
@@ -693,9 +730,11 @@ fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, String] {
 }
 
 /// Stops process `pid` with a grace period: `SIGTERM`, wait up to
-/// `grace_ms` for it to exit, then `SIGKILL` and wait (up to 5 s) until it
-/// is gone. `Ok` when it is gone (also when it already was). On Windows the
-/// first `SIGTERM` already ends it (`TerminateProcess`).
+/// `grace_ms` (a negative value counts as `0`) for it to exit, then
+/// `SIGKILL` and wait (up to 5 s) until it is gone. `Ok` when it is gone
+/// (also when it already was). On Windows `SIGTERM` already ends it
+/// (`TerminateProcess`), so there is no second signal: it waits up to
+/// `max(grace_ms, 5000)` ms for the process to be gone.
 pub fn pid_terminate(w : World, pid : Int, grace_ms : Int) -> Result[Unit, String] {
   let _ = w
   pid_terminate_impl(pid, grace_ms)
@@ -833,6 +872,10 @@ fn pty_spawn_impl(
   }
   if cols <= 0 || rows <= 0 {
     return Err("pty cols and rows must be > 0")
+  }
+  match check_paths(opts) {
+    Some(e) => return Err(e)
+    None => ()
   }
   if has_redirect(opts) {
     return Err("pty_spawn attaches stdin/stdout/stderr to the PTY: Stdio redirection is not supported")

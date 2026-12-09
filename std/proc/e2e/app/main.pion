@@ -8,6 +8,8 @@ import "proc"
 
 extern "C" fn c_getpgid() -> Int = "pion_proc_test_getpgid"
 
+extern "C" fn c_close_fd(fd : Int) -> Int = "pion_proc_test_close_fd"
+
 fn check(cond : Bool, what : String) -> Unit {
   if !cond {
     panic("proc e2e FAIL: " + what)
@@ -270,6 +272,10 @@ fn check_pids(w : World) -> Unit {
   // A process owned by the system: alive, but not ours to signal.
   let foreign = if os::is_windows() { 4 } else { 1 }
   check(proc::pid_alive(w, foreign), "foreign pid " + foreign.to_string() + " counts as alive")
+  match proc::pid_wait_exit(w, foreign, 0) {
+    Ok(gone) => check(!gone, "pid_wait_exit(foreign, 0) is Ok(false)")
+    Err(e) => check(false, "pid_wait_exit(foreign, 0) must not fail: " + e)
+  }
   if os::is_windows() {
     check(proc::pid_signal(w, foreign, proc::SIGTERM) is Err(_), "TerminateProcess(System) is refused")
   } else {
@@ -348,7 +354,26 @@ fn check_look_path(w : World, tmp : String) -> Unit {
   check(os::env_set(w, "PATH", old_path) is Ok(_), "restore PATH")
 }
 
+// 7. A caller that closed its standard streams (a daemon): redirect targets
+// and pipes opened onto fd 0/1/2 must not overwrite each other in the child.
+fn check_closed_std(w : World, tmp : String) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let c = match proc::child_spawn(w, argv_self(w, ["closed-std", tmp]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("spawn closed-std: " + e)
+  }
+  proc::child_close_stdin(w, c)
+  let _ = drain(w, c, false)
+  check(finish(w, c) == 0, "closed-std exit 0: " + read_text(w, tmp + "/cs_report.txt"))
+  check(read_text(w, tmp + "/cs_out.txt") == "NOISY-STDOUT-MUST-NOT-LEAK\n", "stdout File with fd 0/1 closed: [" + read_text(w, tmp + "/cs_out.txt") + "]")
+  check(read_text(w, tmp + "/cs_err.txt") == "NOISY-STDERR-MUST-NOT-LEAK\n", "stderr File with fd 0/1 closed: [" + read_text(w, tmp + "/cs_err.txt") + "]")
+  check(read_text(w, tmp + "/cs_report.txt") == "pipe-out=NOISY-STDOUT-MUST-NOT-LEAK\npipe-err=NOISY-STDERR-MUST-NOT-LEAK\n", "pipes with fd 0/1 closed: " + read_text(w, tmp + "/cs_report.txt"))
+}
+
 fn drive(w : World, tmp : String) -> Unit {
+  check_closed_std(w, tmp)
   check_exec(w, tmp)
   check_detached(w, tmp)
   check_redirect(w, tmp)
@@ -444,6 +469,29 @@ pub fn main(w : World) -> Int {
   if mode == "noisy" {
     io_println(w, "NOISY-STDOUT-MUST-NOT-LEAK")
     io_eprintln(w, "NOISY-STDERR-MUST-NOT-LEAK")
+    return 0
+  }
+  if mode == "closed-std" {
+    let tmp = args[2]
+    check(c_close_fd(0) == 0 && c_close_fd(1) == 0, "close fd 0 and 1")
+    let opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      stdout: proc::Stdio::File(tmp + "/cs_out.txt"),
+      stderr: proc::Stdio::File(tmp + "/cs_err.txt"),
+    }
+    match proc::exec_inherit(w, argv_self(w, ["noisy"]), opts) {
+      Ok(proc::ExitStatus::Exited(0)) => ()
+      _ => panic("closed-std: exec_inherit")
+    }
+    let c = match proc::child_spawn(w, argv_self(w, ["noisy"]), proc::spawn_options()) {
+      Ok(c) => c
+      Err(e) => panic("closed-std child_spawn: " + e)
+    }
+    proc::child_close_stdin(w, c)
+    let out = drain(w, c, false)
+    let err = drain(w, c, true)
+    let _ = finish(w, c)
+    check(fs_write(w, tmp + "/cs_report.txt", "pipe-out=" + out + "pipe-err=" + err) is Ok(_), "write cs_report")
     return 0
   }
   if mode == "pgid" {

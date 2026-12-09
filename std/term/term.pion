@@ -95,9 +95,11 @@ fn make_raw_impl(fd : Int) -> Result[Unit, String] {
 /// console input mode loses echo, line and processed input and gains
 /// `ENABLE_VIRTUAL_TERMINAL_INPUT` (keys arrive as VT sequences); `fd` must
 /// be a console and stdin the console input. The original mode is saved per
-/// `fd` on the first call (later calls are no-ops) and put back by
-/// `restore` or, if the program never calls it, at normal process exit.
-/// `Err` when `fd` is not a terminal.
+/// terminal, not per `fd` (fd 0/1/2 usually share one): only the first
+/// `make_raw` on a terminal saves it, later ones through any fd of that
+/// terminal are no-ops, and it is put back by `restore` or, if the program
+/// never calls it, at normal process exit. `Err` when `fd` is not a
+/// terminal.
 pub fn make_raw(w : World, fd : Int) -> Result[Unit, String] {
   let _ = w
   make_raw_impl(fd)
@@ -108,8 +110,9 @@ fn restore_impl(fd : Int) -> Result[Unit, String] {
   unit_result(c_term_restore(fd, err_buf, ERR_BUF_CAP), err_buf)
 }
 
-/// Puts back the mode `make_raw` saved for `fd`. Idempotent: `Ok` (and a
-/// no-op) when `fd` is not in raw mode. `Err` only for `fd` outside `0..2`
+/// Puts back the mode `make_raw` saved for `fd`'s terminal (also when raw
+/// mode was entered through another fd of the same terminal). Idempotent:
+/// `Ok` (and a no-op) when `fd` is not in raw mode. `Err` only for `fd` outside `0..2`
 /// or when the OS refuses the mode.
 pub fn restore(w : World, fd : Int) -> Result[Unit, String] {
   let _ = w
@@ -142,9 +145,10 @@ fn read_input_impl(max_bytes : Int, timeout_ms : Int) -> Result[InputChunk, Stri
 /// press arrives at once, as the bytes a terminal sends (UTF-8 text and VT
 /// escape sequences), ready for a VT input decoder. POSIX: `poll` + `read`
 /// on fd 0, bypassing the `read_line` buffer. Windows console: records that
-/// carry no character (key-up, focus, mouse, resize) are dropped and text is
-/// read with `ReadConsoleW` and returned as UTF-8 (bytes beyond `max_bytes`
-/// are kept for the next call); a pipe is polled, a file read directly.
+/// carry no character (key-up, focus, mouse, resize) are dropped, Ctrl+Space
+/// arrives as NUL, and text is read with `ReadConsoleW` and returned as UTF-8
+/// (bytes beyond `max_bytes` are kept for the next call; nothing is
+/// dropped); a pipe is polled, a file read directly.
 /// `Eof` at end of input (POSIX: also when the terminal hung up).
 pub fn read_input(w : World, max_bytes : Int, timeout_ms : Int) -> Result[InputChunk, String] {
   let _ = w
@@ -156,7 +160,8 @@ pub fn read_input(w : World, max_bytes : Int, timeout_ms : Int) -> Result[InputC
 /// off, so nothing typed after it appears can be echoed (Python `getpass`);
 /// print the newline after it yourself. The line is returned without its
 /// line ending. Line editing and Ctrl+C keep working.
-/// Echo comes back on every path: normal return, `Err`, EOF (`Err`
+/// Echo comes back on every path, and a read that fails mid-line discards
+/// the rest of the line: normal return, `Err`, EOF (`Err`
 /// "EOF" for an empty line ended by Ctrl+D / Ctrl+Z), and a termination
 /// signal (POSIX `SIGINT` / `SIGTERM` / `SIGHUP` / `SIGQUIT`, Windows console
 /// control events), which is then passed on to its previous handler (by
@@ -178,8 +183,8 @@ pub fn read_password(w : World, prompt : String) -> Result[String, String] {
   Ok(s)
 }
 
-/// Makes the terminal on standard stream `fd` interpret VT / ANSI escape
-/// sequences and returns whether it does. Windows console: sets
+/// Makes the terminal on output stream `fd` (`1` or `2`; `0` is always
+/// `false`) interpret VT / ANSI escape sequences and returns whether it does. Windows console: sets
 /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`false` on consoles without it,
 /// before Windows 10 1511); an MSYS2 pty is `true`. POSIX: `true` exactly
 /// when `fd` is a terminal.

@@ -115,15 +115,21 @@ int32_t pion_term_size(int32_t fd, int32_t *cols, int32_t *rows) {
 /* ---- Raw mode -------------------------------------------------------------
  * Windows raw mode is a property of the console input buffer: `fd` must be a
  * console, and the mode change applies to the console input (stdin). */
-static CRITICAL_SECTION g_cs;
+static CRITICAL_SECTION g_cs;      /* raw-mode state, password reads */
+static CRITICAL_SECTION g_read_cs; /* read_input's carry-over state */
 static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
-static DWORD g_saved_mode[3];
-static int g_saved_valid[3];
-static HANDLE g_saved_handle[3];
+/* The console input buffer has one mode whichever fd raw mode was asked
+ * through: it is saved once, by the first make_raw, and `g_raw_fds` records
+ * the fds that asked. restore through any of them puts it back once. */
+static int g_raw_active = 0;
+static unsigned g_raw_fds = 0;
+static DWORD g_saved_mode = 0;
+static HANDLE g_saved_handle = NULL;
 
 static BOOL CALLBACK init_cs(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&g_cs);
+    InitializeCriticalSection(&g_read_cs);
     return TRUE;
 }
 
@@ -145,11 +151,10 @@ static HANDLE console_input(char *err_buf, int32_t err_cap, const char *ctx) {
 static void restore_all_at_exit(void) {
     ensure_init();
     EnterCriticalSection(&g_cs);
-    for (int fd = 2; fd >= 0; fd--) {
-        if (g_saved_valid[fd]) {
-            (void)SetConsoleMode(g_saved_handle[fd], g_saved_mode[fd]);
-            g_saved_valid[fd] = 0;
-        }
+    if (g_raw_active) {
+        (void)SetConsoleMode(g_saved_handle, g_saved_mode);
+        g_raw_active = 0;
+        g_raw_fds = 0;
     }
     LeaveCriticalSection(&g_cs);
 }
@@ -167,7 +172,8 @@ int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
     HANDLE in = console_input(err_buf, err_cap, "make_raw");
     if (!in) return -1;
     EnterCriticalSection(&g_cs);
-    if (g_saved_valid[fd]) {
+    if (g_raw_active) {
+        g_raw_fds |= 1u << fd; /* the one console input is already raw */
         LeaveCriticalSection(&g_cs);
         return 0;
     }
@@ -187,9 +193,10 @@ int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
         return -1;
     }
     static int atexit_done = 0;
-    g_saved_mode[fd] = mode;
-    g_saved_handle[fd] = in;
-    g_saved_valid[fd] = 1;
+    g_saved_mode = mode;
+    g_saved_handle = in;
+    g_raw_active = 1;
+    g_raw_fds = 1u << fd;
     if (!atexit_done) {
         atexit_done = 1;
         (void)atexit(restore_all_at_exit);
@@ -206,12 +213,13 @@ int32_t pion_term_restore(int32_t fd, char *err_buf, int32_t err_cap) {
     }
     EnterCriticalSection(&g_cs);
     int32_t rc = 0;
-    if (g_saved_valid[fd]) {
-        if (!SetConsoleMode(g_saved_handle[fd], g_saved_mode[fd])) {
+    if (g_raw_active && (g_raw_fds & (1u << fd))) {
+        if (!SetConsoleMode(g_saved_handle, g_saved_mode)) {
             set_win_err(err_buf, err_cap, "restore: SetConsoleMode failed", GetLastError());
             rc = -1;
         } else {
-            g_saved_valid[fd] = 0;
+            g_raw_active = 0;
+            g_raw_fds = 0;
         }
     }
     LeaveCriticalSection(&g_cs);
@@ -220,11 +228,15 @@ int32_t pion_term_restore(int32_t fd, char *err_buf, int32_t err_cap) {
 
 /* ---- Raw reads --------------------------------------------------------------
  * Console: wait on the input handle, drop records that carry no character
- * (key-up, focus, mouse, window-size events) and ReadConsoleW the rest,
- * as UTF-8. UTF-8 bytes beyond max_bytes are kept for the next call.
+ * (key-up, focus, mouse, window-size events; Ctrl+Space / Ctrl+@ do carry
+ * NUL) and ReadConsoleW the rest, as UTF-8. UTF-8 bytes beyond max_bytes
+ * are kept for the next call (the buffer holds a whole read), and a high
+ * surrogate ending a read waits for its low half. All under g_read_cs.
  * Pipes poll PeekNamedPipe; files and other handles ReadFile directly. */
-static uint8_t g_pending[64];
+#define PION_TERM_WREAD 32
+static uint8_t g_pending[PION_TERM_WREAD * 3 + 8];
 static int g_pending_len = 0;
+static WCHAR g_high_surrogate = 0;
 
 static int64_t mono_ms(void) {
     return (int64_t)GetTickCount64();
@@ -238,6 +250,15 @@ static int32_t take_pending(uint8_t *buf, int32_t max_bytes) {
     return n;
 }
 
+static int is_char_record(const INPUT_RECORD *r) {
+    if (r->EventType != KEY_EVENT || !r->Event.KeyEvent.bKeyDown) return 0;
+    if (r->Event.KeyEvent.uChar.UnicodeChar != 0) return 1;
+    /* Ctrl+Space / Ctrl+@ produce NUL, a real key for a terminal UI. */
+    DWORD ctrl = LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED;
+    WORD vk = r->Event.KeyEvent.wVirtualKeyCode;
+    return (r->Event.KeyEvent.dwControlKeyState & ctrl) && (vk == VK_SPACE || vk == '2');
+}
+
 static int console_has_char(HANDLE in, char *err_buf, int32_t err_cap, int *error) {
     INPUT_RECORD recs[64];
     DWORD n = 0;
@@ -248,10 +269,7 @@ static int console_has_char(HANDLE in, char *err_buf, int32_t err_cap, int *erro
         return 0;
     }
     for (DWORD i = 0; i < n; i++) {
-        if (recs[i].EventType == KEY_EVENT && recs[i].Event.KeyEvent.bKeyDown &&
-            recs[i].Event.KeyEvent.uChar.UnicodeChar != 0) {
-            return 1;
-        }
+        if (is_char_record(&recs[i])) return 1;
     }
     /* Only non-character records: consume them so the handle resets. */
     if (n > 0) {
@@ -285,22 +303,31 @@ static int32_t read_console(HANDLE in, uint8_t *buf, int32_t max_bytes, int32_t 
             if (timeout_ms == 0) return -1;
             continue;
         }
-        WCHAR wbuf[32];
+        WCHAR wbuf[PION_TERM_WREAD + 1];
+        DWORD start = 0;
+        if (g_high_surrogate) {
+            wbuf[0] = g_high_surrogate;
+            g_high_surrogate = 0;
+            start = 1;
+        }
         DWORD got = 0;
-        if (!ReadConsoleW(in, wbuf, 32, &got, NULL)) {
+        if (!ReadConsoleW(in, wbuf + start, PION_TERM_WREAD, &got, NULL)) {
             set_win_err(err_buf, err_cap, "ReadConsoleW failed", GetLastError());
             return -2;
         }
+        got += start;
+        if (got > 0 && wbuf[got - 1] >= 0xD800 && wbuf[got - 1] <= 0xDBFF) {
+            g_high_surrogate = wbuf[--got]; /* its low half comes next */
+        }
         if (got == 0) continue;
-        char utf8[32 * 3 + 4];
+        char utf8[(PION_TERM_WREAD + 1) * 3 + 4];
         int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)got, utf8, (int)sizeof(utf8), NULL, NULL);
         if (n <= 0) continue;
         int32_t take = n < max_bytes ? n : max_bytes;
         memcpy(buf, utf8, (size_t)take);
         int rest = n - take;
         if (rest > 0) {
-            if (rest > (int)sizeof(g_pending)) rest = (int)sizeof(g_pending);
-            memcpy(g_pending, utf8 + take, (size_t)rest);
+            memcpy(g_pending, utf8 + take, (size_t)rest); /* rest < sizeof(g_pending) */
             g_pending_len = rest;
         }
         return take;
@@ -309,17 +336,30 @@ static int32_t read_console(HANDLE in, uint8_t *buf, int32_t max_bytes, int32_t 
 
 int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
                        char *err_buf, int32_t err_cap) {
+    ensure_init();
     if (!buf || max_bytes <= 0) {
         set_err(err_buf, err_cap, "max_bytes must be > 0");
         return -2;
     }
-    if (g_pending_len > 0) return take_pending(buf, max_bytes);
+    EnterCriticalSection(&g_read_cs);
+    int32_t r = 0;
+    if (g_pending_len > 0) {
+        r = take_pending(buf, max_bytes);
+        LeaveCriticalSection(&g_read_cs);
+        return r;
+    }
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     if (!in || in == INVALID_HANDLE_VALUE) {
+        LeaveCriticalSection(&g_read_cs);
         set_err(err_buf, err_cap, "stdin is closed");
         return -2;
     }
-    if (is_console(in)) return read_console(in, buf, max_bytes, timeout_ms, err_buf, err_cap);
+    if (is_console(in)) {
+        r = read_console(in, buf, max_bytes, timeout_ms, err_buf, err_cap);
+        LeaveCriticalSection(&g_read_cs);
+        return r;
+    }
+    LeaveCriticalSection(&g_read_cs);
     if (GetFileType(in) == FILE_TYPE_PIPE) {
         int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
         DWORD nap = 1;
@@ -413,10 +453,10 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     } else if (!SetConsoleMode(in, quiet)) {
         err = GetLastError();
         what = "read_password: SetConsoleMode failed";
-    } else {
+    } else if (InterlockedCompareExchange(&g_pw_event, -1, -1) == -1) {
         write_stderr_utf8(prompt); /* only now that echo is off */
     }
-    while (!what && !done) {
+    while (!what && !done && InterlockedCompareExchange(&g_pw_event, -1, -1) == -1) {
         if (len + 64 > cap) {
             if (cap >= 32768) {
                 what = "read_password: line longer than 32 Ki characters";
@@ -455,9 +495,10 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
         if (!done) len += got;
     }
     LONG ev = InterlockedCompareExchange(&g_pw_event, -1, -1);
-    /* Interrupted: drop pending input so a partial password never reaches
-     * the next reader of the console. */
-    if (ev != -1 || aborted) (void)FlushConsoleInputBuffer(in);
+    /* Interrupted or failed mid-line (too long, out of memory, read error):
+     * drop pending input so no part of a password reaches the next reader
+     * of the console. */
+    if (ev != -1 || aborted || (what && !done)) (void)FlushConsoleInputBuffer(in);
     (void)SetConsoleMode(in, mode);
     if (handler) SetConsoleCtrlHandler(on_pw_ctrl, FALSE);
     g_pw_in = NULL;
@@ -498,6 +539,9 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
 }
 
 int32_t pion_term_enable_vt(int32_t fd) {
+    /* Output streams only: on an input handle the same bit (0x0004) is
+     * ENABLE_ECHO_INPUT and would turn echo back on. */
+    if (fd != 1 && fd != 2) return 0;
     HANDLE h = fd_handle(fd);
     if (!h) return 0;
     DWORD mode = 0;

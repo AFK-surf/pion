@@ -6,6 +6,8 @@ extern "C" fn c_test_set_sigint_ignored(ignore : Int) -> Int = "pion_proc_test_s
 
 extern "C" fn c_test_job_limit_flags(h : Ptr) -> Int = "pion_proc_test_job_limit_flags"
 
+extern "C" fn c_test_getpgid() -> Int = "pion_proc_test_getpgid"
+
 fn is_windows() -> Bool {
   c_proc_is_windows() != 0
 }
@@ -973,4 +975,109 @@ test "windows Job Objects: kill-on-close + explicit breakaway only; a grandchild
   }
   debug_assert(eof, "the grandchild died with the job: its stdout pipe closed")
   c_proc_close(c.handle)
+}
+
+test "cwd and Stdio paths with an embedded NUL are rejected, never truncated" {
+  let win = is_windows()
+  let cmd = if win { ["cmd.exe", "/d", "/c", "exit /b 0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  // Truncated at the NUL these would be valid: the root directory, a file in it.
+  let root = if win { "C:\\" } else { "/" }
+  let bad = [
+    SpawnOptions::{ ..spawn_options(), cwd: root + "\u{0}pion-proc-missing" },
+    SpawnOptions::{ ..spawn_options(), stdout: Stdio::Null, stdin: Stdio::File(root + "\u{0}x") },
+    SpawnOptions::{ ..spawn_options(), stderr: Stdio::Append(root + "\u{0}y") },
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match exec_inherit_impl(cmd, bad[i]) {
+      Ok(_) => debug_assert(false, "exec_inherit must reject NUL (case " + i.to_string() + ")")
+      Err(e) => debug_assert(e.contains("NUL"), "NUL error: " + e)
+    }
+    match spawn_detached_impl(cmd, bad[i]) {
+      Ok(pid) => debug_assert(false, "spawn_detached must reject NUL (case " + i.to_string() + "), pid " + pid.to_string())
+      Err(e) => debug_assert(e.contains("NUL"), "NUL error: " + e)
+    }
+    i = i + 1
+  }
+  match child_spawn_impl(cmd, bad[0]) {
+    Ok(_) => debug_assert(false, "child_spawn must reject a NUL cwd")
+    Err(e) => debug_assert(e.contains("NUL"), "NUL cwd error: " + e)
+  }
+  match pty_spawn_impl(cmd, 80, 24, bad[0]) {
+    Ok(_) => debug_assert(false, "pty_spawn must reject a NUL cwd")
+    Err(e) => debug_assert(e.contains("NUL"), "NUL cwd error: " + e)
+  }
+}
+
+test "pid_terminate escalates with a negative grace and ends a SIGTERM-ignoring process" {
+  let win = is_windows()
+  // POSIX: the child ignores SIGTERM, so only SIGKILL ends it; a negative
+  // grace must not mean "wait forever".
+  let stubborn = if win {
+    ["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >NUL"]
+  } else {
+    ["/bin/sh", "-c", "trap '' TERM; echo ready; exec sleep 30"]
+  }
+  let c = match child_spawn_impl(stubborn, spawn_options()) {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, "spawn stubborn: " + e)
+      return
+    }
+  }
+  if !win {
+    // Only once the trap is in place is SIGTERM ignored.
+    let sb = StringBuilder()
+    let mut tries = 0
+    while !sb.to_string().contains("ready") && tries < 100 {
+      match read_stream_impl(c.handle, 0, 4096, 100) {
+        Ok(ReadChunk::Data(b)) => sb.write_string(b.to_string())
+        Ok(ReadChunk::Timeout) => ()
+        _ => break
+      }
+      tries = tries + 1
+    }
+    debug_assert(sb.to_string().contains("ready"), "stubborn child ready")
+  }
+  match pid_terminate_impl(c.pid, -1) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "pid_terminate(-1): " + e)
+  }
+  debug_assert(!pid_alive_impl(c.pid), "stubborn child gone")
+  match wait_impl(c.handle, 1) {
+    Ok(Some(ExitStatus::Signaled(sig))) => debug_assert(!win && sig == SIGKILL, "SIGKILL after SIGTERM was ignored, got " + sig.to_string())
+    Ok(Some(ExitStatus::Exited(code))) => debug_assert(win && code == 143, "TerminateProcess(143), got " + code.to_string())
+    _ => debug_assert(false, "wait after pid_terminate")
+  }
+  c_proc_close(c.handle)
+  if win {
+    // grace 0: one TerminateProcess, then a wait; no second signal racing
+    // the teardown.
+    let c2 = match child_spawn_impl(stubborn, spawn_options()) {
+      Ok(c) => c
+      Err(e) => {
+        debug_assert(false, "spawn stubborn 2: " + e)
+        return
+      }
+    }
+    match pid_terminate_impl(c2.pid, 0) {
+      Ok(_) => ()
+      Err(e) => debug_assert(false, "pid_terminate(0) on Windows: " + e)
+    }
+    let _ = wait_impl(c2.handle, 1)
+    c_proc_close(c2.handle)
+  }
+}
+
+test "a failed exec_replace with new_process_group leaves the process group as it was" {
+  if is_windows() {
+    return
+  }
+  let before = c_test_getpgid()
+  // /etc/hosts resolves (it has a slash) but execve fails after setpgid.
+  match exec_replace_impl(["/etc/hosts"], SpawnOptions::{ ..spawn_options(), new_process_group: true }) {
+    Ok(_) => debug_assert(false, "exec of a non-executable file must fail")
+    Err(e) => debug_assert(e.length() > 0, "exec error")
+  }
+  debug_assert(c_test_getpgid() == before, "process group restored: " + before.to_string() + " -> " + c_test_getpgid().to_string())
 }

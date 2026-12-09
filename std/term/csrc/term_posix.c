@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -59,22 +60,44 @@ int32_t pion_term_size(int32_t fd, int32_t *cols, int32_t *rows) {
 }
 
 /* ---- Raw mode -------------------------------------------------------------
- * The original termios of each standard fd is saved on the first make_raw
- * and put back by restore (idempotent) and, as a last resort, at exit. */
+ * The original termios is saved per terminal device, not per fd number:
+ * fd 0/1/2 usually share one tty, and saving it again through a second fd
+ * would record the raw state as "original". make_raw on any fd of an
+ * already-raw terminal only records that fd; restore on any of them puts
+ * the terminal back and forgets it (idempotent); normal exit restores
+ * every terminal still raw (atexit). */
+typedef struct {
+    int used;
+    int fd;          /* an fd it was made raw through, for tcsetattr */
+    dev_t rdev;      /* the terminal device */
+    unsigned fds;    /* bit i: made raw through fd i */
+    struct termios saved;
+} RawTerm;
+
 static pthread_mutex_t g_raw_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct termios g_saved[3];
-static int g_saved_valid[3];
+static RawTerm g_raw[3];
 static int g_atexit_done = 0;
 
 static void restore_all_at_exit(void) {
     pthread_mutex_lock(&g_raw_mu);
-    for (int fd = 2; fd >= 0; fd--) {
-        if (g_saved_valid[fd]) {
-            (void)tcsetattr(fd, TCSANOW, &g_saved[fd]);
-            g_saved_valid[fd] = 0;
+    for (int i = 0; i < 3; i++) {
+        if (g_raw[i].used) {
+            (void)tcsetattr(g_raw[i].fd, TCSANOW, &g_raw[i].saved);
+            g_raw[i].used = 0;
         }
     }
     pthread_mutex_unlock(&g_raw_mu);
+}
+
+/* The slot of `fd`'s terminal, or -1. *rdev receives its device id. */
+static int raw_slot(int fd, dev_t *rdev) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -2;
+    *rdev = st.st_rdev;
+    for (int i = 0; i < 3; i++) {
+        if (g_raw[i].used && g_raw[i].rdev == st.st_rdev) return i;
+    }
+    return -1;
 }
 
 int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
@@ -83,15 +106,24 @@ int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
         return -1;
     }
     pthread_mutex_lock(&g_raw_mu);
-    if (g_saved_valid[fd]) {
-        pthread_mutex_unlock(&g_raw_mu);
-        return 0;
-    }
     struct termios t;
     if (tcgetattr(fd, &t) != 0) {
         int e = errno;
         pthread_mutex_unlock(&g_raw_mu);
         set_errno_err(err_buf, err_cap, "make_raw: tcgetattr failed (not a terminal?)", e);
+        return -1;
+    }
+    dev_t rdev = 0;
+    int slot = raw_slot(fd, &rdev);
+    if (slot >= 0) {
+        g_raw[slot].fds |= 1u << fd; /* same terminal, already raw */
+        pthread_mutex_unlock(&g_raw_mu);
+        return 0;
+    }
+    if (slot == -2) {
+        int e = errno;
+        pthread_mutex_unlock(&g_raw_mu);
+        set_errno_err(err_buf, err_cap, "make_raw: fstat failed", e);
         return -1;
     }
     struct termios raw = t;
@@ -109,8 +141,16 @@ int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
         set_errno_err(err_buf, err_cap, "make_raw: tcsetattr failed", e);
         return -1;
     }
-    g_saved[fd] = t;
-    g_saved_valid[fd] = 1;
+    for (int i = 0; i < 3; i++) {
+        if (!g_raw[i].used) {
+            g_raw[i].used = 1;
+            g_raw[i].fd = fd;
+            g_raw[i].rdev = rdev;
+            g_raw[i].fds = 1u << fd;
+            g_raw[i].saved = t;
+            break;
+        }
+    }
     if (!g_atexit_done) {
         g_atexit_done = 1;
         (void)atexit(restore_all_at_exit);
@@ -126,12 +166,16 @@ int32_t pion_term_restore(int32_t fd, char *err_buf, int32_t err_cap) {
     }
     pthread_mutex_lock(&g_raw_mu);
     int rc = 0;
-    if (g_saved_valid[fd]) {
-        if (tcsetattr(fd, TCSANOW, &g_saved[fd]) != 0) {
+    int slot = -1;
+    for (int i = 0; i < 3; i++) {
+        if (g_raw[i].used && (g_raw[i].fds & (1u << fd))) slot = i;
+    }
+    if (slot >= 0) {
+        if (tcsetattr(g_raw[slot].fd, TCSANOW, &g_raw[slot].saved) != 0) {
             set_errno_err(err_buf, err_cap, "restore: tcsetattr failed", errno);
             rc = -1;
         } else {
-            g_saved_valid[fd] = 0;
+            g_raw[slot].used = 0;
         }
     }
     pthread_mutex_unlock(&g_raw_mu);
@@ -280,10 +324,12 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     int done = 0, eof = 0;
     if (!out) {
         what = "read_password: out of memory";
+    } else if (g_pw_sig != 0) {
+        /* A signal arrived before echo went off: no prompt, no read. */
     } else if (tcsetattr(0, TCSANOW, &quiet) != 0) {
         err = errno;
         what = "read_password: tcsetattr failed";
-    } else if (prompt && prompt[0] != '\0') {
+    } else if (prompt && prompt[0] != '\0' && g_pw_sig == 0) {
         /* Only now that echo is off: keys typed after seeing the prompt
          * can no longer be echoed. */
         size_t left = strlen(prompt);
@@ -347,9 +393,10 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
         }
         out[len++] = c;
     }
-    /* Interrupted: TCSAFLUSH also discards a half-typed line, so a partial
-     * password never reaches the next reader of the terminal. */
-    (void)tcsetattr(0, g_pw_sig != 0 ? TCSAFLUSH : TCSANOW, &t);
+    /* Interrupted or failed mid-line (too long, out of memory, read
+     * error): TCSAFLUSH also discards what is left of the line, so no part
+     * of a password reaches the next reader of the terminal. */
+    (void)tcsetattr(0, (g_pw_sig != 0 || (what && !done)) ? TCSAFLUSH : TCSANOW, &t);
     for (int i = 0; i < 4; i++) {
         if (replaced[i]) (void)sigaction(sigs[i], &old[i], NULL);
     }
@@ -382,8 +429,8 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
 }
 
 /* POSIX terminals interpret VT sequences natively: VT output is "on"
- * exactly when `fd` is a terminal. */
+ * exactly when output stream `fd` (1 or 2) is a terminal. */
 int32_t pion_term_enable_vt(int32_t fd) {
-    return pion_term_isatty(fd);
+    return (fd == 1 || fd == 2) ? pion_term_isatty(fd) : 0;
 }
 

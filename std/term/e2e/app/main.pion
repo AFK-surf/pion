@@ -126,12 +126,70 @@ fn check_raw(w : World) -> Unit {
     let _ = expect(w, s, "IN" + i.to_string() + "=" + hex(keys[i].to_bytes()))
     i = i + 1
   }
-  let raw_part = between(expect(w, s, "RAW-OFF"), "RAW-ON", "RAW-OFF")
+  let _ = expect(w, s, "PASTE?")
+  send(w, s, paste_text())
+  let _ = expect(w, s, "PASTE=1")
+  let raw_part = between(expect(w, s, "RAW-OFF"), "RAW-ON", "PASTE?")
   check(!raw_part.contains("%") && !raw_part.contains("}") && !raw_part.contains("^C"), "no echo in raw mode: " + raw_part)
   send(w, s, "e%ho}\r")
   let out = finish(w, s)
   check(out.contains("LINE=" + hex("e%ho}".to_bytes())), "cooked line after restore: " + out)
   check(between(out, "RAW-OFF", "LINE=").contains("e%ho}"), "echo is back after restore: " + out)
+}
+
+fn paste_text() -> String {
+  // 40 three-byte characters: 120 UTF-8 bytes, more than one console read.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 40 {
+    sb.write_string("中")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// stty -a tokens: echo and icanon are on (not "-echo" / "-icanon").
+fn cooked(stty : String) -> Bool {
+  let toks = stty.replace("\n", " ").replace("\t", " ").replace(";", " ").split(" ")
+  let mut echo = false
+  let mut icanon = false
+  let mut i = 0
+  while i < toks.length() {
+    if toks[i] == "echo" {
+      echo = true
+    }
+    if toks[i] == "icanon" {
+      icanon = true
+    }
+    if toks[i] == "-echo" || toks[i] == "-icanon" {
+      return false
+    }
+    i = i + 1
+  }
+  echo && icanon
+}
+
+// fd 0/1/2 share one terminal: make_raw through two of them, in both orders,
+// must leave it cooked once the program restores (or just exits). `stty -a`
+// runs on the same terminal after the program is gone.
+fn check_raw_shared(w : World) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let cases = ["exit-without-restore", "restore-both"]
+  let mut i = 0
+  while i < cases.length() {
+    let s = match proc::pty_spawn(w, ["/bin/sh", "-c", "\"$0\" raw-twice " + cases[i] + "; echo STTY-BEGIN; stty -a; echo STTY-END", self_exe(w)], 80, 24, proc::spawn_options()) {
+      Ok(p) => Session::{ pty: p, out: StringBuilder() }
+      Err(e) => panic("pty_spawn raw-twice: " + e)
+    }
+    let out = expect(w, s, "STTY-END")
+    let _ = proc::pty_wait(w, s.pty)
+    proc::pty_close(w, s.pty)
+    check(out.contains("RAW-TWICE-OK"), "raw-twice " + cases[i] + " ran: " + out)
+    check(cooked(between(out, "STTY-BEGIN", "STTY-END")), "terminal cooked after raw-twice " + cases[i] + ":\n" + out)
+    i = i + 1
+  }
 }
 
 fn check_password(w : World) -> Unit {
@@ -212,6 +270,7 @@ pub fn main(w : World) -> Int {
   if mode == "drive" {
     check_size(w)
     check_raw(w)
+    check_raw_shared(w)
     check_password(w)
     check_vt_color(w)
     io_println(w, "std_term_e2e ok")
@@ -227,6 +286,9 @@ pub fn main(w : World) -> Int {
   if mode == "raw-child" {
     check(term::make_raw(w, 0) is Ok(_), "make_raw")
     check(term::make_raw(w, 0) is Ok(_), "make_raw twice is a no-op")
+    // fd 0 is an input stream: no VT output there, and (Windows) the same
+    // mode bit is ENABLE_ECHO_INPUT, which must stay off in raw mode.
+    check(!term::enable_vt_output(w, 0), "enable_vt_output(0) is false")
     io_println(w, "RAW-ON")
     let mut n = 0
     while n < 4 {
@@ -240,11 +302,42 @@ pub fn main(w : World) -> Int {
         Err(e) => panic("read_input: " + e)
       }
     }
+    // A paste larger than one console read, consumed 5 bytes at a time:
+    // nothing may be dropped between reads.
+    io_println(w, "PASTE?")
+    let want = paste_text().to_bytes().length()
+    let got = StringBuilder()
+    let mut total = 0
+    while total < want {
+      match term::read_input(w, 5, 20000) {
+        Ok(term::InputChunk::Data(b)) => {
+          got.write_string(b.to_string())
+          total = total + b.length()
+        }
+        _ => panic("paste read ended early after " + total.to_string() + " bytes")
+      }
+    }
+    io_println(w, "PASTE=" + bool01(got.to_string() == paste_text()))
     check(term::restore(w, 0) is Ok(_), "restore")
     check(term::restore(w, 0) is Ok(_), "restore twice is a no-op")
     io_println(w, "RAW-OFF")
     io_println(w, "LINE=" + read_line_hex(w))
     io_println(w, "CHILD-DONE")
+    return 0
+  }
+  if mode == "raw-twice" {
+    if args[2] == "exit-without-restore" {
+      // make_raw(1) then (0); exit: the exit-time restore must put back the
+      // cooked state saved by the first call, not the raw state.
+      check(term::make_raw(w, 1) is Ok(_), "make_raw(1)")
+      check(term::make_raw(w, 0) is Ok(_), "make_raw(0)")
+    } else {
+      check(term::make_raw(w, 0) is Ok(_), "make_raw(0)")
+      check(term::make_raw(w, 1) is Ok(_), "make_raw(1)")
+      check(term::restore(w, 0) is Ok(_), "restore(0)")
+      check(term::restore(w, 1) is Ok(_), "restore(1)")
+    }
+    io_print(w, "RAW-TWICE-OK\r\n")
     return 0
   }
   if mode == "pw-child" {
@@ -276,6 +369,7 @@ pub fn main(w : World) -> Int {
     let vt = term::enable_vt_output(w, 1)
     let ttys = bool01(term::is_terminal(w, 0)) + bool01(term::is_terminal(w, 1)) + bool01(term::is_terminal(w, 2))
     let color = term::color_enabled_for(w, 1)
+    check(!term::enable_vt_output(w, 0), "no VT output on fd 0")
     io_println(w, "VT=" + bool01(vt) + " TTY=" + ttys + " COLOR=" + bool01(color) + " SIZE=" + size_str(term::size(w, 1)))
     io_println(w, "CHILD-DONE")
     return 0

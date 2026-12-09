@@ -104,6 +104,33 @@ static WCHAR *utf8_to_wide(const char *s) {
     return w;
 }
 
+/* Strict UTF-8 -> UTF-16 (NULL on invalid UTF-8 or OOM), for paths. */
+static WCHAR *utf8_to_wide_strict(const char *s) {
+    if (!s) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+    if (n <= 0) return NULL;
+    WCHAR *w = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, n) != n) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+/* `cwd` ("" = inherit) as UTF-16 through the strict conversion. 0 with
+ * err_buf set when it is not valid UTF-8. */
+static int cwd_to_wide(const char *cwd, WCHAR **out, char *err_buf, int32_t err_cap) {
+    *out = NULL;
+    if (!cwd || cwd[0] == '\0') return 1;
+    *out = utf8_to_wide_strict(cwd);
+    if (!*out) {
+        set_err(err_buf, err_cap, "cwd is not valid UTF-8");
+        return 0;
+    }
+    return 1;
+}
+
 static void *slot_register(PionProc *p) {
     ensure_init();
     EnterCriticalSection(&g_table_cs);
@@ -693,7 +720,11 @@ void *pion_proc_spawn(
         return NULL;
     }
 
-    WCHAR *wcwd = (cwd && cwd[0] != '\0') ? utf8_to_wide(cwd) : NULL;
+    WCHAR *wcwd = NULL;
+    if (!cwd_to_wide(cwd, &wcwd, err_buf, err_cap)) {
+        free(app_name); free(cmd_line); free(env_block);
+        return NULL;
+    }
 
     SECURITY_ATTRIBUTES sa_inh;
     memset(&sa_inh, 0, sizeof(sa_inh));
@@ -795,20 +826,6 @@ void *pion_proc_spawn(
 #define PION_STDIO_NULL 1
 #define PION_STDIO_FILE 2
 #define PION_STDIO_APPEND 3
-
-/* Strict UTF-8 -> UTF-16 (NULL on invalid UTF-8 or OOM), for paths. */
-static WCHAR *utf8_to_wide_strict(const char *s) {
-    if (!s) return NULL;
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
-    if (n <= 0) return NULL;
-    WCHAR *w = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
-    if (!w) return NULL;
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, n) != n) {
-        free(w);
-        return NULL;
-    }
-    return w;
-}
 
 static char *wide_to_utf8(const WCHAR *w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -922,7 +939,12 @@ static int win_launch(
         for (int i = 0; i < 3; i++) if (std_h[i]) CloseHandle(std_h[i]);
         return 0;
     }
-    WCHAR *wcwd = (cwd && cwd[0] != '\0') ? utf8_to_wide(cwd) : NULL;
+    WCHAR *wcwd = NULL;
+    if (!cwd_to_wide(cwd, &wcwd, err_buf, err_cap)) {
+        for (int i = 0; i < 3; i++) if (std_h[i]) CloseHandle(std_h[i]);
+        free(app_name); free(cmd_line); free(env_block);
+        return 0;
+    }
 
     HANDLE inherit_list[3];
     DWORD n_inherit = 0;
@@ -1099,7 +1121,11 @@ void *pion_proc_pty_spawn(
         return NULL;
     }
 
-    WCHAR *wcwd = (cwd && cwd[0] != '\0') ? utf8_to_wide(cwd) : NULL;
+    WCHAR *wcwd = NULL;
+    if (!cwd_to_wide(cwd, &wcwd, err_buf, err_cap)) {
+        free(app_name); free(cmd_line); free(env_block);
+        return NULL;
+    }
 
     HANDLE pty_in_rd = NULL, pty_in_wr = NULL;
     HANDLE pty_out_rd = NULL, pty_out_wr = NULL;
@@ -1606,7 +1632,7 @@ int32_t pion_proc_pid_signal(int32_t pid, int32_t sig, char *err_buf, int32_t er
  * open somewhere is dead. */
 int32_t pion_proc_pid_alive(int32_t pid) {
     if (pid <= 0) return 0;
-    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
     if (!h) return GetLastError() == ERROR_ACCESS_DENIED ? 1 : 0;
     DWORD w = WaitForSingleObject(h, 0);
     CloseHandle(h);
@@ -1618,14 +1644,33 @@ int32_t pion_proc_pid_wait_exit(int32_t pid, int32_t timeout_ms, char *err_buf, 
         set_err(err_buf, err_cap, "pid must be > 0");
         return -1;
     }
+    /* Same contract as POSIX: gone -> 1, a 0 ms timeout only checks. */
+    if (!pion_proc_pid_alive(pid)) return 1;
+    if (timeout_ms == 0) return 0;
     HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
     if (!h) {
         DWORD e = GetLastError();
-        if (e == ERROR_INVALID_PARAMETER) return 1; /* no such process */
-        char ctx[64];
-        snprintf(ctx, sizeof(ctx), "OpenProcess(%d) failed", (int)pid);
-        set_win_err(err_buf, err_cap, ctx, e);
-        return -1;
+        if (e == ERROR_INVALID_PARAMETER) return 1; /* exited meanwhile */
+        if (e != ERROR_ACCESS_DENIED) {
+            char ctx[64];
+            snprintf(ctx, sizeof(ctx), "OpenProcess(%d) failed", (int)pid);
+            set_win_err(err_buf, err_cap, ctx, e);
+            return -1;
+        }
+        /* Not ours to wait on (e.g. a protected process): poll its
+         * existence, as POSIX does without a kernel notification. */
+        ULONGLONG deadline = GetTickCount64() + (ULONGLONG)(timeout_ms > 0 ? timeout_ms : 0);
+        DWORD nap = 1;
+        for (;;) {
+            if (timeout_ms > 0) {
+                ULONGLONG now = GetTickCount64();
+                if (now >= deadline) return 0;
+                if ((ULONGLONG)nap > deadline - now) nap = (DWORD)(deadline - now);
+            }
+            Sleep(nap);
+            if (!pion_proc_pid_alive(pid)) return 1;
+            if (nap < 20) nap *= 2;
+        }
     }
     DWORD w = WaitForSingleObject(h, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
     DWORD e = GetLastError();
@@ -1734,6 +1779,12 @@ int32_t pion_proc_test_job_limit_flags(void *h) {
     }
     proc_release(p);
     return out;
+}
+
+/* Test hook (not part of the Pion API): POSIX only (-1 here). */
+int32_t pion_proc_test_close_fd(int32_t fd) {
+    (void)fd;
+    return -1;
 }
 
 /* Test hook (not part of the Pion API): no process groups to report. */
