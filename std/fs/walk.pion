@@ -1,0 +1,219 @@
+///| std/fs recursive walk (Go `filepath.WalkDir`): pre-order, entries of each
+///| directory in byte-wise name order, symlinks not followed by default,
+///| subtrees skippable. `Walker` holds only the open path (one sorted listing
+///| per level), never the whole tree.
+
+/// Walk options: `follow_symlinks` descends into symlinked directories
+/// (entries then report the target's kind; a directory already on the current
+/// path — a symlink loop — is returned but not entered); `max_depth` limits
+/// descent (`0` = the root only, `< 0` = unlimited).
+pub struct WalkOptions {
+  pub follow_symlinks : Bool
+  pub max_depth : Int
+}
+
+/// Not following symlinks, unlimited depth.
+pub fn walk_options() -> WalkOptions {
+  WalkOptions::{ follow_symlinks: false, max_depth: -1 }
+}
+
+/// One visited path: `path` is `root` joined with the names below it, `name`
+/// its last component, `depth` `0` for the root.
+pub struct WalkEntry {
+  pub path : String
+  pub name : String
+  pub kind : FileKind
+  pub depth : Int
+}
+
+struct WalkFrame {
+  dir : String
+  entries : Array[DirEntry]
+  mut idx : Int
+  depth : Int
+  ancestors : Array[String]
+}
+
+/// Lazy walk state (see `walker`).
+pub struct Walker {
+  root : String
+  opts : WalkOptions
+  stack : Array[WalkFrame]
+  mut started : Bool
+  mut has_pending : Bool
+  mut pending_dir : String
+  mut pending_depth : Int
+  mut pending_ancestors : Array[String]
+}
+
+/// A walker over `root` (nothing is read until `walk_next`).
+pub fn walker(w : World, root : String, opts : WalkOptions) -> Walker {
+  let _ = w
+  walker_impl(root, opts)
+}
+
+fn walker_impl(root : String, opts : WalkOptions) -> Walker {
+  Walker::{
+    root,
+    opts,
+    stack: [],
+    started: false,
+    has_pending: false,
+    pending_dir: "",
+    pending_depth: 0,
+    pending_ancestors: [],
+  }
+}
+
+/// The next entry in pre-order (the root first), or `None` when done. When
+/// the returned entry is a directory, the following call descends into it
+/// unless `walk_skip_dir` was called. A directory that cannot be listed is
+/// returned as `Err` once (with the OS text) and the walk then continues
+/// with its next sibling; a root that does not exist is `Err`.
+pub fn walk_next(w : World, wk : Walker) -> Result[Option[WalkEntry], String] {
+  let _ = w
+  walk_next_impl(wk)
+}
+
+/// Do not descend into the directory `walk_next` just returned.
+pub fn walk_skip_dir(wk : Walker) -> Unit {
+  wk.has_pending = false
+}
+
+/// The whole walk as one array (stops at the first `Err`).
+pub fn walk(w : World, root : String, opts : WalkOptions) -> Result[Array[WalkEntry], String] {
+  let _ = w
+  walk_impl(root, opts)
+}
+
+fn walk_impl(root : String, opts : WalkOptions) -> Result[Array[WalkEntry], String] {
+  let wk = walker_impl(root, opts)
+  let out : Array[WalkEntry] = []
+  while true {
+    match walk_next_impl(wk) {
+      Ok(Some(e)) => out.push(e)
+      Ok(None) => break
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(out)
+}
+
+fn base_name(path : String) -> String {
+  let b = path.to_bytes()
+  let mut end = b.length()
+  while end > 1 && (b[end - 1].to_int() == 47 || (is_windows() && b[end - 1].to_int() == 92)) {
+    end = end - 1
+  }
+  let mut start = end
+  while start > 0 && b[start - 1].to_int() != 47 && !(is_windows() && b[start - 1].to_int() == 92) {
+    start = start - 1
+  }
+  b.view(start, end).to_string()
+}
+
+/// `dev:ino`, or `""` when the platform could not tell (Windows directory
+/// data only), so unknown ids never look like a loop.
+fn file_id(m : Metadata) -> String {
+  if m.dev == 0L && m.ino == 0L {
+    return ""
+  }
+  m.dev.to_string() + ":" + m.ino.to_string()
+}
+
+fn with_id(ancestors : Array[String], id : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < ancestors.length() {
+    out.push(ancestors[i])
+    i = i + 1
+  }
+  out.push(id)
+  out
+}
+
+fn contains_id(ancestors : Array[String], id : String) -> Bool {
+  let mut i = 0
+  while i < ancestors.length() {
+    if ancestors[i] == id {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn is_dir_kind(k : FileKind) -> Bool {
+  match k {
+    Dir => true
+    _ => false
+  }
+}
+
+/// Visits `path` (already known to be `kind` without following links):
+/// resolves symlinks when following, and arms descent for a directory.
+fn visit(wk : Walker, path : String, name : String, kind : FileKind, depth : Int, ancestors : Array[String]) -> WalkEntry {
+  let mut k = kind
+  let mut id = ""
+  let is_link = match kind {
+    Symlink => true
+    _ => false
+  }
+  if wk.opts.follow_symlinks && (is_link || is_dir_kind(kind)) {
+    // The target's identity (for a real directory `stat` == `lstat`); a
+    // dangling link stays `Symlink`.
+    match stat_raw(path, true).1 {
+      Ok(m) => {
+        k = m.kind
+        id = file_id(m)
+      }
+      Err(_) => ()
+    }
+  }
+  if is_dir_kind(k) && (wk.opts.max_depth < 0 || depth < wk.opts.max_depth) {
+    if !(wk.opts.follow_symlinks && id != "" && contains_id(ancestors, id)) {
+      wk.has_pending = true
+      wk.pending_dir = path
+      wk.pending_depth = depth
+      wk.pending_ancestors = if id == "" { ancestors } else { with_id(ancestors, id) }
+    }
+  }
+  WalkEntry::{ path, name, kind: k, depth }
+}
+
+fn walk_next_impl(wk : Walker) -> Result[Option[WalkEntry], String] {
+  if !wk.started {
+    wk.started = true
+    let st = stat_raw(wk.root, wk.opts.follow_symlinks)
+    match st.1 {
+      Ok(m) => return Ok(Some(visit(wk, wk.root, base_name(wk.root), m.kind, 0, [])))
+      Err(e) => return Err(e)
+    }
+  }
+  if wk.has_pending {
+    wk.has_pending = false
+    match read_dir_impl(wk.pending_dir) {
+      Ok(entries) => {
+        wk.stack.push(WalkFrame::{
+          dir: wk.pending_dir,
+          entries,
+          idx: 0,
+          depth: wk.pending_depth + 1,
+          ancestors: wk.pending_ancestors,
+        })
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  while wk.stack.length() > 0 {
+    let fr = wk.stack[wk.stack.length() - 1]
+    if fr.idx >= fr.entries.length() {
+      let _ = wk.stack.pop()
+      continue
+    }
+    let de = fr.entries[fr.idx]
+    fr.idx = fr.idx + 1
+    return Ok(Some(visit(wk, join(fr.dir, de.name), de.name, de.kind, fr.depth, fr.ancestors)))
+  }
+  Ok(None)
+}

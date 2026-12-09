@@ -1,0 +1,126 @@
+///| std/fs line reader: Go `bufio.Scanner` with `ScanLines` over a `File`,
+///| in pure Pion. Memory stays bounded by `max_line` plus one 64 KiB chunk,
+///| whatever the file size.
+
+/// Buffered line-by-line reader over a `File` (see `line_reader`).
+pub struct LineReader {
+  file : File
+  max_line : Int
+  mut buf : Bytes
+  mut pos : Int
+  mut len : Int
+  mut scanned : Int
+  mut eof : Bool
+  mut failed : String
+}
+
+/// One `read_line` result.
+pub enum Line {
+  Text(String)
+  Eof
+}
+
+/// A reader of `f` from its current offset that yields lines of at most
+/// `max_line` bytes (terminator excluded; `max_line <= 0` means 1 MiB).
+pub fn line_reader(f : File, max_line : Int) -> LineReader {
+  let cap = if max_line <= 0 { 1048576 } else { max_line }
+  LineReader::{ file: f, max_line: cap, buf: Bytes::new(CHUNK), pos: 0, len: 0, scanned: 0, eof: false, failed: "" }
+}
+
+/// The next line without its `\n` or `\r\n` terminator. A last line with no
+/// terminator is returned as is; afterwards (and for an empty file) `Eof`.
+/// A line longer than `max_line` is `Err`, and so is every later call (the
+/// reader stops, like `bufio.Scanner`). Lines are decoded as UTF-8.
+pub fn read_line(w : World, r : LineReader) -> Result[Line, String] {
+  let _ = w
+  read_line_impl(r)
+}
+
+fn strip_cr(b : Bytes, start : Int, end : Int) -> Int {
+  if end > start && b[end - 1].to_int() == 13 {
+    end - 1
+  } else {
+    end
+  }
+}
+
+fn too_long(r : LineReader) -> Result[Line, String] {
+  r.failed = "read_line: line longer than " + r.max_line.to_string() + " bytes: " + r.file.path
+  Err(r.failed)
+}
+
+fn read_line_impl(r : LineReader) -> Result[Line, String] {
+  if r.failed != "" {
+    return Err(r.failed)
+  }
+  while true {
+    let b = r.buf
+    let mut i = r.scanned
+    while i < r.len {
+      if b[i].to_int() == 10 {
+        let end = strip_cr(b, r.pos, i)
+        if end - r.pos > r.max_line {
+          return too_long(r)
+        }
+        let line = b.view(r.pos, end).to_string()
+        r.pos = i + 1
+        r.scanned = r.pos
+        return Ok(Line::Text(line))
+      }
+      i = i + 1
+    }
+    r.scanned = r.len
+    if r.eof {
+      if r.pos >= r.len {
+        return Ok(Line::Eof)
+      }
+      let end = strip_cr(b, r.pos, r.len)
+      if end - r.pos > r.max_line {
+        return too_long(r)
+      }
+      let line = b.view(r.pos, end).to_string()
+      r.pos = r.len
+      r.scanned = r.len
+      return Ok(Line::Text(line))
+    }
+    // No terminator yet: a pending line already past max_line + `\r` fails now.
+    if r.len - r.pos > r.max_line + 1 {
+      return too_long(r)
+    }
+    refill(r)?
+  }
+  Ok(Line::Eof)
+}
+
+/// Moves the unread bytes to the front, grows the buffer when full, and
+/// reads one more chunk (setting `eof` at end of file).
+fn refill(r : LineReader) -> Result[Unit, String] {
+  let pending = r.len - r.pos
+  let cur = r.buf
+  let mut dst = cur
+  // Reuse the buffer (compacting it) while at least half a chunk is free;
+  // grow only for a pending line longer than that.
+  if cur.length() - pending < CHUNK / 2 {
+    dst = Bytes::new(pending + CHUNK)
+  }
+  if pending > 0 && (r.pos > 0 || !physical_equal(dst, cur)) {
+    cur.blit_to(dst, r.pos, 0, pending)
+  }
+  r.buf = dst
+  r.scanned = r.scanned - r.pos
+  r.pos = 0
+  r.len = pending
+  let room = dst.length() - pending
+  let err_buf = new_err_buf()
+  let n = c_fs_read(r.file.handle, ptr_offset(bytes_data_ptr(dst), pending.to_int64()), room, err_buf, ERR_BUF_CAP)
+  if n < 0 {
+    return Err(take_err(err_buf))
+  }
+  ptr_free(err_buf)
+  if n == 0 {
+    r.eof = true
+  } else {
+    r.len = pending + n
+  }
+  Ok(())
+}

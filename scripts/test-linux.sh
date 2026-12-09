@@ -60,6 +60,11 @@ if [ "${1:-}" = "--group" ]; then
       echo "pionc_linux test --json std/os -> $OS_JSON"
       printf '%s' "$OS_JSON" | grep -q '"ok":true'
       printf '%s' "$OS_JSON" | grep -q '"failed":0'
+      # std/fs: file handles, metadata, rm -rf, walk, copy, temp files, locks (c_sources, real `as`).
+      FS_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/fs")"
+      echo "pionc_linux test --json std/fs -> $FS_JSON"
+      printf '%s' "$FS_JSON" | grep -q '"ok":true'
+      printf '%s' "$FS_JSON" | grep -q '"failed":0'
       echo "[SUMMARY] std_tests (text_stats, std/*, http_event_server): OK"
       ;;
     standalone_e2e)
@@ -607,7 +612,7 @@ if [ "$HTTP_OUT" != "$(printf 'http in-process ok\nhttp_request ok: 200 text/pla
 fi
 
 FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std/json" "$ROOT_DIR/std/http" \
-  "$ROOT_DIR/std/net" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/std/regex" "$ROOT_DIR/std/proc" "$ROOT_DIR/std/os" "$ROOT_DIR/std/os/e2e/app" "$ROOT_DIR/std/tls" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
+  "$ROOT_DIR/std/net" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/std/regex" "$ROOT_DIR/std/proc" "$ROOT_DIR/std/os" "$ROOT_DIR/std/os/e2e/app" "$ROOT_DIR/std/fs" "$ROOT_DIR/std/fs/e2e/app" "$ROOT_DIR/std/tls" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
   "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
   "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station")"
 echo "pionc_linux fmt --check --json -> $FMT_JSON"
@@ -829,6 +834,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p27c2_float_uint_fixedarray/run_e2e.sh
 PATH="$ORIG_PATH" sh "$ROOT_DIR/std/proc/e2e/run_e2e.sh" "$PIONC"
 # std/os + std/proc inherit mode (UTF-8 argv/env, binary stdin, PTY isatty, signals, exec_inherit).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/std/os/e2e/run_e2e.sh" "$PIONC"
+# std/fs: rm -rf / cp -r / find over links, streaming hash, cross-process locks.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/std/fs/e2e/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p101_map_init_arg_order/run_e2e.sh" "$PIONC"
 # P26-A: native link (c_sources .c/.cc invoke system cc/c++ which need real `as`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/native_link/run_e2e.sh" "$PIONC"

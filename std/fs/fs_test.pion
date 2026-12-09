@@ -1,0 +1,526 @@
+///| std/fs in-process tests (POSIX + Windows). `test` blocks have no `World`,
+///| so they drive the `*_impl` / C layer; symlink, mode and sparse-file
+///| fixtures come from `csrc/fs_test_*.c` (`[link.test.<os>]`). Cross-process
+///| cases (two processes racing for a lock, a killed lock holder) and the
+///| `rm -rf` / `cp -r` / `find` tools run in `std/fs/e2e/run_e2e.sh`.
+
+extern "C" fn c_test_symlink(target : Ptr, link : Ptr, is_dir : Int) -> Int = "pion_fs_test_symlink"
+
+extern "C" fn c_test_chmod(path : Ptr, mode : Int) -> Int = "pion_fs_test_chmod"
+
+extern "C" fn c_test_set_readonly(path : Ptr, ro : Int) -> Int = "pion_fs_test_set_readonly"
+
+extern "C" fn c_test_make_sparse(h : Int64) -> Int = "pion_fs_test_make_sparse"
+
+fn check(cond : Bool, what : String) -> Unit {
+  debug_assert(cond, what)
+}
+
+fn must[T](r : Result[T, String], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + " failed: " + e)
+  }
+}
+
+fn must_err[T](r : Result[T, String], what : String) -> String {
+  match r {
+    Ok(_) => panic(what + " must fail")
+    Err(e) => {
+      check(e.length() > 0, what + " error text")
+      e
+    }
+  }
+}
+
+fn tmp_root(tag : String) -> String {
+  must(create_temp_dir_impl("", "pion-fs-" + tag + "-*"), "create_temp_dir")
+}
+
+fn write_file(path : String, content : String) -> Unit {
+  let f = must(open_raw(path, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), "create " + path)
+  must(write_str_impl(f, content), "write " + path)
+  must(close_impl(f), "close " + path)
+}
+
+fn read_all(path : String) -> String {
+  let f = must(open_raw(path, O_READ, MODE_FILE), "open " + path)
+  let sb = StringBuilder()
+  while true {
+    match must(read_impl(f, 7), "read " + path) {
+      Data(b) => sb.write_bytes(b)
+      Eof => break
+    }
+  }
+  must(close_impl(f), "close")
+  sb.to_string()
+}
+
+fn exists(path : String) -> Bool {
+  stat_raw(path, false).0 == 0
+}
+
+fn symlink(target : String, link : String, is_dir : Bool) -> Bool {
+  c_test_symlink(target.as_cstr(), link.as_cstr(), if is_dir { 1 } else { 0 }) == 0
+}
+
+fn kind_name(k : FileKind) -> String {
+  match k {
+    File => "file"
+    Dir => "dir"
+    Symlink => "link"
+    Other => "other"
+  }
+}
+
+test "open, write, read to EOF, reopen and append" {
+  let root = tmp_root("rw")
+  let p = join(root, "数据 ✓ ü.txt")
+  write_file(p, "hello\nworld")
+  check(read_all(p) == "hello\nworld", "round trip")
+  let f = must(open_raw(p, O_APPEND | O_CREATE, MODE_FILE), "open_append")
+  must(write_str_impl(f, "!"), "append")
+  must(close_impl(f), "close")
+  check(read_all(p) == "hello\nworld!", "append lands at end")
+  // EOF is distinct from data and repeats.
+  let r = must(open_raw(p, O_READ, MODE_FILE), "open")
+  let _ = must(seek_impl(r, 0L, Whence::End), "seek end")
+  match must(read_impl(r, 16), "read at end") {
+    Eof => ()
+    Data(_) => check(false, "read at end must be Eof")
+  }
+  match must(read_impl(r, 16), "read at end again") {
+    Eof => ()
+    Data(_) => check(false, "Eof repeats")
+  }
+  let _ = must_err(read_impl(r, 0), "max_bytes 0")
+  must(close_impl(r), "close")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "zero-byte file reads Eof at once; close is idempotent" {
+  let root = tmp_root("zero")
+  let p = join(root, "empty")
+  write_file(p, "")
+  let f = must(open_raw(p, O_READ, MODE_FILE), "open")
+  match must(read_impl(f, 4096), "read") {
+    Eof => ()
+    Data(_) => check(false, "empty file must be Eof")
+  }
+  check(must(file_metadata_impl(f), "fstat").size == 0L, "size 0")
+  let copy = f
+  must(close_impl(f), "close")
+  check(is_closed(copy), "copies share the closed state")
+  must(close_impl(copy), "second close is Ok")
+  let _ = must_err(read_impl(f, 1), "read after close")
+  let _ = must_err(write_str_impl(f, "x"), "write after close")
+  let _ = must_err(write_str_impl(f, ""), "empty write after close")
+  let _ = must_err(seek_impl(f, 0L, Whence::Start), "seek after close")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "open options are validated and create_new is exclusive" {
+  let root = tmp_root("opts")
+  let p = join(root, "f")
+  let base = open_options()
+  let _ = must_err(open_impl(p, OpenOptions::{ ..base, truncate: true }), "truncate without write")
+  let _ = must_err(open_impl(p, OpenOptions::{ ..base, read: false }), "no access mode")
+  let _ = must_err(open_impl(p, OpenOptions::{ ..base, write: true, append: true, truncate: true }), "truncate + append")
+  let o = OpenOptions::{ ..base, write: true, create_new: true }
+  let f = must(open_impl(p, o), "create_new")
+  must(close_impl(f), "close")
+  let e = must_err(open_impl(p, o), "create_new on existing")
+  check(e.contains(p), "error names the path: " + e)
+  let _ = must_err(open_raw("", O_READ, MODE_FILE), "empty path")
+  let _ = must_err(open_raw("a\u{0}b", O_READ, MODE_FILE), "embedded NUL")
+  let _ = must_err(open_raw(join(root, "missing"), O_READ, MODE_FILE), "missing file")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "seek and tell past 4 GiB on a sparse file" {
+  let root = tmp_root("big")
+  let p = join(root, "sparse.bin")
+  let f = must(open_raw(p, O_READ | O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), "create")
+  check(c_test_make_sparse(f.handle) == 0, "make sparse")
+  let far = 4294967296L + 7L
+  check(must(seek_impl(f, far, Whence::Start), "seek") == far, "seek returns offset")
+  must(write_str_impl(f, "tail"), "write at 4 GiB")
+  check(must(seek_impl(f, 0L, Whence::Current), "tell") == far + 4L, "tell after write")
+  check(must(seek_impl(f, 0L, Whence::End), "seek end") == far + 4L, "end offset")
+  check(must(file_metadata_impl(f), "fstat").size == far + 4L, "size past 4 GiB")
+  let _ = must(seek_impl(f, -4L, Whence::End), "seek back")
+  match must(read_impl(f, 64), "read tail") {
+    Data(b) => check(b.to_string() == "tail", "tail bytes")
+    Eof => check(false, "tail missing")
+  }
+  let _ = must(seek_impl(f, far - 2L, Whence::Start), "seek into hole")
+  match must(read_impl(f, 2), "read hole") {
+    Data(b) => check(b.length() == 2 && b[0].to_int() == 0 && b[1].to_int() == 0, "hole reads zeros")
+    Eof => check(false, "hole is not EOF")
+  }
+  let _ = must_err(seek_impl(f, -1L, Whence::Start), "negative offset")
+  must(set_len_impl(f, 3L), "set_len shrink")
+  check(must(file_metadata_impl(f), "fstat").size == 3L, "shrunk")
+  must(close_impl(f), "close")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "line reader handles LF, CRLF, no final newline and chunk boundaries" {
+  let root = tmp_root("lines")
+  let p = join(root, "l.txt")
+  write_file(p, "a\r\n\nb\nlast")
+  let f = must(open_raw(p, O_READ, MODE_FILE), "open")
+  let r = line_reader(f, 16)
+  let got : Array[String] = []
+  while true {
+    match must(read_line_impl(r), "read_line") {
+      Text(s) => got.push(s)
+      Eof => break
+    }
+  }
+  check(got.length() == 4 && got[0] == "a" && got[1] == "" && got[2] == "b" && got[3] == "last", "lines")
+  match must(read_line_impl(r), "after eof") {
+    Eof => ()
+    Text(_) => check(false, "Eof repeats")
+  }
+  must(close_impl(f), "close")
+  // ~ 1 MB across many 64 KiB chunks: every line intact, memory bounded.
+  let big = join(root, "big.txt")
+  let w = must(open_raw(big, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), "create")
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 50000 {
+    sb.write_string("line-" + i.to_string() + "\r\n")
+    i = i + 1
+  }
+  must(write_str_impl(w, sb.to_string()), "write big")
+  must(close_impl(w), "close")
+  let g = must(open_raw(big, O_READ, MODE_FILE), "open big")
+  let br = line_reader(g, 64)
+  let mut n = 0
+  while true {
+    match must(read_line_impl(br), "big read_line") {
+      Text(s) => {
+        check(s == "line-" + n.to_string(), "line " + n.to_string() + ": " + s)
+        n = n + 1
+      }
+      Eof => break
+    }
+  }
+  check(n == 50000, "all lines")
+  must(close_impl(g), "close")
+  // Too long: Err, and the reader stays failed.
+  let lp = join(root, "long.txt")
+  write_file(lp, "short\n0123456789abcdef-too-long\nnext\n")
+  let h = must(open_raw(lp, O_READ, MODE_FILE), "open long")
+  let lr = line_reader(h, 16)
+  match must(read_line_impl(lr), "short") {
+    Text(s) => check(s == "short", "short line")
+    Eof => check(false, "eof")
+  }
+  let _ = must_err(read_line_impl(lr), "too long")
+  let _ = must_err(read_line_impl(lr), "sticky")
+  must(close_impl(h), "close")
+  // A line of exactly max_line with CRLF and no newline at EOF both fit.
+  let ep = join(root, "edge.txt")
+  write_file(ep, "0123456789abcdef\r\n0123456789abcdef")
+  let e = must(open_raw(ep, O_READ, MODE_FILE), "open edge")
+  let er = line_reader(e, 16)
+  let mut m = 0
+  while true {
+    match must(read_line_impl(er), "edge read_line") {
+      Text(s) => {
+        check(s == "0123456789abcdef", "edge line")
+        m = m + 1
+      }
+      Eof => break
+    }
+  }
+  check(m == 2, "two edge lines")
+  must(close_impl(e), "close")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "stat and lstat return structured metadata" {
+  let root = tmp_root("stat")
+  let p = join(root, "f.txt")
+  write_file(p, "12345")
+  let m = must(stat_raw(p, true).1, "stat")
+  check(kind_name(m.kind) == "file" && m.size == 5L && !m.readonly, "file meta")
+  check(m.mtime_ms > 1600000000000L, "mtime ms")
+  check(kind_name(must(stat_raw(root, true).1, "stat dir").kind) == "dir", "dir kind")
+  check(stat_raw(join(root, "missing"), true).0 == 1, "missing is code 1")
+  let _ = must_err(stat_raw("", true).1, "empty path")
+  if !is_windows() {
+    check(c_test_chmod(p.as_cstr(), 493) == 0, "chmod 0755")
+    let x = must(stat_raw(p, true).1, "stat exec")
+    check(x.mode == 493 && x.is_exec, "mode bits 0755 + exec")
+    check(c_test_chmod(p.as_cstr(), 420) == 0, "chmod 0644")
+    check(!must(stat_raw(p, true).1, "stat").is_exec, "not exec")
+  }
+  check(c_test_set_readonly(p.as_cstr(), 1) == 0, "set readonly")
+  check(must(stat_raw(p, true).1, "stat ro").readonly, "readonly")
+  let link = join(root, "ln")
+  if symlink(p, link, false) {
+    let l = must(stat_raw(link, false).1, "lstat link")
+    check(kind_name(l.kind) == "link", "lstat sees the link")
+    let t = must(stat_raw(link, true).1, "stat link")
+    check(kind_name(t.kind) == "file" && t.size == 5L, "stat follows")
+    check(t.ino == m.ino && t.dev == m.dev, "same file id")
+  }
+  must(remove_all_impl(root), "cleanup removes read-only file")
+  check(!exists(root), "gone")
+}
+
+test "create_dir tells existing apart; remove_dir and remove_file" {
+  let root = tmp_root("dirs")
+  let d = join(root, "目录")
+  check(must(create_dir_impl(d, MODE_DIR), "create") == true, "created")
+  check(must(create_dir_impl(d, MODE_DIR), "again") == false, "exists")
+  let f = join(d, "x")
+  write_file(f, "x")
+  check(must(create_dir_impl(f, MODE_DIR), "over a file") == false, "file exists there")
+  let _ = must_err(create_dir_impl(join(root, "no/such/parent"), MODE_DIR), "missing parent")
+  let _ = must_err(remove_dir_impl(d), "rmdir non-empty")
+  let _ = must_err(remove_file_impl(d), "remove_file on a dir")
+  check(c_test_set_readonly(f.as_cstr(), 1) == 0, "readonly")
+  must(remove_file_impl(f), "remove read-only file")
+  check(!exists(f), "file gone")
+  let _ = must_err(remove_file_impl(f), "remove missing file")
+  must(remove_dir_impl(d), "rmdir empty")
+  check(!exists(d), "dir gone")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "read_dir is sorted and typed" {
+  let root = tmp_root("ls")
+  write_file(join(root, "b"), "")
+  write_file(join(root, "a"), "")
+  write_file(join(root, "Z"), "")
+  write_file(join(root, "é"), "")
+  let _ = must(create_dir_impl(join(root, "d"), MODE_DIR), "mkdir")
+  let has_link = symlink(join(root, "d"), join(root, "l"), true)
+  let es = must(read_dir_impl(root), "read_dir")
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < es.length() {
+    sb.write_string(es[i].name + "=" + kind_name(es[i].kind) + ";")
+    i = i + 1
+  }
+  let want = if has_link { "Z=file;a=file;b=file;d=dir;l=link;é=file;" } else { "Z=file;a=file;b=file;d=dir;é=file;" }
+  check(sb.to_string() == want, "listing: " + sb.to_string())
+  check(must(read_dir_impl(join(root, "d")), "empty dir").length() == 0, "empty listing")
+  let _ = must_err(read_dir_impl(join(root, "a")), "read_dir on a file")
+  let _ = must_err(read_dir_impl(join(root, "missing")), "read_dir missing")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "remove_all never follows links out of the tree" {
+  let root = tmp_root("rmrf")
+  let outside = join(root, "outside")
+  let _ = must(create_dir_impl(outside, MODE_DIR), "outside")
+  write_file(join(outside, "keep.txt"), "keep")
+  let tree = join(root, "tree")
+  let _ = must(create_dir_impl(tree, MODE_DIR), "tree")
+  let sub = join(tree, "sub ✓")
+  let _ = must(create_dir_impl(sub, MODE_DIR), "sub")
+  write_file(join(sub, "a.txt"), "a")
+  write_file(join(tree, "ro.txt"), "ro")
+  check(c_test_set_readonly(join(tree, "ro.txt").as_cstr(), 1) == 0, "readonly")
+  let links = symlink(outside, join(sub, "to-outside"), true)
+  if links {
+    check(symlink(join(outside, "keep.txt"), join(tree, "to-file"), false), "file link")
+    check(symlink(tree, join(sub, "loop"), true), "loop link")
+  }
+  must(remove_all_impl(tree), "remove_all")
+  check(!exists(tree), "tree gone")
+  check(read_all(join(outside, "keep.txt")) == "keep", "outside intact")
+  check(must(read_dir_impl(outside), "outside listing").length() == 1, "outside untouched")
+  must(remove_all_impl(tree), "missing path is Ok")
+  // A link given directly is removed, its target kept.
+  if links {
+    let l = join(root, "dirlink")
+    check(symlink(outside, l, true), "dir link")
+    must(remove_all_impl(l), "remove_all on a link")
+    check(!exists(l) && exists(join(outside, "keep.txt")), "link removed, target kept")
+  }
+  let _ = must_err(remove_all_impl(join(root, ".")), "trailing .")
+  let _ = must_err(remove_all_impl(".."), "..")
+  let _ = must_err(remove_all_impl(""), "empty")
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn walk_listing(root : String, opts : WalkOptions) -> String {
+  let es = must(walk_impl(root, opts), "walk")
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < es.length() {
+    let e = es[i]
+    sb.write_string(e.depth.to_string() + ":" + e.name + "=" + kind_name(e.kind) + ";")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "walk is pre-order, sorted, skippable and loop-safe" {
+  let root = tmp_root("walk")
+  let t = join(root, "t")
+  let _ = must(create_dir_impl(t, MODE_DIR), "t")
+  let _ = must(create_dir_impl(join(t, "b"), MODE_DIR), "b")
+  let _ = must(create_dir_impl(join(t, "b/c"), MODE_DIR), "c")
+  write_file(join(t, "a.txt"), "a")
+  write_file(join(t, "b/c/d.txt"), "d")
+  write_file(join(t, "b/x.txt"), "x")
+  let outside = join(root, "out")
+  let _ = must(create_dir_impl(outside, MODE_DIR), "out")
+  write_file(join(outside, "secret"), "s")
+  check(walk_listing(t, walk_options()) == "0:t=dir;1:a.txt=file;1:b=dir;2:c=dir;3:d.txt=file;2:x.txt=file;", "plain walk")
+  check(walk_listing(t, WalkOptions::{ ..walk_options(), max_depth: 1 }) == "0:t=dir;1:a.txt=file;1:b=dir;", "max_depth 1")
+  // Skip the subtree of `c`.
+  let wk = walker_impl(t, walk_options())
+  let sb = StringBuilder()
+  while true {
+    match must(walk_next_impl(wk), "walk_next") {
+      Some(e) => {
+        sb.write_string(e.name + ";")
+        if e.name == "c" {
+          walk_skip_dir(wk)
+        }
+      }
+      None => break
+    }
+  }
+  check(sb.to_string() == "t;a.txt;b;c;x.txt;", "skip_dir: " + sb.to_string())
+  if symlink(t, join(t, "b/loop"), true) && symlink(outside, join(t, "z-out"), true) {
+    check(
+      walk_listing(t, walk_options()) ==
+      "0:t=dir;1:a.txt=file;1:b=dir;2:c=dir;3:d.txt=file;2:loop=link;2:x.txt=file;1:z-out=link;",
+      "links not followed by default",
+    )
+    let f = WalkOptions::{ ..walk_options(), follow_symlinks: true }
+    check(
+      walk_listing(t, f) ==
+      "0:t=dir;1:a.txt=file;1:b=dir;2:c=dir;3:d.txt=file;2:loop=dir;2:x.txt=file;1:z-out=dir;2:secret=file;",
+      "follow: loop returned but not entered: " + walk_listing(t, f),
+    )
+    // A symlinked root is followed too, and the loop back to it is still caught.
+    if symlink(t, join(root, "lt"), true) {
+      check(
+        walk_listing(join(root, "lt"), f) ==
+        "0:lt=dir;1:a.txt=file;1:b=dir;2:c=dir;3:d.txt=file;2:loop=dir;2:x.txt=file;1:z-out=dir;2:secret=file;",
+        "symlinked root: " + walk_listing(join(root, "lt"), f),
+      )
+    }
+  }
+  let _ = must_err(walk_impl(join(root, "missing"), walk_options()), "missing root")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "copy_file copies bytes and permission bits" {
+  let root = tmp_root("cp")
+  let src = join(root, "src ✓")
+  write_file(src, "copy me")
+  if !is_windows() {
+    check(c_test_chmod(src.as_cstr(), 488) == 0, "chmod 0750")
+  }
+  let dst = join(root, "dst")
+  check(must(copy_file_impl(src, dst), "copy") == 7L, "7 bytes")
+  check(read_all(dst) == "copy me", "content")
+  if !is_windows() {
+    check(must(stat_raw(dst, true).1, "stat").mode == 488, "mode kept")
+  }
+  write_file(src, "v2")
+  check(must(copy_file_impl(src, dst), "overwrite") == 2L, "overwrite size")
+  check(read_all(dst) == "v2", "overwritten")
+  let empty = join(root, "empty")
+  write_file(empty, "")
+  check(must(copy_file_impl(empty, join(root, "empty2")), "copy empty") == 0L, "0 bytes")
+  let _ = must_err(copy_file_impl(src, src), "same file")
+  let _ = must_err(copy_file_impl(root, join(root, "dircopy")), "directory source")
+  let _ = must_err(copy_file_impl(join(root, "missing"), dst), "missing source")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "temp files and directories are unique, exclusive and private" {
+  let root = tmp_root("tmp")
+  check(temp_dir_impl().length() > 0, "temp_dir")
+  let a = must(create_temp_impl(root, "x-*.log"), "create_temp")
+  let b = must(create_temp_impl(root, "x-*.log"), "create_temp 2")
+  check(a.path != b.path, "unique names")
+  check(a.path.ends_with(".log") && a.path.contains("x-"), "pattern applied: " + a.path)
+  must(write_str_impl(a, "t"), "write temp")
+  if !is_windows() {
+    check(must(file_metadata_impl(a), "fstat").mode == 384, "0600")
+  }
+  must(close_impl(a), "close")
+  must(close_impl(b), "close")
+  let d = must(create_temp_dir_impl(root, "d"), "create_temp_dir")
+  check(d.contains("d"), "dir name")
+  if !is_windows() {
+    check(must(stat_raw(d, true).1, "stat").mode == 448, "0700")
+  }
+  let _ = must_err(create_temp_impl(root, "a/b*"), "separator in pattern")
+  let _ = must_err(create_temp_impl(join(root, "missing"), "*"), "missing dir")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "canonicalize resolves links and keeps a missing tail" {
+  let root = tmp_root("canon")
+  let real = must(canonicalize_impl(root), "canon root")
+  let _ = must(create_dir_impl(join(root, "real"), MODE_DIR), "real")
+  let sep = if is_windows() { "\\" } else { "/" }
+  check(must(canonicalize_impl(join(root, "real")), "canon") == real + sep + "real", "plain")
+  if symlink(join(root, "real"), join(root, "ln"), true) {
+    check(must(canonicalize_impl(join(root, "ln")), "canon link") == real + sep + "real", "link resolved")
+  }
+  check(must(canonicalize_impl(join(root, "real/../nope/x")), "missing tail") == real + sep + "nope" + sep + "x", "missing tail")
+  let _ = must_err(canonicalize_impl(""), "empty")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "locks conflict between handles of one process" {
+  let root = tmp_root("lock")
+  let p = join(root, "lock")
+  let a = must(open_raw(p, O_READ | O_WRITE | O_CREATE, MODE_FILE), "open a")
+  let b = must(open_raw(p, O_READ | O_WRITE | O_CREATE, MODE_FILE), "open b")
+  check(must(lock_impl(a, false, true), "try_lock a") == true, "a acquires")
+  check(must(lock_impl(b, false, true), "try_lock b") == false, "b blocked")
+  check(must(lock_impl(b, true, true), "try_lock_shared b") == false, "shared blocked by exclusive")
+  must(unlock_impl(a), "unlock a")
+  must(unlock_impl(a), "unlock twice is Ok")
+  check(must(lock_impl(a, true, true), "shared a") == true, "shared a")
+  check(must(lock_impl(b, true, true), "shared b") == true, "shared b alongside")
+  must(unlock_impl(a), "unlock a")
+  must(unlock_impl(b), "unlock b")
+  check(must(lock_impl(b, false, false), "blocking lock b") == true, "b exclusive")
+  must(close_impl(b), "close releases")
+  check(must(lock_impl(a, false, true), "a after close") == true, "a acquires after close")
+  must(close_impl(a), "close")
+  let _ = must_err(lock_impl(a, false, true), "lock on closed")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "paths longer than 260 characters (Windows MAX_PATH)" {
+  let root = tmp_root("long")
+  let seg = "segment-0123456789-0123456789-0123456789-0123456789-ü✓"
+  let mut dir = root
+  let mut i = 0
+  while i < 6 {
+    dir = join(dir, seg + i.to_string())
+    check(must(create_dir_impl(dir, MODE_DIR), "create long dir") == true, "created level " + i.to_string())
+    i = i + 1
+  }
+  check(dir.length() > 300, "path is long: " + dir.length().to_string())
+  let p = join(dir, "file.txt")
+  write_file(p, "deep")
+  check(read_all(p) == "deep", "read long path")
+  check(must(stat_raw(p, true).1, "stat long").size == 4L, "stat long")
+  check(must(read_dir_impl(dir), "read_dir long").length() == 1, "read_dir long")
+  check(must(copy_file_impl(p, join(dir, "copy.txt")), "copy long") == 4L, "copy long")
+  check(must(walk_impl(root, walk_options()), "walk long").length() == 9, "walk long")
+  let c = must(canonicalize_impl(p), "canonicalize long")
+  check(c.ends_with("file.txt"), "canonical long: " + c)
+  must(remove_all_impl(join(root, seg + "0")), "remove_all long")
+  check(!exists(join(root, seg + "0")), "long tree gone")
+  must(remove_all_impl(root), "cleanup")
+}
