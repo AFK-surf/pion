@@ -621,17 +621,29 @@ fn pir_tco_record_match(lfn : LFnDef, m : PirTcoMatch, stats : PirTcoStats) -> U
 }
 
 ///|
-fn pir_tco_stmt_ret_dest_matches(
+fn pir_tco_stmt_tail_kind(
   stmts : Array[LStmt],
-  stmt_idx : Int,
+  tail : Option[LExpr],
+  i : Int,
   dest : String,
-  ret_e : Option[LExpr],
+  is_tail : Bool,
   ret_ty : Ty,
-) -> Bool {
-  if dest.length() > 0 && pir_stmts_mention_upto(stmts, stmt_idx, dest) {
-    return false
+) -> (Bool, Bool) {
+  let n = stmts.length()
+  let (is_ret_cand, cand_e) = if i + 1 < n {
+    match stmts[i + 1] {
+      LSReturn(re) => (true, Some(re))
+      _ => return (false, false)
+    }
+  } else if is_tail && i == n - 1 {
+    (false, tail)
+  } else {
+    return (false, false)
   }
-  match ret_e {
+  if dest.length() > 0 && pir_stmts_mention_upto(stmts, i, dest) {
+    return (false, false)
+  }
+  let matched = match cand_e {
     Some(LVar(v, _)) => dest.length() > 0 && v == dest
     Some(LLit("unit", _, _)) | None =>
       dest.length() == 0 &&
@@ -641,6 +653,7 @@ fn pir_tco_stmt_ret_dest_matches(
       })
     _ => false
   }
+  if matched { (is_ret_cand, true) } else { (false, false) }
 }
 
 ///|
@@ -676,16 +689,7 @@ fn pir_tco_analyze_block(
           None => ()
         }
       LSIf(_, tb, eb, dest, _) => {
-        let is_ret_if = i + 1 < n &&
-          (match blk.stmts[i + 1] {
-            LSReturn(re) =>
-              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
-            _ => false
-          })
-        let is_tail_if = is_tail &&
-          i == n - 1 &&
-          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
-        let child_tail = is_ret_if || is_tail_if
+        let (_, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, lfn.ret_ty)
         pir_tco_analyze_block(
           g,
           lfn,
@@ -712,16 +716,7 @@ fn pir_tco_analyze_block(
         )
       }
       LSMatch(scrut, _, arms, dest, _) => {
-        let is_ret_m = i + 1 < n &&
-          (match blk.stmts[i + 1] {
-            LSReturn(re) =>
-              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
-            _ => false
-          })
-        let is_tail_m = is_tail &&
-          i == n - 1 &&
-          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
-        let child_tail = is_ret_m || is_tail_m
+        let (_, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, lfn.ret_ty)
         let scrut_is_root = pir_tco_is_borrowed_root_expr(
           g,
           scrut,
@@ -932,15 +927,26 @@ fn pir_tco_emit_jump_stmts(
 }
 
 ///|
+struct PirTcoCtx {
+  g : QbeGen
+  lfn : LFnDef
+  self_key : String
+  mode : Int
+  acc_name : String
+  changed_params : Array[Bool]
+  roots : Map[String, Bool]
+  undo : Array[PirTcoRootUndo]
+  tuple_elem_roots : Map[String, Array[Bool]]
+  pre_mut_vars : Map[String, Bool]
+  used_names : Map[String, Bool]
+  tmp_counter : Array[Int]
+}
+
+///|
 fn pir_tco_apply_match_to_out(
-  lfn : LFnDef,
+  ctx : PirTcoCtx,
   m : PirTcoMatch,
-  mode : Int,
   in_inner_loop : Bool,
-  acc_name : String,
-  changed_params : Array[Bool],
-  used_names : Map[String, Bool],
-  tmp_counter : Array[Int],
   out : Array[LStmt],
 ) -> Unit {
   let hoisted : Array[LStmt] = []
@@ -958,37 +964,26 @@ fn pir_tco_apply_match_to_out(
     hi = hi + 1
   }
   pir_tco_emit_jump_stmts(
-    lfn,
+    ctx.lfn,
     m,
-    mode,
+    ctx.mode,
     in_inner_loop,
-    acc_name,
-    changed_params,
-    used_names,
-    tmp_counter,
+    ctx.acc_name,
+    ctx.changed_params,
+    ctx.used_names,
+    ctx.tmp_counter,
     out,
   )
 }
 
 ///|
 fn pir_tco_rewrite_block(
-  g : QbeGen,
-  lfn : LFnDef,
-  self_key : String,
+  ctx : PirTcoCtx,
   blk : LBlock,
   is_tail : Bool,
   in_inner_loop : Bool,
-  mode : Int,
-  acc_name : String,
-  changed_params : Array[Bool],
-  roots : Map[String, Bool],
-  undo : Array[PirTcoRootUndo],
-  tuple_elem_roots : Map[String, Array[Bool]],
-  pre_mut_vars : Map[String, Bool],
-  used_names : Map[String, Bool],
-  tmp_counter : Array[Int],
 ) -> LBlock {
-  let mark = undo.length()
+  let mark = ctx.undo.length()
   let n = blk.stmts.length()
   let out : Array[LStmt] = []
   let mut i = 0
@@ -996,147 +991,70 @@ fn pir_tco_rewrite_block(
     match blk.stmts[i] {
       LSReturn(re) => {
         match pir_tco_match_tail_site(
-          g,
-          lfn,
-          self_key,
+          ctx.g,
+          ctx.lfn,
+          ctx.self_key,
           out,
           out.length(),
           Some(re),
-          roots,
-          pre_mut_vars,
+          ctx.roots,
+          ctx.pre_mut_vars,
         ) {
-          Some(rm) =>
-            pir_tco_apply_match_to_out(
-              lfn,
-              rm,
-              mode,
-              in_inner_loop,
-              acc_name,
-              changed_params,
-              used_names,
-              tmp_counter,
-              out,
-            )
-          None => out.push(pir_tco_wrap_return(mode, acc_name, lfn.ret_ty, Some(re)))
+          Some(rm) => pir_tco_apply_match_to_out(ctx, rm, in_inner_loop, out)
+          None => out.push(pir_tco_wrap_return(ctx.mode, ctx.acc_name, ctx.lfn.ret_ty, Some(re)))
         }
         i = i + 1
       }
       LSIf(cond, tb, eb, dest, ity) => {
-        let is_ret_if = i + 1 < n &&
-          (match blk.stmts[i + 1] {
-            LSReturn(re) =>
-              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
-            _ => false
-          })
-        let is_tail_if = is_tail &&
-          i == n - 1 &&
-          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
-        let child_tail = is_ret_if || is_tail_if
-        let ntb = pir_tco_rewrite_block(
-          g,
-          lfn,
-          self_key,
-          tb,
-          child_tail,
-          in_inner_loop,
-          mode,
-          acc_name,
-          changed_params,
-          roots,
-          undo,
-          tuple_elem_roots,
-          pre_mut_vars,
-          used_names,
-          tmp_counter,
-        )
-        let neb = pir_tco_rewrite_block(
-          g,
-          lfn,
-          self_key,
-          eb,
-          child_tail,
-          in_inner_loop,
-          mode,
-          acc_name,
-          changed_params,
-          roots,
-          undo,
-          tuple_elem_roots,
-          pre_mut_vars,
-          used_names,
-          tmp_counter,
-        )
+        let (is_ret_if, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, ctx.lfn.ret_ty)
+        let ntb = pir_tco_rewrite_block(ctx, tb, child_tail, in_inner_loop)
+        let neb = pir_tco_rewrite_block(ctx, eb, child_tail, in_inner_loop)
         if child_tail {
           out.push(LSIf(cond, ntb, neb, "", TUnit))
           if is_ret_if {
             i = i + 2
           } else {
-            pir_tco_root_restore(roots, undo, mark)
+            pir_tco_root_restore(ctx.roots, ctx.undo, mark)
             return LBlock::{ stmts: out, tail: None }
           }
         } else {
           out.push(LSIf(cond, ntb, neb, dest, ity))
-          pir_tco_step_roots(g, blk.stmts[i], roots, undo, tuple_elem_roots, pre_mut_vars)
+          pir_tco_step_roots(ctx.g, blk.stmts[i], ctx.roots, ctx.undo, ctx.tuple_elem_roots, ctx.pre_mut_vars)
           i = i + 1
         }
       }
       LSMatch(scrut, sty, arms, dest, mty) => {
-        let is_ret_m = i + 1 < n &&
-          (match blk.stmts[i + 1] {
-            LSReturn(re) =>
-              pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, Some(re), lfn.ret_ty)
-            _ => false
-          })
-        let is_tail_m = is_tail &&
-          i == n - 1 &&
-          pir_tco_stmt_ret_dest_matches(blk.stmts, i, dest, blk.tail, lfn.ret_ty)
-        let child_tail = is_ret_m || is_tail_m
+        let (is_ret_m, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, ctx.lfn.ret_ty)
         let scrut_is_root = pir_tco_is_borrowed_root_expr(
-          g,
+          ctx.g,
           scrut,
-          roots,
-          pre_mut_vars,
+          ctx.roots,
+          ctx.pre_mut_vars,
         )
         let elem_roots_opt = pir_tco_tuple_match_elem_roots(
-          g,
+          ctx.g,
           scrut,
-          tuple_elem_roots,
-          roots,
-          pre_mut_vars,
+          ctx.tuple_elem_roots,
+          ctx.roots,
+          ctx.pre_mut_vars,
         )
         let narms : Array[LArm] = []
         let mut j = 0
         while j < arms.length() {
-          let amark = undo.length()
+          let amark = ctx.undo.length()
           pir_tco_apply_match_arm_roots(
             arms[j].pat,
             scrut_is_root,
             elem_roots_opt,
-            roots,
-            undo,
-            pre_mut_vars,
+            ctx.roots,
+            ctx.undo,
+            ctx.pre_mut_vars,
           )
           narms.push(LArm::{
             pat: arms[j].pat,
-            body: pir_tco_rewrite_block(
-              g,
-              lfn,
-              self_key,
-              arms[j].body,
-              child_tail,
-              in_inner_loop,
-              mode,
-              acc_name,
-              changed_params,
-              roots,
-              undo,
-              tuple_elem_roots,
-              pre_mut_vars,
-              used_names,
-              tmp_counter,
-            ),
+            body: pir_tco_rewrite_block(ctx, arms[j].body, child_tail, in_inner_loop),
           })
-          pir_tco_root_restore(roots, undo, amark)
+          pir_tco_root_restore(ctx.roots, ctx.undo, amark)
           j = j + 1
         }
         if child_tail {
@@ -1144,39 +1062,22 @@ fn pir_tco_rewrite_block(
           if is_ret_m {
             i = i + 2
           } else {
-            pir_tco_root_restore(roots, undo, mark)
+            pir_tco_root_restore(ctx.roots, ctx.undo, mark)
             return LBlock::{ stmts: out, tail: None }
           }
         } else {
           out.push(LSMatch(scrut, sty, narms, dest, mty))
-          pir_tco_step_roots(g, blk.stmts[i], roots, undo, tuple_elem_roots, pre_mut_vars)
+          pir_tco_step_roots(ctx.g, blk.stmts[i], ctx.roots, ctx.undo, ctx.tuple_elem_roots, ctx.pre_mut_vars)
           i = i + 1
         }
       }
       LSLoop(body) => {
-        let nb = pir_tco_rewrite_block(
-          g,
-          lfn,
-          self_key,
-          body,
-          false,
-          true,
-          mode,
-          acc_name,
-          changed_params,
-          roots,
-          undo,
-          tuple_elem_roots,
-          pre_mut_vars,
-          used_names,
-          tmp_counter,
-        )
-        out.push(LSLoop(nb))
+        out.push(LSLoop(pir_tco_rewrite_block(ctx, body, false, true)))
         i = i + 1
       }
       other => {
         out.push(other)
-        pir_tco_step_roots(g, other, roots, undo, tuple_elem_roots, pre_mut_vars)
+        pir_tco_step_roots(ctx.g, other, ctx.roots, ctx.undo, ctx.tuple_elem_roots, ctx.pre_mut_vars)
         i = i + 1
       }
     }
@@ -1184,38 +1085,28 @@ fn pir_tco_rewrite_block(
 
   let res = if is_tail {
     match pir_tco_match_tail_site(
-      g,
-      lfn,
-      self_key,
+      ctx.g,
+      ctx.lfn,
+      ctx.self_key,
       out,
       out.length(),
       blk.tail,
-      roots,
-      pre_mut_vars,
+      ctx.roots,
+      ctx.pre_mut_vars,
     ) {
       Some(tm) => {
-        pir_tco_apply_match_to_out(
-          lfn,
-          tm,
-          mode,
-          in_inner_loop,
-          acc_name,
-          changed_params,
-          used_names,
-          tmp_counter,
-          out,
-        )
+        pir_tco_apply_match_to_out(ctx, tm, in_inner_loop, out)
         LBlock::{ stmts: out, tail: None }
       }
       None => {
-        out.push(pir_tco_wrap_return(mode, acc_name, lfn.ret_ty, blk.tail))
+        out.push(pir_tco_wrap_return(ctx.mode, ctx.acc_name, ctx.lfn.ret_ty, blk.tail))
         LBlock::{ stmts: out, tail: None }
       }
     }
   } else {
     LBlock::{ stmts: out, tail: blk.tail }
   }
-  pir_tco_root_restore(roots, undo, mark)
+  pir_tco_root_restore(ctx.roots, ctx.undo, mark)
   res
 }
 
@@ -1322,23 +1213,21 @@ fn pir_opt_tco_block(
     lfn.var_tys.set(acc_name, lfn.ret_ty)
   }
   let rw_tuple_elem_roots : Map[String, Array[Bool]] = Map([])
-  let loop_body = pir_tco_rewrite_block(
-    g,
-    lfn,
-    self_key,
-    body,
-    true,
-    false,
-    mode,
-    acc_name,
-    stats.changed_params,
-    roots,
-    undo,
-    rw_tuple_elem_roots,
-    pre_mut_vars,
-    used_names,
-    tmp_counter,
-  )
+  let rw_ctx = PirTcoCtx::{
+    g: g,
+    lfn: lfn,
+    self_key: self_key,
+    mode: mode,
+    acc_name: acc_name,
+    changed_params: stats.changed_params,
+    roots: roots,
+    undo: undo,
+    tuple_elem_roots: rw_tuple_elem_roots,
+    pre_mut_vars: pre_mut_vars,
+    used_names: used_names,
+    tmp_counter: tmp_counter,
+  }
+  let loop_body = pir_tco_rewrite_block(rw_ctx, body, true, false)
   let top_stmts : Array[LStmt] = []
   if mode == 2 {
     top_stmts.push(LSLet(acc_name, lfn.ret_ty, pir_tco_zero_lit(lfn.ret_ty)))

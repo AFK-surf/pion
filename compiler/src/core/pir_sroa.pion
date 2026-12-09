@@ -262,35 +262,9 @@ fn pir_try_emit_sret_tail_call(
     tpi = tpi + 1
   }
   pir_clear_oob_cache(pe)
-  let sb = StringBuilder()
-  sb.write_string("call ")
-  sb.write_string(spec.sym)
-  sb.write_char('(')
-  i = 0
-  while i < arg_regs.length() {
-    if i > 0 {
-      sb.write_string(", ")
-    }
-    sb.write_string(arg_abis[i])
-    sb.write_char(' ')
-    sb.write_string(arg_regs[i])
-    i = i + 1
-  }
-  sb.write_char(')')
-  qbe_emit(g, sb.to_string())
+  pir_emit_direct_call_insn(g, "", "", spec.sym, arg_abis, arg_regs)
   pir_drop_temps(pe, call_temps)
-  pir_emit_mut_param_writebacks(pe)
-  if pe.rc_scopes.length() >= 1 &&
-    pe.rc_scopes[0].length() >= 4 &&
-    (pe.rc_scopes.length() >= 2 || pe.ret_epis.length() > 0) {
-    if pe.rc_scopes.length() >= 2 {
-      pir_emit_rc_drops_down_to(pe, 1, false)
-    }
-    qbe_emit_term2(g, "jmp ", pir_find_or_add_ret_epi(pe))
-    return true
-  }
-  pir_emit_rc_drops_down_to(pe, 0, false)
-  qbe_emit_term(g, "ret")
+  pir_emit_ret_epilogue(pe, "", TUnit, [])
   true
 }
 
@@ -391,96 +365,23 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
           )
           if !g.block_term {
             pir_clear_oob_cache(pe)
-            pir_push_rc_scope(pe)
-            let scrut_temps : Array[(String, Ty)] = []
-            let mut match_binds_any = false
-            let mut mbi = 0
-            while mbi < arms.length() {
-              let pvs : Array[String] = []
-              pir_collect_pat_vars(arms[mbi].pat, pvs)
-              if pvs.length() > 0 {
-                match_binds_any = true
-                break
-              }
-              mbi = mbi + 1
-            }
-            let sv = pir_emit_expr_borrowed_pin(pe, scrut, scrut_temps, match_binds_any)
-            let sreg = qbe_coerce_val(g, sv, sty)
-            let mut sv_in_temps = false
-            let mut st_i = 0
-            while st_i < scrut_temps.length() {
-              if scrut_temps[st_i].0 == sv.reg {
-                sv_in_temps = true
-              }
-              pe.rc_scopes[pe.rc_scopes.length() - 1].push(PirRcVar::{
-                name: "__mscrut",
-                ty: scrut_temps[st_i].1,
-                is_slot: false,
-                reg_or_slot: scrut_temps[st_i].0,
-              })
-              st_i = st_i + 1
-            }
-            let match_anchor = if match_binds_any {
-              match pir_borrowable_let_anchor(pe, scrut) {
-                Some(anc) => anc
-                None => if sv_in_temps { "__mscrut" } else { "" }
-              }
-            } else {
-              ""
-            }
-            let pin_match_anchor = match_anchor.length() > 0 &&
-              match_anchor != "__const" &&
-              match_anchor != "__mscrut"
-            let match_anchor_was_pinned = if pin_match_anchor {
-              pe.pinned_borrow_anchors.contains(match_anchor)
-            } else {
-              true
-            }
-            if pin_match_anchor {
-              pe.pinned_borrow_anchors.set(match_anchor, true)
-            }
+            let (sreg, match_anchor, pin_match_anchor, match_anchor_was_pinned) = pir_match_enter_scrutinee(
+              pe,
+              scrut,
+              sty,
+              arms,
+            )
             let mut i = 0
             while i < arms.length() {
               let is_last = i == arms.length() - 1
-              let is_uncond = match arms[i].pat {
-                LPWild | LPVar(_, _) => true
-                _ => false
-              }
-              let next_lbl = if is_last && is_uncond {
-                ""
-              } else if is_last {
-                qbe_lbl(g, "pir_munreach")
-              } else {
-                qbe_lbl(g, "pir_marm")
-              }
+              let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, true)
               let arm_binds : Array[(String, Ty, String)] = []
               pir_emit_pat_test(pe, arms[i].pat, sreg, sty, next_lbl, arm_binds)
               pir_clear_oob_cache(pe)
-              pir_push_rc_scope(pe)
-              let mut bi = 0
-              while bi < arm_binds.length() {
-                let (bname, bty, breg) = arm_binds[bi]
-                if match_anchor.length() > 0 && !pe.mut_vars.contains(bname) && pir_needs_rc(g, bty) {
-                  pir_bind_var(pe, bname, bty, breg)
-                  pe.borrow_anchors.set(bname, match_anchor)
-                } else {
-                  if pir_needs_rc(g, bty) {
-                    qbe_rc_inc(g, breg, bty)
-                  }
-                  pir_bind_var(pe, bname, bty, breg)
-                  pir_register_rc_local(pe, bname, bty, breg)
-                }
-                bi = bi + 1
-              }
+              let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
               pir_emit_block_returning(pe, arms[i].body)
               let _ = pe.rc_scopes.pop()
-              if match_anchor.length() > 0 {
-                let mut rbi = 0
-                while rbi < arm_binds.length() {
-                  pe.borrow_anchors.remove(arm_binds[rbi].0)
-                  rbi = rbi + 1
-                }
-              }
+              pir_match_unbind_arm_anchors(pe, borrowed_names)
               if next_lbl.length() > 0 {
                 qbe_emit_lbl(g, next_lbl)
                 if is_last {
@@ -704,12 +605,8 @@ fn pir_try_emit_flat_get_stack_agg(
     return false
   }
   let g = pe.g
-  let e0 = match args[0] {
-    AVal(x) | AMut(x) => x
-  }
-  let e1 = match args[1] {
-    AVal(x) | AMut(x) => x
-  }
+  let e0 = pir_arg_expr(args[0])
+  let e1 = pir_arg_expr(args[1])
   let arr_ty = l_expr_ty(e0)
   let elem = match arr_ty {
     TArray(e) | TFixedArray(e) | TImmArray(e) => e
@@ -2173,194 +2070,10 @@ fn pir_try_emit_const_array_lit(
   if qbe_is_packed_val_ty(g, elem_ty) {
     return None
   }
-  let mut align_str = ""
-  let mut elem_is_obj = "0"
-  let mut stride_str = ""
-  let mut is_rodata = true
-  let words = StringBuilder()
-  match elem_ty {
-    TInt => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let word = match elems[i] {
-          LLit("int", raw, _) => qbe_parse_int64_lit(raw).to_int()
-          LUn("-", LLit("int", raw, _), _) => (0L - qbe_parse_int64_lit(raw)).to_int()
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("w ")
-        words.write_string(word.to_string())
-        i = i + 1
-      }
-    }
-    TUInt => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let word = match elems[i] {
-          LLit("uint", raw, _) | LLit("int", raw, _) => qbe_parse_int64_lit(raw).to_int()
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("w ")
-        words.write_string(word.to_string())
-        i = i + 1
-      }
-    }
-    TChar => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let word = match elems[i] {
-          LLit("char", raw, _) => qbe_parse_int64_lit(raw).to_int()
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("w ")
-        words.write_string(word.to_string())
-        i = i + 1
-      }
-    }
-    TInt64 => {
-      align_str = "8"
-      stride_str = "0"
-      let mut i = 0
-      while i < n_elems {
-        let v = match elems[i] {
-          LLit("int64", raw, _) => qbe_parse_int64_lit(raw)
-          LUn("-", LLit("int64", raw, _), _) => 0L - qbe_parse_int64_lit(raw)
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("l ")
-        words.write_string(v.to_string())
-        i = i + 1
-      }
-    }
-    TUInt64 => {
-      align_str = "8"
-      stride_str = "0"
-      let mut i = 0
-      while i < n_elems {
-        let v = match elems[i] {
-          LLit("uint64", raw, _) | LLit("int", raw, _) => qbe_parse_int64_lit(raw)
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("l ")
-        words.write_string(v.to_string())
-        i = i + 1
-      }
-    }
-    TDouble => {
-      align_str = "8"
-      stride_str = "0"
-      let mut i = 0
-      while i < n_elems {
-        let lit = match elems[i] {
-          LLit("double", raw, _) => qbe_clean_float_lit(raw)
-          LUn("-", LLit("double", raw, _), _) => {
-            let c = qbe_clean_float_lit(raw)
-            if c.starts_with("-") { return None } else { "-" + c }
-          }
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("d d_")
-        words.write_string(lit)
-        i = i + 1
-      }
-    }
-    TFloat => {
-      align_str = "4"
-      stride_str = "4"
-      let mut i = 0
-      while i < n_elems {
-        let lit = match elems[i] {
-          LLit("float", raw, _) | LLit("double", raw, _) => qbe_clean_float_lit(raw)
-          LUn("-", LLit("float", raw, _), _) | LUn("-", LLit("double", raw, _), _) => {
-            let c = qbe_clean_float_lit(raw)
-            if c.starts_with("-") { return None } else { "-" + c }
-          }
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("s s_")
-        words.write_string(lit)
-        i = i + 1
-      }
-    }
-    TByte => {
-      align_str = "1"
-      stride_str = "1"
-      let mut i = 0
-      while i < n_elems {
-        let bv = match elems[i] {
-          LLit("byte", raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("b ")
-        words.write_string(bv.to_string())
-        i = i + 1
-      }
-    }
-    TInt8 => {
-      align_str = "1"
-      stride_str = "1"
-      let mut i = 0
-      while i < n_elems {
-        let bv = match elems[i] {
-          LLit("int8", raw, _) | LLit("int", raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
-          LUn("-", LLit("int8", raw, _), _) | LUn("-", LLit("int", raw, _), _) =>
-            ((0L - qbe_parse_int64_lit(raw)) & 255L).to_int()
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("b ")
-        words.write_string(bv.to_string())
-        i = i + 1
-      }
-    }
-    TBool => {
-      align_str = "1"
-      stride_str = "1"
-      let mut i = 0
-      while i < n_elems {
-        let bv = match elems[i] {
-          LLit("bool", raw, _) => if raw == "true" { 1 } else { 0 }
-          _ => return None
-        }
-        if i > 0 {
-          words.write_string(", ")
-        }
-        words.write_string("b ")
-        words.write_string(bv.to_string())
-        i = i + 1
-      }
-    }
+  let (align_str, elem_is_obj, stride_str, is_rodata) = match elem_ty {
+    TInt | TUInt | TChar | TFloat => ("4", "0", "4", true)
+    TInt64 | TUInt64 | TDouble => ("8", "0", "0", true)
+    TByte | TInt8 | TBool => ("1", "0", "1", true)
     TString => {
       let mut ci = 0
       while ci < n_elems {
@@ -2370,28 +2083,119 @@ fn pir_try_emit_const_array_lit(
         }
         ci = ci + 1
       }
-      align_str = "8"
-      elem_is_obj = "1"
-      stride_str = "0"
-      is_rodata = false
-      let mut i = 0
-      while i < n_elems {
+      ("8", "1", "0", false)
+    }
+    _ => return None
+  }
+  let words = StringBuilder()
+  let mut i = 0
+  while i < n_elems {
+    if i > 0 {
+      words.write_string(", ")
+    }
+    match elem_ty {
+      TInt =>
+        match elems[i] {
+          LLit("int", raw, _) => { words.write_string("w "); words.write_string(qbe_parse_int64_lit(raw).to_int().to_string()) }
+          LUn("-", LLit("int", raw, _), _) => {
+            words.write_string("w ")
+            words.write_string((0L - qbe_parse_int64_lit(raw)).to_int().to_string())
+          }
+          _ => return None
+        }
+      TUInt =>
+        match elems[i] {
+          LLit("uint", raw, _) | LLit("int", raw, _) => {
+            words.write_string("w ")
+            words.write_string(qbe_parse_int64_lit(raw).to_int().to_string())
+          }
+          _ => return None
+        }
+      TChar =>
+        match elems[i] {
+          LLit("char", raw, _) => { words.write_string("w "); words.write_string(qbe_parse_int64_lit(raw).to_int().to_string()) }
+          _ => return None
+        }
+      TInt64 =>
+        match elems[i] {
+          LLit("int64", raw, _) => { words.write_string("l "); words.write_string(qbe_parse_int64_lit(raw).to_string()) }
+          LUn("-", LLit("int64", raw, _), _) => {
+            words.write_string("l ")
+            words.write_string((0L - qbe_parse_int64_lit(raw)).to_string())
+          }
+          _ => return None
+        }
+      TUInt64 =>
+        match elems[i] {
+          LLit("uint64", raw, _) | LLit("int", raw, _) => {
+            words.write_string("l ")
+            words.write_string(qbe_parse_int64_lit(raw).to_string())
+          }
+          _ => return None
+        }
+      TDouble =>
+        match elems[i] {
+          LLit("double", raw, _) => { words.write_string("d d_"); words.write_string(qbe_clean_float_lit(raw)) }
+          LUn("-", LLit("double", raw, _), _) => {
+            let c = qbe_clean_float_lit(raw)
+            if c.starts_with("-") { return None }
+            words.write_string("d d_-")
+            words.write_string(c)
+          }
+          _ => return None
+        }
+      TFloat =>
+        match elems[i] {
+          LLit("float", raw, _) | LLit("double", raw, _) => {
+            words.write_string("s s_")
+            words.write_string(qbe_clean_float_lit(raw))
+          }
+          LUn("-", LLit("float", raw, _), _) | LUn("-", LLit("double", raw, _), _) => {
+            let c = qbe_clean_float_lit(raw)
+            if c.starts_with("-") { return None }
+            words.write_string("s s_-")
+            words.write_string(c)
+          }
+          _ => return None
+        }
+      TByte =>
+        match elems[i] {
+          LLit("byte", raw, _) => {
+            words.write_string("b ")
+            words.write_string((qbe_parse_int64_lit(raw) & 255L).to_int().to_string())
+          }
+          _ => return None
+        }
+      TInt8 =>
+        match elems[i] {
+          LLit("int8", raw, _) | LLit("int", raw, _) => {
+            words.write_string("b ")
+            words.write_string((qbe_parse_int64_lit(raw) & 255L).to_int().to_string())
+          }
+          LUn("-", LLit("int8", raw, _), _) | LUn("-", LLit("int", raw, _), _) => {
+            words.write_string("b ")
+            words.write_string(((0L - qbe_parse_int64_lit(raw)) & 255L).to_int().to_string())
+          }
+          _ => return None
+        }
+      TBool =>
+        match elems[i] {
+          LLit("bool", raw, _) => words.write_string(if raw == "true" { "b 1" } else { "b 0" })
+          _ => return None
+        }
+      TString =>
         match elems[i] {
           LLit("string", s, _) => {
             let sid = qbe_intern_string(g, s)
-            if i > 0 {
-              words.write_string(", ")
-            }
             words.write_string("l $pion_str_")
             words.write_string(sid.to_string())
             words.write_string("_hdr + 24")
           }
           _ => return None
         }
-        i = i + 1
-      }
+      _ => return None
     }
-    _ => return None
+    i = i + 1
   }
   let words_s = words.to_string()
   if is_imm_arr {
@@ -2684,17 +2488,7 @@ fn pir_emit_tuple_match_elems(
   let mut i = 0
   while i < arms.length() {
     let is_last = i == arms.length() - 1
-    let is_uncond = match arms[i].pat {
-      LPWild => true
-      _ => false
-    }
-    let next_lbl = if is_last && is_uncond {
-      ""
-    } else if is_last {
-      qbe_lbl(g, "pir_munreach")
-    } else {
-      qbe_lbl(g, "pir_marm")
-    }
+    let next_lbl = pir_match_arm_next_lbl(g, arms[i].pat, is_last, false)
     let arm_binds : Array[(String, Ty, String)] = []
     let arm_bind_anchors : Array[String] = []
     match arms[i].pat {
@@ -2714,74 +2508,11 @@ fn pir_emit_tuple_match_elems(
       }
       _ => ()
     }
-    pir_push_rc_scope(pe)
-    let borrowed_names : Array[String] = []
-    let mut bi = 0
-    while bi < arm_binds.length() {
-      let (bname, bty, breg) = arm_binds[bi]
-      let banc = arm_bind_anchors[bi]
-      if banc.length() > 0 && !pe.mut_vars.contains(bname) && pir_needs_rc(g, bty) {
-        pir_bind_var(pe, bname, bty, breg)
-        pe.borrow_anchors.set(bname, banc)
-        borrowed_names.push(bname)
-      } else {
-        if pir_needs_rc(g, bty) {
-          qbe_rc_inc(g, breg, bty)
-        }
-        pir_bind_var(pe, bname, bty, breg)
-        pir_register_rc_local(pe, bname, bty, breg)
-      }
-      bi = bi + 1
+    let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, "", arm_bind_anchors)
+    if pir_match_emit_arm_body(pe, arms[i].body, dest, ty, use_phi, l_end, phi_preds, phi_regs) {
+      any_fell = true
     }
-    let arm_flat_cleanup : Array[String] = []
-    let arm_eph_cleanup : Array[String] = []
-    let tail_flat_opt = pir_emit_stmts_seq(pe, arms[i].body.stmts, arms[i].body.tail, arm_flat_cleanup, arm_eph_cleanup)
-    if !g.block_term {
-      let arm_depth = pe.rc_scopes.length() - 1
-      let arm_moved : Array[(Int, Int)] = []
-      let arm_res : Option[QbeVal] = match arms[i].body.tail {
-        Some(te) =>
-          if dest.length() > 0 {
-            Some(pir_emit_expr_moving(pe, te, arm_depth, arm_moved))
-          } else {
-            let t : Array[(String, Ty)] = []
-            let _ = pir_emit_expr_borrowed(pe, te, t)
-            pir_drop_temps(pe, t)
-            None
-          }
-        None => None
-      }
-      pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, true)
-      pir_pop_rc_scope_skip(pe, arm_moved)
-      if dest.length() > 0 {
-        if use_phi {
-          let r = match arm_res { Some(v) => qbe_coerce_val(g, v, ty); None => qbe_zero_reg(ty) }
-          if !g.block_term { phi_preds.push(g.cur_lbl); phi_regs.push(r) }
-        } else {
-          match arm_res {
-            Some(v) =>
-              if g.boxed_mut_vars.contains(dest) {
-                pir_store_boxed_cell(pe, dest, ty, qbe_coerce_val(g, v, ty))
-              } else {
-                pir_store_slot(g, pir_get_slot(pe, dest, ty), ty, qbe_coerce_val(g, v, ty))
-              }
-            None => ()
-          }
-        }
-      }
-      if !g.block_term {
-        any_fell = true
-        qbe_emit_term2(g, "jmp ", l_end)
-      }
-    } else {
-      pir_end_block_borrows(pe, tail_flat_opt, arm_flat_cleanup, arm_eph_cleanup, false)
-      pir_pop_rc_scope(pe)
-    }
-    let mut rbi = 0
-    while rbi < borrowed_names.length() {
-      pe.borrow_anchors.remove(borrowed_names[rbi])
-      rbi = rbi + 1
-    }
+    pir_match_unbind_arm_anchors(pe, borrowed_names)
     if next_lbl.length() > 0 {
       qbe_emit_lbl(g, next_lbl)
       if is_last {
@@ -2795,15 +2526,7 @@ fn pir_emit_tuple_match_elems(
     pe.pinned_borrow_anchors.remove(pinned_added[pi])
     pi = pi + 1
   }
-  if any_fell {
-    qbe_emit_lbl(g, l_end)
-    let phi_reg = if use_phi { pir_emit_multi_phi(g, ty, phi_preds, phi_regs) } else { "" }
-    pir_pop_rc_scope(pe)
-    pir_finish_match_dest(pe, dest, ty, immut_dest, use_phi, phi_reg)
-  } else {
-    g.block_term = true
-    pir_pop_rc_scope(pe)
-  }
+  pir_match_finish_join(pe, any_fell, l_end, dest, ty, immut_dest, use_phi, phi_preds, phi_regs)
   pir_clear_oob_cache(pe)
 }
 
