@@ -1790,6 +1790,16 @@ fn p_parse_impl_decl(
             "mark the method with `#no_io` / `#render_thread` / `#verify` (or `#verify impl`), or move `#![...]` to the top level of the file",
           )
         }
+        if m_attrs.thread_local {
+          p_err(
+            p,
+            m_attrs.thread_local_span,
+            "`#thread_local` is only allowed on top-level `let` declarations",
+            "top-level `let`",
+            "method",
+            "move `#thread_local` directly above a top-level `let` declaration",
+          )
+        }
         let mspan = p_peek_span(p)
         match p_peek_kind(p) {
           TKwPub => {
@@ -1860,7 +1870,7 @@ fn p_parse_impl_decl(
 }
 
 ///|
-fn p_parse_const_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
+fn p_parse_const_decl(p : Parser, is_pub : Bool, is_thread_local : Bool, start_span : Span) -> Decl {
   p_skip(p) // consume 'let'
   let name = p_expect_ident(p, "constant name")
   let cty = if p_match_kind_colon(p) {
@@ -1886,6 +1896,7 @@ fn p_parse_const_decl(p : Parser, is_pub : Bool, start_span : Span) -> Decl {
     ty: cty,
     value: val_expr,
     span: start_span,
+    is_thread_local: is_thread_local,
     no_io: false,
   })
 }
@@ -4307,6 +4318,8 @@ pub struct DeclAttrs {
   wasm_import_mod : String
   wasm_import_name : String
   wasm_import_span : Span
+  thread_local : Bool
+  thread_local_span : Span
 }
 
 ///|
@@ -4323,6 +4336,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut wasm_import_mod = ""
   let mut wasm_import_name = ""
   let mut wasm_import_span = EMPTY_SPAN
+  let mut thread_local = false
+  let mut thread_local_span = EMPTY_SPAN
   while !p_is_eof(p) {
     match p_peek_kind(p) {
       THash => {
@@ -4349,7 +4364,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "into" ||
           attr_name == "verify" ||
           attr_name == "verify_opaque" ||
-          attr_name == "wasm_import"
+          attr_name == "wasm_import" ||
+          attr_name == "thread_local"
         if attr_name == "wasm_import" {
           if is_inner {
             p_err(
@@ -4474,6 +4490,47 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "add `(\"mod\")` or `(\"mod\", \"name\")` after `#wasm_import`",
             )
           }
+        } else if attr_name == "thread_local" {
+          if is_inner {
+            p_err(
+              p,
+              hash_sp,
+              "inner attribute `#![thread_local]` is not supported; use `#thread_local` on a top-level `let` declaration",
+              "`#thread_local`",
+              "`#![thread_local]`",
+              "replace `#![thread_local]` with `#thread_local` above a top-level `let`",
+            )
+          } else if thread_local {
+            p_err(
+              p,
+              hash_sp,
+              "duplicate `#thread_local` attribute on the same declaration",
+              "single `#thread_local` attribute",
+              "duplicate `#thread_local`",
+              "remove the duplicate `#thread_local` attribute",
+            )
+          }
+          if p_match_kind_lparen(p) {
+            p_err(
+              p,
+              hash_sp,
+              "`#thread_local` does not take arguments",
+              "`#thread_local`",
+              "`#thread_local(...)`",
+              "remove `(...)` from `#thread_local`",
+            )
+            let mut pdepth = 1
+            while !p_is_eof(p) && pdepth > 0 {
+              match p_peek_kind(p) {
+                TLParen => { p_skip(p); pdepth = pdepth + 1 }
+                TRParen => { p_skip(p); pdepth = pdepth - 1 }
+                _ => p_skip(p)
+              }
+            }
+          } else if !is_inner && !thread_local {
+            thread_local = true
+            thread_local_span = hash_sp
+          }
         } else if p_match_kind_lparen(p) {
           let mut pdepth = 1
           while !p_is_eof(p) && pdepth > 0 {
@@ -4530,7 +4587,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               "E_HABIT_RUST_ATTR",
               "unsupported Rust-style attribute `#[" +
               attr_name +
-              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
+              "]`; Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`",
               "supported Pion `#attr`",
               "`#[" + attr_name + "]`",
               if attr_name == "test" {
@@ -4570,6 +4627,8 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
     wasm_import_mod: wasm_import_mod,
     wasm_import_name: wasm_import_name,
     wasm_import_span: wasm_import_span,
+    thread_local: thread_local,
+    thread_local_span: thread_local_span,
   }
 }
 
@@ -4657,6 +4716,16 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           "add an imported `extern \"C\" fn` declaration after `#wasm_import(...)`",
         )
       }
+      if attrs.thread_local {
+        p_err(
+          p,
+          attrs.thread_local_span,
+          "`#thread_local` must be followed by a top-level `let` declaration",
+          "top-level `let`",
+          "end of file",
+          "add a top-level `let` declaration after `#thread_local`",
+        )
+      }
       break
     }
     let start_span = p_peek_span(p)
@@ -4670,6 +4739,16 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
             "`extern \"C\" fn`",
             "`import`",
             "move `#wasm_import(...)` directly above an imported `extern \"C\" fn` declaration",
+          )
+        }
+        if attrs.thread_local {
+          p_err(
+            p,
+            attrs.thread_local_span,
+            "`#thread_local` is only allowed on top-level `let` declarations",
+            "top-level `let`",
+            "`import`",
+            "move `#thread_local` directly above a top-level `let` declaration",
           )
         }
         imports.push(p_parse_import_decl(p, start_span))
@@ -4686,7 +4765,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       _ => ()
     }
     if p_peek_is_use_decl(p) {
-      if attrs.derive_eq || attrs.no_io || attrs.into_attr || attrs.verify || attrs.verify_opaque || attrs.has_wasm_import {
+      if attrs.derive_eq || attrs.no_io || attrs.into_attr || attrs.verify || attrs.verify_opaque || attrs.has_wasm_import || attrs.thread_local {
         p_err(
           p,
           start_span,
@@ -4744,6 +4823,32 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
           )
       }
     }
+    if attrs.thread_local {
+      let ok_tl = match p_peek_kind(p) {
+        TKwLet => !is_val
+        TIdent => !is_val && p_peek_val(p) == "const"
+        _ => false
+      }
+      if !ok_tl {
+        p_err(
+          p,
+          attrs.thread_local_span,
+          "`#thread_local` is only allowed on top-level `let` declarations",
+          "top-level `let`",
+          "`" + (if is_val { "val" } else { p_peek(p).raw }) + "`",
+          "move `#thread_local` directly above a top-level `let` declaration",
+        )
+      } else if attrs.verify || attrs.verify_opaque || attrs.no_io || attrs.derive_eq || attrs.into_attr || attrs.has_wasm_import {
+        p_err(
+          p,
+          attrs.thread_local_span,
+          "`#thread_local` cannot be combined with other declaration attributes",
+          "`#thread_local` alone",
+          "another attribute on `#thread_local let`",
+          "remove the other attribute (`#verify`, `#verify_opaque`, `#no_io`, `#render_thread`, `#derive`, `#into`, `#wasm_import`) from the `#thread_local let` declaration",
+        )
+      }
+    }
     match p_peek_kind(p) {
       TKwStruct =>
         decls.push(p_parse_struct_decl(p, is_pub, is_val, derive_eq, start_span))
@@ -4764,7 +4869,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       TKwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, attrs, start_span))
       TKwTrait => decls.push(p_parse_trait_decl(p, is_pub, start_span))
       TKwImpl => decls.push(p_parse_impl_decl(p, is_pub, attrs.verify, start_span))
-      TKwLet => decls.push(p_parse_const_decl(p, is_pub, start_span))
+      TKwLet => decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, start_span))
       TIdent => {
         let kw = p_peek_val(p)
         let next_is_str = match p_peek_kind_at(p, 1) {
@@ -4796,7 +4901,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
               "machine",
             ),
           )
-          decls.push(p_parse_const_decl(p, is_pub, start_span))
+          decls.push(p_parse_const_decl(p, is_pub, attrs.thread_local, start_span))
         } else if !is_val && kw == "function" {
           let tok_span = p_peek_span(p)
           p_err_code(

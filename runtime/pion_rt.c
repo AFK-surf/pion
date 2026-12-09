@@ -149,7 +149,35 @@ typedef struct {
     PionWorklist drop;
     PionWorklist freeze;
     PionMapHint map_hint;
+    struct PionTlSlot *tl; uint32_t tl_cap; struct PionThreadExit *ed; /* #thread_local slots by id - 1; exit hook data */
 } PionThreadTLS;
+
+/* #thread_local slot; st: 0 unset, 1 initializing, 2 scalar, 3 object. */
+typedef struct PionTlSlot { uint64_t val; uint64_t st; } PionTlSlot;
+/* What the thread-exit hook needs, on the heap: macOS may free the
+ * _Thread_local block before other pthread key destructors run. */
+typedef struct PionThreadExit {
+    PionTlSlot *tl;
+    uint32_t tl_cap, tid;
+#if PION_USE_SLAB
+    PionSlabTLS *slab;
+#endif
+} PionThreadExit;
+/* #thread_local slot ids, the ST owner claim, and the thread-exit hook key
+ * (created lazily via pthread_once on POSIX; Windows uses a .CRT$XLB TLS callback). */
+static struct {
+    _Atomic uint32_t next_id, st_bound;
+#ifndef _WIN32
+    uint32_t key_ok;
+    pthread_once_t key_once;
+    pthread_key_t key;
+#endif
+} g_tl = {
+    .next_id = 1u,
+#ifndef _WIN32
+    .key_once = PTHREAD_ONCE_INIT,
+#endif
+};
 
 PION_HIDDEN uint32_t pion_mt_flag = 0;
 static _Atomic uint32_t g_pion_mt = 0;
@@ -160,36 +188,6 @@ static PION_NOINLINE PION_MINSIZE PionThreadTLS *pion_tls_raw(void) {
     return &tls_state;
 }
 
-static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_mt(void) {
-    PionThreadTLS *tls = pion_tls_raw();
-    if (__builtin_expect(tls->tid == 0u, 0)) {
-        uint32_t t;
-        do {
-            t = atomic_fetch_add_explicit(&g_next_tid, 1u, memory_order_relaxed);
-        } while (__builtin_expect(t < 2u, 0));
-        tls->tid = t;
-    }
-    return tls;
-}
-
-#if defined(__aarch64__) && defined(__linux__)
-#define PION_TLS_HOT() pion_tls_raw()
-#else
-#define PION_TLS_HOT() (&tls_state)
-#endif
-
-/* Hot: inline RC prologues call it once per function in MT mode to cache the
- * thread's non-zero tid (lazily assigned here for foreign threads). */
-PION_HOT uint64_t pion_cur_tid(void) {
-    if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
-        return 1u;
-    }
-    uint32_t t = PION_TLS_HOT()->tid;
-    if (__builtin_expect(t == 0u, 0)) {
-        t = pion_tls_mt()->tid;
-    }
-    return (uint64_t)t;
-}
 
 
 
@@ -236,7 +234,8 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
     X(spawn, "invalid scope_spawn") \
     X(argv_index, "argv index out of bounds") \
     X(spawn_failed, PION_SPAWN_FAILURE) \
-    X(mutex_unlock, "mutex unlock without lock")
+    X(mutex_unlock, "mutex unlock without lock") \
+    X(tl_bad, "#thread_local reentry")
 
 struct PionErrors {
 #define PION_ERROR_FIELD(key, message) char key[sizeof(message)];
@@ -324,6 +323,69 @@ PION_MINSIZE double pion_math_pow(double x, double y) {
 #define PION_RT_REALLOC realloc
 #define PION_RT_FREE    free
 #endif
+
+static void pion_thread_exit(void *arg);
+
+#ifndef _WIN32
+static PION_COLD PION_MINSIZE void pion_tl_key_init(void) {
+    g_tl.key_ok = pthread_key_create(&g_tl.key, pion_thread_exit) == 0;
+}
+#endif
+
+/* Gives the thread (owner `tls->tid`, slab `tls->slab`) its exit hook:
+ * #thread_local drops, then slab drain. The hook data lives on the heap
+ * because macOS may free the _Thread_local block before key destructors run;
+ * Windows finds it through `tls_state` in its TLS callback. */
+static inline void pion_tls_attach(PionThreadTLS *tls) {
+    PionThreadExit *ed = (PionThreadExit *)PION_RT_CALLOC(1, sizeof(PionThreadExit));
+    if (!ed) pion_oom();
+    ed->tid = tls->tid;
+#if PION_USE_SLAB
+    ed->slab = tls->slab;
+#endif
+#ifndef _WIN32
+    pthread_once(&g_tl.key_once, pion_tl_key_init);
+    if (!g_tl.key_ok || pthread_setspecific(g_tl.key, ed) != 0) pion_oom();
+#endif
+    tls->ed = ed;
+}
+
+static PION_NOINLINE PION_COLD PION_MINSIZE PionThreadTLS *pion_tls_mt(void) {
+    PionThreadTLS *tls = pion_tls_raw();
+    /* Every thread that runs MT code (or owns #thread_local slots) gets a tid
+     * (lazily, foreign threads included) and its exit hook once. */
+    if (__builtin_expect(!tls->ed, 0)) {
+        if (!tls->tid) {
+            uint32_t t;
+            do {
+                t = atomic_fetch_add_explicit(&g_next_tid, 1u, memory_order_relaxed);
+            } while (__builtin_expect(t < 2u, 0));
+            tls->tid = t;
+        }
+        pion_tls_attach(tls);
+    }
+    return tls;
+}
+
+#if defined(__aarch64__) && defined(__linux__)
+#define PION_TLS_HOT() pion_tls_raw()
+#else
+#define PION_TLS_HOT() (&tls_state)
+#endif
+
+/* Hot: inline RC prologues call it once per function in MT mode to cache the
+ * thread's non-zero tid (lazily assigned here for foreign threads). */
+PION_HOT uint64_t pion_cur_tid(void) {
+    if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
+        return 1u;
+    }
+    uint32_t t = PION_TLS_HOT()->tid;
+    if (__builtin_expect(t == 0u, 0)) {
+        t = pion_tls_mt()->tid;
+    }
+    return (uint64_t)t;
+}
+
 
 #if PION_USE_SLAB
 
@@ -450,8 +512,8 @@ typedef struct PionSlabPage {
 } PionSlabPage;
 #endif
 
-static struct {
 #ifdef PION_SLAB_VM
+static struct {
     PionSlabPage *pages;
 #ifndef _WIN32
     char *map_cur;
@@ -462,30 +524,15 @@ static struct {
 #else
     pthread_mutex_t lock;
 #endif
-#endif
-#ifdef _WIN32
-    INIT_ONCE fls_once;
-    DWORD fls_idx;
-#else
-    pthread_once_t key_once;
-    pthread_key_t key;
-#endif
 } g_slab_vm = {
-#ifdef PION_SLAB_VM
     .pages = NULL,
 #ifdef _WIN32
     .lock = SRWLOCK_INIT,
 #else
     .lock = PTHREAD_MUTEX_INITIALIZER,
 #endif
-#endif
-#ifdef _WIN32
-    .fls_once = INIT_ONCE_STATIC_INIT,
-    .fls_idx = FLS_OUT_OF_INDEXES,
-#else
-    .key_once = PTHREAD_ONCE_INIT,
-#endif
 };
+#endif
 
 /* Strict-aliasing-safe intrusive freelist links in free slots (>= 32 B):
  * offset 0 chains slots inside a list; offset sizeof(void*) chains list heads
@@ -738,40 +785,15 @@ PION_MINSIZE static void pion_slab_thread_cleanup(void *arg) {
     }
 }
 
-#ifdef _WIN32
-static PION_MINSIZE VOID WINAPI pion_slab_fls_cleanup(PVOID arg) {
-    pion_slab_thread_cleanup(arg);
-}
-
-static PION_MINSIZE BOOL CALLBACK pion_slab_fls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-    (void)once;
-    (void)param;
-    (void)ctx;
-    g_slab_vm.fls_idx = FlsAlloc(pion_slab_fls_cleanup);
-    return TRUE;
-}
-#else
-static PION_COLD PION_MINSIZE void pion_slab_key_init(void) {
-    (void)pthread_key_create(&g_slab_vm.key, pion_slab_thread_cleanup);
-}
-#endif
-
 static PION_NOINLINE PION_COLD PION_MINSIZE PionHeader *pion_slab_alloc_slow(PionSlabTLS *s, uint32_t cls) {
     if (__builtin_expect(!s, 0)) {
         s = (PionSlabTLS *)PION_RT_CALLOC(1, sizeof(PionSlabTLS));
         if (__builtin_expect(!s, 0)) {
             pion_oom();
         }
-#ifdef _WIN32
-        InitOnceExecuteOnce(&g_slab_vm.fls_once, pion_slab_fls_init, NULL, NULL);
-        if (g_slab_vm.fls_idx != FLS_OUT_OF_INDEXES) {
-            (void)FlsSetValue(g_slab_vm.fls_idx, s);
-        }
-#else
-        pthread_once(&g_slab_vm.key_once, pion_slab_key_init);
-        (void)pthread_setspecific(g_slab_vm.key, s);
-#endif
-        pion_tls_mt()->slab = s;
+        PionThreadTLS *tls = pion_tls_mt();
+        tls->slab = s;
+        tls->ed->slab = s;
     }
 #ifndef PION_SLAB_VM
     /* Keep the defensive pop for the non-VM fallback. VM callers arrive
@@ -1659,9 +1681,13 @@ static PionWorklist g_imm_roots;
 PION_MINSIZE void pion_enter_mt(void) {
     if (atomic_exchange_explicit(&g_pion_mt, 1u, memory_order_acq_rel) == 0u) {
         PionThreadTLS *tls = pion_tls_raw();
-        if (tls->tid == 0u) tls->tid = 1u;
+        /* The ST owner (tid 1, main slab) is whoever first used #thread_local,
+         * else the caller; another caller borrows tid 1 only to freeze roots. */
+        uint32_t own = tls->tid == 1u ||
+            !atomic_exchange_explicit(&g_tl.st_bound, 1u, memory_order_acq_rel);
+        tls->tid = 1u;
 #if PION_USE_SLAB
-        if (tls->slab == NULL) tls->slab = &g_main_slab;
+        if (own && tls->slab == NULL) tls->slab = &g_main_slab;
 #endif
         pion_mt_flag = 1u;
         void **roots = g_imm_roots.q;
@@ -1678,7 +1704,110 @@ PION_MINSIZE void pion_enter_mt(void) {
             hdr->flags = (uint16_t)(hdr->flags | PION_FLAG_IMMORTAL);
         }
         if (roots) PION_RT_FREE(roots);
+        if (!own) tls->tid = 0u;
     }
+}
+
+static PION_MINSIZE void pion_thread_exit(void *arg) {
+    PionThreadExit *ed = (PionThreadExit *)arg;
+    /* Runs on the exiting thread, whose TLS block may already be a fresh one
+     * (macOS): restore the owner identity from the hook data. */
+    PionThreadTLS *tls = pion_tls_raw();
+    tls->tid = ed->tid;
+#if PION_USE_SLAB
+    tls->slab = ed->slab;
+#endif
+    /* Drop #thread_local objects while the slab is live; later accesses trap. */
+    tls->tl = (PionTlSlot *)(uintptr_t)1u;
+    tls->tl_cap = 0u;
+    tls->ed = NULL;
+    for (uint32_t i = 0; i < ed->tl_cap; i++) {
+        if (ed->tl[i].st == 3u) pion_rc_dec((void *)(uintptr_t)ed->tl[i].val);
+    }
+    PION_RT_FREE(ed->tl);
+#if PION_USE_SLAB
+    pion_slab_thread_cleanup(ed->slab);
+#endif
+    PION_RT_FREE(ed);
+}
+
+#ifdef _WIN32
+/* PE TLS callback (.CRT$XLB runs before the CRT's own XLC/XLD callbacks):
+ * DLL_THREAD_DETACH comes only on the exiting OS thread itself, never for
+ * fibers or other threads. */
+static VOID NTAPI pion_tls_callback(PVOID h, DWORD reason, PVOID reserved) {
+    (void)h;
+    (void)reserved;
+    if (reason != DLL_THREAD_DETACH) return;
+    PionThreadExit *ed = tls_state.ed;
+    if (ed) pion_thread_exit(ed);
+}
+#ifdef _MSC_VER
+#pragma comment(linker, "/INCLUDE:_tls_used")
+#pragma comment(linker, "/INCLUDE:pion_tls_callback_p")
+#pragma section(".CRT$XLB", read)
+__declspec(allocate(".CRT$XLB")) const PIMAGE_TLS_CALLBACK pion_tls_callback_p = pion_tls_callback;
+#else
+__attribute__((section(".CRT$XLB"), used)) const PIMAGE_TLS_CALLBACK pion_tls_callback_p = pion_tls_callback;
+#endif
+#endif
+
+static PION_NOINLINE PION_COLD PION_MINSIZE uint64_t pion_tl_slow(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_obj) {
+    PionThreadTLS *tls = pion_tls_raw();
+    _Atomic uint32_t *cell = (_Atomic uint32_t *)id_cell;
+    uint32_t id = atomic_load_explicit(cell, memory_order_relaxed);
+    if (!id) {
+        uint32_t fresh = atomic_fetch_add_explicit(&g_tl.next_id, 1u, memory_order_relaxed);
+        if (atomic_compare_exchange_strong_explicit(cell, &id, fresh, memory_order_relaxed, memory_order_relaxed)) id = fresh;
+    }
+    PionTlSlot *s = tls->tl;
+    uint32_t cap = tls->tl_cap;
+    if ((uintptr_t)s == 1u) PION_FAIL(tl_bad);
+    if (id > cap) {
+        /* First use on this thread. The first ST thread takes the ST owner
+         * (tid 1, main slab); any other forces MT (where pion_enter_mt lends
+         * it tid 1 only to freeze the roots). Either way pion_tls_mt then
+         * gives it its tid (if still unset) and its exit hook. */
+        if (!s) {
+            if (!atomic_load_explicit(&g_pion_mt, memory_order_acquire) &&
+                !atomic_exchange_explicit(&g_tl.st_bound, 1u, memory_order_acq_rel)) {
+                tls->tid = 1u;
+#if PION_USE_SLAB
+                tls->slab = &g_main_slab;
+#endif
+            } else {
+                pion_enter_mt();
+            }
+            (void)pion_tls_mt();
+        }
+        uint32_t ncap = (id + 7u) & ~7u;
+        s = (PionTlSlot *)PION_RT_REALLOC(s, (size_t)ncap * sizeof(PionTlSlot));
+        if (!s) pion_oom();
+        memset(s + cap, 0, (size_t)(ncap - cap) * sizeof(PionTlSlot));
+        tls->tl = s;
+        tls->tl_cap = ncap;
+        tls->ed->tl = s;
+        tls->ed->tl_cap = ncap;
+    }
+    s += id - 1u;
+    if (s->st == 1u) PION_FAIL(tl_bad);
+    if (!s->st) {
+        s->st = 1u;
+        uint64_t v = init_fn();
+        s = tls->tl + (id - 1u); /* init_fn may have grown the slot array */
+        s->val = v;
+        s->st = 2u | (uint32_t)is_obj; /* is_obj is 0 or 1 */
+    }
+    return s->val;
+}
+
+/* Borrowed bits of the calling thread's #thread_local value (caller retains). */
+PION_HOT uint64_t pion_tl_get(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_obj) {
+    PionThreadTLS *tls = PION_TLS_HOT();
+    uint32_t i = atomic_load_explicit((_Atomic uint32_t *)id_cell, memory_order_relaxed) - 1u;
+    PionTlSlot *s;
+    if (__builtin_expect(i < tls->tl_cap && (s = tls->tl + i)->st >= 2u, 1)) return s->val;
+    return pion_tl_slow(id_cell, init_fn, is_obj);
 }
 
 PION_MINSIZE void pion_once_call(uint32_t *guard, void (*init_fn)(void)) {

@@ -399,7 +399,7 @@ pub fn format_impl_sig(id : ImplDecl) -> String {
 
 ///|
 pub fn format_const_sig(cd : ConstDecl) -> String {
-  "const " + cd.name + ": " + type_expr_to_string(cd.ty)
+  (if cd.is_thread_local { "#thread_local const " } else { "const " }) + cd.name + ": " + type_expr_to_string(cd.ty)
 }
 
 ///|
@@ -8433,7 +8433,14 @@ fn sig_emit_const_decl_entries(
     sb.write_string(cctx.extra_fdeps[ei])
     ei = ei + 1
   }
-  sig_write_dep_line(sb, "#cdep ", cd.name, ident_list, call_list)
+  if cd.is_thread_local {
+    // Lazily run on first read: a pseudo-function the readers call
+    // (`sig_tl_reads_as_calls`), never a node of the init order. The
+    // function-value summaries below still describe calls through it.
+    sig_write_dep_line(sb, "#fdep ", "tl:" + cd.name, ident_list, call_list)
+  } else {
+    sig_write_dep_line(sb, "#cdep ", cd.name, ident_list, call_list)
+  }
   let mut const_rhs = cd.value
   let mut unwrap_more = true
   while unwrap_more {
@@ -11362,7 +11369,7 @@ pub fn xpkg_pub_syms_from_pkg(pkg : Package) -> XpkgPubSyms {
         DConst(cd) =>
           if cd.is_pub {
             pub_consts.set(cd.name, true)
-          } else if xpkg_is_const_scalar_expr(cd.value) {
+          } else if !cd.is_thread_local && xpkg_is_const_scalar_expr(cd.value) {
             scalar_consts.set(cd.name, true)
           } else {
             priv_nonscalar_consts.set(cd.name, true)
@@ -13222,7 +13229,8 @@ fn stub_collect_reachable_priv_deps(
         }
         DConst(cd) =>
           if !cd.is_pub {
-            priv_consts.set(cd.name, cd.value)
+            // A kept `#thread_local` stub carries only its type (no initializer).
+            priv_consts.set(cd.name, if cd.is_thread_local { EUnit(cd.span) } else { cd.value })
           }
         _ => ()
       }
@@ -13571,11 +13579,17 @@ fn emit_file_stub_with_syms(
       }
       DConst(cd) => {
         if prune_priv && !cd.is_pub && !keep_priv_consts.contains(cd.name) {
+          if cd.is_thread_local {
+            sb.write_string("#thread_local\n")
+          }
           sb.write_string("let ")
           sb.write_string(cd.name)
           sb.write_string(" : Unit = panic()\n")
           di = di + 1
           continue
+        }
+        if cd.is_thread_local {
+          sb.write_string("#thread_local\n")
         }
         if cd.is_pub {
           sb.write_string("pub ")
@@ -13584,11 +13598,11 @@ fn emit_file_stub_with_syms(
         sb.write_string(cd.name)
         sb.write_string(" : ")
         sb.write_string(type_expr_to_string(cd.ty))
-        let emit_const_val = keep_priv_consts.contains(cd.name) ||
+        let emit_const_val = !cd.is_thread_local && (keep_priv_consts.contains(cd.name) ||
           match xpkg_syms {
             Some(_) => !cd.is_pub && xpkg_is_const_scalar_expr(cd.value)
             None => false
-          }
+          })
         if emit_const_val {
           sb.write_string(" = ")
           stub_write_expr_loc(sb, loc, cd.value)
@@ -15462,7 +15476,8 @@ fn sig_push_rev_edge(
 }
 
 ///|
-pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInitPlan {
+pub fn compute_const_init_plan_from_sigs(raw_sigs : Array[String]) -> ConstInitPlan {
+  let file_sigs = sig_tl_reads_as_calls(raw_sigs)
   if SIG_DEMAND_FORCE_FULL.load() != 0 {
     sig_record_demand_sigs_trace("full")
     return compute_const_init_plan_from_sigs_full(file_sigs)
@@ -21319,7 +21334,7 @@ pub fn compute_const_init_plan_from_pkg_tc_with_stats(
             mi = mi + 1
           }
         }
-        DConst(cd) => {
+        DConst(cd) if !cd.is_thread_local => {
           const_count = const_count + 1
           let csb = StringBuilder()
           sig_emit_const_decl_entries(csb, cd, tc.resolved_method_calls, true)
@@ -22532,7 +22547,8 @@ pub fn compute_const_init_plan_from_pkg_tc(
   pkg : Package,
   tc : TypeChecker,
 ) -> ConstInitPlan {
-  if SIG_DEMAND_FORCE_FULL.load() != 0 {
+  // `#thread_local` reads route through `tl:` rows the demand stages never scan.
+  if SIG_DEMAND_FORCE_FULL.load() != 0 || tc.thread_local_consts.length() > 0 {
     return compute_const_init_plan_from_pkg_tc_full(pkg, tc)
   }
   let res = compute_const_init_plan_from_pkg_tc_with_stats(pkg, tc)
@@ -22724,7 +22740,7 @@ fn summarize_file_sigs_with_plan(
             Some(entry) => {
               if entry.kind == "fn" && entry.name == "main" {
                 has_main = true
-              } else if entry.kind == "const" {
+              } else if entry.kind == "const" && !starts_with_str(entry.signature, "#thread_local ") {
                 has_const = true
               }
               entries.push(entry)
@@ -22811,13 +22827,94 @@ pub fn summarize_file_sigs_try_lite(
   if SIG_DEMAND_FORCE_FULL.load() != 0 {
     return None
   }
-  match sig_try_const_plan_from_sigs_fast(file_sigs) {
+  match sig_try_const_plan_from_sigs_fast(sig_tl_reads_as_calls(file_sigs)) {
     Some(plan) => {
       sig_record_demand_sigs_trace(if plan.order.length() == 0 { "0" } else { "1" })
       Some(summarize_file_sigs_with_plan(pkg_name, file_sigs, plan))
     }
     None => None
   }
+}
+
+///|
+/// `#thread_local` bindings initialize on first read, so a read of one (an
+/// ident in a `#cdep` / `#fdep` row) runs its initializer: rewrite it as a call
+/// of the binding's `#fdep tl:NAME` row. Constants then order after what the
+/// initializer reads and `A -> TL -> A` is an `E_CONST_CYCLE`, while bindings
+/// that only reach each other stay recursion (a runtime reentry panic).
+fn sig_tl_reads_as_calls(file_sigs : Array[String]) -> Array[String] {
+  let tl : Map[String, Bool] = Map([])
+  let mut fi = 0
+  while fi < file_sigs.length() {
+    if file_sigs[fi].contains("#thread_local const ") {
+      let lines = split_lines(file_sigs[fi])
+      let mut li = 0
+      while li < lines.length() {
+        if starts_with_str(lines[li], "#thread_local const ") {
+          tl.set(extract_sig_name(lines[li], 20), true)
+        }
+        li = li + 1
+      }
+    }
+    fi = fi + 1
+  }
+  if tl.length() == 0 {
+    return file_sigs
+  }
+  let out : Array[String] = []
+  fi = 0
+  while fi < file_sigs.length() {
+    let lines = split_lines(file_sigs[fi])
+    let sb = StringBuilder()
+    let mut li = 0
+    while li < lines.length() {
+      let line = lines[li]
+      // `#cdep NAME|ids|calls`, `#fdep KEY|ids|calls`, `#fdef KEY|pi|pname|ids|calls`
+      let hdr = if starts_with_str(line, "#cdep ") || starts_with_str(line, "#fdep ") {
+        1
+      } else if starts_with_str(line, "#fdef ") {
+        3
+      } else {
+        0
+      }
+      let mut p1 = if hdr > 0 { 5 } else { -1 }
+      let mut h = 0
+      while h < hdr && p1 >= 0 {
+        p1 = sig_find_char(line, 124, p1 + 1)
+        h = h + 1
+      }
+      let p2 = if p1 > 6 { sig_find_char(line, 124, p1 + 1) } else { -1 }
+      if p2 > p1 {
+        let ids = sig_split_csv(slice_str(line, p1 + 1, p2))
+        let keep : Array[String] = []
+        let calls = sig_split_csv(slice_str(line, p2 + 1, line.length()))
+        let mut k = 0
+        while k < ids.length() {
+          if tl.contains(ids[k]) { sig_push_unique_str(calls, "tl:" + ids[k]) } else { keep.push(ids[k]) }
+          k = k + 1
+        }
+        // Calling a function value held in a binding also reads the binding.
+        let n_calls = calls.length()
+        k = 0
+        while k < n_calls {
+          let at = sig_find_char(calls[k], 64, 0)
+          let callee = if at > 0 { slice_str(calls[k], 0, at) } else { calls[k] }
+          if tl.contains(callee) {
+            sig_push_unique_str(calls, "tl:" + callee)
+          }
+          k = k + 1
+        }
+        sig_write_dep_line(sb, slice_str(line, 0, 6), slice_str(line, 6, p1), keep, calls)
+      } else {
+        sb.write_string(line)
+        sb.write_string("\n")
+      }
+      li = li + 1
+    }
+    out.push(sb.to_string())
+    fi = fi + 1
+  }
+  out
 }
 
 ///|
@@ -23003,6 +23100,12 @@ fn parse_sig_entry_line(line : String) -> Option[SigEntry] {
     Some(SigEntry::{
       kind: "fn",
       name: extract_sig_name(line, sig_fn_name_offset(line)),
+      signature: line,
+    })
+  } else if starts_with_str(line, "#thread_local const ") {
+    Some(SigEntry::{
+      kind: "const",
+      name: extract_sig_name(line, 20),
       signature: line,
     })
   } else if starts_with_str(line, "const ") {

@@ -140,6 +140,7 @@ typedef struct PionMap {
 extern PION_HIDDEN uint32_t pion_mt_flag;
 void     pion_enter_mt(void);
 void     pion_once_call(uint32_t *guard, void (*init_fn)(void));
+uint64_t pion_tl_get(uint32_t *id_cell, uint64_t (*init_fn)(void), int32_t is_obj);
 uint64_t pion_cur_tid(void);
 void*    pion_alloc(uint32_t payload_size, uint16_t type_tag, PionDropFn drop_fn);
 /* Release fully free native slab pages visible to this thread and trim its
@@ -240,7 +241,7 @@ void*    pion_map_new_int(int32_t val_is_obj);
 int64_t  pion_map_len(void *m);
 /* Keep one copy of shared fast-path primitives in size-optimized builds.
  * Speed builds retain the optimizer's original inlining policy. */
-#if defined(__OPTIMIZE_SIZE__) && !defined(__clang__)
+#if defined(__OPTIMIZE_SIZE__)
 #define PION_SIZE_SHARED PION_NOINLINE
 #define PION_SIZE_EQ PION_NOINLINE
 #else

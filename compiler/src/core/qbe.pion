@@ -5097,6 +5097,81 @@ fn qbe_ext_const_sym(canon_pkg : String, name : String) -> String {
 }
 
 ///|
+fn qbe_local_tl_sym(g : QbeGen, name : String) -> String {
+  "$pion_" + g.pkg_prefix + "tl_" + name
+}
+
+///|
+fn qbe_ext_tl_sym(canon_pkg : String, name : String) -> String {
+  "$pion_" + qbe_pkg_prefix_for(canon_pkg, true) + "tl_" + name
+}
+
+///|
+/// `#thread_local let NAME` (SPEC.md §3.2): `<sym>_init` returns the owned
+/// initial value as `l` bits; `<sym>_get` returns a +1 value of the calling
+/// thread. Native keeps the per-thread slot in the runtime (`pion_tl_get`, which
+/// lazily inits, traps on recursive init and drops objects at thread exit);
+/// single-threaded Wasm32 keeps one static slot with the same lazy init and
+/// recursive-init panic (no new imports).
+fn qbe_emit_tl_decls(g : QbeGen, tc : TypeChecker, tl_decls : Array[ConstDecl], out : StringBuilder, export_get : Bool) -> Unit {
+  let mut i = 0
+  while i < tl_decls.length() {
+    let cd = tl_decls[i]
+    let cty = match tc.consts.get(cd.name) {
+      Some(t) => t
+      None => TError
+    }
+    let sym = qbe_local_tl_sym(g, cd.name)
+    qbe_reset_init_const_fn_state(g, "@start", sym + "_init")
+    if !pir_try_emit_const_init(g, tc, cd, cty, "") {
+      panic("ICE: PIR failed to lower #thread_local " + cd.name)
+    }
+    out.write_string("function l " + sym + "_init() {\n@start\n")
+    out.write_builder(g.fn_allocs)
+    out.write_builder(g.fn_body)
+    out.write_string("}\n\n")
+    let abi = qbe_abi_ty(cty)
+    let inc = if qbe_is_obj_ty(g, cty) { "    call $pion_rc_inc(l %v)\n" } else { "" }
+    if g.target_wasm {
+      out.write_string("data " + sym + "_state = align 4 { w 0 }\ndata " + sym + "_val = align 8 { z 8 }\n")
+    }
+    if export_get {
+      out.write_string("export ")
+    }
+    out.write_string("function " + abi + " " + sym + "_get() {\n@start\n")
+    if g.target_wasm {
+      let msg_id = qbe_intern_cstring(g, "#thread_local reentry")
+      let file_id = qbe_intern_cstring(g, cd.span.file)
+      out.write_string("    %st =w loaduw " + sym + "_state\n    %rdy =w ceqw %st, 2\n    jnz %rdy, @ready, @chk\n@chk\n    jnz %st, @rec, @do_init\n")
+      out.write_string("@rec\n    call $pion_panic(l $pion_cstr_" + msg_id.to_string() + ", l $pion_cstr_" + file_id.to_string() + ", w " + cd.span.line.to_string() + ")\n    hlt\n")
+      out.write_string("@do_init\n    storew 1, " + sym + "_state\n    %iv =l call " + sym + "_init()\n    storel %iv, " + sym + "_val\n    storew 2, " + sym + "_state\n    jmp @ready\n")
+      out.write_string("@ready\n    %v =l loadl " + sym + "_val\n")
+    } else {
+      out.write_string("    %v =l call $pion_tl_get(l " + sym + "_slot, l " + sym + "_init, w " + (if inc.length() > 0 { "1" } else { "0" }) + ")\n")
+    }
+    out.write_string(inc)
+    if abi == "w" || abi == "s" {
+      out.write_string("    %w =w copy %v\n")
+    }
+    out.write_string(
+      if abi == "w" {
+        "    ret %w\n}\n\n"
+      } else if abi == "s" {
+        "    %r =s cast %w\n    ret %r\n}\n\n"
+      } else if abi == "d" {
+        "    %r =d cast %v\n    ret %r\n}\n\n"
+      } else {
+        "    ret %v\n}\n\n"
+      },
+    )
+    if !g.target_wasm {
+      out.write_string("data " + sym + "_slot = align 4 { w 0 }\n")
+    }
+    i = i + 1
+  }
+}
+
+///|
 /// `==` on an enum (the checker only admits payload-less ones) compares the
 /// variant tags: each package emits its own static constant per variant, so
 /// pointer identity would differ across packages.
@@ -13246,7 +13321,7 @@ fn qbe_record_pkg_scalar_consts(g : QbeGen, pkg : Package, tc : TypeChecker, onl
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DConst(cd) => decls.push(cd)
+        DConst(cd) if !cd.is_thread_local => decls.push(cd)
         _ => ()
       }
       di = di + 1
@@ -21322,6 +21397,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   let export_internals = tc.exports_internals
   g.export_internals = export_internals
   let const_decls : Array[ConstDecl] = []
+  let tl_decls : Array[ConstDecl] = []
 
   let mut fi = 0
   while fi < pkg.files.length() {
@@ -21331,10 +21407,13 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
       match f.decls[di] {
         DStruct(_) => ()
         DEnum(ed) => g.enum_order.push(ed.name)
-        DConst(cd) => {
-          g.const_order.push(cd.name)
-          const_decls.push(cd)
-        }
+        DConst(cd) =>
+          if cd.is_thread_local {
+            tl_decls.push(cd)
+          } else {
+            g.const_order.push(cd.name)
+            const_decls.push(cd)
+          }
         DFn(_) | DExternFn(_) | DTrait(_) | DImpl(_) | DTest(_) => ()
       }
       di = di + 1
@@ -21391,6 +21470,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
     }
     fi = fi + 1
   }
+  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg || export_internals)
   qbe_drain_mono_queue(g, fns_buf)
 
   let out = StringBuilder()
@@ -22149,9 +22229,14 @@ fn qbe_const_expr_is_pure_d(g : QbeGen, expr : Expr, depth : Int) -> Bool {
     | EChar(_, _)
     | EString(_, _)
     | EUnit(_)
-    | EIdent(_, _)
-    | EPath(_, _, _)
     | EClosure(_, _, _, _) => true
+    // Reading a `#thread_local` runs its initializer on first use.
+    EIdent(n, _) => !g.tc.thread_local_consts.contains(n)
+    EPath(q, n, _) =>
+      match resolve_pkg_for_lookup(g.tc, q, false) {
+        Some(ip) => !ip.tc.thread_local_consts.contains(n)
+        None => true
+      }
     EMove(inner, _) | ENamedArg(_, _, inner, _) | EField(inner, _, _) =>
       qbe_const_expr_is_pure_d(g, inner, depth + 1)
     EDotVariant(_, args, sp) =>
@@ -22942,7 +23027,7 @@ pub fn cli_prepare_qbe_units(
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DConst(_) => {
+        DConst(cd) if !cd.is_thread_local => {
           has_const = true
           break
         }
@@ -23119,6 +23204,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   g.pkg_fn_file = prep.pkg_fn_file
   let f = prep.pkg.files[unit_idx]
   let const_decls : Array[ConstDecl] = []
+  let tl_decls : Array[ConstDecl] = []
   let mut unit_has_main = false
   let mut unit_has_extern_body = false
 
@@ -23127,10 +23213,13 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
     match f.decls[di] {
       DStruct(_) => ()
       DEnum(ed) => g.enum_order.push(ed.name)
-      DConst(cd) => {
-        g.const_order.push(cd.name)
-        const_decls.push(cd)
-      }
+      DConst(cd) =>
+        if cd.is_thread_local {
+          tl_decls.push(cd)
+        } else {
+          g.const_order.push(cd.name)
+          const_decls.push(cd)
+        }
       DFn(fd) =>
         if fd.receiver_type == "" && fd.name == "main" {
           unit_has_main = true
@@ -23216,6 +23305,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
     }
     di = di + 1
   }
+  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, true)
   qbe_drain_mono_queue(g, fns_buf)
 
   let out = StringBuilder()
@@ -23564,6 +23654,7 @@ pub fn emit_qbe_test_package_target_release_opts(
   let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
   g.j2_disable_mask = j2_disable_mask
   let const_decls : Array[ConstDecl] = []
+  let tl_decls : Array[ConstDecl] = []
   let test_decls : Array[TestDecl] = []
   let test_names : Array[String] = []
 
@@ -23575,10 +23666,13 @@ pub fn emit_qbe_test_package_target_release_opts(
       match f.decls[di] {
         DStruct(_) => ()
         DEnum(ed) => g.enum_order.push(ed.name)
-        DConst(cd) => {
-          g.const_order.push(cd.name)
-          const_decls.push(cd)
-        }
+        DConst(cd) =>
+          if cd.is_thread_local {
+            tl_decls.push(cd)
+          } else {
+            g.const_order.push(cd.name)
+            const_decls.push(cd)
+          }
         DTest(td) =>
           if !td.is_bench {
             test_decls.push(td)
@@ -23637,6 +23731,7 @@ pub fn emit_qbe_test_package_target_release_opts(
     }
     fi = fi + 1
   }
+  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg)
   qbe_drain_mono_queue(g, fns_buf)
 
   let tests_buf = StringBuilder()
@@ -23940,6 +24035,7 @@ pub fn emit_qbe_benches_target(
   g.collect_syms = emit_syms_sidecar
   g.prof_sites = prof_sites && emit_syms_sidecar && !g.target_wasm
   let const_decls : Array[ConstDecl] = []
+  let tl_decls : Array[ConstDecl] = []
   let bench_decls : Array[TestDecl] = []
   let bench_names : Array[String] = []
 
@@ -23951,10 +24047,13 @@ pub fn emit_qbe_benches_target(
       match f.decls[di] {
         DStruct(_) => ()
         DEnum(ed) => g.enum_order.push(ed.name)
-        DConst(cd) => {
-          g.const_order.push(cd.name)
-          const_decls.push(cd)
-        }
+        DConst(cd) =>
+          if cd.is_thread_local {
+            tl_decls.push(cd)
+          } else {
+            g.const_order.push(cd.name)
+            const_decls.push(cd)
+          }
         DTest(td) =>
           if td.is_bench {
             bench_decls.push(td)
@@ -24013,6 +24112,7 @@ pub fn emit_qbe_benches_target(
     }
     fi = fi + 1
   }
+  qbe_emit_tl_decls(g, tc, tl_decls, fns_buf, tc.multi_pkg)
   qbe_drain_mono_queue(g, fns_buf)
 
   let benches_buf = StringBuilder()

@@ -185,7 +185,10 @@ AR_FORMAT=""
 case "$UNAME_S:$UNAME_M" in
   Darwin:*)
     CC="${CC:-clang}"
-    RT_FLAGS="-std=c11 -O2 -fno-asynchronous-unwind-tables"
+    # -Os like Linux ARM64 / Windows ARM64: Apple Clang -O2 over-expands ~15
+    # runtime functions (pion_map_set, pion_rc_mask, pion_str_split, ...) by
+    # ~0.4 KB without hot-path gains; default stack protection stays on.
+    RT_FLAGS="-std=c11 -Os -fno-asynchronous-unwind-tables"
     _mac_host="$(sw_vers -productVersion 2>/dev/null || true)"
     _mac_ver="$(_PION_HOST_VER="$_mac_host" _PION_ARCH="$UNAME_M" awk '
       BEGIN {
