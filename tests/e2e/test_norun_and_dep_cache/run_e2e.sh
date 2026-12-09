@@ -1459,4 +1459,171 @@ txt = open(sys.argv[1]).read()
 assert "priv_obj" not in txt and "built good" not in txt, f"printed deleted priv_obj path: {txt!r}"
 PYEOF
 
+# R14-1: `[link.test]` and `[link]` `c_sources` containing `#pragma comment(lib, ...)` (`.deplibs`
+# on Linux clang+lld) must bypass binary-level CAS caching so updating the indirectly linked
+# archive invalidates warm `test --no-run -o` AND `build -o` binaries (while cstub `.o` stays cached).
+if command -v clang >/dev/null 2>&1 && [ "$(uname -s)" = "Linux" ] && (command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1); then
+  CSRC_DEPLIB_PKG="$TMP/csrc_deplib_pkg"
+  mkdir -p "$CSRC_DEPLIB_PKG/src"
+  CSRC_PAY_A="$CSRC_DEPLIB_PKG/payload.a"
+  cat > "$CSRC_DEPLIB_PKG/pion.toml" <<'EOF'
+[package]
+name = "csrc_deplib_pkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["bridge.c"]
+flags = ["-fuse-ld=lld"]
+EOF
+  cat > "$CSRC_DEPLIB_PKG/bridge.c" <<EOF
+#include <stdint.h>
+#pragma comment(lib, "$CSRC_PAY_A")
+extern int64_t payload_val(void);
+int64_t bridge_val(void) { return payload_val(); }
+EOF
+  cat > "$CSRC_DEPLIB_PKG/src/main.pion" <<'EOF'
+extern "C" fn bridge_val() -> Int = "bridge_val"
+pub fn main(world : World) -> Int {
+  io_println(world, bridge_val().to_string())
+  0
+}
+EOF
+  cat > "$CSRC_DEPLIB_PKG/src/lib_test.pion" <<'EOF'
+test "csrc_deplib_payload" {
+  debug_assert(bridge_val() == 7, "csrc_deplib_payload")
+}
+EOF
+  printf '#include <stdint.h>\nint64_t payload_val(void) { return 7; }\n' > "$CSRC_DEPLIB_PKG/p.c"
+  clang -c "$CSRC_DEPLIB_PKG/p.c" -o "$CSRC_DEPLIB_PKG/p.o"
+  ar rcs "$CSRC_PAY_A" "$CSRC_DEPLIB_PKG/p.o"
+  CAS_CDEPLIB="$TMP/cas_csrc_deplib"
+  mkdir -p "$CAS_CDEPLIB"
+  CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" test --no-run --json -o "$TMP/cdep_t1" "$CSRC_DEPLIB_PKG" > "$TMP/cdep_t1.json"
+  "$TMP/cdep_t1" 0
+  CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_b1" "$CSRC_DEPLIB_PKG"
+  [ "$("$TMP/cdep_b1")" = "7" ]
+  # Update ONLY payload.a (7 -> 8) without touching bridge.c or .pion
+  printf '#include <stdint.h>\nint64_t payload_val(void) { return 8; }\n' > "$CSRC_DEPLIB_PKG/p.c"
+  clang -c "$CSRC_DEPLIB_PKG/p.c" -o "$CSRC_DEPLIB_PKG/p.o"
+  rm -f "$CSRC_PAY_A"
+  ar rcs "$CSRC_PAY_A" "$CSRC_DEPLIB_PKG/p.o"
+  CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" test --no-run --json -o "$TMP/cdep_t2" "$CSRC_DEPLIB_PKG" > "$TMP/cdep_t2.json"
+  if "$TMP/cdep_t2" 0 > /dev/null 2>&1; then
+    echo "FAIL: warm CAS test --no-run -o served stale binary after c_sources #pragma comment(lib) archive update" >&2
+    exit 1
+  fi
+  CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_b2" "$CSRC_DEPLIB_PKG"
+  [ "$("$TMP/cdep_b2")" = "8" ] || {
+    echo "FAIL: warm CAS build -o served stale binary after c_sources #pragma comment(lib) archive update" >&2
+    exit 1
+  }
+fi
+
+# R14-2: Active `uctmp_*` binary must be pinned in CAS before link/run so concurrent
+# `pionc cache prune` after the 60s grace window cannot delete an in-use test binary.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  python3 - "$TMP" "$PIONC" <<'PYEOF'
+import json, os, select, subprocess, sys, time
+from pathlib import Path
+
+tmp = Path(sys.argv[1])
+pionc = sys.argv[2]
+root = tmp / "uctmp_live_pin"
+app = root / "app"
+(app / "src").mkdir(parents=True)
+(app / "vendor").mkdir()
+ready = root / "ready.fifo"
+go = root / "go.fifo"
+os.mkfifo(ready)
+os.mkfifo(go)
+(app / "pion.toml").write_text(
+    '[package]\nname = "uctmp_live_pin"\nversion = "0.1.0"\n'
+    '[link.test]\nc_sources = ["gate.c"]\nsearch_paths = ["vendor"]\n'
+)
+(app / "src/lib.pion").write_text("pub fn one() -> Int { 1 }\n")
+(app / "src/lib_test.pion").write_text(
+    'extern "C" fn wait_gate() -> Int\n'
+    'test "first waits" { debug_assert(wait_gate() == 7, "gate") }\n'
+    'test "second passes" { debug_assert(one() == 1, "one") }\n'
+)
+(app / "gate.c").write_text(
+    "#include <fcntl.h>\n#include <unistd.h>\n#include <stdint.h>\n"
+    f'int64_t wait_gate(void) {{ int fd = open("{ready}", O_WRONLY); '
+    f'if (fd >= 0) {{ (void)write(fd, "r", 1); close(fd); }} '
+    f'fd = open("{go}", O_RDONLY); char c = 0; '
+    f'if (fd >= 0) {{ (void)read(fd, &c, 1); close(fd); }} return 7; }}\n'
+)
+cas = root / "cas"
+cas.mkdir()
+env = dict(os.environ, PION_CACHE_DIR=str(cas))
+rd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
+wr = os.open(go, os.O_RDWR | os.O_NONBLOCK)
+proc = subprocess.Popen(
+    [pionc, "test", "--jobs", "1", "--isolate", "--json", str(app)],
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    if not select.select([rd], [], [], 30)[0]:
+        raise RuntimeError(f"test did not reach gate, rc={proc.poll()}")
+    os.read(rd, 1)
+    uctmps = list((cas / "testbin").glob("uctmp_*"))
+    assert len(uctmps) == 1, f"expected 1 active uctmp_*, got {uctmps}"
+    f = uctmps[0]
+    old = time.time() - 120
+    os.utime(f, (old, old))
+    pr = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
+    pd = json.loads(pr.stdout)
+    assert pd["ok"] is True and pd["orphans_removed"] == 0, f"prune deleted pinned uctmp_*: {pd}"
+    assert f.exists(), f"pinned uctmp_* disappeared after prune: {f}"
+    os.write(wr, b"g")
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, f"expected rc=0, got {proc.returncode}: out={out} err={err}"
+    td = json.loads(out)
+    assert td["ok"] is True and td["passed"] == 2 and td["failed"] == 0, td
+    left = list((cas / "testbin").glob("uctmp_*"))
+    assert left == [], f"expected 0 leftover uctmp_* after exit, got {left}"
+finally:
+    os.close(rd)
+    os.close(wr)
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+PYEOF
+fi
+
+# R14-3: Text-mode `pionc test --no-run` (no `-o`) failing link on uncacheable `[link.test]`
+# must clean up its `.pion_uc.*` staging directory on every failure.
+BAD_UC_PKG="$TMP/bad_uc_link_pkg"
+CAS_BAD_UC="$TMP/cas_bad_uc_link"
+mkdir -p "$BAD_UC_PKG/src" "$BAD_UC_PKG/empty_lib" "$CAS_BAD_UC"
+cat > "$BAD_UC_PKG/pion.toml" <<'EOF'
+[package]
+name = "bad_uc_link_pkg"
+version = "0.1.0"
+
+[link.test]
+search_paths = ["empty_lib"]
+libs = ["nonexistent_pion_r14_lib_xyz"]
+EOF
+cat > "$BAD_UC_PKG/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+cat > "$BAD_UC_PKG/src/lib_test.pion" <<'EOF'
+test "t" { debug_assert(one() == 1, "one") }
+EOF
+for _r in 1 2 3; do
+  if PION_CACHE_DIR="$CAS_BAD_UC" "$PIONC" test --no-run "$BAD_UC_PKG" > /dev/null 2>&1; then
+    echo "FAIL: bad_uc_link_pkg unexpectedly succeeded" >&2
+    exit 1
+  fi
+  LEFTOVER_UC="$(find "$CAS_BAD_UC/testbin" -maxdepth 1 -name '.pion_uc.*' 2>/dev/null | wc -l | tr -d ' ')"
+  if [ "$LEFTOVER_UC" != "0" ]; then
+    echo "FAIL: text-mode failed --no-run leaked $LEFTOVER_UC .pion_uc.* dir(s) on run $_r" >&2
+    exit 1
+  fi
+done
+
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"

@@ -3370,6 +3370,7 @@ extern "C" fn c_cli_win_argv(idx : Int) -> Ptr = "pion_cli_win_argv"
 /// Atomically create a new file at `path` without replacing an existing entry (`libpionrt_cli.a`).
 extern "C" fn c_cli_create_file_excl(path : Ptr, data : Ptr, len : Int64) -> Int = "pion_cli_create_file_excl"
 extern "C" fn c_cli_publish_file_excl(src_tmp : Ptr, dst : Ptr) -> Int = "pion_cli_publish_file_excl"
+extern "C" fn c_cli_obj_is_plain_reloc(path : Ptr, target_kind : Int) -> Int = "pion_cli_obj_is_plain_reloc"
 
 ///|
 /// Open existing regular file without following symlinks and acquire exclusive lock (`libpionrt_cli.a`).
@@ -16934,6 +16935,35 @@ fn drv_bin_cache_eligible(
 }
 
 ///|
+/// Verify every compiled object in `objs` is a plain relocatable object without
+/// embedded autolink directives (`.deplibs`, `LC_LINKER_OPTION`, unsafe
+/// `.drectve`) or LTO bitcode. Fail-closed on any unexpected/unreadable file.
+fn drv_objs_are_plain_reloc(
+  qbe_target : String,
+  objs : Array[String],
+) -> Bool {
+  if objs.length() == 0 {
+    return true
+  }
+  let target_kind = if drv_target_is_windows(qbe_target) {
+    2
+  } else if drv_target_is_apple(qbe_target) {
+    1
+  } else {
+    0
+  }
+  let mut i = 0
+  while i < objs.length() {
+    let p_loc = objs[i]
+    if c_cli_obj_is_plain_reloc(drv_cpath(p_loc), target_kind) == 0 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 fn drv_bin_key(
   world : World,
   cache_dir : String,
@@ -23899,6 +23929,9 @@ fn drv_build_nodes_objects_entry(
       link_key_sb.write_string(cstub_keys[ci])
       ci = ci + 1
     }
+    if !has_local_cstub && !drv_objs_are_plain_reloc(qbe_target, cstub_objs) {
+      has_local_cstub = true
+    }
     k = 0
     while k < n {
       let node = nodes[topo.order[k]]
@@ -30265,7 +30298,8 @@ fn drv_exec_test_jobs(
   while cj < jobs_list.length() {
     if jobs_list[cj].cached_bin.length() == 0 ||
       use_priv_tb ||
-      !drv_bin_cache_eligible(world, qbe_target, jobs_list[cj].link_opts) {
+      !drv_bin_cache_eligible(world, qbe_target, jobs_list[cj].link_opts) ||
+      !drv_objs_are_plain_reloc(qbe_target, jobs_list[cj].dep_objs) {
       all_cached = false
       break
     }
@@ -30354,7 +30388,9 @@ fn drv_exec_test_jobs(
     gi_base = gi_base + job.run_idx.length()
     let job_units = if no_run { [] } else { drv_plan_job_units(job, job_gi, isolate_eff, usep) }
     all_units.push(job_units)
-    let job_bin_cache_ok = !use_priv_tb && drv_bin_cache_eligible(world, qbe_target, job.link_opts)
+    let job_bin_cache_ok = !use_priv_tb &&
+      drv_bin_cache_eligible(world, qbe_target, job.link_opts) &&
+      drv_objs_are_plain_reloc(qbe_target, job.dep_objs)
     let job_ephemeral = !use_priv_tb && !job_bin_cache_ok && (!no_run || out_bin_arg.length() > 0)
     let job_dedup = !use_priv_tb && !job_bin_cache_ok && no_run && out_bin_arg.length() == 0
     bin_is_ephemeral.push(job_ephemeral)
@@ -30460,7 +30496,7 @@ fn drv_exec_test_jobs(
       let need_qbe = !obj_hit
       if !use_priv_tb {
         drv_cas_pin_add(pin, "testbin:" + okey + ".o")
-        if job_bin_cache_ok {
+        if job_bin_cache_ok || !job_dedup {
           drv_cas_pin_add(pin, "testbin:" + bkey_file)
         }
       }
@@ -30470,6 +30506,11 @@ fn drv_exec_test_jobs(
           ssa_path = tb_dir + "/" + okey + ".ssa." + drv_tmp_tag(world, okey + "_" + j.to_string())
           if !drv_write_cas_text_atomic(world, ssa_path, job.ssa) {
             drv_remove_temp_files(world, all_temp_ssa)
+            let mut ddi_e = 0
+            while ddi_e < dedup_dirs.length() {
+              let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi_e])
+              ddi_e = ddi_e + 1
+            }
             return Err("failed to write test ssa: " + ssa_path)
           }
           all_temp_ssa.push(ssa_path)
@@ -30987,7 +31028,8 @@ fn drv_exec_test_jobs(
             }
           }
         }
-        if ddi < dedup_dirs.length() && bins[dj] != cur_p {
+        if ddi < dedup_dirs.length() &&
+          (build_failed[dj] || !fs_exists(world, cur_p) || bins[dj] != cur_p) {
           let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
         }
         ddi = ddi + 1
@@ -34032,7 +34074,8 @@ fn drv_prepare_ws_tests_loaded(
       cli_libs,
     )
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
-    let bin_cache_ok = drv_bin_cache_eligible(world, qbe_target, deps.link_opts)
+    let bin_cache_ok = drv_bin_cache_eligible(world, qbe_target, deps.link_opts) &&
+      drv_objs_are_plain_reloc(qbe_target, deps.dep_objs)
     if !bin_cache_ok && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }

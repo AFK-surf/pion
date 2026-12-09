@@ -4108,3 +4108,405 @@ void pion_cli_close_locked_fd(int64_t handle) {
 }
 
 #endif /* _WIN32 */
+
+static uint16_t pion_cli_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t pion_cli_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t pion_cli_le64(const uint8_t *p) {
+    return (uint64_t)pion_cli_le32(p) | ((uint64_t)pion_cli_le32(p + 4) << 32);
+}
+
+static int pion_cli_read_slice(FILE *fp, uint64_t fsize, uint64_t off, void *dst, size_t len) {
+    if (off > fsize || (uint64_t)len > fsize - off) return 0;
+    if (len == 0) return 1;
+#ifdef _WIN32
+    if (_fseeki64(fp, (int64_t)off, SEEK_SET) != 0) return 0;
+#else
+    if (fseeko(fp, (off_t)off, SEEK_SET) != 0) return 0;
+#endif
+    return fread(dst, 1, len, fp) == len;
+}
+
+static int pion_cli_is_forbidden_sec_name(const char *s) {
+    if (!s || !*s) return 0;
+    if (strcmp(s, ".deplibs") == 0 ||
+        strcmp(s, ".linker-options") == 0 ||
+        strcmp(s, ".llvm.linker.options") == 0 ||
+        strcmp(s, ".drectve") == 0 ||
+        strcmp(s, ".llvmbc") == 0 ||
+        strcmp(s, ".llvmcmd") == 0) {
+        return 1;
+    }
+    if (strncmp(s, ".gnu.lto_", 9) == 0) return 1;
+    return 0;
+}
+
+static int pion_cli_check_elf_plain_reloc(FILE *fp, uint64_t fsize) {
+    uint8_t hdr[64];
+    if (fsize < 52) return 0;
+    size_t hlen = fsize >= 64 ? 64 : 52;
+    if (!pion_cli_read_slice(fp, fsize, 0, hdr, hlen)) return 0;
+    if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') return 0;
+    if (hdr[5] != 1) return 0; /* little-endian only */
+    if (pion_cli_le16(hdr + 16) != 1) return 0; /* ET_REL only */
+    int is64 = (hdr[4] == 2);
+    if (!is64 && hdr[4] != 1) return 0;
+    if (is64 && hlen < 64) return 0;
+    uint64_t shoff = is64 ? pion_cli_le64(hdr + 40) : (uint64_t)pion_cli_le32(hdr + 32);
+    uint16_t shent = is64 ? pion_cli_le16(hdr + 58) : pion_cli_le16(hdr + 46);
+    uint16_t shnum = is64 ? pion_cli_le16(hdr + 60) : pion_cli_le16(hdr + 48);
+    uint16_t shstrndx = is64 ? pion_cli_le16(hdr + 62) : pion_cli_le16(hdr + 50);
+    uint16_t min_ent = is64 ? 64 : 40;
+    if (shnum == 0 || shnum >= 0xff00u || shent < min_ent || shstrndx == 0 || shstrndx >= shnum) return 0;
+    uint64_t sht_bytes = (uint64_t)shnum * (uint64_t)shent;
+    if (sht_bytes > (uint64_t)(8u * 1024u * 1024u)) return 0;
+    uint8_t *sht = (uint8_t *)malloc((size_t)sht_bytes);
+    if (!sht) return 0;
+    if (!pion_cli_read_slice(fp, fsize, shoff, sht, (size_t)sht_bytes)) {
+        free(sht);
+        return 0;
+    }
+    const uint8_t *str_sh = sht + (size_t)shstrndx * (size_t)shent;
+    uint64_t str_off = is64 ? pion_cli_le64(str_sh + 24) : (uint64_t)pion_cli_le32(str_sh + 16);
+    uint64_t str_sz = is64 ? pion_cli_le64(str_sh + 32) : (uint64_t)pion_cli_le32(str_sh + 20);
+    if (str_sz == 0 || str_sz > (uint64_t)(4u * 1024u * 1024u)) {
+        free(sht);
+        return 0;
+    }
+    char *shstr = (char *)malloc((size_t)str_sz);
+    if (!shstr) {
+        free(sht);
+        return 0;
+    }
+    if (!pion_cli_read_slice(fp, fsize, str_off, shstr, (size_t)str_sz)) {
+        free(shstr);
+        free(sht);
+        return 0;
+    }
+    int ok = 1;
+    for (uint16_t i = 0; i < shnum; i++) {
+        const uint8_t *sh = sht + (size_t)i * (size_t)shent;
+        uint32_t sh_name = pion_cli_le32(sh);
+        uint32_t sh_type = pion_cli_le32(sh + 4);
+        if (sh_type == 6u || /* SHT_DYNAMIC */
+            sh_type == 0x6fff4c01u || /* SHT_LLVM_LINKER_OPTIONS */
+            sh_type == 0x6fff4c04u) { /* SHT_LLVM_DEPENDENT_LIBRARIES */
+            ok = 0;
+            break;
+        }
+        if ((uint64_t)sh_name >= str_sz) { ok = 0; break; }
+        const char *name = shstr + sh_name;
+        if (!memchr(name, '\0', (size_t)(str_sz - sh_name))) { ok = 0; break; }
+        if (pion_cli_is_forbidden_sec_name(name)) { ok = 0; break; }
+    }
+    free(shstr);
+    free(sht);
+    return ok;
+}
+
+static int pion_cli_macho_name_eq(const uint8_t *field16, const char *lit) {
+    size_t n = strlen(lit);
+    if (n > 16) return 0;
+    if (memcmp(field16, lit, n) != 0) return 0;
+    return n == 16 || field16[n] == '\0';
+}
+
+static int pion_cli_check_macho_plain_reloc(FILE *fp, uint64_t fsize) {
+    uint8_t hdr[32];
+    if (fsize < 28) return 0;
+    size_t hread = fsize >= 32 ? 32 : 28;
+    if (!pion_cli_read_slice(fp, fsize, 0, hdr, hread)) return 0;
+    uint32_t magic = pion_cli_le32(hdr);
+    int is64 = (magic == 0xfeedfacfu);
+    if (!is64 && magic != 0xfeedfaceu) return 0;
+    if (is64 && hread < 32) return 0;
+    if (pion_cli_le32(hdr + 12) != 1u) return 0; /* MH_OBJECT only */
+    uint32_t ncmds = pion_cli_le32(hdr + 16);
+    uint32_t sizeofcmds = pion_cli_le32(hdr + 20);
+    if (ncmds > 4096u || sizeofcmds > 4u * 1024u * 1024u) return 0;
+    uint64_t hdr_sz = is64 ? 32u : 28u;
+    uint8_t *cmds = (uint8_t *)malloc(sizeofcmds > 0 ? (size_t)sizeofcmds : 1u);
+    if (!cmds) return 0;
+    if (sizeofcmds > 0 && !pion_cli_read_slice(fp, fsize, hdr_sz, cmds, (size_t)sizeofcmds)) {
+        free(cmds);
+        return 0;
+    }
+    int ok = 1;
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (off > sizeofcmds || sizeofcmds - off < 8u) { ok = 0; break; }
+        const uint8_t *lc = cmds + off;
+        uint32_t cmd = pion_cli_le32(lc);
+        uint32_t cmdsize = pion_cli_le32(lc + 4);
+        if (cmdsize < 8u || cmdsize > sizeofcmds - off) { ok = 0; break; }
+        if (cmd == 0x2du || /* LC_LINKER_OPTION */
+            cmd == 0x0cu || /* LC_LOAD_DYLIB */
+            cmd == 0x80000018u || /* LC_LOAD_WEAK_DYLIB */
+            cmd == 0x8000001fu || /* LC_REEXPORT_DYLIB */
+            cmd == 0x20u || /* LC_LAZY_LOAD_DYLIB */
+            cmd == 0x80000023u || /* LC_LOAD_UPWARD_DYLIB */
+            cmd == 0x8000001cu || /* LC_RPATH */
+            (cmd >= 0x12u && cmd <= 0x15u)) { /* LC_SUB_* */
+            ok = 0;
+            break;
+        }
+        if (cmd == 0x19u || cmd == 0x01u) { /* LC_SEGMENT_64 / LC_SEGMENT */
+            uint32_t seg_hdr = (cmd == 0x19u) ? 72u : 56u;
+            uint32_t sect_sz = (cmd == 0x19u) ? 80u : 68u;
+            if (cmdsize < seg_hdr) { ok = 0; break; }
+            uint32_t nsects = pion_cli_le32(lc + (cmd == 0x19u ? 64u : 48u));
+            if ((uint64_t)seg_hdr + (uint64_t)nsects * (uint64_t)sect_sz > (uint64_t)cmdsize) {
+                ok = 0;
+                break;
+            }
+            for (uint32_t si = 0; si < nsects; si++) {
+                const uint8_t *sc = lc + seg_hdr + si * sect_sz;
+                if (pion_cli_macho_name_eq(sc + 16, "__LLVM") ||
+                    pion_cli_macho_name_eq(sc, "__linker_option") ||
+                    pion_cli_macho_name_eq(sc, "__bitcode")) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) break;
+        }
+        off += cmdsize;
+    }
+    free(cmds);
+    return ok;
+}
+
+static unsigned char pion_cli_ascii_lo(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+}
+
+static int pion_cli_ci_prefix(const char *s, size_t n, const char *pref) {
+    size_t pn = strlen(pref);
+    if (n < pn) return 0;
+    for (size_t i = 0; i < pn; i++) {
+        if (pion_cli_ascii_lo((unsigned char)s[i]) != (unsigned char)pref[i]) return 0;
+    }
+    return 1;
+}
+
+static int pion_cli_cwd_file_exists(const char *name) {
+#ifdef _WIN32
+    wchar_t *w = pion_cli_utf8_to_wide(name, strlen(name));
+    if (!w) return 1;
+    DWORD attr = GetFileAttributesW(w);
+    free(w);
+    return attr != INVALID_FILE_ATTRIBUTES;
+#else
+    return access(name, F_OK) == 0;
+#endif
+}
+
+static int pion_cli_coff_drectve_safe(const uint8_t *buf, size_t len) {
+    static const char *const k_crt_libs[] = {
+        "libcmt", "libcmtd", "msvcrt", "msvcrtd", "oldnames",
+        "libcpmt", "libcpmtd", "msvcprt", "msvcprtd",
+        "libvcruntime", "libvcruntimed", "vcruntime", "vcruntimed",
+        "libucrt", "libucrtd", "ucrt", "ucrtd",
+        "uuid", "kernel32", "advapi32", "user32", "shell32",
+        "ole32", "oleaut32", "bcrypt", "ws2_32"
+    };
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n' || buf[i] == '\0')) i++;
+        if (i >= len) break;
+        char tok[256];
+        size_t tn = 0;
+        int in_q = 0;
+        while (i < len) {
+            uint8_t c = buf[i];
+            if (c == '\0') break;
+            if (!in_q && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) break;
+            if (c == '"') {
+                in_q = !in_q;
+                i++;
+                continue;
+            }
+            if (c < 0x20 || c >= 0x7f || tn + 1 >= sizeof(tok)) return 0;
+            tok[tn++] = (char)c;
+            i++;
+        }
+        if (in_q || tn == 0) return 0;
+        tok[tn] = '\0';
+        if (pion_cli_ci_prefix(tok, tn, "/failifmismatch:") ||
+            pion_cli_ci_prefix(tok, tn, "-failifmismatch:")) {
+            continue;
+        }
+        const char *lib = NULL;
+        if (pion_cli_ci_prefix(tok, tn, "/defaultlib:") ||
+            pion_cli_ci_prefix(tok, tn, "-defaultlib:")) {
+            lib = tok + 12;
+        } else {
+            return 0;
+        }
+        char low[64];
+        size_t ln = strlen(lib);
+        if (ln == 0 || ln >= sizeof(low)) return 0;
+        for (size_t j = 0; j < ln; j++) low[j] = (char)pion_cli_ascii_lo((unsigned char)lib[j]);
+        low[ln] = '\0';
+        if (ln > 4 && strcmp(low + ln - 4, ".lib") == 0) {
+            low[ln - 4] = '\0';
+        }
+        int matched = 0;
+        for (size_t k = 0; k < sizeof(k_crt_libs) / sizeof(k_crt_libs[0]); k++) {
+            if (strcmp(low, k_crt_libs[k]) == 0) { matched = 1; break; }
+        }
+        if (!matched) return 0;
+        /* Fail closed if a local file in CWD could shadow the system defaultlib. */
+        char cand[80];
+        snprintf(cand, sizeof(cand), "%s.lib", low);
+        if (pion_cli_cwd_file_exists(lib) || pion_cli_cwd_file_exists(cand)) return 0;
+    }
+    return 1;
+}
+
+static int pion_cli_check_coff_plain_reloc(FILE *fp, uint64_t fsize) {
+    static const uint8_t k_bigobj_uuid[16] = {
+        0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b,
+        0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8
+    };
+    if (fsize < 20) return 0;
+    uint8_t hdr[56];
+    size_t hread = fsize >= 56 ? 56 : 20;
+    if (!pion_cli_read_slice(fp, fsize, 0, hdr, hread)) return 0;
+    uint16_t mach = pion_cli_le16(hdr);
+    uint32_t nsecs = 0;
+    uint64_t hdr_sz = 20;
+    uint64_t sym_off = 0;
+    uint64_t sym_cnt = 0;
+    uint64_t sym_ent = 18;
+    if (mach == 0 && pion_cli_le16(hdr + 2) == 0xffffu && hread >= 56 &&
+        pion_cli_le16(hdr + 4) >= 2 && memcmp(hdr + 12, k_bigobj_uuid, 16) == 0) {
+        mach = pion_cli_le16(hdr + 6);
+        nsecs = pion_cli_le32(hdr + 44);
+        sym_off = pion_cli_le32(hdr + 48);
+        sym_cnt = pion_cli_le32(hdr + 52);
+        hdr_sz = 56;
+        sym_ent = 20;
+    } else {
+        if (pion_cli_le16(hdr + 16) != 0) return 0; /* SizeOfOptionalHeader == 0 for .obj */
+        nsecs = pion_cli_le16(hdr + 2);
+        sym_off = pion_cli_le32(hdr + 8);
+        sym_cnt = pion_cli_le32(hdr + 12);
+    }
+    if (mach != 0x8664u && mach != 0xaa64u) return 0;
+    if (nsecs == 0 || nsecs > 4096u) return 0;
+    uint64_t sht_bytes = (uint64_t)nsecs * 40u;
+    uint8_t *sht = (uint8_t *)malloc((size_t)sht_bytes);
+    if (!sht) return 0;
+    if (!pion_cli_read_slice(fp, fsize, hdr_sz, sht, (size_t)sht_bytes)) {
+        free(sht);
+        return 0;
+    }
+    char *strtab = NULL;
+    uint32_t strtab_sz = 0;
+    if (sym_off > 0 && sym_cnt <= (uint64_t)0x04000000u) {
+        uint64_t st_pos = sym_off + sym_cnt * sym_ent;
+        uint8_t sbuf[4];
+        if (pion_cli_read_slice(fp, fsize, st_pos, sbuf, 4)) {
+            uint32_t sz = pion_cli_le32(sbuf);
+            if (sz >= 4 && sz <= 4u * 1024u * 1024u) {
+                strtab = (char *)malloc(sz);
+                if (strtab && pion_cli_read_slice(fp, fsize, st_pos, strtab, sz)) {
+                    strtab_sz = sz;
+                } else {
+                    free(strtab);
+                    strtab = NULL;
+                }
+            }
+        }
+    }
+    int ok = 1;
+    for (uint32_t i = 0; i < nsecs; i++) {
+        const uint8_t *sh = sht + (size_t)i * 40u;
+        char inline_name[9];
+        const char *name = inline_name;
+        if (sh[0] == '/') {
+            uint64_t off = 0;
+            int digits = 0;
+            for (int k = 1; k < 8 && sh[k] != '\0'; k++) {
+                if (sh[k] < '0' || sh[k] > '9') { digits = 0; break; }
+                off = off * 10u + (uint64_t)(sh[k] - '0');
+                digits = 1;
+            }
+            if (!digits || !strtab || off >= (uint64_t)strtab_sz) { ok = 0; break; }
+            name = strtab + off;
+            if (!memchr(name, '\0', (size_t)(strtab_sz - off))) { ok = 0; break; }
+        } else {
+            memcpy(inline_name, sh, 8);
+            inline_name[8] = '\0';
+        }
+        if (strcmp(name, ".drectve") == 0) {
+            uint32_t rsz = pion_cli_le32(sh + 16);
+            uint32_t roff = pion_cli_le32(sh + 20);
+            if (rsz > 8192u) { ok = 0; break; }
+            if (rsz > 0) {
+                uint8_t *dbuf = (uint8_t *)malloc(rsz);
+                if (!dbuf || !pion_cli_read_slice(fp, fsize, roff, dbuf, rsz) ||
+                    !pion_cli_coff_drectve_safe(dbuf, rsz)) {
+                    free(dbuf);
+                    ok = 0;
+                    break;
+                }
+                free(dbuf);
+            }
+        } else if (pion_cli_is_forbidden_sec_name(name)) {
+            ok = 0;
+            break;
+        }
+    }
+    free(strtab);
+    free(sht);
+    return ok;
+}
+
+/* Fail-closed inspection of a compiler-produced `.o` file for embedded
+ * autolink directives (`.deplibs`, `LC_LINKER_OPTION`, unsafe `.drectve`) or
+ * LTO bitcode. target_kind: 0=ELF, 1=Mach-O, 2=COFF. Returns 1 only if clean. */
+int32_t pion_cli_obj_is_plain_reloc(const char *path, int32_t target_kind) {
+    if (!path || !*path) return 0;
+    FILE *fp = NULL;
+    uint64_t fsize = 0;
+#ifdef _WIN32
+    wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
+    if (!wp) return 0;
+    DWORD attr = GetFileAttributesW(wp);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(wp);
+        return 0;
+    }
+    fp = _wfopen(wp, L"rb");
+    free(wp);
+    if (!fp) return 0;
+    if (_fseeki64(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    int64_t sz = _ftelli64(fp);
+    if (sz <= 0) { fclose(fp); return 0; }
+    fsize = (uint64_t)sz;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return 0;
+    }
+    fsize = (uint64_t)st.st_size;
+    fp = fdopen(fd, "rb");
+    if (!fp) { close(fd); return 0; }
+#endif
+    int ok = 0;
+    if (target_kind == 0) ok = pion_cli_check_elf_plain_reloc(fp, fsize);
+    else if (target_kind == 1) ok = pion_cli_check_macho_plain_reloc(fp, fsize);
+    else if (target_kind == 2) ok = pion_cli_check_coff_plain_reloc(fp, fsize);
+    fclose(fp);
+    return ok ? 1 : 0;
+}
