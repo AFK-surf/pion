@@ -111,6 +111,10 @@ static void *test_node_new(int64_t id, void *child) {
     return n;
 }
 
+static uint32_t pion_hdr_owner(void *obj) {
+    return (((PionHeader *)obj) - 1)->owner_tid;
+}
+
 PION_STATIC_STRING_DEF(kImmortalHello, "hello immortal");
 PION_STATIC_STRING_DEF(kImmortalEmpty, "");
 
@@ -1419,6 +1423,218 @@ static void shared_rc_worker(void *arg) {
         pion_rc_dec(e->str);
     }
     pion_atomic_fetch_add(e->counter, 1);
+}
+
+
+/* ============================================================================
+ * #thread_local (pion_tl_get): lazy per-thread slots, exit drops, ST -> MT
+ * ============================================================================ */
+
+static _Atomic int g_tl_inits = 0;
+static uint32_t g_tl_cell_int, g_tl_cell_obj, g_tl_cell_nest, g_tl_cell_rec;
+static uint32_t g_tl_cells_many[20];
+static void *g_tl_main_obj;
+
+static uint64_t tl_init_int(void) {
+    atomic_fetch_add(&g_tl_inits, 1);
+    return 41u;
+}
+
+static uint64_t tl_init_obj(void) {
+    atomic_fetch_add(&g_tl_inits, 1);
+    return (uint64_t)(uintptr_t)test_node_new(5, NULL);
+}
+
+static uint64_t tl_init_small(void) {
+    return 7u;
+}
+
+/* Initializer that creates 20 more slots: the slot array grows under it. */
+static uint64_t tl_init_nest(void) {
+    uint64_t sum = 0;
+    for (int i = 0; i < 20; i++) sum += pion_tl_get(&g_tl_cells_many[i], tl_init_small, 0);
+    return sum;
+}
+
+static uint64_t tl_init_rec(void) {
+    return pion_tl_get(&g_tl_cell_rec, tl_init_rec, 0) + 1u;
+}
+
+static TestNode *tl_node(void) {
+    return (TestNode *)(uintptr_t)pion_tl_get(&g_tl_cell_obj, tl_init_obj, 1);
+}
+
+/* Single-threaded: lazy init once per slot, stable objects, growth inside init. */
+static void test_tl_st(void) {
+    atomic_store(&g_tl_inits, 0);
+    assert(pion_tl_get(&g_tl_cell_int, tl_init_int, 0) == 41u);
+    assert(pion_tl_get(&g_tl_cell_int, tl_init_int, 0) == 41u);
+    assert(g_tl_cell_int != 0u && atomic_load(&g_tl_inits) == 1);
+    TestNode *n = tl_node();
+    assert(n == tl_node() && n->id == 5 && atomic_load(&g_tl_inits) == 2);
+    assert(pion_hdr_owner(n) == 1u);
+    g_tl_main_obj = n;
+    assert(pion_tl_get(&g_tl_cell_nest, tl_init_nest, 0) == 140u);
+    assert(pion_tl_get(&g_tl_cell_nest, tl_init_nest, 0) == 140u);
+    for (int i = 0; i < 20; i++) assert(pion_tl_get(&g_tl_cells_many[i], tl_init_small, 0) == 7u);
+    printf("[PASS] tl_st (lazy init once, nested growth)\n");
+}
+
+static _Atomic int g_tl_ok;
+
+static void tl_worker(void *env) {
+    (void)env;
+    TestNode *n = tl_node();
+    for (int i = 0; i < 1000; i++) tl_node()->id++;
+    int good = pion_tl_get(&g_tl_cell_int, tl_init_int, 0) == 41u && n == tl_node() && n->id == 1005 &&
+        n != g_tl_main_obj && pion_hdr_owner(n) == (uint32_t)pion_cur_tid() && pion_hdr_owner(n) != 1u;
+    if (good) atomic_fetch_add(&g_tl_ok, 1);
+}
+
+/* MT (after pion_enter_mt): the ST owner keeps its objects, 8 workers get
+ * isolated slots, and every worker object is dropped when its thread exits. */
+static void test_tl_mt(void) {
+    assert(pion_cur_tid() == 1u && tl_node() == g_tl_main_obj && pion_hdr_owner(g_tl_main_obj) == 1u);
+    atomic_store(&g_tl_inits, 0);
+    int64_t drops0 = atomic_load(&g_drop_count);
+    void *env = pion_alloc(8u, PION_TAG_STRUCT, NULL);
+    void *sc = pion_scope_begin();
+    for (int i = 0; i < 8; i++) pion_scope_spawn(sc, tl_worker, env);
+    pion_scope_end(sc);
+    pion_rc_dec(env);
+    assert(atomic_load(&g_tl_ok) == 8 && atomic_load(&g_tl_inits) == 16);
+    assert(atomic_load(&g_drop_count) - drops0 == 8);
+    assert(((TestNode *)g_tl_main_obj)->id == 5 && tl_node() == g_tl_main_obj);
+    printf("[PASS] tl_mt (8 threads isolated, 8 exit drops)\n");
+}
+
+#ifndef _WIN32
+static void *tl_foreign_thread(void *arg) {
+    (void)arg;
+    /* Second thread touching #thread_local while ST: forces MT with its own tid. */
+    TestNode *n = tl_node();
+    int good = pion_cur_tid() > 1u && pion_hdr_owner(n) == (uint32_t)pion_cur_tid() && n != g_tl_main_obj;
+    return good ? n : NULL;
+}
+#endif
+
+#ifndef _WIN32
+static void *tl_enter_thread(void *arg) {
+    (void)arg;
+    /* A second host thread switching to MT itself must not take tid 1. */
+    pion_enter_mt();
+    TestNode *n = tl_node();
+    int good = pion_cur_tid() > 1u && pion_hdr_owner(n) == (uint32_t)pion_cur_tid();
+    return good ? n : NULL;
+}
+#endif
+
+#ifndef _WIN32
+static void *tl_owner_thread(void *arg) {
+    /* arg != NULL: switch to MT first (taking the ST owner identity), else
+     * become the ST owner through #thread_local itself. */
+    if (arg) pion_enter_mt();
+    TestNode *n = tl_node();
+    int good = pion_cur_tid() == 1u && pion_hdr_owner(n) == 1u;
+    return good ? n : NULL;
+}
+#endif
+
+/* `--tl-owner-exit` / `--tl-mt-first-exit`: a non-main thread that owns the
+ * ST identity (via #thread_local, or by entering MT first) still releases its
+ * #thread_local objects when it exits. */
+static int test_tl_owner_exit(int mt_first) {
+#ifndef _WIN32
+    int64_t drops0 = atomic_load(&g_drop_count);
+    pthread_t th;
+    void *res = NULL;
+    assert(pthread_create(&th, NULL, tl_owner_thread, mt_first ? (void *)1 : NULL) == 0);
+    assert(pthread_join(th, &res) == 0);
+    assert(res != NULL);
+    assert(atomic_load(&g_drop_count) - drops0 == 1);
+    void *s = pion_str_from_cstr("after", 5);
+    pion_rc_dec(s);
+#endif
+    printf("[PASS] tl_owner_exit%s (exiting owner thread drops its #thread_local objects)\n", mt_first ? " (MT first)" : "");
+    return 0;
+}
+
+#ifndef _WIN32
+static void *g_tl_handoff_obj;
+
+static void *tl_handoff_thread(void *arg) {
+    (void)arg;
+    /* Sequential handoff (SPEC §4.2 (1)): the new thread continues in ST mode,
+     * takes the #thread_local owner identity and then enters MT itself. */
+    void *mine = pion_str_from_cstr("second", 6);
+    TestNode *n = tl_node();
+    pion_enter_mt();
+    int good = pion_cur_tid() == 1u && pion_hdr_owner(n) == 1u &&
+        pion_hdr_owner(mine) == 1u && pion_hdr_owner(g_tl_handoff_obj) == 1u;
+    pion_rc_freeze(g_tl_handoff_obj);
+    pion_rc_freeze(mine);
+    pion_rc_dec(mine);
+    return good ? n : NULL;
+}
+#endif
+
+/* `--tl-seq-handoff`: ST objects handed from the main thread to one worker
+ * stay valid when the worker uses #thread_local and enters MT. */
+static int test_tl_seq_handoff(void) {
+#ifndef _WIN32
+    g_tl_handoff_obj = pion_str_from_cstr("first", 5);
+    int64_t drops0 = atomic_load(&g_drop_count);
+    pthread_t th;
+    void *res = NULL;
+    assert(pthread_create(&th, NULL, tl_handoff_thread, NULL) == 0);
+    assert(pthread_join(th, &res) == 0);
+    assert(res != NULL);
+    assert(atomic_load(&g_drop_count) - drops0 == 1);
+    pion_rc_dec(g_tl_handoff_obj);
+#endif
+    printf("[PASS] tl_seq_handoff (ST handoff, worker owns #thread_local and enters MT)\n");
+    return 0;
+}
+
+/* `--tl-st-enter`: the ST #thread_local owner keeps tid 1 when another thread
+ * calls pion_enter_mt directly. */
+static int test_tl_st_enter(void) {
+#ifndef _WIN32
+    g_tl_main_obj = tl_node();
+    pthread_t th;
+    void *res = NULL;
+    assert(pthread_create(&th, NULL, tl_enter_thread, NULL) == 0);
+    assert(pthread_join(th, &res) == 0);
+    assert(res != NULL);
+    assert(pion_cur_tid() == 1u && tl_node() == g_tl_main_obj && pion_hdr_owner(g_tl_main_obj) == 1u);
+    void *s = pion_str_from_cstr("after", 5);
+    pion_rc_freeze(s);
+    pion_rc_dec(s);
+#endif
+    printf("[PASS] tl_st_enter (ST owner kept tid 1, other thread entered MT with its own tid)\n");
+    return 0;
+}
+
+/* `--tl-st-foreign`: a fresh ST process whose main thread owns #thread_local
+ * objects; a raw foreign thread then forces MT without stealing tid 1. */
+static int test_tl_st_foreign(void) {
+#ifndef _WIN32
+    g_tl_main_obj = tl_node();
+    assert(pion_hdr_owner(g_tl_main_obj) == 1u && pion_cur_tid() == 1u);
+    int64_t drops0 = atomic_load(&g_drop_count);
+    pthread_t th;
+    void *res = NULL;
+    assert(pthread_create(&th, NULL, tl_foreign_thread, NULL) == 0);
+    assert(pthread_join(th, &res) == 0);
+    assert(res != NULL);
+    assert(atomic_load(&g_drop_count) - drops0 == 1);
+    assert(pion_cur_tid() == 1u && tl_node() == g_tl_main_obj && pion_hdr_owner(g_tl_main_obj) == 1u);
+    void *s = pion_str_from_cstr("after", 5);
+    pion_rc_freeze(s);
+    pion_rc_dec(s);
+#endif
+    printf("[PASS] tl_st_foreign (ST owner kept, foreign thread forced MT)\n");
+    return 0;
 }
 
 static void test_mt_shared_rc(void) {
@@ -8640,6 +8856,19 @@ int main(int argc, char **argv) {
              * workers must still get their explicit 8 MiB stacks. */
             test_mt_spawn_stack_8mib();
             return 0;
+        } else if (strcmp(argv[i], "--tl-reentry") == 0) {
+            (void)pion_tl_get(&g_tl_cell_rec, tl_init_rec, 0);
+            return 0;
+        } else if (strcmp(argv[i], "--tl-st-foreign") == 0) {
+            return test_tl_st_foreign();
+        } else if (strcmp(argv[i], "--tl-st-enter") == 0) {
+            return test_tl_st_enter();
+        } else if (strcmp(argv[i], "--tl-seq-handoff") == 0) {
+            return test_tl_seq_handoff();
+        } else if (strcmp(argv[i], "--tl-owner-exit") == 0) {
+            return test_tl_owner_exit(0);
+        } else if (strcmp(argv[i], "--tl-mt-first-exit") == 0) {
+            return test_tl_owner_exit(1);
         } else if (strcmp(argv[i], "--scope-reap") == 0) {
             test_mt_scope_auto_reap();
             test_mt_slab_exit_handoff();
@@ -8656,6 +8885,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    test_tl_st();
     test_biased_rc_and_immortal();
     test_rc_batch_mask_phase("st");
     test_alloc_uninit();
@@ -8690,6 +8920,7 @@ int main(int argc, char **argv) {
     test_closure_freeze_and_immortalize();
     test_deep_freeze_and_immortalize();
     test_mt_shared_rc();
+    test_tl_mt();
     test_rc_batch_mask_phase("mt");
     test_mt_channel_10k();
     test_mt_channel_handoff_stress();

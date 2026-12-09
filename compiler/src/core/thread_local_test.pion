@@ -1,0 +1,234 @@
+///| `#thread_local let` (SPEC.md §3.2): parser, checker, signatures and codegen.
+
+///|
+fn tl_diags(src : String) -> Array[Diagnostic] {
+  check_source_files("tl", ["tl.pion"], [src]).diagnostics
+}
+
+///|
+fn tl_expect(label : String, src : String, code : String, needle : String) -> Unit {
+  let ds = tl_diags(src)
+  let js = check_result_to_json(ds)
+  assert_true(ds.length() >= 1 && ds[0].code == code, label + ": " + js)
+  assert_true(str_contains(js, needle), label + " lacks `" + needle + "`: " + js)
+}
+
+///|
+fn tl_ok(label : String, src : String) -> Unit {
+  let ds = tl_diags(src)
+  assert_true(ds.length() == 0, label + ": " + check_result_to_json(ds))
+}
+
+///|
+test "thread_local: parser rejects misplaced, inner, duplicate and argument forms" {
+  tl_expect("eof", "let A : Int = 1\n#thread_local\n", "E_PARSE", "must be followed by a top-level `let`")
+  tl_expect("inner", "#![thread_local]\nlet A : Int = 1\n", "E_PARSE", "`#![thread_local]` is not supported")
+  tl_expect("args", "#thread_local(1)\nlet A : Int = 1\n", "E_PARSE", "does not take arguments")
+  tl_expect("dup", "#thread_local\n#thread_local\nlet A : Int = 1\n", "E_PARSE", "duplicate `#thread_local`")
+  tl_expect("fn", "#thread_local\nfn f() -> Int { 1 }\n", "E_PARSE", "only allowed on top-level `let`")
+  tl_expect("struct", "#thread_local\nstruct S { x : Int }\n", "E_PARSE", "only allowed on top-level `let`")
+  tl_expect("verify", "#verify\n#thread_local\nlet A : Int = 1\n", "E_PARSE", "cannot be combined")
+  tl_expect("no_io", "#no_io\n#thread_local\nlet A : Int = 1\n", "E_PARSE", "cannot be combined")
+  tl_expect("render_thread", "#thread_local\n#render_thread\nlet A : Int = 1\n", "E_PARSE", "cannot be combined")
+  tl_expect("derive", "#derive(Eq)\n#thread_local\nlet A : Int = 1\n", "E_PARSE", "cannot be combined")
+  tl_expect("method", "struct S { x : Int }\nimpl S {\n  #thread_local\n  fn f(self : S) -> Int { self.x }\n}\n", "E_PARSE", "only allowed on top-level `let`")
+  tl_ok("file no_io", "#![no_io]\n#thread_local\nlet A : Int = 1\npub fn f() -> Int { A }\n")
+  tl_expect("import", "#thread_local\nimport \"x\"\n", "E_PARSE", "only allowed on top-level `let`")
+  tl_ok("ok", "#thread_local\nlet A : Int = 1\n#thread_local\npub let B : Array[Int] = []\npub fn f() -> Int { A + B.length() }\n")
+}
+
+///|
+test "thread_local: #verify and match patterns reject the binding" {
+  tl_expect(
+    "verify read",
+    "#thread_local\nlet A : Int = 1\n#verify\npub fn f() -> Int { A }\n",
+    "E_VERIFY_UNSUPPORTED",
+    "`#thread_local` binding `A`",
+  )
+  tl_expect(
+    "match pattern",
+    "#thread_local\nlet A : Int = 1\npub fn f(x : Int) -> Int {\n  match x {\n    A => 1\n    _ => 0\n  }\n}\n",
+    "E_TYPE_MISMATCH",
+    "cannot be used as a `match` pattern",
+  )
+  // Ordinary constants keep working as patterns.
+  tl_ok("const pattern", "let A : Int = 1\npub fn f(x : Int) -> Int {\n  match x {\n    A => 1\n    _ => 0\n  }\n}\n")
+  // Cross-package: `dep::A` in `#verify` and in a pattern.
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], ["#thread_local\npub let A : Int = 1\n"], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  let stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  let dep_stub = check_source_files_with_imports("dep", ["dep.pionstub"], [stub], [], true)
+  let imps = [
+    ImportedPkg::{ name: "dep", tc: dep.tc },
+    ImportedPkg::{ name: "dep", tc: dep_stub.tc },
+  ]
+  let mut i = 0
+  while i < imps.length() {
+    let v = check_source_files_with_imports(
+      "app", ["app.pion"], ["import \"dep\"\n#verify\npub fn f() -> Int { dep::A }\n"], [imps[i]], true,
+    )
+    let vj = check_result_to_json(v.diagnostics)
+    assert_true(str_contains(vj, "E_VERIFY_UNSUPPORTED") && str_contains(vj, "dep::A"), vj)
+    let p = check_source_files_with_imports(
+      "app", ["app.pion"],
+      ["import \"dep\"\npub fn f(x : Int) -> Int {\n  match x {\n    dep::A => 1\n    _ => 0\n  }\n}\n"],
+      [imps[i]], true,
+    )
+    let pj = check_result_to_json(p.diagnostics)
+    assert_true(str_contains(pj, "cannot be used as a `match` pattern"), pj)
+    i = i + 1
+  }
+}
+
+///|
+test "thread_local: .pionsig / .pionstub round-trip keeps the attribute and drops the initializer" {
+  let src = "#thread_local\npub let A : Array[Int] = [1, 2]\n#thread_local\nlet P : Int = 7\npub fn g[T](x : T) -> Int { P }\n" +
+    "pub fn f1() -> Int { 1 }\npub fn f2() -> Int { 2 }\npub fn f3() -> Int { 3 }\npub fn f4() -> Int { A.length() }\n"
+  let dep = check_source_files_with_imports("dep", ["dep.pion"], [src], [], true)
+  assert_true(dep.diagnostics.length() == 0, check_result_to_json(dep.diagnostics))
+  assert_true(dep.tc.thread_local_consts.contains("A") && dep.tc.thread_local_consts.contains("P"), "tc records both")
+  let sig = emit_pionsig(dep.pkg)
+  assert_true(str_contains(sig, "#thread_local const A: Array[Int]"), "sig: [" + sig + "]")
+  match parse_pionsig(sig) {
+    Ok(ps) => {
+      let mut found = false
+      let mut i = 0
+      while i < ps.entries.length() {
+        if ps.entries[i].kind == "const" && ps.entries[i].name == "A" {
+          found = true
+        }
+        i = i + 1
+      }
+      assert_true(found, "sig entry `A` parses as a const")
+    }
+    Err(e) => assert_true(false, e)
+  }
+  let stub = emit_pion_stub_ex_tc(dep.pkg, dep.tc, "", "")
+  assert_true(str_contains(stub, "#thread_local\npub let A : Array[Int] = panic()"), "stub A: [" + stub + "]")
+  // The private binding a generic body reads keeps its type, not its initializer.
+  assert_true(str_contains(stub, "#thread_local\nlet P : Int = panic()"), "stub P: [" + stub + "]")
+  let st = check_source_files_with_imports("dep", ["dep.pionstub"], [stub], [], true)
+  assert_true(st.diagnostics.length() == 0, check_result_to_json(st.diagnostics))
+  assert_true(st.tc.thread_local_consts.contains("A") && st.tc.thread_local_consts.contains("P"), "stub tc records both")
+  // `#thread_local` is not a scalar constant and never enters the init order.
+  assert_true(!dep.tc.scalar_const_exprs.contains("P"), "no scalar folding")
+  assert_true(dep.tc.const_init_order.length() == 0, "init order skips #thread_local")
+}
+
+///|
+test "thread_local: Weak / Strong allowed, spawn rules (clean / tainted init / !Send capture)" {
+  tl_ok(
+    "weak",
+    "struct Node { v : Int }\n#thread_local\nlet S : Strong[Node] = Strong::new(Node::{ v: 1 })\n#thread_local\nlet W : Weak[Node] = S.downgrade()\npub fn f() -> Bool { W.is_alive() }\n",
+  )
+  tl_expect("plain let weak", "struct Node { v : Int }\nlet W : Weak[Node] = Weak::empty()\n", "E_NOT_SEND", "visible to every thread")
+  let spawn_with = fn(decls : String, body : String) -> String {
+    decls + "pub fn main(w : World) -> Int {\n  scope(w, fn(s : Scope) -> Unit {\n" + body + "\n  })\n  0\n}\n"
+  }
+  let box = "struct Box { mut n : Int }\n#thread_local\nlet B : Box = Box::{ n: 0 }\n"
+  tl_ok("clean spawn", spawn_with(box, "    spawn(s, fn() -> Unit { B.n = B.n + 1 })"))
+  tl_expect(
+    "tainted init",
+    spawn_with(
+      "let G : Array[Int] = []\nfn mk() -> Int { G.push(1); G.length() }\n#thread_local\nlet T : Int = mk()\n",
+      "    spawn(s, fn() -> Unit { ignore(T) })",
+    ),
+    "E_NOT_SEND",
+    "G",
+  )
+  tl_expect(
+    "!Send capture",
+    spawn_with(box, "    let b = B\n    spawn(s, fn() -> Unit { b.n = 1 })"),
+    "E_NOT_SEND",
+    "b",
+  )
+}
+
+///|
+test "thread_local: native, wasm32 and unit codegen" {
+  let src = "struct Box { mut n : Int }\n#thread_local\nlet B : Box = Box::{ n: 0 }\n#thread_local\nlet D : Double = 1.5\n#thread_local\nlet I : Int = 3\nlet K : Int = 4\npub fn main(w : World) -> Int {\n  B.n = B.n + I + K\n  if D > 1.0 { B.n } else { 0 }\n}\n"
+  let cr = check_source_files_full("tl", ["tl.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "").ssa
+  assert_true(str_contains(nat, "function l $pion_tl_B_init()") && str_contains(nat, "data $pion_tl_B_slot = align 4 { w 0 }"), nat)
+  assert_true(str_contains(nat, "call $pion_tl_get(l $pion_tl_B_slot, l $pion_tl_B_init, w 1)"), nat)
+  assert_true(str_contains(nat, "call $pion_tl_get(l $pion_tl_I_slot, l $pion_tl_I_init, w 0)"), nat)
+  assert_true(str_contains(nat, "function d $pion_tl_D_get()") && str_contains(nat, "function w $pion_tl_I_get()"), nat)
+  assert_true(!str_contains(nat, "$pion_const_B") && !str_contains(nat, "pion_rc_immortalize"), "no global slot / immortalize")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  assert_true(str_contains(wasm, "data $pion_tl_B_state = align 4 { w 0 }") && !str_contains(wasm, "$pion_tl_get"), wasm)
+  assert_true(str_contains(wasm, "thread_local reentry"), "wasm32 recursive-init panic")
+  match cli_prepare_qbe_units("tl", ["a.pion", "b.pion"], [
+    "pub struct Box { mut n : Int }\n#thread_local\nlet B : Box = Box::{ n: 0 }\nlet K : Int = 4\n",
+    "pub fn main(w : World) -> Int {\n  B.n = B.n + K\n  B.n\n}\n",
+  ]) {
+    Ok(prep) => {
+      assert_true(prep.const_units.length() == 1 && prep.const_init_order.length() == 1, "only K is a const unit")
+      let u0 = emit_qbe_unit(prep, 0, false)
+      let u1 = emit_qbe_unit(prep, 1, false)
+      assert_true(str_contains(u0, "export function l $pion_tl_B_get()") && !str_contains(u0, "$pion_init_const_B"), u0)
+      assert_true(str_contains(u1, "call $pion_tl_B_get()"), u1)
+    }
+    Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+test "thread_local: constant init order and cycles see through #thread_local reads" {
+  let orders = [
+    "let A : Int = TL.length()\n#thread_local\nlet TL : String = B\nlet B : String = \"hello\" + \" world\"\n",
+    "let A : Int = f()\nfn f() -> Int { TL.length() }\n#thread_local\nlet TL : String = B\nlet B : String = \"hello\" + \" world\"\n",
+  ]
+  let mut i = 0
+  while i < orders.length() {
+    let cr = check_source_files_full("tl", ["tl.pion"], [orders[i]])
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let o = cr.tc.const_init_order
+    assert_true(o.length() == 2 && o[0] == "B" && o[1] == "A", "B before A, TL not ordered: " + o.length().to_string() + " " + o[0] + "," + o[1])
+    // The per-file signature path agrees.
+    let plan = compute_const_init_plan_from_sigs([emit_file_sig_entries(parse_source("tl.pion", orders[i]).file)])
+    assert_true(plan.order.length() == 2 && plan.order[0] == "B" && !plan.has_cycle, "sig plan B before A")
+    i = i + 1
+  }
+  tl_expect("cycle", "let A : String = TL\n#thread_local\nlet TL : String = A\n", "E_CONST_CYCLE", "A")
+  tl_expect("cycle via fn", "let A : Int = f()\nfn f() -> Int { TL }\n#thread_local\nlet TL : Int = A + 1\n", "E_CONST_CYCLE", "A")
+  // Bindings reaching only each other stay a runtime reentry panic.
+  tl_ok("tl recursion", "#thread_local\nlet A : Int = g()\nfn g() -> Int { A + 1 }\npub fn f() -> Int { A }\n")
+}
+
+///|
+test "thread_local: Lean extraction rejects a binding reached through a constant" {
+  let src = "#thread_local\nlet T : Int = 3\nlet A : Int = T + 1\n#verify\npub fn f() -> Int { A }\n"
+  let cr = check_source_files_with_imports("lt", ["lt.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let diags : Array[Diagnostic] = []
+  let _ = lean_extract([llbc_input_new("lt", cr.pkg, cr.tc, true)], diags)
+  let js = check_result_to_json(diags)
+  assert_true(str_contains(js, "E_EXTRACT_UNSUPPORTED") && str_contains(js, "`#thread_local` binding `T`"), js)
+}
+
+///|
+test "thread_local: default arguments, function values and callbacks keep the init order" {
+  let z = "let Z : Int = make()\nfn make() -> Int { 41 }\n"
+  let cases = [
+    "let A : Int = pick()\nfn pick(n~ : Int = T) -> Int { n }\n#thread_local\nlet T : Int = Z\n" + z,
+    "let A : Int = F(1)\n#thread_local\nlet F : (Int) -> Int = fn(x : Int) -> Int { x + Z }\n" + z,
+    "let A : Int = get()\nfn get() -> Int { F(1) }\n#thread_local\nlet F : (Int) -> Int = add\nfn add(x : Int) -> Int { x + Z }\n" + z,
+    "let A : Int = T\n#thread_local\nlet T : Int = pick()\nfn pick(x~ : Int = Z) -> Int { x }\n" + z,
+    "let A : Int = T\n#thread_local\nlet T : Int = invoke(read)\nfn invoke(f : () -> Int) -> Int { f() }\nfn read() -> Int { Z }\n" + z,
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let cr = check_source_files_full("tl", ["tl.pion"], [cases[i]])
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let o = cr.tc.const_init_order
+    assert_true(o.length() == 2 && o[0] == "Z" && o[1] == "A", "case " + i.to_string() + ": Z before A")
+    let plan = compute_const_init_plan_from_sigs([emit_file_sig_entries(parse_source("tl.pion", cases[i]).file)])
+    assert_true(plan.order.length() == 2 && plan.order[0] == "Z" && !plan.has_cycle, "case " + i.to_string() + ": sig plan")
+    i = i + 1
+  }
+  // An explicit argument skips the default: no cycle.
+  tl_ok("explicit arg", "let A : Int = pick(n=7)\nfn pick(n~ : Int = T) -> Int { n }\n#thread_local\nlet T : Int = A + 1\n")
+  tl_expect("cycle default", "let A : Int = pick()\nfn pick(n~ : Int = T) -> Int { n }\n#thread_local\nlet T : Int = A + 1\n", "E_CONST_CYCLE", "A")
+  tl_expect("cycle closure", "let A : Int = F(1)\n#thread_local\nlet F : (Int) -> Int = fn(x : Int) -> Int { x + A }\n", "E_CONST_CYCLE", "A")
+}

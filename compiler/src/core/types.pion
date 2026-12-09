@@ -748,6 +748,7 @@ pub struct TypeChecker {
   mut scale_xpkg_scan_steps : Int64
   consts : Map[String, Ty]
   const_pub : Map[String, Bool]
+  thread_local_consts : Map[String, Bool]
   scalar_const_exprs : Map[String, Expr]
   const_init_order : Array[String]
   import_aliases : Map[String, String]
@@ -12629,6 +12630,43 @@ fn ty_is_const_pat_allowed(tc : TypeChecker, ty : Ty) -> Bool {
 
 ///|
 fn resolve_const_pat(
+  tc : TypeChecker,
+  env : Env,
+  pat_enum : String,
+  vname : String,
+  sp : Span,
+) -> Option[(Ty, String)] {
+  match resolve_const_pat_any(tc, env, pat_enum, vname, sp) {
+    Some((_, key)) if const_key_is_thread_local(tc, key) => {
+      tc_err(
+        tc,
+        sp,
+        "E_TYPE_MISMATCH",
+        "`#thread_local` binding `" + key + "` cannot be used as a `match` pattern: its value differs per thread",
+        "a constant pattern or a guard",
+        "`#thread_local` `" + key + "`",
+        "bind the value first (`let v = " + key + "`) and compare it in a guard (`x if x == v`)",
+      )
+      Some((TError, key))
+    }
+    r => r
+  }
+}
+
+///|
+fn const_key_is_thread_local(tc : TypeChecker, key : String) -> Bool {
+  if !has_qual_sep(key) {
+    return tc.thread_local_consts.contains(key)
+  }
+  let qp = split_qual_name(key)
+  match lookup_imported_pkg_transitive(tc, qp.prefix) {
+    Some(ipkg) => ipkg.tc.thread_local_consts.contains(qp.name)
+    None => false
+  }
+}
+
+///|
+fn resolve_const_pat_any(
   tc : TypeChecker,
   env : Env,
   pat_enum : String,
@@ -35492,6 +35530,7 @@ fn check_package_with_imports_mapped_plan_qt(
     scale_xpkg_scan_steps: 0L,
     consts: Map([]),
     const_pub: Map([]),
+    thread_local_consts: Map([]),
     scalar_const_exprs: Map([]),
     const_init_order: [],
     import_aliases: Map([]),
@@ -36300,7 +36339,9 @@ fn check_package_with_imports_mapped_plan_qt(
           }
           tc.consts.set(cd.name, cty)
           tc.const_pub.set(cd.name, cd.is_pub)
-          if !cd.is_pub && xpkg_is_const_scalar_expr(cd.value) {
+          if cd.is_thread_local {
+            tc.thread_local_consts.set(cd.name, true)
+          } else if !cd.is_pub && xpkg_is_const_scalar_expr(cd.value) {
             tc.scalar_const_exprs.set(cd.name, cd.value)
           }
         }
@@ -37675,7 +37716,9 @@ fn check_package_with_imports_mapped_plan_qt(
           if tc.record_types {
             qt_record_binding(tc, env, cd.span, "const", 0, cd.name, cty)
           }
-          let _ = check_weak_stays_local(tc, cty, cd.span, "top-level `" + cd.name + "` is visible to every thread")
+          if !cd.is_thread_local {
+            let _ = check_weak_stays_local(tc, cty, cd.span, "top-level `" + cd.name + "` is visible to every thread")
+          }
           let cd_has_move = if f.has_move_or_spawn { expr_has_move(cd.value) } else { false }
           env.track_unique = cd_has_move
           let vty = check_expr(tc, env, cd.value, Some(cty))

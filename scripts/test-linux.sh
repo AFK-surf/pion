@@ -810,6 +810,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PION
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mut_global_workspace/run_e2e.sh" "$PIONC"
 # Channel::try_drain batch receive (dev, release, Wasm32 SSA/JS, alloc/rc balance, ASan, TSan, diagnostics).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/channel_try_drain/run_e2e.sh" "$PIONC"
+# #thread_local let: MT isolation (0 freeze, exit drops), workspace, value kinds, Wasm32, recursive init, ASan/TSan.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/thread_local/run_e2e.sh" "$PIONC"
 # P96: stack-promoted POD structs & StrView/BytesView carry 24B immortal PionHeader across multi-hop RC calls.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p96_pod_stack_rc_soundness/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_bytes_bce/run_e2e.sh" "$PIONC"

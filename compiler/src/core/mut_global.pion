@@ -446,27 +446,29 @@ fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
     while di < f.decls.length() {
       match f.decls[di] {
         DConst(cd) =>
-        match tc.consts.get(cd.name) {
-          Some(cty) =>
-          if !is_send_ty(tc, cty, []) {
-            match cty {
-              TFn(_, _) => ()
-              TBytes =>
-              if !cd.is_pub {
-                ro_cands.set(cd.name, true)
-              } else {
-                mut_globals.set(cd.name, true)
+        if !cd.is_thread_local {
+          match tc.consts.get(cd.name) {
+            Some(cty) =>
+            if !is_send_ty(tc, cty, []) {
+              match cty {
+                TFn(_, _) => ()
+                TBytes =>
+                if !cd.is_pub {
+                  ro_cands.set(cd.name, true)
+                } else {
+                  mut_globals.set(cd.name, true)
+                }
+                TArray(el) | TFixedArray(el) =>
+                if !cd.is_pub && is_send_ty(tc, el, []) {
+                  ro_cands.set(cd.name, true)
+                } else {
+                  mut_globals.set(cd.name, true)
+                }
+                _ => mut_globals.set(cd.name, true)
               }
-              TArray(el) | TFixedArray(el) =>
-              if !cd.is_pub && is_send_ty(tc, el, []) {
-                ro_cands.set(cd.name, true)
-              } else {
-                mut_globals.set(cd.name, true)
-              }
-              _ => mut_globals.set(cd.name, true)
             }
+            None => ()
           }
-          None => ()
         }
         _ => ()
       }
@@ -616,16 +618,18 @@ fn mg_pkg_has_potential_taint(pkg : Package, tc : TypeChecker) -> Bool {
     while di < f.decls.length() {
       match f.decls[di] {
         DConst(cd) =>
-        match tc.consts.get(cd.name) {
-          Some(cty) =>
-          match cty {
-            TFn(_, _) => ()
-            _ =>
-            if !is_send_ty(tc, cty, []) {
-              return true
+        if !cd.is_thread_local {
+          match tc.consts.get(cd.name) {
+            Some(cty) =>
+            match cty {
+              TFn(_, _) => ()
+              _ =>
+              if !is_send_ty(tc, cty, []) {
+                return true
+              }
             }
+            None => ()
           }
-          None => ()
         }
         _ => ()
       }
@@ -2483,6 +2487,8 @@ fn mg_report_boundary_err(
   origin : String,
   boundary : String,
 ) -> Unit {
+  // Cross-package keys carry the internal `c:` constant tag (`dep::c:T`).
+  let origin = origin.replace("::c:", "::")
   tc_err(
     tc,
     sp,
@@ -3147,11 +3153,11 @@ fn tc_check_mut_globals_concurrency(
             pub_nodes.set(key, true)
           }
           if !tainted.contains(key) {
-            let is_non_send = match tc.consts.get(cd.name) {
+            let need_edges = cd.is_thread_local || match tc.consts.get(cd.name) {
               Some(cty) => !is_send_ty(tc, cty, [])
               None => false
             }
-            if is_non_send {
+            if need_edges {
               let edges : Array[String] = []
               mg_collect_edges_expr(tc, cd.value, sb, edges, unchecked_file)
               mg_shadow_buf_reset(sb)
