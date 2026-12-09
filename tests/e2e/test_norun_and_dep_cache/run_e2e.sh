@@ -3,6 +3,9 @@
 # (`PION_DEP_CACHE_DIR`, `PION_GIT_CACHE_DIR`, `PION_REGISTRY_CACHE_DIR`).
 set -eu
 
+# Clear caller-inherited dep-cache overrides so precedence tests stay hermetic.
+unset PION_DEP_CACHE_DIR PION_GIT_CACHE_DIR PION_REGISTRY_CACHE_DIR PION_WASM_RT
+
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
   /*) ;;
@@ -211,8 +214,34 @@ assert len(d["binaries"]) == 1 and d["binaries"][0]["package"] == "pkg_b", d
 assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
 PYEOF
 
-# Bare .pion file with --no-run -o (and overlap guard)
-BARE="$TMP/bare_test.pion"
+# -o overlapping package inputs (src/*.pion, *_test.pion, pion.toml) must fail without modifying them;
+# non-colliding package-internal output path must still succeed.
+LIB_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/src/lib.pion")"
+TEST_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/lib_test.pion")"
+TOML_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/pion.toml")"
+for BAD_TARGET in "$PKG1/src/lib.pion" "$PKG1/lib_test.pion" "$PKG1/pion.toml"; do
+  if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$BAD_TARGET" --json "$PKG1" > "$TMP/err_pkg_overlap.json" 2>&1; then
+    echo "FAIL: -o overlapping package input $BAD_TARGET unexpectedly succeeded" >&2
+    exit 1
+  fi
+  grep -q 'overlaps input' "$TMP/err_pkg_overlap.json"
+done
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/src/lib.pion")" = "$LIB_SHA_BEFORE" ]
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/lib_test.pion")" = "$TEST_SHA_BEFORE" ]
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/pion.toml")" = "$TOML_SHA_BEFORE" ]
+PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$PKG1/out_pkg_bin" --json "$PKG1" > "$TMP/pkg1_inner_out.json"
+python3 - "$TMP/pkg1_inner_out.json" <<'PYEOF'
+import json, subprocess, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+PYEOF
+rm -f "$PKG1/out_pkg_bin" "$PKG1/out_pkg_bin.exe"
+
+# Bare .pion file with --no-run -o (direct overlap + symlinked parent alias overlap, native + wasm32)
+mkdir -p "$TMP/real_bare"
+BARE="$TMP/real_bare/bare_test.pion"
+ln -s "$TMP/real_bare" "$TMP/alias_bare"
 cat > "$BARE" <<'EOF'
 test "bare_ok" {
   debug_assert(1 + 1 == 2, "ok")
@@ -221,10 +250,20 @@ test "bare_boom" {
   panic("must not run")
 }
 EOF
+BARE_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$BARE")"
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$BARE" --json "$BARE" > "$TMP/err_overlap.json" 2>&1; then
   echo "FAIL: -o overlapping input file unexpectedly succeeded" >&2
   exit 1
 fi
+if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/alias_bare/bare_test.pion" --json "$BARE" > "$TMP/err_alias_overlap.json" 2>&1; then
+  echo "FAIL: -o overlapping symlinked-parent input file unexpectedly succeeded" >&2
+  exit 1
+fi
+if PION_CACHE_DIR="$CAS2" "$PIONC" test --target wasm32 --no-run -o "$TMP/alias_bare/bare_test.pion" --json "$BARE" > "$TMP/err_wasm_alias_overlap.json" 2>&1; then
+  echo "FAIL: wasm32 -o overlapping symlinked-parent input file unexpectedly succeeded" >&2
+  exit 1
+fi
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$BARE")" = "$BARE_SHA_BEFORE" ]
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/bare_bin" --json "$BARE" > "$TMP/bare.json"
 python3 - "$TMP/bare.json" <<'PYEOF'
 import json, subprocess, sys
@@ -294,9 +333,26 @@ assert d["binaries"][0]["binary"] == want, d
 assert d["binaries"][0]["tests"] == ["alpha", "beta_panics", "gamma"], d
 raw = open(want, "rb").read(4)
 assert raw == b"\x00asm", f"not a wasm module: {raw!r}"
-if shutil.which("node") and d.get("wasm_rt") and os.path.isfile(d["wasm_rt"]):
-    assert subprocess.run(["node", d["wasm_rt"], want, "0"]).returncode == 0
-    assert subprocess.run(["node", d["wasm_rt"], want, "2"]).returncode == 0
+if "wasm_rt" in d:
+    assert os.path.isfile(d["wasm_rt"]), f"wasm_rt reported non-existent path: {d['wasm_rt']}"
+    if shutil.which("node"):
+        assert subprocess.run(["node", d["wasm_rt"], want, "0"]).returncode == 0
+        assert subprocess.run(["node", d["wasm_rt"], want, "2"]).returncode == 0
+PYEOF
+
+# Isolated pionc copy without runtime/pion_wasm_rt.mjs must omit `wasm_rt` from --json
+ISO_WASM_DIR="$TMP/iso_wasm_bin"
+mkdir -p "$ISO_WASM_DIR"
+cp "$PIONC" "$ISO_WASM_DIR/pionc"
+chmod +x "$ISO_WASM_DIR/pionc"
+WASM_OUT_ISO="$TMP/pkg1_iso_test.wasm"
+(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_iso.json"
+python3 - "$TMP/wasm_norun_iso.json" "$WASM_OUT_ISO" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["no_run"] is True and d["target"] == "wasm32", d
+assert "wasm_rt" not in d, f"expected missing wasm_rt to be omitted, got: {d}"
+assert open(sys.argv[2], "rb").read(4) == b"\x00asm"
 PYEOF
 
 # ---------------------------------------------------------------------------
@@ -436,18 +492,89 @@ PION_CACHE_DIR="$CAS_B" PION_DEP_CACHE_DIR="$DEP_CACHE" "$PIONC" cache clear --a
 [ ! -e "$DEP_CACHE/git" ]
 [ ! -e "$DEP_CACHE/registry" ]
 
-# Symlinked `pins` dir must emit an explicit stderr warning (no silent CAS publish degradation)
+# Legacy symlinked `$PION_CACHE_DIR/registry` and `git`: `cache stats` reports the
+# symlink path (not external target), and `cache clear --all` unlinks ONLY the symlinks
+# without deleting sentinel files in the external target directories.
+CAS_LEG="$TMP/cas_legacy"
+EXT_REG="$TMP/ext_reg_target"
+EXT_GIT="$TMP/ext_git_target"
+mkdir -p "$CAS_LEG" "$EXT_REG" "$EXT_GIT"
+printf 'keep-reg\n' > "$EXT_REG/sentinel.txt"
+printf 'keep-git\n' > "$EXT_GIT/sentinel.txt"
+ln -s "$EXT_REG" "$CAS_LEG/registry"
+ln -s "$EXT_GIT" "$CAS_LEG/git"
+PION_CACHE_DIR="$CAS_LEG" "$PIONC" cache stats --json > "$TMP/stats_leg.json"
+python3 - "$TMP/stats_leg.json" "$CAS_LEG" "$EXT_REG" "$EXT_GIT" <<'PYEOF'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+cas_leg = sys.argv[2]
+ext_reg = os.path.realpath(sys.argv[3])
+ext_git = os.path.realpath(sys.argv[4])
+assert d["ok"] is True, d
+assert d["registry_cache_dir"] == os.path.join(cas_leg, "registry"), d
+assert d["git_cache_dir"] == os.path.join(cas_leg, "git"), d
+assert d["registry_cache_dir"] != ext_reg and d["git_cache_dir"] != ext_git, d
+PYEOF
+PION_CACHE_DIR="$CAS_LEG" "$PIONC" cache clear --all --json > "$TMP/clear_leg.json"
+[ ! -L "$CAS_LEG/registry" ] && [ ! -e "$CAS_LEG/registry" ]
+[ ! -L "$CAS_LEG/git" ] && [ ! -e "$CAS_LEG/git" ]
+[ -f "$EXT_REG/sentinel.txt" ]
+[ -f "$EXT_GIT/sentinel.txt" ]
+
+# Shared custom `PION_GIT_CACHE_DIR` / `PION_REGISTRY_CACHE_DIR` with unrelated user files:
+# `cache clear --all` deletes Pion mirrors/checkouts while preserving non-Pion user files.
+SHARED_GIT="$TMP/shared_git"
+SHARED_REG="$TMP/shared_reg"
+mkdir -p "$SHARED_GIT/user_notes" "$SHARED_REG/user_notes"
+printf 'user-git\n' > "$SHARED_GIT/user_notes/keep.txt"
+printf 'user-reg\n' > "$SHARED_REG/user_notes/keep.txt"
+CAS_SH="$TMP/cas_shared_ovr"
+PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PION_REGISTRY_CACHE_DIR="$SHARED_REG" "$PIONC" fetch --json "$APP_GIT" > "$TMP/fetch_sh.json"
+PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PION_REGISTRY_CACHE_DIR="$SHARED_REG" "$PIONC" search --json --registry "file://$REG_REPO" gdep > "$TMP/search_sh.json"
+[ -d "$SHARED_GIT/checkouts" ]
+[ -n "$(find "$SHARED_REG" -maxdepth 1 -name '*.git' -print)" ]
+PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PION_REGISTRY_CACHE_DIR="$SHARED_REG" "$PIONC" cache clear --all --json > "$TMP/clear_sh.json"
+[ ! -e "$SHARED_GIT/checkouts" ]
+[ ! -e "$SHARED_GIT/repos-v2" ]
+[ -z "$(find "$SHARED_REG" -maxdepth 1 -name '*.git*' -print)" ]
+[ -f "$SHARED_GIT/user_notes/keep.txt" ]
+[ -f "$SHARED_REG/user_notes/keep.txt" ]
+
+# Symlinked `pins` dir must emit an explicit stderr warning AND never publish into shared `testbin/`/`testmeta/`:
+# - without `-o`: fail cleanly (cannot publish pinned CAS binary) with 0 shared testbin/testmeta files;
+# - with `-o`: stage privately, export executable to `-o`, and leave 0 shared testbin/testmeta files.
 CAS_SYMPINS="$TMP/cas_sympins"
 REAL_PINS="$TMP/real_pins"
 mkdir -p "$CAS_SYMPINS" "$REAL_PINS"
 ln -s "$REAL_PINS" "$CAS_SYMPINS/pins"
-PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run --json "$PKG1" > "$TMP/sympins.json" 2> "$TMP/sympins.err"
-python3 - "$TMP/sympins.json" "$TMP/sympins.err" <<'PYEOF'
-import json, sys
+if PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run --json "$PKG1" > "$TMP/sympins_noout.json" 2> "$TMP/sympins_noout.err"; then
+  echo "FAIL: unpinned --no-run without -o unexpectedly succeeded" >&2
+  exit 1
+fi
+python3 - "$TMP/sympins_noout.json" "$TMP/sympins_noout.err" "$CAS_SYMPINS" <<'PYEOF'
+import json, os, sys
 d = json.load(open(sys.argv[1]))
 err = open(sys.argv[2]).read()
-assert d["ok"] is True and d["no_run"] is True, d
+cas = sys.argv[3]
+assert d["ok"] is False, d
 assert "warning: CAS pins path" in err and "symlink" in err, f"missing symlink pins warning: {err!r}"
+for b in ("testbin", "testmeta"):
+    bd = os.path.join(cas, b)
+    assert not os.path.exists(bd) or os.listdir(bd) == [], f"unexpected shared {b} files: {os.listdir(bd)}"
+PYEOF
+SYMPINS_OUT="$TMP/sympins_exported_bin"
+PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run -o "$SYMPINS_OUT" --json "$PKG1" > "$TMP/sympins_out.json" 2> "$TMP/sympins_out.err"
+python3 - "$TMP/sympins_out.json" "$TMP/sympins_out.err" "$CAS_SYMPINS" <<'PYEOF'
+import json, os, subprocess, sys
+d = json.load(open(sys.argv[1]))
+err = open(sys.argv[2]).read()
+cas = sys.argv[3]
+assert d["ok"] is True and d["no_run"] is True and len(d["binaries"]) == 1, d
+assert "warning: CAS pins path" in err and "symlink" in err, f"missing symlink pins warning: {err!r}"
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+for b in ("testbin", "testmeta"):
+    bd = os.path.join(cas, b)
+    assert not os.path.exists(bd) or os.listdir(bd) == [], f"unexpected shared {b} files: {os.listdir(bd)}"
 PYEOF
 
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
