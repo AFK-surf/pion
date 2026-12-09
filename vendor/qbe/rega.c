@@ -19,6 +19,8 @@ enum {
 	NPm = 64,      /* initial capacity of a parallel move */
 };
 
+static Fn *curfn;      /* current function */
+static int pmslot;     /* lazy scratch stack slot for slot-involved pm cycles */
 static bits regu;      /* registers used */
 static Tmp *tmp;       /* function temporaries */
 static Mem *mem;       /* function mem references */
@@ -215,10 +217,28 @@ pmadd(Ref src, Ref dst, int k)
 
 enum PMStat { ToMove, Moving, Moved };
 
-static int
-pmrec(enum PMStat *status, int i, int *k)
+static Ref
+pmscratch(void)
 {
-	int j, c;
+	if (pmslot == -1) {
+		if (!curfn)
+			die("pmscratch without fn");
+		/* Reserve 4 x 4-byte units (16 bytes) so fn->slot grows by a
+		 * multiple of 4, preserving 16-byte alignment of all existing
+		 * slots and giving pmslot 16-byte alignment on arm64/rv64/rbp. */
+		if (curfn->slot > INT_MAX - 4)
+			die("stack frame too large");
+		pmslot = curfn->slot;
+		curfn->slot += 4;
+	}
+	return SLOT(pmslot);
+}
+
+static int
+pmrec(enum PMStat *status, int *stk, int depth, int i, int *k, int *slotcyc)
+{
+	int j, c, p, pos, hasslot;
+	Ref s;
 
 	/* note, this routine might emit
 	 * too many large instructions
@@ -236,17 +256,51 @@ pmrec(enum PMStat *status, int i, int *k)
 	switch (j == npm ? Moved : status[j]) {
 	case Moving:
 		c = j; /* start of cycle */
-		emit(Oswap, *k, R, pm[i].src, pm[i].dst);
+		stk[depth] = i;
+		for (pos = depth; pos >= 0 && stk[pos] != j; pos--)
+			;
+		assert(pos >= 0);
+		hasslot = 0;
+		for (p = pos; p <= depth; p++) {
+			int e = stk[p];
+			if (rtype(pm[e].src) == RSlot || rtype(pm[e].dst) == RSlot) {
+				hasslot = 1;
+				break;
+			}
+		}
+		if (hasslot) {
+			/* Break any cycle involving a stack slot using copies
+			 * through a scratch stack slot so Oswap is strictly
+			 * register-to-register on all targets. Emitted in
+			 * reverse execution order:
+			 *   last  (emitted first): pm[i].dst = copy s
+			 *   mid                  : pm[e].dst = copy pm[e].src
+			 *   first (emitted last) : s = copy pm[i].src
+			 */
+			s = pmscratch();
+			emit(Ocopy, pm[i].cls, pm[i].dst, s, R);
+			for (p = depth - 1; p >= pos; p--) {
+				int e = stk[p];
+				emit(Ocopy, pm[e].cls, pm[e].dst, pm[e].src, R);
+			}
+			emit(Ocopy, pm[i].cls, s, pm[i].src, R);
+			*slotcyc = 1;
+		} else {
+			emit(Oswap, *k, R, pm[i].src, pm[i].dst);
+		}
 		break;
 	case ToMove:
 		status[i] = Moving;
-		c = pmrec(status, j, k);
+		stk[depth] = i;
+		c = pmrec(status, stk, depth + 1, j, k, slotcyc);
 		if (c == i) {
 			c = -1; /* end of cycle */
+			*slotcyc = 0;
 			break;
 		}
 		if (c != -1) {
-			emit(Oswap, *k, R, pm[i].src, pm[i].dst);
+			if (!*slotcyc)
+				emit(Oswap, *k, R, pm[i].src, pm[i].dst);
 			break;
 		}
 		/* fall through */
@@ -265,16 +319,22 @@ static void
 pmgen()
 {
 	static enum PMStat *status;
-	int i;
+	static int *stk;
+	int i, slotcyc;
 
 	if (!status)
 		status = vnew(NPm, sizeof status[0], PHeap);
+	if (!stk)
+		stk = vnew(NPm, sizeof stk[0], PHeap);
 	vgrow(&status, npm);
+	vgrow(&stk, npm);
 	memset(status, 0, (size_t)npm * sizeof status[0]);
 	assert(!npm || status[npm-1] == ToMove);
 	for (i=0; i<npm; i++)
-		if (status[i] == ToMove)
-			pmrec(status, i, (int[]){pm[i].cls});
+		if (status[i] == ToMove) {
+			slotcyc = 0;
+			pmrec(status, stk, 0, i, (int[]){pm[i].cls}, &slotcyc);
+		}
 }
 
 static void
@@ -664,6 +724,8 @@ rega(Fn *fn)
 	Ref src, dst;
 
 	/* 1. setup */
+	curfn = fn;
+	pmslot = -1;
 	stmov = 0;
 	stblk = 0;
 	regu = 0;

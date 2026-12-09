@@ -1631,6 +1631,8 @@ me_emitins(Ins *i, ME *e)
 		break;
 
 	case Oswap:
+		if (!isreg(i->arg[0]) || !isreg(i->arg[1]))
+			die("macho: invalid Oswap operand");
 		if (KBASE(k) == 1) {
 			uint32_t r0 = freg(i->arg[0].val);
 			uint32_t r1 = freg(i->arg[1].val);

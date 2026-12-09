@@ -584,6 +584,10 @@ emitins(Ins *i, E *e)
 		break;
 	case Onop:
 		break;
+	case Oswap:
+		if (!isreg(i->arg[0]) || !isreg(i->arg[1]))
+			die("arm64: invalid Oswap operand");
+		goto Table;
 	case Ocopy:
 		if (req(i->to, i->arg[0]))
 			break;
