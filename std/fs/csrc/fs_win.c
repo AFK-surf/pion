@@ -7,7 +7,10 @@
  * Paths are strict UTF-8 converted to UTF-16 (the std/os rules: empty paths,
  * embedded NUL and invalid UTF-8 are refused); paths of 248+ UTF-16 units are
  * made absolute and given the `\\?\` (`\\?\UNC\`) prefix so they work past
- * `MAX_PATH` without a long-path manifest. Handles are never inheritable. */
+ * `MAX_PATH` without a long-path manifest. Handles are never inheritable.
+ * Every fallible call fills `err_buf`, an std/ioerr error record
+ * (`pion_ioerr.h`): the `ErrorKind` (mapped from the Win32 error), the raw
+ * `GetLastError()` value and a UTF-8 message. */
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -24,6 +27,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+
+#include "pion_ioerr.h"
 
 #define FS_O_READ 1
 #define FS_O_WRITE 2
@@ -60,13 +65,16 @@ typedef struct {
     DWORD Flags;
 } FsDispositionInfoEx;
 
-static void set_err(char *buf, int32_t cap, const char *msg) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+/* An error that did not come from the OS (code 0), of kind `kind`. */
+static void set_err(char *buf, int32_t cap, int32_t kind, const char *msg) {
+    pion_ioerr_set(buf, cap, kind, 0, msg);
 }
 
-static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
-    if (!buf || cap <= 0) return;
+/* `<ctx> (winerr=N): <FormatMessageW text>`, the kind mapped from `err`. */
+static void set_win_err(char *rec, int32_t cap, const char *ctx, DWORD err) {
+    char *buf = pion_ioerr_tag(rec, cap, pion_ioerr_kind_from_win32((uint32_t)err), (int64_t)err);
+    if (!buf) return;
+    cap -= PION_IOERR_HDR;
     WCHAR wmsg[256];
     DWORD n = FormatMessageW(
         FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -79,6 +87,43 @@ static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
         snprintf(buf, (size_t)cap, "%s (winerr=%lu): %s", ctx, (unsigned long)err, umsg);
     } else {
         snprintf(buf, (size_t)cap, "%s (winerr=%lu)", ctx, (unsigned long)err);
+    }
+}
+
+/* Whether `wp` names an existing directory (following links). */
+static int wpath_is_dir(const WCHAR *wp) {
+    DWORD a = GetFileAttributesW(wp);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Whether the nearest existing ancestor of `wp` is not a directory, i.e. the
+ * path runs on below a file (`f\x`): Windows says ERROR_PATH_NOT_FOUND,
+ * POSIX ENOTDIR. */
+static int wpath_below_file(const WCHAR *wp) {
+    size_t n = wcslen(wp);
+    WCHAR *tmp = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!tmp) return 0;
+    memcpy(tmp, wp, (n + 1) * sizeof(WCHAR));
+    int below = 0;
+    while (n > 0) {
+        while (n > 0 && tmp[n - 1] != L'\\' && tmp[n - 1] != L'/') n--;
+        while (n > 0 && (tmp[n - 1] == L'\\' || tmp[n - 1] == L'/')) n--;
+        if (n == 0) break;
+        tmp[n] = L'\0';
+        DWORD a = GetFileAttributesW(tmp);
+        if (a != INVALID_FILE_ATTRIBUTES) {
+            below = !(a & FILE_ATTRIBUTE_DIRECTORY);
+            break;
+        }
+    }
+    free(tmp);
+    return below;
+}
+
+/* After ERROR_PATH_NOT_FOUND for `wp`: NotADirectory when it runs below a file. */
+static void fix_below_file(char *rec, int32_t cap, const WCHAR *wp, DWORD e) {
+    if (e == ERROR_PATH_NOT_FOUND && wpath_below_file(wp)) {
+        pion_ioerr_tag(rec, cap, PION_IOERR_NOT_A_DIRECTORY, (int64_t)e);
     }
 }
 
@@ -150,12 +195,12 @@ static WCHAR *long_path(WCHAR *w) {
 /* Validated, converted path, or NULL with `err_buf` set. */
 static WCHAR *wpath(const char *s, int32_t len, char *err_buf, int32_t err_cap) {
     if (!s || len <= 0 || strlen(s) != (size_t)len) {
-        set_err(err_buf, err_cap, "path must be non-empty and NUL-free");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path must be non-empty and NUL-free");
         return NULL;
     }
     WCHAR *w = utf8_to_wide(s);
     if (!w) {
-        set_err(err_buf, err_cap, "path is not valid UTF-8");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path is not valid UTF-8");
         return NULL;
     }
     return long_path(w);
@@ -189,11 +234,30 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
     attrs |= (mode & 0200) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     HANDLE h = CreateFileW(wp, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, disp, attrs, NULL);
-    free(wp);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "CreateFileW failed", e);
+        /* Writing to / creating over a directory is ERROR_ACCESS_DENIED or
+         * (CREATE_ALWAYS) ERROR_FILE_EXISTS; POSIX says EISDIR. Only
+         * `create_new` keeps "already exists", as O_EXCL does. */
+        if (!(flags & FS_O_CREATE_NEW) &&
+            (e == ERROR_ACCESS_DENIED || e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS) &&
+            wpath_is_dir(wp)) {
+            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, (int64_t)e);
+        }
+        fix_below_file(err_buf, err_cap, wp, e);
+        free(wp);
         if ((flags & FS_O_CREATE_NEW) && (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)) return -2;
+        return -1;
+    }
+    free(wp);
+    /* Backup semantics open directories too; for writing, POSIX says EISDIR. */
+    FILE_ATTRIBUTE_TAG_INFO ti;
+    if ((flags & (FS_O_WRITE | FS_O_APPEND)) &&
+        GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) &&
+        (ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(h);
+        set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "open failed: is a directory");
         return -1;
     }
     return (int64_t)(uintptr_t)h & INT64_MAX;
@@ -201,7 +265,7 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
 
 int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "read: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "read: file is closed");
         return -1;
     }
     DWORD got = 0;
@@ -209,6 +273,12 @@ int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf,
         DWORD e = GetLastError();
         if (e == ERROR_HANDLE_EOF || e == ERROR_BROKEN_PIPE) return 0;
         set_win_err(err_buf, err_cap, "ReadFile failed", e);
+        /* A directory handle (backup semantics) cannot be read: EISDIR. */
+        FILE_ATTRIBUTE_TAG_INFO ti;
+        if (GetFileInformationByHandleEx(to_handle(h), FileAttributeTagInfo, &ti, sizeof ti) &&
+            (ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, (int64_t)e);
+        }
         return -1;
     }
     return (int32_t)got;
@@ -216,7 +286,7 @@ int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf,
 
 int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "write: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "write: file is closed");
         return -1;
     }
     const char *p = (const char *)buf;
@@ -230,7 +300,7 @@ int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err
             return -1;
         }
         if (put == 0) {
-            set_err(err_buf, err_cap, "WriteFile failed: wrote 0 bytes");
+            set_err(err_buf, err_cap, PION_IOERR_OTHER, "WriteFile failed: wrote 0 bytes");
             return -1;
         }
         done += (int64_t)put;
@@ -240,7 +310,7 @@ int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err
 
 int64_t pion_fs_std_seek(int64_t h, int64_t off, int32_t whence, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "seek: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "seek: file is closed");
         return -1;
     }
     LARGE_INTEGER d, out;
@@ -255,7 +325,7 @@ int64_t pion_fs_std_seek(int64_t h, int64_t off, int32_t whence, char *err_buf, 
 
 int32_t pion_fs_std_sync(int64_t h, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "sync: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "sync: file is closed");
         return -1;
     }
     if (!FlushFileBuffers(to_handle(h))) {
@@ -281,7 +351,7 @@ int32_t pion_fs_std_close(int64_t h, char *err_buf, int32_t err_cap) {
 
 int32_t pion_fs_std_set_len(int64_t h, int64_t size, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "set_len: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_len: file is closed");
         return -1;
     }
     FILE_END_OF_FILE_INFO info;
@@ -374,8 +444,13 @@ int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t 
     }
     DWORD e = GetLastError();
     if (e != ERROR_SHARING_VIOLATION) {
-        free(wp);
         set_win_err(err_buf, err_cap, follow ? "stat failed" : "lstat failed", e);
+        int below = e == ERROR_PATH_NOT_FOUND && wpath_below_file(wp);
+        free(wp);
+        if (below) {
+            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, (int64_t)e);
+            return -1;
+        }
         return is_not_found(e) ? 1 : -1;
     }
     /* Only files the OS keeps open exclusively (pagefile.sys) fall back to
@@ -397,7 +472,7 @@ int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t 
 
 int32_t pion_fs_std_fstat(int64_t h, int64_t *out, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "metadata: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "metadata: file is closed");
         return -1;
     }
     DWORD e = 0;
@@ -466,20 +541,23 @@ static int32_t delete_path(const char *path, int32_t len, int want, char *err_bu
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return -1;
     HANDLE h = open_entry(wp);
-    free(wp);
     if (h == INVALID_HANDLE_VALUE) {
-        set_win_err(err_buf, err_cap, want ? "remove_dir failed" : "remove_file failed", GetLastError());
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, want ? "remove_dir failed" : "remove_file failed", e);
+        fix_below_file(err_buf, err_cap, wp, e);
+        free(wp);
         return -1;
     }
+    free(wp);
     int is_dir = handle_is_real_dir(h);
     if (want == 0 && is_dir) {
         CloseHandle(h);
-        set_err(err_buf, err_cap, "remove_file failed: is a directory");
+        set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "remove_file failed: is a directory");
         return -1;
     }
     if (want == 1 && !is_dir) {
         CloseHandle(h);
-        set_err(err_buf, err_cap, "remove_dir failed: not a directory");
+        set_err(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, "remove_dir failed: not a directory");
         return -1;
     }
     DWORD e = 0;
@@ -502,6 +580,7 @@ int32_t pion_fs_std_mkdir(const char *path, int32_t len, int32_t mode, char *err
     if (!CreateDirectoryW(wp, NULL)) {
         DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "CreateDirectoryW failed", e);
+        fix_below_file(err_buf, err_cap, wp, e);
         rc = e == ERROR_ALREADY_EXISTS ? 1 : -1;
     }
     free(wp);
@@ -555,18 +634,38 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
     WCHAR *wp = wpath(path, len, err_buf, err_cap);
     if (!wp) return NULL;
     WCHAR *pat = join_star(wp);
-    free(wp);
     if (!pat) {
-        set_err(err_buf, err_cap, "read_dir: out of memory");
+        free(wp);
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "read_dir: out of memory");
         return NULL;
     }
     WIN32_FIND_DATAW fd;
     HANDLE fh = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
     free(pat);
     if (fh == INVALID_HANDLE_VALUE) {
-        set_win_err(err_buf, err_cap, "FindFirstFileExW failed", GetLastError());
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "FindFirstFileExW failed", e);
+        /* Say why, as POSIX `opendir` would: open the path itself (following
+         * links), so a link loop is ERROR_CANT_RESOLVE_FILENAME and a file is
+         * ENOTDIR, whatever FindFirstFileExW reported. */
+        HANDLE dh = CreateFileW(wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (dh == INVALID_HANDLE_VALUE) {
+            DWORD oe = GetLastError();
+            if (oe != ERROR_SHARING_VIOLATION && oe != e) set_win_err(err_buf, err_cap, "read_dir: open failed", oe);
+            fix_below_file(err_buf, err_cap, wp, oe);
+        } else {
+            FILE_ATTRIBUTE_TAG_INFO ti;
+            if (GetFileInformationByHandleEx(dh, FileAttributeTagInfo, &ti, sizeof ti) &&
+                !(ti.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                pion_ioerr_tag(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, (int64_t)e);
+            }
+            CloseHandle(dh);
+        }
+        free(wp);
         return NULL;
     }
+    free(wp);
     size_t cap = 32, n = 0, bytes = 1;
     DirEnt *ents = (DirEnt *)malloc(cap * sizeof(DirEnt));
     int fail = ents ? 0 : 1;
@@ -622,7 +721,7 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
     if (fail) {
         free(out);
         if (fail == 2) set_win_err(err_buf, err_cap, "FindNextFileW failed", ferr);
-        else set_err(err_buf, err_cap, "read_dir: out of memory");
+        else set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "read_dir: out of memory");
         return NULL;
     }
     *len_out = (int64_t)pos;
@@ -672,7 +771,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
         WCHAR *pat = join_star(wp);
         if (!pat) {
             CloseHandle(h);
-            set_err(err_buf, err_cap, "remove_all: out of memory");
+            set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "remove_all: out of memory");
             return -1;
         }
         int rc = 0;
@@ -693,7 +792,7 @@ static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int3
                 seen++;
                 WCHAR *child = join_child(wp, fd.cFileName);
                 if (!child) {
-                    set_err(err_buf, err_cap, "remove_all: out of memory");
+                    set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "remove_all: out of memory");
                     rc = -1;
                     break;
                 }
@@ -779,9 +878,9 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
     if (!GetFileAttributesExW(ws, GetFileExInfoStandard, &ad)) {
         set_win_err(err_buf, err_cap, "copy: source failed", GetLastError());
     } else if (ad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-        set_err(err_buf, err_cap, "copy: source is not a regular file");
+        set_err(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "copy: source is not a regular file");
     } else if (same_file(ws, wd)) {
-        set_err(err_buf, err_cap, "copy: source and destination are the same file");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy: source and destination are the same file");
     } else if (!CopyFileW(ws, wd, FALSE)) {
         set_win_err(err_buf, err_cap, "CopyFileW failed", GetLastError());
     } else if (!GetFileAttributesExW(wd, GetFileExInfoStandard, &ad)) {
@@ -964,10 +1063,13 @@ static char *canon_path(const char *path) {
         full[cut] = saved;
         if (gle == ERROR_CANT_RESOLVE_FILENAME) {
             free(full);
+            SetLastError(gle);
             return NULL;
         }
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            /* A dangling link or junction: report why its target failed. */
             free(full);
+            SetLastError(gle);
             return NULL;
         }
         if (cut == 0 || (cut == 3 && full[1] == L':' && full[2] == L'\\')) break;
@@ -990,7 +1092,7 @@ static char *canon_path(const char *path) {
 
 char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
     if (!path || len <= 0 || strlen(path) != (size_t)len) {
-        set_err(err_buf, err_cap, "path must be non-empty and NUL-free");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path must be non-empty and NUL-free");
         return NULL;
     }
     SetLastError(0);
@@ -998,7 +1100,7 @@ char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int
     if (!out) {
         DWORD e = GetLastError();
         if (e != 0) set_win_err(err_buf, err_cap, "canonicalize failed", e);
-        else set_err(err_buf, err_cap, "canonicalize failed (invalid UTF-8, symlink loop or dangling link)");
+        else set_err(err_buf, err_cap, PION_IOERR_OTHER, "canonicalize failed (invalid UTF-8, symlink loop or dangling link)");
     }
     return out;
 }
@@ -1010,7 +1112,7 @@ char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int
  * someone else (non-blocking only), -1 error. */
 int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "lock: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "lock: file is closed");
         return -1;
     }
     OVERLAPPED ov;
@@ -1025,7 +1127,7 @@ int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_
 
 int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "unlock: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "unlock: file is closed");
         return -1;
     }
     OVERLAPPED ov;
@@ -1050,7 +1152,8 @@ int32_t pion_fs_std_rename_exchange(const char *a, int32_t alen, const char *b, 
     free(wa);
     if (!wb) return -1;
     free(wb);
-    set_err(err_buf, err_cap, "unsupported: rename_exchange: Windows has no atomic exchange of two paths");
+    set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED,
+            "unsupported: rename_exchange: Windows has no atomic exchange of two paths");
     return -2;
 }
 
@@ -1074,12 +1177,12 @@ static int is_abs_wide(const WCHAR *p) {
 int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen,
                             char *err_buf, int32_t err_cap) {
     if (!target || tlen <= 0 || strlen(target) != (size_t)tlen) {
-        set_err(err_buf, err_cap, "symlink target must be non-empty and NUL-free");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "symlink target must be non-empty and NUL-free");
         return -1;
     }
     WCHAR *wt = utf8_to_wide(target);
     if (!wt) {
-        set_err(err_buf, err_cap, "symlink target is not valid UTF-8");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "symlink target is not valid UTF-8");
         return -1;
     }
     for (WCHAR *q = wt; *q; q++) {

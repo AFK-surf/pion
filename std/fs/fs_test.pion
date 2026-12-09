@@ -3,6 +3,9 @@
 ///| fixtures come from `csrc/fs_test_*.c` (`[link.test.<os>]`). Cross-process
 ///| cases (two processes racing for a lock, a killed lock holder) and the
 ///| `rm -rf` / `cp -r` / `find` tools run in `std/fs/e2e/run_e2e.sh`.
+///| Failures are asserted by `ioerr::ErrorKind`, never by message text.
+
+import "ioerr"
 
 extern "C" fn c_test_chmod(path : Ptr, mode : Int) -> Int = "pion_fs_test_chmod"
 
@@ -12,25 +15,37 @@ extern "C" fn c_test_make_sparse(h : Int64) -> Int = "pion_fs_test_make_sparse"
 
 extern "C" fn c_test_note_links(ok : Int, err : Ptr) -> Int = "pion_fs_test_note_links"
 
+extern "C" fn c_test_note(line : Ptr) -> Int = "pion_fs_test_note"
+
 fn check(cond : Bool, what : String) -> Unit {
   debug_assert(cond, what)
 }
 
-fn must[T](r : Result[T, String], what : String) -> T {
+fn must[T](r : Result[T, ioerr::IoError], what : String) -> T {
   match r {
     Ok(v) => v
-    Err(e) => panic(what + " failed: " + e)
+    Err(e) => panic(what + " failed: " + e.message)
   }
 }
 
-fn must_err[T](r : Result[T, String], what : String) -> String {
+fn must_err[T](r : Result[T, ioerr::IoError], what : String) -> ioerr::IoError {
   match r {
     Ok(_) => panic(what + " must fail")
     Err(e) => {
-      check(e.length() > 0, what + " error text")
+      check(e.message.length() > 0, what + " error text")
       e
     }
   }
+}
+
+/// `r` must fail with kind `k`; returns the error.
+fn must_kind[T](r : Result[T, ioerr::IoError], k : ioerr::ErrorKind, what : String) -> ioerr::IoError {
+  let e = must_err(r, what)
+  check(
+    ioerr::is_kind(e, k),
+    what + ": kind " + ioerr::kind_name(e.kind) + ", want " + ioerr::kind_name(k) + " (" + e.message + ")",
+  )
+  e
 }
 
 fn tmp_root(tag : String) -> String {
@@ -69,8 +84,8 @@ fn mklink(target : String, link : String) -> Bool {
       true
     }
     Err(e) => {
-      check(is_windows(), "symlink must work on POSIX: " + e)
-      let _ = c_test_note_links(0, e.as_cstr())
+      check(is_windows(), "symlink must work on POSIX: " + e.message)
+      let _ = c_test_note_links(0, e.message.as_cstr())
       false
     }
   }
@@ -105,7 +120,7 @@ test "open, write, read to EOF, reopen and append" {
     Eof => ()
     Data(_) => check(false, "Eof repeats")
   }
-  let _ = must_err(read_impl(r, 0), "max_bytes 0")
+  let _ = must_kind(read_impl(r, 0), ioerr::ErrorKind::InvalidInput, "max_bytes 0")
   must(close_impl(r), "close")
   must(remove_all_impl(root), "cleanup")
 }
@@ -124,10 +139,10 @@ test "zero-byte file reads Eof at once; close is idempotent" {
   must(close_impl(f), "close")
   check(is_closed(copy), "copies share the closed state")
   must(close_impl(copy), "second close is Ok")
-  let _ = must_err(read_impl(f, 1), "read after close")
-  let _ = must_err(write_str_impl(f, "x"), "write after close")
-  let _ = must_err(write_str_impl(f, ""), "empty write after close")
-  let _ = must_err(seek_impl(f, 0L, Whence::Start), "seek after close")
+  let _ = must_kind(read_impl(f, 1), ioerr::ErrorKind::InvalidInput, "read after close")
+  let _ = must_kind(write_str_impl(f, "x"), ioerr::ErrorKind::InvalidInput, "write after close")
+  let _ = must_kind(write_str_impl(f, ""), ioerr::ErrorKind::InvalidInput, "empty write after close")
+  let _ = must_kind(seek_impl(f, 0L, Whence::Start), ioerr::ErrorKind::InvalidInput, "seek after close")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -135,17 +150,18 @@ test "open options are validated and create_new is exclusive" {
   let root = tmp_root("opts")
   let p = join(root, "f")
   let base = open_options()
-  let _ = must_err(open_impl(p, OpenOptions::{ ..base, truncate: true }), "truncate without write")
-  let _ = must_err(open_impl(p, OpenOptions::{ ..base, read: false }), "no access mode")
-  let _ = must_err(open_impl(p, OpenOptions::{ ..base, write: true, append: true, truncate: true }), "truncate + append")
+  let _ = must_kind(open_impl(p, OpenOptions::{ ..base, truncate: true }), ioerr::ErrorKind::InvalidInput, "truncate without write")
+  let _ = must_kind(open_impl(p, OpenOptions::{ ..base, read: false }), ioerr::ErrorKind::InvalidInput, "no access mode")
+  let _ = must_kind(open_impl(p, OpenOptions::{ ..base, write: true, append: true, truncate: true }), ioerr::ErrorKind::InvalidInput, "truncate + append")
   let o = OpenOptions::{ ..base, write: true, create_new: true }
   let f = must(open_impl(p, o), "create_new")
   must(close_impl(f), "close")
-  let e = must_err(open_impl(p, o), "create_new on existing")
-  check(e.contains(p), "error names the path: " + e)
-  let _ = must_err(open_raw("", O_READ, MODE_FILE), "empty path")
-  let _ = must_err(open_raw("a\u{0}b", O_READ, MODE_FILE), "embedded NUL")
-  let _ = must_err(open_raw(join(root, "missing"), O_READ, MODE_FILE), "missing file")
+  let e = must_kind(open_impl(p, o), ioerr::ErrorKind::AlreadyExists, "create_new on existing")
+  check(e.message.contains(p), "error names the path: " + e.message)
+  check(e.code != 0, "OS code kept: " + e.code.to_string())
+  let _ = must_kind(open_raw("", O_READ, MODE_FILE), ioerr::ErrorKind::InvalidInput, "empty path")
+  let _ = must_kind(open_raw("a\u{0}b", O_READ, MODE_FILE), ioerr::ErrorKind::InvalidInput, "embedded NUL")
+  let _ = must_kind(open_raw(join(root, "missing"), O_READ, MODE_FILE), ioerr::ErrorKind::NotFound, "missing file")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -170,7 +186,7 @@ test "seek and tell past 4 GiB on a sparse file" {
     Data(b) => check(b.length() == 2 && b[0].to_int() == 0 && b[1].to_int() == 0, "hole reads zeros")
     Eof => check(false, "hole is not EOF")
   }
-  let _ = must_err(seek_impl(f, -1L, Whence::Start), "negative offset")
+  let _ = must_kind(seek_impl(f, -1L, Whence::Start), ioerr::ErrorKind::InvalidInput, "negative offset")
   must(set_len_impl(f, 3L), "set_len shrink")
   check(must(file_metadata_impl(f), "fstat").size == 3L, "shrunk")
   must(close_impl(f), "close")
@@ -230,8 +246,8 @@ test "line reader handles LF, CRLF, no final newline and chunk boundaries" {
     Text(s) => check(s == "short", "short line")
     Eof => check(false, "eof")
   }
-  let _ = must_err(read_line_impl(lr), "too long")
-  let _ = must_err(read_line_impl(lr), "sticky")
+  let _ = must_kind(read_line_impl(lr), ioerr::ErrorKind::InvalidData, "too long")
+  let _ = must_kind(read_line_impl(lr), ioerr::ErrorKind::InvalidData, "sticky")
   must(close_impl(h), "close")
   // A line of exactly max_line with CRLF and no newline at EOF both fit.
   let ep = join(root, "edge.txt")
@@ -262,7 +278,7 @@ test "stat and lstat return structured metadata" {
   check(m.mtime_ms > 1600000000000L, "mtime ms")
   check(kind_name(must(stat_raw(root, true).1, "stat dir").kind) == "dir", "dir kind")
   check(stat_raw(join(root, "missing"), true).0 == 1, "missing is code 1")
-  let _ = must_err(stat_raw("", true).1, "empty path")
+  let _ = must_kind(stat_raw("", true).1, ioerr::ErrorKind::InvalidInput, "empty path")
   if !is_windows() {
     check(c_test_chmod(p.as_cstr(), 493) == 0, "chmod 0755")
     let x = must(stat_raw(p, true).1, "stat exec")
@@ -292,13 +308,13 @@ test "create_dir tells existing apart; remove_dir and remove_file" {
   let f = join(d, "x")
   write_file(f, "x")
   check(must(create_dir_impl(f, MODE_DIR), "over a file") == false, "file exists there")
-  let _ = must_err(create_dir_impl(join(root, "no/such/parent"), MODE_DIR), "missing parent")
-  let _ = must_err(remove_dir_impl(d), "rmdir non-empty")
-  let _ = must_err(remove_file_impl(d), "remove_file on a dir")
+  let _ = must_kind(create_dir_impl(join(root, "no/such/parent"), MODE_DIR), ioerr::ErrorKind::NotFound, "missing parent")
+  let _ = must_kind(remove_dir_impl(d), ioerr::ErrorKind::DirectoryNotEmpty, "rmdir non-empty")
+  let _ = must_kind(remove_file_impl(d), ioerr::ErrorKind::IsADirectory, "remove_file on a dir")
   check(c_test_set_readonly(f.as_cstr(), 1) == 0, "readonly")
   must(remove_file_impl(f), "remove read-only file")
   check(!exists(f), "file gone")
-  let _ = must_err(remove_file_impl(f), "remove missing file")
+  let _ = must_kind(remove_file_impl(f), ioerr::ErrorKind::NotFound, "remove missing file")
   must(remove_dir_impl(d), "rmdir empty")
   check(!exists(d), "dir gone")
   must(remove_all_impl(root), "cleanup")
@@ -322,8 +338,8 @@ test "read_dir is sorted and typed" {
   let want = if has_link { "Z=file;a=file;b=file;d=dir;l=link;é=file;" } else { "Z=file;a=file;b=file;d=dir;é=file;" }
   check(sb.to_string() == want, "listing: " + sb.to_string())
   check(must(read_dir_impl(join(root, "d")), "empty dir").length() == 0, "empty listing")
-  let _ = must_err(read_dir_impl(join(root, "a")), "read_dir on a file")
-  let _ = must_err(read_dir_impl(join(root, "missing")), "read_dir missing")
+  let _ = must_kind(read_dir_impl(join(root, "a")), ioerr::ErrorKind::NotADirectory, "read_dir on a file")
+  let _ = must_kind(read_dir_impl(join(root, "missing")), ioerr::ErrorKind::NotFound, "read_dir missing")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -356,9 +372,9 @@ test "remove_all never follows links out of the tree" {
     must(remove_all_impl(l), "remove_all on a link")
     check(!exists(l) && exists(join(outside, "keep.txt")), "link removed, target kept")
   }
-  let _ = must_err(remove_all_impl(join(root, ".")), "trailing .")
-  let _ = must_err(remove_all_impl(".."), "..")
-  let _ = must_err(remove_all_impl(""), "empty")
+  let _ = must_kind(remove_all_impl(join(root, ".")), ioerr::ErrorKind::InvalidInput, "trailing .")
+  let _ = must_kind(remove_all_impl(".."), ioerr::ErrorKind::InvalidInput, "..")
+  let _ = must_kind(remove_all_impl(""), ioerr::ErrorKind::InvalidInput, "empty")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -424,7 +440,7 @@ test "walk is pre-order, sorted, skippable and loop-safe" {
       )
     }
   }
-  let _ = must_err(walk_impl(join(root, "missing"), walk_options()), "missing root")
+  let _ = must_kind(walk_impl(join(root, "missing"), walk_options()), ioerr::ErrorKind::NotFound, "missing root")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -447,9 +463,9 @@ test "copy_file copies bytes and permission bits" {
   let empty = join(root, "empty")
   write_file(empty, "")
   check(must(copy_file_impl(empty, join(root, "empty2")), "copy empty") == 0L, "0 bytes")
-  let _ = must_err(copy_file_impl(src, src), "same file")
-  let _ = must_err(copy_file_impl(root, join(root, "dircopy")), "directory source")
-  let _ = must_err(copy_file_impl(join(root, "missing"), dst), "missing source")
+  let _ = must_kind(copy_file_impl(src, src), ioerr::ErrorKind::InvalidInput, "same file")
+  let _ = must_kind(copy_file_impl(root, join(root, "dircopy")), ioerr::ErrorKind::IsADirectory, "directory source")
+  let _ = must_kind(copy_file_impl(join(root, "missing"), dst), ioerr::ErrorKind::NotFound, "missing source")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -471,8 +487,8 @@ test "temp files and directories are unique, exclusive and private" {
   if !is_windows() {
     check(must(stat_raw(d, true).1, "stat").mode == 448, "0700")
   }
-  let _ = must_err(create_temp_impl(root, "a/b*"), "separator in pattern")
-  let _ = must_err(create_temp_impl(join(root, "missing"), "*"), "missing dir")
+  let _ = must_kind(create_temp_impl(root, "a/b*"), ioerr::ErrorKind::InvalidInput, "separator in pattern")
+  let _ = must_kind(create_temp_impl(join(root, "missing"), "*"), ioerr::ErrorKind::NotFound, "missing dir")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -486,7 +502,7 @@ test "canonicalize resolves links and keeps a missing tail" {
     check(must(canonicalize_impl(join(root, "ln")), "canon link") == real + sep + "real", "link resolved")
   }
   check(must(canonicalize_impl(join(root, "real/../nope/x")), "missing tail") == real + sep + "nope" + sep + "x", "missing tail")
-  let _ = must_err(canonicalize_impl(""), "empty")
+  let _ = must_kind(canonicalize_impl(""), ioerr::ErrorKind::InvalidInput, "empty")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -508,7 +524,7 @@ test "locks conflict between handles of one process" {
   must(close_impl(b), "close releases")
   check(must(lock_impl(a, false, true), "a after close") == true, "a acquires after close")
   must(close_impl(a), "close")
-  let _ = must_err(lock_impl(a, false, true), "lock on closed")
+  let _ = must_kind(lock_impl(a, false, true), ioerr::ErrorKind::InvalidInput, "lock on closed")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -586,15 +602,18 @@ test "rename_exchange swaps two directories atomically (inodes kept)" {
       check(must(stat_raw(b, false).1, "stat b").ino == ia, "b now holds a's inode")
     }
     Err(e) => {
-      check(is_windows() && is_unsupported(e), "only Windows may refuse: " + e)
+      check(is_windows() && ioerr::is_unsupported(e), "only Windows may refuse: " + e.message)
       check(exists(join(a, "from-a")) && exists(join(b, "from-b")), "nothing moved")
     }
   }
-  // A missing side: plain Err (not "unsupported" on POSIX), the other untouched.
-  let e = must_err(rename_exchange_impl(a, join(root, "missing")), "missing side")
-  check(is_windows() || !is_unsupported(e), "missing is a real error: " + e)
+  // A missing side: NotFound (Windows: Unsupported), the other untouched.
+  let _ = must_kind(
+    rename_exchange_impl(a, join(root, "missing")),
+    if is_windows() { ioerr::ErrorKind::Unsupported } else { ioerr::ErrorKind::NotFound },
+    "missing side",
+  )
   check(must(read_dir_impl(a), "a intact").length() == 1, "a untouched")
-  let _ = must_err(rename_exchange_impl("", b), "empty path")
+  let _ = must_kind(rename_exchange_impl("", b), ioerr::ErrorKind::InvalidInput, "empty path")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -612,10 +631,10 @@ test "symlink stores the target verbatim and picks dir links by target" {
     check(mklink("nowhere", join(root, "dangling")), "dangling link")
     check(kind_name(must(stat_raw(join(root, "dangling"), false).1, "lstat").kind) == "link", "dangling is a link")
     check(stat_raw(join(root, "dangling"), true).0 == 1, "dangling target missing")
-    let _ = must_err(symlink_impl("d", join(root, "rel-dir")), "link already exists")
+    let _ = must_kind(symlink_impl("d", join(root, "rel-dir")), ioerr::ErrorKind::AlreadyExists, "link already exists")
   }
-  let _ = must_err(symlink_impl("", join(root, "x")), "empty target")
-  let _ = must_err(symlink_impl("d", ""), "empty link")
+  let _ = must_kind(symlink_impl("", join(root, "x")), ioerr::ErrorKind::InvalidInput, "empty target")
+  let _ = must_kind(symlink_impl("d", ""), ioerr::ErrorKind::InvalidInput, "empty link")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -641,7 +660,7 @@ test "trailing separators never make remove_all follow a link or escape . / .." 
   if mklink(outside, link) {
     // lstat / remove_dir / remove_file / remove_all act on the link itself.
     check(kind_name(must(stat_raw(link + sep, false).1, "lstat link/").kind) == "link", "lstat(link/) is the link")
-    let _ = must_err(remove_dir_impl(link + sep), "remove_dir(link/)")
+    let _ = must_kind(remove_dir_impl(link + sep), ioerr::ErrorKind::NotADirectory, "remove_dir(link/)")
     check(exists(join(outside, "keep.txt")), "remove_dir(link/) left the target")
     must(remove_all_impl(link + sep + sep), "remove_all(link//)")
     check(!exists(link), "link removed")
@@ -655,10 +674,10 @@ test "trailing separators never make remove_all follow a link or escape . / .." 
   let _ = must(create_dir_impl(p2, MODE_DIR), "p2")
   let _ = must(create_dir_impl(sub, MODE_DIR), "sub")
   write_file(join(p2, "victim.txt"), "v")
-  let _ = must_err(remove_all_impl(sub + sep + ".." + sep), "remove_all(sub/../)")
-  let _ = must_err(remove_all_impl(sub + "/../"), "remove_all(sub/../) with /")
-  let _ = must_err(remove_all_impl(p2 + sep + "." + sep), "remove_all(dir/./)")
-  let _ = must_err(remove_all_impl("." + sep), "remove_all(./)")
+  let _ = must_kind(remove_all_impl(sub + sep + ".." + sep), ioerr::ErrorKind::InvalidInput, "remove_all(sub/../)")
+  let _ = must_kind(remove_all_impl(sub + "/../"), ioerr::ErrorKind::InvalidInput, "remove_all(sub/../) with /")
+  let _ = must_kind(remove_all_impl(p2 + sep + "." + sep), ioerr::ErrorKind::InvalidInput, "remove_all(dir/./)")
+  let _ = must_kind(remove_all_impl("." + sep), ioerr::ErrorKind::InvalidInput, "remove_all(./)")
   check(exists(join(p2, "victim.txt")) && exists(sub), "nothing removed by refused paths")
   if !is_windows() {
     // `\` is an ordinary character on POSIX: `foo\.` is a plain name.
@@ -675,7 +694,7 @@ test "trailing separators never make remove_all follow a link or escape . / .." 
 test "open refuses truncate + append even with create_new" {
   let root = tmp_root("tac")
   let o = OpenOptions::{ ..open_options(), read: false, append: true, truncate: true, create_new: true }
-  let _ = must_err(open_impl(join(root, "x"), o), "truncate + append + create_new")
+  let _ = must_kind(open_impl(join(root, "x"), o), ioerr::ErrorKind::InvalidInput, "truncate + append + create_new")
   check(!exists(join(root, "x")), "nothing created")
   must(remove_all_impl(root), "cleanup")
 }
@@ -705,5 +724,186 @@ test "walk: a dangling-link root stays Symlink; the root of / is named /" {
     let r = must(walk_impl("/", WalkOptions::{ ..walk_options(), max_depth: 0 }), "walk /")
     check(r.length() == 1 && r[0].name == "/" && r[0].path == "/" && r[0].depth == 0, "root name: '" + r[0].name + "'")
   }
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn note(line : String) -> Unit {
+  let _ = c_test_note(line.as_cstr())
+}
+
+test "kinds: not found, already exists, (not) a directory, closed handles" {
+  let root = tmp_root("kinds")
+  let f = join(root, "f")
+  write_file(f, "x")
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  write_file(join(d, "child"), "c")
+  let missing = join(root, "missing")
+  let nf = ioerr::ErrorKind::NotFound
+  // NotFound, for every entry point that takes a path.
+  let _ = must_kind(open_raw(missing, O_READ, MODE_FILE), nf, "open_read missing")
+  let _ = must_kind(open_raw(join(missing, "x"), O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), nf, "create in missing dir")
+  let _ = must_kind(open_raw(join(missing, "x"), O_APPEND | O_CREATE, MODE_FILE), nf, "open_append in missing dir")
+  let _ = must_kind(stat_raw(missing, true).1, nf, "stat missing")
+  let _ = must_kind(stat_raw(missing, false).1, nf, "lstat missing")
+  let _ = must_kind(remove_dir_impl(missing), nf, "remove_dir missing")
+  let _ = must_kind(create_temp_dir_impl(missing, "t*"), nf, "create_temp_dir in missing dir")
+  let _ = must_kind(walk_next_impl(walker_impl(missing, walk_options())), nf, "walk_next missing root")
+  let _ = must_kind(copy_file_impl(f, join(missing, "x")), nf, "copy into missing dir")
+  // AlreadyExists (create_dir keeps its Ok(false) contract).
+  check(must(create_dir_impl(f, MODE_DIR), "create_dir over a file") == false, "create_dir: exists is Ok(false)")
+  check(must(create_dir_impl(d, MODE_DIR), "create_dir over a dir") == false, "create_dir: dir exists is Ok(false)")
+  let _ = must_kind(open_raw(f, O_WRITE | O_CREATE_NEW, MODE_FILE), ioerr::ErrorKind::AlreadyExists, "create_new on a file")
+  let _ = must_kind(open_raw(d, O_WRITE | O_CREATE_NEW, MODE_FILE), ioerr::ErrorKind::AlreadyExists, "create_new on a dir")
+  // IsADirectory.
+  let isdir = ioerr::ErrorKind::IsADirectory
+  let _ = must_kind(open_raw(d, O_WRITE, MODE_FILE), isdir, "open a directory for writing")
+  let _ = must_kind(open_raw(d, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), isdir, "create over a directory")
+  let _ = must_kind(open_raw(d, O_APPEND | O_CREATE, MODE_FILE), isdir, "append to a directory")
+  let dh = must(open_raw(d, O_READ, MODE_FILE), "open a directory for reading")
+  let _ = must_kind(read_impl(dh, 16), isdir, "read a directory")
+  must(close_impl(dh), "close dir handle")
+  let _ = must_kind(remove_file_impl(d), isdir, "remove_file on a directory")
+  let _ = must_kind(remove_file_impl(d + "/"), isdir, "remove_file on a directory/")
+  let _ = must_kind(copy_file_impl(d, join(root, "c")), isdir, "copy a directory")
+  // NotADirectory.
+  let notdir = ioerr::ErrorKind::NotADirectory
+  let _ = must_kind(remove_dir_impl(f), notdir, "remove_dir on a file")
+  let _ = must_kind(remove_dir_impl(f + "/"), notdir, "remove_dir on a file/")
+  let _ = must_kind(read_dir_impl(f), notdir, "read_dir on a file")
+  // A path through a file: POSIX ENOTDIR (Windows ERROR_PATH_NOT_FOUND is normalized).
+  let under = notdir
+  let _ = must_kind(open_raw(join(f, "x"), O_READ, MODE_FILE), under, "open file/x")
+  let _ = must_kind(stat_raw(join(f, "x"), true).1, under, "stat file/x")
+  let _ = must_kind(create_dir_impl(join(f, "x"), MODE_DIR), under, "create_dir file/x")
+  let _ = must_kind(stat_raw(join(f, "x"), false).1, under, "lstat file/x")
+  let _ = must_kind(remove_file_impl(join(f, "x")), under, "remove_file file/x")
+  let _ = must_kind(read_dir_impl(join(f, "x")), under, "read_dir file/x")
+  // DirectoryNotEmpty.
+  let _ = must_kind(remove_dir_impl(d), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir non-empty")
+  let _ = must_kind(remove_dir_impl(d + "/"), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir non-empty/")
+  // Every handle operation on a closed File: InvalidInput.
+  let inv = ioerr::ErrorKind::InvalidInput
+  let h = must(open_raw(f, O_READ | O_WRITE, MODE_FILE), "open f")
+  let _ = must_kind(set_len_impl(h, -1L), inv, "set_len < 0")
+  must(close_impl(h), "close f")
+  must(close_impl(h), "close is idempotent")
+  let _ = must_kind(read_impl(h, 1), inv, "read closed")
+  let _ = must_kind(write_all_impl(h, Bytes::new(3)), inv, "write_all closed")
+  let _ = must_kind(write_str_impl(h, "x"), inv, "write_str closed")
+  let _ = must_kind(seek_impl(h, 0L, Whence::End), inv, "seek closed")
+  let _ = must_kind(set_len_impl(h, 0L), inv, "set_len closed")
+  let _ = must_kind(sync_impl(h), inv, "sync closed")
+  let _ = must_kind(file_metadata_impl(h), inv, "file_metadata closed")
+  let _ = must_kind(lock_impl(h, false, false), inv, "lock closed")
+  let _ = must_kind(lock_impl(h, true, false), inv, "lock_shared closed")
+  let _ = must_kind(lock_impl(h, true, true), inv, "try_lock_shared closed")
+  let _ = must_kind(unlock_impl(h), inv, "unlock closed")
+  let lr = line_reader(h, 0)
+  let _ = must_kind(read_line_impl(lr), inv, "read_line closed")
+  let root_path = if is_windows() { "C:\\" } else { "/" }
+  let _ = must_kind(remove_all_impl(root_path), inv, "remove_all of a filesystem root")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "kinds: permission denied (read-only file, unreadable directory)" {
+  let root = tmp_root("perm")
+  let f = join(root, "ro")
+  write_file(f, "x")
+  check(c_test_set_readonly(f.as_cstr(), 1) == 0, "make read-only")
+  match open_raw(f, O_WRITE, MODE_FILE) {
+    Ok(h) => {
+      // Only a superuser (CAP_DAC_OVERRIDE) writes through a read-only mode.
+      check(!is_windows(), "Windows honours the read-only attribute")
+      must(close_impl(h), "close")
+      note("std/fs test: running as superuser, permission-denied checks SKIPPED")
+    }
+    Err(e) => {
+      check(ioerr::is_permission_denied(e), "open read-only for writing: " + ioerr::kind_name(e.kind) + " " + e.message)
+      check(e.code != 0, "raw OS code kept")
+      let _ = must_kind(open_raw(f, O_WRITE | O_TRUNC, MODE_FILE), ioerr::ErrorKind::PermissionDenied, "truncate read-only")
+      let _ = must_kind(open_raw(f, O_APPEND, MODE_FILE), ioerr::ErrorKind::PermissionDenied, "append read-only")
+      if !is_windows() {
+        // A directory without permissions: nothing below it can be reached.
+        let d = join(root, "locked")
+        let _ = must(create_dir_impl(d, MODE_DIR), "locked dir")
+        write_file(join(d, "inner"), "i")
+        check(c_test_chmod(d.as_cstr(), 0) == 0, "chmod 000")
+        let pd = ioerr::ErrorKind::PermissionDenied
+        let _ = must_kind(open_raw(join(d, "inner"), O_READ, MODE_FILE), pd, "open below a 000 dir")
+        let _ = must_kind(stat_raw(join(d, "inner"), true).1, pd, "stat below a 000 dir")
+        let _ = must_kind(read_dir_impl(d), pd, "read_dir of a 000 dir")
+        let _ = must_kind(create_dir_impl(join(d, "sub"), MODE_DIR), pd, "create_dir in a 000 dir")
+        let _ = must_kind(remove_file_impl(join(d, "inner")), pd, "remove_file in a 000 dir")
+        let _ = must_kind(create_temp_impl(d, "t*"), pd, "create_temp in a 000 dir")
+        check(c_test_chmod(d.as_cstr(), 448) == 0, "chmod 700")
+      }
+    }
+  }
+  check(c_test_set_readonly(f.as_cstr(), 0) == 0, "make writable")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "kinds: symbolic link loops are TooManyLinks" {
+  let root = tmp_root("loop")
+  let a = join(root, "a")
+  let b = join(root, "b")
+  if mklink("b", a) {
+    check(mklink("a", b), "second link")
+    check(mklink("self", join(root, "self")), "self link")
+    let tml = ioerr::ErrorKind::TooManyLinks
+    let paths = [a, join(root, "self")]
+    let mut i = 0
+    while i < paths.length() {
+      let p = paths[i]
+      let _ = must_kind(open_raw(p, O_READ, MODE_FILE), tml, "open " + p)
+      let _ = must_kind(open_raw(p, O_WRITE | O_CREATE, MODE_FILE), tml, "create through " + p)
+      let _ = must_kind(stat_raw(p, true).1, tml, "stat " + p)
+      let _ = must_kind(canonicalize_impl(p), tml, "canonicalize " + p)
+      let _ = must_kind(copy_file_impl(p, join(root, "copy")), tml, "copy_file from " + p)
+      // Acting on the name itself still works.
+      check(kind_name(must(stat_raw(p, false).1, "lstat loop").kind) == "link", "lstat sees the link")
+      i = i + 1
+    }
+    let _ = must_kind(read_dir_impl(a), tml, "read_dir through a loop")
+    let _ = must_kind(canonicalize_impl(join(a, "x")), tml, "canonicalize below a loop")
+    must(remove_file_impl(a + "/"), "remove_file on the loop link itself (trailing /)")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "kinds: crossing filesystems is CrossesDevices (Linux /dev/shm)" {
+  if is_windows() {
+    note("std/fs test: crosses-devices SKIPPED (Windows: rename_exchange is Unsupported, no other fs API can cross)")
+    return
+  }
+  let root = tmp_root("xdev")
+  let shm = "/dev/shm"
+  let ok = match stat_raw(shm, true).1 {
+    Ok(m) => m.dev != must(stat_raw(root, true).1, "stat root").dev
+    Err(_) => false
+  }
+  if !ok {
+    note("std/fs test: crosses-devices SKIPPED (no /dev/shm on another filesystem than the temp dir)")
+    must(remove_all_impl(root), "cleanup")
+    return
+  }
+  let other = must(create_temp_dir_impl(shm, "pion-fs-xdev-*"), "temp dir in /dev/shm")
+  let a = join(root, "a")
+  let b = join(other, "b")
+  write_file(a, "A")
+  write_file(b, "B")
+  match rename_exchange_impl(a, b) {
+    Ok(_) => panic("exchange across filesystems must fail")
+    Err(e) => {
+      // Kernels without RENAME_EXCHANGE answer Unsupported before EXDEV.
+      check(ioerr::is_kind(e, ioerr::ErrorKind::CrossesDevices) || ioerr::is_unsupported(e), "xdev: " + ioerr::kind_name(e.kind) + " " + e.message)
+      if ioerr::is_unsupported(e) {
+        note("std/fs test: kernel has no RENAME_EXCHANGE, crosses-devices check SKIPPED")
+      }
+    }
+  }
+  check(read_all(a) == "A" && read_all(b) == "B", "nothing moved")
+  must(remove_all_impl(other), "cleanup shm")
   must(remove_all_impl(root), "cleanup")
 }

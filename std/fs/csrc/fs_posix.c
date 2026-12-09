@@ -3,10 +3,11 @@
  * copy, temporary names, path canonicalization and advisory file locks.
  * Linked only into programs that import `fs` (`[link.<os>] c_sources`).
  *
- * Conventions shared with std/os: every fallible call writes a UTF-8 message
- * into `err_buf` (`<context>: <strerror>`), paths arrive as `(ptr, len)` and
- * are refused when empty or holding an embedded NUL, and every descriptor is
- * opened close-on-exec. */
+ * Conventions shared with std/os: paths arrive as `(ptr, len)` and are
+ * refused when empty or holding an embedded NUL, and every descriptor is
+ * opened close-on-exec. Every fallible call fills `err_buf`, an std/ioerr
+ * error record (`pion_ioerr.h`): the `ErrorKind` (mapped from `errno`), the
+ * raw `errno` and a UTF-8 message (`<context>: <strerror>`). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -32,6 +33,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "pion_ioerr.h"
+
 #ifdef __APPLE__
 #include <copyfile.h>
 #include <sys/clonefile.h>
@@ -54,20 +57,27 @@
 #define FS_K_LINK 2
 #define FS_K_OTHER 3
 
-static void set_err(char *buf, int32_t cap, const char *msg) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+/* An error that did not come from the OS (code 0), of kind `kind`. */
+static void set_err(char *buf, int32_t cap, int32_t kind, const char *msg) {
+    pion_ioerr_set(buf, cap, kind, 0, msg);
 }
 
+/* `<ctx>: <strerror(err)>` of kind `kind` with code `err`. */
+static void set_errno_err_kind(char *buf, int32_t cap, int32_t kind, const char *ctx, int err) {
+    char *m = pion_ioerr_tag(buf, cap, kind, err);
+    if (!m) return;
+    snprintf(m, (size_t)(cap - PION_IOERR_HDR), "%s: %s", ctx, strerror(err));
+}
+
+/* `<ctx>: <strerror(err)>`, the kind mapped from `err`. */
 static void set_errno_err(char *buf, int32_t cap, const char *ctx, int err) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s: %s", ctx, strerror(err));
+    set_errno_err_kind(buf, cap, pion_ioerr_kind_from_errno(err), ctx, err);
 }
 
 /* `s` holds exactly `len` bytes with no embedded NUL and is non-empty. */
 static int check_path(const char *s, int32_t len, char *err_buf, int32_t err_cap) {
     if (!s || len <= 0 || strlen(s) != (size_t)len) {
-        set_err(err_buf, err_cap, "path must be non-empty and NUL-free");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "path must be non-empty and NUL-free");
         return 0;
     }
     return 1;
@@ -108,7 +118,7 @@ int64_t pion_fs_std_open(const char *path, int32_t len, int32_t flags, int32_t m
 /* Bytes read (> 0), 0 at EOF, -1 on error. */
 int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "read: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "read: file is closed");
         return -1;
     }
     ssize_t n;
@@ -125,7 +135,7 @@ int32_t pion_fs_std_read(int64_t h, void *buf, int32_t max_bytes, char *err_buf,
 /* Writes all `len` bytes: 0, or -1 (a short write that cannot progress is an error). */
 int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "write: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "write: file is closed");
         return -1;
     }
     const char *p = (const char *)buf;
@@ -140,7 +150,7 @@ int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err
             return -1;
         }
         if (n == 0) {
-            set_err(err_buf, err_cap, "write failed: wrote 0 bytes");
+            set_err(err_buf, err_cap, PION_IOERR_OTHER, "write failed: wrote 0 bytes");
             return -1;
         }
         done += (int64_t)n;
@@ -151,7 +161,7 @@ int32_t pion_fs_std_write_all(int64_t h, const void *buf, int64_t len, char *err
 /* New absolute offset, or -1. `whence`: 0 start, 1 current, 2 end. */
 int64_t pion_fs_std_seek(int64_t h, int64_t off, int32_t whence, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "seek: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "seek: file is closed");
         return -1;
     }
     int wh = whence == 0 ? SEEK_SET : (whence == 1 ? SEEK_CUR : SEEK_END);
@@ -165,7 +175,7 @@ int64_t pion_fs_std_seek(int64_t h, int64_t off, int32_t whence, char *err_buf, 
 
 int32_t pion_fs_std_sync(int64_t h, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "sync: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "sync: file is closed");
         return -1;
     }
     int rc;
@@ -194,7 +204,7 @@ int32_t pion_fs_std_close(int64_t h, char *err_buf, int32_t err_cap) {
 /* Truncates or extends the file to `size` bytes. */
 int32_t pion_fs_std_set_len(int64_t h, int64_t size, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "set_len: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "set_len: file is closed");
         return -1;
     }
     int rc;
@@ -247,7 +257,7 @@ int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t 
 
 int32_t pion_fs_std_fstat(int64_t h, int64_t *out, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "metadata: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "metadata: file is closed");
         return -1;
     }
     struct stat st;
@@ -283,7 +293,14 @@ int32_t pion_fs_std_rmdir(const char *path, int32_t len, char *err_buf, int32_t 
 int32_t pion_fs_std_unlink(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
     if (!check_path(path, len, err_buf, err_cap)) return -1;
     if (unlink(path) != 0) {
-        set_errno_err(err_buf, err_cap, "unlink failed", errno);
+        int e = errno;
+        /* macOS answers EPERM for a directory where Linux says EISDIR. */
+        struct stat st;
+        if (e == EPERM && lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            set_errno_err_kind(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, "unlink failed", e);
+        } else {
+            set_errno_err(err_buf, err_cap, "unlink failed", e);
+        }
         return -1;
     }
     return 0;
@@ -399,8 +416,9 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
 #define FS_RM_MAX_DEPTH 4096
 
 static void set_entry_err(char *buf, int32_t cap, const char *ctx, const char *name, int err) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s: %s: %s", ctx, name, strerror(err));
+    char *m = pion_ioerr_tag(buf, cap, pion_ioerr_kind_from_errno(err), err);
+    if (!m) return;
+    snprintf(m, (size_t)(cap - PION_IOERR_HDR), "%s: %s: %s", ctx, name, strerror(err));
 }
 
 /* Removes one entry `nm` of the directory open at `pfd`: 1 removed (or it
@@ -529,7 +547,7 @@ static int64_t copy_loop(int in, int out, char *err_buf, int32_t err_cap) {
     size_t cap = 256 * 1024;
     char *buf = (char *)malloc(cap);
     if (!buf) {
-        set_err(err_buf, err_cap, "copy: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "copy: out of memory");
         return -1;
     }
     int64_t total = 0;
@@ -578,13 +596,14 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
         return -1;
     }
     if (!S_ISREG(sst.st_mode)) {
-        set_err(err_buf, err_cap, "copy: source is not a regular file");
+        set_err(err_buf, err_cap, S_ISDIR(sst.st_mode) ? PION_IOERR_IS_A_DIRECTORY : PION_IOERR_INVALID_INPUT,
+                "copy: source is not a regular file");
         close(in);
         return -1;
     }
     struct stat dst_st;
     if (stat(dst, &dst_st) == 0 && dst_st.st_dev == sst.st_dev && dst_st.st_ino == sst.st_ino) {
-        set_err(err_buf, err_cap, "copy: source and destination are the same file");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "copy: source and destination are the same file");
         close(in);
         return -1;
     }
@@ -906,6 +925,7 @@ static char *canon_path(const char *path) {
             if (++hops > 32) {
                 free(work);
                 free(cur);
+                errno = ELOOP;
                 return NULL;
             }
             char *tgt = canon_readlink(prefix);
@@ -939,6 +959,7 @@ static char *canon_path(const char *path) {
             if (++hops > 32) {
                 free(collapsed);
                 free(cur);
+                errno = ELOOP;
                 return NULL;
             }
             free(cur);
@@ -956,9 +977,8 @@ char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int
     char *out = canon_path(path);
     if (!out) {
         int e = errno;
-        if (e == ELOOP) set_errno_err(err_buf, err_cap, "canonicalize failed", e);
-        else if (e != 0) set_errno_err(err_buf, err_cap, "canonicalize failed", e);
-        else set_err(err_buf, err_cap, "canonicalize failed");
+        if (e != 0) set_errno_err(err_buf, err_cap, "canonicalize failed", e);
+        else set_err(err_buf, err_cap, PION_IOERR_OTHER, "canonicalize failed");
     }
     return out;
 }
@@ -970,7 +990,7 @@ char *pion_fs_std_canonicalize(const char *path, int32_t len, char *err_buf, int
  * by someone else (non-blocking only), -1 error. */
 int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "lock: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "lock: file is closed");
         return -1;
     }
     int op = (shared ? LOCK_SH : LOCK_EX) | (nonblock ? LOCK_NB : 0);
@@ -986,7 +1006,7 @@ int32_t pion_fs_std_lock(int64_t h, int32_t shared, int32_t nonblock, char *err_
 
 int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
     if (h < 0) {
-        set_err(err_buf, err_cap, "unlock: file is closed");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "unlock: file is closed");
         return -1;
     }
     int rc;
@@ -1020,7 +1040,7 @@ int32_t pion_fs_std_rename_exchange(const char *a, int32_t alen, const char *b, 
     if (rc == 0) return 0;
     int e = errno;
     if (e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL) {
-        set_errno_err(err_buf, err_cap, "unsupported: rename_exchange", e);
+        set_errno_err_kind(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "unsupported: rename_exchange", e);
         return -2;
     }
     set_errno_err(err_buf, err_cap, "rename_exchange failed", e);
