@@ -1455,6 +1455,17 @@ fn pir_opt_inline_block_in(
           out.push(blk.stmts[i])
         }
       }
+      LSCall(dest, ty, CBuiltin(bn), args, mut_outs, is_assign, sp) if args.length() == 2 &&
+        mut_outs.length() == 0 &&
+        (bn == "Pion.Scope" || bn == "Pion.Mutex.with_lock" || bn == "Pion.Mutex.update") =>
+        match args[1] {
+          AVal(LClosure(cp, cr, cc, cb, csp, cfty)) if (bn == "Pion.Scope" && cp.length() <= 1) ||
+            cp.length() == 1 => {
+            let opt_cb = pir_opt_inline_block_in(ctx, cb, cur_mut_vars, loop_depth, norm_active)
+            out.push(LSCall(dest, ty, CBuiltin(bn), [args[0], AVal(LClosure(cp, cr, cc, opt_cb, csp, cfty))], mut_outs, is_assign, sp))
+          }
+          _ => out.push(blk.stmts[i])
+        }
       LSCall(dest, ty, CClosure(LFnRef(fkey, _, _)), args, mut_outs, is_assign, sp) =>
         if mut_outs.length() == 0 && pir_fn_ref_is_nongeneric(ctx.g, ctx.lg, fkey) {
           out.push(LSCall(dest, ty, CItem(fkey, [], []), args, mut_outs, is_assign, sp))
@@ -1578,9 +1589,11 @@ fn pir_collect_mut_vars_block(
         }
         let mut inlined_scope = false
         match callee {
-          CBuiltin("Pion.Scope") if args.length() == 2 =>
+          CBuiltin(bn) if args.length() == 2 &&
+            (bn == "Pion.Scope" || bn == "Pion.Mutex.with_lock" || bn == "Pion.Mutex.update") =>
             match args[1] {
-              AVal(LClosure(_, _, _, cbody, _, _)) => {
+              AVal(LClosure(cp, _, _, cbody, _, _)) if (bn == "Pion.Scope" && cp.length() <= 1) ||
+                cp.length() == 1 => {
                 inlined_scope = true
                 match args[0] {
                   AVal(ae) | AMut(ae) => pir_collect_clo_caps_expr(ae, mut_vars, if_dest_writes, clo_caps)
@@ -2178,11 +2191,11 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
     bname == "Pion.Cast" || bname == "Pion.Ptr.addr" ||
     bname == "Pion.Ptr.str_data_ptr" || bname == "Pion.Ptr.bytes_data_ptr" ||
     bname == "Pion.Ptr.array_data_ptr" || bname == "Pion.Ptr.fixed_array_data_ptr"
-  if (arr_kind & 32) != 0 {
-    // Fail-closed whitelist for `pir_block_may_take_imm_bytes`: any callback-taking
+  if (arr_kind & 96) != 0 {
+    // Fail-closed whitelist for `pir_block_may_take_imm_bytes` (bit 32) and
+    // `Mutex::{with_lock,update}` borrow elision (bit 64): any callback-taking
     // builtin (Mutex::{update,with_lock}, FixedArray::makei, Scope, Spawn, Dyn.call),
-    // Mutex/Channel handoff, Bytes::take_imm, custom-Eq `.contains`, or unknown future
-    // builtin returns false.
+    // Mutex handoff, custom-Eq `.contains`, or unknown future builtin returns false.
     if bname == "Pion.Array.contains" || bname == "Pion.FixedArray.contains" ||
       bname == "Pion.ImmArray.contains" || bname == "Pion.Array.index_of" ||
       bname == "Pion.FixedArray.index_of" || bname == "Pion.ImmArray.index_of" {
@@ -2192,6 +2205,7 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
       }
     }
     return is_pure_prefix ||
+      ((arr_kind & 64) != 0 && (starts_with_str(bname, "Pion.Channel.") || bname == "Pion.Bytes.take_imm")) ||
       bname == "Pion.Array.new" || bname == "Pion.Array.with_capacity" ||
       bname == "Pion.Array.make" || bname == "Pion.Array.get" ||
       bname == "Pion.Array.length" || bname == "Pion.Array.is_empty" ||
@@ -2333,7 +2347,7 @@ fn pir_arr_borrow_scan_expr(g : QbeGen, lg : LG, e : LExpr, tmp : String, arr_ki
       pir_arr_borrow_scan_expr(g, lg, t, tmp, arr_kind, arr_elem_ty, vis, st) &&
       pir_arr_borrow_scan_expr(g, lg, el, tmp, arr_kind, arr_elem_ty, vis, st)
     LPure(pname, args, _) => {
-      if (arr_kind & 32) != 0 {
+      if (arr_kind & 96) != 0 {
         let mut ci = 0
         while ci < args.length() {
           match l_expr_ty(args[ci]) {
@@ -2383,7 +2397,7 @@ fn pir_arr_borrow_scan_stmts(
   let no_field_mut = (arr_kind & 4) != 0
   let single_last_stmt = (arr_kind & 8) != 0
   let field_borrow = (arr_kind & 16) != 0
-  let sub_kind = arr_kind & 55
+  let sub_kind = arr_kind & 119
   let mut i = start_idx
   while i < end_excl {
     let rem = st[1] - 1
@@ -2466,7 +2480,7 @@ fn pir_arr_borrow_scan_stmts(
         }
         match callee {
           CBuiltin(bname) => {
-            if (sub_kind & 32) != 0 {
+            if (sub_kind & 96) != 0 {
               let mut ci = 0
               while ci < args.length() {
                 match l_expr_ty(match args[ci] { AVal(x) | AMut(x) => x }) {

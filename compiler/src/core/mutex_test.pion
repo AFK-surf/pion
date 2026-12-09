@@ -1813,3 +1813,252 @@ test "mutex: ty_nonsend_parts bounded on expansive recursion and cross-pkg priva
     )
   }
 }
+
+///|
+struct MxHolder {
+  mut mu : Mutex[String]
+}
+
+///|
+fn mx_replace_via_alias(m : Mutex[String], next : String) -> Unit {
+  m.set(next)
+}
+
+///|
+fn mx_generic_with_lock[T](m : Mutex[T], f : (T) -> Int) -> Int {
+  m.with_lock(fn(v : T) -> Int { f(v) })
+}
+
+///|
+test "mutex: inlined with_lock / update semantics, early return, aliasing, receiver mut, shadowing & stack closure" {
+  // 1. Captured `mut` local (scalar + RC) without heap `mut_cell` boxing, plus `while` loop & early `return`.
+  let m_arr : Mutex[Array[String]] = Mutex::new(["a", "bb", "ccc"])
+  let mut sum = 0
+  let mut last_hit = ""
+  let mut iter = 0
+  while iter < 4 {
+    let found = m_arr.with_lock(fn(xs : Array[String]) -> Int {
+      let mut j = 0
+      while j < xs.length() {
+        let s = xs[j]
+        if j == iter {
+          sum = sum + s.length()
+          last_hit = s
+          return s.length() * 10 + j
+        }
+        j = j + 1
+      }
+      -1
+    })
+    if iter == 0 {
+      assert_eq(found, 10)
+    } else if iter == 1 {
+      assert_eq(found, 21)
+    } else if iter == 2 {
+      assert_eq(found, 32)
+    } else {
+      assert_eq(found, -1)
+    }
+    iter = iter + 1
+  }
+  assert_eq(sum, 6)
+  assert_eq(last_hit, "ccc")
+
+  // 2. Early return of owned RC value (`String` & `Option[String]`) + `Unit` early return + `Float`/`Double`.
+  let ms : Mutex[String] = Mutex::new("alpha")
+  let r1 = ms.with_lock(fn(s : String) -> String {
+    let tmp = s + "_owned"
+    if s.length() == 5 {
+      return tmp
+    }
+    tmp + "_never"
+  })
+  assert_eq(r1, "alpha_owned")
+  let r2 = ms.with_lock(fn(s : String) -> String {
+    if s.length() == 5 {
+      return s
+    }
+    "other"
+  })
+  assert_eq(r2, "alpha")
+  let r3 = ms.with_lock(fn(s : String) -> Option[String] {
+    if s == "alpha" {
+      return Some(s)
+    }
+    None
+  })
+  assert_eq(r3.unwrap_or(""), "alpha")
+  let mut flag = 0
+  ms.with_lock(fn(s : String) -> Unit {
+    if s.length() > 0 {
+      flag = 7
+      return ()
+    }
+    flag = 99
+  })
+  assert_eq(flag, 7)
+  let mf : Mutex[Double] = Mutex::new(1.5)
+  let fd = mf.with_lock(fn(x : Double) -> Double {
+    if x > 1.0 {
+      return x * 2.0
+    }
+    0.0
+  })
+  assert_true(fd == 3.0, "Double early return from with_lock")
+
+  // 3. `m.set(...)` inside `with_lock` (direct & via helper alias): `cur_v` MUST remain RC-pinned (no UAF).
+  let ma : Mutex[String] = Mutex::new("orig_" + "payload_" + "heap")
+  let kept_direct = ma.with_lock(fn(v : String) -> String {
+    ma.set("replaced_1")
+    v + "|" + "still_alive"
+  })
+  assert_eq(kept_direct, "orig_payload_heap|still_alive")
+  assert_eq(ma.with_lock(fn(v : String) -> String { v }), "replaced_1")
+  let kept_alias = ma.with_lock(fn(v : String) -> String {
+    mx_replace_via_alias(ma, "replaced_2")
+    v + "|ok"
+  })
+  assert_eq(kept_alias, "replaced_1|ok")
+  assert_eq(ma.with_lock(fn(v : String) -> String { v }), "replaced_2")
+
+  // 4. Receiver mutation (`mut m` and `self.mut_mu`) inside `with_lock` must unlock the ORIGINAL mutex.
+  let mut mut_m : Mutex[String] = Mutex::new("first")
+  let orig_m = mut_m
+  let rm = mut_m.with_lock(fn(v : String) -> String {
+    mut_m = Mutex::new("second")
+    v + "_done"
+  })
+  assert_eq(rm, "first_done")
+  assert_eq(orig_m.with_lock(fn(v : String) -> String { v }), "first")
+  assert_eq(mut_m.with_lock(fn(v : String) -> String { v }), "second")
+
+  let holder = MxHolder::{ mu: Mutex::new("h1") }
+  let orig_hmu = holder.mu
+  let rh = holder.mu.with_lock(fn(v : String) -> String {
+    holder.mu = Mutex::new("h2")
+    v + "_ok"
+  })
+  assert_eq(rh, "h1_ok")
+  assert_eq(orig_hmu.with_lock(fn(v : String) -> String { v }), "h1")
+  assert_eq(holder.mu.with_lock(fn(v : String) -> String { v }), "h2")
+
+  // 5. Nested `with_lock` with early return in inner lock unlocks both cleanly.
+  let m1 : Mutex[Int] = Mutex::new(10)
+  let m2 : Mutex[Int] = Mutex::new(20)
+  let nested = m1.with_lock(fn(a : Int) -> Int {
+    let inner = m2.with_lock(fn(b : Int) -> Int {
+      if b == 20 {
+        return a + b + 5
+      }
+      0
+    })
+    inner * 2
+  })
+  assert_eq(nested, 70)
+  assert_eq(m1.with_lock(fn(a : Int) -> Int { a }), 10)
+  assert_eq(m2.with_lock(fn(b : Int) -> Int { b }), 20)
+
+  // 6. Shadowing outer variable names inside `with_lock` leaves outer bindings intact.
+  let v = "outer_v"
+  let x = 123
+  let sh = ms.with_lock(fn(v : String) -> Int {
+    let x = v.length()
+    x + 1
+  })
+  assert_eq(sh, 6)
+  assert_eq(v, "outer_v")
+  assert_eq(x, 123)
+
+  // 7. `update(f)` returning borrowed `v` itself, early return, fresh owned value, and `Mutex[Unit]`.
+  ms.update(fn(v : String) -> String { v })
+  assert_eq(ms.with_lock(fn(v : String) -> String { v }), "alpha")
+  ms.update(fn(v : String) -> String {
+    if v == "alpha" {
+      return v + "_u1"
+    }
+    "nope"
+  })
+  assert_eq(ms.with_lock(fn(v : String) -> String { v }), "alpha_u1")
+  let mu_unit : Mutex[Unit] = Mutex::new(())
+  let mut u_ran = 0
+  mu_unit.update(fn(_u : Unit) -> Unit {
+    u_ran = u_ran + 1
+  })
+  assert_eq(u_ran, 1)
+
+  // 8. Non-literal local closure variable passed to `with_lock` (24 B stack closure path) & generic `with_lock`.
+  let bonus = 5
+  let cb : (Int) -> Int = fn(n : Int) -> Int { n + bonus }
+  assert_eq(m1.with_lock(cb), 15)
+  assert_eq(mx_generic_with_lock(m1, fn(n : Int) -> Int { n * 3 }), 30)
+}
+
+///|
+test "mutex: SSA verifies zero closure/mut_cell/atomic-RC on pure with_lock, fail-closed pin on m.set, and Wasm32 parity" {
+  let src =
+    #|struct Core { mut hits : Int, items : Array[Int] }
+    #|fn opaque_alias(m : Mutex[String]) -> Unit { m.set("x") }
+    #|pub fn fast_with_lock(m : Mutex[Core], tag : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let n = m.with_lock(fn(c : Core) -> Int {
+    #|    c.hits = c.hits + 1
+    #|    c.items.push(tag)
+    #|    acc = c.hits
+    #|    c.items.length()
+    #|  })
+    #|  n + acc
+    #|}
+    #|pub fn fast_update(m : Mutex[String], suf : String) -> Unit {
+    #|  m.update(fn(s : String) -> String { s + suf })
+    #|}
+    #|pub fn slow_direct_set(m : Mutex[String]) -> Int {
+    #|  m.with_lock(fn(s : String) -> Int {
+    #|    m.set("next")
+    #|    s.length()
+    #|  })
+    #|}
+    #|pub fn slow_opaque_call(m : Mutex[String]) -> Int {
+    #|  m.with_lock(fn(s : String) -> Int {
+    #|    opaque_alias(m)
+    #|    s.length()
+    #|  })
+    #|}
+    #|pub fn stack_clo_var(m : Mutex[Int], k : Int) -> Int {
+    #|  let f : (Int) -> Int = fn(x : Int) -> Int { x + k }
+    #|  m.with_lock(f)
+    #|}
+  let cr = check_source_files_with_imports("mx_inline_ssa", ["mx_inline_ssa.pion"], [src], [], false)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let ssa_w = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(emit_wasm_from_ssa(ssa_w).length() > 8, "Wasm32 inlined with_lock compiles")
+
+  let fn_body = fn(sym : String) -> String {
+    let idx = ssa.index_of(sym)
+    assert_true(idx >= 0, "missing " + sym + " in SSA")
+    let tail = slice_str(ssa, idx, ssa.length())
+    let end = tail.index_of("\n}")
+    if end > 0 { slice_str(tail, 0, end) } else { tail }
+  }
+  let fast_wl = fn_body("$pion_fn_fast_with_lock(")
+  assert_true(fast_wl.contains("@mlock_end_"), "fast_with_lock must inline with @mlock_end:\n" + fast_wl)
+  assert_true(!fast_wl.contains("$pion_clo_"), "fast_with_lock must not emit closure fn:\n" + fast_wl)
+  assert_true(!fast_wl.contains("$pion_alloc"), "fast_with_lock must not heap-alloc closure or mut_cell:\n" + fast_wl)
+  assert_true(!fast_wl.contains("$pion_rc_inc"), "fast_with_lock must elide cur_v atomic rc_inc:\n" + fast_wl)
+  assert_true(!fast_wl.contains("$pion_rc_dec"), "fast_with_lock must elide cur_v atomic rc_dec:\n" + fast_wl)
+
+  let fast_up = fn_body("$pion_fn_fast_update(")
+  assert_true(fast_up.contains("@mlock_end_"), "fast_update must inline:\n" + fast_up)
+  assert_true(!fast_up.contains("$pion_clo_"), "fast_update must not emit closure fn:\n" + fast_up)
+  assert_true(!fast_up.contains("$pion_rc_inc"), "fast_update must elide cur_v rc_inc:\n" + fast_up)
+
+  let slow_ds = fn_body("$pion_fn_slow_direct_set(")
+  assert_true(slow_ds.contains("$pion_rc_inc"), "slow_direct_set must fail-closed retain cur_v:\n" + slow_ds)
+  assert_true(slow_ds.contains("$pion_rc_dec"), "slow_direct_set must drop pinned cur_v:\n" + slow_ds)
+
+  let slow_op = fn_body("$pion_fn_slow_opaque_call(")
+  assert_true(slow_op.contains("$pion_rc_inc"), "slow_opaque_call must fail-closed retain cur_v:\n" + slow_op)
+
+  let stk_v = fn_body("$pion_fn_stack_clo_var(")
+  assert_true(!stk_v.contains("$pion_alloc"), "stack_clo_var must use 24B stack closure (no heap alloc):\n" + stk_v)
+}
