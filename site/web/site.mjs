@@ -1,23 +1,23 @@
 import { mountSculptureBackdrop } from './sculpture-hero.mjs';
 
 // Every number below is a measured result from the public benchmark suite
-// (AFK-surf/pion compile 1b03e9d / exec PR #556 over f3021bd, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
+// (AFK-surf/pion main@6948ac1, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
 const RACE = {
   '50k': [
-    ['Go', 'go build (warm stdlib)', 496.2],
-    ['Pion', 'pionc build --release', 509.8],
-    ['C', 'clang -O2, make -j18', 768.0],
-    ['Rust', 'cargo build --release', 1553.5],
-    ['MoonBit', 'moon build --release', 12259.0],
-    ['Zig', 'zig -OReleaseFast', 16440.7],
+    ['Go', 'go build (warm stdlib)', 264.0],
+    ['Pion', 'pionc build --release', 355.5],
+    ['C', 'clang -O2, make -j18', 884.6],
+    ['Rust', 'cargo build --release', 899.9],
+    ['MoonBit', 'moon build --release', 12372.1],
+    ['Zig', 'zig -OReleaseFast', 15069.3],
   ],
   '50k-incr': [
-    ['Pion', 'pionc build --release', 196.8],
-    ['C', 'clang -O2, make -j18', 340.0],
-    ['Go', 'go build', 428.6],
-    ['Rust', 'cargo build --release', 607.7],
-    ['MoonBit', 'moon build --release', 13107.6],
-    ['Zig', 'zig -OReleaseFast', 16273.5],
+    ['Pion', 'pionc build --release', 74.6],
+    ['Go', 'go build', 169.3],
+    ['C', 'clang -O2, make -j18', 219.7],
+    ['Rust', 'cargo build --release', 556.9],
+    ['MoonBit', 'moon build --release', 12217.7],
+    ['Zig', 'zig -OReleaseFast', 15591.6],
   ],
 };
 const RACE_SCOPE = {
@@ -27,10 +27,10 @@ const RACE_SCOPE = {
 // Median ms, V2 real workloads (1 warmup + 5 runs). Order: C, MoonBit, Zig, Rust, Go, Pion.
 const EXEC_LANGS = ['C', 'MoonBit', 'Zig', 'Rust', 'Go', 'Pion'];
 const EXEC = [
-  ['bytecode_vm', '', [50.80, 55.73, 44.57, 49.02, 40.85, 41.32]],
-  ['mt_log_pipeline', ['4 threads', '4 线程'], [37.92, null, 37.49, 38.63, 24.82, 32.19]],
-  ['mt_log_pipeline', ['1 thread', '单线程'], [43.85, 71.71, 43.74, 44.63, 34.81, 44.03]],
-  ['json_query', '11.6 MB', [46.68, 67.50, 45.63, 39.56, 48.54, 48.02]],
+  ['bytecode_vm', '', [51.79, 56.42, 45.67, 49.52, 42.02, 41.51]],
+  ['mt_log_pipeline', ['4 threads', '4 线程'], [39.68, null, 40.63, 40.66, 25.85, 32.73]],
+  ['mt_log_pipeline', ['1 thread', '单线程'], [47.38, 72.10, 46.69, 47.34, 35.54, 46.21]],
+  ['json_query', '11.6 MB', [47.05, 68.59, 46.94, 41.56, 50.01, 50.52]],
 ];
 // Agent-in-the-loop evaluation: [language, classes caught before running (of 12), machine-applicable edits, median check --json ms].
 const AGENT = [['Pion', 12, 12, 10.6], ['Rust', 10, 4, 126.0], ['MoonBit', 10, 0, 75.8], ['Go', 8, 0, 228.6]];
