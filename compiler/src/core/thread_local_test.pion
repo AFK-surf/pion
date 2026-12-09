@@ -153,7 +153,7 @@ test "thread_local: native, wasm32 and unit codegen" {
   assert_true(str_contains(nat, "function l $pion_tl_B_init()") && str_contains(nat, "data $pion_tl_B_slot = align 4 { w 0 }"), nat)
   assert_true(str_contains(nat, "call $pion_tl_get(l $pion_tl_B_slot, l $pion_tl_B_init, w 1)"), nat)
   assert_true(str_contains(nat, "call $pion_tl_get(l $pion_tl_I_slot, l $pion_tl_I_init, w 0)"), nat)
-  assert_true(str_contains(nat, "function d $pion_tl_D_get()") && str_contains(nat, "function w $pion_tl_I_get()"), nat)
+  assert_true(str_contains(nat, "function d $pion_tl_D_borrow()") && str_contains(nat, "function w $pion_tl_I_borrow()"), nat)
   assert_true(!str_contains(nat, "$pion_const_B") && !str_contains(nat, "pion_rc_immortalize"), "no global slot / immortalize")
   let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
   assert_true(str_contains(wasm, "data $pion_tl_B_state = align 4 { w 0 }") && !str_contains(wasm, "$pion_tl_get"), wasm)
@@ -166,10 +166,57 @@ test "thread_local: native, wasm32 and unit codegen" {
       assert_true(prep.const_units.length() == 1 && prep.const_init_order.length() == 1, "only K is a const unit")
       let u0 = emit_qbe_unit(prep, 0, false)
       let u1 = emit_qbe_unit(prep, 1, false)
-      assert_true(str_contains(u0, "export function l $pion_tl_B_get()") && !str_contains(u0, "$pion_init_const_B"), u0)
-      assert_true(str_contains(u1, "call $pion_tl_B_get()"), u1)
+      assert_true(str_contains(u0, "export function l $pion_tl_B_borrow()") && !str_contains(u0, "$pion_init_const_B"), u0)
+      assert_true(str_contains(u1, "call $pion_tl_B_borrow()"), u1)
     }
     Err(e) => assert_true(false, e)
+  }
+}
+
+///|
+fn tl_fn_ssa(ssa : String, head : String) -> String {
+  let funcs = ssa.split("function ")
+  let mut i = 0
+  while i < funcs.length() {
+    if starts_with_str(funcs[i], head) { return funcs[i] }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+fn tl_count(hay : String, needle : String) -> Int {
+  hay.split(needle).length() - 1
+}
+
+///|
+test "thread_local: reads borrow the slot value and reuse a dominating getter result" {
+  let src = "struct Box {\n  mut n : Int\n  mut xs : Array[Int]\n}\n#thread_local\nlet B : Box = Box::{ n: 0, xs: [] }\n" +
+    "fn f(c : Bool) -> Int {\n  if c { B.n = B.n + 1 }\n  B.n = B.n + B.xs.length()\n  let mut i = 0\n  while i < 3 {\n    B.xs.push(B.n)\n    i = i + 1\n  }\n  if c { B.n } else { B.xs.length() }\n}\n" +
+    "fn keep() -> Box { B }\nfn g() -> Int {\n  let mut x = B\n  x = Box::{ n: 1, xs: [] }\n  x.n + B.n\n}\n" +
+    "pub fn main(w : World) -> Int {\n  let h = fn() -> Int { B.n }\n  f(true) + keep().n + g() + h()\n}\n"
+  let cr = check_source_files_full("tl", ["tl.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let get = "call $pion_tl_B_borrow()"
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, target).ssa
+    // The getter hands out the slot's value without retaining it.
+    let getter = tl_fn_ssa(ssa, "l $pion_tl_B_borrow()")
+    assert_true(getter.length() > 0 && !str_contains(getter, "rc_inc"), getter)
+    // `f`: the read under `if c` cannot serve later reads (the slot may be
+    // untouched on the other path); the next read dominates the loop body and
+    // both tail branches, so 11 reads cost 2 getter calls and no RC.
+    let f = tl_fn_ssa(ssa, "w $pion_fn_f(")
+    assert_true(tl_count(f, get) == 2 && !str_contains(f, "rc_inc") && !str_contains(f, "rc_dec"), f)
+    // Ownership transfers retain: returning it, and a `mut` binding that is
+    // later overwritten (the old value is released, the slot's is not).
+    let keep = tl_fn_ssa(ssa, "l $pion_fn_keep(")
+    assert_true(tl_count(keep, get) == 1 && str_contains(keep, "rc_inc"), keep)
+    let g = tl_fn_ssa(ssa, "w $pion_fn_g(")
+    assert_true(tl_count(g, get) == 1 && str_contains(g, "rc_inc"), g)
+    // A closure body is its own function (which may run on another thread): it
+    // calls the getter itself, as does its copy inlined into `main`.
+    assert_true(tl_count(tl_fn_ssa(ssa, "l $pion_clo_"), get) == 1 && tl_count(ssa, get) == 6, ssa)
   }
 }
 

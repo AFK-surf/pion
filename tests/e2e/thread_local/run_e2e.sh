@@ -11,7 +11,8 @@
 #    `val struct`) on native dev, --release and Wasm32 (identical output, no new
 #    Wasm imports), plus a multi-file package.
 # 4. Recursive initialization panics (native + Wasm32).
-# 5. ASan (+LSan) and TSan runs of the MT program.
+# 4b. Borrowed reads / reuse of a dominating read keep ownership transfers sound.
+# 5. ASan (+LSan) and TSan runs of the MT and borrowed-read programs.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -23,6 +24,14 @@ mkdir -p "$CAS_DIR"
 export PION_CACHE_DIR="$CAS_DIR/dev"
 HAS_NODE=0
 if command -v node >/dev/null 2>&1; then HAS_NODE=1; fi
+
+# Each program runs on its own (`OUT="$(...)" || fail_rc`) so a non-zero exit
+# (e.g. a sanitizer report after correct stdout) fails the test; `$(...)` as a
+# `check_out` argument would only see `check_out`'s own status.
+fail_rc() {
+  printf 'FAIL: thread_local %s exited with %s\n--- stdout\n%s\n' "$1" "$2" "$OUT" >&2
+  exit 1
+}
 
 check_out() {
   if [ "$3" != "$2" ]; then
@@ -100,8 +109,10 @@ pub fn main(world : World) -> Int {
 }
 EOF
 EXPECT_MT="total=16048000 bad=0"
-check_out "mt dev" "$EXPECT_MT" "$("$PIONC" run "$TMP_DIR/mt.pion")"
-check_out "mt release" "$EXPECT_MT" "$(PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" run --release "$TMP_DIR/mt.pion")"
+OUT="$("$PIONC" run "$TMP_DIR/mt.pion")" || fail_rc "mt dev" $?
+check_out "mt dev" "$EXPECT_MT" "$OUT"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" run --release "$TMP_DIR/mt.pion")" || fail_rc "mt release" $?
+check_out "mt release" "$EXPECT_MT" "$OUT"
 
 PROF_LIB="${PION_RT_PROF_LIB:-$ROOT_DIR/out/libpionrt_prof.a}"
 if [ -s "$PROF_LIB" ]; then
@@ -115,13 +126,15 @@ rc, m = d["rc"], d["managed"]
 # closure and AtomicInt bookkeeping use shared (atomic) RC.
 if rc["immortal"] != 0 or rc["atomic_inc"] + rc["atomic_dec"] > 200:
     sys.exit("FAIL: thread_local MT shared RC traffic: %s" % rc)
-if rc["inc"] < 16000:
-    sys.exit("FAIL: thread_local MT owner RC unexpectedly low: %s" % rc)
+# Reads borrow the slot's value: the ~16k `GRAPH` / `CURRENT_BOX` reads cost no
+# RC at all (only ownership transfers such as `saved` and the workers' strings).
+if rc["inc"] + rc["dec"] > 400:
+    sys.exit("FAIL: thread_local reads retain/release: %s" % rc)
 # Every worker's GraphState / EffectBox (and their arrays, maps, strings) is
 # released when its thread exits.
 if m["inuse_count"] != 0 or m["alloc_count"] != m["free_count"]:
     sys.exit("FAIL: thread_local MT leaks at thread exit: %s" % m)
-print("thread_local mt rc: immortal=0 atomic=%d owner_inc=%d, %d allocs, inuse=0" % (rc["atomic_inc"] + rc["atomic_dec"], rc["inc"], m["alloc_count"]))
+print("thread_local mt rc: immortal=0 atomic=%d owner_inc=%d owner_dec=%d, %d allocs, inuse=0" % (rc["atomic_inc"] + rc["atomic_dec"], rc["inc"], rc["dec"], m["alloc_count"]))
 PY
 else
   echo "NOTE: no libpionrt_prof.a; skipping --profile=alloc,rc"
@@ -206,9 +219,12 @@ EOF
 EXPECT_WS="ok=8 main=1 c=150"
 OUT_CHK="$(PION_CACHE_DIR="$CAS_DIR/ws" "$PIONC" check --json "$W/app")"
 printf '%s' "$OUT_CHK" | grep -q '"ok":true' || { echo "FAIL: thread_local workspace check: $OUT_CHK" >&2; exit 1; }
-check_out "workspace cold" "$EXPECT_WS" "$(PION_CACHE_DIR="$CAS_DIR/ws" "$PIONC" run "$W/app")"
-check_out "workspace warm" "$EXPECT_WS" "$(PION_CACHE_DIR="$CAS_DIR/ws" "$PIONC" run "$W/app")"
-check_out "workspace strict stub" "$EXPECT_WS" "$(PION_STRICT_STUB=1 PION_CACHE_DIR="$CAS_DIR/ws_strict" "$PIONC" run --release "$W/app")"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/ws" "$PIONC" run "$W/app")" || fail_rc "workspace cold" $?
+check_out "workspace cold" "$EXPECT_WS" "$OUT"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/ws" "$PIONC" run "$W/app")" || fail_rc "workspace warm" $?
+check_out "workspace warm" "$EXPECT_WS" "$OUT"
+OUT="$(PION_STRICT_STUB=1 PION_CACHE_DIR="$CAS_DIR/ws_strict" "$PIONC" run --release "$W/app")" || fail_rc "workspace strict stub" $?
+check_out "workspace strict stub" "$EXPECT_WS" "$OUT"
 
 # ---------------------------------------------------------------- 3. value kinds
 cat > "$TMP_DIR/kinds.pion" <<'EOF'
@@ -301,10 +317,13 @@ pub fn main(world : World) -> Int {
 }
 EOF
 EXPECT_KINDS="$(printf '%s\n%s\n%s' '-7 1099511627776 2.5 -0.125 true z' '4 4 2 10 10' 'opt none 4,-5 6')"
-check_out "kinds dev" "$EXPECT_KINDS" "$("$PIONC" run "$TMP_DIR/kinds.pion")"
-check_out "kinds release" "$EXPECT_KINDS" "$(PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" run --release "$TMP_DIR/kinds.pion")"
+OUT="$("$PIONC" run "$TMP_DIR/kinds.pion")" || fail_rc "kinds dev" $?
+check_out "kinds dev" "$EXPECT_KINDS" "$OUT"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/rel" "$PIONC" run --release "$TMP_DIR/kinds.pion")" || fail_rc "kinds release" $?
+check_out "kinds release" "$EXPECT_KINDS" "$OUT"
 if [ "$HAS_NODE" -eq 1 ]; then
-  check_out "kinds wasm32" "$EXPECT_KINDS" "$(PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" run --target wasm32 "$TMP_DIR/kinds.pion")"
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/wasm" "$PIONC" run --target wasm32 "$TMP_DIR/kinds.pion")" || fail_rc "kinds wasm32" $?
+  check_out "kinds wasm32" "$EXPECT_KINDS" "$OUT"
   # Wasm32 keeps #thread_local in static globals: no new host imports (the
   # recursive-init panic reuses the standard `pion_panic` every panic site uses).
   cat > "$TMP_DIR/imp.pion" <<'EOF'
@@ -376,8 +395,10 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-check_out "multi-file" "2 2 36" "$(PION_CACHE_DIR="$CAS_DIR/mf" "$PIONC" run "$TMP_DIR/mf")"
-check_out "multi-file warm" "2 2 36" "$(PION_CACHE_DIR="$CAS_DIR/mf" "$PIONC" run "$TMP_DIR/mf")"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/mf" "$PIONC" run "$TMP_DIR/mf")" || fail_rc "multi-file" $?
+check_out "multi-file" "2 2 36" "$OUT"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/mf" "$PIONC" run "$TMP_DIR/mf")" || fail_rc "multi-file warm" $?
+check_out "multi-file warm" "2 2 36" "$OUT"
 
 # Constants that read a #thread_local (directly or through a function) are
 # ordered after what its initializer reads, in one file or across files;
@@ -444,11 +465,15 @@ printf 'let B : String = "hello" + " world"\n\npub fn main(world : World) -> Int
 for P in ord1.pion ord2.pion side.pion ordmf; do
   if [ "$P" = side.pion ]; then WANT=1; else WANT=11; fi
   SRC="$TMP_DIR/$P"
-  check_out "$P dev" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run "$SRC")"
-  check_out "$P release" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run --release "$SRC")"
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run "$SRC")" || fail_rc "$P dev" $?
+  check_out "$P dev" "$WANT" "$OUT"
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run --release "$SRC")" || fail_rc "$P release" $?
+  check_out "$P release" "$WANT" "$OUT"
   if [ "$HAS_NODE" -eq 1 ]; then
-    check_out "$P wasm32" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 "$SRC")"
-    check_out "$P wasm32 release" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 --release "$SRC")"
+    OUT="$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 "$SRC")" || fail_rc "$P wasm32" $?
+    check_out "$P wasm32" "$WANT" "$OUT"
+    OUT="$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 --release "$SRC")" || fail_rc "$P wasm32 release" $?
+    check_out "$P wasm32 release" "$WANT" "$OUT"
   fi
 done
 # Reads through default arguments, closures / function aliases held in a
@@ -459,11 +484,15 @@ for C in default_arg:41 closure_call:42 alias_call:42 default_in_init:41 invoke_
   N="${C%%:*}"
   A="${C#*:}"
   if [ "$N" = explicit_arg ]; then WANT="$A"; else WANT="$A 41"; fi
-  check_out "$N dev" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run "$CASES/$N.pion")"
-  check_out "$N release" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run --release "$CASES/$N.pion")"
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run "$CASES/$N.pion")" || fail_rc "$N dev" $?
+  check_out "$N dev" "$WANT" "$OUT"
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run --release "$CASES/$N.pion")" || fail_rc "$N release" $?
+  check_out "$N release" "$WANT" "$OUT"
   if [ "$HAS_NODE" -eq 1 ]; then
-    check_out "$N wasm32" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 "$CASES/$N.pion")"
-    check_out "$N wasm32 release" "$WANT" "$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 --release "$CASES/$N.pion")"
+    OUT="$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 "$CASES/$N.pion")" || fail_rc "$N wasm32" $?
+    check_out "$N wasm32" "$WANT" "$OUT"
+    OUT="$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 --release "$CASES/$N.pion")" || fail_rc "$N wasm32 release" $?
+    check_out "$N wasm32 release" "$WANT" "$OUT"
   fi
 done
 for N in cycle_default_arg cycle_closure; do
@@ -480,16 +509,20 @@ printf '[package]\nname = "clmf"\nversion = "0.1.0"\n' > "$TMP_DIR/clmf/pion.tom
 printf 'let A : Int = F(1)\n\npub fn main(w : World) -> Int {\n  io_println(w, A.to_string() + " " + Z.to_string())\n  0\n}\n' > "$TMP_DIR/clmf/src/a.pion"
 printf '#thread_local\nlet F : (Int) -> Int = fn(x : Int) -> Int { x + Z }\n' > "$TMP_DIR/clmf/src/b.pion"
 printf 'let Z : Int = make()\n\nfn make() -> Int {\n  41\n}\n' > "$TMP_DIR/clmf/src/c.pion"
-check_out "clmf cold" "42 41" "$(PION_CACHE_DIR="$CAS_DIR/clmf" "$PIONC" run "$TMP_DIR/clmf")"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/clmf" "$PIONC" run "$TMP_DIR/clmf")" || fail_rc "clmf cold" $?
+check_out "clmf cold" "42 41" "$OUT"
 printf 'let Z : Int = make()\n\nfn make() -> Int {\n  43\n}\n' > "$TMP_DIR/clmf/src/c.pion"
-check_out "clmf warm edit" "44 43" "$(PION_CACHE_DIR="$CAS_DIR/clmf" "$PIONC" run "$TMP_DIR/clmf")"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/clmf" "$PIONC" run "$TMP_DIR/clmf")" || fail_rc "clmf warm edit" $?
+check_out "clmf warm edit" "44 43" "$OUT"
 if [ "$HAS_NODE" -eq 1 ]; then
-  check_out "clmf wasm32" "44 43" "$(PION_CACHE_DIR="$CAS_DIR/clmfw" "$PIONC" run --target wasm32 "$TMP_DIR/clmf")"
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/clmfw" "$PIONC" run --target wasm32 "$TMP_DIR/clmf")" || fail_rc "clmf wasm32" $?
+  check_out "clmf wasm32" "44 43" "$OUT"
 fi
 
 # Incremental: an edit to the file holding A keeps the order.
 printf '// edit\n' >> "$TMP_DIR/ordmf/src/a.pion"
-check_out "ordmf warm edit" "11" "$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run "$TMP_DIR/ordmf")"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run "$TMP_DIR/ordmf")" || fail_rc "ordmf warm edit" $?
+check_out "ordmf warm edit" "11" "$OUT"
 printf 'let A : String = TL\n\n#thread_local\nlet TL : String = A\n\npub fn main(world : World) -> Int {\n  io_println(world, A)\n  0\n}\n' > "$TMP_DIR/cyc.pion"
 RC=0
 OUT="$("$PIONC" check --json "$TMP_DIR/cyc.pion" 2>&1)" || RC=$?
@@ -526,6 +559,45 @@ for T in native wasm32; do
   fi
 done
 
+# ---------------------------------------------------------------- 4b. borrowed reads
+# Reads borrow the slot's value and reuse a dominating read in the function;
+# every ownership transfer still retains (values outlive their worker thread),
+# and a read on an untaken path never initializes the binding.
+EXPECT_BORROW="untaken: u=0 inits=0 then v=2000 inits=100
+after untaken if: a=0 z=0 inits=1,0
+lazy taken: c=1000 d=3000 hits=3
+match: 1 1 5
+rec: 6 hits=6
+reassign: 706 name=name-100
+arr_mut: 5 7
+sink: 4 name-100 box-2 map=name-100
+threads: names=8 len=52 own_ids=4 readers>0=true
+main: id=1 hits=6 name-100 box-2"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run "$CASES/borrow.pion")" || fail_rc "borrow dev" $?
+check_out "borrow dev" "$EXPECT_BORROW" "$OUT"
+OUT="$(PION_CACHE_DIR="$CAS_DIR/ord" "$PIONC" run --release "$CASES/borrow.pion")" || fail_rc "borrow release" $?
+check_out "borrow release" "$EXPECT_BORROW" "$OUT"
+# Wasm32 is single-threaded: drop section 3 (the workers) of the program.
+awk '/^  \/\/ 3\. /{skip=1} /^  \/\/ 4\. /{skip=0} !skip' "$CASES/borrow.pion" > "$TMP_DIR/borrow_st.pion"
+EXPECT_BORROW_ST="$(printf '%s\n' "$EXPECT_BORROW" | grep -v '^threads: ')"
+if [ "$HAS_NODE" -eq 1 ]; then
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 "$TMP_DIR/borrow_st.pion")" || fail_rc "borrow wasm32" $?
+  check_out "borrow wasm32" "$EXPECT_BORROW_ST" "$OUT"
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run --target wasm32 --release "$TMP_DIR/borrow_st.pion")" || fail_rc "borrow wasm32 release" $?
+  check_out "borrow wasm32 release" "$EXPECT_BORROW_ST" "$OUT"
+fi
+# Re-entering through a function after an earlier (reused) read still panics.
+for T in "" "--target wasm32"; do
+  if [ -n "$T" ] && [ "$HAS_NODE" -ne 1 ]; then continue; fi
+  RC=0
+  # shellcheck disable=SC2086
+  OUT="$(PION_CACHE_DIR="$CAS_DIR/ordw" "$PIONC" run $T "$CASES/reentry_via_fn.pion" 2>&1)" || RC=$?
+  if [ "$RC" -eq 0 ] || ! printf '%s' "$OUT" | grep -q '#thread_local reentry'; then
+    echo "FAIL: thread_local reentry_via_fn $T must panic: $OUT" >&2
+    exit 1
+  fi
+done
+
 # ---------------------------------------------------------------- 5. sanitizers
 CC_BIN="${CC:-cc}"
 # LeakSanitizer only exists on Linux (Apple Clang ASan rejects detect_leaks=1).
@@ -537,10 +609,15 @@ for KIND in address thread; do
     chmod +x "$TMP_DIR/cc_$KIND.sh"
     CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
       "$PIONC" build --release -o "$TMP_DIR/mt_$KIND" "$TMP_DIR/mt.pion"
-    check_out "mt $KIND" "$EXPECT_MT" "$(ASAN_OPTIONS=detect_leaks=$LSAN "$TMP_DIR/mt_$KIND")"
+    OUT="$(ASAN_OPTIONS=detect_leaks=$LSAN "$TMP_DIR/mt_$KIND")" || fail_rc "mt $KIND" $?
+    check_out "mt $KIND" "$EXPECT_MT" "$OUT"
+    CC="$TMP_DIR/cc_$KIND.sh" PION_RT_LIB="$TMP_DIR/libpionrt_$KIND.a" PION_CACHE_DIR="$CAS_DIR/$KIND" \
+      "$PIONC" build -o "$TMP_DIR/borrow_$KIND" "$CASES/borrow.pion"
+    OUT="$(ASAN_OPTIONS=detect_leaks=$LSAN "$TMP_DIR/borrow_$KIND")" || fail_rc "borrow $KIND" $?
+    check_out "borrow $KIND" "$EXPECT_BORROW" "$OUT"
   else
     echo "NOTE: cc -fsanitize=$KIND unavailable; skipping"
   fi
 done
 
-echo "[PASS] thread_local (MT isolation + 0 freeze + exit drops, workspace pub/pub use/generic, all value kinds native/release/wasm32, multi-file, recursive-init panic, ASan + TSan)"
+echo "[PASS] thread_local (MT isolation + 0 freeze + exit drops, workspace pub/pub use/generic, all value kinds native/release/wasm32, multi-file, recursive-init panic, borrowed reads, ASan + TSan)"
