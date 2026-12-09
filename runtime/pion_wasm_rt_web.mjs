@@ -1,5 +1,5 @@
 // Pion WebAssembly (wasm32) Minimal Browser Runtime (Zero Node.js Dependencies)
-export const PION_WASM_RT_ABI = 4;
+export const PION_WASM_RT_ABI = 5;
 const TAG_STRING = 1, TAG_BYTES = 2, TAG_ARRAY = 3, TAG_MAP = 7, TAG_CHANNEL = 8, TAG_MUTEX = 9, TAG_ATOMIC = 10, TAG_STRBUF = 11, TAG_SCOPE = 12, TAG_WORLD = 13;
 const FLAG_FROZEN = 1, FLAG_IMMORTAL = 2, HDR = 24, PAGE = 65536;
 const FREE_CLASSES = (() => {
@@ -145,10 +145,14 @@ export function createPionRuntime(opts = {}) {
   const printlnFn = opts.println || ((s) => out.push(s + "\n"));
   const eprintlnFn = opts.eprintln || ((s) => err.push(s + "\n"));
 
+  const memEndCapped = () => (memory.buffer.byteLength >= 0xFFFF0000 ? 0xFFFF0000 : memory.buffer.byteLength) >>> 0;
   const sync = () => {
     if (buf !== memory.buffer) {
       buf = memory.buffer; dv = new DataView(buf); u8 = new Uint8Array(buf); heapEnd = buf.byteLength;
-      if (slabCtl > 0) dv.setUint32(slabCtl + 40, heapEnd >>> 0, true);
+      if (slabCtl > 0) {
+        if (!hasSharedLargeFree) dv.setUint32(slabCtl + 40, memEndCapped(), true);
+        else if (gu32(slabCtl + 280) <= gu32(slabCtl + 36) && gu32(slabCtl + 276) === 0) su32(slabCtl + 40, memEndCapped());
+      }
     }
   };
   const pNum = (v) => (typeof v === "bigint" ? Number(v) : (v | 0));
@@ -161,6 +165,42 @@ export function createPionRuntime(opts = {}) {
   const su32 = (p, v) => dv.setUint32(p, v >>> 0, true);
   const getHp = () => (slabCtl > 0 ? gu32(slabCtl + 36) : heapPtr);
   const setHp = (v) => { heapPtr = v >>> 0; if (slabCtl > 0) su32(slabCtl + 36, heapPtr); };
+  function donateRange(ptr, end) {
+    let p = ptr >>> 0, rem = (end - p) >>> 0;
+    while (rem >= 196624) {
+      const so = slabCtl + 164;
+      su32(p, 196624); su32(p + 4, FREE_MAGIC); su32(p + 8, gu32(so)); su32(so, p);
+      p = (p + 196624) >>> 0; rem = (rem - 196624) >>> 0;
+    }
+    while (rem >= 528) {
+      const t = (rem - 16) >>> 0, msb = 31 - Math.clz32(t), hi2 = (t >>> (msb - 1)) & 3;
+      const csz = ((hi2 << (msb - 1)) + 16) >>> 0, bk = ((msb - 9) << 1) | (hi2 & 1), so = slabCtl + 96 + (bk << 2);
+      su32(p, csz); su32(p + 4, FREE_MAGIC); su32(p + 8, gu32(so)); su32(so, p);
+      p = (p + csz) >>> 0; rem = (rem - csz) >>> 0;
+    }
+    while (rem >= 32) {
+      const msb = 31 - Math.clz32(rem), hi2 = (rem >>> (msb - 1)) & 3;
+      const csz = (hi2 << (msb - 1)) >>> 0, cls = ((msb - 5) << 1) | (hi2 & 1), so = slabCtl + (cls << 2);
+      su32(p, csz); su32(p + 4, FREE_MAGIC); su32(p + 8, gu32(so)); su32(so, p);
+      p = (p + csz) >>> 0; rem = (rem - csz) >>> 0;
+    }
+    if (rem >= 16) { su32(p, rem); su32(p + 4, FREE_MAGIC); }
+  }
+  function growForEnd(newHp) {
+    const curEnd = memEndCapped();
+    if (newHp > curEnd) { memory.grow((((newHp - curEnd - 1) >>> 16) + 1) >>> 0); sync(); }
+    return memEndCapped();
+  }
+  function shrinkTop(newTop, bp, ht) {
+    const mEnd = memEndCapped();
+    if (ht <= bp) { setHp(newTop); su32(slabCtl + 40, mEnd); su32(slabCtl + 280, newTop); }
+    else {
+      const be = gu32(slabCtl + 40);
+      if (newTop === be) { su32(slabCtl + 40, mEnd); su32(slabCtl + 280, bp); }
+      else if (newTop < be) { setHp(newTop); su32(slabCtl + 40, mEnd); su32(slabCtl + 280, newTop); }
+      else su32(slabCtl + 280, newTop);
+    }
+  }
 
   function bindExports(e) {
     exp = e; if (e.memory) memory = e.memory; slabCtl = 0; sync();
@@ -186,7 +226,8 @@ export function createPionRuntime(opts = {}) {
     if (slabCtl > 0) {
       hasSharedLargeFree = slabCtl + 288 <= heapBase;
       u8.fill(0, slabCtl, slabCtl + (hasSharedLargeFree ? 288 : 96));
-      su32(slabCtl + 36, heapPtr); su32(slabCtl + 40, heapEnd); su32(slabCtl + 44, heapBase);
+      su32(slabCtl + 36, heapPtr); su32(slabCtl + 40, memEndCapped()); su32(slabCtl + 44, heapBase);
+      if (hasSharedLargeFree) su32(slabCtl + 280, heapBase);
       dv.setBigUint64(slabCtl + 64, hashSeed, true);
       dv.setBigUint64(slabCtl + 72, hashSeed2, true);
     } else {
@@ -255,34 +296,99 @@ export function createPionRuntime(opts = {}) {
       const bk = largeFree.get(asz);
       if (bk && bk.length) { const b = bk.pop(); su32(b, asz); su32(b + 4, ALLOC_MAGIC); return b + 8; }
     }
+    if (hasSharedLargeFree) {
+      if (need <= 512) {
+        const bp = gu32(slabCtl + 36), be = gu32(slabCtl + 40);
+        if (((be - bp) >>> 0) >= asz) { setHp(bp + asz); su32(bp, asz); su32(bp + 4, ALLOC_MAGIC); return bp + 8; }
+        let ht = gu32(slabCtl + 280);
+        if (ht > bp) donateRange(bp, be);
+        else {
+          ht = bp; su32(slabCtl + 280, ht);
+          if (gu32(slabCtl + 276) === 0) {
+            const mEnd = memEndCapped();
+            if (mEnd >= bp && ((mEnd - bp) >>> 0) >= asz) {
+              const nh = (bp + asz) >>> 0; setHp(nh); su32(slabCtl + 40, mEnd); su32(slabCtl + 280, nh);
+              su32(bp, asz); su32(bp + 4, ALLOC_MAGIC); return bp + 8;
+            }
+          }
+        }
+        const h = gu32(slabCtl + 276);
+        if (h !== 0) {
+          const hSz = gu32(h), hNext = gu32(h + 8), rem = (hSz - 65536) >>> 0;
+          if (rem >= 200704) {
+            const h2 = (h + 65536) >>> 0;
+            su32(h2, rem); su32(h2 + 4, FREE_MAGIC); su32(h2 + 8, hNext); su32(slabCtl + 276, h2); su32(slabCtl + 40, h2);
+          } else { su32(slabCtl + 276, hNext); su32(slabCtl + 40, (h + hSz) >>> 0); }
+          setHp(h + asz); su32(h, asz); su32(h + 4, ALLOC_MAGIC); return h + 8;
+        }
+        if (ht >= 0xFFFF0000 || asz > ((0xFFFF0000 - ht) >>> 0)) pionDie("wasm32 out of memory");
+        const nh = (ht + asz) >>> 0, mEnd = growForEnd(nh);
+        setHp(nh); su32(slabCtl + 40, mEnd); su32(slabCtl + 280, nh); su32(ht, asz); su32(ht + 4, ALLOC_MAGIC); return ht + 8;
+      }
+      if (!isHuge) {
+        const bp = gu32(slabCtl + 36), be = gu32(slabCtl + 40), ht = gu32(slabCtl + 280);
+        if (ht > bp && ((be - bp) >>> 0) >= asz) { setHp(bp + asz); su32(bp, asz); su32(bp + 4, ALLOC_MAGIC); return bp + 8; }
+        const h = gu32(slabCtl + 276);
+        if (h !== 0) {
+          const hSz = gu32(h), hNext = gu32(h + 8), carve = ((asz + 4095) & ~4095) >>> 0, rem = (hSz - carve) >>> 0;
+          if (rem >= 200704) {
+            const h2 = (h + carve) >>> 0;
+            su32(h2, rem); su32(h2 + 4, FREE_MAGIC); su32(h2 + 8, hNext); su32(slabCtl + 276, h2);
+            donateRange((h + asz) >>> 0, h2);
+          } else {
+            su32(slabCtl + 276, hNext);
+            const tb = (h + asz) >>> 0, te = (h + hSz) >>> 0;
+            if (ht <= bp) { su32(slabCtl + 280, bp); setHp(tb); su32(slabCtl + 40, te); }
+            else if (((te - tb) >>> 0) > ((be - bp) >>> 0)) { setHp(tb); su32(slabCtl + 40, te); donateRange(bp, be); }
+            else donateRange(tb, te);
+          }
+          su32(h, asz); su32(h + 4, ALLOC_MAGIC); return h + 8;
+        }
+        if (ht <= bp) {
+          if (bp >= 0xFFFF0000 || asz > ((0xFFFF0000 - bp) >>> 0)) pionDie("wasm32 out of memory");
+          const nh = (bp + asz) >>> 0, mEnd = growForEnd(nh);
+          setHp(nh); su32(slabCtl + 40, mEnd); su32(slabCtl + 280, nh); su32(bp, asz); su32(bp + 4, ALLOC_MAGIC); return bp + 8;
+        }
+        if (ht >= 0xFFFF0000 || asz > ((0xFFFF0000 - ht) >>> 0)) pionDie("wasm32 out of memory");
+        const nh = (ht + asz) >>> 0; growForEnd(nh);
+        su32(slabCtl + 280, nh); su32(ht, asz); su32(ht + 4, ALLOC_MAGIC); return ht + 8;
+      }
+      const bp = gu32(slabCtl + 36), ht = gu32(slabCtl + 280);
+      if (ht <= bp) {
+        if (bp >= 0xFFFF0000 || asz > ((0xFFFF0000 - bp) >>> 0)) pionDie("wasm32 out of memory");
+        let hp = bp;
+        if (gu32(slabCtl + 276) === 0 && (((0xFFFF0000 - bp) >>> 0) - asz) >= 65536) {
+          const hpTry = (bp + 65536) >>> 0, nhTry = (hpTry + asz) >>> 0, curEnd = memEndCapped();
+          if (nhTry <= curEnd) hp = hpTry;
+          else {
+            try { memory.grow((((nhTry - curEnd - 1) >>> 16) + 1) >>> 0); sync(); hp = hpTry; } catch (_) {}
+          }
+        }
+        const nh = (hp + asz) >>> 0; growForEnd(nh);
+        su32(slabCtl + 40, hp); su32(slabCtl + 280, nh); su32(hp, asz); su32(hp + 4, ALLOC_MAGIC); return hp + 8;
+      }
+      if (ht >= 0xFFFF0000 || asz > ((0xFFFF0000 - ht) >>> 0)) pionDie("wasm32 out of memory");
+      const nh = (ht + asz) >>> 0; growForEnd(nh);
+      su32(slabCtl + 280, nh); su32(ht, asz); su32(ht + 4, ALLOC_MAGIC); return ht + 8;
+    }
     const hp = getHp();
     if (hp + asz > 0xFFFF0000) pionDie("wasm32 out of memory");
     if (hp + asz > heapEnd) {
       const missing = hp + asz - heapEnd;
-      const curPages = heapEnd >>> 16;
-      const minGrow = Math.ceil(missing / PAGE);
-      let growPages;
-      if (isHuge) {
-        growPages = minGrow;
-      } else {
-        const expGrow = Math.min(curPages >>> 1, 32);
-        const maxAllowed = Math.max(0, 65535 - curPages);
-        const targetGrow = Math.max(16, minGrow, expGrow);
-        growPages = minGrow > maxAllowed ? minGrow : Math.min(maxAllowed, targetGrow);
-      }
-      memory.grow(growPages); sync();
+      memory.grow(Math.ceil(missing / PAGE)); sync();
     }
     const b = hp; setHp(hp + asz); su32(b, asz); su32(b + 4, ALLOC_MAGIC); return b + 8;
   }
   const rawZero = (sz) => { const p = rawAlloc(sz); u8.fill(0, p, p + sz); return p; };
   function rawFree(ptr) {
     if (!ptr) return; sync();
-    const hp = getHp(), b = ptr - 8;
-    if (b < heapBase || b + 8 > hp || (b & 7) !== 0) return;
+    const bp = getHp(), ht = hasSharedLargeFree ? gu32(slabCtl + 280) : bp, effTop = ht > bp ? ht : bp;
+    const b = (ptr - 8) >>> 0;
+    if (b < heapBase || b + 8 > effTop || (b & 7) !== 0) return;
     const mg = gu32(b + 4);
     if (mg === FREE_MAGIC || mg !== ALLOC_MAGIC) return;
     const asz = gu32(b);
-    if (asz < 16 || b + asz > hp) return;
+    if (asz < 16 || b + asz > effTop) return;
     su32(b + 4, FREE_MAGIC);
     if (hasSharedLargeFree && asz >= 200704 && (asz & 4095) === 0) {
       let mb = b >>> 0, ms = asz >>> 0, pprev = 0, prev = 0, cur = gu32(slabCtl + 276);
@@ -293,33 +399,35 @@ export function createPionRuntime(opts = {}) {
         if (((prev + ps) >>> 0) === mb) { mb = prev; ms = (ps + ms) >>> 0; mp = true; }
       }
       if (cur !== 0 && ((mb + ms) >>> 0) === cur) { ms = (ms + gu32(cur)) >>> 0; cur = gu32(cur + 8); }
-      if (((mb + ms) >>> 0) === hp) {
-        setHp(mb);
+      if (((mb + ms) >>> 0) === effTop) {
         if (mp) { if (pprev !== 0) su32(pprev + 8, cur); else su32(slabCtl + 276, cur); }
         else if (prev !== 0) su32(prev + 8, cur);
         else su32(slabCtl + 276, cur);
+        shrinkTop(mb, bp, ht);
         return;
       }
       su32(mb, ms); su32(mb + 8, cur);
       if (!mp) { if (prev !== 0) su32(prev + 8, mb); else su32(slabCtl + 276, mb); }
+      if (ht <= bp) { su32(slabCtl + 40, bp); su32(slabCtl + 280, bp); }
       return;
     }
-    if (b + asz === hp) {
-      let nhp = b >>> 0;
+    if (((b + asz) >>> 0) === effTop) {
+      let nt = b >>> 0;
       if (hasSharedLargeFree) {
         let cur = gu32(slabCtl + 276);
         if (cur !== 0) {
           let prev = 0;
           while (true) { const nxt = gu32(cur + 8); if (nxt === 0) break; prev = cur; cur = nxt; }
-          if (((cur + gu32(cur)) >>> 0) === nhp) {
-            nhp = cur;
+          if (((cur + gu32(cur)) >>> 0) === nt) {
+            nt = cur;
             if (prev !== 0) su32(prev + 8, 0); else su32(slabCtl + 276, 0);
           }
         }
-      }
-      setHp(nhp);
+        shrinkTop(nt, bp, ht);
+      } else setHp(nt);
       return;
     }
+    if (hasSharedLargeFree && ht > bp && ((b + asz) >>> 0) === bp) { setHp(b); return; }
     const c = FREE_CLASS_IDX.get(asz);
     if (c !== undefined && c < 9 && slabCtl > 0) {
       const so = slabCtl + c * 4; su32(b + 8, gu32(so)); su32(so, b);
@@ -1139,7 +1247,7 @@ export function createPionRuntime(opts = {}) {
 
   const imports = {
     pion_rt: {
-      __pion_rt_abi_v4: () => {},
+      __pion_rt_abi_v5: () => {},
       pion_cur_tid: () => 1n, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
       pion_rt_trim: () => {},

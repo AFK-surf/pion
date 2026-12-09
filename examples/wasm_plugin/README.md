@@ -9,7 +9,7 @@ pionc build --release --target wasm32 --wasm-plugin examples/wasm_plugin/plugin 
 ```
 
 What `--wasm-plugin` produces:
-- **Zero `pion_rt.*` imports** (no `__pion_rt_abi_v4`, no panic/container/heap JS shims). The only imports in this example are the plugin's own `#wasm_import("host", "log")` and `#wasm_import("host", "kv_get")`.
+- **Zero `pion_rt.*` imports** (no `__pion_rt_abi_v5`, no panic/container/heap JS shims). The only imports in this example are the plugin's own `#wasm_import("host", "log")` and `#wasm_import("host", "kv_get")`.
 - **Canonical memory exports**: `memory`, `pion_plugin_alloc(size: i32) -> i32`, and `pion_plugin_free(ptr: i32)` backed by Pion's unified pure-Wasm slab/large allocator and self-initialized by Section 8 (`start`).
 - **Deterministic traps**: `panic`, out-of-bounds checks, and invalid `Bytes::new` lower to Wasm `unreachable` traps with Wasm32 RC barriers in both dev and `--release` builds (`debug_assert` likewise lowers to an `unreachable` trap in dev builds and is stripped in `--release`, per `SPEC.md` §1).
 

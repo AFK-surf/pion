@@ -9,7 +9,7 @@
 //   PionMap     (32B):    len:i64@0, cap:i64@8, val_is_obj:i32@16, key_is_int:i32@20, entries_ptr:i64@24
 //   PionMapEntry(32B):    key:i64@0, hash:u64@8, val:i64@16, state:u8@24
 
-export const PION_WASM_RT_ABI = 4;
+export const PION_WASM_RT_ABI = 5;
 
 const TAG_STRING  = 1;
 const TAG_BYTES   = 2;
@@ -825,6 +825,10 @@ export function createPionRuntime(options = {}) {
     ? (s) => process.stderr.write(s + "\n")
     : (s) => { stderrChunks.push(s + "\n"); if (typeof console !== "undefined") console.error(s); });
 
+  function memEndCapped() {
+    return (memory.buffer.byteLength >= 0xFFFF0000 ? 0xFFFF0000 : memory.buffer.byteLength) >>> 0;
+  }
+
   function syncViews() {
     if (cachedBuf !== memory.buffer) {
       cachedBuf = memory.buffer;
@@ -832,7 +836,15 @@ export function createPionRuntime(options = {}) {
       u8 = new Uint8Array(cachedBuf);
       heapEnd = cachedBuf.byteLength;
       if (slabCtl > 0) {
-        dv.setUint32(slabCtl + 40, heapEnd >>> 0, true);
+        if (!hasSharedLargeFree) {
+          dv.setUint32(slabCtl + 40, memEndCapped(), true);
+        } else {
+          const bp = dv.getUint32(slabCtl + 36, true);
+          const ht = dv.getUint32(slabCtl + 280, true);
+          if (ht <= bp && dv.getUint32(slabCtl + 276, true) === 0) {
+            dv.setUint32(slabCtl + 40, memEndCapped(), true);
+          }
+        }
       }
     }
   }
@@ -845,6 +857,83 @@ export function createPionRuntime(options = {}) {
     heapPtr = v >>> 0;
     if (slabCtl > 0) {
       dv.setUint32(slabCtl + 36, heapPtr, true);
+    }
+  }
+
+  function donateRange(ptr, end) {
+    let p = ptr >>> 0;
+    let rem = (end - p) >>> 0;
+    while (rem >= 196624) {
+      const slotOff = slabCtl + 164;
+      dv.setUint32(p, 196624, true);
+      dv.setUint32(p + 4, FREE_MAGIC, true);
+      dv.setUint32(p + 8, dv.getUint32(slotOff, true), true);
+      dv.setUint32(slotOff, p, true);
+      p = (p + 196624) >>> 0;
+      rem = (rem - 196624) >>> 0;
+    }
+    while (rem >= 528) {
+      const t = (rem - 16) >>> 0;
+      const msb = 31 - Math.clz32(t);
+      const hi2 = (t >>> (msb - 1)) & 3;
+      const csz = ((hi2 << (msb - 1)) + 16) >>> 0;
+      const bucket = ((msb - 9) << 1) | (hi2 & 1);
+      const slotOff = slabCtl + 96 + (bucket << 2);
+      dv.setUint32(p, csz, true);
+      dv.setUint32(p + 4, FREE_MAGIC, true);
+      dv.setUint32(p + 8, dv.getUint32(slotOff, true), true);
+      dv.setUint32(slotOff, p, true);
+      p = (p + csz) >>> 0;
+      rem = (rem - csz) >>> 0;
+    }
+    while (rem >= 32) {
+      const msb = 31 - Math.clz32(rem);
+      const hi2 = (rem >>> (msb - 1)) & 3;
+      const csz = (hi2 << (msb - 1)) >>> 0;
+      const cls = ((msb - 5) << 1) | (hi2 & 1);
+      const slotOff = slabCtl + (cls << 2);
+      dv.setUint32(p, csz, true);
+      dv.setUint32(p + 4, FREE_MAGIC, true);
+      dv.setUint32(p + 8, dv.getUint32(slotOff, true), true);
+      dv.setUint32(slotOff, p, true);
+      p = (p + csz) >>> 0;
+      rem = (rem - csz) >>> 0;
+    }
+    if (rem >= 16) {
+      dv.setUint32(p, rem, true);
+      dv.setUint32(p + 4, FREE_MAGIC, true);
+    }
+  }
+
+  function growForEnd(newHp) {
+    const curEnd = memEndCapped();
+    if (newHp > curEnd) {
+      const minGrow = (((newHp - curEnd - 1) >>> 16) + 1) >>> 0;
+      memory.grow(minGrow);
+      syncViews();
+      if (prof) prof.updateReserved(memory.buffer.byteLength);
+    }
+    return memEndCapped();
+  }
+
+  function shrinkTop(newTop, bp, ht) {
+    const mEnd = memEndCapped();
+    if (ht <= bp) {
+      setHeapPtr(newTop);
+      dv.setUint32(slabCtl + 40, mEnd, true);
+      dv.setUint32(slabCtl + 280, newTop >>> 0, true);
+    } else {
+      const be = dv.getUint32(slabCtl + 40, true);
+      if (newTop === be) {
+        dv.setUint32(slabCtl + 40, mEnd, true);
+        dv.setUint32(slabCtl + 280, bp >>> 0, true);
+      } else if (newTop < be) {
+        setHeapPtr(newTop);
+        dv.setUint32(slabCtl + 40, mEnd, true);
+        dv.setUint32(slabCtl + 280, newTop >>> 0, true);
+      } else {
+        dv.setUint32(slabCtl + 280, newTop >>> 0, true);
+      }
     }
   }
 
@@ -889,8 +978,9 @@ export function createPionRuntime(options = {}) {
       hasSharedLargeFree = slabCtl + 288 <= heapBase;
       u8.fill(0, slabCtl, slabCtl + (hasSharedLargeFree ? 288 : 96));
       dv.setUint32(slabCtl + 36, heapPtr >>> 0, true);
-      dv.setUint32(slabCtl + 40, heapEnd >>> 0, true);
+      dv.setUint32(slabCtl + 40, memEndCapped(), true);
       dv.setUint32(slabCtl + 44, heapBase >>> 0, true);
+      if (hasSharedLargeFree) dv.setUint32(slabCtl + 280, heapBase >>> 0, true);
       dv.setBigUint64(slabCtl + 64, hashSeed, true);
       dv.setBigUint64(slabCtl + 72, hashSeed2, true);
     } else {
@@ -1030,22 +1120,184 @@ export function createPionRuntime(options = {}) {
         return base + 8;
       }
     }
+    if (hasSharedLargeFree) {
+      if (need <= 512) {
+        const bp = dv.getUint32(slabCtl + 36, true);
+        const be = dv.getUint32(slabCtl + 40, true);
+        if (((be - bp) >>> 0) >= allocSz) {
+          setHeapPtr(bp + allocSz);
+          dv.setUint32(bp, allocSz, true);
+          dv.setUint32(bp + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+          return bp + 8;
+        }
+        let ht = dv.getUint32(slabCtl + 280, true);
+        if (ht > bp) {
+          donateRange(bp, be);
+        } else {
+          ht = bp;
+          dv.setUint32(slabCtl + 280, ht, true);
+          if (dv.getUint32(slabCtl + 276, true) === 0) {
+            const mEnd = memEndCapped();
+            if (mEnd >= bp && ((mEnd - bp) >>> 0) >= allocSz) {
+              const newHp = (bp + allocSz) >>> 0;
+              setHeapPtr(newHp);
+              dv.setUint32(slabCtl + 40, mEnd, true);
+              dv.setUint32(slabCtl + 280, newHp, true);
+              dv.setUint32(bp, allocSz, true);
+              dv.setUint32(bp + 4, ALLOC_MAGIC, true);
+              if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+              return bp + 8;
+            }
+          }
+        }
+        const h = dv.getUint32(slabCtl + 276, true);
+        if (h !== 0) {
+          const hSz = dv.getUint32(h, true);
+          const hNext = dv.getUint32(h + 8, true);
+          const rem = (hSz - 65536) >>> 0;
+          if (rem >= 200704) {
+            const h2 = (h + 65536) >>> 0;
+            dv.setUint32(h2, rem, true);
+            dv.setUint32(h2 + 4, FREE_MAGIC, true);
+            dv.setUint32(h2 + 8, hNext, true);
+            dv.setUint32(slabCtl + 276, h2, true);
+            dv.setUint32(slabCtl + 40, h2, true);
+          } else {
+            dv.setUint32(slabCtl + 276, hNext, true);
+            dv.setUint32(slabCtl + 40, (h + hSz) >>> 0, true);
+          }
+          setHeapPtr(h + allocSz);
+          dv.setUint32(h, allocSz, true);
+          dv.setUint32(h + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+          return h + 8;
+        }
+        if (ht >= 0xFFFF0000 || allocSz > ((0xFFFF0000 - ht) >>> 0)) pionDie("wasm32 out of memory");
+        const newHp = (ht + allocSz) >>> 0;
+        const mEnd = growForEnd(newHp);
+        setHeapPtr(newHp);
+        dv.setUint32(slabCtl + 40, mEnd, true);
+        dv.setUint32(slabCtl + 280, newHp, true);
+        dv.setUint32(ht, allocSz, true);
+        dv.setUint32(ht + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+        return ht + 8;
+      }
+      if (!isHuge) {
+        const bp = dv.getUint32(slabCtl + 36, true);
+        const be = dv.getUint32(slabCtl + 40, true);
+        const ht = dv.getUint32(slabCtl + 280, true);
+        if (ht > bp && ((be - bp) >>> 0) >= allocSz) {
+          setHeapPtr(bp + allocSz);
+          dv.setUint32(bp, allocSz, true);
+          dv.setUint32(bp + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+          return bp + 8;
+        }
+        const h = dv.getUint32(slabCtl + 276, true);
+        if (h !== 0) {
+          const hSz = dv.getUint32(h, true);
+          const hNext = dv.getUint32(h + 8, true);
+          const carveSz = ((allocSz + 4095) & ~4095) >>> 0;
+          const rem = (hSz - carveSz) >>> 0;
+          if (rem >= 200704) {
+            const h2 = (h + carveSz) >>> 0;
+            dv.setUint32(h2, rem, true);
+            dv.setUint32(h2 + 4, FREE_MAGIC, true);
+            dv.setUint32(h2 + 8, hNext, true);
+            dv.setUint32(slabCtl + 276, h2, true);
+            donateRange((h + allocSz) >>> 0, h2);
+          } else {
+            dv.setUint32(slabCtl + 276, hNext, true);
+            const tailB = (h + allocSz) >>> 0;
+            const tailE = (h + hSz) >>> 0;
+            if (ht <= bp) {
+              dv.setUint32(slabCtl + 280, bp, true);
+              setHeapPtr(tailB);
+              dv.setUint32(slabCtl + 40, tailE, true);
+            } else if (((tailE - tailB) >>> 0) > ((be - bp) >>> 0)) {
+              setHeapPtr(tailB);
+              dv.setUint32(slabCtl + 40, tailE, true);
+              donateRange(bp, be);
+            } else {
+              donateRange(tailB, tailE);
+            }
+          }
+          dv.setUint32(h, allocSz, true);
+          dv.setUint32(h + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+          return h + 8;
+        }
+        if (ht <= bp) {
+          if (bp >= 0xFFFF0000 || allocSz > ((0xFFFF0000 - bp) >>> 0)) pionDie("wasm32 out of memory");
+          const newHp = (bp + allocSz) >>> 0;
+          const mEnd = growForEnd(newHp);
+          setHeapPtr(newHp);
+          dv.setUint32(slabCtl + 40, mEnd, true);
+          dv.setUint32(slabCtl + 280, newHp, true);
+          dv.setUint32(bp, allocSz, true);
+          dv.setUint32(bp + 4, ALLOC_MAGIC, true);
+          if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+          return bp + 8;
+        }
+        if (ht >= 0xFFFF0000 || allocSz > ((0xFFFF0000 - ht) >>> 0)) pionDie("wasm32 out of memory");
+        const newHp = (ht + allocSz) >>> 0;
+        growForEnd(newHp);
+        dv.setUint32(slabCtl + 280, newHp, true);
+        dv.setUint32(ht, allocSz, true);
+        dv.setUint32(ht + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+        return ht + 8;
+      }
+      // Huge miss: Frontier cushion (64 KiB if huge_head == 0, fallback to 0 on tight memory.max) or Sub-Arena top
+      const bp = dv.getUint32(slabCtl + 36, true);
+      const ht = dv.getUint32(slabCtl + 280, true);
+      if (ht <= bp) {
+        if (bp >= 0xFFFF0000 || allocSz > ((0xFFFF0000 - bp) >>> 0)) pionDie("wasm32 out of memory");
+        let hp = bp;
+        if (dv.getUint32(slabCtl + 276, true) === 0 && (((0xFFFF0000 - bp) >>> 0) - allocSz) >= 65536) {
+          const hpTry = (bp + 65536) >>> 0;
+          const newHpTry = (hpTry + allocSz) >>> 0;
+          const curEnd = memEndCapped();
+          if (newHpTry <= curEnd) {
+            hp = hpTry;
+          } else {
+            const minGrow = (((newHpTry - curEnd - 1) >>> 16) + 1) >>> 0;
+            try {
+              memory.grow(minGrow);
+              syncViews();
+              if (prof) prof.updateReserved(memory.buffer.byteLength);
+              hp = hpTry;
+            } catch (_) {
+              // Tight memory.max: fall back to 0 cushion before OOM
+            }
+          }
+        }
+        const newHp = (hp + allocSz) >>> 0;
+        growForEnd(newHp);
+        dv.setUint32(slabCtl + 40, hp, true);
+        dv.setUint32(slabCtl + 280, newHp, true);
+        dv.setUint32(hp, allocSz, true);
+        dv.setUint32(hp + 4, ALLOC_MAGIC, true);
+        if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+        return hp + 8;
+      }
+      if (ht >= 0xFFFF0000 || allocSz > ((0xFFFF0000 - ht) >>> 0)) pionDie("wasm32 out of memory");
+      const newHp = (ht + allocSz) >>> 0;
+      growForEnd(newHp);
+      dv.setUint32(slabCtl + 280, newHp, true);
+      dv.setUint32(ht, allocSz, true);
+      dv.setUint32(ht + 4, ALLOC_MAGIC, true);
+      if (prof && !isManaged) prof.onBackingAlloc(allocSz, backingTag);
+      return ht + 8;
+    }
     const hp = getHeapPtr();
     if (hp + allocSz > 0xFFFF0000) pionDie("wasm32 out of memory");
     if (hp + allocSz > heapEnd) {
       const missing = hp + allocSz - heapEnd;
-      const curPages = heapEnd >>> 16;
       const minGrow = Math.ceil(missing / PAGE_SIZE);
-      let growPages;
-      if (isHuge) {
-        growPages = minGrow;
-      } else {
-        const expGrow = Math.min(curPages >>> 1, 32);
-        const maxAllowed = Math.max(0, 65535 - curPages);
-        const targetGrow = Math.max(16, minGrow, expGrow);
-        growPages = minGrow > maxAllowed ? minGrow : Math.min(maxAllowed, targetGrow);
-      }
-      memory.grow(growPages);
+      memory.grow(minGrow);
       syncViews();
       if (prof) prof.updateReserved(memory.buffer.byteLength);
     }
@@ -1066,14 +1318,16 @@ export function createPionRuntime(options = {}) {
   function rawFree(ptr, isManaged = false) {
     if (!ptr) return;
     syncViews();
-    const hp = getHeapPtr();
-    const base = ptr - 8;
-    if (base < heapBase || base + 8 > hp || (base & 7) !== 0) return;
+    const bp = getHeapPtr();
+    const ht = hasSharedLargeFree ? dv.getUint32(slabCtl + 280, true) : bp;
+    const effTop = ht > bp ? ht : bp;
+    const base = (ptr - 8) >>> 0;
+    if (base < heapBase || base + 8 > effTop || (base & 7) !== 0) return;
     const magic = dv.getUint32(base + 4, true);
     if (magic === FREE_MAGIC) return;
     if (magic !== ALLOC_MAGIC) return;
     const allocSz = dv.getUint32(base, true);
-    if (allocSz < 16 || base + allocSz > hp) return;
+    if (allocSz < 16 || base + allocSz > effTop) return;
     dv.setUint32(base + 4, FREE_MAGIC, true);
     if (prof && !isManaged) prof.onBackingFree(allocSz);
     if (hasSharedLargeFree && allocSz >= 200704 && (allocSz & 4095) === 0) {
@@ -1100,8 +1354,7 @@ export function createPionRuntime(options = {}) {
         mSz = (mSz + dv.getUint32(cur, true)) >>> 0;
         cur = dv.getUint32(cur + 8, true);
       }
-      if (((mBase + mSz) >>> 0) === hp) {
-        setHeapPtr(mBase);
+      if (((mBase + mSz) >>> 0) === effTop) {
         if (mergedPrev) {
           if (pprev !== 0) dv.setUint32(pprev + 8, cur, true);
           else dv.setUint32(slabCtl + 276, cur, true);
@@ -1110,6 +1363,7 @@ export function createPionRuntime(options = {}) {
         } else {
           dv.setUint32(slabCtl + 276, cur, true);
         }
+        shrinkTop(mBase, bp, ht);
         return;
       }
       dv.setUint32(mBase, mSz, true);
@@ -1118,10 +1372,14 @@ export function createPionRuntime(options = {}) {
         if (prev !== 0) dv.setUint32(prev + 8, mBase, true);
         else dv.setUint32(slabCtl + 276, mBase, true);
       }
+      if (ht <= bp) {
+        dv.setUint32(slabCtl + 40, bp, true);
+        dv.setUint32(slabCtl + 280, bp, true);
+      }
       return;
     }
-    if (base + allocSz === hp) {
-      let newHp = base >>> 0;
+    if (((base + allocSz) >>> 0) === effTop) {
+      let newTop = base >>> 0;
       if (hasSharedLargeFree) {
         let cur = dv.getUint32(slabCtl + 276, true);
         if (cur !== 0) {
@@ -1132,14 +1390,20 @@ export function createPionRuntime(options = {}) {
             prev = cur;
             cur = nxt;
           }
-          if (((cur + dv.getUint32(cur, true)) >>> 0) === newHp) {
-            newHp = cur;
+          if (((cur + dv.getUint32(cur, true)) >>> 0) === newTop) {
+            newTop = cur;
             if (prev !== 0) dv.setUint32(prev + 8, 0, true);
             else dv.setUint32(slabCtl + 276, 0, true);
           }
         }
+        shrinkTop(newTop, bp, ht);
+      } else {
+        setHeapPtr(newTop);
       }
-      setHeapPtr(newHp);
+      return;
+    }
+    if (hasSharedLargeFree && ht > bp && ((base + allocSz) >>> 0) === bp) {
+      setHeapPtr(base);
       return;
     }
     const cls = getFreeClassIdx(allocSz);
@@ -3307,7 +3571,7 @@ export function createPionRuntime(options = {}) {
 
   const imports = {
     pion_rt: {
-      __pion_rt_abi_v4: () => {},
+      __pion_rt_abi_v5: () => {},
       pion_cur_tid, pion_alloc, pion_alloc_uninit,
       pion_rc_inc, pion_rc_dec, pion_rc_dec_slow, pion_rc_freeze, pion_rc_immortalize,
       pion_rt_trim: () => {},
