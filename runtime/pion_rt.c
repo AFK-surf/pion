@@ -235,7 +235,8 @@ static _Noreturn PION_NOINLINE PION_MINSIZE void pion_die(unsigned offset) {
     X(map_miss, "map key not found") \
     X(spawn, "invalid scope_spawn") \
     X(argv_index, "argv index out of bounds") \
-    X(spawn_failed, PION_SPAWN_FAILURE)
+    X(spawn_failed, PION_SPAWN_FAILURE) \
+    X(mutex_unlock, "mutex unlock without lock")
 
 struct PionErrors {
 #define PION_ERROR_FIELD(key, message) char key[sizeof(message)];
@@ -3998,6 +3999,9 @@ typedef struct PionMutex {
     pion_mu_t mu;
     int64_t val;
     int32_t val_is_obj;
+    /* Non-zero tid of the thread holding mu via pion_mutex_lock, or 0.
+     * Fits in the 4-byte tail padding after val_is_obj (0 B struct growth). */
+    _Atomic uint32_t owner_tid;
 } PionMutex;
 
 PION_GRP(conc) PION_MINSIZE static void pion_mutex_drop(void *payload) {
@@ -4012,6 +4016,7 @@ PION_GRP(conc) PION_MINSIZE void *pion_mutex_new(int64_t init_val, int32_t val_i
     PionMutex *m = (PionMutex *)pion_alloc((uint32_t)sizeof(PionMutex), PION_TAG_MUTEX, pion_mutex_drop);
     pion_mu_init(&m->mu);
     m->val_is_obj = val_is_obj ? 1 : 0;
+    atomic_store_explicit(&m->owner_tid, 0u, memory_order_relaxed);
     if (m->val_is_obj && init_val != 0) {
         pion_rc_freeze((void *)(uintptr_t)init_val);
         pion_rc_inc((void *)(uintptr_t)init_val);
@@ -4021,24 +4026,48 @@ PION_GRP(conc) PION_MINSIZE void *pion_mutex_new(int64_t init_val, int32_t val_i
     return m;
 }
 
-PION_GRP(conc) PION_MINSIZE int64_t pion_mutex_lock(void *m_ptr) {
+static inline uint32_t pion_mutex_tid_fast(void) {
+    if (__builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)) {
+        return 1u;
+    }
+    uint32_t t = PION_TLS_HOT()->tid;
+    if (__builtin_expect(t == 0u, 0)) {
+        t = pion_tls_mt()->tid;
+    }
+    return t;
+}
+
+PION_GRP(conc) PION_HOT int64_t pion_mutex_lock(void *m_ptr) {
     PionMutex *m = (PionMutex *)m_ptr;
     pion_mu_lock(&m->mu);
+    atomic_store_explicit(&m->owner_tid, pion_mutex_tid_fast(), memory_order_relaxed);
     return m->val;
 }
 
 PION_GRP(conc) static PION_NOINLINE PION_MINSIZE void pion_mutex_set_impl(void *m_ptr, int64_t new_val, int unlock) {
     PionMutex *m = (PionMutex *)m_ptr;
+    int owned = (atomic_load_explicit(&m->owner_tid, memory_order_relaxed) == (uint32_t)pion_cur_tid());
+    if (__builtin_expect(unlock && !owned, 0)) {
+        PION_FAIL(mutex_unlock);
+    }
     int64_t old_val = 0;
+    if (m->val_is_obj && new_val != 0) {
+        pion_rc_freeze((void *)(uintptr_t)new_val);
+        pion_rc_inc((void *)(uintptr_t)new_val);
+    }
+    if (!owned) {
+        pion_mu_lock(&m->mu);
+    }
     if (m->val_is_obj) {
-        if (new_val != 0) {
-            pion_rc_freeze((void *)(uintptr_t)new_val);
-            pion_rc_inc((void *)(uintptr_t)new_val);
-        }
         old_val = m->val;
     }
     m->val = new_val;
-    if (unlock) pion_mu_unlock(&m->mu);
+    if (unlock) {
+        atomic_store_explicit(&m->owner_tid, 0u, memory_order_relaxed);
+        pion_mu_unlock(&m->mu);
+    } else if (!owned) {
+        pion_mu_unlock(&m->mu);
+    }
     if (m->val_is_obj && old_val != 0) {
         pion_rc_dec((void *)(uintptr_t)old_val);
     }
@@ -4052,8 +4081,14 @@ PION_GRP(conc) PION_MINSIZE void pion_mutex_set_and_unlock(void *m_ptr, int64_t 
     pion_mutex_set_impl(m_ptr, new_val, 1);
 }
 
-PION_GRP(conc) PION_MINSIZE void pion_mutex_unlock(void *m_ptr) {
+PION_GRP(conc) PION_HOT void pion_mutex_unlock(void *m_ptr) {
     PionMutex *m = (PionMutex *)m_ptr;
+    uint32_t self = __builtin_expect(!atomic_load_explicit(&g_pion_mt, memory_order_relaxed), 1)
+        ? 1u : PION_TLS_HOT()->tid;
+    if (__builtin_expect(!self || atomic_load_explicit(&m->owner_tid, memory_order_relaxed) != self, 0)) {
+        PION_FAIL(mutex_unlock);
+    }
+    atomic_store_explicit(&m->owner_tid, 0u, memory_order_relaxed);
     pion_mu_unlock(&m->mu);
 }
 

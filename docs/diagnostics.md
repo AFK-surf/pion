@@ -870,7 +870,7 @@ pub fn run(n : Int) -> Int {
 
 ### L_MUTEX_LOCK_UNBALANCED
 
-A bare `m.lock()` (allowed on `Mutex[T]` when `T` is `Send`; non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`) is not matched by `m.unlock()` / `m.unlock(v)` on every path: a `return`, `?`, `continue` or the end of the body is reached while the lock is held, or `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
+A bare `m.lock()` (allowed on `Mutex[T]` when `T` is `Send`; non-`Send` payloads are rejected at typecheck with `E_NOT_SEND`) is not matched by `m.unlock()` / `m.unlock(v)` on every path: a `return`, `?`, `continue` or the end of the body is reached while the lock is held, `m` is locked again while already held on that path (including through `m.with_lock(...)` / `m.update(...)` or inside their callback — `Mutex` is not reentrant, so this deadlocks), or `m.unlock()` / `m.unlock(v)` is called without holding `m` via a bare `m.lock()` (including inside `m.with_lock(...)` / `m.update(...)`). Prefer `m.with_lock(fn(v) { ... })` or `m.update(fn(v) { ... })`, which release the lock on every path.
 
 ```pion before
 pub fn peek_nonzero(m : Mutex[Int]) -> Int {

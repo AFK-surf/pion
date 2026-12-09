@@ -11,7 +11,9 @@
 //      still held;
 //   2. `m.lock()` / `m.with_lock(...)` / `m.update(...)` while `m` is already
 //      held on this path (self-deadlock, `Mutex` is not reentrant);
-//   3. a use of `let v = m.lock()` (a non-`Send` value) after `m.unlock(...)`.
+//   3. a use of `let v = m.lock()` (a non-`Send` value) after `m.unlock(...)`;
+//   4. `m.unlock()` / `m.unlock(v)` when `m` is not held by a bare `m.lock()`
+//      on any reaching path (or is owned by an enclosing `with_lock`/`update`).
 // Only receivers whose checked type is `Mutex[T]` count; aliases of a `Mutex`
 // under another name are not followed (no false positives from guessing).
 
@@ -269,6 +271,26 @@ fn lm_walk_expr(ctx : LmCtx, st : LmState, e : Expr) -> Unit {
               st.held.push(LmLock::{ key, sp, outer: false })
             }
           } else if m == "unlock" {
+            let hidx = lm_held_idx(st, key)
+            if hidx < 0 {
+              lm_report(
+                ctx,
+                sp,
+                "`" + key + ".unlock(...)` called without holding `" + key + "` on this path",
+                "`" + key + "` locked via `lock()`",
+                "`" + key + "` not held",
+                "only call `" + key + ".unlock(...)` after `" + key + ".lock()`, or use `" + key + ".with_lock(fn(v) { ... })`",
+              )
+            } else if st.held[hidx].outer {
+              lm_report(
+                ctx,
+                sp,
+                "`" + key + ".unlock(...)` inside `" + key + ".with_lock(...)` / `update(...)` releases a scoped lock early",
+                "lock released by `with_lock` / `update` on return",
+                "manual `" + key + ".unlock(...)`",
+                "remove the manual `" + key + ".unlock(...)`; `with_lock` / `update` unlocks automatically",
+              )
+            }
             let kept : Array[LmLock] = []
             for l in st.held {
               if l.key != key || l.outer {

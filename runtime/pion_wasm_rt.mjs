@@ -2881,11 +2881,14 @@ export function createPionRuntime(options = {}) {
     syncViews();
     dv.setBigInt64(p + 0, BigInt(initVal), true);
     dv.setInt32(p + 8, valIsObj | 0, true);
+    dv.setInt32(p + 12, 0, true);
     return obj;
   }
   function pion_mutex_lock(m) {
+    const p = pNum(m);
     syncViews();
-    return dv.getBigInt64(pNum(m), true);
+    dv.setInt32(p + 12, 1, true);
+    return dv.getBigInt64(p, true);
   }
   function pion_mutex_set(m, newVal) {
     const p = pNum(m);
@@ -2897,8 +2900,16 @@ export function createPionRuntime(options = {}) {
     dv.setBigInt64(p + 0, BigInt(newVal), true);
     if (valIsObj && oldVal !== 0n) pion_rc_dec(oldVal);
   }
-  function pion_mutex_set_and_unlock(m, newVal) { pion_mutex_set(m, newVal); }
-  function pion_mutex_unlock(_m) {}
+  function pion_mutex_set_and_unlock(m, newVal) {
+    pion_mutex_unlock(m);
+    pion_mutex_set(m, newVal);
+  }
+  function pion_mutex_unlock(m) {
+    const p = pNum(m);
+    syncViews();
+    if (dv.getInt32(p + 12, true) === 0) throw new Error("pion panic: mutex unlock called without holding lock");
+    dv.setInt32(p + 12, 0, true);
+  }
 
   function pion_atomic_new(initVal) {
     const obj = pion_alloc(8, TAG_ATOMIC, 0n);

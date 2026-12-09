@@ -2062,3 +2062,72 @@ test "mutex: SSA verifies zero closure/mut_cell/atomic-RC on pure with_lock, fai
   let stk_v = fn_body("$pion_fn_stack_clo_var(")
   assert_true(!stk_v.contains("$pion_alloc"), "stack_clo_var must use 24B stack closure (no heap alloc):\n" + stk_v)
 }
+
+///|
+test "mutex: standalone set (unowned) and in-lock set both update safely" {
+  let ms : Mutex[String] = Mutex::new("init")
+  // Standalone unlocked set on heap String
+  ms.set("standalone_1")
+  assert_eq(ms.with_lock(fn(s : String) -> String { s }), "standalone_1")
+  // In-lock set via bare lock + unlock (no deadlock)
+  let prev = ms.lock()
+  assert_eq(prev, "standalone_1")
+  ms.set("in_lock_2")
+  ms.unlock()
+  assert_eq(ms.with_lock(fn(s : String) -> String { s }), "in_lock_2")
+  // Standalone set on scalar Int
+  let mi : Mutex[Int] = Mutex::new(10)
+  mi.set(42)
+  assert_eq(mi.with_lock(fn(x : Int) -> Int { x }), 42)
+}
+
+///|
+test "lint: L_MUTEX_LOCK_UNBALANCED flags unlock without lock and unlock inside with_lock" {
+  let bad =
+  #|fn stray_unlock(m : Mutex[Int]) -> Unit {
+  #|  m.unlock()
+  #|}
+  #|fn stray_unlock_val(m : Mutex[Int]) -> Unit {
+  #|  m.unlock(1)
+  #|}
+  #|fn double_unlock(m : Mutex[Int]) -> Unit {
+  #|  let _ = m.lock()
+  #|  m.unlock()
+  #|  m.unlock()
+  #|}
+  #|fn unlock_in_with_lock(m : Mutex[Int]) -> Int {
+  #|  m.with_lock(fn(v : Int) -> Int {
+  #|    m.unlock()
+  #|    v
+  #|  })
+  #|}
+  #|fn unlock_in_update(m : Mutex[Int]) -> Unit {
+  #|  m.update(fn(v : Int) -> Int {
+  #|    m.unlock(v + 1)
+  #|    v + 1
+  #|  })
+  #|}
+  let ds = lt_lint_one(bad)
+  let lines : Array[Int] = []
+  for d in ds {
+    if d.code == "L_MUTEX_LOCK_UNBALANCED" {
+      lines.push(d.line)
+    }
+  }
+  assert_true(lines == [2, 5, 10, 14, 20], check_result_to_json(ds))
+
+  // Standalone `m.set(...)` and balanced conditional lock/unlock stay quiet.
+  let ok =
+  #|pub fn ok_standalone_set(m : Mutex[Int], c : Bool) -> Int {
+  #|  if c {
+  #|    let v = m.lock()
+  #|    m.unlock(v + 1)
+  #|    v
+  #|  } else {
+  #|    m.set(9)
+  #|    9
+  #|  }
+  #|}
+  let ds_ok = lt_lint_one(ok)
+  assert_eq(lt_count_code(ds_ok, "L_MUTEX_LOCK_UNBALANCED"), 0)
+}
