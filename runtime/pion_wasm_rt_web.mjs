@@ -694,7 +694,7 @@ export function createPionRuntime(opts = {}) {
   }
 
   function pion_strbuf_new(cap) {
-    const c = Math.max(Number(cap), 32), o = pion_alloc_uninit(24, TAG_STRBUF, 0n), dp = rawAlloc(c), p = pNum(o);
+    const c = Math.max(Number(cap), 64), o = pion_alloc_uninit(24, TAG_STRBUF, 0n), dp = rawAlloc(c), p = pNum(o);
     sync(); s64(p, 0); s64(p + 8, c); s64(p + 16, pBig(dp)); return o;
   }
   function sbEnsure(p, ex) {

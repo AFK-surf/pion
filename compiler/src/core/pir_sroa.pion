@@ -2722,6 +2722,7 @@ fn pir_span_walk(
   dest : String,
   forbid_m : String,
   mode : Int,
+  mc : Array[Map[String, Int]],
 ) -> Bool {
   if mode < 3 {
     let e = match expr_opt { Some(x) => x; None => return true }
@@ -2730,15 +2731,15 @@ fn pir_span_walk(
         LLit(_, _, _) | LConstRef(_, _) => true
         LVar(n, _) => n != forbid_m && (dest.length() == 0 || n != dest)
         LBin(_, l, r, _) =>
-          pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, forbid_m, 2) &&
-          pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, forbid_m, 2)
+          pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, forbid_m, 2, []) &&
+          pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, forbid_m, 2, [])
         LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
-          pir_span_walk(pe, Some(x), stmts, 0, 0, None, dest, forbid_m, 2)
+          pir_span_walk(pe, Some(x), stmts, 0, 0, None, dest, forbid_m, 2, [])
         LPure(pn, args, _) => {
           if !pir_is_pure_scalar_builtin(pn) { return false }
           let mut i = 0
           while i < args.length() {
-            if !pir_span_walk(pe, Some(args[i]), stmts, 0, 0, None, dest, forbid_m, 2) { return false }
+            if !pir_span_walk(pe, Some(args[i]), stmts, 0, 0, None, dest, forbid_m, 2, []) { return false }
             i = i + 1
           }
           true
@@ -2750,17 +2751,17 @@ fn pir_span_walk(
       LVar(n, _) => if n == dest { mode == 1 } else { true }
       LLit(_, _, _) | LConstRef(_, _) => true
       LBin("+", l, r, TString) =>
-        pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, "", 1) &&
-        pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, "", 1)
+        pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, "", 1, []) &&
+        pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, "", 1, [])
       LBin(_, l, r, _) =>
-        pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, "", 0) &&
-        pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, "", 0)
+        pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, "", 0, []) &&
+        pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, "", 0, [])
       LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
-        pir_span_walk(pe, Some(x), stmts, 0, 0, None, dest, "", 0)
+        pir_span_walk(pe, Some(x), stmts, 0, 0, None, dest, "", 0, [])
       LPure(_, args, _) | LCtor(_, _, args, _) | LTuple(args, _) | LStruct(_, args, _) => {
         let mut i = 0
         while i < args.length() {
-          if !pir_span_walk(pe, Some(args[i]), stmts, 0, 0, None, dest, "", 0) { return false }
+          if !pir_span_walk(pe, Some(args[i]), stmts, 0, 0, None, dest, "", 0, []) { return false }
           i = i + 1
         }
         true
@@ -2768,28 +2769,28 @@ fn pir_span_walk(
       _ => false
     }
   }
-  let local_mc : Array[Map[String, Int]] = []
+  if limit - start > 64 { return false }
   let empty_c : Array[String] = []
   let mut i = start
   while i < limit {
-    let mse = pir_try_emit_seq_opts(pe, stmts, i, limit, tail, empty_c, local_mc, true, dest)
+    let mse = pir_try_emit_seq_opts(pe, stmts, i, limit, tail, empty_c, mc, true, dest)
     if mse > 0 { i = i + mse; continue }
     let ok = match stmts[i] {
       LSLet(nm, _, e) | LSAssign(nm, e) | LSSetField(nm, _, _, _, e) =>
-        nm != dest && pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0)
+        nm != dest && pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0, [])
       LSLetTuple(nms, _, e) => {
         let mut ok_n = true
         let mut k = 0
         while k < nms.length() { if nms[k] == dest { ok_n = false }; k = k + 1 }
-        ok_n && pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0)
+        ok_n && pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0, [])
       }
-      LSReturn(e) | LSAssert(e, _, _) => pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0)
+      LSReturn(e) | LSAssert(e, _, _) => pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0, [])
       LSBreak | LSContinue | LSPanic(_, _) => true
       LSCall(cdest, _, CBuiltin("Pion.StringBuilder.write_string"), args, _, _, _) if cdest != dest && args.length() == 2 => {
-        let a0_ok = pir_span_walk(pe, Some(pir_arg_expr(args[0])), stmts, 0, 0, None, dest, "", 0)
+        let a0_ok = pir_span_walk(pe, Some(pir_arg_expr(args[0])), stmts, 0, 0, None, dest, "", 0, [])
         let a1_ok = match pir_arg_expr(args[1]) {
           LVar(nm, _) if nm == dest => true
-          other => pir_span_walk(pe, Some(other), stmts, 0, 0, None, dest, "", 0)
+          other => pir_span_walk(pe, Some(other), stmts, 0, 0, None, dest, "", 0, [])
         }
         a0_ok && a1_ok
       }
@@ -2799,30 +2800,30 @@ fn pir_span_walk(
         while k < mut_outs.length() { if mut_outs[k] == dest { ok_c = false }; k = k + 1 }
         let mut j = 0
         while j < args.length() && ok_c {
-          match args[j] { AVal(ae) | AMut(ae) => if !pir_span_walk(pe, Some(ae), stmts, 0, 0, None, dest, "", 0) { ok_c = false } }
+          match args[j] { AVal(ae) | AMut(ae) => if !pir_span_walk(pe, Some(ae), stmts, 0, 0, None, dest, "", 0, []) { ok_c = false } }
           j = j + 1
         }
         ok_c
       }
       LSIf(cond, tb, eb, idest, _) =>
-        idest != dest && pir_span_walk(pe, Some(cond), stmts, 0, 0, None, dest, "", 0) &&
-        pir_span_walk(pe, None, tb.stmts, 0, tb.stmts.length(), tb.tail, dest, "", 3) &&
-        pir_span_walk(pe, None, eb.stmts, 0, eb.stmts.length(), eb.tail, dest, "", 3)
+        idest != dest && pir_span_walk(pe, Some(cond), stmts, 0, 0, None, dest, "", 0, []) &&
+        pir_span_walk(pe, None, tb.stmts, 0, tb.stmts.length(), tb.tail, dest, "", 3, []) &&
+        pir_span_walk(pe, None, eb.stmts, 0, eb.stmts.length(), eb.tail, dest, "", 3, [])
       LSMatch(scrut, _, arms, mdest, _) => {
-        let mut ok_m = mdest != dest && pir_span_walk(pe, Some(scrut), stmts, 0, 0, None, dest, "", 0)
+        let mut ok_m = mdest != dest && pir_span_walk(pe, Some(scrut), stmts, 0, 0, None, dest, "", 0, [])
         let mut j = 0
         while j < arms.length() && ok_m {
-          if pir_pat_binds_name(arms[j].pat, dest) || !pir_span_walk(pe, None, arms[j].body.stmts, 0, arms[j].body.stmts.length(), arms[j].body.tail, dest, "", 3) { ok_m = false }
+          if pir_pat_binds_name(arms[j].pat, dest) || !pir_span_walk(pe, None, arms[j].body.stmts, 0, arms[j].body.stmts.length(), arms[j].body.tail, dest, "", 3, []) { ok_m = false }
           j = j + 1
         }
         ok_m
       }
-      LSLoop(body) => pir_span_walk(pe, None, body.stmts, 0, body.stmts.length(), body.tail, dest, "", 3)
+      LSLoop(body) => pir_span_walk(pe, None, body.stmts, 0, body.stmts.length(), body.tail, dest, "", 3, [])
     }
     if !ok { return false }
     i = i + 1
   }
-  match tail { Some(te) => pir_span_walk(pe, Some(te), stmts, 0, 0, None, dest, "", 0); None => true }
+  match tail { Some(te) => pir_span_walk(pe, Some(te), stmts, 0, 0, None, dest, "", 0, []); None => true }
 }
 
 ///|
@@ -2843,12 +2844,17 @@ fn pir_try_emit_seq_opts(
   // 1. Native deferred borrowed string slice (`PirStrSpan`)
   if !dry_run && !g.target_wasm {
     match stmts[i] {
-      LSCall(dest, TString, CBuiltin("Pion.String.slice"), args, mut_outs, false, _) if dest.length() > 0 &&
+      LSCall(dest, TString, CBuiltin("Pion.String.slice"), args, mut_outs, false, sl_sp) if dest.length() > 0 &&
         mut_outs.length() == 0 && args.length() == 3 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest) =>
         match pir_arg_expr(args[0]) {
           LVar(oname, _) if oname != dest && !pe.mut_vars.contains(oname) && !g.boxed_mut_vars.contains(oname) &&
-            !pe.ephemeral_borrows.contains(oname) && !pe.str_spans.contains(oname) &&
-            pir_span_walk(pe, None, stmts, i + 1, limit, tail, dest, "", 3) => {
+            !pe.ephemeral_borrows.contains(oname) && !pe.str_spans.contains(oname) => {
+            let last_m = pir_block_last_mention_cached(stmts, i + 1, tail, dest, mention_cache)
+            let span_ok = if last_m < 0 { true } else if last_m - i > 64 { false }
+              else if last_m < stmts.length() { pir_span_walk(pe, None, stmts, i + 1, last_m + 1, None, dest, "", 3, mention_cache) }
+              else { pir_span_walk(pe, None, stmts, i + 1, stmts.length(), tail, dest, "", 3, mention_cache) }
+            if span_ok {
+            if g.prof_sites { qbe_prof_set_span(g, sl_sp) }
             let temps : Array[(String, Ty)] = []
             let sv = pir_emit_expr_borrowed(pe, pir_arg_expr(args[0]), temps)
             let lo_l = qbe_as_l(g, pir_emit_expr_borrowed(pe, pir_arg_expr(args[1]), temps))
@@ -2865,6 +2871,7 @@ fn pir_try_emit_seq_opts(
             pe.str_spans.set(dest, PirStrSpan::{ owner_reg: sv.reg, lo_reg: lo_l, hi_reg: hi_l, ptr_reg: ptr_reg, len_reg: len_reg })
             eph_cleanup.push("__span:" + dest)
             return 1
+            }
           }
           _ => ()
         }
@@ -2942,6 +2949,8 @@ fn pir_try_emit_seq_opts(
                 let miss_lets : Array[(String, Ty, LExpr)] = []
                 let mut hit_val_opt : Option[LExpr] = None
                 let mut miss_val_opt : Option[LExpr] = None
+                let mut hit_sp = Span::{ file: "", line: 0, col: 0 }
+                let mut miss_sp = Span::{ file: "", line: 0, col: 0 }
                 let mut arm_idx = 0
                 while arm_idx < 2 && both_ok {
                   let blk = if arm_idx == 0 { hb } else { mb }
@@ -2955,7 +2964,7 @@ fn pir_try_emit_seq_opts(
                     while si + 1 < n && both_ok {
                       match blk.stmts[si] {
                         LSLet(ln, lty, le) if ln.length() > 0 && ln != mvar && ln != kvar && ln != some_var && !pe.mut_vars.contains(ln) && !g.boxed_mut_vars.contains(ln) &&
-                          !pir_needs_rc(g, lty) && pir_span_walk(pe, Some(le), stmts, 0, 0, None, fk, mvar, 2) =>
+                          !pir_needs_rc(g, lty) && pir_span_walk(pe, Some(le), stmts, 0, 0, None, fk, mvar, 2, []) =>
                           lets_out.push((ln, lty, le))
                         _ => both_ok = false
                       }
@@ -2963,12 +2972,12 @@ fn pir_try_emit_seq_opts(
                     }
                     if both_ok {
                       match blk.stmts[n - 1] {
-                        LSCall("", _, CBuiltin("Pion.Map.set"), cargs, cmut, false, _) if cmut.length() == 0 && cargs.length() == 3 =>
+                        LSCall("", _, CBuiltin("Pion.Map.set"), cargs, cmut, false, set_sp) if cmut.length() == 0 && cargs.length() == 3 =>
                           match (pir_arg_expr(cargs[0]), pir_arg_expr(cargs[1])) {
                             (LVar(m2, _), LVar(k2, _)) if m2 == mvar && k2 == kvar => {
                               let ve = pir_arg_expr(cargs[2])
-                              if pir_span_walk(pe, Some(ve), stmts, 0, 0, None, fk, mvar, 2) {
-                                if arm_idx == 0 { hit_val_opt = Some(ve) } else { miss_val_opt = Some(ve) }
+                              if pir_span_walk(pe, Some(ve), stmts, 0, 0, None, fk, mvar, 2, []) {
+                                if arm_idx == 0 { hit_val_opt = Some(ve); hit_sp = set_sp } else { miss_val_opt = Some(ve); miss_sp = set_sp }
                               } else { both_ok = false }
                             }
                             _ => both_ok = false
@@ -3020,6 +3029,7 @@ fn pir_try_emit_seq_opts(
                       pe.ssa_vals.set(ln, qbe_coerce_val(g, lv, lty))
                       li = li + 1
                     }
+                    if g.prof_sites { qbe_prof_set_span(g, hit_sp) }
                     let hv = pir_emit_expr_borrowed(pe, hit_val, htemps)
                     let hvl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, hv, vty_u, htemps), vty_u))
                     qbe_emit4(g, "storel ", hvl, ", ", slot)
@@ -3037,6 +3047,7 @@ fn pir_try_emit_seq_opts(
                       pe.ssa_vals.set(ln, qbe_coerce_val(g, lv, lty))
                       mli = mli + 1
                     }
+                    if g.prof_sites { qbe_prof_set_span(g, miss_sp) }
                     let mv_val = pir_emit_expr_borrowed(pe, miss_val, mtemps)
                     let mvl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, mv_val, vty_u, mtemps), vty_u))
                     match span_opt {
@@ -3069,7 +3080,7 @@ fn pir_try_emit_seq_opts(
   if dry_run { return 0 }
   // 3. Last-use `Pion.Array.push` move semantics for dead same-scope RC locals
   match stmts[i] {
-    LSCall("", _, CBuiltin("Pion.Array.push"), args, mut_outs, false, _) if mut_outs.length() == 0 && args.length() == 2 => {
+    LSCall("", _, CBuiltin("Pion.Array.push"), args, mut_outs, false, push_sp) if mut_outs.length() == 0 && args.length() == 2 => {
       let top_depth = pe.rc_scopes.length() - 1
       if top_depth < 0 { return 0 }
       let e0 = pir_arg_expr(args[0])
@@ -3122,6 +3133,7 @@ fn pir_try_emit_seq_opts(
         while pi < temp_pins.length() { pe.pinned_borrow_anchors.remove(temp_pins[pi]); pi = pi + 1 }
         return 0
       }
+      if g.prof_sites { qbe_prof_set_span(g, push_sp) }
       let temps : Array[(String, Ty)] = []
       let av = pir_emit_expr_borrowed(pe, e0, temps)
       let moved : Array[(Int, Int)] = []

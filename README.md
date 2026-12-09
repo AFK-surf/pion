@@ -81,23 +81,23 @@ See [`SPEC.md`](SPEC.md) for the full language (`val struct`, `ImmArray`/`ImmByt
 
 ## Core Benchmarks
 
-Measured on **Apple M5 Max (18 cores), Darwin 27.0.0 arm64** (2026-12-09) with bit-for-bit identical checksums across every language.
+Measured on **Apple M5 Max (18 cores), Darwin 27.0.0 arm64** (compile: `1b03e9d`; execution: PR #556 over `f3021bd`, 2026-12-09) with bit-for-bit identical checksums across every language.
 Toolchains: C Apple clang 21.0.0 (`-O2`, `make -j18`), MoonBit `0.1.20261117` (`--target native --release`), Zig `0.17.1` (`-OReleaseFast`, pre-warmed global `compiler_rt`/`libc` cache), Rust `1.100.0` (`-O` / `--release`), Go `1.27.3` (`go build`, pre-warmed stdlib `GOCACHE`), Pion `pionc2 0.1.0` (`build --release`, `abi pionc-v0.41`).
 
 ### 1. Compile Speed & Worktree Cache — 50k LOC / 50 packages (`sh scripts/bench-v2-compile.sh`)
 
-4-layer diamond DAG, single run per phase with fair pre-warmed stdlib/runtime caches; "5-WT" builds 5 independent worktrees with a shared global cache (host 1-min load 4.4 on 18 cores).
+4-layer diamond DAG, single run per phase with fair pre-warmed stdlib/runtime caches; "5-WT" builds 5 independent worktrees with a shared global cache (host 1-min load 4.2–12.7).
 
 | Language | Cold (ms) | Leaf Edit (ms) | Core Body (ms) | Core Sig (ms) | 5-WT Total (ms) | 5-WT In-Tree Cache | 5-WT Global Cache |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| C (`make -j18`) | 818.3 | 218.8 | 220.6 | 286.4 | 4,242.4 | 1.55 MB | 0 MB |
-| MoonBit | 13,179.9 | 12,843.9 | 12,862.3 | 12,988.4 | 66,662.6 | 101.40 MB | 0 MB |
-| Zig | 16,044.8 | 19,018.8 | 16,091.8 | 15,858.6 | 86,144.2 | 44.97 MB | 43.37 MB |
-| Rust (`cargo`) | 864.6 | 352.4 | 554.5 | 562.6 | 4,903.8 | 18.34 MB | 0 MB |
-| Go | **266.6** | 146.2 | 186.6 | 188.6 | 1,560.6 | **0.00 MB** | 80.59 MB |
-| **Pion (`pionc2`)** | 346.6 | **96.3** | **79.8** | **186.0** | **865.3** | **0.00 MB** | 5.99 MB |
+| C (`make -j18`) | 768.0 | 388.4 | 340.0 | **275.8** | 4,284.6 | 1.55 MB | 0 MB |
+| MoonBit | 12,259.0 | 12,997.0 | 13,107.6 | 13,293.0 | 68,732.9 | 101.40 MB | 0 MB |
+| Zig | 16,440.7 | 16,399.5 | 16,273.5 | 17,130.9 | 94,362.0 | 44.97 MB | 43.37 MB |
+| Rust (`cargo`) | 1,553.5 | 896.1 | 607.7 | 764.7 | 7,019.9 | 18.34 MB | 0 MB |
+| Go | **496.2** | 418.1 | 428.6 | 473.9 | 2,259.0 | **0.00 MB** | 80.59 MB |
+| **Pion (`pionc2`)** | 509.8 | **226.0** | **196.8** | 319.4 | **1,573.9** | **0.00 MB** | 5.99 MB |
 
-With fair pre-warmed caches, Pion cold-builds in `346.6 ms` (2.4–46× faster than C, Rust, MoonBit, and Zig; behind Go `266.6 ms`), leads all six languages on every incremental edit (`79.8–186.0 ms`, 2.3× faster than Go and 6.9× faster than Rust on core body edits), and builds 5 independent worktrees fastest (`865.3 ms`, 1.8–100× faster) with `0.00 MB` in-tree artifacts and `5.99 MB` shared global CAS (`13.5×` smaller than Go's `80.59 MB` cache).
+With fair pre-warmed caches, Pion cold-builds roughly even with Go (`509.8 ms` vs `496.2 ms`, 1.5–32× faster than C, Rust, MoonBit, and Zig), leads all six languages on body-only incremental edits (`196.8–226.0 ms`, 2.2× faster than Go and 3.1× faster than Rust), and builds 5 independent worktrees fastest (`1,573.9 ms`, 1.4–60× faster) with `0.00 MB` in-tree artifacts and `5.99 MB` shared global CAS (`13.5×` smaller than Go's `80.59 MB` cache).
 
 ### 2. Execution Speed & Binary Size — V2 real workloads (`sh scripts/bench-v2-exec.sh`)
 
@@ -111,7 +111,7 @@ Full mode (1 warmup + 5 runs, median; quiet window, host 1-min load 4.4 on 18 co
 | `mt_log_pipeline_4t` | 37.92 (18.8) | N/A (1T) | 37.49 (18.9) | 38.63 (19.2) | **24.82** (41.8) | 32.19 (35.6) |
 | 3 binaries total (stripped) | **101.1 KB** | 739.5 KB | 493.2 KB | 1.11 MB | 6.83 MB | 218.7 KB |
 
-Strengths: Pion beats C, Rust, Zig, and MoonBit on `bytecode_vm` (`41.32 ms`, lowest RSS at `2.55 MB`), ranks 2nd of 5 on `mt_log_pipeline_4t` (`32.19 ms`, 14–17% faster than Zig, C, and Rust), beats Rust and MoonBit on `mt_log_pipeline_1t` (`44.03 ms`, within 0.7% of C and Zig with fewer retired instructions `664.1M`), beats Go and MoonBit on `json_query` (`48.02 ms`, fewer retired instructions `914.5M` than C and Go), and emits `218.7 KB` total stripped across all 3 binaries (second only to C; `hello` stripped: `50.1 KB`, see [`benchmarks/README.md`](benchmarks/README.md)). Weaknesses: Pion trails Go on `bytecode_vm` and `mt_log_pipeline` (1T and 4T), trails Rust, Zig, and C on `json_query` (`48.02 ms`, 21% slower than Rust), uses higher peak RSS on `json_query` (`119.6 MB`) and `mt_log_pipeline` (`35.6 MB`), and does not perform automatic SIMD vectorization in QBE (explicit `simd_*` primitives are provided instead).
+Strengths: Pion beats C, Rust, Zig, and MoonBit on `bytecode_vm` (`41.32 ms`, lowest RSS at `2.55 MB`), ranks 2nd of 5 on `mt_log_pipeline_4t` (`32.19 ms`, 14–17% faster than Zig, C, and Rust), beats MoonBit and edges Rust on `mt_log_pipeline_1t` (`44.03 ms`, within 0.7% of C and Zig with fewer retired instructions `664.1M`), matches Go and beats MoonBit on `json_query` (`48.02 ms` vs Go `48.54 ms`, fewer retired instructions `914.5M` than C and Go), and emits `218.7 KB` total stripped across all 3 binaries (second only to C; `hello` stripped: `50.1 KB`, see [`benchmarks/README.md`](benchmarks/README.md)). Weaknesses: Pion trails Go on `bytecode_vm` and `mt_log_pipeline` (1T and 4T), trails Rust, Zig, and C on `json_query` (`48.02 ms`, 21% slower than Rust), uses higher peak RSS on `json_query` (`119.6 MB`) and `mt_log_pipeline` (`35.6 MB`), and does not perform automatic SIMD vectorization in QBE (explicit `simd_*` primitives are provided instead).
 
 ### 3. Agent-in-the-Loop Evaluation (`sh benchmarks/agent_eval/run.sh`)
 

@@ -4745,15 +4745,48 @@ test "pir_str_span_map_entry_concat_scratch_and_push_move" {
     #|  out.push(Entry::{ key: y, body: y })
     #|  (out, y)
     #|}
+    #|
+    #|fn call_with(f : (Int) -> Int, x : Int) -> Int { f(x) }
+    #|pub fn closure_last_if(line : String, n : Int) -> Int {
+    #|  let k = line.slice(0, 3)
+    #|  let r = if n > 0 {
+    #|    let f = fn(x : Int) -> Int { k.length() + x }
+    #|    call_with(f, n)
+    #|  } else { 0 }
+    #|  r
+    #|}
+    #|pub fn closure_ret_if(line : String, n : Int) -> Int {
+    #|  let k = line.slice(0, 3)
+    #|  if n > 0 {
+    #|    let f = fn(x : Int) -> Int { k.length() + x }
+    #|    call_with(f, n)
+    #|  } else { 0 }
+    #|}
   let cr = check_source_files_full("pir_perf_opt", ["t.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
-  // 1. span_map_concat: deferred slices, single-probe scalar entry, stack int scratch + span concat
-  assert_true(ssa.contains("call $pion_str_slice_data("), "expected pion_str_slice_data")
-  assert_true(ssa.contains("call $pion_map_scalar_entry("), "expected pion_map_scalar_entry")
-  assert_true(ssa.contains("call $pion_strbuf_push_int("), "expected stack pion_strbuf_push_int")
-  assert_true(ssa.contains("call $pion_str_concat_spans("), "expected pion_str_concat_spans")
-  assert_true(ssa.contains("call $pion_strbuf_push_slice("), "expected pion_strbuf_push_slice")
+  // 1. span_map_concat (per-function check): deferred slices, single-probe scalar entry, stack int scratch + span concat
+  let sm_i = pir_test_find_from(ssa, "pion_fn_span_map_concat(", 0)
+  assert_true(sm_i >= 0, "found span_map_concat")
+  let sm_end = pir_test_find_from(ssa, "\n}\n", sm_i)
+  let sm_body = ssa.slice(sm_i, sm_end)
+  assert_true(sm_body.contains("call $pion_str_slice_data("), "expected pion_str_slice_data in span_map_concat")
+  assert_true(sm_body.contains("call $pion_map_scalar_entry("), "expected pion_map_scalar_entry in span_map_concat")
+  assert_true(sm_body.contains("call $pion_strbuf_push_int("), "expected stack pion_strbuf_push_int in span_map_concat")
+  assert_true(sm_body.contains("call $pion_str_concat_spans("), "expected pion_str_concat_spans in span_map_concat")
+  let sb_i = pir_test_find_from(ssa, "pion_fn_span_sb(", 0)
+  assert_true(sb_i >= 0, "found span_sb")
+  let sb_body = ssa.slice(sb_i, pir_test_find_from(ssa, "\n}\n", sb_i))
+  assert_true(sb_body.contains("call $pion_strbuf_push_slice("), "expected pion_strbuf_push_slice in span_sb")
+  // 1b. closure_last_if & closure_ret_if MUST NOT defer slice across returning/last-stmt closure capture
+  let cli_i = pir_test_find_from(ssa, "pion_fn_closure_last_if(", 0)
+  assert_true(cli_i >= 0, "found closure_last_if")
+  let cli_body = ssa.slice(cli_i, pir_test_find_from(ssa, "\n}\n", cli_i))
+  assert_true(!cli_body.contains("pion_str_slice_data"), "closure_last_if must not defer span")
+  let cri_i = pir_test_find_from(ssa, "pion_fn_closure_ret_if(", 0)
+  assert_true(cri_i >= 0, "found closure_ret_if")
+  let cri_body = ssa.slice(cri_i, pir_test_find_from(ssa, "\n}\n", cri_i))
+  assert_true(!cri_body.contains("pion_str_slice_data"), "closure_ret_if must not defer span")
   // 2. fallback_mut must NOT fuse into pion_map_scalar_entry (has side-effecting call before m.set)
   let fb_i = pir_test_find_from(ssa, "pion_fn_fallback_mut(", 0)
   assert_true(fb_i >= 0, "found fallback_mut")

@@ -2027,7 +2027,7 @@ export function createPionRuntime(options = {}) {
 
   // --- StringBuilder ---
   function pion_strbuf_new(cap) {
-    const c = Math.max(Number(cap), 32);
+    const c = Math.max(Number(cap), 64);
     const obj = pion_alloc_uninit(24, TAG_STRBUF, 0n);
     const dp = rawAlloc(c);
     const p = pNum(obj);

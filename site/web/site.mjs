@@ -1,23 +1,23 @@
 import { mountSculptureBackdrop } from './sculpture-hero.mjs';
 
 // Every number below is a measured result from the public benchmark suite
-// (AFK-surf/pion main, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
+// (AFK-surf/pion compile 1b03e9d / exec PR #556 over f3021bd, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
 const RACE = {
   '50k': [
-    ['Go', 'go build (warm stdlib)', 266.6],
-    ['Pion', 'pionc build --release', 346.6],
-    ['C', 'clang -O2, make -j18', 818.3],
-    ['Rust', 'cargo build --release', 864.6],
-    ['MoonBit', 'moon build --release', 13179.9],
-    ['Zig', 'zig -OReleaseFast', 16044.8],
+    ['Go', 'go build (warm stdlib)', 496.2],
+    ['Pion', 'pionc build --release', 509.8],
+    ['C', 'clang -O2, make -j18', 768.0],
+    ['Rust', 'cargo build --release', 1553.5],
+    ['MoonBit', 'moon build --release', 12259.0],
+    ['Zig', 'zig -OReleaseFast', 16440.7],
   ],
   '50k-incr': [
-    ['Pion', 'pionc build --release', 79.8],
-    ['Go', 'go build', 186.6],
-    ['C', 'clang -O2, make -j18', 220.6],
-    ['Rust', 'cargo build --release', 554.5],
-    ['MoonBit', 'moon build --release', 12862.3],
-    ['Zig', 'zig -OReleaseFast', 16091.8],
+    ['Pion', 'pionc build --release', 196.8],
+    ['C', 'clang -O2, make -j18', 340.0],
+    ['Go', 'go build', 428.6],
+    ['Rust', 'cargo build --release', 607.7],
+    ['MoonBit', 'moon build --release', 13107.6],
+    ['Zig', 'zig -OReleaseFast', 16273.5],
   ],
 };
 const RACE_SCOPE = {
