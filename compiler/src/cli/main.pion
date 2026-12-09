@@ -11676,8 +11676,7 @@ fn drv_load_workspace_dfs(
     (match git_origin {
       Some(_) => false
       None => true
-    }) &&
-    !drv_is_external_pkg(ctx.git_root, norm_dir) {
+    }) {
     if !via_dev &&
       (ctx.dev_mode == 2 || (ctx.dev_mode == 1 && ctx.dev_roots.contains(norm_dir))) {
       ctx.dev_pending.push(DrvDevPending::{
@@ -13023,14 +13022,14 @@ fn drv_slash_key(is_win : Bool, p : String) -> String {
 }
 
 ///|
-/// Packages checked out under Pion's git cache buckets (`checkouts/` or
-/// `sparse/`) are external; unrelated directories under a shared `git_root`
-/// (e.g. `worktrees/local_pkg`) remain local.
+/// Packages under `git_root` (used by root-pin resolution including synthetic
+/// external cache paths); test selection, dev-dep loading, and `fetch --json`
+/// use the loader's authoritative `git_origin` / `node.source_id`.
 fn drv_is_external_pkg(git_root : String, dir : String) -> Bool {
   let is_win = c_cli_is_windows() != 0
   let nd = drv_slash_key(is_win, dir) + "/"
   let ng = drv_slash_key(is_win, git_root)
-  drv_starts_with(nd, ng + "/checkouts/") || drv_starts_with(nd, ng + "/sparse/")
+  drv_starts_with(nd, ng + "/")
 }
 
 ///|
@@ -42602,8 +42601,43 @@ fn drv_is_pion_git_checkout_entry(e : String) -> Bool {
 }
 
 ///|
+fn drv_is_pin_id_stem(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  let mut seg = 0
+  while seg < 3 {
+    let start = i
+    while i < n {
+      let c = str_code_at(s, i)
+      if c >= 48 && c <= 57 {
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    if i == start {
+      return false
+    }
+    if seg < 2 {
+      if i >= n || str_code_at(s, i) != 95 {
+        return false
+      }
+      i = i + 1
+    }
+    seg = seg + 1
+  }
+  i == n
+}
+
+///|
 fn drv_is_pion_git_pin_entry(e : String) -> Bool {
-  drv_ends_with(e, ".pin") || drv_ends_with(e, ".pin.lock")
+  if drv_ends_with(e, ".pin.lock") {
+    drv_is_pin_id_stem(slice_str(e, 0, e.length() - 9))
+  } else if drv_ends_with(e, ".pin") {
+    drv_is_pin_id_stem(slice_str(e, 0, e.length() - 4))
+  } else {
+    false
+  }
 }
 
 ///|
@@ -42616,6 +42650,7 @@ fn drv_clear_filtered_subdir(
   world : World,
   dir : String,
   matcher : (String) -> Bool,
+  leaf_only : Bool,
 ) -> (Int, Int64, Bool) {
   let dk = drv_lstat_kind(dir)
   if dk == 0 {
@@ -42642,11 +42677,14 @@ fn drv_clear_filtered_subdir(
   while i < entries.length() {
     let e = entries[i]
     if matcher(e) {
-      let (cf, cb, cok) = drv_rm_rf_native_checked(world, drv_join_native_child(is_win, dir, e))
-      files = files + cf
-      bytes = bytes + cb
-      if !cok {
-        ok = false
+      let child = drv_join_native_child(is_win, dir, e)
+      if !leaf_only || drv_lstat_kind(child) == 1 {
+        let (cf, cb, cok) = drv_rm_rf_native_checked(world, child)
+        files = files + cf
+        bytes = bytes + cb
+        if !cok {
+          ok = false
+        }
       }
     }
     i = i + 1
@@ -42674,6 +42712,7 @@ fn drv_filtered_subdir_stats(
   world : World,
   dir : String,
   matcher : (String) -> Bool,
+  leaf_only : Bool,
 ) -> DrvDirStats {
   if drv_lstat_kind(dir) != 2 {
     return DrvDirStats::{ files: 0, bytes: 0L }
@@ -42689,9 +42728,12 @@ fn drv_filtered_subdir_stats(
   while i < entries.length() {
     let e = entries[i]
     if matcher(e) {
-      let st = drv_entry_stats_nofollow(world, drv_join_native_child(is_win, dir, e))
-      files = files + st.files
-      bytes = bytes + st.bytes
+      let child = drv_join_native_child(is_win, dir, e)
+      if !leaf_only || drv_lstat_kind(child) == 1 {
+        let st = drv_entry_stats_nofollow(world, child)
+        files = files + st.files
+        bytes = bytes + st.bytes
+      }
     }
     i = i + 1
   }
@@ -42714,31 +42756,37 @@ fn drv_git_cache_stats(
     world,
     drv_join_native_child(is_win, git_root, "repos"),
     drv_is_pion_git_repo_entry,
+    false,
   )
   let s_repos2 = drv_filtered_subdir_stats(
     world,
     drv_join_native_child(is_win, git_root, "repos-v2"),
     drv_is_pion_git_repo_entry,
+    false,
   )
   let s_co = drv_filtered_subdir_stats(
     world,
     drv_join_native_child(is_win, git_root, "checkouts"),
     drv_is_pion_git_checkout_entry,
+    false,
   )
   let s_sp = drv_filtered_subdir_stats(
     world,
     drv_join_native_child(is_win, git_root, "sparse"),
     drv_is_pion_git_checkout_entry,
+    false,
   )
   let s_pins = drv_filtered_subdir_stats(
     world,
     drv_join_native_child(is_win, git_root, "pins"),
     drv_is_pion_git_pin_entry,
+    true,
   )
   let s_trash = drv_filtered_subdir_stats(
     world,
     drv_join_native_child(is_win, git_root, "trash"),
     drv_is_pion_git_trash_entry,
+    false,
   )
   let pf = drv_join_native_child(is_win, git_root, "pins.flock")
   let s_pf = if drv_lstat_kind(pf) == 1 {
@@ -42779,6 +42827,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
     world,
     drv_join_native_child(is_win, git_root, "repos"),
     drv_is_pion_git_repo_entry,
+    false,
   )
   files = files + f1
   bytes = bytes + b1
@@ -42789,6 +42838,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
     world,
     drv_join_native_child(is_win, git_root, "repos-v2"),
     drv_is_pion_git_repo_entry,
+    false,
   )
   files = files + f2
   bytes = bytes + b2
@@ -42799,6 +42849,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
     world,
     drv_join_native_child(is_win, git_root, "checkouts"),
     drv_is_pion_git_checkout_entry,
+    false,
   )
   files = files + f3
   bytes = bytes + b3
@@ -42809,6 +42860,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
     world,
     drv_join_native_child(is_win, git_root, "sparse"),
     drv_is_pion_git_checkout_entry,
+    false,
   )
   files = files + f4
   bytes = bytes + b4
@@ -42819,6 +42871,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
     world,
     drv_join_native_child(is_win, git_root, "pins"),
     drv_is_pion_git_pin_entry,
+    true,
   )
   files = files + f5
   bytes = bytes + b5
@@ -42829,6 +42882,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
     world,
     drv_join_native_child(is_win, git_root, "trash"),
     drv_is_pion_git_trash_entry,
+    false,
   )
   files = files + f6
   bytes = bytes + b6
@@ -42868,7 +42922,12 @@ fn drv_clear_registry_cache_root(world : World, reg_root : String) -> (DrvDirSta
   if rk != 2 {
     return (DrvDirStats::{ files: 0, bytes: 0L }, true)
   }
-  let (files, bytes, ok) = drv_clear_filtered_subdir(world, reg_root, drv_is_pion_registry_entry)
+  let (files, bytes, ok) = drv_clear_filtered_subdir(
+    world,
+    reg_root,
+    drv_is_pion_registry_entry,
+    false,
+  )
   (DrvDirStats::{ files: files, bytes: bytes }, ok)
 }
 

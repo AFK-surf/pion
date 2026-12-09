@@ -873,6 +873,55 @@ d = json.load(open(sys.argv[1]))
 assert d.get("ok") is False and d.get("failed") == 1 and d.get("packages") == ["local_pkg"], d
 PYEOF
 
+# Local package with `[dev-dependencies]` placed under `shared/checkouts/other_tool/app`
+# must still load its dev-dependencies (`helper`), and `pins/team.pin/` (non-Pion subdir)
+# must NOT be counted by `cache stats` or deleted by `cache clear --all` while real Pion
+# `<pid>_<ts>_<seq>.pin` leaf files ARE counted and cleared!
+DEV_HELPER="$SHARED_ROOT/checkouts/other_tool/helper"
+DEV_APP="$SHARED_ROOT/checkouts/other_tool/app"
+mkdir -p "$DEV_HELPER/src" "$DEV_APP/src" "$SHARED_ROOT/pins/team.pin"
+cat > "$DEV_HELPER/pion.toml" <<'EOF'
+[package]
+name = "dev_helper"
+version = "0.1.0"
+EOF
+echo 'pub fn magic() -> Int { 99 }' > "$DEV_HELPER/src/lib.pion"
+cat > "$DEV_APP/pion.toml" <<'EOF'
+[package]
+name = "dev_app"
+version = "0.1.0"
+
+[dev-dependencies]
+dev_helper = { path = "../helper" }
+EOF
+echo 'pub fn ok() -> Int { 1 }' > "$DEV_APP/src/lib.pion"
+printf 'import "dev_helper"\ntest "uses_dev_dep" { debug_assert(dev_helper::magic() == 99, "magic") }\n' > "$DEV_APP/dev_test.pion"
+PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" fetch --json "$DEV_APP" > "$TMP/dev_fetch.json"
+python3 - "$TMP/dev_fetch.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True, d
+by_name = {p["name"]: p["source"] for p in d["packages"]}
+assert by_name == {"dev_app": "path", "dev_helper": "path"}, by_name
+PYEOF
+PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" test --deps --json "$DEV_APP" > "$TMP/dev_test.json"
+python3 - "$TMP/dev_test.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
+PYEOF
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"K" * 37)' "$SHARED_ROOT/pins/team.pin/keep.txt"
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"P" * 19)' "$SHARED_ROOT/pins/1234_5678_9.pin"
+PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache stats --json > "$TMP/pins_stats.json"
+python3 - "$TMP/pins_stats.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["git"]["files"] == 1 and d["git"]["bytes"] == 19, d
+PYEOF
+PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache clear --all --json > "$TMP/pins_clear.json"
+[ -f "$SHARED_ROOT/pins/team.pin/keep.txt" ]
+[ ! -e "$SHARED_ROOT/pins/1234_5678_9.pin" ]
+
 # Shared `PION_GIT_CACHE_DIR` containing ONLY non-Pion user files must report 0 git bytes in
 # `cache stats --json` (consistent with `cache clear --all` leaving them untouched).
 NOTES_GIT="$TMP/notes_only_git"
