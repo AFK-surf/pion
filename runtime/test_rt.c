@@ -41,7 +41,9 @@ static const char *pion_test_tmpdir(void) {
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #include <mach/mach_init.h>
+#include <mach/mach_port.h>
 #include <mach/task.h>
+#include <mach/vm_map.h>
 #endif
 
 #include "pion_rt.h"
@@ -7641,6 +7643,20 @@ static uint64_t pion_test_apple_phys_footprint(void) {
     assert(kr == KERN_SUCCESS);
     return (uint64_t)info.phys_footprint;
 }
+
+static int pion_test_apple_addr_mapped(uintptr_t addr) {
+    vm_address_t region = (vm_address_t)addr;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(
+        mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+        (vm_region_info_t)&info, &count, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    return (kr == KERN_SUCCESS && (vm_address_t)addr >= region &&
+            (vm_address_t)addr < region + size) ? 1 : 0;
+}
 #endif
 
 static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
@@ -7820,6 +7836,66 @@ static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
         PionBytes *hit2 = (PionBytes *)pion_bytes_new(2 * 1024 * 1024);
         assert(hit2->data == ptrs[1]);
         pion_rc_dec(hit2);
+
+        /* Exact 16 MiB payload (e.g. 2048x2048 RGBA8 canvas) must stay mapped in
+         * the LVM cache after free (verified via vm_region_64 before realloc,
+         * avoiding false passes from kernel VA reuse), then reuse and zero it. */
+        pion_rt_trim();
+        PionBytes *b16a = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        uintptr_t p16_addr = (uintptr_t)b16a->data;
+        b16a->data[0] = 0x77;
+        b16a->data[(16 * 1024 * 1024) - 1] = 0x88;
+        pion_rc_dec(b16a);
+        assert(pion_test_apple_addr_mapped(p16_addr) == 1);
+        PionBytes *b16b = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        assert((uintptr_t)b16b->data == p16_addr);
+        assert(b16b->data[0] == 0 && b16b->data[(16 * 1024 * 1024) - 1] == 0);
+        pion_rc_dec(b16b);
+
+        /* Exact 16 MiB String (payload + PionString header + NUL + 16B prefix)
+         * must also stay mapped in g_lvm after free and reuse the same pages
+         * without zero-filling under pion_alloc_uninit. */
+        pion_rt_trim();
+        size_t s16_len = (size_t)16u << 20;
+        PionString *s16a = (PionString *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionString) + s16_len + 1u), PION_TAG_STRING, NULL);
+        s16a->len = (int64_t)s16_len;
+        s16a->data[0] = 'A';
+        s16a->data[s16_len - 1] = 'Z';
+        s16a->data[s16_len] = '\0';
+        uintptr_t ps16_addr = (uintptr_t)s16a;
+        pion_rc_dec(s16a);
+        assert(pion_test_apple_addr_mapped(ps16_addr) == 1);
+        PionString *s16b = (PionString *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionString) + s16_len + 1u), PION_TAG_STRING, NULL);
+        assert((uintptr_t)s16b == ps16_addr);
+        assert(s16b->data[0] == 'A' && s16b->data[s16_len - 1] == 'Z');
+        s16b->len = (int64_t)s16_len;
+        s16b->data[s16_len] = '\0';
+        pion_rc_dec(s16b);
+
+        /* >PION_LVM_SLOT_MAX (16 MiB + 16 KiB payload rounds to 16 MiB + 32 KiB)
+         * must be unmapped immediately on free and never evict a cached slot. */
+        pion_rt_trim();
+        PionBytes *b16_pin = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        uintptr_t p16_pin_addr = (uintptr_t)b16_pin->data;
+        pion_rc_dec(b16_pin);
+        assert(pion_test_apple_addr_mapped(p16_pin_addr) == 1);
+        PionBytes *b16_over = (PionBytes *)pion_bytes_new((16 * 1024 * 1024) + 16384);
+        uintptr_t p16_over_addr = (uintptr_t)b16_over->data;
+        b16_over->data[0] = 0x42;
+        pion_rc_dec(b16_over);
+        assert(pion_test_apple_addr_mapped(p16_over_addr) == 0);
+        for (int i = 0; i < 3; i++) {
+            PionBytes *filler = (PionBytes *)pion_bytes_new((int64_t)(i + 1) * (1024 * 1024));
+            pion_rc_dec(filler);
+        }
+        assert(pion_test_apple_addr_mapped(p16_pin_addr) == 1);
+        PionBytes *b16_hit = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        assert((uintptr_t)b16_hit->data == p16_pin_addr);
+        pion_rc_dec(b16_hit);
+        pion_rt_trim();
+        assert(pion_test_apple_addr_mapped(p16_pin_addr) == 0);
 
         size_t big20 = (size_t)20u << 20;
         PionString *s20 = (PionString *)pion_alloc_uninit(
