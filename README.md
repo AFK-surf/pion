@@ -86,7 +86,7 @@ Toolchains: C Apple clang 21.0.0 (`-O2`, `make -j18`), MoonBit `0.1.20261117` (`
 
 ### 1. Compile Speed & Worktree Cache — 50k LOC / 50 packages (`sh scripts/bench-v2-compile.sh`)
 
-4-layer diamond DAG, 3-run median per phase in a quiet window with fair pre-warmed stdlib/runtime caches; "5-WT" builds 5 independent worktrees with a shared global cache. Best per column in **bold**.
+4-layer diamond DAG, median of 3 consecutive `sh scripts/bench-v2-compile.sh` runs per phase with fair pre-warmed stdlib/runtime caches (run 1 saw higher host load; runs 2–3 ran in a quiet window); "5-WT" builds 5 independent worktrees with a shared global cache.
 
 | Language | Cold (ms) | Leaf Edit (ms) | Core Body (ms) | Core Sig (ms) | 5-WT Total (ms) | 5-WT In-Tree Cache | 5-WT Global Cache |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -111,7 +111,7 @@ Full mode (1 warmup + 5 runs, median; same quiet window on 18 cores); checksums 
 | `mt_log_pipeline_4t` | 39.68 (18.8) | N/A (1T) | 40.63 (18.9) | 40.66 (19.1) | **25.85** (41.8) | 32.73 (19.6) |
 | 3 binaries total (stripped) | **101.1 KB** | 739.5 KB | 493.2 KB | 1.11 MB | 6.83 MB | 218.7 KB |
 
-Strengths: Pion ranks 1st of 6 on `bytecode_vm` (`41.51 ms`, lowest RSS at `2.55 MB`), ranks 2nd of 5 on `mt_log_pipeline_4t` (`32.73 ms`, 17–20% faster than C, Zig, and Rust with the fewest retired instructions `653.4M` and `19.6 MB` RSS — 2.1× less than Go's `41.8 MB`), ranks 2nd of 6 on `mt_log_pipeline_1t` (`46.21 ms`, ahead of Zig, Rust, C, and MoonBit at `18.9 MB` RSS), beats MoonBit and matches Go within 1% on `json_query` (`50.52 ms` vs Go `50.01 ms`, fewer retired instructions `915.5M` than C and Go), and emits `218.7 KB` total stripped across all 3 binaries (second only to C; `hello` stripped: `50.1 KB`, see [`benchmarks/README.md`](benchmarks/README.md)). Weaknesses: Pion trails Go on `mt_log_pipeline` (1T and 4T), trails Rust, Zig, C, and Go on `json_query` (`50.52 ms`, 22% slower than Rust), uses higher peak RSS on `json_query` (`108.5 MB`), and does not perform automatic SIMD vectorization in QBE (explicit `simd_*` primitives are provided instead).
+Strengths: Pion matches Go on `bytecode_vm` (`41.51 ms` vs `42.02 ms`, overlapping min–max ranges, lowest RSS at `2.55 MB`, beating C, Rust, Zig, and MoonBit), ranks 2nd of 5 on `mt_log_pipeline_4t` (`32.73 ms`, 17–20% faster than C, Zig, and Rust with the fewest retired instructions `653.4M` and `19.6 MB` RSS — 2.1× less than Go's `41.8 MB`), matches Zig/Rust/C on `mt_log_pipeline_1t` (`46.21 ms`, overlapping range with Zig `46.69 ms`, beating MoonBit at `18.9 MB` RSS), beats MoonBit and tracks Go within ~1% (`+1.02%`) on `json_query` (`50.52 ms` vs Go `50.01 ms`, fewer retired instructions `915.5M` than C and Go), and emits `218.7 KB` total stripped across all 3 binaries (second only to C; `hello` stripped: `50.1 KB`, see [`benchmarks/README.md`](benchmarks/README.md)). Weaknesses: Pion trails Go on `mt_log_pipeline` (1T and 4T), trails Rust, Zig, C, and Go on `json_query` (`50.52 ms`, 22% slower than Rust), uses higher peak RSS on `json_query` (`108.5 MB`), and does not perform automatic SIMD vectorization in QBE (explicit `simd_*` primitives are provided instead).
 
 ### 3. Agent-in-the-Loop Evaluation (`sh benchmarks/agent_eval/run.sh`)
 
