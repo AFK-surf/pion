@@ -157,12 +157,9 @@ static inline int32_t pion_strip_line4_scalar_core(
             float l = pion_strip_f32_wmin(pion_strip_f32_vmax_precise(ly, ymin[r]), ymax[r]);
             float rv = pion_strip_f32_wmin(pion_strip_f32_vmax_precise(ry, ymin[r]), ymax[r]);
             float h = pion_strip_f32_fabs(rv - l);
-            float a = 0.0f;
-            if (h != 0.0f) {
-                float xr = rv * x_slope + line_px_base_yx;
-                float xl = l * x_slope + line_px_base_yx;
-                a = h * (((xr + xl) * (-0.5f)) + px_rx);
-            }
+            float xr = rv * x_slope + line_px_base_yx;
+            float xl = l * x_slope + line_px_base_yx;
+            float a = h * (((xr + xl) * (-0.5f)) + px_rx);
             dst[r] = dst[r] + (a * sign + acc[r]);
             acc[r] = h * sign + acc[r];
         }
@@ -229,12 +226,11 @@ static inline int32_t pion_strip_line4_neon_core(
     float32x4_t ymin = vmaxq_f32(vdupq_n_f32(top_y), vld1q_f32(r_top_c));
     float32x4_t ymax = vminq_f32(vdupq_n_f32(bot_y), vld1q_f32(r_bot_c));
     uint32x4_t ymin_nan = vmvnq_u32(vceqq_f32(ymin, ymin));
-    float32x4_t v_zero = vdupq_n_f32(0.0f);
     float32x4_t v_xslope = vdupq_n_f32(x_slope);
     float32x4_t v_base = vdupq_n_f32(line_px_base_yx);
     float32x4_t v_nhalf = vdupq_n_f32(-0.5f);
     float32x4_t v_sign = vdupq_n_f32(sign);
-    float32x4_t acc = v_zero;
+    float32x4_t acc = vdupq_n_f32(0.0f);
 
     for (int col = 0; col < 4; col++) {
         float32x4_t ly = vdupq_n_f32(ys[col]);
@@ -249,8 +245,6 @@ static inline int32_t pion_strip_line4_neon_core(
         float32x4_t xr = vaddq_f32(vmulq_f32(r, v_xslope), v_base);
         float32x4_t xl = vaddq_f32(vmulq_f32(l, v_xslope), v_base);
         float32x4_t a = vmulq_f32(h, vaddq_f32(vmulq_f32(vaddq_f32(xr, xl), v_nhalf), px_rx));
-        /* Zero-height lanes (r == l) must contribute +0.0f without 0.0f * Inf -> NaN. */
-        a = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(a), vceqq_f32(h, v_zero)));
         float32x4_t loc_c = vld1q_f32(loc16 + col * 4);
         loc_c = vaddq_f32(loc_c, vaddq_f32(vmulq_f32(a, v_sign), acc));
         vst1q_f32(loc16 + col * 4, loc_c);
@@ -350,7 +344,6 @@ static inline int32_t pion_strip_line4_sse2_core(
     const __m128 r_top = _mm_set_ps(3.0f, 2.0f, 1.0f, 0.0f);
     const __m128 r_bot = _mm_set_ps(4.0f, 3.0f, 2.0f, 1.0f);
     const __m128 sign_mask = _mm_set1_ps(-0.0f);
-    const __m128 v_zero = _mm_setzero_ps();
     float ys[5];
     ys[0] = (0.0f - top_x) * y_slope + top_y;
     ys[1] = (1.0f - top_x) * y_slope + top_y;
@@ -365,7 +358,7 @@ static inline int32_t pion_strip_line4_sse2_core(
     __m128 v_base = _mm_set1_ps(line_px_base_yx);
     __m128 v_nhalf = _mm_set1_ps(-0.5f);
     __m128 v_sign = _mm_set1_ps(sign);
-    __m128 acc = v_zero;
+    __m128 acc = _mm_setzero_ps();
 
     for (int col = 0; col < 4; col++) {
         __m128 ly = _mm_set1_ps(ys[col]);
@@ -382,8 +375,6 @@ static inline int32_t pion_strip_line4_sse2_core(
         __m128 xr = _mm_add_ps(_mm_mul_ps(r, v_xslope), v_base);
         __m128 xl = _mm_add_ps(_mm_mul_ps(l, v_xslope), v_base);
         __m128 a = _mm_mul_ps(h, _mm_add_ps(_mm_mul_ps(_mm_add_ps(xr, xl), v_nhalf), px_rx));
-        /* Zero-height lanes (r == l) must contribute +0.0f without 0.0f * Inf -> NaN. */
-        a = _mm_andnot_ps(_mm_cmpeq_ps(h, v_zero), a);
         __m128 loc_c = _mm_loadu_ps(loc16 + col * 4);
         loc_c = _mm_add_ps(loc_c, _mm_add_ps(_mm_mul_ps(a, v_sign), acc));
         _mm_storeu_ps(loc16 + col * 4, loc_c);

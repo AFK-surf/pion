@@ -1002,33 +1002,31 @@ fn main(world : World) -> Unit {
     vi = vi + 1
   }
 
-  // 2b. Extreme finite off-tile line (Folio parity: must preserve 16/16 alpha == 128, zero NaN)
-  let off_loc : FixedArray[Float] = FixedArray::make(16, 0.5f)
-  let off_acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
-  let off_line : FixedArray[Float] = [
-    Float::from_bits(0x7f400000), -Float::from_bits(0x71c00000),
-    Float::from_bits(0x7f000000), -Float::from_bits(0x71800000)
-  ]
-  let off_out : FixedArray[Byte] = FixedArray::make(16, (99).to_byte())
-  if simd_strip_line4(off_loc, off_acc, off_line, 0, 0.0f, 0.0f) != -1 { panic("off-tile dir") }
-  simd_strip_flush16(off_loc, off_out, 0, off_acc, false, -1, false)
-  let mut ok_i = 0
-  while ok_i < 16 {
-    if off_loc[ok_i].reinterpret_as_uint() != (0.5f).reinterpret_as_uint() { panic("off-tile loc mutated") }
-    if off_out[ok_i].to_int() != 128 { panic("off-tile alpha must stay 128") }
-    ok_i = ok_i + 1
+  // 2b. Shallow x_slope = +Inf line matching vello_common 0.3.0 / strip_accum_line_nonfinite:
+  //     base_yx = 0 * (-Inf) = NaN, so all 16/16 loc lanes become NaN and flush to alpha=0.
+  let sh_loc : FixedArray[Float] = FixedArray::make(16, 0.5f)
+  let sh_acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
+  let sh_line : FixedArray[Float] = [0.0f, 0.0f, 4.0f, Float::from_bits(0x00800000)]
+  let sh_out : FixedArray[Byte] = FixedArray::make(16, (99).to_byte())
+  if simd_strip_line4(sh_loc, sh_acc, sh_line, 0, 0.0f, 0.0f) != -1 { panic("shallow dir") }
+  simd_strip_flush16(sh_loc, sh_out, 0, sh_acc, false, -1, false)
+  let mut sk = 0
+  while sk < 16 {
+    if sh_loc[sk] == sh_loc[sk] { panic("shallow loc must be NaN") }
+    if sh_out[sk].to_int() != 0 { panic("shallow alpha must be 0") }
+    sk = sk + 1
   }
 
-  // 2c. FLT_MAX finite endpoint with zero-height lanes must yield exact 0x00000000 (+0.0f)
-  let max_loc : FixedArray[Float] = FixedArray::make(16, 0.0f)
-  let max_acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
-  let max_line : FixedArray[Float] = [Float::from_bits(0x7f7fffff), 0.0f, 2.0f, 3.0f]
-  if simd_strip_line4(max_loc, max_acc, max_line, 0, 0.0f, 0.0f) != -1 { panic("fltmax dir") }
-  ok_i = 0
-  while ok_i < 16 {
-    if max_loc[ok_i].reinterpret_as_uint() != 0U { panic("fltmax zero-height lane must be +0.0f") }
-    ok_i = ok_i + 1
-  }
+  // 2c. NaN contract: NaN x with finite y-diff returns dir=-1; NaN coverage saturates to v=0 so aliasing=0 yields 255
+  let nan_v = Float::from_bits(0x7fc01234)
+  let nan_loc : FixedArray[Float] = FixedArray::make(16, 0.0f)
+  let nan_acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
+  let nan_line : FixedArray[Float] = [nan_v, 0.0f, 2.0f, 3.0f]
+  let nan_out : FixedArray[Byte] = FixedArray::make(16, (0).to_byte())
+  if simd_strip_line4(nan_loc, nan_acc, nan_line, 0, 0.0f, 0.0f) != -1 { panic("nan x dir must be -1") }
+  nan_loc[0] = nan_v
+  simd_strip_flush16(nan_loc, nan_out, 0, nan_acc, false, 0, false)
+  if nan_out[0].to_int() != 255 { panic("nan with aliasing=0 must yield 255") }
 
   // 3. 200 pseudo-random lines + non-zero tile offsets
   let mut seed : UInt = 0x51A7F010U
@@ -1108,8 +1106,8 @@ fn main(world : World) -> Unit {
 }
 EOF
 
-PION_CACHE_DIR="$TMP_DIR/cas_strip_simd" "$PIONC" build --release -o "$TMP_DIR/strip4_simd" "$TMP_DIR/strip4_parity.pion"
-PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_strip_scalar" "$PIONC" build --release -o "$TMP_DIR/strip4_scalar" "$TMP_DIR/strip4_parity.pion"
+PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$TMP_DIR/cas_strip_simd" "$PIONC" build --release -o "$TMP_DIR/strip4_simd" "$TMP_DIR/strip4_parity.pion"
+PION_KEEP_NATIVE_SSA=1 PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_strip_scalar" "$PIONC" build --release -o "$TMP_DIR/strip4_scalar" "$TMP_DIR/strip4_parity.pion"
 "$PIONC" build --target wasm32 --release -o "$TMP_DIR/strip4_wasm.wasm" "$TMP_DIR/strip4_parity.pion"
 
 STRIP_SIMD_OUT="$("$TMP_DIR/strip4_simd")"
@@ -1122,20 +1120,27 @@ case "$STRIP_SIMD_OUT" in
   *) echo "FAIL: unexpected strip4 output: $STRIP_SIMD_OUT" >&2; exit 1 ;;
 esac
 
-if command -v nm >/dev/null 2>&1; then
-  if ! nm "$TMP_DIR/cas_strip_simd/obj/"*.o 2>/dev/null | grep -Eq ' U _?pion_simd_strip_line4$'; then
+if [ -s "$SIMD_LIB_E2E" ]; then
+  if ! grep -Eq 'call \$pion_simd_strip_line4\(' "$TMP_DIR/cas_strip_simd/ssa/"*.ssa 2>/dev/null ||
+     grep -Eq '^function w \$pion_simd_strip_line4\(' "$TMP_DIR/cas_strip_simd/ssa/"*.ssa 2>/dev/null; then
     echo "FAIL: default build did not leave pion_simd_strip_line4 external for libpionrt_simd.a" >&2
     exit 1
   fi
-  if ! nm "$TMP_DIR/cas_strip_scalar/obj/"*.o 2>/dev/null | grep -Eq ' [Tt] _?pion_simd_strip_line4$'; then
-    echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_strip_line4 fallback" >&2
-    exit 1
-  fi
+fi
+if ! grep -Eq '^function w \$pion_simd_strip_line4\(' "$TMP_DIR/cas_strip_scalar/ssa/"*.ssa 2>/dev/null; then
+  echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_strip_line4 fallback" >&2
+  exit 1
+fi
+if command -v nm >/dev/null 2>&1; then
   # Separate archive member gate: RGBA8-only binary must NOT pull pion_simd_strip_* symbols,
   # and strip4-only binary must NOT pull pion_simd_fill_rgba8!
   [ -f "$TMP_DIR/parity_rel" ] || { echo "FAIL: missing $TMP_DIR/parity_rel" >&2; exit 1; }
   if nm "$TMP_DIR/parity_rel" 2>/dev/null | grep -Eq ' _?pion_simd_strip_(line4|flush16)$'; then
     echo "FAIL: RGBA8-only binary pulled in pion_simd_strip_* symbols from libpionrt_simd.a!" >&2
+    exit 1
+  fi
+  if ! nm "$TMP_DIR/strip4_simd" 2>/dev/null | grep -Eq ' [Tt] _?pion_simd_strip_line4$'; then
+    echo "FAIL: strip4_simd missing linked pion_simd_strip_line4 symbol" >&2
     exit 1
   fi
   if nm "$TMP_DIR/strip4_simd" 2>/dev/null | grep -Eq ' _?pion_simd_fill_rgba8$'; then

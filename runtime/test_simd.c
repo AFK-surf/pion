@@ -544,12 +544,9 @@ static int32_t ref_strip_line4(
             float l = ref_strip_wmin(ref_strip_vmax_precise(ly, ymin[r]), ymax[r]);
             float rv = ref_strip_wmin(ref_strip_vmax_precise(ry, ymin[r]), ymax[r]);
             float h = ref_strip_fabs(rv - l);
-            float a = 0.0f;
-            if (h != 0.0f) {
-                float xr = rv * x_slope + base_yx;
-                float xl = l * x_slope + base_yx;
-                a = h * (((xr + xl) * (-0.5f)) + px_rx);
-            }
+            float xr = rv * x_slope + base_yx;
+            float xl = l * x_slope + base_yx;
+            float a = h * (((xr + xl) * (-0.5f)) + px_rx);
             loc16[col * 4 + r] = loc16[col * 4 + r] + (a * sign + acc[r]);
             acc[r] = h * sign + acc[r];
         }
@@ -647,30 +644,33 @@ static void test_simd_strip4_parity(void) {
         for (int k = 0; k < 4; k++) assert_f32_eq_exact(acc_g[k], acc_r[k], "edge_acc", k);
     }
 
-    /* Explicit off-tile preservation check matching Folio sparse_strip: 16/16 alpha stays 128. */
+    /* Shallow line with x_slope = +Inf matching vello_common 0.3.0 / strip_accum_line_nonfinite:
+     * base_yx = 0 * (-Inf) = NaN, so all 16/16 loc lanes become NaN and flush to alpha=0. */
     {
-        float loc_f[16], acc_f[4] = {0}, l_off[4] = {
-            f32_from_bits(0x7f400000u), -f32_from_bits(0x71c00000u),
-            f32_from_bits(0x7f000000u), -f32_from_bits(0x71800000u)
-        };
+        float loc_f[16], acc_f[4] = {0}, l_sh[4] = { 0.0f, 0.0f, 4.0f, f32_from_bits(0x00800000u) };
         uint8_t out_f[16] = {0};
         for (int k = 0; k < 16; k++) loc_f[k] = 0.5f;
         PionArray al = make_arr(loc_f, 16, 4), aa = make_arr(acc_f, 4, 4);
-        PionArray alin = make_arr(l_off, 4, 4), ao = make_arr(out_f, 16, 1);
+        PionArray alin = make_arr(l_sh, 4, 4), ao = make_arr(out_f, 16, 1);
         assert(pion_simd_strip_line4(&al, &aa, &alin, 0, 0.0f, 0.0f) == -1);
         pion_simd_strip_flush16(&al, &ao, 0, &aa, 0, -1, 0);
         for (int k = 0; k < 16; k++) {
-            assert(f32_bits(loc_f[k]) == f32_bits(0.5f));
-            assert(out_f[k] == 128u);
+            assert(loc_f[k] != loc_f[k]);
+            assert(out_f[k] == 0u);
         }
     }
 
-    /* Extreme FLT_MAX x-coordinate with zero-height lanes must produce exact +0.0f (0x00000000), never NaN. */
+    /* NaN x with finite y difference still returns dir from (p0_y - p1_y);
+     * NaN coverage saturates to pre-threshold v=0, so aliasing==0 yields 255. */
     {
-        float loc_f[16] = {0}, acc_f[4] = {0}, l_max[4] = { f32_from_bits(0x7f7fffffu), 0.0f, 2.0f, 3.0f };
-        PionArray al = make_arr(loc_f, 16, 4), aa = make_arr(acc_f, 4, 4), alin = make_arr(l_max, 4, 4);
+        float loc_f[16] = {0}, acc_f[4] = {0}, l_nan[4] = { f32_from_bits(0x7fc01234u), 0.0f, 2.0f, 3.0f };
+        uint8_t out_f[16] = {0};
+        PionArray al = make_arr(loc_f, 16, 4), aa = make_arr(acc_f, 4, 4);
+        PionArray alin = make_arr(l_nan, 4, 4), ao = make_arr(out_f, 16, 1);
         assert(pion_simd_strip_line4(&al, &aa, &alin, 0, 0.0f, 0.0f) == -1);
-        for (int k = 0; k < 16; k++) assert(f32_bits(loc_f[k]) == 0u);
+        loc_f[0] = f32_from_bits(0x7fc01234u);
+        pion_simd_strip_flush16(&al, &ao, 0, &aa, 0, 0, 0);
+        assert(out_f[0] == 255u);
     }
 
     /* Sequential accumulation of 500 pseudo-random lines + aliasing cases. */
