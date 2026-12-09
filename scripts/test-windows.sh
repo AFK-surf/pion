@@ -575,9 +575,9 @@ bg_start "$TMP_DIR/fs.log" env PION_CACHE_DIR="$TMP_DIR/cas_fs" \
   sh "$ROOT_DIR/std/fs/e2e/run_e2e.sh" "$PIONC"
 FS_PID="$BG_PID"
 
-# Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
-# + core/tls/link_test wave finishes (~15s) so 4-vCPU Windows runners do not
-# simultaneously thrash p98 + p120 + MSVC clang++ (--jobs 2) + core-test + foreground.
+# Keep run_msvc_cstub_job.sh staged here, launched right after the foreground
+# checks finish (~40s) so it overlaps the std/tls e2e + p98/p120 tail instead
+# of thrashing at t=0 or sitting idle waiting on TLS_PID before starting.
 # MSVC INCLUDE/LIB/PATH and VS/Windows Kits variables are discovered directly in
 # Python (~40-450 ms instead of 5-41 s for vcvars64.bat), falling back to
 # vcvars64.bat only if the standard layout is absent.
@@ -1461,8 +1461,18 @@ verify_bench() {
   fi
 }
 
-# Join the fast wave first, then stagger WIN_CSTUB_PAR MSVC alongside the tail
-# of p98/p120 so 4-vCPU Windows runners do not thrash all heavy Clang jobs at t=0.
+# Launch WIN_CSTUB_PAR MSVC and p144 shards as soon as foreground checks finish
+# (overlapping the long std/tls e2e + p98/p120 tail instead of sitting idle for
+# ~34s waiting on TLS_PID before starting them).
+bg_start "$TMP_DIR/msvc_cstub.log" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
+MSVC_CSTUB_PID="$BG_PID"
+if command -v python3 >/dev/null 2>&1; then
+  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0); run unit (0/4) and workspace (1/4) concurrently.
+  bg_start "$TMP_DIR/p144_0.log" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  P144_0_PID="$BG_PID"
+  bg_start "$TMP_DIR/p144_1.log" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  P144_1_PID="$BG_PID"
+fi
 if [ -n "$TLS_PID" ]; then
   bg_finish "std/tls e2e" "$TLS_PID" "$TMP_DIR/tls.log"
   TLS_PID=""
@@ -1475,15 +1485,6 @@ bg_finish "compiler core unit tests" "$CORE_PID" "$TMP_DIR/core_test.log"
 CORE_PID=""
 bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"
 LINK_TEST_PID=""
-bg_start "$TMP_DIR/msvc_cstub.log" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
-MSVC_CSTUB_PID="$BG_PID"
-if command -v python3 >/dev/null 2>&1; then
-  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0); run unit (0/4) and workspace (1/4) concurrently.
-  bg_start "$TMP_DIR/p144_0.log" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-  P144_0_PID="$BG_PID"
-  bg_start "$TMP_DIR/p144_1.log" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-  P144_1_PID="$BG_PID"
-fi
 if [ -n "$FP_ASM_PID" ]; then
   bg_finish "Stage ${FP_A} == Stage ${FP_B} assembly" "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"
   FP_ASM_PID=""
