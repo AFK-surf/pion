@@ -232,7 +232,7 @@ set +e
 E="$("$PIONC" check --json "$BAD")"
 set -e
 expect "$E" '^{"ok":false,"code":"E_STD_UNKNOWN_PACKAGE","error":"' "unknown std package json"
-expect "$E" 'available: http, json' "unknown std lists packages"
+expect "$E" 'available: [a-z, ]*json, [a-z, ]*os, proc' "unknown std lists packages"
 set +e
 E="$("$PIONC" build "$BAD" 2>&1)"
 set -e
@@ -292,7 +292,9 @@ expect "$A3" '"code":"E_STD_UNKNOWN_PACKAGE"' "add --std unknown"
 cmp "$W/add_before" "$ADD/pion.toml" || fail "failed add --std must restore pion.toml"
 DOC="$("$PIONC" doctor --json)"
 expect "$DOC" "\"std\":{\"path\":\"$ROOT_DIR/std\",\"exists\":true,\"packages\":\[" "doctor std"
-expect "$DOC" '"os","proc"' "doctor std packages"
+for P in json os proc tls; do
+  expect "$DOC" "\"packages\":\[[^]]*\"$P\"" "doctor std packages list $P"
+done
 echo "std_bundled 8) add --std, doctor std: OK"
 
 # --- 9) scripts/install.sh prefix: share/pion/std, tls links with its csrc ----
@@ -301,13 +303,24 @@ PIONC="$PIONC" sh "$ROOT_DIR/scripts/install.sh" --prefix "$PREFIX" --no-bootstr
   { cat "$W/install.log" >&2; fail "install.sh"; }
 [ -f "$PREFIX/share/pion/std/tls/csrc/tls_openssl.c" ] || fail "install.sh did not ship std/tls/csrc"
 [ -f "$PREFIX/share/pion/std/tls/pion.toml" ] || fail "install.sh did not ship std/tls/pion.toml"
-if find "$PREFIX/share/pion/std" -name '*_test.pion' -o -name e2e | grep -q .; then
-  fail "install.sh shipped std tests or e2e"
+if find "$PREFIX/share/pion/std" -name '*_test.pion' -o -name '*_test_*' -o -name e2e | grep -q .; then
+  fail "install.sh shipped std tests, test-only C fixtures or e2e"
 fi
+for D in "$ROOT_DIR"/std/*/; do
+  P="$(basename -- "$D")"
+  [ ! -f "$D/pion.toml" ] || [ -f "$PREFIX/share/pion/std/$P/pion.toml" ] || fail "install.sh did not ship std/$P"
+done
 (
   export PATH="$PREFIX/bin:$PATH"
   IFETCH="$(pionc fetch --json "$APP")"
   expect "$IFETCH" "/prefix/share/pion/std/os\",\"source\":\"std\"" "installed prefix resolves share/pion/std"
+  FSAPP="$W/fsapp"
+  mkdir -p "$FSAPP/src"
+  printf '[package]\nname = "fsapp"\nversion = "0.1.0"\n\n[dependencies]\nfs = { std = true }\n' > "$FSAPP/pion.toml"
+  printf 'import "fs"\n\npub fn main(world : World) -> Int {\n  io_println(world, fs::join("a", "b"))\n  0\n}\n' > "$FSAPP/src/main.pion"
+  [ -n "$(ls "$PREFIX/share/pion/std/fs" 2>/dev/null)" ] || fail "install.sh did not ship std/fs"
+  FOUT="$(pionc run --offline "$FSAPP")"
+  case "$FOUT" in a/b|'a\b') ;; *) fail "installed std fs app printed '$FOUT'" ;; esac
   if [ "$HAVE_TLS" = 1 ]; then
     pionc build --offline -o "$W/tls_bin" "$TLSAPP"
     TOUT="$("$W/tls_bin")"

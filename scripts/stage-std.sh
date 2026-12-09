@@ -2,7 +2,8 @@
 # Copy the standard library that `{ std = true }` dependencies resolve in into
 # a toolchain layout: every `std/<pkg>/` holding a `pion.toml`, with its
 # `pion.toml`, sources and native `csrc/`, but without `e2e/` directories,
-# `*_test.pion` files and `.DS_Store`. The destination is replaced, so no stale file survives.
+# `*_test.pion` files, test-only C fixtures (`csrc/*_test_*`, linked only by
+# `[link.test.*]` when the package's own tests run) and `.DS_Store`. The destination is replaced, so no stale file survives.
 #   sh scripts/stage-std.sh <src_std_dir> <dst_dir>   (dst: <prefix>/share/pion/std)
 set -eu
 
@@ -21,7 +22,7 @@ for PKG_DIR in "$SRC"/*/; do
   # The file list goes through a temporary file, not a pipe, so a failing
   # `find` fails the script under `set -e`.
   LIST="$DST/.stage-std.list"
-  (cd "$PKG_DIR" && find . -name e2e -type d -prune -o -type f ! -name '*_test.pion' ! -name '.DS_Store' -print) > "$LIST"
+  (cd "$PKG_DIR" && find . -name e2e -type d -prune -o -type f ! -name '*_test.pion' ! -name '*_test_*' ! -name '.DS_Store' -print) > "$LIST"
   while IFS= read -r REL; do
     REL="${REL#./}"
     mkdir -p "$DST/$PKG/$(dirname -- "$REL")"

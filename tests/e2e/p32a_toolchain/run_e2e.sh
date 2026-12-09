@@ -177,7 +177,7 @@ done
 for F in share/pion/std/os/pion.toml share/pion/std/os/csrc/os_posix.c share/pion/std/tls/csrc/tls_openssl.c share/pion/std/http/http.pion; do
   printf '%s\n' "$ARCHIVE_LIST" | grep -q "/$F\$" || fail "release archive misses $F"
 done
-if printf '%s\n' "$ARCHIVE_LIST" | grep -q '_test\.pion$\|/std/[^/]*/e2e/'; then
+if printf '%s\n' "$ARCHIVE_LIST" | grep -q '_test\.pion$\|_test_[^/]*$\|/std/[^/]*/e2e/'; then
   fail "release archive ships std tests or e2e"
 fi
 
