@@ -3,6 +3,8 @@
 ///| handshakes run in `std/tls/e2e/run_e2e.sh` (client + `tls_wrap_fd`) and
 ///| `run_server_e2e.sh` (server).
 
+import "http"
+
 test "linked TLS backend reports its version" {
   let v = tls_version()
   debug_assert(
@@ -185,7 +187,7 @@ test "TlsConfig default and ALPN validation" {
   debug_assert(c_err.contains("65535"), "C ABI 65536 err: " + c_err)
 }
 
-test "TlsReadResult variants and HTTP framing helper" {
+test "TlsReadResult variants and HTTP framing via HttpFramer" {
   debug_assert(TlsReadResult::Eof != TlsReadResult::Timeout, "eof != timeout")
   debug_assert(TlsReadResult::Woken != TlsReadResult::Timeout, "woken != timeout")
   debug_assert(TlsReadResult::Woken != TlsReadResult::Eof, "woken != eof")
@@ -193,41 +195,64 @@ test "TlsReadResult variants and HTTP framing helper" {
   debug_assert(TlsTextReadResult::Data("hi") == TlsTextReadResult::Data("hi"), "text data eq")
   debug_assert(TlsTextReadResult::Timeout != TlsTextReadResult::Eof, "text timeout != eof")
   debug_assert(TlsTextReadResult::Woken != TlsTextReadResult::Timeout, "text woken != timeout")
-  let cl_head = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"
-  let cl_f = tls_inspect_http_framing(cl_head)
-  debug_assert(cl_f.0 == cl_head.length() + 42 && cl_f.1 == cl_head.length(), "content-length framing")
-  let ch_head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n"
-  let ch_f = tls_inspect_http_framing(ch_head)
-  debug_assert(ch_f.0 == -2 && ch_f.1 == ch_head.length(), "chunked framing")
-  let eof_head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
-  debug_assert(tls_inspect_http_framing(eof_head).0 == -1, "eof framing")
-  let lf_head = "HTTP/1.1 200 OK\ncontent-length: 7\n\n"
-  let lf_f = tls_inspect_http_framing(lf_head)
-  debug_assert(lf_f.0 == lf_head.length() + 7 && lf_f.1 == lf_head.length(), "lf framing")
+
+  // Content-Length response framed incrementally across chunks.
+  let cl_f = http::http_framer_new(false)
+  let cl_head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+  debug_assert(http::http_framer_feed(cl_f, cl_head) == http::HttpFrameStep::NeedMore, "cl head needs body")
+  debug_assert(
+    http::http_framer_feed(cl_f, "helloEXTRA") == http::HttpFrameStep::Complete(cl_head + "hello", "EXTRA"),
+    "cl completes with exact tail",
+  )
+
+  // Unframed response completes on EOF.
+  let eof_f = http::http_framer_new(false)
+  let eof_raw = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbody"
+  debug_assert(http::http_framer_feed(eof_f, eof_raw) == http::HttpFrameStep::NeedMore, "eof framing waits")
+  debug_assert(http::http_framer_finish_eof(eof_f) == http::HttpEof::Complete(eof_raw), "eof finishes unframed")
+
+  // Bare-LF Content-Length response.
+  let lf_f = http::http_framer_new(false)
+  let lf_raw = "HTTP/1.1 200 OK\ncontent-length: 7\n\n1234567"
+  debug_assert(http::http_framer_feed(lf_f, lf_raw) == http::HttpFrameStep::Complete(lf_raw, ""), "lf framing")
 }
 
-test "ChunkedFraming streaming O(N) state machine" {
+test "HttpFramer streaming chunked response" {
   // Body containing blank lines (\r\n\r\n) must NOT prematurely terminate.
+  let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n"
   let wire = "a;ext=1\r\n12\r\n\r\n7890\r\n4\r\nab\n\n\r\n0\r\nX-Tr: 1\r\n\r\n"
-  let st = chunked_framing_new()
+  let full = head + wire
+  let st = http::http_framer_new(false)
   let mut i = 0
   let mut finished_at = -1
-  while i < wire.length() {
-    let r = chunked_framing_feed(st, wire.slice(i, i + 1), 0)
-    if r == 1 {
-      finished_at = i
-      break
+  let mut got = ""
+  while i < full.length() {
+    match http::http_framer_feed(st, full.slice(i, i + 1)) {
+      http::HttpFrameStep::NeedMore => ()
+      http::HttpFrameStep::Complete(raw, tail) => {
+        finished_at = i
+        got = raw
+        debug_assert(tail == "", "1-byte feed has empty tail")
+        break
+      }
+      http::HttpFrameStep::Error(e) => debug_assert(false, "unexpected error at byte " + i.to_string() + ": " + e)
     }
-    debug_assert(r == 0, "unexpected error at byte " + i.to_string())
     i = i + 1
   }
-  debug_assert(finished_at == wire.length() - 1, "must finish on final LF, got " + finished_at.to_string())
+  debug_assert(finished_at == full.length() - 1, "must finish on final LF, got " + finished_at.to_string())
+  debug_assert(got == full, "consumed exact wire length")
+
   // LF-only chunked body.
-  let st_lf = chunked_framing_new()
-  debug_assert(chunked_framing_feed(st_lf, "3\nabc\n0\n\n", 0) == 1, "lf-only chunked")
-  // Malformed chunk size falls back cleanly (-1).
-  let st_bad = chunked_framing_new()
-  debug_assert(chunked_framing_feed(st_bad, "zz\r\n", 0) == -1, "malformed chunk size")
+  let st_lf = http::http_framer_new(false)
+  let lf_msg = "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n3\nabc\n0\n\n"
+  debug_assert(http::http_framer_feed(st_lf, lf_msg) == http::HttpFrameStep::Complete(lf_msg, ""), "lf-only chunked")
+
+  // Malformed chunk size fails immediately with Error.
+  let st_bad = http::http_framer_new(false)
+  match http::http_framer_feed(st_bad, head + "zz\r\n") {
+    http::HttpFrameStep::Error(e) => debug_assert(e.contains("invalid chunk size"), "malformed chunk err: " + e)
+    _ => debug_assert(false, "malformed chunk size must error")
+  }
 }
 
 test "closed TLS handles report closed and guard queries" {
