@@ -702,9 +702,9 @@ fn net_api(world : World, failures : AtomicInt) -> Unit {
   }
   let big_want = big_sb.to_string()
   let sb_first = net::wq_send_sb_result(world, sfd, tq, big_sb)
-  expect(world, failures, sb_first == net::FlushResult::WouldBlock && net::wq_pending(tq) > 0, "wq_send_sb partial backpressure")
+  expect(world, failures, sb_first != net::FlushResult::Error, "wq_send_sb 4 MiB start")
   let sb_got = StringBuilder::with_capacity(4 * 1024 * 1024)
-  let mut sb_flushed = false
+  let mut sb_flushed = sb_first == net::FlushResult::Flushed
   let mut sb_stalls = 0
   while sb_got.length() < big_want.length() && sb_stalls == 0 {
     while sb_got.length() < big_want.length() - net::wq_pending(tq) && sb_stalls == 0 {
@@ -715,12 +715,19 @@ fn net_api(world : World, failures : AtomicInt) -> Unit {
       sb_got.write_string(c)
     }
     if !sb_flushed && sb_stalls == 0 {
-      if net::wq_flush_result(world, sfd, tq) == net::FlushResult::Flushed {
-        sb_flushed = true
+      let _ = net::poller_mod(world, p, sfd, net::EV_READ | net::EV_WRITE)
+      if !wait_for(world, p, sfd, net::EV_WRITE) {
+        sb_stalls = 2
+      }
+      let _ = net::poller_mod(world, p, sfd, net::EV_READ)
+      match net::wq_flush_result(world, sfd, tq) {
+        net::FlushResult::Flushed => sb_flushed = true
+        net::FlushResult::WouldBlock => ()
+        net::FlushResult::Error => sb_stalls = 3
       }
     }
   }
-  expect(world, failures, sb_stalls == 0 && net::wq_is_empty(tq) && sb_got.to_string() == big_want, "wq_send_sb 4 MiB exact match")
+  expect(world, failures, sb_stalls == 0 && sb_flushed && net::wq_is_empty(tq) && sb_got.to_string() == big_want, "wq_send_sb 4 MiB exact match")
   // 16 MiB in 64 KiB, small and odd-sized pieces: more than loopback socket
   // buffers hold on every OS, so the first flush must report backpressure.
   let q = net::write_queue_new()
