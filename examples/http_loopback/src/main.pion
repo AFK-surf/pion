@@ -81,7 +81,133 @@ fn in_process(world : World) -> Int {
       return 9
     }
   }
+  let s_rc = streaming_loopback(world)
+  if s_rc != 0 {
+    return s_rc
+  }
   io_println(world, "http in-process ok")
+  0
+}
+
+fn streaming_loopback(world : World) -> Int {
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  if lfd < 0 {
+    io_eprintln(world, "streaming_loopback listen failed")
+    return 20
+  }
+  let port = tcp_local_port(world, lfd)
+  let ok_cnt = AtomicInt::new(0)
+  let sb_piece = StringBuilder()
+  let mut pi = 0
+  while pi < 4096 {
+    sb_piece.write_byte((65 + (pi % 26)).to_byte())
+    pi = pi + 1
+  }
+  let piece = sb_piece.to_string()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // 1. Pipelined burst with leading blank lines + CL + no-body + chunked.
+      let c1 = tcp_connect(world, "127.0.0.1", port)
+      if c1 >= 0 {
+        let burst = "\r\n\r\nPUT /a HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello" +
+        "GET /b HTTP/1.1\r\n\r\n" +
+        "\r\nPOST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        let _ = tcp_write(world, c1, burst)
+        tcp_close(world, c1)
+      }
+      // 2. Oversized Content-Length rejected upfront with 0 body bytes sent.
+      let c2 = tcp_connect(world, "127.0.0.1", port)
+      if c2 >= 0 {
+        let _ = tcp_write(world, c2, "POST /huge HTTP/1.1\r\nContent-Length: 9000000\r\n\r\n")
+        if tcp_read(world, c2, 64) == "TOO_LARGE" {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        tcp_close(world, c2)
+      }
+      // 3. Malformed chunk rejected immediately without waiting for EOF.
+      let c3 = tcp_connect(world, "127.0.0.1", port)
+      if c3 >= 0 {
+        let _ = tcp_write(world, c3, "POST /bad HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+        if tcp_read(world, c3, 64) == "BAD_CHUNK" {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        tcp_close(world, c3)
+      }
+      // 4. Multi-segment 512 KiB chunked upload (128 x 4 KiB chunks).
+      let c4 = tcp_connect(world, "127.0.0.1", port)
+      if c4 >= 0 {
+        let _ = tcp_write(world, c4, "POST /big HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+        let mut k = 0
+        while k < 128 {
+          let _ = tcp_write(world, c4, "1000\r\n" + piece + "\r\n")
+          k = k + 1
+        }
+        let _ = tcp_write(world, c4, "0\r\n\r\n")
+        if tcp_read(world, c4, 64) == "BIG_524288" {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        tcp_close(world, c4)
+      }
+    })
+
+    let fd1 = tcp_accept(world, lfd)
+    if fd1 >= 0 {
+      let hc1 = http::new_conn(fd1)
+      let r1 = http::conn_read_request(world, hc1)
+      let r2 = http::conn_read_request(world, hc1)
+      let r3 = http::conn_read_request(world, hc1)
+      let r4 = http::conn_read_request(world, hc1)
+      match (r1, r2, r3, r4) {
+        (Ok(Some(a)), Ok(Some(b)), Ok(Some(c)), Ok(None)) =>
+        if a.body == "hello" && b.path == "/b" && c.body == "abc" && http::conn_buffered(hc1) == 0 {
+          let _ = ok_cnt.fetch_add(1)
+        }
+        _ => ()
+      }
+      tcp_close(world, fd1)
+    }
+
+    let fd2 = tcp_accept(world, lfd)
+    if fd2 >= 0 {
+      let hc2 = http::new_conn(fd2)
+      match http::conn_read_request(world, hc2) {
+        Err(e) if e == "request too large" => {
+          let _ = tcp_write(world, fd2, "TOO_LARGE")
+        }
+        _ => ()
+      }
+      tcp_close(world, fd2)
+    }
+
+    let fd3 = tcp_accept(world, lfd)
+    if fd3 >= 0 {
+      let hc3 = http::new_conn(fd3)
+      match http::conn_read_request(world, hc3) {
+        Err(e) if e.contains("invalid chunk size") => {
+          let _ = tcp_write(world, fd3, "BAD_CHUNK")
+        }
+        _ => ()
+      }
+      tcp_close(world, fd3)
+    }
+
+    let fd4 = tcp_accept(world, lfd)
+    if fd4 >= 0 {
+      let hc4 = http::new_conn(fd4)
+      match http::conn_read_request(world, hc4) {
+        Ok(Some(req4)) => {
+          let _ = tcp_write(world, fd4, "BIG_" + req4.body.length().to_string())
+        }
+        _ => ()
+      }
+      tcp_close(world, fd4)
+    }
+  })
+  tcp_close(world, lfd)
+  if ok_cnt.load() != 4 {
+    io_eprintln(world, "streaming_loopback failed: ok_cnt=" + ok_cnt.load().to_string())
+    return 21
+  }
   0
 }
 

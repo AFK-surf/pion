@@ -78,17 +78,31 @@ pub fn status_text_for(status : Int) -> String {
   }
 }
 
+/// Offset of the blank line ending the head (`\r\n\r\n` or `\n\n`) starting at
+/// `from` (absolute offset in `raw`) and its separator length, or `(-1, 0)`.
+fn head_end_from(raw : String, from : Int) -> (Int, Int) {
+  let n = raw.length()
+  let mut i = from
+  while i < n {
+    let c = raw.code_unit_at(i)
+    if c == 13 {
+      if i + 3 < n && raw.code_unit_at(i + 1) == 10 && raw.code_unit_at(i + 2) == 13 &&
+      raw.code_unit_at(i + 3) == 10 {
+        return (i, 4)
+      }
+    } else if c == 10 {
+      if i + 1 < n && raw.code_unit_at(i + 1) == 10 {
+        return (i, 2)
+      }
+    }
+    i = i + 1
+  }
+  (-1, 0)
+}
+
 /// Offset of the blank line ending the head (`\r\n\r\n` or `\n\n`) and its length.
 fn head_end(raw : String) -> (Int, Int) {
-  let crlf = raw.index_of("\r\n\r\n")
-  let lf = raw.index_of("\n\n")
-  if crlf >= 0 && (lf < 0 || crlf <= lf) {
-    (crlf, 4)
-  } else if lf >= 0 {
-    (lf, 2)
-  } else {
-    (-1, 0)
-  }
+  head_end_from(raw, 0)
 }
 
 fn split_head_lines(head : String) -> Array[String] {
@@ -558,9 +572,9 @@ pub fn should_keep_alive(req : HttpRequest) -> Bool {
   }
 }
 
-/// Leading empty lines a client may send between pipelined messages.
-fn skip_blank_lines(buf : String) -> Int {
-  let mut i = 0
+/// Leading empty lines a client may send between pipelined messages, from `from`.
+fn skip_blank_lines_from(buf : String, from : Int) -> Int {
+  let mut i = from
   while i < buf.length() {
     let c = buf.code_unit_at(i)
     if c != 13 && c != 10 {
@@ -571,110 +585,435 @@ fn skip_blank_lines(buf : String) -> Int {
   i
 }
 
-/// Byte length of the first complete message in `buf` (head, then a chunked,
-/// `content-length` or — for requests — empty body), or -1 while incomplete.
-/// Responses without either framing run to the end of the connection (-1). A
-/// malformed head counts as the whole buffer so parsing reports the error.
-fn message_len(buf : String, is_request : Bool) -> Int {
-  let (he, sep) = head_end(buf)
+/// Leading empty lines a client may send between pipelined messages.
+pub fn skip_blank_lines(buf : String) -> Int {
+  skip_blank_lines_from(buf, 0)
+}
+
+/// Incremental O(N) chunked transfer-encoding framing state machine.
+/// States: 0=SIZE_LINE, 1=DATA, 2=DATA_CRLF, 3=TRAILERS, 4=ERROR, 5=DONE.
+pub struct ChunkedFraming {
+  mut state : Int
+  mut size_acc : Int
+  mut has_digit : Bool
+  mut seen_post_ws : Bool
+  mut in_ext : Bool
+  mut rem : Int
+  mut seen_cr : Bool
+  mut trailer_len : Int
+  mut total_body : Int
+  mut consumed : Int
+  mut hex_digits : Int
+}
+
+/// Creates a fresh incremental chunked transfer-encoding framer.
+pub fn chunked_framing_new() -> ChunkedFraming {
+  ChunkedFraming::{
+    state: 0,
+    size_acc: 0,
+    has_digit: false,
+    seen_post_ws: false,
+    in_ext: false,
+    rem: 0,
+    seen_cr: false,
+    trailer_len: 0,
+    total_body: 0,
+    consumed: 0,
+    hex_digits: 0,
+  }
+}
+
+/// Wire bytes consumed from the start of the chunked body so far.
+pub fn chunked_framing_consumed(st : ChunkedFraming) -> Int {
+  st.consumed
+}
+
+/// Feeds `s[from..]` into `st` in O(s.length() - from) time without copying.
+/// Returns `1` when complete (stopping at the exact end of the trailer CRLF so
+/// trailing pipelined bytes remain unconsumed), `0` when more bytes are needed,
+/// `-1` on malformed framing or body > `MAX_MESSAGE_BYTES`.
+pub fn chunked_framing_feed(st : ChunkedFraming, s : String, from : Int) -> Int {
+  let n = s.length()
+  let mut i = from
+  while i < n {
+    if st.state == 5 {
+      return 1
+    }
+    if st.state == 4 {
+      return -1
+    }
+    if st.state == 1 {
+      let avail = n - i
+      let take = if avail < st.rem { avail } else { st.rem }
+      i = i + take
+      st.consumed = st.consumed + take
+      st.rem = st.rem - take
+      if st.rem == 0 {
+        st.state = 2
+        st.seen_cr = false
+      }
+      continue
+    }
+    let c = s.code_unit_at(i)
+    i = i + 1
+    st.consumed = st.consumed + 1
+    if st.state == 0 {
+      if c == 10 {
+        if !st.has_digit {
+          st.state = 4
+          return -1
+        }
+        if st.size_acc == 0 {
+          st.state = 3
+          st.trailer_len = 0
+          st.seen_cr = false
+        } else {
+          st.total_body = st.total_body + st.size_acc
+          if st.total_body > MAX_MESSAGE_BYTES {
+            st.state = 4
+            return -1
+          }
+          st.rem = st.size_acc
+          st.state = 1
+        }
+        continue
+      }
+      if c == 13 || st.in_ext {
+        if c == 13 {
+          st.seen_post_ws = true
+        }
+        continue
+      }
+      if c == 59 {
+        st.in_ext = true
+        continue
+      }
+      if c == 32 || c == 9 {
+        if st.has_digit {
+          st.seen_post_ws = true
+        }
+        continue
+      }
+      if st.seen_post_ws {
+        st.state = 4
+        return -1
+      }
+      let h = hex_nibble(c)
+      if h < 0 || st.hex_digits >= 7 || st.size_acc > MAX_MESSAGE_BYTES {
+        st.state = 4
+        return -1
+      }
+      st.size_acc = st.size_acc * 16 + h
+      st.hex_digits = st.hex_digits + 1
+      st.has_digit = true
+    } else if st.state == 2 {
+      if c == 13 && !st.seen_cr {
+        st.seen_cr = true
+      } else if c == 10 {
+        st.state = 0
+        st.size_acc = 0
+        st.has_digit = false
+        st.seen_post_ws = false
+        st.in_ext = false
+        st.hex_digits = 0
+      } else {
+        st.state = 4
+        return -1
+      }
+    } else if st.state == 3 {
+      if c == 13 && !st.seen_cr {
+        st.seen_cr = true
+      } else if c == 10 {
+        if st.trailer_len == 0 {
+          st.state = 5
+          return 1
+        }
+        st.trailer_len = 0
+        st.seen_cr = false
+      } else {
+        if st.seen_cr {
+          st.trailer_len = st.trailer_len + 1
+          st.seen_cr = false
+        }
+        st.trailer_len = st.trailer_len + 1
+      }
+    }
+  }
+  if st.state == 5 {
+    1
+  } else if st.state == 4 {
+    -1
+  } else {
+    0
+  }
+}
+
+/// Inspects an HTTP head starting at `from` once to return `(expected_end, body_at)`:
+/// - `expected_end >= 0`: exact absolute end offset in `buf` (`Content-Length` or no-body message)
+/// - `expected_end == -2`: `Transfer-Encoding: chunked` body starting at `body_at`
+/// - `expected_end == -1`: unframed response (read until EOF)
+/// - `expected_end == -3`: head separator not yet received
+/// - `expected_end == -4`: malformed head / invalid `Content-Length` (ready to report parse error)
+fn inspect_http_framing_from(buf : String, from : Int, is_request : Bool) -> (Int, Int) {
+  let start = if is_request { skip_blank_lines_from(buf, from) } else { from }
+  let (he, sep) = head_end_from(buf, start)
   if he < 0 {
-    return -1
+    return (-3, start)
   }
   let body_at = he + sep
-  let lines = split_head_lines(buf.slice(0, he))
+  let lines = split_head_lines(buf.slice(start, he))
   let headers = match parse_header_lines(lines) {
     Ok(h) => h
-    Err(_) => return buf.length()
+    Err(_) => return (-4, body_at)
   }
   if !is_request {
     let st = lines[0]
     if st.starts_with("HTTP/1.1 1") || st.starts_with("HTTP/1.0 1") ||
     st.starts_with("HTTP/1.1 204") || st.starts_with("HTTP/1.1 304") {
-      return body_at
+      return (body_at, body_at)
     }
   }
   if is_chunked(headers) {
-    return match decode_chunked(buf.slice(body_at, buf.length())) {
-      Ok(r) => body_at + r.1
-      Err(e) => if e == "incomplete chunked body" { -1 } else { buf.length() }
-    }
+    return (-2, body_at)
   }
   match headers.get("content-length") {
     Some(cl) =>
     match parse_decimal(cl) {
-      Some(n) => if buf.length() - body_at >= n { body_at + n } else { -1 }
-      None => buf.length()
+      Some(n) => (body_at + n, body_at)
+      None => (-4, body_at)
     }
-    None => if is_request { body_at } else { -1 }
+    None => if is_request { (body_at, body_at) } else { (-1, body_at) }
+  }
+}
+
+/// Inspects an HTTP head at offset 0: returns `(expected_len, body_at)` where
+/// `>= 0` is exact total length, `-2` is chunked, `-1` is read-until-EOF,
+/// `-3` is incomplete head, and `-4` is malformed head.
+pub fn inspect_http_framing(buf : String, is_request : Bool) -> (Int, Int) {
+  inspect_http_framing_from(buf, 0, is_request)
+}
+
+/// Absolute end offset of the first complete message in `buf` starting at `from`,
+/// or `-1` while incomplete.
+fn message_end_from(buf : String, from : Int, is_request : Bool) -> Int {
+  let (exp, body_at) = inspect_http_framing_from(buf, from, is_request)
+  if exp == -3 || exp == -1 {
+    return -1
+  }
+  if exp == -4 {
+    return buf.length()
+  }
+  if exp == -2 {
+    let st = chunked_framing_new()
+    let r = chunked_framing_feed(st, buf, body_at)
+    if r == 1 {
+      return body_at + st.consumed
+    } else if r < 0 {
+      return buf.length()
+    } else {
+      return -1
+    }
+  }
+  if buf.length() >= exp {
+    exp
+  } else {
+    -1
   }
 }
 
 /// Length of the first complete request in `buf` (after leading blank lines),
 /// or -1 while more bytes are needed; bytes past it belong to the next request.
 pub fn request_len(buf : String) -> Int {
-  let skip = skip_blank_lines(buf)
-  let n = message_len(buf.slice(skip, buf.length()), true)
-  if n < 0 {
-    -1
-  } else {
-    skip + n
-  }
+  message_end_from(buf, 0, true)
 }
 
 /// Length of the first complete response in `buf`, or -1 while more bytes are
 /// needed (or, without `content-length`/chunking, until the peer closes).
 pub fn response_len(buf : String) -> Int {
-  message_len(buf, false)
+  message_end_from(buf, 0, false)
 }
 
-/// Reads one request from `fd` (head plus `content-length` or chunked body) and parses it.
-pub fn read_http_request(w : World, fd : Int) -> Result[HttpRequest, String] {
+fn http_tail3(s : String) -> String {
+  let n = s.length()
+  if n <= 3 {
+    s
+  } else {
+    s.slice(n - 3, n)
+  }
+}
+
+fn http_has_head_sep(window : String) -> Bool {
+  window.contains("\r\n\r\n") || window.contains("\n\n")
+}
+
+/// Streams one HTTP message from `fd` in O(N) total copies and O(N) framing scans.
+/// Seeds from `seed[seed_off..]` when non-empty and returns `(raw, leftover)`.
+fn stream_http_message(
+  w : World,
+  fd : Int,
+  seed : String,
+  seed_off : Int,
+  is_request : Bool,
+) -> Result[Option[(String, String)], String] {
+  let too_large = if is_request { "request too large" } else { "response too large" }
   let sb = StringBuilder()
-  let mut buf = ""
+  let mut head_done = false
+  let mut expected_end = -1
+  let mut body_at = 0
+  let mut msg_start = 0
+  let mut seen_non_blank = !is_request
+  let mut prev_tail = ""
+  let chunked_st = chunked_framing_new()
+
+  if seed_off < seed.length() {
+    let init = if seed_off == 0 { seed } else { seed.slice(seed_off, seed.length()) }
+    sb.write_string(init)
+    if sb.length() > MAX_MESSAGE_BYTES {
+      return Err(too_large)
+    }
+    let start = if is_request { skip_blank_lines_from(init, 0) } else { 0 }
+    if start < init.length() {
+      seen_non_blank = true
+      let (exp, ba) = inspect_http_framing_from(init, start, is_request)
+      if exp != -3 {
+        head_done = true
+        msg_start = start
+        body_at = ba
+        expected_end = exp
+        if exp == -4 {
+          return Ok(Some((init.slice(start, init.length()), "")))
+        }
+        if exp >= 0 {
+          if exp - start > MAX_MESSAGE_BYTES {
+            return Err(too_large)
+          }
+          if init.length() >= exp {
+            let tail = if exp < init.length() { init.slice(exp, init.length()) } else { "" }
+            return Ok(Some((init.slice(start, exp), tail)))
+          }
+        } else if exp == -2 {
+          let cf = chunked_framing_feed(chunked_st, init, ba)
+          if cf == 1 {
+            let end = ba + chunked_st.consumed
+            let tail = if end < init.length() { init.slice(end, init.length()) } else { "" }
+            return Ok(Some((init.slice(start, end), tail)))
+          } else if cf < 0 {
+            return Ok(Some((init.slice(start, init.length()), "")))
+          }
+        }
+      } else {
+        prev_tail = http_tail3(init.slice(start, init.length()))
+      }
+    }
+  }
+
   while true {
     let chunk = tcp_read(w, fd, 65536)
     if chunk.length() == 0 {
       break
     }
     sb.write_string(chunk)
-    buf = sb.to_string()
-    if buf.length() > MAX_MESSAGE_BYTES {
-      return Err("request too large")
+    if sb.length() > MAX_MESSAGE_BYTES {
+      return Err(too_large)
     }
-    if request_len(buf) >= 0 {
-      break
+    if !head_done {
+      let scan = if !seen_non_blank {
+        let nb = skip_blank_lines_from(chunk, 0)
+        if nb < chunk.length() {
+          seen_non_blank = true
+          if nb == 0 { chunk } else { chunk.slice(nb, chunk.length()) }
+        } else {
+          ""
+        }
+      } else {
+        chunk
+      }
+      if scan.length() > 0 {
+        let window = if prev_tail.length() > 0 { prev_tail + scan } else { scan }
+        prev_tail = http_tail3(window)
+        if http_has_head_sep(window) {
+          let buf = sb.to_string()
+          let start = if is_request { skip_blank_lines_from(buf, 0) } else { 0 }
+          let (exp, ba) = inspect_http_framing_from(buf, start, is_request)
+          if exp != -3 {
+            head_done = true
+            prev_tail = ""
+            msg_start = start
+            body_at = ba
+            expected_end = exp
+            if exp == -4 {
+              return Ok(Some((buf.slice(start, buf.length()), "")))
+            }
+            if exp >= 0 {
+              if exp - start > MAX_MESSAGE_BYTES {
+                return Err(too_large)
+              }
+              if buf.length() >= exp {
+                let tail = if exp < buf.length() { buf.slice(exp, buf.length()) } else { "" }
+                return Ok(Some((buf.slice(start, exp), tail)))
+              }
+            } else if exp == -2 {
+              let cf = chunked_framing_feed(chunked_st, buf, ba)
+              if cf == 1 {
+                let end = ba + chunked_st.consumed
+                let tail = if end < buf.length() { buf.slice(end, buf.length()) } else { "" }
+                return Ok(Some((buf.slice(start, end), tail)))
+              } else if cf < 0 {
+                return Ok(Some((buf.slice(start, buf.length()), "")))
+              }
+            }
+          }
+        }
+      }
+    } else if expected_end >= 0 {
+      if sb.length() >= expected_end {
+        let buf = sb.to_string()
+        let tail = if expected_end < buf.length() { buf.slice(expected_end, buf.length()) } else { "" }
+        return Ok(Some((buf.slice(msg_start, expected_end), tail)))
+      }
+    } else if expected_end == -2 {
+      let cf = chunked_framing_feed(chunked_st, chunk, 0)
+      if cf == 1 {
+        let buf = sb.to_string()
+        let end = body_at + chunked_st.consumed
+        let tail = if end < buf.length() { buf.slice(end, buf.length()) } else { "" }
+        return Ok(Some((buf.slice(msg_start, end), tail)))
+      } else if cf < 0 {
+        let buf = sb.to_string()
+        return Ok(Some((buf.slice(msg_start, buf.length()), "")))
+      }
     }
   }
-  if buf.length() == 0 {
-    return Err("connection closed before request")
+
+  if sb.length() == 0 {
+    return Ok(None)
   }
-  parse_request(buf)
+  let buf = sb.to_string()
+  if is_request {
+    let start = skip_blank_lines_from(buf, 0)
+    if start == buf.length() {
+      return Ok(None)
+    }
+    return Ok(Some((buf.slice(start, buf.length()), "")))
+  }
+  Ok(Some((buf, "")))
+}
+
+/// Reads one request from `fd` (head plus `content-length` or chunked body) and parses it.
+pub fn read_http_request(w : World, fd : Int) -> Result[HttpRequest, String] {
+  match stream_http_message(w, fd, "", 0, true)? {
+    Some(pair) => parse_request(pair.0)
+    None => Err("connection closed before request")
+  }
 }
 
 /// Reads one response from `fd`: up to its `content-length` or last chunk, or
 /// until the server closes when neither is given.
 pub fn read_http_response(w : World, fd : Int) -> Result[HttpResponse, String] {
-  let sb = StringBuilder()
-  let mut buf = ""
-  while true {
-    let chunk = tcp_read(w, fd, 65536)
-    if chunk.length() == 0 {
-      break
-    }
-    sb.write_string(chunk)
-    buf = sb.to_string()
-    if buf.length() > MAX_MESSAGE_BYTES {
-      return Err("response too large")
-    }
-    if response_len(buf) >= 0 {
-      break
-    }
+  match stream_http_message(w, fd, "", 0, false)? {
+    Some(pair) => parse_response(pair.0)
+    None => Err("connection closed before response")
   }
-  if buf.length() == 0 {
-    return Err("connection closed before response")
-  }
-  let n = response_len(buf)
-  parse_response(if n >= 0 { buf.slice(0, n) } else { buf })
 }
 
 /// Writes `resp` to `fd` with `Connection: close`; true when every byte was sent.
@@ -695,70 +1034,85 @@ pub fn write_http_response_ka(w : World, fd : Int, resp : HttpResponse, keep_ali
 pub struct HttpConn {
   pub fd : Int
   mut buf : String
+  mut off : Int
 }
 
 /// Wraps an accepted or connected socket.
 pub fn new_conn(fd : Int) -> HttpConn {
-  HttpConn::{ fd: fd, buf: "" }
+  HttpConn::{ fd: fd, buf: "", off: 0 }
 }
 
 /// Bytes received but not yet consumed by a read.
 pub fn conn_buffered(conn : HttpConn) -> Int {
-  conn.buf.length()
+  conn.buf.length() - conn.off
+}
+
+fn conn_advance(conn : HttpConn, next_off : Int) -> Unit {
+  if next_off >= conn.buf.length() {
+    conn.buf = ""
+    conn.off = 0
+  } else if next_off >= 65536 {
+    conn.buf = conn.buf.slice(next_off, conn.buf.length())
+    conn.off = 0
+  } else {
+    conn.off = next_off
+  }
 }
 
 /// Next request on the connection: `Ok(None)` when the peer closed cleanly
 /// between requests, `Err` for a malformed, oversized or truncated request.
 pub fn conn_read_request(w : World, conn : HttpConn) -> Result[Option[HttpRequest], String] {
-  while true {
-    let n = request_len(conn.buf)
-    if n >= 0 {
-      let raw = conn.buf.slice(skip_blank_lines(conn.buf), n)
-      conn.buf = conn.buf.slice(n, conn.buf.length())
+  if conn.off < conn.buf.length() {
+    let end = message_end_from(conn.buf, conn.off, true)
+    if end >= 0 {
+      let start = skip_blank_lines_from(conn.buf, conn.off)
+      let raw = conn.buf.slice(start, end)
+      conn_advance(conn, end)
       let req = parse_request(raw)?
       return Ok(Some(req))
     }
-    if conn.buf.length() > MAX_MESSAGE_BYTES {
-      return Err("request too large")
-    }
-    let chunk = tcp_read(w, conn.fd, 65536)
-    if chunk.length() == 0 {
-      if skip_blank_lines(conn.buf) == conn.buf.length() {
-        conn.buf = ""
-        return Ok(None)
-      }
-      return Err("connection closed mid-request")
-    }
-    conn.buf = conn.buf + chunk
   }
-  Ok(None)
+  let seed = conn.buf
+  let seed_off = conn.off
+  conn.buf = ""
+  conn.off = 0
+  match stream_http_message(w, conn.fd, seed, seed_off, true)? {
+    None => Ok(None)
+    Some(pair) => {
+      conn.buf = pair.1
+      conn.off = 0
+      if pair.1.length() == 0 && request_len(pair.0) < 0 {
+        return Err("connection closed mid-request")
+      }
+      let req = parse_request(pair.0)?
+      Ok(Some(req))
+    }
+  }
 }
 
 /// Next response on the connection (a response without `content-length` or
 /// chunking runs until the server closes).
 pub fn conn_read_response(w : World, conn : HttpConn) -> Result[HttpResponse, String] {
-  while true {
-    let n = response_len(conn.buf)
-    if n >= 0 {
-      let raw = conn.buf.slice(0, n)
-      conn.buf = conn.buf.slice(n, conn.buf.length())
+  if conn.off < conn.buf.length() {
+    let end = message_end_from(conn.buf, conn.off, false)
+    if end >= 0 {
+      let raw = conn.buf.slice(conn.off, end)
+      conn_advance(conn, end)
       return parse_response(raw)
     }
-    if conn.buf.length() > MAX_MESSAGE_BYTES {
-      return Err("response too large")
-    }
-    let chunk = tcp_read(w, conn.fd, 65536)
-    if chunk.length() == 0 {
-      if conn.buf.length() == 0 {
-        return Err("connection closed before response")
-      }
-      let raw = conn.buf
-      conn.buf = ""
-      return parse_response(raw)
-    }
-    conn.buf = conn.buf + chunk
   }
-  Err("unreachable")
+  let seed = conn.buf
+  let seed_off = conn.off
+  conn.buf = ""
+  conn.off = 0
+  match stream_http_message(w, conn.fd, seed, seed_off, false)? {
+    None => Err("connection closed before response")
+    Some(pair) => {
+      conn.buf = pair.1
+      conn.off = 0
+      parse_response(pair.0)
+    }
+  }
 }
 
 /// Serializes a request with `Host`, `Content-Length` and `Connection: keep-alive`
