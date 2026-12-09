@@ -1,0 +1,1013 @@
+///| std/fs: filesystem APIs for CLIs beyond the `World` built-ins — streaming
+///| file handles (`File`) with `Int64` offsets, a buffered line reader,
+///| structured `stat`/`lstat`, single-level and recursive directory removal
+///| (symlinks never followed), sorted typed directory listings, a lazy
+///| recursive walker, file copy, temporary files/directories, path
+///| canonicalization and inter-process file locks. `libpionrt.a` `+0 B`: the C
+///| glue in `csrc/` is linked only into programs that import `fs`. Every API
+///| that touches the filesystem takes `World`.
+
+extern "C" fn c_fs_is_windows() -> Int = "pion_fs_std_is_windows"
+
+extern "C" fn c_fs_open(path : Ptr, len : Int, flags : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_open"
+
+extern "C" fn c_fs_read(h : Int64, buf : Ptr, max_bytes : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_read"
+
+extern "C" fn c_fs_write_all(h : Int64, buf : Ptr, len : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_write_all"
+
+extern "C" fn c_fs_seek(h : Int64, off : Int64, whence : Int, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_seek"
+
+extern "C" fn c_fs_sync(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_sync"
+
+extern "C" fn c_fs_close(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_close"
+
+extern "C" fn c_fs_set_len(h : Int64, size : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_set_len"
+
+extern "C" fn c_fs_stat(path : Ptr, len : Int, follow : Int, out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_stat"
+
+extern "C" fn c_fs_fstat(h : Int64, out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_fstat"
+
+extern "C" fn c_fs_mkdir(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_mkdir"
+
+extern "C" fn c_fs_rmdir(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_rmdir"
+
+extern "C" fn c_fs_unlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlink"
+
+extern "C" fn c_fs_remove_all(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_remove_all"
+
+extern "C" fn c_fs_read_dir(path : Ptr, len : Int, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_read_dir"
+
+extern "C" fn c_fs_copy_file(
+  src : Ptr,
+  src_len : Int,
+  dst : Ptr,
+  dst_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int64 = "pion_fs_std_copy_file"
+
+extern "C" fn c_fs_temp_dir() -> Ptr = "pion_fs_std_temp_dir"
+
+extern "C" fn c_fs_random() -> Int64 = "pion_fs_std_random"
+
+extern "C" fn c_fs_canonicalize(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_canonicalize"
+
+extern "C" fn c_fs_rename_exchange(
+  a : Ptr,
+  a_len : Int,
+  b : Ptr,
+  b_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_rename_exchange"
+
+extern "C" fn c_fs_symlink(
+  target : Ptr,
+  target_len : Int,
+  link : Ptr,
+  link_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_symlink"
+
+extern "C" fn c_fs_lock(h : Int64, shared : Int, nonblock : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock"
+
+extern "C" fn c_fs_unlock(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock"
+
+let ERR_BUF_CAP : Int = 512
+
+let O_READ : Int = 1
+
+let O_WRITE : Int = 2
+
+let O_APPEND : Int = 4
+
+let O_TRUNC : Int = 8
+
+let O_CREATE : Int = 16
+
+let O_CREATE_NEW : Int = 32
+
+/// Default permission bits of new files (`0o666`, narrowed by the umask).
+pub let MODE_FILE : Int = 438
+
+/// Default permission bits of new directories (`0o777`, narrowed by the umask).
+pub let MODE_DIR : Int = 511
+
+/// Size of the chunks `LineReader` and `copy`-style loops read (64 KiB).
+pub let CHUNK : Int = 65536
+
+/// What a path names, without following a final symbolic link for `lstat`,
+/// `read_dir` and the walker.
+pub enum FileKind {
+  File
+  Dir
+  Symlink
+  Other
+}
+
+/// Structured metadata (`stat` / `lstat` / `file_metadata`).
+/// `mode` holds the POSIX permission bits (`& 0o7777`); Windows synthesizes
+/// `0o444` (read-only) / `0o666`, plus `0o111` for directories.
+/// `readonly`: no write bit at all (POSIX) / `FILE_ATTRIBUTE_READONLY`.
+/// `is_exec`: a regular file with an execute bit (POSIX) or a `.exe` / `.com`
+/// / `.bat` / `.cmd` name (Windows). `dev` / `ino` identify the file
+/// (`st_dev` / `st_ino`; Windows volume serial number / file index, `0` when
+/// only directory data was available).
+pub struct Metadata {
+  pub kind : FileKind
+  pub size : Int64
+  pub mode : Int
+  pub mtime_ms : Int64
+  pub readonly : Bool
+  pub is_exec : Bool
+  pub dev : Int64
+  pub ino : Int64
+}
+
+/// How `open` opens a file (Rust `OpenOptions`). Start from `open_options()`
+/// (read-only) and set fields. `append` writes always go to the end;
+/// `create` / `truncate` / `create_new` need `write` or `append`;
+/// `create_new` fails when anything exists at the path (`O_EXCL` /
+/// `CREATE_NEW`, symlinks included); `mode` applies only when a file is
+/// created (POSIX permission bits under the umask; on Windows a mode without
+/// `0o200` creates a read-only file).
+pub struct OpenOptions {
+  pub read : Bool
+  pub write : Bool
+  pub append : Bool
+  pub truncate : Bool
+  pub create : Bool
+  pub create_new : Bool
+  pub mode : Int
+}
+
+/// Read-only options, `mode = MODE_FILE`.
+pub fn open_options() -> OpenOptions {
+  OpenOptions::{
+    read: true,
+    write: false,
+    append: false,
+    truncate: false,
+    create: false,
+    create_new: false,
+    mode: MODE_FILE,
+  }
+}
+
+/// An open file (POSIX descriptor / Windows `HANDLE`, close-on-exec / not
+/// inheritable). Copies of a `File` share the one handle; `close` is
+/// idempotent across all of them. `path` is the path it was opened with.
+pub struct File {
+  mut handle : Int64
+  pub path : String
+}
+
+/// One `read` result: data, or end of file (an empty `Data` never occurs).
+pub enum ReadChunk {
+  Data(Bytes)
+  Eof
+}
+
+/// Origin of a `seek`.
+pub enum Whence {
+  Start
+  Current
+  End
+}
+
+/// One `read_dir` entry: its name and its kind without following a symlink.
+pub struct DirEntry {
+  pub name : String
+  pub kind : FileKind
+}
+
+fn ok_unit(rc : Int, err_buf : Ptr) -> Result[Unit, String] {
+  if rc == 0 {
+    ptr_free(err_buf)
+    Ok(())
+  } else {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(err_buf)
+    Err(msg)
+  }
+}
+
+fn take_err(err_buf : Ptr) -> String {
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  msg
+}
+
+fn new_err_buf() -> Ptr {
+  ptr_alloc(ERR_BUF_CAP.to_int64())
+}
+
+/// `true` when compiled for Windows.
+pub fn is_windows() -> Bool {
+  c_fs_is_windows() != 0
+}
+
+// ---- path naming ----------------------------------------------------------
+
+fn is_sep(c : Int) -> Bool {
+  c == 47 || (is_windows() && c == 92)
+}
+
+/// The path that names the entry itself: trailing separators removed (a
+/// trailing `/` would make the OS resolve a final symlink and act on its
+/// target), roots kept (`/`; Windows `\`, `X:\`). Every API that acts on a
+/// name without following it goes through here.
+fn entry_path(path : String) -> String {
+  let b = path.to_bytes()
+  let mut end = b.length()
+  while end > 1 && is_sep(b[end - 1].to_int()) {
+    end = end - 1
+  }
+  if end == b.length() {
+    return path
+  }
+  // Keep the separator of a Windows drive root (`C:\`, `\\?\C:\`).
+  if is_windows() && end >= 2 && b[end - 1].to_int() == 58 && (end == 2 || is_sep(b[end - 3].to_int())) {
+    end = end + 1
+  }
+  b.view(0, end).to_string()
+}
+
+/// Whether `p` (already `entry_path`) is a filesystem root: `/`; Windows
+/// `\`, `/`, `X:`, `X:\` (also behind `\\?\`).
+fn is_root_path(p : String) -> Bool {
+  let mut s = p
+  if is_windows() {
+    if s.starts_with("\\\\?\\") {
+      s = s.view(4, s.length()).to_string()
+    }
+    let b = s.to_bytes()
+    if b.length() >= 2 && b.length() <= 3 && b[1].to_int() == 58 && (b.length() == 2 || is_sep(b[2].to_int())) {
+      return true
+    }
+  }
+  let b = s.to_bytes()
+  b.length() == 1 && is_sep(b[0].to_int())
+}
+
+/// The last component of `p` (already `entry_path`); `\` separates only on
+/// Windows, so a POSIX name like `foo\.` is one ordinary component.
+fn last_component(p : String) -> String {
+  let b = p.to_bytes()
+  let mut start = b.length()
+  while start > 0 && !is_sep(b[start - 1].to_int()) {
+    start = start - 1
+  }
+  b.view(start, b.length()).to_string()
+}
+
+// ---- file handles ---------------------------------------------------------
+
+/// Opens `path` as `opts` says. `Err` for an empty path, an embedded NUL,
+/// invalid option combinations (`truncate`, `create` or `create_new` without
+/// `write`/`append`; `truncate` with `append`; neither `read`, `write` nor
+/// `append`) and OS failures (the message carries the OS text).
+pub fn open(w : World, path : String, opts : OpenOptions) -> Result[File, String] {
+  let _ = w
+  open_impl(path, opts)
+}
+
+fn open_flags(opts : OpenOptions) -> Result[Int, String] {
+  let writes = opts.write || opts.append
+  if !opts.read && !writes {
+    return Err("open: one of read, write or append is required")
+  }
+  if (opts.truncate || opts.create || opts.create_new) && !writes {
+    return Err("open: truncate, create and create_new need write or append")
+  }
+  if opts.truncate && opts.append {
+    return Err("open: truncate and append cannot be combined")
+  }
+  let mut f = 0
+  if opts.read {
+    f = f | O_READ
+  }
+  if opts.write {
+    f = f | O_WRITE
+  }
+  if opts.append {
+    f = f | O_APPEND
+  }
+  if opts.truncate {
+    f = f | O_TRUNC
+  }
+  if opts.create {
+    f = f | O_CREATE
+  }
+  if opts.create_new {
+    f = f | O_CREATE_NEW
+  }
+  Ok(f)
+}
+
+fn open_impl(path : String, opts : OpenOptions) -> Result[File, String] {
+  match open_flags(opts) {
+    Ok(flags) => open_raw(path, flags, opts.mode)
+    Err(e) => Err(e)
+  }
+}
+
+/// Handle >= 0, or `Err`; `-2` (exists) folds into `Err` here.
+fn open_raw(path : String, flags : Int, mode : Int) -> Result[File, String] {
+  let err_buf = new_err_buf()
+  let h = c_fs_open(path.as_cstr(), path.length(), flags, mode, err_buf, ERR_BUF_CAP)
+  if h < 0L {
+    return Err(take_err(err_buf) + ": " + path)
+  }
+  ptr_free(err_buf)
+  Ok(File::{ handle: h, path })
+}
+
+/// Opens an existing file for reading.
+pub fn open_read(w : World, path : String) -> Result[File, String] {
+  let _ = w
+  open_raw(path, O_READ, MODE_FILE)
+}
+
+/// Creates or truncates `path` for writing (Go `os.Create`, mode `MODE_FILE`).
+pub fn create(w : World, path : String) -> Result[File, String] {
+  let _ = w
+  open_raw(path, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE)
+}
+
+/// Opens `path` for appending, creating it if missing (logs): every write
+/// lands at the current end of file (`O_APPEND` / `FILE_APPEND_DATA`), even
+/// with other writers.
+pub fn open_append(w : World, path : String) -> Result[File, String] {
+  let _ = w
+  open_raw(path, O_APPEND | O_CREATE, MODE_FILE)
+}
+
+/// Reads up to `max_bytes` (> 0) bytes at the current offset: `Data` with
+/// 1..`max_bytes` bytes, or `Eof` (a pipe whose writer closed is also `Eof`).
+pub fn read(w : World, f : File, max_bytes : Int) -> Result[ReadChunk, String] {
+  let _ = w
+  read_impl(f, max_bytes)
+}
+
+fn read_impl(f : File, max_bytes : Int) -> Result[ReadChunk, String] {
+  if max_bytes <= 0 {
+    return Err("read: max_bytes must be > 0")
+  }
+  // Read straight into the result's buffer: a full read is returned as is;
+  // a short one is cut to `n` with one copy (`Bytes` cannot shrink in place).
+  let buf = Bytes::new(max_bytes)
+  let err_buf = new_err_buf()
+  let n = c_fs_read(f.handle, bytes_data_ptr(buf), max_bytes, err_buf, ERR_BUF_CAP)
+  if n < 0 {
+    return Err(take_err(err_buf))
+  }
+  ptr_free(err_buf)
+  if n == 0 {
+    Ok(ReadChunk::Eof)
+  } else if n == max_bytes {
+    Ok(ReadChunk::Data(buf))
+  } else {
+    Ok(ReadChunk::Data(buf.slice(0, n)))
+  }
+}
+
+/// Writes all of `data` (looping over short writes; one that cannot progress
+/// is `Err`).
+pub fn write_all(w : World, f : File, data : Bytes) -> Result[Unit, String] {
+  let _ = w
+  write_all_impl(f, data)
+}
+
+fn write_all_impl(f : File, data : Bytes) -> Result[Unit, String] {
+  let len = data.length()
+  if len == 0 {
+    if f.handle < 0L {
+      return Err("write: file is closed")
+    }
+    return Ok(())
+  }
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_write_all(f.handle, bytes_data_ptr(data), len.to_int64(), err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Writes the UTF-8 bytes of `s` (see `write_all`).
+pub fn write_str(w : World, f : File, s : String) -> Result[Unit, String] {
+  let _ = w
+  write_str_impl(f, s)
+}
+
+fn write_str_impl(f : File, s : String) -> Result[Unit, String] {
+  let len = s.length()
+  if len == 0 {
+    if f.handle < 0L {
+      return Err("write: file is closed")
+    }
+    return Ok(())
+  }
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_write_all(f.handle, s.as_cstr(), len.to_int64(), err_buf, ERR_BUF_CAP), err_buf)
+}
+
+fn whence_code(wh : Whence) -> Int {
+  match wh {
+    Start => 0
+    Current => 1
+    End => 2
+  }
+}
+
+/// Moves the offset (`lseek` / `SetFilePointerEx`, full `Int64` range, so
+/// offsets past 4 GiB work) and returns the new absolute offset. Seeking past
+/// the end is allowed (a later write leaves a hole); a negative result is `Err`.
+pub fn seek(w : World, f : File, offset : Int64, whence : Whence) -> Result[Int64, String] {
+  let _ = w
+  seek_impl(f, offset, whence)
+}
+
+fn seek_impl(f : File, offset : Int64, whence : Whence) -> Result[Int64, String] {
+  let err_buf = new_err_buf()
+  let r = c_fs_seek(f.handle, offset, whence_code(whence), err_buf, ERR_BUF_CAP)
+  if r < 0L {
+    return Err(take_err(err_buf))
+  }
+  ptr_free(err_buf)
+  Ok(r)
+}
+
+/// The current offset (`seek(w, f, 0L, Current)`).
+pub fn tell(w : World, f : File) -> Result[Int64, String] {
+  let _ = w
+  seek_impl(f, 0L, Whence::Current)
+}
+
+/// Truncates or extends the file to `size` bytes (`ftruncate` /
+/// `SetFileInformationByHandle(FileEndOfFileInfo)`); the offset is unchanged.
+pub fn set_len(w : World, f : File, size : Int64) -> Result[Unit, String] {
+  let _ = w
+  set_len_impl(f, size)
+}
+
+fn set_len_impl(f : File, size : Int64) -> Result[Unit, String] {
+  if size < 0L {
+    return Err("set_len: size must be >= 0")
+  }
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_set_len(f.handle, size, err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Flushes the file's data and metadata to the device (`fsync` /
+/// `FlushFileBuffers`).
+pub fn sync(w : World, f : File) -> Result[Unit, String] {
+  let _ = w
+  sync_impl(f)
+}
+
+fn sync_impl(f : File) -> Result[Unit, String] {
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_sync(f.handle, err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Closes the handle (releasing any lock it holds). Idempotent: closing a
+/// closed `File` (or a copy of one) is `Ok`. Later calls on it are `Err`.
+pub fn close(w : World, f : File) -> Result[Unit, String] {
+  let _ = w
+  close_impl(f)
+}
+
+fn close_impl(f : File) -> Result[Unit, String] {
+  let h = f.handle
+  if h < 0L {
+    return Ok(())
+  }
+  f.handle = -1L
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_close(h, err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Whether `close` has been called on this `File` (or a copy).
+pub fn is_closed(f : File) -> Bool {
+  f.handle < 0L
+}
+
+// ---- metadata -------------------------------------------------------------
+
+fn kind_of(code : Int) -> FileKind {
+  if code == 0 {
+    FileKind::File
+  } else if code == 1 {
+    FileKind::Dir
+  } else if code == 2 {
+    FileKind::Symlink
+  } else {
+    FileKind::Other
+  }
+}
+
+fn lower_ascii(s : String) -> String {
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      b[i] = (c + 32).to_byte()
+    }
+    i = i + 1
+  }
+  b.to_string()
+}
+
+fn win_exec_name(path : String) -> Bool {
+  let p = lower_ascii(path)
+  p.ends_with(".exe") || p.ends_with(".com") || p.ends_with(".bat") || p.ends_with(".cmd")
+}
+
+fn meta_from(out : Ptr, path : String) -> Metadata {
+  let kind = kind_of(ptr_read_i64(out, 0L).to_int())
+  let mode = ptr_read_i64(out, 16L).to_int()
+  let is_file = match kind {
+    File => true
+    _ => false
+  }
+  let exec = if is_windows() { is_file && win_exec_name(path) } else { is_file && (mode & 73) != 0 }
+  Metadata::{
+    kind,
+    size: ptr_read_i64(out, 8L),
+    mode,
+    mtime_ms: ptr_read_i64(out, 24L),
+    readonly: (mode & 146) == 0,
+    is_exec: exec,
+    dev: ptr_read_i64(out, 32L),
+    ino: ptr_read_i64(out, 40L),
+  }
+}
+
+/// 0 ok, 1 missing, -1 error (with the message in `Err`).
+fn stat_raw(path : String, follow : Bool) -> (Int, Result[Metadata, String]) {
+  let out = ptr_alloc(64L)
+  let err_buf = new_err_buf()
+  // `lstat` describes the name itself, so a trailing separator must not
+  // turn it into the link's target.
+  let p = if follow { path } else { entry_path(path) }
+  let rc = c_fs_stat(p.as_cstr(), p.length(), if follow { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP)
+  if rc != 0 {
+    ptr_free(out)
+    return (rc, Err(take_err(err_buf) + ": " + path))
+  }
+  let m = meta_from(out, path)
+  ptr_free(out)
+  ptr_free(err_buf)
+  (0, Ok(m))
+}
+
+/// Metadata of `path`, following symbolic links (`stat` / `CreateFileW` +
+/// `GetFileInformationByHandle`). Existence and kind checks that must not
+/// follow links use `lstat`.
+pub fn stat(w : World, path : String) -> Result[Metadata, String] {
+  let _ = w
+  stat_raw(path, true).1
+}
+
+/// Metadata of `path` itself: a symbolic link (Windows: a symlink or
+/// junction) reports `Symlink` and the link's own size.
+pub fn lstat(w : World, path : String) -> Result[Metadata, String] {
+  let _ = w
+  stat_raw(path, false).1
+}
+
+/// Metadata of an open file (`fstat` / `GetFileInformationByHandle`).
+pub fn file_metadata(w : World, f : File) -> Result[Metadata, String] {
+  let _ = w
+  file_metadata_impl(f)
+}
+
+fn file_metadata_impl(f : File) -> Result[Metadata, String] {
+  let out = ptr_alloc(64L)
+  let err_buf = new_err_buf()
+  if c_fs_fstat(f.handle, out, err_buf, ERR_BUF_CAP) != 0 {
+    ptr_free(out)
+    return Err(take_err(err_buf))
+  }
+  let m = meta_from(out, f.path)
+  ptr_free(out)
+  ptr_free(err_buf)
+  Ok(m)
+}
+
+// ---- directories ----------------------------------------------------------
+
+/// Creates the single directory `path` (parents must exist; `fs_mkdir_p`
+/// creates parents): `Ok(true)` when this call created it, `Ok(false)` when
+/// something (directory, file or link) already exists there, `Err` for any
+/// other failure. Mode `MODE_DIR` under the umask.
+pub fn create_dir(w : World, path : String) -> Result[Bool, String] {
+  let _ = w
+  create_dir_impl(path, MODE_DIR)
+}
+
+fn create_dir_impl(path : String, mode : Int) -> Result[Bool, String] {
+  let err_buf = new_err_buf()
+  let rc = c_fs_mkdir(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP)
+  if rc == 0 {
+    ptr_free(err_buf)
+    Ok(true)
+  } else if rc == 1 {
+    ptr_free(err_buf)
+    Ok(false)
+  } else {
+    Err(take_err(err_buf) + ": " + path)
+  }
+}
+
+/// Removes the empty directory `path` (`rmdir`; Windows also when it is
+/// read-only). `Err` when it is not empty, missing or not a directory.
+pub fn remove_dir(w : World, path : String) -> Result[Unit, String] {
+  let _ = w
+  remove_dir_impl(path)
+}
+
+fn remove_dir_impl(path : String) -> Result[Unit, String] {
+  let p = entry_path(path)
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_rmdir(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e + ": " + path)
+  }
+}
+
+/// Removes the file or symbolic link `path` (never its target), with the OS
+/// error text on failure. Windows deletes read-only files too (POSIX
+/// semantics: the name disappears at once even while others hold it open)
+/// and removes directory symlinks / junctions. A directory is `Err`.
+pub fn remove_file(w : World, path : String) -> Result[Unit, String] {
+  let _ = w
+  remove_file_impl(path)
+}
+
+fn remove_file_impl(path : String) -> Result[Unit, String] {
+  let p = entry_path(path)
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_unlink(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e + ": " + path)
+  }
+}
+
+/// `rm -rf path`: removes `path` and, for a directory, everything below it.
+/// A missing `path` is `Ok`. Symbolic links (Windows: also junctions) are
+/// removed, never followed, so nothing outside the tree is touched even if
+/// the tree is changed concurrently: POSIX walks with `openat(O_NOFOLLOW |
+/// O_DIRECTORY)` / `unlinkat` relative to the parent's descriptor (the
+/// CVE-2022-21658 fix); Windows holds every directory it is emptying open
+/// without `FILE_SHARE_DELETE` (it cannot be renamed or replaced meanwhile)
+/// and deletes read-only entries. `path` ending in `.` or `..` is `Err`.
+pub fn remove_all(w : World, path : String) -> Result[Unit, String] {
+  let _ = w
+  remove_all_impl(path)
+}
+
+fn remove_all_impl(path : String) -> Result[Unit, String] {
+  let p = entry_path(path)
+  if is_root_path(p) {
+    return Err("remove_all: refusing to remove a filesystem root: " + path)
+  }
+  let last = last_component(p)
+  if last == "." || last == ".." {
+    return Err("remove_all: refusing to remove a path ending in . or ..: " + path)
+  }
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_remove_all(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e + ": " + path)
+  }
+}
+
+/// The entries of directory `path` (without `.` / `..`), sorted by name
+/// byte-wise (deterministic across runs and platforms), each with its kind
+/// without following symlinks. `fs_list_dir` is the built-in for bare names.
+pub fn read_dir(w : World, path : String) -> Result[Array[DirEntry], String] {
+  let _ = w
+  read_dir_impl(path)
+}
+
+fn read_dir_impl(path : String) -> Result[Array[DirEntry], String] {
+  let len_out = ptr_alloc(8L)
+  let err_buf = new_err_buf()
+  let buf = c_fs_read_dir(path.as_cstr(), path.length(), len_out, err_buf, ERR_BUF_CAP)
+  if ptr_is_null(buf) {
+    ptr_free(len_out)
+    return Err(take_err(err_buf) + ": " + path)
+  }
+  let n = ptr_read_i64(len_out, 0L).to_int()
+  let packed = bytes_from_ptr(buf, n)
+  ptr_free(buf)
+  ptr_free(len_out)
+  ptr_free(err_buf)
+  let out : Array[DirEntry] = []
+  let mut i = 0
+  while i < n {
+    let kind = kind_of(packed[i].to_int() - 48)
+    let start = i + 1
+    let mut j = start
+    while packed[j].to_int() != 0 {
+      j = j + 1
+    }
+    out.push(DirEntry::{ name: packed.view(start, j).to_string(), kind })
+    i = j + 1
+  }
+  Ok(out)
+}
+
+/// Joins a directory and a name with the platform separator (`/`; Windows
+/// `\`), without doubling a trailing one.
+pub fn join(dir : String, name : String) -> String {
+  if dir == "" {
+    return name
+  }
+  let sep = if is_windows() { "\\" } else { "/" }
+  if dir.ends_with("/") || (is_windows() && dir.ends_with("\\")) {
+    dir + name
+  } else {
+    dir + sep + name
+  }
+}
+
+// ---- copy -----------------------------------------------------------------
+
+/// Copies regular file `src` to `dst` (created or truncated), keeping the
+/// permission bits, and returns the bytes copied. macOS clones on APFS
+/// (`fclonefileat`, only when `dst` does not exist yet) else `fcopyfile`;
+/// Linux `copy_file_range` (falls back to read/write across filesystems);
+/// Windows `CopyFileW` (also copies the read-only attribute). `Err` when
+/// `src` is not a regular file or both name the same file.
+pub fn copy_file(w : World, src : String, dst : String) -> Result[Int64, String] {
+  let _ = w
+  copy_file_impl(src, dst)
+}
+
+fn copy_file_impl(src : String, dst : String) -> Result[Int64, String] {
+  let err_buf = new_err_buf()
+  let n = c_fs_copy_file(src.as_cstr(), src.length(), dst.as_cstr(), dst.length(), err_buf, ERR_BUF_CAP)
+  if n < 0L {
+    return Err(take_err(err_buf) + ": " + src + " -> " + dst)
+  }
+  ptr_free(err_buf)
+  Ok(n)
+}
+
+// ---- temporary files, canonical paths --------------------------------------
+
+/// The directory for temporary files: `$TMPDIR` or `/tmp` (Android
+/// `/data/local/tmp`); Windows `GetTempPath2W` (falling back to
+/// `GetTempPathW`). No trailing separator. Not checked for existence.
+pub fn temp_dir(w : World) -> String {
+  let _ = w
+  temp_dir_impl()
+}
+
+fn temp_dir_impl() -> String {
+  let p = c_fs_temp_dir()
+  if ptr_is_null(p) {
+    return if is_windows() { "C:\\Windows\\Temp" } else { "/tmp" }
+  }
+  let s = cstr_to_str(p)
+  ptr_free(p)
+  s
+}
+
+fn random_token() -> String {
+  let mut v = c_fs_random()
+  if v < 0L {
+    v = v & 9223372036854775807L
+  }
+  v.to_string()
+}
+
+/// `(prefix, suffix)` around the last `*` of `pattern` (no `*`: all prefix).
+fn split_pattern(pattern : String) -> Result[(String, String), String] {
+  if pattern.contains("/") || pattern.contains("\\") {
+    return Err("temp pattern must not contain a path separator: " + pattern)
+  }
+  let b = pattern.to_bytes()
+  let mut star = -1
+  let mut i = 0
+  while i < b.length() {
+    if b[i].to_int() == 42 {
+      star = i
+    }
+    i = i + 1
+  }
+  if star < 0 {
+    return Ok((pattern, ""))
+  }
+  Ok((b.view(0, star).to_string(), b.view(star + 1, b.length()).to_string()))
+}
+
+fn temp_name(dir : String, pattern : String) -> Result[String, String] {
+  match split_pattern(pattern) {
+    Ok(parts) => {
+      let base = if dir == "" { temp_dir_impl() } else { dir }
+      Ok(join(base, parts.0 + random_token() + parts.1))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+/// Creates a new file in `dir` (`""` = `temp_dir`) named by `pattern` with
+/// its last `*` replaced by a random string (appended when there is no `*`;
+/// Go `os.CreateTemp`), opened read-write with exclusive creation and mode
+/// `0o600`. The path is `f.path`. The caller removes it.
+pub fn create_temp(w : World, dir : String, pattern : String) -> Result[File, String] {
+  let _ = w
+  create_temp_impl(dir, pattern)
+}
+
+fn create_temp_impl(dir : String, pattern : String) -> Result[File, String] {
+  let mut tries = 0
+  while tries < 10000 {
+    let path = match temp_name(dir, pattern) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    let err_buf = new_err_buf()
+    let h = c_fs_open(path.as_cstr(), path.length(), O_READ | O_WRITE | O_CREATE_NEW, 384, err_buf, ERR_BUF_CAP)
+    if h >= 0L {
+      ptr_free(err_buf)
+      return Ok(File::{ handle: h, path })
+    }
+    if h != -2L {
+      return Err(take_err(err_buf) + ": " + path)
+    }
+    ptr_free(err_buf)
+    tries = tries + 1
+  }
+  Err("create_temp: too many name collisions in " + dir)
+}
+
+/// Creates a new directory (mode `0o700`) like `create_temp` and returns its
+/// path. The caller removes it (`remove_all`).
+pub fn create_temp_dir(w : World, dir : String, pattern : String) -> Result[String, String] {
+  let _ = w
+  create_temp_dir_impl(dir, pattern)
+}
+
+fn create_temp_dir_impl(dir : String, pattern : String) -> Result[String, String] {
+  let mut tries = 0
+  while tries < 10000 {
+    let path = match temp_name(dir, pattern) {
+      Ok(p) => p
+      Err(e) => return Err(e)
+    }
+    match create_dir_impl(path, 448) {
+      Ok(true) => return Ok(path)
+      Ok(false) => tries = tries + 1
+      Err(e) => return Err(e)
+    }
+  }
+  Err("create_temp_dir: too many name collisions in " + dir)
+}
+
+/// The absolute path with every symbolic link resolved and `.` / `..`
+/// folded (`realpath` / `GetFinalPathNameByHandleW` without the `\\?\`
+/// prefix). A path whose tail does not exist yet resolves its longest
+/// existing prefix and appends the rest (folded); a symlink loop or (Windows)
+/// a dangling reparse point is `Err`.
+pub fn canonicalize(w : World, path : String) -> Result[String, String] {
+  let _ = w
+  canonicalize_impl(path)
+}
+
+fn canonicalize_impl(path : String) -> Result[String, String] {
+  let err_buf = new_err_buf()
+  let p = c_fs_canonicalize(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP)
+  if ptr_is_null(p) {
+    return Err(take_err(err_buf) + ": " + path)
+  }
+  let s = cstr_to_str(p)
+  ptr_free(p)
+  ptr_free(err_buf)
+  Ok(s)
+}
+
+// ---- atomic exchange, symlinks ---------------------------------------------
+
+/// Prefix of the `Err` text of an operation this platform or filesystem
+/// cannot do at all (test with `is_unsupported`).
+pub let UNSUPPORTED : String = "unsupported: "
+
+/// Whether an `Err` from this package means "not supported here" rather than
+/// a failure of this particular call.
+pub fn is_unsupported(err : String) -> Bool {
+  err.starts_with(UNSUPPORTED)
+}
+
+/// Atomically swaps the two existing entries `a` and `b` (files, directories
+/// or links; each keeps its inode under the other's name): Linux
+/// `renameat2(RENAME_EXCHANGE)` (kernel 3.15+), macOS / iOS
+/// `renamex_np(RENAME_SWAP)`. `Err` satisfying `is_unsupported` on Windows
+/// (no such primitive) and where the kernel or filesystem rejects it
+/// (`ENOSYS`, `ENOTSUP`, `EINVAL` — `EINVAL` also covers swapping a directory
+/// into its own subtree). Fallback for callers: `fs_rename(a, a.bak)`,
+/// `fs_rename(b, a)`, `fs_rename(a.bak, b)` — not atomic, so a crash can
+/// leave `a.bak` behind. A missing side is a plain `Err` and nothing moves.
+pub fn rename_exchange(w : World, a : String, b : String) -> Result[Unit, String] {
+  let _ = w
+  rename_exchange_impl(a, b)
+}
+
+fn rename_exchange_impl(a : String, b : String) -> Result[Unit, String] {
+  let pa = entry_path(a)
+  let pb = entry_path(b)
+  let err_buf = new_err_buf()
+  let rc = c_fs_rename_exchange(pa.as_cstr(), pa.length(), pb.as_cstr(), pb.length(), err_buf, ERR_BUF_CAP)
+  if rc == 0 {
+    ptr_free(err_buf)
+    return Ok(())
+  }
+  Err(take_err(err_buf) + ": " + a + " <-> " + b)
+}
+
+/// Creates a symbolic link `link` pointing at `target` (stored verbatim;
+/// relative targets resolve against the link's directory). POSIX `symlink`;
+/// Windows `CreateSymbolicLinkW` with `/` turned into `\`, a directory link
+/// when the target is an existing directory (else a file link, as Go
+/// `os.Symlink`), and unprivileged creation requested — without Developer
+/// Mode or the symlink privilege the OS error is returned as is.
+pub fn symlink(w : World, target : String, link : String) -> Result[Unit, String] {
+  let _ = w
+  symlink_impl(target, link)
+}
+
+fn symlink_impl(target : String, link : String) -> Result[Unit, String] {
+  let l = entry_path(link)
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_symlink(target.as_cstr(), target.length(), l.as_cstr(), l.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e + ": " + link + " -> " + target)
+  }
+}
+
+// ---- locks ----------------------------------------------------------------
+
+fn lock_impl(f : File, shared : Bool, nonblock : Bool) -> Result[Bool, String] {
+  let err_buf = new_err_buf()
+  let rc = c_fs_lock(f.handle, if shared { 1 } else { 0 }, if nonblock { 1 } else { 0 }, err_buf, ERR_BUF_CAP)
+  if rc == 0 {
+    ptr_free(err_buf)
+    Ok(true)
+  } else if rc == 1 {
+    ptr_free(err_buf)
+    Ok(false)
+  } else {
+    Err(take_err(err_buf) + ": " + f.path)
+  }
+}
+
+/// Takes an exclusive lock on `f`, waiting while another handle holds any
+/// lock on the file (POSIX `flock`, Windows `LockFileEx` on byte 0). The lock
+/// belongs to this handle: `unlock`, `close` or the process ending (even when
+/// killed) releases it. Advisory on POSIX; on Windows byte 0 is also
+/// unreadable/unwritable through other handles while locked.
+pub fn lock(w : World, f : File) -> Result[Unit, String] {
+  let _ = w
+  match lock_impl(f, false, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Takes a shared lock on `f` (many shared holders, no exclusive one),
+/// waiting while an exclusive lock is held.
+pub fn lock_shared(w : World, f : File) -> Result[Unit, String] {
+  let _ = w
+  match lock_impl(f, true, false) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+/// Non-blocking `lock`: `Ok(true)` acquired, `Ok(false)` another handle
+/// holds a conflicting lock.
+pub fn try_lock(w : World, f : File) -> Result[Bool, String] {
+  let _ = w
+  lock_impl(f, false, true)
+}
+
+/// Non-blocking `lock_shared`: `Ok(true)` acquired, `Ok(false)` an
+/// exclusive lock is held elsewhere.
+pub fn try_lock_shared(w : World, f : File) -> Result[Bool, String] {
+  let _ = w
+  lock_impl(f, true, true)
+}
+
+/// Releases this handle's lock (`Ok` when it holds none).
+pub fn unlock(w : World, f : File) -> Result[Unit, String] {
+  let _ = w
+  unlock_impl(f)
+}
+
+fn unlock_impl(f : File) -> Result[Unit, String] {
+  let err_buf = new_err_buf()
+  ok_unit(c_fs_unlock(f.handle, err_buf, ERR_BUF_CAP), err_buf)
+}

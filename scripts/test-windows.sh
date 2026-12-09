@@ -60,6 +60,7 @@ FP_ASM_PID=""
 CORE_PID=""
 TLS_PID=""
 OS_PID=""
+FS_PID=""
 MSVC_CSTUB_PID=""
 P124_PID=""
 P144_0_PID=""
@@ -73,6 +74,7 @@ dump_active_bg_logs() {
     "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
     "tls:$TLS_PID:$TMP_DIR/tls.log" \
     "os:$OS_PID:$TMP_DIR/os.log" \
+    "fs:$FS_PID:$TMP_DIR/fs.log" \
     "msvc_cstub:$MSVC_CSTUB_PID:$TMP_DIR/msvc_cstub.log" \
     "p124:$P124_PID:$TMP_DIR/p124.log" \
     "p144_0:$P144_0_PID:$TMP_DIR/p144_0.log" \
@@ -97,7 +99,7 @@ cleanup() {
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$FS_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -564,6 +566,11 @@ fi
 bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" \
   sh "$ROOT_DIR/std/os/e2e/run_e2e.sh" "$PIONC"
 OS_PID="$BG_PID"
+# std/fs: rm -rf / cp -r / find, read-only files, streaming hash, LockFileEx
+# raced between processes (holder / waiter / killed holder / shared).
+bg_start "$TMP_DIR/fs.log" env PION_CACHE_DIR="$TMP_DIR/cas_fs" \
+  sh "$ROOT_DIR/std/fs/e2e/run_e2e.sh" "$PIONC"
+FS_PID="$BG_PID"
 
 # Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
 # + core/tls/link_test wave finishes (~15s) so 4-vCPU Windows runners do not
@@ -966,7 +973,7 @@ fi
 echo "[PASS] Windows parallel cstub + nativebin CAS (LLVM clang/clang++ MSVC: cold MISS -> warm HIT -> warm test HIT + custom LIB/_LINK_ fail-closed + winlib switch MISS)"
 MSVCEOF
 
-for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/tls; do
+for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/tls; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'
@@ -1432,6 +1439,8 @@ if [ -n "$TLS_PID" ]; then
 fi
 bg_finish "std/os e2e" "$OS_PID" "$TMP_DIR/os.log"
 OS_PID=""
+bg_finish "std/fs e2e" "$FS_PID" "$TMP_DIR/fs.log"
+FS_PID=""
 bg_finish "compiler core unit tests" "$CORE_PID" "$TMP_DIR/core_test.log"
 CORE_PID=""
 bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"
