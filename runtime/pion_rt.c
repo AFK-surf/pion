@@ -2136,7 +2136,10 @@ PION_HOT const char *pion_str_slice_data(const PionString *s, int64_t lo, int64_
 
 PION_HOT void *pion_str_slice(void *s, int64_t start, int64_t end) {
     PionString *str = (PionString *)s;
-    return pion_str_from_cstr(pion_str_slice_data(str, start, end), end - start);
+    if (__builtin_expect(!str || (uint64_t)start > (uint64_t)end || (uint64_t)end > (uint64_t)str->len, 0)) {
+        PION_FAIL(slice);
+    }
+    return pion_str_from_cstr(str->data + start, end - start);
 }
 
 PION_HOT void *pion_int_to_str(int64_t v) {
@@ -3830,8 +3833,10 @@ PION_GRP(conc) PION_MINSIZE void *pion_chan_new(int64_t cap, int32_t elem_is_obj
 
 PION_GRP(conc) PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     PionChannel *c = (PionChannel *)ch_ptr;
-    if (c->elem_is_obj && val != 0) {
+    int is_obj = c->elem_is_obj && val != 0;
+    if (is_obj) {
         pion_rc_freeze((void *)(uintptr_t)val);
+        pion_rc_inc((void *)(uintptr_t)val);
     }
     pion_mu_lock(&c->mu);
     while (c->bounded && c->count == c->cap && !c->closed) {
@@ -3841,6 +3846,7 @@ PION_GRP(conc) PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
     }
     if (__builtin_expect(c->closed, 0)) {
         pion_mu_unlock(&c->mu);
+        if (is_obj) pion_rc_dec((void *)(uintptr_t)val);
         return 0;
     }
     if (__builtin_expect(!c->bounded && c->count == c->cap, 0)) {
@@ -3856,9 +3862,6 @@ PION_GRP(conc) PION_MINSIZE int32_t pion_chan_send(void *ch_ptr, int64_t val) {
         c->buf = nb;
         c->head = 0;
         c->cap = ncap;
-    }
-    if (c->elem_is_obj && val != 0) {
-        pion_rc_inc((void *)(uintptr_t)val);
     }
     uint64_t tail = (uint64_t)c->head + (uint64_t)c->count;
     if (tail >= (uint64_t)c->cap) tail -= (uint64_t)c->cap;
@@ -4384,12 +4387,37 @@ static PION_NOINLINE PION_IO_FN int pion_win_check_enoent(const wchar_t *wp) {
 }
 #endif
 
-static PION_NOINLINE PION_IO_FN void *pion_read_fd_all(
-    int fd, size_t init_cap, int as_bytes, int *err_out) {
+static PION_NOINLINE PION_IO_FN intptr_t pion_read_fd_once(
+    int fd, void *dst, size_t len) {
+#ifdef _WIN32
+    unsigned int want = len > 0x40000000u ? 0x40000000u : (unsigned int)len;
+    return (intptr_t)_read(fd, dst, want);
+#else
+    for (;;) {
+        intptr_t r = (intptr_t)read(fd, dst, len);
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+#endif
+}
+
+static PION_NOINLINE PION_IO_FN void *pion_read_fd_all_prefixed(
+    int fd, size_t init_cap, int as_bytes, int *err_out,
+    const char *prefix, size_t prefix_len, char extra_byte, int has_extra) {
     const size_t max_len = (size_t)PION_MAX_CONTAINER_LEN;
     char *buf = NULL;
     void *out = NULL;
     size_t n = 0, cap = 0;
+    if (prefix_len > 0 || has_extra) {
+        size_t need = prefix_len + (size_t)(has_extra ? 1 : 0);
+        if (need > max_len) { *err_out = EFBIG; goto done; }
+        cap = init_cap > need ? init_cap : need;
+        if (cap > max_len + 1) cap = max_len + 1;
+        buf = (char *)pion_slab_raw_realloc(NULL, 0, 0, cap, 0);
+        if (prefix_len > 0) memcpy(buf, prefix, prefix_len);
+        if (has_extra) buf[prefix_len] = extra_byte;
+        n = need;
+    }
     for (;;) {
         if (n == cap) {
             if (cap > max_len) { *err_out = EFBIG; goto done; }
@@ -4398,13 +4426,7 @@ static PION_NOINLINE PION_IO_FN void *pion_read_fd_all(
             buf = (char *)pion_slab_raw_realloc(buf, cap, n, grow, 0);
             cap = grow;
         }
-#ifdef _WIN32
-        unsigned int want = (cap - n) > 0x40000000u ? 0x40000000u : (unsigned int)(cap - n);
-        int got = _read(fd, buf + n, want);
-#else
-        ssize_t got = read(fd, buf + n, cap - n);
-        if (got < 0 && errno == EINTR) continue;
-#endif
+        intptr_t got = pion_read_fd_once(fd, buf + n, cap - n);
         if (got < 0) { *err_out = errno; goto done; }
         if (got == 0) {
             if (n > max_len) { *err_out = EFBIG; goto done; }
@@ -4417,6 +4439,11 @@ static PION_NOINLINE PION_IO_FN void *pion_read_fd_all(
 done:
     if (buf) pion_slab_raw_free(buf, cap, 0);
     return out;
+}
+
+static PION_NOINLINE PION_IO_FN void *pion_read_fd_all(
+    int fd, size_t init_cap, int as_bytes, int *err_out) {
+    return pion_read_fd_all_prefixed(fd, init_cap, as_bytes, err_out, NULL, 0, 0, 0);
 }
 
 /* mode bits: bit 0 = as_bytes, bit 1 = strict_tri */
@@ -4475,9 +4502,64 @@ static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
             err = EINVAL;
         } else if (is_reg && (uint64_t)st.st_size > (uint64_t)PION_MAX_CONTAINER_LEN) {
             err = EFBIG;
+        } else if (is_reg && st.st_size > 0) {
+            /* Zero-copy regular-file read: allocate the final PionString / PionBytes
+             * directly once from fstat().st_size, eliminating the temp buffer and
+             * full-file memcpy. A 1-byte EOF probe detects concurrent growth and
+             * falls back cleanly to pion_read_fd_all_prefixed; short EOF shrinks to
+             * an exact-sized copy. */
+            size_t want = (size_t)st.st_size;
+            void *obj;
+            char *dst;
+            if (as_bytes) {
+                PionBytes *b = pion_bytes_alloc_uninit((int64_t)want);
+                obj = b;
+                dst = (char *)b->data;
+            } else {
+                PionString *str = (PionString *)pion_alloc_uninit(
+                    (uint32_t)(sizeof(PionString) + want + 1), PION_TAG_STRING, NULL);
+                str->len = (int64_t)want;
+                obj = str;
+                dst = str->data;
+            }
+            size_t got = 0;
+            for (;;) {
+                if (got == want) {
+                    char probe;
+                    intptr_t pr = pion_read_fd_once(fd, &probe, 1);
+                    if (pr == 0) {
+                        if (!as_bytes) dst[want] = '\0';
+                        out = obj;
+                        break;
+                    }
+                    if (pr < 0) {
+                        err = errno;
+                        pion_rc_dec(obj);
+                        break;
+                    }
+                    size_t next_cap = want <= ((size_t)PION_MAX_CONTAINER_LEN / 2)
+                        ? want * 2 : (size_t)PION_MAX_CONTAINER_LEN + 1;
+                    out = pion_read_fd_all_prefixed(fd, next_cap, as_bytes, &err, dst, want, probe, 1);
+                    pion_rc_dec(obj);
+                    break;
+                }
+                intptr_t r = pion_read_fd_once(fd, dst + got, want - got);
+                if (r > 0) {
+                    got += (size_t)r;
+                    continue;
+                }
+                if (r == 0) {
+                    out = as_bytes ? pion_bytes_from_ptr(dst, (int64_t)got)
+                                   : pion_str_from_cstr(dst, (int64_t)got);
+                    pion_rc_dec(obj);
+                    break;
+                }
+                err = errno;
+                pion_rc_dec(obj);
+                break;
+            }
         } else {
-            size_t init_cap = (is_reg && st.st_size > 0) ? (size_t)st.st_size + 1 : 256u;
-            out = pion_read_fd_all(fd, init_cap, as_bytes, &err);
+            out = pion_read_fd_all(fd, 256u, as_bytes, &err);
         }
     }
 #undef PION_ST_ISDIR

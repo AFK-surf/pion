@@ -8425,6 +8425,211 @@ static void test_mt_local_map_hint(void) {
     printf("[PASS] mt_local_map_hint (4 threads: updates/ABA/arr_drop/int-key/frozen/Mutex)\n");
 }
 
+#ifndef _WIN32
+typedef struct {
+    const char *path;
+    const char *pat;
+    _Atomic int stop;
+} ZcGrowWriterCtx;
+
+static void *zc_grow_writer_thread(void *arg) {
+    ZcGrowWriterCtx *ctx = (ZcGrowWriterCtx *)arg;
+    const size_t lens[4] = { 64, 8192, 17, 4097 };
+    unsigned idx = 0;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        int fd = open(ctx->path, O_WRONLY | O_CREAT, 0644);
+        if (fd >= 0) {
+            size_t want = lens[idx++ & 3u];
+            if (ftruncate(fd, 0) == 0 && want > 0) {
+                ssize_t wr = write(fd, ctx->pat, want);
+                (void)wr;
+            }
+            close(fd);
+        }
+    }
+    return NULL;
+}
+#endif
+
+#ifndef _WIN32
+typedef struct {
+    void *ch;
+    void *msg;
+    _Atomic int ready;
+    int32_t rc;
+} ZcBlockedSendCtx;
+
+static void *zc_blocked_send_thread(void *arg) {
+    ZcBlockedSendCtx *ctx = (ZcBlockedSendCtx *)arg;
+    atomic_store_explicit(&ctx->ready, 1, memory_order_release);
+    ctx->rc = pion_chan_send(ctx->ch, (int64_t)(uintptr_t)ctx->msg);
+    return NULL;
+}
+#endif
+
+static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    char dir[440], fpath[512];
+    snprintf(dir, sizeof(dir), "%s/pion_zc_read_%d", pion_test_tmpdir(), pion_test_getpid());
+    void *s_dir = pion_str_from_cstr(dir, -1);
+    assert(pion_world_fs_mkdir_p(w, s_dir) == 1);
+
+    /* Boundary + multi-MiB regular-file zero-copy fs_read / fs_read_bytes */
+    const size_t sizes[] = { 1, 7, 4095, 4096, 4097, 2 * 1024 * 1024 + 137 };
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        size_t sz = sizes[si];
+        snprintf(fpath, sizeof(fpath), "%s/f_%zu.dat", dir, sz);
+        char *raw = (char *)malloc(sz);
+        assert(raw != NULL);
+        for (size_t i = 0; i < sz; i++) {
+            raw[i] = (char)('A' + ((i * 131 + si * 17) % 26));
+        }
+        FILE *fp = fopen(fpath, "wb");
+        assert(fp != NULL);
+        assert(fwrite(raw, 1, sz, fp) == sz);
+        fclose(fp);
+
+        void *s_path = pion_str_from_cstr(fpath, -1);
+        int32_t st_s = 0;
+        PionString *rs = (PionString *)pion_world_fs_read_strict(w, s_path, 0, &st_s);
+        assert(st_s == 1 && rs != NULL);
+        assert((size_t)rs->len == sz);
+        assert(rs->data[sz] == '\0');
+        assert(memcmp(rs->data, raw, sz) == 0);
+
+        /* Verify pion_str_slice fast path on small & large strings */
+        PionString *sl0 = (PionString *)pion_str_slice(rs, 0, (int64_t)sz);
+        assert((size_t)sl0->len == sz && sl0->data[sz] == '\0' && memcmp(sl0->data, raw, sz) == 0);
+        PionString *sl_e = (PionString *)pion_str_slice(rs, (int64_t)sz, (int64_t)sz);
+        assert(sl_e->len == 0 && sl_e->data[0] == '\0');
+        if (sz >= 7) {
+            PionString *sl_m = (PionString *)pion_str_slice(rs, 2, 6);
+            assert(sl_m->len == 4 && sl_m->data[4] == '\0' && memcmp(sl_m->data, raw + 2, 4) == 0);
+            pion_rc_dec(sl_m);
+        }
+        pion_rc_dec(sl0);
+        pion_rc_dec(sl_e);
+        pion_rc_dec(rs);
+
+        int32_t st_b = 0;
+        PionBytes *rb = (PionBytes *)pion_world_fs_read_strict(w, s_path, 1, &st_b);
+        assert(st_b == 1 && rb != NULL);
+        assert((size_t)rb->len == sz);
+        assert(memcmp(rb->data, raw, sz) == 0);
+        pion_rc_dec(rb);
+
+        assert(pion_world_fs_remove(w, s_path) == 1);
+        pion_rc_dec(s_path);
+        free(raw);
+    }
+
+
+    /* Concurrent grow/truncate stress exercising both EOF-probe growth fallback
+     * (pion_read_fd_all_prefixed) and early-EOF shrink copy under O2/ASan/TSan. */
+    {
+        char spath[512];
+        snprintf(spath, sizeof(spath), "%s/grow_trunc.dat", dir);
+        char pat[8192];
+        for (size_t i = 0; i < sizeof(pat); i++) pat[i] = (char)('a' + (i % 26));
+        FILE *init_fp = fopen(spath, "wb");
+        assert(init_fp != NULL);
+        assert(fwrite(pat, 1, 1024, init_fp) == 1024);
+        fclose(init_fp);
+
+        void *s_spath = pion_str_from_cstr(spath, -1);
+#ifndef _WIN32
+        ZcGrowWriterCtx gctx = { spath, pat, 0 };
+        pthread_t wt;
+        assert(pthread_create(&wt, NULL, zc_grow_writer_thread, &gctx) == 0);
+        for (int iter = 0; iter < 400; iter++) {
+            int32_t st = 0;
+            if ((iter & 1) == 0) {
+                PionString *ms = (PionString *)pion_world_fs_read_strict(w, s_spath, 0, &st);
+                assert(st == 1 && ms != NULL && (size_t)ms->len <= sizeof(pat));
+                assert(ms->data[ms->len] == '\0');
+                if (ms->len > 0) assert(memcmp(ms->data, pat, (size_t)ms->len) == 0);
+                pion_rc_dec(ms);
+            } else {
+                PionBytes *mb = (PionBytes *)pion_world_fs_read_strict(w, s_spath, 1, &st);
+                assert(st == 1 && mb != NULL && (size_t)mb->len <= sizeof(pat));
+                if (mb->len > 0) assert(memcmp(mb->data, pat, (size_t)mb->len) == 0);
+                pion_rc_dec(mb);
+            }
+        }
+        atomic_store_explicit(&gctx.stop, 1, memory_order_release);
+        assert(pthread_join(wt, NULL) == 0);
+#endif
+        const size_t mut_sizes[] = { 0, 64, 4096, 8192, 17 };
+        for (size_t mi = 0; mi < sizeof(mut_sizes) / sizeof(mut_sizes[0]); mi++) {
+            FILE *mfp = fopen(spath, "wb");
+            assert(mfp != NULL);
+            if (mut_sizes[mi] > 0) assert(fwrite(pat, 1, mut_sizes[mi], mfp) == mut_sizes[mi]);
+            fclose(mfp);
+            int32_t st_ms = 0, st_mb = 0;
+            PionString *ms = (PionString *)pion_world_fs_read_strict(w, s_spath, 0, &st_ms);
+            assert(st_ms == 1 && ms != NULL && (size_t)ms->len == mut_sizes[mi]);
+            assert(ms->data[mut_sizes[mi]] == '\0');
+            if (mut_sizes[mi] > 0) assert(memcmp(ms->data, pat, mut_sizes[mi]) == 0);
+            pion_rc_dec(ms);
+            PionBytes *mb = (PionBytes *)pion_world_fs_read_strict(w, s_spath, 1, &st_mb);
+            assert(st_mb == 1 && mb != NULL && (size_t)mb->len == mut_sizes[mi]);
+            if (mut_sizes[mi] > 0) assert(memcmp(mb->data, pat, mut_sizes[mi]) == 0);
+            pion_rc_dec(mb);
+        }
+        assert(pion_world_fs_remove(w, s_spath) == 1);
+        pion_rc_dec(s_spath);
+    }
+
+#ifndef _WIN32
+    /* Bounded-channel object send racing with close must roll back RC to exact 1
+     * without any sleep-based synchronization (128 rounds exercise both paths). */
+    for (int round = 0; round < 128; round++) {
+        void *bch = pion_chan_new(1, 1);
+        void *fill = pion_str_from_cstr("fill-slot", -1);
+        assert(pion_chan_send(bch, (int64_t)(uintptr_t)fill) == 1);
+        pion_rc_dec(fill);
+
+        void *blocked_msg = pion_str_from_cstr("blocked-sender-rollback", -1);
+        pion_rc_freeze(blocked_msg);
+        ZcBlockedSendCtx bctx = { bch, blocked_msg, 0, -1 };
+        pthread_t bth;
+        assert(pthread_create(&bth, NULL, zc_blocked_send_thread, &bctx) == 0);
+        while (!atomic_load_explicit(&bctx.ready, memory_order_acquire)) {}
+        pion_chan_close(bch);
+        assert(pthread_join(bth, NULL) == 0);
+        assert(bctx.rc == 0);
+        PionHeader *bmh = ((PionHeader *)blocked_msg) - 1;
+        assert(bmh->owner_tid == 0u);
+        assert(atomic_load_explicit(&bmh->shared_rc, memory_order_acquire) == 1);
+        pion_rc_dec(blocked_msg);
+        pion_rc_dec(bch);
+    }
+#endif
+
+#ifdef _WIN32
+    _rmdir(dir);
+#else
+    rmdir(dir);
+#endif
+    pion_rc_dec(s_dir);
+
+    /* Closed-channel object send must cleanly roll back its pre-incremented RC
+     * (shared_rc returns to exact 1 so caller's final dec frees with 0 leaks). */
+    void *ch = pion_chan_new(4, 1);
+    pion_chan_close(ch);
+    for (int i = 0; i < 64; i++) {
+        void *msg = pion_str_from_cstr("closed-chan-payload-0123456789", -1);
+        assert(pion_chan_send(ch, (int64_t)(uintptr_t)msg) == 0);
+        PionHeader *mh = ((PionHeader *)msg) - 1;
+        assert(mh->owner_tid == 0u);
+        assert(atomic_load_explicit(&mh->shared_rc, memory_order_acquire) == 1);
+        pion_rc_dec(msg);
+    }
+    pion_rc_dec(ch);
+    pion_rc_dec(w);
+    printf("[PASS] zero_copy_fs_read_and_chan_closed (1B..2MiB String/Bytes, slice, closed-chan RC=1)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -8518,6 +8723,7 @@ int main(int argc, char **argv) {
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
     test_mt_local_map_hint();
+    test_zero_copy_fs_read_and_chan_closed(argc, argv);
 
     if (run_bench) {
         run_slab_bench();
