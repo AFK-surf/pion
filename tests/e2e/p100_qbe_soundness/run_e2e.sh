@@ -532,4 +532,232 @@ C
   fi
 fi
 
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64)"
+# 6. RV64 >2 KiB stack-frame slot offsets in Jjnz, Jjtbl, and positive-offset Oaddr:
+#    - Jjnz / Jjtbl with spilled RSlot arg at fp offset < -2048 must fixmem() via t6
+#    - Oaddr with stack-passed aggregate arg at fp offset > 2047 must materialize via li+add
+python3 - "$TMP_DIR/rv64_bigframe.ssa" <<'PY'
+import sys
+lines = []
+lines.append("type :rvpair = { l, l }")
+
+# (a) Far-offset spilled Jjnz arg (< -2048 from fp):
+#     spill.c walks blocks in reverse RPO, so spilling %c in @bot FIRST assigns it
+#     a low slot index (28 loop-hot values occupy all 25 RV64 GP regs across @bot_end
+#     so %c remains RSlot at jnz), and then spilling 280 live l values in @start raises
+#     fn->slot past 560 so slot(%c) = -4 * (fn->slot - s) < -2048.
+lines.append("export function l $rv64_bigframe_jnz(w %c, l %seed) {")
+lines.append("@start")
+for k in range(280):
+    lines.append(f"\t%v{k} =l add %seed, {k * 131 + 17}")
+lines.append("\t%k0 =l call $rv64_noop(l %seed)")
+lines.append("\t%acc0 =l copy %k0")
+for k in range(280):
+    lines.append(f"\t%acc{k+1} =l add %acc{k}, %v{k}")
+lines.append("\tjmp @bot_prep")
+lines.append("@bot_prep")
+for k in range(28):
+    lines.append(f"\t%h{k} =l add %acc280, {k * 13 + 5}")
+lines.append("\tjmp @bot_loop")
+lines.append("@bot_loop")
+lines.append("\t%it =w phi @bot_prep 4, @bot_loop %it1")
+lines.append("\t%ha =l phi @bot_prep %acc280, @bot_loop %ha28")
+lines.append("\t%ha0 =l add %ha, 1")
+for k in range(28):
+    lines.append(f"\t%ha{k+1} =l add %ha{k}, %h{k}")
+lines.append("\t%it1 =w sub %it, 1")
+lines.append("\tjnz %it1, @bot_loop, @bot_end")
+lines.append("@bot_end")
+lines.append("\tjnz %c, @taken, @not_taken")
+lines.append("@taken")
+lines.append("\t%t0 =l add %ha28, 1000")
+for k in range(28):
+    lines.append(f"\t%t{k+1} =l add %t{k}, %h{k}")
+lines.append("\tret %t28")
+lines.append("@not_taken")
+lines.append("\t%f0 =l add %ha28, 2000")
+for k in range(28):
+    lines.append(f"\t%f{k+1} =l add %f{k}, %h{k}")
+lines.append("\tret %f28")
+lines.append("}")
+
+# (b) Far-offset spilled Jjtbl arg (< -2048 from fp):
+lines.append("export function l $rv64_bigframe_jtbl(w %idx, l %seed) {")
+lines.append("@start")
+for k in range(280):
+    lines.append(f"\t%v{k} =l add %seed, {k * 97 + 31}")
+lines.append("\t%k0 =l call $rv64_noop(l %seed)")
+lines.append("\t%acc0 =l copy %k0")
+for k in range(280):
+    lines.append(f"\t%acc{k+1} =l add %acc{k}, %v{k}")
+lines.append("\tjmp @bot_prep")
+lines.append("@bot_prep")
+for k in range(28):
+    lines.append(f"\t%h{k} =l add %acc280, {k * 19 + 3}")
+lines.append("\tjmp @bot_loop")
+lines.append("@bot_loop")
+lines.append("\t%it =w phi @bot_prep 4, @bot_loop %it1")
+lines.append("\t%ha =l phi @bot_prep %acc280, @bot_loop %ha28")
+lines.append("\t%ha0 =l add %ha, 1")
+for k in range(28):
+    lines.append(f"\t%ha{k+1} =l add %ha{k}, %h{k}")
+lines.append("\t%it1 =w sub %it, 1")
+lines.append("\tjnz %it1, @bot_loop, @bot_end")
+lines.append("@bot_end")
+lines.append("\tjtbl %idx, @def, @c0, @c1, @c2, @c3")
+for lbl, off in [("c0", 10), ("c1", 20), ("c2", 30), ("c3", 40), ("def", 99)]:
+    lines.append(f"@{lbl}")
+    lines.append(f"\t%r_{lbl}_0 =l add %ha28, {off}")
+    for k in range(28):
+        lines.append(f"\t%r_{lbl}_{k+1} =l add %r_{lbl}_{k}, %h{k}")
+    lines.append(f"\tret %r_{lbl}_28")
+lines.append("}")
+
+# (c) Positive-offset (> +2047 from fp) stack-passed aggregate Oaddr
+params = ", ".join([f"l %p{k}" for k in range(264)] + [":rvpair %s"])
+lines.append(f"export function l $rv64_bigframe_oaddr_pos({params}) {{")
+lines.append("@start")
+lines.append("\t%sum =l call $rv64_read_pair(l %s)")
+lines.append("\t%r =l add %sum, %p0")
+lines.append("\t%r2 =l add %r, %p263")
+lines.append("\tret %r2")
+lines.append("}")
+
+open(sys.argv[1], "w").write("\n".join(lines) + "\n")
+PY
+
+cat <<'C' > "$TMP_DIR/rv64_bigframe_drv.c"
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct { int64_t a; int64_t b; } RvPair;
+
+int64_t rv64_noop(int64_t v) {
+	return v ^ 0x1234LL;
+}
+
+int64_t rv64_read_pair(const RvPair *p) {
+	return p->a * 3 + p->b * 5;
+}
+
+int64_t rv64_bigframe_jnz(int32_t c, int64_t seed);
+int64_t rv64_bigframe_jtbl(int32_t idx, int64_t seed);
+int64_t rv64_bigframe_oaddr_pos(
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,
+	RvPair s);
+
+static int64_t ref_jnz(int32_t c, int64_t seed) {
+	int64_t acc = seed ^ 0x1234LL;
+	for (int k = 0; k < 280; k++) acc += seed + k * 131 + 17;
+	int64_t ha = acc;
+	for (int it = 0; it < 4; it++) {
+		ha += 1;
+		for (int k = 0; k < 28; k++) ha += acc + k * 13 + 5;
+	}
+	int64_t res = ha + (c ? 1000 : 2000);
+	for (int k = 0; k < 28; k++) res += acc + k * 13 + 5;
+	return res;
+}
+static int64_t ref_jtbl(int32_t idx, int64_t seed) {
+	int64_t acc = seed ^ 0x1234LL;
+	for (int k = 0; k < 280; k++) acc += seed + k * 97 + 31;
+	int64_t ha = acc;
+	for (int it = 0; it < 4; it++) {
+		ha += 1;
+		for (int k = 0; k < 28; k++) ha += acc + k * 19 + 3;
+	}
+	int64_t add = (idx == 0) ? 10 : (idx == 1) ? 20 : (idx == 2) ? 30 : (idx == 3) ? 40 : 99;
+	int64_t res = ha + add;
+	for (int k = 0; k < 28; k++) res += acc + k * 19 + 3;
+	return res;
+}
+
+int main(void) {
+	if (rv64_bigframe_jnz(1, 77) != ref_jnz(1, 77)) { printf("FAIL jnz 1\n"); return 1; }
+	if (rv64_bigframe_jnz(0, 77) != ref_jnz(0, 77)) { printf("FAIL jnz 0\n"); return 1; }
+	for (int idx = -1; idx <= 5; idx++) {
+		if (rv64_bigframe_jtbl(idx, 55) != ref_jtbl(idx, 55)) { printf("FAIL jtbl %d\n", idx); return 1; }
+	}
+	RvPair p = { 11, 13 };
+	int64_t got = rv64_bigframe_oaddr_pos(
+		100,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,200, p);
+	if (got != 11 * 3 + 13 * 5 + 100 + 200) { printf("FAIL oaddr_pos got=%lld\n", (long long)got); return 1; }
+	return 0;
+}
+C
+
+"$QBE" -t rv64 -o "$TMP_DIR/rv64_bigframe.s" "$TMP_DIR/rv64_bigframe.ssa"
+python3 - "$TMP_DIR/rv64_bigframe.s" <<'PY'
+import re, sys
+asm = open(sys.argv[1]).read()
+# Every immediate offset in add rd, fp, imm and off(fp) must fit RV64 12-bit signed [-2048, 2047].
+for m in re.finditer(r'\badd\s+\w+,\s*fp,\s*(-?\d+)\b', asm):
+    imm = int(m.group(1))
+    assert -2048 <= imm <= 2047, f"out-of-range fp add immediate: {m.group(0)}"
+for m in re.finditer(r'(-?\d+)\(fp\)', asm):
+    imm = int(m.group(1))
+    assert -2048 <= imm <= 2047, f"out-of-range fp mem offset: {m.group(0)}"
+
+m_jnz = re.search(r'rv64_bigframe_jnz:.*?(?=\n\.type\s+rv64_bigframe_jnz)', asm, re.S)
+assert m_jnz and re.search(r'\blw\s+t6,\s*0\(t6\)\s*\n\s*b(?:eq|ne)z\s+t6,', m_jnz.group(0)), (
+    "expected far-offset RSlot Jjnz reload via lw t6, 0(t6)"
+)
+m_jtbl = re.search(r'rv64_bigframe_jtbl:.*?(?=\n\.type\s+rv64_bigframe_jtbl)', asm, re.S)
+assert m_jtbl and re.search(r'\blw\s+t5,\s*0\(t6\)\s*\n\s*slli\s+t5,\s*t5,\s*32', m_jtbl.group(0)), (
+    "expected far-offset RSlot Jjtbl reload via lw t5, 0(t6)"
+)
+m_oaddr = re.search(r'rv64_bigframe_oaddr_pos:.*?(?=\n\.type\s+rv64_bigframe_oaddr_pos)', asm, re.S)
+assert m_oaddr and re.search(r'\bli\s+(\w+),\s*20[4-9]\d\b\s*\n\s*add\s+\1,\s*fp,\s*\1\b', m_oaddr.group(0)), (
+    "expected positive >2047 Oaddr materialization via li + add"
+)
+PY
+
+"$QBE" -o "$TMP_DIR/rv64_bf_host.s" "$TMP_DIR/rv64_bigframe.ssa"
+cc "$TMP_DIR/rv64_bf_host.s" "$TMP_DIR/rv64_bigframe_drv.c" -o "$TMP_DIR/rv64_bf_host"
+"$TMP_DIR/rv64_bf_host"
+if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && command -v qemu-riscv64 >/dev/null 2>&1; then
+  riscv64-linux-gnu-gcc -static "$TMP_DIR/rv64_bigframe.s" "$TMP_DIR/rv64_bigframe_drv.c" -o "$TMP_DIR/rv64_bf_rv"
+  qemu-riscv64 "$TMP_DIR/rv64_bf_rv"
+  echo "p100 rv64_bigframe QEMU execution ok"
+fi
+
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64 + rv64 bigframe)"
