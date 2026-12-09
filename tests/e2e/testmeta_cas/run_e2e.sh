@@ -720,4 +720,76 @@ PYEOF
 done
 echo "(13) versioned dotted -l stems HIT testmeta/testbin while file/colon/rsp/traversal forms BYPASS -> OK"
 
+# 14. Windows targets (`amd64_win`) must NOT cache dotted or CWD-local `.lib` archives:
+#     replacing `probe.1.lib` (or `probe_local.lib`) in CWD must produce updated output on warm build.
+WIN_DOT_DIR="$TMP_DIR/win_dot_cwd"
+mkdir -p "$WIN_DOT_DIR/tool" "$WIN_DOT_DIR/fix_dot/src" "$WIN_DOT_DIR/fix_local/src"
+# Fake clang-cl linker that embeds the contents of any CWD `.lib` passed on argv into the output file
+cat > "$WIN_DOT_DIR/tool/clang-cl" <<'EOF'
+#!/bin/sh
+exec python3 - "$@" <<'PYW'
+import os, sys
+out = None
+libs = []
+for a in sys.argv[1:]:
+    if a == "--version":
+        print("fake-clang-cl 1.0")
+        sys.exit(0)
+    if a.startswith("/Fe:"):
+        out = a[4:]
+    elif a.startswith("/Fe") and len(a) > 3:
+        out = a[3:]
+    elif a.endswith(".lib") and os.path.isfile(a):
+        libs.append(a)
+if not out:
+    for i, a in enumerate(sys.argv[1:]):
+        if a == "-o" and i + 1 < len(sys.argv[1:]):
+            out = sys.argv[1:][i + 1]
+if not out:
+    sys.stderr.write("fake clang-cl: missing output path\n")
+    sys.exit(1)
+payload = b"WIN_EXE:" + b"|".join(open(p, "rb").read() for p in libs)
+open(out, "wb").write(payload)
+PYW
+EOF
+chmod +x "$WIN_DOT_DIR/tool/clang-cl"
+# Create a dummy amd64_win COFF archive so drv_rt_lib_detect_target recognizes PION_RT_LIB
+python3 - "$WIN_DOT_DIR/rt_win.a" <<'PYW'
+import struct, sys
+# Minimal COFF x86_64 object (Machine=0x8664) inside a standard GNU ar archive
+obj = struct.pack("<HHIIIHH", 0x8664, 0, 0, 0, 0, 0, 0)
+hdr = b"rt.obj/".ljust(16, b" ") + b"0".ljust(12, b" ") + b"0".ljust(6, b" ") + b"0".ljust(6, b" ") + b"100644".ljust(8, b" ") + str(len(obj)).encode().ljust(10, b" ") + b"`\n"
+open(sys.argv[1], "wb").write(b"!<arch>\n" + hdr + obj)
+PYW
+
+for wcase in "fix_dot:probe.1" "fix_local:probe_local"; do
+  wdir="${wcase%%:*}"
+  wlib="${wcase#*:}"
+  cat > "$WIN_DOT_DIR/$wdir/pion.toml" <<EOF
+[package]
+name = "$wdir"
+version = "0.1.0"
+
+[link.windows]
+libs = ["$wlib"]
+EOF
+  printf 'fn main() -> Unit {}\n' > "$WIN_DOT_DIR/$wdir/src/main.pion"
+  (
+    cd "$WIN_DOT_DIR"
+    printf 'VAL=17\n' > "${wlib}.lib"
+    env -u LIB -u LINK -u _LINK_ -u CL -u _CL_ -u LIBRARY_PATH \
+      CC="$WIN_DOT_DIR/tool/clang-cl" PION_RT_LIB="$WIN_DOT_DIR/rt_win.a" \
+      PION_CACHE_DIR="$WIN_DOT_DIR/cas_${wdir}" \
+      "$PIONC" build --release --target amd64_win -o "$WIN_DOT_DIR/${wdir}_1.exe" "$WIN_DOT_DIR/$wdir"
+    printf 'VAL=43\n' > "${wlib}.lib"
+    env -u LIB -u LINK -u _LINK_ -u CL -u _CL_ -u LIBRARY_PATH \
+      CC="$WIN_DOT_DIR/tool/clang-cl" PION_RT_LIB="$WIN_DOT_DIR/rt_win.a" \
+      PION_CACHE_DIR="$WIN_DOT_DIR/cas_${wdir}" \
+      "$PIONC" build --release --target amd64_win -o "$WIN_DOT_DIR/${wdir}_2.exe" "$WIN_DOT_DIR/$wdir"
+    grep -q 'VAL=17' "$WIN_DOT_DIR/${wdir}_1.exe" || { echo "FAIL: $wdir initial exe missing VAL=17" >&2; exit 1; }
+    grep -q 'VAL=43' "$WIN_DOT_DIR/${wdir}_2.exe" || { echo "FAIL: $wdir warm exe retained stale VAL=17 instead of VAL=43!" >&2; exit 1; }
+  )
+done
+echo "(14) Windows amd64_win dotted & CWD-local .lib archives BYPASS bin cache on replacement -> OK"
+
 echo "PASS: testmeta_cas"
