@@ -201,6 +201,59 @@ if host_s in ("Linux", "Darwin"):
 print("p116 extra: adjacent/ws floats, loadopt tmp-reloc alias parity (5 targets), pipe streaming OK")
 PYEOF
 
+# 1b3. >64 live phis on a loop header (union_succ_in fallback) + -d L/-d S/-d R smoke across 5 targets.
+python3 -E - "$QBE" "$TMP_DIR" <<'PYEOF'
+import os, subprocess, sys
+qbe, tmp = sys.argv[1], sys.argv[2]
+lines = [
+    "export function l $many_phis(l %n, l %seed) {",
+    "@start",
+]
+N = 72
+for k in range(N):
+    lines.append(f"\t%init{k} =l add %seed, {k + 1}")
+lines += [
+    "\tjmp @loop",
+    "@loop",
+    "\t%i =l phi @start 0, @body %i1",
+]
+for k in range(N):
+    lines.append(f"\t%v{k} =l phi @start %init{k}, @body %u{k}")
+lines += [
+    "\t%cond =w csltl %i, %n",
+    "\tjnz %cond, @body, @done",
+    "@body",
+    "\t%i1 =l add %i, 1",
+]
+for k in range(N):
+    nxt = (k + 1) % N
+    lines.append(f"\t%u{k} =l add %v{k}, %v{nxt}")
+lines += [
+    "\tjmp @loop",
+    "@done",
+    "\t%acc0 =l copy %v0",
+]
+for k in range(1, N):
+    lines.append(f"\t%acc{k} =l add %acc{k-1}, %v{k}")
+lines += [
+    f"\tret %acc{N-1}",
+    "}",
+]
+p = os.path.join(tmp, "many_phis.ssa")
+open(p, "w").write("\n".join(lines) + "\n")
+for tgt in ("amd64_sysv", "arm64_apple", "arm64", "amd64_win", "arm64_win"):
+    r = subprocess.run([qbe, "-t", tgt, "--obj", p, "-o", os.path.join(tmp, f"mp_{tgt}.o")],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"FAIL: p116 many_phis --obj {tgt} exit {r.returncode}: {r.stderr}")
+for flag in ("L", "S", "R"):
+    r = subprocess.run([qbe, "-t", "amd64_sysv", "-d", flag, "-o", "/dev/null", p],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not r.stderr.strip():
+        raise SystemExit(f"FAIL: p116 many_phis -d {flag} exit {r.returncode}: {r.stderr}")
+print("p116 many_phis: 72 live loop phis (5 --obj targets + -d L/S/R) OK")
+PYEOF
+
 # 1c + 2. Host execution against the C references.
 EXPECT_RUN="lex 40
 multifile 59
@@ -353,7 +406,8 @@ python3 -E "$ROOT_DIR/tests/e2e/p114_qbe_jtbl_edge_spill/gen_cfg.py" "$TMP_DIR/c
 cp "$TMP_DIR/cfg/cfg.ssa" "$F/jtbl_cfg.ssa"
 cp "$TMP_DIR/prog_dev.ssa" "$F/prog_dev.ssa"
 cp "$TMP_DIR/prog_release.ssa" "$F/prog_release.ssa"
-INPUTS="lex.ssa flow.ssa jtbl_cfg.ssa prog_dev.ssa prog_release.ssa"
+cp "$TMP_DIR/many_phis.ssa" "$F/many_phis.ssa"
+INPUTS="lex.ssa flow.ssa jtbl_cfg.ssa prog_dev.ssa prog_release.ssa many_phis.ssa"
 python3 -E "$DIR/mkcheck.py" "$ROOT_DIR/vendor/qbe" "$TMP_DIR/cq"
 printf '#define Deftgt T_amd64_sysv\n' > "$TMP_DIR/cq/config.h"
 echo "p116 checking QBE sanitizers: ${SAN_FLAGS:-<none>}"
@@ -381,8 +435,8 @@ import glob, os, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 cc, san_str, cq = sys.argv[1:4]
 san = san_str.split() if san_str else []
-srcs = sorted(glob.glob("*.c", root_dir=cq) + glob.glob("amd64/*.c", root_dir=cq)
-              + glob.glob("arm64/*.c", root_dir=cq) + glob.glob("rv64/*.c", root_dir=cq))
+srcs = sorted(os.path.relpath(p, cq) for pat in ("*.c", "amd64/*.c", "arm64/*.c", "rv64/*.c")
+              for p in glob.glob(os.path.join(cq, pat)))
 jobs = min(os.cpu_count() or 1, 8)
 def build(f):
     o = os.path.join(cq, f.replace("/", "_") + ".o")
@@ -431,13 +485,13 @@ for T in amd64_sysv arm64_apple arm64 amd64_win; do
   [ "$SUNK" -gt 0 ] || fail "$T: jtbl fixture sinks no spill home"
   echo "p116 checking QBE $T: outputs == out/qbe (also with general phi liveness), sunk homes $SUNK"
 done
-[ "$NOUT" -eq 30 ] || fail "compared $NOUT outputs, want 30"
+[ "$NOUT" -eq 36 ] || fail "compared $NOUT outputs, want 36"
 python3 -E - "$STATS" <<'PYEOF'
 import sys
 tot = {}
 lines = [ln.split() for ln in open(sys.argv[1]).read().split('\n') if ln.strip()]
-if len(lines) != 30:
-    raise SystemExit(f"FAIL: p116 {len(lines)} checking QBE stat lines, want 30")
+if len(lines) != 36:
+    raise SystemExit(f"FAIL: p116 {len(lines)} checking QBE stat lines, want 36")
 for ln in lines:
     if len(ln) != 18:
         raise SystemExit(f"FAIL: p116 malformed stat line {ln}")

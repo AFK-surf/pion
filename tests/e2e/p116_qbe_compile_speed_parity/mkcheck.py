@@ -64,6 +64,118 @@ p116_init(void)
 }
 '''
 
+LIVE_REF = r'''
+static void
+p116_bset_ref(Ref r, Blk *b, int *nlv, Tmp *tmp)
+{
+	if (rtype(r) != RTmp)
+		return;
+	bsset(b->gen, r.val);
+	if (!bshas(b->in, r.val)) {
+		nlv[KBASE(tmp[r.val].cls)]++;
+		bsset(b->in, r.val);
+	}
+}
+
+/* Full-sweep textbook liveness reference that fast filllive() must match word-for-word. */
+static void
+p116_filllive_full(Fn *f)
+{
+	Blk *b;
+	Ins *i;
+	int k, t, m[2], n, first, chg, nlv[2];
+	BSet u[1], v[1];
+	Mem *ma;
+
+	bsinit(u, f->ntmp);
+	bsinit(v, f->ntmp);
+	for (b=f->start; b; b=b->link) {
+		bsinit(b->in, f->ntmp);
+		bsinit(b->out, f->ntmp);
+		bsinit(b->gen, f->ntmp);
+	}
+	first = 1;
+	chg = 1;
+Again:
+	for (n=f->nblk-1; n>=0; n--) {
+		b = f->rpo[n];
+		bscopy(u, b->out);
+		if (b->s1) {
+			liveon(v, b, b->s1);
+			bsunion(b->out, v);
+		}
+		if (b->s2) {
+			liveon(v, b, b->s2);
+			bsunion(b->out, v);
+		}
+		if (b->jmp.type == Jjtbl) {
+			uint32_t jk;
+			for (jk = 0; jk < b->njtbl; jk++) {
+				liveon(v, b, b->jtbl[jk]);
+				bsunion(b->out, v);
+			}
+		}
+		if (!first && bsequal(b->out, u))
+			continue;
+		chg |= !first;
+
+		memset(nlv, 0, sizeof nlv);
+		b->out->t[0] |= T.rglob;
+		bscopy(b->in, b->out);
+		for (t=0; bsiter(b->in, &t); t++)
+			nlv[KBASE(f->tmp[t].cls)]++;
+		if (rtype(b->jmp.arg) == RCall) {
+			b->in->t[0] |= T.retregs(b->jmp.arg, nlv);
+		} else
+			p116_bset_ref(b->jmp.arg, b, nlv, f->tmp);
+		for (k=0; k<2; k++)
+			b->nlive[k] = nlv[k];
+		for (i=&b->ins[b->nins]; i!=b->ins;) {
+			if ((--i)->op == Ocall && rtype(i->arg[1]) == RCall) {
+				b->in->t[0] &= ~T.retregs(i->arg[1], m);
+				for (k=0; k<2; k++) {
+					nlv[k] -= m[k];
+					nlv[k] += T.nrsave[k];
+					if (nlv[k] > b->nlive[k])
+						b->nlive[k] = nlv[k];
+				}
+				b->in->t[0] |= T.argregs(i->arg[1], m);
+				for (k=0; k<2; k++) {
+					nlv[k] -= T.nrsave[k];
+					nlv[k] += m[k];
+				}
+			}
+			if (!req(i->to, R)) {
+				t = i->to.val;
+				if (bshas(b->in, t))
+					nlv[KBASE(f->tmp[t].cls)]--;
+				bsset(b->gen, t);
+				bsclr(b->in, t);
+			}
+			for (k=0; k<2; k++)
+				switch (rtype(i->arg[k])) {
+				case RMem:
+					ma = &f->mem[i->arg[k].val];
+					p116_bset_ref(ma->base, b, nlv, f->tmp);
+					p116_bset_ref(ma->index, b, nlv, f->tmp);
+					break;
+				default:
+					p116_bset_ref(i->arg[k], b, nlv, f->tmp);
+					break;
+				}
+			for (k=0; k<2; k++)
+				if (nlv[k] > b->nlive[k])
+					b->nlive[k] = nlv[k];
+		}
+	}
+	if (chg) {
+		first = 0;
+		chg = 0;
+		goto Again;
+	}
+}
+'''
+
 LIVE_CHECK = r'''
 void
 filllive(Fn *f)
@@ -270,13 +382,11 @@ def main():
     if k < 0 or live.count(head) != 1:
         raise SystemExit("FAIL: p116 mkcheck: live.c has no single `filllive` definition")
     body = live[k:]
-    skip = '\t\tif (!first && !dirty[b->id])\n\t\t\tcontinue;\n'
-    fast = once(body, skip, '\t\tif (!first && !dirty[b->id]) {\n\t\t\tp116_live_skips++;\n\t\t\tcontinue;\n\t\t}\n',
+    skip = '\t\t\tif (!dirty[b->id])\n\t\t\t\tcontinue;\n'
+    fast = once(body, skip, '\t\t\tif (!dirty[b->id]) {\n\t\t\t\tp116_live_skips++;\n\t\t\t\tcontinue;\n\t\t\t}\n',
                 'filllive dirty skip')
-    full = once(body, skip, '', 'filllive dirty skip (full sweep)')
     fast = fast.replace(head, 'static void\np116_filllive_fast(Fn *f)\n{', 1)
-    full = full.replace(head, 'static void\np116_filllive_full(Fn *f)\n{', 1)
-    live = live[:k] + STATS + '\n' + full + '\n' + fast + '\n' + LIVE_CHECK
+    live = live[:k] + STATS + '\n' + LIVE_REF + '\n' + fast + '\n' + LIVE_CHECK
     (out / 'live.c').write_text(live)
 
     ssa = (out / 'ssa.c').read_text()
