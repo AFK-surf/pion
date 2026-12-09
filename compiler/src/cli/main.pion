@@ -13848,7 +13848,7 @@ fn drv_cstub_base_key(
   src_hash : String,
 ) -> String {
   sha256_hex(
-    "cstub-v4|" +
+    "cstub-v5|" +
     qbe_target +
     "|" +
     pkg_name +
@@ -13871,7 +13871,7 @@ fn drv_cstub_base_key(
 
 ///|
 fn drv_cstub_final_key(base_key : String, hdrs_fp : String) -> String {
-  sha256_hex("cstub-v4-obj|" + base_key + "|" + hdrs_fp)
+  sha256_hex("cstub-v5-obj|" + base_key + "|" + hdrs_fp)
 }
 
 ///|
@@ -14726,17 +14726,419 @@ fn drv_cstub_append_dep_args(
 }
 
 ///|
-/// Return `true` when C/C++ source or header text contains directives whose
-/// external file reads are invisible to compiler `-MD` / `/sourceDependencies`
-/// (GNU/Clang inline-asm `.incbin`/`.include`, C23 `#embed`).
+/// Return `true` only when user `cc_flags` do not invoke external response/config/
+/// specs/plugin/PCH/PGO/assembler/preprocessor passthrough files whose inputs are
+/// invisible to `-MD` / `/sourceDependencies`.
+fn drv_cstub_cc_flags_cacheable(flags : Array[String]) -> Bool {
+  let mut i = 0
+  while i < flags.length() {
+    let raw = flags[i]
+    if drv_starts_with(raw, "@") || drv_starts_with(raw, "-B") {
+      return false
+    }
+    let fl = drv_ascii_lower(raw)
+    if drv_starts_with(fl, "-specs") ||
+      drv_starts_with(fl, "--specs") ||
+      drv_starts_with(fl, "--config") ||
+      drv_starts_with(fl, "--embed-dir") ||
+      drv_starts_with(fl, "/clang:@") ||
+      drv_starts_with(fl, "-wa,") ||
+      drv_starts_with(fl, "-wp,") ||
+      fl == "-xassembler" ||
+      fl == "-xpreprocessor" ||
+      fl == "-xclang" ||
+      drv_starts_with(fl, "-fplugin=") ||
+      drv_starts_with(fl, "-fplugin-arg-") ||
+      drv_starts_with(fl, "-fprofile-use") ||
+      drv_starts_with(fl, "-fprofile-instr-use") ||
+      drv_starts_with(fl, "-fprofile-sample-use") ||
+      drv_starts_with(fl, "-fsanitize-blacklist") ||
+      drv_starts_with(fl, "-fsanitize-ignorelist") ||
+      drv_starts_with(fl, "-fmodule-file") ||
+      drv_starts_with(fl, "-fprebuilt-module-path") ||
+      fl == "-include-pch" ||
+      drv_starts_with(fl, "-include-pch=") ||
+      fl == "-flto" ||
+      drv_starts_with(fl, "-flto=") ||
+      fl == "-emit-llvm" ||
+      drv_starts_with(fl, "/yu") ||
+      drv_starts_with(fl, "/fp") ||
+      drv_starts_with(fl, "/fi") {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Return `true` when non-comment C/C++ source or header text contains directives
+/// whose external file reads are invisible to compiler `-MD` / `/sourceDependencies`
+/// (GNU/Clang inline-asm `.incbin`/`.include`, C23 `#embed`). Comments (`//`, `/* */`)
+/// are stripped while string/char literals are preserved so `__asm__(".incbin ...")`
+/// is detected without false-positives on comments mentioning `#embed`/`.incbin`.
 fn drv_text_has_uncacheable_cstub_directive(txt : String) -> Bool {
-  if txt.length() < 6 {
+  let n = txt.length()
+  if n < 6 {
     return false
   }
-  let low = drv_ascii_lower(txt)
-  drv_find_substr(low, ".incbin", 0) >= 0 ||
-  drv_find_substr(low, ".include", 0) >= 0 ||
-  drv_find_substr(low, "#embed", 0) >= 0
+  let sb = StringBuilder()
+  let mut i = 0
+  let mut in_str = 0
+  while i < n {
+    let c = str_code_at(txt, i)
+    if c == 92 && i + 1 < n {
+      let nc = str_code_at(txt, i + 1)
+      if nc == 10 {
+        i = i + 2
+        continue
+      }
+      if nc == 13 && i + 2 < n && str_code_at(txt, i + 2) == 10 {
+        i = i + 3
+        continue
+      }
+    }
+    if in_str != 0 {
+      if c == 92 && i + 1 < n {
+        let nc = str_code_at(txt, i + 1)
+        sb.write_char(c.unsafe_to_char())
+        if nc >= 65 && nc <= 90 {
+          sb.write_char((nc + 32).unsafe_to_char())
+        } else {
+          sb.write_char(nc.unsafe_to_char())
+        }
+        i = i + 2
+        continue
+      }
+      if c == in_str {
+        in_str = 0
+      }
+      if c >= 65 && c <= 90 {
+        sb.write_char((c + 32).unsafe_to_char())
+      } else {
+        sb.write_char(c.unsafe_to_char())
+      }
+      i = i + 1
+      continue
+    }
+    if c == 47 && i + 1 < n {
+      let nc = str_code_at(txt, i + 1)
+      if nc == 47 {
+        i = i + 2
+        while i < n && str_code_at(txt, i) != 10 {
+          i = i + 1
+        }
+        sb.write_char(' ')
+        continue
+      }
+      if nc == 42 {
+        i = i + 2
+        while i + 1 < n && !(str_code_at(txt, i) == 42 && str_code_at(txt, i + 1) == 47) {
+          i = i + 1
+        }
+        i = if i + 1 < n { i + 2 } else { n }
+        sb.write_char(' ')
+        continue
+      }
+    }
+    if c == 34 || c == 39 {
+      in_str = c
+      sb.write_char(c.unsafe_to_char())
+      i = i + 1
+      continue
+    }
+    if c == 35 {
+      sb.write_char('#')
+      i = i + 1
+      while i < n && (str_code_at(txt, i) == 32 || str_code_at(txt, i) == 9) {
+        i = i + 1
+      }
+      continue
+    }
+    if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_char(c.unsafe_to_char())
+    }
+    i = i + 1
+  }
+  let stripped = sb.to_string()
+  drv_find_substr(stripped, ".incbin", 0) >= 0 ||
+  drv_find_substr(stripped, ".include", 0) >= 0 ||
+  drv_find_substr(stripped, "#embed", 0) >= 0
+}
+
+///|
+/// Return `true` when non-comment C/C++ source text contains inline-assembly
+/// keywords (`asm`/`__asm`/`__asm__`), token pasting (`##`), or directive
+/// tokens that warrant running `cc -E` on cache miss to inspect macro-expanded
+/// directives (e.g. `#define GAS_OP(x) "." #x; __asm__(GAS_OP(incbin) ...)`).
+fn drv_text_needs_pp_cstub_scan(txt : String) -> Bool {
+  let n = txt.length()
+  if n < 3 {
+    return false
+  }
+  let sb = StringBuilder()
+  let mut i = 0
+  let mut in_str = 0
+  while i < n {
+    let c = str_code_at(txt, i)
+    if c == 92 && i + 1 < n {
+      let nc = str_code_at(txt, i + 1)
+      if nc == 10 {
+        i = i + 2
+        continue
+      }
+      if nc == 13 && i + 2 < n && str_code_at(txt, i + 2) == 10 {
+        i = i + 3
+        continue
+      }
+    }
+    if in_str != 0 {
+      if c == 92 && i + 1 < n {
+        i = i + 2
+        continue
+      }
+      if c == in_str {
+        in_str = 0
+      }
+      i = i + 1
+      continue
+    }
+    if c == 47 && i + 1 < n {
+      let nc = str_code_at(txt, i + 1)
+      if nc == 47 {
+        i = i + 2
+        while i < n && str_code_at(txt, i) != 10 {
+          i = i + 1
+        }
+        sb.write_char(' ')
+        continue
+      }
+      if nc == 42 {
+        i = i + 2
+        while i + 1 < n && !(str_code_at(txt, i) == 42 && str_code_at(txt, i + 1) == 47) {
+          i = i + 1
+        }
+        i = if i + 1 < n { i + 2 } else { n }
+        sb.write_char(' ')
+        continue
+      }
+    }
+    if c == 34 || c == 39 {
+      in_str = c
+      sb.write_char(' ')
+      i = i + 1
+      continue
+    }
+    if c >= 65 && c <= 90 {
+      sb.write_char((c + 32).unsafe_to_char())
+    } else {
+      sb.write_char(c.unsafe_to_char())
+    }
+    i = i + 1
+  }
+  let code = sb.to_string()
+  drv_find_substr(code, "asm", 0) >= 0 ||
+  drv_find_substr(code, "##", 0) >= 0 ||
+  drv_find_substr(code, "incbin", 0) >= 0 ||
+  drv_find_substr(code, "embed", 0) >= 0
+}
+
+///|
+fn drv_hex_nibble(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+///|
+/// Fold adjacent C string literals (`"." "incbin"` -> `".incbin"`), decode
+/// `\xHH` / `\OOO` escapes inside string literals, and check preprocessed C
+/// text for `.incbin`, `.include`, or `#embed`.
+fn drv_pp_has_uncacheable_directive(pp_txt : String) -> Bool {
+  let n = pp_txt.length()
+  let sb = StringBuilder()
+  let mut i = 0
+  let mut in_str = false
+  while i < n {
+    let c = str_code_at(pp_txt, i)
+    if in_str {
+      if c == 92 && i + 1 < n {
+        let nc = str_code_at(pp_txt, i + 1)
+        if nc == 120 && i + 2 < n {
+          // \xHH hex escape
+          let mut esc_v = 0
+          let mut j = i + 2
+          let mut got = false
+          while j < n {
+            let h = drv_hex_nibble(str_code_at(pp_txt, j))
+            if h < 0 {
+              break
+            }
+            esc_v = (esc_v * 16 + h) & 255
+            got = true
+            j = j + 1
+          }
+          if got {
+            let lo = if esc_v >= 65 && esc_v <= 90 { esc_v + 32 } else { esc_v }
+            sb.write_char(lo.unsafe_to_char())
+            i = j
+            continue
+          }
+        } else if nc >= 48 && nc <= 55 {
+          // \OOO octal escape (1..3 digits)
+          let mut esc_v = 0
+          let mut j = i + 1
+          let mut cnt = 0
+          while j < n && cnt < 3 {
+            let oc = str_code_at(pp_txt, j)
+            if oc < 48 || oc > 55 {
+              break
+            }
+            esc_v = (esc_v * 8 + (oc - 48)) & 255
+            j = j + 1
+            cnt = cnt + 1
+          }
+          let lo = if esc_v >= 65 && esc_v <= 90 { esc_v + 32 } else { esc_v }
+          sb.write_char(lo.unsafe_to_char())
+          i = j
+          continue
+        }
+        sb.write_char(c.unsafe_to_char())
+        let lo = if nc >= 65 && nc <= 90 { nc + 32 } else { nc }
+        sb.write_char(lo.unsafe_to_char())
+        i = i + 2
+        continue
+      }
+      if c == 34 {
+        // Peek past whitespace and `# line` markers for adjacent string literal `"..."`
+        let mut p = i + 1
+        while p < n {
+          let pc = str_code_at(pp_txt, p)
+          if pc == 32 || pc == 9 || pc == 13 || pc == 10 {
+            p = p + 1
+          } else if pc == 35 && (p == 0 || str_code_at(pp_txt, p - 1) == 10) {
+            while p < n && str_code_at(pp_txt, p) != 10 {
+              p = p + 1
+            }
+          } else {
+            break
+          }
+        }
+        if p < n && str_code_at(pp_txt, p) == 34 {
+          i = p + 1
+          continue
+        }
+        in_str = false
+        sb.write_char('"')
+        i = i + 1
+        continue
+      }
+      let lo = if c >= 65 && c <= 90 { c + 32 } else { c }
+      sb.write_char(lo.unsafe_to_char())
+      i = i + 1
+      continue
+    }
+    if c == 34 {
+      in_str = true
+      sb.write_char('"')
+      i = i + 1
+      continue
+    }
+    if c == 35 {
+      sb.write_char('#')
+      i = i + 1
+      while i < n && (str_code_at(pp_txt, i) == 32 || str_code_at(pp_txt, i) == 9) {
+        i = i + 1
+      }
+      continue
+    }
+    let lo = if c >= 65 && c <= 90 { c + 32 } else { c }
+    sb.write_char(lo.unsafe_to_char())
+    i = i + 1
+  }
+  let folded = sb.to_string()
+  drv_find_substr(folded, ".incbin", 0) >= 0 ||
+  drv_find_substr(folded, ".include", 0) >= 0 ||
+  drv_find_substr(folded, "#embed", 0) >= 0
+}
+
+///|
+fn drv_cstub_run_pp_directive_check(
+  world : World,
+  compile_argv : Array[String],
+  obj_tmp : String,
+) -> Bool {
+  if compile_argv.length() == 0 {
+    return true
+  }
+  let pp_tmp = obj_tmp + ".pp.i"
+  let pp_argv : Array[String] = [compile_argv[0]]
+  let mut i = 1
+  while i < compile_argv.length() {
+    let a = compile_argv[i]
+    if a == "-MD" || a == "/clang:-MD" || a == "-c" {
+      i = i + 1
+      continue
+    }
+    if a == "-MF" || a == "-o" {
+      i = i + 2
+      continue
+    }
+    if drv_starts_with(a, "/clang:-MF") {
+      i = i + 1
+      continue
+    }
+    pp_argv.push(a)
+    i = i + 1
+  }
+  pp_argv.push("-E")
+  pp_argv.push("-o")
+  pp_argv.push(pp_tmp)
+  let rc = drv_exec_quiet(world, pp_argv, true)
+  if rc != 0 {
+    let _ = fs_remove(world, pp_tmp)
+    return true
+  }
+  let bad = match fs_read(world, pp_tmp) {
+    Ok(pp_txt) => drv_pp_has_uncacheable_directive(pp_txt)
+    Err(_) => true
+  }
+  let _ = fs_remove(world, pp_tmp)
+  bad
+}
+
+///|
+fn drv_cstub_argv_needs_pp_scan(compile_argv : Array[String]) -> Bool {
+  let mut i = 1
+  while i < compile_argv.length() {
+    let a = compile_argv[i]
+    let mut def_arg = ""
+    if (a == "-D" || a == "/D") && i + 1 < compile_argv.length() {
+      def_arg = compile_argv[i + 1]
+    } else if drv_starts_with(a, "-D") || drv_starts_with(a, "/D") {
+      def_arg = a
+    }
+    if def_arg.length() > 0 {
+      let low = drv_ascii_lower(def_arg)
+      if drv_find_substr(low, "asm", 0) >= 0 ||
+        drv_find_substr(low, "incbin", 0) >= 0 ||
+        drv_find_substr(low, ".include", 0) >= 0 ||
+        drv_find_substr(low, "embed", 0) >= 0 ||
+        drv_find_substr(low, "##", 0) >= 0 {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
 }
 
 ///|
@@ -14752,6 +15154,7 @@ fn drv_cstub_parse_and_hash_deps(
   search_dirs : Array[String],
   hash_sys_hdrs : Bool,
   sys_drive : String,
+  compile_argv : Array[String],
 ) -> Result[(Array[String], Array[String], Array[String], String), String] {
   match drv_lstat_regular_size(world, dep_tmp) {
     Some(_) => ()
@@ -14840,24 +15243,44 @@ fn drv_cstub_parse_and_hash_deps(
   }
   // 0. Reject C/C++ sources or tracked headers containing inline-assembly or C23
   //    file-inclusion directives (`.incbin`, `.include`, `#embed`) whose external
-  //    inputs are invisible to `-MD` / `/sourceDependencies`.
+  //    inputs are invisible to `-MD` / `/sourceDependencies`. When non-comment
+  //    source text or `-D` flags mention inline `asm`/`##`, verify the real
+  //    preprocessed output (`cc -E`) with adjacent-string folding so macro-built
+  //    directives like `GAS_OP(incbin)` are caught with zero false positives.
+  let mut needs_pp = !is_cl_exe && drv_cstub_argv_needs_pp_scan(compile_argv)
   match fs_read(world, src_path) {
-    Ok(src_txt) =>
+    Ok(src_txt) => {
       if drv_text_has_uncacheable_cstub_directive(src_txt) {
         return Err("uncacheable_directive")
       }
+      if !is_cl_exe && !needs_pp && drv_text_needs_pp_cstub_scan(src_txt) {
+        needs_pp = true
+      }
+    }
     Err(_) => return Err("src_read")
   }
   let mut di = 0
   while di < hdrs.length() {
     match fs_read(world, hdrs[di]) {
-      Ok(htxt) =>
+      Ok(htxt) => {
         if drv_text_has_uncacheable_cstub_directive(htxt) {
           return Err("uncacheable_directive")
         }
+        if !is_cl_exe &&
+          !needs_pp &&
+          !drv_starts_with(hdrs[di], "/usr/") &&
+          !drv_starts_with(hdrs[di], "/Library/") &&
+          !drv_starts_with(hdrs[di], "/Applications/") &&
+          drv_text_needs_pp_cstub_scan(htxt) {
+          needs_pp = true
+        }
+      }
       Err(_) => return Err("hdr_read")
     }
     di = di + 1
+  }
+  if needs_pp && drv_cstub_run_pp_directive_check(world, compile_argv, obj_tmp) {
+    return Err("uncacheable_directive")
   }
   // 1. Hash all tracked headers + skipped immutable SDK dirs uncached FIRST.
   drv_sort_strings(hdrs)
@@ -14996,6 +15419,7 @@ fn drv_cstub_publish_one(
   pin : DrvCasPinSession,
   out_consumed : Array[String],
   out_inputs_incomplete : Array[Bool],
+  compile_argv : Array[String],
 ) -> Result[(String, String, Bool), String] {
   match drv_lstat_regular_size(world, obj_tmp) {
     Some(_) => ()
@@ -15005,6 +15429,23 @@ fn drv_cstub_publish_one(
     if !drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed) {
       out_inputs_incomplete[0] = true
     }
+  }
+  if base_key.length() == 0 {
+    if out_inputs_incomplete.length() > 0 {
+      out_inputs_incomplete[0] = true
+    }
+    let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
+      Some(h) => h
+      None => drv_tmp_tag(world, obj_tmp)
+    }
+    let local_key = drv_cstub_final_key("uncacheable_flags", "local:" + obj_hash)
+    if trace_cas {
+      io_eprintln(
+        world,
+        "[cas] cstub=" + src_path + " BYPASS (uncacheable cc_flags)",
+      )
+    }
+    return Ok((local_key, obj_tmp, true))
   }
   // Re-hash `src_path` uncached after compile: if it changed since `src_hash`
   // or we cannot pin CAS entries, skip CAS publishing completely and link
@@ -15040,6 +15481,7 @@ fn drv_cstub_publish_one(
       search_dirs,
       hash_sys_hdrs,
       sys_drive,
+      compile_argv,
     )
   {
     Ok(v) => v
@@ -15332,6 +15774,7 @@ fn drv_compile_ws_c_sources(
       cc_flags.push(user_cc_flags[i])
       i = i + 1
     }
+    let cstub_flags_ok = drv_cstub_cc_flags_cacheable(user_cc_flags)
     let mut si = 0
     while si < c_sources.length() {
       let src_path = c_sources[si]
@@ -15389,20 +15832,22 @@ fn drv_compile_ws_c_sources(
       )
       let mut hit_final_key = ""
       let no_track : Array[String] = []
-      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, no_track) {
-        Some(fk) => {
-          let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
-          if drv_cas_pin_and_verify(
-            world,
-            cache_dir,
-            pin,
-            ["cstub_" + fk, "cstub_dep_" + base_key],
-            [obj_path],
-          ) {
-            hit_final_key = fk
+      if cstub_flags_ok {
+        match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, no_track) {
+          Some(fk) => {
+            let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
+            if drv_cas_pin_and_verify(
+              world,
+              cache_dir,
+              pin,
+              ["cstub_" + fk, "cstub_dep_" + base_key],
+              [obj_path],
+            ) {
+              hit_final_key = fk
+            }
           }
+          None => ()
         }
-        None => ()
       }
       if hit_final_key.length() > 0 {
         let obj_path = cache_dir + "/obj/cstub_" + hit_final_key + ".o"
@@ -15453,17 +15898,21 @@ fn drv_compile_ws_c_sources(
           }
         }
         let compile_norm_src = drv_cstub_canon_path(world, src_path)
-        let compile_base_key = drv_cstub_base_key(
-          qbe_target,
-          node.name,
-          compiler,
-          cc_ver_fp,
-          sys_env_fp,
-          eff_cc_flags_joined,
-          rt_inc_dirs_joined,
-          compile_norm_src,
-          compile_src_hash,
-        )
+        let compile_base_key = if cstub_flags_ok {
+          drv_cstub_base_key(
+            qbe_target,
+            node.name,
+            compiler,
+            cc_ver_fp,
+            sys_env_fp,
+            eff_cc_flags_joined,
+            rt_inc_dirs_joined,
+            compile_norm_src,
+            compile_src_hash,
+          )
+        } else {
+          ""
+        }
         let sz = fs_size(world, src_path)
         let slot_idx = slot_objs.length()
         slot_objs.push("")
@@ -15663,6 +16112,7 @@ fn drv_compile_ws_c_sources(
         pin,
         [],
         [],
+        m.argv,
       )
       {
         Err(e) => {
@@ -32640,6 +33090,7 @@ fn drv_cstub_queue_group(
     cc_flags.push(user_cc_flags[i])
     i = i + 1
   }
+  let cstub_flags_ok = drv_cstub_cc_flags_cacheable(user_cc_flags)
   let mut any_cxx = false
   let mut si = 0
   while si < c_sources.length() {
@@ -32694,20 +33145,22 @@ fn drv_cstub_queue_group(
       src_hash,
     )
     let mut hit_final_key = ""
-    match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
-      Some(fk) => {
-        let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
-        if drv_cas_pin_and_verify(
-          world,
-          cache_dir,
-          pin,
-          ["cstub_" + fk, "cstub_dep_" + base_key],
-          [obj_path],
-        ) {
-          hit_final_key = fk
+    if cstub_flags_ok {
+      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
+        Some(fk) => {
+          let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
+          if drv_cas_pin_and_verify(
+            world,
+            cache_dir,
+            pin,
+            ["cstub_" + fk, "cstub_dep_" + base_key],
+            [obj_path],
+          ) {
+            hit_final_key = fk
+          }
         }
+        None => ()
       }
-      None => ()
     }
     if hit_final_key.length() > 0 {
       let obj_path = cache_dir + "/obj/cstub_" + hit_final_key + ".o"
@@ -32720,7 +33173,7 @@ fn drv_cstub_queue_group(
       out_objs.push(obj_path)
       out_keys.push("cstub_" + hit_final_key)
     } else {
-      let mi = match seen_miss_base.get(base_key) {
+      let mi = match (if cstub_flags_ok { seen_miss_base.get(base_key) } else { None }) {
         Some(idx) => idx
         None => {
           // Snapshot ancestor identities strictly BEFORE pre_hash_ms and
@@ -32733,19 +33186,25 @@ fn drv_cstub_queue_group(
             None => return Err("failed to read c_source " + src_path)
           }
           let compile_norm_src = drv_cstub_canon_path(world, src_path)
-          let compile_base_key = drv_cstub_base_key(
-            qbe_target,
-            node.name,
-            compiler,
-            cc_ver_fp,
-            sys_env_fp,
-            eff_cc_flags_joined,
-            rt_inc_dirs_joined,
-            compile_norm_src,
-            compile_src_hash,
-          )
+          let compile_base_key = if cstub_flags_ok {
+            drv_cstub_base_key(
+              qbe_target,
+              node.name,
+              compiler,
+              cc_ver_fp,
+              sys_env_fp,
+              eff_cc_flags_joined,
+              rt_inc_dirs_joined,
+              compile_norm_src,
+              compile_src_hash,
+            )
+          } else {
+            ""
+          }
           let idx = miss_specs.length()
-          seen_miss_base.set(base_key, idx)
+          if cstub_flags_ok {
+            seen_miss_base.set(base_key, idx)
+          }
           let argv : Array[String] = [compiler]
           let mut fi = 0
           while fi < eff_cc_flags.length() {
@@ -33238,6 +33697,7 @@ fn drv_compile_ws_c_sources_parallel(
         pin,
         out_consumed,
         out_inputs_incomplete,
+        drv_unpack_str_list(drv_unpack_str_list(miss_specs[mi])[2]),
       )
     {
       Err(e) => return drv_cstub_fail_with_cleanup(world, stage_dir, e)

@@ -1709,4 +1709,116 @@ if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
   fi
 fi
 
+# R16-1: `[link.test] cc_flags = ["@/abs/flags.rsp"]` must bypass cstub/testbin caching so
+# modifying the response file (-DASSET_VALUE=7 -> 8) invalidates warm CAS builds.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  RSP_PKG="$TMP/cc_rsp_pkg"
+  CAS_RSP="$TMP/cas_cc_rsp"
+  mkdir -p "$RSP_PKG/src" "$CAS_RSP"
+  RSP_FILE="$TMP/compiler-flags.rsp"
+  cat > "$RSP_PKG/pion.toml" <<EOF
+[package]
+name = "cc_rsp_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["bridge.c"]
+cc_flags = ["@$RSP_FILE"]
+EOF
+  cat > "$RSP_PKG/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+  cat > "$RSP_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn bridge() -> Int = "bridge"
+test "rsp_value" { debug_assert(bridge() == 7, "rsp changed") }
+EOF
+  printf '#include <stdint.h>\nint64_t bridge(void) { return ASSET_VALUE; }\n' > "$RSP_PKG/bridge.c"
+  printf '%s\n' "-DASSET_VALUE=7" > "$RSP_FILE"
+  PION_CACHE_DIR="$CAS_RSP" "$PIONC" test --no-run --json -o "$TMP/rsp_v1" "$RSP_PKG" > "$TMP/rsp_v1.json"
+  "$TMP/rsp_v1" 0
+  printf '%s\n' "-DASSET_VALUE=8" > "$RSP_FILE"
+  PION_CACHE_DIR="$CAS_RSP" "$PIONC" test --no-run --json -o "$TMP/rsp_v2" "$RSP_PKG" > "$TMP/rsp_v2.json"
+  if "$TMP/rsp_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: warm CAS served stale binary after cc_flags @rsp file changed (7 -> 8)" >&2
+    exit 1
+  fi
+fi
+
+# R16-2: Comments mentioning `#embed` or `.incbin` in C sources must NOT trigger
+# false-positive uncacheable-cstub / `-o` overwrite refusal.
+CMT_PKG="$TMP/cmt_embed_pkg"
+CAS_CMT="$TMP/cas_cmt_embed"
+mkdir -p "$CMT_PKG/src" "$CAS_CMT"
+cat > "$CMT_PKG/pion.toml" <<'EOF'
+[package]
+name = "cmt_embed_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["bridge.c"]
+EOF
+cat > "$CMT_PKG/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+cat > "$CMT_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn bridge() -> Int = "bridge"
+test "cmt_ok" { debug_assert(bridge() == 7, "ok") }
+EOF
+printf '#include <stdint.h>\nint64_t bridge(void) { return 7; }\n' > "$CMT_PKG/bridge.c"
+PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_PKG" > "$TMP/cmt1.json"
+"$TMP/cmt_out" 0
+printf '/* Design note: #embed and .incbin are unnecessary here. */\n// #embed\n#include <stdint.h>\nint64_t bridge(void) { return 7; }\n' > "$CMT_PKG/bridge.c"
+PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_PKG" > "$TMP/cmt2.json"
+"$TMP/cmt_out" 0
+
+# R16-3: Macro-constructed `.incbin` (`#define GAS_OP(x) "." #x`) must also be caught via
+# `cc -E` adjacent-string folding so updating the embedded blob invalidates warm CAS builds.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  MINCBIN_PKG="$TMP/macro_incbin_pkg"
+  CAS_MINCBIN="$TMP/cas_macro_incbin"
+  mkdir -p "$MINCBIN_PKG/src" "$CAS_MINCBIN"
+  MINCBIN_BLOB="$MINCBIN_PKG/data.bin"
+  cat > "$MINCBIN_PKG/pion.toml" <<'EOF'
+[package]
+name = "macro_incbin_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["bridge.c"]
+EOF
+  cat > "$MINCBIN_PKG/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+  cat > "$MINCBIN_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn bridge() -> Int = "bridge"
+test "macro_incbin_value" { debug_assert(bridge() == 7, "macro incbin changed") }
+EOF
+  if [ "$(uname -s)" = "Darwin" ]; then
+    cat > "$MINCBIN_PKG/bridge.c" <<EOF
+#include <stdint.h>
+#define GAS_OP(name) "." #name
+__asm__(".const_data\n_asset_data:\n" GAS_OP(incbin) " \"$MINCBIN_BLOB\"\n");
+extern const unsigned char asset_data[];
+int64_t bridge(void) { return (int64_t)asset_data[0]; }
+EOF
+  else
+    cat > "$MINCBIN_PKG/bridge.c" <<EOF
+#include <stdint.h>
+#define GAS_OP(name) "." #name
+__asm__(".pushsection .rodata\nasset_data:\n" GAS_OP(incbin) " \"$MINCBIN_BLOB\"\n.popsection\n");
+extern const unsigned char asset_data[];
+int64_t bridge(void) { return (int64_t)asset_data[0]; }
+EOF
+  fi
+  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([7]))' "$MINCBIN_BLOB"
+  PION_CACHE_DIR="$CAS_MINCBIN" "$PIONC" test --no-run --json -o "$TMP/mincbin_v1" "$MINCBIN_PKG" > "$TMP/mincbin_v1.json"
+  "$TMP/mincbin_v1" 0
+  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([8]))' "$MINCBIN_BLOB"
+  PION_CACHE_DIR="$CAS_MINCBIN" "$PIONC" test --no-run --json -o "$TMP/mincbin_v2" "$MINCBIN_PKG" > "$TMP/mincbin_v2.json"
+  if "$TMP/mincbin_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: warm CAS served stale binary after macro-built GAS_OP(incbin) blob changed (7 -> 8)" >&2
+    exit 1
+  fi
+fi
+
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
