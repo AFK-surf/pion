@@ -8712,44 +8712,101 @@ if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || 
     console.error("FAIL T2A cascade heap_top shrink:", getEffTop(), hp0, getHugeHead());
     process.exit(1);
   }
-  // Folio low-address hole carving when pinned: allocate 3.77 MB huge H, exhaust 64 KiB cushion + pin above H,
-  // free H into ctl+276, then allocate 200 KiB small + 20x32 KiB medium + 2x131 KiB medium -> ZERO memory.grow!
+  // Best-fit smallest-hole low-address carving (<= 1 MiB) on a fresh instance (no prior 8 MB mapped tail)
   {
-    const hBig = he.p1_alloc(3770000n);
-    const hBigBase = Number(hBig) - 8;
-    const hBigEnd = hBigBase + getDv().getUint32(hBigBase, true);
+    const cInst = new WebAssembly.Instance(mod, {});
+    const ce = cInst.exports;
+    const cCtl = ce.__pion_slab_ctl.value >>> 0;
+    const cDv = () => new DataView(ce.memory.buffer);
+    const cPages = () => ce.memory.buffer.byteLength >>> 16;
+    ce.p1_free(ce.p1_alloc(16n));
+    const hMed = ce.p1_alloc(900000n); // 901,120 B <= 1 MiB
+    const hMedBase = Number(hMed) - 8;
+    const hMedEnd = hMedBase + cDv().getUint32(hMedBase, true);
     const spill = [];
-    for (let i = 0; i < 180; i++) spill.push(he.p1_alloc(440n)); // > 64 KiB -> spills above hBig!
-    const topPin = he.p1_alloc(64n);
-    if (Number(topPin) < hBigEnd) {
-      console.error("FAIL Folio repro setup: topPin did not spill above hBig:", { topPin, hBigEnd });
+    for (let i = 0; i < 180; i++) spill.push(ce.p1_alloc(440n)); // > 64 KiB -> spills above hMed
+    const topPin = ce.p1_alloc(64n);
+    if (Number(topPin) < hMedEnd) {
+      console.error("FAIL low-address carve setup: topPin did not spill above hMed:", { topPin, hMedEnd });
       process.exit(1);
     }
-    const pBeforeHole = pages();
-    he.p1_free(hBig);
-    if (getHugeHead() !== hBigBase) {
-      console.error("FAIL Folio repro: freed hBig not at huge_head:", getHugeHead(), hBigBase);
+    const pBeforeHole = cPages();
+    ce.p1_free(hMed);
+    if (cDv().getUint32(cCtl + 276, true) !== hMedBase) {
+      console.error("FAIL low-address carve: freed hMed not at huge_head:", cDv().getUint32(cCtl + 276, true), hMedBase);
       process.exit(1);
     }
     const carved = [];
-    for (let i = 0; i < 400; i++) carved.push(he.p1_alloc(440n));   // ~200 KiB small carved from hBig
-    for (let i = 0; i < 20; i++) carved.push(he.p1_alloc(32000n));  // 640 KiB medium carved from hBig
-    for (let i = 0; i < 2; i++) carved.push(he.p1_alloc(130000n));  // 262 KiB medium carved from hBig
-    if (pages() !== pBeforeHole) {
-      console.error("FAIL Folio low-address hole carving grew pages:", pages(), "!==", pBeforeHole);
+    for (let i = 0; i < 300; i++) carved.push(ce.p1_alloc(440n));   // ~150 KiB small (spills past <64K mapped tail into hMed)
+    for (let i = 0; i < 10; i++) carved.push(ce.p1_alloc(32000n));  // 320 KiB medium carved from hMed
+    for (let i = 0; i < 2; i++) carved.push(ce.p1_alloc(130000n));  // 262 KiB medium carved from hMed
+    if (cPages() !== pBeforeHole) {
+      console.error("FAIL low-address hole carving grew pages:", cPages(), "!==", pBeforeHole);
       process.exit(1);
     }
+    let inHole = 0;
     for (const p of carved) {
-      if (Number(p) < hBigBase || Number(p) >= hBigEnd) {
-        console.error("FAIL Folio carved ptr outside low-address huge hole:", { p: Number(p), hBigBase, hBigEnd });
-        process.exit(1);
-      }
+      if (Number(p) >= hMedBase && Number(p) < hMedEnd) inHole++;
     }
-    verifyHeapWalk("after_folio_hole_carve");
-    for (const p of carved) he.p1_free(p);
-    he.p1_free(topPin);
-    for (const p of spill) he.p1_free(p);
-    verifyHeapWalk("after_folio_hole_free");
+    if (inHole < 180) {
+      console.error("FAIL low-address hole carving did not reuse hMed:", { inHole, total: carved.length, hMedBase, hMedEnd });
+      process.exit(1);
+    }
+    for (const p of carved) ce.p1_free(p);
+    ce.p1_free(topPin);
+    for (const p of spill) ce.p1_free(p);
+  }
+  // P1-1 deterministic regression: Frontier re-merge must swallow any huge hole ending right at bump_ptr
+  {
+    const rInst = new WebAssembly.Instance(mod, {});
+    const re = rInst.exports;
+    const rCtl = re.__pion_slab_ctl.value >>> 0;
+    const rDv = () => new DataView(re.memory.buffer);
+    re.p1_free(re.p1_alloc(16n));
+    const SZ = 800000n; // <= 1 MiB so smalls carve directly from freed Y
+    const X = re.p1_alloc(SZ), Y = re.p1_alloc(SZ), Z = re.p1_alloc(SZ), M = re.p1_alloc(100000n);
+    const ys = Number(Y) - 8, ye = ys + rDv().getUint32(ys, true);
+    re.p1_free(Y);
+    const smalls = []; let carved = 0n;
+    for (let i = 0; i < 2000; i++) {
+      const p = re.p1_alloc(200n);
+      if (Number(p) >= ys && Number(p) < ye) { carved = p; break; }
+      smalls.push(p);
+    }
+    if (carved === 0n) {
+      console.error("FAIL P1-1 setup: smalls did not carve from Y");
+      process.exit(1);
+    }
+    re.p1_free(X);
+    re.p1_free(carved);
+    re.p1_free(Z);
+    re.p1_free(M);
+    if (rDv().getUint32(rCtl + 276, true) !== 0) {
+      console.error("FAIL P1-1 Frontier re-merge left adjacent huge hole:", rDv().getUint32(rCtl + 276, true));
+      process.exit(1);
+    }
+    for (const p of smalls) re.p1_free(p);
+  }
+  // P1-2 deterministic regression: alternating 5 MB / 3 MB framebuffers + 300x200B persistent pins must NOT nibble lone > 1 MiB slot
+  {
+    const sInst = new WebAssembly.Instance(mod, {});
+    const se = sInst.exports;
+    se.p1_free(se.p1_alloc(16n));
+    const sp0 = se.memory.buffer.byteLength >>> 16;
+    const pins = [];
+    const sizes = [5000000n, 3000000n];
+    for (let c = 0; c < 40; c++) {
+      const a = se.p1_alloc(sizes[c % 2]);
+      for (let j = 0; j < 300; j++) pins.push(se.p1_alloc(200n));
+      while (pins.length > 3000) se.p1_free(pins.shift());
+      se.p1_free(a);
+    }
+    const grown = (se.memory.buffer.byteLength >>> 16) - sp0;
+    if (grown > 100) {
+      console.error("FAIL P1-2 alternating 5M/3M framebuffer regressed:", grown, "pages (> 100)");
+      process.exit(1);
+    }
+    for (const p of pins) se.p1_free(p);
   }
   // Folio 4096 px framebuffer (27,648,000 B) + exact 1-page (64 KiB) non-huge growth (ZERO 32-page overgrow!)
   {
@@ -8977,10 +9034,10 @@ const { pathToFileURL } = require("url");
     const getPages = () => he.memory.buffer.byteLength >>> 16;
     he.p1_free(he.p1_alloc(16n));
     const hp0 = getEff();
-    // JS allocates A (2 MiB), Wasm allocates B (2 MiB), JS allocates C (2 MiB), Wasm pins top with 100 KiB medium
-    const a = prtH.pion_ptr_alloc(2097152n);
-    const b = he.p1_alloc(2097152n);
-    const c = prtH.pion_ptr_alloc(2097152n);
+    // JS allocates A (300 KiB), Wasm allocates B (300 KiB), JS allocates C (300 KiB), Wasm pins top with 100 KiB medium
+    const a = prtH.pion_ptr_alloc(300000n);
+    const b = he.p1_alloc(300000n);
+    const c = prtH.pion_ptr_alloc(300000n);
     // Small JS alloc while A/B/C live must land in low-address 64 KiB cushion below A (NOT pin C)!
     const jsLow = prtH.pion_ptr_alloc(48n);
     if (Number(jsLow) >= Number(a)) {
@@ -8989,12 +9046,12 @@ const { pathToFileURL } = require("url");
     }
     const pin = he.p1_alloc(100000n);
     const pagesPinned = getPages();
-    // Cross-free in reverse-owner order: Wasm frees A, JS frees C, JS frees B -> single 3-way coalesced node!
+    // Cross-free in reverse-owner order: Wasm frees A, JS frees C, JS frees B -> single 3-way coalesced node (909,312 B <= 1 MiB)!
     he.p1_free(a);
     prtH.pion_ptr_free(c);
     prtH.pion_ptr_free(b);
     const head = getHuge();
-    if (head === 0 || getDv().getUint32(head, true) !== 3 * 2101248 || getDv().getUint32(head + 8, true) !== 0) {
+    if (head === 0 || getDv().getUint32(head, true) !== 3 * 303104 || getDv().getUint32(head + 8, true) !== 0) {
       console.error("FAIL T2A mixed JS<->Wasm 3-way coalesce:", head, head ? getDv().getUint32(head, true) : 0);
       process.exit(1);
     }
@@ -9005,8 +9062,8 @@ const { pathToFileURL } = require("url");
       console.error("FAIL ABI v5 mixed medium low-address carve:", { pages: getPages(), pagesPinned, jsMedCarve, wasmMedCarve, head });
       process.exit(1);
     }
-    const jsSplit = prtH.pion_ptr_alloc(2000000n);
-    const wasmWhole = he.p1_alloc(4100000n);
+    const jsSplit = prtH.pion_ptr_alloc(250000n);
+    const wasmWhole = he.p1_alloc(500000n);
     if (getPages() !== pagesPinned) {
       console.error("FAIL T2A mixed split/whole reuse grew pages:", getPages(), pagesPinned);
       process.exit(1);
@@ -9021,6 +9078,96 @@ const { pathToFileURL } = require("url");
     if (getHuge() !== 0) {
       console.error("FAIL T2A mixed cascade shrink huge residual:", getHuge(), getEff(), hp0);
       process.exit(1);
+    }
+  }
+  // 6d. Cross-runtime randomized allocator invariant fuzzer (20 seeds x 1000 ops: Wasm <-> Node/Web JS parity)
+  {
+    const ALLOC_MG = 0x50494f4e, FREE_MG = 0x46524545;
+    const SMALL = [32, 48, 64, 96, 128, 192, 256, 384, 512];
+    const mkRng = (seed) => {
+      let s = BigInt(seed) * 0x9E3779B97F4A7C15n + 1n;
+      return () => { s ^= s << 13n; s &= (1n << 64n) - 1n; s ^= s >> 7n; s ^= s << 17n; s &= (1n << 64n) - 1n; return Number(s >> 11n) / 2 ** 53; };
+    };
+    for (let si = 0; si < 20; si++) {
+      const seed = 55400 + si;
+      const R = mkRng(seed);
+      const isMixed = si >= 6;
+      let instF, prtF = null;
+      if (isMixed) {
+        const rtF = mod.createPionRuntime({});
+        ({ instance: instF } = await WebAssembly.instantiate(bytes, rtF.imports));
+        rtF.bindExports(instF.exports);
+        prtF = rtF.imports.pion_rt;
+      } else {
+        instF = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+      }
+      const fe = instF.exports;
+      const fCtl = fe.__pion_slab_ctl.value >>> 0;
+      const u32 = (a) => new DataView(fe.memory.buffer).getUint32(a, true);
+      fe.p1_free(fe.p1_alloc(16n));
+      const baseLive = (() => {
+        const hb = u32(fCtl + 44), eff = Math.max(u32(fCtl + 36), u32(fCtl + 280));
+        let c = hb, n = 0;
+        while (c < eff) { const sz = u32(c); if (u32(c + 4) === ALLOC_MG) n++; c += sz; }
+        return n;
+      })();
+      const live = new Map();
+      const fillPat = (p, n, tag) => { const u = new Uint8Array(fe.memory.buffer, p, n); for (let i = 0; i < n - 1; i += 97) u[i] = (tag + i) & 255; if (n) u[n - 1] = tag & 255; };
+      const chkPat = (p, n, tag) => { const u = new Uint8Array(fe.memory.buffer, p, n); for (let i = 0; i < n - 1; i += 97) if (u[i] !== ((tag + i) & 255)) return i; if (n && u[n - 1] !== (tag & 255)) return n - 1; return -1; };
+      const checkInv = (lbl) => {
+        const bp = u32(fCtl + 36), be = u32(fCtl + 40), hb = u32(fCtl + 44), ht = u32(fCtl + 280);
+        const eff = Math.max(bp, ht), inSub = ht > bp, memEnd = Math.min(fe.memory.buffer.byteLength, 0xFFFF0000);
+        if (inSub && (be < bp || be > ht)) throw new Error(`${lbl}: sub bounds`);
+        if (!inSub && be < bp) throw new Error(`${lbl}: frontier be<bp`);
+        if (be > memEnd) throw new Error(`${lbl}: be>memEnd`);
+        const blocks = new Map(); let cur = hb;
+        while (cur < eff) {
+          if (inSub && cur === bp && be > bp) { cur = be; continue; }
+          const sz = u32(cur), mg = u32(cur + 4);
+          if (sz < 16 || (sz & 15) || cur + sz > eff || (mg !== ALLOC_MG && mg !== FREE_MG)) throw new Error(`${lbl}: corrupt @${cur}`);
+          if (inSub && cur < bp && cur + sz > bp) throw new Error(`${lbl}: straddle @${cur}`);
+          blocks.set(cur, { sz, mg }); cur += sz;
+        }
+        if (cur !== eff) throw new Error(`${lbl}: walk overshoot`);
+        for (const [p, v] of live) {
+          const b = blocks.get(p - 8);
+          if (!b || b.mg !== ALLOC_MG || b.sz < v.sz + 8 || chkPat(p, v.sz, v.tag) >= 0) throw new Error(`${lbl}: live corrupt ${p}`);
+        }
+        let allocCnt = 0; for (const [, b] of blocks) if (b.mg === ALLOC_MG) allocCnt++;
+        if (allocCnt !== baseLive + live.size) throw new Error(`${lbl}: allocCnt ${allocCnt} != ${baseLive + live.size}`);
+        const listed = new Set();
+        const walkList = (head, nm, expSz) => { let c = head, n = 0; while (c) { if (++n > 1e6) throw new Error(`${lbl}: ${nm} cycle`); const b = blocks.get(c); if (!b || b.mg !== FREE_MG || (expSz && b.sz !== expSz) || listed.has(c)) throw new Error(`${lbl}: ${nm} bad ${c}`); listed.add(c); c = u32(c + 8); } };
+        for (let i = 0; i < 9; i++) walkList(u32(fCtl + i * 4), `s${i}`, SMALL[i]);
+        for (let i = 0; i < 18; i++) { const msb = 9 + (i >> 1); walkList(u32(fCtl + 96 + i * 4), `m${i}`, ((i & 1) ? (3 << (msb - 1)) : (1 << msb)) + 16); }
+        let hc = u32(fCtl + 276), hp = 0; walkList(hc, "huge", 0);
+        while (hc) { const sz = u32(hc); if (sz < 200704 || (sz & 4095) || (hp && !(hp < hc)) || (hp && hp + u32(hp) === hc) || hc + sz === eff) throw new Error(`${lbl}: huge inv @${hc}`); hp = hc; hc = u32(hc + 8); }
+        for (const [a, b] of blocks) if (b.mg === FREE_MG && !listed.has(a) && b.sz >= 32) throw new Error(`${lbl}: lost free @${a}`);
+      };
+      let tagc = 1;
+      for (let op = 0; op < 1000; op++) {
+        const r = R();
+        if (r < 0.55 || live.size === 0) {
+          const k = R();
+          const sz = k < 0.6 ? (1 + Math.floor(R() * 504)) : (k < 0.9 ? (505 + Math.floor(R() * 196100)) : (196617 + Math.floor(R() * 2500000)));
+          const p = Number((prtF && R() < 0.5) ? prtF.pion_ptr_alloc(BigInt(sz)) : fe.p1_alloc(BigInt(sz)));
+          if (!p || live.has(p)) throw new Error(`seed${seed} op${op}: bad alloc ${p}`);
+          const tag = (tagc++ * 37) & 255; fillPat(p, sz, tag); live.set(p, { sz, tag });
+        } else if (r < 0.97) {
+          const keys = [...live.keys()];
+          const p = R() < 0.3 ? keys[keys.length - 1] : keys[Math.floor(R() * keys.length)];
+          const v = live.get(p); if (chkPat(p, v.sz, v.tag) >= 0) throw new Error(`seed${seed} op${op}: data corrupt`);
+          live.delete(p);
+          if (prtF && R() < 0.5) prtF.pion_ptr_free(BigInt(p)); else fe.p1_free(BigInt(p));
+        } else if (r < 0.99) {
+          fe.memory.grow(1 + Math.floor(R() * 2));
+        } else {
+          for (const p of [...live.keys()]) { live.delete(p); fe.p1_free(BigInt(p)); }
+        }
+        if (op % 100 === 0) checkInv(`seed${seed}_op${op}`);
+      }
+      checkInv(`seed${seed}_end`);
+      for (const p of [...live.keys()]) { live.delete(p); fe.p1_free(BigInt(p)); }
+      checkInv(`seed${seed}_freeall`);
     }
   }
   console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1 + grow_oom_rc=ok + mixed_huge_coalesce=ok): OK");
