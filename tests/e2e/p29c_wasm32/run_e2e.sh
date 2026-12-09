@@ -6321,6 +6321,8 @@ pub fn main(world : World) -> Int {
     _ => return 4
   }
   if tcp_shutdown_write(world, 0) != -1 { return 5 }
+  let empty_sb = StringBuilder()
+  if tcp_write_sb_nb(world, 0, empty_sb, 0) != -1 { return 11 }
   if poll_wakeup_open(world) != -1L { return 6 }
   if poll_wakeup_signal(world, 0) { return 7 }
   if poll_wakeup_drain(world, 0) != -1 { return 8 }

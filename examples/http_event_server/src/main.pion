@@ -668,6 +668,59 @@ fn net_api(world : World, failures : AtomicInt) -> Unit {
   let w1 = net::tcp_write_nb_result(world, sfd, "xpong", 1)
   expect(world, failures, w1 == net::IoResult::Bytes(4), "write pong")
   expect(world, failures, tcp_read(world, cfd, 4) == "pong", "client got pong")
+  let zsb = StringBuilder()
+  zsb.write_string("zbuf!")
+  let wsb = net::tcp_write_sb_nb_result(world, sfd, zsb, 1)
+  expect(world, failures, wsb == net::IoResult::Bytes(4), "write sb nb")
+  expect(world, failures, tcp_read(world, cfd, 4) == "buf!", "client got sb")
+  let zb = Bytes::new(3)
+  zb[0] = b'a'
+  zb[1] = b'b'
+  zb[2] = b'c'
+  let wb = net::tcp_write_bytes_nb_result(world, sfd, zb, 1)
+  expect(world, failures, wb == net::IoResult::Bytes(2), "write bytes nb")
+  expect(world, failures, tcp_read(world, cfd, 2) == "bc", "client got bytes")
+  let zib = ImmBytes::from_bytes(zb)
+  let wib = net::tcp_write_imm_bytes_nb_result(world, sfd, zib, 0)
+  expect(world, failures, wib == net::IoResult::Bytes(3), "write imm_bytes nb")
+  expect(world, failures, tcp_read(world, cfd, 3) == "abc", "client got imm_bytes")
+  let tq = net::write_queue_new()
+  net::wq_push(tq, "hi ")
+  net::wq_push(tq, "tail")
+  expect(world, failures, net::wq_flush_result(world, sfd, tq) == net::FlushResult::Flushed && net::wq_is_empty(tq), "tail direct flush")
+  expect(world, failures, tcp_read(world, cfd, 7) == "hi tail", "client got tail")
+  expect(world, failures, net::wq_send_sb_result(world, sfd, tq, zsb) == net::FlushResult::Flushed, "wq_send_sb")
+  expect(world, failures, tcp_read(world, cfd, 5) == "zbuf!", "client got wq_send_sb")
+  expect(world, failures, net::wq_send_result(world, sfd, tq, "direct") == net::FlushResult::Flushed, "wq_send")
+  expect(world, failures, tcp_read(world, cfd, 6) == "direct", "client got wq_send")
+  // Partial-write backpressure test for wq_send_sb_result (4 MiB > loopback socket buffer)
+  let big_sb = StringBuilder::with_capacity(4 * 1024 * 1024)
+  let mut bi = 0
+  while bi < 4 * 1024 * 1024 {
+    big_sb.write_byte(((bi * 13 + 7) % 26 + 65).to_byte())
+    bi = bi + 1
+  }
+  let big_want = big_sb.to_string()
+  let sb_first = net::wq_send_sb_result(world, sfd, tq, big_sb)
+  expect(world, failures, sb_first == net::FlushResult::WouldBlock && net::wq_pending(tq) > 0, "wq_send_sb partial backpressure")
+  let sb_got = StringBuilder::with_capacity(4 * 1024 * 1024)
+  let mut sb_flushed = false
+  let mut sb_stalls = 0
+  while sb_got.length() < big_want.length() && sb_stalls == 0 {
+    while sb_got.length() < big_want.length() - net::wq_pending(tq) && sb_stalls == 0 {
+      let c = tcp_read(world, cfd, 1 << 20)
+      if c.length() == 0 {
+        sb_stalls = 1
+      }
+      sb_got.write_string(c)
+    }
+    if !sb_flushed && sb_stalls == 0 {
+      if net::wq_flush_result(world, sfd, tq) == net::FlushResult::Flushed {
+        sb_flushed = true
+      }
+    }
+  }
+  expect(world, failures, sb_stalls == 0 && net::wq_is_empty(tq) && sb_got.to_string() == big_want, "wq_send_sb 4 MiB exact match")
   // 16 MiB in 64 KiB, small and odd-sized pieces: more than loopback socket
   // buffers hold on every OS, so the first flush must report backpressure.
   let q = net::write_queue_new()

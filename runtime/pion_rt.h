@@ -82,6 +82,18 @@ typedef struct PionStrBuf {
     char *data;
 } PionStrBuf;
 
+#ifdef __cplusplus
+static_assert(sizeof(PionStrBuf) == sizeof(PionBytes) &&
+              offsetof(PionStrBuf, len) == offsetof(PionBytes, len) &&
+              offsetof(PionStrBuf, data) == offsetof(PionBytes, data),
+              "PionStrBuf and PionBytes layouts must match");
+#else
+_Static_assert(sizeof(PionStrBuf) == sizeof(PionBytes) &&
+               offsetof(PionStrBuf, len) == offsetof(PionBytes, len) &&
+               offsetof(PionStrBuf, data) == offsetof(PionBytes, data),
+               "PionStrBuf and PionBytes layouts must match");
+#endif
+
 typedef struct PionArray {
     int64_t len;
     int64_t cap;
@@ -402,6 +414,7 @@ int32_t  pion_tcp_set_nonblock(void *w_ptr, int32_t fd, int32_t enable);
 int32_t  pion_tcp_accept_nb(void *w_ptr, int32_t listen_fd);
 int32_t  pion_tcp_read_nb(void *w_ptr, int32_t fd, void *sb_ptr, int32_t max_bytes);
 int32_t  pion_tcp_write_nb(void *w_ptr, int32_t fd, void *data_str, int32_t offset);
+int32_t  pion_tcp_write_buf_nb(void *w_ptr, int32_t fd, void *buf_ptr, int32_t offset);
 int32_t  pion_poll_create(void *w_ptr);
 int32_t  pion_poll_ctl(void *w_ptr, int32_t pfd, int32_t op, int32_t fd, int32_t events);
 int32_t  pion_poll_wait(void *w_ptr, int32_t pfd, void *out_fds, void *out_events,
