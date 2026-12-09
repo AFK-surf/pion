@@ -4671,3 +4671,136 @@ test "p146_fp_directed_rounding_ssa_wasm_and_inline" {
   assert_eq(n_f64_ceil, 2)
   assert_eq(n_f64_trunc, 2)
 }
+
+///|
+fn pir_test_find_from(hay : String, needle : String, start : Int) -> Int {
+  let n = hay.length()
+  let m = needle.length()
+  if m == 0 {
+    return start
+  }
+  let mut i = start
+  while i + m <= n {
+    if hay.slice(i, i + m) == needle {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+test "pir_str_span_map_entry_concat_scratch_and_push_move" {
+  let src =
+    #|struct Entry {
+    #|  key : String
+    #|  body : String
+    #|}
+    #|
+    #|pub fn span_map_concat(m : Map[String, Int64], line : String, n : Int) -> String {
+    #|  let k = line.slice(0, 3)
+    #|  match m.get(k) {
+    #|    Some(prev) => m.set(k, prev + n.to_int64())
+    #|    None => m.set(k, n.to_int64())
+    #|  }
+    #|  let tail = line.slice(3, 6)
+    #|  "A|" + k + "|" + n.to_string() + "|" + tail
+    #|}
+    #|
+    #|pub fn span_sb(line : String) -> String {
+    #|  let sb = StringBuilder()
+    #|  sb.write_string(line.slice(1, 4))
+    #|  sb.to_string()
+    #|}
+    #|
+    #|pub fn fallback_mut(m : Map[String, Int], k : String) -> Unit {
+    #|  match m.get(k) {
+    #|    Some(v) => {
+    #|      m.set("other", 1)
+    #|      m.set(k, v + 1)
+    #|    }
+    #|    None => m.set(k, 1)
+    #|  }
+    #|}
+    #|
+    #|pub fn push_move_entries(a : String, b : String) -> Array[Entry] {
+    #|  let out : Array[Entry] = []
+    #|  let mut i = 0
+    #|  while i < 2 {
+    #|    let k = a + i.to_string()
+    #|    let v = b + i.to_string()
+    #|    out.push(Entry::{ key: k, body: v })
+    #|    if i == 1 {
+    #|      return out
+    #|    }
+    #|    i = i + 1
+    #|  }
+    #|  out
+    #|}
+    #|
+    #|pub fn push_dup_and_live(a : String) -> (Array[Entry], String) {
+    #|  let out : Array[Entry] = []
+    #|  let x = a + "!"
+    #|  let y = a + "?"
+    #|  out.push(Entry::{ key: x, body: x })
+    #|  out.push(Entry::{ key: y, body: y })
+    #|  (out, y)
+    #|}
+    #|
+    #|fn call_with(f : (Int) -> Int, x : Int) -> Int { f(x) }
+    #|pub fn closure_last_if(line : String, n : Int) -> Int {
+    #|  let k = line.slice(0, 3)
+    #|  let r = if n > 0 {
+    #|    let f = fn(x : Int) -> Int { k.length() + x }
+    #|    call_with(f, n)
+    #|  } else { 0 }
+    #|  r
+    #|}
+    #|pub fn closure_ret_if(line : String, n : Int) -> Int {
+    #|  let k = line.slice(0, 3)
+    #|  if n > 0 {
+    #|    let f = fn(x : Int) -> Int { k.length() + x }
+    #|    call_with(f, n)
+    #|  } else { 0 }
+    #|}
+  let cr = check_source_files_full("pir_perf_opt", ["t.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "amd64_sysv").ssa
+  // 1. span_map_concat (per-function check): deferred slices, single-probe scalar entry, stack int scratch + span concat
+  let sm_i = pir_test_find_from(ssa, "pion_fn_span_map_concat(", 0)
+  assert_true(sm_i >= 0, "found span_map_concat")
+  let sm_end = pir_test_find_from(ssa, "\n}\n", sm_i)
+  let sm_body = ssa.slice(sm_i, sm_end)
+  assert_true(sm_body.contains("call $pion_str_slice_data("), "expected pion_str_slice_data in span_map_concat")
+  assert_true(sm_body.contains("call $pion_map_scalar_entry("), "expected pion_map_scalar_entry in span_map_concat")
+  assert_true(sm_body.contains("call $pion_strbuf_push_int("), "expected stack pion_strbuf_push_int in span_map_concat")
+  assert_true(sm_body.contains("call $pion_str_concat_spans("), "expected pion_str_concat_spans in span_map_concat")
+  let sb_i = pir_test_find_from(ssa, "pion_fn_span_sb(", 0)
+  assert_true(sb_i >= 0, "found span_sb")
+  let sb_body = ssa.slice(sb_i, pir_test_find_from(ssa, "\n}\n", sb_i))
+  assert_true(sb_body.contains("call $pion_strbuf_push_slice("), "expected pion_strbuf_push_slice in span_sb")
+  // 1b. closure_last_if & closure_ret_if MUST NOT defer slice across returning/last-stmt closure capture
+  let cli_i = pir_test_find_from(ssa, "pion_fn_closure_last_if(", 0)
+  assert_true(cli_i >= 0, "found closure_last_if")
+  let cli_body = ssa.slice(cli_i, pir_test_find_from(ssa, "\n}\n", cli_i))
+  assert_true(!cli_body.contains("pion_str_slice_data"), "closure_last_if must not defer span")
+  let cri_i = pir_test_find_from(ssa, "pion_fn_closure_ret_if(", 0)
+  assert_true(cri_i >= 0, "found closure_ret_if")
+  let cri_body = ssa.slice(cri_i, pir_test_find_from(ssa, "\n}\n", cri_i))
+  assert_true(!cri_body.contains("pion_str_slice_data"), "closure_ret_if must not defer span")
+  // 2. fallback_mut must NOT fuse into pion_map_scalar_entry (has side-effecting call before m.set)
+  let fb_i = pir_test_find_from(ssa, "pion_fn_fallback_mut(", 0)
+  assert_true(fb_i >= 0, "found fallback_mut")
+  let fb_end = pir_test_find_from(ssa, "\n}\n", fb_i)
+  let fb_body = ssa.slice(fb_i, fb_end)
+  assert_true(!fb_body.contains("pion_map_scalar_entry"), "fallback_mut must not fuse")
+  // 3. push_move_entries: k and v moved into Entry without pion_rc_inc
+  let pm_i = pir_test_find_from(ssa, "pion_fn_push_move_entries(", 0)
+  assert_true(pm_i >= 0, "found push_move_entries")
+  let pm_end = pir_test_find_from(ssa, "\n}\n", pm_i)
+  let pm_body = ssa.slice(pm_i, pm_end)
+  assert_true(!pm_body.contains("call $pion_rc_inc("), "push_move_entries should move k,v with 0 rc_inc:\n" + pm_body)
+  // 4. Wasm32 target must stay on heap path (no native stack pion_strbuf_push_int / pion_str_concat_spans)
+  let wssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  assert_true(!wssa.contains("pion_strbuf_push_int"), "wasm32 must not use native stack scratch")
+  assert_true(!wssa.contains("pion_map_scalar_entry"), "wasm32 must not use native map_scalar_entry")
+}

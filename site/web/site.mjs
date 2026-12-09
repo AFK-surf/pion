@@ -1,7 +1,7 @@
 import { mountSculptureBackdrop } from './sculpture-hero.mjs';
 
 // Every number below is a measured result from the public benchmark suite
-// (AFK-surf/pion main 1b03e9d, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
+// (AFK-surf/pion compile 1b03e9d / exec PR #556 over f3021bd, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
 const RACE = {
   '50k': [
     ['Go', 'go build (warm stdlib)', 496.2],
@@ -27,10 +27,10 @@ const RACE_SCOPE = {
 // Median ms, V2 real workloads (1 warmup + 5 runs). Order: C, MoonBit, Zig, Rust, Go, Pion.
 const EXEC_LANGS = ['C', 'MoonBit', 'Zig', 'Rust', 'Go', 'Pion'];
 const EXEC = [
-  ['bytecode_vm', '', [48.63, 53.62, 42.40, 48.07, 39.44, 41.25]],
-  ['mt_log_pipeline', ['4 threads', '4 线程'], [38.16, null, 38.50, 36.55, 25.35, 36.63]],
-  ['mt_log_pipeline', ['1 thread', '单线程'], [49.18, 69.03, 43.41, 45.56, 33.07, 50.33]],
-  ['json_query', '11.6 MB', [47.83, 65.67, 42.68, 38.25, 47.50, 50.35]],
+  ['bytecode_vm', '', [50.80, 55.73, 44.57, 49.02, 40.85, 41.32]],
+  ['mt_log_pipeline', ['4 threads', '4 线程'], [37.92, null, 37.49, 38.63, 24.82, 32.19]],
+  ['mt_log_pipeline', ['1 thread', '单线程'], [43.85, 71.71, 43.74, 44.63, 34.81, 44.03]],
+  ['json_query', '11.6 MB', [46.68, 67.50, 45.63, 39.56, 48.54, 48.02]],
 ];
 // Agent-in-the-loop evaluation: [language, classes caught before running (of 12), machine-applicable edits, median check --json ms].
 const AGENT = [['Pion', 12, 12, 10.6], ['Rust', 10, 4, 126.0], ['MoonBit', 10, 0, 75.8], ['Go', 8, 0, 228.6]];

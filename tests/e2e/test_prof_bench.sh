@@ -242,10 +242,11 @@ assert len(c["comparisons"]) == 1 and c["comparisons"][0]["name"] == "work", c
 
 assert p["schema_version"] == 1
 # Setup allocated 500+ strings outside bench_loop and runner allocated World+argv;
-# bench_loop profiler window must see EXACTLY the 5 iterations (2 strings/iter = 10, inuse=0)!
+# bench_loop profiler window must see EXACTLY the 5 iterations
+# (1 string/iter = 5, inuse=0; native concat elides the intermediate k.to_string() heap alloc)!
 ac = p["managed"]["alloc_count"]
 inuse_c = p["managed"]["inuse_count"]
-assert ac == 10, f"expected exact bench_loop alloc_count==10 (5 iters x 2 strings), got {ac}"
+assert ac == 5, f"expected exact bench_loop alloc_count==5 (5 iters x 1 string), got {ac}"
 assert inuse_c == 0, f"expected exact bench_loop inuse_count==0, got {inuse_c}"
 # Hardware counters: an integer when measured, null (never a fake 0) when unavailable.
 assert "hw_instructions" in p and "hw_cycles" in p, p.keys()
@@ -567,9 +568,9 @@ import json, sys
 d = json.loads(sys.argv[1])
 clo = [f for f in d["top_functions"] if f["name"].startswith("closure#")]
 got = sorted((f["file"].replace("\\", "/").split("/")[-1], f["line"], f["alloc_count"]) for f in clo)
-# app calls each closure 300 times, dep 500 times; closure#0 allocates twice per
-# call (to_string + concat), closure#1 once (one fused concat).
-want = sorted([("main.pion", 5, 600), ("main.pion", 6, 300), ("lib.pion", 3, 1000), ("lib.pion", 4, 500)])
+# app calls each closure 300 times, dep 500 times; native concat elides the
+# intermediate to_string() heap alloc, so both closures allocate once per call.
+want = sorted([("main.pion", 5, 300), ("main.pion", 6, 300), ("lib.pion", 3, 500), ("lib.pion", 4, 500)])
 assert got == want, "cross-package closure attribution: got %s want %s" % (got, want)
 fns = {f["name"]: f["file"].replace("\\", "/").split("/")[-1] for f in d["top_functions"] if f["name"] in ("dep_make", "app_make")}
 assert fns == {"dep_make": "lib.pion", "app_make": "main.pion"}, "dependency functions lost file:line: %s" % (fns,)
