@@ -2330,14 +2330,10 @@ fn drv_cas_list_bucket_nofollow(cache_dir : String, bucket : String) -> Array[St
 
 ///|
 /// Lists `dir` without following a symlink at `dir`; returns `None` if `dir`
-/// cannot be opened (e.g. mode `0100` unreadable directory).
-fn drv_list_dir_checked_nofollow(world : World, dir : String) -> Option[Array[String]] {
-  let abs = drv_abs_path(world, dir)
-  let (parent, base) = drv_split_dir_base(world, abs)
-  if parent.length() == 0 || base.length() == 0 || base == "." || base == ".." {
-    return None
-  }
-  drv_cas_list_bucket_nofollow_opt(parent, base)
+/// cannot be opened (e.g. mode `0100` unreadable directory). Preserves all
+/// legal POSIX filename characters including literal backslashes.
+fn drv_list_dir_checked_nofollow(_world : World, dir : String) -> Option[Array[String]] {
+  drv_cas_list_bucket_nofollow_opt(dir, "")
 }
 
 ///|
@@ -7421,6 +7417,51 @@ fn drv_canon_path_with_ancestor(world : World, raw : String) -> String {
 }
 
 ///|
+fn drv_path_has_dotdot(p : String) -> Bool {
+  let n = p.length()
+  let mut i = 0
+  while i < n {
+    while i < n && drv_is_path_sep(str_code_at(p, i)) {
+      i = i + 1
+    }
+    let start = i
+    while i < n && !drv_is_path_sep(str_code_at(p, i)) {
+      i = i + 1
+    }
+    if i - start == 2 && str_code_at(p, start) == 46 && str_code_at(p, start + 1) == 46 {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Resolves a cache root path preserving any leaf symlink (so `lstat` still
+/// detects a legacy root symlink), while letting the OS resolve any `..`
+/// segments through symlinked ancestor directories instead of lexically
+/// popping the preceding segment. Paths without `..` stay lexically normalized.
+fn drv_resolve_cache_root_nofollow(world : World, raw : String) -> String {
+  if !drv_path_has_dotdot(raw) {
+    return drv_normalize_path(raw)
+  }
+  let mut trimmed = raw
+  while trimmed.length() > 1 && drv_is_path_sep(str_code_at(trimmed, trimmed.length() - 1)) {
+    trimmed = slice_str(trimmed, 0, trimmed.length() - 1)
+  }
+  let (parent, base) = drv_split_dir_base(world, trimmed)
+  if base.length() > 0 && base != "." && base != ".." {
+    match drv_canon_out_path(world, if parent.length() > 0 { parent } else { "." }) {
+      Ok(cp) => return drv_join_path(cp, base)
+      Err(_) => ()
+    }
+  }
+  match drv_canon_out_path(world, trimmed) {
+    Ok(cp) => cp
+    Err(_) => drv_normalize_path(raw)
+  }
+}
+
+///|
 /// Raw (non-canonicalized) git dependency cache root: `$PION_GIT_CACHE_DIR`,
 /// else `$PION_DEP_CACHE_DIR/git`, else `$PION_CACHE_DIR/git`, else
 /// `$HOME/.cache/pion/git`. Preserves symlinks so `cache stats` and
@@ -7430,17 +7471,17 @@ fn drv_git_cache_root_raw(world : World) -> String {
   let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
   let custom = drv_env_str(world, "PION_CACHE_DIR")
   if custom_git.length() > 0 {
-    return drv_normalize_path(custom_git)
+    return drv_resolve_cache_root_nofollow(world, custom_git)
   }
   if custom_dep.length() > 0 {
-    return drv_normalize_path(drv_join_path(custom_dep, "git"))
+    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom_dep, "git"))
   }
   if custom.length() > 0 {
-    return drv_normalize_path(drv_join_path(custom, "git"))
+    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom, "git"))
   }
   let home = drv_env_str(world, "HOME")
   if home.length() > 0 {
-    drv_normalize_path(drv_join_path(home, ".cache/pion/git"))
+    drv_resolve_cache_root_nofollow(world, drv_join_path(home, ".cache/pion/git"))
   } else {
     drv_join_path(drv_temp_dir(world), "pion-git")
   }
@@ -14634,20 +14675,22 @@ fn drv_cstub_parse_and_hash_deps(
 
 ///|
 /// Records all raw dependency paths emitted by the C compiler into `dep_tmp`
-/// (independent of whether CAS pinning or publishing succeeds).
+/// (independent of whether CAS pinning or publishing succeeds). Returns `true`
+/// iff `dep_tmp` existed and parsed cleanly; `false` means transitive header
+/// dependencies are unknown (e.g. `-MP` phony rules or missing depfile).
 fn drv_cstub_collect_depfile_paths(
   world : World,
   is_cl_exe : Bool,
   dep_tmp : String,
   out_consumed : Array[String],
-) -> Unit {
+) -> Bool {
   match drv_lstat_regular_size(world, dep_tmp) {
     Some(_) => ()
-    None => return
+    None => return false
   }
   let txt = match fs_read(world, dep_tmp) {
     Ok(t) => t
-    Err(_) => return
+    Err(_) => return false
   }
   let raw_deps : Array[String] = if is_cl_exe {
     match cas_parse_msvc_source_deps(txt) {
@@ -14657,12 +14700,12 @@ fn drv_cstub_collect_depfile_paths(
         }
         incs
       }
-      None => []
+      None => return false
     }
   } else {
     match cas_parse_depfile(txt) {
       Some((_, deps)) => deps
-      None => []
+      None => return false
     }
   }
   let mut i = 0
@@ -14672,6 +14715,7 @@ fn drv_cstub_collect_depfile_paths(
     }
     i = i + 1
   }
+  true
 }
 
 ///|
@@ -14700,12 +14744,17 @@ fn drv_cstub_publish_one(
   out_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
   out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
 ) -> Result[(String, String, Bool), String] {
   match drv_lstat_regular_size(world, obj_tmp) {
     Some(_) => ()
     None => return Err("empty or invalid c_source object " + obj_tmp)
   }
-  drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed)
+  if !drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed) {
+    if out_inputs_incomplete.length() > 0 {
+      out_inputs_incomplete[0] = true
+    }
+  }
   // Re-hash `src_path` uncached after compile: if it changed since `src_hash`
   // or we cannot pin CAS entries, skip CAS publishing completely and link
   // directly from `obj_tmp` (deferring `stage_dir` cleanup to `pin_close`).
@@ -15359,6 +15408,7 @@ fn drv_compile_ws_c_sources(
         out_new_sizes,
         pin,
         [],
+        [],
       )
       {
         Err(e) => {
@@ -15542,6 +15592,7 @@ fn drv_compile_pkg_rc_sources(
   quiet : Bool,
   test_only : Bool,
   out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
 ) -> Result[Unit, String] {
   if !drv_target_is_windows(qbe_target) {
     return Ok(())
@@ -15632,19 +15683,11 @@ fn drv_compile_pkg_rc_sources(
     let rc_dir_raw = drv_parent_dir(rc_path)
     let rc_dir = if rc_dir_raw.length() > 0 { rc_dir_raw } else { "." }
     out_consumed.push(rc_path)
-    if fs_is_dir(world, rc_dir) {
-      let rc_entries = fs_list_dir(world, rc_dir)
-      let mut rcei = 0
-      while rcei < rc_entries.length() {
-        let rce = rc_entries[rcei]
-        if rce.length() > 0 && str_code_at(rce, 0) != 46 {
-          let full = drv_join_path(rc_dir, rce)
-          if !fs_is_dir(world, full) {
-            out_consumed.push(full)
-          }
-        }
-        rcei = rcei + 1
-      }
+    // Windows RC tools (`rc.exe` / `windres`) do not emit a depfile and can
+    // `#include` or reference resources in subdirectories; mark transitive
+    // inputs incomplete so `-o` refuses overwriting existing files fail-closed.
+    if out_inputs_incomplete.length() > 0 {
+      out_inputs_incomplete[0] = true
     }
     let res_fp = drv_rc_dir_fp(world, rc_dir, file_hash_memo)
     let key = sha256_hex(
@@ -23604,6 +23647,7 @@ fn drv_build_nodes_objects_entry(
         false,
         false,
         [],
+        [],
       ) {
         Err(e) => return Err(e)
         Ok(_) => ()
@@ -29704,6 +29748,7 @@ fn drv_check_test_norun_out_overlap(
   out_bin_arg : String,
   active_target : String,
   protected_inputs : Array[String],
+  inputs_incomplete : Bool,
 ) -> Result[Unit, String] {
   if out_bin_arg.length() == 0 {
     return Ok(())
@@ -29742,6 +29787,13 @@ fn drv_check_test_norun_out_overlap(
     }
     i = i + 1
   }
+  if inputs_incomplete && (drv_lstat_kind(dst) != 0 || drv_lstat_kind(out_bin_arg) != 0) {
+    return Err(
+      "refusing to overwrite existing output path `" +
+      out_bin_arg +
+      "`: transitive C/resource dependencies could not be completely verified (export to a new path or remove the existing file first)",
+    )
+  }
   Ok(())
 }
 
@@ -29752,11 +29804,20 @@ fn drv_publish_test_norun_out(
   out_bin_arg : String,
   active_target : String,
   protected_inputs : Array[String],
+  inputs_incomplete : Bool,
 ) -> Result[Unit, String] {
   if out_bin_arg.length() == 0 {
     return Ok(())
   }
-  match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, protected_inputs) {
+  match
+    drv_check_test_norun_out_overlap(
+      world,
+      out_bin_arg,
+      active_target,
+      protected_inputs,
+      inputs_incomplete,
+    )
+  {
     Err(e) => return Err(e)
     Ok(_) => ()
   }
@@ -32231,6 +32292,7 @@ fn drv_compile_ws_c_sources_parallel(
   pin : DrvCasPinSession,
   quiet : Bool,
   out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
 ) -> Result[Unit, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
@@ -32647,6 +32709,7 @@ fn drv_compile_ws_c_sources_parallel(
         cstub_new_sizes,
         pin,
         out_consumed,
+        out_inputs_incomplete,
       )
     {
       Err(e) => return drv_cstub_fail_with_cleanup(world, stage_dir, e)
@@ -32875,6 +32938,7 @@ fn drv_prepare_ws_tests_loaded(
   out_wasm_jobs : Array[Option[DrvWasmTestJob]],
   out_temp_ssas : Array[String],
   out_input_paths : Array[String],
+  out_inputs_incomplete : Array[Bool],
   out_trace_ms : Array[Int64],
 ) -> Result[Int, String] {
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
@@ -33352,6 +33416,7 @@ fn drv_prepare_ws_tests_loaded(
     pin,
     as_json,
     out_input_paths,
+    out_inputs_incomplete,
   ) {
     Err(msg) => {
       if cstub_new_keys.length() > 0 {
@@ -33387,6 +33452,7 @@ fn drv_prepare_ws_tests_loaded(
         as_json,
         false,
         out_input_paths,
+        out_inputs_incomplete,
       ) {
         Err(msg) => {
           if cstub_new_keys.length() > 0 {
@@ -33420,6 +33486,7 @@ fn drv_prepare_ws_tests_loaded(
           as_json,
           true,
           out_input_paths,
+          out_inputs_incomplete,
         ) {
           Err(msg) => {
             if cstub_new_keys.length() > 0 {
@@ -34679,6 +34746,7 @@ fn drv_run_tests_cmd(
     let prep_wasm_jobs : Array[Option[DrvWasmTestJob]] = []
     let prep_temp_ssas : Array[String] = []
     let protected_inputs : Array[String] = []
+    let inputs_incomplete : Array[Bool] = [false]
     if no_run && out_bin_arg.length() > 0 {
       let mut pgi = 0
       while pgi < groups.length() {
@@ -34713,7 +34781,15 @@ fn drv_run_tests_cmd(
         }
         pgi = pgi + 1
       }
-      match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, protected_inputs) {
+      match
+        drv_check_test_norun_out_overlap(
+          world,
+          out_bin_arg,
+          active_target,
+          protected_inputs,
+          false,
+        )
+      {
         Err(e) => {
           drv_cas_pin_close(world, pin)
           return drv_test_fail(world, as_json, e)
@@ -34751,6 +34827,7 @@ fn drv_run_tests_cmd(
             prep_wasm_jobs,
             prep_temp_ssas,
             protected_inputs,
+            inputs_incomplete,
             trace_ms,
           ) {
             Err(msg) => {
@@ -34775,7 +34852,15 @@ fn drv_run_tests_cmd(
       return 1
     }
     if no_run && out_bin_arg.length() > 0 && !had_prep_err {
-      match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, protected_inputs) {
+      match
+        drv_check_test_norun_out_overlap(
+          world,
+          out_bin_arg,
+          active_target,
+          protected_inputs,
+          inputs_incomplete[0],
+        )
+      {
         Err(e) => {
           drv_remove_temp_files(world, prep_temp_ssas)
           drv_cas_pin_close(world, pin)
@@ -34899,6 +34984,7 @@ fn drv_run_tests_cmd(
           out_bin_arg,
           active_target,
           protected_inputs,
+          inputs_incomplete[0],
         ) {
           Err(e) => {
             drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
@@ -35012,7 +35098,7 @@ fn drv_run_tests_cmd(
     ti = ti + 1
   }
   if no_run && out_bin_arg.length() > 0 {
-    match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, loaded.paths) {
+    match drv_check_test_norun_out_overlap(world, out_bin_arg, active_target, loaded.paths, false) {
       Err(e) => return drv_test_fail(world, as_json, e)
       Ok(_) => ()
     }
@@ -35154,6 +35240,7 @@ fn drv_run_tests_cmd(
         out_bin_arg,
         active_target,
         loaded.paths,
+        false,
       ) {
         Err(e) => {
           drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
@@ -35784,17 +35871,17 @@ fn drv_registry_cache_root(world : World) -> String {
   let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
   let custom = drv_env_str(world, "PION_CACHE_DIR")
   if custom_reg.length() > 0 {
-    return drv_normalize_path(custom_reg)
+    return drv_resolve_cache_root_nofollow(world, custom_reg)
   }
   if custom_dep.length() > 0 {
-    return drv_normalize_path(drv_join_path(custom_dep, "registry"))
+    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom_dep, "registry"))
   }
   if custom.length() > 0 {
-    return drv_normalize_path(drv_join_path(custom, "registry"))
+    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom, "registry"))
   }
   let home = drv_env_str(world, "HOME")
   if home.length() > 0 {
-    drv_normalize_path(drv_join_path(home, ".cache/pion/registry"))
+    drv_resolve_cache_root_nofollow(world, drv_join_path(home, ".cache/pion/registry"))
   } else {
     drv_join_path(drv_temp_dir(world), "pion-registry")
   }

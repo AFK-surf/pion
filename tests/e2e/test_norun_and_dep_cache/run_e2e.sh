@@ -311,6 +311,38 @@ grep -q 'overlaps input' "$TMP/err_h_warm.json"
 [ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/helper.c")" = "$C_SHA_BEFORE" ]
 [ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
 
+# Unparseable C depfile (e.g. cc_flags = ["-MP"]): exporting to a NEW path succeeds,
+# while overwriting an EXISTING file (such as value.h) fails closed!
+C_MP_PKG="$TMP/c_mp_pkg"
+mkdir -p "$C_MP_PKG/src"
+cat > "$C_MP_PKG/pion.toml" <<'EOF'
+[package]
+name = "c_mp_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["helper.c"]
+cc_flags = ["-MP"]
+EOF
+cp "$C_PKG/value.h" "$C_MP_PKG/value.h"
+cp "$C_PKG/helper.c" "$C_MP_PKG/helper.c"
+cp "$C_PKG/src/lib.pion" "$C_MP_PKG/src/lib.pion"
+cp "$C_PKG/c_test.pion" "$C_MP_PKG/c_test.pion"
+CAS_MP="$TMP/cas_mp"
+PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$TMP/c_mp_new_bin" --json "$C_MP_PKG" > "$TMP/c_mp_ok.json"
+python3 - "$TMP/c_mp_ok.json" <<'PYEOF'
+import json, subprocess, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+PYEOF
+MP_H_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_MP_PKG/value.h")"
+if PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$C_MP_PKG/value.h" --json "$C_MP_PKG" > "$TMP/err_mp_exist.json" 2>&1; then
+  echo "FAIL: -MP incomplete depfile unexpectedly allowed overwriting existing value.h" >&2
+  exit 1
+fi
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_MP_PKG/value.h")" = "$MP_H_SHA" ]
+
 # Symlink + `..` OS path semantics (both directions):
 # `dir_a/sub -> dir_b/deep` means `dir_a/sub/../t.pion` resolves to `dir_b/t.pion`, NOT `dir_a/t.pion`!
 mkdir -p "$TMP/symdot_a" "$TMP/symdot_b/deep"
@@ -672,6 +704,42 @@ DEP_DIRECT_CLR="$TMP/dep_direct_clr"
 PION_CACHE_DIR="$CAS_DIRECT_CLR" PION_DEP_CACHE_DIR="$DEP_DIRECT_CLR" "$PIONC" fetch --json "$APP_GIT" > "$TMP/fetch_direct.json"
 PION_CACHE_DIR="$CAS_DIRECT_CLR" PION_DEP_CACHE_DIR="$DEP_DIRECT_CLR" "$PIONC" cache clear --all --json > "$TMP/clear_direct.json"
 [ ! -e "$DEP_DIRECT_CLR/git" ]
+
+# Shared `PION_GIT_CACHE_DIR` with symlink + `..`: OS resolves symlink BEFORE `..`!
+# `left/link -> right/deep`, so `left/link/..` resolves to `right`, NOT `left`.
+SD_LEFT="$TMP/sd_left"
+SD_RIGHT="$TMP/sd_right"
+FAKE_REV="1111111111111111111111111111111111111111"
+mkdir -p "$SD_LEFT/git/checkouts" "$SD_RIGHT/deep" "$SD_RIGHT/git/checkouts"
+ln -s "$SD_RIGHT/deep" "$SD_LEFT/link"
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"L" * 17)' "$SD_LEFT/git/checkouts/$FAKE_REV.ro"
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"R" * 31)' "$SD_RIGHT/git/checkouts/$FAKE_REV.ro"
+CAS_SD="$TMP/cas_sd"
+PION_CACHE_DIR="$CAS_SD" PION_DEP_CACHE_DIR="$SD_LEFT/link/.." "$PIONC" cache stats --json > "$TMP/stats_sd.json"
+python3 - "$TMP/stats_sd.json" "$SD_RIGHT" <<'PYEOF'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+want_git = os.path.join(os.path.realpath(sys.argv[2]), "git")
+assert d["ok"] is True, d
+assert os.path.realpath(d["git_cache_dir"]) == want_git, (d["git_cache_dir"], want_git)
+assert d["git"]["bytes"] == 31, d
+PYEOF
+PION_CACHE_DIR="$CAS_SD" PION_DEP_CACHE_DIR="$SD_LEFT/link/.." "$PIONC" cache clear --all --json > "$TMP/clear_sd.json"
+[ -f "$SD_LEFT/git/checkouts/$FAKE_REV.ro" ]
+[ ! -e "$SD_RIGHT/git/checkouts/$FAKE_REV.ro" ]
+
+# POSIX directory name containing a literal backslash inside a Pion checkout must clear cleanly!
+BS_GIT="$TMP/bs_git"
+CAS_BS="$TMP/cas_bs"
+mkdir -p "$BS_GIT/checkouts/$FAKE_REV/sub\\dir" "$CAS_BS"
+printf 'bs-asset\n' > "$BS_GIT/checkouts/$FAKE_REV/sub\\dir/asset.txt"
+PION_CACHE_DIR="$CAS_BS" PION_GIT_CACHE_DIR="$BS_GIT" "$PIONC" cache clear --all --json > "$TMP/clear_bs.json"
+python3 - "$TMP/clear_bs.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["removed_files"] >= 1, d
+PYEOF
+[ ! -e "$BS_GIT" ]
 
 # Shared `PION_GIT_CACHE_DIR` containing ONLY non-Pion user files must report 0 git bytes in
 # `cache stats --json` (consistent with `cache clear --all` leaving them untouched).
