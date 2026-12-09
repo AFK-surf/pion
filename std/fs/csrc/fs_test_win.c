@@ -8,6 +8,7 @@
 #include <winioctl.h>
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 static WCHAR *to_wide(const char *s) {
@@ -45,5 +46,17 @@ int32_t pion_fs_test_set_readonly(const char *path, int32_t ro) {
 int32_t pion_fs_test_make_sparse(int64_t h) {
     DWORD got = 0;
     return DeviceIoControl((HANDLE)(uintptr_t)h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &got, NULL) ? 0 : -1;
+}
+/* Prints once, to stderr (kept in CI logs), whether this host could create
+ * symlinks, i.e. whether the link-dependent test branches ran. */
+int32_t pion_fs_test_note_links(int32_t ok, const char *err) {
+    static int printed = 0;
+    if (!printed) {
+        printed = 1;
+        if (ok) fprintf(stderr, "std/fs test: symlinks available, link tests RAN\n");
+        else fprintf(stderr, "std/fs test: symlinks unavailable (%s), link tests SKIPPED\n", err ? err : "?");
+        fflush(stderr);
+    }
+    return 0;
 }
 #endif

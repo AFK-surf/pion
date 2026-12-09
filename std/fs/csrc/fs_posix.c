@@ -609,7 +609,22 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
     }
     int64_t total = -2;
 #ifdef __APPLE__
-    if (fcopyfile(in, out, NULL, COPYFILE_DATA) == 0) total = (int64_t)sst.st_size;
+    if (fcopyfile(in, out, NULL, COPYFILE_DATA) == 0) {
+        total = (int64_t)sst.st_size;
+    } else if (errno == ENOTSUP || errno == EINVAL) {
+        /* Not supported here: start the read/write loop from scratch. */
+        if (lseek(in, 0, SEEK_SET) < 0 || lseek(out, 0, SEEK_SET) < 0 || ftruncate(out, 0) != 0) {
+            set_errno_err(err_buf, err_cap, "copy: rewind after fcopyfile failed", errno);
+            close(in);
+            close(out);
+            return -1;
+        }
+    } else {
+        set_errno_err(err_buf, err_cap, "copy: fcopyfile failed", errno);
+        close(in);
+        close(out);
+        return -1;
+    }
 #endif
 #if defined(__linux__) && defined(SYS_copy_file_range)
     {
@@ -974,7 +989,11 @@ int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
         set_err(err_buf, err_cap, "unlock: file is closed");
         return -1;
     }
-    if (flock((int)h, LOCK_UN) != 0) {
+    int rc;
+    do {
+        rc = flock((int)h, LOCK_UN);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
         set_errno_err(err_buf, err_cap, "flock(LOCK_UN) failed", errno);
         return -1;
     }

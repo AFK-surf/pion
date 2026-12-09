@@ -373,16 +373,19 @@ int32_t pion_fs_std_stat(const char *path, int32_t len, int32_t follow, int64_t 
         return 0;
     }
     DWORD e = GetLastError();
-    if (is_not_found(e) || e == ERROR_INVALID_NAME || e == ERROR_DIRECTORY) {
+    if (e != ERROR_SHARING_VIOLATION) {
         free(wp);
         set_win_err(err_buf, err_cap, follow ? "stat failed" : "lstat failed", e);
         return is_not_found(e) ? 1 : -1;
     }
-    /* Files the OS keeps open exclusively (pagefile.sys): directory data. */
+    /* Only files the OS keeps open exclusively (pagefile.sys) fall back to
+     * directory data; it describes the name itself, so a reparse point
+     * cannot stand in for its target when following. */
     WIN32_FIND_DATAW fd;
     HANDLE fh = FindFirstFileW(wp, &fd);
     free(wp);
-    if (fh == INVALID_HANDLE_VALUE) {
+    if (fh == INVALID_HANDLE_VALUE || (follow && (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))) {
+        if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
         set_win_err(err_buf, err_cap, follow ? "stat failed" : "lstat failed", e);
         return -1;
     }
@@ -425,16 +428,20 @@ static int delete_handle(HANDLE h, DWORD *err) {
         return 0;
     }
     FILE_BASIC_INFO bi;
+    int cleared = 0;
     if (GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi) &&
         (bi.FileAttributes & FILE_ATTRIBUTE_READONLY)) {
-        bi.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
-        if (bi.FileAttributes == 0) bi.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-        (void)SetFileInformationByHandle(h, FileBasicInfo, &bi, sizeof bi);
+        FILE_BASIC_INFO rw = bi;
+        rw.FileAttributes &= ~(DWORD)FILE_ATTRIBUTE_READONLY;
+        if (rw.FileAttributes == 0) rw.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        cleared = SetFileInformationByHandle(h, FileBasicInfo, &rw, sizeof rw) ? 1 : 0;
     }
     FILE_DISPOSITION_INFO di;
     di.DeleteFile = TRUE;
     if (SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di)) return 2;
     *err = GetLastError();
+    /* Not deleted: put the read-only attribute back. */
+    if (cleared) (void)SetFileInformationByHandle(h, FileBasicInfo, &bi, sizeof bi);
     return 0;
 }
 

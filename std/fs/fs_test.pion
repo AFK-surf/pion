@@ -10,6 +10,8 @@ extern "C" fn c_test_set_readonly(path : Ptr, ro : Int) -> Int = "pion_fs_test_s
 
 extern "C" fn c_test_make_sparse(h : Int64) -> Int = "pion_fs_test_make_sparse"
 
+extern "C" fn c_test_note_links(ok : Int, err : Ptr) -> Int = "pion_fs_test_note_links"
+
 fn check(cond : Bool, what : String) -> Unit {
   debug_assert(cond, what)
 }
@@ -62,9 +64,13 @@ fn exists(path : String) -> Bool {
 /// Mode / privilege), so link-dependent checks are skipped there.
 fn mklink(target : String, link : String) -> Bool {
   match symlink_impl(target, link) {
-    Ok(_) => true
+    Ok(_) => {
+      let _ = c_test_note_links(1, "".as_cstr())
+      true
+    }
     Err(e) => {
       check(is_windows(), "symlink must work on POSIX: " + e)
+      let _ = c_test_note_links(0, e.as_cstr())
       false
     }
   }
@@ -622,5 +628,82 @@ test "copy_file copies procfs files whose size reads 0 (Linux)" {
   let _ = must(copy_file_impl("/proc/self/status", dst), "copy /proc/self/status")
   check(must(stat_raw(dst, true).1, "stat").size > 0L, "copied bytes")
   check(read_all(dst).contains("Pid:"), "content")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "trailing separators never make remove_all follow a link or escape . / .." {
+  let root = tmp_root("trail")
+  let outside = join(root, "outside")
+  let _ = must(create_dir_impl(outside, MODE_DIR), "outside")
+  write_file(join(outside, "keep.txt"), "keep")
+  let sep = if is_windows() { "\\" } else { "/" }
+  let link = join(root, "dirlink")
+  if mklink(outside, link) {
+    // lstat / remove_dir / remove_file / remove_all act on the link itself.
+    check(kind_name(must(stat_raw(link + sep, false).1, "lstat link/").kind) == "link", "lstat(link/) is the link")
+    let _ = must_err(remove_dir_impl(link + sep), "remove_dir(link/)")
+    check(exists(join(outside, "keep.txt")), "remove_dir(link/) left the target")
+    must(remove_all_impl(link + sep + sep), "remove_all(link//)")
+    check(!exists(link), "link removed")
+    check(read_all(join(outside, "keep.txt")) == "keep", "target untouched by remove_all(link/)")
+    check(mklink(outside, link), "relink")
+    must(remove_file_impl(link + sep), "remove_file(link/)")
+    check(!exists(link) && exists(join(outside, "keep.txt")), "remove_file(link/) removed only the link")
+  }
+  let p2 = join(root, "p2")
+  let sub = join(p2, "sub")
+  let _ = must(create_dir_impl(p2, MODE_DIR), "p2")
+  let _ = must(create_dir_impl(sub, MODE_DIR), "sub")
+  write_file(join(p2, "victim.txt"), "v")
+  let _ = must_err(remove_all_impl(sub + sep + ".." + sep), "remove_all(sub/../)")
+  let _ = must_err(remove_all_impl(sub + "/../"), "remove_all(sub/../) with /")
+  let _ = must_err(remove_all_impl(p2 + sep + "." + sep), "remove_all(dir/./)")
+  let _ = must_err(remove_all_impl("." + sep), "remove_all(./)")
+  check(exists(join(p2, "victim.txt")) && exists(sub), "nothing removed by refused paths")
+  if !is_windows() {
+    // `\` is an ordinary character on POSIX: `foo\.` is a plain name.
+    let odd = join(root, "foo\\.")
+    write_file(odd, "x")
+    must(remove_all_impl(odd), "remove_all(foo\\.)")
+    check(!exists(odd), "foo\\. removed")
+  }
+  check(is_root_path("/") && !is_root_path("/tmp"), "POSIX root")
+  check(is_windows() == is_root_path("C:\\"), "drive root only on Windows")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "open refuses truncate + append even with create_new" {
+  let root = tmp_root("tac")
+  let o = OpenOptions::{ ..open_options(), read: false, append: true, truncate: true, create_new: true }
+  let _ = must_err(open_impl(join(root, "x"), o), "truncate + append + create_new")
+  check(!exists(join(root, "x")), "nothing created")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "line reader accepts max_line = 2147483647" {
+  let root = tmp_root("maxl")
+  let p = join(root, "h")
+  write_file(p, "hello")
+  let f = must(open_raw(p, O_READ, MODE_FILE), "open")
+  let r = line_reader(f, 2147483647)
+  match must(read_line_impl(r), "read_line") {
+    Text(s) => check(s == "hello", "line")
+    Eof => check(false, "eof")
+  }
+  must(close_impl(f), "close")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "walk: a dangling-link root stays Symlink; the root of / is named /" {
+  let root = tmp_root("wroot")
+  let dangle = join(root, "dangle")
+  if mklink(join(root, "nowhere"), dangle) {
+    let es = must(walk_impl(dangle, WalkOptions::{ ..walk_options(), follow_symlinks: true }), "walk dangling root")
+    check(es.length() == 1 && kind_name(es[0].kind) == "link" && es[0].depth == 0, "one Symlink entry")
+  }
+  if !is_windows() {
+    let r = must(walk_impl("/", WalkOptions::{ ..walk_options(), max_depth: 0 }), "walk /")
+    check(r.length() == 1 && r[0].name == "/" && r[0].path == "/" && r[0].depth == 0, "root name: '" + r[0].name + "'")
+  }
   must(remove_all_impl(root), "cleanup")
 }

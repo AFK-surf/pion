@@ -208,6 +208,60 @@ pub fn is_windows() -> Bool {
   c_fs_is_windows() != 0
 }
 
+// ---- path naming ----------------------------------------------------------
+
+fn is_sep(c : Int) -> Bool {
+  c == 47 || (is_windows() && c == 92)
+}
+
+/// The path that names the entry itself: trailing separators removed (a
+/// trailing `/` would make the OS resolve a final symlink and act on its
+/// target), roots kept (`/`; Windows `\`, `X:\`). Every API that acts on a
+/// name without following it goes through here.
+fn entry_path(path : String) -> String {
+  let b = path.to_bytes()
+  let mut end = b.length()
+  while end > 1 && is_sep(b[end - 1].to_int()) {
+    end = end - 1
+  }
+  if end == b.length() {
+    return path
+  }
+  // Keep the separator of a Windows drive root (`C:\`, `\\?\C:\`).
+  if is_windows() && end >= 2 && b[end - 1].to_int() == 58 && (end == 2 || is_sep(b[end - 3].to_int())) {
+    end = end + 1
+  }
+  b.view(0, end).to_string()
+}
+
+/// Whether `p` (already `entry_path`) is a filesystem root: `/`; Windows
+/// `\`, `/`, `X:`, `X:\` (also behind `\\?\`).
+fn is_root_path(p : String) -> Bool {
+  let mut s = p
+  if is_windows() {
+    if s.starts_with("\\\\?\\") {
+      s = s.view(4, s.length()).to_string()
+    }
+    let b = s.to_bytes()
+    if b.length() >= 2 && b.length() <= 3 && b[1].to_int() == 58 && (b.length() == 2 || is_sep(b[2].to_int())) {
+      return true
+    }
+  }
+  let b = s.to_bytes()
+  b.length() == 1 && is_sep(b[0].to_int())
+}
+
+/// The last component of `p` (already `entry_path`); `\` separates only on
+/// Windows, so a POSIX name like `foo\.` is one ordinary component.
+fn last_component(p : String) -> String {
+  let b = p.to_bytes()
+  let mut start = b.length()
+  while start > 0 && !is_sep(b[start - 1].to_int()) {
+    start = start - 1
+  }
+  b.view(start, b.length()).to_string()
+}
+
 // ---- file handles ---------------------------------------------------------
 
 /// Opens `path` as `opts` says. `Err` for an empty path, an embedded NUL,
@@ -227,7 +281,7 @@ fn open_flags(opts : OpenOptions) -> Result[Int, String] {
   if (opts.truncate || opts.create || opts.create_new) && !writes {
     return Err("open: truncate, create and create_new need write or append")
   }
-  if opts.truncate && opts.append && !opts.create_new {
+  if opts.truncate && opts.append {
     return Err("open: truncate and append cannot be combined")
   }
   let mut f = 0
@@ -493,7 +547,10 @@ fn meta_from(out : Ptr, path : String) -> Metadata {
 fn stat_raw(path : String, follow : Bool) -> (Int, Result[Metadata, String]) {
   let out = ptr_alloc(64L)
   let err_buf = new_err_buf()
-  let rc = c_fs_stat(path.as_cstr(), path.length(), if follow { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP)
+  // `lstat` describes the name itself, so a trailing separator must not
+  // turn it into the link's target.
+  let p = if follow { path } else { entry_path(path) }
+  let rc = c_fs_stat(p.as_cstr(), p.length(), if follow { 1 } else { 0 }, out, err_buf, ERR_BUF_CAP)
   if rc != 0 {
     ptr_free(out)
     return (rc, Err(take_err(err_buf) + ": " + path))
@@ -571,8 +628,9 @@ pub fn remove_dir(w : World, path : String) -> Result[Unit, String] {
 }
 
 fn remove_dir_impl(path : String) -> Result[Unit, String] {
+  let p = entry_path(path)
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_rmdir(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit(c_fs_rmdir(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(e + ": " + path)
   }
@@ -588,8 +646,9 @@ pub fn remove_file(w : World, path : String) -> Result[Unit, String] {
 }
 
 fn remove_file_impl(path : String) -> Result[Unit, String] {
+  let p = entry_path(path)
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_unlink(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit(c_fs_unlink(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(e + ": " + path)
   }
@@ -608,17 +667,17 @@ pub fn remove_all(w : World, path : String) -> Result[Unit, String] {
   remove_all_impl(path)
 }
 
-fn ends_with_dot_component(path : String) -> Bool {
-  let p = path.replace("\\", "/")
-  p == "." || p == ".." || p.ends_with("/.") || p.ends_with("/..")
-}
-
 fn remove_all_impl(path : String) -> Result[Unit, String] {
-  if ends_with_dot_component(path) {
+  let p = entry_path(path)
+  if is_root_path(p) {
+    return Err("remove_all: refusing to remove a filesystem root: " + path)
+  }
+  let last = last_component(p)
+  if last == "." || last == ".." {
     return Err("remove_all: refusing to remove a path ending in . or ..: " + path)
   }
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_remove_all(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit(c_fs_remove_all(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(e + ": " + path)
   }
@@ -858,8 +917,10 @@ pub fn rename_exchange(w : World, a : String, b : String) -> Result[Unit, String
 }
 
 fn rename_exchange_impl(a : String, b : String) -> Result[Unit, String] {
+  let pa = entry_path(a)
+  let pb = entry_path(b)
   let err_buf = new_err_buf()
-  let rc = c_fs_rename_exchange(a.as_cstr(), a.length(), b.as_cstr(), b.length(), err_buf, ERR_BUF_CAP)
+  let rc = c_fs_rename_exchange(pa.as_cstr(), pa.length(), pb.as_cstr(), pb.length(), err_buf, ERR_BUF_CAP)
   if rc == 0 {
     ptr_free(err_buf)
     return Ok(())
@@ -879,8 +940,9 @@ pub fn symlink(w : World, target : String, link : String) -> Result[Unit, String
 }
 
 fn symlink_impl(target : String, link : String) -> Result[Unit, String] {
+  let l = entry_path(link)
   let err_buf = new_err_buf()
-  match ok_unit(c_fs_symlink(target.as_cstr(), target.length(), link.as_cstr(), link.length(), err_buf, ERR_BUF_CAP), err_buf) {
+  match ok_unit(c_fs_symlink(target.as_cstr(), target.length(), l.as_cstr(), l.length(), err_buf, ERR_BUF_CAP), err_buf) {
     Ok(_) => Ok(())
     Err(e) => Err(e + ": " + link + " -> " + target)
   }
