@@ -562,9 +562,12 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
   TLS_PID="$BG_PID"
 fi
 # std/os + std/proc inherit mode: UTF-16 argv/env, binary stdin, ConPTY isatty,
-# console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio.
+# console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio; then the
+# std/proc app (exec_replace, spawn_detached, Stdio, pid_*, look_path) and
+# std/term under ConPTY, sequentially on the same CAS.
 bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" \
-  sh "$ROOT_DIR/std/os/e2e/run_e2e.sh" "$PIONC"
+  sh -eu -c 'sh "$1/std/os/e2e/run_e2e.sh" "$2"; sh "$1/std/proc/e2e/run_e2e.sh" "$2"; sh "$1/std/term/e2e/run_e2e.sh" "$2"' \
+  sh "$ROOT_DIR" "$PIONC"
 OS_PID="$BG_PID"
 # std/fs: rm -rf / cp -r / find, read-only files, streaming hash, LockFileEx
 # raced between processes (holder / waiter / killed holder / shared).
@@ -973,7 +976,7 @@ fi
 echo "[PASS] Windows parallel cstub + nativebin CAS (LLVM clang/clang++ MSVC: cold MISS -> warm HIT -> warm test HIT + custom LIB/_LINK_ fail-closed + winlib switch MISS)"
 MSVCEOF
 
-for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/tls; do
+for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/term std/tls; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'
@@ -1437,7 +1440,7 @@ if [ -n "$TLS_PID" ]; then
   bg_finish "std/tls e2e" "$TLS_PID" "$TMP_DIR/tls.log"
   TLS_PID=""
 fi
-bg_finish "std/os e2e" "$OS_PID" "$TMP_DIR/os.log"
+bg_finish "std/os + std/proc + std/term e2e" "$OS_PID" "$TMP_DIR/os.log"
 OS_PID=""
 bg_finish "std/fs e2e" "$FS_PID" "$TMP_DIR/fs.log"
 FS_PID=""

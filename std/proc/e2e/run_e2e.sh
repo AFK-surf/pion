@@ -1,7 +1,13 @@
 #!/bin/sh
 set -eu
 
-# std/proc E2E + ASan/LSan + fd-leak conservation regression.
+# std/proc E2E:
+# 1. (all platforms) std/proc/e2e/app: exec_replace (same PID on POSIX, cwd /
+#    env / stdio / exit code), spawn_detached outliving its parent with
+#    redirected files and stopped by PID, byte-exact Stdio redirection,
+#    new_process_group, PID operations on exited / foreign PIDs, look_path.
+# 2. (POSIX) streaming Child + PtyChild + kill_tree + ASan/LSan + fd-leak
+#    conservation regression.
 PIONC="${1:-}"
 if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
@@ -12,6 +18,31 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+APP_START=$(date +%s)
+APP="$TMP_DIR/proc_app_e2e.exe"
+"$PIONC" build -o "$APP" "$ROOT_DIR/std/proc/e2e/app"
+mkdir -p "$TMP_DIR/app"
+APP_OUT=$("$APP" drive "$TMP_DIR/app" </dev/null 2>"$TMP_DIR/app_stderr.txt" | tr -d '\r') || {
+  echo "FAIL: std/proc app e2e driver exited non-zero" >&2
+  printf '%s\n' "$APP_OUT" >&2
+  cat "$TMP_DIR/app_stderr.txt" >&2
+  exit 1
+}
+if [ "$APP_OUT" != "std_proc_app_e2e ok" ] || [ -s "$TMP_DIR/app_stderr.txt" ]; then
+  echo "FAIL: std/proc app e2e output mismatch (stdout / stderr must hold only the ok line)" >&2
+  printf 'stdout:\n%s\nstderr:\n' "$APP_OUT" >&2
+  cat "$TMP_DIR/app_stderr.txt" >&2
+  exit 1
+fi
+echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group, pid_*, look_path) in $(( $(date +%s) - APP_START ))s"
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "PASS: std/proc E2E (Windows: app e2e only)"
+    exit 0
+    ;;
+esac
 
 APP_DIR="$TMP_DIR/proc_e2e_app"
 mkdir -p "$APP_DIR/src"

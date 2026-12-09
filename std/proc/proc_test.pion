@@ -60,6 +60,7 @@ test "spawn_options defaults and invalid argument validation" {
     Err(e) => debug_assert(e.length() > 0, "missing executable error")
   }
   let bad_cwd = SpawnOptions::{
+    ..spawn_options(),
     cwd: "/nonexistent/pion-proc-missing-dir-xyz",
     env_set: Map::new(),
     env_unset: [],
@@ -146,6 +147,7 @@ test "child_spawn separates stdout/stderr, pipes stdin/EOF, honors env/cwd, and 
     let env_map : Map[String, String] = Map::new()
     env_map.set("PION_PROC_TEST_A", "alpha_val")
     let opts3 = SpawnOptions::{
+      ..spawn_options(),
       cwd: "/tmp",
       env_set: env_map,
       env_unset: ["HOME"],
@@ -167,6 +169,7 @@ test "child_spawn separates stdout/stderr, pipes stdin/EOF, honors env/cwd, and 
     let clean_map : Map[String, String] = Map::new()
     clean_map.set("ONLY_ONE", "yes42")
     let opts4 = SpawnOptions::{
+      ..spawn_options(),
       cwd: "",
       env_set: clean_map,
       env_unset: [],
@@ -187,6 +190,7 @@ test "child_spawn separates stdout/stderr, pipes stdin/EOF, honors env/cwd, and 
     let env_map : Map[String, String] = Map::new()
     env_map.set("PION_PROC_TEST_A", "win_alpha_val")
     let opts3 = SpawnOptions::{
+      ..spawn_options(),
       cwd: "",
       env_set: env_map,
       env_unset: [],
@@ -433,6 +437,7 @@ test "inherit mode: exec_inherit exit codes, no pipes, terminate_tree, spawn err
     ["/bin/sh", "-c", "[ \"$(pwd -P)\" = \"$(cd / && pwd -P)\" ] && exit \"$PION_INHERIT_CODE\"; exit 9"]
   }
   let opts = SpawnOptions::{
+    ..spawn_options(),
     cwd: if win { "C:\\" } else { "/" },
     env_set: Map::new(),
     env_unset: [],
@@ -526,7 +531,7 @@ test "windows PATHEXT takes precedence over extensionless POSIX sh sibling" {
   // - bare_only/: only extensionless POSIX sh `pion_fake_tool`
   // - cmd_only/: only `pion_fake_tool.cmd`
   let mk_cwd_opts = fn(d : String) -> SpawnOptions {
-    SpawnOptions::{ cwd: d, env_set: Map::new(), env_unset: [], clear_env: false }
+    SpawnOptions::{ ..spawn_options(), cwd: d }
   }
   let opts_tmp = mk_cwd_opts(tmp_root)
   let _ = exec_inherit_impl(
@@ -650,4 +655,212 @@ test "windows PATHEXT takes precedence over extensionless POSIX sh sibling" {
     ["cmd.exe", "/d", "/c", "rmdir", "/s", "/q", "pion_proc_pathext_test"],
     opts_tmp,
   )
+}
+
+fn ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      b[i] = (c + 32).to_byte()
+    }
+    i = i + 1
+  }
+  b.to_string()
+}
+
+fn ends_with_ci(s : String, suffix : String) -> Bool {
+  ascii_lower(s).ends_with(ascii_lower(suffix))
+}
+
+test "look_path resolves bare names and rejects missing, directory and non-executable paths" {
+  let win = is_windows()
+  match look_path_impl(if win { "cmd" } else { "sh" }) {
+    Ok(p) => {
+      let abs = if win { p.contains(":\\") || p.starts_with("\\\\") } else { p.starts_with("/") }
+      debug_assert(abs, "look_path result is absolute: " + p)
+      debug_assert(ends_with_ci(p, if win { "\\cmd.exe" } else { "/sh" }), "look_path bare name: " + p)
+    }
+    Err(e) => debug_assert(false, "look_path bare name failed: " + e)
+  }
+  let bad = [
+    "",
+    "a\u{0}b",
+    "pion-proc-missing-bin-xyz",
+    if win { "C:\\pion-proc-missing-dir-xyz\\tool.exe" } else { "/nonexistent/pion-proc-missing-bin-xyz" },
+    // A directory, and an existing file that is not executable.
+    if win { "C:\\Windows" } else { "/tmp" },
+    if win { "C:\\Windows\\win.ini" } else { "/etc/hosts" },
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match look_path_impl(bad[i]) {
+      Ok(p) => debug_assert(false, "look_path must fail for [" + bad[i] + "], got " + p)
+      Err(e) => debug_assert(e.length() > 0, "look_path error message")
+    }
+    i = i + 1
+  }
+  if !win {
+    match look_path_impl("/etc/hosts") {
+      Err(e) => debug_assert(e.contains("not executable"), "non-executable reason: " + e)
+      Ok(_) => ()
+    }
+    match look_path_impl("/tmp") {
+      Err(e) => debug_assert(e.contains("directory"), "directory reason: " + e)
+      Ok(_) => ()
+    }
+  }
+}
+
+test "pid_alive, pid_signal, pid_wait_exit and parent_pid edge cases" {
+  let win = is_windows()
+  let ppid = c_proc_parent_pid()
+  debug_assert(ppid > 0, "parent_pid > 0, got " + ppid.to_string())
+  debug_assert(pid_alive_impl(ppid), "the test runner's parent is alive")
+  debug_assert(!pid_alive_impl(0) && !pid_alive_impl(-7), "pid <= 0 is never alive")
+  // Far beyond any pid_max / Windows PID range in practice.
+  let ghost = 1073741820
+  debug_assert(!pid_alive_impl(ghost), "nonexistent pid is not alive")
+  match pid_signal_impl(ghost, SIGTERM) {
+    Ok(_) => debug_assert(false, "signal to a nonexistent pid must fail")
+    Err(e) => debug_assert(e.length() > 0, "nonexistent pid error")
+  }
+  match pid_wait_exit_impl(ghost, 0) {
+    Ok(gone) => debug_assert(gone, "nonexistent pid counts as gone")
+    Err(e) => debug_assert(false, "pid_wait_exit(ghost): " + e)
+  }
+  match pid_terminate_impl(ghost, 10) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "terminating a gone pid is Ok: " + e)
+  }
+  match pid_signal_impl(0, SIGTERM) {
+    Ok(_) => debug_assert(false, "pid 0 (process group) must be rejected")
+    Err(e) => debug_assert(e.length() > 0, "pid 0 error")
+  }
+  match pid_signal_impl(-1, SIGKILL) {
+    Ok(_) => debug_assert(false, "pid -1 (every process) must be rejected")
+    Err(e) => debug_assert(e.length() > 0, "pid -1 error")
+  }
+  match pid_wait_exit_impl(0, 0) {
+    Ok(_) => debug_assert(false, "pid_wait_exit(0) must fail")
+    Err(e) => debug_assert(e.length() > 0, "pid_wait_exit(0) error")
+  }
+  if win {
+    match pid_signal_impl(ppid, SIGINT) {
+      Ok(_) => debug_assert(false, "SIGINT is not supported by pid on Windows")
+      Err(e) => debug_assert(e.contains("not supported"), "unsupported signal error: " + e)
+    }
+  } else {
+    // Signal 0: existence + permission check only.
+    match pid_signal_impl(ppid, 0) {
+      Ok(_) => ()
+      Err(e) => debug_assert(false, "signal 0 to our parent: " + e)
+    }
+  }
+
+  // An exited but unreaped child is dead for pid_alive, and its status
+  // still belongs to child_wait.
+  let exit3 = if win { ["cmd.exe", "/d", "/c", "exit /b 3"] } else { ["/bin/sh", "-c", "exit 3"] }
+  let c = match child_spawn_impl(exit3, spawn_options()) {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, "spawn exit3: " + e)
+      return
+    }
+  }
+  match pid_wait_exit_impl(c.pid, 30000) {
+    Ok(gone) => debug_assert(gone, "exited child is gone before the deadline")
+    Err(e) => debug_assert(false, "pid_wait_exit(child): " + e)
+  }
+  debug_assert(!pid_alive_impl(c.pid), "exited, unreaped child is not alive")
+  match wait_impl(c.handle, 1) {
+    Ok(Some(ExitStatus::Exited(code))) => debug_assert(code == 3, "child_wait keeps the status, got " + code.to_string())
+    _ => debug_assert(false, "child_wait after pid_wait_exit")
+  }
+  c_proc_close(c.handle)
+
+  // pid_terminate stops a running child; its status reports the signal.
+  let sleeper = if win {
+    ["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >NUL"]
+  } else {
+    ["/bin/sh", "-c", "exec sleep 30"]
+  }
+  let s = match child_spawn_impl(sleeper, spawn_options()) {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, "spawn sleeper: " + e)
+      return
+    }
+  }
+  debug_assert(pid_alive_impl(s.pid), "sleeper is alive")
+  match pid_wait_exit_impl(s.pid, 0) {
+    Ok(gone) => debug_assert(!gone, "running sleeper is not gone")
+    Err(e) => debug_assert(false, "pid_wait_exit poll: " + e)
+  }
+  match pid_terminate_impl(s.pid, 5000) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "pid_terminate: " + e)
+  }
+  debug_assert(!pid_alive_impl(s.pid), "terminated sleeper is gone")
+  match wait_impl(s.handle, 1) {
+    Ok(Some(ExitStatus::Signaled(sig))) => debug_assert(!win && sig == SIGTERM, "SIGTERM, got " + sig.to_string())
+    Ok(Some(ExitStatus::Exited(code))) => debug_assert(win && code == 143, "TerminateProcess 128 + 15, got " + code.to_string())
+    _ => debug_assert(false, "wait after pid_terminate")
+  }
+  c_proc_close(s.handle)
+}
+
+test "Stdio redirection is rejected where streams are pipes or a PTY; detached and exec errors" {
+  let win = is_windows()
+  let cmd = if win { ["cmd.exe", "/d", "/c", "exit /b 0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let redirected = SpawnOptions::{ ..spawn_options(), stdout: Stdio::Null }
+  match child_spawn_impl(cmd, redirected) {
+    Ok(_) => debug_assert(false, "child_spawn must reject Stdio redirection")
+    Err(e) => debug_assert(e.contains("Stdio"), "child_spawn redirect error: " + e)
+  }
+  match pty_spawn_impl(cmd, 80, 24, SpawnOptions::{ ..spawn_options(), stdin: Stdio::Null }) {
+    Ok(_) => debug_assert(false, "pty_spawn must reject Stdio redirection")
+    Err(e) => debug_assert(e.contains("Stdio"), "pty_spawn redirect error: " + e)
+  }
+  let missing_in = if win { "C:\\pion-proc-missing-dir-xyz\\in.txt" } else { "/nonexistent/pion-proc-in.txt" }
+  let bad_opts = [
+    SpawnOptions::{ ..spawn_options(), stdin: Stdio::File(missing_in) },
+    SpawnOptions::{ ..spawn_options(), stdout: Stdio::File("") },
+    SpawnOptions::{ ..spawn_options(), stderr: Stdio::Append(missing_in) },
+    SpawnOptions::{ ..spawn_options(), cwd: missing_in },
+  ]
+  let mut i = 0
+  while i < bad_opts.length() {
+    match spawn_detached_impl(cmd, bad_opts[i]) {
+      Ok(pid) => debug_assert(false, "spawn_detached must fail (case " + i.to_string() + "), pid " + pid.to_string())
+      Err(e) => debug_assert(e.length() > 0, "spawn_detached error message")
+    }
+    match exec_inherit_impl(cmd, bad_opts[i]) {
+      Ok(_) => debug_assert(false, "exec_inherit must fail (case " + i.to_string() + ")")
+      Err(e) => debug_assert(e.length() > 0, "exec_inherit error message")
+    }
+    i = i + 1
+  }
+  match spawn_detached_impl([], spawn_options()) {
+    Ok(_) => debug_assert(false, "empty argv must fail")
+    Err(e) => debug_assert(e.length() > 0, "empty argv error")
+  }
+  match spawn_detached_impl(["pion-proc-missing-bin-xyz"], spawn_options()) {
+    Ok(_) => debug_assert(false, "missing executable must fail")
+    Err(e) => debug_assert(e.contains("pion-proc-missing-bin-xyz"), "missing executable error: " + e)
+  }
+  // exec failures return Err and leave this process running.
+  match exec_replace_impl(["pion-proc-missing-bin-xyz"], spawn_options()) {
+    Ok(_) => debug_assert(false, "exec of a missing program must fail")
+    Err(e) => debug_assert(e.length() > 0, "exec missing error")
+  }
+  match exec_replace_impl(cmd, SpawnOptions::{ ..spawn_options(), stdin: Stdio::File(missing_in) }) {
+    Ok(_) => debug_assert(false, "exec with a missing stdin file must fail")
+    Err(e) => debug_assert(e.contains("stdin"), "exec stdin error: " + e)
+  }
+  match exec_replace_impl([], spawn_options()) {
+    Ok(_) => debug_assert(false, "exec of empty argv must fail")
+    Err(e) => debug_assert(e.length() > 0, "exec empty argv error")
+  }
 }

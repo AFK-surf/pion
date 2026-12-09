@@ -12,6 +12,7 @@ extern "C" fn c_proc_spawn(
   env_unset_keys : Ptr,
   env_unset_count : Int,
   clear_env : Int,
+  flags : Int,
   err_buf : Ptr,
   err_cap : Int,
 ) -> Ptr = "pion_proc_spawn"
@@ -26,9 +27,68 @@ extern "C" fn c_proc_spawn_inherit(
   env_unset_keys : Ptr,
   env_unset_count : Int,
   clear_env : Int,
+  flags : Int,
+  in_kind : Int,
+  in_path : Ptr,
+  out_kind : Int,
+  out_path : Ptr,
+  err_kind : Int,
+  err_path : Ptr,
   err_buf : Ptr,
   err_cap : Int,
 ) -> Ptr = "pion_proc_spawn_inherit"
+
+extern "C" fn c_proc_exec_replace(
+  argv : Ptr,
+  argc : Int,
+  cwd : Ptr,
+  env_set_keys : Ptr,
+  env_set_vals : Ptr,
+  env_set_count : Int,
+  env_unset_keys : Ptr,
+  env_unset_count : Int,
+  clear_env : Int,
+  flags : Int,
+  in_kind : Int,
+  in_path : Ptr,
+  out_kind : Int,
+  out_path : Ptr,
+  err_kind : Int,
+  err_path : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_proc_exec_replace"
+
+extern "C" fn c_proc_spawn_detached(
+  argv : Ptr,
+  argc : Int,
+  cwd : Ptr,
+  env_set_keys : Ptr,
+  env_set_vals : Ptr,
+  env_set_count : Int,
+  env_unset_keys : Ptr,
+  env_unset_count : Int,
+  clear_env : Int,
+  flags : Int,
+  in_kind : Int,
+  in_path : Ptr,
+  out_kind : Int,
+  out_path : Ptr,
+  err_kind : Int,
+  err_path : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_proc_spawn_detached"
+
+extern "C" fn c_proc_pid_signal(pid : Int, sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_proc_pid_signal"
+
+extern "C" fn c_proc_pid_alive(pid : Int) -> Int = "pion_proc_pid_alive"
+
+extern "C" fn c_proc_pid_wait_exit(pid : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_proc_pid_wait_exit"
+
+extern "C" fn c_proc_parent_pid() -> Int = "pion_proc_parent_pid"
+
+extern "C" fn c_proc_look_path(name : Ptr, name_len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_proc_look_path"
 
 extern "C" fn c_proc_pty_spawn(
   argv : Ptr,
@@ -98,16 +158,60 @@ extern "C" fn c_proc_is_windows() -> Int = "pion_proc_is_windows"
 
 let ERR_BUF_CAP : Int = 512
 
+/// Where a child's standard stream goes (Go `cmd.Stdin` / `cmd.Stdout`).
+/// `Inherit` shares the caller's stream (a detached child gets the null
+/// device instead), `Null` is `/dev/null` / `NUL`, `File(path)` reads it
+/// (stdin) or creates / truncates it (stdout, stderr), `Append(path)`
+/// creates it or appends to it (stdin: same as `File`).
+pub enum Stdio {
+  Inherit
+  Null
+  File(String)
+  Append(String)
+}
+
+/// Spawn options. Redirections (`stdin` / `stdout` / `stderr` other than
+/// `Inherit`) apply to `child_spawn_inherit`, `exec_inherit`, `exec_replace` and
+/// `spawn_detached`; `child_spawn` and `pty_spawn` reject them.
+/// `new_process_group`: the child leads a new process group (POSIX
+/// `setpgid(0, 0)`; Windows `CREATE_NEW_PROCESS_GROUP`, which also stops
+/// console Ctrl+C from reaching it). `child_spawn` children and PTY children
+/// always get their own group / session on POSIX.
 pub struct SpawnOptions {
   pub cwd : String
   pub env_set : Map[String, String]
   pub env_unset : Array[String]
   pub clear_env : Bool
+  pub new_process_group : Bool
+  pub stdin : Stdio
+  pub stdout : Stdio
+  pub stderr : Stdio
 }
 
 pub fn spawn_options() -> SpawnOptions {
-  SpawnOptions::{ cwd: "", env_set: Map::new(), env_unset: [], clear_env: false }
+  SpawnOptions::{
+    cwd: "",
+    env_set: Map::new(),
+    env_unset: [],
+    clear_env: false,
+    new_process_group: false,
+    stdin: Stdio::Inherit,
+    stdout: Stdio::Inherit,
+    stderr: Stdio::Inherit,
+  }
 }
+
+/// `SIGHUP` (POSIX hangup).
+pub let SIGHUP : Int = 1
+
+/// `SIGINT` (POSIX interrupt).
+pub let SIGINT : Int = 2
+
+/// `SIGKILL` (POSIX kill; Windows `TerminateProcess`).
+pub let SIGKILL : Int = 9
+
+/// `SIGTERM` (POSIX termination request; Windows `TerminateProcess`).
+pub let SIGTERM : Int = 15
 
 pub enum ReadChunk {
   Data(Bytes)
@@ -251,9 +355,44 @@ fn child_spawn_impl(argv : Array[String], opts : SpawnOptions) -> Result[Child, 
   child_spawn_mode(argv, opts, false)
 }
 
-fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -> Result[Child, String] {
+fn stdio_kind(s : Stdio) -> Int {
+  match s {
+    Stdio::Inherit => 0
+    Stdio::Null => 1
+    Stdio::File(_) => 2
+    Stdio::Append(_) => 3
+  }
+}
+
+fn stdio_path(s : Stdio) -> String {
+  match s {
+    Stdio::File(p) => p
+    Stdio::Append(p) => p
+    _ => ""
+  }
+}
+
+fn has_redirect(opts : SpawnOptions) -> Bool {
+  stdio_kind(opts.stdin) != 0 || stdio_kind(opts.stdout) != 0 || stdio_kind(opts.stderr) != 0
+}
+
+let LAUNCH_PIPED : Int = 0
+
+let LAUNCH_INHERIT : Int = 1
+
+let LAUNCH_EXEC : Int = 2
+
+let LAUNCH_DETACHED : Int = 3
+
+/// One C launch call for every `argv` + `SpawnOptions` entry point. Returns
+/// the process handle (piped / inherit) or the C status (exec_replace: `-1` on
+/// failure; detached: the PID or `-1`).
+fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr, Int), String] {
   if argv.length() == 0 {
     return Err("argv must not be empty")
+  }
+  if mode == LAUNCH_PIPED && has_redirect(opts) {
+    return Err("child_spawn pipes stdin/stdout/stderr: Stdio redirection is only for child_spawn_inherit, exec_inherit, exec_replace and spawn_detached")
   }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []
@@ -267,14 +406,20 @@ fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -
     set_vals.push(v)
     i = i + 1
   }
+  let in_path = stdio_path(opts.stdin)
+  let out_path = stdio_path(opts.stdout)
+  let err_path = stdio_path(opts.stderr)
   let argv_ptr = alloc_cstr_array(argv)
   let set_k_ptr = alloc_cstr_array(set_keys)
   let set_v_ptr = alloc_cstr_array(set_vals)
   let unset_ptr = alloc_cstr_array(opts.env_unset)
   let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
   let clear_flag = if opts.clear_env { 1 } else { 0 }
-  let h = if inherit {
-    c_proc_spawn_inherit(
+  let flags = if opts.new_process_group { 1 } else { 0 }
+  let mut h = ptr_null()
+  let mut rc = 0
+  if mode == LAUNCH_PIPED {
+    h = c_proc_spawn(
       argv_ptr,
       argv.length(),
       opts.cwd.as_cstr(),
@@ -284,11 +429,54 @@ fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -
       unset_ptr,
       opts.env_unset.length(),
       clear_flag,
+      flags,
+      err_buf,
+      ERR_BUF_CAP,
+    )
+  } else if mode == LAUNCH_INHERIT {
+    h = c_proc_spawn_inherit(
+      argv_ptr,
+      argv.length(),
+      opts.cwd.as_cstr(),
+      set_k_ptr,
+      set_v_ptr,
+      set_keys.length(),
+      unset_ptr,
+      opts.env_unset.length(),
+      clear_flag,
+      flags,
+      stdio_kind(opts.stdin),
+      in_path.as_cstr(),
+      stdio_kind(opts.stdout),
+      out_path.as_cstr(),
+      stdio_kind(opts.stderr),
+      err_path.as_cstr(),
+      err_buf,
+      ERR_BUF_CAP,
+    )
+  } else if mode == LAUNCH_EXEC {
+    rc = c_proc_exec_replace(
+      argv_ptr,
+      argv.length(),
+      opts.cwd.as_cstr(),
+      set_k_ptr,
+      set_v_ptr,
+      set_keys.length(),
+      unset_ptr,
+      opts.env_unset.length(),
+      clear_flag,
+      flags,
+      stdio_kind(opts.stdin),
+      in_path.as_cstr(),
+      stdio_kind(opts.stdout),
+      out_path.as_cstr(),
+      stdio_kind(opts.stderr),
+      err_path.as_cstr(),
       err_buf,
       ERR_BUF_CAP,
     )
   } else {
-    c_proc_spawn(
+    rc = c_proc_spawn_detached(
       argv_ptr,
       argv.length(),
       opts.cwd.as_cstr(),
@@ -298,6 +486,13 @@ fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -
       unset_ptr,
       opts.env_unset.length(),
       clear_flag,
+      flags,
+      stdio_kind(opts.stdin),
+      in_path.as_cstr(),
+      stdio_kind(opts.stdout),
+      out_path.as_cstr(),
+      stdio_kind(opts.stderr),
+      err_path.as_cstr(),
       err_buf,
       ERR_BUF_CAP,
     )
@@ -306,14 +501,22 @@ fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -
   free_if_nonnull(set_k_ptr)
   free_if_nonnull(set_v_ptr)
   free_if_nonnull(unset_ptr)
-  if ptr_is_null(h) {
+  let failed = if mode == LAUNCH_PIPED || mode == LAUNCH_INHERIT { ptr_is_null(h) } else { rc < 0 }
+  if failed {
     let msg = cstr_to_str(err_buf)
     ptr_free(err_buf)
     return Err(msg)
   }
   ptr_free(err_buf)
-  let pid = c_proc_pid(h)
-  Ok(Child::{ handle: h, pid: pid })
+  Ok((h, rc))
+}
+
+fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -> Result[Child, String] {
+  let mode = if inherit { LAUNCH_INHERIT } else { LAUNCH_PIPED }
+  match launch(argv, opts, mode) {
+    Ok((h, _)) => Ok(Child::{ handle: h, pid: c_proc_pid(h) })
+    Err(e) => Err(e)
+  }
 }
 
 /// Spawns a child process with independent piped `stdin`, `stdout`, and `stderr`.
@@ -367,6 +570,171 @@ pub fn exec_inherit(
 ) -> Result[ExitStatus, String] {
   let _ = w
   exec_inherit_impl(argv, opts)
+}
+
+fn exec_replace_impl(argv : Array[String], opts : SpawnOptions) -> Result[Unit, String] {
+  match launch(argv, opts, LAUNCH_EXEC) {
+    Ok(_) => Err("exec_replace returned without replacing the process")
+    Err(e) => Err(e)
+  }
+}
+
+/// Replaces this process with `argv` (Rust `CommandExt::exec`, Go
+/// `syscall.Exec`) and does not return on success; returns `Err` only when
+/// the program could not be started, with this process unchanged. `opts`
+/// resolve, set up the environment, `cwd`, redirections and process group as
+/// for `child_spawn_inherit`. Buffered C stdio is flushed first. POSIX:
+/// `execve` keeps the PID, open stdio, and ignored signals except `SIGPIPE`
+/// (reset to the default); caught handlers (e.g. `std/os`) revert to the
+/// default. Windows has no exec: the program runs outside any Job Object
+/// of ours on this console and these std handles, console Ctrl+C /
+/// Ctrl+Break go to it (this process ignores them meanwhile), and this
+/// process waits and exits with its exit code (the PID differs).
+pub fn exec_replace(w : World, argv : Array[String], opts : SpawnOptions) -> Result[Unit, String] {
+  let _ = w
+  exec_replace_impl(argv, opts)
+}
+
+fn spawn_detached_impl(argv : Array[String], opts : SpawnOptions) -> Result[Int, String] {
+  match launch(argv, opts, LAUNCH_DETACHED) {
+    Ok((_, pid)) => Ok(pid)
+    Err(e) => Err(e)
+  }
+}
+
+/// Starts `argv` fully detached from this process and returns its PID: it
+/// keeps running after this process exits (and after a `std/proc` parent's
+/// Job Object closes). Standard streams default to the null device
+/// (`Inherit` is treated as `Null`); redirect them with `opts.stdin` /
+/// `stdout` / `stderr`. POSIX: double `fork` + `setsid` (new session, no
+/// controlling terminal, re-parented to init at once, so never a zombie of
+/// ours), signal mask cleared, `SIGPIPE` / `SIGHUP` default. Windows:
+/// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, no handle inherited but the
+/// three std handles, `CREATE_BREAKAWAY_FROM_JOB` when this process is in a
+/// Job Object (`Err` when that job refuses breakaway).
+pub fn spawn_detached(w : World, argv : Array[String], opts : SpawnOptions) -> Result[Int, String] {
+  let _ = w
+  spawn_detached_impl(argv, opts)
+}
+
+fn pid_signal_impl(pid : Int, sig : Int) -> Result[Unit, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let rc = c_proc_pid_signal(pid, sig, err_buf, ERR_BUF_CAP)
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  if rc == 0 { Ok(()) } else { Err(msg) }
+}
+
+/// Sends signal `sig` to process `pid` (POSIX `kill`; `0` only checks that
+/// it may be signalled). Windows: `SIGTERM` and `SIGKILL` both end the
+/// process with `TerminateProcess` (exit code `128 + sig`); any other signal
+/// is `Err`. `Err` for `pid <= 0` (never a process group), a missing process
+/// (`ESRCH` / `ERROR_INVALID_PARAMETER`) and no permission.
+pub fn pid_signal(w : World, pid : Int, sig : Int) -> Result[Unit, String] {
+  let _ = w
+  pid_signal_impl(pid, sig)
+}
+
+fn pid_alive_impl(pid : Int) -> Bool {
+  c_proc_pid_alive(pid) != 0
+}
+
+/// Whether process `pid` exists and has not exited. POSIX `kill(pid, 0)`,
+/// where `EPERM` (someone else's process) counts as alive and a zombie
+/// (exited, not reaped yet) as dead: our own child via `waitid(WNOWAIT)` (its
+/// status stays for `child_wait`), others via Linux `/proc/<pid>/stat` /
+/// macOS `sysctl(KERN_PROC_PID)`. Windows `OpenProcess` + a 0 ms wait (access
+/// denied counts as alive). `false` for `pid <= 0`. PIDs are reused: only
+/// meaningful while the caller knows the process is (or was) its target.
+pub fn pid_alive(w : World, pid : Int) -> Bool {
+  let _ = w
+  pid_alive_impl(pid)
+}
+
+fn pid_wait_exit_impl(pid : Int, timeout_ms : Int) -> Result[Bool, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let rc = c_proc_pid_wait_exit(pid, timeout_ms, err_buf, ERR_BUF_CAP)
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  if rc < 0 { Err(msg) } else { Ok(rc == 1) }
+}
+
+/// Waits until process `pid` is gone (`pid_alive` false): `Ok(true)` when it
+/// is, `Ok(false)` when `timeout_ms` passed first (`< 0` waits forever, `0`
+/// only checks). POSIX polls with a 1 ms .. 20 ms backoff (`pid` need not be
+/// our child); Windows waits on the process handle. `Err` for `pid <= 0`.
+pub fn pid_wait_exit(w : World, pid : Int, timeout_ms : Int) -> Result[Bool, String] {
+  let _ = w
+  pid_wait_exit_impl(pid, timeout_ms)
+}
+
+fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, String] {
+  if !pid_alive_impl(pid) {
+    return if pid <= 0 { Err("pid must be > 0") } else { Ok(()) }
+  }
+  match pid_signal_impl(pid, SIGTERM) {
+    Ok(_) => ()
+    Err(e) => if pid_alive_impl(pid) { return Err(e) } else { return Ok(()) }
+  }
+  match pid_wait_exit_impl(pid, grace_ms) {
+    Ok(true) => return Ok(())
+    Ok(false) => ()
+    Err(e) => return Err(e)
+  }
+  match pid_signal_impl(pid, SIGKILL) {
+    Ok(_) => ()
+    Err(e) => if pid_alive_impl(pid) { return Err(e) }
+  }
+  match pid_wait_exit_impl(pid, 5000) {
+    Ok(true) => Ok(())
+    Ok(false) => Err("process " + pid.to_string() + " still alive 5 s after SIGKILL")
+    Err(e) => Err(e)
+  }
+}
+
+/// Stops process `pid` with a grace period: `SIGTERM`, wait up to
+/// `grace_ms` for it to exit, then `SIGKILL` and wait (up to 5 s) until it
+/// is gone. `Ok` when it is gone (also when it already was). On Windows the
+/// first `SIGTERM` already ends it (`TerminateProcess`).
+pub fn pid_terminate(w : World, pid : Int, grace_ms : Int) -> Result[Unit, String] {
+  let _ = w
+  pid_terminate_impl(pid, grace_ms)
+}
+
+/// The parent's PID: POSIX `getppid` (`1` or a subreaper once the parent
+/// exited), Windows the creating process's PID from a Toolhelp32 snapshot
+/// (it may have exited and its PID been reused; `0` if not found).
+pub fn parent_pid(w : World) -> Int {
+  let _ = w
+  c_proc_parent_pid()
+}
+
+fn look_path_impl(name : String) -> Result[String, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let p = c_proc_look_path(name.as_cstr(), name.length(), err_buf, ERR_BUF_CAP)
+  if ptr_is_null(p) {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(err_buf)
+    return Err(msg)
+  }
+  let out = cstr_to_str(p)
+  ptr_free(p)
+  ptr_free(err_buf)
+  Ok(out)
+}
+
+/// The absolute path of the program `child_spawn` and friends would run for
+/// `name` under the current environment (Go `exec.LookPath`). A name with a
+/// path separator is checked as is (made absolute against the cwd); a bare
+/// name is searched in `PATH` (POSIX: `/usr/bin:/bin` when `PATH` is unset;
+/// an empty entry is the cwd). Windows: each `PATH` directory tries the
+/// `PATHEXT` extensions before the bare name (so `npm` is `npm.cmd` next to
+/// an extensionless POSIX `npm` script) and the result must carry a
+/// `PATHEXT` extension. `Err` for an empty name or NUL, a missing file, a
+/// directory, or a file that is not executable (POSIX `X_OK`).
+pub fn look_path(w : World, name : String) -> Result[String, String] {
+  let _ = w
+  look_path_impl(name)
 }
 
 pub fn child_pid(child : Child) -> Int {
@@ -465,6 +833,9 @@ fn pty_spawn_impl(
   }
   if cols <= 0 || rows <= 0 {
     return Err("pty cols and rows must be > 0")
+  }
+  if has_redirect(opts) {
+    return Err("pty_spawn attaches stdin/stdout/stderr to the PTY: Stdio redirection is not supported")
   }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []

@@ -27,6 +27,14 @@
 
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <sys/event.h>
+#include <sys/sysctl.h>
+#endif
+#ifdef __linux__
+#include <sys/syscall.h>
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434 /* same number on every Linux architecture */
+#endif
 #endif
 
 #define PION_PROC_MAX_SLOTS 1024
@@ -365,8 +373,10 @@ void *pion_proc_spawn(
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
     const char *const *env_unset_keys, int32_t env_unset_count,
     int32_t clear_env,
+    int32_t flags,
     char *err_buf, int32_t err_cap) {
 
+    (void)flags; /* piped children always lead their own process group */
     pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
     if (!argv || argc <= 0) {
         set_err(err_buf, err_cap, "argv must not be empty");
@@ -523,31 +533,134 @@ void *pion_proc_spawn(
     return handle;
 }
 
-/* Inherit mode: the child shares the caller's stdin/stdout/stderr (no pipes)
- * and stays in the caller's process group, so a terminal's Ctrl+C reaches
- * both and a foreground child may read the terminal; signal_tree() then
- * signals the child's PID only (pgid = 0). */
+/* ---- Standard stream redirection (`Stdio`) ------------------------------
+ * kind: 0 = inherit, 1 = null device, 2 = file (stdin reads it; stdout /
+ * stderr create or truncate it), 3 = append (stdout / stderr; stdin reads).
+ * Targets are opened in the parent with O_CLOEXEC so a bad path is a clean
+ * error before fork; the child dup2()s them onto 0/1/2. -1 = inherit. */
+#define PION_STDIO_INHERIT 0
+#define PION_STDIO_NULL 1
+#define PION_STDIO_FILE 2
+#define PION_STDIO_APPEND 3
+
+typedef struct {
+    int fd[3];
+} PionStdio;
+
+static void stdio_close(PionStdio *s) {
+    for (int i = 0; i < 3; i++) {
+        if (s->fd[i] >= 0) close(s->fd[i]);
+        s->fd[i] = -1;
+    }
+}
+
+/* `detached`: a detached child never shares our streams (inherit -> null). */
+static int stdio_open(PionStdio *s, const int32_t kinds[3], const char *const paths[3],
+                      int detached, char *err_buf, int32_t err_cap) {
+    static const char *const names[3] = {"stdin", "stdout", "stderr"};
+    for (int i = 0; i < 3; i++) s->fd[i] = -1;
+    for (int i = 0; i < 3; i++) {
+        int32_t kind = kinds[i];
+        if (kind == PION_STDIO_INHERIT && detached) kind = PION_STDIO_NULL;
+        if (kind == PION_STDIO_INHERIT) continue;
+        const char *path = "/dev/null";
+        int flags = (i == 0) ? O_RDONLY : O_WRONLY;
+        if (kind == PION_STDIO_FILE || kind == PION_STDIO_APPEND) {
+            path = paths[i];
+            if (!path || path[0] == '\0') {
+                snprintf(err_buf, (size_t)err_cap, "%s redirect: empty path", names[i]);
+                stdio_close(s);
+                return 0;
+            }
+            if (i > 0) flags |= O_CREAT | (kind == PION_STDIO_APPEND ? O_APPEND : O_TRUNC);
+        } else if (kind != PION_STDIO_NULL) {
+            snprintf(err_buf, (size_t)err_cap, "%s redirect: invalid kind %d", names[i], (int)kind);
+            stdio_close(s);
+            return 0;
+        }
+        int fd;
+        do {
+            fd = open(path, flags | O_CLOEXEC | O_NOCTTY, 0666);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            int e = errno;
+            snprintf(err_buf, (size_t)err_cap, "%s redirect: open %s failed: %s", names[i], path, strerror(e));
+            stdio_close(s);
+            return 0;
+        }
+        s->fd[i] = fd;
+    }
+    return 1;
+}
+
+/* Child side (async-signal-safe): dup2 the redirect targets onto 0/1/2. */
+static int stdio_apply_child(const PionStdio *s) {
+    for (int i = 0; i < 3; i++) {
+        if (s->fd[i] < 0) continue;
+        if (s->fd[i] == i) {
+            /* Opened onto a closed standard fd: keep it across execve. */
+            if (fcntl(i, F_SETFD, 0) < 0) return -1;
+        } else if (dup2(s->fd[i], i) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int read_child_errno(int fd, int *child_err) {
+    ssize_t got = 0;
+    while (got < (ssize_t)sizeof(*child_err)) {
+        ssize_t r = read(fd, ((char *)child_err) + got, sizeof(*child_err) - (size_t)got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        got += r;
+    }
+    return got == (ssize_t)sizeof(*child_err);
+}
+
+/* Inherit mode: the child shares the caller's stdin/stdout/stderr (no pipes;
+ * each may be redirected to a file or the null device) and stays in the
+ * caller's process group, so a terminal's Ctrl+C reaches both and a
+ * foreground child may read the terminal; signal_tree() then signals the
+ * child's PID only (pgid = 0). flags & 1 (`new_process_group`): the child
+ * leads a new process group and signal_tree() signals that group. */
 void *pion_proc_spawn_inherit(
     const char *const *argv, int32_t argc,
     const char *cwd,
     const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
     const char *const *env_unset_keys, int32_t env_unset_count,
     int32_t clear_env,
+    int32_t flags,
+    int32_t in_kind, const char *in_path,
+    int32_t out_kind, const char *out_path,
+    int32_t err_kind, const char *err_path,
     char *err_buf, int32_t err_cap) {
 
     if (!argv || argc <= 0) {
         set_err(err_buf, err_cap, "argv must not be empty");
         return NULL;
     }
+    const int32_t kinds[3] = {in_kind, out_kind, err_kind};
+    const char *const paths[3] = {in_path, out_path, err_path};
+    PionStdio sio;
+    if (!stdio_open(&sio, kinds, paths, 0, err_buf, err_cap)) return NULL;
+    int new_group = (flags & 1) != 0;
 
     char **c_argv = dup_argv(argv, argc, err_buf, err_cap);
-    if (!c_argv) return NULL;
+    if (!c_argv) {
+        stdio_close(&sio);
+        return NULL;
+    }
 
     char **c_envp = build_envp(env_set_keys, env_set_vals, env_set_count,
                                env_unset_keys, env_unset_count, clear_env,
                                err_buf, err_cap);
     if (!c_envp) {
         free_str_vec(c_argv);
+        stdio_close(&sio);
         return NULL;
     }
 
@@ -555,6 +668,7 @@ void *pion_proc_spawn_inherit(
     if (!exec_path) {
         free_str_vec(c_envp);
         free_str_vec(c_argv);
+        stdio_close(&sio);
         return NULL;
     }
 
@@ -564,6 +678,7 @@ void *pion_proc_spawn_inherit(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
+        stdio_close(&sio);
         return NULL;
     }
 
@@ -576,6 +691,7 @@ void *pion_proc_spawn_inherit(
         free(exec_path);
         free_str_vec(c_envp);
         free_str_vec(c_argv);
+        stdio_close(&sio);
         return NULL;
     }
 
@@ -584,7 +700,9 @@ void *pion_proc_spawn_inherit(
          * caught signals (e.g. std/os termination handlers) to SIG_DFL. */
         (void)signal(SIGPIPE, SIG_DFL);
         close(ctl_p[0]);
-        if (child_cwd && chdir(child_cwd) != 0) {
+        if (new_group) (void)setpgid(0, 0);
+        if (stdio_apply_child(&sio) != 0 ||
+            (child_cwd && chdir(child_cwd) != 0)) {
             int e = errno;
             (void)write(ctl_p[1], &e, sizeof(e));
             _exit(127);
@@ -596,25 +714,18 @@ void *pion_proc_spawn_inherit(
     }
 
     /* Parent */
+    if (new_group) (void)setpgid(pid, pid);
     close(ctl_p[1]);
+    stdio_close(&sio);
     free(exec_path);
     free_str_vec(c_envp);
     free_str_vec(c_argv);
 
     int child_err = 0;
-    ssize_t got = 0;
-    while (got < (ssize_t)sizeof(child_err)) {
-        ssize_t r = read(ctl_p[0], ((char *)&child_err) + got, sizeof(child_err) - (size_t)got);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        got += r;
-    }
+    int failed = read_child_errno(ctl_p[0], &child_err);
     close(ctl_p[0]);
 
-    if (got == (ssize_t)sizeof(child_err)) {
+    if (failed) {
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         set_errno_err(err_buf, err_cap, "spawn failed", child_err);
@@ -632,7 +743,7 @@ void *pion_proc_spawn_inherit(
     pthread_mutex_init(&p->mu, NULL);
     p->refcnt = 1;
     p->pid = pid;
-    p->pgid = 0;
+    p->pgid = new_group ? pid : 0;
     p->is_pty = 0;
     p->stdin_fd = -1;
     p->stdout_fd = -1;
@@ -1171,6 +1282,490 @@ void pion_proc_close(void *h) {
     }
 
     proc_release(p);
+}
+
+/* ---- exec_replace: replace this process image -------------------------
+ * Flushes stdio, applies cwd / redirections / new process group, resets
+ * SIGPIPE to the default and execve()s. Returns only on failure, after
+ * undoing every change it made (cwd, standard fds, SIGPIPE disposition). */
+int32_t pion_proc_exec_replace(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env,
+    int32_t flags,
+    int32_t in_kind, const char *in_path,
+    int32_t out_kind, const char *out_path,
+    int32_t err_kind, const char *err_path,
+    char *err_buf, int32_t err_cap) {
+
+    if (!argv || argc <= 0) {
+        set_err(err_buf, err_cap, "argv must not be empty");
+        return -1;
+    }
+    const int32_t kinds[3] = {in_kind, out_kind, err_kind};
+    const char *const paths[3] = {in_path, out_path, err_path};
+    PionStdio sio;
+    if (!stdio_open(&sio, kinds, paths, 0, err_buf, err_cap)) return -1;
+
+    char **c_argv = dup_argv(argv, argc, err_buf, err_cap);
+    char **c_envp = c_argv ? build_envp(env_set_keys, env_set_vals, env_set_count,
+                                        env_unset_keys, env_unset_count, clear_env,
+                                        err_buf, err_cap)
+                           : NULL;
+    char *exec_path = c_envp ? resolve_exec_path(c_argv[0], c_envp, clear_env, err_buf, err_cap) : NULL;
+    if (!exec_path) {
+        free_str_vec(c_envp);
+        free_str_vec(c_argv);
+        stdio_close(&sio);
+        return -1;
+    }
+
+    int saved_cwd = -1;
+    int saved_std[3] = {-1, -1, -1};
+    int std_was_closed[3] = {0, 0, 0};
+    struct sigaction old_pipe;
+    int have_old_pipe = 0;
+    int e = 0;
+    const char *what = "execve failed";
+
+    (void)fflush(NULL);
+    if (cwd && cwd[0] != '\0') {
+        saved_cwd = open(".", O_RDONLY | O_CLOEXEC);
+        if (chdir(cwd) != 0) {
+            e = errno;
+            what = "exec: chdir failed";
+            goto undo;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (sio.fd[i] < 0) continue;
+        if (sio.fd[i] == i) {
+            /* Opened onto a closed standard fd: it already sits in place
+             * and only has to survive execve (closed again on failure). */
+            std_was_closed[i] = 1;
+            if (fcntl(i, F_SETFD, 0) < 0) {
+                e = errno;
+                what = "exec: redirect failed";
+                goto undo;
+            }
+            continue;
+        }
+        saved_std[i] = fcntl(i, F_DUPFD_CLOEXEC, 3);
+        if (saved_std[i] < 0) {
+            if (errno != EBADF) {
+                e = errno;
+                what = "exec: saving a standard stream failed";
+                goto undo;
+            }
+            std_was_closed[i] = 1;
+        }
+        if (dup2(sio.fd[i], i) < 0) {
+            e = errno;
+            what = "exec: redirect failed";
+            goto undo;
+        }
+    }
+    if (flags & 1) (void)setpgid(0, 0);
+    {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        have_old_pipe = sigaction(SIGPIPE, &dfl, &old_pipe) == 0;
+    }
+    execve(exec_path, c_argv, c_envp);
+    e = errno;
+
+undo:
+    if (have_old_pipe) (void)sigaction(SIGPIPE, &old_pipe, NULL);
+    for (int i = 0; i < 3; i++) {
+        if (saved_std[i] >= 0) {
+            (void)dup2(saved_std[i], i);
+            close(saved_std[i]);
+        } else if (std_was_closed[i]) {
+            close(i);
+        }
+    }
+    if (saved_cwd >= 0) {
+        (void)fchdir(saved_cwd);
+        close(saved_cwd);
+    }
+    stdio_close(&sio);
+    free(exec_path);
+    free_str_vec(c_envp);
+    free_str_vec(c_argv);
+    set_errno_err(err_buf, err_cap, what, e);
+    return -1;
+}
+
+/* ---- Detached spawn ----------------------------------------------------
+ * Double fork: the intermediate child calls setsid() (new session, no
+ * controlling terminal) and forks the real child, reports its PID and
+ * exits at once, so the detached process is re-parented to init / launchd
+ * immediately and never becomes our zombie. Standard streams default to
+ * /dev/null. Records on the close-on-exec control pipe: {0, pid} from the
+ * intermediate child, {1, errno} from a failing grandchild. */
+int32_t pion_proc_spawn_detached(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env,
+    int32_t flags,
+    int32_t in_kind, const char *in_path,
+    int32_t out_kind, const char *out_path,
+    int32_t err_kind, const char *err_path,
+    char *err_buf, int32_t err_cap) {
+
+    (void)flags; /* always a new session (and so a new process group) */
+    if (!argv || argc <= 0) {
+        set_err(err_buf, err_cap, "argv must not be empty");
+        return -1;
+    }
+    const int32_t kinds[3] = {in_kind, out_kind, err_kind};
+    const char *const paths[3] = {in_path, out_path, err_path};
+    PionStdio sio;
+    if (!stdio_open(&sio, kinds, paths, 1, err_buf, err_cap)) return -1;
+
+    char **c_argv = dup_argv(argv, argc, err_buf, err_cap);
+    char **c_envp = c_argv ? build_envp(env_set_keys, env_set_vals, env_set_count,
+                                        env_unset_keys, env_unset_count, clear_env,
+                                        err_buf, err_cap)
+                           : NULL;
+    char *exec_path = c_envp ? resolve_exec_path(c_argv[0], c_envp, clear_env, err_buf, err_cap) : NULL;
+    int ctl_p[2] = {-1, -1};
+    if (exec_path && make_pipe_cloexec(ctl_p) != 0) {
+        set_errno_err(err_buf, err_cap, "pipe failed", errno);
+        free(exec_path);
+        exec_path = NULL;
+    }
+    if (!exec_path) {
+        free_str_vec(c_envp);
+        free_str_vec(c_argv);
+        stdio_close(&sio);
+        return -1;
+    }
+    const char *child_cwd = (cwd && cwd[0] != '\0') ? cwd : NULL;
+
+    pid_t mid = fork();
+    if (mid == 0) {
+        /* Intermediate child: async-signal-safe calls only. */
+        close(ctl_p[0]);
+        int32_t rec[2] = {1, 0};
+        if (setsid() < 0) {
+            rec[1] = errno;
+            (void)write(ctl_p[1], rec, sizeof(rec));
+            _exit(127);
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            sigset_t none;
+            sigemptyset(&none);
+            (void)sigprocmask(SIG_SETMASK, &none, NULL);
+            (void)signal(SIGPIPE, SIG_DFL);
+            (void)signal(SIGHUP, SIG_DFL);
+            if (stdio_apply_child(&sio) != 0 ||
+                (child_cwd && chdir(child_cwd) != 0)) {
+                rec[1] = errno;
+                (void)write(ctl_p[1], rec, sizeof(rec));
+                _exit(127);
+            }
+            execve(exec_path, c_argv, c_envp);
+            rec[1] = errno;
+            (void)write(ctl_p[1], rec, sizeof(rec));
+            _exit(127);
+        }
+        if (pid < 0) {
+            rec[1] = errno;
+        } else {
+            rec[0] = 0;
+            rec[1] = (int32_t)pid;
+        }
+        (void)write(ctl_p[1], rec, sizeof(rec));
+        _exit(pid < 0 ? 127 : 0);
+    }
+    int fork_err = errno;
+    close(ctl_p[1]);
+    stdio_close(&sio);
+    free(exec_path);
+    free_str_vec(c_envp);
+    free_str_vec(c_argv);
+    if (mid < 0) {
+        close(ctl_p[0]);
+        set_errno_err(err_buf, err_cap, "fork failed", fork_err);
+        return -1;
+    }
+    int st = 0;
+    while (waitpid(mid, &st, 0) < 0 && errno == EINTR) {}
+
+    /* EOF once the intermediate child exited and the grandchild exec'd (or
+     * exited): the write ends are close-on-exec. */
+    int32_t pid = -1;
+    int child_err = 0;
+    for (;;) {
+        int32_t rec[2];
+        ssize_t got = 0;
+        while (got < (ssize_t)sizeof(rec)) {
+            ssize_t r = read(ctl_p[0], (char *)rec + got, sizeof(rec) - (size_t)got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += r;
+        }
+        if (got != (ssize_t)sizeof(rec)) break;
+        if (rec[0] == 0) pid = rec[1];
+        else if (child_err == 0) child_err = rec[1] ? rec[1] : EIO;
+    }
+    close(ctl_p[0]);
+    if (child_err != 0 || pid <= 0) {
+        set_errno_err(err_buf, err_cap, "spawn_detached failed", child_err ? child_err : EIO);
+        return -1;
+    }
+    return pid;
+}
+
+/* ---- PID operations ---------------------------------------------------- */
+
+int32_t pion_proc_pid_signal(int32_t pid, int32_t sig, char *err_buf, int32_t err_cap) {
+    if (pid <= 0) {
+        set_err(err_buf, err_cap, "pid must be > 0");
+        return -1;
+    }
+    if (sig < 0 || sig > 64) {
+        snprintf(err_buf, (size_t)err_cap, "invalid signal %d", (int)sig);
+        return -1;
+    }
+    if (kill((pid_t)pid, sig) != 0) {
+        char ctx[64];
+        snprintf(ctx, sizeof(ctx), "kill(%d, %d) failed", (int)pid, (int)sig);
+        set_errno_err(err_buf, err_cap, ctx, errno);
+        return -1;
+    }
+    return 0;
+}
+
+/* 1 when `pid` is a zombie (exited, not reaped by its parent yet). */
+static int is_zombie(pid_t pid) {
+#if defined(__linux__)
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    /* "pid (comm) S ...": comm may hold ')' and spaces, so use the last ')'. */
+    char *rp = strrchr(buf, ')');
+    return rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X');
+#elif defined(__APPLE__)
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    struct kinfo_proc kp;
+    size_t len = sizeof(kp);
+    memset(&kp, 0, sizeof(kp));
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0) return 0;
+    return kp.kp_proc.p_stat == SZOMB;
+#else
+    (void)pid;
+    return 0;
+#endif
+}
+
+/* 1 when `pid` exists and has not exited. EPERM (exists, owned by someone
+ * else) counts as alive. A zombie (exited, not reaped yet) is dead; for a
+ * child of ours waitid(WNOWAIT) sees that without consuming its status. */
+int32_t pion_proc_pid_alive(int32_t pid) {
+    if (pid <= 0) return 0;
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    if (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == (pid_t)pid) {
+        return 0;
+    }
+    if (kill((pid_t)pid, 0) != 0 && errno != EPERM) return 0;
+    return is_zombie((pid_t)pid) ? 0 : 1;
+}
+
+/* Kernel exit notification for `pid` (not necessarily our child): Linux
+ * a pidfd (readable once the process exited), Apple a kqueue holding an
+ * EVFILT_PROC / NOTE_EXIT registration. Returns the fd, -2 when the
+ * process is already gone, -1 when the kernel offers neither (old kernel,
+ * seccomp): the caller then polls. */
+static int exit_notifier(pid_t pid) {
+#if defined(__linux__)
+    long fd = syscall(SYS_pidfd_open, (long)pid, 0L); /* O_CLOEXEC by default */
+    if (fd >= 0) return (int)fd;
+    return errno == ESRCH ? -2 : -1;
+#elif defined(__APPLE__)
+    int kq = kqueue();
+    if (kq < 0) return -1;
+    (void)set_cloexec(kq);
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) != 0) {
+        int e = errno;
+        close(kq);
+        return e == ESRCH ? -2 : -1;
+    }
+    return kq;
+#else
+    (void)pid;
+    return -1;
+#endif
+}
+
+/* 1 when the notifier fired, 0 at the deadline, -1 on error. */
+static int wait_notifier(int fd, int32_t timeout_ms, int64_t deadline) {
+    for (;;) {
+        int wait_ms = -1;
+        if (timeout_ms > 0) {
+            int64_t left = deadline - monotonic_ms();
+            if (left <= 0) return 0;
+            wait_ms = left > INT_MAX ? INT_MAX : (int)left;
+        }
+#if defined(__APPLE__)
+        struct kevent out;
+        struct timespec ts = {wait_ms / 1000, (long)(wait_ms % 1000) * 1000000L};
+        int n = kevent(fd, NULL, 0, &out, 1, wait_ms < 0 ? NULL : &ts);
+#else
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int n = poll(&pfd, 1, wait_ms);
+#endif
+        if (n > 0) return 1;
+        if (n == 0) return 0;
+        if (errno != EINTR) return -1;
+    }
+}
+
+/* 1 = gone, 0 = still alive at the deadline (timeout_ms < 0: no deadline).
+ * Blocks on the kernel's exit notification (Linux pidfd_open + poll, Apple
+ * kqueue EVFILT_PROC NOTE_EXIT); where neither exists it polls pid_alive
+ * with a backoff from 1 ms to 20 ms. */
+int32_t pion_proc_pid_wait_exit(int32_t pid, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
+    if (pid <= 0) {
+        set_err(err_buf, err_cap, "pid must be > 0");
+        return -1;
+    }
+    if (!pion_proc_pid_alive(pid)) return 1;
+    if (timeout_ms == 0) return 0;
+    int64_t deadline = timeout_ms > 0 ? monotonic_ms() + timeout_ms : 0;
+    int nfd = exit_notifier((pid_t)pid);
+    if (nfd >= 0) {
+        int r = wait_notifier(nfd, timeout_ms, deadline);
+        int e = errno;
+        close(nfd);
+        if (r < 0) {
+            set_errno_err(err_buf, err_cap, "waiting for process exit failed", e);
+            return -1;
+        }
+        if (r == 0) return 0;
+    }
+    /* After the notification (NOTE_EXIT can fire a moment before the
+     * process is visible as a zombie) or without one: poll until pid_alive
+     * agrees, so `1` always implies pid_alive() == 0. */
+    if (!pion_proc_pid_alive(pid)) return 1;
+    long step_ms = nfd >= 0 || nfd == -2 ? 0 : 1;
+    for (;;) {
+        long nap = step_ms;
+        if (timeout_ms > 0) {
+            int64_t left = deadline - monotonic_ms();
+            if (left <= 0) return 0;
+            if (left < nap) nap = (long)left;
+        }
+        struct timespec ts = {nap / 1000, nap > 0 ? (nap % 1000) * 1000000L : 100000L};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+        if (!pion_proc_pid_alive(pid)) return 1;
+        step_ms = step_ms == 0 ? 1 : (step_ms < 20 ? step_ms * 2 : step_ms);
+    }
+}
+
+int32_t pion_proc_parent_pid(void) {
+    return (int32_t)getppid();
+}
+
+/* ---- look_path ----------------------------------------------------------
+ * The absolute path `spawn` would execute for `name` under the current
+ * environment (`PATH`, `/usr/bin:/bin` when unset). A name holding `/` is
+ * checked as is. Relative results are made absolute against the cwd. */
+static char *absolutize(char *path, char *err_buf, int32_t err_cap) {
+    if (path[0] == '/') return path;
+    size_t cap = 256;
+    char *cwd = NULL;
+    for (;;) {
+        cwd = (char *)malloc(cap);
+        if (!cwd) break;
+        if (getcwd(cwd, cap)) break;
+        int e = errno;
+        free(cwd);
+        cwd = NULL;
+        if (e != ERANGE || cap >= (1u << 20)) {
+            set_errno_err(err_buf, err_cap, "getcwd failed", e);
+            free(path);
+            return NULL;
+        }
+        cap *= 2;
+    }
+    if (!cwd) {
+        set_err(err_buf, err_cap, "out of memory");
+        free(path);
+        return NULL;
+    }
+    const char *rel = path;
+    while (rel[0] == '.' && rel[1] == '/') rel += 2;
+    size_t cl = strlen(cwd), rl = strlen(rel);
+    char *out = (char *)malloc(cl + 1u + rl + 1u);
+    if (out) {
+        memcpy(out, cwd, cl);
+        size_t n = cl;
+        if (n == 0 || out[n - 1] != '/') out[n++] = '/';
+        memcpy(out + n, rel, rl + 1u);
+    } else {
+        set_err(err_buf, err_cap, "out of memory");
+    }
+    free(cwd);
+    free(path);
+    return out;
+}
+
+char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int32_t err_cap) {
+    if (!name || name_len <= 0 || strlen(name) != (size_t)name_len) {
+        set_err(err_buf, err_cap, "look_path: name must be non-empty and NUL-free");
+        return NULL;
+    }
+    if (strchr(name, '/') != NULL) {
+        struct stat st;
+        if (stat(name, &st) != 0) {
+            snprintf(err_buf, (size_t)err_cap, "look_path: %s: %s", name, strerror(errno));
+            return NULL;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            snprintf(err_buf, (size_t)err_cap, "look_path: %s: is a directory", name);
+            return NULL;
+        }
+        if (access(name, X_OK) != 0) {
+            snprintf(err_buf, (size_t)err_cap, "look_path: %s: not executable", name);
+            return NULL;
+        }
+        size_t n = strlen(name);
+        char *copy = (char *)malloc(n + 1u);
+        if (!copy) {
+            set_err(err_buf, err_cap, "out of memory");
+            return NULL;
+        }
+        memcpy(copy, name, n + 1u);
+        return absolutize(copy, err_buf, err_cap);
+    }
+    char *found = resolve_exec_path(name, get_host_environ(), 0, err_buf, err_cap);
+    return found ? absolutize(found, err_buf, err_cap) : NULL;
+}
+
+/* Test hook (not part of the Pion API): this process's process group. */
+int32_t pion_proc_test_getpgid(void) {
+    return (int32_t)getpgid(0);
 }
 
 int32_t pion_proc_is_windows(void) {

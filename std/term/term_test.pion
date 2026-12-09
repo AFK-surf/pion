@@ -1,0 +1,73 @@
+///| std/term in-process tests (POSIX + Windows). `test` blocks have no
+///| `World`, so they drive the `*_impl` / C layer; behavior on a real
+///| terminal (size after a resize, raw byte input without echo, echo coming
+///| back, password reads) runs under a PTY / ConPTY in
+///| `std/term/e2e/run_e2e.sh`.
+
+test "color_enabled follows NO_COLOR, CLICOLOR_FORCE, tty and TERM=dumb in that order" {
+  // (is_tty, NO_COLOR, CLICOLOR_FORCE, TERM) -> expected
+  debug_assert(color_enabled(true, None, None, Some("xterm-256color")), "tty -> color")
+  debug_assert(color_enabled(true, None, None, None), "tty without TERM (Windows console) -> color")
+  debug_assert(!color_enabled(false, None, None, Some("xterm")), "pipe -> no color")
+  debug_assert(!color_enabled(true, None, None, Some("dumb")), "TERM=dumb -> no color")
+  debug_assert(!color_enabled(true, Some("1"), None, Some("xterm")), "NO_COLOR=1 -> no color")
+  debug_assert(!color_enabled(true, Some("anything"), Some("1"), None), "NO_COLOR beats CLICOLOR_FORCE")
+  debug_assert(color_enabled(true, Some(""), None, Some("xterm")), "empty NO_COLOR is ignored")
+  debug_assert(color_enabled(false, None, Some("1"), None), "CLICOLOR_FORCE=1 forces color into a pipe")
+  debug_assert(color_enabled(false, None, Some("yes"), Some("dumb")), "CLICOLOR_FORCE beats TERM=dumb")
+  debug_assert(!color_enabled(false, None, Some("0"), None), "CLICOLOR_FORCE=0 does not force")
+  debug_assert(!color_enabled(false, None, Some(""), None), "empty CLICOLOR_FORCE does not force")
+  debug_assert(color_enabled(true, None, Some("0"), Some("xterm")), "CLICOLOR_FORCE=0 leaves a tty colored")
+}
+
+test "fd validation: size, make_raw, restore and read_input arguments" {
+  debug_assert(size_impl(-1) is None, "size(-1)")
+  debug_assert(size_impl(3) is None, "size(3)")
+  debug_assert(c_term_isatty(-1) == 0 && c_term_isatty(3) == 0, "isatty outside 0..2")
+  match make_raw_impl(3) {
+    Ok(_) => debug_assert(false, "make_raw(3) must fail")
+    Err(e) => debug_assert(e.length() > 0, "make_raw(3) error")
+  }
+  match restore_impl(-1) {
+    Ok(_) => debug_assert(false, "restore(-1) must fail")
+    Err(e) => debug_assert(e.length() > 0, "restore(-1) error")
+  }
+  // restore without make_raw is a no-op, any number of times.
+  let mut fd = 0
+  while fd < 3 {
+    debug_assert(restore_impl(fd) is Ok(_), "restore(" + fd.to_string() + ") without make_raw")
+    debug_assert(restore_impl(fd) is Ok(_), "restore(" + fd.to_string() + ") twice")
+    fd = fd + 1
+  }
+  match read_input_impl(0, 0) {
+    Ok(_) => debug_assert(false, "max_bytes 0 must fail")
+    Err(e) => debug_assert(e.length() > 0, "max_bytes error")
+  }
+}
+
+test "streams that are not terminals: no size, no raw mode, no VT, no password" {
+  let mut fd = 0
+  while fd < 3 {
+    if c_term_isatty(fd) == 0 {
+      debug_assert(size_impl(fd) is None, "no size for non-terminal fd " + fd.to_string())
+      match make_raw_impl(fd) {
+        Ok(_) => debug_assert(false, "make_raw on a non-terminal fd " + fd.to_string() + " must fail")
+        Err(e) => debug_assert(e.length() > 0, "make_raw non-terminal error")
+      }
+      debug_assert(c_term_enable_vt(fd) == 0, "no VT output on non-terminal fd " + fd.to_string())
+    } else {
+      match size_impl(fd) {
+        Some(s) => debug_assert(s.cols > 0 && s.rows > 0, "terminal size is positive")
+        None => ()
+      }
+    }
+    fd = fd + 1
+  }
+  if c_term_isatty(0) == 0 {
+    let err_buf = ptr_alloc(512L)
+    let p = c_term_read_password("never shown: ".as_cstr(), err_buf, 512)
+    debug_assert(ptr_is_null(p), "read_password needs a terminal on stdin")
+    debug_assert(cstr_to_str(err_buf).contains("not a"), "read_password error: " + cstr_to_str(err_buf))
+    ptr_free(err_buf)
+  }
+}
