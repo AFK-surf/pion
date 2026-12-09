@@ -978,6 +978,9 @@ echo "[PASS] Windows parallel cstub + nativebin CAS (LLVM clang/clang++ MSVC: co
 # Every std package's Windows C glue (std/*/csrc/*_win.c, by wildcard so new
 # packages are covered) must also compile for the MSVC ABI with zero
 # warnings; the std e2e runs above link MinGW. Compile only, no link.
+# -D_CRT_SECURE_NO_WARNINGS: the same policy as pionc's own MSVC runtime
+# build (compiler/src/cli/main.pion): the CRT's "use the _s variant"
+# deprecations of ISO C functions (fopen, getenv) are not defects.
 CSRC_START=$(date +%s%N 2>/dev/null || echo 0)
 CSRC_BAT="$TMP_DIR/run_msvc_csrc.bat"
 CSRC_N=0
@@ -985,7 +988,7 @@ printf '@echo off\r\ncall "%s" >nul || exit /b 1\r\n' "$MSVC_ENV_BAT_WIN" > "$CS
 for _src in "$ROOT_DIR"/std/*/csrc/*_win.c; do
   [ -f "$_src" ] || continue
   CSRC_N=$((CSRC_N + 1))
-  printf 'echo [MSVC_CSRC] %s\r\n"%s\\clang.exe" --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra -Werror -c "%s" -o "%s" || exit /b 1\r\n' \
+  printf 'echo [MSVC_CSRC] %s\r\n"%s\\clang.exe" --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS -c "%s" -o "%s" || exit /b 1\r\n' \
     "${_src#"$ROOT_DIR"/}" "$LLVM_BIN_WIN" "$(cygpath -w "$_src")" "$(cygpath -w "$TMP_DIR/msvc_csrc_$CSRC_N.obj")" >> "$CSRC_BAT"
 done
 if [ "$CSRC_N" -eq 0 ]; then
