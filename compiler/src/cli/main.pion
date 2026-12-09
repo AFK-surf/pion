@@ -30107,11 +30107,47 @@ fn drv_collect_node_link_inputs(
 }
 
 ///|
+fn drv_link_opts_has_external_inputs(
+  world : World,
+  qbe_target : String,
+  opts : DrvLinkOpts,
+) -> Bool {
+  opts.libs.length() > 0 ||
+    opts.objects.length() > 0 ||
+    opts.search_paths.length() > 0 ||
+    opts.flags.length() > 0 ||
+    opts.frameworks.length() > 0 ||
+    !drv_bin_cache_eligible(world, qbe_target, opts)
+}
+
+///|
 fn drv_collect_toolchain_inputs(
   world : World,
   active_target : String,
+  release : Bool,
   out : Array[String],
 ) -> Unit {
+  let push_tool = fn(bin : String) -> Unit {
+    if bin.length() == 0 {
+      return
+    }
+    let has_sep = drv_find_substr(bin, "/", 0) >= 0 || drv_find_substr(bin, "\\", 0) >= 0
+    if has_sep {
+      if drv_lstat_kind(bin) != 0 {
+        out.push(bin)
+      }
+    } else {
+      let resolved = drv_find_in_path(world, bin)
+      if resolved.length() > 0 {
+        out.push(resolved)
+      } else if c_cli_is_windows() != 0 {
+        let resolved_exe = drv_find_in_path(world, bin + ".exe")
+        if resolved_exe.length() > 0 {
+          out.push(resolved_exe)
+        }
+      }
+    }
+  }
   let self_exe = drv_self_exe_path(world)
   if self_exe.length() > 0 {
     out.push(self_exe)
@@ -30125,10 +30161,28 @@ fn drv_collect_toolchain_inputs(
     if wr_env.length() > 0 && drv_lstat_kind(wr_env) != 0 {
       out.push(wr_env)
     }
+    if release {
+      push_tool(drv_trim_ws(drv_env_str(world, "PION_WASM_OPT")))
+      match drv_resolve_wasm_opt(world) {
+        Ok(wp) => push_tool(wp)
+        Err(_) => ()
+      }
+    }
   } else {
-    let qb = drv_resolve_qbe_bin(world)
-    if qb.length() > 0 && drv_lstat_kind(qb) != 0 {
-      out.push(qb)
+    push_tool(drv_resolve_qbe_bin(world))
+    push_tool(drv_resolve_cc_driver(world, active_target, false))
+    push_tool(drv_resolve_cc_driver(world, active_target, true))
+    push_tool(drv_env_str(world, "CC"))
+    push_tool(drv_env_str(world, "CXX"))
+    if drv_target_is_apple(active_target) {
+      let at = drv_probe_apple_tools(world, active_target)
+      push_tool(at.clang_bin)
+      push_tool(at.ld_bin)
+      push_tool("codesign")
+    } else if drv_target_is_linux(active_target) {
+      push_tool("ld.mold")
+      push_tool("ld.lld")
+      push_tool("ld")
     }
     let rt_env = drv_env_str(world, "PION_RT_LIB")
     if rt_env.length() > 0 && drv_lstat_kind(rt_env) != 0 {
@@ -30157,104 +30211,12 @@ fn drv_collect_toolchain_inputs(
 }
 
 ///|
-fn drv_norun_export_receipt_path(
-  world : World,
-  cache_dir : String,
-  dst : String,
-) -> String {
-  if cache_dir.length() == 0 || dst.length() == 0 {
-    return ""
-  }
-  match drv_canon_out_path(world, dst) {
-    Ok(canon) => {
-      let key_src = if c_cli_is_windows() != 0 { drv_ascii_lower(canon) } else { canon }
-      drv_join_path(
-        drv_join_path(cache_dir, "exports"),
-        sha256_hex("export-v1|" + key_src) + ".sha",
-      )
-    }
-    Err(_) => ""
-  }
-}
-
-///|
-/// Return `true` iff `dst` is an existing regular file (never a symlink) whose
-/// current uncached SHA-256 exactly matches the receipt recorded by a previous
-/// `pionc test --no-run -o` export to the same canonical path in `cache_dir`.
-fn drv_is_proven_norun_export(
-  world : World,
-  cache_dir : String,
-  dst : String,
-  out_bin_arg : String,
-) -> Bool {
-  if cache_dir.length() == 0 || drv_lstat_kind(dst) != 1 {
-    return false
-  }
-  if out_bin_arg != dst && drv_lstat_kind(out_bin_arg) != 0 {
-    return false
-  }
-  let rpath = drv_norun_export_receipt_path(world, cache_dir, dst)
-  if rpath.length() == 0 || drv_lstat_kind(rpath) != 1 {
-    return false
-  }
-  let rec = match fs_read(world, rpath) {
-    Ok(t) => drv_trim_ws(t)
-    Err(_) => return false
-  }
-  if rec.length() != 64 {
-    return false
-  }
-  match drv_cas_sha256_file_uncached(dst) {
-    Some(cur) => cur.length() == 64 && cur == rec
-    None => false
-  }
-}
-
-///|
-fn drv_record_norun_export(
-  world : World,
-  cache_dir : String,
-  final_path : String,
-) -> Unit {
-  if cache_dir.length() == 0 || final_path.length() == 0 {
-    return
-  }
-  let rpath = drv_norun_export_receipt_path(world, cache_dir, final_path)
-  if rpath.length() == 0 {
-    return
-  }
-  let sha = match drv_cas_sha256_file_uncached(final_path) {
-    Some(h) => h
-    None => return
-  }
-  if sha.length() != 64 {
-    return
-  }
-  let exp_dir = drv_join_path(cache_dir, "exports")
-  if !fs_mkdir_p(world, exp_dir) {
-    return
-  }
-  let tmp = rpath + ".tmp." + drv_tmp_tag(world, final_path)
-  match fs_write(world, tmp, sha + "\n") {
-    Ok(_) =>
-      if !fs_rename(world, tmp, rpath) {
-        let _ = fs_remove(world, tmp)
-      }
-    Err(_) => {
-      let _ = fs_remove(world, tmp)
-    }
-  }
-}
-
-///|
 fn drv_check_test_norun_out_overlap(
   world : World,
-  cache_dir : String,
   out_bin_arg : String,
   active_target : String,
   protected_inputs : Array[String],
   inputs_incomplete : Bool,
-  allow_proven_replace : Bool,
 ) -> Result[Unit, String] {
   if out_bin_arg.length() == 0 {
     return Ok(())
@@ -30293,13 +30255,11 @@ fn drv_check_test_norun_out_overlap(
     }
     i = i + 1
   }
-  if inputs_incomplete &&
-    (drv_lstat_kind(dst) != 0 || drv_lstat_kind(out_bin_arg) != 0) &&
-    !(allow_proven_replace && drv_is_proven_norun_export(world, cache_dir, dst, out_bin_arg)) {
+  if inputs_incomplete && (drv_lstat_kind(dst) != 0 || drv_lstat_kind(out_bin_arg) != 0) {
     return Err(
       "refusing to overwrite existing output path `" +
       out_bin_arg +
-      "`: transitive C/resource dependencies could not be completely verified (export to a new path or remove the existing file first)",
+      "`: external native/C/link inputs cannot be exhaustively enumerated (export to a new path or remove the existing file first)",
     )
   }
   Ok(())
@@ -30308,13 +30268,11 @@ fn drv_check_test_norun_out_overlap(
 ///|
 fn drv_publish_test_norun_out(
   world : World,
-  cache_dir : String,
   built : Array[DrvTestBuiltBin],
   out_bin_arg : String,
   active_target : String,
   protected_inputs : Array[String],
   inputs_incomplete : Bool,
-  allow_proven_replace : Bool,
 ) -> Result[Unit, String] {
   if out_bin_arg.length() == 0 {
     return Ok(())
@@ -30322,12 +30280,10 @@ fn drv_publish_test_norun_out(
   match
     drv_check_test_norun_out_overlap(
       world,
-      cache_dir,
       out_bin_arg,
       active_target,
       protected_inputs,
       inputs_incomplete,
-      allow_proven_replace,
     )
   {
     Err(e) => return Err(e)
@@ -30344,15 +30300,8 @@ fn drv_publish_test_norun_out(
     )
   }
   let src = built[0].binary
-  let dst_for_check = if drv_target_is_wasm(active_target) {
-    out_bin_arg
-  } else {
-    drv_linked_exe_path(active_target, out_bin_arg)
-  }
-  let no_replace = inputs_incomplete &&
-    !(allow_proven_replace && drv_is_proven_norun_export(world, cache_dir, dst_for_check, out_bin_arg))
   let published = if drv_target_is_wasm(active_target) {
-    drv_copy_file_ex(world, src, out_bin_arg, no_replace)
+    drv_copy_file_ex(world, src, out_bin_arg, inputs_incomplete)
   } else {
     let dst = drv_linked_exe_path(active_target, out_bin_arg)
     if fs_is_dir(world, dst) {
@@ -30364,13 +30313,12 @@ fn drv_publish_test_norun_out(
       dst,
       drv_target_is_windows(active_target),
       drv_target_is_apple(active_target),
-      no_replace,
+      inputs_incomplete,
     )
   }
   match published {
     Err(e) => Err(e)
     Ok(final_path) => {
-      drv_record_norun_export(world, cache_dir, final_path)
       built[0] = DrvTestBuiltBin::{
         pkg: built[0].pkg,
         binary: final_path,
@@ -34319,7 +34267,9 @@ fn drv_prepare_ws_tests_loaded(
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
     let bin_cache_ok = !deps.has_local_cstub &&
       drv_bin_cache_eligible(world, qbe_target, deps.link_opts)
-    if !bin_cache_ok && out_inputs_incomplete.length() > 0 {
+    if (deps.has_local_cstub ||
+        drv_link_opts_has_external_inputs(world, qbe_target, deps.link_opts)) &&
+      out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }
     let test_src_key = if bin_cache_ok {
@@ -35475,18 +35425,8 @@ fn drv_run_tests_cmd(
     } else {
       []
     }
-    let ws_prev_export_proven = if no_run && out_bin_arg.length() > 0 {
-      let dst0 = if drv_target_is_wasm(active_target) {
-        out_bin_arg
-      } else {
-        drv_linked_exe_path(active_target, out_bin_arg)
-      }
-      drv_is_proven_norun_export(world, cache_dir, dst0, out_bin_arg)
-    } else {
-      false
-    }
     if no_run && out_bin_arg.length() > 0 {
-      drv_collect_toolchain_inputs(world, active_target, protected_inputs)
+      drv_collect_toolchain_inputs(world, active_target, release, protected_inputs)
       let mut pgi = 0
       while pgi < groups.length() {
         let g = groups[pgi]
@@ -35523,12 +35463,10 @@ fn drv_run_tests_cmd(
       match
         drv_check_test_norun_out_overlap(
           world,
-          cache_dir,
           out_bin_arg,
           active_target,
           protected_inputs,
           false,
-          ws_prev_export_proven,
         )
       {
         Err(e) => {
@@ -35597,12 +35535,10 @@ fn drv_run_tests_cmd(
       match
         drv_check_test_norun_out_overlap(
           world,
-          cache_dir,
           out_bin_arg,
           active_target,
           protected_inputs,
           inputs_incomplete.length() > 0 && inputs_incomplete[0],
-          ws_prev_export_proven,
         )
       {
         Err(e) => {
@@ -35727,13 +35663,11 @@ fn drv_run_tests_cmd(
       if !had_prep_err && out_bin_arg.length() > 0 {
         match drv_publish_test_norun_out(
           world,
-          cache_dir,
           built_bins,
           out_bin_arg,
           active_target,
           protected_inputs,
           inputs_incomplete.length() > 0 && inputs_incomplete[0],
-          ws_prev_export_proven,
         ) {
           Err(e) => {
             drv_remove_temp_files(world, ws_ephemeral_bins)
@@ -35850,18 +35784,7 @@ fn drv_run_tests_cmd(
   }
   let single_link_opts = drv_link_opts_from_libs(cli_libs)
   let single_inputs_incomplete = !drv_target_is_wasm(active_target) &&
-    !drv_bin_cache_eligible(world, active_target, single_link_opts)
-  let single_cache_dir = drv_resolve_cache_dir(world)
-  let single_prev_export_proven = if no_run && out_bin_arg.length() > 0 {
-    let dst0 = if drv_target_is_wasm(active_target) {
-      out_bin_arg
-    } else {
-      drv_linked_exe_path(active_target, out_bin_arg)
-    }
-    drv_is_proven_norun_export(world, single_cache_dir, dst0, out_bin_arg)
-  } else {
-    false
-  }
+    drv_link_opts_has_external_inputs(world, active_target, single_link_opts)
   let single_protected_inputs : Array[String] = []
   if no_run && out_bin_arg.length() > 0 {
     let mut lpi = 0
@@ -35869,15 +35792,13 @@ fn drv_run_tests_cmd(
       single_protected_inputs.push(loaded.paths[lpi])
       lpi = lpi + 1
     }
-    drv_collect_toolchain_inputs(world, active_target, single_protected_inputs)
+    drv_collect_toolchain_inputs(world, active_target, release, single_protected_inputs)
     match drv_check_test_norun_out_overlap(
       world,
-      single_cache_dir,
       out_bin_arg,
       active_target,
       single_protected_inputs,
       single_inputs_incomplete,
-      single_prev_export_proven,
     ) {
       Err(e) => return drv_test_fail(world, as_json, e)
       Ok(_) => ()
@@ -36020,13 +35941,11 @@ fn drv_run_tests_cmd(
       if out_bin_arg.length() > 0 {
         match drv_publish_test_norun_out(
           world,
-          cache_dir,
           built_bins,
           out_bin_arg,
           active_target,
           single_protected_inputs,
           single_inputs_incomplete,
-          single_prev_export_proven,
         ) {
           Err(e) => {
             drv_remove_temp_files(world, single_ephemeral_bins)
@@ -36058,13 +35977,11 @@ fn drv_run_tests_cmd(
     if out_bin_arg.length() > 0 {
       match drv_publish_test_norun_out(
         world,
-        cache_dir,
         built_bins,
         out_bin_arg,
         active_target,
         single_protected_inputs,
         single_inputs_incomplete,
-        single_prev_export_proven,
       ) {
         Err(e) => {
           drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
@@ -43630,7 +43547,6 @@ fn drv_cache_clear_impl(
   let s_usig = drv_clear_dir_files(world, drv_join_path(cache_dir, "usig"))
   let s_ccver = drv_clear_dir_files(world, drv_join_path(cache_dir, "ccver"))
   let s_hstat = drv_clear_dir_files(world, drv_join_path(cache_dir, "hstat"))
-  let s_exp = drv_clear_dir_files(world, drv_join_path(cache_dir, "exports"))
   let orphan_stamp = drv_join_path(cache_dir, ".last_orphan_sweep")
   if drv_lstat_kind(orphan_stamp) == 1 {
     let _ = fs_remove(world, orphan_stamp)
@@ -43647,8 +43563,7 @@ fn drv_cache_clear_impl(
   s_ssa.files +
   s_usig.files +
   s_ccver.files +
-  s_hstat.files +
-  s_exp.files
+  s_hstat.files
   let mut removed_bytes = s_obj.bytes +
   s_rt.bytes +
   s_bin.bytes +
@@ -43659,8 +43574,7 @@ fn drv_cache_clear_impl(
   s_ssa.bytes +
   s_usig.bytes +
   s_ccver.bytes +
-  s_hstat.bytes +
-  s_exp.bytes
+  s_hstat.bytes
   let index_kind = drv_lstat_kind(index_path)
   if index_kind != 0 && index_kind != 1 {
     c_fs_unlock(lk)

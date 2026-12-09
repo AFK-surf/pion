@@ -1785,15 +1785,22 @@ extern "C" fn bridge() -> Int = "bridge"
 test "cmt_ok" { debug_assert(bridge() == 7, "ok") }
 EOF
 printf '#include <stdint.h>\nint64_t bridge(void) { return 7; }\n' > "$CMT_PKG/bridge.c"
-PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_PKG" > "$TMP/cmt1.json"
-"$TMP/cmt_out" 0
+PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out_v1" "$CMT_PKG" > "$TMP/cmt1.json"
+"$TMP/cmt_out_v1" 0
 printf '/* Design note: #embed and .incbin are unnecessary here. */\n// #embed\n#include <stdint.h>\nint64_t bridge(void) { return 7; }\n' > "$CMT_PKG/bridge.c"
-PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_PKG" > "$TMP/cmt2.json"
-"$TMP/cmt_out" 0
-# R17-3: Ordinary struct field access `o.include_tests` must NOT trigger false refusal when updating `-o`.
+PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out_v2" "$CMT_PKG" > "$TMP/cmt2.json"
+"$TMP/cmt_out_v2" 0
+# R17-3: Ordinary struct field access `o.include_tests` compiles cleanly under `--no-run`.
 printf '#include <stdint.h>\nstruct options { int include_tests; };\nint64_t bridge(void) { struct options o = {7}; return o.include_tests; }\n' > "$CMT_PKG/bridge.c"
-PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_PKG" > "$TMP/cmt3.json"
-"$TMP/cmt_out" 0
+PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out_v3" "$CMT_PKG" > "$TMP/cmt3.json"
+"$TMP/cmt_out_v3" 0
+# Native C builds always use atomic create-exclusive (never overwrite an existing file).
+printf 'existing-data\n' > "$TMP/cmt_existing_data"
+if PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_existing_data" "$CMT_PKG" > "$TMP/cmt_exist_err.json" 2>&1; then
+  echo "FAIL: native c_sources test --no-run -o unexpectedly overwrote existing file" >&2
+  exit 1
+fi
+[ "$(cat "$TMP/cmt_existing_data")" = "existing-data" ]
 
 # R17-1: `__has_include("generated-config.h")` transitioning from absent (7) to created (8)
 # must never serve a stale binary under `pionc test --no-run`.
@@ -1824,11 +1831,11 @@ cat > "$HASINC_PKG/bridge.c" <<'EOF'
 #endif
 int64_t bridge(void) { return VALUE; }
 EOF
-PION_CACHE_DIR="$CAS_HASINC" "$PIONC" test --no-run --json -o "$TMP/hasinc_out" "$HASINC_PKG" > "$TMP/hasinc1.json"
-"$TMP/hasinc_out" 0
+PION_CACHE_DIR="$CAS_HASINC" "$PIONC" test --no-run --json -o "$TMP/hasinc_out_v1" "$HASINC_PKG" > "$TMP/hasinc1.json"
+"$TMP/hasinc_out_v1" 0
 printf '#define VALUE 8\n' > "$HASINC_PKG/generated-config.h"
-PION_CACHE_DIR="$CAS_HASINC" "$PIONC" test --no-run --json -o "$TMP/hasinc_out" "$HASINC_PKG" > "$TMP/hasinc2.json"
-if "$TMP/hasinc_out" 0 > /dev/null 2>&1; then
+PION_CACHE_DIR="$CAS_HASINC" "$PIONC" test --no-run --json -o "$TMP/hasinc_out_v2" "$HASINC_PKG" > "$TMP/hasinc2.json"
+if "$TMP/hasinc_out_v2" 0 > /dev/null 2>&1; then
   echo "FAIL: warm CAS served stale binary after __has_include target generated-config.h was created" >&2
   exit 1
 fi
@@ -1993,5 +2000,32 @@ if PION_WASM_RT="$R19_WASM_RT" PION_CACHE_DIR="$CAS_R19" "$PIONC" test --target 
   exit 1
 fi
 cmp -s "$TMP/r19_wasm_rt.orig" "$R19_WASM_RT"
+
+# R20-1: `-o` targeting active `CC` driver script on a pure-Pion package must be refused untouched.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  R20_CC="$TMP/r20_fake_cc.sh"
+  REAL_CC="$(command -v cc)"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_CC" > "$R20_CC"
+  chmod +x "$R20_CC"
+  cp "$R20_CC" "$TMP/r20_fake_cc.orig"
+  CAS_R20_CC="$TMP/cas_r20_cc"
+  if CC="$R20_CC" PION_CACHE_DIR="$CAS_R20_CC" "$PIONC" test --no-run --json -o "$R20_CC" "$R19_PURE" > "$TMP/r20_cc_err.json" 2>&1; then
+    echo "FAIL: test --no-run -o unexpectedly overwrote active CC driver script" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/r20_fake_cc.orig" "$R20_CC"
+fi
+
+# R20-2: `-l m` (even with empty LIBRARY_PATH/LD_RUN_PATH) must enforce atomic no-replace on `-o`.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  R20_EXIST="$TMP/r20_lm_existing"
+  printf 'caller-data\n' > "$R20_EXIST"
+  CAS_R20_LM="$TMP/cas_r20_lm"
+  if LIBRARY_PATH="" LD_RUN_PATH="" PION_CACHE_DIR="$CAS_R20_LM" "$PIONC" test --no-run --json -l m -o "$R20_EXIST" "$R19_PURE" > "$TMP/r20_lm_err.json" 2>&1; then
+    echo "FAIL: test --no-run -l m -o unexpectedly overwrote existing file" >&2
+    exit 1
+  fi
+  [ "$(cat "$R20_EXIST")" = "caller-data" ]
+fi
 
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
