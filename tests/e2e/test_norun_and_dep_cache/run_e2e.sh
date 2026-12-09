@@ -1672,6 +1672,13 @@ EOF
   python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([7]))' "$INCBIN_BLOB"
   PION_CACHE_DIR="$CAS_INCBIN" "$PIONC" test --no-run --json -o "$TMP/incbin_v1" "$INCBIN_PKG" > "$TMP/incbin_v1.json"
   "$TMP/incbin_v1" 0
+  # R19-1: `-o` pointing to the `.incbin` embedded asset must be refused untouched.
+  cp "$INCBIN_BLOB" "$TMP/incbin_blob.orig"
+  if PION_CACHE_DIR="$CAS_INCBIN" "$PIONC" test --no-run --json -o "$INCBIN_BLOB" "$INCBIN_PKG" > "$TMP/incbin_overlap.json" 2>&1; then
+    echo "FAIL: test --no-run -o unexpectedly overwrote .incbin asset file" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/incbin_blob.orig" "$INCBIN_BLOB"
   python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([8]))' "$INCBIN_BLOB"
   PION_CACHE_DIR="$CAS_INCBIN" "$PIONC" test --no-run --json -o "$TMP/incbin_v2" "$INCBIN_PKG" > "$TMP/incbin_v2.json"
   if "$TMP/incbin_v2" 0 > /dev/null 2>&1; then
@@ -1949,5 +1956,42 @@ EOF
     exit 1
   fi
 fi
+
+# R19-2 + R19-3: Pure-Pion `-o` must allow repeated export even when an unrelated sibling
+# `<out>.gch` exists, while refusing to overwrite selected `PION_RT_LIB` or `PION_WASM_RT`.
+R19_PURE="$TMP/r19_pure_pkg"
+CAS_R19="$TMP/cas_r19_pure"
+mkdir -p "$R19_PURE/src" "$CAS_R19"
+cat > "$R19_PURE/pion.toml" <<'EOF'
+[package]
+name = "r19_pure"
+version = "0.1.0"
+EOF
+printf 'pub fn one() -> Int { 1 }\n' > "$R19_PURE/src/lib.pion"
+printf 'test "one" { debug_assert(one() == 1, "one") }\n' > "$R19_PURE/src/lib_test.pion"
+R19_OUT="$TMP/r19_pure_tool"
+PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o "$R19_OUT" "$R19_PURE" > "$TMP/r19_p1.json"
+"$R19_OUT" 0
+printf 'unrelated sibling\n' > "${R19_OUT}.gch"
+PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o "$R19_OUT" "$R19_PURE" > "$TMP/r19_p2.json"
+"$R19_OUT" 0
+rm -f "${R19_OUT}.gch"
+if [ -n "${PION_RT_LIB:-}" ] && [ -f "$PION_RT_LIB" ]; then
+  R19_RT_COPY="$TMP/r19_libpionrt.a"
+  cp "$PION_RT_LIB" "$R19_RT_COPY"
+  if PION_RT_LIB="$R19_RT_COPY" PION_CACHE_DIR="$CAS_R19" "$PIONC" test --no-run --json -o "$R19_RT_COPY" "$R19_PURE" > "$TMP/r19_rt_err.json" 2>&1; then
+    echo "FAIL: test --no-run -o unexpectedly overwrote PION_RT_LIB" >&2
+    exit 1
+  fi
+  cmp -s "$PION_RT_LIB" "$R19_RT_COPY"
+fi
+R19_WASM_RT="$TMP/r19_pion_wasm_rt.mjs"
+printf '// dummy wasm runner\n' > "$R19_WASM_RT"
+cp "$R19_WASM_RT" "$TMP/r19_wasm_rt.orig"
+if PION_WASM_RT="$R19_WASM_RT" PION_CACHE_DIR="$CAS_R19" "$PIONC" test --target wasm32 --no-run --json -o "$R19_WASM_RT" "$R19_PURE" > "$TMP/r19_wrt_err.json" 2>&1; then
+  echo "FAIL: test --target wasm32 --no-run -o unexpectedly overwrote PION_WASM_RT" >&2
+  exit 1
+fi
+cmp -s "$TMP/r19_wasm_rt.orig" "$R19_WASM_RT"
 
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
