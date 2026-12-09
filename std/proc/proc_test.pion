@@ -2,6 +2,10 @@
 ///| Multithreaded `scope` + `Channel` + `World` + ASan/LSan + fd-conservation tests
 ///| run in `std/proc/e2e/run_e2e.sh`.
 
+extern "C" fn c_test_set_sigint_ignored(ignore : Int) -> Int = "pion_proc_test_set_sigint_ignored"
+
+extern "C" fn c_test_job_limit_flags(h : Ptr) -> Int = "pion_proc_test_job_limit_flags"
+
 fn is_windows() -> Bool {
   c_proc_is_windows() != 0
 }
@@ -863,4 +867,110 @@ test "Stdio redirection is rejected where streams are pipes or a PTY; detached a
     Ok(_) => debug_assert(false, "exec of empty argv must fail")
     Err(e) => debug_assert(e.length() > 0, "exec empty argv error")
   }
+}
+
+test "pty_spawn resets an inherited ignored SIGINT: Ctrl+C on the PTY ends the child" {
+  if is_windows() {
+    return
+  }
+  // The caller runs with SIGINT ignored, as `cmd &` from a non-interactive
+  // shell does; the PTY child must still die from a terminal Ctrl+C.
+  let was_ignored = c_test_set_sigint_ignored(1)
+  let p = match pty_spawn_impl(["/bin/sh", "-c", "echo pty-ready; exec sleep 30"], 80, 24, spawn_options()) {
+    Ok(p) => p
+    Err(e) => {
+      let _ = c_test_set_sigint_ignored(was_ignored)
+      debug_assert(false, "pty_spawn: " + e)
+      return
+    }
+  }
+  let _ = c_test_set_sigint_ignored(was_ignored)
+  let sb = StringBuilder()
+  let mut tries = 0
+  while !sb.to_string().contains("pty-ready") && tries < 100 {
+    match read_stream_impl(p.handle, 0, 4096, 100) {
+      Ok(ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(ReadChunk::Timeout) => ()
+      _ => break
+    }
+    tries = tries + 1
+  }
+  debug_assert(sb.to_string().contains("pty-ready"), "pty child ready: " + sb.to_string())
+  match write_stream_impl(p.handle, "\u{3}".to_bytes()) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "write Ctrl+C: " + e)
+  }
+  // Keep reading: a process whose terminal still holds unread output (the
+  // echoed ^C) cannot finish exiting on macOS until the master drains it.
+  let mut eof = false
+  let mut reads = 0
+  while !eof && reads < 100 {
+    match read_stream_impl(p.handle, 0, 4096, 100) {
+      Ok(ReadChunk::Eof) => eof = true
+      Ok(_) => ()
+      Err(_) => eof = true
+    }
+    reads = reads + 1
+  }
+  if !eof {
+    let _ = signal_tree_impl(p.handle, 1)
+  }
+  debug_assert(eof, "Ctrl+C must end the PTY child within 10 s")
+  match wait_impl(p.handle, 1) {
+    Ok(Some(ExitStatus::Signaled(sig))) => debug_assert(sig == SIGINT, "ended by SIGINT, got " + sig.to_string())
+    Ok(Some(ExitStatus::Exited(code))) => debug_assert(false, "expected SIGINT, got Exited(" + code.to_string() + ")")
+    _ => debug_assert(false, "wait for the PTY child")
+  }
+  c_proc_close(p.handle)
+}
+
+test "windows Job Objects: kill-on-close + explicit breakaway only; a grandchild dies with the tree" {
+  if !is_windows() {
+    return
+  }
+  // cmd.exe starts ping.exe (a grandchild that does not ask for breakaway)
+  // writing to our stdout pipe: once the tree is killed, the pipe has no
+  // writer left and reads Eof.
+  let c = match child_spawn_impl(["cmd.exe", "/d", "/c", "ping -n 60 127.0.0.1"], spawn_options()) {
+    Ok(c) => c
+    Err(e) => {
+      debug_assert(false, "spawn cmd + ping: " + e)
+      return
+    }
+  }
+  let flags = c_test_job_limit_flags(c.handle)
+  // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 0x2000, _BREAKAWAY_OK 0x800,
+  // _SILENT_BREAKAWAY_OK 0x1000.
+  debug_assert(flags >= 0, "child has a Job Object")
+  debug_assert(flags / 8192 % 2 == 1, "KILL_ON_JOB_CLOSE set, flags " + flags.to_string())
+  debug_assert(flags / 2048 % 2 == 1, "BREAKAWAY_OK set, flags " + flags.to_string())
+  debug_assert(flags / 4096 % 2 == 0, "SILENT_BREAKAWAY_OK not set, flags " + flags.to_string())
+  let mut saw_ping = false
+  let mut tries = 0
+  while !saw_ping && tries < 100 {
+    match read_stream_impl(c.handle, 0, 4096, 100) {
+      Ok(ReadChunk::Data(b)) => saw_ping = b.to_string().contains("127.0.0.1")
+      Ok(ReadChunk::Timeout) => ()
+      _ => break
+    }
+    tries = tries + 1
+  }
+  debug_assert(saw_ping, "ping.exe (grandchild) is running and writing")
+  match signal_tree_impl(c.handle, 1) {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "kill_tree: " + e)
+  }
+  let _ = wait_impl(c.handle, 1)
+  let mut eof = false
+  let mut reads = 0
+  while !eof && reads < 100 {
+    match read_stream_impl(c.handle, 0, 4096, 100) {
+      Ok(ReadChunk::Eof) => eof = true
+      Ok(_) => ()
+      Err(_) => eof = true
+    }
+    reads = reads + 1
+  }
+  debug_assert(eof, "the grandchild died with the job: its stdout pipe closed")
+  c_proc_close(c.handle)
 }

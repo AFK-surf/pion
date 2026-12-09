@@ -874,8 +874,14 @@ void *pion_proc_pty_spawn(
     }
 
     if (pid == 0) {
-        /* Child: strictly async-signal-safe calls only */
+        /* Child: strictly async-signal-safe calls only. A new terminal
+         * session starts with the keyboard signals live: SIGINT / SIGQUIT
+         * that the caller inherited as ignored (e.g. run as `cmd &` from a
+         * non-interactive shell) go back to the default, as tmux / expect
+         * do, so Ctrl+C on the PTY reaches the program. */
         (void)signal(SIGPIPE, SIG_DFL);
+        (void)signal(SIGINT, SIG_DFL);
+        (void)signal(SIGQUIT, SIG_DFL);
         close(ctl_p[0]);
         close(master);
 
@@ -1761,6 +1767,23 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
     }
     char *found = resolve_exec_path(name, get_host_environ(), 0, err_buf, err_cap);
     return found ? absolutize(found, err_buf, err_cap) : NULL;
+}
+
+/* Test hooks (not part of the Pion API). `_set_sigint_ignored`: set SIGINT
+ * to SIG_IGN (1) or SIG_DFL (0), returning 1 when it was ignored before.
+ * `_job_limit_flags`: Windows only (-1 here). */
+int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = ignore ? SIG_IGN : SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, &old) != 0) return -1;
+    return old.sa_handler == SIG_IGN ? 1 : 0;
+}
+
+int32_t pion_proc_test_job_limit_flags(void *h) {
+    (void)h;
+    return -1;
 }
 
 /* Test hook (not part of the Pion API): this process's process group. */

@@ -974,6 +974,30 @@ if [ "$MSVC_BINS_ALL" != "2" ]; then
   exit 1
 fi
 echo "[PASS] Windows parallel cstub + nativebin CAS (LLVM clang/clang++ MSVC: cold MISS -> warm HIT -> warm test HIT + custom LIB/_LINK_ fail-closed + winlib switch MISS)"
+
+# Every std package's Windows C glue (std/*/csrc/*_win.c, by wildcard so new
+# packages are covered) must also compile for the MSVC ABI with zero
+# warnings; the std e2e runs above link MinGW. Compile only, no link.
+CSRC_START=$(date +%s%N 2>/dev/null || echo 0)
+CSRC_BAT="$TMP_DIR/run_msvc_csrc.bat"
+CSRC_N=0
+printf '@echo off\r\ncall "%s" >nul || exit /b 1\r\n' "$MSVC_ENV_BAT_WIN" > "$CSRC_BAT"
+for _src in "$ROOT_DIR"/std/*/csrc/*_win.c; do
+  [ -f "$_src" ] || continue
+  CSRC_N=$((CSRC_N + 1))
+  printf 'echo [MSVC_CSRC] %s\r\n"%s\\clang.exe" --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra -Werror -c "%s" -o "%s" || exit /b 1\r\n' \
+    "${_src#"$ROOT_DIR"/}" "$LLVM_BIN_WIN" "$(cygpath -w "$_src")" "$(cygpath -w "$TMP_DIR/msvc_csrc_$CSRC_N.obj")" >> "$CSRC_BAT"
+done
+if [ "$CSRC_N" -eq 0 ]; then
+  echo "FAIL: no std/*/csrc/*_win.c found for the MSVC compile check" >&2
+  exit 1
+fi
+MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$CSRC_BAT")" || {
+  echo "FAIL: std C glue does not compile cleanly for the MSVC ABI (see the last [MSVC_CSRC] file above)" >&2
+  exit 1
+}
+CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
+echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
 for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/term std/tls; do

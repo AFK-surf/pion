@@ -154,7 +154,7 @@ Run `pionc --help` or `pionc docs cli` for every flag.
 ## Targets, Standard Library & Ecosystem
 
 - **Targets**: macOS (`arm64_apple`, `amd64_apple`), Linux (`amd64_sysv`, `arm64`, `rv64`), Windows (`amd64_win`, `arm64_win`), iOS (`ios_arm64`, `ios_sim_arm64`), Android (`android_arm64`, `android_x64`), and Web (`wasm32` + `runtime/pion_wasm_rt_web.mjs` + `--wasm-plugin`).
-- **Standard packages (`std/`)**: `std/json`, `std/http`, `std/net` (`kqueue`/`epoll`, `SO_REUSEPORT`), `std/os`, `std/proc` (subprocesses + PTY/ConPTY, exec / detached spawn / PID control / `look_path`), `std/term` (terminal size, raw mode, password input, color decision), `std/regex` (linear-time Pike VM), and `std/tls` (system-native TLS: macOS/iOS `Network.framework`, Windows `Schannel`, Android `SSLEngine` JNI, Linux OpenSSL; server mode on Linux and macOS).
+- **Standard packages (`std/`)**: `std/json`, `std/http`, `std/net` (`kqueue`/`epoll`, `SO_REUSEPORT`), `std/os`, `std/proc` (subprocesses + PTY/ConPTY), `std/regex` (linear-time Pike VM), and `std/tls` (system-native TLS: macOS/iOS `Network.framework`, Windows `Schannel`, Android `SSLEngine` JNI, Linux OpenSSL; server mode on Linux and macOS).
 - **Ecosystem**: [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) is the built-in default registry for `pionc search` and `pionc add`.
 - **For AI Agents**: read `pionc docs` and [`BEST_PRACTICES.md`](BEST_PRACTICES.md); close every edit with `pionc check --json`, `pionc lint --json`, and `pionc test --json`; optimize only with `pionc bench` + `--profile` (never guess hot spots).
 

@@ -1712,6 +1712,30 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
     return out;
 }
 
+/* Test hooks (not part of the Pion API). `_set_sigint_ignored`: POSIX only
+ * (-1 here). `_job_limit_flags`: the BasicLimitInformation.LimitFlags of a
+ * child's Job Object (-1 without a job). */
+int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
+    (void)ignore;
+    return -1;
+}
+
+int32_t pion_proc_test_job_limit_flags(void *h) {
+    PionProc *p = slot_acquire(h);
+    if (!p) return -1;
+    EnterCriticalSection(&p->cs);
+    HANDLE job = p->h_job;
+    LeaveCriticalSection(&p->cs);
+    int32_t out = -1;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    memset(&info, 0, sizeof(info));
+    if (job && QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL)) {
+        out = (int32_t)info.BasicLimitInformation.LimitFlags;
+    }
+    proc_release(p);
+    return out;
+}
+
 /* Test hook (not part of the Pion API): no process groups to report. */
 int32_t pion_proc_test_getpgid(void) {
     return -1;
