@@ -2,6 +2,7 @@
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache env vars
 # (`PION_DEP_CACHE_DIR`, `PION_GIT_CACHE_DIR`, `PION_REGISTRY_CACHE_DIR`).
 set -eu
+unset LIBRARY_PATH
 
 # Clear caller-inherited dep-cache overrides so precedence tests stay hermetic.
 unset PION_DEP_CACHE_DIR PION_GIT_CACHE_DIR PION_REGISTRY_CACHE_DIR PION_WASM_RT
@@ -1072,6 +1073,129 @@ PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run -o "$TMP/arch_bin_v2" "$LIB_PKG
 if "$TMP/arch_bin_v2" 0 > /dev/null 2>&1; then
   echo "FAIL: warm CAS test --no-run -o exported stale binary after libpayload.a changed 7 -> 8" >&2
   exit 1
+fi
+
+# Uncacheable test binaries (`[link.test] search_paths`) must NOT accumulate duplicates in shared CAS:
+# (a) 8 ordinary `pionc test --json` runs leave 0 executable files in `testbin/` (only `.o`);
+# (b) `pionc test --no-run -o` leaves 0 `uctmp_*` files in `testbin/`;
+# (c) 4 `pionc test --no-run --json` runs (no `-o`) deduplicate by content SHA-256 to 1 `uc_*` file.
+UC_PKG="$TMP/uc_dedup_pkg"
+mkdir -p "$UC_PKG/src" "$UC_PKG/vendor"
+cat > "$UC_PKG/pion.toml" <<'EOF'
+[package]
+name = "uc_dedup_pkg"
+version = "0.1.0"
+
+[link.test]
+search_paths = ["vendor"]
+EOF
+echo 'pub fn ok() -> Int { 1 }' > "$UC_PKG/src/lib.pion"
+echo 'test "uc_ok" { debug_assert(ok() == 1, "uc_ok") }' > "$UC_PKG/uc_test.pion"
+CAS_UC="$TMP/cas_uc_dedup"
+for _i in 1 2 3 4 5 6 7 8; do
+  PION_CACHE_DIR="$CAS_UC" "$PIONC" test --json "$UC_PKG" > /dev/null
+done
+python3 - "$CAS_UC/testbin" <<'PYEOF'
+import os, sys
+tb = sys.argv[1]
+bins = [f for f in os.listdir(tb) if not f.endswith(".o")] if os.path.isdir(tb) else []
+assert len(bins) == 0, f"expected 0 uncacheable test binaries left after ordinary test, got {bins}"
+PYEOF
+PION_CACHE_DIR="$CAS_UC" "$PIONC" test --no-run -o "$TMP/uc_out_bin" "$UC_PKG" > /dev/null
+"$TMP/uc_out_bin" 0 > /dev/null
+python3 - "$CAS_UC/testbin" <<'PYEOF'
+import os, sys
+tb = sys.argv[1]
+bins = [f for f in os.listdir(tb) if not f.endswith(".o")] if os.path.isdir(tb) else []
+assert len(bins) == 0, f"expected 0 uncacheable test binaries left after --no-run -o, got {bins}"
+PYEOF
+for _i in 1 2 3 4; do
+  PION_CACHE_DIR="$CAS_UC" "$PIONC" test --no-run --json "$UC_PKG" > "$TMP/uc_norun.json"
+done
+python3 - "$CAS_UC/testbin" "$TMP/uc_norun.json" <<'PYEOF'
+import json, os, sys
+tb, jpath = sys.argv[1], sys.argv[2]
+d = json.load(open(jpath))
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+bpath = d["binaries"][0]["binary"]
+assert os.path.isfile(bpath) and os.path.basename(bpath).startswith("uc_"), bpath
+bins = [f for f in os.listdir(tb) if not f.endswith(".o")]
+assert len(bins) == 1 and bins[0] == os.path.basename(bpath), f"expected 1 deduplicated uc_ binary, got {bins}"
+PYEOF
+
+# `[link.test] objects` containing indirect linker inputs (GNU thin archive `!<thin>\n` or
+# GNU ld `INPUT(...)` script) must be rejected by `drv_bin_cache_eligible`: warm CAS must
+# rebuild when member `.o` changes (`7 -> 8`), and `-o member.o` must be refused untouched.
+# Note: BSD/macOS `ar -T` truncates member names and still emits `!<arch>\n`, so verify
+# the probe actually produced a GNU `!<thin>\n` header.
+if ar crsT "$TMP/probe_thin.a" "$TMP/payload7.o" > /dev/null 2>&1 &&
+   [ "$(head -c 7 "$TMP/probe_thin.a" 2>/dev/null || true)" = "!<thin>" ]; then
+  rm -f "$TMP/probe_thin.a"
+  THIN_PKG="$TMP/thin_obj_pkg"
+  mkdir -p "$THIN_PKG/src" "$THIN_PKG/lib"
+  cat > "$THIN_PKG/pion.toml" <<'EOF'
+[package]
+name = "thin_obj_pkg"
+version = "0.1.0"
+
+[link.test]
+objects = ["lib/libpayload.a"]
+EOF
+  echo 'pub fn ok() -> Int { 1 }' > "$THIN_PKG/src/lib.pion"
+  cat > "$THIN_PKG/thin_test.pion" <<'EOF'
+extern "C" fn payload_val() -> Int
+test "thin_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+EOF
+  cp "$TMP/payload7.o" "$THIN_PKG/lib/member.o"
+  ar crsT "$THIN_PKG/lib/libpayload.a" "$THIN_PKG/lib/member.o"
+  CAS_THIN="$TMP/cas_thin_obj"
+  PION_CACHE_DIR="$CAS_THIN" "$PIONC" test --no-run -o "$TMP/thin_bin_v1" "$THIN_PKG" > /dev/null
+  "$TMP/thin_bin_v1" 0 > /dev/null
+  cp "$THIN_PKG/lib/member.o" "$TMP/thin_member.orig"
+  if PION_CACHE_DIR="$CAS_THIN" "$PIONC" test --no-run -o "$THIN_PKG/lib/member.o" "$THIN_PKG" > /dev/null 2>&1; then
+    echo "FAIL: test --no-run -o overwrote member.o referenced by GNU thin archive" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/thin_member.orig" "$THIN_PKG/lib/member.o"
+  cp "$TMP/payload8.o" "$THIN_PKG/lib/member.o"
+  PION_CACHE_DIR="$CAS_THIN" "$PIONC" test --no-run -o "$TMP/thin_bin_v2" "$THIN_PKG" > /dev/null
+  if "$TMP/thin_bin_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: warm CAS exported stale binary after thin archive member.o changed 7 -> 8" >&2
+    exit 1
+  fi
+
+  LDS_PKG="$TMP/ldscript_obj_pkg"
+  mkdir -p "$LDS_PKG/src" "$LDS_PKG/lib"
+  cat > "$LDS_PKG/pion.toml" <<'EOF'
+[package]
+name = "ldscript_obj_pkg"
+version = "0.1.0"
+
+[link.test]
+objects = ["lib/libpayload.so"]
+EOF
+  echo 'pub fn ok() -> Int { 1 }' > "$LDS_PKG/src/lib.pion"
+  cat > "$LDS_PKG/lds_test.pion" <<'EOF'
+extern "C" fn payload_val() -> Int
+test "lds_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+EOF
+  cp "$TMP/payload7.o" "$LDS_PKG/lib/member.o"
+  printf 'INPUT(%s/lib/member.o)\n' "$LDS_PKG" > "$LDS_PKG/lib/libpayload.so"
+  CAS_LDS="$TMP/cas_lds_obj"
+  PION_CACHE_DIR="$CAS_LDS" "$PIONC" test --no-run -o "$TMP/lds_bin_v1" "$LDS_PKG" > /dev/null
+  "$TMP/lds_bin_v1" 0 > /dev/null
+  cp "$LDS_PKG/lib/member.o" "$TMP/lds_member.orig"
+  if PION_CACHE_DIR="$CAS_LDS" "$PIONC" test --no-run -o "$LDS_PKG/lib/member.o" "$LDS_PKG" > /dev/null 2>&1; then
+    echo "FAIL: test --no-run -o overwrote member.o referenced by GNU ld script" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/lds_member.orig" "$LDS_PKG/lib/member.o"
+  cp "$TMP/payload8.o" "$LDS_PKG/lib/member.o"
+  PION_CACHE_DIR="$CAS_LDS" "$PIONC" test --no-run -o "$TMP/lds_bin_v2" "$LDS_PKG" > /dev/null
+  if "$TMP/lds_bin_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: warm CAS exported stale binary after ld script member.o changed 7 -> 8" >&2
+    exit 1
+  fi
 fi
 
 # `cache prune` and git `fetch` must preserve non-Pion files in `pins/` (`team.pin`,

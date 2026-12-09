@@ -3370,6 +3370,7 @@ extern "C" fn c_cli_win_argv(idx : Int) -> Ptr = "pion_cli_win_argv"
 /// Atomically create a new file at `path` without replacing an existing entry (`libpionrt_cli.a`).
 extern "C" fn c_cli_create_file_excl(path : Ptr, data : Ptr, len : Int64) -> Int = "pion_cli_create_file_excl"
 extern "C" fn c_cli_publish_file_excl(src_tmp : Ptr, dst : Ptr) -> Int = "pion_cli_publish_file_excl"
+extern "C" fn c_cli_obj_is_self_contained(path : Ptr, target_kind : Int) -> Int = "pion_cli_obj_is_self_contained"
 
 ///|
 /// Open existing regular file without following symlinks and acquire exclusive lock (`libpionrt_cli.a`).
@@ -16914,6 +16915,21 @@ fn drv_bin_cache_eligible(
     }
     li = li + 1
   }
+  let obj_target_kind = if drv_target_is_windows(qbe_target) {
+    2
+  } else if drv_target_is_apple(qbe_target) {
+    1
+  } else {
+    0
+  }
+  let mut oi = 0
+  while oi < opts.objects.length() {
+    let op = opts.objects[oi]
+    if c_cli_obj_is_self_contained(drv_cpath(op), obj_target_kind) == 0 {
+      return false
+    }
+    oi = oi + 1
+  }
   let mut i = 0
   while i < opts.flags.length() {
     if !drv_flag_is_safe_for_bin_cache(opts.flags[i]) {
@@ -30194,6 +30210,7 @@ fn drv_exec_test_jobs(
   out_oks : Array[Bool],
   out_bins : Array[DrvTestBuiltBin],
   out_keep_keys : Array[String],
+  out_ephemeral_bins : Array[String],
   pin : DrvCasPinSession,
 ) -> Result[Bool, String] {
   if jobs_list.length() == 0 {
@@ -30230,19 +30247,21 @@ fn drv_exec_test_jobs(
   } else {
     cache_dir + "/testbin"
   }
-  let mut all_cached = true
-  let mut cj = 0
-  while cj < jobs_list.length() {
-    if jobs_list[cj].cached_bin.length() == 0 {
-      all_cached = false
-      break
-    }
-    cj = cj + 1
-  }
   let qbe_target = if active_target != "" {
     active_target
   } else {
     drv_resolve_qbe_target(world)
+  }
+  let mut all_cached = true
+  let mut cj = 0
+  while cj < jobs_list.length() {
+    if jobs_list[cj].cached_bin.length() == 0 ||
+      use_priv_tb ||
+      !drv_bin_cache_eligible(world, qbe_target, jobs_list[cj].link_opts) {
+      all_cached = false
+      break
+    }
+    cj = cj + 1
   }
   let mut qbe_bin = ""
   let mut rt_lib = ""
@@ -30294,6 +30313,10 @@ fn drv_exec_test_jobs(
   let build_failed : Array[Bool] = []
   let new_keys : Array[String] = []
   let new_key_jobs : Array[Int] = []
+  let ephemeral_bins : Array[String] = []
+  let bin_is_ephemeral : Array[Bool] = []
+  let dedup_jobs : Array[Int] = []
+  let dedup_dirs : Array[String] = []
   let pending_meta_keys : Array[String] = []
   let pending_meta_bkeys : Array[String] = []
   let pending_meta_job_idx : Array[Int] = []
@@ -30324,6 +30347,9 @@ fn drv_exec_test_jobs(
     let job_units = if no_run { [] } else { drv_plan_job_units(job, job_gi, isolate_eff, usep) }
     all_units.push(job_units)
     let job_bin_cache_ok = !use_priv_tb && drv_bin_cache_eligible(world, qbe_target, job.link_opts)
+    let job_ephemeral = !use_priv_tb && !job_bin_cache_ok && (!no_run || out_bin_arg.length() > 0)
+    let job_dedup = !use_priv_tb && !job_bin_cache_ok && no_run && out_bin_arg.length() == 0
+    bin_is_ephemeral.push(job_ephemeral)
     if job.cached_bin.length() > 0 && job_bin_cache_ok {
       bins.push(job.cached_bin)
       if trace_cas {
@@ -30379,15 +30405,34 @@ fn drv_exec_test_jobs(
       ),
     )
     let raw_bkey = sha256_hex(dsb.to_string())
+    let tmp_uc_tag = if job_bin_cache_ok {
+      ""
+    } else {
+      drv_tmp_tag(world, raw_bkey + "_" + j.to_string())
+    }
     let bkey = if job_bin_cache_ok {
       raw_bkey
+    } else if job_dedup {
+      "uc_" + raw_bkey
     } else {
-      sha256_hex(raw_bkey + "|uncached|" + drv_tmp_tag(world, raw_bkey + "_" + j.to_string()))
+      "uctmp_" + sha256_hex(raw_bkey + "|uncached|" + tmp_uc_tag)
     }
     let obj_path = tb_dir + "/" + okey + ".o"
     let bkey_file = drv_linked_exe_path(qbe_target, bkey)
-    let bin_path = drv_linked_exe_path(qbe_target, tb_dir + "/" + bkey)
+    let bin_path = if job_dedup {
+      let dd = tb_dir + "/.pion_uc." + tmp_uc_tag
+      let _ = fs_mkdir_p(world, dd)
+      dedup_dirs.push(dd)
+      drv_linked_exe_path(qbe_target, dd + "/" + bkey)
+    } else {
+      drv_linked_exe_path(qbe_target, tb_dir + "/" + bkey)
+    }
     bins.push(bin_path)
+    if job_ephemeral {
+      ephemeral_bins.push(bin_path)
+    } else if job_dedup {
+      dedup_jobs.push(j)
+    }
     if job_bin_cache_ok && job.test_src_key.length() > 0 {
       pending_meta_keys.push(job.test_src_key)
       pending_meta_bkeys.push(bkey_file)
@@ -30407,7 +30452,9 @@ fn drv_exec_test_jobs(
       let need_qbe = !obj_hit
       if !use_priv_tb {
         drv_cas_pin_add(pin, "testbin:" + okey + ".o")
-        drv_cas_pin_add(pin, "testbin:" + bkey_file)
+        if job_bin_cache_ok {
+          drv_cas_pin_add(pin, "testbin:" + bkey_file)
+        }
       }
       let mut ssa_path = job.ssa_path
       if need_qbe {
@@ -30436,8 +30483,10 @@ fn drv_exec_test_jobs(
       }
       // The real file name (`.exe` on Windows), so size accounting and
       // `testbin:` eviction hit the binary the link produced.
-      new_keys.push(bkey_file)
-      new_key_jobs.push(j)
+      if job_bin_cache_ok {
+        new_keys.push(bkey_file)
+        new_key_jobs.push(j)
+      }
       let orig_bi = build_lines.length()
       build_job_idx.push(j)
       job_is_building[j] = true
@@ -30832,6 +30881,15 @@ fn drv_exec_test_jobs(
     }
     if has_err {
       if as_json {
+        drv_remove_temp_files(world, ephemeral_bins)
+        let mut dci = 0
+        while dci < dedup_jobs.length() {
+          let _ = fs_remove(world, bins[dedup_jobs[dci]])
+          if dci < dedup_dirs.length() {
+            let _ = drv_remove_tree_nofollow(world, dedup_dirs[dci])
+          }
+          dci = dci + 1
+        }
         return Err(first_msg)
       }
       had_build_err = true
@@ -30845,6 +30903,58 @@ fn drv_exec_test_jobs(
           }
         }
         ei = ei + 1
+      }
+    }
+    if dedup_jobs.length() > 0 {
+      let fresh_memo : Map[String, String] = Map([])
+      let mut ddi = 0
+      while ddi < dedup_jobs.length() {
+        let dj = dedup_jobs[ddi]
+        let cur_p = bins[dj]
+        if build_failed[dj] || !fs_exists(world, cur_p) {
+          let _ = fs_remove(world, cur_p)
+        } else {
+          match drv_sha256_file(cur_p, fresh_memo) {
+            Some(csha) => {
+              let dedup_file = drv_linked_exe_path(qbe_target, "uc_" + csha)
+              let dedup_path = tb_dir + "/" + dedup_file
+              drv_cas_pin_add(pin, "testbin:" + dedup_file)
+              let _ = drv_cas_pin_flush(world, pin)
+              if drv_is_nonempty_regular_file(world, dedup_path) {
+                let _ = fs_remove(world, cur_p)
+                bins[dj] = dedup_path
+              } else {
+                let src_loc = cur_p
+                let dst_loc = dedup_path
+                let prc = c_cli_publish_file_excl(drv_cpath(src_loc), drv_cpath(dst_loc))
+                if prc == 0 {
+                  bins[dj] = dedup_path
+                } else if prc == 1 {
+                  let _ = fs_remove(world, cur_p)
+                  bins[dj] = dedup_path
+                } else if fs_rename(world, cur_p, dedup_path) {
+                  bins[dj] = dedup_path
+                }
+              }
+              let (_, fin_base) = drv_split_dir_base(world, bins[dj])
+              if fin_base.length() > 0 {
+                new_keys.push(fin_base)
+                new_key_jobs.push(dj)
+              }
+            }
+            None => {
+              let (_, fin_base) = drv_split_dir_base(world, cur_p)
+              if fin_base.length() > 0 {
+                new_keys.push(fin_base)
+                new_key_jobs.push(dj)
+              }
+            }
+          }
+        }
+        if ddi < dedup_dirs.length() && bins[dj] != cur_p {
+          let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
+        }
+        ddi = ddi + 1
       }
     }
     let sizes : Array[Int64] = []
@@ -30913,6 +31023,11 @@ fn drv_exec_test_jobs(
     )
   }
   if no_run {
+    let mut ebi = 0
+    while ebi < ephemeral_bins.length() {
+      out_ephemeral_bins.push(ephemeral_bins[ebi])
+      ebi = ebi + 1
+    }
     let mut nj = 0
     while nj < jobs_list.length() {
       if !build_failed[nj] && bins[nj].length() > 0 {
@@ -30922,7 +31037,7 @@ fn drv_exec_test_jobs(
           tests: jobs_list[nj].names,
           selected: jobs_list[nj].run_idx,
         })
-        if !use_priv_tb {
+        if !use_priv_tb && !bin_is_ephemeral[nj] {
           let (_, bbase) = drv_split_dir_base(world, bins[nj])
           if bbase.length() > 0 {
             out_keep_keys.push("testbin:" + bbase)
@@ -31393,6 +31508,7 @@ fn drv_exec_test_jobs(
     }
     j = j + 1
   }
+  drv_remove_temp_files(world, ephemeral_bins)
   Ok(had_build_err)
 }
 
@@ -35202,6 +35318,7 @@ fn drv_run_tests_cmd(
     let built_bins : Array[DrvTestBuiltBin] = []
     let keep_keys : Array[String] = []
     let t_exec0 = clock_now_ms(world)
+    let ws_ephemeral_bins : Array[String] = []
     if is_wasm {
       let mut wi = 0
       while wi < ordered_wasm_jobs.length() {
@@ -35251,9 +35368,11 @@ fn drv_run_tests_cmd(
         all_oks,
         built_bins,
         keep_keys,
+        ws_ephemeral_bins,
         pin,
       ) {
         Err(e) => {
+          drv_remove_temp_files(world, ws_ephemeral_bins)
           drv_cas_pin_close(world, pin)
           return drv_test_fail(world, as_json, e)
         }
@@ -35272,12 +35391,14 @@ fn drv_run_tests_cmd(
           inputs_incomplete.length() > 0 && inputs_incomplete[0],
         ) {
           Err(e) => {
+            drv_remove_temp_files(world, ws_ephemeral_bins)
             drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
             return drv_test_fail(world, as_json, e)
           }
           Ok(_) => ()
         }
       }
+      drv_remove_temp_files(world, ws_ephemeral_bins)
       drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
       if had_prep_err {
         if !as_json {
@@ -35498,6 +35619,7 @@ fn drv_run_tests_cmd(
         link_opts: job_opts,
       })
     }
+    let single_ephemeral_bins : Array[String] = []
     match drv_exec_test_jobs(
       world,
       test_jobs,
@@ -35513,17 +35635,55 @@ fn drv_run_tests_cmd(
       out_oks,
       built_bins,
       keep_keys,
+      single_ephemeral_bins,
       pin,
     ) {
       Err(e) => {
+        drv_remove_temp_files(world, single_ephemeral_bins)
         drv_cas_pin_close(world, pin)
         return drv_test_fail(world, as_json, e)
       }
       Ok(b_err) =>
         if b_err && !as_json && out_pkgs.length() == 0 && built_bins.length() == 0 {
+          drv_remove_temp_files(world, single_ephemeral_bins)
           drv_cas_pin_close(world, pin)
           return 1
         }
+    }
+    if no_run {
+      if out_bin_arg.length() > 0 {
+        match drv_publish_test_norun_out(
+          world,
+          built_bins,
+          out_bin_arg,
+          active_target,
+          loaded.paths,
+          single_inputs_incomplete,
+        ) {
+          Err(e) => {
+            drv_remove_temp_files(world, single_ephemeral_bins)
+            drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+            return drv_test_fail(world, as_json, e)
+          }
+          Ok(_) => ()
+        }
+      }
+      drv_remove_temp_files(world, single_ephemeral_bins)
+      drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+      if as_json {
+        let wasm_rt = if drv_target_is_wasm(active_target) {
+          drv_resolve_existing_wasm_rt(world)
+        } else {
+          ""
+        }
+        io_println(
+          world,
+          drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0),
+        )
+      } else {
+        drv_print_test_norun_text(world, built_bins, 0, true)
+      }
+      return 0
     }
   }
   if no_run {
