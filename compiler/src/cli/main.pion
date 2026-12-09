@@ -23015,9 +23015,11 @@ fn drv_cleanup_ssa(world : World, ssa : String, mask : Int, jobs : Int) -> Strin
 /// results give the module's hot callees, and each thread then emits its
 /// range. The concatenated ranges equal the one-thread result byte for byte.
 fn drv_inline_rc_ssa(world : World, raw : String, mask : Int, jobs : Int) -> String {
-  // With a narrow job budget the extra range storage overlaps QBE's working
-  // set without enough parallel work to pay for it.
-  if jobs < 8 || raw.length() < 1048576 {
+  // Multi-unit callers only pass `cleanup_par > 0` for `heavy_mi` when
+  // `n >= 8`, so allowing `jobs >= 2` here lets lone-unit warm rebuilds
+  // (`nw == 1`, where QBE has not started yet) parallelize large release
+  // units without contending with sibling emitters or QBE workers.
+  if jobs < 2 || raw.length() < 1048576 {
     return inline_pion_native_rc_ssa_opts(raw, mask)
   }
   let ssa = irc_pion_release_dedup(raw, mask)
@@ -26441,6 +26443,7 @@ fn drv_fork_unit_emitters(
   chunk_fp : String,
   allow_split : Bool,
   heavy_mi : Int,
+  miss_bytes : Int,
   n : Int,
   usig_bases : Array[String],
   usig_todo : Array[Int],
@@ -26449,9 +26452,10 @@ fn drv_fork_unit_emitters(
 ) -> DrvEmitForks {
   let none = DrvEmitForks::{ pids: [], events: -1L, stage: WsStageHandle::{ dir: "", lock_fd: -1L } }
   let n_miss = order.length()
-  // With a smaller job budget, keeping the prepared package in the parent
-  // avoids retaining several units' allocator slabs in each emitter.
-  if n < 8 || n_miss < 2 || c_cli_is_windows() != 0 ||
+  // For narrow job counts (`2..7`, e.g. 4-core CI runners or 2..7-unit warm
+  // rebuilds), skip fork/staging setup on tiny packages (< 16 KiB missed
+  // source) so sub-millisecond builds pay zero fork overhead.
+  if n < 2 || n_miss < 2 || (n < 8 && miss_bytes < 16384) || c_cli_is_windows() != 0 ||
     drv_env_str(world, "PION_NO_FORK_EMIT") == "1" || c_cli_can_reap_children() == 0 {
     return none
   }
@@ -26580,7 +26584,9 @@ fn drv_unit_emit_worker(
     if emit_syms && ures.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + unit_keys[idx] + ".syms", ures.syms_sidecar)
     }
-    let cleanup_par = if mi == heavy_mi { n } else { 0 }
+    // Keep forked children strictly single-threaded biased-RC for `n < 8`
+    // so narrow-core hosts avoid MT atomic-RC and thread oversubscription.
+    let cleanup_par = if mi == heavy_mi && n >= 8 { n } else { 0 }
     let keep = if keep_unit_ssa { ssa_paths[mi] } else { "" }
     let rc_measure = if measure { Some([0L]) } else { None }
     match drv_finish_and_stage_unit(world, ures.ssa, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefixes[mi], allow_split, stage_dir=stage_dir, rc_measure=rc_measure) {
@@ -27868,13 +27874,13 @@ fn drv_build_targets_with_pin(
       }
     }
     if n_miss > 0 && direct_obj && jobs > 1 {
-      // Pipelined: on POSIX with `--jobs >= 8` (and `PION_NO_FORK_EMIT != 1`),
-      // copy-on-write forked workers emit, finish, and stage missed units (and
-      // cold `.sig`/`.sigh`/`.stub` sidecars) while this thread feeds reported
-      // staged chunks to `nw` QBE threads; otherwise (Windows, `--jobs < 8`,
-      // `PION_NO_FORK_EMIT=1`, or fork fallback) this thread emits missed units
-      // directly while `nw` workers finish (inline-RC cleanup), chunk, and
-      // compile them.
+      // Pipelined: on POSIX with `nw >= 2` (and `>= 16 KiB` missed source when
+      // `nw < 8`, with `PION_NO_FORK_EMIT != 1`), copy-on-write forked workers
+      // emit, finish, and stage missed units (and cold `.sig`/`.sigh`/`.stub`
+      // sidecars) while this thread feeds reported staged chunks to `nw` QBE
+      // threads; otherwise (Windows, tiny narrow builds, `PION_NO_FORK_EMIT=1`,
+      // or fork fallback) this thread emits missed units directly while `nw`
+      // workers finish (inline-RC cleanup), chunk, and compile them.
       let nw = if n_miss < jobs { n_miss } else { jobs }
       let err_ch : Channel[String] = Channel::new(n_miss)
       let measure_units = diag is Some(_)
@@ -27890,10 +27896,14 @@ fn drv_build_targets_with_pin(
       let qt = qbe_target
       let par_cap = jobs
       let mut largest_bytes = -1
+      let mut total_miss_bytes = 0
       let mut heavy = 0
       let mut mi = 0
       while mi < n_miss {
         let size = sources[miss_indices[mi]].length()
+        if total_miss_bytes < 16384 {
+          total_miss_bytes = total_miss_bytes + size
+        }
         if size > largest_bytes {
           largest_bytes = size
           heavy = mi
@@ -27987,7 +27997,7 @@ fn drv_build_targets_with_pin(
           drv_fork_unit_emitters(
             world, prep, order, miss_indices, unit_keys, release, qt, entry_symbol,
             no_main, mask, emit_syms, no_inline_rc, keep_unit_ssa, ssa_paths_imm,
-            prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, nw,
+            prefix_imm, cache_dir, chunk_fp, allow_split, heavy_mi, total_miss_bytes, nw,
             usig_bases_all, usig_todo, measure_units,
             init_symbol=init_symbol,
           )
@@ -28045,7 +28055,7 @@ fn drv_build_targets_with_pin(
                           slice_str(payload, split + 1, payload.length())
                         }
                       } else { payload }
-                      let cleanup_par = if mi == heavy_mi { nw } else { 0 }
+                      let cleanup_par = if mi == heavy_mi && nw >= 8 { nw } else { 0 }
                       let keep = if keep_unit_ssa { ssa_paths_imm[mi] } else { "" }
                       let rc_measure = if measure_units { Some([0L]) } else { None }
                       match drv_finish_and_stage_unit(world, raw, cleanup_par, release, mask, no_inline_rc, keep, cache_dir, chunk_fp, prefix_imm[mi], allow_split, stage_dir=unit_stage_dir_imm, rc_measure=rc_measure, force_all=unit_force_bad) {

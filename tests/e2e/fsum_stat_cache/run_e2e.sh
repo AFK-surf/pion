@@ -339,6 +339,70 @@ for cmode in before_ack after_sig; do
 done
 echo "  fork crash before_ack & after_sig: 8/8 sig/sigh/stub & index.tsv exact (OK)"
 
+# Also verify narrow `--jobs 4`: >= 16 KiB missed source uses CoW fork workers
+# and recovers from worker crash, while tiny < 16 KiB stays in-process (no fork).
+F4_TINY="$TMP_DIR/fork_j4_tiny"
+mkdir -p "$F4_TINY" "$TMP_DIR/out_fork4_tiny"
+printf 'pub fn g1(x : Int) -> Int { x + 1 }\n' > "$F4_TINY/u1.pion"
+printf 'pub fn g2(x : Int) -> Int { x + 2 }\n' > "$F4_TINY/u2.pion"
+cat > "$F4_TINY/main.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  io_println(w, "fork4tiny=" + (g1(10) + g2(20)).to_string())
+}
+PION
+env PION_CACHE_DIR="$TMP_DIR/cas_fork4_tiny" PION_TRACE_CAS=1 PION_TEST_FORK_USIG_CRASH=before_ack \
+  "$PIONC" build --jobs 4 -o "$TMP_DIR/out_fork4_tiny/app.bin" \
+  "$F4_TINY/u1.pion" "$F4_TINY/u2.pion" "$F4_TINY/main.pion" \
+  2>"$TMP_DIR/fork4_tiny.log" || { cat "$TMP_DIR/fork4_tiny.log" >&2; fail "fork4 tiny build failed"; }
+[ "$("$TMP_DIR/out_fork4_tiny/app.bin")" = "fork4tiny=33" ] || fail "fork4 tiny wrong output"
+if grep -q 'emit worker exited with status 72' "$TMP_DIR/fork4_tiny.log"; then
+  cat "$TMP_DIR/fork4_tiny.log" >&2
+  fail "tiny < 16 KiB --jobs 4 build unexpectedly forked emit workers"
+fi
+
+F4_BIG="$TMP_DIR/fork_j4_big"
+mkdir -p "$F4_BIG" "$TMP_DIR/out_fork4_big"
+python3 - "$F4_BIG" <<'PY'
+import os, sys
+d = sys.argv[1]
+pad = "// " + ("x" * 76) + "\n"
+# 4 units totaling > 20 KiB so --jobs 4 triggers CoW fork emission
+for i in range(1, 4):
+    with open(os.path.join(d, f"u{i}.pion"), "w") as f:
+        f.write(pad * 90)
+        f.write(f"pub fn h{i}(x : Int) -> Int {{ x + {i} }}\n")
+with open(os.path.join(d, "main.pion"), "w") as f:
+    f.write("pub fn main(w : World) -> Unit {\n")
+    f.write("  let s = h1(1) + h2(1) + h3(1)\n")
+    f.write('  io_println(w, "fork4big=" + s.to_string())\n')
+    f.write("}\n")
+PY
+FCAS4="$TMP_DIR/cas_fork4_big"
+env PION_CACHE_DIR="$FCAS4" PION_TRACE_CAS=1 PION_TEST_FORK_USIG_CRASH=before_ack \
+  "$PIONC" build --jobs 4 -o "$TMP_DIR/out_fork4_big/app.bin" \
+  "$F4_BIG/u1.pion" "$F4_BIG/u2.pion" "$F4_BIG/u3.pion" "$F4_BIG/main.pion" \
+  2>"$TMP_DIR/fork4_big.log" || { cat "$TMP_DIR/fork4_big.log" >&2; fail "fork4 big crash build failed"; }
+case "$(uname -s)" in
+  Linux|Darwin)
+    grep -q 'emit worker exited with status 72' "$TMP_DIR/fork4_big.log" \
+      || { cat "$TMP_DIR/fork4_big.log" >&2; fail "fork4 big crash did not observe worker exit 72"; }
+    ;;
+esac
+[ "$("$TMP_DIR/out_fork4_big/app.bin")" = "fork4big=9" ] || fail "fork4 big wrong output"
+n_sig4=$(ls "$FCAS4"/usig/*.sig 2>/dev/null | wc -l | tr -d ' ')
+n_sigh4=$(ls "$FCAS4"/usig/*.sigh 2>/dev/null | wc -l | tr -d ' ')
+n_stub4=$(ls "$FCAS4"/usig/*.stub 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_sig4" -eq 4 ] && [ "$n_sigh4" -eq 4 ] && [ "$n_stub4" -eq 4 ] \
+  || fail "fork4 big sidecar counts: sig=$n_sig4 sigh=$n_sigh4 stub=$n_stub4 (want 4/4/4)"
+for h in "$FCAS4"/usig/*.sigh; do
+  uk="usig:$(basename "$h" .sigh)"
+  idx_sz=$(awk -F '\t' -v k="$uk" '$1 == k { print $2 }' "$FCAS4/index.tsv" | tail -n 1)
+  want_sz=$(python3 -c 'import os,sys; print(sum(os.path.getsize(p) for p in sys.argv[1:] if os.path.exists(p)))' "${h%.sigh}.sig" "${h%.sigh}.stub" "$h")
+  [ -n "$idx_sz" ] && [ "$idx_sz" -eq "$want_sz" ] \
+    || fail "fork4 big index.tsv size for $uk ($idx_sz) != disk ($want_sz)"
+done
+echo "  narrow --jobs 4: <16 KiB stays in-process & >=16 KiB forks + recovers 4/4 sidecars (OK)"
+
 echo "=== fsum/hstat/osha [9/9]: cold build pre-records .fsum for simple/builtin-ctor consts (warm #1 HIT) ==="
 F9="$TMP_DIR/cold_fsum_pkg"
 CAS9="$TMP_DIR/cas_cold_fsum"
