@@ -105,6 +105,8 @@ fn mg_is_shadowed(sh : Map[String, Int], name : String) -> Bool {
 }
 
 ///|
+// Keep pattern-binding walks in sync across `mg_pat_collect_names`,
+// `mg_ro_push_pat`, and `mg_shadow_buf_push_pat`.
 fn mg_pat_collect_names(p : Pattern, out : Array[String]) -> Unit {
   match p {
     PIdent(name, _) =>
@@ -1499,6 +1501,15 @@ fn mg_find_first_tainted_edge(
 }
 
 ///|
+let MG_TOP_CONST : Int = 1
+
+///|
+let MG_TOP_FN : Int = 2
+
+///|
+let MG_TOP_FN_META : Int = 4
+
+///|
 struct MgTopDef {
   bits : Int
   c_key : String
@@ -1512,7 +1523,7 @@ fn mg_build_top_defs(tc : TypeChecker) -> Map[String, MgTopDef] {
   let mut ci = 0
   while ci < ckeys.length() {
     let nm = ckeys[ci]
-    out.set(nm, MgTopDef::{ bits: 1, c_key: "c:" + nm, f_key: "" })
+    out.set(nm, MgTopDef::{ bits: MG_TOP_CONST, c_key: "c:" + nm, f_key: "" })
     ci = ci + 1
   }
   let fkeys = tc.fns.keys()
@@ -1522,11 +1533,11 @@ fn mg_build_top_defs(tc : TypeChecker) -> Map[String, MgTopDef] {
     let fbits = match tc.fns.get(nm) {
       Some(info) =>
       if info.decl.type_params.length() > 0 || info.has_default {
-        6
+        MG_TOP_FN | MG_TOP_FN_META
       } else {
-        2
+        MG_TOP_FN
       }
-      None => 2
+      None => MG_TOP_FN
     }
     match out.get(nm) {
       Some(prev) =>
@@ -1625,10 +1636,10 @@ fn mg_collect_edges_expr(
     match sb.top_defs.get(name) {
       Some(td) =>
       if sh.length() == 0 || !mg_is_shadowed(sh, name) {
-        if (td.bits & 1) != 0 {
+        if (td.bits & MG_TOP_CONST) != 0 {
           edges.push(td.c_key)
         }
-        if (td.bits & 2) != 0 {
+        if (td.bits & MG_TOP_FN) != 0 {
           edges.push(td.f_key)
         }
       }
@@ -1665,20 +1676,20 @@ fn mg_collect_edges_expr(
           match sb.top_defs.get(name) {
             Some(td) =>
             if sh.length() == 0 || !mg_is_shadowed(sh, name) {
-              if (td.bits & 1) != 0 {
+              if (td.bits & MG_TOP_CONST) != 0 {
                 edges.push(td.c_key)
               }
-              if (td.bits & 2) != 0 {
+              if (td.bits & MG_TOP_FN) != 0 {
                 edges.push(td.f_key)
               }
-              if (td.bits & 4) != 0 {
+              if (td.bits & MG_TOP_FN_META) != 0 {
                 need_fn_meta = true
                 fn_key = td.f_key
               }
             }
             None => ()
           }
-          let need_eq_here = tc.has_eq_op_infer && name == "physical_equal"
+          let need_eq_here = tc.has_eq_op_infer && li_eq_op_call_name(name)
           if need_fn_meta || need_eq_here {
             let base = span_idx_lookup_base(tc.span_idx, sp)
             if need_fn_meta {
@@ -1772,7 +1783,7 @@ fn mg_collect_edges_expr(
     }
     EMethodCall(obj, m, args, sp) => {
       mg_collect_edges_expr(tc, obj, sb, edges, unchecked_file)
-      let need_eq_here = tc.has_eq_op_infer && (m == "contains" || m == "index_of")
+      let need_eq_here = tc.has_eq_op_infer && li_eq_op_method_name(m)
       let need_method_lookup =
         unchecked_file ||
         tc.dyn_method_calls.length() > 0 ||

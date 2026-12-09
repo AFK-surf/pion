@@ -3269,7 +3269,6 @@ pub struct ResolvedMethodMap {
   flags : Map[Int64, Int]
   builtin_names : Map[String, String]
   mut has_user_bare : Bool
-  mut has_entry_flags : Bool
 }
 
 ///|
@@ -3280,7 +3279,6 @@ pub fn resolved_method_map_new(idx : SpanIndex) -> ResolvedMethodMap {
     flags: Map([]),
     builtin_names: Map([]),
     has_user_bare: false,
-    has_entry_flags: false,
   }
 }
 
@@ -3292,7 +3290,6 @@ pub fn resolved_method_map_empty() -> ResolvedMethodMap {
     flags: Map([]),
     builtin_names: Map([]),
     has_user_bare: false,
-    has_entry_flags: false,
   }
 }
 
@@ -3442,6 +3439,36 @@ pub fn span_idx_lookup_fid_base(idx : SpanIndex, fid : Int, sp : Span) -> Int64 
 }
 
 ///|
+/// Shared predicates defining the exact builtin method/call names for which the
+/// typechecker records `LI_TAG_EQ_OP`. Consumed by both `types.pion` (via the
+/// checked setters below) and `mut_global.pion` so fast-path filtering cannot
+/// drift from write sites.
+fn li_eq_op_method_name(m : String) -> Bool {
+  m == "contains" || m == "index_of"
+}
+
+///|
+fn li_eq_op_call_name(name : String) -> Bool {
+  name == "physical_equal"
+}
+
+///|
+fn tc_let_infer_set_eq_op_method(tc : TypeChecker, sp : Span, m : String, ty : Ty) -> Unit {
+  if !li_eq_op_method_name(m) {
+    panic("tc_let_infer_set_eq_op_method: unregistered method `" + m + "`")
+  }
+  tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, ty)
+}
+
+///|
+fn tc_let_infer_set_eq_op_call(tc : TypeChecker, sp : Span, name : String, ty : Ty) -> Unit {
+  if !li_eq_op_call_name(name) {
+    panic("tc_let_infer_set_eq_op_call: unregistered call `" + name + "`")
+  }
+  tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, ty)
+}
+
+///|
 fn rm_tag_flag(tag : Int64) -> Int {
   if tag == RM_TAG_CTOR {
     1
@@ -3456,10 +3483,12 @@ fn rm_tag_flag(tag : Int64) -> Int {
 
 ///|
 pub fn rm_set(rm : ResolvedMethodMap, sp : Span, tag : Int64, v : String) -> Unit {
+  if rm_tag_flag(tag) != 0 {
+    rm_set_flag(rm, sp, tag)
+    return
+  }
   if tag == RM_TAG_BARE && !starts_with_str(v, "__builtin__::") && !starts_with_str(v, "@field::") {
     rm.has_user_bare = true
-  } else if rm_tag_flag(tag) != 0 {
-    rm.has_entry_flags = true
   }
   rm.entries.set(span_idx_intern_base(rm.idx, sp) | tag, v)
 }
@@ -3496,7 +3525,13 @@ pub fn rm_set_builtin_if_absent(rm : ResolvedMethodMap, sp : Span, method_name :
 }
 
 ///|
+/// Looks up string-valued tags (`RM_TAG_BARE`/`ST`/`FW`/`PAT_CONST`).
+/// Presence-only flag tags (`RM_TAG_CTOR`/`CALL_PKG`/`CALL_NONLOCAL`) are
+/// stored in `rm.flags` and must be queried via `rm_contains` / `rm_contains_base`.
 pub fn rm_get(rm : ResolvedMethodMap, sp : Span, tag : Int64) -> Option[String] {
+  if rm_tag_flag(tag) != 0 {
+    panic("rm_get called on flag-only RM_TAG_*; use rm_contains")
+  }
   if rm.entries.length() == 0 {
     return None
   }
@@ -3508,7 +3543,7 @@ pub fn rm_get(rm : ResolvedMethodMap, sp : Span, tag : Int64) -> Option[String] 
 pub fn rm_contains(rm : ResolvedMethodMap, sp : Span, tag : Int64) -> Bool {
   let bit = rm_tag_flag(tag)
   if bit != 0 {
-    if rm.flags.length() == 0 && !rm.has_entry_flags {
+    if rm.flags.length() == 0 {
       return false
     }
     let base = span_idx_lookup_base(rm.idx, sp)
@@ -3523,6 +3558,9 @@ pub fn rm_contains(rm : ResolvedMethodMap, sp : Span, tag : Int64) -> Bool {
 
 ///|
 pub fn rm_get_base(rm : ResolvedMethodMap, base : Int64, tag : Int64) -> Option[String] {
+  if rm_tag_flag(tag) != 0 {
+    panic("rm_get_base called on flag-only RM_TAG_*; use rm_contains_base")
+  }
   if base < 0L || rm.entries.length() == 0 {
     None
   } else {
@@ -3537,15 +3575,16 @@ pub fn rm_contains_base(rm : ResolvedMethodMap, base : Int64, tag : Int64) -> Bo
   }
   let bit = rm_tag_flag(tag)
   if bit != 0 {
-    if rm.flags.length() > 0 {
-      match rm.flags.get(base) {
-        Some(f) if (f & bit) != 0 => return true
-        _ => ()
-      }
+    if rm.flags.length() == 0 {
+      return false
     }
-    return rm.has_entry_flags && rm.entries.contains(base | tag)
+    match rm.flags.get(base) {
+      Some(f) => (f & bit) != 0
+      None => false
+    }
+  } else {
+    rm.entries.length() > 0 && rm.entries.contains(base | tag)
   }
-  rm.entries.length() > 0 && rm.entries.contains(base | tag)
 }
 
 ///|
@@ -25997,7 +26036,7 @@ fn check_method_call(
         if !ty_has_unresolved(elem) {
           match elem {
             TError | TNever => ()
-            _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, elem)
+            _ => tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
           }
         }
         if !ty_has_unresolved(elem) && env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
@@ -26171,7 +26210,7 @@ fn check_method_call(
         if !ty_has_unresolved(elem) {
           match elem {
             TError | TNever => ()
-            _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, elem)
+            _ => tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
           }
         }
         if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
@@ -26410,7 +26449,7 @@ fn check_method_call(
         if !ty_has_unresolved(elem) {
           match elem {
             TError | TNever => ()
-            _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, elem)
+            _ => tc_let_infer_set_eq_op_method(tc, sp, method_name, elem)
           }
         }
         if env.fn_key != "" && env.type_params.length() > 0 && ty_has_tparam(elem) {
@@ -31460,7 +31499,7 @@ fn check_expr_inner(
             }
             match op_ty {
               TError | TNever => ()
-              _ => tc_let_infer_set(tc, sp, LI_TAG_EQ_OP, op_ty)
+              _ => tc_let_infer_set_eq_op_call(tc, sp, name, op_ty)
             }
             if !ty_compat(ta, tb) {
               tc_err(
