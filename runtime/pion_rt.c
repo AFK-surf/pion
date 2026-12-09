@@ -341,9 +341,9 @@ PION_MINSIZE double pion_math_pow(double x, double y) {
 /* macOS libmalloc Deferred Reclaim retains freed >256 KiB large regions in
  * "Malloc Large (empty)" as dirty pages across repeated allocate/free cycles
  * (even after malloc_zone_pressure_relief). Map >256 KiB buffers via mmap/munmap
- * with a 16-byte size prefix and a 4-slot <= 16 MiB/slot best-fit (<=1.5x) LRU
- * reuse cache (drained by pion_rt_trim) so steady-state and varying-size churn
- * reuse hot pages while distinct large buffers return pages to the kernel. */
+ * with a 16-byte size prefix and a 4-slot <= PION_LVM_SLOT_MAX (16 MiB + 16 KiB/slot)
+ * best-fit (<=1.5x) LRU reuse cache (drained by pion_rt_trim) so steady-state and
+ * varying-size churn reuse hot pages while distinct large buffers return pages to the kernel. */
 #define PION_LARGE_VM 1
 #define PION_LVM_ROUND(n)  (((size_t)(n) + 16383u) & ~(size_t)16383u)
 #define PION_LVM_SLOTS     4u
