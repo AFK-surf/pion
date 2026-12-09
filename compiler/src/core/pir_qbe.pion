@@ -90,6 +90,16 @@ struct PirEmit {
   mut_param_names : Array[String]
   mut_param_pregs : Array[String]
   mut_param_tys : Array[Ty]
+  mut str_spans : Map[String, PirStrSpan]
+}
+
+///|
+struct PirStrSpan {
+  owner_reg : String
+  lo_reg : String
+  hi_reg : String
+  ptr_reg : String
+  len_reg : String
 }
 
 ///|
@@ -2980,7 +2990,76 @@ fn pir_emit_string_add(
     return pir_emit_expr_moving(pe, folded[0], min_depth, moved)
   }
   let op_temps : Array[(String, Ty)] = []
-  let r = if folded.length() == 2 {
+  let mut use_spans = false
+  if !g.target_wasm {
+    let mut si = 0
+    while si < folded.length() {
+      match folded[si] {
+        LVar(nm, _) if pe.str_spans.contains(nm) => { use_spans = true; break }
+        LPure(pn, pa, _) if (pn == "Pion.I32.to_string" || pn == "Pion.I64.to_string") && pa.length() == 1 => { use_spans = true; break }
+        _ => ()
+      }
+      si = si + 1
+    }
+  }
+  let r = if use_spans {
+    let n_parts = folded.length()
+    let spans_slot = qbe_tmp(g)
+    g.fn_allocs.write_string("    " + spans_slot + " =l alloc8 " + (n_parts * 16).to_string() + "\n")
+    let mut pi = 0
+    while pi < n_parts {
+      let (ptr_reg, len_reg) = match folded[pi] {
+        LVar(nm, _) if pe.str_spans.contains(nm) =>
+          match pe.str_spans.get(nm) {
+            Some(sp) => (sp.ptr_reg, sp.len_reg)
+            None => ("0", "0")
+          }
+        LPure(pn, pa, _) if (pn == "Pion.I32.to_string" || pn == "Pion.I64.to_string") && pa.length() == 1 => {
+          let iv = pir_emit_expr_borrowed(pe, pa[0], op_temps)
+          let il = if pn == "Pion.I32.to_string" {
+            let ext = qbe_tmp(g)
+            qbe_emit3(g, ext, " =l extsw ", qbe_coerce_val(g, iv, TInt))
+            ext
+          } else {
+            qbe_coerce_val(g, iv, TInt64)
+          }
+          let sb = qbe_tmp(g)
+          g.fn_allocs.write_string("    " + sb + " =l alloc8 48\n")
+          let buf = qbe_tmp(g)
+          let cap_p = qbe_tmp(g)
+          let dat_p = qbe_tmp(g)
+          let nlen = qbe_tmp(g)
+          qbe_emit4(g, buf, " =l add ", sb, ", 24")
+          qbe_emit2(g, "storel 0, ", sb)
+          qbe_emit4(g, cap_p, " =l add ", sb, ", 8")
+          qbe_emit2(g, "storel 24, ", cap_p)
+          qbe_emit4(g, dat_p, " =l add ", sb, ", 16")
+          qbe_emit4(g, "storel ", buf, ", ", dat_p)
+          qbe_emit5(g, "call $pion_strbuf_push_int(l ", sb, ", l ", il, ")")
+          qbe_emit3(g, nlen, " =l loadl ", sb)
+          (buf, nlen)
+        }
+        other => {
+          let pv = pir_emit_expr_borrowed(pe, other, op_temps)
+          let p = qbe_tmp(g)
+          let ln = qbe_tmp(g)
+          qbe_emit4(g, p, " =l add ", pv.reg, ", 8")
+          qbe_emit3(g, ln, " =l loadl ", pv.reg)
+          (p, ln)
+        }
+      }
+      let off = pi * 16
+      let dst_p = if off == 0 { spans_slot } else { let t = qbe_tmp(g); qbe_emit4(g, t, " =l add ", spans_slot, ", " + off.to_string()); t }
+      let dst_l = qbe_tmp(g)
+      qbe_emit4(g, dst_l, " =l add ", spans_slot, ", " + (off + 8).to_string())
+      qbe_emit4(g, "storel ", ptr_reg, ", ", dst_p)
+      qbe_emit4(g, "storel ", len_reg, ", ", dst_l)
+      pi = pi + 1
+    }
+    let out = qbe_tmp(g)
+    qbe_emit(g, out + " =l call $pion_str_concat_spans(l " + n_parts.to_string() + ", l " + spans_slot + ")")
+    out
+  } else if folded.length() == 2 {
     let lv = pir_emit_expr_borrowed(pe, folded[0], op_temps)
     let rv = pir_emit_expr_borrowed(pe, folded[1], op_temps)
     let out = qbe_tmp(g)
@@ -3055,12 +3134,21 @@ fn pir_emit_expr_borrowed(
         }
         qval(v, ty)
       } else {
-        match pe.ssa_vals.get(name) {
-          Some(reg) => qval(reg, ty)
-          None => {
-            let slot = pir_get_slot(pe, name, ty)
-            qval(pir_load_slot(g, slot, ty), ty)
+        match pe.str_spans.get(name) {
+          Some(sp) => {
+            let s = qbe_tmp(g)
+            pir_emit6(g, s, " =l call $pion_str_from_cstr(l ", sp.ptr_reg, ", l ", sp.len_reg, ")")
+            temps.push((s, TString))
+            qval(s, ty)
           }
+          None =>
+            match pe.ssa_vals.get(name) {
+              Some(reg) => qval(reg, ty)
+              None => {
+                let slot = pir_get_slot(pe, name, ty)
+                qval(pir_load_slot(g, slot, ty), ty)
+              }
+            }
         }
       }
     LLit(kind, text, ty) =>
@@ -3326,6 +3414,14 @@ fn pir_emit_expr_moving(
           qbe_rc_inc(g, v, ty)
         }
         return qval(v, ty)
+      }
+      match pe.str_spans.get(name) {
+        Some(sp) => {
+          let s = qbe_tmp(g)
+          pir_emit6(g, s, " =l call $pion_str_from_cstr(l ", sp.ptr_reg, ", l ", sp.len_reg, ")")
+          return qval(s, ty)
+        }
+        None => ()
       }
       match pir_try_move_rc_var(pe, name, ty, min_depth, moved) {
         Some(reg) => return qval(reg, ty)
@@ -4060,6 +4156,15 @@ fn pir_emit_fallible_builtin(
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, e0, temps)
     match e1 {
+      LVar(sname, _) if !g.target_wasm && pe.str_spans.contains(sname) => {
+        match pe.str_spans.get(sname) {
+          Some(sp) =>
+            qbe_emit(g, "call $pion_strbuf_push_slice(l " + ov.reg + ", l " + sp.owner_reg + ", l " + sp.lo_reg + ", l " + sp.hi_reg + ")")
+          None => ()
+        }
+        pir_drop_temps(pe, temps)
+        return qval("0", TUnit)
+      }
       LPure(pname, pargs, _) if (pname == "Pion.I32.to_string" || pname == "Pion.I64.to_string") &&
         pargs.length() == 1 => {
         let iv = pir_emit_expr_borrowed(pe, pargs[0], temps)
@@ -6042,6 +6147,8 @@ fn pir_clear_ephemeral_borrows(pe : PirEmit, names : Array[String]) -> Unit {
     let nm = names[i]
     if starts_with_str(nm, "__pin:") {
       pe.pinned_borrow_anchors.remove(nm.slice(6, nm.length()))
+    } else if starts_with_str(nm, "__span:") {
+      pe.str_spans.remove(nm.slice(7, nm.length()))
     } else {
       pe.ephemeral_borrows.remove(nm)
     }
@@ -6269,6 +6376,11 @@ fn pir_emit_stmts_seq(
       _ => ()
     }
     if did_flat_peep {
+      continue
+    }
+    let seq_step = pir_try_emit_seq_opts(pe, stmts, i, limit, tail, eph_cleanup, mention_cache, false, "")
+    if seq_step > 0 {
+      i = i + seq_step
       continue
     }
     // Match `LSLet(aname, TInt, LVar(src, TInt))` immediately followed by an

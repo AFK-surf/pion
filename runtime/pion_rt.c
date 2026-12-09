@@ -2644,7 +2644,7 @@ PION_MINSIZE void *pion_strbuf_new(int64_t cap) {
         pion_die_len();
     }
     PionStrBuf *sb = (PionStrBuf *)pion_alloc_uninit((uint32_t)sizeof(PionStrBuf), PION_TAG_STRBUF, pion_strbuf_drop);
-    int64_t init_cap = cap > 32 ? cap : 32;
+    int64_t init_cap = cap > 64 ? cap : 64;
     sb->data = (char *)pion_slab_raw_alloc((size_t)init_cap);
     sb->data[0] = '\0';
     sb->len = 0;

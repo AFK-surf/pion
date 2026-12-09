@@ -40,10 +40,10 @@ PY
 for MODE in release dev; do
   FLAG=""
   [ "$MODE" = "release" ] && FLAG="--release"
-  # Verify execution / trap-order / fileread parity on default PIR.
+  # Verify execution / trap-order / fileread / SSA parity on default PIR.
   for NAME in semantics order fallback owners scanner fileread; do
-    "$PIONC" build $FLAG -o "$TMP_DIR/default/$MODE/$NAME" "$DIR/$NAME.pion"
+    "$PIONC" build $FLAG --emit-ssa "$TMP_DIR/default/$MODE/$NAME.ssa" -o "$TMP_DIR/default/$MODE/$NAME" "$DIR/$NAME.pion"
   done
-  python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE" "$TMP_DIR/default/$MODE" --no-ssa
+  python3 -E "$DIR/check.py" "$TMP_DIR" "$MODE" "$TMP_DIR/default/$MODE"
 done
 echo "PASS: p125_string_span_map_entry"

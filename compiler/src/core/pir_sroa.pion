@@ -2652,3 +2652,521 @@ fn pir_emit_heap_struct_moving(
   }
   qval(obj, ty)
 }
+
+
+///|
+fn pir_is_scalar_map_val_ty(g : QbeGen, raw_ty : Ty) -> Bool {
+  let ty = subst_ty(raw_ty, g.cur_type_subst)
+  if pir_needs_rc(g, ty) { return false }
+  match ty {
+    TInt | TInt64 | TUInt | TUInt64 | TInt8 | TBool | TChar | TByte | TDouble | TFloat => true
+    _ => false
+  }
+}
+
+///|
+fn pir_is_pure_scalar_builtin(p : String) -> Bool {
+  p == "Pion.I32.to_int64" || p == "Pion.I64.to_int" || p == "Pion.I32.to_uint" ||
+  p == "Pion.I32.to_uint64" || p == "Pion.I64.to_uint64" || p == "Pion.U32.to_int" ||
+  p == "Pion.U32.to_int64" || p == "Pion.U64.to_int" || p == "Pion.U64.to_int64" ||
+  p == "Pion.I32.to_double" || p == "Pion.I64.to_double" || p == "Pion.F64.to_int" ||
+  p == "Pion.F64.to_int64" || p == "Pion.Char.to_int" || p == "Pion.Byte.to_int"
+}
+
+///|
+fn pir_restore_ssa_vals(pe : PirEmit, saved : Array[(String, Option[String])]) -> Unit {
+  let mut i = saved.length() - 1
+  while i >= 0 {
+    let (nm, old) = saved[i]
+    match old { Some(r) => pe.ssa_vals.set(nm, r); None => pe.ssa_vals.remove(nm) }
+    i = i - 1
+  }
+}
+
+///|
+fn pir_pat_binds_name(pat : LPat, target : String) -> Bool {
+  match pat {
+    LPVar(vn, _) => vn == target
+    LPCtor(_, _, ps) | LPTuple(ps) | LPOr(ps) => {
+      let mut i = 0
+      while i < ps.length() {
+        if pir_pat_binds_name(ps[i], target) { return true }
+        i = i + 1
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn pir_scope_has_rc_var(pe : PirEmit, depth : Int, name : String) -> Bool {
+  let sc = pe.rc_scopes[depth]
+  let mut i = sc.length() - 1
+  while i >= 0 {
+    if sc[i].name == name { return true }
+    i = i - 1
+  }
+  false
+}
+
+///|
+// Unified span/purity checker (`mode`: 0=expr non-concat, 1=expr in-concat, 2=pure-no-call, 3=block-safe).
+fn pir_span_walk(
+  pe : PirEmit,
+  expr_opt : Option[LExpr],
+  stmts : Array[LStmt],
+  start : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  dest : String,
+  forbid_m : String,
+  mode : Int,
+) -> Bool {
+  if mode < 3 {
+    let e = match expr_opt { Some(x) => x; None => return true }
+    if mode == 2 {
+      return match e {
+        LLit(_, _, _) | LConstRef(_, _) => true
+        LVar(n, _) => n != forbid_m && (dest.length() == 0 || n != dest)
+        LBin(_, l, r, _) =>
+          pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, forbid_m, 2) &&
+          pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, forbid_m, 2)
+        LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+          pir_span_walk(pe, Some(x), stmts, 0, 0, None, dest, forbid_m, 2)
+        LPure(pn, args, _) => {
+          if !pir_is_pure_scalar_builtin(pn) { return false }
+          let mut i = 0
+          while i < args.length() {
+            if !pir_span_walk(pe, Some(args[i]), stmts, 0, 0, None, dest, forbid_m, 2) { return false }
+            i = i + 1
+          }
+          true
+        }
+        _ => false
+      }
+    }
+    return match e {
+      LVar(n, _) => if n == dest { mode == 1 } else { true }
+      LLit(_, _, _) | LConstRef(_, _) => true
+      LBin("+", l, r, TString) =>
+        pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, "", 1) &&
+        pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, "", 1)
+      LBin(_, l, r, _) =>
+        pir_span_walk(pe, Some(l), stmts, 0, 0, None, dest, "", 0) &&
+        pir_span_walk(pe, Some(r), stmts, 0, 0, None, dest, "", 0)
+      LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
+        pir_span_walk(pe, Some(x), stmts, 0, 0, None, dest, "", 0)
+      LPure(_, args, _) | LCtor(_, _, args, _) | LTuple(args, _) | LStruct(_, args, _) => {
+        let mut i = 0
+        while i < args.length() {
+          if !pir_span_walk(pe, Some(args[i]), stmts, 0, 0, None, dest, "", 0) { return false }
+          i = i + 1
+        }
+        true
+      }
+      _ => false
+    }
+  }
+  let local_mc : Array[Map[String, Int]] = []
+  let empty_c : Array[String] = []
+  let mut i = start
+  while i < limit {
+    let mse = pir_try_emit_seq_opts(pe, stmts, i, limit, tail, empty_c, local_mc, true, dest)
+    if mse > 0 { i = i + mse; continue }
+    let ok = match stmts[i] {
+      LSLet(nm, _, e) | LSAssign(nm, e) | LSSetField(nm, _, _, _, e) =>
+        nm != dest && pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0)
+      LSLetTuple(nms, _, e) => {
+        let mut ok_n = true
+        let mut k = 0
+        while k < nms.length() { if nms[k] == dest { ok_n = false }; k = k + 1 }
+        ok_n && pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0)
+      }
+      LSReturn(e) | LSAssert(e, _, _) => pir_span_walk(pe, Some(e), stmts, 0, 0, None, dest, "", 0)
+      LSBreak | LSContinue | LSPanic(_, _) => true
+      LSCall(cdest, _, CBuiltin("Pion.StringBuilder.write_string"), args, _, _, _) if cdest != dest && args.length() == 2 => {
+        let a0_ok = pir_span_walk(pe, Some(pir_arg_expr(args[0])), stmts, 0, 0, None, dest, "", 0)
+        let a1_ok = match pir_arg_expr(args[1]) {
+          LVar(nm, _) if nm == dest => true
+          other => pir_span_walk(pe, Some(other), stmts, 0, 0, None, dest, "", 0)
+        }
+        a0_ok && a1_ok
+      }
+      LSCall(cdest, _, _, args, mut_outs, _, _) => {
+        let mut ok_c = cdest != dest
+        let mut k = 0
+        while k < mut_outs.length() { if mut_outs[k] == dest { ok_c = false }; k = k + 1 }
+        let mut j = 0
+        while j < args.length() && ok_c {
+          match args[j] { AVal(ae) | AMut(ae) => if !pir_span_walk(pe, Some(ae), stmts, 0, 0, None, dest, "", 0) { ok_c = false } }
+          j = j + 1
+        }
+        ok_c
+      }
+      LSIf(cond, tb, eb, idest, _) =>
+        idest != dest && pir_span_walk(pe, Some(cond), stmts, 0, 0, None, dest, "", 0) &&
+        pir_span_walk(pe, None, tb.stmts, 0, tb.stmts.length(), tb.tail, dest, "", 3) &&
+        pir_span_walk(pe, None, eb.stmts, 0, eb.stmts.length(), eb.tail, dest, "", 3)
+      LSMatch(scrut, _, arms, mdest, _) => {
+        let mut ok_m = mdest != dest && pir_span_walk(pe, Some(scrut), stmts, 0, 0, None, dest, "", 0)
+        let mut j = 0
+        while j < arms.length() && ok_m {
+          if pir_pat_binds_name(arms[j].pat, dest) || !pir_span_walk(pe, None, arms[j].body.stmts, 0, arms[j].body.stmts.length(), arms[j].body.tail, dest, "", 3) { ok_m = false }
+          j = j + 1
+        }
+        ok_m
+      }
+      LSLoop(body) => pir_span_walk(pe, None, body.stmts, 0, body.stmts.length(), body.tail, dest, "", 3)
+    }
+    if !ok { return false }
+    i = i + 1
+  }
+  match tail { Some(te) => pir_span_walk(pe, Some(te), stmts, 0, 0, None, dest, "", 0); None => true }
+}
+
+///|
+// Unified sequence peephole: deferred PirStrSpan slice, pion_map_scalar_entry fusion, and Array.push move.
+// When `dry_run` is true, only tests whether `stmts[i..]` is a fused map_scalar_entry with key == `forbid_k`.
+fn pir_try_emit_seq_opts(
+  pe : PirEmit,
+  stmts : Array[LStmt],
+  i : Int,
+  limit : Int,
+  tail : Option[LExpr],
+  eph_cleanup : Array[String],
+  mention_cache : Array[Map[String, Int]],
+  dry_run : Bool,
+  forbid_k : String,
+) -> Int {
+  let g = pe.g
+  // 1. Native deferred borrowed string slice (`PirStrSpan`)
+  if !dry_run && !g.target_wasm {
+    match stmts[i] {
+      LSCall(dest, TString, CBuiltin("Pion.String.slice"), args, mut_outs, false, _) if dest.length() > 0 &&
+        mut_outs.length() == 0 && args.length() == 3 && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest) =>
+        match pir_arg_expr(args[0]) {
+          LVar(oname, _) if oname != dest && !pe.mut_vars.contains(oname) && !g.boxed_mut_vars.contains(oname) &&
+            !pe.ephemeral_borrows.contains(oname) && !pe.str_spans.contains(oname) &&
+            pir_span_walk(pe, None, stmts, i + 1, limit, tail, dest, "", 3) => {
+            let temps : Array[(String, Ty)] = []
+            let sv = pir_emit_expr_borrowed(pe, pir_arg_expr(args[0]), temps)
+            let lo_l = qbe_as_l(g, pir_emit_expr_borrowed(pe, pir_arg_expr(args[1]), temps))
+            let hi_l = qbe_as_l(g, pir_emit_expr_borrowed(pe, pir_arg_expr(args[2]), temps))
+            let ptr_reg = qbe_tmp(g)
+            let len_reg = qbe_tmp(g)
+            qbe_emit(g, ptr_reg + " =l call $pion_str_slice_data(l " + sv.reg + ", l " + lo_l + ", l " + hi_l + ")")
+            qbe_emit5(g, len_reg, " =l sub ", hi_l, ", ", lo_l)
+            pir_drop_temps(pe, temps)
+            if !pe.pinned_borrow_anchors.contains(oname) {
+              pe.pinned_borrow_anchors.set(oname, true)
+              eph_cleanup.push("__pin:" + oname)
+            }
+            pe.str_spans.set(dest, PirStrSpan::{ owner_reg: sv.reg, lo_reg: lo_l, hi_reg: hi_l, ptr_reg: ptr_reg, len_reg: len_reg })
+            eph_cleanup.push("__span:" + dest)
+            return 1
+          }
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  // 2. Native `pion_map_scalar_entry` update fusion (`match m.get(k)` / `if m.contains(k)`)
+  if !g.target_wasm {
+    let mut step = 0
+    let mut is_get = false
+    let mut pargs : Array[LExpr] = []
+    let mut arms : Array[LArm] = []
+    let mut tb_opt : Option[LBlock] = None
+    let mut eb_opt : Option[LBlock] = None
+    if i + 1 < limit {
+      match (stmts[i], stmts[i + 1]) {
+        (LSLet(tmp, _, LPure("Pion.Map.get", pa, _)), LSMatch(LVar(sv, _), _, a, "", _)) if sv == tmp &&
+          pa.length() == 2 && !pe.mut_vars.contains(tmp) &&
+          pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 => {
+          step = 2; is_get = true; pargs = pa; arms = a
+        }
+        (LSLet(tmp, _, LPure("Pion.Map.contains", pa, _)), LSIf(LVar(sv, _), tb, eb, "", _)) if sv == tmp &&
+          pa.length() == 2 && !pe.mut_vars.contains(tmp) &&
+          pir_block_last_mention_cached(stmts, i + 2, tail, tmp, mention_cache) < 0 => {
+          step = 2; is_get = false; pargs = pa; tb_opt = Some(tb); eb_opt = Some(eb)
+        }
+        _ => ()
+      }
+    }
+    if step == 0 {
+      match stmts[i] {
+        LSMatch(LPure("Pion.Map.get", pa, _), _, a, "", _) if pa.length() == 2 => {
+          step = 1; is_get = true; pargs = pa; arms = a
+        }
+        LSIf(LPure("Pion.Map.contains", pa, _), tb, eb, "", _) if pa.length() == 2 => {
+          step = 1; is_get = false; pargs = pa; tb_opt = Some(tb); eb_opt = Some(eb)
+        }
+        _ => ()
+      }
+    }
+    if step > 0 {
+      match (pargs[0], pargs[1]) {
+        (LVar(mvar, mty), LVar(kvar, kty)) if mvar != kvar && (!dry_run || (kvar == forbid_k && mvar != forbid_k)) => {
+          let (kty_u, vty_u) = pir_map_kv_tys(g, subst_ty(mty, g.cur_type_subst))
+          let key_is_str = match kty_u { TString => true; _ => false }
+          if key_is_str && pir_is_scalar_map_val_ty(g, vty_u) {
+            let mut some_var = ""
+            let mut hb_opt : Option[LBlock] = tb_opt
+            let mut mb_opt : Option[LBlock] = eb_opt
+            let mut arms_ok = !is_get
+            if is_get && arms.length() == 2 {
+              arms_ok = true
+              let mut ai = 0
+              while ai < 2 && arms_ok {
+                match arms[ai].pat {
+                  LPCtor("Option", "Some", pats) if pats.length() == 1 && hb_opt is None =>
+                    match pats[0] {
+                      LPVar(vn, _) if vn != mvar && vn != kvar && !pe.mut_vars.contains(vn) && !g.boxed_mut_vars.contains(vn) => { some_var = vn; hb_opt = Some(arms[ai].body) }
+                      LPWild => { some_var = ""; hb_opt = Some(arms[ai].body) }
+                      _ => arms_ok = false
+                    }
+                  LPCtor("Option", "None", pats) if pats.length() == 0 && mb_opt is None => mb_opt = Some(arms[ai].body)
+                  LPWild if mb_opt is None => mb_opt = Some(arms[ai].body)
+                  _ => arms_ok = false
+                }
+                ai = ai + 1
+              }
+            }
+            match (arms_ok, hb_opt, mb_opt) {
+              (true, Some(hb), Some(mb)) => {
+                // Validate both arms are `[pure scalar LSLet]*; Pion.Map.set(mvar, kvar, pure_val)`
+                let fk = if dry_run { forbid_k } else { "" }
+                let mut both_ok = true
+                let hit_lets : Array[(String, Ty, LExpr)] = []
+                let miss_lets : Array[(String, Ty, LExpr)] = []
+                let mut hit_val_opt : Option[LExpr] = None
+                let mut miss_val_opt : Option[LExpr] = None
+                let mut arm_idx = 0
+                while arm_idx < 2 && both_ok {
+                  let blk = if arm_idx == 0 { hb } else { mb }
+                  let lets_out = if arm_idx == 0 { hit_lets } else { miss_lets }
+                  let tail_ok = match blk.tail { None | Some(LLit("unit", _, _)) => true; _ => false }
+                  let n = blk.stmts.length()
+                  if !tail_ok || n == 0 {
+                    both_ok = false
+                  } else {
+                    let mut si = 0
+                    while si + 1 < n && both_ok {
+                      match blk.stmts[si] {
+                        LSLet(ln, lty, le) if ln.length() > 0 && ln != mvar && ln != kvar && ln != some_var && !pe.mut_vars.contains(ln) && !g.boxed_mut_vars.contains(ln) &&
+                          !pir_needs_rc(g, lty) && pir_span_walk(pe, Some(le), stmts, 0, 0, None, fk, mvar, 2) =>
+                          lets_out.push((ln, lty, le))
+                        _ => both_ok = false
+                      }
+                      si = si + 1
+                    }
+                    if both_ok {
+                      match blk.stmts[n - 1] {
+                        LSCall("", _, CBuiltin("Pion.Map.set"), cargs, cmut, false, _) if cmut.length() == 0 && cargs.length() == 3 =>
+                          match (pir_arg_expr(cargs[0]), pir_arg_expr(cargs[1])) {
+                            (LVar(m2, _), LVar(k2, _)) if m2 == mvar && k2 == kvar => {
+                              let ve = pir_arg_expr(cargs[2])
+                              if pir_span_walk(pe, Some(ve), stmts, 0, 0, None, fk, mvar, 2) {
+                                if arm_idx == 0 { hit_val_opt = Some(ve) } else { miss_val_opt = Some(ve) }
+                              } else { both_ok = false }
+                            }
+                            _ => both_ok = false
+                          }
+                        _ => both_ok = false
+                      }
+                    }
+                  }
+                  arm_idx = arm_idx + 1
+                }
+                match (both_ok, hit_val_opt, miss_val_opt) {
+                  (true, Some(hit_val), Some(miss_val)) => {
+                    if dry_run { return step }
+                    let temps : Array[(String, Ty)] = []
+                    let mv = pir_emit_expr_borrowed(pe, LVar(mvar, mty), temps)
+                    let slot = qbe_tmp(g)
+                    let span_opt = pe.str_spans.get(kvar)
+                    let k_whole_reg = match span_opt {
+                      Some(sp) => {
+                        qbe_emit(g, slot + " =l call $pion_map_scalar_entry(l " + mv.reg + ", l " + sp.ptr_reg + ", l " + sp.len_reg + ", l 0)")
+                        ""
+                      }
+                      None => {
+                        let kv = pir_emit_expr_borrowed(pe, LVar(kvar, kty), temps)
+                        qbe_emit(g, slot + " =l call $pion_map_scalar_entry(l " + mv.reg + ", l 0, l 0, l " + kv.reg + ")")
+                        kv.reg
+                      }
+                    }
+                    let hit_w = qbe_tmp(g)
+                    let l_hit = qbe_lbl(g, "pir_mse_h")
+                    let l_miss = qbe_lbl(g, "pir_mse_m")
+                    let l_end = qbe_lbl(g, "pir_mse_e")
+                    qbe_emit3(g, hit_w, " =w cnel ", slot + ", 0")
+                    qbe_emit_term_jnz(g, hit_w, l_hit, l_miss)
+                    qbe_emit_lbl(g, l_hit)
+                    let hsaved : Array[(String, Option[String])] = []
+                    let htemps : Array[(String, Ty)] = []
+                    if some_var.length() > 0 {
+                      let raw = qbe_tmp(g)
+                      qbe_emit3(g, raw, " =l loadl ", slot)
+                      hsaved.push((some_var, pe.ssa_vals.get(some_var)))
+                      pe.ssa_vals.set(some_var, qbe_from_l(g, raw, vty_u))
+                    }
+                    let mut li = 0
+                    while li < hit_lets.length() {
+                      let (ln, lty, le) = hit_lets[li]
+                      let lv = pir_emit_expr_borrowed(pe, le, htemps)
+                      hsaved.push((ln, pe.ssa_vals.get(ln)))
+                      pe.ssa_vals.set(ln, qbe_coerce_val(g, lv, lty))
+                      li = li + 1
+                    }
+                    let hv = pir_emit_expr_borrowed(pe, hit_val, htemps)
+                    let hvl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, hv, vty_u, htemps), vty_u))
+                    qbe_emit4(g, "storel ", hvl, ", ", slot)
+                    pir_drop_temps(pe, htemps)
+                    pir_restore_ssa_vals(pe, hsaved)
+                    qbe_emit_term2(g, "jmp ", l_end)
+                    qbe_emit_lbl(g, l_miss)
+                    let msaved : Array[(String, Option[String])] = []
+                    let mtemps : Array[(String, Ty)] = []
+                    let mut mli = 0
+                    while mli < miss_lets.length() {
+                      let (ln, lty, le) = miss_lets[mli]
+                      let lv = pir_emit_expr_borrowed(pe, le, mtemps)
+                      msaved.push((ln, pe.ssa_vals.get(ln)))
+                      pe.ssa_vals.set(ln, qbe_coerce_val(g, lv, lty))
+                      mli = mli + 1
+                    }
+                    let mv_val = pir_emit_expr_borrowed(pe, miss_val, mtemps)
+                    let mvl = qbe_as_l(g, qval(pir_coerce_borrowed(pe, mv_val, vty_u, mtemps), vty_u))
+                    match span_opt {
+                      Some(sp) => {
+                        let kobj = qbe_tmp(g)
+                        pir_emit6(g, kobj, " =l call $pion_str_from_cstr(l ", sp.ptr_reg, ", l ", sp.len_reg, ")")
+                        pir_emit7(g, "call $pion_map_set(l ", mv.reg, ", l ", kobj, ", l ", mvl, ")")
+                        qbe_emit3(g, "call $pion_rc_dec(l ", kobj, ")")
+                      }
+                      None => pir_emit7(g, "call $pion_map_set(l ", mv.reg, ", l ", k_whole_reg, ", l ", mvl, ")")
+                    }
+                    pir_drop_temps(pe, mtemps)
+                    pir_restore_ssa_vals(pe, msaved)
+                    qbe_emit_term2(g, "jmp ", l_end)
+                    qbe_emit_lbl(g, l_end)
+                    pir_drop_temps(pe, temps)
+                    return step
+                  }
+                  _ => ()
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  if dry_run { return 0 }
+  // 3. Last-use `Pion.Array.push` move semantics for dead same-scope RC locals
+  match stmts[i] {
+    LSCall("", _, CBuiltin("Pion.Array.push"), args, mut_outs, false, _) if mut_outs.length() == 0 && args.length() == 2 => {
+      let top_depth = pe.rc_scopes.length() - 1
+      if top_depth < 0 { return 0 }
+      let e0 = pir_arg_expr(args[0])
+      let e1 = pir_arg_expr(args[1])
+      let elem = match subst_ty(l_expr_ty(e0), g.cur_type_subst) {
+        TArray(el) => subst_ty(el, g.cur_type_subst)
+        _ => return 0
+      }
+      if !pir_needs_rc(g, elem) || (pir_flat_pod_struct_info(g, elem) is Some(_)) ||
+        qbe_needs_untyped_val_norm(g, l_expr_ty(e1), elem) {
+        return 0
+      }
+      let cands : Array[String] = []
+      let pure_e1 = match e1 {
+        LVar(n, _) => { cands.push(n); true }
+        LStruct(_, fs, _) | LCtor(_, _, fs, _) | LTuple(fs, _) => {
+          let mut ok = true
+          let mut fi = 0
+          while fi < fs.length() && ok {
+            match fs[fi] { LVar(n, _) => cands.push(n); LLit(_, _, _) | LConstRef(_, _) => (); _ => ok = false }
+            fi = fi + 1
+          }
+          ok
+        }
+        _ => false
+      }
+      if !pure_e1 || cands.length() == 0 { return 0 }
+      let e0_m : Map[String, Int] = Map([])
+      pir_collect_expr_mentions(e0, 1, e0_m)
+      let temp_pins : Array[String] = []
+      let mut n_movable = 0
+      let mut ci = 0
+      while ci < cands.length() {
+        let vn = cands[ci]
+        let can_m = !pe.mut_vars.contains(vn) && !pe.mut_param_set.contains(vn) && !g.boxed_mut_vars.contains(vn) &&
+          !pe.pinned_borrow_anchors.contains(vn) && !pe.ephemeral_borrows.contains(vn) &&
+          !pe.str_spans.contains(vn) && !e0_m.contains(vn) &&
+          pir_block_last_mention_cached(stmts, i + 1, tail, vn, mention_cache) < 0 &&
+          pir_scope_has_rc_var(pe, top_depth, vn)
+        if can_m {
+          n_movable = n_movable + 1
+        } else if !pe.pinned_borrow_anchors.contains(vn) {
+          pe.pinned_borrow_anchors.set(vn, true)
+          temp_pins.push(vn)
+        }
+        ci = ci + 1
+      }
+      if n_movable == 0 {
+        let mut pi = 0
+        while pi < temp_pins.length() { pe.pinned_borrow_anchors.remove(temp_pins[pi]); pi = pi + 1 }
+        return 0
+      }
+      let temps : Array[(String, Ty)] = []
+      let av = pir_emit_expr_borrowed(pe, e0, temps)
+      let moved : Array[(Int, Int)] = []
+      let vv = pir_emit_expr_moving(pe, e1, top_depth, moved)
+      let mut pi = 0
+      while pi < temp_pins.length() { pe.pinned_borrow_anchors.remove(temp_pins[pi]); pi = pi + 1 }
+      if moved.length() > 0 {
+        let old_sc = pe.rc_scopes[top_depth]
+        let new_sc : Array[PirRcVar] = []
+        let mut si = 0
+        while si < old_sc.length() {
+          let mut was_moved = false
+          let mut mi = 0
+          while mi < moved.length() { if moved[mi].0 == top_depth && moved[mi].1 == si { was_moved = true }; mi = mi + 1 }
+          if !was_moved { new_sc.push(old_sc[si]) }
+          si = si + 1
+        }
+        pe.rc_scopes[top_depth] = new_sc
+      }
+      let in_loop_push = !g.target_wasm && pe.hot_loop_depth > 0
+      let vl = qbe_as_l(g, qval(qbe_coerce_val(g, vv, elem), elem))
+      qbe_emit_adopt_if_frozen(g, av.reg, vl, elem, !in_loop_push)
+      if in_loop_push {
+        let (alen, l_slow, l_end) = pir_emit_arr_len_cap_check(g, av.reg, "pir_ap")
+        let dpp = qbe_tmp(g)
+        let dp = qbe_tmp(g)
+        let nlen = qbe_tmp(g)
+        qbe_emit4(g, dpp, " =l add ", av.reg, ", 24")
+        qbe_emit3(g, dp, " =l loadl ", dpp)
+        let ep = qbe_emit_arr_ep_ty(g, dp, alen, elem)
+        qbe_emit4(g, "storel ", vl, ", ", ep)
+        qbe_emit4(g, nlen, " =l add ", alen, ", 1")
+        qbe_emit4(g, "storel ", nlen, ", ", av.reg)
+        qbe_emit_term2(g, "jmp ", l_end)
+        qbe_emit_lbl(g, l_slow)
+        qbe_emit5(g, "call $pion_arr_push_owned(l ", av.reg, ", l ", vl, ")")
+        qbe_emit_term2(g, "jmp ", l_end)
+        qbe_emit_lbl(g, l_end)
+      } else {
+        qbe_emit5(g, "call $pion_arr_push_owned(l ", av.reg, ", l ", vl, ")")
+      }
+      pir_drop_temps(pe, temps)
+      return 1
+    }
+    _ => ()
+  }
+  0
+}
