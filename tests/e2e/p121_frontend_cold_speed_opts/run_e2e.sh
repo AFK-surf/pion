@@ -110,12 +110,17 @@ NROW=$(wc -l < "$TMP_DIR/fan/links.txt" | tr -d ' ')
 [ "$NCALL" -eq 192 ] && [ "$NROW" -eq 48 ] || fail "fan-out generator: $NCALL calls / $NROW distinct rows, want 192 / 48"
 build_pkg fan "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion"
 expect_out fan "$(cat "$TMP_DIR/fan/expect.txt")"
-# A plain build caches each unit's signature (usig/*.sig); b.pion's must carry
-# every distinct link exactly once, in first-occurrence order.
+# A plain cold build writes lightweight `#sig-lite` unit signatures (`usig/*.sig`)
+# without eager `#fmutlink` rows; the first incremental rebuild on this const-call
+# package escalates to Tier 2 and materializes `usig/*.fsig`, where b.pion's must
+# carry every distinct link exactly once, in first-occurrence order.
 PION_CACHE_DIR="$TMP_DIR/cas_fan_sig" "$PIONC" build -o "$TMP_DIR/fan_sig.bin" "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion" \
   || fail "fan: plain build failed"
 expect_out fan_sig "$(cat "$TMP_DIR/fan/expect.txt")"
-find "$TMP_DIR/cas_fan_sig/usig" -type f -name '*.sig' -exec grep -h '^#fmutlink ' {} + > "$TMP_DIR/fan/rows.txt" || true
+PION_CACHE_DIR="$TMP_DIR/cas_fan_sig" "$PIONC" build -o "$TMP_DIR/fan_sig_warm.bin" "$TMP_DIR/fan/a.pion" "$TMP_DIR/fan/b.pion" \
+  || fail "fan: tier-2 incremental build failed"
+expect_out fan_sig_warm "$(cat "$TMP_DIR/fan/expect.txt")"
+find "$TMP_DIR/cas_fan_sig/usig" -type f -name '*.fsig' -exec grep -h '^#fmutlink ' {} + > "$TMP_DIR/fan/rows.txt" || true
 cmp -s "$TMP_DIR/fan/rows.txt" "$TMP_DIR/fan/links.txt" \
   || { diff "$TMP_DIR/fan/links.txt" "$TMP_DIR/fan/rows.txt" | head -20 >&2; fail "fan: cached #fmutlink rows differ from the first-occurrence list"; }
 echo "  fan: 192 installer calls -> 48 #fmutlink rows, first-occurrence order (OK)"

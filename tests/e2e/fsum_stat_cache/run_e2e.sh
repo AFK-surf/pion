@@ -408,6 +408,8 @@ F9="$TMP_DIR/cold_fsum_pkg"
 CAS9="$TMP_DIR/cas_cold_fsum"
 mkdir -p "$F9" "$TMP_DIR/out9a" "$TMP_DIR/out9b"
 cat > "$F9/consts.pion" <<'PION'
+struct SpanLike { file : String, line : Int }
+let K_SPAN : SpanLike = SpanLike::{ file: "", line: 0 }
 let K_BASE : Int = 40
 let K_SUM : Int = K_BASE + 2
 let K_ATOM : AtomicInt = AtomicInt::new(0)
@@ -417,7 +419,7 @@ cat > "$F9/main.pion" <<'PION'
 pub fn main(w : World) -> Unit {
   let _ = K_ATOM.fetch_add(1)
   K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
-  io_println(w, "coldfsum=" + K_SUM.to_string())
+  io_println(w, "coldfsum=" + (K_SUM + K_SPAN.line).to_string())
 }
 PION
 env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out9a/app.bin" \
@@ -434,6 +436,40 @@ env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" bu
   "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "cold fsum warm #1 failed"; }
 grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9b" || { cat "$TMP_DIR/err9b" >&2; fail "warm #1 after cold build missed fsum"; }
 [ "$("$TMP_DIR/out9b/app.bin")" = "coldfsum=42" ] || fail "cold fsum warm #1 wrong output"
+# Verify Tier-1 lite usig contract: fn-bearing .sig starts with #sig-lite without fn #fdep,
+# and zero .fsig/.fsigh files are materialized on the fast path (even under verify).
+grep -q '^#sig-lite$' "$CAS9"/usig/*.sig || fail "fast-path package did not emit #sig-lite .sig"
+if grep -q '^#fdep main|' "$CAS9"/usig/*.sig; then
+  fail "fast-path package unexpectedly emitted eager fn #fdep in .sig"
+fi
+n_fsig9=$(ls "$CAS9"/usig/*.fsig "$CAS9"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig9" -eq 0 ] || fail "fast-path package unexpectedly materialized $n_fsig9 .fsig/.fsigh files"
+# Signature edit followed by body edit on a package with a struct-literal const (#cfdef ...|?)
+# must stay on Tier-1 (0 .fsig/.fsigh materialized) and pass PION_SIG_VERIFY_DEMAND=1.
+mkdir -p "$TMP_DIR/out9c" "$TMP_DIR/out9d"
+cat >> "$F9/main.pion" <<'PION'
+pub fn extra_sig(x : Int) -> Int { x + 1 }
+PION
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9c/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "cold fsum sig edit failed"; }
+grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err9c" || { cat "$TMP_DIR/err9c" >&2; fail "sig edit want MISS"; }
+[ "$("$TMP_DIR/out9c/app.bin")" = "coldfsum=42" ] || fail "sig edit wrong output"
+n_fsig9_sig=$(ls "$CAS9"/usig/*.fsig "$CAS9"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig9_sig" -eq 0 ] || fail "sig edit on struct-literal const package unexpectedly escalated ($n_fsig9_sig .fsig/.fsigh)"
+# Follow-up body edit in extra_sig must HIT Tier-1 fsum and still materialize 0 .fsig/.fsigh.
+cat > "$F9/main.pion" <<'PION'
+pub fn main(w : World) -> Unit {
+  let _ = K_ATOM.fetch_add(1)
+  K_MU.with_lock(fn(_xs : Array[Int]) -> Unit { () })
+  io_println(w, "coldfsum=" + (K_SUM + K_SPAN.line).to_string())
+}
+pub fn extra_sig(x : Int) -> Int { x + 2 }
+PION
+env PION_CACHE_DIR="$CAS9" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" build -o "$TMP_DIR/out9d/app.bin" \
+  "$F9/consts.pion" "$F9/main.pion" 2>"$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "cold fsum body edit failed"; }
+grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err9d" || { cat "$TMP_DIR/err9d" >&2; fail "body edit after sig edit missed Tier-1 fsum"; }
+n_fsig9_body=$(ls "$CAS9"/usig/*.fsig "$CAS9"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig9_body" -eq 0 ] || fail "body edit after sig edit unexpectedly escalated ($n_fsig9_body .fsig/.fsigh)"
 
 # Negative guard 1: local method on whitelisted builtin receiver (`Array::zzz`) stays fail-closed
 F9S="$TMP_DIR/cold_fsum_shadow"
@@ -502,4 +538,63 @@ env PION_CACHE_DIR="$CAS9A" PION_CAS_TRACE=1 PION_SIG_VERIFY_DEMAND=1 "$PIONC" b
   "$F9A/types.pion" "$F9A/pick.pion" 2>"$TMP_DIR/err9a3" || { cat "$TMP_DIR/err9a3" >&2; fail "ambig verify build failed"; }
 [ "$("$TMP_DIR/out9a3/app.bin")" = "22:11" ] || fail "ambig verify output wrong"
 echo "  cold build pre-records .fsum (warm #1 HIT + PION_SIG_VERIFY_DEMAND=1) & builtin-shadow/indirect/IIFE fail-closed (OK)"
+
+echo "=== fsum/hstat/osha [10/10]: Tier-2 lazy .fsig catches cross-file body-only const cycle ==="
+F10="$TMP_DIR/tier2_cycle_pkg"
+CAS10="$TMP_DIR/cas_tier2_cycle"
+mkdir -p "$F10" "$TMP_DIR/out10a" "$TMP_DIR/out10b" "$TMP_DIR/out10c"
+cat > "$F10/consts.pion" <<'PION'
+let K_A : Int = helper()
+PION
+cat > "$F10/helper.pion" <<'PION'
+fn helper() -> Int { 7 }
+pub fn main(w : World) -> Unit {
+  io_println(w, "t2=" + K_A.to_string())
+}
+PION
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10a/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10a" || { cat "$TMP_DIR/err10a" >&2; fail "tier2 cold failed"; }
+[ "$("$TMP_DIR/out10a/app.bin")" = "t2=7" ] || fail "tier2 cold wrong output"
+# Cold build writes lite .sig only (no .fsig yet).
+n_fsig10_cold=$(ls "$CAS10"/usig/*.fsig 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig10_cold" -eq 0 ] || fail "tier2 cold build eagerly wrote $n_fsig10_cold .fsig files"
+# Warm #1 escalates to Tier 2, materializes .fsig/.fsigh, and records fsum.
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10b/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* MISS ' "$TMP_DIR/err10b" || { cat "$TMP_DIR/err10b" >&2; fail "tier2 warm #1 want MISS"; }
+n_fsig10_w1=$(ls "$CAS10"/usig/*.fsig 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsig10_w1" -ge 1 ] || fail "tier2 warm #1 did not materialize .fsig"
+# Warm #2 hits fsum directly via .fsigh (and trace key matches the Tier-2 .fsum file).
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10c/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 failed"; }
+grep -q '^\[cas\] fsum=[^ ]* HIT ' "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 warm #2 want HIT"; }
+t2_fsum_base=$(basename "$(ls "$CAS10"/usig/*.fsum | head -n 1)" .fsum)
+t2_key16=$(printf '%s' "$t2_fsum_base" | cut -c1-16)
+grep -q "HIT key=$t2_key16" "$TMP_DIR/err10c" || { cat "$TMP_DIR/err10c" >&2; fail "tier2 HIT trace key mismatch (want $t2_key16)"; }
+# Crash-recovery: delete .fsigh while keeping .fsig -> next build self-heals .fsigh, build after that HITS.
+rm -f "$CAS10"/usig/*.fsigh
+mkdir -p "$TMP_DIR/out10h1" "$TMP_DIR/out10h2"
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h1/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 fsigh self-heal build failed"; }
+grep -q "MISS key=$t2_key16" "$TMP_DIR/err10h1" || { cat "$TMP_DIR/err10h1" >&2; fail "tier2 self-heal MISS trace key mismatch (want $t2_key16)"; }
+n_fsigh10_healed=$(ls "$CAS10"/usig/*.fsigh 2>/dev/null | wc -l | tr -d ' ')
+[ "$n_fsigh10_healed" -ge 1 ] || fail "tier2 did not self-heal missing .fsigh"
+env PION_CACHE_DIR="$CAS10" PION_CAS_TRACE=1 "$PIONC" build -o "$TMP_DIR/out10h2/app.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" 2>"$TMP_DIR/err10h2" || { cat "$TMP_DIR/err10h2" >&2; fail "tier2 post-heal build failed"; }
+grep -q "HIT key=$t2_key16" "$TMP_DIR/err10h2" || { cat "$TMP_DIR/err10h2" >&2; fail "tier2 post-heal did not HIT fsum ($t2_key16)"; }
+# Body-only edit in helper.pion introduces a const cycle (helper() -> K_A): must be caught!
+cat > "$F10/helper.pion" <<'PION'
+fn helper() -> Int { K_A }
+pub fn main(w : World) -> Unit {
+  io_println(w, "t2=" + K_A.to_string())
+}
+PION
+set +e
+env PION_CACHE_DIR="$CAS10" "$PIONC" build -o "$TMP_DIR/out10c/cyc.bin" \
+  "$F10/consts.pion" "$F10/helper.pion" > "$TMP_DIR/err10d" 2>&1
+rc10=$?
+set -e
+[ "$rc10" -ne 0 ] || fail "tier2 body-only const cycle edit unexpectedly succeeded"
+grep -q 'E_CONST_CYCLE' "$TMP_DIR/err10d" || fail "tier2 cycle edit missing E_CONST_CYCLE: $(cat "$TMP_DIR/err10d")"
+echo "  Tier-2 lazy .fsig: cold=0 .fsig -> warm#1 materialize -> warm#2 HIT -> body-only cycle caught (OK)"
 echo "[PASS] fsum_stat_cache"
