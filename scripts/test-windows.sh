@@ -567,7 +567,7 @@ fi
 # console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio; then the
 # std/proc app (exec_replace, spawn_detached, Stdio, pid_*, look_path) and
 # std/term under ConPTY, sequentially on the same CAS.
-bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" \
+bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" PION_TERM_E2E_PW_REPEAT=40 \
   sh -eu -c 'sh "$1/std/os/e2e/run_e2e.sh" "$2"; sh "$1/std/proc/e2e/run_e2e.sh" "$2"; sh "$1/std/term/e2e/run_e2e.sh" "$2"' \
   sh "$ROOT_DIR" "$PIONC"
 OS_PID="$BG_PID"

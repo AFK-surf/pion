@@ -8,6 +8,10 @@ import "os"
 import "proc"
 import "term"
 
+// Test hook (not part of the API): the next read_password gets a Ctrl+C
+// (POSIX: SIGINT) between its event check and its blocking read.
+extern "C" fn c_ctrl_in_password_read() -> Int = "pion_term_test_ctrl_in_password_read"
+
 fn check(cond : Bool, what : String) -> Unit {
   if !cond {
     panic("term e2e FAIL: " + what)
@@ -214,6 +218,13 @@ fn check_password(w : World) -> Unit {
   let _ = expect(w, s, "PW3-ERR=EOF")
   let _ = expect(w, s, "ECHO2?")
   send(w, s, "vis-two\r")
+  // Ctrl+C just after the read checked for one and before it blocks: the
+  // read must still end, and whatever woke it must not reach the next
+  // reader (LINE3 is exactly the line typed next).
+  let _ = expect(w, s, if os::is_windows() { "PW4-ERR=interrupted SIG=" } else { "PW4-ERR=interrupted SIG=2" })
+  let _ = expect(w, s, "ECHO3?")
+  send(w, s, "vis-three\r")
+  let _ = expect(w, s, "LINE3=" + hex("vis-three".to_bytes()) + "\n")
   let out = finish(w, s)
   check(!out.contains("s3cr"), "the password never reaches the terminal: " + out)
   check(between(out, "ECHO1?", "LINE1=").contains("vis-one"), "echo restored after Ctrl+C: " + out)
@@ -271,7 +282,19 @@ pub fn main(w : World) -> Int {
     check_size(w)
     check_raw(w)
     check_raw_shared(w)
-    check_password(w)
+    // PION_TERM_E2E_PW_REPEAT=N: the read_password session N times (stress).
+    let reps = match env_get(w, "PION_TERM_E2E_PW_REPEAT") {
+      Some(v) => match v.to_int() {
+        Some(n) => n
+        None => 1
+      }
+      None => 1
+    }
+    let mut r = 0
+    while r < reps || r == 0 {
+      check_password(w)
+      r = r + 1
+    }
     check_vt_color(w)
     io_println(w, "std_term_e2e ok")
     return 0
@@ -362,6 +385,16 @@ pub fn main(w : World) -> Int {
     }
     io_println(w, "ECHO2?")
     io_println(w, "LINE2=" + read_line_hex(w))
+    check(c_ctrl_in_password_read() == 0, "arm the Ctrl+C test hook")
+    match term::read_password(w, "") {
+      Ok(p) => io_println(w, "PW4-UNEXPECTED=" + hex(p.to_bytes()))
+      Err(e) => {
+        let sig = if os::is_windows() { os::terminated_signal(w) } else { os::wait_terminated(w, 10000) }
+        io_println(w, "PW4-ERR=" + (if e.contains("interrupted") { "interrupted" } else { e }) + " SIG=" + sig.to_string())
+      }
+    }
+    io_println(w, "ECHO3?")
+    io_println(w, "LINE3=" + read_line_hex(w))
     io_println(w, "CHILD-DONE")
     return 0
   }
