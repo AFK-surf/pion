@@ -7702,8 +7702,8 @@ fn drv_find_in_abs_path(world : World, bin_name : String) -> String {
   if path_env.length() == 0 {
     return ""
   }
-  let win = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
-  let sep = if win || drv_find_substr(path_env, ";", 0) >= 0 { 59 } else { 58 }
+  let win = c_cli_is_windows() != 0
+  let sep = if win { 59 } else { 58 }
   let dirs = drv_split_char(path_env, sep)
   let mut i = 0
   while i < dirs.length() {
@@ -15687,18 +15687,22 @@ fn drv_find_in_path(world : World, bin_name : String) -> String {
   if path_env.length() == 0 {
     return ""
   }
-  let is_win = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
-  let sep = if is_win || drv_find_substr(path_env, ";", 0) >= 0 {
-    59
-  } else {
-    58
-  }
+  let is_win = c_cli_is_windows() != 0
+  let sep = if is_win { 59 } else { 58 }
   let dirs = drv_split_char(path_env, sep)
   let mut i = 0
   while i < dirs.length() {
-    let d = dirs[i]
+    let raw_d = dirs[i]
+    let d = if is_win &&
+      raw_d.length() >= 2 &&
+      str_code_at(raw_d, 0) == 34 &&
+      str_code_at(raw_d, raw_d.length() - 1) == 34 {
+      slice_str(raw_d, 1, raw_d.length() - 1)
+    } else {
+      raw_d
+    }
     let cand = if d.length() > 0 {
-      drv_join_path(d, bin_name)
+      drv_join_native_child(is_win, d, bin_name)
     } else if !is_win {
       bin_name
     } else {
@@ -24051,11 +24055,7 @@ fn drv_wasm_opt_path_candidates(
   if path_env.length() == 0 {
     return out
   }
-  let sep = if is_win || drv_find_substr(path_env, ";", 0) >= 0 {
-    59
-  } else {
-    58
-  }
+  let sep = if is_win { 59 } else { 58 }
   let target_name = if is_win &&
     !drv_ends_with(bin_name, ".exe") &&
     !drv_ends_with(bin_name, ".EXE") {
@@ -24068,7 +24068,7 @@ fn drv_wasm_opt_path_candidates(
   while i < dirs.length() {
     let d = dirs[i]
     if d.length() > 0 {
-      out.push(drv_join_path(d, target_name))
+      out.push(drv_join_native_child(is_win, d, target_name))
     }
     i = i + 1
   }
@@ -30135,17 +30135,18 @@ fn drv_collect_toolchain_inputs(
     if bin.length() == 0 {
       return
     }
-    let has_sep = drv_find_substr(bin, "/", 0) >= 0 || drv_find_substr(bin, "\\", 0) >= 0
+    let is_win = c_cli_is_windows() != 0
+    let has_sep = drv_find_substr(bin, "/", 0) >= 0 || (is_win && drv_find_substr(bin, "\\", 0) >= 0)
     if has_sep {
       if drv_lstat_kind(bin) != 0 {
         out.push(bin)
       }
-      if c_cli_is_windows() != 0 &&
+      if is_win &&
         !drv_ends_with(drv_ascii_lower(bin), ".exe") &&
         drv_lstat_kind(bin + ".exe") != 0 {
         out.push(bin + ".exe")
       }
-    } else if c_cli_is_windows() != 0 && !drv_ends_with(drv_ascii_lower(bin), ".exe") {
+    } else if is_win && !drv_ends_with(drv_ascii_lower(bin), ".exe") {
       let resolved_exe = drv_find_in_path(world, bin + ".exe")
       if resolved_exe.length() > 0 {
         out.push(resolved_exe)
@@ -30333,9 +30334,27 @@ fn drv_publish_test_norun_out(
   match published {
     Err(e) => Err(e)
     Ok(final_path) => {
+      let reported = if final_path.length() > 0 &&
+        (str_code_at(final_path, 0) == 47 || drv_is_drive_abs(final_path)) {
+        final_path
+      } else {
+        let abs = match drv_canon_out_path(world, final_path) {
+          Ok(cp) => cp
+          Err(_) => drv_abs_path(world, final_path)
+        }
+        if abs.length() > 0 &&
+          (str_code_at(abs, 0) == 47 ||
+            drv_is_drive_abs(abs) ||
+            drv_find_substr(abs, "/", 0) >= 0 ||
+            (c_cli_is_windows() != 0 && drv_find_substr(abs, "\\", 0) >= 0)) {
+          abs
+        } else {
+          "./" + abs
+        }
+      }
       built[0] = DrvTestBuiltBin::{
         pkg: built[0].pkg,
-        binary: final_path,
+        binary: reported,
         tests: built[0].tests,
         selected: built[0].selected,
       }

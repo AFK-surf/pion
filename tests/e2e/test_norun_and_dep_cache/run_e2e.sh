@@ -2090,4 +2090,41 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   "$R21_UNUSED" 0
 fi
 
+# R22-1: POSIX PATH containing a literal semicolon in a directory name (`tool;chain`) must still
+# split strictly on `:` so the selected CC driver stays protected against `-o` overwrite.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  R22_SEMI_DIR="$TMP/r22_tool;chain"
+  mkdir -p "$R22_SEMI_DIR"
+  REAL_CC="$(command -v cc)"
+  R22_SEMI_CC="$R22_SEMI_DIR/r22-review-cc"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_CC" > "$R22_SEMI_CC"
+  chmod 0755 "$R22_SEMI_CC"
+  cp "$R22_SEMI_CC" "$TMP/r22_semi_cc.orig"
+  if PATH="$R22_SEMI_DIR:$PATH" CC="r22-review-cc" PION_CACHE_DIR="$TMP/cas_r22_semi" \
+    "$PIONC" test --no-run --json -o "$R22_SEMI_CC" "$R19_PURE" > "$TMP/r22_semi_err.json" 2>&1; then
+    echo "FAIL: test --no-run -o unexpectedly overwrote CC in POSIX PATH dir containing semicolon" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/r22_semi_cc.orig" "$R22_SEMI_CC"
+fi
+
+# R22-2: Relative bare `-o r22-suite` and `-o ./r22-suite` must report a directly-executable
+# `"binary"` in `--json` so `<binary> <idx>` works without ENOENT.
+R22_REL_DIR="$TMP/r22_rel_cwd"
+mkdir -p "$R22_REL_DIR"
+(
+  cd "$R22_REL_DIR"
+  PION_CACHE_DIR="$TMP/cas_r22_rel" "$PIONC" test --no-run --json -o r22-suite "$R19_PURE" > "$TMP/r22_rel1.json"
+  PION_CACHE_DIR="$TMP/cas_r22_rel" "$PIONC" test --no-run --json -o ./r22-suite-dot "$R19_PURE" > "$TMP/r22_rel2.json"
+)
+python3 - "$TMP/r22_rel1.json" "$TMP/r22_rel2.json" "$R22_REL_DIR" <<'PYEOF'
+import json, os, subprocess, sys
+for jpath in (sys.argv[1], sys.argv[2]):
+    d = json.load(open(jpath))
+    assert d["ok"] is True, d
+    b = d["binaries"][0]["binary"]
+    assert os.path.isabs(b), f"expected absolute binary path, got {b!r}"
+    assert subprocess.run([b, "0"], cwd=sys.argv[3]).returncode == 0
+PYEOF
+
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
