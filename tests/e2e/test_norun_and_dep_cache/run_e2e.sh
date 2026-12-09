@@ -2127,4 +2127,44 @@ for jpath in (sys.argv[1], sys.argv[2]):
     assert subprocess.run([b, "0"], cwd=sys.argv[3]).returncode == 0
 PYEOF
 
+# R23-1 + R23-2: Relative PION_CACHE_DIR (no -o), relative PION_WASM_RT, and POSIX literal
+# filename `'C:\suite'` must all emit host-absolute manifest paths that execute from another cwd.
+R23_ROOT="$TMP/r23_root"
+R23_WORKER="$TMP/r23_worker"
+mkdir -p "$R23_ROOT" "$R23_WORKER"
+cp "$R19_WASM_RT" "$R23_ROOT/runner.mjs"
+(
+  cd "$R23_ROOT"
+  PION_CACHE_DIR="rel_native_cas" "$PIONC" test --no-run --json "$R19_PURE" > "$TMP/r23_rel_nat.json"
+  PION_CACHE_DIR="rel_wasm_cas" PION_WASM_RT="runner.mjs" "$PIONC" test --target wasm32 --no-run --json "$R19_PURE" > "$TMP/r23_rel_wasm.json"
+)
+python3 - "$TMP/r23_rel_nat.json" "$TMP/r23_rel_wasm.json" "$R23_WORKER" <<'PYEOF'
+import json, os, subprocess, sys
+dn = json.load(open(sys.argv[1]))
+assert dn["ok"] is True, dn
+bn = dn["binaries"][0]["binary"]
+assert os.path.isabs(bn), f"expected abs native CAS binary, got {bn!r}"
+assert subprocess.run([bn, "0"], cwd=sys.argv[3]).returncode == 0
+dw = json.load(open(sys.argv[2]))
+assert dw["ok"] is True, dw
+bw = dw["binaries"][0]["binary"]
+rw = dw["wasm_rt"]
+assert os.path.isabs(bw), f"expected abs wasm CAS binary, got {bw!r}"
+assert os.path.isabs(rw), f"expected abs wasm_rt, got {rw!r}"
+PYEOF
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  (
+    cd "$R23_ROOT"
+    PION_CACHE_DIR="$TMP/cas_r23_drv" "$PIONC" test --no-run --json -o 'C:\suite' "$R19_PURE" > "$TMP/r23_posix_drv.json"
+  )
+  python3 - "$TMP/r23_posix_drv.json" "$R23_WORKER" <<'PYEOF'
+import json, os, subprocess, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True, d
+b = d["binaries"][0]["binary"]
+assert os.path.isabs(b), f"expected abs path for POSIX C:\\suite, got {b!r}"
+assert subprocess.run([b, "0"], cwd=sys.argv[2]).returncode == 0
+PYEOF
+fi
+
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"

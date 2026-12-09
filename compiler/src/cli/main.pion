@@ -30281,6 +30281,43 @@ fn drv_check_test_norun_out_overlap(
 }
 
 ///|
+fn drv_is_host_abs_path(p : String) -> Bool {
+  if p.length() == 0 {
+    return false
+  }
+  if c_cli_is_windows() != 0 {
+    drv_is_drive_abs(p) ||
+      (p.length() >= 2 &&
+        ((str_code_at(p, 0) == 92 && str_code_at(p, 1) == 92) ||
+          (str_code_at(p, 0) == 47 && str_code_at(p, 1) == 47)))
+  } else {
+    str_code_at(p, 0) == 47
+  }
+}
+
+///|
+fn drv_manifest_abs_path(world : World, p : String) -> String {
+  if p.length() == 0 || drv_is_host_abs_path(p) {
+    return p
+  }
+  match drv_canon_out_path(world, p) {
+    Ok(cp) => cp
+    Err(_) => {
+      let cwd = drv_cwd(world)
+      let is_win = c_cli_is_windows() != 0
+      if cwd.length() > 0 && drv_is_host_abs_path(cwd) {
+        drv_join_native_child(is_win, cwd, p)
+      } else if drv_find_substr(p, "/", 0) >= 0 ||
+        (is_win && drv_find_substr(p, "\\", 0) >= 0) {
+        p
+      } else {
+        "./" + p
+      }
+    }
+  }
+}
+
+///|
 fn drv_publish_test_norun_out(
   world : World,
   built : Array[DrvTestBuiltBin],
@@ -30334,27 +30371,9 @@ fn drv_publish_test_norun_out(
   match published {
     Err(e) => Err(e)
     Ok(final_path) => {
-      let reported = if final_path.length() > 0 &&
-        (str_code_at(final_path, 0) == 47 || drv_is_drive_abs(final_path)) {
-        final_path
-      } else {
-        let abs = match drv_canon_out_path(world, final_path) {
-          Ok(cp) => cp
-          Err(_) => drv_abs_path(world, final_path)
-        }
-        if abs.length() > 0 &&
-          (str_code_at(abs, 0) == 47 ||
-            drv_is_drive_abs(abs) ||
-            drv_find_substr(abs, "/", 0) >= 0 ||
-            (c_cli_is_windows() != 0 && drv_find_substr(abs, "\\", 0) >= 0)) {
-          abs
-        } else {
-          "./" + abs
-        }
-      }
       built[0] = DrvTestBuiltBin::{
         pkg: built[0].pkg,
-        binary: reported,
+        binary: drv_manifest_abs_path(world, final_path),
         tests: built[0].tests,
         selected: built[0].selected,
       }
@@ -31315,7 +31334,7 @@ fn drv_exec_test_jobs(
       if !build_failed[nj] && bins[nj].length() > 0 {
         out_bins.push(DrvTestBuiltBin::{
           pkg: jobs_list[nj].label,
-          binary: bins[nj],
+          binary: drv_manifest_abs_path(world, bins[nj]),
           tests: jobs_list[nj].names,
           selected: jobs_list[nj].run_idx,
         })
@@ -33545,7 +33564,7 @@ fn drv_exec_wasm_test_units(
   if no_run {
     out_bins.push(DrvTestBuiltBin::{
       pkg: label,
-      binary: active_wasm_path,
+      binary: drv_manifest_abs_path(world, active_wasm_path),
       tests: tnames,
       selected: run_idx,
     })
@@ -35313,7 +35332,7 @@ fn drv_validate_test_pkg_filters(
 fn drv_resolve_existing_wasm_rt(world : World) -> String {
   let p = drv_resolve_wasm_rt(world)
   if p.length() > 0 && fs_exists(world, p) && !fs_is_dir(world, p) {
-    p
+    drv_manifest_abs_path(world, p)
   } else {
     ""
   }
