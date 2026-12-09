@@ -25,6 +25,8 @@ extern void pion_simd_over_solid_rgba8(void *dst, int32_t d_off, int32_t n, uint
 extern void pion_simd_over_rgba8(void *dst, int32_t d_off, void *src, int32_t s_off, int32_t n);
 extern void pion_simd_over_solid_mask_rgba8(void *dst, int32_t d_off, void *mask, int32_t m_off, int32_t n, uint32_t rgba);
 extern void pion_simd_over_mask_rgba8(void *dst, int32_t d_off, void *src, int32_t s_off, void *mask, int32_t m_off, int32_t n);
+extern int32_t pion_simd_strip_line4(void *loc, void *acc, void *lines, int32_t line_off, float tile_left_x, float tile_top_y);
+extern void pion_simd_strip_flush16(void *loc, void *out, int32_t out_off, void *acc, int32_t even_odd, int32_t aliasing, int32_t reset_loc);
 
 static int g_oob_armed = 0;
 static int g_panic_armed = 0;
@@ -131,7 +133,7 @@ static void ref_over_mask(uint8_t *dst, const uint8_t *src, const uint8_t *mask,
     }
 }
 
-static PionArray make_arr(uint8_t *buf, int64_t len, int32_t stride) {
+static PionArray make_arr(void *buf, int64_t len, int32_t stride) {
     PionArray a;
     a.len = len;
     a.cap = len;
@@ -174,6 +176,76 @@ static void run_oob_case(int id) {
         case 18: g_exp_idx = 65; g_exp_len = 64; pion_simd_fill_rgba8_bytes(&bd, 65, 0, 0u); break;
         case 19: g_exp_idx = 68; g_exp_len = 64; pion_simd_fill_rgba8_bytes(&bd, 4, 16, 0u); break;
         case 20: g_oob_armed = 0; g_panic_armed = 1; pion_simd_fill_rgba8_bytes(&bd_ro, 0, 0, 0u); break;
+        case 21: {
+            float acc_b[4] = {0}, lines_b[8] = {0};
+            PionArray a_acc = make_arr(acc_b, 4, 4), a_lines = make_arr(lines_b, 8, 4);
+            g_exp_idx = 16; g_exp_len = 0;
+            (void)pion_simd_strip_line4(NULL, &a_acc, &a_lines, 0, 0.0f, 0.0f);
+            break;
+        }
+        case 22: {
+            float loc_b[16] = {0}, acc_b[4] = {0}, lines_b[8] = {0};
+            PionArray a_loc = make_arr(loc_b, 15, 4), a_acc = make_arr(acc_b, 4, 4), a_lines = make_arr(lines_b, 8, 4);
+            g_exp_idx = 16; g_exp_len = 15;
+            (void)pion_simd_strip_line4(&a_loc, &a_acc, &a_lines, 0, 0.0f, 0.0f);
+            break;
+        }
+        case 23: {
+            float loc_b[16] = {0}, acc_b[4] = {0}, lines_b[8] = {0};
+            PionArray a_loc = make_arr(loc_b, 16, 4), a_acc = make_arr(acc_b, 3, 4), a_lines = make_arr(lines_b, 8, 4);
+            g_exp_idx = 4; g_exp_len = 3;
+            (void)pion_simd_strip_line4(&a_loc, &a_acc, &a_lines, 0, 0.0f, 0.0f);
+            break;
+        }
+        case 24: {
+            float loc_b[16] = {0}, acc_b[4] = {0}, lines_b[8] = {0};
+            PionArray a_loc = make_arr(loc_b, 16, 4), a_acc = make_arr(acc_b, 4, 4), a_lines = make_arr(lines_b, 8, 4);
+            g_exp_idx = 3; g_exp_len = 8;
+            (void)pion_simd_strip_line4(&a_loc, &a_acc, &a_lines, -1, 0.0f, 0.0f);
+            break;
+        }
+        case 25: {
+            float loc_b[16] = {0}, acc_b[4] = {0}, lines_b[8] = {0};
+            PionArray a_loc = make_arr(loc_b, 16, 4), a_acc = make_arr(acc_b, 4, 4), a_lines = make_arr(lines_b, 8, 4);
+            g_exp_idx = 9; g_exp_len = 8;
+            (void)pion_simd_strip_line4(&a_loc, &a_acc, &a_lines, 5, 0.0f, 0.0f);
+            break;
+        }
+        case 26: {
+            float acc_b[4] = {0}, lines_b[8] = {0};
+            PionArray a_acc = make_arr(acc_b, 4, 4), a_lines = make_arr(lines_b, 8, 4);
+            g_exp_idx = -1; g_exp_len = 64;
+            (void)pion_simd_strip_line4(&ad, &a_acc, &a_lines, 0, 0.0f, 0.0f);
+            break;
+        }
+        case 27: {
+            float loc_b[16] = {0}, acc_b[4] = {0};
+            PionArray a_loc = make_arr(loc_b, 15, 4), a_acc = make_arr(acc_b, 4, 4);
+            g_exp_idx = 16; g_exp_len = 15;
+            pion_simd_strip_flush16(&a_loc, &ad, 0, &a_acc, 0, -1, 0);
+            break;
+        }
+        case 28: {
+            float loc_b[16] = {0}, acc_b[4] = {0};
+            PionArray a_loc = make_arr(loc_b, 16, 4), a_acc = make_arr(acc_b, 4, 4);
+            g_exp_idx = 65; g_exp_len = 64;
+            pion_simd_strip_flush16(&a_loc, &ad, 49, &a_acc, 0, -1, 0);
+            break;
+        }
+        case 29: {
+            float loc_b[16] = {0}, acc_b[4] = {0};
+            PionArray a_loc = make_arr(loc_b, 16, 4), a_acc = make_arr(acc_b, 3, 4);
+            g_exp_idx = 4; g_exp_len = 3;
+            pion_simd_strip_flush16(&a_loc, &ad, 0, &a_acc, 0, -1, 1);
+            break;
+        }
+        case 30: {
+            float loc_b[16] = {0}, acc_b[4] = {0};
+            PionArray a_loc = make_arr(loc_b, 16, 4), a_acc = make_arr(acc_b, 4, 4);
+            g_exp_idx = -1; g_exp_len = 64;
+            pion_simd_strip_flush16(&a_loc, &bad_stride, 0, &a_acc, 0, -1, 0);
+            break;
+        }
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -395,6 +467,303 @@ static void test_simd_p75b_no_fma_golden(void) {
     for (int32_t r = 0; r < rows; r++) assert(f32_bits(po[r]) == 0u);
 }
 
+static float ref_strip_wmin(float a, float b) {
+    if (a != a || b != b) return a + b;
+    if (a == 0.0f && b == 0.0f) {
+        uint32_t br = f32_bits(a) | f32_bits(b);
+        float r;
+        memcpy(&r, &br, 4);
+        return r;
+    }
+    return a < b ? a : b;
+}
+
+static float ref_strip_wmax(float a, float b) {
+    if (a != a || b != b) return a + b;
+    if (a == 0.0f && b == 0.0f) {
+        uint32_t br = f32_bits(a) & f32_bits(b);
+        float r;
+        memcpy(&r, &br, 4);
+        return r;
+    }
+    return a > b ? a : b;
+}
+
+static float ref_strip_vmax_precise(float a, float b) {
+    if (b != b) return a;
+    return (b < a) ? a : b;
+}
+
+static float ref_strip_fabs(float x) {
+    uint32_t bits = f32_bits(x) & 0x7fffffffu;
+    float r;
+    memcpy(&r, &bits, 4);
+    return r;
+}
+
+static float ref_strip_floor(float x) {
+    float ax = ref_strip_fabs(x);
+    if (!(ax < 8388608.0f)) return x;
+    int32_t t = (int32_t)x;
+    float ft = (float)t;
+    if (ft > x) ft -= 1.0f;
+    if (ft == 0.0f && (f32_bits(x) & 0x80000000u)) return -0.0f;
+    return ft;
+}
+
+static int32_t ref_strip_line4(
+    float *loc16, float *acc4, const float *line, float tile_left_x, float tile_top_y) {
+    float p0_x = line[0] - tile_left_x;
+    float p0_y = line[1] - tile_top_y;
+    float p1_x = line[2] - tile_left_x;
+    float p1_y = line[3] - tile_top_y;
+    if (p0_y == p1_y) return 0;
+    float dyy = p0_y - p1_y;
+    uint32_t db = f32_bits(dyy);
+    int dyy_nan = (dyy != dyy);
+    float sign = dyy_nan ? dyy : ((db & 0x80000000u) ? -1.0f : 1.0f);
+    int32_t dir = dyy_nan ? 0 : ((db & 0x80000000u) ? -1 : 1);
+    float top_x = p1_x, top_y = p1_y, bot_x = p0_x, bot_y = p0_y;
+    if (p0_y < p1_y) {
+        top_x = p0_x; top_y = p0_y;
+        bot_x = p1_x; bot_y = p1_y;
+    }
+    float y_slope = (bot_y - top_y) / (bot_x - top_x);
+    float x_slope = 1.0f / y_slope;
+    float base_yx = top_y * (-x_slope) + top_x;
+    float ys[5];
+    for (int c = 0; c < 5; c++) ys[c] = ((float)c - top_x) * y_slope + top_y;
+    float ymin[4], ymax[4], acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int r = 0; r < 4; r++) {
+        ymin[r] = ref_strip_wmax(top_y, (float)r);
+        ymax[r] = ref_strip_wmin(bot_y, (float)(r + 1));
+    }
+    for (int col = 0; col < 4; col++) {
+        float ly = ys[col], ry = ys[col + 1], px_rx = (float)(col + 1);
+        for (int r = 0; r < 4; r++) {
+            float l = ref_strip_wmin(ref_strip_vmax_precise(ly, ymin[r]), ymax[r]);
+            float rv = ref_strip_wmin(ref_strip_vmax_precise(ry, ymin[r]), ymax[r]);
+            float h = ref_strip_fabs(rv - l);
+            float xr = rv * x_slope + base_yx;
+            float xl = l * x_slope + base_yx;
+            float a = h * (((xr + xl) * (-0.5f)) + px_rx);
+            loc16[col * 4 + r] = loc16[col * 4 + r] + (a * sign + acc[r]);
+            acc[r] = h * sign + acc[r];
+        }
+    }
+    for (int r = 0; r < 4; r++) acc4[r] = acc4[r] + acc[r];
+    return dir;
+}
+
+static void ref_strip_flush16(
+    float *loc16, uint8_t *out16, const float *acc4,
+    int32_t even_odd, int32_t aliasing, int32_t reset_loc) {
+    float saved[4] = {0};
+    if (reset_loc) memcpy(saved, acc4, sizeof(saved));
+    for (int i = 0; i < 16; i++) {
+        float a = loc16[i], m;
+        if (!even_odd) {
+            m = ref_strip_fabs(a) * 255.0f + 0.5f;
+        } else {
+            float im = ref_strip_floor(a * 0.5f + 0.5f);
+            m = 255.0f * ref_strip_fabs((-2.0f) * im + a) + 0.5f;
+        }
+        int32_t v = (m != m) ? 0 : (m >= 255.0f ? 255 : (m <= 0.0f ? 0 : (int32_t)m));
+        out16[i] = (aliasing < 0) ? (uint8_t)v : ((v >= aliasing) ? 255u : 0u);
+    }
+    if (reset_loc) {
+        for (int c = 0; c < 4; c++) memcpy(loc16 + c * 4, saved, sizeof(saved));
+    }
+}
+
+static void assert_f32_eq_exact(float got, float ref, const char *ctx, int idx) {
+    if (got != got && ref != ref) return;
+    if (f32_bits(got) != f32_bits(ref)) {
+        fprintf(stderr, "FAIL %s[%d]: got=%g (0x%08x) ref=%g (0x%08x)\n",
+                ctx, idx, (double)got, f32_bits(got), (double)ref, f32_bits(ref));
+        abort();
+    }
+}
+
+static float f32_from_bits(uint32_t u) {
+    float v = 0.0f;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+static void test_simd_strip4_parity(void) {
+    float pos_inf = f32_from_bits(0x7F800000u);
+    float neg_inf = f32_from_bits(0xFF800000u);
+    float qnan = f32_from_bits(0x7FC00000u);
+    float neg_qnan = f32_from_bits(0xFFC00000u);
+    float edge_lines[][6] = {
+        /* Horizontal (p0_y == p1_y), including -0.0 == +0.0 and +Inf == +Inf */
+        { 0.0f, 1.5f, 4.0f, 1.5f, 0.0f, 0.0f },
+        { 0.0f, -0.0f, 3.0f, 0.0f, 0.0f, 0.0f },
+        { 1.0f, pos_inf, 2.0f, pos_inf, 0.0f, 0.0f },
+        /* Exact integer-column vertical lines (trigger 0.0f * +Inf = NaN in ys[col]) */
+        { 0.0f, 0.25f, 0.0f, 3.75f, 0.0f, 0.0f },
+        { 1.0f, 3.75f, 1.0f, 0.25f, 0.0f, 0.0f },
+        { 2.0f, -1.0f, 2.0f, 5.0f, 0.0f, 0.0f },
+        { 3.0f, 4.0f, 3.0f, 0.0f, 0.0f, 0.0f },
+        { 4.0f, 0.5f, 4.0f, 3.5f, 0.0f, 0.0f },
+        /* Fractional vertical lines & off-tile lines */
+        { 1.375f, 0.1f, 1.375f, 3.9f, 0.0f, 0.0f },
+        { -2.5f, 0.0f, -2.5f, 4.0f, 0.0f, 0.0f },
+        { 6.25f, 4.0f, 6.25f, 0.0f, 0.0f, 0.0f },
+        /* Diagonals crossing tile boundaries, negative origins, steep/shallow */
+        { 10.25f, 20.125f, 13.75f, 23.875f, 10.0f, 20.0f },
+        { 13.75f, 23.875f, 10.25f, 20.125f, 10.0f, 20.0f },
+        { -5.3f, -1.7f, 2.9f, 5.4f, -4.0f, 0.0f },
+        { 0.001f, 0.0f, 3.999f, 0.002f, 0.0f, 0.0f },
+        { 2.0f, -100.0f, 2.0001f, 100.0f, 0.0f, 0.0f },
+        /* Extreme finite off-tile lines (must keep existing loc without 0.0f * Inf -> NaN) */
+        { f32_from_bits(0x7f400000u), -f32_from_bits(0x71c00000u), f32_from_bits(0x7f000000u), -f32_from_bits(0x71800000u), 0.0f, 0.0f },
+        { f32_from_bits(0x7f7fffffu), 0.0f, 2.0f, 3.0f, 0.0f, 0.0f },
+        /* Non-finite endpoints */
+        { 1.0f, qnan, 2.0f, 3.0f, 0.0f, 0.0f },
+        { 1.0f, 0.0f, qnan, 3.0f, 0.0f, 0.0f },
+        { 1.0f, neg_inf, 2.0f, pos_inf, 0.0f, 0.0f },
+    };
+
+    /* Isolated single-line bit-exact parity for every edge case. */
+    for (size_t i = 0; i < sizeof(edge_lines) / sizeof(edge_lines[0]); i++) {
+        float loc_g[16], loc_r[16], acc_g[4], acc_r[4], lines_b[12];
+        for (int k = 0; k < 16; k++) loc_g[k] = loc_r[k] = (float)(k - 7) * 0.125f;
+        for (int k = 0; k < 4; k++) acc_g[k] = acc_r[k] = (float)(k - 1) * 0.25f;
+        memset(lines_b, 0, sizeof(lines_b));
+        int off = (int)(i % 3) * 4;
+        memcpy(lines_b + off, edge_lines[i], 4 * sizeof(float));
+        PionArray a_loc = make_arr(loc_g, 16, 4);
+        PionArray a_acc = make_arr(acc_g, 4, 4);
+        PionArray a_lines = make_arr(lines_b, 12, 4);
+        int32_t dg = pion_simd_strip_line4(&a_loc, &a_acc, &a_lines, off, edge_lines[i][4], edge_lines[i][5]);
+        int32_t dr = ref_strip_line4(loc_r, acc_r, lines_b + off, edge_lines[i][4], edge_lines[i][5]);
+        assert(dg == dr);
+        for (int k = 0; k < 16; k++) assert_f32_eq_exact(loc_g[k], loc_r[k], "edge_loc", k);
+        for (int k = 0; k < 4; k++) assert_f32_eq_exact(acc_g[k], acc_r[k], "edge_acc", k);
+    }
+
+    /* Shallow line with x_slope = +Inf matching vello_common 0.3.0 / strip_accum_line_nonfinite:
+     * base_yx = 0 * (-Inf) = NaN, so all 16/16 loc lanes become NaN and flush to alpha=0. */
+    {
+        float loc_f[16], acc_f[4] = {0}, l_sh[4] = { 0.0f, 0.0f, 4.0f, f32_from_bits(0x00800000u) };
+        uint8_t out_f[16] = {0};
+        for (int k = 0; k < 16; k++) loc_f[k] = 0.5f;
+        PionArray al = make_arr(loc_f, 16, 4), aa = make_arr(acc_f, 4, 4);
+        PionArray alin = make_arr(l_sh, 4, 4), ao = make_arr(out_f, 16, 1);
+        assert(pion_simd_strip_line4(&al, &aa, &alin, 0, 0.0f, 0.0f) == -1);
+        pion_simd_strip_flush16(&al, &ao, 0, &aa, 0, -1, 0);
+        for (int k = 0; k < 16; k++) {
+            assert(loc_f[k] != loc_f[k]);
+            assert(out_f[k] == 0u);
+        }
+    }
+
+    /* NaN x with finite y difference still returns dir from (p0_y - p1_y);
+     * NaN coverage saturates to pre-threshold v=0, so aliasing==0 yields 255. */
+    {
+        float loc_f[16] = {0}, acc_f[4] = {0}, l_nan[4] = { f32_from_bits(0x7fc01234u), 0.0f, 2.0f, 3.0f };
+        uint8_t out_f[16] = {0};
+        PionArray al = make_arr(loc_f, 16, 4), aa = make_arr(acc_f, 4, 4);
+        PionArray alin = make_arr(l_nan, 4, 4), ao = make_arr(out_f, 16, 1);
+        assert(pion_simd_strip_line4(&al, &aa, &alin, 0, 0.0f, 0.0f) == -1);
+        loc_f[0] = f32_from_bits(0x7fc01234u);
+        pion_simd_strip_flush16(&al, &ao, 0, &aa, 0, 0, 0);
+        assert(out_f[0] == 255u);
+    }
+
+    /* Sequential accumulation of 500 pseudo-random lines + aliasing cases. */
+    uint32_t seed = 0x51A7F010u;
+    float loc_g[16] = {0}, loc_r[16] = {0}, acc_g[4] = {0}, acc_r[4] = {0};
+    PionArray a_loc = make_arr(loc_g, 16, 4);
+    PionArray a_acc = make_arr(acc_g, 4, 4);
+    for (int step = 0; step < 500; step++) {
+        float l4[4];
+        for (int k = 0; k < 4; k++) {
+            int32_t rv = (int32_t)(rng_next(&seed) % 1000u) - 300;
+            l4[k] = (float)rv * 0.01f;
+        }
+        float tx = (float)((int32_t)(rng_next(&seed) % 10u) - 5);
+        float ty = (float)((int32_t)(rng_next(&seed) % 10u) - 5);
+        PionArray a_lines = make_arr(l4, 4, 4);
+        int32_t dg = pion_simd_strip_line4(&a_loc, &a_acc, &a_lines, 0, tx, ty);
+        int32_t dr = ref_strip_line4(loc_r, acc_r, l4, tx, ty);
+        assert(dg == dr);
+        for (int k = 0; k < 16; k++) assert_f32_eq_exact(loc_g[k], loc_r[k], "rand_loc", k);
+        for (int k = 0; k < 4; k++) assert_f32_eq_exact(acc_g[k], acc_r[k], "rand_acc", k);
+    }
+
+    /* Aliasing: loc == acc AND lines == loc. */
+    {
+        float ag[16], ar[16];
+        for (int k = 0; k < 16; k++) ag[k] = ar[k] = (float)(k % 5) * 0.75f;
+        PionArray a_alias = make_arr(ag, 16, 4);
+        int32_t dg = pion_simd_strip_line4(&a_alias, &a_alias, &a_alias, 4, 0.0f, 0.0f);
+        int32_t dr = ref_strip_line4(ar, ar, ar + 4, 0.0f, 0.0f);
+        assert(dg == dr);
+        for (int k = 0; k < 16; k++) assert_f32_eq_exact(ag[k], ar[k], "alias_line4", k);
+    }
+
+    /* Flush16 exhaustive matrix: extreme float values, even_odd, aliasing, reset_loc, out_off, aliasing loc==acc. */
+    float flush_vecs[2][16] = {
+        {
+            0.0f, -0.0f, 0.5f, -0.5f,
+            1.0f, -1.0f, 1.5f, -1.5f,
+            2.0f, -2.0f, 2.5f, -2.5f,
+            1e-7f, -1e-7f, 0.9999999f, -0.9999999f
+        },
+        {
+            1e7f, -1e7f, 8388607.5f, -8388607.5f,
+            8388608.0f, -8388608.0f, 1e20f, -1e20f,
+            pos_inf, neg_inf, qnan, neg_qnan,
+            0.0019607844f, 0.9980392f, 3.0019608f, -3.5019608f
+        }
+    };
+    const int32_t aliasings[] = { -1, 0, 1, 127, 128, 255, 256 };
+    const int32_t offs[] = { 0, 1, 3, 16 };
+    float reset_acc[4] = { 0.25f, -0.5f, 1.0f, -0.0f };
+    PionArray a_racc = make_arr(reset_acc, 4, 4);
+    PionArray a_empty_f = make_arr(NULL, 0, 4);
+
+    for (int vi = 0; vi < 2; vi++) {
+        for (int eo = 0; eo <= 1; eo++) {
+            for (size_t ai = 0; ai < sizeof(aliasings) / sizeof(aliasings[0]); ai++) {
+                for (int rl = 0; rl <= 1; rl++) {
+                    for (size_t oi = 0; oi < sizeof(offs) / sizeof(offs[0]); oi++) {
+                        float lg[16], lr[16];
+                        uint8_t og[48], or_b[48];
+                        memcpy(lg, flush_vecs[vi], sizeof(lg));
+                        memcpy(lr, flush_vecs[vi], sizeof(lr));
+                        memset(og, 0xA5, sizeof(og));
+                        memset(or_b, 0xA5, sizeof(or_b));
+                        PionArray al = make_arr(lg, 16, 4);
+                        PionArray ao = make_arr(og, 48, 1);
+                        PionArray *acc_arg = rl ? &a_racc : &a_empty_f;
+                        pion_simd_strip_flush16(&al, &ao, offs[oi], acc_arg, eo, aliasings[ai], rl);
+                        ref_strip_flush16(lr, or_b + offs[oi], reset_acc, eo, aliasings[ai], rl);
+                        assert(memcmp(og, or_b, sizeof(og)) == 0);
+                        for (int k = 0; k < 16; k++) assert_f32_eq_exact(lg[k], lr[k], "flush_loc", k);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Flush16 with loc == acc and reset_loc == 1. */
+    {
+        float lg[16], lr[16];
+        uint8_t og[16], or_b[16];
+        for (int k = 0; k < 16; k++) lg[k] = lr[k] = (float)(k - 5) * 0.2f;
+        PionArray al = make_arr(lg, 16, 4);
+        PionArray ao = make_arr(og, 16, 1);
+        pion_simd_strip_flush16(&al, &ao, 0, &al, 1, -1, 1);
+        ref_strip_flush16(lr, or_b, lr, 1, -1, 1);
+        assert(memcmp(og, or_b, 16) == 0);
+        for (int k = 0; k < 16; k++) assert_f32_eq_exact(lg[k], lr[k], "flush_alias", k);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--oob") == 0) {
         run_oob_case(atoi(argv[2]));
@@ -494,11 +863,12 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 20; id++) {
+    for (int id = 1; id <= 30; id++) {
         check_oob_case(argv[0], id);
     }
 
     test_simd_p75b_no_fma_golden();
-    printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 no-FMA kernels + OOB/overlap parity)\n");
+    test_simd_strip4_parity();
+    printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 no-FMA kernels + OOB/overlap parity)\n");
     return 0;
 }

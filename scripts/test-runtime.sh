@@ -133,8 +133,8 @@ CC="$CC" PION_RT_EXTRA_CFLAGS="$_EXTRA_HOOK_FLAGS" \
 "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks.a" -lm -lpthread -o "$OUT_DIR/test_alloc_hooks_archive"
 "$OUT_DIR/test_alloc_hooks_archive"
-# On-demand Native SIMD RGBA8 runtime parity + OOB/overlap gate.
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
+# On-demand Native SIMD RGBA8/P75-B/strip4 runtime parity + OOB/overlap gate.
+"$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror ${DARWIN_MIN_FLAG:+$DARWIN_MIN_FLAG} -I"$RT_DIR" \
     "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_o2"
 "$OUT_DIR/test_simd_o2"
 # Verify globbing stays disabled for both build-runtime.sh and the real bootstrap.sh CLI rebuild path.
@@ -185,7 +185,7 @@ echo "=== 4. Run AddressSanitizer (-fsanitize=address) ==="
     "$RT_DIR/pion_rt.c" "$RT_DIR/pion_cli.c" "$RT_DIR/test_rt.c" -lm -lpthread -o "$OUT_DIR/test_rt_asan"
 "$OUT_DIR/test_rt_asan"
 "$CC" -std=c11 -O1 -ffp-contract=off -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$RT_DIR" \
-    "$RT_DIR/pion_simd.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan"
+    "$RT_DIR/pion_simd.c" "$RT_DIR/pion_simd_strip.c" "$RT_DIR/test_simd.c" -o "$OUT_DIR/test_simd_asan"
 "$OUT_DIR/test_simd_asan"
 }
 

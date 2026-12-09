@@ -113,6 +113,9 @@ cp "$PROF_H" "$STAGE/share/pion/runtime/pion_prof.h"
 if [ -f "$ROOT_DIR/runtime/pion_simd.c" ]; then
   cp "$ROOT_DIR/runtime/pion_simd.c" "$STAGE/share/pion/runtime/pion_simd.c"
 fi
+if [ -f "$ROOT_DIR/runtime/pion_simd_strip.c" ]; then
+  cp "$ROOT_DIR/runtime/pion_simd_strip.c" "$STAGE/share/pion/runtime/pion_simd_strip.c"
+fi
 cp "$QBE_LICENSE" "$STAGE/share/pion/licenses/QBE-LICENSE"
 [ -f "$ROOT_DIR/README.md" ] && cp "$ROOT_DIR/README.md" "$STAGE/README.md"
 cp "$LICENSE_FILE" "$STAGE/LICENSE"

@@ -186,6 +186,9 @@ cp "$ROOT_DIR/runtime/pion_prof.h" "$PREFIX/share/pion/runtime/pion_prof.h"
 if [ -f "$ROOT_DIR/runtime/pion_simd.c" ]; then
   cp "$ROOT_DIR/runtime/pion_simd.c" "$PREFIX/share/pion/runtime/pion_simd.c"
 fi
+if [ -f "$ROOT_DIR/runtime/pion_simd_strip.c" ]; then
+  cp "$ROOT_DIR/runtime/pion_simd_strip.c" "$PREFIX/share/pion/runtime/pion_simd_strip.c"
+fi
 
 echo "Installed Pion toolchain to $PREFIX"
 (

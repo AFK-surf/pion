@@ -284,7 +284,7 @@ bg_start "$TMP_DIR/test_rt.log" sh -euc '
   "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/test_alloc_hooks.c" "$OUT_DIR/libpionrt_hooks_win.a" -lm -lws2_32 -o "$OUT_DIR/test_alloc_hooks_archive_win.exe"
   "$OUT_DIR/test_alloc_hooks_archive_win.exe"
-  "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I"$RT_DIR" \
+  "$CC" -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$RT_DIR" \
     "$RT_DIR/test_simd.c" "$OUT_DIR/libpionrt_simd.a" -o "$OUT_DIR/test_simd_win.exe"
   "$OUT_DIR/test_simd_win.exe" || { echo "FAIL: test_simd_win.exe exited $?" >&2; exit 1; }
   if "$CC" -std=c11 -fsyntax-only -I"$RT_DIR" -DPION_RT_MALLOC=malloc "$RT_DIR/pion_rt.c" 2>/dev/null; then
