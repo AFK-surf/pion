@@ -167,7 +167,7 @@ sh scripts/test-linux.sh          # full Linux x86_64/ARM64 6/6 gate
 sh scripts/test-lean.sh out/pionc2  # Lean 4 extraction + zero-sorry + native/Lean diff gate
 ```
 
-CI (`.github/workflows/ci.yml`) runs parallel independent seed bootstraps and E2E gates across `macos-15`, `ubuntu-latest` (x86_64 + Wasm32 + `wasmi` plugin parity), `ubuntu-24.04-arm`, `windows-latest`, and `windows-11-arm`, plus `stage-ssa-cross-host-parity` enforcing byte-for-byte identical fixed-point SSA between macOS ARM64 and Linux x86_64.
+CI (`.github/workflows/ci.yml`) runs parallel independent seed bootstraps and E2E gates across `macos-15`, `ubuntu-latest` (x86_64 + Wasm32 + `wasmi` plugin parity), `ubuntu-24.04-arm`, `windows-latest`, and `windows-11-arm`, plus cross-host fixed-point SSA parity (`macos-arm64-e2e` shard 0) enforcing byte-for-byte identical fixed-point SSA between macOS ARM64 and Linux x86_64.
 
 ## License
 
