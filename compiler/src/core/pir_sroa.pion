@@ -335,13 +335,14 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
             pir_clear_oob_cache(pe)
             pir_push_rc_scope(pe)
             pir_emit_block_returning(pe, tb)
-            let _ = pe.rc_scopes.pop()
+            g.block_term = true
+            pir_pop_rc_scope_skip(pe, []) // recycles closed stack sret Result slots too
             qbe_emit_lbl(g, l_else)
             pir_clear_oob_cache(pe)
             pir_push_rc_scope(pe)
             pir_emit_block_returning(pe, eb)
-            let _ = pe.rc_scopes.pop()
             g.block_term = true
+            pir_pop_rc_scope_skip(pe, [])
           }
           pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
           return
@@ -380,7 +381,8 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
               pir_clear_oob_cache(pe)
               let borrowed_names = pir_match_bind_arm_vars(pe, arm_binds, match_anchor, [])
               pir_emit_block_returning(pe, arms[i].body)
-              let _ = pe.rc_scopes.pop()
+              g.block_term = true
+              pir_pop_rc_scope_skip(pe, [])
               pir_match_unbind_arm_anchors(pe, borrowed_names)
               if next_lbl.length() > 0 {
                 qbe_emit_lbl(g, next_lbl)
@@ -393,8 +395,8 @@ fn pir_emit_block_returning(pe : PirEmit, blk : LBlock) -> Unit {
             if pin_match_anchor && !match_anchor_was_pinned {
               pe.pinned_borrow_anchors.remove(match_anchor)
             }
-            let _ = pe.rc_scopes.pop()
             g.block_term = true
+            pir_pop_rc_scope_skip(pe, [])
           }
           pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
           return
@@ -634,20 +636,8 @@ fn pir_try_emit_flat_get_stack_agg(
   let mut fi = 0
   while fi < nfields {
     let off = fi * 8
-    let sp = if off == 0 {
-      ep
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit5(g, t, " =l add ", ep, ", ", off.to_string())
-      t
-    }
-    let dp = if off == 0 {
-      obj
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit5(g, t, " =l add ", obj, ", ", off.to_string())
-      t
-    }
+    let sp = pir_off_ptr(g, ep, off)
+    let dp = pir_off_ptr(g, obj, off)
     let v = qbe_tmp(g)
     qbe_emit3(g, v, " =l loadl ", sp)
     qbe_emit4(g, "storel ", v, ", ", dp)
@@ -1024,11 +1014,11 @@ fn pir_collect_agg_cands_pass1(
             }
             CItem(_, targs, dicts) if targs.length() == 0 && dicts.length() == 0 =>
               match qbe_sret_result_tys(g, ty) {
-                Some((ok_t, err_t)) if !pir_needs_rc(g, ok_t) && !pir_needs_rc(g, err_t) => {
+                Some(_) => {
                   cand_set.set(dest, true)
                   cand_order.push(dest)
                 }
-                _ => ()
+                None => ()
               }
             _ => ()
           }
@@ -1175,6 +1165,7 @@ fn pir_mark_agg_escapes_block(
   let mut i = 0
   while i < blk.stmts.length() {
     match blk.stmts[i] {
+      LSReturn(LVar(_, _)) if cands.contains("") => ()
       LSLet(_, _, e) | LSAssign(_, e) | LSReturn(e) | LSAssert(e, _, _) =>
         pir_mark_agg_escapes_expr(e, cands, escaped)
       LSLetTuple(_, _, e) =>
@@ -1276,6 +1267,7 @@ fn pir_collect_noescape_local_aggs(
   lg : LG,
   blk : LBlock,
   mut_vars : Map[String, Bool],
+  copy_ret : Bool,
 ) -> Map[String, Bool] {
   let out : Map[String, Bool] = Map([])
   let cand_order : Array[String] = []
@@ -1347,7 +1339,16 @@ fn pir_collect_noescape_local_aggs(
     return out
   }
   let escaped : Map[String, Bool] = Map([])
-  pir_mark_agg_escapes_block(g, lg, blk, cands, escaped)
+  if copy_ret {
+    // A sret `Result` function copies `return r` / tail `r` word-wise into `%__sret` (+1 payload).
+    cands.set("", true)
+    match blk.tail {
+      Some(LVar(_, _)) => pir_mark_agg_escapes_block(g, lg, LBlock::{ stmts: blk.stmts, tail: None }, cands, escaped)
+      _ => pir_mark_agg_escapes_block(g, lg, blk, cands, escaped)
+    }
+  } else {
+    pir_mark_agg_escapes_block(g, lg, blk, cands, escaped)
+  }
   i = 0
   while i < active_order.length() {
     let aname = active_order[i]
@@ -1613,13 +1614,7 @@ fn pir_emit_flat_arr_copy(
   let fvals : Array[String] = []
   let mut fi = 0
   while fi < n_fields {
-    let sfp = if fi == 0 {
-      sep
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit5(g, t, " =l add ", sep, ", ", (fi * 8).to_string())
-      t
-    }
+    let sfp = pir_off_ptr(g, sep, fi * 8)
     let fv = qbe_load_heap_slot(g, sfp, ftys[fi])
     if pir_needs_rc(g, ftys[fi]) {
       qbe_rc_inc(g, fv, ftys[fi])
@@ -1629,13 +1624,7 @@ fn pir_emit_flat_arr_copy(
   }
   fi = 0
   while fi < n_fields {
-    let dfp = if fi == 0 {
-      dep
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit5(g, t, " =l add ", dep, ", ", (fi * 8).to_string())
-      t
-    }
+    let dfp = pir_off_ptr(g, dep, fi * 8)
     if pir_needs_rc(g, ftys[fi]) {
       qbe_emit_adopt_if_frozen(g, dav.reg, qbe_as_l(g, qval(fvals[fi], ftys[fi])), ftys[fi], false)
       let old = qbe_load_heap_slot(g, dfp, ftys[fi])
@@ -2636,13 +2625,7 @@ fn pir_emit_heap_struct_moving(
   )
   i = 0
   while i < n_fields {
-    let fp = if i == 0 {
-      obj
-    } else {
-      let t = qbe_tmp(g)
-      qbe_emit5(g, t, " =l add ", obj, ", ", (i * 8).to_string())
-      t
-    }
+    let fp = pir_off_ptr(g, obj, i * 8)
     qbe_store_heap_slot(g, vals[i], fp, sinfo.field_tys[i])
     i = i + 1
   }
