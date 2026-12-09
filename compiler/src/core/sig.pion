@@ -5649,10 +5649,11 @@ fn sig_record_recv_fwd_callp(
 }
 
 ///|
-/// Attach mutable/container slot keys (`cslots` / `slot_key`) of a method receiver
-/// as slot `0` bindings on `desc` so `#fmutlink` call-site matching and container
-/// receiver methods (`Reg::add`/`Reg::run0`) track slot `0` without injecting
-/// field-insensitive non-slot struct field callables.
+/// Attach callable targets and mutable/container slot keys (`cslots` /
+/// `slot_key`) of a method receiver as slot `0` bindings on `desc` so
+/// `#fmutlink` call-site matching, container receiver methods, and methods
+/// invoking callable fields of `self` (`BOX.go()`, `let b = BOX; b.go()`)
+/// track slot `0` soundly.
 fn sig_append_recv_slot_bindings(
   desc : String,
   recv : Expr,
@@ -5660,15 +5661,35 @@ fn sig_append_recv_slot_bindings(
   ctx : SigDepCtx,
 ) -> String {
   let recv_root = sig_mut_place_root(recv)
-  if recv_root == "" ||
-    sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, recv_root) >= 0 ||
-    !sig_is_bound(bound, recv_root) {
+  if recv_root != "" &&
+    sig_unshadowed_param_idx(bound, ctx.param_idx, ctx.param_depth, recv_root) >= 0 {
     return desc
+  }
+  if recv_root == "" || !sig_is_bound(bound, recv_root) {
+    // A receiver that is a top-level constant (or a field / index of one) or
+    // a call result binds slot 0 to the callables it can hold, like any other
+    // argument does in `sig_format_call_desc`: a method that calls a callable
+    // field of `self` then reaches them (`BOX.go()` with `self.f` called).
+    let rslots : Array[String] = []
+    let _ = sig_extract_callable_targets(recv, bound, ctx, rslots, [])
+    return sig_insert_recv_slots(desc, rslots)
   }
   match sig_local_callable_get_entry(bound, ctx, recv_root) {
     None => desc
     Some(entry) => {
       let rslots : Array[String] = []
+      // A local bound to a constant, a field of one or a call result
+      // (`let b = BOX; b.go()`) carries those as plain targets.
+      // Typed signatures only: untyped ones cannot tell a user method from a
+      // builtin (`o.is_some()` on `let o = Some(f)`), and the same call
+      // already carries `mth?:`, so that plan escalates to the typed one.
+      if ctx.has_tc {
+        let mut ti = 0
+        while ti < entry.targets.length() {
+          sig_push_unique_str(rslots, entry.targets[ti])
+          ti = ti + 1
+        }
+      }
       if entry.slot_key != "" {
         sig_push_unique_str(rslots, entry.slot_key)
       }
@@ -5683,29 +5704,36 @@ fn sig_append_recv_slot_bindings(
           sig_push_unique_str(rslots, hk)
         }
       }
-      if rslots.length() == 0 {
-        return desc
-      }
-      sig_sort_strs(rslots)
-      let q = sig_find_char(desc, 63, 0)
-      let sb = StringBuilder()
-      if q >= 0 {
-        sb.write_string(slice_str(desc, 0, q))
-      } else {
-        sb.write_string(desc)
-      }
-      let mut ri = 0
-      while ri < rslots.length() {
-        sb.write_string("?0=")
-        sb.write_string(rslots[ri])
-        ri = ri + 1
-      }
-      if q >= 0 {
-        sb.write_string(slice_str(desc, q, desc.length()))
-      }
-      sb.to_string()
+      sig_insert_recv_slots(desc, rslots)
     }
   }
+}
+
+///|
+/// Insert `?0=<slot>` receiver bindings (sorted) ahead of the argument bindings
+/// of a formatted call descriptor.
+fn sig_insert_recv_slots(desc : String, rslots : Array[String]) -> String {
+  if rslots.length() == 0 {
+    return desc
+  }
+  sig_sort_strs(rslots)
+  let q = sig_find_char(desc, 63, 0)
+  let sb = StringBuilder()
+  if q >= 0 {
+    sb.write_string(slice_str(desc, 0, q))
+  } else {
+    sb.write_string(desc)
+  }
+  let mut ri = 0
+  while ri < rslots.length() {
+    sb.write_string("?0=")
+    sb.write_string(rslots[ri])
+    ri = ri + 1
+  }
+  if q >= 0 {
+    sb.write_string(slice_str(desc, q, desc.length()))
+  }
+  sb.to_string()
 }
 
 ///|
@@ -7864,8 +7892,7 @@ fn sig_collect_stmts_deps_impl(
       }
       SForIn(iname, vname, iter_e, body, _) => {
         sig_collect_expr_deps(iter_e, bound, idents, ident_list, calls, call_list, ctx)
-        sig_bound_push(bound, iname)
-        sig_bound_push(bound, vname)
+        sig_bind_for_in_elem(iname, vname, iter_e, bound, ctx)
         ctx.cond_depth = ctx.cond_depth + 1
         let loop_idx = ctx.loop_fp_dirty.length()
         ctx.loop_fp_dirty.push(false)
@@ -7922,6 +7949,27 @@ fn sig_collect_stmts_deps_impl(
     sig_local_callable_prune(bound, ctx, local_binds[li])
     li = li + 1
   }
+}
+
+///|
+/// Bind the `for` index, then the element like `let vname = iter_e[i]`:
+/// calling it calls the callables the iterated container (a constant, a local,
+/// a literal) can hold, instead of an unknown local with no targets. Kept out
+/// of the recursive statement walker so its frame does not grow.
+fn sig_bind_for_in_elem(
+  iname : String,
+  vname : String,
+  iter_e : Expr,
+  bound : Map[String, Int],
+  ctx : SigDepCtx,
+) -> Unit {
+  // `iter_e` is evaluated in the outer scope (before the index binding, which
+  // may shadow it); the index is no literal, so the element stands for every
+  // element, not a projected one.
+  let isp = expr_span(iter_e)
+  let ev = sig_eval_local_let_rhs(EIndex(iter_e, EIdent("", isp), isp), bound, ctx)
+  sig_bound_push(bound, iname)
+  sig_commit_local_let(vname, false, ev, bound, ctx)
 }
 
 ///|
@@ -8543,6 +8591,11 @@ fn sig_emit_const_decl_entries(
       }
       let empty_bound : Map[String, Int] = Map([])
       let explicit_names : Array[String] = []
+      // Union of every callable this literal stores (fields + spread base), the
+      // same `#fdep`/`#falias` row any other const RHS shape emits: a call that
+      // projects a field without naming it precisely (`(C.f)()`, or `C` passed
+      // to a parameter the callee calls) resolves to calling `C` itself.
+      let all_ct : Array[String] = []
       let mut si = 0
       while si < sfields.length() {
         explicit_names.push(sfields[si].name)
@@ -8555,6 +8608,7 @@ fn sig_emit_const_decl_entries(
           ft,
           ffwd,
         )
+        sig_union_str_array(all_ct, ft)
         sig_record_field_put(cctx, st_name + "." + sfields[si].name, ft)
         if !f_exact {
           sig_push_unique_str(ft, "?")
@@ -8577,6 +8631,7 @@ fn sig_emit_const_decl_entries(
             EMove(x, _) | EAs(x, _, _) | ETry(x, _) => x
             x => x
           }
+          let _ = sig_extract_callable_targets(se_u, empty_bound, cctx, all_ct, [])
           match se_u {
             EIdent(base_name, _) => {
               sb.write_string("#cfspread " + cd.name + "|" + base_name + "|")
@@ -8595,6 +8650,12 @@ fn sig_emit_const_decl_entries(
           }
         }
         None => sb.write_string("#cfdef " + cd.name + ".*|\n")
+      }
+      if all_ct.length() > 0 {
+        sig_write_dep_line(sb, "#fdep ", cd.name, [], all_ct)
+        if all_ct.length() == 1 {
+          sb.write_string("#falias " + cd.name + "|" + all_ct[0] + "\n")
+        }
       }
     }
     _ => {

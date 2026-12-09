@@ -199,9 +199,11 @@ impl Name for TypeName {
 // until that slot or receiver is actually invoked, while call-site parameter
 // substitution keeps distinct callers' container/`mut` slots isolated;
 // callbacks that escape via return values/arguments/fields or are grouped
-// inside the same enum/container constant are conservatively over-approximated
-// as reachable whenever the escaping call runs or any unpacked payload of that
-// constant is invoked; `dyn`/FFI/cross-package callbacks follow source order). Cycles in
+// inside the same enum/container/struct constant are conservatively
+// over-approximated as reachable whenever the escaping call runs or any
+// unpacked payload or projected field of that constant is invoked, including
+// through the parameter or method receiver it is passed as and the element of a
+// `for` loop over it; `dyn`/FFI/cross-package callbacks follow source order). Cycles in
 // this static dependency graph are rejected at type-check time with
 // `E_CONST_CYCLE` naming the full cycle chain, and cold/hot incremental CAS
 // builds always agree on initialization order and cycle diagnostics (the

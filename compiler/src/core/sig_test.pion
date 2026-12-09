@@ -1050,6 +1050,23 @@ test "issue58_higher_order_id_const_cycle_and_falias_ret_fold" {
 }
 
 ///|
+fn sigt_order_before(order : Array[String], first : String, second : String) -> Bool {
+  let mut fi = -1
+  let mut si = -1
+  let mut i = 0
+  while i < order.length() {
+    if order[i] == first {
+      fi = i
+    }
+    if order[i] == second {
+      si = i
+    }
+    i = i + 1
+  }
+  fi >= 0 && si >= 0 && fi < si
+}
+
+///|
 fn sigt_assert_tc_and_ast_parity(
   label : String,
   paths : Array[String],
@@ -1347,31 +1364,35 @@ test "issue129_method_receiver_ho_const_cycle" {
     false,
   )
 
-  let recv_call_g_src =
+  // A receiver that holds callables is bound to `self` like any argument:
+  // a method that calls a callable field of `self` reaches every callable the
+  // receiver holds (field-insensitive, the same as a bound local receiver),
+  // so a literal receiver is never silently skipped.
+  let recv_call_g_head = "struct S2 { f : () -> Int, g : () -> Int }\nfn S2::call_g(self : S2) -> Int { (self.g)() }\nfn read_z() -> Int { Z }\nfn ok() -> Int { 1 }\n"
+  let recv_call_g_tail = "\nlet A : Int = run()\nlet Z : Int = ok() + 40\n"
+  let recv_bodies = [
+    "fn run() -> Int { S2::{ f: ok, g: read_z }.call_g() }", "fn run() -> Int { let s = S2::{ f: ok, g: read_z }; s.call_g() }",
+    "let K : S2 = S2::{ f: ok, g: read_z }\nfn run() -> Int { K.call_g() }",
+  ]
+  let mut rfi = 0
+  while rfi < recv_bodies.length() {
+    let label = "mho_recv_call_g_" + rfi.to_string()
+    let src = recv_call_g_head + recv_bodies[rfi] + recv_call_g_tail
+    let r_cg = sigt_assert_tc_and_ast_parity(label, [label + ".pion"], [src], false)
+    assert_true(
+      sigt_order_before(r_cg.plan.order, "Z", "A"),
+      label + ": a field called through `self` must order the const it reads first",
+    )
+    rfi = rfi + 1
+  }
+  let recv_call_g_cyc =
   #|struct S2 { f : () -> Int, g : () -> Int }
   #|fn S2::call_g(self : S2) -> Int { (self.g)() }
   #|fn read_a() -> Int { A }
   #|fn ok() -> Int { 1 }
-  #|fn run() -> Int { S2::{ f: read_a, g: ok }.call_g() }
+  #|fn run() -> Int { S2::{ f: ok, g: read_a }.call_g() }
   #|let A : Int = run()
-  let cr_cg = check_source_files_with_imports(
-    "mho_recv_call_g",
-    ["mho_recv_call_g.pion"],
-    [recv_call_g_src],
-    [],
-    false,
-  )
-  assert_true(
-    cr_cg.diagnostics.length() == 0,
-    "mho_recv_call_g: unexpected diagnostics: " + check_result_to_json(cr_cg.diagnostics),
-  )
-  let r_cg = sigt_assert_demand_parity(
-    "mho_recv_call_g",
-    ["mho_recv_call_g.pion"],
-    [recv_call_g_src],
-    [],
-  )
-  assert_true(!r_cg.plan.has_cycle, "mho_recv_call_g: calling non-cyclic field g must not false-positive")
+  let _ = sigt_assert_tc_and_ast_parity("mho_recv_call_g_cyc", ["mho_recv_call_g_cyc.pion"], [recv_call_g_cyc], true)
 
   let recv_arr_len_src =
   #|fn read_a() -> Int { A }
@@ -3275,4 +3296,160 @@ test "sig: emit_file_sig_entries_lite parity and Tier 2 escalation" {
     )
     ci = ci + 1
   }
+}
+
+///|
+/// Plans every planner computes for `sources` (tc demand == tc full, AST-only,
+/// and the warm-build `summarize_file_sigs` over full AST sigs with
+/// `summarize_file_sigs_try_lite` either escalating or agreeing with it), and
+/// checks that each orders `first` before `second`.
+fn sigt_assert_cfdef_order(
+  label : String,
+  paths : Array[String],
+  sources : Array[String],
+  first : String,
+  second : String,
+) -> Unit {
+  let cr = check_source_files_with_imports(label, paths, sources, [], false)
+  let tc_order = if cr.tc.thread_local_consts.length() > 0 {
+    // `#thread_local` packages always take the full typed planner.
+    assert_true(
+      cr.diagnostics.length() == 0,
+      label + ": unexpected diagnostics: " + check_result_to_json(cr.diagnostics),
+    )
+    compute_const_init_plan_from_pkg_tc(cr.pkg, cr.tc).order
+  } else {
+    sigt_assert_tc_and_ast_parity(label, paths, sources, false).plan.order
+  }
+  assert_true(
+    sigt_order_before(tc_order, first, second),
+    label + ": tc plan must order " + first + " before " + second,
+  )
+  let ast_plan = compute_const_init_plan_from_pkg(cr.pkg)
+  assert_true(
+    ast_plan.has_ambiguous_method || sigt_order_before(ast_plan.order, first, second),
+    label + ": AST plan must order " + first + " before " + second + " or escalate",
+  )
+  let full_sigs : Array[String] = []
+  let lite_sigs : Array[String] = []
+  let mut fi = 0
+  while fi < cr.pkg.files.length() {
+    full_sigs.push(emit_file_sig_entries(cr.pkg.files[fi]))
+    lite_sigs.push(emit_file_sig_entries_lite(cr.pkg.files[fi]))
+    fi = fi + 1
+  }
+  let full_sum = summarize_file_sigs(label, full_sigs)
+  assert_true(
+    full_sum.const_has_ambiguous_method ||
+    sigt_order_before(full_sum.const_init_order, first, second),
+    label + ": warm summary must order " + first + " before " + second + " or escalate",
+  )
+  match summarize_file_sigs_try_lite(label, lite_sigs) {
+    Some(lite_sum) => {
+      assert_eq(lite_sum.sigs_hash, full_sum.sigs_hash)
+      assert_eq(lite_sum.const_has_cycle, full_sum.const_has_cycle)
+      assert_eq(lite_sum.const_has_ambiguous_method, full_sum.const_has_ambiguous_method)
+      assert_eq(lite_sum.const_init_order.length(), full_sum.const_init_order.length())
+      let mut i = 0
+      while i < full_sum.const_init_order.length() {
+        assert_eq(lite_sum.const_init_order[i], full_sum.const_init_order[i])
+        i = i + 1
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+test "cfdef: callables stored in constants order the constants they read" {
+  // 1. `(C.f)()` with the read constant in another file (the original
+  //    `D=5` instead of `D=46` multi-file miscompile).
+  sigt_assert_cfdef_order(
+    "cfdef_field_call",
+    ["a.pion", "b.pion"],
+    [
+      "struct Cb { f : () -> Int }\nlet C : Cb = Cb::{ f: fn() -> Int { E + 5 } }\nlet D : Int = (C.f)()\n",
+      "let E : Int = 41\npub fn main(w : World) -> Unit { io_println(w, D.to_string()) }\n",
+    ],
+    "E",
+    "D",
+  )
+  // 2. Every way a stored callable is reached; `Z` is computed in its own file.
+  let common = "struct Box { f : (Int) -> Int }\nstruct In { f : (Int) -> Int }\nstruct Out { inner : In, tag : Int }\nfn plus(x : Int) -> Int { x + Z }\nfn apply(f : (Int) -> Int) -> Int { f(1) }\nfn run(b : Box) -> Int { (b.f)(1) }\nfn Box::go(self : Box) -> Int { let f = self.f; f(1) }\nfn mk_box() -> Box { Box::{ f: fn(x : Int) -> Int { x + Z } } }\n"
+  let z_file = "fn make() -> Int { 41 }\nlet Z : Int = make()\n"
+  let cases = [
+    "let BOX : Box = Box::{ f: plus }\nlet A : Int = (BOX.f)(1)\n",
+    "let BOX : Box = Box::{ f: fn(x : Int) -> Int { x + Z } }\nlet A : Int = (BOX.f)(1)\n",
+    "let O : Out = Out::{ inner: In::{ f: plus }, tag: 0 }\nlet A : Int = (O.inner.f)(1)\n",
+    "let BOX : Box = Box::{ f: plus }\nlet A : Int = run(BOX)\n",
+    "let BOX : Box = Box::{ f: plus }\nlet A : Int = apply(BOX.f)\n",
+    "let BOX : Box = Box::{ f: fn(x : Int) -> Int { x + Z } }\nlet A : Int = apply(BOX.f)\n",
+    "let BOX : Box = Box::{ f: plus }\nlet A : Int = BOX.go()\n",
+    "let BOX : Box = Box::{ f: fn(x : Int) -> Int { x + Z } }\nlet A : Int = BOX.go()\n",
+    "let A : Int = mk_box().go()\n",
+    "let BOX : Box = Box::{ f: plus }\nlet B2 : Box = Box::{ ..BOX }\nlet A : Int = (B2.f)(1)\n",
+    "let BOX : Box = Box::{ f: plus }\nlet PAIR : (Box, Int) = (BOX, 1)\nlet A : Int = (PAIR.0.f)(1)\n",
+    "let T : ((Int) -> Int, Int) = (plus, 1)\nlet A : Int = (T.0)(1)\n",
+    "let FS : Array[(Int) -> Int] = [plus]\nlet A : Int = { let mut s = 0; for g in FS { s = s + g(1) }; s }\n",
+    "let A : Int = { let mut s = 0; for g in [plus] { s = s + g(1) }; s }\n",
+    "let BOX : Box = Box::{ f: plus }\nlet A : Int = { let g = BOX.f; g(1) }\n",
+    "let BOX : Box = Box::{ f: plus }\nlet A : Int = { let b = BOX; b.go() }\n",
+    "struct Wr { b : Box }\nlet BOX : Box = Box::{ f: plus }\nlet W : Wr = Wr::{ b: BOX }\nlet A : Int = { let b = W.b; b.go() }\n",
+    "let A : Int = { let b = mk_box(); b.go() }\n",
+    "let FS : Array[(Int) -> Int] = [plus]\nlet A : Int = { let mut s = 0; for FS, g in FS { s = s + g(1) + FS }; s }\n",
+    "#thread_local let BOX : Box = Box::{ f: plus }\nlet A : Int = apply(BOX.f)\n",
+    "#thread_local let BOX : Box = Box::{ f: fn(x : Int) -> Int { x + Z } }\nlet A : Int = BOX.go()\n",
+    "#thread_local let TL_FS : Array[(Int) -> Int] = [plus]\nlet A : Int = { let mut s = 0; for g in TL_FS { s = s + g(1) }; s }\n",
+  ]
+  let mut ci = 0
+  while ci < cases.length() {
+    let label = "cfdef_case_" + ci.to_string()
+    // Reader first, so source order alone would be wrong.
+    sigt_assert_cfdef_order(
+      label,
+      ["a.pion", "b.pion", "z.pion"],
+      [cases[ci], common, z_file],
+      "Z",
+      "A",
+    )
+    sigt_assert_cfdef_order(label + "_one", ["one.pion"], [cases[ci] + common + z_file], "Z", "A")
+    ci = ci + 1
+  }
+  // 3. A cycle through a stored callable is E_CONST_CYCLE, not a silent zero read.
+  let cyc_common = "struct Box { f : (Int) -> Int }\nfn pl(x : Int) -> Int { x + A }\nfn apply(f : (Int) -> Int) -> Int { f(1) }\nfn Box::go(self : Box) -> Int { let f = self.f; f(1) }\n"
+  let cycles = [
+    "let BOX : Box = Box::{ f: fn(x : Int) -> Int { x + A } }\nlet A : Int = (BOX.f)(1)\n",
+    "let BOX : Box = Box::{ f: pl }\nlet A : Int = apply(BOX.f)\n",
+    "let BOX : Box = Box::{ f: fn(x : Int) -> Int { x + A } }\nlet A : Int = apply(BOX.f)\n",
+    "let BOX : Box = Box::{ f: pl }\nlet A : Int = BOX.go()\n",
+    "let BOX : Box = Box::{ f: fn(x : Int) -> Int { x + A } }\nlet A : Int = BOX.go()\n",
+  ]
+  ci = 0
+  while ci < cycles.length() {
+    let label = "cfdef_cycle_" + ci.to_string()
+    let _ = sigt_assert_tc_and_ast_parity(label, ["a.pion", "b.pion"], [cycles[ci], cyc_common], true)
+    let _ = sigt_assert_tc_and_ast_parity(label + "_one", ["one.pion"], [cycles[ci] + cyc_common], true)
+    ci = ci + 1
+  }
+  // A local receiver bound to a constant: the typed plans report the cycle
+  // (the untyped one escalates through `mth?:go`).
+  let bound_cyc = "let BOX : Box = Box::{ f: pl }\nlet A : Int = { let b = BOX; b.go() }\n"
+  let cr_bc = check_source_files_with_imports("cfdef_bound_cyc", ["a.pion", "b.pion"], [bound_cyc, cyc_common], [], false)
+  assert_true(
+    cr_bc.diagnostics.length() == 1 && cr_bc.diagnostics[0].code == "E_CONST_CYCLE",
+    "cfdef_bound_cyc: want E_CONST_CYCLE, got " + check_result_to_json(cr_bc.diagnostics),
+  )
+  let r_bc = sigt_assert_demand_parity("cfdef_bound_cyc", ["a.pion", "b.pion"], [bound_cyc, cyc_common], [])
+  assert_true(r_bc.plan.has_cycle, "cfdef_bound_cyc: demand plan must keep the cycle")
+  // 4. A plain data struct constant (`EMPTY_SPAN = Span::{ ... }`) emits no
+  //    callable rows and keeps the Tier-1 call-free plan.
+  let data_src = "struct Sp { file : String, line : Int }\nlet EMPTY : Sp = Sp::{ file: \"\", line: 0 }\nlet L : Int = EMPTY.line + 1\n"
+  let pr_data = parse_source("data.pion", data_src)
+  let data_sig = emit_file_sig_entries(pr_data.file)
+  assert_true(data_sig.contains("#cfdef EMPTY.file|?"), "data field stays `|?`: " + data_sig)
+  assert_true(!data_sig.contains("#fdep EMPTY|"), "data struct const must not emit #fdep: " + data_sig)
+  assert_true(!data_sig.contains("#falias EMPTY|"), "data struct const must not emit #falias: " + data_sig)
+  let r_data = sigt_assert_tc_and_ast_parity("cfdef_data", ["data.pion"], [data_src], false)
+  assert_true(r_data.stage == 1, "data struct const stage=" + r_data.stage.to_string())
+  assert_true(r_data.scanned_fns == 0, "data struct const scanned=" + r_data.scanned_fns.to_string())
 }
