@@ -8425,6 +8425,43 @@ static void test_mt_local_map_hint(void) {
     printf("[PASS] mt_local_map_hint (4 threads: updates/ABA/arr_drop/int-key/frozen/Mutex)\n");
 }
 
+#ifndef _WIN32
+typedef struct {
+    const char *path;
+    const char *pat;
+    _Atomic int stop;
+} ZcGrowWriterCtx;
+
+static void *zc_grow_writer_thread(void *arg) {
+    ZcGrowWriterCtx *ctx = (ZcGrowWriterCtx *)arg;
+    const size_t lens[4] = { 64, 8192, 17, 4097 };
+    unsigned idx = 0;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        int fd = open(ctx->path, O_WRONLY | O_CREAT, 0644);
+        if (fd >= 0) {
+            size_t want = lens[idx++ & 3u];
+            if (ftruncate(fd, 0) == 0 && want > 0) {
+                (void)write(fd, ctx->pat, want);
+            }
+            close(fd);
+        }
+    }
+    return NULL;
+}
+#endif
+
+typedef struct {
+    void *ch;
+    void *msg;
+    int32_t rc;
+} ZcBlockedSendCtx;
+
+static void *zc_blocked_send_thread(void *arg) {
+    ZcBlockedSendCtx *ctx = (ZcBlockedSendCtx *)arg;
+    ctx->rc = pion_chan_send(ctx->ch, (int64_t)(uintptr_t)ctx->msg);
+    return NULL;
+}
+
 static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
     void *w = pion_world_init(argc, argv);
     char dir[440], fpath[512];
@@ -8487,33 +8524,36 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
     {
         char spath[512];
         snprintf(spath, sizeof(spath), "%s/grow_trunc.dat", dir);
-        FILE *init_fp = fopen(spath, "wb");
-        assert(init_fp != NULL);
-        static const char kPattern[8192] = {0};
-        (void)kPattern;
         char pat[8192];
         for (size_t i = 0; i < sizeof(pat); i++) pat[i] = (char)('a' + (i % 26));
+        FILE *init_fp = fopen(spath, "wb");
+        assert(init_fp != NULL);
         assert(fwrite(pat, 1, 1024, init_fp) == 1024);
         fclose(init_fp);
 
-        typedef struct {
-            const char *path;
-            const char *pat;
-            _Atomic int stop;
-        } GrowCtx;
-        /* Single-threaded deterministic check of both exact & empty files, plus
-         * POSIX concurrent writer thread for grow/truncate races. */
         void *s_spath = pion_str_from_cstr(spath, -1);
 #ifndef _WIN32
-        GrowCtx gctx = { spath, pat, 0 };
-        /* Spawn a writer that alternates 64 B <-> 8192 B using O_TRUNC/append */
+        ZcGrowWriterCtx gctx = { spath, pat, 0 };
         pthread_t wt;
-        void *(*writer_fn)(void *) = NULL;
-        (void)writer_fn;
-        (void)wt;
-        (void)gctx;
+        assert(pthread_create(&wt, NULL, zc_grow_writer_thread, &gctx) == 0);
+        for (int iter = 0; iter < 400; iter++) {
+            int32_t st = 0;
+            if ((iter & 1) == 0) {
+                PionString *ms = (PionString *)pion_world_fs_read_strict(w, s_spath, 0, &st);
+                assert(st == 1 && ms != NULL && (size_t)ms->len <= sizeof(pat));
+                assert(ms->data[ms->len] == '\0');
+                if (ms->len > 0) assert(memcmp(ms->data, pat, (size_t)ms->len) == 0);
+                pion_rc_dec(ms);
+            } else {
+                PionBytes *mb = (PionBytes *)pion_world_fs_read_strict(w, s_spath, 1, &st);
+                assert(st == 1 && mb != NULL && (size_t)mb->len <= sizeof(pat));
+                if (mb->len > 0) assert(memcmp(mb->data, pat, (size_t)mb->len) == 0);
+                pion_rc_dec(mb);
+            }
+        }
+        atomic_store_explicit(&gctx.stop, 1, memory_order_release);
+        assert(pthread_join(wt, NULL) == 0);
 #endif
-        /* Deterministic multi-size rewrite + read verify (0, 64, 4096, 8192, 17 B) */
         const size_t mut_sizes[] = { 0, 64, 4096, 8192, 17 };
         for (size_t mi = 0; mi < sizeof(mut_sizes) / sizeof(mut_sizes[0]); mi++) {
             FILE *mfp = fopen(spath, "wb");
@@ -8533,6 +8573,29 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
         }
         assert(pion_world_fs_remove(w, s_spath) == 1);
         pion_rc_dec(s_spath);
+    }
+
+    /* Blocked bounded-channel object send woken by close must roll back RC to exact 1. */
+    {
+        void *bch = pion_chan_new(1, 1);
+        void *fill = pion_str_from_cstr("fill-slot", -1);
+        assert(pion_chan_send(bch, (int64_t)(uintptr_t)fill) == 1);
+        pion_rc_dec(fill);
+
+        void *blocked_msg = pion_str_from_cstr("blocked-sender-rollback", -1);
+        pion_rc_freeze(blocked_msg);
+        ZcBlockedSendCtx bctx = { bch, blocked_msg, -1 };
+        pthread_t bth;
+        assert(pthread_create(&bth, NULL, zc_blocked_send_thread, &bctx) == 0);
+        pion_sleep_ms(w, 2);
+        pion_chan_close(bch);
+        assert(pthread_join(bth, NULL) == 0);
+        assert(bctx.rc == 0);
+        PionHeader *bmh = ((PionHeader *)blocked_msg) - 1;
+        assert(bmh->owner_tid == 0u);
+        assert(atomic_load_explicit(&bmh->shared_rc, memory_order_acquire) == 1);
+        pion_rc_dec(blocked_msg);
+        pion_rc_dec(bch);
     }
 
 #ifdef _WIN32
