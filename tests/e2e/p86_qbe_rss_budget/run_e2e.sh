@@ -5,6 +5,10 @@
 # 2) Multi-package + scalar-Option + POD-struct + HOF regression test: verifies
 #    all 4 inline paths respect caller budget and produce exact checksums on
 #    native release and Wasm32.
+# 3) Stack-depth budget: 1,000-level statement and tail-expression `else if`
+#    chains must compile (dev and --release) and run under a 4 MB stack
+#    (`ulimit -s 4096`): every chain level re-enters the type checker's
+#    expression dispatcher, so its frame must stay small.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)"
@@ -212,6 +216,41 @@ if rss_kb > 102400:
     sys.exit(1)
 PYEOF
 fi
+
+# 1b. 1,000-level `else if` chains under a 4 MB stack (dev + --release).
+python3 - "$TMP_DIR/deep_else_if.pion" <<'PYEOF'
+import sys
+n = 1000
+lines = ['fn stmt_chain(x : Int) -> Int {', '  let mut out = 0']
+for i in range(n):
+    kw = 'if' if i == 0 else 'else if'
+    lines += [f'  {kw} x == {i} {{', f'    out = out + {i} * 3', '  }']
+lines += ['  else { out = out - 1 }', '  out', '}', '', 'fn expr_chain(x : Int) -> Int {']
+for i in range(n):
+    kw = 'if' if i == 0 else '} else if'
+    lines += [f'  {kw} x == {i} {{', f'    {i} + 1']
+lines += ['  } else { 0 - 1 }', '}', '',
+          'pub fn main(w : World) -> Unit {', '  let mut t = 0', '  let mut i = 0',
+          f'  while i < {n + 2} {{ t = t + stmt_chain(i) + expr_chain(i); i = i + 1 }}',
+          '  io_println(w, "p86_deep_else_if total=" + t.to_string())', '}']
+open(sys.argv[1], 'w').write('\n'.join(lines) + '\n')
+PYEOF
+for MODE in dev release; do
+  REL_FLAG=""
+  [ "$MODE" = "release" ] && REL_FLAG="--release"
+  DEEP_RC=0
+  (ulimit -s 4096 && "$PIONC" build $REL_FLAG -o "$TMP_DIR/deep_else_if_$MODE" "$TMP_DIR/deep_else_if.pion") || DEEP_RC=$?
+  if [ "$DEEP_RC" -ne 0 ]; then
+    echo "FAIL: 1000-level else-if chain ($MODE) failed to compile under a 4 MB stack (rc=$DEEP_RC)" >&2
+    exit 1
+  fi
+  OUT_DEEP="$("$TMP_DIR/deep_else_if_$MODE")"
+  echo "p86 1000-level else-if chain ($MODE, 4 MB stack) output: $OUT_DEEP"
+  if [ "$OUT_DEEP" != "p86_deep_else_if total=1998996" ]; then
+    echo "FAIL: p86 deep else-if ($MODE) output mismatch: got='$OUT_DEEP'" >&2
+    exit 1
+  fi
+done
 
 # 2. Multi-package (xpkg + scalar-Option + POD-struct + HOF) native release build
 "$PIONC" build --release -o "$TMP_DIR/cssapp_bin" "$TMP_DIR/app"

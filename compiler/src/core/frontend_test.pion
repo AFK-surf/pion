@@ -21516,3 +21516,43 @@ test "typecheck fast paths: has_move_or_spawn, send_cache SCC safety, pooled Env
     "expected undefined identifier error at 3:37 for default recv, got: " + check_result_to_json(cr_dot_def.diagnostics),
   )
 }
+
+///|
+/// Builds `fn <name>(x : Int) -> Int` whose body is an `n`-deep `if / else if` chain.
+/// Branch `bad_at` (when `>= 0`) yields a `String` instead of an `Int`.
+fn deep_else_if_src(name : String, n : Int, bad_at : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("fn " + name + "(x : Int) -> Int {\n")
+  let mut i = 0
+  while i < n {
+    let kw = if i == 0 { "  if" } else { "  } else if" }
+    let body = if i == bad_at { "\"oops\"" } else { (i * 3).to_string() }
+    sb.write_string(kw + " x == " + i.to_string() + " {\n    " + body + "\n")
+    i = i + 1
+  }
+  sb.write_string("  } else {\n    0 - 1\n  }\n}\n")
+  sb.to_string()
+}
+
+///|
+test "deep else-if chain: 600-level type check keeps a small per-level stack and exact diagnostics" {
+  // Each `else if` level re-enters `check_expr` -> `check_expr_inner` -> `check_if_expr`;
+  // the dispatcher's arms are outlined so a level costs ~2 KB of stack instead of ~23 KB
+  // (600 levels used to need ~14 MB and overflowed the default 8 MB main-thread stack).
+  let ok_src = deep_else_if_src("deep_ok", 600, -1)
+  let cr_ok = check_source_files("deep_ok_pkg", ["deep_ok.pion"], [ok_src])
+  assert_eq(cr_ok.diagnostics.length(), 0)
+  // A type error deep in the chain keeps the exact diagnostics of a shallow chain: the bad
+  // level and its parent each report the `if`/`else` mismatch on their own `else if` line
+  // (line 1 is the signature; level k's condition sits on line 2 + 2k).
+  let bad_src = deep_else_if_src("deep_bad", 600, 597)
+  let cr_bad = check_source_files("deep_bad_pkg", ["deep_bad.pion"], [bad_src])
+  let got = check_result_to_json(cr_bad.diagnostics)
+  assert_true(cr_bad.diagnostics.length() == 2, "expected 2 diagnostics, got: " + got)
+  assert_eq(cr_bad.diagnostics[0].code, "E_TYPE_MISMATCH")
+  assert_eq(cr_bad.diagnostics[0].line, 2 + 2 * 597)
+  assert_eq(cr_bad.diagnostics[0].expected, "String")
+  assert_eq(cr_bad.diagnostics[1].code, "E_TYPE_MISMATCH")
+  assert_eq(cr_bad.diagnostics[1].line, 2 + 2 * 596)
+  assert_eq(cr_bad.diagnostics[1].expected, "Int")
+}
