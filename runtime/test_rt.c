@@ -8441,7 +8441,8 @@ static void *zc_grow_writer_thread(void *arg) {
         if (fd >= 0) {
             size_t want = lens[idx++ & 3u];
             if (ftruncate(fd, 0) == 0 && want > 0) {
-                (void)write(fd, ctx->pat, want);
+                ssize_t wr = write(fd, ctx->pat, want);
+                (void)wr;
             }
             close(fd);
         }
