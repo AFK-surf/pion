@@ -721,9 +721,11 @@ done
 echo "(13) versioned dotted -l stems HIT testmeta/testbin while file/colon/rsp/traversal forms BYPASS -> OK"
 
 # 14. Windows targets (`amd64_win`) must NOT cache dotted or CWD-local `.lib` archives:
-#     replacing `probe.1.lib` (or `probe_local.lib`) in CWD must produce updated output on warm build.
+#     replacing `probe.1.lib` (or `probe_local.lib`) in CWD must produce updated output on warm build,
+#     while a non-dotted system lib (`user32`, absent in CWD) still hits `nativebin` cache (proving
+#     the cache path itself is active and cannot false-pass).
 WIN_DOT_DIR="$TMP_DIR/win_dot_cwd"
-mkdir -p "$WIN_DOT_DIR/tool" "$WIN_DOT_DIR/fix_dot/src" "$WIN_DOT_DIR/fix_local/src"
+mkdir -p "$WIN_DOT_DIR/tool" "$WIN_DOT_DIR/fix_dot/src" "$WIN_DOT_DIR/fix_local/src" "$WIN_DOT_DIR/fix_sys/src"
 # Fake clang-cl linker that embeds the contents of any CWD `.lib` passed on argv into the output file
 cat > "$WIN_DOT_DIR/tool/clang-cl" <<'EOF'
 #!/bin/sh
@@ -748,8 +750,13 @@ if not out:
 if not out:
     sys.stderr.write("fake clang-cl: missing output path\n")
     sys.exit(1)
+cnt_path = os.environ.get("FAKE_WIN_LINK_COUNT", "")
+if cnt_path:
+    n = int(open(cnt_path).read().strip()) + 1 if os.path.isfile(cnt_path) else 1
+    open(cnt_path, "w").write(str(n))
 payload = b"WIN_EXE:" + b"|".join(open(p, "rb").read() for p in libs)
 open(out, "wb").write(payload)
+os.chmod(out, 0o755)
 PYW
 EOF
 chmod +x "$WIN_DOT_DIR/tool/clang-cl"
@@ -761,6 +768,31 @@ obj = struct.pack("<HHIIIHH", 0x8664, 0, 0, 0, 0, 0, 0)
 hdr = b"rt.obj/".ljust(16, b" ") + b"0".ljust(12, b" ") + b"0".ljust(6, b" ") + b"0".ljust(6, b" ") + b"100644".ljust(8, b" ") + str(len(obj)).encode().ljust(10, b" ") + b"`\n"
 open(sys.argv[1], "wb").write(b"!<arch>\n" + hdr + obj)
 PYW
+
+# Positive control: non-dotted Windows system lib (not in CWD) hits nativebin cache (links once across 2 builds)
+cat > "$WIN_DOT_DIR/fix_sys/pion.toml" <<'EOF'
+[package]
+name = "fix_sys"
+version = "0.1.0"
+
+[link.windows]
+libs = ["user32"]
+EOF
+printf 'fn main() -> Unit {}\n' > "$WIN_DOT_DIR/fix_sys/src/main.pion"
+(
+  cd "$WIN_DOT_DIR"
+  env -u LIB -u LINK -u _LINK_ -u CL -u _CL_ -u LIBRARY_PATH \
+    FAKE_WIN_LINK_COUNT="$WIN_DOT_DIR/sys_links.cnt" \
+    CC="$WIN_DOT_DIR/tool/clang-cl" PION_RT_LIB="$WIN_DOT_DIR/rt_win.a" \
+    PION_CACHE_DIR="$WIN_DOT_DIR/cas_fix_sys" \
+    "$PIONC" build --release --target amd64_win "$WIN_DOT_DIR/fix_sys"
+  env -u LIB -u LINK -u _LINK_ -u CL -u _CL_ -u LIBRARY_PATH \
+    FAKE_WIN_LINK_COUNT="$WIN_DOT_DIR/sys_links.cnt" \
+    CC="$WIN_DOT_DIR/tool/clang-cl" PION_RT_LIB="$WIN_DOT_DIR/rt_win.a" \
+    PION_CACHE_DIR="$WIN_DOT_DIR/cas_fix_sys" \
+    "$PIONC" build --release --target amd64_win "$WIN_DOT_DIR/fix_sys"
+  [ "$(cat "$WIN_DOT_DIR/sys_links.cnt")" = "1" ] || { echo "FAIL: fix_sys expected 1 link (nativebin HIT), got $(cat "$WIN_DOT_DIR/sys_links.cnt")" >&2; exit 1; }
+)
 
 for wcase in "fix_dot:probe.1" "fix_local:probe_local"; do
   wdir="${wcase%%:*}"
@@ -780,12 +812,14 @@ EOF
     env -u LIB -u LINK -u _LINK_ -u CL -u _CL_ -u LIBRARY_PATH \
       CC="$WIN_DOT_DIR/tool/clang-cl" PION_RT_LIB="$WIN_DOT_DIR/rt_win.a" \
       PION_CACHE_DIR="$WIN_DOT_DIR/cas_${wdir}" \
-      "$PIONC" build --release --target amd64_win -o "$WIN_DOT_DIR/${wdir}_1.exe" "$WIN_DOT_DIR/$wdir"
+      "$PIONC" build --release --target amd64_win "$WIN_DOT_DIR/$wdir"
+    cp "$WIN_DOT_DIR/cas_${wdir}/bin/"*.exe "$WIN_DOT_DIR/${wdir}_1.exe"
     printf 'VAL=43\n' > "${wlib}.lib"
     env -u LIB -u LINK -u _LINK_ -u CL -u _CL_ -u LIBRARY_PATH \
       CC="$WIN_DOT_DIR/tool/clang-cl" PION_RT_LIB="$WIN_DOT_DIR/rt_win.a" \
       PION_CACHE_DIR="$WIN_DOT_DIR/cas_${wdir}" \
-      "$PIONC" build --release --target amd64_win -o "$WIN_DOT_DIR/${wdir}_2.exe" "$WIN_DOT_DIR/$wdir"
+      "$PIONC" build --release --target amd64_win "$WIN_DOT_DIR/$wdir"
+    cp "$WIN_DOT_DIR/cas_${wdir}/bin/"*.exe "$WIN_DOT_DIR/${wdir}_2.exe"
     grep -q 'VAL=17' "$WIN_DOT_DIR/${wdir}_1.exe" || { echo "FAIL: $wdir initial exe missing VAL=17" >&2; exit 1; }
     grep -q 'VAL=43' "$WIN_DOT_DIR/${wdir}_2.exe" || { echo "FAIL: $wdir warm exe retained stale VAL=17 instead of VAL=43!" >&2; exit 1; }
   )
