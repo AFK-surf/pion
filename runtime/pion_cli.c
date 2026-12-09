@@ -1142,6 +1142,27 @@ int32_t pion_cli_create_file_excl(const char *path, const char *data, int64_t le
     return -1;
 }
 
+/* Atomically publish an already-staged file `src_tmp` to `dst` without
+ * replacing any existing entry at `dst`. Returns 0 published, 1 already
+ * exists (leaving `dst` untouched; caller cleans `src_tmp`), -1 IO error. */
+int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
+    if (!src_tmp || !*src_tmp || !dst || !*dst) return -1;
+    wchar_t *wsrc = pion_cli_utf8_to_wide(src_tmp, strlen(src_tmp));
+    wchar_t *wdst = pion_cli_utf8_to_wide(dst, strlen(dst));
+    if (!wsrc || !wdst) {
+        free(wsrc);
+        free(wdst);
+        return -1;
+    }
+    BOOL ok = MoveFileExW(wsrc, wdst, 0);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wsrc);
+    free(wdst);
+    if (ok) return 0;
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return 1;
+    return -1;
+}
+
 /* Open an existing regular file at `path` (without following reparse points)
  * for read/write and acquire an exclusive lock on the handle.
  * Returns handle >= 0 on success, -2 if missing, -3 if symlink/dir/readonly/
@@ -3340,8 +3361,31 @@ static int pion_cli_win_dispose_bound_child(const BY_HANDLE_FILE_INFORMATION *pa
  * newlines or arbitrary UTF-8 round-trip losslessly. */
 char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
     wchar_t *bucket_final = NULL;
-    HANDLE hb = pion_cli_win_open_bucket_handle(cache_dir, bucket, &bucket_final, NULL, NULL);
-    if (hb == INVALID_HANDLE_VALUE) return NULL;
+    HANDLE hb = INVALID_HANDLE_VALUE;
+    if (!bucket || !bucket[0]) {
+        if (!cache_dir || !cache_dir[0]) return NULL;
+        wchar_t *wc = pion_cli_utf8_to_wide(cache_dir, strlen(cache_dir));
+        if (!wc) return NULL;
+        hb = CreateFileW(
+            wc, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        free(wc);
+        if (hb == INVALID_HANDLE_VALUE) return NULL;
+        BY_HANDLE_FILE_INFORMATION binfo;
+        bucket_final = pion_cli_win_final_path_w(hb);
+        if (!GetFileInformationByHandle(hb, &binfo) ||
+            (binfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (binfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            !bucket_final) {
+            free(bucket_final);
+            CloseHandle(hb);
+            return NULL;
+        }
+    } else {
+        hb = pion_cli_win_open_bucket_handle(cache_dir, bucket, &bucket_final, NULL, NULL);
+        if (hb == INVALID_HANDLE_VALUE) return NULL;
+    }
     wchar_t *pat = pion_cli_win_join_w(bucket_final, L"*");
     free(bucket_final);
     if (!pat) { CloseHandle(hb); return NULL; }
@@ -3554,7 +3598,11 @@ static int pion_cli_open_bucket_fd(const char *cache_dir, const char *bucket) {
 /* Length-prefixed listing (`<byte_len>:<raw_name>\n`) so filenames containing
  * newlines or arbitrary bytes round-trip losslessly. */
 char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
-    int bfd = pion_cli_open_bucket_fd(cache_dir, bucket);
+    int bfd = (bucket && bucket[0])
+        ? pion_cli_open_bucket_fd(cache_dir, bucket)
+        : ((cache_dir && cache_dir[0])
+            ? open(cache_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            : -1);
     if (bfd < 0) return NULL;
     DIR *dp = fdopendir(bfd);
     if (!dp) {
@@ -3907,6 +3955,21 @@ int32_t pion_cli_create_file_excl(const char *path, const char *data, int64_t le
     (void)unlink(tmp);
     free(tmp);
     if (lerr == EEXIST) return 1;
+    return -1;
+}
+
+/* Atomically publish an already-staged file `src_tmp` to `dst` without
+ * replacing any existing entry (regular file, symlink, or directory) at `dst`.
+ * Returns 0 published (and unlinks `src_tmp`), 1 already exists (leaving `dst`
+ * untouched; caller cleans `src_tmp`), -1 IO error. */
+int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
+    if (!src_tmp || !*src_tmp || !dst || !*dst) return -1;
+    if (link(src_tmp, dst) == 0) {
+        (void)unlink(src_tmp);
+        return 0;
+    }
+    int err = errno;
+    if (err == EEXIST) return 1;
     return -1;
 }
 

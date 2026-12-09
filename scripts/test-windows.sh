@@ -1306,6 +1306,9 @@ EOF
 cat > "$WIN_GIT_REPO/src/lib.pion" <<'EOF'
 pub fn answer() -> Int { 77 }
 EOF
+cat > "$WIN_GIT_REPO/win_gdep_test.pion" <<'EOF'
+test "ext_only" { debug_assert(answer() == 77, "ext") }
+EOF
 WIN_GIT_PATH="$PATH"
 if [ -d "/c/Program Files/Git/cmd" ]; then
   WIN_GIT_PATH="/c/Program Files/Git/cmd:$WIN_GIT_PATH"
@@ -1349,6 +1352,28 @@ if [ ! -f "$WIN_CO_FILE" ]; then
   echo "FAIL: expected checked-out git dependency file $WIN_CO_FILE" >&2
   exit 1
 fi
+# Verify Windows classifies cached git dependencies as external (`source: "git"`, not `"path"`)
+# and `pionc test --no-run --deps` skips the external git dependency.
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" fetch --json "$WIN_GIT_APP" >"$TMP_DIR/win_git_fetch.json"
+python3 - "$TMP_DIR/win_git_fetch.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("ok") is True, d
+by_name = {p["name"]: p for p in d.get("packages", [])}
+assert by_name.get("win_gdep", {}).get("source") == "git", by_name
+PY
+cat > "$WIN_GIT_APP/win_gapp_test.pion" <<'EOF'
+test "win_gapp_ok" { debug_assert(1 + 1 == 2, "ok") }
+EOF
+env -u MSYS PATH="$WIN_GIT_PATH" PION_CACHE_DIR="$WIN_GIT_CAS" "$PIONC" test --no-run --deps --json "$WIN_GIT_APP" >"$TMP_DIR/win_git_norun.json"
+python3 - "$TMP_DIR/win_git_norun.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("ok") is True and d.get("no_run") is True, d
+assert "win_gdep" not in d.get("packages", []), d
+assert len(d.get("binaries", [])) == 1 and d["binaries"][0]["package"] == "win_gapp", d
+PY
+rm -f "$WIN_GIT_APP/win_gapp_test.pion"
 python3 - "$(cygpath -w "$WIN_CO_FILE")" <<'PY'
 import ctypes, sys
 p = sys.argv[1]

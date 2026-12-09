@@ -1070,6 +1070,49 @@ if os.path.isdir(pdir):
     assert left_s == [], f"unpinnable pins build A leaked priv_obj stage: {left_s}"
 PY
   echo "ws unpinnable pins private stage under low-quota eviction: PASS"
+
+  # 6j2b. Warm chunked workspace + symlinked `pins` dir + 2 modified large deps
+  #       (`big_a` & `big_b` both MISS with warm chunk `.o` HITs under `--jobs 4`):
+  #       MUST emit the symlink `pins` warning and terminate cleanly without
+  #       infinite `chunk_evicted` retry loops in `reap_one_worker`.
+  SYM_WS="$TMP_DIR/ws_sympins"
+  SYM_CAS="$TMP_DIR/cas_sympins"
+  cp -R "$WS_DIR" "$SYM_WS"
+  mkdir -p "$SYM_CAS"
+  PION_CACHE_DIR="$SYM_CAS" "$PIONC" build --jobs 4 -o "$TMP_DIR/ws_sym1" "$SYM_WS/app"
+  SYM_OUT1="$("$TMP_DIR/ws_sym1" | strip_cr)"
+  python3 - "$SYM_CAS/obj" <<'PY'
+import os, sys
+objs = [f for f in os.listdir(sys.argv[1]) if f.endswith(".objs")]
+assert len(objs) >= 2, f"expected >=2 split .objs manifests in primed CAS, got {objs}"
+PY
+  gen 91 0 "$DOLLAR_LOCAL_SYM" "caller" > "$SYM_WS/big_a/src/lib.pion"
+  gen 29 0 "$DOLLAR_LOCAL_SYM" "provider" > "$SYM_WS/big_b/src/lib.pion"
+  mv "$SYM_CAS/pins" "$TMP_DIR/sym_real_pins"
+  ln -s "$TMP_DIR/sym_real_pins" "$SYM_CAS/pins"
+  python3 - "$PIONC" "$SYM_CAS" "$TMP_DIR/ws_sym2" "$SYM_WS/app" <<'PY'
+import os, subprocess, sys
+pionc, cas, out_bin, app_dir = sys.argv[1:5]
+env = dict(os.environ)
+env["PION_CACHE_DIR"] = cas
+try:
+    cp = subprocess.run(
+        [pionc, "build", "--jobs", "4", "-o", out_bin, app_dir],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+except subprocess.TimeoutExpired as e:
+    raise SystemExit(f"FAIL: symlinked pins chunked rebuild hung (>30s): {e}")
+if cp.returncode != 0:
+    raise SystemExit(f"FAIL: symlinked pins chunked rebuild failed rc={cp.returncode}: {cp.stderr}")
+if "warning: CAS pins path" not in cp.stderr or "symlink" not in cp.stderr:
+    raise SystemExit(f"FAIL: missing symlink pins warning in stderr: {cp.stderr!r}")
+PY
+  SYM_OUT2="$("$TMP_DIR/ws_sym2" | strip_cr)"
+  [ -n "$SYM_OUT2" ] && [ "$SYM_OUT2" != "$SYM_OUT1" ] || fail "ws symlinked pins rebuild did not reflect edits ($SYM_OUT1 -> $SYM_OUT2)"
+  echo "ws warm chunked rebuild with symlinked pins (no chunk_evicted loop): PASS"
 fi
 
 # 6b-noexec. POSIX-only: copy QBE to a non-executable path with the same content SHA-256;

@@ -2270,12 +2270,16 @@ fn drv_cas_safe_stem(name : String) -> String {
 ///|
 /// Decodes the length-prefixed (`<byte_len>:<raw_name>\n`) listing returned by
 /// `pion_cli_cas_list_bucket_nofollow`, preserving filenames with newlines.
-fn drv_cas_list_bucket_nofollow(cache_dir : String, bucket : String) -> Array[String] {
+/// Returns `None` when the directory cannot be opened (e.g. `EACCES` or symlink).
+fn drv_cas_list_bucket_nofollow_opt(
+  cache_dir : String,
+  bucket : String,
+) -> Option[Array[String]] {
   let c = cache_dir
   let b = bucket
   let ptr = c_cli_cas_list_bucket_nofollow(drv_cpath(c), drv_cpath(b))
   if ptr_is_null(ptr) {
-    return []
+    return None
   }
   let txt = cstr_to_str(ptr)
   ptr_free(ptr)
@@ -2313,7 +2317,23 @@ fn drv_cas_list_bucket_nofollow(cache_dir : String, bucket : String) -> Array[St
       i = i + 1
     }
   }
-  out
+  Some(out)
+}
+
+///|
+fn drv_cas_list_bucket_nofollow(cache_dir : String, bucket : String) -> Array[String] {
+  match drv_cas_list_bucket_nofollow_opt(cache_dir, bucket) {
+    Some(v) => v
+    None => []
+  }
+}
+
+///|
+/// Lists `dir` without following a symlink at `dir`; returns `None` if `dir`
+/// cannot be opened (e.g. mode `0100` unreadable directory). Preserves all
+/// legal POSIX filename characters including literal backslashes.
+fn drv_list_dir_checked_nofollow(_world : World, dir : String) -> Option[Array[String]] {
+  drv_cas_list_bucket_nofollow_opt(dir, "")
 }
 
 ///|
@@ -3349,6 +3369,7 @@ extern "C" fn c_cli_win_argv(idx : Int) -> Ptr = "pion_cli_win_argv"
 ///|
 /// Atomically create a new file at `path` without replacing an existing entry (`libpionrt_cli.a`).
 extern "C" fn c_cli_create_file_excl(path : Ptr, data : Ptr, len : Int64) -> Int = "pion_cli_create_file_excl"
+extern "C" fn c_cli_publish_file_excl(src_tmp : Ptr, dst : Ptr) -> Int = "pion_cli_publish_file_excl"
 
 ///|
 /// Open existing regular file without following symlinks and acquire exclusive lock (`libpionrt_cli.a`).
@@ -5535,7 +5556,21 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
   if kind == 0 {
     let _ = fs_mkdir_p(world, pins_dir)
   }
-  if drv_lstat_kind(pins_dir) != 2 {
+  let kind2 = drv_lstat_kind(pins_dir)
+  if kind2 != 2 {
+    let reason = if kind2 == 3 {
+      "is a symlink (expected a real directory)"
+    } else {
+      "is not a real directory"
+    }
+    io_eprintln(
+      world,
+      "warning: CAS pins path `" +
+      pins_dir +
+      "` " +
+      reason +
+      "; shared CAS publishing disabled for this run (use PION_DEP_CACHE_DIR or `pionc test --no-run` instead of symlinking CAS buckets)",
+    )
     return DrvCasPinSession::{
       cache_dir: cache_dir,
       data_path: "",
@@ -5558,6 +5593,12 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
   // `$PION_CACHE_DIR` with identical PIDs never deadlock on `index.tsv.lock`.
   let idx_lk = drv_cas_index_lock(world, cache_dir)
   if idx_lk < 0L {
+    io_eprintln(
+      world,
+      "warning: failed to lock CAS index `" +
+      cache_dir +
+      "/index.tsv.lock`; shared CAS publishing disabled for this run",
+    )
     return DrvCasPinSession::{
       cache_dir: cache_dir,
       data_path: "",
@@ -5595,6 +5636,14 @@ fn drv_cas_pin_open(world : World, cache_dir : String) -> DrvCasPinSession {
     attempt = attempt + 1
   }
   c_fs_unlock(idx_lk)
+  if lk < 0L {
+    io_eprintln(
+      world,
+      "warning: failed to acquire CAS pin lock under `" +
+      pins_dir +
+      "`; shared CAS publishing disabled for this run",
+    )
+  }
   DrvCasPinSession::{
     cache_dir: cache_dir,
     data_path: data_path,
@@ -6370,8 +6419,17 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
   }
   if bucket == "testbin" {
     match drv_cas_strip_one_suffix(name, [".exe.syms", ".wasm.syms", ".syms", ".exe", ".wasm", ".o", ""]) {
-      Some(stem) =>
-        (stem.length() == 16 || stem.length() == 64) && drv_is_lower_hex_slice(stem, 0, stem.length())
+      Some(stem) => {
+        let hex_stem = if stem.length() == 67 && drv_starts_with(stem, "uc_") {
+          slice_str(stem, 3, 67)
+        } else if stem.length() == 70 && drv_starts_with(stem, "uctmp_") {
+          slice_str(stem, 6, 70)
+        } else {
+          stem
+        }
+        (hex_stem.length() == 16 || hex_stem.length() == 64) &&
+          drv_is_lower_hex_slice(hex_stem, 0, hex_stem.length())
+      }
       None => false
     }
   } else if bucket == "bin" || bucket == "benchbin" {
@@ -7369,22 +7427,186 @@ fn drv_canon_path_with_ancestor(world : World, raw : String) -> String {
 }
 
 ///|
-/// Git dependency cache: `$PION_CACHE_DIR/git`, else `$HOME/.cache/pion/git`.
-/// `repos/<sha256(url)>.git` are bare mirrors, `checkouts/<rev>` the shared
-/// read-only source trees every worktree builds from.
-fn drv_git_cache_root(world : World) -> String {
-  let custom = drv_env_str(world, "PION_CACHE_DIR")
-  let raw = if custom.length() > 0 {
-    drv_normalize_path(custom + "/git")
+fn drv_is_host_path_sep(is_win : Bool, c : Int) -> Bool {
+  c == 47 || (is_win && c == 92)
+}
+
+///|
+fn drv_join_native_child(is_win : Bool, dir : String, name : String) -> String {
+  if dir.length() == 0 {
+    return name
+  }
+  if name.length() == 0 {
+    return dir
+  }
+  if drv_is_host_path_sep(is_win, str_code_at(dir, dir.length() - 1)) {
+    dir + name
   } else {
-    let home = drv_env_str(world, "HOME")
-    if home.length() > 0 {
-      drv_normalize_path(drv_join_path(home, ".cache/pion/git"))
-    } else {
-      drv_join_path(drv_temp_dir(world), "pion-git")
+    dir + "/" + name
+  }
+}
+
+///|
+fn drv_is_root_prefix(is_win : Bool, s : String) -> Bool {
+  let n = s.length()
+  if n == 1 && drv_is_host_path_sep(is_win, str_code_at(s, 0)) {
+    return true
+  }
+  if is_win && n == 3 && str_code_at(s, 1) == 58 && drv_is_host_path_sep(true, str_code_at(s, 2)) {
+    return true
+  }
+  false
+}
+
+///|
+/// Strips only redundant trailing host separators and trailing `/.` segments
+/// (stopping at `/` or `C:\`) so `lstat` preserves the final entry's symlink
+/// identity without ever lexically folding `..` or following symlinks.
+fn drv_clean_cache_root_nofollow(raw : String) -> String {
+  let is_win = c_cli_is_windows() != 0
+  let mut s = raw
+  let mut changed = true
+  while changed {
+    changed = false
+    while s.length() > 1 &&
+      !drv_is_root_prefix(is_win, s) &&
+      drv_is_host_path_sep(is_win, str_code_at(s, s.length() - 1)) {
+      s = slice_str(s, 0, s.length() - 1)
+      changed = true
+    }
+    let n = s.length()
+    if n >= 2 &&
+      str_code_at(s, n - 1) == 46 &&
+      drv_is_host_path_sep(is_win, str_code_at(s, n - 2)) {
+      if n == 2 {
+        s = slice_str(s, 0, 1)
+      } else if is_win && n == 4 && str_code_at(s, 1) == 58 {
+        s = slice_str(s, 0, 3)
+      } else {
+        s = slice_str(s, 0, n - 2)
+      }
+      changed = true
     }
   }
-  drv_canon_path_with_ancestor(world, raw)
+  s
+}
+
+///|
+/// Raw (non-canonicalized) git dependency cache root: `$PION_GIT_CACHE_DIR`,
+/// else `$PION_DEP_CACHE_DIR/git`, else `$PION_CACHE_DIR/git`, else
+/// `$HOME/.cache/pion/git`. Preserves symlinks and kernel `..` semantics so
+/// `cache stats` and `cache clear --all` never follow a legacy symlink or
+/// lexically mis-fold `..` across symlinks / `ELOOP`.
+fn drv_git_cache_root_raw(world : World) -> String {
+  let is_win = c_cli_is_windows() != 0
+  let custom_git = drv_env_str(world, "PION_GIT_CACHE_DIR")
+  let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
+  let custom = drv_env_str(world, "PION_CACHE_DIR")
+  if custom_git.length() > 0 {
+    return drv_clean_cache_root_nofollow(custom_git)
+  }
+  if custom_dep.length() > 0 {
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom_dep, "git"))
+  }
+  if custom.length() > 0 {
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom, "git"))
+  }
+  let home = drv_env_str(world, "HOME")
+  if home.length() > 0 {
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, home, ".cache/pion/git"))
+  } else {
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, drv_temp_dir(world), "pion-git"))
+  }
+}
+
+///|
+/// Validates and resolves a cache root path preserving leaf symlink identity
+/// and strict OS traversal semantics for any `..` segments:
+/// - If `raw` contains `..`, the prefix through the last `..` MUST already
+///   exist as a real directory (`drv_lstat_kind == 2`), rejecting non-existent
+///   (`absent/..`), non-directory (`file/..`), or cyclic (`ELOOP`) ancestors
+///   instead of lexically folding them away.
+/// - Cold cache directories without invalid `..` ancestors are allowed and
+///   created on demand by `fetch`.
+fn drv_validate_cache_root_nofollow(
+  world : World,
+  raw : String,
+) -> Result[String, String] {
+  let is_win = c_cli_is_windows() != 0
+  let cleaned = drv_clean_cache_root_nofollow(raw)
+  let n = cleaned.length()
+  let mut last_dd_end = -1
+  let mut i = 0
+  while i < n {
+    while i < n && drv_is_host_path_sep(is_win, str_code_at(cleaned, i)) {
+      i = i + 1
+    }
+    let start = i
+    while i < n && !drv_is_host_path_sep(is_win, str_code_at(cleaned, i)) {
+      i = i + 1
+    }
+    if i - start == 2 && str_code_at(cleaned, start) == 46 && str_code_at(cleaned, start + 1) == 46 {
+      last_dd_end = i
+    }
+  }
+  let resolved = if last_dd_end > 0 {
+    let prefix = slice_str(cleaned, 0, last_dd_end)
+    if drv_lstat_kind(prefix) != 2 {
+      return Err(
+        "invalid cache directory `" +
+        raw +
+        "`: parent path `" +
+        prefix +
+        "` is not an accessible directory",
+      )
+    }
+    let canon_prefix = match drv_canon_out_path(world, prefix) {
+      Ok(cp) => cp
+      Err(e) => return Err(e)
+    }
+    let mut rest_i = last_dd_end
+    while rest_i < n && drv_is_host_path_sep(is_win, str_code_at(cleaned, rest_i)) {
+      rest_i = rest_i + 1
+    }
+    if rest_i < n {
+      drv_join_native_child(is_win, canon_prefix, slice_str(cleaned, rest_i, n))
+    } else {
+      canon_prefix
+    }
+  } else {
+    cleaned
+  }
+  let k = drv_lstat_kind(resolved)
+  if k < 0 || (k != 0 && k != 2 && k != 3) {
+    return Err("invalid cache directory `" + raw + "`: path is not an accessible directory")
+  }
+  Ok(resolved)
+}
+
+///|
+fn drv_git_cache_root_nofollow_checked(world : World) -> Result[String, String] {
+  drv_validate_cache_root_nofollow(world, drv_git_cache_root_raw(world))
+}
+
+///|
+fn drv_registry_cache_root_nofollow_checked(world : World) -> Result[String, String] {
+  drv_validate_cache_root_nofollow(world, drv_registry_cache_root(world))
+}
+
+///|
+/// Validated canonical git dependency cache root for `fetch` / workspace loading
+/// and `cache prune`: rejects invalid `..` ancestors identically to `cache stats`
+/// and `cache clear --all`, then resolves existing ancestor symlinks (e.g. macOS
+/// `/var -> /private/var`) so `ws.git_root` matches canonical checkout paths.
+fn drv_git_cache_root_checked(world : World) -> Result[String, String] {
+  let valid = match drv_git_cache_root_nofollow_checked(world) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  match drv_canon_out_path(world, valid) {
+    Ok(cp) => Ok(cp)
+    Err(_) => Ok(valid)
+  }
 }
 
 ///|
@@ -7480,8 +7702,8 @@ fn drv_find_in_abs_path(world : World, bin_name : String) -> String {
   if path_env.length() == 0 {
     return ""
   }
-  let win = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
-  let sep = if win || drv_find_substr(path_env, ";", 0) >= 0 { 59 } else { 58 }
+  let win = c_cli_is_windows() != 0
+  let sep = if win { 59 } else { 58 }
   let dirs = drv_split_char(path_env, sep)
   let mut i = 0
   while i < dirs.length() {
@@ -7727,6 +7949,8 @@ enum DrvPinOutcome {
 ///|
 struct DrvGitCtx {
   git_root : String
+  git_root_canon : String
+  explicit_git_root : Bool
   old_lock : Array[LockEntry]
   new_lock : Array[LockEntry]
   fetched : Map[String, Bool]
@@ -7953,7 +8177,7 @@ fn drv_resolve_root_pin(
           ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
           return Ok(None)
         }
-        if !drv_is_external_pkg(ctx.git_root, pdir) {
+        if !drv_is_external_pkg(world, ctx, pdir) {
           has_local_path = true
         }
       }
@@ -8635,15 +8859,17 @@ fn drv_git_collect_peer_pins(
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
-    if drv_ends_with(name, ".pin.lock") {
+    if drv_is_pion_git_pin_lock_name(name) {
       let lp = pins_dir + "/" + name
-      if lp != self_lock_path {
+      if lp != self_lock_path && drv_lstat_kind(lp) == 1 {
         let dp = pins_dir + "/" + slice_str(name, 0, name.length() - 5)
         let lp_c = lp
         let lk = c_fs_trylock(drv_cpath(lp_c))
         if lk >= 0L {
           c_fs_unlock(lk)
-          let _ = fs_remove_if_exists(world, dp)
+          if drv_lstat_kind(dp) == 1 {
+            let _ = fs_remove_if_exists(world, dp)
+          }
           let _ = fs_remove_if_exists(world, lp)
         } else if drv_lstat_kind(dp) == 1 {
           match fs_read(world, dp) {
@@ -8677,7 +8903,7 @@ fn drv_git_collect_peer_pins(
           all_readable = false
         }
       }
-    } else if drv_find_substr(name, ".pin.tmp.", 0) > 0 {
+    } else if drv_is_pion_git_pin_tmp_name(name) {
       let tp = pins_dir + "/" + name
       if drv_lstat_kind(tp) == 1 {
         let tp_c = tp
@@ -10009,7 +10235,9 @@ fn drv_git_harden_repos_v2_for_gc(world : World, git_root : String) -> Unit {
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
-    if drv_ends_with(name, ".git") {
+    if name.length() == 68 &&
+      drv_is_lower_hex_slice(name, 0, 64) &&
+      slice_str(name, 64, 68) == ".git" {
       let repo = repos_dir + "/" + name
       if drv_lstat_kind(repo) == 2 {
         let mut need_cfg = false
@@ -11236,7 +11464,7 @@ fn drv_load_dep_edges(
     // onto a same-named consumer root pin.
     let is_ext_git_pkg = match git_origin {
       Some(_) => true
-      None => drv_is_external_pkg(ctx.git_root, norm_dir)
+      None => drv_is_external_pkg(world, ctx, norm_dir)
     }
     let mut used_root_pin = false
     if !raw_dep.workspace &&
@@ -11463,8 +11691,7 @@ fn drv_load_workspace_dfs(
     (match git_origin {
       Some(_) => false
       None => true
-    }) &&
-    !drv_is_external_pkg(ctx.git_root, norm_dir) {
+    }) {
     if !via_dev &&
       (ctx.dev_mode == 2 || (ctx.dev_mode == 1 && ctx.dev_roots.contains(norm_dir))) {
       ctx.dev_pending.push(DrvDevPending::{
@@ -11825,7 +12052,7 @@ fn drv_same_pin_workspace(
   raw_child_dir : String,
   canon_child_dir : String,
 ) -> Bool {
-  if drv_is_external_pkg(ctx.git_root, canon_child_dir) {
+  if drv_is_external_pkg(world, ctx, canon_child_dir) {
     return false
   }
   if ctx.ws_member_canon.contains(canon_child_dir) {
@@ -12294,8 +12521,17 @@ fn drv_load_workspace_core_ex(
   } else {
     drv_resolve_qbe_target(world)
   }
+  let git_root_resolved = match drv_git_cache_root_checked(world) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let git_root_canon = drv_canon_dir(world, git_root_resolved)
+  let explicit_git_root = drv_env_str(world, "PION_GIT_CACHE_DIR").length() > 0 ||
+    drv_env_str(world, "PION_DEP_CACHE_DIR").length() > 0
   let ctx = DrvGitCtx::{
-    git_root: drv_git_cache_root(world),
+    git_root: git_root_resolved,
+    git_root_canon: git_root_canon,
+    explicit_git_root: explicit_git_root,
     old_lock: old_lock,
     new_lock: [],
     fetched: Map([]),
@@ -12771,9 +13007,97 @@ fn drv_load_workspace_nodes(
 }
 
 ///|
-/// Packages fetched into the git cache are external: `pionc test` skips them.
-fn drv_is_external_pkg(git_root : String, dir : String) -> Bool {
-  drv_starts_with(drv_normalize_path(dir) + "/", git_root + "/")
+fn drv_is_git_source_id(source_id : String) -> Bool {
+  drv_starts_with(source_id, "git|")
+}
+
+///|
+fn drv_slash_key(is_win : Bool, p : String) -> String {
+  if !is_win {
+    return drv_normalize_path(p)
+  }
+  let sb = StringBuilder()
+  let n = p.length()
+  let mut run = 0
+  let mut i = 0
+  while i < n {
+    if str_code_at(p, i) == 92 {
+      if i > run {
+        sb.write_string(slice_str(p, run, i))
+      }
+      sb.write_char('/')
+      run = i + 1
+    }
+    i = i + 1
+  }
+  let slashed = if run == 0 {
+    p
+  } else {
+    if run < n {
+      sb.write_string(slice_str(p, run, n))
+    }
+    sb.to_string()
+  }
+  drv_ascii_lower(drv_normalize_path(slashed))
+}
+
+///|
+/// Returns true iff normalized slash-key `nd` (ending in `/`) lies inside a
+/// Pion-owned `<git_root>/{checkouts,sparse}/<40|64hex>/` checkout tree.
+fn drv_is_pion_git_checkout_path(ng : String, nd : String) -> Bool {
+  let pref_co = ng + "/checkouts/"
+  let pref_sp = ng + "/sparse/"
+  let off = if drv_starts_with(nd, pref_co) {
+    pref_co.length()
+  } else if drv_starts_with(nd, pref_sp) {
+    pref_sp.length()
+  } else {
+    -1
+  }
+  if off < 0 {
+    return false
+  }
+  let slash = drv_find_substr(nd, "/", off)
+  if slash <= off {
+    return false
+  }
+  lock_is_hex_oid(slice_str(nd, off, slash))
+}
+
+///|
+/// Classifies whether canonical package directory `dir` belongs to an external
+/// git cache checkout for root-pin resolution. Explicit workspace members are
+/// never external. Real Pion `{checkouts,sparse}/<40|64hex>/` trees are always
+/// external. When `PION_GIT_CACHE_DIR` or `PION_DEP_CACHE_DIR` is explicitly
+/// set, only those Pion checkout buckets count as external so user projects
+/// and sibling/external workspaces under a shared directory never silently
+/// change dependency resolution. Under the default private `$PION_CACHE_DIR/git`
+/// bucket, non-workspace synthetic paths remain eligible when `ctx.anchor_root`
+/// is outside `git_root`.
+fn drv_is_external_pkg(world : World, ctx : DrvGitCtx, dir : String) -> Bool {
+  if ctx.ws_member_canon.contains(dir) {
+    return false
+  }
+  let is_win = c_cli_is_windows() != 0
+  let nd = drv_slash_key(is_win, dir) + "/"
+  let ng = drv_slash_key(is_win, ctx.git_root_canon)
+  if drv_is_pion_git_checkout_path(ng, nd) {
+    return true
+  }
+  if ctx.explicit_git_root {
+    return false
+  }
+  let na = drv_slash_key(is_win, ctx.anchor_root) + "/"
+  if drv_starts_with(na, ng + "/") {
+    return false
+  }
+  if !drv_starts_with(nd, ng + "/") {
+    return false
+  }
+  match drv_find_enclosing_workspace(world, dir) {
+    Some(_) => false
+    None => true
+  }
 }
 
 ///|
@@ -14312,6 +14636,7 @@ fn drv_cstub_try_hit(
   trace_cas : Bool,
   file_hash_memo : Map[String, String],
   absent_memo : Map[String, Bool],
+  out_consumed : Array[String],
 ) -> Option[String] {
   let dep_manifest_path = cache_dir + "/obj/cstub_dep_" + base_key + ".deps"
   let (hdrs, sys_dirs, absent) = match drv_cstub_read_dep_manifest(world, dep_manifest_path) {
@@ -14364,7 +14689,14 @@ fn drv_cstub_try_hit(
   let final_key = drv_cstub_final_key(base_key, hdrs_fp)
   let obj_path = cache_dir + "/obj/cstub_" + final_key + ".o"
   match drv_lstat_regular_size(world, obj_path) {
-    Some(_) => Some(final_key)
+    Some(_) => {
+      let mut hi = 0
+      while hi < hdrs.length() {
+        out_consumed.push(hdrs[hi])
+        hi = hi + 1
+      }
+      Some(final_key)
+    }
     None => None
   }
 }
@@ -14557,6 +14889,55 @@ fn drv_cstub_parse_and_hash_deps(
 }
 
 ///|
+/// Records all raw dependency paths emitted by the C compiler into `dep_tmp`
+/// (independent of whether CAS pinning or publishing succeeds). Returns `true`
+/// iff `dep_tmp` existed and parsed cleanly; `false` means transitive header
+/// dependencies are unknown (e.g. `-MP` phony rules or missing depfile).
+fn drv_cstub_collect_depfile_paths(
+  world : World,
+  is_cl_exe : Bool,
+  dep_tmp : String,
+  out_consumed : Array[String],
+) -> Bool {
+  match drv_lstat_regular_size(world, dep_tmp) {
+    Some(_) => ()
+    None => return false
+  }
+  let txt = match fs_read(world, dep_tmp) {
+    Ok(t) => t
+    Err(_) => return false
+  }
+  let raw_deps : Array[String] = if is_cl_exe {
+    match cas_parse_msvc_source_deps(txt) {
+      Some((msvc_src, incs)) => {
+        if msvc_src.length() > 0 {
+          out_consumed.push(msvc_src)
+        }
+        incs
+      }
+      None => return false
+    }
+  } else {
+    match cas_parse_depfile(txt) {
+      Some((_, deps)) => deps
+      None => return false
+    }
+  }
+  let mut i = 0
+  while i < raw_deps.length() {
+    if raw_deps[i].length() > 0 {
+      out_consumed.push(raw_deps[i])
+      let gch = raw_deps[i] + ".gch"
+      if drv_lstat_kind(gch) != 0 {
+        out_consumed.push(gch)
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
 /// Publishes a freshly compiled `c_source` object to CAS under `index.tsv.lock`
 /// after pinning (or keeps the local staged `obj_tmp` and defers `stage_dir`
 /// cleanup to `pin.temp_dirs` when `post_src_hash != src_hash` or pinning fails).
@@ -14581,10 +14962,31 @@ fn drv_cstub_publish_one(
   out_new_keys : Array[String],
   out_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
+  out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
 ) -> Result[(String, String, Bool), String] {
   match drv_lstat_regular_size(world, obj_tmp) {
     Some(_) => ()
     None => return Err("empty or invalid c_source object " + obj_tmp)
+  }
+  if out_inputs_incomplete.length() > 0 {
+    if !drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed) {
+      out_inputs_incomplete[0] = true
+    }
+  }
+  if base_key.length() == 0 {
+    let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
+      Some(h) => h
+      None => drv_tmp_tag(world, obj_tmp)
+    }
+    let local_key = drv_cstub_final_key("norun_local", "local:" + obj_hash)
+    if trace_cas {
+      io_eprintln(
+        world,
+        "[cas] cstub=" + src_path + " BYPASS (test --no-run)",
+      )
+    }
+    return Ok((local_key, obj_tmp, true))
   }
   // Re-hash `src_path` uncached after compile: if it changed since `src_hash`
   // or we cannot pin CAS entries, skip CAS publishing completely and link
@@ -14624,6 +15026,9 @@ fn drv_cstub_publish_one(
   {
     Ok(v) => v
     Err(reason) => {
+      if out_inputs_incomplete.length() > 0 {
+        out_inputs_incomplete[0] = true
+      }
       let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
         Some(h) => h
         None => drv_tmp_tag(world, obj_tmp)
@@ -14965,7 +15370,8 @@ fn drv_compile_ws_c_sources(
         src_hash,
       )
       let mut hit_final_key = ""
-      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo) {
+      let no_track : Array[String] = []
+      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, no_track) {
         Some(fk) => {
           let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
           if drv_cas_pin_and_verify(
@@ -15237,6 +15643,8 @@ fn drv_compile_ws_c_sources(
         out_new_keys,
         out_new_sizes,
         pin,
+        [],
+        [],
       )
       {
         Err(e) => {
@@ -15279,21 +15687,29 @@ fn drv_find_in_path(world : World, bin_name : String) -> String {
   if path_env.length() == 0 {
     return ""
   }
-  let sep = if drv_env_str(world, "OS") == "Windows_NT" ||
-    drv_find_substr(path_env, ";", 0) >= 0 {
-    59
-  } else {
-    58
-  }
+  let is_win = c_cli_is_windows() != 0
+  let sep = if is_win { 59 } else { 58 }
   let dirs = drv_split_char(path_env, sep)
   let mut i = 0
   while i < dirs.length() {
-    let d = dirs[i]
-    if d.length() > 0 {
-      let cand = drv_join_path(d, bin_name)
-      if fs_exists(world, cand) {
-        return cand
-      }
+    let raw_d = dirs[i]
+    let d = if is_win &&
+      raw_d.length() >= 2 &&
+      str_code_at(raw_d, 0) == 34 &&
+      str_code_at(raw_d, raw_d.length() - 1) == 34 {
+      slice_str(raw_d, 1, raw_d.length() - 1)
+    } else {
+      raw_d
+    }
+    let cand = if d.length() > 0 {
+      drv_join_native_child(is_win, d, bin_name)
+    } else if !is_win {
+      bin_name
+    } else {
+      ""
+    }
+    if cand.length() > 0 && drv_is_exec_file(cand) {
+      return cand
     }
     i = i + 1
   }
@@ -15419,6 +15835,9 @@ fn drv_compile_pkg_rc_sources(
   pin : DrvCasPinSession,
   quiet : Bool,
   test_only : Bool,
+  out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
+  bypass_cache : Bool,
 ) -> Result[Unit, String] {
   if !drv_target_is_windows(qbe_target) {
     return Ok(())
@@ -15508,6 +15927,13 @@ fn drv_compile_pkg_rc_sources(
     let rc_hash = sha256_hex(rc_txt)
     let rc_dir_raw = drv_parent_dir(rc_path)
     let rc_dir = if rc_dir_raw.length() > 0 { rc_dir_raw } else { "." }
+    out_consumed.push(rc_path)
+    // Windows RC tools (`rc.exe` / `windres`) do not emit a depfile and can
+    // `#include` or reference resources in subdirectories; mark transitive
+    // inputs incomplete so `-o` refuses overwriting existing files fail-closed.
+    if out_inputs_incomplete.length() > 0 {
+      out_inputs_incomplete[0] = true
+    }
     let res_fp = drv_rc_dir_fp(world, rc_dir, file_hash_memo)
     let key = sha256_hex(
       "rc-v1|" +
@@ -15525,7 +15951,8 @@ fn drv_compile_pkg_rc_sources(
     )
     let res_path = cache_dir + "/obj/rc_" + key + ".res"
     let mut final_res_path = res_path
-    if drv_is_nonempty_regular_file(world, res_path) &&
+    if !bypass_cache &&
+      drv_is_nonempty_regular_file(world, res_path) &&
       drv_cas_pin_and_verify(world, cache_dir, pin, ["rc_" + key], [res_path]) {
       if trace_cas {
         io_eprintln(
@@ -15560,7 +15987,7 @@ fn drv_compile_pkg_rc_sources(
           ")",
         )
       }
-      if drv_cas_publish_file_pinned(world, cache_dir, pin, ["rc_" + key], res_tmp, res_path) {
+      if !bypass_cache && drv_cas_publish_file_pinned(world, cache_dir, pin, ["rc_" + key], res_tmp, res_path) {
         let sz = fs_size(world, res_path)
         out_new_keys.push("rc_" + key)
         out_new_sizes.push(if sz > 0L { sz } else { 0L })
@@ -16498,10 +16925,14 @@ fn drv_bin_cache_eligible(
   qbe_target : String,
   opts : DrvLinkOpts,
 ) -> Bool {
-  if opts.search_paths.length() > 0 {
+  if opts.search_paths.length() > 0 || opts.objects.length() > 0 {
     return false
   }
   if drv_env_str(world, "LIBRARY_PATH").length() > 0 {
+    return false
+  }
+  if !drv_target_is_apple(qbe_target) && !drv_target_is_windows(qbe_target) &&
+    drv_env_str(world, "LD_RUN_PATH").length() > 0 {
     return false
   }
   if drv_target_is_windows(qbe_target) {
@@ -16515,6 +16946,17 @@ fn drv_bin_cache_eligible(
     if win_lib.length() > 0 && !drv_win_lib_env_is_system_only(world, win_lib) {
       return false
     }
+  }
+  let mut li = 0
+  while li < opts.libs.length() {
+    let lib = opts.libs[li]
+    if drv_find_substr(lib, "/", 0) >= 0 ||
+      drv_find_substr(lib, "\\", 0) >= 0 ||
+      drv_find_substr(lib, ".", 0) >= 0 ||
+      drv_find_substr(lib, ":", 0) >= 0 {
+      return false
+    }
+    li = li + 1
   }
   let mut i = 0
   while i < opts.flags.length() {
@@ -16564,7 +17006,33 @@ fn drv_bin_key(
 }
 
 ///|
-fn drv_copy_file(world : World, src : String, dst : String) -> Result[String, String] {
+fn drv_publish_tmp_excl(world : World, tmp : String, dst : String) -> Result[String, String] {
+  let t_loc = tmp
+  let d_loc = dst
+  let rc = c_cli_publish_file_excl(drv_cpath(t_loc), drv_cpath(d_loc))
+  if rc == 0 {
+    Ok(dst)
+  } else {
+    let _ = fs_remove(world, tmp)
+    if rc == 1 {
+      Err(
+        "refusing to overwrite existing output path `" +
+        dst +
+        "`: transitive C/resource dependencies could not be completely verified (export to a new path or remove the existing file first)",
+      )
+    } else {
+      Err("failed to publish " + dst)
+    }
+  }
+}
+
+///|
+fn drv_copy_file_ex(
+  world : World,
+  src : String,
+  dst : String,
+  no_replace : Bool,
+) -> Result[String, String] {
   drv_ensure_parent_dir(world, dst)
   let b = match fs_read_bytes(world, src) {
     Err(e) => return Err("failed to read " + src + ": " + e)
@@ -16579,13 +17047,20 @@ fn drv_copy_file(world : World, src : String, dst : String) -> Result[String, St
   let res : Result[String, String] = match fs_write_bytes(world, tmp, b) {
     Err(e) => Err("failed to write " + dst + ": " + e)
     Ok(_) =>
-      if drv_publish_tmp(world, tmp, dst, false) {
+      if no_replace {
+        drv_publish_tmp_excl(world, tmp, dst)
+      } else if drv_publish_tmp(world, tmp, dst, false) {
         Ok(dst)
       } else {
         Err("failed to replace " + dst)
       }
   }
   drv_staged_result(res, drv_drop_out_stage(world, stage))
+}
+
+///|
+fn drv_copy_file(world : World, src : String, dst : String) -> Result[String, String] {
+  drv_copy_file_ex(world, src, dst, false)
 }
 
 ///|
@@ -16693,12 +17168,13 @@ fn drv_macos_resign_adhoc(
 }
 
 ///|
-fn drv_copy_file_exec(
+fn drv_copy_file_exec_ex(
   world : World,
   src : String,
   dst : String,
   is_windows : Bool,
   is_apple : Bool,
+  no_replace : Bool,
 ) -> Result[String, String] {
   if !drv_is_nonempty_regular_file(world, src) {
     return Err("cached binary is missing or empty: " + src)
@@ -16734,7 +17210,9 @@ fn drv_copy_file_exec(
           Err(e)
         }
         Ok(_) =>
-          if drv_publish_tmp(world, tmp, dst, false) {
+          if no_replace {
+            drv_publish_tmp_excl(world, tmp, dst)
+          } else if drv_publish_tmp(world, tmp, dst, false) {
             Ok(dst)
           } else {
             Err("failed to replace " + dst)
@@ -16743,6 +17221,17 @@ fn drv_copy_file_exec(
     }
   }
   drv_staged_result(res, drv_drop_out_stage(world, stage))
+}
+
+///|
+fn drv_copy_file_exec(
+  world : World,
+  src : String,
+  dst : String,
+  is_windows : Bool,
+  is_apple : Bool,
+) -> Result[String, String] {
+  drv_copy_file_exec_ex(world, src, dst, is_windows, is_apple, false)
 }
 
 ///|
@@ -16875,7 +17364,7 @@ fn drv_try_hit_native_bin(
   } else {
     drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin])
   }
-  if drv_is_nonempty_regular_file(world, cached_bin) && hit_ok {
+  if drv_is_exec_bin_file(world, cached_bin) && hit_ok {
     let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1" ||
       drv_env_str(world, "PION_TRACE_CAS") == "1"
     if trace_cas {
@@ -20005,6 +20494,7 @@ fn drv_ws_run_dag_ex(
   let pkg_was_miss : Array[Bool] = []
   let pkg_obj_done : Array[Bool] = []
   let pkg_unpinned : Array[Bool] = []
+  let pkg_chunk_retries : Array[Int] = []
   let pkg_ssa_paths : Array[String] = []
   let pkg_ssa_mem : Array[String] = []
   let pkg_obj_paths : Array[String] = []
@@ -20030,6 +20520,7 @@ fn drv_ws_run_dag_ex(
     pkg_was_miss.push(false)
     pkg_obj_done.push(false)
     pkg_unpinned.push(false)
+    pkg_chunk_retries.push(0)
     pkg_ssa_paths.push("")
     pkg_ssa_mem.push("")
     pkg_obj_paths.push("")
@@ -21636,7 +22127,12 @@ fn drv_ws_run_dag_ex(
       }
       if !accepted {
         if chunk_evicted {
-          // Concurrent GC evicted a reused chunk before pinning: retry cleanly.
+          // Concurrent GC evicted a reused chunk (or CAS pinning is unavailable):
+          // retry cleanly with a bounded chunk-split retry budget; once exhausted
+          // (or when `pin.lock_handle < 0L`), the next dispatch disables chunk
+          // splitting for this package so it compiles as a single unsplit unit
+          // and is guaranteed to terminate.
+          pkg_chunk_retries[idx] = pkg_chunk_retries[idx] + 1
           if idx < min_fail_idx {
             drv_ws_insert_sorted(ready_miss, idx)
           }
@@ -22048,7 +22544,7 @@ fn drv_ws_run_dag_ex(
         snap_written,
         idx,
         cache_dir,
-        if allow_split { chunk_fp } else { "" },
+        if allow_split && pin.lock_handle >= 0L && pkg_chunk_retries[idx] < 2 { chunk_fp } else { "" },
         ssa_stage_dir,
         keep_native_ssa,
         dag_bad_chunks.keys(),
@@ -23458,6 +23954,9 @@ fn drv_build_nodes_objects_entry(
         pin,
         false,
         false,
+        [],
+        [],
+        false,
       ) {
         Err(e) => return Err(e)
         Ok(_) => ()
@@ -23556,11 +24055,7 @@ fn drv_wasm_opt_path_candidates(
   if path_env.length() == 0 {
     return out
   }
-  let sep = if is_win || drv_find_substr(path_env, ";", 0) >= 0 {
-    59
-  } else {
-    58
-  }
+  let sep = if is_win { 59 } else { 58 }
   let target_name = if is_win &&
     !drv_ends_with(bin_name, ".exe") &&
     !drv_ends_with(bin_name, ".EXE") {
@@ -23573,7 +24068,7 @@ fn drv_wasm_opt_path_candidates(
   while i < dirs.length() {
     let d = dirs[i]
     if d.length() > 0 {
-      out.push(drv_join_path(d, target_name))
+      out.push(drv_join_native_child(is_win, d, target_name))
     }
     i = i + 1
   }
@@ -28443,6 +28938,7 @@ struct DrvTestJob {
   dep_objs : Array[String]
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
+  has_local_cstub : Bool
 }
 
 ///|
@@ -28456,6 +28952,7 @@ struct DrvTestJobDeps {
   dep_objs : Array[String]
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
+  has_local_cstub : Bool
 }
 
 ///|
@@ -28644,6 +29141,7 @@ fn drv_collect_test_job_deps(
   let dep_objs : Array[String] = []
   let dep_obj_keys : Array[String] = []
   let job_opts = drv_link_opts_empty()
+  let mut has_local_cstub = false
   let mut u = 0
   while u < td.length() {
     let tu = td[u]
@@ -28661,7 +29159,11 @@ fn drv_collect_test_job_deps(
     let mut ci = 0
     while ci < dcstubs.length() {
       dep_objs.push(dcstubs[ci])
-      dep_obj_keys.push(if ci < dcstub_keys.length() { dcstub_keys[ci] } else { "" })
+      let dk = if ci < dcstub_keys.length() { dcstub_keys[ci] } else { "" }
+      if dk.length() == 0 {
+        has_local_cstub = true
+      }
+      dep_obj_keys.push(dk)
       ci = ci + 1
     }
     if pkg_cstub_cxx[tu] {
@@ -28681,7 +29183,11 @@ fn drv_collect_test_job_deps(
   let mut ci = 0
   while ci < self_cstubs.length() {
     dep_objs.push(self_cstubs[ci])
-    dep_obj_keys.push(if ci < self_cstub_keys.length() { self_cstub_keys[ci] } else { "" })
+    let sk = if ci < self_cstub_keys.length() { self_cstub_keys[ci] } else { "" }
+    if sk.length() == 0 {
+      has_local_cstub = true
+    }
+    dep_obj_keys.push(sk)
     ci = ci + 1
   }
   let self_test_cstubs = pkg_test_cstub_objs[tk]
@@ -28689,9 +29195,11 @@ fn drv_collect_test_job_deps(
   ci = 0
   while ci < self_test_cstubs.length() {
     dep_objs.push(self_test_cstubs[ci])
-    dep_obj_keys.push(
-      if ci < self_test_cstub_keys.length() { self_test_cstub_keys[ci] } else { "" },
-    )
+    let tk_key = if ci < self_test_cstub_keys.length() { self_test_cstub_keys[ci] } else { "" }
+    if tk_key.length() == 0 {
+      has_local_cstub = true
+    }
+    dep_obj_keys.push(tk_key)
     ci = ci + 1
   }
   if pkg_cstub_cxx[tk] || pkg_test_cstub_cxx[tk] {
@@ -28723,6 +29231,7 @@ fn drv_collect_test_job_deps(
     dep_objs: dep_objs,
     dep_obj_keys: dep_obj_keys,
     link_opts: job_opts,
+    has_local_cstub: has_local_cstub,
   }
 }
 
@@ -29400,6 +29909,552 @@ fn drv_record_test_unit_rc(
 /// tests), and resumes `m+1..K-1` in a fresh continuation batch. `--isolate`
 /// or `PION_TEST_ISOLATE=1` forces strict per-test process isolation from the
 /// start. Results are appended in job order, then test index order.
+///|
+struct DrvTestBuiltBin {
+  pkg : String
+  binary : String
+  tests : Array[String]
+  selected : Array[Int]
+}
+
+///|
+fn drv_format_test_norun_json(
+  target : String,
+  release : Bool,
+  wasm_rt : String,
+  packages : Array[String],
+  built : Array[DrvTestBuiltBin],
+  deps_skipped : Int,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"ok\":true,\"no_run\":true,\"target\":")
+  sb.write_string(json_quote(target))
+  sb.write_string(",\"release\":")
+  sb.write_string(if release { "true" } else { "false" })
+  if wasm_rt.length() > 0 {
+    sb.write_string(",\"wasm_rt\":")
+    sb.write_string(json_quote(wasm_rt))
+  }
+  sb.write_string(",\"packages\":[")
+  let mut pi = 0
+  while pi < packages.length() {
+    if pi > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(json_quote(packages[pi]))
+    pi = pi + 1
+  }
+  sb.write_string("],\"binaries\":[")
+  let mut bi = 0
+  while bi < built.length() {
+    if bi > 0 {
+      sb.write_string(",")
+    }
+    let item = built[bi]
+    sb.write_string("{\"package\":")
+    sb.write_string(json_quote(item.pkg))
+    sb.write_string(",\"binary\":")
+    sb.write_string(json_quote(item.binary))
+    sb.write_string(",\"tests\":[")
+    let mut ti = 0
+    while ti < item.tests.length() {
+      if ti > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(item.tests[ti]))
+      ti = ti + 1
+    }
+    sb.write_string("],\"selected\":[")
+    let mut si = 0
+    while si < item.selected.length() {
+      if si > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(item.selected[si].to_string())
+      si = si + 1
+    }
+    sb.write_string("]}")
+    bi = bi + 1
+  }
+  sb.write_string("],\"deps_skipped\":")
+  sb.write_string(deps_skipped.to_string())
+  sb.write_string("}")
+  sb.to_string()
+}
+
+///|
+fn drv_canon_path_eq(a : String, b : String) -> Bool {
+  if c_cli_is_windows() != 0 {
+    drv_ascii_lower(a) == drv_ascii_lower(b)
+  } else {
+    a == b
+  }
+}
+
+///|
+fn drv_collect_link_spec_inputs(
+  pkg_dir : String,
+  spec : LinkSpec,
+  os : String,
+  out : Array[String],
+) -> Unit {
+  let mut i = 0
+  while i < spec.c_sources.length() {
+    out.push(drv_resolve_pkg_path(pkg_dir, spec.c_sources[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < spec.objects.length() {
+    out.push(drv_resolve_pkg_path(pkg_dir, spec.objects[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < spec.rc_sources.length() {
+    out.push(drv_resolve_pkg_path(pkg_dir, spec.rc_sources[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < spec.cc_flags.length() {
+    let fl = spec.cc_flags[i]
+    if drv_starts_with(fl, "@") && fl.length() > 1 {
+      out.push(drv_resolve_pkg_path(pkg_dir, slice_str(fl, 1, fl.length())))
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < spec.flags.length() {
+    let fl = spec.flags[i]
+    if drv_starts_with(fl, "@") && fl.length() > 1 {
+      out.push(drv_resolve_pkg_path(pkg_dir, slice_str(fl, 1, fl.length())))
+    }
+    i = i + 1
+  }
+  let push_if_exists = fn(cand : String) -> Unit {
+    if drv_lstat_kind(cand) != 0 {
+      out.push(cand)
+    }
+  }
+  let mut spi = 0
+  while spi < spec.search_paths.length() {
+    let sp = drv_resolve_pkg_path(pkg_dir, spec.search_paths[spi])
+    let mut li = 0
+    while li < spec.libs.length() {
+      let lb = spec.libs[li]
+      if drv_starts_with(lb, ":") && lb.length() > 1 {
+        push_if_exists(drv_join_path(sp, slice_str(lb, 1, lb.length())))
+      } else if lb.length() > 0 {
+        if os == "windows" {
+          push_if_exists(drv_join_path(sp, lb + ".lib"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".lib"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".a"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".dll.a"))
+        } else if os == "macos" || os == "ios" {
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".a"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".dylib"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".tbd"))
+        } else {
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".a"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".so"))
+        }
+      }
+      li = li + 1
+    }
+    spi = spi + 1
+  }
+}
+
+///|
+fn drv_collect_node_link_inputs(
+  node : PkgNodeInput,
+  active_target : String,
+  out : Array[String],
+) -> Unit {
+  let os = drv_target_os(active_target)
+  let plat = if os == "macos" {
+    node.link_macos
+  } else if os == "ios" {
+    node.link_ios
+  } else if os == "android" {
+    node.link_android
+  } else if os == "windows" {
+    node.link_windows
+  } else if os == "wasm" {
+    node.link_wasm
+  } else {
+    node.link_linux
+  }
+  drv_collect_link_spec_inputs(node.dir, node.link_common, os, out)
+  drv_collect_link_spec_inputs(node.dir, plat, os, out)
+  match node.link_targets.get(active_target) {
+    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, os, out)
+    None => ()
+  }
+  let plat_test = if os == "macos" {
+    node.link_test_macos
+  } else if os == "ios" {
+    node.link_test_ios
+  } else if os == "android" {
+    node.link_test_android
+  } else if os == "windows" {
+    node.link_test_windows
+  } else if os == "wasm" {
+    node.link_test_wasm
+  } else {
+    node.link_test_linux
+  }
+  drv_collect_link_spec_inputs(node.dir, node.link_test_common, os, out)
+  drv_collect_link_spec_inputs(node.dir, plat_test, os, out)
+  match node.link_test_targets.get(active_target) {
+    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, os, out)
+    None => ()
+  }
+}
+
+///|
+fn drv_link_opts_has_external_inputs(
+  world : World,
+  qbe_target : String,
+  opts : DrvLinkOpts,
+) -> Bool {
+  opts.libs.length() > 0 ||
+    opts.objects.length() > 0 ||
+    opts.search_paths.length() > 0 ||
+    opts.flags.length() > 0 ||
+    opts.frameworks.length() > 0 ||
+    !drv_bin_cache_eligible(world, qbe_target, opts)
+}
+
+///|
+fn drv_collect_toolchain_inputs(
+  world : World,
+  active_target : String,
+  release : Bool,
+  out : Array[String],
+) -> Unit {
+  let push_tool = fn(bin : String) -> Unit {
+    if bin.length() == 0 {
+      return
+    }
+    let is_win = c_cli_is_windows() != 0
+    let has_sep = drv_find_substr(bin, "/", 0) >= 0 || (is_win && drv_find_substr(bin, "\\", 0) >= 0)
+    if has_sep {
+      if drv_lstat_kind(bin) != 0 {
+        out.push(bin)
+      }
+      if is_win &&
+        !drv_ends_with(drv_ascii_lower(bin), ".exe") &&
+        drv_lstat_kind(bin + ".exe") != 0 {
+        out.push(bin + ".exe")
+      }
+    } else if is_win && !drv_ends_with(drv_ascii_lower(bin), ".exe") {
+      let resolved_exe = drv_find_in_path(world, bin + ".exe")
+      if resolved_exe.length() > 0 {
+        out.push(resolved_exe)
+      } else {
+        let resolved = drv_find_in_path(world, bin)
+        if resolved.length() > 0 {
+          out.push(resolved)
+        }
+      }
+    } else {
+      let resolved = drv_find_in_path(world, bin)
+      if resolved.length() > 0 {
+        out.push(resolved)
+      }
+    }
+  }
+  let self_exe = drv_self_exe_path(world)
+  if self_exe.length() > 0 {
+    out.push(self_exe)
+  }
+  if drv_target_is_wasm(active_target) {
+    let wr = drv_resolve_existing_wasm_rt(world)
+    if wr.length() > 0 {
+      out.push(wr)
+    }
+    let wr_env = drv_env_str(world, "PION_WASM_RT")
+    if wr_env.length() > 0 && drv_lstat_kind(wr_env) != 0 {
+      out.push(wr_env)
+    }
+    if release {
+      push_tool(drv_trim_ws(drv_env_str(world, "PION_WASM_OPT")))
+      match drv_resolve_wasm_opt(world) {
+        Ok(wp) => push_tool(wp)
+        Err(_) => ()
+      }
+    }
+  } else {
+    push_tool(drv_resolve_qbe_bin(world))
+    push_tool(drv_resolve_cc_driver(world, active_target, false))
+    push_tool(drv_resolve_cc_driver(world, active_target, true))
+    push_tool(drv_env_str(world, "CC"))
+    push_tool(drv_env_str(world, "CXX"))
+    if drv_target_is_apple(active_target) {
+      let at = drv_probe_apple_tools(world, active_target)
+      push_tool(at.clang_bin)
+      push_tool(at.ld_bin)
+      push_tool("codesign")
+    } else if drv_target_is_linux(active_target) {
+      push_tool("ld.mold")
+      push_tool("ld.lld")
+      push_tool("ld")
+    }
+    let rt_env = drv_env_str(world, "PION_RT_LIB")
+    if rt_env.length() > 0 && drv_lstat_kind(rt_env) != 0 {
+      out.push(rt_env)
+    }
+    let simd_env = drv_env_str(world, "PION_RT_SIMD_LIB")
+    if simd_env.length() > 0 && drv_lstat_kind(simd_env) != 0 {
+      out.push(simd_env)
+    }
+    let cli_env = drv_env_str(world, "PION_RT_CLI_LIB")
+    if cli_env.length() > 0 && drv_lstat_kind(cli_env) != 0 {
+      out.push(cli_env)
+    }
+    match drv_resolve_rt_lib_for_pinned_ex(world, active_target, "", true, drv_cas_pin_none(), false) {
+      Ok(rt) =>
+        if rt.length() > 0 {
+          out.push(rt)
+          let simd = drv_resolve_simd_rt_lib(world, active_target, rt)
+          if simd.length() > 0 {
+            out.push(simd)
+          }
+        }
+      Err(_) => ()
+    }
+  }
+}
+
+///|
+fn drv_check_test_norun_out_overlap(
+  world : World,
+  out_bin_arg : String,
+  active_target : String,
+  protected_inputs : Array[String],
+  inputs_incomplete : Bool,
+) -> Result[Unit, String] {
+  if out_bin_arg.length() == 0 {
+    return Ok(())
+  }
+  let dst = if drv_target_is_wasm(active_target) {
+    out_bin_arg
+  } else {
+    drv_linked_exe_path(active_target, out_bin_arg)
+  }
+  let out_arg_canon = match drv_canon_out_path(world, out_bin_arg) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let out_dst_canon = match drv_canon_out_path(world, dst) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let mut i = 0
+  while i < protected_inputs.length() {
+    let inp = protected_inputs[i]
+    if inp.length() > 0 {
+      match drv_canon_out_path(world, inp) {
+        Ok(inp_canon) =>
+          if drv_canon_path_eq(inp_canon, out_arg_canon) ||
+            drv_canon_path_eq(inp_canon, out_dst_canon) {
+            return Err(
+              "output path `" +
+              out_bin_arg +
+              "` overlaps input file `" +
+              inp +
+              "`",
+            )
+          }
+        Err(_) => ()
+      }
+    }
+    i = i + 1
+  }
+  if inputs_incomplete && (drv_lstat_kind(dst) != 0 || drv_lstat_kind(out_bin_arg) != 0) {
+    return Err(
+      "refusing to overwrite existing output path `" +
+      out_bin_arg +
+      "`: external native/C/link inputs cannot be exhaustively enumerated (export to a new path or remove the existing file first)",
+    )
+  }
+  Ok(())
+}
+
+///|
+fn drv_is_host_abs_path(p : String) -> Bool {
+  if p.length() == 0 {
+    return false
+  }
+  if c_cli_is_windows() != 0 {
+    drv_is_drive_abs(p) ||
+      (p.length() >= 2 &&
+        ((str_code_at(p, 0) == 92 && str_code_at(p, 1) == 92) ||
+          (str_code_at(p, 0) == 47 && str_code_at(p, 1) == 47)))
+  } else {
+    str_code_at(p, 0) == 47
+  }
+}
+
+///|
+fn drv_manifest_abs_path(world : World, p : String) -> String {
+  if p.length() == 0 || drv_is_host_abs_path(p) {
+    return p
+  }
+  match drv_canon_out_path(world, p) {
+    Ok(cp) => cp
+    Err(_) => {
+      let cwd = drv_cwd(world)
+      let is_win = c_cli_is_windows() != 0
+      if cwd.length() > 0 && drv_is_host_abs_path(cwd) {
+        drv_join_native_child(is_win, cwd, p)
+      } else if drv_find_substr(p, "/", 0) >= 0 ||
+        (is_win && drv_find_substr(p, "\\", 0) >= 0) {
+        p
+      } else {
+        "./" + p
+      }
+    }
+  }
+}
+
+///|
+fn drv_publish_test_norun_out(
+  world : World,
+  built : Array[DrvTestBuiltBin],
+  out_bin_arg : String,
+  active_target : String,
+  protected_inputs : Array[String],
+  inputs_incomplete : Bool,
+) -> Result[Unit, String] {
+  if out_bin_arg.length() == 0 {
+    return Ok(())
+  }
+  match
+    drv_check_test_norun_out_overlap(
+      world,
+      out_bin_arg,
+      active_target,
+      protected_inputs,
+      inputs_incomplete,
+    )
+  {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  if built.length() == 0 {
+    return Err("--output/-o requires a test binary, but no tests matched")
+  }
+  if built.length() > 1 {
+    return Err(
+      "--output/-o requires a single test binary, got " +
+      built.length().to_string() +
+      "; select one package with --package/-p or omit -o",
+    )
+  }
+  let src = built[0].binary
+  let published = if drv_target_is_wasm(active_target) {
+    drv_copy_file_ex(world, src, out_bin_arg, inputs_incomplete)
+  } else {
+    let dst = drv_linked_exe_path(active_target, out_bin_arg)
+    if fs_is_dir(world, dst) {
+      return Err("output path `" + dst + "` is a directory")
+    }
+    drv_copy_file_exec_ex(
+      world,
+      src,
+      dst,
+      drv_target_is_windows(active_target),
+      drv_target_is_apple(active_target),
+      inputs_incomplete,
+    )
+  }
+  match published {
+    Err(e) => Err(e)
+    Ok(final_path) => {
+      built[0] = DrvTestBuiltBin::{
+        pkg: built[0].pkg,
+        binary: drv_manifest_abs_path(world, final_path),
+        tests: built[0].tests,
+        selected: built[0].selected,
+      }
+      Ok(())
+    }
+  }
+}
+
+///|
+fn drv_print_test_norun_text(
+  world : World,
+  built : Array[DrvTestBuiltBin],
+  deps_skipped : Int,
+  ok : Bool,
+) -> Unit {
+  let mut total_sel = 0
+  let mut bi = 0
+  while bi < built.length() {
+    let item = built[bi]
+    let sel_n = item.selected.length()
+    let tot_n = item.tests.length()
+    total_sel = total_sel + sel_n
+    let cnt_str = if sel_n == tot_n {
+      tot_n.to_string()
+    } else {
+      sel_n.to_string() + "/" + tot_n.to_string()
+    }
+    let prefix = if item.pkg.length() > 0 { "built " + item.pkg + " " } else { "built " }
+    io_println(world, prefix + "(" + cnt_str + " test(s)): " + item.binary)
+    bi = bi + 1
+  }
+  if ok {
+    io_println(
+      world,
+      "test build: ok. " +
+      built.length().to_string() +
+      " binary(ies), " +
+      total_sel.to_string() +
+      " test(s) (not run)",
+    )
+  } else {
+    io_println(
+      world,
+      "test build: FAILED. " +
+      built.length().to_string() +
+      " binary(ies) built, " +
+      total_sel.to_string() +
+      " test(s) (not run)",
+    )
+  }
+  if deps_skipped > 0 {
+    io_println(
+      world,
+      "note: skipped " +
+      deps_skipped.to_string() +
+      " local path dependency package(s); pass --deps to also test them",
+    )
+  }
+}
+
+///|
+fn drv_is_exec_bin_file(world : World, path : String) -> Bool {
+  if !drv_is_nonempty_regular_file(world, path) {
+    return false
+  }
+  let p_loc = path
+  c_cli_is_exec_file(drv_cpath(p_loc)) != 0
+}
+
+///|
+fn drv_valid_dedup_bin(world : World, path : String, expected_sha : String) -> Bool {
+  if !drv_is_exec_bin_file(world, path) {
+    return false
+  }
+  match drv_sha256_file(path, Map([])) {
+    Some(h) => h == expected_sha
+    None => false
+  }
+}
+
+///|
 fn drv_exec_test_jobs(
   world : World,
   jobs_list : Array[DrvTestJob],
@@ -29408,9 +30463,14 @@ fn drv_exec_test_jobs(
   isolate : Bool,
   active_target : String,
   release : Bool,
+  no_run : Bool,
+  out_bin_arg : String,
   out_pkgs : Array[String],
   out_names : Array[String],
   out_oks : Array[Bool],
+  out_bins : Array[DrvTestBuiltBin],
+  out_keep_keys : Array[String],
+  out_ephemeral_bins : Array[String],
   pin : DrvCasPinSession,
 ) -> Result[Bool, String] {
   if jobs_list.length() == 0 {
@@ -29426,20 +30486,43 @@ fn drv_exec_test_jobs(
     init_j = init_j + 1
   }
   let cache_dir = drv_resolve_cache_dir(world)
-  let tb_dir = cache_dir + "/testbin"
-  let mut all_cached = true
-  let mut cj = 0
-  while cj < jobs_list.length() {
-    if jobs_list[cj].cached_bin.length() == 0 {
-      all_cached = false
-      break
+  if pin.lock_handle < 0L && no_run && out_bin_arg.length() == 0 {
+    drv_remove_temp_files(world, all_temp_ssa)
+    return Err(
+      "failed to publish test binary to CAS without pin lock: pass --output/-o or use a real CAS pins directory",
+    )
+  }
+  let mut use_priv_tb = false
+  let tb_dir = if pin.lock_handle < 0L {
+    match drv_cas_pin_priv_obj_dir(world, pin) {
+      Err(e) => {
+        drv_remove_temp_files(world, all_temp_ssa)
+        return Err(e)
+      }
+      Ok(pdir) => {
+        use_priv_tb = true
+        pdir
+      }
     }
-    cj = cj + 1
+  } else {
+    cache_dir + "/testbin"
   }
   let qbe_target = if active_target != "" {
     active_target
   } else {
     drv_resolve_qbe_target(world)
+  }
+  let mut all_cached = true
+  let mut cj = 0
+  while cj < jobs_list.length() {
+    if jobs_list[cj].cached_bin.length() == 0 ||
+      use_priv_tb ||
+      jobs_list[cj].has_local_cstub ||
+      !drv_bin_cache_eligible(world, qbe_target, jobs_list[cj].link_opts) {
+      all_cached = false
+      break
+    }
+    cj = cj + 1
   }
   let mut qbe_bin = ""
   let mut rt_lib = ""
@@ -29491,6 +30574,10 @@ fn drv_exec_test_jobs(
   let build_failed : Array[Bool] = []
   let new_keys : Array[String] = []
   let new_key_jobs : Array[Int] = []
+  let ephemeral_bins : Array[String] = []
+  let bin_is_ephemeral : Array[Bool] = []
+  let dedup_jobs : Array[Int] = []
+  let dedup_dirs : Array[String] = []
   let pending_meta_keys : Array[String] = []
   let pending_meta_bkeys : Array[String] = []
   let pending_meta_job_idx : Array[Int] = []
@@ -29518,9 +30605,19 @@ fn drv_exec_test_jobs(
       ri = ri + 1
     }
     gi_base = gi_base + job.run_idx.length()
-    let job_units = drv_plan_job_units(job, job_gi, isolate_eff, usep)
+    let job_units = if no_run { [] } else { drv_plan_job_units(job, job_gi, isolate_eff, usep) }
     all_units.push(job_units)
-    if job.cached_bin.length() > 0 {
+    let job_bin_cache_ok = !use_priv_tb &&
+      !job.has_local_cstub &&
+      (if no_run {
+        !drv_link_opts_has_external_inputs(world, qbe_target, job.link_opts)
+      } else {
+        drv_bin_cache_eligible(world, qbe_target, job.link_opts)
+      })
+    let job_ephemeral = !use_priv_tb && !job_bin_cache_ok && (!no_run || out_bin_arg.length() > 0)
+    let job_dedup = !use_priv_tb && !job_bin_cache_ok && no_run && out_bin_arg.length() == 0
+    bin_is_ephemeral.push(job_ephemeral)
+    if job.cached_bin.length() > 0 && job_bin_cache_ok {
       bins.push(job.cached_bin)
       if trace_cas {
         io_eprintln(world, "[cas] test=" + job.label + " HIT cached_bin")
@@ -29574,34 +30671,69 @@ fn drv_exec_test_jobs(
         link_cc_ver_cache,
       ),
     )
-    let bkey = sha256_hex(dsb.to_string())
+    let raw_bkey = sha256_hex(dsb.to_string())
+    let tmp_uc_tag = if job_bin_cache_ok {
+      ""
+    } else {
+      drv_tmp_tag(world, raw_bkey + "_" + j.to_string())
+    }
+    let bkey = if job_bin_cache_ok {
+      raw_bkey
+    } else if job_dedup {
+      "uc_" + raw_bkey
+    } else {
+      "uctmp_" + sha256_hex(raw_bkey + "|uncached|" + tmp_uc_tag)
+    }
     let obj_path = tb_dir + "/" + okey + ".o"
     let bkey_file = drv_linked_exe_path(qbe_target, bkey)
-    let bin_path = drv_linked_exe_path(qbe_target, tb_dir + "/" + bkey)
+    let bin_path = if job_dedup {
+      let dd = tb_dir + "/.pion_uc." + tmp_uc_tag
+      let _ = fs_mkdir_p(world, dd)
+      dedup_dirs.push(dd)
+      drv_linked_exe_path(qbe_target, dd + "/" + bkey)
+    } else {
+      drv_linked_exe_path(qbe_target, tb_dir + "/" + bkey)
+    }
     bins.push(bin_path)
-    if job.test_src_key.length() > 0 {
+    if job_ephemeral {
+      ephemeral_bins.push(bin_path)
+    } else if job_dedup {
+      dedup_jobs.push(j)
+    }
+    if job_bin_cache_ok && job.test_src_key.length() > 0 {
       pending_meta_keys.push(job.test_src_key)
       pending_meta_bkeys.push(bkey_file)
       pending_meta_job_idx.push(j)
     }
-    let bin_hit = drv_is_nonempty_regular_file(world, bin_path) &&
+    let bin_hit = job_bin_cache_ok &&
+      drv_is_exec_bin_file(world, bin_path) &&
       drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + bkey_file], [bin_path])
     if bin_hit {
       if trace_cas {
         io_eprintln(world, "[cas] test=" + job.label + " HIT bin=" + drv_prefix16(bkey))
       }
     } else {
-      let obj_hit = drv_is_nonempty_regular_file(world, obj_path) &&
+      let obj_hit = !use_priv_tb &&
+        drv_is_nonempty_regular_file(world, obj_path) &&
         drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + okey + ".o"], [obj_path])
       let need_qbe = !obj_hit
-      drv_cas_pin_add(pin, "testbin:" + okey + ".o")
-      drv_cas_pin_add(pin, "testbin:" + bkey_file)
+      if !use_priv_tb {
+        drv_cas_pin_add(pin, "testbin:" + okey + ".o")
+        if job_bin_cache_ok || !job_dedup {
+          drv_cas_pin_add(pin, "testbin:" + bkey_file)
+        }
+      }
       let mut ssa_path = job.ssa_path
       if need_qbe {
         if ssa_path.length() == 0 {
           ssa_path = tb_dir + "/" + okey + ".ssa." + drv_tmp_tag(world, okey + "_" + j.to_string())
           if !drv_write_cas_text_atomic(world, ssa_path, job.ssa) {
             drv_remove_temp_files(world, all_temp_ssa)
+            let mut ddi_e = 0
+            while ddi_e < dedup_dirs.length() {
+              let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi_e])
+              ddi_e = ddi_e + 1
+            }
             return Err("failed to write test ssa: " + ssa_path)
           }
           all_temp_ssa.push(ssa_path)
@@ -29614,7 +30746,7 @@ fn drv_exec_test_jobs(
           world,
           "[cas] test=" +
           job.label +
-          " MISS bin=" +
+          (if job_bin_cache_ok { " MISS bin=" } else { " BYPASS bin=" }) +
           drv_prefix16(bkey) +
           " okey=" +
           drv_prefix16(okey) +
@@ -29623,8 +30755,10 @@ fn drv_exec_test_jobs(
       }
       // The real file name (`.exe` on Windows), so size accounting and
       // `testbin:` eviction hit the binary the link produced.
-      new_keys.push(bkey_file)
-      new_key_jobs.push(j)
+      if job_bin_cache_ok {
+        new_keys.push(bkey_file)
+        new_key_jobs.push(j)
+      }
       let orig_bi = build_lines.length()
       build_job_idx.push(j)
       job_is_building[j] = true
@@ -29640,12 +30774,12 @@ fn drv_exec_test_jobs(
         job.dep_objs.length().to_int64() * 65536L +
         job_units.length().to_int64() * 16384L,
       )
-      let has_u0 = job_units.length() > 0 && nw_max > 1
+      let has_u0 = !no_run && job_units.length() > 0 && nw_max > 1
       let u0_args = if has_u0 { job_units[0].args_usep } else { "-" }
       let u0_ji = j.to_string()
       let u0_ui = "0"
       let u0_batch = if has_u0 && job_units[0].is_batch { "1" } else { "0" }
-      let extra_packed = if nw_max > 1 && job_units.length() > 1 {
+      let extra_packed = if !no_run && nw_max > 1 && job_units.length() > 1 {
         let ep_parts : Array[String] = []
         let mut eui = 1
         while eui < job_units.length() {
@@ -29729,8 +30863,8 @@ fn drv_exec_test_jobs(
     if pin.lock_handle >= 0L {
       let _ = drv_cas_pin_flush(world, pin)
     }
-    let use_unified_pool = nw_max > 1
-    let ordered_build_lines : Array[String] = if use_unified_pool && nb > 1 {
+    let use_unified_pool = nw_max > 1 && !no_run
+    let ordered_build_lines : Array[String] = if nw_max > 1 && nb > 1 {
       let b_ord = drv_sort_idx_desc_i64(build_weights)
       let out_bl : Array[String] = []
       let mut boi = 0
@@ -30019,6 +31153,15 @@ fn drv_exec_test_jobs(
     }
     if has_err {
       if as_json {
+        drv_remove_temp_files(world, ephemeral_bins)
+        let mut dci = 0
+        while dci < dedup_jobs.length() {
+          let _ = fs_remove(world, bins[dedup_jobs[dci]])
+          if dci < dedup_dirs.length() {
+            let _ = drv_remove_tree_nofollow(world, dedup_dirs[dci])
+          }
+          dci = dci + 1
+        }
         return Err(first_msg)
       }
       had_build_err = true
@@ -30032,6 +31175,87 @@ fn drv_exec_test_jobs(
           }
         }
         ei = ei + 1
+      }
+    }
+    if dedup_jobs.length() > 0 {
+      let fresh_memo : Map[String, String] = Map([])
+      let mut ddi = 0
+      while ddi < dedup_jobs.length() {
+        let dj = dedup_jobs[ddi]
+        let cur_p = bins[dj]
+        if build_failed[dj] || !fs_exists(world, cur_p) {
+          let _ = fs_remove(world, cur_p)
+        } else {
+          match drv_sha256_file(cur_p, fresh_memo) {
+            Some(csha) => {
+              let dedup_file = drv_linked_exe_path(qbe_target, "uc_" + csha)
+              let dedup_path = tb_dir + "/" + dedup_file
+              drv_cas_pin_add(pin, "testbin:" + dedup_file)
+              let _ = drv_cas_pin_flush(world, pin)
+              let mut published_ok = false
+              if drv_valid_dedup_bin(world, dedup_path, csha) {
+                let _ = fs_remove(world, cur_p)
+                bins[dj] = dedup_path
+                published_ok = true
+              } else {
+                let src_loc = cur_p
+                let dst_loc = dedup_path
+                let prc = c_cli_publish_file_excl(drv_cpath(src_loc), drv_cpath(dst_loc))
+                if prc == 0 {
+                  bins[dj] = dedup_path
+                  published_ok = true
+                } else if prc == 1 && drv_valid_dedup_bin(world, dedup_path, csha) {
+                  let _ = fs_remove(world, cur_p)
+                  bins[dj] = dedup_path
+                  published_ok = true
+                } else if fs_rename(world, cur_p, dedup_path) {
+                  bins[dj] = dedup_path
+                  published_ok = true
+                }
+              }
+              if !published_ok || !drv_valid_dedup_bin(world, bins[dj], csha) {
+                let _ = fs_remove(world, cur_p)
+                if ddi < dedup_dirs.length() {
+                  let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
+                }
+                let err_msg = "failed to publish executable test binary: " + dedup_path
+                if as_json {
+                  drv_remove_temp_files(world, ephemeral_bins)
+                  let mut rem_i = ddi + 1
+                  while rem_i < dedup_jobs.length() {
+                    let _ = fs_remove(world, bins[dedup_jobs[rem_i]])
+                    if rem_i < dedup_dirs.length() {
+                      let _ = drv_remove_tree_nofollow(world, dedup_dirs[rem_i])
+                    }
+                    rem_i = rem_i + 1
+                  }
+                  return Err(err_msg)
+                }
+                let _ = drv_test_fail(world, false, err_msg)
+                build_failed[dj] = true
+                had_build_err = true
+              } else {
+                let (_, fin_base) = drv_split_dir_base(world, bins[dj])
+                if fin_base.length() > 0 {
+                  new_keys.push(fin_base)
+                  new_key_jobs.push(dj)
+                }
+              }
+            }
+            None => {
+              let (_, fin_base) = drv_split_dir_base(world, cur_p)
+              if fin_base.length() > 0 {
+                new_keys.push(fin_base)
+                new_key_jobs.push(dj)
+              }
+            }
+          }
+        }
+        if ddi < dedup_dirs.length() &&
+          (build_failed[dj] || !fs_exists(world, cur_p) || bins[dj] != cur_p) {
+          let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
+        }
+        ddi = ddi + 1
       }
     }
     let sizes : Array[Int64] = []
@@ -30049,7 +31273,7 @@ fn drv_exec_test_jobs(
       }
       ki = ki + 1
     }
-    if tkeys.length() > 0 {
+    if !use_priv_tb && tkeys.length() > 0 {
       drv_cas_record_batch_and_evict_pinned(
         world,
         cache_dir,
@@ -30062,7 +31286,7 @@ fn drv_exec_test_jobs(
     drv_remove_temp_files(world, all_temp_ssa)
     let _ = drv_cas_pin_flush(world, pin)
   }
-  if pending_meta_keys.length() > 0 {
+  if !use_priv_tb && pending_meta_keys.length() > 0 {
     let meta_keys : Array[String] = []
     let meta_sizes : Array[Int64] = []
     let mut mi = 0
@@ -30098,6 +31322,35 @@ fn drv_exec_test_jobs(
       world,
       "[test] bins built=" + nb.to_string() + " pool=" + pool_ms.to_string() + "ms",
     )
+  }
+  if no_run {
+    let mut ebi = 0
+    while ebi < ephemeral_bins.length() {
+      out_ephemeral_bins.push(ephemeral_bins[ebi])
+      ebi = ebi + 1
+    }
+    let mut nj = 0
+    while nj < jobs_list.length() {
+      if !build_failed[nj] && bins[nj].length() > 0 {
+        out_bins.push(DrvTestBuiltBin::{
+          pkg: jobs_list[nj].label,
+          binary: drv_manifest_abs_path(world, bins[nj]),
+          tests: jobs_list[nj].names,
+          selected: jobs_list[nj].run_idx,
+        })
+        if !use_priv_tb && !bin_is_ephemeral[nj] {
+          let (_, bbase) = drv_split_dir_base(world, bins[nj])
+          if bbase.length() > 0 {
+            out_keep_keys.push("testbin:" + bbase)
+          }
+          if jobs_list[nj].test_src_key.length() > 0 {
+            out_keep_keys.push("testmeta:" + jobs_list[nj].test_src_key + ".tsv")
+          }
+        }
+      }
+      nj = nj + 1
+    }
+    return Ok(had_build_err)
   }
   // Phase 2: run every remaining planned unit (batches in default mode,
   // individual tests in --isolate mode), in parallel. On multi-job runs
@@ -30556,6 +31809,7 @@ fn drv_exec_test_jobs(
     }
     j = j + 1
   }
+  drv_remove_temp_files(world, ephemeral_bins)
   Ok(had_build_err)
 }
 
@@ -31527,6 +32781,8 @@ fn drv_cstub_queue_group(
   bf_slot : Array[Int],
   bf_miss : Array[Int],
   bf_is_test : Array[Bool],
+  out_consumed : Array[String],
+  bypass_cache : Bool,
 ) -> Result[Bool, String] {
   if c_sources.length() == 0 {
     return Ok(false)
@@ -31545,6 +32801,7 @@ fn drv_cstub_queue_group(
     cc_flags.push(user_cc_flags[i])
     i = i + 1
   }
+  let cstub_cache_ok = !bypass_cache
   let mut any_cxx = false
   let mut si = 0
   while si < c_sources.length() {
@@ -31599,20 +32856,22 @@ fn drv_cstub_queue_group(
       src_hash,
     )
     let mut hit_final_key = ""
-    match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo) {
-      Some(fk) => {
-        let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
-        if drv_cas_pin_and_verify(
-          world,
-          cache_dir,
-          pin,
-          ["cstub_" + fk, "cstub_dep_" + base_key],
-          [obj_path],
-        ) {
-          hit_final_key = fk
+    if cstub_cache_ok {
+      match drv_cstub_try_hit(world, cache_dir, src_path, base_key, trace_cas, file_hash_memo, absent_memo, out_consumed) {
+        Some(fk) => {
+          let obj_path = cache_dir + "/obj/cstub_" + fk + ".o"
+          if drv_cas_pin_and_verify(
+            world,
+            cache_dir,
+            pin,
+            ["cstub_" + fk, "cstub_dep_" + base_key],
+            [obj_path],
+          ) {
+            hit_final_key = fk
+          }
         }
+        None => ()
       }
-      None => ()
     }
     if hit_final_key.length() > 0 {
       let obj_path = cache_dir + "/obj/cstub_" + hit_final_key + ".o"
@@ -31625,7 +32884,7 @@ fn drv_cstub_queue_group(
       out_objs.push(obj_path)
       out_keys.push("cstub_" + hit_final_key)
     } else {
-      let mi = match seen_miss_base.get(base_key) {
+      let mi = match (if cstub_cache_ok { seen_miss_base.get(base_key) } else { None }) {
         Some(idx) => idx
         None => {
           // Snapshot ancestor identities strictly BEFORE pre_hash_ms and
@@ -31638,19 +32897,25 @@ fn drv_cstub_queue_group(
             None => return Err("failed to read c_source " + src_path)
           }
           let compile_norm_src = drv_cstub_canon_path(world, src_path)
-          let compile_base_key = drv_cstub_base_key(
-            qbe_target,
-            node.name,
-            compiler,
-            cc_ver_fp,
-            sys_env_fp,
-            eff_cc_flags_joined,
-            rt_inc_dirs_joined,
-            compile_norm_src,
-            compile_src_hash,
-          )
+          let compile_base_key = if cstub_cache_ok {
+            drv_cstub_base_key(
+              qbe_target,
+              node.name,
+              compiler,
+              cc_ver_fp,
+              sys_env_fp,
+              eff_cc_flags_joined,
+              rt_inc_dirs_joined,
+              compile_norm_src,
+              compile_src_hash,
+            )
+          } else {
+            ""
+          }
           let idx = miss_specs.length()
-          seen_miss_base.set(base_key, idx)
+          if cstub_cache_ok {
+            seen_miss_base.set(base_key, idx)
+          }
           let argv : Array[String] = [compiler]
           let mut fi = 0
           while fi < eff_cc_flags.length() {
@@ -31724,6 +32989,9 @@ fn drv_compile_ws_c_sources_parallel(
   cstub_new_sizes : Array[Int64],
   pin : DrvCasPinSession,
   quiet : Bool,
+  out_consumed : Array[String],
+  out_inputs_incomplete : Array[Bool],
+  bypass_cache : Bool,
 ) -> Result[Unit, String] {
   let os = drv_target_os(qbe_target)
   let rt_inc_dirs = drv_cstub_rt_inc_dirs(world, rt_lib, cache_dir)
@@ -31913,6 +33181,8 @@ fn drv_compile_ws_c_sources_parallel(
             bf_slot,
             bf_miss,
             bf_is_test,
+            out_consumed,
+            bypass_cache,
           ) {
             Err(e) => return Err(e)
             Ok(any_cxx) => {
@@ -31985,6 +33255,8 @@ fn drv_compile_ws_c_sources_parallel(
             bf_slot,
             bf_miss,
             bf_is_test,
+            out_consumed,
+            bypass_cache,
           ) {
             Err(e) => return Err(e)
             Ok(any_cxx) => {
@@ -32137,6 +33409,8 @@ fn drv_compile_ws_c_sources_parallel(
         cstub_new_keys,
         cstub_new_sizes,
         pin,
+        out_consumed,
+        out_inputs_incomplete,
       )
     {
       Err(e) => return drv_cstub_fail_with_cleanup(world, stage_dir, e)
@@ -32202,16 +33476,36 @@ fn drv_exec_wasm_test_units(
   run_idx : Array[Int],
   as_json : Bool,
   release : Bool,
+  no_run : Bool,
+  out_bin_arg : String,
   out_pkgs : Array[String],
   out_names : Array[String],
   out_oks : Array[Bool],
+  out_bins : Array[DrvTestBuiltBin],
+  out_keep_keys : Array[String],
   pin : DrvCasPinSession,
 ) -> Result[Unit, String] {
   if run_idx.length() == 0 {
     return Ok(())
   }
   let cache_dir = drv_resolve_cache_dir(world)
-  let tb_dir = cache_dir + "/testbin"
+  if pin.lock_handle < 0L && no_run && out_bin_arg.length() == 0 {
+    return Err(
+      "failed to publish wasm test module to CAS without pin lock: pass --output/-o or use a real CAS pins directory",
+    )
+  }
+  let mut use_priv_tb = false
+  let tb_dir = if pin.lock_handle < 0L {
+    match drv_cas_pin_priv_obj_dir(world, pin) {
+      Err(e) => return Err(e)
+      Ok(pdir) => {
+        use_priv_tb = true
+        pdir
+      }
+    }
+  } else {
+    cache_dir + "/testbin"
+  }
   let _ = fs_mkdir_p(world, tb_dir)
   let wasm_fp = drv_compute_self_fp(world, "wasm32-test-v1")
   let ksb = StringBuilder()
@@ -32227,8 +33521,9 @@ fn drv_exec_wasm_test_units(
   let wasm_path = tb_dir + "/" + wkey + ".wasm"
   let mut active_wasm_path = wasm_path
   let wasm_tkey = "testbin:" + wkey + ".wasm"
-  let wasm_hit = drv_is_nonempty_regular_file(world, wasm_path) &&
-    drv_cas_pin_and_verify(world, cache_dir, pin, [wasm_tkey], [wasm_path])
+  let wasm_hit = !use_priv_tb &&
+    drv_is_nonempty_regular_file(world, wasm_path) &&
+    drv_cas_pin_and_verify_strict(world, cache_dir, pin, [wasm_tkey], [wasm_path])
   if !wasm_hit {
     let wasm_bytes = match emit_wasm_from_ssa_units_prof_flags_checked(
       ssa_units,
@@ -32248,7 +33543,7 @@ fn drv_exec_wasm_test_units(
       }
       Ok(_) => ()
     }
-    if drv_cas_publish_file_pinned(world, cache_dir, pin, [wasm_tkey], tmp_path, wasm_path) {
+    if !use_priv_tb && drv_cas_publish_file_pinned(world, cache_dir, pin, [wasm_tkey], tmp_path, wasm_path) {
       let sz = fs_size(world, wasm_path)
       drv_cas_record_batch_and_evict_pinned(
         world,
@@ -32258,9 +33553,25 @@ fn drv_exec_wasm_test_units(
         pin,
       )
     } else {
+      if no_run && out_bin_arg.length() == 0 {
+        let _ = fs_remove(world, tmp_path)
+        return Err("failed to publish wasm test module to CAS: " + wasm_path)
+      }
       pin.temp_files.push(tmp_path)
       active_wasm_path = tmp_path
     }
+  }
+  if no_run {
+    out_bins.push(DrvTestBuiltBin::{
+      pkg: label,
+      binary: drv_manifest_abs_path(world, active_wasm_path),
+      tests: tnames,
+      selected: run_idx,
+    })
+    if !use_priv_tb {
+      out_keep_keys.push(wasm_tkey)
+    }
+    return Ok(())
   }
   let rt_mjs = drv_resolve_wasm_rt(world)
   if !fs_exists(world, rt_mjs) {
@@ -32321,12 +33632,15 @@ fn drv_prepare_ws_tests_loaded(
   jobs : Int,
   active_target : String,
   release : Bool,
+  no_run : Bool,
   pin : DrvCasPinSession,
   out_tested : Array[String],
   out_tested_slots : Array[Int],
   out_native_jobs : Array[Option[DrvTestJob]],
   out_wasm_jobs : Array[Option[DrvWasmTestJob]],
   out_temp_ssas : Array[String],
+  out_input_paths : Array[String],
+  out_inputs_incomplete : Array[Bool],
   out_trace_ms : Array[Int64],
 ) -> Result[Int, String] {
   let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
@@ -32448,7 +33762,7 @@ fn drv_prepare_ws_tests_loaded(
             let mut u = 0
             while u < td.length() {
               let dep_ni = topo.order[td[u]]
-              if !drv_is_external_pkg(ws.git_root, nodes[dep_ni].dir) &&
+              if !drv_is_git_source_id(nodes[dep_ni].source_id) &&
                 !sel_seen.contains(dep_ni) {
                 sel_seen.set(dep_ni, true)
                 raw_selected.push(dep_ni)
@@ -32476,7 +33790,7 @@ fn drv_prepare_ws_tests_loaded(
           let dep_ni = topo.order[td[u]]
           if !sel_seen.contains(dep_ni) &&
             !skipped_seen.contains(dep_ni) &&
-            !drv_is_external_pkg(ws.git_root, nodes[dep_ni].dir) {
+            !drv_is_git_source_id(nodes[dep_ni].source_id) {
             skipped_seen.set(dep_ni, true)
             deps_skipped = deps_skipped + 1
           }
@@ -32523,7 +33837,7 @@ fn drv_prepare_ws_tests_loaded(
     }
     ni = 0
     while ni < nodes.length() {
-      let local = !drv_is_external_pkg(ws.git_root, nodes[ni].dir) && !nodes[ni].test_only
+      let local = !drv_is_git_source_id(nodes[ni].source_id) && !nodes[ni].test_only
       if no_deps {
         let node_abs = drv_canon_dir(world, nodes[ni].dir)
         if no_deps_dirs.contains(node_abs) {
@@ -32660,6 +33974,11 @@ fn drv_prepare_ws_tests_loaded(
         Err(msg) => return Err(msg)
         Ok(_) => ()
       }
+      let mut tpi = node.paths.length()
+      while tpi < tpaths.length() {
+        out_input_paths.push(tpaths[tpi])
+        tpi = tpi + 1
+      }
       let td = sel_clos[si]
       let tview = drv_node_test_view(node)
       let k_imports : Array[ImportedPkg] = []
@@ -32741,6 +34060,13 @@ fn drv_prepare_ws_tests_loaded(
     Err(msg) => return Err(msg)
     Ok(p) => p
   }
+  if rt_lib.length() > 0 {
+    out_input_paths.push(rt_lib)
+    let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
+    if simd_rt.length() > 0 {
+      out_input_paths.push(simd_rt)
+    }
+  }
   let need_cstub : Array[Bool] = []
   let is_selected : Array[Bool] = []
   let pkg_cstub_objs : Array[Array[String]] = []
@@ -32798,6 +34124,9 @@ fn drv_prepare_ws_tests_loaded(
     cstub_new_sizes,
     pin,
     as_json,
+    out_input_paths,
+    out_inputs_incomplete,
+    no_run,
   ) {
     Err(msg) => {
       if cstub_new_keys.length() > 0 {
@@ -32832,6 +34161,9 @@ fn drv_prepare_ws_tests_loaded(
         pin,
         as_json,
         false,
+        out_input_paths,
+        out_inputs_incomplete,
+        no_run,
       ) {
         Err(msg) => {
           if cstub_new_keys.length() > 0 {
@@ -32864,6 +34196,9 @@ fn drv_prepare_ws_tests_loaded(
           pin,
           as_json,
           true,
+          out_input_paths,
+          out_inputs_incomplete,
+          no_run,
         ) {
           Err(msg) => {
             if cstub_new_keys.length() > 0 {
@@ -32900,7 +34235,14 @@ fn drv_prepare_ws_tests_loaded(
   let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
-  let tb_dir = cache_dir + "/testbin"
+  let tb_dir = if pin.lock_handle < 0L {
+    match drv_cas_pin_priv_obj_dir(world, pin) {
+      Err(e) => return Err(e)
+      Ok(pdir) => pdir
+    }
+  } else {
+    cache_dir + "/testbin"
+  }
   let tm_dir = cache_dir + "/testmeta"
   let _ = fs_mkdir_p(world, tb_dir)
   let ws_pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
@@ -32953,6 +34295,11 @@ fn drv_prepare_ws_tests_loaded(
       Err(msg) => return Err(msg)
       Ok(_) => ()
     }
+    let mut tpi = node.paths.length()
+    while tpi < tpaths.length() {
+      out_input_paths.push(tpaths[tpi])
+      tpi = tpi + 1
+    }
     let clos = sel_clos[si]
     let tview = drv_node_test_view(node)
     let deps = drv_collect_test_job_deps(
@@ -32974,35 +34321,50 @@ fn drv_prepare_ws_tests_loaded(
       cli_libs,
     )
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
-    let test_src_key = drv_compute_test_src_key(
-      world,
-      cache_dir,
-      compiler_fp,
-      qbe_target,
-      qbe_macos_ver,
-      release,
-      tview,
-      pkg_root,
-      ws_pkg_cwd,
-      tpaths,
-      tsources,
-      drv_sorted_copy(drv_topo_names_of(nodes, topo.order, clos)),
-      drv_topo_names_of(nodes, topo.order, clos),
-      built.sig_hashes,
-      built.stub_hashes,
-      deps.dep_objs,
-      deps.dep_obj_keys,
-      deps.link_opts,
-      file_hash_memo,
-      link_cc_ver_cache,
-    )
+    let has_ext_inputs = deps.has_local_cstub ||
+      drv_link_opts_has_external_inputs(world, qbe_target, deps.link_opts)
+    let bin_cache_ok = if no_run {
+      !has_ext_inputs
+    } else {
+      !deps.has_local_cstub &&
+        drv_bin_cache_eligible(world, qbe_target, deps.link_opts)
+    }
+    if has_ext_inputs && out_inputs_incomplete.length() > 0 {
+      out_inputs_incomplete[0] = true
+    }
+    let test_src_key = if bin_cache_ok {
+      drv_compute_test_src_key(
+        world,
+        cache_dir,
+        compiler_fp,
+        qbe_target,
+        qbe_macos_ver,
+        release,
+        tview,
+        pkg_root,
+        ws_pkg_cwd,
+        tpaths,
+        tsources,
+        drv_sorted_copy(drv_topo_names_of(nodes, topo.order, clos)),
+        drv_topo_names_of(nodes, topo.order, clos),
+        built.sig_hashes,
+        built.stub_hashes,
+        deps.dep_objs,
+        deps.dep_obj_keys,
+        deps.link_opts,
+        file_hash_memo,
+        link_cc_ver_cache,
+      )
+    } else {
+      ""
+    }
     let meta_file = test_src_key + ".tsv"
     let meta_path = tm_dir + "/" + meta_file
     let mut parsed_meta : Option[DrvTestMeta] = None
     let mut cand_bin = ""
     let mut p_start = -1
     let mut p_cnt = 0
-    if drv_is_nonempty_regular_file(world, meta_path) {
+    if bin_cache_ok && pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
       match fs_read(world, meta_path) {
         Ok(meta_txt) =>
         match drv_testmeta_parse(meta_txt) {
@@ -33015,7 +34377,7 @@ fn drv_prepare_ws_tests_loaded(
             tm_pin_paths.push(meta_path)
           } else {
             let bin_path = tb_dir + "/" + meta.bkey_file
-            if drv_is_nonempty_regular_file(world, bin_path) {
+            if drv_is_exec_bin_file(world, bin_path) {
               parsed_meta = Some(meta)
               cand_bin = bin_path
               p_start = tm_pin_keys.length()
@@ -33097,6 +34459,7 @@ fn drv_prepare_ws_tests_loaded(
                   dep_objs: [],
                   dep_obj_keys: [],
                   link_opts: drv_link_opts_empty(),
+                  has_local_cstub: false,
                 })
               }
             }
@@ -33111,13 +34474,17 @@ fn drv_prepare_ws_tests_loaded(
       if trace {
         io_eprintln(
           world,
-          "[cas] testmeta=" + node.declared_name + " MISS key=" + drv_prefix16(test_src_key),
+          "[cas] testmeta=" +
+          node.declared_name +
+          (if test_src_key.length() > 0 { " MISS key=" + drv_prefix16(test_src_key) } else { " BYPASS" }),
         )
       }
       if need[tk] &&
         tpaths.length() == node.paths.length() &&
         !drv_sources_may_have_tests(tsources) {
-        zero_meta_keys.push(test_src_key)
+        if test_src_key.length() > 0 {
+          zero_meta_keys.push(test_src_key)
+        }
       } else {
         miss_si.push(si)
         miss_tpaths.push(tpaths)
@@ -33263,6 +34630,7 @@ fn drv_prepare_ws_tests_loaded(
           dep_objs: deps.dep_objs,
           dep_obj_keys: deps.dep_obj_keys,
           link_opts: deps.link_opts,
+          has_local_cstub: deps.has_local_cstub,
         })
       }
       mi = mi + 1
@@ -33671,12 +35039,13 @@ fn drv_prepare_ws_tests_loaded(
           dep_objs: deps.dep_objs,
           dep_obj_keys: deps.dep_obj_keys,
           link_opts: deps.link_opts,
+          has_local_cstub: deps.has_local_cstub,
         })
       }
       mi = mi + 1
     }
   }
-  if zero_meta_keys.length() > 0 {
+  if pin.lock_handle >= 0L && zero_meta_keys.length() > 0 {
     let zkeys : Array[String] = []
     let zsizes : Array[Int64] = []
     let mut zi = 0
@@ -33960,6 +35329,16 @@ fn drv_validate_test_pkg_filters(
 }
 
 ///|
+fn drv_resolve_existing_wasm_rt(world : World) -> String {
+  let p = drv_resolve_wasm_rt(world)
+  if p.length() > 0 && fs_exists(world, p) && !fs_is_dir(world, p) {
+    drv_manifest_abs_path(world, p)
+  } else {
+    ""
+  }
+}
+
+///|
 fn drv_run_tests_cmd(
   world : World,
   targets : Array[String],
@@ -33975,6 +35354,8 @@ fn drv_run_tests_cmd(
   offline : Bool,
   target_override : String,
   release : Bool,
+  no_run : Bool,
+  out_bin_arg : String,
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
   if !drv_target_is_valid(active_target) {
@@ -34098,6 +35479,63 @@ fn drv_run_tests_cmd(
     let prep_native_jobs : Array[Option[DrvTestJob]] = []
     let prep_wasm_jobs : Array[Option[DrvWasmTestJob]] = []
     let prep_temp_ssas : Array[String] = []
+    let protected_inputs : Array[String] = []
+    let inputs_incomplete : Array[Bool] = if no_run && out_bin_arg.length() > 0 {
+      [false]
+    } else {
+      []
+    }
+    if no_run && out_bin_arg.length() > 0 {
+      drv_collect_toolchain_inputs(world, active_target, release, protected_inputs)
+      let mut pgi = 0
+      while pgi < groups.length() {
+        let g = groups[pgi]
+        protected_inputs.push(drv_join_path(g.root_dir, "pion.toml"))
+        protected_inputs.push(drv_join_path(g.root_dir, "pion.lock"))
+        match ws_loads[pgi] {
+          Some(ws) => {
+            let mut mfi = 0
+            while mfi < ws.manifest_paths.length() {
+              protected_inputs.push(ws.manifest_paths[mfi])
+              mfi = mfi + 1
+            }
+            if ws.lock_path.length() > 0 {
+              protected_inputs.push(ws.lock_path)
+            }
+            let mut pni = 0
+            while pni < ws.nodes.length() {
+              let nd = ws.nodes[pni]
+              protected_inputs.push(drv_join_path(nd.dir, "pion.toml"))
+              protected_inputs.push(drv_join_path(nd.dir, "pion.lock"))
+              let mut ppi = 0
+              while ppi < nd.paths.length() {
+                protected_inputs.push(nd.paths[ppi])
+                ppi = ppi + 1
+              }
+              drv_collect_node_link_inputs(nd, active_target, protected_inputs)
+              pni = pni + 1
+            }
+          }
+          None => ()
+        }
+        pgi = pgi + 1
+      }
+      match
+        drv_check_test_norun_out_overlap(
+          world,
+          out_bin_arg,
+          active_target,
+          protected_inputs,
+          false,
+        )
+      {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
+    }
     let mut total_deps_skipped = 0
     gi = 0
     while gi < groups.length() {
@@ -34121,12 +35559,15 @@ fn drv_run_tests_cmd(
             jobs,
             active_target,
             release,
+            no_run,
             pin,
             prep_tested,
             prep_slots,
             prep_native_jobs,
             prep_wasm_jobs,
             prep_temp_ssas,
+            protected_inputs,
+            inputs_incomplete,
             trace_ms,
           ) {
             Err(msg) => {
@@ -34149,6 +35590,24 @@ fn drv_run_tests_cmd(
       drv_remove_temp_files(world, prep_temp_ssas)
       drv_cas_pin_close(world, pin)
       return 1
+    }
+    if no_run && out_bin_arg.length() > 0 && !had_prep_err {
+      match
+        drv_check_test_norun_out_overlap(
+          world,
+          out_bin_arg,
+          active_target,
+          protected_inputs,
+          inputs_incomplete.length() > 0 && inputs_incomplete[0],
+        )
+      {
+        Err(e) => {
+          drv_remove_temp_files(world, prep_temp_ssas)
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
     }
     // Phase 2: bucket all prepared packages in O(S + P) by original CLI target
     // slot before starting any test execution, so both `--jobs 1` execution
@@ -34195,7 +35654,10 @@ fn drv_run_tests_cmd(
     let all_pkgs : Array[String] = []
     let all_names : Array[String] = []
     let all_oks : Array[Bool] = []
+    let built_bins : Array[DrvTestBuiltBin] = []
+    let keep_keys : Array[String] = []
     let t_exec0 = clock_now_ms(world)
+    let ws_ephemeral_bins : Array[String] = []
     if is_wasm {
       let mut wi = 0
       while wi < ordered_wasm_jobs.length() {
@@ -34208,9 +35670,13 @@ fn drv_run_tests_cmd(
           wjob.run_idx,
           as_json,
           release,
+          no_run,
+          out_bin_arg,
           all_pkgs,
           all_names,
           all_oks,
+          built_bins,
+          keep_keys,
           pin,
         ) {
           Err(e) => {
@@ -34234,12 +35700,18 @@ fn drv_run_tests_cmd(
         isolate,
         active_target,
         release,
+        no_run,
+        out_bin_arg,
         all_pkgs,
         all_names,
         all_oks,
+        built_bins,
+        keep_keys,
+        ws_ephemeral_bins,
         pin,
       ) {
         Err(e) => {
+          drv_remove_temp_files(world, ws_ephemeral_bins)
           drv_cas_pin_close(world, pin)
           return drv_test_fail(world, as_json, e)
         }
@@ -34247,6 +35719,60 @@ fn drv_run_tests_cmd(
       }
     }
     let t_exec1 = clock_now_ms(world)
+    if no_run {
+      if !had_prep_err && out_bin_arg.length() > 0 {
+        match drv_publish_test_norun_out(
+          world,
+          built_bins,
+          out_bin_arg,
+          active_target,
+          protected_inputs,
+          inputs_incomplete.length() > 0 && inputs_incomplete[0],
+        ) {
+          Err(e) => {
+            drv_remove_temp_files(world, ws_ephemeral_bins)
+            drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+            return drv_test_fail(world, as_json, e)
+          }
+          Ok(_) => ()
+        }
+      }
+      drv_remove_temp_files(world, ws_ephemeral_bins)
+      drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+      if had_prep_err {
+        if !as_json {
+          let live_bins : Array[DrvTestBuiltBin] = []
+          let mut lbi = 0
+          while lbi < built_bins.length() {
+            if fs_exists(world, built_bins[lbi].binary) {
+              live_bins.push(built_bins[lbi])
+            }
+            lbi = lbi + 1
+          }
+          if live_bins.length() > 0 {
+            drv_print_test_norun_text(world, live_bins, total_deps_skipped, false)
+          }
+        }
+        return 1
+      }
+      if as_json {
+        let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
+        io_println(
+          world,
+          drv_format_test_norun_json(
+            active_target,
+            release,
+            wasm_rt,
+            all_tested,
+            built_bins,
+            total_deps_skipped,
+          ),
+        )
+      } else {
+        drv_print_test_norun_text(world, built_bins, total_deps_skipped, true)
+      }
+      return 0
+    }
     drv_cas_post_run_evict(world, cache_dir, pin, [])
     if trace && !is_wasm {
       io_eprintln(
@@ -34316,6 +35842,28 @@ fn drv_run_tests_cmd(
     }
     ti = ti + 1
   }
+  let single_link_opts = drv_link_opts_from_libs(cli_libs)
+  let single_inputs_incomplete = !drv_target_is_wasm(active_target) &&
+    drv_link_opts_has_external_inputs(world, active_target, single_link_opts)
+  let single_protected_inputs : Array[String] = []
+  if no_run && out_bin_arg.length() > 0 {
+    let mut lpi = 0
+    while lpi < loaded.paths.length() {
+      single_protected_inputs.push(loaded.paths[lpi])
+      lpi = lpi + 1
+    }
+    drv_collect_toolchain_inputs(world, active_target, release, single_protected_inputs)
+    match drv_check_test_norun_out_overlap(
+      world,
+      out_bin_arg,
+      active_target,
+      single_protected_inputs,
+      single_inputs_incomplete,
+    ) {
+      Err(e) => return drv_test_fail(world, as_json, e)
+      Ok(_) => ()
+    }
+  }
   let cr = check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
   if cr.diagnostics.length() > 0 {
     return drv_test_fail(world, as_json, check_result_to_json(cr.diagnostics))
@@ -34323,6 +35871,8 @@ fn drv_run_tests_cmd(
   let out_pkgs : Array[String] = []
   let out_names : Array[String] = []
   let out_oks : Array[Bool] = []
+  let built_bins : Array[DrvTestBuiltBin] = []
+  let keep_keys : Array[String] = []
   let tnames = drv_test_names(cr.pkg)
   let run_idx = drv_filter_tests(tnames, filter)
   let cache_dir = drv_resolve_cache_dir(world)
@@ -34339,9 +35889,13 @@ fn drv_run_tests_cmd(
         run_idx,
         as_json,
         release,
+        no_run,
+        out_bin_arg,
         out_pkgs,
         out_names,
         out_oks,
+        built_bins,
+        keep_keys,
         pin,
       ) {
         Err(e) => {
@@ -34409,8 +35963,10 @@ fn drv_run_tests_cmd(
         dep_objs: [],
         dep_obj_keys: [],
         link_opts: job_opts,
+        has_local_cstub: false,
       })
     }
+    let single_ephemeral_bins : Array[String] = []
     match drv_exec_test_jobs(
       world,
       test_jobs,
@@ -34419,21 +35975,96 @@ fn drv_run_tests_cmd(
       isolate,
       active_target,
       release,
+      no_run,
+      out_bin_arg,
       out_pkgs,
       out_names,
       out_oks,
+      built_bins,
+      keep_keys,
+      single_ephemeral_bins,
       pin,
     ) {
       Err(e) => {
+        drv_remove_temp_files(world, single_ephemeral_bins)
         drv_cas_pin_close(world, pin)
         return drv_test_fail(world, as_json, e)
       }
       Ok(b_err) =>
-        if b_err && !as_json && out_pkgs.length() == 0 {
+        if b_err && !as_json && out_pkgs.length() == 0 && built_bins.length() == 0 {
+          drv_remove_temp_files(world, single_ephemeral_bins)
           drv_cas_pin_close(world, pin)
           return 1
         }
     }
+    if no_run {
+      if out_bin_arg.length() > 0 {
+        match drv_publish_test_norun_out(
+          world,
+          built_bins,
+          out_bin_arg,
+          active_target,
+          single_protected_inputs,
+          single_inputs_incomplete,
+        ) {
+          Err(e) => {
+            drv_remove_temp_files(world, single_ephemeral_bins)
+            drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+            return drv_test_fail(world, as_json, e)
+          }
+          Ok(_) => ()
+        }
+      }
+      drv_remove_temp_files(world, single_ephemeral_bins)
+      drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+      if as_json {
+        let wasm_rt = if drv_target_is_wasm(active_target) {
+          drv_resolve_existing_wasm_rt(world)
+        } else {
+          ""
+        }
+        io_println(
+          world,
+          drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0),
+        )
+      } else {
+        drv_print_test_norun_text(world, built_bins, 0, true)
+      }
+      return 0
+    }
+  }
+  if no_run {
+    if out_bin_arg.length() > 0 {
+      match drv_publish_test_norun_out(
+        world,
+        built_bins,
+        out_bin_arg,
+        active_target,
+        single_protected_inputs,
+        single_inputs_incomplete,
+      ) {
+        Err(e) => {
+          drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(_) => ()
+      }
+    }
+    drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
+    if as_json {
+      let wasm_rt = if drv_target_is_wasm(active_target) {
+        drv_resolve_existing_wasm_rt(world)
+      } else {
+        ""
+      }
+      io_println(
+        world,
+        drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0),
+      )
+    } else {
+      drv_print_test_norun_text(world, built_bins, 0, true)
+    }
+    return 0
   }
   drv_cas_post_run_evict(world, cache_dir, pin, [])
   if as_json {
@@ -34897,7 +36528,7 @@ fn drv_run_fetch_cmd(
     sb.write_string(",\"dir\":")
     sb.write_string(json_quote(node.dir))
     sb.write_string(",\"source\":")
-    sb.write_string(if drv_is_external_pkg(ws.git_root, node.dir) { "\"git\"" } else { "\"path\"" })
+    sb.write_string(if drv_is_git_source_id(node.source_id) { "\"git\"" } else { "\"path\"" })
     sb.write_string("}")
     i = i + 1
   }
@@ -35032,18 +36663,29 @@ fn drv_run_init_cmd(
 }
 
 ///|
-/// Registry index cache: `$PION_CACHE_DIR/registry`, else `$HOME/.cache/pion/registry`;
-/// `<sha256(url)>.git` is a bare mirror of each registry's index repository.
+/// Registry index cache: `$PION_REGISTRY_CACHE_DIR`, else
+/// `$PION_DEP_CACHE_DIR/registry`, else `$PION_CACHE_DIR/registry`, else
+/// `$HOME/.cache/pion/registry`; `<sha256(url)>.git` is a bare mirror of each
+/// registry's index repository.
 fn drv_registry_cache_root(world : World) -> String {
+  let is_win = c_cli_is_windows() != 0
+  let custom_reg = drv_env_str(world, "PION_REGISTRY_CACHE_DIR")
+  let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
   let custom = drv_env_str(world, "PION_CACHE_DIR")
+  if custom_reg.length() > 0 {
+    return drv_clean_cache_root_nofollow(custom_reg)
+  }
+  if custom_dep.length() > 0 {
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom_dep, "registry"))
+  }
   if custom.length() > 0 {
-    return drv_normalize_path(custom + "/registry")
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom, "registry"))
   }
   let home = drv_env_str(world, "HOME")
   if home.length() > 0 {
-    drv_normalize_path(drv_join_path(home, ".cache/pion/registry"))
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, home, ".cache/pion/registry"))
   } else {
-    drv_join_path(drv_temp_dir(world), "pion-registry")
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, drv_temp_dir(world), "pion-registry"))
   }
 }
 
@@ -41446,12 +43088,494 @@ fn drv_clear_dir_files(world : World, dir : String) -> DrvDirStats {
 }
 
 ///|
+/// Native recursive removal without external subprocesses (`rm`/`chmod`):
+/// never follows symlinks, counts only files actually unlinked, and returns
+/// `(files_removed, bytes_removed, ok)` where `ok` is false if any removal
+/// failed or `path` still exists afterward.
+fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) {
+  let ek = drv_lstat_kind(path)
+  if ek == 0 {
+    return (0, 0L, true)
+  }
+  if ek < 0 {
+    return (0, 0L, false)
+  }
+  if ek == 3 {
+    let mut removed = fs_remove(world, path)
+    if !removed {
+      let p_loc = path
+      let _ = c_fs_rmdir(drv_cpath(p_loc))
+      removed = drv_lstat_kind(path) == 0
+    }
+    return (if removed { 1 } else { 0 }, 0L, removed)
+  }
+  if ek == 1 {
+    let sz = fs_size(world, path)
+    // On POSIX, unlink never requires write permission on the file itself;
+    // avoid chmod so hardlinked local git mirror objects keep their mode.
+    if fs_remove(world, path) {
+      return (1, if sz > 0L { sz } else { 0L }, true)
+    }
+    if c_cli_is_windows() != 0 {
+      let _ = fs_chmod(world, path, 438)
+      if fs_remove(world, path) {
+        return (1, if sz > 0L { sz } else { 0L }, true)
+      }
+    }
+    return (0, 0L, false)
+  }
+  if ek == 2 {
+    let _ = fs_chmod(world, path, 448)
+    let entries = match drv_list_dir_checked_nofollow(world, path) {
+      Some(v) => v
+      None => return (0, 0L, false)
+    }
+    let is_win = c_cli_is_windows() != 0
+    let mut files = 0
+    let mut bytes = 0L
+    let mut ok = true
+    let mut i = 0
+    while i < entries.length() {
+      let (cf, cb, cok) = drv_rm_rf_native_checked(
+        world,
+        drv_join_native_child(is_win, path, entries[i]),
+      )
+      files = files + cf
+      bytes = bytes + cb
+      if !cok {
+        ok = false
+      }
+      i = i + 1
+    }
+    let dir_local = path
+    let _ = c_fs_rmdir(drv_cpath(dir_local))
+    if drv_lstat_kind(path) != 0 {
+      ok = false
+    }
+    return (files, bytes, ok)
+  }
+  (0, 0L, false)
+}
+
+///|
+fn drv_is_pion_registry_entry(e : String) -> Bool {
+  if e.length() < 68 || !drv_is_lower_hex_slice(e, 0, 64) || slice_str(e, 64, 68) != ".git" {
+    return false
+  }
+  let rest = slice_str(e, 68, e.length())
+  rest.length() == 0 ||
+  rest == ".replace.flock" ||
+  rest == ".replace.lock" ||
+  drv_starts_with(rest, ".tmp.")
+}
+
+///|
+fn drv_is_pion_git_repo_entry(e : String) -> Bool {
+  if e.length() < 68 || !drv_is_lower_hex_slice(e, 0, 64) || slice_str(e, 64, 68) != ".git" {
+    return false
+  }
+  let rest = slice_str(e, 68, e.length())
+  rest.length() == 0 ||
+  rest == ".flock" ||
+  rest == ".lock" ||
+  drv_starts_with(rest, ".tmp.")
+}
+
+///|
+fn drv_is_pion_git_checkout_entry(e : String) -> Bool {
+  let hlen = if e.length() >= 64 && drv_is_lower_hex_slice(e, 0, 64) {
+    64
+  } else if e.length() >= 40 && drv_is_lower_hex_slice(e, 0, 40) {
+    40
+  } else {
+    0
+  }
+  if hlen == 0 {
+    return false
+  }
+  let rest = slice_str(e, hlen, e.length())
+  rest.length() == 0 ||
+  rest == ".ro" ||
+  rest == ".used" ||
+  rest == ".flock" ||
+  rest == ".lock" ||
+  drv_starts_with(rest, ".tmp.") ||
+  drv_starts_with(rest, ".ro.tmp.") ||
+  drv_starts_with(rest, ".used.tmp.")
+}
+
+///|
+/// Matches Pion's generated pin stem: `<pid>_<ts>_<seq>` (current) or legacy
+/// `<pid>_<seq>`, where every segment is non-empty ASCII digits.
+fn drv_is_pin_id_stem(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  let mut seg = 0
+  while i < n {
+    let start = i
+    while i < n {
+      let c = str_code_at(s, i)
+      if c >= 48 && c <= 57 {
+        i = i + 1
+      } else {
+        break
+      }
+    }
+    if i == start {
+      return false
+    }
+    seg = seg + 1
+    if seg > 3 {
+      return false
+    }
+    if i < n {
+      if str_code_at(s, i) != 95 {
+        return false
+      }
+      i = i + 1
+      if i == n {
+        return false
+      }
+    }
+  }
+  seg == 2 || seg == 3
+}
+
+///|
+fn drv_is_pion_git_pin_lock_name(e : String) -> Bool {
+  drv_ends_with(e, ".pin.lock") &&
+  drv_is_pin_id_stem(slice_str(e, 0, e.length() - 9))
+}
+
+///|
+fn drv_is_pion_git_pin_data_name(e : String) -> Bool {
+  drv_ends_with(e, ".pin") &&
+  drv_is_pin_id_stem(slice_str(e, 0, e.length() - 4))
+}
+
+///|
+fn drv_is_pion_git_pin_tmp_name(e : String) -> Bool {
+  let idx = drv_find_substr(e, ".pin.tmp.", 0)
+  idx > 0 && idx + 9 < e.length() && drv_is_pin_id_stem(slice_str(e, 0, idx))
+}
+
+///|
+fn drv_is_pion_git_pin_entry(e : String) -> Bool {
+  drv_is_pion_git_pin_lock_name(e) ||
+  drv_is_pion_git_pin_data_name(e) ||
+  drv_is_pion_git_pin_tmp_name(e)
+}
+
+///|
+fn drv_is_pion_git_trash_entry(e : String) -> Bool {
+  e == ".gc.lock" || drv_starts_with(e, ".pion_ws.") || drv_starts_with(e, ".reaping.")
+}
+
+///|
+fn drv_clear_filtered_subdir(
+  world : World,
+  dir : String,
+  matcher : (String) -> Bool,
+  leaf_only : Bool,
+) -> (Int, Int64, Bool) {
+  let dk = drv_lstat_kind(dir)
+  if dk == 0 {
+    return (0, 0L, true)
+  }
+  if dk < 0 {
+    return (0, 0L, false)
+  }
+  if dk == 3 {
+    return drv_rm_rf_native_checked(world, dir)
+  }
+  if dk != 2 {
+    return (0, 0L, true)
+  }
+  let entries = match drv_list_dir_checked_nofollow(world, dir) {
+    Some(v) => v
+    None => return (0, 0L, false)
+  }
+  let is_win = c_cli_is_windows() != 0
+  let mut files = 0
+  let mut bytes = 0L
+  let mut ok = true
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if matcher(e) {
+      let child = drv_join_native_child(is_win, dir, e)
+      if !leaf_only || drv_lstat_kind(child) == 1 {
+        let (cf, cb, cok) = drv_rm_rf_native_checked(world, child)
+        files = files + cf
+        bytes = bytes + cb
+        if !cok {
+          ok = false
+        }
+      }
+    }
+    i = i + 1
+  }
+  let d_loc = dir
+  let _ = c_fs_rmdir(drv_cpath(d_loc))
+  (files, bytes, ok)
+}
+
+///|
+fn drv_entry_stats_nofollow(world : World, path : String) -> DrvDirStats {
+  let ek = drv_lstat_kind(path)
+  if ek == 1 {
+    let sz = fs_size(world, path)
+    return DrvDirStats::{ files: 1, bytes: if sz > 0L { sz } else { 0L } }
+  }
+  if ek == 2 {
+    return drv_dir_stats(world, path)
+  }
+  DrvDirStats::{ files: 0, bytes: 0L }
+}
+
+///|
+fn drv_filtered_subdir_stats(
+  world : World,
+  dir : String,
+  matcher : (String) -> Bool,
+  leaf_only : Bool,
+) -> DrvDirStats {
+  if drv_lstat_kind(dir) != 2 {
+    return DrvDirStats::{ files: 0, bytes: 0L }
+  }
+  let entries = match drv_list_dir_checked_nofollow(world, dir) {
+    Some(v) => v
+    None => return DrvDirStats::{ files: 0, bytes: 0L }
+  }
+  let is_win = c_cli_is_windows() != 0
+  let mut files = 0
+  let mut bytes = 0L
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if matcher(e) {
+      let child = drv_join_native_child(is_win, dir, e)
+      if !leaf_only || drv_lstat_kind(child) == 1 {
+        let st = drv_entry_stats_nofollow(world, child)
+        files = files + st.files
+        bytes = bytes + st.bytes
+      }
+    }
+    i = i + 1
+  }
+  DrvDirStats::{ files: files, bytes: bytes }
+}
+
+///|
+/// Counts only Pion-owned entries under `git_root` (matching `cache clear --all`),
+/// returning `(total, checkouts, sparse)`.
+fn drv_git_cache_stats(
+  world : World,
+  git_root : String,
+) -> (DrvDirStats, DrvDirStats, DrvDirStats) {
+  let zero = DrvDirStats::{ files: 0, bytes: 0L }
+  if drv_lstat_kind(git_root) != 2 {
+    return (zero, zero, zero)
+  }
+  let is_win = c_cli_is_windows() != 0
+  let s_repos = drv_filtered_subdir_stats(
+    world,
+    drv_join_native_child(is_win, git_root, "repos"),
+    drv_is_pion_git_repo_entry,
+    false,
+  )
+  let s_repos2 = drv_filtered_subdir_stats(
+    world,
+    drv_join_native_child(is_win, git_root, "repos-v2"),
+    drv_is_pion_git_repo_entry,
+    false,
+  )
+  let s_co = drv_filtered_subdir_stats(
+    world,
+    drv_join_native_child(is_win, git_root, "checkouts"),
+    drv_is_pion_git_checkout_entry,
+    false,
+  )
+  let s_sp = drv_filtered_subdir_stats(
+    world,
+    drv_join_native_child(is_win, git_root, "sparse"),
+    drv_is_pion_git_checkout_entry,
+    false,
+  )
+  let s_pins = drv_filtered_subdir_stats(
+    world,
+    drv_join_native_child(is_win, git_root, "pins"),
+    drv_is_pion_git_pin_entry,
+    true,
+  )
+  let s_trash = drv_filtered_subdir_stats(
+    world,
+    drv_join_native_child(is_win, git_root, "trash"),
+    drv_is_pion_git_trash_entry,
+    false,
+  )
+  let pf = drv_join_native_child(is_win, git_root, "pins.flock")
+  let s_pf = if drv_lstat_kind(pf) == 1 {
+    drv_entry_stats_nofollow(world, pf)
+  } else {
+    zero
+  }
+  let s_all = DrvDirStats::{
+    files: s_repos.files + s_repos2.files + s_co.files + s_sp.files + s_pins.files + s_trash.files + s_pf.files,
+    bytes: s_repos.bytes + s_repos2.bytes + s_co.bytes + s_sp.bytes + s_pins.bytes + s_trash.bytes + s_pf.bytes,
+  }
+  (s_all, s_co, s_sp)
+}
+
+///|
+/// Clears Pion-owned git cache entries under `git_root` without following a
+/// root symlink or deleting unrelated user files/subdirs in a shared directory.
+fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, Bool) {
+  let gk = drv_lstat_kind(git_root)
+  if gk == 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
+  }
+  if gk < 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, false)
+  }
+  if gk == 3 {
+    let (f, b, ok) = drv_rm_rf_native_checked(world, git_root)
+    return (DrvDirStats::{ files: f, bytes: b }, ok)
+  }
+  if gk != 2 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
+  }
+  let is_win = c_cli_is_windows() != 0
+  let mut files = 0
+  let mut bytes = 0L
+  let mut ok = true
+  let (f1, b1, ok1) = drv_clear_filtered_subdir(
+    world,
+    drv_join_native_child(is_win, git_root, "repos"),
+    drv_is_pion_git_repo_entry,
+    false,
+  )
+  files = files + f1
+  bytes = bytes + b1
+  if !ok1 {
+    ok = false
+  }
+  let (f2, b2, ok2) = drv_clear_filtered_subdir(
+    world,
+    drv_join_native_child(is_win, git_root, "repos-v2"),
+    drv_is_pion_git_repo_entry,
+    false,
+  )
+  files = files + f2
+  bytes = bytes + b2
+  if !ok2 {
+    ok = false
+  }
+  let (f3, b3, ok3) = drv_clear_filtered_subdir(
+    world,
+    drv_join_native_child(is_win, git_root, "checkouts"),
+    drv_is_pion_git_checkout_entry,
+    false,
+  )
+  files = files + f3
+  bytes = bytes + b3
+  if !ok3 {
+    ok = false
+  }
+  let (f4, b4, ok4) = drv_clear_filtered_subdir(
+    world,
+    drv_join_native_child(is_win, git_root, "sparse"),
+    drv_is_pion_git_checkout_entry,
+    false,
+  )
+  files = files + f4
+  bytes = bytes + b4
+  if !ok4 {
+    ok = false
+  }
+  let (f5, b5, ok5) = drv_clear_filtered_subdir(
+    world,
+    drv_join_native_child(is_win, git_root, "pins"),
+    drv_is_pion_git_pin_entry,
+    true,
+  )
+  files = files + f5
+  bytes = bytes + b5
+  if !ok5 {
+    ok = false
+  }
+  let (f6, b6, ok6) = drv_clear_filtered_subdir(
+    world,
+    drv_join_native_child(is_win, git_root, "trash"),
+    drv_is_pion_git_trash_entry,
+    false,
+  )
+  files = files + f6
+  bytes = bytes + b6
+  if !ok6 {
+    ok = false
+  }
+  let pf = drv_join_native_child(is_win, git_root, "pins.flock")
+  let pfk = drv_lstat_kind(pf)
+  if pfk == 1 {
+    let (fp, bp, okp) = drv_rm_rf_native_checked(world, pf)
+    files = files + fp
+    bytes = bytes + bp
+    if !okp {
+      ok = false
+    }
+  }
+  let g_loc = git_root
+  let _ = c_fs_rmdir(drv_cpath(g_loc))
+  (DrvDirStats::{ files: files, bytes: bytes }, ok)
+}
+
+///|
+/// Clears Pion-owned registry mirror entries under `reg_root` without following
+/// a root symlink or deleting unrelated user files in a shared directory.
+fn drv_clear_registry_cache_root(world : World, reg_root : String) -> (DrvDirStats, Bool) {
+  let rk = drv_lstat_kind(reg_root)
+  if rk == 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
+  }
+  if rk < 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, false)
+  }
+  if rk == 3 {
+    let (f, b, ok) = drv_rm_rf_native_checked(world, reg_root)
+    return (DrvDirStats::{ files: f, bytes: b }, ok)
+  }
+  if rk != 2 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
+  }
+  let (files, bytes, ok) = drv_clear_filtered_subdir(
+    world,
+    reg_root,
+    drv_is_pion_registry_entry,
+    false,
+  )
+  (DrvDirStats::{ files: files, bytes: bytes }, ok)
+}
+
+///|
 fn drv_cache_clear_impl(
   world : World,
   clear_all : Bool,
   as_json : Bool,
 ) -> Int {
   let cache_dir = drv_resolve_cache_dir(world)
+  let mut git_root_all = ""
+  let mut reg_root_all = ""
+  if clear_all {
+    git_root_all = match drv_git_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
+    reg_root_all = match drv_registry_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
+  }
   // Under the index lock, so a concurrent build cannot publish an index
   // that still lists the files being removed (`index.tsv.lock` itself stays).
   let lk = drv_cas_index_lock(world, cache_dir)
@@ -41529,19 +43653,19 @@ fn drv_cache_clear_impl(
   }
   c_fs_unlock(lk)
   if clear_all {
-    let git_root = drv_git_cache_root(world)
-    let sg = drv_dir_stats(world, git_root)
-    if sg.files > 0 || fs_is_dir(world, git_root) {
-      drv_rm_rf(world, git_root)
-      removed_files = removed_files + sg.files
-      removed_bytes = removed_bytes + sg.bytes
-    }
-    let reg_root = drv_registry_cache_root(world)
-    let sr = drv_dir_stats(world, reg_root)
-    if sr.files > 0 || fs_is_dir(world, reg_root) {
-      drv_rm_rf(world, reg_root)
-      removed_files = removed_files + sr.files
-      removed_bytes = removed_bytes + sr.bytes
+    let (sg, git_ok) = drv_clear_git_cache_root(world, git_root_all)
+    removed_files = removed_files + sg.files
+    removed_bytes = removed_bytes + sg.bytes
+    let (sr, reg_ok) = drv_clear_registry_cache_root(world, reg_root_all)
+    removed_files = removed_files + sr.files
+    removed_bytes = removed_bytes + sr.bytes
+    if !git_ok || !reg_ok {
+      let failed_dir = if !git_ok { git_root_all } else { reg_root_all }
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "failed to remove one or more cache entries under " + failed_dir,
+      )
     }
   }
   if as_json {
@@ -41679,10 +43803,15 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let s_sig3 = drv_bucket_stats(world, cache_dir, "ssa")
     let s_ccver = drv_bucket_stats(world, cache_dir, "ccver")
     let s_hstat = drv_bucket_stats(world, cache_dir, "hstat")
-    let git_root = drv_git_cache_root(world)
-    let s_git = drv_dir_stats(world, git_root)
-    let s_git_co = drv_dir_stats(world, git_root + "/checkouts")
-    let s_git_sp = drv_dir_stats(world, git_root + "/sparse")
+    let git_root = match drv_git_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
+    let reg_root = match drv_registry_cache_root_nofollow_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
+    let (s_git, s_git_co, s_git_sp) = drv_git_cache_stats(world, git_root)
     let bin_files = s_bin1.files + s_bin2.files + s_bin3.files + s_tmeta.files
     let bin_bytes = s_bin1.bytes + s_bin2.bytes + s_bin3.bytes + s_tmeta.bytes
     let sig_files = s_sig1.files + s_sig2.files + s_sig3.files
@@ -41693,6 +43822,10 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       let sb = StringBuilder()
       sb.write_string("{\"ok\":true,\"cache_dir\":")
       sb.write_string(json_quote(cache_dir))
+      sb.write_string(",\"git_cache_dir\":")
+      sb.write_string(json_quote(git_root))
+      sb.write_string(",\"registry_cache_dir\":")
+      sb.write_string(json_quote(reg_root))
       sb.write_string(",\"max_mb\":")
       sb.write_string(max_mb.to_string())
       sb.write_string(",\"total_files\":")
@@ -41731,6 +43864,8 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       io_println(world, sb.to_string())
     } else {
       io_println(world, "cache_dir: " + cache_dir)
+      io_println(world, "git_dir:   " + git_root)
+      io_println(world, "reg_dir:   " + reg_root)
       io_println(world, "max_mb:    " + max_mb.to_string())
       io_println(
         world,
@@ -41787,6 +43922,14 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     }
     return 0
   } else if sub == "prune" {
+    let git_root = match drv_git_cache_root_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
+    let git_max_bytes = match drv_resolve_git_cache_max_bytes(world, max_bytes, cli_git_max_mb) {
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+      Ok(v) => v
+    }
     let orph_priv_fb = drv_cleanup_stale_ws_stages_stats(
       world,
       drv_cas_priv_obj_fallback_root(world, cache_dir),
@@ -41888,11 +44031,6 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     )
     let orph_priv = drv_cleanup_stale_ws_stages_stats(world, cache_dir + "/priv_obj")
     drv_cleanup_stale_ws_stages(world, cache_dir + "/ssa_tmp")
-    let git_root = drv_git_cache_root(world)
-    let git_max_bytes = match drv_resolve_git_cache_max_bytes(world, max_bytes, cli_git_max_mb) {
-      Err(e) => return drv_cmd_fail(world, as_json, e)
-      Ok(v) => v
-    }
     let git_pr = match drv_git_prune_checkouts(world, git_root, git_max_bytes) {
       Err(e) => return drv_cmd_fail(world, as_json, e)
       Ok(s) => s
@@ -42099,7 +44237,7 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   let st_sig = drv_bucket_stats(world, cache_dir, "sig")
   let st_usig = drv_bucket_stats(world, cache_dir, "usig")
   let st_ssa = drv_bucket_stats(world, cache_dir, "ssa")
-  let st_git = drv_dir_stats(world, drv_git_cache_root(world))
+  let (st_git, _, _) = drv_git_cache_stats(world, drv_git_cache_root_raw(world))
   let cache_files = st_obj.files +
   st_rt.files +
   st_bin.files +
@@ -42485,7 +44623,7 @@ fn drv_usage_text() -> String {
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [-l <lib>|--link <lib>] [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [input1 ...]\n" +
   "  pionc doc [-p <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
@@ -44743,6 +46881,8 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut locked = false
     let mut offline = false
     let mut isolate = false
+    let mut no_run = false
+    let mut out_bin_arg = ""
     let mut jobs = drv_default_jobs(world)
     let libs : Array[String] = []
     let targets : Array[String] = []
@@ -44766,6 +46906,20 @@ fn drv_main_dispatch(world : World) -> Int {
         offline = true
       } else if a == "--isolate" {
         isolate = true
+      } else if a == "--no-run" {
+        no_run = true
+      } else if a == "-o" || a == "--output" {
+        if i + 1 >= args.length() || args[i + 1].length() == 0 {
+          return drv_cmd_fail(world, as_json, a + " requires a path")
+        }
+        out_bin_arg = args[i + 1]
+        i = i + 1
+      } else if drv_starts_with(a, "--output=") {
+        let ov = slice_str(a, 9, a.length())
+        if ov.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--output requires a path")
+        }
+        out_bin_arg = ov
       } else if a == "--deps" {
         explicit_deps = true
       } else if a == "--no-deps" || a == "--only-pkg" {
@@ -44888,6 +47042,23 @@ fn drv_main_dispatch(world : World) -> Int {
         "--deps and --package are mutually exclusive",
       )
     }
+    if out_bin_arg.length() > 0 && !no_run {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "--output/-o requires --no-run in `pionc test`",
+      )
+    }
+    if out_bin_arg.length() > 0 {
+      let last_ch = str_code_at(out_bin_arg, out_bin_arg.length() - 1)
+      if drv_is_path_sep(last_ch) || fs_is_dir(world, out_bin_arg) {
+        return drv_cmd_fail(
+          world,
+          as_json,
+          "output path `" + out_bin_arg + "` is a directory",
+        )
+      }
+    }
     if targets.length() == 0 {
       if drv_has_default_project(world) {
         targets.push(".")
@@ -44915,6 +47086,8 @@ fn drv_main_dispatch(world : World) -> Int {
       offline,
       target_override,
       explicit_release,
+      no_run,
+      out_bin_arg,
     )
   } else if cmd == "doc" {
     let mut as_json = false

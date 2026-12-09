@@ -31,6 +31,7 @@
 # (only a 10 ms backoff while polling for B's directory removal).
 # Usage: sh tests/e2e/p97_stage_dir_race/run_e2e.sh <pionc>
 set -eu
+unset LIBRARY_PATH
 
 PIONC=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
 REAL_CC="${CC:-cc}"
@@ -57,17 +58,21 @@ cat > "$W/fakecc" <<'EOF'
 #!/bin/sh
 # Link steps (an `-o`, no -c/-S/-E) append the output's directory to
 # $FAKE_LD_LOG (one short O_APPEND line per link), then run the real compiler.
-# With $P97_IL set (case 4), the link carrying `-L.../p97_role_a` writes a
-# sentinel into its staging directory, reports on $P97_IL/a_ready and waits
-# for `go` on $P97_IL/a_go; the one carrying `-L.../p97_role_b` writes a
+# With $P97_IL set (case 4), the link whose input `.o` contains `il_a_ok`
+# writes a sentinel into its staging directory, reports on $P97_IL/a_ready
+# and waits for `go` on $P97_IL/a_go; the one carrying `il_b_ok` writes a
 # partial output and a side file, reports on $P97_IL/b_ready, waits on
 # $P97_IL/b_go and only then fails.
 out=""; link=1; prev=""; role=""
 for a in "$@"; do
   case "$a" in
     -c|-S|-E) link=0 ;;
-    -L*/p97_role_a) role=a ;;
-    -L*/p97_role_b) role=b ;;
+    *.o)
+      if [ -f "$a" ]; then
+        if LC_ALL=C grep -qa 'il_a_ok' "$a"; then role=a;
+        elif LC_ALL=C grep -qa 'il_b_ok' "$a"; then role=b; fi
+      fi
+      ;;
   esac
   if [ "$prev" = "-o" ]; then out="$a"; fi
   prev="$a"
@@ -121,7 +126,7 @@ name = "p0"
 version = "0.1.0"
 
 [link]
-search_paths = ["."]
+flags = ["-pthread"]
 EOF
     cat > "$WS/pkgs/p0/src/lib.pion" <<'EOF'
 pub fn base() -> Int { 7 }
@@ -136,7 +141,7 @@ version = "0.1.0"
 p0 = { path = "../p0" }
 
 [link]
-search_paths = ["."]
+flags = ["-pthread"]
 EOF
     cat > "$WS/pkgs/$name/src/lib.pion" <<EOF
 import "p0"
@@ -271,16 +276,17 @@ cat > "$WS2/pion.toml" <<'EOF'
 members = ["pkgs/*"]
 EOF
 for role in a b; do
-  # `p97_role_<x>` exists so the extra `-L` is a real directory; the fake CC
-  # tells the two links apart by it.
-  mkdir -p "$WS2/pkgs/$role/src" "$WS2/pkgs/$role/p97_role_$role"
+  # `-pthread` is bin-cache-eligible while still bypassing Apple direct-ld so
+  # `fakecc` runs on both Linux and macOS; `fakecc` tells A and B apart from
+  # the test object's `il_a_ok` / `il_b_ok` payload.
+  mkdir -p "$WS2/pkgs/$role/src"
   cat > "$WS2/pkgs/$role/pion.toml" <<EOF
 [package]
 name = "il_$role"
 version = "0.1.0"
 
 [link]
-search_paths = [".", "p97_role_$role"]
+flags = ["-pthread"]
 EOF
   cat > "$WS2/pkgs/$role/src/lib.pion" <<EOF
 pub fn ${role}_num() -> Int { 41 }
@@ -332,7 +338,9 @@ def alive(pid):
 fds = {n: os.open(p(n), os.O_RDWR | os.O_NONBLOCK) for n in ("a_ready", "a_go", "b_ready", "b_go")}
 out_f = open(p("test.out"), "wb")
 err_f = open(p("test.err"), "wb")
-proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, start_new_session=True)
+child_env = dict(os.environ)
+child_env.pop("LIBRARY_PATH", None)
+proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, env=child_env, start_new_session=True)
 deadline = time.monotonic() + timeout_s
 
 

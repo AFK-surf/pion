@@ -556,10 +556,16 @@ grep -q "1 passed; 0 failed" "$TTEST_LOG" || {
   exit 1
 }
 
-# 8c. Editing ONLY inactive sibling target [link.<OTHER_SAME_OS_T>] preserves 100% CAS HIT.
+# 8c. Editing ONLY inactive sibling target [link.<OTHER_SAME_OS_T>] preserves 100% unit/cstub CAS HIT
+#     (and binary-level CAS HIT whenever the active target has no uncacheable prebuilt objects).
 write_target_manifest 7 "missing_v2"
 TINACT_LOG="$TMP/target_inactive.log"
 PION_CAS_TRACE=1 "$PIONC" build --release -o "$TMP/target_bin_same" "$TPKG" >"$TINACT_LOG" 2>&1
+grep -q "pkg=target_pkg HIT" "$TINACT_LOG" || {
+  echo "FAIL: editing inactive [link.$OTHER_SAME_OS_T] must not invalidate pkg=target_pkg CAS" >&2
+  cat "$TINACT_LOG" >&2
+  exit 1
+}
 grep -q "base.c HIT" "$TINACT_LOG" || {
   echo "FAIL: editing inactive [link.$OTHER_SAME_OS_T] must not invalidate base.c CAS" >&2
   cat "$TINACT_LOG" >&2
@@ -570,11 +576,13 @@ grep -q "active_target.c HIT" "$TINACT_LOG" || {
   cat "$TINACT_LOG" >&2
   exit 1
 }
-grep -q '\[cas\] bin=target_pkg HIT' "$TINACT_LOG" || {
-  echo "FAIL: editing inactive [link.$OTHER_SAME_OS_T] must preserve binary-level CAS HIT" >&2
-  cat "$TINACT_LOG" >&2
-  exit 1
-}
+if [ "$HAS_TARGET_OBJ" -eq 0 ]; then
+  grep -q '\[cas\] bin=target_pkg HIT' "$TINACT_LOG" || {
+    echo "FAIL: editing inactive [link.$OTHER_SAME_OS_T] must preserve binary-level CAS HIT" >&2
+    cat "$TINACT_LOG" >&2
+    exit 1
+  }
+fi
 
 # 8d. Editing active [link.<ACTIVE_T>] cc_flags invalidates CAS and updates output.
 write_target_manifest 8 "missing_v2"
@@ -640,6 +648,30 @@ if [ "$TAPP_OUT" != "dep=64" ]; then
   echo "FAIL: downstream target_app build expected 'dep=64', got '$TAPP_OUT'" >&2
   exit 1
 fi
+# Editing inactive sibling target [link.<OTHER_SAME_OS_T>] (including its `objects`) in dep
+# must preserve binary-level CAS HIT for cache-eligible `target_app`.
+cat > "$TDEP/pion.toml" <<EOF
+[package]
+name = "target_dep"
+version = "0.1.0"
+
+[link.$ACTIVE_T]
+c_sources = ["csrc/dep_arch.c"]
+cc_flags = ["-DDEP_ARCH_MACRO=64"]
+
+[link.$OTHER_SAME_OS_T]
+objects = ["vendor/$OTHER_SAME_OS_T/missing_dep_v2.lib"]
+
+[link.test.$ACTIVE_T]
+c_sources = ["csrc/missing_dep_test_target.c"]
+EOF
+TAPP_INACT_LOG="$TMP/target_app_inactive.log"
+PION_CAS_TRACE=1 "$PIONC" build --release -o "$TMP/target_app_bin_same" "$TAPP" >"$TAPP_INACT_LOG" 2>&1
+grep -q '\[cas\] bin=target_app HIT' "$TAPP_INACT_LOG" || {
+  echo "FAIL: editing inactive dep [link.$OTHER_SAME_OS_T] objects must preserve binary-level CAS HIT" >&2
+  cat "$TAPP_INACT_LOG" >&2
+  exit 1
+}
 if ! "$PIONC" test --release "$TAPP" >"$TMP/target_app_test.log" 2>&1; then
   echo "FAIL: downstream target_app test failed" >&2
   cat "$TMP/target_app_test.log" >&2
