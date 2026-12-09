@@ -810,14 +810,18 @@ if PION_CACHE_DIR="$CAS_ELOOP" PION_GIT_CACHE_DIR="$ELOOP_DIR/a/../real_b" "$PIO
 fi
 [ -f "$ELOOP_DIR/real_b/checkouts/$FAKE_REV.ro" ]
 
-# Non-existent or regular-file `..` ancestors (`absent/../git`, `regfile/../git`)
-# must fail consistently across fetch, cache stats, cache prune, and cache clear --all
-# without lexically folding `..` into a different directory!
+# Non-existent, regular-file `..` ancestors (`absent/../git`, `regfile/../git`),
+# and direct regular-file roots (`regfile`) must fail consistently across fetch,
+# cache stats, cache prune (WITHOUT evicting existing CAS entries!), and cache clear --all!
 BAD_PAR="$TMP/bad_parent"
 mkdir -p "$BAD_PAR"
 printf 'not-a-dir\n' > "$BAD_PAR/regfile"
 CAS_BAD="$TMP/cas_bad"
-for BAD_ROOT in "$BAD_PAR/absent/../git" "$BAD_PAR/regfile/../git"; do
+# Populate a CAS entry first so we verify `cache prune` does NOT evict CAS before rejecting bad git root.
+PION_CACHE_DIR="$CAS_BAD" "$PIONC" test --no-run --json "$WS/pkg_a" > "$TMP/bad_seed.json"
+SEED_BIN="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["binaries"][0]["binary"])' "$TMP/bad_seed.json")"
+[ -f "$SEED_BIN" ]
+for BAD_ROOT in "$BAD_PAR/absent/../git" "$BAD_PAR/regfile/../git" "$BAD_PAR/regfile"; do
   if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" fetch --json "$APP_GIT" > "$TMP/bad_fetch.json" 2>&1; then
     echo "FAIL: fetch unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
     exit 1
@@ -826,16 +830,48 @@ for BAD_ROOT in "$BAD_PAR/absent/../git" "$BAD_PAR/regfile/../git"; do
     echo "FAIL: cache stats unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
     exit 1
   fi
-  if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" cache prune --json > "$TMP/bad_prune.json" 2>&1; then
+  if PION_CACHE_DIR="$CAS_BAD" PION_CACHE_MAX_KB=1 PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" cache prune --json > "$TMP/bad_prune.json" 2>&1; then
     echo "FAIL: cache prune unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
     exit 1
   fi
+  [ -f "$SEED_BIN" ]
   if PION_CACHE_DIR="$CAS_BAD" PION_GIT_CACHE_DIR="$BAD_ROOT" "$PIONC" cache clear --all --json > "$TMP/bad_clear.json" 2>&1; then
     echo "FAIL: cache clear --all unexpectedly succeeded for invalid git cache root $BAD_ROOT" >&2
     exit 1
   fi
 done
 [ ! -e "$BAD_PAR/git" ]
+
+# Local package located inside a shared `PION_GIT_CACHE_DIR` (e.g. `shared/worktrees/local_pkg`)
+# must still be classified as `"source":"path"` by `fetch --json` and tested by `test --deps`!
+SHARED_ROOT="$TMP/shared_git_and_wt"
+LOCAL_FAIL_PKG="$SHARED_ROOT/worktrees/local_pkg"
+mkdir -p "$LOCAL_FAIL_PKG/src"
+cat > "$LOCAL_FAIL_PKG/pion.toml" <<'EOF'
+[package]
+name = "local_pkg"
+version = "0.1.0"
+EOF
+echo 'pub fn one() -> Int { 1 }' > "$LOCAL_FAIL_PKG/src/lib.pion"
+echo 'test "intentional_fail" { debug_assert(one() == 2, "must_run") }' > "$LOCAL_FAIL_PKG/local_test.pion"
+CAS_SHL="$TMP/cas_shl"
+PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" fetch --json "$LOCAL_FAIL_PKG" > "$TMP/shl_fetch.json"
+python3 - "$TMP/shl_fetch.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True, d
+by_name = {p["name"]: p for p in d["packages"]}
+assert by_name["local_pkg"]["source"] == "path", by_name
+PYEOF
+if PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" test --deps --json "$LOCAL_FAIL_PKG" > "$TMP/shl_test.json" 2>"$TMP/shl_test.err"; then
+  echo "FAIL: test --deps silently skipped local_pkg inside shared PION_GIT_CACHE_DIR" >&2
+  exit 1
+fi
+python3 - "$TMP/shl_test.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("ok") is False and d.get("failed") == 1 and d.get("packages") == ["local_pkg"], d
+PYEOF
 
 # Shared `PION_GIT_CACHE_DIR` containing ONLY non-Pion user files must report 0 git bytes in
 # `cache stats --json` (consistent with `cache clear --all` leaving them untouched).

@@ -7567,8 +7567,9 @@ fn drv_validate_cache_root_nofollow(
   } else {
     cleaned
   }
-  if drv_lstat_kind(resolved) < 0 {
-    return Err("cannot access cache directory `" + raw + "`")
+  let k = drv_lstat_kind(resolved)
+  if k < 0 || (k != 0 && k != 2 && k != 3) {
+    return Err("invalid cache directory `" + raw + "`: path is not an accessible directory")
   }
   Ok(resolved)
 }
@@ -12987,15 +12988,49 @@ fn drv_load_workspace_nodes(
 }
 
 ///|
-/// Packages fetched into the git cache are external: `pionc test` skips them.
-fn drv_is_external_pkg(git_root : String, dir : String) -> Bool {
-  let nd = drv_normalize_path(dir) + "/"
-  let ng = drv_normalize_path(git_root) + "/"
-  if c_cli_is_windows() != 0 {
-    drv_starts_with(drv_ascii_lower(nd), drv_ascii_lower(ng))
-  } else {
-    drv_starts_with(nd, ng)
+fn drv_is_git_source_id(source_id : String) -> Bool {
+  drv_starts_with(source_id, "git|")
+}
+
+///|
+fn drv_slash_key(is_win : Bool, p : String) -> String {
+  if !is_win {
+    return drv_normalize_path(p)
   }
+  let sb = StringBuilder()
+  let n = p.length()
+  let mut run = 0
+  let mut i = 0
+  while i < n {
+    if str_code_at(p, i) == 92 {
+      if i > run {
+        sb.write_string(slice_str(p, run, i))
+      }
+      sb.write_char('/')
+      run = i + 1
+    }
+    i = i + 1
+  }
+  let slashed = if run == 0 {
+    p
+  } else {
+    if run < n {
+      sb.write_string(slice_str(p, run, n))
+    }
+    sb.to_string()
+  }
+  drv_ascii_lower(drv_normalize_path(slashed))
+}
+
+///|
+/// Packages checked out under Pion's git cache buckets (`checkouts/` or
+/// `sparse/`) are external; unrelated directories under a shared `git_root`
+/// (e.g. `worktrees/local_pkg`) remain local.
+fn drv_is_external_pkg(git_root : String, dir : String) -> Bool {
+  let is_win = c_cli_is_windows() != 0
+  let nd = drv_slash_key(is_win, dir) + "/"
+  let ng = drv_slash_key(is_win, git_root)
+  drv_starts_with(nd, ng + "/checkouts/") || drv_starts_with(nd, ng + "/sparse/")
 }
 
 ///|
@@ -33221,7 +33256,7 @@ fn drv_prepare_ws_tests_loaded(
             let mut u = 0
             while u < td.length() {
               let dep_ni = topo.order[td[u]]
-              if !drv_is_external_pkg(ws.git_root, nodes[dep_ni].dir) &&
+              if !drv_is_git_source_id(nodes[dep_ni].source_id) &&
                 !sel_seen.contains(dep_ni) {
                 sel_seen.set(dep_ni, true)
                 raw_selected.push(dep_ni)
@@ -33249,7 +33284,7 @@ fn drv_prepare_ws_tests_loaded(
           let dep_ni = topo.order[td[u]]
           if !sel_seen.contains(dep_ni) &&
             !skipped_seen.contains(dep_ni) &&
-            !drv_is_external_pkg(ws.git_root, nodes[dep_ni].dir) {
+            !drv_is_git_source_id(nodes[dep_ni].source_id) {
             skipped_seen.set(dep_ni, true)
             deps_skipped = deps_skipped + 1
           }
@@ -33296,7 +33331,7 @@ fn drv_prepare_ws_tests_loaded(
     }
     ni = 0
     while ni < nodes.length() {
-      let local = !drv_is_external_pkg(ws.git_root, nodes[ni].dir) && !nodes[ni].test_only
+      let local = !drv_is_git_source_id(nodes[ni].source_id) && !nodes[ni].test_only
       if no_deps {
         let node_abs = drv_canon_dir(world, nodes[ni].dir)
         if no_deps_dirs.contains(node_abs) {
@@ -35892,7 +35927,7 @@ fn drv_run_fetch_cmd(
     sb.write_string(",\"dir\":")
     sb.write_string(json_quote(node.dir))
     sb.write_string(",\"source\":")
-    sb.write_string(if drv_is_external_pkg(ws.git_root, node.dir) { "\"git\"" } else { "\"path\"" })
+    sb.write_string(if drv_is_git_source_id(node.source_id) { "\"git\"" } else { "\"path\"" })
     sb.write_string("}")
     i = i + 1
   }
@@ -43202,6 +43237,14 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     }
     return 0
   } else if sub == "prune" {
+    let git_root = match drv_git_cache_root_checked(world) {
+      Ok(v) => v
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
+    let git_max_bytes = match drv_resolve_git_cache_max_bytes(world, max_bytes, cli_git_max_mb) {
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+      Ok(v) => v
+    }
     let orph_priv_fb = drv_cleanup_stale_ws_stages_stats(
       world,
       drv_cas_priv_obj_fallback_root(world, cache_dir),
@@ -43303,14 +43346,6 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     )
     let orph_priv = drv_cleanup_stale_ws_stages_stats(world, cache_dir + "/priv_obj")
     drv_cleanup_stale_ws_stages(world, cache_dir + "/ssa_tmp")
-    let git_root = match drv_git_cache_root_checked(world) {
-      Ok(v) => v
-      Err(e) => return drv_cmd_fail(world, as_json, e)
-    }
-    let git_max_bytes = match drv_resolve_git_cache_max_bytes(world, max_bytes, cli_git_max_mb) {
-      Err(e) => return drv_cmd_fail(world, as_json, e)
-      Ok(v) => v
-    }
     let git_pr = match drv_git_prune_checkouts(world, git_root, git_max_bytes) {
       Err(e) => return drv_cmd_fail(world, as_json, e)
       Ok(s) => s
