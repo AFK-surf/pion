@@ -498,6 +498,42 @@ pub fn tcp_write_nb_result(w : World, fd : Int, data : String, offset : Int) -> 
   }
 }
 
+/// `tcp_write_sb_nb` (zero-copy send from `sb[offset..]`) as an `IoResult`.
+pub fn tcp_write_sb_nb_result(w : World, fd : Int, sb : StringBuilder, offset : Int) -> IoResult {
+  let n = tcp_write_sb_nb(w, fd, sb, offset)
+  if n >= 0 {
+    IoResult::Bytes(n)
+  } else if n == IO_AGAIN {
+    IoResult::WouldBlock
+  } else {
+    IoResult::Error
+  }
+}
+
+/// `tcp_write_bytes_nb` (zero-copy send from `data[offset..]`) as an `IoResult`.
+pub fn tcp_write_bytes_nb_result(w : World, fd : Int, data : Bytes, offset : Int) -> IoResult {
+  let n = tcp_write_bytes_nb(w, fd, data, offset)
+  if n >= 0 {
+    IoResult::Bytes(n)
+  } else if n == IO_AGAIN {
+    IoResult::WouldBlock
+  } else {
+    IoResult::Error
+  }
+}
+
+/// `tcp_write_imm_bytes_nb` (zero-copy send from `data[offset..]`) as an `IoResult`.
+pub fn tcp_write_imm_bytes_nb_result(w : World, fd : Int, data : ImmBytes, offset : Int) -> IoResult {
+  let n = tcp_write_imm_bytes_nb(w, fd, data, offset)
+  if n >= 0 {
+    IoResult::Bytes(n)
+  } else if n == IO_AGAIN {
+    IoResult::WouldBlock
+  } else {
+    IoResult::Error
+  }
+}
+
 /// `tcp_accept_nb` as an `AcceptResult`.
 pub fn tcp_accept_nb_result(w : World, listen_fd : Int) -> AcceptResult {
   let fd = tcp_accept_nb(w, listen_fd)
@@ -514,6 +550,30 @@ pub fn tcp_accept_nb_result(w : World, listen_fd : Int) -> AcceptResult {
 pub fn wq_flush_result(w : World, fd : Int, q : WriteQueue) -> FlushResult {
   while q.pending > 0 {
     if q.head >= q.chunks.length() {
+      let tlen = q.tail.length()
+      if tlen > 0 {
+        let n = tcp_write_sb_nb(w, fd, q.tail, 0)
+        if n == tlen {
+          q.pending = 0
+          q.head = 0
+          q.off = 0
+          if q.chunks.length() > WQ_KEEP_SLOTS {
+            q.chunks = []
+          } else {
+            q.chunks.clear()
+          }
+          q.tail = StringBuilder()
+          return FlushResult::Flushed
+        } else if n > 0 {
+          wq_seal(q)
+          wq_advance(q, n)
+          continue
+        } else if n == IO_AGAIN {
+          return FlushResult::WouldBlock
+        } else {
+          return FlushResult::Error
+        }
+      }
       wq_seal(q)
     }
     let n = tcp_write_nb(w, fd, q.chunks[q.head], q.off)
@@ -526,4 +586,76 @@ pub fn wq_flush_result(w : World, fd : Int, q : WriteQueue) -> FlushResult {
     }
   }
   FlushResult::Flushed
+}
+
+/// Fast-path write of `s` through `q`: when `q` is empty, sends directly via
+/// `tcp_write_nb` without touching the queue and queues only any unsent tail.
+pub fn wq_send_result(w : World, fd : Int, q : WriteQueue, s : String) -> FlushResult {
+  let len = s.length()
+  if len == 0 {
+    return wq_flush_result(w, fd, q)
+  }
+  if q.pending == 0 {
+    let n = tcp_write_nb(w, fd, s, 0)
+    if n == len {
+      return FlushResult::Flushed
+    } else if n > 0 {
+      wq_push(q, s)
+      wq_advance(q, n)
+      return wq_flush_result(w, fd, q)
+    } else if n == IO_AGAIN {
+      wq_push(q, s)
+      return FlushResult::WouldBlock
+    } else {
+      return FlushResult::Error
+    }
+  }
+  wq_push(q, s)
+  wq_flush_result(w, fd, q)
+}
+
+/// `wq_send_result` returning `1` (flushed), `0` (would block), or `-1` (error).
+pub fn wq_send(w : World, fd : Int, q : WriteQueue, s : String) -> Int {
+  match wq_send_result(w, fd, q, s) {
+    FlushResult::Flushed => 1
+    FlushResult::WouldBlock => 0
+    FlushResult::Error => -1
+  }
+}
+
+/// Zero-copy fast-path write of `sb` through `q`: when `q` is empty, sends
+/// directly from `sb`'s buffer via `tcp_write_sb_nb` (zero `to_string()` on
+/// complete send) and materializes only if partial/backpressured. Caller
+/// remains responsible for resetting `sb`.
+pub fn wq_send_sb_result(w : World, fd : Int, q : WriteQueue, sb : StringBuilder) -> FlushResult {
+  let len = sb.length()
+  if len == 0 {
+    return wq_flush_result(w, fd, q)
+  }
+  if q.pending == 0 {
+    let n = tcp_write_sb_nb(w, fd, sb, 0)
+    if n == len {
+      return FlushResult::Flushed
+    } else if n > 0 {
+      wq_push(q, sb.to_string())
+      wq_advance(q, n)
+      return wq_flush_result(w, fd, q)
+    } else if n == IO_AGAIN {
+      wq_push(q, sb.to_string())
+      return FlushResult::WouldBlock
+    } else {
+      return FlushResult::Error
+    }
+  }
+  wq_push(q, sb.to_string())
+  wq_flush_result(w, fd, q)
+}
+
+/// `wq_send_sb_result` returning `1` (flushed), `0` (would block), or `-1` (error).
+pub fn wq_send_sb(w : World, fd : Int, q : WriteQueue, sb : StringBuilder) -> Int {
+  match wq_send_sb_result(w, fd, q, sb) {
+    FlushResult::Flushed => 1
+    FlushResult::WouldBlock => 0
+    FlushResult::Error => -1
+  }
 }

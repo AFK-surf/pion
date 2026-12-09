@@ -3363,6 +3363,7 @@ export function createPionRuntime(options = {}) {
       pion_scope_begin, pion_scope_spawn, pion_scope_end,
       pion_chan_new, pion_chan_send, pion_chan_recv, pion_chan_recv_timeout, pion_chan_try_drain, pion_chan_close,
       pion_tcp_shutdown_write: () => -1,
+      pion_tcp_write_buf_nb: () => -1,
       pion_poll_wakeup_open: () => -1n,
       pion_poll_wakeup_signal: () => 0,
       pion_poll_wakeup_drain: () => -1,

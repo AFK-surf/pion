@@ -3660,6 +3660,37 @@ static void test_event_loop_nb(int argc, char **argv) {
     assert(pion_tcp_read_nb(w, a, sb, 1) == 1 && pion_tcp_read_nb(w, a, sb, 16) == 1);
     assert(((PionStrBuf *)sb)->len == 7 && memcmp(((PionStrBuf *)sb)->data, "hellolo", 7) == 0);
 
+    /* 1b. pion_tcp_write_buf_nb: zero-copy send from StringBuilder & Bytes + empty/invalid edges */
+    void *empty_sb = pion_strbuf_new(0);
+    assert(pion_tcp_write_buf_nb(w, -1, empty_sb, 0) == -1);
+    assert(pion_tcp_write_buf_nb(w, b, empty_sb, -1) == -1);
+    assert(pion_tcp_write_buf_nb(w, b, empty_sb, 0) == 0);
+    assert(pion_tcp_write_buf_nb(w, b, NULL, 0) == -1);
+    void *tx_sb = pion_strbuf_new(16);
+    pion_strbuf_push_str(tx_sb, hello);
+    assert(pion_tcp_write_buf_nb(w, b, tx_sb, 5) == 0);
+    assert(pion_tcp_write_buf_nb(w, b, tx_sb, 1) == 4); /* "ello" */
+    void *rx_sb = pion_strbuf_new(16);
+    assert(pion_tcp_read_nb(w, a, rx_sb, 16) == 4);
+    assert(((PionStrBuf *)rx_sb)->len == 4 && memcmp(((PionStrBuf *)rx_sb)->data, "ello", 4) == 0);
+    void *tx_bytes = pion_bytes_new(4);
+    pion_bytes_set(tx_bytes, 0, 'w');
+    pion_bytes_set(tx_bytes, 1, 'x');
+    pion_bytes_set(tx_bytes, 2, 'y');
+    pion_bytes_set(tx_bytes, 3, 'z');
+    assert(pion_tcp_write_buf_nb(w, b, tx_bytes, 2) == 2); /* "yz" */
+    assert(pion_tcp_read_nb(w, a, rx_sb, 16) == 2);
+    assert(((PionStrBuf *)rx_sb)->len == 6 && memcmp(((PionStrBuf *)rx_sb)->data, "elloyz", 6) == 0);
+    /* Verify pion_tcp_read heap-fallback path (>16 KiB) as well as stack path (<=16 KiB) */
+    assert(pion_tcp_write_buf_nb(w, b, tx_bytes, 0) == 4);
+    void *got_bigcap = pion_tcp_read(w, a, 32768);
+    assert(((PionString *)got_bigcap)->len == 4 && memcmp(((PionString *)got_bigcap)->data, "wxyz", 4) == 0);
+    pion_rc_dec(got_bigcap);
+    pion_rc_dec(tx_bytes);
+    pion_rc_dec(rx_sb);
+    pion_rc_dec(tx_sb);
+    pion_rc_dec(empty_sb);
+
     /* 2. MOD to READ|WRITE: writable, not readable */
     assert(pion_poll_ctl(w, pfd, 2, a, 3) == 1);
     assert(poll_one(w, pfd, fds, evs, -1, a, &mask) == 1 && mask == 2);

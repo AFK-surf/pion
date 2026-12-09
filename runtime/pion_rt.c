@@ -5906,14 +5906,15 @@ PION_IO_FN void *pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes) {
     if (fd < 0) return pion_empty_str();
     size_t cap = max_bytes <= 0 ? 4096u : (size_t)max_bytes;
     if (cap > (size_t)(4 * 1024 * 1024)) cap = (size_t)(4 * 1024 * 1024);
-    char *buf = (char *)PION_RT_MALLOC(cap);
+    char stack_buf[16384];
+    char *buf = cap <= sizeof(stack_buf) ? stack_buf : (char *)PION_RT_MALLOC(cap);
     if (!buf) return pion_empty_str();
     int n;
     do {
         n = recv(pion_to_sock(fd), buf, (int)cap, 0);
     } while (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
     void *out = pion_str_from_cstr(buf, n > 0 ? (int64_t)n : 0);
-    PION_RT_FREE(buf);
+    if (buf != stack_buf) PION_RT_FREE(buf);
     return out;
 }
 
@@ -5996,19 +5997,32 @@ PION_IO_FN int32_t pion_tcp_read_nb(void *w_ptr, int32_t fd, void *sb_ptr, int32
     return pion_io_would_block() ? PION_IO_AGAIN : -1;
 }
 
-PION_IO_FN int32_t pion_tcp_write_nb(void *w_ptr, int32_t fd, void *data_str, int32_t offset) {
-    (void)w_ptr;
-    PionString *s = (PionString *)data_str;
-    if (fd < 0 || !s || offset < 0) return -1;
-    if ((int64_t)offset >= s->len) return 0;
-    size_t len = (size_t)(s->len - offset);
+PION_IO_FN static int32_t pion_tcp_send_raw(int32_t fd, const char *data, int64_t total_len, int32_t offset) {
+    if (fd < 0 || offset < 0) return -1;
+    if ((int64_t)offset >= total_len) return 0;
+    if (!data) return -1;
+    size_t len = (size_t)(total_len - offset);
     if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
     int n;
     do {
-        n = send(pion_to_sock(fd), s->data + offset, (int)len, 0);
+        n = send(pion_to_sock(fd), data + offset, (int)len, 0);
     } while (n == SOCKET_ERROR && WSAGetLastError() == WSAEINTR);
     if (n >= 0) return (int32_t)n;
     return pion_io_would_block() ? PION_IO_AGAIN : -1;
+}
+
+PION_IO_FN int32_t pion_tcp_write_nb(void *w_ptr, int32_t fd, void *data_str, int32_t offset) {
+    (void)w_ptr;
+    PionString *s = (PionString *)data_str;
+    if (!s) return -1;
+    return pion_tcp_send_raw(fd, s->data, s->len, offset);
+}
+
+PION_IO_FN int32_t pion_tcp_write_buf_nb(void *w_ptr, int32_t fd, void *buf_ptr, int32_t offset) {
+    (void)w_ptr;
+    PionStrBuf *sb = (PionStrBuf *)buf_ptr;
+    if (!sb) return -1;
+    return pion_tcp_send_raw(fd, sb->data, sb->len, offset);
 }
 
 typedef struct PionWinPoll {
@@ -6352,14 +6366,15 @@ PION_IO_FN void *pion_tcp_read(void *w_ptr, int32_t fd, int32_t max_bytes) {
     if (fd < 0) return pion_empty_str();
     size_t cap = max_bytes <= 0 ? 4096u : (size_t)max_bytes;
     if (cap > (size_t)(4 * 1024 * 1024)) cap = (size_t)(4 * 1024 * 1024);
-    char *buf = (char *)PION_RT_MALLOC(cap);
+    char stack_buf[16384];
+    char *buf = cap <= sizeof(stack_buf) ? stack_buf : (char *)PION_RT_MALLOC(cap);
     if (!buf) return pion_empty_str();
     ssize_t n;
     do {
         n = recv(fd, buf, cap, 0);
     } while (n < 0 && errno == EINTR);
     void *out = pion_str_from_cstr(buf, n > 0 ? (int64_t)n : 0);
-    PION_RT_FREE(buf);
+    if (buf != stack_buf) PION_RT_FREE(buf);
     return out;
 }
 
@@ -6442,13 +6457,11 @@ PION_IO_FN int32_t pion_tcp_read_nb(void *w_ptr, int32_t fd, void *sb_ptr, int32
     return pion_io_would_block() ? PION_IO_AGAIN : -1;
 }
 
-/* One send of data[offset..]: partial writes resume from a new offset, no slicing. */
-PION_IO_FN int32_t pion_tcp_write_nb(void *w_ptr, int32_t fd, void *data_str, int32_t offset) {
-    (void)w_ptr;
-    PionString *s = (PionString *)data_str;
-    if (fd < 0 || !s || offset < 0) return -1;
-    if ((int64_t)offset >= s->len) return 0;
-    size_t len = (size_t)(s->len - offset);
+PION_IO_FN static int32_t pion_tcp_send_raw(int32_t fd, const char *data, int64_t total_len, int32_t offset) {
+    if (fd < 0 || offset < 0) return -1;
+    if ((int64_t)offset >= total_len) return 0;
+    if (!data) return -1;
+    size_t len = (size_t)(total_len - offset);
     if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
     int flags = 0;
 #ifdef MSG_NOSIGNAL
@@ -6456,10 +6469,26 @@ PION_IO_FN int32_t pion_tcp_write_nb(void *w_ptr, int32_t fd, void *data_str, in
 #endif
     ssize_t n;
     do {
-        n = send(fd, s->data + offset, len, flags);
+        n = send(fd, data + offset, len, flags);
     } while (n < 0 && errno == EINTR);
     if (n >= 0) return (int32_t)n;
     return pion_io_would_block() ? PION_IO_AGAIN : -1;
+}
+
+/* One send of data[offset..]: partial writes resume from a new offset, no slicing. */
+PION_IO_FN int32_t pion_tcp_write_nb(void *w_ptr, int32_t fd, void *data_str, int32_t offset) {
+    (void)w_ptr;
+    PionString *s = (PionString *)data_str;
+    if (!s) return -1;
+    return pion_tcp_send_raw(fd, s->data, s->len, offset);
+}
+
+/* Zero-copy send from StringBuilder / Bytes / ImmBytes (shared { len, cap, data } layout). */
+PION_IO_FN int32_t pion_tcp_write_buf_nb(void *w_ptr, int32_t fd, void *buf_ptr, int32_t offset) {
+    (void)w_ptr;
+    PionStrBuf *sb = (PionStrBuf *)buf_ptr;
+    if (!sb) return -1;
+    return pion_tcp_send_raw(fd, sb->data, sb->len, offset);
 }
 
 PION_IO_FN int32_t pion_poll_create(void *w_ptr) {
