@@ -1,0 +1,379 @@
+///| std/term cross-process E2E (POSIX PTY + Windows ConPTY). `drive` runs
+///| this executable under a pseudo-terminal in child modes and checks what
+///| the terminal shows: the size after a resize, raw byte input without
+///| echo and echo coming back after `restore`, password reads that never
+///| show the password (also across Ctrl+C and EOF), VT output and the color
+///| decision. Synchronization is by prompts read from the terminal.
+import "os"
+import "proc"
+import "term"
+
+fn check(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic("term e2e FAIL: " + what)
+  }
+}
+
+fn hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef".to_bytes()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int()
+    sb.write_byte(digits[v / 16])
+    sb.write_byte(digits[v % 16])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn self_exe(w : World) -> String {
+  match os::current_exe(w) {
+    Ok(p) => p
+    Err(e) => panic("current_exe: " + e)
+  }
+}
+
+fn size_str(s : Option[term::TermSize]) -> String {
+  match s {
+    Some(t) => t.cols.to_string() + "x" + t.rows.to_string()
+    None => "none"
+  }
+}
+
+fn bool01(b : Bool) -> String {
+  if b { "1" } else { "0" }
+}
+
+/// Terminal transcript of one PTY child.
+struct Session {
+  pty : proc::PtyChild
+  out : StringBuilder
+}
+
+fn start(w : World, mode : String, cols : Int, rows : Int, opts : proc::SpawnOptions) -> Session {
+  match proc::pty_spawn(w, [self_exe(w), mode], cols, rows, opts) {
+    Ok(p) => Session::{ pty: p, out: StringBuilder() }
+    Err(e) => panic("pty_spawn " + mode + ": " + e)
+  }
+}
+
+/// Reads the terminal until its transcript (CR removed) contains `needle`.
+fn expect(w : World, s : Session, needle : String) -> String {
+  let mut waited = 0
+  while !s.out.to_string().replace("\r", "").contains(needle) {
+    match proc::pty_read_timeout(w, s.pty, 4096, 200) {
+      Ok(proc::ReadChunk::Data(b)) => s.out.write_string(b.to_string())
+      Ok(proc::ReadChunk::Timeout) => {
+        waited = waited + 1
+        check(waited < 100, "timed out waiting for [" + needle + "] in:\n" + s.out.to_string())
+      }
+      Ok(proc::ReadChunk::Eof) => check(false, "EOF before [" + needle + "] in:\n" + s.out.to_string())
+      Err(e) => check(false, "pty_read: " + e + "\n" + s.out.to_string())
+    }
+  }
+  s.out.to_string().replace("\r", "")
+}
+
+fn send(w : World, s : Session, text : String) -> Unit {
+  match proc::pty_write_str(w, s.pty, text) {
+    Ok(_) => ()
+    Err(e) => panic("pty_write: " + e)
+  }
+}
+
+fn finish(w : World, s : Session) -> String {
+  let out = expect(w, s, "CHILD-DONE")
+  let _ = proc::pty_wait(w, s.pty)
+  proc::pty_close(w, s.pty)
+  out
+}
+
+/// The transcript between the first `from` and the first `to` after it.
+fn between(text : String, from : String, to : String) -> String {
+  let i = text.index_of(from)
+  if i < 0 {
+    return ""
+  }
+  let rest = text.slice(i + from.length(), text.length())
+  let j = rest.index_of(to)
+  if j < 0 { rest } else { rest.slice(0, j) }
+}
+
+fn check_size(w : World) -> Unit {
+  let s = start(w, "size-child", 91, 27, proc::spawn_options())
+  let first = expect(w, s, "SIZE1=")
+  let _ = expect(w, s, "\n")
+  check(between(first, "SIZE1=", "\n").starts_with("91x27 91x27"), "initial size: " + first)
+  match proc::pty_resize(w, s.pty, 120, 40) {
+    Ok(_) => ()
+    Err(e) => panic("pty_resize: " + e)
+  }
+  send(w, s, "\r")
+  let out = finish(w, s)
+  check(between(out, "SIZE2=", "\n").starts_with("120x40 120x40"), "size after pty_resize: " + out)
+}
+
+fn check_raw(w : World) -> Unit {
+  let s = start(w, "raw-child", 80, 24, proc::spawn_options())
+  let _ = expect(w, s, "RAW-ON")
+  // One byte at a time: each arrives on its own, without Enter. 0x03 (Ctrl+C)
+  // and CR arrive as bytes: no signal, no CR -> LF translation.
+  let keys = ["%", "}", "\u{3}", "\r"]
+  let mut i = 0
+  while i < keys.length() {
+    send(w, s, keys[i])
+    let _ = expect(w, s, "IN" + i.to_string() + "=" + hex(keys[i].to_bytes()))
+    i = i + 1
+  }
+  let _ = expect(w, s, "PASTE?")
+  send(w, s, paste_text())
+  let _ = expect(w, s, "PASTE=1")
+  let raw_part = between(expect(w, s, "RAW-OFF"), "RAW-ON", "PASTE?")
+  check(!raw_part.contains("%") && !raw_part.contains("}") && !raw_part.contains("^C"), "no echo in raw mode: " + raw_part)
+  send(w, s, "e%ho}\r")
+  let out = finish(w, s)
+  check(out.contains("LINE=" + hex("e%ho}".to_bytes())), "cooked line after restore: " + out)
+  check(between(out, "RAW-OFF", "LINE=").contains("e%ho}"), "echo is back after restore: " + out)
+}
+
+fn paste_text() -> String {
+  // 40 three-byte characters: 120 UTF-8 bytes, more than one console read.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 40 {
+    sb.write_string("中")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// stty -a tokens: echo and icanon are on (not "-echo" / "-icanon").
+fn cooked(stty : String) -> Bool {
+  let toks = stty.replace("\n", " ").replace("\t", " ").replace(";", " ").split(" ")
+  let mut echo = false
+  let mut icanon = false
+  let mut i = 0
+  while i < toks.length() {
+    if toks[i] == "echo" {
+      echo = true
+    }
+    if toks[i] == "icanon" {
+      icanon = true
+    }
+    if toks[i] == "-echo" || toks[i] == "-icanon" {
+      return false
+    }
+    i = i + 1
+  }
+  echo && icanon
+}
+
+// fd 0/1/2 share one terminal: make_raw through two of them, in both orders,
+// must leave it cooked once the program restores (or just exits). `stty -a`
+// runs on the same terminal after the program is gone.
+fn check_raw_shared(w : World) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let cases = ["exit-without-restore", "restore-both"]
+  let mut i = 0
+  while i < cases.length() {
+    let s = match proc::pty_spawn(w, ["/bin/sh", "-c", "\"$0\" raw-twice " + cases[i] + "; echo STTY-BEGIN; stty -a; echo STTY-END", self_exe(w)], 80, 24, proc::spawn_options()) {
+      Ok(p) => Session::{ pty: p, out: StringBuilder() }
+      Err(e) => panic("pty_spawn raw-twice: " + e)
+    }
+    let out = expect(w, s, "STTY-END")
+    let _ = proc::pty_wait(w, s.pty)
+    proc::pty_close(w, s.pty)
+    check(out.contains("RAW-TWICE-OK"), "raw-twice " + cases[i] + " ran: " + out)
+    check(cooked(between(out, "STTY-BEGIN", "STTY-END")), "terminal cooked after raw-twice " + cases[i] + ":\n" + out)
+    i = i + 1
+  }
+}
+
+fn check_password(w : World) -> Unit {
+  let s = start(w, "pw-child", 80, 24, proc::spawn_options())
+  let _ = expect(w, s, "PW1?")
+  send(w, s, "s3cr%t-pass\r")
+  let _ = expect(w, s, "PW1=" + hex("s3cr%t-pass".to_bytes()))
+  // Ctrl+C during the read: echo comes back, the signal reaches the
+  // installed std/os handler and the read ends with Err. pty_spawn starts
+  // the child with SIGINT live even when this driver runs with it ignored
+  // (`cmd &`). Windows: the console control event may not arrive (a runner
+  // can start processes with Ctrl+C ignored), the aborted read must end.
+  let _ = expect(w, s, "PW2?")
+  send(w, s, "abc\u{3}")
+  let _ = expect(w, s, if os::is_windows() { "PW2-ERR=interrupted SIG=" } else { "PW2-ERR=interrupted SIG=2" })
+  let _ = expect(w, s, "ECHO1?")
+  send(w, s, "vis-one\r")
+  let _ = expect(w, s, "LINE1=" + hex("vis-one".to_bytes()))
+  // EOF on an empty line (Ctrl+D / Ctrl+Z Enter): Err, echo back again.
+  let _ = expect(w, s, "PW3?")
+  send(w, s, if os::is_windows() { "\u{1a}\r" } else { "\u{4}" })
+  let _ = expect(w, s, "PW3-ERR=EOF")
+  let _ = expect(w, s, "ECHO2?")
+  send(w, s, "vis-two\r")
+  let out = finish(w, s)
+  check(!out.contains("s3cr"), "the password never reaches the terminal: " + out)
+  check(between(out, "ECHO1?", "LINE1=").contains("vis-one"), "echo restored after Ctrl+C: " + out)
+  check(between(out, "ECHO2?", "LINE2=").contains("vis-two"), "echo restored after EOF: " + out)
+}
+
+fn check_vt_color(w : World) -> Unit {
+  let tty_opts = proc::spawn_options()
+  tty_opts.env_set.set("TERM", "xterm-256color")
+  tty_opts.env_unset.push("NO_COLOR")
+  tty_opts.env_unset.push("CLICOLOR_FORCE")
+  let s = start(w, "vt-child", 80, 24, tty_opts)
+  let out = finish(w, s)
+  check(out.contains("VT=1 TTY=111 COLOR=1"), "under a terminal: " + out)
+  let nc = proc::spawn_options()
+  nc.env_set.set("TERM", "xterm-256color")
+  nc.env_set.set("NO_COLOR", "1")
+  let s2 = start(w, "vt-child", 80, 24, nc)
+  let out2 = finish(w, s2)
+  check(out2.contains("VT=1 TTY=111 COLOR=0"), "NO_COLOR under a terminal: " + out2)
+  // Pipes: not terminals, no VT; CLICOLOR_FORCE still forces color.
+  let piped = proc::spawn_options()
+  piped.env_unset.push("NO_COLOR")
+  piped.env_set.set("CLICOLOR_FORCE", "1")
+  let c = match proc::child_spawn(w, [self_exe(w), "vt-child"], piped) {
+    Ok(c) => c
+    Err(e) => panic("child_spawn vt-child: " + e)
+  }
+  proc::child_close_stdin(w, c)
+  let sb = StringBuilder()
+  while true {
+    match proc::child_read_stdout(w, c, 4096) {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => ()
+      Err(e) => panic("read vt-child: " + e)
+    }
+  }
+  let _ = proc::child_wait(w, c)
+  proc::child_close(w, c)
+  check(sb.to_string().contains("VT=0 TTY=000 COLOR=1 SIZE=none"), "over pipes: " + sb.to_string())
+}
+
+fn read_line_hex(w : World) -> String {
+  match io_read_line(w) {
+    Some(l) => hex(l.replace("\r", "").to_bytes())
+    None => "eof"
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  let mode = if args.length() > 1 { args[1] } else { "" }
+  if mode == "drive" {
+    check_size(w)
+    check_raw(w)
+    check_raw_shared(w)
+    check_password(w)
+    check_vt_color(w)
+    io_println(w, "std_term_e2e ok")
+    return 0
+  }
+  if mode == "size-child" {
+    io_println(w, "SIZE1=" + size_str(term::size(w, 1)) + " " + size_str(term::size(w, 0)))
+    let _ = io_read_line(w)
+    io_println(w, "SIZE2=" + size_str(term::size(w, 1)) + " " + size_str(term::size(w, 0)))
+    io_println(w, "CHILD-DONE")
+    return 0
+  }
+  if mode == "raw-child" {
+    check(term::make_raw(w, 0) is Ok(_), "make_raw")
+    check(term::make_raw(w, 0) is Ok(_), "make_raw twice is a no-op")
+    // fd 0 is an input stream: no VT output there, and (Windows) the same
+    // mode bit is ENABLE_ECHO_INPUT, which must stay off in raw mode.
+    check(!term::enable_vt_output(w, 0), "enable_vt_output(0) is false")
+    io_println(w, "RAW-ON")
+    let mut n = 0
+    while n < 4 {
+      match term::read_input(w, 64, 20000) {
+        Ok(term::InputChunk::Data(b)) => {
+          io_println(w, "IN" + n.to_string() + "=" + hex(b))
+          n = n + 1
+        }
+        Ok(term::InputChunk::Timeout) => panic("read_input timeout")
+        Ok(term::InputChunk::Eof) => panic("read_input eof")
+        Err(e) => panic("read_input: " + e)
+      }
+    }
+    // A paste larger than one console read, consumed 5 bytes at a time:
+    // nothing may be dropped between reads.
+    io_println(w, "PASTE?")
+    let want = paste_text().to_bytes().length()
+    let got = StringBuilder()
+    let mut total = 0
+    while total < want {
+      match term::read_input(w, 5, 20000) {
+        Ok(term::InputChunk::Data(b)) => {
+          got.write_string(b.to_string())
+          total = total + b.length()
+        }
+        _ => panic("paste read ended early after " + total.to_string() + " bytes")
+      }
+    }
+    io_println(w, "PASTE=" + bool01(got.to_string() == paste_text()))
+    check(term::restore(w, 0) is Ok(_), "restore")
+    check(term::restore(w, 0) is Ok(_), "restore twice is a no-op")
+    io_println(w, "RAW-OFF")
+    io_println(w, "LINE=" + read_line_hex(w))
+    io_println(w, "CHILD-DONE")
+    return 0
+  }
+  if mode == "raw-twice" {
+    if args[2] == "exit-without-restore" {
+      // make_raw(1) then (0); exit: the exit-time restore must put back the
+      // cooked state saved by the first call, not the raw state.
+      check(term::make_raw(w, 1) is Ok(_), "make_raw(1)")
+      check(term::make_raw(w, 0) is Ok(_), "make_raw(0)")
+    } else {
+      check(term::make_raw(w, 0) is Ok(_), "make_raw(0)")
+      check(term::make_raw(w, 1) is Ok(_), "make_raw(1)")
+      check(term::restore(w, 0) is Ok(_), "restore(0)")
+      check(term::restore(w, 1) is Ok(_), "restore(1)")
+    }
+    io_print(w, "RAW-TWICE-OK\r\n")
+    return 0
+  }
+  if mode == "pw-child" {
+    check(os::install_terminate_handler(w) is Ok(_), "install terminate handler")
+    match term::read_password(w, "PW1?") {
+      Ok(p) => io_println(w, "PW1=" + hex(p.to_bytes()))
+      Err(e) => io_println(w, "PW1-ERR=" + e)
+    }
+    match term::read_password(w, "PW2?") {
+      Ok(p) => io_println(w, "PW2-UNEXPECTED=" + hex(p.to_bytes()))
+      Err(e) => {
+        let sig = if os::is_windows() { os::terminated_signal(w) } else { os::wait_terminated(w, 10000) }
+        let what = if e.contains("interrupted") || e.contains("abort") { "interrupted" } else { e }
+        io_println(w, "PW2-ERR=" + what + " SIG=" + sig.to_string())
+      }
+    }
+    io_println(w, "ECHO1?")
+    io_println(w, "LINE1=" + read_line_hex(w))
+    match term::read_password(w, "PW3?") {
+      Ok(p) => io_println(w, "PW3-UNEXPECTED=" + hex(p.to_bytes()))
+      Err(e) => io_println(w, "PW3-ERR=" + (if e.contains("EOF") { "EOF" } else { e }))
+    }
+    io_println(w, "ECHO2?")
+    io_println(w, "LINE2=" + read_line_hex(w))
+    io_println(w, "CHILD-DONE")
+    return 0
+  }
+  if mode == "vt-child" {
+    let vt = term::enable_vt_output(w, 1)
+    let ttys = bool01(term::is_terminal(w, 0)) + bool01(term::is_terminal(w, 1)) + bool01(term::is_terminal(w, 2))
+    let color = term::color_enabled_for(w, 1)
+    check(!term::enable_vt_output(w, 0), "no VT output on fd 0")
+    io_println(w, "VT=" + bool01(vt) + " TTY=" + ttys + " COLOR=" + bool01(color) + " SIZE=" + size_str(term::size(w, 1)))
+    io_println(w, "CHILD-DONE")
+    return 0
+  }
+  io_eprintln(w, "unknown mode: " + mode)
+  2
+}

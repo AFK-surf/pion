@@ -1,0 +1,243 @@
+///| std/term: the `World` layer under terminal UIs and prompts (the
+///| `golang.org/x/term` surface): terminal detection and size, raw mode,
+///| raw key-byte input (ready for the `vt100` package's decoder), no-echo
+///| password input, VT output on Windows consoles and the `NO_COLOR` /
+///| `CLICOLOR_FORCE` color decision. POSIX `termios` / `TIOCGWINSZ`,
+///| Windows console modes. `libpionrt.a` `+0 B`: the C glue in `csrc/` is
+///| linked only into programs that import `term`. Window-size change
+///| notifications (`SIGWINCH`) are not here: they come from the `std/os`
+///| signal subscription.
+
+extern "C" fn c_term_is_windows() -> Int = "pion_term_is_windows"
+
+extern "C" fn c_term_isatty(fd : Int) -> Int = "pion_term_isatty"
+
+extern "C" fn c_term_size(fd : Int, cols_out : Ptr, rows_out : Ptr) -> Int = "pion_term_size"
+
+extern "C" fn c_term_make_raw(fd : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_term_make_raw"
+
+extern "C" fn c_term_restore(fd : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_term_restore"
+
+extern "C" fn c_term_read(buf : Ptr, max_bytes : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_term_read"
+
+extern "C" fn c_term_read_password(prompt : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_term_read_password"
+
+extern "C" fn c_term_enable_vt(fd : Int) -> Int = "pion_term_enable_vt"
+
+let ERR_BUF_CAP : Int = 512
+
+/// A terminal's visible size in character cells.
+#derive(Eq)
+pub struct TermSize {
+  pub cols : Int
+  pub rows : Int
+}
+
+/// One `read_input` result: raw bytes, nothing before the timeout, or end of
+/// input.
+pub enum InputChunk {
+  Data(Bytes)
+  Timeout
+  Eof
+}
+
+fn unit_result(rc : Int, err_buf : Ptr) -> Result[Unit, String] {
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  if rc == 0 { Ok(()) } else { Err(msg) }
+}
+
+/// `true` when compiled for Windows.
+pub fn is_windows() -> Bool {
+  c_term_is_windows() != 0
+}
+
+/// Whether standard stream `fd` (`0`, `1` or `2`) is a terminal: POSIX
+/// `isatty`, Windows a console or an MSYS2 / Cygwin pty pipe (mintty, Git
+/// Bash). Any other `fd` is `false`. Same answer as `std/os` `isatty`.
+pub fn is_terminal(w : World, fd : Int) -> Bool {
+  let _ = w
+  c_term_isatty(fd) != 0
+}
+
+fn size_impl(fd : Int) -> Option[TermSize] {
+  let cols = ptr_alloc(4L)
+  let rows = ptr_alloc(4L)
+  let ok = c_term_size(fd, cols, rows) != 0
+  let out = if ok {
+    Some(TermSize::{ cols: ptr_read_i32(cols, 0L), rows: ptr_read_i32(rows, 0L) })
+  } else {
+    None
+  }
+  ptr_free(cols)
+  ptr_free(rows)
+  out
+}
+
+/// The size of the terminal on standard stream `fd`: POSIX
+/// `ioctl(TIOCGWINSZ)`, Windows `GetConsoleScreenBufferInfo` (the visible
+/// window; for stdin, of `CONOUT$`). `None` when `fd` is not a terminal (or
+/// reports `0 x 0`, or is an MSYS2 pty, which has no size query).
+pub fn size(w : World, fd : Int) -> Option[TermSize] {
+  let _ = w
+  size_impl(fd)
+}
+
+fn make_raw_impl(fd : Int) -> Result[Unit, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  unit_result(c_term_make_raw(fd, err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Puts the terminal on standard stream `fd` into raw mode: no echo, no line
+/// buffering, no signal keys (Ctrl+C arrives as byte `0x03`), no output
+/// post-processing (`\n` is not turned into `\r\n`). POSIX: `termios` as
+/// `cfmakeraw` / `golang.org/x/term` `MakeRaw`, `VMIN = 1`. Windows: the
+/// console input mode loses echo, line and processed input and gains
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT` (keys arrive as VT sequences); `fd` must
+/// be a console and stdin the console input. The original mode is saved per
+/// terminal, not per `fd` (fd 0/1/2 usually share one): only the first
+/// `make_raw` on a terminal saves it, later ones through any fd of that
+/// terminal are no-ops, and it is put back by `restore` or, if the program
+/// never calls it, at normal process exit. `Err` when `fd` is not a
+/// terminal.
+pub fn make_raw(w : World, fd : Int) -> Result[Unit, String] {
+  let _ = w
+  make_raw_impl(fd)
+}
+
+fn restore_impl(fd : Int) -> Result[Unit, String] {
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  unit_result(c_term_restore(fd, err_buf, ERR_BUF_CAP), err_buf)
+}
+
+/// Puts back the mode `make_raw` saved for `fd`'s terminal (also when raw
+/// mode was entered through another fd of the same terminal). Idempotent:
+/// `Ok` (and a no-op) when `fd` is not in raw mode. `Err` only for `fd` outside `0..2`
+/// or when the OS refuses the mode.
+pub fn restore(w : World, fd : Int) -> Result[Unit, String] {
+  let _ = w
+  restore_impl(fd)
+}
+
+fn read_input_impl(max_bytes : Int, timeout_ms : Int) -> Result[InputChunk, String] {
+  if max_bytes <= 0 {
+    return Err("max_bytes must be > 0")
+  }
+  let buf = ptr_alloc(max_bytes.to_int64())
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let n = c_term_read(buf, max_bytes, timeout_ms, err_buf, ERR_BUF_CAP)
+  let out = if n > 0 {
+    Ok(InputChunk::Data(bytes_from_ptr(buf, n)))
+  } else if n == 0 {
+    Ok(InputChunk::Eof)
+  } else if n == -1 {
+    Ok(InputChunk::Timeout)
+  } else {
+    Err(cstr_to_str(err_buf))
+  }
+  ptr_free(buf)
+  ptr_free(err_buf)
+  out
+}
+
+/// Reads up to `max_bytes` raw bytes of keyboard input from stdin, waiting
+/// at most `timeout_ms` (`< 0` forever, `0` polls). In raw mode every key
+/// press arrives at once, as the bytes a terminal sends (UTF-8 text and VT
+/// escape sequences), ready for a VT input decoder. POSIX: `poll` + `read`
+/// on fd 0, bypassing the `read_line` buffer. Windows console: records that
+/// carry no character (key-up, focus, mouse, resize) are dropped, Ctrl+Space
+/// arrives as NUL, and text is read with `ReadConsoleW` and returned as UTF-8
+/// (bytes beyond `max_bytes` are kept for the next call; nothing is
+/// dropped); a pipe is polled, a file read directly.
+/// `Eof` at end of input (POSIX: also when the terminal hung up).
+pub fn read_input(w : World, max_bytes : Int, timeout_ms : Int) -> Result[InputChunk, String] {
+  let _ = w
+  read_input_impl(max_bytes, timeout_ms)
+}
+
+/// Reads one line from the terminal on stdin with echo off (a password
+/// prompt). `prompt` (`""` for none) is written to stderr only once echo is
+/// off, so nothing typed after it appears can be echoed (Python `getpass`);
+/// print the newline after it yourself. The line is returned without its
+/// line ending. Line editing and Ctrl+C keep working.
+/// Echo comes back on every path, and a read that fails mid-line discards
+/// the rest of the line: normal return, `Err`, EOF (`Err`
+/// "EOF" for an empty line ended by Ctrl+D / Ctrl+Z), and a termination
+/// signal (POSIX `SIGINT` / `SIGTERM` / `SIGHUP` / `SIGQUIT`, Windows console
+/// control events), which is then passed on to its previous handler (by
+/// default the process ends; with a `std/os` termination handler installed
+/// it is recorded and this returns `Err`). `Err` when stdin is not a
+/// terminal.
+pub fn read_password(w : World, prompt : String) -> Result[String, String] {
+  let _ = w
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let p = c_term_read_password(prompt.as_cstr(), err_buf, ERR_BUF_CAP)
+  if ptr_is_null(p) {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(err_buf)
+    return Err(msg)
+  }
+  let s = cstr_to_str(p)
+  ptr_free(p)
+  ptr_free(err_buf)
+  Ok(s)
+}
+
+/// Makes the terminal on output stream `fd` (`1` or `2`; `0` is always
+/// `false`) interpret VT / ANSI escape sequences and returns whether it does. Windows console: sets
+/// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`false` on consoles without it,
+/// before Windows 10 1511); an MSYS2 pty is `true`. POSIX: `true` exactly
+/// when `fd` is a terminal.
+pub fn enable_vt_output(w : World, fd : Int) -> Bool {
+  let _ = w
+  c_term_enable_vt(fd) != 0
+}
+
+fn set_nonempty(v : Option[String]) -> Bool {
+  match v {
+    Some(s) => s.length() > 0
+    None => false
+  }
+}
+
+/// Whether to print color, from the stream's terminal status and the
+/// environment (pure). In order: `NO_COLOR` set and non-empty -> `false`
+/// (no-color.org); `CLICOLOR_FORCE` set, non-empty and not `"0"` -> `true`
+/// (CLICOLOR convention, even into a pipe); not a terminal -> `false`;
+/// `TERM=dumb` -> `false`; otherwise `true` (`TERM` unset, as in a Windows
+/// console, does not disable color).
+pub fn color_enabled(
+  is_tty : Bool,
+  no_color : Option[String],
+  clicolor_force : Option[String],
+  term : Option[String],
+) -> Bool {
+  if set_nonempty(no_color) {
+    return false
+  }
+  let forced = match clicolor_force {
+    Some(s) => s.length() > 0 && s != "0"
+    None => false
+  }
+  if forced {
+    return true
+  }
+  if !is_tty {
+    return false
+  }
+  match term {
+    Some(t) => t != "dumb"
+    None => true
+  }
+}
+
+/// `color_enabled` for standard stream `fd` with this process's
+/// `NO_COLOR`, `CLICOLOR_FORCE` and `TERM`.
+pub fn color_enabled_for(w : World, fd : Int) -> Bool {
+  color_enabled(
+    is_terminal(w, fd),
+    env_get(w, "NO_COLOR"),
+    env_get(w, "CLICOLOR_FORCE"),
+    env_get(w, "TERM"),
+  )
+}

@@ -1,0 +1,504 @@
+///| std/proc cross-process E2E (POSIX + Windows) for exec_replace, spawn_detached,
+///| Stdio redirection, new process groups, PID operations and look_path.
+///| `drive <tmp_dir>` re-runs this executable in child modes and checks each
+///| round trip; the other modes are those children. Synchronization is by
+///| pipes, exit statuses and handshake files, never by sleeping.
+import "os"
+import "proc"
+
+extern "C" fn c_getpgid() -> Int = "pion_proc_test_getpgid"
+
+extern "C" fn c_close_fd(fd : Int) -> Int = "pion_proc_test_close_fd"
+
+fn check(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic("proc e2e FAIL: " + what)
+  }
+}
+
+fn hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef".to_bytes()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < b.length() {
+    let v = b[i].to_int()
+    sb.write_byte(digits[v / 16])
+    sb.write_byte(digits[v % 16])
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      b[i] = (c + 32).to_byte()
+    }
+    i = i + 1
+  }
+  b.to_string()
+}
+
+fn digest(b : Bytes) -> String {
+  let mut sum = 0
+  let mut i = 0
+  while i < b.length() {
+    sum = (sum * 31 + b[i].to_int() + 1) % 1000000007
+    i = i + 1
+  }
+  "len=" + b.length().to_string() + " sum=" + sum.to_string()
+}
+
+fn self_exe(w : World) -> String {
+  match os::current_exe(w) {
+    Ok(p) => p
+    Err(e) => panic("current_exe: " + e)
+  }
+}
+
+fn argv_self(w : World, args : Array[String]) -> Array[String] {
+  let argv = [self_exe(w)]
+  let mut i = 0
+  while i < args.length() {
+    argv.push(args[i])
+    i = i + 1
+  }
+  argv
+}
+
+fn exited_ok(r : Result[proc::ExitStatus, String]) -> Bool {
+  match r {
+    Ok(proc::ExitStatus::Exited(0)) => true
+    _ => false
+  }
+}
+
+fn drain(w : World, c : proc::Child, err : Bool) -> String {
+  let sb = StringBuilder()
+  while true {
+    let r = if err { proc::child_read_stderr(w, c, 65536) } else { proc::child_read_stdout(w, c, 65536) }
+    match r {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => ()
+      Err(e) => panic("read child: " + e)
+    }
+  }
+  sb.to_string().replace("\r", "")
+}
+
+fn finish(w : World, c : proc::Child) -> Int {
+  let code = match proc::child_wait(w, c) {
+    Ok(proc::ExitStatus::Exited(n)) => n
+    Ok(proc::ExitStatus::Signaled(s)) => 1000 + s
+    Err(e) => panic("wait: " + e)
+  }
+  proc::child_close(w, c)
+  code
+}
+
+fn read_text(w : World, path : String) -> String {
+  match fs_read(w, path) {
+    Ok(s) => s.replace("\r", "")
+    Err(e) => panic("read " + path + ": " + e)
+  }
+}
+
+fn line_value(out : String, key : String) -> String {
+  let lines = out.split("\n")
+  let mut i = 0
+  while i < lines.length() {
+    if lines[i].starts_with(key + "=") {
+      return lines[i].slice(key.length() + 1, lines[i].length())
+    }
+    i = i + 1
+  }
+  panic("missing " + key + "= in:\n" + out)
+}
+
+fn wait_for_file(w : World, path : String) -> Unit {
+  let mut polls = 0
+  while !fs_exists(w, path) && polls < 3000 {
+    sleep_ms(w, 10)
+    polls = polls + 1
+  }
+  check(fs_exists(w, path), "handshake file appeared: " + path)
+}
+
+// 1. exec_replace: same PID (POSIX), cwd + env applied, stdio and exit code pass through.
+fn check_exec(w : World, tmp : String) -> Unit {
+  // The target finds this marker by a relative path only when cwd = tmp.
+  check(fs_write(w, tmp + "/in-exec-cwd.marker", "1") is Ok(_), "write cwd marker")
+  let c = match proc::child_spawn(w, argv_self(w, ["exec-src", tmp]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("spawn exec-src: " + e)
+  }
+  match proc::child_write_stdin_str(w, c, "piped-input ✓") {
+    Ok(_) => ()
+    Err(e) => panic("write exec-src stdin: " + e)
+  }
+  proc::child_close_stdin(w, c)
+  let out = drain(w, c, false)
+  let err = drain(w, c, true)
+  let code = finish(w, c)
+  check(code == 9, "exec target exit code 9, got " + code.to_string() + "\n" + out + err)
+  let before = line_value(out, "PID_BEFORE")
+  let after = line_value(out, "PID_AFTER")
+  if !os::is_windows() {
+    check(before == after, "exec keeps the PID: " + before + " vs " + after)
+  }
+  check(line_value(out, "ENV") == "exec ✓", "exec applies env: " + out)
+  check(line_value(out, "CWD_OK") == "1", "exec applies cwd: " + out)
+  check(line_value(out, "IN") == "piped-input ✓", "exec passes stdin through: " + out)
+  check(out.contains("before-exec\n"), "output written before exec survives: " + out)
+  check(err == "ERR-TARGET\n", "exec passes stderr through: " + err)
+}
+
+// 2. spawn_detached: outlives its parent, writes redirected files, dies by PID.
+fn check_detached(w : World, tmp : String) -> Unit {
+  let c = match proc::child_spawn(w, argv_self(w, ["detach-parent", tmp]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("spawn detach-parent: " + e)
+  }
+  proc::child_close_stdin(w, c)
+  let out = drain(w, c, false)
+  let code = finish(w, c)
+  check(code == 0, "detach-parent exit 0, got " + code.to_string() + ": " + out)
+  let dpid = match line_value(out, "DPID").to_int() {
+    Some(n) => n
+    None => panic("bad DPID: " + out)
+  }
+  // The daemon writes its files only after it saw the parent gone.
+  wait_for_file(w, tmp + "/daemon.ready")
+  check(proc::pid_alive(w, dpid), "detached child alive after its parent exited")
+  check(read_text(w, tmp + "/daemon.out") == "DAEMON-OUT parent-gone=true\n", "daemon stdout file: " + read_text(w, tmp + "/daemon.out"))
+  check(read_text(w, tmp + "/daemon.err") == "pre-existing\nDAEMON-ERR\n", "daemon stderr appended: " + read_text(w, tmp + "/daemon.err"))
+  match proc::pid_terminate(w, dpid, 10000) {
+    Ok(_) => ()
+    Err(e) => check(false, "pid_terminate(daemon): " + e)
+  }
+  check(!proc::pid_alive(w, dpid), "daemon gone after pid_terminate")
+  check(proc::pid_wait_exit(w, dpid, 0) == Ok(true), "pid_wait_exit(daemon) after terminate")
+}
+
+// 3. Stdio redirection through exec_inherit: binary stdin from a file,
+// stdout to a file byte for byte, stderr appended, Null swallowing output.
+fn check_redirect(w : World, tmp : String) -> Unit {
+  let data = Bytes::new(200000)
+  let prefix = [0, 13, 10, 26, 255, 13, 0, 10]
+  let mut i = 0
+  while i < data.length() {
+    let v = if i < prefix.length() { prefix[i] } else { (i * 31) % 251 }
+    data[i] = v.to_byte()
+    i = i + 1
+  }
+  check(fs_write_bytes(w, tmp + "/in.bin", data) is Ok(_), "write in.bin")
+  check(fs_write(w, tmp + "/err.txt", "pre\n") is Ok(_), "write err.txt")
+  let opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    stdin: proc::Stdio::File(tmp + "/in.bin"),
+    stdout: proc::Stdio::File(tmp + "/out.txt"),
+    stderr: proc::Stdio::Append(tmp + "/err.txt"),
+  }
+  match proc::exec_inherit(w, argv_self(w, ["copy-stdin"]), opts) {
+    Ok(proc::ExitStatus::Exited(n)) => check(n == 0, "copy-stdin exit " + n.to_string())
+    Ok(proc::ExitStatus::Signaled(s)) => check(false, "copy-stdin signal " + s.to_string())
+    Err(e) => check(false, "exec_inherit redirect: " + e)
+  }
+  let expect_out = "OUT " + digest(data) + " 中文 ✓ no-newline"
+  match fs_read_bytes(w, tmp + "/out.txt") {
+    Ok(b) => check(hex(b) == hex(expect_out.to_bytes()), "stdout file byte for byte: " + b.to_string())
+    Err(e) => check(false, "read out.txt: " + e)
+  }
+  check(read_text(w, tmp + "/err.txt") == "pre\nERR-LINE\n", "stderr appended: " + read_text(w, tmp + "/err.txt"))
+  // Truncation: a second run with File replaces the content.
+  let opts2 = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    stdin: proc::Stdio::Null,
+    stdout: proc::Stdio::File(tmp + "/out.txt"),
+    stderr: proc::Stdio::Null,
+  }
+  match proc::exec_inherit(w, argv_self(w, ["copy-stdin"]), opts2) {
+    Ok(proc::ExitStatus::Exited(n)) => check(n == 0, "copy-stdin (null stdin) exit " + n.to_string())
+    _ => check(false, "exec_inherit null stdin")
+  }
+  match fs_read_bytes(w, tmp + "/out.txt") {
+    Ok(b) => check(b.to_string() == "OUT len=0 sum=0 中文 ✓ no-newline", "File truncates: " + b.to_string())
+    Err(e) => check(false, "read out.txt: " + e)
+  }
+  // stdout Null: nothing may reach the driver's own stdout (checked by run_e2e.sh).
+  let quiet = proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Null, stderr: proc::Stdio::Null }
+  match proc::exec_inherit(w, argv_self(w, ["noisy"]), quiet) {
+    Ok(proc::ExitStatus::Exited(n)) => check(n == 0, "noisy exit " + n.to_string())
+    _ => check(false, "exec_inherit noisy")
+  }
+}
+
+// 4. new_process_group (POSIX: the child leads its own group).
+fn check_process_group(w : World, tmp : String) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let path = tmp + "/pgid.txt"
+  let grouped = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true, stdout: proc::Stdio::File(path) }
+  check(exited_ok(proc::exec_inherit(w, argv_self(w, ["pgid"]), grouped)), "pgid child (new group)")
+  let g = read_text(w, path)
+  check(line_value(g, "PGID") == line_value(g, "PID"), "new_process_group: child leads its group: " + g)
+  let same = proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::File(path) }
+  check(exited_ok(proc::exec_inherit(w, argv_self(w, ["pgid"]), same)), "pgid child (default)")
+  let d = read_text(w, path)
+  check(line_value(d, "PGID") == c_getpgid().to_string(), "default: child stays in our group: " + d)
+}
+
+// 5. PID operations on exited, nonexistent and foreign PIDs.
+fn check_pids(w : World) -> Unit {
+  let c = match proc::child_spawn(w, argv_self(w, ["noisy"]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("spawn noisy: " + e)
+  }
+  proc::child_close_stdin(w, c)
+  let _ = drain(w, c, false)
+  let dead = c.pid
+  check(finish(w, c) == 0, "noisy exit")
+  check(!proc::pid_alive(w, dead), "exited + reaped pid is not alive")
+  check(proc::pid_wait_exit(w, dead, 0) == Ok(true), "pid_wait_exit on an exited pid")
+  check(proc::pid_signal(w, dead, proc::SIGTERM) is Err(_), "signal to an exited pid fails")
+  check(proc::pid_terminate(w, dead, 10) is Ok(_), "pid_terminate on an exited pid is Ok")
+  check(proc::pid_signal(w, 0, proc::SIGTERM) is Err(_), "pid 0 rejected")
+  check(proc::pid_wait_exit(w, -3, 0) is Err(_), "negative pid rejected")
+  // A process owned by the system: alive, but not ours to signal.
+  let foreign = if os::is_windows() { 4 } else { 1 }
+  check(proc::pid_alive(w, foreign), "foreign pid " + foreign.to_string() + " counts as alive")
+  match proc::pid_wait_exit(w, foreign, 0) {
+    Ok(gone) => check(!gone, "pid_wait_exit(foreign, 0) is Ok(false)")
+    Err(e) => check(false, "pid_wait_exit(foreign, 0) must not fail: " + e)
+  }
+  if os::is_windows() {
+    check(proc::pid_signal(w, foreign, proc::SIGTERM) is Err(_), "TerminateProcess(System) is refused")
+  } else {
+    match proc::pid_signal(w, foreign, 0) {
+      // Not root: no permission even to probe, so never send a real signal.
+      Err(e) => {
+        check(e.contains("not permitted"), "EPERM message: " + e)
+        check(proc::pid_signal(w, foreign, proc::SIGTERM) is Err(_), "SIGTERM to init is refused")
+      }
+      Ok(_) => () // root: signal 0 is allowed and harmless
+    }
+  }
+  let pp = proc::parent_pid(w)
+  check(pp > 0 && proc::pid_alive(w, pp), "parent_pid is alive: " + pp.to_string())
+}
+
+// 6. look_path: PATH search, PATHEXT preference, separators, errors.
+fn check_look_path(w : World, tmp : String) -> Unit {
+  let win = os::is_windows()
+  let bin = tmp + "/bin"
+  check(fs_mkdir_p(w, bin), "mkdir bin")
+  let old_path = match env_get(w, "PATH") {
+    Some(p) => p
+    None => ""
+  }
+  let sep = if win { ";" } else { ":" }
+  check(os::env_set(w, "PATH", bin + sep + old_path) is Ok(_), "env_set PATH")
+  check(fs_write(w, bin + "/data.txt", "not a program") is Ok(_), "write data.txt")
+  if win {
+    // npm-style: extensionless POSIX script next to the .cmd shim.
+    check(fs_write(w, bin + "/ntool", "#!/bin/sh\necho posix\n") is Ok(_), "write ntool")
+    check(fs_write(w, bin + "/ntool.cmd", "@echo cmd-shim\r\n") is Ok(_), "write ntool.cmd")
+    match proc::look_path(w, "ntool") {
+      Ok(p) => check(ascii_lower(p).ends_with("\\ntool.cmd") && p.contains(":"), "look_path prefers PATHEXT: " + p)
+      Err(e) => check(false, "look_path ntool: " + e)
+    }
+  } else {
+    check(fs_write(w, bin + "/ptool", "#!/bin/sh\necho posix\n") is Ok(_), "write ptool")
+    check(exited_ok(proc::exec_inherit(w, ["chmod", "755", bin + "/ptool"], proc::spawn_options())), "chmod ptool")
+    match proc::look_path(w, "ptool") {
+      Ok(p) => check(p == bin + "/ptool", "look_path bare name in PATH: " + p)
+      Err(e) => check(false, "look_path ptool: " + e)
+    }
+    match proc::look_path(w, "data.txt") {
+      Ok(p) => check(false, "a non-executable file in PATH is not found, got " + p)
+      Err(e) => check(e.contains("not found"), "look_path data.txt: " + e)
+    }
+    // Relative name with a separator, resolved against the cwd.
+    let here = match os::cwd(w) {
+      Ok(d) => d
+      Err(e) => panic("cwd: " + e)
+    }
+    check(os::chdir(w, tmp) is Ok(_), "chdir tmp")
+    match proc::look_path(w, "bin/ptool") {
+      Ok(p) => check(p.starts_with("/") && p.ends_with("/bin/ptool"), "relative path made absolute: " + p)
+      Err(e) => check(false, "look_path bin/ptool: " + e)
+    }
+    check(os::chdir(w, here) is Ok(_), "chdir back")
+  }
+  match proc::look_path(w, bin + "/data.txt") {
+    Ok(p) => check(false, "non-executable path must fail, got " + p)
+    Err(e) => check(e.contains("not executable"), "look_path data.txt path: " + e)
+  }
+  match proc::look_path(w, bin) {
+    Ok(p) => check(false, "directory must fail, got " + p)
+    Err(e) => check(e.length() > 0, "look_path dir error")
+  }
+  match proc::look_path(w, bin + "/missing-tool") {
+    Ok(p) => check(false, "missing path must fail, got " + p)
+    Err(e) => check(e.length() > 0, "look_path missing error")
+  }
+  match proc::look_path(w, "pion-proc-e2e-missing-tool") {
+    Ok(p) => check(false, "missing name must fail, got " + p)
+    Err(e) => check(e.contains("not found"), "look_path missing name: " + e)
+  }
+  check(os::env_set(w, "PATH", old_path) is Ok(_), "restore PATH")
+}
+
+// 7. A caller that closed its standard streams (a daemon): redirect targets
+// and pipes opened onto fd 0/1/2 must not overwrite each other in the child.
+fn check_closed_std(w : World, tmp : String) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let c = match proc::child_spawn(w, argv_self(w, ["closed-std", tmp]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("spawn closed-std: " + e)
+  }
+  proc::child_close_stdin(w, c)
+  let _ = drain(w, c, false)
+  check(finish(w, c) == 0, "closed-std exit 0: " + read_text(w, tmp + "/cs_report.txt"))
+  check(read_text(w, tmp + "/cs_out.txt") == "NOISY-STDOUT-MUST-NOT-LEAK\n", "stdout File with fd 0/1 closed: [" + read_text(w, tmp + "/cs_out.txt") + "]")
+  check(read_text(w, tmp + "/cs_err.txt") == "NOISY-STDERR-MUST-NOT-LEAK\n", "stderr File with fd 0/1 closed: [" + read_text(w, tmp + "/cs_err.txt") + "]")
+  check(read_text(w, tmp + "/cs_report.txt") == "pipe-out=NOISY-STDOUT-MUST-NOT-LEAK\npipe-err=NOISY-STDERR-MUST-NOT-LEAK\n", "pipes with fd 0/1 closed: " + read_text(w, tmp + "/cs_report.txt"))
+}
+
+fn drive(w : World, tmp : String) -> Unit {
+  check_closed_std(w, tmp)
+  check_exec(w, tmp)
+  check_detached(w, tmp)
+  check_redirect(w, tmp)
+  check_process_group(w, tmp)
+  check_pids(w)
+  check_look_path(w, tmp)
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  let mode = if args.length() > 1 { args[1] } else { "" }
+  if mode == "drive" {
+    drive(w, args[2])
+    io_println(w, "std_proc_app_e2e ok")
+    return 0
+  }
+  if mode == "exec-src" {
+    io_println(w, "PID_BEFORE=" + os::pid(w).to_string())
+    io_print(w, "before-exec\n")
+    let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: args[2] }
+    opts.env_set.set("PION_PROC_EXEC", "exec ✓")
+    match proc::exec_replace(w, argv_self(w, ["exec-target", args[2]]), opts) {
+      Ok(_) => io_eprintln(w, "exec returned Ok")
+      Err(e) => io_eprintln(w, "exec failed: " + e)
+    }
+    return 1
+  }
+  if mode == "exec-target" {
+    io_println(w, "PID_AFTER=" + os::pid(w).to_string())
+    let env = match env_get(w, "PION_PROC_EXEC") {
+      Some(v) => v
+      None => "none"
+    }
+    io_println(w, "ENV=" + env)
+    let same = match (os::cwd(w), fs_exists(w, "in-exec-cwd.marker")) {
+      (Ok(_), true) => "1"
+      _ => "0"
+    }
+    io_println(w, "CWD_OK=" + same)
+    let input = match os::stdin_read_all_bytes(w) {
+      Ok(b) => b.to_string()
+      Err(e) => "error " + e
+    }
+    io_println(w, "IN=" + input)
+    io_eprintln(w, "ERR-TARGET")
+    return 9
+  }
+  if mode == "detach-parent" {
+    let tmp = args[2]
+    check(fs_write(w, tmp + "/daemon.err", "pre-existing\n") is Ok(_), "seed daemon.err")
+    let opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      stdout: proc::Stdio::File(tmp + "/daemon.out"),
+      stderr: proc::Stdio::Append(tmp + "/daemon.err"),
+    }
+    match proc::spawn_detached(w, argv_self(w, ["daemon", tmp, os::pid(w).to_string()]), opts) {
+      Ok(pid) => io_println(w, "DPID=" + pid.to_string())
+      Err(e) => panic("spawn_detached: " + e)
+    }
+    return 0
+  }
+  if mode == "daemon" {
+    let tmp = args[2]
+    let parent = match args[3].to_int() {
+      Some(n) => n
+      None => panic("bad parent pid")
+    }
+    let gone = match proc::pid_wait_exit(w, parent, 30000) {
+      Ok(g) => g
+      Err(_) => false
+    }
+    io_println(w, "DAEMON-OUT parent-gone=" + gone.to_string())
+    io_eprintln(w, "DAEMON-ERR")
+    check(fs_write(w, tmp + "/daemon.ready", "1") is Ok(_), "write daemon.ready")
+    // Idle until the driver stops it by PID (default SIGTERM action /
+    // TerminateProcess); give up after 2 minutes if the driver died.
+    let mut idle = 0
+    while idle < 120 {
+      sleep_ms(w, 1000)
+      idle = idle + 1
+    }
+    return 3
+  }
+  if mode == "copy-stdin" {
+    let input = match os::stdin_read_all_bytes(w) {
+      Ok(b) => b
+      Err(e) => panic("copy-stdin read: " + e)
+    }
+    io_print(w, "OUT " + digest(input) + " 中文 ✓ no-newline")
+    io_eprintln(w, "ERR-LINE")
+    return 0
+  }
+  if mode == "noisy" {
+    io_println(w, "NOISY-STDOUT-MUST-NOT-LEAK")
+    io_eprintln(w, "NOISY-STDERR-MUST-NOT-LEAK")
+    return 0
+  }
+  if mode == "closed-std" {
+    let tmp = args[2]
+    check(c_close_fd(0) == 0 && c_close_fd(1) == 0, "close fd 0 and 1")
+    let opts = proc::SpawnOptions::{
+      ..proc::spawn_options(),
+      stdout: proc::Stdio::File(tmp + "/cs_out.txt"),
+      stderr: proc::Stdio::File(tmp + "/cs_err.txt"),
+    }
+    match proc::exec_inherit(w, argv_self(w, ["noisy"]), opts) {
+      Ok(proc::ExitStatus::Exited(0)) => ()
+      _ => panic("closed-std: exec_inherit")
+    }
+    let c = match proc::child_spawn(w, argv_self(w, ["noisy"]), proc::spawn_options()) {
+      Ok(c) => c
+      Err(e) => panic("closed-std child_spawn: " + e)
+    }
+    proc::child_close_stdin(w, c)
+    let out = drain(w, c, false)
+    let err = drain(w, c, true)
+    let _ = finish(w, c)
+    check(fs_write(w, tmp + "/cs_report.txt", "pipe-out=" + out + "pipe-err=" + err) is Ok(_), "write cs_report")
+    return 0
+  }
+  if mode == "pgid" {
+    io_println(w, "PID=" + os::pid(w).to_string())
+    io_println(w, "PGID=" + c_getpgid().to_string())
+    return 0
+  }
+  io_eprintln(w, "unknown mode: " + mode)
+  2
+}

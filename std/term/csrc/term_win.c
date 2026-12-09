@@ -1,0 +1,555 @@
+/* std/term Windows glue (MSVC, MinGW-w64 and arm64 Windows; kernel32 + CRT
+ * only): console size, raw mode with VT input, raw key-byte reads (UTF-16
+ * console input as UTF-8), no-echo password reads and VT output.
+ * Linked only into programs that import `term` (`[link.windows] c_sources`). */
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <io.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+
+static void set_err(char *buf, int32_t cap, const char *msg) {
+    if (!buf || cap <= 0) return;
+    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+}
+
+static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
+    if (!buf || cap <= 0) return;
+    WCHAR wmsg[256];
+    DWORD n = FormatMessageW(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, err, 0, wmsg, (DWORD)(sizeof(wmsg) / sizeof(wmsg[0])), NULL);
+    while (n > 0 && (wmsg[n - 1] == L'\r' || wmsg[n - 1] == L'\n' || wmsg[n - 1] == L' ')) {
+        wmsg[--n] = L'\0';
+    }
+    char umsg[512];
+    if (n > 0 && WideCharToMultiByte(CP_UTF8, 0, wmsg, -1, umsg, (int)sizeof(umsg), NULL, NULL) > 0) {
+        snprintf(buf, (size_t)cap, "%s (winerr=%lu): %s", ctx, (unsigned long)err, umsg);
+    } else {
+        snprintf(buf, (size_t)cap, "%s (winerr=%lu)", ctx, (unsigned long)err);
+    }
+}
+
+static HANDLE fd_handle(int32_t fd) {
+    if (fd < 0 || fd > 2) return NULL;
+    intptr_t raw = _get_osfhandle(fd);
+    if (raw == -1 || raw == -2 || raw == 0) return NULL;
+    return (HANDLE)raw;
+}
+
+/* MSYS2 / Cygwin terminals (mintty, Git Bash) are named pipes called
+ * `\{msys,cygwin}-<hex>-pty<N>-{from,to}-master`, not consoles. */
+static int is_msys_pty(HANDLE h) {
+    if (GetFileType(h) != FILE_TYPE_PIPE) return 0;
+    struct {
+        DWORD len;
+        WCHAR name[512];
+    } info;
+    memset(&info, 0, sizeof(info));
+    if (!GetFileInformationByHandleEx(h, FileNameInfo, &info, (DWORD)sizeof(info))) return 0;
+    size_t n = info.len / sizeof(WCHAR);
+    if (n >= 512) n = 511;
+    info.name[n] = L'\0';
+    const WCHAR *s = info.name;
+    if (wcsncmp(s, L"\\msys-", 6) != 0 && wcsncmp(s, L"\\cygwin-", 8) != 0) return 0;
+    return wcsstr(s, L"-pty") != NULL && wcsstr(s, L"-master") != NULL;
+}
+
+static int is_console(HANDLE h) {
+    DWORD mode = 0;
+    return h && GetConsoleMode(h, &mode);
+}
+
+int32_t pion_term_is_windows(void) {
+    return 1;
+}
+
+int32_t pion_term_isatty(int32_t fd) {
+    HANDLE h = fd_handle(fd);
+    if (!h) return 0;
+    if (_isatty(fd) && is_console(h)) return 1;
+    return is_msys_pty(h) ? 1 : 0;
+}
+
+int32_t pion_term_size(int32_t fd, int32_t *cols, int32_t *rows) {
+    HANDLE h = fd_handle(fd);
+    if (!h || !is_console(h)) return 0;
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    HANDLE out = h;
+    HANDLE opened = NULL;
+    if (!GetConsoleScreenBufferInfo(out, &info)) {
+        /* An input handle: ask the console's active screen buffer. */
+        opened = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (opened == INVALID_HANDLE_VALUE) return 0;
+        out = opened;
+        if (!GetConsoleScreenBufferInfo(out, &info)) {
+            CloseHandle(opened);
+            return 0;
+        }
+    }
+    if (opened) CloseHandle(opened);
+    int32_t c = (int32_t)(info.srWindow.Right - info.srWindow.Left + 1);
+    int32_t r = (int32_t)(info.srWindow.Bottom - info.srWindow.Top + 1);
+    if (c <= 0 || r <= 0) return 0;
+    *cols = c;
+    *rows = r;
+    return 1;
+}
+
+/* ---- Raw mode -------------------------------------------------------------
+ * Windows raw mode is a property of the console input buffer: `fd` must be a
+ * console, and the mode change applies to the console input (stdin). */
+static CRITICAL_SECTION g_cs;      /* raw-mode state, password reads */
+static CRITICAL_SECTION g_read_cs; /* read_input's carry-over state */
+static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
+/* The console input buffer has one mode whichever fd raw mode was asked
+ * through: it is saved once, by the first make_raw, and `g_raw_fds` records
+ * the fds that asked. restore through any of them puts it back once. */
+static int g_raw_active = 0;
+static unsigned g_raw_fds = 0;
+static DWORD g_saved_mode = 0;
+static HANDLE g_saved_handle = NULL;
+
+static BOOL CALLBACK init_cs(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_cs);
+    InitializeCriticalSection(&g_read_cs);
+    return TRUE;
+}
+
+static void ensure_init(void) {
+    InitOnceExecuteOnce(&g_once, init_cs, NULL, NULL);
+}
+
+static HANDLE console_input(char *err_buf, int32_t err_cap, const char *ctx) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!in || in == INVALID_HANDLE_VALUE || !is_console(in)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s: stdin is not a console", ctx);
+        set_err(err_buf, err_cap, msg);
+        return NULL;
+    }
+    return in;
+}
+
+static void restore_all_at_exit(void) {
+    ensure_init();
+    EnterCriticalSection(&g_cs);
+    if (g_raw_active) {
+        (void)SetConsoleMode(g_saved_handle, g_saved_mode);
+        g_raw_active = 0;
+        g_raw_fds = 0;
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
+    ensure_init();
+    if (fd < 0 || fd > 2) {
+        set_err(err_buf, err_cap, "make_raw: fd must be 0, 1 or 2");
+        return -1;
+    }
+    if (!is_console(fd_handle(fd))) {
+        set_err(err_buf, err_cap, "make_raw: not a console");
+        return -1;
+    }
+    HANDLE in = console_input(err_buf, err_cap, "make_raw");
+    if (!in) return -1;
+    EnterCriticalSection(&g_cs);
+    if (g_raw_active) {
+        g_raw_fds |= 1u << fd; /* the one console input is already raw */
+        LeaveCriticalSection(&g_cs);
+        return 0;
+    }
+    DWORD mode = 0;
+    if (!GetConsoleMode(in, &mode)) {
+        DWORD e = GetLastError();
+        LeaveCriticalSection(&g_cs);
+        set_win_err(err_buf, err_cap, "make_raw: GetConsoleMode failed", e);
+        return -1;
+    }
+    DWORD raw = mode & ~(DWORD)(ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT);
+    raw |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+    if (!SetConsoleMode(in, raw)) {
+        DWORD e = GetLastError();
+        LeaveCriticalSection(&g_cs);
+        set_win_err(err_buf, err_cap, "make_raw: SetConsoleMode failed", e);
+        return -1;
+    }
+    static int atexit_done = 0;
+    g_saved_mode = mode;
+    g_saved_handle = in;
+    g_raw_active = 1;
+    g_raw_fds = 1u << fd;
+    if (!atexit_done) {
+        atexit_done = 1;
+        (void)atexit(restore_all_at_exit);
+    }
+    LeaveCriticalSection(&g_cs);
+    return 0;
+}
+
+int32_t pion_term_restore(int32_t fd, char *err_buf, int32_t err_cap) {
+    ensure_init();
+    if (fd < 0 || fd > 2) {
+        set_err(err_buf, err_cap, "restore: fd must be 0, 1 or 2");
+        return -1;
+    }
+    EnterCriticalSection(&g_cs);
+    int32_t rc = 0;
+    if (g_raw_active && (g_raw_fds & (1u << fd))) {
+        if (!SetConsoleMode(g_saved_handle, g_saved_mode)) {
+            set_win_err(err_buf, err_cap, "restore: SetConsoleMode failed", GetLastError());
+            rc = -1;
+        } else {
+            g_raw_active = 0;
+            g_raw_fds = 0;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return rc;
+}
+
+/* ---- Raw reads --------------------------------------------------------------
+ * Console: wait on the input handle, drop records that carry no character
+ * (key-up, focus, mouse, window-size events; Ctrl+Space / Ctrl+@ do carry
+ * NUL) and ReadConsoleW the rest, as UTF-8. UTF-8 bytes beyond max_bytes
+ * are kept for the next call (the buffer holds a whole read), and a high
+ * surrogate ending a read waits for its low half. All under g_read_cs.
+ * Pipes poll PeekNamedPipe; files and other handles ReadFile directly. */
+#define PION_TERM_WREAD 32
+static uint8_t g_pending[PION_TERM_WREAD * 3 + 8];
+static int g_pending_len = 0;
+static WCHAR g_high_surrogate = 0;
+
+static int64_t mono_ms(void) {
+    return (int64_t)GetTickCount64();
+}
+
+static int32_t take_pending(uint8_t *buf, int32_t max_bytes) {
+    int32_t n = g_pending_len < max_bytes ? g_pending_len : max_bytes;
+    memcpy(buf, g_pending, (size_t)n);
+    memmove(g_pending, g_pending + n, (size_t)(g_pending_len - n));
+    g_pending_len -= n;
+    return n;
+}
+
+static int is_char_record(const INPUT_RECORD *r) {
+    if (r->EventType != KEY_EVENT || !r->Event.KeyEvent.bKeyDown) return 0;
+    if (r->Event.KeyEvent.uChar.UnicodeChar != 0) return 1;
+    /* Ctrl+Space / Ctrl+@ produce NUL, a real key for a terminal UI. */
+    DWORD ctrl = LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED;
+    WORD vk = r->Event.KeyEvent.wVirtualKeyCode;
+    return (r->Event.KeyEvent.dwControlKeyState & ctrl) && (vk == VK_SPACE || vk == '2');
+}
+
+static int console_has_char(HANDLE in, char *err_buf, int32_t err_cap, int *error) {
+    INPUT_RECORD recs[64];
+    DWORD n = 0;
+    *error = 0;
+    if (!PeekConsoleInputW(in, recs, 64, &n)) {
+        set_win_err(err_buf, err_cap, "PeekConsoleInputW failed", GetLastError());
+        *error = 1;
+        return 0;
+    }
+    for (DWORD i = 0; i < n; i++) {
+        if (is_char_record(&recs[i])) return 1;
+    }
+    /* Only non-character records: consume them so the handle resets. */
+    if (n > 0) {
+        DWORD got = 0;
+        (void)ReadConsoleInputW(in, recs, n, &got);
+    }
+    return 0;
+}
+
+static int32_t read_console(HANDLE in, uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
+                            char *err_buf, int32_t err_cap) {
+    int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
+    for (;;) {
+        DWORD wait_ms = INFINITE;
+        if (timeout_ms == 0) {
+            wait_ms = 0;
+        } else if (timeout_ms > 0) {
+            int64_t left = deadline - mono_ms();
+            if (left <= 0) return -1;
+            wait_ms = (DWORD)left;
+        }
+        DWORD w = WaitForSingleObject(in, wait_ms);
+        if (w == WAIT_TIMEOUT) return -1;
+        if (w != WAIT_OBJECT_0) {
+            set_win_err(err_buf, err_cap, "WaitForSingleObject(console) failed", GetLastError());
+            return -2;
+        }
+        int error = 0;
+        if (!console_has_char(in, err_buf, err_cap, &error)) {
+            if (error) return -2;
+            if (timeout_ms == 0) return -1;
+            continue;
+        }
+        WCHAR wbuf[PION_TERM_WREAD + 1];
+        DWORD start = 0;
+        if (g_high_surrogate) {
+            wbuf[0] = g_high_surrogate;
+            g_high_surrogate = 0;
+            start = 1;
+        }
+        DWORD got = 0;
+        if (!ReadConsoleW(in, wbuf + start, PION_TERM_WREAD, &got, NULL)) {
+            set_win_err(err_buf, err_cap, "ReadConsoleW failed", GetLastError());
+            return -2;
+        }
+        got += start;
+        if (got > 0 && wbuf[got - 1] >= 0xD800 && wbuf[got - 1] <= 0xDBFF) {
+            g_high_surrogate = wbuf[--got]; /* its low half comes next */
+        }
+        if (got == 0) continue;
+        char utf8[(PION_TERM_WREAD + 1) * 3 + 4];
+        int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)got, utf8, (int)sizeof(utf8), NULL, NULL);
+        if (n <= 0) continue;
+        int32_t take = n < max_bytes ? n : max_bytes;
+        memcpy(buf, utf8, (size_t)take);
+        int rest = n - take;
+        if (rest > 0) {
+            memcpy(g_pending, utf8 + take, (size_t)rest); /* rest < sizeof(g_pending) */
+            g_pending_len = rest;
+        }
+        return take;
+    }
+}
+
+int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
+                       char *err_buf, int32_t err_cap) {
+    ensure_init();
+    if (!buf || max_bytes <= 0) {
+        set_err(err_buf, err_cap, "max_bytes must be > 0");
+        return -2;
+    }
+    EnterCriticalSection(&g_read_cs);
+    int32_t r = 0;
+    if (g_pending_len > 0) {
+        r = take_pending(buf, max_bytes);
+        LeaveCriticalSection(&g_read_cs);
+        return r;
+    }
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!in || in == INVALID_HANDLE_VALUE) {
+        LeaveCriticalSection(&g_read_cs);
+        set_err(err_buf, err_cap, "stdin is closed");
+        return -2;
+    }
+    if (is_console(in)) {
+        r = read_console(in, buf, max_bytes, timeout_ms, err_buf, err_cap);
+        LeaveCriticalSection(&g_read_cs);
+        return r;
+    }
+    LeaveCriticalSection(&g_read_cs);
+    if (GetFileType(in) == FILE_TYPE_PIPE) {
+        int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
+        DWORD nap = 1;
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(in, NULL, 0, NULL, &avail, NULL)) {
+                DWORD e = GetLastError();
+                if (e == ERROR_BROKEN_PIPE) return 0;
+                set_win_err(err_buf, err_cap, "PeekNamedPipe(stdin) failed", e);
+                return -2;
+            }
+            if (avail > 0) break;
+            if (timeout_ms == 0) return -1;
+            if (timeout_ms > 0) {
+                int64_t left = deadline - mono_ms();
+                if (left <= 0) return -1;
+                if ((int64_t)nap > left) nap = (DWORD)left;
+            }
+            Sleep(nap);
+            if (nap < 16) nap *= 2;
+        }
+    }
+    DWORD got = 0;
+    if (!ReadFile(in, buf, (DWORD)max_bytes, &got, NULL)) {
+        DWORD e = GetLastError();
+        if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF) return 0;
+        set_win_err(err_buf, err_cap, "ReadFile(stdin) failed", e);
+        return -2;
+    }
+    return (int32_t)got;
+}
+
+/* ---- Password ---------------------------------------------------------------
+ * Echo off, line input and Ctrl+C processing on. A console control event
+ * during the read puts the saved mode back from the handler (which runs on
+ * a system thread) and passes the event on (FALSE): the default handler
+ * ends the process with echo on, a std/os handler records it and the
+ * aborted ReadConsoleW ends the read with an error. */
+static HANDLE g_pw_in = NULL;
+static DWORD g_pw_mode = 0;
+static volatile LONG g_pw_event = -1;
+
+static BOOL WINAPI on_pw_ctrl(DWORD type) {
+    InterlockedCompareExchange(&g_pw_event, (LONG)type, -1);
+    if (g_pw_in) (void)SetConsoleMode(g_pw_in, g_pw_mode);
+    return FALSE;
+}
+
+/* Writes UTF-8 `s` to stderr: WriteConsoleW on a console, bytes otherwise. */
+static void write_stderr_utf8(const char *s) {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE || !s || s[0] == '\0') return;
+    if (is_console(h)) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+        WCHAR *w = n > 0 ? (WCHAR *)malloc((size_t)n * sizeof(WCHAR)) : NULL;
+        if (w && MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) == n) {
+            DWORD done = 0;
+            (void)WriteConsoleW(h, w, (DWORD)(n - 1), &done, NULL);
+        }
+        free(w);
+        return;
+    }
+    DWORD done = 0;
+    (void)WriteFile(h, s, (DWORD)strlen(s), &done, NULL);
+}
+
+char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap) {
+    ensure_init();
+    HANDLE in = console_input(err_buf, err_cap, "read_password");
+    if (!in) return NULL;
+    EnterCriticalSection(&g_cs);
+    DWORD mode = 0;
+    if (!GetConsoleMode(in, &mode)) {
+        DWORD e = GetLastError();
+        LeaveCriticalSection(&g_cs);
+        set_win_err(err_buf, err_cap, "read_password: GetConsoleMode failed", e);
+        return NULL;
+    }
+    g_pw_in = in;
+    g_pw_mode = mode;
+    InterlockedExchange(&g_pw_event, -1);
+    BOOL handler = SetConsoleCtrlHandler(on_pw_ctrl, TRUE);
+    DWORD quiet = (mode & ~(DWORD)ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT;
+    const char *what = NULL;
+    DWORD err = 0;
+    size_t cap = 128, len = 0;
+    WCHAR *w = (WCHAR *)malloc(cap * sizeof(WCHAR));
+    int done = 0, aborted = 0;
+    if (!w) {
+        what = "read_password: out of memory";
+    } else if (!SetConsoleMode(in, quiet)) {
+        err = GetLastError();
+        what = "read_password: SetConsoleMode failed";
+    } else if (InterlockedCompareExchange(&g_pw_event, -1, -1) == -1) {
+        write_stderr_utf8(prompt); /* only now that echo is off */
+    }
+    while (!what && !done && InterlockedCompareExchange(&g_pw_event, -1, -1) == -1) {
+        if (len + 64 > cap) {
+            if (cap >= 32768) {
+                what = "read_password: line longer than 32 Ki characters";
+                break;
+            }
+            WCHAR *nw = (WCHAR *)realloc(w, cap * 2 * sizeof(WCHAR));
+            if (!nw) {
+                what = "read_password: out of memory";
+                break;
+            }
+            w = nw;
+            cap *= 2;
+        }
+        DWORD got = 0;
+        if (!ReadConsoleW(in, w + len, 63, &got, NULL)) {
+            err = GetLastError();
+            what = "read_password: ReadConsoleW failed";
+            break;
+        }
+        if (InterlockedCompareExchange(&g_pw_event, -1, -1) != -1) break;
+        if (got == 0) {
+            /* Ctrl+C / Ctrl+Break ends a processed line read with nothing
+             * (ERROR_OPERATION_ABORTED), also when the console control
+             * event itself is not delivered (a process started with Ctrl+C
+             * ignored); console EOF is Ctrl+Z Enter, never 0 characters. */
+            aborted = 1;
+            break;
+        }
+        for (DWORD i = 0; i < got; i++) {
+            if (w[len + i] == L'\n') {
+                len += i;
+                done = 1;
+                break;
+            }
+        }
+        if (!done) len += got;
+    }
+    LONG ev = InterlockedCompareExchange(&g_pw_event, -1, -1);
+    /* Interrupted or failed mid-line (too long, out of memory, read error):
+     * drop pending input so no part of a password reaches the next reader
+     * of the console. */
+    if (ev != -1 || aborted || (what && !done)) (void)FlushConsoleInputBuffer(in);
+    (void)SetConsoleMode(in, mode);
+    if (handler) SetConsoleCtrlHandler(on_pw_ctrl, FALSE);
+    g_pw_in = NULL;
+    LeaveCriticalSection(&g_cs);
+
+    if (ev != -1 || aborted) {
+        free(w);
+        if (ev != -1) {
+            snprintf(err_buf, (size_t)err_cap, "read_password: interrupted by console event %ld", (long)ev);
+        } else {
+            set_err(err_buf, err_cap, "read_password: interrupted (read aborted by Ctrl+C / Ctrl+Break)");
+        }
+        return NULL;
+    }
+    if (what) {
+        free(w);
+        if (err) set_win_err(err_buf, err_cap, what, err);
+        else set_err(err_buf, err_cap, what);
+        return NULL;
+    }
+    if (len > 0 && w[len - 1] == L'\r') len--;
+    /* Ctrl+Z alone on the line is the console's EOF. */
+    if (len == 1 && w[0] == 0x1A) {
+        free(w);
+        set_err(err_buf, err_cap, "read_password: EOF");
+        return NULL;
+    }
+    w[len] = L'\0';
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    char *out = n > 0 ? (char *)malloc((size_t)n) : NULL;
+    if (!out || WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL) != n) {
+        free(out);
+        out = NULL;
+        set_err(err_buf, err_cap, "read_password: out of memory");
+    }
+    free(w);
+    return out;
+}
+
+int32_t pion_term_enable_vt(int32_t fd) {
+    /* Output streams only: on an input handle the same bit (0x0004) is
+     * ENABLE_ECHO_INPUT and would turn echo back on. */
+    if (fd != 1 && fd != 2) return 0;
+    HANDLE h = fd_handle(fd);
+    if (!h) return 0;
+    DWORD mode = 0;
+    if (GetConsoleMode(h, &mode)) {
+        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) return 1;
+        return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) ? 1 : 0;
+    }
+    return is_msys_pty(h) ? 1 : 0;
+}
+
+#endif /* _WIN32 */

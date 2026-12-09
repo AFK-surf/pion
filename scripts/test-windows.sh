@@ -562,9 +562,12 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
   TLS_PID="$BG_PID"
 fi
 # std/os + std/proc inherit mode: UTF-16 argv/env, binary stdin, ConPTY isatty,
-# console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio.
+# console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio; then the
+# std/proc app (exec_replace, spawn_detached, Stdio, pid_*, look_path) and
+# std/term under ConPTY, sequentially on the same CAS.
 bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" \
-  sh "$ROOT_DIR/std/os/e2e/run_e2e.sh" "$PIONC"
+  sh -eu -c 'sh "$1/std/os/e2e/run_e2e.sh" "$2"; sh "$1/std/proc/e2e/run_e2e.sh" "$2"; sh "$1/std/term/e2e/run_e2e.sh" "$2"' \
+  sh "$ROOT_DIR" "$PIONC"
 OS_PID="$BG_PID"
 # std/fs: rm -rf / cp -r / find, read-only files, streaming hash, LockFileEx
 # raced between processes (holder / waiter / killed holder / shared).
@@ -971,9 +974,36 @@ if [ "$MSVC_BINS_ALL" != "2" ]; then
   exit 1
 fi
 echo "[PASS] Windows parallel cstub + nativebin CAS (LLVM clang/clang++ MSVC: cold MISS -> warm HIT -> warm test HIT + custom LIB/_LINK_ fail-closed + winlib switch MISS)"
+
+# Every std package's Windows C glue (std/*/csrc/*_win.c, by wildcard so new
+# packages are covered) must also compile for the MSVC ABI with zero
+# warnings; the std e2e runs above link MinGW. Compile only, no link.
+# -D_CRT_SECURE_NO_WARNINGS: the same policy as pionc's own MSVC runtime
+# build (compiler/src/cli/main.pion): the CRT's "use the _s variant"
+# deprecations of ISO C functions (fopen, getenv) are not defects.
+CSRC_START=$(date +%s%N 2>/dev/null || echo 0)
+CSRC_BAT="$TMP_DIR/run_msvc_csrc.bat"
+CSRC_N=0
+printf '@echo off\r\ncall "%s" >nul || exit /b 1\r\n' "$MSVC_ENV_BAT_WIN" > "$CSRC_BAT"
+for _src in "$ROOT_DIR"/std/*/csrc/*_win.c; do
+  [ -f "$_src" ] || continue
+  CSRC_N=$((CSRC_N + 1))
+  printf 'echo [MSVC_CSRC] %s\r\n"%s\\clang.exe" --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS -c "%s" -o "%s" || exit /b 1\r\n' \
+    "${_src#"$ROOT_DIR"/}" "$LLVM_BIN_WIN" "$(cygpath -w "$_src")" "$(cygpath -w "$TMP_DIR/msvc_csrc_$CSRC_N.obj")" >> "$CSRC_BAT"
+done
+if [ "$CSRC_N" -eq 0 ]; then
+  echo "FAIL: no std/*/csrc/*_win.c found for the MSVC compile check" >&2
+  exit 1
+fi
+MSYS_NO_PATHCONV=1 cmd.exe /c "$(cygpath -w "$CSRC_BAT")" || {
+  echo "FAIL: std C glue does not compile cleanly for the MSVC ABI (see the last [MSVC_CSRC] file above)" >&2
+  exit 1
+}
+CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
+echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
-for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/tls; do
+for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/term std/tls; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'
@@ -1437,7 +1467,7 @@ if [ -n "$TLS_PID" ]; then
   bg_finish "std/tls e2e" "$TLS_PID" "$TMP_DIR/tls.log"
   TLS_PID=""
 fi
-bg_finish "std/os e2e" "$OS_PID" "$TMP_DIR/os.log"
+bg_finish "std/os + std/proc + std/term e2e" "$OS_PID" "$TMP_DIR/os.log"
 OS_PID=""
 bg_finish "std/fs e2e" "$FS_PID" "$TMP_DIR/fs.log"
 FS_PID=""
