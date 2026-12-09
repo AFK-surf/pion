@@ -1,0 +1,183 @@
+///| std/fetch header lists: ordered `(name, value)` pairs that keep the wire
+///| case of names, look names up case-insensitively and keep every value of a
+///| repeated name in order.
+
+import "http"
+
+/// An ordered header list. Names keep the case they were added with; lookups
+/// ignore ASCII case; a repeated name keeps every value in order.
+pub struct Headers {
+  names : Array[String]
+  values : Array[String]
+}
+
+/// An empty header list.
+pub fn headers_new() -> Headers {
+  Headers::{ names: [], values: [] }
+}
+
+fn header_err(msg : String) -> String {
+  msg
+}
+
+/// Checks a field name (RFC 9110 `token`) and value (no CR, LF, NUL or other
+/// control byte except HTAB), so a header can never split the request.
+pub fn check_header(name : String, value : String) -> Result[Unit, String] {
+  if !http::is_token(name) {
+    return Err(header_err("invalid header name `" + name + "`"))
+  }
+  let mut i = 0
+  while i < value.length() {
+    let c = value.code_unit_at(i)
+    if (c < 32 && c != 9) || c == 127 {
+      let what = if c == 13 {
+        "CR"
+      } else if c == 10 {
+        "LF"
+      } else if c == 0 {
+        "NUL"
+      } else {
+        "control byte " + c.to_string()
+      }
+      return Err(header_err(what + " in value of `" + name + "`"))
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn trim_ows(s : String) -> String {
+  let n = s.length()
+  let mut lo = 0
+  while lo < n && (s.code_unit_at(lo) == 32 || s.code_unit_at(lo) == 9) {
+    lo = lo + 1
+  }
+  let mut hi = n
+  while hi > lo && (s.code_unit_at(hi - 1) == 32 || s.code_unit_at(hi - 1) == 9) {
+    hi = hi - 1
+  }
+  if lo == 0 && hi == n {
+    s
+  } else {
+    s.slice(lo, hi)
+  }
+}
+
+/// ASCII case-insensitive equality.
+pub fn name_eq(a : String, b : String) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(i)
+    if x != y {
+      let lx = if x >= 65 && x <= 90 { x + 32 } else { x }
+      let ly = if y >= 65 && y <= 90 { y + 32 } else { y }
+      if lx != ly {
+        return false
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Appends `name: value` after validating it (`check_header`); surrounding
+/// spaces and tabs of `value` are removed.
+pub fn headers_add(h : Headers, name : String, value : String) -> Result[Unit, String] {
+  check_header(name, value)?
+  h.names.push(name)
+  h.values.push(trim_ows(value))
+  Ok(())
+}
+
+/// Removes every `name` entry (any case).
+pub fn headers_remove(h : Headers, name : String) -> Unit {
+  let mut i = 0
+  let mut k = 0
+  while i < h.names.length() {
+    if !name_eq(h.names[i], name) {
+      h.names[k] = h.names[i]
+      h.values[k] = h.values[i]
+      k = k + 1
+    }
+    i = i + 1
+  }
+  while h.names.length() > k {
+    let _ = h.names.pop()
+    let _ = h.values.pop()
+  }
+}
+
+/// Replaces every `name` entry with a single `name: value`.
+pub fn headers_set(h : Headers, name : String, value : String) -> Result[Unit, String] {
+  check_header(name, value)?
+  headers_remove(h, name)
+  h.names.push(name)
+  h.values.push(trim_ows(value))
+  Ok(())
+}
+
+/// The first value of `name` (any case).
+pub fn headers_get(h : Headers, name : String) -> Option[String] {
+  let mut i = 0
+  while i < h.names.length() {
+    if name_eq(h.names[i], name) {
+      return Some(h.values[i])
+    }
+    i = i + 1
+  }
+  None
+}
+
+/// Every value of `name` (any case), in order.
+pub fn headers_get_all(h : Headers, name : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < h.names.length() {
+    if name_eq(h.names[i], name) {
+      out.push(h.values[i])
+    }
+    i = i + 1
+  }
+  out
+}
+
+/// True when `name` (any case) is present.
+pub fn headers_has(h : Headers, name : String) -> Bool {
+  headers_get(h, name) is Some(_)
+}
+
+/// Number of entries.
+pub fn headers_len(h : Headers) -> Int {
+  h.names.length()
+}
+
+/// Name of entry `i` as added / received.
+pub fn headers_name_at(h : Headers, i : Int) -> String {
+  h.names[i]
+}
+
+/// Value of entry `i`.
+pub fn headers_value_at(h : Headers, i : Int) -> String {
+  h.values[i]
+}
+
+/// An independent copy.
+pub fn headers_clone(h : Headers) -> Headers {
+  let c = headers_new()
+  let mut i = 0
+  while i < h.names.length() {
+    c.names.push(h.names[i])
+    c.values.push(h.values[i])
+    i = i + 1
+  }
+  c
+}
+
+/// Builds a list from already-validated parallel arrays (response heads).
+fn headers_from(names : Array[String], values : Array[String]) -> Headers {
+  Headers::{ names: names, values: values }
+}

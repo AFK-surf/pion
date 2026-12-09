@@ -1,0 +1,314 @@
+///| std/fetch proxy selection: explicit proxy, no proxy, or the curl-style
+///| environment (`http_proxy` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`).
+
+import "http"
+
+/// Where a request's connection goes.
+pub enum Proxy {
+  /// Read the environment like curl (the default): `https_proxy` /
+  /// `HTTPS_PROXY` for `https` URLs, `http_proxy` / `HTTP_PROXY` for `http`
+  /// URLs, then `all_proxy` / `ALL_PROXY`; `no_proxy` / `NO_PROXY` exempts
+  /// hosts. The lowercase name wins when both are set.
+  FromEnv
+  /// Connect directly, ignoring the environment.
+  Direct
+  /// Always use this `http://[user:pass@]host[:port]` proxy.
+  Via(String)
+}
+
+fn proxy_err(msg : String) -> String {
+  msg
+}
+
+/// Parses a proxy URL the way curl does: a missing scheme means `http://`, a
+/// missing port means 1080. Only `http` proxies are supported.
+pub fn parse_proxy_url(s : String) -> Result[Url, String] {
+  let t = trim_ows(s)
+  let full = if t.contains("://") { t } else { "http://" + t }
+  let sep = full.index_of("://")
+  let scheme = http::ascii_lower(full.slice(0, sep))
+  if scheme != "http" {
+    return Err(proxy_err("unsupported proxy scheme `" + scheme + "` (only http:// proxies)"))
+  }
+  let a0 = sep + 3
+  let a1 = authority_end(full, a0)
+  let authority = full.slice(a0, a1)
+  // Look for the port in `host[:port]` only: userinfo may hold `]` and `:`.
+  let hostport = authority.slice(last_byte(authority, 64) + 1, authority.length())
+  let has_port = if hostport.starts_with("[") {
+    hostport.contains("]") && hostport.slice(hostport.index_of("]"), hostport.length()).contains(":")
+  } else {
+    hostport.contains(":")
+  }
+  let u = match parse_url(full) {
+    Ok(u) => u
+    Err(e) => return Err(proxy_err("invalid proxy URL: " + e))
+  }
+  if has_port {
+    Ok(u)
+  } else {
+    Ok(Url::{
+      scheme: u.scheme,
+      host: u.host,
+      port: 1080,
+      target: u.target,
+      username: u.username,
+      password: u.password,
+      has_userinfo: u.has_userinfo,
+    })
+  }
+}
+
+fn parse_ipv4(s : String) -> Option[Int64] {
+  let parts = s.split(".")
+  if parts.length() != 4 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < 4 {
+    let p = parts[i]
+    if p.length() == 0 || p.length() > 3 {
+      return None
+    }
+    let mut x = 0
+    let mut j = 0
+    while j < p.length() {
+      let c = p.code_unit_at(j)
+      if c < 48 || c > 57 {
+        return None
+      }
+      x = x * 10 + (c - 48)
+      j = j + 1
+    }
+    if x > 255 {
+      return None
+    }
+    v = v * 256L + x.to_int64()
+    i = i + 1
+  }
+  Some(v)
+}
+
+/// Expands an IPv6 literal into 8 groups (embedded IPv4 tail allowed).
+fn parse_ipv6(s : String) -> Option[Array[Int]] {
+  let dc = s.index_of("::")
+  let head = if dc >= 0 { s.slice(0, dc) } else { s }
+  let tail = if dc >= 0 { s.slice(dc + 2, s.length()) } else { "" }
+  let hs = if head.length() == 0 { [] } else { head.split(":") }
+  let ts = if tail.length() == 0 { [] } else { tail.split(":") }
+  let groups : Array[Int] = []
+  let tail_groups : Array[Int] = []
+  let mut i = 0
+  while i < hs.length() {
+    match parse_group(hs[i]) {
+      Some(g) => groups.push(g)
+      None => return None
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < ts.length() {
+    let part = ts[i]
+    if i == ts.length() - 1 && part.contains(".") {
+      match parse_ipv4(part) {
+        Some(v4) => {
+          tail_groups.push((v4 / 65536L).to_int())
+          tail_groups.push((v4 % 65536L).to_int())
+        }
+        None => return None
+      }
+    } else {
+      match parse_group(part) {
+        Some(g) => tail_groups.push(g)
+        None => return None
+      }
+    }
+    i = i + 1
+  }
+  let fill = 8 - groups.length() - tail_groups.length()
+  if (dc >= 0 && fill < 1) || (dc < 0 && fill != 0) {
+    return None
+  }
+  let mut k = 0
+  while k < fill {
+    groups.push(0)
+    k = k + 1
+  }
+  i = 0
+  while i < tail_groups.length() {
+    groups.push(tail_groups[i])
+    i = i + 1
+  }
+  Some(groups)
+}
+
+fn parse_group(g : String) -> Option[Int] {
+  if g.length() == 0 || g.length() > 4 {
+    return None
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < g.length() {
+    let h = hex_val(g.code_unit_at(i))
+    if h < 0 {
+      return None
+    }
+    v = v * 16 + h
+    i = i + 1
+  }
+  Some(v)
+}
+
+/// True when `host` lies in `cidr` (`a.b.c.d/n` or `v6/n`).
+fn cidr_match(host : String, cidr : String) -> Bool {
+  let slash = cidr.index_of("/")
+  let net = cidr.slice(0, slash)
+  let bits = match parse_port_like(cidr.slice(slash + 1, cidr.length())) {
+    Some(b) => b
+    None => return false
+  }
+  match (parse_ipv4(host), parse_ipv4(net)) {
+    (Some(h), Some(n)) => {
+      if bits > 32 {
+        return false
+      }
+      let shift = 32 - bits
+      let mut div = 1L
+      let mut k = 0
+      while k < shift {
+        div = div * 2L
+        k = k + 1
+      }
+      return h / div == n / div
+    }
+    _ => ()
+  }
+  match (parse_ipv6(host), parse_ipv6(net)) {
+    (Some(h6), Some(n6)) => {
+      if bits > 128 {
+        return false
+      }
+      let mut left = bits
+      let mut i = 0
+      while i < 8 && left > 0 {
+        if left >= 16 {
+          if h6[i] != n6[i] {
+            return false
+          }
+          left = left - 16
+        } else {
+          let mut div = 1
+          let mut k = 0
+          while k < 16 - left {
+            div = div * 2
+            k = k + 1
+          }
+          return h6[i] / div == n6[i] / div
+        }
+        i = i + 1
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn parse_port_like(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 3 {
+    return None
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  Some(v)
+}
+
+/// curl's `NO_PROXY` match: `*` matches every host; otherwise a
+/// comma-separated list of host names (matching the name itself and its
+/// subdomains, a leading `.` ignored), IP literals (exact, IPv6 with or
+/// without brackets) and CIDR ranges (`10.0.0.0/8`, `fd00::/8`). Case is
+/// ignored and ports in entries are not supported (as in curl).
+pub fn no_proxy_matches(no_proxy : String, host : String) -> Bool {
+  let h = http::ascii_lower(host)
+  let entries = no_proxy.split(",")
+  let mut i = 0
+  while i < entries.length() {
+    let raw = http::ascii_lower(entries[i].trim())
+    if raw == "*" {
+      return true
+    }
+    let mut e = raw
+    if e.starts_with("[") && e.contains("]") {
+      e = e.slice(1, e.index_of("]")) + e.slice(e.index_of("]") + 1, e.length())
+    }
+    if e.starts_with(".") {
+      e = e.slice(1, e.length())
+    }
+    if e.length() > 0 {
+      if e.contains("/") {
+        if cidr_match(h, e) {
+          return true
+        }
+      } else if h == e {
+        return true
+      } else if h.length() > e.length() && h.ends_with("." + e) {
+        return true
+      }
+    }
+    i = i + 1
+  }
+  false
+}
+
+/// One proxy variable pair: the lowercase name wins when set at all; a set
+/// but empty value disables that variable's proxy (`Disabled`).
+enum EnvSetting {
+  Unset
+  Disabled
+  Value(String)
+}
+
+fn env_setting(env : (String) -> Option[String], lower : String, upper : String, upper_ok : Bool) -> EnvSetting {
+  let v = match env(lower) {
+    Some(x) => Some(x)
+    None => if upper_ok { env(upper) } else { None }
+  }
+  match v {
+    Some(x) => if trim_ows(x).length() == 0 { EnvSetting::Disabled } else { EnvSetting::Value(x) }
+    None => EnvSetting::Unset
+  }
+}
+
+/// The proxy for `target` given an environment lookup (pure; `send` passes
+/// `env_get`): the scheme-specific variable, else `all_proxy`; `None` when
+/// none is set, when the deciding variable is set but empty (curl: an empty
+/// value disables the proxy, without falling back to the other case or to
+/// `all_proxy`), or when `no_proxy` exempts the host. Like Go, uppercase
+/// `HTTP_PROXY` is ignored while `REQUEST_METHOD` is set (CGI "httpoxy").
+pub fn proxy_from_env_impl(target : Url, env : (String) -> Option[String]) -> Result[Option[Url], String] {
+  match env_setting(env, "no_proxy", "NO_PROXY", true) {
+    EnvSetting::Value(np) => if no_proxy_matches(np, target.host) { return Ok(None) }
+    _ => ()
+  }
+  let specific = if target.scheme == "https" {
+    env_setting(env, "https_proxy", "HTTPS_PROXY", true)
+  } else {
+    env_setting(env, "http_proxy", "HTTP_PROXY", !(env("REQUEST_METHOD") is Some(_)))
+  }
+  let chosen = match specific {
+    EnvSetting::Unset => env_setting(env, "all_proxy", "ALL_PROXY", true)
+    other => other
+  }
+  match chosen {
+    EnvSetting::Value(v) => Ok(Some(parse_proxy_url(v)?))
+    _ => Ok(None)
+  }
+}
