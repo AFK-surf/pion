@@ -696,7 +696,10 @@ PY
 #     produce byte-identical multi-member archives (CAS key isolation).
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-staticlib "$TMP_DIR/lib_a1.a" "$WS_DIR/big_a"
 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-obj "$TMP_DIR/big_a_single.o" "$WS_DIR/big_a"
-PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-staticlib "$TMP_DIR/lib_a2.a" "$WS_DIR/big_a"
+# `MallocPreScribble=1` makes Darwin's allocator fill fresh blocks with 0xaa,
+# so an archiver that leaks uninitialized index slack fails here every time
+# (harmless elsewhere).
+MallocPreScribble=1 PION_CACHE_DIR="$WS_CAS4" "$PIONC" build --jobs 1 --emit-staticlib "$TMP_DIR/lib_a2.a" "$WS_DIR/big_a"
 [ -s "$TMP_DIR/big_a_single.o" ] || fail "--emit-obj on big_a did not emit a single .o"
 python3 - "$TMP_DIR/lib_a1.a" "$TMP_DIR/lib_a2.a" <<'PY'
 import hashlib, sys
@@ -716,6 +719,32 @@ while pos + 60 <= len(b1):
         members += 1
     pos += 60 + size + (size & 1)
 assert members >= 2, f"expected multi-member split staticlib archive, got {members} members"
+# A BSD `__.SYMDEF*` index must not carry stray bytes: Apple's cctools archivers
+# pad its name table with uninitialized heap bytes, which pionc zeroes so the
+# archive is a pure function of its members (checked directly, not by luck).
+hdr = b1[8:68]
+name, pay = hdr[0:16].rstrip(b" "), 68
+if name.startswith(b"#1/"):
+    ext = int(name[3:])
+    name, pay = b1[68:68 + ext].rstrip(b"\0"), 68 + ext
+if name in (b"__.SYMDEF", b"__.SYMDEF SORTED", b"__.SYMDEF_64", b"__.SYMDEF_64 SORTED"):
+    w = 8 if name.startswith(b"__.SYMDEF_64") else 4
+    rd = lambda o: int.from_bytes(b1[o:o + w], "little")
+    end = 68 + int(hdr[48:58])
+    ents = rd(pay)
+    tab = pay + w + ents
+    ssz = rd(tab)
+    s0 = tab + w
+    used = bytearray(ssz)
+    for e in range(pay + w, tab, 2 * w):
+        j = rd(e)
+        while j < ssz:
+            used[j] = 1
+            if b1[s0 + j] == 0:
+                break
+            j += 1
+    stray = [i for i in range(s0, end) if (i - s0 >= ssz or not used[i - s0]) and b1[i] != 0]
+    assert not stray, f"__.SYMDEF index has {len(stray)} stray non-zero slack bytes at {stray[:8]}"
 PY
 
 # 6d. Warm cache + `PION_KEEP_NATIVE_SSA=1` must populate `ssa/*.ssa` and leave
