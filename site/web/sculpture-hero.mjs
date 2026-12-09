@@ -1056,13 +1056,6 @@ export async function mountSculptureBackdrop({
   const snapPasses = qs.has('snap') ? Math.min(36, Math.max(1, parseInt(qs.get('snap'), 10) || 12)) : 0;
   const TARGET_MAX_PASSES = snapPasses > 0 ? snapPasses : 12;
 
-  // Physics runtime loads while the GPU compiles the five programs below: first frame waits for
-  // whichever finishes last instead of one after the other.
-  const wasmLoad = loadPionWasm(wasmUrl).catch((err) => {
-    console.error('[pion-site] Failed to initialize Pion Wasm32 physics runtime:', err);
-    return null;
-  });
-
   const gl = canvas.getContext('webgl2', {
     antialias: false,
     alpha: false,
@@ -1072,6 +1065,13 @@ export async function mountSculptureBackdrop({
     powerPreference: 'high-performance',
   });
   if (!gl) { canvas.classList.add('is-live'); return { setTheme() {} }; }
+
+  // Physics runtime loads while the GPU compiles the five programs below: first frame waits for
+  // whichever finishes last instead of one after the other.
+  const wasmLoad = loadPionWasm(wasmUrl).catch((err) => {
+    console.error('[pion-site] Failed to initialize Pion Wasm32 physics runtime:', err);
+    return null;
+  });
 
   let wake = () => {};
 
