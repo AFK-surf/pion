@@ -238,6 +238,77 @@ assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
 PYEOF
 rm -f "$PKG1/out_pkg_bin" "$PKG1/out_pkg_bin.exe"
 
+# Single-member call inside virtual workspace must protect enclosing workspace pion.toml & pion.lock!
+printf '# lock sentinel\n' > "$WS/pion.lock"
+WS_TOML_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.toml")"
+WS_LOCK_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.lock")"
+for WS_PROT in "$WS/pion.toml" "$WS/pion.lock"; do
+  if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$WS_PROT" --json "$WS/pkg_a" > "$TMP/err_ws_parent.json" 2>&1; then
+    echo "FAIL: single-member -o overlapping enclosing workspace $WS_PROT unexpectedly succeeded" >&2
+    exit 1
+  fi
+  grep -q 'overlaps input' "$TMP/err_ws_parent.json"
+done
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.toml")" = "$WS_TOML_SHA" ]
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.lock")" = "$WS_LOCK_SHA" ]
+rm -f "$WS/pion.lock"
+
+# Native `[link.test] c_sources` must also be protected from `-o` overwrite!
+C_PKG="$TMP/c_link_pkg"
+mkdir -p "$C_PKG/src"
+cat > "$C_PKG/pion.toml" <<'EOF'
+[package]
+name = "c_link_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["helper.c"]
+EOF
+cat > "$C_PKG/helper.c" <<'EOF'
+#include <stdint.h>
+int64_t c_link_helper(void) { return 42; }
+EOF
+cat > "$C_PKG/src/lib.pion" <<'EOF'
+pub fn id(x : Int) -> Int { x }
+EOF
+cat > "$C_PKG/c_test.pion" <<'EOF'
+extern "C" fn c_link_helper() -> Int64 = "c_link_helper"
+test "c_helper" { debug_assert(c_link_helper() == 42L, "c_helper") }
+EOF
+C_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/helper.c")"
+if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$C_PKG/helper.c" --json "$C_PKG" > "$TMP/err_c_overlap.json" 2>&1; then
+  echo "FAIL: -o overlapping [link.test] c_sources unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q 'overlaps input' "$TMP/err_c_overlap.json"
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/helper.c")" = "$C_SHA_BEFORE" ]
+
+# Symlink + `..` OS path semantics (both directions):
+# `dir_a/sub -> dir_b/deep` means `dir_a/sub/../t.pion` resolves to `dir_b/t.pion`, NOT `dir_a/t.pion`!
+mkdir -p "$TMP/symdot_a" "$TMP/symdot_b/deep"
+ln -s "$TMP/symdot_b/deep" "$TMP/symdot_a/sub"
+cat > "$TMP/symdot_a/t.pion" <<'EOF'
+test "symdot_ok" { debug_assert(1 == 1, "ok") }
+EOF
+PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/symdot_a/sub/../t.pion" --json "$TMP/symdot_a/t.pion" > "$TMP/symdot_ok.json"
+python3 - "$TMP/symdot_ok.json" "$TMP/symdot_b/t.pion" <<'PYEOF'
+import json, os, subprocess, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+assert os.path.isfile(sys.argv[2]), f"expected output at OS-resolved path {sys.argv[2]}"
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+PYEOF
+rm -f "$TMP/symdot_b/t.pion"
+cat > "$TMP/symdot_b/real_b.pion" <<'EOF'
+test "symdot_b_ok" { debug_assert(2 == 2, "ok") }
+EOF
+B_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/symdot_b/real_b.pion")"
+if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/symdot_a/sub/../real_b.pion" --json "$TMP/symdot_b/real_b.pion" > "$TMP/err_symdot_rev.json" 2>&1; then
+  echo "FAIL: -o via symlink/.. colliding with dir_b input unexpectedly succeeded" >&2
+  exit 1
+fi
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/symdot_b/real_b.pion")" = "$B_SHA_BEFORE" ]
+
 # Bare .pion file with --no-run -o (direct overlap + symlinked parent alias overlap, native + wasm32)
 mkdir -p "$TMP/real_bare"
 BARE="$TMP/real_bare/bare_test.pion"
@@ -340,9 +411,10 @@ if "wasm_rt" in d:
         assert subprocess.run(["node", d["wasm_rt"], want, "2"]).returncode == 0
 PYEOF
 
-# Isolated pionc copy without runtime/pion_wasm_rt.mjs must omit `wasm_rt` from --json
+# Isolated pionc copy without runtime/pion_wasm_rt.mjs must omit `wasm_rt` from --json;
+# pointing PION_WASM_RT at a directory must also omit `wasm_rt`, while a symlink to a script works.
 ISO_WASM_DIR="$TMP/iso_wasm_bin"
-mkdir -p "$ISO_WASM_DIR"
+mkdir -p "$ISO_WASM_DIR" "$TMP/wasm_rt_dir"
 cp "$PIONC" "$ISO_WASM_DIR/pionc"
 chmod +x "$ISO_WASM_DIR/pionc"
 WASM_OUT_ISO="$TMP/pkg1_iso_test.wasm"
@@ -353,6 +425,20 @@ d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["no_run"] is True and d["target"] == "wasm32", d
 assert "wasm_rt" not in d, f"expected missing wasm_rt to be omitted, got: {d}"
 assert open(sys.argv[2], "rb").read(4) == b"\x00asm"
+PYEOF
+(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" PION_WASM_RT="$TMP/wasm_rt_dir" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_dir.json"
+python3 - "$TMP/wasm_norun_dir.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and "wasm_rt" not in d, f"directory must not be reported as wasm_rt: {d}"
+PYEOF
+printf '// fake rt\n' > "$TMP/fake_rt.mjs"
+ln -s "$TMP/fake_rt.mjs" "$TMP/fake_rt_link.mjs"
+(cd "$ISO_WASM_DIR" && PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS2" PION_WASM_RT="$TMP/fake_rt_link.mjs" "$ISO_WASM_DIR/pionc" test --target wasm32 --no-run -o "$WASM_OUT_ISO" --json "$PKG1") > "$TMP/wasm_norun_link.json"
+python3 - "$TMP/wasm_norun_link.json" "$TMP/fake_rt_link.mjs" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d.get("wasm_rt") == sys.argv[2], f"symlink to script should be accepted: {d}"
 PYEOF
 
 # ---------------------------------------------------------------------------
@@ -516,33 +602,61 @@ assert d["git_cache_dir"] == os.path.join(cas_leg, "git"), d
 assert d["registry_cache_dir"] != ext_reg and d["git_cache_dir"] != ext_git, d
 PYEOF
 PION_CACHE_DIR="$CAS_LEG" "$PIONC" cache clear --all --json > "$TMP/clear_leg.json"
-[ ! -L "$CAS_LEG/registry" ] && [ ! -e "$CAS_LEG/registry" ]
-[ ! -L "$CAS_LEG/git" ] && [ ! -e "$CAS_LEG/git" ]
+[ ! -L "$CAS_LEG/registry" ]
+[ ! -e "$CAS_LEG/registry" ]
+[ ! -L "$CAS_LEG/git" ]
+[ ! -e "$CAS_LEG/git" ]
 [ -f "$EXT_REG/sentinel.txt" ]
 [ -f "$EXT_GIT/sentinel.txt" ]
 
-# Shared custom `PION_GIT_CACHE_DIR` / `PION_REGISTRY_CACHE_DIR` with unrelated user files:
-# `cache clear --all` deletes Pion mirrors/checkouts while preserving non-Pion user files.
+# Shared custom `PION_GIT_CACHE_DIR` / `PION_REGISTRY_CACHE_DIR` with unrelated user files
+# BOTH at root AND inside generic subdir names (`checkouts/`, `repos/`, `<hash>.git.bak`):
+# `cache clear --all` deletes only Pion-owned entries while preserving all unrelated files,
+# and works natively even without external `rm`/`chmod` in PATH.
 SHARED_GIT="$TMP/shared_git"
 SHARED_REG="$TMP/shared_reg"
-mkdir -p "$SHARED_GIT/user_notes" "$SHARED_REG/user_notes"
+mkdir -p "$SHARED_GIT/user_notes" "$SHARED_GIT/checkouts/other_tool" "$SHARED_GIT/repos/user_repo" "$SHARED_REG/user_notes"
 printf 'user-git\n' > "$SHARED_GIT/user_notes/keep.txt"
+printf 'other-co\n' > "$SHARED_GIT/checkouts/other_tool/keep.txt"
+printf 'user-repo\n' > "$SHARED_GIT/repos/user_repo/keep.txt"
 printf 'user-reg\n' > "$SHARED_REG/user_notes/keep.txt"
+FAKE_BAK="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.git.bak"
+printf 'user-bak\n' > "$SHARED_REG/$FAKE_BAK"
 CAS_SH="$TMP/cas_shared_ovr"
 PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PION_REGISTRY_CACHE_DIR="$SHARED_REG" "$PIONC" fetch --json "$APP_GIT" > "$TMP/fetch_sh.json"
 PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PION_REGISTRY_CACHE_DIR="$SHARED_REG" "$PIONC" search --json --registry "file://$REG_REPO" gdep > "$TMP/search_sh.json"
-[ -d "$SHARED_GIT/checkouts" ]
+[ -d "$SHARED_GIT/checkouts/$DEP_REV" ]
 [ -n "$(find "$SHARED_REG" -maxdepth 1 -name '*.git' -print)" ]
-PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PION_REGISTRY_CACHE_DIR="$SHARED_REG" "$PIONC" cache clear --all --json > "$TMP/clear_sh.json"
-[ ! -e "$SHARED_GIT/checkouts" ]
+PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PION_REGISTRY_CACHE_DIR="$SHARED_REG" "$PIONC" cache clear --all --json > "$TMP/clear_sh.json"
+[ ! -e "$SHARED_GIT/checkouts/$DEP_REV" ]
 [ ! -e "$SHARED_GIT/repos-v2" ]
-[ -z "$(find "$SHARED_REG" -maxdepth 1 -name '*.git*' -print)" ]
+[ -z "$(find "$SHARED_REG" -maxdepth 1 -name '*.git' -print)" ]
 [ -f "$SHARED_GIT/user_notes/keep.txt" ]
+[ -f "$SHARED_GIT/checkouts/other_tool/keep.txt" ]
+[ -f "$SHARED_GIT/repos/user_repo/keep.txt" ]
 [ -f "$SHARED_REG/user_notes/keep.txt" ]
+[ -f "$SHARED_REG/$FAKE_BAK" ]
+
+# Cache clear failure must propagate non-zero (never falsely report ok:true when removal fails)
+if [ "$(id -u)" != "0" ]; then
+  RO_REG="$TMP/ro_reg"
+  CAS_RO="$TMP/cas_ro"
+  mkdir -p "$RO_REG/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.git" "$CAS_RO"
+  printf 'x\n' > "$RO_REG/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.git/HEAD"
+  chmod 555 "$RO_REG"
+  if PION_CACHE_DIR="$CAS_RO" PION_REGISTRY_CACHE_DIR="$RO_REG" "$PIONC" cache clear --all --json > "$TMP/clear_ro.json" 2>&1; then
+    chmod 755 "$RO_REG"
+    echo "FAIL: cache clear --all on read-only registry dir unexpectedly succeeded" >&2
+    exit 1
+  fi
+  chmod 755 "$RO_REG"
+  grep -q '"ok":false' "$TMP/clear_ro.json"
+fi
 
 # Symlinked `pins` dir must emit an explicit stderr warning AND never publish into shared `testbin/`/`testmeta/`:
 # - without `-o`: fail cleanly (cannot publish pinned CAS binary) with 0 shared testbin/testmeta files;
-# - with `-o`: stage privately, export executable to `-o`, and leave 0 shared testbin/testmeta files.
+# - with `-o`: stage privately, export executable to `-o`, and leave 0 shared testbin/testmeta files;
+# - partial multi-root failure with `-o`: must NOT print already-deleted `priv_obj` paths.
 CAS_SYMPINS="$TMP/cas_sympins"
 REAL_PINS="$TMP/real_pins"
 mkdir -p "$CAS_SYMPINS" "$REAL_PINS"
@@ -575,6 +689,15 @@ assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
 for b in ("testbin", "testmeta"):
     bd = os.path.join(cas, b)
     assert not os.path.exists(bd) or os.listdir(bd) == [], f"unexpected shared {b} files: {os.listdir(bd)}"
+PYEOF
+if PION_CACHE_DIR="$CAS_SYMPINS" "$PIONC" test --no-run -o "$TMP/sympins_partial_out" "$P_GOOD" "$P_BAD" > "$TMP/sympins_partial.out" 2> "$TMP/sympins_partial.err"; then
+  echo "FAIL: unpinned partial multi-root build unexpectedly succeeded" >&2
+  exit 1
+fi
+python3 - "$TMP/sympins_partial.out" <<'PYEOF'
+import sys
+txt = open(sys.argv[1]).read()
+assert "priv_obj" not in txt and "built good" not in txt, f"printed deleted priv_obj path: {txt!r}"
 PYEOF
 
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"

@@ -29525,6 +29525,80 @@ fn drv_format_test_norun_json(
 }
 
 ///|
+fn drv_canon_path_eq(a : String, b : String) -> Bool {
+  if c_cli_is_windows() != 0 {
+    drv_ascii_lower(a) == drv_ascii_lower(b)
+  } else {
+    a == b
+  }
+}
+
+///|
+fn drv_collect_link_spec_inputs(
+  pkg_dir : String,
+  spec : LinkSpec,
+  out : Array[String],
+) -> Unit {
+  let mut i = 0
+  while i < spec.c_sources.length() {
+    out.push(drv_resolve_pkg_path(pkg_dir, spec.c_sources[i]))
+    i = i + 1
+  }
+  i = 0
+  while i < spec.objects.length() {
+    out.push(drv_resolve_pkg_path(pkg_dir, spec.objects[i]))
+    i = i + 1
+  }
+}
+
+///|
+fn drv_collect_node_link_inputs(
+  node : PkgNodeInput,
+  active_target : String,
+  out : Array[String],
+) -> Unit {
+  let os = drv_target_os(active_target)
+  let plat = if os == "macos" {
+    node.link_macos
+  } else if os == "ios" {
+    node.link_ios
+  } else if os == "android" {
+    node.link_android
+  } else if os == "windows" {
+    node.link_windows
+  } else if os == "wasm" {
+    node.link_wasm
+  } else {
+    node.link_linux
+  }
+  drv_collect_link_spec_inputs(node.dir, node.link_common, out)
+  drv_collect_link_spec_inputs(node.dir, plat, out)
+  match node.link_targets.get(active_target) {
+    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, out)
+    None => ()
+  }
+  let plat_test = if os == "macos" {
+    node.link_test_macos
+  } else if os == "ios" {
+    node.link_test_ios
+  } else if os == "android" {
+    node.link_test_android
+  } else if os == "windows" {
+    node.link_test_windows
+  } else if os == "wasm" {
+    node.link_test_wasm
+  } else {
+    node.link_test_linux
+  }
+  drv_collect_link_spec_inputs(node.dir, node.link_test_common, out)
+  drv_collect_link_spec_inputs(node.dir, plat_test, out)
+  match node.link_test_targets.get(active_target) {
+    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, out)
+    None => ()
+  }
+}
+
+///|
 fn drv_check_test_norun_out_overlap(
   world : World,
   out_bin_arg : String,
@@ -29539,27 +29613,31 @@ fn drv_check_test_norun_out_overlap(
   } else {
     drv_linked_exe_path(active_target, out_bin_arg)
   }
-  let out_arg_canon = drv_canon_path_with_ancestor(world, out_bin_arg)
-  let out_dst_canon = drv_canon_path_with_ancestor(world, dst)
-  let out_arg_norm = drv_normalize_path(drv_abs_path(world, out_bin_arg))
-  let out_dst_norm = drv_normalize_path(drv_abs_path(world, dst))
+  let out_arg_canon = match drv_canon_out_path(world, out_bin_arg) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let out_dst_canon = match drv_canon_out_path(world, dst) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
   let mut i = 0
   while i < protected_inputs.length() {
     let inp = protected_inputs[i]
     if inp.length() > 0 {
-      let inp_canon = drv_canon_path_with_ancestor(world, inp)
-      let inp_norm = drv_normalize_path(drv_abs_path(world, inp))
-      if inp_canon == out_arg_canon ||
-        inp_canon == out_dst_canon ||
-        inp_norm == out_arg_norm ||
-        inp_norm == out_dst_norm {
-        return Err(
-          "output path `" +
-          out_bin_arg +
-          "` overlaps input file `" +
-          inp +
-          "`",
-        )
+      match drv_canon_out_path(world, inp) {
+        Ok(inp_canon) =>
+          if drv_canon_path_eq(inp_canon, out_arg_canon) ||
+            drv_canon_path_eq(inp_canon, out_dst_canon) {
+            return Err(
+              "output path `" +
+              out_bin_arg +
+              "` overlaps input file `" +
+              inp +
+              "`",
+            )
+          }
+        Err(_) => ()
       }
     }
     i = i + 1
@@ -34344,7 +34422,7 @@ fn drv_validate_test_pkg_filters(
 ///|
 fn drv_resolve_existing_wasm_rt(world : World) -> String {
   let p = drv_resolve_wasm_rt(world)
-  if p.length() > 0 && fs_exists(world, p) {
+  if p.length() > 0 && fs_exists(world, p) && !fs_is_dir(world, p) {
     p
   } else {
     ""
@@ -34501,6 +34579,14 @@ fn drv_run_tests_cmd(
         protected_inputs.push(drv_join_path(g.root_dir, "pion.lock"))
         match ws_loads[pgi] {
           Some(ws) => {
+            let mut mfi = 0
+            while mfi < ws.manifest_paths.length() {
+              protected_inputs.push(ws.manifest_paths[mfi])
+              mfi = mfi + 1
+            }
+            if ws.lock_path.length() > 0 {
+              protected_inputs.push(ws.lock_path)
+            }
             let mut pni = 0
             while pni < ws.nodes.length() {
               let nd = ws.nodes[pni]
@@ -34511,6 +34597,7 @@ fn drv_run_tests_cmd(
                 protected_inputs.push(nd.paths[ppi])
                 ppi = ppi + 1
               }
+              drv_collect_node_link_inputs(nd, active_target, protected_inputs)
               pni = pni + 1
             }
           }
@@ -34714,8 +34801,18 @@ fn drv_run_tests_cmd(
       }
       drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
       if had_prep_err {
-        if !as_json && built_bins.length() > 0 {
-          drv_print_test_norun_text(world, built_bins, total_deps_skipped, false)
+        if !as_json {
+          let live_bins : Array[DrvTestBuiltBin] = []
+          let mut lbi = 0
+          while lbi < built_bins.length() {
+            if fs_exists(world, built_bins[lbi].binary) {
+              live_bins.push(built_bins[lbi])
+            }
+            lbi = lbi + 1
+          }
+          if live_bins.length() > 0 {
+            drv_print_test_norun_text(world, live_bins, total_deps_skipped, false)
+          }
         }
         return 1
       }
@@ -41994,10 +42091,17 @@ fn drv_clear_dir_files(world : World, dir : String) -> DrvDirStats {
 }
 
 ///|
-fn drv_remove_cache_entry_nofollow(world : World, path : String) -> DrvDirStats {
+/// Native recursive removal without external subprocesses (`rm`/`chmod`):
+/// never follows symlinks, counts only files actually unlinked, and returns
+/// `(files_removed, bytes_removed, ok)` where `ok` is false if any removal
+/// failed or `path` still exists afterward.
+fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) {
   let ek = drv_lstat_kind(path)
-  if ek == 0 || ek < 0 {
-    return DrvDirStats::{ files: 0, bytes: 0L }
+  if ek == 0 {
+    return (0, 0L, true)
+  }
+  if ek < 0 {
+    return (0, 0L, false)
   }
   if ek == 3 {
     let mut removed = fs_remove(world, path)
@@ -42006,94 +42110,253 @@ fn drv_remove_cache_entry_nofollow(world : World, path : String) -> DrvDirStats 
       let _ = c_fs_rmdir(drv_cpath(p_loc))
       removed = drv_lstat_kind(path) == 0
     }
-    return DrvDirStats::{ files: if removed { 1 } else { 0 }, bytes: 0L }
+    return (if removed { 1 } else { 0 }, 0L, removed)
   }
   if ek == 1 {
     let sz = fs_size(world, path)
     let _ = fs_chmod(world, path, 438)
     if fs_remove(world, path) {
-      return DrvDirStats::{ files: 1, bytes: if sz > 0L { sz } else { 0L } }
+      return (1, if sz > 0L { sz } else { 0L }, true)
     }
-    return DrvDirStats::{ files: 0, bytes: 0L }
+    return (0, 0L, false)
   }
   if ek == 2 {
-    let st = drv_dir_stats(world, path)
-    drv_rm_rf(world, path)
-    return st
+    let _ = fs_chmod(world, path, 448)
+    let entries = fs_list_dir(world, path)
+    let mut files = 0
+    let mut bytes = 0L
+    let mut ok = true
+    let mut i = 0
+    while i < entries.length() {
+      let (cf, cb, cok) = drv_rm_rf_native_checked(world, drv_join_path(path, entries[i]))
+      files = files + cf
+      bytes = bytes + cb
+      if !cok {
+        ok = false
+      }
+      i = i + 1
+    }
+    let dir_local = path
+    let _ = c_fs_rmdir(drv_cpath(dir_local))
+    if drv_lstat_kind(path) != 0 {
+      ok = false
+    }
+    return (files, bytes, ok)
   }
-  DrvDirStats::{ files: 0, bytes: 0L }
+  (0, 0L, false)
+}
+
+///|
+fn drv_is_pion_registry_entry(e : String) -> Bool {
+  if e.length() < 68 || !drv_is_lower_hex_slice(e, 0, 64) || slice_str(e, 64, 68) != ".git" {
+    return false
+  }
+  let rest = slice_str(e, 68, e.length())
+  rest.length() == 0 ||
+  rest == ".replace.flock" ||
+  rest == ".replace.lock" ||
+  drv_starts_with(rest, ".tmp.")
+}
+
+///|
+fn drv_is_pion_git_repo_entry(e : String) -> Bool {
+  if e.length() < 68 || !drv_is_lower_hex_slice(e, 0, 64) || slice_str(e, 64, 68) != ".git" {
+    return false
+  }
+  let rest = slice_str(e, 68, e.length())
+  rest.length() == 0 ||
+  rest == ".flock" ||
+  rest == ".lock" ||
+  drv_starts_with(rest, ".tmp.")
+}
+
+///|
+fn drv_is_pion_git_checkout_entry(e : String) -> Bool {
+  let hlen = if e.length() >= 64 && drv_is_lower_hex_slice(e, 0, 64) {
+    64
+  } else if e.length() >= 40 && drv_is_lower_hex_slice(e, 0, 40) {
+    40
+  } else {
+    0
+  }
+  if hlen == 0 {
+    return false
+  }
+  let rest = slice_str(e, hlen, e.length())
+  rest.length() == 0 ||
+  rest == ".ro" ||
+  rest == ".flock" ||
+  rest == ".lock" ||
+  drv_starts_with(rest, ".tmp.")
+}
+
+///|
+fn drv_is_pion_git_pin_entry(e : String) -> Bool {
+  drv_ends_with(e, ".pin") || drv_ends_with(e, ".pin.lock")
+}
+
+///|
+fn drv_is_pion_git_trash_entry(e : String) -> Bool {
+  e == ".gc.lock" || drv_starts_with(e, ".pion_ws.") || drv_starts_with(e, ".reaping.")
+}
+
+///|
+fn drv_clear_filtered_subdir(
+  world : World,
+  dir : String,
+  matcher : (String) -> Bool,
+) -> (Int, Int64, Bool) {
+  let dk = drv_lstat_kind(dir)
+  if dk == 0 {
+    return (0, 0L, true)
+  }
+  if dk < 0 {
+    return (0, 0L, false)
+  }
+  if dk == 3 {
+    return drv_rm_rf_native_checked(world, dir)
+  }
+  if dk != 2 {
+    return (0, 0L, true)
+  }
+  let entries = fs_list_dir(world, dir)
+  let mut files = 0
+  let mut bytes = 0L
+  let mut ok = true
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if matcher(e) {
+      let (cf, cb, cok) = drv_rm_rf_native_checked(world, drv_join_path(dir, e))
+      files = files + cf
+      bytes = bytes + cb
+      if !cok {
+        ok = false
+      }
+    }
+    i = i + 1
+  }
+  let d_loc = dir
+  let _ = c_fs_rmdir(drv_cpath(d_loc))
+  (files, bytes, ok)
 }
 
 ///|
 /// Clears Pion-owned git cache entries under `git_root` without following a
-/// root symlink or deleting unrelated user files in a shared directory.
-fn drv_clear_git_cache_root(world : World, git_root : String) -> DrvDirStats {
+/// root symlink or deleting unrelated user files/subdirs in a shared directory.
+fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, Bool) {
   let gk = drv_lstat_kind(git_root)
-  if gk == 0 || gk < 0 {
-    return DrvDirStats::{ files: 0, bytes: 0L }
+  if gk == 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
+  }
+  if gk < 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, false)
   }
   if gk == 3 {
-    return drv_remove_cache_entry_nofollow(world, git_root)
+    let (f, b, ok) = drv_rm_rf_native_checked(world, git_root)
+    return (DrvDirStats::{ files: f, bytes: b }, ok)
   }
   if gk != 2 {
-    return DrvDirStats::{ files: 0, bytes: 0L }
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
   }
-  let owned : Array[String] = [
-    "repos",
-    "repos-v2",
-    "checkouts",
-    "sparse",
-    "pins",
-    "pins.flock",
-    "trash",
-  ]
   let mut files = 0
   let mut bytes = 0L
-  let mut i = 0
-  while i < owned.length() {
-    let st = drv_remove_cache_entry_nofollow(world, drv_join_path(git_root, owned[i]))
-    files = files + st.files
-    bytes = bytes + st.bytes
-    i = i + 1
+  let mut ok = true
+  let (f1, b1, ok1) = drv_clear_filtered_subdir(
+    world,
+    drv_join_path(git_root, "repos"),
+    drv_is_pion_git_repo_entry,
+  )
+  files = files + f1
+  bytes = bytes + b1
+  if !ok1 {
+    ok = false
+  }
+  let (f2, b2, ok2) = drv_clear_filtered_subdir(
+    world,
+    drv_join_path(git_root, "repos-v2"),
+    drv_is_pion_git_repo_entry,
+  )
+  files = files + f2
+  bytes = bytes + b2
+  if !ok2 {
+    ok = false
+  }
+  let (f3, b3, ok3) = drv_clear_filtered_subdir(
+    world,
+    drv_join_path(git_root, "checkouts"),
+    drv_is_pion_git_checkout_entry,
+  )
+  files = files + f3
+  bytes = bytes + b3
+  if !ok3 {
+    ok = false
+  }
+  let (f4, b4, ok4) = drv_clear_filtered_subdir(
+    world,
+    drv_join_path(git_root, "sparse"),
+    drv_is_pion_git_checkout_entry,
+  )
+  files = files + f4
+  bytes = bytes + b4
+  if !ok4 {
+    ok = false
+  }
+  let (f5, b5, ok5) = drv_clear_filtered_subdir(
+    world,
+    drv_join_path(git_root, "pins"),
+    drv_is_pion_git_pin_entry,
+  )
+  files = files + f5
+  bytes = bytes + b5
+  if !ok5 {
+    ok = false
+  }
+  let (f6, b6, ok6) = drv_clear_filtered_subdir(
+    world,
+    drv_join_path(git_root, "trash"),
+    drv_is_pion_git_trash_entry,
+  )
+  files = files + f6
+  bytes = bytes + b6
+  if !ok6 {
+    ok = false
+  }
+  let pf = drv_join_path(git_root, "pins.flock")
+  let pfk = drv_lstat_kind(pf)
+  if pfk == 1 || pfk == 3 {
+    let (fp, bp, okp) = drv_rm_rf_native_checked(world, pf)
+    files = files + fp
+    bytes = bytes + bp
+    if !okp {
+      ok = false
+    }
   }
   let g_loc = git_root
   let _ = c_fs_rmdir(drv_cpath(g_loc))
-  DrvDirStats::{ files: files, bytes: bytes }
+  (DrvDirStats::{ files: files, bytes: bytes }, ok)
 }
 
 ///|
-/// Clears Pion-owned registry mirror entries (`<64-hex>.git*`) under `reg_root`
-/// without following a root symlink or deleting unrelated user files in a
-/// shared directory.
-fn drv_clear_registry_cache_root(world : World, reg_root : String) -> DrvDirStats {
+/// Clears Pion-owned registry mirror entries under `reg_root` without following
+/// a root symlink or deleting unrelated user files in a shared directory.
+fn drv_clear_registry_cache_root(world : World, reg_root : String) -> (DrvDirStats, Bool) {
   let rk = drv_lstat_kind(reg_root)
-  if rk == 0 || rk < 0 {
-    return DrvDirStats::{ files: 0, bytes: 0L }
+  if rk == 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
+  }
+  if rk < 0 {
+    return (DrvDirStats::{ files: 0, bytes: 0L }, false)
   }
   if rk == 3 {
-    return drv_remove_cache_entry_nofollow(world, reg_root)
+    let (f, b, ok) = drv_rm_rf_native_checked(world, reg_root)
+    return (DrvDirStats::{ files: f, bytes: b }, ok)
   }
   if rk != 2 {
-    return DrvDirStats::{ files: 0, bytes: 0L }
+    return (DrvDirStats::{ files: 0, bytes: 0L }, true)
   }
-  let entries = fs_list_dir(world, reg_root)
-  let mut files = 0
-  let mut bytes = 0L
-  let mut i = 0
-  while i < entries.length() {
-    let e = entries[i]
-    if e.length() >= 68 &&
-      drv_is_lower_hex_slice(e, 0, 64) &&
-      slice_str(e, 64, 68) == ".git" {
-      let st = drv_remove_cache_entry_nofollow(world, drv_join_path(reg_root, e))
-      files = files + st.files
-      bytes = bytes + st.bytes
-    }
-    i = i + 1
-  }
-  let r_loc = reg_root
-  let _ = c_fs_rmdir(drv_cpath(r_loc))
-  DrvDirStats::{ files: files, bytes: bytes }
+  let (files, bytes, ok) = drv_clear_filtered_subdir(world, reg_root, drv_is_pion_registry_entry)
+  (DrvDirStats::{ files: files, bytes: bytes }, ok)
 }
 
 ///|
@@ -42181,13 +42444,21 @@ fn drv_cache_clear_impl(
   c_fs_unlock(lk)
   if clear_all {
     let git_root = drv_git_cache_root_raw(world)
-    let sg = drv_clear_git_cache_root(world, git_root)
+    let (sg, git_ok) = drv_clear_git_cache_root(world, git_root)
     removed_files = removed_files + sg.files
     removed_bytes = removed_bytes + sg.bytes
     let reg_root = drv_registry_cache_root(world)
-    let sr = drv_clear_registry_cache_root(world, reg_root)
+    let (sr, reg_ok) = drv_clear_registry_cache_root(world, reg_root)
     removed_files = removed_files + sr.files
     removed_bytes = removed_bytes + sr.bytes
+    if !git_ok || !reg_ok {
+      let failed_dir = if !git_ok { git_root } else { reg_root }
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "failed to remove one or more cache entries under " + failed_dir,
+      )
+    }
   }
   if as_json {
     let sb = StringBuilder()
@@ -45595,23 +45866,6 @@ fn drv_main_dispatch(world : World) -> Int {
           as_json,
           "no target specified and no pion.toml in current directory",
         )
-      }
-    }
-    if out_bin_arg.length() > 0 {
-      let out_canon = drv_canon_path_with_ancestor(world, out_bin_arg)
-      let out_norm = drv_normalize_path(drv_abs_path(world, out_bin_arg))
-      let mut oti = 0
-      while oti < targets.length() {
-        let t_canon = drv_canon_path_with_ancestor(world, targets[oti])
-        let t_norm = drv_normalize_path(drv_abs_path(world, targets[oti]))
-        if t_canon == out_canon || t_norm == out_norm {
-          return drv_cmd_fail(
-            world,
-            as_json,
-            "output path `" + out_bin_arg + "` overlaps input target `" + targets[oti] + "`",
-          )
-        }
-        oti = oti + 1
       }
     }
     let no_deps = !explicit_deps
