@@ -421,6 +421,10 @@ void     pion_simd_i8_mv(void *out, int32_t out_off, void *w, int32_t w_is_bytes
                          float x_scale, int32_t rows, int32_t cols);
 float    pion_simd_f32(int32_t op, void *dst, int32_t d_off, void *a, int32_t a_off,
                        void *b, int32_t b_off, float alpha, int32_t len);
+int32_t  pion_simd_strip_line4(void *loc, void *acc, void *lines, int32_t line_off,
+                               float tile_left_x, float tile_top_y);
+void     pion_simd_strip_flush16(void *loc, void *out, int32_t out_off, void *acc,
+                                 int32_t even_odd, int32_t aliasing, int32_t reset_loc);
 
 #ifdef PION_PROF
 #include "pion_prof.h"

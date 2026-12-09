@@ -945,4 +945,213 @@ else
   echo "SKIP: node not found; skipped Wasm32 runtime checks"
 fi
 
-echo "=== W1-B RGBA8 E2E ALL PASSED ==="
+echo "=== 5. 4-row sparse-strip SIMD primitives (3-way bit-exact parity + OOB) ==="
+cat > "$TMP_DIR/strip4_parity.pion" <<'EOF'
+fn f32_hash(h : UInt, v : Float) -> UInt {
+  let bits = if v != v { 0x7FC00000U } else { v.reinterpret_as_uint() }
+  (h ^ bits) * 16777619U
+}
+
+fn u8_hash(h : UInt, b : Byte) -> UInt {
+  (h ^ b.to_int().reinterpret_as_uint()) * 16777619U
+}
+
+fn main(world : World) -> Unit {
+  let loc : FixedArray[Float] = FixedArray::make(16, 0.0f)
+  let acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
+  let lines : FixedArray[Float] = FixedArray::make(12, 0.0f)
+  let out : FixedArray[Byte] = FixedArray::make(32, (0xA5).to_byte())
+  let empty_f : FixedArray[Float] = FixedArray::make(0, 0.0f)
+  let mut h : UInt = 2166136261U
+
+  // 1. Horizontal lines (no-op, dir == 0)
+  lines[0] = 0.0f; lines[1] = 1.5f; lines[2] = 4.0f; lines[3] = 1.5f
+  if simd_strip_line4(loc, acc, lines, 0, 0.0f, 0.0f) != 0 { panic("horiz dir") }
+  lines[1] = -0.0f; lines[3] = 0.0f
+  if simd_strip_line4(loc, acc, lines, 0, 0.0f, 0.0f) != 0 { panic("neg zero horiz dir") }
+
+  // 2. Exact integer-column vertical lines (0.0f * Inf = NaN -> vmax_precise 式 B)
+  let vxs : Array[Float] = [0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 1.375f, -2.5f, 6.25f]
+  let mut vi = 0
+  while vi < vxs.length() {
+    let x = vxs[vi]
+    let off = (vi % 3) * 4
+    lines[off + 0] = x
+    lines[off + 1] = if (vi % 2) == 0 { 0.25f } else { 3.75f }
+    lines[off + 2] = x
+    lines[off + 3] = if (vi % 2) == 0 { 3.75f } else { 0.25f }
+    let d = simd_strip_line4(loc, acc, lines, off, 0.0f, 0.0f)
+    let want_d = if (vi % 2) == 0 { -1 } else { 1 }
+    if d != want_d { panic("vert dir") }
+    h = (h ^ d.reinterpret_as_uint()) * 16777619U
+    let mut k = 0
+    while k < 16 {
+      if loc[k] != loc[k] { panic("vertical line produced NaN in loc") }
+      h = f32_hash(h, loc[k])
+      k = k + 1
+    }
+    k = 0
+    while k < 4 {
+      if acc[k] != acc[k] { panic("vertical line produced NaN in acc") }
+      h = f32_hash(h, acc[k])
+      k = k + 1
+    }
+    vi = vi + 1
+  }
+
+  // 3. 200 pseudo-random lines + non-zero tile offsets
+  let mut seed : UInt = 0x51A7F010U
+  let mut step = 0
+  while step < 200 {
+    let mut k = 0
+    while k < 4 {
+      seed = seed ^ (seed << 13)
+      seed = seed ^ (seed >> 17)
+      seed = seed ^ (seed << 5)
+      let rv = (seed % 1000U).reinterpret_as_int() - 300
+      lines[k] = rv.to_float() * 0.01f
+      k = k + 1
+    }
+    let tx = ((step % 7) - 3).to_float()
+    let ty = (((step / 7) % 7) - 3).to_float()
+    let d = simd_strip_line4(loc, acc, lines, 0, tx, ty)
+    h = (h ^ d.reinterpret_as_uint()) * 16777619U
+    step = step + 1
+  }
+  let mut k = 0
+  while k < 16 { h = f32_hash(h, loc[k]); k = k + 1 }
+  k = 0
+  while k < 4 { h = f32_hash(h, acc[k]); k = k + 1 }
+
+  // 4. Aliasing: loc == acc and lines == loc
+  let alias_arr : FixedArray[Float] = FixedArray::make(16, 0.0f)
+  k = 0
+  while k < 16 { alias_arr[k] = (k % 5).to_float() * 0.75f; k = k + 1 }
+  let ad = simd_strip_line4(alias_arr, alias_arr, alias_arr, 4, 0.0f, 0.0f)
+  h = (h ^ ad.reinterpret_as_uint()) * 16777619U
+  k = 0
+  while k < 16 { h = f32_hash(h, alias_arr[k]); k = k + 1 }
+
+  // 5. Flush16 across extreme floats, even_odd, aliasing, reset_loc, out_off, and loc==acc
+  let pos_inf = 1.0f / 0.0f
+  let neg_inf = -1.0f / 0.0f
+  let qnan = 0.0f / 0.0f
+  let ext : FixedArray[Float] = [
+    0.0f, -0.0f, 0.5f, -0.5f,
+    1.0f, -1.0f, 1.5f, -1.5f,
+    2.5f, -2.5f, 8388607.5f, -8388607.5f,
+    8388608.0f, pos_inf, neg_inf, qnan
+  ]
+  let racc : FixedArray[Float] = [0.25f, -0.5f, 1.0f, -0.0f]
+  let aliasings : Array[Int] = [-1, 0, 1, 128, 255, 256]
+  let mut eo_i = 0
+  while eo_i < 2 {
+    let eo = eo_i != 0
+    let mut ai = 0
+    while ai < aliasings.length() {
+      let mut rl_i = 0
+      while rl_i < 2 {
+        let rl = rl_i != 0
+        let fl : FixedArray[Float] = FixedArray::make(16, 0.0f)
+        k = 0
+        while k < 16 { fl[k] = ext[k]; k = k + 1 }
+        let acc_arg = if rl { racc } else { empty_f }
+        simd_strip_flush16(fl, out, 3, acc_arg, eo, aliasings[ai], rl)
+        k = 0
+        while k < 32 { h = u8_hash(h, out[k]); k = k + 1 }
+        k = 0
+        while k < 16 { h = f32_hash(h, fl[k]); k = k + 1 }
+        rl_i = rl_i + 1
+      }
+      ai = ai + 1
+    }
+    eo_i = eo_i + 1
+  }
+
+  // Flush16 with loc == acc and reset_loc == true
+  simd_strip_flush16(alias_arr, out, 0, alias_arr, true, -1, true)
+  k = 0
+  while k < 16 { h = u8_hash(h, out[k]); h = f32_hash(h, alias_arr[k]); k = k + 1 }
+
+  io_println(world, "STRIP4_HASH=" + h.to_string())
+}
+EOF
+
+PION_CACHE_DIR="$TMP_DIR/cas_strip_simd" "$PIONC" build --release -o "$TMP_DIR/strip4_simd" "$TMP_DIR/strip4_parity.pion"
+PION_RT_SIMD_LIB=0 PION_CACHE_DIR="$TMP_DIR/cas_strip_scalar" "$PIONC" build --release -o "$TMP_DIR/strip4_scalar" "$TMP_DIR/strip4_parity.pion"
+"$PIONC" build --target wasm32 --release -o "$TMP_DIR/strip4_wasm.wasm" "$TMP_DIR/strip4_parity.pion"
+
+STRIP_SIMD_OUT="$("$TMP_DIR/strip4_simd")"
+STRIP_SCALAR_OUT="$("$TMP_DIR/strip4_scalar")"
+echo "Native SIMD:   $STRIP_SIMD_OUT"
+echo "Native Scalar: $STRIP_SCALAR_OUT"
+[ "$STRIP_SIMD_OUT" = "$STRIP_SCALAR_OUT" ] || { echo "FAIL: strip4 Native SIMD != Native Scalar!" >&2; exit 1; }
+case "$STRIP_SIMD_OUT" in
+  STRIP4_HASH=*) ;;
+  *) echo "FAIL: unexpected strip4 output: $STRIP_SIMD_OUT" >&2; exit 1 ;;
+esac
+
+if command -v nm >/dev/null 2>&1; then
+  if ! nm "$TMP_DIR/cas_strip_simd/obj/"*.o 2>/dev/null | grep -Eq ' U _?pion_simd_strip_line4$'; then
+    echo "FAIL: default build did not leave pion_simd_strip_line4 external for libpionrt_simd.a" >&2
+    exit 1
+  fi
+  if ! nm "$TMP_DIR/cas_strip_scalar/obj/"*.o 2>/dev/null | grep -Eq ' [Tt] _?pion_simd_strip_line4$'; then
+    echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_strip_line4 fallback" >&2
+    exit 1
+  fi
+  echo "PASS: strip4 Native symbol external-vs-scalar fallback routing verified"
+fi
+
+if command -v node >/dev/null 2>&1; then
+  STRIP_WASM_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/strip4_wasm.wasm")"
+  echo "Wasm32 SIMD:   $STRIP_WASM_OUT"
+  [ "$STRIP_WASM_OUT" = "$STRIP_SIMD_OUT" ] || { echo "FAIL: strip4 Wasm32 != Native SIMD!" >&2; exit 1; }
+  echo "PASS: strip4 3-way bit-exact parity (Native SIMD == Native Scalar == Wasm32 +simd128)"
+fi
+
+# Standalone 0-import Wasm32 probe for strip4 (validates wasm-opt --enable-simd --disable-relaxed-simd)
+cat > "$TMP_DIR/strip4_0imp.pion" <<'EOF'
+pub extern "C" fn run_strip(mode : Int) -> Int {
+  let loc : FixedArray[Float] = FixedArray::make(if mode == 1 { 15 } else { 16 }, 0.0f)
+  let acc : FixedArray[Float] = FixedArray::make(if mode == 2 { 3 } else { 4 }, 0.0f)
+  let acc_fl : FixedArray[Float] = if mode == 4 || mode == 6 { FixedArray::make(3, 0.0f) } else { acc }
+  let lines : FixedArray[Float] = [1.0f, 0.25f, 1.0f, 3.75f]
+  let out : FixedArray[Byte] = FixedArray::make(16, (0).to_byte())
+  let line_off = if mode == 3 { 1 } else { 0 }
+  let out_off = if mode == 5 { 1 } else { 0 }
+  let d = simd_strip_line4(loc, acc, lines, line_off, 0.0f, 0.0f)
+  simd_strip_flush16(loc, out, out_off, acc_fl, false, -1, mode != 6)
+  d + out[4].to_int() * 1000 + out[5].to_int()
+}
+EOF
+"$PIONC" build --target wasm32 --no-main --wasm-trap-panic --release -o "$TMP_DIR/strip4_0imp.wasm" "$TMP_DIR/strip4_0imp.pion"
+if [ -n "$WASM_OPT_BIN" ]; then
+  "$WASM_OPT_BIN" -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-simd --disable-relaxed-simd "$TMP_DIR/strip4_0imp.wasm" -o "$TMP_DIR/strip4_0imp_opt.wasm"
+  echo "PASS: strip4 wasm-opt --enable-simd --disable-relaxed-simd -Oz"
+fi
+if command -v node >/dev/null 2>&1; then
+  node - "$TMP_DIR/strip4_0imp.wasm" "$TMP_DIR/strip4_0imp_opt.wasm" <<'NODE_STRIP_EOF'
+const fs = require('fs');
+for (const p of process.argv.slice(2)) {
+  if (!fs.existsSync(p)) continue;
+  const bytes = fs.readFileSync(p);
+  const mod = new WebAssembly.Module(bytes);
+  const imps = WebAssembly.Module.imports(mod);
+  if (imps.length !== 0) throw new Error(p + ': expected 0 imports, got ' + JSON.stringify(imps));
+  const inst = new WebAssembly.Instance(mod, {});
+  const r0 = inst.exports.run_strip(0);
+  if (r0 !== 191254) throw new Error(p + ': run_strip(0) expected 191254, got ' + r0);
+  const r6 = inst.exports.run_strip(6);
+  if (r6 !== 191254) throw new Error(p + ': run_strip(6) expected 191254, got ' + r6);
+  for (const m of [1, 2, 3, 4, 5]) {
+    let trapped = false;
+    try { inst.exports.run_strip(m); } catch (e) { trapped = true; }
+    if (!trapped) throw new Error(p + ': run_strip(' + m + ') did not trap OOB!');
+  }
+}
+console.log('PASS: strip4_0imp.wasm (+ wasm-opt) 0-import, ok(0,6)=191254, traps OOB(1..5)');
+NODE_STRIP_EOF
+fi
+
+echo "=== W1-B RGBA8 + STRIP4 E2E ALL PASSED ==="

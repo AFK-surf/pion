@@ -21669,6 +21669,8 @@ struct WasmBuiltinUses {
   mut simd_over_rgba8 : Bool
   mut simd_over_solid_mask_rgba8 : Bool
   mut simd_over_mask_rgba8 : Bool
+  mut simd_strip_line4 : Bool
+  mut simd_strip_flush16 : Bool
   mut err : String
 }
 
@@ -22285,6 +22287,16 @@ fn wasm_record_ext_call_sym(
     } else if sym == "pion_simd_over_mask_rgba8" {
       if !custom_imports.contains(sym) {
         u.simd_over_mask_rgba8 = true
+        skip_imp = true
+      }
+    } else if sym == "pion_simd_strip_line4" {
+      if !custom_imports.contains(sym) {
+        u.simd_strip_line4 = true
+        skip_imp = true
+      }
+    } else if sym == "pion_simd_strip_flush16" {
+      if !custom_imports.contains(sym) {
+        u.simd_strip_flush16 = true
         skip_imp = true
       }
     }
@@ -22914,6 +22926,8 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     simd_over_rgba8: false,
     simd_over_solid_mask_rgba8: false,
     simd_over_mask_rgba8: false,
+    simd_strip_line4: false,
+    simd_strip_flush16: false,
     err: "",
   }
   let ind_call_arg_tys : Array[Array[Int]] = []
@@ -23304,6 +23318,10 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
                 u.simd_over_solid_mask_rgba8 = true
               } else if sym == "pion_simd_over_mask_rgba8" {
                 u.simd_over_mask_rgba8 = true
+              } else if sym == "pion_simd_strip_line4" {
+                u.simd_strip_line4 = true
+              } else if sym == "pion_simd_strip_flush16" {
+                u.simd_strip_flush16 = true
               }
             }
         }
@@ -23539,6 +23557,9 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   let uses_simd_over_rgba8 = u.simd_over_rgba8
   let uses_simd_over_solid_mask_rgba8 = u.simd_over_solid_mask_rgba8
   let uses_simd_over_mask_rgba8 = u.simd_over_mask_rgba8
+  let uses_simd_strip_line4 = u.simd_strip_line4
+  let uses_simd_strip_flush16 = u.simd_strip_flush16
+  let uses_strip_any = uses_simd_strip_line4 || uses_simd_strip_flush16
   let uses_rgba8_any = uses_simd_fill_rgba8 ||
     uses_simd_over_solid_rgba8 ||
     uses_simd_over_rgba8 ||
@@ -23743,7 +23764,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
       )
     }
   }
-  if uses_arr_set || uses_arr_pop || uses_rgba8_any || uses_simd_fill_rgba8_bytes {
+  if uses_arr_set || uses_arr_pop || uses_rgba8_any || uses_simd_fill_rgba8_bytes || uses_strip_any {
     if trap_panic && !internal_def_set.contains("pion_panic_oob") && !custom_imports.contains("pion_panic_oob") {
       uses_trap_panic_oob = true
     } else if !internal_def_set.contains("pion_panic_oob") {
@@ -24685,6 +24706,29 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I32, WASM_TY_I64, WASM_TY_I32, WASM_TY_I64, WASM_TY_I32, WASM_TY_I32], WASM_TY_VOID))
     def_func_names.push("pion_simd_over_mask_rgba8")
   }
+  let mut strip_slice_internal_idx = -1
+  if uses_strip_any {
+    let sidx = num_imports + internal_sig_idxs.length()
+    strip_slice_internal_idx = sidx
+    ctx.internal_map.set("__pion_strip_slice", sidx)
+    ctx.internal_ret_tys.set("__pion_strip_slice", WASM_TY_I32)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_I32))
+    def_func_names.push("__pion_strip_slice")
+  }
+  if uses_simd_strip_line4 {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_simd_strip_line4", idx)
+    ctx.internal_ret_tys.set("pion_simd_strip_line4", WASM_TY_I32)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I64, WASM_TY_I32, WASM_TY_F32, WASM_TY_F32], WASM_TY_I32))
+    def_func_names.push("pion_simd_strip_line4")
+  }
+  if uses_simd_strip_flush16 {
+    let idx = num_imports + internal_sig_idxs.length()
+    ctx.internal_map.set("pion_simd_strip_flush16", idx)
+    ctx.internal_ret_tys.set("pion_simd_strip_flush16", WASM_TY_VOID)
+    internal_sig_idxs.push(wasm_intern_sig(ctx, [WASM_TY_I64, WASM_TY_I64, WASM_TY_I32, WASM_TY_I64, WASM_TY_I32, WASM_TY_I32, WASM_TY_I32], WASM_TY_VOID))
+    def_func_names.push("pion_simd_strip_flush16")
+  }
   let mut plugin_alloc_internal_idx = -1
   if emit_plugin_alloc {
     let idx = num_imports + internal_sig_idxs.length()
@@ -25212,7 +25256,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     )
   }
   let mut arr_panic_oob_idx = -1
-  if uses_arr_set || uses_arr_pop || uses_rgba8_any || uses_simd_fill_rgba8_bytes {
+  if uses_arr_set || uses_arr_pop || uses_rgba8_any || uses_simd_fill_rgba8_bytes || uses_strip_any {
     let raw_oob_idx = if trap_panic_oob_internal_idx >= 0 {
       trap_panic_oob_internal_idx
     } else {
@@ -25543,6 +25587,15 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
   } else if uses_simd_fill_rgba8_bytes {
     code_bodies.push(wasm_build_rgba8_slice_body(arr_panic_oob_idx, true))
     code_bodies.push(wasm_build_simd_fill_rgba8_body(rgba8_bytes_slice_internal_idx))
+  }
+  if uses_strip_any {
+    code_bodies.push(wasm_build_strip_slice_body(arr_panic_oob_idx))
+    if uses_simd_strip_line4 {
+      code_bodies.push(wasm_build_simd_strip_line4_body(strip_slice_internal_idx))
+    }
+    if uses_simd_strip_flush16 {
+      code_bodies.push(wasm_build_simd_strip_flush16_body(strip_slice_internal_idx))
+    }
   }
   if emit_plugin_alloc {
     let raw_pa_idx = match ctx.internal_map.get("pion_ptr_alloc") {
