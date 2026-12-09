@@ -132,13 +132,67 @@ test "TlsConfig default and ALPN validation" {
     Ok(_) => debug_assert(false, "256-byte proto accepted")
     Err(_) => ()
   }
+  // Exact RFC 7301 wire-length boundary: 255 * (1 + 255) + (1 + 254) = 65535 OK,
+  // 256 * (1 + 255) = 65536 rejected both in Pion and in the C ABI.
+  let p255_sb = StringBuilder()
+  let mut k = 0
+  while k < 255 {
+    p255_sb.write_string("a")
+    k = k + 1
+  }
+  let p255 = p255_sb.to_string()
+  let p254 = p255.slice(0, 254)
+  let ok_list : Array[String] = []
+  let mut m = 0
+  while m < 255 {
+    ok_list.push(p255)
+    m = m + 1
+  }
+  ok_list.push(p254)
+  match encode_alpn_csv(ok_list) {
+    Ok(csv) => debug_assert(csv.length() == 255 * 256 + 254, "exact 65535 wire ALPN csv len")
+    Err(e) => debug_assert(false, "exact 65535 wire ALPN rejected: " + e)
+  }
+  let bad_list : Array[String] = []
+  m = 0
+  while m < 256 {
+    bad_list.push(p255)
+    m = m + 1
+  }
+  match encode_alpn_csv(bad_list) {
+    Ok(_) => debug_assert(false, "65536-byte wire ALPN accepted")
+    Err(e) => debug_assert(e.contains("65535"), "65536 err: " + e)
+  }
+  // Direct C ABI check: oversized > 65535-byte ALPN CSV must fail before any socket/DNS work.
+  let big_csv_sb = StringBuilder()
+  m = 0
+  while m < 256 {
+    if m > 0 {
+      big_csv_sb.write_string(",")
+    }
+    big_csv_sb.write_string(p255)
+    m = m + 1
+  }
+  let big_csv = big_csv_sb.to_string()
+  let out_fd = ptr_alloc(8L)
+  let err_buf = ptr_alloc(512L)
+  ptr_write_i32(err_buf, 0L, 0)
+  let bad_h = c_tls_connect_ex("127.0.0.1".as_cstr(), 443, 1, 1000, big_csv.as_cstr(), out_fd, err_buf, 512)
+  let c_err = cstr_to_str(err_buf)
+  ptr_free(out_fd)
+  ptr_free(err_buf)
+  debug_assert(ptr_is_null(bad_h), "C ABI accepted 65536-byte ALPN list")
+  debug_assert(c_err.contains("65535"), "C ABI 65536 err: " + c_err)
 }
 
 test "TlsReadResult variants and HTTP framing helper" {
   debug_assert(TlsReadResult::Eof != TlsReadResult::Timeout, "eof != timeout")
+  debug_assert(TlsReadResult::Woken != TlsReadResult::Timeout, "woken != timeout")
+  debug_assert(TlsReadResult::Woken != TlsReadResult::Eof, "woken != eof")
   debug_assert(TlsReadResult::Error("a") == TlsReadResult::Error("a"), "error eq")
   debug_assert(TlsTextReadResult::Data("hi") == TlsTextReadResult::Data("hi"), "text data eq")
   debug_assert(TlsTextReadResult::Timeout != TlsTextReadResult::Eof, "text timeout != eof")
+  debug_assert(TlsTextReadResult::Woken != TlsTextReadResult::Timeout, "text woken != timeout")
   let cl_head = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"
   let cl_f = tls_inspect_http_framing(cl_head)
   debug_assert(cl_f.0 == cl_head.length() + 42 && cl_f.1 == cl_head.length(), "content-length framing")
@@ -183,9 +237,21 @@ test "closed TLS handles report closed and guard queries" {
     host: "",
     closed: AtomicInt::new(0),
     write_timeout_ms: AtomicInt::new(0),
+    wake_token: 0L,
   }
   debug_assert(tls_is_closed(c), "null handle is closed")
   debug_assert(tls_protocol(c) == "" && tls_cipher(c) == "" && tls_alpn(c) == "", "closed queries empty")
+  let waker = tls_waker(c)
+  // Compile-time and runtime check that `TlsWaker` is `Send` (`Channel[T]` requires `T : Send`).
+  let ch : Channel[TlsWaker] = Channel::new(1)
+  debug_assert(ch.send(waker), "Channel::send(TlsWaker)")
+  match ch.try_recv() {
+    Ok(Some(w2)) => {
+      debug_assert(w2 == waker && w2.token == 0L, "closed waker token must be 0")
+      debug_assert(c_tls_wake_token(w2.token) == -1, "wake on token 0 must fail")
+    }
+    _ => debug_assert(false, "missing TlsWaker from Channel")
+  }
   let l = TlsListener::{ handle: ptr_null(), fd: -1, port: 0, closed: AtomicInt::new(0) }
   debug_assert(tls_listener_is_closed(l), "null listener is closed")
 }

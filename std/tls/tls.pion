@@ -84,6 +84,8 @@ extern "C" fn c_tls_read_ex(
   err_buf : Ptr,
   err_cap : Int,
 ) -> Int = "pion_tls_read_ex"
+extern "C" fn c_tls_wake_token_of(h : Ptr) -> Int64 = "pion_tls_wake_token_of"
+extern "C" fn c_tls_wake_token(token : Int64) -> Int = "pion_tls_wake_token"
 extern "C" fn c_tls_close(h : Ptr) -> Unit = "pion_tls_close"
 extern "C" fn c_tls_listen(
   host : Ptr,
@@ -150,6 +152,8 @@ pub enum TlsReadResult {
   Eof
   /// Read timed out (connection remains usable for subsequent reads).
   Timeout
+  /// Read was woken by `tls_waker_wake` / `tls_wake` (connection remains usable).
+  Woken
   /// TLS or transport error with diagnostic message.
   Error(String)
 }
@@ -163,19 +167,42 @@ pub enum TlsTextReadResult {
   Eof
   /// Read timed out (connection remains usable for subsequent reads).
   Timeout
+  /// Read was woken by `tls_waker_wake` / `tls_wake` (connection remains usable).
+  Woken
   /// TLS or transport error with diagnostic message.
   Error(String)
 }
 
 /// An established TLS session over a TCP socket. `host` is the name a client
 /// connected to, or on the server side the SNI name the client sent (`""` when
-/// it sent none, e.g. for an IP literal). Closing via `tls_close` is idempotent.
+/// it sent none, e.g. for an IP literal).
+///
+/// Single-owner I/O contract: `TlsConn` is intentionally non-`Send` (its raw
+/// backend handle stays on one owner thread, or is uniquely transferred once
+/// via `move conn` into `spawn`). Do not call `tls_read*`, `tls_write*`,
+/// `tls_set_timeout`, or `tls_close` concurrently on the same connection. To
+/// unblock a pending `tls_read*` from another thread (e.g. for full-duplex
+/// writes or graceful shutdown), obtain a `Send` `TlsWaker` via
+/// `tls_waker(conn)` (which preserves `conn`'s unique ownership for `move`) and
+/// call `tls_waker_wake(w, waker)`. Closing via `tls_close` is idempotent and
+/// synchronizes with concurrent `tls_waker_wake`.
 pub struct TlsConn {
   handle : Ptr
   pub fd : Int
   pub host : String
   closed : AtomicInt
   write_timeout_ms : AtomicInt
+  wake_token : Int64
+}
+
+/// Cross-thread (`Send`) wakeup handle for a `TlsConn`, backed by a
+/// generation-tagged token. Calling `tls_waker_wake` interrupts a blocked (or
+/// upcoming) `tls_read*` with `Woken` without closing or corrupting the TLS
+/// connection, and safely returns `false` once `tls_close` has begun (no manual
+/// close needed, UAF-free and ABA-free even when racing with `tls_close`).
+#derive(Eq)
+pub struct TlsWaker {
+  token : Int64
 }
 
 /// A listening TLS server socket. `port` is the bound port (the ephemeral one
@@ -199,13 +226,15 @@ pub fn tls_listener_is_closed(listener : TlsListener) -> Bool {
 
 /// Validates and encodes an ALPN protocol list into the comma-separated C ABI
 /// wire string. Rejects empty names, names > 255 bytes, non-ASCII bytes,
-/// commas, and NUL bytes so protocol IDs are byte-identical across every
-/// platform TLS backend (including Java/Android `SSLParameters`).
+/// commas, NUL bytes, and lists whose RFC 7301 wire length (`sum(1 + len)`)
+/// exceeds 65,535 bytes so protocol IDs are identical across every platform
+/// TLS backend (OpenSSL, Apple Network.framework, Windows Schannel, Android).
 fn encode_alpn_csv(alpn : Array[String]) -> Result[String, String] {
   if alpn.length() == 0 {
     return Ok("")
   }
   let sb = StringBuilder()
+  let mut total_wire = 0
   let mut i = 0
   while i < alpn.length() {
     let p = alpn[i]
@@ -220,6 +249,10 @@ fn encode_alpn_csv(alpn : Array[String]) -> Result[String, String] {
         return Err("invalid ALPN protocol `" + p + "` (must be ASCII without `,` or NUL)")
       }
       j = j + 1
+    }
+    total_wire = total_wire + 1 + plen
+    if total_wire > 65535 {
+      return Err("invalid ALPN protocol list (total wire length exceeds 65535 bytes)")
     }
     if i > 0 {
       sb.write_string(",")
@@ -323,6 +356,7 @@ pub fn tls_connect_with(
     host: host,
     closed: AtomicInt::new(0),
     write_timeout_ms: AtomicInt::new(0),
+    wake_token: c_tls_wake_token_of(h),
   }
   if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0 {
     match tls_set_timeout(w, conn, cfg.read_timeout_ms, cfg.write_timeout_ms) {
@@ -398,6 +432,7 @@ pub fn tls_wrap_fd(
     host: host,
     closed: AtomicInt::new(0),
     write_timeout_ms: AtomicInt::new(0),
+    wake_token: c_tls_wake_token_of(h),
   })
 }
 
@@ -668,8 +703,8 @@ pub fn tls_write_imm_bytes_view(
 }
 
 /// Reads up to `max_bytes` decrypted bytes, distinguishing `Data`, `Eof`,
-/// `Timeout`, and `Error`. `timeout_ms`: `> 0` per-call ms, `0` uses the
-/// connection default read timeout, `< 0` blocks indefinitely.
+/// `Timeout`, `Woken`, and `Error`. `timeout_ms`: `> 0` per-call ms, `0` uses
+/// the connection default read timeout, `< 0` blocks indefinitely.
 pub fn tls_read_bytes_result(
   w : World,
   conn : TlsConn,
@@ -702,13 +737,17 @@ pub fn tls_read_bytes_result(
     ptr_free(err_buf)
     return TlsReadResult::Timeout
   }
+  if n == -3 {
+    ptr_free(err_buf)
+    return TlsReadResult::Woken
+  }
   let msg = cstr_to_str(err_buf)
   ptr_free(err_buf)
   TlsReadResult::Error(if msg.length() > 0 { msg } else { "TLS read failed" })
 }
 
 /// Reads up to `max_bytes` decrypted bytes as a `String`, distinguishing
-/// `Data`, `Eof`, `Timeout`, and `Error`.
+/// `Data`, `Eof`, `Timeout`, `Woken`, and `Error`.
 pub fn tls_read_result(
   w : World,
   conn : TlsConn,
@@ -719,11 +758,38 @@ pub fn tls_read_result(
     TlsReadResult::Data(b) => TlsTextReadResult::Data(b.to_string())
     TlsReadResult::Eof => TlsTextReadResult::Eof
     TlsReadResult::Timeout => TlsTextReadResult::Timeout
+    TlsReadResult::Woken => TlsTextReadResult::Woken
     TlsReadResult::Error(e) => TlsTextReadResult::Error(e)
   }
 }
 
-/// Reads up to `max_bytes` decrypted bytes; returns an empty `Bytes` on EOF, timeout, or error.
+/// Returns a `Send` `TlsWaker` bound to `conn` so another thread can wake a
+/// blocked (or upcoming) `tls_read*` via `tls_waker_wake`. Preserves `conn`'s
+/// unique ownership so `conn` may still be moved into a worker thread via
+/// `spawn(..., move conn)`.
+pub fn tls_waker(conn : TlsConn) -> TlsWaker {
+  TlsWaker::{ token: conn.wake_token }
+}
+
+/// Wakes a blocked (or upcoming) `tls_read*` on the connection associated with
+/// `waker`, causing it to return `Woken` while leaving the TLS session intact
+/// and reusable. Safe to call from any thread and synchronized against
+/// `tls_close`. Returns `true` if signaled, `false` if already closed or on OS
+/// error. Does not interrupt `tls_write*`.
+pub fn tls_waker_wake(w : World, waker : TlsWaker) -> Bool {
+  let _ = w
+  if waker.token <= 0L {
+    return false
+  }
+  c_tls_wake_token(waker.token) == 0
+}
+
+/// Convenience wrapper for `tls_waker_wake(w, tls_waker(conn))`.
+pub fn tls_wake(w : World, conn : TlsConn) -> Bool {
+  tls_waker_wake(w, TlsWaker::{ token: conn.wake_token })
+}
+
+/// Reads up to `max_bytes` decrypted bytes; returns an empty `Bytes` on EOF, timeout, wake, or error.
 pub fn tls_read_bytes(w : World, conn : TlsConn, max_bytes : Int) -> Bytes {
   if max_bytes <= 0 {
     return Bytes::new(0)
@@ -734,7 +800,7 @@ pub fn tls_read_bytes(w : World, conn : TlsConn, max_bytes : Int) -> Bytes {
   }
 }
 
-/// Reads up to `max_bytes` decrypted bytes as a `String`; `""` at end of stream, timeout, or error.
+/// Reads up to `max_bytes` decrypted bytes as a `String`; `""` at end of stream, timeout, wake, or error.
 pub fn tls_read(w : World, conn : TlsConn, max_bytes : Int) -> String {
   let b = tls_read_bytes(w, conn, max_bytes)
   if b.length() == 0 {
@@ -745,6 +811,8 @@ pub fn tls_read(w : World, conn : TlsConn, max_bytes : Int) -> String {
 }
 
 /// Closes the TLS session and underlying socket (idempotent).
+/// Synchronizes with any concurrent `tls_waker_wake` before freeing the
+/// backend handle.
 pub fn tls_close(w : World, conn : TlsConn) -> Unit {
   let _ = w
   if conn.closed.fetch_add(1) == 0 && !ptr_is_null(conn.handle) {
@@ -1008,6 +1076,7 @@ fn tls_read_http_raw(w : World, conn : TlsConn, is_request : Bool) -> Result[Str
       TlsTextReadResult::Data(s) => s
       TlsTextReadResult::Eof => break
       TlsTextReadResult::Timeout => return Err("TLS read timed out")
+      TlsTextReadResult::Woken => return Err("TLS read woken")
       TlsTextReadResult::Error(e) => return Err(e)
     }
     sb.write_string(chunk)
@@ -1222,6 +1291,7 @@ pub fn tls_accept(w : World, listener : TlsListener) -> Result[TlsConn, String] 
     host: host,
     closed: AtomicInt::new(0),
     write_timeout_ms: AtomicInt::new(0),
+    wake_token: c_tls_wake_token_of(h),
   })
 }
 

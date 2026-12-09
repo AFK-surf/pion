@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tls_abi.h"
+#include "tls_wake_reg.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -19,6 +20,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -26,6 +30,10 @@ typedef struct {
   SSL *ssl;
   SSL_CTX *ctx;
   int fd;
+  int wake_r;
+  int wake_w;
+  int wake_pending;
+  int64_t wake_token;
   int owns_ctx;
   int owns_fd;
   int eof;
@@ -140,29 +148,167 @@ static int set_nonblocking(int fd, int on, int *saved_flags) {
   return 0;
 }
 
-static int wait_fd_deadline(int fd, short events, int64_t deadline_ms) {
+static int init_wake_fds(int *out_r, int *out_w) {
+  *out_r = -1;
+  *out_w = -1;
+#ifdef __linux__
+  int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (efd < 0) {
+    return -1;
+  }
+  *out_r = efd;
+  *out_w = efd;
+  return 0;
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  int p[2];
+  if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
+    return -1;
+  }
+  *out_r = p[0];
+  *out_w = p[1];
+  return 0;
+#else
+  int p[2];
+  if (pipe(p) != 0) {
+    return -1;
+  }
+  for (int i = 0; i < 2; i++) {
+    (void)fcntl(p[i], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(p[i], F_GETFL, 0);
+    if (fl < 0 || fcntl(p[i], F_SETFL, fl | O_NONBLOCK) < 0) {
+      close(p[0]);
+      close(p[1]);
+      return -1;
+    }
+  }
+  *out_r = p[0];
+  *out_w = p[1];
+  return 0;
+#endif
+}
+
+static void close_wake_fds(int r, int w) {
+  if (r >= 0) {
+    close(r);
+  }
+  if (w >= 0 && w != r) {
+    close(w);
+  }
+}
+
+static int signal_wake_fd(int w) {
+  if (w < 0) {
+    return -1;
+  }
+#ifdef __linux__
+  uint64_t one = 1;
+  for (;;) {
+    ssize_t n = write(w, &one, sizeof(one));
+    if (n == (ssize_t)sizeof(one)) {
+      return 0;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return 0;
+    }
+    return -1;
+  }
+#else
+  uint8_t b = 1;
+  for (;;) {
+    ssize_t n = write(w, &b, 1);
+    if (n == 1) {
+      return 0;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return 0;
+    }
+    return -1;
+  }
+#endif
+}
+
+static void drain_wake_fd(int r) {
+  if (r < 0) {
+    return;
+  }
+#ifdef __linux__
+  uint64_t val = 0;
+  while (read(r, &val, sizeof(val)) < 0 && errno == EINTR) {
+  }
+#else
+  uint8_t buf[64];
+  for (;;) {
+    ssize_t n = read(r, buf, sizeof(buf));
+    if (n > 0) {
+      continue;
+    }
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+#endif
+}
+
+/* Returns > 0 if fd is ready, 0 on timeout, -3 if wake_r was signaled and a
+ * pending wake flag was consumed, or -1 on poll error. */
+static int wait_fd_deadline_wake(
+    int fd, short events, int wake_r, int *wake_pending, int64_t deadline_ms) {
   for (;;) {
     int rem = -1;
     if (deadline_ms > 0) {
       int64_t diff = deadline_ms - now_ms();
       if (diff <= 0) {
+        if (wake_r >= 0 && wake_pending &&
+            __atomic_exchange_n(wake_pending, 0, __ATOMIC_SEQ_CST)) {
+          drain_wake_fd(wake_r);
+          return -3;
+        }
         return 0;
       }
       rem = (diff > 2147483647LL) ? 2147483647 : (int)diff;
     }
-    struct pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = events;
-    pfd.revents = 0;
-    int pr = poll(&pfd, 1, rem);
+    struct pollfd pfds[2];
+    pfds[0].fd = fd;
+    pfds[0].events = events;
+    pfds[0].revents = 0;
+    nfds_t nfds = 1;
+    if (wake_r >= 0) {
+      pfds[1].fd = wake_r;
+      pfds[1].events = POLLIN;
+      pfds[1].revents = 0;
+      nfds = 2;
+    }
+    int pr = poll(pfds, nfds, rem);
     if (pr < 0) {
       if (errno == EINTR) {
         continue;
       }
       return -1;
     }
+    if (pr > 0 && wake_r >= 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+      drain_wake_fd(wake_r);
+      if (!wake_pending || __atomic_exchange_n(wake_pending, 0, __ATOMIC_SEQ_CST)) {
+        return -3;
+      }
+      /* Stale wake fd byte from a wake already consumed at read entry. */
+      if (pfds[0].revents != 0) {
+        return 1;
+      }
+      continue;
+    }
     return pr;
   }
+}
+
+static int wait_fd_deadline(int fd, short events, int64_t deadline_ms) {
+  return wait_fd_deadline_wake(fd, events, -1, NULL, deadline_ms);
 }
 
 static int encode_alpn_wire(
@@ -192,6 +338,10 @@ static int encode_alpn_wire(
       }
     }
     total += 1 + len;
+    if (total > 65535) {
+      set_err(err_buf, err_cap, "invalid ALPN protocol list (total wire length exceeds 65535 bytes)");
+      return -1;
+    }
     if (!comma) {
       break;
     }
@@ -456,9 +606,24 @@ static void *openssl_client_handshake(
 
   PionTlsConn *c = (PionTlsConn *)calloc(1, sizeof(PionTlsConn));
   if (!c) {
+    if (saved_fl >= 0) {
+      (void)fcntl(fd, F_SETFL, saved_fl);
+    }
     SSL_free(ssl);
     SSL_CTX_free(ctx);
     set_err(err_buf, err_cap, "out of memory");
+    return NULL;
+  }
+  c->wake_r = -1;
+  c->wake_w = -1;
+  if (init_wake_fds(&c->wake_r, &c->wake_w) != 0) {
+    if (saved_fl >= 0) {
+      (void)fcntl(fd, F_SETFL, saved_fl);
+    }
+    free(c);
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    set_err(err_buf, err_cap, "TLS wake setup failed: %s", strerror(errno));
     return NULL;
   }
   c->ssl = ssl;
@@ -466,6 +631,18 @@ static void *openssl_client_handshake(
   c->fd = fd;
   c->owns_ctx = 1;
   c->owns_fd = 1;
+  c->wake_token = pion_tls_wake_reg_add(c);
+  if (c->wake_token == 0) {
+    if (saved_fl >= 0) {
+      (void)fcntl(fd, F_SETFL, saved_fl);
+    }
+    close_wake_fds(c->wake_r, c->wake_w);
+    free(c);
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    set_err(err_buf, err_cap, "out of memory");
+    return NULL;
+  }
   return c;
 }
 
@@ -485,6 +662,14 @@ void *pion_tls_connect_ex(
   if (!host || !host[0] || port < 1 || port > 65535) {
     set_err(err_buf, err_cap, "connect to %s:%d failed: invalid host or port", host ? host : "", (int)port);
     return NULL;
+  }
+  if (alpn_csv && alpn_csv[0]) {
+    uint8_t *probe_wire = NULL;
+    size_t probe_len = 0;
+    if (encode_alpn_wire(alpn_csv, &probe_wire, &probe_len, err_buf, err_cap) != 0) {
+      return NULL;
+    }
+    free(probe_wire);
   }
 
   char port_str[16];
@@ -772,6 +957,10 @@ int32_t pion_tls_read_ex(
   if (c->eof) {
     return 0;
   }
+  if (__atomic_exchange_n(&c->wake_pending, 0, __ATOMIC_SEQ_CST)) {
+    drain_wake_fd(c->wake_r);
+    return -3;
+  }
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
   int64_t deadline = eff > 0 ? now_ms() + eff : 0;
 
@@ -788,8 +977,15 @@ int32_t pion_tls_read_ex(
       return 0;
     }
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
-      int pr = wait_fd_deadline(
-          c->fd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, deadline);
+      int pr = wait_fd_deadline_wake(
+          c->fd,
+          ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN,
+          c->wake_r,
+          &c->wake_pending,
+          deadline);
+      if (pr == -3) {
+        return -3;
+      }
       if (pr == 0) {
         return -2;
       }
@@ -820,7 +1016,24 @@ int32_t pion_tls_read_ex(
 
 int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
   int32_t n = pion_tls_read_ex(h, buf, max_bytes, 0, NULL, 0);
-  return (n == -2) ? -1 : n;
+  return (n == -2 || n == -3) ? -1 : n;
+}
+
+int32_t pion_tls_wake(void *h) {
+  if (!h) {
+    return -1;
+  }
+  PionTlsConn *c = (PionTlsConn *)h;
+  __atomic_store_n(&c->wake_pending, 1, __ATOMIC_SEQ_CST);
+  return signal_wake_fd(c->wake_w);
+}
+
+int64_t pion_tls_wake_token_of(void *h) {
+  return h ? ((PionTlsConn *)h)->wake_token : 0;
+}
+
+int32_t pion_tls_wake_token(int64_t token) {
+  return pion_tls_wake_reg_signal(token);
 }
 
 void pion_tls_close(void *h) {
@@ -828,6 +1041,8 @@ void pion_tls_close(void *h) {
     return;
   }
   PionTlsConn *c = (PionTlsConn *)h;
+  pion_tls_wake_reg_remove(c->wake_token);
+  c->wake_token = 0;
   if (c->ssl) {
     SSL_shutdown(c->ssl);
     SSL_free(c->ssl);
@@ -836,6 +1051,9 @@ void pion_tls_close(void *h) {
     SSL_CTX_free(c->ctx);
   }
   drain_openssl_errors(NULL, 0);
+  close_wake_fds(c->wake_r, c->wake_w);
+  c->wake_r = -1;
+  c->wake_w = -1;
   if (c->owns_fd && c->fd >= 0) {
     close(c->fd);
   }
@@ -1079,11 +1297,29 @@ void *pion_tls_accept(
     set_err(err_buf, err_cap, "out of memory");
     return NULL;
   }
+  c->wake_r = -1;
+  c->wake_w = -1;
+  if (init_wake_fds(&c->wake_r, &c->wake_w) != 0) {
+    free(c);
+    SSL_free(ssl);
+    close(cfd);
+    set_err(err_buf, err_cap, "TLS wake setup failed: %s", strerror(errno));
+    return NULL;
+  }
   c->ssl = ssl;
   c->ctx = l->ctx;
   c->fd = cfd;
   c->owns_ctx = 0;
   c->owns_fd = 1;
+  c->wake_token = pion_tls_wake_reg_add(c);
+  if (c->wake_token == 0) {
+    close_wake_fds(c->wake_r, c->wake_w);
+    free(c);
+    SSL_free(ssl);
+    close(cfd);
+    set_err(err_buf, err_cap, "out of memory");
+    return NULL;
+  }
   if (out_fd) {
     *out_fd = cfd;
   }
