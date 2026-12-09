@@ -1890,6 +1890,8 @@ emitins(Ins i, EF *e)
 		break;
 
 	case Oswap:
+		if (!isreg(i.arg[0]) || !isreg(i.arg[1]))
+			die("amd64: invalid Oswap operand");
 		if (isfp) {
 			emitcopy(TMP(XMM15), i.arg[0], i.cls, e);
 			emitcopy(i.arg[0], i.arg[1], i.cls, e);

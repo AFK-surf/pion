@@ -691,6 +691,8 @@ emitins(Ins i, E *e)
 			emitcopy(i.to, TMP(RSP), Kl, e);
 		break;
 	case Oswap:
+		if (!isreg(i.arg[0]) || !isreg(i.arg[1]))
+			die("amd64: invalid Oswap operand");
 		if (KBASE(i.cls) == 0)
 			goto Table;
 		/* for floats, there is no swap instruction

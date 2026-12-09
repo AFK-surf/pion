@@ -342,15 +342,38 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		}
 		emitf(omap[o].fmt, i, fn, f);
 		break;
+	case Oswap:
+		if (!isreg(i->arg[0]) || !isreg(i->arg[1]))
+			die("rv64: invalid Oswap operand");
+		goto Table;
 	case Ocopy:
 		if (req(i->to, i->arg[0]))
 			break;
 		if (rtype(i->to) == RSlot) {
 			switch (rtype(i->arg[0])) {
-			case RSlot:
-			case RCon:
-				die("unimplemented");
+			case RSlot: {
+				int fk = KWIDE(i->cls) ? Kd : Ks;
+				Ins ld = {Oload, fk, TMP(FT11), {i->arg[0], R}};
+				Ins st = {KWIDE(i->cls) ? Ostored : Ostores, Kw, R, {TMP(FT11), i->to}};
+				emitins(&ld, fn, f);
+				emitins(&st, fn, f);
 				break;
+			}
+			case RCon: {
+				int ik = KWIDE(i->cls) ? Kl : Kw;
+				int64_t off = slot(i->to, fn);
+				loadcon(&fn->con[i->arg[0].val], T6, ik, f);
+				if (off >= -2048 && off <= 2047) {
+					fprintf(f, "\ts%c t6, %"PRId64"(fp)\n",
+						KWIDE(i->cls) ? 'd' : 'w', off);
+				} else {
+					Ins st = {KWIDE(i->cls) ? Ostored : Ostores, Kw, R, {TMP(FT11), i->to}};
+					fprintf(f, "\tfmv.%c.x ft11, t6\n",
+						KWIDE(i->cls) ? 'd' : 'w');
+					emitins(&st, fn, f);
+				}
+				break;
+			}
 			default:
 				assert(isreg(i->arg[0]));
 				i->arg[1] = i->to;
@@ -361,6 +384,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				case Ks: i->op = Ostores; break;
 				case Kd: i->op = Ostored; break;
 				}
+				i->cls = Kw;
 				fixmem(&i->arg[1], fn, f);
 				goto Table;
 			}
