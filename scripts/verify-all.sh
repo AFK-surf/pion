@@ -504,6 +504,7 @@ sh "$ROOT_DIR/tests/e2e/p117_qbe_counted_loop_unroll/run_e2e.sh" "$PIONC2"
 # Wave H-2 Track H5: ARM64 far conditional branches (> +-1MB) + QBE rega cold-call seeding + cold-block layout.
 sh "$ROOT_DIR/tests/e2e/p90_qbe_far_branch_rega/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p87_st_frozen_rc/run_e2e.sh" "$PIONC2"
+sh "$ROOT_DIR/tests/e2e/mt_inline_rc/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/diag_wasm_size/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/pionc_docs/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/diag_compile/run_e2e.sh" "$PIONC2"

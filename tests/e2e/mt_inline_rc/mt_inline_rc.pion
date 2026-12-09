@@ -1,0 +1,178 @@
+pub struct Rec {
+  pub id : Int
+  pub name : String
+  pub tag0 : String
+  pub tag1 : String
+}
+
+let g_shared : Array[Rec] = []
+
+fn mk(i : Int) -> Rec {
+  Rec::{ id: i, name: "rec_" + i.to_string(), tag0: "t" + (i % 7).to_string(), tag1: "u" + (i % 5).to_string() }
+}
+
+fn mk_all(base : Int, n : Int) -> Array[Rec] {
+  let out : Array[Rec] = []
+  let mut i = 0
+  while i < n {
+    out.push(mk(base + i))
+    i = i + 1
+  }
+  out
+}
+
+// Hot loop over thread-owned (or, once captured by a spawn, frozen) records.
+fn churn(items : Array[Rec], rounds : Int) -> Int {
+  let mut acc = 0
+  let mut best = items[0]
+  let mut r = 0
+  while r < rounds {
+    let mut i = 0
+    while i < items.length() {
+      let it = items[i]
+      if it.id % 3 == r % 3 {
+        best = it
+      }
+      let t = if (i + r) % 2 == 0 { it.tag0 } else { it.tag1 }
+      acc = (acc + it.name.length() + t.length() + best.id) % 1000000007
+      i = i + 1
+    }
+    r = r + 1
+  }
+  acc
+}
+
+// Same loop over a frozen ImmArray shared between threads (atomic shared_rc in MT).
+fn churn_imm(items : ImmArray[Rec], rounds : Int) -> Int {
+  let mut acc = 0
+  let mut best = items[0]
+  let mut r = 0
+  while r < rounds {
+    let mut i = 0
+    while i < items.length() {
+      let it = items[i]
+      if it.id % 3 == r % 3 {
+        best = it
+      }
+      let t = if (i + r) % 2 == 0 { it.tag0 } else { it.tag1 }
+      acc = (acc + it.name.length() + t.length() + best.id) % 1000000007
+      i = i + 1
+    }
+    r = r + 1
+  }
+  acc
+}
+
+// Frozen globals: atomic shared_rc in MT, plain shared_rc in ST.
+fn read_shared(rounds : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < rounds {
+    let it = g_shared[i % g_shared.length()]
+    let t = if i % 2 == 0 { it.tag0 } else { it.tag1 }
+    acc = acc + it.id + it.name.length() + t.length()
+    i = i + 1
+  }
+  acc
+}
+
+// The prologue of this function runs single-threaded; the scope at k == 1
+// enters MT halfway through, after which its expanded sites keep running.
+fn mid_enter(w : World, items : Array[Rec]) -> Int {
+  let total = AtomicInt::new(0)
+  let mut acc = 0
+  let mut k = 0
+  while k < 4 {
+    let mut i = 0
+    while i < items.length() {
+      let it = items[i]
+      let t = it.tag0
+      acc = (acc + it.id + t.length() + read_shared(3)) % 1000000007
+      i = i + 1
+    }
+    if k == 1 {
+      let mine = ImmArray::from_array(mk_all(5000, 32))
+      scope(w, fn(s : Scope) -> Unit {
+        let mut j = 0
+        while j < 4 {
+          let seed = j
+          spawn(s, fn() -> Unit {
+            let own = mk_all(seed * 100, 64)
+            let v = churn(own, 40) + churn_imm(mine, 5)
+            let _ = total.fetch_add(v % 1000003)
+          })
+          j = j + 1
+        }
+        let v = churn_imm(mine, 5) + read_shared(50)
+        let _ = total.fetch_add(v % 1000003)
+      })
+    }
+    k = k + 1
+  }
+  (acc + total.load()) % 1000000007
+}
+
+fn mt_pipeline(w : World) -> Int {
+  let ch : Channel[Rec] = Channel::new(16)
+  let total = AtomicInt::new(0)
+  let mine = ImmArray::from_array(mk_all(9000, 48))
+  scope(w, fn(s : Scope) -> Unit {
+    let mut p = 0
+    while p < 3 {
+      let seed = p
+      spawn(s, fn() -> Unit {
+        let own = mk_all(1000 + seed * 200, 64)
+        let _ = total.fetch_add(churn(own, 30) % 1000003)
+        let mut i = 0
+        while i < 300 {
+          let _ = ch.send(mk(seed * 1000 + i))
+          i = i + 1
+        }
+      })
+      p = p + 1
+    }
+    let mut c = 0
+    while c < 4 {
+      spawn(s, fn() -> Unit {
+        let kept : Array[Rec] = []
+        let mut n = 0
+        while n < 225 {
+          match ch.recv() {
+            Some(m) => {
+              kept.push(m)
+              if kept.length() > 8 {
+                let _ = kept.remove(0)
+              }
+              let mut v = m.id + m.name.length() + churn_imm(mine, 1) % 1000
+              if churn(kept, 1) < 0 {
+                v = v + 1
+              }
+              let _ = total.fetch_add(v)
+            }
+            None => break
+          }
+          n = n + 1
+        }
+      })
+      c = c + 1
+    }
+    let _ = total.fetch_add(churn_imm(mine, 50) % 1000003 + read_shared(300))
+  })
+  total.load()
+}
+
+pub fn main(w : World) -> Int {
+  let mut i = 0
+  while i < 6 {
+    g_shared.push(mk(700 + i))
+    i = i + 1
+  }
+  let items = mk_all(0, 40)
+  let st = churn(items, 20) + read_shared(100)
+  let mid = mid_enter(w, items)
+  let after = churn(items, 20) + read_shared(100)
+  let pipe = mt_pipeline(w)
+  let late = churn(mk_all(300, 40), 10)
+  io_println(w, "mt_inline_rc st=" + st.to_string() + " mid=" + mid.to_string() + " after=" + after.to_string() + " pipe=" + pipe.to_string() + " late=" + late.to_string())
+  0
+}

@@ -99,7 +99,7 @@ if [ -z "$HOT_SSA" ]; then
   echo "FAIL: could not extract hot_frozen_loop from $REL_SSA" >&2
   exit 1
 fi
-printf '%s\n' "$HOT_SSA" | grep -qE 'phi @_rc[id]_st_' || {
+printf '%s\n' "$HOT_SSA" | grep -qE 'phi @_rc[id]_nn_' || {
   echo "FAIL: hot_frozen_loop SSA missing phi-merged shared_rc fast path" >&2
   printf '%s\n' "$HOT_SSA" >&2
   exit 1

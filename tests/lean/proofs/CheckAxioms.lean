@@ -930,10 +930,14 @@ import PionProofs.WaveAA1Wasm
 #print axioms PionWaveAA3Drops.table_index_contract
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_inc_bisim
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_dec_bisim
+#print axioms PionWaveAA2InlineRc.SingleSite.stale_cache_inc_exact
+#print axioms PionWaveAA2InlineRc.SingleSite.stale_cache_dec_exact
 #print axioms PionWaveAA2InlineRc.SingleSite.rt_rc_inc_preserves_wf
 #print axioms PionWaveAA2InlineRc.SingleSite.rt_rc_dec_preserves_wf
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_inc_preserves_wf
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_dec_preserves_wf
+#print axioms PionWaveAA2InlineRc.SingleSite.prologue_cache_ok
+#print axioms PionWaveAA2InlineRc.SingleSite.enter_mt_preserves_cache
 #print axioms PionWaveAA2InlineRc.SingleSite.rc_inc_wrap32
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_dec_destroy_exact_once
 #print axioms PionWaveAA2InlineRc.SingleSite.phi_remap_bisim
