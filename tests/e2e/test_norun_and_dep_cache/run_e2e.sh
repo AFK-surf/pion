@@ -253,7 +253,8 @@ done
 [ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.lock")" = "$WS_LOCK_SHA" ]
 rm -f "$WS/pion.lock"
 
-# Native `[link.test] c_sources` must also be protected from `-o` overwrite!
+# Native `[link.test] c_sources` AND included project headers (`value.h`) must be protected
+# from `-o` overwrite on BOTH cold compile AND warm CAS hit!
 C_PKG="$TMP/c_link_pkg"
 mkdir -p "$C_PKG/src"
 cat > "$C_PKG/pion.toml" <<'EOF'
@@ -264,9 +265,13 @@ version = "0.1.0"
 [link.test]
 c_sources = ["helper.c"]
 EOF
+cat > "$C_PKG/value.h" <<'EOF'
+#define C_LINK_VALUE 42
+EOF
 cat > "$C_PKG/helper.c" <<'EOF'
 #include <stdint.h>
-int64_t c_link_helper(void) { return 42; }
+#include "value.h"
+int64_t c_link_helper(void) { return C_LINK_VALUE; }
 EOF
 cat > "$C_PKG/src/lib.pion" <<'EOF'
 pub fn id(x : Int) -> Int { x }
@@ -276,12 +281,35 @@ extern "C" fn c_link_helper() -> Int64 = "c_link_helper"
 test "c_helper" { debug_assert(c_link_helper() == 42L, "c_helper") }
 EOF
 C_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/helper.c")"
+H_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/value.h")"
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$C_PKG/helper.c" --json "$C_PKG" > "$TMP/err_c_overlap.json" 2>&1; then
   echo "FAIL: -o overlapping [link.test] c_sources unexpectedly succeeded" >&2
   exit 1
 fi
 grep -q 'overlaps input' "$TMP/err_c_overlap.json"
+# Cold compile: value.h must be rejected via compiler depfile
+CAS_CHDR="$TMP/cas_chdr"
+if PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$C_PKG/value.h" --json "$C_PKG" > "$TMP/err_h_cold.json" 2>&1; then
+  echo "FAIL: cold compile -o overlapping included header value.h unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q 'overlaps input' "$TMP/err_h_cold.json"
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
+# Warm CAS hit (normal build first, then retry -o value.h against warm CAS + testmeta)
+PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$TMP/c_link_ok_bin" --json "$C_PKG" > "$TMP/c_link_ok.json"
+python3 - "$TMP/c_link_ok.json" <<'PYEOF'
+import json, subprocess, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and len(d["binaries"]) == 1, d
+assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
+PYEOF
+if PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$C_PKG/value.h" --json "$C_PKG" > "$TMP/err_h_warm.json" 2>&1; then
+  echo "FAIL: warm CAS hit -o overlapping included header value.h unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -q 'overlaps input' "$TMP/err_h_warm.json"
 [ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/helper.c")" = "$C_SHA_BEFORE" ]
+[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
 
 # Symlink + `..` OS path semantics (both directions):
 # `dir_a/sub -> dir_b/deep` means `dir_a/sub/../t.pion` resolves to `dir_b/t.pion`, NOT `dir_a/t.pion`!
@@ -637,7 +665,63 @@ PATH="$NO_NODE_DIR" PION_CACHE_DIR="$CAS_SH" PION_GIT_CACHE_DIR="$SHARED_GIT" PI
 [ -f "$SHARED_REG/user_notes/keep.txt" ]
 [ -f "$SHARED_REG/$FAKE_BAK" ]
 
-# Cache clear failure must propagate non-zero (never falsely report ok:true when removal fails)
+# `cache clear --all` right after `fetch` (WITHOUT `prune` first!) must also remove `.used` files
+# and empty the decoupled git cache dir cleanly.
+CAS_DIRECT_CLR="$TMP/cas_direct_clr"
+DEP_DIRECT_CLR="$TMP/dep_direct_clr"
+PION_CACHE_DIR="$CAS_DIRECT_CLR" PION_DEP_CACHE_DIR="$DEP_DIRECT_CLR" "$PIONC" fetch --json "$APP_GIT" > "$TMP/fetch_direct.json"
+PION_CACHE_DIR="$CAS_DIRECT_CLR" PION_DEP_CACHE_DIR="$DEP_DIRECT_CLR" "$PIONC" cache clear --all --json > "$TMP/clear_direct.json"
+[ ! -e "$DEP_DIRECT_CLR/git" ]
+
+# Shared `PION_GIT_CACHE_DIR` containing ONLY non-Pion user files must report 0 git bytes in
+# `cache stats --json` (consistent with `cache clear --all` leaving them untouched).
+NOTES_GIT="$TMP/notes_only_git"
+CAS_NOTES="$TMP/cas_notes"
+mkdir -p "$NOTES_GIT" "$CAS_NOTES"
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"x" * 1024)' "$NOTES_GIT/team-notes.txt"
+PION_CACHE_DIR="$CAS_NOTES" PION_GIT_CACHE_DIR="$NOTES_GIT" "$PIONC" cache stats --json > "$TMP/stats_notes.json"
+python3 - "$TMP/stats_notes.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True, d
+assert d["git"]["files"] == 0 and d["git"]["bytes"] == 0 and d["total_bytes"] == 0, d
+PYEOF
+PION_CACHE_DIR="$CAS_NOTES" PION_GIT_CACHE_DIR="$NOTES_GIT" "$PIONC" cache clear --all --json > "$TMP/clear_notes.json"
+python3 - "$TMP/clear_notes.json" "$NOTES_GIT/team-notes.txt" <<'PYEOF'
+import json, os, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["removed_bytes"] == 0, d
+assert os.path.getsize(sys.argv[2]) == 1024
+PYEOF
+
+# Local path registry mirror shares hardlinked 0444 git object inodes with the source repo:
+# `cache clear --all` must NOT chmod(0666) those source repo objects on POSIX!
+CAS_HL="$TMP/cas_hl"
+REG_HL="$TMP/reg_hl"
+PION_CACHE_DIR="$CAS_HL" PION_REGISTRY_CACHE_DIR="$REG_HL" "$PIONC" search --json --registry "$REG_REPO" gdep > "$TMP/search_hl.json"
+python3 - "$REG_REPO" "$REG_HL" "$PIONC" "$CAS_HL" <<'PYEOF'
+import os, stat, subprocess, sys
+src_repo, reg_hl, pionc, cas_hl = sys.argv[1:5]
+def obj_modes(root):
+    res = {}
+    obj_dir = os.path.join(root, ".git", "objects")
+    for dp, _, fns in os.walk(obj_dir):
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode):
+                res[p] = (st.st_ino, stat.S_IMODE(st.st_mode))
+    return res
+before = obj_modes(src_repo)
+assert len(before) > 0, "expected source repo git objects"
+env = dict(os.environ, PION_CACHE_DIR=cas_hl, PION_REGISTRY_CACHE_DIR=reg_hl)
+subprocess.run([pionc, "cache", "clear", "--all", "--json"], env=env, check=True, stdout=subprocess.DEVNULL)
+after = obj_modes(src_repo)
+assert after == before, f"source repo git object modes mutated!\nbefore={before}\nafter={after}"
+assert not os.path.exists(reg_hl), f"expected reg_hl cleared, still exists: {os.listdir(reg_hl)}"
+PYEOF
+
+# Cache clear failure must propagate non-zero (both read-only 0555 dir AND unreadable 0100 dir!)
 if [ "$(id -u)" != "0" ]; then
   RO_REG="$TMP/ro_reg"
   CAS_RO="$TMP/cas_ro"
@@ -651,6 +735,19 @@ if [ "$(id -u)" != "0" ]; then
   fi
   chmod 755 "$RO_REG"
   grep -q '"ok":false' "$TMP/clear_ro.json"
+
+  UNREAD_REG="$TMP/unread_reg"
+  mkdir -p "$UNREAD_REG/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.git"
+  printf 'x\n' > "$UNREAD_REG/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.git/HEAD"
+  chmod 100 "$UNREAD_REG"
+  if PION_CACHE_DIR="$CAS_RO" PION_REGISTRY_CACHE_DIR="$UNREAD_REG" "$PIONC" cache clear --all --json > "$TMP/clear_unread.json" 2>&1; then
+    chmod 755 "$UNREAD_REG"
+    echo "FAIL: cache clear --all on unreadable 0100 registry dir unexpectedly succeeded" >&2
+    exit 1
+  fi
+  chmod 755 "$UNREAD_REG"
+  grep -q '"ok":false' "$TMP/clear_unread.json"
+  [ -f "$UNREAD_REG/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.git/HEAD" ]
 fi
 
 # Symlinked `pins` dir must emit an explicit stderr warning AND never publish into shared `testbin/`/`testmeta/`:
