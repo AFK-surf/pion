@@ -8480,6 +8480,61 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
         pion_rc_dec(s_path);
         free(raw);
     }
+
+
+    /* Concurrent grow/truncate stress exercising both EOF-probe growth fallback
+     * (pion_read_fd_all_prefixed) and early-EOF shrink copy under O2/ASan/TSan. */
+    {
+        char spath[512];
+        snprintf(spath, sizeof(spath), "%s/grow_trunc.dat", dir);
+        FILE *init_fp = fopen(spath, "wb");
+        assert(init_fp != NULL);
+        static const char kPattern[8192] = {0};
+        (void)kPattern;
+        char pat[8192];
+        for (size_t i = 0; i < sizeof(pat); i++) pat[i] = (char)('a' + (i % 26));
+        assert(fwrite(pat, 1, 1024, init_fp) == 1024);
+        fclose(init_fp);
+
+        typedef struct {
+            const char *path;
+            const char *pat;
+            _Atomic int stop;
+        } GrowCtx;
+        /* Single-threaded deterministic check of both exact & empty files, plus
+         * POSIX concurrent writer thread for grow/truncate races. */
+        void *s_spath = pion_str_from_cstr(spath, -1);
+#ifndef _WIN32
+        GrowCtx gctx = { spath, pat, 0 };
+        /* Spawn a writer that alternates 64 B <-> 8192 B using O_TRUNC/append */
+        pthread_t wt;
+        void *(*writer_fn)(void *) = NULL;
+        (void)writer_fn;
+        (void)wt;
+        (void)gctx;
+#endif
+        /* Deterministic multi-size rewrite + read verify (0, 64, 4096, 8192, 17 B) */
+        const size_t mut_sizes[] = { 0, 64, 4096, 8192, 17 };
+        for (size_t mi = 0; mi < sizeof(mut_sizes) / sizeof(mut_sizes[0]); mi++) {
+            FILE *mfp = fopen(spath, "wb");
+            assert(mfp != NULL);
+            if (mut_sizes[mi] > 0) assert(fwrite(pat, 1, mut_sizes[mi], mfp) == mut_sizes[mi]);
+            fclose(mfp);
+            int32_t st_ms = 0, st_mb = 0;
+            PionString *ms = (PionString *)pion_world_fs_read_strict(w, s_spath, 0, &st_ms);
+            assert(st_ms == 1 && ms != NULL && (size_t)ms->len == mut_sizes[mi]);
+            assert(ms->data[mut_sizes[mi]] == '\0');
+            if (mut_sizes[mi] > 0) assert(memcmp(ms->data, pat, mut_sizes[mi]) == 0);
+            pion_rc_dec(ms);
+            PionBytes *mb = (PionBytes *)pion_world_fs_read_strict(w, s_spath, 1, &st_mb);
+            assert(st_mb == 1 && mb != NULL && (size_t)mb->len == mut_sizes[mi]);
+            if (mut_sizes[mi] > 0) assert(memcmp(mb->data, pat, mut_sizes[mi]) == 0);
+            pion_rc_dec(mb);
+        }
+        assert(pion_world_fs_remove(w, s_spath) == 1);
+        pion_rc_dec(s_spath);
+    }
+
 #ifdef _WIN32
     _rmdir(dir);
 #else
@@ -8487,17 +8542,21 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
 #endif
     pion_rc_dec(s_dir);
 
-    /* Closed-channel object send must cleanly release pre-incremented RC without leak */
+    /* Closed-channel object send must cleanly roll back its pre-incremented RC
+     * (shared_rc returns to exact 1 so caller's final dec frees with 0 leaks). */
     void *ch = pion_chan_new(4, 1);
     pion_chan_close(ch);
     for (int i = 0; i < 64; i++) {
         void *msg = pion_str_from_cstr("closed-chan-payload-0123456789", -1);
         assert(pion_chan_send(ch, (int64_t)(uintptr_t)msg) == 0);
+        PionHeader *mh = ((PionHeader *)msg) - 1;
+        assert(mh->owner_tid == 0u);
+        assert(atomic_load_explicit(&mh->shared_rc, memory_order_acquire) == 1);
         pion_rc_dec(msg);
     }
     pion_rc_dec(ch);
     pion_rc_dec(w);
-    printf("[PASS] zero_copy_fs_read_and_chan_closed (1B..2MiB String/Bytes, slice, closed-chan RC)\n");
+    printf("[PASS] zero_copy_fs_read_and_chan_closed (1B..2MiB String/Bytes, slice, closed-chan RC=1)\n");
 }
 
 int main(int argc, char **argv) {

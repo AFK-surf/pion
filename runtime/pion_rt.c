@@ -1964,7 +1964,7 @@ PION_NOINLINE PION_HOT void *pion_str_from_cstr(const char *s, int64_t len) {
         pion_die_len();
     }
     uint32_t payload_size = (uint32_t)(sizeof(PionString) + (size_t)len + 1);
-    PionString *str = (PionString *)pion_alloc_raw_fast(payload_size, PION_TAG_STRING, NULL);
+    PionString *str = (PionString *)pion_alloc_uninit(payload_size, PION_TAG_STRING, NULL);
     str->len = len;
     if (len > 0 && s) {
         pion_copy_short(str->data, s, (size_t)len);
@@ -2952,11 +2952,7 @@ PION_HOT void *pion_arr_new(int64_t cap, int32_t elem_flags) {
     if (__builtin_expect(cap > PION_MAX_CONTAINER_LEN || (sizeof(size_t) < 8 && cap > 0 && (size_t)cap > SIZE_MAX / stride), 0)) {
         pion_die_len();
     }
-#if defined(__OPTIMIZE_SIZE__) && !defined(__clang__)
     PionArray *a = (PionArray *)pion_alloc_uninit((uint32_t)sizeof(PionArray), PION_TAG_ARRAY, pion_arr_drop);
-#else
-    PionArray *a = (PionArray *)pion_alloc_raw_fast((uint32_t)sizeof(PionArray), PION_TAG_ARRAY, pion_arr_drop);
-#endif
     a->len = 0;
     a->elem_is_obj = (elem_flags > 2) ? (elem_flags >> 8) : ((elem_flags == 1) ? 1 : 0);
     a->elem_stride = elem_stride;
@@ -4391,14 +4387,14 @@ static PION_NOINLINE PION_IO_FN int pion_win_check_enoent(const wchar_t *wp) {
 }
 #endif
 
-static PION_NOINLINE PION_MINSIZE PION_IO_FN ssize_t pion_read_fd_once(
+static PION_NOINLINE PION_MINSIZE PION_IO_FN intptr_t pion_read_fd_once(
     int fd, void *dst, size_t len) {
 #ifdef _WIN32
     unsigned int want = len > 0x40000000u ? 0x40000000u : (unsigned int)len;
-    return (ssize_t)_read(fd, dst, want);
+    return (intptr_t)_read(fd, dst, want);
 #else
     for (;;) {
-        ssize_t r = read(fd, dst, len);
+        intptr_t r = (intptr_t)read(fd, dst, len);
         if (r < 0 && errno == EINTR) continue;
         return r;
     }
@@ -4430,7 +4426,7 @@ static PION_NOINLINE PION_MINSIZE PION_IO_FN void *pion_read_fd_all_prefixed(
             buf = (char *)pion_slab_raw_realloc(buf, cap, n, grow, 0);
             cap = grow;
         }
-        ssize_t got = pion_read_fd_once(fd, buf + n, cap - n);
+        intptr_t got = pion_read_fd_once(fd, buf + n, cap - n);
         if (got < 0) { *err_out = errno; goto done; }
         if (got == 0) {
             if (n > max_len) { *err_out = EFBIG; goto done; }
@@ -4451,7 +4447,7 @@ static PION_NOINLINE PION_MINSIZE PION_IO_FN void *pion_read_fd_all(
 }
 
 /* mode bits: bit 0 = as_bytes, bit 1 = strict_tri */
-static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
+static PION_NOINLINE PION_MINSIZE PION_IO_FN void *pion_read_file_obj(
     void *path_str, int mode, int32_t *status_out) {
     int as_bytes = mode & 1;
     int strict_tri = mode & 2;
@@ -4530,7 +4526,7 @@ static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
             for (;;) {
                 if (got == want) {
                     char probe;
-                    ssize_t pr = pion_read_fd_once(fd, &probe, 1);
+                    intptr_t pr = pion_read_fd_once(fd, &probe, 1);
                     if (pr == 0) {
                         if (!as_bytes) dst[want] = '\0';
                         out = obj;
@@ -4547,7 +4543,7 @@ static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
                     pion_rc_dec(obj);
                     break;
                 }
-                ssize_t r = pion_read_fd_once(fd, dst + got, want - got);
+                intptr_t r = pion_read_fd_once(fd, dst + got, want - got);
                 if (r > 0) {
                     got += (size_t)r;
                     continue;
