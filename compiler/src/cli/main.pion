@@ -18277,8 +18277,151 @@ fn drv_archive_static_lib(
   }
   if rc != 0 {
     Err(ar_bin + " failed with exit code " + rc.to_string())
+  } else if is_darwin_host || is_apple_cross_ar || drv_target_is_apple(qbe_target) {
+    // Only Apple cctools archivers write a BSD `__.SYMDEF*` index with
+    // uninitialized slack; GNU/COFF archives skip the extra read entirely.
+    match drv_ar_zero_symdef_slack(world, out_path) {
+      Ok(_) => Ok(out_path)
+      Err(e) => Err(e)
+    }
   } else {
     Ok(out_path)
+  }
+}
+
+///|
+/// Little-endian read of `w` (4 or 8) bytes; `-1` when an 8-byte value does
+/// not fit in 31 bits (never a real archive offset here).
+fn drv_ar_word_le(b : Bytes, o : Int, w : Int) -> Int {
+  let lo = drv_rt_lib_u32_le(b, o)
+  if w == 4 {
+    return lo
+  }
+  if drv_rt_lib_u32_le(b, o + 4) != 0 || lo > 2147483647 {
+    return -1
+  }
+  lo
+}
+
+///|
+fn drv_ar_name_is(b : Bytes, off : Int, len : Int, want : String) -> Bool {
+  if len != want.length() {
+    return false
+  }
+  let mut k = 0
+  while k < len {
+    if (b[off + k].to_int() & 255) != want.code_unit_at(k) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+///|
+/// Zeroes the bytes of a BSD `__.SYMDEF*` member that no symbol references.
+/// Apple's cctools archivers (`ar`, `ranlib`, `libtool -static`; seen with
+/// Xcode 27) pad the symbol-name table to 8 bytes with uninitialized heap
+/// bytes, so identical objects produce different archives from run to run.
+/// Only bytes outside every referenced NUL-terminated name (and past the
+/// table inside the member) are cleared, so the index keeps its meaning and
+/// the archive becomes a pure function of its members. GNU (`/`) symbol
+/// tables and archives without a BSD index are left untouched.
+fn drv_ar_zero_symdef_slack(world : World, path : String) -> Result[Unit, String] {
+  let b = match fs_read_bytes(world, path) {
+    Ok(v) => v
+    Err(e) => return Err("failed to read " + path + ": " + e)
+  }
+  let n = b.length()
+  if n < 68 || drv_rt_lib_u32_le(b, 0) != 1918975009 || drv_rt_lib_u32_le(b, 4) != 171862115 {
+    return Ok(())
+  }
+  if (b[66].to_int() & 255) != 96 || (b[67].to_int() & 255) != 10 {
+    return Ok(())
+  }
+  let msz = drv_rt_lib_parse_dec(b, 56, 10)
+  if msz < 0 || msz > n - 68 {
+    return Ok(())
+  }
+  let mut name_off = 8
+  let mut name_len = 16
+  let mut pay = 68
+  let pay_end = 68 + msz
+  if (b[8].to_int() & 255) == 35 && (b[9].to_int() & 255) == 49 && (b[10].to_int() & 255) == 47 {
+    let ext = drv_rt_lib_parse_dec(b, 11, 13)
+    if ext < 0 || ext > msz {
+      return Ok(())
+    }
+    name_off = 68
+    name_len = ext
+    pay = 68 + ext
+  }
+  // Only the four `<mach-o/ranlib.h>` index names (space/NUL padded) count;
+  // the `_64` forms use 8-byte words.
+  let mut nl = name_len
+  while nl > 0 {
+    let c = b[name_off + nl - 1].to_int() & 255
+    if c != 32 && c != 0 {
+      break
+    }
+    nl = nl - 1
+  }
+  let w = if drv_ar_name_is(b, name_off, nl, "__.SYMDEF") ||
+    drv_ar_name_is(b, name_off, nl, "__.SYMDEF SORTED") {
+    4
+  } else if drv_ar_name_is(b, name_off, nl, "__.SYMDEF_64") ||
+    drv_ar_name_is(b, name_off, nl, "__.SYMDEF_64 SORTED") {
+    8
+  } else {
+    return Ok(())
+  }
+  if pay + w > pay_end {
+    return Ok(())
+  }
+  let ents = drv_ar_word_le(b, pay, w)
+  let tab = pay + w + ents
+  if ents < 0 || ents % (2 * w) != 0 || tab + w > pay_end {
+    return Ok(())
+  }
+  let str_sz = drv_ar_word_le(b, tab, w)
+  let str0 = tab + w
+  if str_sz < 0 || str_sz > pay_end - str0 {
+    return Ok(())
+  }
+  // Mark every byte that belongs to a referenced name (terminator included).
+  let used = Bytes::new(str_sz)
+  let mut e = pay + w
+  while e < tab {
+    let sx = drv_ar_word_le(b, e, w)
+    if sx < 0 || sx >= str_sz {
+      return Ok(())
+    }
+    let mut j = sx
+    while j < str_sz && used[j].to_int() == 0 {
+      used[j] = b'\x01'
+      if (b[str0 + j].to_int() & 255) == 0 {
+        break
+      }
+      j = j + 1
+    }
+    e = e + 2 * w
+  }
+  let mut changed = false
+  let mut i = str0
+  while i < pay_end {
+    let slack = i >= str0 + str_sz || used[i - str0].to_int() == 0
+    if slack && (b[i].to_int() & 255) != 0 {
+      b[i] = b'\x00'
+      changed = true
+    }
+    i = i + 1
+  }
+  if !changed {
+    return Ok(())
+  }
+  match fs_write_bytes(world, path, b) {
+    Ok(_) => Ok(())
+    Err(e) => Err("failed to rewrite " + path + ": " + e)
   }
 }
 
