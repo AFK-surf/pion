@@ -1182,3 +1182,81 @@ test "issue 511: custom Eq, Array::contains/index_of, default param omission, pi
     assert_true(mg_test_has_not_send(dd_cr.diagnostics), "direct spawn d == d on Duo[Duo[Int, ValBad], Int] must fail E_NOT_SEND")
   }
 }
+
+///|
+test "mut_global: ro_cands & top_defs shadowing and eq fast-paths preserve soundness" {
+  // 1) Two private Array[Int] candidates: ro_tbl is only read + shadowed in let/match/if-is/guard/for;
+  //    mut_tbl is mutated in a helper. ro_tbl must stay read-only while mut_tbl is tainted.
+  let ro_shadow_src =
+  #|let ro_tbl : Array[Int] = [1, 2, 3]
+  #|let mut_tbl : Array[Int] = [4, 5]
+  #|pub fn touch_mut() -> Unit { mut_tbl.push(6) }
+  #|pub fn read_ro(opt : Option[Int]) -> Int {
+  #|  let mut acc = ro_tbl[0] + ro_tbl.length()
+  #|  for x in ro_tbl { acc = acc + x }
+  #|  let _ = {
+  #|    let ro_tbl = [9]
+  #|    ro_tbl.push(10)
+  #|    ro_tbl.length()
+  #|  }
+  #|  let _ = match opt {
+  #|    Some(ro_tbl) => ro_tbl + 1
+  #|    None => 0
+  #|  }
+  #|  if opt is Some(ro_tbl) {
+  #|    acc = acc + ro_tbl
+  #|  }
+  #|  for let mut ro_tbl = 0; ro_tbl < 2; ro_tbl = ro_tbl + 1 {
+  #|    acc = acc + ro_tbl
+  #|  }
+  #|  guard opt is Some(ro_tbl) else { return acc }
+  #|  acc + ro_tbl
+  #|}
+  #|pub fn spawn_ro_only(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = read_ro(Some(1)) }) })
+  #|  0
+  #|}
+  let cr1 = check_source_files_with_imports("ro_sh", ["ro_sh.pion"], [ro_shadow_src], [], false)
+  assert_true(cr1.diagnostics.length() == 0, check_result_to_json(cr1.diagnostics))
+  assert_true(cr1.tc.mut_global_exports.contains("f:touch_mut"), "touch_mut must be tainted")
+  assert_true(!cr1.tc.mut_global_exports.contains("f:read_ro"), "read_ro must stay clean when ro_tbl is only read or shadowed")
+
+  // 2) Shadowing a tainted top-level fn in local let / match must not falsely taint caller,
+  //    while calling a custom Eq via `.contains` or `physical_equal` must still propagate taint.
+  let eq_fast_src =
+  #|let LOG : Array[Int] = []
+  #|pub fn bad_fn() -> Int { LOG.push(1); 1 }
+  #|pub fn clean_shadow(opt : Option[Int]) -> Int {
+  #|  let bad_fn = 42
+  #|  let a = match opt { Some(bad_fn) => bad_fn; None => 0 }
+  #|  bad_fn + a
+  #|}
+  #|pub struct EqBad { pub id : Int }
+  #|impl Eq for EqBad {
+  #|  fn equal(self : EqBad, other : EqBad) -> Bool {
+  #|    LOG.push(self.id)
+  #|    self.id == other.id
+  #|  }
+  #|}
+  #|pub fn via_contains(xs : Array[EqBad], x : EqBad) -> Bool { xs.contains(x) }
+  #|pub fn via_index_of(xs : Array[EqBad], x : EqBad) -> Option[Int] { xs.index_of(x) }
+  #|pub fn via_fixed_contains(xs : FixedArray[EqBad], x : EqBad) -> Bool { xs.contains(x) }
+  #|pub fn via_fixed_index_of(xs : FixedArray[EqBad], x : EqBad) -> Option[Int] { xs.index_of(x) }
+  #|pub fn via_imm_contains(xs : ImmArray[EqBad], x : EqBad) -> Bool { xs.contains(x) }
+  #|pub fn via_imm_index_of(xs : ImmArray[EqBad], x : EqBad) -> Option[Int] { xs.index_of(x) }
+  #|pub fn via_physeq(a : EqBad, b : EqBad) -> Bool { physical_equal(a, b) }
+  #|pub fn spawn_contains(w : World, xs : Array[EqBad], x : EqBad) -> Unit {
+  #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { let _ = via_contains(xs, x) }) })
+  #|}
+  let cr2 = check_source_files_with_imports("eq_fast", ["eq_fast.pion"], [eq_fast_src], [], false)
+  assert_true(cr2.tc.mut_global_exports.contains("f:bad_fn"), "bad_fn tainted")
+  assert_true(!cr2.tc.mut_global_exports.contains("f:clean_shadow"), "shadowed bad_fn must stay clean")
+  assert_true(cr2.tc.mut_global_exports.contains("f:via_contains"), "Array::contains custom Eq must propagate taint")
+  assert_true(cr2.tc.mut_global_exports.contains("f:via_index_of"), "Array::index_of custom Eq must propagate taint")
+  assert_true(cr2.tc.mut_global_exports.contains("f:via_fixed_contains"), "FixedArray::contains custom Eq must propagate taint")
+  assert_true(cr2.tc.mut_global_exports.contains("f:via_fixed_index_of"), "FixedArray::index_of custom Eq must propagate taint")
+  assert_true(cr2.tc.mut_global_exports.contains("f:via_imm_contains"), "ImmArray::contains custom Eq must propagate taint")
+  assert_true(cr2.tc.mut_global_exports.contains("f:via_imm_index_of"), "ImmArray::index_of custom Eq must propagate taint")
+  assert_true(cr2.tc.mut_global_exports.contains("f:via_physeq"), "physical_equal Eq-op edge must remain preserved")
+  assert_true(mg_test_has_not_send(cr2.diagnostics), "spawn via_contains on tainted Eq must fail E_NOT_SEND")
+}
