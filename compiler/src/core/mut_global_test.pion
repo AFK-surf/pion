@@ -1260,3 +1260,76 @@ test "mut_global: ro_cands & top_defs shadowing and eq fast-paths preserve sound
   assert_true(cr2.tc.mut_global_exports.contains("f:via_physeq"), "physical_equal Eq-op edge must remain preserved")
   assert_true(mg_test_has_not_send(cr2.diagnostics), "spawn via_contains on tainted Eq must fail E_NOT_SEND")
 }
+
+///|
+test "mut_global: E_NOT_SEND diagnostic origin is deterministic across multiple globals and imported exports" {
+  // Local multi-global case: regardless of declaration/insertion order, BFS seeds in
+  // sorted key order so `helper()` always attributes taint to `G_ALPHA`.
+  let loc_src_1 =
+  #|let G_DELTA : Array[Int] = []
+  #|let G_BETA : Array[Int] = []
+  #|let G_ALPHA : Array[Int] = []
+  #|let G_GAMMA : Array[Int] = []
+  #|fn helper() -> Unit {
+  #|  G_DELTA.push(1); G_BETA.push(2); G_ALPHA.push(3); G_GAMMA.push(4)
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { helper() }) })
+  #|  0
+  #|}
+  let loc_src_2 =
+  #|let G_GAMMA : Array[Int] = []
+  #|let G_ALPHA : Array[Int] = []
+  #|let G_DELTA : Array[Int] = []
+  #|let G_BETA : Array[Int] = []
+  #|fn helper() -> Unit {
+  #|  G_DELTA.push(1); G_BETA.push(2); G_ALPHA.push(3); G_GAMMA.push(4)
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { helper() }) })
+  #|  0
+  #|}
+  let lc1 = check_source_files_with_imports("det_loc1", ["det.pion"], [loc_src_1], [], false)
+  let lc2 = check_source_files_with_imports("det_loc2", ["det.pion"], [loc_src_2], [], false)
+  assert_true(mg_test_has_not_send(lc1.diagnostics), "loc1 must fail E_NOT_SEND")
+  assert_true(mg_test_has_not_send(lc2.diagnostics), "loc2 must fail E_NOT_SEND")
+  assert_true(str_contains(lc1.diagnostics[0].message, "G_ALPHA"), lc1.diagnostics[0].message)
+  assert_eq(lc1.diagnostics[0].message, lc2.diagnostics[0].message)
+  assert_eq(lc1.diagnostics[0].found, lc2.diagnostics[0].found)
+
+  // Cross-package multi-export case (e.g. `idna`-style library exporting several
+  // tainted functions called by a single helper): BFS seeds sorted export keys so
+  // `helper()` deterministically reports `dep_det::f:alpha` across cold & stub imports.
+  let up_src =
+  #|let LOG : Array[Int] = []
+  #|pub fn zeta() -> Unit { LOG.push(1) }
+  #|pub fn middle() -> Unit { LOG.push(2) }
+  #|pub fn alpha() -> Unit { LOG.push(3) }
+  #|pub fn beta() -> Unit { LOG.push(4) }
+  let up_cr = check_source_files_with_imports("dep_det", ["dep_det.pion"], [up_src], [], false)
+  assert_true(up_cr.diagnostics.length() == 0, check_result_to_json(up_cr.diagnostics))
+  let up_stub = emit_pion_stub_ex_tc(up_cr.pkg, up_cr.tc, "", "")
+  let up_stub_cr = check_source_files_with_imports("dep_det", ["dep_det.pionstub"], [up_stub], [], false)
+  let down_src =
+  #|import "dep_det"
+  #|fn helper() -> Unit {
+  #|  dep_det::zeta()
+  #|  dep_det::middle()
+  #|  dep_det::alpha()
+  #|  dep_det::beta()
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s : Scope) -> Unit { spawn(s, fn() -> Unit { helper() }) })
+  #|  0
+  #|}
+  let mut prev_msg = ""
+  for imp in [ImportedPkg::{ name: "dep_det", tc: up_cr.tc }, ImportedPkg::{ name: "dep_det", tc: up_stub_cr.tc }] {
+    let dc = check_source_files_with_imports("det_down", ["down.pion"], [down_src], [imp], false)
+    assert_true(mg_test_has_not_send(dc.diagnostics), "down must fail E_NOT_SEND")
+    assert_true(str_contains(dc.diagnostics[0].message, "dep_det::f:alpha"), dc.diagnostics[0].message)
+    if prev_msg.length() > 0 {
+      assert_eq(dc.diagnostics[0].message, prev_msg)
+    }
+    prev_msg = dc.diagnostics[0].message
+  }
+}
