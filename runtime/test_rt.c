@@ -8144,6 +8144,170 @@ static void test_arr_new_zero_flag(void) {
 #endif
 }
 
+
+/* --- MT-local TLS map_hint: concurrent updates, ABA key recycle, arr_drop, freeze/Mutex --- */
+typedef struct {
+    int worker_id;
+    void *shared_mutex_map;
+    void *frozen_map;
+    void *immortal_key;
+    int64_t expected_sum;
+    int64_t actual_sum;
+} MtMapHintEnv;
+
+static void mt_map_hint_worker(void *env_ptr) {
+    MtMapHintEnv *e = (MtMapHintEnv *)env_ptr;
+    void *m = pion_map_new(0);
+    /* 1. Hit/update + miss/insert + grow across 128 distinct keys */
+    int64_t sum = 0;
+    for (int round = 0; round < 4; round++) {
+        for (int i = 0; i < 128; i++) {
+            char buf[32];
+            int n = snprintf(buf, sizeof(buf), "w%d_k%d", e->worker_id, i);
+            void *k = pion_str_from_cstr(buf, n);
+            int64_t cur = 0;
+            if (pion_map_try_get(m, k, &cur)) {
+                pion_map_set(m, k, cur + (int64_t)(i + 1));
+            } else {
+                pion_map_set(m, k, (int64_t)(i + 1));
+            }
+            pion_rc_dec(k);
+        }
+    }
+    /* Verify every key accumulated 4 * (i + 1) */
+    for (int i = 0; i < 128; i++) {
+        char buf[32];
+        int n = snprintf(buf, sizeof(buf), "w%d_k%d", e->worker_id, i);
+        void *k = pion_str_from_cstr(buf, n);
+        int64_t cur = 0;
+        assert(pion_map_try_get(m, k, &cur) == 1);
+        assert(cur == (int64_t)(4 * (i + 1)));
+        sum += cur;
+        pion_rc_dec(k);
+    }
+
+    /* 2. Key-free ABA stress via pion_rc_dec (cached key freed, slab slot reused by new key) */
+    for (int i = 0; i < 64; i++) {
+        char b1[24], b2[24];
+        int n1 = snprintf(b1, sizeof(b1), "aba_a_%03d", i);
+        int n2 = snprintf(b2, sizeof(b2), "aba_b_%03d", i);
+        void *k1 = pion_str_from_cstr(b1, n1);
+        pion_map_set(m, k1, 100 + i);
+        int64_t out = 0;
+        assert(pion_map_try_get(m, k1, &out) == 1 && out == 100 + i);
+        /* Drop our ref and remove key so k1 is freed into local slab freelist */
+        pion_map_remove(m, k1);
+        pion_rc_dec(k1);
+        /* Immediately probe another temp key, drop it without remove, then alloc k2 */
+        void *k1b = pion_str_from_cstr(b1, n1);
+        assert(pion_map_try_get(m, k1b, &out) == 0);
+        pion_rc_dec(k1b);
+        void *k2 = pion_str_from_cstr(b2, n2);
+        pion_map_set(m, k2, 200 + i);
+        assert(pion_map_try_get(m, k2, &out) == 1 && out == 200 + i);
+        assert(pion_map_try_get(m, k2, &out) == 1 && out == 200 + i); /* cached hit */
+        pion_rc_dec(k2);
+    }
+
+    /* 3. Key-free via pion_arr_drop / pion_arr_drop_mt fast loop */
+    void *arr = pion_arr_new(4, 1);
+    void *ka = pion_str_from_cstr("arr_key_alpha", 13);
+    pion_arr_push(arr, (int64_t)(uintptr_t)ka);
+    pion_rc_dec(ka); /* arr holds sole ref to ka */
+    int64_t out_a = 0;
+    assert(pion_map_try_get(m, ka, &out_a) == 0); /* caches (m, ka) in TLS map_hint */
+    pion_rc_dec(arr); /* frees ka via pion_arr_drop / pion_arr_drop_mt */
+    void *kb = pion_str_from_cstr("arr_key_bravo", 13);
+    pion_map_set(m, kb, 777);
+    assert(pion_map_try_get(m, kb, &out_a) == 1 && out_a == 777);
+    pion_rc_dec(kb);
+
+    /* 4. Immortal key + Int-keyed map + clear */
+    int64_t iv = 0;
+    pion_map_set(m, e->immortal_key, 42);
+    assert(pion_map_try_get(m, e->immortal_key, &iv) == 1 && iv == 42);
+    pion_map_set(m, e->immortal_key, 99);
+    assert(pion_map_try_get(m, e->immortal_key, &iv) == 1 && iv == 99);
+    pion_map_clear(m);
+    assert(pion_map_try_get(m, e->immortal_key, &iv) == 0);
+
+    void *im = pion_map_new_int(0);
+    for (int64_t k = 1; k <= 64; k++) {
+        int64_t v = 0;
+        assert(pion_map_try_get(im, (void *)(uintptr_t)k, &v) == 0);
+        pion_map_set(im, (void *)(uintptr_t)k, k * 10);
+        assert(pion_map_try_get(im, (void *)(uintptr_t)k, &v) == 1 && v == k * 10);
+        pion_map_set(im, (void *)(uintptr_t)k, k * 20);
+        assert(pion_map_try_get(im, (void *)(uintptr_t)k, &v) == 1 && v == k * 20);
+    }
+    pion_rc_dec(im);
+
+    /* 5. Concurrent reads on frozen map + locked mutations on Mutex[Map] (must never race) */
+    for (int i = 0; i < 64; i++) {
+        int64_t fv = 0;
+        assert(pion_map_try_get(e->frozen_map, e->immortal_key, &fv) == 1 && fv == 12345);
+        void *mm = (void *)(uintptr_t)pion_mutex_lock(e->shared_mutex_map);
+        int64_t mv = 0;
+        if (pion_map_try_get(mm, e->immortal_key, &mv)) {
+            pion_map_set(mm, e->immortal_key, mv + 1);
+        } else {
+            pion_map_set(mm, e->immortal_key, 1);
+        }
+        pion_mutex_unlock(e->shared_mutex_map);
+    }
+
+    /* 6. Local map frozen after caching hint */
+    void *m2 = pion_map_new(0);
+    pion_map_set(m2, e->immortal_key, 555);
+    assert(pion_map_try_get(m2, e->immortal_key, &iv) == 1 && iv == 555);
+    pion_rc_freeze(m2);
+    assert(pion_map_try_get(m2, e->immortal_key, &iv) == 1 && iv == 555);
+    pion_rc_dec(m2);
+
+    pion_rc_dec(m);
+    e->actual_sum = sum;
+}
+
+static void test_mt_local_map_hint(void) {
+    void *imm_k = pion_str_from_cstr("shared_imm_key", 14);
+    pion_rc_immortalize(imm_k);
+
+    void *frozen_m = pion_map_new(0);
+    pion_map_set(frozen_m, imm_k, 12345);
+    pion_rc_freeze(frozen_m);
+
+    void *inner_m = pion_map_new(0);
+    void *mu = pion_mutex_new((int64_t)(uintptr_t)inner_m, 1);
+    pion_rc_dec(inner_m);
+
+    MtMapHintEnv *envs[4];
+    void *sc = pion_scope_begin();
+    for (int i = 0; i < 4; i++) {
+        envs[i] = (MtMapHintEnv *)pion_alloc((uint32_t)sizeof(MtMapHintEnv), PION_TAG_STRUCT, NULL);
+        envs[i]->worker_id = i;
+        envs[i]->shared_mutex_map = mu;
+        envs[i]->frozen_map = frozen_m;
+        envs[i]->immortal_key = imm_k;
+        envs[i]->expected_sum = 4 * (128 * 129 / 2);
+        envs[i]->actual_sum = 0;
+        pion_scope_spawn(sc, mt_map_hint_worker, envs[i]);
+    }
+    pion_scope_end(sc);
+
+    for (int i = 0; i < 4; i++) {
+        assert(envs[i]->actual_sum == envs[i]->expected_sum);
+        pion_rc_dec(envs[i]);
+    }
+    void *mm = (void *)(uintptr_t)pion_mutex_lock(mu);
+    int64_t total = 0;
+    assert(pion_map_try_get(mm, imm_k, &total) == 1 && total == 4 * 64);
+    pion_mutex_unlock(mu);
+
+    pion_rc_dec(mu);
+    pion_rc_dec(frozen_m);
+    printf("[PASS] mt_local_map_hint (4 threads: updates/ABA/arr_drop/int-key/frozen/Mutex)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -8235,6 +8399,7 @@ int main(int argc, char **argv) {
     test_large_vm_reclaim_and_mt(argc, argv);
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
+    test_mt_local_map_hint();
 
     if (run_bench) {
         run_slab_bench();
