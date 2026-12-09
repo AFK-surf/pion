@@ -42,8 +42,8 @@ static const char *pion_test_tmpdir(void) {
 #define _DARWIN_C_SOURCE
 #include <mach/mach_init.h>
 #include <mach/mach_port.h>
-#include <mach/mach_vm.h>
 #include <mach/task.h>
+#include <mach/vm_map.h>
 #endif
 
 #include "pion_rt.h"
@@ -7645,17 +7645,17 @@ static uint64_t pion_test_apple_phys_footprint(void) {
 }
 
 static int pion_test_apple_addr_mapped(uintptr_t addr) {
-    mach_vm_address_t region = (mach_vm_address_t)addr;
-    mach_vm_size_t size = 0;
+    vm_address_t region = (vm_address_t)addr;
+    vm_size_t size = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t obj = MACH_PORT_NULL;
-    kern_return_t kr = mach_vm_region(
+    kern_return_t kr = vm_region_64(
         mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
         (vm_region_info_t)&info, &count, &obj);
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-    return (kr == KERN_SUCCESS && (mach_vm_address_t)addr >= region &&
-            (mach_vm_address_t)addr < region + size) ? 1 : 0;
+    return (kr == KERN_SUCCESS && (vm_address_t)addr >= region &&
+            (vm_address_t)addr < region + size) ? 1 : 0;
 }
 #endif
 
@@ -7838,7 +7838,7 @@ static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
         pion_rc_dec(hit2);
 
         /* Exact 16 MiB payload (e.g. 2048x2048 RGBA8 canvas) must stay mapped in
-         * the LVM cache after free (verified via mach_vm_region before realloc,
+         * the LVM cache after free (verified via vm_region_64 before realloc,
          * avoiding false passes from kernel VA reuse), then reuse and zero it. */
         pion_rt_trim();
         PionBytes *b16a = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
