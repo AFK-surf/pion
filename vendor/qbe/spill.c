@@ -328,7 +328,7 @@ limit_bs(BSet *b, int k)
  * Preserves exact slot() allocation order (GPR class then FPR class, sorted
  * by tcmp0/tcmp_fav) and optionally records evicted temps in ev_out. */
 static void
-limit2_v(BSet *v, int k1, int k2, int use_fav, int *ev_out, int *nev_out)
+limit2_v(BSet *v, int k1, int k2, int use_fav, int *ev_out, int ev_cap, int *nev_out)
 {
 	int gpr_regs = (int)fitcount(v->t[0] & mask0_w0);
 	int fpr_regs = (int)fitcount(v->t[0] & mask1_w0);
@@ -365,8 +365,10 @@ limit2_v(BSet *v, int k1, int k2, int use_fav, int *ev_out, int *nev_out)
 			int t = tarr0[i];
 			slot(t);
 			v_del(v, t);
-			if (ev_out)
+			if (ev_out) {
+				assert(*nev_out < ev_cap);
 				ev_out[(*nev_out)++] = t;
+			}
 		}
 	}
 	if (over1) {
@@ -376,8 +378,10 @@ limit2_v(BSet *v, int k1, int k2, int use_fav, int *ev_out, int *nev_out)
 			int t = tarr1[i];
 			slot(t);
 			v_del(v, t);
-			if (ev_out)
+			if (ev_out) {
+				assert(*nev_out < ev_cap);
 				ev_out[(*nev_out)++] = t;
+			}
 		}
 	}
 }
@@ -429,10 +433,8 @@ dopm(Blk *b, Ins *i, BSet *v)
 	bits r;
 	int ev_buf[256];
 	int *ev = ev_buf;
+	int ev_cap = (int)(sizeof ev_buf / sizeof ev_buf[0]);
 	int nev = 0;
-
-	if (v_n + 16 > 256)
-		ev = alloc((size_t)(v_n + 16) * sizeof *ev);
 
 	i1 = ++i;
 	do {
@@ -445,14 +447,18 @@ dopm(Blk *b, Ins *i, BSet *v)
 		}
 		v_add(v, i->arg[0].val);
 	} while (i != b->ins && regcpy(i-1));
+	if (v_n > ev_cap) {
+		ev_cap = v_n;
+		ev = alloc((size_t)ev_cap * sizeof *ev);
+	}
 	if (i != b->ins && (i-1)->op == Ocall) {
 		v->t[0] &= ~T.retregs((i-1)->arg[1], 0);
-		limit2_v(v, T.nrsave[0], T.nrsave[1], 0, ev, &nev);
+		limit2_v(v, T.nrsave[0], T.nrsave[1], 0, ev, ev_cap, &nev);
 		for (n=0, r=0; T.rsave[n]>=0; n++)
 			r |= BIT(T.rsave[n]);
 		v->t[0] |= T.argregs((i-1)->arg[1], 0);
 	} else {
-		limit2_v(v, 0, 0, 0, ev, &nev);
+		limit2_v(v, 0, 0, 0, ev, ev_cap, &nev);
 		r = v->t[0];
 	}
 	sethint_v(r);
@@ -626,7 +632,7 @@ spill(Fn *fn)
 					merge_succ_compact(v, b, b->jtbl[jk], 0, pg);
 				}
 			}
-			limit2_v(v, clob, 0, 1, NULL, NULL);
+			limit2_v(v, clob, 0, 1, NULL, 0, NULL);
 		} else {
 			v->t[0] = b->out->t[0];
 			if (b->out_hi >= 1) {
@@ -654,7 +660,7 @@ spill(Fn *fn)
 			t = b->jmp.arg.val;
 			assert(KBASE(tmp[t].cls) == 0);
 			v_add(v, t);
-			limit2_v(v, clob, 0, 0, NULL, NULL);
+			limit2_v(v, clob, 0, 0, NULL, 0, NULL);
 			if (!bshas(v, t))
 				b->jmp.arg = slot(t);
 		}
@@ -736,8 +742,7 @@ spill(Fn *fn)
 				for (pi=0; pi<np; pi++)
 					if (preferred[pi] >= Tmp0)
 						fav_mark[preferred[pi]] = fav_gen;
-				limit2_v(v, 0, 0, 1, ev, &nev);
-				assert(nev <= 32);
+				limit2_v(v, 0, 0, 1, ev, (int)(sizeof ev / sizeof ev[0]), &nev);
 				for (n=0; n<2; n++)
 					if (rtype(i->arg[n]) == RTmp) {
 						t = i->arg[n].val;

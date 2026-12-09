@@ -526,15 +526,21 @@ doblk(Blk *b, RMap *cur)
 			{
 				bits drop = rsave_mask & ~rs & cur->rmask;
 				if (drop) {
+					bits dropped = 0;
 					int w = 0;
 					for (int k = 0; k < cur->n; k++) {
 						int tk = cur->t[k];
-						if (tk < Tmp0 && (BIT(tk) & drop))
+						if (tk < Tmp0 && (BIT(tk) & drop)) {
+							assert(cur->r[k] == tk);
+							dropped |= BIT(tk);
 							continue;
+						}
+						assert(!(BIT(cur->r[k]) & drop));
 						cur->t[w] = tk;
 						cur->r[w] = cur->r[k];
 						w++;
 					}
+					assert(dropped == drop);
 					cur->n = w;
 					cur->rmask &= ~drop;
 				}
@@ -776,12 +782,14 @@ sinktablehomes(Fn *fn, SnapMap *end)
 				for (n=0; n<src->nins; n++) {
 					i = &src->ins[n];
 					if (i->op == (uint)(Ostorew + tmp[t].cls)
-					&& req(i->arg[1], SLOT(s))) {
-						examined[t] = 1;
+					&& req(i->arg[1], SLOT(s)) && isreg(i->arg[0])) {
 						if (!budget)
 							return moved;
 						budget--;
-						moved += sinkhome(fn, b, src, i,
+						/* Examine only the original spill definition.
+						 * Never move a store introduced on an edge. */
+						examined[t] = 1;
+						moved += (uint)sinkhome(fn, b, src, i,
 							snap_rref(&end[b->id], t), needed, work);
 						break;
 					}
