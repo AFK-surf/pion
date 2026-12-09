@@ -398,7 +398,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		assert(rtype(i->arg[0]) == RSlot);
 		rn = rname[i->to.val];
 		s = slot(i->arg[0], fn);
-		if (-s < 2048) {
+		if (s >= -2048 && s <= 2047) {
 			fprintf(f, "\tadd %s, fp, %"PRId64"\n", rn, s);
 		} else {
 			fprintf(f,
@@ -576,7 +576,8 @@ rv64_emitfn(Fn *fn, FILE *f)
 				neg = 1;
 			}
 			if (rtype(b->jmp.arg) == RSlot) {
-				ii.arg[0] = b->jmp.arg;
+				ii = (Ins){.op = Oload, .cls = Kw, .arg = {b->jmp.arg, R}};
+				fixmem(&ii.arg[0], fn, f);
 				emitf("lw t6, %M0", &ii, fn, f);
 				b->jmp.arg = TMP(T6);
 			}
@@ -594,7 +595,8 @@ rv64_emitfn(Fn *fn, FILE *f)
 			char *idx_reg;
 			uint32_t jk;
 			if (rtype(b->jmp.arg) == RSlot) {
-				ii.arg[0] = b->jmp.arg;
+				ii = (Ins){.op = Oload, .cls = Kw, .arg = {b->jmp.arg, R}};
+				fixmem(&ii.arg[0], fn, f);
 				emitf("lw t5, %M0", &ii, fn, f);
 				idx_reg = rname[T5];
 			} else {
