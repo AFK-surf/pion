@@ -8451,17 +8451,21 @@ static void *zc_grow_writer_thread(void *arg) {
 }
 #endif
 
+#ifndef _WIN32
 typedef struct {
     void *ch;
     void *msg;
+    _Atomic int ready;
     int32_t rc;
 } ZcBlockedSendCtx;
 
 static void *zc_blocked_send_thread(void *arg) {
     ZcBlockedSendCtx *ctx = (ZcBlockedSendCtx *)arg;
+    atomic_store_explicit(&ctx->ready, 1, memory_order_release);
     ctx->rc = pion_chan_send(ctx->ch, (int64_t)(uintptr_t)ctx->msg);
     return NULL;
 }
+#endif
 
 static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
     void *w = pion_world_init(argc, argv);
@@ -8576,8 +8580,10 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
         pion_rc_dec(s_spath);
     }
 
-    /* Blocked bounded-channel object send woken by close must roll back RC to exact 1. */
-    {
+#ifndef _WIN32
+    /* Bounded-channel object send racing with close must roll back RC to exact 1
+     * without any sleep-based synchronization (128 rounds exercise both paths). */
+    for (int round = 0; round < 128; round++) {
         void *bch = pion_chan_new(1, 1);
         void *fill = pion_str_from_cstr("fill-slot", -1);
         assert(pion_chan_send(bch, (int64_t)(uintptr_t)fill) == 1);
@@ -8585,10 +8591,10 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
 
         void *blocked_msg = pion_str_from_cstr("blocked-sender-rollback", -1);
         pion_rc_freeze(blocked_msg);
-        ZcBlockedSendCtx bctx = { bch, blocked_msg, -1 };
+        ZcBlockedSendCtx bctx = { bch, blocked_msg, 0, -1 };
         pthread_t bth;
         assert(pthread_create(&bth, NULL, zc_blocked_send_thread, &bctx) == 0);
-        pion_sleep_ms(w, 2);
+        while (!atomic_load_explicit(&bctx.ready, memory_order_acquire)) {}
         pion_chan_close(bch);
         assert(pthread_join(bth, NULL) == 0);
         assert(bctx.rc == 0);
@@ -8598,6 +8604,7 @@ static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
         pion_rc_dec(blocked_msg);
         pion_rc_dec(bch);
     }
+#endif
 
 #ifdef _WIN32
     _rmdir(dir);

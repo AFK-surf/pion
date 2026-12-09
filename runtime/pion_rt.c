@@ -4387,7 +4387,7 @@ static PION_NOINLINE PION_IO_FN int pion_win_check_enoent(const wchar_t *wp) {
 }
 #endif
 
-static PION_NOINLINE PION_MINSIZE PION_IO_FN intptr_t pion_read_fd_once(
+static PION_NOINLINE PION_IO_FN intptr_t pion_read_fd_once(
     int fd, void *dst, size_t len) {
 #ifdef _WIN32
     unsigned int want = len > 0x40000000u ? 0x40000000u : (unsigned int)len;
@@ -4401,7 +4401,7 @@ static PION_NOINLINE PION_MINSIZE PION_IO_FN intptr_t pion_read_fd_once(
 #endif
 }
 
-static PION_NOINLINE PION_MINSIZE PION_IO_FN void *pion_read_fd_all_prefixed(
+static PION_NOINLINE PION_IO_FN void *pion_read_fd_all_prefixed(
     int fd, size_t init_cap, int as_bytes, int *err_out,
     const char *prefix, size_t prefix_len, char extra_byte, int has_extra) {
     const size_t max_len = (size_t)PION_MAX_CONTAINER_LEN;
@@ -4441,13 +4441,13 @@ done:
     return out;
 }
 
-static PION_NOINLINE PION_MINSIZE PION_IO_FN void *pion_read_fd_all(
+static PION_NOINLINE PION_IO_FN void *pion_read_fd_all(
     int fd, size_t init_cap, int as_bytes, int *err_out) {
     return pion_read_fd_all_prefixed(fd, init_cap, as_bytes, err_out, NULL, 0, 0, 0);
 }
 
 /* mode bits: bit 0 = as_bytes, bit 1 = strict_tri */
-static PION_NOINLINE PION_MINSIZE PION_IO_FN void *pion_read_file_obj(
+static PION_NOINLINE PION_IO_FN void *pion_read_file_obj(
     void *path_str, int mode, int32_t *status_out) {
     int as_bytes = mode & 1;
     int strict_tri = mode & 2;
