@@ -597,9 +597,27 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
     strip --strip-unneeded "$SIMD_OBJ"
   fi
   chmod 0644 "$SIMD_OBJ"
+  SIMD_STRIP_OBJ=""
+  if [ -f "$RT_DIR/pion_simd_strip.c" ]; then
+    SIMD_STRIP_OBJ="$WORK_DIR/pion_simd_strip.o"
+    set -f
+    # shellcheck disable=SC2086
+    "$CC" $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_simd_strip.c" -o "$SIMD_STRIP_OBJ"
+    set +f
+    if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
+      strip -x "$SIMD_STRIP_OBJ"
+    elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
+      strip --strip-unneeded "$SIMD_STRIP_OBJ"
+    fi
+    chmod 0644 "$SIMD_STRIP_OBJ"
+  fi
   SIMD_LIB_TMP="${SIMD_LIB}.simd.tmp.$$"
   rm -f "$SIMD_LIB_TMP"
-  pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
+  if [ -n "$SIMD_STRIP_OBJ" ]; then
+    pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ" "$SIMD_STRIP_OBJ"
+  else
+    pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
+  fi
 fi
 
 # Stage loose .o files for --out-dir callers before atomic publication.

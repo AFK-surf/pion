@@ -947,7 +947,12 @@ fi
 
 echo "=== 5. 4-row sparse-strip SIMD primitives (3-way bit-exact parity + OOB) ==="
 cat > "$TMP_DIR/strip4_parity.pion" <<'EOF'
-fn f32_hash(h : UInt, v : Float) -> UInt {
+fn f32_hash_raw(h : UInt, v : Float) -> UInt {
+  if v != v { panic("unexpected NaN in finite strip4 parity test") }
+  (h ^ v.reinterpret_as_uint()) * 16777619U
+}
+
+fn f32_hash_allow_nan(h : UInt, v : Float) -> UInt {
   let bits = if v != v { 0x7FC00000U } else { v.reinterpret_as_uint() }
   (h ^ bits) * 16777619U
 }
@@ -986,17 +991,43 @@ fn main(world : World) -> Unit {
     h = (h ^ d.reinterpret_as_uint()) * 16777619U
     let mut k = 0
     while k < 16 {
-      if loc[k] != loc[k] { panic("vertical line produced NaN in loc") }
-      h = f32_hash(h, loc[k])
+      h = f32_hash_raw(h, loc[k])
       k = k + 1
     }
     k = 0
     while k < 4 {
-      if acc[k] != acc[k] { panic("vertical line produced NaN in acc") }
-      h = f32_hash(h, acc[k])
+      h = f32_hash_raw(h, acc[k])
       k = k + 1
     }
     vi = vi + 1
+  }
+
+  // 2b. Extreme finite off-tile line (Folio parity: must preserve 16/16 alpha == 128, zero NaN)
+  let off_loc : FixedArray[Float] = FixedArray::make(16, 0.5f)
+  let off_acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
+  let off_line : FixedArray[Float] = [
+    Float::from_bits(0x7f400000), -Float::from_bits(0x71c00000),
+    Float::from_bits(0x7f000000), -Float::from_bits(0x71800000)
+  ]
+  let off_out : FixedArray[Byte] = FixedArray::make(16, (99).to_byte())
+  if simd_strip_line4(off_loc, off_acc, off_line, 0, 0.0f, 0.0f) != -1 { panic("off-tile dir") }
+  simd_strip_flush16(off_loc, off_out, 0, off_acc, false, -1, false)
+  let mut ok_i = 0
+  while ok_i < 16 {
+    if off_loc[ok_i].reinterpret_as_uint() != (0.5f).reinterpret_as_uint() { panic("off-tile loc mutated") }
+    if off_out[ok_i].to_int() != 128 { panic("off-tile alpha must stay 128") }
+    ok_i = ok_i + 1
+  }
+
+  // 2c. FLT_MAX finite endpoint with zero-height lanes must yield exact 0x00000000 (+0.0f)
+  let max_loc : FixedArray[Float] = FixedArray::make(16, 0.0f)
+  let max_acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
+  let max_line : FixedArray[Float] = [Float::from_bits(0x7f7fffff), 0.0f, 2.0f, 3.0f]
+  if simd_strip_line4(max_loc, max_acc, max_line, 0, 0.0f, 0.0f) != -1 { panic("fltmax dir") }
+  ok_i = 0
+  while ok_i < 16 {
+    if max_loc[ok_i].reinterpret_as_uint() != 0U { panic("fltmax zero-height lane must be +0.0f") }
+    ok_i = ok_i + 1
   }
 
   // 3. 200 pseudo-random lines + non-zero tile offsets
@@ -1019,9 +1050,9 @@ fn main(world : World) -> Unit {
     step = step + 1
   }
   let mut k = 0
-  while k < 16 { h = f32_hash(h, loc[k]); k = k + 1 }
+  while k < 16 { h = f32_hash_raw(h, loc[k]); k = k + 1 }
   k = 0
-  while k < 4 { h = f32_hash(h, acc[k]); k = k + 1 }
+  while k < 4 { h = f32_hash_raw(h, acc[k]); k = k + 1 }
 
   // 4. Aliasing: loc == acc and lines == loc
   let alias_arr : FixedArray[Float] = FixedArray::make(16, 0.0f)
@@ -1030,7 +1061,7 @@ fn main(world : World) -> Unit {
   let ad = simd_strip_line4(alias_arr, alias_arr, alias_arr, 4, 0.0f, 0.0f)
   h = (h ^ ad.reinterpret_as_uint()) * 16777619U
   k = 0
-  while k < 16 { h = f32_hash(h, alias_arr[k]); k = k + 1 }
+  while k < 16 { h = f32_hash_raw(h, alias_arr[k]); k = k + 1 }
 
   // 5. Flush16 across extreme floats, even_odd, aliasing, reset_loc, out_off, and loc==acc
   let pos_inf = 1.0f / 0.0f
@@ -1060,7 +1091,7 @@ fn main(world : World) -> Unit {
         k = 0
         while k < 32 { h = u8_hash(h, out[k]); k = k + 1 }
         k = 0
-        while k < 16 { h = f32_hash(h, fl[k]); k = k + 1 }
+        while k < 16 { h = f32_hash_allow_nan(h, fl[k]); k = k + 1 }
         rl_i = rl_i + 1
       }
       ai = ai + 1
@@ -1071,7 +1102,7 @@ fn main(world : World) -> Unit {
   // Flush16 with loc == acc and reset_loc == true
   simd_strip_flush16(alias_arr, out, 0, alias_arr, true, -1, true)
   k = 0
-  while k < 16 { h = u8_hash(h, out[k]); h = f32_hash(h, alias_arr[k]); k = k + 1 }
+  while k < 16 { h = u8_hash(h, out[k]); h = f32_hash_raw(h, alias_arr[k]); k = k + 1 }
 
   io_println(world, "STRIP4_HASH=" + h.to_string())
 }
@@ -1100,7 +1131,18 @@ if command -v nm >/dev/null 2>&1; then
     echo "FAIL: PION_RT_SIMD_LIB=0 build did not emit scalar pion_simd_strip_line4 fallback" >&2
     exit 1
   fi
-  echo "PASS: strip4 Native symbol external-vs-scalar fallback routing verified"
+  # Separate archive member gate: RGBA8-only binary must NOT pull pion_simd_strip_* symbols,
+  # and strip4-only binary must NOT pull pion_simd_fill_rgba8!
+  [ -f "$TMP_DIR/parity_rel" ] || { echo "FAIL: missing $TMP_DIR/parity_rel" >&2; exit 1; }
+  if nm "$TMP_DIR/parity_rel" 2>/dev/null | grep -Eq ' _?pion_simd_strip_(line4|flush16)$'; then
+    echo "FAIL: RGBA8-only binary pulled in pion_simd_strip_* symbols from libpionrt_simd.a!" >&2
+    exit 1
+  fi
+  if nm "$TMP_DIR/strip4_simd" 2>/dev/null | grep -Eq ' _?pion_simd_fill_rgba8$'; then
+    echo "FAIL: strip4-only binary pulled in pion_simd_fill_rgba8 from libpionrt_simd.a!" >&2
+    exit 1
+  fi
+  echo "PASS: strip4 Native symbol external-vs-scalar fallback + separate archive member (+0 B RGBA8) verified"
 fi
 
 if command -v node >/dev/null 2>&1; then
@@ -1153,5 +1195,26 @@ for (const p of process.argv.slice(2)) {
 console.log('PASS: strip4_0imp.wasm (+ wasm-opt) 0-import, ok(0,6)=191254, traps OOB(1..5)');
 NODE_STRIP_EOF
 fi
+
+# User FFI symbol `__pion_strip_slice` must NOT collide with internal Wasm strip slice helper
+cat > "$TMP_DIR/strip4_ffi_name.pion" <<'EOF'
+pub extern "C" fn my_slice(a : Int) -> Int = "__pion_strip_slice" { a + 17 }
+pub extern "C" fn run() -> Int {
+  let loc : FixedArray[Float] = FixedArray::make(16, 0.0f)
+  let acc : FixedArray[Float] = FixedArray::make(4, 0.0f)
+  let xs : FixedArray[Float] = [0.0f, 0.0f, 2.0f, 3.0f]
+  simd_strip_line4(loc, acc, xs, 0, 0.0f, 0.0f) + my_slice(20)
+}
+fn main(w : World) -> Unit { io_println(w, run().to_string()) }
+EOF
+"$PIONC" build --release -o "$TMP_DIR/strip4_ffi_nat" "$TMP_DIR/strip4_ffi_name.pion"
+"$PIONC" build --target wasm32 --release -o "$TMP_DIR/strip4_ffi.wasm" "$TMP_DIR/strip4_ffi_name.pion"
+FFI_NAT_OUT="$("$TMP_DIR/strip4_ffi_nat")"
+[ "$FFI_NAT_OUT" = "36" ] || { echo "FAIL: strip4 FFI native got $FFI_NAT_OUT (want 36)" >&2; exit 1; }
+if command -v node >/dev/null 2>&1; then
+  FFI_WASM_OUT="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/strip4_ffi.wasm")"
+  [ "$FFI_WASM_OUT" = "36" ] || { echo "FAIL: strip4 FFI wasm got $FFI_WASM_OUT (want 36)" >&2; exit 1; }
+fi
+echo "PASS: user FFI symbol __pion_strip_slice compiles and returns 36 on Native and Wasm32"
 
 echo "=== W1-B RGBA8 + STRIP4 E2E ALL PASSED ==="

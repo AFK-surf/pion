@@ -544,9 +544,12 @@ static int32_t ref_strip_line4(
             float l = ref_strip_wmin(ref_strip_vmax_precise(ly, ymin[r]), ymax[r]);
             float rv = ref_strip_wmin(ref_strip_vmax_precise(ry, ymin[r]), ymax[r]);
             float h = ref_strip_fabs(rv - l);
-            float xr = rv * x_slope + base_yx;
-            float xl = l * x_slope + base_yx;
-            float a = h * (((xr + xl) * (-0.5f)) + px_rx);
+            float a = 0.0f;
+            if (h != 0.0f) {
+                float xr = rv * x_slope + base_yx;
+                float xl = l * x_slope + base_yx;
+                a = h * (((xr + xl) * (-0.5f)) + px_rx);
+            }
             loc16[col * 4 + r] = loc16[col * 4 + r] + (a * sign + acc[r]);
             acc[r] = h * sign + acc[r];
         }
@@ -617,6 +620,9 @@ static void test_simd_strip4_parity(void) {
         { -5.3f, -1.7f, 2.9f, 5.4f, -4.0f, 0.0f },
         { 0.001f, 0.0f, 3.999f, 0.002f, 0.0f, 0.0f },
         { 2.0f, -100.0f, 2.0001f, 100.0f, 0.0f, 0.0f },
+        /* Extreme finite off-tile lines (must keep existing loc without 0.0f * Inf -> NaN) */
+        { f32_from_bits(0x7f400000u), -f32_from_bits(0x71c00000u), f32_from_bits(0x7f000000u), -f32_from_bits(0x71800000u), 0.0f, 0.0f },
+        { f32_from_bits(0x7f7fffffu), 0.0f, 2.0f, 3.0f, 0.0f, 0.0f },
         /* Non-finite endpoints */
         { 1.0f, qnan, 2.0f, 3.0f, 0.0f, 0.0f },
         { 1.0f, 0.0f, qnan, 3.0f, 0.0f, 0.0f },
@@ -639,6 +645,32 @@ static void test_simd_strip4_parity(void) {
         assert(dg == dr);
         for (int k = 0; k < 16; k++) assert_f32_eq_exact(loc_g[k], loc_r[k], "edge_loc", k);
         for (int k = 0; k < 4; k++) assert_f32_eq_exact(acc_g[k], acc_r[k], "edge_acc", k);
+    }
+
+    /* Explicit off-tile preservation check matching Folio sparse_strip: 16/16 alpha stays 128. */
+    {
+        float loc_f[16], acc_f[4] = {0}, l_off[4] = {
+            f32_from_bits(0x7f400000u), -f32_from_bits(0x71c00000u),
+            f32_from_bits(0x7f000000u), -f32_from_bits(0x71800000u)
+        };
+        uint8_t out_f[16] = {0};
+        for (int k = 0; k < 16; k++) loc_f[k] = 0.5f;
+        PionArray al = make_arr(loc_f, 16, 4), aa = make_arr(acc_f, 4, 4);
+        PionArray alin = make_arr(l_off, 4, 4), ao = make_arr(out_f, 16, 1);
+        assert(pion_simd_strip_line4(&al, &aa, &alin, 0, 0.0f, 0.0f) == -1);
+        pion_simd_strip_flush16(&al, &ao, 0, &aa, 0, -1, 0);
+        for (int k = 0; k < 16; k++) {
+            assert(f32_bits(loc_f[k]) == f32_bits(0.5f));
+            assert(out_f[k] == 128u);
+        }
+    }
+
+    /* Extreme FLT_MAX x-coordinate with zero-height lanes must produce exact +0.0f (0x00000000), never NaN. */
+    {
+        float loc_f[16] = {0}, acc_f[4] = {0}, l_max[4] = { f32_from_bits(0x7f7fffffu), 0.0f, 2.0f, 3.0f };
+        PionArray al = make_arr(loc_f, 16, 4), aa = make_arr(acc_f, 4, 4), alin = make_arr(l_max, 4, 4);
+        assert(pion_simd_strip_line4(&al, &aa, &alin, 0, 0.0f, 0.0f) == -1);
+        for (int k = 0; k < 16; k++) assert(f32_bits(loc_f[k]) == 0u);
     }
 
     /* Sequential accumulation of 500 pseudo-random lines + aliasing cases. */
