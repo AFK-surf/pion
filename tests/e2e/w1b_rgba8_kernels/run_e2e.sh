@@ -925,7 +925,7 @@ let diagGot = null;
 const diagMod = new WebAssembly.Module(fs.readFileSync(path.join(tmpDir, 'wasm_trap_diag.wasm')));
 const diagImps = {
   pion_rt: {
-    __pion_rt_abi_v4() {},
+    __pion_rt_abi_v5() {},
     pion_panic_oob(idx, len) {
       diagGot = { idx, len };
       throw new Error('OOB_CAUGHT');

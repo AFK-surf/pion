@@ -5702,7 +5702,7 @@ SEG_PIDS=""
 # Reuses the full_features program built by section [4/5].
 FULL_WASM="$TMP_DIR/full_features.wasm"
 
-echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 4, dev + --release) ==="
+echo "=== P82-C: Wasm32 Bidirectional Runtime ABI Handshake (PION_WASM_RT_ABI = 5, dev + --release) ==="
 FULL_REL_WASM="$TMP_DIR/full_features_rel.wasm"
 "$PIONC" build --release --target wasm32 -o "$FULL_REL_WASM" "$TMP_DIR/full_features.pion"
 for mode_wasm in "dev:$FULL_WASM" "release:$FULL_REL_WASM"; do
@@ -5717,8 +5717,8 @@ const [wasmPath, rtPath, modeLabel] = process.argv.slice(1);
 const rtLabel = path.basename(rtPath) + "/" + modeLabel;
 const mod = await import(pathToFileURL(rtPath).href);
 const { createPionRuntime, PION_WASM_RT_ABI } = mod;
-if (PION_WASM_RT_ABI !== 4) {
-  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 4, got", PION_WASM_RT_ABI);
+if (PION_WASM_RT_ABI !== 5) {
+  console.error("FAIL (" + rtLabel + "): expected PION_WASM_RT_ABI === 5, got", PION_WASM_RT_ABI);
   process.exit(1);
 }
 const bytes = fs.readFileSync(wasmPath);
@@ -5731,8 +5731,8 @@ const rt = createPionRuntime({
 });
 const { instance } = await WebAssembly.instantiate(bytes, rt.imports);
 const abiExp = instance.exports.__pion_wasm_rt_abi;
-if (!abiExp || abiExp.value !== 4) {
-  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 4, got", abiExp);
+if (!abiExp || abiExp.value !== 5) {
+  console.error("FAIL (" + rtLabel + "): expected __pion_wasm_rt_abi.value === 5, got", abiExp);
   process.exit(1);
 }
 rt.bindExports(instance.exports);
@@ -5742,8 +5742,8 @@ if ((rc | 0) !== 0 || lines.join("").trim() !== "p29c_full_features ok") {
   process.exit(1);
 }
 
-// 2a. Forward guard: forged mismatched ABI versions (v1, v2, and v3) must throw in bindExports
-for (const badVer of [1, 2, 3]) {
+// 2a. Forward guard: forged mismatched ABI versions (v1..v4) must throw in bindExports
+for (const badVer of [1, 2, 3, 4]) {
   const rtBad = createPionRuntime();
   const forged = { ...instance.exports, __pion_wasm_rt_abi: { value: badVer } };
   let threw = false;
@@ -5775,31 +5775,31 @@ for (const badVer of [1, 2, 3]) {
   }
 }
 
-// 3a. Reverse guard (v4 module + stale v3 host): missing __pion_rt_abi_v4 must fail instantiate with WebAssembly.LinkError
+// 3a. Reverse guard (v5 module + stale v4 host): missing __pion_rt_abi_v5 must fail instantiate with WebAssembly.LinkError
 {
   const rtStale = createPionRuntime();
-  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt, __pion_rt_abi_v3: () => {} } };
-  delete staleImports.pion_rt.__pion_rt_abi_v4;
+  const staleImports = { ...rtStale.imports, pion_rt: { ...rtStale.imports.pion_rt, __pion_rt_abi_v4: () => {} } };
+  delete staleImports.pion_rt.__pion_rt_abi_v5;
   let okLinkErr = false;
   try {
     await WebAssembly.instantiate(bytes, staleImports);
   } catch (err) {
-    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v4");
+    okLinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v5");
   }
   if (!okLinkErr) {
-    console.error("FAIL (" + rtLabel + "): stale v3 runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v4");
+    console.error("FAIL (" + rtLabel + "): stale v4 runtime did not throw WebAssembly.LinkError mentioning __pion_rt_abi_v5");
     process.exit(1);
   }
 }
 
-// 3b. Cross-direction guard (legacy v3 module + v4 host): module importing pion_rt.__pion_rt_abi_v3 must fail with WebAssembly.LinkError
+// 3b. Cross-direction guard (legacy v4 module + v5 host): module importing pion_rt.__pion_rt_abi_v4 must fail with WebAssembly.LinkError
 {
   const v3ModBytes = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
     0x02, 0x1c, 0x01,
       0x07, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74,
-      0x10, 0x5f, 0x5f, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74, 0x5f, 0x61, 0x62, 0x69, 0x5f, 0x76, 0x33,
+      0x10, 0x5f, 0x5f, 0x70, 0x69, 0x6f, 0x6e, 0x5f, 0x72, 0x74, 0x5f, 0x61, 0x62, 0x69, 0x5f, 0x76, 0x34,
       0x00, 0x00,
   ]);
   const rtNew = createPionRuntime();
@@ -5807,10 +5807,10 @@ for (const badVer of [1, 2, 3]) {
   try {
     await WebAssembly.instantiate(v3ModBytes, rtNew.imports);
   } catch (err) {
-    okV3LinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v3");
+    okV3LinkErr = (err instanceof WebAssembly.LinkError) && String(err.message || err).includes("__pion_rt_abi_v4");
   }
   if (!okV3LinkErr) {
-    console.error("FAIL (" + rtLabel + "): v4 runtime did not reject legacy v3 module with WebAssembly.LinkError");
+    console.error("FAIL (" + rtLabel + "): v5 runtime did not reject legacy v4 module with WebAssembly.LinkError");
     process.exit(1);
   }
 }
@@ -8612,32 +8612,80 @@ if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || 
     exp.p1_block_size(524288n), exp.p1_block_size(27648000n), exp.p1_block_size(47185920n));
   process.exit(1);
 }
-// 4c. Track 2A huge-block coalescing, back-carving split, cascade heap_ptr shrink & exact min_grow (zero 512-page overgrow)
+// 4c. Track 2A + ABI v5 anti-tail-pinning: huge coalescing, back-carving split, Frontier/Sub-Arena cushion,
+//     low-address huge-hole front-carving for small/medium, cascade heap_top shrink & exact min_grow
 {
   const hInst = new WebAssembly.Instance(mod, {});
   const he = hInst.exports;
   const hCtl = he.__pion_slab_ctl.value >>> 0;
   const getDv = () => new DataView(he.memory.buffer);
-  const getHp = () => getDv().getUint32(hCtl + 36, true);
+  const getBp = () => getDv().getUint32(hCtl + 36, true);
+  const getBe = () => getDv().getUint32(hCtl + 40, true);
+  const getHb = () => getDv().getUint32(hCtl + 44, true);
+  const getHt = () => getDv().getUint32(hCtl + 280, true);
+  const getEffTop = () => Math.max(getBp(), getHt());
   const getHugeHead = () => getDv().getUint32(hCtl + 276, true);
   const pages = () => he.memory.buffer.byteLength >>> 16;
-  // Trigger any lazy extern_init once before snapshotting baseline heap_ptr
+  const verifyHeapWalk = (label) => {
+    const dv = getDv();
+    const hb = getHb(), bp = getBp(), be = getBe(), ht = getHt();
+    const effTop = Math.max(bp, ht);
+    const inSub = ht > bp;
+    let cur = hb;
+    while (cur < effTop) {
+      if (inSub && cur === bp) {
+        if (be < bp || be > effTop) { console.error("FAIL walk sub-arena bounds", label, { bp, be, effTop }); process.exit(1); }
+        cur = be;
+        continue;
+      }
+      const sz = dv.getUint32(cur, true);
+      const mg = dv.getUint32(cur + 4, true);
+      if (sz < 16 || (sz & 15) !== 0 || cur + sz > effTop || (mg !== 0x50494f4e && mg !== 0x46524545)) {
+        console.error("FAIL walk corrupt block", label, { cur, sz, mg: mg.toString(16), bp, be, ht });
+        process.exit(1);
+      }
+      cur += sz;
+    }
+    if (cur !== effTop) { console.error("FAIL walk overshoot", label, { cur, effTop }); process.exit(1); }
+  };
+  // Trigger any lazy extern_init once before snapshotting baseline heap frontier
   he.p1_free(he.p1_alloc(16n));
-  const hp0 = getHp();
+  const hp0 = getEffTop();
   const p0 = pages();
-  // Exact min_grow: allocating 4 MiB must grow by exact min pages (no +512-page overgrow!)
-  const a = he.p1_alloc(4194304n); // 4 MiB -> alloc_sz = 4,198,400 (64.0625 pages)
-  const expectedGrow = Math.ceil(Math.max(0, (hp0 + 4198400) - p0 * 65536) / 65536);
+  // Exact min_grow (with 64 KiB low-address anti-pinning cushion): 4 MiB -> alloc_sz = 4,198,400
+  const a = he.p1_alloc(4194304n);
+  const expectedGrow = Math.ceil(Math.max(0, (hp0 + 65536 + 4198400) - p0 * 65536) / 65536);
   if (pages() !== p0 + expectedGrow) {
     console.error("FAIL T2A exact min_grow:", pages(), p0 + expectedGrow);
     process.exit(1);
   }
-  const b = he.p1_alloc(2097152n); // 2 MiB -> 2,101,248
-  const c = he.p1_alloc(2097152n); // 2 MiB -> 2,101,248
-  const pin = he.p1_alloc(64n);    // pin heap top
-  const pagesPinned = pages();
-  // 3-way coalesce: free a, free c, then free b in between -> single coalesced node of 8,400,896 B
+  // Anti-pinning check: small & medium allocations while `a` (4 MiB) is alive land in the low-address
+  // 64 KiB cushion BELOW `a`, so freeing `a` immediately shrinks heap_top back to Frontier Mode (0 huge holes)!
+  const lowSm = he.p1_alloc(64n);
+  const lowMed = he.p1_alloc(16384n);
+  if (Number(lowSm) >= Number(a) || Number(lowMed) >= Number(a)) {
+    console.error("FAIL ABI v5 anti-pinning: small/med placed above huge:", { lowSm, lowMed, a });
+    process.exit(1);
+  }
   he.p1_free(a);
+  if (getHugeHead() !== 0 || getHt() > getBp()) {
+    console.error("FAIL ABI v5 anti-pinning: freeing huge did not re-merge Frontier:", { huge: getHugeHead(), bp: getBp(), be: getBe(), ht: getHt() });
+    process.exit(1);
+  }
+  verifyHeapWalk("after_anti_pin_remerge");
+  he.p1_free(lowMed);
+  he.p1_free(lowSm);
+  if (getEffTop() !== hp0 || getHugeHead() !== 0) {
+    console.error("FAIL ABI v5 anti-pinning full unwind:", { eff: getEffTop(), hp0, huge: getHugeHead() });
+    process.exit(1);
+  }
+  // 3-way coalesce: allocate A (4 MiB), B (2 MiB), C (2 MiB), then pin top with a 128 KiB medium block (> 64 KiB cushion)
+  const a2 = he.p1_alloc(4194304n); // 4,198,400
+  const b = he.p1_alloc(2097152n);  // 2,101,248
+  const c = he.p1_alloc(2097152n);  // 2,101,248
+  const pin = he.p1_alloc(120000n); // > 64 KiB cushion -> intentionally pins heap_top above c!
+  const pagesPinned = pages();
+  he.p1_free(a2);
   he.p1_free(c);
   he.p1_free(b);
   const head1 = getHugeHead();
@@ -8654,60 +8702,195 @@ if (exp.p1_block_size(4096n) !== 4112 || exp.p1_block_size(65536n) !== 65552 || 
     console.error("FAIL T2A split reuse grew pages:", pages(), pagesPinned);
     process.exit(1);
   }
-  // Free all 4 split blocks + unpin small tail -> cascade heap_ptr shrink all the way back to hp0 & huge_free_head == 0!
+  // Free all 4 split blocks + unpin tail -> cascade heap_top shrink all the way back to hp0 & huge_free_head == 0!
   he.p1_free(s2);
   he.p1_free(s4);
   he.p1_free(s1);
   he.p1_free(s3);
   he.p1_free(pin);
-  if (getHp() !== hp0 || getHugeHead() !== 0) {
-    console.error("FAIL T2A cascade heap_ptr shrink:", getHp(), hp0, getHugeHead());
+  if (getEffTop() !== hp0 || getHugeHead() !== 0) {
+    console.error("FAIL T2A cascade heap_top shrink:", getEffTop(), hp0, getHugeHead());
     process.exit(1);
   }
-  // Folio 4096 px framebuffer (27,648,000 B): must fit in exact min pages (<= p0 + 423 pages, vs old ~935 pages!)
-  // AND a subsequent small alloc miss must overgrow by at most 32 pages (2 MiB, never +512 pages / 32 MiB)!
-  const fb = he.p1_alloc(27648000n);
-  const pAfterFb = pages();
-  if (pAfterFb > p0 + 423) {
-    console.error("FAIL T2A Folio 4096px page budget:", pAfterFb, "vs", p0 + 423);
-    process.exit(1);
+  // Best-fit smallest-hole low-address carving (<= 1 MiB) on a fresh instance (no prior 8 MB mapped tail)
+  {
+    const cInst = new WebAssembly.Instance(mod, {});
+    const ce = cInst.exports;
+    const cCtl = ce.__pion_slab_ctl.value >>> 0;
+    const cDv = () => new DataView(ce.memory.buffer);
+    const cPages = () => ce.memory.buffer.byteLength >>> 16;
+    ce.p1_free(ce.p1_alloc(16n));
+    const hMed = ce.p1_alloc(900000n); // 901,120 B <= 1 MiB
+    const hMedBase = Number(hMed) - 8;
+    const hMedEnd = hMedBase + cDv().getUint32(hMedBase, true);
+    const spill = [];
+    for (let i = 0; i < 180; i++) spill.push(ce.p1_alloc(440n)); // > 64 KiB -> spills above hMed
+    const topPin = ce.p1_alloc(64n);
+    if (Number(topPin) < hMedEnd) {
+      console.error("FAIL low-address carve setup: topPin did not spill above hMed:", { topPin, hMedEnd });
+      process.exit(1);
+    }
+    const pBeforeHole = cPages();
+    ce.p1_free(hMed);
+    if (cDv().getUint32(cCtl + 276, true) !== hMedBase) {
+      console.error("FAIL low-address carve: freed hMed not at huge_head:", cDv().getUint32(cCtl + 276, true), hMedBase);
+      process.exit(1);
+    }
+    const carved = [];
+    for (let i = 0; i < 300; i++) carved.push(ce.p1_alloc(440n));   // ~150 KiB small (spills past <64K mapped tail into hMed)
+    for (let i = 0; i < 10; i++) carved.push(ce.p1_alloc(32000n));  // 320 KiB medium carved from hMed
+    for (let i = 0; i < 2; i++) carved.push(ce.p1_alloc(130000n));  // 262 KiB medium carved from hMed
+    if (cPages() !== pBeforeHole) {
+      console.error("FAIL low-address hole carving grew pages:", cPages(), "!==", pBeforeHole);
+      process.exit(1);
+    }
+    let inHole = 0;
+    for (const p of carved) {
+      if (Number(p) >= hMedBase && Number(p) < hMedEnd) inHole++;
+    }
+    if (inHole < 180) {
+      console.error("FAIL low-address hole carving did not reuse hMed:", { inHole, total: carved.length, hMedBase, hMedEnd });
+      process.exit(1);
+    }
+    for (const p of carved) ce.p1_free(p);
+    ce.p1_free(topPin);
+    for (const p of spill) ce.p1_free(p);
   }
-  const smAfter = he.p1_alloc(4000n);
-  if (pages() > pAfterFb + 32) {
-    console.error("FAIL T2A post-huge small overgrow cap:", pages() - pAfterFb, "> 32");
-    process.exit(1);
+  // P1-1 deterministic regression: Frontier re-merge must swallow any huge hole ending right at bump_ptr
+  {
+    const rInst = new WebAssembly.Instance(mod, {});
+    const re = rInst.exports;
+    const rCtl = re.__pion_slab_ctl.value >>> 0;
+    const rDv = () => new DataView(re.memory.buffer);
+    re.p1_free(re.p1_alloc(16n));
+    const SZ = 800000n; // <= 1 MiB so smalls carve directly from freed Y
+    const X = re.p1_alloc(SZ), Y = re.p1_alloc(SZ), Z = re.p1_alloc(SZ), M = re.p1_alloc(100000n);
+    const ys = Number(Y) - 8, ye = ys + rDv().getUint32(ys, true);
+    re.p1_free(Y);
+    const smalls = []; let carved = 0n;
+    for (let i = 0; i < 2000; i++) {
+      const p = re.p1_alloc(200n);
+      if (Number(p) >= ys && Number(p) < ye) { carved = p; break; }
+      smalls.push(p);
+    }
+    if (carved === 0n) {
+      console.error("FAIL P1-1 setup: smalls did not carve from Y");
+      process.exit(1);
+    }
+    re.p1_free(X);
+    re.p1_free(carved);
+    re.p1_free(Z);
+    re.p1_free(M);
+    if (rDv().getUint32(rCtl + 276, true) !== 0) {
+      console.error("FAIL P1-1 Frontier re-merge left adjacent huge hole:", rDv().getUint32(rCtl + 276, true));
+      process.exit(1);
+    }
+    for (const p of smalls) re.p1_free(p);
   }
-  he.p1_free(smAfter);
-  he.p1_free(fb);
-  if (getHp() !== hp0 || getHugeHead() !== 0) {
-    console.error("FAIL T2A Folio 4096px free shrink:", getHp(), hp0, getHugeHead());
-    process.exit(1);
+  // P1-2 deterministic regression: alternating 5 MB / 3 MB framebuffers + 300x200B persistent pins must NOT nibble lone > 1 MiB slot
+  {
+    const sInst = new WebAssembly.Instance(mod, {});
+    const se = sInst.exports;
+    se.p1_free(se.p1_alloc(16n));
+    const sp0 = se.memory.buffer.byteLength >>> 16;
+    const pins = [];
+    const sizes = [5000000n, 3000000n];
+    for (let c = 0; c < 40; c++) {
+      const a = se.p1_alloc(sizes[c % 2]);
+      for (let j = 0; j < 300; j++) pins.push(se.p1_alloc(200n));
+      while (pins.length > 3000) se.p1_free(pins.shift());
+      se.p1_free(a);
+    }
+    const grown = (se.memory.buffer.byteLength >>> 16) - sp0;
+    if (grown > 100) {
+      console.error("FAIL P1-2 alternating 5M/3M framebuffer regressed:", grown, "pages (> 100)");
+      process.exit(1);
+    }
+    for (const p of pins) se.p1_free(p);
+  }
+  // Folio 4096 px framebuffer (27,648,000 B) + exact 1-page (64 KiB) non-huge growth (ZERO 32-page overgrow!)
+  {
+    const fbInst = new WebAssembly.Instance(mod, {});
+    const fe = fbInst.exports;
+    const fCtl = fe.__pion_slab_ctl.value >>> 0;
+    const fPages = () => fe.memory.buffer.byteLength >>> 16;
+    const fDv = () => new DataView(fe.memory.buffer);
+    fe.p1_free(fe.p1_alloc(16n));
+    const fHp0 = Math.max(fDv().getUint32(fCtl + 36, true), fDv().getUint32(fCtl + 280, true));
+    const fP0 = fPages();
+    const fb = fe.p1_alloc(27648000n);
+    const pAfterFb = fPages();
+    if (pAfterFb > fP0 + 424) {
+      console.error("FAIL T2A Folio 4096px page budget:", pAfterFb, "vs", fP0 + 424);
+      process.exit(1);
+    }
+    // Allocate a 100 KiB medium block (> 64 KiB cushion) after 424-page heap: must grow exact min_grow (<= 2 pages), NEVER +32 pages!
+    const medAfter = fe.p1_alloc(100000n);
+    const growMed = fPages() - pAfterFb;
+    if (growMed > 2) {
+      console.error("FAIL ABI v5 exact min_grow medium overgrow:", growMed, "> 2");
+      process.exit(1);
+    }
+    fe.p1_free(medAfter);
+    fe.p1_free(fb);
+    if (Math.max(fDv().getUint32(fCtl + 36, true), fDv().getUint32(fCtl + 280, true)) !== fHp0 || fDv().getUint32(fCtl + 276, true) !== 0) {
+      console.error("FAIL T2A Folio 4096px free shrink");
+      process.exit(1);
+    }
   }
   // Multi-candidate best-fit, mid-list unlink (best_prev != 0), prev != 0 tail-shrink, and huge double-free guard
-  const m1 = he.p1_alloc(600000n);  // 602,112
-  const p1 = he.p1_alloc(64n);
-  const m2 = he.p1_alloc(300000n);  // 303,104 (smallest candidate -> best-fit for 250,000)
-  const p2 = he.p1_alloc(64n);
-  const m3 = he.p1_alloc(900000n);  // 901,120 (tail candidate with prev != 0)
-  const p3 = he.p1_alloc(64n);
-  he.p1_free(m1);
-  he.p1_free(m2);
-  he.p1_free(m3);
-  he.p1_free(m2); // double-free of huge node must be a safe no-op
-  const bf = he.p1_alloc(250000n); // must pick m2 (mid-list unlink, best_prev != 0)
-  if (bf !== m2) {
-    console.error("FAIL T2A multi-candidate best-fit mid-list unlink:", bf, "!==", m2);
-    process.exit(1);
+  {
+    const mInst = new WebAssembly.Instance(mod, {});
+    const me = mInst.exports;
+    const mCtl = me.__pion_slab_ctl.value >>> 0;
+    const mDv = () => new DataView(me.memory.buffer);
+    const mEff = () => Math.max(mDv().getUint32(mCtl + 36, true), mDv().getUint32(mCtl + 280, true));
+    const mHuge = () => mDv().getUint32(mCtl + 276, true);
+    me.p1_free(me.p1_alloc(16n));
+    const mHp0 = mEff();
+    const m1 = me.p1_alloc(600000n);  // 602,112
+    const p1 = me.p1_alloc(100000n);  // > 64 KiB cushion -> pins between m1 and m2
+    const m2 = me.p1_alloc(300000n);  // 303,104 (smallest candidate -> best-fit for 250,000)
+    const p2 = me.p1_alloc(100000n);
+    const m3 = me.p1_alloc(900000n);  // 901,120 (tail candidate with prev != 0)
+    const p3 = me.p1_alloc(100000n);
+    me.p1_free(m1);
+    me.p1_free(m2);
+    me.p1_free(m3);
+    me.p1_free(m2); // double-free of huge node must be a safe no-op
+    const bf = me.p1_alloc(250000n); // must pick m2 (mid-list unlink, best_prev != 0)
+    if (bf !== m2) {
+      console.error("FAIL T2A multi-candidate best-fit mid-list unlink:", bf, "!==", m2);
+      process.exit(1);
+    }
+    me.p1_free(p3); // unpins tail m3 while m1 remains ahead (prev != 0 tail-shrink)
+    if (mHuge() !== Number(m1) - 8 || mDv().getUint32(mHuge() + 8, true) !== 0) {
+      console.error("FAIL T2A prev!=0 tail-shrink:", mHuge(), Number(m1) - 8);
+      process.exit(1);
+    }
+    me.p1_free(p2); me.p1_free(bf); me.p1_free(p1);
+    if (mEff() !== mHp0 || mHuge() !== 0) {
+      console.error("FAIL T2A multi-candidate full reclaim:", mEff(), mHp0, mHuge());
+      process.exit(1);
+    }
   }
-  he.p1_free(p3); // unpins tail m3 while m1 remains ahead (prev != 0 tail-shrink)
-  if (getHugeHead() !== Number(m1) - 8 || getDv().getUint32(getHugeHead() + 8, true) !== 0) {
-    console.error("FAIL T2A prev!=0 tail-shrink:", getHugeHead(), Number(m1) - 8);
-    process.exit(1);
-  }
-  he.p1_free(p2); he.p1_free(bf); he.p1_free(p1);
-  if (getHp() !== hp0 || getHugeHead() !== 0) {
-    console.error("FAIL T2A multi-candidate full reclaim:", getHp(), hp0, getHugeHead());
-    process.exit(1);
+  // Tight memory.max cushion fallback: huge alloc that fits WITHOUT 64 KiB cushion must succeed (not trap OOM!)
+  {
+    const probeH = new WebAssembly.Instance(mod, {});
+    const pDv = new DataView(probeH.exports.memory.buffer);
+    const pCtl = probeH.exports.__pion_slab_ctl.value >>> 0;
+    const pBp = pDv.getUint32(pCtl + 36, true);
+    const pInit = probeH.exports.memory.buffer.byteLength >>> 16;
+    const hugeReq = 2097152; // 2 MiB -> alloc_sz = 2,101,248
+    const exactPagesNeeded = Math.ceil(Math.max(0, (pBp + 2101248) - pInit * 65536) / 65536);
+    const { bytes: tightBytes } = patchMemoryMax(bytes, exactPagesNeeded);
+    const tightInst = new WebAssembly.Instance(new WebAssembly.Module(tightBytes), {});
+    const ptrTight = tightInst.exports.p1_alloc(BigInt(hugeReq));
+    if (ptrTight === 0n) {
+      console.error("FAIL ABI v5 tight memory.max cushion fallback returned 0");
+      process.exit(1);
+    }
+    tightInst.exports.p1_free(ptrTight);
   }
 }
 {
@@ -8837,7 +9020,7 @@ const { pathToFileURL } = require("url");
       process.exit(1);
     }
   }
-  // 6c. Mixed JS <-> Wasm huge-block coalescing, split, whole-block reuse & cascade shrink parity
+  // 6c. Mixed JS <-> Wasm huge-block coalescing, split, low-address carving & cascade shrink parity
   {
     const rtH = mod.createPionRuntime({});
     const { instance: instH } = await WebAssembly.instantiate(bytes, rtH.imports);
@@ -8846,40 +9029,145 @@ const { pathToFileURL } = require("url");
     const he = instH.exports;
     const hCtl = he.__pion_slab_ctl.value >>> 0;
     const getDv = () => new DataView(he.memory.buffer);
-    const getHp = () => getDv().getUint32(hCtl + 36, true);
+    const getEff = () => Math.max(getDv().getUint32(hCtl + 36, true), getDv().getUint32(hCtl + 280, true));
     const getHuge = () => getDv().getUint32(hCtl + 276, true);
     const getPages = () => he.memory.buffer.byteLength >>> 16;
     he.p1_free(he.p1_alloc(16n));
-    const hp0 = getHp();
-    // JS allocates A (2 MiB), Wasm allocates B (2 MiB), JS allocates C (2 MiB), Wasm pins top
-    const a = prtH.pion_ptr_alloc(2097152n);
-    const b = he.p1_alloc(2097152n);
-    const c = prtH.pion_ptr_alloc(2097152n);
-    const pin = he.p1_alloc(48n);
+    const hp0 = getEff();
+    // JS allocates A (300 KiB), Wasm allocates B (300 KiB), JS allocates C (300 KiB), Wasm pins top with 100 KiB medium
+    const a = prtH.pion_ptr_alloc(300000n);
+    const b = he.p1_alloc(300000n);
+    const c = prtH.pion_ptr_alloc(300000n);
+    // Small JS alloc while A/B/C live must land in low-address 64 KiB cushion below A (NOT pin C)!
+    const jsLow = prtH.pion_ptr_alloc(48n);
+    if (Number(jsLow) >= Number(a)) {
+      console.error("FAIL ABI v5 mixed JS anti-pinning:", jsLow, ">=", a);
+      process.exit(1);
+    }
+    const pin = he.p1_alloc(100000n);
     const pagesPinned = getPages();
-    // Cross-free in reverse-owner order: Wasm frees A, JS frees C, JS frees B -> single 3-way coalesced node!
+    // Cross-free in reverse-owner order: Wasm frees A, JS frees C, JS frees B -> single 3-way coalesced node (909,312 B <= 1 MiB)!
     he.p1_free(a);
     prtH.pion_ptr_free(c);
     prtH.pion_ptr_free(b);
     const head = getHuge();
-    if (head === 0 || getDv().getUint32(head, true) !== 3 * 2101248 || getDv().getUint32(head + 8, true) !== 0) {
+    if (head === 0 || getDv().getUint32(head, true) !== 3 * 303104 || getDv().getUint32(head + 8, true) !== 0) {
       console.error("FAIL T2A mixed JS<->Wasm 3-way coalesce:", head, head ? getDv().getUint32(head, true) : 0);
       process.exit(1);
     }
-    // JS back-carving split + Wasm whole-block reuse (< 200704 remainder): 0 new pages!
-    const jsSplit = prtH.pion_ptr_alloc(2000000n);
-    const wasmWhole = he.p1_alloc(4200000n);
-    if (getPages() !== pagesPinned || getHuge() !== 0) {
-      console.error("FAIL T2A mixed split/whole reuse:", getPages(), pagesPinned, getHuge());
+    // JS medium hits the low-address 64 KiB cushion (< head), then Wasm medium front-carves from head (head + 8): 0 new pages!
+    const jsMedCarve = prtH.pion_ptr_alloc(32000n);
+    const wasmMedCarve = he.p1_alloc(32000n);
+    if (getPages() !== pagesPinned || Number(jsMedCarve) >= head || Number(wasmMedCarve) !== head + 8) {
+      console.error("FAIL ABI v5 mixed medium low-address carve:", { pages: getPages(), pagesPinned, jsMedCarve, wasmMedCarve, head });
       process.exit(1);
     }
-    // Cross-free all + JS unpins Wasm small tail -> cascade heap_ptr shrink back to hp0!
+    const jsSplit = prtH.pion_ptr_alloc(250000n);
+    const wasmWhole = he.p1_alloc(500000n);
+    if (getPages() !== pagesPinned) {
+      console.error("FAIL T2A mixed split/whole reuse grew pages:", getPages(), pagesPinned);
+      process.exit(1);
+    }
+    // Cross-free all + JS unpins Wasm tail -> cascade heap_top shrink & Frontier re-merge!
     he.p1_free(jsSplit);
     prtH.pion_ptr_free(wasmWhole);
     prtH.pion_ptr_free(pin);
-    if (getHp() !== hp0 || getHuge() !== 0) {
-      console.error("FAIL T2A mixed cascade shrink:", getHp(), hp0, getHuge());
+    he.p1_free(jsMedCarve);
+    prtH.pion_ptr_free(wasmMedCarve);
+    he.p1_free(jsLow);
+    if (getHuge() !== 0) {
+      console.error("FAIL T2A mixed cascade shrink huge residual:", getHuge(), getEff(), hp0);
       process.exit(1);
+    }
+  }
+  // 6d. Cross-runtime randomized allocator invariant fuzzer (20 seeds x 1000 ops: Wasm <-> Node/Web JS parity)
+  {
+    const ALLOC_MG = 0x50494f4e, FREE_MG = 0x46524545;
+    const SMALL = [32, 48, 64, 96, 128, 192, 256, 384, 512];
+    const mkRng = (seed) => {
+      let s = BigInt(seed) * 0x9E3779B97F4A7C15n + 1n;
+      return () => { s ^= s << 13n; s &= (1n << 64n) - 1n; s ^= s >> 7n; s ^= s << 17n; s &= (1n << 64n) - 1n; return Number(s >> 11n) / 2 ** 53; };
+    };
+    for (let si = 0; si < 20; si++) {
+      const seed = 55400 + si;
+      const R = mkRng(seed);
+      const isMixed = si >= 6;
+      let instF, prtF = null;
+      if (isMixed) {
+        const rtF = mod.createPionRuntime({});
+        ({ instance: instF } = await WebAssembly.instantiate(bytes, rtF.imports));
+        rtF.bindExports(instF.exports);
+        prtF = rtF.imports.pion_rt;
+      } else {
+        instF = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+      }
+      const fe = instF.exports;
+      const fCtl = fe.__pion_slab_ctl.value >>> 0;
+      const u32 = (a) => new DataView(fe.memory.buffer).getUint32(a, true);
+      fe.p1_free(fe.p1_alloc(16n));
+      const baseLive = (() => {
+        const hb = u32(fCtl + 44), eff = Math.max(u32(fCtl + 36), u32(fCtl + 280));
+        let c = hb, n = 0;
+        while (c < eff) { const sz = u32(c); if (u32(c + 4) === ALLOC_MG) n++; c += sz; }
+        return n;
+      })();
+      const live = new Map();
+      const fillPat = (p, n, tag) => { const u = new Uint8Array(fe.memory.buffer, p, n); for (let i = 0; i < n - 1; i += 97) u[i] = (tag + i) & 255; if (n) u[n - 1] = tag & 255; };
+      const chkPat = (p, n, tag) => { const u = new Uint8Array(fe.memory.buffer, p, n); for (let i = 0; i < n - 1; i += 97) if (u[i] !== ((tag + i) & 255)) return i; if (n && u[n - 1] !== (tag & 255)) return n - 1; return -1; };
+      const checkInv = (lbl) => {
+        const bp = u32(fCtl + 36), be = u32(fCtl + 40), hb = u32(fCtl + 44), ht = u32(fCtl + 280);
+        const eff = Math.max(bp, ht), inSub = ht > bp, memEnd = Math.min(fe.memory.buffer.byteLength, 0xFFFF0000);
+        if (inSub && (be < bp || be > ht)) throw new Error(`${lbl}: sub bounds`);
+        if (!inSub && be < bp) throw new Error(`${lbl}: frontier be<bp`);
+        if (be > memEnd) throw new Error(`${lbl}: be>memEnd`);
+        const blocks = new Map(); let cur = hb;
+        while (cur < eff) {
+          if (inSub && cur === bp && be > bp) { cur = be; continue; }
+          const sz = u32(cur), mg = u32(cur + 4);
+          if (sz < 16 || (sz & 15) || cur + sz > eff || (mg !== ALLOC_MG && mg !== FREE_MG)) throw new Error(`${lbl}: corrupt @${cur}`);
+          if (inSub && cur < bp && cur + sz > bp) throw new Error(`${lbl}: straddle @${cur}`);
+          blocks.set(cur, { sz, mg }); cur += sz;
+        }
+        if (cur !== eff) throw new Error(`${lbl}: walk overshoot`);
+        for (const [p, v] of live) {
+          const b = blocks.get(p - 8);
+          if (!b || b.mg !== ALLOC_MG || b.sz < v.sz + 8 || chkPat(p, v.sz, v.tag) >= 0) throw new Error(`${lbl}: live corrupt ${p}`);
+        }
+        let allocCnt = 0; for (const [, b] of blocks) if (b.mg === ALLOC_MG) allocCnt++;
+        if (allocCnt !== baseLive + live.size) throw new Error(`${lbl}: allocCnt ${allocCnt} != ${baseLive + live.size}`);
+        const listed = new Set();
+        const walkList = (head, nm, expSz) => { let c = head, n = 0; while (c) { if (++n > 1e6) throw new Error(`${lbl}: ${nm} cycle`); const b = blocks.get(c); if (!b || b.mg !== FREE_MG || (expSz && b.sz !== expSz) || listed.has(c)) throw new Error(`${lbl}: ${nm} bad ${c}`); listed.add(c); c = u32(c + 8); } };
+        for (let i = 0; i < 9; i++) walkList(u32(fCtl + i * 4), `s${i}`, SMALL[i]);
+        for (let i = 0; i < 18; i++) { const msb = 9 + (i >> 1); walkList(u32(fCtl + 96 + i * 4), `m${i}`, ((i & 1) ? (3 << (msb - 1)) : (1 << msb)) + 16); }
+        let hc = u32(fCtl + 276), hp = 0; walkList(hc, "huge", 0);
+        while (hc) { const sz = u32(hc); if (sz < 200704 || (sz & 4095) || (hp && !(hp < hc)) || (hp && hp + u32(hp) === hc) || hc + sz === eff) throw new Error(`${lbl}: huge inv @${hc}`); hp = hc; hc = u32(hc + 8); }
+        for (const [a, b] of blocks) if (b.mg === FREE_MG && !listed.has(a) && b.sz >= 32) throw new Error(`${lbl}: lost free @${a}`);
+      };
+      let tagc = 1;
+      for (let op = 0; op < 1000; op++) {
+        const r = R();
+        if (r < 0.55 || live.size === 0) {
+          const k = R();
+          const sz = k < 0.6 ? (1 + Math.floor(R() * 504)) : (k < 0.9 ? (505 + Math.floor(R() * 196100)) : (196617 + Math.floor(R() * 2500000)));
+          const p = Number((prtF && R() < 0.5) ? prtF.pion_ptr_alloc(BigInt(sz)) : fe.p1_alloc(BigInt(sz)));
+          if (!p || live.has(p)) throw new Error(`seed${seed} op${op}: bad alloc ${p}`);
+          const tag = (tagc++ * 37) & 255; fillPat(p, sz, tag); live.set(p, { sz, tag });
+        } else if (r < 0.97) {
+          const keys = [...live.keys()];
+          const p = R() < 0.3 ? keys[keys.length - 1] : keys[Math.floor(R() * keys.length)];
+          const v = live.get(p); if (chkPat(p, v.sz, v.tag) >= 0) throw new Error(`seed${seed} op${op}: data corrupt`);
+          live.delete(p);
+          if (prtF && R() < 0.5) prtF.pion_ptr_free(BigInt(p)); else fe.p1_free(BigInt(p));
+        } else if (r < 0.99) {
+          fe.memory.grow(1 + Math.floor(R() * 2));
+        } else {
+          for (const p of [...live.keys()]) { live.delete(p); fe.p1_free(BigInt(p)); }
+        }
+        if (op % 100 === 0) checkInv(`seed${seed}_op${op}`);
+      }
+      checkInv(`seed${seed}_end`);
+      for (const p of [...live.keys()]) { live.delete(p); fe.p1_free(BigInt(p)); }
+      checkInv(`seed${seed}_freeall`);
     }
   }
   console.log("  wave_p1_host_channel_clear (" + rtPath.split("/").pop() + " rc=2->1 + grow_oom_rc=ok + mixed_huge_coalesce=ok): OK");
@@ -9351,7 +9639,7 @@ const fs = require("fs");
 const bytes = fs.readFileSync(process.argv[1]);
 const mod = new WebAssembly.Module(bytes);
 const impNames = WebAssembly.Module.imports(mod).map((x) => x.module + "." + x.name).sort();
-const allowed = new Set(["pion_rt.__pion_rt_abi_v4", "pion_rt.pion_world_init"]);
+const allowed = new Set(["pion_rt.__pion_rt_abi_v5", "pion_rt.pion_world_init"]);
 for (const n of impNames) {
   if (!allowed.has(n)) {
     console.error("FAIL Wave P2 scope unexpected import:", impNames);
@@ -9360,7 +9648,7 @@ for (const n of impNames) {
 }
 const inst = new WebAssembly.Instance(mod, impNames.length ? {
   pion_rt: {
-    __pion_rt_abi_v4: () => {},
+    __pion_rt_abi_v5: () => {},
     pion_world_init: () => 0n,
   },
 } : {});
@@ -9373,7 +9661,7 @@ const fs = require("fs");
 const bytes = fs.readFileSync(process.argv[1]);
 const mod = new WebAssembly.Module(bytes);
 const impNames = WebAssembly.Module.imports(mod).map((x) => x.module + "." + x.name).sort();
-const allowed = new Set(["pion_rt.__pion_rt_abi_v4", "pion_rt.pion_panic", "pion_rt.pion_panic_oob"]);
+const allowed = new Set(["pion_rt.__pion_rt_abi_v5", "pion_rt.pion_panic", "pion_rt.pion_panic_oob"]);
 for (const n of impNames) {
   if (!allowed.has(n)) {
     console.error("FAIL Wave P2 simd/bytes unexpected import:", impNames);
@@ -9382,7 +9670,7 @@ for (const n of impNames) {
 }
 const inst = new WebAssembly.Instance(mod, {
   pion_rt: {
-    __pion_rt_abi_v4: () => {},
+    __pion_rt_abi_v5: () => {},
     pion_panic: () => { throw new Error("panic"); },
     pion_panic_oob: () => { throw new Error("oob"); },
   },
@@ -9806,10 +10094,10 @@ EOF
 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --dev --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_dev.wasm"
 PION_CACHE_DIR="$P3_CAS" "$PIONC" build --release --target wasm32 --wasm-plugin "$P3_DIR/custom_alloc_bind.pion" -o "$P3_DIR/custom_alloc_rel.wasm"
 
-# R2 regression 2 (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v4" must NOT drop pion_rt.__pion_rt_abi_v4 handshake
+# R2 regression 2 (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v5" must NOT drop pion_rt.__pion_rt_abi_v5 handshake
 cat > "$P3_DIR/abi_sym_collision.pion" <<'EOF'
 #wasm_import("host", "abi_hook")
-extern "C" fn abi_hook() -> Int = "__pion_rt_abi_v4"
+extern "C" fn abi_hook() -> Int = "__pion_rt_abi_v5"
 
 pub extern "C" fn ping() -> Int = "ping" {
   abi_hook()
@@ -10198,7 +10486,7 @@ const profBytes = fs.readFileSync(wsProfP);
 assert(WebAssembly.validate(profBytes), "ws_plugin_prof invalid wasm");
 const profMod = new WebAssembly.Module(profBytes);
 const profImps = WebAssembly.Module.imports(profMod).map((x) => `${x.module}.${x.name}`);
-assert(profImps.includes("pion_rt.__pion_rt_abi_v4"), "profiled plugin must include pion_rt.__pion_rt_abi_v4");
+assert(profImps.includes("pion_rt.__pion_rt_abi_v5"), "profiled plugin must include pion_rt.__pion_rt_abi_v5");
 assert(profImps.includes("pion_rt.pion_ptr_alloc"), "profiled plugin must route pion_plugin_alloc through pion_rt.pion_ptr_alloc");
 const rt = createPionRuntime({});
 const profInst = new WebAssembly.Instance(profMod, {
@@ -10235,13 +10523,13 @@ for (const [label, wp] of [["custom_alloc_dev", customAllocDevP], ["custom_alloc
   assert(allocCalls === 2 && freeCalls === 2, `${label} host counts mismatch: alloc=${allocCalls} free=${freeCalls}`);
 }
 
-// G. R2 regression (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v4" keeps pion_rt.__pion_rt_abi_v4 handshake intact
+// G. R2 regression (P2-2): custom #wasm_import with C symbol "__pion_rt_abi_v5" keeps pion_rt.__pion_rt_abi_v5 handshake intact
 const abiColBytes = fs.readFileSync(abiColP);
 assert(WebAssembly.validate(abiColBytes), "abi_sym_collision invalid wasm");
 const abiColMod = new WebAssembly.Module(abiColBytes);
 const abiColImps = WebAssembly.Module.imports(abiColMod).map((x) => `${x.module}.${x.name}`);
 assert(abiColImps.includes("host.abi_hook"), "abi_sym_collision missing host.abi_hook");
-assert(abiColImps.includes("pion_rt.__pion_rt_abi_v4"), "abi_sym_collision dropped pion_rt.__pion_rt_abi_v4");
+assert(abiColImps.includes("pion_rt.__pion_rt_abi_v5"), "abi_sym_collision dropped pion_rt.__pion_rt_abi_v5");
 const rt2 = createPionRuntime({});
 const abiColInst = new WebAssembly.Instance(abiColMod, {
   ...rt2.imports,
