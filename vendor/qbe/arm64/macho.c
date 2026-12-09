@@ -3820,13 +3820,23 @@ arm64_macho_finish(FILE *outf)
 {
 	iterstash(emit_stash_cb, 0);
 
-	/* Ensure at least __text exists so MH_OBJECT is always valid even for empty files */
+	/* Ensure at least __text exists so MH_OBJECT is always valid even for empty files.
+	 * Order non-zerofill sections before zerofill sections so every file-backed
+	 * section satisfies (fileoff - seg_fileoff == vmaddr) and seg_filesize <= seg_vmsize. */
+	size_t *sec_order = emalloc((M.nsecs ? M.nsecs : 1) * sizeof *sec_order);
 	uint32_t n_active = 0;
+	for (size_t i = 0; i < M.nsecs; i++)
+		M.secs[i].out_sect_num = 0;
 	for (size_t i = 0; i < M.nsecs; i++) {
-		if (sec_size(&M.secs[i]) > 0 || i == SEC_TEXT) {
+		if (!M.secs[i].is_zerofill && (sec_size(&M.secs[i]) > 0 || i == SEC_TEXT)) {
+			sec_order[n_active] = i;
 			M.secs[i].out_sect_num = (int)(++n_active);
-		} else {
-			M.secs[i].out_sect_num = 0;
+		}
+	}
+	for (size_t i = 0; i < M.nsecs; i++) {
+		if (M.secs[i].is_zerofill && sec_size(&M.secs[i]) > 0) {
+			sec_order[n_active] = i;
+			M.secs[i].out_sect_num = (int)(++n_active);
 		}
 	}
 
@@ -3837,37 +3847,47 @@ arm64_macho_finish(FILE *outf)
 	uint32_t dysym_cmd_size = (uint32_t)sizeof(DysymtabCmd);
 	uint32_t sizeofcmds = seg_cmd_size + bv_cmd_size + sym_cmd_size + dysym_cmd_size;
 
+	/* Align seg_fileoff to the max alignment of all active file-backed sections
+	 * so (seg_fileoff + s->vmaddr) is always naturally aligned to (1 << s->align_log2). */
+	uint64_t max_al = 8;
+	for (uint32_t oi = 0; oi < n_active; oi++) {
+		Sec *s = &M.secs[sec_order[oi]];
+		if (s->is_zerofill)
+			continue;
+		uint64_t al = 1ULL << s->align_log2;
+		if (al > max_al)
+			max_al = al;
+	}
+
 	/* Layout sections in vmaddr and fileoff */
-	uint64_t file_pos = align_up((uint64_t)sizeof(MachHeader64) + sizeofcmds, 8);
+	uint64_t file_pos = align_up((uint64_t)sizeof(MachHeader64) + sizeofcmds, max_al);
 	uint64_t seg_fileoff = file_pos;
 	uint64_t vm_pos = 0;
 
-	/* Non-zerofill sections first in fileoff, all active sections in vmaddr */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num)
-			continue;
+	for (uint32_t oi = 0; oi < n_active; oi++) {
+		Sec *s = &M.secs[sec_order[oi]];
 		uint64_t al = 1ULL << s->align_log2;
 		vm_pos = align_up(vm_pos, al);
 		s->vmaddr = vm_pos;
 		uint64_t sz = sec_size(s);
 		if (!s->is_zerofill) {
-			uint64_t fal = al < 8 ? 8 : al;
-			file_pos = align_up(file_pos, fal);
-			s->fileoff = (uint32_t)file_pos;
-			file_pos += sz;
+			if (seg_fileoff + vm_pos > 0xffffffffULL || sz > 0xffffffffULL - (seg_fileoff + vm_pos))
+				die("macho: object exceeds 4 GiB offset limit");
+			s->fileoff = (uint32_t)(seg_fileoff + vm_pos);
+			vm_pos += sz;
+			file_pos = seg_fileoff + vm_pos;
 		} else {
 			s->fileoff = 0;
+			vm_pos += sz;
 		}
-		vm_pos += sz;
 	}
 	uint64_t seg_filesize = file_pos - seg_fileoff;
 	uint64_t seg_vmsize = vm_pos;
 
 	/* Layout relocations */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || s->nrelocs == 0) {
+	for (uint32_t oi = 0; oi < n_active; oi++) {
+		Sec *s = &M.secs[sec_order[oi]];
+		if (s->nrelocs == 0) {
 			s->reloff = 0;
 			continue;
 		}
@@ -3981,10 +4001,8 @@ arm64_macho_finish(FILE *outf)
 	seg.nsects = n_active;
 	buf_put(&out, &seg, sizeof seg);
 
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num)
-			continue;
+	for (uint32_t oi = 0; oi < n_active; oi++) {
+		Sec *s = &M.secs[sec_order[oi]];
 		Section64 sh;
 		memset(&sh, 0, sizeof sh);
 		memcpy(sh.sectname, s->sectname, 16);
@@ -4032,9 +4050,9 @@ arm64_macho_finish(FILE *outf)
 	buf_put(&out, &dst, sizeof dst);
 
 	/* Write section data */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || s->is_zerofill)
+	for (uint32_t oi = 0; oi < n_active; oi++) {
+		Sec *s = &M.secs[sec_order[oi]];
+		if (s->is_zerofill)
 			continue;
 		if (out.len < s->fileoff)
 			buf_put_zeros(&out, s->fileoff - out.len);
@@ -4042,9 +4060,9 @@ arm64_macho_finish(FILE *outf)
 	}
 
 	/* Write relocation tables */
-	for (size_t i = 0; i < M.nsecs; i++) {
-		Sec *s = &M.secs[i];
-		if (!s->out_sect_num || s->nrelocs == 0)
+	for (uint32_t oi = 0; oi < n_active; oi++) {
+		Sec *s = &M.secs[sec_order[oi]];
+		if (s->nrelocs == 0)
 			continue;
 		if (out.len < s->reloff)
 			buf_put_zeros(&out, s->reloff - out.len);
@@ -4073,6 +4091,7 @@ arm64_macho_finish(FILE *outf)
 	free(strtab.data);
 	free(order);
 	free(old_to_new);
+	free(sec_order);
 	macho_free_state();
 }
 

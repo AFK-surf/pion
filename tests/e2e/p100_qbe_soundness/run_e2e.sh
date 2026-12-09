@@ -382,4 +382,154 @@ assert far_ld > 0 and far_st > 0, (
 )
 PY
 
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles)"
+# Verify arm64_apple --obj Mach-O LC_SEGMENT_64 layout invariants:
+# - non-zerofill sections precede zerofill sections
+# - every file-backed section has (offset - seg.fileoff == addr) and natural alignment
+# - seg.filesize <= seg.vmsize even for odd-word (4 mod 8) __text + __literal4 / align-16 / __bss / TLV
+# Use two non-fmov float constants in 1-op and 2-op variants so at least one guarantees
+# (__text.size % 8 == 4) immediately followed by __literal4 (align 2^2 = 4).
+cat <<'SSA' > "$TMP_DIR/macho_odd_lit4_a.ssa"
+export function s $macho_odd_lit4_a(s %a) {
+@start
+	%x =s add %a, s_1.234567
+	ret %x
+}
+SSA
+
+cat <<'SSA' > "$TMP_DIR/macho_odd_lit4_b.ssa"
+export function s $macho_odd_lit4_b(s %a) {
+@start
+	%x =s add %a, s_1.234567
+	%y =s add %x, %a
+	ret %y
+}
+SSA
+
+cat <<'SSA' > "$TMP_DIR/macho_mixed_sec.ssa"
+data $m_const16 = align 16 { l 11, l 22 }
+data $m_data = align 8 { l 33 }
+data $m_bss = align 16 { z 48 }
+thread data $m_tls = align 8 { l 77 }
+export function l $macho_mixed_read() {
+@start
+	%a =l loadl $m_const16
+	%b =l loadl $m_data
+	%c =l loadl $m_bss
+	%d =l loadl thread $m_tls
+	%s1 =l add %a, %b
+	%s2 =l add %s1, %c
+	%s3 =l add %s2, %d
+	ret %s3
+}
+SSA
+
+cat <<'SSA' > "$TMP_DIR/macho_empty.ssa"
+SSA
+
+"$QBE" -t arm64_apple --obj -o "$TMP_DIR/macho_odd_lit4_a.o" "$TMP_DIR/macho_odd_lit4_a.ssa"
+"$QBE" -t arm64_apple --obj -o "$TMP_DIR/macho_odd_lit4_b.o" "$TMP_DIR/macho_odd_lit4_b.ssa"
+"$QBE" -t arm64_apple --obj -o "$TMP_DIR/macho_mixed_sec.o" "$TMP_DIR/macho_mixed_sec.ssa"
+"$QBE" -t arm64_apple --obj -o "$TMP_DIR/macho_empty.o" "$TMP_DIR/macho_empty.ssa"
+
+python3 - "$TMP_DIR/macho_odd_lit4_a.o" "$TMP_DIR/macho_odd_lit4_b.o" "$TMP_DIR/macho_mixed_sec.o" "$TMP_DIR/macho_empty.o" "$TMP_DIR/pm_arm64_apple.o" <<'PY'
+import struct, sys
+
+MH_MAGIC_64 = 0xfeedfacf
+LC_SEGMENT_64 = 0x19
+LC_SYMTAB = 0x2
+S_ZEROFILL = 0x1
+S_THREAD_LOCAL_ZEROFILL = 0x12
+
+saw_odd_text_with_lit4 = False
+saw_mixed_align16_tlv_bss = False
+
+for path in sys.argv[1:]:
+    buf = open(path, "rb").read()
+    magic, cputype, cpusub, filetype, ncmds, sizeofcmds, flags, res = struct.unpack_from("<IIIIIIII", buf, 0)
+    assert magic == MH_MAGIC_64, f"{path}: bad magic {magic:#x}"
+    off = 32
+    found_seg = False
+    nsects_total = 0
+    symtab_info = None
+    sects_seen = {}
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", buf, off)
+        if cmd == LC_SEGMENT_64:
+            found_seg = True
+            _, vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, sflags = struct.unpack_from(
+                "<16sQQQQIIII", buf, off + 8
+            )
+            assert vmaddr == 0, f"{path}: seg vmaddr={vmaddr}"
+            assert filesize <= vmsize, f"{path}: LC_SEGMENT_64 filesize ({filesize}) > vmsize ({vmsize})"
+            assert fileoff + filesize <= len(buf), f"{path}: segment overflows file"
+            nsects_total = nsects
+            seen_zf = False
+            sec_off = off + 72
+            for si in range(nsects):
+                sectname, segname, addr, size, soff, align, reloff, nreloc, secflags, r1, r2, r3 = struct.unpack_from(
+                    "<16s16sQQIIIIIIII", buf, sec_off + si * 80
+                )
+                sname = sectname.split(b"\0", 1)[0].decode("ascii", "replace")
+                sects_seen[sname] = (size, align)
+                al = 1 << align
+                assert addr % al == 0, f"{path}: sect {si} ({sname}) addr {addr} not {al}-aligned"
+                stype = secflags & 0xff
+                is_zf = stype in (S_ZEROFILL, S_THREAD_LOCAL_ZEROFILL)
+                if is_zf:
+                    seen_zf = True
+                    assert soff == 0, f"{path}: zerofill sect {si} ({sname}) has nonzero offset {soff}"
+                else:
+                    assert not seen_zf, f"{path}: non-zerofill sect {si} ({sname}) follows zerofill"
+                    assert soff % al == 0, f"{path}: sect {si} ({sname}) offset {soff} not {al}-aligned"
+                    assert soff - fileoff == addr, (
+                        f"{path}: sect {si} ({sname}) offset-fileoff ({soff - fileoff}) != addr ({addr})"
+                    )
+                    assert soff + size <= fileoff + filesize, f"{path}: sect {si} ({sname}) exceeds seg filesize"
+        elif cmd == LC_SYMTAB:
+            symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", buf, off + 8)
+            symtab_info = (symoff, nsyms, stroff, strsize)
+        off += cmdsize
+    assert found_seg, f"{path}: missing LC_SEGMENT_64"
+    assert symtab_info is not None, f"{path}: missing LC_SYMTAB"
+    symoff, nsyms, stroff, strsize = symtab_info
+    for ni in range(nsyms):
+        n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + ni * 16)
+        if (n_type & 0x0e) == 0x0e:  # N_SECT
+            assert 1 <= n_sect <= nsects_total, f"{path}: sym {ni} n_sect={n_sect} out of 1..{nsects_total}"
+    if "__text" in sects_seen and "__literal4" in sects_seen:
+        if (sects_seen["__text"][0] % 8) == 4 and sects_seen["__literal4"][1] == 2:
+            saw_odd_text_with_lit4 = True
+    if "__bss" in sects_seen and "__thread_vars" in sects_seen and "__data" in sects_seen:
+        if sects_seen["__data"][1] >= 4:
+            saw_mixed_align16_tlv_bss = True
+
+assert saw_odd_text_with_lit4, "regression must cover (__text.size % 8 == 4) + __literal4 (align 4)"
+assert saw_mixed_align16_tlv_bss, "regression must cover align-16 __data + __thread_vars + __bss"
+PY
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  for obj in "$TMP_DIR/macho_odd_lit4_a.o" "$TMP_DIR/macho_odd_lit4_b.o" "$TMP_DIR/macho_mixed_sec.o" "$TMP_DIR/macho_empty.o" "$TMP_DIR/pm_arm64_apple.o"; do
+    nm "$obj" >/dev/null
+    otool -l "$obj" >/dev/null
+  done
+  if [ "$(uname -m)" = "arm64" ]; then
+    cat <<'C' > "$TMP_DIR/macho_drv.c"
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+float macho_odd_lit4_a(float a);
+float macho_odd_lit4_b(float a);
+int64_t macho_mixed_read(void);
+int main(void) {
+	if (fabsf(macho_odd_lit4_a(2.0f) - 3.234567f) > 1e-5f) { printf("FAIL lit4_a\n"); return 1; }
+	if (fabsf(macho_odd_lit4_b(2.0f) - 5.234567f) > 1e-5f) { printf("FAIL lit4_b\n"); return 1; }
+	if (macho_mixed_read() != 121LL) { printf("FAIL mixed=%lld\n", (long long)macho_mixed_read()); return 1; }
+	return 0;
+}
+C
+    cc "$TMP_DIR/macho_odd_lit4_a.o" "$TMP_DIR/macho_odd_lit4_b.o" "$TMP_DIR/macho_mixed_sec.o" "$TMP_DIR/macho_drv.c" -o "$TMP_DIR/macho_drv"
+    "$TMP_DIR/macho_drv"
+  fi
+fi
+
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles + arm64 Mach-O LC_SEGMENT_64)"
