@@ -11157,6 +11157,102 @@ pub fn emit_file_sig_entries(f : SourceFile) -> String {
 }
 
 ///|
+/// Emit lightweight per-file declaration signatures + `#cdep`/`#cf*` + `#feff`
+/// without eager per-function `#fdep` summaries. Files containing any `fn` or
+/// `impl` method carry a `#sig-lite` marker so `drv_cached_file_sigs_summary`
+/// only escalates to full `emit_file_sig_entries` (`.fsig`) when a package's
+/// `const` initializers actually require function-body dependency analysis.
+/// Files without functions/methods emit byte-for-byte identical output to
+/// `emit_file_sig_entries` (including 0 bytes for comment-only units).
+pub fn emit_file_sig_entries_lite(f : SourceFile) -> String {
+  let mut has_fns = false
+  let mut hi = 0
+  while hi < f.decls.length() {
+    match f.decls[hi] {
+      DFn(_) => {
+        has_fns = true
+        break
+      }
+      DImpl(id) =>
+        if id.methods.length() > 0 {
+          has_fns = true
+          break
+        }
+      _ => ()
+    }
+    hi = hi + 1
+  }
+  let sb = StringBuilder()
+  if has_fns {
+    sb.write_string("#sig-lite\n")
+  }
+  let feff_acc = sig_feff_acc_new()
+  let empty_rm = resolved_method_map_empty()
+  let mut di = 0
+  while di < f.decls.length() {
+    match f.decls[di] {
+      DStruct(sd) => {
+        sb.write_string(format_struct_sig(sd))
+        sb.write_string("\n")
+      }
+      DEnum(ed) => {
+        sb.write_string(format_enum_sig(ed))
+        sb.write_string("\n")
+      }
+      DFn(fd) => {
+        sb.write_string(format_fn_sig(fd))
+        sb.write_string("\n")
+        let fkey = if fd.receiver_type.length() > 0 {
+          fd.receiver_type + "::" + fd.name
+        } else {
+          fd.name
+        }
+        write_feff_effect_line(sb, "#feff ", fkey, sig_compute_fn_effect_with_acc(feff_acc, fd, fd.receiver_type, []))
+        sb.write_string("\n")
+      }
+      DExternFn(ed) => {
+        sb.write_string(format_extern_fn_sig(ed))
+        sb.write_string("\n")
+      }
+      DTrait(td) => {
+        sb.write_string(format_trait_sig(td))
+        sb.write_string("\n")
+      }
+      DImpl(id) => {
+        sb.write_string(format_impl_sig(id))
+        sb.write_string("\n")
+        let mut mi = 0
+        while mi < id.methods.length() {
+          let md = id.methods[mi]
+          let mkey = id.target_type + "::" + md.name
+          sb.write_string("#fnm ")
+          sb.write_string(mkey)
+          sb.write_string("\n")
+          write_feff_effect_line(
+            sb,
+            "#feff ",
+            "impl:" + id.trait_name + "::" + id.target_type + "::" + md.name,
+            sig_compute_fn_effect_with_acc(feff_acc, md, id.target_type, id.type_params),
+          )
+          sb.write_string("\n")
+          mi = mi + 1
+        }
+      }
+      DConst(cd) => sig_emit_const_decl_entries(sb, cd, empty_rm, false)
+      DTest(_) => ()
+    }
+    di = di + 1
+  }
+  sb.write_string(handle_mark_line(f.handle_mask))
+  sb.to_string()
+}
+
+///|
+pub fn sig_is_lite_entries(sig_txt : String) -> Bool {
+  starts_with_str(sig_txt, "#sig-lite\n")
+}
+
+///|
 pub fn xpkg_is_const_scalar_expr(e : Expr) -> Bool {
   match e {
     EInt(_, _)
@@ -15149,9 +15245,19 @@ fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstI
               }
             }
           } else if sig_starts_with_at(src, start, nl, "#cfalias ") ||
-            sig_starts_with_at(src, start, nl, "#cfspread ") ||
-            sig_starts_with_at(src, start, nl, "#cfdef ") {
+            sig_starts_with_at(src, start, nl, "#cfspread ") {
             return None
+          } else if sig_starts_with_at(src, start, nl, "#cfdef ") {
+            // Allow plain data/opaque `#cfdef C.f|` and `#cfdef C.f|?` (aligned with
+            // `drv_cold_fsum_is_sig_safe`); escalate whenever a field names a callable.
+            let bar = sig_find_char_range(src, 124, start + 7, nl)
+            if bar < 0 {
+              return None
+            }
+            let rhs_len = nl - (bar + 1)
+            if rhs_len > 0 && !(rhs_len == 1 && src.code_unit_at(bar + 1) == 63) {
+              return None
+            }
           } else if sig_starts_with_at(src, start, nl, "#fdep ") {
             let bar = sig_find_char_range(src, 124, start + 6, nl)
             if bar > start + 6 {
@@ -15171,6 +15277,17 @@ fn sig_try_const_plan_from_sigs_fast(file_sigs : Array[String]) -> Option[ConstI
             let bar = sig_find_char_range(src, 124, start + 6, nl)
             if bar > start + 6 {
               local_fn_names.set(slice_str(src, start + 6, bar), true)
+            }
+          } else if sig_starts_with_at(src, start, nl, "#feff ") {
+            if !sig_starts_with_at(src, start + 6, nl, "impl:") {
+              let bar = sig_find_char_range(src, 124, start + 6, nl)
+              if bar > start + 6 {
+                local_fn_names.set(slice_str(src, start + 6, bar), true)
+              }
+            }
+          } else if sig_starts_with_at(src, start, nl, "#fnm ") {
+            if nl > start + 5 {
+              local_fn_names.set(slice_str(src, start + 5, nl), true)
             }
           } else if sig_starts_with_at(src, start, nl, "#derive(") {
             type_sb.write_string(slice_str(src, start, nl))
@@ -15370,6 +15487,13 @@ pub fn compute_const_init_plan_from_sigs(file_sigs : Array[String]) -> ConstInit
 
 ///|
 fn compute_const_init_plan_from_sigs_full(file_sigs : Array[String]) -> ConstInitPlan {
+  let mut lci = 0
+  while lci < file_sigs.length() {
+    if starts_with_str(file_sigs[lci], "#sig-lite\n") {
+      panic("compute_const_init_plan_from_sigs_full requires full file sigs, got #sig-lite")
+    }
+    lci = lci + 1
+  }
   let local_enums : Map[String, Bool] = Map([])
   let local_enum_variants : Map[String, Bool] = Map([])
   let local_enum_qual_variants : Map[String, Bool] = Map([])
@@ -22506,6 +22630,8 @@ pub struct FileSigsSummary {
 /// (excluding `#feff `, which is handled separately). Any other unrecognized line
 /// in `summarize_file_sigs` is folded into `sigs_hash` fail-closed.
 fn sig_is_known_meta_line(line : String) -> Bool {
+  line == "#sig-lite" ||
+  starts_with_str(line, "#fnm ") ||
   starts_with_str(line, "#cdep ") ||
   starts_with_str(line, "#cfdef ") ||
   starts_with_str(line, "#cfalias ") ||
@@ -22536,6 +22662,8 @@ fn sig_is_known_meta_at(s : String, pos : Int, end : Int) -> Bool {
   if pos >= end || s.code_unit_at(pos) != 35 {
     return false
   }
+  (end - pos == 9 && sig_starts_with_at(s, pos, end, "#sig-lite")) ||
+  sig_starts_with_at(s, pos, end, "#fnm ") ||
   sig_starts_with_at(s, pos, end, "#fmutlink ") ||
   sig_starts_with_at(s, pos, end, "#fmutfwd ") ||
   sig_starts_with_at(s, pos, end, "#fdep ") ||
@@ -22563,11 +22691,10 @@ fn sig_is_known_meta_at(s : String, pos : Int, end : Int) -> Bool {
 }
 
 ///|
-/// Reconstruct the exact same `sigs_hash` and `const_units` as `cli_prepare_qbe_units`
-/// from per-file signature texts (`emit_file_sig_entries`).
-pub fn summarize_file_sigs(
+fn summarize_file_sigs_with_plan(
   pkg_name : String,
   file_sigs : Array[String],
+  plan : ConstInitPlan,
 ) -> FileSigsSummary {
   let entries : Array[SigEntry] = []
   let const_units : Array[Int] = []
@@ -22631,7 +22758,6 @@ pub fn summarize_file_sigs(
     ci = ci + 1
   }
   sig_sb.write_string("\n")
-  let plan = compute_const_init_plan_from_sigs(file_sigs)
   if plan.order.length() > 0 || plan.has_cycle {
     sig_sb.write_string("const_init:")
     sig_sb.write_string(plan.plan_hash)
@@ -22657,6 +22783,40 @@ pub fn summarize_file_sigs(
     const_has_ambiguous_method: plan.has_ambiguous_method,
     has_main: has_main,
     unit_fn_effects: parse_feff_lines(feff_lines),
+  }
+}
+
+///|
+/// Reconstruct the exact same `sigs_hash` and `const_units` as `cli_prepare_qbe_units`
+/// from per-file signature texts (`emit_file_sig_entries`).
+pub fn summarize_file_sigs(
+  pkg_name : String,
+  file_sigs : Array[String],
+) -> FileSigsSummary {
+  summarize_file_sigs_with_plan(pkg_name, file_sigs, compute_const_init_plan_from_sigs(file_sigs))
+}
+
+///|
+/// Fast-path summarization over lightweight `#sig-lite` per-file signatures.
+/// Returns `Some(summary)` only when `sig_try_const_plan_from_sigs_fast` proves
+/// no function-body `#fdep` summaries can affect the constant init plan; returns
+/// `None` whenever full per-function `#fdep` (`.fsig`) summaries are required
+/// (including under `SIG_DEMAND_FORCE_FULL`). Callers running under
+/// `SIG_DEMAND_VERIFY` cross-check `Some(summary)` against `summarize_file_sigs`
+/// on full `.fsig` inputs.
+pub fn summarize_file_sigs_try_lite(
+  pkg_name : String,
+  file_sigs : Array[String],
+) -> Option[FileSigsSummary] {
+  if SIG_DEMAND_FORCE_FULL.load() != 0 {
+    return None
+  }
+  match sig_try_const_plan_from_sigs_fast(file_sigs) {
+    Some(plan) => {
+      sig_record_demand_sigs_trace(if plan.order.length() == 0 { "0" } else { "1" })
+      Some(summarize_file_sigs_with_plan(pkg_name, file_sigs, plan))
+    }
+    None => None
   }
 }
 

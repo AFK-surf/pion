@@ -3185,3 +3185,94 @@ test "sig_loop_fp_dirty_and_scratch_reset" {
     true,
   )
 }
+
+///|
+test "sig: emit_file_sig_entries_lite parity and Tier 2 escalation" {
+  // 1. Comment-only unit stays 0 bytes (required by CAS orphan/empty-sig contract).
+  let pr_empty = parse_source("empty.pion", "// only comments\n")
+  assert_eq(pr_empty.diagnostics.length(), 0)
+  let lite_empty = emit_file_sig_entries_lite(pr_empty.file)
+  assert_eq(lite_empty, "")
+  assert_true(!sig_is_lite_entries(lite_empty), "comment-only must not carry #sig-lite")
+
+  // 2. Const/struct-only unit (no fn/impl methods) is byte-identical to full sig,
+  //    including plain data struct-literal `#cfdef K_BOX.v|?` / `#cfdef K_BOX.*|` rows.
+  let pr_consts = parse_source(
+    "consts.pion",
+    #|struct Box { v : Int }
+    #|let K1 : Int = 40
+    #|let K2 : Int = K1 + 2
+    #|let K_BOX : Box = Box::{ v: 42 }
+    ,
+  )
+  assert_eq(pr_consts.diagnostics.length(), 0)
+  let lite_consts = emit_file_sig_entries_lite(pr_consts.file)
+  let full_consts = emit_file_sig_entries(pr_consts.file)
+  assert_eq(lite_consts, full_consts)
+  assert_true(!sig_is_lite_entries(lite_consts), "fn-less file must not carry #sig-lite")
+  assert_true(lite_consts.contains("#cfdef K_BOX.v|?"), "struct literal const must emit #cfdef ...|?")
+
+  // 3. Fast-path package with fn + impl + builtin-ctor + plain struct-literal consts matches full summarize_file_sigs.
+  let pr_fns = parse_source(
+    "fns.pion",
+    #|trait Show2 { fn show2(self : Self) -> String }
+    #|impl Show2 for Box {
+    #|  fn show2(self : Box) -> String { self.v.to_string() }
+    #|}
+    #|let K_ATOM : AtomicInt = AtomicInt::new(0)
+    #|pub fn add_one(x : Int) -> Int { x + 1 }
+    #|pub fn main(w : World) -> Unit { io_println(w, add_one(K_BOX.v).to_string()) }
+    ,
+  )
+  assert_eq(pr_fns.diagnostics.length(), 0)
+  let lite_fns = emit_file_sig_entries_lite(pr_fns.file)
+  let full_fns = emit_file_sig_entries(pr_fns.file)
+  assert_true(sig_is_lite_entries(lite_fns), "fn/impl file must carry #sig-lite")
+  assert_true(
+    full_fns.contains("#fdep add_one|") && full_fns.contains("#fdep Box::show2|"),
+    "full sig must contain fn/impl #fdep rows",
+  )
+  assert_true(
+    !lite_fns.contains("#fdep add_one|") && !lite_fns.contains("#fdep Box::show2|"),
+    "lite sig must omit fn/impl #fdep rows",
+  )
+  assert_true(lite_fns.contains("#fnm Box::show2\n"), "lite sig must record impl method name")
+  assert_true(lite_fns.contains("#feff add_one|"), "lite sig must retain #feff rows")
+  let full_sum = summarize_file_sigs("lite_pkg", [full_consts, full_fns])
+  match summarize_file_sigs_try_lite("lite_pkg", [lite_consts, lite_fns]) {
+    Some(lite_sum) => {
+      assert_eq(lite_sum.sigs_hash, full_sum.sigs_hash)
+      assert_eq(lite_sum.const_units.length(), full_sum.const_units.length())
+      assert_eq(lite_sum.const_init_order.length(), full_sum.const_init_order.length())
+      let mut i = 0
+      while i < full_sum.const_init_order.length() {
+        assert_eq(lite_sum.const_init_order[i], full_sum.const_init_order[i])
+        i = i + 1
+      }
+      assert_eq(lite_sum.has_main, full_sum.has_main)
+      assert_eq(lite_sum.unit_fn_effects.length(), full_sum.unit_fn_effects.length())
+    }
+    None => assert_true(false, "expected fast-path package to summarize via lite sigs")
+  }
+
+  // 4. Local fn call, impl method call, shadowed builtin receiver, closure const,
+  //    and callable-field `#cfdef` must escalate to Tier 2 (`None`).
+  let cases = [
+    "fn h() -> Int { 1 }\nlet C : Int = h()\n",
+    "struct S { x : Int }\ntrait T { fn mk() -> Int }\nimpl T for S { fn mk() -> Int { 1 } }\nlet C : Int = S::mk()\n",
+    "fn Array::zzz(x : Int) -> Int { x + 1 }\nlet C : Int = Array::zzz(9)\n",
+    "let C : Int = (fn() -> Int { 1 })()\n",
+    "struct Cb { f : () -> Int }\nfn mk() -> Int { 1 }\nlet C : Cb = Cb::{ f: mk }\n",
+  ]
+  let mut ci = 0
+  while ci < cases.length() {
+    let pr_c = parse_source("esc_" + ci.to_string() + ".pion", cases[ci])
+    assert_eq(pr_c.diagnostics.length(), 0)
+    let lite_c = emit_file_sig_entries_lite(pr_c.file)
+    assert_true(
+      summarize_file_sigs_try_lite("esc_pkg", [lite_c]) is None,
+      "case " + ci.to_string() + " must escalate to Tier 2 full sigs",
+    )
+    ci = ci + 1
+  }
+}
