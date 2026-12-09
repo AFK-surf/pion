@@ -48,6 +48,10 @@ if grep -q "__SIBLING_URL__" "$TMPD/dist/index.html"; then
   echo "FAIL: unresolved __SIBLING_URL__ in generated index.html" >&2
   exit 1
 fi
+if ! grep -q 'data-has-wasm="1"' "$TMPD/dist/index.html"; then
+  echo "FAIL: full build must mark data-has-wasm=\"1\"" >&2
+  exit 1
+fi
 if grep -q "·" "$TMPD/dist/index.html"; then
   echo "FAIL: forbidden middot in generated index.html" >&2
   exit 1
@@ -97,6 +101,10 @@ for f in index.html styles.css site.mjs sculpture-hero.mjs LICENSE THIRD_PARTY_N
 done
 if [ -f "$TMPD/dist_shell/assets/brand_rt.wasm" ] || [ -f "$TMPD/dist_shell/assets/pion_wasm_rt_web.mjs" ]; then
   echo "FAIL: --shell-only must not emit brand_rt.wasm or pion_wasm_rt_web.mjs" >&2
+  exit 1
+fi
+if ! grep -q 'data-has-wasm="0"' "$TMPD/dist_shell/index.html"; then
+  echo "FAIL: --shell-only must mark data-has-wasm=\"0\" so the page requests no Wasm runtime" >&2
   exit 1
 fi
 node --check "$TMPD/dist_shell/site.mjs"

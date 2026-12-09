@@ -1,5 +1,3 @@
-import { mountSculptureBackdrop } from './sculpture-hero.mjs';
-
 // Every number below is a measured result from the public benchmark suite
 // (AFK-surf/pion main@6948ac1, Apple M5 Max 18-core, 2026-12-09). Nothing is synthesised.
 const RACE = {
@@ -89,6 +87,7 @@ export async function initSite({ sculpture, brandKey }) {
     currentLightUI = resolveLight(themeMode);
     root.dataset.themeMode = themeMode;
     root.classList.toggle('in-light', currentLightUI);
+    // Themed screenshots carry no `src` in the markup: only the file for the current polarity is ever fetched.
     document.querySelectorAll('img[data-dark-src][data-light-src]').forEach((img) => {
       const want = currentLightUI ? img.dataset.lightSrc : img.dataset.darkSrc;
       if (img.getAttribute('src') !== want) img.src = want;
@@ -100,21 +99,104 @@ export async function initSite({ sculpture, brandKey }) {
   };
   applyThemeMode(themeMode, false);
   if (lightMQ && lightMQ.addEventListener) lightMQ.addEventListener('change', () => { if (themeMode === 'auto') applyThemeMode('auto', false); });
+  let themeVt = null;
+  const reducedMotion = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   if (themeBtn) {
     const order = ['auto', 'dark', 'daylight'];
-    themeBtn.addEventListener('click', () => applyThemeMode(order[(order.indexOf(themeMode) + 1) % order.length], true));
+    themeBtn.addEventListener('click', () => {
+      const next = order[(order.indexOf(themeMode) + 1) % order.length];
+      // Same polarity (auto -> dark on a dark OS): nothing visible changes, so nothing animates.
+      // Otherwise the new polarity opens as a circle from this button (View Transitions API): the DOM and
+      // the 3D backdrop change as one image. Without the API, or with reduced motion, it is an instant swap.
+      const flips = resolveLight(next) !== currentLightUI;
+      if (!flips || reducedMotion || isSnap || typeof document.startViewTransition !== 'function') { applyThemeMode(next, true); return; }
+      const r = themeBtn.getBoundingClientRect();
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      const vw = window.innerWidth, vh = window.innerHeight;
+      root.style.setProperty('--vt-x', `${cx.toFixed(1)}px`);
+      root.style.setProperty('--vt-y', `${cy.toFixed(1)}px`);
+      root.style.setProperty('--vt-r', `${Math.ceil(Math.hypot(Math.max(cx, vw - cx), Math.max(cy, vh - cy)))}px`);
+      root.classList.add('is-theme-vt');
+      const vt = document.startViewTransition(async () => {
+        applyThemeMode(next, true);
+        // On the plates backdrop the other polarity's hero plate is fetched only now: hold the reveal until it
+        // has pixels (or 600 ms at most), so the circle never opens onto an empty stage.
+        const plate = Array.from(document.querySelectorAll('.hero .mobile-plate-img')).find((img) => img.offsetParent !== null);
+        if (plate && !(plate.complete && plate.naturalWidth > 0)) {
+          plate.loading = 'eager';
+          await Promise.race([plate.decode().catch(() => {}), new Promise((done) => setTimeout(done, 600))]);
+        }
+      });
+      themeVt = vt;
+      // A second click before the reveal ends skips this transition: that rejects `ready`, which is expected.
+      vt.ready.catch(() => {});
+      vt.finished.finally(() => { if (themeVt === vt) { themeVt = null; root.classList.remove('is-theme-vt'); } });
+    });
   }
 
   // ── Copy buttons
+  const copyText = async (text) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+    } catch {}
+    try {
+      const back = document.activeElement;
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (back && typeof back.focus === 'function') back.focus({ preventScroll: true });
+      return ok;
+    } catch { return false; }
+  };
   document.querySelectorAll('[data-copy]').forEach((btn) => {
+    let timer = 0;
     btn.addEventListener('click', async () => {
-      try { await navigator.clipboard.writeText(btn.dataset.copy); } catch {}
-      const tag = btn.querySelector('.copy-tag');
-      if (!tag) return;
-      tag.textContent = lang === 'zh' ? '已复制' : 'Copied';
-      setTimeout(() => { tag.textContent = lang === 'zh' ? tag.dataset.zh : tag.dataset.en; }, 1400);
+      // Only say "Copied" when something reached the clipboard.
+      if (!(await copyText(btn.dataset.copy))) return;
+      btn.classList.add('is-copied');
+      clearTimeout(timer);
+      timer = setTimeout(() => btn.classList.remove('is-copied'), 1400);
     });
   });
+
+  // ── Segmented controls: one selection pill that slides between segments (never two pills cross-fading).
+  // A clipped overlay repeats the labels in the selected colours, so text inverts exactly where the pill is.
+  const segs = [];
+  const measureSeg = (seg) => {
+    const on = seg.el.querySelector(':scope > .is-on');
+    if (!on) return;
+    seg.el.style.setProperty('--seg-l', `${on.offsetLeft}px`);
+    seg.el.style.setProperty('--seg-r', `${seg.el.clientWidth - on.offsetLeft - on.offsetWidth}px`);
+  };
+  const syncSegs = () => segs.forEach(measureSeg);
+  document.querySelectorAll('.seg').forEach((el) => {
+    const items = Array.from(el.children);
+    const hi = document.createElement('div');
+    hi.className = 'seg-hi';
+    hi.setAttribute('aria-hidden', 'true');
+    for (const it of items) {
+      const sp = document.createElement('span');
+      sp.textContent = it.textContent;
+      if (it.dataset.en && it.dataset.zh) { sp.dataset.en = it.dataset.en; sp.dataset.zh = it.dataset.zh; }
+      hi.appendChild(sp);
+    }
+    el.appendChild(hi);
+    const seg = { el };
+    segs.push(seg);
+    measureSeg(seg);
+    el.classList.add('has-thumb');
+    new MutationObserver(() => measureSeg(seg)).observe(el, { subtree: true, attributes: true, attributeFilter: ['class'] });
+    if ('ResizeObserver' in window) new ResizeObserver(() => measureSeg(seg)).observe(el);
+  });
+  langHooks.push(syncSegs);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncSegs);
+  // The first placement is a fact, not an event: arm the slide only after it has been painted.
+  requestAnimationFrame(() => requestAnimationFrame(() => segs.forEach((seg) => seg.el.classList.add('is-armed'))));
 
   const onceVisible = (el, fn, threshold = 0.35) => {
     if (!el) return;
@@ -217,10 +299,12 @@ export async function initSite({ sculpture, brandKey }) {
       let bi = 0;
       vals.forEach((v, i) => { if (v != null && v < vals[bi]) bi = i; });
       const dots = vals.map((v, i) => (v == null ? '' : `<i class="dp-dot${i === 5 ? ' is-pion' : ''}" style="--x:${x(v)};--i:${i}" title="${EXEC_LANGS[i]} ${v.toFixed(2)} ms"></i>`)).join('');
-      const best = bi === 5 ? '' : `<span class="dp-tag is-best" style="--x:${x(vals[bi])}">${EXEC_LANGS[bi]} ${vals[bi].toFixed(2)}</span>`;
+      const bestText = `${EXEC_LANGS[bi]} ${vals[bi].toFixed(2)}`;
+      const pionText = `Pion ${pion.toFixed(2)}`;
+      const best = bi === 5 ? '' : `<span class="dp-tag is-best" style="--x:${x(vals[bi])};--n:${bestText.length}">${bestText}</span>`;
       const note = Array.isArray(sub) ? `<small data-en="${sub[0]}" data-zh="${sub[1]}">${lang === 'zh' ? sub[1] : sub[0]}</small>` : (sub ? `<small>${sub}</small>` : '');
       return `<div class="dp-row"><div class="dp-name mono">${name}${note}</div>
-        <div class="dp-axis">${dots}<span class="dp-tag is-pion" style="--x:${x(pion)}">Pion ${pion.toFixed(2)}</span>${best}</div></div>`;
+        <div class="dp-axis">${dots}<span class="dp-tag is-pion" style="--x:${x(pion)};--n:${pionText.length}">${pionText}</span>${best}</div></div>`;
     }).join('') + `<div class="dp-scale"><span></span><div class="dp-scale-in">${[25, 35, 45, 55, 65].map((v) => `<span style="--x:${x(v)}">${v}</span>`).join('')}</div></div>`;
   }
 
@@ -252,6 +336,28 @@ export async function initSite({ sculpture, brandKey }) {
     reveals.forEach((el) => io.observe(el));
   }
 
+  // ── Primary nav: mark the section under the reading line (sections without a nav entry mark nothing)
+  const spyLinks = new Map();
+  document.querySelectorAll('.nav-links a[href^="#"]').forEach((a) => {
+    const sec = document.getElementById(a.getAttribute('href').slice(1));
+    if (sec) spyLinks.set(sec, a);
+  });
+  if (spyLinks.size && 'IntersectionObserver' in window && !isSnap) {
+    const stops = Array.from(document.querySelectorAll('main > section, .mid > section'));
+    const live = new Set();
+    const spy = new IntersectionObserver((es) => {
+      for (const e of es) { if (e.isIntersecting) live.add(e.target); else live.delete(e.target); }
+      let cur = null;
+      for (const sec of stops) if (live.has(sec)) cur = sec;
+      spyLinks.forEach((a, sec) => {
+        const on = sec === cur;
+        a.classList.toggle('is-current', on);
+        if (on) a.setAttribute('aria-current', 'true'); else a.removeAttribute('aria-current');
+      });
+    }, { rootMargin: '-42% 0px -57% 0px' });
+    stops.forEach((sec) => spy.observe(sec));
+  }
+
   // ── Scroll choreography (rAF-coalesced, zero layout reads during scroll)
   const heroEl = document.getElementById('top');
   const progressEl = document.querySelector('.topbar-progress');
@@ -273,9 +379,38 @@ export async function initSite({ sculpture, brandKey }) {
   refreshDocH();
   updateScrollChoreo();
 
-  // ── Persistent 3D backdrop (locked v18 obsidian sculpture + v24 lensing)
+  // ── Backdrop. Phones and narrow windows show the pre-rendered studio plates and never download the WebGL
+  // sculpture module; everything else mounts the live 3D backdrop (locked v18 obsidian sculpture + v24 lensing).
+  // The inline boot script in <head> already made this choice before first paint; the same test runs here
+  // only when that script did not.
+  const bootChoice = root.dataset.backdrop;
+  const coarse = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches) || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  const usePlates = bootChoice ? bootChoice === 'plates' : (qs.get('plate') !== '1' && (coarse || window.innerWidth <= 900));
   const canvas = document.getElementById('bg-canvas');
-  if (canvas) {
+  if (usePlates) {
+    const t0 = performance.now();
+    root.classList.add('is-mobile-plates');
+    const plateEls = Array.from(document.querySelectorAll('.mobile-plate-img'));
+    let scheduled = false;
+    const drift = () => {
+      scheduled = false;
+      if (reducedMotion) return;
+      const vh = window.innerHeight || 844;
+      for (const img of plateEls) {
+        const r = img.parentElement.getBoundingClientRect();
+        const p = Math.max(-1, Math.min(1, (r.top + r.height * 0.5 - vh * 0.5) / vh));
+        img.style.transform = `translate3d(0, ${(p * -14).toFixed(1)}px, 0) scale(${(1.03 - Math.abs(p) * 0.03).toFixed(3)})`;
+      }
+    };
+    const scheduleDrift = () => { if (!scheduled) { scheduled = true; requestAnimationFrame(drift); } };
+    window.addEventListener('scroll', scheduleDrift, { passive: true });
+    window.addEventListener('resize', scheduleDrift, { passive: true });
+    drift();
+    // A plate that was display:none has no box until its polarity is shown: place it when the theme changes.
+    backdropCtrl = { setTheme() { drift(); } };
+    window.__siteReady = { brandKey, firstFrameMs: Math.round(performance.now() - t0), sizeKB: '0.0', wasmActive: false, mode: 'mobile-plates' };
+  } else if (canvas) {
+    const { mountSculptureBackdrop } = await import('./sculpture-hero.mjs');
     backdropCtrl = await mountSculptureBackdrop({
       canvas,
       sculpture,
