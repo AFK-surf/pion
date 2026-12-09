@@ -61,6 +61,7 @@ CORE_PID=""
 TLS_PID=""
 OS_PID=""
 FS_PID=""
+FETCH_PID=""
 MSVC_CSTUB_PID=""
 P124_PID=""
 P144_0_PID=""
@@ -75,6 +76,7 @@ dump_active_bg_logs() {
     "tls:$TLS_PID:$TMP_DIR/tls.log" \
     "os:$OS_PID:$TMP_DIR/os.log" \
     "fs:$FS_PID:$TMP_DIR/fs.log" \
+    "fetch:$FETCH_PID:$TMP_DIR/fetch.log" \
     "msvc_cstub:$MSVC_CSTUB_PID:$TMP_DIR/msvc_cstub.log" \
     "p124:$P124_PID:$TMP_DIR/p124.log" \
     "p144_0:$P144_0_PID:$TMP_DIR/p144_0.log" \
@@ -99,7 +101,7 @@ cleanup() {
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$FS_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$FS_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -574,6 +576,12 @@ OS_PID="$BG_PID"
 bg_start "$TMP_DIR/fs.log" env PION_CACHE_DIR="$TMP_DIR/cas_fs" \
   sh "$ROOT_DIR/std/fs/e2e/run_e2e.sh" "$PIONC"
 FS_PID="$BG_PID"
+if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  # std/fetch over loopback (Schannel has no server side: HTTPS cases skipped).
+  bg_start "$TMP_DIR/fetch.log" env PION_CACHE_DIR="$TMP_DIR/cas_fetch" \
+    sh "$ROOT_DIR/std/fetch/e2e/run_e2e.sh" "$PIONC"
+  FETCH_PID="$BG_PID"
+fi
 
 # Keep run_msvc_cstub_job.sh staged here, launched after the fast foreground
 # + core/tls/link_test wave finishes (~15s) so 4-vCPU Windows runners do not
@@ -1003,7 +1011,7 @@ CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
 echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
-for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/term std/tls; do
+for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/term std/tls std/fetch; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'
@@ -1471,6 +1479,10 @@ bg_finish "std/os + std/proc + std/term e2e" "$OS_PID" "$TMP_DIR/os.log"
 OS_PID=""
 bg_finish "std/fs e2e" "$FS_PID" "$TMP_DIR/fs.log"
 FS_PID=""
+if [ -n "$FETCH_PID" ]; then
+  bg_finish "std/fetch e2e" "$FETCH_PID" "$TMP_DIR/fetch.log"
+  FETCH_PID=""
+fi
 bg_finish "compiler core unit tests" "$CORE_PID" "$TMP_DIR/core_test.log"
 CORE_PID=""
 bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"

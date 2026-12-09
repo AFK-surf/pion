@@ -1,0 +1,313 @@
+///| std/fetch pure tests: URLs, redirects targets, headers, proxy selection,
+///| request heads, body framing and error kinds. Sockets, TLS, proxies and
+///| timeouts run in `e2e/run_e2e.sh`.
+
+fn url_of(s : String) -> Url {
+  match parse_url(s) {
+    Ok(u) => u
+    Err(e) => panic("parse_url " + s + ": " + e)
+  }
+}
+
+test "parse_url hosts, ports, targets and userinfo" {
+  let a = url_of("HTTPS://Example.COM/a/b?x=1#frag")
+  debug_assert(a.scheme == "https" && a.host == "example.com" && a.port == 443, "https default port")
+  debug_assert(a.target == "/a/b?x=1", "target without fragment: " + a.target)
+  let b = url_of("http://127.0.0.1:8080")
+  debug_assert(b.host == "127.0.0.1" && b.port == 8080 && b.target == "/", "ipv4 + port, empty path")
+  let c = url_of("http://[::1]:9000/p")
+  debug_assert(c.host == "::1" && c.port == 9000 && c.target == "/p", "ipv6 literal")
+  debug_assert(url_host_header(c) == "[::1]:9000", "ipv6 host header " + url_host_header(c))
+  let d = url_of("http://[2001:db8::1]/")
+  debug_assert(url_to_string(d) == "http://[2001:db8::1]/", "ipv6 default port")
+  let e = url_of("http://us%3Aer:p%40ss@h.example:81?q")
+  debug_assert(e.has_userinfo && e.username == "us:er" && e.password == "p@ss", "userinfo decoded")
+  debug_assert(e.target == "/?q" && url_to_string(e) == "http://h.example:81/?q", "query-only target, no userinfo")
+  let f = url_of("http://h/caf\u{e9}")
+  debug_assert(f.target == "/caf%C3%A9", "non-ascii encoded: " + f.target)
+}
+
+test "parse_url rejects" {
+  let bad = [
+    "ftp://h/", "h/path", "http:///p", "http://h:0/", "http://h:65536/", "http://h:8x/",
+    "http://[::1/", "http://[zz::1]/", "http://h/a\r\nX: y", "http://h/\u{0}", "http://ex ample/",
+    "http://u%zz@h/", "http://h:/x/../",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match parse_url(bad[i]) {
+      Ok(u) => debug_assert(bad[i] == "http://h:/x/../" && u.port == 80, "accepted " + bad[i])
+      Err(e) => debug_assert(e.length() > 0 && !e.contains("u%zz"), "message for " + bad[i] + ": " + e)
+    }
+    i = i + 1
+  }
+}
+
+test "resolve_url follows RFC 3986" {
+  let base = url_of("http://a.example:8080/b/c/d;p?q")
+  let cases = [
+    ("g", "http://a.example:8080/b/c/g"), ("./g", "http://a.example:8080/b/c/g"),
+    ("g/", "http://a.example:8080/b/c/g/"), ("/g", "http://a.example:8080/g"),
+    ("?y", "http://a.example:8080/b/c/d;p?y"), ("g?y", "http://a.example:8080/b/c/g?y"),
+    ("..", "http://a.example:8080/b/"), ("../g", "http://a.example:8080/b/g"),
+    ("../../../g", "http://a.example:8080/g"), ("/./g/../h", "http://a.example:8080/h"),
+    ("//other.example/x", "http://other.example/x"), ("https://s.example/z#f", "https://s.example/z"),
+    ("", "http://a.example:8080/b/c/d;p?q"), ("/sp ace", "http://a.example:8080/sp%20ace"),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    let (loc, want) = cases[i]
+    match resolve_url(base, loc) {
+      Ok(u) => debug_assert(url_to_string(u) == want, loc + " -> " + url_to_string(u) + " want " + want)
+      Err(e) => debug_assert(false, loc + ": " + e)
+    }
+    i = i + 1
+  }
+  debug_assert(resolve_url(base, "ftp://x/") is Err(_), "ftp redirect refused")
+  debug_assert(resolve_url(base, "/a\r\nSet-Cookie: x") is Err(_), "CRLF in Location refused")
+  let cred = url_of("http://u:p@a.example/x")
+  match resolve_url(cred, "/y") {
+    Ok(u) => debug_assert(!u.has_userinfo && u.username == "", "userinfo not carried")
+    Err(e) => debug_assert(false, e)
+  }
+  debug_assert(same_origin(url_of("http://a/x"), url_of("http://A:80/y")), "same origin")
+  debug_assert(!same_origin(url_of("http://a/x"), url_of("https://a/x")), "scheme differs")
+  debug_assert(!same_origin(url_of("http://a/x"), url_of("http://a:81/x")), "port differs")
+}
+
+test "headers keep order, case and repeated values" {
+  let h = headers_new()
+  debug_assert(headers_add(h, "X-Multi", "one") is Ok(_), "add")
+  debug_assert(headers_add(h, "Content-Type", " text/plain\t") is Ok(_), "add trimmed")
+  debug_assert(headers_add(h, "x-multi", "two") is Ok(_), "add again")
+  debug_assert(headers_get(h, "CONTENT-type") == Some("text/plain"), "case-insensitive get, trimmed")
+  let all = headers_get_all(h, "X-MULTI")
+  debug_assert(all.length() == 2 && all[0] == "one" && all[1] == "two", "multi values in order")
+  debug_assert(headers_name_at(h, 2) == "x-multi", "original case kept")
+  debug_assert(headers_set(h, "X-Multi", "three") is Ok(_), "set")
+  debug_assert(headers_get_all(h, "x-multi").length() == 1 && headers_len(h) == 2, "set replaces all")
+  headers_remove(h, "content-type")
+  debug_assert(!headers_has(h, "Content-Type") && headers_len(h) == 1, "remove")
+  let bad = [("X-A", "v\r\nX-Injected: 1"), ("X-A", "v\nx"), ("X-A", "v\u{0}"), ("X A", "v"), ("", "v"), ("X:A", "v"), ("X-A", "a\u{1}b")]
+  let mut i = 0
+  while i < bad.length() {
+    let (n, v) = bad[i]
+    match headers_add(h, n, v) {
+      Ok(_) => debug_assert(false, "accepted header " + n)
+      Err(e) => debug_assert(e.contains(n) || n.length() == 0 || e.contains("name"), e)
+    }
+    i = i + 1
+  }
+  debug_assert(headers_len(h) == 1, "rejected headers not added")
+  let c = headers_clone(h)
+  debug_assert(headers_add(c, "X-New", "1") is Ok(_) && headers_len(h) == 1, "clone independent")
+}
+
+test "request heads" {
+  let u = url_of("http://h.example:8080/p?q=1")
+  let h = headers_new()
+  let _ = headers_add(h, "Authorization", "Bearer t")
+  let _ = headers_add(h, "X-Rep", "a")
+  let _ = headers_add(h, "X-Rep", "b")
+  let head = format_request_head_impl("POST", u, h, 5, false, "")
+  let want = "POST /p?q=1 HTTP/1.1\r\nHost: h.example:8080\r\nAuthorization: Bearer t\r\nX-Rep: a\r\nX-Rep: b\r\n" +
+  "User-Agent: pion-fetch/0.1\r\nAccept: */*\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+  debug_assert(head == want, "head:\n" + head)
+  let g = format_request_head_impl("GET", url_of("http://h/x"), headers_new(), 0, true, "Basic eA==")
+  let want_g = "GET http://h/x HTTP/1.1\r\nHost: h\r\nUser-Agent: pion-fetch/0.1\r\nAccept: */*\r\n" +
+  "Proxy-Authorization: Basic eA==\r\nConnection: close\r\n\r\n"
+  debug_assert(g == want_g, "absolute form:\n" + g)
+  let r = request("GET", "http://h/")
+  debug_assert(set_header(r, "Content-Length", "3") is Ok(_), "stored")
+  match validate(r) {
+    Ok(_) => debug_assert(false, "managed header accepted")
+    Err(e) => debug_assert(e.kind == ErrorKind::InvalidHeader && e.message.contains("Content-Length"), e.to_string())
+  }
+  let r2 = request("GE T", "http://h/")
+  debug_assert(validate(r2) is Err(_), "bad method")
+  debug_assert(base64("".to_bytes()) == "" && base64("f".to_bytes()) == "Zg==", "b64 1")
+  debug_assert(base64("fo".to_bytes()) == "Zm8=" && base64("foobar".to_bytes()) == "Zm9vYmFy", "b64 2")
+  debug_assert(basic_value("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "basic")
+  let r3 = request("POST", "http://h/")
+  debug_assert(set_bearer(r3, "tok") is Ok(_) && headers_get(r3.headers, "authorization") == Some("Bearer tok"), "bearer")
+  debug_assert(set_basic_auth(r3, "a", "b") is Ok(_) && headers_get_all(r3.headers, "Authorization").length() == 1, "basic replaces")
+}
+
+fn env_of(pairs : Array[(String, String)]) -> (String) -> Option[String] {
+  fn(k : String) -> Option[String] {
+    let mut i = 0
+    while i < pairs.length() {
+      let (n, v) = pairs[i]
+      if n == k {
+        return Some(v)
+      }
+      i = i + 1
+    }
+    None
+  }
+}
+
+fn proxy_of(u : String, env : Array[(String, String)]) -> String {
+  match proxy_from_env_impl(url_of(u), env_of(env)) {
+    Ok(Some(p)) => url_to_string(p) + (if p.has_userinfo { " as " + p.username } else { "" })
+    Ok(None) => "direct"
+    Err(e) => e
+  }
+}
+
+test "proxy environment follows curl" {
+  debug_assert(proxy_of("http://a/", []) == "direct", "nothing set")
+  debug_assert(proxy_of("http://a/", [("http_proxy", "p:3128")]) == "http://p:3128/", "scheme added")
+  debug_assert(proxy_of("http://a/", [("http_proxy", "http://p")]) == "http://p:1080/", "curl default port 1080")
+  debug_assert(proxy_of("http://a/", [("HTTP_PROXY", "p:1")]) == "http://p:1/", "uppercase http")
+  debug_assert(proxy_of("http://a/", [("HTTP_PROXY", "p:1"), ("REQUEST_METHOD", "GET")]) == "direct", "httpoxy guard")
+  debug_assert(proxy_of("http://a/", [("http_proxy", "l:1"), ("HTTP_PROXY", "u:2")]) == "http://l:1/", "lowercase wins")
+  debug_assert(proxy_of("https://a/", [("http_proxy", "p:1")]) == "direct", "http_proxy not for https")
+  debug_assert(proxy_of("https://a/", [("HTTPS_PROXY", "s:2")]) == "http://s:2/", "https proxy")
+  debug_assert(proxy_of("https://a/", [("all_proxy", "x:3")]) == "http://x:3/", "all_proxy fallback")
+  debug_assert(proxy_of("http://a/", [("ALL_PROXY", "x:3"), ("http_proxy", "y:4")]) == "http://y:4/", "specific first")
+  debug_assert(proxy_of("http://a/", [("http_proxy", "http://us%40r:pw@p:8")]) == "http://p:8/ as us@r", "proxy creds")
+  debug_assert(proxy_of("http://a/", [("http_proxy", "socks5://p:1")]).contains("unsupported proxy scheme"), "socks refused")
+  let np = [("http_proxy", "p:1"), ("NO_PROXY", "example.com, .corp.net,10.0.0.0/8,[::1],fd00::/8")]
+  debug_assert(proxy_of("http://example.com/", np) == "direct", "exact")
+  debug_assert(proxy_of("http://www.Example.com/", np) == "direct", "subdomain")
+  debug_assert(proxy_of("http://badexample.com/", np) == "http://p:1/", "suffix needs a dot")
+  debug_assert(proxy_of("http://corp.net/", np) == "direct", "leading dot")
+  debug_assert(proxy_of("http://10.2.3.4/", np) == "direct", "cidr v4")
+  debug_assert(proxy_of("http://11.2.3.4/", np) == "http://p:1/", "cidr v4 miss")
+  debug_assert(proxy_of("http://[::1]/", np) == "direct", "v6 literal")
+  debug_assert(proxy_of("http://[fd12::5]/", np) == "direct", "cidr v6")
+  debug_assert(proxy_of("http://[fe80::1]/", np) == "http://p:1/", "cidr v6 miss")
+  debug_assert(proxy_of("http://any/", [("http_proxy", "p:1"), ("no_proxy", "*")]) == "direct", "star")
+}
+
+fn fr_of(method : String, status : Int, pairs : Array[(String, String)]) -> String {
+  let h = headers_new()
+  let mut i = 0
+  while i < pairs.length() {
+    let (n, v) = pairs[i]
+    let _ = headers_add(h, n, v)
+    i = i + 1
+  }
+  match body_framing(method, status, h) {
+    Ok(Framing::NoBody) => "none"
+    Ok(Framing::Length(n)) => "len " + n.to_string()
+    Ok(Framing::Chunked) => "chunked"
+    Ok(Framing::UntilClose) => "close"
+    Err(e) => e.message
+  }
+}
+
+test "body framing" {
+  debug_assert(fr_of("GET", 200, [("Content-Length", "12")]) == "len 12", "cl")
+  debug_assert(fr_of("GET", 200, [("Content-Length", "5000000000")]) == "len 5000000000", "cl > 4 GiB")
+  debug_assert(fr_of("HEAD", 200, [("Content-Length", "12")]) == "none", "head")
+  debug_assert(fr_of("GET", 204, []) == "none" && fr_of("GET", 304, []) == "none", "204/304")
+  debug_assert(fr_of("GET", 200, []) == "close", "until close")
+  debug_assert(fr_of("GET", 200, [("Transfer-Encoding", "gzip, Chunked"), ("Content-Length", "3")]) == "chunked", "te wins")
+  debug_assert(fr_of("GET", 200, [("Transfer-Encoding", "gzip")]) == "close", "te not chunked")
+  debug_assert(fr_of("GET", 200, [("Content-Length", "3"), ("content-length", "3")]) == "len 3", "same duplicate")
+  debug_assert(fr_of("GET", 200, [("Content-Length", "3, 3")]) == "len 3", "same list")
+  debug_assert(fr_of("GET", 200, [("Content-Length", "3"), ("Content-Length", "4")]).contains("conflicting"), "conflict")
+  debug_assert(fr_of("GET", 200, [("Content-Length", "-1")]).contains("invalid"), "negative")
+  debug_assert(fr_of("GET", 200, [("Content-Length", "0x10")]).contains("invalid"), "hex")
+}
+
+test "errors, deadlines and head ends" {
+  let e = ferr(ErrorKind::ReadTimeout, "no response bytes for 5 ms")
+  debug_assert(e.to_string() == "fetch read-timeout: no response bytes for 5 ms", e.to_string())
+  debug_assert(is_timeout(e) && is_timeout(ferr(ErrorKind::ConnectTimeout, "")) && is_timeout(ferr(ErrorKind::Timeout, "")), "timeouts")
+  debug_assert(!is_timeout(ferr(ErrorKind::Io, "")), "io is not a timeout")
+  debug_assert(kind_name(ErrorKind::TooManyRedirects) == "too-many-redirects", "kind name")
+  let p = parse_url("http://user:hunter2@h/x")
+  debug_assert(p is Ok(_), "userinfo parses")
+  match parse_url("http://user:hun%zzter2@h/x") {
+    Ok(_) => debug_assert(false, "bad escape accepted")
+    Err(m) => debug_assert(!m.contains("hun"), "password not echoed: " + m)
+  }
+  match parse_proxy_url("ftp://user:hunter2@p:1") {
+    Ok(_) => debug_assert(false, "ftp proxy accepted")
+    Err(m) => debug_assert(!m.contains("hunter2"), "proxy password not echoed: " + m)
+  }
+  let d = deadline_new(0, 0)
+  debug_assert(remaining_ms(d) == -1, "no total")
+  match read_budget(deadline_new(0, 250)) {
+    Ok((ms, idle)) => debug_assert(ms == 250 && idle, "idle budget")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match read_budget(deadline_new(100000, 0)) {
+    Ok((ms, idle)) => debug_assert(ms > 99000 && !idle, "total budget")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let mut i = 0
+  let probe = find_head_end("HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody", 0)
+  debug_assert(probe.0 == 22 && probe.1 == 3, "head end crlf")
+  let probe2 = find_head_end("HTTP/1.1 200 OK\nA: b\n\nbody", 0)
+  debug_assert(probe2.0 == 20 && probe2.1 == 2, "head end lf")
+  i = i + 1
+}
+
+test "review: Location refuses leading and trailing CR / LF" {
+  let base = url_of("http://example.com/a")
+  debug_assert(resolve_url(base, "/x\r\n") is Err(_), "trailing CR LF in Location")
+  debug_assert(resolve_url(base, "\n/x") is Err(_), "leading LF in Location")
+  match resolve_url(base, " /x\t") {
+    Ok(u) => debug_assert(url_to_string(u) == "http://example.com/x", "OWS trimmed: " + url_to_string(u))
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "review: proxy default port ignores `]` and `:` in the password" {
+  match parse_proxy_url("http://u:p]:x@proxy") {
+    Ok(p) => debug_assert(p.port == 1080 && p.host == "proxy" && p.password == "p]:x", "port " + p.port.to_string())
+    Err(e) => debug_assert(false, e)
+  }
+  match parse_proxy_url("http://u:p@[::1]") {
+    Ok(p) => debug_assert(p.port == 1080 && p.host == "::1", "v6 default port")
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "review: one Host at most, no caller Proxy-Authorization" {
+  let r = request("GET", "http://h/")
+  debug_assert(set_header(r, "Host", "a.com") is Ok(_) && set_header(r, "host", "b.com") is Ok(_), "stored")
+  match validate(r) {
+    Ok(_) => debug_assert(false, "duplicate Host accepted")
+    Err(e) => debug_assert(e.kind == ErrorKind::InvalidHeader && e.message.contains("Host"), e.to_string())
+  }
+  let one = request("GET", "http://h/")
+  debug_assert(set_header(one, "Host", "a.com") is Ok(_) && validate(one) is Ok(_), "one Host is fine")
+  let pa = request("GET", "http://h/")
+  debug_assert(set_header(pa, "Proxy-Authorization", "Basic eA==") is Ok(_), "stored")
+  match validate(pa) {
+    Ok(_) => debug_assert(false, "caller Proxy-Authorization accepted")
+    Err(e) => debug_assert(e.kind == ErrorKind::InvalidHeader, e.to_string())
+  }
+}
+
+test "review: an empty proxy variable disables that proxy" {
+  // An empty variable disables that proxy (curl): no fallback to the other case or all_proxy.
+  debug_assert(proxy_of("http://a/", [("http_proxy", ""), ("HTTP_PROXY", "p:1")]) == "direct", "empty lower http")
+  debug_assert(proxy_of("https://a/", [("https_proxy", ""), ("HTTPS_PROXY", "p:1")]) == "direct", "empty lower https")
+  debug_assert(proxy_of("http://a/", [("http_proxy", ""), ("all_proxy", "p:1")]) == "direct", "empty blocks all_proxy")
+  debug_assert(proxy_of("https://a/", [("HTTPS_PROXY", ""), ("all_proxy", "p:1")]) == "direct", "empty upper https")
+  debug_assert(proxy_of("http://a/", [("all_proxy", "")]) == "direct", "empty all_proxy")
+  debug_assert(proxy_of("http://a/", [("NO_PROXY", ""), ("http_proxy", "p:1")]) == "http://p:1/", "empty NO_PROXY")
+}
+
+test "review: connect failures of every TLS backend are Connect" {
+  // Connect failures of every TLS backend are Connect, not Tls.
+  let connect_msgs = [
+    "connect to h:1 failed: Connection refused", "connect to h:443 failed: Name or service not known",
+    "connect to h:443 failed: getaddrinfo 11001", "connect to h:1 failed: WSA error 10061",
+    "cannot connect to h:1", "cannot resolve h", "TLS handshake with h:1 failed: domain=1 code=61",
+    "TLS handshake with h:443 failed: domain=2 code=-65554", "TLS handshake with h:1 failed: connection waiting/refused",
+  ]
+  let mut i = 0
+  while i < connect_msgs.length() {
+    debug_assert(tls_connect_error_kind(connect_msgs[i]) == ErrorKind::Connect, connect_msgs[i])
+    i = i + 1
+  }
+  debug_assert(tls_connect_error_kind("TLS handshake with h:443 failed: domain=3 code=-9808") == ErrorKind::Tls, "macOS TLS domain")
+  debug_assert(tls_connect_error_kind("TLS handshake with h:443 failed (certificate verify error: x)") == ErrorKind::Tls, "verify")
+}

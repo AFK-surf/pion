@@ -1,0 +1,61 @@
+///| std/dial: TCP connect with a deadline (Go `net.DialTimeout`): resolves `host` (DNS name, IPv4 or
+///| IPv6 literal) and tries every address in order with non-blocking
+///| `connect` under one shared deadline (POSIX `poll`, Windows `select`). The
+///| socket it returns is blocking, close-on-exec / non-inheritable and has
+///| `TCP_NODELAY` (plus `SO_NOSIGPIPE` on Apple), so it works with the runtime
+///| `tcp_read` / `tcp_write` / `tcp_close`, `tcp_set_nonblock` + `Poller`, and
+///| `std/tls` `tls_wrap_fd`. It is its own package so `std/net` stays pure Pion
+///| (no C compiler needed). Name resolution itself (`getaddrinfo`) is not
+///| bounded by the deadline.
+
+extern "C" fn c_dial_tcp_connect(
+  host : Ptr,
+  host_len : Int,
+  port : Int,
+  timeout_ms : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_dial_tcp_connect"
+
+/// Outcome of `tcp_connect_result`.
+#derive(Eq)
+pub enum ConnectResult {
+  /// A connected socket (close it with `tcp_close`).
+  Connected(Int)
+  /// The deadline passed before any address accepted the connection.
+  TimedOut
+  /// Resolution failed or every address refused / failed (OS error text).
+  Failed(String)
+}
+
+/// Connects to `host:port` within `timeout_ms` milliseconds (`<= 0`: no
+/// deadline beyond the OS's own). IPv6 literals are given without brackets.
+pub fn tcp_connect_result(w : World, host : String, port : Int, timeout_ms : Int) -> ConnectResult {
+  let _ = w
+  if host.length() == 0 || host.contains("\u{0}") {
+    return ConnectResult::Failed("connect: empty host or host with NUL")
+  }
+  let err_buf = ptr_alloc(512L)
+  ptr_write_i32(err_buf, 0L, 0)
+  let fd = c_dial_tcp_connect(host.as_cstr(), host.length(), port, timeout_ms, err_buf, 512)
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  if fd >= 0 {
+    ConnectResult::Connected(fd)
+  } else if fd == -2 {
+    ConnectResult::TimedOut
+  } else {
+    ConnectResult::Failed(msg)
+  }
+}
+
+/// `tcp_connect_result` as a `Result`: the socket, or the OS error text
+/// (`connect to <host>:<port> timed out after <n> ms` on timeout).
+pub fn tcp_connect_timeout(w : World, host : String, port : Int, timeout_ms : Int) -> Result[Int, String] {
+  match tcp_connect_result(w, host, port, timeout_ms) {
+    ConnectResult::Connected(fd) => Ok(fd)
+    ConnectResult::TimedOut =>
+    Err("connect to " + host + ":" + port.to_string() + " timed out after " + timeout_ms.to_string() + " ms")
+    ConnectResult::Failed(e) => Err(e)
+  }
+}

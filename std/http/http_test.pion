@@ -411,3 +411,112 @@ test "ChunkedFraming differential equivalence with decode_chunked" {
     iter = iter + 1
   }
 }
+
+test "ChunkedDecoder streams data byte by byte and past MAX_MESSAGE_BYTES" {
+  let wire = "5\r\nhello\r\n1;ext=1\r\n-\r\n7\r\nchunked\r\n0\r\nX-Trailer: t\r\n\r\nNEXT"
+  // Whole input at once.
+  let d = chunked_decoder_new()
+  let out = StringBuilder()
+  let (st, used) = chunked_decoder_feed(d, wire, 0, out)
+  debug_assert(st == 1 && out.to_string() == "hello-chunked", "whole: " + out.to_string())
+  debug_assert(wire.slice(used, wire.length()) == "NEXT", "stops after the trailer")
+  // One byte at a time gives the same data and stop point.
+  let d2 = chunked_decoder_new()
+  let o2 = StringBuilder()
+  let mut j = 0
+  let mut stop = -1
+  while j < wire.length() && stop < 0 {
+    let (s, _) = chunked_decoder_feed(d2, wire.slice(j, j + 1), 0, o2)
+    if s == 1 {
+      stop = j + 1
+    }
+    debug_assert(s >= 0, "byte-wise feed rejected")
+    j = j + 1
+  }
+  debug_assert(o2.to_string() == "hello-chunked" && stop == wire.length() - 4, "byte-wise " + o2.to_string())
+  // Malformed sizes are sticky errors.
+  let bad = chunked_decoder_new()
+  let ob = StringBuilder()
+  let (sb1, _) = chunked_decoder_feed(bad, "zz\r\n", 0, ob)
+  let (sb2, _) = chunked_decoder_feed(bad, "0\r\n\r\n", 0, ob)
+  debug_assert(sb1 == -1 && sb2 == -1, "malformed chunk size")
+  // A body larger than MAX_MESSAGE_BYTES is accepted (the caller bounds memory).
+  let big = chunked_decoder_new()
+  let ok_sb = StringBuilder()
+  let xs = StringBuilder()
+  xs.write_string("fffff\r\n")
+  let mut r = 0
+  while r < 1048575 {
+    xs.write_byte(b'x')
+    r = r + 1
+  }
+  xs.write_string("\r\n")
+  let piece = xs.to_string()
+  let mut k = 0
+  let mut total = 0
+  while k < 9 {
+    let (s, _) = chunked_decoder_feed(big, piece, 0, ok_sb)
+    debug_assert(s == 0, "big chunk " + k.to_string())
+    total = total + ok_sb.length()
+    ok_sb.reset()
+    k = k + 1
+  }
+  let (sz, _) = chunked_decoder_feed(big, "0\r\n\r\n", 0, ok_sb)
+  debug_assert(sz == 1 && total == 9 * 1048575 && total > MAX_MESSAGE_BYTES, "uncapped")
+}
+
+test "parse_response_head keeps order, case and repeats" {
+  match parse_response_head("HTTP/1.1 200 OK\r\nX-Multi: a\r\nx-multi:  b \r\nSet-Cookie: c=1\nEmpty:") {
+    Ok(h) => {
+      debug_assert(h.version == "HTTP/1.1" && h.status == 200 && h.status_text == "OK", "status line")
+      debug_assert(h.names.length() == 4 && h.names[1] == "x-multi" && h.values[1] == "b", "values trimmed, case kept")
+      debug_assert(h.names[3] == "Empty" && h.values[3] == "", "empty value")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+  match parse_response_head("HTTP/1.0 404") {
+    Ok(h) => debug_assert(h.status == 404 && h.status_text == "" && h.names.length() == 0, "no reason phrase")
+    Err(e) => debug_assert(false, e)
+  }
+  let bad = [
+    "HTTP/2 200 OK", "HTTP/1.1 20 OK", "HTTP/1.1 2000 OK", "HTTP/1.1 099 X", "garbage",
+    "HTTP/1.1 200 OK\r\nX-A : v", "HTTP/1.1 200 OK\r\nNoColon", "HTTP/1.1 200 OK\r\nX-A: a\r\n b",
+    "HTTP/1.1 200 OK\r\nX(A): v", "HTTP/1.1 200 OK\r\nX-A: a\rb", "HTTP/1.1 200 OK\r\nX-A: a\u{0}",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    debug_assert(parse_response_head(bad[i]) is Err(_), "accepted " + bad[i])
+    i = i + 1
+  }
+  debug_assert(is_token("X-Request-Id") && !is_token("") && !is_token("a b") && !is_token("a:b"), "is_token")
+}
+
+test "ChunkedDecoder caps chunk extensions and trailers" {
+  let ext = StringBuilder()
+  ext.write_string("1;x=")
+  let mut i = 0
+  while i < CHUNK_META_MAX {
+    ext.write_byte(b'a')
+    i = i + 1
+  }
+  let d = chunked_decoder_new()
+  let out = StringBuilder()
+  let (st, _) = chunked_decoder_feed(d, ext.to_string(), 0, out)
+  debug_assert(st == -1, "endless chunk extension accepted")
+  let ok_ext = chunked_decoder_new()
+  let (st_ok, _) = chunked_decoder_feed(ok_ext, "1;x=" + "y\r\nZ\r\n0\r\n\r\n", 0, out)
+  debug_assert(st_ok == 1, "short extension")
+  let tr = StringBuilder()
+  tr.write_string("0\r\n")
+  let mut k = 0
+  while k < 2000 {
+    tr.write_string("X-Trailer-Padding: 0123456789012345678901234567890123456789\r\n")
+    k = k + 1
+  }
+  let t = chunked_decoder_new()
+  let (st_t, _) = chunked_decoder_feed(t, tr.to_string(), 0, out)
+  debug_assert(st_t == -1, "endless trailer section accepted")
+  // The capped framer (HttpFramer / decode_chunked grammar) is unchanged.
+  let f = chunked_framing_new()
+  debug_assert(chunked_framing_feed(f, ext.to_string() + "\r\nZ\r\n0\r\n\r\n", 0) == 1, "framer keeps long extensions")
+}

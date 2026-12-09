@@ -1,0 +1,1302 @@
+///| std/fetch: a small blocking HTTP/1.1 and HTTPS client for CLIs (in the
+///| spirit of Rust `ureq` and Go `net/http.Client`), assembled in pure Pion over
+///| `std/http` (head parsing, chunked decoding), `std/tls` (HTTPS, `CONNECT`
+///| tunnels), `std/net` (readiness polling for plain-socket timeouts) and
+///| `std/dial` (connect with a deadline).
+///|
+///| One request per connection (`Connection: close`); absolute `http` / `https`
+///| URLs; any number of validated headers; `Bytes` or `String` bodies;
+///| redirects (default on, at most 10, 301/302/303 turn into `GET` without a
+///| body, 307/308 keep both, credentials dropped across origins, loops refused);
+///| connect / total / read-idle timeouts reported as distinct errors; curl-style
+///| proxy environment, explicit or disabled proxies, `CONNECT` for HTTPS; and
+///| bounded-memory streaming to a callback or to a file (temporary file, then
+///| atomic rename). Failures are `FetchError { kind : ErrorKind, message }`;
+///| its `to_string` (`fetch <kind>: <message>`) is an `#into` conversion.
+
+import "http"
+import "tls"
+import "net"
+import "dial"
+import "os"
+
+/// Default `max_redirects` (Go's limit).
+pub let DEFAULT_MAX_REDIRECTS : Int = 10
+
+/// Default `max_body_bytes` for in-memory bodies (64 MiB).
+pub let DEFAULT_MAX_BODY_BYTES : Int64 = 67108864L
+
+/// Largest response head accepted (status line plus headers, 256 KiB).
+pub let MAX_HEAD_BYTES : Int = 262144
+
+let READ_CHUNK : Int = 65536
+
+let FILE_FLUSH_BYTES : Int = 1048576
+
+/// One request. Build it with `request(method, url)`, adjust the fields, then
+/// `send` / `send_stream` / `download` it. Timeouts are milliseconds, `<= 0`
+/// meaning none: `connect_timeout_ms` bounds TCP connect plus TLS handshake,
+/// `timeout_ms` the whole exchange including redirects and the body, and
+/// `read_timeout_ms` each wait for the next bytes of the response.
+pub struct Request {
+  mut method : String
+  mut url : String
+  headers : Headers
+  mut body : Bytes
+  mut follow_redirects : Bool
+  mut max_redirects : Int
+  mut connect_timeout_ms : Int
+  mut timeout_ms : Int
+  mut read_timeout_ms : Int
+  mut proxy : Proxy
+  mut tls : tls::TlsConfig
+  mut max_body_bytes : Int64
+}
+
+/// The final response. `headers` keeps wire order, case and repeated names;
+/// `url` is the URL that answered (after redirects, without userinfo);
+/// `redirects` counts the redirects followed; `received` counts body bytes
+/// (also when they went to a callback or a file and `body` is empty).
+pub struct Response {
+  pub status : Int
+  pub status_text : String
+  pub headers : Headers
+  pub body : Bytes
+  pub url : String
+  pub redirects : Int
+  pub received : Int64
+}
+
+/// What failed (`FetchError.kind`).
+#derive(Eq)
+pub enum ErrorKind {
+  /// The URL could not be parsed or has an unsupported scheme.
+  InvalidUrl
+  /// A header name or value was rejected (CR / LF / NUL, non-token name, managed header).
+  InvalidHeader
+  /// Invalid method or option.
+  InvalidRequest
+  /// TCP connect or name resolution failed.
+  Connect
+  /// `connect_timeout_ms` elapsed before the connection (and TLS handshake) completed.
+  ConnectTimeout
+  /// `timeout_ms` (whole exchange) elapsed.
+  Timeout
+  /// `read_timeout_ms` elapsed with no response bytes.
+  ReadTimeout
+  /// TLS handshake, certificate verification or TLS I/O failed.
+  Tls
+  /// Proxy configuration or the proxy itself failed (including a refused `CONNECT`).
+  Proxy
+  /// More than `max_redirects` redirects.
+  TooManyRedirects
+  /// A redirect led back to a request already made.
+  RedirectLoop
+  /// The in-memory body exceeded `max_body_bytes`.
+  BodyTooLarge
+  /// Malformed or truncated response.
+  Protocol
+  /// Socket or file I/O failed.
+  Io
+  /// A `send_stream` callback returned `Err`.
+  Aborted
+}
+
+/// A failed request: what went wrong (`kind`) and a readable `message`
+/// (never containing URL passwords). `to_string` gives `fetch <kind>: <message>`
+/// and is an `#into` conversion, so `?` works in functions returning
+/// `Result[_, String]`.
+pub struct FetchError {
+  pub kind : ErrorKind
+  pub message : String
+}
+
+fn ferr(kind : ErrorKind, msg : String) -> FetchError {
+  FetchError::{ kind: kind, message: msg }
+}
+
+/// Stable kebab-case name of `k` (`read-timeout`, `too-many-redirects`, ...).
+pub fn kind_name(k : ErrorKind) -> String {
+  match k {
+    ErrorKind::InvalidUrl => "invalid-url"
+    ErrorKind::InvalidHeader => "invalid-header"
+    ErrorKind::InvalidRequest => "invalid-request"
+    ErrorKind::Connect => "connect"
+    ErrorKind::ConnectTimeout => "connect-timeout"
+    ErrorKind::Timeout => "timeout"
+    ErrorKind::ReadTimeout => "read-timeout"
+    ErrorKind::Tls => "tls"
+    ErrorKind::Proxy => "proxy"
+    ErrorKind::TooManyRedirects => "too-many-redirects"
+    ErrorKind::RedirectLoop => "redirect-loop"
+    ErrorKind::BodyTooLarge => "body-too-large"
+    ErrorKind::Protocol => "protocol"
+    ErrorKind::Io => "io"
+    ErrorKind::Aborted => "aborted"
+  }
+}
+
+/// `fetch <kind>: <message>`.
+#into
+pub fn FetchError::to_string(self : FetchError) -> String {
+  "fetch " + kind_name(self.kind) + ": " + self.message
+}
+
+/// True for the three timeout kinds (`ConnectTimeout`, `Timeout`, `ReadTimeout`).
+pub fn is_timeout(e : FetchError) -> Bool {
+  e.kind == ErrorKind::Timeout || e.kind == ErrorKind::ConnectTimeout || e.kind == ErrorKind::ReadTimeout
+}
+
+/// Lifts a validation error of the pure helpers into a `FetchError`.
+fn lift[T](r : Result[T, String], kind : ErrorKind) -> Result[T, FetchError] {
+  match r {
+    Ok(v) => Ok(v)
+    Err(e) => Err(ferr(kind, e))
+  }
+}
+
+// ---------------------------------------------------------------- requests
+
+/// A request with the defaults: follow up to 10 redirects, no timeouts, proxy
+/// from the environment, certificate verification on, in-memory body capped at
+/// 64 MiB, no body. `method` and `url` are validated by `send`.
+pub fn request(method : String, url : String) -> Request {
+  Request::{
+    method: method,
+    url: url,
+    headers: headers_new(),
+    body: Bytes::new(0),
+    follow_redirects: true,
+    max_redirects: DEFAULT_MAX_REDIRECTS,
+    connect_timeout_ms: 0,
+    timeout_ms: 0,
+    read_timeout_ms: 0,
+    proxy: Proxy::FromEnv,
+    tls: tls::tls_config_default(),
+    max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+  }
+}
+
+/// Appends a validated header (`headers_add` on `req.headers`).
+pub fn set_header(req : Request, name : String, value : String) -> Result[Unit, FetchError] {
+  lift(headers_add(req.headers, name, value), ErrorKind::InvalidHeader)
+}
+
+/// Sets the body.
+pub fn set_body(req : Request, body : Bytes) -> Unit {
+  req.body = body
+}
+
+/// Sets the body to the UTF-8 bytes of `body`.
+pub fn set_body_string(req : Request, body : String) -> Unit {
+  req.body = body.to_bytes()
+}
+
+/// `Bearer <token>`, the value of an `Authorization` header.
+pub fn bearer(token : String) -> String {
+  "Bearer " + token
+}
+
+/// Sets `Authorization: Bearer <token>`.
+pub fn set_bearer(req : Request, token : String) -> Result[Unit, FetchError] {
+  lift(headers_set(req.headers, "Authorization", bearer(token)), ErrorKind::InvalidHeader)
+}
+
+/// Sets `Authorization: Basic base64(user:password)`.
+pub fn set_basic_auth(req : Request, user : String, password : String) -> Result[Unit, FetchError] {
+  lift(headers_set(req.headers, "Authorization", basic_value(user, password)), ErrorKind::InvalidHeader)
+}
+
+fn basic_value(user : String, password : String) -> String {
+  "Basic " + base64((user + ":" + password).to_bytes())
+}
+
+/// Standard base64 with padding.
+fn base64(b : Bytes) -> String {
+  let tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".to_bytes()
+  let sb = StringBuilder()
+  let n = b.length()
+  let mut i = 0
+  while i + 2 < n {
+    let v = b[i].to_int() * 65536 + b[i + 1].to_int() * 256 + b[i + 2].to_int()
+    sb.write_byte(tbl[v / 262144])
+    sb.write_byte(tbl[(v / 4096) % 64])
+    sb.write_byte(tbl[(v / 64) % 64])
+    sb.write_byte(tbl[v % 64])
+    i = i + 3
+  }
+  if n - i == 1 {
+    let v = b[i].to_int() * 65536
+    sb.write_byte(tbl[v / 262144])
+    sb.write_byte(tbl[(v / 4096) % 64])
+    sb.write_string("==")
+  } else if n - i == 2 {
+    let v = b[i].to_int() * 65536 + b[i + 1].to_int() * 256
+    sb.write_byte(tbl[v / 262144])
+    sb.write_byte(tbl[(v / 4096) % 64])
+    sb.write_byte(tbl[(v / 64) % 64])
+    sb.write_string("=")
+  }
+  sb.to_string()
+}
+
+/// First value of header `name` (any case).
+pub fn header(resp : Response, name : String) -> Option[String] {
+  headers_get(resp.headers, name)
+}
+
+/// The body as a `String`.
+pub fn text(resp : Response) -> String {
+  resp.body.to_string()
+}
+
+/// The response's `Content-Length`, or `-1` when it sent none (chunked or
+/// read-until-close bodies) or it is malformed.
+pub fn content_length(resp : Response) -> Int64 {
+  match headers_get(resp.headers, "Content-Length") {
+    Some(v) =>
+    match parse_len(v) {
+      Some(n) => n
+      None => -1L
+    }
+    None => -1L
+  }
+}
+
+/// Headers the client writes itself; setting them is refused.
+fn is_managed_header(name : String) -> Bool {
+  name_eq(name, "Content-Length") ||
+  name_eq(name, "Transfer-Encoding") ||
+  name_eq(name, "Connection") ||
+  name_eq(name, "Proxy-Connection") ||
+  name_eq(name, "Keep-Alive") ||
+  name_eq(name, "TE") ||
+  name_eq(name, "Upgrade") ||
+  name_eq(name, "Trailer") ||
+  name_eq(name, "Proxy-Authorization")
+}
+
+/// Formats the request head (pure). `absolute_form` writes the full URL as
+/// the request target (plain HTTP through a proxy); `proxy_auth` is the
+/// `Proxy-Authorization` value or `""`.
+pub fn format_request_head_impl(
+  method : String,
+  u : Url,
+  h : Headers,
+  body_len : Int,
+  absolute_form : Bool,
+  proxy_auth : String,
+) -> String {
+  let sb = StringBuilder()
+  sb.write_string(method)
+  sb.write_string(" ")
+  sb.write_string(if absolute_form { url_to_string(u) } else { u.target })
+  sb.write_string(" HTTP/1.1\r\n")
+  if !headers_has(h, "Host") {
+    sb.write_string("Host: ")
+    sb.write_string(url_host_header(u))
+    sb.write_string("\r\n")
+  }
+  let mut i = 0
+  while i < headers_len(h) {
+    sb.write_string(headers_name_at(h, i))
+    sb.write_string(": ")
+    sb.write_string(headers_value_at(h, i))
+    sb.write_string("\r\n")
+    i = i + 1
+  }
+  if !headers_has(h, "User-Agent") {
+    sb.write_string("User-Agent: pion-fetch/0.1\r\n")
+  }
+  if !headers_has(h, "Accept") {
+    sb.write_string("Accept: */*\r\n")
+  }
+  if proxy_auth.length() > 0 {
+    sb.write_string("Proxy-Authorization: ")
+    sb.write_string(proxy_auth)
+    sb.write_string("\r\n")
+  }
+  if body_len > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+    sb.write_string("Content-Length: ")
+    sb.write_string(body_len.to_string())
+    sb.write_string("\r\n")
+  }
+  sb.write_string("Connection: close\r\n\r\n")
+  sb.to_string()
+}
+
+// ---------------------------------------------------------------- deadlines
+
+struct Deadline {
+  start_us : Int64
+  total_ms : Int
+  idle_ms : Int
+}
+
+fn deadline_new(total_ms : Int, idle_ms : Int) -> Deadline {
+  Deadline::{ start_us: clock_monotonic_us(), total_ms: total_ms, idle_ms: idle_ms }
+}
+
+/// Milliseconds left of the total budget (`-1` = unlimited, `0` = expired).
+fn remaining_ms(d : Deadline) -> Int {
+  if d.total_ms <= 0 {
+    return -1
+  }
+  let used = (clock_monotonic_us() - d.start_us) / 1000L
+  let left = d.total_ms.to_int64() - used
+  if left <= 0L {
+    0
+  } else {
+    left.to_int()
+  }
+}
+
+fn total_expired(d : Deadline) -> FetchError {
+  ferr(ErrorKind::Timeout, "request did not complete within " + d.total_ms.to_string() + " ms")
+}
+
+/// The wait for the next response bytes: `(ms, idle_bound)` where `ms` is `-1`
+/// for no limit and `idle_bound` tells which timeout would fire.
+fn read_budget(d : Deadline) -> Result[(Int, Bool), FetchError] {
+  let rem = remaining_ms(d)
+  if rem == 0 {
+    return Err(total_expired(d))
+  }
+  if d.idle_ms > 0 && (rem < 0 || d.idle_ms <= rem) {
+    Ok((d.idle_ms, true))
+  } else {
+    Ok((rem, false))
+  }
+}
+
+fn read_timed_out(d : Deadline, idle : Bool) -> FetchError {
+  if idle {
+    ferr(ErrorKind::ReadTimeout, "no response bytes for " + d.idle_ms.to_string() + " ms")
+  } else {
+    total_expired(d)
+  }
+}
+
+// ---------------------------------------------------------------- connections
+
+struct Conn {
+  fd : Int
+  tls_conn : Option[tls::TlsConn]
+  poller : Option[net::Poller]
+  rbuf : StringBuilder
+}
+
+enum Chunk {
+  Data(String)
+  Eof
+}
+
+fn conn_close(w : World, c : Conn) -> Unit {
+  match c.tls_conn {
+    Some(t) => tls::tls_close(w, t)
+    None => {
+      match c.poller {
+        Some(p) => net::poller_close(w, p)
+        None => ()
+      }
+      tcp_close(w, c.fd)
+    }
+  }
+}
+
+/// Wraps a connected plain socket: non-blocking plus a poller for timeouts.
+fn plain_conn(w : World, fd : Int) -> Result[Conn, FetchError] {
+  if !tcp_set_nonblock(w, fd, true) {
+    tcp_close(w, fd)
+    return Err(ferr(ErrorKind::Io, "cannot make the socket non-blocking"))
+  }
+  let p = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      tcp_close(w, fd)
+      return Err(ferr(ErrorKind::Io, e))
+    }
+  }
+  if !net::poller_add(w, p, fd, net::EV_READ) {
+    net::poller_close(w, p)
+    tcp_close(w, fd)
+    return Err(ferr(ErrorKind::Io, "cannot watch the socket"))
+  }
+  Ok(Conn::{ fd: fd, tls_conn: None, poller: Some(p), rbuf: StringBuilder() })
+}
+
+/// The connect budget: `(ms, bound_by_total)` from `connect_timeout_ms` and
+/// what is left of the total timeout (`ms <= 0`: none).
+fn connect_budget(d : Deadline, connect_timeout_ms : Int) -> Result[(Int, Bool), FetchError] {
+  let rem = remaining_ms(d)
+  if rem == 0 {
+    return Err(total_expired(d))
+  }
+  let by_total = rem > 0 && (connect_timeout_ms <= 0 || rem < connect_timeout_ms)
+  Ok((if by_total { rem } else { connect_timeout_ms }, by_total))
+}
+
+fn connect_timed_out(d : Deadline, by_total : Bool, what : String, cto : Int, detail : String) -> FetchError {
+  if by_total {
+    total_expired(d)
+  } else {
+    ferr(
+      ErrorKind::ConnectTimeout,
+      what + " not connected within " + cto.to_string() + " ms" + (if detail.length() > 0 { " (" + detail + ")" } else { "" }),
+    )
+  }
+}
+
+/// TCP connect to `host:port` (`std/dial` `tcp_connect_result`: DNS, IPv4 and
+/// IPv6) bounded by the connect and total timeouts; `what` is the error kind
+/// for a refused / unresolvable peer (`Connect`, or `Proxy` for the proxy).
+fn tcp_open(
+  w : World,
+  host : String,
+  port : Int,
+  d : Deadline,
+  cto : Int,
+  what : ErrorKind,
+) -> Result[Int, FetchError] {
+  let (ms, by_total) = connect_budget(d, cto)?
+  match dial::tcp_connect_result(w, host, port, ms) {
+    dial::ConnectResult::Connected(fd) => Ok(fd)
+    dial::ConnectResult::TimedOut => {
+      let shown = if host.contains(":") { "[" + host + "]" } else { host }
+      Err(connect_timed_out(d, by_total, shown + ":" + port.to_string(), cto, ""))
+    }
+    dial::ConnectResult::Failed(e) => Err(ferr(what, e))
+  }
+}
+
+fn conn_read(w : World, c : Conn, d : Deadline) -> Result[Chunk, FetchError] {
+  match c.tls_conn {
+    Some(t) => {
+      while true {
+        let (ms, idle) = read_budget(d)?
+        match tls::tls_read_bytes_result(w, t, READ_CHUNK, ms) {
+          tls::TlsReadResult::Data(b) => return Ok(Chunk::Data(b.to_string()))
+          tls::TlsReadResult::Eof => return Ok(Chunk::Eof)
+          tls::TlsReadResult::Timeout => return Err(read_timed_out(d, idle))
+          tls::TlsReadResult::Woken => ()
+          tls::TlsReadResult::Error(e) => return Err(ferr(ErrorKind::Tls, e))
+        }
+      }
+    }
+    None => {
+      let p = match c.poller {
+        Some(p) => p
+        None => return Err(ferr(ErrorKind::Io, "connection has no poller"))
+      }
+      while true {
+        c.rbuf.reset()
+        match net::tcp_read_nb_result(w, c.fd, c.rbuf, READ_CHUNK) {
+          net::IoResult::Bytes(_) => return Ok(Chunk::Data(c.rbuf.to_string()))
+          net::IoResult::Eof => return Ok(Chunk::Eof)
+          net::IoResult::Error => return Err(ferr(ErrorKind::Io, "socket read failed"))
+          net::IoResult::WouldBlock => {
+            let (ms, idle) = read_budget(d)?
+            match net::poller_wait_result(w, p, ms) {
+              net::WaitResult::Ready(_) => ()
+              net::WaitResult::Timeout => return Err(read_timed_out(d, idle))
+              net::WaitResult::Error => return Err(ferr(ErrorKind::Io, "socket poll failed"))
+            }
+          }
+        }
+      }
+    }
+  }
+  Err(ferr(ErrorKind::Io, "unreachable read state"))
+}
+
+/// Waits until the plain socket accepts more bytes, within the total budget.
+fn wait_writable(w : World, c : Conn, p : net::Poller, d : Deadline) -> Result[Unit, FetchError] {
+  let rem = remaining_ms(d)
+  if rem == 0 {
+    return Err(total_expired(d))
+  }
+  let _ = net::poller_mod(w, p, c.fd, net::EV_READ | net::EV_WRITE)
+  let r = net::poller_wait_result(w, p, rem)
+  let _ = net::poller_mod(w, p, c.fd, net::EV_READ)
+  match r {
+    net::WaitResult::Ready(_) => Ok(())
+    net::WaitResult::Timeout => Err(total_expired(d))
+    net::WaitResult::Error => Err(ferr(ErrorKind::Io, "socket poll failed"))
+  }
+}
+
+fn conn_write(w : World, c : Conn, head : String, body : Bytes, d : Deadline) -> Result[Unit, FetchError] {
+  match c.tls_conn {
+    Some(t) => {
+      let rem = remaining_ms(d)
+      if rem == 0 {
+        return Err(total_expired(d))
+      }
+      if rem > 0 {
+        match tls::tls_set_timeout(w, t, 0, rem) {
+          Ok(_) => ()
+          Err(e) => return Err(ferr(ErrorKind::Tls, e))
+        }
+      }
+      let all = if body.length() > 0 && body.length() <= 65536 {
+        head + body.to_string()
+      } else {
+        head
+      }
+      match tls::tls_write(w, t, all) {
+        Ok(_) => ()
+        Err(e) => return Err(tls_write_err(d, e))
+      }
+      if body.length() > 65536 {
+        match tls::tls_write_bytes(w, t, body) {
+          Ok(_) => ()
+          Err(e) => return Err(tls_write_err(d, e))
+        }
+      }
+      Ok(())
+    }
+    None => {
+      let p = match c.poller {
+        Some(p) => p
+        None => return Err(ferr(ErrorKind::Io, "connection has no poller"))
+      }
+      let mut off = 0
+      while off < head.length() {
+        match net::tcp_write_nb_result(w, c.fd, head, off) {
+          net::IoResult::Bytes(n) => if n > 0 { off = off + n } else { wait_writable(w, c, p, d)? }
+          net::IoResult::WouldBlock => wait_writable(w, c, p, d)?
+          _ => return Err(ferr(ErrorKind::Io, "socket write failed"))
+        }
+      }
+      off = 0
+      while off < body.length() {
+        match net::tcp_write_bytes_nb_result(w, c.fd, body, off) {
+          net::IoResult::Bytes(n) => if n > 0 { off = off + n } else { wait_writable(w, c, p, d)? }
+          net::IoResult::WouldBlock => wait_writable(w, c, p, d)?
+          _ => return Err(ferr(ErrorKind::Io, "socket write failed"))
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+fn tls_write_err(d : Deadline, e : String) -> FetchError {
+  if e.contains("timed out") {
+    total_expired(d)
+  } else {
+    ferr(ErrorKind::Tls, e)
+  }
+}
+
+/// Opens a TLS connection directly to `u`, bounded by the connect and total
+/// timeouts.
+fn tls_open(w : World, u : Url, req : Request, d : Deadline) -> Result[Conn, FetchError] {
+  let (ms, by_total) = connect_budget(d, req.connect_timeout_ms)?
+  let cfg = tls::TlsConfig::{
+    verify_cert: req.tls.verify_cert,
+    connect_timeout_ms: ms,
+    read_timeout_ms: 0,
+    write_timeout_ms: 0,
+    alpn: [],
+  }
+  match tls::tls_connect_with(w, u.host, u.port, cfg) {
+    Ok(t) => Ok(Conn::{ fd: t.fd, tls_conn: Some(t), poller: None, rbuf: StringBuilder() })
+    Err(e) =>
+    if e.contains("timed out") {
+      Err(connect_timed_out(d, by_total, url_host_header(u), req.connect_timeout_ms, e))
+    } else {
+      Err(ferr(tls_connect_error_kind(e), e))
+    }
+  }
+}
+
+/// `Connect` for the TCP / name-resolution failures every `std/tls` backend
+/// reports (OpenSSL and Schannel `connect to h:p failed: ...`, Android
+/// `cannot connect to` / `cannot resolve`, Apple Network.framework POSIX and
+/// DNS error domains `domain=1` / `domain=2` and the waiting state), else `Tls`.
+fn tls_connect_error_kind(e : String) -> ErrorKind {
+  if e.starts_with("connect to ") ||
+  e.starts_with("cannot connect to ") ||
+  e.starts_with("cannot resolve ") ||
+  e.contains("failed: domain=1 code=") ||
+  e.contains("failed: domain=2 code=") ||
+  e.ends_with("connection waiting/refused") {
+    ErrorKind::Connect
+  } else {
+    ErrorKind::Tls
+  }
+}
+
+fn proxy_auth_value(proxy : Url) -> String {
+  if proxy.has_userinfo {
+    basic_value(proxy.username, proxy.password)
+  } else {
+    ""
+  }
+}
+
+/// Plain connection to the proxy, then `CONNECT host:port` and TLS over the
+/// tunnel (`tls_wrap_fd`). The TCP connect, the `CONNECT` request and the
+/// proxy's answer (interim 1xx skipped) share the connect budget; the TLS
+/// handshake inside the tunnel is not bounded (`tls_wrap_fd` takes no timeout).
+fn tunnel_open(w : World, u : Url, proxy : Url, req : Request, d : Deadline) -> Result[Conn, FetchError] {
+  let cto = req.connect_timeout_ms
+  let (ms, by_total) = connect_budget(d, cto)?
+  let cd = if ms > 0 { deadline_new(ms, d.idle_ms) } else { d }
+  let shown = url_host_header(proxy)
+  let lift_budget = fn(e : FetchError) -> FetchError {
+    if ms > 0 && e.kind == ErrorKind::Timeout {
+      connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT")
+    } else {
+      e
+    }
+  }
+  let fd = match tcp_open(w, proxy.host, proxy.port, cd, 0, ErrorKind::Proxy) {
+    Ok(fd) => fd
+    Err(e) => return Err(lift_budget(e))
+  }
+  let c = plain_conn(w, fd)?
+  let authority = url_host_literal(u) + ":" + u.port.to_string()
+  let sb = StringBuilder()
+  sb.write_string("CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n")
+  let pa = proxy_auth_value(proxy)
+  if pa.length() > 0 {
+    sb.write_string("Proxy-Authorization: " + pa + "\r\n")
+  }
+  sb.write_string("\r\n")
+  match conn_write(w, c, sb.to_string(), Bytes::new(0), cd) {
+    Ok(_) => ()
+    Err(e) => {
+      conn_close(w, c)
+      return Err(lift_budget(e))
+    }
+  }
+  let (rh, rest) = match read_final_head(w, c, cd) {
+    Ok(hr) => hr
+    Err(e) => {
+      conn_close(w, c)
+      return Err(if e.kind == ErrorKind::Protocol { ferr(ErrorKind::Proxy, "CONNECT: " + e.message) } else { lift_budget(e) })
+    }
+  }
+  if rh.status < 200 || rh.status > 299 {
+    conn_close(w, c)
+    return Err(
+      ferr(
+        ErrorKind::Proxy,
+        "CONNECT " + authority + " refused: " + rh.status.to_string() + " " + rh.status_text,
+      ),
+    )
+  }
+  if rest.length() > 0 {
+    conn_close(w, c)
+    return Err(ferr(ErrorKind::Proxy, "CONNECT: proxy sent bytes before the TLS handshake"))
+  }
+  match c.poller {
+    Some(p) => {
+      let _ = net::poller_del(w, p, fd)
+      net::poller_close(w, p)
+    }
+    None => ()
+  }
+  if !tcp_set_nonblock(w, fd, false) {
+    tcp_close(w, fd)
+    return Err(ferr(ErrorKind::Io, "cannot make the tunnel socket blocking"))
+  }
+  match tls::tls_wrap_fd(w, fd, u.host, req.tls.verify_cert) {
+    Ok(t) => Ok(Conn::{ fd: fd, tls_conn: Some(t), poller: None, rbuf: StringBuilder() })
+    Err(e) => {
+      tcp_close(w, fd)
+      Err(ferr(ErrorKind::Tls, e))
+    }
+  }
+}
+
+// ---------------------------------------------------------------- responses
+
+/// Offset and length of the blank line ending a head in `s`, searching from `from`.
+fn find_head_end(s : String, from : Int) -> (Int, Int) {
+  let n = s.length()
+  let mut i = if from < 0 { 0 } else { from }
+  while i < n {
+    if s.code_unit_at(i) == 10 {
+      if i + 1 < n && s.code_unit_at(i + 1) == 10 {
+        return (i, 2)
+      }
+      if i + 2 < n && s.code_unit_at(i + 1) == 13 && s.code_unit_at(i + 2) == 10 {
+        return (i, 3)
+      }
+    }
+    i = i + 1
+  }
+  (-1, 0)
+}
+
+/// Reads one response head: `(head without the final blank line, bytes after
+/// it)`. Each read is scanned once (with the two bytes before it, as the blank
+/// line may straddle reads), so a byte-at-a-time server costs O(N); a head
+/// longer than `MAX_HEAD_BYTES` is refused however its bytes are split.
+fn read_head(w : World, c : Conn, d : Deadline, pending : String) -> Result[(String, String), FetchError] {
+  let sb = StringBuilder()
+  let mut tail = ""
+  let mut chunk = pending
+  while true {
+    if chunk.length() > 0 {
+      let base = sb.length() - tail.length()
+      let window = if tail.length() > 0 { tail + chunk } else { chunk }
+      sb.write_string(chunk)
+      let (he, sep) = find_head_end(window, 0)
+      if he >= 0 {
+        let end = base + he
+        if end > MAX_HEAD_BYTES {
+          return Err(head_too_large())
+        }
+        let s = sb.to_string()
+        let cut = if end > 0 && s.code_unit_at(end - 1) == 13 { end - 1 } else { end }
+        return Ok((s.slice(0, cut), s.slice(end + sep, s.length())))
+      }
+      if sb.length() > MAX_HEAD_BYTES {
+        return Err(head_too_large())
+      }
+      tail = if window.length() > 2 { window.slice(window.length() - 2, window.length()) } else { window }
+    }
+    chunk = match conn_read(w, c, d)? {
+      Chunk::Data(b) => b
+      Chunk::Eof =>
+      return Err(
+        ferr(
+          ErrorKind::Protocol,
+          if sb.length() == 0 {
+            "connection closed before the response"
+          } else {
+            "connection closed inside the response head"
+          },
+        ),
+      )
+    }
+  }
+  Err(ferr(ErrorKind::Protocol, "unreachable head state"))
+}
+
+fn head_too_large() -> FetchError {
+  ferr(ErrorKind::Protocol, "response head larger than " + MAX_HEAD_BYTES.to_string() + " bytes")
+}
+
+/// Most interim (1xx) responses skipped before the final one.
+let MAX_INTERIM_RESPONSES : Int = 16
+
+/// Reads heads until a final (non-1xx) one: `(head, bytes after it)`. `101`
+/// and more than `MAX_INTERIM_RESPONSES` interim responses are `Protocol`.
+fn read_final_head(w : World, c : Conn, d : Deadline) -> Result[(http::ResponseHead, String), FetchError] {
+  let mut pending = ""
+  let mut interim = 0
+  while true {
+    let (raw, rest) = read_head(w, c, d, pending)?
+    let rh = match http::parse_response_head(raw) {
+      Ok(rh) => rh
+      Err(e) => return Err(ferr(ErrorKind::Protocol, e))
+    }
+    if rh.status == 101 {
+      return Err(ferr(ErrorKind::Protocol, "unexpected 101 Switching Protocols"))
+    }
+    if rh.status >= 200 {
+      return Ok((rh, rest))
+    }
+    interim = interim + 1
+    if interim > MAX_INTERIM_RESPONSES {
+      return Err(ferr(ErrorKind::Protocol, "more than " + MAX_INTERIM_RESPONSES.to_string() + " interim (1xx) responses"))
+    }
+    pending = rest
+  }
+  Err(ferr(ErrorKind::Protocol, "unreachable"))
+}
+
+/// Parses a decimal length of up to 18 digits.
+fn parse_len(s : String) -> Option[Int64] {
+  let t = s.trim()
+  if t.length() == 0 || t.length() > 18 {
+    return None
+  }
+  let mut v = 0L
+  let mut i = 0
+  while i < t.length() {
+    let c = t.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    v = v * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  Some(v)
+}
+
+/// How the response body is delimited.
+enum Framing {
+  NoBody
+  Length(Int64)
+  Chunked
+  UntilClose
+}
+
+/// RFC 9112 §6.3 body length for a response to `method`. Conflicting or
+/// malformed `Content-Length` values are rejected (request smuggling).
+fn body_framing(method : String, status : Int, h : Headers) -> Result[Framing, FetchError] {
+  if method == "HEAD" || (status >= 100 && status < 200) || status == 204 || status == 304 {
+    return Ok(Framing::NoBody)
+  }
+  let te = headers_get_all(h, "Transfer-Encoding")
+  if te.length() > 0 {
+    let codings = te.join(",").split(",")
+    let last = http::ascii_lower(codings[codings.length() - 1].trim())
+    if last == "chunked" {
+      return Ok(Framing::Chunked)
+    }
+    return Ok(Framing::UntilClose)
+  }
+  let cls = headers_get_all(h, "Content-Length")
+  if cls.length() == 0 {
+    return Ok(Framing::UntilClose)
+  }
+  let mut len = -1L
+  let mut i = 0
+  while i < cls.length() {
+    let parts = cls[i].split(",")
+    let mut j = 0
+    while j < parts.length() {
+      match parse_len(parts[j]) {
+        Some(n) =>
+        if len >= 0L && n != len {
+          return Err(ferr(ErrorKind::Protocol, "conflicting Content-Length values"))
+        } else {
+          len = n
+        }
+        None => return Err(ferr(ErrorKind::Protocol, "invalid Content-Length `" + cls[i] + "`"))
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  Ok(Framing::Length(len))
+}
+
+/// Where body bytes go: memory (capped), a callback, or a temporary file.
+struct Sink {
+  mode : Int
+  limit : Int64
+  total : Int64
+  mut received : Int64
+  mem : StringBuilder
+  fbuf : StringBuilder
+  path : String
+  on_chunk : (Bytes) -> Result[Unit, String]
+  on_progress : (Int64, Int64) -> Unit
+}
+
+let SINK_MEMORY : Int = 0
+
+let SINK_STREAM : Int = 1
+
+let SINK_FILE : Int = 2
+
+fn sink_put(w : World, s : Sink, data : String) -> Result[Unit, FetchError] {
+  if data.length() == 0 {
+    return Ok(())
+  }
+  s.received = s.received + data.length().to_int64()
+  if s.mode == SINK_MEMORY {
+    if s.received > s.limit {
+      return Err(ferr(ErrorKind::BodyTooLarge, "body exceeds max_body_bytes = " + s.limit.to_string()))
+    }
+    s.mem.write_string(data)
+  } else if s.mode == SINK_STREAM {
+    match (s.on_chunk)(data.to_bytes()) {
+      Ok(_) => ()
+      Err(e) => return Err(ferr(ErrorKind::Aborted, e))
+    }
+  } else {
+    s.fbuf.write_string(data)
+    if s.fbuf.length() >= FILE_FLUSH_BYTES {
+      sink_flush(w, s)?
+    }
+  }
+  (s.on_progress)(s.received, s.total)
+  Ok(())
+}
+
+fn sink_flush(w : World, s : Sink) -> Result[Unit, FetchError] {
+  if s.mode == SINK_FILE && s.fbuf.length() > 0 {
+    let chunk = s.fbuf.to_string()
+    s.fbuf.reset()
+    match fs_append(w, s.path, chunk) {
+      Ok(_) => ()
+      Err(e) => return Err(ferr(ErrorKind::Io, "write " + s.path + ": " + e))
+    }
+  }
+  Ok(())
+}
+
+/// Streams the body delimited by `fr` from `rest` and the connection into `s`.
+fn read_body(w : World, c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink) -> Result[Unit, FetchError] {
+  match fr {
+    Framing::NoBody => Ok(())
+    Framing::Length(n) => {
+      let mut left = n
+      let mut pend = rest
+      while left > 0L {
+        if pend.length() > 0 {
+          let take = if pend.length().to_int64() > left { left.to_int() } else { pend.length() }
+          sink_put(w, s, if take == pend.length() { pend } else { pend.slice(0, take) })?
+          left = left - take.to_int64()
+        }
+        if left > 0L {
+          match conn_read(w, c, d)? {
+            Chunk::Data(b) => pend = b
+            Chunk::Eof =>
+            return Err(
+              ferr(
+                ErrorKind::Protocol,
+                "connection closed after " + (n - left).to_string() + " of " + n.to_string() +
+                " body bytes",
+              ),
+            )
+          }
+        }
+      }
+      Ok(())
+    }
+    Framing::Chunked => {
+      let dec = http::chunked_decoder_new()
+      let out = StringBuilder()
+      let mut pend = rest
+      while true {
+        let (st, _) = http::chunked_decoder_feed(dec, pend, 0, out)
+        if out.length() > 0 {
+          let data = out.to_string()
+          out.reset()
+          sink_put(w, s, data)?
+        }
+        if st == 1 {
+          return Ok(())
+        }
+        if st < 0 {
+          return Err(ferr(ErrorKind::Protocol, "malformed chunked body"))
+        }
+        match conn_read(w, c, d)? {
+          Chunk::Data(b) => pend = b
+          Chunk::Eof => return Err(ferr(ErrorKind::Protocol, "connection closed inside a chunked body"))
+        }
+      }
+      Ok(())
+    }
+    Framing::UntilClose => {
+      sink_put(w, s, rest)?
+      while true {
+        match conn_read(w, c, d)? {
+          Chunk::Data(b) => sink_put(w, s, b)?
+          Chunk::Eof => return Ok(())
+        }
+      }
+      Ok(())
+    }
+  }
+}
+
+// ---------------------------------------------------------------- the exchange
+
+fn is_redirect(status : Int) -> Bool {
+  status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// Headers dropped when a redirect leaves the origin (Go / curl behaviour).
+fn strip_cross_origin(h : Headers) -> Unit {
+  headers_remove(h, "Authorization")
+  headers_remove(h, "Proxy-Authorization")
+  headers_remove(h, "Cookie")
+  headers_remove(h, "Cookie2")
+  headers_remove(h, "WWW-Authenticate")
+  headers_remove(h, "Host")
+}
+
+fn choose_proxy(w : World, p : Proxy, u : Url) -> Result[Option[Url], FetchError] {
+  match p {
+    Proxy::Direct => Ok(None)
+    Proxy::Via(s) => Ok(Some(lift(parse_proxy_url(s), ErrorKind::Proxy)?))
+    Proxy::FromEnv => lift(proxy_from_env_impl(u, fn(k : String) -> Option[String] { env_get(w, k) }), ErrorKind::Proxy)
+  }
+}
+
+fn validate(req : Request) -> Result[Unit, FetchError] {
+  if !http::is_token(req.method) {
+    return Err(ferr(ErrorKind::InvalidRequest, "invalid method `" + req.method + "`"))
+  }
+  if req.max_redirects < 0 {
+    return Err(ferr(ErrorKind::InvalidRequest, "max_redirects must be >= 0"))
+  }
+  if req.max_body_bytes < 0L {
+    return Err(ferr(ErrorKind::InvalidRequest, "max_body_bytes must be >= 0"))
+  }
+  let mut i = 0
+  while i < headers_len(req.headers) {
+    let n = headers_name_at(req.headers, i)
+    lift(check_header(n, headers_value_at(req.headers, i)), ErrorKind::InvalidHeader)?
+    if is_managed_header(n) {
+      return Err(ferr(ErrorKind::InvalidHeader, "`" + n + "` is written by std/fetch and cannot be set"))
+    }
+    i = i + 1
+  }
+  if headers_get_all(req.headers, "Host").length() > 1 {
+    return Err(ferr(ErrorKind::InvalidHeader, "more than one `Host` header"))
+  }
+  Ok(())
+}
+
+/// Runs the request (with redirects) and delivers the final body to a sink of
+/// `mode` (`file` mode falls back to memory for a non-2xx final status).
+fn perform(
+  w : World,
+  req : Request,
+  mode : Int,
+  path : String,
+  on_chunk : (Bytes) -> Result[Unit, String],
+  on_progress : (Int64, Int64) -> Unit,
+) -> Result[Response, FetchError] {
+  validate(req)?
+  let d = deadline_new(req.timeout_ms, req.read_timeout_ms)
+  let mut u = lift(parse_url(req.url), ErrorKind::InvalidUrl)?
+  let mut method = req.method
+  let mut body = req.body
+  let h = headers_clone(req.headers)
+  if u.has_userinfo && !headers_has(h, "Authorization") {
+    lift(headers_add(h, "Authorization", basic_value(u.username, u.password)), ErrorKind::InvalidHeader)?
+  }
+  let visited : Array[String] = [method + " " + url_to_string(u)]
+  let mut hops = 0
+  while true {
+    let proxy = choose_proxy(w, req.proxy, u)?
+    let c = match proxy {
+      None =>
+      if u.scheme == "https" {
+        tls_open(w, u, req, d)?
+      } else {
+        plain_conn(w, tcp_open(w, u.host, u.port, d, req.connect_timeout_ms, ErrorKind::Connect)?)?
+      }
+      Some(px) =>
+      if u.scheme == "https" {
+        tunnel_open(w, u, px, req, d)?
+      } else {
+        plain_conn(w, tcp_open(w, px.host, px.port, d, req.connect_timeout_ms, ErrorKind::Proxy)?)?
+      }
+    }
+    let absolute = u.scheme == "http" && proxy is Some(_)
+    let pauth = match proxy {
+      Some(px) => if absolute { proxy_auth_value(px) } else { "" }
+      None => ""
+    }
+    let head = format_request_head_impl(method, u, h, body.length(), absolute, pauth)
+    let r = exchange(w, c, d, head, body)
+    let (rh, rest) = match r {
+      Ok(x) => x
+      Err(e) => {
+        conn_close(w, c)
+        return Err(e)
+      }
+    }
+    let rhdrs = headers_from(rh.names, rh.values)
+    let location = headers_get(rhdrs, "Location")
+    if req.follow_redirects && is_redirect(rh.status) && location is Some(_) {
+      conn_close(w, c)
+      hops = hops + 1
+      if hops > req.max_redirects {
+        return Err(
+          ferr(
+            ErrorKind::TooManyRedirects,
+            "stopped after " + req.max_redirects.to_string() + " redirects (at " + url_to_string(u) +
+            ")",
+          ),
+        )
+      }
+      let loc = match location {
+        Some(l) => l
+        None => ""
+      }
+      let next = match resolve_url(u, loc) {
+        Ok(n) => n
+        Err(e) => return Err(ferr(ErrorKind::Protocol, "bad Location `" + loc + "`: " + e))
+      }
+      if rh.status == 301 || rh.status == 302 || rh.status == 303 {
+        if method != "GET" && method != "HEAD" {
+          method = "GET"
+          body = Bytes::new(0)
+          headers_remove(h, "Content-Type")
+          headers_remove(h, "Content-Encoding")
+        }
+      }
+      if !same_origin(u, next) {
+        strip_cross_origin(h)
+      }
+      let key = method + " " + url_to_string(next)
+      let mut i = 0
+      while i < visited.length() {
+        if visited[i] == key {
+          return Err(ferr(ErrorKind::RedirectLoop, key + " was already requested"))
+        }
+        i = i + 1
+      }
+      visited.push(key)
+      u = next
+      continue
+    }
+    let fr = match body_framing(method, rh.status, rhdrs) {
+      Ok(f) => f
+      Err(e) => {
+        conn_close(w, c)
+        return Err(e)
+      }
+    }
+    let total = match fr {
+      Framing::Length(n) => n
+      Framing::NoBody => 0L
+      _ => -1L
+    }
+    let ok2xx = rh.status >= 200 && rh.status <= 299
+    let eff_mode = if mode == SINK_FILE && !ok2xx { SINK_MEMORY } else { mode }
+    if eff_mode == SINK_MEMORY && total > req.max_body_bytes {
+      conn_close(w, c)
+      return Err(
+        ferr(
+          ErrorKind::BodyTooLarge,
+          "Content-Length " + total.to_string() + " exceeds max_body_bytes = " +
+          req.max_body_bytes.to_string(),
+        ),
+      )
+    }
+    let s = Sink::{
+      mode: eff_mode,
+      limit: req.max_body_bytes,
+      total: total,
+      received: 0L,
+      mem: StringBuilder(),
+      fbuf: StringBuilder(),
+      path: path,
+      on_chunk: on_chunk,
+      on_progress: on_progress,
+    }
+    if eff_mode == SINK_FILE {
+      // Only now (valid request, 2xx head) does the target directory get touched.
+      match fs_write_bytes(w, path, Bytes::new(0)) {
+        Ok(_) => ()
+        Err(e) => {
+          conn_close(w, c)
+          return Err(ferr(ErrorKind::Io, "create " + path + ": " + e))
+        }
+      }
+    }
+    let br = read_body(w, c, d, fr, rest, s)
+    conn_close(w, c)
+    let fl = match br {
+      Ok(_) => sink_flush(w, s)
+      Err(e) => Err(e)
+    }
+    match fl {
+      Ok(_) => ()
+      Err(e) => {
+        if eff_mode == SINK_FILE {
+          let _ = fs_remove(w, path)
+        }
+        return Err(e)
+      }
+    }
+    return Ok(Response::{
+      status: rh.status,
+      status_text: rh.status_text,
+      headers: rhdrs,
+      body: if eff_mode == SINK_MEMORY { s.mem.take_bytes() } else { Bytes::new(0) },
+      url: url_to_string(u),
+      redirects: hops,
+      received: s.received,
+    })
+  }
+  Err(ferr(ErrorKind::Io, "unreachable redirect state"))
+}
+
+/// Writes the request and reads the final (non-1xx) response head.
+fn exchange(
+  w : World,
+  c : Conn,
+  d : Deadline,
+  head : String,
+  body : Bytes,
+) -> Result[(http::ResponseHead, String), FetchError] {
+  conn_write(w, c, head, body, d)?
+  read_final_head(w, c, d)
+}
+
+fn no_chunk(b : Bytes) -> Result[Unit, String] {
+  let _ = b
+  Ok(())
+}
+
+fn no_progress(got : Int64, total : Int64) -> Unit {
+  let _ = got
+  let _ = total
+}
+
+/// Sends `req` and reads the whole body into `Response.body` (at most
+/// `req.max_body_bytes`, else `BodyTooLarge`).
+pub fn send(w : World, req : Request) -> Result[Response, FetchError] {
+  perform(w, req, SINK_MEMORY, "", no_chunk, no_progress)
+}
+
+/// Sends `req` and hands the final body to `on_chunk` piece by piece (at most
+/// 64 KiB each, memory bounded); `Response.body` stays empty and
+/// `Response.received` counts the bytes. An `Err` from `on_chunk` stops the
+/// transfer with an `Aborted` error carrying its message.
+pub fn send_stream(
+  w : World,
+  req : Request,
+  on_chunk : (Bytes) -> Result[Unit, String],
+) -> Result[Response, FetchError] {
+  perform(w, req, SINK_STREAM, "", on_chunk, no_progress)
+}
+
+/// Numbers the temporary files of this process's downloads.
+let DOWNLOAD_SEQ : AtomicInt = AtomicInt::new(0)
+
+/// Downloads the body of a 2xx final response to `path` with bounded memory.
+/// Only once the request is valid and a 2xx head arrived is the temporary
+/// file `<path>.fetch-<pid>-<n>.part` (process id plus a per-process sequence
+/// number) created in the same directory; it is renamed over `path` after the
+/// whole body arrived, and any error removes it and leaves `path` untouched.
+/// `on_progress(received, total)` runs after every piece (`total` is `-1`
+/// without `Content-Length`). For a non-2xx final status nothing is created and
+/// the (capped) body is returned in `Response.body`.
+pub fn download(
+  w : World,
+  req : Request,
+  path : String,
+  on_progress : (Int64, Int64) -> Unit,
+) -> Result[Response, FetchError] {
+  if path.length() == 0 {
+    return Err(ferr(ErrorKind::InvalidRequest, "empty download path"))
+  }
+  let tmp = path + ".fetch-" + os::pid(w).to_string() + "-" + DOWNLOAD_SEQ.fetch_add(1).to_string() + ".part"
+  let resp = perform(w, req, SINK_FILE, tmp, no_chunk, on_progress)?
+  if resp.status >= 200 && resp.status <= 299 && !fs_rename(w, tmp, path) {
+    let _ = fs_remove(w, tmp)
+    return Err(ferr(ErrorKind::Io, "rename " + tmp + " to " + path + " failed"))
+  }
+  Ok(resp)
+}
+
+/// `GET url` with the defaults.
+pub fn get(w : World, url : String) -> Result[Response, FetchError] {
+  send(w, request("GET", url))
+}
+
+/// `POST url` with `json` as an `application/json` body.
+pub fn post_json(w : World, url : String, json : String) -> Result[Response, FetchError] {
+  let req = request("POST", url)
+  set_header(req, "Content-Type", "application/json")?
+  set_body_string(req, json)
+  send(w, req)
+}
