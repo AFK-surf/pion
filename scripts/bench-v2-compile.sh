@@ -106,6 +106,48 @@ printf '  %-8s : %s LOC\n' "go" "$LOC_GO"
 printf '  %-8s : %s LOC\n' "pion" "$LOC_PION"
 
 # Helper: build one project root for a given language, printing elapsed ms to stdout
+# Pre-warm Go's stdlib (`fmt` + transitive deps) into an isolated GOCACHE so the
+# cold build measures compiling the 50k LOC project itself (matching precompiled
+# `libc`, `libstd.rlib`, and `libpionrt.a`), rather than rebuilding Go's stdlib.
+warm_go_stdlib_cache() {
+  gc="$1"
+  [ "$HAS_GO" -eq 1 ] || return 0
+  mkdir -p "$gc"
+  wdir="$WORK/go-stdlib-warmup"
+  mkdir -p "$wdir"
+  cat > "$wdir/go.mod" <<'GOMOD'
+module warmup
+
+go 1.24
+GOMOD
+  cat > "$wdir/main.go" <<'GOWARM'
+package main
+
+import "fmt"
+
+func main() { fmt.Println(0) }
+GOWARM
+  (cd "$wdir" && GOCACHE="$gc" go build -o "$wdir/warmup_bin" .) >/dev/null
+  rm -rf "$wdir"
+}
+
+# Symmetrically pre-warm Zig's compiler_rt / libc objects into the isolated
+# --global-cache-dir so the cold build measures compiling the 50k LOC project
+# itself (matching precompiled libc, libstd.rlib, warmed Go stdlib, and libpionrt.a).
+warm_zig_global_cache() {
+  zig_gcache="$1"
+  [ "$HAS_ZIG" -eq 1 ] || return 0
+  mkdir -p "$zig_gcache"
+  warm_dir="$WORK/zig-warmup"
+  mkdir -p "$warm_dir"
+  cat > "$warm_dir/warm.zig" <<'ZIGWARM'
+extern "c" fn printf([*c]const u8, ...) c_int;
+pub fn main() void { _ = printf("%llu\n", @as(u64, 0)); }
+ZIGWARM
+  zig build-exe -OReleaseFast -lc --cache-dir "$warm_dir/.zig-cache" --global-cache-dir "$zig_gcache" -femit-bin="$warm_dir/warm" "$warm_dir/warm.zig" >/dev/null
+  rm -rf "$warm_dir"
+}
+
 build_lang() {
   lang="$1"
   proj="$2"
@@ -114,7 +156,7 @@ build_lang() {
   zig_gcache="$5"
   case "$lang" in
     c)
-      "$MEASURE" once -- sh -c "cd '$proj/c' && make -j12 >/dev/null"
+      "$MEASURE" once -- sh -c "cd '$proj/c' && make -j$CPU_CORES >/dev/null"
       ;;
     moonbit)
       "$MEASURE" once -- sh -c "cd '$proj/moonbit' && moon build --target native --release >/dev/null"
@@ -148,6 +190,8 @@ run_lang_ck() {
 }
 
 mkdir -p "$WORK/base-go-cache" "$WORK/base-pion-cas" "$WORK/base-zig-gcache"
+warm_go_stdlib_cache "$WORK/base-go-cache"
+warm_zig_global_cache "$WORK/base-zig-gcache"
 
 PHASE_TSV="$WORK/phases.tsv"
 : > "$PHASE_TSV"
@@ -212,6 +256,8 @@ for k in 0 1 2 3 4; do
 done
 
 mkdir -p "$WORK/wt5-go-cache" "$WORK/wt5-pion-cas" "$WORK/wt5-zig-gcache"
+warm_go_stdlib_cache "$WORK/wt5-go-cache"
+warm_zig_global_cache "$WORK/wt5-zig-gcache"
 
 WT5_TSV="$WORK/wt5.tsv"
 : > "$WT5_TSV"
@@ -380,11 +426,11 @@ MD_OUT="$OUT_DIR/v2-compile-summary.md"
   echo "- **Host**: \`$CPU_BRAND\` ($CPU_CORES cores), \`$OS_VER\`"
   echo "- **Project Graph**: 50 library packages + 1 \`app\` entry package, 4-layer diamond DAG (\`core00..04\` -> \`mid00..14\` -> \`svc00..19\` -> \`leaf00..09\` -> \`app\`), structs + tagged ADTs + generics instantiated per package."
   echo "- **Toolchains**:"
-  echo "  - C: \`$CLANG_VER\` (\`make -j12\`, \`-O2\`, exact header deps)"
+  echo "  - C: \`$CLANG_VER\` (\`make -j$CPU_CORES\`, \`-O2\`, exact header deps)"
   echo "  - MoonBit: \`$MOON_VER\` (\`moon build --target native --release\`)"
-  echo "  - Zig: \`$ZIG_VER\` (\`zig build-exe -OReleaseFast -lc\`)"
+  echo "  - Zig: \`$ZIG_VER\` (\`zig build-exe -OReleaseFast -lc\`, isolated \`--global-cache-dir\` with pre-warmed compiler_rt/libc)"
   echo "  - Rust: \`$RUST_VER\` / \`$CARGO_VER\` (\`cargo build --release\`)"
-  echo "  - Go: \`$GO_VER\` (\`go build\`, isolated \`GOCACHE\`)"
+  echo "  - Go: \`$GO_VER\` (\`go build\`, isolated \`GOCACHE\` with pre-warmed stdlib)"
   echo "  - pion: \`$PION_VER\` (\`pionc2 build --release app\`, isolated \`PION_CACHE_DIR\`)"
   echo "- **Checksums (bit-for-bit identical across all 6 languages)**:"
   echo "  - \`cold\`: \`$CK_COLD\` | \`incr_leaf_body\`: \`$CK_LEAF\` | \`incr_core_body\`: \`$CK_CORE\` | \`incr_core_sig\`: \`$CK_SIG\`"
