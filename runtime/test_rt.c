@@ -8425,6 +8425,81 @@ static void test_mt_local_map_hint(void) {
     printf("[PASS] mt_local_map_hint (4 threads: updates/ABA/arr_drop/int-key/frozen/Mutex)\n");
 }
 
+static void test_zero_copy_fs_read_and_chan_closed(int argc, char **argv) {
+    void *w = pion_world_init(argc, argv);
+    char dir[440], fpath[512];
+    snprintf(dir, sizeof(dir), "%s/pion_zc_read_%d", pion_test_tmpdir(), pion_test_getpid());
+    void *s_dir = pion_str_from_cstr(dir, -1);
+    assert(pion_world_fs_mkdir_p(w, s_dir) == 1);
+
+    /* Boundary + multi-MiB regular-file zero-copy fs_read / fs_read_bytes */
+    const size_t sizes[] = { 1, 7, 4095, 4096, 4097, 2 * 1024 * 1024 + 137 };
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        size_t sz = sizes[si];
+        snprintf(fpath, sizeof(fpath), "%s/f_%zu.dat", dir, sz);
+        char *raw = (char *)malloc(sz);
+        assert(raw != NULL);
+        for (size_t i = 0; i < sz; i++) {
+            raw[i] = (char)('A' + ((i * 131 + si * 17) % 26));
+        }
+        FILE *fp = fopen(fpath, "wb");
+        assert(fp != NULL);
+        assert(fwrite(raw, 1, sz, fp) == sz);
+        fclose(fp);
+
+        void *s_path = pion_str_from_cstr(fpath, -1);
+        int32_t st_s = 0;
+        PionString *rs = (PionString *)pion_world_fs_read_strict(w, s_path, 0, &st_s);
+        assert(st_s == 1 && rs != NULL);
+        assert((size_t)rs->len == sz);
+        assert(rs->data[sz] == '\0');
+        assert(memcmp(rs->data, raw, sz) == 0);
+
+        /* Verify pion_str_slice fast path on small & large strings */
+        PionString *sl0 = (PionString *)pion_str_slice(rs, 0, (int64_t)sz);
+        assert((size_t)sl0->len == sz && sl0->data[sz] == '\0' && memcmp(sl0->data, raw, sz) == 0);
+        PionString *sl_e = (PionString *)pion_str_slice(rs, (int64_t)sz, (int64_t)sz);
+        assert(sl_e->len == 0 && sl_e->data[0] == '\0');
+        if (sz >= 7) {
+            PionString *sl_m = (PionString *)pion_str_slice(rs, 2, 6);
+            assert(sl_m->len == 4 && sl_m->data[4] == '\0' && memcmp(sl_m->data, raw + 2, 4) == 0);
+            pion_rc_dec(sl_m);
+        }
+        pion_rc_dec(sl0);
+        pion_rc_dec(sl_e);
+        pion_rc_dec(rs);
+
+        int32_t st_b = 0;
+        PionBytes *rb = (PionBytes *)pion_world_fs_read_strict(w, s_path, 1, &st_b);
+        assert(st_b == 1 && rb != NULL);
+        assert((size_t)rb->len == sz);
+        assert(memcmp(rb->data, raw, sz) == 0);
+        pion_rc_dec(rb);
+
+        assert(pion_world_fs_remove(w, s_path) == 1);
+        pion_rc_dec(s_path);
+        free(raw);
+    }
+#ifdef _WIN32
+    _rmdir(dir);
+#else
+    rmdir(dir);
+#endif
+    pion_rc_dec(s_dir);
+
+    /* Closed-channel object send must cleanly release pre-incremented RC without leak */
+    void *ch = pion_chan_new(4, 1);
+    pion_chan_close(ch);
+    for (int i = 0; i < 64; i++) {
+        void *msg = pion_str_from_cstr("closed-chan-payload-0123456789", -1);
+        assert(pion_chan_send(ch, (int64_t)(uintptr_t)msg) == 0);
+        pion_rc_dec(msg);
+    }
+    pion_rc_dec(ch);
+    pion_rc_dec(w);
+    printf("[PASS] zero_copy_fs_read_and_chan_closed (1B..2MiB String/Bytes, slice, closed-chan RC)\n");
+}
+
 int main(int argc, char **argv) {
     int run_bench = 0;
     for (int i = 1; i < argc; i++) {
@@ -8518,6 +8593,7 @@ int main(int argc, char **argv) {
     test_bytes_new_zero_page_and_dirty_recycle();
     test_arr_new_zero_flag();
     test_mt_local_map_hint();
+    test_zero_copy_fs_read_and_chan_closed(argc, argv);
 
     if (run_bench) {
         run_slab_bench();
