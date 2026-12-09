@@ -7821,6 +7821,55 @@ static void test_large_vm_reclaim_and_mt(int argc, char **argv) {
         assert(hit2->data == ptrs[1]);
         pion_rc_dec(hit2);
 
+        /* Exact 16 MiB payload (e.g. 2048x2048 RGBA8 canvas) must hit the cache
+         * despite the 16-byte LVM prefix + 16 KiB page rounding (issue #526). */
+        pion_rt_trim();
+        PionBytes *b16a = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        uint8_t *p16 = b16a->data;
+        p16[0] = 0x77;
+        p16[(16 * 1024 * 1024) - 1] = 0x88;
+        pion_rc_dec(b16a);
+        PionBytes *b16b = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        assert(b16b->data == p16);
+        assert(b16b->data[0] == 0 && b16b->data[(16 * 1024 * 1024) - 1] == 0);
+        pion_rc_dec(b16b);
+
+        /* Exact 16 MiB String (payload + PionString header + NUL + 16B prefix)
+         * must also fit within PION_LVM_SLOT_MAX and reuse the cached slot. */
+        size_t s16_len = (size_t)16u << 20;
+        PionString *s16a = (PionString *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionString) + s16_len + 1u), PION_TAG_STRING, NULL);
+        s16a->len = (int64_t)s16_len;
+        s16a->data[0] = 'A';
+        s16a->data[s16_len] = '\0';
+        void *ps16 = (void *)s16a;
+        pion_rc_dec(s16a);
+        PionString *s16b = (PionString *)pion_alloc_uninit(
+            (uint32_t)(sizeof(PionString) + s16_len + 1u), PION_TAG_STRING, NULL);
+        assert((void *)s16b == ps16);
+        s16b->len = (int64_t)s16_len;
+        s16b->data[s16_len] = '\0';
+        pion_rc_dec(s16b);
+
+        /* >PION_LVM_SLOT_MAX (16 MiB + 16 KiB payload rounds to 16 MiB + 32 KiB)
+         * must bypass the cache without occupying a slot: pin 16 MiB in slot 0,
+         * free the oversized block + 3 other cached sizes (total 4 cached slots if
+         * oversized bypassed, 5 if not), and verify the 16 MiB slot was NOT evicted. */
+        pion_rt_trim();
+        PionBytes *b16_pin = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        uint8_t *p16_pin = b16_pin->data;
+        pion_rc_dec(b16_pin);
+        PionBytes *b16_over = (PionBytes *)pion_bytes_new((16 * 1024 * 1024) + 16384);
+        b16_over->data[0] = 0x42;
+        pion_rc_dec(b16_over);
+        for (int i = 0; i < 3; i++) {
+            PionBytes *filler = (PionBytes *)pion_bytes_new((int64_t)(i + 1) * (1024 * 1024));
+            pion_rc_dec(filler);
+        }
+        PionBytes *b16_hit = (PionBytes *)pion_bytes_new(16 * 1024 * 1024);
+        assert(b16_hit->data == p16_pin);
+        pion_rc_dec(b16_hit);
+
         size_t big20 = (size_t)20u << 20;
         PionString *s20 = (PionString *)pion_alloc_uninit(
             (uint32_t)(sizeof(PionString) + big20 + 1u), PION_TAG_STRING, NULL);

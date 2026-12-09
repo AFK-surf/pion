@@ -347,7 +347,10 @@ PION_MINSIZE double pion_math_pow(double x, double y) {
 #define PION_LARGE_VM 1
 #define PION_LVM_ROUND(n)  (((size_t)(n) + 16383u) & ~(size_t)16383u)
 #define PION_LVM_SLOTS     4u
-#define PION_LVM_SLOT_MAX  ((size_t)16u << 20) /* 4 slots * <= 16 MiB => <= 64 MiB bounded cache */
+/* Account for the 16-byte LVM size prefix and object header (e.g. PionString)
+ * plus 16 KiB page rounding so exact power-of-two 16 MiB buffers (such as
+ * 2048x2048 RGBA8 canvases) hit the 4-slot <= ~64 MiB bounded cache. */
+#define PION_LVM_SLOT_MAX  PION_LVM_ROUND(((size_t)16u << 20) + 64u)
 #endif
 
 static PION_SIZE_SHARED uint32_t pion_med_cls_for(size_t total) {
@@ -517,7 +520,7 @@ static struct { void *p; size_t sz; } g_lvm[PION_LVM_SLOTS];
 #define PION_LVM_OP_ALLOC_ZERO ((void *)(uintptr_t)2)
 
 /* Unified large-VM helper:
- *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (16-byte size prefix, 4-slot <=16 MiB best-fit <=1.5x LRU cache)
+ *   ptr == PION_LVM_OP_ALLOC      : allocate `bytes` (16-byte size prefix, 4-slot <= PION_LVM_SLOT_MAX best-fit <=1.5x LRU cache)
  *   ptr == PION_LVM_OP_ALLOC_ZERO : same, guaranteed zero-filled (fresh mmap skips memset; cache hit zeroes `bytes`)
  *   ptr == PION_LVM_OP_DRAIN      : drain all cached slots (called by pion_rt_trim under slab_pages_lock)
  *   otherwise                     : free `ptr` back to LRU cache or munmap */
