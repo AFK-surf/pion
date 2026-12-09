@@ -551,6 +551,59 @@ int main(int argc, char **argv) {
     die("post-wake payload mismatch");
   }
 
+  /* 16. Continuous inbound stream anti-starvation on Android SSLEngine. */
+  h = pion_tls_connect_ex("localhost", port, 1, 5000, NULL, &fd, err, sizeof err);
+  if (!h) die("stream connect failed");
+  int64_t tok16 = pion_tls_wake_token_of(h);
+  const char *stream_req = "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+  if (pion_tls_write(h, (const uint8_t *)stream_req, (int32_t)strlen(stream_req), err, sizeof err) != (int32_t)strlen(stream_req)) {
+    pion_tls_close(h);
+    die("stream write failed");
+  }
+  size_t s_cap = 300000;
+  char *s_buf = (char *)malloc(s_cap);
+  if (!s_buf) die("oom stream buf");
+  int s_total = 0;
+  int32_t first_n = pion_tls_read_ex(h, (uint8_t *)s_buf, 4096, 5000, err, sizeof err);
+  if (first_n <= 0) {
+    pion_tls_close(h);
+    free(s_buf);
+    die("stream first read failed");
+  }
+  s_total += first_n;
+  if (pion_tls_wake_token(tok16) != 0) {
+    pion_tls_close(h);
+    free(s_buf);
+    die("stream pion_tls_wake_token failed");
+  }
+  int32_t w_mid = pion_tls_read_ex(h, (uint8_t *)(s_buf + s_total), 4096, 5000, err, sizeof err);
+  if (w_mid != -3) {
+    fprintf(stderr, "stream wake starved: got %d instead of -3 (err=%s)\n", w_mid, err);
+    pion_tls_close(h);
+    free(s_buf);
+    die("stream wake starved");
+  }
+  for (;;) {
+    int32_t n = pion_tls_read_ex(h, (uint8_t *)(s_buf + s_total), (int32_t)(s_cap - 1 - (size_t)s_total), 5000, err, sizeof err);
+    if (n < 0) {
+      fprintf(stderr, "stream drain failed: %d (%s)\n", n, err);
+      pion_tls_close(h);
+      free(s_buf);
+      die("stream drain failed");
+    }
+    if (n == 0) break;
+    s_total += n;
+  }
+  s_buf[s_total] = '\0';
+  pion_tls_close(h);
+  char *s_sep = strstr(s_buf, "\r\n\r\n");
+  if (!s_sep || (s_total - (int)((s_sep + 4) - s_buf)) != 262144) {
+    fprintf(stderr, "stream body len mismatch: total=%d\n", s_total);
+    free(s_buf);
+    die("stream integrity mismatch");
+  }
+  free(s_buf);
+
   printf("ANDROID_JVM_TLS_OK proto=%s cipher=%s alpn_len=%d version=%s\n", proto, cipher, alpn_len, v1);
   (*vm)->DestroyJavaVM(vm);
   return 0;
@@ -641,6 +694,18 @@ for _ in range(count):
             pass
         socket.socket.close(s)
         continue
+    elif path == "/stream":
+        chunk_s = b"0123456789abcdef" * 256  # 4096 B
+        total_s = len(chunk_s) * 64  # 262144 B
+        s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % total_s)
+        try:
+            for _ in range(64):
+                s.sendall(chunk_s)
+            s.unwrap()
+        except (ssl.SSLError, OSError):
+            pass
+        s.close()
+        continue
     elif path == "/echo" and method == "POST":
         out = body
     else:
@@ -661,7 +726,7 @@ fi
 
 for VER in $TLS_VERSIONS; do
   rm -f "$TMP/server.rc" "$TMP/client.rc" "$TMP/driver.log"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 12; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 13; echo $? > "$TMP/server.rc"; } | {
     if read PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       set +e

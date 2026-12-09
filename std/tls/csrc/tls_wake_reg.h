@@ -93,7 +93,7 @@ static void pion_tls_wake_reg_remove(int64_t token) {
   PION_WAKE_UNLOCK();
 }
 
-int32_t pion_tls_wake_token(int64_t token) {
+static int32_t pion_tls_wake_reg_signal(int64_t token) {
   if (token <= 0) {
     return -1;
   }

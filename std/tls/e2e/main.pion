@@ -507,11 +507,12 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
     return Err("pre-armed wake blocked too long: " + dt_pre.to_string() + " ms")
   }
   // 15b. Blocked infinite read (timeout_ms=-1) woken by another thread after 60 ms.
-  //      Also proves 15a drained BOTH coalesced wakes cleanly.
+  //      Also proves 15a drained BOTH coalesced wakes cleanly (dt_15b >= 30 ms).
   let woke_ok = AtomicInt::new(0)
   let wake_sent = AtomicInt::new(0)
   let got_woken = AtomicInt::new(0)
   let got_err : Mutex[String] = Mutex::new("")
+  let t_15b = clock_monotonic_us()
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       sleep_ms(world, 60)
@@ -546,11 +547,20 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
       }
     }
   })
+  let dt_15b = (clock_monotonic_us() - t_15b) / 1000L
   let err15 = got_err.lock()
   got_err.unlock()
-  if got_woken.load() != 1 || woke_ok.load() != 1 || wake_sent.load() != 1 {
+  if got_woken.load() != 1 || woke_ok.load() != 1 || wake_sent.load() != 1 || dt_15b < 30L {
     tls::tls_close(world, c15)
-    return Err("blocked cross-thread wake failed: " + err15 + " woke_ok=" + woke_ok.load().to_string())
+    return Err(
+      "blocked cross-thread wake failed: " +
+      err15 +
+      " woke_ok=" +
+      woke_ok.load().to_string() +
+      " dt=" +
+      dt_15b.to_string() +
+      "ms",
+    )
   }
   // 15c. Connection remains intact & reusable after Woken: release /gate and read full response.
   let _ = tls::tls_write(world, c15, "GO\n")?
@@ -683,7 +693,73 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   if tls::tls_waker_wake(world, stale_waker16) {
     return Err("stale waker16 returned true after worker closed conn")
   }
-  io_println(world, "cross-thread TlsWaker (pre-armed, blocked, reuse, close-race, move-conn) ok")
+
+  // 15f. Continuous inbound stream anti-starvation: while the server is
+  //      actively streaming 512 KiB, arming TlsWaker must wake the VERY NEXT
+  //      tls_read_bytes_result immediately (no starvation) and lose 0 bytes.
+  let c17 = tls::tls_connect(world, "localhost", port, true)?
+  let _ = tls::tls_write(world, c17, http::format_request("GET", "localhost", port, "/stream", ""))?
+  let waker17 = tls::tls_waker(c17)
+  let sb17 = StringBuilder()
+  // Read the first chunk so the stream is actively flowing into kernel/TLS buffers.
+  match tls::tls_read_bytes_result(world, c17, 4096, 5000) {
+    tls::TlsReadResult::Data(b) => sb17.write_string(b.to_string())
+    _ => {
+      tls::tls_close(world, c17)
+      return Err("/stream first read did not return Data")
+    }
+  }
+  if !tls::tls_waker_wake(world, waker17) {
+    tls::tls_close(world, c17)
+    return Err("/stream tls_waker_wake returned false")
+  }
+  // Very next read MUST return Woken immediately (not starved by buffered/incoming stream bytes).
+  match tls::tls_read_bytes_result(world, c17, 4096, 5000) {
+    tls::TlsReadResult::Woken => ()
+    tls::TlsReadResult::Data(b) => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake starved: got Data(" + b.length().to_string() + " B) instead of Woken")
+    }
+    tls::TlsReadResult::Eof => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake got unexpected Eof")
+    }
+    tls::TlsReadResult::Timeout => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake got unexpected Timeout")
+    }
+    tls::TlsReadResult::Error(e) => {
+      tls::tls_close(world, c17)
+      return Err("/stream wake got Error: " + e)
+    }
+  }
+  // Drain the rest of the 512 KiB stream and verify exact byte integrity (0 bytes lost).
+  while true {
+    match tls::tls_read_bytes_result(world, c17, 16384, 5000) {
+      tls::TlsReadResult::Data(b) => sb17.write_string(b.to_string())
+      tls::TlsReadResult::Eof => break
+      tls::TlsReadResult::Woken => {
+        tls::tls_close(world, c17)
+        return Err("/stream spurious second Woken")
+      }
+      tls::TlsReadResult::Timeout => {
+        tls::tls_close(world, c17)
+        return Err("/stream timed out draining remainder")
+      }
+      tls::TlsReadResult::Error(e) => {
+        tls::tls_close(world, c17)
+        return Err("/stream drain error: " + e)
+      }
+    }
+  }
+  tls::tls_close(world, c17)
+  let r17 = http::parse_response(sb17.to_string())?
+  if r17.status != 200 || r17.body.length() != 524288 ||
+    !r17.body.starts_with("0123456789abcdef0123456789abcdef") ||
+    !r17.body.ends_with("0123456789abcdef") {
+    return Err("/stream integrity mismatch: status=" + r17.status.to_string() + " len=" + r17.body.length().to_string())
+  }
+  io_println(world, "cross-thread TlsWaker (pre-armed, blocked, reuse, close-race, move-conn, stream-anti-starve) ok")
   Ok(())
 }
 

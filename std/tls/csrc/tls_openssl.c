@@ -32,6 +32,7 @@ typedef struct {
   int fd;
   int wake_r;
   int wake_w;
+  int wake_pending;
   int64_t wake_token;
   int owns_ctx;
   int owns_fd;
@@ -158,6 +159,14 @@ static int init_wake_fds(int *out_r, int *out_w) {
   *out_r = efd;
   *out_w = efd;
   return 0;
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+  int p[2];
+  if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
+    return -1;
+  }
+  *out_r = p[0];
+  *out_w = p[1];
+  return 0;
 #else
   int p[2];
   if (pipe(p) != 0) {
@@ -247,23 +256,19 @@ static void drain_wake_fd(int r) {
 #endif
 }
 
-/* Returns > 0 if fd is ready, 0 on timeout, -3 if wake_r was signaled (and
- * drained), or -1 on poll error. */
-static int wait_fd_deadline_wake(int fd, short events, int wake_r, int64_t deadline_ms) {
+/* Returns > 0 if fd is ready, 0 on timeout, -3 if wake_r was signaled and a
+ * pending wake flag was consumed, or -1 on poll error. */
+static int wait_fd_deadline_wake(
+    int fd, short events, int wake_r, int *wake_pending, int64_t deadline_ms) {
   for (;;) {
     int rem = -1;
     if (deadline_ms > 0) {
       int64_t diff = deadline_ms - now_ms();
       if (diff <= 0) {
-        if (wake_r >= 0) {
-          struct pollfd wp;
-          wp.fd = wake_r;
-          wp.events = POLLIN;
-          wp.revents = 0;
-          if (poll(&wp, 1, 0) > 0 && (wp.revents & (POLLIN | POLLERR | POLLHUP))) {
-            drain_wake_fd(wake_r);
-            return -3;
-          }
+        if (wake_r >= 0 && wake_pending &&
+            __atomic_exchange_n(wake_pending, 0, __ATOMIC_SEQ_CST)) {
+          drain_wake_fd(wake_r);
+          return -3;
         }
         return 0;
       }
@@ -289,14 +294,21 @@ static int wait_fd_deadline_wake(int fd, short events, int wake_r, int64_t deadl
     }
     if (pr > 0 && wake_r >= 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
       drain_wake_fd(wake_r);
-      return -3;
+      if (!wake_pending || __atomic_exchange_n(wake_pending, 0, __ATOMIC_SEQ_CST)) {
+        return -3;
+      }
+      /* Stale wake fd byte from a wake already consumed at read entry. */
+      if (pfds[0].revents != 0) {
+        return 1;
+      }
+      continue;
     }
     return pr;
   }
 }
 
 static int wait_fd_deadline(int fd, short events, int64_t deadline_ms) {
-  return wait_fd_deadline_wake(fd, events, -1, deadline_ms);
+  return wait_fd_deadline_wake(fd, events, -1, NULL, deadline_ms);
 }
 
 static int encode_alpn_wire(
@@ -945,6 +957,10 @@ int32_t pion_tls_read_ex(
   if (c->eof) {
     return 0;
   }
+  if (__atomic_exchange_n(&c->wake_pending, 0, __ATOMIC_SEQ_CST)) {
+    drain_wake_fd(c->wake_r);
+    return -3;
+  }
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
   int64_t deadline = eff > 0 ? now_ms() + eff : 0;
 
@@ -962,7 +978,11 @@ int32_t pion_tls_read_ex(
     }
     if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
       int pr = wait_fd_deadline_wake(
-          c->fd, ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, c->wake_r, deadline);
+          c->fd,
+          ssl_err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN,
+          c->wake_r,
+          &c->wake_pending,
+          deadline);
       if (pr == -3) {
         return -3;
       }
@@ -1004,11 +1024,16 @@ int32_t pion_tls_wake(void *h) {
     return -1;
   }
   PionTlsConn *c = (PionTlsConn *)h;
+  __atomic_store_n(&c->wake_pending, 1, __ATOMIC_SEQ_CST);
   return signal_wake_fd(c->wake_w);
 }
 
 int64_t pion_tls_wake_token_of(void *h) {
   return h ? ((PionTlsConn *)h)->wake_token : 0;
+}
+
+int32_t pion_tls_wake_token(int64_t token) {
+  return pion_tls_wake_reg_signal(token);
 }
 
 void pion_tls_close(void *h) {

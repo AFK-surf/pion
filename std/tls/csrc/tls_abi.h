@@ -70,9 +70,12 @@ int32_t pion_tls_read_ex(
     int32_t err_cap);
 
 /* Interrupts a blocked (or upcoming) pion_tls_read_ex with -3 (Woken) without
- * closing or corrupting the TLS connection. Safe to call from another thread
- * while pion_tls_read_ex runs (caller must synchronize with pion_tls_close).
- * Does not interrupt pion_tls_write_ex. Returns 0 on success, -1 on error. */
+ * closing or corrupting the TLS connection or losing buffered data. Checked at
+ * pion_tls_read_ex entry (before draining buffered/socket data) and during
+ * blocking waits so a continuous inbound stream cannot starve wakeups. Safe to
+ * call from another thread while pion_tls_read_ex runs (caller must synchronize
+ * with pion_tls_close, or use pion_tls_wake_token). Does not interrupt
+ * pion_tls_write_ex. Returns 0 on success, -1 on error. */
 int32_t pion_tls_wake(void *h);
 
 /* Generation-tagged wake token for UAF-free cross-thread wakeups without

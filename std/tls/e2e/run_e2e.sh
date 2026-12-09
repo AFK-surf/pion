@@ -212,6 +212,20 @@ for _ in range(count):
             pass
         s.close()
         continue
+    if path == "/stream":
+        # Continuous 512 KiB stream to verify TlsWaker is never starved by inbound data
+        # and drops zero bytes across a mid-stream Woken interruption.
+        chunk_s = b"0123456789abcdef" * 256  # 4096 B
+        total_s = len(chunk_s) * 128
+        s.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % total_s)
+        try:
+            for _ in range(128):
+                s.sendall(chunk_s)
+            s.unwrap()
+        except (ssl.SSLError, OSError):
+            pass
+        s.close()
+        continue
     if path == "/echo" and method == "POST":
         out = body
     else:
@@ -237,7 +251,7 @@ echo "server: $("$PYTHON" -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
 for VER in $TLS_VERSIONS; do
   echo "=== std/tls e2e: server max TLS $VER ==="
   rm -f "$TMP/server.rc" "$TMP/client.rc"
-  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 15; echo $? > "$TMP/server.rc"; } | {
+  { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 16; echo $? > "$TMP/server.rc"; } | {
     if read PORT STALL_PORT && [ -n "$PORT" ]; then
       PORT="$(printf '%s' "$PORT" | tr -d '\r')"
       STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"
@@ -411,7 +425,7 @@ if [ "$(uname -s)" = Darwin ]; then
     codesign --force --sign - "$TMP/tls_e2e_ios_sim_arm64" >/dev/null
     VER="${TLS_VERSIONS%% *}"
     rm -f "$TMP/server.rc" "$TMP/client.rc"
-    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 15; echo $? > "$TMP/server.rc"; } | {
+    { "$PYTHON" "$TMP/server.py" "$TMP/cert.pem" "$TMP/key.pem" "$VER" 16; echo $? > "$TMP/server.rc"; } | {
       if read PORT STALL_PORT && [ -n "$PORT" ]; then
         PORT="$(printf '%s' "$PORT" | tr -d '\r')"
         STALL_PORT="$(printf '%s' "${STALL_PORT:-0}" | tr -d '\r')"

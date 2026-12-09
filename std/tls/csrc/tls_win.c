@@ -109,6 +109,7 @@ typedef struct {
   SOCKET sock;
   WSAEVENT sock_ev;
   WSAEVENT wake_ev;
+  volatile LONG wake_pending;
   int64_t wake_token;
   CredHandle cred;
   CtxtHandle ctxt;
@@ -181,7 +182,7 @@ static int win_wait_sock_ex(PionWinConn *c, int for_write, int allow_wake, ULONG
     return win_wait_sock(c->sock, for_write, deadline);
   }
   for (;;) {
-    if (WSAWaitForMultipleEvents(1, &c->wake_ev, FALSE, 0, FALSE) == WSA_WAIT_EVENT_0) {
+    if (InterlockedExchange(&c->wake_pending, 0) != 0) {
       WSAResetEvent(c->wake_ev);
       return -3;
     }
@@ -200,7 +201,11 @@ static int win_wait_sock_ex(PionWinConn *c, int for_write, int allow_wake, ULONG
     DWORD wr = WSAWaitForMultipleEvents(2, evs, FALSE, wait_ms, FALSE);
     if (wr == WSA_WAIT_EVENT_0) {
       WSAResetEvent(c->wake_ev);
-      return -3;
+      if (InterlockedExchange(&c->wake_pending, 0) != 0) {
+        return -3;
+      }
+      /* Stale event from a wake already consumed at read entry. */
+      continue;
     }
     if (wr == WSA_WAIT_EVENT_0 + 1) {
       WSANETWORKEVENTS ne;
@@ -1396,6 +1401,21 @@ int32_t pion_tls_read_ex(
     return 0;
   }
   PionWinConn *c = (PionWinConn *)h;
+  if (c->dec_len == c->dec_off) {
+    if (c->io_err) {
+      set_err(err_buf, err_cap, "TLS read: previous transport error");
+      return -1;
+    }
+    if (c->eof) {
+      return 0;
+    }
+  }
+  if (InterlockedExchange(&c->wake_pending, 0) != 0) {
+    if (c->wake_ev != WSA_INVALID_EVENT) {
+      WSAResetEvent(c->wake_ev);
+    }
+    return -3;
+  }
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
   ULONGLONG deadline = eff > 0 ? GetTickCount64() + (ULONGLONG)eff : 0;
 
@@ -1534,11 +1554,16 @@ int32_t pion_tls_wake(void *h) {
   if (c->wake_ev == WSA_INVALID_EVENT) {
     return -1;
   }
+  InterlockedExchange(&c->wake_pending, 1);
   return WSASetEvent(c->wake_ev) ? 0 : -1;
 }
 
 int64_t pion_tls_wake_token_of(void *h) {
   return h ? ((PionWinConn *)h)->wake_token : 0;
+}
+
+int32_t pion_tls_wake_token(int64_t token) {
+  return pion_tls_wake_reg_signal(token);
 }
 
 void pion_tls_close(void *h) {

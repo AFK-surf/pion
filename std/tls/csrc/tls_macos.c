@@ -1515,6 +1515,20 @@ int32_t pion_tls_read_ex(
 
   for (;;) {
     size_t avail = c->rx_len - c->rx_off;
+    if (avail == 0 && c->rx_err) {
+      set_err(err_buf, err_cap, "%s", c->rx_err_msg[0] ? c->rx_err_msg : "TLS read failed");
+      pthread_mutex_unlock(&c->mu);
+      return -1;
+    }
+    if (avail == 0 && (c->eof || c->cancelled)) {
+      pthread_mutex_unlock(&c->mu);
+      return 0;
+    }
+    if (c->wake_pending) {
+      c->wake_pending = 0;
+      pthread_mutex_unlock(&c->mu);
+      return -3;
+    }
     if (avail > 0) {
       size_t take = (avail < (size_t)max_bytes) ? avail : (size_t)max_bytes;
       memcpy(buf, c->rx_buf + c->rx_off, take);
@@ -1524,20 +1538,6 @@ int32_t pion_tls_read_ex(
       }
       pthread_mutex_unlock(&c->mu);
       return (int32_t)take;
-    }
-    if (c->rx_err) {
-      set_err(err_buf, err_cap, "%s", c->rx_err_msg[0] ? c->rx_err_msg : "TLS read failed");
-      pthread_mutex_unlock(&c->mu);
-      return -1;
-    }
-    if (c->eof || c->cancelled) {
-      pthread_mutex_unlock(&c->mu);
-      return 0;
-    }
-    if (c->wake_pending) {
-      c->wake_pending = 0;
-      pthread_mutex_unlock(&c->mu);
-      return -3;
     }
     mac_start_receive_locked(c);
     if (eff > 0) {
@@ -1578,6 +1578,10 @@ int32_t pion_tls_wake(void *h) {
 
 int64_t pion_tls_wake_token_of(void *h) {
   return h ? ((PionMacConn *)h)->wake_token : 0;
+}
+
+int32_t pion_tls_wake_token(int64_t token) {
+  return pion_tls_wake_reg_signal(token);
 }
 
 void pion_tls_close(void *h) {

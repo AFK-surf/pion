@@ -37,6 +37,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -430,6 +433,7 @@ typedef struct {
   int fd;
   int wake_r;
   int wake_w;
+  int wake_pending;
   int64_t wake_token;
   int eof;
   int io_err;
@@ -459,8 +463,68 @@ static int android_set_nonblocking(int fd, int on, int *saved_flags) {
   return 0;
 }
 
+static int android_init_wake_fds(int *out_r, int *out_w) {
+  *out_r = -1;
+  *out_w = -1;
+#ifdef __linux__
+  int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (efd < 0) return -1;
+  *out_r = efd;
+  *out_w = efd;
+  return 0;
+#else
+  int wp[2];
+  if (pipe(wp) != 0) return -1;
+  for (int i = 0; i < 2; i++) {
+    (void)fcntl(wp[i], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(wp[i], F_GETFL, 0);
+    if (fl < 0 || fcntl(wp[i], F_SETFL, fl | O_NONBLOCK) < 0) {
+      close(wp[0]);
+      close(wp[1]);
+      return -1;
+    }
+  }
+  *out_r = wp[0];
+  *out_w = wp[1];
+  return 0;
+#endif
+}
+
+static void android_close_wake_fds(int r, int w) {
+  if (r >= 0) close(r);
+  if (w >= 0 && w != r) close(w);
+}
+
+static int android_signal_wake(int w) {
+  if (w < 0) return -1;
+#ifdef __linux__
+  uint64_t one = 1;
+  for (;;) {
+    ssize_t n = write(w, &one, sizeof(one));
+    if (n == (ssize_t)sizeof(one)) return 0;
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return -1;
+  }
+#else
+  uint8_t b = 1;
+  for (;;) {
+    ssize_t n = write(w, &b, 1);
+    if (n == 1) return 0;
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return -1;
+  }
+#endif
+}
+
 static void android_drain_wake(int wake_r) {
   if (wake_r < 0) return;
+#ifdef __linux__
+  uint64_t val = 0;
+  while (read(wake_r, &val, sizeof(val)) < 0 && errno == EINTR) {
+  }
+#else
   uint8_t buf[64];
   for (;;) {
     ssize_t n = read(wake_r, buf, sizeof(buf));
@@ -468,24 +532,21 @@ static void android_drain_wake(int wake_r) {
     if (n < 0 && errno == EINTR) continue;
     break;
   }
+#endif
 }
 
-/* Returns > 0 if fd ready, 0 on timeout, -3 if wake_r signaled (and drained), -1 on error. */
-static int android_wait_fd_wake(int fd, short events, int wake_r, int64_t deadline_ms) {
+/* Returns > 0 if fd ready, 0 on timeout, -3 if wake_r signaled and wake_pending consumed, -1 on error. */
+static int android_wait_fd_wake(
+    int fd, short events, int wake_r, int *wake_pending, int64_t deadline_ms) {
   for (;;) {
     int rem = -1;
     if (deadline_ms > 0) {
       int64_t diff = deadline_ms - android_now_ms();
       if (diff <= 0) {
-        if (wake_r >= 0) {
-          struct pollfd wp;
-          wp.fd = wake_r;
-          wp.events = POLLIN;
-          wp.revents = 0;
-          if (poll(&wp, 1, 0) > 0 && (wp.revents & (POLLIN | POLLERR | POLLHUP))) {
-            android_drain_wake(wake_r);
-            return -3;
-          }
+        if (wake_r >= 0 && wake_pending &&
+            __atomic_exchange_n(wake_pending, 0, __ATOMIC_SEQ_CST)) {
+          android_drain_wake(wake_r);
+          return -3;
         }
         return 0;
       }
@@ -509,14 +570,18 @@ static int android_wait_fd_wake(int fd, short events, int wake_r, int64_t deadli
     }
     if (pr > 0 && wake_r >= 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
       android_drain_wake(wake_r);
-      return -3;
+      if (!wake_pending || __atomic_exchange_n(wake_pending, 0, __ATOMIC_SEQ_CST)) {
+        return -3;
+      }
+      if (pfds[0].revents != 0) return 1;
+      continue;
     }
     return pr;
   }
 }
 
 static int android_wait_fd(int fd, short events, int64_t deadline_ms) {
-  return android_wait_fd_wake(fd, events, -1, deadline_ms);
+  return android_wait_fd_wake(fd, events, -1, NULL, deadline_ms);
 }
 
 static int android_validate_alpn_csv(const char *csv, char *err_buf, int32_t err_cap) {
@@ -643,7 +708,8 @@ static int flush_net_out_timed(AConn *c, int64_t deadline_ms, int wake_r) {
         MSG_NOSIGNAL);
     if (w < 0 && errno == EINTR) continue;
     if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      int pr = android_wait_fd_wake(c->fd, POLLOUT, wake_r, deadline_ms);
+      int pr = android_wait_fd_wake(
+          c->fd, POLLOUT, wake_r, wake_r >= 0 ? &c->wake_pending : NULL, deadline_ms);
       if (pr == -3) return -3;
       if (pr == 0) return -2;
       if (pr < 0) return -1;
@@ -672,7 +738,8 @@ static int recv_more_timed(JNIEnv *env, AConn *c, int64_t deadline_ms, int wake_
     ssize_t r = recv(c->fd, b->mem + b->len, (size_t)(b->cap - b->len), 0);
     if (r < 0 && errno == EINTR) continue;
     if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      int pr = android_wait_fd_wake(c->fd, POLLIN, wake_r, deadline_ms);
+      int pr = android_wait_fd_wake(
+          c->fd, POLLIN, wake_r, wake_r >= 0 ? &c->wake_pending : NULL, deadline_ms);
       if (pr == -3) return -3;
       if (pr == 0) return -2;
       if (pr < 0) return -1;
@@ -847,8 +914,9 @@ static void conn_free(JNIEnv *env, AConn *c) {
     jbuf_free(env, &c->app_in);
     if (c->engine) (*env)->DeleteGlobalRef(env, c->engine);
   }
-  if (c->wake_r >= 0) close(c->wake_r);
-  if (c->wake_w >= 0) close(c->wake_w);
+  android_close_wake_fds(c->wake_r, c->wake_w);
+  c->wake_r = -1;
+  c->wake_w = -1;
   pthread_mutex_destroy(&c->rd);
   pthread_mutex_destroy(&c->wr);
   free(c);
@@ -1122,22 +1190,9 @@ static void *android_wrap_fd_port(
   pthread_mutex_init(&c->rd, NULL);
   pthread_mutex_init(&c->wr, NULL);
   snprintf(c->host, sizeof c->host, "%s", host ? host : "");
-  {
-    int wp[2];
-    if (pipe(wp) != 0) {
-      set_err(err_buf, err_cap, "TLS wake pipe failed: %s", strerror(errno));
-      goto fail;
-    }
-    c->wake_r = wp[0];
-    c->wake_w = wp[1];
-    for (int i = 0; i < 2; i++) {
-      (void)fcntl(wp[i], F_SETFD, FD_CLOEXEC);
-      int fl = fcntl(wp[i], F_GETFL, 0);
-      if (fl < 0 || fcntl(wp[i], F_SETFL, fl | O_NONBLOCK) < 0) {
-        set_err(err_buf, err_cap, "TLS wake pipe setup failed: %s", strerror(errno));
-        goto fail;
-      }
-    }
+  if (android_init_wake_fds(&c->wake_r, &c->wake_w) != 0) {
+    set_err(err_buf, err_cap, "TLS wake setup failed: %s", strerror(errno));
+    goto fail;
   }
 
   jobject ctx = create_ssl_context(env, getenv("SSL_CERT_FILE"), err_buf, err_cap);
@@ -1523,6 +1578,28 @@ int32_t pion_tls_read_ex(
   int32_t eff = (timeout_ms > 0) ? timeout_ms : ((timeout_ms == 0) ? c->read_timeout_ms : 0);
   int64_t deadline_ms = eff > 0 ? android_now_ms() + eff : 0;
   int32_t out = -1;
+  if (c->app_in.len == c->app_in.off) {
+    if (c->io_err) {
+      set_err(err_buf, err_cap, "TLS read: previous transport error");
+      pthread_mutex_unlock(&c->rd);
+      (*env)->ExceptionClear(env);
+      (*env)->PopLocalFrame(env, NULL);
+      return -1;
+    }
+    if (c->eof) {
+      pthread_mutex_unlock(&c->rd);
+      (*env)->ExceptionClear(env);
+      (*env)->PopLocalFrame(env, NULL);
+      return 0;
+    }
+  }
+  if (__atomic_exchange_n(&c->wake_pending, 0, __ATOMIC_SEQ_CST)) {
+    android_drain_wake(c->wake_r);
+    pthread_mutex_unlock(&c->rd);
+    (*env)->ExceptionClear(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return -3;
+  }
   for (int guard = 0; guard < 1000000; guard++) {
     int32_t held = c->app_in.len - c->app_in.off;
     if (held > 0) {
@@ -1682,18 +1759,16 @@ int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
 int32_t pion_tls_wake(void *h) {
   AConn *c = (AConn *)h;
   if (!c || c->wake_w < 0) return -1;
-  uint8_t b = 1;
-  for (;;) {
-    ssize_t w = write(c->wake_w, &b, 1);
-    if (w == 1) return 0;
-    if (w < 0 && errno == EINTR) continue;
-    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-    return -1;
-  }
+  __atomic_store_n(&c->wake_pending, 1, __ATOMIC_SEQ_CST);
+  return android_signal_wake(c->wake_w);
 }
 
 int64_t pion_tls_wake_token_of(void *h) {
   return h ? ((AConn *)h)->wake_token : 0;
+}
+
+int32_t pion_tls_wake_token(int64_t token) {
+  return pion_tls_wake_reg_signal(token);
 }
 
 void pion_tls_close(void *h) {
