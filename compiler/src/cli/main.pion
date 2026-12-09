@@ -7940,6 +7940,7 @@ enum DrvPinOutcome {
 ///|
 struct DrvGitCtx {
   git_root : String
+  git_root_canon : String
   old_lock : Array[LockEntry]
   new_lock : Array[LockEntry]
   fetched : Map[String, Bool]
@@ -8166,7 +8167,7 @@ fn drv_resolve_root_pin(
           ctx.root_pin_resolved.set(memo_key, PinAmbiguous)
           return Ok(None)
         }
-        if !drv_is_external_pkg(ctx.git_root, pdir) {
+        if !drv_is_external_pkg(ctx, pdir) {
           has_local_path = true
         }
       }
@@ -8848,15 +8849,17 @@ fn drv_git_collect_peer_pins(
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
-    if drv_ends_with(name, ".pin.lock") {
+    if drv_is_pion_git_pin_lock_name(name) {
       let lp = pins_dir + "/" + name
-      if lp != self_lock_path {
+      if lp != self_lock_path && drv_lstat_kind(lp) == 1 {
         let dp = pins_dir + "/" + slice_str(name, 0, name.length() - 5)
         let lp_c = lp
         let lk = c_fs_trylock(drv_cpath(lp_c))
         if lk >= 0L {
           c_fs_unlock(lk)
-          let _ = fs_remove_if_exists(world, dp)
+          if drv_lstat_kind(dp) == 1 {
+            let _ = fs_remove_if_exists(world, dp)
+          }
           let _ = fs_remove_if_exists(world, lp)
         } else if drv_lstat_kind(dp) == 1 {
           match fs_read(world, dp) {
@@ -8890,7 +8893,7 @@ fn drv_git_collect_peer_pins(
           all_readable = false
         }
       }
-    } else if drv_find_substr(name, ".pin.tmp.", 0) > 0 {
+    } else if drv_is_pion_git_pin_tmp_name(name) {
       let tp = pins_dir + "/" + name
       if drv_lstat_kind(tp) == 1 {
         let tp_c = tp
@@ -10222,7 +10225,9 @@ fn drv_git_harden_repos_v2_for_gc(world : World, git_root : String) -> Unit {
   let mut i = 0
   while i < entries.length() {
     let name = entries[i]
-    if drv_ends_with(name, ".git") {
+    if name.length() == 68 &&
+      drv_is_lower_hex_slice(name, 0, 64) &&
+      slice_str(name, 64, 68) == ".git" {
       let repo = repos_dir + "/" + name
       if drv_lstat_kind(repo) == 2 {
         let mut need_cfg = false
@@ -11449,7 +11454,7 @@ fn drv_load_dep_edges(
     // onto a same-named consumer root pin.
     let is_ext_git_pkg = match git_origin {
       Some(_) => true
-      None => drv_is_external_pkg(ctx.git_root, norm_dir)
+      None => drv_is_external_pkg(ctx, norm_dir)
     }
     let mut used_root_pin = false
     if !raw_dep.workspace &&
@@ -12037,7 +12042,7 @@ fn drv_same_pin_workspace(
   raw_child_dir : String,
   canon_child_dir : String,
 ) -> Bool {
-  if drv_is_external_pkg(ctx.git_root, canon_child_dir) {
+  if drv_is_external_pkg(ctx, canon_child_dir) {
     return false
   }
   if ctx.ws_member_canon.contains(canon_child_dir) {
@@ -12510,8 +12515,10 @@ fn drv_load_workspace_core_ex(
     Ok(r) => r
     Err(e) => return Err(e)
   }
+  let git_root_canon = drv_canon_dir(world, git_root_resolved)
   let ctx = DrvGitCtx::{
     git_root: git_root_resolved,
+    git_root_canon: git_root_canon,
     old_lock: old_lock,
     new_lock: [],
     fetched: Map([]),
@@ -13022,13 +13029,51 @@ fn drv_slash_key(is_win : Bool, p : String) -> String {
 }
 
 ///|
-/// Packages under `git_root` (used by root-pin resolution including synthetic
-/// external cache paths); test selection, dev-dep loading, and `fetch --json`
-/// use the loader's authoritative `git_origin` / `node.source_id`.
-fn drv_is_external_pkg(git_root : String, dir : String) -> Bool {
+/// Returns true iff normalized slash-key `nd` (ending in `/`) lies inside a
+/// Pion-owned `<git_root>/{checkouts,sparse}/<40|64hex>/` checkout tree.
+fn drv_is_pion_git_checkout_path(ng : String, nd : String) -> Bool {
+  let pref_co = ng + "/checkouts/"
+  let pref_sp = ng + "/sparse/"
+  let off = if drv_starts_with(nd, pref_co) {
+    pref_co.length()
+  } else if drv_starts_with(nd, pref_sp) {
+    pref_sp.length()
+  } else {
+    -1
+  }
+  if off < 0 {
+    return false
+  }
+  let slash = drv_find_substr(nd, "/", off)
+  if slash <= off {
+    return false
+  }
+  lock_is_hex_oid(slice_str(nd, off, slash))
+}
+
+///|
+/// Classifies whether canonical package directory `dir` belongs to an external
+/// git cache checkout for root-pin resolution. Explicit workspace members are
+/// never external; when `PION_GIT_CACHE_DIR` is a shared ancestor containing
+/// `ctx.anchor_root`, only real Pion `{checkouts,sparse}/<hex-oid>/` buckets
+/// count as external so user projects and sibling path deps under the shared
+/// root preserve identical build semantics. When `ctx.anchor_root` is outside
+/// `git_root`, any path under `git_root` remains eligible (preserving synthetic
+/// external cache paths).
+fn drv_is_external_pkg(ctx : DrvGitCtx, dir : String) -> Bool {
+  if ctx.ws_member_canon.contains(dir) {
+    return false
+  }
   let is_win = c_cli_is_windows() != 0
   let nd = drv_slash_key(is_win, dir) + "/"
-  let ng = drv_slash_key(is_win, git_root)
+  let ng = drv_slash_key(is_win, ctx.git_root_canon)
+  if drv_is_pion_git_checkout_path(ng, nd) {
+    return true
+  }
+  let na = drv_slash_key(is_win, ctx.anchor_root) + "/"
+  if drv_starts_with(na, ng + "/") {
+    return false
+  }
   drv_starts_with(nd, ng + "/")
 }
 
@@ -42597,15 +42642,19 @@ fn drv_is_pion_git_checkout_entry(e : String) -> Bool {
   rest == ".used" ||
   rest == ".flock" ||
   rest == ".lock" ||
-  drv_starts_with(rest, ".tmp.")
+  drv_starts_with(rest, ".tmp.") ||
+  drv_starts_with(rest, ".ro.tmp.") ||
+  drv_starts_with(rest, ".used.tmp.")
 }
 
 ///|
+/// Matches Pion's generated pin stem: `<pid>_<ts>_<seq>` (current) or legacy
+/// `<pid>_<seq>`, where every segment is non-empty ASCII digits.
 fn drv_is_pin_id_stem(s : String) -> Bool {
   let n = s.length()
   let mut i = 0
   let mut seg = 0
-  while seg < 3 {
+  while i < n {
     let start = i
     while i < n {
       let c = str_code_at(s, i)
@@ -42618,26 +42667,46 @@ fn drv_is_pin_id_stem(s : String) -> Bool {
     if i == start {
       return false
     }
-    if seg < 2 {
-      if i >= n || str_code_at(s, i) != 95 {
+    seg = seg + 1
+    if seg > 3 {
+      return false
+    }
+    if i < n {
+      if str_code_at(s, i) != 95 {
         return false
       }
       i = i + 1
+      if i == n {
+        return false
+      }
     }
-    seg = seg + 1
   }
-  i == n
+  seg == 2 || seg == 3
+}
+
+///|
+fn drv_is_pion_git_pin_lock_name(e : String) -> Bool {
+  drv_ends_with(e, ".pin.lock") &&
+  drv_is_pin_id_stem(slice_str(e, 0, e.length() - 9))
+}
+
+///|
+fn drv_is_pion_git_pin_data_name(e : String) -> Bool {
+  drv_ends_with(e, ".pin") &&
+  drv_is_pin_id_stem(slice_str(e, 0, e.length() - 4))
+}
+
+///|
+fn drv_is_pion_git_pin_tmp_name(e : String) -> Bool {
+  let idx = drv_find_substr(e, ".pin.tmp.", 0)
+  idx > 0 && idx + 9 < e.length() && drv_is_pin_id_stem(slice_str(e, 0, idx))
 }
 
 ///|
 fn drv_is_pion_git_pin_entry(e : String) -> Bool {
-  if drv_ends_with(e, ".pin.lock") {
-    drv_is_pin_id_stem(slice_str(e, 0, e.length() - 9))
-  } else if drv_ends_with(e, ".pin") {
-    drv_is_pin_id_stem(slice_str(e, 0, e.length() - 4))
-  } else {
-    false
-  }
+  drv_is_pion_git_pin_lock_name(e) ||
+  drv_is_pion_git_pin_data_name(e) ||
+  drv_is_pion_git_pin_tmp_name(e)
 }
 
 ///|
@@ -42891,7 +42960,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   }
   let pf = drv_join_native_child(is_win, git_root, "pins.flock")
   let pfk = drv_lstat_kind(pf)
-  if pfk == 1 || pfk == 3 {
+  if pfk == 1 {
     let (fp, bp, okp) = drv_rm_rf_native_checked(world, pf)
     files = files + fp
     bytes = bytes + bp

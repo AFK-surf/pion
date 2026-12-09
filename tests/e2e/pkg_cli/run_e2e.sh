@@ -1338,8 +1338,8 @@ python3 - "$C_LRU/git/pins" "$PR3" "$READY_FIFO" "$STOP_FIFO" <<'PY' &
 import fcntl, os, sys
 pins_dir, rev, ready_fifo, stop_fifo = sys.argv[1:5]
 os.makedirs(pins_dir, exist_ok=True)
-lp = os.path.join(pins_dir, "peer_live.pin.lock")
-dp = os.path.join(pins_dir, "peer_live.pin")
+lp = os.path.join(pins_dir, "90001_1700000000000_1.pin.lock")
+dp = os.path.join(pins_dir, "90001_1700000000000_1.pin")
 fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o644)
 fcntl.flock(fd, fcntl.LOCK_EX)
 with open(dp, "w") as f:
@@ -1373,8 +1373,8 @@ d = json.loads(sys.argv[1])
 assert d["ok"] is True and d["git_evicted"] == 1 and d["git_after_bytes"] == 0, d
 PY
 [ ! -e "$C_LRU/git/sparse/$PR3" ] || fail "unpinned PR3 should be evicted after peer exited"
-[ ! -e "$C_LRU/git/pins/peer_live.pin" ] || fail "stale peer_live.pin was not reaped"
-[ ! -e "$C_LRU/git/pins/peer_live.pin.lock" ] || fail "stale peer_live.pin.lock was not reaped"
+[ ! -e "$C_LRU/git/pins/90001_1700000000000_1.pin" ] || fail "stale peer pin was not reaped"
+[ ! -e "$C_LRU/git/pins/90001_1700000000000_1.pin.lock" ] || fail "stale peer pin.lock was not reaped"
 # Re-materialize PR3 offline straight from GC'd repos-v2/ (proves refs/pion/keep/<rev> anchored OID!)
 OUT=$(PION_CACHE_DIR="$C_LRU" "$PIONC" run --locked --offline "$W/pr_app3")
 [ "$OUT" = "30" ] || fail "offline re-materialize after gc+prune expected 30, got: $OUT"
@@ -1407,8 +1407,8 @@ python3 - "$C_LRU/git/pins" "$FC_READY" "$FC_STOP" <<'PY' &
 import fcntl, os, sys
 pins_dir, ready_fifo, stop_fifo = sys.argv[1:4]
 os.makedirs(pins_dir, exist_ok=True)
-lp = os.path.join(pins_dir, "enospc_peer.pin.lock")
-dp = os.path.join(pins_dir, "enospc_peer.pin")
+lp = os.path.join(pins_dir, "90002_1700000000000_2.pin.lock")
+dp = os.path.join(pins_dir, "90002_1700000000000_2.pin")
 if os.path.exists(dp):
     os.unlink(dp)
 fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o644)

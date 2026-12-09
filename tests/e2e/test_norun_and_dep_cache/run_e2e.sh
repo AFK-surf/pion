@@ -922,6 +922,86 @@ PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache clear
 [ -f "$SHARED_ROOT/pins/team.pin/keep.txt" ]
 [ ! -e "$SHARED_ROOT/pins/1234_5678_9.pin" ]
 
+# Shared `PION_GIT_CACHE_DIR` containing an explicit workspace must NOT hijack its
+# member's path dependency (`choice = { path = "../vendor/choice" }`, returning 1)
+# onto another workspace member named `choice` (returning 42); both isolated and
+# shared git cache roots must build identically and output `1`.
+SH_PROJ="$SHARED_ROOT/worktrees/project"
+SH_VENDOR="$SHARED_ROOT/worktrees/vendor/choice"
+mkdir -p "$SH_PROJ/consumer/src" "$SH_PROJ/choice/src" "$SH_VENDOR/src"
+cat > "$SH_PROJ/pion.toml" <<'EOF'
+[workspace]
+members = ["consumer", "choice"]
+EOF
+cat > "$SH_PROJ/choice/pion.toml" <<'EOF'
+[package]
+name = "choice"
+version = "0.1.0"
+EOF
+echo 'pub fn pick() -> Int { 42 }' > "$SH_PROJ/choice/src/lib.pion"
+cat > "$SH_VENDOR/pion.toml" <<'EOF'
+[package]
+name = "choice"
+version = "0.1.0"
+EOF
+echo 'pub fn pick() -> Int { 1 }' > "$SH_VENDOR/src/lib.pion"
+cat > "$SH_PROJ/consumer/pion.toml" <<'EOF'
+[package]
+name = "consumer"
+version = "0.1.0"
+
+[dependencies]
+choice = { path = "../../vendor/choice" }
+EOF
+cat > "$SH_PROJ/consumer/src/main.pion" <<'EOF'
+import "choice"
+pub fn main(world : World) -> Int {
+  io_println(world, choice::pick().to_string())
+  0
+}
+EOF
+CAS_ISO_P="$TMP/cas_iso_proj"
+CAS_SH_P="$TMP/cas_sh_proj"
+PION_CACHE_DIR="$CAS_ISO_P" PION_GIT_CACHE_DIR="$TMP/iso_git_proj" "$PIONC" build "$SH_PROJ/consumer" -o "$TMP/cons_iso"
+PION_CACHE_DIR="$CAS_SH_P" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" build "$SH_PROJ/consumer" -o "$TMP/cons_sh"
+[ "$("$TMP/cons_iso")" = "1" ]
+[ "$("$TMP/cons_sh")" = "1" ]
+
+# `cache prune` and git `fetch` must preserve non-Pion files in `pins/` (`team.pin`,
+# `team.pin.lock`, `team.pin.tmp.1`) AND preserve non-Pion bare repos in `repos-v2/`
+# (`team.git/config` byte-identical), while still reaping stale Pion `<pid>_<ts>_<seq>.pin*`.
+SH_PRUNE_ROOT="$TMP/shared_prune_root"
+mkdir -p "$SH_PRUNE_ROOT/pins" "$SH_PRUNE_ROOT/repos-v2"
+git init --bare -q "$SH_PRUNE_ROOT/repos-v2/team.git"
+cp "$SH_PRUNE_ROOT/repos-v2/team.git/config" "$TMP/team_git_config.before"
+printf 'keep-pin\n' > "$SH_PRUNE_ROOT/pins/team.pin"
+printf 'keep-lock\n' > "$SH_PRUNE_ROOT/pins/team.pin.lock"
+printf 'keep-tmp\n' > "$SH_PRUNE_ROOT/pins/team.pin.tmp.1"
+printf '0123456789abcdef0123456789abcdef01234567\n' > "$SH_PRUNE_ROOT/pins/999_888_7.pin"
+: > "$SH_PRUNE_ROOT/pins/999_888_7.pin.lock"
+printf 'stale-tmp\n' > "$SH_PRUNE_ROOT/pins/999_888_7.pin.tmp.1"
+PION_CACHE_DIR="$TMP/cas_sh_prune" PION_GIT_CACHE_DIR="$SH_PRUNE_ROOT" PION_GIT_PRUNE_GRACE_MS=0 \
+  "$PIONC" cache prune --json > "$TMP/sh_prune.json"
+python3 - "$TMP/sh_prune.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["git_evicted"] == 0, d
+PYEOF
+[ -f "$SH_PRUNE_ROOT/pins/team.pin" ]
+[ -f "$SH_PRUNE_ROOT/pins/team.pin.lock" ]
+[ -f "$SH_PRUNE_ROOT/pins/team.pin.tmp.1" ]
+[ ! -e "$SH_PRUNE_ROOT/pins/999_888_7.pin" ]
+[ ! -e "$SH_PRUNE_ROOT/pins/999_888_7.pin.lock" ]
+[ ! -e "$SH_PRUNE_ROOT/pins/999_888_7.pin.tmp.1" ]
+cmp -s "$TMP/team_git_config.before" "$SH_PRUNE_ROOT/repos-v2/team.git/config"
+# Also verify `fetch` of a real git dep into the same shared root preserves `team.pin*` and `team.git/config`.
+PION_CACHE_DIR="$TMP/cas_sh_prune" PION_GIT_CACHE_DIR="$SH_PRUNE_ROOT" PION_GIT_PRUNE_GRACE_MS=0 \
+  "$PIONC" fetch --json "$APP_GIT" > "$TMP/sh_fetch_git.json"
+[ -f "$SH_PRUNE_ROOT/pins/team.pin" ]
+[ -f "$SH_PRUNE_ROOT/pins/team.pin.lock" ]
+[ -f "$SH_PRUNE_ROOT/pins/team.pin.tmp.1" ]
+cmp -s "$TMP/team_git_config.before" "$SH_PRUNE_ROOT/repos-v2/team.git/config"
+
 # Shared `PION_GIT_CACHE_DIR` containing ONLY non-Pion user files must report 0 git bytes in
 # `cache stats --json` (consistent with `cache clear --all` leaving them untouched).
 NOTES_GIT="$TMP/notes_only_git"
