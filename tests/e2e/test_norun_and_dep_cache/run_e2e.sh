@@ -2028,4 +2028,66 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   [ "$(cat "$R20_EXIST")" = "caller-data" ]
 fi
 
+# R21-1: Updating an external `-l` archive (even with empty LIBRARY_PATH/LD_RUN_PATH via a CC
+# wrapper or toolchain libdir) must never serve a stale cached test binary under `--no-run`.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  R21_LIB_DIR="$TMP/r21_lib"
+  R21_PKG="$R21_LIB_DIR/pkg"
+  CAS_R21_LIB="$TMP/cas_r21_lib"
+  mkdir -p "$R21_PKG/src" "$CAS_R21_LIB"
+  cat > "$R21_PKG/pion.toml" <<'EOF'
+[package]
+name = "r21_libcheck"
+version = "0.1.0"
+EOF
+  printf 'pub fn one() -> Int { 1 }\n' > "$R21_PKG/src/lib.pion"
+  cat > "$R21_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn r21_sample_val() -> Int
+test "seven" { debug_assert(r21_sample_val() == 7, "val") }
+EOF
+  REAL_CC="$(command -v cc)"
+  R21_CC="$R21_LIB_DIR/wrap-cc"
+  printf '#!/bin/sh\nexec "%s" -L"%s" "$@"\n' "$REAL_CC" "$R21_LIB_DIR" > "$R21_CC"
+  chmod +x "$R21_CC"
+  printf 'long r21_sample_val(void) { return 7; }\n' | "$REAL_CC" -c -x c -o "$R21_LIB_DIR/s.o" -
+  ar rcs "$R21_LIB_DIR/libr21payload.a" "$R21_LIB_DIR/s.o"
+  LIBRARY_PATH="" LD_RUN_PATH="" CC="$R21_CC" PION_CACHE_DIR="$CAS_R21_LIB" \
+    "$PIONC" test --no-run --json -lr21payload -o "$R21_LIB_DIR/out_v1" "$R21_PKG" > "$TMP/r21_lib_v1.json"
+  "$R21_LIB_DIR/out_v1" 0
+  printf 'long r21_sample_val(void) { return 8; }\n' | "$REAL_CC" -c -x c -o "$R21_LIB_DIR/s.o" -
+  ar rcs "$R21_LIB_DIR/libr21payload.a" "$R21_LIB_DIR/s.o"
+  LIBRARY_PATH="" LD_RUN_PATH="" CC="$R21_CC" PION_CACHE_DIR="$CAS_R21_LIB" \
+    "$PIONC" test --no-run --json -lr21payload -o "$R21_LIB_DIR/out_v2" "$R21_PKG" > "$TMP/r21_lib_v2.json"
+  if "$R21_LIB_DIR/out_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: test --no-run served stale cached binary after -l archive changed (7 -> 8)" >&2
+    exit 1
+  fi
+fi
+
+# R21-2: PATH lookup for active CC must match OS execvp semantics (skip non-executable files/dirs):
+# `-o` targeting an earlier non-executable PATH entry must succeed, while `-o` targeting the later
+# executable driver script must be refused untouched.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  R21_EARLY="$TMP/r21_path_early"
+  R21_LATE="$TMP/r21_path_late"
+  mkdir -p "$R21_EARLY" "$R21_LATE"
+  R21_UNUSED="$R21_EARLY/r21-review-cc"
+  printf 'non-exec data\n' > "$R21_UNUSED"
+  chmod 0644 "$R21_UNUSED"
+  REAL_CC="$(command -v cc)"
+  R21_EXEC_CC="$R21_LATE/r21-review-cc"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$REAL_CC" > "$R21_EXEC_CC"
+  chmod 0755 "$R21_EXEC_CC"
+  cp "$R21_EXEC_CC" "$TMP/r21_exec_cc.orig"
+  if PATH="$R21_EARLY:$R21_LATE:$PATH" CC="r21-review-cc" PION_CACHE_DIR="$TMP/cas_r21_p2" \
+    "$PIONC" test --no-run --json -o "$R21_EXEC_CC" "$R19_PURE" > "$TMP/r21_exec_err.json" 2>&1; then
+    echo "FAIL: test --no-run -o unexpectedly overwrote selected executable CC in later PATH entry" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/r21_exec_cc.orig" "$R21_EXEC_CC"
+  PATH="$R21_EARLY:$R21_LATE:$PATH" CC="r21-review-cc" PION_CACHE_DIR="$TMP/cas_r21_p1" \
+    "$PIONC" test --no-run --json -o "$R21_UNUSED" "$R19_PURE" > "$TMP/r21_unused_ok.json"
+  "$R21_UNUSED" 0
+fi
+
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"

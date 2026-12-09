@@ -15687,8 +15687,8 @@ fn drv_find_in_path(world : World, bin_name : String) -> String {
   if path_env.length() == 0 {
     return ""
   }
-  let sep = if drv_env_str(world, "OS") == "Windows_NT" ||
-    drv_find_substr(path_env, ";", 0) >= 0 {
+  let is_win = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
+  let sep = if is_win || drv_find_substr(path_env, ";", 0) >= 0 {
     59
   } else {
     58
@@ -15697,11 +15697,15 @@ fn drv_find_in_path(world : World, bin_name : String) -> String {
   let mut i = 0
   while i < dirs.length() {
     let d = dirs[i]
-    if d.length() > 0 {
-      let cand = drv_join_path(d, bin_name)
-      if fs_exists(world, cand) {
-        return cand
-      }
+    let cand = if d.length() > 0 {
+      drv_join_path(d, bin_name)
+    } else if !is_win {
+      bin_name
+    } else {
+      ""
+    }
+    if cand.length() > 0 && drv_is_exec_file(cand) {
+      return cand
     }
     i = i + 1
   }
@@ -30136,15 +30140,25 @@ fn drv_collect_toolchain_inputs(
       if drv_lstat_kind(bin) != 0 {
         out.push(bin)
       }
+      if c_cli_is_windows() != 0 &&
+        !drv_ends_with(drv_ascii_lower(bin), ".exe") &&
+        drv_lstat_kind(bin + ".exe") != 0 {
+        out.push(bin + ".exe")
+      }
+    } else if c_cli_is_windows() != 0 && !drv_ends_with(drv_ascii_lower(bin), ".exe") {
+      let resolved_exe = drv_find_in_path(world, bin + ".exe")
+      if resolved_exe.length() > 0 {
+        out.push(resolved_exe)
+      } else {
+        let resolved = drv_find_in_path(world, bin)
+        if resolved.length() > 0 {
+          out.push(resolved)
+        }
+      }
     } else {
       let resolved = drv_find_in_path(world, bin)
       if resolved.length() > 0 {
         out.push(resolved)
-      } else if c_cli_is_windows() != 0 {
-        let resolved_exe = drv_find_in_path(world, bin + ".exe")
-        if resolved_exe.length() > 0 {
-          out.push(resolved_exe)
-        }
       }
     }
   }
@@ -30557,7 +30571,11 @@ fn drv_exec_test_jobs(
     all_units.push(job_units)
     let job_bin_cache_ok = !use_priv_tb &&
       !job.has_local_cstub &&
-      drv_bin_cache_eligible(world, qbe_target, job.link_opts)
+      (if no_run {
+        !drv_link_opts_has_external_inputs(world, qbe_target, job.link_opts)
+      } else {
+        drv_bin_cache_eligible(world, qbe_target, job.link_opts)
+      })
     let job_ephemeral = !use_priv_tb && !job_bin_cache_ok && (!no_run || out_bin_arg.length() > 0)
     let job_dedup = !use_priv_tb && !job_bin_cache_ok && no_run && out_bin_arg.length() == 0
     bin_is_ephemeral.push(job_ephemeral)
@@ -34265,11 +34283,15 @@ fn drv_prepare_ws_tests_loaded(
       cli_libs,
     )
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
-    let bin_cache_ok = !deps.has_local_cstub &&
-      drv_bin_cache_eligible(world, qbe_target, deps.link_opts)
-    if (deps.has_local_cstub ||
-        drv_link_opts_has_external_inputs(world, qbe_target, deps.link_opts)) &&
-      out_inputs_incomplete.length() > 0 {
+    let has_ext_inputs = deps.has_local_cstub ||
+      drv_link_opts_has_external_inputs(world, qbe_target, deps.link_opts)
+    let bin_cache_ok = if no_run {
+      !has_ext_inputs
+    } else {
+      !deps.has_local_cstub &&
+        drv_bin_cache_eligible(world, qbe_target, deps.link_opts)
+    }
+    if has_ext_inputs && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }
     let test_src_key = if bin_cache_ok {
