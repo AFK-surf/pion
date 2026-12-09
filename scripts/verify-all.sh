@@ -726,6 +726,7 @@ sh "$ROOT_DIR/tests/e2e/aot_script_mode/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/extern_fn_value/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/std/proc/e2e/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/std/os/e2e/run_e2e.sh" "$PIONC2"
+sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"
 E2E
 if [ -n "$E2E_SHARD" ]; then
   sh "$ROOT_DIR/scripts/run-e2e-parallel.sh" --shard "$E2E_SHARD" < "$E2E_CMDS"

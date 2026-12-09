@@ -1,0 +1,90 @@
+test "parse_site_args_defaults" {
+  let (out_dir, wasm_path, web_rt_path, invar_url, src_dir, shell_only, err) = parse_site_args(["pion_site"])
+  debug_assert(err == "", "unexpected error: " + err)
+  debug_assert(out_dir == "site_dist", "default out_dir")
+  debug_assert(wasm_path == "out/brand_rt.wasm", "default wasm_path")
+  debug_assert(web_rt_path == "out/pion_wasm_rt_web.mjs", "derived default web_rt_path")
+  debug_assert(invar_url == "https://github.com/AFK-surf/invar", "default invar_url")
+  debug_assert(src_dir == "site", "default src_dir")
+  debug_assert(!shell_only, "default shell_only")
+}
+
+test "parse_site_args_custom_flags" {
+  let (out_dir, wasm_path, web_rt_path, invar_url, src_dir, shell_only, err) = parse_site_args([
+    "pion_site",
+    "dist/web",
+    "--wasm",
+    "build/rt.wasm",
+    "--web-rt",
+    "build/custom_rt.mjs",
+    "--invar-url",
+    "https://example.org/invar/",
+    "--src",
+    "custom_site",
+    "--shell-only",
+  ])
+  debug_assert(err == "", "unexpected error: " + err)
+  debug_assert(out_dir == "dist/web", "custom out_dir")
+  debug_assert(wasm_path == "build/rt.wasm", "custom wasm_path")
+  debug_assert(web_rt_path == "build/custom_rt.mjs", "custom web_rt_path")
+  debug_assert(invar_url == "https://example.org/invar/", "custom invar_url")
+  debug_assert(src_dir == "custom_site", "custom src_dir")
+  debug_assert(shell_only, "shell_only flag")
+}
+
+test "derive_web_rt_path_variants" {
+  debug_assert(derive_web_rt_path("brand_rt.wasm") == "pion_wasm_rt_web.mjs", "bare filename")
+  debug_assert(derive_web_rt_path("out/brand_rt.wasm") == "out/pion_wasm_rt_web.mjs", "relative dir")
+  debug_assert(derive_web_rt_path("/tmp/x/brand_rt.wasm") == "/tmp/x/pion_wasm_rt_web.mjs", "absolute dir")
+}
+
+test "parse_site_args_rejects_bad_flags" {
+  let (_, _, _, _, _, _, err1) = parse_site_args(["pion_site", "--unknown"])
+  debug_assert(err1.contains("unknown flag"), "reject unknown flag")
+  let (_, _, _, _, _, _, err2) = parse_site_args(["pion_site", "--wasm"])
+  debug_assert(err2.contains("missing path"), "reject missing --wasm value")
+  let (_, _, _, _, _, _, err3) = parse_site_args(["pion_site", "--invar-url", "--shell-only"])
+  debug_assert(err3.contains("missing URL"), "reject flag as --invar-url value")
+  let (_, _, _, _, _, _, err4) = parse_site_args(["pion_site", "--web-rt"])
+  debug_assert(err4.contains("missing path"), "reject missing --web-rt value")
+}
+
+test "render_index_html_substitutes_and_validates" {
+  match render_index_html("<a href=\"__SIBLING_URL__\">Invar</a>", "https://github.com/AFK-surf/invar") {
+    Ok(out) => {
+      debug_assert(out == "<a href=\"https://github.com/AFK-surf/invar\">Invar</a>", "substituted URL")
+    }
+    Err(e) => debug_assert(false, "unexpected err: " + e)
+  }
+  match render_index_html("<p>a · b</p>", "https://github.com/AFK-surf/invar") {
+    Ok(_) => debug_assert(false, "must reject middot")
+    Err(e) => debug_assert(e.contains("middot"), "middot error")
+  }
+  match render_index_html("<a href=\"__SIBLING_URL__\">Invar</a>", "http://127.0.0.1:8080/") {
+    Ok(_) => debug_assert(false, "must reject local URL")
+    Err(e) => debug_assert(e.contains("safe public https://"), "local url error")
+  }
+  match render_index_html("<a href=\"__SIBLING_URL__\">Invar</a>", "//evil.example/x") {
+    Ok(_) => debug_assert(false, "must reject protocol-relative URL")
+    Err(e) => debug_assert(e.contains("safe public https://"), "protocol-relative url error")
+  }
+  match render_index_html("<a href=\"__SIBLING_URL__\">Invar</a>", "https://example.org/\" onclick=\"alert(1)") {
+    Ok(_) => debug_assert(false, "must reject HTML attribute quote injection")
+    Err(e) => debug_assert(e.contains("safe public https://"), "quote injection error")
+  }
+}
+
+test "render_headers_and_redirects" {
+  let h = render_headers()
+  debug_assert(h.contains("Content-Type: application/wasm"), "wasm content type")
+  debug_assert(h.contains("/assets/*.woff2"), "font cache rule")
+  let r = render_redirects()
+  debug_assert(r.contains("/index.html / 301"), "index redirect")
+}
+
+test "site_manifest_lists_expected_counts" {
+  let web = site_web_files()
+  debug_assert(web.length() == 3, "expected 3 core web files")
+  let assets = site_asset_files()
+  debug_assert(assets.length() == 11, "expected 11 pion site assets")
+}
