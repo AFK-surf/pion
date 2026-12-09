@@ -4804,3 +4804,156 @@ test "pir_str_span_map_entry_concat_scratch_and_push_move" {
   assert_true(!wssa.contains("pion_strbuf_push_int"), "wasm32 must not use native stack scratch")
   assert_true(!wssa.contains("pion_map_scalar_entry"), "wasm32 must not use native map_scalar_entry")
 }
+
+///|
+test "pir_sroa_rc_sret_result_stack_and_escape_boxing" {
+  let src =
+    #|fn ps(n : Int) -> Result[String, String] {
+    #|  let mut i = 0
+    #|  while i * i < n { i += 1 }
+    #|  if i > 0 { Ok("v") } else { Err("e") }
+    #|}
+    #|fn pis(n : Int) -> Result[Int, String] {
+    #|  let mut i = 0
+    #|  while i * i < n { i += 1 }
+    #|  if i > 0 { Ok(i) } else { Err("e") }
+    #|}
+    #|fn psi(n : Int) -> Result[String, Int] {
+    #|  let mut i = 0
+    #|  while i * i < n { i += 1 }
+    #|  if i > 0 { Ok("v") } else { Err(i) }
+    #|}
+    #|fn pos(n : Int) -> Result[Option[String], String] {
+    #|  let mut i = 0
+    #|  while i * i < n { i += 1 }
+    #|  if i > 0 { Ok(Some("v")) } else if i == 0 { Ok(None) } else { Err("e") }
+    #|}
+    #|fn pn(n : Int) -> Result[Result[String, Int], String] {
+    #|  let mut i = 0
+    #|  while i * i < n { i += 1 }
+    #|  if i > 0 { Ok(Err(i)) } else { Err("e") }
+    #|}
+    #|pub fn loc_ss(i : Int) -> Int { let r = ps(i); match r { Ok(v) => v.length(); Err(e) => e.length() } }
+    #|pub fn loc_is(i : Int) -> Int { let r = pis(i); match r { Ok(v) => v; Err(e) => e.length() } }
+    #|pub fn loc_si(i : Int) -> Int { let r = psi(i); match r { Ok(v) => v.length(); Err(k) => k } }
+    #|pub fn loc_os(i : Int) -> Int { let r = pos(i); match r { Ok(Some(s)) => s.length(); Ok(None) => 1; Err(e) => e.length() } }
+    #|pub fn loc_nest(i : Int) -> Int { let r = pn(i); match r { Ok(Ok(s)) => s.length(); Ok(Err(k)) => k; Err(e) => e.length() } }
+    #|pub fn loc_try(i : Int) -> Result[Int, String] {
+    #|  let a = ps(i)?
+    #|  let b = pis(i)?
+    #|  Ok(a.length() + b)
+    #|}
+    #|pub fn loc_loop(n : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    i += 1
+    #|    let r = psi(i)
+    #|    match r {
+    #|      Ok(v) => acc += v.length()
+    #|      Err(k) => if k > 5 { break } else { continue }
+    #|    }
+    #|  }
+    #|  acc
+    #|}
+    #|pub fn loc_reuse(i : Int) -> Int {
+    #|  let a = if i > 0 {
+    #|    let r = ps(i)
+    #|    match r { Ok(v) => v.length(); Err(e) => e.length() }
+    #|  } else { 0 }
+    #|  let q = psi(i)
+    #|  match q { Ok(v) => a + v.length(); Err(k) => a + k }
+    #|}
+    #|pub fn ret_early(i : Int) -> Result[String, String] {
+    #|  let r = ps(i)
+    #|  if i > 3 { return r }
+    #|  match r { Ok(v) => Ok(v + "!"); Err(e) => Err(e + "?") }
+    #|}
+    #|pub fn ret_tail(i : Int) -> Result[String, Int] {
+    #|  let r = psi(i)
+    #|  let n = match r { Ok(v) => v.length(); Err(k) => k }
+    #|  if n > 9 { return Err(n) }
+    #|  r
+    #|}
+    #|fn keep(r : Result[String, String], out : Array[Result[String, String]]) -> Unit { out.push(r) }
+    #|pub fn esc_pass(i : Int, out : Array[Result[String, String]]) -> Int { let r = ps(i); keep(r, out); 1 }
+    #|pub fn esc_gen[T](x : T) -> Result[String, String] { let r = ps(1); r }
+    #|pub fn call_gen(i : Int) -> Int { match esc_gen(i) { Ok(v) => v.length(); Err(_) => 0 } }
+    #|pub fn tail_match(k : Int) -> Result[Int, String] {
+    #|  match k % 6 {
+    #|    0 => { let a = ps(k)?; Ok(a.length()) }
+    #|    1 => { let a = ps(k + 1)?; Ok(a.length() + 1) }
+    #|    2 => { let a = ps(k + 2)?; Ok(a.length() + 2) }
+    #|    3 => { let a = ps(k + 3)?; Ok(a.length() + 3) }
+    #|    4 => { let a = ps(k + 4)?; Ok(a.length() + 4) }
+    #|    _ => { let a = ps(k + 5)?; Ok(a.length() + 5) }
+    #|  }
+    #|}
+    #|pub fn tail_if(k : Int) -> Result[Int, String] {
+    #|  if k == 0 {
+    #|    let a = ps(k)?
+    #|    Ok(a.length())
+    #|  } else if k == 1 {
+    #|    let a = ps(k + 1)?
+    #|    Ok(a.length() + 1)
+    #|  } else if k == 2 {
+    #|    let a = ps(k + 2)?
+    #|    Ok(a.length() + 2)
+    #|  } else {
+    #|    let a = ps(k + 3)?
+    #|    Ok(a.length() + 3)
+    #|  }
+    #|}
+    #|pub fn esc_arr(i : Int, out : Array[Result[String, String]]) -> Unit { let r = ps(i); out.push(r) }
+    #|struct Holder { r : Result[String, String] }
+    #|pub fn esc_struct(i : Int) -> Holder { let r = ps(i); Holder::{ r: r } }
+    #|pub fn esc_clo(i : Int) -> () -> Int { let r = ps(i); fn() -> Int { match r { Ok(v) => v.length(); Err(_) => 0 } } }
+    #|pub fn esc_eq(i : Int) -> Bool { let r = ps(i); r == Ok("v") }
+  let cr = check_source_files_full("p_sres", ["p_sres.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let extract_fn = fn(ssa : String, hdr : String) -> String {
+    let ls = ssa.split("\n")
+    let sb = StringBuilder()
+    let mut on = false
+    let mut k = 0
+    while k < ls.length() {
+      let l = ls[k]
+      if (starts_with_str(l, "function ") || starts_with_str(l, "export function ")) && l.contains(hdr) {
+        on = true
+      }
+      if on {
+        sb.write_string(l)
+        sb.write_char('\n')
+        if l == "}" {
+          break
+        }
+      }
+      k = k + 1
+    }
+    sb.to_string()
+  }
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, target).ssa
+    for f in ["loc_ss(", "loc_is(", "loc_si(", "loc_os(", "loc_nest(", "loc_try(", "loc_loop(", "loc_reuse(", "ret_early(", "ret_tail("] {
+      let s = extract_fn(ssa, "fn_" + f)
+      assert_true(s.length() > 0, "missing " + f)
+      assert_true(!s.contains("sret_rok") && !s.contains("$pion_alloc"), f + " must stack-allocate its RC sret Result:\n" + s)
+      assert_true(s.contains("$pion_rc_dec"), f + " must release the RC payload:\n" + s)
+      if target == "" {
+        assert_true(s.contains("storeh 3, ") && !s.contains("storeh 11, "), f + " must stamp flags=3:\n" + s)
+      }
+    }
+    for f in ["loc_reuse(", "tail_match(", "tail_if("] {
+      let s = extract_fn(ssa, "fn_" + f)
+      let hdr = if target == "" { "storeh 5, " } else { "$__pion_rtw2_stk_hdr(" }
+      assert_true(!s.contains("sret_rok") && s.split(hdr).length() == 2, f + " must recycle closed scopes' stack Result:\n" + s)
+    }
+    for f in ["esc_arr(", "esc_struct(", "esc_clo(", "esc_eq(", "esc_pass("] {
+      let s = extract_fn(ssa, "fn_" + f)
+      assert_true(s.contains("sret_rok") && !s.contains("storeh 5, "), f + " must heap-box its escaping Result:\n" + s)
+    }
+    // A non-sret (generic) function returning a local `Result` still boxes it.
+    let sg = extract_fn(ssa, "esc_gen")
+    assert_true(sg.length() > 0 && sg.contains("sret_rok") && !sg.contains("storeh 5, "), "esc_gen must heap-box:\n" + sg)
+  }
+}
