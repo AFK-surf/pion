@@ -1,0 +1,1189 @@
+///| Cross compilation as a first-class driver capability (`SPEC.md` §6.6):
+///| target specs with a Linux libc suffix (`amd64_sysv-gnu.2.28`,
+///| `arm64-musl`) and their one-to-one triple aliases, zero-configuration
+///| cross C toolchains (`zig cc -target <triple>`, else a distro cross GCC),
+///| and the per-target runtime C flags shared with `scripts/build-runtime.sh`.
+///|
+///| Nothing here runs for a native build without a libc suffix:
+///| `drv_cross_auto_applies` answers from the environment and the target name
+///| alone before any `PATH` lookup.
+
+///|
+/// Internal process environment variable carrying the libc part of the
+/// selected target spec (`""`, `gnu.X.Y` or `musl`). `pionc` owns it: every
+/// invocation sets it from `--target` / `PION_TARGET` before anything reads it.
+fn drv_target_libc_env() -> String {
+  "PION_TARGET_LIBC"
+}
+
+///|
+fn drv_cross_is_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = str_code_at(s, i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `gnu.X.Y` / `gnu.X.Y.Z` with decimal components (Zig's glibc version form).
+fn drv_cross_valid_glibc_libc(libc : String) -> Bool {
+  if !drv_starts_with(libc, "gnu.") {
+    return false
+  }
+  let parts = drv_split_char(slice_str(libc, 4, libc.length()), 46)
+  if parts.length() < 2 || parts.length() > 3 {
+    return false
+  }
+  let mut i = 0
+  while i < parts.length() {
+    if !drv_cross_is_digits(parts[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Base targets a libc suffix applies to (glibc / musl Linux).
+fn drv_cross_libc_base_ok(base : String) -> Bool {
+  base == "amd64_sysv" || base == "arm64" || base == "rv64"
+}
+
+///|
+/// Parses a `--target` / `PION_TARGET` spec into `(base_target, libc)`.
+///
+/// - plain targets (`amd64_sysv`, `arm64_win`, …) map to themselves, libc `""`;
+/// - `<linux-base>-gnu.X.Y` pins the glibc floor, `<linux-base>-musl` selects
+///   musl (fully static executables), `<linux-base>-gnu` is the plain target;
+/// - triple aliases map one-to-one: `x86_64-linux-gnu[.X.Y]`,
+///   `aarch64-linux-gnu[.X.Y]`, `riscv64-linux-gnu[.X.Y]`, `*-linux-musl`,
+///   `aarch64-macos`, `x86_64-macos`, `x86_64-windows-gnu`, `aarch64-windows-gnu`.
+///
+/// Returns `None` for anything else (callers keep their `unknown target` error).
+fn drv_parse_target_spec(spec : String) -> Option[(String, String)] {
+  if drv_target_is_valid(spec) {
+    return Some((spec, ""))
+  }
+  let alias = if spec == "aarch64-macos" {
+    "arm64_apple"
+  } else if spec == "x86_64-macos" {
+    "amd64_apple"
+  } else if spec == "x86_64-windows-gnu" {
+    "amd64_win"
+  } else if spec == "aarch64-windows-gnu" {
+    "arm64_win"
+  } else {
+    ""
+  }
+  if alias.length() > 0 {
+    return Some((alias, ""))
+  }
+  // Linux triples: <arch>-linux-<libc>.
+  let (base, libc_raw) = if drv_starts_with(spec, "x86_64-linux-") {
+    ("amd64_sysv", slice_str(spec, 13, spec.length()))
+  } else if drv_starts_with(spec, "aarch64-linux-") {
+    ("arm64", slice_str(spec, 14, spec.length()))
+  } else if drv_starts_with(spec, "riscv64-linux-") {
+    ("rv64", slice_str(spec, 14, spec.length()))
+  } else {
+    // Pion names: <base>-<libc>. Base names contain `_`, never `-`.
+    let dash = drv_find_substr(spec, "-", 0)
+    if dash <= 0 {
+      return None
+    }
+    (slice_str(spec, 0, dash), slice_str(spec, dash + 1, spec.length()))
+  }
+  if !drv_cross_libc_base_ok(base) {
+    return None
+  }
+  if libc_raw == "gnu" {
+    Some((base, ""))
+  } else if libc_raw == "musl" {
+    Some((base, "musl"))
+  } else if drv_cross_valid_glibc_libc(libc_raw) {
+    Some((base, libc_raw))
+  } else {
+    None
+  }
+}
+
+///|
+/// Canonical Pion spelling of a parsed spec (`amd64_sysv-gnu.2.28`).
+fn drv_target_spec_name(base : String, libc : String) -> String {
+  if libc.length() == 0 {
+    base
+  } else {
+    base + "-" + libc
+  }
+}
+
+///|
+/// Consumes one `--target` value: returns the base target name the rest of
+/// the driver understands and records the libc part for the C toolchain.
+/// Unknown specs come back unchanged so each command's own `unknown target`
+/// diagnostic still fires.
+fn drv_take_target_spec(world : World, spec : String) -> String {
+  match drv_parse_target_spec(spec) {
+    Some((base, libc)) => {
+      drv_set_target_libc(world, libc)
+      base
+    }
+    None => spec
+  }
+}
+
+///|
+fn drv_set_target_libc(world : World, libc : String) -> Unit {
+  if libc.length() > 0 {
+    drv_setenv(drv_target_libc_env(), libc)
+  } else if drv_env_str(world, drv_target_libc_env()).length() > 0 {
+    drv_unsetenv(drv_target_libc_env())
+  }
+}
+
+///|
+/// Process start: derive the libc from `PION_TARGET` (normalizing a suffixed
+/// `PION_TARGET` to its base so every existing `PION_TARGET` reader keeps
+/// seeing a plain target name). A later `--target` overrides both.
+fn drv_init_target_env(world : World) -> Unit {
+  let env_t = drv_env_str(world, "PION_TARGET")
+  if env_t.length() > 0 && !drv_target_is_valid(env_t) {
+    match drv_parse_target_spec(env_t) {
+      Some((base, libc)) => {
+        drv_setenv("PION_TARGET", base)
+        drv_set_target_libc(world, libc)
+        return
+      }
+      None => ()
+    }
+  }
+  drv_set_target_libc(world, "")
+}
+
+///|
+/// Clears the per-invocation link switches a parent `pionc` may have set.
+fn drv_init_link_env(world : World) -> Unit {
+  if drv_env_str(world, "PION_LINK_STRIP").length() > 0 {
+    drv_unsetenv("PION_LINK_STRIP")
+  }
+}
+
+///|
+/// The libc selected for `qbe_target` (`""` unless it is a Linux target and the
+/// spec carried a suffix).
+fn drv_target_libc(world : World, qbe_target : String) -> String {
+  if !drv_cross_libc_base_ok(qbe_target) {
+    return ""
+  }
+  drv_env_str(world, drv_target_libc_env())
+}
+
+///|
+/// Zig / LLVM target triple for a Pion target plus libc.
+fn drv_zig_triple(qbe_target : String, libc : String) -> String {
+  let arch_os = if qbe_target == "amd64_sysv" {
+    "x86_64-linux"
+  } else if qbe_target == "arm64" {
+    "aarch64-linux"
+  } else if qbe_target == "rv64" {
+    "riscv64-linux"
+  } else if qbe_target == "amd64_win" {
+    return "x86_64-windows-gnu"
+  } else if qbe_target == "arm64_win" {
+    return "aarch64-windows-gnu"
+  } else if qbe_target == "arm64_apple" {
+    return "aarch64-macos"
+  } else if qbe_target == "amd64_apple" {
+    return "x86_64-macos"
+  } else {
+    return ""
+  }
+  if libc.length() == 0 {
+    arch_os + "-gnu"
+  } else {
+    arch_os + "-" + libc
+  }
+}
+
+///|
+/// Distro cross GCC driver names for a target, C or C++.
+fn drv_cross_gcc_names(qbe_target : String, is_cxx : Bool) -> Array[String] {
+  let tool = if is_cxx { "g++" } else { "gcc" }
+  if qbe_target == "amd64_sysv" {
+    ["x86_64-linux-gnu-" + tool]
+  } else if qbe_target == "arm64" {
+    ["aarch64-linux-gnu-" + tool]
+  } else if qbe_target == "rv64" {
+    ["riscv64-linux-gnu-" + tool]
+  } else if qbe_target == "amd64_win" {
+    ["x86_64-w64-mingw32-" + tool]
+  } else if qbe_target == "arm64_win" {
+    // MinGW-w64 has no aarch64 GCC; llvm-mingw ships a Clang wrapper.
+    ["aarch64-w64-mingw32-" + (if is_cxx { "clang++" } else { "clang" })]
+  } else {
+    []
+  }
+}
+
+///|
+/// Zero-configuration cross toolchains cover Linux and Windows targets when
+/// neither `CC` nor `CXX` is set and the build is either for another target
+/// than the host or asks for a libc variant. A Windows host keeps its
+/// multi-target Windows default (`clang` / `gcc`) for the other Windows
+/// architecture. Pure environment + string checks: no `PATH` lookup.
+fn drv_cross_auto_applies(world : World, qbe_target : String, is_cxx : Bool) -> Bool {
+  let os = drv_target_os(qbe_target)
+  if os != "linux" && os != "windows" {
+    return false
+  }
+  // Each side follows its own variable: `CXX` alone never turns off the C
+  // side's cross driver (and `CC` alone never the C++ side's).
+  if drv_env_str(world, if is_cxx { "CXX" } else { "CC" }).length() > 0 {
+    return false
+  }
+  let libc = drv_target_libc(world, qbe_target)
+  if libc.length() > 0 {
+    return true
+  }
+  let host = drv_host_native_target(world)
+  if host == qbe_target {
+    return false
+  }
+  !(drv_target_is_windows(host) && os == "windows")
+}
+
+///|
+/// `$PION_ZIG`, else `zig` on `PATH` (`""` when neither exists).
+fn drv_find_zig(world : World) -> String {
+  let env_z = drv_env_str(world, "PION_ZIG")
+  if env_z.length() > 0 {
+    // An explicit PION_ZIG must be an existing file (not a directory); it
+    // never falls back to PATH.
+    let found = drv_find_tool_path(world, env_z)
+    return if found.length() > 0 && !fs_is_dir(world, found) { found } else { "" }
+  }
+  let name = if c_cli_is_windows() != 0 { "zig.exe" } else { "zig" }
+  drv_find_in_path(world, name)
+}
+
+///|
+/// The automatically chosen cross driver: `("zig", path)`,
+/// `("gcc", path)` for a distro cross compiler, or `("none", "")`.
+fn drv_cross_auto_cc(
+  world : World,
+  qbe_target : String,
+  is_cxx : Bool,
+) -> (String, String) {
+  // Resolved from PATH / PION_ZIG on every call (cross builds only): no
+  // memo is passed through the environment, where a parent or a caller
+  // could plant a stale or forged answer.
+  let zig = drv_find_zig(world)
+  if zig.length() > 0 {
+    return ("zig", zig)
+  }
+  if drv_env_str(world, "PION_ZIG").length() > 0 || drv_target_libc(world, qbe_target).length() > 0 {
+    // A missing PION_ZIG is an error, and a libc variant needs Zig's libcs.
+    return ("none", "")
+  }
+  let names = drv_cross_gcc_names(qbe_target, is_cxx)
+  let mut i = 0
+  while i < names.length() {
+    let found = drv_find_in_path(world, names[i])
+    if found.length() > 0 {
+      return ("gcc", found)
+    }
+    i = i + 1
+  }
+  ("none", "")
+}
+
+///|
+fn drv_is_zig_driver(driver : String) -> Bool {
+  let b = drv_ascii_lower(drv_path_basename(driver))
+  b == "zig" || b == "zig.exe"
+}
+
+///|
+/// Leading arguments a C driver needs before any flag: `zig` takes the
+/// `cc` / `c++` sub-command, the target triple and plain-`cc` defaults. Empty for every other
+/// driver (single executable, no prefix — the pre-existing behavior).
+fn drv_cc_prefix_args(
+  world : World,
+  qbe_target : String,
+  driver : String,
+  is_cxx : Bool,
+) -> Array[String] {
+  if !drv_is_zig_driver(driver) {
+    return []
+  }
+  let out : Array[String] = [if is_cxx { "c++" } else { "cc" }]
+  let triple = drv_zig_triple(qbe_target, drv_target_libc(world, qbe_target))
+  if triple.length() > 0 {
+    out.push("-target")
+    out.push(triple)
+  }
+  // Without an `-O` flag `zig cc` builds in Debug mode: UBSan traps plus its
+  // runtime and DWARF in every object. A plain `cc` does neither; later
+  // flags (`-O3`, user `-g` / `-fsanitize=…`) still override these.
+  out.push("-fno-sanitize=all")
+  out.push("-g0")
+  // Zig passes Windows-only driver flags even when assembling.
+  out.push("-Wno-unused-command-line-argument")
+  out
+}
+
+///|
+/// `[driver] + drv_cc_prefix_args(...)`: the head of every C driver argv.
+fn drv_cc_head(
+  world : World,
+  qbe_target : String,
+  driver : String,
+  is_cxx : Bool,
+) -> Array[String] {
+  let argv : Array[String] = [driver]
+  let pre = drv_cc_prefix_args(world, qbe_target, driver, is_cxx)
+  let mut i = 0
+  while i < pre.length() {
+    argv.push(pre[i])
+    i = i + 1
+  }
+  argv
+}
+
+///|
+/// Identity of a C driver for cache keys: the executable plus its prefix
+/// (so `zig cc -target x86_64-linux-gnu.2.28` and `…-musl` never share).
+fn drv_cc_identity(
+  world : World,
+  qbe_target : String,
+  driver : String,
+  is_cxx : Bool,
+) -> String {
+  let pre = drv_cc_prefix_args(world, qbe_target, driver, is_cxx)
+  if pre.length() == 0 {
+    driver
+  } else {
+    driver + " " + drv_join_char(pre, " ")
+  }
+}
+
+///|
+/// Extra link flags for a driver / libc variant / `--strip` (empty unless one
+/// of those applies, so other links are unchanged):
+/// - `zig` builds the parts of libc it links statically (musl, MinGW CRT,
+///   compiler-rt) in the mode the link flags pick; `-Os` selects ReleaseSmall
+///   (no DWARF, smallest code) instead of the Debug default;
+/// - musl executables are fully static.
+fn drv_target_libc_link_flags(
+  world : World,
+  qbe_target : String,
+  driver : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  if drv_is_zig_driver(driver) {
+    out.push("-Os")
+    // Zig strips every ReleaseSmall link unless a `-g` is present. glibc
+    // targets link no Zig-built libc, so `-g` only keeps the symbol table
+    // (as native links do); musl / MinGW would gain the DWARF of the libc
+    // Zig builds for them (~1 MB for musl), and Zig's linker has no
+    // strip-debug-only mode (`-S` / `--strip-debug` strip everything), so
+    // those stay stripped.
+    if !drv_link_strip(world) && drv_target_is_linux(qbe_target) && drv_target_libc(world, qbe_target) != "musl" {
+      out.push("-g")
+    }
+  }
+  if drv_target_libc(world, qbe_target) == "musl" {
+    out.push("-static")
+  }
+  if drv_link_strip(world) {
+    // ELF / PE: no symbol table, no debug info. Mach-O: ld64 has no full
+    // strip; `-x` drops local symbols (every Pion-internal function) and
+    // `-S` debug info.
+    if drv_target_is_apple(qbe_target) {
+      out.push("-Wl,-x")
+      out.push("-Wl,-S")
+    } else {
+      out.push("-s")
+    }
+  }
+  out
+}
+
+///|
+/// Checks, before any compile, that a C toolchain exists for a cross /
+/// libc-variant target. `Err((code, message))` carries a stable diagnostic
+/// code and a directly executable fix.
+fn drv_cross_preflight(world : World, qbe_target : String) -> Result[Unit, (String, String)] {
+  let libc = drv_target_libc(world, qbe_target)
+  if libc.length() > 0 && !drv_cross_auto_applies(world, qbe_target, false) {
+    // Explicit CC/CXX with a libc suffix: only a Zig driver can honor a glibc
+    // floor; musl works with any musl-targeting driver (`musl-gcc`, …).
+    let cc = drv_env_str(world, "CC")
+    if drv_starts_with(libc, "gnu.") && !drv_is_zig_driver(cc) {
+      return Err(
+        (
+          "E_TARGET_LIBC_NEEDS_ZIG",
+          "target `" +
+          drv_target_spec_name(qbe_target, libc) +
+          "` pins a glibc version, which needs Zig as the C driver (CC=`" +
+          cc +
+          "`); fix: unset CC and CXX (pionc then uses `zig cc -target " +
+          drv_zig_triple(qbe_target, libc) +
+          "`), or set CC=zig",
+        ),
+      )
+    }
+    return Ok(())
+  }
+  if !drv_cross_auto_applies(world, qbe_target, false) {
+    return Ok(())
+  }
+  let (kind, _) = drv_cross_auto_cc(world, qbe_target, false)
+  if kind != "none" {
+    return Ok(())
+  }
+  let spec = drv_target_spec_name(qbe_target, libc)
+  let gcc = drv_cross_gcc_names(qbe_target, false)
+  let gcc_hint = if libc.length() == 0 && gcc.length() > 0 {
+    ", or install the distro cross compiler `" + gcc[0] + "` (e.g. `apt install " +
+    (if qbe_target == "amd64_win" {
+      "gcc-mingw-w64-x86-64"
+    } else if qbe_target == "arm64" {
+      "gcc-aarch64-linux-gnu"
+    } else if qbe_target == "rv64" {
+      "gcc-riscv64-linux-gnu"
+    } else if qbe_target == "amd64_sysv" {
+      "gcc-x86-64-linux-gnu"
+    } else {
+      "llvm-mingw"
+    }) +
+    "`)"
+  } else {
+    ""
+  }
+  let env_zig = drv_env_str(world, "PION_ZIG")
+  let why = if env_zig.length() > 0 {
+    "PION_ZIG=`" + env_zig + "` does not exist"
+  } else if libc.length() > 0 {
+    "the libc variant `" + libc + "` needs Zig's bundled libc"
+  } else {
+    "no Zig and no cross C compiler for `" + qbe_target + "` on PATH"
+  }
+  Err(
+    (
+      "E_CROSS_NO_TOOLCHAIN",
+      "cannot link for target `" +
+      spec +
+      "`: " +
+      why +
+      "; fix: install Zig (`brew install zig`, `snap install zig --classic`, or https://ziglang.org/download) and put it on PATH or set PION_ZIG=/path/to/zig" +
+      gcc_hint +
+      ", or set CC to a C compiler for `" +
+      spec +
+      "`; check with `pionc doctor --target " +
+      spec +
+      "`",
+    ),
+  )
+}
+
+///|
+/// The automatically chosen cross driver path, or `fallback` (the legacy
+/// default) when none exists so the pre-flight diagnostic decides.
+fn drv_cross_auto_cc_or(
+  world : World,
+  qbe_target : String,
+  is_cxx : Bool,
+  fallback : String,
+) -> String {
+  let (kind, path) = drv_cross_auto_cc(world, qbe_target, is_cxx)
+  if kind == "none" {
+    fallback
+  } else {
+    path
+  }
+}
+
+///|
+/// Canonical `pion_rt.c` C flags per target, split into always-on flags and
+/// flags kept only when the driver accepts them (`-Werror` probe). This table
+/// mirrors the per-platform `case` of `scripts/build-runtime.sh` (the
+/// authoritative runtime builder; `build-runtime.sh --target <t> --print-flags`
+/// prints the same list and `tests/e2e/cross_toolchain.sh` diffs the two).
+/// `-ffp-contract=off` is appended by the caller for every target. Targets the
+/// script has no case for (iOS, Android) return empty lists: the caller keeps
+/// its legacy flags for them.
+fn drv_rt_target_cflags(qbe_target : String) -> (Array[String], Array[String]) {
+  let linux_probe = [
+    "-fno-semantic-interposition", "-fno-jump-tables", "-falign-functions=1", "-falign-jumps=1",
+    "-falign-loops=1",
+  ]
+  if qbe_target == "arm64" {
+    (
+      [
+        "-std=c11", "-Os", "-mbranch-protection=none", "-fno-stack-protector", "-fPIC", "-fno-unwind-tables",
+        "-fno-asynchronous-unwind-tables", "-fno-ident",
+      ],
+      linux_probe,
+    )
+  } else if qbe_target == "amd64_sysv" {
+    (
+      ["-std=c11", "-O2", "-fPIC", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-ident"],
+      [
+        "-fno-semantic-interposition", "-fno-jump-tables", "-falign-functions=1", "-falign-jumps=1",
+        "-falign-loops=1", "-mtls-dialect=gnu2", "-fcf-protection=none",
+      ],
+    )
+  } else if qbe_target == "rv64" {
+    (
+      ["-std=c11", "-O2", "-fPIC", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-ident"],
+      linux_probe,
+    )
+  } else if qbe_target == "amd64_win" {
+    (
+      ["-std=c11", "-O2", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-ident"],
+      ["-fno-jump-tables", "-falign-functions=1", "-falign-jumps=1", "-falign-loops=1"],
+    )
+  } else if qbe_target == "arm64_win" {
+    (
+      ["-std=c11", "-Os", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-ident"],
+      ["-fno-jump-tables", "-falign-functions=1", "-fno-addrsig"],
+    )
+  } else if qbe_target == "arm64_apple" || qbe_target == "amd64_apple" {
+    // Deployment-target flags come from `drv_target_cc_flags`;
+    // `-Xclang -fno-split-cold-code` is probed before `-ffp-contract=off`
+    // (`drv_rt_early_probe_cflags`), as in the script.
+    (["-std=c11", "-Os", "-fno-asynchronous-unwind-tables"], ["-mno-outline", "-fno-jump-tables"])
+  } else {
+    ([], [])
+  }
+}
+
+///|
+/// Probed flag groups `build-runtime.sh` adds right after the canonical flags,
+/// before `-ffp-contract=off` (Darwin: Apple Clang's cold-code splitting).
+fn drv_rt_early_probe_cflags(qbe_target : String) -> Array[Array[String]] {
+  if qbe_target == "arm64_apple" || qbe_target == "amd64_apple" {
+    [["-Xclang", "-fno-split-cold-code"]]
+  } else {
+    []
+  }
+}
+
+///|
+/// `PION_RT_EXTRA_CFLAGS`, whitespace-split like `build-runtime.sh` (no quote
+/// processing), appended after the canonical flags.
+fn drv_rt_extra_cflags(world : World) -> Array[String] {
+  let raw = drv_env_str(world, "PION_RT_EXTRA_CFLAGS")
+  let out : Array[String] = []
+  let sb = StringBuilder()
+  let mut n = 0
+  let mut i = 0
+  while i <= raw.length() {
+    let c = if i < raw.length() { str_code_at(raw, i) } else { 32 }
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      if n > 0 {
+        out.push(sb.to_string())
+        sb.reset()
+        n = 0
+      }
+    } else {
+      sb.write_string(slice_str(raw, i, i + 1))
+      n = n + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Resolves the runtime C flags for `qbe_target` with the driver `head`
+/// (`drv_cc_head`): canonical flags, `-ffp-contract=off`, every probe flag
+/// the driver accepts with `-Werror`, then `PION_RT_EXTRA_CFLAGS`. Runs the
+/// probes, so callers only reach it on a runtime cache miss (or `doctor`).
+fn drv_rt_resolve_cflags(
+  world : World,
+  qbe_target : String,
+  head : Array[String],
+  tflags : Array[String],
+  probe_dir : String,
+) -> Array[String] {
+  let (base, probe) = drv_rt_target_cflags(qbe_target)
+  let out : Array[String] = []
+  let mut i = 0
+  while i < base.length() {
+    out.push(base[i])
+    i = i + 1
+  }
+  if base.length() == 0 {
+    // Legacy cross runtime flags (iOS / Android).
+    out.push("-std=c11")
+    out.push("-O2")
+    if !drv_target_is_windows(qbe_target) {
+      out.push("-fPIC")
+    }
+    out.push("-fno-asynchronous-unwind-tables")
+  }
+  let early = drv_rt_early_probe_cflags(qbe_target)
+  let late : Array[Array[String]] = []
+  i = 0
+  while i < probe.length() {
+    late.push([probe[i]])
+    i = i + 1
+  }
+  let probe_c = probe_dir + "/probe.c"
+  let probe_o = probe_dir + "/probe.o"
+  if early.length() + late.length() > 0 {
+    let _ = fs_write(world, probe_c, "int pion_rt_probe;\n")
+  }
+  drv_rt_probe_into(world, head, tflags, early, probe_c, probe_o, out)
+  out.push("-ffp-contract=off")
+  drv_rt_probe_into(world, head, tflags, late, probe_c, probe_o, out)
+  if early.length() + late.length() > 0 {
+    let _ = fs_remove(world, probe_c)
+    let _ = fs_remove(world, probe_o)
+  }
+  let extra = drv_rt_extra_cflags(world)
+  i = 0
+  while i < extra.length() {
+    out.push(extra[i])
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Appends each flag group the driver accepts with `-Werror` to `out`.
+fn drv_rt_probe_into(
+  world : World,
+  head : Array[String],
+  tflags : Array[String],
+  groups : Array[Array[String]],
+  probe_c : String,
+  probe_o : String,
+  out : Array[String],
+) -> Unit {
+  let mut g = 0
+  while g < groups.length() {
+    let argv : Array[String] = []
+    for a in head {
+      argv.push(a)
+    }
+    for a in tflags {
+      argv.push(a)
+    }
+    argv.push("-Werror")
+    for a in groups[g] {
+      argv.push(a)
+    }
+    argv.push("-c")
+    argv.push(probe_c)
+    argv.push("-o")
+    argv.push(probe_o)
+    match proc_exec_capture_bytes(world, argv) {
+      Ok(_) => {
+        for a in groups[g] {
+          out.push(a)
+        }
+      }
+      Err(_) => ()
+    }
+    g = g + 1
+  }
+}
+
+///|
+/// `pionc build --strip` (internal `PION_LINK_STRIP=1`, set or cleared on
+/// every invocation like `PION_TARGET_LIBC`).
+fn drv_link_strip(world : World) -> Bool {
+  drv_env_str(world, "PION_LINK_STRIP") == "1"
+}
+
+///|
+fn drv_push_target_specs(out : Array[String], raw : String) -> Unit {
+  // Empty entries are kept (`--target ""`, `a,,b`) so callers reject them
+  // instead of silently building for the host.
+  let parts = drv_split_char(raw, 44)
+  if parts.length() == 0 {
+    out.push("")
+    return
+  }
+  let mut i = 0
+  while i < parts.length() {
+    out.push(drv_trim_ws(parts[i]))
+    i = i + 1
+  }
+}
+
+///|
+/// Output stem of a multi-target build: `-o`'s base name, else the root
+/// package name (`pion.toml`), else the input file / directory name.
+fn drv_multi_out_stem(world : World, inputs : Array[String], out_bin : String) -> String {
+  if out_bin.length() > 0 {
+    return drv_path_basename(out_bin)
+  }
+  let input = if inputs.length() > 0 { inputs[0] } else { "." }
+  match drv_detect_manifest_dir(world, input) {
+    Some(dir) =>
+      match fs_read(world, drv_join_path(dir, "pion.toml")) {
+        Ok(txt) =>
+          match parse_pion_toml(txt) {
+            Ok(mf) => if mf.name.length() > 0 { return mf.name }
+            Err(_) => ()
+          }
+        Err(_) => ()
+      }
+    None => ()
+  }
+  let base = drv_path_basename(drv_manifest_abs_path(world, input))
+  if drv_ends_with(base, ".pion") {
+    slice_str(base, 0, base.length() - 5)
+  } else if base.length() > 0 && base != "." {
+    base
+  } else {
+    "main"
+  }
+}
+
+///|
+/// `pionc build --target a,b,... [--out-dir <dir>] [-o <dir/stem>] [--json]`:
+/// one `pionc build --target <t> -o <dir>/<stem>-<t>` child per target,
+/// at most `--jobs` at a time (each child gets an equal share of the jobs);
+/// exits non-zero if any target fails.
+fn drv_run_build_multi(
+  world : World,
+  args : Array[String],
+  inputs : Array[String],
+  specs : Array[String],
+  out_dir_arg : String,
+  out_bin : String,
+  jobs : Int,
+  as_json : Bool,
+) -> Int {
+  // Validate every spec before starting any build.
+  let bases : Array[String] = []
+  let names : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < specs.length() {
+    match drv_parse_target_spec(specs[i]) {
+      Some((b, l)) => {
+        let nm = drv_target_spec_name(b, l)
+        if seen.contains(nm) {
+          return drv_cmd_fail_code(
+            world,
+            as_json,
+            "E_BUILD_TARGET_DUPLICATE",
+            "target `" + nm + "` is listed twice",
+          )
+        }
+        seen.set(nm, true)
+        bases.push(b)
+        names.push(nm)
+      }
+      None =>
+        return drv_cmd_fail_code(
+          world,
+          as_json,
+          "E_TARGET_UNKNOWN",
+          "unknown target `" +
+          specs[i] +
+          "` (valid: arm64_apple, amd64_apple, amd64_sysv, amd64_win, arm64_win, arm64, rv64, ios_arm64, ios_sim_arm64, android_arm64, android_x64, wasm32; Linux targets take -gnu.X.Y / -musl; or a triple such as x86_64-linux-gnu.2.28)",
+        )
+    }
+    i = i + 1
+  }
+  // Per-target outputs only: `--emit-*` / `--diag-compile` name one file.
+  let mut ei = 2
+  while ei < args.length() {
+    let a = args[ei]
+    if drv_starts_with(a, "--emit-") || drv_starts_with(a, "--diag-compile") {
+      return drv_cmd_fail_code(
+        world,
+        as_json,
+        "E_INVALID_ARGS",
+        "`" + a + "` writes one file and cannot be combined with several targets; build them one at a time",
+      )
+    }
+    ei = ei + 1
+  }
+  let out_dir = if out_dir_arg.length() > 0 {
+    out_dir_arg
+  } else if out_bin.length() > 0 {
+    let d = drv_parent_dir(out_bin)
+    if d.length() > 0 { d } else { "." }
+  } else {
+    "."
+  }
+  let stem = drv_multi_out_stem(world, inputs, out_bin)
+  if !fs_mkdir_p(world, out_dir) || !fs_is_dir(world, out_dir) {
+    return drv_cmd_fail_code(
+      world,
+      as_json,
+      "E_BUILD_OUT_DIR",
+      "cannot create output directory `" + out_dir + "`; pass a writable --out-dir",
+    )
+  }
+  let self_exe = drv_self_exe_path(world)
+  // Child argv: every original option except the ones this level owns.
+  let passthru : Array[String] = []
+  i = 2
+  while i < args.length() {
+    let a = args[i]
+    if (a == "--target" || a == "--out-dir" || a == "-o" || a == "--jobs") && i + 1 < args.length() {
+      i = i + 2
+      continue
+    }
+    if drv_starts_with(a, "--target=") ||
+      drv_starts_with(a, "--out-dir=") ||
+      drv_starts_with(a, "--jobs=") ||
+      a == "--json" {
+      i = i + 1
+      continue
+    }
+    passthru.push(a)
+    i = i + 1
+  }
+  let n = specs.length()
+  let par = if jobs < 1 { 1 } else if jobs < n { jobs } else { n }
+  let child_jobs = if jobs / par < 1 { 1 } else { jobs / par }
+  let outs : Array[String] = []
+  let packed : Array[String] = []
+  i = 0
+  while i < n {
+    let out = drv_join_path(out_dir, stem + "-" + names[i])
+    outs.push(drv_linked_exe_path(bases[i], out))
+    let argv : Array[String] = [self_exe, "build"]
+    let mut k = 0
+    while k < passthru.length() {
+      argv.push(passthru[k])
+      k = k + 1
+    }
+    argv.push("--target")
+    argv.push(names[i])
+    argv.push("--jobs")
+    argv.push(child_jobs.to_string())
+    argv.push("-o")
+    argv.push(out)
+    packed.push(drv_pack_str_list(argv))
+    i = i + 1
+  }
+  // Each child's stdout / stderr go to its own files (POSIX hosts: through
+  // `sh`), so `--json` stdout stays one JSON line and the diagnostics of
+  // parallel targets never interleave; they are replayed per target below
+  // (`/bin/sh`, independent of PATH). Windows hosts have no `sh`: children there inherit the streams.
+  let capture = c_cli_is_windows() == 0
+  let log_dir = if capture {
+    match drv_make_out_stage(world, out_dir) {
+      Ok(d) => d
+      Err(e) =>
+        return drv_cmd_fail_code(world, as_json, "E_BUILD_OUT_DIR", "cannot create a log directory in `" + out_dir + "`: " + e)
+    }
+  } else {
+    ""
+  }
+  if capture {
+    let wrapped : Array[String] = []
+    i = 0
+    while i < n {
+      let argv : Array[String] = [
+        "/bin/sh",
+        "-c",
+        "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"",
+        "pionc-build",
+        log_dir + "/" + i.to_string() + ".out",
+        log_dir + "/" + i.to_string() + ".err",
+      ]
+      for a in drv_unpack_str_list(packed[i]) {
+        argv.push(a)
+      }
+      wrapped.push(drv_pack_str_list(argv))
+      i = i + 1
+    }
+    i = 0
+    while i < n {
+      packed[i] = wrapped[i]
+      i = i + 1
+    }
+  }
+  let all_packed = drv_pack_str_list(packed)
+  let cursor = AtomicInt::new(0)
+  let done_ch : Channel[String] = Channel::new(n + 1)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut wi = 0
+    while wi < par {
+      spawn(s, fn() -> Unit {
+        let items = drv_unpack_str_list(all_packed)
+        while true {
+          let ji = cursor.fetch_add(1)
+          if ji >= items.length() {
+            break
+          }
+          let rc = proc_exec(world, drv_unpack_str_list(items[ji]))
+          let _ = done_ch.send(ji.to_string() + "\t" + rc.to_string())
+        }
+      })
+      wi = wi + 1
+    }
+  })
+  done_ch.close()
+  let rcs : Array[Int] = []
+  i = 0
+  while i < n {
+    rcs.push(-1)
+    i = i + 1
+  }
+  while true {
+    match done_ch.recv() {
+      Some(line) => {
+        let tab = drv_find_substr(line, "\t", 0)
+        let ji = drv_parse_nonneg_int64(slice_str(line, 0, tab), 0L).to_int()
+        let rc_s = slice_str(line, tab + 1, line.length())
+        let rc = if drv_starts_with(rc_s, "-") {
+          -1
+        } else {
+          drv_parse_nonneg_int64(rc_s, 1L).to_int()
+        }
+        rcs[ji] = rc
+      }
+      None => break
+    }
+  }
+  let mut all_ok = true
+  let sb = StringBuilder()
+  sb.write_string("{\"ok\":")
+  let items = StringBuilder()
+  i = 0
+  while i < n {
+    let ok = rcs[i] == 0 && fs_exists(world, outs[i])
+    if !ok {
+      all_ok = false
+    }
+    let bytes = if ok { fs_size(world, outs[i]) } else { 0L }
+    let mut log = ""
+    if capture {
+      for ext in [".out", ".err"] {
+        match fs_read(world, log_dir + "/" + i.to_string() + ext) {
+          Ok(t) => log = log + t
+          Err(_) => ()
+        }
+      }
+    }
+    if log.length() > 0 {
+      io_eprintln(world, "--- " + names[i] + " (exit code " + rcs[i].to_string() + ") ---")
+      io_eprintln(world, if drv_ends_with(log, "\n") { slice_str(log, 0, log.length() - 1) } else { log })
+    }
+    if as_json {
+      if i > 0 {
+        items.write_string(",")
+      }
+      items.write_string("{\"target\":" + drv_json_q(names[i]))
+      items.write_string(",\"ok\":" + ok.to_string())
+      items.write_string(",\"path\":" + drv_json_q(outs[i]))
+      items.write_string(",\"bytes\":" + bytes.to_string())
+      items.write_string(",\"exit_code\":" + rcs[i].to_string())
+      items.write_string(",\"output\":" + drv_json_q(log) + "}")
+    } else if ok {
+      io_println(world, "ok    " + names[i] + "  " + outs[i] + "  " + bytes.to_string() + " B")
+    } else {
+      io_eprintln(world, "FAIL  " + names[i] + "  (exit code " + rcs[i].to_string() + ")")
+    }
+    i = i + 1
+  }
+  if capture {
+    let _ = drv_drop_out_stage(world, log_dir)
+  }
+  if as_json {
+    sb.write_string(all_ok.to_string())
+    sb.write_string(",\"targets\":[")
+    sb.write_string(items.to_string())
+    sb.write_string("]}")
+    io_println(world, sb.to_string())
+  }
+  if all_ok {
+    0
+  } else {
+    1
+  }
+}
+
+///|
+/// First non-empty line of a driver's version output (`zig version`,
+/// `<cc> --version`), `""` when it does not run.
+fn drv_cc_version_line(world : World, driver : String) -> String {
+  let argv = if drv_is_zig_driver(driver) { [driver, "version"] } else { [driver, "--version"] }
+  match proc_exec_capture_bytes(world, argv) {
+    Ok(b) => {
+      let lines = drv_split_char(b.to_string(), 10)
+      let mut i = 0
+      while i < lines.length() {
+        let l = drv_trim_ws(lines[i])
+        if l.length() > 0 {
+          return l
+        }
+        i = i + 1
+      }
+      ""
+    }
+    Err(_) => ""
+  }
+}
+
+///|
+/// `pionc doctor --target <spec>[,<spec>...] [--json]`: per target, whether a
+/// C toolchain is ready, which driver `pionc` will use (and why), its version,
+/// the driver command prefix and the runtime C flags it resolves to.
+fn drv_run_doctor_targets(world : World, specs : Array[String], as_json : Bool) -> Int {
+  let items = StringBuilder()
+  let mut all_ok = true
+  let mut i = 0
+  while i < specs.length() {
+    let (base, libc) = match drv_parse_target_spec(specs[i]) {
+      Some(p) => p
+      None =>
+        return drv_cmd_fail_code(
+          world,
+          as_json,
+          "E_TARGET_UNKNOWN",
+          "unknown target `" + specs[i] + "`",
+        )
+    }
+    drv_set_target_libc(world, libc)
+    let name = drv_target_spec_name(base, libc)
+    let host = drv_host_native_target(world)
+    let mut ready = true
+    let mut code = ""
+    let mut msg = ""
+    let mut source = ""
+    let mut driver = ""
+    if drv_target_is_wasm(base) {
+      source = "builtin"
+    } else {
+      match drv_cross_preflight(world, base) {
+        Err((c, m)) => {
+          ready = false
+          code = c
+          msg = m
+        }
+        Ok(_) => ()
+      }
+      driver = drv_resolve_cc_driver(world, base, false)
+      source = if drv_env_str(world, "CC").length() > 0 {
+        "env:CC"
+      } else if drv_cross_auto_applies(world, base, false) {
+        let (kind, _) = drv_cross_auto_cc(world, base, false)
+        if kind == "zig" {
+          if drv_env_str(world, "PION_ZIG").length() > 0 { "auto:zig(PION_ZIG)" } else { "auto:zig(PATH)" }
+        } else if kind == "gcc" {
+          "auto:cross-gcc"
+        } else {
+          "none"
+        }
+      } else {
+        "default"
+      }
+      if ready && drv_find_tool_path(world, driver).length() == 0 {
+        ready = false
+        code = "E_CROSS_NO_TOOLCHAIN"
+        msg = "C driver `" + driver + "` not found; set CC or install Zig (PION_ZIG=/path/to/zig)"
+      }
+    }
+    let version = if ready && driver.length() > 0 { drv_cc_version_line(world, driver) } else { "" }
+    let head = if driver.length() > 0 { drv_cc_head(world, base, driver, false) } else { [] }
+    let rt_flags : Array[String] = if ready && driver.length() > 0 {
+      let cache_dir = drv_resolve_cache_dir(world)
+      let _ = fs_mkdir_p(world, cache_dir + "/obj")
+      match drv_make_out_stage(world, cache_dir + "/obj") {
+        Ok(d) => {
+          let fl = drv_rt_resolve_cflags(world, base, head, drv_target_cc_flags(world, base, ""), d)
+          let _ = drv_drop_out_stage(world, d)
+          fl
+        }
+        Err(_) => []
+      }
+    } else {
+      []
+    }
+    if !ready {
+      all_ok = false
+    }
+    if as_json {
+      if i > 0 {
+        items.write_string(",")
+      }
+      items.write_string("{\"target\":" + drv_json_q(name))
+      items.write_string(",\"base\":" + drv_json_q(base))
+      items.write_string(",\"libc\":" + drv_json_q(libc))
+      items.write_string(",\"cross\":" + (base != host || libc.length() > 0).to_string())
+      items.write_string(",\"ready\":" + ready.to_string())
+      items.write_string(",\"driver_source\":" + drv_json_q(source))
+      items.write_string(",\"driver\":" + drv_json_q(driver))
+      items.write_string(",\"driver_version\":" + drv_json_q(version))
+      items.write_string(",\"cc_command\":" + drv_json_str_array(head))
+      items.write_string(",\"rt_cflags\":" + drv_json_str_array(rt_flags))
+      if code.length() > 0 {
+        items.write_string(",\"code\":" + drv_json_q(code) + ",\"error\":" + drv_json_q(msg))
+      }
+      items.write_string("}")
+    } else {
+      io_println(
+        world,
+        (if ready { "ok    " } else { "FAIL  " }) +
+        name +
+        "  driver=" +
+        (if ready && head.length() > 0 { drv_join_char(head, " ") } else { "-" }) +
+        " (" +
+        source +
+        (if version.length() > 0 { ", " + version } else { "" }) +
+        ")",
+      )
+      if !ready {
+        io_println(world, "      error[" + code + "]: " + msg)
+      }
+    }
+    i = i + 1
+  }
+  if as_json {
+    io_println(world, "{\"ok\":" + all_ok.to_string() + ",\"targets\":[" + items.to_string() + "]}")
+  }
+  if all_ok {
+    0
+  } else {
+    1
+  }
+}
+
+///|
+fn drv_json_str_array(xs : Array[String]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("[")
+  let mut i = 0
+  while i < xs.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(drv_json_q(xs[i]))
+    i = i + 1
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+///|
+fn drv_rt_early_probe_key(qbe_target : String) -> String {
+  let sb = StringBuilder()
+  for g in drv_rt_early_probe_cflags(qbe_target) {
+    sb.write_string(drv_join_char(g, " "))
+    sb.write_string(";")
+  }
+  sb.to_string()
+}
