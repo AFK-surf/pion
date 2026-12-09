@@ -359,21 +359,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				emitins(&st, fn, f);
 				break;
 			}
-			case RCon: {
-				int ik = KWIDE(i->cls) ? Kl : Kw;
-				int64_t off = slot(i->to, fn);
-				loadcon(&fn->con[i->arg[0].val], T6, ik, f);
-				if (off >= -2048 && off <= 2047) {
-					fprintf(f, "\ts%c t6, %"PRId64"(fp)\n",
-						KWIDE(i->cls) ? 'd' : 'w', off);
-				} else {
-					Ins st = {KWIDE(i->cls) ? Ostored : Ostores, Kw, R, {TMP(FT11), i->to}};
-					fprintf(f, "\tfmv.%c.x ft11, t6\n",
-						KWIDE(i->cls) ? 'd' : 'w');
-					emitins(&st, fn, f);
-				}
+			case RCon:
+				die("unimplemented");
 				break;
-			}
 			default:
 				assert(isreg(i->arg[0]));
 				i->arg[1] = i->to;

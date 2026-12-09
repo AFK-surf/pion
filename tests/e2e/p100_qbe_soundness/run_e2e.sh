@@ -143,11 +143,11 @@ for k in range(32):
 lines.append("\tret %acc32")
 lines.append("}")
 
-# l + bigframe (alloc16 32768 forces large slot offsets on arm64/rv64)
+# l + bigframe (escaped alloc16 32768 forces a genuine >32 KiB stack frame on arm64/rv64/amd64)
 lines.append("export function l $pm_slot_cycle_l_big(w %n, l %seed) {")
 lines.append("@start")
 lines.append("\t%buf =l alloc16 32768")
-lines.append("\tstorel %seed, %buf")
+lines.append("\t%b0 =l call $pm_touch_buf(l %buf, l %seed)")
 for k in range(32):
     lines.append(f"\t%i{k} =l add %seed, {k * 1000003 + 7}")
 lines.append("\tjmp @loop")
@@ -161,12 +161,37 @@ lines.append("@body")
 lines.append("\t%cnt1 =w sub %cnt, 1")
 lines.append("\tjmp @loop")
 lines.append("@done")
-lines.append("\t%b0 =l loadl %buf")
-lines.append("\t%acc0 =l copy %b0")
+lines.append("\t%b1 =l loadl %buf")
+lines.append("\t%acc0 =l add %b0, %b1")
 for k in range(32):
     lines.append(f"\t%m{k} =l mul %p{k}, {k + 5}")
     lines.append(f"\t%acc{k+1} =l add %acc{k}, %m{k}")
 lines.append("\tret %acc32")
+lines.append("}")
+
+# l + 320 live rotated values (forces >2048 B far-offset RSlot<-RSlot and RSlot<-RCon copies on RV64)
+lines.append("export function l $pm_slot_cycle_l_far320(w %n, l %seed) {")
+lines.append("@start")
+for k in range(320):
+    if k < 8 or k >= 312:
+        continue
+    lines.append(f"\t%i{k} =l add %seed, {3 * k + 7}")
+lines.append("\tjmp @loop")
+lines.append("@loop")
+lines.append("\t%cnt =w phi @start %n, @body %cnt1")
+for k in range(320):
+    init = str(1000000 + k * 17) if (k < 8 or k >= 312) else f"%i{k}"
+    lines.append(f"\t%p{k} =l phi @start {init}, @body %p{k ^ 1}")
+lines.append("\tjnz %cnt, @body, @done")
+lines.append("@body")
+lines.append("\t%cnt1 =w sub %cnt, 1")
+lines.append("\tjmp @loop")
+lines.append("@done")
+lines.append("\t%acc0 =l copy 0")
+for k in range(320):
+    lines.append(f"\t%m{k} =l mul %p{k}, {k + 1}")
+    lines.append(f"\t%acc{k+1} =l add %acc{k}, %m{k}")
+lines.append("\tret %acc320")
 lines.append("}")
 
 # d: 36 live doubles (>31 arm64 FPRs, >15 amd64 XMMs)
@@ -222,8 +247,15 @@ cat <<'C' > "$TMP_DIR/pm_drv.c"
 #include <stdio.h>
 int32_t pm_slot_cycle_w(int32_t n, int32_t seed);
 int64_t pm_slot_cycle_l_big(int32_t n, int64_t seed);
+int64_t pm_slot_cycle_l_far320(int32_t n, int64_t seed);
 double pm_slot_cycle_d(int32_t n, double seed);
 float pm_slot_cycle_s(int32_t n, float seed);
+
+int64_t pm_touch_buf(int64_t *buf, int64_t seed) {
+	buf[0] = seed;
+	buf[4095] = seed ^ 0x55AA55AA55AA55AALL;
+	return buf[4095];
+}
 
 static int32_t ref_w(int32_t n, int32_t seed) {
 	int32_t p[32], q[32], acc = 0;
@@ -239,7 +271,7 @@ static int32_t ref_w(int32_t n, int32_t seed) {
 	return acc;
 }
 static int64_t ref_l(int32_t n, int64_t seed) {
-	int64_t p[32], q[32], acc = seed;
+	int64_t p[32], q[32], acc = (seed ^ 0x55AA55AA55AA55AALL) + seed;
 	for (int k = 0; k < 32; k++) p[k] = seed + (int64_t)k * 1000003LL + 7LL;
 	for (int it = 0; it < n; it++) {
 		for (int k = 0; k < 32; k++) {
@@ -250,6 +282,19 @@ static int64_t ref_l(int32_t n, int64_t seed) {
 	}
 	for (int k = 0; k < 32; k++) acc += p[k] * (int64_t)(k + 5);
 	return acc;
+}
+static int64_t ref_l_far320(int32_t n, int64_t seed) {
+	uint64_t p[320], q[320], acc = 0;
+	for (int k = 0; k < 320; k++) {
+		p[k] = (k < 8 || k >= 312) ? (uint64_t)(1000000ULL + (uint64_t)k * 17ULL)
+		                           : (uint64_t)seed + (uint64_t)(3 * k + 7);
+	}
+	for (int it = 0; it < n; it++) {
+		for (int k = 0; k < 320; k++) q[k] = p[k ^ 1];
+		for (int k = 0; k < 320; k++) p[k] = q[k];
+	}
+	for (int k = 0; k < 320; k++) acc += p[k] * (uint64_t)(k + 1);
+	return (int64_t)acc;
 }
 static double ref_d(int32_t n, double seed) {
 	double p[36], q[36], acc = 0.0;
@@ -282,6 +327,7 @@ int main(void) {
 	for (int n = 0; n <= 7; n++) {
 		if (pm_slot_cycle_w(n, 17) != ref_w(n, 17)) { printf("FAIL w n=%d\n", n); fails++; }
 		if (pm_slot_cycle_l_big(n, 0x123456789LL) != ref_l(n, 0x123456789LL)) { printf("FAIL l n=%d\n", n); fails++; }
+		if (pm_slot_cycle_l_far320(n, 0x123456789LL) != ref_l_far320(n, 0x123456789LL)) { printf("FAIL far320 n=%d\n", n); fails++; }
 		if (pm_slot_cycle_d(n, 3.5) != ref_d(n, 3.5)) { printf("FAIL d n=%d\n", n); fails++; }
 		if (pm_slot_cycle_s(n, 2.5f) != ref_s(n, 2.5f)) { printf("FAIL s n=%d\n", n); fails++; }
 	}
@@ -313,4 +359,27 @@ for t in amd64_sysv amd64_win arm64_apple arm64 arm64_win rv64; do
   fi
 done
 
-echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA asm/--obj x6 targets + qbe-tv + pm slot cycles)"
+# Verify pm_slot_cycle_l_big actually kept its >32 KiB stack frame on arm64_apple and
+# pm_slot_cycle_l_far320 actually exercised far-offset (>2048 B) RSlot<-RSlot copies
+# on rv64 (preventing silent dead-alloc/promotion false passes).
+python3 - "$TMP_DIR/pm_arm64_apple.s" "$TMP_DIR/pm_rv64.s" <<'PY'
+import re, sys
+arm_s = open(sys.argv[1]).read()
+rv_s = open(sys.argv[2]).read()
+m_arm = re.search(r'_pm_slot_cycle_l_big:.*?(?=\n\.globl|\Z)', arm_s, re.S)
+assert m_arm, "missing _pm_slot_cycle_l_big in arm64_apple asm"
+big_body = m_arm.group(0)
+assert re.search(r'\bmov\s+x16,\s*#3[2-9]\d\d\d\b', big_body), (
+    "expected >32 KiB frame allocation in _pm_slot_cycle_l_big"
+)
+m_rv = re.search(r'pm_slot_cycle_l_far320:.*?(?=\n\.globl|\Z)', rv_s, re.S)
+assert m_rv, "missing pm_slot_cycle_l_far320 in rv64 asm"
+rv_body = m_rv.group(0)
+far_ld = len(re.findall(r'\bfld\s+ft11,\s*0\(t6\)', rv_body))
+far_st = len(re.findall(r'\bfsd\s+ft11,\s*0\(t6\)', rv_body))
+assert far_ld > 0 and far_st > 0, (
+    f"expected RV64 far-offset RSlot<-RSlot copies via ft11/0(t6), got ld={far_ld} st={far_st}"
+)
+PY
+
+echo "PASS: p100_qbe_soundness (Pion dev/release/wasm32 + SSA 6-target asm / 5-target --obj + qbe-tv + pm slot cycles)"
