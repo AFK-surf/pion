@@ -252,6 +252,15 @@ mkdir -p "$WORK"
     echo "FAIL: packaged pionc build --target wasm32 produced no output" >&2
     exit 1
   fi
+
+  # The archive's share/pion/std resolves `{ std = true }` (json + os, with os's csrc).
+  cd "$WORK"
+  pionc init --template cli democli >/dev/null
+  CLI_VER=$(pionc run democli -- --version --json | tr -d '\r')
+  if [ "$CLI_VER" != '{"version":"0.1.0"}' ]; then
+    echo "FAIL: packaged pionc init --template cli did not run against share/pion/std: $CLI_VER" >&2
+    exit 1
+  fi
 )
 
 echo "Packaged and self-checked: $ARCHIVE"
