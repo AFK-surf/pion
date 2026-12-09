@@ -37,6 +37,8 @@ pub fn main(world : World) -> Int {
   let rows : Mutex[Array[Inner]] = Mutex::new([])
   let count : Mutex[Int] = Mutex::new(0)
   let text : Mutex[String] = Mutex::new("")
+  let raced : Mutex[String] = Mutex::new("mx_init_payload")
+  let raced_reads = AtomicInt::new(0)
   let workers = 6
   let iters = 1500
   scope(world, fn(s : Scope) -> Unit {
@@ -47,6 +49,23 @@ pub fn main(world : World) -> Int {
         let mut i = 0
         while i < iters {
           let key = "k" + (i % 7).to_string()
+          // Standalone unlocked `m.set(...)` racing with zero-RC `with_lock` readers
+          // and in-lock `m.set(...)` (regression for unlocked set UAF/double-free).
+          if id % 3 == 0 {
+            raced.set("mx_set_" + id.to_string() + "_" + i.to_string())
+          } else if id % 3 == 1 {
+            let n = raced.with_lock(fn(rs : String) -> Int { rs.length() })
+            if n >= 7 {
+              let _ = raced_reads.fetch_add(1)
+            }
+          } else {
+            let cur = raced.lock()
+            if cur.length() >= 7 {
+              raced.set("mx_lk_" + id.to_string() + "_" + i.to_string())
+              let _ = raced_reads.fetch_add(1)
+            }
+            raced.unlock()
+          }
           // Field writes of a frozen struct: scalars, Strings, nested structs, containers.
           m.with_lock(fn(v : Stats) -> Unit {
             v.hits = v.hits + 1L
@@ -102,16 +121,17 @@ pub fn main(world : World) -> Int {
   let nrows = rows.with_lock(fn(rs : Array[Inner]) -> Int { rs.length() })
   let c = count.with_lock(fn(x : Int) -> Int { x })
   let tl = text.with_lock(fn(t : String) -> Int { t.length() })
+  let rr = raced_reads.load()
   io_println(
     world,
     "MX hits=" + hits.to_string() + " log=" + nlog.to_string() + " tags=" + ntags.to_string() + " total=" +
     total.to_string() + " last_ok=" + last_ok.to_string() + " rows=" + nrows.to_string() + " count=" +
-    c.to_string() + " text=" + tl.to_string(),
+    c.to_string() + " text=" + tl.to_string() + " raced=" + rr.to_string(),
   )
   0
 }
 EOF
-EXPECT="MX hits=18000 log=180 tags=180 total=9000 last_ok=true rows=32 count=99000 text=90"
+EXPECT="MX hits=18000 log=180 tags=180 total=9000 last_ok=true rows=32 count=99000 text=90 raced=6000"
 
 check_out() {
   if [ "$2" != "$EXPECT" ]; then
@@ -140,6 +160,31 @@ for KIND in address thread; do
     check_out "$KIND" "$("$TMP_DIR/mx_$KIND")"
   else
     echo "NOTE: cc -fsanitize=$KIND unavailable; skipping"
+  fi
+done
+
+# Unowned `m.unlock()` and `m.unlock(v)` must trap fail-closed on native and Wasm32.
+for CASE in unlock_bare unlock_val; do
+  if [ "$CASE" = "unlock_bare" ]; then
+    CALL="m.unlock()"
+  else
+    CALL="m.unlock(99)"
+  fi
+  cat > "$TMP_DIR/$CASE.pion" <<EOF
+pub fn main() -> Int {
+  let m : Mutex[Int] = Mutex::new(1)
+  $CALL
+  0
+}
+EOF
+  PION_CACHE_DIR="$CAS_DIR/trap" "$PIONC" build --release -o "$TMP_DIR/${CASE}_bin" "$TMP_DIR/$CASE.pion"
+  TRC=0
+  "$TMP_DIR/${CASE}_bin" >/dev/null 2>&1 || TRC=$?
+  [ "$TRC" -ne 0 ] || { echo "FAIL: native $CASE must trap on unowned unlock" >&2; exit 1; }
+  if command -v node >/dev/null 2>&1; then
+    WRC=0
+    PION_CACHE_DIR="$CAS_DIR/trap_w" "$PIONC" run --target wasm32 "$TMP_DIR/$CASE.pion" >/dev/null 2>&1 || WRC=$?
+    [ "$WRC" -ne 0 ] || { echo "FAIL: wasm32 $CASE must trap on unowned unlock" >&2; exit 1; }
   fi
 done
 

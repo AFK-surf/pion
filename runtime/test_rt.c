@@ -1834,6 +1834,92 @@ static void test_mt_mutex_deep_containers(void) {
            ", Mutex[Map[String, Array[String]]] total=%" PRId64 ")\n", n, total);
 }
 
+typedef struct {
+    void *mu;
+    int role; /* 0 = unlocked set, 1 = lock+read+unlock, 2 = lock+set+unlock */
+    _Atomic int64_t reads_ok;
+} MutexSetRaceEnv;
+
+static void mutex_set_race_drop(void *p) {
+    MutexSetRaceEnv *e = (MutexSetRaceEnv *)p;
+    if (e->mu) pion_rc_dec(e->mu);
+}
+
+static void mutex_set_race_worker(void *arg) {
+    MutexSetRaceEnv *e = (MutexSetRaceEnv *)arg;
+    PION_STATIC_STRING_DEF(kPref, "mx_race_val_");
+    for (int i = 0; i < 4000; i++) {
+        if (e->role == 0) {
+            /* Standalone unlocked pion_mutex_set: MUST acquire mu internally so
+             * concurrent readers holding mu never observe a freed old string. */
+            void *num = pion_int_to_str(i);
+            void *s = pion_str_concat(kPref, num);
+            pion_rc_dec(num);
+            pion_mutex_set(e->mu, (int64_t)(uintptr_t)s);
+            pion_rc_dec(s);
+        } else if (e->role == 1) {
+            /* Reader borrowing m->val directly under the lock (no extra RC inc,
+             * mirroring inlined Mutex::with_lock). */
+            void *s = (void *)(uintptr_t)pion_mutex_lock(e->mu);
+            int64_t len = pion_str_len(s);
+            int32_t b0 = pion_str_byte_at(s, 0);
+            assert(len >= 12 && b0 == 'm');
+            pion_mutex_unlock(e->mu);
+            atomic_fetch_add_explicit(&e->reads_ok, 1, memory_order_relaxed);
+        } else {
+            /* In-lock pion_mutex_set: MUST NOT deadlock and MUST keep lock owned
+             * until pion_mutex_unlock. */
+            void *num = pion_int_to_str(100000 + i);
+            void *s = pion_str_concat(kPref, num);
+            pion_rc_dec(num);
+            void *cur = (void *)(uintptr_t)pion_mutex_lock(e->mu);
+            assert(pion_str_len(cur) >= 12);
+            pion_mutex_set(e->mu, (int64_t)(uintptr_t)s);
+            pion_mutex_unlock(e->mu);
+            pion_rc_dec(s);
+        }
+    }
+}
+
+static void test_mt_mutex_set_owner_safety(void) {
+    PION_STATIC_STRING_DEF(kInit, "mx_race_val_init");
+    void *mu = pion_mutex_new((int64_t)(uintptr_t)kInit, 1);
+    /* Single-threaded standalone set (before MT) + in-lock set */
+    void *s0 = pion_str_from_cstr("mx_race_val_0", 13);
+    pion_mutex_set(mu, (int64_t)(uintptr_t)s0);
+    pion_rc_dec(s0);
+    void *got0 = (void *)(uintptr_t)pion_mutex_lock(mu);
+    assert(pion_str_len(got0) == 13);
+    void *s1 = pion_str_from_cstr("mx_race_val_1", 13);
+    pion_mutex_set(mu, (int64_t)(uintptr_t)s1);
+    pion_rc_dec(s1);
+    pion_mutex_unlock(mu);
+
+    MutexSetRaceEnv *envs[6];
+    void *sc = pion_scope_begin();
+    for (int t = 0; t < 6; t++) {
+        envs[t] = (MutexSetRaceEnv *)pion_alloc(
+            (uint32_t)sizeof(MutexSetRaceEnv), PION_TAG_STRUCT, mutex_set_race_drop);
+        pion_rc_inc(mu);
+        envs[t]->mu = mu;
+        envs[t]->role = t % 3;
+        atomic_store_explicit(&envs[t]->reads_ok, 0, memory_order_relaxed);
+        pion_scope_spawn(sc, mutex_set_race_worker, envs[t]);
+    }
+    pion_scope_end(sc);
+    int64_t reads = 0;
+    for (int t = 0; t < 6; t++) {
+        reads += atomic_load_explicit(&envs[t]->reads_ok, memory_order_relaxed);
+        pion_rc_dec(envs[t]);
+    }
+    assert(reads == 8000);
+    void *fin = (void *)(uintptr_t)pion_mutex_lock(mu);
+    assert(pion_str_len(fin) >= 12);
+    pion_mutex_unlock(mu);
+    pion_rc_dec(mu);
+    printf("[PASS] mt_mutex_set_owner_safety (6 threads x 4000 ops, reads=%" PRId64 ")\n", reads);
+}
+
 static void test_str_to_double(void) {
     int32_t ok = 7;
     PION_STATIC_STRING_DEF(kD1, "3.25");
@@ -8404,6 +8490,7 @@ int main(int argc, char **argv) {
     test_mt_channel_handoff_stress();
     test_mt_mutex_and_atomic();
     test_mt_mutex_deep_containers();
+    test_mt_mutex_set_owner_safety();
     test_mt_nested_scope();
     test_mt_spawn_stack_8mib();
     test_fs_lock_blocking();

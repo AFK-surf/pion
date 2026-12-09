@@ -1044,16 +1044,20 @@ export function createPionRuntime(opts = {}) {
   function pion_mutex_new(initVal, valIsObj) {
     const o = pion_alloc(16, TAG_MUTEX, 0n), p = pNum(o);
     if (valIsObj && initVal !== 0n) pion_rc_inc(initVal); sync();
-    s64(p, initVal); s32(p + 8, valIsObj | 0); return o;
+    s64(p, initVal); s32(p + 8, valIsObj | 0); s32(p + 12, 0); return o;
   }
-  const pion_mutex_lock = (m) => (sync(), g64(pNum(m)));
+  const pion_mutex_lock = (m) => { const p = pNum(m); sync(); s32(p + 12, 1); return g64(p); };
   function pion_mutex_set(m, newVal) {
     const p = pNum(m); sync(); const isObj = g32(p + 8), old = g64(p);
     if (isObj && newVal !== 0n) pion_rc_inc(newVal); sync();
     s64(p, newVal); if (isObj && old !== 0n) pion_rc_dec(old);
   }
-  const pion_mutex_set_and_unlock = (m, v) => pion_mutex_set(m, v);
-  const pion_mutex_unlock = (_m) => {};
+  const pion_mutex_unlock = (m) => {
+    const p = pNum(m); sync();
+    if (!g32(p + 12)) throw new Error("pion panic: mutex unlock called without holding lock");
+    s32(p + 12, 0);
+  };
+  const pion_mutex_set_and_unlock = (m, v) => { pion_mutex_unlock(m); pion_mutex_set(m, v); };
   function pion_atomic_new(initVal) { const o = pion_alloc(8, TAG_ATOMIC, 0n); sync(); s64(pNum(o), initVal); return o; }
   const pion_atomic_load = (a) => (sync(), g64(pNum(a)));
   const pion_atomic_store = (a, v) => { sync(); s64(pNum(a), v); };
