@@ -569,9 +569,30 @@ fn pir_const_sym(g : QbeGen, key : String) -> Option[(String, String, String)] {
 }
 
 ///|
-fn pir_tl_get_sym(g : QbeGen, key : String) -> String {
+/// `#thread_local` read: the getter's borrowed value of the calling thread. Its
+/// slot keeps the value for the thread's lifetime (released at thread exit,
+/// after every Pion frame returned) and never rebinds, so a read already made
+/// earlier in an enclosing statement sequence (which dominates this point: lazy
+/// init and the reentry check already ran) is reused instead of calling again.
+fn pir_tl_read(pe : PirEmit, key : String, ty : Ty) -> String {
+  let g = pe.g
+  let mut i = 0
+  while i < g.tl_regs.length() {
+    if g.tl_regs[i].0 == key { return g.tl_regs[i].1 }
+    i = i + 1
+  }
+  pir_clear_oob_cache(pe) // the first read may run the initializer
   let qp = split_qual_name(slice_str(key, 6, key.length()))
-  (if qp.prefix == g.tc.pkg_name { qbe_local_tl_sym(g, qp.name) } else { qbe_ext_tl_sym(qp.prefix, qp.name) }) + "_get"
+  let sym = if qp.prefix == g.tc.pkg_name { qbe_local_tl_sym(g, qp.name) } else { qbe_ext_tl_sym(qp.prefix, qp.name) }
+  let r = qbe_tmp(g)
+  qbe_emit(g, r + " =" + qbe_abi_ty(ty) + " call " + sym + "_borrow()")
+  g.tl_regs.push((key, r))
+  r
+}
+
+///|
+fn pir_tl_trunc(g : QbeGen, mark : Int) -> Unit {
+  while g.tl_regs.length() > mark { let _ = g.tl_regs.pop() }
 }
 
 ///|
@@ -5667,10 +5688,12 @@ fn pir_emit_block_into_tuple_slots(
         if !pir_stmts_mention_upto(blk.stmts, n - 1, inner_tmp) {
           let flat_cleanup : Array[String] = []
           let eph_cleanup : Array[String] = []
+          let tl_mark = g.tl_regs.length()
           let _ = pir_emit_stmts_seq(pe, blk.stmts, blk.tail, flat_cleanup, eph_cleanup, emit_limit=n - 1)
           if !g.block_term {
             pir_emit_if_into_tuple_slots(pe, c2, tb2, eb2, etys, elem_slots)
           }
+          pir_tl_trunc(g, tl_mark)
           pir_end_block_borrows(pe, None, flat_cleanup, eph_cleanup, false)
           pir_clear_oob_cache(pe)
           pir_pop_rc_scope_skip(pe, [])
@@ -6088,9 +6111,11 @@ fn pir_emit_stmts_seq(
   let mention_cache : Array[Map[String, Int]] = []
   let mut borrow_vis : Option[Array[String]] = None
   let mut borrow_st : Option[Array[Int]] = None
+  let tl_mark = g.tl_regs.length() // `#thread_local` reads reused only in this sequence
   let mut i = 0
   while i < limit {
     if g.block_term {
+      pir_tl_trunc(g, tl_mark)
       return None
     }
     // Fusion 1: zero-box `sret` tuple call immediately destructured by `LSLetTuple`,
@@ -6165,6 +6190,7 @@ fn pir_emit_stmts_seq(
                     Some(te) if pir_collect_field_uses_expr(te, tmp, None, []) => {
                       let arr_temps : Array[(String, Ty)] = []
                       pe.flat_elem_ptrs.set(tmp, pir_emit_flat_arr_ep(pe, args, flat_ty, stride, arr_temps))
+                      pir_tl_trunc(g, tl_mark)
                       return Some((tmp, arr_temps))
                     }
                     _ => ()
@@ -6331,6 +6357,7 @@ fn pir_emit_stmts_seq(
     }
     i = i + 1
   }
+  if emit_limit < 0 { pir_tl_trunc(g, tl_mark) } // a prefix: the caller emits the rest, then truncates
   None
 }
 
@@ -6825,10 +6852,14 @@ fn pir_emit_stmt(pe : PirEmit, s : LStmt) -> Unit {
           pir_clear_oob_cache(pe)
           pir_emit_closure_call(pe, ce, args, ty)
         }
-        CConst(key) => { // `#thread_local` read: the getter returns an owned +1 value.
-          pir_clear_oob_cache(pe)
-          let r = qbe_tmp(g)
-          qbe_emit(g, r + " =" + qbe_abi_ty(ty) + " call " + pir_tl_get_sym(g, key) + "()")
+        CConst(key) => { // `#thread_local` read (borrowed, see `pir_tl_read`)
+          let r = pir_tl_read(pe, key, ty)
+          if dest.length() == 0 { return }
+          if !is_assign && !pe.mut_vars.contains(dest) && !g.boxed_mut_vars.contains(dest) {
+            pir_bind_var(pe, dest, ty, r) // a borrow: never released by this frame
+            return
+          }
+          if pir_needs_rc(g, ty) { qbe_rc_inc(g, r, ty) } // an owning `mut` binding
           qval(r, ty)
         }
         _ => panic("pir internal error: unsupported callee outside pilot subset")

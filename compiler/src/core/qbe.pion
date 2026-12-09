@@ -199,6 +199,10 @@ pub struct QbeGen {
   mut inline_ret_ty : Ty
   mut cur_file_idx : Int
   mut immortal_regs : Map[String, Bool]
+  /// `#thread_local` getter results of the function being emitted, keyed by
+  /// `const:` key; only entries of enclosing statement sequences (which
+  /// dominate the current point) are live (`pir_tl_read`).
+  mut tl_regs : Array[(String, String)]
   mut sret_res_pool : Array[(String, Int, Int)]
   mut cur_lbl : String
   mut w_to_l_ext : Map[String, String]
@@ -5109,12 +5113,14 @@ fn qbe_ext_tl_sym(canon_pkg : String, name : String) -> String {
 
 ///|
 /// `#thread_local let NAME` (SPEC.md §3.2): `<sym>_init` returns the owned
-/// initial value as `l` bits; `<sym>_get` returns a +1 value of the calling
-/// thread. Native keeps the per-thread slot in the runtime (`pion_tl_get`, which
-/// lazily inits, traps on recursive init and drops objects at thread exit);
+/// initial value as `l` bits; `<sym>_borrow` returns the calling thread's value
+/// borrowed from its slot (`pir_tl_read`; a distinct name from the former +1
+/// `<sym>_get`, so objects built for the two contracts never link together). Native keeps the per-thread slot in
+/// the runtime (`pion_tl_get`, which lazily inits, traps on recursive init and
+/// drops objects at thread exit);
 /// single-threaded Wasm32 keeps one static slot with the same lazy init and
 /// recursive-init panic (no new imports).
-fn qbe_emit_tl_decls(g : QbeGen, tc : TypeChecker, tl_decls : Array[ConstDecl], out : StringBuilder, export_get : Bool) -> Unit {
+fn qbe_emit_tl_decls(g : QbeGen, tc : TypeChecker, tl_decls : Array[ConstDecl], out : StringBuilder, export_borrow : Bool) -> Unit {
   let mut i = 0
   while i < tl_decls.length() {
     let cd = tl_decls[i]
@@ -5132,14 +5138,13 @@ fn qbe_emit_tl_decls(g : QbeGen, tc : TypeChecker, tl_decls : Array[ConstDecl], 
     out.write_builder(g.fn_body)
     out.write_string("}\n\n")
     let abi = qbe_abi_ty(cty)
-    let inc = if qbe_is_obj_ty(g, cty) { "    call $pion_rc_inc(l %v)\n" } else { "" }
     if g.target_wasm {
       out.write_string("data " + sym + "_state = align 4 { w 0 }\ndata " + sym + "_val = align 8 { z 8 }\n")
     }
-    if export_get {
+    if export_borrow {
       out.write_string("export ")
     }
-    out.write_string("function " + abi + " " + sym + "_get() {\n@start\n")
+    out.write_string("function " + abi + " " + sym + "_borrow() {\n@start\n")
     if g.target_wasm {
       let msg_id = qbe_intern_cstring(g, "#thread_local reentry")
       let file_id = qbe_intern_cstring(g, cd.span.file)
@@ -5148,9 +5153,8 @@ fn qbe_emit_tl_decls(g : QbeGen, tc : TypeChecker, tl_decls : Array[ConstDecl], 
       out.write_string("@do_init\n    storew 1, " + sym + "_state\n    %iv =l call " + sym + "_init()\n    storel %iv, " + sym + "_val\n    storew 2, " + sym + "_state\n    jmp @ready\n")
       out.write_string("@ready\n    %v =l loadl " + sym + "_val\n")
     } else {
-      out.write_string("    %v =l call $pion_tl_get(l " + sym + "_slot, l " + sym + "_init, w " + (if inc.length() > 0 { "1" } else { "0" }) + ")\n")
+      out.write_string("    %v =l call $pion_tl_get(l " + sym + "_slot, l " + sym + "_init, w " + (if qbe_is_obj_ty(g, cty) { "1" } else { "0" }) + ")\n")
     }
-    out.write_string(inc)
     if abi == "w" || abi == "s" {
       out.write_string("    %w =w copy %v\n")
     }
@@ -10573,6 +10577,7 @@ fn qbe_new_for_target_name(
     inline_ret_ty: TUnit,
     cur_file_idx: -1,
     immortal_regs: Map([]),
+    tl_regs: [],
     sret_res_pool: [],
     cur_lbl: "@start",
     w_to_l_ext: Map([]),
@@ -10879,6 +10884,7 @@ fn qbe_begin_fn_counters(g : QbeGen, fn_sym : String) -> Unit {
   g.next_lbl = 0
   g.cur_fn_clo_tag = qbe_fn_hash8(fn_sym)
   g.cur_fn_clo_idx = 0
+  g.tl_regs = []
   if g.prof_sites {
     g.cur_prof_fn = if fn_sym.length() > 0 && fn_sym.code_unit_at(0) == 36 {
       slice_str(fn_sym, 1, fn_sym.length())
