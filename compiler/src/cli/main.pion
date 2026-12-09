@@ -14975,6 +14975,27 @@ fn drv_cstub_publish_one(
     }
   }
   if base_key.length() == 0 {
+    if out_inputs_incomplete.length() > 0 {
+      let mut sdi = 0
+      while sdi < search_dirs.length() {
+        let sd = search_dirs[sdi]
+        if sd.length() > 0 &&
+          !drv_starts_with(sd, "/usr/") &&
+          !drv_starts_with(sd, "/Library/") &&
+          !drv_starts_with(sd, "/Applications/") {
+          let entries = fs_list_dir(world, sd)
+          let mut ei = 0
+          while ei < entries.length() {
+            if drv_ends_with(drv_ascii_lower(entries[ei]), ".gch") {
+              out_consumed.push(drv_join_path(sd, entries[ei]))
+              out_inputs_incomplete[0] = true
+            }
+            ei = ei + 1
+          }
+        }
+        sdi = sdi + 1
+      }
+    }
     let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
       Some(h) => h
       None => drv_tmp_tag(world, obj_tmp)
@@ -29988,9 +30009,35 @@ fn drv_canon_path_eq(a : String, b : String) -> Bool {
 }
 
 ///|
+fn drv_cc_flags_have_ext_input(flags : Array[String]) -> Bool {
+  let mut i = 0
+  while i < flags.length() {
+    let raw = flags[i]
+    if drv_starts_with(raw, "@") {
+      return true
+    }
+    let fl = drv_ascii_lower(raw)
+    if drv_starts_with(fl, "-specs") ||
+      drv_starts_with(fl, "--specs") ||
+      drv_starts_with(fl, "--config") ||
+      drv_starts_with(fl, "/clang:@") ||
+      fl == "-include-pch" ||
+      drv_starts_with(fl, "-include-pch=") ||
+      drv_starts_with(fl, "/yu") ||
+      drv_starts_with(fl, "/fp") ||
+      drv_starts_with(fl, "/fi") {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
+///|
 fn drv_collect_link_spec_inputs(
   pkg_dir : String,
   spec : LinkSpec,
+  os : String,
   out : Array[String],
 ) -> Unit {
   let mut i = 0
@@ -30008,6 +30055,27 @@ fn drv_collect_link_spec_inputs(
     out.push(drv_resolve_pkg_path(pkg_dir, spec.rc_sources[i]))
     i = i + 1
   }
+  i = 0
+  while i < spec.cc_flags.length() {
+    let fl = spec.cc_flags[i]
+    if drv_starts_with(fl, "@") && fl.length() > 1 {
+      out.push(drv_resolve_pkg_path(pkg_dir, slice_str(fl, 1, fl.length())))
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < spec.flags.length() {
+    let fl = spec.flags[i]
+    if drv_starts_with(fl, "@") && fl.length() > 1 {
+      out.push(drv_resolve_pkg_path(pkg_dir, slice_str(fl, 1, fl.length())))
+    }
+    i = i + 1
+  }
+  let push_if_exists = fn(cand : String) -> Unit {
+    if drv_lstat_kind(cand) != 0 {
+      out.push(cand)
+    }
+  }
   let mut spi = 0
   while spi < spec.search_paths.length() {
     let sp = drv_resolve_pkg_path(pkg_dir, spec.search_paths[spi])
@@ -30015,14 +30083,21 @@ fn drv_collect_link_spec_inputs(
     while li < spec.libs.length() {
       let lb = spec.libs[li]
       if drv_starts_with(lb, ":") && lb.length() > 1 {
-        out.push(drv_join_path(sp, slice_str(lb, 1, lb.length())))
+        push_if_exists(drv_join_path(sp, slice_str(lb, 1, lb.length())))
       } else if lb.length() > 0 {
-        out.push(drv_join_path(sp, "lib" + lb + ".a"))
-        out.push(drv_join_path(sp, "lib" + lb + ".so"))
-        out.push(drv_join_path(sp, "lib" + lb + ".dylib"))
-        out.push(drv_join_path(sp, "lib" + lb + ".tbd"))
-        out.push(drv_join_path(sp, lb + ".lib"))
-        out.push(drv_join_path(sp, "lib" + lb + ".lib"))
+        if os == "windows" {
+          push_if_exists(drv_join_path(sp, lb + ".lib"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".lib"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".a"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".dll.a"))
+        } else if os == "macos" || os == "ios" {
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".a"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".dylib"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".tbd"))
+        } else {
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".a"))
+          push_if_exists(drv_join_path(sp, "lib" + lb + ".so"))
+        }
       }
       li = li + 1
     }
@@ -30050,10 +30125,10 @@ fn drv_collect_node_link_inputs(
   } else {
     node.link_linux
   }
-  drv_collect_link_spec_inputs(node.dir, node.link_common, out)
-  drv_collect_link_spec_inputs(node.dir, plat, out)
+  drv_collect_link_spec_inputs(node.dir, node.link_common, os, out)
+  drv_collect_link_spec_inputs(node.dir, plat, os, out)
   match node.link_targets.get(active_target) {
-    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, out)
+    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, os, out)
     None => ()
   }
   let plat_test = if os == "macos" {
@@ -30069,10 +30144,10 @@ fn drv_collect_node_link_inputs(
   } else {
     node.link_test_linux
   }
-  drv_collect_link_spec_inputs(node.dir, node.link_test_common, out)
-  drv_collect_link_spec_inputs(node.dir, plat_test, out)
+  drv_collect_link_spec_inputs(node.dir, node.link_test_common, os, out)
+  drv_collect_link_spec_inputs(node.dir, plat_test, os, out)
   match node.link_test_targets.get(active_target) {
-    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, out)
+    Some(tspec) => drv_collect_link_spec_inputs(node.dir, tspec, os, out)
     None => ()
   }
 }
@@ -30122,7 +30197,10 @@ fn drv_check_test_norun_out_overlap(
     }
     i = i + 1
   }
-  if inputs_incomplete && (drv_lstat_kind(dst) != 0 || drv_lstat_kind(out_bin_arg) != 0) {
+  if (drv_lstat_kind(dst) != 0 || drv_lstat_kind(out_bin_arg) != 0) &&
+    (inputs_incomplete ||
+      drv_ends_with(drv_ascii_lower(dst), ".gch") ||
+      drv_lstat_kind(dst + ".gch") != 0) {
     return Err(
       "refusing to overwrite existing output path `" +
       out_bin_arg +
@@ -32952,6 +33030,9 @@ fn drv_compile_ws_c_sources_parallel(
           None => ()
         }
         if base_c_sources.length() > 0 {
+          if out_inputs_incomplete.length() > 0 && drv_cc_flags_have_ext_input(user_cc_flags) {
+            out_inputs_incomplete[0] = true
+          }
           let cstub_objs : Array[String] = []
           let cstub_keys : Array[String] = []
           match drv_cstub_queue_group(
@@ -33025,6 +33106,9 @@ fn drv_compile_ws_c_sources_parallel(
                 user_has_opt,
               )
             None => ()
+          }
+          if out_inputs_incomplete.length() > 0 && drv_cc_flags_have_ext_input(user_cc_flags) {
+            out_inputs_incomplete[0] = true
           }
           let tcstub_objs : Array[String] = []
           let tcstub_keys : Array[String] = []
@@ -35640,7 +35724,8 @@ fn drv_run_tests_cmd(
     ti = ti + 1
   }
   let single_link_opts = drv_link_opts_from_libs(cli_libs)
-  let single_inputs_incomplete = false
+  let single_inputs_incomplete = !drv_target_is_wasm(active_target) &&
+    !drv_bin_cache_eligible(world, active_target, single_link_opts)
   if no_run && out_bin_arg.length() > 0 {
     match drv_check_test_norun_out_overlap(
       world,

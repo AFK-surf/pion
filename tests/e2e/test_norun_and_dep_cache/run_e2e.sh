@@ -1742,6 +1742,13 @@ EOF
   printf '%s\n' "-DASSET_VALUE=7" > "$RSP_FILE"
   PION_CACHE_DIR="$CAS_RSP" "$PIONC" test --no-run --json -o "$TMP/rsp_v1" "$RSP_PKG" > "$TMP/rsp_v1.json"
   "$TMP/rsp_v1" 0
+  # R18-1a: `-o` pointing to `@flags.rsp` must be refused without overwriting the response file.
+  cp "$RSP_FILE" "$TMP/rsp_file.orig"
+  if PION_CACHE_DIR="$CAS_RSP" "$PIONC" test --no-run --json -o "$RSP_FILE" "$RSP_PKG" > "$TMP/rsp_overlap.json" 2>&1; then
+    echo "FAIL: test --no-run -o unexpectedly overwrote @flags.rsp" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/rsp_file.orig" "$RSP_FILE"
   printf '%s\n' "-DASSET_VALUE=8" > "$RSP_FILE"
   PION_CACHE_DIR="$CAS_RSP" "$PIONC" test --no-run --json -o "$TMP/rsp_v2" "$RSP_PKG" > "$TMP/rsp_v2.json"
   if "$TMP/rsp_v2" 0 > /dev/null 2>&1; then
@@ -1819,7 +1826,9 @@ if "$TMP/hasinc_out" 0 > /dev/null 2>&1; then
   exit 1
 fi
 
-# R17-2: GCC auto-loaded `config.h.gch` rebuilt 7 -> 8 must never serve a stale binary.
+# R17-2 + R18-1b + R18-4: GCC auto-loaded `config.h.gch` (with `#include "config.h"` first so
+# GCC genuinely loads the PCH, verified via `gcc -H` showing `! ...config.h.gch`) must never
+# serve a stale binary when rebuilt 7 -> 8 and must refuse `-o config.h.gch` untouched.
 if [ "$(uname -s)" = "Linux" ] && command -v gcc >/dev/null 2>&1; then
   GCH_PKG="$TMP/gch_pkg"
   CAS_GCH="$TMP/cas_gch"
@@ -1840,17 +1849,54 @@ extern "C" fn bridge() -> Int = "bridge"
 test "gch_val" { debug_assert(bridge() == 7, "expected 7") }
 EOF
   printf '#include "config-value.h"\n' > "$GCH_PKG/config.h"
-  printf '#include <stdint.h>\n#include "config.h"\nint64_t bridge(void) { return VALUE; }\n' > "$GCH_PKG/bridge.c"
+  printf '#include "config.h"\nlong bridge(void) { return VALUE; }\n' > "$GCH_PKG/bridge.c"
   printf '#define VALUE 7\n' > "$GCH_PKG/config-value.h"
   gcc -x c-header "$GCH_PKG/config.h" -o "$GCH_PKG/config.h.gch"
-  CC=gcc PION_CACHE_DIR="$CAS_GCH" "$PIONC" test --no-run --json -o "$TMP/gch_out" "$GCH_PKG" > "$TMP/gch1.json"
-  "$TMP/gch_out" 0
+  gcc -H -c "$GCH_PKG/bridge.c" -o "$TMP/gch_probe.o" 2> "$TMP/gch_probe.H"
+  grep -qF "! $GCH_PKG/config.h.gch" "$TMP/gch_probe.H"
+  CC=gcc PION_CACHE_DIR="$CAS_GCH" "$PIONC" test --no-run --json -o "$TMP/gch_out_v1" "$GCH_PKG" > "$TMP/gch1.json"
+  "$TMP/gch_out_v1" 0
+  cp "$GCH_PKG/config.h.gch" "$TMP/config.h.gch.orig"
+  if CC=gcc PION_CACHE_DIR="$CAS_GCH" "$PIONC" test --no-run --json -o "$GCH_PKG/config.h.gch" "$GCH_PKG" > "$TMP/gch_overlap.json" 2>&1; then
+    echo "FAIL: test --no-run -o unexpectedly overwrote GCC precompiled header config.h.gch" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/config.h.gch.orig" "$GCH_PKG/config.h.gch"
   printf '#define VALUE 8\n' > "$GCH_PKG/config-value.h"
   gcc -x c-header "$GCH_PKG/config.h" -o "$GCH_PKG/config.h.gch"
-  CC=gcc PION_CACHE_DIR="$CAS_GCH" "$PIONC" test --no-run --json -o "$TMP/gch_out" "$GCH_PKG" > "$TMP/gch2.json"
-  if "$TMP/gch_out" 0 > /dev/null 2>&1; then
+  CC=gcc PION_CACHE_DIR="$CAS_GCH" "$PIONC" test --no-run --json -o "$TMP/gch_out_v2" "$GCH_PKG" > "$TMP/gch2.json"
+  if "$TMP/gch_out_v2" 0 > /dev/null 2>&1; then
     echo "FAIL: warm CAS served stale binary after GCC auto-loaded config.h.gch changed (7 -> 8)" >&2
     exit 1
+  fi
+fi
+
+# R18-2: Bare-file `pionc test --no-run -lfixture` with `LIBRARY_PATH` must refuse overwriting
+# the linked `libfixture.a` archive while still exporting cleanly to a new path.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  BARE_LIB_DIR="$TMP/bare_lib_dir"
+  CAS_BARE_LIB="$TMP/cas_bare_lib"
+  mkdir -p "$BARE_LIB_DIR" "$CAS_BARE_LIB"
+  printf 'extern "C" fn payload_val() -> Int\ntest "bare_lib" { debug_assert(payload_val() == 7, "v7") }\n' > "$BARE_LIB_DIR/suite_test.pion"
+  cp "$TMP/payload7.o" "$BARE_LIB_DIR/member.o"
+  ar rcs "$BARE_LIB_DIR/libfixture.a" "$BARE_LIB_DIR/member.o"
+  LIBRARY_PATH="$BARE_LIB_DIR" PION_CACHE_DIR="$CAS_BARE_LIB" "$PIONC" test --no-run --json -lfixture -o "$TMP/bare_lib_out" "$BARE_LIB_DIR/suite_test.pion" > "$TMP/bare_lib_ok.json"
+  "$TMP/bare_lib_out" 0
+  cp "$BARE_LIB_DIR/libfixture.a" "$TMP/bare_libfixture.a.orig"
+  if LIBRARY_PATH="$BARE_LIB_DIR" PION_CACHE_DIR="$CAS_BARE_LIB" "$PIONC" test --no-run --json -lfixture -o "$BARE_LIB_DIR/libfixture.a" "$BARE_LIB_DIR/suite_test.pion" > "$TMP/bare_lib_err.json" 2>&1; then
+    echo "FAIL: bare-file test --no-run -lfixture -o overwrote linked libfixture.a" >&2
+    exit 1
+  fi
+  cmp -s "$TMP/bare_libfixture.a.orig" "$BARE_LIB_DIR/libfixture.a"
+fi
+
+# R18-3: On Linux/macOS, `[link.test] search_paths=["lib"], libs=["payload"]` must NOT reject
+# creating a NEW output with a non-existent foreign-platform name like `lib/payload.lib`.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  if [ ! -e "$LIB_PKG/lib/payload.lib" ]; then
+    PION_CACHE_DIR="$CAS_LIB" "$PIONC" test --no-run --json -o "$LIB_PKG/lib/payload.lib" "$LIB_PKG" > "$TMP/lib_foreign_new.json"
+    [ -x "$LIB_PKG/lib/payload.lib" ]
+    rm -f "$LIB_PKG/lib/payload.lib"
   fi
 fi
 
