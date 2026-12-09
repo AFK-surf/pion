@@ -1142,6 +1142,27 @@ int32_t pion_cli_create_file_excl(const char *path, const char *data, int64_t le
     return -1;
 }
 
+/* Atomically publish an already-staged file `src_tmp` to `dst` without
+ * replacing any existing entry at `dst`. Returns 0 published, 1 already
+ * exists (leaving `dst` untouched; caller cleans `src_tmp`), -1 IO error. */
+int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
+    if (!src_tmp || !*src_tmp || !dst || !*dst) return -1;
+    wchar_t *wsrc = pion_cli_utf8_to_wide(src_tmp, strlen(src_tmp));
+    wchar_t *wdst = pion_cli_utf8_to_wide(dst, strlen(dst));
+    if (!wsrc || !wdst) {
+        free(wsrc);
+        free(wdst);
+        return -1;
+    }
+    BOOL ok = MoveFileExW(wsrc, wdst, 0);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wsrc);
+    free(wdst);
+    if (ok) return 0;
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return 1;
+    return -1;
+}
+
 /* Open an existing regular file at `path` (without following reparse points)
  * for read/write and acquire an exclusive lock on the handle.
  * Returns handle >= 0 on success, -2 if missing, -3 if symlink/dir/readonly/
@@ -3934,6 +3955,21 @@ int32_t pion_cli_create_file_excl(const char *path, const char *data, int64_t le
     (void)unlink(tmp);
     free(tmp);
     if (lerr == EEXIST) return 1;
+    return -1;
+}
+
+/* Atomically publish an already-staged file `src_tmp` to `dst` without
+ * replacing any existing entry (regular file, symlink, or directory) at `dst`.
+ * Returns 0 published (and unlinks `src_tmp`), 1 already exists (leaving `dst`
+ * untouched; caller cleans `src_tmp`), -1 IO error. */
+int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
+    if (!src_tmp || !*src_tmp || !dst || !*dst) return -1;
+    if (link(src_tmp, dst) == 0) {
+        (void)unlink(src_tmp);
+        return 0;
+    }
+    int err = errno;
+    if (err == EEXIST) return 1;
     return -1;
 }
 

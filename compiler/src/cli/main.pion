@@ -3369,6 +3369,7 @@ extern "C" fn c_cli_win_argv(idx : Int) -> Ptr = "pion_cli_win_argv"
 ///|
 /// Atomically create a new file at `path` without replacing an existing entry (`libpionrt_cli.a`).
 extern "C" fn c_cli_create_file_excl(path : Ptr, data : Ptr, len : Int64) -> Int = "pion_cli_create_file_excl"
+extern "C" fn c_cli_publish_file_excl(src_tmp : Ptr, dst : Ptr) -> Int = "pion_cli_publish_file_excl"
 
 ///|
 /// Open existing regular file without following symlinks and acquire exclusive lock (`libpionrt_cli.a`).
@@ -7417,73 +7418,95 @@ fn drv_canon_path_with_ancestor(world : World, raw : String) -> String {
 }
 
 ///|
-fn drv_path_has_dotdot(p : String) -> Bool {
-  let n = p.length()
-  let mut i = 0
-  while i < n {
-    while i < n && drv_is_path_sep(str_code_at(p, i)) {
-      i = i + 1
-    }
-    let start = i
-    while i < n && !drv_is_path_sep(str_code_at(p, i)) {
-      i = i + 1
-    }
-    if i - start == 2 && str_code_at(p, start) == 46 && str_code_at(p, start + 1) == 46 {
-      return true
-    }
+fn drv_is_host_path_sep(is_win : Bool, c : Int) -> Bool {
+  c == 47 || (is_win && c == 92)
+}
+
+///|
+fn drv_join_native_child(is_win : Bool, dir : String, name : String) -> String {
+  if dir.length() == 0 {
+    return name
+  }
+  if name.length() == 0 {
+    return dir
+  }
+  if drv_is_host_path_sep(is_win, str_code_at(dir, dir.length() - 1)) {
+    dir + name
+  } else {
+    dir + "/" + name
+  }
+}
+
+///|
+fn drv_is_root_prefix(is_win : Bool, s : String) -> Bool {
+  let n = s.length()
+  if n == 1 && drv_is_host_path_sep(is_win, str_code_at(s, 0)) {
+    return true
+  }
+  if is_win && n == 3 && str_code_at(s, 1) == 58 && drv_is_host_path_sep(true, str_code_at(s, 2)) {
+    return true
   }
   false
 }
 
 ///|
-/// Resolves a cache root path preserving any leaf symlink (so `lstat` still
-/// detects a legacy root symlink), while letting the OS resolve any `..`
-/// segments through symlinked ancestor directories instead of lexically
-/// popping the preceding segment. Paths without `..` stay lexically normalized.
-fn drv_resolve_cache_root_nofollow(world : World, raw : String) -> String {
-  if !drv_path_has_dotdot(raw) {
-    return drv_normalize_path(raw)
-  }
-  let mut trimmed = raw
-  while trimmed.length() > 1 && drv_is_path_sep(str_code_at(trimmed, trimmed.length() - 1)) {
-    trimmed = slice_str(trimmed, 0, trimmed.length() - 1)
-  }
-  let (parent, base) = drv_split_dir_base(world, trimmed)
-  if base.length() > 0 && base != "." && base != ".." {
-    match drv_canon_out_path(world, if parent.length() > 0 { parent } else { "." }) {
-      Ok(cp) => return drv_join_path(cp, base)
-      Err(_) => ()
+/// Strips only redundant trailing host separators and trailing `/.` segments
+/// (stopping at `/` or `C:\`) so `lstat` preserves the final entry's symlink
+/// identity without ever lexically folding `..` or following symlinks.
+fn drv_clean_cache_root_nofollow(raw : String) -> String {
+  let is_win = c_cli_is_windows() != 0
+  let mut s = raw
+  let mut changed = true
+  while changed {
+    changed = false
+    while s.length() > 1 &&
+      !drv_is_root_prefix(is_win, s) &&
+      drv_is_host_path_sep(is_win, str_code_at(s, s.length() - 1)) {
+      s = slice_str(s, 0, s.length() - 1)
+      changed = true
+    }
+    let n = s.length()
+    if n >= 2 &&
+      str_code_at(s, n - 1) == 46 &&
+      drv_is_host_path_sep(is_win, str_code_at(s, n - 2)) {
+      if n == 2 {
+        s = slice_str(s, 0, 1)
+      } else if is_win && n == 4 && str_code_at(s, 1) == 58 {
+        s = slice_str(s, 0, 3)
+      } else {
+        s = slice_str(s, 0, n - 2)
+      }
+      changed = true
     }
   }
-  match drv_canon_out_path(world, trimmed) {
-    Ok(cp) => cp
-    Err(_) => drv_normalize_path(raw)
-  }
+  s
 }
 
 ///|
 /// Raw (non-canonicalized) git dependency cache root: `$PION_GIT_CACHE_DIR`,
 /// else `$PION_DEP_CACHE_DIR/git`, else `$PION_CACHE_DIR/git`, else
-/// `$HOME/.cache/pion/git`. Preserves symlinks so `cache stats` and
-/// `cache clear --all` never follow a legacy symlink outside the cache.
+/// `$HOME/.cache/pion/git`. Preserves symlinks and kernel `..` semantics so
+/// `cache stats` and `cache clear --all` never follow a legacy symlink or
+/// lexically mis-fold `..` across symlinks / `ELOOP`.
 fn drv_git_cache_root_raw(world : World) -> String {
+  let is_win = c_cli_is_windows() != 0
   let custom_git = drv_env_str(world, "PION_GIT_CACHE_DIR")
   let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
   let custom = drv_env_str(world, "PION_CACHE_DIR")
   if custom_git.length() > 0 {
-    return drv_resolve_cache_root_nofollow(world, custom_git)
+    return drv_clean_cache_root_nofollow(custom_git)
   }
   if custom_dep.length() > 0 {
-    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom_dep, "git"))
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom_dep, "git"))
   }
   if custom.length() > 0 {
-    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom, "git"))
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom, "git"))
   }
   let home = drv_env_str(world, "HOME")
   if home.length() > 0 {
-    drv_resolve_cache_root_nofollow(world, drv_join_path(home, ".cache/pion/git"))
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, home, ".cache/pion/git"))
   } else {
-    drv_join_path(drv_temp_dir(world), "pion-git")
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, drv_temp_dir(world), "pion-git"))
   }
 }
 
@@ -7493,7 +7516,11 @@ fn drv_git_cache_root_raw(world : World) -> String {
 /// `repos/<sha256(url)>.git` are bare mirrors, `checkouts/<rev>` the shared
 /// read-only source trees every worktree builds from.
 fn drv_git_cache_root(world : World) -> String {
-  drv_canon_path_with_ancestor(world, drv_git_cache_root_raw(world))
+  let raw = drv_git_cache_root_raw(world)
+  match drv_canon_out_path(world, raw) {
+    Ok(cp) => cp
+    Err(_) => raw
+  }
 }
 
 ///|
@@ -14750,8 +14777,8 @@ fn drv_cstub_publish_one(
     Some(_) => ()
     None => return Err("empty or invalid c_source object " + obj_tmp)
   }
-  if !drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed) {
-    if out_inputs_incomplete.length() > 0 {
+  if out_inputs_incomplete.length() > 0 {
+    if !drv_cstub_collect_depfile_paths(world, is_cl_exe, dep_tmp, out_consumed) {
       out_inputs_incomplete[0] = true
     }
   }
@@ -16745,7 +16772,33 @@ fn drv_bin_key(
 }
 
 ///|
-fn drv_copy_file(world : World, src : String, dst : String) -> Result[String, String] {
+fn drv_publish_tmp_excl(world : World, tmp : String, dst : String) -> Result[String, String] {
+  let t_loc = tmp
+  let d_loc = dst
+  let rc = c_cli_publish_file_excl(drv_cpath(t_loc), drv_cpath(d_loc))
+  if rc == 0 {
+    Ok(dst)
+  } else {
+    let _ = fs_remove(world, tmp)
+    if rc == 1 {
+      Err(
+        "refusing to overwrite existing output path `" +
+        dst +
+        "`: transitive C/resource dependencies could not be completely verified (export to a new path or remove the existing file first)",
+      )
+    } else {
+      Err("failed to publish " + dst)
+    }
+  }
+}
+
+///|
+fn drv_copy_file_ex(
+  world : World,
+  src : String,
+  dst : String,
+  no_replace : Bool,
+) -> Result[String, String] {
   drv_ensure_parent_dir(world, dst)
   let b = match fs_read_bytes(world, src) {
     Err(e) => return Err("failed to read " + src + ": " + e)
@@ -16760,13 +16813,20 @@ fn drv_copy_file(world : World, src : String, dst : String) -> Result[String, St
   let res : Result[String, String] = match fs_write_bytes(world, tmp, b) {
     Err(e) => Err("failed to write " + dst + ": " + e)
     Ok(_) =>
-      if drv_publish_tmp(world, tmp, dst, false) {
+      if no_replace {
+        drv_publish_tmp_excl(world, tmp, dst)
+      } else if drv_publish_tmp(world, tmp, dst, false) {
         Ok(dst)
       } else {
         Err("failed to replace " + dst)
       }
   }
   drv_staged_result(res, drv_drop_out_stage(world, stage))
+}
+
+///|
+fn drv_copy_file(world : World, src : String, dst : String) -> Result[String, String] {
+  drv_copy_file_ex(world, src, dst, false)
 }
 
 ///|
@@ -16874,12 +16934,13 @@ fn drv_macos_resign_adhoc(
 }
 
 ///|
-fn drv_copy_file_exec(
+fn drv_copy_file_exec_ex(
   world : World,
   src : String,
   dst : String,
   is_windows : Bool,
   is_apple : Bool,
+  no_replace : Bool,
 ) -> Result[String, String] {
   if !drv_is_nonempty_regular_file(world, src) {
     return Err("cached binary is missing or empty: " + src)
@@ -16915,7 +16976,9 @@ fn drv_copy_file_exec(
           Err(e)
         }
         Ok(_) =>
-          if drv_publish_tmp(world, tmp, dst, false) {
+          if no_replace {
+            drv_publish_tmp_excl(world, tmp, dst)
+          } else if drv_publish_tmp(world, tmp, dst, false) {
             Ok(dst)
           } else {
             Err("failed to replace " + dst)
@@ -16924,6 +16987,17 @@ fn drv_copy_file_exec(
     }
   }
   drv_staged_result(res, drv_drop_out_stage(world, stage))
+}
+
+///|
+fn drv_copy_file_exec(
+  world : World,
+  src : String,
+  dst : String,
+  is_windows : Bool,
+  is_apple : Bool,
+) -> Result[String, String] {
+  drv_copy_file_exec_ex(world, src, dst, is_windows, is_apple, false)
 }
 
 ///|
@@ -29833,18 +29907,19 @@ fn drv_publish_test_norun_out(
   }
   let src = built[0].binary
   let published = if drv_target_is_wasm(active_target) {
-    drv_copy_file(world, src, out_bin_arg)
+    drv_copy_file_ex(world, src, out_bin_arg, inputs_incomplete)
   } else {
     let dst = drv_linked_exe_path(active_target, out_bin_arg)
     if fs_is_dir(world, dst) {
       return Err("output path `" + dst + "` is a directory")
     }
-    drv_copy_file_exec(
+    drv_copy_file_exec_ex(
       world,
       src,
       dst,
       drv_target_is_windows(active_target),
       drv_target_is_apple(active_target),
+      inputs_incomplete,
     )
   }
   match published {
@@ -34746,7 +34821,11 @@ fn drv_run_tests_cmd(
     let prep_wasm_jobs : Array[Option[DrvWasmTestJob]] = []
     let prep_temp_ssas : Array[String] = []
     let protected_inputs : Array[String] = []
-    let inputs_incomplete : Array[Bool] = [false]
+    let inputs_incomplete : Array[Bool] = if no_run && out_bin_arg.length() > 0 {
+      [false]
+    } else {
+      []
+    }
     if no_run && out_bin_arg.length() > 0 {
       let mut pgi = 0
       while pgi < groups.length() {
@@ -34858,7 +34937,7 @@ fn drv_run_tests_cmd(
           out_bin_arg,
           active_target,
           protected_inputs,
-          inputs_incomplete[0],
+          inputs_incomplete.length() > 0 && inputs_incomplete[0],
         )
       {
         Err(e) => {
@@ -34984,7 +35063,7 @@ fn drv_run_tests_cmd(
           out_bin_arg,
           active_target,
           protected_inputs,
-          inputs_incomplete[0],
+          inputs_incomplete.length() > 0 && inputs_incomplete[0],
         ) {
           Err(e) => {
             drv_cas_post_run_evict(world, cache_dir, pin, keep_keys)
@@ -35867,23 +35946,24 @@ fn drv_run_init_cmd(
 /// `$HOME/.cache/pion/registry`; `<sha256(url)>.git` is a bare mirror of each
 /// registry's index repository.
 fn drv_registry_cache_root(world : World) -> String {
+  let is_win = c_cli_is_windows() != 0
   let custom_reg = drv_env_str(world, "PION_REGISTRY_CACHE_DIR")
   let custom_dep = drv_env_str(world, "PION_DEP_CACHE_DIR")
   let custom = drv_env_str(world, "PION_CACHE_DIR")
   if custom_reg.length() > 0 {
-    return drv_resolve_cache_root_nofollow(world, custom_reg)
+    return drv_clean_cache_root_nofollow(custom_reg)
   }
   if custom_dep.length() > 0 {
-    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom_dep, "registry"))
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom_dep, "registry"))
   }
   if custom.length() > 0 {
-    return drv_resolve_cache_root_nofollow(world, drv_join_path(custom, "registry"))
+    return drv_clean_cache_root_nofollow(drv_join_native_child(is_win, custom, "registry"))
   }
   let home = drv_env_str(world, "HOME")
   if home.length() > 0 {
-    drv_resolve_cache_root_nofollow(world, drv_join_path(home, ".cache/pion/registry"))
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, home, ".cache/pion/registry"))
   } else {
-    drv_join_path(drv_temp_dir(world), "pion-registry")
+    drv_clean_cache_root_nofollow(drv_join_native_child(is_win, drv_temp_dir(world), "pion-registry"))
   }
 }
 
@@ -42328,12 +42408,16 @@ fn drv_rm_rf_native_checked(world : World, path : String) -> (Int, Int64, Bool) 
       Some(v) => v
       None => return (0, 0L, false)
     }
+    let is_win = c_cli_is_windows() != 0
     let mut files = 0
     let mut bytes = 0L
     let mut ok = true
     let mut i = 0
     while i < entries.length() {
-      let (cf, cb, cok) = drv_rm_rf_native_checked(world, drv_join_path(path, entries[i]))
+      let (cf, cb, cok) = drv_rm_rf_native_checked(
+        world,
+        drv_join_native_child(is_win, path, entries[i]),
+      )
       files = files + cf
       bytes = bytes + cb
       if !cok {
@@ -42429,6 +42513,7 @@ fn drv_clear_filtered_subdir(
     Some(v) => v
     None => return (0, 0L, false)
   }
+  let is_win = c_cli_is_windows() != 0
   let mut files = 0
   let mut bytes = 0L
   let mut ok = true
@@ -42436,7 +42521,7 @@ fn drv_clear_filtered_subdir(
   while i < entries.length() {
     let e = entries[i]
     if matcher(e) {
-      let (cf, cb, cok) = drv_rm_rf_native_checked(world, drv_join_path(dir, e))
+      let (cf, cb, cok) = drv_rm_rf_native_checked(world, drv_join_native_child(is_win, dir, e))
       files = files + cf
       bytes = bytes + cb
       if !cok {
@@ -42476,13 +42561,14 @@ fn drv_filtered_subdir_stats(
     Some(v) => v
     None => return DrvDirStats::{ files: 0, bytes: 0L }
   }
+  let is_win = c_cli_is_windows() != 0
   let mut files = 0
   let mut bytes = 0L
   let mut i = 0
   while i < entries.length() {
     let e = entries[i]
     if matcher(e) {
-      let st = drv_entry_stats_nofollow(world, drv_join_path(dir, e))
+      let st = drv_entry_stats_nofollow(world, drv_join_native_child(is_win, dir, e))
       files = files + st.files
       bytes = bytes + st.bytes
     }
@@ -42502,37 +42588,38 @@ fn drv_git_cache_stats(
   if drv_lstat_kind(git_root) != 2 {
     return (zero, zero, zero)
   }
+  let is_win = c_cli_is_windows() != 0
   let s_repos = drv_filtered_subdir_stats(
     world,
-    drv_join_path(git_root, "repos"),
+    drv_join_native_child(is_win, git_root, "repos"),
     drv_is_pion_git_repo_entry,
   )
   let s_repos2 = drv_filtered_subdir_stats(
     world,
-    drv_join_path(git_root, "repos-v2"),
+    drv_join_native_child(is_win, git_root, "repos-v2"),
     drv_is_pion_git_repo_entry,
   )
   let s_co = drv_filtered_subdir_stats(
     world,
-    drv_join_path(git_root, "checkouts"),
+    drv_join_native_child(is_win, git_root, "checkouts"),
     drv_is_pion_git_checkout_entry,
   )
   let s_sp = drv_filtered_subdir_stats(
     world,
-    drv_join_path(git_root, "sparse"),
+    drv_join_native_child(is_win, git_root, "sparse"),
     drv_is_pion_git_checkout_entry,
   )
   let s_pins = drv_filtered_subdir_stats(
     world,
-    drv_join_path(git_root, "pins"),
+    drv_join_native_child(is_win, git_root, "pins"),
     drv_is_pion_git_pin_entry,
   )
   let s_trash = drv_filtered_subdir_stats(
     world,
-    drv_join_path(git_root, "trash"),
+    drv_join_native_child(is_win, git_root, "trash"),
     drv_is_pion_git_trash_entry,
   )
-  let pf = drv_join_path(git_root, "pins.flock")
+  let pf = drv_join_native_child(is_win, git_root, "pins.flock")
   let s_pf = if drv_lstat_kind(pf) == 1 {
     drv_entry_stats_nofollow(world, pf)
   } else {
@@ -42563,12 +42650,13 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   if gk != 2 {
     return (DrvDirStats::{ files: 0, bytes: 0L }, true)
   }
+  let is_win = c_cli_is_windows() != 0
   let mut files = 0
   let mut bytes = 0L
   let mut ok = true
   let (f1, b1, ok1) = drv_clear_filtered_subdir(
     world,
-    drv_join_path(git_root, "repos"),
+    drv_join_native_child(is_win, git_root, "repos"),
     drv_is_pion_git_repo_entry,
   )
   files = files + f1
@@ -42578,7 +42666,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   }
   let (f2, b2, ok2) = drv_clear_filtered_subdir(
     world,
-    drv_join_path(git_root, "repos-v2"),
+    drv_join_native_child(is_win, git_root, "repos-v2"),
     drv_is_pion_git_repo_entry,
   )
   files = files + f2
@@ -42588,7 +42676,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   }
   let (f3, b3, ok3) = drv_clear_filtered_subdir(
     world,
-    drv_join_path(git_root, "checkouts"),
+    drv_join_native_child(is_win, git_root, "checkouts"),
     drv_is_pion_git_checkout_entry,
   )
   files = files + f3
@@ -42598,7 +42686,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   }
   let (f4, b4, ok4) = drv_clear_filtered_subdir(
     world,
-    drv_join_path(git_root, "sparse"),
+    drv_join_native_child(is_win, git_root, "sparse"),
     drv_is_pion_git_checkout_entry,
   )
   files = files + f4
@@ -42608,7 +42696,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   }
   let (f5, b5, ok5) = drv_clear_filtered_subdir(
     world,
-    drv_join_path(git_root, "pins"),
+    drv_join_native_child(is_win, git_root, "pins"),
     drv_is_pion_git_pin_entry,
   )
   files = files + f5
@@ -42618,7 +42706,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   }
   let (f6, b6, ok6) = drv_clear_filtered_subdir(
     world,
-    drv_join_path(git_root, "trash"),
+    drv_join_native_child(is_win, git_root, "trash"),
     drv_is_pion_git_trash_entry,
   )
   files = files + f6
@@ -42626,7 +42714,7 @@ fn drv_clear_git_cache_root(world : World, git_root : String) -> (DrvDirStats, B
   if !ok6 {
     ok = false
   }
-  let pf = drv_join_path(git_root, "pins.flock")
+  let pf = drv_join_native_child(is_win, git_root, "pins.flock")
   let pfk = drv_lstat_kind(pf)
   if pfk == 1 || pfk == 3 {
     let (fp, bp, okp) = drv_rm_rf_native_checked(world, pf)
@@ -42670,6 +42758,16 @@ fn drv_cache_clear_impl(
   as_json : Bool,
 ) -> Int {
   let cache_dir = drv_resolve_cache_dir(world)
+  if clear_all {
+    let git_root_chk = drv_git_cache_root_raw(world)
+    if drv_lstat_kind(git_root_chk) < 0 {
+      return drv_cmd_fail(world, as_json, "cannot access git cache directory " + git_root_chk)
+    }
+    let reg_root_chk = drv_registry_cache_root(world)
+    if drv_lstat_kind(reg_root_chk) < 0 {
+      return drv_cmd_fail(world, as_json, "cannot access registry cache directory " + reg_root_chk)
+    }
+  }
   // Under the index lock, so a concurrent build cannot publish an index
   // that still lists the files being removed (`index.tsv.lock` itself stays).
   let lk = drv_cas_index_lock(world, cache_dir)
@@ -42901,6 +42999,12 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let s_hstat = drv_bucket_stats(world, cache_dir, "hstat")
     let git_root = drv_git_cache_root_raw(world)
     let reg_root = drv_registry_cache_root(world)
+    if drv_lstat_kind(git_root) < 0 {
+      return drv_cmd_fail(world, as_json, "cannot inspect git cache directory " + git_root)
+    }
+    if drv_lstat_kind(reg_root) < 0 {
+      return drv_cmd_fail(world, as_json, "cannot inspect registry cache directory " + reg_root)
+    }
     let (s_git, s_git_co, s_git_sp) = drv_git_cache_stats(world, git_root)
     let bin_files = s_bin1.files + s_bin2.files + s_bin3.files + s_tmeta.files
     let bin_bytes = s_bin1.bytes + s_bin2.bytes + s_bin3.bytes + s_tmeta.bytes

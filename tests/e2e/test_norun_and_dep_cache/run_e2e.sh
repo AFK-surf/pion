@@ -343,6 +343,26 @@ if PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$C_MP_PKG/value.h" --json
 fi
 [ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_MP_PKG/value.h")" = "$MP_H_SHA" ]
 
+# Atomic create-exclusive race under incomplete deps: two concurrent exports to
+# the SAME new path must yield exactly 1 success and 1 failure (no silent overwrite).
+python3 - "$PIONC" "$CAS_MP" "$C_MP_PKG" "$TMP/c_mp_race_bin" <<'PYEOF'
+import json, os, subprocess, sys
+pionc, cas, pkg, out_bin = sys.argv[1:5]
+env = os.environ.copy()
+env["PION_CACHE_DIR"] = cas
+procs = [
+    subprocess.Popen(
+        [pionc, "test", "--no-run", "-o", out_bin, "--json", pkg],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    for _ in range(2)
+]
+results = [(p.communicate(), p.returncode) for p in procs]
+rcs = sorted(rc for _, rc in results)
+assert rcs == [0, 1], f"expected [0, 1] from concurrent no-replace exports, got {results}"
+assert subprocess.run([out_bin, "0"]).returncode == 0
+PYEOF
+
 # Symlink + `..` OS path semantics (both directions):
 # `dir_a/sub -> dir_b/deep` means `dir_a/sub/../t.pion` resolves to `dir_b/t.pion`, NOT `dir_a/t.pion`!
 mkdir -p "$TMP/symdot_a" "$TMP/symdot_b/deep"
@@ -728,18 +748,67 @@ PION_CACHE_DIR="$CAS_SD" PION_DEP_CACHE_DIR="$SD_LEFT/link/.." "$PIONC" cache cl
 [ -f "$SD_LEFT/git/checkouts/$FAKE_REV.ro" ]
 [ ! -e "$SD_RIGHT/git/checkouts/$FAKE_REV.ro" ]
 
-# POSIX directory name containing a literal backslash inside a Pion checkout must clear cleanly!
+# POSIX directory names containing or ENDING WITH a literal backslash must
+# clear cleanly, and a git cache root ending in `\` must report & clear cleanly!
 BS_GIT="$TMP/bs_git"
 CAS_BS="$TMP/cas_bs"
-mkdir -p "$BS_GIT/checkouts/$FAKE_REV/sub\\dir" "$CAS_BS"
+mkdir -p "$BS_GIT/checkouts/$FAKE_REV/sub\\dir" "$BS_GIT/checkouts/$FAKE_REV/trail\\" "$CAS_BS"
 printf 'bs-asset\n' > "$BS_GIT/checkouts/$FAKE_REV/sub\\dir/asset.txt"
+printf 'trail-asset\n' > "$BS_GIT/checkouts/$FAKE_REV/trail\\/leaf.txt"
 PION_CACHE_DIR="$CAS_BS" PION_GIT_CACHE_DIR="$BS_GIT" "$PIONC" cache clear --all --json > "$TMP/clear_bs.json"
 python3 - "$TMP/clear_bs.json" <<'PYEOF'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["ok"] is True and d["removed_files"] >= 1, d
+assert d["ok"] is True and d["removed_files"] >= 2, d
 PYEOF
 [ ! -e "$BS_GIT" ]
+
+BS_ROOT="$TMP/bs_root\\"
+CAS_BSR="$TMP/cas_bsr"
+mkdir -p "$BS_ROOT/checkouts" "$CAS_BSR"
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"T" * 29)' "$BS_ROOT/checkouts/$FAKE_REV.ro"
+PION_CACHE_DIR="$CAS_BSR" PION_GIT_CACHE_DIR="$BS_ROOT" "$PIONC" cache stats --json > "$TMP/stats_bsr.json"
+python3 - "$TMP/stats_bsr.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["git"]["bytes"] == 29, d
+PYEOF
+PION_CACHE_DIR="$CAS_BSR" PION_GIT_CACHE_DIR="$BS_ROOT" "$PIONC" cache clear --all --json > "$TMP/clear_bsr.json"
+[ ! -e "$BS_ROOT" ]
+
+# Trailing `/.` on a root symlink (`alias/../leaf/.`) must NOT follow `leaf`,
+# and an ELOOP ancestor (`eloop/a/../b`) must fail instead of lexically folding!
+DOT_OUT="$TMP/dot_outside"
+DOT_BASE="$TMP/dot_base"
+mkdir -p "$DOT_OUT/checkouts" "$DOT_BASE/alias"
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"O" * 31)' "$DOT_OUT/checkouts/$FAKE_REV.ro"
+ln -s "$DOT_OUT" "$DOT_BASE/leaf"
+CAS_DOT="$TMP/cas_dot"
+PION_CACHE_DIR="$CAS_DOT" PION_GIT_CACHE_DIR="$DOT_BASE/alias/../leaf/." "$PIONC" cache stats --json > "$TMP/stats_dot.json"
+python3 - "$TMP/stats_dot.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True and d["git"]["bytes"] == 0, d
+PYEOF
+PION_CACHE_DIR="$CAS_DOT" PION_GIT_CACHE_DIR="$DOT_BASE/alias/../leaf/." "$PIONC" cache clear --all --json > "$TMP/clear_dot.json"
+[ ! -L "$DOT_BASE/leaf" ]
+[ -f "$DOT_OUT/checkouts/$FAKE_REV.ro" ]
+
+ELOOP_DIR="$TMP/eloop_dir"
+mkdir -p "$ELOOP_DIR/real_b/checkouts"
+ln -s "$ELOOP_DIR/b" "$ELOOP_DIR/a"
+ln -s "$ELOOP_DIR/a" "$ELOOP_DIR/b"
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"E" * 17)' "$ELOOP_DIR/real_b/checkouts/$FAKE_REV.ro"
+CAS_ELOOP="$TMP/cas_eloop"
+if PION_CACHE_DIR="$CAS_ELOOP" PION_GIT_CACHE_DIR="$ELOOP_DIR/a/../real_b" "$PIONC" cache stats --json > "$TMP/stats_eloop.json" 2>&1; then
+  echo "FAIL: ELOOP git cache root unexpectedly succeeded in cache stats" >&2
+  exit 1
+fi
+if PION_CACHE_DIR="$CAS_ELOOP" PION_GIT_CACHE_DIR="$ELOOP_DIR/a/../real_b" "$PIONC" cache clear --all --json > "$TMP/clear_eloop.json" 2>&1; then
+  echo "FAIL: ELOOP git cache root unexpectedly succeeded in cache clear --all" >&2
+  exit 1
+fi
+[ -f "$ELOOP_DIR/real_b/checkouts/$FAKE_REV.ro" ]
 
 # Shared `PION_GIT_CACHE_DIR` containing ONLY non-Pion user files must report 0 git bytes in
 # `cache stats --json` (consistent with `cache clear --all` leaving them untouched).
