@@ -1,0 +1,60 @@
+name: site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/site.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - '.github/workflows/site.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  site-e2e:
+    name: Site SSG + Wasm32 E2E (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Restore cached Linux x86_64 pionc
+        id: pionc-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out-site-tc
+          key: pion-site-tc-linux-x64-${{ hashFiles('bootstrap/pionc-seed.ssa.gz', 'compiler/src/**/*.pion', 'runtime/**', 'scripts/install.sh', 'scripts/build-qbe.sh', 'scripts/build-runtime.sh', 'vendor/qbe/**') }}
+
+      - name: Build pionc toolchain (cache miss only)
+        if: steps.pionc-cache.outputs.cache-hit != 'true'
+        run: sh scripts/install.sh --prefix "$PWD/out-site-tc"
+
+      - name: Save cached Linux x86_64 pionc
+        if: steps.pionc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: out-site-tc
+          key: ${{ steps.pionc-cache.outputs.cache-primary-key }}
+
+      - name: Run site E2E (pure-Pion SSG + wasm32 brand_rt ABI)
+        run: sh site/run_e2e.sh "$PWD/out-site-tc/bin/pionc"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job site-e2e duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::site-e2e took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
