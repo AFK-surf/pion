@@ -1,0 +1,357 @@
+#!/bin/sh
+# Standard library that ships with the toolchain: `{ std = true }` dependencies
+# (SPEC §6) resolve offline from `$PION_SRC/std`, `<pionc>/../share/pion/std`
+# or `<pionc>/../std`, with `source_id = std|<name>`, no `pion.lock` entry,
+# content-hashed caches, stable diagnostics, `pionc add --std`, `doctor`, the
+# `W_STD_DUPLICATE` warning and the `pionc init --template cli` skeleton.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+PIONC="${1:-$ROOT_DIR/out/pionc2}"
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$(pwd)/$PIONC" ;;
+esac
+
+W="$(mktemp -d)"
+trap 'chmod -R u+w "$W" 2>/dev/null || true; rm -rf "$W"' EXIT
+unset PION_SRC PION_REGISTRY || true
+export PION_CACHE_DIR="$W/cas"
+export PION_GIT_CACHE_DIR="$W/git"
+
+fail() { echo "FAIL (std_bundled): $*" >&2; exit 1; }
+expect() {
+  printf '%s' "$1" | grep -q -- "$2" || fail "$3: expected '$2' in: $1"
+}
+expect_not() {
+  if printf '%s' "$1" | grep -q -- "$2"; then fail "$3: unexpected '$2' in: $1"; fi
+}
+# cas_counts <diag.json> -> "hit miss" of the native package objects.
+cas_counts() {
+  python3 -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; print(c["hit"], c["miss"])' "$1"
+}
+G="git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c init.defaultBranch=main"
+
+HAVE_TLS=1
+if [ "$(uname -s)" = "Linux" ] && ! { [ -f /usr/include/openssl/ssl.h ] || pkg-config --exists openssl 2>/dev/null; }; then
+  HAVE_TLS=0
+fi
+
+# --- 1) os + proc from the out/ layout, offline, fresh cache, no pion.lock ----
+APP="$W/app"
+mkdir -p "$APP/src"
+cat > "$APP/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+os = { std = true }
+proc = { std = true }
+EOF
+cat > "$APP/src/main.pion" <<'EOF'
+import "os"
+import "proc"
+
+pub fn main(world : World) -> Int {
+  let st = proc::exec_inherit(world, ["sh", "-c", "exit 3"], proc::spawn_options())
+  let code = match st {
+    Ok(proc::ExitStatus::Exited(c)) => c
+    _ => -1
+  }
+  io_println(world, "pid_ok=" + (os::pid(world) > 0).to_string() + " child=" + code.to_string())
+  0
+}
+EOF
+"$PIONC" build --offline -o "$W/app_bin" "$APP"
+OUT="$("$W/app_bin")"
+[ "$OUT" = "pid_ok=true child=3" ] || fail "std os+proc app printed '$OUT'"
+[ ! -e "$APP/pion.lock" ] || fail "std-only graph must not write pion.lock"
+"$PIONC" build --locked --offline -o "$W/app_bin2" "$APP"
+FETCH="$("$PIONC" fetch --json "$APP")"
+expect "$FETCH" '"name":"os","canon_id":"os__' "fetch lists std os"
+expect "$FETCH" '"source":"std"' "fetch source std"
+expect "$FETCH" '"lock":""' "fetch writes no lock for std deps"
+expect "$FETCH" "\"dir\":\"$ROOT_DIR/std/os\"" "out/ layout resolves <pionc>/../std"
+TEST_JSON="$("$PIONC" test --json "$APP")"
+expect "$TEST_JSON" '"packages":\["app"\]' "pionc test never selects std packages"
+echo "std_bundled 1) offline std os+proc build, no pion.lock: OK"
+
+# --- 2) git dep + std deps: pion.lock reproducible, byte-stable, std-free -----
+LIB_REPO="$W/repos/util"
+mkdir -p "$LIB_REPO/src"
+# A git package may itself depend on the standard library.
+printf '[package]\nname = "util"\nversion = "0.1.0"\n\n[dependencies]\nregex = { std = true }\n' > "$LIB_REPO/pion.toml"
+printf 'import "regex"\n\npub fn quote(s : String) -> String {\n  regex::escape(s)\n}\n' > "$LIB_REPO/src/lib.pion"
+(cd "$LIB_REPO" && $G init -q && $G add -A && $G commit -q -m util)
+cat >> "$APP/pion.toml" <<EOF
+util = { git = "file://$LIB_REPO" }
+EOF
+"$PIONC" fetch --json "$APP" > /dev/null
+[ -f "$APP/pion.lock" ] || fail "git dep must write pion.lock"
+cp "$APP/pion.lock" "$W/lock1"
+expect_not "$(cat "$APP/pion.lock")" "std" "pion.lock never records std deps"
+rm "$APP/pion.lock"
+"$PIONC" fetch --json "$APP" > /dev/null
+cmp "$W/lock1" "$APP/pion.lock" || fail "pion.lock not byte-stable across regeneration"
+"$PIONC" build --locked --offline -o "$W/app_bin3" "$APP"
+U_FETCH="$("$PIONC" fetch --json "$APP")"
+expect "$U_FETCH" "\"name\":\"regex\",\"canon_id\":\"regex__[0-9a-f]*\",\"dir\":\"$ROOT_DIR/std/regex\",\"source\":\"std\"" "git package's std dep resolves to the toolchain std"
+cmp "$W/lock1" "$APP/pion.lock" || fail "build --locked rewrote pion.lock"
+echo "std_bundled 2) pion.lock reproducible and std-free with git + std deps: OK"
+
+# --- 3) cache: content-hashed, survives a std swap (simulated upgrade) --------
+cp -R "$ROOT_DIR/std" "$W/stdA"
+mkdir -p "$W/srcA" "$W/srcB"
+mv "$W/stdA" "$W/srcA/std"
+cp -R "$W/srcA/std" "$W/srcB/std"
+# "Upgrade": the new std's os changes one function body.
+sed 's/^  128 + sig$/  200 + sig/' "$W/srcA/std/os/os.pion" > "$W/srcB/std/os/os.pion"
+! cmp -s "$W/srcA/std/os/os.pion" "$W/srcB/std/os/os.pion" || fail "test setup: os.pion edit did not apply"
+cat > "$APP/src/sig.pion" <<'EOF'
+import "os"
+
+pub fn sig_code() -> Int {
+  os::exit_code_for_signal(1)
+}
+EOF
+cat > "$APP/sig_test.pion" <<'EOF'
+test "std os exit code" {
+  debug_assert(sig_code() == 129, "exit_code_for_signal(1) == 129")
+}
+EOF
+export PION_CACHE_DIR="$W/cas3"
+PION_SRC="$W/srcA" "$PIONC" build --locked --offline --diag-compile="$W/d1.json" -o "$W/c1" "$APP"
+set -- $(cas_counts "$W/d1.json"); [ "$1" = 0 ] && [ "$2" = 5 ] || fail "cold build: expected 0 hit / 5 miss, got $1/$2"
+PION_SRC="$W/srcA" "$PIONC" build --locked --offline --diag-compile="$W/d2.json" -o "$W/c2" "$APP"
+set -- $(cas_counts "$W/d2.json"); [ "$1" = 5 ] && [ "$2" = 0 ] || fail "unchanged std: expected 5 hit / 0 miss, got $1/$2"
+expect "$(PION_SRC="$W/srcA" "$PIONC" test --locked --offline --json "$APP")" '"passed":1,"failed":0' "test against std A"
+PION_SRC="$W/srcB" "$PIONC" build --locked --offline --diag-compile="$W/d3.json" -o "$W/c3" "$APP"
+set -- $(cas_counts "$W/d3.json"); [ "$1" -ge 1 ] && [ "$2" -ge 1 ] || fail "changed std/os: expected a miss for os and hits for the rest, got $1/$2"
+cmp "$W/lock1" "$APP/pion.lock" || fail "std swap under --locked changed pion.lock"
+set +e
+TB="$(PION_SRC="$W/srcB" "$PIONC" test --locked --offline --json "$APP" 2>/dev/null)"
+set -e
+expect "$TB" '"failed":1' "test binary rebuilt against the upgraded std (no stale testbin hit)"
+FETCH_B="$(PION_SRC="$W/srcB" "$PIONC" fetch --json "$APP")"
+expect "$FETCH_B" "\"dir\":\"$W/srcB/std/os\"" "PION_SRC/std takes precedence"
+OS_A="$(printf '%s' "$FETCH" | python3 -c 'import json,sys; print([p["canon_id"] for p in json.load(sys.stdin)["packages"] if p["name"]=="os"][0])')"
+expect "$FETCH_B" "\"canon_id\":\"$OS_A\"" "canon_id of std os is independent of the std location"
+PION_SRC="$W/srcB" "$PIONC" build --locked --offline --diag-compile="$W/d4.json" -o "$W/c4" "$APP"
+set -- $(cas_counts "$W/d4.json"); [ "$2" = 0 ] || fail "rebuilt std: expected 0 miss, got $2"
+export PION_CACHE_DIR="$W/cas"
+echo "std_bundled 3) std edits miss, unchanged hit, std swap under --locked rebuilds: OK"
+
+# --- 4) tls -> http is the same node as the app's own http ------------------
+TLSAPP="$W/tlsapp"
+mkdir -p "$TLSAPP/src"
+cat > "$TLSAPP/pion.toml" <<'EOF'
+[package]
+name = "tlsapp"
+version = "0.1.0"
+
+[dependencies]
+tls = { std = true }
+http = { std = true }
+EOF
+cat > "$TLSAPP/src/main.pion" <<'EOF'
+import "tls"
+import "http"
+
+fn method_of(r : http::HttpRequest) -> String {
+  r.method
+}
+
+pub fn read_method(world : World, conn : tls::TlsConn) -> String {
+  match tls::tls_read_http_request(world, conn) {
+    Ok(req) => method_of(req)
+    Err(e) => e
+  }
+}
+
+pub fn main(world : World) -> Int {
+  let q = http::parse_query("a=1")
+  io_println(world, "verify=" + tls::tls_config_default().verify_cert.to_string() + " a=" + q.get("a").unwrap_or(""))
+  0
+}
+EOF
+CHK="$("$PIONC" check --json "$TLSAPP")"
+[ "$CHK" = '{"ok":true,"diagnostics":[]}' ] || fail "tls/http type interop: $CHK"
+HTTP_NODES="$("$PIONC" fetch --json "$TLSAPP" | python3 -c 'import json,sys; print(sum(1 for p in json.load(sys.stdin)["packages"] if p["name"]=="http"))')"
+[ "$HTTP_NODES" = 1 ] || fail "tls's ../http and http = { std = true } must be one node, got $HTTP_NODES"
+echo "std_bundled 4) tls -> http unified (std|http), types interoperate: OK"
+
+# --- 5) std json + same-named git json under an alias ------------------------
+JREPO="$W/repos/json"
+mkdir -p "$JREPO/src"
+printf '[package]\nname = "json"\nversion = "9.0.0"\n' > "$JREPO/pion.toml"
+printf 'pub fn stringify_int(x : Int) -> String {\n  "other:" + x.to_string()\n}\n' > "$JREPO/src/lib.pion"
+(cd "$JREPO" && $G init -q && $G add -A && $G commit -q -m json)
+JAPP="$W/japp"
+mkdir -p "$JAPP/src"
+cat > "$JAPP/pion.toml" <<EOF
+[package]
+name = "japp"
+version = "0.1.0"
+
+[dependencies]
+json = { std = true }
+rjson = { package = "json", git = "file://$JREPO" }
+EOF
+cat > "$JAPP/src/main.pion" <<'EOF'
+import "json"
+import "rjson"
+
+pub fn main(world : World) -> Int {
+  io_println(world, json::stringify(json::JsonValue::JInt(2L)) + " " + rjson::stringify_int(2))
+  0
+}
+EOF
+JOUT="$("$PIONC" run "$JAPP")"
+[ "$JOUT" = "2 other:2" ] || fail "std json + aliased git json printed '$JOUT'"
+echo "std_bundled 5) std json and aliased git json coexist: OK"
+
+# --- 6) diagnostics: exclusivity (line numbers), unknown name, missing std ----
+BAD="$W/bad"
+mkdir -p "$BAD/src"
+printf 'pub fn main(world : World) -> Int {\n  0\n}\n' > "$BAD/src/main.pion"
+for DEP in 'os = { std = true, path = "../os" }' \
+           'os = { std = true, git = "https://example.com/pion.git", subdir = "std/os" }' \
+           'os = { std = true, registry = "https://example.com/index.git" }' \
+           'os = { std = true, workspace = true }'; do
+  printf '[package]\nname = "bad"\nversion = "0.1.0"\n\n[dependencies]\n%s\n' "$DEP" > "$BAD/pion.toml"
+  set +e
+  E="$("$PIONC" check --json "$BAD")"
+  set -e
+  expect "$E" '"ok":false' "exclusive std ($DEP)"
+  expect "$E" 'pion.toml line 6' "line number ($DEP)"
+  expect "$E" 'cannot combine `std = true`' "message ($DEP)"
+done
+printf '[package]\nname = "bad"\nversion = "0.1.0"\n\n[dependencies]\nnope = { std = true }\n' > "$BAD/pion.toml"
+set +e
+E="$("$PIONC" check --json "$BAD")"
+set -e
+expect "$E" '^{"ok":false,"code":"E_STD_UNKNOWN_PACKAGE","error":"' "unknown std package json"
+expect "$E" 'available: http, json' "unknown std lists packages"
+set +e
+E="$("$PIONC" build "$BAD" 2>&1)"
+set -e
+expect "$E" 'error\[E_STD_UNKNOWN_PACKAGE\]' "unknown std package text"
+mkdir -p "$W/bare/bin"
+cp "$PIONC" "$W/bare/bin/pionc"
+printf '[package]\nname = "bad"\nversion = "0.1.0"\n\n[dependencies]\nos = { std = true }\n' > "$BAD/pion.toml"
+set +e
+E="$("$W/bare/bin/pionc" check --json "$BAD")"
+set -e
+expect "$E" '^{"ok":false,"code":"E_STD_NOT_FOUND","error":"' "missing std json"
+expect "$E" 'PION_SRC=' "missing std names the fix"
+echo "std_bundled 6) E_STD_UNKNOWN_PACKAGE / E_STD_NOT_FOUND / exclusivity with line numbers: OK"
+
+# --- 7) W_STD_DUPLICATE: std os next to a git copy of std/os -----------------
+PREPO="$W/repos/pioncopy"
+mkdir -p "$PREPO/std"
+cp -R "$ROOT_DIR/std/os" "$PREPO/std/os"
+rm -rf "$PREPO/std/os/e2e"
+(cd "$PREPO" && $G init -q && $G add -A && $G commit -q -m copy)
+DUP="$W/dup"
+mkdir -p "$DUP/src"
+cat > "$DUP/pion.toml" <<EOF
+[package]
+name = "dup"
+version = "0.1.0"
+
+[dependencies]
+os = { std = true }
+gos = { package = "os", git = "file://$PREPO", subdir = "std/os" }
+EOF
+printf 'import "os"\nimport "gos"\n\npub fn main(world : World) -> Int {\n  os::pid(world) - gos::pid(world)\n}\n' > "$DUP/src/main.pion"
+DCHK="$("$PIONC" check --json "$DUP")"
+expect "$DCHK" '^{"ok":true,"diagnostics":\[\],"warnings":\[{"code":"W_STD_DUPLICATE","package":"os"' "check warns on std + git std/os"
+expect "$DCHK" 'os = { std = true }' "warning fixit"
+DLINT="$("$PIONC" lint --json "$DUP")"
+expect "$DLINT" '"code":"W_STD_DUPLICATE"' "lint warns on std + git std/os"
+expect "$("$PIONC" check --json "$APP")" '^{"ok":true,"diagnostics":\[\]}$' "no warnings field without duplicates"
+echo "std_bundled 7) W_STD_DUPLICATE in check/lint: OK"
+
+# --- 8) pionc add --std, doctor ---------------------------------------------
+ADD="$W/addapp"
+mkdir -p "$ADD/src"
+printf '[package]\nname = "addapp"\nversion = "0.1.0"\n\n[dependencies]\n' > "$ADD/pion.toml"
+printf 'pub fn main(world : World) -> Int {\n  0\n}\n' > "$ADD/src/main.pion"
+A1="$("$PIONC" add --json --std regex "$ADD")"
+expect "$A1" '"source":"std"' "add --std source"
+expect "$A1" '"changed":true' "add --std changed"
+grep -qx 'regex = { std = true }' "$ADD/pion.toml" || fail "add --std did not write { std = true }"
+A2="$("$PIONC" add --json --std regex "$ADD")"
+expect "$A2" '"changed":false' "add --std idempotent"
+cp "$ADD/pion.toml" "$W/add_before"
+set +e
+A3="$("$PIONC" add --json --std nope "$ADD")"
+set -e
+expect "$A3" '"code":"E_STD_UNKNOWN_PACKAGE"' "add --std unknown"
+cmp "$W/add_before" "$ADD/pion.toml" || fail "failed add --std must restore pion.toml"
+DOC="$("$PIONC" doctor --json)"
+expect "$DOC" "\"std\":{\"path\":\"$ROOT_DIR/std\",\"exists\":true,\"packages\":\[" "doctor std"
+expect "$DOC" '"os","proc"' "doctor std packages"
+echo "std_bundled 8) add --std, doctor std: OK"
+
+# --- 9) scripts/install.sh prefix: share/pion/std, tls links with its csrc ----
+PREFIX="$W/prefix"
+PIONC="$PIONC" sh "$ROOT_DIR/scripts/install.sh" --prefix "$PREFIX" --no-bootstrap > "$W/install.log" 2>&1 ||
+  { cat "$W/install.log" >&2; fail "install.sh"; }
+[ -f "$PREFIX/share/pion/std/tls/csrc/tls_openssl.c" ] || fail "install.sh did not ship std/tls/csrc"
+[ -f "$PREFIX/share/pion/std/tls/pion.toml" ] || fail "install.sh did not ship std/tls/pion.toml"
+if find "$PREFIX/share/pion/std" -name '*_test.pion' -o -name e2e | grep -q .; then
+  fail "install.sh shipped std tests or e2e"
+fi
+(
+  export PATH="$PREFIX/bin:$PATH"
+  IFETCH="$(pionc fetch --json "$APP")"
+  expect "$IFETCH" "/prefix/share/pion/std/os\",\"source\":\"std\"" "installed prefix resolves share/pion/std"
+  if [ "$HAVE_TLS" = 1 ]; then
+    pionc build --offline -o "$W/tls_bin" "$TLSAPP"
+    TOUT="$("$W/tls_bin")"
+    [ "$TOUT" = "verify=true a=1" ] || fail "installed tls app printed '$TOUT'"
+  else
+    echo "NOTE: OpenSSL development files not found; skipped linking std tls from the prefix"
+  fi
+)
+echo "std_bundled 9) install.sh prefix ships std (csrc, no tests) and links tls: OK"
+
+# --- 10) pionc init --template cli -------------------------------------------
+cd "$W"
+"$PIONC" init --template cli mytool > /dev/null
+grep -qx 'os = { std = true }' mytool/pion.toml || fail "cli template must depend on std os"
+cd mytool
+expect "$("$PIONC" check)" '"ok":true' "cli template check"
+expect "$("$PIONC" test --json)" '"failed":0' "cli template test"
+expect "$("$PIONC" fmt --check --json)" '"ok":true' "cli template fmt --check"
+[ "$("$PIONC" lint --json)" = '{"ok":true,"diagnostics":[]}' ] || fail "cli template lint"
+"$PIONC" build -o "$W/mytool_bin"
+HELP="$("$W/mytool_bin" --help)"
+expect "$HELP" '^usage: mytool \[--json\] <command>' "cli --help"
+[ "$("$W/mytool_bin" --version)" = "0.1.0" ] || fail "cli --version"
+[ "$("$W/mytool_bin" --version --json)" = '{"version":"0.1.0"}' ] || fail "cli --version --json"
+[ "$("$W/mytool_bin" greet pion)" = "Hello, pion!" ] || fail "cli greet"
+[ "$("$W/mytool_bin" greet --json)" = '{"greeting":"Hello, world!"}' ] || fail "cli greet --json"
+CWD_JSON="$("$W/mytool_bin" cwd --json)"
+expect "$CWD_JSON" '^{"cwd":"' "cli cwd --json"
+set +e
+"$W/mytool_bin" frobnicate > "$W/u.out" 2> "$W/u.err"
+URC=$?
+set -e
+[ "$URC" = 2 ] || fail "unknown subcommand must exit 2, got $URC"
+[ ! -s "$W/u.out" ] || fail "usage error must not write stdout"
+expect "$(cat "$W/u.err")" '^error: unknown command or arguments: frobnicate' "usage error on stderr"
+[ "$("$PIONC" run -- greet run)" = "Hello, run!" ] || fail "pionc run -- greet"
+expect "$("$PIONC" run -- --help)" '^usage: mytool' "pionc run -- --help"
+[ "$("$PIONC" run -- --version)" = "0.1.0" ] || fail "pionc run -- --version"
+[ "$("$PIONC" run -- greet --json)" = '{"greeting":"Hello, world!"}' ] || fail "pionc run -- greet --json"
+set +e
+"$PIONC" run -- frobnicate > /dev/null 2>&1
+RRC=$?
+set -e
+[ "$RRC" = 2 ] || fail "pionc run -- <unknown> must exit 2, got $RRC"
+echo "std_bundled 10) init --template cli: check/test/fmt/lint, --help/--version/--json, exit 2: OK"
+
+echo "std_bundled e2e: ALL CHECKS PASSED"

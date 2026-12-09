@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assemble, package, and self-test a relocatable Pion toolchain archive:
-#   pion-<version>-<os>-<arch>/{bin/{pionc,qbe},lib/libpionrt.a,share/pion/{pion_wasm_rt.mjs,runtime/pion_rt.{c,h},licenses/QBE-LICENSE},README.md,LICENSE,THIRD_PARTY_NOTICES.md}
+#   pion-<version>-<os>-<arch>/{bin/{pionc,qbe},lib/libpionrt.a,share/pion/{pion_wasm_rt.mjs,runtime/pion_rt.{c,h},std/<pkg>/,licenses/QBE-LICENSE},README.md,LICENSE,THIRD_PARTY_NOTICES.md}
 # Usage: sh scripts/package-release.sh [out_dir]
 set -eu
 
@@ -116,6 +116,8 @@ fi
 if [ -f "$ROOT_DIR/runtime/pion_simd_strip.c" ]; then
   cp "$ROOT_DIR/runtime/pion_simd_strip.c" "$STAGE/share/pion/runtime/pion_simd_strip.c"
 fi
+# Standard library for `{ std = true }` dependencies (sources + csrc, no tests).
+sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$STAGE/share/pion/std"
 cp "$QBE_LICENSE" "$STAGE/share/pion/licenses/QBE-LICENSE"
 [ -f "$ROOT_DIR/README.md" ] && cp "$ROOT_DIR/README.md" "$STAGE/README.md"
 cp "$LICENSE_FILE" "$STAGE/LICENSE"

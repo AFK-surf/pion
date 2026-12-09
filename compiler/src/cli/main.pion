@@ -818,6 +818,113 @@ fn drv_find_pion_rt_c(world : World) -> String {
 }
 
 ///|
+/// The standard library root `{ std = true }` dependencies resolve in, searched
+/// in the same order as `drv_find_pion_rt_c`: `$PION_SRC/std` (a source
+/// checkout), `<exe>/../share/pion/std` (an installed prefix or release
+/// archive), `<exe>/../std` (`out/pionc` of a source checkout). `""` if none.
+fn drv_find_std_root(world : World) -> String {
+  let env_src = drv_env_str(world, "PION_SRC")
+  if env_src.length() > 0 {
+    let s0 = drv_join_path(env_src, "std")
+    if fs_is_dir(world, s0) {
+      return drv_normalize_path(drv_abs_path(world, s0))
+    }
+  }
+  let exe_dir = drv_self_exe_dir(world)
+  if exe_dir.length() > 0 {
+    let s1 = drv_parent_rel(exe_dir, "share/pion/std")
+    if fs_is_dir(world, s1) {
+      return drv_normalize_path(s1)
+    }
+    let s2 = drv_parent_rel(exe_dir, "std")
+    if fs_is_dir(world, s2) {
+      return drv_normalize_path(s2)
+    }
+  }
+  ""
+}
+
+///|
+/// Sorted names of the packages under a standard library root (the
+/// sub-directories holding a `pion.toml`).
+fn drv_std_list_packages(world : World, root : String) -> Array[String] {
+  let out : Array[String] = []
+  if root.length() == 0 {
+    return out
+  }
+  let entries = fs_list_dir(world, root)
+  let mut i = 0
+  while i < entries.length() {
+    let e = entries[i]
+    if manifest_valid_dep_name(e) &&
+      fs_exists(world, drv_join_path(drv_join_path(root, e), "pion.toml")) {
+      out.push(e)
+    }
+    i = i + 1
+  }
+  drv_sort_strings_in_place(out)
+  out
+}
+
+///|
+/// `E_STD_NOT_FOUND` message: where `pionc` looked and how to fix it.
+fn drv_std_not_found_msg(dep_name : String, mf_path : String) -> String {
+  "E_STD_NOT_FOUND: dependency `" +
+  dep_name +
+  "` (" +
+  mf_path +
+  ") uses `std = true`, but no standard library ships with this pionc (looked in $PION_SRC/std, <pionc dir>/../share/pion/std and <pionc dir>/../std); reinstall pionc with `sh scripts/install.sh` from a pion checkout, or set `PION_SRC=<path to a pion checkout>`"
+}
+
+///|
+/// The directory of standard library package `pkg` for a `{ std = true }`
+/// edge (`E_STD_NOT_FOUND` / `E_STD_UNKNOWN_PACKAGE` otherwise).
+fn drv_std_dep_dir(
+  world : World,
+  ctx : DrvGitCtx,
+  dep_name : String,
+  pkg : String,
+  mf_path : String,
+) -> Result[String, String] {
+  if !ctx.std_root_probed {
+    ctx.std_root_probed = true
+    ctx.std_root = drv_find_std_root(world)
+  }
+  if ctx.std_root.length() == 0 {
+    return Err(drv_std_not_found_msg(dep_name, mf_path))
+  }
+  let dir = drv_join_path(ctx.std_root, pkg)
+  if fs_exists(world, drv_join_path(dir, "pion.toml")) {
+    return Ok(dir)
+  }
+  let avail = drv_std_list_packages(world, ctx.std_root)
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < avail.length() {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string(avail[i])
+    i = i + 1
+  }
+  Err(
+    "E_STD_UNKNOWN_PACKAGE: dependency `" +
+    dep_name +
+    "` (" +
+    mf_path +
+    ") asks for standard library package `" +
+    pkg +
+    "`, which is not in " +
+    ctx.std_root +
+    " (available: " +
+    sb.to_string() +
+    "); fix the name, or use a registry package with `pionc add " +
+    pkg +
+    "`",
+  )
+}
+
+///|
 fn drv_ensure_msvc_rt_obj(
   world : World,
   cc_bin : String,
@@ -7998,6 +8105,10 @@ struct DrvGitCtx {
   pin_seen : Map[String, Bool]
   /// Per-load memoization of checkouts whose `.used` LRU marker was checked/updated.
   touched_co : Map[String, Bool]
+  /// Standard library root (`drv_find_std_root`), probed lazily on the first
+  /// `{ std = true }` edge of this load so graphs without one pay no I/O.
+  mut std_root : String
+  mut std_root_probed : Bool
 }
 
 ///|
@@ -8016,6 +8127,9 @@ struct DrvGitOrigin {
   git_url : String
   rev : String
   checkout_root : String
+  /// A package of the toolchain's standard library (`{ std = true }`):
+  /// `checkout_root` is the std root and `source_id` is `std|<rel dir>`.
+  is_std : Bool
 }
 
 ///|
@@ -11362,7 +11476,7 @@ fn drv_git_dep_dir(
   }
   Ok(DrvGitResolved::{
     dir: dir,
-    origin: DrvGitOrigin::{ git_url: url, rev: rev, checkout_root: co },
+    origin: DrvGitOrigin::{ git_url: url, rev: rev, checkout_root: co, is_std: false },
   })
 }
 
@@ -11466,12 +11580,20 @@ fn drv_load_dep_edges(
     let mut child_git_origin : Option[DrvGitOrigin] = None
     // Dependencies inherited from the package's own workspace are never redirected
     // onto a same-named consumer root pin.
+    // Standard library packages only ever reach each other (`std|<name>`):
+    // their relative `../<dep>` paths are never redirected onto root pins.
+    let in_std = match git_origin {
+      Some(go) => go.is_std
+      None => false
+    }
     let is_ext_git_pkg = match git_origin {
       Some(_) => true
       None => drv_is_external_pkg(world, ctx, norm_dir)
     }
     let mut used_root_pin = false
     if !raw_dep.workspace &&
+      !dep.std &&
+      !in_std &&
       is_ext_git_pkg &&
       !manifest_dep_is_git(dep) &&
       dep.package.length() == 0 {
@@ -11504,6 +11626,19 @@ fn drv_load_dep_edges(
     }
     if used_root_pin {
       ()
+    } else if dep.std {
+      match drv_std_dep_dir(world, ctx, dep.name, want_pkg, drv_join_path(display_dir, "pion.toml")) {
+        Err(e) => return Err(e)
+        Ok(d) => {
+          dep_dir = d
+          child_git_origin = Some(DrvGitOrigin::{
+            git_url: "",
+            rev: "",
+            checkout_root: ctx.std_root,
+            is_std: true,
+          })
+        }
+      }
     } else if manifest_dep_is_git(dep) {
       match drv_git_dep_dir(world, ctx, dep) {
         Err(e) => return Err(e)
@@ -11623,8 +11758,12 @@ fn drv_load_workspace_dfs(
     Some(go) => {
       let co_canon = drv_canon_dir_cached(world, ctx.canon_memo, go.checkout_root)
       let co_rel = pkg_rebase_rel_path(co_canon, norm_dir)
-      let sub = if co_rel == "." { "" } else { co_rel }
-      (pkg_source_id_git(go.git_url, go.rev, sub, mf.name), false)
+      if go.is_std {
+        (pkg_source_id_std(co_rel), false)
+      } else {
+        let sub = if co_rel == "." { "" } else { co_rel }
+        (pkg_source_id_git(go.git_url, go.rev, sub, mf.name), false)
+      }
     }
     None => {
       let rel_loc = pkg_rebase_rel_path(ctx.anchor_root, norm_dir)
@@ -12560,6 +12699,8 @@ fn drv_load_workspace_core_ex(
     pin_revs: [],
     pin_seen: Map([]),
     touched_co: Map([]),
+    std_root: "",
+    std_root_probed: false,
   }
   // Collect tiered unaliased root/workspace pin candidates lazily before DFS so
   // external git-cached packages unify unaliased relative `../<dep>` paths with
@@ -13011,8 +13152,10 @@ fn drv_load_workspace_nodes(
 }
 
 ///|
+/// A package that is not the user's own: a git dependency or a standard
+/// library package (`std|...`). `pionc test` / `lint` never select them.
 fn drv_is_git_source_id(source_id : String) -> Bool {
-  drv_starts_with(source_id, "git|")
+  drv_starts_with(source_id, "git|") || drv_starts_with(source_id, "std|")
 }
 
 ///|
@@ -33965,12 +34108,12 @@ fn drv_test_fail(world : World, as_json : Bool, msg : String) -> Int {
     if drv_starts_with(msg, "{\"ok\":") || drv_starts_with(msg, "{\"diagnostics\":") {
       io_println(world, msg)
     } else {
-      io_println(world, "{\"ok\":false,\"error\":" + drv_json_q(msg) + "}")
+      io_println(world, "{\"ok\":false," + drv_json_err_fields(msg) + "}")
     }
   } else if drv_starts_with(msg, "error:") || drv_starts_with(msg, "{") {
     io_eprintln(world, msg)
   } else {
-    io_eprintln(world, "error: " + msg)
+    io_eprintln(world, drv_err_text(msg))
   }
   1
 }
@@ -37234,7 +37377,7 @@ fn drv_run_fetch_cmd(
   }
   let ws = match drv_load_workspace_opts(world, root_dir, locked, offline, "") {
     Err(msg) => {
-      io_eprintln(world, "error: " + msg)
+      io_eprintln(world, drv_err_text(msg))
       return 1
     }
     Ok(v) => v
@@ -37258,7 +37401,15 @@ fn drv_run_fetch_cmd(
     sb.write_string(",\"dir\":")
     sb.write_string(json_quote(node.dir))
     sb.write_string(",\"source\":")
-    sb.write_string(if drv_is_git_source_id(node.source_id) { "\"git\"" } else { "\"path\"" })
+    sb.write_string(
+      if drv_starts_with(node.source_id, "std|") {
+        "\"std\""
+      } else if drv_is_git_source_id(node.source_id) {
+        "\"git\""
+      } else {
+        "\"path\""
+      },
+    )
     sb.write_string("}")
     i = i + 1
   }
@@ -37303,9 +37454,9 @@ fn drv_run_init_cmd(
     files.push(drv_join_path(dir, "pion.toml"))
     files.push(drv_join_path(dir, "src/main.pion"))
     files.push(drv_join_path(dir, "main_test.pion"))
-    contents.push(init_pion_toml(name))
-    contents.push(init_main_source(name))
-    contents.push(init_test_source(name))
+    contents.push(init_cli_pion_toml(name))
+    contents.push(init_cli_main_source(name))
+    contents.push(init_cli_test_source(name))
   } else if tmpl == "service" {
     files.push(drv_join_path(dir, "pion.toml"))
     files.push(drv_join_path(dir, "src/worker.pion"))
@@ -37926,12 +38077,165 @@ fn drv_restore_file(world : World, path : String, existed : Bool, text : String)
 
 ///|
 fn drv_cmd_fail(world : World, as_json : Bool, msg : String) -> Int {
+  let code = drv_msg_code_prefix(msg)
+  if code.length() > 0 {
+    return drv_cmd_fail_code(world, as_json, code, msg)
+  }
   if as_json {
     io_println(world, "{\"ok\":false,\"error\":" + json_quote(msg) + "}")
   } else {
     io_eprintln(world, "error: " + msg)
   }
   1
+}
+
+///|
+/// The stable diagnostic code a driver error message starts with
+/// (`E_STD_NOT_FOUND: ...` → `E_STD_NOT_FOUND`), or `""`.
+fn drv_msg_code_prefix(msg : String) -> String {
+  if !drv_starts_with(msg, "E_") {
+    return ""
+  }
+  let mut i = 2
+  while i < msg.length() {
+    let c = str_code_at(msg, i)
+    if c == 58 {
+      if i + 1 < msg.length() && str_code_at(msg, i + 1) == 32 {
+        return slice_str(msg, 0, i)
+      }
+      return ""
+    }
+    if !((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95) {
+      return ""
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+/// `"code":"<CODE>","error":"..."` for a message carrying a code prefix
+/// (`drv_msg_code_prefix`), else `"error":"..."` (JSON object fields).
+fn drv_json_err_fields(msg : String) -> String {
+  let code = drv_msg_code_prefix(msg)
+  if code.length() == 0 {
+    return "\"error\":" + drv_json_q(msg)
+  }
+  "\"code\":" +
+  drv_json_q(code) +
+  ",\"error\":" +
+  drv_json_q(slice_str(msg, code.length() + 2, msg.length()))
+}
+
+///|
+/// Appends `W_STD_DUPLICATE` warnings (serialized JSON objects) to `out`: a
+/// standard library package reached through `{ std = true }` (`std|<name>`)
+/// and also through a `path` / `git` dependency on a copy of `std/<name>` is
+/// loaded as two distinct packages whose types do not interoperate.
+fn drv_std_dup_warnings(nodes : Array[PkgNodeInput], out : Array[String]) -> Unit {
+  let std_names : Map[String, Bool] = Map([])
+  for n in nodes {
+    if drv_starts_with(n.source_id, "std|") {
+      std_names.set(n.declared_name, true)
+    }
+  }
+  if std_names.length() == 0 {
+    return
+  }
+  for n in nodes {
+    if !drv_starts_with(n.source_id, "std|") && std_names.contains(n.declared_name) {
+      if drv_ends_with(drv_fwd_slashes(n.dir), "/std/" + n.declared_name) {
+        let name = n.declared_name
+        out.push(
+          "{\"code\":\"W_STD_DUPLICATE\",\"package\":" +
+          drv_json_q(name) +
+          ",\"dir\":" +
+          drv_json_q(n.dir) +
+          ",\"message\":" +
+          drv_json_q(
+            "standard library package `" +
+            name +
+            "` is loaded twice: once with `std = true` and once from " +
+            n.dir +
+            "; the two copies are distinct packages and their types do not mix",
+          ) +
+          ",\"fixit\":" +
+          drv_json_q(
+            "replace the `path`/`git` dependency on " +
+            n.dir +
+            " with `" +
+            name +
+            " = { std = true }`",
+          ) +
+          "}",
+        )
+      }
+    }
+  }
+}
+
+///|
+/// `p` with every `\\` turned into `/`.
+fn drv_fwd_slashes(p : String) -> String {
+  let sb = StringBuilder()
+  let mut run = 0
+  let mut i = 0
+  while i < p.length() {
+    if str_code_at(p, i) == 92 {
+      sb.write_string(slice_str(p, run, i))
+      sb.write_string("/")
+      run = i + 1
+    }
+    i = i + 1
+  }
+  if run == 0 {
+    return p
+  }
+  sb.write_string(slice_str(p, run, p.length()))
+  sb.to_string()
+}
+
+///|
+/// `check_json` (`{"ok":...,"diagnostics":[...]}`) with a trailing
+/// `"warnings":[...]` field when there are any (unchanged otherwise).
+fn drv_json_with_warnings(check_json : String, warnings : Array[String]) -> String {
+  if warnings.length() == 0 || !drv_ends_with(check_json, "}") {
+    return check_json
+  }
+  let sb = StringBuilder()
+  sb.write_string(slice_str(check_json, 0, check_json.length() - 1))
+  sb.write_string(",\"warnings\":[")
+  let mut i = 0
+  while i < warnings.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(warnings[i])
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
+/// A pipeline error already worded for stderr, with a leading code prefix
+/// (`E_X: ...`) rendered as `error[E_X]: ...`.
+fn drv_coded_err_text(msg : String) -> String {
+  if drv_msg_code_prefix(msg).length() > 0 {
+    drv_err_text(msg)
+  } else {
+    msg
+  }
+}
+
+///|
+/// `error[E_X]: ...` for a message carrying a code prefix, else `error: ...`.
+fn drv_err_text(msg : String) -> String {
+  let code = drv_msg_code_prefix(msg)
+  if code.length() == 0 {
+    return "error: " + msg
+  }
+  "error[" + code + "]: " + slice_str(msg, code.length() + 2, msg.length())
 }
 
 ///|
@@ -40719,7 +41023,7 @@ fn drv_ws_diagnostics_cached(
 }
 
 ///|
-/// `pionc add [--json] [--dev] <name> (--path <p> | --git <url> [--tag|--rev|--branch <r>]
+/// `pionc add [--json] [--dev] <name> (--std | --path <p> | --git <url> [--tag|--rev|--branch <r>]
 /// [--subdir <s>] | [--registry <url_or_path>]) [dir]`: sets the dependency in
 /// `pion.toml` (in place, idempotent), resolves it into the shared cache and
 /// `pion.lock`; both files are restored when resolution fails.
@@ -40736,6 +41040,7 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
   let mut registry = ""
   let mut registry_set = false
   let mut dev = false
+  let mut std_dep = false
   let mut i = 2
   while i < args.length() {
     let a = args[i]
@@ -40744,6 +41049,8 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
       as_json = true
     } else if a == "--dev" {
       dev = true
+    } else if a == "--std" {
+      std_dep = true
     } else if a == "--path" && has_val {
       path = args[i + 1]
       i = i + 1
@@ -40781,7 +41088,7 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
     return drv_cmd_fail_code(world, as_json, "E_INVALID_ARGS", "--registry needs a non-empty URL or path")
   }
   if name.length() == 0 {
-    return drv_cmd_fail(world, as_json, "usage: pionc add [--json] [--dev] <name> (--path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]")
+    return drv_cmd_fail(world, as_json, "usage: pionc add [--json] [--dev] <name> (--std | --path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]")
   }
   if !manifest_valid_dep_name(name) {
     return drv_cmd_fail(world, as_json, "invalid package name `" + name + "`")
@@ -40795,6 +41102,14 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
   }
   if branch.length() > 0 {
     nrefs = nrefs + 1
+  }
+  if std_dep && (path.length() > 0 || git.length() > 0 || registry_set) {
+    return drv_cmd_fail_code(
+      world,
+      as_json,
+      "E_INVALID_ARGS",
+      "--std cannot be combined with --path, --git or --registry",
+    )
   }
   if path.length() > 0 && (git.length() > 0 || registry.length() > 0) {
     return drv_cmd_fail(world, as_json, "--path cannot be combined with --git or --registry")
@@ -40855,7 +41170,14 @@ fn drv_run_add_cmd(world : World, args : Array[String]) -> Int {
   let fetched : Map[String, Bool] = Map([])
   let mut source = ""
   let mut location = ""
-  let dep = if path.length() > 0 {
+  let dep = if std_dep {
+    // Existence is checked by the workspace load below (E_STD_NOT_FOUND /
+    // E_STD_UNKNOWN_PACKAGE, restoring pion.toml).
+    let std_root = drv_find_std_root(world)
+    source = "std"
+    location = if std_root.length() > 0 { drv_join_path(std_root, name) } else { "" }
+    ManifestDep::{ ..manifest_dep_new(name, "", "", "", "", "", ""), std: true }
+  } else if path.length() > 0 {
     let dep_dir = drv_resolve_rel_path(drv_canon_dir(world, root_dir), path)
     if !fs_exists(world, drv_join_path(dep_dir, "pion.toml")) {
       return drv_cmd_fail(world, as_json, "no pion.toml in " + dep_dir)
@@ -41195,6 +41517,7 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
             registry: nd.registry,
             version: nd.version,
             workspace: false,
+            std: false,
           }
           new_text = if di < n_upd_prod {
             manifest_set_dependency(new_text, kept_nd)
@@ -41236,6 +41559,7 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
                 registry: nd.registry,
                 version: nd.version,
                 workspace: false,
+                std: false,
               }
               if mf.is_workspace {
                 new_text = manifest_set_workspace_dependency(new_text, kept_wd)
@@ -41513,6 +41837,7 @@ fn drv_collect_check_diags(
   locked : Bool,
   offline : Bool,
   target_override : String,
+  warnings_out : Array[String],
 ) -> Result[Array[Diagnostic], String] {
   let manifest_dirs : Array[String] = []
   let mut n_manifest = 0
@@ -41554,7 +41879,10 @@ fn drv_collect_check_diags(
         0,
       ) {
         Err(msg) => return Err(msg)
-        Ok(ws) => ws_loads.push(Some(ws))
+        Ok(ws) => {
+          drv_std_dup_warnings(ws.nodes, warnings_out)
+          ws_loads.push(Some(ws))
+        }
       }
       gi = gi + 1
     }
@@ -41939,6 +42267,7 @@ fn drv_run_check_fix_cmd(
       locked,
       offline,
       target_override,
+      [],
     ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(ds) => ds
@@ -42057,6 +42386,7 @@ fn drv_run_check_fix_cmd(
     locked,
     offline,
     target_override,
+    [],
   ) {
     Err(msg) => return drv_cmd_fail(world, as_json, msg)
     Ok(ds) => ds
@@ -42094,6 +42424,8 @@ fn drv_run_check_fix_cmd(
 struct DrvLintEval {
   has_errors : Bool
   diagnostics : Array[Diagnostic]
+  /// `W_STD_DUPLICATE` objects (`drv_std_dup_warnings`); never fail the run.
+  warnings : Array[String]
   /// Exact source file paths eligible for `--fix` (non-symlink regular files
   /// physically owned by a selected package or explicit standalone target).
   allowed_files : Map[String, Bool]
@@ -42490,6 +42822,7 @@ fn drv_lint_eval(
   let allowed_files : Map[String, Bool] = Map([])
   let owned_pkg_dir : Map[String, String] = Map([])
   let owned_pkg_canon : Map[String, String] = Map([])
+  let lint_warnings : Array[String] = []
   let mut all_pkg_canon_dirs_out : Array[String] = []
   let disk_snapshots : Map[String, String] = Map([])
   let read_paths : Array[String] = []
@@ -42566,6 +42899,7 @@ fn drv_lint_eval(
         }
 
         let nodes = ws.nodes
+        drv_std_dup_warnings(nodes, lint_warnings)
         let all_pkg_canon_dirs : Array[String] = []
         let names : Array[String] = []
         let dep_lists : Array[Array[String]] = []
@@ -42580,6 +42914,7 @@ fn drv_lint_eval(
         let topo = topo_sort_packages(names, dep_lists)
         if topo.diagnostics.length() > 0 {
           return Ok(DrvLintEval::{
+            warnings: lint_warnings,
             has_errors: true,
             diagnostics: drv_lint_strip_disallowed_edits(
               lint_sort_and_dedup_diags(topo.diagnostics),
@@ -43023,6 +43358,7 @@ fn drv_lint_eval(
         // Fail fast before running lint on any package if any `E_*` exists.
         if err_diags.length() > 0 {
           return Ok(DrvLintEval::{
+            warnings: lint_warnings,
             has_errors: true,
             diagnostics: drv_lint_strip_disallowed_edits(
               lint_sort_and_dedup_diags(err_diags),
@@ -43108,6 +43444,7 @@ fn drv_lint_eval(
           ci = ci + 1
         }
         return Ok(DrvLintEval::{
+          warnings: lint_warnings,
           has_errors: false,
           diagnostics: drv_lint_strip_disallowed_edits(
             lint_sort_and_dedup_diags(lint_diags),
@@ -43170,6 +43507,7 @@ fn drv_lint_eval(
   )
   if cr.diagnostics.length() > 0 {
     return Ok(DrvLintEval::{
+      warnings: lint_warnings,
       has_errors: true,
       diagnostics: drv_lint_strip_disallowed_edits(
         lint_sort_and_dedup_diags(cr.diagnostics),
@@ -43191,6 +43529,7 @@ fn drv_lint_eval(
     allowed_files,
   )
   Ok(DrvLintEval::{
+    warnings: lint_warnings,
     has_errors: false,
     diagnostics: lds,
     allowed_files: allowed_files,
@@ -43210,12 +43549,12 @@ fn drv_lint_fix_fail(world : World, as_json : Bool, msg : String) -> Int {
   if as_json {
     io_println(
       world,
-      "{\"ok\":false,\"error\":" +
-      json_quote(msg) +
+      "{\"ok\":false," +
+      drv_json_err_fields(msg) +
       ",\"fixed\":0,\"files\":[],\"diagnostics\":[]}",
     )
   } else {
-    io_eprintln(world, "error: " + msg)
+    io_eprintln(world, drv_err_text(msg))
   }
   1
 }
@@ -44933,6 +45272,17 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   }
   let wasm_rt_path = drv_resolve_wasm_rt(world)
   let wasm_rt_exists = fs_exists(world, wasm_rt_path)
+  let std_root = drv_find_std_root(world)
+  let std_pkgs = drv_std_list_packages(world, std_root)
+  let std_list = StringBuilder()
+  let mut spi = 0
+  while spi < std_pkgs.length() {
+    if spi > 0 {
+      std_list.write_string(", ")
+    }
+    std_list.write_string(std_pkgs[spi])
+    spi = spi + 1
+  }
   let cc_raw = drv_resolve_cc_driver(world, host_target, false)
   let cc_resolved = drv_find_tool_path(world, cc_raw)
   let cc_exists = cc_resolved.length() > 0
@@ -45011,7 +45361,20 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
     sb.write_string(json_quote(wasm_rt_path))
     sb.write_string(",\"exists\":")
     sb.write_string(if wasm_rt_exists { "true" } else { "false" })
-    sb.write_string("},\"cc\":{\"path\":")
+    sb.write_string("},\"std\":{\"path\":")
+    sb.write_string(json_quote(std_root))
+    sb.write_string(",\"exists\":")
+    sb.write_string(if std_root.length() > 0 { "true" } else { "false" })
+    sb.write_string(",\"packages\":[")
+    spi = 0
+    while spi < std_pkgs.length() {
+      if spi > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(std_pkgs[spi]))
+      spi = spi + 1
+    }
+    sb.write_string("]},\"cc\":{\"path\":")
     sb.write_string(json_quote(cc_path))
     sb.write_string(",\"exists\":")
     sb.write_string(if cc_exists { "true" } else { "false" })
@@ -45065,6 +45428,15 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
       "  wasm_rt:   " +
       wasm_rt_path +
       (if wasm_rt_exists { " [ok]" } else { " [missing]" }),
+    )
+    io_println(
+      world,
+      "  std:       " +
+      (if std_root.length() > 0 {
+        std_root + " [ok: " + std_list.to_string() + "]"
+      } else {
+        "(not found; `{ std = true }` dependencies cannot resolve)"
+      }),
     )
     io_println(
       world,
@@ -45359,7 +45731,7 @@ fn drv_usage_text() -> String {
   "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
   "  pionc init [--template cli|service|invar-app] [--json] <dir>\n" +
   "  pionc fetch [--locked] [--offline] [--json] [dir]\n" +
-  "  pionc add [--json] [--dev] <name> (--path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]\n" +
+  "  pionc add [--json] [--dev] <name> (--std | --path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]\n" +
   "  pionc remove [--json] <name> [dir]\n" +
   "  pionc update [--json] [pkg] [dir]\n" +
   "  pionc search [--json] [--offline] [--refresh] [--registry <url_or_path>] [--category <cat>] [query...]\n" +
@@ -46243,6 +46615,7 @@ fn drv_main_dispatch(world : World) -> Int {
         target_override,
       )
     }
+    let check_warnings : Array[String] = []
     match drv_collect_check_diags(
       world,
       targets,
@@ -46252,10 +46625,11 @@ fn drv_main_dispatch(world : World) -> Int {
       locked,
       offline,
       target_override,
+      check_warnings,
     ) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(all_diags) => {
-        io_println(world, check_result_to_json(all_diags))
+        io_println(world, drv_json_with_warnings(check_result_to_json(all_diags), check_warnings))
         if all_diags.length() > 0 {
           return 1
         }
@@ -46335,7 +46709,7 @@ fn drv_main_dispatch(world : World) -> Int {
     match drv_lint_eval(world, targets, locked, offline, target_override, Map([])) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(ev) => {
-        io_println(world, check_result_to_json(ev.diagnostics))
+        io_println(world, drv_json_with_warnings(check_result_to_json(ev.diagnostics), ev.warnings))
         if ev.has_errors || ev.diagnostics.length() > 0 {
           return 1
         }
@@ -47209,7 +47583,7 @@ fn drv_main_dispatch(world : World) -> Int {
       }
     }
     if !final_ok {
-      io_eprintln(world, final_err)
+      io_eprintln(world, drv_coded_err_text(final_err))
     }
     let pub_rc = match diag {
       Some(d) => drv_diag_publish_report(world, d, diag_path, build_resolve_target, final_ok)
@@ -47470,7 +47844,7 @@ fn drv_main_dispatch(world : World) -> Int {
     ) {
       Err(msg) => {
         drv_cas_pin_close(world, run_pin)
-        io_eprintln(world, msg)
+        io_eprintln(world, drv_coded_err_text(msg))
         return 1
       }
       Ok(bin_path) => {

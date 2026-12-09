@@ -1,6 +1,7 @@
 #!/bin/sh
 # Install the relocatable Pion toolchain to PREFIX (default: $HOME/.pion).
 # Usage: sh scripts/install.sh [--prefix <dir>] [--no-bootstrap]
+#   PIONC=<path> installs that compiler binary instead of the newest out/pionc*.
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -41,6 +42,10 @@ case "$UNAME_S" in
 esac
 
 find_pionc() {
+  if [ -n "${PIONC:-}" ]; then
+    printf '%s' "$PIONC"
+    return 0
+  fi
   for cand in \
     "$OUT_DIR/pionc2${EXE_EXT}" \
     "$OUT_DIR/pionc_linux" \
@@ -189,6 +194,8 @@ fi
 if [ -f "$ROOT_DIR/runtime/pion_simd_strip.c" ]; then
   cp "$ROOT_DIR/runtime/pion_simd_strip.c" "$PREFIX/share/pion/runtime/pion_simd_strip.c"
 fi
+# Standard library for `{ std = true }` dependencies (sources + csrc, no tests).
+sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$PREFIX/share/pion/std"
 
 echo "Installed Pion toolchain to $PREFIX"
 (
