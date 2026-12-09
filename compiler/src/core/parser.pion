@@ -4323,6 +4323,17 @@ pub struct DeclAttrs {
 }
 
 ///|
+/// Names accepted by `p_parse_decl_attrs` (did-you-mean candidates).
+fn p_supported_attr_names() -> Array[String] {
+  ["derive", "no_io", "render_thread", "into", "verify", "verify_opaque", "wasm_import", "thread_local"]
+}
+
+///|
+fn p_supported_attrs_msg() -> String {
+  "Pion supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(\"mod\"[, \"name\"])`, `#thread_local`, and the file-level `#![no_io]`, `#![render_thread]`, `#![verify]`"
+}
+
+///|
 fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut derive_eq = false
   let mut no_io = false
@@ -4366,6 +4377,52 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
           attr_name == "verify_opaque" ||
           attr_name == "wasm_import" ||
           attr_name == "thread_local"
+        // Fail closed: an attribute that is not applied must never be ignored
+        // silently (a misspelt `#thread_locl` would otherwise compile as if absent).
+        // Rust-style `#[...]` / `#![...]` with an unknown name keep their
+        // `E_HABIT_RUST_ATTR` diagnostic below.
+        let hash_txt = if is_inner { "#!" } else { "#" }
+        let mut attr_bad = false
+        if attr_name == "" && !has_bracket {
+          attr_bad = true
+          let t = p_peek(p)
+          p_err(
+            p,
+            hash_sp,
+            "expected an attribute name after `" + hash_txt + "`; " + p_supported_attrs_msg(),
+            "attribute name",
+            if p_is_eof(p) { "end of file" } else { t.raw },
+            "remove the stray `" + hash_txt + "` or write a supported Pion attribute such as `#verify`",
+          )
+        } else if !is_known_attr && !has_bracket {
+          attr_bad = true
+          let shown = hash_txt + attr_name
+          let hint = match find_closest_name(attr_name, p_supported_attr_names(), 2) {
+            Some(c) => "did you mean `#" + c + "`? otherwise remove `" + shown + "`"
+            None => "remove `" + shown + "` or use a supported Pion attribute"
+          }
+          p_err(
+            p,
+            hash_sp,
+            "unknown attribute `" + shown + "`; " + p_supported_attrs_msg(),
+            "supported Pion attribute",
+            "`" + shown + "`",
+            hint,
+          )
+        } else if is_inner &&
+        (attr_name == "derive" || attr_name == "into" || attr_name == "verify_opaque") {
+          attr_bad = true
+          p_err(
+            p,
+            hash_sp,
+            "inner attribute `#!" +
+            attr_name +
+            "` is not supported; only `#![no_io]`, `#![render_thread]` and `#![verify]` apply to a whole file",
+            "`#" + attr_name + "` on a declaration",
+            "`#!" + attr_name + "`",
+            "replace `#!" + attr_name + "` with `#" + attr_name + "` directly above the declaration it applies to",
+          )
+        }
         if attr_name == "wasm_import" {
           if is_inner {
             p_err(
@@ -4532,6 +4589,18 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
             thread_local_span = hash_sp
           }
         } else if p_match_kind_lparen(p) {
+          if !attr_bad && is_known_attr && attr_name != "derive" {
+            // `#no_io(...)`, `#verify(...)`, ...: the attribute would be dropped.
+            attr_bad = true
+            p_err(
+              p,
+              hash_sp,
+              "`" + hash_txt + attr_name + "` does not take arguments",
+              "`" + hash_txt + attr_name + "`",
+              "`" + hash_txt + attr_name + "(...)`",
+              "remove `(...)` from `" + hash_txt + attr_name + "`",
+            )
+          }
           let mut pdepth = 1
           while !p_is_eof(p) && pdepth > 0 {
             let before = p.pos
@@ -4547,7 +4616,7 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               TIdent => {
                 let tr = p_peek_val(p)
                 p_skip(p)
-                if pdepth == 1 && attr_name == "derive" && tr == "Eq" {
+                if pdepth == 1 && !attr_bad && attr_name == "derive" && tr == "Eq" {
                   derive_eq = true
                 }
                 let _ = p_match_kind_comma(p)
@@ -4560,6 +4629,17 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               p_skip(p)
             }
           }
+        } else if attr_bad {
+          ()
+        } else if attr_name == "derive" {
+          p_err(
+            p,
+            hash_sp,
+            "`#derive` requires a parenthesized trait list such as `#derive(Eq)`",
+            "`#derive(Eq)`",
+            "`#derive`",
+            "write `#derive(Eq)` or remove `#derive`",
+          )
         } else if attr_name == "no_io" || attr_name == "render_thread" {
           if is_inner {
             file_no_io = true

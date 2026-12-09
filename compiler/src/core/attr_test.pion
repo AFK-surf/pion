@@ -1,0 +1,93 @@
+///| Declaration / file attributes fail closed (SPEC.md §3.2): an attribute the
+///| compiler would not apply is an error, never silently ignored.
+
+///|
+fn attr_diags(src : String) -> Array[Diagnostic] {
+  check_source_files("attr", ["attr.pion"], [src]).diagnostics
+}
+
+///|
+fn attr_expect(label : String, src : String, code : String, needle : String) -> Unit {
+  let ds = attr_diags(src)
+  let js = check_result_to_json(ds)
+  assert_true(ds.length() == 1 && ds[0].code == code, label + ": " + js)
+  assert_true(str_contains(js, needle), label + " lacks `" + needle + "`: " + js)
+}
+
+///|
+fn attr_ok(label : String, src : String) -> Unit {
+  let ds = attr_diags(src)
+  assert_true(ds.length() == 0, label + ": " + check_result_to_json(ds))
+}
+
+///|
+test "attrs: unknown, empty and argument-bearing attributes are E_PARSE" {
+  let f = "pub fn f() -> Int { 1 }\n"
+  attr_expect("unknown", "#foo\n" + f, "E_PARSE", "unknown attribute `#foo`")
+  attr_expect("unknown lists", "#foo\n" + f, "E_PARSE", "`#thread_local`, and the file-level `#![no_io]`")
+  attr_expect(
+    "misspelt",
+    "#thread_locl\nlet A : Int = 1\n" + f,
+    "E_PARSE",
+    "did you mean `#thread_local`?",
+  )
+  attr_expect("unknown args", "#foo(1, (2), \"x\")\n" + f, "E_PARSE", "unknown attribute `#foo`")
+  attr_expect("unknown inner", "\n#!foo\n" + f, "E_PARSE", "unknown attribute `#!foo`")
+  attr_expect("unknown inner args", "\n#!foo(a, b)\n" + f, "E_PARSE", "unknown attribute `#!foo`")
+  attr_expect("empty", "#\n" + f, "E_PARSE", "expected an attribute name after `#`")
+  attr_expect("empty inner", "\n#!\n" + f, "E_PARSE", "expected an attribute name after `#!`")
+  attr_expect("empty parens", "#(x)\n" + f, "E_PARSE", "expected an attribute name after `#`")
+  attr_expect("eof", f + "#foo\n", "E_PARSE", "unknown attribute `#foo`")
+  attr_expect("verify args", "#verify(x)\n" + f, "E_PARSE", "`#verify` does not take arguments")
+  attr_expect("no_io args", "#no_io()\n" + f, "E_PARSE", "`#no_io` does not take arguments")
+  attr_expect("bracket args", "#[verify_opaque(1)]\n" + f, "E_PARSE", "`#verify_opaque` does not take arguments")
+  attr_expect("inner verify args", "\n#!verify(1)\n" + f, "E_PARSE", "`#!verify` does not take arguments")
+  attr_expect("bare derive", "#derive\nstruct S { x : Int }\n", "E_PARSE", "`#derive` requires a parenthesized trait list")
+  // Methods of an `impl` block and attributes in front of `impl` go through the same path.
+  let tr = "struct S { x : Int }\ntrait T {\n  f(self : S) -> Int\n}\n"
+  attr_expect(
+    "impl method",
+    tr + "impl T for S {\n  #inlin\n  fn f(self : S) -> Int { self.x }\n}\n",
+    "E_PARSE",
+    "unknown attribute `#inlin`",
+  )
+  attr_expect(
+    "impl",
+    tr + "#verif\nimpl T for S {\n  fn f(self : S) -> Int { self.x }\n}\n",
+    "E_PARSE",
+    "did you mean `#verify`?",
+  )
+}
+
+///|
+test "attrs: declaration-only attributes reject the inner form" {
+  let f = "pub fn f() -> Int { 1 }\n"
+  attr_expect("into", "\n#!into\n" + f, "E_PARSE", "inner attribute `#!into` is not supported")
+  attr_expect("derive", "\n#!derive(Eq)\nstruct S { x : Int }\n", "E_PARSE", "inner attribute `#!derive` is not supported")
+  attr_expect("verify_opaque", "\n#!verify_opaque\n" + f, "E_PARSE", "inner attribute `#!verify_opaque` is not supported")
+  attr_expect("bracket into", "#![into]\n" + f, "E_PARSE", "inner attribute `#!into` is not supported")
+  attr_expect("bracket derive", "#![derive(Eq)]\nstruct S { x : Int }\n", "E_PARSE", "inner attribute `#!derive` is not supported")
+}
+
+///|
+test "attrs: Rust-style #[unknown] keeps E_HABIT_RUST_ATTR; supported forms stay clean" {
+  let f = "pub fn f() -> Int { 1 }\n"
+  attr_expect("rust", "#[foo]\n" + f, "E_HABIT_RUST_ATTR", "unsupported Rust-style attribute `#[foo]`")
+  attr_expect("rust args", "#[inline(always)]\n" + f, "E_HABIT_RUST_ATTR", "`#[inline]`")
+  attr_expect("rust inner", "#![foo]\n" + f, "E_HABIT_RUST_ATTR", "`#[foo]`")
+  attr_expect("rust test", "#[test]\n" + f, "E_HABIT_RUST_ATTR", "use `test \\\"name\\\" { ... }`")
+  attr_ok(
+    "supported",
+    "#derive(Eq)\nstruct S { x : Int }\n" +
+    "#[derive(Eq)]\nstruct T { x : Int }\n" +
+    "#derive(Eq, Show)\nstruct U { x : Int }\n" +
+    "#verify\npub fn a() -> Int { 1 }\n" +
+    "#[verify]\npub fn b() -> Int { 1 }\n" +
+    "#verify_opaque\npub fn c() -> Int { 1 }\n" +
+    "#no_io\npub fn d() -> Int { 1 }\n" +
+    "#[render_thread]\npub fn e() -> Int { 1 }\n" +
+    "#thread_local\nlet A : Int = 1\n" +
+    "#![verify]\n#![no_io]\n#!render_thread\n#!verify\n",
+  )
+  attr_ok("shebang", "#!/usr/bin/env pionc run\n" + f)
+}
