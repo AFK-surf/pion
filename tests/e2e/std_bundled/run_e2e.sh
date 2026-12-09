@@ -385,4 +385,84 @@ set -e
 [ "$RRC" = 2 ] || fail "pionc run -- <unknown> must exit 2, got $RRC"
 echo "std_bundled 11) init --template cli: check/test/fmt/lint, --help/--version/--json, exit 2: OK"
 
+# --- 12) review regressions ---------------------------------------------------
+# 12a) `pionc update <std pkg>` says it follows pionc (single package, workspace root, member).
+cd "$W"
+for CASE in single wsroot member; do
+  U="$W/upd_$CASE"
+  mkdir -p "$U/src"
+  printf 'pub fn main(world : World) -> Int {\n  0\n}\n' > "$U/src/main.pion"
+  case "$CASE" in
+    single) printf '[package]\nname = "u"\nversion = "0.1.0"\n\n[dependencies]\nos = { std = true }\n' > "$U/pion.toml"; UDIR="$U" ;;
+    wsroot) printf '[package]\nname = "u"\nversion = "0.1.0"\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\nos = { std = true }\n' > "$U/pion.toml"; UDIR="$U" ;;
+    member)
+      printf '[workspace]\nmembers = ["m"]\n\n[workspace.dependencies]\nos = { std = true }\n' > "$U/pion.toml"
+      mkdir -p "$U/m/src"
+      printf 'pub fn main(world : World) -> Int {\n  0\n}\n' > "$U/m/src/main.pion"
+      printf '[package]\nname = "m"\nversion = "0.1.0"\n\n[dependencies]\nos = { workspace = true }\n' > "$U/m/pion.toml"
+      UDIR="$U/m" ;;
+  esac
+  set +e
+  UJ="$("$PIONC" update --json os "$UDIR")"
+  set -e
+  expect "$UJ" '^{"ok":false,"error":"`os` is a standard library dependency' "update std dep ($CASE)"
+  expect_not "$UJ" 'path dependency' "update std dep is not a path dep ($CASE)"
+done
+# 12b) a candidate std root counts only if it holds std packages; otherwise the next one is tried.
+mkdir -p "$W/emptysrc/std" "$W/lay1/bin" "$W/lay1/share/pion/std" "$W/lay2/bin" "$W/lay2/std"
+cp "$PIONC" "$W/lay1/bin/pionc"
+cp "$PIONC" "$W/lay2/bin/pionc"
+sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$W/lay2/share/pion/std"
+set +e
+E="$(PION_SRC="$W/emptysrc" "$W/bare/bin/pionc" check --json "$BAD")"
+set -e
+expect "$E" '^{"ok":false,"code":"E_STD_NOT_FOUND"' "empty \$PION_SRC/std is not a std root"
+expect "$(PION_SRC="$W/emptysrc" "$PIONC" fetch --json "$APP")" "\"dir\":\"$ROOT_DIR/std/os\"" "empty \$PION_SRC/std falls back to <pionc>/../std"
+set +e
+E="$("$W/lay1/bin/pionc" check --json "$BAD")"
+set -e
+expect "$E" '^{"ok":false,"code":"E_STD_NOT_FOUND"' "empty share/pion/std is not a std root"
+expect "$("$W/lay2/bin/pionc" fetch --json "$APP")" '/lay2/share/pion/std/os","source":"std"' "empty <pionc>/../std does not hide share/pion/std"
+mkdir -p "$W/lay3/bin" "$W/lay3/share/pion/std"
+cp "$PIONC" "$W/lay3/bin/pionc"
+sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$W/lay3/std"
+expect "$("$W/lay3/bin/pionc" fetch --json "$APP")" '/lay3/std/os","source":"std"' "empty share/pion/std falls back to <pionc>/../std"
+# 12c) a type mismatch between std http and a git copy names the std source and suggests std = true.
+HREPO="$W/repos/httpcopy"
+mkdir -p "$HREPO/std"
+cp -R "$ROOT_DIR/std/http" "$HREPO/std/http"
+(cd "$HREPO" && $G init -q && $G add -A && $G commit -q -m http)
+MIS="$W/mis"
+mkdir -p "$MIS/src"
+cat > "$MIS/pion.toml" <<EOF
+[package]
+name = "mis"
+version = "0.1.0"
+
+[dependencies]
+http = { std = true }
+ghttp = { package = "http", git = "file://$HREPO", subdir = "std/http" }
+EOF
+cat > "$MIS/src/main.pion" <<'EOF'
+import "http"
+import "ghttp"
+
+fn take(f : ghttp::HttpFramer) -> Int {
+  0
+}
+
+pub fn main(world : World) -> Int {
+  take(http::http_framer_new(true))
+}
+EOF
+set +e
+MJ="$("$PIONC" check --json "$MIS")"
+set -e
+expect "$MJ" '"code":"E_TYPE_MISMATCH"' "std vs git http mismatch"
+expect "$MJ" 'std http' "mismatch names the std source"
+expect_not "$MJ" 'std|http' "mismatch does not print the raw source id"
+MFIX="$(printf '%s' "$MJ" | python3 -c 'import json, sys; print(" ".join(d.get("fixit", "") for d in json.load(sys.stdin)["diagnostics"]))')"
+expect "$MFIX" 'http = { std = true }' "mismatch fixit suggests std = true"
+echo "std_bundled 12) update std dep, std root validation and fallback, std mismatch fixit: OK"
+
 echo "std_bundled e2e: ALL CHECKS PASSED"

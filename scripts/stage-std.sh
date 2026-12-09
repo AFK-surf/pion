@@ -1,8 +1,8 @@
 #!/bin/sh
 # Copy the standard library that `{ std = true }` dependencies resolve in into
 # a toolchain layout: every `std/<pkg>/` holding a `pion.toml`, with its
-# `pion.toml`, sources and native `csrc/`, but without `e2e/` directories and
-# `*_test.pion` files. The destination is replaced, so no stale file survives.
+# `pion.toml`, sources and native `csrc/`, but without `e2e/` directories,
+# `*_test.pion` files and `.DS_Store`. The destination is replaced, so no stale file survives.
 #   sh scripts/stage-std.sh <src_std_dir> <dst_dir>   (dst: <prefix>/share/pion/std)
 set -eu
 
@@ -18,12 +18,16 @@ for PKG_DIR in "$SRC"/*/; do
   PKG_DIR="${PKG_DIR%/}"
   [ -f "$PKG_DIR/pion.toml" ] || continue
   PKG="$(basename -- "$PKG_DIR")"
-  (cd "$PKG_DIR" && find . -name e2e -type d -prune -o -type f ! -name '*_test.pion' -print) |
-    while IFS= read -r REL; do
-      REL="${REL#./}"
-      mkdir -p "$DST/$PKG/$(dirname -- "$REL")"
-      cp "$PKG_DIR/$REL" "$DST/$PKG/$REL"
-    done
+  # The file list goes through a temporary file, not a pipe, so a failing
+  # `find` fails the script under `set -e`.
+  LIST="$DST/.stage-std.list"
+  (cd "$PKG_DIR" && find . -name e2e -type d -prune -o -type f ! -name '*_test.pion' ! -name '.DS_Store' -print) > "$LIST"
+  while IFS= read -r REL; do
+    REL="${REL#./}"
+    mkdir -p "$DST/$PKG/$(dirname -- "$REL")"
+    cp "$PKG_DIR/$REL" "$DST/$PKG/$REL"
+  done < "$LIST"
+  rm -f "$LIST"
   N=$((N + 1))
 done
 [ "$N" -gt 0 ] || { echo "FAIL: no standard library packages in $SRC" >&2; exit 1; }

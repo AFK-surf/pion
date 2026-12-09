@@ -826,22 +826,39 @@ fn drv_find_std_root(world : World) -> String {
   let env_src = drv_env_str(world, "PION_SRC")
   if env_src.length() > 0 {
     let s0 = drv_join_path(env_src, "std")
-    if fs_is_dir(world, s0) {
+    if drv_is_std_root(world, s0) {
       return drv_normalize_path(drv_abs_path(world, s0))
     }
   }
   let exe_dir = drv_self_exe_dir(world)
   if exe_dir.length() > 0 {
     let s1 = drv_parent_rel(exe_dir, "share/pion/std")
-    if fs_is_dir(world, s1) {
+    if drv_is_std_root(world, s1) {
       return drv_normalize_path(s1)
     }
     let s2 = drv_parent_rel(exe_dir, "std")
-    if fs_is_dir(world, s2) {
+    if drv_is_std_root(world, s2) {
       return drv_normalize_path(s2)
     }
   }
   ""
+}
+
+///|
+/// A candidate standard library root counts only when it holds the toolchain's
+/// standard library, judged by `os/pion.toml` (a package every toolchain
+/// ships): an empty or unrelated `std/` directory never hides the next
+/// candidate nor turns `E_STD_NOT_FOUND` into `E_STD_UNKNOWN_PACKAGE`.
+fn drv_is_std_root(world : World, dir : String) -> Bool {
+  fs_exists(world, drv_join_path(dir, "os/pion.toml"))
+}
+
+///|
+/// `pionc update` on a `{ std = true }` dependency: nothing to re-resolve.
+fn drv_std_not_updatable_msg(pkg : String) -> String {
+  "`" +
+  pkg +
+  "` is a standard library dependency (`std = true`): it ships with pionc and is updated by updating pionc; nothing to update"
 }
 
 ///|
@@ -12295,6 +12312,8 @@ fn drv_format_source_id_human(source_id : String) -> String {
     }
   } else if parts.length() >= 3 && parts[0] == "path" {
     "path " + parts[1]
+  } else if parts.length() == 2 && parts[0] == "std" {
+    "std " + parts[1]
   } else {
     source_id
   }
@@ -12404,6 +12423,7 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
     let mut has_same_repo_multi = false
     let mut has_git_src = false
     let mut has_path_src = false
+    let mut has_std_src = false
     let mut has_root_anchor = false
     ni = 0
     while ni < nodes.length() {
@@ -12431,6 +12451,8 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
             git_repo_counts.set(rurl, prev_c + 1)
           } else if parts.length() >= 3 && parts[0] == "path" {
             has_path_src = true
+          } else if parts.length() == 2 && parts[0] == "std" {
+            has_std_src = true
           }
         }
       }
@@ -12450,7 +12472,13 @@ fn drv_build_split_pkg_notes(nodes : Array[PkgNodeInput]) -> Map[String, String]
       si = si + 1
     }
     let has_diff_git_repos = git_repo_counts.length() >= 2
-    if has_diff_git_repos && !has_same_repo_multi && !has_path_src {
+    if has_std_src {
+      sb.write_string(
+        "); the standard library copy and the other copy are distinct packages with distinct types; depend on it only as `" +
+        dk +
+        " = { std = true }` (also in the packages that pull in the other copy)",
+      )
+    } else if has_diff_git_repos && !has_same_repo_multi && !has_path_src {
       sb.write_string(
         "); these are distinct packages from different repositories; check which one is imported or alias one in [dependencies]",
       )
@@ -41459,6 +41487,9 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
         } else {
           upd_deps[di]
         }
+        if resolved_d.std {
+          return drv_cmd_fail(world, as_json, drv_std_not_updatable_msg(pkg))
+        }
         if !manifest_dep_is_git(resolved_d) {
           return drv_cmd_fail(world, as_json, "`" + pkg + "` is a path dependency; nothing to update")
         }
@@ -41471,6 +41502,9 @@ fn drv_run_update_cmd(world : World, args : Array[String]) -> Int {
       while wi < mf.workspace_deps.length() {
         if mf.workspace_deps[wi].name == pkg {
           known = true
+          if mf.workspace_deps[wi].std {
+            return drv_cmd_fail(world, as_json, drv_std_not_updatable_msg(pkg))
+          }
           if !manifest_dep_is_git(mf.workspace_deps[wi]) {
             return drv_cmd_fail(world, as_json, "`" + pkg + "` is a path dependency; nothing to update")
           }
