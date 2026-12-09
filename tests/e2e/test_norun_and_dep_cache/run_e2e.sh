@@ -1123,6 +1123,108 @@ bins = [f for f in os.listdir(tb) if not f.endswith(".o")]
 assert len(bins) == 1 and bins[0] == os.path.basename(bpath), f"expected 1 deduplicated uc_ binary, got {bins}"
 PYEOF
 
+# Restoring `uc_<sha>` into a fresh CAS with mode 0664 (non-executable) must NOT be returned
+# as-is: `test --no-run --json` must atomically replace it with an executable binary (`X_OK=True`).
+# And an unindexed aged `uc_<sha>` in `testbin/` must be reaped by `cache prune --json`.
+python3 - "$CAS_UC/testbin" "$TMP/uc_norun.json" "$PIONC" "$UC_PKG" "$TMP" <<'PYEOF'
+import hashlib, json, os, shutil, subprocess, sys, time
+tb, jpath, pionc, uc_pkg, tmp = sys.argv[1:6]
+orig_bin = json.load(open(jpath))["binaries"][0]["binary"]
+base = os.path.basename(orig_bin)
+# (1) 0664 non-executable restore in fresh CAS -> repaired to executable and runs cleanly
+cas_0664 = os.path.join(tmp, "cas_uc_0664")
+os.makedirs(os.path.join(cas_0664, "testbin"), exist_ok=True)
+planted = os.path.join(cas_0664, "testbin", base)
+shutil.copyfile(orig_bin, planted)
+os.chmod(planted, 0o664)
+assert not os.access(planted, os.X_OK), "setup failed: expected 0664 non-exec"
+env1 = dict(os.environ, PION_CACHE_DIR=cas_0664)
+out1 = subprocess.check_output([pionc, "test", "--no-run", "--json", uc_pkg], env=env1, text=True)
+d1 = json.loads(out1)
+assert d1["ok"] is True and len(d1["binaries"]) == 1, d1
+got_bin = d1["binaries"][0]["binary"]
+assert os.access(got_bin, os.X_OK), f"returned non-executable dedup binary: {got_bin}"
+expected_sha = os.path.basename(got_bin)[3:]
+actual_sha = hashlib.sha256(open(got_bin, "rb").read()).hexdigest()
+assert actual_sha == expected_sha, f"digest mismatch: {actual_sha} != {expected_sha}"
+subprocess.run([got_bin, "0"], check=True, stdout=subprocess.DEVNULL)
+# (2) Unindexed aged `uc_<sha>` in empty CAS -> reaped by `cache prune --json`
+cas_orp = os.path.join(tmp, "cas_uc_orphan")
+os.makedirs(os.path.join(cas_orp, "testbin"), exist_ok=True)
+orphan = os.path.join(cas_orp, "testbin", base)
+shutil.copyfile(orig_bin, orphan)
+old = time.time() - 3600
+os.utime(orphan, (old, old))
+env2 = dict(os.environ, PION_CACHE_DIR=cas_orp, PION_CACHE_MAX_KB="1")
+out2 = subprocess.check_output([pionc, "cache", "prune", "--json"], env=env2, text=True)
+d2 = json.loads(out2)
+assert d2["ok"] is True and d2["orphans_removed"] >= 1, d2
+assert not os.path.exists(orphan), f"aged unindexed uc_ binary escaped orphan GC: {orphan}"
+PYEOF
+
+# Any user-supplied `[link.test] objects` (even a plain `.o` that may carry `.deplibs` /
+# `LC_LINKER_OPTION` / `.drectve` linker directives) must stay fail-closed: `-o` refuses
+# overwriting existing files, and warm CAS always re-links.
+OBJ_PKG="$TMP/plain_obj_pkg"
+mkdir -p "$OBJ_PKG/src" "$OBJ_PKG/lib"
+cat > "$OBJ_PKG/pion.toml" <<'EOF'
+[package]
+name = "plain_obj_pkg"
+version = "0.1.0"
+
+[link.test]
+objects = ["lib/bridge.o"]
+EOF
+echo 'pub fn ok() -> Int { 1 }' > "$OBJ_PKG/src/lib.pion"
+cat > "$OBJ_PKG/obj_test.pion" <<'EOF'
+extern "C" fn payload_val() -> Int
+test "obj_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+EOF
+cp "$TMP/payload7.o" "$OBJ_PKG/lib/bridge.o"
+printf 'keep-existing\n' > "$TMP/obj_existing_out"
+CAS_OBJ="$TMP/cas_plain_obj"
+if PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$TMP/obj_existing_out" "$OBJ_PKG" > /dev/null 2>&1; then
+  echo "FAIL: test --no-run -o with [link.test] objects overwrote existing file" >&2
+  exit 1
+fi
+[ "$(cat "$TMP/obj_existing_out")" = "keep-existing" ]
+PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$TMP/obj_new_out" "$OBJ_PKG" > /dev/null
+"$TMP/obj_new_out" 0 > /dev/null
+# When clang + ld.lld are available on Linux, also verify `.deplibs` (`#pragma comment(lib, ...)`)
+# inside a plain ET_REL object re-links on warm CAS when the referenced static library changes.
+if [ "$(uname -s)" = "Linux" ] && command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+  DEP_PKG="$TMP/deplibs_pkg"
+  mkdir -p "$DEP_PKG/src" "$DEP_PKG/lib"
+  cat > "$DEP_PKG/pion.toml" <<'EOF'
+[package]
+name = "deplibs_pkg"
+version = "0.1.0"
+
+[link.test]
+objects = ["lib/bridge.o"]
+flags = ["-fuse-ld=lld"]
+EOF
+  echo 'pub fn ok() -> Int { 1 }' > "$DEP_PKG/src/lib.pion"
+  cat > "$DEP_PKG/dep_test.pion" <<'EOF'
+extern "C" fn payload_val() -> Int
+test "deplibs_is_7" { debug_assert(payload_val() == 7, "expected 7") }
+EOF
+  ar rcs "$DEP_PKG/lib/payload.a" "$TMP/payload7.o"
+  printf '#pragma comment(lib, "%s/lib/payload.a")\nint bridge_anchor(void) { return 0; }\n' "$DEP_PKG" > "$TMP/bridge.c"
+  if clang -c "$TMP/bridge.c" -o "$DEP_PKG/lib/bridge.o" > /dev/null 2>&1; then
+    CAS_DEP="$TMP/cas_deplibs"
+    PION_CACHE_DIR="$CAS_DEP" "$PIONC" test --no-run -o "$TMP/dep_bin_v1" "$DEP_PKG" > /dev/null
+    "$TMP/dep_bin_v1" 0 > /dev/null
+    rm -f "$DEP_PKG/lib/payload.a"
+    ar rcs "$DEP_PKG/lib/payload.a" "$TMP/payload8.o"
+    PION_CACHE_DIR="$CAS_DEP" "$PIONC" test --no-run -o "$TMP/dep_bin_v2" "$DEP_PKG" > /dev/null
+    if "$TMP/dep_bin_v2" 0 > /dev/null 2>&1; then
+      echo "FAIL: warm CAS exported stale binary after .deplibs payload.a changed 7 -> 8" >&2
+      exit 1
+    fi
+  fi
+fi
+
 # `[link.test] objects` containing indirect linker inputs (GNU thin archive `!<thin>\n` or
 # GNU ld `INPUT(...)` script) must be rejected by `drv_bin_cache_eligible`: warm CAS must
 # rebuild when member `.o` changes (`7 -> 8`), and `-o member.o` must be refused untouched.

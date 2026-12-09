@@ -3370,7 +3370,6 @@ extern "C" fn c_cli_win_argv(idx : Int) -> Ptr = "pion_cli_win_argv"
 /// Atomically create a new file at `path` without replacing an existing entry (`libpionrt_cli.a`).
 extern "C" fn c_cli_create_file_excl(path : Ptr, data : Ptr, len : Int64) -> Int = "pion_cli_create_file_excl"
 extern "C" fn c_cli_publish_file_excl(src_tmp : Ptr, dst : Ptr) -> Int = "pion_cli_publish_file_excl"
-extern "C" fn c_cli_obj_is_self_contained(path : Ptr, target_kind : Int) -> Int = "pion_cli_obj_is_self_contained"
 
 ///|
 /// Open existing regular file without following symlinks and acquire exclusive lock (`libpionrt_cli.a`).
@@ -6420,8 +6419,17 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
   }
   if bucket == "testbin" {
     match drv_cas_strip_one_suffix(name, [".exe.syms", ".wasm.syms", ".syms", ".exe", ".wasm", ".o", ""]) {
-      Some(stem) =>
-        (stem.length() == 16 || stem.length() == 64) && drv_is_lower_hex_slice(stem, 0, stem.length())
+      Some(stem) => {
+        let hex_stem = if stem.length() == 67 && drv_starts_with(stem, "uc_") {
+          slice_str(stem, 3, 67)
+        } else if stem.length() == 70 && drv_starts_with(stem, "uctmp_") {
+          slice_str(stem, 6, 70)
+        } else {
+          stem
+        }
+        (hex_stem.length() == 16 || hex_stem.length() == 64) &&
+          drv_is_lower_hex_slice(hex_stem, 0, hex_stem.length())
+      }
       None => false
     }
   } else if bucket == "bin" || bucket == "benchbin" {
@@ -16886,7 +16894,7 @@ fn drv_bin_cache_eligible(
   qbe_target : String,
   opts : DrvLinkOpts,
 ) -> Bool {
-  if opts.search_paths.length() > 0 {
+  if opts.search_paths.length() > 0 || opts.objects.length() > 0 {
     return false
   }
   if drv_env_str(world, "LIBRARY_PATH").length() > 0 {
@@ -16914,21 +16922,6 @@ fn drv_bin_cache_eligible(
       return false
     }
     li = li + 1
-  }
-  let obj_target_kind = if drv_target_is_windows(qbe_target) {
-    2
-  } else if drv_target_is_apple(qbe_target) {
-    1
-  } else {
-    0
-  }
-  let mut oi = 0
-  while oi < opts.objects.length() {
-    let op = opts.objects[oi]
-    if c_cli_obj_is_self_contained(drv_cpath(op), obj_target_kind) == 0 {
-      return false
-    }
-    oi = oi + 1
   }
   let mut i = 0
   while i < opts.flags.length() {
@@ -30195,6 +30188,21 @@ fn drv_print_test_norun_text(
 }
 
 ///|
+fn drv_valid_dedup_bin(world : World, path : String, expected_sha : String) -> Bool {
+  if !drv_is_nonempty_regular_file(world, path) {
+    return false
+  }
+  let p_loc = path
+  if c_cli_is_exec_file(drv_cpath(p_loc)) == 0 {
+    return false
+  }
+  match drv_sha256_file(path, Map([])) {
+    Some(h) => h == expected_sha
+    None => false
+  }
+}
+
+///|
 fn drv_exec_test_jobs(
   world : World,
   jobs_list : Array[DrvTestJob],
@@ -30474,7 +30482,7 @@ fn drv_exec_test_jobs(
           world,
           "[cas] test=" +
           job.label +
-          " MISS bin=" +
+          (if job_bin_cache_ok { " MISS bin=" } else { " BYPASS bin=" }) +
           drv_prefix16(bkey) +
           " okey=" +
           drv_prefix16(okey) +
@@ -30920,26 +30928,54 @@ fn drv_exec_test_jobs(
               let dedup_path = tb_dir + "/" + dedup_file
               drv_cas_pin_add(pin, "testbin:" + dedup_file)
               let _ = drv_cas_pin_flush(world, pin)
-              if drv_is_nonempty_regular_file(world, dedup_path) {
+              let mut published_ok = false
+              if drv_valid_dedup_bin(world, dedup_path, csha) {
                 let _ = fs_remove(world, cur_p)
                 bins[dj] = dedup_path
+                published_ok = true
               } else {
                 let src_loc = cur_p
                 let dst_loc = dedup_path
                 let prc = c_cli_publish_file_excl(drv_cpath(src_loc), drv_cpath(dst_loc))
                 if prc == 0 {
                   bins[dj] = dedup_path
-                } else if prc == 1 {
+                  published_ok = true
+                } else if prc == 1 && drv_valid_dedup_bin(world, dedup_path, csha) {
                   let _ = fs_remove(world, cur_p)
                   bins[dj] = dedup_path
+                  published_ok = true
                 } else if fs_rename(world, cur_p, dedup_path) {
                   bins[dj] = dedup_path
+                  published_ok = true
                 }
               }
-              let (_, fin_base) = drv_split_dir_base(world, bins[dj])
-              if fin_base.length() > 0 {
-                new_keys.push(fin_base)
-                new_key_jobs.push(dj)
+              if !published_ok || !drv_valid_dedup_bin(world, bins[dj], csha) {
+                let _ = fs_remove(world, cur_p)
+                if ddi < dedup_dirs.length() {
+                  let _ = drv_remove_tree_nofollow(world, dedup_dirs[ddi])
+                }
+                let err_msg = "failed to publish executable test binary: " + dedup_path
+                if as_json {
+                  drv_remove_temp_files(world, ephemeral_bins)
+                  let mut rem_i = ddi + 1
+                  while rem_i < dedup_jobs.length() {
+                    let _ = fs_remove(world, bins[dedup_jobs[rem_i]])
+                    if rem_i < dedup_dirs.length() {
+                      let _ = drv_remove_tree_nofollow(world, dedup_dirs[rem_i])
+                    }
+                    rem_i = rem_i + 1
+                  }
+                  return Err(err_msg)
+                }
+                let _ = drv_test_fail(world, false, err_msg)
+                build_failed[dj] = true
+                had_build_err = true
+              } else {
+                let (_, fin_base) = drv_split_dir_base(world, bins[dj])
+                if fin_base.length() > 0 {
+                  new_keys.push(fin_base)
+                  new_key_jobs.push(dj)
+                }
               }
             }
             None => {
@@ -34141,7 +34177,9 @@ fn drv_prepare_ws_tests_loaded(
       if trace {
         io_eprintln(
           world,
-          "[cas] testmeta=" + node.declared_name + " MISS key=" + drv_prefix16(test_src_key),
+          "[cas] testmeta=" +
+          node.declared_name +
+          (if test_src_key.length() > 0 { " MISS key=" + drv_prefix16(test_src_key) } else { " BYPASS" }),
         )
       }
       if need[tk] &&

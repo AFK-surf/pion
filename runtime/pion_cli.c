@@ -1163,45 +1163,6 @@ int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
     return -1;
 }
 
-static int32_t pion_cli_check_obj_header(
-    const unsigned char *buf,
-    size_t n,
-    int32_t target_kind
-);
-
-int32_t pion_cli_obj_is_self_contained(const char *path, int32_t target_kind) {
-    if (!path || !*path) return 0;
-    wchar_t *wpath = pion_cli_utf8_to_wide(path, strlen(path));
-    if (!wpath) return 0;
-    HANDLE h = CreateFileW(
-        wpath,
-        FILE_READ_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
-    free(wpath);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    if (GetFileType(h) != FILE_TYPE_DISK) {
-        CloseHandle(h);
-        return 0;
-    }
-    BY_HANDLE_FILE_INFORMATION fi;
-    if (!GetFileInformationByHandle(h, &fi) ||
-        (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-        CloseHandle(h);
-        return 0;
-    }
-    unsigned char buf[20];
-    DWORD got = 0;
-    BOOL ok = ReadFile(h, buf, (DWORD)sizeof(buf), &got, NULL);
-    CloseHandle(h);
-    if (!ok) return 0;
-    return pion_cli_check_obj_header(buf, (size_t)got, target_kind);
-}
-
 /* Open an existing regular file at `path` (without following reparse points)
  * for read/write and acquire an exclusive lock on the handle.
  * Returns handle >= 0 on success, -2 if missing, -3 if symlink/dir/readonly/
@@ -4012,37 +3973,6 @@ int32_t pion_cli_publish_file_excl(const char *src_tmp, const char *dst) {
     return -1;
 }
 
-static int32_t pion_cli_check_obj_header(
-    const unsigned char *buf,
-    size_t n,
-    int32_t target_kind
-);
-
-int32_t pion_cli_obj_is_self_contained(const char *path, int32_t target_kind) {
-    if (!path || !*path) return 0;
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return 0;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        return 0;
-    }
-    unsigned char buf[20];
-    size_t got = 0;
-    while (got < sizeof(buf)) {
-        ssize_t r = read(fd, buf + got, sizeof(buf) - got);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return 0;
-        }
-        if (r == 0) break;
-        got += (size_t)r;
-    }
-    close(fd);
-    return pion_cli_check_obj_header(buf, got, target_kind);
-}
-
 /* Open an existing regular file at `path` (without following symlinks) for
  * read/write, acquire exclusive flock(2), and verify the open fd still matches
  * lstat(path). Returns fd >= 0 on success, -2 missing, -3 non-regular/symlink/
@@ -4178,54 +4108,3 @@ void pion_cli_close_locked_fd(int64_t handle) {
 }
 
 #endif /* _WIN32 */
-
-/* Fail-closed header check for `[link].objects` binary-cache eligibility:
- * returns 1 only for self-contained binary object/archive formats matching
- * `target_kind` (0 = ELF, 1 = Apple Mach-O, 2 = Windows COFF/RES). Rejects
- * GNU thin archives (`!<thin>\n`), linker scripts (`INPUT(...)`), shared
- * objects (`ET_DYN` / `MH_DYLIB`), Apple `.tbd` stubs, and unknown formats. */
-static int32_t pion_cli_check_obj_header(
-    const unsigned char *buf,
-    size_t n,
-    int32_t target_kind
-) {
-    if (n >= 8 && memcmp(buf, "!<arch>\n", 8) == 0) {
-        return 1;
-    }
-    if (target_kind == 0) {
-        if (n >= 18 &&
-            buf[0] == 0x7f && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F' &&
-            (buf[4] == 1 || buf[4] == 2) &&
-            ((buf[5] == 1 && buf[16] == 1 && buf[17] == 0) ||
-             (buf[5] == 2 && buf[16] == 0 && buf[17] == 1))) {
-            return 1;
-        }
-        return 0;
-    }
-    if (target_kind == 1) {
-        if (n >= 16 &&
-            ((buf[0] == 0xcf && buf[1] == 0xfa && buf[2] == 0xed && buf[3] == 0xfe) ||
-             (buf[0] == 0xce && buf[1] == 0xfa && buf[2] == 0xed && buf[3] == 0xfe)) &&
-            buf[12] == 1 && buf[13] == 0 && buf[14] == 0 && buf[15] == 0) {
-            return 1;
-        }
-        return 0;
-    }
-    if (target_kind == 2) {
-        if (n >= 20 &&
-            ((buf[0] == 0x64 && buf[1] == 0x86) ||
-             (buf[0] == 0x64 && buf[1] == 0xaa) ||
-             (buf[0] == 0x4c && buf[1] == 0x01))) {
-            return 1;
-        }
-        if (n >= 16 &&
-            buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x00 && buf[3] == 0x00 &&
-            buf[4] == 0x20 && buf[5] == 0x00 && buf[6] == 0x00 && buf[7] == 0x00 &&
-            buf[8] == 0xff && buf[9] == 0xff && buf[10] == 0x00 && buf[11] == 0x00 &&
-            buf[12] == 0xff && buf[13] == 0xff && buf[14] == 0x00 && buf[15] == 0x00) {
-            return 1;
-        }
-        return 0;
-    }
-    return 0;
-}
