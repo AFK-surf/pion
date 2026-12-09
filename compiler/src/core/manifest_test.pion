@@ -181,6 +181,7 @@ test "p17b: pionc init templates are formatted and named from the directory" {
     Ok(m) => mf_check(m.name == "demo_app" && m.deps.length() == 0, "init manifest parses")
     Err(e) => abort("init manifest: " + e)
   }
+  // Default `hello` template: zero dependencies, type-checks on its own.
   let main_src = init_main_source("demo_app")
   let test_src = init_test_source("demo_app")
   mf_check(format_source(main_src) == main_src, "main template is fmt-clean")
@@ -191,6 +192,30 @@ test "p17b: pionc init templates are formatted and named from the directory" {
     [main_src, test_src],
   )
   mf_check(cr.diagnostics.length() == 0, "init templates type-check")
+  let cli_toml = init_cli_pion_toml("demo_app")
+  match parse_pion_toml(cli_toml) {
+    Ok(m) => {
+      mf_check(m.name == "demo_app" && m.deps.length() == 2, "cli manifest has two dependencies")
+      mf_check(m.deps[0].name == "json" && m.deps[0].std, "cli template depends on std json")
+      mf_check(m.deps[1].name == "os" && m.deps[1].std, "cli template depends on std os")
+      mf_check(m.deps[1].path.length() == 0 && m.deps[1].git.length() == 0, "std dep has no path/git")
+    }
+    Err(e) => abort("cli manifest: " + e)
+  }
+  let cli_src = init_cli_main_source("demo_app")
+  let cli_test = init_cli_test_source("demo_app")
+  mf_check(format_source(cli_src) == cli_src, "cli main template is fmt-clean")
+  mf_check(format_source(cli_test) == cli_test, "cli test template is fmt-clean")
+  mf_check(mf_has(cli_src, "usage: demo_app [--json] <command>"), "usage names the package")
+  mf_check(mf_has(cli_src, "import \"os\""), "cli main imports std os")
+  mf_check(mf_has(cli_src, "json::stringify("), "cli --json output goes through std/json")
+  mf_check(!mf_has(cli_src, "\\u00"), "cli template has no hand-written JSON escaping")
+  mf_check(mf_has(cli_src, "return 2"), "usage error exits 2")
+  mf_check(mf_has(cli_src, "pionc add cli"), "points to the registry cli package")
+  // The cli template imports `os`, so the end-to-end type check, test run and
+  // exit-code assertions live in tests/e2e/std_bundled (a real std root).
+  let svc_src = init_service_main_source("demo_app")
+  mf_check(format_source(svc_src) == svc_src, "service main template is fmt-clean")
 }
 
 ///|
@@ -1092,6 +1117,7 @@ test "wave_j4b: package alias parsing, workspace inheritance, canon_id & lockfil
     registry: "",
     version: "",
     workspace: true,
+    std: false,
   }
   match manifest_resolve_ws_dep(m_dep1, "/ws", "/ws/app", ws_mf.workspace_deps) {
     Ok(r) =>
@@ -1113,6 +1139,7 @@ test "wave_j4b: package alias parsing, workspace inheritance, canon_id & lockfil
     registry: "",
     version: "",
     workspace: true,
+    std: false,
   }
   match manifest_resolve_ws_dep(m_dep2, "/ws", "/ws/app", ws_mf.workspace_deps) {
     Ok(r) =>
@@ -1159,6 +1186,7 @@ test "wave_j4b: package alias parsing, workspace inheritance, canon_id & lockfil
     registry: "",
     version: "",
     workspace: false,
+    std: false,
   }
   match lock_find_checked(parsed, alias_dep) {
     Ok(Some(e)) => mf_check(e.rev == rev1, "legacy v1 lock matches aliased dep")
@@ -1220,6 +1248,7 @@ test "wave_j4b: package alias parsing, workspace inheritance, canon_id & lockfil
     registry: "file:///idx",
     version: "0.2.0",
     workspace: false,
+    std: false,
   }
   let ws_reg_updated = manifest_set_workspace_dependency(ws_reg_toml, ws_reg_v2)
   mf_check(
@@ -1633,5 +1662,89 @@ test "pkg_git_repo_key_equivalence" {
   mf_check(
     pkg_git_repo_key("C:/work/repo.git") == "file:C:/work/repo",
     "windows drive path is not misparsed as scp",
+  )
+}
+
+///|
+test "std deps: { std = true } parsing, aliases, exclusivity and workspace inheritance" {
+  let toml =
+    "[package]\nname = \"app\"\n\n" +
+    "[dependencies]\n" +
+    "os = { std = true }\n" +
+    "sjson = { package = \"json\", std = true }\n" +
+    "http = { std = false, path = \"../http\" }\n"
+  match parse_pion_toml(toml) {
+    Ok(m) => {
+      mf_check(m.deps.length() == 3, "3 deps")
+      mf_check(m.deps[0].std && m.deps[0].name == "os" && m.deps[0].path == "", "std os")
+      mf_check(!manifest_dep_is_git(m.deps[0]), "std dep is not git")
+      mf_check(m.deps[1].std && manifest_dep_pkg_name(m.deps[1]) == "json", "aliased std json")
+      mf_check(!m.deps[2].std && m.deps[2].path == "../http", "std = false keeps path")
+      mf_check(format_dep_inline(m.deps[0]) == "{ std = true }", "format std dep")
+      mf_check(
+        format_dep_inline(m.deps[1]) == "{ package = \"json\", std = true }",
+        "format aliased std dep: " + format_dep_inline(m.deps[1]),
+      )
+      mf_check(
+        manifest_set_dependency("[package]\nname = \"app\"\n\n[dependencies]\n", m.deps[0]) ==
+        "[package]\nname = \"app\"\n\n[dependencies]\nos = { std = true }\n",
+        "pionc add --std writes { std = true }",
+      )
+    }
+    Err(e) => abort("std deps parse failed: " + e)
+  }
+  // std = true never combines with another source; every error has the line.
+  let bad : Array[String] = [
+    "os = { std = true, path = \"../os\" }",
+    "os = { std = true, git = \"https://example.com/pion.git\" }",
+    "os = { std = true, git = \"https://example.com/pion.git\", subdir = \"std/os\" }",
+    "os = { std = true, registry = \"file:///idx.git\" }",
+    "os = { std = true, version = \"0.1.0\" }",
+    "os = { std = true, workspace = true }",
+    "os = { std = \"yes\" }",
+    "os = { std = false }",
+    "os = { package = \"a/b\", std = true }",
+  ]
+  let mut i = 0
+  while i < bad.length() {
+    match parse_pion_toml("[package]\nname = \"s\"\n[dependencies]\n" + bad[i] + "\n") {
+      Ok(_) => abort("expected error for: " + bad[i])
+      Err(e) => mf_check(mf_has(e, "pion.toml line 4"), "error has line 4: " + e)
+    }
+    i = i + 1
+  }
+  match parse_pion_toml("[package]\nname = \"s\"\n[dependencies]\nos = { std = true, tag = \"v1\" }\n") {
+    Ok(_) => abort("std + tag must fail")
+    Err(e) => mf_check(mf_has(e, "cannot combine `std = true`"), "std exclusivity message: " + e)
+  }
+  // [workspace.dependencies] may declare std deps; members inherit them.
+  let ws_toml = "[workspace]\nmembers = [\"a\"]\n[workspace.dependencies]\nos = { std = true }\n"
+  match parse_pion_toml(ws_toml) {
+    Ok(ws) => {
+      let member_dep = ManifestDep::{
+        ..manifest_dep_new("os", "", "", "", "", "", ""),
+        workspace: true,
+      }
+      match manifest_resolve_ws_dep(member_dep, "/ws", "/ws/a", ws.workspace_deps) {
+        Ok(d) => mf_check(d.std && !d.workspace && d.name == "os" && d.path == "", "inherited std dep")
+        Err(e) => abort("inherit std dep: " + e)
+      }
+      let alias_dep = ManifestDep::{
+        ..manifest_dep_new("my_os", "", "", "", "", "", ""),
+        package: "os",
+        workspace: true,
+      }
+      match manifest_resolve_ws_dep(alias_dep, "/ws", "/ws/a", ws.workspace_deps) {
+        Ok(d) => mf_check(d.std && d.name == "my_os" && manifest_dep_pkg_name(d) == "os", "aliased inherit")
+        Err(e) => abort("inherit aliased std dep: " + e)
+      }
+    }
+    Err(e) => abort("ws std deps parse failed: " + e)
+  }
+  mf_check(pkg_source_id_std("os") == "std|os", "std source id")
+  mf_check(pkg_source_id_std("./http/") == "std|http", "std source id normalized")
+  mf_check(
+    pkg_canon_id("os", pkg_source_id_std("os"), false) == "os__" + slice_str(cas_sha256_hex("std|os"), 0, 8),
+    "std canon id hashes only std|<name>",
   )
 }

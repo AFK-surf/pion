@@ -58,6 +58,7 @@ With a known expected enum/`Option`/`Result` type: `let c : Color = .Red`, `draw
 
 ### import | imports,package,pion.toml | §6 | Packages and imports
 `import "json"` then `json::parse(...)`; `import "x" as y`; deps in `pion.toml` (`pionc add`).
+Standard library (`os`, `proc`, `json`, `http`, `tls`, ...) ships with pionc: `os = { std = true }` (`pionc add --std os`), no git rev, works `--offline`.
 
 ### pub_use | use,reexport,re-export,facade | §3.2 | `pub use` re-exports
 `import "a"` then `pub use a::Foo` / `pub use a::Foo as Bar`: downstream `b::Bar` is `a::Foo` (same type, no wrapper, no `import "a"` needed). One explicit `pub` symbol per line; no `*`, no bare `use`.
@@ -181,6 +182,8 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### E_REGISTRY_DISABLED | - | §6 | `$PION_REGISTRY=off` and no `--registry`/`--path`/`--git`
 ### E_REGISTRY_UNREACHABLE | - | §6 | Registry fetch failed or no offline mirror
 ### E_REGISTRY_INVALID_CATALOG | - | §6 | Malformed registry `catalog.json`
+### E_STD_NOT_FOUND | - | §6 | `{ std = true }` but no standard library next to pionc; reinstall or set `PION_SRC`
+### E_STD_UNKNOWN_PACKAGE | - | §6 | No such standard library package (the error lists the available ones)
 ### E_MAP_KEY_TYPE | - | §3.3 | Map key must be `String`, a scalar, a unit enum or a small scalar tuple/struct
 ### E_PARSE | syntax_error | §3.1 | Syntax error (check braces, `[T]` generics, foreign syntax)
 ### E_PRIVATE_FIELD | - | §3.2 | `priv` field used from another package

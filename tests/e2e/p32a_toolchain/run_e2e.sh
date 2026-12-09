@@ -39,6 +39,7 @@ cp "$OUT_DIR/libpionrt.a" "$PREFIX/lib/libpionrt.a"
 cp "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$PREFIX/share/pion/pion_wasm_rt.mjs"
 cp "$ROOT_DIR/runtime/pion_rt.c" "$PREFIX/share/pion/runtime/pion_rt.c"
 cp "$ROOT_DIR/runtime/pion_rt.h" "$PREFIX/share/pion/runtime/pion_rt.h"
+sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$PREFIX/share/pion/std"
 
 WORK="$W/work"
 mkdir -p "$WORK"
@@ -163,6 +164,22 @@ EOF
 
 # --- 7) scripts/package-release.sh archive + self-check -----------------------
 PIONC="$PIONC_ABS" sh "$ROOT_DIR/scripts/package-release.sh" "$W/dist"
+# The archive ships the standard library (`{ std = true }`, resolved from
+# share/pion/std by the self-check's `pionc init` + `run`) with each package's
+# pion.toml and csrc/, and without e2e/ or *_test.pion.
+ARCHIVE_LIST=""
+for A in "$W"/dist/pion-*.tar.gz; do
+  [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(tar -tzf "$A")"
+done
+for A in "$W"/dist/pion-*.zip; do
+  [ -f "$A" ] && ARCHIVE_LIST="$ARCHIVE_LIST$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$A")"
+done
+for F in share/pion/std/os/pion.toml share/pion/std/os/csrc/os_posix.c share/pion/std/tls/csrc/tls_openssl.c share/pion/std/http/http.pion; do
+  printf '%s\n' "$ARCHIVE_LIST" | grep -q "/$F\$" || fail "release archive misses $F"
+done
+if printf '%s\n' "$ARCHIVE_LIST" | grep -q '_test\.pion$\|_test_[^/]*$\|/std/[^/]*/e2e/'; then
+  fail "release archive ships std tests or e2e"
+fi
 
 TREE_AFTER=$(tree_state)
 [ "$TREE_BEFORE" = "$TREE_AFTER" ] || fail "source tree changed: $TREE_AFTER"

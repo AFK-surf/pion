@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assemble, package, and self-test a relocatable Pion toolchain archive:
-#   pion-<version>-<os>-<arch>/{bin/{pionc,qbe},lib/libpionrt.a,share/pion/{pion_wasm_rt.mjs,runtime/pion_rt.{c,h},licenses/QBE-LICENSE},README.md,LICENSE,THIRD_PARTY_NOTICES.md}
+#   pion-<version>-<os>-<arch>/{bin/{pionc,qbe},lib/libpionrt.a,share/pion/{pion_wasm_rt.mjs,runtime/pion_rt.{c,h},std/<pkg>/,licenses/QBE-LICENSE},README.md,LICENSE,THIRD_PARTY_NOTICES.md}
 # Usage: sh scripts/package-release.sh [out_dir]
 set -eu
 
@@ -116,6 +116,8 @@ fi
 if [ -f "$ROOT_DIR/runtime/pion_simd_strip.c" ]; then
   cp "$ROOT_DIR/runtime/pion_simd_strip.c" "$STAGE/share/pion/runtime/pion_simd_strip.c"
 fi
+# Standard library for `{ std = true }` dependencies (sources + csrc, no tests).
+sh "$ROOT_DIR/scripts/stage-std.sh" "$ROOT_DIR/std" "$STAGE/share/pion/std"
 cp "$QBE_LICENSE" "$STAGE/share/pion/licenses/QBE-LICENSE"
 [ -f "$ROOT_DIR/README.md" ] && cp "$ROOT_DIR/README.md" "$STAGE/README.md"
 cp "$LICENSE_FILE" "$STAGE/LICENSE"
@@ -248,6 +250,15 @@ mkdir -p "$WORK"
   pionc build --target wasm32 -o "$WASM_OUT"
   if [ ! -s "$VERIFY_DIR/demo.wasm" ]; then
     echo "FAIL: packaged pionc build --target wasm32 produced no output" >&2
+    exit 1
+  fi
+
+  # The archive's share/pion/std resolves `{ std = true }` (json + os, with os's csrc).
+  cd "$WORK"
+  pionc init --template cli democli >/dev/null
+  CLI_VER=$(pionc run democli -- --version --json | tr -d '\r')
+  if [ "$CLI_VER" != '{"version":"0.1.0"}' ]; then
+    echo "FAIL: packaged pionc init --template cli did not run against share/pion/std: $CLI_VER" >&2
     exit 1
   fi
 )
