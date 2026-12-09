@@ -4309,13 +4309,18 @@ static int pion_cli_cwd_file_exists(const char *name) {
 static int pion_cli_coff_drectve_safe(const uint8_t *buf, size_t len) {
     static const char *const k_crt_libs[] = {
         "libcmt", "libcmtd", "msvcrt", "msvcrtd", "oldnames",
-        "libcpmt", "libcpmtd", "msvcprt", "msvcprtd",
+        "libcpmt", "libcpmtd", "libcpmt1", "libcpmtd1", "libcpmt2", "libcpmtd2",
+        "msvcprt", "msvcprtd", "msvcprt1", "msvcprtd1", "msvcprt2", "msvcprtd2",
         "libvcruntime", "libvcruntimed", "vcruntime", "vcruntimed",
         "libucrt", "libucrtd", "ucrt", "ucrtd",
+        "libconcrt", "libconcrtd", "concrt", "concrtd",
         "uuid", "kernel32", "advapi32", "user32", "shell32",
         "ole32", "oleaut32", "bcrypt", "ws2_32"
     };
     size_t i = 0;
+    if (len >= 3 && buf[0] == 0xef && buf[1] == 0xbb && buf[2] == 0xbf) {
+        i = 3;
+    }
     while (i < len) {
         while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n' || buf[i] == '\0')) i++;
         if (i >= len) break;
@@ -4338,7 +4343,19 @@ static int pion_cli_coff_drectve_safe(const uint8_t *buf, size_t len) {
         if (in_q || tn == 0) return 0;
         tok[tn] = '\0';
         if (pion_cli_ci_prefix(tok, tn, "/failifmismatch:") ||
-            pion_cli_ci_prefix(tok, tn, "-failifmismatch:")) {
+            pion_cli_ci_prefix(tok, tn, "-failifmismatch:") ||
+            pion_cli_ci_prefix(tok, tn, "/disallowlib:") ||
+            pion_cli_ci_prefix(tok, tn, "-disallowlib:") ||
+            pion_cli_ci_prefix(tok, tn, "/alternatename:") ||
+            pion_cli_ci_prefix(tok, tn, "-alternatename:") ||
+            pion_cli_ci_prefix(tok, tn, "/nodefaultlib") ||
+            pion_cli_ci_prefix(tok, tn, "-nodefaultlib") ||
+            pion_cli_ci_prefix(tok, tn, "/merge:") ||
+            pion_cli_ci_prefix(tok, tn, "-merge:") ||
+            pion_cli_ci_prefix(tok, tn, "/section:") ||
+            pion_cli_ci_prefix(tok, tn, "-section:") ||
+            pion_cli_ci_prefix(tok, tn, "/guard:") ||
+            pion_cli_ci_prefix(tok, tn, "-guard:")) {
             continue;
         }
         const char *lib = NULL;
@@ -4433,7 +4450,7 @@ static int pion_cli_check_coff_plain_reloc(FILE *fp, uint64_t fsize) {
         if (sh[0] == '/') {
             uint64_t off = 0;
             int digits = 0;
-            for (int k = 1; k < 8 && sh[k] != '\0'; k++) {
+            for (int k = 1; k < 8 && sh[k] != '\0' && sh[k] != ' '; k++) {
                 if (sh[k] < '0' || sh[k] > '9') { digits = 0; break; }
                 off = off * 10u + (uint64_t)(sh[k] - '0');
                 digits = 1;

@@ -14726,6 +14726,20 @@ fn drv_cstub_append_dep_args(
 }
 
 ///|
+/// Return `true` when C/C++ source or header text contains directives whose
+/// external file reads are invisible to compiler `-MD` / `/sourceDependencies`
+/// (GNU/Clang inline-asm `.incbin`/`.include`, C23 `#embed`).
+fn drv_text_has_uncacheable_cstub_directive(txt : String) -> Bool {
+  if txt.length() < 6 {
+    return false
+  }
+  let low = drv_ascii_lower(txt)
+  drv_find_substr(low, ".incbin", 0) >= 0 ||
+  drv_find_substr(low, ".include", 0) >= 0 ||
+  drv_find_substr(low, "#embed", 0) >= 0
+}
+
+///|
 fn drv_cstub_parse_and_hash_deps(
   world : World,
   src_path : String,
@@ -14823,6 +14837,27 @@ fn drv_cstub_parse_and_hash_deps(
   }
   if !saw_src {
     return Err("src_missing")
+  }
+  // 0. Reject C/C++ sources or tracked headers containing inline-assembly or C23
+  //    file-inclusion directives (`.incbin`, `.include`, `#embed`) whose external
+  //    inputs are invisible to `-MD` / `/sourceDependencies`.
+  match fs_read(world, src_path) {
+    Ok(src_txt) =>
+      if drv_text_has_uncacheable_cstub_directive(src_txt) {
+        return Err("uncacheable_directive")
+      }
+    Err(_) => return Err("src_read")
+  }
+  let mut di = 0
+  while di < hdrs.length() {
+    match fs_read(world, hdrs[di]) {
+      Ok(htxt) =>
+        if drv_text_has_uncacheable_cstub_directive(htxt) {
+          return Err("uncacheable_directive")
+        }
+      Err(_) => return Err("hdr_read")
+    }
+    di = di + 1
   }
   // 1. Hash all tracked headers + skipped immutable SDK dirs uncached FIRST.
   drv_sort_strings(hdrs)
@@ -15009,6 +15044,9 @@ fn drv_cstub_publish_one(
   {
     Ok(v) => v
     Err(reason) => {
+      if out_inputs_incomplete.length() > 0 {
+        out_inputs_incomplete[0] = true
+      }
       let obj_hash = match drv_cas_sha256_file_uncached(obj_tmp) {
         Some(h) => h
         None => drv_tmp_tag(world, obj_tmp)
@@ -16901,6 +16939,10 @@ fn drv_bin_cache_eligible(
   if drv_env_str(world, "LIBRARY_PATH").length() > 0 {
     return false
   }
+  if !drv_target_is_apple(qbe_target) && !drv_target_is_windows(qbe_target) &&
+    drv_env_str(world, "LD_RUN_PATH").length() > 0 {
+    return false
+  }
   if drv_target_is_windows(qbe_target) {
     if drv_env_str(world, "LINK").length() > 0 ||
       drv_env_str(world, "_LINK_").length() > 0 ||
@@ -17359,7 +17401,7 @@ fn drv_try_hit_native_bin(
   } else {
     drv_cas_pin_and_verify(world, cache_dir, pin, [bin_cas_key], [cached_bin])
   }
-  if drv_is_nonempty_regular_file(world, cached_bin) && hit_ok {
+  if drv_is_exec_bin_file(world, cached_bin) && hit_ok {
     let trace_cas = drv_env_str(world, "PION_CAS_TRACE") == "1" ||
       drv_env_str(world, "PION_TRACE_CAS") == "1"
     if trace_cas {
@@ -28939,6 +28981,7 @@ struct DrvTestJob {
   dep_objs : Array[String]
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
+  has_local_cstub : Bool
 }
 
 ///|
@@ -28952,6 +28995,7 @@ struct DrvTestJobDeps {
   dep_objs : Array[String]
   dep_obj_keys : Array[String]
   link_opts : DrvLinkOpts
+  has_local_cstub : Bool
 }
 
 ///|
@@ -29140,6 +29184,7 @@ fn drv_collect_test_job_deps(
   let dep_objs : Array[String] = []
   let dep_obj_keys : Array[String] = []
   let job_opts = drv_link_opts_empty()
+  let mut has_local_cstub = false
   let mut u = 0
   while u < td.length() {
     let tu = td[u]
@@ -29157,7 +29202,11 @@ fn drv_collect_test_job_deps(
     let mut ci = 0
     while ci < dcstubs.length() {
       dep_objs.push(dcstubs[ci])
-      dep_obj_keys.push(if ci < dcstub_keys.length() { dcstub_keys[ci] } else { "" })
+      let dk = if ci < dcstub_keys.length() { dcstub_keys[ci] } else { "" }
+      if dk.length() == 0 {
+        has_local_cstub = true
+      }
+      dep_obj_keys.push(dk)
       ci = ci + 1
     }
     if pkg_cstub_cxx[tu] {
@@ -29177,7 +29226,11 @@ fn drv_collect_test_job_deps(
   let mut ci = 0
   while ci < self_cstubs.length() {
     dep_objs.push(self_cstubs[ci])
-    dep_obj_keys.push(if ci < self_cstub_keys.length() { self_cstub_keys[ci] } else { "" })
+    let sk = if ci < self_cstub_keys.length() { self_cstub_keys[ci] } else { "" }
+    if sk.length() == 0 {
+      has_local_cstub = true
+    }
+    dep_obj_keys.push(sk)
     ci = ci + 1
   }
   let self_test_cstubs = pkg_test_cstub_objs[tk]
@@ -29185,9 +29238,11 @@ fn drv_collect_test_job_deps(
   ci = 0
   while ci < self_test_cstubs.length() {
     dep_objs.push(self_test_cstubs[ci])
-    dep_obj_keys.push(
-      if ci < self_test_cstub_keys.length() { self_test_cstub_keys[ci] } else { "" },
-    )
+    let tk_key = if ci < self_test_cstub_keys.length() { self_test_cstub_keys[ci] } else { "" }
+    if tk_key.length() == 0 {
+      has_local_cstub = true
+    }
+    dep_obj_keys.push(tk_key)
     ci = ci + 1
   }
   if pkg_cstub_cxx[tk] || pkg_test_cstub_cxx[tk] {
@@ -29219,6 +29274,7 @@ fn drv_collect_test_job_deps(
     dep_objs: dep_objs,
     dep_obj_keys: dep_obj_keys,
     link_opts: job_opts,
+    has_local_cstub: has_local_cstub,
   }
 }
 
@@ -30221,12 +30277,17 @@ fn drv_print_test_norun_text(
 }
 
 ///|
-fn drv_valid_dedup_bin(world : World, path : String, expected_sha : String) -> Bool {
+fn drv_is_exec_bin_file(world : World, path : String) -> Bool {
   if !drv_is_nonempty_regular_file(world, path) {
     return false
   }
   let p_loc = path
-  if c_cli_is_exec_file(drv_cpath(p_loc)) == 0 {
+  c_cli_is_exec_file(drv_cpath(p_loc)) != 0
+}
+
+///|
+fn drv_valid_dedup_bin(world : World, path : String, expected_sha : String) -> Bool {
+  if !drv_is_exec_bin_file(world, path) {
     return false
   }
   match drv_sha256_file(path, Map([])) {
@@ -30298,6 +30359,7 @@ fn drv_exec_test_jobs(
   while cj < jobs_list.length() {
     if jobs_list[cj].cached_bin.length() == 0 ||
       use_priv_tb ||
+      jobs_list[cj].has_local_cstub ||
       !drv_bin_cache_eligible(world, qbe_target, jobs_list[cj].link_opts) ||
       !drv_objs_are_plain_reloc(qbe_target, jobs_list[cj].dep_objs) {
       all_cached = false
@@ -30389,6 +30451,7 @@ fn drv_exec_test_jobs(
     let job_units = if no_run { [] } else { drv_plan_job_units(job, job_gi, isolate_eff, usep) }
     all_units.push(job_units)
     let job_bin_cache_ok = !use_priv_tb &&
+      !job.has_local_cstub &&
       drv_bin_cache_eligible(world, qbe_target, job.link_opts) &&
       drv_objs_are_plain_reloc(qbe_target, job.dep_objs)
     let job_ephemeral = !use_priv_tb && !job_bin_cache_ok && (!no_run || out_bin_arg.length() > 0)
@@ -30483,7 +30546,7 @@ fn drv_exec_test_jobs(
       pending_meta_job_idx.push(j)
     }
     let bin_hit = job_bin_cache_ok &&
-      drv_is_nonempty_regular_file(world, bin_path) &&
+      drv_is_exec_bin_file(world, bin_path) &&
       drv_cas_pin_and_verify(world, cache_dir, pin, ["testbin:" + bkey_file], [bin_path])
     if bin_hit {
       if trace_cas {
@@ -34074,7 +34137,8 @@ fn drv_prepare_ws_tests_loaded(
       cli_libs,
     )
     let pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
-    let bin_cache_ok = drv_bin_cache_eligible(world, qbe_target, deps.link_opts) &&
+    let bin_cache_ok = !deps.has_local_cstub &&
+      drv_bin_cache_eligible(world, qbe_target, deps.link_opts) &&
       drv_objs_are_plain_reloc(qbe_target, deps.dep_objs)
     if !bin_cache_ok && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
@@ -34124,7 +34188,7 @@ fn drv_prepare_ws_tests_loaded(
             tm_pin_paths.push(meta_path)
           } else {
             let bin_path = tb_dir + "/" + meta.bkey_file
-            if drv_is_nonempty_regular_file(world, bin_path) {
+            if drv_is_exec_bin_file(world, bin_path) {
               parsed_meta = Some(meta)
               cand_bin = bin_path
               p_start = tm_pin_keys.length()
@@ -34206,6 +34270,7 @@ fn drv_prepare_ws_tests_loaded(
                   dep_objs: [],
                   dep_obj_keys: [],
                   link_opts: drv_link_opts_empty(),
+                  has_local_cstub: false,
                 })
               }
             }
@@ -34376,6 +34441,7 @@ fn drv_prepare_ws_tests_loaded(
           dep_objs: deps.dep_objs,
           dep_obj_keys: deps.dep_obj_keys,
           link_opts: deps.link_opts,
+          has_local_cstub: deps.has_local_cstub,
         })
       }
       mi = mi + 1
@@ -34784,6 +34850,7 @@ fn drv_prepare_ws_tests_loaded(
           dep_objs: deps.dep_objs,
           dep_obj_keys: deps.dep_obj_keys,
           link_opts: deps.link_opts,
+          has_local_cstub: deps.has_local_cstub,
         })
       }
       mi = mi + 1
@@ -35698,6 +35765,7 @@ fn drv_run_tests_cmd(
         dep_objs: [],
         dep_obj_keys: [],
         link_opts: job_opts,
+        has_local_cstub: false,
       })
     }
     let single_ephemeral_bins : Array[String] = []

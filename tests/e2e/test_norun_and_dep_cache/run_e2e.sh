@@ -1626,4 +1626,87 @@ for _r in 1 2 3; do
   fi
 done
 
+# R15-1: `[link.test]` `c_sources` embedding an external file via inline-asm `.incbin`
+# must skip cstub/testmeta/testbin caching so updating the embedded blob invalidates warm runs.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  INCBIN_PKG="$TMP/incbin_pkg"
+  CAS_INCBIN="$TMP/cas_incbin"
+  mkdir -p "$INCBIN_PKG/src" "$CAS_INCBIN"
+  INCBIN_BLOB="$INCBIN_PKG/fixture.bin"
+  cat > "$INCBIN_PKG/pion.toml" <<'EOF'
+[package]
+name = "incbin_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["asset.c"]
+EOF
+  cat > "$INCBIN_PKG/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+  cat > "$INCBIN_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn asset_byte() -> Int = "asset_byte"
+test "incbin_value" { debug_assert(asset_byte() == 7, "incbin changed") }
+EOF
+  if [ "$(uname -s)" = "Darwin" ]; then
+    cat > "$INCBIN_PKG/asset.c" <<EOF
+#include <stdint.h>
+__asm__(".const_data\n_asset_data:\n.incbin \"$INCBIN_BLOB\"\n");
+extern const unsigned char asset_data[];
+int64_t asset_byte(void) { return (int64_t)asset_data[0]; }
+EOF
+  else
+    cat > "$INCBIN_PKG/asset.c" <<EOF
+#include <stdint.h>
+__asm__(".pushsection .rodata\nasset_data:\n.incbin \"$INCBIN_BLOB\"\n.popsection\n");
+extern const unsigned char asset_data[];
+int64_t asset_byte(void) { return (int64_t)asset_data[0]; }
+EOF
+  fi
+  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([7]))' "$INCBIN_BLOB"
+  PION_CACHE_DIR="$CAS_INCBIN" "$PIONC" test --no-run --json -o "$TMP/incbin_v1" "$INCBIN_PKG" > "$TMP/incbin_v1.json"
+  "$TMP/incbin_v1" 0
+  python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes([8]))' "$INCBIN_BLOB"
+  PION_CACHE_DIR="$CAS_INCBIN" "$PIONC" test --no-run --json -o "$TMP/incbin_v2" "$INCBIN_PKG" > "$TMP/incbin_v2.json"
+  if "$TMP/incbin_v2" 0 > /dev/null 2>&1; then
+    echo "FAIL: warm CAS served stale binary after .incbin blob changed (7 -> 8)" >&2
+    exit 1
+  fi
+fi
+
+# R15-2: Restoring a normal cached `testbin/<hash>` without execute bits (0664) must NOT
+# produce an unexecutable `ok:true` hit on `--no-run --json`; it must rebuild/repair executable perms.
+if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+  CAS_PERM_NORM="$TMP/cas_perm_norm"
+  mkdir -p "$CAS_PERM_NORM"
+  PION_CACHE_DIR="$CAS_PERM_NORM" "$PIONC" test --no-run --json "$PKG1" > "$TMP/pn1.json"
+  PN_BIN="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["binaries"][0]["binary"])' "$TMP/pn1.json")"
+  chmod 0664 "$PN_BIN"
+  PION_CACHE_DIR="$CAS_PERM_NORM" "$PIONC" test --no-run --json "$PKG1" > "$TMP/pn2.json"
+  PN_BIN2="$(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); assert d["ok"] is True; print(d["binaries"][0]["binary"])' "$TMP/pn2.json")"
+  [ -x "$PN_BIN2" ] || {
+    echo "FAIL: cached testbin restored as 0664 remained non-executable after --no-run: $PN_BIN2" >&2
+    exit 1
+  }
+  "$PN_BIN2" 0
+fi
+
+# R15-3: Linux `LD_RUN_PATH` must not leak stale `DT_RUNPATH` across warm CAS builds.
+if [ "$(uname -s)" = "Linux" ] && command -v readelf >/dev/null 2>&1; then
+  CAS_LDRP="$TMP/cas_ldrp"
+  mkdir -p "$CAS_LDRP"
+  LD_RUN_PATH="$TMP/rp_one" PION_CACHE_DIR="$CAS_LDRP" "$PIONC" test --no-run --json -o "$TMP/rp_bin1" "$PKG1" > "$TMP/rp1.json"
+  readelf -d "$TMP/rp_bin1" | grep -q "rp_one"
+  LD_RUN_PATH="$TMP/rp_two" PION_CACHE_DIR="$CAS_LDRP" "$PIONC" test --no-run --json -o "$TMP/rp_bin2" "$PKG1" > "$TMP/rp2.json"
+  readelf -d "$TMP/rp_bin2" | grep -q "rp_two" || {
+    echo "FAIL: warm CAS leaked stale LD_RUN_PATH (expected rp_two)" >&2
+    readelf -d "$TMP/rp_bin2" >&2 || true
+    exit 1
+  }
+  if readelf -d "$TMP/rp_bin2" | grep -q "rp_one"; then
+    echo "FAIL: warm CAS binary still contained stale rp_one in DT_RUNPATH" >&2
+    exit 1
+  fi
+fi
+
 echo "[PASS] test_norun_and_dep_cache e2e: --no-run, -o, wasm32, keep_keys, PION_DEP/GIT/REGISTRY_CACHE_DIR, pins symlink warning"
