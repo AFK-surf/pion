@@ -1,6 +1,8 @@
 /* std/os Windows glue (MSVC, MinGW-w64 and arm64 Windows; kernel32 + CRT
  * only): process identity, UTF-16 cwd/environment, raw binary stdin,
- * console detection and console control (Ctrl+C / Break / Close) events.
+ * raw stdout/stderr (UTF-16 console writes), console detection, console
+ * control (Ctrl+C / Break / Close) events for termination and signal_notify,
+ * exit, system information and the local UTC offset.
  * Linked only into programs that import `os` (`[link.windows] c_sources`). */
 #ifdef _WIN32
 
@@ -270,23 +272,73 @@ int32_t pion_os_isatty(int32_t fd) {
 }
 
 /* ---- Console control events ---------------------------------------------
- * The handler runs on a system-created thread: it records the first event
- * (Ctrl+C / Ctrl+Break -> 2 = SIGINT, Close / Logoff / Shutdown -> 15 =
- * SIGTERM) and signals a manual-reset event. Ctrl+C / Break are swallowed
- * (TRUE). For Close / Logoff / Shutdown Windows ends the process as soon as
- * the handler returns, so the handler blocks instead: the process keeps
- * running its cleanup until it exits by itself (or Windows' own deadline,
- * about 5 s for Close, ends it). */
+ * One handler routine serves both the termination API and `signal_notify`.
+ * It runs on a system-created thread: Ctrl+C / Ctrl+Break map to 2 = SIGINT,
+ * Close / Logoff / Shutdown to 15 = SIGTERM. When neither API wants the
+ * event it returns FALSE (the default handler ends the process). Otherwise
+ * termination records the first event and signals a manual-reset event, and
+ * a subscribed event is queued (repeats merge while queued) for
+ * `signal_wait`. Ctrl+C / Break are swallowed (TRUE). For Close / Logoff /
+ * Shutdown Windows ends the process as soon as the handler returns, so the
+ * handler blocks instead: the process keeps running its cleanup until it
+ * exits by itself (or Windows' own deadline, about 5 s for Close, ends it). */
 static volatile LONG g_term_sig = 0;
 static HANDLE g_term_ev = NULL;
 static INIT_ONCE g_term_once = INIT_ONCE_STATIC_INIT;
 static DWORD g_term_err = 0;
 
+static INIT_ONCE g_ctrl_once = INIT_ONCE_STATIC_INIT;
+static DWORD g_ctrl_err = 0;
+static SRWLOCK g_sig_lock = SRWLOCK_INIT;
+static HANDLE g_notify_ev = NULL;     /* manual-reset: set while the queue is non-empty */
+static int g_notify_int = 0;          /* SIGINT subscribed */
+static int g_notify_term = 0;         /* SIGTERM subscribed */
+static int g_queue[2];                /* FIFO of distinct pending signals */
+static int g_queue_len = 0;
+
+static int queue_has(int sig) {
+    for (int i = 0; i < g_queue_len; i++) {
+        if (g_queue[i] == sig) return 1;
+    }
+    return 0;
+}
+
+static void queue_drop(int sig) {
+    int j = 0;
+    for (int i = 0; i < g_queue_len; i++) {
+        if (g_queue[i] != sig) g_queue[j++] = g_queue[i];
+    }
+    g_queue_len = j;
+    if (g_queue_len == 0 && g_notify_ev) ResetEvent(g_notify_ev);
+}
+
 static BOOL WINAPI on_console_ctrl(DWORD type) {
     int interrupt = (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT);
-    InterlockedCompareExchange(&g_term_sig, interrupt ? 2 : 15, 0);
-    if (g_term_ev) SetEvent(g_term_ev);
+    int sig = interrupt ? 2 : 15;
+    int handled = 0;
+    if (g_term_ev) {
+        InterlockedCompareExchange(&g_term_sig, sig, 0);
+        SetEvent(g_term_ev);
+        handled = 1;
+    }
+    AcquireSRWLockExclusive(&g_sig_lock);
+    if (interrupt ? g_notify_int : g_notify_term) {
+        if (!queue_has(sig) && g_queue_len < 2) g_queue[g_queue_len++] = sig;
+        SetEvent(g_notify_ev);
+        handled = 1;
+    }
+    ReleaseSRWLockExclusive(&g_sig_lock);
+    if (!handled) return FALSE;
     if (!interrupt) Sleep(INFINITE);
+    return TRUE;
+}
+
+static BOOL CALLBACK ctrl_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    if (!SetConsoleCtrlHandler(on_console_ctrl, TRUE)) {
+        g_ctrl_err = GetLastError();
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -298,8 +350,8 @@ static BOOL CALLBACK install_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         return FALSE;
     }
     g_term_ev = ev;
-    if (!SetConsoleCtrlHandler(on_console_ctrl, TRUE)) {
-        g_term_err = GetLastError();
+    if (!InitOnceExecuteOnce(&g_ctrl_once, ctrl_once, NULL, NULL)) {
+        g_term_err = g_ctrl_err;
         g_term_ev = NULL;
         CloseHandle(ev);
         return FALSE;
@@ -330,14 +382,474 @@ int32_t pion_os_wait_terminated(int32_t timeout_ms) {
     return pion_os_terminated_signal();
 }
 
+/* Windows has no SIGUSR1 / SIGUSR2 / SIGWINCH: the Pion side falls back to
+ * the Linux numbers, which signal_notify rejects. */
+int32_t pion_os_signum(int32_t which) {
+    (void)which;
+    return 0;
+}
+
+static int check_notify_sig(const char *api, int32_t sig, char *err_buf, int32_t err_cap) {
+    if (sig == 2 || sig == 15) return 1;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: signal %d is not available on Windows (only SIGINT and SIGTERM)", api, (int)sig);
+    set_err(err_buf, err_cap, msg);
+    return 0;
+}
+
+int32_t pion_os_signal_notify(int32_t sig, char *err_buf, int32_t err_cap) {
+    if (!check_notify_sig("signal_notify", sig, err_buf, err_cap)) return -1;
+    AcquireSRWLockExclusive(&g_sig_lock);
+    if (!g_notify_ev) {
+        g_notify_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!g_notify_ev) {
+            DWORD e = GetLastError();
+            ReleaseSRWLockExclusive(&g_sig_lock);
+            set_win_err(err_buf, err_cap, "CreateEventW failed", e);
+            return -1;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_sig_lock);
+    if (!InitOnceExecuteOnce(&g_ctrl_once, ctrl_once, NULL, NULL)) {
+        set_win_err(err_buf, err_cap, "SetConsoleCtrlHandler failed", g_ctrl_err);
+        return -1;
+    }
+    AcquireSRWLockExclusive(&g_sig_lock);
+    if (sig == 2) g_notify_int = 1;
+    else g_notify_term = 1;
+    ReleaseSRWLockExclusive(&g_sig_lock);
+    return 0;
+}
+
+int32_t pion_os_signal_reset(int32_t sig, char *err_buf, int32_t err_cap) {
+    if (!check_notify_sig("signal_reset", sig, err_buf, err_cap)) return -1;
+    AcquireSRWLockExclusive(&g_sig_lock);
+    if (sig == 2) g_notify_int = 0;
+    else g_notify_term = 0;
+    queue_drop(sig);
+    ReleaseSRWLockExclusive(&g_sig_lock);
+    return 0;
+}
+
+int32_t pion_os_signal_wait(int32_t timeout_ms) {
+    AcquireSRWLockShared(&g_sig_lock);
+    HANDLE ev = g_notify_ev;
+    ReleaseSRWLockShared(&g_sig_lock);
+    if (!ev) {
+        if (timeout_ms > 0) Sleep((DWORD)timeout_ms);
+        return 0;
+    }
+    ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&g_sig_lock);
+        if (g_queue_len > 0) {
+            int sig = g_queue[0];
+            queue_drop(sig);
+            ReleaseSRWLockExclusive(&g_sig_lock);
+            return (int32_t)sig;
+        }
+        ReleaseSRWLockExclusive(&g_sig_lock);
+        DWORD wait;
+        if (timeout_ms < 0) {
+            wait = INFINITE;
+        } else if (timeout_ms == 0) {
+            return 0;
+        } else {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) return 0;
+            wait = (DWORD)(deadline - now);
+        }
+        if (WaitForSingleObject(ev, wait) != WAIT_OBJECT_0) {
+            if (timeout_ms < 0) continue;
+        }
+    }
+}
+
+/* ---- Standard streams ----------------------------------------------------
+ * The CRT stream behind io_print* is flushed under its lock first, then the
+ * bytes go to the OS handle: a console gets UTF-16 through WriteConsoleW (an
+ * incomplete UTF-8 tail is kept per stream for the next write), anything
+ * else the raw bytes through WriteFile. */
+static uint8_t g_carry[3][4];
+static int g_carry_len[3];
+
+/* Length of an incomplete UTF-8 sequence at the end of p[0..len). */
+static int64_t utf8_incomplete_tail(const uint8_t *p, int64_t len) {
+    int64_t i = len;
+    int back = 0;
+    while (i > 0 && back < 4) {
+        i--;
+        back++;
+        uint8_t b = p[i];
+        if ((b & 0xC0) == 0x80) continue;
+        int need = (b >= 0xF0 && b <= 0xF4) ? 4 : (b >= 0xE0 && b <= 0xEF) ? 3 : (b >= 0xC2 && b <= 0xDF) ? 2 : 1;
+        return need > back ? back : 0;
+    }
+    return 0;
+}
+
+/* Writes complete UTF-8 `p[0..len)` to a console as UTF-16, 64 KiB of input
+ * at a time (cut only between sequences), so memory stays bounded. */
+#define CONSOLE_CHUNK 65536
+static int write_console_utf8(HANDLE h, const uint8_t *p, int64_t len, DWORD *err) {
+    if (len <= 0) return 0;
+    WCHAR *wbuf = (WCHAR *)malloc((size_t)CONSOLE_CHUNK * sizeof(WCHAR));
+    if (!wbuf) {
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return -1;
+    }
+    int64_t pos = 0;
+    while (pos < len) {
+        int64_t n = len - pos;
+        if (n > CONSOLE_CHUNK) {
+            n = CONSOLE_CHUNK;
+            /* Do not split a sequence: back off over continuation bytes. */
+            int back = 0;
+            while (back < 3 && (p[pos + n] & 0xC0) == 0x80) {
+                n--;
+                back++;
+            }
+        }
+        /* One UTF-16 unit at most per UTF-8 byte, so wbuf always fits. */
+        int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)p + pos, (int)n, wbuf, CONSOLE_CHUNK);
+        if (wn <= 0) {
+            *err = GetLastError();
+            free(wbuf);
+            return -1;
+        }
+        int off = 0;
+        while (off < wn) {
+            int k = wn - off;
+            if (k > 8192) {
+                k = 8192;
+                if (wbuf[off + k - 1] >= 0xD800 && wbuf[off + k - 1] <= 0xDBFF) k--;
+            }
+            DWORD done = 0;
+            if (!WriteConsoleW(h, wbuf + off, (DWORD)k, &done, NULL)) {
+                *err = GetLastError();
+                free(wbuf);
+                return -1;
+            }
+            if (done == 0) {
+                *err = ERROR_WRITE_FAULT;
+                free(wbuf);
+                return -1;
+            }
+            off += (int)done;
+        }
+        pos += n;
+    }
+    free(wbuf);
+    return 0;
+}
+
+static int write_file_all(HANDLE h, const uint8_t *p, int64_t len, DWORD *err) {
+    int64_t off = 0;
+    while (off < len) {
+        int64_t want = len - off;
+        if (want > (1 << 30)) want = 1 << 30;
+        DWORD done = 0;
+        if (!WriteFile(h, p + off, (DWORD)want, &done, NULL)) {
+            *err = GetLastError();
+            return -1;
+        }
+        if (done == 0) {
+            *err = ERROR_WRITE_FAULT;
+            return -1;
+        }
+        off += done;
+    }
+    return 0;
+}
+
+int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
+                             char *err_buf, int32_t err_cap) {
+    int s = stream == 2 ? 2 : 1;
+    FILE *f = s == 2 ? stderr : stdout;
+    const char *what = s == 2 ? "write stderr failed" : "write stdout failed";
+    _lock_file(f);
+    if (fflush(f) != 0) {
+        _unlock_file(f);
+        set_err(err_buf, err_cap, s == 2 ? "flush stderr failed" : "flush stdout failed");
+        return -1;
+    }
+    intptr_t raw = _get_osfhandle(s);
+    if (raw == -1 || raw == -2 || raw == 0) {
+        _unlock_file(f);
+        set_err(err_buf, err_cap, s == 2 ? "stderr has no OS handle" : "stdout has no OS handle");
+        return -1;
+    }
+    HANDLE h = (HANDLE)raw;
+    DWORD mode = 0, e = 0;
+    int rc = 0;
+    if (GetConsoleMode(h, &mode)) {
+        int carry = g_carry_len[s];
+        const uint8_t *p = data;
+        uint8_t *joined = NULL;
+        int64_t n = len;
+        if (carry > 0) {
+            joined = (uint8_t *)malloc((size_t)(len + carry));
+            if (!joined) {
+                _unlock_file(f);
+                set_err(err_buf, err_cap, "out of memory");
+                return -1;
+            }
+            memcpy(joined, g_carry[s], (size_t)carry);
+            if (len > 0) memcpy(joined + carry, data, (size_t)len);
+            p = joined;
+            n = len + carry;
+        }
+        int64_t tail = utf8_incomplete_tail(p, n);
+        rc = write_console_utf8(h, p, n - tail, &e);
+        if (rc == 0) {
+            if (tail > 0) memcpy(g_carry[s], p + n - tail, (size_t)tail);
+            g_carry_len[s] = (int)tail;
+        }
+        free(joined);
+    } else {
+        rc = write_file_all(h, data, len, &e);
+    }
+    _unlock_file(f);
+    if (rc != 0) {
+        set_win_err(err_buf, err_cap, what, e);
+        /* -2: the reading end is gone (closed pipe), -1: anything else. */
+        return (e == ERROR_NO_DATA || e == ERROR_BROKEN_PIPE) ? -2 : -1;
+    }
+    return 0;
+}
+
+/* Bytes already in the CRT `stdin` buffer. */
+#if defined(__MINGW32__) && defined(_UCRT)
+_CRTIMP errno_t __cdecl _get_stream_buffer_pointers(FILE *, char ***, char ***, int **);
+#endif
+static long stdin_buffered(FILE *f) {
+#if defined(_UCRT) || defined(_MSC_VER)
+    int *cnt = NULL;
+    if (_get_stream_buffer_pointers(f, NULL, NULL, &cnt) != 0 || !cnt) return 0;
+    return *cnt > 0 ? (long)*cnt : 0;
+#else
+    return f->_cnt > 0 ? (long)f->_cnt : 0;
+#endif
+}
+
+int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err_cap) {
+    if (max <= 0) {
+        set_err(err_buf, err_cap, "stdin_read: max must be > 0");
+        return -1;
+    }
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    _lock_file(stdin);
+    long avail = stdin_buffered(stdin);
+    int32_t out;
+    if (avail > 0) {
+        size_t take = avail < (long)max ? (size_t)avail : (size_t)max;
+        size_t n = fread(buf, 1, take, stdin);
+        if (n == 0 && ferror(stdin)) {
+            clearerr(stdin);
+            _unlock_file(stdin);
+            set_err(err_buf, err_cap, "read stdin failed");
+            return -1;
+        }
+        out = (int32_t)n;
+    } else {
+        SetLastError(0);
+        int n = _read(_fileno(stdin), buf, (unsigned)max);
+        if (n == 0 && GetLastError() == ERROR_OPERATION_ABORTED) {
+            /* A console read that Ctrl+C / Ctrl+Break aborted returns no
+             * bytes, like EOF. The control handler runs on another thread
+             * and may not have run yet: report the interruption instead of
+             * a false end of input, and let the caller look at the signal
+             * (wait_terminated / signal_wait with a timeout). */
+            _unlock_file(stdin);
+            set_err(err_buf, err_cap, "stdin_read: interrupted (console read aborted by Ctrl+C / Ctrl+Break)");
+            return -1;
+        }
+        if (n < 0) {
+            int e = errno;
+            _unlock_file(stdin);
+            char msg[160];
+            snprintf(msg, sizeof(msg), "read stdin failed: %s", strerror(e));
+            set_err(err_buf, err_cap, msg);
+            return -1;
+        }
+        out = (int32_t)n;
+    }
+    _unlock_file(stdin);
+    return out;
+}
+
+/* Flushes the CRT streams and any incomplete console UTF-8 tail (as U+FFFD),
+ * then ends the process (atexit handlers run). */
+void pion_os_exit(int32_t code) {
+    fflush(stdout);
+    fflush(stderr);
+    for (int s = 1; s <= 2; s++) {
+        if (g_carry_len[s] == 0) continue;
+        intptr_t raw = _get_osfhandle(s);
+        DWORD done = 0;
+        if (raw != -1 && raw != -2 && raw != 0) WriteConsoleW((HANDLE)raw, L"\xFFFD", 1, &done, NULL);
+        g_carry_len[s] = 0;
+    }
+    exit(code);
+}
+
+/* ---- System information --------------------------------------------------- */
+int32_t pion_os_name_id(void) {
+    return 4;
+}
+
+int32_t pion_os_arch_id(void) {
+#if defined(_M_X64) || defined(__x86_64__)
+    return 0;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    return 1;
+#else
+    return 9;
+#endif
+}
+
+static char *dup_cstr(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *out = (char *)malloc(n);
+    if (out) memcpy(out, s, n);
+    return out;
+}
+
+typedef LONG(WINAPI *rtl_get_version_fn)(OSVERSIONINFOW *);
+
+char *pion_os_version(char *err_buf, int32_t err_cap) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC proc = ntdll ? GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+    if (!proc) {
+        set_win_err(err_buf, err_cap, "RtlGetVersion unavailable", GetLastError());
+        return NULL;
+    }
+    rtl_get_version_fn get = (rtl_get_version_fn)(void (*)(void))proc;
+    OSVERSIONINFOW vi;
+    memset(&vi, 0, sizeof(vi));
+    vi.dwOSVersionInfoSize = sizeof(vi);
+    if (get(&vi) != 0) {
+        set_err(err_buf, err_cap, "RtlGetVersion failed");
+        return NULL;
+    }
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%lu.%lu.%lu", (unsigned long)vi.dwMajorVersion,
+             (unsigned long)vi.dwMinorVersion, (unsigned long)vi.dwBuildNumber);
+    char *out = dup_cstr(buf);
+    if (!out) set_err(err_buf, err_cap, "out of memory");
+    return out;
+}
+
+char *pion_os_hostname(char *err_buf, int32_t err_cap) {
+    DWORD size = 0;
+    (void)GetComputerNameExW(ComputerNameDnsHostname, NULL, &size);
+    if (size == 0) size = 256;
+    WCHAR *w = (WCHAR *)malloc((size_t)(size + 1) * sizeof(WCHAR));
+    if (!w) {
+        set_err(err_buf, err_cap, "out of memory");
+        return NULL;
+    }
+    if (!GetComputerNameExW(ComputerNameDnsHostname, w, &size)) {
+        DWORD e = GetLastError();
+        free(w);
+        set_win_err(err_buf, err_cap, "GetComputerNameExW failed", e);
+        return NULL;
+    }
+    w[size] = L'\0';
+    char *out = wide_to_utf8(w);
+    free(w);
+    if (!out) set_err(err_buf, err_cap, "host name is not convertible to UTF-8");
+    return out;
+}
+
+int32_t pion_os_cpu_count(void) {
+    DWORD_PTR pm = 0, sm = 0;
+    if (GetActiveProcessorGroupCount() <= 1 && GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) && pm != 0) {
+        int n = 0;
+        while (pm) {
+            pm &= pm - 1;
+            n++;
+        }
+        return n;
+    }
+    DWORD all = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return all > 0 ? (int32_t)all : 1;
+}
+
+/* Seconds between 1601-01-01 (FILETIME epoch) and 1970-01-01. */
+#define EPOCH_DIFF_SECS 11644473600LL
+
+/* Latest accepted instant: 30827-12-30T00:00:00Z, so the local time of any
+ * zone (at most +14 h) still fits SYSTEMTIME (years 1601 .. 30827). */
+#define UTC_OFFSET_MAX_SECS (910692730085LL - 2LL * 86400LL)
+
+/* Exactly one of `dtz` (the system zone, dynamic DST rules) and `tz` (a
+ * fixed zone, test hook) is non-NULL. */
+static int32_t utc_offset_in(const DYNAMIC_TIME_ZONE_INFORMATION *dtz, const TIME_ZONE_INFORMATION *tz,
+                             int64_t secs, int32_t *off_out, char *err_buf, int32_t err_cap) {
+    if (secs < -EPOCH_DIFF_SECS || secs > UTC_OFFSET_MAX_SECS) {
+        set_err(err_buf, err_cap, "utc_offset: time out of range");
+        return -1;
+    }
+    ULONGLONG ticks = (ULONGLONG)(secs + EPOCH_DIFF_SECS) * 10000000ULL;
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)ticks;
+    ft.dwHighDateTime = (DWORD)(ticks >> 32);
+    SYSTEMTIME utc, loc;
+    if (!FileTimeToSystemTime(&ft, &utc)) {
+        set_win_err(err_buf, err_cap, "FileTimeToSystemTime failed", GetLastError());
+        return -1;
+    }
+    BOOL ok = dtz ? SystemTimeToTzSpecificLocalTimeEx(dtz, &utc, &loc)
+                  : SystemTimeToTzSpecificLocalTime(tz, &utc, &loc);
+    if (!ok) {
+        set_win_err(err_buf, err_cap, "SystemTimeToTzSpecificLocalTime(Ex) failed", GetLastError());
+        return -1;
+    }
+    FILETIME lft;
+    if (!SystemTimeToFileTime(&loc, &lft)) {
+        set_win_err(err_buf, err_cap, "SystemTimeToFileTime failed", GetLastError());
+        return -1;
+    }
+    ULONGLONG lt = ((ULONGLONG)lft.dwHighDateTime << 32) | lft.dwLowDateTime;
+    /* Unsigned difference first: both values can exceed INT64_MAX / 2. */
+    ULONGLONG mag = lt >= ticks ? lt - ticks : ticks - lt;
+    ULONGLONG secs_off = mag / 10000000ULL;
+    if (secs_off > 7LL * 86400LL) { /* no real zone is a week away */
+        set_err(err_buf, err_cap, "utc_offset: implausible offset");
+        return -1;
+    }
+    *off_out = lt >= ticks ? (int32_t)secs_off : -(int32_t)secs_off;
+    return 0;
+}
+
+int32_t pion_os_utc_offset(int64_t secs, int32_t *off_out, char *err_buf, int32_t err_cap) {
+    DYNAMIC_TIME_ZONE_INFORMATION tz;
+    if (GetDynamicTimeZoneInformation(&tz) == TIME_ZONE_ID_INVALID) {
+        set_win_err(err_buf, err_cap, "GetDynamicTimeZoneInformation failed", GetLastError());
+        return -1;
+    }
+    return utc_offset_in(&tz, NULL, secs, off_out, err_buf, err_cap);
+}
+
+/* Test hook: utc_offset in a fixed zone of `bias_minutes` (Windows sign:
+ * UTC = local + bias, so UTC+8 is -480) with no daylight saving. */
+int32_t pion_os_test_utc_offset_fixed(int64_t secs, int32_t bias_minutes, int32_t *off_out,
+                                      char *err_buf, int32_t err_cap) {
+    TIME_ZONE_INFORMATION tz;
+    memset(&tz, 0, sizeof(tz)); /* StandardDate.wMonth == 0: no daylight saving */
+    tz.Bias = bias_minutes;
+    return utc_offset_in(NULL, &tz, secs, off_out, err_buf, err_cap);
+}
+
 /* Test hooks (not part of the Pion API). `_self`: run the registered handler
- * routine as Windows would for Ctrl+Break. `_group`: raise a real Ctrl+Break
+ * routine as Windows would for Ctrl+Break (whatever `sig` is). `_group`: raise a real Ctrl+Break
  * in every process attached to the caller's console, the way a console's
  * Ctrl+C reaches a foreground job (only for a process owning a private
  * console, e.g. one `std/proc` spawned with CREATE_NO_WINDOW). */
 int32_t pion_os_test_signal_self(int32_t sig) {
     (void)sig;
-    if (!g_term_ev) return -1;
+    if (!g_term_ev && !g_notify_ev) return -1;
     on_console_ctrl(CTRL_BREAK_EVENT);
     return 0;
 }
@@ -345,6 +857,33 @@ int32_t pion_os_test_signal_self(int32_t sig) {
 int32_t pion_os_test_signal_group(int32_t sig) {
     (void)sig;
     return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) ? 0 : -1;
+}
+
+/* Test hook: `on != 0` points CRT fd 1 at an anonymous pipe whose read end
+ * is already closed (saving the real stdout); `on == 0` restores it. */
+static int g_saved_stdout = -1;
+
+int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
+    fflush(stdout);
+    if (on) {
+        HANDLE r = NULL, w = NULL;
+        if (g_saved_stdout >= 0 || !CreatePipe(&r, &w, NULL, 0)) return -1;
+        int fd = _open_osfhandle((intptr_t)w, _O_BINARY);
+        if (fd < 0) {
+            CloseHandle(r);
+            CloseHandle(w);
+            return -1;
+        }
+        g_saved_stdout = _dup(1);
+        int rc = (g_saved_stdout >= 0 && _dup2(fd, 1) == 0) ? 0 : -1;
+        _close(fd);
+        CloseHandle(r);
+        return rc;
+    }
+    if (g_saved_stdout < 0 || _dup2(g_saved_stdout, 1) != 0) return -1;
+    _close(g_saved_stdout);
+    g_saved_stdout = -1;
+    return 0;
 }
 
 #endif

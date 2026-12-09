@@ -1,5 +1,6 @@
 /* std/os POSIX (macOS + Linux) glue: process identity, cwd, environment,
- * raw stdin, tty detection and async-signal-safe termination notification.
+ * raw stdin and stdout/stderr bytes, tty detection, signals (termination and
+ * general subscription), exit, system information and the local UTC offset.
  * Linked only into programs that import `os` (`[link.<os>] c_sources`). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -21,10 +22,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <mach-o/dyld.h>
+#include <sys/sysctl.h>
+#endif
+#ifdef __linux__
+#include <sched.h>
+#endif
+#if !defined(__APPLE__)
+#include <stdio_ext.h> /* __fpurge; musl / Android 34+: __freadahead */
 #endif
 
 static void set_err(char *buf, int32_t cap, const char *msg) {
@@ -213,22 +223,54 @@ int32_t pion_os_isatty(int32_t fd) {
     return isatty(fd) ? 1 : 0;
 }
 
-/* ---- Termination signals: SIGINT / SIGTERM / SIGHUP --------------------
- * The handler only stores the first signal number in a sig_atomic_t and
- * writes one byte to a non-blocking close-on-exec self-pipe (both
- * async-signal-safe); `pion_os_wait_terminated` poll()s the read end. */
+/* ---- Signals ----------------------------------------------------------
+ * One handler serves both the termination API (`install_terminate_handler`:
+ * SIGINT / SIGTERM / SIGHUP, first one recorded) and the general
+ * subscription API (`signal_notify`). It only stores flags in
+ * `volatile sig_atomic_t` slots and writes one byte to a non-blocking
+ * close-on-exec self-pipe (all async-signal-safe): the termination pipe gets
+ * a wake-up byte, the notify pipe an 8-byte packet {signal, generation}
+ * (one atomic write below PIPE_BUF), written only when that signal is not
+ * already queued, so repeats of one signal merge while different signals
+ * queue in arrival order. `signal_reset` bumps the signal's generation:
+ * packets of an older generation still in the pipe are dropped by
+ * `signal_wait`, so an arrival a reset discarded never comes back. */
+#define OS_NSIG 65
 static volatile sig_atomic_t g_term_sig = 0;
+static volatile sig_atomic_t g_sig_term[OS_NSIG];    /* recorded as termination */
+static volatile sig_atomic_t g_sig_notify[OS_NSIG];  /* subscribed via signal_notify */
+/* Queued in the notify pipe: 0, or the generation + 1 of the queued packet. */
+static int g_sig_pending[OS_NSIG];
+static int g_sig_gen[OS_NSIG]; /* bumped by signal_reset (mod 2^30) */
+static struct sigaction g_sig_old[OS_NSIG];          /* disposition before we hooked it */
+static int g_sig_hooked[OS_NSIG];
 static int g_term_pipe[2] = {-1, -1};
+static int g_notify_pipe[2] = {-1, -1};
 static pthread_mutex_t g_term_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_term_installed = 0;
 
-static void on_term_signal(int sig) {
+static void on_signal(int sig) {
     int saved = errno;
-    if (g_term_sig == 0) g_term_sig = sig;
-    if (g_term_pipe[1] >= 0) {
-        char c = 1;
-        ssize_t r = write(g_term_pipe[1], &c, 1);
-        (void)r;
+    if (sig > 0 && sig < OS_NSIG) {
+        if (g_sig_term[sig]) {
+            if (g_term_sig == 0) g_term_sig = sig;
+            int tfd = __atomic_load_n(&g_term_pipe[1], __ATOMIC_ACQUIRE);
+            if (tfd >= 0) {
+                char c = 1;
+                ssize_t r = write(tfd, &c, 1);
+                (void)r;
+            }
+        }
+        int nfd = __atomic_load_n(&g_notify_pipe[1], __ATOMIC_ACQUIRE);
+        if (g_sig_notify[sig] && nfd >= 0) {
+            int gen = __atomic_load_n(&g_sig_gen[sig], __ATOMIC_ACQUIRE);
+            int mark = gen + 1;
+            if (__atomic_exchange_n(&g_sig_pending[sig], mark, __ATOMIC_SEQ_CST) != mark) {
+                uint32_t pkt[2] = {(uint32_t)sig, (uint32_t)gen};
+                ssize_t r = write(nfd, pkt, sizeof(pkt));
+                (void)r;
+            }
+        }
     }
     errno = saved;
 }
@@ -241,55 +283,89 @@ static int set_fd_flags(int fd) {
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
-int32_t pion_os_install_terminate(char *err_buf, int32_t err_cap) {
-    pthread_mutex_lock(&g_term_mu);
-    if (g_term_installed) {
-        pthread_mutex_unlock(&g_term_mu);
-        return 0;
-    }
+/* Opens a non-blocking close-on-exec pipe into `out` (caller holds g_term_mu). */
+static int open_self_pipe(int out[2], char *err_buf, int32_t err_cap) {
     int fds[2];
     if (pipe(fds) != 0) {
-        int e = errno;
-        pthread_mutex_unlock(&g_term_mu);
-        set_errno_err(err_buf, err_cap, "pipe failed", e);
+        set_errno_err(err_buf, err_cap, "pipe failed", errno);
         return -1;
     }
     if (set_fd_flags(fds[0]) != 0 || set_fd_flags(fds[1]) != 0) {
         int e = errno;
         close(fds[0]);
         close(fds[1]);
-        pthread_mutex_unlock(&g_term_mu);
         set_errno_err(err_buf, err_cap, "fcntl(self-pipe) failed", e);
         return -1;
     }
-    g_term_pipe[0] = fds[0];
-    g_term_pipe[1] = fds[1];
+    /* Published with release stores: signal handlers and waiters read the
+     * fds without the mutex. */
+    __atomic_store_n(&out[1], fds[1], __ATOMIC_RELEASE);
+    __atomic_store_n(&out[0], fds[0], __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* Points `sig` at on_signal, remembering the previous disposition (caller
+ * holds g_term_mu). */
+static int hook_signal(int sig) {
+    if (g_sig_hooked[sig]) return 0;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_term_signal;
+    sa.sa_handler = on_signal;
     sigfillset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
+    if (sigaction(sig, &sa, &g_sig_old[sig]) != 0) return -1;
+    g_sig_hooked[sig] = 1;
+    return 0;
+}
+
+static void unhook_signal(int sig) {
+    if (!g_sig_hooked[sig]) return;
+    (void)sigaction(sig, &g_sig_old[sig], NULL);
+    g_sig_hooked[sig] = 0;
+}
+
+int32_t pion_os_install_terminate(char *err_buf, int32_t err_cap) {
+    pthread_mutex_lock(&g_term_mu);
+    if (g_term_installed) {
+        pthread_mutex_unlock(&g_term_mu);
+        return 0;
+    }
+    if (open_self_pipe(g_term_pipe, err_buf, err_cap) != 0) {
+        pthread_mutex_unlock(&g_term_mu);
+        return -1;
+    }
     static const int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
-    struct sigaction old[3];
-    int set[3] = {0, 0, 0};
+    int newly[3] = {0, 0, 0};
     for (int i = 0; i < 3; i++) {
+        int sig = sigs[i];
         /* A signal the process inherited as ignored (`nohup`, background
-         * jobs) stays ignored: it cannot terminate us, so nothing to catch. */
-        int rc = sigaction(sigs[i], NULL, &old[i]);
-        if (rc == 0 && old[i].sa_handler == SIG_IGN) continue;
-        if (rc == 0) rc = sigaction(sigs[i], &sa, NULL);
-        if (rc == 0) {
-            set[i] = 1;
+         * jobs) stays ignored: it cannot terminate us, so nothing to catch.
+         * Judged on the disposition before any signal_notify hook. */
+        struct sigaction cur;
+        int rc = 0;
+        if (g_sig_hooked[sig]) {
+            cur = g_sig_old[sig];
         } else {
+            rc = sigaction(sig, NULL, &cur);
+        }
+        if (rc == 0 && cur.sa_handler == SIG_IGN) continue;
+        g_sig_term[sig] = 1;
+        if (rc == 0 && !g_sig_hooked[sig]) {
+            rc = hook_signal(sig);
+            if (rc == 0) newly[i] = 1;
+        }
+        if (rc != 0) {
             int e = errno;
             /* Roll back: restore the handlers we replaced, then drop the pipe. */
-            while (i-- > 0) {
-                if (set[i]) (void)sigaction(sigs[i], &old[i], NULL);
+            for (int j = 0; j <= i; j++) {
+                g_sig_term[sigs[j]] = 0;
+                if (newly[j]) unhook_signal(sigs[j]);
             }
-            g_term_pipe[0] = -1;
-            g_term_pipe[1] = -1;
-            close(fds[0]);
-            close(fds[1]);
+            int rfd = g_term_pipe[0], wfd = g_term_pipe[1];
+            __atomic_store_n(&g_term_pipe[0], -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_term_pipe[1], -1, __ATOMIC_RELEASE);
+            close(rfd);
+            close(wfd);
             pthread_mutex_unlock(&g_term_mu);
             set_errno_err(err_buf, err_cap, "sigaction failed", e);
             return -1;
@@ -310,25 +386,21 @@ static int64_t mono_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
-int32_t pion_os_wait_terminated(int32_t timeout_ms) {
-    if (g_term_sig != 0) return (int32_t)g_term_sig;
-    int fd = g_term_pipe[0];
-    if (fd < 0) {
-        /* No handler installed: nothing can ever arrive; honour a finite timeout. */
-        if (timeout_ms > 0) {
-            struct timespec ts = {timeout_ms / 1000, (long)(timeout_ms % 1000) * 1000000L};
-            while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
-        }
-        return 0;
-    }
-    int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
-    while (g_term_sig == 0) {
+static void sleep_ms_eintr(int32_t ms) {
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+/* poll()s `fd` for input until `deadline` (timeout_ms < 0: forever, 0: once).
+ * 1 = readable, 0 = timed out. */
+static int wait_readable(int fd, int32_t timeout_ms, int64_t deadline) {
+    for (;;) {
         int wait_ms = -1;
         if (timeout_ms == 0) {
             wait_ms = 0;
         } else if (timeout_ms > 0) {
             int64_t left = deadline - mono_ms();
-            if (left <= 0) break;
+            if (left <= 0) return 0;
             wait_ms = left > INT_MAX ? INT_MAX : (int)left;
         }
         struct pollfd pfd;
@@ -336,14 +408,337 @@ int32_t pion_os_wait_terminated(int32_t timeout_ms) {
         pfd.events = POLLIN;
         pfd.revents = 0;
         int r = poll(&pfd, 1, wait_ms);
-        if (r > 0) {
-            char drain[64];
-            while (read(fd, drain, sizeof(drain)) > 0) {}
-            continue;
-        }
-        if (r == 0 || errno != EINTR) break;
+        if (r > 0) return 1;
+        if (r == 0 || errno != EINTR) return 0;
+        if (timeout_ms == 0) return 0;
+    }
+}
+
+int32_t pion_os_wait_terminated(int32_t timeout_ms) {
+    if (g_term_sig != 0) return (int32_t)g_term_sig;
+    int fd = __atomic_load_n(&g_term_pipe[0], __ATOMIC_ACQUIRE);
+    if (fd < 0) {
+        /* No handler installed: nothing can ever arrive; honour a finite timeout. */
+        if (timeout_ms > 0) sleep_ms_eintr(timeout_ms);
+        return 0;
+    }
+    int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
+    while (g_term_sig == 0) {
+        if (!wait_readable(fd, timeout_ms, deadline)) break;
+        char drain[64];
+        while (read(fd, drain, sizeof(drain)) > 0) {}
     }
     return (int32_t)g_term_sig;
+}
+
+/* Signal numbers the Pion side asks for by name (they differ by platform). */
+int32_t pion_os_signum(int32_t which) {
+    switch (which) {
+    case 0: return SIGUSR1;
+    case 1: return SIGUSR2;
+    case 2: return SIGWINCH;
+    default: return 0;
+    }
+}
+
+static int notify_supported(int sig) {
+    return sig == SIGHUP || sig == SIGINT || sig == SIGTERM || sig == SIGQUIT ||
+           sig == SIGUSR1 || sig == SIGUSR2 || sig == SIGWINCH;
+}
+
+int32_t pion_os_signal_notify(int32_t sig, char *err_buf, int32_t err_cap) {
+    if (sig <= 0 || sig >= OS_NSIG || !notify_supported(sig)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "signal_notify: unsupported signal %d", (int)sig);
+        set_err(err_buf, err_cap, msg);
+        return -1;
+    }
+    pthread_mutex_lock(&g_term_mu);
+    if (g_notify_pipe[0] < 0 && open_self_pipe(g_notify_pipe, err_buf, err_cap) != 0) {
+        pthread_mutex_unlock(&g_term_mu);
+        return -1;
+    }
+    g_sig_notify[sig] = 1;
+    if (hook_signal(sig) != 0) {
+        int e = errno;
+        g_sig_notify[sig] = 0;
+        pthread_mutex_unlock(&g_term_mu);
+        set_errno_err(err_buf, err_cap, "sigaction failed", e);
+        return -1;
+    }
+    pthread_mutex_unlock(&g_term_mu);
+    return 0;
+}
+
+int32_t pion_os_signal_reset(int32_t sig, char *err_buf, int32_t err_cap) {
+    if (sig <= 0 || sig >= OS_NSIG || !notify_supported(sig)) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "signal_reset: unsupported signal %d", (int)sig);
+        set_err(err_buf, err_cap, msg);
+        return -1;
+    }
+    pthread_mutex_lock(&g_term_mu);
+    g_sig_notify[sig] = 0;
+    /* New generation first: packets already in the pipe become stale. */
+    int gen = (__atomic_load_n(&g_sig_gen[sig], __ATOMIC_RELAXED) + 1) & 0x3FFFFFFF;
+    __atomic_store_n(&g_sig_gen[sig], gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_sig_pending[sig], 0, __ATOMIC_SEQ_CST);
+    if (!g_sig_term[sig]) unhook_signal(sig);
+    pthread_mutex_unlock(&g_term_mu);
+    return 0;
+}
+
+/* Next subscribed signal in arrival order, or 0 on timeout. */
+int32_t pion_os_signal_wait(int32_t timeout_ms) {
+    int fd = __atomic_load_n(&g_notify_pipe[0], __ATOMIC_ACQUIRE);
+    if (fd < 0) {
+        if (timeout_ms > 0) sleep_ms_eintr(timeout_ms);
+        return 0;
+    }
+    int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
+    for (;;) {
+        uint32_t pkt[2];
+        ssize_t r = read(fd, pkt, sizeof(pkt));
+        if (r == (ssize_t)sizeof(pkt)) {
+            int sig = (int)pkt[0];
+            int gen = (int)pkt[1];
+            if (sig <= 0 || sig >= OS_NSIG) continue;
+            /* Queued before a signal_reset: dropped. */
+            if (gen != __atomic_load_n(&g_sig_gen[sig], __ATOMIC_ACQUIRE)) continue;
+            int mark = gen + 1;
+            /* Taken: a later arrival queues a new packet (an arrival racing
+             * with this take merges into it). */
+            (void)__atomic_compare_exchange_n(&g_sig_pending[sig], &mark, 0, 0, __ATOMIC_SEQ_CST,
+                                              __ATOMIC_SEQ_CST);
+            if (!g_sig_notify[sig]) continue;
+            return (int32_t)sig;
+        }
+        if (r > 0) continue; /* not produced: every packet is one atomic write */
+        if (r < 0 && errno == EINTR) continue;
+        if (!wait_readable(fd, timeout_ms, deadline)) return 0;
+    }
+}
+
+/* ---- Standard streams ----------------------------------------------------
+ * Byte writes go straight to fd 1 / 2 after flushing the CRT stream the
+ * runtime's io_print* use (under its lock), so the two never reorder. SIGPIPE
+ * is blocked in the calling thread for the write and a SIGPIPE the write
+ * raised is consumed, so a closed reader is an EPIPE `Err`, not a kill; the
+ * process-wide disposition is left untouched. Returns 0, -2 when the reader
+ * is gone (EPIPE) or -1 for any other failure. */
+static int write_all_fd(int fd, const uint8_t *p, int64_t len) {
+    int64_t off = 0;
+    while (off < len) {
+        int64_t want = len - off;
+        if (want > (1 << 30)) want = 1 << 30;
+        ssize_t n = write(fd, p + off, (size_t)want);
+        if (n > 0) {
+            off += n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            /* An inherited non-blocking fd: wait until it drains. */
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            (void)poll(&pfd, 1, -1);
+            continue;
+        }
+        return n < 0 ? errno : EIO;
+    }
+    return 0;
+}
+
+int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
+                             char *err_buf, int32_t err_cap) {
+    FILE *f = stream == 2 ? stderr : stdout;
+    int fd = fileno(f);
+    const char *what = stream == 2 ? "write stderr failed" : "write stdout failed";
+    flockfile(f);
+    /* SIGPIPE is blocked before the fflush too: bytes still in the C buffer
+     * meet the same closed reader. */
+    sigset_t pipe_set, old;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
+    int e = 0;
+    errno = 0;
+    if (fflush(f) != 0) e = errno ? errno : EIO;
+    if (e == 0 && len > 0) e = write_all_fd(fd, data, len);
+    if (e == EPIPE && !sigismember(&old, SIGPIPE)) {
+        sigset_t pend;
+        int got = 0;
+        if (sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE)) (void)sigwait(&pipe_set, &got);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    funlockfile(f);
+    if (e != 0) {
+        set_errno_err(err_buf, err_cap, what, e);
+        return e == EPIPE ? -2 : -1;
+    }
+    return 0;
+}
+
+/* Bytes already sitting in the CRT `stdin` buffer (-1: not knowable here). */
+static long stdin_buffered(FILE *f) {
+#if defined(__GLIBC__)
+    return (long)(f->_IO_read_end - f->_IO_read_ptr);
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    return f->_r > 0 ? (long)f->_r : 0;
+#elif defined(__ANDROID__)
+#if __ANDROID_API__ >= 34
+    return (long)__freadahead(f);
+#else
+    (void)f;
+    return -1;
+#endif
+#else
+    return (long)__freadahead(f); /* musl */
+#endif
+}
+
+/* Reads 1..max bytes from stdin: whatever the shared CRT buffer holds first,
+ * else one read(0). Returns n > 0, 0 at EOF, -1 on error. */
+int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err_cap) {
+    if (max <= 0) {
+        set_err(err_buf, err_cap, "stdin_read: max must be > 0");
+        return -1;
+    }
+    flockfile(stdin);
+    long avail = stdin_buffered(stdin);
+    int32_t out;
+    if (avail != 0) {
+        /* avail < 0: buffer state unknown, take one byte through stdio. */
+        size_t take = avail < 0 ? 1u : (avail < (long)max ? (size_t)avail : (size_t)max);
+        size_t n;
+        for (;;) {
+            errno = 0;
+            n = fread(buf, 1, take, stdin);
+            if (n != 0 || !ferror(stdin)) break;
+            int e = errno;
+            clearerr(stdin);
+            if (e == EINTR) continue;
+            funlockfile(stdin);
+            set_errno_err(err_buf, err_cap, "read stdin failed", e ? e : EIO);
+            return -1;
+        }
+        out = (int32_t)n;
+    } else {
+        ssize_t n;
+        do {
+            n = read(fileno(stdin), buf, (size_t)max);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            int e = errno;
+            funlockfile(stdin);
+            set_errno_err(err_buf, err_cap, "read stdin failed", e);
+            return -1;
+        }
+        out = (int32_t)n;
+    }
+    funlockfile(stdin);
+    return out;
+}
+
+/* Flushes the CRT streams, then ends the process (atexit handlers run). */
+void pion_os_exit(int32_t code) {
+    fflush(stdout);
+    fflush(stderr);
+    exit(code);
+}
+
+/* ---- System information --------------------------------------------------- */
+int32_t pion_os_name_id(void) {
+#if defined(__ANDROID__)
+    return 3;
+#elif defined(__APPLE__)
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+    return 2;
+#else
+    return 1;
+#endif
+#elif defined(__linux__)
+    return 0;
+#else
+    return 9;
+#endif
+}
+
+int32_t pion_os_arch_id(void) {
+#if defined(__x86_64__)
+    return 0;
+#elif defined(__aarch64__)
+    return 1;
+#elif defined(__riscv) && __riscv_xlen == 64
+    return 2;
+#else
+    return 9;
+#endif
+}
+
+char *pion_os_version(char *err_buf, int32_t err_cap) {
+#ifdef __APPLE__
+    char ver[64];
+    size_t vlen = sizeof(ver);
+    if (sysctlbyname("kern.osproductversion", ver, &vlen, NULL, 0) == 0 && vlen > 1) {
+        ver[sizeof(ver) - 1] = '\0';
+        char *dup = strdup(ver);
+        if (!dup) set_err(err_buf, err_cap, "out of memory");
+        return dup;
+    }
+#endif
+    struct utsname u;
+    if (uname(&u) != 0) {
+        set_errno_err(err_buf, err_cap, "uname failed", errno);
+        return NULL;
+    }
+    char *out = strdup(u.release);
+    if (!out) set_err(err_buf, err_cap, "out of memory");
+    return out;
+}
+
+char *pion_os_hostname(char *err_buf, int32_t err_cap) {
+    char name[1025];
+    if (gethostname(name, sizeof(name) - 1) != 0) {
+        set_errno_err(err_buf, err_cap, "gethostname failed", errno);
+        return NULL;
+    }
+    name[sizeof(name) - 1] = '\0';
+    char *out = strdup(name);
+    if (!out) set_err(err_buf, err_cap, "out of memory");
+    return out;
+}
+
+int32_t pion_os_cpu_count(void) {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int n = CPU_COUNT(&set);
+        if (n > 0) return n;
+    }
+#endif
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int32_t)(n > INT32_MAX ? INT32_MAX : n) : 1;
+}
+
+/* Local UTC offset in seconds at Unix time `secs` (DST included). */
+int32_t pion_os_utc_offset(int64_t secs, int32_t *off_out, char *err_buf, int32_t err_cap) {
+    time_t t = (time_t)secs;
+    if ((int64_t)t != secs) {
+        set_err(err_buf, err_cap, "utc_offset: time out of range");
+        return -1;
+    }
+    struct tm tm;
+    tzset();
+    if (!localtime_r(&t, &tm)) {
+        set_errno_err(err_buf, err_cap, "localtime_r failed", errno ? errno : EOVERFLOW);
+        return -1;
+    }
+    *off_out = (int32_t)tm.tm_gmtoff;
+    return 0;
 }
 
 /* Test hooks (not part of the Pion API). `_self`: deliver `sig` to this
@@ -356,4 +751,57 @@ int32_t pion_os_test_signal_self(int32_t sig) {
 
 int32_t pion_os_test_signal_group(int32_t sig) {
     return kill(0, sig) == 0 ? 0 : -1;
+}
+
+/* Test hook for the Windows fixed-zone path; POSIX zones come from `TZ`. */
+int32_t pion_os_test_utc_offset_fixed(int64_t secs, int32_t bias_minutes, int32_t *off_out,
+                                      char *err_buf, int32_t err_cap) {
+    (void)secs;
+    (void)bias_minutes;
+    (void)off_out;
+    set_err(err_buf, err_cap, "Windows only");
+    return -1;
+}
+
+/* Test hook: `on != 0` points fd 1 at a pipe whose read end is already
+ * closed (saving the real stdout); `on == 0` puts the real stdout back. */
+static int g_saved_stdout = -1;
+
+int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
+    if (on) {
+        int fds[2];
+        fflush(stdout);
+        if (g_saved_stdout >= 0 || pipe(fds) != 0) return -1;
+        g_saved_stdout = dup(1);
+        if (g_saved_stdout < 0 || dup2(fds[1], 1) < 0) return -1;
+        close(fds[1]);
+        close(fds[0]);
+        /* on == 2: also leave bytes unflushed in the C stdout buffer. */
+        if (on == 2) fputs("buffered-in-crt", stdout);
+        return 0;
+    }
+    /* Drop whatever is still buffered for the closed pipe (with SIGPIPE
+     * blocked and consumed) so it never reaches the real stdout. */
+    if (g_saved_stdout < 0) return -1;
+    {
+        sigset_t pipe_set, old;
+        sigemptyset(&pipe_set);
+        sigaddset(&pipe_set, SIGPIPE);
+        pthread_sigmask(SIG_BLOCK, &pipe_set, &old);
+        (void)fflush(stdout);
+#if defined(__APPLE__)
+        (void)fpurge(stdout);
+#else
+        __fpurge(stdout);
+#endif
+        clearerr(stdout);
+        sigset_t pend;
+        int got = 0;
+        if (sigpending(&pend) == 0 && sigismember(&pend, SIGPIPE)) (void)sigwait(&pipe_set, &got);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
+    if (dup2(g_saved_stdout, 1) < 0) return -1;
+    close(g_saved_stdout);
+    g_saved_stdout = -1;
+    return 0;
 }

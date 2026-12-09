@@ -7,7 +7,11 @@ set -eu
 # isatty over pipes and a PTY / ConPTY, Unicode chdir, real termination
 # events (POSIX process-group signals, Windows console Ctrl+Break), the
 # supervisor pattern (child_spawn_inherit + cleanup + 128 + sig) and
-# exec_inherit stdio pass-through.
+# exec_inherit stdio pass-through; and the CLI layer: 1 MiB binary
+# stdout/stderr bytes in order with io_print, stdin_read / io_read_line
+# interleaving, exit code + flush, known directories, USR1/USR2 to the own
+# process group, SIGWINCH from a PTY resize (in the driver), EPIPE as Err and
+# BufWriter syscall batching (below).
 PIONC="${1:-}"
 if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
@@ -39,4 +43,104 @@ if [ "$(tr -d '\r' < "$TMP_DIR/stderr.txt")" != "INHERIT_ERR" ]; then
   cat "$TMP_DIR/stderr.txt" >&2
   exit 1
 fi
-echo "[PASS] std/os e2e (argv/env UTF-8, env_set/unset inheritance, argv quoting, binary stdin, current_exe/pid, isatty pipe+pty, Unicode chdir, termination events, supervisor 128+sig, exec_inherit stdio)"
+# A reader that goes away: stdout_write returns Err (EPIPE) instead of the
+# process dying of SIGPIPE or writing on silently. Not on MSYS2: its pipes keep
+# a read handle open while the native writer runs, so the writer just blocks;
+# the in-process os_test case covers Windows (ERROR_NO_DATA).
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    echo "SKIP: std/os e2e shell EPIPE pipelines (epipe, yes | head -1) on MSYS2 (BrokenPipe kind covered in-process by os_test.pion)"
+    echo "SKIP: std/os e2e USR1/USR2 group delivery and PTY SIGWINCH (no such signals on Windows; the driver checks signal_notify returns Err)"
+    ;;
+  *)
+    "$APP" epipe "$TMP_DIR/epipe.txt" | head -c 10 > /dev/null
+    EPIPE_RES=$(cat "$TMP_DIR/epipe.txt" 2>/dev/null || true)
+    case "$EPIPE_RES" in
+      ERR:broken-pipe:*) ;;
+      *)
+        echo "FAIL: std/os stdout_write to a closed pipe: '$EPIPE_RES'" >&2
+        exit 1
+        ;;
+    esac
+    # `yes | head -1`: the writer sees StreamErrorKind::BrokenPipe and exits 0.
+    YES_OUT=$( { "$APP" yes; echo "$?" > "$TMP_DIR/yes.rc"; } | head -n 1)
+    if [ "$YES_OUT" != "y" ] || [ "$(cat "$TMP_DIR/yes.rc")" != "0" ]; then
+      echo "FAIL: std/os yes | head -1: out='$YES_OUT' rc=$(cat "$TMP_DIR/yes.rc" 2>/dev/null)" >&2
+      exit 1
+    fi
+    ;;
+esac
+
+# `?` on a StreamError in a Result[_, String] function (#into to String).
+INTO_OUT=$("$APP" into | tr -d '\r')
+if [ "$INTO_OUT" != "$(printf 'into-ok\nbw-into-ok')" ]; then
+  echo "FAIL: std/os StreamError #into: '$INTO_OUT'" >&2
+  exit 1
+fi
+
+# BufWriter: 1,000,000 lines (11.9 MB) arrive intact, in 182 64 KiB writes.
+"$APP" bw-lines 1000000 > "$TMP_DIR/bw.txt"
+"$APP" bw-lines 1000 > "$TMP_DIR/bw1k.txt"
+"$APP" println-lines 1000 | tr -d '\r' > "$TMP_DIR/pl1k.txt"
+BW_LAST=$(tail -n 1 "$TMP_DIR/bw.txt" | tr -d '\r')
+BW_COUNT=$(wc -l < "$TMP_DIR/bw.txt" | tr -d ' ')
+if ! cmp -s "$TMP_DIR/bw1k.txt" "$TMP_DIR/pl1k.txt" || [ "$BW_LAST" != "line 999999" ] || [ "$BW_COUNT" != "1000000" ]; then
+  echo "FAIL: std/os BufWriter output (last=$BW_LAST count=$BW_COUNT)" >&2
+  exit 1
+fi
+# Linux strace only (MSYS2 ships an unrelated Cygwin strace without -c).
+if [ "$(uname -s)" = "Linux" ] && command -v strace > /dev/null 2>&1 && strace -f -c -o /dev/null true > /dev/null 2>&1; then
+  strace -f -c -e trace=write -o "$TMP_DIR/bw.strace" "$APP" bw-lines 1000000 > /dev/null
+  BW_WRITES=$(awk '$NF == "write" { print $4 }' "$TMP_DIR/bw.strace")
+  if [ -z "$BW_WRITES" ] || [ "$BW_WRITES" -gt 1000 ]; then
+    echo "FAIL: std/os BufWriter made ${BW_WRITES:-?} write calls for 1,000,000 lines" >&2
+    exit 1
+  fi
+  echo "std/os BufWriter: 1,000,000 lines in $BW_WRITES write(2) calls"
+else
+  echo "SKIP: std/os BufWriter write(2) count (needs Linux strace -c); output checked above"
+fi
+
+# Stress mode for the timing-dependent cases (signals to the own process
+# group, PTY SIGWINCH, Windows Ctrl+Break, termination/notify install orders
+# and resets, a reader that goes away): PION_OS_E2E_STRESS=<rounds>. Pull
+# request CI runs it by default (GITHUB_EVENT_NAME=pull_request: 150 rounds
+# on POSIX, 50 on Windows); everything else runs each case once.
+IS_MSYS=0
+case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) IS_MSYS=1 ;; esac
+STRESS="${PION_OS_E2E_STRESS:-}"
+if [ -z "$STRESS" ]; then
+  if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+    if [ "$IS_MSYS" = 1 ]; then STRESS=50; else STRESS=150; fi
+  else
+    STRESS=1
+  fi
+fi
+if [ "$STRESS" -gt 1 ]; then
+  STRESS_START=$(date +%s)
+  STRESS_OUT=$("$APP" stress "$STRESS" | tr -d '\r')
+  if [ "$STRESS_OUT" != "STRESS ok $STRESS" ]; then
+    echo "FAIL: std/os stress ($STRESS rounds): $STRESS_OUT" >&2
+    exit 1
+  fi
+  if [ "$IS_MSYS" = 0 ]; then
+    R=0
+    while [ "$R" -lt "$STRESS" ]; do
+      rm -f "$TMP_DIR/epipe.txt" "$TMP_DIR/yes.rc"
+      "$APP" epipe "$TMP_DIR/epipe.txt" | head -c 10 > /dev/null
+      case "$(cat "$TMP_DIR/epipe.txt" 2>/dev/null || true)" in
+        ERR:broken-pipe:*) ;;
+        *) echo "FAIL: std/os stress round $R: epipe" >&2; exit 1 ;;
+      esac
+      YES_OUT=$( { "$APP" yes; echo "$?" > "$TMP_DIR/yes.rc"; } | head -n 1)
+      if [ "$YES_OUT" != "y" ] || [ "$(cat "$TMP_DIR/yes.rc")" != "0" ]; then
+        echo "FAIL: std/os stress round $R: yes | head -n 1" >&2
+        exit 1
+      fi
+      R=$((R + 1))
+    done
+  fi
+  echo "std/os stress: $STRESS rounds passed in $(( $(date +%s) - STRESS_START )) s"
+fi
+
+echo "[PASS] std/os e2e (argv/env UTF-8, env_set/unset inheritance, argv quoting, binary stdin, current_exe/pid, isatty pipe+pty, Unicode chdir, termination events, supervisor 128+sig, exec_inherit stdio, 1 MiB binary stdout/stderr, stdin chunk+line mix, exit flush, known dirs, USR1/USR2, PTY WINCH, EPIPE Err, BufWriter batching)"

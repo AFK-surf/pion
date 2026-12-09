@@ -400,7 +400,7 @@ int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
 /* ---- Password ---------------------------------------------------------------
  * Echo, line input and Ctrl+C processing all off: the read takes key
  * characters one at a time and edits the line itself (Backspace only), like
- * Python getpass's msvcrt.getwch loop and golang.org/x/term ReadPassword.
+ * Python getpass's msvcrt.getwch loop.
  * Ctrl+C is then an ordinary character in the input buffer, read in order
  * with the rest, so it ends the read whatever the timing. (With processing
  * on, the console turns 0x03 into a control event that aborts only a
