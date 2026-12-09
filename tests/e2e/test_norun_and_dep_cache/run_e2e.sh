@@ -1163,8 +1163,9 @@ assert not os.path.exists(orphan), f"aged unindexed uc_ binary escaped orphan GC
 PYEOF
 
 # Any user-supplied `[link.test] objects` (even a plain `.o` that may carry `.deplibs` /
-# `LC_LINKER_OPTION` / `.drectve` linker directives) must stay fail-closed: `-o` refuses
-# overwriting existing files, and warm CAS always re-links.
+# `LC_LINKER_OPTION` / `.drectve` linker directives) stays fail-closed for caching
+# (warm CAS always re-links), protects declared `objects` from `-o` overlap, and
+# still allows repeatedly updating the caller's own `-o` output path.
 OBJ_PKG="$TMP/plain_obj_pkg"
 mkdir -p "$OBJ_PKG/src" "$OBJ_PKG/lib"
 cat > "$OBJ_PKG/pion.toml" <<'EOF'
@@ -1181,15 +1182,20 @@ extern "C" fn payload_val() -> Int
 test "obj_is_7" { debug_assert(payload_val() == 7, "expected 7") }
 EOF
 cp "$TMP/payload7.o" "$OBJ_PKG/lib/bridge.o"
-printf 'keep-existing\n' > "$TMP/obj_existing_out"
 CAS_OBJ="$TMP/cas_plain_obj"
-if PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$TMP/obj_existing_out" "$OBJ_PKG" > /dev/null 2>&1; then
-  echo "FAIL: test --no-run -o with [link.test] objects overwrote existing file" >&2
+if PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$OBJ_PKG/lib/bridge.o" "$OBJ_PKG" > /dev/null 2>&1; then
+  echo "FAIL: test --no-run -o unexpectedly overwrote declared [link.test] object lib/bridge.o" >&2
   exit 1
 fi
-[ "$(cat "$TMP/obj_existing_out")" = "keep-existing" ]
+cmp -s "$TMP/payload7.o" "$OBJ_PKG/lib/bridge.o"
 PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$TMP/obj_new_out" "$OBJ_PKG" > /dev/null
 "$TMP/obj_new_out" 0 > /dev/null
+cp "$TMP/payload8.o" "$OBJ_PKG/lib/bridge.o"
+PION_CACHE_DIR="$CAS_OBJ" "$PIONC" test --no-run -o "$TMP/obj_new_out_v2" "$OBJ_PKG" > /dev/null
+if "$TMP/obj_new_out_v2" 0 > /dev/null 2>&1; then
+  echo "FAIL: warm CAS test --no-run -o served stale binary after lib/bridge.o changed (7 -> 8)" >&2
+  exit 1
+fi
 # When clang + ld.lld are available on Linux, also verify `.deplibs` (`#pragma comment(lib, ...)`)
 # inside a plain ET_REL object re-links on warm CAS when the referenced static library changes.
 if [ "$(uname -s)" = "Linux" ] && command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
@@ -1770,6 +1776,83 @@ PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_
 printf '/* Design note: #embed and .incbin are unnecessary here. */\n// #embed\n#include <stdint.h>\nint64_t bridge(void) { return 7; }\n' > "$CMT_PKG/bridge.c"
 PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_PKG" > "$TMP/cmt2.json"
 "$TMP/cmt_out" 0
+# R17-3: Ordinary struct field access `o.include_tests` must NOT trigger false refusal when updating `-o`.
+printf '#include <stdint.h>\nstruct options { int include_tests; };\nint64_t bridge(void) { struct options o = {7}; return o.include_tests; }\n' > "$CMT_PKG/bridge.c"
+PION_CACHE_DIR="$CAS_CMT" "$PIONC" test --no-run --json -o "$TMP/cmt_out" "$CMT_PKG" > "$TMP/cmt3.json"
+"$TMP/cmt_out" 0
+
+# R17-1: `__has_include("generated-config.h")` transitioning from absent (7) to created (8)
+# must never serve a stale binary under `pionc test --no-run`.
+HASINC_PKG="$TMP/hasinc_pkg"
+CAS_HASINC="$TMP/cas_hasinc"
+mkdir -p "$HASINC_PKG/src" "$CAS_HASINC"
+cat > "$HASINC_PKG/pion.toml" <<'EOF'
+[package]
+name = "hasinc_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["bridge.c"]
+EOF
+cat > "$HASINC_PKG/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+cat > "$HASINC_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn bridge() -> Int = "bridge"
+test "hasinc_val" { debug_assert(bridge() == 7, "expected 7") }
+EOF
+cat > "$HASINC_PKG/bridge.c" <<'EOF'
+#include <stdint.h>
+#if __has_include("generated-config.h")
+#include "generated-config.h"
+#else
+#define VALUE 7
+#endif
+int64_t bridge(void) { return VALUE; }
+EOF
+PION_CACHE_DIR="$CAS_HASINC" "$PIONC" test --no-run --json -o "$TMP/hasinc_out" "$HASINC_PKG" > "$TMP/hasinc1.json"
+"$TMP/hasinc_out" 0
+printf '#define VALUE 8\n' > "$HASINC_PKG/generated-config.h"
+PION_CACHE_DIR="$CAS_HASINC" "$PIONC" test --no-run --json -o "$TMP/hasinc_out" "$HASINC_PKG" > "$TMP/hasinc2.json"
+if "$TMP/hasinc_out" 0 > /dev/null 2>&1; then
+  echo "FAIL: warm CAS served stale binary after __has_include target generated-config.h was created" >&2
+  exit 1
+fi
+
+# R17-2: GCC auto-loaded `config.h.gch` rebuilt 7 -> 8 must never serve a stale binary.
+if [ "$(uname -s)" = "Linux" ] && command -v gcc >/dev/null 2>&1; then
+  GCH_PKG="$TMP/gch_pkg"
+  CAS_GCH="$TMP/cas_gch"
+  mkdir -p "$GCH_PKG/src" "$CAS_GCH"
+  cat > "$GCH_PKG/pion.toml" <<'EOF'
+[package]
+name = "gch_pkg"
+version = "0.1.0"
+
+[link.test]
+c_sources = ["bridge.c"]
+EOF
+  cat > "$GCH_PKG/src/lib.pion" <<'EOF'
+pub fn one() -> Int { 1 }
+EOF
+  cat > "$GCH_PKG/src/lib_test.pion" <<'EOF'
+extern "C" fn bridge() -> Int = "bridge"
+test "gch_val" { debug_assert(bridge() == 7, "expected 7") }
+EOF
+  printf '#include "config-value.h"\n' > "$GCH_PKG/config.h"
+  printf '#include <stdint.h>\n#include "config.h"\nint64_t bridge(void) { return VALUE; }\n' > "$GCH_PKG/bridge.c"
+  printf '#define VALUE 7\n' > "$GCH_PKG/config-value.h"
+  gcc -x c-header "$GCH_PKG/config.h" -o "$GCH_PKG/config.h.gch"
+  CC=gcc PION_CACHE_DIR="$CAS_GCH" "$PIONC" test --no-run --json -o "$TMP/gch_out" "$GCH_PKG" > "$TMP/gch1.json"
+  "$TMP/gch_out" 0
+  printf '#define VALUE 8\n' > "$GCH_PKG/config-value.h"
+  gcc -x c-header "$GCH_PKG/config.h" -o "$GCH_PKG/config.h.gch"
+  CC=gcc PION_CACHE_DIR="$CAS_GCH" "$PIONC" test --no-run --json -o "$TMP/gch_out" "$GCH_PKG" > "$TMP/gch2.json"
+  if "$TMP/gch_out" 0 > /dev/null 2>&1; then
+    echo "FAIL: warm CAS served stale binary after GCC auto-loaded config.h.gch changed (7 -> 8)" >&2
+    exit 1
+  fi
+fi
 
 # R16-3: Macro-constructed `.incbin` (`#define GAS_OP(x) "." #x`) must also be caught via
 # `cc -E` adjacent-string folding so updating the embedded blob invalidates warm CAS builds.
