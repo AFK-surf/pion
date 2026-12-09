@@ -410,7 +410,8 @@ int32_t pion_fs_std_fstat(int64_t h, int64_t *out, char *err_buf, int32_t err_ca
 /* Marks the open handle for deletion: POSIX semantics (the name goes away at
  * once even if others still hold the file open) ignoring the read-only
  * attribute; on systems without FileDispositionInfoEx the read-only attribute
- * is cleared first and the classic disposition is used. */
+ * is cleared first and the classic disposition is used. 1 POSIX delete,
+ * 2 classic delete, 0 failure (`*err`). */
 static int delete_handle(HANDLE h, DWORD *err) {
     FsDispositionInfoEx ex;
     ex.Flags = FS_DISP_DELETE | FS_DISP_POSIX_SEMANTICS | FS_DISP_IGNORE_READONLY;
@@ -432,7 +433,7 @@ static int delete_handle(HANDLE h, DWORD *err) {
     }
     FILE_DISPOSITION_INFO di;
     di.DeleteFile = TRUE;
-    if (SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di)) return 1;
+    if (SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di)) return 2;
     *err = GetLastError();
     return 0;
 }
@@ -629,16 +630,35 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
  * be renamed or swapped for a symlink / junction meanwhile: links are
  * deleted, never followed. Read-only entries are deleted too. Entries that
  * vanish concurrently count as removed. */
-static int rm_tree(const WCHAR *wp, int depth, char *err_buf, int32_t err_cap) {
+/* Win32 error for `ctx` naming the entry it happened on. */
+static void set_win_err_at(char *buf, int32_t cap, const char *ctx, const WCHAR *wp, DWORD err) {
+    char *u8 = wide_to_utf8(wp);
+    char full[600];
+    snprintf(full, sizeof full, "%s: %s", ctx, u8 ? u8 : "?");
+    free(u8);
+    set_win_err(buf, cap, full, err);
+}
+
+/* Removes the entry at `wp` and, for a real directory, everything below it.
+ * The entry is opened itself (`FILE_FLAG_OPEN_REPARSE_POINT`) and held
+ * without `FILE_SHARE_DELETE` while its children are removed, so it cannot
+ * be renamed or swapped for a symlink / junction meanwhile: links are
+ * deleted, never followed. Read-only entries are deleted too. Entries that
+ * vanish concurrently count as removed. `*classic` is set when an entry had
+ * to be deleted without POSIX semantics (its name lingers until closed).
+ * A directory is enumerated again after any pass that deleted something
+ * with POSIX semantics, until a pass sees no entry, so entries an
+ * enumeration may skip while its directory changes are still removed. */
+static int rm_tree(const WCHAR *wp, int depth, int *classic, char *err_buf, int32_t err_cap) {
     if (depth > 4096) {
-        set_err(err_buf, err_cap, "remove_all: directory tree too deep");
+        set_win_err_at(err_buf, err_cap, "remove_all: directory tree deeper than 4096 levels", wp, ERROR_CANT_RESOLVE_FILENAME);
         return -1;
     }
     HANDLE h = open_entry(wp);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD e = GetLastError();
         if (is_not_found(e)) return 0;
-        set_win_err(err_buf, err_cap, "remove_all: open failed", e);
+        set_win_err_at(err_buf, err_cap, "remove_all: open failed", wp, e);
         return -1;
     }
     if (handle_is_real_dir(h)) {
@@ -648,49 +668,57 @@ static int rm_tree(const WCHAR *wp, int depth, char *err_buf, int32_t err_cap) {
             set_err(err_buf, err_cap, "remove_all: out of memory");
             return -1;
         }
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
-        free(pat);
-        if (fh == INVALID_HANDLE_VALUE) {
-            DWORD e = GetLastError();
-            if (e != ERROR_FILE_NOT_FOUND) {
-                CloseHandle(h);
-                set_win_err(err_buf, err_cap, "remove_all: FindFirstFileExW failed", e);
-                return -1;
+        int rc = 0;
+        for (;;) {
+            int seen = 0, pass_classic = 0;
+            WIN32_FIND_DATAW fd;
+            HANDLE fh = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+            if (fh == INVALID_HANDLE_VALUE) {
+                DWORD e = GetLastError();
+                if (e != ERROR_FILE_NOT_FOUND) {
+                    set_win_err_at(err_buf, err_cap, "remove_all: FindFirstFileExW failed", wp, e);
+                    rc = -1;
+                }
+                break;
             }
-        } else {
-            int rc = 0;
             do {
                 if (is_dot(fd.cFileName)) continue;
+                seen++;
                 WCHAR *child = join_child(wp, fd.cFileName);
                 if (!child) {
                     set_err(err_buf, err_cap, "remove_all: out of memory");
                     rc = -1;
                     break;
                 }
-                rc = rm_tree(child, depth + 1, err_buf, err_cap);
+                rc = rm_tree(child, depth + 1, &pass_classic, err_buf, err_cap);
                 free(child);
                 if (rc != 0) break;
             } while (FindNextFileW(fh, &fd));
             if (rc == 0) {
                 DWORD e = GetLastError();
                 if (e != ERROR_NO_MORE_FILES) {
-                    set_win_err(err_buf, err_cap, "remove_all: FindNextFileW failed", e);
+                    set_win_err_at(err_buf, err_cap, "remove_all: FindNextFileW failed", wp, e);
                     rc = -1;
                 }
             }
             FindClose(fh);
-            if (rc != 0) {
-                CloseHandle(h);
-                return -1;
-            }
+            if (pass_classic) *classic = 1;
+            /* Classic deletes leave their names listed until the last
+             * handle closes: another pass would only find those again. */
+            if (rc != 0 || seen == 0 || pass_classic) break;
+        }
+        free(pat);
+        if (rc != 0) {
+            CloseHandle(h);
+            return -1;
         }
     }
     DWORD e = 0;
     int ok = delete_handle(h, &e);
     CloseHandle(h);
+    if (ok == 2) *classic = 1;
     if (!ok && !is_not_found(e)) {
-        set_win_err(err_buf, err_cap, "remove_all: delete failed", e);
+        set_win_err_at(err_buf, err_cap, "remove_all: delete failed", wp, e);
         return -1;
     }
     return 0;
@@ -702,7 +730,8 @@ int32_t pion_fs_std_remove_all(const char *path, int32_t len, char *err_buf, int
     /* Children are joined onto the root: start from the `\\?\` form so a
      * deep tree does not run past MAX_PATH. */
     wp = long_path_ex(wp, 1);
-    int32_t rc = rm_tree(wp, 0, err_buf, err_cap);
+    int classic = 0;
+    int32_t rc = rm_tree(wp, 0, &classic, err_buf, err_cap);
     free(wp);
     return rc;
 }
@@ -998,6 +1027,98 @@ int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
         DWORD e = GetLastError();
         if (e == ERROR_NOT_LOCKED) return 0;
         set_win_err(err_buf, err_cap, "UnlockFileEx failed", e);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- atomic exchange, symlinks ------------------------------------------ */
+
+/* Windows has no atomic exchange of two names: always -2 (unsupported). */
+int32_t pion_fs_std_rename_exchange(const char *a, int32_t alen, const char *b, int32_t blen,
+                                    char *err_buf, int32_t err_cap) {
+    WCHAR *wa = wpath(a, alen, err_buf, err_cap);
+    if (!wa) return -1;
+    WCHAR *wb = wpath(b, blen, err_buf, err_cap);
+    free(wa);
+    if (!wb) return -1;
+    free(wb);
+    set_err(err_buf, err_cap, "unsupported: rename_exchange: Windows has no atomic exchange of two paths");
+    return -2;
+}
+
+#ifndef SYMBOLIC_LINK_FLAG_DIRECTORY
+#define SYMBOLIC_LINK_FLAG_DIRECTORY 0x1
+#endif
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+
+static int is_abs_wide(const WCHAR *p) {
+    return p[0] == L'\\' || p[0] == L'/' ||
+           (((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) && p[1] == L':');
+}
+
+/* `CreateSymbolicLinkW(link, target)` (Go `os.Symlink`): `/` in the target
+ * becomes `\`; a directory link when the target — resolved against the
+ * link's directory if relative — is an existing directory, else a file link;
+ * unprivileged creation (Developer Mode) is requested and retried without
+ * the flag on systems that reject it. */
+int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen,
+                            char *err_buf, int32_t err_cap) {
+    if (!target || tlen <= 0 || strlen(target) != (size_t)tlen) {
+        set_err(err_buf, err_cap, "symlink target must be non-empty and NUL-free");
+        return -1;
+    }
+    WCHAR *wt = utf8_to_wide(target);
+    if (!wt) {
+        set_err(err_buf, err_cap, "symlink target is not valid UTF-8");
+        return -1;
+    }
+    for (WCHAR *q = wt; *q; q++) {
+        if (*q == L'/') *q = L'\\';
+    }
+    WCHAR *wl = wpath(link, llen, err_buf, err_cap);
+    if (!wl) {
+        free(wt);
+        return -1;
+    }
+    WCHAR *probe = NULL;
+    if (is_abs_wide(wt)) {
+        probe = _wcsdup(wt);
+    } else {
+        WCHAR *ld = utf8_to_wide(link);
+        if (ld) {
+            for (WCHAR *q = ld; *q; q++) {
+                if (*q == L'/') *q = L'\\';
+            }
+            WCHAR *slash = wcsrchr(ld, L'\\');
+            if (slash) {
+                slash[1] = L'\0';
+                probe = join_child(ld, wt);
+            } else {
+                probe = _wcsdup(wt);
+            }
+            free(ld);
+        }
+    }
+    DWORD flags = 0;
+    if (probe) {
+        probe = long_path(probe);
+        DWORD a = GetFileAttributesW(probe);
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+        free(probe);
+    }
+    BOOLEAN ok = CreateSymbolicLinkW(wl, wt, flags | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+    DWORD e = ok ? 0 : GetLastError();
+    if (!ok && e == ERROR_INVALID_PARAMETER) {
+        ok = CreateSymbolicLinkW(wl, wt, flags);
+        e = ok ? 0 : GetLastError();
+    }
+    free(wt);
+    free(wl);
+    if (!ok) {
+        set_win_err(err_buf, err_cap, "CreateSymbolicLinkW failed", e);
         return -1;
     }
     return 0;

@@ -394,13 +394,30 @@ char *pion_fs_std_read_dir(const char *path, int32_t len, int64_t *len_out,
 
 /* ---- recursive removal (CVE-2022-21658-safe) ---------------------------- */
 
+/* Deepest directory nesting `remove_all` descends into (one descriptor and
+ * one C frame per level); deeper trees fail with an error, never a crash. */
+#define FS_RM_MAX_DEPTH 4096
+
+static void set_entry_err(char *buf, int32_t cap, const char *ctx, const char *name, int err) {
+    if (!buf || cap <= 0) return;
+    snprintf(buf, (size_t)cap, "%s: %s: %s", ctx, name, strerror(err));
+}
+
+/* Removes one entry `nm` of the directory open at `pfd`: 1 removed (or it
+ * vanished), -1 error. */
+static int remove_entry(int pfd, const char *nm, unsigned char dtype, int depth,
+                        char *err_buf, int32_t err_cap);
+
 /* Removes every entry under the directory open at `dfd` (consumed), never
  * following symbolic links: each child directory is entered with
  * `openat(O_NOFOLLOW | O_DIRECTORY)` relative to its parent's descriptor, so
  * swapping a directory for a symlink mid-walk makes the open fail
  * (`ELOOP` / `ENOTDIR`) and the link itself is unlinked instead. Entries that
- * vanish concurrently (`ENOENT`) are ignored. */
-static int remove_dir_contents(int dfd, char *err_buf, int32_t err_cap) {
+ * vanish concurrently (`ENOENT`) are ignored. Deleting while `readdir` is
+ * iterating may make some filesystems skip entries, so after any pass that
+ * removed something the directory is rewound and scanned again, until a
+ * pass sees no entry at all (as Go's `RemoveAll` reopens it). */
+static int remove_dir_contents(int dfd, int depth, char *err_buf, int32_t err_cap) {
     DIR *d = fdopendir(dfd);
     if (!d) {
         int e = errno;
@@ -409,56 +426,67 @@ static int remove_dir_contents(int dfd, char *err_buf, int32_t err_cap) {
         return -1;
     }
     for (;;) {
-        errno = 0;
-        struct dirent *de = readdir(d);
-        if (!de) {
-            if (errno != 0) {
-                int e = errno;
+        int seen = 0;
+        rewinddir(d);
+        for (;;) {
+            errno = 0;
+            struct dirent *de = readdir(d);
+            if (!de) {
+                if (errno != 0) {
+                    int e = errno;
+                    closedir(d);
+                    set_errno_err(err_buf, err_cap, "remove_all: readdir failed", e);
+                    return -1;
+                }
+                break;
+            }
+            const char *nm = de->d_name;
+            if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+            seen++;
+            if (remove_entry(dirfd(d), nm, de->d_type, depth, err_buf, err_cap) < 0) {
                 closedir(d);
-                set_errno_err(err_buf, err_cap, "remove_all: readdir failed", e);
                 return -1;
             }
-            break;
         }
-        const char *nm = de->d_name;
-        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
-        int pfd = dirfd(d);
-        int is_dir = de->d_type == DT_DIR || de->d_type == DT_UNKNOWN;
-        if (!is_dir) {
-            if (unlinkat(pfd, nm, 0) == 0 || errno == ENOENT) continue;
-            if (errno != EISDIR && errno != EPERM) {
-                int e = errno;
-                closedir(d);
-                set_errno_err(err_buf, err_cap, "remove_all: unlink failed", e);
-                return -1;
-            }
-            /* Linux EISDIR / macOS EPERM: it was replaced by a directory. */
-        }
-        int cfd = openat(pfd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (cfd < 0) {
-            int e = errno;
-            if (e == ENOENT) continue;
-            if (e == ENOTDIR || e == ELOOP) {
-                if (unlinkat(pfd, nm, 0) == 0 || errno == ENOENT) continue;
-                e = errno;
-            }
-            closedir(d);
-            set_errno_err(err_buf, err_cap, "remove_all: open failed", e);
-            return -1;
-        }
-        if (remove_dir_contents(cfd, err_buf, err_cap) != 0) {
-            closedir(d);
-            return -1;
-        }
-        if (unlinkat(pfd, nm, AT_REMOVEDIR) != 0 && errno != ENOENT) {
-            int e = errno;
-            closedir(d);
-            set_errno_err(err_buf, err_cap, "remove_all: rmdir failed", e);
-            return -1;
-        }
+        if (seen == 0) break;
     }
     closedir(d);
     return 0;
+}
+
+static int remove_entry(int pfd, const char *nm, unsigned char dtype, int depth,
+                        char *err_buf, int32_t err_cap) {
+    int is_dir = dtype == DT_DIR || dtype == DT_UNKNOWN;
+    if (!is_dir) {
+        if (unlinkat(pfd, nm, 0) == 0 || errno == ENOENT) return 1;
+        if (errno != EISDIR && errno != EPERM) {
+            set_entry_err(err_buf, err_cap, "remove_all: unlink failed", nm, errno);
+            return -1;
+        }
+        /* Linux EISDIR / macOS EPERM: it was replaced by a directory. */
+    }
+    int cfd = openat(pfd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd < 0) {
+        int e = errno;
+        if (e == ENOENT) return 1;
+        if (e == ENOTDIR || e == ELOOP) {
+            if (unlinkat(pfd, nm, 0) == 0 || errno == ENOENT) return 1;
+            e = errno;
+        }
+        set_entry_err(err_buf, err_cap, "remove_all: open failed", nm, e);
+        return -1;
+    }
+    if (depth + 1 > FS_RM_MAX_DEPTH) {
+        close(cfd);
+        set_entry_err(err_buf, err_cap, "remove_all: directory tree deeper than 4096 levels", nm, ELOOP);
+        return -1;
+    }
+    if (remove_dir_contents(cfd, depth + 1, err_buf, err_cap) != 0) return -1;
+    if (unlinkat(pfd, nm, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+        set_entry_err(err_buf, err_cap, "remove_all: rmdir failed", nm, errno);
+        return -1;
+    }
+    return 1;
 }
 
 /* `rm -rf path`: 0 (also when `path` does not exist), -1 on error. A
@@ -487,7 +515,7 @@ int32_t pion_fs_std_remove_all(const char *path, int32_t len, char *err_buf, int
         set_errno_err(err_buf, err_cap, "remove_all: open failed", e);
         return -1;
     }
-    if (remove_dir_contents(fd, err_buf, err_cap) != 0) return -1;
+    if (remove_dir_contents(fd, 0, err_buf, err_cap) != 0) return -1;
     if (rmdir(path) != 0 && errno != ENOENT) {
         set_errno_err(err_buf, err_cap, "remove_all: rmdir failed", errno);
         return -1;
@@ -600,7 +628,10 @@ int64_t pion_fs_std_copy_file(const char *src, int32_t slen, const char *dst, in
                 return -1;
             }
             if (n == 0) {
-                total = done;
+                /* procfs / sysfs report size 0 and copy_file_range copies
+                 * nothing from them: a first call returning 0 falls back to
+                 * read/write (Go does the same); an empty file just reads 0. */
+                if (done > 0) total = done;
                 break;
             }
             done += (int64_t)n;
@@ -945,6 +976,44 @@ int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
     }
     if (flock((int)h, LOCK_UN) != 0) {
         set_errno_err(err_buf, err_cap, "flock(LOCK_UN) failed", errno);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- atomic exchange, symlinks ------------------------------------------ */
+
+/* Atomically swaps the entries at `a` and `b` (both must exist): Linux
+ * `renameat2(RENAME_EXCHANGE)`, macOS / iOS `renamex_np(RENAME_SWAP)`.
+ * 0 ok, -2 not supported by this kernel / filesystem, -1 other error. */
+int32_t pion_fs_std_rename_exchange(const char *a, int32_t alen, const char *b, int32_t blen,
+                                    char *err_buf, int32_t err_cap) {
+    if (!check_path(a, alen, err_buf, err_cap) || !check_path(b, blen, err_buf, err_cap)) return -1;
+    int rc;
+#if defined(__APPLE__)
+    rc = renamex_np(a, b, RENAME_SWAP);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    rc = (int)syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 2u /* RENAME_EXCHANGE */);
+#else
+    errno = ENOSYS;
+    rc = -1;
+#endif
+    if (rc == 0) return 0;
+    int e = errno;
+    if (e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL) {
+        set_errno_err(err_buf, err_cap, "unsupported: rename_exchange", e);
+        return -2;
+    }
+    set_errno_err(err_buf, err_cap, "rename_exchange failed", e);
+    return -1;
+}
+
+/* `symlink(target, link)`; the target is stored verbatim. */
+int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen,
+                            char *err_buf, int32_t err_cap) {
+    if (!check_path(target, tlen, err_buf, err_cap) || !check_path(link, llen, err_buf, err_cap)) return -1;
+    if (symlink(target, link) != 0) {
+        set_errno_err(err_buf, err_cap, "symlink failed", errno);
         return -1;
     }
     return 0;

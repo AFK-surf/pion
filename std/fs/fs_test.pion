@@ -4,8 +4,6 @@
 ///| cases (two processes racing for a lock, a killed lock holder) and the
 ///| `rm -rf` / `cp -r` / `find` tools run in `std/fs/e2e/run_e2e.sh`.
 
-extern "C" fn c_test_symlink(target : Ptr, link : Ptr, is_dir : Int) -> Int = "pion_fs_test_symlink"
-
 extern "C" fn c_test_chmod(path : Ptr, mode : Int) -> Int = "pion_fs_test_chmod"
 
 extern "C" fn c_test_set_readonly(path : Ptr, ro : Int) -> Int = "pion_fs_test_set_readonly"
@@ -60,8 +58,16 @@ fn exists(path : String) -> Bool {
   stat_raw(path, false).0 == 0
 }
 
-fn symlink(target : String, link : String, is_dir : Bool) -> Bool {
-  c_test_symlink(target.as_cstr(), link.as_cstr(), if is_dir { 1 } else { 0 }) == 0
+/// `fs::symlink`; `false` only where Windows refuses links (no Developer
+/// Mode / privilege), so link-dependent checks are skipped there.
+fn mklink(target : String, link : String) -> Bool {
+  match symlink_impl(target, link) {
+    Ok(_) => true
+    Err(e) => {
+      check(is_windows(), "symlink must work on POSIX: " + e)
+      false
+    }
+  }
 }
 
 fn kind_name(k : FileKind) -> String {
@@ -261,7 +267,7 @@ test "stat and lstat return structured metadata" {
   check(c_test_set_readonly(p.as_cstr(), 1) == 0, "set readonly")
   check(must(stat_raw(p, true).1, "stat ro").readonly, "readonly")
   let link = join(root, "ln")
-  if symlink(p, link, false) {
+  if mklink(p, link) {
     let l = must(stat_raw(link, false).1, "lstat link")
     check(kind_name(l.kind) == "link", "lstat sees the link")
     let t = must(stat_raw(link, true).1, "stat link")
@@ -299,7 +305,7 @@ test "read_dir is sorted and typed" {
   write_file(join(root, "Z"), "")
   write_file(join(root, "é"), "")
   let _ = must(create_dir_impl(join(root, "d"), MODE_DIR), "mkdir")
-  let has_link = symlink(join(root, "d"), join(root, "l"), true)
+  let has_link = mklink(join(root, "d"), join(root, "l"))
   let es = must(read_dir_impl(root), "read_dir")
   let sb = StringBuilder()
   let mut i = 0
@@ -327,10 +333,10 @@ test "remove_all never follows links out of the tree" {
   write_file(join(sub, "a.txt"), "a")
   write_file(join(tree, "ro.txt"), "ro")
   check(c_test_set_readonly(join(tree, "ro.txt").as_cstr(), 1) == 0, "readonly")
-  let links = symlink(outside, join(sub, "to-outside"), true)
+  let links = mklink(outside, join(sub, "to-outside"))
   if links {
-    check(symlink(join(outside, "keep.txt"), join(tree, "to-file"), false), "file link")
-    check(symlink(tree, join(sub, "loop"), true), "loop link")
+    check(mklink(join(outside, "keep.txt"), join(tree, "to-file")), "file link")
+    check(mklink(tree, join(sub, "loop")), "loop link")
   }
   must(remove_all_impl(tree), "remove_all")
   check(!exists(tree), "tree gone")
@@ -340,7 +346,7 @@ test "remove_all never follows links out of the tree" {
   // A link given directly is removed, its target kept.
   if links {
     let l = join(root, "dirlink")
-    check(symlink(outside, l, true), "dir link")
+    check(mklink(outside, l), "dir link")
     must(remove_all_impl(l), "remove_all on a link")
     check(!exists(l) && exists(join(outside, "keep.txt")), "link removed, target kept")
   }
@@ -391,7 +397,7 @@ test "walk is pre-order, sorted, skippable and loop-safe" {
     }
   }
   check(sb.to_string() == "t;a.txt;b;c;x.txt;", "skip_dir: " + sb.to_string())
-  if symlink(t, join(t, "b/loop"), true) && symlink(outside, join(t, "z-out"), true) {
+  if mklink(t, join(t, "b/loop")) && mklink(outside, join(t, "z-out")) {
     check(
       walk_listing(t, walk_options()) ==
       "0:t=dir;1:a.txt=file;1:b=dir;2:c=dir;3:d.txt=file;2:loop=link;2:x.txt=file;1:z-out=link;",
@@ -404,7 +410,7 @@ test "walk is pre-order, sorted, skippable and loop-safe" {
       "follow: loop returned but not entered: " + walk_listing(t, f),
     )
     // A symlinked root is followed too, and the loop back to it is still caught.
-    if symlink(t, join(root, "lt"), true) {
+    if mklink(t, join(root, "lt")) {
       check(
         walk_listing(join(root, "lt"), f) ==
         "0:lt=dir;1:a.txt=file;1:b=dir;2:c=dir;3:d.txt=file;2:loop=dir;2:x.txt=file;1:z-out=dir;2:secret=file;",
@@ -470,7 +476,7 @@ test "canonicalize resolves links and keeps a missing tail" {
   let _ = must(create_dir_impl(join(root, "real"), MODE_DIR), "real")
   let sep = if is_windows() { "\\" } else { "/" }
   check(must(canonicalize_impl(join(root, "real")), "canon") == real + sep + "real", "plain")
-  if symlink(join(root, "real"), join(root, "ln"), true) {
+  if mklink(join(root, "real"), join(root, "ln")) {
     check(must(canonicalize_impl(join(root, "ln")), "canon link") == real + sep + "real", "link resolved")
   }
   check(must(canonicalize_impl(join(root, "real/../nope/x")), "missing tail") == real + sep + "nope" + sep + "x", "missing tail")
@@ -522,5 +528,99 @@ test "paths longer than 260 characters (Windows MAX_PATH)" {
   check(c.ends_with("file.txt"), "canonical long: " + c)
   must(remove_all_impl(join(root, seg + "0")), "remove_all long")
   check(!exists(join(root, seg + "0")), "long tree gone")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "remove_all empties huge directories (no entries skipped while deleting)" {
+  let root = tmp_root("huge")
+  let flat = join(root, "flat")
+  let _ = must(create_dir_impl(flat, MODE_DIR), "flat")
+  let mut i = 0
+  while i < 1200 {
+    let f = must(open_raw(join(flat, "f" + i.to_string()), O_WRITE | O_CREATE_NEW, MODE_FILE), "create")
+    must(close_impl(f), "close")
+    i = i + 1
+  }
+  let mixed = join(root, "mixed")
+  let _ = must(create_dir_impl(mixed, MODE_DIR), "mixed")
+  let mut j = 0
+  while j < 300 {
+    let p = join(mixed, "e" + j.to_string())
+    if j % 10 == 0 {
+      let _ = must(create_dir_impl(p, MODE_DIR), "subdir")
+      write_file(join(p, "x"), "x")
+    } else {
+      let f = must(open_raw(p, O_WRITE | O_CREATE_NEW, MODE_FILE), "create")
+      must(close_impl(f), "close")
+    }
+    j = j + 1
+  }
+  must(remove_all_impl(flat), "remove_all flat")
+  check(!exists(flat), "flat gone")
+  must(remove_all_impl(mixed), "remove_all mixed")
+  check(!exists(mixed), "mixed gone")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "rename_exchange swaps two directories atomically (inodes kept)" {
+  let root = tmp_root("xchg")
+  let a = join(root, "a")
+  let b = join(root, "b ✓")
+  let _ = must(create_dir_impl(a, MODE_DIR), "a")
+  let _ = must(create_dir_impl(b, MODE_DIR), "b")
+  write_file(join(a, "from-a"), "A")
+  write_file(join(b, "from-b"), "B")
+  let ia = must(stat_raw(a, false).1, "stat a").ino
+  let ib = must(stat_raw(b, false).1, "stat b").ino
+  match rename_exchange_impl(a, b) {
+    Ok(_) => {
+      check(!is_windows(), "Windows has no exchange")
+      check(read_all(join(a, "from-b")) == "B" && read_all(join(b, "from-a")) == "A", "contents swapped")
+      check(must(stat_raw(a, false).1, "stat a").ino == ib, "a now holds b's inode")
+      check(must(stat_raw(b, false).1, "stat b").ino == ia, "b now holds a's inode")
+    }
+    Err(e) => {
+      check(is_windows() && is_unsupported(e), "only Windows may refuse: " + e)
+      check(exists(join(a, "from-a")) && exists(join(b, "from-b")), "nothing moved")
+    }
+  }
+  // A missing side: plain Err (not "unsupported" on POSIX), the other untouched.
+  let e = must_err(rename_exchange_impl(a, join(root, "missing")), "missing side")
+  check(is_windows() || !is_unsupported(e), "missing is a real error: " + e)
+  check(must(read_dir_impl(a), "a intact").length() == 1, "a untouched")
+  let _ = must_err(rename_exchange_impl("", b), "empty path")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "symlink stores the target verbatim and picks dir links by target" {
+  let root = tmp_root("ln")
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  write_file(join(d, "f"), "f")
+  // Relative targets resolve against the link's directory.
+  if mklink("d", join(root, "rel-dir")) {
+    check(kind_name(must(stat_raw(join(root, "rel-dir"), false).1, "lstat").kind) == "link", "is a link")
+    check(read_all(join(join(root, "rel-dir"), "f")) == "f", "dir link resolves")
+    check(mklink("d/f", join(root, "rel-file")), "file link")
+    check(read_all(join(root, "rel-file")) == "f", "file link resolves")
+    check(mklink("nowhere", join(root, "dangling")), "dangling link")
+    check(kind_name(must(stat_raw(join(root, "dangling"), false).1, "lstat").kind) == "link", "dangling is a link")
+    check(stat_raw(join(root, "dangling"), true).0 == 1, "dangling target missing")
+    let _ = must_err(symlink_impl("d", join(root, "rel-dir")), "link already exists")
+  }
+  let _ = must_err(symlink_impl("", join(root, "x")), "empty target")
+  let _ = must_err(symlink_impl("d", ""), "empty link")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "copy_file copies procfs files whose size reads 0 (Linux)" {
+  if is_windows() || stat_raw("/proc/self/status", true).0 != 0 {
+    return
+  }
+  let root = tmp_root("proc")
+  let dst = join(root, "status")
+  let _ = must(copy_file_impl("/proc/self/status", dst), "copy /proc/self/status")
+  check(must(stat_raw(dst, true).1, "stat").size > 0L, "copied bytes")
+  check(read_all(dst).contains("Pid:"), "content")
   must(remove_all_impl(root), "cleanup")
 }

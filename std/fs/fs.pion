@@ -52,6 +52,24 @@ extern "C" fn c_fs_random() -> Int64 = "pion_fs_std_random"
 
 extern "C" fn c_fs_canonicalize(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_canonicalize"
 
+extern "C" fn c_fs_rename_exchange(
+  a : Ptr,
+  a_len : Int,
+  b : Ptr,
+  b_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_rename_exchange"
+
+extern "C" fn c_fs_symlink(
+  target : Ptr,
+  target_len : Int,
+  link : Ptr,
+  link_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_symlink"
+
 extern "C" fn c_fs_lock(h : Int64, shared : Int, nonblock : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock"
 
 extern "C" fn c_fs_unlock(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock"
@@ -283,21 +301,21 @@ fn read_impl(f : File, max_bytes : Int) -> Result[ReadChunk, String] {
   if max_bytes <= 0 {
     return Err("read: max_bytes must be > 0")
   }
-  let buf = ptr_alloc(max_bytes.to_int64())
+  // Read straight into the result's buffer: a full read is returned as is;
+  // a short one is cut to `n` with one copy (`Bytes` cannot shrink in place).
+  let buf = Bytes::new(max_bytes)
   let err_buf = new_err_buf()
-  let n = c_fs_read(f.handle, buf, max_bytes, err_buf, ERR_BUF_CAP)
-  if n > 0 {
-    let chunk = bytes_from_ptr(buf, n)
-    ptr_free(buf)
-    ptr_free(err_buf)
-    Ok(ReadChunk::Data(chunk))
-  } else if n == 0 {
-    ptr_free(buf)
-    ptr_free(err_buf)
+  let n = c_fs_read(f.handle, bytes_data_ptr(buf), max_bytes, err_buf, ERR_BUF_CAP)
+  if n < 0 {
+    return Err(take_err(err_buf))
+  }
+  ptr_free(err_buf)
+  if n == 0 {
     Ok(ReadChunk::Eof)
+  } else if n == max_bytes {
+    Ok(ReadChunk::Data(buf))
   } else {
-    ptr_free(buf)
-    Err(take_err(err_buf))
+    Ok(ReadChunk::Data(buf.slice(0, n)))
   }
 }
 
@@ -811,6 +829,61 @@ fn canonicalize_impl(path : String) -> Result[String, String] {
   ptr_free(p)
   ptr_free(err_buf)
   Ok(s)
+}
+
+// ---- atomic exchange, symlinks ---------------------------------------------
+
+/// Prefix of the `Err` text of an operation this platform or filesystem
+/// cannot do at all (test with `is_unsupported`).
+pub let UNSUPPORTED : String = "unsupported: "
+
+/// Whether an `Err` from this package means "not supported here" rather than
+/// a failure of this particular call.
+pub fn is_unsupported(err : String) -> Bool {
+  err.starts_with(UNSUPPORTED)
+}
+
+/// Atomically swaps the two existing entries `a` and `b` (files, directories
+/// or links; each keeps its inode under the other's name): Linux
+/// `renameat2(RENAME_EXCHANGE)` (kernel 3.15+), macOS / iOS
+/// `renamex_np(RENAME_SWAP)`. `Err` satisfying `is_unsupported` on Windows
+/// (no such primitive) and where the kernel or filesystem rejects it
+/// (`ENOSYS`, `ENOTSUP`, `EINVAL` — `EINVAL` also covers swapping a directory
+/// into its own subtree). Fallback for callers: `fs_rename(a, a.bak)`,
+/// `fs_rename(b, a)`, `fs_rename(a.bak, b)` — not atomic, so a crash can
+/// leave `a.bak` behind. A missing side is a plain `Err` and nothing moves.
+pub fn rename_exchange(w : World, a : String, b : String) -> Result[Unit, String] {
+  let _ = w
+  rename_exchange_impl(a, b)
+}
+
+fn rename_exchange_impl(a : String, b : String) -> Result[Unit, String] {
+  let err_buf = new_err_buf()
+  let rc = c_fs_rename_exchange(a.as_cstr(), a.length(), b.as_cstr(), b.length(), err_buf, ERR_BUF_CAP)
+  if rc == 0 {
+    ptr_free(err_buf)
+    return Ok(())
+  }
+  Err(take_err(err_buf) + ": " + a + " <-> " + b)
+}
+
+/// Creates a symbolic link `link` pointing at `target` (stored verbatim;
+/// relative targets resolve against the link's directory). POSIX `symlink`;
+/// Windows `CreateSymbolicLinkW` with `/` turned into `\`, a directory link
+/// when the target is an existing directory (else a file link, as Go
+/// `os.Symlink`), and unprivileged creation requested — without Developer
+/// Mode or the symlink privilege the OS error is returned as is.
+pub fn symlink(w : World, target : String, link : String) -> Result[Unit, String] {
+  let _ = w
+  symlink_impl(target, link)
+}
+
+fn symlink_impl(target : String, link : String) -> Result[Unit, String] {
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_symlink(target.as_cstr(), target.length(), link.as_cstr(), link.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e + ": " + link + " -> " + target)
+  }
 }
 
 // ---- locks ----------------------------------------------------------------

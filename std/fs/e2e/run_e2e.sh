@@ -38,10 +38,21 @@ esac
 
 W="$TMP_DIR/w"
 mkdir "$W"
-[ "$("$APP" mkfixture "$W" | tr -d '\r')" = "fixture ok" ] || fail "mkfixture"
+FIXTURE=$("$APP" mkfixture "$W" | tr -d '\r')
+LINKS=1
+case "$FIXTURE" in
+  "fixture ok") ;;
+  "fixture ok (no symlinks:"*)
+    # Only Windows without Developer Mode / symlink privilege gets here.
+    [ "$IS_WIN" = 1 ] || fail "mkfixture: $FIXTURE"
+    LINKS=0
+    echo "std/fs e2e: $FIXTURE -> running without symlink fixtures"
+    ;;
+  *) fail "mkfixture: $FIXTURE" ;;
+esac
 SUB='数据 ✓'
 
-if [ "$IS_WIN" = 1 ]; then
+if [ "$LINKS" = 0 ]; then
   FIND_PLAIN=$(printf 'd .\nf ./a.txt\nf ./empty\nf ./ro.txt\nd ./%s\nf ./%s/b.txt\nd ./%s/deep\nf ./%s/deep/c.txt' "$SUB" "$SUB" "$SUB" "$SUB")
   FIND_FOLLOW="$FIND_PLAIN"
 else
@@ -66,7 +77,7 @@ for F in a.txt empty ro.txt "$SUB/b.txt" "$SUB/deep/c.txt"; do
   cmp "$W/tree/$F" "$W/copy/$F" || fail "cp -r content of $F"
 done
 [ -w "$W/copy/ro.txt" ] && [ "$(id -u 2>/dev/null || echo 1)" != 0 ] && fail "cp -r lost the read-only bit"
-if [ "$IS_WIN" = 0 ]; then
+if [ "$LINKS" = 1 ] && [ "$IS_WIN" = 0 ]; then
   [ "$(readlink "$W/copy/$SUB/to-outside")" = "$W/outside" ] || fail "cp -r link target"
   [ "$(readlink "$W/copy/$SUB/deep/up")" = ".." ] || fail "cp -r relative link target"
 fi

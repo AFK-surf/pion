@@ -10,10 +10,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
-#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
-#endif
-
 static WCHAR *to_wide(const char *s) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
     if (n <= 0) return NULL;
@@ -23,25 +19,6 @@ static WCHAR *to_wide(const char *s) {
         return NULL;
     }
     return w;
-}
-
-/* 0 ok, -1 failed (no symlink privilege and Developer Mode off). */
-int32_t pion_fs_test_symlink(const char *target, const char *link, int32_t is_dir) {
-    WCHAR *wt = to_wide(target), *wl = to_wide(link);
-    int32_t rc = -1;
-    if (wt && wl) {
-        for (WCHAR *p = wt; *p; p++) {
-            if (*p == L'/') *p = L'\\';
-        }
-        DWORD fl = (is_dir ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0);
-        if (CreateSymbolicLinkW(wl, wt, fl | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) ||
-            CreateSymbolicLinkW(wl, wt, fl)) {
-            rc = 0;
-        }
-    }
-    free(wt);
-    free(wl);
-    return rc;
 }
 
 int32_t pion_fs_test_chmod(const char *path, int32_t mode) {
