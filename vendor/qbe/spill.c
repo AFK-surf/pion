@@ -105,14 +105,42 @@ fillcost(Fn *fn)
 	}
 }
 
-static BSet *fst; /* temps to prioritize in registers (for tcmp1) */
 static Tmp *tmp;  /* current temporaries (for tcmpX) */
-static int ntmp;  /* current # of temps (for limit) */
+static int ntmp;  /* current # of temps */
 static int locs;  /* stack size used by locals */
 static int slot4; /* next slot of 4 bytes */
 static int slot8; /* ditto, 8 bytes */
-static BSet mask[2][1]; /* class masks */
-static BSet l2b[1], pmu[1]; /* scratch bitsets for limit2() and dopm() */
+static BSet mask[2][1]; /* class masks (for back-edge hd path) */
+static bits mask0_w0, mask1_w0;
+
+/* Tracked active set for v: exact list of live temps >= Tmp0 + per-class counts. */
+static int *v_list;
+static int *v_pos;
+static int v_n;
+static int v_tcnt[2];
+
+/* Stamp array for preferred/favorite sets (avoids bszero(w) per instruction). */
+static uint32_t *fav_mark;
+static uint32_t fav_gen;
+
+/* Reusable sort buffers for limit/limit2_v/reloads. */
+static int *tarr0, *tarr1;
+static int tarr_cap;
+
+static void
+ensure_tarr(int need)
+{
+	if (need <= tarr_cap)
+		return;
+	int nc = tarr_cap ? tarr_cap : 128;
+	while (nc < need)
+		nc *= 2;
+	free(tarr0);
+	free(tarr1);
+	tarr0 = emalloc((size_t)nc * sizeof tarr0[0]);
+	tarr1 = emalloc((size_t)nc * sizeof tarr1[0]);
+	tarr_cap = nc;
+}
 
 static int
 tcmp0(const void *pa, const void *pb)
@@ -120,8 +148,8 @@ tcmp0(const void *pa, const void *pb)
 	int ta, tb;
 	uint ca, cb;
 
-	ta = *(int *)pa;
-	tb = *(int *)pb;
+	ta = *(const int *)pa;
+	tb = *(const int *)pb;
 	ca = tmp[ta].cost;
 	cb = tmp[tb].cost;
 	if (ca != cb)
@@ -130,11 +158,11 @@ tcmp0(const void *pa, const void *pb)
 }
 
 static int
-tcmp1(const void *pa, const void *pb)
+tcmp_fav(const void *pa, const void *pb)
 {
-	int c;
-
-	c = bshas(fst, *(int *)pb) - bshas(fst, *(int *)pa);
+	int ta = *(const int *)pa;
+	int tb = *(const int *)pb;
+	int c = (fav_mark[tb] == fav_gen) - (fav_mark[ta] == fav_gen);
 	return c ? c : tcmp0(pa, pb);
 }
 
@@ -172,64 +200,9 @@ slot(int t)
 	return SLOT(s);
 }
 
-/* restricts b to hold at most k
- * temporaries, preferring those
- * present in f (if given), then
- * those with the largest spill
- * cost
- */
-static void
-limit(BSet *b, int k, BSet *f)
-{
-	static int *tarr, maxt;
-	int i, t, nt;
-
-	nt = bscount(b);
-	if (nt <= k)
-		return;
-	if (nt > maxt) {
-		free(tarr);
-		tarr = emalloc(nt * sizeof tarr[0]);
-		maxt = nt;
-	}
-	for (i=0, t=0; bsiter(b, &t); t++) {
-		bsclr(b, t);
-		tarr[i++] = t;
-	}
-	if (nt > 1) {
-		if (!f)
-			qsort(tarr, nt, sizeof tarr[0], tcmp0);
-		else {
-			fst = f;
-			qsort(tarr, nt, sizeof tarr[0], tcmp1);
-		}
-	}
-	for (i=0; i<k && i<nt; i++)
-		bsset(b, tarr[i]);
-	for (; i<nt; i++)
-		slot(tarr[i]);
-}
-
-/* spills temporaries to fit the
- * target limits using the same
- * preferences as limit(); assumes
- * that k1 gprs and k2 fprs are
- * currently in use
- */
-static void
-limit2(BSet *b1, int k1, int k2, BSet *f)
-{
-	bscopy(l2b, b1);
-	bsinter(b1, mask[0]);
-	bsinter(l2b, mask[1]);
-	limit(b1, T.ngpr - k1, f);
-	limit(l2b, T.nfpr - k2, f);
-	bsunion(b1, l2b);
-}
-
 /* Portable 64-bit population count (same SWAR form as util.c popcnt);
  * avoids compiler builtins so every gated host C compiler accepts it. */
-static uint
+static inline uint
 fitcount(bits b)
 {
 	b = (b & 0x5555555555555555) + ((b>>1) & 0x5555555555555555);
@@ -241,66 +214,212 @@ fitcount(bits b)
 	return b & 0xff;
 }
 
-/* limit2 leaves the live set intact when both classes fit. The masks
- * partition all temporaries, so count only occupied words in each class. */
-static int
-fitsregs(BSet *v, int kg, int kf)
+static inline void
+v_clear(BSet *v)
 {
-	uint i;
-	int gpr = 0, fpr = 0;
-	bits word, fp;
-
-	for (i=0; i<v->nt; i++) {
-		word = v->t[i];
-		if (!word)
-			continue;
-		fp = word & mask[1]->t[i];
-		gpr += fitcount(word ^ fp);
-		fpr += fitcount(fp);
-		if (gpr > kg || fpr > kf)
-			return 0;
+	v->t[0] = 0;
+	for (int i=0; i<v_n; i++) {
+		int t = v_list[i];
+		bsclr(v, t);
+		v_pos[t] = -1;
 	}
-	return 1;
+	v_n = 0;
+	v_tcnt[0] = 0;
+	v_tcnt[1] = 0;
 }
 
-/* When both classes fit, limit() is the identity in each partition. */
-static void
-limitregs(BSet *v, int k1, int k2, BSet *fav)
+static inline void
+v_add(BSet *v, int t)
 {
-	if (!fitsregs(v, T.ngpr - k1, T.nfpr - k2))
-		limit2(v, k1, k2, fav);
+	if (t < Tmp0) {
+		v->t[0] |= BIT(t);
+		return;
+	}
+	if (v_pos[t] < 0) {
+		bsset(v, t);
+		v_pos[t] = v_n;
+		v_list[v_n++] = t;
+		v_tcnt[KBASE(tmp[t].cls)]++;
+	}
+}
+
+static inline void
+v_del(BSet *v, int t)
+{
+	if (t < Tmp0) {
+		v->t[0] &= ~BIT(t);
+		return;
+	}
+	int p = v_pos[t];
+	if (p >= 0) {
+		bsclr(v, t);
+		int last = v_list[--v_n];
+		v_list[p] = last;
+		v_pos[last] = p;
+		v_pos[t] = -1;
+		v_tcnt[KBASE(tmp[t].cls)]--;
+	}
+}
+
+static inline int
+v_fits(BSet *v, int kg, int kf)
+{
+	int gpr = (int)fitcount(v->t[0] & mask0_w0) + v_tcnt[0];
+	int fpr = (int)fitcount(v->t[0] & mask1_w0) + v_tcnt[1];
+	return gpr <= kg && fpr <= kf;
+}
+
+static inline void
+sort_ints_asc(int *a, int n)
+{
+	for (int i=1; i<n; i++) {
+		int x = a[i];
+		int j = i - 1;
+		while (j >= 0 && a[j] > x) {
+			a[j+1] = a[j];
+			j--;
+		}
+		a[j+1] = x;
+	}
 }
 
 static void
-sethint(BSet *u, bits r)
+save_compact_v(BSet *v, int **out_t, int *out_n, bits *out_r)
 {
-	int t;
-
-	for (t=Tmp0; bsiter(u, &t); t++)
-		tmp[phicls(t, tmp)].hint.m |= r;
+	*out_r = v->t[0];
+	*out_n = v_n;
+	if (v_n > 0) {
+		int *arr = alloc((size_t)v_n * sizeof *arr);
+		memcpy(arr, v_list, (size_t)v_n * sizeof *arr);
+		sort_ints_asc(arr, v_n);
+		*out_t = arr;
+	} else {
+		*out_t = 0;
+	}
 }
 
-/* reloads temporaries in u that are
- * not in v from their slots
+/* restricts b to hold at most k
+ * temporaries, preferring those
+ * with the largest spill cost
+ * (used by back-edge loop-header path)
  */
 static void
-reloads(BSet *u, BSet *v)
+limit_bs(BSet *b, int k)
 {
-	int t;
+	int i, t, nt;
 
-	for (t=Tmp0; bsiter(u, &t); t++)
-		if (!bshas(v, t))
-			emit(Oload, tmp[t].cls, TMP(t), slot(t), R);
+	nt = bscount(b);
+	if (nt <= k)
+		return;
+	ensure_tarr(nt);
+	for (i=0, t=0; bsiter(b, &t); t++) {
+		bsclr(b, t);
+		tarr0[i++] = t;
+	}
+	if (nt > 1)
+		qsort(tarr0, nt, sizeof tarr0[0], tcmp0);
+	for (i=0; i<k && i<nt; i++)
+		bsset(b, tarr0[i]);
+	for (; i<nt; i++)
+		slot(tarr0[i]);
 }
 
+/* Fast O(|v|) limit2 over tracked active set v.
+ * Preserves exact slot() allocation order (GPR class then FPR class, sorted
+ * by tcmp0/tcmp_fav) and optionally records evicted temps in ev_out. */
 static void
+limit2_v(BSet *v, int k1, int k2, int use_fav, int *ev_out, int ev_cap, int *nev_out)
+{
+	int gpr_regs = (int)fitcount(v->t[0] & mask0_w0);
+	int fpr_regs = (int)fitcount(v->t[0] & mask1_w0);
+	int lim0 = (T.ngpr - k1) - gpr_regs;
+	int lim1 = (T.nfpr - k2) - fpr_regs;
+	int over0 = v_tcnt[0] > lim0;
+	int over1 = v_tcnt[1] > lim1;
+
+	if (!over0 && !over1)
+		return;
+	if (lim0 < 0)
+		lim0 = 0;
+	if (lim1 < 0)
+		lim1 = 0;
+
+	ensure_tarr(v_n);
+	int n0 = 0, n1 = 0;
+	for (int i=0; i<v_n; i++) {
+		int t = v_list[i];
+		if (KBASE(tmp[t].cls) == 0) {
+			if (over0)
+				tarr0[n0++] = t;
+		} else {
+			if (over1)
+				tarr1[n1++] = t;
+		}
+	}
+
+	int (*cmp)(const void *, const void *) = use_fav ? tcmp_fav : tcmp0;
+	if (over0) {
+		if (n0 > 1)
+			qsort(tarr0, n0, sizeof tarr0[0], cmp);
+		for (int i=lim0; i<n0; i++) {
+			int t = tarr0[i];
+			slot(t);
+			v_del(v, t);
+			if (ev_out) {
+				assert(*nev_out < ev_cap);
+				ev_out[(*nev_out)++] = t;
+			}
+		}
+	}
+	if (over1) {
+		if (n1 > 1)
+			qsort(tarr1, n1, sizeof tarr1[0], cmp);
+		for (int i=lim1; i<n1; i++) {
+			int t = tarr1[i];
+			slot(t);
+			v_del(v, t);
+			if (ev_out) {
+				assert(*nev_out < ev_cap);
+				ev_out[(*nev_out)++] = t;
+			}
+		}
+	}
+}
+
+static inline void
+sethint_v(bits r)
+{
+	/* T.rglob registers are globally occupied in cur_rmask and never allocated;
+	 * skipping pure T.rglob avoids touching all live temps on >95% of insns. */
+	bits rr = r & ~T.rglob;
+	if (!rr)
+		return;
+	for (int i=0; i<v_n; i++)
+		tmp[phicls(v_list[i], tmp)].hint.m |= rr;
+}
+
+static inline void
+emit_reloads_sorted(int *ev, int nev)
+{
+	if (nev <= 0)
+		return;
+	if (nev > 1)
+		sort_ints_asc(ev, nev);
+	for (int i=0; i<nev; i++) {
+		int t = ev[i];
+		if (t >= Tmp0)
+			emit(Oload, tmp[t].cls, TMP(t), slot(t), R);
+	}
+}
+
+static inline void
 store(Ref r, int s)
 {
 	if (s != -1)
 		emit(Ostorew + tmp[r.val].cls, 0, R, r, SLOT(s));
 }
 
-static int
+static inline int
 regcpy(Ins *i)
 {
 	return i->op == Ocopy && isreg(i->arg[0]);
@@ -312,41 +431,38 @@ dopm(Blk *b, Ins *i, BSet *v)
 	int n, t;
 	Ins *i1;
 	bits r;
+	int ev_buf[256];
+	int *ev = ev_buf;
+	int ev_cap = (int)(sizeof ev_buf / sizeof ev_buf[0]);
+	int nev = 0;
 
-	/* consecutive copies from
-	 * registers need to be handled
-	 * as one large instruction
-	 *
-	 * fixme: there is an assumption
-	 * that calls are always followed
-	 * by copy instructions here, this
-	 * might not be true if previous
-	 * passes change
-	 */
 	i1 = ++i;
 	do {
 		i--;
 		t = i->to.val;
 		if (!req(i->to, R))
 		if (bshas(v, t)) {
-			bsclr(v, t);
+			v_del(v, t);
 			store(i->to, tmp[t].slot);
 		}
-		bsset(v, i->arg[0].val);
+		v_add(v, i->arg[0].val);
 	} while (i != b->ins && regcpy(i-1));
-	bscopy(pmu, v);
+	if (v_n > ev_cap) {
+		ev_cap = v_n;
+		ev = alloc((size_t)ev_cap * sizeof *ev);
+	}
 	if (i != b->ins && (i-1)->op == Ocall) {
 		v->t[0] &= ~T.retregs((i-1)->arg[1], 0);
-		limitregs(v, T.nrsave[0], T.nrsave[1], 0);
+		limit2_v(v, T.nrsave[0], T.nrsave[1], 0, ev, ev_cap, &nev);
 		for (n=0, r=0; T.rsave[n]>=0; n++)
 			r |= BIT(T.rsave[n]);
 		v->t[0] |= T.argregs((i-1)->arg[1], 0);
 	} else {
-		limitregs(v, 0, 0, 0);
+		limit2_v(v, 0, 0, 0, ev, ev_cap, &nev);
 		r = v->t[0];
 	}
-	sethint(v, r);
-	reloads(pmu, v);
+	sethint_v(r);
+	emit_reloads_sorted(ev, nev);
 	do
 		emiti(*--i1);
 	while (i1 != i);
@@ -354,29 +470,40 @@ dopm(Blk *b, Ins *i, BSet *v)
 }
 
 static void
-merge(BSet *u, Blk *bu, BSet *v, Blk *bv)
+merge_succ_compact(BSet *v, Blk *bu, Blk *bv, int is_first, uint32_t prev_gen)
 {
-	int t;
+	Phi *p;
+	uint a;
+	int keep_all = (bu->loop <= bv->loop);
 
-	if (bu->loop <= bv->loop)
-		bsunion(u, v);
-	else
-		for (t=0; bsiter(v, &t); t++)
-			if (tmp[t].slot == -1)
-				bsset(u, t);
+	v->t[0] |= bv->livein_r;
+	for (int k=0; k<bv->nlivein_t; k++) {
+		int t = bv->livein_t[k];
+		if (is_first || fav_mark[t] == prev_gen)
+			fav_mark[t] = fav_gen;
+		if (keep_all || tmp[t].slot == -1)
+			v_add(v, t);
+	}
+	for (p=bv->phi; p; p=p->link)
+		for (a=0; a<p->narg; a++)
+			if (p->blk[a] == bu && rtype(p->arg[a]) == RTmp) {
+				int t = p->arg[a].val;
+				if (t < Tmp0) {
+					v->t[0] |= BIT(t);
+				} else {
+					if (is_first || fav_mark[t] == prev_gen)
+						fav_mark[t] = fav_gen;
+					if (keep_all || tmp[t].slot == -1)
+						v_add(v, t);
+				}
+			}
 }
 
 /* spill code insertion
  * requires spill costs, rpo, liveness
  *
- * Note: this will replace liveness
- * information (in, out) with temporaries
- * that must be in registers at block
- * borders
- *
- * Be careful with:
- * - Ocopy instructions to ensure register
- *   constraints
+ * Note: this populates each block's compact post-spill liveout_t/livein_t
+ * (and updates b->out when debug['S'] is set) for rega().
  */
 void
 spill(Fn *fn)
@@ -398,8 +525,6 @@ spill(Fn *fn)
 	bsinit(w, ntmp);
 	bsinit(mask[0], ntmp);
 	bsinit(mask[1], ntmp);
-	bsinit(l2b, ntmp);
-	bsinit(pmu, ntmp);
 	locs = fn->firstspill = fn->slot;
 	slot4 = 0;
 	slot8 = 0;
@@ -411,11 +536,22 @@ spill(Fn *fn)
 			k = KBASE(tmp[t].cls);
 		bsset(mask[k], t);
 	}
+	mask0_w0 = mask[0]->t[0];
+	mask1_w0 = mask[1]->t[0];
+
+	v_list = alloc((size_t)(ntmp ? ntmp : 1) * sizeof *v_list);
+	v_pos = alloc((size_t)(ntmp ? ntmp : 1) * sizeof *v_pos);
+	memset(v_pos, -1, (size_t)(ntmp ? ntmp : 1) * sizeof *v_pos);
+	v_n = 0;
+	v_tcnt[0] = 0;
+	v_tcnt[1] = 0;
+	fav_mark = alloc((size_t)(ntmp ? ntmp : 1) * sizeof *fav_mark);
+	fav_gen = 0;
 
 	for (bp=&fn->rpo[fn->nblk]; bp!=fn->rpo;) {
 		b = *--bp;
 		/* invariant: all blocks with bigger rpo got
-		 * their in,out updated. */
+		 * their livein_t/livein_r updated. */
 
 		/* 1. find temporaries in registers at
 		 * the end of the block (put them in v) */
@@ -436,9 +572,9 @@ spill(Fn *fn)
 					hd = b->jtbl[jk];
 		}
 		int clob = (b->jmp.type == Jjtbl) ? T.njtblclob : 0;
+		v_clear(v);
 		if (hd) {
 			/* back-edge */
-			bszero(v);
 			hd->gen->t[0] |= T.rglob; /* don't spill registers */
 			for (k=0; k<2; k++) {
 				n = k == 0 ? (uint)(T.ngpr - clob) : (uint)T.nfpr;
@@ -461,36 +597,55 @@ spill(Fn *fn)
 						int budget = ncallee - (int)bscount(u);
 						if (budget < nlim)
 							nlim = budget;
-						limit(w, nlim, 0);
+						limit_bs(w, nlim);
 					} else
-						limit(w, (int)n - (l - j), 0);
+						limit_bs(w, (int)n - (l - j));
 					bsunion(u, w);
 				} else
-					limit(u, n, 0);
-				bsunion(v, u);
+					limit_bs(u, n);
+				v->t[0] |= u->t[0];
+				if (b->out_hi >= 1) {
+					uint wlo = b->out_lo > 0 ? b->out_lo : 1;
+					for (uint wi=wlo; wi<=b->out_hi; wi++) {
+						bits word = u->t[wi];
+						while (word) {
+							int bit = bs_firstbit(word);
+							v_add(v, (int)(wi * NBit) + bit);
+							word &= word - 1;
+						}
+					}
+				}
 			}
 		} else if (s1) {
 			/* avoid reloading temporaries
 			 * in the middle of loops */
-			bszero(v);
-			liveon(w, b, s1);
-			merge(v, b, w, s1);
+			fav_gen++;
+			merge_succ_compact(v, b, s1, 1, 0);
 			if (s2) {
-				liveon(u, b, s2);
-				merge(v, b, u, s2);
-				bsinter(w, u);
+				uint32_t pg = fav_gen++;
+				merge_succ_compact(v, b, s2, 0, pg);
 			}
 			if (b->jmp.type == Jjtbl) {
 				uint32_t jk;
 				for (jk = 0; jk < b->njtbl; jk++) {
-					liveon(u, b, b->jtbl[jk]);
-					merge(v, b, u, b->jtbl[jk]);
-					bsinter(w, u);
+					uint32_t pg = fav_gen++;
+					merge_succ_compact(v, b, b->jtbl[jk], 0, pg);
 				}
 			}
-			limitregs(v, clob, 0, w);
+			limit2_v(v, clob, 0, 1, NULL, 0, NULL);
 		} else {
-			bscopy(v, b->out);
+			v->t[0] = b->out->t[0];
+			if (b->out_hi >= 1) {
+				uint wlo = b->out_lo > 0 ? b->out_lo : 1;
+				for (uint wi=wlo; wi<=b->out_hi; wi++) {
+					bits word = b->out->t[wi];
+					while (word) {
+						int bit = bs_firstbit(word);
+						v_add(v, (int)(wi * NBit) + bit);
+						word &= word - 1;
+					}
+				}
+			}
 			if (rtype(b->jmp.arg) == RCall)
 				v->t[0] |= T.retregs(b->jmp.arg, 0);
 		}
@@ -504,19 +659,33 @@ spill(Fn *fn)
 		} else if (rtype(b->jmp.arg) == RTmp) {
 			t = b->jmp.arg.val;
 			assert(KBASE(tmp[t].cls) == 0);
-			bsset(v, t);
-			limitregs(v, clob, 0, NULL);
+			v_add(v, t);
+			limit2_v(v, clob, 0, 0, NULL, 0, NULL);
 			if (!bshas(v, t))
 				b->jmp.arg = slot(t);
 		}
 		if (b->jmp.type == Jjtbl && T.jtblclob)
-			sethint(v, T.jtblclob);
-		for (t=Tmp0; bsiter(b->out, &t); t++)
-			if (!bshas(v, t))
-				slot(t);
-		bscopy(b->out, v);
+			sethint_v(T.jtblclob);
+		if (b->out_hi >= 1) {
+			uint wlo = b->out_lo > 0 ? b->out_lo : 1;
+			for (uint wi=wlo; wi<=b->out_hi; wi++) {
+				bits word = b->out->t[wi] & ~v->t[wi];
+				while (word) {
+					int bit = bs_firstbit(word);
+					slot((int)(wi * NBit) + bit);
+					word &= word - 1;
+				}
+			}
+		}
+		save_compact_v(v, &b->liveout_t, &b->nliveout_t, &b->liveout_r);
+		if (debug['S']) {
+			bszero(b->out);
+			b->out->t[0] = v->t[0];
+			for (int vi=0; vi<v_n; vi++)
+				bsset(b->out, v_list[vi]);
+		}
 		if (selector >= 0)
-			bsset(v, selector);
+			v_add(v, selector);
 
 		/* 2. process the block instructions */
 		curi = &insb[NIns];
@@ -531,12 +700,12 @@ spill(Fn *fn)
 				assert(rtype(i->to) == RTmp);
 				t = i->to.val;
 				if (bshas(v, t))
-					bsclr(v, t);
+					v_del(v, t);
 				else {
 					/* make sure we have a reg
 					 * for the result */
 					assert(t >= Tmp0 && "dead reg");
-					bsset(v, t);
+					v_add(v, t);
 					preferred[np++] = t;
 				}
 			}
@@ -550,29 +719,30 @@ spill(Fn *fn)
 					t = i->arg[n].val;
 					m = &fn->mem[t];
 					if (rtype(m->base) == RTmp) {
-						bsset(v, m->base.val);
+						v_add(v, m->base.val);
 						preferred[np++] = m->base.val;
 					}
 					if (rtype(m->index) == RTmp) {
-						bsset(v, m->index.val);
+						v_add(v, m->index.val);
 						preferred[np++] = m->index.val;
 					}
 					break;
 				case RTmp:
 					t = i->arg[n].val;
 					lvarg[n] = bshas(v, t);
-					bsset(v, t);
+					v_add(v, t);
 					if (j-- <= 0)
 						preferred[np++] = t;
 					break;
 				}
-			if (!fitsregs(v, T.ngpr, T.nfpr)) {
-				/* One result and at most two address temps per operand. */
-				bszero(w);
+			if (!v_fits(v, T.ngpr, T.nfpr)) {
+				int ev[32];
+				int nev = 0;
+				fav_gen++;
 				for (pi=0; pi<np; pi++)
-					bsset(w, preferred[pi]);
-				bscopy(u, v);
-				limit2(v, 0, 0, w);
+					if (preferred[pi] >= Tmp0)
+						fav_mark[preferred[pi]] = fav_gen;
+				limit2_v(v, 0, 0, 1, ev, (int)(sizeof ev / sizeof ev[0]), &nev);
 				for (n=0; n<2; n++)
 					if (rtype(i->arg[n]) == RTmp) {
 						t = i->arg[n].val;
@@ -580,12 +750,15 @@ spill(Fn *fn)
 							/* do not reload if the
 							 * argument is dead
 							 */
-							if (!lvarg[n])
-								bsclr(u, t);
+							if (!lvarg[n]) {
+								for (int ei=0; ei<nev; ei++)
+									if (ev[ei] == t)
+										ev[ei] = -1;
+							}
 							i->arg[n] = slot(t);
 						}
 					}
-				reloads(u, v);
+				emit_reloads_sorted(ev, nev);
 			}
 			if (!req(i->to, R)) {
 				t = i->to.val;
@@ -593,12 +766,12 @@ spill(Fn *fn)
 				if (t >= Tmp0)
 					/* in case i->to was a
 					 * dead temporary */
-					bsclr(v, t);
+					v_del(v, t);
 			}
 			emiti(*i);
 			r = v->t[0]; /* Tmp0 is NBit */
 			if (r)
-				sethint(v, r);
+				sethint_v(r);
 		}
 		if (b == fn->start)
 			assert(v->t[0] == (T.rglob | fn->reg));
@@ -609,13 +782,13 @@ spill(Fn *fn)
 			assert(rtype(p->to) == RTmp);
 			t = p->to.val;
 			if (bshas(v, t)) {
-				bsclr(v, t);
+				v_del(v, t);
 				store(p->to, tmp[t].slot);
 			} else if (bshas(b->in, t))
 				/* only if the phi is live */
 				p->to = slot(p->to.val);
 		}
-		bscopy(b->in, v);
+		save_compact_v(v, &b->livein_t, &b->nlivein_t, &b->livein_r);
 		idup(b, curi, &insb[NIns]-curi);
 	}
 

@@ -278,6 +278,14 @@ struct Blk {
 	Blk **pred;
 	uint npred;
 	BSet in[1], out[1], gen[1];
+	uint in_lo, in_hi;
+	uint out_lo, out_hi;
+	int *livein_t;
+	int *liveout_t;
+	int nlivein_t;
+	int nliveout_t;
+	bits livein_r;
+	bits liveout_r;
 	int nlive[2];
 	int loop;
 	char hascall;
