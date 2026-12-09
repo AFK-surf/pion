@@ -639,4 +639,85 @@ assert len(zero_stubs) >= 2, f"expected >=2 zero-byte .pionstub files, found {le
 PYEOF
 echo "(12) 0-byte .pionstub (empty lib + small generic pkg) cold --jobs 4 vs --jobs 1 parity -> OK"
 
+# 13. Versioned dotted `-l` stems (e.g. glib-2.0, pango-1.0, charset.1, c++.1) HIT testmeta/testbin,
+#     while file extensions / colon-prefixed / response-file / traversal forms still BYPASS fail-closed (#538).
+DOT_WS="$TMP_DIR/ws_dot_libs"
+mkdir -p "$DOT_WS/ok_pkg/src" "$DOT_WS/ext_pkg/src" "$DOT_WS/sover_pkg/src" "$DOT_WS/colon_pkg/src" "$DOT_WS/trav_pkg/src" "$DOT_WS/lead_pkg/src" "$DOT_WS/rsp_pkg/src"
+cat > "$DOT_WS/ok_pkg/pion.toml" <<'EOF'
+[package]
+name = "ok_pkg"
+version = "0.1.0"
+
+[link]
+libs = ["glib-2.0", "pango-1.0", "charset.1", "c++.1"]
+EOF
+cat > "$DOT_WS/ok_pkg/src/lib.pion" <<'EOF'
+pub fn v() -> Int { 7 }
+EOF
+cat > "$DOT_WS/ok_pkg/src/ok_test.pion" <<'EOF'
+test "dot_ok" { debug_assert(v() == 7, "dot_ok") }
+EOF
+
+for bad_pair in "ext_pkg:foo.a" "sover_pkg:foo.so.2" "colon_pkg::libfoo.a" "trav_pkg:foo..bar" "lead_pkg:.foo" "rsp_pkg:@args.rsp"; do
+  bname="${bad_pair%%:*}"
+  blib="${bad_pair#*:}"
+  cat > "$DOT_WS/$bname/pion.toml" <<EOF
+[package]
+name = "$bname"
+version = "0.1.0"
+
+[link]
+libs = ["$blib"]
+EOF
+  printf 'pub fn v() -> Int { 7 }\n' > "$DOT_WS/$bname/src/lib.pion"
+  printf 'test "t" { debug_assert(v() == 7, "t") }\n' > "$DOT_WS/$bname/src/t_test.pion"
+done
+
+# Thin CC wrapper that strips only the synthetic test `-l` args before invoking real CC
+REAL_CC_DOT="$(command -v "${CC:-cc}")"
+CC_DOT_WRAP="$TMP_DIR/cc_dot_wrap.sh"
+cat > "$CC_DOT_WRAP" <<EOF
+#!/bin/sh
+exec python3 - "$REAL_CC_DOT" "\$@" <<'PYW'
+import os, sys
+cc = sys.argv[1]
+drop = {
+    "-lglib-2.0", "-lpango-1.0", "-lcharset.1", "-lc++.1",
+    "-lfoo.a", "-lfoo.so.2", "-l:libfoo.a", "-lfoo..bar", "-l.foo", "-l@args.rsp",
+    "glib-2.0.lib", "pango-1.0.lib", "charset.1.lib", "c++.1.lib",
+    "foo.a.lib", "foo.so.2.lib", ":libfoo.a.lib", "foo..bar.lib", ".foo.lib", "@args.rsp.lib",
+}
+argv = [cc] + [a for a in sys.argv[2:] if a not in drop]
+os.execvp(cc, argv)
+PYW
+EOF
+chmod +x "$CC_DOT_WRAP"
+
+CAS_DOT="$TMP_DIR/cas_dot"
+mkdir -p "$CAS_DOT"
+CC="$CC_DOT_WRAP" PION_CACHE_DIR="$CAS_DOT" "$PIONC" test --json "$DOT_WS/ok_pkg" > "$TMP_DIR/dot_ok1.json"
+CC="$CC_DOT_WRAP" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DOT" "$PIONC" test --json "$DOT_WS/ok_pkg" \
+  > "$TMP_DIR/dot_ok2.json" 2> "$TMP_DIR/dot_ok2.trace"
+python3 - "$TMP_DIR/dot_ok2.json" "$TMP_DIR/dot_ok2.trace" <<'PYEOF'
+import json, sys
+d = json.loads(open(sys.argv[1]).read())
+tr = open(sys.argv[2]).read()
+assert d["ok"] is True and d["passed"] == 1, d
+assert "[cas] testmeta=ok_pkg HIT bin=" in tr, tr
+assert "[test] bins built=0" in tr, tr
+PYEOF
+
+for bname in ext_pkg sover_pkg colon_pkg trav_pkg lead_pkg rsp_pkg; do
+  CC="$CC_DOT_WRAP" PION_CACHE_DIR="$CAS_DOT" "$PIONC" test --json "$DOT_WS/$bname" > "$TMP_DIR/dot_${bname}1.json"
+  CC="$CC_DOT_WRAP" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_DOT" "$PIONC" test --json "$DOT_WS/$bname" \
+    > "$TMP_DIR/dot_${bname}2.json" 2> "$TMP_DIR/dot_${bname}2.trace"
+  python3 - "$bname" "$TMP_DIR/dot_${bname}2.json" "$TMP_DIR/dot_${bname}2.trace" <<'PYEOF'
+import json, sys
+name, d, tr = sys.argv[1], json.loads(open(sys.argv[2]).read()), open(sys.argv[3]).read()
+assert d["ok"] is True and d["passed"] == 1, d
+assert f"testmeta={name} BYPASS" in tr, f"expected BYPASS for {name}:\n{tr}"
+PYEOF
+done
+echo "(13) versioned dotted -l stems HIT testmeta/testbin while file/colon/rsp/traversal forms BYPASS -> OK"
+
 echo "PASS: testmeta_cas"
