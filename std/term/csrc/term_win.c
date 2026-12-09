@@ -407,7 +407,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     DWORD err = 0;
     size_t cap = 128, len = 0;
     WCHAR *w = (WCHAR *)malloc(cap * sizeof(WCHAR));
-    int done = 0, eof = 0;
+    int done = 0, aborted = 0;
     if (!w) {
         what = "read_password: out of memory";
     } else if (!SetConsoleMode(in, quiet)) {
@@ -438,7 +438,11 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
         }
         if (InterlockedCompareExchange(&g_pw_event, -1, -1) != -1) break;
         if (got == 0) {
-            eof = 1;
+            /* Ctrl+C / Ctrl+Break ends a processed line read with nothing
+             * (ERROR_OPERATION_ABORTED), also when the console control
+             * event itself is not delivered (a process started with Ctrl+C
+             * ignored); console EOF is Ctrl+Z Enter, never 0 characters. */
+            aborted = 1;
             break;
         }
         for (DWORD i = 0; i < got; i++) {
@@ -453,15 +457,19 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     LONG ev = InterlockedCompareExchange(&g_pw_event, -1, -1);
     /* Interrupted: drop pending input so a partial password never reaches
      * the next reader of the console. */
-    if (ev != -1) (void)FlushConsoleInputBuffer(in);
+    if (ev != -1 || aborted) (void)FlushConsoleInputBuffer(in);
     (void)SetConsoleMode(in, mode);
     if (handler) SetConsoleCtrlHandler(on_pw_ctrl, FALSE);
     g_pw_in = NULL;
     LeaveCriticalSection(&g_cs);
 
-    if (ev != -1) {
+    if (ev != -1 || aborted) {
         free(w);
-        snprintf(err_buf, (size_t)err_cap, "read_password: interrupted by console event %ld", (long)ev);
+        if (ev != -1) {
+            snprintf(err_buf, (size_t)err_cap, "read_password: interrupted by console event %ld", (long)ev);
+        } else {
+            set_err(err_buf, err_cap, "read_password: interrupted (read aborted by Ctrl+C / Ctrl+Break)");
+        }
         return NULL;
     }
     if (what) {
@@ -472,7 +480,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     }
     if (len > 0 && w[len - 1] == L'\r') len--;
     /* Ctrl+Z alone on the line is the console's EOF. */
-    if ((eof && len == 0) || (len == 1 && w[0] == 0x1A)) {
+    if (len == 1 && w[0] == 0x1A) {
         free(w);
         set_err(err_buf, err_cap, "read_password: EOF");
         return NULL;

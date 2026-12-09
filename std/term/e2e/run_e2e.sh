@@ -31,4 +31,4 @@ if [ "$OUT" != "std_term_e2e ok" ] || [ -s "$TMP_DIR/stderr.txt" ]; then
   cat "$TMP_DIR/stderr.txt" >&2
   exit 1
 fi
-echo "[PASS] std/term e2e (size after resize, raw input without echo, restore, read_password across Ctrl+C / EOF, VT output, color decision) in $(( $(date +%s) - START ))s"
+echo "[PASS] std/term e2e (size after resize, raw input without echo, restore, read_password across termination signals / EOF, VT output, color decision) in $(( $(date +%s) - START ))s"
