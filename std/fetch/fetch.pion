@@ -78,6 +78,12 @@ pub struct Request {
   priv mut proxy : Option[(World, Url, Bool, Int, Deadline) -> Result[Option[Route], FetchError]]
   /// Opens a plain TCP connection (`allow_http`).
   priv mut plain : Option[(World, String, Int, Deadline, Int, ErrorKind) -> Result[Conn, FetchError]]
+  /// What to do with the body of the final response when it may be
+  /// content-coded: open its sink from the request, status, headers and
+  /// length (`-1` unknown) with the entry point's opener. `None` in
+  /// `minimal()`, which hands a body over as it came; `request()` refuses a
+  /// coded 2xx body it did not ask for; `accept_gzip` decodes gzip.
+  priv mut coded : Option[(Request, Int, Headers, Int64, (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError]]
 }
 
 /// The final response. `headers` keeps wire order, case and repeated names;
@@ -119,7 +125,8 @@ pub enum ErrorKind {
   TooManyRedirects
   /// A redirect led back to a request already made.
   RedirectLoop
-  /// The in-memory body exceeded `max_body_bytes`.
+  /// The in-memory body exceeded `max_body_bytes`, or a body decoded by
+  /// `accept_gzip` its `max`.
   BodyTooLarge
   /// Malformed or truncated response.
   Protocol
@@ -253,7 +260,9 @@ pub fn request(method : String, url : String) -> Request {
 /// For programs that care about size; turn each path on with `allow_http`,
 /// `follow_redirects`, `use_env_proxy` / `set_proxy`. Each setter registers
 /// its code as a function value, so what is never turned on is never linked.
-/// Otherwise the same as `request`.
+/// Content codings are not looked at: a body is handed over as it came
+/// (`request()` refuses an encoded one it did not ask for; `accept_gzip`
+/// decodes gzip). Otherwise the same as `request`.
 pub fn minimal(method : String, url : String) -> Request {
   Request::{
     method: method,
@@ -269,6 +278,7 @@ pub fn minimal(method : String, url : String) -> Request {
     redirect: None,
     proxy: None,
     plain: None,
+    coded: None,
   }
 }
 
@@ -323,6 +333,129 @@ pub fn set_proxy(req : Request, url : String) -> Unit {
 /// / `set_proxy`).
 pub fn no_proxy(req : Request) -> Unit {
   req.proxy = None
+}
+
+/// Asks for gzip and decodes a gzip body of the final response as it
+/// arrives, whatever its status. It adds `Accept-Encoding: gzip` to `req`'s
+/// headers now (so every request of a redirect chain carries it). A response whose `Content-Encoding` is exactly
+/// one field holding `gzip` / `x-gzip` (any case, blanks around) is decoded:
+/// `Response.body`, the pieces of `send_stream` (never empty, at most 64 KiB)
+/// and the file of `download` hold the decoded bytes, at most `max` of them
+/// (pass `DEFAULT_MAX_BODY_BYTES` for the usual 64 MiB; past them
+/// `BodyTooLarge`, so a small body that decodes to gigabytes is stopped).
+/// Where the body is kept in memory (`send`, and `download`'s non-2xx
+/// answer) it holds at most 2,147,483,631 bytes, whatever larger `max` is
+/// given.
+/// Everything else still describes the bytes on the connection:
+/// `Response.headers` (their `Content-Encoding` and `Content-Length`),
+/// `received`, `send`'s `max_body_bytes` (also while the input decodes to
+/// nothing yet) and the `received` passed to `download`'s `on_progress`,
+/// whose `total` is `-1` while it decodes. A damaged or truncated gzip body
+/// (a wrong header CRC included) and one with more data after its last
+/// member fail with `Protocol`, as do, for a 2xx response, a gzip body that
+/// was not asked for (a `Range` header set after this call) and any other or
+/// further coding (also when an `Accept-Encoding` header was added after
+/// this call). `send_stream` may have handed over decoded pieces before such
+/// a failure; `download` removes its temporary file and leaves `path` as it
+/// was. `Err` with `InvalidRequest`, changing nothing, for a negative `max`,
+/// a request with a `Range` header (a byte range of a gzip body cannot be
+/// decoded) or one that has an `Accept-Encoding` header (so a second call
+/// while that header is there): the header decides only that. The decoder a
+/// call installs, with its `max`, stays when the header is removed: the
+/// request then sends no `Accept-Encoding` and a gzip answer is still
+/// decoded, and a new call replaces it with its own `max`. The decoder is
+/// small and slow (about 4 to 8 times slower than the registry's `flate`):
+/// it is meant for API responses; for large data, set `Accept-Encoding:
+/// gzip` yourself and decode with `flate`. Only a program that calls
+/// `accept_gzip` links the decoder.
+pub fn accept_gzip(req : Request, max : Int64) -> Result[Unit, FetchError] {
+  if max < 0L {
+    return Err(ferr(ErrorKind::InvalidRequest, "accept_gzip max must be >= 0"))
+  }
+  if headers_has(req.headers, "Accept-Encoding") {
+    return Err(ferr(ErrorKind::InvalidRequest, "the request already has an Accept-Encoding header"))
+  }
+  if headers_has(req.headers, "Range") {
+    return Err(ferr(ErrorKind::InvalidRequest, "a byte range of a gzip body cannot be decoded: no accept_gzip with Range"))
+  }
+  lift(headers_add(req.headers, "Accept-Encoding", "gzip"), ErrorKind::InvalidHeader)?
+  req.coded = Some(fn(r : Request, status : Int, rh : Headers, total : Int64, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
+    let ce = headers_get_all(rh, "Content-Encoding")
+    // (a Range set after the call: a byte range cannot be decoded)
+    if total != 0L && !headers_has(r.headers, "Range") && ce.length() == 1 {
+      let v = http::ascii_lower(ce[0].trim())
+      if v == "gzip" || v == "x-gzip" {
+        return gzip_sink(max, open_sink(status, total)?, MAX_MEMORY_BODY)
+      }
+    }
+    refuse_coded(r, status, rh, total, open_sink, false)
+  })
+  Ok(())
+}
+
+/// `request()`'s sink of a final response: the entry point's own, except for
+/// a 2xx response with a `Content-Encoding` that is not empty (`identity`
+/// included: RFC 9110 says it is not to be used there) when the request had
+/// no `Accept-Encoding` header of its own (`own_ok`; `accept_gzip` refuses
+/// whatever it does not decode). Then the first body byte fails
+/// with `Protocol` before any byte is handed over (`download` removes its
+/// temporary file); a body with no byte succeeds, empty.
+fn refuse_coded(
+  r : Request,
+  status : Int,
+  rh : Headers,
+  total : Int64,
+  open_sink : (Int, Int64) -> Result[Sink, FetchError],
+  own_ok : Bool,
+) -> Result[Sink, FetchError] {
+  let s = open_sink(status, total)?
+  let v = headers_get_all(rh, "Content-Encoding").join(", ")
+  if status < 200 || status > 299 || v.replace(",", "").trim().length() == 0 || (own_ok && headers_has(r.headers, "Accept-Encoding")) {
+    return Ok(s)
+  }
+  Ok(Sink::{
+    ..s,
+    // (the first byte is refused: no limit on bytes received may answer
+    // first with BodyTooLarge and lose the reason)
+    limit: -1L,
+    put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
+      let _ = data
+      let _ = received
+      let _ = t
+      Err(ferr(ErrorKind::Protocol, "encoded response body (Content-Encoding: " + v + ENCODED_HINT))
+    },
+  })
+}
+
+let ENCODED_HINT : String = ") that std/fetch does not decode: for gzip call fetch::accept_gzip(req, max), or set an Accept-Encoding header to take the encoded bytes"
+
+/// The most bytes a body in memory can hold (the runtime's
+/// `PION_MAX_CONTAINER_LEN`, the `Bytes` limit).
+let MAX_MEMORY_BODY : Int64 = 2147483631L
+
+/// The decoder's `max` when it feeds a sink with the limit `limit` on bytes
+/// received: one that keeps the body in memory (`limit >= 0`) can hold no
+/// more than `cap` (`MAX_MEMORY_BODY`; a test passes a small one).
+fn gz_cap(max : Int64, limit : Int64, cap : Int64) -> Int64 {
+  if limit >= 0L && max > cap { cap } else { max }
+}
+
+/// `inner` fed with the gzip-decoded body (at most `max` bytes).
+fn gzip_sink(max : Int64, inner : Sink, cap : Int64) -> Result[Sink, FetchError] {
+  let z = gz_new(gz_cap(max, inner.limit, cap))
+  Ok(Sink::{
+    put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
+      let _ = t
+      gz_feed(z, data, fn(piece : String) -> Result[Unit, FetchError] { (inner.put)(piece, received, -1L) })
+    },
+    finish: fn() -> Result[Unit, FetchError] {
+      gz_finish(z)?
+      (inner.finish)()
+    },
+    fail: inner.fail,
+    body: inner.body,
+    limit: inner.limit,
+  })
 }
 
 /// Appends a validated header (`headers_add` on `req.headers`).
@@ -964,8 +1097,9 @@ fn read_final_head(c : Conn, d : Deadline) -> Result[(http::ResponseHead, String
           return Err(head_too_large())
         }
         let s = sb.to_string()
-        let cut = if end > 0 && s.code_unit_at(end - 1) == 13 { end - 1 } else { end }
-        let rh = match http::parse_response_head(s.slice(0, cut)) {
+        // (the last line keeps its CR: `parse_response_head` takes one CR
+        // with its line break, so a stray CR before it is still refused)
+        let rh = match http::parse_response_head(s.slice(0, end)) {
           Ok(rh) => rh
           Err(e) => return Err(ferr(ErrorKind::Protocol, e))
         }
@@ -1097,25 +1231,29 @@ struct Sink {
   fail : () -> Unit
   /// The in-memory body (empty for the other sinks).
   body : () -> Bytes
+  /// Most bytes received on the connection (`max_body_bytes` for the
+  /// in-memory body; `-1`: none), checked by `read_body` as it counts them.
+  limit : Int64
 }
 
-fn memory_sink(limit : Int64, total : Int64) -> Result[Sink, FetchError] {
+fn memory_sink(max_body : Int64, total : Int64) -> Result[Sink, FetchError] {
+  // (no more than a body in memory can hold, whatever max_body_bytes says)
+  let limit = if max_body > MAX_MEMORY_BODY { MAX_MEMORY_BODY } else { max_body }
   if total > limit {
     return Err(ferr(ErrorKind::BodyTooLarge, "Content-Length " + total.to_string() + " exceeds max_body_bytes = " + limit.to_string()))
   }
   let mem = StringBuilder()
   Ok(Sink::{
     put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
+      let _ = received
       let _ = t
-      if received > limit {
-        return Err(ferr(ErrorKind::BodyTooLarge, "body exceeds max_body_bytes = " + limit.to_string()))
-      }
       mem.write_string(data)
       Ok(())
     },
     finish: fn() -> Result[Unit, FetchError] { Ok(()) },
     fail: fn() -> Unit {},
     body: fn() -> Bytes { mem.take_bytes() },
+    limit: limit,
   })
 }
 
@@ -1126,6 +1264,9 @@ fn read_body(c : Conn, d : Deadline, fr : Framing, rest : String, s : Sink, tota
   let put = fn(data : String) -> Result[Unit, FetchError] {
     if data.length() > 0 {
       received = received + data.length().to_int64()
+      if s.limit >= 0L && received > s.limit {
+        return Err(ferr(ErrorKind::BodyTooLarge, "body exceeds max_body_bytes = " + s.limit.to_string()))
+      }
       (s.put)(data, received, total)?
     }
     Ok(())
@@ -1366,7 +1507,11 @@ fn one_hop(
     Framing::NoBody => 0L
     _ => -1L
   }
-  let s = open_sink(rh.status, total)?
+  let opened = match req.coded {
+    Some(f) => f(req, rh.status, rhdrs, total, open_sink)
+    None => open_sink(rh.status, total)
+  }
+  let s = opened?
   let done = match read_body(c, d, fr, rest, s, total) {
     Ok(n) =>
     match (s.finish)() {
@@ -1404,7 +1549,9 @@ fn exchange(c : Conn, d : Deadline, head : String, body : Bytes) -> Result[(http
 }
 
 /// Sends `req` and reads the whole body into `Response.body` (at most
-/// `req.max_body_bytes`, else `BodyTooLarge`).
+/// `req.max_body_bytes` received, else `BodyTooLarge`; with `accept_gzip`
+/// that counts the bytes on the connection, and the decoded body is bounded
+/// by `accept_gzip`'s `max`).
 pub fn send(w : World, req : Request) -> Result[Response, FetchError] {
   let limit = req.max_body_bytes
   perform(w, req, fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
@@ -1437,6 +1584,7 @@ pub fn send_stream(
       finish: fn() -> Result[Unit, FetchError] { Ok(()) },
       fail: fn() -> Unit {},
       body: fn() -> Bytes { Bytes::new(0) },
+      limit: -1L,
     })
   })
 }
@@ -1466,7 +1614,9 @@ fn download_temp(w : World, path : String) -> Result[fs::File, FetchError] {
 /// and the `std/fs` `cause`, the rename with `Io` and no cause (the runtime
 /// rename reports no system error).
 /// `on_progress(received, total)` runs after every piece (`total` is `-1`
-/// without `Content-Length`). For a non-2xx final status nothing is created
+/// without `Content-Length`, and while `accept_gzip` decodes, whose pieces
+/// are decoded bytes and whose `received` counts the bytes on the connection;
+/// a plain body keeps its length). For a non-2xx final status nothing is created
 /// and the (capped) body is returned in `Response.body`.
 pub fn download(
   w : World,
@@ -1536,6 +1686,7 @@ pub fn download(
         fs_remove(w, af.path)
       },
       body: fn() -> Bytes { Bytes::new(0) },
+      limit: -1L,
     })
   })
 }
@@ -1559,5 +1710,8 @@ fn full(req : Request) -> Request {
   allow_http(req)
   follow_redirects(req, DEFAULT_MAX_REDIRECTS)
   use_env_proxy(req)
+  req.coded = Some(fn(r : Request, status : Int, rh : Headers, total : Int64, open_sink : (Int, Int64) -> Result[Sink, FetchError]) -> Result[Sink, FetchError] {
+    refuse_coded(r, status, rh, total, open_sink, true)
+  })
   req
 }

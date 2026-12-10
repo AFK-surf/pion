@@ -223,8 +223,30 @@ fn handle_origin(w : World, fd : Int, piece : String) -> Bool {
     }
   } else if p == "/te-gzip" {
     out = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Length: 3\r\n\r\nnot-chunked-until-close"
+  } else if p.starts_with("/gz/") {
+    out = gz_route(p, req)
   } else if p == "/404" {
     out = http_resp("404 Not Found", "", "nope")
+  } else if p.starts_with("/ctl/") {
+    // control bytes from the peer (an OSC sequence that would retitle a
+    // terminal, DEL): refused, and never repeated in the error message
+    let esc = "\u{1b}]0;owned\u{7}"
+    out = if p == "/ctl/value" {
+      http_resp("200 OK", "Content-Encoding: gzip" + esc + "\r\n", "x")
+    } else if p == "/ctl/del" {
+      http_resp("200 OK", "X-A: a\u{7f}\r\n", "x")
+    } else if p == "/ctl/reason" {
+      http_resp("200 OK" + esc, "", "x")
+    } else if p == "/ctl/cr-last" {
+      // a stray CR at the end of the last header line, then the CRLF
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-A: v\r\r\n\r\nx"
+    } else if p == "/ctl/cr-status" {
+      "HTTP/1.1 204 No Content\r\r\n\r\n"
+    } else if p == "/ctl/location" {
+      http_resp("302 Found", "Location: /cl" + esc + "\r\n", "")
+    } else {
+      "HTTP/1.1 200 OK\r\n" + esc + filler(300) + "\r\nContent-Length: 1\r\n\r\nx"
+    }
   } else if p == "/bad/status" {
     out = "HTTP/1.1 2x0 OK\r\n\r\n"
   } else if req.method == "CONNECT" && p.starts_with("garbage.") {
@@ -491,6 +513,154 @@ fn env_port(w : World, name : String) -> Int {
 
 /// A request to the test servers: everything on (`request`) but no proxy,
 /// whatever the environment says.
+// ---------------------------------------------------------------- gzip
+
+/// The bytes written in hex by `s`.
+fn unhex(s : String) -> String {
+  let b = Bytes::new(s.length() / 2)
+  let mut i = 0
+  while i < b.length() {
+    let hi = s.code_unit_at(2 * i)
+    let lo = s.code_unit_at(2 * i + 1)
+    let v = fn(c : Int) -> Int { if c >= 97 { c - 87 } else { c - 48 } }
+    b[i] = (v(hi) * 16 + v(lo)).to_byte()
+    i = i + 1
+  }
+  b.to_string()
+}
+
+/// `hello gzip\n` gzipped (Python `gzip.compress(..., mtime=0)`).
+fn gz_hello() -> String {
+  unhex("1f8b08000000000002ffcb48cdc9c95748afca2ce00200397c63560b000000")
+}
+
+/// Two members, `first ` and `second`.
+fn gz_two() -> String {
+  unhex("1f8b08000000000002ff4bcb2c2a2e510000fc7af11c060000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000")
+}
+
+/// 2 MiB of zeros in 2,067 bytes.
+fn gz_bomb() -> String {
+  unhex("1f8b08000000000002ffedc13101000000c2a0f54f6d0c1fa000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000be067e87898d00002000")
+}
+
+/// The `/gz/` routes: gzip bodies with every framing, damaged ones, other
+/// codings, statuses without a body, and an echo of `Accept-Encoding`.
+fn gz_route(p : String, req : http::HttpRequest) -> String {
+  let g = gz_hello()
+  let ce = "Content-Encoding: gzip\r\n"
+  if p == "/gz/hello" {
+    http_resp("200 OK", ce, g)
+  } else if p == "/gz/hello-x" {
+    http_resp("200 OK", "Content-Encoding: x-gzip\r\n", g)
+  } else if p == "/gz/hello-upper" {
+    http_resp("200 OK", "Content-Encoding:  GZip \r\n", g)
+  } else if p == "/gz/chunked" {
+    // in pieces of 3 bytes
+    let sb = StringBuilder()
+    sb.write_string("HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n")
+    let mut i = 0
+    while i < g.length() {
+      let n = if g.length() - i < 3 { g.length() - i } else { 3 }
+      sb.write_string(n.to_string() + "\r\n" + g.slice(i, i + n) + "\r\n")
+      i = i + n
+    }
+    sb.write_string("0\r\n\r\n")
+    sb.to_string()
+  } else if p == "/gz/close" {
+    "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g
+  } else if p == "/gz/two" {
+    http_resp("200 OK", ce, gz_two())
+  } else if p == "/gz/bomb" {
+    http_resp("200 OK", ce, gz_bomb())
+  } else if p == "/gz/close-25" {
+    "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + g.slice(0, 25)
+  } else if p == "/gz/chunked-25" {
+    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n19\r\n" + g.slice(0, 25) + "\r\n0\r\n\r\n"
+  } else if p == "/gz/bomb-chunked" {
+    let b = gz_bomb()
+    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + b.length().to_string(radix=16) + "\r\n" + b + "\r\n0\r\n\r\n"
+  } else if p == "/gz/ce-empty1" {
+    http_resp("200 OK", "Content-Encoding: \r\n", "plain")
+  } else if p == "/gz/ce-empty2" {
+    http_resp("200 OK", "Content-Encoding: \r\nContent-Encoding:\r\n", "plain")
+  } else if p == "/gz/ce-gzip-empty" {
+    http_resp("200 OK", ce + "Content-Encoding: \r\n", g)
+  } else if p == "/gz/bad-crc" {
+    let at = g.length() - 8
+    let flipped = (g.code_unit_at(at) ^ 90).to_byte()
+    let b = Bytes::new(1)
+    b[0] = flipped
+    http_resp("200 OK", ce, g.slice(0, at) + b.to_string() + g.slice(at + 1, g.length()))
+  } else if p == "/gz/cut" {
+    http_resp("200 OK", ce, g.slice(0, g.length() - 1))
+  } else if p == "/gz/short" {
+    // Content-Length promises the whole stream; the connection closes 5 bytes early.
+    "HTTP/1.1 200 OK\r\n" + ce + "Content-Length: " + g.length().to_string() + "\r\n\r\n" + g.slice(0, g.length() - 5)
+  } else if p == "/gz/trailing" {
+    http_resp("200 OK", ce, g + "XYZ")
+  } else if p == "/gz/br" {
+    http_resp("200 OK", "Content-Encoding: br\r\n", "brotli")
+  } else if p == "/gz/double" {
+    http_resp("200 OK", "Content-Encoding: gzip, gzip\r\n", g)
+  } else if p == "/gz/gzip-br" {
+    http_resp("200 OK", "Content-Encoding: gzip, br\r\n", g)
+  } else if p == "/gz/two-fields" {
+    http_resp("200 OK", ce + ce, g)
+  } else if p == "/gz/identity" {
+    http_resp("200 OK", "Content-Encoding: identity\r\n", "plain")
+  } else if p == "/gz/404" {
+    http_resp("404 Not Found", ce, g)
+  } else if p == "/gz/204" {
+    "HTTP/1.1 204 No Content\r\n" + ce + "\r\n"
+  } else if p == "/gz/205" {
+    http_resp("205 Reset Content", ce, "")
+  } else if p == "/gz/chunked-empty" {
+    "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+  } else if p == "/gz/close-empty" {
+    "HTTP/1.1 200 OK\r\n" + ce + "\r\n"
+  } else if p == "/gz/range" {
+    http_resp("206 Partial Content", ce + "Content-Range: bytes 0-" + (g.length() - 1).to_string() + "/" + g.length().to_string() + "\r\n", g)
+  } else if p == "/gz/long-fname" || p == "/gz/empty-blocks" || p == "/gz/empty-members" {
+    // about 100 KB that decode to nothing (or nothing yet)
+    let sb = StringBuilder()
+    if p == "/gz/empty-members" {
+      let m = unhex("1f8b08000000000002ff03000000000000000000")
+      let mut i = 0
+      while i < 5000 {
+        sb.write_string(m)
+        i = i + 1
+      }
+    } else {
+      sb.write_string(unhex(if p == "/gz/long-fname" { "1f8b08080000000002ff" } else { "1f8b08000000000002ff" }))
+      let piece = if p == "/gz/long-fname" { "nnnnn" } else { unhex("000000ffff") }
+      let mut i = 0
+      while i < 20000 {
+        sb.write_string(piece)
+        i = i + 1
+      }
+    }
+    let body = sb.to_string()
+    if p == "/gz/empty-blocks" {
+      "HTTP/1.1 200 OK\r\n" + ce + "\r\n" + body
+    } else {
+      "HTTP/1.1 200 OK\r\n" + ce + "Transfer-Encoding: chunked\r\n\r\n" + body.length().to_string(radix=16) + "\r\n" + body + "\r\n0\r\n\r\n"
+    }
+  } else if p == "/gz/echo" {
+    http_resp("200 OK", "", "ae=" + hdr(req, "accept-encoding"))
+  } else if p == "/gz/r302" {
+    // A hop of a redirect chain: it must have been asked for gzip too; its
+    // own body, labelled gzip, is not gzip and must not be decoded.
+    if hdr(req, "accept-encoding") != "gzip" {
+      http_resp("400 Bad Request", "", "no Accept-Encoding on the redirect hop")
+    } else {
+      http_resp("302 Found", ce + "Location: " + q(req, "to") + "\r\n", "not gzip at all")
+    }
+  } else {
+    http_resp("404 Not Found", "", "no such gzip route")
+  }
+}
+
 fn direct(method : String, url : String) -> fetch::Request {
   let r = fetch::request(method, url)
   fetch::no_proxy(r)
@@ -868,6 +1038,16 @@ fn injection_and_malformed(w : World, base : String) -> Unit {
     let _ = fails(get(w, base + "/bad/" + bads[i]), fetch::ErrorKind::Protocol, "malformed " + bads[i])
     i = i + 1
   }
+  for c in ["value", "del", "reason", "location", "long-line", "cr-last", "cr-status"] {
+    let m = fails(get(w, base + "/ctl/" + c), fetch::ErrorKind::Protocol, "control byte in " + c)
+    let mut k = 0
+    while k < m.length() {
+      let b = m.code_unit_at(k)
+      check(b >= 32 && b != 127, c + ": a control byte in the message")
+      k = k + 1
+    }
+    check(m.length() < 200, c + ": the message repeats the line (" + m.length().to_string() + " bytes)")
+  }
   // RFC 9112 §6.3 (4): a response whose last transfer coding is not chunked
   // runs until the server closes; its Content-Length is ignored.
   let te = ok(get(w, base + "/te-gzip"), "non-chunked Transfer-Encoding")
@@ -878,6 +1058,225 @@ fn injection_and_malformed(w : World, base : String) -> Unit {
   let capc = direct("GET", base + "/bigchunked?n=300000")
   capc.max_body_bytes = 200000L
   let _ = fails(fetch::send(w, capc), fetch::ErrorKind::BodyTooLarge, "chunked over cap")
+}
+
+/// `request()` refuses a 2xx body with a `Content-Encoding` it did not ask
+/// for (at the first body byte); `accept_gzip` asks for gzip and decodes it;
+/// an `Accept-Encoding` of the caller's own takes the bytes as they came.
+fn encodings(w : World, base : String, base2 : String, dir : String) -> Unit {
+  let g = gz_hello()
+  let hello = "hello gzip\n"
+  // ---- request(): refused, with the way out in the message
+  let msg = fails(get(w, base + "/gz/hello"), fetch::ErrorKind::Protocol, "gzip not asked for")
+  check(msg.contains("Content-Encoding: gzip") && msg.contains("accept_gzip") && msg.contains("Accept-Encoding"), "message: " + msg)
+  let _ = fails(get(w, base + "/gz/br"), fetch::ErrorKind::Protocol, "br not asked for")
+  // `identity` is refused too (RFC 9110: not to be used in Content-Encoding)
+  let _ = fails(get(w, base + "/gz/identity"), fetch::ErrorKind::Protocol, "Content-Encoding: identity")
+  check(fetch::text(ok(get(w, base + "/gz/echo"), "no Accept-Encoding sent")) == "ae=", "request() sends no Accept-Encoding")
+  // the status stays the answer; no body byte, nothing to refuse
+  let nf = ok(get(w, base + "/gz/404"), "404 with gzip")
+  check(nf.status == 404 && fetch::text(nf) == g, "404 passed as it came")
+  for p in ["/gz/204", "/gz/205", "/gz/chunked-empty", "/gz/close-empty"] {
+    let r = ok(get(w, base + p), "empty body " + p)
+    check(r.body.length() == 0, p + " empty")
+  }
+  check(ok(fetch::send(w, direct("HEAD", base + "/gz/hello")), "HEAD").body.length() == 0, "HEAD")
+  let pieces = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, direct("GET", base + "/gz/hello"), fn(b : Bytes) -> Result[Unit, String] {
+    let _ = pieces.fetch_add(b.length())
+    Ok(())
+  }), fetch::ErrorKind::Protocol, "send_stream gzip not asked for")
+  check(pieces.load() == 0, "send_stream handed over encoded bytes")
+  let target = dir + "/gz-refused.bin"
+  let _ = fails(fetch::download(w, direct("GET", base + "/gz/hello"), target, fn(_g : Int64, _t : Int64) -> Unit { () }), fetch::ErrorKind::Protocol, "download gzip not asked for")
+  check(!fs_exists(w, target), "a refused download left a file")
+  // an Accept-Encoding of the caller's own, and minimal(): the bytes as they came
+  let own = direct("GET", base + "/gz/hello")
+  check(fetch::set_header(own, "Accept-Encoding", "gzip") is Ok(_), "set Accept-Encoding")
+  let raw = ok(fetch::send(w, own), "own Accept-Encoding")
+  check(fetch::text(raw) == g && fetch::header(raw, "content-encoding") == Some("gzip"), "raw bytes")
+  let lean = fetch::minimal("GET", base + "/gz/hello")
+  fetch::allow_http(lean)
+  check(fetch::text(ok(fetch::send(w, lean), "minimal()")) == g, "minimal() hands the bytes over as they came")
+  // ---- accept_gzip
+  for p in ["/gz/hello", "/gz/hello-x", "/gz/hello-upper", "/gz/chunked", "/gz/close"] {
+    let r = ok(fetch::send(w, gzr("GET", base + p, 1048576L)), "accept_gzip " + p)
+    check(fetch::text(r) == hello, p + ": decoded " + fetch::text(r))
+    // the headers stay as they came: they describe the bytes on the connection
+    check(fetch::header(r, "content-encoding") is Some(_), p + ": Content-Encoding kept")
+    check(p == "/gz/chunked" || p == "/gz/close" || fetch::content_length(r) == g.length().to_int64(), p + ": Content-Length kept")
+    // `received` counts the bytes as they came over the connection
+    check(r.received == g.length().to_int64(), p + ": received " + r.received.to_string())
+  }
+  check(fetch::text(ok(fetch::send(w, gzr("GET", base + "/gz/two", 1048576L)), "two members")) == "first second", "two members joined")
+  check(fetch::text(ok(fetch::send(w, gzr("GET", base + "/gz/echo", 1048576L)), "echo")) == "ae=gzip", "accept_gzip sends Accept-Encoding: gzip")
+  let nf2 = ok(fetch::send(w, gzr("GET", base + "/gz/404", 1048576L)), "accept_gzip 404")
+  check(nf2.status == 404 && fetch::text(nf2) == hello, "a 404's gzip body is decoded")
+  for p in ["/gz/204", "/gz/205", "/gz/chunked-empty", "/gz/close-empty"] {
+    check(ok(fetch::send(w, gzr("GET", base + p, 1048576L)), "accept_gzip empty " + p).body.length() == 0, p + " empty")
+  }
+  let head = ok(fetch::send(w, gzr("HEAD", base + "/gz/hello", 1048576L)), "accept_gzip HEAD")
+  check(head.body.length() == 0 && fetch::header(head, "content-encoding") == Some("gzip"), "HEAD keeps its headers")
+  // refused: damaged, cut (Content-Length met, the gzip trailer missing),
+  // cut by the connection (Content-Length not met), data after the end
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/bad-crc", 1048576L)), fetch::ErrorKind::Protocol, "bad CRC").contains("gzip"), "bad CRC names gzip")
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/cut", 1048576L)), fetch::ErrorKind::Protocol, "cut gzip").contains("truncated"), "cut gzip: truncated")
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/short", 1048576L)), fetch::ErrorKind::Protocol, "short body").contains("connection closed after"), "short body: the length check")
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/trailing", 1048576L)), fetch::ErrorKind::Protocol, "trailing data").contains("data after the end"), "trailing data")
+  for p in ["/gz/br", "/gz/double", "/gz/gzip-br", "/gz/two-fields", "/gz/identity"] {
+    let _ = fails(fetch::send(w, gzr("GET", base + p, 1048576L)), fetch::ErrorKind::Protocol, "accept_gzip refuses " + p)
+  }
+  // the limit: a 2 MiB bomb stops at 1 MiB, in memory and streamed
+  check(fails(fetch::send(w, gzr("GET", base + "/gz/bomb", 1048576L)), fetch::ErrorKind::BodyTooLarge, "bomb").contains("accept_gzip"), "the limit is named")
+  let streamed = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, gzr("GET", base + "/gz/bomb", 1048576L), fn(b : Bytes) -> Result[Unit, String] {
+    let _ = streamed.fetch_add(b.length())
+    Ok(())
+  }), fetch::ErrorKind::BodyTooLarge, "streamed bomb")
+  check(streamed.load() <= 1048576, "streamed past the limit: " + streamed.load().to_string())
+  check(ok(fetch::send(w, gzr("GET", base + "/gz/bomb", 2097152L)), "bomb within its limit").body.length() == 2097152, "2 MiB within a 2 MiB limit")
+  // Range set first: refused at the call (a byte range cannot be decoded)
+  let rg = direct("GET", base + "/gz/range")
+  check(fetch::set_header(rg, "Range", "bytes=0-") is Ok(_), "set Range")
+  check(gz_err_kind(fetch::accept_gzip(rg, 1048576L)) == "invalid_request", "accept_gzip after Range")
+  // HEAD asks too (so a second call is seen), and a method changed to GET
+  // afterwards decodes
+  let hd = gzr("HEAD", base + "/gz/hello", 1048576L)
+  check(gz_err_kind(fetch::accept_gzip(hd, 2L)) == "invalid_request", "accept_gzip twice on HEAD")
+  hd.method = "GET"
+  check(fetch::text(ok(fetch::send(w, hd), "HEAD turned GET")) == hello, "HEAD turned GET decodes")
+  let he = gzr("HEAD", base + "/gz/echo", 1048576L)
+  he.method = "GET"
+  check(fetch::text(ok(fetch::send(w, he), "HEAD turned GET echo")) == "ae=gzip", "HEAD asks for gzip")
+  // max_body_bytes = 0 and an unknown length: the coding is the reason given
+  for p in ["/gz/close-25", "/gz/chunked-25"] {
+    let z = direct("GET", base + p)
+    z.max_body_bytes = 0L
+    let m = fails(fetch::send(w, z), fetch::ErrorKind::Protocol, "max_body_bytes = 0 " + p)
+    check(m.contains("accept_gzip"), p + ": the message gives the way out: " + m)
+  }
+  // Content-Encoding fields with no coding name: not encoded
+  for p in ["/gz/ce-empty1", "/gz/ce-empty2"] {
+    check(fetch::text(ok(get(w, base + p), "empty Content-Encoding " + p)) == "plain", p + ": passed")
+  }
+  let _ = fails(get(w, base + "/gz/ce-gzip-empty"), fetch::ErrorKind::Protocol, "gzip plus an empty field, request()")
+  let _ = fails(fetch::send(w, gzr("GET", base + "/gz/ce-gzip-empty", 1048576L)), fetch::ErrorKind::Protocol, "gzip plus an empty field, accept_gzip")
+  // the header decides only whether a call is refused: removed, a new call
+  // replaces the decoder (its max); removed and not called again, the
+  // decoder stays and a gzip answer is still decoded
+  let again = gzr("GET", base + "/gz/hello", 1L)
+  fetch::headers_remove(again.headers, "Accept-Encoding")
+  check(fetch::accept_gzip(again, 1048576L) is Ok(_), "a call after the header was removed")
+  check(fetch::text(ok(fetch::send(w, again), "the new max")) == hello, "the second call's max holds")
+  let bare = gzr("GET", base + "/gz/echo", 1048576L)
+  fetch::headers_remove(bare.headers, "Accept-Encoding")
+  check(fetch::text(ok(fetch::send(w, bare), "header removed")) == "ae=", "no Accept-Encoding sent")
+  let bare2 = gzr("GET", base + "/gz/hello", 1048576L)
+  fetch::headers_remove(bare2.headers, "Accept-Encoding")
+  check(fetch::text(ok(fetch::send(w, bare2), "header removed, gzip answer")) == hello, "still decoded")
+  // send_stream hands over the decoded bytes: every piece non-empty and at
+  // most 64 KiB, together equal to the plain text
+  for p in ["/gz/hello", "/gz/chunked", "/gz/bomb", "/gz/bomb-chunked"] {
+    let want = if p.starts_with("/gz/bomb") { 2097152 } else { hello.length() }
+    let total = AtomicInt::new(0)
+    let bad_piece = AtomicInt::new(0)
+    let mismatch = AtomicInt::new(0)
+    let r = ok(fetch::send_stream(w, gzr("GET", base + p, 4194304L), fn(b : Bytes) -> Result[Unit, String] {
+      if b.length() == 0 || b.length() > 65536 {
+        let _ = bad_piece.fetch_add(1)
+      }
+      let at = total.load()
+      let mut k = 0
+      while k < b.length() {
+        let want_byte = if want == 2097152 { 0 } else { hello.code_unit_at(at + k) }
+        if b[k].to_int() != want_byte {
+          let _ = mismatch.fetch_add(1)
+        }
+        k = k + 1
+      }
+      let _ = total.fetch_add(b.length())
+      Ok(())
+    }), "send_stream " + p)
+    check(total.load() == want && bad_piece.load() == 0 && mismatch.load() == 0 && r.status == 200, "send_stream " + p + ": " + total.load().to_string() + " bytes, " + bad_piece.load().to_string() + " bad pieces, " + mismatch.load().to_string() + " wrong bytes")
+  }
+  // the bytes received count against max_body_bytes even when nothing
+  // decodes yet: a long FNAME (chunked), empty stored blocks (until close),
+  // empty members (chunked)
+  for p in ["/gz/long-fname", "/gz/empty-blocks", "/gz/empty-members"] {
+    let r = gzr("GET", base + p, 1048576L)
+    r.max_body_bytes = 1024L
+    let _ = fails(fetch::send(w, r), fetch::ErrorKind::BodyTooLarge, "no output, still limited: " + p)
+  }
+  // call orders: each ends in the right body or a loud error
+  let pre = direct("GET", base + "/gz/hello")
+  check(fetch::set_header(pre, "Accept-Encoding", "br") is Ok(_), "set Accept-Encoding")
+  check(gz_err_kind(fetch::accept_gzip(pre, 1048576L)) == "invalid_request", "accept_gzip after an Accept-Encoding header")
+  check(gz_err_kind(fetch::accept_gzip(direct("GET", base + "/gz/hello"), -1L)) == "invalid_request", "negative max")
+  let after = gzr("GET", base + "/gz/br", 1048576L)
+  check(fetch::set_header(after, "Accept-Encoding", "br") is Ok(_), "Accept-Encoding after accept_gzip")
+  let _ = fails(fetch::send(w, after), fetch::ErrorKind::Protocol, "br after accept_gzip then Accept-Encoding: br")
+  let late_range = gzr("GET", base + "/gz/range", 1048576L)
+  check(fetch::set_header(late_range, "Range", "bytes=0-") is Ok(_), "Range after accept_gzip")
+  let _ = fails(fetch::send(w, late_range), fetch::ErrorKind::Protocol, "gzip 206 after a late Range")
+  let twice = gzr("GET", base + "/gz/hello", 1048576L)
+  check(gz_err_kind(fetch::accept_gzip(twice, 1048576L)) == "invalid_request", "accept_gzip twice")
+  check(fetch::text(ok(fetch::send(w, twice), "after a second accept_gzip")) == hello, "the first accept_gzip still holds")
+  check(fetch::text(ok(fetch::send(w, twice), "the same request again")) == hello, "a request sent twice decodes twice")
+  // a redirect to another origin: every hop asks for gzip; only the final
+  // response is decoded (the 302's body, labelled gzip, is not gzip)
+  let rd = ok(fetch::send(w, gzr("GET", base + "/gz/r302?to=" + base2 + "/gz/echo", 1048576L)), "cross-origin redirect")
+  check(rd.status == 200 && rd.redirects == 1 && fetch::text(rd) == "ae=gzip", "redirect: " + rd.status.to_string() + " " + fetch::text(rd))
+  // send_stream: a damaged stream may have handed over some of what decoded
+  // before the error (here the error comes in the same read, so nothing)
+  let early = AtomicInt::new(0)
+  let _ = fails(fetch::send_stream(w, gzr("GET", base + "/gz/bad-crc", 1048576L), fn(b : Bytes) -> Result[Unit, String] {
+    let _ = early.fetch_add(b.length())
+    Ok(())
+  }), fetch::ErrorKind::Protocol, "streamed bad CRC")
+  check(early.load() <= hello.length(), "pieces handed over before the error: " + early.load().to_string())
+  // download: the decoded file; progress in bytes as they came, total unknown
+  let bomb_file = dir + "/gz-bomb.bin"
+  let last = AtomicInt::new(0)
+  let back = AtomicInt::new(0)
+  let wire = gz_bomb().length()
+  let bd = ok(fetch::download(w, gzr("GET", base + "/gz/bomb", 4194304L), bomb_file, fn(got : Int64, t : Int64) -> Unit {
+    if got <= 0L || got.to_int() < last.load() || got.to_int() > wire || t != -1L {
+      let _ = back.fetch_add(1)
+    }
+    last.store(got.to_int())
+  }), "download a 2 MiB gzip body")
+  check(back.load() == 0 && bd.received == wire.to_int64() && fs_size(w, bomb_file) == 2097152L, "decoded download: progress in order, " + fs_size(w, bomb_file).to_string() + " bytes")
+  let file = dir + "/gz-ok.txt"
+  let totals = AtomicInt::new(0)
+  let dl = ok(fetch::download(w, gzr("GET", base + "/gz/hello", 1048576L), file, fn(got : Int64, t : Int64) -> Unit {
+    check(t == -1L && got <= g.length().to_int64(), "progress " + got.to_string() + "/" + t.to_string())
+    let _ = totals.fetch_add(1)
+  }), "download decoded")
+  check(fs_read(w, file) == Ok(hello) && dl.received == g.length().to_int64() && totals.load() >= 1, "downloaded file")
+  let bad = dir + "/gz-bad.txt"
+  let _ = fails(fetch::download(w, gzr("GET", base + "/gz/bad-crc", 1048576L), bad, fn(_g : Int64, _t : Int64) -> Unit { () }), fetch::ErrorKind::Protocol, "download bad CRC")
+  check(!fs_exists(w, bad), "a failed download left its target")
+  let left = fs_list_dir(w, dir)
+  let mut i = 0
+  while i < left.length() {
+    check(!left[i].ends_with(".part"), "temporary file left behind: " + left[i])
+    i = i + 1
+  }
+}
+
+/// A request through `direct` with `accept_gzip(req, max)`.
+fn gzr(method : String, url : String, max : Int64) -> fetch::Request {
+  let r = direct(method, url)
+  check(fetch::accept_gzip(r, max) is Ok(_), "accept_gzip on " + url)
+  r
+}
+
+/// The kind name of an `accept_gzip` result (`ok` for `Ok`).
+fn gz_err_kind(r : Result[Unit, fetch::FetchError]) -> String {
+  match r {
+    Ok(_) => "ok"
+    Err(e) => fetch::kind_name(e.kind)
+  }
 }
 
 fn streaming(w : World, base : String, dir : String) -> Unit {
@@ -1180,6 +1579,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     proxies(w, base, pp, tls_port, hits)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
+    encodings(w, base, base2, dir)
     binary_bodies(w, base, dir)
     secrets_stay_hidden(w, base)
     io_mixed(w, dir, base)

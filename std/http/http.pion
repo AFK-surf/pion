@@ -1452,15 +1452,32 @@ pub fn is_token(s : String) -> Bool {
   true
 }
 
+/// True when `s` holds a control byte other than HTAB (0x00-0x08,
+/// 0x0A-0x1F, 0x7F): invalid in a field value and in a reason phrase
+/// (RFC 9110 §5.5, RFC 9112 §4).
+fn has_ctl(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if (c < 32 && c != 9) || c == 127 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
 /// Parses a response head (status line and header lines, without the blank
-/// line that ends it) strictly: `HTTP/1.x` followed by a 3-digit status,
-/// `token ":" value` header lines, no whitespace before the colon, no obsolete
-/// line folding and no NUL or bare CR in values.
+/// line that ends it) strictly: `HTTP/1.x` followed by a 3-digit status, a
+/// reason phrase and `token ":" value` header lines without the bytes
+/// 0x00-0x1F (HTAB excepted) and 0x7F (bytes 0x80 and up pass, as obs-text),
+/// no whitespace before the colon and no obsolete line folding. Its error
+/// messages repeat none of the peer's bytes but a valid header name.
 pub fn parse_response_head(head : String) -> Result[ResponseHead, String] {
   let lines = split_head_lines(head)
   let status_line = lines[0]
   if !(status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) {
-    return Err("malformed status line `" + status_line + "`")
+    return Err("malformed status line")
   }
   let version = status_line.slice(0, 8)
   let after = status_line.slice(9, status_line.length())
@@ -1472,9 +1489,12 @@ pub fn parse_response_head(head : String) -> Result[ResponseHead, String] {
     if code_s.length() == 3 && n >= 100 {
       n
     } else {
-      return Err("invalid status code `" + code_s + "`")
+      return Err("invalid status code")
     }
-    None => return Err("invalid status code `" + code_s + "`")
+    None => return Err("invalid status code")
+  }
+  if has_ctl(text) {
+    return Err("invalid byte in the reason phrase")
   }
   let names : Array[String] = []
   let values : Array[String] = []
@@ -1490,20 +1510,15 @@ pub fn parse_response_head(head : String) -> Result[ResponseHead, String] {
     }
     let colon = ln.index_of(":")
     if colon <= 0 {
-      return Err("malformed header line " + i.to_string() + ": `" + ln + "`")
+      return Err("malformed header line " + i.to_string())
     }
     let name = ln.slice(0, colon)
     if !is_token(name) {
-      return Err("invalid header name `" + name + "`")
+      return Err("invalid header name at line " + i.to_string())
     }
     let value = trim_ows(ln.slice(colon + 1, ln.length()))
-    let mut j = 0
-    while j < value.length() {
-      let c = value.code_unit_at(j)
-      if c == 0 || c == 13 || c == 10 {
-        return Err("invalid byte in header `" + name + "`")
-      }
-      j = j + 1
+    if has_ctl(value) {
+      return Err("invalid byte in header `" + name + "`")
     }
     names.push(name)
     values.push(value)
