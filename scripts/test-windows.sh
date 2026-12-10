@@ -974,13 +974,30 @@ echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall 
 MSVCEOF
 
 seg_mark "[5/5] start the background steps"
-# Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net).
+# Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net;
+# std/proc runs in the background step below).
 STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
-# std/proc's child_communicate stress loop: 10 rounds on its own branch only.
-case "${GITHUB_HEAD_REF:-}" in feat/test-world) PION_PROC_STRESS="${PION_PROC_STRESS:-10}"; export PION_PROC_STRESS ;; esac
+# Stress knobs (std/proc's child_communicate loop among them): scripts/e2e-stress-env.sh.
+. "$ROOT_DIR/scripts/e2e-stress-env.sh"
+pion_e2e_stress_env
 # One stderr line per std/proc child_communicate test with its wall time: this
 # job's 3-minute budget is watched, and these cmd.exe cases are its slow ones.
 PION_PROC_TEST_TIMING=1; export PION_PROC_TEST_TIMING
+# std/proc's unit tests mostly wait on cmd.exe children (timeouts, deadlines,
+# process trees), not on the CPU: a background step beside the other packages'.
+# Margin: on the std-proc pull request that added it (stress knobs on) it ran
+# +14.7 s .. +71.5 s and ended 12 s before the last background step was
+# joined (+83.8 s). Its slowest case is the CPU-bound cmd.exe echo flood of
+# "child_communicate C layer: huge max_bytes, and a busy stream does not
+# starve a finished one" (1.0 s alone in the foreground, 14.1 s here while it
+# shares the CPUs with the other packages' tests): watch it in
+# `[BG_TIME] std/proc unit tests` and the PION_PROC_TEST_TIMING lines.
+bg_task proc_unit "std/proc unit tests" sh -euc '
+  J="$("$1" test --json "$2/std/proc")"
+  echo "pionc_win test --json std/proc -> $J"
+  printf "%s" "$J" | grep -q "\"ok\":true"
+  printf "%s" "$J" | grep -q "\"failed\":0"
+' sh "$PIONC" "$ROOT_DIR"
 for TPKG in examples/text_stats $STD_UNIT; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"

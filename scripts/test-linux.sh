@@ -50,8 +50,9 @@ if [ "${1:-}" = "--group" ]; then
       # `as` via ORIG_PATH. stdin
       # is /dev/null (std/term's tests must not see a terminal).
       STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-linux)
-      # std/proc's child_communicate stress loop: 10 rounds on its own branch only.
-      case "${GITHUB_HEAD_REF:-}" in feat/test-world) PION_PROC_STRESS="${PION_PROC_STRESS:-10}"; export PION_PROC_STRESS ;; esac
+      # Stress knobs (std/proc's child_communicate loop among them): scripts/e2e-stress-env.sh.
+      . "$ROOT_DIR/scripts/e2e-stress-env.sh"
+      pion_e2e_stress_env
       # A package needs the real `as` when it or any std package it depends on
       # (through `path = "../<pkg>"`, transitively) has C glue.
       std_needs_as() {

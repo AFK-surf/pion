@@ -5,10 +5,24 @@
 ///| `PION_TEST_BIN`) through `std/proc` with argv, environment, cwd, stdin
 ///| bytes and a deadline; asserts on its exit code, stdout and stderr with
 ///| line diffs; compares output against snapshot files; and hands out
-///| per-test temporary directories.
+///| per-test temporary directories. `Cmd::background` starts a command that
+///| keeps running (a server): read its stdout line by line until it is ready,
+///| signal it, then `wait` for its `Output`.
+///|
+///| Time in snapshots: pin the child's zone with `.env("TZ", "UTC")` (POSIX)
+///| and redact what still varies, e.g.
+///| `Redaction::Pattern("[0-9]{2}:[0-9]{2}:[0-9]{2}", "[time]")`; on Windows
+///| the zone may come from the system settings whatever `TZ` says, so a
+///| snapshot that must also match there redacts its dates and times.
 import "fs"
+import "ioerr"
 import "proc"
 import "regex"
+
+/// `e` with `prefix` put before its message (kind and code unchanged).
+fn context(prefix : String, e : ioerr::IoError) -> ioerr::IoError {
+  ioerr::with_code(e.kind, e.code, prefix + e.message)
+}
 
 /// Default deadline of `Cmd::output`: 60 s.
 pub let DEFAULT_TIMEOUT_MS : Int = 60000
@@ -24,6 +38,9 @@ pub struct Cmd {
   mut cwd : String
   mut stdin : Bytes
   mut timeout_ms : Int
+  /// How messages show the program: the package name for `bin` /
+  /// `bin_of` (their path is a long cache path), else `""` (`argv[0]`).
+  mut shown : String
 }
 
 /// What a finished (or timed-out) command produced. `code` is the exit
@@ -37,6 +54,10 @@ pub struct Output {
   pub stdout : Bytes
   pub stderr : Bytes
   pub argv : Array[String]
+  /// `argv` as messages show it (`Cmd::shown` in place of `argv[0]`).
+  shown : Array[String]
+  /// Assertions run on this output so far (a failure names its number).
+  mut checks : Int
 }
 
 /// A rewrite applied to text before a snapshot comparison (and before it is
@@ -111,17 +132,69 @@ pub fn cmd(program : String) -> Cmd {
     cwd: "",
     stdin: Bytes::new(0),
     timeout_ms: DEFAULT_TIMEOUT_MS,
+    shown: "",
   }
 }
 
-/// A command for this package's own executable (`test_bin_path`).
+/// A command for this package's own executable (`test_bin_path`). Failure
+/// messages show it by the executable's name (the package name), not by its
+/// path in the build cache.
 pub fn bin(w : World) -> Cmd {
-  cmd(test_bin_path(w))
+  let path = test_bin_path(w)
+  let c = cmd(path)
+  c.shown = bin_name(path)
+  c
 }
 
-/// A command for package `pkg`'s executable (`test_bin_path_of`).
+/// A command for package `pkg`'s executable (`test_bin_path_of`), shown as
+/// `pkg` in failure messages.
 pub fn bin_of(w : World, pkg : String) -> Cmd {
-  cmd(test_bin_path_of(w, pkg))
+  let c = cmd(test_bin_path_of(w, pkg))
+  c.shown = pkg
+  c
+}
+
+/// The file name of a built executable without `.exe` and without the
+/// `_<16 hex>` content suffix the build cache adds (`mytool_f7463ac1cc255881`
+/// -> `mytool`).
+fn bin_name(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 {
+    let c = path.code_unit_at(i)
+    if c == 47 || c == 92 {
+      break
+    }
+    i = i - 1
+  }
+  let mut name = path.view(i + 1, path.length()).to_string()
+  if name.ends_with(".exe") {
+    name = name.view(0, name.length() - 4).to_string()
+  }
+  let n = name.length()
+  if n > 17 && name.code_unit_at(n - 17) == 95 {
+    let mut hex = true
+    let mut k = n - 16
+    while k < n {
+      let c = name.code_unit_at(k)
+      if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+        hex = false
+      }
+      k = k + 1
+    }
+    if hex {
+      name = name.view(0, n - 17).to_string()
+    }
+  }
+  name
+}
+
+/// `argv` with `shown` in place of the program when set.
+fn shown_argv(argv : Array[String], shown : String) -> Array[String] {
+  let out = argv.copy()
+  if shown.length() > 0 && out.length() > 0 {
+    out[0] = shown
+  }
+  out
 }
 
 // ---- builder -----------------------------------------------------------------
@@ -212,44 +285,40 @@ fn spawn_opts(c : Cmd) -> proc::SpawnOptions {
 /// pipe never deadlocks and silence on one stream costs nothing), all under
 /// one deadline that also bounds waiting for the exit; at the deadline the
 /// child's process tree is killed.
-pub fn Cmd::run(self : Cmd, w : World) -> Result[Output, String] {
+pub fn Cmd::run(self : Cmd, w : World) -> Result[Output, ioerr::IoError] {
   let argv = self.argv.copy()
   let child = match proc::child_spawn(w, argv, spawn_opts(self)) {
     Ok(ch) => ch
-    Err(e) => return Err("cmdtest: cannot start `" + argv[0] + "`: " + e)
+    Err(e) => return Err(context("cmdtest: cannot start `" + argv[0] + "`: ", e))
   }
-  let deadline = clock_now_ms(w) + self.timeout_ms.to_int64()
+  let deadline = proc::deadline_after(w, self.timeout_ms)
   let comm = match proc::child_communicate(w, child, self.stdin, self.timeout_ms) {
     Ok(c) => c
     Err(e) => {
       let _ = proc::child_kill_tree(w, child)
       let _ = proc::child_wait(w, child)
       proc::child_close(w, child)
-      return Err("cmdtest: talking to `" + argv[0] + "` failed: " + e)
+      return Err(context("cmdtest: talking to `" + argv[0] + "` failed: ", e))
     }
   }
   let mut timed_out = comm.timed_out
-  let mut failure = ""
   // Both pipes are closed; a child may still run (it closed its stdio or
-  // handed it to a grandchild): wait for it under the same deadline.
-  let nap : Channel[Int] = Channel::new(1)
+  // handed it to a grandchild): wait for it under the same deadline (the
+  // kernel's exit notification, no polling).
   let mut exited : Option[proc::ExitStatus] = None
-  while !timed_out && failure == "" {
-    match proc::child_try_wait(w, child) {
-      Ok(Some(st0)) => {
-        exited = Some(st0)
-        break
+  if !timed_out {
+    match proc::child_wait_until(w, child, deadline) {
+      Ok(Some(st0)) => exited = Some(st0)
+      Ok(None) => timed_out = true
+      Err(e) => {
+        let _ = proc::child_kill_tree(w, child)
+        let _ = proc::child_wait(w, child)
+        proc::child_close(w, child)
+        return Err(context("cmdtest: waiting for `" + argv[0] + "` failed: ", e))
       }
-      Ok(None) => ()
-      Err(e) => failure = e
-    }
-    if failure == "" && clock_now_ms(w) >= deadline {
-      timed_out = true
-    } else if failure == "" {
-      let _ = nap.recv_timeout(5L)
     }
   }
-  if timed_out || failure != "" {
+  if timed_out {
     let _ = proc::child_kill_tree(w, child)
   }
   let st = match exited {
@@ -257,13 +326,10 @@ pub fn Cmd::run(self : Cmd, w : World) -> Result[Output, String] {
     None => proc::child_wait(w, child)
   }
   proc::child_close(w, child)
-  if failure != "" {
-    return Err("cmdtest: waiting for `" + argv[0] + "` failed: " + failure)
-  }
   let (code, sig) = match st {
     Ok(proc::ExitStatus::Exited(c)) => (if timed_out { -1 } else { c }, 0)
     Ok(proc::ExitStatus::Signaled(s)) => (-1, s)
-    Err(e) => return Err("cmdtest: waiting for `" + argv[0] + "` failed: " + e)
+    Err(e) => return Err(context("cmdtest: waiting for `" + argv[0] + "` failed: ", e))
   }
   Ok(
     Output::{
@@ -273,6 +339,8 @@ pub fn Cmd::run(self : Cmd, w : World) -> Result[Output, String] {
       stdout: comm.stdout,
       stderr: comm.stderr,
       argv: argv,
+      shown: shown_argv(argv, self.shown),
+      checks: 0,
     },
   )
 }
@@ -281,8 +349,250 @@ pub fn Cmd::run(self : Cmd, w : World) -> Result[Output, String] {
 pub fn Cmd::output(self : Cmd, w : World) -> Output {
   match self.run(w) {
     Ok(o) => o
-    Err(e) => panic(e)
+    Err(e) => panic(e.message)
   }
+}
+
+// ---- running in the background ---------------------------------------------
+
+/// A command started with `Cmd::start` and still running: signal it, read
+/// its stdout line by line (e.g. until it says it is ready), then `wait` for
+/// its `Output`. The whole life is bounded by the command's deadline
+/// (`timeout_ms`, counted from `start`); the child leads its own process
+/// group, so `signal` and the deadline kill reach every process it started.
+pub struct Running {
+  child : proc::Child
+  /// The child's process ID.
+  pub pid : Int
+  argv : Array[String]
+  /// `argv` as messages show it.
+  shown : Array[String]
+  stdin : Bytes
+  deadline : Int64
+  /// stdout read by `read_line` and not yet returned as a line.
+  mut pending : Bytes
+  /// stdout already returned by `read_line` (it goes into `Output.stdout`).
+  out : StringBuilder
+  mut eof : Bool
+}
+
+/// Starts the command and returns at once (`Err` when it cannot be
+/// started): the same program, arguments, environment and directory as
+/// `run`. Its stdin (`Cmd::stdin`) is written by `Running::wait`; until then
+/// the child sees no input (use a command that does not need it first, or
+/// `write_stdin`).
+pub fn Cmd::start(self : Cmd, w : World) -> Result[Running, ioerr::IoError] {
+  let argv = self.argv.copy()
+  let opts = proc::SpawnOptions::{
+    ..spawn_opts(self),
+    stdin: proc::Stdio::Pipe,
+    stdout: proc::Stdio::Pipe,
+    stderr: proc::Stdio::Pipe,
+    new_process_group: true,
+  }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => return Err(context("cmdtest: cannot start `" + argv[0] + "`: ", e))
+  }
+  Ok(
+    Running::{
+      child: child,
+      pid: child.pid,
+      argv: argv,
+      shown: shown_argv(argv, self.shown),
+      stdin: self.stdin,
+      deadline: proc::deadline_after(w, self.timeout_ms),
+      pending: Bytes::new(0),
+      out: StringBuilder(),
+      eof: false,
+    },
+  )
+}
+
+/// `start`, failing the test when the program cannot be started.
+pub fn Cmd::background(self : Cmd, w : World) -> Running {
+  match self.start(w) {
+    Ok(r) => r
+    Err(e) => panic(e.message)
+  }
+}
+
+fn running_fail(r : Running, w : World, what : String) -> Unit {
+  let _ = proc::child_kill_tree(w, r.child)
+  let _ = proc::child_wait(w, r.child)
+  proc::child_close(w, r.child)
+  panic("cmdtest: `" + quote_argv(r.shown) + "`: " + what + "\n--- stdout so far ---\n" + r.out.to_string() + r.pending.to_string())
+}
+
+/// Sends signal `sig` to the running command's process group
+/// (`proc::child_signal_tree`; Windows: `SIGTERM` / `SIGKILL` end it,
+/// `SIGINT` is a Ctrl+Break). Fails the test when it cannot be sent.
+pub fn Running::signal(self : Running, w : World, sig : Int) -> Unit {
+  match proc::child_signal_tree(w, self.child, sig) {
+    Ok(_) => ()
+    Err(e) => running_fail(self, w, "cannot send signal " + sig.to_string() + ": " + e.message)
+  }
+}
+
+/// Writes `data` to the command's stdin now (blocking until the pipe took
+/// it). `Cmd::stdin` data is still written by `wait`.
+pub fn Running::write_stdin(self : Running, w : World, data : Bytes) -> Unit {
+  // A pipe write may take only part of `data` (POSIX: a short write past
+  // `PIPE_BUF`): write the rest until all of it is in.
+  let mut sent = 0
+  while sent < data.length() {
+    match proc::child_write_stdin(w, self.child, data.slice(sent, data.length())) {
+      Ok(n) =>
+      if n <= 0 {
+        running_fail(self, w, "writing stdin failed: the pipe took 0 of " + (data.length() - sent).to_string() + " bytes")
+        return
+      } else {
+        sent = sent + n
+      }
+      Err(e) => {
+        running_fail(self, w, "writing stdin failed: " + e.message)
+        return
+      }
+    }
+  }
+}
+
+/// The next line of the command's stdout (without its `\n` / `\r\n`),
+/// waiting for it up to the command's deadline; `None` at the end of
+/// stdout. Fails the test (killing the command) at the deadline.
+pub fn Running::read_line(self : Running, w : World) -> Option[String] {
+  while true {
+    let b = self.pending
+    let mut i = 0
+    while i < b.length() && b[i].to_int() != 10 {
+      i = i + 1
+    }
+    if i < b.length() {
+      let line = b.view(0, i).to_string()
+      self.out.write_string(b.view(0, i + 1).to_string())
+      self.pending = b.view(i + 1, b.length()).to_bytes()
+      return Some(if line.ends_with("\r") { line.view(0, line.length() - 1).to_string() } else { line })
+    }
+    if self.eof {
+      if b.length() == 0 {
+        return None
+      }
+      self.out.write_string(b.to_string())
+      self.pending = Bytes::new(0)
+      return Some(b.to_string())
+    }
+    let left = (self.deadline - proc::monotonic_ms(w)).to_int()
+    if self.deadline != proc::NO_DEADLINE && left <= 0 {
+      running_fail(self, w, "no complete stdout line before the deadline")
+      return None
+    }
+    match proc::child_read_stdout_timeout(w, self.child, 65536, if self.deadline == proc::NO_DEADLINE { -1 } else { left }) {
+      Ok(proc::ReadChunk::Data(d)) => self.pending = self.pending.to_imm().concat(d.to_imm()).to_bytes()
+      Ok(proc::ReadChunk::Eof) => self.eof = true
+      Ok(proc::ReadChunk::Timeout) => ()
+      Err(e) => {
+        running_fail(self, w, "reading stdout failed: " + e.message)
+        return None
+      }
+    }
+  }
+  None
+}
+
+/// Reads stdout lines until one contains `needle` and returns it (the
+/// "ready" line of a server, a prompt). Fails the test, showing what was
+/// read, at the end of stdout or at the deadline.
+pub fn Running::wait_for_line(self : Running, w : World, needle : String) -> String {
+  while true {
+    match self.read_line(w) {
+      Some(l) => if l.contains(needle) {
+        return l
+      }
+      None => {
+        running_fail(self, w, "stdout ended without a line containing " + show(needle))
+        return ""
+      }
+    }
+  }
+  ""
+}
+
+/// Writes the `Cmd::stdin` data, collects the rest of stdout (after what
+/// `read_line` returned) and stderr, and waits for the exit, all under the
+/// command's deadline (killing the process group there, as `run` does).
+/// `Output.stdout` holds the whole stream, lines already read included.
+pub fn Running::wait(self : Running, w : World) -> Output {
+  let left = if self.deadline == proc::NO_DEADLINE { -1 } else {
+    let l = (self.deadline - proc::monotonic_ms(w)).to_int()
+    if l > 0 { l } else { 0 }
+  }
+  let comm = match proc::child_communicate(w, self.child, self.stdin, left) {
+    Ok(c) => c
+    Err(e) => {
+      running_fail(self, w, "talking to it failed: " + e.message)
+      return run_never()
+    }
+  }
+  let mut timed_out = comm.timed_out
+  let mut exited : Option[proc::ExitStatus] = None
+  if !timed_out {
+    match proc::child_wait_until(w, self.child, self.deadline) {
+      Ok(Some(st)) => exited = Some(st)
+      Ok(None) => timed_out = true
+      Err(e) => {
+        running_fail(self, w, "waiting failed: " + e.message)
+        return run_never()
+      }
+    }
+  }
+  if timed_out {
+    let _ = proc::child_kill_tree(w, self.child)
+  }
+  let st = match exited {
+    Some(s1) => Ok(s1)
+    None => proc::child_wait(w, self.child)
+  }
+  proc::child_close(w, self.child)
+  let (code, sig) = match st {
+    Ok(proc::ExitStatus::Exited(c)) => (if timed_out { -1 } else { c }, 0)
+    Ok(proc::ExitStatus::Signaled(n)) => (-1, n)
+    Err(e) => panic("cmdtest: waiting for `" + quote_argv(self.shown) + "` failed: " + e.message)
+  }
+  let all = self.out.to_string().to_bytes().to_imm().concat(self.pending.to_imm()).concat(comm.stdout.to_imm()).to_bytes()
+  Output::{ code: code, signal: sig, timed_out: timed_out, stdout: all, stderr: comm.stderr, argv: self.argv, shown: self.shown, checks: 0 }
+}
+
+fn run_never() -> Output {
+  Output::{ code: -1, signal: 0, timed_out: false, stdout: Bytes::new(0), stderr: Bytes::new(0), argv: [], shown: [], checks: 0 }
+}
+
+/// Waits until `cond()` holds, checking it right away and then with a
+/// backoff from 1 ms to 50 ms, for at most `timeout_ms`; returns whether it
+/// held (a file a background command writes, a port that opens). For
+/// conditions with no event to wait on; prefer `Running::wait_for_line` /
+/// `Running::wait` when the command itself says it is ready or done.
+pub fn wait_until(w : World, timeout_ms : Int, cond : () -> Bool) -> Bool {
+  let deadline = proc::deadline_after(w, timeout_ms)
+  let nap : Channel[Int] = Channel::new(1)
+  let mut step = 1L
+  while true {
+    if cond() {
+      return true
+    }
+    let now = proc::monotonic_ms(w)
+    if deadline != proc::NO_DEADLINE && now >= deadline {
+      return false
+    }
+    let mut d = step
+    if deadline != proc::NO_DEADLINE && deadline - now < d {
+      d = deadline - now
+    }
+    let _ = nap.recv_timeout(d)
+    if step < 50L {
+      step = step * 2L
+    }
+  }
+  false
 }
 
 // ---- text helpers ------------------------------------------------------------
@@ -304,11 +614,8 @@ pub fn Output::stderr_text(self : Output) -> String {
 
 fn describe(o : Output) -> String {
   let sb = StringBuilder()
-  sb.write_string("command:")
-  for a in o.argv {
-    sb.write_string(" ")
-    sb.write_string(quote_arg(a))
-  }
+  sb.write_string("command: ")
+  sb.write_string(quote_argv(o.shown))
   sb.write_string("\nstatus:  ")
   sb.write_string(status_text(o))
   sb.write_string("\n--- stdout ---\n")
@@ -354,6 +661,18 @@ fn show(s : String) -> String {
 fn hex2(c : Int) -> String {
   let d = "0123456789abcdef"
   d.view(c / 16, c / 16 + 1).to_string() + d.view(c % 16, c % 16 + 1).to_string()
+}
+
+/// `argv` quoted for display, one shell word per argument (never run).
+fn quote_argv(argv : Array[String]) -> String {
+  let sb = StringBuilder()
+  for a in argv {
+    if sb.length() > 0 {
+      sb.write_string(" ")
+    }
+    sb.write_string(quote_arg(a))
+  }
+  sb.to_string()
 }
 
 /// `a` quoted for display only (never run through a shell).
@@ -524,11 +843,23 @@ fn first_difference(a : Array[String], b : Array[String]) -> String {
 // ---- assertions --------------------------------------------------------------
 
 fn fail(o : Output, what : String, detail : String) -> Unit {
-  panic("cmdtest: " + what + "\n" + detail + (if detail.ends_with("\n") || detail.length() == 0 { "" } else { "\n" }) + describe(o))
+  // Which assertion of the chain failed: the n-th one run on this output
+  // (`run(w).assert_success().assert_stdout_eq(..)`: #1, #2). The test
+  // name and source line come from `pionc test` / the panic location.
+  panic(
+    "cmdtest: assertion #" + o.checks.to_string() + " on `" + quote_argv(o.shown) + "` failed: " + what + "\n" + detail +
+    (if detail.ends_with("\n") || detail.length() == 0 { "" } else { "\n" }) + describe(o),
+  )
+}
+
+/// Counts an assertion on `o` (its number appears in a failure).
+fn checked(o : Output) -> Unit {
+  o.checks = o.checks + 1
 }
 
 /// The exit code is `code` (and the program was not killed).
 pub fn Output::assert_code(self : Output, code : Int) -> Output {
+  checked(self)
   if self.timed_out || self.signal != 0 || self.code != code {
     fail(self, "expected exit code " + code.to_string() + ", got " + status_text(self), "")
   }
@@ -543,6 +874,7 @@ pub fn Output::assert_success(self : Output) -> Output {
 /// Exited normally with a non-zero code (a timeout or signal is not a
 /// failure exit and fails this assertion).
 pub fn Output::assert_failure(self : Output) -> Output {
+  checked(self)
   if self.timed_out || self.signal != 0 || self.code == 0 {
     fail(self, "expected a non-zero exit code, got " + status_text(self), "")
   }
@@ -551,6 +883,7 @@ pub fn Output::assert_failure(self : Output) -> Output {
 
 /// stdout (newline-normalized) equals `want`; a line diff on failure.
 pub fn Output::assert_stdout_eq(self : Output, want : String) -> Output {
+  checked(self)
   let got = self.stdout_text()
   if got != want {
     fail(self, "stdout differs", diff_lines(want, got))
@@ -560,6 +893,7 @@ pub fn Output::assert_stdout_eq(self : Output, want : String) -> Output {
 
 /// stderr (newline-normalized) equals `want`; a line diff on failure.
 pub fn Output::assert_stderr_eq(self : Output, want : String) -> Output {
+  checked(self)
   let got = self.stderr_text()
   if got != want {
     fail(self, "stderr differs", diff_lines(want, got))
@@ -569,6 +903,7 @@ pub fn Output::assert_stderr_eq(self : Output, want : String) -> Output {
 
 /// stdout contains `needle`.
 pub fn Output::assert_stdout_contains(self : Output, needle : String) -> Output {
+  checked(self)
   if !self.stdout_text().contains(needle) {
     fail(self, "stdout does not contain " + show(needle), "")
   }
@@ -577,6 +912,7 @@ pub fn Output::assert_stdout_contains(self : Output, needle : String) -> Output 
 
 /// stderr contains `needle`.
 pub fn Output::assert_stderr_contains(self : Output, needle : String) -> Output {
+  checked(self)
   if !self.stderr_text().contains(needle) {
     fail(self, "stderr does not contain " + show(needle), "")
   }
@@ -592,6 +928,7 @@ fn must_regex(pattern : String) -> regex::Regex {
 
 /// stdout has a match of the `std/regex` pattern.
 pub fn Output::assert_stdout_matches(self : Output, pattern : String) -> Output {
+  checked(self)
   if !regex::is_match(must_regex(pattern), self.stdout_text()) {
     fail(self, "stdout does not match /" + pattern + "/", "")
   }
@@ -600,6 +937,7 @@ pub fn Output::assert_stdout_matches(self : Output, pattern : String) -> Output 
 
 /// stderr has a match of the `std/regex` pattern.
 pub fn Output::assert_stderr_matches(self : Output, pattern : String) -> Output {
+  checked(self)
   if !regex::is_match(must_regex(pattern), self.stderr_text()) {
     fail(self, "stderr does not match /" + pattern + "/", "")
   }
@@ -661,7 +999,9 @@ fn parent_dir(path : String) -> String {
 /// Compares `actual` (after `rules`, newlines normalized) with the snapshot
 /// file at `path`; with `update` it rewrites the file instead (temp file +
 /// rename). `Err` carries the failure message: a missing file (with how to
-/// create it) or a unified line diff.
+/// create it) or a unified line diff. Unlike `Cmd::run` / `Cmd::start` it
+/// stays `Result[_, String]`: a mismatch is a test outcome to show, not a
+/// system error with a kind.
 pub fn snapshot_check(w : World, path : String, actual : String, rules : Array[Redaction], update : Bool) -> Result[Unit, String] {
   if path.length() == 0 || path.contains("\0") {
     return Err("cmdtest: snapshot path must be non-empty and hold no NUL")

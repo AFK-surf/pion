@@ -43,8 +43,9 @@ if [ "${1:-}" = "--group" ]; then
     std_tests)
       # Every std/<pkg> (scripts/std-pkgs.sh holds the exclusions and why).
       STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-macos)
-      # std/proc's child_communicate stress loop: 10 rounds on its own branch only.
-      case "${GITHUB_HEAD_REF:-}" in feat/test-world) PION_PROC_STRESS="${PION_PROC_STRESS:-10}"; export PION_PROC_STRESS ;; esac
+      # Stress knobs (std/proc's child_communicate loop among them): scripts/e2e-stress-env.sh.
+      . "$ROOT_DIR/scripts/e2e-stress-env.sh"
+      pion_e2e_stress_env
       for TPKG in examples/text_stats $STD_UNIT; do
         if [ "$TPKG" = "examples/text_stats" ]; then
           TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")

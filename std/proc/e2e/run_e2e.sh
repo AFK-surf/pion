@@ -8,7 +8,11 @@ set -eu
 #    new_process_group, every child_spawn child leading its own process group
 #    (200 children, PION_PROC_E2E_STRESS=<n> for a stress run; see
 #    scripts/e2e-stress-env.sh), PID operations on exited / foreign PIDs,
-#    look_path.
+#    look_path; output (multi-MiB interleaved stdout / stderr, stdin written while
+#    reading, max_bytes, a timeout ending a process tree), signal
+#    dispositions and masks in children, a CLI exiting 127 / 126 / the
+#    child's status, child_wait_event (PION_PROC_E2E_REPEAT rounds of its
+#    exit / signal / timeout races, 1 unless set; see scripts/e2e-stress-env.sh).
 # 2. (POSIX) streaming Child + PtyChild + kill_tree + ASan/LSan + fd-leak
 #    conservation regression.
 PIONC="${1:-}"
@@ -33,6 +37,13 @@ CC_BIN="${CC:-cc}"
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# err_buf holds an ioerr record (kind, code, then the text): std/proc's Pion
+# side reads it only through take_err / take_msg, never as a C string.
+if grep -n 'cstr_to_str(err_buf' "$ROOT_DIR/std/proc/proc.pion"; then
+  echo "FAIL: std/proc reads an ioerr record as a C string (use take_err / take_msg)" >&2
+  exit 1
+fi
+
 APP_START=$(date +%s)
 APP="$TMP_DIR/proc_app_e2e.exe"
 "$PIONC" build -o "$APP" "$ROOT_DIR/std/proc/e2e/app"
@@ -53,7 +64,7 @@ case "$(uname -s)" in
   MINGW* | MSYS* | CYGWIN*) GROUPS_DONE="" ;;
   *) GROUPS_DONE=" $GROUPS_N child_spawn groups + setpgid failure," ;;
 esac
-echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group,$GROUPS_DONE pid_*, look_path) in $(( $(date +%s) - APP_START ))s"
+echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group,$GROUPS_DONE pid_*, look_path; output, signals in children, shell 127 / 126, child_wait_event races x${PION_PROC_E2E_REPEAT:-1}) in $(( $(date +%s) - APP_START ))s"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
@@ -93,7 +104,7 @@ fn drain_out(w : World, c : proc::Child) -> String {
       Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
       Ok(proc::ReadChunk::Eof) => break
       Ok(proc::ReadChunk::Timeout) => ()
-      Err(e) => panic("child_read_stdout: " + e)
+      Err(e) => panic("child_read_stdout: " + e.message)
     }
   }
   sb.to_string()
@@ -106,7 +117,7 @@ fn drain_pty(w : World, p : proc::PtyChild) -> String {
       Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
       Ok(proc::ReadChunk::Eof) => break
       Ok(proc::ReadChunk::Timeout) => ()
-      Err(e) => panic("pty_read: " + e)
+      Err(e) => panic("pty_read: " + e.message)
     }
   }
   sb.to_string()
@@ -116,12 +127,12 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   // 1. Streaming Child with stdin + stdout + stderr + Channel worker
   let c = match proc::child_spawn(w, ["/bin/sh", "-c", "cat; printf 'err_%d\n' 1 >&2"], proc::spawn_options()) {
     Ok(ch) => ch
-    Err(e) => panic("spawn failed: " + e)
+    Err(e) => panic("spawn failed: " + e.message)
   }
   let msg = "iter_" + iter.to_string() + "\n"
   match proc::child_write_stdin_str(w, c, msg) {
     Ok(_) => ()
-    Err(e) => panic("write_stdin: " + e)
+    Err(e) => panic("write_stdin: " + e.message)
   }
   proc::child_close_stdin(w, c)
   let ch : Channel[String] = Channel::new(8)
@@ -138,7 +149,7 @@ fn run_cycle(w : World, iter : Int) -> Unit {
             }
           Ok(proc::ReadChunk::Eof) => break
           Ok(proc::ReadChunk::Timeout) => ()
-          Err(e) => panic("read_stderr: " + e)
+          Err(e) => panic("read_stderr: " + e.message)
         }
       }
       if !err_seen {
@@ -162,7 +173,7 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   // 2. Child tree kill (grandchild cleanup)
   let ct = match proc::child_spawn(w, ["/bin/sh", "-c", "sleep 30 & echo rdy; wait"], proc::spawn_options()) {
     Ok(x) => x
-    Err(e) => panic("spawn tree: " + e)
+    Err(e) => panic("spawn tree: " + e.message)
   }
   let mut rdy = false
   let mut tries = 0
@@ -190,7 +201,7 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   // 3. PTY spawn + resize + write + clean EOF
   let p = match proc::pty_spawn(w, ["/bin/sh", "-c", "stty size; read ln; echo P:$ln; stty size"], 88, 26, proc::spawn_options()) {
     Ok(x) => x
-    Err(e) => panic("pty_spawn: " + e)
+    Err(e) => panic("pty_spawn: " + e.message)
   }
   let psb = StringBuilder()
   let mut pinit = false
@@ -213,11 +224,11 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   }
   match proc::pty_resize(w, p, 110, 35) {
     Ok(_) => ()
-    Err(e) => panic("pty_resize: " + e)
+    Err(e) => panic("pty_resize: " + e.message)
   }
   match proc::pty_write_str(w, p, "hi\n") {
     Ok(_) => ()
-    Err(e) => panic("pty_write_str: " + e)
+    Err(e) => panic("pty_write_str: " + e.message)
   }
   psb.write_string(drain_pty(w, p))
   let pout = psb.to_string()
@@ -229,18 +240,68 @@ fn run_cycle(w : World, iter : Int) -> Unit {
   proc::pty_close(w, p)
 }
 
+extern "C" fn c_unreaped() -> Int = "pion_proc_test_unreaped"
+
+// 4. Second-generation failure paths: every launch error, a size limit and a
+// timeout must leave no descriptor and no zombie behind.
+fn run_failures(w : World) -> Unit {
+  let gone = "/nonexistent/pion-proc-e2e-missing"
+  if proc::start(w, [gone], proc::spawn_options()) is Ok(_) {
+    panic("start of a missing program")
+  }
+  let bad_cwd = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: gone }
+  if proc::output(w, ["/bin/sh", "-c", "exit 0"], bad_cwd, proc::output_options()) is Ok(_) {
+    panic("output with a missing cwd")
+  }
+  if proc::start(w, ["/etc/hosts"], proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Pipe, stderr: proc::Stdio::Pipe }) is Ok(_) {
+    panic("start of a non-executable file")
+  }
+  if proc::spawn_detached(w, [gone], proc::spawn_options()) is Ok(_) {
+    panic("spawn_detached of a missing program")
+  }
+  if proc::exec_replace(w, [gone], proc::SpawnOptions::{ ..proc::spawn_options(), cwd: "/" }) is Ok(_) {
+    panic("exec_replace of a missing program")
+  }
+  let big = proc::OutputOptions::{ ..proc::output_options(), max_bytes: 1000 }
+  if proc::output(w, ["/bin/sh", "-c", "while :; do echo yyyyyyyyyyyyyyy; done"], proc::spawn_options(), big) is Ok(_) {
+    panic("output past max_bytes")
+  }
+  let slow = proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 100 }
+  // `exec`: without new_process_group only the child is killed, so a
+  // backgrounded grandchild would outlive the test.
+  if proc::output(w, ["/bin/sh", "-c", "exec sleep 30"], proc::spawn_options(), slow) is Ok(_) {
+    panic("output past its timeout")
+  }
+  let c = match proc::start(w, ["/bin/sh", "-c", "exec sleep 30"], proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("start sleeper: " + e.message)
+  }
+  if !(proc::child_wait_event(w, c, 10) is Ok(proc::WaitEvent::Timeout)) {
+    panic("child_wait_event timeout")
+  }
+  if !(proc::child_terminate(w, c, 1000) is Ok(_)) {
+    panic("child_terminate")
+  }
+  proc::child_close(w, c)
+}
+
 pub fn main(world : World) -> Int {
   // Warm up one cycle so any one-time OS/thread state is initialized
   run_cycle(world, 0)
+  run_failures(world)
   let fd_before = count_open_fds(world)
   let mut i = 1
   while i <= 6 {
     run_cycle(world, i)
+    run_failures(world)
     i = i + 1
   }
   let fd_after = count_open_fds(world)
   if fd_before > 0 && fd_after != fd_before {
     panic("fd leak detected: before=" + fd_before.to_string() + " after=" + fd_after.to_string())
+  }
+  if c_unreaped() != 0 {
+    panic("a child was left unreaped (zombie)")
   }
   io_println(world, "std_proc_e2e ok fds=" + fd_before.to_string() + "->" + fd_after.to_string())
   0

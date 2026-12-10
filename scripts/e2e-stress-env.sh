@@ -14,6 +14,10 @@
 #   PION_PROC_E2E_STRESS=<children>    std/proc: child_spawn children that
 #                                      must each lead their own process
 #                                      group (default 200)
+#   PION_PROC_E2E_REPEAT=<rounds>      std/proc: child_wait_event races
+#                                      (exit / signal / timeout; default 1)
+#   PION_PROC_STRESS=<rounds>          std/proc unit tests: child_communicate
+#                                      deadline stress (default 1)
 #
 # CI sets a knob only on a pull request whose branch name names the package
 # (GITHUB_HEAD_REF matching *std-os* / *std-term* / *std-proc*), so a flake
@@ -38,7 +42,21 @@ pion_e2e_stress_env() {
     *std-term*) PION_TERM_E2E_PW_REPEAT="${PION_TERM_E2E_PW_REPEAT:-40}" ;;
   esac
   case "${GITHUB_HEAD_REF:-}" in
-    *std-proc*) PION_PROC_E2E_STRESS="${PION_PROC_E2E_STRESS:-2000}" ;;
+    *std-proc*)
+      PION_PROC_E2E_STRESS="${PION_PROC_E2E_STRESS:-2000}"
+      # Windows: fewer rounds (every round spawns cmd.exe children), so the
+      # Windows job keeps at least 40 s under its 3-minute cap.
+      case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*)
+          PION_PROC_E2E_REPEAT="${PION_PROC_E2E_REPEAT:-10}"
+          PION_PROC_STRESS="${PION_PROC_STRESS:-3}"
+          ;;
+        *)
+          PION_PROC_E2E_REPEAT="${PION_PROC_E2E_REPEAT:-40}"
+          PION_PROC_STRESS="${PION_PROC_STRESS:-10}"
+          ;;
+      esac
+      ;;
   esac
   if [ -n "${PION_OS_E2E_STRESS:-}" ]; then
     export PION_OS_E2E_STRESS
@@ -47,6 +65,14 @@ pion_e2e_stress_env() {
   if [ -n "${PION_PROC_E2E_STRESS:-}" ]; then
     export PION_PROC_E2E_STRESS
     echo "e2e stress: PION_PROC_E2E_STRESS=$PION_PROC_E2E_STRESS"
+  fi
+  if [ -n "${PION_PROC_STRESS:-}" ]; then
+    export PION_PROC_STRESS
+    echo "e2e stress: PION_PROC_STRESS=$PION_PROC_STRESS"
+  fi
+  if [ -n "${PION_PROC_E2E_REPEAT:-}" ]; then
+    export PION_PROC_E2E_REPEAT
+    echo "e2e stress: PION_PROC_E2E_REPEAT=$PION_PROC_E2E_REPEAT"
   fi
   if [ -n "${PION_TERM_E2E_PW_REPEAT:-}" ]; then
     export PION_TERM_E2E_PW_REPEAT

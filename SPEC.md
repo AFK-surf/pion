@@ -2715,82 +2715,265 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   a failing `poll` / `select` closes that socket and moves to the next address, and a socket is only returned once `SO_ERROR` is clear and `getpeername` succeeds;
   the runtime `tcp_connect` (IPv4 literals and `localhost`, no deadline) is unchanged.
   Not available on Wasm32 (the C glue is native-only).
-- **`std/proc`**: streaming subprocess management (`Child`) and cross-platform pseudo-terminal (`PtyChild`) with `libpionrt.a` `+0 B` (platform C glue in `std/proc/csrc/proc_posix.c` for macOS/Linux/iOS/Android and `std/proc/csrc/proc_win.c` for Windows — kernel32 + CRT only — via `[link.<os>] c_sources`). Provides `SpawnOptions` (`cwd`, `env_set`, `env_unset`, `clear_env`, `new_process_group`, `stdin`, `stdout`, `stderr`;
-  build it with `spawn_options()` and the update syntax, e.g. `proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Null }`,
-  since fields keep being added and a literal naming every field is `E_TYPE_MISMATCH` once one is), `ReadChunk` (`Data(Bytes)` / `Timeout` / `Eof`), `ExitStatus` (`Exited(Int)` / `Signaled(Int)`),
-  `child_spawn` + independent piped `stdin`/`stdout`/`stderr` streaming & timeout reads, `child_try_wait`/`child_wait`,
-  `child_communicate(w, child, input : Bytes, timeout_ms) -> Result[Communicated, String]` (`Communicated { stdout : Bytes, stderr : Bytes, stdin_written : Int64, timed_out : Bool }`): writes `input` to a `child_spawn` child's stdin while reading its stdout and stderr in one multiplexed wait — POSIX `poll`,
-  writing at most `PIPE_BUF` bytes after each `POLLOUT` so a write never blocks;
-  Windows the same loop over overlapped handles — a `child_spawn` child's stdin is an overlapped named pipe on the parent side (the child sees an ordinary pipe;
-  `child_write_stdin` still blocks until written) — waiting with `WaitForMultipleObjects`;
-  every round starts at most one read or write per stream and checks the deadline, so no stream can starve another or outlive the deadline, and no helper thread is involved — until both outputs reach EOF and the input is fully written or the child closed its stdin (a broken pipe / `POLLHUP` is not an error: `stdin_written` < `input.length()` says how much the pipe took), or until `timeout_ms` passes (`< 0`: no limit;
-  `timed_out`, with the output received so far, returned at once — no wait outlives the deadline). On every return the child's stdin is closed;
-  stdout / stderr stay open (`child_read_*` reads later output;
-  a repeated call writes nothing and collects it) and the child is neither waited for nor signaled (after a timeout it keeps running until `child_kill_tree` / `child_wait`). `Err` (OS text, nothing returned) for a closed handle, a PTY child or a failing read;
-  an inherit-mode child has no pipes and returns at once with empty output, and on Windows a zero-byte write by the child to its stdout / stderr pipe reads as the end of that stream (as for `child_read_stdout` / `child_read_stderr`), process-tree cleanup (`child_terminate_tree`/`child_kill_tree` via POSIX `-pgid` and Windows Job Objects), inherit mode — `child_spawn_inherit(w, argv, opts) -> Result[Child, String]` and `exec_inherit(w, argv, opts) -> Result[ExitStatus, String]` (spawn + blocking wait + close) run the child on the caller's own `stdin`/`stdout`/`stderr` with no pipes (POSIX `fork` + `execve` without `dup2`;
+- **`std/proc`**: subprocesses — the unified `start` / `output` entry points, streaming `Child` management, waiting with timeouts and together with signals, PID operations — and a cross-platform pseudo-terminal (`PtyChild`) with `libpionrt.a` `+0 B` (platform C glue in `std/proc/csrc/proc_posix.c` for macOS/Linux/iOS/Android and `std/proc/csrc/proc_win.c` for Windows — kernel32 + CRT only — via `[link.<os>] c_sources`;
+  it depends on `std/ioerr` for its error type and on `std/os` for signals, which costs a program that uses neither `child_wait_event` nor `os` `+96 B`, measured on macOS ARM64 `--release`). Every fallible function fails with `ioerr::IoError` (§7 `std/ioerr`): the original `child_*` / `pty_*` / `exec_inherit` functions moved from `Result[_, String]` in one step, without wrappers, so code that uses an error as a `String` (`"spawn: " + e`) no longer compiles and reads `e.message`, while `?` into a `Result[_, String]` function keeps working through `ioerr`'s `#into`. Provides `SpawnOptions` (`cwd`, `env_set`, `env_unset`, `clear_env`, `new_process_group`, `stdin`, `stdout`, `stderr`;
+  its fields are immutable — an options value stays `Send` — so build it with `spawn_options()` and the update syntax, naming only what differs, e.g. `proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Null }`: assigning `opts.cwd = ...` does not compile and a literal naming every field is `E_TYPE_MISMATCH` once a field is added;
+  `env_set` is a `Map` filled with `opts.env_set.set(k, v)` on such a value;
+  `OutputOptions` works the same way from `output_options()`), `ReadChunk` (`Data(Bytes)` / `Timeout` / `Eof`), `ExitStatus` (`Exited(Int)` / `Signaled(Int)`), `child_spawn` + independent piped `stdin`/`stdout`/`stderr` streaming & timeout reads, `child_try_wait`/`child_wait`, process-tree cleanup (`child_terminate_tree`/`child_kill_tree` via POSIX `-pgid` and Windows Job Objects), inherit mode — `child_spawn_inherit(w, argv, opts) -> Result[Child, IoError]` and `exec_inherit(w, argv, opts) -> Result[ExitStatus, IoError]` (spawn + blocking wait + close) run the child on the caller's own `stdin`/`stdout`/`stderr` with no pipes (POSIX `fork` + `execve` without `dup2`;
   Windows inheritable duplicates of the three `GetStdHandle` handles whitelisted through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, `CREATE_NO_WINDOW` only when the caller has no console) with the same `PATH`/`PATHEXT` resolution, `.cmd`/`.bat` `cmd.exe /d /s /c` quoting, environment block and `cwd` as `child_spawn`;
   on POSIX the inherit child stays in the caller's process group (a terminal Ctrl+C reaches both, a foreground child may read the terminal) so `child_terminate_tree`/`child_kill_tree` signal its PID only, while on Windows it shares the caller's console (console Ctrl+C / Ctrl+Break reach both) inside a kill-on-close Job Object;
   an inherit `Child` reads `Eof` and rejects `child_write_stdin*`, and `pty_spawn`/`pty_read`/`pty_read_timeout`/`pty_write`/`pty_resize`/`pty_wait`/`pty_terminate_tree`/`pty_kill_tree`/`pty_close` (POSIX `posix_openpt` with Linux `EIO -> Eof` handling;
   Windows dynamic ConPTY + overlapped named pipes + `.cmd`/`.bat` quoting). All OS side-effect APIs take `World`.
-  - `Stdio` (`Inherit` / `Null` / `File(path)` / `Append(path)`) for `SpawnOptions.stdin` / `stdout` / `stderr` (default `Inherit`): `Null` is `/dev/null` / `NUL`;
+  - `Stdio` (`Inherit` / `Null` / `File(path)` / `Append(path)` / `Pipe`) for `SpawnOptions.stdin` / `stdout` / `stderr` (default `Inherit`): `Null` is `/dev/null` / `NUL`;
+    `Pipe` connects the stream to this process (`start` / `output` only — POSIX a close-on-exec `pipe` moved above fd 2, Windows an overlapped named pipe for each stream — the child sees an ordinary pipe —, our ends not inheritable;
+    `child_spawn_inherit`, `exec_inherit`, `exec_replace` and `spawn_detached` return `InvalidInput` for it, since nothing would read or write it);
     `File` opens stdin for reading and creates / truncates stdout and stderr;
     `Append` creates or appends (POSIX `O_APPEND`, Windows `FILE_APPEND_DATA`;
     on stdin it reads like `File`). Targets are opened by the parent before the child exists (POSIX `O_CLOEXEC`, moved to a descriptor `>= 3` when the caller had closed a standard stream so that the child's `dup2` onto 0 / 1 / 2 never overwrites another target — pipes get the same treatment — then `dup2` in the child;
     Windows inheritable handles whitelisted through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), so a missing stdin file, an empty path, a path holding NUL or an unopenable target is an `Err` naming the stream and no process starts.
     A `cwd` holding NUL is an `Err` for every spawn function (never a silently truncated path);
-    Windows converts `cwd` and redirect paths with the strict UTF-8 → UTF-16 conversion (`Err` on invalid UTF-8). Honored by `child_spawn_inherit`, `exec_inherit`, `exec_replace` and `spawn_detached`;
-    `child_spawn` (pipes) and `pty_spawn` return `Err` when any stream is not `Inherit`. `new_process_group`: POSIX `setpgid(0, 0)` in the child, before `execve`, for inherit-mode children (a failure is the spawn's `Err`;
-    `exec_replace` likewise returns `Err` with everything undone), after which `child_terminate_tree` / `child_kill_tree` signal that group instead of the PID;
+    Windows converts `cwd` and redirect paths with the strict UTF-8 → UTF-16 conversion (`Err` on invalid UTF-8). Honored by `start`, `output` (for the streams it does not capture), `child_spawn_inherit`, `exec_inherit`, `exec_replace` and `spawn_detached`;
+    `child_spawn` (pipes) and `pty_spawn` return `Err` when any stream is not `Inherit`. `new_process_group`: POSIX `setpgid(0, 0)` in the child only, before `execve` (a parent-side `setpgid(pid, pid)` racing it can fail on macOS and leave the child in the caller's group;
+    the parent returns only after the exec or the failure record, so the group holds by then, and a failing `setpgid` is a launch `Err` naming the step) for inherit-mode, `start` and `child_spawn` children, after which `child_terminate_tree` / `child_kill_tree` / `child_signal_tree` signal that group instead of the PID;
+    such a child is not in the terminal's foreground group, so a terminal Ctrl+C no longer reaches it and a read from the terminal stops it with `SIGTTIN` — run an interactive program without `new_process_group` (Ctrl+C reaches it directly) and bound it with `child_wait_event` + `child_signal_tree` instead;
     Windows `CREATE_NEW_PROCESS_GROUP` (console Ctrl+C no longer reaches the child;
     Ctrl+Break still does). `child_spawn` children and PTY children always lead their own group / session on POSIX: the child itself calls `setpgid(0, 0)` / `setsid()` (PTY: and takes the terminal as its controlling terminal) before `execve`, the parent never also calls `setpgid(pid, pid)` (the two calls race: macOS answers one of them `EPERM` and can leave the exec'd child in the caller's group), and the spawn call returns only after the child's `execve`, so the group exists whenever it returns `Ok`;
-    if the child cannot make it, the spawn returns `Err` (`spawn failed: ...`;
-    `pty_spawn failed: ...` for a PTY child) and no process runs.
+    if the child cannot make it, the spawn returns `Err` (`spawn failed: setpgid: ...`;
+    `pty_spawn failed: opening the pty: ...` for a PTY child) and no process runs.
+    `exec_replace` with `new_process_group` likewise returns `Err` (`exec failed: setpgid: ...`) with everything undone.
     Windows `std/proc` Job Objects carry `JOB_OBJECT_LIMIT_BREAKAWAY_OK` next to `KILL_ON_JOB_CLOSE` (never `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`), so a descendant may leave the job only by asking for `CREATE_BREAKAWAY_FROM_JOB` explicitly (`spawn_detached`);
     the cost is that `child_terminate_tree` / `child_kill_tree` and the job's kill-on-close at handle close or parent exit no longer reach such a descendant, while every descendant that did not ask (e.g. a grandchild started by a shell) still ends with the tree.
-  - Signals in children (POSIX): `child_spawn`, `child_spawn_inherit`, `exec_inherit`, `exec_replace` and `spawn_detached` children keep the caller's ignored signals (a background job started with `SIGINT` / `SIGQUIT` ignored stays so — POSIX shell semantics);
+  - Signals in children (POSIX): every launch (`start`, `output`, `child_spawn`, `child_spawn_inherit`, `exec_inherit`, `pty_spawn`, `spawn_detached`) blocks all signals in the calling thread around `fork` (`pthread_sigmask`, restored before the call returns, so the caller's mask is unchanged), and the child, before `execve`, resets every caught signal to `SIG_DFL` (as glibc `posix_spawn` and Rust do): a signal arriving between `fork` and `execve` can never run a handler of the parent's (e.g. `std/os` writing its self-pipe) in the child.
+    Then the child restores the caller's mask (`spawn_detached`: an empty mask). Children keep the caller's ignored signals (a background job started with `SIGINT` / `SIGQUIT` ignored stays so — POSIX shell semantics);
     `pty_spawn` children start a new terminal session with `SIGINT` and `SIGQUIT` reset to `SIG_DFL` (as tmux / expect do), so Ctrl+C on the PTY reaches the program even when the caller runs with them ignored.
-    Every child gets `SIGPIPE` back at `SIG_DFL`.
-  - `exec_replace(w, argv, opts) -> Result[Unit, String]`: replaces this process (Rust `CommandExt::exec`, Go `syscall.Exec`) and never returns on success;
+    Every child gets `SIGPIPE` back at `SIG_DFL`. `exec_replace` replaces this process: `execve` itself resets caught handlers and keeps the mask.
+  - Launch errors (every launching entry point). A step that fails in the child after `fork` (`dup2` of a stream, `chdir`, `execve`, `setsid`, opening the PTY) sends `{step, errno}` back over a close-on-exec pipe;
+    the parent reaps the child and names the step in the message (`spawn failed: chdir /x: No such file or directory`, `spawn failed: exec /bin/x: Permission denied`). Kinds: `NotFound` — the program does not exist, is in no `PATH` directory (directories in `PATH` named like it are skipped, as bash and Go do), `PATH` is empty, or the `cwd` does not exist;
+    `PermissionDenied` — the file has no execute permission (`EACCES`;
+    also when `PATH` holds only a non-executable file of that name, which a shell reports as 126);
+    `IsADirectory` — the program is a directory (`execve`'s `EACCES` refined with `stat`;
+    Windows: a directory named with a separator);
+    `InvalidData` — not an executable format (`ENOEXEC`;
+    Windows `ERROR_BAD_EXE_FORMAT` and friends) or a `#!` interpreter / program loader that does not exist (`execve`'s `ENOENT` on a file that exists;
+    a shell says "bad interpreter", 126);
+    `NotADirectory` — the `cwd` (or a path component) is a file (Windows checks the `cwd` with `GetFileAttributesW` before `CreateProcessW`, which answers `ERROR_DIRECTORY` for both cases);
+    `InvalidInput` — an empty `argv`, a NUL in an argument, the `cwd`, a `Stdio` path, an environment key or value, an empty environment key or one holding `=`, or `Stdio::Pipe` where it does not apply.
+    **Behavior change for the original entry points:** `child_spawn`, `child_spawn_inherit`, `exec_inherit` and `pty_spawn` now refuse an argument or environment entry holding NUL (and a key that is empty or holds `=`) instead of passing it cut at the NUL (`["rm", "a\0 -rf"]` ran `rm a`);
+    no process starts.
+    `exit_code_for_spawn_error(e) -> Int` maps a launch error to the shell's convention: `127` for `NotFound`, `126` for everything else.
+    The matrix (`std/proc/start_test.pion` "matrix: launch error kinds for every entry point";
+    NF `NotFound`, PD `PermissionDenied`, ID `IsADirectory`, IV `InvalidData`, ND `NotADirectory`, II `InvalidInput`, — not applicable):
+
+    | situation | `start` | `output` | `exec_replace` | `spawn_detached` | `look_path` |
+    | --- | --- | --- | --- | --- | --- |
+    | program missing (path or `PATH` name) | NF | NF | NF | NF | NF |
+    | no execute bit (POSIX) | PD | PD | PD | PD | PD |
+    | only a non-executable file in `PATH` (POSIX) | PD | PD | PD | PD | PD |
+    | a directory | ID | ID | ID | ID | ID |
+    | a directory in `PATH` | NF | NF | NF | NF | NF |
+    | not an executable format | IV | IV | IV | IV | ok¹ |
+    | missing `#!` interpreter (POSIX) | IV | IV | IV | IV | ok¹ |
+    | `cwd` missing | NF | NF | NF | NF | — |
+    | `cwd` is a file | ND | ND | ND | ND | — |
+    | empty `argv` / name | II | II | II | II | II |
+    | NUL in an argument / name | II | II | II | II | II |
+    | `PATH` empty, or only missing directories | NF | NF | NF | NF | NF |
+
+    ¹ `look_path` checks the execute bit (Windows: a `PATHEXT` extension), not the file's contents.
+    Windows has no execute bit: a data file named with a separator runs into `ERROR_BAD_EXE_FORMAT` (IV) and `look_path` refuses its extension (PD);
+    it has no `#!` either.
+    A CLI that hands over to another program and wants to end as a shell would writes `match proc::exec_replace(w, argv, opts) { Ok(_) => 0, Err(e) => { io_eprintln(w, e.message); proc::exit_code_for_spawn_error(e) } }` (`std/proc/e2e/app` mode `become`: missing 127, directory or non-executable 126).
+  - `start(w, argv, opts) -> Result[Child, IoError]` (Go `exec.Cmd.Start`, Rust `Command::spawn`): the unified launch.
+    Each of `stdin` / `stdout` / `stderr` is chosen on its own (`Inherit`, `Null`, `Pipe`, `File`, `Append`), with `cwd`, the environment and `new_process_group` as for the other entry points.
+    A `Pipe` stream is used through the existing `child_read_stdout*` / `child_read_stderr*` / `child_write_stdin*` / `child_close_stdin` / `child_communicate`;
+    a stream that is not a pipe reads `Eof` and refuses writes.
+    Like `child_spawn_inherit` the child shares this process's process group (POSIX) / console (Windows, `CREATE_NO_WINDOW` only when this process has none) unless `new_process_group`;
+    on POSIX `child_kill_tree` / `child_terminate_tree` / `child_signal_tree` signal its group when it leads one, else its PID;
+    on Windows it runs in a kill-on-close Job Object (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`, as below), so those end the whole tree.
+    `child_spawn` is `start` with three `Pipe`s in a new process group and, on Windows, never on this console (`CREATE_NO_WINDOW`);
+    `child_spawn_inherit` is `start` without `Pipe`. All three share one launch path (POSIX `fork` + `execve`;
+    Windows `CreateProcessW` with the three standard handles whitelisted through `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` — `child_spawn` children used to inherit every inheritable handle of the process).
+  - `output(w, argv, opts, oo : OutputOptions) -> Result[Output, IoError]` (Go `cmd.Output()`, Rust `Command::output`): `start`, then one multiplexed wait that writes `oo.stdin_data` while it reads the captured streams (the `child_communicate` machinery: POSIX `poll`, stdin in `PIPE_BUF` pieces only after `POLLOUT`;
+    Windows the same loop over overlapped handles — at most one read or write per stream in flight — waiting with `WaitForMultipleObjects`, no helper thread), so a child filling one pipe while another is pending never deadlocks;
+    then the exit status (`child_wait_timeout` with what is left of the deadline). `OutputOptions` (`output_options()`: `stdin: Stdio::Null`, `stdin_data` empty, `capture_stdout: true`, `capture_stderr: true`, `max_bytes: 67108864`, `timeout_ms: -1`): a captured stream is a pipe into `Output.stdout` / `stderr`;
+    a stream not captured goes where `opts` says (`capture_stderr: false` with the default `stderr: Inherit` shows a tool's errors while its result is captured);
+    `oo.stdin` is the child's stdin (`Pipe` feeds `stdin_data` and then closes it;
+    `stdin_data` with any other `stdin` is `InvalidInput`;
+    `SpawnOptions.stdin` is not used). `Output { status : ExitStatus, stdout : Bytes, stderr : Bytes }`. A captured stream past `max_bytes` (`>= 0`, else `InvalidInput`;
+    at most one byte more is read on POSIX, one 64 KiB read on Windows) ends the run with `FileTooLarge` (`child stdout exceeded the 4096-byte limit`);
+    `timeout_ms` passing ends it with `TimedOut`;
+    both kill the child, reap it, return at once (without waiting for the pipes to close, which a grandchild may still hold) and append the last 2 KiB the child wrote to a captured stderr to the message (cut at a character boundary, invalid UTF-8 as U+FFFD, control characters other than newline and tab as `?`) — nothing is silently truncated and no partial output is returned.
+    Which processes die follows the child's process group, exactly as for `child_kill_tree`: on POSIX, with `new_process_group: true` its whole group (every process it started that stayed in the group), without it the child alone, so grandchildren keep running (Go's `cmd.Output` with a context and Python's `subprocess.run(timeout=)` behave the same);
+    on Windows always the whole tree (the child's Job Object). `output` never puts the child in a group of its own: a child in its own group is not in the terminal's foreground group, so a terminal Ctrl+C reaches only this process, and if this process then exits by the default action the group runs on unattended.
+    To bound a command that starts processes of its own, set `new_process_group: true` and forward signals yourself — `start` + `child_wait_event_until`, the wrapper example below.
+    For partial output or streaming, the loop is:
+
+    ```pion
+    let c = proc::start(w, argv, proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Pipe })?
+    let sb = StringBuilder()
+    let deadline = proc::deadline_after(w, 5000) // the monotonic clock: a wall-clock step cannot stretch it
+    while true {
+      let left = (deadline - proc::monotonic_ms(w)).to_int()
+      if left <= 0 { break }
+      match proc::child_read_stdout_timeout(w, c, 65536, left)? {
+        proc::ReadChunk::Data(b) => sb.write_string(b.to_string()) // what it printed so far
+        proc::ReadChunk::Eof => break
+        proc::ReadChunk::Timeout => break
+      }
+    }
+    let st = match proc::child_wait_timeout(w, c, 0)? {
+      Some(st) => st
+      None => proc::child_terminate(w, c, 1000)? // still running: show `sb`, then stop it
+    }
+    proc::child_close(w, c)
+    ```
+  - `ExitStatus` (`Exited(code)` / `Signaled(sig)`): `success()` (`Exited(0)`), `code() -> Option[Int]`, `signal() -> Option[Int]` (Rust `ExitStatus::code` / `ExitStatusExt::signal`), `shell_code() -> Int` — the shell's `$?` in `0 ..= 255`: an exit code's low 8 bits (`exit(256)` is `0`), `os::exit_code_for_signal(sig)` = `128 + sig` for a signal.
+    POSIX exit codes are `0 ..= 255`;
+    Windows has no signals — every child is `Exited` with its 32-bit exit code (`0xC0000005` is a negative `Int`, `shell_code` keeps its low byte), `child_kill_tree` gives `137`, `child_signal_tree` / `pid_signal` `128 + sig`.
+  - `child_wait_timeout(w, child, timeout_ms) -> Result[Option[ExitStatus], IoError]`: `Some(st)` once the child ended (reaped;
+    `child_wait` then returns the same status), `None` when it is still running at the deadline (`0` only checks, `< 0` waits forever). It blocks on the kernel's exit notification, as `pid_wait_exit` does (Linux `pidfd_open` + `poll`, macOS `kqueue` `EVFILT_PROC` / `NOTE_EXIT`), then `waitpid`;
+    Windows `WaitForSingleObject` on the process handle;
+    only without a notification (old kernel, seccomp) it checks `waitpid(WNOHANG)` with a 1 ms .. 20 ms backoff.
+    Our unreaped child's PID cannot be reused, so the notification is for that very process.
+  - `child_wait_event(w, child, timeout_ms) -> Result[WaitEvent, IoError]`, `WaitEvent` = `Exited(ExitStatus)` / `Signal(Int)` / `Timeout` (Go's `select` over `cmd.Wait`, a signal channel and `time.After`;
+    `timeout_ms < 0` waits forever, `0` only checks) and `child_wait_event_until(w, child, deadline : Int64)` — the same until an absolute deadline in milliseconds on the monotonic clock `monotonic_ms(w)` (`clock_monotonic_us() / 1000`), `NO_DEADLINE` (the largest `Int64`) for none, a deadline already passed only checks;
+    `deadline_after(w, timeout_ms)` gives `monotonic_ms + timeout_ms`, or `NO_DEADLINE` for a negative timeout.
+    In a loop over a deadline use the `_until` form: a relative timeout computed as `deadline - now` turns negative once the deadline passed, and a negative `timeout_ms` means forever.
+    `child_wait_until(w, child, deadline) -> Result[Option[ExitStatus], IoError]` is the same for `child_wait_timeout`. `child_wait_event` is one wait, no extra thread, no polling — Linux `poll` on a pidfd and `std/os`'s self-pipes, macOS one `kqueue` with `EVFILT_PROC` / `NOTE_EXIT` and `EVFILT_READ` on the pipes, Windows `WaitForMultipleObjects` on the process handle and `std/os`'s events (lowest index first: a child exit is reported before a signal that arrived with it);
+    without an exit notification a `waitpid` backoff that still wakes on the pipes at once.
+    The pipes / events come from `std/os` (`pion_os_signal_handles`, a C entry point of `std/os` outside its Pion API, kept stable for this use and pinned by `std/os/os_test.pion` and the `std/proc` e2e: `-1` / `0` until `install_terminate_handler` / `signal_notify` created them, unchanged afterwards);
+    they are never read here.
+    `Signal(n)` covers both `std/os` signal APIs, which differ: a signal subscribed with `os::signal_notify` is taken from its queue exactly as `os::signal_wait` takes it, so every arrival is reported, once (afterwards `signal_wait` does not see it);
+    `os::install_terminate_handler` records only the first termination signal, a state in `std/os` (`terminated_signal` / `wait_terminated` keep reporting it), and `child_wait_event` reports it at most once per `Child` (a mark on the child) and then no longer waits on it;
+    a signal subscribed both ways is reported once per arrival (reporting it as the termination signal also drops that arrival from the `signal_notify` queue through `pion_os_signal_take`, a `std/os` C entry point outside its Pion API) — so a loop that forwards each `Signal` and waits on never spins and never forwards the same signal twice.
+    A wrapper that must see every later signal too subscribes with `os::signal_notify` (recommended). With neither installed no `Signal` ever comes (each signal has its default action). Do not run `os::wait_terminated` on another thread meanwhile: it drains the termination pipe this waits on.
+    A wrapper that runs a program, forwards each signal and gives up after a deadline (`std/proc/e2e/app` `forward_loop` runs it against a child that ignores `SIGTERM`: one forward, the grace period, `SIGKILL`, at most a handful of calls):
+
+    ```pion
+    os::signal_notify(w, [os::SIGINT, os::SIGTERM])?
+    let c = proc::start(w, argv, proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true })?
+    let mut deadline = proc::deadline_after(w, timeout_ms) // timeout_ms < 0: no deadline
+    let mut stopping = false
+    let mut st = proc::ExitStatus::Exited(0)
+    while true {
+      match proc::child_wait_event_until(w, c, deadline)? {
+        proc::WaitEvent::Exited(s) => { st = s; break }
+        proc::WaitEvent::Signal(sig) => {
+          if stopping {
+            proc::child_signal_tree(w, c, proc::SIGKILL)? // a second signal in the grace period: kill now
+          } else {
+            proc::child_signal_tree(w, c, sig)? // forward, keep waiting
+          }
+        }
+        proc::WaitEvent::Timeout => {
+          if stopping {
+            proc::child_signal_tree(w, c, proc::SIGKILL)? // the grace period ran out
+            deadline = proc::NO_DEADLINE
+          } else {
+            proc::child_signal_tree(w, c, proc::SIGTERM)? // the deadline: stop it, still watching signals
+            stopping = true
+            deadline = proc::deadline_after(w, 2000)
+          }
+        }
+      }
+    }
+    proc::child_close(w, c)
+    st.shell_code() // main's return value
+    ```
+  - `child_signal_tree(w, child, sig) -> Result[Unit, IoError]` (Go `syscall.Kill(-pgid, sig)`, Rust `killpg`): POSIX `kill(-pgid, sig)` when the child leads a process group (`child_spawn`, `new_process_group`, PTY children), else `kill(pid, sig)`;
+    `Ok` when the child was already reaped or nothing is left (`ESRCH`);
+    `InvalidInput` for a signal outside `0 ..< NSIG`. Windows: `SIGTERM` / `SIGKILL` end the whole tree (`TerminateJobObject`, else `TerminateProcess`) with exit code `128 + sig`;
+    `SIGINT` is `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)` to the child's process group, which needs `new_process_group` (else `Unsupported`) and a console the child shares (a `child_spawn` child has none: the OS error);
+    a `std/os` handler in the child sees it as `SIGINT`;
+    `0` does nothing;
+    any other signal is `Unsupported`. `child_terminate(w, child, grace_ms) -> Result[ExitStatus, IoError]` (the `Child` counterpart of `pid_terminate`): `SIGTERM` to the tree, up to `grace_ms` (negative counts as `0`) for it to exit, then `SIGKILL` to the tree and up to 5 s more, reaping and returning the status (`TimedOut` if it is still there;
+    an already exited child returns its status and nothing is sent);
+    Windows: the `SIGTERM` step already ends the tree (`143`). It does not watch for signals while it waits (nor does `child_wait_timeout`): a wrapper where a second Ctrl+C kills at once sends `SIGTERM` itself and waits out the grace period with `child_wait_event_until`, as in the example above.
+  - `child_communicate(w, child, input : Bytes, timeout_ms) -> Result[Communicated, IoError]` (`Communicated { stdout : Bytes, stderr : Bytes, stdin_written : Int64, timed_out : Bool }`): writes `input` to the child's stdin pipe while reading its stdout and stderr pipes in one multiplexed wait — POSIX `poll`, writing at most `PIPE_BUF` bytes after each `POLLOUT` so a write never blocks;
+    Windows the same loop over overlapped handles — the stdin pipe of a `child_spawn` / `start` child is an overlapped named pipe on the parent side (the child sees an ordinary pipe;
+    `child_write_stdin` still blocks until written) — waiting with `WaitForMultipleObjects`;
+    every round starts at most one read or write per stream and checks the deadline, so no stream can starve another or outlive the deadline, and no helper thread is involved — until both outputs reach EOF and the input is fully written or the child closed its stdin (a broken pipe / `POLLHUP` is not an error: `stdin_written` < `input.length()` says how much the pipe took), or until `timeout_ms` passes (`< 0`: no limit;
+    `timed_out`, with the output received so far — including one last non-blocking read per open stream — returned at once). On every return the child's stdin is closed;
+    stdout / stderr stay open (`child_read_*` reads later output;
+    a repeated call writes nothing and collects it) and the child is neither waited for nor signaled (after a timeout it keeps running until `child_kill_tree` / `child_wait`). A stream that is not a pipe counts as already at EOF;
+    `InvalidInput` for a closed handle or a PTY child, the OS error for a failing read (nothing returned then). On Windows a zero-byte write by the child to its stdout / stderr pipe reads as the end of that stream (as for `child_read_stdout` / `child_read_stderr`). The C function (`pion_proc_communicate`, contract at the top of `std/proc/csrc/proc_posix.c`) also takes `max_bytes` per output stream — past it, it stops reading (POSIX at most one byte past, Windows at most one 64 KiB buffer), takes one last non-blocking read of the other output stream (what already waits in its pipe, e.g. the stderr lines printed just before the flood), and returns the output so far with a `FileTooLarge` record — which `output` uses.
+    Every failure of that C function, like every other `std/proc` C entry point, leaves a `std/ioerr` record in `err_buf` (`-1`: an error, nothing returned;
+    `-2`: past `max_bytes`, the output so far in `slots`): callers tell the two apart by the return code, never by the record.
+  - `exec_replace(w, argv, opts) -> Result[Unit, IoError]`: replaces this process (Rust `CommandExt::exec`, Go `syscall.Exec`) and never returns on success;
     `Err` only when the program could not be started, with every change undone: the `cwd` (saved with `open(".")` before moving — if it cannot be saved, nothing moves and that is the `Err`), the standard fds, the process group (`new_process_group`: `setpgid(0, old)`) and the `SIGPIPE` disposition.
-    Resolution, environment, `cwd`, `Stdio` and `new_process_group` as for `child_spawn_inherit`;
+    Resolution, environment, `cwd`, `Stdio` (not `Pipe`) and `new_process_group` as for `child_spawn_inherit`, error kinds as in the launch-error table;
     C stdio is flushed (`fflush(NULL)`) first.
     POSIX: `execve` in place — same PID, open standard streams, `SIGPIPE` reset to `SIG_DFL` (the runtime ignores it), caught handlers (e.g. `std/os`) revert to the default and ignored signals stay ignored;
     on failure the `cwd` (`fchdir`), standard fds, process group and `SIGPIPE` disposition are restored.
     Windows has no exec: the program runs on this console and these standard handles outside any Job Object of ours (it stays in a job this process itself was started in), a handler routine registered for the wait (not `SetConsoleCtrlHandler(NULL, TRUE)`, which children inherit) leaves console Ctrl+C / Ctrl+Break to the child, and this process then exits with the child's exit code (`ExitProcess`, after `fflush(NULL)`);
     the PID differs.
-  - `spawn_detached(w, argv, opts) -> Result[Int, String]`: starts `argv` so that it survives this process and returns its PID.
-    Standard streams default to the null device (`Inherit` is treated as `Null`). POSIX: double `fork` — the intermediate child calls `setsid` (new session and group, no controlling terminal), forks the program and exits at once, so the program is re-parented to init / launchd immediately and never becomes our zombie;
+  - `spawn_detached(w, argv, opts) -> Result[Int, IoError]`: starts `argv` so that it survives this process and returns its PID.
+    Standard streams default to the null device (`Inherit` is treated as `Null`;
+    `Pipe` is `InvalidInput`);
+    error kinds as in the launch-error table (a step that failed in the program's own child reports that step). POSIX: double `fork` — the intermediate child calls `setsid` (new session and group, no controlling terminal), forks the program and exits at once, so the program is re-parented to init / launchd immediately and never becomes our zombie;
     the program starts with an empty signal mask and default `SIGPIPE` / `SIGHUP`;
     exec failures and the PID come back over a close-on-exec pipe.
     Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` (no console, not reached by our console's events), only the three standard handles inherited, `CREATE_BREAKAWAY_FROM_JOB` when this process is in a Job Object (so a `std/proc` parent's kill-on-close job does not take it down);
-    a job that refuses breakaway (no `JOB_OBJECT_LIMIT_BREAKAWAY_OK`) is an explicit `Err`. On iOS, where apps may not fork, spawning returns the `fork` error.
+    a job that refuses breakaway (no `JOB_OBJECT_LIMIT_BREAKAWAY_OK`;
+    some CI runners, service managers and terminals start programs in such a job) makes every `spawn_detached` fail: kind `Unsupported` (not `PermissionDenied`: no file permission is involved), code `5`, message `spawn_detached: this process's Job Object does not allow breakaway (CREATE_BREAKAWAY_FROM_JOB refused), so the child could not outlive it`. On iOS, where apps may not fork, spawning returns the `fork` error.
   - PID operations (any process, not only our children;
-    PIDs are reused, so these are meaningful only while the caller knows its target): `pid_signal(w, pid, sig) -> Result[Unit, String]` (POSIX `kill`, signal `0` checks existence and permission;
-    Windows `SIGTERM` / `SIGKILL` both `TerminateProcess` with exit code `128 + sig`, every other signal `Err`;
-    `pid <= 0` is always `Err`, never a process-group or broadcast signal;
-    `ESRCH` / `EPERM` / `OpenProcess` failures are `Err` with the OS text);
+    PIDs are reused, so these are meaningful only while the caller knows its target): `pid_signal(w, pid, sig) -> Result[Unit, IoError]` (POSIX `kill`, signal `0` checks existence and permission;
+    Windows `SIGTERM` / `SIGKILL` both `TerminateProcess` with exit code `128 + sig`, every other signal `Unsupported`;
+    `pid <= 0` and an invalid signal are always `InvalidInput`, never a process-group or broadcast signal;
+    a missing process is `NotFound` — `ESRCH` / `OpenProcess`'s `ERROR_INVALID_PARAMETER` — and someone else's `PermissionDenied`, with the OS text);
     `pid_alive(w, pid) -> Bool` (POSIX `kill(pid, 0)` with `EPERM` counting as alive, and a zombie — exited, not yet reaped — counting as dead: our own child through `waitid(P_PID, WEXITED | WNOHANG | WNOWAIT)`, which leaves its status to `child_wait`, anyone else's through Linux `/proc/<pid>/stat` state `Z` / `X` or macOS `sysctl(KERN_PROC_PID)` `SZOMB`, so it agrees with `pid_wait_exit` when a subreaper has not reaped the process yet;
     Windows `OpenProcess(SYNCHRONIZE)` + a 0 ms wait, access denied counting as alive;
     `false` for `pid <= 0`);
-    `pid_wait_exit(w, pid, timeout_ms) -> Result[Bool, String]` (`Ok(true)` once the process exited, `Ok(false)` at the timeout, `< 0` waits forever, `0` only checks;
+    `pid_wait_exit(w, pid, timeout_ms) -> Result[Bool, IoError]` (`Ok(true)` once the process exited, `Ok(false)` at the timeout, `< 0` waits forever, `0` only checks;
     Linux `pidfd_open` + `poll`, macOS `kqueue` `EVFILT_PROC` / `NOTE_EXIT` (then `pid_alive` is re-checked: the note can fire a moment before the process is a zombie), Windows `WaitForSingleObject` on the process handle;
     where none is available — old kernel, seccomp, a Windows process we may not open for waiting (`ERROR_ACCESS_DENIED`) — it polls `pid_alive` with a 1 ms .. 20 ms backoff, so every platform answers `Ok(false)`, never `Err`, for a live process it may not touch;
     a PID that does not exist is `Ok(true)`;
-    `Err` for `pid <= 0`);
-    `pid_terminate(w, pid, grace_ms) -> Result[Unit, String]` (`SIGTERM`, wait up to `grace_ms` — a negative value counts as `0`, never as forever — then `SIGKILL` and wait up to 5 s;
+    `InvalidInput` for `pid <= 0`);
+    `pid_terminate(w, pid, grace_ms) -> Result[Unit, IoError]` (`SIGTERM`, wait up to `grace_ms` — a negative value counts as `0`, never as forever — then `SIGKILL` and wait up to 5 s;
     Windows sends no second signal: `SIGTERM` already was `TerminateProcess`, so it waits up to `max(grace_ms, 5000)` ms;
-    `Ok` once gone, also when it was already gone);
-    `parent_pid(w) -> Int` (POSIX `getppid`;
+    `Ok` once gone, also when it was already gone;
+    `TimedOut` when it is still there at the end);
+    `pid_exe(w, pid) -> Result[String, IoError]` (the absolute path of the executable the process runs: Linux / Android `readlink("/proc/<pid>/exe")`, a binary deleted or replaced since it started keeping the kernel's ` (deleted)` suffix;
+    macOS `proc_pidpath`;
+    Windows `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW`;
+    `NotFound` for a missing process and for one without an executable — a kernel thread, a zombie, an exited process whose handle someone still holds, the Windows System process;
+    `PermissionDenied` when it is not ours to inspect — Linux `EACCES` on another user's process;
+    `InvalidInput` for `pid <= 0`;
+    iOS `Unsupported`. No process enumeration and no command line of another process: neither Go's nor Rust's standard library has them and the platforms differ too much);
+    `pid_start_time(w, pid) -> Result[Int64, IoError]` (an opaque value fixed when the process started, for telling processes apart, not a wall-clock time: the same every time it is read during one process's life — so it does not move when the system clock is set — and different for a later process that reuses the PID;
+    Linux / Android field 22 of `/proc/<pid>/stat`, clock ticks after boot, counted after the last `)` since the name may hold spaces and parentheses;
+    macOS / iOS `sysctl(KERN_PROC_PID)` `p_starttime` in microseconds;
+    Windows `GetProcessTimes` creation time in 100 ns units;
+    not comparable across machines or reboots;
+    errors as for `pid_exe`, a zombie being `NotFound`). A pid file that survives PID reuse stores both, and `stop` compares before it signals:
+
+    ```pion
+    // start: write "<pid> <start time>"
+    let pid = proc::spawn_detached(w, argv, opts)?
+    let t = proc::pid_start_time(w, pid)? // NotFound: it already exited (maybe successfully, a quick program), not a failed start
+    fs_write(w, pid_file, pid.to_string() + " " + t.to_string())?
+    // stop: only the very process we started
+    match proc::pid_start_time(w, pid) {
+      Ok(now) => if now == t { proc::pid_terminate(w, pid, 5000)? } // else: the PID was reused, leave it alone
+      Err(e) => if !ioerr::is_not_found(e) { return Err(e.message) } // not found: already gone
+    }
+    ```
+
+    The short window between `spawn_detached` and `pid_start_time` — the program exiting in between, which for a quick program is a normal, successful end, not a failed start (a failed start is `spawn_detached`'s own `Err`) — gives `NotFound`: treat it as "already gone". `parent_pid(w) -> Int` (POSIX `getppid`;
     Windows the creating process from a `CreateToolhelp32Snapshot`, `0` if not found — it may have exited);
     and the constants `SIGHUP` / `SIGINT` / `SIGKILL` / `SIGTERM` (`1` / `2` / `9` / `15`).
-  - `look_path(w, name) -> Result[String, String]` (Go `exec.LookPath`): the absolute path the spawn functions would run for `name` under the current environment.
+  - `look_path(w, name) -> Result[String, IoError]` (Go `exec.LookPath`): the absolute path the spawn functions would run for `name` under the current environment.
     A name containing a path separator (POSIX `/`;
     Windows `\`, `/` or `:`) is checked as is and made absolute against the cwd (POSIX) / with `GetFullPathNameW` (Windows);
     a bare name is searched in `PATH` (POSIX `/usr/bin:/bin` when `PATH` is unset;
-    an empty entry is the cwd). Windows tries, in each `PATH` directory, the `PATHEXT` extensions (default `.COM;.EXE;.BAT;.CMD`) before the bare name — an npm directory holding the POSIX script `npm` and `npm.cmd` resolves to `npm.cmd` — and the result must end in a `PATHEXT` extension.
-    `Err` for an empty name or one holding NUL (or, on Windows, invalid UTF-8), a missing file, a directory, and a file that is not executable (POSIX `access(X_OK)`;
-    Windows an extension outside `PATHEXT`).
-  - Wasm32: like `std/os`, `std/proc` has no `[link.wasm]` glue; its `extern "C"` functions stay unresolved host imports, so a Wasm32 program must not call it.
+    an empty entry is the cwd;
+    directories are skipped). Windows tries, in each `PATH` directory, the `PATHEXT` extensions (default `.COM;.EXE;.BAT;.CMD`) before the bare name — an npm directory holding the POSIX script `npm` and `npm.cmd` resolves to `npm.cmd` — and the result must end in a `PATHEXT` extension.
+    `InvalidInput` for an empty name or one holding NUL (or, on Windows, invalid UTF-8), `NotFound` for a missing file or a name in no `PATH` directory, `IsADirectory`, and `PermissionDenied` for a file that is not executable (POSIX `access(X_OK)`, also when `PATH` holds only such a file;
+    Windows an extension outside `PATHEXT`) — the kinds a launch of that name fails with.
+  - Wasm32: like `std/os`, `std/proc` has no `[link.wasm]` glue;
+    its `extern "C"` functions stay unresolved host imports, so a Wasm32 program must not call it.
+    iOS / Android build the POSIX glue: an iOS app may not `fork`, so every launch returns the `fork` error there;
+    `pid_exe` is `Unsupported` on iOS.
 - **`std/term`**: the `World` layer under terminal UIs and prompts (the `golang.org/x/term` surface) with `libpionrt.a` `+0 B` (`std/term/csrc/term_posix.c` for macOS/Linux/iOS/Android, `std/term/csrc/term_win.c` for Windows — kernel32 + CRT only, MSVC / MinGW-w64 / `arm64_win` — via `[link.<os>] c_sources`, linked only when `term` is imported;
   self-contained, no dependency on `std/os`, so it also links on iOS / Android). `fd` is a standard stream `0` / `1` / `2`;
   any other value is `false` / `None` / `InvalidInput`. Fallible calls return `Result[_, ioerr::IoError]` (the C glue fills `std/ioerr` records): a terminal operation on a stream that is not a terminal / console is `Unsupported` everywhere (POSIX `ENOTTY` from `tcgetattr`, or the explicit check;
@@ -2894,7 +3077,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows holds its console-control handler list lock while it calls a handler, so from that moment every later attempt in the process to register or remove a console control handler blocks forever — `term::read_password` and `proc::exec_replace` both do: cleanup after a Close / Logoff / Shutdown event must not call them (`child_terminate_tree`, `child_wait`, file and network I/O are unaffected). `terminated_signal(w) -> Int` returns that first signal or `0`;
     `wait_terminated(w, timeout_ms) -> Int` returns it at once when already received, else blocks (POSIX `poll` on the self-pipe, Windows `WaitForSingleObject`) until one arrives (returns it) or `timeout_ms` passes (returns `0`;
     `< 0` waits forever, `0` polls;
-    without an installed handler it sleeps for a positive timeout and returns `0`). `exit_code_for_signal(sig)` is `128 + sig`, and `SIGHUP`/`SIGINT`/`SIGTERM` are `1`/`2`/`15`. `execve` resets these handlers to the default in `std/proc` children.
+    without an installed handler it sleeps for a positive timeout and returns `0`). `proc::child_wait_event` waits for a child and these signals in one call.
+    `exit_code_for_signal(sig)` is `128 + sig` (`proc::ExitStatus::shell_code` uses it for a child a signal ended), and `SIGHUP`/`SIGINT`/`SIGTERM` are `1`/`2`/`15`. `execve` resets these handlers to the default in `std/proc` children.
   - `trim_memory(w) -> Unit`: invokes `pion_rt_trim()` (`libpionrt.a` `+0 B`, no-op on Wasm32 or non-slab runtimes;
     call at phase boundaries outside drop callbacks). Returns fully free native slab pages visible to the calling thread and drains the bounded Apple large-VM reuse cache (`> 256 KiB`) back to the OS, and releases the calling thread's medium-block cache (`<= 256 KiB`) back to the underlying C allocator (`free`, which may keep it resident).
   - Standard streams: `stdout_write(w, data : Bytes)`, `stdout_write_str(w, s : String)`, `stderr_write(w, data : Bytes)`, `stderr_write_str(w, s : String)` → `Result[Unit, IoError]` write every byte, unchanged (NUL, `\r\n`, `0x1A`;
@@ -2947,7 +3131,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - Signal subscription (Go `signal.Notify` / `signal.Reset`): `signal_notify(w, sigs : Array[Int]) -> Result[Unit, IoError]` (cumulative;
     stops at the first `Err`, earlier ones stay subscribed), `signal_wait(w, timeout_ms : Int) -> Int` (the next subscribed signal in arrival order, or `0` after `timeout_ms`;
     `< 0` waits forever, `0` polls;
-    without any subscription it sleeps a positive timeout and returns `0`), `signal_reset(w, sigs) -> Result[Unit, IoError]` (drops a queued arrival and restores the disposition saved when the signal was first hooked, except for signals `install_terminate_handler` also catches, which stay caught;
+    without any subscription it sleeps a positive timeout and returns `0`;
+    `proc::child_wait_event` takes signals from the same queue), `signal_reset(w, sigs) -> Result[Unit, IoError]` (drops a queued arrival and restores the disposition saved when the signal was first hooked, except for signals `install_terminate_handler` also catches, which stay caught;
     a never-subscribed signal is `Ok`). Numbers: `SIGHUP` `1`, `SIGINT` `2`, `SIGQUIT` `3`, `SIGTERM` `15`, and the platform-dependent `sigusr1()` (Linux `10`, Apple `30`), `sigusr2()` (`12` / `31`), `sigwinch()` (`28`);
     on Windows those three return the Linux numbers.
     POSIX accepts exactly `SIGHUP`/`SIGINT`/`SIGQUIT`/`SIGTERM`/`SIGUSR1`/`SIGUSR2`/`SIGWINCH` (any other number — `0`, negative, `SIGKILL`, out of range — is `Unsupported`, as on Windows for everything but `SIGINT` / `SIGTERM`;
@@ -2966,7 +3151,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   - Wasm32: `std/os` has no C glue for `wasm32`;
     any `os` function a module calls is a `pion_rt` host import (`pion_os_*`) that the standard host bridges do not provide, so instantiation fails with a `LinkError` unless the embedder supplies it.
     iOS / Android link `os_posix.c` (`[link.ios]` / `[link.android]`).
-  - Supervisor contract (a CLI that runs a child while holding a resource, e.g. a lock released over HTTP): `install_terminate_handler`, then `child_spawn_inherit`, then loop on `child_try_wait` + `wait_terminated(w, <poll ms>)`;
+  - Supervisor contract (a CLI that runs a child while holding a resource, e.g. a lock released over HTTP): `install_terminate_handler`, then `child_spawn_inherit`, then loop on `child_try_wait` + `wait_terminated(w, <poll ms>)` (or, without polling, `proc::start` + `proc::child_wait_event`, see §7 `std/proc`);
     on a signal, give the child a grace period (on POSIX a terminal Ctrl+C or a process-group signal already reached it,
     on Windows the console event did) and `child_terminate_tree` if it is still running, `child_wait` + `child_close`, release the resource,
     and return `exit_code_for_signal(sig)` from `main`. `std/os/e2e/run_e2e.sh <pionc>` exercises it end to end (POSIX `kill(0, SIGTERM)` to the supervisor's own group,
@@ -2983,9 +3168,9 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Windows the parent not attached to its console;
     otherwise the case fails with the group state instead of signalling the driver and the shell that runs the script.
 - **`std/ioerr`**: the standard library's error type with a kind (Rust `std::io::Error` + `ErrorKind`, Go `errors.Is(err, fs.ErrNotExist)`), pure Pion with no object file of its own (`libpionrt.a` `+0 B`);
-  packages whose failures come from the OS return `Result[T, ioerr::IoError]` (`std/fs`, `std/dial`, `std/term`, `std/rand` and `std/os` today, and `std/fetch` carries one as `FetchError.cause`;
-  `std/proc`, `std/net`, `std/http` and `std/tls` keep `Result[T, String]` until they are migrated one by one;
-  a migration that would break callers keeps a `Result[_, String]` wrapper for one release).
+  packages whose failures come from the OS return `Result[T, ioerr::IoError]` (`std/fs`, `std/dial`, `std/term`, `std/rand`, `std/os` and `std/proc` today, and `std/fetch` carries one as `FetchError.cause`;
+  `std/net`, `std/http` and `std/tls` keep `Result[T, String]` until they are migrated one by one;
+  a migration that would break callers keeps a `Result[_, String]` wrapper for one release, except `std/proc`, which moved in one step together with its second generation).
   - `pub struct IoError { pub kind : ErrorKind, pub code : Int, pub message : String }` (`#derive(Eq)`, like `ErrorKind`, so `e.kind == ErrorKind::NotFound` and `Result[_, IoError]` comparisons work;
     comparing two whole `IoError`s compares `code` and `message` too, so branch on a kind with `e.kind == ErrorKind::X` or `is_kind`, never by building an `IoError` to compare against): `kind` is what callers branch on;
     `code` is the raw OS error number — POSIX `errno`, Windows `GetLastError()` / `WSAGetLastError()` (a `DWORD` above `2^31 - 1` wraps to a negative `Int`) — or `0` when the error did not come from the OS (argument checks, closed handles);
@@ -3375,7 +3560,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     later `.env` entries are still passed), `.current_dir(dir)` (the child's cwd only), `.stdin(bytes)` / `.stdin_str(s)` (written, then stdin is closed;
     empty by default, so stdin is closed at once and a reader sees EOF instead of hanging), `.timeout_ms(ms)` (deadline for the whole run, default `DEFAULT_TIMEOUT_MS = 60000`;
     `<= 0` restores the default).
-  - `.run(w) -> Result[Output, String]` (`Err` only when the program cannot be started or a pipe fails) and `.output(w) -> Output` (fails the test on `Err`). stdin, stdout and stderr go through `proc::child_communicate` (one multiplexed wait — `poll` on POSIX, overlapped I/O on all three pipes on Windows — so a child that fills one pipe never deadlocks, a silent stream costs nothing, and writing stdin never blocks past the deadline);
+  - `.run(w) -> Result[Output, ioerr::IoError]` (`Err` only when the program cannot be started or a pipe fails) and `.output(w) -> Output` (fails the test on `Err`). stdin, stdout and stderr go through `proc::child_communicate` (one multiplexed wait — `poll` on POSIX, overlapped I/O on all three pipes on Windows — so a child that fills one pipe never deadlocks, a silent stream costs nothing, and writing stdin never blocks past the deadline);
     the same deadline bounds waiting for the exit.
     At the deadline the child's process tree is killed (`child_kill_tree`) and `timed_out` is set.
     `Output { code, signal, timed_out, stdout : Bytes, stderr : Bytes, argv }`: `code` is the exit code, `-1` after a signal (`signal` set) or a timeout;
@@ -3384,12 +3569,28 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a failure panics, which fails the current test, with the full command, its status, stdout and stderr): `.assert_code(n)`, `.assert_success()`, `.assert_failure()` (a normal non-zero exit;
     a timeout or signal does not count), `.assert_stdout_eq(s)` / `.assert_stderr_eq(s)` (with a unified line diff `diff_lines(want, got)`: `--- expected` / `+++ actual`, `@@ -<line> +<line> @@` hunks with 3 lines of context, a note when only the final newline differs, and a first-difference summary past 4000 lines), `.assert_stdout_contains(s)` / `.assert_stderr_contains(s)`, `.assert_stdout_matches(re)` / `.assert_stderr_matches(re)` (`std/regex`).
   - Snapshots: `assert_snapshot(w, name, actual, rules)` compares with `<PION_TEST_PKG_DIR>/snapshots/<name>.snap` (`name` must match `[A-Za-z0-9_.-]+` and not be `.` / `..`), `assert_snapshot_at(w, path, actual, rules)` with any file, `Output::assert_snapshot(w, name, rules)` with a `status: ...` / `--- stdout` / `--- stderr` rendering of a whole run (`trycmd` style);
-    `snapshot_check(w, path, actual, rules, update) -> Result[Unit, String]` is the non-panicking core.
+    `snapshot_check(w, path, actual, rules, update) -> Result[Unit, String]` is the non-panicking core (its `Err` is the mismatch text to show, not a system error, so it stays a `String`).
     Text is newline-normalized and rewritten by `rules : Array[Redaction]` in order — `Literal(from, to)` (an empty `from` is a no-op) and `Pattern(regex, to)` (every `std/regex` match), e.g. temp paths and durations — before it is compared or written.
     A mismatch fails with the unified diff;
     a missing file fails with the actual text and the command that creates it.
     With `PION_UPDATE_SNAPSHOTS=1` (`update_mode(w)`) the file is written instead (a fresh exclusive temp file next to it, then an atomic rename, so concurrent updates never share a temp file;
     `snapshots/` is created by `assert_snapshot`).
+  - Background commands: `.start(w) -> Result[Running, ioerr::IoError]` / `.background(w) -> Running` (fails the test on `Err`) start the command with the same program, arguments, environment and directory as `run`, in its own process group, and return at once;
+    the command's deadline counts from the start.
+    `Running`: `.pid`;
+    `.signal(w, sig)` (`proc::child_signal_tree` to its group;
+    Windows: `SIGTERM` / `SIGKILL` end its Job, `SIGINT` is a Ctrl+Break);
+    `.read_line(w) -> Option[String]` (the next stdout line without `\n` / `\r\n`, `None` at the end of stdout);
+    `.wait_for_line(w, needle) -> String` (reads until a line contains `needle`, e.g. a server's ready line);
+    `.write_stdin(w, bytes)`;
+    `.wait(w) -> Output` (writes the `Cmd::stdin` data, collects the rest of stdout — `Output.stdout` holds the whole stream, lines already read included — and stderr, and waits, killing the group at the deadline like `run`). Reading or waiting past the deadline, a failed signal or read fails the test, killing the command first and showing the stdout read so far.
+    `wait_until(w, timeout_ms, cond : () -> Bool) -> Bool` checks `cond` at once and then with a 1 ms .. 50 ms backoff until it holds or `timeout_ms` passes (`< 0`: no limit) — for conditions with no event to wait on (a file a background command writes);
+    a command that says when it is ready is better waited on with `wait_for_line`. Built on `proc::start`, `proc::child_read_stdout_timeout`, `proc::child_signal_tree`, `proc::child_communicate` and `proc::child_wait_until` (kernel exit notification, no polling).
+  - A failed assertion names its number among the assertions run on that `Output` (`cmdtest: assertion #2 on \`prog --flag\` failed: ...`), and shows a `bin(w)` / `bin_of(w, pkg)` program by its package name (the executable's name without `.exe` and the build cache's `_<16 hex>` suffix) instead of its path in the cache; the test's name and the failing line come from `pionc test` and the panic location.
+  - Not covered yet: feeding a command its stdin slowly (a test paces `Running::write_stdin` with `sleep_ms`, there is no rate-limited writer), and a pseudo-terminal mode (a program that needs a terminal is driven with `proc::pty_spawn` directly).
+  - Time in snapshots: output that holds wall-clock times differs per run and per time zone.
+    Pin the zone for the child (`.env("TZ", "UTC")`;
+    POSIX `localtime` honours it) and redact what still varies (`Redaction::Pattern("[0-9]{2}:[0-9]{2}:[0-9]{2}", "[time]")`, durations `Pattern("[0-9]+ ms", "[ms]")`). On Windows the zone may come from the system settings whatever `TZ` says, so a snapshot that must match there redacts dates and times with `Redaction::Pattern` instead of relying on `TZ`.
   - Temporary directories: `temp_dir(w, label) -> TempDir` (a fresh `0700` directory `cmdtest-<label>-*` under the system temp dir), `.path`, `.join(rel)`, `.write(w, rel, content)` (parents created), `.close(w)` (removes the tree;
     idempotent), and `with_temp_dir(w, label, body)`. A panicking test leaves its directory behind (the test process ends).
 - **`std/regex`**: pure-Pion Thompson NFA executed by a Pike VM — linear time in the input for every pattern (no backtracking, no ReDoS). Syntax: literals, `.`, `\d \D \w \W \s \S`, classes `[...]`/`[^...]` with ranges, groups, `|`, greedy and lazy `* + ? {n} {n,} {n,m}`, anchors `^ $`;
