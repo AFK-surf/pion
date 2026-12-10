@@ -813,6 +813,61 @@ fn load_failure(world : World, sym : String) -> Result[Unit, String] {
   Ok(())
 }
 
+/// Every public entry point that takes a peer host name refuses the same bad
+/// names with the same error as `tls_check_host`, before it touches the fd or
+/// the network (fd -1 and port 1 would fail differently). `run_e2e.sh` checks
+/// that this table names every `pub fn` of std/tls with a `host` parameter.
+/// (`tls_listen*` take a bind address, not a peer name: their own check.)
+fn bad_hosts(world : World) -> Result[Unit, String] {
+  let bad = ["", "a\u{0}b", "a\tb", "a b", "127.1", "0x7f.0.0.1", "[::1]", "fe80::1%lo", "localhost:443"]
+  let cfg = tls::tls_config_default()
+  let entries = ["tls_connect_with", "tls_connect", "tls_wrap_fd", "tls_wrap_fd_with", "https_request"]
+  let mut i = 0
+  while i < bad.length() {
+    let h = bad[i]
+    let want = match tls::tls_check_host(h) {
+      Ok(_) => return Err("tls_check_host accepted `" + h + "`")
+      Err(e) => e
+    }
+    let mut k = 0
+    while k < entries.length() {
+      let got = if k == 0 {
+        match tls::tls_connect_with(world, h, 1, cfg) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 1 {
+        match tls::tls_connect(world, h, 1, true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 2 {
+        match tls::tls_wrap_fd(world, -1, h, true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 3 {
+        match tls::tls_wrap_fd_with(world, -1, h, 1, cfg) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else {
+        match tls::https_request(world, h, 1, "GET", "/", "", true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      }
+      if got != want {
+        return Err(entries[k] + "(`" + h + "`): `" + got + "`, want `" + want + "`")
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  io_println(world, "bad hosts refused by every entry point: " + entries.join(","))
+  Ok(())
+}
+
 /// A refused port: outside Apple the connect is std/dial's, and so is the
 /// error text. Its own mode, run once: Windows retries a refused connect ~2 s.
 fn refused(world : World) -> Result[Unit, String] {
@@ -833,6 +888,15 @@ fn refused(world : World) -> Result[Unit, String] {
 
 pub fn main(world : World) -> Int {
   let args = world_args(world)
+  if args.length() == 2 && args[1] == "badhosts" {
+    match bad_hosts(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls badhosts FAILED: " + e)
+        return 1
+      }
+    }
+  }
   if args.length() == 2 && args[1] == "refused" {
     match refused(world) {
       Ok(_) => return 0

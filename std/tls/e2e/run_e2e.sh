@@ -398,6 +398,22 @@ for PKG in "$COEX/app_tls" "$COEX/app_http"; do
   fi
 done
 
+# Every public entry point that takes a peer host name runs the host check
+# first, with tls_check_host's error. The table in main.pion (`entries`) must
+# name every `pub fn` of std/tls with a `host` parameter (tls_listen* take a
+# bind address and have their own check), so a new entry point cannot skip it.
+"$PYTHON" - "$HERE/../tls.pion" "$HERE/main.pion" <<'PYEOF' || { echo "FAIL: std/tls host-check table out of date" >&2; exit 1; }
+import re, sys
+src = open(sys.argv[1]).read()
+pub = {m.group(1) for m in re.finditer(r"pub fn ([a-z_]+)\(([^)]*)\)", src, re.S)
+       if re.search(r"\bhost : String", m.group(2))} - {"tls_check_host", "tls_listen", "tls_listen_with_alpn"}
+m = re.search(r"let entries = \[([^\]]*)\]", open(sys.argv[2]).read())
+table = set(re.findall(r'"([a-z_]+)"', m.group(1))) if m else set()
+if pub != table:
+    sys.exit("public entry points with a host %s, table %s" % (sorted(pub), sorted(table)))
+PYEOF
+"$TMP/tls_e2e" badhosts || { echo "FAIL: std/tls bad host names" >&2; exit 1; }
+
 # A refused port, once: the connect (std/dial outside Apple) and its error text.
 "$TMP/tls_e2e" refused || { echo "FAIL: std/tls refused connect" >&2; exit 1; }
 
