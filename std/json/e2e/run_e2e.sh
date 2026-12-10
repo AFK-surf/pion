@@ -662,8 +662,22 @@ else
 fi
 
 # --- 4) code size budget (std/json/e2e/size/check_size.py) --------------------
+# budget.json has byte budgets for Mach-O and ELF only. On Windows only the
+# `enc` probe is built: its `absent` list (an encode-only program links no
+# decoder) is checked on PE too; `legacy` and `encdec` would only be built.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) SIZE_ONLY="--only enc" ;;
+  *) SIZE_ONLY="" ;;
+esac
 if command -v python3 >/dev/null 2>&1; then
-  python3 "$E2E/size/check_size.py" "$PIONC" || fail "std/json code size budget"
+  [ -z "$SIZE_ONLY" ] || echo "NOTE: std/json size: Windows builds the enc probe only (legacy and encdec have no PE budget and no absent list)"
+  # A misspelled or missing --only name is a usage error (exit 2) instead of
+  # checking nothing.
+  rc=0; python3 "$E2E/size/check_size.py" "$PIONC" --only no_such_probe > /dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "check_size.py --only no_such_probe: exit $rc, want 2"
+  rc=0; python3 "$E2E/size/check_size.py" "$PIONC" --only > /dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "check_size.py --only without a name: exit $rc, want 2"
+  python3 "$E2E/size/check_size.py" "$PIONC" $SIZE_ONLY || fail "std/json code size budget"
 else
   echo "NOTE: std/json e2e: python3 not found; skipping the code size budget"
 fi
