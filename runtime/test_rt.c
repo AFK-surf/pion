@@ -5064,6 +5064,21 @@ static void test_fs_lstat_kind(void) {
         assert(got_mem && strcmp(got_mem, sha_cases[ci].hex) == 0);
         free(got_mem);
     }
+    /* pion_cli_embed_may_use: names anywhere (calls, pipes, comments), never a near miss */
+    {
+        static const char *yes[] = {"x = include_str(\"a\")", "include_str", "pkg_version", "a |> include_bytes",
+                                    "// build_define\n", "xinclude_str_y", "pkg_version()"};
+        static const char *no[] = {"", "_", "include_", "pkg_versio", "build_defin", "my_str", "include bytes",
+                                   "uuuuuuuuuuuuu", "kkkkkkkkkkkk", "pkg_ver sion and include_st r"};
+        for (size_t i = 0; i < sizeof(yes) / sizeof(yes[0]); i++)
+            assert(pion_cli_embed_may_use(yes[i], (int64_t)strlen(yes[i])) == 1);
+        for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++)
+            assert(pion_cli_embed_may_use(no[i], (int64_t)strlen(no[i])) == 0);
+        assert(pion_cli_embed_may_use(NULL, 20) == 0);
+        /* A name that ends exactly at the buffer end, and one cut by it. */
+        assert(pion_cli_embed_may_use("aa build_define", 15) == 1);
+        assert(pion_cli_embed_may_use("aa build_define", 14) == 0);
+    }
     /* pion_cli_sha256_bytes: NULL/negative/zero -> empty, misaligned offsets match pion_sha256_hex */
     {
         char *h0 = pion_cli_sha256_bytes(NULL, 0);

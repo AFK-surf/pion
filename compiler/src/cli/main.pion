@@ -336,6 +336,7 @@ fn drv_append_test_sources_for(
   paths : Array[String],
   sources : Array[String],
 ) -> Result[Unit, String] {
+  let embed_from = paths.length()
   let dirs : Array[String] = [dir]
   let rel_prefixes : Array[String] = [""]
   let src_dir = drv_join_path(dir, "src")
@@ -370,6 +371,7 @@ fn drv_append_test_sources_for(
     }
     di = di + 1
   }
+  drv_embed_apply(world, dir, paths, sources, [], embed_from)
   Ok(())
 }
 
@@ -387,6 +389,7 @@ fn drv_append_test_sources_for_snap(
   scanned_dirs : Array[String],
   dir_snapshots : Map[String, String],
 ) -> Result[Unit, String] {
+  let embed_from = paths.length()
   let check_dirs : Array[String] = [
     dir,
     drv_join_path(dir, "src"),
@@ -434,6 +437,7 @@ fn drv_append_test_sources_for_snap(
     }
     di = di + 1
   }
+  drv_embed_apply(world, dir, paths, sources, [], embed_from)
   Ok(())
 }
 
@@ -2348,6 +2352,9 @@ fn drv_has_js_ext(p : String) -> Bool {
 
 ///|
 extern "C" fn c_fs_canon_path(path : Ptr) -> Ptr = "pion_fs_canon_path"
+
+///|
+extern "C" fn c_cli_embed_may_use(s : Ptr, n : Int64) -> Int = "pion_cli_embed_may_use"
 
 ///|
 extern "C" fn c_cli_sha256_file(path : Ptr) -> Ptr = "pion_cli_sha256_file"
@@ -5246,6 +5253,407 @@ fn drv_linked_exe_path(qbe_target : String, final_bin : String) -> String {
 }
 
 ///|
+/// `-D KEY=VALUE` definitions of this `pionc` invocation, read by the
+/// compile-time define builtin (`embed.pion`). Only the keys a source actually
+/// asks for reach its resolution trailer, so the set and its order never touch
+/// a CAS key by themselves.
+let DRV_DEFINES : Mutex[Map[String, String]] = Mutex::new(Map([]))
+
+///|
+/// Bytes of the large byte-embedding blobs resolved by this invocation, by
+/// sha256 (`drv_embed_file_line`): they bypass the QBE text and reach the
+/// output as a data-only object (Native) or a raw data segment (Wasm32).
+let DRV_EMBED_BLOBS : Mutex[Map[String, String]] = Mutex::new(Map([]))
+
+///|
+/// Contents of every file a compile-time builtin embedded in this invocation,
+/// by symlink-resolved path: each file is read once, so all sources (and the
+/// production and test loads of one package) embed the same snapshot.
+let DRV_EMBED_READS : Mutex[Map[String, String]] = Mutex::new(Map([]))
+
+///|
+/// The digest line `drv_embed_apply` last appended to each source path, so
+/// `drv_embed_strip` removes exactly what the driver added (lint's view of
+/// the on-disk text) and never searches the text. Lives as long as the
+/// invocation; `check --server` resets it with `DRV_EMBED_READS` per request.
+let DRV_EMBED_APPENDED : Mutex[Map[String, String]] = Mutex::new(Map([]))
+
+///|
+/// Locked reads and writes of the driver's invocation-wide string maps
+/// (`DRV_DEFINES`, `DRV_EMBED_*`), which worker threads may also reach.
+fn drv_mmap_get(m : Mutex[Map[String, String]], k : String) -> Option[String] {
+  m.with_lock(fn(v : Map[String, String]) -> Option[String] { v.get(k) })
+}
+
+///|
+fn drv_mmap_set(m : Mutex[Map[String, String]], k : String, x : String) -> Unit {
+  m.with_lock(fn(v : Map[String, String]) -> Unit { v.set(k, x) })
+}
+
+///|
+fn drv_mmap_clear(m : Mutex[Map[String, String]]) -> Unit {
+  m.with_lock(fn(v : Map[String, String]) -> Unit { v.clear() })
+}
+
+///|
+fn drv_mmap_len(m : Mutex[Map[String, String]]) -> Int {
+  m.with_lock(fn(v : Map[String, String]) -> Int { v.length() })
+}
+
+///|
+fn drv_mmap_keys(m : Mutex[Map[String, String]]) -> Array[String] {
+  m.with_lock(fn(v : Map[String, String]) -> Array[String] {
+    let out : Array[String] = []
+    let ks = v.keys()
+    let mut i = 0
+    while i < ks.length() {
+      out.push(ks[i])
+      i = i + 1
+    }
+    out
+  })
+}
+
+///|
+/// Parses `-D KEY=VALUE` / `-DKEY=VALUE` at `args[i]`: the number of arguments
+/// consumed (`0` when `args[i]` is not `-D`), or an `E_INVALID_ARGS` message.
+fn drv_parse_define_flag(args : Array[String], i : Int) -> Result[Int, String] {
+  let a = args[i]
+  if !drv_starts_with(a, "-D") {
+    return Ok(0)
+  }
+  let mut used = 1
+  let kv = if a == "-D" {
+    if i + 1 >= args.length() {
+      return Err("E_INVALID_ARGS: -D requires KEY=VALUE (e.g. -D GIT_SHA=abc123)")
+    }
+    used = 2
+    args[i + 1]
+  } else {
+    slice_str(a, 2, a.length())
+  }
+  let eq = drv_find_substr(kv, "=", 0)
+  if eq < 0 {
+    return Err(
+      "E_INVALID_ARGS: -D `" + kv + "` has no `=`: write -D " + kv + "=VALUE (or -D " + kv + "= for an empty value)",
+    )
+  }
+  let key = slice_str(kv, 0, eq)
+  let value = slice_str(kv, eq + 1, kv.length())
+  if !embed_define_key_ok(key) {
+    return Err(
+      "E_INVALID_ARGS: -D key `" + key + "` must match [A-Za-z_][A-Za-z0-9_]* (e.g. -D GIT_SHA=" + value + ")",
+    )
+  }
+  match drv_mmap_get(DRV_DEFINES, key) {
+    Some(prev) if prev != value =>
+      return Err(
+        "E_INVALID_ARGS: -D " + key + " is given twice with different values (`" + prev + "` and `" + value + "`): pass it once",
+      )
+    _ => ()
+  }
+  drv_mmap_set(DRV_DEFINES, key, value)
+  Ok(used)
+}
+
+///|
+/// Package root for compile-time builtins of a manifest-less target: the
+/// directory itself, or a single file's directory.
+fn drv_embed_root(world : World, target : String) -> String {
+  if fs_is_dir(world, target) {
+    target
+  } else {
+    let d = drv_parent_dir(target)
+    if d.length() == 0 { "." } else { d }
+  }
+}
+
+///|
+/// The digest line the driver appended to the source at `path` (`""` if none).
+fn drv_embed_appended(path : String) -> String {
+  match drv_mmap_get(DRV_EMBED_APPENDED, path) {
+    Some(v) => v
+    None => ""
+  }
+}
+
+///|
+/// The on-disk text of a loaded source: removes the digest line
+/// `drv_embed_apply` appended to it, and only that exact line (the digest of
+/// the table registered for `path`); any other text is returned as is.
+fn drv_embed_strip(path : String, src : String) -> String {
+  let suf = match drv_mmap_get(DRV_EMBED_APPENDED, path) {
+    Some(v) => v
+    None => ""
+  }
+  if suf.length() > 0 && drv_ends_with(src, suf) {
+    slice_str(src, 0, src.length() - suf.length())
+  } else {
+    src
+  }
+}
+
+///|
+/// Per-package state of `drv_embed_apply`: the package root (lexical and
+/// symlink-resolved) and its lazily read `pion.toml` version.
+struct DrvEmbedCtx {
+  root : String
+  mut root_canon : String
+  mut version_done : Bool
+  mut version : String
+  mut version_err : String
+}
+
+///|
+fn drv_embed_err(sb : StringBuilder, key : String, code : String, msg : String, fix : String) -> Unit {
+  sb.write_string(key + " err " + code + " " + embed_hex_encode(msg) + " " + embed_hex_encode(fix) + "\n")
+}
+
+///|
+/// True when `p` (normalized, absolute) is `root` or lies below it.
+fn drv_path_within(p : String, root : String) -> Bool {
+  if p == root {
+    return true
+  }
+  let r = if drv_ends_with(root, "/") { root } else { root + "/" }
+  drv_starts_with(p, r)
+}
+
+///|
+/// Resolves one file builtin (`EMBED_NAME_STR` / `EMBED_NAME_BYTES`) of the source
+/// at `src_path` into a trailer line.
+fn drv_embed_file_line(
+  world : World,
+  ctx : DrvEmbedCtx,
+  sb : StringBuilder,
+  src_path : String,
+  name : String,
+  arg : String,
+  key : String,
+) -> Unit {
+  let is_bytes = name == EMBED_NAME_BYTES
+  let shown = "`" + name + "(\"" + arg + "\")`"
+  if arg.length() == 0 || arg.contains("\0") {
+    drv_embed_err(sb, key, "E_EMBED_PATH", shown + ": the path is empty or holds a NUL byte", "name a file relative to this source file, e.g. `" + name + "(\"data/help.txt\")`")
+    return
+  }
+  if arg.contains("\\") {
+    drv_embed_err(sb, key, "E_EMBED_PATH", shown + ": `\\` is not a path separator here", "write the path with `/` separators so it means the same file on every host")
+    return
+  }
+  // `/x`, `//server/share`, `C:/x` and the drive-relative `C:x` all name
+  // something outside the package on some host.
+  let drive_prefix = arg.length() >= 2 && str_code_at(arg, 1) == 58 &&
+    ((str_code_at(arg, 0) >= 65 && str_code_at(arg, 0) <= 90) || (str_code_at(arg, 0) >= 97 && str_code_at(arg, 0) <= 122))
+  if str_code_at(arg, 0) == 47 || drive_prefix {
+    drv_embed_err(sb, key, "E_EMBED_ESCAPE", shown + ": absolute paths are not allowed", "copy the file into the package and name it relative to this source file")
+    return
+  }
+  if drv_ends_with(arg, "/") {
+    drv_embed_err(sb, key, "E_EMBED_NOT_FILE", shown + ": the path names a directory", "name a regular file (drop the trailing `/`)")
+    return
+  }
+  let src_abs = drv_abs_path(world, src_path)
+  let base = if drv_starts_with(src_path, "<") { ctx.root } else { drv_parent_dir(src_abs) }
+  let lex = drv_normalize_path(drv_join_path(base, arg))
+  if !drv_path_within(lex, ctx.root) {
+    drv_embed_err(sb, key, "E_EMBED_ESCAPE", shown + " resolves to " + lex + ", outside the package root " + ctx.root, "keep embedded files inside the package directory (the one holding pion.toml)")
+    return
+  }
+  if ctx.root_canon.length() == 0 {
+    ctx.root_canon = match drv_canon_out_path(world, ctx.root) {
+      Ok(c) => drv_normalize_path(c)
+      Err(_) => ctx.root
+    }
+  }
+  let real = match drv_canon_out_path(world, lex) {
+    Ok(c) => drv_normalize_path(c)
+    Err(_) => {
+      drv_embed_err(sb, key, "E_EMBED_NOT_FOUND", shown + ": file not found (or a symbolic-link loop): " + lex, "create the file, or fix the path (it is relative to this source file's directory)")
+      return
+    }
+  }
+  if !drv_path_within(real, ctx.root_canon) {
+    drv_embed_err(sb, key, "E_EMBED_ESCAPE", shown + " follows a symbolic link to " + real + ", outside the package root " + ctx.root_canon, "copy the file into the package instead of linking to it")
+    return
+  }
+  let cap = if is_bytes { EMBED_MAX_BYTES } else { EMBED_MAX_STR_BYTES }
+  // The limit holds whether or not another call already read the file.
+  let known_len = match drv_mmap_get(DRV_EMBED_READS, real) {
+    Some(c) => c.length().to_int64()
+    None => fs_size(world, real)
+  }
+  if known_len > cap.to_int64() {
+    drv_embed_err(
+      sb,
+      key,
+      "E_EMBED_TOO_LARGE",
+      shown + ": " + real + " is " + known_len.to_string() + " bytes, over the " + cap.to_string() + "-byte limit of `" + name + "`",
+      if is_bytes { "load a file this large at run time (`fs_mmap_ro`) instead of embedding it" } else { "use `" + EMBED_NAME_BYTES + "` (limit " + EMBED_MAX_BYTES.to_string() + " bytes), or load the file at run time" },
+    )
+    return
+  }
+  let content = match drv_mmap_get(DRV_EMBED_READS, real) {
+    Some(c) => c
+    None =>
+      match fs_read_if_exists(world, real) {
+        Ok(Some(c)) => {
+          drv_mmap_set(DRV_EMBED_READS, real, c)
+          c
+        }
+        Ok(None) => {
+          drv_embed_err(sb, key, "E_EMBED_NOT_FOUND", shown + ": file not found: " + lex, "create the file, or fix the path (it is relative to this source file's directory)")
+          return
+        }
+        Err(e) => {
+          drv_embed_err(sb, key, "E_EMBED_NOT_FILE", shown + ": cannot read " + real + " as a regular file: " + e, "name a regular, readable file")
+          return
+        }
+      }
+  }
+  if !is_bytes {
+    let n = content.length()
+    let mut i = 0
+    while i < n {
+      let l = drv_utf8_seq_len(content, i)
+      if l == 0 {
+        drv_embed_err(sb, key, "E_EMBED_INVALID_UTF8", shown + ": " + real + " is not valid UTF-8 (byte offset " + i.to_string() + ")", "use `" + EMBED_NAME_BYTES + "` for binary data, or re-encode the file as UTF-8")
+        return
+      }
+      i = i + l
+    }
+    sb.write_string(key + " ok " + embed_hex_encode(content) + "\n")
+    return
+  }
+  let sha = sha256_hex(content)
+  if content.length() > EMBED_BLOB_MIN_BYTES && DRV_EMBED_INLINE.load() == 0 {
+    sb.write_string(key + " blob " + sha + " " + content.length().to_string() + "\n")
+    drv_mmap_set(DRV_EMBED_BLOBS, sha, content)
+    wasm_register_embed_blob(EMBED_BLOB_SYM_PREFIX + sha, content)
+  } else {
+    sb.write_string(key + " okb " + slice_str(sha, 0, 16) + " " + embed_hex_encode(content) + "\n")
+  }
+}
+
+///|
+/// Resolves the package-version builtin from `<root>/pion.toml` (read once per
+/// package). (No builtin name followed by `(` in compiler sources: see
+/// `embed.pion`.)
+fn drv_embed_version_line(world : World, ctx : DrvEmbedCtx, sb : StringBuilder, key : String) -> Unit {
+  if !ctx.version_done {
+    ctx.version_done = true
+    let mp = drv_join_path(ctx.root, "pion.toml")
+    match fs_read_if_exists(world, mp) {
+      Ok(Some(txt)) =>
+        match parse_pion_toml(txt) {
+          Ok(mf) => ctx.version = mf.version
+          Err(e) => ctx.version_err = mp + ": " + e
+        }
+      _ => ctx.version_err = "no pion.toml in " + ctx.root
+    }
+  }
+  if ctx.version_err.length() > 0 {
+    drv_embed_err(sb, key, "E_EMBED_NO_VERSION", "`" + EMBED_NAME_VERSION + "()` needs the package's pion.toml: " + ctx.version_err, "build the package through its pion.toml (`[package] version = \"x.y.z\"`), or pass the version with -D and read it with the define builtin")
+    return
+  }
+  sb.write_string(key + " ok " + embed_hex_encode(ctx.version) + "\n")
+}
+
+///|
+/// Lowers the compile-time builtins of `sources[from..]` (`embed.pion`): each
+/// source calling one gets its resolution trailer appended after its last
+/// line, like `manifest_apply_verify`, so the resolved values (embedded file
+/// contents, the package version, the `-D` values asked for) are part of every
+/// source-content CAS key. Sources without such a call are left untouched, so
+/// their keys and outputs do not change. `root` is the package root
+/// (`pion.toml` directory, or the target directory / script directory without
+/// one; `?<target>` for a manifest-less target); `pre_fps[i]` of a lowered source is cleared so a stat-keyed hash memo
+/// never stands in for the trailer.
+fn drv_embed_apply(
+  world : World,
+  root : String,
+  paths : Array[String],
+  sources : Array[String],
+  pre_fps : Array[String],
+  from : Int,
+  to~ : Int = -1,
+) -> Unit {
+  let mut ctx : Option[DrvEmbedCtx] = None
+  let end = if to < 0 || to > sources.length() { sources.length() } else { to }
+  let mut i = from
+  while i < end {
+    let src = sources[i]
+    // Native pre-filter (`pion_cli_embed_may_use`): one pass per file.
+    if c_cli_embed_may_use(str_data_ptr(src), src.length().to_int64()) != 0 {
+      let uses = parse_source(paths[i], src).embed_uses
+      if uses.length() > 0 {
+        let c = match ctx {
+          Some(c) => c
+          None => {
+            let c = DrvEmbedCtx::{
+              // `?<target>`: a manifest-less target, whose root is found only
+              // now (no extra `stat` for sources without builtins).
+              root: drv_abs_path(
+                world,
+                if drv_starts_with(root, "?") { drv_embed_root(world, slice_str(root, 1, root.length())) } else { root },
+              ),
+              root_canon: "",
+              version_done: false,
+              version: "",
+              version_err: "",
+            }
+            ctx = Some(c)
+            c
+          }
+        }
+        // File tag: the source's path below the package root (stable across
+        // checkouts), so equal embeds in two sources get distinct constants.
+        let src_abs = drv_normalize_path(drv_abs_path(world, paths[i]))
+        let rel = if drv_starts_with(src_abs, c.root + "/") {
+          slice_str(src_abs, c.root.length() + 1, src_abs.length())
+        } else {
+          paths[i]
+        }
+        let sb = StringBuilder()
+        sb.write_string("tag " + slice_str(sha256_hex(rel), 0, 12) + "\n")
+        let seen : Map[String, Bool] = Map([])
+        let mut ui = 0
+        while ui < uses.length() {
+          let u = uses[ui]
+          let key = u.name + " " + embed_hex_encode(u.arg)
+          if u.arg_ok && seen.get(key) is None {
+            seen.set(key, true)
+            if u.name == EMBED_NAME_VERSION {
+              drv_embed_version_line(world, c, sb, key)
+            } else if u.name == EMBED_NAME_DEFINE && !embed_define_key_ok(u.arg) {
+              drv_embed_err(sb, key, "E_EMBED_ARG", "define key `" + u.arg + "` must match [A-Za-z_][A-Za-z0-9_]*", "use a key such as \"GIT_SHA\" and pass it with -D GIT_SHA=VALUE")
+            } else if u.name == EMBED_NAME_DEFINE {
+              match drv_mmap_get(DRV_DEFINES, u.arg) {
+                Some(v) => sb.write_string(key + " ok " + embed_hex_encode(v) + "\n")
+                None => sb.write_string(key + " none\n")
+              }
+            } else {
+              drv_embed_file_line(world, c, sb, paths[i], u.name, u.arg, key)
+            }
+          }
+          ui = ui + 1
+        }
+        // Out of band: the parser reads the table registered for this path,
+        // never the text. The source only gets the table's digest, so its
+        // content keys change exactly when a resolved value does.
+        let suf = embed_digest_line(embed_register(sb.to_string()))
+        drv_mmap_set(DRV_EMBED_APPENDED, paths[i], suf)
+        sources[i] = src + suf
+        if i < pre_fps.length() {
+          pre_fps[i] = ""
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
 fn drv_load_targets(
   world : World,
   targets : Array[String],
@@ -5259,6 +5667,7 @@ fn drv_load_targets(
   let mut t = 0
   while t < targets.length() {
     let target = targets[t]
+    let embed_from = paths.length()
     if !fs_exists(world, target) {
       return Err("path does not exist: " + target)
     }
@@ -5288,6 +5697,7 @@ fn drv_load_targets(
         }
       }
     }
+    drv_embed_apply(world, "?" + target, paths, sources, [], embed_from)
     t = t + 1
   }
   Ok(DrvLoaded::{ pkg_name: pkg_name, paths: paths, sources: sources })
@@ -5390,6 +5800,7 @@ fn drv_load_targets_with_snaps(
   let mut t = 0
   while t < targets.length() {
     let target = targets[t]
+    let embed_from = paths.length()
     if !fs_exists(world, target) {
       return Err("path does not exist: " + target)
     }
@@ -5428,6 +5839,7 @@ fn drv_load_targets_with_snaps(
         }
       }
     }
+    drv_embed_apply(world, "?" + target, paths, sources, [], embed_from)
     t = t + 1
   }
   Ok(DrvLoaded::{ pkg_name: pkg_name, paths: paths, sources: sources })
@@ -7499,6 +7911,7 @@ fn drv_load_pkg_dir_sources_for(
   target_rules : Map[String, Array[String]],
   active_target : String,
   capture_snaps : Bool,
+  embed~ : Bool = true,
 ) -> Result[DrvSrcPair, String] {
   let paths : Array[String] = []
   let sources : Array[String] = []
@@ -7547,6 +7960,9 @@ fn drv_load_pkg_dir_sources_for(
       }
       j = j + 1
     }
+  }
+  if embed {
+    drv_embed_apply(world, pkg_dir, paths, sources, [], 0)
   }
   Ok(DrvSrcPair::{
     paths: paths,
@@ -11948,6 +12364,7 @@ fn drv_load_workspace_dfs(
     mf.target_rules,
     ctx.active_target,
     capture_snaps,
+    embed=false,
   ) {
     Err(e) => return Err(e)
     Ok(v) => v
@@ -11972,6 +12389,13 @@ fn drv_load_workspace_dfs(
       Ok(_) => ()
     }
   }
+  // `#![verify]` then `#![no_io]`, then the compile-time builtin digest line,
+  // which must stay last (`embed_last_digest`).
+  let node_sources = manifest_apply_no_io(
+    manifest_apply_verify(loaded_src.sources, mf.verify_enabled),
+    mf.no_io_enabled,
+  )
+  drv_embed_apply(world, display_dir, loaded_src.paths, node_sources, [], 0)
   out.push(PkgNodeInput::{
     name: canon_id,
     declared_name: mf.name,
@@ -11985,10 +12409,7 @@ fn drv_load_workspace_dfs(
     paths: loaded_src.paths,
     // Production sources only (`*_test.pion` files are appended raw later by
     // `drv_append_test_sources_for*`): `#![verify]` then `#![no_io]`.
-    sources: manifest_apply_no_io(
-      manifest_apply_verify(loaded_src.sources, mf.verify_enabled),
-      mf.no_io_enabled,
-    ),
+    sources: node_sources,
     link_libs: mf.link_libs,
     link_common: mf.link_common,
     link_macos: mf.link_macos,
@@ -19013,6 +19434,98 @@ fn drv_link_objects(
   drv_staged_result(res, drv_drop_out_stage(world, stage))
 }
 
+
+///|
+/// Set by `build --emit-ssa|--emit-asm|--emit-obj|--emit-staticlib|--emit-cdylib`:
+/// large byte-embedding blobs then stay in the QBE text (`okb`), so those
+/// outputs are self-contained instead of referencing a blob object.
+let DRV_EMBED_INLINE : AtomicInt = AtomicInt::new(0)
+
+///|
+/// `obj_paths` plus one data-only object per large byte-embedding blob this
+/// invocation resolved (`DRV_EMBED_BLOBS`), defining `$pion_embed_<sha256>`.
+/// Each object is a pure function of the blob, the target and the compiler
+/// ABI, so it is cached in `obj/` under that key and built only once (QBE
+/// reads the bytes from one quoted data item, never one item per byte).
+/// Objects of blobs a binary does not use are dropped by the linker's
+/// section GC like any unreferenced data.
+fn drv_embed_blob_objs(
+  world : World,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  sysroot : String,
+  obj_paths : Array[String],
+  quiet : Bool,
+) -> Result[Array[String], String] {
+  if drv_mmap_len(DRV_EMBED_BLOBS) == 0 || qbe_target == "wasm32" {
+    return Ok(obj_paths)
+  }
+  let out : Array[String] = []
+  let mut i = 0
+  while i < obj_paths.length() {
+    out.push(obj_paths[i])
+    i = i + 1
+  }
+  let cache_dir = drv_resolve_cache_dir(world)
+  let _ = fs_mkdir_p(world, cache_dir + "/obj")
+  let shas = drv_mmap_keys(DRV_EMBED_BLOBS)
+  drv_sort_strings(shas)
+  let ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
+  let direct = drv_direct_obj_target(world, qbe_target)
+  let qbe_bin = drv_resolve_qbe_bin(world)
+  let seh = drv_win_seh(world, qbe_target)
+  i = 0
+  while i < shas.length() {
+    let sha = shas[i]
+    // Every input that changes the object: the bytes, target, OS version,
+    // SEH unwind mode, direct-object vs assembler path, and the compiler ABI.
+    let key = embed_blob_obj_key(sha, qbe_target, ver, seh, direct)
+    let obj = cache_dir + "/obj/" + key + ".o"
+    if !drv_is_nonempty_regular_file(world, obj) {
+      let bytes = match drv_mmap_get(DRV_EMBED_BLOBS, sha) {
+        Some(b) => b
+        None => ""
+      }
+      let tag = drv_tmp_tag(world, key)
+      let ssa = obj + ".ssa.tmp." + tag
+      let tmp = obj + ".tmp." + tag
+      match fs_write(world, ssa, embed_blob_qbe_data(sha, bytes)) {
+        Err(e) => return Err("failed to write " + ssa + ": " + e)
+        Ok(_) => ()
+      }
+      let rc = if direct {
+        let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, ver, seh, true)
+        argv.push(ssa)
+        argv.push(tmp)
+        drv_exec_quiet(world, argv, quiet)
+      } else {
+        let asm = tmp + ".s"
+        let rq = drv_exec_quiet(world, drv_qbe_text_argv(qbe_bin, drv_target_qbe_arch(qbe_target), seh, asm, ssa), quiet)
+        let ra = if rq != 0 {
+          rq
+        } else {
+          let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(ver)
+          drv_assemble_file(world, qbe_target, apple_tools, cc1as_triple, sysroot, asm, tmp, quiet)
+        }
+        let _ = fs_remove(world, asm)
+        ra
+      }
+      let _ = fs_remove(world, ssa)
+      if rc != 0 {
+        let _ = fs_remove(world, tmp)
+        return Err("failed to build the data object of an embedded file (sha256 " + sha + "): exit code " + rc.to_string())
+      }
+      if !drv_publish_tmp(world, tmp, obj, true) {
+        return Err("failed to publish " + obj)
+      }
+      drv_cas_record_and_evict(world, cache_dir, key, fs_size(world, obj))
+    }
+    out.push(obj)
+    i = i + 1
+  }
+  Ok(out)
+}
+
 ///|
 /// Runs the linker with `-o final_bin` (no publishing; see `drv_link_objects`).
 fn drv_link_objects_to(
@@ -19028,6 +19541,10 @@ fn drv_link_objects_to(
   final_bin : String,
   quiet : Bool,
 ) -> Result[Unit, String] {
+  let obj_paths = match drv_embed_blob_objs(world, qbe_target, apple_tools, sysroot, obj_paths, quiet) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
   let rc_ld = if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
     let ld_argv : Array[String] = [
       apple_tools.ld_bin,
@@ -19956,6 +20473,19 @@ fn drv_ws_write_pkg_spec(
         sb.write_char('\t')
         sb.write_string(drv_ws_spec_escape(k_snaps[fi]))
         sb.write_char('\n')
+        // The worker process parses this file too: hand it the resolution
+        // table of its compile-time builtins (never carried in the text).
+        let fdig = if fi < nd.sources.length() { embed_last_digest(nd.sources[fi]) } else { "" }
+        match embed_table(fdig) {
+          Some(t) => {
+            sb.write_string("EMBED\t")
+            sb.write_string(drv_ws_spec_escape(fdig))
+            sb.write_char('\t')
+            sb.write_string(drv_ws_spec_escape(t))
+            sb.write_char('\n')
+          }
+          None => ()
+        }
         fi = fi + 1
       }
     }
@@ -20199,6 +20729,8 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     } else if tag == "DEP" && parts.length() >= 3 {
       cur_aliases.push(drv_ws_spec_unescape(parts[1]))
       cur_deps.push(drv_ws_spec_unescape(parts[2]))
+    } else if tag == "EMBED" && parts.length() >= 3 {
+      let _ = embed_register(drv_ws_spec_unescape(parts[2]))
     } else if tag == "FILE" && parts.length() >= 3 {
       let lpath = drv_ws_spec_unescape(parts[1])
       let spath = drv_ws_spec_unescape(parts[2])
@@ -26096,7 +26628,10 @@ fn drv_prehash_stat_cached(
     i = i + 1
   }
   let list_sb = StringBuilder()
-  list_sb.write_string("hstat-v1\n")
+  // `v2`: a memo entry now also means "this source calls no compile-time
+  // builtin" (sources with a resolution trailer are never recorded), which a
+  // `v1` memo written by an older pionc does not promise.
+  list_sb.write_string("hstat-v2\n")
   i = 0
   while i < n {
     list_sb.write_string(paths[i])
@@ -26135,6 +26670,14 @@ fn drv_prehash_stat_cached(
     }
     out.push(hit)
     if hit == "" {
+      // Lower builtins of this changed (or never memoized) source: a memo
+      // hit is a source that called none when it was recorded (one with a
+      // resolution trailer is hashed with it and never recorded below).
+      let before_len = sources[i].length()
+      drv_embed_apply(world, "?" + paths[i], paths, sources, [], i, to=i + 1)
+      if sources[i].length() != before_len {
+        fps[i] = ""
+      }
       miss_idx.push(i)
       miss_src.push(sources[i])
     }
@@ -27701,9 +28244,15 @@ fn drv_build_targets_with_pin(
   // Keep parsing and type checking on the single-thread RC path.
   // Only multi-file unit builds use `hstat/` (single-file and `-e`/stdin
   // builds hash directly without creating per-script `hstat/*.tsv` files).
+  // Compile-time builtins of a multi-file target are lowered inside the stat
+  // memo (only sources whose stat changed are scanned); a one-file directory
+  // target (`pre_fps` set, not yet lowered) is lowered here.
   let src_hashes = if inline_loaded is None && paths.length() > 1 {
     drv_prehash_stat_cached(world, cache_dir, paths, sources, pre_fps, diag=diag)
   } else {
+    if inline_loaded is None && pre_fps.length() > 0 {
+      drv_embed_apply(world, "?" + paths[0], paths, sources, [], 0)
+    }
     drv_parallel_prehash(world, sources, 1)
   }
 
@@ -42718,8 +43267,8 @@ fn drv_lint_record_absent(absent_paths : Array[String], path : String) -> Unit {
 /// Recovers the on-disk text of a loaded production source by stripping the
 /// manifest-injected suffixes in reverse order of `manifest_apply_verify` then
 /// `manifest_apply_no_io`.
-fn drv_lint_strip_manifest_suffix(src : String, node : PkgNodeInput) -> String {
-  let mut out = src
+fn drv_lint_strip_manifest_suffix(path : String, src : String, node : PkgNodeInput) -> String {
+  let mut out = drv_embed_strip(path, src)
   let nio = "\n#![no_io]\n"
   if node.no_io_enabled && drv_ends_with(out, nio) {
     out = slice_str(out, 0, out.length() - nio.length())
@@ -43140,7 +43689,7 @@ fn drv_lint_eval(
             let mut dpi = 0
             while dpi < node.paths.length() && dpi < node.sources.length() {
               let dfp = node.paths[dpi]
-              let dt = drv_lint_strip_manifest_suffix(node.sources[dpi], node)
+              let dt = drv_lint_strip_manifest_suffix(node.paths[dpi], node.sources[dpi], node)
               drv_lint_record_read(read_paths, disk_snapshots, dfp, dt)
               dpi = dpi + 1
             }
@@ -43266,7 +43815,7 @@ fn drv_lint_eval(
             let mut pi = 0
             while pi < node.paths.length() && pi < node.sources.length() {
               let fpath = node.paths[pi]
-              let disk_txt = drv_lint_strip_manifest_suffix(node.sources[pi], node)
+              let disk_txt = drv_lint_strip_manifest_suffix(node.paths[pi], node.sources[pi], node)
               drv_lint_record_read(read_paths, disk_snapshots, fpath, disk_txt)
               if drv_lint_file_owned_by_pkg(
                 world,
@@ -43307,6 +43856,12 @@ fn drv_lint_eval(
               manifest_apply_verify(prod_mem_sources, node.verify_enabled),
               node.no_io_enabled,
             )
+            // The builtin digest line stays last (`embed_last_digest`).
+            let mut pci = 0
+            while pci < prod_check_sources.length() && pci < all_prod_paths.length() {
+              prod_check_sources[pci] = prod_check_sources[pci] + drv_embed_appended(all_prod_paths[pci])
+              pci = pci + 1
+            }
             let cr_prod = check_source_files_with_imports_mapped(
               node.name,
               all_prod_paths,
@@ -43367,7 +43922,7 @@ fn drv_lint_eval(
               let mut ti = 0
               while ti < raw_test_paths.length() {
                 let fp = raw_test_paths[ti]
-                let disk_txt = raw_test_disk_sources[ti]
+                let disk_txt = drv_embed_strip(fp, raw_test_disk_sources[ti])
                 drv_lint_record_read(read_paths, disk_snapshots, fp, disk_txt)
                 if drv_lint_file_owned_by_pkg(
                   world,
@@ -43400,7 +43955,7 @@ fn drv_lint_eval(
                   None => disk_txt
                 }
                 all_paths.push(fp)
-                all_check_sources.push(mem_txt)
+                all_check_sources.push(mem_txt + drv_embed_appended(fp))
                 raw_map.set(fp, mem_txt)
                 let rel = drv_lint_rel_to_pkg(fp, node.dir)
                 file_target_preds.set(fp, drv_lint_target_pred(node.target_rules, rel))
@@ -43643,13 +44198,13 @@ fn drv_lint_eval(
   let mut i = 0
   while i < loaded.paths.length() && i < loaded.sources.length() {
     let fp = loaded.paths[i]
-    let disk_txt = loaded.sources[i]
+    let disk_txt = drv_embed_strip(fp, loaded.sources[i])
     drv_lint_record_read(read_paths, disk_snapshots, fp, disk_txt)
     let mem_txt = match overrides.get(fp) {
       Some(ov) => ov
       None => disk_txt
     }
-    mem_sources.push(mem_txt)
+    mem_sources.push(mem_txt + drv_embed_appended(fp))
     raw_map.set(fp, mem_txt)
     if drv_lstat_kind(fp) == 1 {
       allowed_files.set(fp, true)
@@ -47355,14 +47910,14 @@ fn drv_usage_text() -> String {
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
-  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
+  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>] [input1 ...]\n" +
+  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <name|#index>] [--json]\n" +
   "  pionc diag native-size <bin> [--diff <old>] [--top <N>] [--json]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
@@ -48748,6 +49303,14 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut i = 2
     while i < args.length() {
       let a = args[i]
+      match drv_parse_define_flag(args, i) {
+        Err(msg) => return drv_cmd_fail(world, false, msg)
+        Ok(nd) =>
+          if nd > 0 {
+            i = i + nd
+            continue
+          }
+      }
       let nl = drv_parse_link_flag(args, i, libs)
       if nl > 0 {
         i = i + nl
@@ -48891,6 +49454,9 @@ fn drv_main_dispatch(world : World) -> Int {
     }
     if target_specs.length() == 1 {
       target_override = drv_take_target_spec(world, target_specs[0])
+    }
+    if emit_ssa != "" || emit_asm != "" || emit_obj != "" || emit_staticlib != "" || emit_cdylib != "" {
+      DRV_EMBED_INLINE.store(1)
     }
     if prof_mask != 0 && !explicit_dev {
       release = true
@@ -49319,9 +49885,26 @@ fn drv_main_dispatch(world : World) -> Int {
     let prog_args : Array[String] = []
     let mut after_sep = false
     let mut i = 2
+    let mut define_err = ""
     while i < args.length() {
       let a = args[i]
       let has_target = target != "" || has_eval
+      if !after_sep && !has_target {
+        match drv_parse_define_flag(args, i) {
+          Err(msg) => {
+            if define_err == "" {
+              define_err = msg
+            }
+            i = i + (if args[i] == "-D" { 2 } else { 1 })
+            continue
+          }
+          Ok(nd) =>
+            if nd > 0 {
+              i = i + nd
+              continue
+            }
+        }
+      }
       if !after_sep && !has_target {
         let nl = drv_parse_link_flag(args, i, libs)
         if nl > 0 {
@@ -49403,6 +49986,9 @@ fn drv_main_dispatch(world : World) -> Int {
         prog_args.push(a)
       }
       i = i + 1
+    }
+    if define_err != "" {
+      return drv_cmd_fail(world, as_json, define_err)
     }
     if prof_mask != 0 && !explicit_dev {
       release = true
@@ -49496,10 +50082,14 @@ fn drv_main_dispatch(world : World) -> Int {
         }
       }
       let prepared = drv_prepare_script_source(script_pkg, script_path, raw_src)
+      // Compile-time builtins of `-e` / stdin code resolve against the
+      // working directory (both the base directory and the package root).
+      let script_sources = [prepared]
+      drv_embed_apply(world, ".", [script_path], script_sources, [], 0)
       inline_loaded = Some(DrvLoaded::{
         pkg_name: script_pkg,
         paths: [script_path],
-        sources: [prepared],
+        sources: script_sources,
       })
     } else {
       match drv_detect_manifest_dir(world, target) {
@@ -49696,8 +50286,23 @@ fn drv_main_dispatch(world : World) -> Int {
     let libs : Array[String] = []
     let targets : Array[String] = []
     let mut i = 2
+    let mut define_err = ""
     while i < args.length() {
       let a = args[i]
+      match drv_parse_define_flag(args, i) {
+        Err(msg) => {
+          if define_err == "" {
+            define_err = msg
+          }
+          i = i + (if args[i] == "-D" { 2 } else { 1 })
+          continue
+        }
+        Ok(nd) =>
+          if nd > 0 {
+            i = i + nd
+            continue
+          }
+      }
       let nl = drv_parse_link_flag(args, i, libs)
       if nl > 0 {
         i = i + nl
@@ -49822,6 +50427,9 @@ fn drv_main_dispatch(world : World) -> Int {
         targets.push(a)
       }
       i = i + 1
+    }
+    if define_err != "" {
+      return drv_cmd_fail(world, as_json, define_err)
     }
     if explicit_release && explicit_dev {
       return drv_cmd_fail(
@@ -50696,11 +51304,25 @@ struct DrvServerSnapshot {
 /// Lowers the root package's manifest switches onto a `check --server` `files`
 /// overlay exactly as the loader does for on-disk sources: production files get
 /// `#![verify]` / `#![no_io]` appended, `*_test.pion` files stay unmodified.
-fn drv_server_overlay_src(snap : DrvServerSnapshot, rel : String, src : String) -> String {
-  if drv_ends_with(rel, "_test.pion") {
-    return src
+/// Compile-time builtins of the overlay text are resolved like on disk
+/// (`drv_embed_apply`: embedded files are read from disk, relative to the
+/// overlay's path in the package), so `check --server` reports what
+/// `pionc check` reports for the same text.
+fn drv_server_overlay_src(
+  world : World,
+  snap : DrvServerSnapshot,
+  rel : String,
+  parse_path : String,
+  src : String,
+) -> String {
+  let root = if snap.root_dir.length() > 0 { snap.root_dir } else { "." }
+  let one = if drv_ends_with(rel, "_test.pion") {
+    [src]
+  } else {
+    manifest_apply_no_io(manifest_apply_verify([src], snap.verify_enabled), snap.no_io_enabled)
   }
-  manifest_apply_no_io(manifest_apply_verify([src], snap.verify_enabled), snap.no_io_enabled)[0]
+  drv_embed_apply(world, root, [parse_path], one, [], 0)
+  one[0]
 }
 
 ///|
@@ -51245,7 +51867,19 @@ fn drv_run_check_server_cmd(
   }
 
   let mut exit_code = 0
+  // Process-level compile-time builtin state, per request (SPEC §6): the
+  // embedded file contents read (`DRV_EMBED_READS`), the digest lines
+  // appended, and the large blobs held for linking are forgotten before each
+  // request, so an overlay always sees the embedded files as they are on disk
+  // now; the resolution tables a request's overlays registered are dropped
+  // after it (`embed_rollback`), keeping the snapshot's own.
+  let mut embed_mark = embed_checkpoint()
   while true {
+    drv_mmap_clear(DRV_EMBED_READS)
+    drv_mmap_clear(DRV_EMBED_APPENDED)
+    drv_mmap_clear(DRV_EMBED_BLOBS)
+    wasm_clear_embed_blobs()
+    embed_rollback(embed_mark)
     let status = c_cli_read_line_bounded(max_frame_bytes, buf_slot, len_slot)
     if status == 1 {
       exit_code = 0
@@ -51494,6 +52128,20 @@ fn drv_run_check_server_cmd(
         }
         Ok(new_snap) => {
           snap = new_snap
+          // Keep exactly the tables the new snapshot's sources name.
+          let keep : Array[String] = []
+          let mut ki = 0
+          while ki < snap.base_sources.length() {
+            keep.push(embed_last_digest(snap.base_sources[ki]))
+            ki = ki + 1
+          }
+          ki = 0
+          while ki < snap.test_sources.length() {
+            keep.push(embed_last_digest(snap.test_sources[ki]))
+            ki = ki + 1
+          }
+          embed_retain(keep)
+          embed_mark = embed_checkpoint()
           let sb = StringBuilder()
           sb.write_string("{")
           if id_raw.length() > 0 {
@@ -51703,7 +52351,6 @@ fn drv_run_check_server_cmd(
         let mut oi = 0
         while oi < overlay_rels.length() {
           let r = overlay_rels[oi]
-          file_src.set(r, drv_server_overlay_src(snap, r, overlay_srcs[oi]))
           if !file_path.contains(r) {
             let full_p = if snap.root_dir.length() > 0 {
               drv_join_path(snap.root_dir, r)
@@ -51712,6 +52359,11 @@ fn drv_run_check_server_cmd(
             }
             file_path.set(r, full_p)
           }
+          let parse_p = match file_path.get(r) {
+            Some(v) => v
+            None => r
+          }
+          file_src.set(r, drv_server_overlay_src(world, snap, r, parse_p, overlay_srcs[oi]))
           oi = oi + 1
         }
       }

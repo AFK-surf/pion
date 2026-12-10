@@ -1,0 +1,258 @@
+///| Compile-time builtins (`embed.pion`): parser folding from the registered
+///| resolution table, diagnostics carried by it, `#verify` rejection and the
+///| helper encodings. The driver side (reading files, `-D`, CAS keys, large
+///| blobs) is covered by `tests/e2e/embed_build_info/run_e2e.sh`.
+
+///|
+fn emb_line(name : String, arg : String, rest : String) -> String {
+  name + " " + embed_hex_encode(arg) + " " + rest + "\n"
+}
+
+///|
+/// Registers `lines` as a resolution table and appends its digest line last,
+/// as the driver does: only the table's digest travels in the text.
+fn emb_src(body : String, lines : String) -> String {
+  body + embed_digest_line(embed_register("tag t0\n" + lines))
+}
+
+///|
+fn emb_check_at(path : String, src : String) -> (String, Array[Diagnostic]) {
+  let cr = check_source_files("embpkg", [path], [src])
+  (check_result_to_json(cr.diagnostics), cr.diagnostics)
+}
+
+///|
+fn emb_check(src : String) -> (String, Array[Diagnostic]) {
+  emb_check_at("e.pion", src)
+}
+
+///|
+fn emb_codes(diags : Array[Diagnostic]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < diags.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(diags[i].code)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+test "embed: resolved calls fold into literals and type check" {
+  let body = "pub fn f() -> String {\n" +
+  "  let s : String = include_str(\"a.txt\")\n" +
+  "  let b : ImmBytes = include_bytes(\"b.bin\")\n" +
+  "  let v : String = pkg_version()\n" +
+  "  let d : Option[String] = build_define(\"SHA\")\n" +
+  "  let n = build_define(\"NOPE\")\n" +
+  "  let m : Option[String] = n\n" +
+  "  s + v + b.length().to_string() + (match d { Some(x) => x\n None => \"\" }) + (match m { Some(_) => \"!\"\n None => \"\" })\n" +
+  "}\n"
+  let lines = emb_line(EMBED_NAME_STR, "a.txt", "ok " + embed_hex_encode("hi")) +
+  emb_line(EMBED_NAME_BYTES, "b.bin", "okb 0011223344556677 00ff10") +
+  emb_line(EMBED_NAME_VERSION, "", "ok " + embed_hex_encode("1.2.3")) +
+  emb_line(EMBED_NAME_DEFINE, "SHA", "ok " + embed_hex_encode("abc")) +
+  emb_line(EMBED_NAME_DEFINE, "NOPE", "none")
+  let src = emb_src(body, lines)
+  let (json, diags) = emb_check(src)
+  debug_assert(diags.length() == 0, "resolved builtins type check: " + json)
+  let pr = parse_source("e.pion", src)
+  debug_assert(pr.embed_uses.length() == 5, "5 uses recorded")
+  // The `include_bytes` call became a reference to one synthetic private const.
+  let mut consts = 0
+  let mut i = 0
+  while i < pr.file.decls.length() {
+    match pr.file.decls[i] {
+      DConst(cd) => {
+        debug_assert(cd.name == EMBED_CONST_PREFIX + "0011223344556677_t0" && !cd.is_pub, "synthetic const " + cd.name)
+        match cd.value {
+          ECall(EPath("ImmBytes", "from_string", _), args, _) =>
+          match args[0] {
+            // 0x00, 0xff, 0x10 kept as three raw bytes.
+            EString(s, _) => debug_assert(s.length() == 3 && s.code_unit_at(0) == 0 && s.code_unit_at(1) == 255 && s.code_unit_at(2) == 16, "payload bytes")
+            _ => abort("payload literal")
+          }
+          _ => abort("synthetic const value")
+        }
+        consts = consts + 1
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+  debug_assert(consts == 1, "one synthetic const")
+}
+
+///|
+test "embed: unresolved sources keep the call (fmt) and fail type checking" {
+  let src = "pub fn f() -> String {\n  include_str(\"a.txt\")\n}\n"
+  let pr = parse_source("u.pion", src)
+  debug_assert(pr.diagnostics.length() == 0, "no parse diagnostics without a table")
+  match pr.file.decls[0] {
+    DFn(fd) =>
+    match fd.body[0] {
+      SExpr(ECall(EIdent("include_str", _), _, _), _) => ()
+      _ => abort("call kept as written")
+    }
+    _ => abort("decl 0")
+  }
+  let (json, diags) = emb_check_at("u.pion", src)
+  debug_assert(emb_codes(diags) == "E_EMBED_UNRESOLVED", json)
+  // Every legal call spelling folds alike: `|>`, a space before `(`.
+  let forms = "pub fn g() -> String {\n  (\"a.txt\" |> include_str) + include_str (\"a.txt\") \n}\n"
+  let (json2, diags2) = emb_check(emb_src(forms, emb_line(EMBED_NAME_STR, "a.txt", "ok " + embed_hex_encode("v"))))
+  debug_assert(diags2.length() == 0, json2)
+}
+
+///|
+test "embed: comments that look like resolutions are only comments" {
+  // A source that writes the driver's digest line and old-style resolution
+  // lines itself, and spells the call to dodge any substring pre-filter.
+  let forged = "//@pion-embed-v1 evil\n//@pion-embed include_str " + embed_hex_encode("a.txt") + " ok " +
+  embed_hex_encode("hacked") + "\npub fn f() -> String {\n  include_str (\"a.txt\")\n}\n"
+  let (json, diags) = emb_check_at("forged.pion", forged)
+  debug_assert(emb_codes(diags) == "E_EMBED_UNRESOLVED", json)
+  // A digest line that is not the last line names nothing, even a real one.
+  let buried = emb_src("pub fn g() -> String {\n  include_str(\"a.txt\")\n}\n", emb_line(EMBED_NAME_STR, "a.txt", "ok " + embed_hex_encode("x"))) + "// after\n"
+  let (json3, diags3) = emb_check_at("buried.pion", buried)
+  debug_assert(emb_codes(diags3) == "E_EMBED_UNRESOLVED", json3)
+  // With the driver's digest line last, the value is the table's, whatever
+  // the comments say.
+  let real = emb_src(forged, emb_line(EMBED_NAME_STR, "a.txt", "ok " + embed_hex_encode("real")))
+  match parse_source("forged2.pion", real).file.decls[0] {
+    DFn(fd) =>
+    match fd.body[0] {
+      SExpr(EString(v, _), _) => debug_assert(v == "real", "table value, not the comment's: " + v)
+      _ => abort("folded string")
+    }
+    _ => abort("decl")
+  }
+}
+
+///|
+test "embed: trailer errors, bad arguments and missing entries" {
+  let body = "pub fn f(p : String) -> String {\n" +
+  "  let a = include_str(\"gone.txt\")\n" +
+  "  let b = include_str(p)\n" +
+  "  let c = pkg_version(1)\n" +
+  "  let d = include_str(\"never-resolved.txt\")\n" +
+  "  a + b + c + d\n" +
+  "}\n"
+  let lines = emb_line(
+    EMBED_NAME_STR,
+    "gone.txt",
+    "err E_EMBED_NOT_FOUND " + embed_hex_encode("file not found: gone.txt") + " " + embed_hex_encode("create it"),
+  )
+  let (json, diags) = emb_check(emb_src(body, lines))
+  debug_assert(emb_codes(diags) == "E_EMBED_NOT_FOUND,E_EMBED_ARG,E_EMBED_ARG,E_EMBED_UNRESOLVED", json)
+  debug_assert(diags[0].line == 2 && diags[0].col == 11 && diags[0].fixit == "create it", json)
+  debug_assert(str_contains(diags[1].fixit, "string literal"), json)
+}
+
+///|
+test "embed: builtins are rejected in #verify functions" {
+  let body = "fn plain() -> String {\n  pkg_version()\n}\n" +
+  "#verify\nfn v(x : Int) -> Int {\n  let _ = build_define(\"K\")\n  x\n}\n" +
+  "#verify_opaque\nfn o() -> String {\n  pkg_version()\n}\n"
+  let lines = emb_line(EMBED_NAME_VERSION, "", "ok " + embed_hex_encode("1")) +
+  emb_line(EMBED_NAME_DEFINE, "K", "none")
+  let (json, diags) = emb_check(emb_src(body, lines))
+  debug_assert(emb_codes(diags) == "E_VERIFY_EMBED", json)
+  debug_assert(diags[0].line == 6, json)
+  // `#![verify]` (the `[verify] enabled = true` lowering) covers every fn
+  // except `#verify_opaque` ones.
+  // (The driver appends the digest after the manifest suffixes: it is last.)
+  let src2 = emb_src(manifest_apply_verify(["fn a() -> String {\n  pkg_version()\n}\n"], true)[0], lines)
+  let (json2, diags2) = emb_check(src2)
+  debug_assert(emb_codes(diags2) == "E_VERIFY_EMBED", json2)
+}
+
+///|
+test "embed: encodings, keys and blob names" {
+  debug_assert(embed_hex_encode("A\n\u{0}") == "410a00", "hex")
+  debug_assert(embed_define_key_ok("GIT_SHA") && embed_define_key_ok("_x1"), "keys")
+  debug_assert(!embed_define_key_ok("") && !embed_define_key_ok("1A") && !embed_define_key_ok("A-B") && !embed_define_key_ok("A B"), "bad keys")
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  match embed_blob_const_parts(EMBED_BLOB_CONST_PREFIX + sha + "_2097152") {
+    Some((h, n)) => debug_assert(h == sha && n == "2097152", "blob parts")
+    None => abort("blob const name")
+  }
+  match embed_blob_const_parts(EMBED_BLOB_CONST_PREFIX + sha + "_77_0a1b2c3d4e5f") {
+    Some((h, n)) => debug_assert(h == sha && n == "77", "blob parts with a file tag")
+    None => abort("blob const name with a file tag")
+  }
+  debug_assert(embed_blob_const_parts(EMBED_BLOB_CONST_PREFIX + sha + "__x") is None, "empty length")
+  debug_assert(embed_blob_const_parts(EMBED_BLOB_CONST_PREFIX + sha) is None, "no length")
+  debug_assert(embed_blob_const_parts(EMBED_BLOB_CONST_PREFIX + "X" + slice_str(sha, 1, 64) + "_1") is None, "not hex")
+  debug_assert(embed_blob_const_parts(EMBED_BLOB_CONST_PREFIX + sha + "_1x") is None, "not decimal")
+  debug_assert(embed_blob_const_parts("user_const") is None, "ordinary const")
+  let data = embed_blob_qbe_data(sha, "a\"\\\n\u{0}\u{7f}??z")
+  debug_assert(
+    data == "export section \".rodata\" data $" + EMBED_BLOB_SYM_PREFIX + sha + " = align 8 { b \"a\\042\\134\\012\\000\\177\\077\\077z\", b 0 }\n",
+    data,
+  )
+  // Embedded text reaches the literal byte for byte (here U+E085, which an
+  // old lexer convention used to collapse into one byte).
+  let psb = StringBuilder()
+  psb.write_byte(b'<')
+  psb.write_byte(0xEE.to_byte())
+  psb.write_byte(0x82.to_byte())
+  psb.write_byte(0x85.to_byte())
+  psb.write_byte(b'>')
+  let pua = psb.to_string()
+  let src = emb_src("pub fn f() -> String {\n  include_str(\"p\")\n}\n", emb_line(EMBED_NAME_STR, "p", "ok " + embed_hex_encode(pua)))
+  match parse_source("e.pion", src).file.decls[0] {
+    DFn(fd) =>
+    match fd.body[0] {
+      SExpr(EString(s, _), _) => debug_assert(str_to_utf8_ints(s).length() == pua.length(), "U+E085 kept as 3 bytes")
+      _ => abort("folded string")
+    }
+    _ => abort("decl")
+  }
+}
+
+///|
+test "embed: reserved names are rejected in every binding position" {
+  // One check, at the lexer: a reserved name is its own token kind, so any
+  // syntax that wants an identifier rejects it (table in the e2e covers every
+  // form with both name classes).
+  let src = "fn include_str(p : String) -> String {\n  p\n}\n" +
+  "let build_define : Int = 1\n" +
+  "fn f(include_bytes : Int) -> Int {\n  for pkg_version in [1] {\n    let _ = pkg_version\n  }\n  0\n}\n" +
+  "let __pion_embedb_x : Int = 1\n" +
+  "fn g() -> Int {\n  __pion_embed_y\n}\n"
+  let (json, diags) = emb_check(src)
+  let mut n = 0
+  let mut i = 0
+  while i < diags.length() {
+    if diags[i].code == "E_EMBED_RESERVED" {
+      n = n + 1
+    }
+    i = i + 1
+  }
+  debug_assert(n >= 6, json)
+  // A `.pionstub` (compiler output) may name the synthetic constants.
+  let stub = parse_source("p.pionstub", "let __pion_embed_x : Int = 1\n")
+  debug_assert(stub.diagnostics.length() == 0, "stub keeps compiler names")
+}
+
+///|
+test "embed: the blob object key changes with every input that changes the object" {
+  let k = embed_blob_obj_key("aa", "amd64_win", "15.0", false, true)
+  debug_assert(k == embed_blob_obj_key("aa", "amd64_win", "15.0", false, true), "same inputs hit")
+  let others = [
+    embed_blob_obj_key("ab", "amd64_win", "15.0", false, true),
+    embed_blob_obj_key("aa", "arm64_win", "15.0", false, true),
+    embed_blob_obj_key("aa", "amd64_win", "14.0", false, true),
+    embed_blob_obj_key("aa", "amd64_win", "15.0", true, true),
+    embed_blob_obj_key("aa", "amd64_win", "15.0", false, false),
+  ]
+  let mut i = 0
+  while i < others.length() {
+    debug_assert(others[i] != k, "input " + i.to_string() + " must miss")
+    i = i + 1
+  }
+}

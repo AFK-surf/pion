@@ -995,6 +995,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/closure_early_ret_and_infer/run_e2e.sh
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/generic_arith_mono/run_e2e.sh" "$PIONC"
 # Round 232: untyped tuple array literal -> generic Array[(K, V)] monomorphization (dev, --release, wasm32, ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/generic_tuple_array_lit/run_e2e.sh" "$PIONC"
+# Compile-time builtins include_str / include_bytes / pkg_version / build_define + -D (Native + Wasm32 dev/release, small + large blob paths, check --json codes, CAS keys, script mode).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"
 # `Bytes` / `BytesView` value equality + built-in `Eq` bound (dev, --release, wasm32, ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/bytes_eq/run_e2e.sh" "$PIONC"
 # String literal `\xHH` raw bytes never alias `U+E080..U+E0FF` scalars, incl. across `.pionstub` (dev, --release, wasm32).

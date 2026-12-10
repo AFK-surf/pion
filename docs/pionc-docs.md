@@ -63,6 +63,10 @@ Standard library (`os`, `proc`, `json`, `http`, `tls`, ...) ships with pionc: `o
 ### pub_use | use,reexport,re-export,facade | §3.2 | `pub use` re-exports
 `import "a"` then `pub use a::Foo` / `pub use a::Foo as Bar`: downstream `b::Bar` is `a::Foo` (same type, no wrapper, no `import "a"` needed). One explicit `pub` symbol per line; no `*`, no bare `use`.
 
+### embed | include_str,include_bytes,pkg_version,build_define,go_embed,ldflags,version | §3.3 | Compile-time files and build info
+`include_str("help.txt") -> String`, `include_bytes("logo.png") -> ImmBytes` (path a string literal relative to the source file, inside the package), `pkg_version() -> String` (`pion.toml` `[package] version`), `build_define("GIT_SHA") -> Option[String]` (`pionc build|run|test -D GIT_SHA=$(git rev-parse HEAD)`).
+- Folded to static immortal data at compile time; contents, version and the `-D` values a source reads are part of its cache key. Not allowed in `#verify` (`E_VERIFY_EMBED`).
+
 ### test | tests,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
 `test "t" { debug_assert(f() == 3, "f") }` runs under `pionc test`; `bench "b" { bench_loop { f() } }` under `pionc bench`.
 
@@ -178,6 +182,17 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### E_IMPORT_CYCLE | - | §6 | Cyclic package dependency; split out the shared code
 ### E_UNKNOWN_PACKAGE | - | §6 | Package not declared in `pion.toml` (`pionc add`)
 ### E_INTERNAL_STUB | - | §6 | `.pionstub` round-trip failure under `PION_STRICT_STUB=1` (compiler bug)
+### E_EMBED_ARG | - | §3.3 | Compile-time builtin needs a string literal argument (no argument for `pkg_version()`), or a define key `[A-Za-z_][A-Za-z0-9_]*`
+### E_EMBED_ESCAPE | - | §3.3 | Embedded path is absolute or leaves the package root (`..`, symbolic link); keep the file inside the package
+### E_EMBED_INVALID_UTF8 | - | §3.3 | `include_str` file is not UTF-8; use `include_bytes`
+### E_EMBED_NOT_FILE | - | §3.3 | Embedded path names a directory or a non-regular file
+### E_EMBED_NOT_FOUND | - | §3.3 | Embedded file does not exist (paths are relative to the source file)
+### E_EMBED_NO_VERSION | - | §3.3 | `pkg_version()` outside a package with a `pion.toml`
+### E_EMBED_PATH | - | §3.3 | Embedded path is empty, holds NUL or uses `\`; write it with `/`
+### E_EMBED_RESERVED | - | §3.3 | A builtin name (`include_str`, `include_bytes`, `pkg_version`, `build_define`) bound, declared or used other than as a call, or a `__pion_embed*` name; rename it
+### E_EMBED_TOO_LARGE | - | §3.3 | Embedded file over the limit (16 MiB `include_str`, 256 MiB `include_bytes`); load it at run time
+### E_EMBED_UNRESOLVED | - | §3.3 | Compile-time builtin in a source no pionc command resolved (a parser used directly); build or check it with pionc
+### E_VERIFY_EMBED | - | §3.4 | Compile-time builtin inside a `#verify` function; pass the value in as a parameter
 ### E_INVALID_ARGS | - | §5 | Bad command-line arguments (see `pionc --help`)
 ### E_INVALID_MANIFEST | - | §6 | Unreadable or invalid `pion.toml`
 ### E_REGISTRY_DISABLED | - | §6 | `$PION_REGISTRY=off` and no `--registry`/`--path`/`--git`
@@ -227,7 +242,7 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### emit-sig | - | - | pionc emit-sig
 
 ### build | cross,cross-compile,zig,musl,glibc,strip | §6.1 | pionc build
-`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`, …; with no `CC` set Zig (`PATH` / `PION_ZIG`) or a distro cross GCC is used automatically. Several at once: `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols.
+`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`, …; with no `CC` set Zig (`PATH` / `PION_ZIG`) or a distro cross GCC is used automatically. Several at once: `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols. `-D KEY=VALUE` (repeatable, also `run`/`test`) sets the value `build_define("KEY")` reads.
 
 ### run | - | §5.10 | pionc run
 

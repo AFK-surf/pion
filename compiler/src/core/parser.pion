@@ -2,6 +2,8 @@
 pub struct ParseResult {
   file : SourceFile
   diagnostics : Array[Diagnostic]
+  /// Compile-time builtin calls (`embed.pion`), for the driver's resolution.
+  embed_uses : Array[EmbedUse]
 }
 
 ///|
@@ -32,6 +34,15 @@ pub struct Parser {
   mut last_err_suppressed : Bool
   lex_err_spans : Map[Int64, Bool]
   seen_parse_errs : Map[String, Bool]
+  /// Compile-time builtin calls (`embed.pion`) and their trailer table.
+  embed_uses : Array[EmbedUse]
+  embed_tbl : Map[String, Array[String]]
+  mut embed_tbl_ready : Bool
+  mut embed_resolved : Bool
+  embed_consts : Map[String, Bool]
+  embed_decls : Array[Decl]
+  mut embed_fn_span : Span
+  mut embed_tag : String
 }
 
 ///|
@@ -77,6 +88,14 @@ fn parser_new(
     last_err_suppressed: false,
     lex_err_spans: lex_err_spans,
     seen_parse_errs: Map([]),
+    embed_uses: [],
+    embed_tbl: Map([]),
+    embed_tbl_ready: false,
+    embed_resolved: false,
+    embed_consts: Map([]),
+    embed_decls: [],
+    embed_fn_span: span_empty(),
+    embed_tag: "",
   }
 }
 
@@ -245,6 +264,17 @@ fn p_err(
   found : String,
   fixit : String,
 ) -> Unit {
+  // Any syntax error at a reserved name (`TEmbedName`) is the name's misuse:
+  // every binding form expects an identifier, so this is the one place that
+  // rejects declaring, binding or importing one, whatever the form.
+  if p.pos < p.tokens.length() && p.tokens[p.pos].tag == TEmbedName {
+    let t = p.tokens[p.pos]
+    let tsp = p_peek_span(p)
+    if tsp.line == span.line && tsp.col == span.col {
+      p_embed_reserved_err(p, t.val_str, span)
+      return
+    }
+  }
   let ek = stub_loc_key(span.line, span.col)
   if p.lex_err_spans.get(ek) == Some(true) {
     p.last_err_suppressed = true
@@ -1370,7 +1400,9 @@ fn p_parse_fn_decl(
   } else {
     TyMissing(p_peek_span(p))
   }
+  p.embed_fn_span = start_span
   let body = p_parse_block_stmts(p)
+  p.embed_fn_span = span_empty()
   DFn(FnDecl::{
     is_pub: is_pub,
     no_io: attrs.no_io,
@@ -1832,7 +1864,9 @@ fn p_parse_impl_decl(
         } else {
           TyMissing(p_peek_span(p))
         }
+        p.embed_fn_span = mspan
         let mbody = p_parse_block_stmts(p)
+        p.embed_fn_span = span_empty()
         methods.push(FnDecl::{
           is_pub: true,
           no_io: m_attrs.no_io,
@@ -2190,7 +2224,7 @@ fn p_parse_stmt(p : Parser) -> Stmt {
                 p_sync_stmt(p)
                 return SLet(name, false, vty, EUnit(tok_span), tok_span)
               }
-              let init = p_parse_expr(p)
+                      let init = p_parse_expr(p)
               return SLet(name, false, vty, init, tok_span)
             }
             if kw == "function" && next1_is_ident {
@@ -2475,9 +2509,9 @@ fn p_parse_bin_expr(p : Parser, init_min_prec : Int) -> Expr {
             new_args.push(args[ai])
             ai = ai + 1
           }
-          lhs = ECall(callee, new_args, sp)
+          lhs = p_embed_call(p, callee, new_args, sp)
         }
-        _ => lhs = ECall(lhs, [saved_lhs], op_span)
+        _ => lhs = p_embed_call(p, lhs, [saved_lhs], op_span)
       }
     } else {
       lhs = EBinary(op_raw, saved_lhs, lhs, op_span)
@@ -2691,7 +2725,7 @@ fn p_parse_postfix_tail(p : Parser, init_expr : Expr) -> Expr {
         }
         let sp = p_peek_span(p)
         let args = p_parse_arg_list(p)
-        expr = ECall(expr, args, sp)
+        expr = p_embed_call(p, expr, args, sp)
       }
       TLBracket => {
         if p_peek_nl(p) {
@@ -3877,6 +3911,23 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
         }
       }
     }
+    TEmbedName => {
+      // A reserved name may only be used as an expression: one of the four
+      // builtins (folded when called, `p_embed_call`); a `__pion_embed*`
+      // name is never the user's to write.
+      let name = p_peek_val(p)
+      let sp = p_peek_span(p)
+      let called = match p_peek_kind_at(p, 1) {
+        TLParen => !p_peek_nl_at(p, 1)
+        _ => false
+      }
+      let piped = p.pos > 0 && p.tokens[p.pos - 1].tag == TPipeGt
+      if !embed_is_builtin(name) || !(called || piped) {
+        p_embed_reserved_err(p, name, sp)
+      }
+      p_skip(p)
+      EIdent(name, sp)
+    }
     TIdent => {
       let name = p_peek_val(p)
       let sp = p_peek_span(p)
@@ -4955,6 +5006,14 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
   if file_no_io {
     p_apply_file_no_io(decls)
   }
+  if p.embed_uses.length() > 0 {
+    let mut ei = 0
+    while ei < p.embed_decls.length() {
+      decls.push(p.embed_decls[ei])
+      ei = ei + 1
+    }
+    p_embed_check_verify(p, decls)
+  }
   ParseResult::{
     file: SourceFile::{
       path: path,
@@ -4970,5 +5029,6 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       has_move_or_spawn: p.has_move_or_spawn,
     },
     diagnostics: p.diagnostics,
+    embed_uses: p.embed_uses,
   }
 }

@@ -3975,8 +3975,70 @@ fn wasm_parse_ssa(ssa : String) -> WasmModuleParsed {
 }
 
 ///|
+/// Bytes of the large byte-embedding blobs (`embed.pion`) by data symbol,
+/// registered by the driver before it emits a module: they reach the data
+/// segment as one raw item, never as QBE text split into per-byte items.
+let WASM_EMBED_BLOBS : Mutex[Map[String, String]] = Mutex::new(Map([]))
+
+///|
+pub fn wasm_clear_embed_blobs() -> Unit {
+  WASM_EMBED_BLOBS.with_lock(fn(v : Map[String, String]) -> Unit { v.clear() })
+}
+
+///|
+pub fn wasm_register_embed_blob(sym : String, bytes : String) -> Unit {
+  WASM_EMBED_BLOBS.with_lock(fn(v : Map[String, String]) -> Unit { v.set(sym, bytes) })
+}
+
+///|
+/// Defines every registered blob a live data item refers to and no unit
+/// defines (`$pion_embed_<sha256>`) as one raw item (`kind "x"`, `raw` = `#`
+/// + the bytes + NUL, so no symbol scan ever reads it as a `$` reference).
+fn wasm_inject_embed_blobs(datas : Array[WasmDataDef]) -> Unit {
+  if WASM_EMBED_BLOBS.with_lock(fn(v : Map[String, String]) -> Int { v.length() }) == 0 {
+    return
+  }
+  let defined : Map[String, Bool] = Map([])
+  let mut di = 0
+  while di < datas.length() {
+    defined.set(datas[di].name, true)
+    di = di + 1
+  }
+  let n = datas.length()
+  di = 0
+  while di < n {
+    let items = datas[di].items
+    let mut ii = 0
+    while ii < items.length() {
+      let r = items[ii].raw
+      if items[ii].kind == "l" && r.starts_with("$" + EMBED_BLOB_SYM_PREFIX) {
+        let sym = wasm_trim(slice_str(r, 1, r.length()))
+        if defined.get(sym) is None {
+          match WASM_EMBED_BLOBS.with_lock(fn(v : Map[String, String]) -> Option[String] { v.get(sym) }) {
+            Some(bytes) => {
+              defined.set(sym, true)
+              datas.push(WasmDataDef::{
+                name: sym,
+                align: 8,
+                items: [WasmDataItem::{ kind: "x", raw: "#" + bytes + "\0" }],
+                addr: 0,
+              })
+            }
+            None => ()
+          }
+        }
+      }
+      ii = ii + 1
+    }
+    di = di + 1
+  }
+}
+
+///|
 fn wasm_data_item_size(item : WasmDataItem) -> Int {
-  if item.kind == "b" {
+  if item.kind == "x" {
+    item.raw.length() - 1
+  } else if item.kind == "b" {
     if item.raw.length() > 0 && item.raw.code_unit_at(0) == 34 {
       wasm_unescape_qbe_str(item.raw).length()
     } else {
@@ -23044,6 +23106,7 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
     wasm_index_live_units(safe_units, on_stage)
   }
   p1_by_unit = []
+  wasm_inject_embed_blobs(idx_live.datas)
   let mut stream = wasm_stream_dedup_and_prepare(safe_units, idx_live, on_stage, par_hooks)
   let slot_drop_masks = stream.slot_drop_masks
   let mut n_funcs = stream.f_names.length()
@@ -26089,6 +26152,14 @@ pub fn emit_wasm_from_ssa_units_prof_flags_checked_par(
             zi = zi + 1
           }
           pos = pos + zn
+        } else if item.kind == "x" {
+          let xn = item.raw.length()
+          let mut xi = 1
+          while xi < xn {
+            data_bytes.push(item.raw.code_unit_at(xi))
+            xi = xi + 1
+          }
+          pos = pos + xn - 1
         }
         ii = ii + 1
       }

@@ -54,6 +54,7 @@ TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 RT_PID=""
 P98_PID=""
+EMBED_PID=""
 P120_PID=""
 LINK_TEST_PID=""
 FP_ASM_PID=""
@@ -70,6 +71,7 @@ DEADLINE_PID=""
 dump_active_bg_logs() {
   for _pair in \
     "p98:$P98_PID:$TMP_DIR/p98.log" \
+    "embed:$EMBED_PID:$TMP_DIR/embed.log" \
     "p120:$P120_PID:$TMP_DIR/p120.log" \
     "link_test:$LINK_TEST_PID:$TMP_DIR/p_link_test_section.log" \
     "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
@@ -101,7 +103,7 @@ cleanup() {
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$STD_REST_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$EMBED_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$STD_REST_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -544,6 +546,10 @@ fi
 # handshakes; all are joined before the benchmarks.
 bg_start "$TMP_DIR/p98.log" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 P98_PID="$BG_PID"
+# Compile-time builtins (include_str / include_bytes / pkg_version / build_define):
+# Windows path forms, device names, CRLF, blob objects and section GC on PE/COFF.
+bg_start "$TMP_DIR/embed.log" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"
+EMBED_PID="$BG_PID"
 mkdir -p "$TMP_DIR/p120_tmp"
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
   bg_start "$TMP_DIR/p120.log" env TMPDIR="$TMP_DIR/p120_tmp" PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \
@@ -1528,6 +1534,8 @@ if [ -n "$FP_ASM_PID" ]; then
 fi
 bg_finish "tests/e2e/p98_section_gc/run_e2e.sh" "$P98_PID" "$TMP_DIR/p98.log"
 P98_PID=""
+bg_finish "tests/e2e/embed_build_info/run_e2e.sh" "$EMBED_PID" "$TMP_DIR/embed.log"
+EMBED_PID=""
 bg_finish "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$P120_PID" "$TMP_DIR/p120.log"
 P120_PID=""
 if [ -n "$MSVC_CSTUB_PID" ]; then

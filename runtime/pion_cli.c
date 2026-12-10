@@ -2688,6 +2688,38 @@ static void pion_cli_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     pion_cli_sha256_blocks(st, blk, 1);
 }
 
+/* Compile-time builtin pre-filter (`pionc` driver, `embed.pion`): 1 when the
+ * `n` bytes at `s` may name one of `include_str`, `include_bytes`,
+ * `pkg_version` or `build_define` (anywhere, so every call spelling reaches
+ * the parser), else 0. One `memchr` sweep per rare anchor byte: `u` (in the
+ * two include names and `build_define`) and `k` (in `pkg_version`); at each
+ * hit the neighbouring byte is checked first and the name compared only when
+ * it fits. False positives only cost the driver one parse. */
+static int pion_cli_embed_name_at(const char *s, int64_t n, int64_t start, const char *name, int64_t m) {
+    return start >= 0 && start + m <= n && memcmp(s + start, name, (size_t)m) == 0;
+}
+
+int32_t pion_cli_embed_may_use(const char *s, int64_t n) {
+    if (s == NULL || n < 11) return 0;
+    const char *p = s;
+    const char *end = s + n;
+    while (p < end && (p = (const char *)memchr(p, 'u', (size_t)(end - p))) != NULL) {
+        int64_t at = (int64_t)(p - s);
+        char next = at + 1 < n ? s[at + 1] : 0;
+        if (next == 'd' && (pion_cli_embed_name_at(s, n, at - 4, "include_str", 11) ||
+                            pion_cli_embed_name_at(s, n, at - 4, "include_bytes", 13))) return 1;
+        if (next == 'i' && pion_cli_embed_name_at(s, n, at - 1, "build_define", 12)) return 1;
+        p++;
+    }
+    p = s;
+    while (p < end && (p = (const char *)memchr(p, 'k', (size_t)(end - p))) != NULL) {
+        int64_t at = (int64_t)(p - s);
+        if (at + 1 < n && s[at + 1] == 'g' && pion_cli_embed_name_at(s, n, at - 1, "pkg_version", 11)) return 1;
+        p++;
+    }
+    return 0;
+}
+
 char *pion_cli_sha256_bytes(const void *data, int64_t len) {
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
