@@ -10,7 +10,10 @@
 #   4. without `--deps`, `deps_skipped` counts each untested path dependency
 #      once across roots and never one another root tests;
 #   5. counter-example: two roots whose own `pion.lock` pin the shared path
-#      package's git dependency to different revisions keep both runs.
+#      package's git dependency to different revisions keep both runs;
+#   6. cold cache, no `pion.lock`: the first root loads a git package from
+#      `sparse/<rev>`, the second also needs the repo root so the same revision
+#      moves to `checkouts/<rev>`; the shared path package is still tested once.
 set -eu
 unset LIBRARY_PATH PION_WASM_RT PION_DEP_CACHE_DIR PION_GIT_CACHE_DIR
 
@@ -236,5 +239,57 @@ cp "$L/ra/pion.lock" "$L/rb/pion.lock"
 "$PIONC" test --deps --json "$L/ra" "$L/rb" > "$TMP/l_same.json"
 check_json "$TMP/l_same.json" mid,ra,rb
 echo "5. different lock pins keep both runs; equal pins fold -> OK"
+
+# --- 6. cold cache: one git revision seen from sparse/<rev> and checkouts/<rev>
+# `host` reaches `mono/sub` only (sparse checkout); `web` also depends on the
+# repo root package, which needs the full checkout, so from then on the same
+# revision of `msub` loads from `checkouts/<rev>/sub`. The test identity must
+# follow the git source, not the cache dir it happened to load from.
+C="$TMP/c"
+mkdir -p "$C/mono_src/src" "$C/mono_src/sub/src"
+printf '[package]\nname = "mroot"\nversion = "1.0.0"\n' > "$C/mono_src/pion.toml"
+printf 'pub fn mroot_v() -> Int {\n  1\n}\n' > "$C/mono_src/src/lib.pion"
+printf '[package]\nname = "msub"\nversion = "1.0.0"\n' > "$C/mono_src/sub/pion.toml"
+printf 'pub fn msub_v() -> Int {\n  1\n}\n' > "$C/mono_src/sub/src/lib.pion"
+(cd "$C/mono_src" && $G init -q && $G add -A && $G commit -q -m v1)
+git clone -q --bare "$C/mono_src" "$C/mono.git"
+mkdir -p "$C/app/src"
+printf '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nmsub = { git = "file://%s/mono.git", branch = "main", subdir = "sub" }\n' "$C" > "$C/app/pion.toml"
+printf 'import "msub"\n\npub fn app_v() -> Int {\n  msub::msub_v()\n}\n' > "$C/app/src/lib.pion"
+printf '\n///|\ntest "app_t" {\n  debug_assert(app_v() == 1, "app")\n}\n' > "$C/app/lib_test.pion"
+mkpkg "$C/host" host host_t app
+mkpkg "$C/web" web web_t app
+# `mroot` listed first: `web` materializes `checkouts/<rev>` before it reaches `msub`.
+printf '[package]\nname = "web"\nversion = "0.1.0"\n\n[dependencies]\nmroot = { git = "file://%s/mono.git", branch = "main" }\napp = { path = "../app" }\n' "$C" > "$C/web/pion.toml"
+printf 'import "mroot"\n\n///|\ntest "web_mroot" {\n  debug_assert(mroot::mroot_v() == 1, "mroot")\n}\n' > "$C/web/mroot_test.pion"
+CAS6="$TMP/cas6"
+for tgt in native wasm32; do
+  if [ "$tgt" = wasm32 ]; then
+    command -v node >/dev/null 2>&1 || { echo "skip wasm32 (no node)"; continue; }
+    TA="--target wasm32"
+  else
+    TA=""
+  fi
+  rm -rf "$CAS6" "$C"/*/pion.lock
+  # shellcheck disable=SC2086
+  PION_CACHE_DIR="$CAS6" "$PIONC" test $TA --deps --json "$C/host" "$C/web" > "$TMP/c_$tgt.json"
+  for kind in sparse checkouts; do
+    ls -d "$CAS6"/git/$kind/*/ >/dev/null 2>&1 || fail "$tgt: no git $kind checkout (scenario not reached)"
+  done
+  python3 - "$TMP/c_$tgt.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["ok"] is True, d
+assert d["packages"] == ["app", "host", "web"], d["packages"]
+names = [t["name"] for t in d["tests"]]
+assert names.count("app_t") == 1 and names.count("web_mroot") == 1, names
+PYEOF
+  # Warm cache (checkouts/<rev> already there) gives the same result.
+  rm -f "$C"/*/pion.lock
+  # shellcheck disable=SC2086
+  PION_CACHE_DIR="$CAS6" "$PIONC" test $TA --deps --json "$C/host" "$C/web" > "$TMP/c_${tgt}_warm.json"
+  cmp "$TMP/c_$tgt.json" "$TMP/c_${tgt}_warm.json" || fail "$tgt: cold != warm"
+  echo "6. [$tgt] cold cache sparse/<rev> -> checkouts/<rev>: shared app tested once -> OK"
+done
 
 echo "[PASS] test_deps_multiroot_dedup e2e"
