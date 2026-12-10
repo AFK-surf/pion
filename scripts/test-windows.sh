@@ -996,6 +996,9 @@ echo "[PASS] Windows parallel cstub + nativebin CAS (LLVM clang/clang++ MSVC: co
 # -D_CRT_SECURE_NO_WARNINGS: the same policy as pionc's own MSVC runtime
 # build (compiler/src/cli/main.pion): the CRT's "use the _s variant"
 # deprecations of ISO C functions (fopen, getenv) are not defects.
+# Each file also gets the relative `-I<dir>` entries of its package's
+# `pion.toml` `cc_flags` (resolved against the package directory, as pionc
+# does), e.g. std/ioerr/csrc for the header-only `pion_ioerr.h`.
 CSRC_START=$(date +%s%N 2>/dev/null || echo 0)
 CSRC_BAT="$TMP_DIR/run_msvc_csrc.bat"
 CSRC_N=0
@@ -1003,8 +1006,15 @@ printf '@echo off\r\ncall "%s" >nul || exit /b 1\r\n' "$MSVC_ENV_BAT_WIN" > "$CS
 for _src in "$ROOT_DIR"/std/*/csrc/*_win.c; do
   [ -f "$_src" ] || continue
   CSRC_N=$((CSRC_N + 1))
-  printf 'echo [MSVC_CSRC] %s\r\n"%s\\clang.exe" --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS -c "%s" -o "%s" || exit /b 1\r\n' \
-    "${_src#"$ROOT_DIR"/}" "$LLVM_BIN_WIN" "$(cygpath -w "$_src")" "$(cygpath -w "$TMP_DIR/msvc_csrc_$CSRC_N.obj")" >> "$CSRC_BAT"
+  _pkg="${_src%/csrc/*}"
+  _inc=""
+  for _f in $(grep -o '"-I[^"]*"' "$_pkg/pion.toml" 2>/dev/null | tr -d '"'); do
+    _d="${_f#-I}"
+    case "$_d" in /*) ;; *) _d="$_pkg/$_d" ;; esac
+    _inc="$_inc -I \"$(cygpath -w "$_d")\""
+  done
+  printf 'echo [MSVC_CSRC] %s\r\n"%s\\clang.exe" --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS%s -c "%s" -o "%s" || exit /b 1\r\n' \
+    "${_src#"$ROOT_DIR"/}" "$LLVM_BIN_WIN" "$_inc" "$(cygpath -w "$_src")" "$(cygpath -w "$TMP_DIR/msvc_csrc_$CSRC_N.obj")" >> "$CSRC_BAT"
 done
 if [ "$CSRC_N" -eq 0 ]; then
   echo "FAIL: no std/*/csrc/*_win.c found for the MSVC compile check" >&2
@@ -1018,7 +1028,7 @@ CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
 echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
-for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/term std/tls std/fetch; do
+for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/ioerr std/term std/tls std/fetch; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'

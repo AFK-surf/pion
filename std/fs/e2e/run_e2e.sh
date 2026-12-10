@@ -104,4 +104,29 @@ expect_eq "streaming hash" "$("$APP" hash "$W/big.bin" | tr -d '\r')" "$(tr -d '
 # 5. Locks across processes (no sleeps: every step waits on a child's line).
 expect_eq "locks" "$("$APP" drive "$W" | tr -d '\r')" "fs_e2e locks ok"
 
-echo "[PASS] std/fs e2e (find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder)"
+# 6. Caller-side IoError: a missing config gives the defaults, a present one is
+#    read, any other failure (here: a directory) is reported by kind; `?` on
+#    fs:: calls inside a Result[_, String] function reports the message.
+expect_eq "config missing" "$("$APP" config "$W/no-such.conf" | tr -d '\r')" "config: <defaults>"
+printf 'port=8080\nx\n' > "$W/app.conf"
+expect_eq "config present" "$("$APP" config "$W/app.conf" | tr -d '\r')" "config: port=8080"
+set +e
+"$APP" config "$W" > "$W/cfg.out"; RC=$?
+set -e
+OUT=$(tr -d '\r' < "$W/cfg.out")
+expect_eq "config is a directory" "$OUT (rc=$RC)" "config error: is_a_directory (rc=2)"
+printf 'hello\nWorld 42\n' > "$W/in.txt"
+expect_eq "upcase" "$("$APP" upcase "$W/in.txt" "$W/out.txt" | tr -d '\r')" "upcase ok"
+expect_eq "upcase content" "$(tr -d '\r' < "$W/out.txt")" "$(printf 'HELLO\nWORLD 42')"
+set +e
+"$APP" upcase "$W/missing.txt" "$W/out2.txt" > "$W/up.out"; RC=$?
+set -e
+OUT=$(tr -d '\r' < "$W/up.out")
+case "$OUT" in
+  "upcase error: "*"missing.txt") ;;
+  *) fail "upcase missing source: $OUT" ;;
+esac
+[ "$RC" = 3 ] || fail "upcase missing source exit code $RC"
+[ ! -e "$W/out2.txt" ] || fail "upcase created the output before failing on the input"
+
+echo "[PASS] std/fs e2e (find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers)"

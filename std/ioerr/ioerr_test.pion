@@ -1,0 +1,360 @@
+///| std/ioerr tests: the errno and Windows error code tables of
+///| `csrc/pion_ioerr.h` (fed raw numbers through the test-only entries in
+///| `csrc/ioerr_test_entries.c`), kind codes and names, records and the `#into`
+///| conversion behind `?`.
+
+extern "C" fn c_from_errno(e : Int) -> Int = "pion_ioerr_test_from_errno"
+
+extern "C" fn c_from_win32(e : Int64) -> Int = "pion_ioerr_test_from_win32"
+
+extern "C" fn c_errno_value(name : Ptr) -> Int = "pion_ioerr_test_errno_value"
+
+extern "C" fn c_from_gai(gai : Int, sys_errno : Int) -> Int = "pion_ioerr_test_from_gai"
+
+extern "C" fn c_gai_value(name : Ptr) -> Int = "pion_ioerr_test_gai_value"
+
+extern "C" fn c_note(line : Ptr) -> Int = "pion_ioerr_test_note"
+
+extern "C" fn c_fill(rec : Ptr, cap : Int, kind : Int, code : Int64, msg : Ptr) -> Unit = "pion_ioerr_test_fill"
+
+fn check(cond : Bool, what : String) -> Unit {
+  debug_assert(cond, what)
+}
+
+fn same(a : ErrorKind, b : ErrorKind) -> Bool {
+  kind_code(a) == kind_code(b)
+}
+
+/// Every errno constant the header maps, with the kind it must give. Names a
+/// libc lacks are reported (one greppable line each) and skipped.
+test "errno table: every mapped constant gives its kind" {
+  let table : Array[(String, ErrorKind)] = [
+    ("ENOENT", ErrorKind::NotFound),
+    ("EACCES", ErrorKind::PermissionDenied),
+    ("EPERM", ErrorKind::PermissionDenied),
+    ("EEXIST", ErrorKind::AlreadyExists),
+    ("ENOTDIR", ErrorKind::NotADirectory),
+    ("EISDIR", ErrorKind::IsADirectory),
+    ("ENOTEMPTY", ErrorKind::DirectoryNotEmpty),
+    ("EINVAL", ErrorKind::InvalidInput),
+    ("ETIMEDOUT", ErrorKind::TimedOut),
+    ("EINTR", ErrorKind::Interrupted),
+    ("EPIPE", ErrorKind::BrokenPipe),
+    ("EAGAIN", ErrorKind::WouldBlock),
+    ("EWOULDBLOCK", ErrorKind::WouldBlock),
+    ("ENOSPC", ErrorKind::StorageFull),
+    ("EDQUOT", ErrorKind::StorageFull),
+    ("EROFS", ErrorKind::ReadOnlyFilesystem),
+    ("EXDEV", ErrorKind::CrossesDevices),
+    ("ELOOP", ErrorKind::FilesystemLoop),
+    ("EMLINK", ErrorKind::TooManyLinks),
+    ("EBUSY", ErrorKind::ResourceBusy),
+    ("ETXTBSY", ErrorKind::ResourceBusy),
+    ("ENOSYS", ErrorKind::Unsupported),
+    ("ENOTSUP", ErrorKind::Unsupported),
+    ("EOPNOTSUPP", ErrorKind::Unsupported),
+    ("ECONNREFUSED", ErrorKind::ConnectionRefused),
+    ("ECONNRESET", ErrorKind::ConnectionReset),
+    ("ECONNABORTED", ErrorKind::ConnectionAborted),
+    ("ENOTCONN", ErrorKind::NotConnected),
+    ("EADDRINUSE", ErrorKind::AddrInUse),
+    ("EADDRNOTAVAIL", ErrorKind::AddrNotAvailable),
+    ("ENETUNREACH", ErrorKind::NetworkUnreachable),
+    ("ENETDOWN", ErrorKind::NetworkUnreachable),
+    ("EHOSTUNREACH", ErrorKind::HostUnreachable),
+    ("ENAMETOOLONG", ErrorKind::InvalidFilename),
+    ("EILSEQ", ErrorKind::InvalidFilename),
+    ("ESHUTDOWN", ErrorKind::BrokenPipe),
+    ("EFBIG", ErrorKind::FileTooLarge),
+    ("ENOMEM", ErrorKind::OutOfMemory),
+    ("EAFNOSUPPORT", ErrorKind::Unsupported),
+    ("EPROTONOSUPPORT", ErrorKind::Unsupported),
+    ("ESOCKTNOSUPPORT", ErrorKind::Unsupported),
+    // Deliberately unmapped.
+    ("EBADF", ErrorKind::Other),
+    ("EIO", ErrorKind::Other),
+  ]
+  let mut ran = 0
+  let mut i = 0
+  while i < table.length() {
+    let name = table[i].0
+    let want = table[i].1
+    let v = c_errno_value(name.as_cstr())
+    if v < 0 {
+      let _ = c_note(("std/ioerr test: errno " + name + " not defined by this libc, SKIPPED").as_cstr())
+    } else {
+      let got = kind_from_code(c_from_errno(v))
+      check(same(got, want), name + " -> " + kind_name(got) + ", want " + kind_name(want))
+      ran = ran + 1
+    }
+    i = i + 1
+  }
+  // The core POSIX set exists everywhere (Windows CRTs included).
+  check(ran >= 20, "most errno constants exist, ran " + ran.to_string())
+  check(same(kind_from_code(c_from_errno(0)), ErrorKind::Other), "errno 0 -> other")
+  check(same(kind_from_code(c_from_errno(-5)), ErrorKind::Other), "negative errno -> other")
+  check(same(kind_from_code(c_from_errno(2147483647)), ErrorKind::Other), "huge errno -> other")
+}
+
+/// Every getaddrinfo code the header maps (EAI_* are not errno values);
+/// names this platform lacks are reported and skipped. Windows EAI_* are WSA
+/// codes and go through the Windows table.
+test "getaddrinfo table: every mapped EAI code gives its kind" {
+  let table : Array[(String, ErrorKind)] = [
+    ("EAI_NONAME", ErrorKind::HostNotFound),
+    ("EAI_NODATA", ErrorKind::HostNotFound),
+    ("EAI_ADDRFAMILY", ErrorKind::HostNotFound),
+    ("EAI_AGAIN", ErrorKind::HostLookupTemporary),
+    ("EAI_MEMORY", ErrorKind::OutOfMemory),
+    ("EAI_FAMILY", ErrorKind::Unsupported),
+    ("EAI_SOCKTYPE", ErrorKind::Unsupported),
+    ("EAI_SERVICE", ErrorKind::InvalidInput),
+    ("EAI_BADFLAGS", ErrorKind::InvalidInput),
+    ("EAI_FAIL", ErrorKind::Other),
+  ]
+  let mut ran = 0
+  let mut i = 0
+  while i < table.length() {
+    let name = table[i].0
+    let want = table[i].1
+    let v = c_gai_value(name.as_cstr())
+    if v == 0 {
+      let _ = c_note(("std/ioerr test: getaddrinfo " + name + " not defined here, SKIPPED").as_cstr())
+    } else {
+      let got = kind_from_code(c_from_gai(v, 0))
+      check(same(got, want), name + " -> " + kind_name(got) + ", want " + kind_name(want))
+      ran = ran + 1
+    }
+    i = i + 1
+  }
+  check(ran >= 7, "most EAI constants exist, ran " + ran.to_string())
+  check(same(kind_from_code(c_from_gai(0, 0)), ErrorKind::Other), "gai 0 -> other")
+  // EAI_SYSTEM defers to errno (POSIX only).
+  let sys = c_gai_value("EAI_SYSTEM".as_cstr())
+  let enoent = c_errno_value("ENOENT".as_cstr())
+  if sys != 0 {
+    check(same(kind_from_code(c_from_gai(sys, enoent)), ErrorKind::NotFound), "EAI_SYSTEM + ENOENT -> not_found")
+  } else {
+    let _ = c_note("std/ioerr test: getaddrinfo EAI_SYSTEM not defined here, SKIPPED".as_cstr())
+  }
+}
+
+test "Windows error code table: every mapped code gives its kind" {
+  let table : Array[(Int64, ErrorKind)] = [
+    (2L, ErrorKind::NotFound),
+    (3L, ErrorKind::NotFound),
+    (15L, ErrorKind::NotFound),
+    (53L, ErrorKind::NotFound),
+    (67L, ErrorKind::NotFound),
+    (5L, ErrorKind::PermissionDenied),
+    (1314L, ErrorKind::PermissionDenied),
+    (10013L, ErrorKind::PermissionDenied),
+    (80L, ErrorKind::AlreadyExists),
+    (183L, ErrorKind::AlreadyExists),
+    (267L, ErrorKind::NotADirectory),
+    (145L, ErrorKind::DirectoryNotEmpty),
+    (87L, ErrorKind::InvalidInput),
+    (131L, ErrorKind::InvalidInput),
+    (1113L, ErrorKind::InvalidInput),
+    (121L, ErrorKind::TimedOut),
+    (10058L, ErrorKind::BrokenPipe),
+    (161L, ErrorKind::InvalidFilename),
+    (10022L, ErrorKind::InvalidInput),
+    (258L, ErrorKind::TimedOut),
+    (1460L, ErrorKind::TimedOut),
+    (10060L, ErrorKind::TimedOut),
+    (995L, ErrorKind::Interrupted),
+    (10004L, ErrorKind::Interrupted),
+    (109L, ErrorKind::BrokenPipe),
+    (232L, ErrorKind::BrokenPipe),
+    (10035L, ErrorKind::WouldBlock),
+    (38L, ErrorKind::UnexpectedEof),
+    (39L, ErrorKind::StorageFull),
+    (112L, ErrorKind::StorageFull),
+    (1295L, ErrorKind::StorageFull),
+    (19L, ErrorKind::ReadOnlyFilesystem),
+    (17L, ErrorKind::CrossesDevices),
+    (1142L, ErrorKind::TooManyLinks),
+    (1921L, ErrorKind::FilesystemLoop),
+    (32L, ErrorKind::ResourceBusy),
+    (33L, ErrorKind::ResourceBusy),
+    (142L, ErrorKind::ResourceBusy),
+    (170L, ErrorKind::ResourceBusy),
+    (1L, ErrorKind::Unsupported),
+    (50L, ErrorKind::Unsupported),
+    (120L, ErrorKind::Unsupported),
+    (10045L, ErrorKind::Unsupported),
+    (10043L, ErrorKind::Unsupported),
+    (10044L, ErrorKind::Unsupported),
+    (10047L, ErrorKind::Unsupported),
+    (10109L, ErrorKind::InvalidInput),
+    (1225L, ErrorKind::ConnectionRefused),
+    (10061L, ErrorKind::ConnectionRefused),
+    (64L, ErrorKind::ConnectionReset),
+    (10054L, ErrorKind::ConnectionReset),
+    (1236L, ErrorKind::ConnectionAborted),
+    (10053L, ErrorKind::ConnectionAborted),
+    (10057L, ErrorKind::NotConnected),
+    (10048L, ErrorKind::AddrInUse),
+    (10049L, ErrorKind::AddrNotAvailable),
+    (1231L, ErrorKind::NetworkUnreachable),
+    (10050L, ErrorKind::NetworkUnreachable),
+    (10051L, ErrorKind::NetworkUnreachable),
+    (1232L, ErrorKind::HostUnreachable),
+    (10065L, ErrorKind::HostUnreachable),
+    (123L, ErrorKind::InvalidFilename),
+    (206L, ErrorKind::InvalidFilename),
+    (223L, ErrorKind::FileTooLarge),
+    (11001L, ErrorKind::HostNotFound),
+    (11004L, ErrorKind::HostNotFound),
+    (11002L, ErrorKind::HostLookupTemporary),
+    (11003L, ErrorKind::Other),
+    (8L, ErrorKind::OutOfMemory),
+    (14L, ErrorKind::OutOfMemory),
+    // Unmapped: ERROR_SUCCESS, ERROR_INVALID_HANDLE, ERROR_GEN_FAILURE, max DWORD.
+    (0L, ErrorKind::Other),
+    (6L, ErrorKind::Other),
+    (31L, ErrorKind::Other),
+    (4294967295L, ErrorKind::Other),
+  ]
+  let mut i = 0
+  while i < table.length() {
+    let code = table[i].0
+    let want = table[i].1
+    let got = kind_from_code(c_from_win32(code))
+    check(same(got, want), "winerr " + code.to_string() + " -> " + kind_name(got) + ", want " + kind_name(want))
+    i = i + 1
+  }
+}
+
+test "kind codes round-trip and names are unique snake_case" {
+  let names : Array[String] = []
+  let mut n = 0
+  while n < KIND_COUNT {
+    let k = kind_from_code(n)
+    check(kind_code(k) == n, "kind_from_code/kind_code round-trip at " + n.to_string())
+    let name = kind_name(k)
+    let b = name.to_bytes()
+    let mut j = 0
+    while j < b.length() {
+      let c = b[j].to_int()
+      check((c >= 97 && c <= 122) || c == 95, "snake_case name " + name)
+      j = j + 1
+    }
+    let mut m = 0
+    while m < names.length() {
+      check(names[m] != name, "duplicate kind name " + name)
+      m = m + 1
+    }
+    names.push(name)
+    n = n + 1
+  }
+  check(same(kind_from_code(-1), ErrorKind::Other), "negative code -> Other")
+  check(same(kind_from_code(KIND_COUNT), ErrorKind::Other), "KIND_COUNT -> Other")
+  check(same(kind_from_code(2147483647), ErrorKind::Other), "max Int -> Other")
+  check(kind_name(ErrorKind::NotFound) == "not_found", "not_found")
+  check(kind_name(ErrorKind::TooManyLinks) == "too_many_links", "too_many_links")
+  check(kind_name(ErrorKind::FilesystemLoop) == "filesystem_loop", "filesystem_loop")
+  check(kind_name(ErrorKind::HostNotFound) == "host_not_found", "host_not_found")
+  check(kind_name(ErrorKind::HostLookupTemporary) == "host_lookup_temporary", "host_lookup_temporary")
+}
+
+test "records carry kind, code and message from C" {
+  let rec = record_new()
+  c_fill(rec, RECORD_CAP, 3, 17L, "mkdir failed: File exists".as_cstr())
+  let e = record_take(rec)
+  check(is_already_exists(e), "kind from record")
+  check(e.code == 17, "code from record")
+  check(e.message == "mkdir failed: File exists", "message from record")
+  // A Windows-sized code (DWORD) and an out-of-range kind.
+  let rec2 = record_new()
+  c_fill(rec2, RECORD_CAP, 999, 1921L, "loop".as_cstr())
+  let e2 = record_take(rec2)
+  check(same(e2.kind, ErrorKind::Other), "out-of-range kind -> Other")
+  check(e2.code == 1921, "code 1921")
+  // A message longer than the record is cut, never overflows.
+  let long = StringBuilder()
+  let mut i = 0
+  while i < 2000 {
+    long.write_string("x")
+    i = i + 1
+  }
+  let rec3 = record_new()
+  c_fill(rec3, RECORD_CAP, 1, 2L, long.to_string().as_cstr())
+  let e3 = record_take(rec3)
+  check(e3.message.length() == RECORD_CAP - 16 - 1, "message truncated to the record")
+  // A cut inside a multi-byte character drops the incomplete tail: 254 x 2
+  // bytes of "é" fill 508 bytes, then "€" (3 bytes) is cut after 2 or 3.
+  let sb = StringBuilder()
+  let mut k = 0
+  while k < 254 {
+    sb.write_string("é")
+    k = k + 1
+  }
+  sb.write_string("ab€€")
+  let rec5 = record_new()
+  c_fill(rec5, RECORD_CAP, 1, 2L, sb.to_string().as_cstr())
+  let e5 = record_take(rec5)
+  check(e5.message.length() == 510, "incomplete UTF-8 tail dropped: " + e5.message.length().to_string())
+  check(e5.message.ends_with("ab"), "ends at a character boundary")
+  // Exactly full and ending on a boundary: kept whole.
+  let sb2 = StringBuilder()
+  let mut q = 0
+  while q < 170 {
+    sb2.write_string("€")
+    q = q + 1
+  }
+  sb2.write_string("x")
+  let rec6 = record_new()
+  c_fill(rec6, RECORD_CAP, 1, 2L, sb2.to_string().as_cstr())
+  check(record_take(rec6).message.length() == 511, "complete characters kept")
+  // An untouched (zeroed) record still reads as an error with text.
+  let e4 = record_take(record_new())
+  check(same(e4.kind, ErrorKind::Other) && e4.code == 0 && e4.message == "unknown error", "empty record")
+}
+
+fn fails_with(k : ErrorKind) -> Result[Int, IoError] {
+  Err(new(k, "boom: /x"))
+}
+
+fn string_caller(k : ErrorKind) -> Result[Int, String] {
+  let v = fails_with(k)?
+  Ok(v + 1)
+}
+
+fn io_caller(k : ErrorKind) -> Result[Int, IoError] {
+  let v = fails_with(k)?
+  Ok(v + 1)
+}
+
+test "postfix ? converts IoError to String once, and keeps IoError otherwise" {
+  match string_caller(ErrorKind::NotFound) {
+    Ok(_) => panic("must fail")
+    Err(s) => check(s == "boom: /x", "message through ?: " + s)
+  }
+  match io_caller(ErrorKind::PermissionDenied) {
+    Ok(_) => panic("must fail")
+    Err(e) => check(is_permission_denied(e), "kind kept through ?")
+  }
+}
+
+test "constructors and predicates" {
+  let e = with_code(ErrorKind::BrokenPipe, 32, "write failed: Broken pipe")
+  check(is_broken_pipe(e) && !is_not_found(e), "broken pipe predicate")
+  let c = with_context(e, ": out.txt")
+  check(c.message == "write failed: Broken pipe: out.txt" && c.code == 32 && is_broken_pipe(c), "with_context")
+  let o = other("weird")
+  check(same(o.kind, ErrorKind::Other) && o.code == 0 && o.to_string() == "weird", "other")
+  check(is_kind(new(ErrorKind::Unsupported, "u"), ErrorKind::Unsupported), "is_kind")
+  check(is_unsupported(new(ErrorKind::Unsupported, "u")), "is_unsupported")
+  check(is_filesystem_loop(new(ErrorKind::FilesystemLoop, "")), "is_filesystem_loop")
+  check(is_host_not_found(new(ErrorKind::HostNotFound, "")) && !is_not_found(new(ErrorKind::HostNotFound, "")), "is_host_not_found")
+  check(is_not_a_directory(new(ErrorKind::NotADirectory, "")), "is_not_a_directory")
+  check(is_a_directory(new(ErrorKind::IsADirectory, "")), "is_a_directory")
+  check(is_directory_not_empty(new(ErrorKind::DirectoryNotEmpty, "")), "is_directory_not_empty")
+  check(is_would_block(new(ErrorKind::WouldBlock, "")), "is_would_block")
+  check(is_interrupted(new(ErrorKind::Interrupted, "")), "is_interrupted")
+  check(is_timed_out(new(ErrorKind::TimedOut, "")), "is_timed_out")
+  check(is_already_exists(new(ErrorKind::AlreadyExists, "")), "is_already_exists")
+  check(is_permission_denied(new(ErrorKind::PermissionDenied, "")), "is_permission_denied")
+}

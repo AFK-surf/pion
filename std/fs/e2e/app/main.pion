@@ -3,7 +3,11 @@
 ///| and `drive <tmp>`, which races this executable (spawned through
 ///| `std/proc`) for file locks: a held lock blocks other processes, a waiter
 ///| gets it when the holder releases, and killing the holder frees it.
+///| `config` and `upcase` are the two caller-side `ioerr` examples: branching
+///| on `ErrorKind`, and `?` on `fs::` calls inside a `Result[_, String]`
+///| function.
 import "fs"
+import "ioerr"
 import "os"
 import "proc"
 
@@ -20,12 +24,19 @@ fn must[T](r : Result[T, String], what : String) -> T {
   }
 }
 
+fn mustf[T](r : Result[T, ioerr::IoError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message)
+  }
+}
+
 // ---- rm -rf ---------------------------------------------------------------
 
 fn tool_rmrf(w : World, paths : Array[String]) -> Unit {
   let mut i = 0
   while i < paths.length() {
-    must(fs::remove_all(w, paths[i]), "rm -rf " + paths[i])
+    mustf(fs::remove_all(w, paths[i]), "rm -rf " + paths[i])
     i = i + 1
   }
 }
@@ -35,20 +46,20 @@ fn tool_rmrf(w : World, paths : Array[String]) -> Unit {
 fn tool_cpr(w : World, src : String, dst : String) -> Unit {
   let wk = fs::walker(w, src, fs::walk_options())
   while true {
-    match must(fs::walk_next(w, wk), "walk " + src) {
+    match mustf(fs::walk_next(w, wk), "walk " + src) {
       Some(e) => {
         let rel = e.path.view(src.length(), e.path.length()).to_string()
         let to = dst + rel
         match e.kind {
           Dir => {
-            let _ = must(fs::create_dir(w, to), "mkdir " + to)
+            let _ = mustf(fs::create_dir(w, to), "mkdir " + to)
           }
           File => {
-            let _ = must(fs::copy_file(w, e.path, to), "copy " + e.path)
+            let _ = mustf(fs::copy_file(w, e.path, to), "copy " + e.path)
           }
           Symlink => {
             let target = must(fs_readlink(w, e.path), "readlink " + e.path)
-            must(fs::symlink(w, target, to), "symlink " + to)
+            mustf(fs::symlink(w, target, to), "symlink " + to)
           }
           Other => io_println(w, "skip " + e.path)
         }
@@ -105,7 +116,7 @@ fn tool_find(w : World, args : Array[String]) -> Unit {
         }
       }
       Ok(None) => break
-      Err(e) => io_println(w, "error " + e)
+      Err(e) => io_println(w, "error " + ioerr::kind_name(e.kind) + " " + e.message)
     }
   }
 }
@@ -113,11 +124,11 @@ fn tool_find(w : World, args : Array[String]) -> Unit {
 // ---- streaming hash (FNV-1a 64) of an arbitrarily large file ---------------
 
 fn tool_hash(w : World, path : String) -> Unit {
-  let f = must(fs::open_read(w, path), "open " + path)
+  let f = mustf(fs::open_read(w, path), "open " + path)
   let mut h = -3750763034362895579L
   let mut total = 0L
   while true {
-    match must(fs::read(w, f, fs::CHUNK), "read") {
+    match mustf(fs::read(w, f, fs::CHUNK), "read") {
       Data(b) => {
         let mut i = 0
         let n = b.length()
@@ -130,16 +141,16 @@ fn tool_hash(w : World, path : String) -> Unit {
       Eof => break
     }
   }
-  must(fs::close(w, f), "close")
+  mustf(fs::close(w, f), "close")
   io_println(w, total.to_string() + " " + h.reinterpret_as_uint64().to_string())
 }
 
 // ---- fixture ----------------------------------------------------------------
 
 fn put(w : World, path : String, content : String) -> Unit {
-  let f = must(fs::create(w, path), "create " + path)
-  must(fs::write_str(w, f, content), "write " + path)
-  must(fs::close(w, f), "close " + path)
+  let f = mustf(fs::create(w, path), "create " + path)
+  mustf(fs::write_str(w, f, content), "write " + path)
+  mustf(fs::close(w, f), "close " + path)
 }
 
 /// `<dir>/tree` (Unicode names, empty file, read-only file, nested dirs, links
@@ -147,16 +158,16 @@ fn put(w : World, path : String, content : String) -> Unit {
 fn mkfixture(w : World, dir : String) -> Unit {
   let tree = fs::join(dir, "tree")
   let outside = fs::join(dir, "outside")
-  let _ = must(fs::create_dir(w, outside), "mkdir outside")
+  let _ = mustf(fs::create_dir(w, outside), "mkdir outside")
   put(w, fs::join(outside, "keep.txt"), "keep")
-  let _ = must(fs::create_dir(w, tree), "mkdir tree")
+  let _ = mustf(fs::create_dir(w, tree), "mkdir tree")
   put(w, fs::join(tree, "a.txt"), "alpha\n")
   put(w, fs::join(tree, "empty"), "")
   let sub = fs::join(tree, "数据 ✓")
-  let _ = must(fs::create_dir(w, sub), "mkdir sub")
+  let _ = mustf(fs::create_dir(w, sub), "mkdir sub")
   put(w, fs::join(sub, "b.txt"), "beta\n")
   let deep = fs::join(sub, "deep")
-  let _ = must(fs::create_dir(w, deep), "mkdir deep")
+  let _ = mustf(fs::create_dir(w, deep), "mkdir deep")
   put(w, fs::join(deep, "c.txt"), "gamma\n")
   let ro = fs::join(tree, "ro.txt")
   put(w, ro, "read-only\n")
@@ -165,12 +176,12 @@ fn mkfixture(w : World, dir : String) -> Unit {
   // links: say so, and the script expects the link-free tree.
   match fs::symlink(w, outside, fs::join(sub, "to-outside")) {
     Ok(_) => {
-      must(fs::symlink(w, "..", fs::join(deep, "up")), "link loop")
+      mustf(fs::symlink(w, "..", fs::join(deep, "up")), "link loop")
       io_println(w, "fixture ok")
     }
     Err(e) => {
-      check(fs::is_windows(), "symlink: " + e)
-      io_println(w, "fixture ok (no symlinks: " + e + ")")
+      check(fs::is_windows(), "symlink: " + e.message)
+      io_println(w, "fixture ok (no symlinks: " + e.message + ")")
     }
   }
 }
@@ -179,7 +190,7 @@ fn mkfixture(w : World, dir : String) -> Unit {
 
 fn lock_file(w : World, path : String) -> fs::File {
   let o = fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }
-  must(fs::open(w, path, o), "open lock " + path)
+  mustf(fs::open(w, path, o), "open lock " + path)
 }
 
 /// Child: take the lock (`shared` or exclusive), say `locked`, hold it until
@@ -187,9 +198,9 @@ fn lock_file(w : World, path : String) -> fs::File {
 fn lock_holder(w : World, path : String, shared : Bool) -> Unit {
   let f = lock_file(w, path)
   if shared {
-    must(fs::lock_shared(w, f), "lock_shared")
+    mustf(fs::lock_shared(w, f), "lock_shared")
   } else {
-    must(fs::lock(w, f), "lock")
+    mustf(fs::lock(w, f), "lock")
   }
   io_println(w, "locked")
   while true {
@@ -198,20 +209,20 @@ fn lock_holder(w : World, path : String, shared : Bool) -> Unit {
       None => break
     }
   }
-  must(fs::unlock(w, f), "unlock")
-  must(fs::close(w, f), "close")
+  mustf(fs::unlock(w, f), "unlock")
+  mustf(fs::close(w, f), "close")
 }
 
 /// Child: `busy` if a non-blocking attempt fails, then block for the lock,
 /// `got` once held, and exit.
 fn lock_waiter(w : World, path : String) -> Unit {
   let f = lock_file(w, path)
-  if !must(fs::try_lock(w, f), "try_lock") {
+  if !mustf(fs::try_lock(w, f), "try_lock") {
     io_println(w, "busy")
-    must(fs::lock(w, f), "blocking lock")
+    mustf(fs::lock(w, f), "blocking lock")
   }
   io_println(w, "got")
-  must(fs::close(w, f), "close")
+  mustf(fs::close(w, f), "close")
 }
 
 fn self_exe(w : World) -> String {
@@ -268,8 +279,8 @@ fn drive(w : World, tmp : String) -> Unit {
   let a = spawn_self(w, exe, "hold", path)
   let ap = pipe_of(a)
   check(read_line_of(w, ap) == "locked", "holder locked")
-  check(!must(fs::try_lock(w, mine), "try_lock vs holder"), "held elsewhere")
-  check(!must(fs::try_lock_shared(w, mine), "try_lock_shared vs holder"), "shared blocked by exclusive")
+  check(!mustf(fs::try_lock(w, mine), "try_lock vs holder"), "held elsewhere")
+  check(!mustf(fs::try_lock_shared(w, mine), "try_lock_shared vs holder"), "shared blocked by exclusive")
   let b = spawn_self(w, exe, "wait", path)
   let bp = pipe_of(b)
   check(read_line_of(w, bp) == "busy", "waiter saw busy")
@@ -277,35 +288,120 @@ fn drive(w : World, tmp : String) -> Unit {
   check(read_line_of(w, bp) == "got", "waiter got the lock after release")
   check(exit_code(w, a) == 0, "holder exit")
   check(exit_code(w, b) == 0, "waiter exit")
-  check(must(fs::try_lock(w, mine), "try_lock after both"), "free again")
-  must(fs::unlock(w, mine), "unlock")
+  check(mustf(fs::try_lock(w, mine), "try_lock after both"), "free again")
+  mustf(fs::unlock(w, mine), "unlock")
 
   // 2. A holder killed without releasing: the kernel frees the lock.
   let c = spawn_self(w, exe, "hold", path)
   let cp = pipe_of(c)
   check(read_line_of(w, cp) == "locked", "victim locked")
-  check(!must(fs::try_lock(w, mine), "try_lock vs victim"), "victim holds it")
+  check(!mustf(fs::try_lock(w, mine), "try_lock vs victim"), "victim holds it")
   must(proc::child_kill_tree(w, c), "kill victim")
   let _ = exit_code(w, c)
   // Blocking, not try_lock: Windows may release a dead holder's lock a moment
   // after the process is gone; the kernel must release it eventually.
-  must(fs::lock(w, mine), "lock after kill")
-  must(fs::unlock(w, mine), "unlock")
+  mustf(fs::lock(w, mine), "lock after kill")
+  mustf(fs::unlock(w, mine), "unlock")
 
   // 3. Shared holders coexist; exclusive waits for them.
   let d = spawn_self(w, exe, "hold-shared", path)
   let dp = pipe_of(d)
   check(read_line_of(w, dp) == "locked", "shared holder")
-  check(must(fs::try_lock_shared(w, mine), "shared alongside"), "shared + shared")
+  check(mustf(fs::try_lock_shared(w, mine), "shared alongside"), "shared + shared")
   let other = lock_file(w, path)
-  check(!must(fs::try_lock(w, other), "exclusive vs shared"), "exclusive blocked by shared")
-  must(fs::close(w, other), "close other")
-  must(fs::unlock(w, mine), "unlock shared")
+  check(!mustf(fs::try_lock(w, other), "exclusive vs shared"), "exclusive blocked by shared")
+  mustf(fs::close(w, other), "close other")
+  mustf(fs::unlock(w, mine), "unlock shared")
   proc::child_close_stdin(w, d)
   check(exit_code(w, d) == 0, "shared holder exit")
-  must(fs::close(w, mine), "close")
-  must(fs::close(w, mine), "close twice")
+  mustf(fs::close(w, mine), "close")
+  mustf(fs::close(w, mine), "close twice")
   io_println(w, "fs_e2e locks ok")
+}
+
+// ---- ioerr example 1: a missing config file means the defaults ------------
+
+/// The first line of the config file at `path`; a file that does not exist
+/// gives the defaults, every other failure (a directory, no permission, ...)
+/// is an error the caller reports.
+fn load_config(w : World, path : String) -> Result[String, ioerr::IoError] {
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(e) => {
+      if ioerr::is_not_found(e) {
+        return Ok("<defaults>")
+      }
+      return Err(e)
+    }
+  }
+  let lr = fs::line_reader(f, 0)
+  let first = match fs::read_line(w, lr) {
+    Ok(fs::Line::Text(t)) => t
+    Ok(fs::Line::Eof) => ""
+    Err(e) => {
+      let _ = fs::close(w, f)
+      return Err(e)
+    }
+  }
+  fs::close(w, f)?
+  Ok(first)
+}
+
+fn tool_config(w : World, path : String) -> Int {
+  match load_config(w, path) {
+    Ok(v) => {
+      io_println(w, "config: " + v)
+      0
+    }
+    Err(e) => {
+      io_println(w, "config error: " + ioerr::kind_name(e.kind))
+      2
+    }
+  }
+}
+
+// ---- ioerr example 2: `?` on fs:: calls in a Result[_, String] function ---
+
+/// Copies `src` to `dst` line by line, upper-casing ASCII letters. Returns
+/// `Result[Unit, String]`: each `fs::` call's `IoError` converts to its message
+/// through `?` (`#into IoError::to_string`).
+fn upcase(w : World, src : String, dst : String) -> Result[Unit, String] {
+  let f = fs::open_read(w, src)?
+  let out = fs::create(w, dst)?
+  let lr = fs::line_reader(f, 0)
+  while true {
+    match fs::read_line(w, lr)? {
+      fs::Line::Text(t) => {
+        let b = t.to_bytes()
+        let mut i = 0
+        while i < b.length() {
+          let c = b[i].to_int()
+          if c >= 97 && c <= 122 {
+            b[i] = (c - 32).to_byte()
+          }
+          i = i + 1
+        }
+        fs::write_str(w, out, b.to_string() + "\n")?
+      }
+      fs::Line::Eof => break
+    }
+  }
+  fs::close(w, out)?
+  fs::close(w, f)?
+  Ok(())
+}
+
+fn tool_upcase(w : World, src : String, dst : String) -> Int {
+  match upcase(w, src, dst) {
+    Ok(_) => {
+      io_println(w, "upcase ok")
+      0
+    }
+    Err(msg) => {
+      io_println(w, "upcase error: " + msg)
+      3
+    }
+  }
 }
 
 pub fn main(w : World) -> Int {
@@ -335,8 +431,12 @@ pub fn main(w : World) -> Int {
     lock_waiter(w, rest[0])
   } else if mode == "drive" {
     drive(w, rest[0])
+  } else if mode == "config" {
+    return tool_config(w, rest[0])
+  } else if mode == "upcase" {
+    return tool_upcase(w, rest[0], rest[1])
   } else {
-    panic("usage: fs_e2e rmrf|cpr|find|hash|mkfixture|hold|hold-shared|wait|drive ...")
+    panic("usage: fs_e2e rmrf|cpr|find|hash|mkfixture|hold|hold-shared|wait|drive|config|upcase ...")
   }
   0
 }

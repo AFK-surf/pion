@@ -41,7 +41,7 @@ if [ "${1:-}" = "--group" ]; then
   mkdir -p "$PION_CACHE_DIR"
   case "$GROUP" in
     std_tests)
-      for TPKG in examples/text_stats std/json std/http std/net std/regex std/proc std/os std/fs std/term std/tls std/fetch; do
+      for TPKG in examples/text_stats std/json std/http std/net std/regex std/proc std/os std/fs std/ioerr std/term std/tls std/fetch; do
         if [ "$TPKG" = "examples/text_stats" ]; then
           TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")
         elif [ "$TPKG" = "std/tls" ] || [ "$TPKG" = "std/fetch" ]; then
@@ -73,7 +73,9 @@ if [ "${1:-}" = "--group" ]; then
       printf '%s' "$INIT_TEST" | grep -q '"failed":0'
       "$PIONC2" run "$G_TMP/demo"
       "$PIONC2" fmt --check --json "$G_TMP/demo" | grep -q '"ok":true'
-      for DPKG in std/json std/http std/regex std/proc std/os std/fs std/term std/fetch; do
+      # std/ioerr: every error code pion_ioerr.h maps is documented in SPEC.md.
+      sh "$ROOT_DIR/scripts/check-ioerr-spec.sh"
+      for DPKG in std/json std/http std/regex std/proc std/os std/fs std/ioerr std/term std/fetch; do
         "$PIONC2" doc --json "$ROOT_DIR/$DPKG" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("pionc2 doc --json %s -> valid JSON, %d package(s), %d public item(s)" % (sys.argv[1], len(d["packages"]), sum(len(p["items"]) for p in d["packages"])))' "$DPKG"
       done
       echo "[SUMMARY] std_tests (std/*, text_stats, regex 9/9 ReDoS, init, doc): OK"
@@ -371,7 +373,7 @@ FMT_OUT=$("$PIONC2" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DI
   "$ROOT_DIR/tests/e2e/net_ffi.pion" "$ROOT_DIR/tests/e2e/link_z" "$ROOT_DIR/examples/http_kv_service" \
   "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/examples/sqlite_indexer" \
   "$ROOT_DIR/tests/e2e/utf8_text.pion" "$ROOT_DIR/std/regex" "$ROOT_DIR/std/proc" "$ROOT_DIR/std/proc/e2e/app" "$ROOT_DIR/std/os" "$ROOT_DIR/std/fs" "$ROOT_DIR/std/fs/e2e/app" \
-  "$ROOT_DIR/std/term" "$ROOT_DIR/std/term/e2e/app" "$ROOT_DIR/std/tls" \
+  "$ROOT_DIR/std/ioerr" "$ROOT_DIR/std/term" "$ROOT_DIR/std/term/e2e/app" "$ROOT_DIR/std/tls" \
   "$ROOT_DIR/std/dial" "$ROOT_DIR/std/fetch" "$ROOT_DIR/std/fetch/e2e/app" \
   "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" "$ROOT_DIR/examples/https_server" \
   "$ROOT_DIR/tests/e2e/dyn_trait.pion" "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" \

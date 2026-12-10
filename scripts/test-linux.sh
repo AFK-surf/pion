@@ -70,6 +70,12 @@ if [ "${1:-}" = "--group" ]; then
       echo "pionc_linux test --json std/term -> $TERM_JSON"
       printf '%s' "$TERM_JSON" | grep -q '"ok":true'
       printf '%s' "$TERM_JSON" | grep -q '"failed":0'
+      # std/ioerr: errno / Windows / getaddrinfo code -> ErrorKind tables, records, `?` via #into.
+      IOERR_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/ioerr")"
+      echo "pionc_linux test --json std/ioerr -> $IOERR_JSON"
+      printf '%s' "$IOERR_JSON" | grep -q '"ok":true'
+      printf '%s' "$IOERR_JSON" | grep -q '"failed":0'
+      sh "$ROOT_DIR/scripts/check-ioerr-spec.sh"
       echo "[SUMMARY] std_tests (text_stats, std/*, http_event_server): OK"
       ;;
     standalone_e2e)
@@ -625,7 +631,7 @@ if [ "$HTTP_OUT" != "$(printf 'http in-process ok\nhttp_request ok: 200 text/pla
 fi
 
 FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std/json" "$ROOT_DIR/std/http" \
-  "$ROOT_DIR/std/net" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/std/regex" "$ROOT_DIR/std/proc" "$ROOT_DIR/std/proc/e2e/app" "$ROOT_DIR/std/os" "$ROOT_DIR/std/os/e2e/app" "$ROOT_DIR/std/fs" "$ROOT_DIR/std/fs/e2e/app" "$ROOT_DIR/std/term" "$ROOT_DIR/std/term/e2e/app" "$ROOT_DIR/std/tls" "$ROOT_DIR/std/dial" "$ROOT_DIR/std/fetch" "$ROOT_DIR/std/fetch/e2e/app" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
+  "$ROOT_DIR/std/net" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/std/regex" "$ROOT_DIR/std/proc" "$ROOT_DIR/std/proc/e2e/app" "$ROOT_DIR/std/os" "$ROOT_DIR/std/os/e2e/app" "$ROOT_DIR/std/fs" "$ROOT_DIR/std/fs/e2e/app" "$ROOT_DIR/std/ioerr" "$ROOT_DIR/std/term" "$ROOT_DIR/std/term/e2e/app" "$ROOT_DIR/std/tls" "$ROOT_DIR/std/dial" "$ROOT_DIR/std/fetch" "$ROOT_DIR/std/fetch/e2e/app" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
   "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
   "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station")"
 echo "pionc_linux fmt --check --json -> $FMT_JSON"

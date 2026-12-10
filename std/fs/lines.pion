@@ -2,6 +2,8 @@
 ///| in pure Pion. Memory stays bounded by `max_line` plus one 64 KiB chunk,
 ///| whatever the file size.
 
+import "ioerr"
+
 /// Buffered line-by-line reader over a `File` (see `line_reader`).
 pub struct LineReader {
   file : File
@@ -11,7 +13,7 @@ pub struct LineReader {
   mut len : Int
   mut scanned : Int
   mut eof : Bool
-  mut failed : String
+  mut failed : Option[ioerr::IoError]
 }
 
 /// One `read_line` result.
@@ -24,14 +26,14 @@ pub enum Line {
 /// `max_line` bytes (terminator excluded; `max_line <= 0` means 1 MiB).
 pub fn line_reader(f : File, max_line : Int) -> LineReader {
   let cap = if max_line <= 0 { 1048576 } else { max_line }
-  LineReader::{ file: f, max_line: cap, buf: Bytes::new(CHUNK), pos: 0, len: 0, scanned: 0, eof: false, failed: "" }
+  LineReader::{ file: f, max_line: cap, buf: Bytes::new(CHUNK), pos: 0, len: 0, scanned: 0, eof: false, failed: None }
 }
 
 /// The next line without its `\n` or `\r\n` terminator. A last line with no
 /// terminator is returned as is; afterwards (and for an empty file) `Eof`.
-/// A line longer than `max_line` is `Err`, and so is every later call (the
-/// reader stops, like `bufio.Scanner`). Lines are decoded as UTF-8.
-pub fn read_line(w : World, r : LineReader) -> Result[Line, String] {
+/// A line longer than `max_line` is `Err` of kind `InvalidData`, and so is
+/// every later call (the reader stops, like `bufio.Scanner`). Lines are decoded as UTF-8.
+pub fn read_line(w : World, r : LineReader) -> Result[Line, ioerr::IoError] {
   let _ = w
   read_line_impl(r)
 }
@@ -44,14 +46,19 @@ fn strip_cr(b : Bytes, start : Int, end : Int) -> Int {
   }
 }
 
-fn too_long(r : LineReader) -> Result[Line, String] {
-  r.failed = "read_line: line longer than " + r.max_line.to_string() + " bytes: " + r.file.path
-  Err(r.failed)
+fn too_long(r : LineReader) -> Result[Line, ioerr::IoError] {
+  let e = ioerr::new(
+    ioerr::ErrorKind::InvalidData,
+    "read_line: line longer than " + r.max_line.to_string() + " bytes: " + r.file.path,
+  )
+  r.failed = Some(e)
+  Err(e)
 }
 
-fn read_line_impl(r : LineReader) -> Result[Line, String] {
-  if r.failed != "" {
-    return Err(r.failed)
+fn read_line_impl(r : LineReader) -> Result[Line, ioerr::IoError] {
+  match r.failed {
+    Some(e) => return Err(e)
+    None => ()
   }
   while true {
     let b = r.buf
@@ -94,7 +101,7 @@ fn read_line_impl(r : LineReader) -> Result[Line, String] {
 
 /// Moves the unread bytes to the front, grows the buffer when full, and
 /// reads one more chunk (setting `eof` at end of file).
-fn refill(r : LineReader) -> Result[Unit, String] {
+fn refill(r : LineReader) -> Result[Unit, ioerr::IoError] {
   let pending = r.len - r.pos
   let cur = r.buf
   let mut dst = cur

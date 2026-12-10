@@ -59,4 +59,12 @@ int32_t pion_fs_test_note_links(int32_t ok, const char *err) {
     }
     return 0;
 }
+/* One greppable stderr line (kept in CI logs) for a test branch that could
+ * not run on this host. */
+int32_t pion_fs_test_note(const char *line) {
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+    return 0;
+}
+
 #endif
