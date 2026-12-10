@@ -223,7 +223,7 @@ fn main(world : World) -> Unit {
   // argc == 1: Native (strict bit-exact quiet NaN on dynamic, literal, and expression sNaN).
   // argc == 2: Wasm32 raw / dev (quiet NaN per WebAssembly aux-nans on all dynamic, literal, and expression sNaN).
   // argc == 3: Wasm32 + external wasm-opt (quiet NaN on all runtime dynamic sNaN; NaN on compile-time folded sNaN,
-  //            since external Binaryen builds on Linux glibc may leave constant-folded sNaN unquietened per SPEC.md:117).
+  //            since external Binaryen builds on Linux glibc may leave constant-folded sNaN unquietened per SPEC.md §3.1 "Directed floating-point rounding").
   let mode = argc
   let d1_u32 = (if mode == 1 { argc } else if mode == 2 { argc - 1 } else { argc - 2 }) as UInt
   let d1_u64 = (if mode == 1 { argc } else if mode == 2 { argc - 1 } else { argc - 2 }) as UInt64
@@ -743,7 +743,7 @@ if command -v node >/dev/null 2>&1; then
     exit 1
   }
   # Also verify Wasm32 dev + no-wasm-opt release (mode=2: quiet NaN on all dynamic+const sNaN)
-  # + default wasm-opt release (mode=3: quiet NaN on runtime dynamic sNaN, NaN on const sNaN per SPEC.md:117)
+  # + default wasm-opt release (mode=3: quiet NaN on runtime dynamic sNaN, NaN on const sNaN per SPEC.md §3.1 "Directed floating-point rounding")
   "$PIONC" build --target wasm32 "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_dev.wasm"
   [ "$(node "$WASM_RT" "$TMP_DIR/p146_cn_dev.wasm" --wasm-raw)" = "const_nan_ok" ] || { echo "FAIL: wasm32 dev const sNaN parity"; exit 1; }
   PION_NO_WASM_OPT=1 "$PIONC" build --target wasm32 --release "$TMP_DIR/p146_const_nan.pion" -o "$TMP_DIR/p146_cn_rel.wasm"
