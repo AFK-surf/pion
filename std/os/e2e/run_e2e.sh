@@ -71,6 +71,19 @@ case "$(uname -s)" in
     ;;
 esac
 
+# A full disk: stdout on /dev/full (Linux only) fails every write with ENOSPC,
+# which is StorageFull, for a direct write and for a BufWriter flush.
+if [ "$(uname -s)" = Linux ] && [ -c /dev/full ]; then
+  "$APP" full "$TMP_DIR/full.txt" > /dev/full
+  FULL_RES=$(cat "$TMP_DIR/full.txt" 2>/dev/null || true)
+  if [ "$FULL_RES" != "write=storage_full:28;flush=storage_full:28" ]; then
+    echo "FAIL: std/os stdout on /dev/full: '$FULL_RES'" >&2
+    exit 1
+  fi
+else
+  echo "SKIP: std/os e2e stdout on /dev/full (Linux only; StorageFull from ENOSPC covered by the mapping table elsewhere)"
+fi
+
 # `?` on an IoError in a Result[_, String] function (#into to String).
 INTO_OUT=$("$APP" into | tr -d '\r')
 if [ "$INTO_OUT" != "$(printf 'into-ok\nbw-into-ok')" ]; then
