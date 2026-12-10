@@ -20,6 +20,10 @@
 #      reaches a second package of an already-kept commit, in-repo `path`
 #      deps — and prunes the rest; a missing or empty lockfile list fails
 #      closed before anything is removed.
+#   5. `--drop-ssa` keeps `ssa/*.syms`, so a `--profile` build still hits;
+#      a unit missed for a lost sidecar reports `profile_syms_missing`;
+#      `--used-since` keeps the rows used since then (a plain and a profiled
+#      rebuild hit 100%) and drops the rest.
 #
 # Usage: sh tests/e2e/cache_pack_ci_and_key/run_e2e.sh <pionc>
 set -eu
@@ -410,4 +414,113 @@ jassert "$OUT" 'd["cache_dir"] == "'"$CAS2"'" and d["git_dir"].endswith("/git2")
 [ ! -e "$TMP_DIR/elsewhere" ] || fail "pack-ci touched \$PION_CACHE_DIR despite --cache-dir"
 echo "[PASS] pack-ci --locks"
 
-echo "[SUMMARY] cache_pack_ci_and_key: cache key + pack-ci (default, drop flags, max-mb, live pin, locks) passed"
+# ============================================================================
+# 5. `--drop-ssa` keeps the `.syms` sidecars `--profile` builds need, a unit
+#    skipped for a missing sidecar says so (`--diag-compile`
+#    `profile_syms_missing`), and `--used-since` keeps exactly the working set
+# ============================================================================
+CAS5="$TMP_DIR/cas5"
+P5="$TMP_DIR/p5"
+mkdir -p "$P5/liba/src" "$P5/app/src" "$P5/other/src"
+printf '[package]\nname = "liba"\nversion = "0.1.0"\n' > "$P5/liba/pion.toml"
+printf 'pub fn a(n : Int) -> Int {\n  n * 2\n}\n' > "$P5/liba/src/lib.pion"
+printf '[package]\nname = "app5"\nversion = "0.1.0"\n\n[dependencies]\nliba = { path = "../liba" }\n' > "$P5/app/pion.toml"
+printf 'import "liba"\n\npub fn main(world : World) -> Int {\n  io_println(world, liba::a(21).to_string())\n  0\n}\n' > "$P5/app/src/main.pion"
+printf '[package]\nname = "other5"\nversion = "0.1.0"\n\n[dependencies]\nliba = { path = "../liba" }\n' > "$P5/other/pion.toml"
+printf 'import "liba"\n\npub fn main(world : World) -> Int {\n  io_println(world, liba::a(4).to_string())\n  0\n}\n' > "$P5/other/src/main.pion"
+cas_hm() { # cas_hm <diag.json> -> "hit miss syms_missing"
+  python3 -c 'import json, sys; c = json.load(open(sys.argv[1]))["cas"]; print(c["hit"], c["miss"], c["miss_reasons"].get("profile_syms_missing", 0))' "$1"
+}
+prof_build() { # prof_build <diag.json>
+  PION_CACHE_DIR="$CAS5" "$PIONC" build --release --profile=alloc --diag-compile="$1" -o "$TMP_DIR/p5bin" "$P5/app" > /dev/null
+}
+# (PION_KEEP_NATIVE_SSA=1 persists each unit's `.ssa` next to its `.syms`. Never as
+# a prefix of the shell function call: macOS `/bin/sh` (bash in POSIX mode) keeps
+# such an assignment exported after the function returns.)
+PION_KEEP_NATIVE_SSA=1 PION_CACHE_DIR="$CAS5" "$PIONC" build --release --profile=alloc --diag-compile="$TMP_DIR/d5a.json" -o "$TMP_DIR/p5bin" "$P5/app" > /dev/null
+set -- $(cas_hm "$TMP_DIR/d5a.json")
+[ "$1" = 0 ] && [ "$2" = 2 ] || fail "cold --profile build: expected 0 hit / 2 miss, got $*"
+ls "$CAS5/ssa" | grep -q '\.ssa$' || fail "no ssa/*.ssa to drop"
+OUT="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache pack-ci --json --drop-ssa)"
+echo "pack-ci --drop-ssa (profiled CAS) -> $OUT"
+if ls "$CAS5/ssa" | grep -qv '\.syms$'; then fail "--drop-ssa left non-.syms files: $(ls "$CAS5/ssa")"; fi
+[ "$(ls "$CAS5/ssa" | grep -c '\.syms$')" = 2 ] || fail "--drop-ssa removed .syms sidecars: $(ls "$CAS5/ssa" 2>&1)"
+PR="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache prune --json)"
+jassert "$PR" 'd["evicted"] == 0 and d["before_bytes"] == d["after_bytes"]' "index consistent after --drop-ssa kept .syms"
+prof_build "$TMP_DIR/d5b.json"
+set -- $(cas_hm "$TMP_DIR/d5b.json")
+[ "$1" = 2 ] && [ "$2" = 0 ] || fail "--profile build after --drop-ssa: expected 2 hit / 0 miss, got $*"
+# A sidecar lost anyway (older pack, manual cleanup): the miss names its reason.
+rm -f "$CAS5"/ssa/*.syms
+TR5="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS5" "$PIONC" build --release --profile=alloc --diag-compile="$TMP_DIR/d5c.json" -o "$TMP_DIR/p5bin" "$P5/app" 2>&1 >/dev/null)"
+set -- $(cas_hm "$TMP_DIR/d5c.json")
+[ "$2" = 2 ] && [ "$3" = 2 ] || fail "missing .syms: expected 2 misses with reason profile_syms_missing, got $*"
+printf '%s\n' "$TR5" | grep -q 'MISS key=.* reason=profile_syms_missing' || fail "CAS trace lacks reason=profile_syms_missing: $TR5"
+# A package whose SSA exceeds the 4 MiB split threshold is cached as an
+# `obj/<key>.objs` chunk manifest: its lost sidecar is named the same way.
+mkdir -p "$P5/hlib/src" "$P5/happ/src"
+printf '[package]\nname = "hlib"\nversion = "0.1.0"\n' > "$P5/hlib/pion.toml"
+python3 -c '
+for i in range(2500):
+    body = "\n".join("  s = s * %d + (s >> %d) + %d" % (i + j + 3, j % 7 + 1, j) for j in range(12))
+    print("pub fn f%d(x : Int) -> Int {\n  let mut s = x\n%s\n  s\n}\n" % (i, body))
+' > "$P5/hlib/src/lib.pion"
+printf '[package]\nname = "happ"\nversion = "0.1.0"\n\n[dependencies]\nhlib = { path = "../hlib" }\n' > "$P5/happ/pion.toml"
+printf 'import "hlib"\n\npub fn main(world : World) -> Int {\n  io_println(world, hlib::f7(3).to_string())\n  0\n}\n' > "$P5/happ/src/main.pion"
+PION_CACHE_DIR="$CAS5" "$PIONC" build --release --profile=alloc -o "$TMP_DIR/hbin" "$P5/happ" > /dev/null
+ls "$CAS5/obj" | grep -q '\.objs$' || fail "hlib was not cached as a chunk manifest (split)"
+rm -f "$CAS5"/ssa/*.syms
+TRH="$(PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS5" "$PIONC" build --release --profile=alloc --diag-compile="$TMP_DIR/d5h.json" -o "$TMP_DIR/hbin" "$P5/happ" 2>&1 >/dev/null)"
+set -- $(cas_hm "$TMP_DIR/d5h.json")
+[ "$2" = 2 ] && [ "$3" = 2 ] || fail "split package without .syms: expected 2 misses with reason profile_syms_missing, got $*"
+printf '%s\n' "$TRH" | grep -q 'pkg=hlib MISS key=.* reason=profile_syms_missing' || fail "split package MISS lacks the reason: $TRH"
+echo "[PASS] pack-ci --drop-ssa keeps .syms; profile_syms_missing reason"
+
+# --used-since: other5 ran before the cut, app5 (plain + --profile) after it.
+PION_CACHE_DIR="$CAS5" "$PIONC" build --release -o "$TMP_DIR/o5bin" "$P5/other" > /dev/null
+# Age every row as if an earlier job had used it (no sleeping across a second).
+python3 - "$CAS5/index.tsv" <<'PY'
+import sys
+p = sys.argv[1]
+rows = [l.split("\t") for l in open(p).read().splitlines() if l.strip()]
+open(p, "w").write("".join("%s\t%s\t1000\n" % (r[0], r[1]) for r in rows))
+PY
+CUT="$(date +%s)"
+PION_CACHE_DIR="$CAS5" "$PIONC" build --release -o "$TMP_DIR/p5plain" "$P5/app" > /dev/null
+prof_build "$TMP_DIR/d5d.json"
+OUT="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache pack-ci --json --used-since "$CUT")"
+echo "pack-ci --used-since -> $OUT"
+jassert "$OUT" 'd["used_since"] == '"$CUT"' and d["working_set"]["removed_entries"] > 0 and d["working_set"]["kept_entries"] > 0 and d["working_set"]["removed_bytes"] > 0 and d["failed_evictions"] == 0' "--used-since report"
+PR="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache prune --json)"
+jassert "$PR" 'd["evicted"] == 0 and d["before_bytes"] == d["after_bytes"]' "index consistent after --used-since"
+PION_CACHE_DIR="$CAS5" "$PIONC" build --release --diag-compile="$TMP_DIR/d5e.json" -o "$TMP_DIR/p5plain" "$P5/app" > /dev/null
+set -- $(cas_hm "$TMP_DIR/d5e.json")
+[ "$1" = 2 ] && [ "$2" = 0 ] || fail "working set: plain build expected 2 hit / 0 miss, got $*"
+prof_build "$TMP_DIR/d5f.json"
+set -- $(cas_hm "$TMP_DIR/d5f.json")
+[ "$1" = 2 ] && [ "$2" = 0 ] || fail "working set: --profile build expected 2 hit / 0 miss (its .syms were used), got $*"
+PION_CACHE_DIR="$CAS5" "$PIONC" build --release --diag-compile="$TMP_DIR/d5g.json" -o "$TMP_DIR/o5bin" "$P5/other" > /dev/null
+set -- $(cas_hm "$TMP_DIR/d5g.json")
+[ "$1" = 1 ] && [ "$2" = 1 ] || fail "working set: other5's own unit should be gone (1 hit liba / 1 miss), got $*"
+RC=0
+OUT="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache pack-ci --json --used-since soon)" || RC=$?
+[ "$RC" -ne 0 ] || fail "--used-since soon exited 0"
+jassert "$OUT" 'd["ok"] is False and "--used-since" in d["error"]' "bad --used-since fails closed"
+# `--used-since` failures are kept when `--max-mb N` (N > 0) runs after it.
+if [ "$(id -u)" -ne 0 ]; then
+  python3 - "$CAS5/index.tsv" <<'PY'
+import sys
+p = sys.argv[1]
+rows = [l.split("\t") for l in open(p).read().splitlines() if l.strip()]
+open(p, "w").write("".join("%s\t%s\t1000\n" % (r[0], r[1]) for r in rows))
+PY
+  chmod a-w "$CAS5/obj"
+  RC=0
+  OUT="$(PION_CACHE_DIR="$CAS5" "$PIONC" cache pack-ci --json --used-since "$(date +%s)" --max-mb 1000)" || RC=$?
+  chmod u+w "$CAS5/obj"
+  echo "pack-ci --used-since --max-mb (read-only obj/) -> $OUT"
+  jassert "$OUT" 'd["failed_evictions"] > 0 and d["max_mb"] == 1000' "--used-since failures survive --max-mb N"
+fi
+echo "[PASS] pack-ci --used-since working set"
+
+echo "[SUMMARY] cache_pack_ci_and_key: cache key + pack-ci (default, drop flags, max-mb, live pin, locks, .syms kept, used-since) passed"

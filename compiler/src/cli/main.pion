@@ -21861,6 +21861,9 @@ struct DrvWsQbeOverlap {
 struct DrvWsDagOut {
   pkg_keys : Array[String]
   pkg_was_miss : Array[Bool]
+  /// Missed only because a profiled build found the cached artifact without
+  /// its `ssa/<key>.syms` sidecar (`--diag-compile` reason `profile_syms_missing`).
+  pkg_syms_missing : Array[Bool]
   pkg_obj_done : Array[Bool]
   pkg_unpinned : Array[Bool]
   pkg_ssa_paths : Array[String]
@@ -22264,6 +22267,7 @@ fn drv_ws_run_dag_ex(
   let loaded_imported : Array[Option[ImportedPkg]] = []
   let pkg_keys : Array[String] = []
   let pkg_was_miss : Array[Bool] = []
+  let pkg_syms_missing : Array[Bool] = []
   let pkg_obj_done : Array[Bool] = []
   let pkg_unpinned : Array[Bool] = []
   let pkg_chunk_retries : Array[Int] = []
@@ -22290,6 +22294,7 @@ fn drv_ws_run_dag_ex(
     loaded_imported.push(None)
     pkg_keys.push("")
     pkg_was_miss.push(false)
+    pkg_syms_missing.push(false)
     pkg_obj_done.push(false)
     pkg_unpinned.push(false)
     pkg_chunk_retries.push(0)
@@ -22676,7 +22681,13 @@ fn drv_ws_run_dag_ex(
     }
   }
 
-  let cas_hit_files_present = fn(
+  // A profiled build needs the unit's `.syms` sidecar: a `.o` that a plain
+  // `--release` build cached (same key) has none, so recompile it once.
+  let cas_syms_ok = fn(key : String) -> Bool {
+    !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")
+  }
+  // Every file of a cached package artifact but the `.syms` sidecar.
+  let cas_hit_files_present_but_syms = fn(
     key : String,
     primary_path : String,
     sig_path : String,
@@ -22685,12 +22696,17 @@ fn drv_ws_run_dag_ex(
     drv_is_nonempty_regular_file(world, primary_path) &&
       drv_is_regular_file(sig_path) &&
       drv_is_regular_file(stub_path) &&
-      // A profiled build needs the unit's `.syms` sidecar: a `.o` that a plain
-      // `--release` build cached (same key) has none, so recompile it once.
-      (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) &&
       // When `PION_KEEP_NATIVE_SSA=1` is requested, a warm cache without the
       // package's persisted `.ssa` must re-emit it once.
       (is_wasm || !keep_native_ssa || drv_is_nonempty_regular_file(world, cache_dir + "/ssa/" + key + ".ssa"))
+  }
+  let cas_hit_files_present = fn(
+    key : String,
+    primary_path : String,
+    sig_path : String,
+    stub_path : String,
+  ) -> Bool {
+    cas_syms_ok(key) && cas_hit_files_present_but_syms(key, primary_path, sig_path, stub_path)
   }
 
   let batch_pin_ready_wave = fn() -> Unit {
@@ -22830,15 +22846,27 @@ fn drv_ws_run_dag_ex(
         if already_pinned_ok {
           preverified_hit_key[idx] = ""
         }
-        if already_pinned_ok ||
-          (cas_hit_files_present(key, primary_path, sig_path, stub_path) &&
-            drv_cas_pin_and_verify(
-              world,
-              cache_dir,
-              pin,
-              [key],
-              if !is_wasm && keep_native_ssa { [primary_path, ssa_path] } else { [primary_path] },
-            )) {
+        // `pkg_syms_missing`: the candidate artifact (whole object or chunk
+        // manifest) verified and only the `.syms` sidecar a profiled build
+        // needs was missing, decided where the hit is refused.
+        pkg_syms_missing[idx] = false
+        let syms_ok = cas_syms_ok(key)
+        let verify_primary = fn() -> Bool {
+          drv_cas_pin_and_verify(
+            world,
+            cache_dir,
+            pin,
+            [key],
+            if !is_wasm && keep_native_ssa { [primary_path, ssa_path] } else { [primary_path] },
+          )
+        }
+        let mono_present = !already_pinned_ok &&
+        cas_hit_files_present_but_syms(key, primary_path, sig_path, stub_path)
+        if !already_pinned_ok && !syms_ok && mono_present && verify_primary() {
+          pkg_syms_missing[idx] = true
+          return false
+        }
+        if already_pinned_ok || (syms_ok && mono_present && verify_primary()) {
           let eff_primary = if !is_wasm && pin.lock_handle < 0L {
             match drv_read_chunk_meta(world, cache_dir, key) {
               Some((exp_sz, exp_sha)) =>
@@ -22879,7 +22907,6 @@ fn drv_ws_run_dag_ex(
         if !is_wasm && allow_split &&
           drv_is_regular_file(sig_path) &&
           drv_is_regular_file(stub_path) &&
-          (!emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + key + ".syms")) &&
           (!keep_native_ssa || drv_is_nonempty_regular_file(world, ssa_path)) {
           match drv_read_unit_manifest(world, cache_dir, key) {
             Some(man) => {
@@ -22906,6 +22933,10 @@ fn drv_ws_run_dag_ex(
               // Always verify every manifest chunk (never short-circuit behind `all_ok`)
               // so coexisting missing + corrupt chunks are all marked in `dag_bad_chunks`.
               let man_ok = drv_verify_manifest_chunks(world, cache_dir, man, dag_sha_memo, dag_osha_updated, dag_bad_chunks)
+              if all_ok && man_ok && !syms_ok {
+                pkg_syms_missing[idx] = true
+                return false
+              }
               if all_ok && man_ok {
                 let mut eff_objs = c_objs
                 let mut hit_ready = false
@@ -23055,11 +23086,20 @@ fn drv_ws_run_dag_ex(
       if cas_hit {
         unlock_dependents(idx)
       } else {
+        // A profiled build that found the artifact but not its `.syms`
+        // sidecar (e.g. after `pionc cache pack-ci --drop-ssa` of an older
+        // pionc) recompiles: say so in `--diag-compile` and the CAS trace.
+        let syms_missing = pkg_syms_missing[idx]
         if trace_cas {
           let tag = if is_wasm { "[cas-wasm]" } else { "[cas]" }
           io_eprintln(
             world,
-            tag + " pkg=" + node.declared_name + " MISS key=" + drv_prefix16(key),
+            tag +
+            " pkg=" +
+            node.declared_name +
+            " MISS key=" +
+            drv_prefix16(key) +
+            (if syms_missing { " reason=profile_syms_missing" } else { "" }),
           )
         }
         drv_ws_insert_sorted(ready_miss, idx)
@@ -24554,6 +24594,7 @@ fn drv_ws_run_dag_ex(
   Ok(DrvWsDagOut::{
     pkg_keys: pkg_keys,
     pkg_was_miss: pkg_was_miss,
+    pkg_syms_missing: pkg_syms_missing,
     pkg_obj_done: pkg_obj_done,
     pkg_unpinned: pkg_unpinned,
     pkg_ssa_paths: pkg_ssa_paths,
@@ -25634,7 +25675,18 @@ fn drv_build_nodes_objects_entry(
       continue
     }
     if diag is Some(d) {
-      drv_diag_cas(d, "native_workspace_packages", !dag.pkg_was_miss[k], if diag_cold { "cold" } else { "cold_or_key_changed" })
+      drv_diag_cas(
+        d,
+        "native_workspace_packages",
+        !dag.pkg_was_miss[k],
+        if dag.pkg_syms_missing[k] {
+          "profile_syms_missing"
+        } else if diag_cold {
+          "cold"
+        } else {
+          "cold_or_key_changed"
+        },
+      )
     }
     drv_cas_pin_add(pin, dag.pkg_keys[k])
     let ckeys = dag.pkg_chunk_keys[k]
@@ -26523,7 +26575,14 @@ fn drv_build_wasm_targets_ex(
         let link_key_sb = StringBuilder()
         let mut k = 0
         while k < n {
-          if diag is Some(d) { drv_diag_cas(d, "wasm_package_ssa", !dag.pkg_was_miss[k], "cold_or_key_changed") }
+          if diag is Some(d) {
+            drv_diag_cas(
+              d,
+              "wasm_package_ssa",
+              !dag.pkg_was_miss[k],
+              if dag.pkg_syms_missing[k] { "profile_syms_missing" } else { "cold_or_key_changed" },
+            )
+          }
           drv_cas_pin_add(pin, dag.pkg_keys[k])
           if dag.pkg_was_miss[k] {
             new_keys.push(dag.pkg_keys[k])
@@ -29298,6 +29357,9 @@ fn drv_build_targets_with_pin(
     let unit_chunk_keys : Array[Array[String]] = []
     let miss_indices : Array[Int] = []
     let is_miss : Array[Bool] = []
+    // Units whose objects verified but whose `.syms` sidecar a profiled build
+    // needs is missing (`--diag-compile` reason `profile_syms_missing`).
+    let unit_syms_missing : Array[Bool] = []
     let pkg_key_sb = StringBuilder()
     pkg_key_sb.write_string(compiler_fp)
     pkg_key_sb.write_string(":")
@@ -29331,6 +29393,7 @@ fn drv_build_targets_with_pin(
       unit_objs.push([])
       unit_chunk_keys.push([])
       is_miss.push(true)
+      unit_syms_missing.push(false)
       // Action cache: the unit manifest lists its chunk objects (link order).
       match drv_read_unit_manifest(world, cache_dir, ukey) {
         Some(man) => {
@@ -29403,6 +29466,9 @@ fn drv_build_targets_with_pin(
         // (by a plain `--release` build of the same key) once.
         let man_ok = drv_verify_manifest_chunks(world, cache_dir, cand_mans[ci], unit_sha_memo, unit_osha_updated, unit_bad_chunks)
         let syms_ok = !emit_syms || drv_is_regular_file(cache_dir + "/ssa/" + unit_keys[uidx] + ".syms")
+        if ok_o && man_ok && !syms_ok {
+          unit_syms_missing[uidx] = true
+        }
         if ok_o && man_ok && syms_ok {
           is_miss[uidx] = false
           unit_objs[uidx] = cand_objs[ci]
@@ -29461,6 +29527,7 @@ fn drv_build_targets_with_pin(
         while index < n_units {
           let previous_source = match d.prior_sources.get(paths[index]) { Some(hash) => hash; None => "" }
           let reason = if !is_miss[index] { "" }
+            else if unit_syms_missing[index] { "profile_syms_missing" }
             else if drv_is_regular_file(drv_unit_manifest_path(cache_dir, unit_keys[index])) { "artifact_missing_or_invalid" }
             else if diag_cold { "cold" }
             else if previous_source != "" && previous_source != src_hashes[index] { "src_changed" }
@@ -48608,12 +48675,20 @@ fn drv_pack_ci_total_bytes(
 }
 
 ///|
+/// Files a dropped bucket keeps: `--drop-ssa` removes the large `ssa/<key>.ssa`
+/// texts but keeps the small `ssa/<key>.syms` sidecars, without which every
+/// `--profile` build would recompile each cached unit.
+fn drv_pack_ci_keeps_in_dropped(bucket : String, name : String) -> Bool {
+  bucket == "ssa" && drv_ends_with(name, ".syms")
+}
+
+///|
 /// `pionc cache pack-ci`: shrinks the CAS and git dependency cache to what a
 /// later CI job can reuse before it is uploaded (see SPEC.md). Transient
 /// per-process state (dead `pins/`, `ssa_tmp/`, `ws_stage/`, `inflight/`,
 /// `.pion_ld.*` / `.pion_ws.*` / `*.tmp.*`, bare `repos/` / `repos-v2/`,
-/// `trash/`) is always dropped; `ssa/` (Wasm32's primary CAS artefact),
-/// `testbin/`+`testmeta/` and `bin/` only on request;
+/// `trash/`) is always dropped; `ssa/` (Wasm32's primary CAS artefact; its
+/// `.syms` sidecars stay), `testbin/`+`testmeta/` and `bin/` only on request;
 /// `--locks` evicts checkouts no lockfile references; `--max-mb` LRU-trims the
 /// rest. Live peers are respected throughout: pinned CAS keys, locked stages,
 /// pinned or locked git checkouts and repos are never touched.
@@ -48632,6 +48707,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
   let mut drop_bin = false
   let mut drop_ssa = false
   let mut max_mb = -1L
+  let mut used_since_s = -1L
   let mut locks_given = false
   let locks : Array[String] = []
   let mut i = start
@@ -48685,6 +48761,19 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       Some(Ok((v, ni))) => {
         locks_given = true
         drv_cache_split_list(v, locks)
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    match drv_cache_opt_value(args, i, "--used-since") {
+      Some(Err(_)) => return drv_cmd_fail(world, as_json, "--used-since requires a Unix time in seconds")
+      Some(Ok((v, ni))) => {
+        let t = drv_parse_nonneg_int64(v, -1L)
+        if t < 0L {
+          return drv_cmd_fail(world, as_json, "invalid --used-since value `" + v + "`")
+        }
+        used_since_s = t
         i = ni
         continue
       }
@@ -48759,6 +48848,10 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
   let mut failed_evictions = 0
   let mut dropped_rows = 0
   let mut index_bytes = 0L
+  let mut ws_kept_entries = 0
+  let mut ws_kept_bytes = 0L
+  let mut ws_removed_entries = 0
+  let mut ws_removed_bytes = 0L
   let now = clock_now_ms(world)
   let cache_kind = drv_lstat_kind(cache_dir)
   if cache_kind == 2 || cache_kind == 3 {
@@ -48833,7 +48926,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       let mut fi = 0
       while fi < files.length() {
         let (bucket, rel) = files[fi]
-        if drop_set.contains(bucket) {
+        if drop_set.contains(bucket) && !drv_pack_ci_keeps_in_dropped(bucket, rel) {
           let bk = bucket
           let rn = rel
           let sz = c_cli_cas_file_size_nofollow(drv_cpath(cd), drv_cpath(bk), drv_cpath(rn))
@@ -48876,7 +48969,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
               let (f, b) = drv_pack_ci_reap_transient(world, p, quiescent, now)
               removed_files = removed_files + f
               removed_bytes = removed_bytes + b
-            } else if pk == 1 {
+            } else if pk == 1 && !drv_pack_ci_keeps_in_dropped(bucket, name) {
               let bk = bucket
               let rn = name
               let sz = c_cli_cas_file_size_nofollow(drv_cpath(cd), drv_cpath(bk), drv_cpath(rn))
@@ -48892,6 +48985,43 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
         drv_pack_ci_note_dir(world, removed_dirs, bucket, bdir, b_before)
       }
       dpi = dpi + 1
+    }
+    // 2b. `--used-since`: keep only the working set, i.e. the rows some run
+    //     read or wrote since then (every build/test/check run refreshes
+    //     `last_access_ms` of all the keys it used when it finishes);
+    //     pinned rows always stay.
+    let mut kept_rows = kept_rows
+    if used_since_s >= 0L {
+      let since_ms = drv_clamp_mul_bytes(used_since_s, 1000L, 9000000000000L)
+      let (wf0, wb0) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
+      let ws_rows : Array[CasEntry] = []
+      for e in kept_rows {
+        if prot_keys.contains(e.key) || e.last_access_ms >= since_ms {
+          ws_rows.push(e)
+          ws_kept_entries = ws_kept_entries + 1
+          ws_kept_bytes = ws_kept_bytes + e.bytes
+        } else {
+          let sz = drv_cas_key_disk_bytes(world, cache_dir, e.key)
+          if drv_cas_remove_entry(world, cache_dir, e.key) {
+            ws_removed_entries = ws_removed_entries + 1
+            ws_removed_bytes = ws_removed_bytes + sz
+          } else {
+            failed_evictions = failed_evictions + 1
+            let rem = drv_cas_key_disk_bytes(world, cache_dir, e.key)
+            ws_rows.push(CasEntry::{ key: e.key, bytes: rem, last_access_ms: e.last_access_ms })
+            ws_kept_entries = ws_kept_entries + 1
+            ws_kept_bytes = ws_kept_bytes + rem
+          }
+        }
+      }
+      kept_rows = ws_rows
+      let (wf1, wb1) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
+      if wf0 > wf1 {
+        removed_files = removed_files + (wf0 - wf1)
+      }
+      if wb0 > wb1 {
+        removed_bytes = removed_bytes + (wb0 - wb1)
+      }
     }
     // 3. `--max-mb`: LRU-evict unpinned rows down to the soft budget
     //    (`0`: every unpinned row, whatever its size).
@@ -48925,8 +49055,8 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
         }
         let (k2, ev_ok, failed) = drv_cas_evict_to_budget(world, cache_dir, kept_rows, now, budget, skip)
         final_rows = k2
-        evicted_entries = ev_ok
-        failed_evictions = failed.length()
+        evicted_entries = evicted_entries + ev_ok
+        failed_evictions = failed_evictions + failed.length()
       }
       let (bf1, bb1) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
       if bf0 > bf1 {
@@ -49090,6 +49220,22 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
     sb.write_string(dropped_rows.to_string())
     sb.write_string(",\"index_bytes\":")
     sb.write_string(index_bytes.to_string())
+    sb.write_string(",\"used_since\":")
+    sb.write_string(if used_since_s >= 0L { used_since_s.to_string() } else { "null" })
+    sb.write_string(",\"working_set\":")
+    if used_since_s >= 0L {
+      sb.write_string("{\"kept_entries\":")
+      sb.write_string(ws_kept_entries.to_string())
+      sb.write_string(",\"kept_bytes\":")
+      sb.write_string(ws_kept_bytes.to_string())
+      sb.write_string(",\"removed_entries\":")
+      sb.write_string(ws_removed_entries.to_string())
+      sb.write_string(",\"removed_bytes\":")
+      sb.write_string(ws_removed_bytes.to_string())
+      sb.write_string("}")
+    } else {
+      sb.write_string("null")
+    }
     sb.write_string(",\"max_mb\":")
     sb.write_string(if max_mb >= 0L { max_mb.to_string() } else { "null" })
     sb.write_string(",\"evicted_entries\":")
@@ -49147,6 +49293,22 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       " evicted" +
       (if max_mb >= 0L { " (max " + max_mb.to_string() + " MB)" } else { "" }),
     )
+    if used_since_s >= 0L {
+      io_println(
+        world,
+        "  working set (used since " +
+        used_since_s.to_string() +
+        "): " +
+        ws_kept_entries.to_string() +
+        " row(s) / " +
+        ws_kept_bytes.to_string() +
+        " bytes kept, " +
+        ws_removed_entries.to_string() +
+        " row(s) / " +
+        ws_removed_bytes.to_string() +
+        " bytes removed",
+      )
+    }
     io_println(
       world,
       "  git:     " +
@@ -49703,7 +49865,7 @@ fn drv_usage_text() -> String {
   "  pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]\n" +
   "  pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
-  "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
+  "  pionc bench [--json] [--release] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
   "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [input1 ...]\n" +
   "  pionc doc [-p <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
@@ -49718,7 +49880,7 @@ fn drv_usage_text() -> String {
   "  pionc search [--json] [--offline] [--refresh] [--registry <url_or_path>] [--category <cat>] [query...]\n" +
   "  pionc doctor [--target <spec>[,<spec>...] [<project>]] [--json]\n" +
   "  pionc cache stats|prune|clear [--all] [--git-max-mb <N>] [--json]\n" +
-  "  pionc cache pack-ci [--cache-dir <dir>] [--git-dir <dir>] [--locks <p1,p2,...>] [--drop-ssa] [--drop-testbin] [--drop-bin] [--max-mb <N>] [--json]\n" +
+  "  pionc cache pack-ci [--cache-dir <dir>] [--git-dir <dir>] [--locks <p1,p2,...>] [--drop-ssa] [--drop-testbin] [--drop-bin] [--used-since <unix-s>] [--max-mb <N>] [--json]\n" +
   "  pionc cache key [--slot <name>] [--locks <p1,p2,...>] [--cc <path>] [--prefix <str>] [--json]\n" +
   "  pionc clean [--all] [--json]\n" +
   "  pionc --version|-V|version [--json]\n" +
@@ -55177,6 +55339,8 @@ struct DrvBenchSaved {
   target : String
   cpu_count : Int
   pionc_id : String
+  /// `build_profile` of the saved run (`""` for files written before it existed).
+  build_profile : String
   medians : Map[String, Double]
   order : Array[String]
 }
@@ -55284,7 +55448,7 @@ fn drv_bench_json_str(
   results : Array[DrvBenchResult],
 ) -> String {
   let sb = StringBuilder()
-  sb.write_string("{\"schema_version\":1,\"machine_fp\":{\"target\":")
+  sb.write_string("{\"schema_version\":1,\"build_profile\":\"release\",\"machine_fp\":{\"target\":")
   sb.write_string(json_quote(target))
   sb.write_string(",\"cpu_count\":")
   sb.write_string(cpu_count.to_string())
@@ -55403,6 +55567,7 @@ fn drv_bench_parse_saved_json(txt : String) -> Result[DrvBenchSaved, String] {
   cpu_count = drv_parse_pos_int(c_val, 0)
   let (id_val, _) = extract_str_after("\"pionc_id\"", 0)
   pionc_id = id_val
+  let (bp_val, _) = extract_str_after("\"build_profile\"", 0)
   let b_start = drv_find_substr(txt, "\"benchmarks\"", 0)
   if b_start < 0 {
     return Err("invalid bench baseline JSON: missing `benchmarks`")
@@ -55426,6 +55591,7 @@ fn drv_bench_parse_saved_json(txt : String) -> Result[DrvBenchSaved, String] {
     target: target,
     cpu_count: cpu_count,
     pionc_id: pionc_id,
+    build_profile: bp_val,
     medians: medians,
     order: order,
   })
@@ -55434,7 +55600,7 @@ fn drv_bench_parse_saved_json(txt : String) -> Result[DrvBenchSaved, String] {
 ///|
 fn drv_bench_help_text() -> String {
   "usage:\n" +
-  "  pionc bench [--json] [--package|-p <name>] [--filter <substr>] [--target <t>]\n" +
+  "  pionc bench [--json] [--release] [--package|-p <name>] [--filter <substr>] [--target <t>]\n" +
   "              [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>]\n" +
   "              [--save <path>] [--compare <base.json>]\n" +
   "              [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained]\n" +
@@ -55488,6 +55654,16 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       return 0
     } else if a == "--json" {
       as_json = true
+    } else if a == "--release" {
+      // The only build profile of `pionc bench`: accepted for symmetry with
+      // `build` / `run` / `test`.
+      ()
+    } else if a == "--dev" {
+      return drv_cmd_fail(
+        world,
+        as_json,
+        "`pionc bench` only builds the release profile (`--release`, the default): dev-profile timings are not meaningful",
+      )
     } else if a == "--locked" {
       locked = true
     } else if a == "--offline" {
@@ -56531,7 +56707,15 @@ fn drv_bench_execute_pinned(
     }
     let sb = StringBuilder()
     if as_json {
-      sb.write_string("{\"schema_version\":1,\"incomparable\":")
+      sb.write_string("{\"schema_version\":1,\"build_profile\":\"release\",\"base_build_profile\":")
+      sb.write_string(
+        if base.build_profile.length() > 0 {
+          json_quote(base.build_profile)
+        } else {
+          "null"
+        },
+      )
+      sb.write_string(",\"incomparable\":")
       sb.write_string(if incomparable { "true" } else { "false" })
       sb.write_string(",\"machine_fp\":{\"target\":")
       sb.write_string(json_quote(qbe_target))
@@ -56609,6 +56793,7 @@ fn drv_bench_execute_pinned(
       sb.write_string("]}")
       io_println(world, sb.to_string())
     } else {
+      sb.write_string("build profile: release\n")
       if incomparable {
         sb.write_string("WARNING: machine_fp mismatch (incomparable)\n")
       }
@@ -56650,6 +56835,7 @@ fn drv_bench_execute_pinned(
   if as_json {
     io_println(world, report_json)
   } else {
+    io_println(world, "build profile: release")
     let mut ri = 0
     while ri < results.length() {
       let r = results[ri]
