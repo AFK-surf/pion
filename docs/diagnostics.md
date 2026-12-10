@@ -133,6 +133,22 @@ pub fn main() -> String {
 }
 ```
 
+### E_INT_LITERAL_RANGE
+
+An integer literal does not fit its type: a decimal one must lie within the type's range (`Int` is `-2147483648..2147483647`; a unary `-` on the literal makes it negative, and an unsigned literal cannot be negative unless it is zero), a hex one under a `-` too (`-0x80000000` is the `Int` minimum, `-0x1U` is refused), and a hex one without a `-` is a bit pattern whose digits must fit the type's width (32 bits for `Int`). Use a wider type (`9999999999L` is an `Int64`) or a value in range; a decimal `Int` written up to `4294967295` stands for its 32-bit pattern, which the machine edit writes as hex.
+
+```pion before
+pub fn hash_seed() -> Int {
+  2166136261
+}
+```
+
+```pion after
+pub fn hash_seed() -> Int {
+  0x811C9DC5
+}
+```
+
 ### E_TRAIT_METHOD_SIGNATURE
 
 A trait method or its `impl` breaks the trait's signature rules: the impl's parameter types, `mut`, labels or names differ from the trait's, a parameter has a default, or the receiver is wrong. The receiver is a plain first parameter `self` of type `Self` (in an impl, the target type), and the trait decides which methods have one: an impl names its first parameter `self` exactly when the trait does. An optional value is a later `p? : T` parameter, not `self : Option[Self]`. The fix is by hand (`check --fix` applies no edit for it): rename the impl's first parameter and its uses in the body.

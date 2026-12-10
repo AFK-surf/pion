@@ -17986,27 +17986,13 @@ test "step3_w2a: cross-file unit #feff no_arr_mut, stack agg, stack closure, and
   let f_de = j2_extract_fn(ssa_de, "export function w $pion_fn_call_d(")
   assert_true(f_de.length() > 0 && f_de.contains("call $pion_alloc"), "escaping default param ref must heap-allocate:\n" + f_de)
 
-  // Declaring a package struct named `StrView` must trip `bt_shadow` fail-closed guard.
-  let sh_sv_a =
-    #|pub struct StrView {
-    #|  s : String
-    #|}
-    #|pub struct RealBox {
-    #|  s : String
-    #|  n : Int
-    #|}
-    #|pub fn call_fake_sv(s : String) -> Int {
-    #|  let v = RealBox::{ s: s, n: 7 }
-    #|  sib_fake_sv(v)
-    #|}
-  let sh_sv_b = "pub fn sib_fake_sv(v : RealBox) -> Int { v.s.length() + v.n }\n"
-  let prep_shv = match cli_prepare_qbe_units("s3w2a_shv", ["a.pion", "b.pion"], [sh_sv_a, sh_sv_b]) {
-    Ok(p) => p
-    Err(e) => { assert_true(false, "prep_shv failed: " + e); return }
-  }
-  let ssa_shv = emit_qbe_unit(prep_shv, 0, true)
-  let f_shv = j2_extract_fn(ssa_shv, "export function w $pion_fn_call_fake_sv(")
-  assert_true(f_shv.length() > 0 && f_shv.contains("call $pion_alloc"), "user struct StrView shadow must fail-closed to heap:\n" + f_shv)
+  // A package struct named `StrView` (which `bt_shadow` once guarded the
+  // unit-mode summaries against) is refused where it is declared.
+  let shv_cr = check_source_files("s3w2a_shv", ["a.pion"], ["pub struct StrView {\n  s : String\n}\n"])
+  assert_true(
+    shv_cr.diagnostics.length() == 1 && shv_cr.diagnostics[0].code == "E_DUP_DEF",
+    check_result_to_json(shv_cr.diagnostics),
+  )
 
   // 7. AST vs PIR noescape subset invariant (P2-2): for every eligible function and method in
   //    (a_src + b_src) and (adv_a + adv_b), AST #feff agg_noescape_mask & clo_noescape_mask
@@ -18621,26 +18607,19 @@ test "step3_w3b: cross-package .pionstub resolved #feff summaries, adversarial s
   assert_true(dep_stub2.contains("// @pion-feff dep_trans_pure|||"), "stub round-trip must keep dep_trans_pure")
   assert_true(!dep_stub2.contains("// @pion-feff dep_mut_arr|"), "stub round-trip must NOT treat { panic() } as pure")
 
-  // Builtin-shadowing upstream package must fail closed on both agg & borrow.
-  let shadow_src =
-    #|pub struct StrView { n : Int }
-    #|pub struct StringBuilder { n : Int }
-    #|pub fn sh_pure(x : Int) -> Int {
-    #|  let mut s = x
-    #|  let mut i = 0
-    #|  while i < 6 { s = s + i; i = i + 1 }
-    #|  s
-    #|}
-    #|pub fn sh_view(v : StrView) -> Int {
-    #|  let mut s = v.length()
-    #|  let mut i = 0
-    #|  while i < 6 { s = s + i; i = i + 1 }
-    #|  s
-    #|}
-  let sh_cr = check_source_files_with_imports("w3b_sh", ["sh.pion"], [shadow_src], [], true)
-  assert_true(sh_cr.diagnostics.length() == 0, "sh_cr: " + check_result_to_json(sh_cr.diagnostics))
-  let sh_stub = emit_pion_stub_ex(sh_cr.pkg, "", "")
-  assert_true(!sh_stub.contains("// @pion-feff "), "builtin-shadowing pkg must fail closed on all #feff:\n" + sh_stub)
+  // An upstream package cannot shadow a built-in type (which the `#feff`
+  // summaries once had to fail closed for): both declarations are refused.
+  let sh_cr = check_source_files_with_imports(
+    "w3b_sh",
+    ["sh.pion"],
+    ["pub struct StrView { n : Int }\npub struct StringBuilder { n : Int }\n"],
+    [],
+    true,
+  )
+  assert_true(
+    sh_cr.diagnostics.length() == 2 && sh_cr.diagnostics[0].code == "E_DUP_DEF" && sh_cr.diagnostics[1].code == "E_DUP_DEF",
+    "sh_cr: " + check_result_to_json(sh_cr.diagnostics),
+  )
 
   // Downstream consumer calling w3b_dep + w3b_ext (and local forwarding HOF).
   let app_src =

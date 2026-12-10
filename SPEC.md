@@ -308,6 +308,16 @@ compiler/
   - `Int64`: `42L`, `0xFFL`
   - `UInt`: unsigned 32-bit `42U`, `0xFFFF_FFFFU` (and unsuffixed integer literals when expected type is `UInt`)
   - `UInt64`: unsigned 64-bit `42UL`, `0xFFFF_FFFF_FFFF_FFFFUL` (and unsuffixed integer literals when expected type is `UInt64`)
+  - An integer literal fits its type (`E_INT_LITERAL_RANGE` otherwise, read from its text, so a value beyond 64 bits is caught too), wherever it is written (an expression, an argument, an array element, a constant, a pattern).
+    A literal under a unary `-` is the negative of its value, decimal or hex.
+    In an expression that is a unary `-` applied directly to the literal, whatever the spacing or parentheses (`-2147483648`, `- 2147483648` and `-(2147483648)` are the `Int` minimum;
+    in `x - 2147483648` the literal is positive);
+    in a pattern it is the `-` the pattern's syntax allows before the literal token, whatever the spacing (§3.2 `match`).
+    A decimal literal, and a hex literal under a `-`, lies within the type's range (`Int8` `-128..127`, `Int` `-2147483648..2147483647`, `UInt` `0..4294967295`, `Int64` / `UInt64` likewise):
+    `-0x1` is the `Int` `-1`, `-0x80000000` the `Int` minimum and `-0xFFFFFFFF` is refused, and an unsigned literal cannot be negative unless it is zero (`-1U` and `-0x1U` are refused, the bit pattern is `0xFFFFFFFFU`;
+    `-0U` and `-0x0U` are `0`).
+    A hex literal without a `-` is a bit pattern whose digits (leading zeros aside) fit the type's width (`0xFFFFFFFF` is the `Int` `-1`, `0x100000000` is refused).
+    A decimal `Int` literal in `2147483648..4294967295` gets a machine edit to the hex literal of the same 32-bit pattern (`2166136261` → `0x811C9DC5`).
   - `Double`: `3.14`, scientific notation `1e-9`, `1.5E+3`
   - `Float` (alias `Float32`): IEEE-754 32-bit single-precision `1.5f`, `0.0f` (unsuffixed floating literals such as `1.0` or `-2.5` infer `Float` directly in `Float` expected-type contexts—`let : Float`, `Float` parameters/fields/returns—emitting 32-bit `s_<lit>` directly;
     non-literal `Double` values never implicitly convert to `Float` and require explicit `.to_float()`;
@@ -572,8 +582,12 @@ bench "bench name" {
   A positional parameter may be renamed.
   No method of an `impl Trait for T` block takes a default, a method the trait does not declare included (`E_TRAIT_METHOD_SIGNATURE`).
   The receiver `self` of a trait method and of its impl is a plain parameter: `self~` / `self?`, typed or not, is `E_TRAIT_METHOD_SIGNATURE`.
-  A user `struct` or `enum` cannot be named `Array`, `FixedArray`, `ImmArray`, `Option`, `Result`, `Map`, `Channel` or `Mutex` (`E_DUP_DEF` where it is declared): in a type position these names always mean the built-in type;
+  A user `struct` or `enum` cannot be named after a built-in type (`E_DUP_DEF` where it is declared): neither a scalar (`Int`, `Int64`, `Int8`, `UInt`, `UInt64`, `Byte`, `Char`, `Bool`, `Double`, `Float` / `Float32`, `Unit`, `Never`, `Ptr`, `String`, `StringBuilder`, `Bytes`, `ImmBytes`, `StrView`, `BytesView`, `ImmBytesView`, `World`, `Scope`, `AtomicInt`) nor a generic container (`Array`, `FixedArray`, `ImmArray`, `Option`, `Result`, `Map`, `Channel`, `Mutex`).
+  In a type position these names always mean the built-in type, so such a type was reachable only through a literal or a qualified path, and an impl for it attached to the built-in;
   `Strong` and `Weak` stay shadowable (a package's own declaration of that name wins).
+  A static trait method named like a variant of its enum target is `E_DUP_DEF` at the impl: `Type::m(...)`, and a bound's `T::m(...)` once monomorphized, always build the variant.
+  (One named like an inherent method is reached through a bound, while `Type::m(...)` picks the inherent method.)
+  A built-in generic container in a type position takes its type arguments (`Array[T]`, `FixedArray[T]`, `ImmArray[T]`, `Option[T]`, `Channel[T]`, `Mutex[T]`, `Map[K, V]`, `Result[T, E]`): a bare `Array` or a short `Map[K]` is `E_ARITY_MISMATCH` (it used to stand for `Array[<error>]` with no diagnostic).
   The target of an `impl Trait for T` of a user trait is a type without type parameters (a struct, an enum, `Int`, `String`, `Bytes`, ...): user traits have no generic impls yet, so a generic struct or enum or a built-in container (`Array`, `FixedArray`, `Map`, `Option`, `Result`, ...) is `E_TYPE_MISMATCH` as a target, bare (`impl Tr for Box`) or instantiated (`impl Tr for Box[Int]`).
   Its type is `Self` (in an impl `self`, `self : Self` or the impl's target type itself, in every method of the block): any other type (`self : Option[Self]`) is `E_TRAIT_METHOD_SIGNATURE`, and an optional value is a later parameter `p? : T`.
   The trait decides which methods have a receiver: an impl method names its first parameter `self` exactly when the trait method does (`E_TRAIT_METHOD_SIGNATURE`;
@@ -713,6 +727,9 @@ bench "bench name" {
   - `match scrutinee { Pat [if guard_cond] => expr, ... }` (supports arbitrarily nested tuple, variant, literal, constant, and wildcard patterns such as `Some((a, b))`, `Ok((a, (b, c)))`, `(Some((a, b)), None)`, `Some((1, b))`, `MATCH`, `pkg::MATCH`;
     bare uppercase `NAME` and two-segment `pkg::NAME` without parentheses resolve as package-level constant patterns when not matching an enum variant — for `Option`/`Result` scrutinees variants always apply, for `enum` scrutinees variants take precedence over same-typed unit-enum constants, and for other concrete scrutinees constant patterns are allowed for `Int`/`Int64`/`UInt`/`UInt64`/`Byte`/`Int8`/`Char`/`Bool`/`String`/`StrView`/unit `enum` while `.NAME`, `NAME()`, `A::B::C`, `Double`/`Float`, `TParam` scrutinees, non-scalar constants, or undefined uppercase names fail closed with `E_TYPE_MISMATCH`;
     constant patterns are treated as refutable non-exhaustive literals (compile-time scalar `Int`/`Byte`/`Char`/`Int8` constants and `UInt` constants in `0..=2147483647` — literals, same-scope constant chains, and `Int` expressions over `+`, `-`, `*`, `|`, `&`, `^`, `<<`, `>>`, and unary `-` — defined in the same compilation unit, or same package in whole-package builds, participate in integer switch lowering: dense Native `jtbl` up to span 256 at >=50% density and BST otherwise or on Wasm32, while cross-unit and cross-package constants load their global symbol to preserve unit-stub CAS isolation);
+    an integer literal pattern is an optional `-` followed by one unsuffixed integer literal token (`-1`, `- 0x80000000`;
+    whitespace between them does not count, and there is no parenthesized form), matching an `Int` / `Int64` / `UInt` / `UInt64` scrutinee, whose type it takes and whose range it must fit (§3.1 Literals);
+    a suffixed literal (`1U`, `5L`) in a pattern is `E_PARSE` and an `Int8` scrutinee takes no integer literal pattern (`E_TYPE_MISMATCH`), both current limits;
     exhaustive checking required on `enum`, `Bool`, `Option`, `Result`, and tuples;
     irrefutable tuple patterns satisfy exhaustiveness while refutable sub-patterns inside a variant require a fallback arm;
     wildcard `_` allowed;
