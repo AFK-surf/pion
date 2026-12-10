@@ -1,7 +1,15 @@
 /* std/ioerr test-only entries, linked only by `pionc test std/ioerr`
  * (`[link.test]`): feed raw error numbers to the header's mapping and look up
  * this platform's value of an errno constant by name. */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h> /* EAI_* (macros only: nothing is linked) */
+#endif
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "pion_ioerr.h"
@@ -153,5 +161,58 @@ int32_t pion_ioerr_test_errno_value(const char *name) {
 int32_t pion_ioerr_test_note(const char *line) {
     fprintf(stderr, "%s\n", line);
     fflush(stderr);
+    return 0;
+}
+
+int32_t pion_ioerr_test_from_gai(int32_t gai, int32_t sys_errno) {
+    return pion_ioerr_kind_from_gai((int)gai, (int)sys_errno);
+}
+
+#define GAI(x) {#x, x}
+static const struct {
+    const char *name;
+    int value;
+} gai_names[] = {
+#ifdef EAI_NONAME
+    GAI(EAI_NONAME),
+#endif
+#ifdef EAI_NODATA
+    GAI(EAI_NODATA),
+#endif
+#ifdef EAI_ADDRFAMILY
+    GAI(EAI_ADDRFAMILY),
+#endif
+#ifdef EAI_AGAIN
+    GAI(EAI_AGAIN),
+#endif
+#ifdef EAI_MEMORY
+    GAI(EAI_MEMORY),
+#endif
+#ifdef EAI_FAMILY
+    GAI(EAI_FAMILY),
+#endif
+#ifdef EAI_SOCKTYPE
+    GAI(EAI_SOCKTYPE),
+#endif
+#ifdef EAI_SERVICE
+    GAI(EAI_SERVICE),
+#endif
+#ifdef EAI_BADFLAGS
+    GAI(EAI_BADFLAGS),
+#endif
+#ifdef EAI_FAIL
+    GAI(EAI_FAIL),
+#endif
+#ifdef EAI_SYSTEM
+    GAI(EAI_SYSTEM),
+#endif
+};
+
+/* This platform's value of the getaddrinfo constant `name`, or 0 when it is
+ * not defined here (0 is never an EAI_* error). */
+int32_t pion_ioerr_test_gai_value(const char *name) {
+    for (size_t i = 0; i < sizeof(gai_names) / sizeof(gai_names[0]); i++) {
+        if (strcmp(gai_names[i].name, name) == 0) return gai_names[i].value;
+    }
     return 0;
 }

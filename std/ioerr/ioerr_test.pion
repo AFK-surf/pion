@@ -9,6 +9,10 @@ extern "C" fn c_from_win32(e : Int64) -> Int = "pion_ioerr_test_from_win32"
 
 extern "C" fn c_errno_value(name : Ptr) -> Int = "pion_ioerr_test_errno_value"
 
+extern "C" fn c_from_gai(gai : Int, sys_errno : Int) -> Int = "pion_ioerr_test_from_gai"
+
+extern "C" fn c_gai_value(name : Ptr) -> Int = "pion_ioerr_test_gai_value"
+
 extern "C" fn c_note(line : Ptr) -> Int = "pion_ioerr_test_note"
 
 extern "C" fn c_fill(rec : Ptr, cap : Int, kind : Int, code : Int64, msg : Ptr) -> Unit = "pion_ioerr_test_fill"
@@ -42,7 +46,7 @@ test "errno table: every mapped constant gives its kind" {
     ("EDQUOT", ErrorKind::StorageFull),
     ("EROFS", ErrorKind::ReadOnlyFilesystem),
     ("EXDEV", ErrorKind::CrossesDevices),
-    ("ELOOP", ErrorKind::TooManyLinks),
+    ("ELOOP", ErrorKind::FilesystemLoop),
     ("EMLINK", ErrorKind::TooManyLinks),
     ("EBUSY", ErrorKind::ResourceBusy),
     ("ETXTBSY", ErrorKind::ResourceBusy),
@@ -87,6 +91,49 @@ test "errno table: every mapped constant gives its kind" {
   check(same(kind_from_code(c_from_errno(2147483647)), ErrorKind::Other), "huge errno -> other")
 }
 
+/// Every getaddrinfo code the header maps (EAI_* are not errno values);
+/// names this platform lacks are reported and skipped. Windows EAI_* are WSA
+/// codes and go through the Windows table.
+test "getaddrinfo table: every mapped EAI code gives its kind" {
+  let table : Array[(String, ErrorKind)] = [
+    ("EAI_NONAME", ErrorKind::HostNotFound),
+    ("EAI_NODATA", ErrorKind::HostNotFound),
+    ("EAI_ADDRFAMILY", ErrorKind::HostNotFound),
+    ("EAI_AGAIN", ErrorKind::HostLookupTemporary),
+    ("EAI_MEMORY", ErrorKind::OutOfMemory),
+    ("EAI_FAMILY", ErrorKind::InvalidInput),
+    ("EAI_SOCKTYPE", ErrorKind::InvalidInput),
+    ("EAI_SERVICE", ErrorKind::InvalidInput),
+    ("EAI_BADFLAGS", ErrorKind::InvalidInput),
+    ("EAI_FAIL", ErrorKind::Other),
+  ]
+  let mut ran = 0
+  let mut i = 0
+  while i < table.length() {
+    let name = table[i].0
+    let want = table[i].1
+    let v = c_gai_value(name.as_cstr())
+    if v == 0 {
+      let _ = c_note(("std/ioerr test: getaddrinfo " + name + " not defined here, SKIPPED").as_cstr())
+    } else {
+      let got = kind_from_code(c_from_gai(v, 0))
+      check(same(got, want), name + " -> " + kind_name(got) + ", want " + kind_name(want))
+      ran = ran + 1
+    }
+    i = i + 1
+  }
+  check(ran >= 7, "most EAI constants exist, ran " + ran.to_string())
+  check(same(kind_from_code(c_from_gai(0, 0)), ErrorKind::Other), "gai 0 -> other")
+  // EAI_SYSTEM defers to errno (POSIX only).
+  let sys = c_gai_value("EAI_SYSTEM".as_cstr())
+  let enoent = c_errno_value("ENOENT".as_cstr())
+  if sys != 0 {
+    check(same(kind_from_code(c_from_gai(sys, enoent)), ErrorKind::NotFound), "EAI_SYSTEM + ENOENT -> not_found")
+  } else {
+    let _ = c_note("std/ioerr test: getaddrinfo EAI_SYSTEM not defined here, SKIPPED".as_cstr())
+  }
+}
+
 test "Windows error code table: every mapped code gives its kind" {
   let table : Array[(Int64, ErrorKind)] = [
     (2L, ErrorKind::NotFound),
@@ -119,7 +166,7 @@ test "Windows error code table: every mapped code gives its kind" {
     (19L, ErrorKind::ReadOnlyFilesystem),
     (17L, ErrorKind::CrossesDevices),
     (1142L, ErrorKind::TooManyLinks),
-    (1921L, ErrorKind::TooManyLinks),
+    (1921L, ErrorKind::FilesystemLoop),
     (32L, ErrorKind::ResourceBusy),
     (33L, ErrorKind::ResourceBusy),
     (142L, ErrorKind::ResourceBusy),
@@ -145,6 +192,10 @@ test "Windows error code table: every mapped code gives its kind" {
     (123L, ErrorKind::InvalidFilename),
     (206L, ErrorKind::InvalidFilename),
     (223L, ErrorKind::FileTooLarge),
+    (11001L, ErrorKind::HostNotFound),
+    (11004L, ErrorKind::HostNotFound),
+    (11002L, ErrorKind::HostLookupTemporary),
+    (11003L, ErrorKind::Other),
     (8L, ErrorKind::OutOfMemory),
     (14L, ErrorKind::OutOfMemory),
     // Unmapped: ERROR_SUCCESS, ERROR_INVALID_HANDLE, ERROR_GEN_FAILURE, max DWORD.
@@ -190,6 +241,9 @@ test "kind codes round-trip and names are unique snake_case" {
   check(same(kind_from_code(2147483647), ErrorKind::Other), "max Int -> Other")
   check(kind_name(ErrorKind::NotFound) == "not_found", "not_found")
   check(kind_name(ErrorKind::TooManyLinks) == "too_many_links", "too_many_links")
+  check(kind_name(ErrorKind::FilesystemLoop) == "filesystem_loop", "filesystem_loop")
+  check(kind_name(ErrorKind::HostNotFound) == "host_not_found", "host_not_found")
+  check(kind_name(ErrorKind::HostLookupTemporary) == "host_lookup_temporary", "host_lookup_temporary")
 }
 
 test "records carry kind, code and message from C" {
@@ -255,6 +309,8 @@ test "constructors and predicates" {
   check(same(o.kind, ErrorKind::Other) && o.code == 0 && o.to_string() == "weird", "other")
   check(is_kind(new(ErrorKind::Unsupported, "u"), ErrorKind::Unsupported), "is_kind")
   check(is_unsupported(new(ErrorKind::Unsupported, "u")), "is_unsupported")
+  check(is_filesystem_loop(new(ErrorKind::FilesystemLoop, "")), "is_filesystem_loop")
+  check(is_host_not_found(new(ErrorKind::HostNotFound, "")) && !is_not_found(new(ErrorKind::HostNotFound, "")), "is_host_not_found")
   check(is_not_a_directory(new(ErrorKind::NotADirectory, "")), "is_not_a_directory")
   check(is_a_directory(new(ErrorKind::IsADirectory, "")), "is_a_directory")
   check(is_directory_not_empty(new(ErrorKind::DirectoryNotEmpty, "")), "is_directory_not_empty")

@@ -16,6 +16,9 @@
 #define PION_IOERR_H
 
 #include <errno.h>
+#ifndef _WIN32
+#include <netdb.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,29 +32,32 @@
 #define PION_IOERR_IS_A_DIRECTORY 5
 #define PION_IOERR_DIRECTORY_NOT_EMPTY 6
 #define PION_IOERR_INVALID_INPUT 7
-#define PION_IOERR_TIMED_OUT 8
-#define PION_IOERR_INTERRUPTED 9
-#define PION_IOERR_BROKEN_PIPE 10
-#define PION_IOERR_WOULD_BLOCK 11
-#define PION_IOERR_UNEXPECTED_EOF 12
-#define PION_IOERR_STORAGE_FULL 13
-#define PION_IOERR_READ_ONLY_FILESYSTEM 14
-#define PION_IOERR_CROSSES_DEVICES 15
-#define PION_IOERR_TOO_MANY_LINKS 16
-#define PION_IOERR_RESOURCE_BUSY 17
-#define PION_IOERR_UNSUPPORTED 18
-#define PION_IOERR_CONNECTION_REFUSED 19
-#define PION_IOERR_CONNECTION_RESET 20
-#define PION_IOERR_CONNECTION_ABORTED 21
-#define PION_IOERR_NOT_CONNECTED 22
-#define PION_IOERR_ADDR_IN_USE 23
-#define PION_IOERR_ADDR_NOT_AVAILABLE 24
-#define PION_IOERR_NETWORK_UNREACHABLE 25
-#define PION_IOERR_HOST_UNREACHABLE 26
-#define PION_IOERR_INVALID_FILENAME 27
-#define PION_IOERR_FILE_TOO_LARGE 28
-#define PION_IOERR_OUT_OF_MEMORY 29
-#define PION_IOERR_INVALID_DATA 30
+#define PION_IOERR_INVALID_DATA 8
+#define PION_IOERR_TIMED_OUT 9
+#define PION_IOERR_INTERRUPTED 10
+#define PION_IOERR_BROKEN_PIPE 11
+#define PION_IOERR_WOULD_BLOCK 12
+#define PION_IOERR_UNEXPECTED_EOF 13
+#define PION_IOERR_STORAGE_FULL 14
+#define PION_IOERR_READ_ONLY_FILESYSTEM 15
+#define PION_IOERR_CROSSES_DEVICES 16
+#define PION_IOERR_FILESYSTEM_LOOP 17
+#define PION_IOERR_TOO_MANY_LINKS 18
+#define PION_IOERR_RESOURCE_BUSY 19
+#define PION_IOERR_UNSUPPORTED 20
+#define PION_IOERR_INVALID_FILENAME 21
+#define PION_IOERR_FILE_TOO_LARGE 22
+#define PION_IOERR_OUT_OF_MEMORY 23
+#define PION_IOERR_CONNECTION_REFUSED 24
+#define PION_IOERR_CONNECTION_RESET 25
+#define PION_IOERR_CONNECTION_ABORTED 26
+#define PION_IOERR_NOT_CONNECTED 27
+#define PION_IOERR_ADDR_IN_USE 28
+#define PION_IOERR_ADDR_NOT_AVAILABLE 29
+#define PION_IOERR_NETWORK_UNREACHABLE 30
+#define PION_IOERR_HOST_UNREACHABLE 31
+#define PION_IOERR_HOST_NOT_FOUND 32
+#define PION_IOERR_HOST_LOOKUP_TEMPORARY 33
 
 #define PION_IOERR_HDR 16
 #define PION_IOERR_MSG_CAP 512
@@ -113,7 +119,7 @@ static inline int32_t pion_ioerr_kind_from_errno(int e) {
     if (e == EXDEV) return PION_IOERR_CROSSES_DEVICES;
 #endif
 #ifdef ELOOP
-    if (e == ELOOP) return PION_IOERR_TOO_MANY_LINKS;
+    if (e == ELOOP) return PION_IOERR_FILESYSTEM_LOOP;
 #endif
 #ifdef EMLINK
     if (e == EMLINK) return PION_IOERR_TOO_MANY_LINKS;
@@ -218,9 +224,10 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
         return PION_IOERR_READ_ONLY_FILESYSTEM;
     case 17:    /* ERROR_NOT_SAME_DEVICE */
         return PION_IOERR_CROSSES_DEVICES;
-    case 1142:  /* ERROR_TOO_MANY_LINKS */
-    case 1921:  /* ERROR_CANT_RESOLVE_FILENAME (symbolic link loop) */
+    case 1142:  /* ERROR_TOO_MANY_LINKS (hard links) */
         return PION_IOERR_TOO_MANY_LINKS;
+    case 1921:  /* ERROR_CANT_RESOLVE_FILENAME (reparse point / symbolic link loop) */
+        return PION_IOERR_FILESYSTEM_LOOP;
     case 32:    /* ERROR_SHARING_VIOLATION */
     case 33:    /* ERROR_LOCK_VIOLATION */
     case 142:   /* ERROR_BUSY_DRIVE */
@@ -258,12 +265,64 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
         return PION_IOERR_INVALID_FILENAME;
     case 223:   /* ERROR_FILE_TOO_LARGE */
         return PION_IOERR_FILE_TOO_LARGE;
+    case 11001: /* WSAHOST_NOT_FOUND (= EAI_NONAME of getaddrinfo) */
+    case 11004: /* WSANO_DATA (= EAI_NODATA) */
+        return PION_IOERR_HOST_NOT_FOUND;
+    case 11002: /* WSATRY_AGAIN (= EAI_AGAIN) */
+        return PION_IOERR_HOST_LOOKUP_TEMPORARY;
     case 8:     /* ERROR_NOT_ENOUGH_MEMORY */
     case 14:    /* ERROR_OUTOFMEMORY */
         return PION_IOERR_OUT_OF_MEMORY;
     default:
         return PION_IOERR_OTHER;
     }
+}
+
+/* `getaddrinfo` result -> kind (the `EAI_*` codes are not `errno` values).
+ * `sys_errno` is `errno` right after the call, used for `EAI_SYSTEM`. On
+ * Windows the `EAI_*` codes are the WSA codes of `pion_ioerr_kind_from_win32`
+ * (`WSAHOST_NOT_FOUND`, `WSATRY_AGAIN`, ...). A name that does not resolve is
+ * `HostNotFound` (never `NotFound`, which means a missing file); a temporary
+ * resolver failure (`EAI_AGAIN`) is `HostLookupTemporary`. */
+static inline int32_t pion_ioerr_kind_from_gai(int gai, int sys_errno) {
+#ifdef _WIN32
+    (void)sys_errno;
+    return pion_ioerr_kind_from_win32((uint32_t)gai);
+#else
+    (void)sys_errno; /* unused where the libc has no EAI_SYSTEM */
+    if (gai == 0) return PION_IOERR_OTHER;
+#ifdef EAI_SYSTEM
+    if (gai == EAI_SYSTEM) return pion_ioerr_kind_from_errno(sys_errno);
+#endif
+#ifdef EAI_NONAME
+    if (gai == EAI_NONAME) return PION_IOERR_HOST_NOT_FOUND;
+#endif
+#ifdef EAI_NODATA
+    if (gai == EAI_NODATA) return PION_IOERR_HOST_NOT_FOUND;
+#endif
+#ifdef EAI_ADDRFAMILY
+    if (gai == EAI_ADDRFAMILY) return PION_IOERR_HOST_NOT_FOUND;
+#endif
+#ifdef EAI_AGAIN
+    if (gai == EAI_AGAIN) return PION_IOERR_HOST_LOOKUP_TEMPORARY;
+#endif
+#ifdef EAI_MEMORY
+    if (gai == EAI_MEMORY) return PION_IOERR_OUT_OF_MEMORY;
+#endif
+#ifdef EAI_FAMILY
+    if (gai == EAI_FAMILY) return PION_IOERR_INVALID_INPUT;
+#endif
+#ifdef EAI_SOCKTYPE
+    if (gai == EAI_SOCKTYPE) return PION_IOERR_INVALID_INPUT;
+#endif
+#ifdef EAI_SERVICE
+    if (gai == EAI_SERVICE) return PION_IOERR_INVALID_INPUT;
+#endif
+#ifdef EAI_BADFLAGS
+    if (gai == EAI_BADFLAGS) return PION_IOERR_INVALID_INPUT;
+#endif
+    return PION_IOERR_OTHER; /* EAI_FAIL, EAI_OVERFLOW, ... */
+#endif
 }
 
 /* Writes the kind and code of the record; returns the message area (NULL for
