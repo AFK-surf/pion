@@ -4957,3 +4957,63 @@ test "pir_sroa_rc_sret_result_stack_and_escape_boxing" {
     assert_true(sg.length() > 0 && sg.contains("sret_rok") && !sg.contains("storeh 5, "), "esc_gen must heap-box:\n" + sg)
   }
 }
+
+///|
+test "pir_struct_update_copy_slots" {
+  // `T::{ ..b, f: v }`: >= 11 copied slots -> one `memcpy` (Wasm32 `memory.copy`
+  // blit) + one retain mask without the owned override's bit; 4..10 copied slots
+  // (Wasm32: 5..10) -> raw slot copies after the allocation; fewer or live type
+  // params -> per slot.
+  let src =
+    #|pub struct Big { a : String; b : Option[String]; c : Int; d : Double; e : Float; f : Byte; g : Bool; h : String; i : Int; j : Int; k : String; l : Int; m : Int }
+    #|pub struct Mid { a : String; b : Int; c : Int; d : Int; e : String; f : Int }
+    #|pub struct Small { a : String; b : Int; c : Int }
+    #|pub struct Gen[T] { a : T; b : T; c : Int; d : Int; e : Int; f : Int }
+    #|pub fn big_set(x : Big, n : Int) -> Big { Big::{ ..x, h: n.to_string(), c: n } }
+    #|pub fn big_clone(x : Big) -> Big { Big::{ ..x } }
+    #|pub fn mid_set(x : Mid, n : Int) -> Mid { Mid::{ ..x, b: n } }
+    #|pub fn small_set(x : Small, n : Int) -> Small { Small::{ ..x, b: n } }
+    #|pub fn gen_set[T](x : Gen[T], v : T) -> Gen[T] { Gen::{ ..x, a: v } }
+    #|pub fn big_mix(x : Big, y : Big) -> Big { Big::{ ..x, a: y.a } }
+    #|pub struct Quad { a : String; b : String; c : Int; d : Int }
+    #|pub fn quad_clone(q : Quad) -> Quad { Quad::{ ..q } }
+  let prev = qbe_pir_is_enabled()
+  qbe_set_pir_enabled(true)
+  let cr = check_source_files_full("pir_su", ["pir_su.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "").ssa
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32").ssa
+  qbe_set_pir_enabled(prev)
+  // Big RC slots {0, 1, 7, 10} = 1155; `h` (slot 7, owned `to_string`) is not retained.
+  let bs = pir_test_extract_fn_ssa(nat, "$pion_fn_big_set(")
+  assert_true(bs.contains("call $memcpy(l %t") && bs.contains(", l %p0, l 104)"), bs)
+  assert_true(bs.contains("call $pion_rc_inc_mask(l %t") && bs.contains(", l 1027)"), bs)
+  assert_true(!bs.contains("loadl %p0"), "copied slots must not be loaded:\n" + bs)
+  let bc = pir_test_extract_fn_ssa(nat, "$pion_fn_big_clone(")
+  assert_true(bc.contains(", l %p0, l 104)") && bc.contains(", l 1155)"), bc)
+  // The base is the variable with the most same-field slots, not the first one
+  // seen: `x` (12 slots) over `y` (slot 0: Native keeps the borrowed `y.a` in the
+  // mask, Wasm32 retains it at its load).
+  let bm = pir_test_extract_fn_ssa(nat, "$pion_fn_big_mix(")
+  assert_true(bm.contains(", l %p0, l 104)") && bm.contains(", l 1155)") && !bm.contains("loadl %p0"), bm)
+  let wbm = pir_test_extract_fn_ssa(wasm, "$pion_fn_big_mix(")
+  assert_true(wbm.contains("blit %p0, %t") && wbm.contains("$__pion_rtw2_rc_inc_mask(l %t") && wbm.contains(", l 1154)"), wbm)
+  // 4 slots: Native raw copies; Wasm32 keeps its smaller 4-slot box call.
+  let qc = pir_test_extract_fn_ssa(nat, "$pion_fn_quad_clone(")
+  assert_true(qc.split(" =l loadl ").length() == 5 && qc.contains(", l 3)"), qc)
+  let wqc = pir_test_extract_fn_ssa(wasm, "$pion_fn_quad_clone(")
+  assert_true(wqc.contains("w_box4") && !wqc.contains("rc_inc_mask") && !wqc.contains("blit"), wqc)
+  let ms = pir_test_extract_fn_ssa(nat, "$pion_fn_mid_set(")
+  assert_true(!ms.contains("memcpy") && ms.split(" =l loadl ").length() == 6, "Mid: 5 raw slot copies:\n" + ms)
+  assert_true(ms.contains("call $pion_rc_inc_mask(l %t") && ms.contains(", l 17)"), ms)
+  for f in ["$pion_fn_small_set(", "$pion_fn_gen_set("] {
+    let s = pir_test_extract_fn_ssa(nat, f)
+    assert_true(s.length() > 0 && !s.contains("memcpy") && !s.contains("rc_inc_mask"), f + " keeps the per-slot path:\n" + s)
+  }
+  let wbs = pir_test_extract_fn_ssa(wasm, "$pion_fn_big_set(")
+  assert_true(wbs.contains("blit %p0, %t") && wbs.contains(", 104\n"), wbs)
+  assert_true(wbs.contains("call $__pion_rtw2_rc_inc_mask(l %t") && wbs.contains(", l 1027)"), wbs)
+  assert_true(!wasm.contains("$pion_rc_inc_mask(") && !wasm.contains("$memcpy("), "Wasm32 never calls $pion_rc_inc_mask / $memcpy")
+  assert_true(emit_wasm_from_ssa(wasm).length() > 8, "Wasm32 binary must build")
+  assert_true(wasm_rt_ssa_template("__pion_rtw2_rc_inc_mask").contains("%i =l ctz %m"), "on-demand Wasm32 mask helper")
+}
