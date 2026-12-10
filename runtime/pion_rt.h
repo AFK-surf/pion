@@ -439,6 +439,10 @@ int32_t  pion_simd_strip_line4(void *loc, void *acc, void *lines, int32_t line_o
                                float tile_left_x, float tile_top_y);
 void     pion_simd_strip_flush16(void *loc, void *out, int32_t out_off, void *acc,
                                  int32_t even_odd, int32_t aliasing, int32_t reset_loc);
+void     pion_simd_lerp_f32(void *dst, void *a, void *b, void *w, int32_t n);
+void     pion_simd_add_scaled_sum_f32(void *dst, void *base, void *l, void *r, float k, int32_t n);
+void     pion_simd_floor_sum_update_f32(void *dst, void *base, void *l, void *r, float bias, float k,
+                                        int32_t subtract, int32_t n);
 
 #ifdef PION_PROF
 #include "pion_prof.h"

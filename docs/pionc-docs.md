@@ -161,6 +161,10 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### Result | ok,err | §3.3 | Result[T, E]
 `Ok(v)` / `Err(e)`; `?` propagates; `unwrap_or(d)`.
 
+### simd_f32 | simd,simd_lerp_f32,simd_add_scaled_sum_f32,simd_floor_sum_update_f32,lerp | §4.2 | Batch `Float` SIMD over `Ptr`
+`simd_lerp_f32(dst, a, b, w, n)`: `(a + a * -w) + b * w`; `simd_add_scaled_sum_f32(dst, base, l, r, k, n)`: `base + (l + r) * k`; `simd_floor_sum_update_f32(dst, base, l, r, bias, k, subtract, n)`: `base +/- floor(((l + r) + bias) * k)` (`bias == 0` skips the add).
+Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); every step IEEE-rounded (no FMA), NaN results are `0x7fc00000`; `dst` may equal an input, partial overlap keeps forward order.
+
 
 ## errors — Diagnostic codes (examples: docs/diagnostics.md)
 
