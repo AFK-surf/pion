@@ -259,6 +259,255 @@ pub fn main(world : World) -> Int {
 EOF
 "$PIONC" build -o "$W/tapp.exe" "$W/xp/tapp" || fail "small library build"
 [ "$(out_of "$W/tapp.exe")" = '{"Off":3}"On"' ] || fail "small library output: $(out_of "$W/tapp.exe")"
+# A pub generic derived type whose `#json(default = ...)` reaches private
+# functions, constants and types of a multi-file package with top-level `let`s,
+# where another file binds the same alias `x` to another package: dependents
+# link the type's private `d__default_*` helpers (no re-monomorphization, which
+# a package with constants refuses: it was an `unresolved CItem` ICE) and load
+# the package from a `.pionstub` that type-checks (it used to fold `dflt` to
+# `-> Unit` and keep `x::show` unrenamed, so every build re-checked the source).
+write_toml dlib
+cat > "$W/xp/dlib/a.pion" <<'EOF'
+import "json"
+import "fmt" as x
+
+let DV : String = "c"
+
+enum Mode {
+  A
+  B(String)
+}
+
+struct H {
+  s : String
+}
+
+fn H::get(self : H) -> String {
+  match Mode::B(self.s) {
+    A => "a"
+    B(t) => t
+  }
+}
+
+fn dflt() -> String {
+  x::show(7)
+}
+
+fn fill[A](a : A) -> Array[A] {
+  [a, a]
+}
+
+#derive(Json, Show)
+pub struct P[T] {
+  #json(default = x::show(5) + dflt())
+  pub v : String
+  #json(default = DV + H::{ s: "h" }.get())
+  pub w : String
+  #json(default = fill(dflt()))
+  pub ws : Array[String]
+  pub x : Option[T]
+}
+EOF
+cat > "$W/xp/dlib/z.pion" <<'EOF'
+import "json" as x
+
+let K : Int = 1
+
+pub fn enc(n : Int) -> String {
+  x::to_string(n + K)
+}
+EOF
+write_toml dapp dlib
+mkdir -p "$W/xp/dapp/src"
+cat > "$W/xp/dapp/src/main.pion" <<'EOF'
+import "dlib"
+import "json"
+
+let K : Int = 99
+
+let DV : String = "W"
+
+enum Mode {
+  A
+  B(String)
+}
+
+fn dflt() -> String {
+  "WRONG"
+}
+
+struct H {
+  t : Int
+}
+
+pub fn main(world : World) -> Int {
+  let r : Result[dlib::P[Int], json::DecodeError] = dlib::P::from_json_str("{\"x\":4}")
+  match r {
+    Ok(p) => io_println(world, p.to_json_string() + " " + p.show_string())
+    Err(e) => io_println(world, e.to_string())
+  }
+  let m = match Mode::B(dflt()) {
+    A => ""
+    B(s) => s
+  }
+  io_println(world, m + DV + H::{ t: K }.t.to_string() + dlib::enc(1))
+  0
+}
+EOF
+DA_WANT='{"v":"57","w":"ch","ws":["7","7"],"x":4} P { v: "57", w: "ch", ws: ["7", "7"], x: Some(4) }
+WRONGW992'
+"$PIONC" build -o "$W/dapp.exe" "$W/xp/dapp" || fail "generic #json(default) dependent build"
+[ "$(out_of "$W/dapp.exe")" = "$DA_WANT" ] || fail "generic #json(default) dependent output: $(out_of "$W/dapp.exe")"
+STUB=$(grep -l 'pub struct P\[T\]' "$PION_CACHE_DIR"/sig/*.pionstub 2>/dev/null | head -1 || true)
+[ -n "$STUB" ] || fail "dlib has no .pionstub"
+expect "$(cat "$STUB")" 'fn dflt() -> String {' "stub keeps the private function a default reaches"
+expect "$(cat "$STUB")" 'let DV : String = "c"' "stub keeps the private constant a default reaches"
+expect "$(cat "$STUB")" '__pion_al_0::show(5)' "stub renames the default's shadowed alias"
+# The stub itself type-checks as a package (no silent fallback to the source).
+mkdir -p "$W/xp/dstub/src"
+printf '[package]\nname = "dlib"\n\n[dependencies]\njson = { std = true }\nfmt = { std = true }\n' > "$W/xp/dstub/pion.toml"
+grep -v '^// @pion' "$STUB" | sed 's#/\*@loc[^*]*\*/##' > "$W/xp/dstub/src/lib.pion"
+OUT=$("$PIONC" check --json "$W/xp/dstub" 2>&1) || fail "dlib .pionstub does not type-check: $OUT"
+printf '\n// touched\n' >> "$W/xp/dapp/src/main.pion"
+"$PIONC" build -o "$W/dapp2.exe" "$W/xp/dapp" || fail "generic #json(default) rebuild from the stub"
+[ "$(out_of "$W/dapp2.exe")" = "$DA_WANT" ] || fail "generic #json(default) output after rebuild"
+OUT=$(PION_STRICT_STUB=1 PION_CACHE_DIR="$W/cas_strict" "$PIONC" build --release -o "$W/dapp3.exe" "$W/xp/dapp" 2>&1) ||
+  fail "generic #json(default) PION_STRICT_STUB=1 --release build: $OUT"
+[ "$(out_of "$W/dapp3.exe")" = "$DA_WANT" ] || fail "generic #json(default) PION_STRICT_STUB=1 --release output"
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --target wasm32 -o "$W/dapp.wasm" "$W/xp/dapp" || fail "generic #json(default) wasm32 build"
+  [ "$(out_of node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$W/dapp.wasm")" = "$DA_WANT" ] || fail "generic #json(default) wasm32 output"
+fi
+# One file derives `Show` from `fmt`, a sibling file imports `alt` (another
+# `Show` provider) for something else: the merged `.pionstub` has both imports,
+# `// @pion-derive-imports` keeps the type's own, and under PION_STRICT_STUB=1
+# the stub must type-check the way dependents load it (no silent source
+# fallback). Two providers in one file stay `E_DERIVE_AMBIGUOUS_PROVIDER`.
+write_toml alt
+cat > "$W/xp/alt/alt.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+pub fn other() -> Int {
+  7
+}
+EOF
+write_toml plib alt
+cat > "$W/xp/plib/a.pion" <<'EOF'
+import "fmt"
+
+#derive(Show)
+pub struct Rec[T] {
+  pub v : T
+}
+EOF
+cat > "$W/xp/plib/z.pion" <<'EOF'
+import "alt"
+
+pub fn z() -> Int {
+  alt::other()
+}
+EOF
+write_toml papp plib
+mkdir -p "$W/xp/papp/src"
+cat > "$W/xp/papp/src/main.pion" <<'EOF'
+import "plib"
+
+pub fn main(world : World) -> Int {
+  io_println(world, plib::Rec::{ v: plib::z() }.show_string())
+  0
+}
+EOF
+OUT=$(PION_STRICT_STUB=1 PION_CACHE_DIR="$W/cas_prov" "$PIONC" build -o "$W/papp.exe" "$W/xp/papp" 2>&1) ||
+  fail "per-file derive provider under PION_STRICT_STUB=1: $OUT"
+[ "$(out_of "$W/papp.exe")" = 'Rec { v: 7 }' ] || fail "per-file derive provider output: $(out_of "$W/papp.exe")"
+STUB=$(grep -l 'pub struct Rec\[T\]' "$W/cas_prov"/sig/*.pionstub 2>/dev/null | head -1 || true)
+[ -n "$STUB" ] || fail "plib has no .pionstub"
+expect "$(cat "$STUB")" '^// @pion-derive-imports Rec|fmt$' "stub records the derived type's own imports"
+printf 'import "alt"\n' > "$W/xp/plib/b.pion"
+cat "$W/xp/plib/a.pion" >> "$W/xp/plib/b.pion"
+sed 's/Rec/Rec2/' "$W/xp/plib/b.pion" > "$W/xp/plib/b.pion.new"
+mv "$W/xp/plib/b.pion.new" "$W/xp/plib/b.pion"
+OUT=$("$PIONC" check --json "$W/xp/plib" 2>&1 || true)
+expect "$OUT" 'E_DERIVE_AMBIGUOUS_PROVIDER' "two providers in one file"
+# Which package a pub derived type's `Show` comes from is part of its API:
+# `.pionsig` names it (`// @pion-derive-provider`), so swapping the provider
+# import invalidates a dependent's warm `pionc check` exactly like a cold one,
+# while renaming the alias leaves the `.pionsig` byte-identical. Round 1 uses
+# a package with only a non-generic derived type: nothing else in it (pub
+# generic derived types make a package export its internals, which already
+# changes its `.pionsig`) can hide a stale cache. Round 2: a generic one.
+write_toml alt2
+cat > "$W/xp/alt2/alt2.pion" <<'EOF'
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+
+pub fn other() -> Int {
+  7
+}
+EOF
+# Distinct `.pionsig` contents naming `$2` in cache `$1` (files are keyed by
+# their inputs, not their contents).
+n_sigs() {
+  for f in $(grep -l "@pion-derive-provider $2|Show=" "$1"/sig/*.pionsig 2>/dev/null); do cksum < "$f"; done | sort -u | wc -l | tr -d ' '
+}
+# provider_swap <lib> <type> <app expression>: alias rename, then provider swap.
+provider_swap() {
+  lib="$1"
+  write_toml "$lib" alt2
+  cat > "$W/xp/$lib/z.pion" <<'EOF'
+import "alt2"
+
+pub fn z() -> Int {
+  alt2::other()
+}
+EOF
+  write_toml "${lib}app" "$lib"
+  mkdir -p "$W/xp/${lib}app/src"
+  printf 'import "%s"\nimport "fmt"\n\npub fn main(world : World) -> Int {\n  io_println(world, %s)\n  0\n}\n' "$lib" "$3" > "$W/xp/${lib}app/src/main.pion"
+  QW="$W/cas_$lib"
+  OUT=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) || fail "$lib: first check: $OUT"
+  sed 's/^import "fmt"$/import "fmt" as f2/' "$W/xp/$lib/a.pion" > "$W/xp/$lib/a.new" && mv "$W/xp/$lib/a.new" "$W/xp/$lib/a.pion"
+  OUT=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) || fail "$lib: check after an alias rename: $OUT"
+  N_RENAMED=$(n_sigs "$QW" "$2")
+  sed 's/^import "fmt" as f2$/import "alt2"/' "$W/xp/$lib/a.pion" > "$W/xp/$lib/a.new" && mv "$W/xp/$lib/a.new" "$W/xp/$lib/a.pion"
+  WARM=$(PION_CACHE_DIR="$QW" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) && fail "$lib: warm check passed after the provider swap (stale cache): $WARM"
+  COLD=$(PION_CACHE_DIR="$W/cas_${lib}_cold" "$PIONC" check --json "$W/xp/${lib}app" 2>&1) && fail "$lib: cold check passed after the provider swap: $COLD"
+  [ "$WARM" = "$COLD" ] || fail "$lib: warm and cold check differ after the provider swap: $WARM vs $COLD"
+  # The marker itself (after the behavior above): one `.pionsig` content for
+  # the original and the renamed alias.
+  [ "$N_RENAMED" = "1" ] || fail "$lib: .pionsig contents naming $2 after an alias rename: $N_RENAMED (want 1)"
+}
+mkdir -p "$W/xp/qlib"
+cat > "$W/xp/qlib/a.pion" <<'EOF'
+import "fmt"
+
+#derive(Show)
+pub struct Rec {
+  pub v : Int
+}
+EOF
+provider_swap qlib Rec 'fmt::show(qlib::Rec::{ v: qlib::z() })'
+expect "$WARM" 'does not implement trait `fmt::Show`' "provider swap: non-generic impl"
+mkdir -p "$W/xp/glib"
+cat > "$W/xp/glib/a.pion" <<'EOF'
+import "fmt"
+
+#derive(Show)
+pub struct Box[T] {
+  pub v : T
+}
+EOF
+provider_swap glib Box 'glib::Box::{ v: "s" }.show_string() + glib::z().to_string()'
+expect "$WARM" 'show_string' "provider swap: generic bounded method"
 
 # --- 3) entry points ---------------------------------------------------------
 P="$W/p"

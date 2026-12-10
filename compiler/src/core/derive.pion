@@ -1252,11 +1252,44 @@ fn dv_show_enum(c : DvCtx, ed : EnumDecl) -> Unit {
 ///|
 /// Import alias of this file's provider of `traits` (`""` when none; reports
 /// `E_DERIVE_NO_PROVIDER` / `E_DERIVE_AMBIGUOUS_PROVIDER` at `sp`).
-fn dv_provider(tc : TypeChecker, f : SourceFile, traits : Array[String], what : String, std_name : String, sp : Span) -> String {
+fn dv_provider(
+  tc : TypeChecker,
+  f : SourceFile,
+  only : Array[String],
+  traits : Array[String],
+  what : String,
+  std_name : String,
+  sp : Span,
+) -> String {
+  let (found, _) = dv_provider_scan(tc, f, only, traits)
+  if found.length() == 1 {
+    return found[0]
+  }
+  dv_provider_err(tc, found, traits, what, std_name, sp)
+  ""
+}
+
+///|
+/// The imports of `f` (only those `only` lists, when not empty) whose package
+/// exports every trait of `traits`, one per package: `(aliases, canonical
+/// package ids)`.
+fn dv_provider_scan(
+  tc : TypeChecker,
+  f : SourceFile,
+  only : Array[String],
+  traits : Array[String],
+) -> (Array[String], Array[String]) {
   let found : Array[String] = []
+  let found_canon : Array[String] = []
   match tc.file_import_aliases.get(f.path) {
     Some(f_al) => {
       for imp in f.imports {
+        // A `.pionstub` merges the imports of every file of the package: a
+        // type declared in a file with fewer only sees that file's
+        // (`// @pion-derive-imports`).
+        if only.length() > 0 && !only.contains(imp.alias_name) {
+          continue
+        }
         match f_al.get(imp.alias_name) {
           Some(canon) =>
           match tc.imported_pkgs.get(canon) {
@@ -1270,14 +1303,18 @@ fn dv_provider(tc : TypeChecker, f : SourceFile, traits : Array[String], what : 
                   None => all = false
                 }
               }
+              // One provider per package, whatever it is called: two aliases of
+              // one package (the single-file `.pionstub` of a multi-file
+              // package keeps each file's import) are the same provider.
               let mut dup = false
-              for a in found {
-                if a == imp.alias_name {
+              for k in found_canon {
+                if k == canon {
                   dup = true
                 }
               }
               if all && !dup {
                 found.push(imp.alias_name)
+                found_canon.push(canon)
               }
             }
             None => ()
@@ -1288,9 +1325,18 @@ fn dv_provider(tc : TypeChecker, f : SourceFile, traits : Array[String], what : 
     }
     None => ()
   }
-  if found.length() == 1 {
-    return found[0]
-  }
+  (found, found_canon)
+}
+
+///|
+fn dv_provider_err(
+  tc : TypeChecker,
+  found : Array[String],
+  traits : Array[String],
+  what : String,
+  std_name : String,
+  sp : Span,
+) -> Unit {
   let tl = StringBuilder()
   for t in traits {
     if tl.length() > 0 {
@@ -1319,7 +1365,58 @@ fn dv_provider(tc : TypeChecker, f : SourceFile, traits : Array[String], what : 
       "remove one of the two imports from this file",
     )
   }
-  ""
+}
+
+///|
+/// `.pionsig` prefix: `// @pion-derive-provider <Type>|<Json|Show>=<package id>`
+/// names the package whose traits a `pub` derived type implements (or bounds
+/// its generic methods with). Which package that is depends on the type's
+/// file's imports, not on any signature, so without it a dependent's
+/// `pionc check` would keep hitting a cache made for the old provider.
+let DERIVE_PROVIDER_MARK : String = "// @pion-derive-provider "
+
+///|
+/// The `// @pion-derive-provider` lines of a checked package, sorted (none
+/// without `pub` `#derive(Json|Show)` types). Canonical package ids, so
+/// renaming an import alias or adding unrelated imports changes nothing.
+pub fn derive_provider_mark_lines(pkg : Package, tc : TypeChecker) -> String {
+  let lines : Array[String] = []
+  for f in pkg.files {
+    if f.derive_count == 0 {
+      continue
+    }
+    for d in f.decls {
+      let (name, is_pub, dj, ds) = match d {
+        DStruct(sd) => (sd.name, sd.is_pub, sd.derive_json, sd.derive_show)
+        DEnum(ed) => (ed.name, ed.is_pub, ed.derive_json, ed.derive_show)
+        _ => ("", false, false, false)
+      }
+      if !is_pub || !(dj || ds) {
+        continue
+      }
+      let only = dv_stub_file_imports(f, name)
+      if dj {
+        let (_, canons) = dv_provider_scan(tc, f, only, ["WriteJson", "FromJson"])
+        if canons.length() == 1 {
+          lines.push(name + "|Json=" + canons[0])
+        }
+      }
+      if ds {
+        let (_, canons) = dv_provider_scan(tc, f, only, ["Show"])
+        if canons.length() == 1 {
+          lines.push(name + "|Show=" + canons[0])
+        }
+      }
+    }
+  }
+  sig_sort_strs_fast(lines)
+  let sb = StringBuilder()
+  for l in lines {
+    sb.write_string(DERIVE_PROVIDER_MARK)
+    sb.write_string(l)
+    sb.write_string("\n")
+  }
+  sb.to_string()
 }
 
 ///|
@@ -1354,6 +1451,98 @@ fn dv_check_unsupported(tc : TypeChecker, name : String, tys : Array[TypeExpr]) 
     }
   }
   ok
+}
+
+///|
+/// Compiler-only `.pionstub` header prefix: `// @pion-derive-imports
+/// <Type>|<alias>,...` names the imports of the file a derived type was
+/// declared in when the merged single-file stub of a multi-file package has
+/// more, so the stub's re-expansion picks the provider among those only.
+/// Written after every other header mark (whose scanners stop at the first
+/// line they do not know) and never read from ordinary `.pion` sources.
+let DERIVE_IMPORTS_MARK : String = "// @pion-derive-imports "
+
+///|
+fn derive_import_marks_at(path : String, text : String) -> Array[String] {
+  if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
+    return []
+  }
+  let out : Array[String] = []
+  let n = text.length()
+  let mut pos = 0
+  while pos < n && lex_eq_at(text, pos, "// @pion-") {
+    let mut eol = pos
+    while eol < n && text.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
+    if lex_eq_at(text, pos, DERIVE_IMPORTS_MARK) {
+      let item = slice_str(text, pos + DERIVE_IMPORTS_MARK.length(), line_end)
+      if item.length() > 0 {
+        out.push(item)
+      }
+    }
+    pos = if eol < n { eol + 1 } else { n }
+  }
+  out
+}
+
+///|
+/// The import aliases `// @pion-derive-imports` lists for type `name` (empty:
+/// no restriction, every import of the file counts).
+fn dv_stub_file_imports(f : SourceFile, name : String) -> Array[String] {
+  let pre = name + "|"
+  for item in f.stub_derive_imports {
+    if starts_with_str(item, pre) {
+      let out : Array[String] = []
+      let rest = slice_str(item, pre.length(), item.length())
+      let mut st = 0
+      let mut i = 0
+      while i <= rest.length() {
+        if i == rest.length() || rest.code_unit_at(i) == 44 {
+          if i > st {
+            out.push(slice_str(rest, st, i))
+          }
+          st = i + 1
+        }
+        i = i + 1
+      }
+      return out
+    }
+  }
+  []
+}
+
+///|
+/// How generated code names the provider imported as `alias` in file `f`: the
+/// alias itself, or `@canon:<pkg>` when a sibling file binds the same alias to
+/// another package. Generated declarations are made after
+/// `tc_rewrite_reexport_refs` canonicalized such file-shadowed references in
+/// the user's code, and a plain `alias::` would resolve package-wide (the last
+/// file's binding).
+fn dv_code_prefix(tc : TypeChecker, f : SourceFile, alias : String) -> String {
+  if alias.length() == 0 {
+    return alias
+  }
+  let canon = match tc.file_import_aliases.get(f.path) {
+    Some(f_al) =>
+    match f_al.get(alias) {
+      Some(c) => c
+      None => return alias
+    }
+    None => return alias
+  }
+  match tc.import_aliases.get(alias) {
+    Some(pkg_canon) =>
+    if pkg_canon != canon {
+      match tc.imported_pkgs.get(canon) {
+        Some(ip) => return "@canon:" + ip.name
+        None => ()
+      }
+    }
+    None => ()
+  }
+  alias
 }
 
 ///|
@@ -1393,11 +1582,14 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package) -> Unit {
       if !dj && !ds {
         continue
       }
-      let jal = if dj {
+      let only = dv_stub_file_imports(f, name)
+      let jal = if dj && only.length() > 0 {
+        dv_provider(tc, f, only, ["WriteJson", "FromJson"], "Json", "json", dsp)
+      } else if dj {
         match json_alias {
           Some(a) => a
           None => {
-            let a = dv_provider(tc, f, ["WriteJson", "FromJson"], "Json", "json", dsp)
+            let a = dv_provider(tc, f, [], ["WriteJson", "FromJson"], "Json", "json", dsp)
             json_alias = Some(a)
             a
           }
@@ -1405,11 +1597,13 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package) -> Unit {
       } else {
         ""
       }
-      let fal = if ds {
+      let fal = if ds && only.length() > 0 {
+        dv_provider(tc, f, only, ["Show"], "Show", "fmt", dsp)
+      } else if ds {
         match fmt_alias {
           Some(a) => a
           None => {
-            let a = dv_provider(tc, f, ["Show"], "Show", "fmt", dsp)
+            let a = dv_provider(tc, f, [], ["Show"], "Show", "fmt", dsp)
             fmt_alias = Some(a)
             a
           }
@@ -1417,7 +1611,7 @@ fn tc_expand_derives(tc : TypeChecker, pkg : Package) -> Unit {
       } else {
         ""
       }
-      let c2 = DvCtx::{ ..c, json: jal, fmt: fal, helpers: Map([]) }
+      let c2 = DvCtx::{ ..c, json: dv_code_prefix(tc, f, jal), fmt: dv_code_prefix(tc, f, fal), helpers: Map([]) }
       c2.ty_name = name
       c2.tparams = tps
       c2.origin = dsp

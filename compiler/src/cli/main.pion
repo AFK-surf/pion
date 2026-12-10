@@ -25223,10 +25223,59 @@ fn drv_emit_pion_stub(
         drv_starts_with(pkg.name, force_fail + "__")) {
       return Err("injected .pionstub failure for package `" + pkg.name + "`")
     }
-    emit_pion_stub_checked_tc(pkg, tc, pkg_root, pkg_cwd)
+    match emit_pion_stub_checked_tc(pkg, tc, pkg_root, pkg_cwd) {
+      Ok(stub) => drv_strict_stub_typecheck(tc, stub)
+      Err(e) => Err(e)
+    }
   } else {
     Ok(emit_pion_stub_ex_tc(pkg, tc, pkg_root, pkg_cwd))
   }
+}
+
+///|
+/// `PION_STRICT_STUB=1`: the stub must type-check the way dependents load it
+/// (`.pionstub` path, the package's own imports). A stub with diagnostics is
+/// otherwise dropped by every loader in favour of re-checking the source,
+/// silently (lost speed, and stub bugs stay hidden).
+fn drv_strict_stub_typecheck(tc : TypeChecker, stub : String) -> Result[String, String] {
+  if stub.length() == 0 {
+    return Ok(stub)
+  }
+  let imps : Array[ImportedPkg] = []
+  for n in tc.imported_pkg_names {
+    match tc.imported_pkgs.get(n) {
+      Some(ip) => imps.push(ip)
+      None => ()
+    }
+  }
+  let als = tc.dep_map.keys()
+  sig_sort_strs_fast(als)
+  let tgs : Array[String] = []
+  for a in als {
+    match tc.dep_map.get(a) {
+      Some(t) => tgs.push(t)
+      None => tgs.push("")
+    }
+  }
+  let scr = check_source_files_with_imports_mapped_dep(tc.pkg_name, [tc.pkg_name + ".pionstub"], [stub], imps, als, tgs, true, false)
+  if scr.diagnostics.length() == 0 {
+    return Ok(stub)
+  }
+  let d = scr.diagnostics[0]
+  Err(
+    "pionstub for `" +
+    tc.pkg_name +
+    "` does not type-check (dependents would re-check its source instead): " +
+    d.file +
+    ":" +
+    d.line.to_string() +
+    ":" +
+    d.col.to_string() +
+    ": " +
+    d.code +
+    ": " +
+    d.message,
+  )
 }
 
 ///|
