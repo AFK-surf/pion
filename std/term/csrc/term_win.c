@@ -126,10 +126,15 @@ static unsigned g_raw_fds = 0;
 static DWORD g_saved_mode = 0;
 static HANDLE g_saved_handle = NULL;
 
+static HANDLE g_pw_restored = NULL; /* manual reset: read_password put the mode back */
+static HANDLE g_pw_test_woke = NULL; /* auto reset: test hook, the handler woke the read */
+
 static BOOL CALLBACK init_cs(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&g_cs);
     InitializeCriticalSection(&g_read_cs);
+    g_pw_restored = CreateEventW(NULL, TRUE, TRUE, NULL);
+    g_pw_test_woke = CreateEventW(NULL, FALSE, FALSE, NULL);
     return TRUE;
 }
 
@@ -393,26 +398,37 @@ int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
 }
 
 /* ---- Password ---------------------------------------------------------------
- * Echo off, line input and Ctrl+C processing on. A console control event
- * during the read is handled by on_pw_ctrl on a system thread and passed on
- * (FALSE): the default handler ends the process with echo on, a std/os
- * handler records it and the read ends with an error.
+ * Echo, line input and Ctrl+C processing all off: the read takes key
+ * characters one by one and edits the line itself (Python getpass's
+ * msvcrt.getwch loop). Ctrl+C is then an ordinary character in the input
+ * buffer, read in order with the rest, so it ends the read whatever the
+ * timing. With processing on, the console turns 0x03 into a control event
+ * that aborts only a ReadConsoleW already pending, and the event's handlers
+ * are skipped altogether in a process started with Ctrl+C ignored: a 0x03
+ * that arrived just before the read was pending was lost and the read
+ * waited forever for a line. Having read 0x03, the read restores the mode
+ * and raises the Ctrl+C the console did not: GenerateConsoleCtrlEvent to
+ * the console's processes, as the key itself would have (default handler:
+ * the process ends, with echo on; a std/os handler: it records it).
  *
- * The console turns 0x03 into a control event and aborts a ReadConsoleW
- * that is pending at that moment. One that is not yet pending (the reader is
- * between checking for an event and entering ReadConsoleW) is not aborted,
- * and the handler may run only after that check: the read would then wait
- * for a whole line that never comes. So "check for an event, then read" is
- * one step under g_pw_lock (g_pw_state goes ARMED -> READING), and a handler
- * that finds the reader READING wakes the read itself: it drops pending
- * input (nothing typed so far is read back, or echoed once echo is on
- * again) and writes one Enter key record that completes the line read,
- * whether ReadConsoleW is already waiting or starts later. The reader then
- * sees the event, returns to IDLE and flushes the console input again,
- * which also drops that Enter if the read had already ended by itself.
- * After IDLE the handler leaves the console alone. Console calls are never
- * made while g_pw_lock is held by the reader: Windows runs handlers holding
- * its own handler-list lock, which SetConsoleCtrlHandler also takes. */
+ * Other control events (Ctrl+Break, close, logoff, shutdown, an event
+ * another process generates) still arrive on a system thread through
+ * on_pw_ctrl, which records the first one and passes it on (FALSE) once the
+ * mode is back. It may run after the reader checked for an event and before
+ * its ReadConsoleW is pending, so "check for an event, then read" is one step
+ * under g_pw_lock (g_pw_state ARMED -> READING), and a handler that finds
+ * the reader READING drops pending input and writes one Enter key record
+ * that ends the read whenever it starts (CancelSynchronousIo on the reading
+ * thread if that write fails). The reader sees the event, returns to IDLE,
+ * flushes the input (which also drops that Enter), restores the mode and
+ * signals g_pw_restored. The handler waits for that signal before it passes
+ * the event on (a default handler then ends the process with echo on), and
+ * restores the mode itself only if the reader does not answer within 2 s:
+ * restoring it earlier would turn a read that has not started yet into a
+ * line read, which would keep the LF of the injected Enter for the next
+ * reader. The reader never makes a console call while holding g_pw_lock,
+ * and signals g_pw_restored before SetConsoleCtrlHandler: Windows runs
+ * handlers holding its own handler-list lock, which that call also takes. */
 enum { PW_IDLE = 0, PW_ARMED = 1, PW_READING = 2 };
 static SRWLOCK g_pw_lock = SRWLOCK_INIT;
 static int g_pw_state = PW_IDLE;
@@ -420,8 +436,8 @@ static HANDLE g_pw_in = NULL;
 static HANDLE g_pw_thread = NULL;
 static DWORD g_pw_mode = 0;
 static volatile LONG g_pw_event = -1;
-/* Test hook: run the handler once, in the window between the reader's
- * event check and its ReadConsoleW (the interleaving that used to hang). */
+/* Test hook: run the handler once, on its own thread, in the window between
+ * the reader's event check and its ReadConsoleW. */
 static volatile LONG g_pw_test_ctrl_in_window = 0;
 
 static int pw_wake_reader(HANDLE in) {
@@ -431,26 +447,41 @@ static int pw_wake_reader(HANDLE in) {
     rec.Event.KeyEvent.bKeyDown = TRUE;
     rec.Event.KeyEvent.wRepeatCount = 1;
     rec.Event.KeyEvent.wVirtualKeyCode = VK_RETURN;
-    rec.Event.KeyEvent.wVirtualScanCode = (WORD)MapVirtualKeyW(VK_RETURN, 0 /* MAPVK_VK_TO_VSC */);
+    rec.Event.KeyEvent.wVirtualScanCode = 0x1C; /* Enter's set-1 scan code (no user32) */
     rec.Event.KeyEvent.uChar.UnicodeChar = L'\r';
     DWORD wrote = 0;
     return WriteConsoleInputW(in, &rec, 1, &wrote) && wrote == 1;
 }
 
 static BOOL WINAPI on_pw_ctrl(DWORD type) {
+    HANDLE in = NULL;
+    DWORD mode = 0;
     AcquireSRWLockExclusive(&g_pw_lock);
     if (g_pw_state != PW_IDLE) {
+        in = g_pw_in;
+        mode = g_pw_mode;
         InterlockedCompareExchange(&g_pw_event, (LONG)type, -1);
         if (g_pw_state == PW_READING) {
-            (void)FlushConsoleInputBuffer(g_pw_in);
+            (void)FlushConsoleInputBuffer(in);
             /* Without write access to the input buffer, cancel the
              * reader's synchronous console I/O instead. */
-            if (!pw_wake_reader(g_pw_in) && g_pw_thread) (void)CancelSynchronousIo(g_pw_thread);
+            if (!pw_wake_reader(in) && g_pw_thread) (void)CancelSynchronousIo(g_pw_thread);
         }
-        (void)SetConsoleMode(g_pw_in, g_pw_mode);
     }
     ReleaseSRWLockExclusive(&g_pw_lock);
+    if (in) {
+        if (g_pw_test_woke) (void)SetEvent(g_pw_test_woke);
+        if (!g_pw_restored || WaitForSingleObject(g_pw_restored, 2000) != WAIT_OBJECT_0) {
+            (void)SetConsoleMode(in, mode);
+        }
+    }
     return FALSE;
+}
+
+static DWORD WINAPI pw_test_ctrl_thread(LPVOID arg) {
+    (void)arg;
+    (void)on_pw_ctrl(CTRL_BREAK_EVENT);
+    return 0;
 }
 
 int32_t pion_term_test_ctrl_in_password_read(void) {
@@ -460,6 +491,27 @@ int32_t pion_term_test_ctrl_in_password_read(void) {
 
 static LONG pw_event(void) {
     return InterlockedCompareExchange(&g_pw_event, -1, -1);
+}
+
+static void free_secret(WCHAR *w, size_t cap) {
+    if (w) SecureZeroMemory(w, cap * sizeof(WCHAR));
+    free(w);
+}
+
+/* After an Enter read as CR: a LF right behind it (pasted CR LF) belongs to
+ * the same line ending; consume it with the key-up records before it. */
+static void drop_pending_lf(HANDLE in) {
+    INPUT_RECORD recs[8];
+    DWORD n = 0;
+    if (!PeekConsoleInputW(in, recs, 8, &n)) return;
+    for (DWORD i = 0; i < n; i++) {
+        if (!is_char_record(&recs[i])) continue;
+        if (recs[i].Event.KeyEvent.uChar.UnicodeChar == L'\n') {
+            DWORD got = 0;
+            (void)ReadConsoleInputW(in, recs, i + 1, &got);
+        }
+        return;
+    }
 }
 
 /* Writes UTF-8 `s` to stderr: WriteConsoleW on a console, bytes otherwise. */
@@ -502,15 +554,17 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     g_pw_mode = mode;
     g_pw_thread = thread;
     InterlockedExchange(&g_pw_event, -1);
+    if (g_pw_restored) (void)ResetEvent(g_pw_restored);
     g_pw_state = PW_ARMED;
     ReleaseSRWLockExclusive(&g_pw_lock);
     BOOL handler = SetConsoleCtrlHandler(on_pw_ctrl, TRUE);
-    DWORD quiet = (mode & ~(DWORD)ENABLE_ECHO_INPUT) | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT;
+    DWORD quiet = mode & ~(DWORD)(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT |
+                                  ENABLE_VIRTUAL_TERMINAL_INPUT);
     const char *what = NULL;
     DWORD err = 0;
     size_t cap = 128, len = 0;
     WCHAR *w = (WCHAR *)malloc(cap * sizeof(WCHAR));
-    int done = 0, aborted = 0;
+    int done = 0, ctrl_c = 0;
     if (!w) {
         what = "read_password: out of memory";
     } else if (!SetConsoleMode(in, quiet)) {
@@ -519,20 +573,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     } else if (pw_event() == -1) {
         write_stderr_utf8(prompt); /* only now that echo is off */
     }
-    while (!what && !done) {
-        if (len + 64 > cap) {
-            if (cap >= 32768) {
-                what = "read_password: line longer than 32 Ki characters";
-                break;
-            }
-            WCHAR *nw = (WCHAR *)realloc(w, cap * 2 * sizeof(WCHAR));
-            if (!nw) {
-                what = "read_password: out of memory";
-                break;
-            }
-            w = nw;
-            cap *= 2;
-        }
+    while (!what && !done && !ctrl_c) {
         /* No event yet -> READING, atomically with respect to on_pw_ctrl:
          * from here on an event wakes the read below. */
         AcquireSRWLockExclusive(&g_pw_lock);
@@ -540,41 +581,59 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
         if (!interrupted) g_pw_state = PW_READING;
         ReleaseSRWLockExclusive(&g_pw_lock);
         if (interrupted) break;
-        if (InterlockedExchange(&g_pw_test_ctrl_in_window, 0)) (void)on_pw_ctrl(CTRL_C_EVENT);
+        if (InterlockedExchange(&g_pw_test_ctrl_in_window, 0) && g_pw_test_woke) {
+            HANDLE t = CreateThread(NULL, 0, pw_test_ctrl_thread, NULL, 0, NULL);
+            if (t) {
+                (void)WaitForSingleObject(g_pw_test_woke, 10000);
+                CloseHandle(t);
+            }
+        }
+        /* One character per read: what follows the Enter stays in the
+         * input buffer for the next reader, as after a line read. */
+        WCHAR keys[1];
         DWORD got = 0;
-        BOOL ok = ReadConsoleW(in, w + len, 63, &got, NULL);
+        BOOL ok = ReadConsoleW(in, keys, 1, &got, NULL);
         DWORD read_err = ok ? 0 : GetLastError();
         AcquireSRWLockExclusive(&g_pw_lock);
         g_pw_state = PW_ARMED;
         interrupted = pw_event() != -1;
         ReleaseSRWLockExclusive(&g_pw_lock);
         if (interrupted) break;
-        if (!ok && read_err == ERROR_OPERATION_ABORTED) {
-            /* Ctrl+C / Ctrl+Break aborted the read before (or without:
-             * a process started with Ctrl+C ignored) the event's handler. */
-            aborted = 1;
-            break;
-        }
         if (!ok) {
             err = read_err;
             what = "read_password: ReadConsoleW failed";
             break;
         }
-        if (got == 0) {
-            /* The same abort reported as success with nothing read
-             * (ERROR_OPERATION_ABORTED); console EOF is Ctrl+Z Enter,
-             * never 0 characters. */
-            aborted = 1;
-            break;
-        }
-        for (DWORD i = 0; i < got; i++) {
-            if (w[len + i] == L'\n') {
-                len += i;
+        for (DWORD i = 0; i < got && !done && !ctrl_c && !what; i++) {
+            WCHAR c = keys[i];
+            if (c == L'\r' || c == L'\n') {
                 done = 1;
-                break;
+                if (c == L'\r') drop_pending_lf(in);
+            } else if (c == 0x03) {
+                ctrl_c = 1;
+            } else if (c == 0x08 || c == 0x7F) {
+                /* Backspace: drop the last character (both halves of a
+                 * surrogate pair). */
+                if (len > 0) len--;
+                if (len > 0 && w[len] >= 0xDC00 && w[len] <= 0xDFFF && w[len - 1] >= 0xD800 &&
+                    w[len - 1] <= 0xDBFF) {
+                    len--;
+                }
+            } else if (len + 1 >= 32768) {
+                what = "read_password: line longer than 32 Ki characters";
+            } else {
+                if (len + 2 > cap) {
+                    WCHAR *nw = (WCHAR *)realloc(w, cap * 2 * sizeof(WCHAR));
+                    if (!nw) {
+                        what = "read_password: out of memory";
+                        break;
+                    }
+                    w = nw;
+                    cap *= 2;
+                }
+                w[len++] = c;
             }
         }
-        if (!done) len += got;
     }
     /* Back to IDLE first: on_pw_ctrl no longer touches the console, so the
      * flush below is the last word on its input. */
@@ -585,45 +644,51 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     LONG ev = pw_event();
     ReleaseSRWLockExclusive(&g_pw_lock);
     /* Interrupted or failed mid-line (too long, out of memory, read error):
-     * drop pending input so no part of a password (nor the Enter that woke
-     * the read) reaches the next reader of the console. */
-    if (ev != -1 || aborted || (what && !done)) (void)FlushConsoleInputBuffer(in);
+     * drop pending input so no part of a password (nor an Enter that woke
+     * the read) reaches the next reader of the console. A completed line
+     * keeps what was typed after it, as a line read would. */
+    if (ev != -1 || ctrl_c || (what && !done)) (void)FlushConsoleInputBuffer(in);
     (void)SetConsoleMode(in, mode);
+    if (g_pw_restored) (void)SetEvent(g_pw_restored);
     if (handler) SetConsoleCtrlHandler(on_pw_ctrl, FALSE);
     if (thread) CloseHandle(thread);
     LeaveCriticalSection(&g_cs);
 
-    if (ev != -1 || aborted) {
-        free(w);
-        if (ev != -1) {
-            snprintf(err_buf, (size_t)err_cap, "read_password: interrupted by console event %ld", (long)ev);
-        } else {
-            set_err(err_buf, err_cap, "read_password: interrupted (read aborted by Ctrl+C / Ctrl+Break)");
-        }
+    if (ev != -1) {
+        free_secret(w, cap);
+        snprintf(err_buf, (size_t)err_cap, "read_password: interrupted by console event %ld", (long)ev);
+        return NULL;
+    }
+    if (ctrl_c) {
+        free_secret(w, cap);
+        set_err(err_buf, err_cap, "read_password: interrupted by Ctrl+C");
+        /* The Ctrl+C the console did not raise (processing was off), to
+         * every process on the console, as the key would have. */
+        (void)GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
         return NULL;
     }
     if (what) {
-        free(w);
+        free_secret(w, cap);
         if (err) set_win_err(err_buf, err_cap, what, err);
         else set_err(err_buf, err_cap, what);
         return NULL;
     }
-    if (len > 0 && w[len - 1] == L'\r') len--;
     /* Ctrl+Z alone on the line is the console's EOF. */
     if (len == 1 && w[0] == 0x1A) {
-        free(w);
+        free_secret(w, cap);
         set_err(err_buf, err_cap, "read_password: EOF");
         return NULL;
     }
-    w[len] = L'\0';
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
-    char *out = n > 0 ? (char *)malloc((size_t)n) : NULL;
-    if (!out || WideCharToMultiByte(CP_UTF8, 0, w, -1, out, n, NULL, NULL) != n) {
+    int n = len > 0 ? WideCharToMultiByte(CP_UTF8, 0, w, (int)len, NULL, 0, NULL, NULL) : 0;
+    char *out = (char *)malloc((size_t)n + 1);
+    if (!out || (n > 0 && WideCharToMultiByte(CP_UTF8, 0, w, (int)len, out, n, NULL, NULL) != n)) {
         free(out);
         out = NULL;
         set_err(err_buf, err_cap, "read_password: out of memory");
+    } else {
+        out[n] = '\0';
     }
-    free(w);
+    free_secret(w, cap);
     return out;
 }
 
