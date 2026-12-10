@@ -4,6 +4,7 @@
 # [targets] inactive-file import protection, [verify] raw line count,
 # symlink escape guard, zero-customization rejection, and real examples/).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
 PIONC="${1:-}"
@@ -32,7 +33,7 @@ file_sha256() {
 
 # 1. Single file: detect L_UNUSED_LOCAL + L_UNUSED_MUT, --fix, and verify idempotency.
 SINGLE="$TMP_DIR/single.pion"
-cat > "$SINGLE" <<'EOF'
+wf > "$SINGLE" <<'EOF'
 pub fn compute(x : Int) -> Int {
   let mut y = x + 1
   let dead = 99
@@ -59,7 +60,7 @@ printf '%s' "$FIX2" | grep -q '"files":\[\]' || { echo "FAIL: single --fix modif
 
 # 2. E_* compile error must fail fast without running lint or touching disk.
 BAD_E="$TMP_DIR/bad_e.pion"
-cat > "$BAD_E" <<'EOF'
+wf > "$BAD_E" <<'EOF'
 pub fn broken() -> Int {
   let mut x = 1
   "not_int"
@@ -89,19 +90,19 @@ set -e
 # 4. Workspace + external ../path dependency isolation + 2-round cross-file import --fix + *_test.pion.
 EXT_DEP="$TMP_DIR/ext_dep"
 mkdir -p "$EXT_DEP/src"
-cat > "$EXT_DEP/pion.toml" <<'EOF'
+wf > "$EXT_DEP/pion.toml" <<'EOF'
 [package]
 name = "ext_dep"
 version = "0.1.0"
 EOF
-cat > "$EXT_DEP/src/lib.pion" <<'EOF'
+wf > "$EXT_DEP/src/lib.pion" <<'EOF'
 pub fn add(a : Int, b : Int) -> Int {
   let mut keep_dep_dirty = a + b
   let dep_unused = 123
   keep_dep_dirty
 }
 EOF
-cat > "$EXT_DEP/src/lib_test.pion" <<'EOF'
+wf > "$EXT_DEP/src/lib_test.pion" <<'EOF'
 test "ext dep test with lint issues" {
   let dep_test_unused = 456
   let _ = add(1, 2)
@@ -111,11 +112,11 @@ EXT_HASH_BEFORE="$(file_sha256 "$EXT_DEP/src/lib.pion" | awk '{print $1}')"
 
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/app/src"
-cat > "$WS/pion.toml" <<'EOF'
+wf > "$WS/pion.toml" <<'EOF'
 [workspace]
 members = ["app"]
 EOF
-cat > "$WS/app/pion.toml" <<'EOF'
+wf > "$WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -123,19 +124,19 @@ version = "0.1.0"
 [dependencies]
 ext_dep = { path = "../../ext_dep" }
 EOF
-cat > "$WS/app/src/a.pion" <<'EOF'
+wf > "$WS/app/src/a.pion" <<'EOF'
 import "ext_dep"
 
 pub fn fa() -> Int {
   1
 }
 EOF
-cat > "$WS/app/src/b.pion" <<'EOF'
+wf > "$WS/app/src/b.pion" <<'EOF'
 pub fn fb() -> Int {
   ext_dep::add(2, 3)
 }
 EOF
-cat > "$WS/app/src/app_test.pion" <<'EOF'
+wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app test" {
   let test_unused = fa() + fb()
   let _ = 0
@@ -177,7 +178,7 @@ printf '%s' "$WS_FIX2" | grep -q '"fixed":0' || { echo "FAIL: workspace --fix no
 #        OR into shared `caller.pion` (must keep `wasm32` `pionc check` green!).
 TGT_PKG="$TMP_DIR/tgt_pkg"
 mkdir -p "$TGT_PKG/src"
-cat > "$TGT_PKG/pion.toml" <<'EOF'
+wf > "$TGT_PKG/pion.toml" <<'EOF'
 [package]
 name = "tgt_pkg"
 version = "0.1.0"
@@ -189,19 +190,19 @@ ext_dep = { path = "../ext_dep" }
 "src/wasm_only.pion" = ["wasm32"]
 "src/host_only.pion" = ["linux", "macos", "windows"]
 EOF
-cat > "$TGT_PKG/src/host_only.pion" <<'EOF'
+wf > "$TGT_PKG/src/host_only.pion" <<'EOF'
 import "ext_dep" as Box
 
 pub fn host_fn() -> Int {
   Box::add(1, 2)
 }
 EOF
-cat > "$TGT_PKG/src/caller.pion" <<'EOF'
+wf > "$TGT_PKG/src/caller.pion" <<'EOF'
 pub fn call_box() -> Int {
   Box::add(3, 4)
 }
 EOF
-cat > "$TGT_PKG/src/wasm_only.pion" <<'EOF'
+wf > "$TGT_PKG/src/wasm_only.pion" <<'EOF'
 struct Box { v : Int }
 
 fn Box::add(a : Int, b : Int) -> Int {
@@ -227,7 +228,7 @@ CALLER_HASH_AFTER="$(file_sha256 "$TGT_PKG/src/caller.pion")"
 #    5b) Deleting sole unused import + multi-space `let mut  w` must pass `pionc fmt --check`.
 FMT_PKG="$TMP_DIR/fmt_pkg"
 mkdir -p "$FMT_PKG/src"
-cat > "$FMT_PKG/pion.toml" <<'EOF'
+wf > "$FMT_PKG/pion.toml" <<'EOF'
 [package]
 name = "fmt_pkg"
 version = "0.1.0"
@@ -235,7 +236,7 @@ version = "0.1.0"
 [dependencies]
 ext_dep = { path = "../ext_dep" }
 EOF
-cat > "$FMT_PKG/src/lib.pion" <<'EOF'
+wf > "$FMT_PKG/src/lib.pion" <<'EOF'
 import "ext_dep"
 
 pub fn host_fn() -> Int {
@@ -251,7 +252,7 @@ FMT_AFTER="$("$PIONC" fmt --check --json "$FMT_PKG/src/lib.pion")"
 #    5c) When an inactive target file fails to parse, conservatively forbid deleting ANY import.
 TGT_BAD="$TMP_DIR/tgt_bad"
 mkdir -p "$TGT_BAD/src"
-cat > "$TGT_BAD/pion.toml" <<'EOF'
+wf > "$TGT_BAD/pion.toml" <<'EOF'
 [package]
 name = "tgt_bad"
 version = "0.1.0"
@@ -262,14 +263,14 @@ ext_dep = { path = "../ext_dep" }
 [targets]
 "src/broken_wasm.pion" = ["wasm32"]
 EOF
-cat > "$TGT_BAD/src/lib.pion" <<'EOF'
+wf > "$TGT_BAD/src/lib.pion" <<'EOF'
 import "ext_dep"
 
 pub fn host_fn() -> Int {
   1
 }
 EOF
-cat > "$TGT_BAD/src/broken_wasm.pion" <<'EOF'
+wf > "$TGT_BAD/src/broken_wasm.pion" <<'EOF'
 pub fn broken( {
 EOF
 set +e
@@ -282,7 +283,7 @@ grep -q 'import "ext_dep"' "$TGT_BAD/src/lib.pion" || { echo "FAIL: incomplete i
 # 6. [verify] enabled = true: exact 10000-line file must NOT trigger L_FILE_TOO_LONG.
 VER_PKG="$TMP_DIR/ver_pkg"
 mkdir -p "$VER_PKG/src"
-cat > "$VER_PKG/pion.toml" <<'EOF'
+wf > "$VER_PKG/pion.toml" <<'EOF'
 [package]
 name = "ver_pkg"
 version = "0.1.0"
@@ -307,26 +308,26 @@ VER_OUT="$("$PIONC" lint --json "$VER_PKG")"
 OUTSIDE_DIR="$TMP_DIR/outside"
 SYM_PKG="$TMP_DIR/sym_pkg"
 mkdir -p "$OUTSIDE_DIR" "$SYM_PKG/src"
-cat > "$OUTSIDE_DIR/leak.pion" <<'EOF'
+wf > "$OUTSIDE_DIR/leak.pion" <<'EOF'
 pub fn leaked() -> Int {
   let mut x = 1
   x
 }
 EOF
 LEAK_HASH_BEFORE="$(file_sha256 "$OUTSIDE_DIR/leak.pion")"
-cat > "$SYM_PKG/pion.toml" <<'EOF'
+wf > "$SYM_PKG/pion.toml" <<'EOF'
 [package]
 name = "sym_pkg"
 version = "0.1.0"
 EOF
-cat > "$SYM_PKG/src/real.inc" <<'EOF'
+wf > "$SYM_PKG/src/real.inc" <<'EOF'
 pub fn inner_sym() -> Int {
   let mut y = 2
   y
 }
 EOF
 INNER_HASH_BEFORE="$(file_sha256 "$SYM_PKG/src/real.inc")"
-cat > "$SYM_PKG/src/main.pion" <<'EOF'
+wf > "$SYM_PKG/src/main.pion" <<'EOF'
 pub fn main() -> Int {
   leaked() + inner_sym()
 }
@@ -351,23 +352,23 @@ INNER_HASH_AFTER="$(file_sha256 "$SYM_PKG/src/real.inc")"
 # 8. P1-1: Alternating alias imports in same file: --fix must NOT change runtime output (11 vs 22).
 ALT_DIR="$TMP_DIR/alt_pkg"
 mkdir -p "$ALT_DIR/a/src" "$ALT_DIR/b/src" "$ALT_DIR/app/src"
-cat > "$ALT_DIR/a/pion.toml" <<'EOF'
+wf > "$ALT_DIR/a/pion.toml" <<'EOF'
 [package]
 name = "a"
 version = "0.1.0"
 EOF
-cat > "$ALT_DIR/a/src/lib.pion" <<'EOF'
+wf > "$ALT_DIR/a/src/lib.pion" <<'EOF'
 pub fn num() -> Int { 11 }
 EOF
-cat > "$ALT_DIR/b/pion.toml" <<'EOF'
+wf > "$ALT_DIR/b/pion.toml" <<'EOF'
 [package]
 name = "b"
 version = "0.1.0"
 EOF
-cat > "$ALT_DIR/b/src/lib.pion" <<'EOF'
+wf > "$ALT_DIR/b/src/lib.pion" <<'EOF'
 pub fn num() -> Int { 22 }
 EOF
-cat > "$ALT_DIR/app/pion.toml" <<'EOF'
+wf > "$ALT_DIR/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -376,7 +377,7 @@ version = "0.1.0"
 a = { path = "../a" }
 b = { path = "../b" }
 EOF
-cat > "$ALT_DIR/app/src/main.pion" <<'EOF'
+wf > "$ALT_DIR/app/src/main.pion" <<'EOF'
 import "a" as d
 import "b" as d
 import "a" as d
@@ -397,18 +398,18 @@ ALT_RUN_AFTER="$("$PIONC" run "$ALT_DIR/app")"
 if [ "$(id -u)" -ne 0 ]; then
   RB_PKG="$TMP_DIR/rb_pkg"
   mkdir -p "$RB_PKG/src"
-  cat > "$RB_PKG/pion.toml" <<'EOF'
+  wf > "$RB_PKG/pion.toml" <<'EOF'
 [package]
 name = "rb_pkg"
 version = "0.1.0"
 EOF
-  cat > "$RB_PKG/a.pion" <<'EOF'
+  wf > "$RB_PKG/a.pion" <<'EOF'
 pub fn fa() -> Int {
   let mut x = 1
   x
 }
 EOF
-  cat > "$RB_PKG/src/b.pion" <<'EOF'
+  wf > "$RB_PKG/src/b.pion" <<'EOF'
 pub fn fb() -> Int {
   let mut y = 2
   y
@@ -432,18 +433,18 @@ fi
 # 10. P2-2: Production vs test semantic isolation: test `fn panic` must NOT mask prod L_UNREACHABLE_CODE.
 ISO_PKG="$TMP_DIR/iso_pkg"
 mkdir -p "$ISO_PKG/src"
-cat > "$ISO_PKG/pion.toml" <<'EOF'
+wf > "$ISO_PKG/pion.toml" <<'EOF'
 [package]
 name = "iso_pkg"
 version = "0.1.0"
 EOF
-cat > "$ISO_PKG/src/lib.pion" <<'EOF'
+wf > "$ISO_PKG/src/lib.pion" <<'EOF'
 pub fn boom() -> Int {
   panic("fatal")
   42
 }
 EOF
-cat > "$ISO_PKG/src/lib_test.pion" <<'EOF'
+wf > "$ISO_PKG/src/lib_test.pion" <<'EOF'
 fn panic(_s : String) -> Unit {
   ()
 }
@@ -496,7 +497,7 @@ done
 LOCK_FILE_BLOCKER="$TMP_DIR/not_a_dir"
 printf 'blocker\n' > "$LOCK_FILE_BLOCKER"
 LOCK_SRC="$TMP_DIR/lock_src.pion"
-cat > "$LOCK_SRC" <<'EOF'
+wf > "$LOCK_SRC" <<'EOF'
 pub fn f() -> Int {
   let mut x = 1
   x
@@ -515,22 +516,22 @@ LOCK_HASH_AFTER="$(file_sha256 "$LOCK_SRC")"
 # Nested sub-package (`outer/src/pion.toml`) must NOT be owned/linted by `outer`.
 OUTER_PKG="$TMP_DIR/outer_pkg"
 mkdir -p "$OUTER_PKG/src"
-cat > "$OUTER_PKG/pion.toml" <<'EOF'
+wf > "$OUTER_PKG/pion.toml" <<'EOF'
 [package]
 name = "outer_pkg"
 version = "0.1.0"
 EOF
-cat > "$OUTER_PKG/lib.pion" <<'EOF'
+wf > "$OUTER_PKG/lib.pion" <<'EOF'
 pub fn outer_ok() -> Int {
   1
 }
 EOF
-cat > "$OUTER_PKG/src/pion.toml" <<'EOF'
+wf > "$OUTER_PKG/src/pion.toml" <<'EOF'
 [package]
 name = "nested_pkg"
 version = "0.1.0"
 EOF
-cat > "$OUTER_PKG/src/nested.pion" <<'EOF'
+wf > "$OUTER_PKG/src/nested.pion" <<'EOF'
 pub fn nested_dirty() -> Int {
   let mut unused_mut = 7
   unused_mut
@@ -541,7 +542,7 @@ OUTER_OUT="$("$PIONC" lint --json "$OUTER_PKG")"
 
 # E_* diagnostics on symlink targets must also strip non-committable edits.
 SYM_E_REAL="$TMP_DIR/sym_e_real.pion"
-cat > "$SYM_E_REAL" <<'EOF'
+wf > "$SYM_E_REAL" <<'EOF'
 pub fn bad() -> Int {
   let x = 1
   x = 2
@@ -564,7 +565,7 @@ fi
 # Symlink caller regression: main calling a function defined in an out-of-package symlink must
 # type-check identically to `pionc check` (0 spurious E_*) while not linting the symlink.
 SYM_CALL_OUTSIDE="$TMP_DIR/sym_call_outside.pion"
-cat > "$SYM_CALL_OUTSIDE" <<'EOF'
+wf > "$SYM_CALL_OUTSIDE" <<'EOF'
 pub fn leaked() -> Int {
   let mut unused_outside = 7
   unused_outside
@@ -572,13 +573,13 @@ pub fn leaked() -> Int {
 EOF
 SYM_CALL_PKG="$TMP_DIR/sym_call_pkg"
 mkdir -p "$SYM_CALL_PKG/src"
-cat > "$SYM_CALL_PKG/pion.toml" <<'EOF'
+wf > "$SYM_CALL_PKG/pion.toml" <<'EOF'
 [package]
 name = "sym_call_pkg"
 version = "0.1.0"
 EOF
 ln -s "$SYM_CALL_OUTSIDE" "$SYM_CALL_PKG/src/leak.pion"
-cat > "$SYM_CALL_PKG/src/main.pion" <<'EOF'
+wf > "$SYM_CALL_PKG/src/main.pion" <<'EOF'
 pub fn main() -> Int {
   leaked()
 }
@@ -591,22 +592,22 @@ SYM_CALL_OUT="$("$PIONC" lint --json "$SYM_CALL_PKG")"
 # exists) must type-check identically to `pionc check` (0 spurious E_*) without linting nested.
 OUTER_CALL_PKG="$TMP_DIR/outer_call_pkg"
 mkdir -p "$OUTER_CALL_PKG/src"
-cat > "$OUTER_CALL_PKG/pion.toml" <<'EOF'
+wf > "$OUTER_CALL_PKG/pion.toml" <<'EOF'
 [package]
 name = "outer_call_pkg"
 version = "0.1.0"
 EOF
-cat > "$OUTER_CALL_PKG/lib.pion" <<'EOF'
+wf > "$OUTER_CALL_PKG/lib.pion" <<'EOF'
 pub fn outer_ok() -> Int {
   nested_dirty()
 }
 EOF
-cat > "$OUTER_CALL_PKG/src/pion.toml" <<'EOF'
+wf > "$OUTER_CALL_PKG/src/pion.toml" <<'EOF'
 [package]
 name = "nested_call_pkg"
 version = "0.1.0"
 EOF
-cat > "$OUTER_CALL_PKG/src/nested.pion" <<'EOF'
+wf > "$OUTER_CALL_PKG/src/nested.pion" <<'EOF'
 pub fn nested_dirty() -> Int {
   let mut unused_mut = 7
   unused_mut
@@ -619,12 +620,12 @@ OUTER_CALL_OUT="$("$PIONC" lint --json "$OUTER_CALL_PKG")"
 # Normal writable package file with E_TYPE_MISMATCH must retain machine edits.
 OWN_E_PKG="$TMP_DIR/own_e_pkg"
 mkdir -p "$OWN_E_PKG/src"
-cat > "$OWN_E_PKG/pion.toml" <<'EOF'
+wf > "$OWN_E_PKG/pion.toml" <<'EOF'
 [package]
 name = "own_e_pkg"
 version = "0.1.0"
 EOF
-cat > "$OWN_E_PKG/src/main.pion" <<'EOF'
+wf > "$OWN_E_PKG/src/main.pion" <<'EOF'
 pub fn bad() -> Int {
   let x = 1
   x = 2
@@ -645,7 +646,7 @@ printf '%s' "$OWN_E_OUT" | grep -q '"edits":\[{' || { echo "FAIL: writable packa
 #         where wasm dep has conflicting signature.
 CT1_DIR="$TMP_DIR/ct1"
 mkdir -p "$CT1_DIR/dep/src" "$CT1_DIR/app/src"
-cat > "$CT1_DIR/dep/pion.toml" <<'EOF'
+wf > "$CT1_DIR/dep/pion.toml" <<'EOF'
 [package]
 name = "dep"
 version = "0.1.0"
@@ -654,13 +655,13 @@ version = "0.1.0"
 "src/native.pion" = ["native"]
 "src/wasm.pion" = ["wasm32"]
 EOF
-cat > "$CT1_DIR/dep/src/native.pion" <<'EOF'
+wf > "$CT1_DIR/dep/src/native.pion" <<'EOF'
 pub fn num() -> Int { 1 }
 EOF
-cat > "$CT1_DIR/dep/src/wasm.pion" <<'EOF'
+wf > "$CT1_DIR/dep/src/wasm.pion" <<'EOF'
 pub fn num() -> String { "one" }
 EOF
-cat > "$CT1_DIR/app/pion.toml" <<'EOF'
+wf > "$CT1_DIR/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -671,12 +672,12 @@ dep = { path = "../dep" }
 [targets]
 "src/host.pion" = ["native"]
 EOF
-cat > "$CT1_DIR/app/src/host.pion" <<'EOF'
+wf > "$CT1_DIR/app/src/host.pion" <<'EOF'
 import "dep" as Box
 
 pub fn host_fn() -> Int { Box::num() }
 EOF
-cat > "$CT1_DIR/app/src/caller.pion" <<'EOF'
+wf > "$CT1_DIR/app/src/caller.pion" <<'EOF'
 pub struct Box { v : Int }
 pub fn Box::num() -> Int { 2 }
 pub fn call_num() -> Int { Box::num() }
@@ -692,23 +693,23 @@ set -e
 # Case 2: unconditional `one as Box` + wasm `two as Box` + shared caller.
 CT2_DIR="$TMP_DIR/ct2"
 mkdir -p "$CT2_DIR/one/src" "$CT2_DIR/two/src" "$CT2_DIR/app/src"
-cat > "$CT2_DIR/one/pion.toml" <<'EOF'
+wf > "$CT2_DIR/one/pion.toml" <<'EOF'
 [package]
 name = "one"
 version = "0.1.0"
 EOF
-cat > "$CT2_DIR/one/src/lib.pion" <<'EOF'
+wf > "$CT2_DIR/one/src/lib.pion" <<'EOF'
 pub fn num() -> Int { 1 }
 EOF
-cat > "$CT2_DIR/two/pion.toml" <<'EOF'
+wf > "$CT2_DIR/two/pion.toml" <<'EOF'
 [package]
 name = "two"
 version = "0.1.0"
 EOF
-cat > "$CT2_DIR/two/src/lib.pion" <<'EOF'
+wf > "$CT2_DIR/two/src/lib.pion" <<'EOF'
 pub fn num() -> String { "two" }
 EOF
-cat > "$CT2_DIR/app/pion.toml" <<'EOF'
+wf > "$CT2_DIR/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -721,17 +722,17 @@ two = { path = "../two" }
 "src/native.pion" = ["native"]
 "src/wasm.pion" = ["wasm32"]
 EOF
-cat > "$CT2_DIR/app/src/native.pion" <<'EOF'
+wf > "$CT2_DIR/app/src/native.pion" <<'EOF'
 import "one" as Box
 
 pub fn accept(x : Int) -> Int { x }
 EOF
-cat > "$CT2_DIR/app/src/wasm.pion" <<'EOF'
+wf > "$CT2_DIR/app/src/wasm.pion" <<'EOF'
 import "two" as Box
 
 pub fn accept(x : String) -> Int { x.length() }
 EOF
-cat > "$CT2_DIR/app/src/caller.pion" <<'EOF'
+wf > "$CT2_DIR/app/src/caller.pion" <<'EOF'
 pub fn call_it() -> Int { accept(Box::num()) }
 EOF
 "$PIONC" check "$CT2_DIR/app" >/dev/null
@@ -745,7 +746,7 @@ set -e
 # Case 3: shared caller `let mut s; s.call()` where native takes `self` and wasm takes `mut self`.
 CT3_DIR="$TMP_DIR/ct3"
 mkdir -p "$CT3_DIR/dep/src" "$CT3_DIR/app/src"
-cat > "$CT3_DIR/dep/pion.toml" <<'EOF'
+wf > "$CT3_DIR/dep/pion.toml" <<'EOF'
 [package]
 name = "dep"
 version = "0.1.0"
@@ -754,12 +755,12 @@ version = "0.1.0"
 "src/native.pion" = ["native"]
 "src/wasm.pion" = ["wasm32"]
 EOF
-cat > "$CT3_DIR/dep/src/native.pion" <<'EOF'
+wf > "$CT3_DIR/dep/src/native.pion" <<'EOF'
 pub struct State { mut v : Int }
 pub fn State::mk() -> State { State::{ v: 1 } }
 pub fn State::call(self : State) -> Int { self.v }
 EOF
-cat > "$CT3_DIR/dep/src/wasm.pion" <<'EOF'
+wf > "$CT3_DIR/dep/src/wasm.pion" <<'EOF'
 pub struct State { mut v : Int }
 pub fn State::mk() -> State { State::{ v: 1 } }
 pub fn State::call(mut self : State) -> Int {
@@ -767,7 +768,7 @@ pub fn State::call(mut self : State) -> Int {
   self.v
 }
 EOF
-cat > "$CT3_DIR/app/pion.toml" <<'EOF'
+wf > "$CT3_DIR/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -775,7 +776,7 @@ version = "0.1.0"
 [dependencies]
 dep = { path = "../dep" }
 EOF
-cat > "$CT3_DIR/app/src/caller.pion" <<'EOF'
+wf > "$CT3_DIR/app/src/caller.pion" <<'EOF'
 import "dep"
 
 pub fn run() -> Int {
@@ -793,12 +794,12 @@ printf '%s' "$CT3_OUT" | grep -q '"ok":true' || { echo "FAIL: CT3 cross-target m
 # Lockfile read-only guarantee: `pionc lint` and `pionc lint --fix` must NEVER create or modify `pion.lock`.
 GIT_DEP="$TMP_DIR/git_dep_repo"
 mkdir -p "$GIT_DEP/src"
-cat > "$GIT_DEP/pion.toml" <<'EOF'
+wf > "$GIT_DEP/pion.toml" <<'EOF'
 [package]
 name = "git_dep"
 version = "0.1.0"
 EOF
-cat > "$GIT_DEP/src/lib.pion" <<'EOF'
+wf > "$GIT_DEP/src/lib.pion" <<'EOF'
 pub fn answer() -> Int { 42 }
 EOF
 git -C "$GIT_DEP" init -q
@@ -809,7 +810,7 @@ git -C "$GIT_DEP" commit -q -m "init"
 
 GIT_APP="$TMP_DIR/git_app"
 mkdir -p "$GIT_APP/src"
-cat > "$GIT_APP/pion.toml" <<EOF
+wf > "$GIT_APP/pion.toml" <<EOF
 [package]
 name = "git_app"
 version = "0.1.0"
@@ -817,7 +818,7 @@ version = "0.1.0"
 [dependencies]
 git_dep = { git = "file://$GIT_DEP" }
 EOF
-cat > "$GIT_APP/src/main.pion" <<'EOF'
+wf > "$GIT_APP/src/main.pion" <<'EOF'
 import "git_dep"
 
 pub fn main() -> Int {
@@ -847,17 +848,17 @@ fi
 #     with `outer/src/pion.toml` added (zero source or `.pion` list change) -> ok:true, diagnostics:[].
 NEST_SYNC_PKG="$TMP_DIR/nest_sync_pkg"
 mkdir -p "$NEST_SYNC_PKG/src"
-cat > "$NEST_SYNC_PKG/pion.toml" <<'EOF'
+wf > "$NEST_SYNC_PKG/pion.toml" <<'EOF'
 [package]
 name = "nest_sync_pkg"
 version = "0.1.0"
 EOF
-cat > "$NEST_SYNC_PKG/lib.pion" <<'EOF'
+wf > "$NEST_SYNC_PKG/lib.pion" <<'EOF'
 pub fn call_f() -> Int {
   nested_f()
 }
 EOF
-cat > "$NEST_SYNC_PKG/src/f.pion" <<'EOF'
+wf > "$NEST_SYNC_PKG/src/f.pion" <<'EOF'
 pub fn nested_f() -> Int {
   let mut x = 1
   x
@@ -871,7 +872,7 @@ set -e
 printf '%s' "$NEST_BEFORE_OUT" | grep -q '"code":"L_UNUSED_MUT"' || { echo "FAIL: missing L_UNUSED_MUT: $NEST_BEFORE_OUT" >&2; exit 1; }
 printf '%s' "$NEST_BEFORE_OUT" | grep -q '"edits":\[{' || { echo "FAIL: missing edit before src/pion.toml: $NEST_BEFORE_OUT" >&2; exit 1; }
 
-cat > "$NEST_SYNC_PKG/src/pion.toml" <<'EOF'
+wf > "$NEST_SYNC_PKG/src/pion.toml" <<'EOF'
 [package]
 name = "nested_sub"
 version = "0.1.0"
@@ -976,12 +977,12 @@ PYEOF
 #      and --fix leaves the file untouched (no machine edit).
 RC_DIR="$TMP_DIR/rc_cycle_pkg"
 mkdir -p "$RC_DIR/src"
-cat > "$RC_DIR/pion.toml" <<'EOF'
+wf > "$RC_DIR/pion.toml" <<'EOF'
 [package]
 name = "rc_cycle_pkg"
 version = "0.1.0"
 EOF
-cat > "$RC_DIR/src/lib.pion" <<'EOF'
+wf > "$RC_DIR/src/lib.pion" <<'EOF'
 struct Cell[T] {
   mut v : T
 }

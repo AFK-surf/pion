@@ -12,6 +12,7 @@
 #       - an intentionally broken C stub propagates a non-zero exit code + error (never swallowed).
 #   (g) `pionc --version` and `pionc --version --json` expose `version`, `target`, and `abi_rev`.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc-bin>}"
 TMP_DIR="$(mktemp -d)"
@@ -74,35 +75,35 @@ echo "(g) --version / --version --json -> OK"
 # ----------------------------------------------------------------------------
 mkdir -p "$TMP_DIR/sp/dep_a/src" "$TMP_DIR/sp/dep_b/src" "$TMP_DIR/sp/app/src"
 
-cat > "$TMP_DIR/sp/dep_a/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sp/dep_a/pion.toml" <<'EOF'
 [package]
 name = "dep_a"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sp/dep_a/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sp/dep_a/src/lib.pion" <<'EOF'
 pub fn val_a() -> Int { 10 }
 EOF
-cat > "$TMP_DIR/sp/dep_a/src/dep_a_test.pion" <<'EOF'
+wf > "$TMP_DIR/sp/dep_a/src/dep_a_test.pion" <<'EOF'
 test "dep_a_ok" {
   debug_assert(val_a() == 10, "dep_a_ok")
 }
 EOF
 
-cat > "$TMP_DIR/sp/dep_b/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sp/dep_b/pion.toml" <<'EOF'
 [package]
 name = "dep_b"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sp/dep_b/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sp/dep_b/src/lib.pion" <<'EOF'
 pub fn val_b() -> Int { 32 }
 EOF
-cat > "$TMP_DIR/sp/dep_b/src/dep_b_test.pion" <<'EOF'
+wf > "$TMP_DIR/sp/dep_b/src/dep_b_test.pion" <<'EOF'
 test "dep_b_fail" {
   debug_assert(1 == 2, "dep_b_fail")
 }
 EOF
 
-cat > "$TMP_DIR/sp/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sp/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -111,13 +112,13 @@ version = "0.1.0"
 dep_a = { path = "../dep_a" }
 dep_b = { path = "../dep_b" }
 EOF
-cat > "$TMP_DIR/sp/app/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sp/app/src/lib.pion" <<'EOF'
 import "dep_a"
 import "dep_b"
 
 pub fn total_val() -> Int { dep_a::val_a() + dep_b::val_b() }
 EOF
-cat > "$TMP_DIR/sp/app/src/app_test.pion" <<'EOF'
+wf > "$TMP_DIR/sp/app/src/app_test.pion" <<'EOF'
 test "app_sum" {
   debug_assert(total_val() == 42, "app_sum")
 }
@@ -183,20 +184,20 @@ echo "(a)-(b) single-pkg default, deps_skipped, --deps & aliases -> OK"
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/pkgs/alpha/src" "$WS/pkgs/beta/src" "$WS/pkgs/gamma/src" "$WS/pkgs/delta/src"
 
-cat > "$WS/pion.toml" <<'EOF'
+wf > "$WS/pion.toml" <<'EOF'
 [workspace]
 members = ["pkgs/*"]
 EOF
 
-cat > "$WS/pkgs/alpha/pion.toml" <<'EOF'
+wf > "$WS/pkgs/alpha/pion.toml" <<'EOF'
 [package]
 name = "alpha"
 version = "0.1.0"
 EOF
-cat > "$WS/pkgs/alpha/src/lib.pion" <<'EOF'
+wf > "$WS/pkgs/alpha/src/lib.pion" <<'EOF'
 pub fn a_num() -> Int { 11 }
 EOF
-cat > "$WS/pkgs/alpha/src/alpha_test.pion" <<'EOF'
+wf > "$WS/pkgs/alpha/src/alpha_test.pion" <<'EOF'
 test "alpha_basic" {
   debug_assert(a_num() == 11, "alpha_basic")
 }
@@ -205,7 +206,7 @@ test "alpha_shared_tag" {
 }
 EOF
 
-cat > "$WS/pkgs/beta/pion.toml" <<'EOF'
+wf > "$WS/pkgs/beta/pion.toml" <<'EOF'
 [package]
 name = "beta"
 version = "0.1.0"
@@ -213,11 +214,11 @@ version = "0.1.0"
 [dependencies]
 alpha = { path = "../alpha" }
 EOF
-cat > "$WS/pkgs/beta/src/lib.pion" <<'EOF'
+wf > "$WS/pkgs/beta/src/lib.pion" <<'EOF'
 import "alpha"
 pub fn b_num() -> Int { alpha::a_num() * 2 }
 EOF
-cat > "$WS/pkgs/beta/src/beta_test.pion" <<'EOF'
+wf > "$WS/pkgs/beta/src/beta_test.pion" <<'EOF'
 test "beta_basic" {
   debug_assert(b_num() == 22, "beta_basic")
 }
@@ -226,7 +227,7 @@ test "beta_shared_tag" {
 }
 EOF
 
-cat > "$WS/pkgs/gamma/pion.toml" <<'EOF'
+wf > "$WS/pkgs/gamma/pion.toml" <<'EOF'
 [package]
 name = "gamma"
 version = "0.1.0"
@@ -234,17 +235,17 @@ version = "0.1.0"
 [dependencies]
 alpha = { path = "../alpha" }
 EOF
-cat > "$WS/pkgs/gamma/src/lib.pion" <<'EOF'
+wf > "$WS/pkgs/gamma/src/lib.pion" <<'EOF'
 import "alpha"
 pub fn g_num() -> Int { alpha::a_num() * 3 }
 EOF
-cat > "$WS/pkgs/gamma/src/gamma_test.pion" <<'EOF'
+wf > "$WS/pkgs/gamma/src/gamma_test.pion" <<'EOF'
 test "gamma_basic" {
   debug_assert(g_num() == 33, "gamma_basic")
 }
 EOF
 
-cat > "$WS/pkgs/delta/pion.toml" <<'EOF'
+wf > "$WS/pkgs/delta/pion.toml" <<'EOF'
 [package]
 name = "delta"
 version = "0.1.0"
@@ -253,12 +254,12 @@ version = "0.1.0"
 beta = { path = "../beta" }
 gamma = { path = "../gamma" }
 EOF
-cat > "$WS/pkgs/delta/src/lib.pion" <<'EOF'
+wf > "$WS/pkgs/delta/src/lib.pion" <<'EOF'
 import "beta"
 import "gamma"
 pub fn d_num() -> Int { beta::b_num() + gamma::g_num() }
 EOF
-cat > "$WS/pkgs/delta/src/delta_test.pion" <<'EOF'
+wf > "$WS/pkgs/delta/src/delta_test.pion" <<'EOF'
 test "delta_shared_tag" {
   debug_assert(d_num() == 55, "delta_shared_tag")
 }
@@ -331,12 +332,12 @@ if shard_has 1; then
 CS="$TMP_DIR/cstub_ws"
 mkdir -p "$CS/lib_a/src" "$CS/lib_a/csrc" "$CS/lib_b/src" "$CS/lib_b/csrc" "$CS/app/src"
 
-cat > "$CS/pion.toml" <<'EOF'
+wf > "$CS/pion.toml" <<'EOF'
 [workspace]
 members = ["lib_a", "lib_b", "app"]
 EOF
 
-cat > "$CS/lib_a/pion.toml" <<'EOF'
+wf > "$CS/lib_a/pion.toml" <<'EOF'
 [package]
 name = "lib_a"
 version = "0.1.0"
@@ -344,21 +345,21 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/stub.c"]
 EOF
-cat > "$CS/lib_a/csrc/stub.c" <<'EOF'
+wf > "$CS/lib_a/csrc/stub.c" <<'EOF'
 #include <stdint.h>
 int64_t p91_stub_a_val(void) { return 100; }
 EOF
-cat > "$CS/lib_a/src/lib.pion" <<'EOF'
+wf > "$CS/lib_a/src/lib.pion" <<'EOF'
 extern "C" fn p91_stub_a_val() -> Int64
 pub fn get_a() -> Int64 { p91_stub_a_val() }
 EOF
-cat > "$CS/lib_a/src/lib_a_test.pion" <<'EOF'
+wf > "$CS/lib_a/src/lib_a_test.pion" <<'EOF'
 test "cstub_a" {
   debug_assert(get_a() == 100L, "cstub_a")
 }
 EOF
 
-cat > "$CS/lib_b/pion.toml" <<'EOF'
+wf > "$CS/lib_b/pion.toml" <<'EOF'
 [package]
 name = "lib_b"
 version = "0.1.0"
@@ -366,21 +367,21 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/stub.c"]
 EOF
-cat > "$CS/lib_b/csrc/stub.c" <<'EOF'
+wf > "$CS/lib_b/csrc/stub.c" <<'EOF'
 #include <stdint.h>
 int64_t p91_stub_b_val(void) { return 23; }
 EOF
-cat > "$CS/lib_b/src/lib.pion" <<'EOF'
+wf > "$CS/lib_b/src/lib.pion" <<'EOF'
 extern "C" fn p91_stub_b_val() -> Int64
 pub fn get_b() -> Int64 { p91_stub_b_val() }
 EOF
-cat > "$CS/lib_b/src/lib_b_test.pion" <<'EOF'
+wf > "$CS/lib_b/src/lib_b_test.pion" <<'EOF'
 test "cstub_b" {
   debug_assert(get_b() == 23L, "cstub_b")
 }
 EOF
 
-cat > "$CS/app/pion.toml" <<'EOF'
+wf > "$CS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -392,12 +393,12 @@ lib_b = { path = "../lib_b" }
 [link]
 search_paths = ["."]
 EOF
-cat > "$CS/app/src/lib.pion" <<'EOF'
+wf > "$CS/app/src/lib.pion" <<'EOF'
 import "lib_a"
 import "lib_b"
 pub fn get_both() -> Int64 { lib_a::get_a() + lib_b::get_b() }
 EOF
-cat > "$CS/app/src/app_test.pion" <<'EOF'
+wf > "$CS/app/src/app_test.pion" <<'EOF'
 test "cstub_both" {
   debug_assert(get_both() == 123L, "cstub_both")
 }
@@ -408,7 +409,7 @@ EOF
 #   - adversarial output modes (`empty` 0-byte file, `symlink` relative symlink),
 #   - cross-process same-key race roles (`good` pauses after staging lib_a; `bad` fails lib_b).
 CC_WRAP="$TMP_DIR/cc_wrap.sh"
-cat > "$CC_WRAP" <<'EOF'
+wf > "$CC_WRAP" <<'EOF'
 #!/usr/bin/env sh
 set -eu
 REAL="${REAL_CC:-cc}"
@@ -496,7 +497,7 @@ chmod +x "$CC_WRAP"
 # Distinguishes early child exit (rc=125) from genuine post-first-arrival
 # timeout (rc=124) and writes the observed arrival count to `arrived_path`.
 FIFO_COORD="$TMP_DIR/fifo_barrier_run.py"
-cat > "$FIFO_COORD" <<'PYEOF'
+wf > "$FIFO_COORD" <<'PYEOF'
 import os, select, signal, subprocess, sys, time
 
 arr_path, rel_a_path, rel_b_path, ok_path, arrived_path, timeout_s, out_path, err_path = sys.argv[1:9]
@@ -679,7 +680,7 @@ PYEOF
 # (f2) Break lib_b/csrc/stub.c: parallel compile fails loudly AND leaves 0 orphan
 #      cstub_*.o / *.tmp.* in CAS_CS_FAIL/obj/; after fixing, same CAS succeeds
 #      and records both cstub_*.o in CAS index.tsv.
-cat > "$CS/lib_b/csrc/stub.c" <<'EOF'
+wf > "$CS/lib_b/csrc/stub.c" <<'EOF'
 #include <stdint.h>
 int64_t p91_stub_b_val(void) { THIS IS A SYNTAX ERROR; }
 EOF
@@ -700,7 +701,7 @@ if os.path.isdir(obj_dir):
 PYEOF
 
 # Repair lib_b/csrc/stub.c and re-run against the SAME CAS_CS_FAIL
-cat > "$CS/lib_b/csrc/stub.c" <<'EOF'
+wf > "$CS/lib_b/csrc/stub.c" <<'EOF'
 #include <stdint.h>
 int64_t p91_stub_b_val(void) { return 23; }
 EOF
@@ -836,7 +837,7 @@ PATH="$MIN_PATH" CC="$REAL_CC_ABS" PION_CACHE_DIR="$CAS_MIN_OK" \
   "$PIONC" test --jobs 4 --json "$CS" > "$TMP_DIR/min_ok.json"
 CS_BAD="$TMP_DIR/cstub_ws_bad"
 cp -R "$CS" "$CS_BAD"
-cat > "$CS_BAD/lib_b/csrc/stub.c" <<'EOF'
+wf > "$CS_BAD/lib_b/csrc/stub.c" <<'EOF'
 #include <stdint.h>
 int64_t p91_stub_b_val(void) { BROKEN SYNTAX HERE; }
 EOF
@@ -970,7 +971,7 @@ if shard_has 2; then
 # ----------------------------------------------------------------------------
 BAT="$TMP_DIR/batch_pkg"
 mkdir -p "$BAT/src" "$BAT/csrc"
-cat > "$BAT/pion.toml" <<'EOF'
+wf > "$BAT/pion.toml" <<'EOF'
 [package]
 name = "batch_ok"
 version = "0.1.0"
@@ -978,7 +979,7 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/helper.c"]
 EOF
-cat > "$BAT/csrc/helper.c" <<'EOF'
+wf > "$BAT/csrc/helper.c" <<'EOF'
 #include <stdio.h>
 #include <stdint.h>
 void p91_emit_tag(int64_t id) {
@@ -986,7 +987,7 @@ void p91_emit_tag(int64_t id) {
     fflush(stdout);
 }
 EOF
-cat > "$BAT/src/lib.pion" <<'EOF'
+wf > "$BAT/src/lib.pion" <<'EOF'
 extern "C" fn p91_emit_tag(id : Int64) -> Unit
 pub fn emit_tag(id : Int64) -> Unit { p91_emit_tag(id) }
 EOF
@@ -1075,7 +1076,7 @@ PYEOF
 # (h2) Mixed package: pass + stdout + fake-ok stdout + panic + SIGABRT + _exit(42)
 MIX="$TMP_DIR/batch_mix"
 mkdir -p "$MIX/src" "$MIX/csrc"
-cat > "$MIX/pion.toml" <<'EOF'
+wf > "$MIX/pion.toml" <<'EOF'
 [package]
 name = "batch_mix"
 version = "0.1.0"
@@ -1083,7 +1084,7 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/crash.c"]
 EOF
-cat > "$MIX/csrc/crash.c" <<'EOF'
+wf > "$MIX/csrc/crash.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -1103,7 +1104,7 @@ void p91_mix_exit42(void) {
     _Exit(42);
 }
 EOF
-cat > "$MIX/src/lib.pion" <<'EOF'
+wf > "$MIX/src/lib.pion" <<'EOF'
 extern "C" fn p91_mix_print(id : Int64) -> Unit
 extern "C" fn p91_mix_fake_and_fail() -> Unit
 extern "C" fn p91_mix_abort() -> Unit
@@ -1113,7 +1114,7 @@ pub fn mix_fake_and_fail() -> Unit { p91_mix_fake_and_fail() }
 pub fn mix_abort() -> Unit { p91_mix_abort() }
 pub fn mix_exit42() -> Unit { p91_mix_exit42() }
 EOF
-cat > "$MIX/src/mix_test.pion" <<'EOF'
+wf > "$MIX/src/mix_test.pion" <<'EOF'
 test "t0_pass_stdout" {
   mix_print(0L)
   debug_assert(1 + 1 == 2, "t0")
@@ -1206,12 +1207,12 @@ PYEOF
 # (h3) Deterministic interleaved 16-test batching (260 tests, filter selects 258 -> ceil(258/16)=17 units for ANY --jobs)
 CHK="$TMP_DIR/batch_chunk"
 mkdir -p "$CHK/src"
-cat > "$CHK/pion.toml" <<'EOF'
+wf > "$CHK/pion.toml" <<'EOF'
 [package]
 name = "batch_chunk"
 version = "0.1.0"
 EOF
-cat > "$CHK/src/lib.pion" <<'EOF'
+wf > "$CHK/src/lib.pion" <<'EOF'
 pub fn id(x : Int) -> Int { x }
 EOF
 python3 - "$CHK/src/chunk_test.pion" <<'PYEOF'
@@ -1242,12 +1243,12 @@ PYEOF
 # (h4) Interleaved batch-scoped bisection + --jobs determinism with shared state (70 tests -> 5 batches of 14)
 SHD="$TMP_DIR/batch_shard_fb"
 mkdir -p "$SHD/src"
-cat > "$SHD/pion.toml" <<'EOF'
+wf > "$SHD/pion.toml" <<'EOF'
 [package]
 name = "batch_shard_fb"
 version = "0.1.0"
 EOF
-cat > "$SHD/src/lib.pion" <<'EOF'
+wf > "$SHD/src/lib.pion" <<'EOF'
 pub let shared_counter : Array[Int] = [0]
 pub fn bump() -> Int {
   shared_counter[0] = shared_counter[0] + 1
@@ -1297,7 +1298,7 @@ PYEOF
 #      also verify direct binary `-2` missing-arg guards exit non-zero.
 EX0="$TMP_DIR/batch_exit0"
 mkdir -p "$EX0/src" "$EX0/csrc"
-cat > "$EX0/pion.toml" <<'EOF'
+wf > "$EX0/pion.toml" <<'EOF'
 [package]
 name = "batch_exit0"
 version = "0.1.0"
@@ -1305,15 +1306,15 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/exit0.c"]
 EOF
-cat > "$EX0/csrc/exit0.c" <<'EOF'
+wf > "$EX0/csrc/exit0.c" <<'EOF'
 #include <stdlib.h>
 void p91_early_exit0(void) { _Exit(0); }
 EOF
-cat > "$EX0/src/lib.pion" <<'EOF'
+wf > "$EX0/src/lib.pion" <<'EOF'
 extern "C" fn p91_early_exit0() -> Unit
 pub fn early_exit0() -> Unit { p91_early_exit0() }
 EOF
-cat > "$EX0/src/exit0_test.pion" <<'EOF'
+wf > "$EX0/src/exit0_test.pion" <<'EOF'
 test "t0_early_exit0" {
   early_exit0()
 }
@@ -1384,12 +1385,12 @@ if shard_has 3; then
 #      because cold run j=1 executes batch 0 inline during Phase 1 build overlap.
 BIS_A="$TMP_DIR/batch_bisect_a"
 mkdir -p "$BIS_A/src"
-cat > "$BIS_A/pion.toml" <<'EOF'
+wf > "$BIS_A/pion.toml" <<'EOF'
 [package]
 name = "batch_bisect_a"
 version = "0.1.0"
 EOF
-cat > "$BIS_A/src/lib.pion" <<'EOF'
+wf > "$BIS_A/src/lib.pion" <<'EOF'
 pub let shared_flag : Array[Int] = [0]
 pub fn set_flag() -> Unit { shared_flag[0] = 1 }
 pub fn get_flag() -> Int { shared_flag[0] }
@@ -1428,12 +1429,12 @@ PYEOF
 
 BIS_B="$TMP_DIR/batch_bisect_b"
 mkdir -p "$BIS_B/src"
-cat > "$BIS_B/pion.toml" <<'EOF'
+wf > "$BIS_B/pion.toml" <<'EOF'
 [package]
 name = "batch_bisect_b"
 version = "0.1.0"
 EOF
-cat > "$BIS_B/src/lib.pion" <<'EOF'
+wf > "$BIS_B/src/lib.pion" <<'EOF'
 pub fn id_b(x : Int) -> Int { x }
 EOF
 python3 - "$BIS_B/src/bisect_b_test.pion" <<'PYEOF'
@@ -1472,12 +1473,12 @@ PYEOF
 
 BIS_C="$TMP_DIR/batch_interleave_c"
 mkdir -p "$BIS_C/src"
-cat > "$BIS_C/pion.toml" <<'EOF'
+wf > "$BIS_C/pion.toml" <<'EOF'
 [package]
 name = "batch_interleave_c"
 version = "0.1.0"
 EOF
-cat > "$BIS_C/src/lib.pion" <<'EOF'
+wf > "$BIS_C/src/lib.pion" <<'EOF'
 pub let interleave_tag : Array[Int] = [0]
 pub fn mark_tag() -> Unit { interleave_tag[0] = 1 }
 pub fn read_tag() -> Int { interleave_tag[0] }
@@ -1518,12 +1519,12 @@ PYEOF
 
 BIS_D="$TMP_DIR/batch_bisect_d"
 mkdir -p "$BIS_D/src"
-cat > "$BIS_D/pion.toml" <<'EOF'
+wf > "$BIS_D/pion.toml" <<'EOF'
 [package]
 name = "batch_bisect_d"
 version = "0.1.0"
 EOF
-cat > "$BIS_D/src/lib.pion" <<'EOF'
+wf > "$BIS_D/src/lib.pion" <<'EOF'
 pub fn id_d(x : Int) -> Int { x }
 EOF
 python3 - "$BIS_D/src/bisect_d_test.pion" <<'PYEOF'
@@ -1565,7 +1566,7 @@ PYEOF
 
 BIS_E="$TMP_DIR/batch_bisect_e"
 mkdir -p "$BIS_E/src" "$BIS_E/csrc"
-cat > "$BIS_E/pion.toml" <<'EOF'
+wf > "$BIS_E/pion.toml" <<'EOF'
 [package]
 name = "batch_bisect_e"
 version = "0.1.0"
@@ -1573,11 +1574,11 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/exit0_e.c"]
 EOF
-cat > "$BIS_E/csrc/exit0_e.c" <<'EOF'
+wf > "$BIS_E/csrc/exit0_e.c" <<'EOF'
 #include <stdlib.h>
 void p91_bise_exit0(void) { _Exit(0); }
 EOF
-cat > "$BIS_E/src/lib.pion" <<'EOF'
+wf > "$BIS_E/src/lib.pion" <<'EOF'
 extern "C" fn p91_bise_exit0() -> Unit
 pub fn bise_exit0() -> Unit { p91_bise_exit0() }
 pub fn id_e(x : Int) -> Int { x }
@@ -1629,12 +1630,12 @@ PYEOF
 #        remaining tail [2..15] routes straight to Phase 3 parallel isolation).
 BIS_F="$TMP_DIR/batch_allfail_f"
 mkdir -p "$BIS_F/src"
-cat > "$BIS_F/pion.toml" <<'EOF'
+wf > "$BIS_F/pion.toml" <<'EOF'
 [package]
 name = "batch_allfail_f"
 version = "0.1.0"
 EOF
-cat > "$BIS_F/src/lib.pion" <<'EOF'
+wf > "$BIS_F/src/lib.pion" <<'EOF'
 pub fn id_f(x : Int) -> Int { x }
 EOF
 python3 - "$BIS_F/src/allfail_test.pion" <<'PYEOF'
@@ -1673,7 +1674,7 @@ PYEOF
 #       warning at m=2 without falsely blaming shared mutable global state.
 BIS_G="$TMP_DIR/batch_nonl_g"
 mkdir -p "$BIS_G/src" "$BIS_G/csrc"
-cat > "$BIS_G/pion.toml" <<'EOF'
+wf > "$BIS_G/pion.toml" <<'EOF'
 [package]
 name = "batch_nonl_g"
 version = "0.1.0"
@@ -1681,14 +1682,14 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/nonl_g.c"]
 EOF
-cat > "$BIS_G/csrc/nonl_g.c" <<'EOF'
+wf > "$BIS_G/csrc/nonl_g.c" <<'EOF'
 #include <stdio.h>
 #include <stdlib.h>
 void p91_g_print_nonl_1(void) { printf("NO_NL_M1"); }
 void p91_g_print_nonl_3(void) { printf("NO_NL_M3"); }
 void p91_g_exit0(void) { _Exit(0); }
 EOF
-cat > "$BIS_G/src/lib.pion" <<'EOF'
+wf > "$BIS_G/src/lib.pion" <<'EOF'
 extern "C" fn p91_g_print_nonl_1() -> Unit
 extern "C" fn p91_g_print_nonl_3() -> Unit
 extern "C" fn p91_g_exit0() -> Unit
@@ -1696,7 +1697,7 @@ pub fn g_print_nonl_1() -> Unit { p91_g_print_nonl_1() }
 pub fn g_print_nonl_3() -> Unit { p91_g_print_nonl_3() }
 pub fn g_exit0() -> Unit { p91_g_exit0() }
 EOF
-cat > "$BIS_G/src/nonl_test.pion" <<'EOF'
+wf > "$BIS_G/src/nonl_test.pion" <<'EOF'
 test "t0_pass" { debug_assert(1 == 1, "ok0") }
 test "t1_nonl_pass" { g_print_nonl_1() }
 test "t2_exit0_m2" { g_exit0() }
@@ -1734,7 +1735,7 @@ PYEOF
 #       the failing test (never false green).
 BIS_H="$TMP_DIR/batch_teardown_h"
 mkdir -p "$BIS_H/src" "$BIS_H/csrc"
-cat > "$BIS_H/pion.toml" <<'EOF'
+wf > "$BIS_H/pion.toml" <<'EOF'
 [package]
 name = "batch_teardown_h"
 version = "0.1.0"
@@ -1742,16 +1743,16 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/teardown_h.c"]
 EOF
-cat > "$BIS_H/csrc/teardown_h.c" <<'EOF'
+wf > "$BIS_H/csrc/teardown_h.c" <<'EOF'
 #include <stdlib.h>
 static void p91_h_atexit_fail(void) { _Exit(9); }
 void p91_h_arm_teardown_crash(void) { atexit(p91_h_atexit_fail); }
 EOF
-cat > "$BIS_H/src/lib.pion" <<'EOF'
+wf > "$BIS_H/src/lib.pion" <<'EOF'
 extern "C" fn p91_h_arm_teardown_crash() -> Unit
 pub fn h_arm_teardown_crash() -> Unit { p91_h_arm_teardown_crash() }
 EOF
-cat > "$BIS_H/src/teardown_test.pion" <<'EOF'
+wf > "$BIS_H/src/teardown_test.pion" <<'EOF'
 test "th_0" { debug_assert(1 == 1, "ok0") }
 test "th_1" { debug_assert(2 == 2, "ok1") }
 test "th_2_teardown_crash" { h_arm_teardown_crash() }
@@ -1786,7 +1787,7 @@ echo "(h6) deterministic interleaved 16-test batching + O(1) progress-token loca
 #      --isolate, direct -1 / out-of-bounds rejection, and failure localization.
 TBL_PKG="$TMP_DIR/fn_table_64"
 mkdir -p "$TBL_PKG/src"
-cat > "$TBL_PKG/pion.toml" <<'EOF'
+wf > "$TBL_PKG/pion.toml" <<'EOF'
 [package]
 name = "fn_table_64"
 version = "0.1.0"
@@ -1857,51 +1858,51 @@ if shard_has 4; then
 # ---------------------------------------------------------------------------
 PAR_WS="$TMP_DIR/par_ws"
 mkdir -p "$PAR_WS/core/src" "$PAR_WS/alpha/src" "$PAR_WS/beta/src" "$PAR_WS/gamma/src"
-cat > "$PAR_WS/pion.toml" <<'EOF'
+wf > "$PAR_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["core", "alpha", "beta", "gamma"]
 EOF
-cat > "$PAR_WS/core/pion.toml" <<'EOF'
+wf > "$PAR_WS/core/pion.toml" <<'EOF'
 [package]
 name = "core"
 version = "0.1.0"
 EOF
-cat > "$PAR_WS/core/src/lib.pion" <<'EOF'
+wf > "$PAR_WS/core/src/lib.pion" <<'EOF'
 pub fn base_val() -> Int { 10 }
 test "core_ok" { if base_val() != 10 { panic() } }
 EOF
-cat > "$PAR_WS/alpha/pion.toml" <<'EOF'
+wf > "$PAR_WS/alpha/pion.toml" <<'EOF'
 [package]
 name = "alpha"
 version = "0.1.0"
 [dependencies]
 core = { path = "../core" }
 EOF
-cat > "$PAR_WS/alpha/src/lib.pion" <<'EOF'
+wf > "$PAR_WS/alpha/src/lib.pion" <<'EOF'
 import "core"
 pub fn a_val() -> Int { core::base_val() + 1 }
 test "alpha_ok" { if a_val() != 11 { panic() } }
 EOF
-cat > "$PAR_WS/beta/pion.toml" <<'EOF'
+wf > "$PAR_WS/beta/pion.toml" <<'EOF'
 [package]
 name = "beta"
 version = "0.1.0"
 [dependencies]
 core = { path = "../core" }
 EOF
-cat > "$PAR_WS/beta/src/lib.pion" <<'EOF'
+wf > "$PAR_WS/beta/src/lib.pion" <<'EOF'
 import "core"
 pub fn b_val() -> Int { core::base_val() + 2 }
 test "beta_boom" { panic("beta must not run when excluded") }
 EOF
-cat > "$PAR_WS/gamma/pion.toml" <<'EOF'
+wf > "$PAR_WS/gamma/pion.toml" <<'EOF'
 [package]
 name = "gamma"
 version = "0.1.0"
 [dependencies]
 core = { path = "../core" }
 EOF
-cat > "$PAR_WS/gamma/src/lib.pion" <<'EOF'
+wf > "$PAR_WS/gamma/src/lib.pion" <<'EOF'
 import "core"
 pub fn g_val() -> Int { core::base_val() + 3 }
 test "gamma_ok" { if g_val() != 13 { panic() } }
@@ -1910,16 +1911,16 @@ EOF
 # Second workspace for cross-workspace CLI order & broken-sibling isolation tests
 OTHER_WS="$TMP_DIR/other_ws"
 mkdir -p "$OTHER_WS/ext/src"
-cat > "$OTHER_WS/pion.toml" <<'EOF'
+wf > "$OTHER_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["ext"]
 EOF
-cat > "$OTHER_WS/ext/pion.toml" <<'EOF'
+wf > "$OTHER_WS/ext/pion.toml" <<'EOF'
 [package]
 name = "ext"
 version = "0.1.0"
 EOF
-cat > "$OTHER_WS/ext/src/lib.pion" <<'EOF'
+wf > "$OTHER_WS/ext/src/lib.pion" <<'EOF'
 test "ext_ok" { if 7 != 7 { panic() } }
 EOF
 
@@ -1927,38 +1928,38 @@ EOF
 # member loading never expands unrelated siblings
 BROKEN_WS="$TMP_DIR/broken_sib_ws"
 mkdir -p "$BROKEN_WS/a/src" "$BROKEN_WS/b/src" "$BROKEN_WS/broken_c/src"
-cat > "$BROKEN_WS/pion.toml" <<'EOF'
+wf > "$BROKEN_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["a", "b", "broken_c"]
 EOF
-cat > "$BROKEN_WS/a/pion.toml" <<'EOF'
+wf > "$BROKEN_WS/a/pion.toml" <<'EOF'
 [package]
 name = "a"
 version = "0.1.0"
 EOF
-cat > "$BROKEN_WS/a/src/lib.pion" <<'EOF'
+wf > "$BROKEN_WS/a/src/lib.pion" <<'EOF'
 pub fn av() -> Int { 1 }
 test "a_ok" { if av() != 1 { panic() } }
 EOF
-cat > "$BROKEN_WS/b/pion.toml" <<'EOF'
+wf > "$BROKEN_WS/b/pion.toml" <<'EOF'
 [package]
 name = "b"
 version = "0.1.0"
 [dependencies]
 a = { path = "../a" }
 EOF
-cat > "$BROKEN_WS/b/src/lib.pion" <<'EOF'
+wf > "$BROKEN_WS/b/src/lib.pion" <<'EOF'
 import "a"
 test "b_ok" { if a::av() != 1 { panic() } }
 EOF
-cat > "$BROKEN_WS/broken_c/pion.toml" <<'EOF'
+wf > "$BROKEN_WS/broken_c/pion.toml" <<'EOF'
 [package]
 name = "broken_c"
 version = "0.1.0"
 [dependencies]
 missing_dep = { path = "../does_not_exist" }
 EOF
-cat > "$BROKEN_WS/broken_c/src/lib.pion" <<'EOF'
+wf > "$BROKEN_WS/broken_c/src/lib.pion" <<'EOF'
 test "c_never" { panic() }
 EOF
 
@@ -1988,16 +1989,16 @@ PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 --json -p a -p ext "$BROKEN_WS/
 # 2d2. Text vs --json must have identical execution count & exit code on interleaved -p w/a v/x w/b
 ONCE_WS="$TMP_DIR/once_ws"
 mkdir -p "$ONCE_WS/a/src" "$ONCE_WS/b/src"
-cat > "$ONCE_WS/pion.toml" <<'EOF'
+wf > "$ONCE_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["a", "b"]
 EOF
-cat > "$ONCE_WS/a/pion.toml" <<'EOF'
+wf > "$ONCE_WS/a/pion.toml" <<'EOF'
 [package]
 name = "a"
 version = "0.1.0"
 EOF
-cat > "$ONCE_WS/a/src/lib.pion" <<EOF
+wf > "$ONCE_WS/a/src/lib.pion" <<EOF
 extern "C" fn c_fopen(p : Ptr, m : Ptr) -> Ptr = "fopen"
 extern "C" fn c_fputc(c : Int, f : Ptr) -> Int = "fputc"
 extern "C" fn c_fclose(f : Ptr) -> Int = "fclose"
@@ -2010,14 +2011,14 @@ test "a_once" {
   }
 }
 EOF
-cat > "$ONCE_WS/b/pion.toml" <<'EOF'
+wf > "$ONCE_WS/b/pion.toml" <<'EOF'
 [package]
 name = "b"
 version = "0.1.0"
 [dependencies]
 a = { path = "../a" }
 EOF
-cat > "$ONCE_WS/b/src/lib.pion" <<'EOF'
+wf > "$ONCE_WS/b/src/lib.pion" <<'EOF'
 import "a"
 test "b_ok" { if a::a_id() != 1 { panic() } }
 EOF
@@ -2035,12 +2036,12 @@ fi
 # 2e. Cross-root human-readable mode preserves live test stdout
 OUT_PKG="$TMP_DIR/out_stdout_pkg"
 mkdir -p "$OUT_PKG/src"
-cat > "$OUT_PKG/pion.toml" <<'EOF'
+wf > "$OUT_PKG/pion.toml" <<'EOF'
 [package]
 name = "out_pkg"
 version = "0.1.0"
 EOF
-cat > "$OUT_PKG/src/lib.pion" <<'EOF'
+wf > "$OUT_PKG/src/lib.pion" <<'EOF'
 extern "C" fn c_puts(s : Ptr) -> Int = "puts"
 test "prints_marker" {
   let _ = c_puts("review-marker-stdout".as_cstr())
@@ -2052,7 +2053,7 @@ PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --jobs 4 "$OUT_PKG" "$OTHER_WS/ext" > "$
 if command -v git >/dev/null 2>&1; then
   XLOCK_DIR="$TMP_DIR/xlock_test"
   mkdir -p "$XLOCK_DIR/leaf_repo/src" "$XLOCK_DIR/shared/src" "$XLOCK_DIR/first/src" "$XLOCK_DIR/second/src"
-  cat > "$XLOCK_DIR/leaf_repo/pion.toml" <<'EOF'
+  wf > "$XLOCK_DIR/leaf_repo/pion.toml" <<'EOF'
 [package]
 name = "leaf"
 version = "0.1.0"
@@ -2065,39 +2066,39 @@ EOF
   git -C "$XLOCK_DIR/leaf_repo" commit -q -m "v1"
   LEAF_URL="file://$XLOCK_DIR/leaf_repo"
 
-  cat > "$XLOCK_DIR/shared/pion.toml" <<EOF
+  wf > "$XLOCK_DIR/shared/pion.toml" <<EOF
 [package]
 name = "shared"
 version = "0.1.0"
 [dependencies]
 leaf = { git = "$LEAF_URL", branch = "main" }
 EOF
-  cat > "$XLOCK_DIR/shared/src/lib.pion" <<'EOF'
+  wf > "$XLOCK_DIR/shared/src/lib.pion" <<'EOF'
 import "leaf"
 pub fn check_v() -> Int { leaf::ver() }
 test "shared_contract" {
   if check_v() != 1 { panic("leaf v2 mismatch") }
 }
 EOF
-  cat > "$XLOCK_DIR/first/pion.toml" <<'EOF'
+  wf > "$XLOCK_DIR/first/pion.toml" <<'EOF'
 [package]
 name = "first"
 version = "0.1.0"
 [dependencies]
 shared = { path = "../shared" }
 EOF
-  cat > "$XLOCK_DIR/first/src/lib.pion" <<'EOF'
+  wf > "$XLOCK_DIR/first/src/lib.pion" <<'EOF'
 import "shared"
 test "first_ok" { if shared::check_v() != 1 { panic() } }
 EOF
-  cat > "$XLOCK_DIR/second/pion.toml" <<'EOF'
+  wf > "$XLOCK_DIR/second/pion.toml" <<'EOF'
 [package]
 name = "second"
 version = "0.1.0"
 [dependencies]
 shared = { path = "../shared" }
 EOF
-  cat > "$XLOCK_DIR/second/src/lib.pion" <<'EOF'
+  wf > "$XLOCK_DIR/second/src/lib.pion" <<'EOF'
 import "shared"
 test "second_ok" { if shared::check_v() != 2 { panic() } }
 EOF
@@ -2123,7 +2124,7 @@ if PION_CACHE_DIR="$CAS_PAR" "$PIONC" test --json --exclude typo_pkg "$PAR_WS" >
   echo "FAIL: (i) unknown --exclude should fail" >&2
   exit 1
 fi
-cat > "$TMP_DIR/bare_excl.pion" <<'EOF'
+wf > "$TMP_DIR/bare_excl.pion" <<'EOF'
 test "bare_ok" { if 1 != 1 { panic() } }
 EOF
 if "$PIONC" test --json --exclude core "$TMP_DIR/bare_excl.pion" > "$TMP_DIR/par_bare_excl.json" 2>/dev/null; then

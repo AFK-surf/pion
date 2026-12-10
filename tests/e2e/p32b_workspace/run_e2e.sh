@@ -3,6 +3,7 @@
 # { workspace = true } inheritance, shared root pion.lock, full CLI integration
 # (fetch/check/fmt/test/query/doc/build/run), sub-package upward discovery, and negative checks.
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:-}"
 if [ -z "$PIONC" ]; then
@@ -23,12 +24,12 @@ mkdir -p "$PION_CACHE_DIR"
 # 1. Create a local git repository with a `crates/ext_math` subdir package.
 EXT_REPO="$TMP_DIR/ext_repo"
 mkdir -p "$EXT_REPO/crates/ext_math/src"
-cat > "$EXT_REPO/crates/ext_math/pion.toml" <<'EOF'
+wf > "$EXT_REPO/crates/ext_math/pion.toml" <<'EOF'
 [package]
 name = "ext_math"
 version = "0.1.0"
 EOF
-cat > "$EXT_REPO/crates/ext_math/src/lib.pion" <<'EOF'
+wf > "$EXT_REPO/crates/ext_math/src/lib.pion" <<'EOF'
 pub fn triple(x : Int) -> Int {
   x * 3
 }
@@ -45,12 +46,12 @@ EXT_REV="$(git -C "$EXT_REPO" rev-parse HEAD)"
 # sibling entries from the shared root pion.lock.
 AUX_REPO="$TMP_DIR/ext_aux_repo"
 mkdir -p "$AUX_REPO/src"
-cat > "$AUX_REPO/pion.toml" <<'EOF'
+wf > "$AUX_REPO/pion.toml" <<'EOF'
 [package]
 name = "ext_aux"
 version = "0.1.0"
 EOF
-cat > "$AUX_REPO/src/lib.pion" <<'EOF'
+wf > "$AUX_REPO/src/lib.pion" <<'EOF'
 pub fn bump(x : Int) -> Int {
   x + 100
 }
@@ -66,7 +67,7 @@ AUX_REV="$(git -C "$AUX_REPO" rev-parse HEAD)"
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/packages/core/src" "$WS/packages/ui/src" "$WS/cmd/app/src"
 
-cat > "$WS/pion.toml" <<EOF
+wf > "$WS/pion.toml" <<EOF
 [workspace]
 members = [
   "packages/*",
@@ -80,7 +81,7 @@ ext_math = { git = "file://$EXT_REPO", rev = "$EXT_REV", subdir = "crates/ext_ma
 ext_aux = { git = "file://$AUX_REPO", rev = "$AUX_REV" }
 EOF
 
-cat > "$WS/packages/core/pion.toml" <<'EOF'
+wf > "$WS/packages/core/pion.toml" <<'EOF'
 [package]
 name = "core"
 version = "0.1.0"
@@ -88,20 +89,20 @@ version = "0.1.0"
 [dependencies]
 ext_math = { workspace = true }
 EOF
-cat > "$WS/packages/core/src/lib.pion" <<'EOF'
+wf > "$WS/packages/core/src/lib.pion" <<'EOF'
 import "ext_math" as ext_math
 
 pub fn compute(x : Int) -> Int {
   ext_math::triple(x) + 1
 }
 EOF
-cat > "$WS/packages/core/core_test.pion" <<'EOF'
+wf > "$WS/packages/core/core_test.pion" <<'EOF'
 test "core compute" {
   debug_assert(compute(10) == 31, "compute")
 }
 EOF
 
-cat > "$WS/packages/ui/pion.toml" <<'EOF'
+wf > "$WS/packages/ui/pion.toml" <<'EOF'
 [package]
 name = "ui"
 version = "0.1.0"
@@ -109,20 +110,20 @@ version = "0.1.0"
 [dependencies]
 core = { workspace = true }
 EOF
-cat > "$WS/packages/ui/src/lib.pion" <<'EOF'
+wf > "$WS/packages/ui/src/lib.pion" <<'EOF'
 import "core" as core
 
 pub fn render_score(x : Int) -> String {
   "score=" + core::compute(x).to_string()
 }
 EOF
-cat > "$WS/packages/ui/ui_test.pion" <<'EOF'
+wf > "$WS/packages/ui/ui_test.pion" <<'EOF'
 test "ui render" {
   debug_assert(render_score(10) == "score=31", "render")
 }
 EOF
 
-cat > "$WS/cmd/app/pion.toml" <<'EOF'
+wf > "$WS/cmd/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -132,7 +133,7 @@ ui = { workspace = true }
 core = { workspace = true }
 ext_math = { workspace = true }
 EOF
-cat > "$WS/cmd/app/src/main.pion" <<'EOF'
+wf > "$WS/cmd/app/src/main.pion" <<'EOF'
 import "ui" as ui
 import "ext_math" as ext_math
 
@@ -141,7 +142,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-cat > "$WS/cmd/app/app_test.pion" <<'EOF'
+wf > "$WS/cmd/app/app_test.pion" <<'EOF'
 import "ui" as ui
 
 test "app wiring" {
@@ -250,12 +251,12 @@ printf '%s' "$DOC_FLT_RET" | grep -q 'fn compute(x: Int) -> Int' && printf '%s' 
 # 2-hop chained `pub use` target_sig resolution + `///` doc comment inheritance + `-p` / `--filter`
 DOC_WS="$TMP_DIR/doc_reexport_ws"
 mkdir -p "$DOC_WS/seq/src" "$DOC_WS/col/src" "$DOC_WS/app/src"
-cat > "$DOC_WS/seq/pion.toml" <<'EOF'
+wf > "$DOC_WS/seq/pion.toml" <<'EOF'
 [package]
 name = "seq"
 version = "0.1.0"
 EOF
-cat > "$DOC_WS/seq/src/lib.pion" <<'EOF'
+wf > "$DOC_WS/seq/src/lib.pion" <<'EOF'
 ///|
 /// Removes element at index preserving order.
 /// Panics if out of bounds.
@@ -263,7 +264,7 @@ pub fn arr_remove[T](xs : Array[T], i : Int) -> T {
   xs[i]
 }
 EOF
-cat > "$DOC_WS/col/pion.toml" <<'EOF'
+wf > "$DOC_WS/col/pion.toml" <<'EOF'
 [package]
 name = "col"
 version = "0.1.0"
@@ -271,11 +272,11 @@ version = "0.1.0"
 [dependencies]
 seq = { path = "../seq" }
 EOF
-cat > "$DOC_WS/col/src/lib.pion" <<'EOF'
+wf > "$DOC_WS/col/src/lib.pion" <<'EOF'
 import "seq"
 pub use seq::arr_remove
 EOF
-cat > "$DOC_WS/app/pion.toml" <<'EOF'
+wf > "$DOC_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -283,7 +284,7 @@ version = "0.1.0"
 [dependencies]
 col = { path = "../col" }
 EOF
-cat > "$DOC_WS/app/src/main.pion" <<'EOF'
+wf > "$DOC_WS/app/src/main.pion" <<'EOF'
 import "col"
 pub use col::arr_remove as remove_item
 fn main(world : World) -> Int {
@@ -351,7 +352,7 @@ assert d["diff"]["packages"] == [] and d["diff"]["top_symbol_changes"] == [], d[
 # Real modify-dep + git-rev-change (changing canon_id hash!) + rebuild --diff test
 WS_V2="$TMP_DIR/ws_v2"
 cp -R "$WS" "$WS_V2"
-cat > "$EXT_REPO/crates/ext_math/src/lib.pion" <<'EOF'
+wf > "$EXT_REPO/crates/ext_math/src/lib.pion" <<'EOF'
 pub fn triple(x : Int) -> Int {
   let a = x * 3
   let b = a + x - x
@@ -488,12 +489,12 @@ for IDX in 1 2 3; do
   if [ "$IDX" = "1" ]; then SUB="sub_a"; fi
   TNAME="Shape__deadbeef"
   if [ "$IDX" = "3" ]; then TNAME="Shape__cafebabe"; fi
-  cat > "$WROOT/$SUB/shapes/pion.toml" <<'EOF'
+  wf > "$WROOT/$SUB/shapes/pion.toml" <<'EOF'
 [package]
 name = "shapes"
 version = "0.1.0"
 EOF
-  cat > "$WROOT/$SUB/shapes/src/lib.pion" <<EOF
+  wf > "$WROOT/$SUB/shapes/src/lib.pion" <<EOF
 pub trait Area { fn area(self : Self) -> Int }
 pub struct $TNAME { pub w : Int }
 impl Area for $TNAME { fn area(self : $TNAME) -> Int { self.w * 2 } }
@@ -504,7 +505,7 @@ pub fn total[T : Area](xs : Array[T]) -> Int {
 }
 pub fn add1(x : Int) -> Int { x + 1 }
 EOF
-  cat > "$WROOT/app/pion.toml" <<EOF
+  wf > "$WROOT/app/pion.toml" <<EOF
 [package]
 name = "app__deadbeef"
 version = "0.1.0"
@@ -512,7 +513,7 @@ version = "0.1.0"
 [dependencies]
 shapes = { path = "../$SUB/shapes" }
 EOF
-  cat > "$WROOT/app/src/main.pion" <<EOF
+  wf > "$WROOT/app/src/main.pion" <<EOF
 import "shapes"
 struct Sq { s : Int }
 impl shapes::Area for Sq { fn area(self : Sq) -> Int { self.s * self.s } }
@@ -549,21 +550,21 @@ assert any("Shape__deadbeef" in n for n in names) and any("Shape__cafebabe" in n
 
 # (5): Virtual workspace moving entry member `cmd/app` -> `srcapp/app` has 0 package/symbol diff
 mkdir -p "$R3_DIR/vw1/cmd/app/src" "$R3_DIR/vw2/srcapp/app/src"
-cat > "$R3_DIR/vw1/pion.toml" <<'EOF'
+wf > "$R3_DIR/vw1/pion.toml" <<'EOF'
 [workspace]
 members = ["cmd/app"]
 EOF
-cat > "$R3_DIR/vw2/pion.toml" <<'EOF'
+wf > "$R3_DIR/vw2/pion.toml" <<'EOF'
 [workspace]
 members = ["srcapp/app"]
 EOF
 for D in "$R3_DIR/vw1/cmd/app" "$R3_DIR/vw2/srcapp/app"; do
-  cat > "$D/pion.toml" <<'EOF'
+  wf > "$D/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
 EOF
-  cat > "$D/src/main.pion" <<'EOF'
+  wf > "$D/src/main.pion" <<'EOF'
 pub fn main(world : World) -> Int { io_println(world, "ok"); 0 }
 EOF
 done
@@ -578,34 +579,34 @@ assert d["diff"]["packages"] == [] and d["diff"]["top_symbol_changes"] == [], d[
 
 # (6): Adding/removing a second same-named `math` dep preserves unchanged `math__...` with 0 diff
 mkdir -p "$R3_DIR/mm/m1/src" "$R3_DIR/mm/m2/src" "$R3_DIR/mm/app1/src" "$R3_DIR/mm/app2/src"
-cat > "$R3_DIR/mm/m1/pion.toml" <<'EOF'
+wf > "$R3_DIR/mm/m1/pion.toml" <<'EOF'
 [package]
 name = "math"
 version = "0.1.0"
 EOF
-cat > "$R3_DIR/mm/m1/src/lib.pion" <<'EOF'
+wf > "$R3_DIR/mm/m1/src/lib.pion" <<'EOF'
 pub fn score(x : Int) -> Int { x * 7 + 1 }
 EOF
-cat > "$R3_DIR/mm/m2/pion.toml" <<'EOF'
+wf > "$R3_DIR/mm/m2/pion.toml" <<'EOF'
 [package]
 name = "math"
 version = "0.2.0"
 EOF
-cat > "$R3_DIR/mm/m2/src/lib.pion" <<'EOF'
+wf > "$R3_DIR/mm/m2/src/lib.pion" <<'EOF'
 pub fn bonus(x : Int) -> Int { x * 11 + 3 }
 EOF
-cat > "$R3_DIR/mm/app1/pion.toml" <<'EOF'
+wf > "$R3_DIR/mm/app1/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
 [dependencies]
 math = { path = "../m1" }
 EOF
-cat > "$R3_DIR/mm/app1/src/main.pion" <<'EOF'
+wf > "$R3_DIR/mm/app1/src/main.pion" <<'EOF'
 import "math"
 pub fn main(world : World) -> Int { io_println(world, math::score(5).to_string()); 0 }
 EOF
-cat > "$R3_DIR/mm/app2/pion.toml" <<'EOF'
+wf > "$R3_DIR/mm/app2/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -613,7 +614,7 @@ version = "0.1.0"
 math = { path = "../m1" }
 math2 = { package = "math", path = "../m2" }
 EOF
-cat > "$R3_DIR/mm/app2/src/main.pion" <<'EOF'
+wf > "$R3_DIR/mm/app2/src/main.pion" <<'EOF'
 import "math"
 import "math2"
 pub fn main(world : World) -> Int { io_println(world, (math::score(5) + math2::bonus(2)).to_string()); 0 }
@@ -639,12 +640,12 @@ for label, dd in (("add", add_d), ("del", del_d)):
 
 # (7): Root `math` + relocated dep `math` with opposite `score` deltas keep distinct pkg & sym keys
 mkdir -p "$R3_DIR/coll/d1/src" "$R3_DIR/coll/d2/src" "$R3_DIR/coll/root1/src" "$R3_DIR/coll/root2/src"
-cat > "$R3_DIR/coll/d1/pion.toml" <<'EOF'
+wf > "$R3_DIR/coll/d1/pion.toml" <<'EOF'
 [package]
 name = "math"
 version = "0.1.0"
 EOF
-cat > "$R3_DIR/coll/d1/src/lib.pion" <<'EOF'
+wf > "$R3_DIR/coll/d1/src/lib.pion" <<'EOF'
 pub fn score(x : Int) -> Int {
   let a = x * 3 + 1
   let b = a * 5 + 2
@@ -653,34 +654,34 @@ pub fn score(x : Int) -> Int {
   d - a - b - c + x
 }
 EOF
-cat > "$R3_DIR/coll/d2/pion.toml" <<'EOF'
+wf > "$R3_DIR/coll/d2/pion.toml" <<'EOF'
 [package]
 name = "math"
 version = "0.1.0"
 EOF
-cat > "$R3_DIR/coll/d2/src/lib.pion" <<'EOF'
+wf > "$R3_DIR/coll/d2/src/lib.pion" <<'EOF'
 pub fn score(x : Int) -> Int { x + 1 }
 EOF
-cat > "$R3_DIR/coll/root1/pion.toml" <<'EOF'
+wf > "$R3_DIR/coll/root1/pion.toml" <<'EOF'
 [package]
 name = "math"
 version = "0.1.0"
 [dependencies]
 dep = { package = "math", path = "../d1" }
 EOF
-cat > "$R3_DIR/coll/root1/src/main.pion" <<'EOF'
+wf > "$R3_DIR/coll/root1/src/main.pion" <<'EOF'
 import "dep"
 fn score(x : Int) -> Int { x + 2 }
 pub fn main(world : World) -> Int { io_println(world, (score(3) + dep::score(4)).to_string()); 0 }
 EOF
-cat > "$R3_DIR/coll/root2/pion.toml" <<'EOF'
+wf > "$R3_DIR/coll/root2/pion.toml" <<'EOF'
 [package]
 name = "math"
 version = "0.1.0"
 [dependencies]
 dep = { package = "math", path = "../d2" }
 EOF
-cat > "$R3_DIR/coll/root2/src/main.pion" <<'EOF'
+wf > "$R3_DIR/coll/root2/src/main.pion" <<'EOF'
 import "dep"
 fn score(x : Int) -> Int {
   let a = x * 13 + 7
@@ -709,21 +710,21 @@ assert any(s["pkg"].startswith("math__") and s["delta_bytes"] < 0 for s in score
 # (8): Local trait impl for relocated foreign type `models::Boxed` has 0 diff; type rename keeps 2 syms
 mkdir -p "$R3_DIR/tr/m1/src" "$R3_DIR/tr/m2/src" "$R3_DIR/tr/m3/src" "$R3_DIR/tr/r1/src" "$R3_DIR/tr/r2/src" "$R3_DIR/tr/r3/src"
 for M in m1 m2; do
-  cat > "$R3_DIR/tr/$M/pion.toml" <<'EOF'
+  wf > "$R3_DIR/tr/$M/pion.toml" <<'EOF'
 [package]
 name = "models"
 version = "0.1.0"
 EOF
-  cat > "$R3_DIR/tr/$M/src/lib.pion" <<'EOF'
+  wf > "$R3_DIR/tr/$M/src/lib.pion" <<'EOF'
 pub struct Boxed { pub w : Int, pub h : Int }
 EOF
 done
-cat > "$R3_DIR/tr/m3/pion.toml" <<'EOF'
+wf > "$R3_DIR/tr/m3/pion.toml" <<'EOF'
 [package]
 name = "models"
 version = "0.1.0"
 EOF
-cat > "$R3_DIR/tr/m3/src/lib.pion" <<'EOF'
+wf > "$R3_DIR/tr/m3/src/lib.pion" <<'EOF'
 pub struct Box__cafebabe { pub w : Int, pub h : Int }
 EOF
 for PAIR in "r1:m1:Boxed" "r2:m2:Boxed" "r3:m3:Box__cafebabe"; do
@@ -731,14 +732,14 @@ for PAIR in "r1:m1:Boxed" "r2:m2:Boxed" "r3:m3:Box__cafebabe"; do
   REST="${PAIR#*:}"
   M="${REST%%:*}"
   TY="${REST#*:}"
-  cat > "$R3_DIR/tr/$R/pion.toml" <<EOF
+  wf > "$R3_DIR/tr/$R/pion.toml" <<EOF
 [package]
 name = "runner"
 version = "0.1.0"
 [dependencies]
 models = { path = "../$M" }
 EOF
-  cat > "$R3_DIR/tr/$R/src/main.pion" <<EOF
+  wf > "$R3_DIR/tr/$R/src/main.pion" <<EOF
 import "models"
 trait Area { fn area(self) -> Int }
 impl Area for models::$TY { fn area(self) -> Int { self.w * self.h } }
@@ -859,7 +860,7 @@ grep -q 'name = "ext_aux"' "$WS/pion.lock" || {
 
 # 5. Negative check: undeclared { workspace = true } dependency fails cleanly.
 mkdir -p "$WS/cmd/bad/src"
-cat > "$WS/cmd/bad/pion.toml" <<'EOF'
+wf > "$WS/cmd/bad/pion.toml" <<'EOF'
 [package]
 name = "bad"
 version = "0.1.0"
@@ -867,7 +868,7 @@ version = "0.1.0"
 [dependencies]
 ghost = { workspace = true }
 EOF
-cat > "$WS/cmd/bad/src/main.pion" <<'EOF'
+wf > "$WS/cmd/bad/src/main.pion" <<'EOF'
 pub fn main(world : World) -> Int {
   let _ = world
   0
@@ -890,36 +891,36 @@ printf '%s' "$BAD_ERR" | grep -q "not found in \[workspace.dependencies\]" || {
 #    strict CLI slot order, `--fix --jobs 4`, and CLI flag validation.
 PWS="$TMP_DIR/par_check_ws"
 mkdir -p "$PWS/base/src" "$PWS/mid1/src" "$PWS/mid2/src" "$PWS/mid3/src" "$PWS/app1/src" "$PWS/app2/src"
-cat > "$PWS/pion.toml" <<'EOF'
+wf > "$PWS/pion.toml" <<'EOF'
 [workspace]
 members = ["base", "mid1", "mid2", "mid3", "app1", "app2"]
 EOF
-cat > "$PWS/base/pion.toml" <<'EOF'
+wf > "$PWS/base/pion.toml" <<'EOF'
 [package]
 name = "base"
 version = "0.1.0"
 EOF
-cat > "$PWS/base/src/lib.pion" <<'EOF'
+wf > "$PWS/base/src/lib.pion" <<'EOF'
 pub fn base_val(x : Int) -> Int {
   x + 1
 }
 EOF
 for m in mid1 mid2 mid3; do
-  cat > "$PWS/$m/pion.toml" <<EOF
+  wf > "$PWS/$m/pion.toml" <<EOF
 [package]
 name = "$m"
 version = "0.1.0"
 [dependencies]
 base = { path = "../base" }
 EOF
-  cat > "$PWS/$m/src/lib.pion" <<EOF
+  wf > "$PWS/$m/src/lib.pion" <<EOF
 import "base"
 pub fn ${m}_val(x : Int) -> Int {
   base::base_val(x) + 10
 }
 EOF
 done
-cat > "$PWS/app1/pion.toml" <<'EOF'
+wf > "$PWS/app1/pion.toml" <<'EOF'
 [package]
 name = "app1"
 version = "0.1.0"
@@ -927,21 +928,21 @@ version = "0.1.0"
 mid1 = { path = "../mid1" }
 mid2 = { path = "../mid2" }
 EOF
-cat > "$PWS/app1/src/lib.pion" <<'EOF'
+wf > "$PWS/app1/src/lib.pion" <<'EOF'
 import "mid1"
 import "mid2"
 pub fn app1_val(x : Int) -> Int {
   mid1::mid1_val(x) + mid2::mid2_val(x)
 }
 EOF
-cat > "$PWS/app2/pion.toml" <<'EOF'
+wf > "$PWS/app2/pion.toml" <<'EOF'
 [package]
 name = "app2"
 version = "0.1.0"
 [dependencies]
 mid3 = { path = "../mid3" }
 EOF
-cat > "$PWS/app2/src/lib.pion" <<'EOF'
+wf > "$PWS/app2/src/lib.pion" <<'EOF'
 import "mid3"
 pub fn app2_val(x : Int) -> Int {
   mid3::mid3_val(x) + 1
@@ -958,20 +959,20 @@ if [ "$C_J1" != '{"ok":true,"diagnostics":[]}' ] || [ "$C_J4" != "$C_J1" ] || [ 
 fi
 
 # 6b. Upstream + sibling + cascading errors: --jobs 1 == --jobs 4 byte-for-byte.
-cat > "$PWS/base/src/lib.pion" <<'EOF'
+wf > "$PWS/base/src/lib.pion" <<'EOF'
 pub fn base_val(x : Int) -> Int {
   let _ = x
   "broken_base"
 }
 EOF
-cat > "$PWS/mid2/src/lib.pion" <<'EOF'
+wf > "$PWS/mid2/src/lib.pion" <<'EOF'
 import "base"
 pub fn mid2_val(x : Int) -> Int {
   let _ = base::base_val(x)
   "broken_mid2"
 }
 EOF
-cat > "$PWS/app1/src/lib.pion" <<'EOF'
+wf > "$PWS/app1/src/lib.pion" <<'EOF'
 import "mid1"
 import "mid2"
 pub fn app1_val(x : Int) -> Int {
@@ -997,7 +998,7 @@ fi
 
 # 6c. Partial failure isolation (fix base; keep mid2 & app1 broken):
 #     clean pkgs hit CAS on 2nd run, broken pkgs miss; -p / --exclude skip broken pkgs.
-cat > "$PWS/base/src/lib.pion" <<'EOF'
+wf > "$PWS/base/src/lib.pion" <<'EOF'
 pub fn base_val(x : Int) -> Int {
   x + 1
 }
@@ -1047,12 +1048,12 @@ fi
 
 PWS2="$TMP_DIR/par_check_ws2"
 mkdir -p "$PWS2/src"
-cat > "$PWS2/pion.toml" <<'EOF'
+wf > "$PWS2/pion.toml" <<'EOF'
 [package]
 name = "ws2_x"
 version = "0.1.0"
 EOF
-cat > "$PWS2/src/lib.pion" <<'EOF'
+wf > "$PWS2/src/lib.pion" <<'EOF'
 pub fn ws2_bad() -> Int {
   "broken_ws2"
 }
@@ -1081,7 +1082,7 @@ PY
 
 # 6e. Mixed manifest dir + bare .pion file, --package on bare file, invalid --jobs, --fix --jobs 4.
 BARE_F="$TMP_DIR/bare_check.pion"
-cat > "$BARE_F" <<'EOF'
+wf > "$BARE_F" <<'EOF'
 pub fn ok_bare() -> Int { 1 }
 EOF
 set +e
@@ -1111,20 +1112,20 @@ printf '%s' "$FIX_OUT" | grep -q '"fixed":1' || { echo "FAIL: check --fix --jobs
 mk_priv_ws() {
   local dst="$1"
   mkdir -p "$dst/base/src" "$dst/c1/src" "$dst/c2/src"
-  cat > "$dst/pion.toml" <<'EOF'
+  wf > "$dst/pion.toml" <<'EOF'
 [workspace]
 members = ["base", "c1", "c2"]
 EOF
-  cat > "$dst/base/pion.toml" <<'EOF'
+  wf > "$dst/base/pion.toml" <<'EOF'
 [package]
 name = "pbase"
 version = "0.1.0"
 EOF
-  cat > "$dst/base/src/lib.pion" <<'EOF'
+  wf > "$dst/base/src/lib.pion" <<'EOF'
 fn hidden() -> Int { 42 }
 pub fn visible() -> Int { hidden() }
 EOF
-  cat > "$dst/c1/pion.toml" <<'EOF'
+  wf > "$dst/c1/pion.toml" <<'EOF'
 [package]
 name = "pc1"
 version = "0.1.0"
@@ -1132,11 +1133,11 @@ version = "0.1.0"
 [dependencies]
 pbase = { path = "../base" }
 EOF
-  cat > "$dst/c1/src/lib.pion" <<'EOF'
+  wf > "$dst/c1/src/lib.pion" <<'EOF'
 import "pbase"
 pub fn use1() -> Int { pbase::hidden() }
 EOF
-  cat > "$dst/c2/pion.toml" <<'EOF'
+  wf > "$dst/c2/pion.toml" <<'EOF'
 [package]
 name = "pc2"
 version = "0.1.0"
@@ -1144,7 +1145,7 @@ version = "0.1.0"
 [dependencies]
 pbase = { path = "../base" }
 EOF
-  cat > "$dst/c2/src/lib.pion" <<'EOF'
+  wf > "$dst/c2/src/lib.pion" <<'EOF'
 import "pbase"
 pub fn use2() -> Int { pbase::hidden() }
 EOF
@@ -1206,19 +1207,19 @@ diff -u "$PRIV_FIX_J1/base/src/lib.pion" "$PRIV_FIX_J4/base/src/lib.pion" || { e
 FLT_WS="$TMP_DIR/flt_slot_ws"
 FLT_EXT="$TMP_DIR/flt_slot_ext"
 mkdir -p "$FLT_WS/base/src" "$FLT_WS/aa/src" "$FLT_WS/bb/src" "$FLT_EXT/src"
-cat > "$FLT_WS/pion.toml" <<'EOF'
+wf > "$FLT_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["base", "aa", "bb"]
 EOF
-cat > "$FLT_WS/base/pion.toml" <<'EOF'
+wf > "$FLT_WS/base/pion.toml" <<'EOF'
 [package]
 name = "fbase"
 version = "0.1.0"
 EOF
-cat > "$FLT_WS/base/src/lib.pion" <<'EOF'
+wf > "$FLT_WS/base/src/lib.pion" <<'EOF'
 pub fn fbase_bad() -> Int { "broken_fbase" }
 EOF
-cat > "$FLT_WS/aa/pion.toml" <<'EOF'
+wf > "$FLT_WS/aa/pion.toml" <<'EOF'
 [package]
 name = "faa"
 version = "0.1.0"
@@ -1226,11 +1227,11 @@ version = "0.1.0"
 [dependencies]
 fbase = { path = "../base" }
 EOF
-cat > "$FLT_WS/aa/src/lib.pion" <<'EOF'
+wf > "$FLT_WS/aa/src/lib.pion" <<'EOF'
 import "fbase"
 pub fn faa_ok() -> Int { fbase::fbase_bad() }
 EOF
-cat > "$FLT_WS/bb/pion.toml" <<'EOF'
+wf > "$FLT_WS/bb/pion.toml" <<'EOF'
 [package]
 name = "fbb"
 version = "0.1.0"
@@ -1238,16 +1239,16 @@ version = "0.1.0"
 [dependencies]
 fbase = { path = "../base" }
 EOF
-cat > "$FLT_WS/bb/src/lib.pion" <<'EOF'
+wf > "$FLT_WS/bb/src/lib.pion" <<'EOF'
 import "fbase"
 pub fn fbb_ok() -> Int { fbase::fbase_bad() }
 EOF
-cat > "$FLT_EXT/pion.toml" <<'EOF'
+wf > "$FLT_EXT/pion.toml" <<'EOF'
 [package]
 name = "fext"
 version = "0.1.0"
 EOF
-cat > "$FLT_EXT/src/lib.pion" <<'EOF'
+wf > "$FLT_EXT/src/lib.pion" <<'EOF'
 pub fn fext_bad() -> Int { "broken_fext" }
 EOF
 
@@ -1281,16 +1282,16 @@ PY
 # identically across cold/warm caches and --jobs 1 vs --jobs 4 (never `.pionstub`).
 VDEF_WS="$TMP_DIR/vdef_ws"
 mkdir -p "$VDEF_WS/base/src" "$VDEF_WS/c1/src" "$VDEF_WS/c2/src"
-cat > "$VDEF_WS/pion.toml" <<'EOF'
+wf > "$VDEF_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["base", "c1", "c2"]
 EOF
-cat > "$VDEF_WS/base/pion.toml" <<'EOF'
+wf > "$VDEF_WS/base/pion.toml" <<'EOF'
 [package]
 name = "vdbase"
 version = "0.1.0"
 EOF
-cat > "$VDEF_WS/base/src/lib.pion" <<'EOF'
+wf > "$VDEF_WS/base/src/lib.pion" <<'EOF'
 pub fn plain() -> Int {
   1
 }
@@ -1300,7 +1301,7 @@ pub fn pick(x : Int = plain()) -> Int {
   x
 }
 EOF
-cat > "$VDEF_WS/c1/pion.toml" <<'EOF'
+wf > "$VDEF_WS/c1/pion.toml" <<'EOF'
 [package]
 name = "vdc1"
 version = "0.1.0"
@@ -1308,7 +1309,7 @@ version = "0.1.0"
 [dependencies]
 vdbase = { path = "../base" }
 EOF
-cat > "$VDEF_WS/c1/src/lib.pion" <<'EOF'
+wf > "$VDEF_WS/c1/src/lib.pion" <<'EOF'
 import "vdbase"
 
 #verify
@@ -1316,7 +1317,7 @@ pub fn use1() -> Int {
   vdbase::pick()
 }
 EOF
-cat > "$VDEF_WS/c2/pion.toml" <<'EOF'
+wf > "$VDEF_WS/c2/pion.toml" <<'EOF'
 [package]
 name = "vdc2"
 version = "0.1.0"
@@ -1324,7 +1325,7 @@ version = "0.1.0"
 [dependencies]
 vdbase = { path = "../base" }
 EOF
-cat > "$VDEF_WS/c2/src/lib.pion" <<'EOF'
+wf > "$VDEF_WS/c2/src/lib.pion" <<'EOF'
 import "vdbase"
 
 #verify

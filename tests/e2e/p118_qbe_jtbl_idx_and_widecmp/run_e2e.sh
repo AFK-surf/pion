@@ -72,6 +72,16 @@ case "$HOST_S/$HOST_M" in
   Linux/x86_64|Linux/amd64|Darwin/*) export P118_OBJDUMP=1 ;;
 esac
 
+# macOS ARM64 runs only the host sections (1c, 2, 3: arm64_apple text through
+# the system assembler and `--obj`, executed natively). 1a, 1b and 4 read QBE
+# text, object and dump output for fixed targets, the same on every host, and
+# run on Linux. PION_P118_ALL=1 runs them on macOS too.
+CROSS=1
+if [ "$HOST_S/$HOST_M" = "Darwin/arm64" ] && [ "${PION_P118_ALL:-0}" != 1 ]; then
+  CROSS=0
+fi
+if [ "$CROSS" = 1 ]; then
+
 # 1a. Dispatch forms: amd64_sysv text == --obj, amd64_win text.
 "$QBE" -t amd64_sysv -o "$TMP_DIR/jt.s" "$F/jtbl.ssa"
 "$QBE" -t amd64_sysv --obj -o "$TMP_DIR/jt.o" "$F/jtbl.ssa"
@@ -182,6 +192,8 @@ for n in 0 1; do
   rejects "gvn$n" "p118 gvn: r2_extsw_csgel_2: want keep" "$DIR/check_gvn.py" "$F/bounds_expect.txt" "$TMP_DIR/gmut$n.txt"
 done
 echo "p118 gvn checker rejects 2 mutations"
+
+fi # CROSS (1a, 1b)
 
 # 1c. Host execution against the C oracles.
 DRV_SAN=""
@@ -300,6 +312,7 @@ for MODE in dev release; do
   echo "p118 fannkuchredux $MODE: 0 widened bounds after GVN"
 done
 
+if [ "$CROSS" = 1 ]; then
 # 4. ASan + UBSan QBE (bounded parallel replay).
 SAN_QBE=""
 if [ -n "${PION_QBE_SAN:-}" ] && [ -x "$PION_QBE_SAN" ]; then
@@ -364,5 +377,7 @@ elif [ "${PION_REQUIRE_SANITIZERS:-0}" = 1 ]; then
 else
   echo "NOTE: $CC_BIN -fsanitize=address,undefined unavailable; skipping the sanitized QBE replay"
 fi
+
+fi # CROSS (4)
 
 echo "PASS: p118_qbe_jtbl_idx_and_widecmp"

@@ -490,10 +490,10 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 
-# Android (`[link.android]`): run the host-JVM SSLEngine E2E when a JDK is installed,
-# and verify `android_arm64` / `android_x64` cross-compilation when an Android NDK
-# supported by `pionc`'s host toolchain probe (`darwin-*` / `linux-x86_64`) is available.
-sh "$HERE/run_android_jvm_e2e.sh"
+# Android (`[link.android]`): verify `android_arm64` / `android_x64` cross-compilation
+# when an Android NDK supported by `pionc`'s host toolchain probe (`darwin-*` /
+# `linux-x86_64`) is available. The host-JVM SSLEngine E2E of the Android backend
+# (run_android_jvm_e2e.sh) is its own E2E line: per PR on Linux, daily on macOS.
 
 NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 NDK_CLANG=""

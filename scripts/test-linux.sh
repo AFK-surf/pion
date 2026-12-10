@@ -750,8 +750,10 @@ cat >> "$E2E_CMDS" <<'E2E'
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC"  # shard 0
 # PR-3: multi-package workspace topological parallel build (Contract A parity & Contract B FIFO race / SIGKILL barrier).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/ws_parallel_build/run_e2e.sh" "$PIONC"  # shard 1
-# The CLI examples (examples/relman, examples/cli-guide) against the executables they build.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cli_examples/run_e2e.sh" "$PIONC"  # shard 1
+# docs/cli-guide.md code blocks and the cli_rosetta implementations (offline; the online CLI examples run daily).
+sh "$ROOT_DIR/tests/e2e/cli_guide_snippets/run_e2e.sh" "$PIONC"  # shard 1
+# std/tls Android backend (csrc/tls_android.c) against a host JDK; its only host E2E (a JDK is required here). It builds C with the host cc, which runs `as`: ORIG_PATH.
+PION_REQUIRE_ANDROID_JVM_E2E=1 PATH="$ORIG_PATH" sh "$ROOT_DIR/std/tls/e2e/run_android_jvm_e2e.sh"  # shard 0
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC"  # shard 1
 # CAS keys follow the semantic compiler identity: same sources built by other host toolchains HIT every front key, another compiler / QBE / runtime misses exactly its keys.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_semantic_fp/run_e2e.sh" "$PIONC"  # shard 1

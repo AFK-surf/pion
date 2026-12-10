@@ -78,6 +78,10 @@ fi
 DEADLINE_PID=""
 cleanup() {
   _ec=$?
+  if [ -n "${CPU_SAMPLER_PID:-}" ]; then
+    kill "$CPU_SAMPLER_PID" 2>/dev/null || true
+    CPU_SAMPLER_PID=""
+  fi
   if [ -n "$DEADLINE_PID" ]; then
     kill "$DEADLINE_PID" 2>/dev/null || true
     wait "$DEADLINE_PID" 2>/dev/null || true
@@ -487,6 +491,14 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && comman
     win_msvc_cstub_1.trace &
   DEADLINE_PID="$!"
 fi
+# PION_WIN_CPU_SAMPLE=1 (off by default): every core's busy share every 2 s
+# (typeperf) from here to the join, summarised as `[CPU_SAMPLE]` lines there.
+CPU_SAMPLER_PID=""
+if [ "${PION_WIN_CPU_SAMPLE:-0}" = 1 ] && command -v typeperf.exe >/dev/null 2>&1; then
+  CPU_SAMPLE_T0="$(gate_s "$(gate_ms)")"
+  MSYS_NO_PATHCONV=1 typeperf.exe '\Processor(*)\% Processor Time' -si 2 > "$TMP_DIR/cpu_sample.csv" 2>/dev/null &
+  CPU_SAMPLER_PID="$!"
+fi
 # The long, independent steps overlap the rest of [5/5]: p98 (two
 # >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI + COFF
 # unwind + seed frame validation), the core unit tests and the std e2e runs;
@@ -551,10 +563,25 @@ bg_task os "std/os + std/proc + std/term e2e" \
   sh "$ROOT_DIR" "$PIONC"
 # Every other std/<pkg>/e2e/run_e2e.sh, one after another in one background
 # job (scripts/std-pkgs.sh e2e-windows-rest; std/fs today: rm -rf / cp -r /
-# find, read-only files, streaming hash, LockFileEx raced between processes).
-bg_task std_rest "std e2e ($(echo $STD_E2E_REST))" \
+# find, read-only files, streaming hash, LockFileEx raced between processes),
+# except std/json: its e2e alone took 36-52 s on Windows (4 s on macOS) and,
+# chained behind the others, ended the chain at up to +93 s. It runs in a
+# background step of its own (own temp dir and CAS); it stays on every pull
+# request because it has failed on Windows alone (Linux and macOS green).
+STD_E2E_CHAIN=""
+STD_E2E_JSON=""
+for _p in $STD_E2E_REST; do
+  case "$_p" in
+    std/json) STD_E2E_JSON="$_p" ;;
+    *) STD_E2E_CHAIN="$STD_E2E_CHAIN $_p" ;;
+  esac
+done
+bg_task std_rest "std e2e ($(echo $STD_E2E_CHAIN))" \
   sh -eu -c 'R="$1"; P="$2"; shift 2; for PKG in "$@"; do T0=$(date +%s); sh "$R/$PKG/e2e/run_e2e.sh" "$P"; echo "[SUB_TIME] $PKG e2e: $(( $(date +%s) - T0 ))s"; done' \
-  sh "$ROOT_DIR" "$PIONC" $STD_E2E_REST
+  sh "$ROOT_DIR" "$PIONC" $STD_E2E_CHAIN
+if [ -n "$STD_E2E_JSON" ]; then
+  bg_task std_json "std e2e (std/json)" sh "$ROOT_DIR/std/json/e2e/run_e2e.sh" "$PIONC"
+fi
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   # std/fetch over loopback (Schannel has no server side: HTTPS cases skipped).
   bg_task fetch "std/fetch e2e" \
@@ -919,7 +946,39 @@ echo [MSVC_TIMER] after_build6_release_default_opt %TIME%
 EOF
 MSVC_BAT_WIN="$(cygpath -w "$MSVC_BAT")"
 MSVC_RC=0
+# The cold build's trace lines with the second each appeared (`[MSVC_TRACE_T]`):
+# where its 13-60 s go (per compile unit, link) without changing what it runs.
+: > "$TMP_DIR/win_msvc_cstub_1.trace"
+python3 - "$TMP_DIR/win_msvc_cstub_1.trace" "$TMP_DIR/msvc_trace_stop" > "$TMP_DIR/msvc_trace_t.log" 2>&1 <<'PYEOF' &
+import os, sys, time
+path, stop = sys.argv[1], sys.argv[2]
+t0, pos, buf = time.time(), 0, b""
+while True:
+    done = os.path.exists(stop)
+    try:
+        with open(path, "rb") as f:
+            f.seek(pos)
+            chunk = f.read()
+    except OSError:
+        chunk = b""
+    pos += len(chunk)
+    buf += chunk
+    *lines, buf = buf.split(b"\n")
+    for l in lines:
+        print("[MSVC_TRACE_T] +%.1fs %s" % (time.time() - t0, l.decode("utf-8", "replace").rstrip()[:160]), flush=True)
+    if done:
+        break
+    time.sleep(0.2)
+PYEOF
+MSVC_TRACE_PID="$!"
+# (the poller stops on its own once the stop file exists: an early exit of this
+# step creates it too, so nothing outlives the step)
+trap ': > "$TMP_DIR/msvc_trace_stop"; kill "$MSVC_TRACE_PID" 2>/dev/null || true' EXIT
 MSYS_NO_PATHCONV=1 cmd.exe /c "$MSVC_BAT_WIN" || MSVC_RC=$?
+: > "$TMP_DIR/msvc_trace_stop"
+wait "$MSVC_TRACE_PID" 2>/dev/null || true
+trap - EXIT
+cat "$TMP_DIR/msvc_trace_t.log" 2>/dev/null || true
 echo "=== [WIN_CSTUB_PAR MSVC] cold build trace ==="
 cat "$TMP_DIR/win_msvc_cstub_1.trace" 2>/dev/null || true
 echo "=== [WIN_CSTUB_PAR MSVC] warm build trace ==="
@@ -1085,17 +1144,18 @@ if command -v python3 >/dev/null 2>&1; then
   bg_task p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
 fi
 # The pionc CLI checks below are independent of the foreground (each works in
-# its own temporary directory) and run one after another in one background
-# step next to it.
+# its own temporary directory) and run next to it in two background steps:
+# test-setup-pion-ci.sh alone (22-27 s) and the five short checks one after
+# another (15-24 s). Chained as one step they took 35-52 s and were the last
+# step joined on 2 of 3 runs of 12-10.
 PIONC_W="$(cygpath -w "$PIONC")"
-bg_task cli_checks "pionc CLI checks (CAS GC/quota, cache pack-ci, setup-pion-ci, diag wasm-size, docs, diag compile)" \
+bg_task setup_pion_rest "scripts/test-setup-pion-ci.sh (non-toolchain cases)" \
+  env PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+bg_task cli_checks "pionc CLI checks (CAS GC/quota, cache pack-ci, diag wasm-size, docs, diag compile)" \
   env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" sh -eu -c '
     t() { T0=$(date +%s); "$@"; echo "[SUB_TIME] $(basename -- "$(dirname -- "$2")")/$(basename -- "$2"): $(( $(date +%s) - T0 ))s"; }
     t python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$PIONC_W"
     t python3 "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.py" "$PIONC_W"
-    T0=$(date +%s)
-    PION_SETUP_TEST_SKIP=toolchain PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
-    echo "[SUB_TIME] scripts/test-setup-pion-ci.sh: $(( $(date +%s) - T0 ))s"
     t python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$PIONC_W"
     t python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$PIONC_W"
     t python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$PIONC_W"
@@ -1572,6 +1632,23 @@ bg_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_DIR" s
 FP_ASM_WAS_RUNNING=0
 if bg_task_running fp_asm; then FP_ASM_WAS_RUNNING=1; fi
 bg_task_join_all
+if [ -n "$CPU_SAMPLER_PID" ]; then
+  kill "$CPU_SAMPLER_PID" 2>/dev/null || true
+  wait "$CPU_SAMPLER_PID" 2>/dev/null || true
+  python3 - "$TMP_DIR/cpu_sample.csv" "$CPU_SAMPLE_T0" <<'PYEOF' || true
+import csv, sys
+rows = [r for r in csv.reader(open(sys.argv[1], errors="replace")) if r]
+head, data = rows[0], rows[1:]
+cores = [i for i, h in enumerate(head) if "Processor(" in h and "_Total" not in h]
+t0 = float(sys.argv[2])
+for k, r in enumerate(data):
+    try:
+        v = [float(r[i]) for i in cores]
+    except (ValueError, IndexError):
+        continue
+    print("[CPU_SAMPLE] +%.0fs busy %s (cores >= 90%%: %d of %d)" % (t0 + 2 * k, " ".join("%3.0f" % x for x in v), sum(x >= 90 for x in v), len(v)))
+PYEOF
+fi
 if [ "$FP_ASM_WAS_RUNNING" = 1 ]; then
   echo "[PASS] Windows x86_64 (amd64_win) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
 fi

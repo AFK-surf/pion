@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
@@ -13,7 +14,7 @@ export PION_CACHE_DIR="$CAS_DIR"
 # =====================================================================
 # Part 1: Core ImmArray semantics (Native + Wasm32 parity)
 # =====================================================================
-cat > "$TMP_DIR/j3_core.pion" <<'EOF'
+wf > "$TMP_DIR/j3_core.pion" <<'EOF'
 #derive(Eq)
 val struct FlatPod {
   x : Int
@@ -211,19 +212,19 @@ fi
 # =====================================================================
 # Part 2: Out-of-bounds panic checks (build exit 0 + exact bounds msg)
 # =====================================================================
-cat > "$TMP_DIR/j3_oob_pos.pion" <<'EOF'
+wf > "$TMP_DIR/j3_oob_pos.pion" <<'EOF'
 pub fn main() -> Int {
   let xs : ImmArray[Int] = [1, 2, 3]
   xs[5]
 }
 EOF
-cat > "$TMP_DIR/j3_oob_neg.pion" <<'EOF'
+wf > "$TMP_DIR/j3_oob_neg.pion" <<'EOF'
 pub fn main() -> Int {
   let xs : ImmArray[Int] = [1, 2, 3]
   xs[-1]
 }
 EOF
-cat > "$TMP_DIR/j3_oob_empty.pion" <<'EOF'
+wf > "$TMP_DIR/j3_oob_empty.pion" <<'EOF'
 pub fn main() -> Int {
   let xs : ImmArray[Int] = ImmArray::new()
   xs[0]
@@ -285,7 +286,7 @@ echo "PASS: J3 CLI arity guards (check --json + build, no crash)"
 # =====================================================================
 # Part 3: Multithreaded Send + Deep-Freeze + Repeated/Aliased Leaf RC
 # =====================================================================
-cat > "$TMP_DIR/j3_mt.pion" <<'EOF'
+wf > "$TMP_DIR/j3_mt.pion" <<'EOF'
 val struct MixedLeaf {
   tag : String
   val_n : Int
@@ -418,12 +419,12 @@ fi
 # Part 4: Cross-package .pionsig / .pionstub round-trip (Native + Wasm32)
 # =====================================================================
 mkdir -p "$TMP_DIR/ws/lib/src" "$TMP_DIR/ws/app/src"
-cat > "$TMP_DIR/ws/lib/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws/lib/pion.toml" <<'EOF'
 [package]
 name = "lib"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/ws/lib/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws/lib/src/lib.pion" <<'EOF'
 #derive(Eq)
 pub val struct Config {
   tags : ImmArray[String]
@@ -437,7 +438,7 @@ pub fn wrap_one[T](x : T) -> ImmArray[T] {
   ImmArray::make(2, x)
 }
 EOF
-cat > "$TMP_DIR/ws/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -445,7 +446,7 @@ version = "0.1.0"
 [dependencies]
 lib = { path = "../lib" }
 EOF
-cat > "$TMP_DIR/ws/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/ws/app/src/main.pion" <<'EOF'
 import "lib"
 
 pub fn main(w : World) -> Int {
@@ -474,23 +475,23 @@ fi
 # Part 4b: Cross-package symbol disambiguation (a::B__C vs a__B::C)
 # =====================================================================
 mkdir -p "$TMP_DIR/xcol/a/src" "$TMP_DIR/xcol/a__B/src" "$TMP_DIR/xcol/app1/src" "$TMP_DIR/xcol/app2/src"
-cat > "$TMP_DIR/xcol/a/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xcol/a/pion.toml" <<'EOF'
 [package]
 name = "a"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xcol/a/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xcol/a/src/lib.pion" <<'EOF'
 #derive(Eq)
 pub struct B__C {
   x : Int
 }
 EOF
-cat > "$TMP_DIR/xcol/a__B/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xcol/a__B/pion.toml" <<'EOF'
 [package]
 name = "a__B"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xcol/a__B/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xcol/a__B/src/lib.pion" <<'EOF'
 #derive(Eq)
 pub struct C {
   x : Int
@@ -498,7 +499,7 @@ pub struct C {
 }
 EOF
 for ORD in 1 2; do
-  cat > "$TMP_DIR/xcol/app${ORD}/pion.toml" <<'EOF'
+  wf > "$TMP_DIR/xcol/app${ORD}/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -508,7 +509,7 @@ a = { path = "../a" }
 a__B = { path = "../a__B" }
 EOF
 done
-cat > "$TMP_DIR/xcol/app1/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xcol/app1/src/main.pion" <<'EOF'
 import "a"
 import "a__B"
 
@@ -523,7 +524,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-cat > "$TMP_DIR/xcol/app2/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xcol/app2/src/main.pion" <<'EOF'
 import "a__B"
 import "a"
 
@@ -556,12 +557,12 @@ echo "PASS: J3 cross-package a::B__C vs a__B::C disambiguation (both orders, Nat
 # Part 4c: Cross-package reversible encoding (a-b::Item vs a_b::Item)
 # =====================================================================
 mkdir -p "$TMP_DIR/xhyp/a-b/src" "$TMP_DIR/xhyp/a_b/src" "$TMP_DIR/xhyp/app1/src" "$TMP_DIR/xhyp/app2/src"
-cat > "$TMP_DIR/xhyp/a-b/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xhyp/a-b/pion.toml" <<'EOF'
 [package]
 name = "a-b"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xhyp/a-b/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xhyp/a-b/src/lib.pion" <<'EOF'
 #derive(Eq)
 pub struct Item {
   x : Int
@@ -575,12 +576,12 @@ pub enum Kind {
   B
 }
 EOF
-cat > "$TMP_DIR/xhyp/a_b/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xhyp/a_b/pion.toml" <<'EOF'
 [package]
 name = "a_b"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xhyp/a_b/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xhyp/a_b/src/lib.pion" <<'EOF'
 #derive(Eq)
 pub struct Item {
   x : Int
@@ -596,7 +597,7 @@ pub enum Kind {
 }
 EOF
 for ORD in 1 2; do
-  cat > "$TMP_DIR/xhyp/app${ORD}/pion.toml" <<'EOF'
+  wf > "$TMP_DIR/xhyp/app${ORD}/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -606,7 +607,7 @@ a-b = { path = "../a-b" }
 a_b = { path = "../a_b" }
 EOF
 done
-cat > "$TMP_DIR/xhyp/app1/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xhyp/app1/src/main.pion" <<'EOF'
 import "a-b" as left
 import "a_b"
 
@@ -634,7 +635,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-cat > "$TMP_DIR/xhyp/app2/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xhyp/app2/src/main.pion" <<'EOF'
 import "a_b"
 import "a-b" as left
 
@@ -682,28 +683,28 @@ echo "PASS: J3 cross-package a-b::Item vs a_b::Item reversible encoding (mono + 
 # Part 4d: R6 prefix-free encoding (a_::tag vs a::_tag, 2-arg mono split, mixed enum _u_/_b_ hdr)
 # =====================================================================
 mkdir -p "$TMP_DIR/xr6/a_/src" "$TMP_DIR/xr6/a/src" "$TMP_DIR/xr6/p/src" "$TMP_DIR/xr6/app1/src" "$TMP_DIR/xr6/app2/src"
-cat > "$TMP_DIR/xr6/a_/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr6/a_/pion.toml" <<'EOF'
 [package]
 name = "a_"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr6/a_/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr6/a_/src/lib.pion" <<'EOF'
 pub fn tag() -> Int { 11 }
 EOF
-cat > "$TMP_DIR/xr6/a/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr6/a/pion.toml" <<'EOF'
 [package]
 name = "a"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr6/a/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr6/a/src/lib.pion" <<'EOF'
 pub fn _tag() -> Int { 22 }
 EOF
-cat > "$TMP_DIR/xr6/p/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr6/p/pion.toml" <<'EOF'
 [package]
 name = "p"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr6/p/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr6/p/src/lib.pion" <<'EOF'
 #derive(Eq)
 pub struct A { pub x : Int }
 #derive(Eq)
@@ -714,7 +715,7 @@ pub struct A_p__B { pub x : Int, pub y : Int, pub z : Int }
 pub struct C { pub x : Int }
 EOF
 for ORD in 1 2; do
-  cat > "$TMP_DIR/xr6/app${ORD}/pion.toml" <<'EOF'
+  wf > "$TMP_DIR/xr6/app${ORD}/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -725,7 +726,7 @@ a = { path = "../a" }
 p = { path = "../p" }
 EOF
 done
-cat > "$TMP_DIR/xr6/app1/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xr6/app1/src/main.pion" <<'EOF'
 import "a_"
 import "a"
 import "p"
@@ -767,7 +768,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-cat > "$TMP_DIR/xr6/app2/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xr6/app2/src/main.pion" <<'EOF'
 import "a"
 import "a_"
 import "p"
@@ -831,25 +832,25 @@ echo "PASS: J3 R6 prefix-free encoding (a_::tag vs a::_tag, 2-arg mono split, mi
 # Part 4e: R7 namespace disjointness (wrap_ef vs wrap_em, T_::tag vs T::_tag, trait A_/B vs A/_B)
 # =====================================================================
 mkdir -p "$TMP_DIR/xr7/p/src" "$TMP_DIR/xr7/m_p/src" "$TMP_DIR/xr7/app1/src" "$TMP_DIR/xr7/app2/src"
-cat > "$TMP_DIR/xr7/p/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr7/p/pion.toml" <<'EOF'
 [package]
 name = "p"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr7/p/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr7/p/src/lib.pion" <<'EOF'
 pub struct T { pub x : Int }
 pub fn T::tag() -> Int { 11 }
 EOF
-cat > "$TMP_DIR/xr7/m_p/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr7/m_p/pion.toml" <<'EOF'
 [package]
 name = "m_p"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr7/m_p/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr7/m_p/src/lib.pion" <<'EOF'
 pub fn T_M3_tag() -> Int { 22 }
 EOF
 for ORD in 1 2; do
-  cat > "$TMP_DIR/xr7/app${ORD}/pion.toml" <<'EOF'
+  wf > "$TMP_DIR/xr7/app${ORD}/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -859,7 +860,7 @@ p = { path = "../p" }
 m_p = { path = "../m_p" }
 EOF
 done
-cat > "$TMP_DIR/xr7/app1/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xr7/app1/src/main.pion" <<'EOF'
 import "p"
 import "m_p"
 
@@ -891,7 +892,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-cat > "$TMP_DIR/xr7/app2/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xr7/app2/src/main.pion" <<'EOF'
 import "m_p"
 import "p"
 
@@ -945,32 +946,32 @@ echo "PASS: J3 R7 namespace disjointness (wrap_ef vs wrap_em, T_::tag vs T::_tag
 # Part 4f: R8/R9 cross-package impl_method_sym, generic trait-bound dispatch & pkg_prefix boundary
 # =====================================================================
 mkdir -p "$TMP_DIR/xr8/left/src" "$TMP_DIR/xr8/right/src" "$TMP_DIR/xr8/p/src" "$TMP_DIR/xr8/p_m_A/src" "$TMP_DIR/xr8/app1/src" "$TMP_DIR/xr8/app2/src"
-cat > "$TMP_DIR/xr8/left/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr8/left/pion.toml" <<'EOF'
 [package]
 name = "left"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr8/left/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr8/left/src/lib.pion" <<'EOF'
 pub trait A {
   fn score(self : Self) -> Int
 }
 EOF
-cat > "$TMP_DIR/xr8/right/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr8/right/pion.toml" <<'EOF'
 [package]
 name = "right"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr8/right/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr8/right/src/lib.pion" <<'EOF'
 pub trait A {
   fn score(self : Self) -> Int
 }
 EOF
-cat > "$TMP_DIR/xr8/p/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr8/p/pion.toml" <<'EOF'
 [package]
 name = "p"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr8/p/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr8/p/src/lib.pion" <<'EOF'
 pub struct A_m_B { pub x : Int }
 pub fn A_m_B::tag() -> Int { 11 }
 struct MakeB { x : Int }
@@ -980,17 +981,17 @@ pub fn via_make_div[T](_ : T) -> Int {
   make().length() / 2
 }
 EOF
-cat > "$TMP_DIR/xr8/p_m_A/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr8/p_m_A/pion.toml" <<'EOF'
 [package]
 name = "p_m_A"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr8/p_m_A/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr8/p_m_A/src/lib.pion" <<'EOF'
 pub struct B { pub x : Int }
 pub fn B::tag() -> Int { 22 }
 EOF
 for ORD in 1 2; do
-  cat > "$TMP_DIR/xr8/app${ORD}/pion.toml" <<'EOF'
+  wf > "$TMP_DIR/xr8/app${ORD}/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1002,7 +1003,7 @@ p = { path = "../p" }
 p_m_A = { path = "../p_m_A" }
 EOF
 done
-cat > "$TMP_DIR/xr8/app1/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xr8/app1/src/main.pion" <<'EOF'
 import "left"
 import "right"
 import "p"
@@ -1172,7 +1173,7 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
-cat > "$TMP_DIR/xr8/app2/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xr8/app2/src/main.pion" <<'EOF'
 import "right"
 import "left"
 import "p_m_A"
@@ -1386,12 +1387,12 @@ echo "PASS: J3 R8-R14 cross-pkg impl_method_sym, trait-bound dispatch priority, 
 # Part 4g: R15 cross-pkg mono alias-conflict & unqualified-call isolation
 # =====================================================================
 mkdir -p "$TMP_DIR/xr9/left/src" "$TMP_DIR/xr9/right/src" "$TMP_DIR/xr9/decoy/src" "$TMP_DIR/xr9/decoy2/src" "$TMP_DIR/xr9/modx/src" "$TMP_DIR/xr9/Tag/src" "$TMP_DIR/xr9/q/src" "$TMP_DIR/xr9/p/src" "$TMP_DIR/xr9/app/src"
-cat > "$TMP_DIR/xr9/left/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/left/pion.toml" <<'EOF'
 [package]
 name = "left"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr9/left/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/left/src/lib.pion" <<'EOF'
 pub fn make() -> String {
   let mut s = ""
   let mut i = 0
@@ -1403,12 +1404,12 @@ pub fn make() -> String {
 }
 pub fn pick() -> Option[Int] { Some(6) }
 EOF
-cat > "$TMP_DIR/xr9/right/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/right/pion.toml" <<'EOF'
 [package]
 name = "right"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr9/right/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/right/src/lib.pion" <<'EOF'
 pub fn make() -> String {
   let mut s = ""
   let mut i = 0
@@ -1420,12 +1421,12 @@ pub fn make() -> String {
 }
 pub fn pick() -> Option[Int] { Some(2) }
 EOF
-cat > "$TMP_DIR/xr9/decoy/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/decoy/pion.toml" <<'EOF'
 [package]
 name = "decoy"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr9/decoy/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/decoy/src/lib.pion" <<'EOF'
 pub fn make() -> String {
   let mut s = ""
   let mut i = 0
@@ -1439,22 +1440,22 @@ pub fn seed() -> Int { 99 }
 pub fn Some(_n : Int) -> Option[Int] { Option::Some(99) }
 pub let None : Option[Int] = Option::Some(88)
 EOF
-cat > "$TMP_DIR/xr9/decoy2/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/decoy2/pion.toml" <<'EOF'
 [package]
 name = "decoy2"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr9/decoy2/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/decoy2/src/lib.pion" <<'EOF'
 pub fn One(_n : Int) -> Int { 99 }
 pub let Zero : Int = 88
 pub fn shared() -> Int { 29 }
 EOF
-cat > "$TMP_DIR/xr9/modx/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/modx/pion.toml" <<'EOF'
 [package]
 name = "modx"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr9/modx/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/modx/src/lib.pion" <<'EOF'
 pub fn Make(v : Int) -> Int {
   let mut acc = 3
   let mut i = 0
@@ -1465,7 +1466,7 @@ pub fn Make(v : Int) -> Int {
   acc
 }
 EOF
-cat > "$TMP_DIR/xr9/p/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/p/pion.toml" <<'EOF'
 [package]
 name = "p"
 version = "0.1.0"
@@ -1476,7 +1477,7 @@ modx = { path = "../modx" }
 decoy = { path = "../decoy" }
 decoy2 = { path = "../decoy2" }
 EOF
-cat > "$TMP_DIR/xr9/p/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/p/src/lib.pion" <<'EOF'
 import "left" as x
 import "modx" as X
 import "decoy" as Option
@@ -1580,15 +1581,15 @@ pub fn via_enum_clash[T : ForceMono](t : T) -> Int {
   X::Make(7) + t.tag()
 }
 EOF
-cat > "$TMP_DIR/xr9/Tag/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/Tag/pion.toml" <<'EOF'
 [package]
 name = "Tag"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/xr9/Tag/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/Tag/src/lib.pion" <<'EOF'
 pub fn shared() -> Int { 29 }
 EOF
-cat > "$TMP_DIR/xr9/q/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/q/pion.toml" <<'EOF'
 [package]
 name = "q"
 version = "0.1.0"
@@ -1596,7 +1597,7 @@ version = "0.1.0"
 [dependencies]
 Tag = { path = "../Tag" }
 EOF
-cat > "$TMP_DIR/xr9/q/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/q/src/lib.pion" <<'EOF'
 import "Tag" as other
 
 pub enum Tag {
@@ -1631,7 +1632,7 @@ pub fn mono_other_fn[T : QMono](t : T) -> Int {
 pub fn take_tag_fn(f~ : () -> Int = Tag::shared) -> Int { f() }
 pub fn take_other_fn(g~ : () -> Int = other::shared) -> Int { g() }
 EOF
-cat > "$TMP_DIR/xr9/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/xr9/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1642,7 +1643,7 @@ q = { path = "../q" }
 right = { path = "../right" }
 decoy = { path = "../decoy" }
 EOF
-cat > "$TMP_DIR/xr9/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/xr9/app/src/main.pion" <<'EOF'
 import "p" as lib
 import "q"
 import "right" as x
@@ -1762,12 +1763,12 @@ echo "PASS: J3 R15-R20 cross-pkg mono alias-conflict, strict lexical alias looku
 # Part 5: extract-lean CLI smoke test
 # =====================================================================
 mkdir -p "$TMP_DIR/lean_pkg/src" "$TMP_DIR/lean_out"
-cat > "$TMP_DIR/lean_pkg/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_pkg/pion.toml" <<'EOF'
 [package]
 name = "imm_lean"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/lean_pkg/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_pkg/src/lib.pion" <<'EOF'
 #verify
 pub fn sum_imm(xs : ImmArray[Int]) -> Int {
   let mut s = 0
@@ -1785,7 +1786,7 @@ echo "PASS: J3 extract-lean CLI"
 # =====================================================================
 # Part 6: Issue #500 Phase 2 — ImmBytes & ImmBytesView (Native dev+rel+MT+mmap + Wasm32 + pure-Wasm 0-import)
 # =====================================================================
-cat > "$TMP_DIR/ib_core.pion" <<'EOF'
+wf > "$TMP_DIR/ib_core.pion" <<'EOF'
 #derive(Eq)
 val struct BinMsg {
   buf : ImmBytes
@@ -1889,7 +1890,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # Native MT + fs_mmap_ro O(1) to_imm + unique mmap take_imm + ImmBytesView deep-freeze across threads
-cat > "$TMP_DIR/ib_mt.pion" <<'EOF'
+wf > "$TMP_DIR/ib_mt.pion" <<'EOF'
 val struct Job {
   data : ImmBytes
   window : ImmBytesView
@@ -1968,7 +1969,7 @@ IB_MT_OUT="$(PION_IB_MMAP_FILE="$TMP_DIR/ib_mmap.bin" "$TMP_DIR/ib_mt_rel")"
 [ "$IB_MT_OUT" = "IB_MT_OK:4" ] || { echo "FAIL: ib_mt_rel: $IB_MT_OUT" >&2; exit 1; }
 
 # Adversarial: fs_mmap_ro Bytes::take_imm MUST trap deterministically (read-only mmap cannot be mutated)
-cat > "$TMP_DIR/ib_mmap_alias_trap.pion" <<'EOF'
+wf > "$TMP_DIR/ib_mmap_alias_trap.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   let path = match env_get(w, "PION_IB_MMAP_FILE") {
     Some(p) => p
@@ -1990,7 +1991,7 @@ fi
 
 # Adversarial: cross-fn BytesView + take_imm (no UAF on stack-agg view),
 # loop callee steal(b) + while-BCE / header hoisting, and same-fn aliased take_imm
-cat > "$TMP_DIR/ib_xcall_uaf.pion" <<'EOF'
+wf > "$TMP_DIR/ib_xcall_uaf.pion" <<'EOF'
 fn steal_bytes(b : Bytes) -> Int {
   let im = b.take_imm()
   im.length()
@@ -2090,7 +2091,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # Adversarial: straight-line OOB cache MUST clear after Bytes::take_imm
-cat > "$TMP_DIR/ib_oob_after_take.pion" <<'EOF'
+wf > "$TMP_DIR/ib_oob_after_take.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   let b = Bytes::new(8)
   b[0] = b'\x41'
@@ -2108,7 +2109,7 @@ if "$TMP_DIR/ib_oob_after_take" >/dev/null 2>&1; then
 fi
 
 # Adversarial: multi-hop, closure, struct-field, view+owner callee, and cross-callee OOB
-cat > "$TMP_DIR/ib_xcall_deep.pion" <<'EOF'
+wf > "$TMP_DIR/ib_xcall_deep.pion" <<'EOF'
 fn consume(b : Bytes) -> Int { let im = b.take_imm(); im.length() }
 fn mid(b : Bytes) -> Int { consume(b) + 1 }
 struct Holder { buf : Bytes }
@@ -2200,7 +2201,7 @@ if command -v node >/dev/null 2>&1; then
   [ "$GOT_DEEP_WASM" = "$EXP_DEEP" ] || { echo "FAIL: ib_deep wasm32: got $GOT_DEEP_WASM expected $EXP_DEEP" >&2; exit 1; }
 fi
 
-cat > "$TMP_DIR/ib_xcall_oob.pion" <<'EOF'
+wf > "$TMP_DIR/ib_xcall_oob.pion" <<'EOF'
 fn steal(b : Bytes) -> Int { let im = b.take_imm(); im.length() }
 pub fn main(w : World) -> Int {
   let e = Bytes::new(8)
@@ -2220,7 +2221,7 @@ fi
 
 # Deterministic perf gate: pure callees (sum4/tick/clock_monotonic_us/io_println)
 # MUST keep zero-RC stack BytesView (0 heap view allocs) AND TBytes loop hoisting
-cat > "$TMP_DIR/ib_bv_stack_gate.pion" <<'EOF'
+wf > "$TMP_DIR/ib_bv_stack_gate.pion" <<'EOF'
 fn sum4(v : BytesView) -> Int { v[0].to_int() + v[1].to_int() + v[2].to_int() + v[3].to_int() }
 fn tick(x : Int) -> Int { if x % 1000003 == 0 { x + 1 } else { x } }
 fn scan_pure_bytes(b : Bytes) -> Int {
@@ -2272,7 +2273,7 @@ fi
 
 # t11/t12/t13: Mutex::update callback stealing Bytes via take_imm while BytesView is live
 # must NOT allow stack-elided BytesView (must emit heap `$pion_alloc_uninit(w 24, w 4, ...)`).
-cat > "$TMP_DIR/ib_mutex_update.pion" <<'EOF'
+wf > "$TMP_DIR/ib_mutex_update.pion" <<'EOF'
 fn check_block_update(b : Bytes, m : Mutex[Int]) -> Int {
   let r = {
     let v = b.view(0, 4)
@@ -2375,7 +2376,7 @@ fi
 echo "PASS: Issue #500 Phase 2 ImmBytes & ImmBytesView (Native dev+rel+MT+mmap+trap+xcall+deep+oob+bv_gate+t11_ssa + Wasm32)"
 
 # Static immortal top-level ImmArray/ImmBytes + pure extern "C" init_consts elision (Native + Wasm32 --wasm-plugin)
-cat > "$TMP_DIR/static_imm_ext.pion" <<'EOF'
+wf > "$TMP_DIR/static_imm_ext.pion" <<'EOF'
 let S_EMPTY : ImmArray[Int] = []
 let S_NEW : ImmArray[String] = ImmArray::new()
 let S_FROM : ImmArray[Int] = ImmArray::from_array([10, -20, 30])

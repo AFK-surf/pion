@@ -30,6 +30,10 @@ pool). Checked against CI: run 48604837390 (macOS, 3 shards) predicted
       changes, so refreshing the times does not reshuffle the lists. `--sort`
       also orders the static lines slowest first (each keeping the comment lines
       above it): better packing, a large diff. Generated lines stay on their hash.
+  python3 scripts/e2e-shards.py warn <log> [<test step seconds>]
+      One macOS E2E job's log against the table: a warning and a job summary for
+      suites over 1.5x their reference and 5 s above it, and for a test step over
+      the budget. Always exits 0 (the macOS E2E jobs run it after their test step).
   python3 scripts/e2e-shards.py table <run-id>...
       Rewrites scripts/e2e-shard-times.tsv from the E2E jobs of the given CI
       runs (`gh` CLI), e.g. the last few `main` push runs.
@@ -38,10 +42,22 @@ import hashlib, json, os, re, shutil, statistics, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TABLE = os.path.join(ROOT, "scripts", "e2e-shard-times.tsv")
-# Predicted pool wall per shard (s): the job adds ~14 s around the pool
-# (checkout, artifact download/unpack, timing steps); the merge-queue target for
-# the heaviest macOS E2E job is <= 130 s.
-BUDGET = 112.0
+# Predicted pool wall per shard (s). macOS ARM64: the heaviest shard's test step must
+# stay <= 88 s, and the step spends ~3 s outside the run-e2e-parallel.sh pool, so the
+# pool gets 85 s. The target behind 88 s: a slow runner alone fails fewer than 1 in 200
+# runs (5 per mille) under the 3-minute cap. Model: job = `Set up job` + ~8-16 s around
+# the step + f x the step, f = a job's step time / its shard's median, replayed over the
+# macOS E2E jobs of 2026-11-26..12-10 (~6,000), 3 shards per run, with the `Set up job`
+# times of 2026-12-10 from 18:00Z on (stalls of 11-46 s in 10 of 52 jobs; the 15 days'
+# own setup times give 100 s). An estimate for that target, not a proven rate. Recompute
+# it (same model) only when the shard count changes or a new count of job times shows a
+# worse distribution; never raise it because a change went over (docs/ci-template.md).
+# Linux x86_64 keeps the earlier 112 s pool budget. A macOS-list suite without a
+# reference time fails the check (its time would be a guess under a hard budget).
+MACOS_TEST_STEP_BUDGET = 88.0
+MACOS_OUTSIDE_POOL = 3.0
+BUDGETS = {"macos-arm64": MACOS_TEST_STEP_BUDGET - MACOS_OUTSIDE_POOL, "linux-x86_64": 112.0}
+BUDGET = BUDGETS["linux-x86_64"]
 MAX_SPREAD = 25.0
 # With one package's stress loops on (STRESS_EXTRA; only that package's own changes),
 # no shard may be predicted over this (job ~154 s, 85 % of the 3-minute cap).
@@ -159,6 +175,10 @@ def weight_fn(table, job):
     def lookup(nm):
         if nm in ref:
             return ref[nm]
+        if job == "macos-arm64":
+            # Every macOS-list line needs a row of its own (each group too): a
+            # missing row fails `check` instead of borrowing a shared time.
+            return None
         # Logs from before `--group` names: one time for all groups of that script.
         g = nm.split(" --group ")[0] + " --group *"
         return ref.get(g)
@@ -198,11 +218,11 @@ def predict(rows, n, j, assign=None):
     return [pool_wall(x, j) for x in per]
 
 
-def ok_walls(walls):
-    return max(walls) <= BUDGET and max(walls) - min(walls) <= MAX_SPREAD
+def ok_walls(walls, budget=BUDGET):
+    return max(walls) <= budget and max(walls) - min(walls) <= MAX_SPREAD
 
 
-def plan(rows, n, j):
+def plan(rows, n, j, budget=BUDGET):
     """Fewest `# shard K` changes that make the job pass: unmarked or out-of-range
     static lines first go where the predicted wall grows least; then, while the
     slowest shard is over budget or the spread too wide, the single move of a
@@ -214,7 +234,7 @@ def plan(rows, n, j):
         assign[i] = min(range(n), key=lambda s: (predict(rows, n, j, {**assign, i: s})[s], s))
     for _ in range(len(rows)):
         walls = predict(rows, n, j, assign)
-        if ok_walls(walls):
+        if ok_walls(walls, budget):
             break
         cur = (max(walls), max(walls) - min(walls))
         best = None
@@ -257,14 +277,18 @@ def check():
             w2 = predict([(c, nm, wt + extra.get(nm, 0.0), k, st) for c, nm, wt, k, st in rows], n, j)
             stressed.append((pkg, w2))
         over = [(pkg, k, w2[k]) for pkg, w2 in stressed for k in range(n) if w2[k] > STRESS_BUDGET]
-        ok = not unmarked and not out_of_range and ok_walls(walls) and not over
-        bad |= not ok
         notime = sorted({nm for c, nm, wt, k, st in rows if missing(nm)})
+        no_time_fails = job == "macos-arm64" and bool(notime)
+        ok = not unmarked and not out_of_range and ok_walls(walls, BUDGETS[job]) and not over and not no_time_fails
+        bad |= not ok
         print("[%s] %s E2E shards (%s, -j %d): predicted pool wall %s s (budget %.0f, spread %.0f, max %.0f)%s%s%s" % (
-            "PASS" if ok else "FAIL", job, script, j, " / ".join("%.0f" % x for x in walls), BUDGET, spread, MAX_SPREAD,
+            "PASS" if ok else "FAIL", job, script, j, " / ".join("%.1f" % x for x in walls), BUDGETS[job], spread, MAX_SPREAD,
             "; %d static line(s) without `# shard K`" % len(unmarked) if unmarked else "",
             "; shard out of range: " + ", ".join(out_of_range) if out_of_range else "",
-            "; no reference time (median used): " + ", ".join(notime) if notime else ""))
+            ("; NO REFERENCE TIME (a macOS-list suite must have one): " if no_time_fails else "; no reference time (median used): ") + ", ".join(notime) if notime else ""))
+        if job == "macos-arm64":
+            print("  heaviest macOS test step predicted at %.1f s (budget %.0f s = pool %.0f s + %.0f s around it)" % (
+                max(walls) + MACOS_OUTSIDE_POOL, MACOS_TEST_STEP_BUDGET, BUDGETS[job], MACOS_OUTSIDE_POOL))
         for pkg, w2 in stressed:
             print("  with the %s stress loops: predicted %s s (stress budget %.0f)" % (pkg, " / ".join("%.0f" % x for x in w2), STRESS_BUDGET))
         for pkg, k, wv in over:
@@ -274,12 +298,28 @@ def check():
         if hashed:
             print("  generated lines (shard = hash of the name): " + ", ".join("%s -> %d (%.1fs)" % h for h in hashed))
         if not ok:
-            moves = plan(rows, n, j)
+            moves = plan(rows, n, j, BUDGETS[job])
             after = predict(rows, n, j, moves)
             print("  `python3 scripts/e2e-shards.py rebalance` would change %d line(s) -> predicted %s s%s:" % (
-                len(moves), " / ".join("%.0f" % x for x in after), "" if ok_walls(after) else " (STILL OVER: refresh the times or speed up the slowest suites)"))
+                len(moves), " / ".join("%.0f" % x for x in after), "" if ok_walls(after, BUDGETS[job]) else " (STILL OVER: refresh the times or speed up the slowest suites)"))
             for i, s in sorted(moves.items()):
                 print("    %s (%.1fs): shard %s -> %d" % (rows[i][1], rows[i][2], rows[i][3], s))
+    # Suites moved off the macOS E2E list (verify-all.sh --e2e-offloaded) must stay
+    # covered per PR by both Linux lists; only a split suite (p118 / p120: its native
+    # section stays in the macOS list, the rest runs daily under its PION_<suite>_ALL=1 switch) may
+    # be in the macOS list too.
+    mac = set(name_of(c) for c in ci_list("verify-all", {}))
+    off_cmds = ci_list("verify-all", {"MODE": "e2e-offloaded"})
+    linux = [set(name_of(c) for c in ci_list("test-linux", {"PION_SKIP_WASM_PLUGIN_JS_E2E": "1"})),
+             set(name_of(c) for c in ci_list("test-linux", {}))]
+    lost = [name_of(c) for c in off_cmds if not all(name_of(c) in l for l in linux)]
+    twice = [name_of(c) for c in off_cmds if name_of(c) in mac and not re.match(r"PION_P[0-9]+_ALL=1 ", strip_mark(c))]
+    ok = not lost and not twice
+    bad |= not ok
+    print("[%s] %d suites off the macOS E2E list, all in the Linux x86_64 and ARM64 lists%s%s" % (
+        "PASS" if ok else "FAIL", len(off_cmds),
+        "; not in both Linux lists: " + ", ".join(lost) if lost else "",
+        "; still in the macOS list: " + ", ".join(twice) if twice else ""))
     if bad:
         print("FAIL: E2E shards: run `python3 scripts/e2e-shards.py rebalance` "
               "(and refresh the times with `python3 scripts/e2e-shards.py table <run-id>...` when they are stale)")
@@ -353,7 +393,7 @@ def rebalance(sort=False):
         if sort:
             sort_script(script, table)
         rows = job_view(job, script, n, j, env, table)
-        moves = plan(rows, n, j)
+        moves = plan(rows, n, j, BUDGETS[job])
         if moves:
             rewrite_marks(script, {strip_mark(rows[i][0]): s for i, s in moves.items()})
         print("%s: %d `# shard K` comment(s) changed%s" % (script, len(moves), ", lines sorted slowest first" if sort else ""))
@@ -387,6 +427,51 @@ def table_from_runs(run_ids):
                 f.write("%s\t%s\t%.1f\n" % (job, nm, statistics.median(v)))
 
 
+# warn: one macOS E2E job's own log against the committed table (no API, no
+# sampling): a `::warning` and a job summary naming the suites that took over
+# 1.5x their reference and 5 s more in this run, and the test step when it took
+# longer than the 88 s budget (same quantity: the whole test step, pool plus the
+# ~3 s around it). One run only says that run was slow; CI governance counts the
+# warnings across runs. Never fails and never changes the job's result; a job cut
+# by the 3-minute cap may not reach it (the cap itself is counted from the job's
+# conclusion).
+WARN_FACTOR = 1.5
+WARN_SLACK_S = 5.0
+
+
+def warn(log_path, step_s):
+    ref = load_table().get("macos-arm64", {})
+    try:
+        text = open(log_path, encoding="utf-8", errors="replace").read()
+    except OSError as e:
+        print("e2e-shards warn: no log (%s)" % e)
+        return
+    slow = []
+    for m in re.finditer(r"\[PASS\] (.+?) \(([0-9.]+)s", text):
+        nm, wall = strip_mark(m.group(1)), float(m.group(2))
+        r = ref.get(nm)
+        if r is not None and wall > WARN_FACTOR * r and wall > r + WARN_SLACK_S:
+            slow.append((wall / r, nm, r, wall))
+    slow.sort(reverse=True)
+    over = step_s is not None and step_s > MACOS_TEST_STEP_BUDGET
+    out = []
+    if over:
+        out.append("- this run's test step took **%.0f s** (from its start to its end: the shard's pool plus the ~%.0f s around it, the quantity the %.0f s budget of `scripts/e2e-shards.py check` predicts): this run was slower than the budget" % (step_s, MACOS_OUTSIDE_POOL, MACOS_TEST_STEP_BUDGET))
+    if slow:
+        out.append("- suites that took over %.1fx their reference and %.0f s more in this run (one run: a slow runner can do this; if the same names recur across runs, refresh their rows or make them cheaper):" % (WARN_FACTOR, WARN_SLACK_S))
+        out += ["  - `%s`: %.1f s, reference %.1f s (%.2fx)" % (nm, w, r, x) for x, nm, r, w in slow]
+    if not out:
+        print("e2e-shards warn: test step %s s, no suite over its reference" % ("?" if step_s is None else "%.0f" % step_s))
+        return
+    print("::warning title=macOS E2E slower than its reference times in this run::" + "; ".join(
+        (["test step %.0f s > %.0f s budget" % (step_s, MACOS_TEST_STEP_BUDGET)] if over else []) +
+        ["%s %.1f s (reference %.1f s)" % (nm, w, r) for x, nm, r, w in slow]))
+    text = "## macOS E2E against scripts/e2e-shard-times.tsv\n\n" + "\n".join(out) + "\n"
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text)
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "check":
@@ -395,5 +480,7 @@ if __name__ == "__main__":
         rebalance(sort=sys.argv[2:] == ["--sort"])
     elif cmd == "table" and len(sys.argv) > 2:
         table_from_runs(sys.argv[2:])
+    elif cmd == "warn" and len(sys.argv) in (3, 4):
+        warn(sys.argv[2], float(sys.argv[3]) if len(sys.argv) == 4 and sys.argv[3] else None)
     else:
         sys.exit(__doc__)

@@ -1,0 +1,125 @@
+name: ecosystem-online
+
+# Once a day, the checks that need the real Pion ecosystem on GitHub: today the
+# CLI examples (tests/e2e/cli_examples), whose lock files pin real
+# pion-packages. They left the merge-path E2E lists because a test on the merge
+# path must not depend on reaching github.com (their offline half,
+# tests/e2e/cli_guide_snippets, stays there). They run at the newest `main`
+# commit that has a published linux-x86_64 toolchain (scripts/ci-published-rev.py:
+# not every commit gets one), with that commit's tests (checked out under
+# at-rev/) and that toolchain; the CI scripts themselves come from the head of
+# `main`, so an older commit without them still works. Not a
+# required check: a red run is reported by the CI patrol that watches failed
+# default-branch runs. Later ecosystem checks (e.g. building pion-packages'
+# `main` with this `main`'s toolchain) belong here as steps or jobs of their own.
+on:
+  schedule:
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ecosystem-online
+  cancel-in-progress: false
+
+jobs:
+  ecosystem-online:
+    name: Ecosystem online checks (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # One commit for the tests and the toolchain; the CI scripts stay those of
+      # the head (the commit picked may predate them).
+      - name: Pick the newest main commit with a published toolchain
+        id: rev
+        run: python3 scripts/ci-published-rev.py --platform linux-x86_64 --limit 30
+
+      - name: Check out that commit under at-rev/
+        if: ${{ steps.rev.outputs.rev != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ steps.rev.outputs.rev }}
+          path: at-rev
+
+      - name: Fetch its published Pion toolchain
+        id: pion
+        if: ${{ steps.rev.outputs.rev != '' }}
+        uses: ./.github/actions/setup-pion
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.rev.outputs.rev }}
+
+      # No toolchain: none on the newest 30 commits is a failure; no answer from
+      # the status query is only reported (it says nothing about the packages).
+      - name: Published toolchain smoke (pionc run --profile=rc)
+        env:
+          REV: ${{ steps.rev.outputs.rev }}
+          NOTE: ${{ steps.rev.outputs.note }}
+          HIT: ${{ steps.pion.outputs.toolchain-hit }}
+          PUB_PIONC: ${{ steps.pion.outputs.pionc }}
+          MISS: ${{ steps.pion.outputs.miss-reason }}
+        run: |
+          if [ -z "$REV" ]; then
+            case "$NOTE" in
+              "no answer"*) echo "::warning title=published toolchain unknown::$NOTE" ;;
+              *) echo "::error title=no published toolchain::$NOTE"; exit 1 ;;
+            esac
+            exit 0
+          fi
+          LOG="$RUNNER_TEMP/smoke.log"
+          rc=0
+          if [ "$HIT" = "true" ]; then
+            sh scripts/ci-published-toolchain-smoke.sh "$PUB_PIONC" > "$LOG" 2>&1 || rc=$?
+          else
+            sh scripts/ci-published-toolchain-smoke.sh --miss "$MISS" > "$LOG" 2>&1 || rc=$?
+            [ "$rc" -ne 0 ] || printf '%s\n' "- published toolchain of ${REV} not checked: $MISS" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          cat "$LOG"
+          if [ "$rc" -ne 0 ]; then
+            python3 scripts/ci-failure-summary.py "published toolchain smoke (linux-x86_64, ${REV})" "$LOG" >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
+
+      # No source bootstrap without a toolchain: bootstrap (~85 s) + the
+      # examples (~20 s) + the rest would leave too little of the 3 minutes
+      # for a slow runner.
+      - name: CLI examples against pion-packages on GitHub
+        if: ${{ !cancelled() && steps.rev.outputs.rev != '' }}
+        env:
+          REV: ${{ steps.rev.outputs.rev }}
+          HIT: ${{ steps.pion.outputs.toolchain-hit }}
+          PUB_PIONC: ${{ steps.pion.outputs.pionc }}
+          MISS: ${{ steps.pion.outputs.miss-reason }}
+        run: |
+          if [ "$HIT" != "true" ]; then
+            echo "::warning title=ecosystem-online not run::the toolchain of ${REV} did not download: $MISS"
+            printf '%s\n' "- ecosystem checks not run: the toolchain of ${REV} did not download ($MISS)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          LOG="$RUNNER_TEMP/ecosystem.log"
+          rc=0
+          sh at-rev/tests/e2e/cli_examples/run_e2e.sh "$PUB_PIONC" > "$LOG" 2>&1 || rc=$?
+          cat "$LOG"
+          if [ "$rc" -ne 0 ]; then
+            python3 scripts/ci-failure-summary.py "ecosystem-online: tests/e2e/cli_examples at ${REV}" "$LOG" >> "$GITHUB_STEP_SUMMARY"
+            exit "$rc"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job ecosystem-online duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ecosystem-online took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
