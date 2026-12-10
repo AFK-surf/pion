@@ -1,7 +1,8 @@
 #!/bin/sh
 # Build the release toolchain for this host from bootstrap/pionc-seed.ssa.gz:
-#   out/qbe[.exe], out/libpionrt.a (< 65,536 B gate), out/libpionrt_cli.a and
-#   out/pionc_release[.exe] = seed -> stage 1 (this tree, dev) -> stage 2 (this tree, --release).
+#   out/qbe[.exe], out/libpionrt.a (< 65,536 B gate), out/libpionrt_cli.a, out/libpionrt_prof.a
+#   (not on Windows) and out/pionc_release[.exe] = seed -> stage 1 (this tree, dev) -> stage 2
+#   (this tree, --release, built by scripts/build-pionc-release.sh like every official pionc).
 # The --release compiler then rebuilds itself and must emit bit-identical SSA,
 # proving the --release binary behaves exactly like the dev-built compiler.
 # Runtime flags match the CI gates: scripts/test-runtime.sh (macOS ARM64),
@@ -86,6 +87,11 @@ CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$QBE"
 echo "=== [2/5] libpionrt.a / libpionrt_cli.a ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 LIB_SIZE=$(wc -c < "$RT_LIB" | tr -d ' ')
+if [ -z "$EXE" ]; then
+  # Every non-Windows release package carries the profiling runtime (package-release.sh requires
+  # it); Windows packages build it on demand from share/pion/runtime.
+  CC="$CC" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR"
+fi
 
 echo "=== [3/5] Seed: bootstrap/pionc-seed.ssa.gz -> pionc_seed$EXE ==="
 gzip -dc "$ROOT_DIR/bootstrap/pionc-seed.ssa.gz" > "$TMP_DIR/seed.ssa"
@@ -127,20 +133,31 @@ echo "stage 1: $(( $(now_ms) - T0 )) ms, $(wc -c < "$S1_BIN" | tr -d ' ') bytes"
 "$S1_BIN" --version
 
 echo "=== [5/5] Stage 2: pionc_s1 --release -> out/pionc_release$EXE, then --release self-rebuild fixed point ==="
+# Both builds go through the one official entry (scripts/build-pionc-release.sh): the delivered
+# binary keeps the same objects, hence the same link id, as every other official path.
 T0=$(now_ms)
-PION_CACHE_DIR="$TMP_DIR/cas_rel" "$S1_BIN" build --release \
-  --emit-ssa "$TMP_DIR/release_a.ssa" -o "$RELEASE_BIN" compiler/src/core compiler/src/cli
-echo "pionc_release: $(( $(now_ms) - T0 )) ms, $(wc -c < "$RELEASE_BIN" | tr -d ' ') bytes"
+sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$S1_BIN" "$RELEASE_BIN" --ssa "$TMP_DIR/release_a.ssa"
+echo "pionc_release (+ its SSA): $(( $(now_ms) - T0 )) ms, $(wc -c < "$RELEASE_BIN" | tr -d ' ') bytes"
 "$RELEASE_BIN" --version
 T0=$(now_ms)
-PION_CACHE_DIR="$TMP_DIR/cas_rel2" "$RELEASE_BIN" build --release \
-  --emit-ssa "$TMP_DIR/release_b.ssa" -o "$TMP_DIR/pionc_release_b$EXE" compiler/src/core compiler/src/cli
-echo "pionc_release self-rebuild: $(( $(now_ms) - T0 )) ms"
+sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$RELEASE_BIN" "$TMP_DIR/pionc_release_b$EXE" --ssa "$TMP_DIR/release_b.ssa"
+echo "pionc_release self-rebuild (+ its SSA): $(( $(now_ms) - T0 )) ms"
 if ! cmp "$TMP_DIR/release_a.ssa" "$TMP_DIR/release_b.ssa"; then
   echo "FAIL: the --release pionc emits different SSA for compiler/src than the dev stage 1" >&2
   exit 1
 fi
 echo "[PASS] --release fixed point: stage 1 and pionc_release emit bit-identical --release SSA"
+if [ -z "$EXE" ]; then
+  # The objects too: the self-rebuilt compiler has the same link id (cache_fp.pionc_semid).
+  semid() { PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$TMP_DIR/cas_semid" "$1" doctor --json | tr -d '\r' | sed -n 's/.*"pionc_semid":"\([^"]*\)".*/\1/p'; }
+  SEM_A=$(semid "$RELEASE_BIN")
+  SEM_B=$(semid "$TMP_DIR/pionc_release_b$EXE")
+  if [ -z "$SEM_A" ] || [ "$SEM_A" != "$SEM_B" ]; then
+    echo "FAIL: pionc_release and its self-rebuild differ in pionc_semid ('$SEM_A' vs '$SEM_B')" >&2
+    exit 1
+  fi
+  echo "[PASS] pionc_semid fixed point: $SEM_A"
+fi
 
 DOC_JSON=$(PION_RT_LIB="$RT_LIB" PION_CACHE_DIR="$TMP_DIR/cas_doc" "$RELEASE_BIN" doctor --json | tr -d '\r')
 printf '%s\n' "$DOC_JSON"

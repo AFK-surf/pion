@@ -381,6 +381,56 @@ def tmp_names_self_test() -> list:
     return errs
 
 
+# 13. The pionc that is installed or packaged is built in one place (SPEC.md §6 "Compiler
+# Fingerprint": its link id hashes the linked objects, and how they are split depends on the
+# command, e.g. --emit-ssa makes one whole-program object). Any other `build --release` of
+# compiler/src/cli in a script, workflow or document is rejected. A guard against regressions,
+# not an enforcement boundary: it reads text (a help message that quotes such a command is a
+# false positive; a command whose inputs come from variables, or a list split over lines, is
+# not seen).
+PIONC_BUILD_ENTRY = "scripts/build-pionc-release.sh"
+PIONC_BUILD_SCAN_RE = re.compile(r"\.(?:sh|py|yml|yaml|md|mjs|js)$")
+PIONC_BUILD_DIRS = ("scripts/", ".github/", "docs/", "tools/", "benchmarks/")
+
+
+def check_pionc_build(files: dict) -> list:
+    """`files`: repository path -> text. A logical line (shell continuations joined) that runs
+    `build` with `--release` on compiler/src/cli outside PIONC_BUILD_ENTRY is an error."""
+    errs = []
+    for path, text in sorted(files.items()):
+        if path in (PIONC_BUILD_ENTRY, "scripts/check-invariants.sh"):  # the entry; this rule's own fixtures
+            continue
+        joined = re.sub(r"\\\r?\n", " ", text)
+        for n, line in enumerate(joined.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if re.search(r"\bbuild\b", line) and "--release" in line and re.search(r"src/cli\b", line):
+                errs.append(f"[pionc-build] {path}: `{line.strip()[:120]}` builds a release pionc outside {PIONC_BUILD_ENTRY}; call it instead")
+    return errs
+
+
+def pionc_build_self_test() -> list:
+    good = {
+        PIONC_BUILD_ENTRY: '"$DRIVER" build --release -o "$OUTPUT" compiler/src/core compiler/src/cli\n',
+        "scripts/build-release.sh": 'sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$S1" "$OUT"\n# was: pionc build --release compiler/src/cli\n',
+        "scripts/bootstrap.sh": '"$OUT_DIR/pionc1" build \\\n  --emit-ssa x -o "$OUT_DIR/pionc2" "$COMPILER_DIR/src/core" "$COMPILER_DIR/src/cli"\n',
+        "scripts/bench.sh": '"$PIONC" build --release app -o x\n',
+    }
+    bad = {
+        "one line": ("scripts/x.sh", 'pionc build --release -o out/p compiler/src/core compiler/src/cli\n'),
+        "continued": ("scripts/x.sh", 'PION_CACHE_DIR=c "$S1" build --release \\\n  --emit-ssa a.ssa -o out/p compiler/src/core compiler/src/cli\n'),
+        "python list": ("scripts/x.py", 'run([pionc, "build", "--release", "-o", rel, "compiler/src/core", "compiler/src/cli"])\n'),
+        "workflow": (".github/workflows/x.yml", '        run: out/pionc2 build --release -o out/r "$PWD/compiler/src/core" "$PWD/compiler/src/cli"\n'),
+    }
+    errs = []
+    if check_pionc_build(good):
+        errs.append(f"pionc build self-test: false positive: {check_pionc_build(good)}")
+    for label, (path, text) in bad.items():
+        if not any("[pionc-build]" in e for e in check_pionc_build(dict(good, **{path: text}))):
+            errs.append(f"pionc build self-test: not caught: {label}")
+    return errs
+
+
 def cas_class_self_test() -> list:
     base = {
         "core/cas.pion": 'pub fn cas_portable_tag() -> String {\n  "p"\n}\n\npub fn cas_fp_is_semantic(fp : String) -> Bool {\n  fp.code_unit_at(0) == 112\n}\n\npub fn cas_tag_key(fp : String, h : String) -> String {\n  if cas_fp_is_semantic(fp) { cas_portable_tag() + h } else { h }\n}\n\npub fn cas_compute_key() -> String {\n  let fp = if compiler_fp.length() > 0 { compiler_fp } else { abi() }\n  sb.write_string(fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn cas_compute_unit_key() -> String {\n  sb.write_string(compiler_fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn embed_blob_obj_key() -> String {\n  cas_tag_key(fp, sha256_hex(fp + h))\n}\n',
@@ -647,6 +697,22 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                         cli_src[fname] = f.read()
         errors.extend(check_tmp_names(cli_src))
 
+    # 13. One official build of an installed or packaged pionc.
+    scan = {}
+    for top in PIONC_BUILD_DIRS:
+        base = os.path.join(repo_root, top)
+        for dp, dns, fns in os.walk(base):
+            dns[:] = [d for d in dns if d not in ("node_modules", ".git")]
+            for fn in fns:
+                if PIONC_BUILD_SCAN_RE.search(fn):
+                    full = os.path.join(dp, fn)
+                    try:
+                        with open(full, encoding="utf-8") as f:
+                            scan[os.path.relpath(full, repo_root).replace(os.sep, "/")] = f.read()
+                    except (OSError, UnicodeDecodeError):
+                        pass
+    errors.extend(check_pionc_build(scan))
+
     # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
     import subprocess as git_sp
     try:
@@ -802,12 +868,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test()
+    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test() + pionc_build_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 10 violations + tmp names: 5 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 10 violations + tmp names: 5 violations + pionc build: 4 violations)")
     return 0
 
 

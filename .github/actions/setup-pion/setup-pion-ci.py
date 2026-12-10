@@ -1500,6 +1500,36 @@ def toolchain_package_check(archive: str, rev: str, plat: str, mode: str, selfte
     return kind, why, top
 
 
+# action.yml's default for `toolchain-sha256`: the input was not written. Anything else, an empty or
+# blank value included (say an unset `${{ env.X }}`), is a value the caller meant to enforce.
+TOOLCHAIN_SHA256_OMITTED = "(not given)"
+
+
+def expected_toolchain_sha256(spec: str, plat: str):
+    """(digest, problem) from the `toolchain-sha256` input: one 64-hex digest (this platform's), or
+    lines `<platform> <sha256>` with `#` comments; problem is "" or why the value is unusable."""
+    spec = spec.strip()
+    if not spec:
+        return "", "it is given but empty (an unset variable in the workflow?)"
+    if re.fullmatch(r"[0-9a-fA-F]{64}", spec):
+        return spec.lower(), ""
+    found = {}
+    for raw in spec.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.fullmatch(r"(\S+)\s+([0-9a-fA-F]{64})", line)
+        if not m or m.group(1) not in TOOLCHAIN_PLATFORMS:
+            return "", f"`{line[:80]}` is not `<platform> <sha256>` (platforms: {', '.join(TOOLCHAIN_PLATFORMS)})"
+        d = m.group(2).lower()
+        if found.get(m.group(1), d) != d:
+            return "", f"two different digests for {m.group(1)}"
+        found[m.group(1)] = d
+    if plat not in found:
+        return "", f"no line for {plat}"
+    return found[plat], ""
+
+
 def fetch_toolchain(info: dict):
     """Fills `info` with outputs; raises ToolchainMiss. Installs only into a directory that does
     not exist or is empty: no reuse of anything already on disk (proving that a pile of files
@@ -1522,6 +1552,13 @@ def fetch_toolchain(info: dict):
     if not (re.fullmatch(r"\d+", timeout_s) and re.fullmatch(r"\d+", selftest_s)):
         raise ToolchainMiss("fetch-timeout-s and self-test-timeout-s must be integers", warn=True)
     timeout_s, selftest_s = int(timeout_s), int(selftest_s)
+    pinned = ""
+    spec = env("PION_SETUP_IN_TOOLCHAIN_SHA256", TOOLCHAIN_SHA256_OMITTED)  # raw: a blank value is given, not omitted
+    if spec != TOOLCHAIN_SHA256_OMITTED:
+        pinned, why = expected_toolchain_sha256(spec, plat)
+        if why:
+            print(f"::warning title=setup-pion: toolchain-sha256 unusable::{why}. Not fetching; falling back to the source bootstrap.", flush=True)
+            raise ToolchainMiss(f"toolchain-sha256: {why}")
     dest = inp("toolchain-dir")
     if dest:
         dest = os.path.abspath(os.path.expanduser(dest))
@@ -1536,16 +1573,21 @@ def fetch_toolchain(info: dict):
         # Hard limit over everything below, the final rename included: the miss is reported at
         # +3 s, and the process is gone by +5 s (FETCH_GRACE_S to stop children and clean up).
         WATCHDOG.arm(timeout_s + selftest_s + 5 - FETCH_GRACE_S)
-    return download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selftest_s)
+    return download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selftest_s, pinned)
 
 
-def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selftest_s):
+def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selftest_s, pinned=""):
     deadline = time.monotonic() + timeout_s
-    sha_body, _ = http_get(url + ".sha256", deadline, TOOLCHAIN_SHA_MAX)
-    kind, why = toolchain_pair_problem(asset, sha_body)
-    if kind:
-        raise ToolchainMiss(f"{why} ({redact_url(url)}.sha256)", warn=True)
-    want = parse_sha_line(sha_body, asset)
+    if pinned:
+        # The caller's reviewed digest is the trust anchor: the release's `.sha256` (as
+        # replaceable as the archive) is not read.
+        sha_body, want = None, pinned
+    else:
+        sha_body, _ = http_get(url + ".sha256", deadline, TOOLCHAIN_SHA_MAX)
+        kind, why = toolchain_pair_problem(asset, sha_body)
+        if kind:
+            raise ToolchainMiss(f"{why} ({redact_url(url)}.sha256)", warn=True)
+        want = parse_sha_line(sha_body, asset)
     parent = os.path.dirname(dest)
     os.makedirs(parent, exist_ok=True)
     # Private staging next to `dest` (same filesystem): the candidate is downloaded, unpacked and
@@ -1557,7 +1599,19 @@ def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selft
         archive = os.path.join(staging, asset)
         with open(archive, "wb") as f:
             _, got = http_get(url, deadline, TOOLCHAIN_MAX_ARCHIVE, sink=f)
-        kind, why = toolchain_pair_problem(asset, sha_body, got)
+        if pinned:
+            if got != pinned:
+                print(
+                    f"::warning title=setup-pion: toolchain-sha256 mismatch::{asset} has sha256 {got}, not the reviewed "
+                    f"{pinned} given in toolchain-sha256 ({redact_url(url)}). Not unpacking or running it; falling back to the source "
+                    "bootstrap. The published asset is not the one reviewed with the pin (or a re-publish after pruning "
+                    "made other bytes): check before updating the digest.",
+                    flush=True,
+                )
+                raise ToolchainMiss(f"toolchain-sha256 mismatch: {got} != {pinned}")
+            kind = ""
+        else:
+            kind, why = toolchain_pair_problem(asset, sha_body, got)
         if kind:
             print(
                 f"::warning title=setup-pion: toolchain checksum mismatch::{why} "
@@ -1730,6 +1784,24 @@ def cmd_status(argv) -> int:
             shard_memo[tag] = why
         return why
 
+    class _Sink:
+        def write(self, b):
+            pass
+
+    def archive_digest(rev, plat):
+        """(sha256 of the archive's bytes as downloaded now, problem): for `--rev`, the value a
+        caller reviews and pins (toolchain-sha256); it must agree with the published `.sha256`."""
+        url = toolchain_url(a.repo_url, rev, plat)
+        try:
+            body, _ = http_get(url + ".sha256", deadline, TOOLCHAIN_SHA_MAX)
+            claimed = parse_sha_line(body, url.rsplit("/", 1)[1])
+            _, got = http_get(url, deadline, TOOLCHAIN_MAX_ARCHIVE, sink=_Sink())
+        except ToolchainMiss as e:
+            return None, e.reason
+        if got != claimed:
+            return None, f"the archive hashes to {got}, its .sha256 says {claimed}"
+        return got, ""
+
     def check(rev):
         with concurrent.futures.ThreadPoolExecutor(len(TOOLCHAIN_PLATFORMS)) as ex:
             res = dict(zip(TOOLCHAIN_PLATFORMS, ex.map(lambda p: published(rev, p), TOOLCHAIN_PLATFORMS)))
@@ -1737,6 +1809,17 @@ def cmd_status(argv) -> int:
         # and some could not be checked.
         complete = False if any(v is False for v in res.values()) else (True if all(v is True for v in res.values()) else None)
         row = {"rev": rev, "platforms": res, "complete": complete}
+        if a.rev:
+            have = [p for p in TOOLCHAIN_PLATFORMS if res[p] is True]
+            with concurrent.futures.ThreadPoolExecutor(max(1, len(have))) as ex:
+                dg = dict(zip(have, ex.map(lambda p: archive_digest(rev, p), have)))
+            row["sha256"] = {p: (dg[p][0] if p in dg else None) for p in TOOLCHAIN_PLATFORMS}
+            problems = {p: dg[p][1] for p in have if dg[p][1]}
+            if problems:
+                row["sha256_problems"] = problems
+            # Whether every published archive has a digest that agrees with its .sha256 (what a
+            # caller would pin); a known disagreement is never reported as a clean commit.
+            row["sha256_verified"] = bool(have) and not problems
         # Single-commit diagnosis only: in the list mode an all-missing commit is common (docs-only
         # pushes, superseded runs) and each shard query costs anonymous API quota.
         if a.rev and all(v is False for v in res.values()):
@@ -1772,7 +1855,17 @@ def cmd_status(argv) -> int:
             state = {True: "complete", None: "unknown "}.get(r["complete"], "none    " if n == 0 else "partial ")
             if "release `" in r.get("shard_problem", "") and "missing" in r["shard_problem"]:
                 state = "no-release"
+            if a.rev and r.get("sha256_problems"):
+                state = f"{state.strip()}, {len(r['sha256_problems'])} digest problem(s)"
             print(f"{r['rev']}  {state}  {marks}" + (f"  ({r['shard_problem']})" if r.get("shard_problem") else ""))
+            if a.rev and any(r.get("sha256", {}).values()):
+                # Ready to paste next to the pin (setup-pion `toolchain-sha256`).
+                print("toolchain-sha256: |")
+                for p, d in r["sha256"].items():
+                    if d:
+                        print(f"  {p} {d}")
+            for p, why in (r.get("sha256_problems", {}) if a.rev else {}).items():
+                print(f"# {p}: no digest: {why}")
         if not a.rev:
             print(f"newest commit with all {len(TOOLCHAIN_PLATFORMS)} platforms: {result['complete'][0] if result['complete'] else 'none in range'}")
     return 0

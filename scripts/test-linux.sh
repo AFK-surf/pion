@@ -754,6 +754,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cli_examples/run_e2e.sh" "$PIONC"  # s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC"  # shard 1
 # CAS keys follow the semantic compiler identity: same sources built by other host toolchains HIT every front key, another compiler / QBE / runtime misses exactly its keys.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_semantic_fp/run_e2e.sh" "$PIONC"  # shard 1
+# `--profile` from an installed toolchain (the release package layout): Linux x86_64 only.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/install_layout_profile/run_e2e.sh" "$PIONC"  # shard 0
 PION_SHARD=1/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 PION_SHARD=2/4 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"  # shard 0
 E2E

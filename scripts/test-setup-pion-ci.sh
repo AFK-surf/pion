@@ -995,7 +995,8 @@ def pub_repo(tmp, rev="9e" * 20):
     must not depend on where this script runs from (a CI checkout, a tarball, a synced mirror
     without .git)."""
     root = os.path.join(tmp, "pub-repo")
-    for src, rel in ((PUBLISHER, "scripts/ci-toolchain.py"), (SCRIPT, ".github/actions/setup-pion/setup-pion-ci.py")):
+    for src, rel in ((PUBLISHER, "scripts/ci-toolchain.py"), (SCRIPT, ".github/actions/setup-pion/setup-pion-ci.py"),
+                     (os.path.join(REPO, "scripts", "build-pionc-release.sh"), "scripts/build-pionc-release.sh")):
         os.makedirs(os.path.dirname(os.path.join(root, rel)), exist_ok=True)
         shutil.copyfile(src, os.path.join(root, rel))
     write(os.path.join(root, "scripts", "package-release.sh"), FAKE_PACKAGE_RELEASE)
@@ -2348,10 +2349,56 @@ def fetch_tests(tmp, mock):
             check(f"tc.fetch.{label}_redacted", "SECRETSIG" not in r.log + outs and "198.51.100.1/blob/1" in r.log if fault == "redirect_http"
                   else "SECRETSIG" not in r.log + outs, r.log[-600:])
 
+    def pinned():
+        # toolchain-sha256: the caller's reviewed digest is the only anchor: a match is a hit
+        # without reading the release's .sha256; a mismatch is a miss before anything is
+        # unpacked or run; an unusable value or no line for this platform is a miss before any
+        # request at all.
+        prev = rv("pinned")
+        pkg = commit_pkg(prev, mode="orphan")  # its stand-in compiler would leave orphan.pid if run
+        serve(prev, pkg, published=True)
+        digest = hashlib.sha256(pkg).hexdigest()
+        piddir = os.path.join(tmp, "pids-pinned")
+        os.makedirs(piddir, exist_ok=True)
+
+        def reqs(n0):
+            return [p_ for m_, p_, _ in mock.requests[n0:] if prev in p_]
+
+        good_rev, good_pkg = rv("pinned-good"), commit_pkg(rv("pinned-good"))
+        serve(good_rev, good_pkg, published=True)
+        lines = f"# reviewed with the pin\n{HOST_PLAT} {hashlib.sha256(good_pkg).hexdigest()}\ndarwin-arm64 {'1' * 64}\n"
+        # Omitted (action.yml's default, or no variable at all outside the action): the release's .sha256.
+        for label, extra in (("default", {"toolchain-sha256": "(not given)"}), ("absent", {})):
+            n0 = len(mock.requests)
+            d = os.path.join(tmp, f"case-pinned-omitted-{label}", "tc")
+            f = fetch(tmp, dict({"pion-rev": good_rev, "toolchain-dir": d}, **extra), _URL=mock.url)
+            got = [p_ for m_, p_, _ in mock.requests[n0:] if good_rev in p_]
+            check(f"tc.pinned.omitted_{label}", f.out.get("toolchain-hit") == "true" and any(p_.endswith(".sha256") for p_ in got), (f.out, got))
+        for label, spec in (("single", hashlib.sha256(good_pkg).hexdigest().upper()), ("lines", lines)):
+            n0 = len(mock.requests)
+            d = os.path.join(tmp, f"case-pinned-hit-{label}", "tc")
+            f = fetch(tmp, {"pion-rev": good_rev, "toolchain-dir": d, "toolchain-sha256": spec}, _URL=mock.url)
+            got = [p_ for m_, p_, _ in mock.requests[n0:] if good_rev in p_]
+            check(f"tc.pinned.hit_{label}", f.out.get("toolchain-hit") == "true" and got and not any(p_.endswith(".sha256") for p_ in got), (f.out, got))
+        n0 = len(mock.requests)
+        m = miss("pinned_mismatch", {"pion-rev": prev, "toolchain-sha256": "0" * 64}, "toolchain-sha256 mismatch",
+                 "::warning title=setup-pion: toolchain-sha256 mismatch::", SETUP_PION_TEST_PIDDIR=piddir)
+        got = reqs(n0)
+        check("tc.pinned.mismatch_not_unpacked_or_run", os.listdir(piddir) == [] and len(got) == 1 and not got[0].endswith(".sha256"), (os.listdir(piddir), got))
+        for label, spec, want in (("no_line", f"darwin-arm64 {digest}", f"no line for {HOST_PLAT}"),
+                                  ("malformed", f"{HOST_PLAT} {digest[:60]}", "is not `<platform> <sha256>`"),
+                                  ("unknown_platform", f"solaris-sparc {digest}", "is not `<platform> <sha256>`"),
+                                  ("conflict", f"{HOST_PLAT} {digest}\n{HOST_PLAT} {'2' * 64}", "two different digests"),
+                                  # Given but blank (e.g. an unset `${{ env.X }}`): enforced, so unusable, not the old path.
+                                  ("empty", "", "given but empty"), ("blank", " \t\n ", "given but empty")):
+            n0 = len(mock.requests)
+            miss(f"pinned_{label}", {"pion-rev": prev, "toolchain-sha256": spec}, want, "::warning title=setup-pion: toolchain-sha256 unusable::")
+            check(f"tc.pinned.{label}_no_request", reqs(n0) == [], reqs(n0))
+
     if WIN_SUBSET:
         parallel(hit_then_no_reuse, identity)
     else:
-        parallel(no_request_misses, hit_then_no_reuse, default_dirs, empty_dir_filled, tags, identity, store_faults)
+        parallel(no_request_misses, hit_then_no_reuse, default_dirs, empty_dir_filled, tags, identity, store_faults, pinned)
     # Every fetch case has its own parent directory (case-*), where its staging directory lives:
     # a leftover names the case that left it.
     left = sorted(os.path.relpath(os.path.join(dp, n), tmp) for dp, dns, _ in os.walk(tmp) for n in dns if n.startswith(".pion-fetch-"))
@@ -2387,6 +2434,44 @@ def status_tests(tmp, mock):
     check("tc.status.rev", r.returncode == 0 and doc.get("ok") and row.get("platforms", {}).get("linux-x86_64") is True
           and row["platforms"]["darwin-arm64"] is False and row.get("complete") is False, r.stdout + r.stderr)
     check("tc.status.anonymous", all(not auth for _, _, auth in mock.requests[n_req:]), mock.requests[n_req:])
+    # --rev gives each platform's archive digest (of the bytes, agreeing with its .sha256), ready to
+    # paste next to a pin as setup-pion `toolchain-sha256`.
+    n_store = len(mock.storage.methods)
+    rj = json.loads(status("--rev", full).stdout or "{}")
+    want = {p: hashlib.sha256(b"archive " + p.encode()).hexdigest() for p in plats}
+    check("tc.status.rev_digests", (rj.get("rows") or [{}])[0].get("sha256") == want, rj)
+    rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", full],
+                        capture_output=True, text=True, timeout=60)
+    check("tc.status.rev_paste_block", "toolchain-sha256: |" in rt.stdout and all(f"  {p} {d}" in rt.stdout for p, d in want.items()), rt.stdout)
+    # An archive that does not hash to its own .sha256 gets no digest to paste: a `#` line says why.
+    bad = "b5" * 20
+    for p in plats:
+        data = b"archive " + p.encode()
+        mock.add_asset(mock.rel(bad), name(bad, p), data + (b"!" if p == "linux-arm64" else b""))
+        mock.add_asset(mock.rel(bad), name(bad, p) + ".sha256", sha_line(data, name(bad, p)))
+    rj = json.loads(status("--rev", bad).stdout or "{}")
+    row = (rj.get("rows") or [{}])[0]
+    rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", bad],
+                        capture_output=True, text=True, timeout=60)
+    check("tc.status.rev_digest_disagrees", row.get("sha256", {}).get("linux-arm64") is None
+          and "its .sha256 says" in row.get("sha256_problems", {}).get("linux-arm64", "")
+          and row["sha256"].get("linux-x86_64") == want["linux-x86_64"]
+          and "# linux-arm64: no digest:" in rt.stdout and "  linux-arm64 " not in rt.stdout, (row, rt.stdout))
+    # Every archive disagreeing: no digest to paste, the problems still printed, and the summary
+    # says so (never a clean `complete`).
+    allbad = "d7" * 20
+    for p in plats:
+        data = b"archive " + p.encode()
+        mock.add_asset(mock.rel(allbad), name(allbad, p), data + b"!")
+        mock.add_asset(mock.rel(allbad), name(allbad, p) + ".sha256", sha_line(data, name(allbad, p)))
+    rj = json.loads(status("--rev", allbad).stdout or "{}")
+    row = (rj.get("rows") or [{}])[0]
+    rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", allbad],
+                        capture_output=True, text=True, timeout=60)
+    check("tc.status.rev_all_digests_bad", row.get("sha256_verified") is False and len(row.get("sha256_problems", {})) == 5
+          and "5 digest problem(s)" in rt.stdout and rt.stdout.count("# ") == 5 and "toolchain-sha256: |" not in rt.stdout, (row, rt.stdout))
+    check("tc.status.rev_verified_flag", (json.loads(status("--rev", full).stdout or "{}").get("rows") or [{}])[0].get("sha256_verified") is True, "")
+    del mock.storage.methods[n_store:]  # the digest downloads above; the list mode below only probes
     check("tc.status.archive_probed_not_downloaded", any(m_ == "HEAD" for m_, _, _ in mock.requests[n_req:]), mock.requests[n_req:])
     # A shard whose release was deleted while its tag remains, and one that never had a release:
     # each says why nothing is published, instead of looking like an ordinary "none".
@@ -2477,6 +2562,7 @@ TOOLCHAIN_INPUTS = (
     "scripts/ci-toolchain.py",
     "scripts/package-release.sh",   # the per-commit archive layout
     "scripts/build-release.sh",     # the --release step ci-toolchain.py mirrors
+    "scripts/build-pionc-release.sh",  # the one official --release build `stage` runs
     "scripts/test-setup-pion-ci.sh",
     "docs/ci-template.md",          # the time budget it quotes is checked against the constants
 )

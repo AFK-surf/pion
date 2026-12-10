@@ -1711,7 +1711,10 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
 ### 4.3 Profiler Runtime (`runtime/pion_prof.h`, `runtime/pion_prof.c` → `libpionrt_prof.a`)
 
 The profiler is a **separate runtime archive**: `libpionrt_prof.a` = `pion_rt.c` compiled with `-DPION_PROF=1 -fno-omit-frame-pointer` + `pion_prof.c` (and `libpionrt_cli_prof.a` for `pionc` itself). Every hook in `pion_rt.c` sits under `#ifdef PION_PROF`, so the default `libpionrt.a` gains **0 bytes**, stays under the `65,536 B` budget, and default `pionc build|run|test` output is bit-for-bit unchanged.
-Bootstrap/gate scripts prebuild `out/libpionrt_prof.a` and `out/libpionrt_cli_prof.a`.
+Bootstrap/gate scripts prebuild `out/libpionrt_prof.a` and `out/libpionrt_cli_prof.a`;
+`scripts/build-prof-rt.sh` is the one definition of their flags for `scripts/build-release.sh` and `scripts/install.sh`.
+Every non-Windows release package carries `lib/libpionrt_prof.a` (`scripts/package-release.sh` fails without it).
+Windows packages do not yet (a known difference): they carry `share/pion/runtime/pion_prof.c` and its headers, and `--profile` builds the archive on demand, which needs a C compiler on the machine.
 
 - **Mode bitmask `prof_mask`** (shared by Native, Wasm32, CAS keys and the CLI): `PION_PROF_NONE = 0`, `PION_PROF_CPU = 1`, `PION_PROF_ALLOC = 2`, `PION_PROF_RC = 4`, `PION_PROF_ALL = 7`. `uint32_t pion_prof_build_modes` (default `PION_PROF_ALL`) records the compiled capabilities;
   a binary built with inline RC cannot see every RC operation (`rc_partial`, §5.9).
@@ -2827,6 +2830,11 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   They bind the C compiler driver's identity, not that of helper tools it does not name: another `AR` (or archiver wrapper) with the same `CC` shares the key of `libpionrt_prof.a` and of cross runtimes.
   The CI cache key (`pionc cache key`) keeps binding the toolchain contents and `cc_abi`, so host-class entries are isolated across runners exactly as before.
   Neither fingerprint changes emitted SSA or objects (the link id is a separate data object of `pionc`'s own link), so the bootstrap fixed point is unaffected.
+  The link id depends on how the linked code is split into objects, not only on the code: `build --release` of `compiler/src` links one object per module, while the same build with `--emit-ssa` links the whole program as one object, so the two binaries have different link ids (a miss between them, never a wrong hit).
+  Every official build of an installed or packaged `pionc` therefore runs `scripts/build-pionc-release.sh` (`build --release` from the checkout root, relative inputs, a fresh cache, no `--emit-ssa`): `scripts/build-release.sh`, `scripts/install.sh` and the per-commit toolchains of `scripts/ci-toolchain.py`, so one commit's release package, `build-release.sh` output and `install.sh --prefix` install (with or without `--no-bootstrap`) share `cache_fp.front`;
+  the result does not depend on the checkout path, the number of cores or which fixed-point compiler drives the build, and `scripts/check-invariants.sh` (§13) rejects such a build anywhere else.
+  `scripts/install.sh` installs that release compiler, built from the bootstrapped one, not the dev-built `out/pionc2` itself;
+  `--no-bootstrap` skips only the bootstrap from the seed (it installs an existing `out/pionc_release`, or builds it from the bootstrapped compiler first), and `PIONC=<path>` installs the given binary as it is, outside this promise.
 - Default directory: `$PION_CACHE_DIR` or `$HOME/.cache/pion/cas`
 - **Decoupled dependency caches (`$PION_DEP_CACHE_DIR` / `$PION_GIT_CACHE_DIR` / `$PION_REGISTRY_CACHE_DIR`)**: git dependency mirrors/checkouts/sparse trees resolve in order `$PION_GIT_CACHE_DIR` → `$PION_DEP_CACHE_DIR/git` → `$PION_CACHE_DIR/git` → `$HOME/.cache/pion/git`;
   registry index mirrors resolve in order `$PION_REGISTRY_CACHE_DIR` → `$PION_DEP_CACHE_DIR/registry` → `$PION_CACHE_DIR/registry` → `$HOME/.cache/pion/registry`. `pionc cache stats` reports `git_cache_dir` and `registry_cache_dir`;

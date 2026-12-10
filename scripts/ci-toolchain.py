@@ -383,15 +383,15 @@ def build_package(a):
     work = tempfile.mkdtemp(prefix="pion-ci-toolchain-")
     try:
         # The step of scripts/build-release.sh that the bootstrap did not do: this tree's
-        # fixed-point compiler builds the `--release` pionc (stage 1 == the bootstrapped compiler).
+        # fixed-point compiler builds the `--release` pionc, through the one official entry
+        # (scripts/build-pionc-release.sh), so the package's pionc has the same objects and link
+        # id as the release build and the installed compiler.
         e = child_env({
             "PION_QBE": os.path.join(out_dir, "qbe" + exe),
             "PION_RT_LIB": os.path.join(out_dir, "libpionrt_cli.a"),
-            "PION_CACHE_DIR": os.path.join(work, "cas_rel"),
+            "TMPDIR": sh_path(work),  # its fresh cache lives under the work directory the watchdog cleans
         })
-        for k in ("PION_TARGET", "PION_SRC", "PION_REGISTRY"):
-            e.pop(k, None)
-        run_step("pionc --release build", [pionc, "build", "--release", "-o", release, "compiler/src/core", "compiler/src/cli"],
+        run_step("pionc --release build", ["sh", sh_path(os.path.join(ROOT, "scripts", "build-pionc-release.sh")), sh_path(pionc), sh_path(release)],
                  120, cwd=ROOT, env=e)
         rc, out = capture([release, "--version", "--json"], 30)
         m = re.search(r'"version"\s*:\s*"(\d+\.\d+\.\d+)', out)

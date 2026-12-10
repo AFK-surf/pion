@@ -1,7 +1,13 @@
 #!/bin/sh
 # Install the relocatable Pion toolchain to PREFIX (default: $HOME/.pion).
 # Usage: sh scripts/install.sh [--prefix <dir>] [--no-bootstrap]
-#   PIONC=<path> installs that compiler binary instead of the newest out/pionc*.
+#   Installs the release compiler: bootstraps when out/ is missing or stale, then builds
+#   out/pionc_release[.exe] from the bootstrapped compiler with scripts/build-pionc-release.sh
+#   (the one official build of an installed or packaged pionc, so every official path has the
+#   same `cache_fp.front`). --no-bootstrap does not bootstrap from the seed: it installs an
+#   existing out/pionc_release[.exe], or builds it the same way from the newest bootstrapped
+#   out/pionc* first. PIONC=<path> installs that compiler binary as it is (the caller's choice,
+#   outside that promise).
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -41,6 +47,7 @@ case "$UNAME_S" in
   MINGW*|MSYS*|CYGWIN*) EXE_EXT=".exe" ;;
 esac
 
+# The bootstrapped compiler (a dev build): the driver of the release build.
 find_pionc() {
   if [ -n "${PIONC:-}" ]; then
     printf '%s' "$PIONC"
@@ -59,14 +66,18 @@ find_pionc() {
   return 1
 }
 
+RELEASE_BIN="$OUT_DIR/pionc_release${EXE_EXT}"
 NEED_BOOTSTRAP=0
 PIONC_BIN=""
 if ! PIONC_BIN=$(find_pionc); then
   if [ "$NO_BOOTSTRAP" -eq 1 ]; then
-    echo "FAIL: no built pionc found in $OUT_DIR and --no-bootstrap was set" >&2
-    exit 1
+    if [ ! -f "$RELEASE_BIN" ]; then
+      echo "FAIL: no built pionc found in $OUT_DIR and --no-bootstrap was set" >&2
+      exit 1
+    fi
+  else
+    NEED_BOOTSTRAP=1
   fi
-  NEED_BOOTSTRAP=1
 elif [ "$NO_BOOTSTRAP" -eq 0 ]; then
   if _cur_rev="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null)"; then
     _built_rev=""
@@ -90,68 +101,27 @@ if [ "$NEED_BOOTSTRAP" -eq 1 ]; then
     mkdir -p "$OUT_DIR"
     CC_BIN="${CC:-cc}"
     CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
-    pion_ar() {
-      if [ "$(uname -s)" = "Darwin" ]; then
-        ZERO_AR_DATE=1 ar rcs "$@"
-      else
-        ar rcsD "$@"
-      fi
-    }
-    PROF_FP_FLAGS="-fno-omit-frame-pointer"
-    if "$CC_BIN" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
-      PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
-    fi
-    if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
-      if [ "$(uname -s)" = "Linux" ]; then
-        PROF_FP_FLAGS="$PROF_FP_FLAGS -mbranch-protection=none"
-      fi
-    fi
-    if "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
-        -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o" && \
-       "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
-        -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"; then
-      rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-      pion_ar "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-      pion_ar "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
-    else
-      echo "warning: optional libpionrt_prof.a build failed; --profile will build on demand" >&2
-    fi
+    CC="$CC_BIN" sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR" --optional
     PION_SKIP_RT_TEST=1 CC="$CC_BIN" sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
   else
     sh "$ROOT_DIR/scripts/bootstrap.sh" --no-bench
     if [ "$EXE_EXT" = "" ]; then
-      CC_BIN="${CC:-cc}"
-      PROF_FP_FLAGS="-fno-omit-frame-pointer"
-      if "$CC_BIN" -mno-omit-leaf-frame-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then
-        PROF_FP_FLAGS="$PROF_FP_FLAGS -mno-omit-leaf-frame-pointer"
-      fi
-      if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
-        if [ "$(uname -s)" = "Linux" ]; then
-          PROF_FP_FLAGS="$PROF_FP_FLAGS -mbranch-protection=none"
-        fi
-      fi
-      if "$CC_BIN" -std=c11 -O2 -ffp-contract=off -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
-          -c "$ROOT_DIR/runtime/pion_rt.c" -o "$OUT_DIR/pion_rt_prof.o" && \
-         "$CC_BIN" -std=c11 -O2 -DPION_PROF=1 $PROF_FP_FLAGS -fPIC -Wall -Wextra -Werror \
-          -c "$ROOT_DIR/runtime/pion_prof.c" -o "$OUT_DIR/pion_prof.o"; then
-        rm -f "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/libpionrt_cli_prof.a"
-        if [ "$(uname -s)" = "Darwin" ]; then
-          ZERO_AR_DATE=1 ar rcs "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-          if [ -f "$OUT_DIR/pion_cli.o" ]; then
-            ZERO_AR_DATE=1 ar rcs "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
-          fi
-        else
-          ar rcsD "$OUT_DIR/libpionrt_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o"
-          if [ -f "$OUT_DIR/pion_cli.o" ]; then
-            ar rcsD "$OUT_DIR/libpionrt_cli_prof.a" "$OUT_DIR/pion_rt_prof.o" "$OUT_DIR/pion_prof.o" "$OUT_DIR/pion_cli.o"
-          fi
-        fi
-      else
-        echo "warning: optional libpionrt_prof.a build failed; --profile will build on demand" >&2
-      fi
+      sh "$ROOT_DIR/scripts/build-prof-rt.sh" --out-dir "$OUT_DIR" --optional
     fi
   fi
   PIONC_BIN=$(find_pionc)
+fi
+
+if [ -n "${PIONC:-}" ]; then
+  :  # installed as given
+elif [ "$NO_BOOTSTRAP" -eq 1 ] && [ -f "$RELEASE_BIN" ]; then
+  PIONC_BIN="$RELEASE_BIN"
+else
+  # What is installed is the release compiler, built by the one official entry from the
+  # bootstrapped one (not the dev-built out/pionc2 itself): the same objects, hence the same
+  # `cache_fp.front`, as scripts/build-release.sh and the published per-commit toolchains.
+  sh "$ROOT_DIR/scripts/build-pionc-release.sh" "$PIONC_BIN" "$RELEASE_BIN"
+  PIONC_BIN="$RELEASE_BIN"
 fi
 
 QBE_BIN="$OUT_DIR/qbe${EXE_EXT}"
@@ -179,6 +149,8 @@ cp "$RT_LIB" "$PREFIX/lib/libpionrt.a"
 if [ -s "$OUT_DIR/libpionrt_simd.a" ]; then
   cp "$OUT_DIR/libpionrt_simd.a" "$PREFIX/lib/libpionrt_simd.a"
 fi
+# Never leave an older install's profiling runtime next to this compiler.
+rm -f "$PREFIX/lib/libpionrt_prof.a"
 if [ -s "$OUT_DIR/libpionrt_prof.a" ]; then
   cp "$OUT_DIR/libpionrt_prof.a" "$PREFIX/lib/libpionrt_prof.a"
 fi
