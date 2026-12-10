@@ -482,6 +482,7 @@ fn pir_find_impl_in_tc(
   tname : String,
   m : String,
   bound_tk : String,
+  need_recv : Bool,
 ) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
   let qp = split_qual_name(tname)
   let local_tname = if qp.prefix == tc.pkg_name { qp.name } else { tname }
@@ -498,8 +499,8 @@ fn pir_find_impl_in_tc(
             if ii.target_type == local_tname || ii.target_type == tname {
               if bound_tk.length() == 0 || l_gq(tc.pkg_name, ii.trait_name) == bound_tk || l_gq(ii.pkg_name, ii.trait_name) == bound_tk {
                 match ii.methods.get(m) {
-                  Some(fi) => return Some((tc, ii, fi))
-                  None => ()
+                  Some(fi) if !need_recv || impl_fn_has_recv(ii.target_type, fi) => return Some((tc, ii, fi))
+                  _ => ()
                 }
               }
             }
@@ -519,14 +520,15 @@ fn pir_find_impl_for_method(
   raw_rt : Ty,
   m : String,
   bound_tk : String,
+  need_recv : Bool,
 ) -> Option[(TypeChecker, ImplInfo, FnInfo)] {
   let tname = ty_base_name(raw_rt)
-  match pir_find_impl_in_tc(b.tc, tname, m, bound_tk) {
+  match pir_find_impl_in_tc(b.tc, tname, m, bound_tk, need_recv) {
     Some(hit) => return Some(hit)
     None => ()
   }
   if b.g.inputs.length() > 0 && b.g.inputs[0].tc.pkg_name != b.tc.pkg_name {
-    match pir_find_impl_in_tc(b.g.inputs[0].tc, tname, m, bound_tk) {
+    match pir_find_impl_in_tc(b.g.inputs[0].tc, tname, m, bound_tk, need_recv) {
       Some(hit) => return Some(hit)
       None => ()
     }
@@ -534,7 +536,7 @@ fn pir_find_impl_for_method(
   let qp = split_qual_name(tname)
   if qp.prefix.length() > 0 && qp.prefix != b.tc.pkg_name {
     match lg_tc(b.g, qp.prefix) {
-      Some(otc) => return pir_find_impl_in_tc(otc, tname, m, bound_tk)
+      Some(otc) => return pir_find_impl_in_tc(otc, tname, m, bound_tk, need_recv)
       None => ()
     }
   }
@@ -542,7 +544,7 @@ fn pir_find_impl_for_method(
   while k < b.g.inputs.length() {
     let itc = b.g.inputs[k].tc
     if itc.pkg_name != b.tc.pkg_name {
-      match pir_find_impl_in_tc(itc, tname, m, bound_tk) {
+      match pir_find_impl_in_tc(itc, tname, m, bound_tk, need_recv) {
         Some(hit) => return Some(hit)
         None => ()
       }
@@ -563,4 +565,69 @@ fn pir_resolve_ann_ty(b : LB, ty_ann : TypeExpr) -> Ty {
       if !ty_has_error(rt) { lb_ty_of(b, rt) } else { TError }
     }
   }
+}
+
+///|
+/// A static trait method call `Q::m(args)` resolved by the checker, whose
+/// `Self` type it recorded on the path span `psp`: a type parameter lowers to
+/// its trait dictionary's method (Lean), a concrete or monomorphized `Self`
+/// to a direct call of its impl method.
+fn lb_static_trait_call(b : LB, m : String, psp : Span, raw_args : Array[Expr], sp : Span, ty : Ty) -> LExpr {
+  let st0 = match tc_expr_ty_get(b.tc, psp) {
+    Some(t) => t
+    None => TError
+  }
+  // The trait the checker picked (a same-named `self` method of another
+  // trait is not a candidate).
+  let tk = l_gq(b.pkg, lb_tc_trait_at(b.tc, sp))
+  let st = if b.type_subst.length() > 0 { subst_ty(st0, b.type_subst) } else { st0 }
+  match (st, lg_trait(b.g, tk)) {
+    (TParam(tp), Some(ti)) => {
+      let mut mi = 0
+      while mi < ti.methods.length() && ti.methods[mi].name != m {
+        mi = mi + 1
+      }
+      let tm = ti.methods[mi]
+      let tdecl = ti.decl.methods[mi]
+      let prefix = split_qual_name(tk).prefix
+      let self_sub : Map[String, Ty] = Map([])
+      self_sub.set("Self", TParam(tp))
+      let tys : Array[Ty] = []
+      let muts : Array[Bool] = []
+      let wraps : Array[Bool] = []
+      let mut k = 0
+      while k < tdecl.params.length() {
+        tys.push(subst_ty(l_gq_ty(prefix, tm.param_tys[k]), self_sub))
+        muts.push(tdecl.params[k].is_mut)
+        wraps.push(false)
+        k = k + 1
+      }
+      let args : Array[LArg] = []
+      let places : Array[LPlace] = []
+      lb_call_args(b, raw_args, tys, muts, wraps, [], "", Map([]), args, places)
+      return lb_emit_call(b, ty, CDictMethod(LDParam(tp, tk), m), args, places)
+    }
+    (TParam(_), _) | (TError, _) => ()
+    _ =>
+      match lb_impl_call(b, st, m, tk, raw_args, None, false, sp, ty) {
+        Some(r) => return r
+        None => ()
+      }
+  }
+  lb_err(b, sp, "unresolved static trait method call `" + ty_to_string(st) + "::" + m + "`", m)
+  l_unit()
+}
+
+///|
+/// The trait the checker resolved the call / method call at `sp` to
+/// (`resolved_trait_methods`, canonical), "" when none.
+fn lb_tc_trait_at(tc : TypeChecker, sp : Span) -> String {
+  if tc.resolved_trait_methods.length() == 0 {
+    return ""
+  }
+  let k = span_idx_lookup_base(tc.span_idx, sp)
+  if k < 0L {
+    return ""
+  }
+  tc.resolved_trait_methods.get(k).unwrap_or("")
 }

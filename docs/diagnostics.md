@@ -133,6 +133,38 @@ pub fn main() -> String {
 }
 ```
 
+### E_AMBIGUOUS_TRAIT_METHOD
+
+A static trait method call `T::m(...)` matches a static method `m` declared by more than one trait bound of `T` (or, for `Type::m(...)`, by more than one `impl Trait for Type`), so the callee is ambiguous. Rename one of the methods, or call it from a helper generic over a single bound.
+
+```pion before
+trait Zero {
+  fn make() -> Self
+}
+
+trait One {
+  fn make() -> Self
+}
+
+fn pick[T: Zero + One]() -> T {
+  T::make()
+}
+```
+
+```pion after
+trait Zero {
+  fn zero() -> Self
+}
+
+trait One {
+  fn one() -> Self
+}
+
+fn pick[T: Zero + One]() -> T {
+  T::zero()
+}
+```
+
 ### E_NOT_SEND
 
 A `spawn` closure captures a mutable or non-`Send` local variable, or a bare `m.lock()` is called on a `Mutex[T]` whose `T` is non-`Send` (which would let a mutable reference escape past `unlock()`), or a `with_lock` callback returns a non-`Send` value that could alias the guarded payload. Wrap shared state in `Mutex::new(...)` / `AtomicInt::new(...)`, access non-`Send` mutex payloads through `m.with_lock(fn(v) { ... })` / `m.update(fn(v) { ... })`, or transfer ownership with `move`. `Strong[T]` / `Weak[T]` handles belong to one thread: they are rejected in `spawn`, `Channel`, `Mutex` and top-level `let`, `move` or not, and in packages that use them so are closures, `dyn Trait` and generic values that may hide one, unless the closure is a known literal that captures none.

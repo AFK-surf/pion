@@ -180,6 +180,7 @@ def main : IO Unit := do
   report "prelude_shadowing" diff_cases.c_prelude_shadowing
   report "global_item_shadowing" diff_cases.c_global_item_shadowing
   report "recursive_self_field_shadowing" diff_cases.c_recursive_self_field_shadowing
+  report "static_trait_dict" diff_cases.c_static_trait_dict
 
 -- The projections and the monadic constructors retain their original kernel terms.
 example (r : diff_cases.FrameReader) : r.done = diff_cases.FrameReader.done r := rfl

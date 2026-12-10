@@ -981,6 +981,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC"
 # Track P3b: explicit single-symbol `pub use pkg::Symbol [as Alias]` re-exports across a 4-package chain (dev, --release, Wasm32, strict stubs, fmt/lint/query, negatives).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_pub_use/run_e2e.sh" "$PIONC"
+# Static (no `self`) trait methods: `T::m(...)` through bounds and `Type::m(...)` on impl targets (single package + 3-package workspace, Native + Wasm32 dev / --release, ASan/LSan, strict stubs, mut_global E_NOT_SEND).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_static_trait_methods/run_e2e.sh" "$PIONC"
 # Track P4: `Strong[T]` / `Weak[T]` deterministic weak references (every `T` representation, release points, cycles, re-entrant drops, erased generics, 3 packages; Native + Wasm32 dev / --release, ASan/LSan, incremental).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_weak_ref/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p85_ror_bitops/run_e2e.sh" "$PIONC"

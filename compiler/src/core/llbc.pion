@@ -234,9 +234,9 @@ pub struct LEnumDef {
 ///|
 pub struct LTraitMethod {
   name : String
-  /// Parameters after `self` (`Self` appears as `TParam("Self")`).
+  /// All parameters, `self` included (`Self` appears as `TParam("Self")`);
+  /// a static method (no `self`) has none of type `Self` first.
   params : Array[LParam]
-  self_mut : Bool
   ret_ty : Ty
 }
 
@@ -3884,6 +3884,7 @@ fn lb_call(b : LB, e : Expr) -> LExpr {
     lb_err(b, sp, emsg, target)
     return l_unit()
   }
+  match callee { EPath(_, m, psp) if lb_tc_trait_at(b.tc, sp) != "" => return lb_static_trait_call(b, m, psp, raw_args, sp, ty); _ => () }
   let qp = split_qual_name(target)
   match lg_find_fn(b.g, qp.prefix, qp.name) {
     Some(fi) => lb_call_user(b, "fn:" + target, qp.prefix, fi, raw_args, None, false, sp, ty)
@@ -4026,12 +4027,7 @@ fn lb_builtin_method(
         match obj {
           EMethodCall(inner, "slice", slice_args, slice_sp) if slice_args.length() == 2 => {
             let is_bytes_inner = match lb_expr_ty(b, inner) { TBytes | TImmBytes => true; _ => false }
-            let trait_sk = if b.tc.resolved_trait_methods.length() == 0 {
-              -1L
-            } else {
-              span_idx_lookup_base(b.tc.span_idx, slice_sp)
-            }
-            if is_bytes_inner && (trait_sk < 0L || !b.tc.resolved_trait_methods.contains(trait_sk)) {
+            if is_bytes_inner && lb_tc_trait_at(b.tc, slice_sp) == "" {
               let iv = lb_expr(b, inner)
               let iv2 = lb_snap_for_exprs(b, b.tc, iv, slice_args, 0)
               let svs = lb_exprs(b, slice_args)
@@ -4385,7 +4381,7 @@ fn lb_bound_trait_for(b : LB, tparam : String, m : String) -> Option[(String, Tr
           Some(ti) => {
             let mut j = 0
             while j < ti.methods.length() {
-              if ti.methods[j].name == m {
+              if ti.methods[j].name == m && trait_method_has_recv(ti, j) {
                 return Some((trs[i], ti))
               }
               j = j + 1
@@ -4396,6 +4392,23 @@ fn lb_bound_trait_for(b : LB, tparam : String, m : String) -> Option[(String, Tr
         i = i + 1
       }
       None
+    }
+    None => None
+  }
+}
+
+///|
+/// Calls the `impl Trait for Type` method `m` of the concrete (or
+/// monomorphized) `self_ty`: `recv` is the receiver of a method call, `None`
+/// for a static trait method call `Type::m(...)` / monomorphized `T::m(...)`.
+fn lb_impl_call(b : LB, self_ty : Ty, m : String, bound_tk : String, raw_args : Array[Expr], recv : Option[Expr], recv_mut : Bool, sp : Span, ty : Ty) -> Option[LExpr] {
+  match pir_find_impl_for_method(b, self_ty, m, bound_tk, recv is Some(_)) {
+    Some((itc, ii, fi)) => {
+      let gtrait = l_gq(itc.pkg_name, ii.trait_name)
+      let ikey = ii.pkg_name + "|" + gtrait + "|" + l_target_gname(lb_ty_of(b, self_ty))
+      lg_enqueue(b.g, "impl:" + ikey)
+      lg_enqueue(b.g, "trait:" + gtrait)
+      Some(lb_call_user(b, "implfn:" + ikey + "|" + m, itc.pkg_name, fi, raw_args, recv, recv_mut, sp, ty))
     }
     None => None
   }
@@ -4523,15 +4536,8 @@ fn lb_method(b : LB, e : Expr) -> LExpr {
         }
       _ => ""
     }
-    match pir_find_impl_for_method(b, raw_rt, m, bound_tk) {
-      Some((itc, ii, fi)) => {
-        let gtrait = l_gq(itc.pkg_name, ii.trait_name)
-        let gt = lb_ty_of(b, raw_rt)
-        let ikey = ii.pkg_name + "|" + gtrait + "|" + l_target_gname(gt)
-        lg_enqueue(b.g, "impl:" + ikey)
-        lg_enqueue(b.g, "trait:" + gtrait)
-        return lb_call_user(b, "implfn:" + ikey + "|" + m, itc.pkg_name, fi, raw_args, Some(obj), recv_mut, sp, ty)
-      }
+    match lb_impl_call(b, raw_rt, m, bound_tk, raw_args, Some(obj), recv_mut, sp, ty) {
+      Some(r) => return r
       None => ()
     }
   }
@@ -6665,7 +6671,9 @@ fn lg_process(g : LG, key : String) -> Unit {
             if kind == "impl" {
               lg_enqueue(g, "trait:" + gtrait)
               let mkeys : Array[String] = []
-              let mut self_ty = TError
+              // `Self` is the impl target; a static method's first parameter is not.
+              let tgt = tc_static_qual_ty(tc, ii.target_type).unwrap_or(TError)
+              let mut self_ty = l_gq_ty(defpkg, tgt)
               let mut i = 0
               while i < ii.method_names.length() {
                 let mk = "implfn:" + rest + "|" + ii.method_names[i]
@@ -6673,7 +6681,7 @@ fn lg_process(g : LG, key : String) -> Unit {
                 lg_enqueue(g, mk)
                 match ii.methods.get(ii.method_names[i]) {
                   Some(fi) =>
-                    if fi.param_tys.length() > 0 {
+                    if fi.param_tys.length() > 0 && (tgt is TError || ty_base_name(fi.param_tys[0]) == ty_base_name(tgt)) {
                       self_ty = l_gq_ty(defpkg, fi.param_tys[0])
                     }
                   None => ()
@@ -6782,7 +6790,7 @@ fn lg_process(g : LG, key : String) -> Unit {
               let tm = ti.methods[i]
               let td = ti.decl.methods[i]
               let ps : Array[LParam] = []
-              let mut j = 1
+              let mut j = 0
               while j < td.params.length() && j < tm.param_tys.length() {
                 let t = l_gq_ty(qp.prefix, tm.param_tys[j])
                 lg_note_ty(g, t)
@@ -6791,12 +6799,7 @@ fn lg_process(g : LG, key : String) -> Unit {
               }
               let rt = l_gq_ty(qp.prefix, tm.ret_ty)
               lg_note_ty(g, rt)
-              ms.push(LTraitMethod::{
-                name: tm.name,
-                params: ps,
-                self_mut: td.params.length() > 0 && td.params[0].is_mut,
-                ret_ty: rt,
-              })
+              ms.push(LTraitMethod::{ name: tm.name, params: ps, ret_ty: rt })
               i = i + 1
             }
             out.traits.push(LTraitDef::{ key: rest, pkg: qp.prefix, name: qp.name, methods: ms })
