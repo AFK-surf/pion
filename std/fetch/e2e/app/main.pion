@@ -12,6 +12,7 @@ import "http"
 import "tls"
 import "os"
 import "dial"
+import "fs"
 
 /// `FETCH_E2E_KEEP_GOING=1` records failed checks and reports them all at the
 /// end instead of stopping at the first (to see every regression at once).
@@ -868,6 +869,59 @@ fn quit_plain(w : World, port : Int) -> Unit {
   }
 }
 
+/// One step of a CLI that returns `ioerr::IoError` and mixes `?` over
+/// `std/fs`, `std/os` and `std/fetch` (FetchError's second `#into`).
+fn io_step(w : World, step : Int, dir : String, base : String) -> Result[String, ioerr::IoError] {
+  if step == 0 {
+    let _ = fs::open_read(w, dir + "/no-such-file")?
+  } else if step == 1 {
+    os::chdir(w, dir + "/no-such-dir")?
+  } else if step == 2 {
+    let _ = fetch::get(w, "http://127.0.0.1:1/")?
+  } else if step == 3 {
+    let r = fetch::request("GET", base + "/stall")
+    r.read_timeout_ms = 100
+    let _ = fetch::send(w, r)?
+  } else if step == 4 {
+    let _ = fetch::get(w, "ftp://example.com/")?
+  } else {
+    let resp = fetch::get(w, base + "/cl")?
+    return Ok(fetch::text(resp))
+  }
+  Ok("")
+}
+
+fn io_mixed(w : World, dir : String, base : String) -> Unit {
+  let want = [
+    ioerr::ErrorKind::NotFound,
+    ioerr::ErrorKind::NotFound,
+    ioerr::ErrorKind::ConnectionRefused,
+    ioerr::ErrorKind::TimedOut,
+    ioerr::ErrorKind::Other,
+  ]
+  let what = ["fs open", "os chdir", "fetch refused (cause)", "fetch read timeout (no cause)", "fetch invalid URL"]
+  let mut i = 0
+  while i < want.length() {
+    match io_step(w, i, dir, base) {
+      Ok(_) => check(false, "io_step " + what[i] + " succeeded")
+      Err(e) => {
+        check(e.kind == want[i], "io_step " + what[i] + ": " + ioerr::kind_name(e.kind) + " (" + e.message + ")")
+        if i >= 2 {
+          check(e.message.starts_with("fetch "), "the fetch text is kept whole: " + e.message)
+        }
+        if i == 2 {
+          check(e.code != 0, "the cause's OS code: " + e.code.to_string())
+        }
+      }
+    }
+    i = i + 1
+  }
+  match io_step(w, 5, dir, base) {
+    Ok(t) => check(t == "hello-cl", "io_step ok: " + t)
+    Err(e) => check(false, "io_step ok: " + e.message)
+  }
+}
+
 fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let piece = filler(65536)
   let l1 = tcp_listen(w, "127.0.0.1", 0)
@@ -911,6 +965,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     streaming(w, base, dir)
     binary_bodies(w, base, dir)
     secrets_stay_hidden(w, base)
+    io_mixed(w, dir, base)
     if tls_port > 0 {
       https_cases(w, tls_port, dir)
       let _ = fetch::send(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/quit"))
