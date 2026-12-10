@@ -24,6 +24,11 @@
 #include <unistd.h>
 
 #if !TARGET_OS_IPHONE
+/* The one symbol whose type does not come from a public SDK header: the macOS
+ * SDK exports SecIdentityCreate (Security.framework's .tbd lists it) but no
+ * public header declares it. The signature is the one in Apple's open-source
+ * Security project (SecIdentityPriv.h), unchanged since macOS 10.x; the
+ * runtime table below takes its type from this declaration. */
 extern SecIdentityRef SecIdentityCreate(
     CFAllocatorRef allocator,
     SecCertificateRef certificate,
