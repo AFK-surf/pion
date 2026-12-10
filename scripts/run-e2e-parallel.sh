@@ -94,7 +94,7 @@ def run(idx_cmd):
     with open(log_path, "wb") as log:
         with proc_lock:
             if stopping.is_set():
-                return (cmd, 130, 0.0)
+                return (cmd, 130, 0.0, 0.0)
             child_env = dict(os.environ)
             child_env["PION_BG_INHERIT_PG"] = "1"
             p = subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.DEVNULL,
@@ -102,7 +102,16 @@ def run(idx_cmd):
                                  env=child_env,
                                  start_new_session=True)
             procs.add(p)
-        rc = p.wait()
+        cpu = 0.0
+        if hasattr(os, "wait4"):
+            # wait4 also gives the CPU time (user + sys) of the command and every
+            # descendant it waited for: the work a shard has to fit on its cores.
+            _, status, ru = os.wait4(p.pid, 0)
+            rc = os.waitstatus_to_exitcode(status)
+            p.returncode = rc
+            cpu = ru.ru_utime + ru.ru_stime
+        else:
+            rc = p.wait()
         # Reap any straggling descendants (incl. reparented grandchildren) still
         # left in the isolated session after the leader exits.
         if pg_alive(p.pid):
@@ -126,14 +135,14 @@ def run(idx_cmd):
         with proc_lock:
             procs.discard(p)
     if stopping.is_set():
-        return (cmd, rc, time.time() - t0)  # interrupted: kill_all reports and exits
+        return (cmd, rc, time.time() - t0, cpu)  # interrupted: kill_all reports and exits
     dt = time.time() - t0
     with open(log_path, "rb") as f:
         text = f.read().decode("utf-8", "replace")
     os.unlink(log_path)
     with out_lock:
         if rc == 0:
-            print("[PASS] %s (%.1fs)" % (name_of(cmd), dt), flush=True)
+            print("[PASS] %s (%.1fs, cpu %.1fs)" % (name_of(cmd), dt, cpu), flush=True)
             if verbose:
                 sys.stdout.write(text)
             else:
@@ -141,10 +150,10 @@ def run(idx_cmd):
                     if line.startswith("[SUMMARY] "):
                         print("  " + line, flush=True)
         else:
-            print("[FAIL] %s (exit %d, %.1fs)\n--- command: %s\n--- log:" % (name_of(cmd), rc, dt, cmd), flush=True)
+            print("[FAIL] %s (exit %d, %.1fs, cpu %.1fs)\n--- command: %s\n--- log:" % (name_of(cmd), rc, dt, cpu, cmd), flush=True)
             sys.stdout.write(text)
             print("--- end of %s" % name_of(cmd), flush=True)
-    return (cmd, rc, dt)
+    return (cmd, rc, dt, cpu)
 
 def pg_alive(pid):
     # Probe the process group, not p.poll(): the worker thread blocked in
@@ -189,9 +198,10 @@ with ThreadPoolExecutor(max_workers=jobs) as pool:
     results = list(pool.map(run, enumerate(cmds)))
 os.rmdir(log_dir)
 failed = [r for r in results if r[1] != 0]
-print("run-e2e-parallel: %d passed, %d failed, wall %.1fs (serial sum %.1fs)" % (
-    len(results) - len(failed), len(failed), time.time() - t0, sum(r[2] for r in results)), flush=True)
-for cmd, rc, _ in failed:
+print("run-e2e-parallel: %d passed, %d failed, wall %.1fs (serial sum %.1fs, cpu sum %.1fs)" % (
+    len(results) - len(failed), len(failed), time.time() - t0, sum(r[2] for r in results),
+    sum(r[3] for r in results)), flush=True)
+for cmd, rc, _, _ in failed:
     print("FAIL: %s (exit %d)" % (name_of(cmd), rc), file=sys.stderr)
 sys.exit(1 if failed else 0)
 ' "$JOBS" "$SHARD"
