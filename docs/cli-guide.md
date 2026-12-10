@@ -45,7 +45,7 @@ Two registry packages cover argument parsing:
 |---|---|---|
 | Model | declarative, after Rust `clap`: `Command`, typed `Flag` / `Opt[T]` / `Multi[T]` | a lexer, after Rust `lexopt`: `next()` hands out one option or value at a time |
 | You get | generated `--help` / `--version`, usage errors with exit code 2, environment fallback (`.env("NAME")`), subcommands, shell completion | exactly the parsing; usage text, fallbacks and checks are your code |
-| Same program ([cli_rosetta](../benchmarks/cli_rosetta), Linux x86_64, stripped) | 166 lines, 277.2 KB | 174 lines, 223.8 KB (hand-written parser: 187 lines, 215.6 KB) |
+| Same program ([cli_rosetta](../benchmarks/cli_rosetta), Linux x86_64, stripped) | 230 lines, 281.3 KB | 243 lines, 227.9 KB (hand-written parser: 256 lines, 219.7 KB) |
 
 Use `cli` when the tool has more than a couple of options, needs help text, completion or environment fallbacks.
 Use `cli_lex` when size matters more than generated help, or the command line is small and fixed.
