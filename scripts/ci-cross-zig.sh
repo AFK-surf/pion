@@ -4,16 +4,19 @@
 # it on a Linux host (SPEC.md §6.1): the host-arch `-gnu.2.28` and `-musl`
 # executables are built, checked and run, and their float output is compared
 # with the native build. Only the Linux parts of Zig's libc tree are unpacked.
-# CI splits the cold Zig work so that no job pays it all:
-#   --prepare <dir> [--warm-linux]  (Linux bootstrap jobs) builds
-#     tests/e2e/cross_toolchain/app for this host's Windows target (amd64_win
-#     on x86_64, arm64_win on ARM64) into <dir> for the Windows jobs to run
-#     (tests/e2e/cross_toolchain/run_windows_artifacts.sh); with --warm-linux
-#     it also builds, in the same parallel build, every libc the E2E needs on
-#     this host (glibc floors, musl, the other Linux architecture) into Zig's
-#     global cache, for an E2E run right after it in the same job;
-#   default runs the E2E (Linux x86_64 E2E shard 1; Linux ARM64 bootstrap
-#     after --prepare --warm-linux).
+# Zig's own cache ($ZIG_GLOBAL_CACHE_DIR: the musl / MinGW / compiler-rt
+# libraries it builds) keys its inputs on inode numbers, so a copy restored by
+# actions/cache always misses, even at the same path with the same mtimes.
+# CI therefore caches only $PION_CI_ZIG_DIR (the unpacked distribution) and
+# keeps Zig's cache beside it ($PION_CI_ZIG_DIR-global), rebuilt in each job.
+#   default runs the E2E (Linux x86_64 E2E shard 1; Linux ARM64 bootstrap).
+#   --prepare <dir> [--warm-linux] builds tests/e2e/cross_toolchain/app for
+#     this host's Windows target (amd64_win on x86_64, arm64_win on ARM64)
+#     into <dir> for tests/e2e/cross_toolchain/run_windows_artifacts.sh on a
+#     Windows host; with --warm-linux it also builds, in the same parallel
+#     build, every libc the E2E needs on this host into Zig's cache. Not wired
+#     into CI for now: a cold MinGW build is ~40 s (up to ~95 s on a slow
+#     runner) of a critical-path job.
 # usage: sh scripts/ci-cross-zig.sh [--prepare <dir>] <pionc>
 set -eu
 
@@ -70,7 +73,7 @@ PYEOF
   mv "$DIR.tmp" "$DIR"
   rm -f "$WHEEL"
 fi
-export ZIG_GLOBAL_CACHE_DIR="$CACHE/global"
+export ZIG_GLOBAL_CACHE_DIR="${CACHE%/}-global"
 mkdir -p "$ZIG_GLOBAL_CACHE_DIR"
 T1=$(date +%s)
 echo "zig $("$ZIG" version) ready in $((T1 - T0))s"
