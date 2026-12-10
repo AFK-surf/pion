@@ -32,10 +32,8 @@ cas_counts() {
 }
 G="git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c init.defaultBranch=main"
 
+# std/tls builds everywhere without OpenSSL headers (Linux loads libssl at run time).
 HAVE_TLS=1
-if [ "$(uname -s)" = "Linux" ] && ! { [ -f /usr/include/openssl/ssl.h ] || pkg-config --exists openssl 2>/dev/null; }; then
-  HAVE_TLS=0
-fi
 
 # --- 1) os + proc from the out/ layout, offline, fresh cache, no pion.lock ----
 APP="$W/app"

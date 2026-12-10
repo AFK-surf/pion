@@ -12,7 +12,9 @@
 #     `build-runtime.sh --print-flags --target`, and on a Linux host runs the
 #     host-arch glibc-floor and musl executables: their output equals the
 #     native build's, and on the p92 float program it differs only in libm
-#     (transcendental) results.
+#     (transcendental) results; and builds the std/tls probe (std/fetch) for
+#     both, checks NEEDED, and runs an https:// request / the static-musl
+#     TLS-unsupported error against a local server.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -414,5 +416,100 @@ PYEOF
     echo "[PASS] $HOST_TARGET-gnu.2.28 / -musl run; float output == native ($(wc -l < "$TMP_DIR/math_native.out" | tr -d ' ') lines) except libm results: glibc 2.28 [$GLIBC_DIFF], musl [$MUSL_DIFF]"
     ;;
   *) echo "[SKIP] host $HOST_TARGET cannot run the Linux artifacts" ;;
+esac
+# 4e. std/tls + std/fetch cross builds: no OpenSSL headers or libraries are
+#     needed (zig sees only its own headers), the glibc-floor build NEEDs only
+#     glibc's libraries and completes an https:// request on this (newer)
+#     system by loading its libssl at run time; the static musl build serves
+#     http:// and fails https:// with the "statically linked" error.
+case "$HOST_TARGET" in
+  amd64_sysv|arm64)
+    T4E0=$(date +%s)
+    # std/fetch honours the proxy environment, loopback included: clear it.
+    unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+    PROBE="$ROOT_DIR/std/tls/e2e/probe"
+    "$PIONC" build --target "$HOST_TARGET-gnu.2.28" -o "$TMP_DIR/tls-gnu" "$PROBE" ||
+      fail "std/fetch probe: $HOST_TARGET-gnu.2.28 build"
+    "$PIONC" build --target "$HOST_TARGET-musl" -o "$TMP_DIR/tls-musl" "$PROBE" ||
+      fail "std/fetch probe: $HOST_TARGET-musl build"
+    python3 - "$TMP_DIR/tls-gnu" "$TMP_DIR/tls-musl" <<'PYEOF' || fail "std/fetch probe NEEDED entries"
+import struct, sys
+def needed(path):
+    b = open(path, "rb").read()
+    shoff = struct.unpack_from("<Q", b, 40)[0]
+    shentsize, shnum = struct.unpack_from("<HH", b, 58)
+    secs = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize) for i in range(shnum)]
+    out = []
+    for s in secs:
+        if s[1] != 6:  # SHT_DYNAMIC
+            continue
+        strtab = secs[s[6]]
+        for off in range(s[4], s[4] + s[5], 16):
+            tag, val = struct.unpack_from("<qQ", b, off)
+            if tag == 0:
+                break
+            if tag == 1:  # DT_NEEDED
+                o = strtab[4] + val
+                out.append(b[o:b.index(b"\0", o)].decode())
+    return out
+gnu = needed(sys.argv[1])
+ok = ("libc.so.", "libm.so.", "libdl.so.", "libpthread.so.", "librt.so.", "ld-linux")
+assert gnu and all(n.startswith(ok) for n in gnu), gnu
+assert needed(sys.argv[2]) == [], "musl build is not static"
+print("gnu.2.28 NEEDED: " + " ".join(gnu))
+PYEOF
+    cat > "$TMP_DIR/tls_req.cnf" <<'CNFEOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ext
+prompt = no
+
+[dn]
+CN = localhost
+
+[v3_ext]
+subjectAltName = DNS:localhost
+CNFEOF
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+      -config "$TMP_DIR/tls_req.cnf" -keyout "$TMP_DIR/tls_key.pem" -out "$TMP_DIR/tls_cert.pem" 2>/dev/null
+    cat > "$TMP_DIR/tls_srv.py" <<'PYEOF'
+import http.server, ssl, sys, threading
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "8")
+        self.end_headers()
+        self.wfile.write(b"plain-ok")
+    def log_message(self, *a):
+        pass
+class S(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        pass
+plain = S(("127.0.0.1", 0), H)
+tls = S(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[1], sys.argv[2])
+tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
+threading.Thread(target=tls.serve_forever, daemon=True).start()
+print(plain.server_address[1], tls.server_address[1], flush=True)
+plain.serve_forever()
+PYEOF
+    # The ports arrive through a FIFO the shell opens before Python starts: a
+    # server that dies early closes it and `read` sees EOF.
+    mkfifo "$TMP_DIR/tls_ports"
+    python3 -I "$TMP_DIR/tls_srv.py" "$TMP_DIR/tls_cert.pem" "$TMP_DIR/tls_key.pem" > "$TMP_DIR/tls_ports" &
+    TLS_SRV=$!
+    trap 'kill "$TLS_SRV" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
+    HP="" TP=""
+    read HP TP < "$TMP_DIR/tls_ports" || true
+    [ -n "$TP" ] || fail "std/fetch probe: test server reported no ports"
+    SSL_CERT_FILE="$TMP_DIR/tls_cert.pem" "$TMP_DIR/tls-gnu" fetch "https://localhost:$TP/" ||
+      fail "$HOST_TARGET-gnu.2.28 https:// request"
+    "$TMP_DIR/tls-gnu" fetch "http://127.0.0.1:$HP/" || fail "$HOST_TARGET-gnu.2.28 http:// request"
+    "$TMP_DIR/tls-musl" unavailable "$HP" "$TMP_DIR/tls_cert.pem" "$TMP_DIR/tls_key.pem" "statically linked" ||
+      fail "$HOST_TARGET-musl TLS-unsupported error"
+    kill "$TLS_SRV" 2>/dev/null || true
+    echo "[PASS] std/fetch over std/tls: $HOST_TARGET-gnu.2.28 builds without OpenSSL, NEEDs glibc only, https:// 200 via run-time libssl; $HOST_TARGET-musl static: http:// 200, https:// unsupported ($(( $(date +%s) - T4E0 ))s)"
+    ;;
 esac
 echo "[SUMMARY] cross_toolchain: all sections PASS"

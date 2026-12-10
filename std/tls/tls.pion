@@ -20,8 +20,11 @@
 ///|   - Windows: Windows `Schannel` (`secur32` + `crypt32` + `ws2_32`, TLS
 ///|     1.2/1.3, Windows root certificate store, `SSL_CERT_FILE` exclusive root
 ///|     engine for tests/custom CAs).
-///|   - Linux: system OpenSSL (`libssl` + `libcrypto`, TLS 1.2/1.3, default
-///|     verify paths honouring `SSL_CERT_FILE` / `SSL_CERT_DIR`).
+///|   - Linux: system OpenSSL 1.1.1 / 3.x / 4.x (TLS 1.2/1.3, default verify
+///|     paths honouring `SSL_CERT_FILE` / `SSL_CERT_DIR`), `dlopen`ed on the
+///|     first TLS call and never linked: building needs no OpenSSL headers or
+///|     libraries, and a host without it fails TLS calls with
+///|     `TLS unavailable: ...` while plain TCP / `http://` keep working.
 ///|
 ///| Certificate verification checks the host name (or IP address) against the
 ///| certificate and enforces TLS 1.2 minimum. `tls_connect` supports full DNS
@@ -275,8 +278,11 @@ pub fn tls_android_set_jvm(vm : Ptr) -> Unit {
   c_tls_android_set_vm(vm)
 }
 
-/// True for a dotted IPv4 literal such as `127.0.0.1` (no SNI is sent for it,
-/// and it is verified as an IP address rather than a DNS name).
+/// True for four dot-separated decimal numbers `0..255`, such as `127.0.0.1`
+/// (leading zeros are accepted here: `127.000.000.001` is true). Connections
+/// are stricter: `tls_connect*` / `tls_wrap_fd` verify a host as an IPv4
+/// address only in the canonical form without leading zeros and refuse the
+/// other numeric spellings as ambiguous.
 pub fn is_ipv4_literal(host : String) -> Bool {
   if host.length() == 0 {
     return false
@@ -309,6 +315,225 @@ pub fn is_ipv4_literal(host : String) -> Bool {
   true
 }
 
+/// The canonical dotted-quad IPv4 form of `h[start..end)` that every
+/// backend's `inet_pton` accepts: four decimal octets `0..255`, no leading
+/// zeros. Index loop, no allocation.
+fn is_canonical_ipv4_at(h : String, start : Int, end : Int) -> Bool {
+  let mut dots = 0
+  let mut octet = 0
+  let mut digits = 0
+  let mut i = start
+  while i < end {
+    let c = h.code_unit_at(i)
+    if c == 46 {
+      if digits == 0 {
+        return false
+      }
+      dots = dots + 1
+      octet = 0
+      digits = 0
+    } else if c >= 48 && c <= 57 {
+      if digits == 1 && octet == 0 {
+        return false
+      }
+      octet = octet * 10 + (c - 48)
+      digits = digits + 1
+      if octet > 255 {
+        return false
+      }
+    } else {
+      return false
+    }
+    i = i + 1
+  }
+  dots == 3 && digits > 0
+}
+
+fn is_hex_digit(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || ((c | 32) >= 97 && (c | 32) <= 102)
+}
+
+/// A bare IPv6 address: up to eight groups of 1..4 hex digits separated by
+/// `:`, at most one `::`, optionally ending in a canonical dotted-quad IPv4
+/// address worth two groups. No brackets, zone id (`%...`) or port. A
+/// stricter syntax than `inet_pton(AF_INET6)` on glibc, Darwin and Bionic, so
+/// every backend reads what passes here as an IP address. Index loop, no
+/// allocation.
+fn is_ipv6_literal(h : String) -> Bool {
+  let n = h.length()
+  let mut i = 0
+  let mut groups = 0
+  let mut gap = false
+  if n >= 2 && h.code_unit_at(0) == 58 && h.code_unit_at(1) == 58 {
+    gap = true
+    i = 2
+    if n == 2 {
+      return true
+    }
+  }
+  while i < n {
+    let start = i
+    while i < n && is_hex_digit(h.code_unit_at(i)) {
+      i = i + 1
+    }
+    if i < n && h.code_unit_at(i) == 46 {
+      // Embedded IPv4: the rest of the string, worth two groups.
+      if !is_canonical_ipv4_at(h, start, n) {
+        return false
+      }
+      groups = groups + 2
+      i = n
+      break
+    }
+    let digits = i - start
+    if digits == 0 || digits > 4 {
+      return false
+    }
+    groups = groups + 1
+    if i == n {
+      break
+    }
+    if h.code_unit_at(i) != 58 {
+      return false
+    }
+    i = i + 1
+    if i < n && h.code_unit_at(i) == 58 {
+      if gap {
+        return false
+      }
+      gap = true
+      i = i + 1
+      if i == n {
+        break
+      }
+    } else if i == n {
+      return false
+    }
+  }
+  if gap {
+    groups <= 7
+  } else {
+    groups == 8
+  }
+}
+
+/// A numeric-address candidate: every label (ignoring one trailing dot) is,
+/// after one optional leading `-`, decimal digits or `0x` / `0X` followed by
+/// zero or more hex digits. A resolver (`getaddrinfo` / `inet_aton`) may
+/// connect such a name to an IP address (`127.1`, `2130706433`, `0x7f.1`,
+/// `0177.0.0.1`, Darwin's `0x.0.0.1`) while TLS would verify it as a DNS
+/// name. `cache.42` is not one: its first label is not numeric.
+fn is_numeric_host(h : String) -> Bool {
+  let mut end = h.length()
+  if end > 0 && h.code_unit_at(end - 1) == 46 {
+    end = end - 1
+  }
+  let mut start = 0
+  while start < end {
+    let mut i = start
+    let mut hex = false
+    if h.code_unit_at(i) == 45 {
+      i = i + 1
+    }
+    if end - i >= 2 && h.code_unit_at(i) == 48 && (h.code_unit_at(i + 1) | 32) == 120 {
+      hex = true
+      i = i + 2
+    } else if i < end && h.code_unit_at(i) == 46 {
+      return false
+    }
+    while i < end && h.code_unit_at(i) != 46 {
+      let c = h.code_unit_at(i)
+      if !(c >= 48 && c <= 57) && !(hex && is_hex_digit(c)) {
+        return false
+      }
+      i = i + 1
+    }
+    start = i + 1
+  }
+  end > 0
+}
+
+/// The reference identity TLS checks the peer against, validated once for
+/// every backend before any connection or handshake. Which kind of identity
+/// is checked is decided here and in the backends' `inet_pton`, never by the
+/// TLS library: only a string that passes the IP syntax below is verified
+/// against IP SANs (OpenSSL: `X509_VERIFY_PARAM_set1_ip_asc`); everything
+/// else is verified as a DNS name through a DNS-only interface (OpenSSL:
+/// `X509_VERIFY_PARAM_set1_host`; `SSL_set1_host`, which lets OpenSSL guess,
+/// is never called), so what an OpenSSL version's own address parser would
+/// accept does not matter. The rules:
+/// - empty: refused (allowed only for `tls_wrap_fd` without verification);
+/// - a NUL, control character, space or DEL: refused (the backends receive a
+///   C string, which would end at a NUL);
+/// - with `:`: must be a bare IPv6 address in a stricter syntax than any
+///   backend's `inet_pton` (so every backend reads what passes as an IP
+///   address); brackets, zone ids and ports are refused;
+/// - otherwise its ASCII characters must be letters, digits, `.`, `-` or `_`
+///   (bytes above 0x7f pass unchanged);
+/// - a numeric-address candidate (see `is_numeric_host`) must be canonical
+///   dotted-quad IPv4: anything else numeric may be connected to an IP
+///   address by the resolver while it would be verified as a DNS name;
+/// - what remains is verified as a DNS name (`localhost`, `cache.42`,
+///   `0x7f.example`, `my-host.internal`, `_dmarc.example.com`).
+fn check_host(host : String, allow_empty : Bool) -> Result[Unit, String] {
+  let n = host.length()
+  if n == 0 {
+    if allow_empty {
+      return Ok(())
+    }
+    return Err("empty host name: verifying the peer needs the name it should have")
+  }
+  let mut colon = false
+  let mut bad = -1
+  let mut i = 0
+  while i < n {
+    let c = host.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return Err("host name contains a NUL, control character or space")
+    }
+    if c == 58 {
+      colon = true
+    } else if bad < 0 && c < 128 && !(c >= 48 && c <= 57) && !((c | 32) >= 97 && (c | 32) <= 122) &&
+    c != 46 && c != 45 && c != 95 {
+      bad = i
+    }
+    i = i + 1
+  }
+  if colon {
+    if is_ipv6_literal(host) {
+      return Ok(())
+    }
+    return Err(
+      "unsupported IPv6 host `" + host + "`: give the bare address (no brackets, zone id or port)",
+    )
+  }
+  if bad >= 0 {
+    return Err(
+      "host name contains `" + host.slice(bad, bad + 1) +
+      "`: ASCII in a host name is limited to letters, digits, `.`, `-` and `_`",
+    )
+  }
+  if is_numeric_host(host) && !is_canonical_ipv4_at(host, 0, n) {
+    return Err(
+      "ambiguous numeric host name `" + host +
+      "`: use a canonical IPv4 address (four decimal octets, no leading zeros) or a DNS name",
+    )
+  }
+  Ok(())
+}
+
+/// True when `s` contains a NUL, which would end the C string a backend gets.
+fn has_nul(s : String) -> Bool {
+  let mut i = 0
+  while i < s.length() {
+    if s.code_unit_at(i) == 0 {
+      return true
+    }
+    i = i + 1
+  }
+  false
+}
+
 /// Connects to `host:port` over TCP (full DNS + IPv4/IPv6 resolution) and
 /// completes a TLS 1.2/1.3 handshake with SNI, optional connect/read/write
 /// timeouts, and optional ALPN protocol negotiation (`cfg`).
@@ -319,6 +544,7 @@ pub fn tls_connect_with(
   cfg : TlsConfig,
 ) -> Result[TlsConn, String] {
   let _ = w
+  check_host(host, false)?
   let alpn_csv = encode_alpn_csv(cfg.alpn)?
   let out_fd = ptr_alloc(8L)
   ptr_write_i32(out_fd, 0L, -1)
@@ -410,6 +636,7 @@ pub fn tls_wrap_fd(
   verify_cert : Bool,
 ) -> Result[TlsConn, String] {
   let _ = w
+  check_host(host, !verify_cert)?
   let err_buf = ptr_alloc(512L)
   ptr_write_i32(err_buf, 0L, 0)
   let vflag = if verify_cert { 1 } else { 0 }
@@ -898,6 +1125,15 @@ fn check_listen_args(port : Int, cert_pem : String, key_pem : String) -> Result[
   Ok(())
 }
 
+/// The backends get C strings: a NUL would cut the bind address or a path
+/// short, so it is refused before anything is allocated.
+fn check_listen_strings(host : String, cert_pem : String, key_pem : String) -> Result[Unit, String] {
+  if has_nul(host) || has_nul(cert_pem) || has_nul(key_pem) {
+    return Err("listen address or certificate / key path contains a NUL")
+  }
+  Ok(())
+}
+
 /// Listens on `host:port` (`""` = any address, port 0 = ephemeral) as a TLS
 /// 1.2/1.3 server presenting the PEM certificate chain `cert_pem` with the PEM
 /// private key `key_pem` and advertising optional ALPN protocols `alpn`.
@@ -911,6 +1147,7 @@ pub fn tls_listen_with_alpn(
 ) -> Result[TlsListener, String] {
   let _ = w
   check_listen_args(port, cert_pem, key_pem)?
+  check_listen_strings(host, cert_pem, key_pem)?
   let alpn_csv = encode_alpn_csv(alpn)?
   let out_fd = ptr_alloc(8L)
   let out_port = ptr_alloc(8L)

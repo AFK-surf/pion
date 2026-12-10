@@ -59,6 +59,7 @@ LINK_TEST_PID=""
 FP_ASM_PID=""
 CORE_PID=""
 TLS_PID=""
+TLS_VERIFY_PID=""
 OS_PID=""
 STD_REST_PID=""
 FETCH_PID=""
@@ -74,6 +75,7 @@ dump_active_bg_logs() {
     "link_test:$LINK_TEST_PID:$TMP_DIR/p_link_test_section.log" \
     "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
     "tls:$TLS_PID:$TMP_DIR/tls.log" \
+    "tls_verify:$TLS_VERIFY_PID:$TMP_DIR/tls_verify.log" \
     "os:$OS_PID:$TMP_DIR/os.log" \
     "std_rest:$STD_REST_PID:$TMP_DIR/std_rest.log" \
     "fetch:$FETCH_PID:$TMP_DIR/fetch.log" \
@@ -101,7 +103,7 @@ cleanup() {
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$STD_REST_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$TLS_VERIFY_PID" "$OS_PID" "$STD_REST_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -520,6 +522,7 @@ for label, fname in (
     ("link_test", "p_link_test_section.log"),
     ("core_test", "core_test.log"),
     ("tls", "tls.log"),
+    ("tls_verify", "tls_verify.log"),
     ("msvc_cstub", "msvc_cstub.log"),
     ("msvc_build1_trace", "win_msvc_cstub_1.trace"),
     ("p144_0", "p144_0.log"),
@@ -562,6 +565,11 @@ if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; the
   bg_start "$TMP_DIR/tls.log" env PION_CACHE_DIR="$TMP_DIR/cas_tls" \
     sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC"
   TLS_PID="$BG_PID"
+  # Certificate verification (untrusted, wrong host, expired) beside the client
+  # e2e, not after it: that one is the longest background task.
+  bg_start "$TMP_DIR/tls_verify.log" env PION_CACHE_DIR="$TMP_DIR/cas_tls_verify" \
+    sh "$ROOT_DIR/std/tls/e2e/run_verify_e2e.sh" "$PIONC"
+  TLS_VERIFY_PID="$BG_PID"
 fi
 # std/os + std/proc inherit mode: UTF-16 argv/env, binary stdin, ConPTY isatty,
 # console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio; then the
@@ -1504,6 +1512,10 @@ if command -v python3 >/dev/null 2>&1; then
   P144_0_PID="$BG_PID"
   bg_start "$TMP_DIR/p144_1.log" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
   P144_1_PID="$BG_PID"
+fi
+if [ -n "$TLS_VERIFY_PID" ]; then
+  bg_finish "std/tls verify e2e" "$TLS_VERIFY_PID" "$TMP_DIR/tls_verify.log"
+  TLS_VERIFY_PID=""
 fi
 if [ -n "$TLS_PID" ]; then
   bg_finish "std/tls e2e" "$TLS_PID" "$TMP_DIR/tls.log"

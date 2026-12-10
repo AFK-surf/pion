@@ -169,7 +169,9 @@ if [ "${1:-}" = "--group" ]; then
       printf '%s' "$TLS_JSON" | grep -q '"ok":true'
       printf '%s' "$TLS_JSON" | grep -q '"failed":0'
       PATH="$ORIG_PATH" sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC"
-      echo "[SUMMARY] tls_client (std/tls unit + e2e): OK"
+      PATH="$ORIG_PATH" sh "$ROOT_DIR/std/tls/e2e/run_verify_e2e.sh" "$PIONC"
+      PATH="$ORIG_PATH" sh "$ROOT_DIR/std/tls/e2e/run_loader_e2e.sh" "$PIONC"
+      echo "[SUMMARY] tls_client (std/tls unit + e2e + certificate verification + OpenSSL loader): OK"
       ;;
     fetch)
       FETCH_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/fetch")"
@@ -765,7 +767,9 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cross_toolchain/run_e2e.sh" "$PIONC"
 E2E
 STATION_LIB_PATH="${LIBRARY_PATH:-}"
-if [ -f /usr/include/openssl/ssl.h ] || pkg-config --exists openssl 2>/dev/null; then
+# std/tls loads the system libssl at run time (no headers or -dev package needed to
+# build); the e2e handshakes need the openssl CLI (throw-away certificates) and python3.
+if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   printf '%s\n' 'sh "$ROOT_DIR/scripts/test-linux.sh" --group tls_client' >> "$E2E_CMDS"
   printf '%s\n' 'sh "$ROOT_DIR/scripts/test-linux.sh" --group https_server' >> "$E2E_CMDS"
   printf '%s\n' 'sh "$ROOT_DIR/scripts/test-linux.sh" --group fetch' >> "$E2E_CMDS"
@@ -781,7 +785,7 @@ if [ -f /usr/include/openssl/ssl.h ] || pkg-config --exists openssl 2>/dev/null;
     echo "NOTE: libsqlite3 or the sqlite3 CLI not found; skipping examples/pion_station tests and e2e"
   fi
 else
-  echo "NOTE: OpenSSL development files not found; skipping std/tls + examples/https_server tests and client/server e2e handshakes"
+  echo "NOTE: openssl CLI or python3 not found; skipping std/tls + examples/https_server tests and client/server e2e handshakes"
 fi
 if [ "${PION_SKIP_WASM_PLUGIN_JS_E2E:-0}" != "1" ]; then
   printf '%s\n' 'PATH="$ORIG_PATH" sh "$ROOT_DIR/examples/wasm_plugin/run_e2e.sh" --js-only "$PIONC"' >> "$E2E_CMDS"

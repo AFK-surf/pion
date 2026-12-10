@@ -1,0 +1,327 @@
+///| Small std/tls client for `run_verify_e2e.sh` (every platform) and
+///| `run_loader_e2e.sh` (Linux: how the system OpenSSL is loaded).
+///|
+///|   tls_probe reject <host> <port> untrusted|hostname|ip|expired
+///|                                     verified tls_connect must fail, for that
+///|                                     reason (see `reason_markers`)
+///|   tls_probe accept <host> <port>    verified tls_connect must succeed
+///|   tls_probe refused <host> <port> <message prefix>
+///|                                     tls_connect must refuse the host name
+///|                                     itself (before connecting)
+///|   tls_probe accept-wrap <host> <port> [apple-may-reject]
+///|                                     tcp_connect 127.0.0.1 + verified
+///|                                     tls_wrap_fd as `host` must succeed
+///|                                     (with `apple-may-reject`, Apple's
+///|                                     SecTrust may also reject it as a name
+///|                                     mismatch, as observed for `cache.42`)
+///|   tls_probe loaded                  tls_version names a loaded backend
+///|   tls_probe fetch <url>             fetch::get must answer 200
+///|   tls_probe unavailable <http_port> <cert.pem> <key.pem> <expect>...
+///|       Without a usable OpenSSL: 8 threads racing the first TLS call all get
+///|       the same `TLS unavailable: ...` error, which contains every <expect>;
+///|       tls_connect, tls_wrap_fd (fd left open and still usable), tls_listen
+///|       and https:// fetch fail with it, tls_version says unavailable, and
+///|       http:// fetch from the server on <http_port> still answers 200.
+
+import "tls"
+import "fetch"
+
+fn parse_port(s : String) -> Int {
+  if s.length() == 0 || s.length() > 5 {
+    return 0
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  v
+}
+
+/// How each backend names a certificate rejected for `reason`: OpenSSL's
+/// X509_V_ERR number (18/19/20/21 untrusted, 62 hostname, 64 IP, 10 expired), Apple
+/// SecTrust's message, Schannel's policy status (CERT_E_UNTRUSTEDROOT,
+/// CERT_E_CN_NO_MATCH, CERT_E_EXPIRED). A rejection for any other reason fails
+/// the probe, so a check that is switched off cannot hide behind another one.
+fn reason_markers(reason : String) -> Array[String] {
+  let v = tls::tls_version()
+  if v.starts_with("Apple") {
+    if reason == "untrusted" {
+      return ["is not trusted"]
+    }
+    if reason == "hostname" || reason == "ip" {
+      return ["does not match"]
+    }
+    if reason == "expired" {
+      return ["is expired"]
+    }
+  } else if v.starts_with("Windows Schannel") {
+    if reason == "untrusted" {
+      return ["policy error 0x800b0109"]
+    }
+    if reason == "hostname" || reason == "ip" {
+      return ["policy error 0x800b010f"]
+    }
+    if reason == "expired" {
+      return ["policy error 0x800b0101"]
+    }
+  } else {
+    if reason == "untrusted" {
+      return [
+        "certificate verify error 18:", "certificate verify error 19:", "certificate verify error 20:",
+        "certificate verify error 21:",
+      ]
+    }
+    if reason == "hostname" {
+      return ["certificate verify error 62:"]
+    }
+    if reason == "ip" {
+      return ["certificate verify error 64:"]
+    }
+    if reason == "expired" {
+      return ["certificate verify error 10:"]
+    }
+  }
+  []
+}
+
+fn want_unavailable(what : String, msg : String, expects : Array[String]) -> Result[Unit, String] {
+  if !msg.starts_with("TLS unavailable: ") {
+    return Err(what + ": not a TLS-unavailable error: " + msg)
+  }
+  let mut i = 0
+  while i < expects.length() {
+    if !msg.contains(expects[i]) {
+      return Err(what + ": error lacks `" + expects[i] + "`: " + msg)
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+fn unavailable(world : World, http_port : Int, cert : String, key : String, expects : Array[String]) -> Result[Unit, String] {
+  // The very first TLS calls of the process, from 8 threads at once.
+  let seen : Channel[String] = Channel::new(8)
+  scope(world, fn(s : Scope) -> Unit {
+    let mut t = 0
+    while t < 8 {
+      spawn(s, fn() -> Unit {
+        let m = match tls::tls_connect(world, "localhost", http_port, true) {
+          Ok(c) => {
+            tls::tls_close(world, c)
+            "unexpected Ok"
+          }
+          Err(e) => e
+        }
+        let _ = seen.send(m)
+      })
+      t = t + 1
+    }
+  })
+  let msgs : Array[String] = []
+  let mut k = 0
+  while k < 8 {
+    match seen.recv() {
+      Some(m) => msgs.push(m)
+      None => ()
+    }
+    k = k + 1
+  }
+  if msgs.length() != 8 {
+    return Err("expected 8 racing results, got " + msgs.length().to_string())
+  }
+  let first = msgs[0]
+  let mut i = 1
+  while i < msgs.length() {
+    if msgs[i] != first {
+      return Err("racing first calls disagree: `" + first + "` vs `" + msgs[i] + "`")
+    }
+    i = i + 1
+  }
+  want_unavailable("tls_connect (8 racing threads)", first, expects)?
+  io_println(world, "8 racing first calls: " + first)
+
+  let v = tls::tls_version()
+  if !v.starts_with("OpenSSL (unavailable: ") {
+    return Err("tls_version: " + v)
+  }
+  if !v.contains(first.slice(17, first.length())) {
+    return Err("tls_version does not carry the load error: " + v)
+  }
+
+  let fd = tcp_connect(world, "127.0.0.1", http_port)
+  if fd < 0 {
+    return Err("tcp_connect to the http server failed")
+  }
+  match tls::tls_wrap_fd(world, fd, "localhost", true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      return Err("tls_wrap_fd succeeded without OpenSSL")
+    }
+    Err(e) => {
+      if e != first {
+        tcp_close(world, fd)
+        return Err("tls_wrap_fd error differs: " + e)
+      }
+    }
+  }
+  // The fd is still ours and still works.
+  if tcp_write(world, fd, "GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n") < 0 {
+    return Err("fd unusable after a failed tls_wrap_fd")
+  }
+  let head = tcp_read(world, fd, 64)
+  tcp_close(world, fd)
+  if !head.starts_with("HTTP/1.") {
+    return Err("no HTTP answer on the fd after a failed tls_wrap_fd: " + head)
+  }
+
+  match tls::tls_listen(world, "127.0.0.1", 0, cert, key) {
+    Ok(l) => {
+      tls::tls_listener_close(world, l)
+      return Err("tls_listen succeeded without OpenSSL")
+    }
+    Err(e) => if e != first { return Err("tls_listen error differs: " + e) }
+  }
+
+  match fetch::get(world, "https://localhost:" + http_port.to_string() + "/") {
+    Ok(_) => return Err("https fetch succeeded without OpenSSL")
+    Err(e) => {
+      if e.kind != fetch::ErrorKind::Tls || !e.message.contains(first) {
+        return Err("https fetch error: " + e.to_string())
+      }
+    }
+  }
+
+  match fetch::get(world, "http://127.0.0.1:" + http_port.to_string() + "/") {
+    Ok(r) => if r.status != 200 { return Err("http fetch status " + r.status.to_string()) }
+    Err(e) => return Err("http fetch failed: " + e.to_string())
+  }
+  io_println(world, "unavailable ok: tls_connect, tls_wrap_fd (fd kept), tls_listen, https fetch fail; http fetch 200")
+  Ok(())
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, String] {
+  if args.length() >= 2 && args[1] == "loaded" {
+    let v = tls::tls_version()
+    if !v.starts_with("OpenSSL ") || v.starts_with("OpenSSL (unavailable") {
+      return Err("tls_version: " + v)
+    }
+    io_println(world, "loaded: " + v)
+    return Ok(())
+  }
+  if args.length() == 3 && args[1] == "fetch" {
+    match fetch::get(world, args[2]) {
+      Ok(r) => {
+        if r.status != 200 {
+          return Err("fetch " + args[2] + ": status " + r.status.to_string())
+        }
+        io_println(world, "fetch " + args[2] + ": 200 " + fetch::text(r))
+      }
+      Err(e) => return Err("fetch " + args[2] + ": " + e.to_string())
+    }
+    return Ok(())
+  }
+  if args.length() == 5 && args[1] == "refused" {
+    match tls::tls_connect(world, args[2], parse_port(args[3]), true) {
+      Ok(c) => {
+        tls::tls_close(world, c)
+        return Err("host `" + args[2] + "` was accepted")
+      }
+      Err(e) => {
+        if !e.starts_with(args[4]) {
+          return Err("host `" + args[2] + "` failed otherwise: " + e)
+        }
+        io_println(world, "refused: " + e)
+      }
+    }
+    return Ok(())
+  }
+  if (args.length() == 4 || args.length() == 5) && args[1] == "accept-wrap" {
+    let apple_may_reject = args.length() == 5 && args[4] == "apple-may-reject" &&
+    tls::tls_version().starts_with("Apple")
+    let fd = tcp_connect(world, "127.0.0.1", parse_port(args[3]))
+    if fd < 0 {
+      return Err("tcp_connect 127.0.0.1:" + args[3] + " failed")
+    }
+    match tls::tls_wrap_fd(world, fd, args[2], true) {
+      Ok(c) => {
+        let proto = tls::tls_protocol(c)
+        tls::tls_close(world, c)
+        io_println(world, "accepted (wrap " + args[2] + "): " + proto)
+      }
+      Err(e) => {
+        tcp_close(world, fd)
+        if apple_may_reject && e.contains("certificate verify error") && e.contains("does not match") {
+          io_println(world, "rejected by Apple SecTrust (wrap " + args[2] + "), name mismatch: " + e)
+          return Ok(())
+        }
+        return Err("verified tls_wrap_fd as " + args[2] + " failed: " + e)
+      }
+    }
+    return Ok(())
+  }
+  if (args.length() == 5 && args[1] == "reject") || (args.length() == 4 && args[1] == "accept") {
+    let port = parse_port(args[3])
+    match tls::tls_connect(world, args[2], port, true) {
+      Ok(c) => {
+        let proto = tls::tls_protocol(c)
+        tls::tls_close(world, c)
+        if args[1] == "reject" {
+          return Err("verified handshake with " + args[2] + " succeeded (" + proto + ")")
+        }
+        io_println(world, "accepted: " + proto)
+      }
+      Err(e) => {
+        if args[1] == "accept" {
+          return Err("verified handshake with " + args[2] + " failed: " + e)
+        }
+        let markers = reason_markers(args[4])
+        if markers.length() == 0 {
+          return Err("unknown reject reason `" + args[4] + "`")
+        }
+        let mut hit = false
+        let mut i = 0
+        while i < markers.length() {
+          if e.contains(markers[i]) {
+            hit = true
+          }
+          i = i + 1
+        }
+        // Rejected, but for another reason (or not on the certificate at all):
+        // the check under test proved nothing.
+        if !hit {
+          return Err("rejected, but not as `" + args[4] + "`: " + e)
+        }
+        io_println(world, "rejected (" + args[4] + "): " + e)
+      }
+    }
+    return Ok(())
+  }
+  if args.length() >= 5 && args[1] == "unavailable" {
+    let mut expects : Array[String] = []
+    let mut i = 5
+    while i < args.length() {
+      expects.push(args[i])
+      i = i + 1
+    }
+    return unavailable(world, parse_port(args[2]), args[3], args[4], expects)
+  }
+  Err(
+    "usage: tls_probe reject <host> <port> untrusted|hostname|ip|expired | accept <host> <port> | refused <host> <port> <prefix> | accept-wrap <host> <port> | loaded | fetch <url> | unavailable <http_port> <cert> <key> <expect>...",
+  )
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, world_args(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "tls_probe FAIL: " + e)
+      1
+    }
+  }
+}
