@@ -1452,6 +1452,7 @@ echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & 
 
 python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$(cygpath -w "$PIONC")"
 python3 "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.py" "$(cygpath -w "$PIONC")"
+PION_TEST_REAL_PIONC="$(cygpath -w "$PIONC")" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
 python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$(cygpath -w "$PIONC")"
 python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$(cygpath -w "$PIONC")"
 python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$(cygpath -w "$PIONC")"
