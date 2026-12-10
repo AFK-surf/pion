@@ -1,0 +1,447 @@
+///| Static (no `self`) trait methods: `T::m(...)` through a bound and
+///| `Type::m(...)` on an impl target (`types.pion` resolution and
+///| diagnostics, `mut_global.pion` edges, Lean dictionary extraction).
+
+///|
+fn st_codes(diags : Array[Diagnostic]) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < diags.length() {
+    out.push(diags[i].code + "@" + diags[i].line.to_string())
+    i = i + 1
+  }
+  out
+}
+
+///|
+test "static trait methods: T::m through bounds and Type::m on impl targets check" {
+  let src =
+  #|pub trait FromArg {
+  #|  fn parse_arg(s : String) -> Option[Self]
+  #|}
+  #|pub trait Named {
+  #|  fn type_name() -> String
+  #|  fn describe(self : Self) -> String
+  #|}
+  #|impl FromArg for Int {
+  #|  fn parse_arg(s : String) -> Option[Int] { s.to_int() }
+  #|}
+  #|impl Named for Int {
+  #|  fn type_name() -> String { "Int" }
+  #|  fn describe(self : Int) -> String { self.to_string() }
+  #|}
+  #|enum Mode {
+  #|  Fast
+  #|  Slow
+  #|}
+  #|impl FromArg for Mode {
+  #|  fn parse_arg(s : String) -> Option[Mode] { if s == "fast" { Some(Fast) } else { None } }
+  #|}
+  #|fn parse_as[T : FromArg](s : String) -> Option[T] {
+  #|  T::parse_arg(s)
+  #|}
+  #|fn outer[U : FromArg](s : String) -> Option[U] {
+  #|  parse_as(s)
+  #|}
+  #|fn both[T : FromArg + Named](s : String) -> String {
+  #|  match T::parse_arg(s) {
+  #|    Some(v) => T::type_name() + v.describe()
+  #|    None => T::type_name()
+  #|  }
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  let a : Option[Int] = parse_as("1")
+  #|  let b : Option[Int] = outer("2")
+  #|  let c = Int::parse_arg("3")
+  #|  let d = Mode::parse_arg("fast")
+  #|  let e : Option[Mode] = parse_as("slow")
+  #|  let _ = (a, b, c, d, e)
+  #|  io_println(w, Int::type_name())
+  #|  0
+  #|}
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+}
+
+///|
+test "static trait methods: ambiguity, self methods, missing bounds, arity and dyn are rejected" {
+  let src =
+  #|pub trait A {
+  #|  fn make() -> Self
+  #|}
+  #|pub trait B {
+  #|  fn make() -> Self
+  #|  fn show(self : Self) -> String
+  #|}
+  #|pub trait C {
+  #|  fn take(x : Int, y : String) -> Self
+  #|}
+  #|impl A for Int {
+  #|  fn make() -> Int { 1 }
+  #|}
+  #|impl B for Int {
+  #|  fn make() -> Int { 2 }
+  #|  fn show(self : Int) -> String { "" }
+  #|}
+  #|impl C for Int {
+  #|  fn take(x : Int, y : String) -> Int { x + y.length() }
+  #|}
+  #|fn amb[T : A + B]() -> T {
+  #|  T::make()
+  #|}
+  #|fn selfm[T : B](t : T) -> String {
+  #|  T::show(t)
+  #|}
+  #|fn nobound[T](x : T) -> T {
+  #|  T::make()
+  #|}
+  #|fn arity[T : C]() -> T {
+  #|  T::take(1)
+  #|}
+  #|fn badarg[T : C]() -> T {
+  #|  T::take("x", "y")
+  #|}
+  #|fn conc_amb() -> Int {
+  #|  Int::make()
+  #|}
+  #|fn conc_self() -> String {
+  #|  Int::show(3)
+  #|}
+  #|fn dynx(d : dyn A) -> Int {
+  #|  0
+  #|}
+  #|fn unknown_bound[T : Nope]() -> T {
+  #|  T::make()
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  0
+  #|}
+  let (ok, json, diags) = check_one(src)
+  assert_true(!ok, json)
+  let codes = st_codes(diags).join(",")
+  assert_eq(
+    codes,
+    "E_TYPE_MISMATCH@42,E_UNKNOWN_TRAIT@45,E_AMBIGUOUS_TRAIT_METHOD@22,E_TYPE_MISMATCH@25,E_TYPE_MISMATCH@28,E_ARITY_MISMATCH@31,E_TYPE_MISMATCH@34,E_AMBIGUOUS_TRAIT_METHOD@37,E_TYPE_MISMATCH@40",
+  )
+  assert_true(str_contains(json, "trait `A` is not object-safe for `dyn A`"), json)
+  assert_true(str_contains(json, "trait method `B::show` takes `self` and is not a static method"), json)
+  assert_true(str_contains(json, "no trait bound of type parameter `T` declares a static method `make`"), json)
+  let fn_value =
+    #|pub trait A {
+    #|  fn make(x : Int) -> Self
+    #|}
+    #|impl A for Int {
+    #|  fn make(x : Int) -> Int { x }
+    #|}
+    #|fn g[T : A]() -> (Int) -> T {
+    #|  T::make
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  let f = Int::make
+    #|  0
+    #|}
+  let (ok2, json2, diags2) = check_one(fn_value)
+  assert_true(!ok2, json2)
+  assert_eq(st_codes(diags2).join(","), "E_TYPE_MISMATCH@8,E_TYPE_MISMATCH@11")
+  assert_true(str_contains(json2, "static trait method `T::make` is not a first-class function value"), json2)
+  assert_true(str_contains(json2, "static trait method `Int::make` is not a first-class function value"), json2)
+}
+
+///|
+test "static trait methods: T::m / Type::m reaching a mutable global are E_NOT_SEND in spawn" {
+  let via_bound =
+  #|let LOG : Array[Int] = []
+  #|pub trait Mk {
+  #|  fn mk() -> Self
+  #|}
+  #|impl Mk for Int {
+  #|  fn mk() -> Int {
+  #|    LOG.push(1)
+  #|    LOG.length()
+  #|  }
+  #|}
+  #|fn build[T : Mk]() -> T {
+  #|  T::mk()
+  #|}
+  #|pub fn main(w : World) -> Int {
+  #|  scope(w, fn(s) {
+  #|    spawn(s, fn() {
+  #|      let _ : Int = build()
+  #|    })
+  #|  })
+  #|  0
+  #|}
+  let (ok1, j1, d1) = check_one(via_bound)
+  assert_true(!ok1 && mg_test_has_not_send(d1), j1)
+  let direct = via_bound.replace("let _ : Int = build()", "let _ = Int::mk()")
+  let (ok2, j2, d2) = check_one(direct)
+  assert_true(!ok2 && mg_test_has_not_send(d2), j2)
+  let clean = via_bound.replace("    LOG.push(1)\n    LOG.length()", "    7")
+  let (ok3, j3, _) = check_one(clean)
+  assert_true(ok3, j3)
+}
+
+///|
+test "lean: static trait methods are dictionary fields without a receiver" {
+  let src =
+  #|pub trait StaticAcc {
+  #|  fn seed() -> Self
+  #|  fn step(acc : Self, x : Int) -> Self
+  #|  fn weight(scale : Int) -> Int
+  #|}
+  #|#verify
+  #|impl StaticAcc for Int {
+  #|  fn seed() -> Int {
+  #|    7
+  #|  }
+  #|  fn step(acc : Int, x : Int) -> Int {
+  #|    acc + x
+  #|  }
+  #|  fn weight(scale : Int) -> Int {
+  #|    scale
+  #|  }
+  #|}
+  #|#verify
+  #|pub fn fold[T : StaticAcc](x : Int) -> (T, Int) {
+  #|  (T::step(T::seed(), x), T::weight(x))
+  #|}
+  #|#verify
+  #|pub fn use_int() -> Int {
+  #|  let (a, b) : (Int, Int) = fold(2)
+  #|  a + b + Int::weight(1)
+  #|}
+  let fs = lt_extract(src)
+  let types = lt_get(fs, "Lt/Types.lean")
+  lt_has(types, "  seed : _root_.Aeneas.Std.Result Self\n")
+  lt_has(types, "  step : Self → _root_.Aeneas.Std.I32 → _root_.Aeneas.Std.Result Self\n")
+  lt_has(types, "  weight : _root_.Aeneas.Std.I32 → _root_.Aeneas.Std.Result _root_.Aeneas.Std.I32\n")
+  let funs = lt_get(fs, "Lt/Funs.lean")
+  lt_has(funs, "← inst_T_StaticAcc.seed\n")
+  lt_has(funs, "← inst_T_StaticAcc.weight x")
+  lt_has(funs, "def Int_.Insts.StaticAcc : _root_.lt.StaticAcc _root_.Aeneas.Std.I32 :=")
+  lt_has(funs, "← _root_.lt.Int_.Insts.StaticAcc.weight 1#i32")
+}
+
+///|
+test "static trait methods: a same-named self method of another trait is neither ambiguous nor a candidate" {
+  let src =
+    #|pub trait A {
+    #|  fn foo() -> Self
+    #|}
+    #|pub trait B {
+    #|  fn foo(self : Self) -> String
+    #|}
+    #|impl B for Int {
+    #|  fn foo(self : Int) -> String { self.to_string() }
+    #|}
+    #|impl A for Int {
+    #|  fn foo() -> Int { 41 }
+    #|}
+    #|fn ba[T : B + A](_w : T) -> String {
+    #|  let v = T::foo()
+    #|  v.foo()
+    #|}
+    #|fn ab[T : A + B](_w : T) -> String {
+    #|  T::foo().foo()
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  io_println(w, ba(0) + ab(0) + (Int::foo() + 1).foo())
+    #|  0
+    #|}
+  let (ok, json, _) = check_one(src)
+  assert_true(ok, json)
+  let values =
+    #|pub trait A {
+    #|  fn foo() -> Self
+    #|}
+    #|pub trait B {
+    #|  fn show(self : Self) -> String
+    #|}
+    #|impl A for Int {
+    #|  fn foo() -> Int { 1 }
+    #|}
+    #|impl B for Int {
+    #|  fn show(self : Int) -> String { "" }
+    #|}
+    #|fn g[T : B](t : T) -> String {
+    #|  let f = T::show
+    #|  t.show()
+    #|}
+    #|fn h[T : A]() -> T {
+    #|  T::foo().foo()
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  let s = Int::show
+    #|  let a = Int::foo
+    #|  0
+    #|}
+  let (ok2, json2, diags2) = check_one(values)
+  assert_true(!ok2, json2)
+  assert_eq(st_codes(diags2).join(","), "E_TYPE_MISMATCH@14,E_TYPE_MISMATCH@18,E_TYPE_MISMATCH@21,E_TYPE_MISMATCH@22")
+  assert_true(str_contains(json2, "trait method `T::show` takes `self` and is not a first-class function value"), json2)
+  assert_true(str_contains(json2, "trait method `Int::show` takes `self` and is not a first-class function value"), json2)
+  assert_true(str_contains(json2, "call it on a value: `value.show(...)`"), json2)
+  assert_true(str_contains(json2, "static trait method `Int::foo` is not a first-class function value"), json2)
+}
+
+///|
+test "static trait methods: query types records Type::m and T::m as trait_method" {
+  let src =
+    #|pub trait A {
+    #|  fn make(n : Int) -> Self
+    #|}
+    #|impl A for Int {
+    #|  fn make(n : Int) -> Int { n }
+    #|}
+    #|fn g[T : A]() -> T {
+    #|  T::make(1)
+    #|}
+    #|pub fn main() -> Int {
+    #|  let x : Int = g()
+    #|  x + Int::make(2)
+    #|}
+  let (cr, col, _) = qt_test_run(src)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  match qt_test_find_call(col, src, "Int::make(2)") {
+    Some(cl) => assert_eq(cl.rec.kind + " " + cl.rec.target, "trait_method A::Int::make")
+    None => abort("missing Int::make(2)")
+  }
+  match qt_test_find_call(col, src, "T::make(1)") {
+    Some(cl) => assert_eq(cl.rec.kind + " " + cl.rec.target, "trait_method A::T::make")
+    None => abort("missing T::make(1)")
+  }
+}
+
+///|
+test "static trait methods: a generic fn's own spawn reaching T::m is checked per instantiation" {
+  let src =
+    #|let LOG : Array[Int] = []
+    #|pub trait Mk {
+    #|  fn mk() -> Self
+    #|}
+    #|impl Mk for Int {
+    #|  fn mk() -> Int {
+    #|    LOG.push(1)
+    #|    LOG.length()
+    #|  }
+    #|}
+    #|impl Mk for String {
+    #|  fn mk() -> String { "clean" }
+    #|}
+    #|fn build[T : Mk]() -> T {
+    #|  T::mk()
+    #|}
+    #|fn spawn_in_gen[T : Mk](w : World, _w : T) -> Unit {
+    #|  scope(w, fn(s) {
+    #|    spawn(s, fn() {
+    #|      let _ : T = T::mk()
+    #|    })
+    #|  })
+    #|}
+    #|fn spawn_helper[T : Mk](w : World, _w : T) -> Unit {
+    #|  scope(w, fn(s) {
+    #|    spawn(s, fn() {
+    #|      let _ : T = build()
+    #|    })
+    #|  })
+    #|}
+    #|fn fwd[U : Mk](w : World, u : U) -> Unit {
+    #|  spawn_helper(w, u)
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  spawn_in_gen(w, 1)
+    #|  spawn_helper(w, 2)
+    #|  fwd(w, 3)
+    #|  spawn_in_gen(w, "a")
+    #|  fwd(w, "b")
+    #|  0
+    #|}
+  let (ok, json, diags) = check_one(src)
+  assert_true(!ok, json)
+  assert_eq(st_codes(diags).join(","), "E_NOT_SEND@35,E_NOT_SEND@36,E_NOT_SEND@37")
+  assert_true(str_contains(json, "across a thread boundary in `spawn_in_gen` (`spawn` / `Channel::send` / `Mutex`), instantiated here"), json)
+  assert_true(str_contains(json, "across a thread boundary in `fwd` (`spawn` / `Channel::send` / `Mutex`), instantiated here"), json)
+}
+
+///|
+test "static trait methods: T::m reaching a thread boundary through locals and containers is checked" {
+  let src =
+    #|let LOG : Array[Int] = []
+    #|pub trait Mk {
+    #|  fn mk() -> Self
+    #|}
+    #|impl Mk for Int {
+    #|  fn mk() -> Int {
+    #|    LOG.push(1)
+    #|    LOG.length()
+    #|  }
+    #|}
+    #|impl Mk for String {
+    #|  fn mk() -> String { "clean" }
+    #|}
+    #|fn via_local[T : Mk](w : World, _w : T) -> Unit {
+    #|  let f = fn() { let _ : T = T::mk() }
+    #|  scope(w, fn(s) { spawn(s, f) })
+    #|}
+    #|fn via_move[T : Mk](w : World, _w : T) -> Unit {
+    #|  let f = fn() -> T { T::mk() }
+    #|  scope(w, fn(s) { spawn(s, fn() { let _ : T = (move f)() }) })
+    #|}
+    #|fn via_chain[T : Mk](w : World, _w : T) -> Unit {
+    #|  let f = fn() { let _ : T = T::mk() }
+    #|  let g = fn() { f() }
+    #|  scope(w, fn(s) { spawn(s, g) })
+    #|}
+    #|fn via_assign[T : Mk](w : World, _w : T) -> Unit {
+    #|  let mut f = fn() { () }
+    #|  f = fn() { let _ : T = T::mk() }
+    #|  scope(w, fn(s) { spawn(s, f) })
+    #|}
+    #|fn via_mutex[T : Mk](_w : T) -> Unit {
+    #|  let m = Mutex::new(fn() { let _ : T = T::mk() })
+    #|  let _ = m
+    #|}
+    #|fn outside[T : Mk](_w : T) -> T {
+    #|  let f = fn() -> T { T::mk() }
+    #|  f()
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  via_local(w, 1)
+    #|  via_move(w, 1)
+    #|  via_chain(w, 1)
+    #|  via_assign(w, 1)
+    #|  via_mutex(1)
+    #|  let _ = outside(1)
+    #|  via_local(w, "a")
+    #|  via_move(w, "a")
+    #|  via_chain(w, "a")
+    #|  via_assign(w, "a")
+    #|  via_mutex("a")
+    #|  0
+    #|}
+  let (ok, json, diags) = check_one(src)
+  assert_true(!ok, json)
+  assert_eq(st_codes(diags).join(","), "E_NOT_SEND@30,E_NOT_SEND@41,E_NOT_SEND@42,E_NOT_SEND@43,E_NOT_SEND@44,E_NOT_SEND@45")
+  let send_src =
+    #|let LOG : Array[Int] = []
+    #|pub trait Mk {
+    #|  fn mk() -> Self
+    #|}
+    #|impl Mk for Int {
+    #|  fn mk() -> Int {
+    #|    LOG.push(1)
+    #|    LOG.length()
+    #|  }
+    #|}
+    #|fn via_send[T : Mk](_w : T) -> Unit {
+    #|  let ch : Channel[() -> Unit] = Channel::new(1)
+    #|  ch.send(fn() { let _ : T = T::mk() })
+    #|}
+    #|pub fn main(w : World) -> Int {
+    #|  via_send(1)
+    #|  0
+    #|}
+  let (ok2, json2, _) = check_one(send_src)
+  assert_true(!ok2, json2)
+  assert_true(str_contains(json2, "across a thread boundary in `via_send`"), json2)
+}

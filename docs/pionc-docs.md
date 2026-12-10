@@ -84,6 +84,7 @@ No `mut` fields, all fields `Send`; stored flat in arrays (no per-element alloca
   pub trait Show { show(self : Self) -> String }
   impl Show for Item { fn show(self : Item) -> String { self.id.to_string() } }
 `E_TRAIT_NOT_IMPLEMENTED` (edit adds an `impl` skeleton), `E_TRAIT_METHOD_MISSING`, `E_TRAIT_METHOD_SIGNATURE`, `E_UNKNOWN_TRAIT`. `#derive(Eq)` gives structural `==`.
+Static methods (no `self`): `trait FromArg { fn parse_arg(s : String) -> Option[Self] }`, called by path through a bound (`[T : FromArg]`) or on an impl target type; not values (wrap in a closure), not `dyn`-safe.
 
 ### dyn | dyn_trait | §3.2 | `dyn Trait`
 Trait objects; `x as dyn T`; object-safe traits only; `!Send`.

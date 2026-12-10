@@ -17389,8 +17389,8 @@ fn find_impl_method(
           Some(ii) =>
             if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
               match ii.methods.get(method_name) {
-                Some(fi) => return Some(fi)
-                None => ()
+                Some(fi) if impl_fn_has_recv(tname, fi) => return Some(fi)
+                _ => ()
               }
             }
           None => ()
@@ -20276,7 +20276,7 @@ fn find_impl_trait_name(tc : TypeChecker, recv_ty : Ty, method_name : String) ->
         tc.scale_impl_steps = tc.scale_impl_steps + 1L
         match tc.impls.get(keys[i]) {
           Some(ii) =>
-            if ii.target_type == tname && ii.methods.contains(method_name) {
+            if ii.target_type == tname && (match ii.methods.get(method_name) { Some(fi) => impl_fn_has_recv(tname, fi); None => false }) {
               return ii.trait_name
             }
           None => ()
@@ -27676,7 +27676,8 @@ fn check_method_call(
                 let mut mi = 0
                 while mi < tinfo.methods.length() {
                   let tm = tinfo.methods[mi]
-                  if tm.name == method_name {
+                  // A static method (`T::m(...)`) is not a candidate for `t.m(...)`.
+                  if tm.name == method_name && trait_method_has_recv(tinfo, mi) {
                     let tm_params = if mi < tinfo.decl.methods.length() {
                       tinfo.decl.methods[mi].params
                     } else {
@@ -30531,6 +30532,40 @@ fn check_path_expr(
     }
     None => ()
   }
+  // A trait method is callable by path (`T::m(...)` / `Type::m(...)`) when
+  // static, on a value when it takes `self`; never a value by path.
+  let tm_kind = if str_arr_contains(env.type_params, qual) {
+    tc_bounds_method_kind(tc, env, qual, mem)
+  } else {
+    match tc_static_qual_ty(tc, qual) {
+      Some(t) => tc_impl_method_kind(tc, ty_base_name(t), mem)
+      None => 0
+    }
+  }
+  if tm_kind == 1 {
+    tc_err(
+      tc,
+      sp,
+      "E_TYPE_MISMATCH",
+      "trait method `" + key + "` takes `self` and is not a first-class function value",
+      "a method call `value." + mem + "(...)`",
+      key,
+      "call it on a value: `value." + mem + "(...)`, or wrap that in a closure",
+    )
+    return TError
+  }
+  if tm_kind == 2 {
+    tc_err(
+      tc,
+      sp,
+      "E_TYPE_MISMATCH",
+      "static trait method `" + key + "` is not a first-class function value",
+      "a call `" + key + "(...)`",
+      key,
+      "call it, or wrap it in a closure: `fn(x) { " + key + "(x) }`",
+    )
+    return TError
+  }
   tc_err(
     tc,
     sp,
@@ -32031,7 +32066,10 @@ fn check_call_expr(
       }
       TError
     }
-    EPath(qual, mem, _) => {
+    EPath(qual, mem, qsp) => {
+      if str_arr_contains(env.type_params, qual) {
+        return check_tparam_static_call(tc, env, qual, mem, args, qsp, sp)
+      }
       if qual == "Double" && mem == "from_bits" {
         if args.length() >= 1 {
           let bty = check_expr(tc, env, args[0], Some(TInt64))
@@ -32720,7 +32758,7 @@ fn check_call_expr(
         (!tc_is_imported_pkg_alias(tc, qual) &&
           tc.enums.contains(qual) &&
           (tc_enum_has_variant(tc, qual, mem) ||
-            !tc.methods.contains(qual + "::" + mem))) {
+            (!tc.methods.contains(qual + "::" + mem) && tc_impl_method_kind(tc, qual, mem) == 0))) {
         if !env.in_default_arg && tc.priv_imported_types.contains(qual) {
           let qp_p = split_qual_name(qual)
           emit_private_err(tc, sp, "enum", qp_p.prefix, qp_p.name)
@@ -32736,7 +32774,7 @@ fn check_call_expr(
             match ipkg.tc.enums.get(q_sub) {
               Some(ei) =>
                 if enum_info_has_variant(ei, mem) ||
-                  !ipkg.tc.methods.contains(q_sub + "::" + mem) {
+                  (!ipkg.tc.methods.contains(q_sub + "::" + mem) && tc_impl_method_kind(tc, ipkg.name + "::" + q_sub, mem) == 0) {
                   if !ei.decl.is_pub {
                     if !env.in_default_arg {
                       emit_private_err(tc, sp, "enum", ipkg.name, q_sub)
@@ -32940,6 +32978,10 @@ fn check_call_expr(
             tc_qualify_local_name(tc, qual) + "::" + mem,
           )
         }
+        None => ()
+      }
+      match check_impl_static_call(tc, env, qual, mem, args, expected, qsp, sp) {
+        Some(t) => return t
         None => ()
       }
       tc_err(
@@ -38600,4 +38642,423 @@ pub fn check_source_files(
 ) -> CheckResult {
   let cr = check_source_files_full(pkg_name, paths, sources)
   CheckResult::{ diagnostics: cr.diagnostics }
+}
+
+///|
+/// Records the `Self` type of a static trait method call `Q::m(...)` on the
+/// path span (the Pion-LLBC / PIR lowering reads it back with
+/// `tc_expr_ty_get`), the resolved trait (`resolved_trait_methods`, which also
+/// marks the call as a static trait call) and the call target.
+fn tc_record_static_trait_call(
+  tc : TypeChecker,
+  env : Env,
+  self_ty : Ty,
+  c_trait : String,
+  target : String,
+  qsp : Span,
+  sp : Span,
+) -> Unit {
+  let sp_base = span_idx_intern_base(tc.span_idx, sp)
+  tc.resolved_trait_methods.set(sp_base, c_trait)
+  if env.in_verify || env.record_pir_tys {
+    tc.expr_tys.set(span_idx_intern_base(tc.span_idx, qsp), self_ty)
+  }
+  if env.in_verify || tc.record_analyze || env.record_pir_tys {
+    tc.call_targets.set(sp_base, target)
+  }
+}
+
+///|
+/// Emits the diagnostic for a static path call `Q::m(...)` to a trait method
+/// that takes `self` (call it as a method instead).
+fn tc_err_static_self_method(tc : TypeChecker, sp : Span, qual : String, trait_name : String, mem : String) -> Unit {
+  tc_err(
+    tc,
+    sp,
+    "E_TYPE_MISMATCH",
+    "trait method `" + trait_name + "::" + mem + "` takes `self` and is not a static method; `" + qual + "::" + mem + "(...)` cannot call it",
+    "static trait method (no `self` parameter)",
+    "method with `self`",
+    "call it on a value: `value." + mem + "(...)`",
+  )
+}
+
+///|
+/// `T::m(args)` where `T` is a type parameter: resolves `m` among the static
+/// (no `self`) methods of `T`'s trait bounds, substituting `Self -> T`.
+fn check_tparam_static_call(
+  tc : TypeChecker,
+  env : Env,
+  tp_name : String,
+  mem : String,
+  args : Array[Expr],
+  qsp : Span,
+  sp : Span,
+) -> Ty {
+  let bounds = match env.type_bounds.get(tp_name) {
+    Some(bs) => bs
+    None => []
+  }
+  // A same-named `self` method of another bound neither conflicts with nor
+  // shadows the static one.
+  let mut hit : Option[(String, TraitInfo, Int)] = None
+  let mut self_bound = ""
+  let mut unknown_bound = false
+  let mut bi = 0
+  while bi < bounds.length() {
+    match lookup_trait(tc, bounds[bi]) {
+      Some(tinfo) => {
+        let mi = trait_method_index(tinfo, mem)
+        if mi >= 0 {
+          if trait_method_takes_self(tinfo, mi) {
+            if self_bound == "" {
+              self_bound = bounds[bi]
+            }
+          } else {
+            match hit {
+              Some((prev, _, _)) =>
+                if canon_trait_name(tc, prev) != canon_trait_name(tc, bounds[bi]) {
+                  tc_err(
+                    tc,
+                    sp,
+                    "E_AMBIGUOUS_TRAIT_METHOD",
+                    "static method `" + mem + "` of type parameter `" + tp_name + "` is declared by both `" + prev + "` and `" + bounds[bi] + "`",
+                    "one bound declaring `" + mem + "`",
+                    prev + ", " + bounds[bi],
+                    "rename one of the trait methods, or call it through a helper generic over a single bound",
+                  )
+                  return TError
+                }
+              None => hit = Some((bounds[bi], tinfo, mi))
+            }
+          }
+        }
+      }
+      // An unknown bound was already reported where it is declared.
+      None => unknown_bound = true
+    }
+    bi = bi + 1
+  }
+  let (bound, tinfo, mi) = match hit {
+    Some(h) => h
+    None if self_bound != "" => {
+      tc_err_static_self_method(tc, sp, tp_name, self_bound, mem)
+      return TError
+    }
+    None if unknown_bound => {
+      let mut ai = 0
+      while ai < args.length() {
+        let _ = check_expr(tc, env, args[ai], None)
+        ai = ai + 1
+      }
+      return TError
+    }
+    None => {
+      tc_err(
+        tc,
+        sp,
+        "E_TYPE_MISMATCH",
+        "no trait bound of type parameter `" + tp_name + "` declares a static method `" + mem + "`",
+        "a bound `" + tp_name + " : Trait` whose trait declares `fn " + mem + "(...)`",
+        tp_name + "::" + mem,
+        "add a trait bound declaring `" + mem + "` to `" + tp_name + "`",
+      )
+      let mut ai = 0
+      while ai < args.length() {
+        let _ = check_expr(tc, env, args[ai], None)
+        ai = ai + 1
+      }
+      if tc.record_types {
+        qt_record_call(tc, env, sp, "ECall", "", "unresolved", [], [], TError)
+      }
+      return TError
+    }
+  }
+  let tm = tinfo.methods[mi]
+  let tm_params = if mi < tinfo.decl.methods.length() { tinfo.decl.methods[mi].params } else { [] }
+  if args.length() != tm.param_tys.length() {
+    tc_err(
+      tc,
+      sp,
+      "E_ARITY_MISMATCH",
+      "trait method `" + bound + "::" + mem + "` expects " + tm.param_tys.length().to_string() + " argument(s), found " + args.length().to_string(),
+      tm.param_tys.length().to_string() + " args",
+      args.length().to_string() + " args",
+      "pass " + tm.param_tys.length().to_string() + " argument(s)",
+    )
+  }
+  let self_subst : Map[String, Ty] = Map([])
+  self_subst.set("Self", TParam(tp_name))
+  let ptys : Array[Ty] = []
+  let mut pi = 0
+  while pi < tm.param_tys.length() {
+    ptys.push(subst_ty(tm.param_tys[pi], self_subst))
+    pi = pi + 1
+  }
+  let mut ai = 0
+  while ai < args.length() {
+    let exp_p : Option[Ty] = if ai < ptys.length() { Some(ptys[ai]) } else { None }
+    let aty = check_call_arg(tc, env, param_at(tm_params, ai), args[ai], exp_p, bound + "::" + mem)
+    if ai < ptys.length() && !ty_compat(ptys[ai], aty) {
+      tc_err(
+        tc,
+        expr_span(args[ai]),
+        "E_TYPE_MISMATCH",
+        "argument type mismatch in trait method `" + bound + "::" + mem + "`",
+        ty_to_string(ptys[ai]),
+        ty_to_string(aty),
+        "pass a value of type `" + ty_to_string(ptys[ai]) + "`",
+      )
+    }
+    ai = ai + 1
+  }
+  if params_have_mut(tm_params) {
+    let muts : Array[Bool] = []
+    let mut k = 0
+    while k < args.length() {
+      muts.push(param_is_mut_at(tm_params, k))
+      k = k + 1
+    }
+    check_mut_call_aliasing(tc, args, muts, mem)
+  }
+  let c_trait = canon_trait_name(tc, bound)
+  let target = bound + "::" + tp_name + "::" + mem
+  tc.tparam_trait_calls.set(span_idx_intern_base(tc.span_idx, sp), tp_name + "|" + c_trait + "::" + mem)
+  tc_record_static_trait_call(tc, env, TParam(tp_name), c_trait, target, qsp, sp)
+  tc_record_arg_order(tc, env, sp, false, [], args.length())
+  let rt = subst_ty(tm.ret_ty, self_subst)
+  match rt {
+    TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+    _ => ()
+  }
+  if tc.record_types {
+    qt_record_call(tc, env, sp, "ECall", target, "trait_method", [], ptys, rt)
+  }
+  rt
+}
+
+///|
+/// The type a static-call qualifier `Q` (in `Q::m(...)`) names, when it is a
+/// built-in, local or imported (`pkg::Type`) nominal type. Never reports.
+fn tc_static_qual_ty(tc : TypeChecker, qual : String) -> Option[Ty] {
+  match tc_builtin_ty_by_name(qual) {
+    Some(t) => return Some(t)
+    None => ()
+  }
+  if !tc_is_imported_pkg_alias(tc, qual) {
+    if tc.structs.contains(qual) {
+      return Some(TStruct(qual, []))
+    }
+    if tc.enums.contains(qual) {
+      return Some(TEnum(qual, []))
+    }
+  }
+  let qp = split_qual_name(qual)
+  if qp.prefix.length() > 0 {
+    match resolve_pkg_for_lookup(tc, qp.prefix, false) {
+      Some(ipkg) => {
+        if ipkg.tc.structs.contains(qp.name) {
+          return Some(TStruct(ipkg.name + "::" + qp.name, []))
+        }
+        if ipkg.tc.enums.contains(qp.name) {
+          return Some(TEnum(ipkg.name + "::" + qp.name, []))
+        }
+      }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+/// `Type::m(args)` where `m` is a static method of an `impl Trait for Type`
+/// (a built-in, local or imported type; generic impls infer their type
+/// parameters like any generic call). `None` when no impl of `Type` has `m`.
+fn check_impl_static_call(
+  tc : TypeChecker,
+  env : Env,
+  qual : String,
+  mem : String,
+  args : Array[Expr],
+  expected : Option[Ty],
+  qsp : Span,
+  sp : Span,
+) -> Option[Ty] {
+  let self_ty = match tc_static_qual_ty(tc, qual) {
+    Some(t) => t
+    None => return None
+  }
+  let tname = ty_base_name(self_ty)
+  let mut hit : Option[(ImplInfo, FnInfo)] = None
+  let mut self_trait = ""
+  match tc.impls_by_target.get(tname) {
+    Some(keys) => {
+      let mut i = 0
+      while i < keys.length() {
+        match tc.impls.get(keys[i]) {
+          Some(ii) =>
+            if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
+              match ii.methods.get(mem) {
+                Some(fi) if fn_info_takes_self(fi) => if self_trait == "" { self_trait = ii.trait_name }
+                Some(fi) =>
+                  match hit {
+                    Some((prev, _)) =>
+                      if canon_trait_name(tc, prev.trait_name) != canon_trait_name(tc, ii.trait_name) {
+                        tc_err(
+                          tc,
+                          sp,
+                          "E_AMBIGUOUS_TRAIT_METHOD",
+                          "static method `" + qual + "::" + mem + "` is implemented by both `impl " + prev.trait_name + "` and `impl " + ii.trait_name + "`",
+                          "one impl of `" + tname + "` declaring `" + mem + "`",
+                          prev.trait_name + ", " + ii.trait_name,
+                          "rename one of the trait methods, or call it through a generic bound `T : " + ii.trait_name + "`",
+                        )
+                        return Some(TError)
+                      }
+                    None => hit = Some((ii, fi))
+                  }
+                None => ()
+              }
+            }
+          None => ()
+        }
+        i = i + 1
+      }
+    }
+    None => ()
+  }
+  let (ii, minfo) = match hit {
+    Some(h) => h
+    None if self_trait != "" => {
+      tc_err_static_self_method(tc, sp, qual, self_trait, mem)
+      return Some(TError)
+    }
+    None => return None
+  }
+  let qp = split_qual_name(tname)
+  if qp.prefix.length() > 0 {
+    match lookup_imported_pkg_transitive(tc, qp.prefix) {
+      Some(ipkg) =>
+        if !tc_check_imported_type_pub_for_static(tc, env, ipkg, qp.name, sp) {
+          return Some(TError)
+        }
+      None => ()
+    }
+  }
+  let target = ii.trait_name + "::" + tname + "::" + mem
+  let rt = check_fn_call(tc, env, minfo, args, expected, sp, target)
+  if tc.record_types {
+    // `query types` reports it like `T::m(...)`, not as a plain fn call.
+    let qk = span_key(sp) + "#ECall"
+    match tc.qt_call_infos.get(qk) {
+      Some(r) if !r.ambiguous => tc.qt_call_infos.set(qk, QtCallRec::{ ..r, kind: "trait_method" })
+      _ => ()
+    }
+  }
+  rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, tname + "::" + mem)
+  tc_record_static_trait_call(tc, env, self_ty, canon_trait_name(tc, ii.trait_name), target, qsp, sp)
+  Some(rt)
+}
+
+
+///|
+/// The user-trait impl methods `mem` of `<tname>`: 0 none, 1 only methods
+/// taking `self`, 2 a static one.
+fn tc_impl_method_kind(tc : TypeChecker, tname : String, mem : String) -> Int {
+  let mut kind = 0
+  match tc.impls_by_target.get(tname) {
+    Some(keys) => {
+      let mut i = 0
+      while i < keys.length() {
+        match tc.impls.get(keys[i]) {
+          Some(ii) =>
+            if ii.trait_name != "@builtin:Eq" && ii.target_type == tname {
+              match ii.methods.get(mem) {
+                Some(fi) => if fn_info_takes_self(fi) { if kind == 0 { kind = 1 } } else { return 2 }
+                None => ()
+              }
+            }
+          None => ()
+        }
+        i = i + 1
+      }
+    }
+    None => ()
+  }
+  kind
+}
+
+///|
+/// The methods `mem` the trait bounds of type parameter `tp` declare: 0 none,
+/// 1 only methods taking `self`, 2 a static one.
+fn tc_bounds_method_kind(tc : TypeChecker, env : Env, tp : String, mem : String) -> Int {
+  let mut kind = 0
+  match env.type_bounds.get(tp) {
+    Some(bounds) => {
+      let mut bi = 0
+      while bi < bounds.length() {
+        match lookup_trait(tc, bounds[bi]) {
+          Some(tinfo) => {
+            let mi = trait_method_index(tinfo, mem)
+            if mi >= 0 {
+              if !trait_method_takes_self(tinfo, mi) {
+                return 2
+              }
+              kind = 1
+            }
+          }
+          None => ()
+        }
+        bi = bi + 1
+      }
+    }
+    None => ()
+  }
+  kind
+}
+
+///|
+/// Index of method `mem` in `tinfo` (-1 when absent).
+fn trait_method_index(tinfo : TraitInfo, mem : String) -> Int {
+  let mut mi = 0
+  while mi < tinfo.methods.length() {
+    if tinfo.methods[mi].name == mem {
+      return mi
+    }
+    mi = mi + 1
+  }
+  -1
+}
+
+///|
+/// Whether trait method `mi` takes `self` (a receiver), i.e. is not static.
+fn trait_method_takes_self(tinfo : TraitInfo, mi : Int) -> Bool {
+  mi < tinfo.decl.methods.length() &&
+  tinfo.decl.methods[mi].params.length() > 0 &&
+  tinfo.decl.methods[mi].params[0].name == "self"
+}
+
+///|
+/// Whether an impl method takes `self` (a receiver), i.e. is not static.
+fn fn_info_takes_self(fi : FnInfo) -> Bool {
+  fi.decl.params.length() > 0 && fi.decl.params[0].name == "self"
+}
+
+///|
+/// Whether trait method `mi` can be called on a value (`t.m(...)`): its first
+/// parameter is `self` or of type `Self`.
+pub fn trait_method_has_recv(tinfo : TraitInfo, mi : Int) -> Bool {
+  if trait_method_takes_self(tinfo, mi) {
+    return true
+  }
+  let ptys = tinfo.methods[mi].param_tys
+  ptys.length() > 0 && (ptys[0] is TParam("Self"))
+}
+
+///|
+/// Whether an impl method of an impl for `target` can be called on a value
+/// (`x.m(...)`): its first parameter is `self` or of the target type
+/// (`fn equal(a : T, b : T)`).
+pub fn impl_fn_has_recv(target : String, fi : FnInfo) -> Bool {
+  fn_info_takes_self(fi) || (fi.param_tys.length() > 0 && ty_base_name(fi.param_tys[0]) == target)
 }
