@@ -92,3 +92,165 @@ test "derive: no #derive(Json|Show) means no expansion work" {
   assert_eq(cr.diagnostics.length(), 0)
   assert_eq(cr.pkg.files[0].user_decls, -1)
 }
+
+///|
+fn dt_pkg(paths : Array[String], srcs : Array[String]) -> Package {
+  let files : Array[SourceFile] = []
+  let mut i = 0
+  while i < paths.length() {
+    let pr = parse_source(paths[i], srcs[i])
+    assert_eq(pr.diagnostics.length(), 0)
+    files.push(pr.file)
+    i = i + 1
+  }
+  Package::{ name: "dl", files }
+}
+
+///|
+test "derive: a pub generic derived type exports internals, its stub keeps what #json(default) reaches" {
+  // A dependent monomorphizes `P[T]::read_json`, which calls the private
+  // `P::d__default_v`: the package must export it (a dependent may not
+  // re-monomorphize a private helper of a package with top-level `let`s), and
+  // the stub must type-check, or every dependent re-checks `dl` from source.
+  let src = "import \"json\"\n\nlet K : Int = 1\n\nlet DV : String = \"c\"\n\nlet UNUSED : String = \"u\"\n\nstruct H {\n  s : String\n}\n\nfn H::get(self : H) -> String {\n  self.s\n}\n\nfn dflt() -> String {\n  \"d\"\n}\n\nfn other() -> String {\n  \"o\"\n}\n\n#derive(Json)\npub struct P[T] {\n  #json(default = dflt())\n  pub v : String\n  #json(default = DV + H::{ s: \"h\" }.get())\n  pub w : String\n  pub x : Option[T]\n}\n"
+  let pkg = dt_pkg(["lib.pion"], [src])
+  assert_true(pkg_exports_internals(pkg, true), "pub generic #derive(Json) type")
+  assert_true(!pkg_exports_internals(pkg, false), "single package")
+  let stub = emit_pion_stub(pkg)
+  assert_true(str_contains(stub, "fn dflt() -> String {\n  \"d\"\n}"), stub)
+  assert_true(str_contains(stub, "let DV : String = \"c\""), stub)
+  assert_true(str_contains(stub, "fn H::get(self : H) -> String {\n  self.s\n}"), stub)
+  // What no default reaches stays folded.
+  assert_true(str_contains(stub, "fn other() -> Unit { panic() }"), stub)
+  assert_true(str_contains(stub, "let UNUSED : Unit = panic()"), stub)
+  // The stub hides the expansion and still answers the same.
+  assert_true(pkg_exports_internals(dt_pkg(["dl.pionstub"], [stub]), true), stub)
+  // Generic `#derive(Show)` and enums count too; anything else does not.
+  let show_enum = "import \"fmt\"\n#derive(Show)\npub enum E[T] {\n  A(T)\n  B\n}\n"
+  assert_true(pkg_exports_internals(dt_pkg(["lib.pion"], [show_enum]), true), show_enum)
+  let negs = [
+    "import \"json\"\n#derive(Json)\npub struct Q {\n  #json(default = 1)\n  n : Int\n}\n",
+    "import \"json\"\n#derive(Json)\nstruct R[T] {\n  x : Option[T]\n}\n",
+    "#derive(Eq)\npub struct S[T] {\n  x : T\n}\n",
+    "pub struct S[T] {\n  x : T\n}\nfn f() -> Int {\n  1\n}\n",
+  ]
+  for n in negs {
+    assert_true(!pkg_exports_internals(dt_pkg(["lib.pion"], [n]), true), n)
+  }
+}
+
+///|
+test "derive: #json(default) in a multi-file stub follows its file's import alias" {
+  // `x` names `fmt` in a.pion and `json` in z.pion: the single-file stub renames
+  // a.pion's alias, and the default expression must follow (it used to keep
+  // `x::show`, which then named the other file's package).
+  let a = "import \"json\"\nimport \"fmt\" as x\n\nfn dflt() -> String {\n  x::show(7)\n}\n\n#derive(Json)\npub struct P[T] {\n  #json(default = x::show(5) + dflt())\n  pub v : String\n  pub x : Option[T]\n}\n"
+  let z = "import \"json\" as x\n\nlet K : Int = 1\n\npub fn enc(n : Int) -> String {\n  x::to_string(n)\n}\n"
+  let stub = emit_pion_stub(dt_pkg(["a.pion", "z.pion"], [a, z]))
+  assert_true(str_contains(stub, "import \"fmt\" as __pion_al_0"), stub)
+  assert_true(str_contains(stub, "#json(default = (__pion_al_0::show(5) + dflt()))"), stub)
+  assert_true(str_contains(stub, "__pion_al_0::show(7)"), stub)
+  assert_true(!str_contains(stub, "x::show"), stub)
+}
+
+///|
+test "derive: two aliases of one provider package are one provider" {
+  let prov = "pub trait Show {\n  show(self : Self, sb : StringBuilder) -> Unit\n}\n"
+  let p1 = check_source_files_with_imports("fmtp", ["lib.pion"], [prov], [], true)
+  assert_eq(p1.diagnostics.length(), 0)
+  let p2 = check_source_files_with_imports("fmtq", ["lib.pion"], [prov], [], true)
+  assert_eq(p2.diagnostics.length(), 0)
+  let body = "#derive(Show)\npub struct S {\n  a : String\n}\n"
+  let ambiguous = fn(src : String) -> Bool {
+    let cr = check_source_files_with_imports(
+      "dt",
+      ["dt.pion"],
+      [src],
+      [imported_pkg_new("fmtp", p1.tc), imported_pkg_new("fmtq", p2.tc)],
+      true,
+    )
+    let mut n = 0
+    for d in cr.diagnostics {
+      if d.code == "E_DERIVE_AMBIGUOUS_PROVIDER" {
+        n = n + 1
+      }
+    }
+    n > 0
+  }
+  assert_true(!ambiguous("import \"fmtp\"\nimport \"fmtp\" as f2\n" + body), "same package twice")
+  assert_true(ambiguous("import \"fmtp\"\nimport \"fmtq\"\n" + body), "two packages")
+}
+
+///|
+test "derive: a multi-file stub keeps each derived type's own imports for its provider" {
+  // a.pion derives `Show` from `fmtp`, z.pion imports `fmtq` (another `Show`
+  // provider) for something else: the merged stub has both imports, and its
+  // re-expansion must still pick `fmtp` (`// @pion-derive-imports`).
+  let prov = "pub trait Show {\n  show(self : Self, sb : StringBuilder) -> Unit\n}\nimpl Show for String {\n  fn show(self : String, sb : StringBuilder) -> Unit {\n    sb.write_string(self)\n  }\n}\npub fn other() -> Int {\n  7\n}\n"
+  let p1 = check_source_files_with_imports("fmtp", ["lib.pion"], [prov], [], true)
+  assert_true(p1.diagnostics.length() == 0, check_result_to_json(p1.diagnostics))
+  let p2 = check_source_files_with_imports("fmtq", ["lib.pion"], [prov], [], true)
+  assert_true(p2.diagnostics.length() == 0, check_result_to_json(p2.diagnostics))
+  let imps = [imported_pkg_new("fmtp", p1.tc), imported_pkg_new("fmtq", p2.tc)]
+  let a = "import \"fmtp\"\n\n#derive(Show)\npub struct Rec {\n  pub v : String\n}\n\n#derive(Show)\npub enum E {\n  A(String)\n}\n"
+  let z = "import \"fmtq\"\n\npub fn z() -> Int {\n  fmtq::other()\n}\n"
+  let src_cr = check_source_files_with_imports("dl", ["a.pion", "z.pion"], [a, z], imps, true)
+  assert_true(src_cr.diagnostics.length() == 0, check_result_to_json(src_cr.diagnostics))
+  let stub = emit_pion_stub(dt_pkg(["a.pion", "z.pion"], [a, z]))
+  assert_true(str_contains(stub, "// @pion-derive-imports Rec|fmtp\n// @pion-derive-imports E|fmtp\nimport \"fmtp\" as fmtp\nimport \"fmtq\" as fmtq\n"), stub)
+  let stub_cr = check_source_files_with_imports("dl", ["dl.pionstub"], [stub], imps, true)
+  assert_true(stub_cr.diagnostics.length() == 0, check_result_to_json(stub_cr.diagnostics) + "\n" + stub)
+  // Re-emitted from the parsed stub, the lines survive.
+  let pr = parse_source("dl.pionstub", stub)
+  assert_eq(pr.file.stub_derive_imports.length(), 2)
+  assert_true(str_contains(emit_pion_stub(Package::{ name: "dl", files: [pr.file] }), "// @pion-derive-imports Rec|fmtp\n"), stub)
+  // Only `.pionstub` files read the lines; a plain source sees both imports.
+  assert_eq(parse_source("dl.pion", stub).file.stub_derive_imports.length(), 0)
+  // One file, two imports: no stub line, still ambiguous in the source.
+  let one = check_source_files_with_imports("dl", ["a.pion"], ["import \"fmtp\"\nimport \"fmtq\"\n" + "#derive(Show)\npub struct Rec {\n  pub v : String\n}\n"], imps, true)
+  let mut amb = 0
+  for d in one.diagnostics {
+    if d.code == "E_DERIVE_AMBIGUOUS_PROVIDER" {
+      amb = amb + 1
+    }
+  }
+  assert_eq(amb, 1)
+  // A single-file package's stub has no such line (0 bytes changed).
+  assert_true(!str_contains(emit_pion_stub(dt_pkg(["a.pion"], [a])), "@pion-derive-imports"), a)
+}
+
+///|
+test "derive: .pionsig names the provider package of each pub derived type" {
+  // Swapping `import "fmtp"` for `import "fmtq"` changes which `Show` a pub
+  // derived type implements without changing any signature: the `.pionsig`
+  // (a dependent's `pionc check` cache key) must change, and an alias rename
+  // or an unrelated import must not.
+  let prov = "pub trait Show {\n  show(self : Self, sb : StringBuilder) -> Unit\n}\nimpl Show for Int {\n  fn show(self : Int, sb : StringBuilder) -> Unit {\n    sb.write_string(self.to_string())\n  }\n}\npub fn other() -> Int {\n  7\n}\n"
+  let p1 = check_source_files_with_imports("fmtp", ["lib.pion"], [prov], [], true)
+  let p2 = check_source_files_with_imports("fmtq", ["lib.pion"], [prov], [], true)
+  let imps = [imported_pkg_new("fmtp", p1.tc), imported_pkg_new("fmtq", p2.tc)]
+  let body = "#derive(Show)\npub struct Rec {\n  pub v : Int\n}\n\n#derive(Show)\npub struct Box[T] {\n  pub v : T\n}\n\n#derive(Show)\nstruct Hidden {\n  v : Int\n}\n"
+  let sig_files = fn(paths : Array[String], srcs : Array[String]) -> String {
+    let cr = check_source_files_with_imports("dl", paths, srcs, imps, true)
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    emit_pionsig_tc(cr.pkg, cr.tc)
+  }
+  let sig_of = fn(src : String) -> String { sig_files(["a.pion"], [src]) }
+  let base = sig_of("import \"fmtp\"\n\n" + body)
+  assert_true(str_contains(base, "// @pion-derive-provider Box|Show=fmtp\n// @pion-derive-provider Rec|Show=fmtp\n"), base)
+  assert_true(!str_contains(base, "Hidden|"), base)
+  assert_eq(sig_of("import \"fmtp\" as f2\n\n" + body), base)
+  // A sibling file importing another provider for something else.
+  let z = "import \"fmtq\"\n\nfn z() -> Int {\n  fmtq::other()\n}\n"
+  assert_eq(sig_files(["a.pion", "z.pion"], ["import \"fmtp\"\n\n" + body, z]), base)
+  let swapped = sig_of("import \"fmtq\"\n\n" + body)
+  assert_true(swapped != base, swapped)
+  assert_true(str_contains(swapped, "// @pion-derive-provider Rec|Show=fmtq\n"), swapped)
+  // `parse_pionsig` reads past the lines: same entries either way.
+  match (parse_pionsig(base), parse_pionsig(swapped)) {
+    (Ok(a), Ok(b)) => assert_eq(serialize_pionsig(a), serialize_pionsig(b))
+    _ => assert_true(false, "parse_pionsig: " + base)
+  }
+  // No pub derived type: no line.
+  assert_true(!str_contains(sig_of("import \"fmtp\"\n\npub fn f() -> Int {\n  1\n}\n"), "@pion-derive-provider"), "plain")
+}

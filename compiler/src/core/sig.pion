@@ -748,7 +748,7 @@ pub fn emit_pionsig(pkg : Package) -> String {
 
 ///|
 pub fn emit_pionsig_tc(pkg : Package, tc : TypeChecker) -> String {
-  emit_pionsig(pkg) + mut_global_mark_lines(pkg, Some(tc))
+  emit_pionsig(pkg) + mut_global_mark_lines(pkg, Some(tc)) + derive_provider_mark_lines(pkg, tc)
 }
 
 ///|
@@ -13405,6 +13405,24 @@ fn stub_collect_reachable_priv_deps(
             mi = mi + 1
           }
         }
+        DStruct(sd) =>
+          // `#derive(Json)` re-expands from the stub into `Name::d__default_<f>`
+          // bodies that evaluate each `#json(default = <expr>)`: keep what they
+          // reach with real signatures and bodies, like a pub default argument.
+          if sd.derive_json {
+            let mut fi2 = 0
+            while fi2 < sd.fields.length() {
+              match sd.fields[fi2].json {
+                Some(a) =>
+                  match a.default_expr {
+                    Some(def) => stub_collect_refs_expr(def, q_names, q_methods)
+                    None => ()
+                  }
+                None => ()
+              }
+              fi2 = fi2 + 1
+            }
+          }
         DConst(cd) =>
           if !cd.is_pub {
             // A kept `#thread_local` stub carries only its type (no initializer).
@@ -13913,7 +13931,43 @@ pub fn pkg_has_generic_impl(pkg : Package) -> Bool {
 /// defining package instead of duplicating private helper call graphs.
 pub fn pkg_exports_internals(pkg : Package, multi_pkg : Bool) -> Bool {
   multi_pkg &&
-    (pkg_has_pub_generic_fn(pkg) || pkg_has_generic_impl(pkg) || pkg_has_complex_pub_default(pkg))
+    (pkg_has_pub_generic_fn(pkg) ||
+    pkg_has_generic_impl(pkg) ||
+    pkg_has_complex_pub_default(pkg) ||
+    pkg_has_derived_pub_generic(pkg))
+}
+
+///|
+/// A `pub` generic type with `#derive(Json)` / `#derive(Show)` expands into pub
+/// generic methods (`tc_expand_derives`), which downstream monomorphizes and
+/// whose bodies call the type's private helpers (`Name::d__default_<f>`, ...).
+/// Answered from the declarations themselves, so it holds before expansion
+/// (`TypeChecker::exports_internals` is set before `tc_expand_derives` runs)
+/// and on the `.pionstub`, which hides the expansion.
+fn pkg_has_derived_pub_generic(pkg : Package) -> Bool {
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    if f.derive_count > 0 {
+      let mut di = 0
+      while di < f.decls.length() {
+        match f.decls[di] {
+          DStruct(sd) =>
+            if sd.is_pub && sd.type_params.length() > 0 && (sd.derive_json || sd.derive_show) {
+              return true
+            }
+          DEnum(ed) =>
+            if ed.is_pub && ed.type_params.length() > 0 && (ed.derive_json || ed.derive_show) {
+              return true
+            }
+          _ => ()
+        }
+        di = di + 1
+      }
+    }
+    fi = fi + 1
+  }
+  false
 }
 
 ///|
@@ -14079,10 +14133,15 @@ fn emit_pion_stub_checked_impl(
   let file_stub_renames : Array[Map[String, String]] = []
   let mut al_n = 0
   let seen_imports : Map[String, Bool] = Map([])
+  // Import lines go after `// @pion-derive-imports`, which needs every alias.
+  let imp_sb = StringBuilder()
+  let file_aliases : Array[Array[String]] = []
+  let stub_aliases : Map[String, Bool] = Map([])
   fi = 0
   while fi < pkg.files.length() {
     let f = pkg.files[fi]
     let renames : Map[String, String] = Map([])
+    let f_als : Array[String] = []
     let mut ii = 0
     while ii < f.imports.length() {
       let imp = f.imports[ii]
@@ -14113,15 +14172,18 @@ fn emit_pion_stub_checked_impl(
       let key = imp.path + "\n" + emit_al
       if !seen_imports.contains(key) {
         seen_imports.set(key, true)
-        sb.write_string("import ")
-        sb.write_string(json_quote(imp.path))
-        sb.write_string(" as ")
-        sb.write_string(emit_al)
-        sb.write_string("\n")
+        imp_sb.write_string("import ")
+        imp_sb.write_string(json_quote(imp.path))
+        imp_sb.write_string(" as ")
+        imp_sb.write_string(emit_al)
+        imp_sb.write_string("\n")
       }
+      f_als.push(emit_al)
+      stub_aliases.set(emit_al, true)
       ii = ii + 1
     }
     file_stub_renames.push(renames)
+    file_aliases.push(f_als)
     fi = fi + 1
   }
   // `pub use` lines go through one dedicated alias per imported package path:
@@ -14143,11 +14205,12 @@ fn emit_pion_stub_checked_impl(
           let a = "__pion_rx_" + rx_n.to_string()
           rx_n = rx_n + 1
           rx_alias.set(path, a)
-          sb.write_string("import ")
-          sb.write_string(json_quote(path))
-          sb.write_string(" as ")
-          sb.write_string(a)
-          sb.write_string("\n")
+          imp_sb.write_string("import ")
+          imp_sb.write_string(json_quote(path))
+          imp_sb.write_string(" as ")
+          imp_sb.write_string(a)
+          imp_sb.write_string("\n")
+          stub_aliases.set(a, true)
           a
         }
       }
@@ -14156,6 +14219,8 @@ fn emit_pion_stub_checked_impl(
     }
     fi = fi + 1
   }
+  sb.write_string(derive_import_mark_lines(pkg, file_aliases, stub_aliases.length()))
+  sb.write_string(imp_sb.to_string())
   sb.write_string(rx_lines.to_string())
   let loc = StubLocCtx::{
     enabled: true,
@@ -14173,6 +14238,61 @@ fn emit_pion_stub_checked_impl(
     fi = fi + 1
   }
   stub_validate_roundtrip(pkg.name, sb.to_string(), ng_count)
+}
+
+///|
+/// `// @pion-derive-imports <Type>|<alias>,...` for each `#derive(Json|Show)`
+/// type of a multi-file package whose file sees fewer imports than the merged
+/// stub (`n_stub_aliases`): its re-expansion must choose the provider among
+/// that file's imports (`dv_provider`). Single-file packages and packages
+/// without such types get no line; a stub re-emitted from a parsed stub keeps
+/// its lines.
+fn derive_import_mark_lines(pkg : Package, file_aliases : Array[Array[String]], n_stub_aliases : Int) -> String {
+  let sb = StringBuilder()
+  if pkg.files.length() == 1 {
+    for item in pkg.files[0].stub_derive_imports {
+      sb.write_string(DERIVE_IMPORTS_MARK)
+      sb.write_string(item)
+      sb.write_string("\n")
+    }
+    return sb.to_string()
+  }
+  let mut fi = 0
+  while fi < pkg.files.length() && fi < file_aliases.length() {
+    let f = pkg.files[fi]
+    let als : Array[String] = []
+    for a in file_aliases[fi] {
+      if !als.contains(a) {
+        als.push(a)
+      }
+    }
+    if f.derive_count > 0 && als.length() < n_stub_aliases {
+      sig_sort_strs_fast(als)
+      let list = StringBuilder()
+      for a in als {
+        if list.length() > 0 {
+          list.write_string(",")
+        }
+        list.write_string(a)
+      }
+      for d in f.decls {
+        let name = match d {
+          DStruct(sd) => if sd.derive_json || sd.derive_show { sd.name } else { "" }
+          DEnum(ed) => if ed.derive_json || ed.derive_show { ed.name } else { "" }
+          _ => ""
+        }
+        if name.length() > 0 {
+          sb.write_string(DERIVE_IMPORTS_MARK)
+          sb.write_string(name)
+          sb.write_string("|")
+          sb.write_string(list.to_string())
+          sb.write_string("\n")
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  sb.to_string()
 }
 
 ///|
@@ -23372,7 +23492,10 @@ pub fn parse_pionsig(text : String) -> Result[PackageSig, String] {
   let mut i = 2
   while i < lines.length() {
     let line = lines[i]
-    if line.length() == 0 || handle_mark_at(line, 0) != 0 || starts_with_str(line, MUT_GLOBAL_MARK) {
+    if line.length() == 0 ||
+      handle_mark_at(line, 0) != 0 ||
+      starts_with_str(line, MUT_GLOBAL_MARK) ||
+      starts_with_str(line, DERIVE_PROVIDER_MARK) {
       i = i + 1
       continue
     }
