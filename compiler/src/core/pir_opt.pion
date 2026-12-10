@@ -2103,7 +2103,8 @@ fn pir_collect_field_uses_block(
 
 ///|
 /// Strict whitelist for block-scoped borrowed-read RC elimination (`Fusion 3`
-/// & `Fusion 4`) and same-package callee summaries (`arr_kind == 0/4/20`).
+/// & `Fusion 4`) and same-package callee summaries (`arr_kind == 0/4/20`, plus
+/// the borrowed `base_kind` when its element type is concrete).
 /// `arr_kind` encodes `base_kind = arr_kind & 3` (`1=Array, 2=FixedArray,
 /// 3=ImmArray`), bit `4` (`no_field_mut` on `mut`-field chains), bit `8`
 /// (`single_last_stmt`), and bit `16` (`field_borrow`, permitting array element
@@ -2227,9 +2228,15 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
 }
 
 ///|
-fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_field : String, vis : Array[String], st : Array[Int]) -> Bool {
+/// `bk`/`ety` (borrowed `base_kind` & element type) keep same-file callee scans
+/// type-disjoint like the caller's (`Array[Int]` writes cannot free `Array[S]`
+/// elements); non-concrete `ety` falls back to the untyped (`TUnit`) summary.
+fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_field : String, vis : Array[String], st : Array[Int], bk : Int, ety : Ty) -> Bool {
   if vis.length() >= 16 { st[0] = st[0] | 2; return false }
-  let ckey = if req_kind == 0 { key } else if req_kind == 20 { "@fm:" + mut_field + ":" + key } else { "@afm:" + mut_field + ":" + key }
+  let en = if bk == 0 { "" } else { pir_ty_concrete_norm(g, ety) }
+  let rk = if en.length() == 0 { req_kind } else { req_kind | bk }
+  let ckey0 = if req_kind == 0 { key } else if req_kind == 20 { "@fm:" + mut_field + ":" + key } else { "@afm:" + mut_field + ":" + key }
+  let ckey = if en.length() == 0 { ckey0 } else { "@ae" + bk.to_string() + ":" + en + ":" + ckey0 }
   let mut vi = 0
   while vi < vis.length() { if vis[vi] == ckey { st[0] = st[0] | 1; return false }; vi = vi + 1 }
   match g.no_arr_mut_cache.get(ckey) { Some(v) => return v; None => () }
@@ -2252,7 +2259,7 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
           let had_cyc = st[0]; let saved_b = st[1]; let saved_d = st[2]
           st[0] = 0; st[1] = 256; st[2] = 0
           vis.push(ckey)
-          let ok = pir_arr_borrow_scan_stmts(g, lg, clfn.body.stmts, 0, clfn.body.stmts.length(), clfn.body.tail, "", "", req_kind, TUnit, mut_field, vis, st)
+          let ok = pir_arr_borrow_scan_stmts(g, lg, clfn.body.stmts, 0, clfn.body.stmts.length(), clfn.body.tail, "", "", rk, ety, mut_field, vis, st)
           let _ = vis.pop()
           let sub_cyc = st[0]
           if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) { g.no_arr_mut_cache.set(ckey, ok) }
@@ -2440,7 +2447,7 @@ fn pir_arr_borrow_scan_stmts(
             if !(field_borrow && !no_field_mut) {
               let req_k = if field_borrow { 20 } else if no_field_mut { 4 } else { 0 }
               if targs.length() != 0 || dicts.length() != 0 ||
-                starts_with_str(key, "ext:") || !pir_fn_no_arr_mut_vis(g, lg, key, req_k, mut_field, vis, st) {
+                starts_with_str(key, "ext:") || !pir_fn_no_arr_mut_vis(g, lg, key, req_k, mut_field, vis, st, sub_kind & 3, arr_elem_ty) {
                 return false
               }
             }

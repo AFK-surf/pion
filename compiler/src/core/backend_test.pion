@@ -12261,6 +12261,136 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
 }
 
 ///|
+test "arr_borrow_callee_elem_ty_disjoint" {
+  // Same-file callee summaries compare the borrowed element type: guarded
+  // helpers that only mutate `Array[String]` / `Array[Int]` (directly or
+  // nested through a struct field) keep the `Array[Def]` borrow, while
+  // `Array[Def]` writes (param, struct field, top-level global, nested call)
+  // and outer `Array[Array[Def]]` / `Array[Option[Def]]` writes keep RC.
+  let src =
+    #|struct Def {
+    #|  name : String
+    #|  takes : Bool
+    #|}
+    #|struct Reg {
+    #|  defs : Array[Def]
+    #|}
+    #|struct Logs {
+    #|  lines : Array[String]
+    #|}
+    #|let G : Array[Def] = []
+    #|fn note(log : Array[String], s : String) -> Unit {
+    #|  let mut j = 0
+    #|  while j < s.length() {
+    #|    if s.code_unit_at(j) == 0 { log.push("nul") }
+    #|    j = j + 1
+    #|  }
+    #|  if log.length() < 4 { log.push(s) }
+    #|}
+    #|fn bump(counts : Array[Int], i : Int) -> Unit {
+    #|  let mut j = 0
+    #|  while j < 3 {
+    #|    if counts.length() == 0 { counts.push(0) }
+    #|    j = j + 1
+    #|  }
+    #|  counts[i % counts.length()] = counts[i % counts.length()] + 1
+    #|}
+    #|fn note_logs(l : Logs, s : String) -> Unit {
+    #|  note(l.lines, s)
+    #|  bump([0], s.length())
+    #|}
+    #|fn kill(xs : Array[Def], i : Int) -> Unit {
+    #|  let mut j = 0
+    #|  while j < 2 {
+    #|    if j == 1 { xs[i] = Def::{ name: "x", takes: false } }
+    #|    j = j + 1
+    #|  }
+    #|}
+    #|fn kill_field(r : Reg, i : Int) -> Unit {
+    #|  let mut j = 0
+    #|  while j < 2 {
+    #|    if j == 1 { r.defs.clear() }
+    #|    j = j + 1
+    #|  }
+    #|}
+    #|fn kill_global(i : Int) -> Unit {
+    #|  let mut j = 0
+    #|  while j < 2 {
+    #|    if j == i { let _ = G.pop() }
+    #|    j = j + 1
+    #|  }
+    #|}
+    #|fn kill_deep(log : Array[String], r : Reg, i : Int) -> Unit {
+    #|  note(log, "deep")
+    #|  kill_field(r, i)
+    #|}
+    #|fn kill_outer(xss : Array[Array[Def]], i : Int) -> Unit {
+    #|  let mut j = 0
+    #|  while j < 2 {
+    #|    if j == 1 { xss[i] = [] }
+    #|    j = j + 1
+    #|  }
+    #|}
+    #|fn kill_opt(os : Array[Option[Def]], i : Int) -> Unit {
+    #|  let mut j = 0
+    #|  while j < 2 {
+    #|    if j == 1 { os[i] = None }
+    #|    j = j + 1
+    #|  }
+    #|}
+    #|pub fn scan(defs : Array[Def], mode : Int, log : Array[String], counts : Array[Int], l : Logs, r : Reg) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < defs.length() {
+    #|    let d = defs[i]
+    #|    if d.takes { MODE_CALL }
+    #|    sum = sum + d.name.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn outer(xss : Array[Array[Def]]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < xss.length() {
+    #|    let inner = xss[i]
+    #|    kill_outer(xss, i)
+    #|    sum = sum + inner.length()
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+    #|pub fn opt(os : Array[Option[Def]]) -> Int {
+    #|  let mut sum = 0
+    #|  let mut i = 0
+    #|  while i < os.length() {
+    #|    let o = os[i]
+    #|    kill_opt(os, i)
+    #|    sum = sum + match o { Some(d) => d.name.length(); None => 0 }
+    #|    i = i + 1
+    #|  }
+    #|  sum
+    #|}
+  let calls = [
+    "note(log, d.name)", "bump(counts, i)", "note_logs(l, \"x\")", "kill(defs, i)",
+    "kill_field(r, i)", "kill_global(i)", "kill_deep(log, r, i)",
+  ]
+  let mut ci = 0
+  while ci < calls.length() {
+    let cr = check_source_files_full("et_disj", ["et.pion"], [src.replace("MODE_CALL", calls[ci])])
+    assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+    let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+    let f = j2_extract_fn(ssa, "export function w $pion_fn_scan(")
+    assert_true(f.contains("call $pion_rc_inc") == (ci >= 3), calls[ci] + " borrow mismatch:\n" + f)
+    if ci == 0 {
+      assert_true(j2_extract_fn(ssa, "export function w $pion_fn_outer(").contains("call $pion_rc_inc"), "outer must retain RC")
+      assert_true(j2_extract_fn(ssa, "export function w $pion_fn_opt(").contains("call $pion_rc_inc"), "opt must retain RC")
+    }
+    ci = ci + 1
+  }
+}
+
+///|
 test "p1_feff_sigs_hash_parity_and_invalidation" {
   let a_src =
     #|pub struct State {
@@ -17858,9 +17988,18 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
     #|  mut_holder_items(h)
     #|  s.length()
     #|}
-    #|pub fn neg_f3_req4_arr_push(h : ArrHolder, other : Array[Int]) -> Int {
+    #|pub fn pos_f3_req4_arr_push(h : ArrHolder, other : Array[Int]) -> Int {
     #|  let s = h.items[0]
     #|  push_other_arr(other)
+    #|  s.length()
+    #|}
+    #|fn set_same_arr(xs : Array[String]) -> Unit {
+    #|  let mut k = 0
+    #|  while k < 2 { xs[0] = "x"; k = k + 1 }
+    #|}
+    #|pub fn neg_f3_req4_same_arr(h : ArrHolder, other : Array[String]) -> Int {
+    #|  let s = h.items[0]
+    #|  set_same_arr(other)
     #|  s.length()
     #|}
   let cr = check_source_files_full("s3w3a", ["main.pion"], [src])
@@ -17896,10 +18035,13 @@ test "step3_w3a: LSMatch SSA phi promotion and Fusion 4 borrowed mut-field/mut-l
     ("neg_two_direct_aliases", ""),
     ("neg_temp_scrut_own", "l"),
     ("neg_f3_req4_field_mut", "w"),
-    ("neg_f3_req4_arr_push", "w"),
+    ("neg_f3_req4_same_arr", "w"),
   ]
   let f_f3_pure = j2_extract_fn(ssa, "export function w $pion_fn_pos_f3_req4_pure(")
   assert_true(f_f3_pure.length() > 0 && f_f3_pure.contains("call $pion_fn_pure_loop_add") && !f_f3_pure.contains("pion_rc_inc"), "pos_f3_req4_pure must elide rc_inc across non-inlined pure CItem:\n" + f_f3_pure)
+  // `Array[Int]` pushes in the callee cannot free an `Array[String]` element.
+  let f_f3_push = j2_extract_fn(ssa, "export function w $pion_fn_pos_f3_req4_arr_push(")
+  assert_true(f_f3_push.length() > 0 && f_f3_push.contains("call $pion_fn_push_other_arr") && !f_f3_push.contains("pion_rc_inc"), "pos_f3_req4_arr_push must elide rc_inc across a disjoint-type CItem:\n" + f_f3_push)
   let mut ni = 0
   while ni < neg_fns.length() {
     let (nm, rty) = neg_fns[ni]
