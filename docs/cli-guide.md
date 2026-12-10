@@ -297,10 +297,11 @@ Open it write-only (`read: false`): `open_options()` starts from `read: true`, a
 - Large bodies: `send_stream` hands the body over in pieces; `download(w, req, path, on_progress)` writes beside `path` and renames into place only after a 2xx answer arrived in full — on any failure `path` is left as it was, and the temporary file is removed (best effort: a failure to remove it is not reported).
 - Timeouts: `connect_timeout_ms`, `read_timeout_ms` and `timeout_ms` on the request.
 - Errors: `FetchError.kind` is fetch's own (`connect`, `tls`, `timeout`, `protocol`, …); `cause` carries the operating system's `IoError` when there is one (`connection_refused`).
-- Compression: `std/fetch` decodes no content coding and sends no `Accept-Encoding` of its own; a response that arrives encoded anyway is handed over with its encoded bytes as the body, so code that reads a body checks `Content-Encoding` first.
-  To have a body compressed in transit, a program sets `Accept-Encoding` itself, reads every `Content-Encoding` value of the response (one field can list several codings, and there can be several fields), passes over the statuses that have no body (`204`, `205`, `304`, and any answer to `HEAD`), decompresses gzip with the registry's `flate` under a limit (`gzip_decompress_with_limit`), and refuses any other coding or more than one.
-  That costs about 62 KB in a program that uses `std/fetch` (146,880 → 208,672 B stripped, `flate` 0.1.4, measured once at commit `945c9aa6` on Debian 13 with GCC 14.2 and GNU ld 2.44), 16.6 KB of it with `import "flate"` alone (its tables are built at start-up).
-  This guide has no tested example of it.
+- Compression: `fetch::accept_gzip(req, max)` asks for gzip and decodes a gzip body as it arrives, at most `max` decoded bytes (`BodyTooLarge` past that, so a small body that would decode to gigabytes is stopped).
+  Without it, `request()` and `get` refuse a 2xx body that arrives with a `Content-Encoding` anyway (`Protocol` at its first byte, the message naming `accept_gzip`; a `Content-Length` known to exceed `max_body_bytes` is `BodyTooLarge` first), unless the request set an `Accept-Encoding` of its own (then the bytes are handed over as they came, as `minimal()` always does).
+  With `accept_gzip` the response headers still describe the bytes on the connection (`Content-Length` is the encoded length), and a `download` that decodes gzip reports a `total` of `-1`; one answered with a plain body keeps its length.
+  The decoder adds about 12 KB of code to a program that calls `accept_gzip` (+11,890 B of `std/fetch` code: `std/fetch/size/gzip`, a `minimal()` request with `accept_gzip`, against `std/fetch/size/min`, the same request without it, built with the `std/fetch` of commit `d893237b`, which has no decoder; measured once on Debian 13 with GCC 14.2 and GNU ld 2.44) and nothing to one that does not; it is 4 to 8 times slower than the registry's `flate`, so for large compressed data set `Accept-Encoding` yourself and decode with `flate`'s `gzip_decompress_with_limit`, which costs about 62 KB (146,880 → 208,672 B stripped, `flate` 0.1.4, measured once at commit `945c9aa6` on the same machine).
+  This guide's examples do not use it; `std/fetch/e2e` tests it.
 
 **Example.**
 `§6 fetch: the file appears whole or not at all` downloads from a server the test runs on 127.0.0.1, then checks a 404 (exit 1, `http_status`), a refused connection (`connect` caused by `connection_refused`) and that only the good file is left.
@@ -420,7 +421,7 @@ The CLI conventions relman checks, one test each: exit codes 0 / 1 / 2; results 
 All sizes are stripped release executables (`--release --strip`); start-up times are the median of 1,000 runs of `--version` started with `fork` / `exec` / `wait4`, on an idle machine; downloads are 100 MiB from a server on the same machine.
 The full tables, machines and methods are in [`benchmarks/cli_rosetta/RESULTS.md`](../benchmarks/cli_rosetta/RESULTS.md).
 The numbers of the §2 table come from that file's latest run (its base commit and machines are named there) and are checked against it by `scripts/guide-snippets.py`, so a rerun that changes them fails the check until the guide follows.
-The other benchmark numbers are in §6 and §10. §6's cost of `flate` was measured once, at the commit and on the machine named next to it. In §10, the `hello` sizes with each linker come from the section "Pion on Linux with lld" of `RESULTS.md` (measured at the commit named there); the savings of the two GNU ld flags were measured separately, on the machines named next to them. The script checks none of them.
+The other benchmark numbers are in §6 and §10. §6's costs of `accept_gzip` and `flate` were each measured once, at the commit and on the machine named next to them. In §10, the `hello` sizes with each linker come from the section "Pion on Linux with lld" of `RESULTS.md` (measured at the commit named there); the savings of the two GNU ld flags were measured separately, on the machines named next to them. The script checks none of them.
 
 ## Appendix B. Common CLI needs and the API for each
 
@@ -469,7 +470,7 @@ The other benchmark numbers are in §6 and §10. §6's cost of `flate` was measu
 | HTTP(S) request | `fetch::get`, `fetch::request` + `fetch::send` |
 | Request headers, bearer token, proxy | `fetch::set_header`, `fetch::set_bearer`; `fetch::request` reads the proxy environment, `fetch::set_proxy` sets one |
 | Large body, download | `fetch::send_stream`, `fetch::download` |
-| Compressed transfer (gzip) | No tested example in this guide: set `Accept-Encoding`, read every `Content-Encoding` value, decompress with `flate` (registry) `gzip_decompress_with_limit` (§6) |
+| Compressed transfer (gzip) | `fetch::accept_gzip(req, max)`; for large data, `Accept-Encoding` of your own and `flate` (registry) `gzip_decompress_with_limit` (§6) |
 | TCP with a deadline | `dial::tcp_connect_timeout` |
 | JSON | `json::parse`, `json::stringify` |
 | JSON object to and from a `Map` | `json::map_to_string`, `json::map_from_str` |

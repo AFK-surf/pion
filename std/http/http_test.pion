@@ -488,6 +488,41 @@ test "parse_response_head keeps order, case and repeats" {
     debug_assert(parse_response_head(bad[i]) is Err(_), "accepted " + bad[i])
     i = i + 1
   }
+  // control bytes other than HTAB: refused, and the message repeats none
+  let esc = "\u{1b}]0;owned\u{7}"
+  let long = StringBuilder()
+  let mut r = 0
+  while r < 300 {
+    long.write_string("x")
+    r = r + 1
+  }
+  let ctl = [
+    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip" + esc,
+    "HTTP/1.1 200 OK\r\nLocation: /x\u{7f}",
+    "HTTP/1.1 200 OK" + esc,
+    "HTTP/1.1 2" + esc + " OK",
+    esc + "HTTP/1.1 200 OK",
+    "HTTP/1.1 200 OK\r\nX" + esc + ": v",
+    "HTTP/1.1 200 OK\r\n" + esc + "no colon at all, and long " + long.to_string(),
+  ]
+  for h in ctl {
+    match parse_response_head(h) {
+      Ok(_) => debug_assert(false, "accepted a control byte")
+      Err(e) => {
+        let mut k = 0
+        while k < e.length() {
+          let c = e.code_unit_at(k)
+          debug_assert(c >= 32 && c != 127, "control byte in the message: " + e)
+          k = k + 1
+        }
+        debug_assert(e.length() < 64, "the message repeats the peer's line: " + e)
+      }
+    }
+  }
+  match parse_response_head("HTTP/1.1 200 O\tK\r\nX-A: a\tb") {
+    Ok(h) => debug_assert(h.status_text == "O\tK" && h.values[0] == "a\tb", "HTAB kept")
+    Err(e) => debug_assert(false, "HTAB refused: " + e)
+  }
   debug_assert(is_token("X-Request-Id") && !is_token("") && !is_token("a b") && !is_token("a:b"), "is_token")
 }
 
