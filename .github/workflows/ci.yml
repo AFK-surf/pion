@@ -154,8 +154,7 @@ jobs:
           sh scripts/check-ci-policy.sh \
             --default-branch main --forbid-pr-cache-save \
             --allow-legacy-shard ci.yml:macos-arm64-e2e=3 \
-            --allow-legacy-shard ci.yml:linux-x86_64-e2e=2 \
-            --allow-legacy-shard ci.yml:linux-arm64-e2e=2
+            --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
           sh scripts/check-ci-policy.sh --self-test
           sh scripts/test-docs-index-merge.sh
           sh scripts/test-setup-pion-ci.sh
@@ -244,11 +243,23 @@ jobs:
             /tmp/pion-wasmi-target
           key: wasm-plugin-wasmi-linux-x64-${{ hashFiles('examples/wasm_plugin/hosts/rust_wasmi/Cargo.lock') }}
 
+      - name: Crashing test programs exit without a core dump helper
+        # The runner pipes core dumps to a helper (kernel.core_pattern = |...)
+        # that the kernel starts and waits for on every crash, even under
+        # RLIMIT_CORE=0. Many E2E suites crash programs on purpose (panics,
+        # traps, SIGABRT isolation), so each one paid that wait. A plain file
+        # pattern lets `ulimit -c 0` below skip the dump entirely.
+        run: |
+          echo "kernel.core_pattern was: $(cat /proc/sys/kernel/core_pattern)"
+          sudo sysctl -w kernel.core_pattern=core || echo "::warning title=core_pattern::could not set kernel.core_pattern"
+
       - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2)
         env:
           PION_REQUIRE_SANITIZERS: "1"
           PION_SKIP_WASM_PLUGIN_JS_E2E: "1"
-        run: sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2"
+        run: |
+          ulimit -c 0
+          sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2"
 
       - name: Wasm32 Plugin Non-JIT Native Host E2E (JS == Rust wasmi, shard 0)
         if: matrix.shard == 0
@@ -351,14 +362,10 @@ jobs:
           fi
 
   linux-arm64-e2e:
-    name: Linux ARM64 E2E (shard ${{ matrix.shard }}/2)
+    name: Linux ARM64 E2E
     runs-on: ubuntu-24.04-arm
     needs: [linux-arm64-bootstrap]
     timeout-minutes: 3
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -386,18 +393,30 @@ jobs:
       - name: Extract prebuilt out/
         run: tar -xf out-linux-arm64.tar
 
-      - name: test-linux (aarch64 --e2e-only --shard ${{ matrix.shard }}/2)
+      - name: Crashing test programs exit without a core dump helper
+        # The runner pipes core dumps to a helper (kernel.core_pattern = |...)
+        # that the kernel starts and waits for on every crash, even under
+        # RLIMIT_CORE=0. Many E2E suites crash programs on purpose (panics,
+        # traps, SIGABRT isolation), so each one paid that wait. A plain file
+        # pattern lets `ulimit -c 0` below skip the dump entirely.
+        run: |
+          echo "kernel.core_pattern was: $(cat /proc/sys/kernel/core_pattern)"
+          sudo sysctl -w kernel.core_pattern=core || echo "::warning title=core_pattern::could not set kernel.core_pattern"
+
+      - name: test-linux (aarch64 --e2e-only)
         env:
           PION_REQUIRE_SANITIZERS: "1"
-        run: sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2"
+        run: |
+          ulimit -c 0
+          sh scripts/test-linux.sh --e2e-only
 
       - name: Check 60s duration target
         if: always()
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job linux-arm64-e2e (${{ matrix.shard }}/2) duration: ${ELAPSED}s"
+          echo "Job linux-arm64-e2e duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::linux-arm64-e2e-${{ matrix.shard }} took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+            echo "::warning title=CI duration > 60s::linux-arm64-e2e took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
   windows-x86_64-bootstrap:
