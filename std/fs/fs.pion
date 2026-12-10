@@ -57,6 +57,15 @@ extern "C" fn c_fs_random() -> Int64 = "pion_fs_std_random"
 
 extern "C" fn c_fs_canonicalize(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_canonicalize"
 
+extern "C" fn c_fs_rename(
+  from : Ptr,
+  from_len : Int,
+  to : Ptr,
+  to_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_rename"
+
 extern "C" fn c_fs_rename_exchange(
   a : Ptr,
   a_len : Int,
@@ -78,6 +87,47 @@ extern "C" fn c_fs_symlink(
 extern "C" fn c_fs_lock(h : Int64, shared : Int, nonblock : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_lock"
 
 extern "C" fn c_fs_unlock(h : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_unlock"
+
+extern "C" fn c_fs_chmod(path : Ptr, len : Int, mode : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_chmod"
+
+extern "C" fn c_fs_readlink(path : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_fs_std_readlink"
+
+extern "C" fn c_fs_atomic_create(
+  path : Ptr,
+  len : Int,
+  tmp_name : Ptr,
+  tmp_len : Int,
+  fd_out : Ptr,
+  dir_out : Ptr,
+  mode_out : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_fs_std_atomic_create"
+
+extern "C" fn c_fs_atomic_commit(
+  fd : Int64,
+  dir : Int64,
+  tmp : Ptr,
+  tmp_len : Int,
+  path : Ptr,
+  path_len : Int,
+  keep_mode : Int64,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_atomic_commit"
+
+extern "C" fn c_fs_atomic_abort(fd : Int64, dir : Int64, tmp : Ptr, tmp_len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_fs_std_atomic_abort"
+
+extern "C" fn c_fs_copy_into(src : Ptr, src_len : Int, out : Int64, mode_out : Ptr, err_buf : Ptr, err_cap : Int) -> Int64 = "pion_fs_std_copy_into"
+
+extern "C" fn c_fs_copy_all(
+  src : Ptr,
+  src_len : Int,
+  dst : Ptr,
+  dst_len : Int,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_fs_std_copy_all"
 
 let ERR_BUF_CAP : Int = ioerr::RECORD_CAP
 
@@ -130,8 +180,10 @@ pub struct Metadata {
   pub ino : Int64
 }
 
-/// How `open` opens a file (Rust `OpenOptions`). Start from `open_options()`
-/// (read-only) and set fields. `append` writes always go to the end;
+/// How `open` opens a file (Rust `OpenOptions`). Fields are immutable (so
+/// options are `Send`): build them from `open_options()` (read-only) with
+/// struct update syntax, `fs::OpenOptions::{ ..fs::open_options(), write:
+/// true, create: true }`. `append` writes always go to the end;
 /// `create` / `truncate` / `create_new` need `write` or `append`;
 /// `create_new` fails when anything exists at the path (`O_EXCL` /
 /// `CREATE_NEW`, symlinks included); `mode` applies only when a file is
@@ -226,41 +278,102 @@ fn is_sep(c : Int) -> Bool {
   c == 47 || (is_windows() && c == 92)
 }
 
+/// Length of the root prefix of `p`, its trailing separator included; `0`
+/// for a relative path. The one definition of "root" that `entry_path`,
+/// `is_root_path` and `parent_path` share. POSIX: `/` (any run of leading
+/// separators counts as one). Windows (`\` and `/` both separate): `X:` /
+/// `X:\`; `\\?\X:` / `\\?\X:\` (and `\\.\`); `\\server\share` /
+/// `\\server\share\`; `\\?\UNC\server\share` / `...\`; else a
+/// leading separator.
+fn root_len(p : String) -> Int {
+  let b = p.to_bytes()
+  let n = b.length()
+  if n == 0 {
+    return 0
+  }
+  if !is_windows() {
+    return if b[0].to_int() == 47 { 1 } else { 0 }
+  }
+  let letter = fn(i : Int) -> Bool {
+    if i >= n {
+      return false
+    }
+    let c = b[i].to_int()
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+  }
+  let sep_at = fn(i : Int) -> Bool { i < n && is_sep(b[i].to_int()) }
+  // `X:` and `X:\`.
+  if letter(0) && n >= 2 && b[1].to_int() == 58 {
+    return if sep_at(2) { 3 } else { 2 }
+  }
+  if !sep_at(0) {
+    return 0
+  }
+  if !sep_at(1) {
+    return 1
+  }
+  // `\\?\` or `\\.\` prefixes.
+  if n >= 4 && (b[2].to_int() == 63 || b[2].to_int() == 46) && sep_at(3) {
+    if letter(4) && n >= 6 && b[5].to_int() == 58 {
+      return if sep_at(6) { 7 } else { 6 }
+    }
+    let up = if n >= 8 { lower_ascii(b.view(4, 7).to_string()) } else { "" }
+    if up == "unc" && sep_at(7) {
+      return unc_root_end(b, 8)
+    }
+    return 4
+  }
+  // `\\server\share`.
+  unc_root_end(b, 2)
+}
+
+/// End of `server\share[\]` starting at `start` (both names non-empty), or
+/// just the separators before `start` when they are not there.
+fn unc_root_end(b : Bytes, start : Int) -> Int {
+  let n = b.length()
+  let mut i = start
+  while i < n && !is_sep(b[i].to_int()) {
+    i = i + 1
+  }
+  if i == start || i >= n {
+    return if i == start { start } else { n }
+  }
+  let share = i + 1
+  let mut j = share
+  while j < n && !is_sep(b[j].to_int()) {
+    j = j + 1
+  }
+  if j == share {
+    return share
+  }
+  if j < n {
+    j + 1
+  } else {
+    j
+  }
+}
+
 /// The path that names the entry itself: trailing separators removed (a
 /// trailing `/` would make the OS resolve a final symlink and act on its
-/// target), roots kept (`/`; Windows `\`, `X:\`). Every API that acts on a
-/// name without following it goes through here.
+/// target), roots kept (`root_len`). Every API that acts on a name without
+/// following it goes through here.
 fn entry_path(path : String) -> String {
   let b = path.to_bytes()
+  let r = root_len(path)
   let mut end = b.length()
-  while end > 1 && is_sep(b[end - 1].to_int()) {
+  while end > r && end > 1 && is_sep(b[end - 1].to_int()) {
     end = end - 1
   }
   if end == b.length() {
     return path
   }
-  // Keep the separator of a Windows drive root (`C:\`, `\\?\C:\`).
-  if is_windows() && end >= 2 && b[end - 1].to_int() == 58 && (end == 2 || is_sep(b[end - 3].to_int())) {
-    end = end + 1
-  }
   b.view(0, end).to_string()
 }
 
-/// Whether `p` (already `entry_path`) is a filesystem root: `/`; Windows
-/// `\`, `/`, `X:`, `X:\` (also behind `\\?\`).
+/// Whether `p` (already `entry_path`) is a filesystem root (`root_len`).
 fn is_root_path(p : String) -> Bool {
-  let mut s = p
-  if is_windows() {
-    if s.starts_with("\\\\?\\") {
-      s = s.view(4, s.length()).to_string()
-    }
-    let b = s.to_bytes()
-    if b.length() >= 2 && b.length() <= 3 && b[1].to_int() == 58 && (b.length() == 2 || is_sep(b[2].to_int())) {
-      return true
-    }
-  }
-  let b = s.to_bytes()
-  b.length() == 1 && is_sep(b[0].to_int())
+  let r = root_len(p)
+  r > 0 && r >= p.length()
 }
 
 /// The last component of `p` (already `entry_path`); `\` separates only on
@@ -903,6 +1016,38 @@ fn canonicalize_impl(path : String) -> Result[String, ioerr::IoError] {
 }
 
 // ---- atomic exchange, symlinks ---------------------------------------------
+
+/// Renames `from` to `to` (Go `os.Rename`, Rust `fs::rename`): POSIX
+/// `rename(2)`; Windows, as Rust, renames the opened entry with
+/// `FileRenameInfoEx` (POSIX semantics: a read-only target, or one others
+/// hold open with delete sharing, is replaced too), falling back to
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` where that is unsupported. An
+/// existing file at `to` is replaced atomically (write a temporary file,
+/// then `rename` it over the target). Acts on the names: trailing separators
+/// are dropped and a final symlink is renamed, not followed. Never copies:
+/// another filesystem / volume is `CrossesDevices`. A file onto a directory
+/// is `IsADirectory`, a directory onto a file `NotADirectory`, onto a
+/// non-empty directory `DirectoryNotEmpty`; a directory replaces an empty
+/// directory (on Windows only through `FileRenameInfoEx`; the fallback says
+/// `AlreadyExists`). A directory into its own subtree is `InvalidInput`.
+/// Windows: a source or target another process holds open without delete
+/// sharing is `ResourceBusy` / `PermissionDenied`.
+pub fn rename(w : World, from : String, to : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  rename_impl(from, to)
+}
+
+fn rename_impl(from : String, to : String) -> Result[Unit, ioerr::IoError] {
+  let pf = entry_path(from)
+  let pt = entry_path(to)
+  let err_buf = new_err_buf()
+  let rc = c_fs_rename(pf.as_cstr(), pf.length(), pt.as_cstr(), pt.length(), err_buf, ERR_BUF_CAP)
+  if rc == 0 {
+    ptr_free(err_buf)
+    return Ok(())
+  }
+  Err(ctx(take_err(err_buf), ": " + from + " -> " + to))
+}
 
 /// Atomically swaps the two existing entries `a` and `b` (files, directories
 /// or links; each keeps its inode under the other's name): Linux

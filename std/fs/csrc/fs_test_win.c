@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static WCHAR *to_wide(const char *s) {
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
@@ -65,6 +66,76 @@ int32_t pion_fs_test_note(const char *line) {
     fprintf(stderr, "%s\n", line);
     fflush(stderr);
     return 0;
+}
+
+/* copy_all's tree-changing hook is POSIX-only (Windows holds directories
+ * open without delete sharing instead): nothing fires. */
+int32_t pion_fs_test_copy_hook(int32_t on, const char *outside_dir, const char *outside_file) {
+    (void)on;
+    (void)outside_dir;
+    (void)outside_file;
+    return 0;
+}
+
+int32_t pion_fs_test_mkfifo(const char *path) {
+    (void)path;
+    return -1;
+}
+
+int32_t pion_fs_test_umask(void) {
+    return 0;
+}
+
+#ifndef FSCTL_SET_REPARSE_POINT
+#define FSCTL_SET_REPARSE_POINT 0x000900A4
+#endif
+#ifndef IO_REPARSE_TAG_MOUNT_POINT
+#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003L
+#endif
+
+/* A directory junction `link` -> `target` (made absolute), as `mklink /J`
+ * does: an empty directory given mount-point reparse data. No privilege
+ * needed. 0 ok, -1 failure. */
+int32_t pion_fs_test_make_junction(const char *target, const char *link) {
+    WCHAR *wt = to_wide(target);
+    WCHAR *wl = to_wide(link);
+    int32_t rc = -1;
+    WCHAR full[1024];
+    DWORD n = wt ? GetFullPathNameW(wt, 1024, full, NULL) : 0;
+    if (wl && n > 0 && n < 1000 && CreateDirectoryW(wl, NULL)) {
+        WCHAR sub[1100];
+        size_t sl = 4 + (size_t)n;
+        memcpy(sub, L"\\??\\", 4 * sizeof(WCHAR));
+        memcpy(sub + 4, full, ((size_t)n + 1) * sizeof(WCHAR));
+        size_t subb = sl * sizeof(WCHAR), prb = (size_t)n * sizeof(WCHAR);
+        size_t path_bytes = subb + sizeof(WCHAR) + prb + sizeof(WCHAR);
+        size_t total = 8 + 8 + path_bytes;
+        BYTE *buf = (BYTE *)calloc(1, total);
+        if (buf) {
+            DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+            WORD dl = (WORD)(8 + path_bytes), so = 0, sb = (WORD)subb, po = (WORD)(subb + sizeof(WCHAR)), pb = (WORD)prb;
+            memcpy(buf, &tag, 4);
+            memcpy(buf + 4, &dl, 2);
+            memcpy(buf + 8, &so, 2);
+            memcpy(buf + 10, &sb, 2);
+            memcpy(buf + 12, &po, 2);
+            memcpy(buf + 14, &pb, 2);
+            memcpy(buf + 16, sub, subb);
+            memcpy(buf + 16 + po, full, prb);
+            HANDLE h = CreateFileW(wl, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+            DWORD got = 0;
+            if (h != INVALID_HANDLE_VALUE) {
+                if (DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf, (DWORD)total, NULL, 0, &got, NULL)) rc = 0;
+                CloseHandle(h);
+            }
+            free(buf);
+        }
+        if (rc != 0) RemoveDirectoryW(wl);
+    }
+    free(wt);
+    free(wl);
+    return rc;
 }
 
 #endif

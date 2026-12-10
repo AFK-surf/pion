@@ -1,0 +1,979 @@
+///| std/fs whole-file and whole-tree operations with error kinds: `mkdir -p`
+///| (`create_dir_all`), `chmod` (`set_permissions`), `readlink`
+///| (`read_link`), one-step reads and writes (`read_file` / `write_file`),
+///| crash-safe replacement (`write_atomic`) and `cp -pPR` (`copy_all`). The
+///| built-ins `fs_mkdir_p`, `fs_chmod`, `fs_readlink`, `fs_read_bytes`,
+///| `fs_write_bytes` and `fs_write_atomic_bytes` do the same jobs with `Bool`
+///| / `Result[_, String]`; these return `ioerr::IoError` so callers can branch
+///| on what went wrong.
+
+import "ioerr"
+
+/// The largest `Bytes` the runtime allocates (`PION_MAX_CONTAINER_LEN`,
+/// 2 GiB - 17 bytes): `read_file` of a longer file is `FileTooLarge`.
+let MAX_BYTES : Int = 2147483631
+
+// ---- create_dir_all -----------------------------------------------------------
+
+/// Creates directory `path` and every missing parent (Go `os.MkdirAll`,
+/// Rust `fs::create_dir_all`), each with mode `MODE_DIR` under the umask.
+/// `Ok` when `path` already is a directory (or a symlink to one). A component
+/// that exists but is not a directory is `NotADirectory`; a dangling symlink
+/// in the way is `AlreadyExists`. Two processes creating the same tree at once
+/// both succeed: a directory someone else created in between counts as
+/// created.
+pub fn create_dir_all(w : World, path : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  create_dir_all_impl(path)
+}
+
+/// `p` (already `entry_path`) without its last component and the separators
+/// before it, never cutting into its root (`root_len`); a root stays itself;
+/// `""` for a single relative name.
+fn parent_path(p : String) -> String {
+  if is_root_path(p) {
+    return p
+  }
+  let r = root_len(p)
+  let b = p.to_bytes()
+  let mut end = b.length()
+  while end > r && !is_sep(b[end - 1].to_int()) {
+    end = end - 1
+  }
+  while end > r && is_sep(b[end - 1].to_int()) {
+    end = end - 1
+  }
+  b.view(0, end).to_string()
+}
+
+fn not_a_dir(path : String) -> ioerr::IoError {
+  ioerr::new(ioerr::ErrorKind::NotADirectory, "exists and is not a directory: " + path)
+}
+
+fn create_dir_all_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  let p = entry_path(path)
+  // Walk up to the deepest existing ancestor, then create downwards.
+  let todo : Array[String] = []
+  let mut cur = p
+  while true {
+    match stat_raw(cur, true).1 {
+      Ok(m) => {
+        match m.kind {
+          Dir => break
+          _ => return Err(not_a_dir(cur))
+        }
+      }
+      Err(e) => {
+        if !ioerr::is_not_found(e) {
+          return Err(e)
+        }
+        todo.push(cur)
+        let parent = parent_path(cur)
+        if parent == "" || parent == cur {
+          break
+        }
+        cur = parent
+      }
+    }
+  }
+  let mut i = todo.length() - 1
+  while i >= 0 {
+    let d = todo[i]
+    match create_dir_impl(d, MODE_DIR) {
+      Ok(true) => ()
+      Ok(false) => {
+        // Something appeared there meanwhile: fine if it is a directory.
+        match stat_raw(d, true).1 {
+          Ok(m) => {
+            match m.kind {
+              Dir => ()
+              _ => return Err(not_a_dir(d))
+            }
+          }
+          Err(e) => {
+            if ioerr::is_not_found(e) {
+              return Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "a dangling symbolic link is in the way: " + d))
+            }
+            return Err(e)
+          }
+        }
+      }
+      Err(e) => return Err(e)
+    }
+    i = i - 1
+  }
+  Ok(())
+}
+
+// ---- set_permissions, read_link ---------------------------------------------
+
+/// A path ending in a separator names a directory: `Err` (`NotADirectory`, or
+/// `IsADirectory` with `missing_is_dir` when nothing is there, as POSIX
+/// `open(O_CREAT)` says) unless it is one, so POSIX and Windows agree. `Ok`
+/// for paths without a trailing separator and for roots.
+fn check_dir_suffix(path : String, missing_is_dir : Bool) -> Result[Unit, ioerr::IoError] {
+  let p = entry_path(path)
+  if p == path || is_root_path(p) {
+    return Ok(())
+  }
+  match stat_raw(p, true).1 {
+    Ok(m) => {
+      match m.kind {
+        Dir => Ok(())
+        _ => Err(ioerr::new(ioerr::ErrorKind::NotADirectory, "not a directory (the path ends in a separator): " + path))
+      }
+    }
+    Err(e) => {
+      // `new/` with an existing parent names a directory that is not there:
+      // a file cannot be created under that name (Linux `open(O_CREAT)`
+      // says EISDIR); a missing parent stays NotFound.
+      if ioerr::is_not_found(e) && missing_is_dir {
+        let parent = parent_path(p)
+        let parent_ok = parent == "" || stat_raw(parent, true).0 == 0
+        if parent_ok {
+          return Err(ioerr::new(ioerr::ErrorKind::IsADirectory, "the path ends in a separator, so it names a directory: " + path))
+        }
+      }
+      Err(e)
+    }
+  }
+}
+
+/// Sets the permission bits of `path` to `mode` (`0..=0o7777`, else
+/// `InvalidInput`; Go `os.Chmod`, Rust `fs::set_permissions`). Follows a
+/// final symbolic link, as `chmod(2)` does. POSIX applies every bit; Windows
+/// keeps only the read-only attribute: no owner write bit (`0o200`) makes
+/// the file read-only, an owner write bit makes it writable, and every other
+/// bit (execute, group, other, setuid, sticky) is ignored. A trailing
+/// separator requires a directory (`NotADirectory` otherwise).
+pub fn set_permissions(w : World, path : String, mode : Int) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  set_permissions_impl(path, mode)
+}
+
+fn set_permissions_impl(path : String, mode : Int) -> Result[Unit, ioerr::IoError] {
+  match check_dir_suffix(path, false) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_chmod(path.as_cstr(), path.length(), mode, err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+/// The target of symbolic link `path`, exactly as stored (Go `os.Readlink`,
+/// Rust `fs::read_link`); acts on the link itself (trailing separators are
+/// dropped). Not a link: `InvalidInput`. Windows reads symlinks and directory
+/// junctions: a relative symlink as stored, an absolute one or a junction
+/// without the NT `\??\` prefix (`\??\UNC\host\share` -> `\\host\share`).
+pub fn read_link(w : World, path : String) -> Result[String, ioerr::IoError] {
+  let _ = w
+  read_link_impl(path)
+}
+
+fn read_link_impl(path : String) -> Result[String, ioerr::IoError] {
+  let p = entry_path(path)
+  let err_buf = new_err_buf()
+  let r = c_fs_readlink(p.as_cstr(), p.length(), err_buf, ERR_BUF_CAP)
+  if ptr_is_null(r) {
+    return Err(ctx(take_err(err_buf), ": " + path))
+  }
+  let s = cstr_to_str(r)
+  ptr_free(r)
+  ptr_free(err_buf)
+  Ok(s)
+}
+
+// ---- read_file, write_file, write_atomic ------------------------------------
+
+/// The whole content of `path` (Go `os.ReadFile`, Rust `fs::read`). Reads
+/// until end of file: the size is only a first guess, so a file that grows
+/// while being read is read to its end at that moment, and FIFOs, pipes and
+/// `/proc` files (size 0) work too (a FIFO first waits for a writer, then
+/// reads until it closes). A directory is `IsADirectory`; more than
+/// 2,147,483,631 bytes (the `Bytes` limit) is `FileTooLarge`; a trailing
+/// separator on a non-directory is `NotADirectory`.
+pub fn read_file(w : World, path : String) -> Result[Bytes, ioerr::IoError] {
+  let _ = w
+  read_file_impl(path)
+}
+
+fn read_file_impl(path : String) -> Result[Bytes, ioerr::IoError] {
+  match check_dir_suffix(path, false) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let f = match open_raw(path, O_READ, MODE_FILE) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  let r = read_to_end(f)
+  let c = close_impl(f)
+  match r {
+    Ok(b) => {
+      match c {
+        Ok(_) => Ok(b)
+        Err(e) => Err(ctx(e, ": " + path))
+      }
+    }
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+fn too_large() -> ioerr::IoError {
+  ioerr::new(ioerr::ErrorKind::FileTooLarge, "larger than the 2 GiB Bytes limit")
+}
+
+/// Everything from the current offset to end of file.
+fn read_to_end(f : File) -> Result[Bytes, ioerr::IoError] {
+  let hint = match file_metadata_impl(f) {
+    Ok(m) => {
+      match m.kind {
+        File => m.size
+        _ => 0L
+      }
+    }
+    Err(e) => return Err(e)
+  }
+  read_with_hint(f, hint)
+}
+
+/// `read_to_end` with the size guess `hint` (a test seam: a hint below the
+/// real size is what a file growing during the read looks like).
+fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
+  if hint > MAX_BYTES.to_int64() {
+    return Err(too_large())
+  }
+  let mut cap = if hint > 0L { hint.to_int() } else { 8192 }
+  let mut buf = Bytes::new(cap)
+  let mut n = 0
+  while true {
+    if n == cap {
+      // Full: probe for more before growing, so a file read at exactly its
+      // size comes back without a copy.
+      match read_impl(f, CHUNK) {
+        Err(e) => return Err(e)
+        Ok(Eof) => return Ok(buf)
+        Ok(Data(d)) => {
+          let need = n.to_int64() + d.length().to_int64()
+          if need > MAX_BYTES.to_int64() {
+            return Err(too_large())
+          }
+          let mut grown = cap.to_int64() * 2L
+          if grown < need + CHUNK.to_int64() {
+            grown = need + CHUNK.to_int64()
+          }
+          if grown > MAX_BYTES.to_int64() {
+            grown = MAX_BYTES.to_int64()
+          }
+          let nb = Bytes::new(grown.to_int())
+          buf.blit_to(nb, 0, 0, n)
+          d.blit_to(nb, 0, n, d.length())
+          n = need.to_int()
+          buf = nb
+          cap = grown.to_int()
+        }
+      }
+      continue
+    }
+    let err_buf = new_err_buf()
+    let got = c_fs_read(f.handle, ptr_offset(bytes_data_ptr(buf), n.to_int64()), cap - n, err_buf, ERR_BUF_CAP)
+    if got < 0 {
+      return Err(take_err(err_buf))
+    }
+    ptr_free(err_buf)
+    if got == 0 {
+      break
+    }
+    n = n + got
+  }
+  if n == cap {
+    Ok(buf)
+  } else {
+    Ok(buf.slice(0, n))
+  }
+}
+
+/// The whole content of `path` as text (Rust `fs::read_to_string`):
+/// `read_file`, then the bytes must be valid UTF-8 — overlong forms,
+/// surrogates (U+D800..U+DFFF), code points past U+10FFFF and truncated
+/// sequences are `InvalidData`, whose message gives the byte offset. A
+/// leading byte-order mark is kept (as Rust and Go do). Every other error is
+/// `read_file`'s.
+pub fn read_to_string(w : World, path : String) -> Result[String, ioerr::IoError] {
+  let _ = w
+  read_to_string_impl(path)
+}
+
+fn read_to_string_impl(path : String) -> Result[String, ioerr::IoError] {
+  let b = match read_file_impl(path) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  let bad = utf8_error_at(b)
+  if bad >= 0 {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidData, "invalid UTF-8 at byte " + bad.to_string() + ": " + path))
+  }
+  Ok(b.to_string())
+}
+
+/// The offset of the first byte that does not start a valid UTF-8 sequence
+/// (RFC 3629: shortest form only, no surrogates, at most U+10FFFF), or -1.
+fn utf8_error_at(b : Bytes) -> Int {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int()
+    if c < 128 {
+      i = i + 1
+      continue
+    }
+    // Sequence length and the allowed range of the second byte.
+    let mut len = 0
+    let mut lo = 128
+    let mut hi = 191
+    if c >= 194 && c <= 223 {
+      len = 2
+    } else if c >= 224 && c <= 239 {
+      len = 3
+      if c == 224 {
+        lo = 160
+      } else if c == 237 {
+        hi = 159
+      }
+    } else if c >= 240 && c <= 244 {
+      len = 4
+      if c == 240 {
+        lo = 144
+      } else if c == 244 {
+        hi = 143
+      }
+    } else {
+      return i
+    }
+    if i + len > n {
+      return i
+    }
+    let c1 = b[i + 1].to_int()
+    if c1 < lo || c1 > hi {
+      return i
+    }
+    let mut k = 2
+    while k < len {
+      let ck = b[i + k].to_int()
+      if ck < 128 || ck > 191 {
+        return i
+      }
+      k = k + 1
+    }
+    i = i + len
+  }
+  -1
+}
+
+/// Writes `data` to `path`, creating it (mode `MODE_FILE` under the umask)
+/// or truncating it first (Go `os.WriteFile`, Rust `fs::write`). Not atomic
+/// and not synced: a crash or failure midway can leave a partial file (use
+/// `write_atomic` for that). A directory, or any path ending in a separator,
+/// is `IsADirectory` (`NotADirectory` when a file is there); text goes in as
+/// `s.to_bytes()`.
+pub fn write_file(w : World, path : String, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  write_file_impl(path, data)
+}
+
+fn write_file_impl(path : String, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  match check_dir_suffix(path, true) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let f = match open_raw(path, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  let r = write_all_impl(f, data)
+  let c = close_impl(f)
+  match r {
+    Ok(_) => {
+      match c {
+        Ok(_) => Ok(())
+        Err(e) => Err(ctx(e, ": " + path))
+      }
+    }
+    Err(e) => Err(ctx(e, ": " + path))
+  }
+}
+
+// ---- atomic replacement --------------------------------------------------------
+
+/// A file being written in place of `target`, replaced in one step by
+/// `atomic_commit` (Rust `tempfile::NamedTempFile::persist`, Go
+/// `renameio.PendingFile.CloseAtomicallyReplace`). `file` is the open
+/// temporary: write it with `write_all` / `write_str` like any `File` (it is
+/// open for reading and writing at offset 0) but do not `close` it —
+/// `atomic_commit` / `atomic_abort` do. `temp_path` is its path.
+pub struct AtomicFile {
+  pub file : File
+  pub temp_path : String
+  pub target : String
+  /// The target directory's descriptor (POSIX; `-1` on Windows and once
+  /// committed or aborted).
+  mut dir : Int64
+  /// Permission bits to give the file on commit (POSIX), `1` for read-only
+  /// (Windows), `-1` to keep what it was created with.
+  mut keep_mode : Int64
+  mut finished : Bool
+}
+
+/// Starts replacing `path`: creates the temporary `.<name>.tmp-<16 hex
+/// digits>` in the same directory (`.pion-tmp-<16 hex digits>` when
+/// `<name>` is longer than 232 bytes; `is_atomic_temp` recognizes both) with
+/// exclusive creation, mode `0o600`
+/// while written when the target exists (else `0o666` under the umask). The
+/// target is not touched until `atomic_commit`. If the program neither
+/// commits nor aborts (it crashes, or drops the `AtomicFile`), the temporary
+/// stays: find leftovers with `is_atomic_temp` (and see there before
+/// deleting any). A path
+/// ending in a separator, `.` or `..`, or a filesystem root is
+/// `InvalidInput`; a directory at `path` is `IsADirectory`.
+pub fn atomic_create(w : World, path : String) -> Result[AtomicFile, ioerr::IoError] {
+  let _ = w
+  atomic_create_impl(path)
+}
+
+fn atomic_create_impl(path : String) -> Result[AtomicFile, ioerr::IoError] {
+  if entry_path(path) != path {
+    return Err(invalid("the path must name a file, not end in a separator: " + path))
+  }
+  let last = last_component(path)
+  if last == "" || last == "." || last == ".." || is_root_path(path) {
+    return Err(invalid("the path must name a file: " + path))
+  }
+  let mut tries = 0
+  while tries < 100 {
+    let name = atomic_temp_name(last, random_hex16())
+    let cells = ptr_alloc(24L)
+    let err_buf = new_err_buf()
+    let tp = c_fs_atomic_create(
+      path.as_cstr(),
+      path.length(),
+      name.as_cstr(),
+      name.length(),
+      cells,
+      ptr_offset(cells, 8L),
+      ptr_offset(cells, 16L),
+      err_buf,
+      ERR_BUF_CAP,
+    )
+    if ptr_is_null(tp) {
+      let taken = ptr_read_i64(cells, 0L) == -2L
+      ptr_free(cells)
+      if !taken {
+        return Err(ctx(take_err(err_buf), ": " + path))
+      }
+      ptr_free(err_buf)
+      tries = tries + 1
+      continue
+    }
+    ptr_free(err_buf)
+    let tmp = cstr_to_str(tp)
+    ptr_free(tp)
+    let af = AtomicFile::{
+      file: File::{ handle: ptr_read_i64(cells, 0L), path: tmp },
+      temp_path: tmp,
+      target: path,
+      dir: ptr_read_i64(cells, 8L),
+      keep_mode: ptr_read_i64(cells, 16L),
+      finished: false,
+    }
+    ptr_free(cells)
+    return Ok(af)
+  }
+  Err(ioerr::new(ioerr::ErrorKind::AlreadyExists, "too many temporary name collisions beside " + path))
+}
+
+// ---- temporary names ---------------------------------------------------------------
+
+let HEX_DIGITS : String = "0123456789abcdef"
+
+/// 64 random bits as 16 lowercase hex digits.
+fn random_hex16() -> String {
+  let v = c_fs_random()
+  let sb = StringBuilder()
+  let mut shift = 60L
+  while shift >= 0L {
+    let d = ((v >> shift) & 15L).to_int()
+    sb.write_string(HEX_DIGITS.view(d, d + 1).to_string())
+    shift = shift - 4L
+  }
+  sb.to_string()
+}
+
+/// The temporary name `atomic_create` and `move_path` use beside a target
+/// called `name`: `.<name>.tmp-<token>`, or `.pion-tmp-<token>` when that
+/// would pass 255 bytes (`<name>` longer than 232 bytes). `token` is 16
+/// lowercase hex digits. The single definition `is_atomic_temp` matches.
+fn atomic_temp_name(name : String, token : String) -> String {
+  if name.length() > 232 {
+    ".pion-tmp-" + token
+  } else {
+    "." + name + ".tmp-" + token
+  }
+}
+
+fn is_hex16(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 16 {
+    return false
+  }
+  let mut i = 0
+  while i < 16 {
+    let c = b[i].to_int()
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Whether the file name `name` (a last component, as `read_dir` returns
+/// it) is a temporary that `atomic_create`, `write_atomic` or `move_path`
+/// makes: `.<target>.tmp-<16 lowercase hex digits>` or `.pion-tmp-<16 hex>`.
+/// Pure. A process that dies between `atomic_create` and commit / abort
+/// leaves one behind; this lets a program find them. There is deliberately
+/// no function that deletes them: another process may be writing that very
+/// file right now, and only the caller can tell it is abandoned — e.g. it
+/// is older than any write could take, or the program holds the lock that
+/// all its writers take. A typical cleanup at start-up, under such a lock:
+///
+/// ```
+/// for e in fs::read_dir(w, dir)? {
+///   if fs::is_atomic_temp(e.name) {
+///     let p = fs::join(dir, e.name)
+///     let m = fs::lstat(w, p)?
+///     if clock_now_ms(w) - m.mtime_ms > 3600000L { fs::remove_file(w, p)? }
+///   }
+/// }
+/// ```
+pub fn is_atomic_temp(name : String) -> Bool {
+  let n = name.length()
+  if n < 17 {
+    return false
+  }
+  let token = name.view(n - 16, n).to_string()
+  if !is_hex16(token) {
+    return false
+  }
+  let head = name.view(0, n - 16).to_string()
+  if head == ".pion-tmp-" {
+    return true
+  }
+  // `.<target>.tmp-` with a non-empty target.
+  head.length() > 6 && head.starts_with(".") && head.ends_with(".tmp-") && !head.contains("/") &&
+  !(is_windows() && head.contains("\\"))
+}
+
+/// Replaces the target with what was written, atomically: the temporary
+/// gets the existing target's permission bits (Windows: its read-only
+/// attribute; a new file keeps `0o666` under the umask, the owner is never
+/// carried over), is flushed to the device (`fsync`; Apple `F_FULLFSYNC`;
+/// Windows `FlushFileBuffers`), closed and renamed over the target (a
+/// symlink there is replaced itself, not written through); then (POSIX) the
+/// directory is flushed so the rename survives a crash too. After a crash at
+/// any point the target holds the old content or the new one, never a mix.
+/// Any failure before the rename removes the temporary and leaves the target
+/// alone; if only the final directory flush fails, the new content is in
+/// place and the `Err` says so. Committing a second time, or after
+/// `atomic_abort`, or after the caller closed `file`, is `InvalidInput`.
+pub fn atomic_commit(w : World, af : AtomicFile) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  atomic_commit_impl(af)
+}
+
+fn atomic_commit_impl(af : AtomicFile) -> Result[Unit, ioerr::IoError] {
+  if af.finished {
+    return Err(invalid("already committed or aborted: " + af.target))
+  }
+  af.finished = true
+  let h = af.file.handle
+  af.file.handle = -1L
+  let d = af.dir
+  af.dir = -1L
+  let err_buf = new_err_buf()
+  let rc = c_fs_atomic_commit(
+    h,
+    d,
+    af.temp_path.as_cstr(),
+    af.temp_path.length(),
+    af.target.as_cstr(),
+    af.target.length(),
+    af.keep_mode,
+    err_buf,
+    ERR_BUF_CAP,
+  )
+  match ok_unit(rc, err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + af.target))
+  }
+}
+
+/// Gives up: closes and removes the temporary; the target is untouched.
+/// Idempotent, and `Ok` after `atomic_commit` (nothing left to remove), so it
+/// can run on every exit path.
+pub fn atomic_abort(w : World, af : AtomicFile) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  atomic_abort_impl(af)
+}
+
+fn atomic_abort_impl(af : AtomicFile) -> Result[Unit, ioerr::IoError] {
+  if af.finished {
+    return Ok(())
+  }
+  af.finished = true
+  let h = af.file.handle
+  af.file.handle = -1L
+  let d = af.dir
+  af.dir = -1L
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_atomic_abort(h, d, af.temp_path.as_cstr(), af.temp_path.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, ": " + af.temp_path))
+  }
+}
+
+/// Replaces `path` with `data` so that after a crash or power loss `path`
+/// holds either the old content or the new one, never a mix (Go
+/// `google/renameio`, Rust `tempfile::persist`): `atomic_create`, one
+/// `write_all`, `atomic_commit` (`atomic_abort` when the write fails) — see
+/// those for the temporary's name, permission bits, links and errors.
+pub fn write_atomic(w : World, path : String, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  write_atomic_impl(path, data)
+}
+
+fn write_atomic_impl(path : String, data : Bytes) -> Result[Unit, ioerr::IoError] {
+  let af = match atomic_create_impl(path) {
+    Ok(af) => af
+    Err(e) => return Err(e)
+  }
+  match write_all_impl(af.file, data) {
+    Ok(_) => atomic_commit_impl(af)
+    Err(e) => Err(ctx(with_cleanup(e, af.temp_path, atomic_abort_impl(af)), ": " + path))
+  }
+}
+
+// ---- try_exists, move_path ------------------------------------------------------
+
+/// Whether `path` exists, following symbolic links (Rust
+/// `Path::try_exists`): `Ok(true)` when `stat` succeeds, `Ok(false)` only
+/// when it says `NotFound` (a dangling symlink included); any other failure
+/// — no permission on a parent, a symlink loop, a path through a file
+/// (`NotADirectory`) — is returned as `Err` rather than guessed.
+pub fn try_exists(w : World, path : String) -> Result[Bool, ioerr::IoError] {
+  let _ = w
+  try_exists_impl(path)
+}
+
+fn try_exists_impl(path : String) -> Result[Bool, ioerr::IoError] {
+  match stat_raw(path, true).1 {
+    Ok(_) => Ok(true)
+    Err(e) => {
+      if ioerr::is_not_found(e) {
+        Ok(false)
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+/// Moves `from` to `to` (Python `shutil.move`, `mv`): first `rename`. Only
+/// when that is `CrossesDevices` it copies instead: a regular file into a
+/// new temporary beside `to` (as `atomic_create`; bytes and permission bits,
+/// flushed to the device), anything else — a directory tree, a symlink —
+/// with `copy_all` into a temporary name beside `to`; then that temporary is
+/// renamed over `to` and only then is `from` removed (read-only directories
+/// in it made writable first). `to`
+/// names the result and follows `rename`'s rules (an existing file is
+/// replaced; a directory replaces only an empty directory — on Windows
+/// through `FileRenameInfoEx`, its `MoveFileExW` fallback says
+/// `AlreadyExists`), never "into" a directory. On one filesystem the move is one
+/// atomic rename. Across filesystems it is not atomic, but `to` holds the
+/// old entry or the complete new one at every moment, and `from` is removed
+/// only once `to` is in place. On failure before that, the temporary is
+/// removed and `from` and `to` are untouched; if removing `from` fails
+/// afterwards, `to` is complete and what could not be removed of `from`
+/// stays (the `Err` says so). A copied directory tree is not flushed to the
+/// device before `from` is removed (as `mv`); a copied file is.
+pub fn move_path(w : World, from : String, to : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  move_impl(from, to, false)
+}
+
+/// The temporary name `move_path` copies to: beside `to`, as `atomic_create`.
+fn sibling_temp(to : String) -> String {
+  let p = entry_path(to)
+  let parent = parent_path(p)
+  let name = atomic_temp_name(last_component(p), random_hex16())
+  if parent == "" {
+    name
+  } else {
+    join(parent, name)
+  }
+}
+
+/// `move_path`; `force_copy` takes the cross-filesystem branch without
+/// trying `rename` first (a test seam: crossing filesystems needs a second
+/// one).
+fn move_impl(from : String, to : String, force_copy : Bool) -> Result[Unit, ioerr::IoError] {
+  if !force_copy {
+    match rename_impl(from, to) {
+      Ok(_) => return Ok(())
+      Err(e) => {
+        if !ioerr::is_kind(e, ioerr::ErrorKind::CrossesDevices) {
+          return Err(e)
+        }
+      }
+    }
+  }
+  let src = entry_path(from)
+  let dst = entry_path(to)
+  let where_ = ": " + from + " -> " + to
+  let sm = match stat_raw(src, false).1 {
+    Ok(m) => m
+    Err(e) => return Err(ctx(e, where_))
+  }
+  let kind = sm.kind
+  match kind {
+    File => {
+      let af = match atomic_create_impl(dst) {
+        Ok(af) => af
+        Err(e) => return Err(ctx(e, where_))
+      }
+      let mode_cell = ptr_alloc(8L)
+      let err_buf = new_err_buf()
+      let n = c_fs_copy_into(src.as_cstr(), src.length(), af.file.handle, mode_cell, err_buf, ERR_BUF_CAP)
+      if n < 0L {
+        ptr_free(mode_cell)
+        let e = take_err(err_buf)
+        return Err(ctx(with_cleanup(e, af.temp_path, atomic_abort_impl(af)), where_))
+      }
+      ptr_free(err_buf)
+      let mode = ptr_read_i64(mode_cell, 0L)
+      ptr_free(mode_cell)
+      // The source's permission bits, not those of whatever `to` was.
+      af.keep_mode = mode
+      match atomic_commit_impl(af) {
+        Ok(_) => ()
+        Err(e) => return Err(ctx(e, where_))
+      }
+    }
+    _ => {
+      let tmp = sibling_temp(dst)
+      match copy_all_impl(src, tmp) {
+        Ok(_) => ()
+        Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
+      }
+      // Moving a directory to another parent rewrites its `..`, which needs
+      // write permission on the directory itself (POSIX `rename` EACCES):
+      // a read-only copy is renamed writable and given its mode afterwards.
+      let is_dir = match kind {
+        Dir => true
+        _ => false
+      }
+      let lift = is_dir && !is_windows() && (sm.mode & 128) == 0
+      if lift {
+        match set_permissions_impl(tmp, sm.mode | 128) {
+          Ok(_) => ()
+          Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
+        }
+      }
+      match rename_impl(tmp, dst) {
+        Ok(_) => ()
+        Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
+      }
+      if lift {
+        match set_permissions_impl(dst, sm.mode) {
+          Ok(_) => ()
+          Err(e) => return Err(ctx(e, " (the moved tree is complete but its top directory keeps owner write; the source was not removed)" + where_))
+        }
+      }
+    }
+  }
+  // The source goes as `rename` would take it: read-only directories in it
+  // are made writable first (`discard_impl`).
+  match discard_impl(src) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, " (the copy at the destination is complete; the source could not be removed entirely)" + where_))
+  }
+}
+
+/// `e` with a note when cleaning up after it failed too (`what` is left).
+fn with_cleanup(e : ioerr::IoError, what : String, cleanup : Result[Unit, ioerr::IoError]) -> ioerr::IoError {
+  match cleanup {
+    Ok(_) => e
+    Err(ce) => ctx(e, " (and " + what + " could not be removed and is left behind: " + ce.message + ")")
+  }
+}
+
+/// Removes a tree this package created (a `move_path` temporary) or is
+/// about to remove anyway (a moved source): `remove_all`, and where a
+/// read-only directory stops it (POSIX), each directory is given owner
+/// `rwx` first — walking without following links — and `remove_all` runs
+/// again. The one cleanup path for such trees; failure is returned, never
+/// swallowed.
+fn discard_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  match remove_all_impl(path) {
+    Ok(_) => return Ok(())
+    Err(e) => {
+      if is_windows() || !ioerr::is_permission_denied(e) {
+        return Err(e)
+      }
+    }
+  }
+  let wk = walker_impl(path, walk_options())
+  while true {
+    match walk_next_impl(wk) {
+      Ok(Some(e)) => {
+        match e.kind {
+          Dir => {
+            match entry_metadata_impl(e) {
+              Ok(m) => {
+                let _ = set_permissions_impl(e.path, m.mode | 448)
+              }
+              Err(_) => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      Ok(None) => break
+      Err(_) => ()
+    }
+  }
+  remove_all_impl(path)
+}
+
+// ---- copy_all -----------------------------------------------------------------
+
+/// Copies `src` to `dst` recursively, like Go `os.CopyFS` and `cp -pPR`:
+/// - a directory is copied with everything below it; a file or symbolic link
+///   at `src` is copied as that one entry; `dst` names the copy itself
+///   (never "into" an existing directory);
+/// - an existing directory at `dst` (or below it) is merged into; any other
+///   existing entry is never overwritten: `AlreadyExists` (a file or link in
+///   the way of a directory: `NotADirectory`);
+/// - permission bits are kept (`& 0o7777`, as `copy_file`; Windows: the
+///   read-only attribute); new directories are created `0o700` and get their
+///   final mode after their contents, so read-only directories copy fine;
+///   owners, timestamps and hard links are not kept;
+/// - symbolic links are recreated with the same target and never followed,
+///   in `src` or below `dst`, even if the tree changes during the copy
+///   (POSIX: every entry is opened relative to its parent's descriptor with
+///   `O_NOFOLLOW`; Windows: directories are held open without delete sharing,
+///   files are copied with `COPY_FILE_COPY_SYMLINK`); Windows directory
+///   junctions are recreated as junctions; an entry that vanishes meanwhile is
+///   skipped;
+/// - FIFOs, sockets and devices are `InvalidInput`; nesting deeper than 4096
+///   levels is `FilesystemLoop` (POSIX holds two descriptors per level);
+/// - `dst` equal to `src` or inside it is `InvalidInput` (checked on the
+///   canonical paths first, then again by file identity while copying).
+/// On error what was already copied stays, and directories not finished stay
+/// at `0o700`, so the caller can `remove_all(dst)`.
+pub fn copy_all(w : World, src : String, dst : String) -> Result[Unit, ioerr::IoError] {
+  let _ = w
+  copy_all_impl(src, dst)
+}
+
+/// A canonical path in the form used for comparisons (Windows: `/` -> `\`
+/// and ASCII case folded; the file-identity check while copying is exact).
+fn path_key(p : String) -> String {
+  if !is_windows() {
+    return p
+  }
+  lower_ascii(p.replace("/", "\\"))
+}
+
+/// Whether canonical `child` is `parent` or lies below it.
+fn is_within(child : String, parent : String) -> Bool {
+  let c = path_key(child)
+  let p = path_key(parent)
+  if c == p {
+    return true
+  }
+  if !c.starts_with(p) {
+    return false
+  }
+  let pb = p.to_bytes()
+  if pb.length() > 0 && is_sep(pb[pb.length() - 1].to_int()) {
+    return true
+  }
+  is_sep(c.to_bytes()[pb.length()].to_int())
+}
+
+/// Whether two `lstat` results name the same file (an unknown id never matches).
+fn same_file_id(a : Metadata, b : Metadata) -> Bool {
+  !(a.dev == 0L && a.ino == 0L) && a.dev == b.dev && a.ino == b.ino
+}
+
+/// The canonical path of the name `p` itself: its parent canonicalized and
+/// the last component appended unresolved, so a final symlink (even a
+/// dangling one) is not followed. `.` / `..` endings and roots are
+/// canonicalized whole.
+fn canonical_name(p : String) -> Result[String, ioerr::IoError] {
+  let last = last_component(p)
+  if is_root_path(p) || last == "." || last == ".." || last == "" {
+    return canonicalize_impl(p)
+  }
+  let parent = parent_path(p)
+  match canonicalize_impl(if parent == "" { "." } else { parent }) {
+    Ok(c) => Ok(join(c, last))
+    Err(e) => Err(e)
+  }
+}
+
+fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
+  let s = entry_path(src)
+  let d = entry_path(dst)
+  let where_ = ": " + src + " -> " + dst
+  if d != "" && is_root_path(d) {
+    return Err(invalid("the destination must not be a filesystem root" + where_))
+  }
+  let sm = match stat_raw(s, false).1 {
+    Ok(m) => m
+    Err(e) => return Err(ctx(e, where_))
+  }
+  // The same entry under two names: by file identity, links not followed.
+  match stat_raw(d, false).1 {
+    Ok(dm) => {
+      if same_file_id(sm, dm) {
+        return Err(invalid("source and destination are the same" + where_))
+      }
+    }
+    Err(_) => ()
+  }
+  match sm.kind {
+    Dir => {
+      let cs = match canonicalize_impl(s) {
+        Ok(c) => c
+        Err(e) => return Err(ctx(e, where_))
+      }
+      let cd = match canonical_name(d) {
+        Ok(c) => c
+        Err(e) => return Err(ctx(e, where_))
+      }
+      if is_within(cd, cs) {
+        return Err(invalid("the destination is inside the source" + where_))
+      }
+    }
+    _ => ()
+  }
+  let err_buf = new_err_buf()
+  match ok_unit(c_fs_copy_all(s.as_cstr(), s.length(), d.as_cstr(), d.length(), err_buf, ERR_BUF_CAP), err_buf) {
+    Ok(_) => Ok(())
+    Err(e) => Err(ctx(e, where_))
+  }
+}

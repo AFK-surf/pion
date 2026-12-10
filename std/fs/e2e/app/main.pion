@@ -5,7 +5,12 @@
 ///| gets it when the holder releases, and killing the holder frees it.
 ///| `config` and `upcase` are the two caller-side `ioerr` examples: branching
 ///| on `ErrorKind`, and `?` on `fs::` calls inside a `Result[_, String]`
-///| function.
+///| function. `mv` moves a file or tree into another directory with
+///| `move_path` (`rename`, or copy + remove across filesystems);
+///| `cpa`, `mkdirp-race`, `atomic-write` / `atomic-read`, `atomic-one` and
+///| `readfile` drive `copy_all`, `create_dir_all`, `write_atomic` and
+///| `read_file` from the script (concurrent writers, FIFOs, a file-size
+///| limit).
 import "fs"
 import "ioerr"
 import "os"
@@ -58,7 +63,7 @@ fn tool_cpr(w : World, src : String, dst : String) -> Unit {
             let _ = mustf(fs::copy_file(w, e.path, to), "copy " + e.path)
           }
           Symlink => {
-            let target = must(fs_readlink(w, e.path), "readlink " + e.path)
+            let target = mustf(fs::read_link(w, e.path), "readlink " + e.path)
             mustf(fs::symlink(w, target, to), "symlink " + to)
           }
           Other => io_println(w, "skip " + e.path)
@@ -404,6 +409,192 @@ fn tool_upcase(w : World, src : String, dst : String) -> Int {
   }
 }
 
+// ---- mv into a directory: fs::move_path (rename, or copy + remove) ------------
+
+fn base_of(path : String) -> String {
+  let b = path.to_bytes()
+  let mut end = b.length()
+  while end > 1 && (b[end - 1].to_int() == 47 || (fs::is_windows() && b[end - 1].to_int() == 92)) {
+    end = end - 1
+  }
+  let mut start = end
+  while start > 0 && !(b[start - 1].to_int() == 47 || (fs::is_windows() && b[start - 1].to_int() == 92)) {
+    start = start - 1
+  }
+  b.view(start, end).to_string()
+}
+
+/// `mv src dst_dir`: moves `src` (a file or a whole tree) into `dst_dir`
+/// with `fs::move_path`, saying whether it stayed on one filesystem (the
+/// source's device before and the destination's after tell).
+fn move_into(w : World, src : String, dst_dir : String) -> Result[String, ioerr::IoError] {
+  let dst = fs::join(dst_dir, base_of(src))
+  let before = fs::lstat(w, src)?
+  let dir_dev = fs::stat(w, dst_dir)?.dev
+  fs::move_path(w, src, dst)?
+  Ok(if before.dev == dir_dev { "renamed" } else { "copied across devices" })
+}
+
+fn tool_mv(w : World, src : String, dst_dir : String) -> Int {
+  match move_into(w, src, dst_dir) {
+    Ok(how) => {
+      io_println(w, "mv: " + how)
+      0
+    }
+    Err(e) => {
+      io_println(w, "mv error: " + ioerr::kind_name(e.kind) + ": " + e.message)
+      4
+    }
+  }
+}
+
+// ---- copy_all, create_dir_all, write_atomic, read_file ----------------------
+
+fn tool_cpa(w : World, src : String, dst : String) -> Int {
+  match fs::copy_all(w, src, dst) {
+    Ok(_) => {
+      io_println(w, "cpa ok")
+      0
+    }
+    Err(e) => {
+      io_println(w, "cpa error: " + ioerr::kind_name(e.kind))
+      5
+    }
+  }
+}
+
+/// Creates `<base>/<i>/<j>` for i, j < n, racing another process doing the
+/// same: every call must succeed.
+fn tool_mkdirp_race(w : World, base : String, n : Int) -> Unit {
+  let mut i = 0
+  while i < n {
+    let mut j = 0
+    while j < n {
+      mustf(fs::create_dir_all(w, fs::join(fs::join(base, i.to_string()), j.to_string())), "create_dir_all")
+      j = j + 1
+    }
+    i = i + 1
+  }
+  io_println(w, "mkdirp ok")
+}
+
+/// 64 KiB + seed bytes, every byte derived from `seed` and its position.
+fn pattern(seed : Int) -> Bytes {
+  let n = 65536 + seed
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = ((i * 7 + seed * 31) & 255).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+fn tool_atomic_write(w : World, path : String, seed : Int, n : Int) -> Unit {
+  let data = pattern(seed)
+  let mut i = 0
+  while i < n {
+    mustf(fs::write_atomic(w, path, data), "write_atomic")
+    i = i + 1
+  }
+  io_println(w, "writer " + seed.to_string() + " ok")
+}
+
+/// Reads `path` `n` times: every read must be exactly one writer's pattern.
+fn tool_atomic_read(w : World, path : String, n : Int, seeds : Array[Int]) -> Unit {
+  let mut i = 0
+  let mut seen = 0
+  while i < n {
+    let b = mustf(fs::read_file(w, path), "read_file")
+    let seed = b.length() - 65536
+    let mut known = false
+    let mut k = 0
+    while k < seeds.length() {
+      if seeds[k] == seed {
+        known = true
+      }
+      k = k + 1
+    }
+    check(known, "a read of " + b.length().to_string() + " bytes matches no writer")
+    let want = pattern(seed)
+    let mut j = 0
+    while j < b.length() {
+      check(b[j] == want[j], "byte " + j.to_string() + " of a read mixes writers")
+      j = j + 1
+    }
+    seen = seen + 1
+    i = i + 1
+  }
+  io_println(w, "reader ok " + seen.to_string())
+}
+
+/// One `write_atomic` of `n` bytes: prints `ok` or the error kind.
+fn tool_atomic_one(w : World, path : String, n : Int) -> Unit {
+  match fs::write_atomic(w, path, Bytes::new(n)) {
+    Ok(_) => io_println(w, "atomic ok")
+    Err(e) => io_println(w, "atomic error: " + ioerr::kind_name(e.kind))
+  }
+}
+
+fn num(s : String) -> Int {
+  match s.to_int() {
+    Some(n) => n
+    None => panic("not a number: " + s)
+  }
+}
+
+fn tool_readfile(w : World, path : String) -> Unit {
+  let b = mustf(fs::read_file(w, path), "read_file " + path)
+  io_println(w, "readfile " + b.length().to_string() + " " + b.to_string())
+}
+
+// ---- descriptor limit: copy_all / remove_all on a tree deeper than it --------
+
+/// `<dir>` holding `n` nested directories `d/d/...` and a file at the bottom.
+fn tool_mkdeep(w : World, dir : String, n : Int) -> Unit {
+  let mut p = dir
+  let mut i = 0
+  while i < n {
+    p = fs::join(p, "d")
+    i = i + 1
+  }
+  mustf(fs::create_dir_all(w, p), "create_dir_all deep")
+  mustf(fs::write_file(w, fs::join(p, "bottom"), "b".to_bytes()), "bottom")
+  io_println(w, "mkdeep ok")
+}
+
+/// Runs `copy_all` (`cpa`) or `remove_all` (`rma`) on `src`, prints the
+/// error kind and code, then opens 40 files at once to show the failed call
+/// left no descriptor open (the caller lowers RLIMIT_NOFILE first).
+fn tool_fdlimit(w : World, op : String, src : String, dst : String) -> Int {
+  let r = if op == "cpa" { fs::copy_all(w, src, dst) } else { fs::remove_all(w, src) }
+  let what = match r {
+    Ok(_) => "ok"
+    Err(e) => ioerr::kind_name(e.kind) + " code=" + e.code.to_string()
+  }
+  let files : Array[fs::File] = []
+  let mut i = 0
+  while i < 40 {
+    match fs::create_temp(w, "", "pion-fd-probe-*") {
+      Ok(f) => files.push(f)
+      Err(e) => {
+        io_println(w, op + ": " + what + "; leak: could open only " + i.to_string() + " files: " + e.message)
+        return 6
+      }
+    }
+    i = i + 1
+  }
+  let mut j = 0
+  while j < files.length() {
+    let f = files[j]
+    let _ = fs::close(w, f)
+    let _ = fs::remove_file(w, f.path)
+    j = j + 1
+  }
+  io_println(w, op + ": " + what + "; 40 files opened after it")
+  0
+}
+
 pub fn main(w : World) -> Int {
   let a = world_args(w)
   let mode = if a.length() > 1 { a[1] } else { "" }
@@ -435,8 +626,26 @@ pub fn main(w : World) -> Int {
     return tool_config(w, rest[0])
   } else if mode == "upcase" {
     return tool_upcase(w, rest[0], rest[1])
+  } else if mode == "mv" {
+    return tool_mv(w, rest[0], rest[1])
+  } else if mode == "cpa" {
+    return tool_cpa(w, rest[0], rest[1])
+  } else if mode == "mkdirp-race" {
+    tool_mkdirp_race(w, rest[0], num(rest[1]))
+  } else if mode == "atomic-write" {
+    tool_atomic_write(w, rest[0], num(rest[1]), num(rest[2]))
+  } else if mode == "atomic-read" {
+    tool_atomic_read(w, rest[0], num(rest[1]), [0, 1, 2])
+  } else if mode == "atomic-one" {
+    tool_atomic_one(w, rest[0], num(rest[1]))
+  } else if mode == "mkdeep" {
+    tool_mkdeep(w, rest[0], num(rest[1]))
+  } else if mode == "fdlimit" {
+    return tool_fdlimit(w, rest[0], rest[1], if rest.length() > 2 { rest[2] } else { "" })
+  } else if mode == "readfile" {
+    tool_readfile(w, rest[0])
   } else {
-    panic("usage: fs_e2e rmrf|cpr|find|hash|mkfixture|hold|hold-shared|wait|drive|config|upcase ...")
+    panic("usage: fs_e2e rmrf|cpr|cpa|mv|find|hash|mkfixture|hold|hold-shared|wait|drive|config|upcase|mkdirp-race|atomic-write|atomic-read|atomic-one|readfile|mkdeep|fdlimit ...")
   }
   0
 }
