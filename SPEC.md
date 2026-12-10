@@ -1408,7 +1408,15 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   in-place reverse for arrays with `elem_stride <= 64`, i.e. 8B/1B/4B elements and 2..=8-field flat structs;
   flat inline struct arrays with `elem_stride > 64` (`9..=16` fields) are lowered inline by the compiler via word-wise swaps and must not call `pion_arr_reverse`)
 - `void*   pion_arr_join(void *a, void *sep);` (`arr.join(sep) -> String` for `Array[String]`)
-- `void    pion_arr_sort_int(void *a);` (`arr.sort() -> Unit` for `Array[Int]` / `Array[Int64]`)
+- `void    pion_arr_sort_int(void *a);` (retained runtime ABI: ascending signed sort of an `elem_stride` 8 / 4 array, unsigned for stride 1;
+  `.sort()` no longer calls it, but an explicit `extern "C"` declaration may (Wasm32 still materializes it on demand from `wasm_rt_ssa`).
+  `arr.sort() -> Unit` for `Array[Int]` / `Array[Int64]` lowers to a call of a unit-local QBE introsort `$__pion_<pkg>isort<4|8>_arr(l %a)` for the element width (`compiler/src/core/sort_int.pion`),
+  emitted once per unit that sorts and shared verbatim by Native and Wasm32 (`libpionrt.a +0 B`, `0 B` in units that do not sort):
+  one pass that returns on non-decreasing input and reverses in place input that starts with a strict descent and never rises,
+  else a pivot from a deterministic LCG (above 128 elements: nine consecutive LCG states in three groups of three, each giving an index mod n that may repeat, and the median of the three group medians;
+  at `<= 128` elements: the median of three), branchless Lomuto partition, a sweep that moves out the run equal to the left neighbour's pivot,
+  recursion on the smaller side (stack depth `O(log n)`), insertion sort at `<= 20` elements and heapsort past `2 * floor(log2 n)` levels (worst case `O(n log n)`);
+  equal integers are indistinguishable, so the result is element-for-element the one `pion_arr_sort_int` gives)
 - `void    pion_arr_sort_str(void *a);` (`arr.sort() -> Unit` for `Array[String]`)
 
 **String-Keyed Hash Map (`PionMap` — open addressing FNV-1a, 64-bit value slots):**

@@ -527,4 +527,242 @@ for CASE in "rem_neg" "rem_eq" "ins_neg" "ins_gt"; do
 done
 echo "6-7. Array remove/insert/index_of (1B/4B/8B/RC/flat/Eq/Imm/Fixed + ASan + Wasm32 + 4x OOB traps) -> OK"
 
+# 8. Integer Array.sort (unit-local QBE introsort, `Int` 4B / `Int64` 8B): six shapes
+#    (random with equal keys, sorted, reversed, all equal, organ pipe, sawtooth) at
+#    sizes 0..40 then n * 3 + 7 up to 5000, in order + same multiset, Native + Wasm32;
+#    then the emitted helpers against libc qsort, element for element, with the
+#    heapsort fallback forced too (depth budget 0).
+cat > "$TMP_DIR/sort.pion" <<'EOF'
+fn shape_val(shape : Int, i : Int, n : Int, x : Int64) -> Int64 {
+  if shape == 0 {
+    if (i & 7) == 0 { x >> 1 } else { (x >> 50) - 4096L }
+  } else if shape == 1 {
+    i.to_int64()
+  } else if shape == 2 {
+    (n - i).to_int64()
+  } else if shape == 3 {
+    7L
+  } else if shape == 4 {
+    if i < n / 2 { i.to_int64() } else { (n - i).to_int64() }
+  } else {
+    (i % 17).to_int64()
+  }
+}
+
+// Sorts Array[Int64] and Array[Int] of six shapes at sizes 0..40 then n * 3 + 7
+// up to 5000 and checks order plus multiset (sum, xor); returns the number checked.
+fn check_sorts() -> Int {
+  let mut checked = 0
+  let mut shape = 0
+  while shape < 6 {
+    let mut n = 0
+    while n <= 5000 {
+      let a : Array[Int64] = []
+      let b : Array[Int] = []
+      let mut x = -7046029254386353131L + shape.to_int64()
+      let mut sum = 0L
+      let mut xr = 0L
+      let mut sum4 = 0L
+      let mut xr4 = 0
+      let mut i = 0
+      while i < n {
+        x = x * 6364136223846793005L + 1442695040888963407L
+        let v = shape_val(shape, i, n, x)
+        a.push(v)
+        let v4 = v.to_int()
+        b.push(v4)
+        sum = sum + v
+        xr = xr ^ v
+        sum4 = sum4 + v4.to_int64()
+        xr4 = xr4 ^ v4
+        i = i + 1
+      }
+      a.sort()
+      b.sort()
+      let mut s2 = 0L
+      let mut x2 = 0L
+      let mut s4 = 0L
+      let mut x4 = 0
+      let mut j = 0
+      while j < n {
+        if j > 0 && a[j - 1] > a[j] { panic("Int64 order shape=\{shape} n=\{n} j=\{j}") }
+        if j > 0 && b[j - 1] > b[j] { panic("Int order shape=\{shape} n=\{n} j=\{j}") }
+        s2 = s2 + a[j]
+        x2 = x2 ^ a[j]
+        s4 = s4 + b[j].to_int64()
+        x4 = x4 ^ b[j]
+        j = j + 1
+      }
+      if s2 != sum || x2 != xr { panic("Int64 multiset shape=\{shape} n=\{n}") }
+      if s4 != sum4 || x4 != xr4 { panic("Int multiset shape=\{shape} n=\{n}") }
+      checked = checked + 2
+      n = if n < 40 { n + 1 } else { n * 3 + 7 }
+    }
+    shape = shape + 1
+  }
+  checked
+}
+
+pub fn main(world : World) -> Int {
+  let lo = -2147483647 - 1
+  let e : Array[Int] = [2147483647, lo, 0, -1, lo, 5]
+  e.sort()
+  let l : Array[Int64] = [9223372036854775807L, -9223372036854775807L - 1L, 0L, -1L]
+  l.sort()
+  io_println(world, "sort:\{check_sorts()}|\{e[0]},\{e[1]},\{e[2]},\{e[5]}|\{l[0]},\{l[3]}")
+  0
+}
+EOF
+EXP_SORT='sort:540|-2147483648,-2147483648,-1,2147483647|-9223372036854775808,9223372036854775807'
+"$PIONC" build --release -o "$TMP_DIR/sort_rel" "$TMP_DIR/sort.pion"
+OUT_SORT="$("$TMP_DIR/sort_rel")"
+if [ "$OUT_SORT" != "$EXP_SORT" ]; then
+  echo "FAIL: sort native mismatch: $OUT_SORT" >&2
+  exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  "$PIONC" build --release --target wasm32 -o "$TMP_DIR/sort.wasm" "$TMP_DIR/sort.pion"
+  OUT_SORT_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/sort.wasm")"
+  if [ "$OUT_SORT_WASM" != "$EXP_SORT" ]; then
+    echo "FAIL: sort Wasm32 mismatch: $OUT_SORT_WASM" >&2
+    exit 1
+  fi
+fi
+# The runtime ABI entry stays reachable by an explicit extern "C" declaration:
+# a --wasm-plugin calling it materializes the on-demand Wasm32 template (no imports).
+if command -v node >/dev/null 2>&1; then
+  cat > "$TMP_DIR/sort_plug.pion" <<'EOF'
+extern "C" fn direct_sort(a : Ptr) -> Unit = "pion_arr_sort_int"
+
+// A `PionArray` header (`len`, `cap`, `elem_is_obj`, `elem_stride`, `data`)
+// over `n` slots of `stride` bytes, filled with a scrambled sequence.
+fn fake_arr(n : Int, stride : Int) -> Ptr {
+  let h = ptr_alloc(32L)
+  let d = ptr_alloc((n * stride).to_int64())
+  ptr_write_i64(h, 0L, n.to_int64())
+  ptr_write_i64(h, 8L, n.to_int64())
+  ptr_write_i32(h, 16L, 0)
+  ptr_write_i32(h, 20L, stride)
+  ptr_write_ptr(h, 24L, d)
+  let mut i = 0
+  while i < n {
+    let v = (n - i) * 37 % 101 - 50
+    let off = (i * stride).to_int64()
+    if stride == 8 {
+      ptr_write_i64(d, off, v.to_int64())
+    } else if stride == 4 {
+      ptr_write_i32(d, off, v)
+    } else {
+      ptr_write_u8(d, off, v + 50)
+    }
+    i = i + 1
+  }
+  if stride == 1 {
+    // unsigned byte order past 127
+    ptr_write_u8(d, 7L, 255)
+    ptr_write_u8(d, 11L, 128)
+  }
+  h
+}
+
+// Sorts 8-, 4- and 1-byte arrays through the runtime ABI entry and returns
+// how many adjacent pairs are out of order (0) times 1000 plus a checksum.
+pub extern "C" fn plug_sort() -> Int64 = "plug_sort" {
+  let mut bad = 0
+  let mut sum = 0L
+  for stride in [8, 4, 1] {
+    let n = 300
+    let h = fake_arr(n, stride)
+    direct_sort(h)
+    let d = ptr_read_ptr(h, 24L)
+    let mut i = 0
+    let mut prev = -1000000L
+    while i < n {
+      let off = (i * stride).to_int64()
+      let v = if stride == 8 {
+        ptr_read_i64(d, off)
+      } else if stride == 4 {
+        ptr_read_i32(d, off).to_int64()
+      } else {
+        ptr_read_u8(d, off).to_int64()
+      }
+      if v < prev { bad = bad + 1 }
+      prev = v
+      sum = sum + v * (i + 1).to_int64()
+      i = i + 1
+    }
+    ptr_free(d)
+    ptr_free(h)
+  }
+  bad.to_int64() * 1000000000L + sum
+}
+EOF
+  "$PIONC" build --release --target wasm32 --wasm-plugin --no-main -o "$TMP_DIR/sort_plug.wasm" "$TMP_DIR/sort_plug.pion"
+  OUT_PLUG="$(node -e '
+const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+const imps = WebAssembly.Module.imports(m).map((x) => x.module + "." + x.name);
+console.log(JSON.stringify(imps) + " " + new WebAssembly.Instance(m, {}).exports.plug_sort());
+' "$TMP_DIR/sort_plug.wasm")"
+  if [ "$OUT_PLUG" != "[] 4624766" ]; then
+    echo "FAIL: extern pion_arr_sort_int Wasm32 plugin: $OUT_PLUG" >&2
+    exit 1
+  fi
+fi
+cat > "$TMP_DIR/sort_probe.pion" <<'EOF'
+pub extern "C" fn sort_probe(a : Array[Int], b : Array[Int64]) -> Unit = "sort_probe" {
+  a.sort()
+  b.sort()
+}
+EOF
+"$PIONC" build --no-main --release --emit-ssa "$TMP_DIR/sort_probe.ssa" "$TMP_DIR/sort_probe.pion" >/dev/null
+sed -e 's/\$[A-Za-z0-9_]*_isort\([48]\)_run(/$t_isort\1_run(/g' \
+  -e 's/^function \$t_isort\([48]\)_run(/export function $t_isort\1_run(/' \
+  "$TMP_DIR/sort_probe.ssa" > "$TMP_DIR/sort_probe_x.ssa"
+"${PION_QBE:-$ROOT_DIR/out/qbe}" -o "$TMP_DIR/sort_probe.s" "$TMP_DIR/sort_probe_x.ssa"
+cat > "$TMP_DIR/sort_harness.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+void t_isort8_run(int64_t *p, int64_t n, int64_t depth, int has_pred, int64_t pred, int64_t seed);
+void t_isort4_run(int32_t *p, int64_t n, int64_t depth, int has_pred, int64_t pred, int64_t seed);
+static int c8(const void *a, const void *b) { int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y); }
+static int c4(const void *a, const void *b) { int32_t x = *(const int32_t *)a, y = *(const int32_t *)b; return (x > y) - (x < y); }
+int main(void) {
+  uint64_t x = 0x9E3779B97F4A7C15ull;
+  int cases = 0;
+  for (int shape = 0; shape < 6; shape++)
+    for (int64_t n = 2; n <= 40000; n = n < 40 ? n + 1 : n * 3 + 7)
+      for (int forced = 0; forced < 2; forced++) {
+        int64_t *a = malloc((size_t)n * 8), *b = malloc((size_t)n * 8);
+        int32_t *c = malloc((size_t)n * 4), *d = malloc((size_t)n * 4);
+        for (int64_t i = 0; i < n; i++) {
+          x = x * 6364136223846793005ull + 1442695040888963407ull;
+          int64_t v = shape == 0 ? ((i & 7) == 0 ? (int64_t)x : (int64_t)(x >> 50) - 4096)
+                    : shape == 1 ? i : shape == 2 ? n - i : shape == 3 ? 7
+                    : shape == 4 ? (i < n / 2 ? i : n - i) : i % 17;
+          a[i] = b[i] = v;
+          c[i] = d[i] = (int32_t)v;
+        }
+        int64_t depth = 0;
+        for (int64_t k = n; k > 1 && !forced; k >>= 1) depth += 2;
+        t_isort8_run(a, n, depth, 0, 0, n);
+        t_isort4_run(c, n, depth, 0, 0, n);
+        qsort(b, (size_t)n, 8, c8);
+        qsort(d, (size_t)n, 4, c4);
+        if (memcmp(a, b, (size_t)n * 8) || memcmp(c, d, (size_t)n * 4)) {
+          fprintf(stderr, "FAIL: sort shape=%d n=%lld forced_heap=%d\n", shape, (long long)n, forced);
+          return 1;
+        }
+        cases += 2;
+        free(a); free(b); free(c); free(d);
+      }
+  printf("sort harness: %d cases == qsort\n", cases);
+  return 0;
+}
+EOF
+"$CC_BIN" -O1 "$TMP_DIR/sort_harness.c" "$TMP_DIR/sort_probe.s" "${PION_RT_LIB:-$ROOT_DIR/out/libpionrt.a}" -lm -lpthread -o "$TMP_DIR/sort_harness"
+"$TMP_DIR/sort_harness"
+echo "8. Integer Array.sort (Int/Int64 x 6 shapes, Native + Wasm32, == qsort incl. forced heapsort) -> OK"
+
 echo "PASS: p85_compact_4b_arr"
