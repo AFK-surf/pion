@@ -547,7 +547,7 @@ static void test_stdlib_string_bytes_math(void) {
     assert(pion_arr_len(parts_empty) == 1);
     assert(pion_str_len((void *)(uintptr_t)pion_arr_get(parts_empty, 0)) == 0);
 
-    /* split with empty sep -> per-byte (empty -> []) */
+    /* split with empty sep -> per UTF-8 scalar (empty -> []) */
     void *abc = pion_str_from_cstr("abc", 3);
     void *parts_bytes = pion_str_split(abc, empty);
     assert(pion_arr_len(parts_bytes) == 3);
@@ -555,6 +555,53 @@ static void test_stdlib_string_bytes_math(void) {
     assert(pion_str_byte_at((void *)(uintptr_t)pion_arr_get(parts_bytes, 2), 0) == 'c');
     void *parts_ee = pion_str_split(empty, empty);
     assert(pion_arr_len(parts_ee) == 0);
+    void *parts_ne = pion_str_split(NULL, empty);
+    assert(pion_arr_len(parts_ne) == 0);
+    pion_rc_dec(parts_ne);
+
+    /* split with empty sep -> one part per UTF-8 scalar; a byte that does not
+     * start a well-formed scalar is its own 1-byte part (Go strings.Split). */
+    {
+        static const struct { const char *s; int64_t len; const char *want; } cases[] = {
+            {"a\xc3\xb1", 3, "1,2"},                       /* "añ" */
+            {"\xe4\xb8\xad\xe6\x96\x87", 6, "3,3"},          /* "中文" */
+            {"a\xf0\x9f\x9a\x80" "b", 6, "1,4,1"},           /* "a🚀b" */
+            {"\xc2\x80\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf", 18, "2,2,3,3,4,4"},
+            {"\xc3", 1, "1"},                               /* truncated at end */
+            {"\xe4\xb8", 2, "1,1"},                         /* truncated 3-byte */
+            {"\xf0\x9f\x9a", 3, "1,1,1"},                   /* truncated 4-byte */
+            {"\x80\xbf" "a", 3, "1,1,1"},                     /* lone continuation */
+            {"\xc3" "a", 2, "1,1"},                           /* bad continuation */
+            {"\xc0\x80\xc1\xbf", 4, "1,1,1,1"},              /* overlong 2-byte (C0/C1) */
+            {"\xe0\x80\xaf", 3, "1,1,1"},                    /* overlong 3-byte */
+            {"\xf0\x8f\xbf\xbf", 4, "1,1,1,1"},              /* overlong 4-byte */
+            {"\xed\xa0\x80\xed\x9f\xbf", 6, "1,1,1,3"},      /* surrogate, then U+D7FF */
+            {"\xf4\x90\x80\x80", 4, "1,1,1,1"},              /* > U+10FFFF */
+            {"\xf5\x80\xf8\xff\xfe", 5, "1,1,1,1,1"},         /* invalid lead bytes */
+            {"a\0" "b", 3, "1,1,1"},                         /* embedded NUL */
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+            void *src = pion_str_from_cstr(cases[ci].s, cases[ci].len);
+            void *pr = pion_str_split(src, empty);
+            char got[64];
+            int gl = 0;
+            int64_t off = 0;
+            for (int64_t j = 0; j < pion_arr_len(pr); j++) {
+                PionString *part = (PionString *)(uintptr_t)pion_arr_get(pr, j);
+                assert(memcmp(part->data, cases[ci].s + off, (size_t)part->len) == 0);
+                assert(part->data[part->len] == 0);
+                off += part->len;
+                gl += snprintf(got + gl, sizeof(got) - (size_t)gl, "%s%lld", j ? "," : "", (long long)part->len);
+            }
+            assert(off == cases[ci].len);
+            if (strcmp(got, cases[ci].want) != 0) {
+                fprintf(stderr, "split(\"\") case %zu: got %s want %s\n", ci, got, cases[ci].want);
+                assert(0);
+            }
+            pion_rc_dec(pr);
+            pion_rc_dec(src);
+        }
+    }
 
     /* split overlapping pattern */
     void *aaa = pion_str_from_cstr("aaa", 3);

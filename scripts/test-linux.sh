@@ -1015,6 +1015,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/generic_tuple_array_lit/run_e2e.sh" "$
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/bytes_eq/run_e2e.sh" "$PIONC"
 # String literal `\xHH` raw bytes never alias `U+E080..U+E0FF` scalars, incl. across `.pionstub` (dev, --release, wasm32).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/str_lit_raw_bytes/run_e2e.sh" "$PIONC"
+# `String::split("")` per UTF-8 scalar, malformed bytes as 1-byte parts (dev, --release, ASan/LSan, wasm32 node/web/profile).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/str_split_empty_utf8/run_e2e.sh" "$PIONC"
 # C-style `for x = init; cond; step` loop-scoped fresh binding (dev, --release, wasm32, ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/for_init_scoping/run_e2e.sh" "$PIONC"
 # Deterministic O(N^2) scaling gate & anti-silent-serial parallel contract gate.

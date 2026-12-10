@@ -1537,8 +1537,9 @@ fn main(world : World) -> Int {
   let p5 = "::".split("::")
   must(p5.length() == 2 && p5[0] == "" && p5[1] == "", "split exact multi-byte")
 
-  let p6 = "hi".split("")
-  must(p6.length() == 1 && p6[0] == "hi", "split empty sep")
+  let p6 = "h\u{F1}\u{4E2D}\u{1F680}".split("")
+  must(p6.length() == 4 && p6[0] == "h" && p6[1] == "\u{F1}" && p6[2] == "\u{4E2D}" && p6[3] == "\u{1F680}", "split empty sep")
+  must("".split("").length() == 0, "split empty sep on empty")
 
   let p7 = "甲、乙、、丙".split("、")
   must(p7.length() == 4, "split utf8 len")
@@ -9423,7 +9424,7 @@ pub extern "C" fn p2_test_strings_strbuf_bytes() -> Int = "p2_test_strings_strbu
   if "aaa".replace("aa", "b") != "ba" { ok = 0 }
   if "abc".replace("", "X") != "abc" { ok = 0 }
   if "a::b::c".split("::").length() != 3 { ok = 0 }
-  if "abc".split("").length() != 1 { ok = 0 }
+  if "abc".split("").length() != 3 { ok = 0 }
 
   match "-9223372036854775808".to_int64() {
     Some(v1) => if v1 != (-9223372036854775807L - 1L) { ok = 0 }

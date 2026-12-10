@@ -2401,8 +2401,24 @@ static PION_NOINLINE PION_MINSIZE void *pion_str_split_cold(
     PionString *ss, PionString *sp, int64_t sl, int64_t pl) {
     PionArray *arr = (PionArray *)pion_arr_new(8, 1);
     if (pl == 0) {
-        for (int64_t i = 0; i < sl; i++) {
-            pion_split_emit(arr, ss->data + i, 1);
+        /* One part per UTF-8 scalar (Go `strings.Split(s, "")`). A byte that
+         * does not start a well-formed scalar (Unicode Table 3-7: truncated,
+         * bad continuation, overlong, surrogate or > U+10FFFF) is a 1-byte part. */
+        for (int64_t i = 0; i < sl;) {
+            const unsigned char *q = (const unsigned char *)ss->data + i;
+            unsigned c = *q, n = 1, k = 1, cp;
+            if (c - 0xC2u < 0x33u) {
+#if defined(__clang__) || defined(__GNUC__)
+                n = (unsigned)__builtin_clz(~c << 24);
+#else
+                n = 2u + (c >= 0xE0u) + (c >= 0xF0u);
+#endif
+                cp = c & (0x7Fu >> n);
+                for (; k < n && k < sl - i && (q[k] & 0xC0) == 0x80; k++) cp = cp << 6 | (q[k] & 0x3F);
+                if (k < n || cp >> (5 * n - 4) == 0 || cp - 0xD800u < 0x800u || cp > 0x10FFFFu) n = 1;
+            }
+            pion_split_emit(arr, (const char *)q, n);
+            i += n;
         }
         return arr;
     }
@@ -2433,7 +2449,7 @@ static PION_NOINLINE PION_MINSIZE int64_t pion_split_est_cap(const char *base, i
 }
 
 /* Splits s by sep into PionArray of PionString*.
- * Empty sep splits into individual bytes (empty string -> empty array). */
+ * Empty sep splits into UTF-8 scalars (empty string -> empty array). */
 PION_HOT void *pion_str_split(void *s, void *sep) {
     PionString *ss = (PionString *)s;
     PionString *sp = (PionString *)sep;
