@@ -890,28 +890,30 @@ pub fn run_steps() -> Int {
 
 ### L_REDUNDANT_DISCARD
 
-A `let _ = <call>` or `<expr> |> ignore` statement explicitly discards a value that an expression statement already drops: only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`), values whose type is unknown or diverging, initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
+A `let _ = <call>` or `<expr> |> ignore` statement explicitly discards a value that an expression statement already drops: only must-check values must be discarded explicitly (`Result`, required by `E_UNHANDLED_RESULT`, and `Channel::send`, required by `L_IGNORED_MUST_CHECK`). `pionc lint --fix` deletes the `let _ = ` prefix or the ` |> ignore` suffix. `let _ = <ident>` / `<ident> |> ignore`, annotated `let _ : T = ...` (static type assertions), must-check values (`Result`, `Channel::send`), values whose type is unknown or diverging, dead values `L_UNUSED_RESULT` would report as bare statements (a pure call such as `let _ = xs.length()` keeps its discard), initializers that do not start with a plain name (literals, `(...)`, `if`, `match`, blocks), a locally bound `ignore` (including `if x is Some(ignore)`), and tail statements of blocks other than loop and `test` bodies (including `-> Unit` fn bodies, whose tail is checked against `Unit`) are never reported.
 
 ```pion before
-fn tick(n : Int) -> Int {
-  n + 1
+fn tick(log : Array[Int], n : Int) -> Int {
+  log.push(n)
+  log.length()
 }
 
-pub fn run(n : Int) -> Int {
-  let _ = tick(n)
-  tick(n + 1) |> ignore
+pub fn run(log : Array[Int], n : Int) -> Int {
+  let _ = tick(log, n)
+  tick(log, n + 1) |> ignore
   n
 }
 ```
 
 ```pion after
-fn tick(n : Int) -> Int {
-  n + 1
+fn tick(log : Array[Int], n : Int) -> Int {
+  log.push(n)
+  log.length()
 }
 
-pub fn run(n : Int) -> Int {
-  tick(n)
-  tick(n + 1)
+pub fn run(log : Array[Int], n : Int) -> Int {
+  tick(log, n)
+  tick(log, n + 1)
   n
 }
 ```
@@ -1030,6 +1032,42 @@ pub fn produce(ch : Channel[Int], n : Int) -> Int {
   }
   ch.close()
   sent
+}
+```
+
+### L_UNUSED_RESULT
+
+An expression statement, or a tail whose value is dropped, computes a value and has no other effect, so the statement does nothing: the value is not `Unit`, `Never` or must-check, and evaluating it is observationally pure (literals, locals, field reads, operators other than `/` and `%`, struct / array / variant literals, read-only built-in methods such as `length` or `copy`, and calls of functions that write nothing but objects they create themselves). The usual cause is a value-semantics builder whose result was meant to be kept: `cmd.with_about("x")` returns a new `Cmd` and leaves `cmd` unchanged. Assign the value, or discard it explicitly with `let _ = ...` when the statement is really meant to do nothing. Setters that write their receiver, `xs.pop()`, calls with IO or that may panic, and indexing (a bounds check) are never reported. There is no automatic fix: inserting `let _ = ` would hide the bug.
+
+```pion before
+struct Cmd {
+  name : String
+  about : String
+}
+
+fn Cmd::with_about(self : Cmd, a : String) -> Cmd {
+  Cmd::{ ..self, about: a }
+}
+
+pub fn describe(cmd : Cmd) -> String {
+  cmd.with_about("Copies files")
+  cmd.about
+}
+```
+
+```pion after
+struct Cmd {
+  name : String
+  about : String
+}
+
+fn Cmd::with_about(self : Cmd, a : String) -> Cmd {
+  Cmd::{ ..self, about: a }
+}
+
+pub fn describe(cmd : Cmd) -> String {
+  let described = cmd.with_about("Copies files")
+  described.about
 }
 ```
 
