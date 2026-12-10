@@ -3,10 +3,11 @@
 
     python3 benchmarks/cli_rosetta/check.py <relman-min executable>...
 
-Every case runs against a local HTTP server started here. stdout, exit codes
-and written files are compared byte for byte; stderr only for being
-non-empty where an error is reported. Exits 1 when any implementation fails
-a case; prints the failures.
+Every case runs against a local HTTP server started here. What each case
+compares (stdout or a file byte for byte, a file as parsed JSON, an exit
+code, or only that stderr is not empty) is listed case by case in SPEC.md
+("What check.py compares"). Exits 1 when any implementation fails a case;
+prints the failures.
 """
 import http.server
 import json

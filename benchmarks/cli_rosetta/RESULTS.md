@@ -1,7 +1,8 @@
 # `relman-min` in five languages: results
 
 The same program (`SPEC.md`) in ten implementations: Pion (four variants), Rust (two), Go (two), Zig and C.
-Every one passes every case of `check.py` byte for byte before anything is measured; a row that fails is not measured.
+Every one passes every check of `check.py` before anything is measured; a row that fails is not measured.
+What each check compares (exact bytes, a file as parsed JSON, an exit code, or only that stderr is not empty) is listed case by case in `SPEC.md` ("What `check.py` compares").
 Reproduce with `python3 benchmarks/cli_rosetta/run.py --pionc <pionc>` (the rows), `report.py` (the tables) and `cross.py` (the five-target build).
 How lines and dependencies are counted is in `SPEC.md` (Measured, item 6).
 
@@ -16,6 +17,7 @@ How lines and dependencies are counted is in `SPEC.md` (Measured, item 6).
 | Go | 1.27.3 | 1.27.3 |
 | Zig | 0.17.1 | 0.17.1 (the timed Zig binaries rebuilt with `-mcpu=apple_m4`: the M5 build stops with an illegal instruction on the M4) |
 | C | GCC 13.3, system libcurl 8 (OpenSSL) | Apple clang 21.0.0, system libcurl |
+| Linker (Pion, C) | GNU ld 2.42 (bfd), the system's: no `ld.lld` or `ld.mold` installed, so `pionc` does not switch (the other languages' linkers are not recorded) | the system `ld` |
 
 Build flags: Pion `pionc build --release --strip`; Rust `opt-level = "z"`, LTO, one codegen unit, `panic = "abort"`, `strip`; Go `-trimpath -ldflags=-s -w`; Zig `-OReleaseSmall -fstrip`; C `cc -Os` + `strip`.
 
@@ -94,6 +96,25 @@ They show what the argument parser and the HTTPS client cost on their own, again
 | c: + args (getopt_long) | 14.6 KB (+0.1) | 0.70 / 0.56 | 1.5 | 33.6 KB (+0.1) | 1.63 / 1.34 | 1.7 |
 | c: + https (libcurl) | 14.5 KB (±0) | – | – | 33.7 KB (+0.3) | – | – |
 
+### Pion on Linux with lld
+
+The Linux Pion sizes above are linked by GNU ld 2.42, whose default `-z separate-code` pads the code and the read-only data each to pages of their own; where `ld.lld` (or `ld.mold`) is installed, `pionc` links with it instead.
+The same programs with both linkers, measured at `main@4cf14f29` (fixed-point `pionc_linux`; Ubuntu 24.04, GCC 13.3, GNU ld 2.42, LLD 18.1.3; `--release --strip`); the tables above are left as they were measured:
+
+| Program | GNU ld 2.42 | LLD 18.1.3 | Difference |
+|---|---:|---:|---:|
+| pion: hello | 34,984 B | 26,336 B | −8,648 B (−24.7 %) |
+| pion: + args (cli 0.3.1) | 96,456 B | 92,832 B | −3,624 B (−3.8 %) |
+| pion: + https (std/fetch) | 149,960 B | 142,088 B | −7,872 B (−5.2 %) |
+| pion (cli 0.3.1) | 281,272 B | 275,352 B | −5,920 B (−2.1 %) |
+| pion (hand-written args) | 223,784 B | 214,952 B | −8,832 B (−3.9 %) |
+| pion (cli_lex) | 227,880 B | 220,856 B | −7,024 B (−3.1 %) |
+| pion (size first: cli_lex + fetch::minimal) | 211,464 B | 208,456 B | −3,008 B (−1.4 %) |
+
+The difference is the page padding of GNU ld's layout, not code: the same objects are linked, and lld keeps the read-only data out of the executable segment too.
+With mold 2.30 on the same machine and commit, `hello` is 29,552 B.
+`pion (hand-written args)` is 223,784 B with GNU ld at this commit, against 219,688 B in the table above: `5ce34498` (std/proc) moved its `.rodata` across a page boundary (`.text` −128 B, `.rodata` +320 B).
+
 ## Distribution
 
 Five targets (macOS ARM64, Linux x86_64 / ARM64 gnu 2.28, Windows x86_64 / ARM64) from the macOS machine, with only the toolchains above installed (`cross.py`; no cross linkers, sysroots or target libraries added):
@@ -119,6 +140,7 @@ Leads:
   Cold: 2.2–2.9 s, against 19–95 s (Rust), 32–34 s (Go) and 27 s (Zig); C takes 0.31 s.
 - **Size among self-contained HTTPS clients**: 211–281 KB (Linux), against 505 KB (Rust + minreq), 614 KB (Zig), 2.67 MB (Rust + ureq) and 6.9–9.3 MB (Go).
   Only C is smaller, and only because the whole HTTP stack is the system's libcurl.
+  With lld instead of GNU ld the Pion rows are 3.0–8.8 KB smaller (Pion on Linux with lld).
 - **Start-up** (Linux): 0.74–0.79 ms, ahead of Rust (0.99 / 1.33 ms), Go (2.3–2.7 ms) and C + libcurl (4.3 ms: libcurl's constructor and the libraries it loads); behind Zig only (0.50 ms).
   On macOS the four Pion rows start in 2.15–2.22 ms with 1.9–2.0 MiB, level with Zig (2.08 ms), ahead of Rust + clap (2.42 ms), C (2.96 ms), Rust + minreq (3.32 ms) and Go (4.3–4.6 ms).
 - **Streamed download** (median of 5): 2.4–2.5 MiB RSS on Linux, second only to Zig (1.0 MiB), against 3.5–3.8 (Rust), 8.0–9.8 (Go) and 9.8 (C).
