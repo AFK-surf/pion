@@ -919,6 +919,46 @@ fn c_level_fail_closed(world : World) -> Result[Unit, String] {
   Ok(())
 }
 
+extern "C" fn c_fd_flags(fd : Int) -> Int = "tls_e2e_fd_flags"
+
+/// A failed wrap hands the socket back as it came: a blocking and a
+/// non-blocking socket whose peer never answers time out, keep their file
+/// status flags (POSIX; Windows has none to read, Schannel hands the socket
+/// back blocking) and can still be written to.
+fn fd_state(world : World) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 300 }
+  let mut nb = 0
+  while nb < 2 {
+    let l = tcp_listen(world, "127.0.0.1", 0)
+    let port = tcp_local_port(world, l)
+    let c = tcp_connect(world, "127.0.0.1", port)
+    if l < 0 || c < 0 {
+      return Err("listen / connect failed")
+    }
+    let _ = tcp_set_nonblock(world, c, nb == 1)
+    let before = c_fd_flags(c)
+    let r = tls::tls_wrap_fd_with(world, c, "localhost", port, cfg)
+    let after = c_fd_flags(c)
+    let sent = if nb == 1 { tcp_write_nb(world, c, "a", 0) } else { tcp_write(world, c, "a") }
+    tcp_close(world, c)
+    tcp_close(world, l)
+    let mode = if nb == 1 { "non-blocking" } else { "blocking" }
+    match r {
+      Ok(_) => return Err(mode + ": the handshake succeeded against a silent peer")
+      Err(e) => if !e.contains("timed out") { return Err(mode + ": " + e) }
+    }
+    if before != after {
+      return Err(mode + ": flags " + before.to_string() + " before the wrap, " + after.to_string() + " after")
+    }
+    if sent != 1 {
+      return Err(mode + ": the socket cannot be written after the failed wrap (" + sent.to_string() + ")")
+    }
+    io_println(world, "failed wrap keeps a " + mode + " socket as it came (flags " + before.to_string() + ")")
+    nb = nb + 1
+  }
+  Ok(())
+}
+
 /// A wrap whose handshake cannot even be sent: the peer never reads, the
 /// socket's send buffer is already full. The handshake deadline must still
 /// end the call (macOS: the relay thread's sends wait together with its stop
@@ -1026,6 +1066,15 @@ pub fn main(world : World) -> Int {
       Ok(_) => return 0
       Err(e) => {
         io_eprintln(world, "tls fullbuf FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "fdstate" {
+    match fd_state(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls fdstate FAILED: " + e)
         return 1
       }
     }

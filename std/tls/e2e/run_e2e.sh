@@ -421,6 +421,7 @@ done
 # A handshake that cannot be sent (peer never reads, send buffer full) still
 # ends at its deadline and leaves the fd to the caller.
 "$TMP/tls_e2e" fullbuf || { echo "FAIL: std/tls wrap with a full send buffer" >&2; exit 1; }
+"$TMP/tls_e2e" fdstate || { echo "FAIL: std/tls failed wrap changed the caller's socket" >&2; exit 1; }
 
 # A refused port, once: the connect (std/dial outside Apple) and its error text.
 "$TMP/tls_e2e" refused || { echo "FAIL: std/tls refused connect" >&2; exit 1; }
