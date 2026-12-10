@@ -1,0 +1,392 @@
+///| Integer `Array.sort()` (`Array[Int]` / `Array[Int64]`) as unit-local QBE SSA.
+///|
+///| Rather than calling the C runtime (`libpionrt.a +0 B`), a unit that sorts an
+///| integer array gets one file-local copy of an introsort for that element
+///| width, emitted on demand into `g.extra_fns` and shared verbatim by Native
+///| and Wasm32. One pass returns on non-decreasing input and reverses in place
+///| input that starts with a strict descent and never rises. Otherwise the pivot
+///| comes from a deterministic LCG, so presorted, rotated or periodic input
+///| cannot line up with fixed sample positions: above 128 elements the next nine
+///| LCG states, taken as three groups of three, each give an index (mod n;
+///| indices may repeat) and the pivot is the median of the three group medians;
+///| at `<= 128` elements it is the median of three. A level passes the state
+///| after the ones it sampled (s10 after s1..s9) to the next level, whose first
+///| sample is the state after that. Then a branchless Lomuto partition,
+///| recursion on the smaller side and a loop on the larger (stack depth
+///| `O(log n)`), insertion sort at `<= 20` elements, heapsort once the depth
+///| budget `2 * floor(log2 n)` runs out (worst case `O(n log n)`), and a
+///| pdqsort-style sweep that moves out at once the run equal to the left
+///| neighbour pivot (all-equal input is `O(n)`). Comparisons are signed on the
+///| sign-extended element; equal integers are indistinguishable, so the result
+///| is element-for-element the one `pion_arr_sort_int` (kept as runtime ABI)
+///| gives.
+
+///|
+/// The introsort SSA for one element width (`8` = `Int64`, `4` = `Int`, `1` =
+/// unsigned byte, the last only for tests), its functions named
+/// `$__pion_<prefix>isort<width>_{arr,run,pick,med3,heap,sift}`; the entry
+/// `..._arr(l %a)` takes the `PionArray`, and
+/// `..._run(l %p, l %n, l %depth, w %has_pred, l %pred, l %seed)` sorts `n`
+/// elements at `p` (`has_pred != 0`: every one of them is `>= pred`).
+fn int_sort_ssa(prefix : String, width : Int) -> String {
+  let (ld, st, sh) = if width == 8 {
+    ("loadl", "storel", "3")
+  } else if width == 4 {
+    ("loadsw", "storew", "2")
+  } else {
+    ("loadub", "storeb", "0")
+  }
+  let stem = "$__pion_" + prefix + "isort" + width.to_string() + "_"
+  let raw =
+  #|function __A__(l %a) {
+  #|@start
+  #|    %len =l loadl %a
+  #|    %short =w cslel %len, 1
+  #|    jnz %short, @done, @go
+  #|@go
+  #|    %dpp =l add %a, 24
+  #|    %dp =l loadl %dpp
+  #|    %endo =l shl %len, __SH__
+  #|    %endp =l add %dp, %endo
+  #|    %lastp =l sub %endp, __SZ__
+  #|    jmp @asc
+  #|@asc
+  #|    %ap =l phi @go %dp, @asc_c %an
+  #|    %am =w cultl %ap, %lastp
+  #|    jnz %am, @asc_c, @done
+  #|@asc_c
+  #|    %ax =l __LD__ %ap
+  #|    %an =l add %ap, __SZ__
+  #|    %ay =l __LD__ %an
+  #|    %ab =w csltl %ay, %ax
+  #|    jnz %ab, @asc_b, @asc
+  #|@asc_b
+  #|    %af =w ceql %ap, %dp
+  #|    jnz %af, @dsc, @lg0
+  #|@dsc
+  #|    %dq =l phi @asc_b %an, @dsc_c %dn
+  #|    %dm =w cultl %dq, %lastp
+  #|    jnz %dm, @dsc_c, @rev
+  #|@dsc_c
+  #|    %dx =l __LD__ %dq
+  #|    %dn =l add %dq, __SZ__
+  #|    %dy =l __LD__ %dn
+  #|    %db =w csltl %dx, %dy
+  #|    jnz %db, @lg0, @dsc
+  #|@rev
+  #|    %lo =l phi @dsc %dp, @rev_s %lon
+  #|    %hi =l phi @dsc %lastp, @rev_s %hin
+  #|    %rm =w cultl %lo, %hi
+  #|    jnz %rm, @rev_s, @done
+  #|@rev_s
+  #|    %rx =l __LD__ %lo
+  #|    %ry =l __LD__ %hi
+  #|    __ST__ %ry, %lo
+  #|    __ST__ %rx, %hi
+  #|    %lon =l add %lo, __SZ__
+  #|    %hin =l sub %hi, __SZ__
+  #|    jmp @rev
+  #|@lg0
+  #|    jmp @lg
+  #|@lg
+  #|    %t =l phi @lg0 %len, @lgs %t1
+  #|    %k =l phi @lg0 0, @lgs %k1
+  #|    %more =w csgtl %t, 1
+  #|    jnz %more, @lgs, @run
+  #|@lgs
+  #|    %t1 =l shr %t, 1
+  #|    %k1 =l add %k, 2
+  #|    jmp @lg
+  #|@run
+  #|    call __S__(l %dp, l %len, l %k, w 0, l 0, l %len)
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|function l __X__(l %p, l %n, l %r) {
+  #|@start
+  #|    %s1 =l mul %r, 6364136223846793005
+  #|    %s1b =l add %s1, 1442695040888963407
+  #|    %s2 =l mul %s1b, 6364136223846793005
+  #|    %s2b =l add %s2, 1442695040888963407
+  #|    %u0 =l shr %r, 33
+  #|    %u1 =l shr %s1b, 33
+  #|    %u2 =l shr %s2b, 33
+  #|    %i0 =l urem %u0, %n
+  #|    %i1 =l urem %u1, %n
+  #|    %i2 =l urem %u2, %n
+  #|    %o0 =l shl %i0, __SH__
+  #|    %o1 =l shl %i1, __SH__
+  #|    %o2 =l shl %i2, __SH__
+  #|    %p0 =l add %p, %o0
+  #|    %p1 =l add %p, %o1
+  #|    %p2 =l add %p, %o2
+  #|    %m =l call __M__(l %p0, l %p1, l %p2)
+  #|    ret %m
+  #|}
+  #|
+  #|function l __M__(l %i, l %j, l %k) {
+  #|@start
+  #|    %x =l __LD__ %i
+  #|    %y =l __LD__ %j
+  #|    %z =l __LD__ %k
+  #|    %xy =w csltl %x, %y
+  #|    jnz %xy, @a, @b
+  #|@a
+  #|    %yz =w csltl %y, %z
+  #|    jnz %yz, @rj, @a2
+  #|@a2
+  #|    %xz =w csltl %x, %z
+  #|    jnz %xz, @rk, @ri
+  #|@b
+  #|    %xz2 =w csltl %x, %z
+  #|    jnz %xz2, @ri, @b2
+  #|@b2
+  #|    %yz2 =w csltl %y, %z
+  #|    jnz %yz2, @rk, @rj
+  #|@ri
+  #|    ret %i
+  #|@rj
+  #|    ret %j
+  #|@rk
+  #|    ret %k
+  #|}
+  #|
+  #|function __D__(l %p, l %r0, l %end) {
+  #|@start
+  #|    %ro0 =l shl %r0, __SH__
+  #|    %rp0 =l add %p, %ro0
+  #|    %x =l __LD__ %rp0
+  #|    jmp @loop
+  #|@loop
+  #|    %r =l phi @start %r0, @move %c
+  #|    %r2 =l shl %r, 1
+  #|    %c0 =l add %r2, 1
+  #|    %in =w csltl %c0, %end
+  #|    jnz %in, @body, @done
+  #|@body
+  #|    %c0o =l shl %c0, __SH__
+  #|    %c0p =l add %p, %c0o
+  #|    %v0 =l __LD__ %c0p
+  #|    %c1 =l add %c0, 1
+  #|    %in1 =w csltl %c1, %end
+  #|    jnz %in1, @right, @pick
+  #|@right
+  #|    %c1p =l add %c0p, __SZ__
+  #|    %v1 =l __LD__ %c1p
+  #|    %gt =w csltl %v0, %v1
+  #|    jnz %gt, @take1, @pick
+  #|@take1
+  #|    jmp @pick
+  #|@pick
+  #|    %c =l phi @body %c0, @right %c0, @take1 %c1
+  #|    %cv =l phi @body %v0, @right %v0, @take1 %v1
+  #|    %go =w csltl %x, %cv
+  #|    jnz %go, @move, @done
+  #|@move
+  #|    %ro =l shl %r, __SH__
+  #|    %rp =l add %p, %ro
+  #|    __ST__ %cv, %rp
+  #|    jmp @loop
+  #|@done
+  #|    %rfo =l shl %r, __SH__
+  #|    %rfp =l add %p, %rfo
+  #|    __ST__ %x, %rfp
+  #|    ret
+  #|}
+  #|
+  #|function __H__(l %p, l %n) {
+  #|@start
+  #|    %half =l shr %n, 1
+  #|    jmp @build
+  #|@build
+  #|    %i =l phi @start %half, @bstep %im
+  #|    %bc =w csgtl %i, 0
+  #|    jnz %bc, @bstep, @pop_init
+  #|@bstep
+  #|    %im =l sub %i, 1
+  #|    call __D__(l %p, l %im, l %n)
+  #|    jmp @build
+  #|@pop_init
+  #|    %e0 =l sub %n, 1
+  #|    jmp @pop
+  #|@pop
+  #|    %e =l phi @pop_init %e0, @pstep %en
+  #|    %pc =w csgtl %e, 0
+  #|    jnz %pc, @pstep, @done
+  #|@pstep
+  #|    %eo =l shl %e, __SH__
+  #|    %ep =l add %p, %eo
+  #|    %v0 =l __LD__ %p
+  #|    %ve =l __LD__ %ep
+  #|    __ST__ %ve, %p
+  #|    __ST__ %v0, %ep
+  #|    call __D__(l %p, l 0, l %e)
+  #|    %en =l sub %e, 1
+  #|    jmp @pop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|function __S__(l %p0, l %n0, l %lim0, w %hp0, l %pv0, l %rs0) {
+  #|@start
+  #|    jmp @top
+  #|@top
+  #|    %p =l phi @start %p0, @tail_l %p, @tail_r %rp, @eqdone %ltn
+  #|    %n =l phi @start %n0, @tail_l %ln, @tail_r %rn, @eqdone %eqn
+  #|    %lim =l phi @start %lim0, @tail_l %lim1, @tail_r %lim1, @eqdone %lim1
+  #|    %hp =w phi @start %hp0, @tail_l %hp, @tail_r 1, @eqdone %hp
+  #|    %pv =l phi @start %pv0, @tail_l %pv, @tail_r %piv, @eqdone %pv
+  #|    %rs =l phi @start %rs0, @tail_l %rsn, @tail_r %rsn, @eqdone %rsn
+  #|    %small =w cslel %n, 20
+  #|    jnz %small, @ins, @chklim
+  #|@chklim
+  #|    %z =w ceql %lim, 0
+  #|    jnz %z, @heap, @piv
+  #|@heap
+  #|    call __H__(l %p, l %n)
+  #|    ret
+  #|@piv
+  #|    %lim1 =l sub %lim, 1
+  #|    %endo =l shl %n, __SH__
+  #|    %endp =l add %p, %endo
+  #|    %r1 =l mul %rs, 6364136223846793005
+  #|    %r1b =l add %r1, 1442695040888963407
+  #|    %big =w csgtl %n, 128
+  #|    jnz %big, @nin, @m3
+  #|@nin
+  #|    %r2 =l mul %r1b, 793875393913628917
+  #|    %r2b =l add %r2, -7280499659394350823
+  #|    %r3 =l mul %r2b, 793875393913628917
+  #|    %r3b =l add %r3, -7280499659394350823
+  #|    %r4 =l mul %r3b, 793875393913628917
+  #|    %r4b =l add %r4, -7280499659394350823
+  #|    %c1 =l call __X__(l %p, l %n, l %r1b)
+  #|    %c2 =l call __X__(l %p, l %n, l %r2b)
+  #|    %c3 =l call __X__(l %p, l %n, l %r3b)
+  #|    %mn =l call __M__(l %c1, l %c2, l %c3)
+  #|    jmp @swp
+  #|@m3
+  #|    %ms =l call __X__(l %p, l %n, l %r1b)
+  #|    %r5 =l mul %r1b, 793875393913628917
+  #|    %r5b =l add %r5, -7280499659394350823
+  #|    jmp @swp
+  #|@swp
+  #|    %mi =l phi @nin %mn, @m3 %ms
+  #|    %rsn =l phi @nin %r4b, @m3 %r5b
+  #|    %piv =l __LD__ %mi
+  #|    %v0 =l __LD__ %p
+  #|    __ST__ %v0, %mi
+  #|    __ST__ %piv, %p
+  #|    %first =l add %p, __SZ__
+  #|    %eqv =w ceql %pv, %piv
+  #|    %eqm =w and %hp, %eqv
+  #|    jnz %eqm, @eqb, @plt0
+  #|@eqb
+  #|    %ismax =w ceql %piv, 9223372036854775807
+  #|    jnz %ismax, @ret, @eqb2
+  #|@eqb2
+  #|    %bnd1 =l add %piv, 1
+  #|    jmp @plt0
+  #|@plt0
+  #|    %bnd =l phi @swp %piv, @eqb2 %bnd1
+  #|    jmp @plt
+  #|@plt
+  #|    %ip =l phi @plt0 %first, @plt %ipn
+  #|    %lt =l phi @plt0 %first, @plt %ltn
+  #|    %x =l __LD__ %ip
+  #|    %y =l __LD__ %lt
+  #|    __ST__ %y, %ip
+  #|    __ST__ %x, %lt
+  #|    %cw =w csltl %x, %bnd
+  #|    %cl =l extuw %cw
+  #|    %co =l shl %cl, __SH__
+  #|    %ltn =l add %lt, %co
+  #|    %ipn =l add %ip, __SZ__
+  #|    %more =w cultl %ipn, %endp
+  #|    jnz %more, @plt, @pltd
+  #|@pltd
+  #|    jnz %eqm, @eqdone, @pltn
+  #|@pltn
+  #|    %kp =l sub %ltn, __SZ__
+  #|    %kv =l __LD__ %kp
+  #|    __ST__ %kv, %p
+  #|    __ST__ %piv, %kp
+  #|    %lb =l sub %kp, %p
+  #|    %ln =l shr %lb, __SH__
+  #|    %rp =l add %kp, __SZ__
+  #|    %rb =l sub %endp, %rp
+  #|    %rn =l shr %rb, __SH__
+  #|    %lsm =w csltl %ln, %rn
+  #|    jnz %lsm, @rec_l, @rec_r
+  #|@rec_l
+  #|    call __S__(l %p, l %ln, l %lim1, w %hp, l %pv, l %rsn)
+  #|    jmp @tail_r
+  #|@tail_r
+  #|    jmp @top
+  #|@rec_r
+  #|    call __S__(l %rp, l %rn, l %lim1, w 1, l %piv, l %rsn)
+  #|    jmp @tail_l
+  #|@tail_l
+  #|    jmp @top
+  #|@eqdone
+  #|    %eqb =l sub %endp, %ltn
+  #|    %eqn =l shr %eqb, __SH__
+  #|    jmp @top
+  #|@ins
+  #|    %ie =l shl %n, __SH__
+  #|    %iend =l add %p, %ie
+  #|    %i1 =l add %p, __SZ__
+  #|    jmp @ins_outer
+  #|@ins_outer
+  #|    %iip =l phi @ins %i1, @ins_place %iipn
+  #|    %ic =w cultl %iip, %iend
+  #|    jnz %ic, @ins_x, @ret
+  #|@ins_x
+  #|    %ix =l __LD__ %iip
+  #|    jmp @ins_inner
+  #|@ins_inner
+  #|    %jp =l phi @ins_x %iip, @ins_shift %jm
+  #|    %atb =w ceql %jp, %p
+  #|    jnz %atb, @ins_place, @ins_cmp
+  #|@ins_cmp
+  #|    %jm =l sub %jp, __SZ__
+  #|    %w =l __LD__ %jm
+  #|    %igt =w csltl %ix, %w
+  #|    jnz %igt, @ins_shift, @ins_place
+  #|@ins_shift
+  #|    __ST__ %w, %jp
+  #|    jmp @ins_inner
+  #|@ins_place
+  #|    __ST__ %ix, %jp
+  #|    %iipn =l add %iip, __SZ__
+  #|    jmp @ins_outer
+  #|@ret
+  #|    ret
+  #|}
+  #|
+  raw
+  .replace("__A__", stem + "arr")
+  .replace("__S__", stem + "run")
+  .replace("__H__", stem + "heap")
+  .replace("__D__", stem + "sift")
+  .replace("__M__", stem + "med3")
+  .replace("__X__", stem + "pick")
+  .replace("__LD__", ld)
+  .replace("__ST__", st)
+  .replace("__SH__", sh)
+  .replace("__SZ__", width.to_string())
+}
+
+///|
+/// Emits (once per unit) the introsort for `Array[Int]` (`is64 = false`, 4-byte
+/// compact slots) or `Array[Int64]` and returns its entry symbol.
+fn qbe_ensure_int_sort_helper(g : QbeGen, is64 : Bool) -> String {
+  let width = if is64 { 8 } else { 4 }
+  let bit = if is64 { 2 } else { 1 }
+  if (g.isort_emitted & bit) == 0 {
+    g.isort_emitted = g.isort_emitted | bit
+    g.extra_fns.push(int_sort_ssa(g.pkg_prefix, width))
+  }
+  "$__pion_" + g.pkg_prefix + "isort" + width.to_string() + "_arr"
+}
