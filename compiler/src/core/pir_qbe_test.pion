@@ -5017,3 +5017,95 @@ test "pir_struct_update_copy_slots" {
   assert_true(emit_wasm_from_ssa(wasm).length() > 8, "Wasm32 binary must build")
   assert_true(wasm_rt_ssa_template("__pion_rtw2_rc_inc_mask").contains("%i =l ctz %m"), "on-demand Wasm32 mask helper")
 }
+
+///|
+fn ptr_float_fn_body(ssa : String, name : String) -> String {
+  let s = ssa.index_of("_" + name + "(")
+  if s < 0 {
+    return ""
+  }
+  let rest = slice_str(ssa, s, ssa.length())
+  let e = rest.index_of("\n}")
+  if e < 0 { rest } else { slice_str(rest, 0, e) }
+}
+
+///|
+test "ptr_read_float / ptr_write_float: exact Float signature, bare loads/stores, fail-closed checks" {
+  let src =
+    #|pub fn pf_rd(p : Ptr, o : Int64) -> Float {
+    #|  ptr_read_float(p, o)
+    #|}
+    #|pub fn pf_wr(p : Ptr, o : Int64, v : Float) -> Unit {
+    #|  ptr_write_float(p, o, v)
+    #|}
+    #|pub fn pf_axpy(p : Ptr, q : Ptr, n : Int64, c : Float) -> Unit {
+    #|  let mut i = 0L
+    #|  while i < n {
+    #|    ptr_write_float(q, i * 4L, ptr_read_float(q, i * 4L) + c * ptr_read_float(p, i * 4L))
+    #|    i = i + 1L
+    #|  }
+    #|}
+    #|pub fn pf_lit(p : Ptr) -> Float {
+    #|  ptr_write_float(p, 0L, 1.5)
+    #|  ptr_write_float(p, 4L, 0.25f)
+    #|  ptr_read_float(p, 0L) + ptr_read_float(p, 4L)
+    #|}
+  let cr = check_source_files_full("pf_ops", ["pf_ops.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let targets = ["", "wasm32"]
+  let mut ti = 0
+  while ti < targets.length() {
+    let ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, ti == 1, targets[ti]).ssa
+    let tag = if ti == 0 { "native" } else { "wasm32" }
+    let rd = ptr_float_fn_body(ssa, "pf_rd")
+    let wr = ptr_float_fn_body(ssa, "pf_wr")
+    let ax = ptr_float_fn_body(ssa, "pf_axpy")
+    let lt = ptr_float_fn_body(ssa, "pf_lit")
+    assert_true(rd.contains("=s loads ") && rd.contains("ret %"), tag + " pf_rd:\n" + rd)
+    assert_true(wr.contains("stores %"), tag + " pf_wr:\n" + wr)
+    assert_true(ax.contains("=s loads ") && ax.contains("stores "), tag + " pf_axpy:\n" + ax)
+    assert_true(lt.contains("stores s_1.5, ") && lt.contains("stores s_0.25, "), tag + " pf_lit:\n" + lt)
+    let all = [rd, wr, ax, lt]
+    let mut k = 0
+    while k < all.length() {
+      let b = all[k]
+      assert_true(
+        !b.contains(" exts ") && !b.contains(" truncd ") && !b.contains(" cast ") &&
+        !b.contains("loadd") && !b.contains("stored") && !b.contains("call "),
+        tag + " ptr_*_float must stay a bare 32-bit FP load/store:\n" + b,
+      )
+      k = k + 1
+    }
+    if ti == 1 {
+      assert_true(emit_wasm_from_ssa(ssa).length() > 8, "Wasm32 binary must build")
+    }
+    ti = ti + 1
+  }
+
+  // Fail-closed checks: arity, operand types, named arguments, `#verify`.
+  let bad = [
+    ("fn f(p : Ptr) -> Float { ptr_read_float(p) }", "E_ARITY_MISMATCH"),
+    ("fn f(p : Ptr) -> Float { ptr_read_float(p, 0L, 1L) }", "E_ARITY_MISMATCH"),
+    ("fn f(p : Ptr) -> Unit { ptr_write_float(p, 0L) }", "E_ARITY_MISMATCH"),
+    ("fn f(p : Ptr) -> Unit { ptr_write_float(p, 0L, 1.0f, 2) }", "E_ARITY_MISMATCH"),
+    ("fn f(p : Ptr, d : Double) -> Unit { ptr_write_float(p, 0L, d) }", "E_TYPE_MISMATCH"),
+    ("fn f(p : Ptr, n : Int) -> Unit { ptr_write_float(p, 0L, n) }", "E_TYPE_MISMATCH"),
+    ("fn f(p : Ptr) -> Unit { ptr_write_float(p, 0, 1.0f) }", "E_TYPE_MISMATCH"),
+    ("fn f(n : Int) -> Float { ptr_read_float(n, 0L) }", "E_TYPE_MISMATCH"),
+    ("fn f(p : Ptr) -> Double { ptr_read_float(p, 0L) }", "E_TYPE_MISMATCH"),
+    ("fn f(p : Ptr) -> Unit { ptr_write_float(p, 0L, v=1.0f) }", "E_TYPE_MISMATCH"),
+    ("fn f(p : Ptr) -> Float { ptr_read_float(p, byte_off=0L) }", "E_TYPE_MISMATCH"),
+    ("fn f(p : Ptr) -> Double { ptr_read_f32(p) }", "E_ARITY_MISMATCH"),
+    ("fn f(p : Ptr) -> Unit { ptr_write_f64(p, 0L) }", "E_ARITY_MISMATCH"),
+    ("#verify\nfn f(b : Bytes) -> Int { ptr_read_float(bytes_data_ptr(b), 0L).to_bits() }", "type `Float` is not supported in `#verify`"),
+  ]
+  let mut bi = 0
+  while bi < bad.length() {
+    let (code_src, want) = bad[bi]
+    let cb = check_source_files_full("pf_bad", ["pf_bad.pion"], [code_src])
+    let json = check_result_to_json(cb.diagnostics)
+    let hit = if want.contains(" ") { json.contains(want) } else { json.contains("\"code\":\"" + want + "\"") }
+    assert_true(cb.diagnostics.length() > 0 && hit, code_src + " -> " + json)
+    bi = bi + 1
+  }
+}

@@ -1,7 +1,9 @@
 #!/usr/bin/env sh
 # P75-A E2E: Signed Int8 + compact 1B Array[Int8]/FixedArray[Int8]
 #            + compact 4B Array[Float]/FixedArray[Float] + Float32 alias
-#            + Bytes::read_i8 / Bytes::read_f32_le (Native release/dev + ASan/LSan + Wasm32 Node & Web + SSA + RSS).
+#            + Bytes::read_i8 / Bytes::read_f32_le
+#            + exact-Float ptr_read_float / ptr_write_float (bit-exact NaN/Inf/subnormal round trip, 9/7 lifting)
+#            (Native release/dev + ASan/LSan + Wasm32 Node & Web + SSA + host asm + RSS).
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)"
@@ -219,11 +221,132 @@ fn test_bytes_readers() -> String {
   "br:\{i0},\{i1},\{i2},\{i3},\{f0.to_bits()},\{f1.to_bits()},\{f2.to_bits()},\{fu2.to_bits()},\{fu3.to_bits()}"
 }
 
+fn pf_bits() -> Array[Int] {
+  [
+    0x3fc00000, -2147483648, 1, 0x007fffff, 0x7f800000, -8388608, 0x7fc01234,
+    0x7f800001, -1, 0x00800000, 0x7f7fffff,
+  ]
+}
+
+// 9/7-style in-place lifting over raw `Float` slots (`n` even, symmetric edges).
+fn pf_lift97(p : Ptr, n : Int, coef : FixedArray[Float]) -> Unit {
+  let mut s = 0
+  while s < 4 {
+    let c = coef[s]
+    let par = if s % 2 == 0 { 1 } else { 0 }
+    let mut i = par
+    while i < n {
+      let l = if i == 0 { 1 } else { i - 1 }
+      let r = if i + 1 >= n { n - 2 } else { i + 1 }
+      let o = i.to_int64() * 4L
+      let v = ptr_read_float(p, o) + c * (ptr_read_float(p, l.to_int64() * 4L) + ptr_read_float(p, r.to_int64() * 4L))
+      ptr_write_float(p, o, v)
+      i += 2
+    }
+    s += 1
+  }
+}
+
+// Same lifting through checked `FixedArray[Float]` indexing (reference).
+fn pf_lift97_ref(x : FixedArray[Float], n : Int, coef : FixedArray[Float]) -> Unit {
+  let mut s = 0
+  while s < 4 {
+    let c = coef[s]
+    let par = if s % 2 == 0 { 1 } else { 0 }
+    let mut i = par
+    while i < n {
+      let l = if i == 0 { 1 } else { i - 1 }
+      let r = if i + 1 >= n { n - 2 } else { i + 1 }
+      x[i] = x[i] + c * (x[l] + x[r])
+      i += 2
+    }
+    s += 1
+  }
+}
+
+fn test_ptr_float() -> String {
+  let bits = pf_bits()
+  let n = bits.length()
+  let sb = StringBuilder()
+  sb.write_string("pf:")
+  // 1. Bytes: ptr_write_float -> read_f32_le / ptr_read_float (bit-exact, incl. sNaN/qNaN payloads)
+  let b = Bytes::new(n * 4 + 4)
+  let bp = bytes_data_ptr(b)
+  let mut i = 0
+  let mut ok_b = true
+  while i < n {
+    ptr_write_float(bp, i.to_int64() * 4L + 4L, Float::from_bits(bits[i]))
+    i += 1
+  }
+  i = 0
+  while i < n {
+    let o = i * 4 + 4
+    if b.read_f32_le(o).to_bits() != bits[i] || ptr_read_float(bp, o.to_int64()).to_bits() != bits[i] {
+      ok_b = false
+    }
+    i += 1
+  }
+  sb.write_string(ok_b.to_string())
+  // 2. FixedArray[Float]: index write -> ptr_read_float, ptr_write_float -> index read
+  let fa : FixedArray[Float] = FixedArray::make(n, 0.0f)
+  let fp = fixed_array_data_ptr(fa)
+  let mut ok_f = true
+  i = 0
+  while i < n {
+    fa[i] = Float::from_bits(bits[i])
+    i += 1
+  }
+  let ga : FixedArray[Float] = FixedArray::make(n, 1.0f)
+  let gp = fixed_array_data_ptr(ga)
+  i = 0
+  while i < n {
+    let v = ptr_read_float(fp, i.to_int64() * 4L)
+    sb.write_string("," + v.to_bits().to_string())
+    ptr_write_float(gp, (n - 1 - i).to_int64() * 4L, v)
+    i += 1
+  }
+  i = 0
+  while i < n {
+    if ga[n - 1 - i].to_bits() != bits[i] {
+      ok_f = false
+    }
+    i += 1
+  }
+  sb.write_string("," + ok_f.to_string())
+  // 3. 9/7 lifting: raw-pointer kernel == checked-index kernel, bit for bit
+  let m = 64
+  let xa : FixedArray[Float] = FixedArray::make(m, 0.0f)
+  let xb : FixedArray[Float] = FixedArray::make(m, 0.0f)
+  i = 0
+  while i < m {
+    let v = ((i * 37 + 11) % 97 - 48).to_float() * 0.125f
+    xa[i] = v
+    xb[i] = v
+    i += 1
+  }
+  let coef : FixedArray[Float] = [-1.586134342f, -0.05298011854f, 0.8829110762f, 0.4435068522f]
+  pf_lift97(fixed_array_data_ptr(xa), m, coef)
+  pf_lift97_ref(xb, m, coef)
+  let mut same = true
+  let mut h = 0
+  i = 0
+  while i < m {
+    if xa[i].to_bits() != xb[i].to_bits() {
+      same = false
+    }
+    h = h * 31 + xa[i].to_bits()
+    i += 1
+  }
+  sb.write_string("," + same.to_string() + "," + h.to_string())
+  sb.to_string()
+}
+
 pub fn main(world : World) -> Int {
   io_println(world, test_int8_arith())
   io_println(world, test_int8_arrays())
   io_println(world, test_f32_arrays())
   io_println(world, test_bytes_readers())
+  io_println(world, test_ptr_float())
   0
 }
 EOF
@@ -233,6 +356,7 @@ i8:-128,127,-64,-1,-128,-42,-4,-128,32,-116,true,42,-128,-5,3,-10,10,3,-5,-5,429
 ai8:127,-5,-128,true,false,-136,-136,-1,1,-3,-1,-9,-360
 af32:0,15,1085276160,1083179008,1084227584,true,false,1075838976,1084227584,1075838976,1056964608,0,-1072693248,1093664768
 br:0,127,-128,-1,0,-1077936128,1078530011,1065353216,1065353216
+pf:true,1069547520,-2147483648,1,8388607,2139095040,-8388608,2143294004,2139095041,-1,8388608,2139095039,true,true,981518292
 EOF
 )"
 
@@ -256,8 +380,8 @@ fi
 echo "1b. Native dev -> OK"
 
 # 2. SSA audit: Array[Int8] loadsb, Array[Float] elem_flags=4 + shl 2 + loads/stores
-"$PIONC" build --release --emit-ssa "$TMP_DIR/p75a.ssa" "$TMP_DIR/main.pion"
-python3 - "$TMP_DIR/p75a.ssa" <<'SSA_AUDIT'
+"$PIONC" build --release --emit-ssa "$TMP_DIR/p75a.ssa" --emit-asm "$TMP_DIR/p75a_host.s" "$TMP_DIR/main.pion"
+python3 - "$TMP_DIR/p75a.ssa" "$TMP_DIR/p75a_host.s" "$(uname -m)" <<'SSA_AUDIT'
 import sys, re
 ssa = open(sys.argv[1]).read()
 def fn_body(name):
@@ -277,7 +401,25 @@ assert "stores " in saxpy, "saxpy_f32 missing stores"
 
 tf32 = fn_body("pion_fn_test_f32_arrays")
 assert ", w 4)" in tf32, "test_f32_arrays missing pion_arr_new(..., w 4)"
-print("2. SSA audit (dot_i8=loadsb, saxpy_f32=shl2+loads+stores, arr_new=w 4) -> OK")
+# ptr_read_float / ptr_write_float: bare 32-bit FP loads/stores, no exts/truncd/cast round trip.
+lift = fn_body("pion_fn_pf_lift97")
+assert lift.count("=s loads ") >= 4 and "stores " in lift, "pf_lift97 missing =s loads / stores"
+for bad in (" exts ", " truncd ", " cast ", "loadd ", "stored ", "=w loadw "):
+    assert bad not in lift, f"pf_lift97 unexpectedly contains {bad.strip()!r}"
+# Host assembly: FP-register loads/stores, no GPR<->FP moves or f32<->f64 conversions.
+asm = open(sys.argv[2]).read()
+m = re.search(r'^_?pion_fn_pf_lift97:\n(.*?)(?=^_?pion_fn_\w+:|\Z)', asm, re.S | re.M)
+assert m, "missing pf_lift97 in host asm"
+la = m.group(1)
+arch = sys.argv[3]
+if arch in ("x86_64", "amd64"):
+    assert len(re.findall(r'\bmovss \(', la)) >= 4 and re.search(r'\bmovss %xmm\d+, \(', la), "pf_lift97 x86_64 missing movss mem loads/stores"
+    for bad in ("movd", "cvtss2sd", "cvtsd2ss"):
+        assert bad not in la, f"pf_lift97 x86_64 unexpectedly contains {bad}"
+elif arch in ("arm64", "aarch64"):
+    assert len(re.findall(r'\bldr\s+s\d+,', la)) >= 4 and re.search(r'\bstr\s+s\d+,', la), "pf_lift97 arm64 missing ldr/str s"
+    assert not re.search(r'\bfcvt\b|\bfmov\s+(s\d+,\s*w|w\d+,\s*s)', la), "pf_lift97 arm64 unexpectedly moves through GPRs / converts"
+print("2. SSA audit (dot_i8=loadsb, saxpy_f32=shl2+loads+stores, arr_new=w 4, pf_lift97=bare loads/stores + host " + arch + " FP-register asm) -> OK")
 SSA_AUDIT
 
 # 3. Compact 4B stride / RSS proof: Array::make(4_000_000, 0.0f) = 16 MB data (< 28 MB RSS)
@@ -354,6 +496,14 @@ if command -v node >/dev/null 2>&1; then
     echo "--- got ---" >&2; printf '%s\n' "$OUT_WASM_NODE" >&2
     exit 1
   fi
+  "$PIONC" build --target wasm32 -o "$TMP_DIR/p75a_dev.wasm" "$TMP_DIR/main.pion"
+  OUT_WASM_DEV="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/p75a_dev.wasm")"
+  if [ "$OUT_WASM_DEV" != "$EXPECTED" ]; then
+    echo "FAIL: Wasm32 dev Node output mismatch" >&2
+    echo "--- expected ---" >&2; printf '%s\n' "$EXPECTED" >&2
+    echo "--- got ---" >&2; printf '%s\n' "$OUT_WASM_DEV" >&2
+    exit 1
+  fi
   OUT_WASM_WEB="$(node --input-type=module -e '
     import fs from "node:fs";
     import { pathToFileURL } from "node:url";
@@ -373,7 +523,7 @@ if command -v node >/dev/null 2>&1; then
     echo "--- got ---" >&2; printf '%s\n' "$OUT_WASM_WEB" >&2
     exit 1
   fi
-  echo "6. Wasm32 (Node + Web runtimes) -> OK"
+  echo "6. Wasm32 (release Node + Web runtimes, dev Node) -> OK"
 else
   echo "6. Wasm32 -> SKIP (no node)"
 fi

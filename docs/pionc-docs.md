@@ -304,4 +304,4 @@ No `World`, IO or `scope` inside (`E_NO_IO_VIOLATION`); move IO to a worker behi
 `--target wasm32 --wasm-plugin`: no JS glue; exports `memory`, `extern "C" fn` bodies, `pion_plugin_alloc`/`pion_plugin_free`; imports via `#wasm_import("host", "f")`.
 
 ### ffi | extern,c,ptr | §4.2 | C FFI
-`extern "C" fn f(p : Int) -> Int = "c_sym"`; `Ptr`, `ptr_alloc`, `cstr_to_str`; link with `-l <lib>`.
+`extern "C" fn f(p : Int) -> Int = "c_sym"`; `Ptr`, `ptr_alloc`, `cstr_to_str`; link with `-l <lib>`. Raw `Float` slots: `ptr_read_float(p, off) -> Float` / `ptr_write_float(p, off, v : Float)` (bare 32-bit FP load/store; `ptr_read_f32`/`ptr_write_f32` go through `Double`).
