@@ -1467,7 +1467,10 @@ PYEOF
 
 # R14-1: `[link.test]` and `[link]` `c_sources` containing `#pragma comment(lib, ...)` (`.deplibs`
 # on Linux clang+lld) must bypass binary-level CAS caching so updating the indirectly linked
-# archive invalidates warm `test --no-run -o` AND `build -o` binaries (while cstub `.o` stays cached).
+# archive invalidates warm `test --no-run -o`, `build -o`, `test` and `bench` binaries (while
+# cstub `.o` stays cached). A `.deplibs` entry that is a bare system library name (`m`) resolves
+# like `[link] libs = ["m"]` and keeps the warm `nativebin:` hit; a bare name shadowed by a file
+# in the working directory (lld tries the literal path first) must not.
 if command -v clang >/dev/null 2>&1 && [ "$(uname -s)" = "Linux" ] && (command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1); then
   CSRC_DEPLIB_PKG="$TMP/csrc_deplib_pkg"
   mkdir -p "$CSRC_DEPLIB_PKG/src"
@@ -1499,6 +1502,16 @@ test "csrc_deplib_payload" {
   debug_assert(bridge_val() == 7, "csrc_deplib_payload")
 }
 EOF
+  cat > "$CSRC_DEPLIB_PKG/src/lib_bench.pion" <<'EOF'
+bench "csrc_deplib_bench" {
+  bench_loop {
+    if bridge_val() != 7 {
+      panic("csrc_deplib_bench")
+    }
+    black_box(bridge_val())
+  }
+}
+EOF
   printf '#include <stdint.h>\nint64_t payload_val(void) { return 7; }\n' > "$CSRC_DEPLIB_PKG/p.c"
   clang -c "$CSRC_DEPLIB_PKG/p.c" -o "$CSRC_DEPLIB_PKG/p.o"
   ar rcs "$CSRC_PAY_A" "$CSRC_DEPLIB_PKG/p.o"
@@ -1508,6 +1521,8 @@ EOF
   "$TMP/cdep_t1" 0
   CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_b1" "$CSRC_DEPLIB_PKG"
   [ "$("$TMP/cdep_b1")" = "7" ]
+  CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" test "$CSRC_DEPLIB_PKG" > /dev/null
+  CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" bench --iters 1 --samples 1 "$CSRC_DEPLIB_PKG" > /dev/null
   # Update ONLY payload.a (7 -> 8) without touching bridge.c or .pion
   printf '#include <stdint.h>\nint64_t payload_val(void) { return 8; }\n' > "$CSRC_DEPLIB_PKG/p.c"
   clang -c "$CSRC_DEPLIB_PKG/p.c" -o "$CSRC_DEPLIB_PKG/p.o"
@@ -1523,6 +1538,79 @@ EOF
     echo "FAIL: warm CAS build -o served stale binary after c_sources #pragma comment(lib) archive update" >&2
     exit 1
   }
+  if CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" test "$CSRC_DEPLIB_PKG" > /dev/null 2>&1; then
+    echo "FAIL: warm CAS test ran stale binary after c_sources #pragma comment(lib) archive update" >&2
+    exit 1
+  fi
+  if CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" bench --iters 1 --samples 1 "$CSRC_DEPLIB_PKG" > /dev/null 2>&1; then
+    echo "FAIL: warm CAS bench ran stale binary after c_sources #pragma comment(lib) archive update" >&2
+    exit 1
+  fi
+  # Bare system library name: still a warm `nativebin:` hit (no hot-path regression).
+  DEPLIB_SYS_PKG="$TMP/csrc_deplib_sys_pkg"
+  mkdir -p "$DEPLIB_SYS_PKG/src"
+  sed 's/csrc_deplib_pkg/csrc_deplib_sys_pkg/' "$CSRC_DEPLIB_PKG/pion.toml" > "$DEPLIB_SYS_PKG/pion.toml"
+  printf '#include <stdint.h>\n#pragma comment(lib, "m")\nint64_t bridge_val(void) { return 7; }\n' > "$DEPLIB_SYS_PKG/bridge.c"
+  cp "$CSRC_DEPLIB_PKG/src/main.pion" "$DEPLIB_SYS_PKG/src/main.pion"
+  CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_sys1" "$DEPLIB_SYS_PKG"
+  CC=clang PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_sys2" "$DEPLIB_SYS_PKG" > "$TMP/cdep_sys2.trace" 2>&1
+  grep -q '\[cas\] bin=csrc_deplib_sys_pkg HIT' "$TMP/cdep_sys2.trace" || {
+    echo "FAIL: #pragma comment(lib, \"m\") lost the warm nativebin: hit" >&2
+    cat "$TMP/cdep_sys2.trace" >&2
+    exit 1
+  }
+  [ "$("$TMP/cdep_sys2")" = "7" ]
+  # Bare name shadowed by a file in the working directory: lld links `./zzdeplib` itself.
+  DEPLIB_CWD_PKG="$TMP/csrc_deplib_cwd_pkg"
+  mkdir -p "$DEPLIB_CWD_PKG/src"
+  sed 's/csrc_deplib_pkg/csrc_deplib_cwd_pkg/' "$CSRC_DEPLIB_PKG/pion.toml" > "$DEPLIB_CWD_PKG/pion.toml"
+  sed "s|$CSRC_PAY_A|zzdeplib|" "$CSRC_DEPLIB_PKG/bridge.c" > "$DEPLIB_CWD_PKG/bridge.c"
+  cp "$CSRC_DEPLIB_PKG/src/main.pion" "$DEPLIB_CWD_PKG/src/main.pion"
+  cp "$CSRC_PAY_A" "$DEPLIB_CWD_PKG/zzdeplib"
+  (cd "$DEPLIB_CWD_PKG" && CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_cwd1" .)
+  [ "$("$TMP/cdep_cwd1")" = "8" ]
+  printf '#include <stdint.h>\nint64_t payload_val(void) { return 9; }\n' > "$CSRC_DEPLIB_PKG/p.c"
+  clang -c "$CSRC_DEPLIB_PKG/p.c" -o "$CSRC_DEPLIB_PKG/p.o"
+  rm -f "$DEPLIB_CWD_PKG/zzdeplib"
+  ar rcs "$DEPLIB_CWD_PKG/zzdeplib" "$CSRC_DEPLIB_PKG/p.o"
+  (cd "$DEPLIB_CWD_PKG" && CC=clang PION_CACHE_DIR="$CAS_CDEPLIB" "$PIONC" build -o "$TMP/cdep_cwd2" .)
+  [ "$("$TMP/cdep_cwd2")" = "9" ] || {
+    echo "FAIL: warm CAS build -o served stale binary for cwd-shadowed #pragma comment(lib) name" >&2
+    exit 1
+  }
+fi
+
+# R14-1b: `pionc bench` follows the same binary-cache contract as `build`: a `[link] objects`
+# input is not part of the `benchbin:` key, so updating it must rebuild instead of replaying.
+BENCH_OBJ_PKG="$TMP/bench_obj_pkg"
+mkdir -p "$BENCH_OBJ_PKG/src"
+cat > "$BENCH_OBJ_PKG/pion.toml" <<'EOF'
+[package]
+name = "bench_obj_pkg"
+version = "0.1.0"
+
+[link]
+objects = ["payload.o"]
+EOF
+cat > "$BENCH_OBJ_PKG/src/lib.pion" <<'EOF'
+extern "C" fn payload_val() -> Int
+
+bench "bench_obj_payload" {
+  bench_loop {
+    if payload_val() != 7 {
+      panic("bench_obj_payload")
+    }
+    black_box(payload_val())
+  }
+}
+EOF
+cp "$TMP/payload7.o" "$BENCH_OBJ_PKG/payload.o"
+CAS_BENCH_OBJ="$TMP/cas_bench_obj"
+PION_CACHE_DIR="$CAS_BENCH_OBJ" "$PIONC" bench --iters 1 --samples 1 "$BENCH_OBJ_PKG" > /dev/null
+cp "$TMP/payload8.o" "$BENCH_OBJ_PKG/payload.o"
+if PION_CACHE_DIR="$CAS_BENCH_OBJ" "$PIONC" bench --iters 1 --samples 1 "$BENCH_OBJ_PKG" > /dev/null 2>&1; then
+  echo "FAIL: warm CAS bench ran stale binary after [link] objects update" >&2
+  exit 1
 fi
 
 # R14-2: Active `uctmp_*` binary must be pinned in CAS before link/run so concurrent
