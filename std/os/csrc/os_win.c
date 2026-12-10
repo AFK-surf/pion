@@ -22,7 +22,6 @@
 #include "pion_ioerr.h"
 
 /* Every error fills a std/ioerr record (`pion_ioerr.h`): kind, raw code and
- * message. The APIs that still return `Result[_, String]` read only the
  * message. */
 static void set_err_k(char *buf, int32_t cap, int32_t kind, int64_t code, const char *msg) {
     pion_ioerr_set(buf, cap, kind, code, msg);
@@ -51,11 +50,17 @@ static void set_win_err(char *rec, int32_t cap, const char *ctx, DWORD err) {
     }
 }
 
+/* Clears the CRT's error numbers right before a stdio call. */
+#define CRT_ERR_CLEAR() \
+    do { \
+        errno = 0; \
+        _doserrno = 0; \
+    } while (0)
+
 /* A failed CRT stdio call (`fflush`, `fread`): the Win32 code the CRT kept in
- * `_doserrno` when it has one, else its `errno`, else `Other`. */
-static void crt_err(char *rec, int32_t cap, const char *ctx) {
-    DWORD de = (DWORD)_doserrno;
-    int e = errno;
+ * `_doserrno` when it has one, else its `errno`, else `Other`. `de` and `e`
+ * are read right after the failed call, before any cleanup can change them. */
+static void crt_err(char *rec, int32_t cap, const char *ctx, DWORD de, int e) {
     if (de != 0) {
         set_win_err(rec, cap, ctx, de);
     } else {
@@ -120,7 +125,9 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
         if (n < cap) {
             char *out = wide_to_utf8(buf);
             free(buf);
-            if (!out) set_err_k(err_buf, err_cap, PION_IOERR_INVALID_DATA, 0, "executable path is not convertible to UTF-8");
+            /* wide_to_utf8 fails only when out of memory (an unpaired
+             * surrogate becomes U+FFFD). */
+            if (!out) set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return out;
         }
         free(buf);
@@ -133,15 +140,20 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
 }
 
 char *pion_os_cwd(char *err_buf, int32_t err_cap) {
+    DWORD gle = 0;
     for (int tries = 0; tries < 4; tries++) {
         DWORD need = GetCurrentDirectoryW(0, NULL);
-        if (need == 0) break;
+        if (need == 0) {
+            gle = GetLastError();
+            break;
+        }
         WCHAR *buf = (WCHAR *)malloc((size_t)need * sizeof(WCHAR));
         if (!buf) {
             set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return NULL;
         }
         DWORD n = GetCurrentDirectoryW(need, buf);
+        if (n == 0) gle = GetLastError(); /* before free() can change it */
         if (n > 0 && n < need) {
             char *out = wide_to_utf8(buf);
             free(buf);
@@ -151,7 +163,7 @@ char *pion_os_cwd(char *err_buf, int32_t err_cap) {
         free(buf);
         if (n == 0) break;
     }
-    set_win_err(err_buf, err_cap, "GetCurrentDirectoryW failed", GetLastError());
+    set_win_err(err_buf, err_cap, "GetCurrentDirectoryW failed", gle);
     return NULL;
 }
 
@@ -252,7 +264,10 @@ uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, in
             buf = nb;
             cap = ncap;
         }
+        CRT_ERR_CLEAR();
         size_t n = fread(buf + len, 1, cap - len, stdin);
+        DWORD read_de = (DWORD)_doserrno;
+        int read_e = errno;
         len += n;
         if (len > (size_t)max) {
             free(buf);
@@ -263,7 +278,7 @@ uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, in
             if (ferror(stdin)) {
                 clearerr(stdin);
                 free(buf);
-                crt_err(err_buf, err_cap, "read stdin failed");
+                crt_err(err_buf, err_cap, "read stdin failed", read_de, read_e);
                 return NULL;
             }
             break;
@@ -598,10 +613,9 @@ int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
     FILE *f = s == 2 ? stderr : stdout;
     const char *what = s == 2 ? "write stderr failed" : "write stdout failed";
     _lock_file(f);
-    errno = 0;
-    _doserrno = 0;
+    CRT_ERR_CLEAR();
     if (fflush(f) != 0) {
-        crt_err(err_buf, err_cap, s == 2 ? "flush stderr failed" : "flush stdout failed");
+        crt_err(err_buf, err_cap, s == 2 ? "flush stderr failed" : "flush stdout failed", (DWORD)_doserrno, errno);
         _unlock_file(f);
         return -1;
     }
@@ -676,9 +690,10 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
     int32_t out;
     if (avail > 0) {
         size_t take = avail < (long)max ? (size_t)avail : (size_t)max;
+        CRT_ERR_CLEAR();
         size_t n = fread(buf, 1, take, stdin);
         if (n == 0 && ferror(stdin)) {
-            crt_err(err_buf, err_cap, "read stdin failed");
+            crt_err(err_buf, err_cap, "read stdin failed", (DWORD)_doserrno, errno);
             clearerr(stdin);
             _unlock_file(stdin);
             return -1;
@@ -966,9 +981,10 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
 /* ---- environ ------------------------------------------------------------ */
 
 /* Every environment entry as UTF-8 `name=value` + NUL in one malloc'd block
- * of *len_out bytes (the caller frees it): GetEnvironmentStringsW, without
- * the hidden per-drive `=C:=C:\...` entries (name starting with `=`) and
- * without entries that are not valid UTF-16; NULL when out of memory. */
+ * of *len_out bytes (the caller frees it): GetEnvironmentStringsW without the
+ * entries that are not valid UTF-16; NULL when out of memory. Entries with an
+ * empty name (the hidden per-drive `=C:=C:\...`) are left in: parse_environ
+ * (os.pion) skips them on every platform. */
 char *pion_os_environ(int64_t *len_out) {
     *len_out = 0;
     LPWCH block = GetEnvironmentStringsW();

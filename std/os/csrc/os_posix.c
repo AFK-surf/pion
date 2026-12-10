@@ -41,7 +41,6 @@
 #include "pion_ioerr.h"
 
 /* Every error fills a std/ioerr record (`pion_ioerr.h`): kind, raw code and
- * message. The APIs that still return `Result[_, String]` read only the
  * message. */
 static void set_err_k(char *buf, int32_t cap, int32_t kind, int64_t code, const char *msg) {
     pion_ioerr_set(buf, cap, kind, code, msg);
@@ -213,6 +212,7 @@ uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, in
             buf = nb;
             cap = ncap;
         }
+        errno = 0;
         size_t n = fread(buf + len, 1, cap - len, stdin);
         len += n;
         if (len > (size_t)max) {
