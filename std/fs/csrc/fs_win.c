@@ -1237,8 +1237,9 @@ int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32
             else if (fdir && !tdir) k = PION_IOERR_NOT_A_DIRECTORY;
             else if (fdir && tdir) k = wdir_is_empty(wt) ? PION_IOERR_ALREADY_EXISTS : PION_IOERR_DIRECTORY_NOT_EMPTY;
             if (k >= 0) pion_ioerr_tag(err_buf, err_cap, k, (int64_t)e);
-        } else if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) {
-            /* Which side is missing, as POSIX would say it (ENOTDIR / ELOOP). */
+        } else if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND || e == ERROR_INVALID_PARAMETER) {
+            /* Which side is missing, as POSIX would say it (ENOTDIR / ELOOP);
+             * a target below a file (`f\y`) is ERROR_INVALID_PARAMETER. */
             if (fdir < 0) fix_below_file(err_buf, err_cap, wf, ERROR_PATH_NOT_FOUND);
             else fix_below_file(err_buf, err_cap, wt, ERROR_PATH_NOT_FOUND);
         }
