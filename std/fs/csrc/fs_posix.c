@@ -1291,14 +1291,27 @@ int32_t pion_fs_std_atomic_abort(int64_t fd, int64_t dirfd, const char *tmp, int
     return rc;
 }
 
+/* After a failure whose error is already in `rec`: removes the temporary
+ * (`atomic_abort`); if that fails too, says so in the message (kind and code
+ * stay those of the first failure). */
+static void abort_noting(int64_t fd, int64_t dirfd, const char *tmp, int32_t tlen, char *rec, int32_t cap) {
+    char scratch[PION_IOERR_RECORD_CAP];
+    if (pion_fs_std_atomic_abort(fd, dirfd, tmp, tlen, scratch, (int32_t)sizeof scratch) == 0) return;
+    if (!rec || cap <= PION_IOERR_HDR) return;
+    char *m = rec + PION_IOERR_HDR;
+    size_t l = strnlen(m, (size_t)(cap - PION_IOERR_HDR));
+    if (l + 1 < (size_t)(cap - PION_IOERR_HDR)) {
+        snprintf(m + l, (size_t)(cap - PION_IOERR_HDR) - l, " (and the temporary could not be removed and is left behind: %s)", tmp);
+    }
+}
+
 int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, int32_t tlen,
                                   const char *path, int32_t plen, int64_t keep_mode,
                                   char *err_buf, int32_t err_cap) {
     (void)plen;
-    char scratch[PION_IOERR_RECORD_CAP];
     if (fd < 0 || dirfd < 0) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "the temporary file was closed before commit");
-        (void)pion_fs_std_atomic_abort(fd, dirfd, tmp, tlen, scratch, (int32_t)sizeof scratch);
+        abort_noting(fd, dirfd, tmp, tlen, err_buf, err_cap);
         return -1;
     }
     int ok = 1;
@@ -1322,7 +1335,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
         ok = 0;
     }
     if (!ok) {
-        (void)pion_fs_std_atomic_abort(-1, dirfd, tmp, tlen, scratch, (int32_t)sizeof scratch);
+        abort_noting(-1, dirfd, tmp, tlen, err_buf, err_cap);
         return -1;
     }
     /* The new name is in place; make the directory entry durable too. A
@@ -1471,13 +1484,9 @@ static int copy_dir_contents(int sfd, int dfd, int depth, CopyCtx *cx, char *err
  * file `name` in `dfd`; the partial copy is removed on failure. */
 static int copy_reg_at(int in, const struct stat *st, int dfd, const char *name, char *err_buf, int32_t err_cap) {
     mode_t perm = st->st_mode & 07777;
-#ifdef __APPLE__
-    if (fclonefileat(in, dfd, name, 0) == 0) return 0;
-    if (errno == EEXIST) {
-        set_entry_err(err_buf, err_cap, "destination exists", name, EEXIST);
-        return -1;
-    }
-#endif
+    /* No fclonefileat here: it follows a symlink at the destination name
+     * (even a dangling one) and would create the file wherever it points.
+     * The file is created O_EXCL | O_NOFOLLOW and filled instead. */
     int out;
     do {
         out = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -1506,14 +1515,15 @@ static int copy_reg_at(int in, const struct stat *st, int dfd, const char *name,
  * never following a symlink on either side: the entry is classified with
  * `fstatat(AT_SYMLINK_NOFOLLOW)` and then opened with `O_NOFOLLOW`; when
  * it changed in between (a directory swapped for a link: `ELOOP` /
- * `ENOTDIR`), it is classified again. An entry that vanished is skipped.
+ * `ENOTDIR`), it is classified again. An entry below the top that vanished
+ * is skipped.
  * 0 ok, -1 error. */
 static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int depth, CopyCtx *cx,
                       char *err_buf, int32_t err_cap) {
     for (int attempt = 0; attempt < 8; attempt++) {
         struct stat st;
         if (fstatat(sfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == ENOENT) return 0;
+            if (errno == ENOENT && depth > 0) return 0;
             set_entry_err(err_buf, err_cap, "lstat failed", name, errno);
             return -1;
         }
@@ -1521,7 +1531,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
         if (S_ISLNK(st.st_mode)) {
             char *target = readlink_at(sfd, name);
             if (!target) {
-                if (errno == ENOENT) return 0;
+                if (errno == ENOENT && depth > 0) return 0;
                 if (errno == EINVAL) continue; /* no longer a link */
                 set_entry_err(err_buf, err_cap, "readlink failed", name, errno);
                 return -1;
@@ -1538,7 +1548,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
         if (S_ISDIR(st.st_mode)) {
             int cfd = openat(sfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (cfd < 0) {
-                if (errno == ENOENT) return 0;
+                if (errno == ENOENT && depth > 0) return 0;
                 if (errno == ENOTDIR || errno == ELOOP) continue; /* replaced meanwhile */
                 set_entry_err(err_buf, err_cap, "open failed", name, errno);
                 return -1;
@@ -1575,6 +1585,26 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
                 close(cfd);
                 return -1;
             }
+            if (!cx->have_dst) {
+                /* The top-level entry: remember the destination root, never
+                 * copied into itself, and refuse copying a directory onto itself. */
+                struct stat dst_st;
+                if (fstat(dcfd, &dst_st) != 0) {
+                    set_entry_err(err_buf, err_cap, "fstat failed", dname, errno);
+                    close(dcfd);
+                    close(cfd);
+                    return -1;
+                }
+                if (dst_st.st_dev == cst.st_dev && dst_st.st_ino == cst.st_ino) {
+                    set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "source and destination are the same directory");
+                    close(dcfd);
+                    close(cfd);
+                    return -1;
+                }
+                cx->dst_dev = dst_st.st_dev;
+                cx->dst_ino = dst_st.st_ino;
+                cx->have_dst = 1;
+            }
             int rc = copy_dir_contents(cfd, dcfd, depth + 1, cx, err_buf, err_cap);
             if (rc == 0 && created && fchmod(dcfd, cst.st_mode & 07777) != 0) {
                 set_entry_err(err_buf, err_cap, "fchmod failed", name, errno);
@@ -1588,7 +1618,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             /* O_NONBLOCK: a FIFO swapped in after the check must not block the open. */
             int in = openat(sfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             if (in < 0) {
-                if (errno == ENOENT) return 0;
+                if (errno == ENOENT && depth > 0) return 0;
                 if (errno == ELOOP) continue;
                 set_entry_err(err_buf, err_cap, "open failed", name, errno);
                 return -1;
@@ -1618,9 +1648,10 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
 
 /* Copies `src` (any entry; a symlink is copied as a link) to `dst` (Go
  * `os.CopyFS`, `cp -pPR`): an existing directory at `dst` is merged into,
- * existing non-directories are never overwritten (`EEXIST`). 0 ok, -1
- * error. The caller has already refused `dst` inside or equal to `src`
- * lexically; this re-checks by device / inode while walking. */
+ * existing non-directories are never overwritten (`EEXIST`), a link at
+ * `dst` is not followed. 0 ok, -1 error. The caller has already refused
+ * `dst` equal to `src` (file identity) or inside it (canonical paths); this
+ * re-checks by device / inode while walking. */
 int32_t pion_fs_std_copy_all(const char *src, int32_t slen, const char *dst, int32_t dlen,
                              char *err_buf, int32_t err_cap) {
     if (!check_path(src, slen, err_buf, err_cap) || !check_path(dst, dlen, err_buf, err_cap)) return -1;
@@ -1646,57 +1677,9 @@ int32_t pion_fs_std_copy_all(const char *src, int32_t slen, const char *dst, int
         set_errno_err(err_buf, err_cap, "open destination directory failed", errno);
         goto done;
     }
-    struct stat sst;
-    if (fstatat(spfd, sbase, &sst, AT_SYMLINK_NOFOLLOW) != 0) {
-        set_errno_err(err_buf, err_cap, "lstat source failed", errno);
-        goto done;
-    }
-    if (S_ISDIR(sst.st_mode)) {
-        /* The destination root may already exist (merge) and may be reached
-         * through a symlink the caller named; below it nothing is followed. */
-        int created = mkdirat(dpfd, dbase, 0700) == 0;
-        if (!created && errno != EEXIST) {
-            set_errno_err(err_buf, err_cap, "mkdir destination failed", errno);
-            goto done;
-        }
-        int dfd = openat(dpfd, dbase, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd < 0) {
-            set_errno_err(err_buf, err_cap, "destination is not a directory", errno);
-            goto done;
-        }
-        int sfd = openat(spfd, sbase, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (sfd < 0) {
-            set_errno_err(err_buf, err_cap, "open source failed", errno);
-            close(dfd);
-            goto done;
-        }
-        struct stat dst_st, src_st;
-        if (fstat(dfd, &dst_st) != 0 || fstat(sfd, &src_st) != 0) {
-            set_errno_err(err_buf, err_cap, "fstat failed", errno);
-            close(sfd);
-            close(dfd);
-            goto done;
-        }
-        if (dst_st.st_dev == src_st.st_dev && dst_st.st_ino == src_st.st_ino) {
-            set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, "source and destination are the same directory");
-            close(sfd);
-            close(dfd);
-            goto done;
-        }
-        cx.dst_dev = dst_st.st_dev;
-        cx.dst_ino = dst_st.st_ino;
-        cx.have_dst = 1;
-        rc = copy_dir_contents(sfd, dfd, 0, &cx, err_buf, err_cap) == 0 ? 0 : -1;
-        if (rc == 0 && created && fchmod(dfd, src_st.st_mode & 07777) != 0) {
-            set_errno_err(err_buf, err_cap, "fchmod destination failed", errno);
-            rc = -1;
-        }
-        close(sfd);
-        close(dfd);
-        goto done;
-    }
-    /* A file or symlink at the top: the same as one entry of a directory.
-     * Copying a file onto itself is EEXIST like any existing target. */
+    /* The top-level entry is copied exactly like every entry below it:
+     * classified without following, the source opened before anything is
+     * created, a link at `dst` never followed. */
     rc = copy_entry(spfd, sbase, dpfd, dbase, 0, &cx, err_buf, err_cap) == 0 ? 0 : -1;
 done:
     if (spfd >= 0) close(spfd);

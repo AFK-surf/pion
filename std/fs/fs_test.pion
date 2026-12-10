@@ -1477,6 +1477,7 @@ test "matrix: trailing separators on the new entry points" {
   must(set_permissions_impl(d + s, MODE_DIR), "set_permissions d/")
   let _ = must_kind(read_file_impl(d + s), ioerr::ErrorKind::IsADirectory, "read_file d/")
   let _ = must_kind(write_file_impl(join(root, "new") + s, "x".to_bytes()), ioerr::ErrorKind::IsADirectory, "write_file new/")
+  let _ = must_kind(write_file_impl(join(join(root, "no-parent"), "new") + s, "x".to_bytes()), ioerr::ErrorKind::NotFound, "write_file missing/new/")
   check(!exists(join(root, "new")), "write_file new/ created nothing")
   // write_atomic: a path ending in a separator, . or .. never names a file.
   let inv = ioerr::ErrorKind::InvalidInput
@@ -2198,5 +2199,169 @@ test "is_atomic_temp: recognizes exactly the names atomic_create and move_path m
   check(is_atomic_temp(last_component(af.temp_path)), "atomic_create's temporary: " + af.temp_path)
   must(atomic_abort_impl(af), "abort")
   check(is_atomic_temp(last_component(sibling_temp(join(root, "t")))), "move_path's temporary")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "root_len / is_root_path / parent_path / entry_path share one root definition" {
+  if is_windows() {
+    // (path, root_len, parent)
+    let cases : Array[(String, Int, String)] = [
+      ("C:\\", 3, "C:\\"),
+      ("C:", 2, "C:"),
+      ("C:\\a", 3, "C:\\"),
+      ("C:\\a\\b", 3, "C:\\a"),
+      ("C:a", 2, "C:"),
+      ("\\\\?\\C:\\", 7, "\\\\?\\C:\\"),
+      ("\\\\?\\C:\\x", 7, "\\\\?\\C:\\"),
+      ("\\\\?\\C:\\x\\y", 7, "\\\\?\\C:\\x"),
+      ("\\\\server\\share\\", 15, "\\\\server\\share\\"),
+      ("\\\\server\\share", 14, "\\\\server\\share"),
+      ("\\\\server\\share\\d", 15, "\\\\server\\share\\"),
+      ("\\\\?\\UNC\\server\\share\\", 21, "\\\\?\\UNC\\server\\share\\"),
+      ("\\\\?\\UNC\\server\\share\\d", 21, "\\\\?\\UNC\\server\\share\\"),
+      ("\\", 1, "\\"),
+      ("/", 1, "/"),
+      ("\\a", 1, "\\"),
+      ("a\\b", 0, "a"),
+      ("a", 0, ""),
+    ]
+    let mut i = 0
+    while i < cases.length() {
+      let c = cases[i]
+      check(root_len(c.0) == c.1, "root_len(" + c.0 + ") = " + root_len(c.0).to_string())
+      check(parent_path(c.0) == c.2, "parent_path(" + c.0 + ") = " + parent_path(c.0))
+      check(is_root_path(c.0) == (c.1 == c.0.length()), "is_root_path(" + c.0 + ")")
+      i = i + 1
+    }
+    check(entry_path("C:\\\\") == "C:\\" && entry_path("\\\\?\\C:\\\\") == "\\\\?\\C:\\", "entry_path keeps drive roots")
+    check(entry_path("\\\\server\\share\\\\") == "\\\\server\\share\\", "entry_path keeps the share root")
+  } else {
+    let cases : Array[(String, Int, String)] = [
+      ("/", 1, "/"),
+      ("/a", 1, "/"),
+      ("/a/b", 1, "/a"),
+      ("//a", 1, "/"),
+      ("a/b", 0, "a"),
+      ("a", 0, ""),
+      ("a\\b", 0, ""),
+    ]
+    let mut i = 0
+    while i < cases.length() {
+      let c = cases[i]
+      check(root_len(c.0) == c.1, "root_len(" + c.0 + ") = " + root_len(c.0).to_string())
+      check(parent_path(c.0) == c.2, "parent_path(" + c.0 + ") = " + parent_path(c.0))
+      i = i + 1
+    }
+    check(entry_path("//") == "/" && entry_path("/a//") == "/a" && is_root_path("/") && !is_root_path("/a"), "entry_path / is_root_path")
+  }
+}
+
+test "copy_all: top level like any entry (source opened first, links at dst not followed, identity)" {
+  let root = tmp_root("cpa-top")
+  let src = join(root, "src")
+  let _ = must(create_dir_impl(src, MODE_DIR), "src")
+  put_file(join(src, "f"), "F")
+  // A dangling link, a link to a directory and a file at dst.
+  if mklink(join(root, "nowhere"), join(root, "dangling")) {
+    let _ = must_kind(copy_all_impl(src, join(root, "dangling")), ioerr::ErrorKind::NotADirectory, "dir onto a dangling link")
+    let _ = must_kind(copy_all_impl(join(src, "f"), join(root, "dangling")), ioerr::ErrorKind::AlreadyExists, "file onto a dangling link")
+    check(!exists(join(root, "nowhere")), "nothing created through the link")
+    let other = join(root, "other")
+    let _ = must(create_dir_impl(other, MODE_DIR), "other")
+    check(mklink(other, join(root, "to-other")), "link to a dir")
+    let _ = must_kind(copy_all_impl(src, join(root, "to-other")), ioerr::ErrorKind::NotADirectory, "dir onto a link to a dir")
+    check(names_of(other) == "", "nothing written through the link")
+    // Identity, links not followed.
+    check(mklink(join(src, "f"), join(root, "ln")), "ln")
+    let inv = ioerr::ErrorKind::InvalidInput
+    let _ = must_kind(copy_all_impl(join(root, "ln"), join(root, "ln")), inv, "a link onto itself")
+    let _ = must_kind(copy_all_impl(join(root, "ln"), join(join(root, "."), "ln")), inv, "a link onto ./itself")
+    let _ = must_kind(copy_all_impl(join(src, "f"), join(root, "ln")), ioerr::ErrorKind::AlreadyExists, "a file onto a link to it")
+    check(read_all(join(src, "f")) == "F", "source untouched")
+  }
+  put_file(join(root, "plain"), "p")
+  let _ = must_kind(copy_all_impl(src, join(root, "plain")), ioerr::ErrorKind::NotADirectory, "dir onto a file")
+  if !is_windows() {
+    // An unreadable source directory: the error comes before anything is created.
+    let u = join(root, "unreadable")
+    let _ = must(create_dir_impl(u, MODE_DIR), "u")
+    check(c_test_chmod(u.as_cstr(), 0) == 0, "chmod 000")
+    match copy_all_impl(u, join(root, "u-copy")) {
+      Ok(_) => note("std/fs test: copy_all unreadable-source check SKIPPED (superuser)")
+      Err(e) => {
+        check(ioerr::is_permission_denied(e), "unreadable source: " + ioerr::kind_name(e.kind))
+        check(!exists(join(root, "u-copy")), "no destination left behind")
+      }
+    }
+    check(c_test_chmod(u.as_cstr(), 448) == 0, "chmod 700")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "move_path: every failing step leaves no temporary and the source as it was" {
+  let root = tmp_root("mv-fail")
+  let out = join(root, "out")
+  let _ = must(create_dir_impl(out, MODE_DIR), "out")
+  // A long target name (231..255 bytes): the temporary still fits.
+  let mut long = ""
+  while long.length() < 240 {
+    long = long + "b"
+  }
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  put_file(join(d, "x"), "x")
+  must(move_impl(d, join(out, long), true), "a tree to a 240-byte name")
+  check(read_all(join(join(out, long), "x")) == "x" && !exists(d), "moved")
+  if mklink("somewhere", join(root, "ln")) {
+    let mut long2 = ""
+    while long2.length() < 240 {
+      long2 = long2 + "c"
+    }
+    must(move_impl(join(root, "ln"), join(out, long2), true), "a link to a 240-byte name")
+    check(must(read_link_impl(join(out, long2)), "rl") == "somewhere", "link moved")
+  }
+  // File branch: the destination directory is missing.
+  put_file(join(root, "f"), "F")
+  let _ = must_kind(move_impl(join(root, "f"), join(join(root, "missing"), "f"), true), ioerr::ErrorKind::NotFound, "missing destination directory")
+  check(read_all(join(root, "f")) == "F", "source intact")
+  if !is_windows() {
+    // File branch: the source cannot be read.
+    check(c_test_chmod(join(root, "f").as_cstr(), 0) == 0, "chmod 000")
+    match move_impl(join(root, "f"), join(out, "f"), true) {
+      Ok(_) => note("std/fs test: move_path unreadable-source check SKIPPED (superuser)")
+      Err(e) => {
+        check(ioerr::is_permission_denied(e), "unreadable: " + ioerr::kind_name(e.kind))
+        check(!exists(join(out, "f")) && no_temporaries(out), "nothing at the destination: " + names_of(out))
+      }
+    }
+    check(c_test_chmod(join(root, "f").as_cstr(), 420) == 0, "chmod 644")
+    // Tree branch: the copy fails (a FIFO inside).
+    let t = join(root, "t")
+    let _ = must(create_dir_impl(t, MODE_DIR), "t")
+    put_file(join(t, "a"), "A")
+    check(c_test_mkfifo(join(t, "z-fifo").as_cstr()) == 0, "fifo")
+    let _ = must_kind(move_impl(t, join(out, "t"), true), ioerr::ErrorKind::InvalidInput, "copy fails")
+    check(no_temporaries(out) && !exists(join(out, "t")), "no temporary after a failed copy: " + names_of(out))
+    check(read_all(join(t, "a")) == "A", "source intact")
+    must(remove_all_impl(t), "drop t")
+    // Tree branch: a read-only tree, the final rename fails (non-empty target).
+    let ro = join(root, "ro")
+    let _ = must(create_dir_impl(ro, MODE_DIR), "ro")
+    let _ = must(create_dir_impl(join(ro, "sub"), MODE_DIR), "ro/sub")
+    put_file(join(join(ro, "sub"), "in"), "I")
+    check(c_test_chmod(join(ro, "sub").as_cstr(), 365) == 0 && c_test_chmod(ro.as_cstr(), 365) == 0, "0555")
+    let full = join(out, "full")
+    let _ = must(create_dir_impl(full, MODE_DIR), "full")
+    put_file(join(full, "keep"), "k")
+    let e = must_err(move_impl(ro, full, true), "rename onto a non-empty directory")
+    check(!e.message.contains("left behind"), "cleanup succeeded: " + e.message)
+    check(no_temporaries(out), "the read-only temporary was removed: " + names_of(out))
+    check(read_all(join(join(ro, "sub"), "in")) == "I" && mode_of(ro) == 365, "source intact, still read-only")
+    // The same read-only tree moves: the source goes as rename would take it.
+    must(move_impl(ro, join(out, "ro"), true), "move a read-only tree")
+    check(!exists(ro), "source removed")
+    check(read_all(join(join(join(out, "ro"), "sub"), "in")) == "I" && mode_of(join(out, "ro")) == 365, "copy complete, modes kept")
+    check(c_test_chmod(join(join(out, "ro"), "sub").as_cstr(), 448) == 0 && c_test_chmod(join(out, "ro").as_cstr(), 448) == 0, "chmod back")
+  }
   must(remove_all_impl(root), "cleanup")
 }

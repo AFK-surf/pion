@@ -28,28 +28,22 @@ pub fn create_dir_all(w : World, path : String) -> Result[Unit, ioerr::IoError] 
 }
 
 /// `p` (already `entry_path`) without its last component and the separators
-/// before it; a root stays itself; `""` for a single relative name.
+/// before it, never cutting into its root (`root_len`); a root stays itself;
+/// `""` for a single relative name.
 fn parent_path(p : String) -> String {
   if is_root_path(p) {
     return p
   }
+  let r = root_len(p)
   let b = p.to_bytes()
   let mut end = b.length()
-  while end > 0 && !is_sep(b[end - 1].to_int()) {
+  while end > r && !is_sep(b[end - 1].to_int()) {
     end = end - 1
   }
-  if end == 0 {
-    return ""
+  while end > r && is_sep(b[end - 1].to_int()) {
+    end = end - 1
   }
-  let mut cut = end
-  while cut > 1 && is_sep(b[cut - 1].to_int()) {
-    cut = cut - 1
-  }
-  // `C:\a` -> `C:\`, not the drive-relative `C:`.
-  if is_windows() && cut == 2 && b[1].to_int() == 58 {
-    cut = 3
-  }
-  b.view(0, cut).to_string()
+  b.view(0, end).to_string()
 }
 
 fn not_a_dir(path : String) -> ioerr::IoError {
@@ -130,8 +124,15 @@ fn check_dir_suffix(path : String, missing_is_dir : Bool) -> Result[Unit, ioerr:
       }
     }
     Err(e) => {
+      // `new/` with an existing parent names a directory that is not there:
+      // a file cannot be created under that name (Linux `open(O_CREAT)`
+      // says EISDIR); a missing parent stays NotFound.
       if ioerr::is_not_found(e) && missing_is_dir {
-        return Err(ioerr::new(ioerr::ErrorKind::IsADirectory, "the path ends in a separator, so it names a directory: " + path))
+        let parent = parent_path(p)
+        let parent_ok = parent == "" || stat_raw(parent, true).0 == 0
+        if parent_ok {
+          return Err(ioerr::new(ioerr::ErrorKind::IsADirectory, "the path ends in a separator, so it names a directory: " + path))
+        }
       }
       Err(e)
     }
@@ -660,10 +661,7 @@ fn write_atomic_impl(path : String, data : Bytes) -> Result[Unit, ioerr::IoError
   }
   match write_all_impl(af.file, data) {
     Ok(_) => atomic_commit_impl(af)
-    Err(e) => {
-      let _ = atomic_abort_impl(af)
-      Err(ctx(e, ": " + path))
-    }
+    Err(e) => Err(ctx(with_cleanup(e, af.temp_path, atomic_abort_impl(af)), ": " + path))
   }
 }
 
@@ -758,8 +756,7 @@ fn move_impl(from : String, to : String, force_copy : Bool) -> Result[Unit, ioer
       if n < 0L {
         ptr_free(mode_cell)
         let e = take_err(err_buf)
-        let _ = atomic_abort_impl(af)
-        return Err(ctx(e, where_))
+        return Err(ctx(with_cleanup(e, af.temp_path, atomic_abort_impl(af)), where_))
       }
       ptr_free(err_buf)
       let mode = ptr_read_i64(mode_cell, 0L)
@@ -775,24 +772,66 @@ fn move_impl(from : String, to : String, force_copy : Bool) -> Result[Unit, ioer
       let tmp = sibling_temp(dst)
       match copy_all_impl(src, tmp) {
         Ok(_) => ()
-        Err(e) => {
-          let _ = remove_all_impl(tmp)
-          return Err(ctx(e, where_))
-        }
+        Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
       }
       match rename_impl(tmp, dst) {
         Ok(_) => ()
-        Err(e) => {
-          let _ = remove_all_impl(tmp)
-          return Err(ctx(e, where_))
-        }
+        Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
       }
     }
   }
-  match remove_all_impl(src) {
+  // The source goes as `rename` would take it: read-only directories in it
+  // are made writable first (`discard_impl`).
+  match discard_impl(src) {
     Ok(_) => Ok(())
     Err(e) => Err(ctx(e, " (the copy at the destination is complete; the source could not be removed entirely)" + where_))
   }
+}
+
+/// `e` with a note when cleaning up after it failed too (`what` is left).
+fn with_cleanup(e : ioerr::IoError, what : String, cleanup : Result[Unit, ioerr::IoError]) -> ioerr::IoError {
+  match cleanup {
+    Ok(_) => e
+    Err(ce) => ctx(e, " (and " + what + " could not be removed and is left behind: " + ce.message + ")")
+  }
+}
+
+/// Removes a tree this package created (a `move_path` temporary) or is
+/// about to remove anyway (a moved source): `remove_all`, and where a
+/// read-only directory stops it (POSIX), each directory is given owner
+/// `rwx` first — walking without following links — and `remove_all` runs
+/// again. The one cleanup path for such trees; failure is returned, never
+/// swallowed.
+fn discard_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  match remove_all_impl(path) {
+    Ok(_) => return Ok(())
+    Err(e) => {
+      if is_windows() || !ioerr::is_permission_denied(e) {
+        return Err(e)
+      }
+    }
+  }
+  let wk = walker_impl(path, walk_options())
+  while true {
+    match walk_next_impl(wk) {
+      Ok(Some(e)) => {
+        match e.kind {
+          Dir => {
+            match entry_metadata_impl(e) {
+              Ok(m) => {
+                let _ = set_permissions_impl(e.path, m.mode | 448)
+              }
+              Err(_) => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      Ok(None) => break
+      Err(_) => ()
+    }
+  }
+  remove_all_impl(path)
 }
 
 // ---- copy_all -----------------------------------------------------------------
@@ -852,6 +891,27 @@ fn is_within(child : String, parent : String) -> Bool {
   is_sep(c.to_bytes()[pb.length()].to_int())
 }
 
+/// Whether two `lstat` results name the same file (an unknown id never matches).
+fn same_file_id(a : Metadata, b : Metadata) -> Bool {
+  !(a.dev == 0L && a.ino == 0L) && a.dev == b.dev && a.ino == b.ino
+}
+
+/// The canonical path of the name `p` itself: its parent canonicalized and
+/// the last component appended unresolved, so a final symlink (even a
+/// dangling one) is not followed. `.` / `..` endings and roots are
+/// canonicalized whole.
+fn canonical_name(p : String) -> Result[String, ioerr::IoError] {
+  let last = last_component(p)
+  if is_root_path(p) || last == "." || last == ".." || last == "" {
+    return canonicalize_impl(p)
+  }
+  let parent = parent_path(p)
+  match canonicalize_impl(if parent == "" { "." } else { parent }) {
+    Ok(c) => Ok(join(c, last))
+    Err(e) => Err(e)
+  }
+}
+
 fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
   let s = entry_path(src)
   let d = entry_path(dst)
@@ -859,37 +919,34 @@ fn copy_all_impl(src : String, dst : String) -> Result[Unit, ioerr::IoError] {
   if d != "" && is_root_path(d) {
     return Err(invalid("the destination must not be a filesystem root" + where_))
   }
-  let kind = match stat_raw(s, false).1 {
-    Ok(m) => m.kind
+  let sm = match stat_raw(s, false).1 {
+    Ok(m) => m
     Err(e) => return Err(ctx(e, where_))
   }
-  match kind {
-    Symlink => {
-      if s == d {
+  // The same entry under two names: by file identity, links not followed.
+  match stat_raw(d, false).1 {
+    Ok(dm) => {
+      if same_file_id(sm, dm) {
         return Err(invalid("source and destination are the same" + where_))
       }
     }
-    _ => {
+    Err(_) => ()
+  }
+  match sm.kind {
+    Dir => {
       let cs = match canonicalize_impl(s) {
         Ok(c) => c
         Err(e) => return Err(ctx(e, where_))
       }
-      let cd = match canonicalize_impl(d) {
+      let cd = match canonical_name(d) {
         Ok(c) => c
         Err(e) => return Err(ctx(e, where_))
       }
-      if path_key(cs) == path_key(cd) {
-        return Err(invalid("source and destination are the same" + where_))
-      }
-      match kind {
-        Dir => {
-          if is_within(cd, cs) {
-            return Err(invalid("the destination is inside the source" + where_))
-          }
-        }
-        _ => ()
+      if is_within(cd, cs) {
+        return Err(invalid("the destination is inside the source" + where_))
       }
     }
+    _ => ()
   }
   let err_buf = new_err_buf()
   match ok_unit(c_fs_copy_all(s.as_cstr(), s.length(), d.as_cstr(), d.length(), err_buf, ERR_BUF_CAP), err_buf) {
