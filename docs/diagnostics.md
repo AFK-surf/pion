@@ -466,7 +466,7 @@ pub fn main() -> Int {
 
 ### E_HABIT_RUST_ATTR
 
-Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#verify`, `#verify_opaque`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![verify]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint.
+Pion only supports `#derive(Eq)`, `#no_io`, `#render_thread`, `#into`, `#verify`, `#verify_opaque`, `#wasm_import(...)`, and `#thread_local` (plus the file-level `#![no_io]`, `#![render_thread]` and `#![verify]`, and `test "name" { ... }` for tests). Unsupported Rust-style `#[...]` attributes are rejected with a clear hint; an unknown attribute without brackets (`#foo`, `#foo(...)`, `#!foo`) is `E_PARSE`, so no attribute is ever silently ignored.
 
 ```pion before
 #[inline]
