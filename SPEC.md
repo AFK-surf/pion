@@ -3607,7 +3607,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   Error messages describe the failing step and the path(s), not the API name, because several entry points share an implementation (`write_atomic` / `atomic_create` / `move_path`, `copy_all` / `move_path`, `remove_all` / `move_path`). Paths are UTF-8 `String`s: an empty path or an embedded NUL is `Err` before any syscall;
   Windows converts strictly (invalid UTF-8 is `Err`) to UTF-16 and gives paths of 248+ UTF-16 units the `\\?\` / `\\?\UNC\` prefix (after `GetFullPathNameW`), so they work past `MAX_PATH` without a long-path manifest.
   Descriptors are `O_CLOEXEC`;
-  Windows handles are not inheritable and are opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (an open file can be renamed or deleted, as on POSIX). APIs that act on a name itself rather than following it — `lstat`, `remove_file`, `remove_dir`, `remove_all`, `rename` / `rename_exchange` / `move_path` (both paths), `read_link`, `copy_all` (both paths) and the `link` of `symlink` — first drop trailing separators (`/`;
+  Windows handles are not inheritable and are opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (an open file can be renamed or deleted, as on POSIX). APIs that act on a name itself rather than following it — `lstat`, `remove_file`, `remove_dir`, `remove_all`, `rename` / `rename_exchange` / `rename_noreplace` / `move_path` (both paths), `read_link`, `copy_all` (both paths) and the `link` of `symlink` — first drop trailing separators (`/`;
   on Windows also `\`), keeping roots — one definition, `root_len` in `fs.pion`, shared by every name check and by `create_dir_all`'s walk up: POSIX `/` (leading separators count as one);
   Windows `X:` / `X:\`, `\\?\X:` / `\\?\X:\` (and `\\.\`), `\\server\share[\]`, `\\?\UNC\server\share[\]`, or a lone leading separator (table-tested in "root_len / is_root_path / parent_path / entry_path share one root definition"), because a trailing separator makes the OS resolve a final symlink and act on its target;
   `\` is an ordinary filename character on POSIX.
@@ -3819,6 +3819,19 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     the raw `errno` stays in `code`). Entries on different filesystems are `CrossesDevices` (`EXDEV`);
     a missing side is `NotFound` and nothing moves.
     Callers without exchange fall back to `fs_rename(a, a.bak)`, `fs_rename(b, a)`, `fs_rename(a.bak, b)` — not atomic: a crash in between leaves `a.bak` to recover from.
+  - `rename_noreplace(w, from, to) -> Result[Unit, IoError]` renames `from` to `to` without ever replacing another file, directory or link, checked and renamed in one kernel step (publishing a prepared directory under a name that must be new, with no window for another process): Linux `renameat2(RENAME_NOREPLACE)` (3.15+, raw syscall), macOS / iOS `renamex_np(RENAME_EXCL)`, Windows the handle rename of `rename` with none of its flags (`REPLACE_IF_EXISTS`, `POSIX_SEMANTICS` and `IGNORE_READONLY_ATTRIBUTE` only qualify replacing), falling back to `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` where `rename` falls back.
+    Guaranteed: another file, directory or link at `to` is never replaced: when `to` is taken by one (a directory empty or not, a link dangling included), it is `AlreadyExists` and neither side changes.
+    A failure for another reason is reported as that reason, also when `to` exists: on POSIX a missing `from` or parent of `to` is `NotFound` and otherwise it fails as `rename` does (names, `CrossesDevices`);
+    on Windows only a name collision reported by the rename itself is `AlreadyExists`, and any other failure (opening the source included) is reported with the system's own code and its generic kind, which can be coarser than what `rename` reports for the same input (`rename` refines some of them).
+    When `to` names the file `from` names (the same path, a name the filesystem takes as the same, or another hard link of it), the result is the platform's and is not to be relied on (a case-only rename is `rename`'s job).
+    Measured: the same path is `AlreadyExists` on Linux and succeeds with nothing changed on macOS and Windows;
+    another hard link is `AlreadyExists` on Linux and macOS, while Windows succeeds, removing the name `from` and leaving the file under `to`;
+    a case variant on a case-insensitive macOS volume succeeds and renames the entry to it (Windows not yet measured).
+    In none of these is another file replaced.
+    `ENOSYS` / `ENOTSUP` / `EINVAL` from a kernel or filesystem that cannot do it are `Unsupported`, as for `rename_exchange` (on POSIX `EINVAL` also covers a directory into its own subtree;
+    on Windows that case is a failure with the system's code, as above);
+    there is no fallback that checks first and then renames, since that reopens the window.
+    Tests: "rename_noreplace refuses every existing target and leaves both sides as they were" and "rename_noreplace when to names from itself: each platform's answer, no other entry touched" (on Windows the second checks the invariants and prints its results).
   - `symlink(w, target, link) -> Result[Unit, IoError]` stores `target` verbatim (relative targets resolve against the link's directory): POSIX `symlink`;
     Windows `CreateSymbolicLinkW` with `/` in the target turned into `\`, `SYMBOLIC_LINK_FLAG_DIRECTORY` when the target (resolved against the link's directory) is an existing directory, else a file link (Go `os.Symlink`), and `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` (retried without it where rejected);
     without Developer Mode or the symlink privilege the OS error is returned as is.
@@ -3828,7 +3841,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Re-locking a handle that already holds a lock is unspecified (as in Rust).
   - Error kinds (asserted by kind, never by text, in `std/fs/fs_test.pion` on macOS, Linux and Windows): `NotFound` — a missing path or parent for every path-taking API (`open*`, `create`, `stat`, `lstat`, `remove_*`, `read_dir`, `copy_file` source or destination directory, `create_temp*` directory, the walk root, `rename_exchange` sides, `set_permissions`, `read_link`, `read_file`, the directory of `write_file` / `write_atomic` / `atomic_create`, either side of `copy_all` / `move_path`;
     `try_exists` answers `Ok(false)` and `create_dir_all` creates);
-    `AlreadyExists` — `create_new` (and `create_temp*` after 10,000 collisions) when anything exists there, `symlink` onto an existing name (Windows answers `ERROR_ACCESS_DENIED` onto a directory;
+    `AlreadyExists` — `create_new` (and `create_temp*` after 10,000 collisions) when anything exists there, `rename_noreplace` when another entry is at its target, `symlink` onto an existing name (Windows answers `ERROR_ACCESS_DENIED` onto a directory;
     reported as `AlreadyExists`) (`create_dir` keeps `Ok(false)`);
     `IsADirectory` — opening a directory for writing / appending / truncating (Windows: `ERROR_ACCESS_DENIED` or, for `CREATE_ALWAYS`, `ERROR_FILE_EXISTS` on a directory without `create_new`, or a backup-semantics directory handle opened for writing, is reported as `IsADirectory`), `read` on a directory handle (Windows: any `ReadFile` failure on a directory handle), `remove_file` on a directory (macOS `EPERM` and Linux `EISDIR` both become `IsADirectory`), `copy_file` of a directory;
     `NotADirectory` — `remove_dir` and `read_dir` on a non-directory (Windows: `read_dir` reopens a path `FindFirstFileExW` refused, so a file is `NotADirectory` and a link loop `FilesystemLoop`), a path that continues below a file (`f/x`: POSIX `ENOTDIR`;
@@ -3844,7 +3857,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `InvalidData` also for `read_to_string` of bytes that are not UTF-8;
     `FileTooLarge` — `read_file` past the `Bytes` limit, and a write past `RLIMIT_FSIZE` (`EFBIG`;
     `std/fs/e2e` step 11);
-    `Unsupported` — `rename_exchange` where it cannot exchange;
+    `Unsupported` — `rename_exchange` where it cannot exchange, `rename_noreplace` where it cannot refuse in the same step;
     `OutOfMemory` — allocation failures in the glue;
     everything else is mapped by `std/ioerr`'s table (`Other` when unmapped, e.g. a zero-byte write).
   - Error-kind matrix (one `test "matrix: ..."` per row in `std/fs/fs_test.pion`, run on macOS, Linux and Windows;

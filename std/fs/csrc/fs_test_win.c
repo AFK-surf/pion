@@ -86,6 +86,16 @@ int32_t pion_fs_test_umask(void) {
     return 0;
 }
 
+/* A second name for the file at `path` (a hard link; NTFS). */
+int32_t pion_fs_test_hard_link(const char *path, const char *link_path) {
+    WCHAR *p = to_wide(path);
+    WCHAR *l = to_wide(link_path);
+    int ok = p && l && CreateHardLinkW(l, p, NULL);
+    free(p);
+    free(l);
+    return ok ? 0 : -1;
+}
+
 #ifndef FSCTL_SET_REPARSE_POINT
 #define FSCTL_SET_REPARSE_POINT 0x000900A4
 #endif

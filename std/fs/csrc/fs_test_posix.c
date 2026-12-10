@@ -101,6 +101,11 @@ int32_t pion_fs_test_mkfifo(const char *path) {
     return mkfifo(path, 0600) == 0 ? 0 : -1;
 }
 
+/* A second name for the file at `path` (a hard link). */
+int32_t pion_fs_test_hard_link(const char *path, const char *link_path) {
+    return link(path, link_path) == 0 ? 0 : -1;
+}
+
 /* Windows-only fixture. */
 int32_t pion_fs_test_make_junction(const char *target, const char *link) {
     (void)target;
