@@ -3435,7 +3435,10 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   matching is UTF-8 aware.
   API: `compile(pattern) -> Result[Regex, String]` (errors carry the byte offset), `is_match`, `find`, `find_at`, `find_all -> Array[Match]` (byte offsets), `replace_all`, `escape`, `program_size`.
 - **`std/tls`**: System-native TLS 1.2/1.3 client and server with zero OpenSSL dependency on macOS, iOS, Android, and Windows and no link-time OpenSSL dependency on Linux (the system `libssl` is loaded at run time), implemented via platform-conditional `[link.linux]` / `[link.macos]` / `[link.ios]` / `[link.android]` / `[link.windows]` C shims in `std/tls/csrc/` (`+0 B` in `libpionrt.a`):
-  - **macOS**: Apple `Network.framework` + `Security.framework` + `CoreFoundation` (`csrc/tls_macos.c`, `-fblocks`);
+  - **macOS**: Apple `Network.framework` + `Security.framework` + `CoreFoundation` (`csrc/tls_macos.c`, `-fblocks`), **opened on first use, not linked**: a program that imports `std/tls` but never uses TLS starts like one that does not (no framework mapped before `main`). The first TLS entry point `dlopen`s the three frameworks by absolute path (`/System/Library/Frameworks/<X>.framework/<X>`) and resolves the 73 symbols the file uses (63 functions, 10 data symbols) into a table whose pointer types are `__typeof__(&symbol)` from the SDK headers — no prototype is written by hand;
+    `#define symbol (*p_symbol)` after every SDK header routes the rest of the file through it.
+    One `pthread_once` loads the whole table or none of it: a missing framework or symbol makes every entry point return the same `Err` naming it (`PION_TLS_TEST_MACOS_LOAD_FAIL=<symbol>` simulates that in the e2e), and the e2e checks with `pionc diag deps` that libSystem is the only dynamic dependency.
+    iOS links the frameworks as before (`TARGET_OS_OSX`);
     uses the system trust store (honouring `SSL_CERT_FILE` via exclusive anchors) and in-memory `SecCertificateCreateWithData` / `SecKeyCreateWithData` / `SecIdentityCreate` for server mode with zero Keychain writes and zero Homebrew OpenSSL.
   - **iOS** (`ios_arm64`, `ios_sim_arm64`): the macOS client (`csrc/tls_macos.c` under `TARGET_OS_IPHONE`, same frameworks) with the system trust store;
     server `tls_listen` / `tls_accept` return an explicit unsupported error (`SecIdentityCreate` is macOS-only).
@@ -3497,7 +3500,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
   `FetchError::to_string` gives `fetch <kind>: <message>` and is an `#into` conversion, so `?` works in functions returning `Result[_, String]`. A second `#into`, `FetchError::to_io_error -> ioerr::IoError` (Rust ureq's `From<ureq::Error> for io::Error`), lets `?` lift it into a function returning `Result[_, ioerr::IoError]` next to `std/fs` / `std/os` calls: kind and code from `cause` when present, else `TimedOut` for the three timeouts and `Other` (code `0`) for the rest, `message` always the full `to_string` text.
   It is lossy — the fetch kind and HTTP details survive only in the message — so callers that branch on HTTP semantics stay on `FetchError`. `ErrorKind` (`#derive(Eq)`;
   `kind_name` gives the stable snake_case name, the same style as `ioerr::kind_name`: `invalid_url`, `connect_timeout`, `read_timeout`, `too_many_redirects`, ...;
-  `to_string` uses it): `InvalidUrl`, `InvalidHeader`, `InvalidRequest`, `Connect` (resolve / refused), `ConnectTimeout`, `Timeout` (total), `ReadTimeout` (idle), `Tls`, `Proxy`, `TooManyRedirects`, `RedirectLoop`, `BodyTooLarge`, `Protocol` (malformed or truncated response), `Io`, `Aborted`;
+  `to_string` uses it): `InvalidUrl`, `InvalidHeader`, `InvalidRequest`, `Connect` (resolve / refused), `ConnectTimeout`, `Timeout` (total), `ReadTimeout` (idle), `Tls`, `Proxy`, `TooManyRedirects`, `RedirectLoop`, `BodyTooLarge`, `Protocol` (malformed or truncated response), `Io`, `Aborted`, `HttpNotAllowed` (a plain `http://` URL or redirect without `allow_http`);
   `is_timeout(e)` is true for the three timeouts.
   - **URLs** (`Url { scheme, host, port, target, username, password, has_userinfo }`;
     pure, `Result[_, String]`): `parse_url(s)` accepts absolute `http://` / `https://` URLs (scheme case-insensitive) with a host name (`[A-Za-z0-9._-]`, lowercased), dotted IPv4 or bracketed IPv6 literal (stored without brackets), optional port `1..65535` (default 80 / 443), path and query (`target`, at least `/`;
@@ -3512,8 +3515,15 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     pure): an ordered list keeping the case names were added or received with.
     `headers_new`, `headers_add(h, name, value) -> Result[Unit, String]` (the name must be an RFC 9110 `token`;
     values with CR, LF, NUL or any control byte other than HTAB are rejected, so a header can never split the request;
-    surrounding SP/HTAB is trimmed), `headers_set` (replaces every same-name entry), `headers_remove`, `headers_get` (first value, ASCII case-insensitive), `headers_get_all` (every value in order), `headers_has`, `headers_len` / `headers_name_at` / `headers_value_at`, `headers_clone`, `check_header`, `name_eq`.
-  - **Requests**: `request(method, url) -> Request` with mutable fields `method`, `url`, `headers`, `body : Bytes`, `follow_redirects = true`, `max_redirects = 10` (`DEFAULT_MAX_REDIRECTS`, Go's limit), `connect_timeout_ms`, `timeout_ms`, `read_timeout_ms` (all `0` = none), `proxy : Proxy = FromEnv`, `tls : tls::TlsConfig` (only `verify_cert` is used, default `true`;
+    surrounding SP/HTAB is trimmed), `headers_set` (replaces every same-name entry), `headers_remove`, `headers_get` (first value, ASCII case-insensitive), `headers_get_all` (every value in order), `headers_has`, `headers_len` / `headers_name_at` / `headers_value_at`, `headers_clone`, `check_header`, `name_eq`. The lists are private (`priv`): every entry went through `check_header` when it was added, so `send` does not check the headers again.
+  - **Requests — the least by default**: `request(method, url) -> Request` allows only `https://` URLs, returns a `3xx` as the response and connects directly, whatever the proxy environment says.
+    Each of these is turned on by a call, which also registers its code as a function value, so a program that never calls it links none of it (the proxy, redirect and plain-socket code, and the stream and file sinks of `send_stream` / `download`;
+    `std/fetch/size/check_size.py` gates it): **`allow_http(req)`** allows plain `http://` (without it a plain URL, or a redirect to one, is `HttpNotAllowed` before any connection, its message naming `fetch::allow_http(req)`);
+    **`follow_redirects(req, max)`** follows up to `max` redirects (`DEFAULT_MAX_REDIRECTS` = 10, Go's limit;
+    a negative `max` is `InvalidRequest` at `send`);
+    **`use_env_proxy(req)`** reads the proxy environment, **`set_proxy(req, url)`** always uses that proxy, **`no_proxy(req)`** undoes either.
+    To get the previous defaults back: `allow_http(req)`, `follow_redirects(req, fetch::DEFAULT_MAX_REDIRECTS)` and `use_env_proxy(req)` — or call `get` / `post_json`, which turn all three on.
+    Mutable fields: `method`, `url`, `headers`, `body : Bytes`, `connect_timeout_ms`, `timeout_ms`, `read_timeout_ms` (all `0` = none), `tls : tls::TlsConfig` (only `verify_cert` is used, default `true`;
     no ALPN is offered because the client speaks HTTP/1.1 only;
     its timeouts are ignored in favour of the request's) and `max_body_bytes : Int64 = 64 MiB` (`DEFAULT_MAX_BODY_BYTES`). `set_header`, `set_body`, `set_body_string`, `bearer(token)`, `set_bearer`, `set_basic_auth` (`Result[Unit, FetchError]` where they validate). Sending validates the method (`token`), the URL and every header;
     `Content-Length`, `Transfer-Encoding`, `Connection`, `Proxy-Connection`, `Keep-Alive`, `TE`, `Upgrade`, `Trailer` and `Proxy-Authorization` (proxy credentials go in the proxy URL) are written by the client and setting them is `InvalidHeader`, as is more than one `Host` (a caller may set one to override the URL's). The request is `METHOD target HTTP/1.1`, `Host` (unless the caller set one), the caller's headers in order, `User-Agent: pion-fetch/0.1` and `Accept: */*` unless set, `Content-Length` when the body is non-empty or the method is `POST` / `PUT` / `PATCH`, and `Connection: close`: one request per connection, no `Accept-Encoding`, response bodies are never decoded.
@@ -3531,7 +3541,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     `307` / `308` keep method and body.
     A redirect to another origin (scheme, host or port) drops `Authorization` (including one made from URL userinfo), `Proxy-Authorization`, `Cookie`, `Cookie2`, `WWW-Authenticate` and a caller `Host`. More than `max_redirects` is `TooManyRedirects` (`stopped after N redirects`);
     a redirect to a `(method, URL)` pair already requested in this exchange is `RedirectLoop`;
-    a `Location` that does not resolve or names another scheme is `Protocol`. With `follow_redirects = false` the `3xx` response is returned.
+    a `Location` that does not resolve or names another scheme is `Protocol`. Without `follow_redirects` the `3xx` response is returned.
   - **Timeouts**: `connect_timeout_ms` bounds the TCP connect (`tcp_connect_timeout`) plus, for direct `https`, the TLS handshake (`TlsConfig.connect_timeout_ms`),
     and through a proxy for `https` the TCP connect to the proxy, the `CONNECT` request, the proxy's answer (interim `1xx` answers skipped,
     at most 16) and the TLS handshake inside the tunnel: `ConnectTimeout`. `timeout_ms` bounds the whole exchange including redirects, connects,
@@ -3544,7 +3554,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Exception: where the TLS backend connects through the platform itself (`tls_prefers_native_connect()`: Apple Network.framework, whose `tls_wrap_fd*` would need a loopback relay thread per connection and lose Happy Eyeballs and the system's VPN / proxy routing), direct `https` keeps `tls_connect_with`;
     its connect failures are classified from the message (Network.framework POSIX and DNS error domains `domain=1` / `domain=2` and its waiting state are `Connect`, everything else `Tls`) and have no `cause`. Known limits: name resolution (`getaddrinfo`) is not bounded (it cannot be interrupted;
     bounding it needs a resolver thread or a platform asynchronous resolver).
-  - **Proxies** (`enum Proxy { FromEnv, Direct, Via(String) }`): `FromEnv` reads, like curl, `https_proxy` / `HTTPS_PROXY` for `https` URLs and `http_proxy` / `HTTP_PROXY` for `http` URLs, then `all_proxy` / `ALL_PROXY` (the lowercase name wins when set at all;
+  - **Proxies** (`use_env_proxy` / `set_proxy(req, url)` / `no_proxy`): `use_env_proxy` reads, like curl, `https_proxy` / `HTTPS_PROXY` for `https` URLs and `http_proxy` / `HTTP_PROXY` for `http` URLs, then `all_proxy` / `ALL_PROXY` (the lowercase name wins when set at all;
     a variable set to an empty value disables that proxy — no fallback to the other case or to `all_proxy` — and an empty `no_proxy` exempts nothing;
     unlike curl, which never reads uppercase `HTTP_PROXY`, uppercase `HTTP_PROXY` is read as in Go and ignored only while `REQUEST_METHOD` is set, Go's CGI "httpoxy" guard), and `no_proxy` / `NO_PROXY` exempts hosts (`no_proxy_matches`: `*`, comma-separated names matching the host and its subdomains with a leading `.` ignored, IP literals and IPv4 / IPv6 CIDR ranges, case-insensitive, no automatic `localhost` exemption, as in curl). `parse_proxy_url`: a missing scheme means `http://` and a missing port means 1080 (curl);
     only `http://` proxies are supported: `socks*` proxies are `Proxy` errors (not in this version), and `https://` proxies are `Proxy` errors because TLS to the proxy plus TLS to the origin inside it cannot be built on `tls_wrap_fd`, which wraps only a raw socket.
@@ -3556,8 +3566,11 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a close failure fails the download like a write failure), calls `on_progress(received, total)` after every piece (`total = -1` without `Content-Length`) and renames the file over `path` (`fs::rename`: POSIX `rename`, Windows `MoveFileExW` replace-existing, never a copy;
     a failure is `Io` with the `std/fs` cause) only after the whole body arrived;
     any error removes the temporary file and leaves `path` untouched;
-    for a non-2xx final status (or an invalid request) nothing is created and the capped body is returned in `body` (an invalid request fails with its own kind, not `Io`). Memory stays bounded (about 10 MiB peak RSS for a 100 MiB download in `std/fetch/e2e`, client and server in one process). The temporary file is not `fsync`ed before the rename.
-  - **Convenience**: `get(w, url)`, `post_json(w, url, json)` (`Content-Type: application/json`).
+    for a non-2xx final status (or an invalid request) nothing is created and the capped body is returned in `body` (an invalid request fails with its own kind, not `Io`). Memory stays bounded: each piece is written as it arrives, so a 100 MiB plain-HTTP download peaks at about 2.4 MiB RSS on Linux x86_64 (a `hello` is 1.7 MiB);
+    over HTTPS the TLS library's own buffers come on top (OpenSSL: about 9.3 MiB in all;
+    macOS Network.framework: about 24 MiB). `std/fetch/e2e` checks a bound with client and server in one process.
+    The temporary file is not `fsync`ed before the rename.
+  - **Convenience**: `get(w, url)`, `post_json(w, url, json)` (`Content-Type: application/json`), both with everything on: plain HTTP, redirects (`DEFAULT_MAX_REDIRECTS`) and the proxy environment.
   - **Platforms**: macOS / iOS (Network.framework TLS), Linux / Android (OpenSSL / `SSLEngine`), Windows x86_64 / ARM64 (Schannel;
     MinGW and MSVC ABI);
     the platform limits of `std/tls` apply (for example Android rejects `verify_cert = false`). Not available on Wasm32 (it needs native sockets, `std/tls` and the `std/dial` C glue).

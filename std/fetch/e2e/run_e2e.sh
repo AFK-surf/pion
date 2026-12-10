@@ -189,4 +189,10 @@ PYEOF
     echo "std/fetch 100 MiB $MODE download: ${LINE#big ok $BIG bytes in }, peak RSS ${RSS_KB} KiB"
   fi
 done
+# Code-size gate: the optional paths stay out of programs that never turn them
+# on, and fetch stays within its budget (macOS / Linux; budgets per format).
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) echo "SKIP: std/fetch size gate (budgets are for macOS and Linux; the Windows job has no time to spare)" ;;
+  *) python3 "$HERE/../size/check_size.py" "$PIONC" || { echo "FAIL: std/fetch size gate" >&2; exit 1; } ;;
+esac
 echo "[PASS] std/fetch e2e (bodies, headers, redirects, timeouts, proxies, CONNECT, injection, malformed, streaming, downloads; main run $((T1 - T0)) ms)"
