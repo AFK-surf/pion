@@ -19,6 +19,10 @@
 
 #include "pion_ioerr.h"
 
+int32_t pion_dial_is_windows(void) {
+    return 1;
+}
+
 /* Fills the std/ioerr error record `rec` (`pion_ioerr.h`): kind, raw code
  * and the formatted message. */
 static void set_errk(char *rec, int32_t cap, int32_t kind, int64_t code, const char *fmt, ...) {

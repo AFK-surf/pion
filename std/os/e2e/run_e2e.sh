@@ -62,7 +62,7 @@ case "$(uname -s)" in
         exit 1
         ;;
     esac
-    # `yes | head -1`: the writer sees StreamErrorKind::BrokenPipe and exits 0.
+    # `yes | head -1`: the writer sees an IoError of kind BrokenPipe and exits 0.
     YES_OUT=$( { "$APP" yes; echo "$?" > "$TMP_DIR/yes.rc"; } | head -n 1)
     if [ "$YES_OUT" != "y" ] || [ "$(cat "$TMP_DIR/yes.rc")" != "0" ]; then
       echo "FAIL: std/os yes | head -1: out='$YES_OUT' rc=$(cat "$TMP_DIR/yes.rc" 2>/dev/null)" >&2
@@ -71,10 +71,10 @@ case "$(uname -s)" in
     ;;
 esac
 
-# `?` on a StreamError in a Result[_, String] function (#into to String).
+# `?` on an IoError in a Result[_, String] function (#into to String).
 INTO_OUT=$("$APP" into | tr -d '\r')
 if [ "$INTO_OUT" != "$(printf 'into-ok\nbw-into-ok')" ]; then
-  echo "FAIL: std/os StreamError #into: '$INTO_OUT'" >&2
+  echo "FAIL: std/os IoError #into: '$INTO_OUT'" >&2
   exit 1
 fi
 

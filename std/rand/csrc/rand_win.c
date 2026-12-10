@@ -12,6 +12,7 @@
 #endif
 #include <windows.h>
 
+#include "pion_ioerr.h"
 #include <stdint.h>
 #include <stdio.h>
 
@@ -54,17 +55,15 @@ int32_t pion_rand_fill(uint8_t *p, int64_t len, char *err_buf, int32_t err_cap) 
         return 0;
     }
     if (!g_rtl_gen_random) {
-        if (err_buf && err_cap > 0) {
-            snprintf(err_buf, (size_t)err_cap,
-                     "no system CSPRNG: neither bcryptprimitives!ProcessPrng nor advapi32!SystemFunction036 could be loaded");
-        }
+        pion_ioerr_set(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0,
+                       "no system CSPRNG: neither bcryptprimitives!ProcessPrng nor advapi32!SystemFunction036 could be loaded");
         return -1;
     }
     int64_t off = 0;
     while (off < len) {
         ULONG want = (ULONG)(len - off > (1 << 30) ? (1 << 30) : len - off);
         if (!g_rtl_gen_random(p + off, want)) {
-            if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "RtlGenRandom (SystemFunction036) failed");
+            pion_ioerr_set(err_buf, err_cap, PION_IOERR_OTHER, 0, "RtlGenRandom (SystemFunction036) failed");
             return -1;
         }
         off += want;

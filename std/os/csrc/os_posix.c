@@ -37,14 +37,23 @@
 #include <stdio_ext.h> /* __fpurge; musl / Android 34+: __freadahead */
 #endif
 
+#include "pion_ioerr.h"
+
+/* Every error fills a std/ioerr record (`pion_ioerr.h`): kind, raw code and
+ * message. The APIs that still return `Result[_, String]` read only the
+ * message. */
+static void set_err_k(char *buf, int32_t cap, int32_t kind, int64_t code, const char *msg) {
+    pion_ioerr_set(buf, cap, kind, code, msg);
+}
+
 static void set_err(char *buf, int32_t cap, const char *msg) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+    set_err_k(buf, cap, PION_IOERR_OTHER, 0, msg);
 }
 
 static void set_errno_err(char *buf, int32_t cap, const char *ctx, int err) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s: %s", ctx, strerror(err));
+    char *m = pion_ioerr_tag(buf, cap, pion_ioerr_kind_from_errno(err), err);
+    if (!m) return;
+    snprintf(m, (size_t)(cap - PION_IOERR_HDR), "%s: %s", ctx, strerror(err));
 }
 
 /* `s` holds exactly `len` bytes with no embedded NUL. */
@@ -66,7 +75,7 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
     (void)_NSGetExecutablePath(NULL, &size);
     char *raw = (char *)malloc((size_t)size + 1u);
     if (!raw) {
-        set_err(err_buf, err_cap, "out of memory");
+        set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
         return NULL;
     }
     if (_NSGetExecutablePath(raw, &size) != 0) {
@@ -86,7 +95,7 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
     for (;;) {
         char *buf = (char *)malloc(cap);
         if (!buf) {
-            set_err(err_buf, err_cap, "out of memory");
+            set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return NULL;
         }
         ssize_t n = readlink("/proc/self/exe", buf, cap);
@@ -118,7 +127,7 @@ char *pion_os_cwd(char *err_buf, int32_t err_cap) {
     for (;;) {
         char *buf = (char *)malloc(cap);
         if (!buf) {
-            set_err(err_buf, err_cap, "out of memory");
+            set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return NULL;
         }
         if (getcwd(buf, cap)) return buf;
@@ -181,7 +190,7 @@ uint8_t *pion_os_stdin_read_all(int32_t *len_out, char *err_buf, int32_t err_cap
     size_t cap = 65536, len = 0;
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
-        set_err(err_buf, err_cap, "out of memory");
+        set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
         return NULL;
     }
     for (;;) {
@@ -194,7 +203,7 @@ uint8_t *pion_os_stdin_read_all(int32_t *len_out, char *err_buf, int32_t err_cap
             uint8_t *nb = (uint8_t *)realloc(buf, cap * 2u);
             if (!nb) {
                 free(buf);
-                set_err(err_buf, err_cap, "out of memory");
+                set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
                 return NULL;
             }
             buf = nb;
@@ -450,7 +459,7 @@ int32_t pion_os_signal_notify(int32_t sig, char *err_buf, int32_t err_cap) {
     if (sig <= 0 || sig >= OS_NSIG || !notify_supported(sig)) {
         char msg[96];
         snprintf(msg, sizeof(msg), "signal_notify: unsupported signal %d", (int)sig);
-        set_err(err_buf, err_cap, msg);
+        set_err_k(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, msg);
         return -1;
     }
     pthread_mutex_lock(&g_term_mu);
@@ -474,7 +483,7 @@ int32_t pion_os_signal_reset(int32_t sig, char *err_buf, int32_t err_cap) {
     if (sig <= 0 || sig >= OS_NSIG || !notify_supported(sig)) {
         char msg[96];
         snprintf(msg, sizeof(msg), "signal_reset: unsupported signal %d", (int)sig);
-        set_err(err_buf, err_cap, msg);
+        set_err_k(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, msg);
         return -1;
     }
     pthread_mutex_lock(&g_term_mu);
@@ -603,7 +612,7 @@ static long stdin_buffered(FILE *f) {
  * else one read(0). Returns n > 0, 0 at EOF, -1 on error. */
 int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err_cap) {
     if (max <= 0) {
-        set_err(err_buf, err_cap, "stdin_read: max must be > 0");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "stdin_read: max must be > 0");
         return -1;
     }
     flockfile(stdin);
@@ -685,7 +694,7 @@ char *pion_os_version(char *err_buf, int32_t err_cap) {
     if (sysctlbyname("kern.osproductversion", ver, &vlen, NULL, 0) == 0 && vlen > 1) {
         ver[sizeof(ver) - 1] = '\0';
         char *dup = strdup(ver);
-        if (!dup) set_err(err_buf, err_cap, "out of memory");
+        if (!dup) set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
         return dup;
     }
 #endif
@@ -695,7 +704,7 @@ char *pion_os_version(char *err_buf, int32_t err_cap) {
         return NULL;
     }
     char *out = strdup(u.release);
-    if (!out) set_err(err_buf, err_cap, "out of memory");
+    if (!out) set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
     return out;
 }
 
@@ -707,7 +716,7 @@ char *pion_os_hostname(char *err_buf, int32_t err_cap) {
     }
     name[sizeof(name) - 1] = '\0';
     char *out = strdup(name);
-    if (!out) set_err(err_buf, err_cap, "out of memory");
+    if (!out) set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
     return out;
 }
 
@@ -728,13 +737,17 @@ int32_t pion_os_cpu_count(void) {
 int32_t pion_os_utc_offset(int64_t secs, int32_t *off_out, char *err_buf, int32_t err_cap) {
     time_t t = (time_t)secs;
     if ((int64_t)t != secs) {
-        set_err(err_buf, err_cap, "utc_offset: time out of range");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "utc_offset: time out of range");
         return -1;
     }
     struct tm tm;
     tzset();
+    errno = 0;
     if (!localtime_r(&t, &tm)) {
-        set_errno_err(err_buf, err_cap, "localtime_r failed", errno ? errno : EOVERFLOW);
+        int e = errno ? errno : EOVERFLOW;
+        /* The instant is outside what the C library can represent. */
+        char *m = pion_ioerr_tag(err_buf, err_cap, e == EOVERFLOW ? PION_IOERR_INVALID_INPUT : pion_ioerr_kind_from_errno(e), e);
+        if (m) snprintf(m, (size_t)(err_cap - PION_IOERR_HDR), "localtime_r failed: %s", strerror(e));
         return -1;
     }
     *off_out = (int32_t)tm.tm_gmtoff;
@@ -754,7 +767,7 @@ int32_t pion_os_test_utc_offset_fixed(int64_t secs, int32_t bias_minutes, int32_
     (void)secs;
     (void)bias_minutes;
     (void)off_out;
-    set_err(err_buf, err_cap, "Windows only");
+    set_err_k(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "Windows only");
     return -1;
 }
 
@@ -799,4 +812,34 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
     close(g_saved_stdout);
     g_saved_stdout = -1;
     return 0;
+}
+
+/* ---- environ ------------------------------------------------------------ */
+
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#define OS_ENVIRON (*_NSGetEnviron())
+#else
+extern char **environ;
+#define OS_ENVIRON environ
+#endif
+
+/* Every `environ` entry, each followed by NUL, in one malloc'd block of
+ * *len_out bytes (the caller frees it); NULL when out of memory. Read as
+ * getenv does: concurrent setenv in another thread is the caller's race. */
+char *pion_os_environ(int64_t *len_out) {
+    char **env = OS_ENVIRON;
+    size_t total = 0;
+    for (char **e = env; e && *e; e++) total += strlen(*e) + 1;
+    char *out = (char *)malloc(total > 0 ? total : 1);
+    if (!out) return NULL;
+    size_t off = 0;
+    for (char **e = env; e && *e && off < total; e++) {
+        size_t n = strlen(*e) + 1;
+        if (off + n > total) break; /* the environment grew meanwhile */
+        memcpy(out + off, *e, n);
+        off += n;
+    }
+    *len_out = (int64_t)off;
+    return out;
 }

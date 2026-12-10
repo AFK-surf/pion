@@ -108,6 +108,12 @@ int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
         set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "make_raw: fd must be 0, 1 or 2");
         return -1;
     }
+    /* Not a terminal: Unsupported whatever tcgetattr would say (ENOTTY, or
+     * ENODEV for /dev/null on macOS). */
+    if (!isatty(fd)) {
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, ENOTTY, "make_raw: not a terminal");
+        return -1;
+    }
     pthread_mutex_lock(&g_raw_mu);
     struct termios t;
     if (tcgetattr(fd, &t) != 0) {
