@@ -2231,6 +2231,20 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             c.rc = PION_PROC_COMM_TIMEOUT;
             break;
         }
+        /* kill_group_on_reap: look at the process handle every round, not
+         * only when the wait below returns it: reads that complete at once,
+         * or a stream that is ready every time (WaitForMultipleObjects
+         * reports the lowest ready index, and the handle comes last), would
+         * otherwise put the exit off for as long as a grandchild writes. */
+        if (watch_proc && WaitForSingleObject(watch_proc, 0) == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(watch_proc, &code)) {
+                EnterCriticalSection(&p->cs);
+                record_exit(p, code);
+                LeaveCriticalSection(&p->cs);
+            }
+            watch_proc = NULL;
+        }
         /* At most one new operation per idle stream this round. */
         int progressed = 0;
         for (int s = 0; s < 3 && c.rc == 1; s++) {

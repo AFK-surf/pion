@@ -699,6 +699,29 @@ test "kill_group_on_reap: TERM passed on, the child ends first, its TERM-ignorin
   c_proc_close(c.handle)
 }
 
+test "kill_group_on_reap: a grandchild writing without pause does not put off the child's exit" {
+  // The grandchild writes a fixed number of lines to the stdout it shares
+  // with the child as fast as it can (far more than the run may last); the
+  // child exits at once. With kill_group_on_reap the capture must notice the
+  // exit while the pipe is busy, end the writer and return.
+  let argv = if win() {
+    ["cmd.exe", "/d", "/c", "start /b cmd /d /c for /l %i in (1,1,2000000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx & exit 0"]
+  } else {
+    ["/bin/sh", "-c", "(i=0; while [ $i -lt 20000000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done) & exit 0"]
+  }
+  let opts = SpawnOptions::{ ..spawn_options(), new_process_group: true, kill_group_on_reap: true }
+  let oo = OutputOptions::{ ..output_options(), timeout_ms: 20000 }
+  note("busy writer: started")
+  let t0 = now_ms()
+  let r = match output_impl(argv, opts, oo) {
+    Ok(o) => st_str(o.status)
+    Err(e) => "error " + ioerr::kind_name(e.kind)
+  }
+  let took = (now_ms() - t0).to_int()
+  note("busy writer: " + r + " after " + took.to_string() + " ms")
+  check(r == "exited 0" && took < 5000, "busy writer: " + r + " after " + took.to_string() + " ms (the deadline is 20 s)")
+}
+
 test "kill_group_on_reap: output's timeout ends the whole tree" {
   if win() {
     note("SKIPPED: output timeout row (the commands are POSIX shell)")
