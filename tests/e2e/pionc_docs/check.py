@@ -44,21 +44,66 @@ g = subprocess.run([sys.executable, str(root / "scripts" / "gen-docs-index.py"),
 check("gen-docs-index --check", g.returncode == 0, g.stdout + g.stderr)
 print(g.stdout.strip())
 
-# 1b. The generator rejects drift (run on a scratch copy of its inputs).
+# 1b. The generator rejects drift. Each case changes one file of a scratch copy of
+# the generator's inputs, runs the generator and puts the file back. A few
+# copies let the cases run side by side (each run reads every compiler source;
+# one after another they cost about 6 s on macOS and more on Windows). Only
+# what the generator reads is copied: of std, each package's pion.toml and
+# top-level non-test .pion files.
+import concurrent.futures
+import queue
 import shutil
+
+_gen_tmps = []
+_gen_roots = queue.Queue()
+
+
+def gen_copy():
+    t = tempfile.TemporaryDirectory()
+    g = Path(t.name)
+    for sub in ("scripts", "docs", "compiler/src/core", "compiler/src/cli"):
+        shutil.copytree(root / sub, g / sub, ignore=shutil.ignore_patterns("*_test.pion"))
+    for pkg in sorted((root / "std").iterdir()):
+        if (pkg / "pion.toml").is_file():
+            (g / "std" / pkg.name).mkdir(parents=True)
+            for f in pkg.iterdir():
+                if f.name == "pion.toml" or (f.suffix == ".pion" and not f.name.endswith("_test.pion")):
+                    shutil.copy(f, g / "std" / pkg.name / f.name)
+    shutil.copy(root / "SPEC.md", g / "SPEC.md")
+    shutil.copy(root / "README.md", g / "README.md")
+    return t
+
+
+for _ in range(min(4, os.cpu_count() or 1)):
+    _gen_tmps.append(gen_copy())
+    _gen_roots.put(Path(_gen_tmps[-1].name))
+
+
+def gen_run(rel, mutate):
+    g = _gen_roots.get()
+    try:
+        f = g / rel
+        # Put back the exact bytes: text mode turns "\n" into "\r\n" on
+        # Windows, and the copy is shared with later cases.
+        orig = f.read_bytes()
+        text = f.read_text(encoding="utf-8")
+        changed = mutate(text)
+        if changed != text:
+            f.write_text(changed, encoding="utf-8")
+        try:
+            return subprocess.run([sys.executable, str(g / "scripts" / "gen-docs-index.py"), "--check"],
+                                  capture_output=True, text=True, encoding="utf-8")
+        finally:
+            f.write_bytes(orig)
+    finally:
+        _gen_roots.put(g)
+
+
+gen_cases = []
 
 
 def gen_case(name, rel, mutate, why="FAIL"):
-    with tempfile.TemporaryDirectory() as d:
-        for sub in ("scripts", "docs", "compiler/src/core", "compiler/src/cli", "std"):
-            shutil.copytree(root / sub, Path(d) / sub, ignore=shutil.ignore_patterns("*_test.pion"))
-        shutil.copy(root / "SPEC.md", Path(d) / "SPEC.md")
-        shutil.copy(root / "README.md", Path(d) / "README.md")
-        f = Path(d) / rel
-        f.write_text(mutate(f.read_text(encoding="utf-8")), encoding="utf-8")
-        r = subprocess.run([sys.executable, str(Path(d) / "scripts" / "gen-docs-index.py"), "--check"],
-                           capture_output=True, text=True, encoding="utf-8")
-        check(f"gen-docs-index rejects {name}", r.returncode == 1 and "FAIL" in r.stderr and why in r.stderr, r.stdout + r.stderr)
+    gen_cases.append((name, rel, mutate, why))
 
 
 gen_case("a stale module", "compiler/src/cli/docs_index.pion", lambda t: t.replace("@E fn ", "@E fnx ", 1))
@@ -91,13 +136,19 @@ def wrap_std_items(t):
     return "\n".join(out)
 
 
-with tempfile.TemporaryDirectory() as d:
-    for sub in ("scripts", "docs", "compiler/src/core", "compiler/src/cli", "std"):
-        shutil.copytree(root / sub, Path(d) / sub, ignore=shutil.ignore_patterns("*_test.pion"))
-    shutil.copy(root / "README.md", Path(d) / "README.md")
-    (Path(d) / "SPEC.md").write_text(wrap_std_items((root / "SPEC.md").read_text(encoding="utf-8")), encoding="utf-8")
-    r = subprocess.run([sys.executable, str(Path(d) / "scripts" / "gen-docs-index.py"), "--check"], capture_output=True, text=True, encoding="utf-8")
+with concurrent.futures.ThreadPoolExecutor(max_workers=_gen_roots.qsize()) as ex:
+    unchanged = ex.submit(gen_run, "SPEC.md", lambda t: t)
+    wrapped = ex.submit(gen_run, "SPEC.md", wrap_std_items)
+    rejected = [(c, ex.submit(gen_run, c[1], c[2])) for c in gen_cases]
+    r = unchanged.result()
+    check("gen-docs-index: the scratch copy of its inputs passes unchanged", r.returncode == 0, r.stdout + r.stderr)
+    for (name, _, _, why), fut in rejected:
+        r = fut.result()
+        check(f"gen-docs-index rejects {name}", r.returncode == 1 and "FAIL" in r.stderr and why in r.stderr, r.stdout + r.stderr)
+    r = wrapped.result()
     check("gen-docs-index: std summaries survive one-sentence-per-line SPEC.md", r.returncode == 0, r.stdout + r.stderr)
+for t in _gen_tmps:
+    t.cleanup()
 
 # 1c. Every exported name of every std package has a signature: the export
 # lists come from `pionc docs std --json`, so a new export is covered without

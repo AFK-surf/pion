@@ -170,6 +170,7 @@ Run `pionc --help` or `pionc docs cli` for every flag.
   - `std/regex`: Pure-Pion Thompson NFA executed by a Pike VM.
   - `std/term`: The `World` layer under terminal UIs and prompts.
   - `std/tls`: System-native TLS 1.2/1.3 client and server with zero OpenSSL dependency on macOS, iOS, Android, …
+- **Writing a command-line tool**: [`docs/cli-guide.md`](docs/cli-guide.md) walks through argument parsing, output, files, subprocesses, network, errors, testing and distribution, sections 1–7 and 9 backed by tests in [`examples/cli-guide`](examples/cli-guide); [`examples/relman`](examples/relman) is a complete CLI built the same way.
 - **Ecosystem**: [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) is the built-in default registry for `pionc search` and `pionc add`.
 - **For AI Agents**: read `pionc docs` and [`BEST_PRACTICES.md`](BEST_PRACTICES.md); close every edit with `pionc check --json`, `pionc lint --json`, and `pionc test --json`; optimize only with `pionc bench` + `--profile` (never guess hot spots).
 

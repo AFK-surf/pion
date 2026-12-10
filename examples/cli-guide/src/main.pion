@@ -1,0 +1,633 @@
+///| guide: the runnable examples of docs/cli-guide.md, one subcommand per
+///| section, each driven by a test in main_test.pion.
+///|
+///|   guide greet [--name N] [--shout]   §2  parsed by `cli` (GUIDE_NAME is the fallback)
+///|   guide lex   [--name N] [--shout]   §2  the same command line through `cli_lex`
+///|   guide list                         §3  a table on a terminal, JSON with --json
+///|   guide set KEY VALUE / get KEY      §4  a config file: lock, read, write_atomic
+///|   guide run [--timeout-ms N] [--foreground] -- CMD
+///|                                      §5  a child: its exit code, INT / TERM passed on, a deadline
+///|   guide capture -- CMD               §5  a child's stdout captured
+///|   guide fetch URL -o FILE            §6  a download that leaves no partial file
+///|   guide cat FILE                     §7  exit codes by error kind; quiet on a closed pipe
+///|
+///| Exit codes: 0 done, 1 failed, 2 usage error, 66 input missing
+///| (sysexits EX_NOINPUT), 77 permission denied (EX_NOPERM); `run` ends as
+///| a shell would: the command's code, 124 on a timeout, 126 / 127 when it
+///| cannot be started, 128 + N after signal N.
+import "cli"
+import "cli_lex"
+import "os"
+import "fs"
+import "ioerr"
+import "fetch"
+import "json"
+import "term"
+import "proc"
+import "ansi"
+import "path"
+
+/// `[package] version` from pion.toml, read at compile time.
+let VERSION : String = pkg_version()
+
+let K_JSON : cli::Flag = cli::Flag::new("json").long("json").global(true).help("Print results and errors as JSON")
+// guide:begin k-name
+let K_NAME : cli::Opt[String] = cli::Opt::string("name").long("name").short('n').env("GUIDE_NAME").help("Who to greet")
+// guide:end
+let K_SHOUT : cli::Flag = cli::Flag::new("shout").long("shout").help("Upper case, with an exclamation mark")
+let K_KEY : cli::Opt[String] = cli::Opt::string("key").index(1).required(true)
+let K_VALUE : cli::Opt[String] = cli::Opt::string("value").index(2).required(true)
+let K_PATH : cli::Opt[String] = cli::Opt::string("file").index(1).required(true)
+let K_URL : cli::Opt[String] = cli::Opt::string("url").index(1).required(true)
+let K_TIMEOUT : cli::Opt[String] = cli::Opt::string("timeout-ms").long("timeout-ms").help("End the command after this many milliseconds")
+let K_FOREGROUND : cli::Flag = cli::Flag::new("foreground").long("foreground").help("Keep the command in this process group, so that it can read the terminal")
+let K_COMMAND : cli::Multi[String] = cli::Multi::string("command").positional().required(true).last(true)
+let K_OUT : cli::Opt[String] = cli::Opt::string("output").short('o').long("output").required(true).help("Where to write it")
+
+fn app() -> cli::Command {
+  cli::Command::new("guide")
+  .version(VERSION)
+  .about("The examples of the Pion CLI guide")
+  .subcommand_required(true)
+  .flag(K_JSON)
+  .subcommand(cli::Command::new("greet").about("Say hello").opt(K_NAME).flag(K_SHOUT))
+  .subcommand(cli::Command::new("list").about("Print the items as a table, or JSON"))
+  .subcommand(cli::Command::new("set").about("Set a key in the config file").opt(K_KEY).opt(K_VALUE))
+  .subcommand(cli::Command::new("get").about("Print a key of the config file").opt(K_KEY))
+  .subcommand(cli::Command::new("run").about("Run a command and end as it ends").opt(K_TIMEOUT).flag(K_FOREGROUND).multi(K_COMMAND))
+  .subcommand(cli::Command::new("capture").about("Run a command and report its first line of output").opt(K_TIMEOUT).multi(K_COMMAND))
+  .subcommand(cli::Command::new("fetch").about("Download a URL into a file").opt(K_URL).opt(K_OUT))
+  .subcommand(cli::Command::new("cat").about("Copy a file to stdout").opt(K_PATH))
+}
+
+pub fn main(w : World) -> Int {
+  let argv = world_args(w)
+  if argv.length() > 1 && argv[1] == "lex" {
+    return lex_main(w, argv)
+  }
+  // guide:begin parse
+  let m = match app().try_parse_argv_with(argv, fn(k : String) -> Option[String] { env_get(w, k) }) {
+    Ok(m) => m
+    Err(f) => {
+      // --help and --version are "errors" that go to stdout with exit code 0.
+      let s = f.message(cli::HelpStyle::plain(100)) + "\n"
+      let _ = if f.use_stderr() { os::stderr_write_str(w, s) } else { os::stdout_write_str(w, s) }
+      return f.exit_code()
+    }
+  }
+  let j = m.flag(K_JSON)
+  match m.subcommand() {
+    Some(("greet", s)) => say(w, j, greeting(s.one(K_NAME).unwrap_or("world"), s.flag(K_SHOUT)))
+    // guide:elide ...
+    Some(("list", _)) => cmd_list(w, j)
+    Some(("set", s)) => cmd_set(w, j, s.one(K_KEY).unwrap_or(""), s.one(K_VALUE).unwrap_or(""))
+    Some(("get", s)) => cmd_get(w, j, s.one(K_KEY).unwrap_or(""))
+    Some(("run", s)) => run_with_timeout(w, j, s.one(K_TIMEOUT), s.flag(K_FOREGROUND), s.all(K_COMMAND))
+    Some(("capture", s)) =>
+    match s.one(K_TIMEOUT) {
+      None => cmd_capture(w, j, s.all(K_COMMAND), 10000)
+      Some(t) =>
+      match t.to_int() {
+        Some(ms) => if ms >= 1 && ms <= 86400000 { cmd_capture(w, j, s.all(K_COMMAND), ms) } else { fail(w, j, "invalid_input", "--timeout-ms: from 1 to 86400000", 2) }
+        None => fail(w, j, "invalid_input", "--timeout-ms: not a number", 2)
+      }
+    }
+    Some(("fetch", s)) => cmd_fetch(w, j, s.one(K_URL).unwrap_or(""), s.one(K_OUT).unwrap_or(""))
+    Some(("cat", s)) => cmd_cat(w, j, s.one(K_PATH).unwrap_or(""))
+    _ => 2
+    // guide:resume
+  }
+  // guide:end
+}
+
+// ------------------------------------------------------------------ §2
+
+/// ASCII letters upper-cased (the built-in `String` has no `to_upper`).
+fn upper(s : String) -> String {
+  let b = s.to_bytes()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    sb.write_byte((if c >= 97 && c <= 122 { c - 32 } else { c }).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn greeting(name : String, shout : Bool) -> String {
+  if shout { "HELLO, " + upper(name) + "!" } else { "hello, " + name }
+}
+
+let LEX_USAGE : String = "usage: guide lex [--name <NAME>] [--shout]"
+
+/// `guide lex`: the `greet` command line through `cli_lex`, one option or
+/// value at a time. What `cli` declares (the environment fallback, the
+/// usage text, rejecting extra words) is written out here.
+fn lex_main(w : World, argv : Array[String]) -> Int {
+  let rest : Array[String] = [argv[0]]
+  let mut i = 2
+  while i < argv.length() {
+    rest.push(argv[i])
+    i = i + 1
+  }
+  let p = cli_lex::Parser::from_argv(rest)
+  let mut name = env_get(w, "GUIDE_NAME").unwrap_or("world")
+  let mut shout = false
+  while true {
+    let next = match p.next() {
+      Ok(a) => a
+      Err(e) => return usage_error(w, e.to_string())
+    }
+    match next {
+      Some(cli_lex::Arg::Short('n')) | Some(cli_lex::Arg::Long("name")) =>
+      name = match p.value() {
+        Ok(v) => v
+        Err(e) => return usage_error(w, e.to_string())
+      }
+      Some(cli_lex::Arg::Long("shout")) => shout = true
+      Some(cli_lex::Arg::Short('h')) | Some(cli_lex::Arg::Long("help")) => return say(w, false, LEX_USAGE)
+      Some(a) => return usage_error(w, a.unexpected().to_string())
+      None => break
+    }
+  }
+  say(w, false, greeting(name, shout))
+}
+
+fn usage_error(w : World, msg : String) -> Int {
+  let _ = os::stderr_write_str(w, "guide: " + msg + "\n" + LEX_USAGE + "\n")
+  2
+}
+
+// ------------------------------------------------------------------ §3
+
+/// Results go to stdout. A reader that went away is not an error (exit 0);
+/// any other failed write is (exit 1, reported on stderr, as JSON with
+/// `--json`).
+fn say(w : World, j : Bool, text : String) -> Int {
+  match os::stdout_write_str(w, text + "\n") {
+    Ok(_) => 0
+    Err(e) => if ioerr::is_broken_pipe(e) { 0 } else { fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1) }
+  }
+}
+
+/// Failures go to stderr: `guide: <message>` (the prefix red when stderr
+/// takes color), or `{"error":..,"kind":..}` with --json; exit code `code`.
+fn fail(w : World, j : Bool, kind : String, message : String, code : Int) -> Int {
+  fail_with(w, j, [("kind", kind)], message, code)
+}
+
+/// `fail` with more JSON fields than `kind` (e.g. `cause`).
+fn fail_with(w : World, j : Bool, fields : Array[(String, String)], message : String, code : Int) -> Int {
+  let line = if j {
+    let fs : Array[json::JsonField] = [json::field("error", json::JsonValue::JStr(message))]
+    for f in fields {
+      fs.push(json::field(f.0, json::JsonValue::JStr(f.1)))
+    }
+    json::stringify(json::JsonValue::JObj(fs))
+  } else {
+    let red = ansi::Style::new().fg(ansi::Color::Ansi(1))
+    // `sanitize`: the message can carry file names and server text.
+    ansi::paint(red, "guide:", color_level(w, 2)) + " " + ansi::sanitize(message)
+  }
+  let _ = os::stderr_write_str(w, line + "\n")
+  code
+}
+
+/// The color level for stream `fd` from everything `ansi::detect_level`
+/// reads: whether `fd` is a terminal, NO_COLOR, CLICOLOR_FORCE, FORCE_COLOR,
+/// TERM, `--color` and (Windows) whether the console takes escape codes.
+// guide:begin color-level
+fn color_level(w : World, fd : Int) -> ansi::ColorLevel {
+  let mut env = ansi::ColorEnv::new(term::is_terminal(w, fd)).args(world_args(w))
+  if os::is_windows() {
+    env = env.windows(0, term::enable_vt_output(w, fd))
+  }
+  for name in ansi::color_env_vars() {
+    match env_get(w, name) {
+      Some(v) => env = env.var(name, v)
+      None => ()
+    }
+  }
+  ansi::detect_level(env)
+}
+// guide:end
+
+fn cmd_list(w : World, j : Bool) -> Int {
+  let items : Array[(String, String, Int)] = [("alpha", "ok", 3), ("beta", "failed", 1), ("gamma", "ok", 12)]
+  if j {
+    let rows : Array[json::JsonValue] = []
+    for it in items {
+      rows.push(json::JsonValue::JObj([
+        json::field("name", json::JsonValue::JStr(it.0)),
+        json::field("status", json::JsonValue::JStr(it.1)),
+        json::field("count", json::JsonValue::JInt(it.2.to_int64())),
+      ]))
+    }
+    return say(w, j, json::stringify(json::JsonValue::JArr(rows)))
+  }
+  let level = color_level(w, 1)
+  let green = ansi::Style::new().fg(ansi::Color::Ansi(2))
+  let red = ansi::Style::new().fg(ansi::Color::Ansi(1))
+  let sb = StringBuilder()
+  sb.write_string("NAME   STATUS  COUNT\n")
+  for it in items {
+    let status = ansi::paint(if it.1 == "ok" { green } else { red }, it.1, level)
+    // Pad by the plain text's width: escape codes take no columns.
+    sb.write_string(pad(it.0, 7) + status + spaces(8 - it.1.length()) + it.2.to_string() + "\n")
+  }
+  match os::stdout_write_str(w, sb.to_string()) {
+    Ok(_) => 0
+    Err(e) => if ioerr::is_broken_pipe(e) { 0 } else { fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1) }
+  }
+}
+
+fn pad(s : String, width : Int) -> String {
+  s + spaces(width - s.length())
+}
+
+fn spaces(n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_byte(b' ')
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+// ------------------------------------------------------------------ §4
+
+/// `$GUIDE_CONFIG`, else `<config dir>/guide/config.json`.
+fn config_path(w : World) -> Result[String, ioerr::IoError] {
+  match env_get(w, "GUIDE_CONFIG") {
+    // Refused before anything touches the disk (the lock file sits next to it).
+    Some("") => Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "GUIDE_CONFIG is set but empty"))
+    Some(p) => Ok(p)
+    None => Ok(os::config_dir(w)? + "/guide/config.json")
+  }
+}
+
+/// The directory that holds the config file at `path`, by the registry's
+/// `path` package with this system's rules (a root keeps its separator:
+/// `/x` -> `/`, `C:\\x` -> `C:\\`; `\\` separates only on Windows).
+fn config_dir_of(p : String) -> String {
+  path::dirname(if os::is_windows() { path::PathStyle::Win32 } else { path::PathStyle::Posix }, p)
+}
+
+/// The config file's fields; a missing file is an empty one. Errors keep
+/// their kind: the file's own (`is_a_directory`, ...) or `invalid_data`.
+fn load(w : World, path : String) -> Result[Array[json::JsonField], ioerr::IoError] {
+  let text = match fs::read_file(w, path) {
+    Ok(b) => b.to_string()
+    Err(e) => if ioerr::is_not_found(e) { return Ok([]) } else { return Err(e) }
+  }
+  // Only what `set` writes back byte for byte: a JSON object of string
+  // values, written the way `set` writes it. Anything else (a number, which
+  // std/json reads as Int or Double and may write differently, a nested
+  // value, other spacing) is refused, and the file is left as it is.
+  let fields = match json::parse(text) {
+    Ok(json::JsonValue::JObj(fields)) => fields
+    _ => return Err(ioerr::new(ioerr::ErrorKind::InvalidData, path + ": not a JSON object"))
+  }
+  let seen : Map[String, Bool] = Map::new()
+  for f in fields {
+    if seen.contains(f.key) {
+      return Err(ioerr::new(ioerr::ErrorKind::InvalidData, path + ": the key " + f.key + " appears twice"))
+    }
+    seen.set(f.key, true)
+    match f.value {
+      json::JsonValue::JStr(_) => ()
+      _ => return Err(ioerr::new(ioerr::ErrorKind::InvalidData, path + ": the value of " + f.key + " is not a string; only string values are supported"))
+    }
+  }
+  if json::stringify(json::JsonValue::JObj(fields)) != text {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidData, path + ": not in the form set writes (one line, no spaces); it is left as it is"))
+  }
+  Ok(fields)
+}
+
+/// Read, change, write back — under a lock on `<path>.lock`, so two `set`s
+/// at once both land, and through `write_atomic`, so a reader sees the old
+/// file or the new one, never half of one.
+fn cmd_set(w : World, j : Bool, key : String, value : String) -> Int {
+  let path = match config_path(w) {
+    Ok(p) => p
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  // A config that cannot be read or is not a JSON object stops here, before
+  // anything is created (checked again under the lock).
+  match load(w, path) {
+    Ok(_) => ()
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  match fs::create_dir_all(w, config_dir_of(path)) {
+    Ok(_) => ()
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  let lock = match fs::open(w, path + ".lock", fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }) {
+    Ok(f) => f
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  let code = match fs::lock(w, lock) {
+    Ok(_) => set_locked(w, j, path, key, value)
+    Err(e) => fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  let _ = fs::unlock(w, lock)
+  let _ = fs::close(w, lock)
+  code
+}
+
+/// The new file text: `fields` with `key` set to `value`, checked before
+/// anything is written. `key` and `value` must be valid UTF-8 (a command
+/// line can carry any bytes; written as JSON they would turn into U+FFFD and
+/// could become another key). The text must parse back to exactly the old
+/// fields, `key` aside, plus `key` = `value` — none lost, none changed, no
+/// two merged — and write back to the same text.
+fn edited_text(fields : Array[json::JsonField], key : String, value : String) -> Result[String, String] {
+  if !valid_utf8(key) || !valid_utf8(value) {
+    return Err("the key and the value must be valid UTF-8")
+  }
+  let next : Array[json::JsonField] = []
+  for f in fields {
+    if f.key != key {
+      next.push(f)
+    }
+  }
+  next.push(json::field(key, json::JsonValue::JStr(value)))
+  let text = json::stringify(json::JsonValue::JObj(next))
+  let back = match json::parse(text) {
+    Ok(json::JsonValue::JObj(fs)) => fs
+    _ => return Err("the new config would not read back; nothing was changed")
+  }
+  let mut same = back.length() == next.length() && json::stringify(json::JsonValue::JObj(back)) == text
+  let mut i = 0
+  while same && i < back.length() {
+    same = back[i].key == next[i].key && same_string(back[i].value, next[i].value)
+    i = i + 1
+  }
+  if !same {
+    return Err("the new config would not hold exactly the old keys and this change; nothing was changed")
+  }
+  Ok(text)
+}
+
+/// Whether `a` and `b` are the same string value, compared as strings (not
+/// as their JSON text, which writes different bytes the same way).
+fn same_string(a : json::JsonValue, b : json::JsonValue) -> Bool {
+  match (a, b) {
+    (json::JsonValue::JStr(x), json::JsonValue::JStr(y)) => x == y
+    _ => false
+  }
+}
+
+/// Whether `s` is well-formed UTF-8 (its bytes, as the command line gave them).
+fn valid_utf8(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    let (len, lo) = if c < 0x80 {
+      (1, 0)
+    } else if c >= 0xC2 && c <= 0xDF {
+      (2, 0x80)
+    } else if c >= 0xE0 && c <= 0xEF {
+      (3, if c == 0xE0 { 0xA0 } else { 0x80 })
+    } else if c >= 0xF0 && c <= 0xF4 {
+      (4, if c == 0xF0 { 0x90 } else { 0x80 })
+    } else {
+      return false
+    }
+    if i + len > n {
+      return false
+    }
+    let mut k = 1
+    while k < len {
+      let b = s.code_unit_at(i + k)
+      let hi = if k == 1 && c == 0xED { 0x9F } else if k == 1 && c == 0xF4 { 0x8F } else { 0xBF }
+      if b < (if k == 1 { lo } else { 0x80 }) || b > hi {
+        return false
+      }
+      k = k + 1
+    }
+    i = i + len
+  }
+  true
+}
+
+fn set_locked(w : World, j : Bool, path : String, key : String, value : String) -> Int {
+  let fields = match load(w, path) {
+    Ok(f) => f
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  let text = match edited_text(fields, key, value) {
+    Ok(t) => t
+    Err(e) => return fail(w, j, "invalid_input", path + ": " + e, 1)
+  }
+  match fs::write_atomic(w, path, text.to_bytes()) {
+    Ok(_) => 0
+    Err(e) => fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+}
+
+fn cmd_get(w : World, j : Bool, key : String) -> Int {
+  let path = match config_path(w) {
+    Ok(p) => p
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  let fields = match load(w, path) {
+    Ok(f) => f
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+  }
+  for f in fields {
+    if f.key == key {
+      return match f.value {
+        json::JsonValue::JStr(s) => say(w, j, s)
+        v => say(w, j, json::stringify(v))
+      }
+    }
+  }
+  fail(w, j, "not_found", key + ": not set", 1)
+}
+
+// ------------------------------------------------------------------ §5
+
+/// How long a command gets to end after INT / TERM or a timeout before its
+/// whole process tree is killed.
+let GRACE_MS : Int = 2000
+
+/// `--timeout-ms`: absent means no deadline; otherwise 1 ms to a day, so a
+/// deadline never overflows the clock. Anything else is a usage error.
+fn run_with_timeout(w : World, j : Bool, timeout : Option[String], foreground : Bool, argv : Array[String]) -> Int {
+  match timeout {
+    None => cmd_run(w, j, argv, 0, foreground)
+    Some(t) =>
+    match t.to_int() {
+      Some(ms) =>
+      if ms >= 1 && ms <= 86400000 {
+        cmd_run(w, j, argv, ms, foreground)
+      } else {
+        fail(w, j, "invalid_input", "--timeout-ms: from 1 to 86400000", 2)
+      }
+      None => fail(w, j, "invalid_input", "--timeout-ms: not a number", 2)
+    }
+  }
+}
+
+/// Runs `argv` on this terminal and ends as it ends. One wait sees all three
+/// things that can happen: the command exits, a signal arrives (passed on to
+/// its process group as it came — the command decides what INT means), or
+/// the deadline passes (its tree is asked to stop, then killed: 124).
+/// `foreground` keeps it in our process group, as `timeout --foreground`
+/// does: it can read the terminal and gets the terminal's signals, but a
+/// timeout reaches only the command itself, not what it started (POSIX; on
+/// Windows its Job Object still ends the whole tree).
+fn cmd_run(w : World, j : Bool, argv : Array[String], timeout_ms : Int, foreground : Bool) -> Int {
+  // guide:begin run
+  match os::signal_notify(w, [os::SIGINT, os::SIGTERM]) {
+    // guide:elide ...
+    Ok(_) => ()
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+    // guide:resume
+  }
+  // Its own process group, so that a timeout reaches everything it started,
+  // and when it ends, whatever it left in that group is ended with it.
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: !foreground, kill_group_on_reap: !foreground }
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => {
+      fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+      // 127 not found, 126 found but not executable — what a shell says.
+      return proc::exit_code_for_spawn_error(e)
+    }
+  }
+  // On the monotonic clock: setting the system clock does not move it.
+  let deadline = if timeout_ms > 0 { proc::deadline_after(w, timeout_ms) } else { proc::NO_DEADLINE }
+  let mut code = 0
+  while true {
+    match proc::child_wait_event_until(w, child, deadline) {
+      Ok(proc::WaitEvent::Exited(st)) => {
+        code = st.shell_code() // 128 + N after signal N
+        break
+      }
+      Ok(proc::WaitEvent::Signal(sig)) => {
+        // Passed on as it came; it gets the grace period to end.
+        let _ = proc::child_signal_tree(w, child, sig)
+        // guide:elide // then child_wait_timeout; kill the tree if it is still there
+        code = match proc::child_wait_timeout(w, child, GRACE_MS) {
+          Ok(Some(st)) => st.shell_code()
+          _ => {
+            let _ = proc::child_kill_tree(w, child)
+            let _ = proc::child_wait(w, child)
+            os::exit_code_for_signal(sig)
+          }
+        }
+        // guide:resume
+        break
+      }
+      Ok(proc::WaitEvent::Timeout) => {
+        // TERM, the grace period, then KILL — to the whole tree.
+        let _ = proc::child_terminate(w, child, GRACE_MS)
+        code = fail(w, j, "timed_out", argv[0] + ": timed out after " + timeout_ms.to_string() + " ms", 124)
+        break
+      }
+      Err(e) => {
+        code = fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+        break
+      }
+    }
+  }
+  proc::child_close(w, child)
+  code
+  // guide:end
+}
+
+/// Runs `argv` with its stdout captured (stderr stays this one's) and
+/// prints `<exit code> <first line of its output>`.
+fn cmd_capture(w : World, j : Bool, argv : Array[String], timeout_ms : Int) -> Int {
+  let oo = proc::OutputOptions::{ ..proc::output_options(), capture_stderr: false, timeout_ms }
+  match proc::output(w, argv, proc::spawn_options(), oo) {
+    Ok(out) => {
+      let text = out.stdout.to_string()
+      let nl = text.index_of("\n")
+      say(w, j, out.status.shell_code().to_string() + " " + (if nl >= 0 { text.slice(0, nl) } else { text }))
+    }
+    // By the error's kind: 124 when it ran out of time (as `run`), 1 for
+    // too much output; only a failure to start is what a shell would say
+    // (127 / 126).
+    Err(e) =>
+    if ioerr::is_kind(e, ioerr::ErrorKind::TimedOut) {
+      fail(w, j, "timed_out", e.to_string(), 124)
+    } else if ioerr::is_kind(e, ioerr::ErrorKind::FileTooLarge) {
+      fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+    } else {
+      fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1)
+      proc::exit_code_for_spawn_error(e)
+    }
+  }
+}
+
+// ------------------------------------------------------------------ §6
+
+/// `download` writes beside `out` and renames into place only after a 2xx
+/// answer arrived in full: on any failure `out` is left as it was, and the
+/// temporary file is removed (best effort).
+fn cmd_fetch(w : World, j : Bool, url : String, out : String) -> Int {
+  match fetch::download(w, fetch::request("GET", url), out, fn(_got : Int64, _total : Int64) -> Unit { () }) {
+    Ok(r) =>
+    if r.status >= 200 && r.status < 300 {
+      0
+    } else {
+      fail(w, j, "http_status", url + ": HTTP " + r.status.to_string(), 1)
+    }
+    // `kind` is fetch's own (`connect`, `tls`, `timeout`, ...); `cause`, when
+    // there is one, the operating system's (`connection_refused`, ...).
+    Err(e) =>
+    match e.cause {
+      Some(io) => fail_with(w, j, [("kind", fetch::kind_name(e.kind)), ("cause", ioerr::kind_name(io.kind))], e.to_string(), 1)
+      None => fail(w, j, fetch::kind_name(e.kind), e.to_string(), 1)
+    }
+  }
+}
+
+// ------------------------------------------------------------------ §7
+
+/// The exit code for an error, decided by its kind, never by its text.
+// guide:begin exit-code
+fn exit_code_for(e : ioerr::IoError) -> Int {
+  if ioerr::is_not_found(e) {
+    66
+  } else if ioerr::is_kind(e, ioerr::ErrorKind::PermissionDenied) {
+    77
+  } else {
+    1
+  }
+}
+// guide:end
+
+/// Copies `path` to stdout in 64 KiB pieces. A reader that goes away (`guide
+/// cat big | head -1`) is not an error: exit 0, nothing on stderr.
+fn cmd_cat(w : World, j : Bool, path : String) -> Int {
+  let f = match fs::open_read(w, path) {
+    Ok(f) => f
+    Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), exit_code_for(e))
+  }
+  let code = copy_out(w, j, f)
+  let _ = fs::close(w, f)
+  code
+}
+
+fn copy_out(w : World, j : Bool, f : fs::File) -> Int {
+  while true {
+    match fs::read(w, f, 65536) {
+      Ok(fs::ReadChunk::Data(b)) =>
+      match os::stdout_write(w, b) {
+        Ok(_) => ()
+        Err(e) => return if ioerr::is_broken_pipe(e) { 0 } else { fail(w, j, ioerr::kind_name(e.kind), e.to_string(), 1) }
+      }
+      Ok(fs::ReadChunk::Eof) => return 0
+      Err(e) => return fail(w, j, ioerr::kind_name(e.kind), e.to_string(), exit_code_for(e))
+    }
+  }
+  0
+}

@@ -1,0 +1,605 @@
+///| The tests behind docs/cli-guide.md: each runs the real `guide` executable
+///| (`[test] build_bin = true`, found by `std/cmdtest`) and checks exit code,
+///| stdout, stderr and what is left on disk. Test names start with the
+///| guide's section number. Network tests use an HTTP server this process
+///| runs on 127.0.0.1; nothing leaves the machine.
+import "cmdtest"
+import "path"
+import "fs"
+import "os"
+import "proc"
+import "http"
+import "json"
+
+/// This package's manifest, to check `--version` against its `[package]
+/// version` line independently of `pkg_version()`.
+let MANIFEST : String = include_str("pion.toml")
+
+/// The `version = "..."` value of the manifest's `[package]` table.
+fn manifest_version() -> String {
+  let mut in_package = false
+  for line in MANIFEST.split("\n") {
+    let t = line.trim()
+    if t.starts_with("[") {
+      in_package = t == "[package]"
+    } else if in_package && t.starts_with("version") {
+      let parts = t.split("\"")
+      if parts.length() >= 2 {
+        return parts[1]
+      }
+    }
+  }
+  panic("pion.toml: no [package] version")
+}
+
+/// The leak probe: the command starts a grandchild that ignores TERM and
+/// writes `mark` a second later, prints `ready`, and exits 143 on TERM.
+fn leak_probe(pidf : String, mark : String) -> Array[String] {
+  ["sh", "-c", "sh -c \"trap '' TERM; echo \\$\\$ > '" + pidf + "'; sleep 1; echo leaked > '" + mark + "'\" & trap 'exit 143' TERM; echo ready; while :; do sleep 0.1; done"]
+}
+
+/// `guide` with its config file in `d` and none of the color settings of
+/// the environment the tests run in.
+fn guide(w : World, d : cmdtest::TempDir) -> cmdtest::Cmd {
+  cmdtest::bin(w)
+  .env("GUIDE_CONFIG", d.join("config.json"))
+  .env_remove("GUIDE_NAME")
+  .env_remove("NO_COLOR")
+  .env_remove("CLICOLOR_FORCE")
+  .env_remove("FORCE_COLOR")
+  .env_remove("CI")
+  .env_remove("http_proxy")
+  .env_remove("HTTP_PROXY")
+  .timeout_ms(20000)
+}
+
+/// One line a test skipped on this platform, easy to find in CI logs.
+fn skipped(w : World, what : String, why : String) -> Unit {
+  io_println(w, "SKIPPED: " + what + " (" + why + ")")
+}
+
+// ------------------------------------------------------------------ §1
+
+/// The whole of stderr is one JSON object with a string `error` and `kind`
+/// == `kind` (and, when `cause` is not empty, `cause` == `cause`): what
+/// `--json` promises a failure prints, nothing else on stderr.
+fn json_err(o : cmdtest::Output, kind : String, cause? : String) -> Unit {
+  let t = o.stderr_text().trim()
+  let mut has_error = false
+  let mut got_kind = ""
+  let mut got_cause = ""
+  match json::parse(t) {
+    Ok(json::JsonValue::JObj(fs)) => {
+      for f in fs {
+        match f.value {
+          json::JsonValue::JStr(v) => {
+            if f.key == "error" {
+              has_error = true
+            } else if f.key == "kind" {
+              got_kind = v
+            } else if f.key == "cause" {
+              got_cause = v
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let want_cause = cause.unwrap_or("")
+  debug_assert(has_error && got_kind == kind && (want_cause == "" || got_cause == want_cause), "stderr is not one JSON error of kind " + kind + ": " + t)
+}
+
+test "§1 --help and --version go to stdout with exit code 0" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    guide(w, d).arg("--version").output(w).assert_code(0).assert_stdout_eq("guide " + manifest_version() + "\n").assert_stderr_eq("")
+    guide(w, d).arg("--help").output(w).assert_code(0).assert_stderr_eq("").assert_snapshot(w, "help", [])
+  })
+}
+
+// ------------------------------------------------------------------ §2
+
+test "§2 cli and cli_lex read the same command line the same way" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let cases : Array[(Array[String], String)] = [
+      ([], "hello, world\n"),
+      (["--name", "Ada"], "hello, Ada\n"),
+      (["--name=Ada"], "hello, Ada\n"),
+      (["-n", "Ada"], "hello, Ada\n"),
+      (["-nAda"], "hello, Ada\n"),
+      (["--shout", "-n", "Ada"], "HELLO, ADA!\n"),
+    ]
+    for c in cases {
+      guide(w, d).arg("greet").args(c.0).output(w).assert_code(0).assert_stdout_eq(c.1)
+      guide(w, d).arg("lex").args(c.0).output(w).assert_code(0).assert_stdout_eq(c.1)
+    }
+    // One difference: `cli` (like clap) takes `-x` after `--name` for another
+    // option, not the value, unless the option says `allow_hyphen_values(true)`;
+    // `cli_lex`'s `value()` takes whatever word comes next.
+    guide(w, d).args(["greet", "--name", "-x"]).output(w).assert_code(2).assert_stderr_contains("a value is required for '--name'")
+    guide(w, d).args(["lex", "--name", "-x"]).output(w).assert_code(0).assert_stdout_eq("hello, -x\n")
+    // The environment is the fallback; a flag beats it.
+    for sub in ["greet", "lex"] {
+      guide(w, d).env("GUIDE_NAME", "Env").arg(sub).output(w).assert_stdout_eq("hello, Env\n")
+      guide(w, d).env("GUIDE_NAME", "Env").args([sub, "-n", "Ada"]).output(w).assert_stdout_eq("hello, Ada\n")
+    }
+  })
+}
+
+test "§2 usage errors: exit 2, the reason on stderr, nothing on stdout" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let bad : Array[Array[String]] = [
+      ["greet", "--bogus"],
+      ["greet", "--name"],
+      ["greet", "extra"],
+      ["lex", "--bogus"],
+      ["lex", "--name"],
+      ["lex", "extra"],
+      [],
+      ["nosuch"],
+    ]
+    for args in bad {
+      let out = guide(w, d).args(args).output(w).assert_code(2).assert_stdout_eq("")
+      debug_assert(out.stderr_text().length() > 0, "usage error without a reason: " + args.length().to_string() + " args")
+    }
+    guide(w, d).args(["lex", "--bogus"]).output(w).assert_stderr_eq("guide: unexpected argument '--bogus'\nusage: guide lex [--name <NAME>] [--shout]\n")
+    // Numbers out of range are usage errors, before anything runs.
+    for t in ["0", "-5", "86400001", "9223372036854775807", "99999999999999999999", "1.5", ""] {
+      guide(w, d).args(["run", "--timeout-ms", t, "--", "true"]).output(w).assert_code(2).assert_stdout_eq("")
+    }
+  })
+}
+
+// ------------------------------------------------------------------ §3
+
+test "§3 --json: results on stdout, errors on stderr, both JSON" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let out = guide(w, d).args(["--json", "list"]).output(w).assert_code(0).assert_stderr_eq("")
+    match json::parse(out.stdout_text()) {
+      Ok(json::JsonValue::JArr(rows)) => debug_assert(rows.length() == 3, "three rows")
+      _ => debug_assert(false, "list --json is not a JSON array: " + out.stdout_text())
+    }
+    guide(w, d)
+    .args(["--json", "get", "missing"])
+    .output(w)
+    .assert_code(1)
+    .assert_stdout_eq("")
+    .assert_stderr_eq("{\"error\":\"missing: not set\",\"kind\":\"not_found\"}\n")
+  })
+}
+
+test "§3 color: never into a pipe, CLICOLOR_FORCE forces it, NO_COLOR wins" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let esc = "\u{1b}["
+    let plain = guide(w, d).arg("list").output(w).assert_code(0)
+    debug_assert(!plain.stdout_text().contains(esc), "escape codes into a pipe")
+    plain.assert_stdout_eq("NAME   STATUS  COUNT\nalpha  ok      3\nbeta   failed  1\ngamma  ok      12\n")
+    guide(w, d).env("CLICOLOR_FORCE", "1").arg("list").output(w).assert_stdout_contains(esc + "32mok" + esc + "39m")
+    let off = guide(w, d).env("CLICOLOR_FORCE", "1").env("NO_COLOR", "1").arg("list").output(w)
+    debug_assert(!off.stdout_text().contains(esc), "NO_COLOR must win over CLICOLOR_FORCE")
+    // Errors follow stderr's own setting.
+    guide(w, d).env("CLICOLOR_FORCE", "1").args(["get", "missing"]).output(w).assert_stderr_contains(esc + "31mguide:")
+  })
+}
+
+test "§3 a reader that goes away is not an error: exit 0, stderr empty" (w : World) {
+  if os::is_windows() {
+    skipped(w, "§3 closed pipe", "the test pipeline needs a POSIX shell")
+    return
+  }
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    // 4 MiB: far more than a pipe buffer, so `guide` is still writing when `head` exits.
+    let big = StringBuilder()
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+    let mut i = 0
+    while i < 65536 {
+      big.write_string(line)
+      i = i + 1
+    }
+    let src = d.write(w, "big.txt", big.to_string())
+    let script = "( \"$0\" cat \"$1\" 2> \"$2\"; echo $? > \"$3\" ) | head -c 10 > /dev/null"
+    cmdtest::cmd("sh")
+    .args(["-c", script, cmdtest::test_bin_path(w), src, d.join("err"), d.join("code")])
+    .timeout_ms(20000)
+    .output(w)
+    .assert_code(0)
+    debug_assert(fs_read(w, d.join("code")).unwrap_or("?").trim() == "0", "exit code after the reader left: " + fs_read(w, d.join("code")).unwrap_or("?"))
+    debug_assert(fs_read(w, d.join("err")).unwrap_or("?") == "", "stderr after the reader left: " + fs_read(w, d.join("err")).unwrap_or("?"))
+    // A stdout that is closed from the start is different: the write fails
+    // with a bad descriptor, which is reported (exit 1).
+    cmdtest::cmd("sh")
+    .args(["-c", "\"$0\" list >&- 2> \"$1\"; echo $? > \"$2\"", cmdtest::test_bin_path(w), d.join("err2"), d.join("code2")])
+    .timeout_ms(20000)
+    .output(w)
+    .assert_code(0)
+    debug_assert(fs_read(w, d.join("code2")).unwrap_or("?").trim() == "1", "exit code with stdout closed: " + fs_read(w, d.join("code2")).unwrap_or("?"))
+    debug_assert(fs_read(w, d.join("err2")).unwrap_or("").contains("guide:"), "no report with stdout closed")
+    // With --json the same failure is one JSON error: stdout is a regular
+    // file opened read-only, so the write fails (not a broken pipe).
+    let ro = d.write(w, "ro.txt", "")
+    cmdtest::cmd("sh")
+    .args(["-c", "\"$0\" --json list 1< \"$1\" 2> \"$2\"; echo $? > \"$3\"", cmdtest::test_bin_path(w), ro, d.join("err3"), d.join("code3")])
+    .timeout_ms(20000)
+    .output(w)
+    .assert_code(0)
+    debug_assert(fs_read(w, d.join("code3")).unwrap_or("?").trim() == "1", "exit code with a read-only stdout: " + fs_read(w, d.join("code3")).unwrap_or("?"))
+    let err3 = fs_read(w, d.join("err3")).unwrap_or("").trim()
+    debug_assert(match json::parse(err3) { Ok(json::JsonValue::JObj(_)) => true, _ => false } && err3.contains("\"kind\":"), "--json, read-only stdout: not one JSON error: " + err3)
+  })
+}
+
+// ------------------------------------------------------------------ §4
+
+test "§4 set and get: one locked, atomic config file, nothing left beside it" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let cfg = d.join("sub/dir/config.json")
+    guide(w, d).env("GUIDE_CONFIG", cfg).args(["set", "a", "1"]).output(w).assert_code(0).assert_stdout_eq("").assert_stderr_eq("")
+    guide(w, d).env("GUIDE_CONFIG", cfg).args(["set", "b", "two words"]).output(w).assert_code(0)
+    guide(w, d).env("GUIDE_CONFIG", cfg).args(["set", "a", "3"]).output(w).assert_code(0)
+    guide(w, d).env("GUIDE_CONFIG", cfg).args(["get", "a"]).output(w).assert_code(0).assert_stdout_eq("3\n")
+    guide(w, d).env("GUIDE_CONFIG", cfg).args(["get", "b"]).output(w).assert_stdout_eq("two words\n")
+    debug_assert(fs_read(w, cfg).unwrap_or("") == "{\"b\":\"two words\",\"a\":\"3\"}", "file: " + fs_read(w, cfg).unwrap_or(""))
+    // Only the file and its lock: no temporary file survives write_atomic.
+    let names = match fs::read_dir(w, d.join("sub/dir")) {
+      Ok(es) => {
+        let ns : Array[String] = []
+        for e in es {
+          ns.push(e.name)
+        }
+        ns
+      }
+      Err(e) => panic("read_dir: " + e.message)
+    }
+    debug_assert(names.length() == 2 && names.contains("config.json") && names.contains("config.json.lock"), "left beside the config: " + names.length().to_string() + " entries")
+    // A file that is not a JSON object is reported, not overwritten.
+    let broken = d.write(w, "broken.json", "[1, 2]")
+    guide(w, d).env("GUIDE_CONFIG", broken).args(["set", "a", "1"]).output(w).assert_code(1).assert_stderr_contains("not a JSON object")
+    debug_assert(fs_read(w, broken).unwrap_or("") == "[1, 2]", "a broken config was overwritten")
+    debug_assert(!fs_exists(w, broken + ".lock"), "a failed set created a lock file")
+  })
+}
+
+// ------------------------------------------------------------------ §5
+
+test "§5 run ends as the command ends: its code, 127 missing, 126 not executable" (w : World) {
+  if os::is_windows() {
+    skipped(w, "§5 run exit codes", "the commands are POSIX shell")
+    return
+  }
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    guide(w, d).args(["run", "--", "sh", "-c", "echo out; echo err >&2; exit 7"]).output(w).assert_code(7).assert_stdout_eq("out\n").assert_stderr_eq("err\n")
+    guide(w, d).args(["run", "--", "sh", "-c", "kill -TERM $$"]).output(w).assert_code(143)
+    json_err(guide(w, d).args(["--json", "run", "--", d.join("no-such-program")]).output(w).assert_code(127), "not_found")
+    let plain = d.write(w, "not-executable", "#!/bin/sh\necho hi\n")
+    json_err(guide(w, d).args(["--json", "run", "--", plain]).output(w).assert_code(126), "permission_denied")
+  })
+}
+
+test "§5 run --timeout-ms ends the whole process tree: 124" (w : World) {
+  if os::is_windows() {
+    skipped(w, "§5 run timeout", "the commands are POSIX shell")
+    return
+  }
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    // A grandchild that ignores TERM: the tree is killed after the grace period.
+    let t0 = clock_now_ms(w)
+    json_err(
+      guide(w, d)
+      .args(["--json", "run", "--timeout-ms", "300", "--", "sh", "-c", "sh -c 'trap \"\" TERM; echo $$ > \"$0\"; while :; do sleep 1; done' \"$0\"", d.join("grandchild.pid")])
+      .output(w)
+      .assert_code(124),
+      "timed_out",
+    )
+    let took = clock_now_ms(w) - t0
+    debug_assert(took < 10000L, "timeout took " + took.to_string() + " ms")
+    let pid = fs_read(w, d.join("grandchild.pid")).unwrap_or("").trim().to_int().unwrap_or(0)
+    debug_assert(pid > 0, "the grandchild wrote no pid")
+    debug_assert(cmdtest::wait_until(w, 5000, fn() -> Bool { !proc::pid_alive(w, pid) }), "grandchild " + pid.to_string() + " outlived the timeout")
+  })
+}
+
+test "§5 run --foreground keeps the command in our process group" (w : World) {
+  if os::is_windows() {
+    skipped(w, "§5 run --foreground", "POSIX process groups")
+    return
+  }
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    // `kill -0 -PID` finds a process group only when the shell leads one.
+    let probe = ["sh", "-c", "if kill -0 -$$ 2>/dev/null; then echo own; else echo shared; fi"]
+    guide(w, d).args(["run", "--"]).args(probe).output(w).assert_code(0).assert_stdout_eq("own\n")
+    guide(w, d).args(["run", "--foreground", "--"]).args(probe).output(w).assert_code(0).assert_stdout_eq("shared\n")
+    guide(w, d).args(["run", "--foreground", "--timeout-ms", "300", "--", "sleep", "30"]).output(w).assert_code(124)
+  })
+}
+
+test "§4 set refuses a config it could not write back unchanged, and leaves it as it is" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    // Numbers std/json would write differently, other values, other spacing:
+    // each refused with invalid_data, the file byte for byte as it was.
+    let cases = [
+      "{\"big\":9007199254740993.0,\"a\":\"1\"}",
+      "{\"big\":18446744073709551615,\"a\":\"1\"}",
+      "{\"big\":0.123456789012345678901,\"a\":\"1\"}",
+      "{\"n\":1,\"a\":\"1\"}",
+      "{\"t\":true,\"a\":\"1\"}",
+      "{\"z\":null,\"a\":\"1\"}",
+      "{\"l\":[\"x\"],\"a\":\"1\"}",
+      "{\"o\":{\"x\":\"y\"},\"a\":\"1\"}",
+      "{ \"a\": \"1\" }",
+      "{\"a\":\"1\"}\n",
+      "{\"a\":\"1\",\"a\":\"2\"}",
+    ]
+    let mut i = 0
+    for text in cases {
+      let f = d.write(w, "c" + i.to_string() + ".json", text)
+      json_err(guide(w, d).env("GUIDE_CONFIG", f).args(["--json", "set", "a", "2"]).output(w).assert_code(1).assert_stdout_eq(""), "invalid_data")
+      debug_assert(fs_read(w, f).unwrap_or("") == text, "changed: " + text + " -> " + fs_read(w, f).unwrap_or(""))
+      i = i + 1
+    }
+    // What set is asked to write is checked too: a key or value that is not
+    // UTF-8 (written as JSON it would become U+FFFD, here the name of a key
+    // that is already there) is refused, the file as it was.
+    let u = d.write(w, "u.json", "{\"\u{FFFD}\":\"x\",\"a\":\"1\"}")
+    let before = fs_read(w, u).unwrap_or("")
+    for args in [["set", "\"$(printf '\\377')\"", "y"], ["set", "a", "\"$(printf '\\377')\""]] {
+      cmdtest::cmd("sh")
+      .args(["-c", "GUIDE_CONFIG=\"$1\" \"$0\" --json " + args.join(" ") + " 2> \"$2\"; echo $? > \"$3\"", cmdtest::test_bin_path(w), u, d.join("u.err"), d.join("u.code")])
+      .timeout_ms(20000)
+      .output(w)
+      .assert_code(0)
+      debug_assert(fs_read(w, d.join("u.code")).unwrap_or("?").trim() == "1", args.join(" ") + ": exit " + fs_read(w, d.join("u.code")).unwrap_or("?") + " " + fs_read(w, d.join("u.err")).unwrap_or(""))
+      debug_assert(fs_read(w, u).unwrap_or("") == before, args.join(" ") + ": changed " + fs_read(w, u).unwrap_or(""))
+    }
+    // What set writes, it reads and changes again.
+    let ok = d.write(w, "ok.json", "{\"b\":\"x\",\"a\":\"1\"}")
+    guide(w, d).env("GUIDE_CONFIG", ok).args(["set", "a", "2"]).output(w).assert_success()
+    debug_assert(fs_read(w, ok).unwrap_or("") == "{\"b\":\"x\",\"a\":\"2\"}", "rewritten: " + fs_read(w, ok).unwrap_or(""))
+    // Keys that differ only in case, or are U+FFFD and \u00ff, are different
+    // keys: setting one leaves the other as it was.
+    let k = d.write(w, "k.json", "{\"Key\":\"1\",\"\u{FFFD}\":\"2\"}")
+    guide(w, d).env("GUIDE_CONFIG", k).args(["set", "key", "3"]).output(w).assert_success()
+    guide(w, d).env("GUIDE_CONFIG", k).args(["set", "\u{FF}", "4"]).output(w).assert_success()
+    debug_assert(fs_read(w, k).unwrap_or("") == "{\"Key\":\"1\",\"\u{FFFD}\":\"2\",\"key\":\"3\",\"\u{FF}\":\"4\"}", "case or U+FFFD merged: " + fs_read(w, k).unwrap_or(""))
+  })
+}
+
+test "§4 the config's directory: path::dirname keeps a root's separator; a backslash separates only on Windows" (w : World) {
+  let _ = w
+  // The inputs the guide's own parent_of once got wrong (`/config.json` -> `.`),
+  // pinned against the registry's `path` package it uses now.
+  let posix = path::PathStyle::Posix
+  let win = path::PathStyle::Win32
+  let rows : Array[(path::PathStyle, String, String)] = [
+    (posix, "/config.json", "/"),
+    (win, "C:\\config.json", "C:\\"),
+    (posix, "config.json", "."),
+    (posix, "a/b/config.json", "a/b"),
+    (win, "C:\\x\\config.json", "C:\\x"),
+    (win, "a/b/c.json", "a/b"),
+    (posix, "d/cfg\\file", "d"),
+    (posix, "C:\\x", "."),
+  ]
+  for r in rows {
+    debug_assert(path::dirname(r.0, r.1) == r.2, r.1 + ": " + path::dirname(r.0, r.1))
+  }
+}
+
+test "§4 set with a config path that has no directory part writes it in the working directory" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    guide(w, d).current_dir(d.path).env("GUIDE_CONFIG", "config.json").args(["set", "a", "1"]).output(w).assert_success()
+    debug_assert(fs_read(w, d.join("config.json")).unwrap_or("") == "{\"a\":\"1\"}", "config.json: " + fs_read(w, d.join("config.json")).unwrap_or("<missing>"))
+  })
+}
+
+test "§5 TERM to run: what the command left in its group ends with it; --foreground leaves it" (w : World) {
+  if os::is_windows() {
+    skipped(w, "§5 leftover grandchild", "POSIX signals")
+    return
+  }
+  cmdtest::with_temp_dir(w, "leak", fn(d : cmdtest::TempDir) -> Unit {
+    let pidf = d.join("gc.pid")
+    let mark = d.join("leaked")
+    let r = guide(w, d).args(["run", "--"]).args(leak_probe(pidf, mark)).background(w)
+    r.wait_for_line(w, "ready")
+    debug_assert(cmdtest::wait_until(w, 5000, fn() -> Bool { fs_exists(w, pidf) }), "the grandchild started")
+    r.signal(w, proc::SIGTERM)
+    r.wait(w).assert_code(143)
+    let gc = fs_read(w, pidf).unwrap_or("").trim().to_int().unwrap_or(0)
+    debug_assert(gc > 0 && !cmdtest::wait_until(w, 2500, fn() -> Bool { fs_exists(w, mark) }), "the grandchild outlived run and wrote its mark")
+    // --foreground: the command shares guide's group, which nothing kills
+    // (cmdtest is told not to either), so the grandchild writes its mark.
+    let pidf2 = d.join("gc2.pid")
+    let mark2 = d.join("leaked2")
+    let r2 = guide(w, d).kill_group_on_reap(false).args(["run", "--foreground", "--"]).args(leak_probe(pidf2, mark2)).background(w)
+    r2.wait_for_line(w, "ready")
+    debug_assert(cmdtest::wait_until(w, 5000, fn() -> Bool { fs_exists(w, pidf2) }), "the foreground grandchild started")
+    r2.signal(w, proc::SIGTERM)
+    r2.wait(w).assert_code(143)
+    debug_assert(cmdtest::wait_until(w, 5000, fn() -> Bool { fs_exists(w, mark2) }), "--foreground: the grandchild was killed, but nothing should reach it")
+    // (the grandchild ends by itself: writing the mark is its last step)
+  })
+}
+
+test "§5 Ctrl-C reaches the command, which decides how it ends" (w : World) {
+  if os::is_windows() {
+    skipped(w, "§5 Ctrl-C forwarding", "POSIX signals")
+    return
+  }
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let r = guide(w, d)
+    .args(["run", "--", "sh", "-c", "trap 'echo got INT; exit 3' INT; echo ready; while :; do sleep 0.1; done"])
+    .background(w)
+    r.wait_for_line(w, "ready")
+    r.signal(w, os::SIGINT)
+    r.wait(w).assert_code(3).assert_stdout_eq("ready\ngot INT\n")
+  })
+}
+
+test "§5 capture: the command's stdout is ours to read" (w : World) {
+  if os::is_windows() {
+    skipped(w, "§5 capture", "the commands are POSIX shell")
+    return
+  }
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    guide(w, d).args(["capture", "--", "sh", "-c", "echo first; echo second; exit 4"]).output(w).assert_code(0).assert_stdout_eq("4 first\n")
+    guide(w, d).args(["capture", "--", d.join("no-such-program")]).output(w).assert_code(127)
+    // Out of time is 124 (as `run`), not a shell's "cannot execute" 126.
+    json_err(guide(w, d).args(["--json", "capture", "--timeout-ms", "300", "--", "sleep", "30"]).output(w).assert_code(124), "timed_out")
+  })
+}
+
+// ------------------------------------------------------------------ §6
+
+/// 300,000 bytes of a repeating pattern.
+fn blob() -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 300000 {
+    sb.write_byte((33 + i * 7 % 90).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn respond(w : World, fd : Int, status : String, body : String) -> Unit {
+  tcp_write(w, fd, "HTTP/1.1 " + status + "\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body)
+}
+
+/// Serves until `/quit`: `/blob`, anything else 404.
+fn serve(w : World, lfd : Int, body : String) -> Unit {
+  while true {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 {
+      return
+    }
+    let path = match http::read_http_request(w, fd) {
+      Ok(req) => req.path
+      Err(_) => ""
+    }
+    if path == "/blob" {
+      respond(w, fd, "200 OK", body)
+    } else if path == "/quit" {
+      respond(w, fd, "200 OK", "bye")
+      tcp_close(w, fd)
+      return
+    } else {
+      respond(w, fd, "404 Not Found", "no such file")
+    }
+    tcp_close(w, fd)
+  }
+}
+
+/// Runs `body` with the server listening; its base URL is passed in.
+fn with_server(w : World, body : String, run : (String) -> Unit) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { serve(w, lfd, body) })
+    run("http://127.0.0.1:" + port.to_string())
+    let fd = tcp_connect(w, "127.0.0.1", port)
+    tcp_write(w, fd, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n")
+    tcp_read(w, fd, 4096)
+    tcp_close(w, fd)
+  })
+  tcp_close(w, lfd)
+}
+
+/// The entries of `dir`, sorted.
+fn listing(w : World, dir : String) -> String {
+  match fs::read_dir(w, dir) {
+    Ok(es) => {
+      let sb = StringBuilder()
+      for e in es {
+        sb.write_string(e.name + " ")
+      }
+      sb.to_string().trim()
+    }
+    Err(e) => "error: " + e.message
+  }
+}
+
+test "§6 fetch: the file appears whole or not at all" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let body = blob()
+    fs_mkdir_p(w, d.join("dl"))
+    with_server(w, body, fn(base : String) -> Unit {
+      guide(w, d).args(["fetch", base + "/blob", "-o", d.join("dl/blob")]).output(w).assert_code(0).assert_stdout_eq("").assert_stderr_eq("")
+      debug_assert(fs_read(w, d.join("dl/blob")).unwrap_or("") == body, "downloaded bytes differ")
+      guide(w, d).args(["fetch", base + "/missing", "-o", d.join("dl/missing")]).output(w).assert_code(1).assert_stderr_contains("HTTP 404")
+      json_err(guide(w, d).args(["--json", "fetch", base + "/missing", "-o", d.join("dl/missing")]).output(w).assert_code(1), "http_status")
+    })
+    // A port nothing listens on any more (the server above is gone).
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    let port = tcp_local_port(w, lfd)
+    tcp_close(w, lfd)
+    json_err(
+      guide(w, d)
+      .args(["--json", "fetch", "http://127.0.0.1:" + port.to_string() + "/blob", "-o", d.join("dl/refused")])
+      .output(w)
+      .assert_code(1)
+      .assert_stdout_eq(""),
+      "connect",
+      cause="connection_refused",
+    )
+    // Only the one good download: no part files, nothing for the failures.
+    debug_assert(listing(w, d.join("dl")) == "blob", "left in the download directory: " + listing(w, d.join("dl")))
+  })
+}
+
+// ------------------------------------------------------------------ §7
+
+test "§7 exit codes follow the error kind: 66 missing, 77 not readable" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let f = d.write(w, "hello.txt", "hi\n")
+    guide(w, d).args(["cat", f]).output(w).assert_code(0).assert_stdout_eq("hi\n")
+    guide(w, d).args(["cat", d.join("nope.txt")]).output(w).assert_code(66).assert_stdout_eq("").assert_stderr_contains("nope.txt")
+    json_err(guide(w, d).args(["--json", "cat", d.join("nope.txt")]).output(w).assert_code(66), "not_found")
+    // Mode 000 does not stop root (or Windows, which has no such bits).
+    if os::is_windows() {
+      skipped(w, "§7 permission denied", "Windows has no mode bits")
+      return
+    }
+    debug_assert(fs_chmod(w, f, 0), "chmod 000")
+    let readable = match fs::open_read(w, f) {
+      Ok(h) => {
+        let _ = fs::close(w, h)
+        true
+      }
+      Err(_) => false
+    }
+    if readable {
+      skipped(w, "§7 permission denied", "running as root: mode 000 is still readable")
+    } else {
+      json_err(guide(w, d).args(["--json", "cat", f]).output(w).assert_code(77), "permission_denied")
+    }
+    debug_assert(fs_chmod(w, f, 420), "chmod 644")
+  })
+}
+
+test "§7 bad file names: refused with their kind, nothing created" (w : World) {
+  cmdtest::with_temp_dir(w, "guide", fn(d : cmdtest::TempDir) -> Unit {
+    let f = d.write(w, "f", "hi\n")
+    // (entry, bad name, expected kind)
+    let rows : Array[(String, String, String)] = [
+      ("cat", "", "invalid_input"),
+      ("cat", d.path, "is_a_directory"),
+      ("cat", d.join("nope/"), "not_found"),
+      ("cat", f + "/x", "not_a_directory"),
+      ("cat", f + "/", "not_a_directory"),
+      ("config", "", "invalid_input"),
+      ("config", d.path, "is_a_directory"),
+      ("config", f + "/x", "not_a_directory"),
+    ]
+    for r in rows {
+      let out = if r.0 == "cat" {
+        guide(w, d).current_dir(d.path).args(["--json", "cat", r.1]).output(w)
+      } else {
+        guide(w, d).current_dir(d.path).env("GUIDE_CONFIG", r.1).args(["--json", "set", "k", "v"]).output(w)
+      }
+      json_err(out.assert_failure().assert_stdout_eq(""), r.2)
+    }
+    // Nothing was created: no lock file, no config, here or in the working directory.
+    debug_assert(listing(w, d.path) == "f", "left in the test directory: " + listing(w, d.path))
+  })
+}

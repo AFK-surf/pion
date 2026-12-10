@@ -1,0 +1,784 @@
+///| relman end to end: every test runs the real `relman` executable
+///| (`[test] build_bin = true`, found through `std/cmdtest`) the way a person
+///| would, in its own temporary root, and checks its exit code, stdout,
+///| stderr and what it leaves on disk. `get` downloads from an HTTP server
+///| this test process runs on 127.0.0.1.
+import "cmdtest"
+import "fs"
+import "proc"
+import "http"
+import "json"
+import "crypto"
+
+// ------------------------------------------------------------------ helpers
+
+/// This package's manifest, to check `--version` against its `[package]
+/// version` line independently of `pkg_version()`.
+let MANIFEST : String = include_str("pion.toml")
+
+/// The `version = "..."` value of the manifest's `[package]` table.
+fn manifest_version() -> String {
+  let mut in_package = false
+  for line in MANIFEST.split("\n") {
+    let t = line.trim()
+    if t.starts_with("[") {
+      in_package = t == "[package]"
+    } else if in_package && t.starts_with("version") {
+      let parts = t.split("\"")
+      if parts.length() >= 2 {
+        return parts[1]
+      }
+    }
+  }
+  panic("pion.toml: no [package] version")
+}
+
+/// The leak probe: the command starts a grandchild that ignores TERM and
+/// writes `mark` a second later, prints `ready`, and exits 143 on TERM.
+fn leak_probe(pidf : String, mark : String) -> Array[String] {
+  ["sh", "-c", "sh -c \"trap '' TERM; echo \\$\\$ > '" + pidf + "'; sleep 1; echo leaked > '" + mark + "'\" & trap 'exit 143' TERM; echo ready; while :; do sleep 0.1; done"]
+}
+
+/// `relman` with its root and config file inside `d`, local time UTC, and
+/// no color or proxy settings from the environment the tests run in.
+fn relman(w : World, d : cmdtest::TempDir) -> cmdtest::Cmd {
+  cmdtest::bin(w)
+  .env("RELMAN_ROOT", d.join("root"))
+  .env("RELMAN_CONFIG", d.join("config.toml"))
+  .env_remove("NO_COLOR")
+  .env_remove("FORCE_COLOR")
+  .env_remove("CI")
+  // (times print in local time: pin it so snapshots do not depend on where the test runs)
+  .env("TZ", "UTC")
+  .env_remove("http_proxy")
+  .env_remove("HTTP_PROXY")
+  .env_remove("no_proxy")
+  .env_remove("NO_PROXY")
+  .timeout_ms(20000)
+}
+
+/// Rewrites that make output independent of where the test ran.
+fn paths(d : cmdtest::TempDir) -> Array[cmdtest::Redaction] {
+  [cmdtest::Redaction::Literal(d.path, "[tmp]")]
+}
+
+/// The first line of the file `path` once it holds one (up to 10 s), or "".
+fn wait_for_line(w : World, path : String) -> String {
+  let mut line = ""
+  cmdtest::wait_until(w, 10000, fn() -> Bool {
+    match fs_read(w, path) {
+      Ok(t) => if t.contains("\n") {
+        line = t.trim()
+        true
+      } else {
+        false
+      }
+      Err(_) => false
+    }
+  })
+  line
+}
+
+/// The value of `key` in a flat JSON object, as JSON text ("" when missing).
+fn field(text : String, key : String) -> String {
+  match json::parse(text) {
+    Ok(v) =>
+    match json::obj_get(v, key) {
+      Some(x) => json::stringify(x)
+      None => ""
+    }
+    Err(_) => ""
+  }
+}
+
+// ------------------------------------------------------------------ server
+
+/// 300,000 bytes of a repeating pattern.
+fn blob() -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 300000 {
+    sb.write_byte((33 + i * 7 % 90).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn respond(w : World, fd : Int, status : String, body : String) -> Unit {
+  let _ = tcp_write(w, fd, "HTTP/1.1 " + status + "\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body)
+}
+
+/// Serves until `/quit`: `/blob`, `/slow` (answers nothing until the client
+/// gives up), anything else 404.
+fn serve(w : World, lfd : Int, body : String) -> Unit {
+  while true {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 {
+      return
+    }
+    let path = match http::read_http_request(w, fd) {
+      Ok(req) => req.path
+      Err(_) => ""
+    }
+    if path == "/blob" {
+      respond(w, fd, "200 OK", body)
+    } else if path == "/drip" {
+      // (a large body sent slowly, so a client can be interrupted mid-download)
+      tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\nConnection: close\r\n\r\n")
+      let chunk = body.slice(0, 4096)
+      while tcp_write(w, fd, chunk) > 0 {
+        sleep_ms(w, 20)
+      }
+    } else if path == "/slow" {
+      while tcp_read(w, fd, 65536).length() > 0 {
+      }
+    } else if path == "/quit" {
+      respond(w, fd, "200 OK", "bye")
+      tcp_close(w, fd)
+      return
+    } else {
+      respond(w, fd, "404 Not Found", "no such file")
+    }
+    tcp_close(w, fd)
+  }
+}
+
+/// Runs `body` with the server listening; its base URL is passed in.
+fn with_server(w : World, body : String, run : (String) -> Unit) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { serve(w, lfd, body) })
+    run("http://127.0.0.1:" + port.to_string())
+    let fd = tcp_connect(w, "127.0.0.1", port)
+    tcp_write(w, fd, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n")
+    tcp_read(w, fd, 4096)
+    tcp_close(w, fd)
+  })
+  tcp_close(w, lfd)
+}
+
+// ------------------------------------------------------------------ cli
+
+/// The whole of stderr is one JSON object with a string `error` and `kind`
+/// == `kind` (a `kind` ending in `_` is a prefix: `fetch_` for any fetch
+/// error) and, when `cause` is not empty, `cause` == `cause`: what
+/// `--json` promises a failure prints, nothing else on stderr.
+fn json_err(o : cmdtest::Output, kind : String, cause? : String) -> Unit {
+  let t = o.stderr_text().trim()
+  let mut has_error = false
+  let mut got_kind = ""
+  let mut got_cause = ""
+  match json::parse(t) {
+    Ok(json::JsonValue::JObj(fs)) => {
+      for f in fs {
+        match f.value {
+          json::JsonValue::JStr(v) => {
+            if f.key == "error" {
+              has_error = true
+            } else if f.key == "kind" {
+              got_kind = v
+            } else if f.key == "cause" {
+              got_cause = v
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let want_cause = cause.unwrap_or("")
+  let kind_ok = got_kind == kind || kind.ends_with("_") && got_kind.starts_with(kind)
+  debug_assert(has_error && kind_ok && (want_cause == "" || got_cause == want_cause), "stderr is not one JSON error of kind " + kind + ": " + t)
+}
+
+test "help and version" (w : World) {
+  cmdtest::with_temp_dir(w, "help", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).arg("--version").output(w).assert_success().assert_stdout_eq("relman " + manifest_version() + "\n").assert_stderr_eq("")
+    relman(w, d).arg("--help").output(w).assert_success().assert_stderr_eq("").assert_snapshot(w, "help", [])
+    relman(w, d).args(["run", "--help"]).output(w).assert_success().assert_snapshot(w, "run-help", [])
+  })
+}
+
+test "usage errors exit 2 on stderr" (w : World) {
+  cmdtest::with_temp_dir(w, "usage", fn(d : cmdtest::TempDir) -> Unit {
+    let all = StringBuilder()
+    for args in [[], ["frob"], ["get", "http://x"], ["bg", "start", "../x", "--", "true"], ["--jsn"], ["config", "set", "a..b", "1"]] {
+      let o = relman(w, d).args(args).output(w).assert_code(2).assert_stdout_eq("")
+      all.write_string("$ relman " + args.join(" ") + "\n" + o.stderr_text() + "\n")
+    }
+    cmdtest::assert_snapshot(w, "usage-errors", all.to_string(), [])
+    // A usage error is text even with --json: it is found while the command
+    // line is parsed, before --json means anything.
+    let js = relman(w, d).args(["--json", "frob"]).output(w).assert_code(2).assert_stdout_eq("")
+    debug_assert(js.stderr_text().starts_with("error:") && match json::parse(js.stderr_text().trim()) { Ok(_) => false, Err(_) => true }, "--json usage error: " + js.stderr_text())
+  })
+}
+
+test "completion scripts and dynamic completion" (w : World) {
+  cmdtest::with_temp_dir(w, "completion", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).args(["completion", "bash"]).output(w).assert_success().assert_snapshot(w, "completion-bash", [])
+    for sh in ["zsh", "fish", "powershell", "elvish"] {
+      relman(w, d).args(["completion", sh]).output(w).assert_success().assert_stdout_contains("relman")
+    }
+    relman(w, d).args(["__complete", "con"]).output(w).assert_success().assert_stdout_contains("config")
+  })
+}
+
+// ------------------------------------------------------------------ get
+
+test "get downloads, checks and fails cleanly" (w : World) {
+  cmdtest::with_temp_dir(w, "get", fn(d : cmdtest::TempDir) -> Unit {
+    let body = blob()
+    let sha = crypto::sha256_hex(body.to_bytes())
+    with_server(w, body, fn(base : String) -> Unit {
+      let ok = relman(w, d).args(["--json", "get", base + "/blob", "-o", d.join("dl.bin"), "--sha256", sha]).output(w).assert_success()
+      // (stderr is a pipe here: no progress)
+      ok.assert_stderr_eq("")
+      debug_assert(field(ok.stdout_text(), "sha256") == "\"" + sha + "\"", ok.stdout_text())
+      debug_assert(fs_read(w, d.join("dl.bin")).unwrap_or("") == body, "downloaded content")
+      let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+      json_err(relman(w, d).args(["--json", "get", base + "/blob", "-o", d.join("bad.bin"), "--sha256", zeros]).output(w).assert_code(1), "checksum_mismatch")
+      debug_assert(!fs_exists(w, d.join("bad.bin")), "a mismatch leaves no file")
+      json_err(relman(w, d).args(["--json", "get", base + "/nope", "-o", d.join("nope")]).output(w).assert_code(1), "http_status")
+      json_err(relman(w, d).args(["--json", "get", base + "/slow", "-o", d.join("slow"), "--timeout", "1"]).output(w).assert_code(1), "fetch_")
+    })
+    // Nothing but the one downloaded file is left: no temporary.
+    match fs::read_dir(w, d.path) {
+      Ok(es) => {
+        for e in es {
+          debug_assert(!e.name.ends_with(".part"), "get left " + e.name)
+        }
+      }
+      Err(e) => debug_assert(false, e.to_string())
+    }
+  })
+}
+
+// ------------------------------------------------------------------ helpers for what is on disk
+
+/// The entries of `dir`, sorted, space-separated (`""` when it is missing).
+fn listing(w : World, dir : String) -> String {
+  match fs::read_dir(w, dir) {
+    Ok(es) => {
+      let ns : Array[String] = []
+      for e in es {
+        ns.push(e.name)
+      }
+      ns.sort()
+      ns.join(" ")
+    }
+    Err(_) => ""
+  }
+}
+
+/// Every file under `dir` with its contents, sorted: what a failed command
+/// must leave exactly as it was.
+fn tree(w : World, dir : String) -> String {
+  let sb = StringBuilder()
+  match fs::read_dir(w, dir) {
+    Ok(es) => {
+      let ns : Array[String] = []
+      for e in es {
+        ns.push(e.name)
+      }
+      ns.sort()
+      for n in ns {
+        let p = dir + "/" + n
+        if fs_is_dir(w, p) {
+          sb.write_string(n + "/[" + tree(w, p) + "] ")
+        } else {
+          sb.write_string(n + "=" + fs_read(w, p).unwrap_or("?") + " ")
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  sb.to_string()
+}
+
+test "names: bad names refused before anything is created" (w : World) {
+  cmdtest::with_temp_dir(w, "names", fn(d : cmdtest::TempDir) -> Unit {
+    // Every entry that takes a name refuses the same bad names with a usage
+    // error, before anything is created.
+    let bad = ["", ".", "..", ".hidden", "a/b", "../x", "Tool", "x y"]
+    for n in bad {
+      relman(w, d).args(["bg", "start", n, "--", "true"]).output(w).assert_code(2)
+      relman(w, d).args(["bg", "status", n]).output(w).assert_code(2)
+      relman(w, d).args(["bg", "stop", n]).output(w).assert_code(2)
+    }
+    debug_assert(!fs_exists(w, d.join("root")), "a bad name created " + listing(w, d.join("root")))
+  })
+}
+
+// ------------------------------------------------------------------ run
+
+test "run passes stdin, exit codes and scratch" (w : World) {
+  cmdtest::with_temp_dir(w, "run", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).args(["run", "--", "sh", "-c", "test -d \"$RELMAN_SCRATCH\" && cat; exit 7"]).stdin_str("from stdin\n").output(w).assert_code(7).assert_stdout_eq("from stdin\n")
+    relman(w, d).args(["run", "--", "relman-no-such-program"]).output(w).assert_code(127).assert_stderr_contains("relman-no-such-program")
+  })
+}
+
+test "run timeout ends the whole tree" (w : World) {
+  cmdtest::with_temp_dir(w, "timeout", fn(d : cmdtest::TempDir) -> Unit {
+    let pidf = d.join("grandchild.pid")
+    relman(w, d).args(["run", "--timeout", "1", "--grace", "200", "--", "sh", "-c", "sleep 60 & echo $! > " + pidf + "; wait"]).output(w).assert_code(124).assert_stderr_contains("timed out after 1 s")
+    match fs_read(w, pidf).unwrap_or("").trim().to_int() {
+      Some(gc) => debug_assert(!proc::pid_alive(w, gc), "grandchild ended with the tree")
+      None => debug_assert(false, "grandchild pid")
+    }
+    // With --json the same failure is one JSON line on stderr.
+    json_err(relman(w, d).args(["--json", "run", "--timeout", "1", "--", "sleep", "30"]).output(w).assert_code(124).assert_stdout_eq(""), "timed_out")
+  })
+}
+
+test "run --foreground: relman's process group; a timeout ends the command" (w : World) {
+  cmdtest::with_temp_dir(w, "foreground", fn(d : cmdtest::TempDir) -> Unit {
+    // `kill -0 -PID` finds a process group only when the shell leads one.
+    let probe = ["sh", "-c", "if kill -0 -$$ 2>/dev/null; then echo own; else echo shared; fi"]
+    relman(w, d).args(["run", "--"]).args(probe).output(w).assert_success().assert_stdout_eq("own\n")
+    relman(w, d).args(["run", "--foreground", "--"]).args(probe).output(w).assert_success().assert_stdout_eq("shared\n")
+    let pidf = d.join("child.pid")
+    relman(w, d)
+    .args(["run", "--foreground", "--timeout", "1", "--grace", "200", "--", "sh", "-c", "echo $$ > " + pidf + "; trap '' TERM; while :; do sleep 1; done"])
+    .output(w)
+    .assert_code(124)
+    .assert_stderr_contains("timed out after 1 s")
+    match fs_read(w, pidf).unwrap_or("").trim().to_int() {
+      Some(pid) => debug_assert(!proc::pid_alive(w, pid), "the command ignored TERM and was killed after the grace period")
+      None => debug_assert(false, "child pid")
+    }
+  })
+}
+
+test "TERM to run: passed on, grace, kill, 143, scratch removed" (w : World) {
+  cmdtest::with_temp_dir(w, "term", fn(d : cmdtest::TempDir) -> Unit {
+    // (the command ignores TERM, so relman waits the grace period and kills its tree)
+    let r = relman(w, d).args(["run", "--grace", "300", "--", "sh", "-c", "trap '' TERM; echo \"$RELMAN_SCRATCH\"; while :; do sleep 1; done"]).background(w)
+    let scratch = r.wait_for_line(w, "relman-run-")
+    debug_assert(fs_is_dir(w, scratch), "run started: " + scratch)
+    r.signal(w, proc::SIGTERM)
+    r.wait(w).assert_code(143)
+    debug_assert(!fs_exists(w, scratch), "scratch directory removed")
+  })
+}
+
+test "TERM to run: what the command left in its group ends with it; --foreground leaves it" (w : World) {
+  cmdtest::with_temp_dir(w, "leak", fn(d : cmdtest::TempDir) -> Unit {
+    let pidf = d.join("gc.pid")
+    let mark = d.join("leaked")
+    let r = relman(w, d).args(["run", "--"]).args(leak_probe(pidf, mark)).background(w)
+    r.wait_for_line(w, "ready")
+    debug_assert(cmdtest::wait_until(w, 5000, fn() -> Bool { fs_exists(w, pidf) }), "the grandchild started")
+    r.signal(w, proc::SIGTERM)
+    r.wait(w).assert_code(143)
+    let gc = fs_read(w, pidf).unwrap_or("").trim().to_int().unwrap_or(0)
+    debug_assert(gc > 0 && !cmdtest::wait_until(w, 2500, fn() -> Bool { fs_exists(w, mark) }), "the grandchild outlived run and wrote its mark")
+    // --foreground: the command shares relman's group, which nothing kills
+    // (cmdtest is told not to either), so the grandchild writes its mark.
+    let pidf2 = d.join("gc2.pid")
+    let mark2 = d.join("leaked2")
+    let r2 = relman(w, d).kill_group_on_reap(false).args(["run", "--foreground", "--"]).args(leak_probe(pidf2, mark2)).background(w)
+    r2.wait_for_line(w, "ready")
+    debug_assert(cmdtest::wait_until(w, 5000, fn() -> Bool { fs_exists(w, pidf2) }), "the foreground grandchild started")
+    r2.signal(w, proc::SIGTERM)
+    r2.wait(w).assert_code(143)
+    debug_assert(cmdtest::wait_until(w, 5000, fn() -> Bool { fs_exists(w, mark2) }), "--foreground: the grandchild was killed, but nothing should reach it")
+    // (the grandchild ends by itself: writing the mark is its last step)
+  })
+}
+
+test "Ctrl-C to run: passed on as INT, 130, scratch removed" (w : World) {
+  cmdtest::with_temp_dir(w, "int-run", fn(d : cmdtest::TempDir) -> Unit {
+    // (the command reports the INT it got and exits 130, as a shell does)
+    let r = relman(w, d).args(["run", "--", "sh", "-c", "trap 'echo got INT; exit 130' INT; echo \"$RELMAN_SCRATCH\"; while :; do sleep 1; done"]).background(w)
+    let scratch = r.wait_for_line(w, "relman-run-")
+    r.signal(w, proc::SIGINT)
+    let o = r.wait(w).assert_code(130).assert_stdout_contains("got INT")
+    let _ = o
+    debug_assert(!fs_exists(w, scratch), "scratch directory removed")
+  })
+}
+
+test "Ctrl-C during get: 130, no partial file left" (w : World) {
+  cmdtest::with_temp_dir(w, "int-get", fn(d : cmdtest::TempDir) -> Unit {
+    with_server(w, blob(), fn(base : String) -> Unit {
+      let out = d.join("dl/out.bin")
+      debug_assert(fs_mkdir_p(w, d.join("dl")), "mkdir")
+      let r = relman(w, d).args(["get", base + "/drip", "-o", out]).background(w)
+      // (the download has begun once its temporary file is there)
+      let started = cmdtest::wait_until(w, 10000, fn() -> Bool { fs_list_dir(w, d.join("dl")).length() > 0 })
+      debug_assert(started, "a temporary file appeared")
+      r.signal(w, proc::SIGINT)
+      r.wait(w).assert_code(130)
+      debug_assert(fs_list_dir(w, d.join("dl")).length() == 0, "nothing left in the directory: " + fs_list_dir(w, d.join("dl")).join(", "))
+    })
+  })
+}
+
+// ------------------------------------------------------------------ bg
+
+test "bg start, status, stop" (w : World) {
+  cmdtest::with_temp_dir(w, "bg", fn(d : cmdtest::TempDir) -> Unit {
+    let s = relman(w, d).args(["--json", "bg", "start", "svc", "--", "sh", "-c", "echo up; exec sleep 60"]).output(w).assert_success()
+    debug_assert(field(s.stdout_text(), "pid").length() > 2, s.stdout_text())
+    relman(w, d).args(["bg", "status", "svc"]).output(w).assert_success().assert_stdout_contains("is running")
+    json_err(relman(w, d).args(["--json", "bg", "start", "svc", "--", "true"]).output(w).assert_code(1), "already_running")
+    relman(w, d).args(["bg", "stop", "svc", "--grace", "500"]).output(w).assert_success().assert_stdout_contains("stopped svc")
+    relman(w, d).args(["bg", "status", "svc"]).output(w).assert_code(3).assert_stdout_eq("svc is not running\n")
+    debug_assert(wait_for_line(w, d.join("root/logs/svc.log")) == "up", "bg log")
+  })
+}
+
+test "a pid file that cannot be parsed is an error, not 'not running'" (w : World) {
+  cmdtest::with_temp_dir(w, "unreadable", fn(d : cmdtest::TempDir) -> Unit {
+    // A corrupt pid record: bg start refuses rather than start a second copy.
+    fs_mkdir_p(w, d.join("root/run"))
+    d.write(w, "root/run/svc.pid", "not a pid record\n")
+    json_err(relman(w, d).args(["--json", "bg", "start", "svc", "--", "sh", "-c", "echo started >> '" + d.join("started") + "'"]).output(w).assert_code(1), "invalid_data")
+    json_err(relman(w, d).args(["--json", "bg", "status", "svc"]).output(w).assert_code(1), "invalid_data")
+    debug_assert(!fs_exists(w, d.join("started")), "bg start ran the command despite the pid file")
+  })
+}
+
+test "eight concurrent bg starts of one name: exactly one runs" (w : World) {
+  cmdtest::with_temp_dir(w, "bg-par", fn(d : cmdtest::TempDir) -> Unit {
+    let kids : Array[cmdtest::Running] = []
+    let mut i = 0
+    while i < 8 {
+      kids.push(relman(w, d).args(["bg", "start", "one", "--", "sleep", "30"]).background(w))
+      i = i + 1
+    }
+    let mut started = 0
+    let mut refused = 0
+    for r in kids {
+      let out = r.wait(w)
+      if out.code == 0 {
+        started = started + 1
+      } else if out.stderr_text().contains("already running") {
+        refused = refused + 1
+      }
+    }
+    debug_assert(started == 1 && refused == 7, "started " + started.to_string() + ", refused " + refused.to_string())
+    relman(w, d).args(["bg", "stop", "one", "--grace", "200"]).output(w).assert_success().assert_stdout_contains("stopped one")
+  })
+}
+
+// ------------------------------------------------------------------ config
+
+test "config set, get, list, unset" (w : World) {
+  cmdtest::with_temp_dir(w, "config", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).args(["config", "set", "server_url", "https://example.test"]).output(w).assert_success()
+    relman(w, d).args(["config", "set", "retries", "3"]).output(w).assert_success()
+    relman(w, d).args(["config", "get", "server_url"]).output(w).assert_success().assert_stdout_eq("https://example.test\n")
+    relman(w, d).args(["--json", "config", "list"]).output(w).assert_stdout_eq("{\"retries\":\"3\",\"server_url\":\"https://example.test\"}\n")
+    cmdtest::assert_snapshot(w, "config-file", fs_read(w, d.join("config.toml")).unwrap_or(""), [])
+    relman(w, d).args(["config", "unset", "server_url"]).output(w).assert_success()
+    json_err(relman(w, d).args(["--json", "config", "get", "server_url"]).output(w).assert_code(1), "not_found")
+  })
+}
+
+test "config: an unset of a key that is not set, or a set over a config that cannot be parsed, fails and changes nothing" (w : World) {
+  cmdtest::with_temp_dir(w, "config-unset", fn(d : cmdtest::TempDir) -> Unit {
+    // No config yet: no directory, lock or file appears.
+    let cfg = d.join("sub/config.toml")
+    json_err(relman(w, d).env("RELMAN_CONFIG", cfg).args(["--json", "config", "unset", "nope"]).output(w).assert_code(1).assert_stdout_eq(""), "not_found")
+    debug_assert(!fs_exists(w, d.join("sub")), "unset of a missing key created " + listing(w, d.join("sub")))
+    // A config file: left byte for byte, and no lock file beside it.
+    relman(w, d).env("RELMAN_CONFIG", cfg).args(["config", "set", "a", "1"]).output(w).assert_success()
+    debug_assert(fs::remove_file(w, cfg + ".lock").is_ok(), "remove the lock file set left")
+    let before = tree(w, d.join("sub"))
+    relman(w, d).env("RELMAN_CONFIG", cfg).args(["config", "unset", "nope"]).output(w).assert_code(1).assert_stdout_eq("")
+    debug_assert(tree(w, d.join("sub")) == before, "unset of a missing key changed " + before + " -> " + tree(w, d.join("sub")))
+    // A config that cannot be parsed: set fails before anything is created.
+    let bad = d.join("bad/config.toml")
+    debug_assert(fs_mkdir_p(w, d.join("bad")) && fs_write(w, bad, "a = [\n").is_ok(), "write a broken config")
+    relman(w, d).env("RELMAN_CONFIG", bad).args(["config", "set", "b", "2"]).output(w).assert_code(1).assert_stdout_eq("")
+    debug_assert(tree(w, d.join("bad")) == "config.toml=a = [\n ", "a set over a broken config changed " + tree(w, d.join("bad")))
+  })
+}
+
+test "waiting for a lock: said on stderr in text, nothing with --json" (w : World) {
+  cmdtest::with_temp_dir(w, "lock-wait", fn(d : cmdtest::TempDir) -> Unit {
+    // This test holds the config's lock; each command waits for it until
+    // its 2 s deadline kills it. The text run shows that it got to the
+    // lock (the premise); the --json run must not have written anything.
+    let lockf = match fs::open(w, d.join("config.toml.lock"), fs::OpenOptions::{ ..fs::open_options(), write: true, create: true }) {
+      Ok(f) => f
+      Err(e) => panic("lock file: " + e.message)
+    }
+    debug_assert(fs::lock(w, lockf).is_ok(), "take the lock")
+    let text = relman(w, d).args(["config", "set", "a", "1"]).timeout_ms(2000).output(w)
+    debug_assert(text.timed_out && text.stderr_text().contains("relman: waiting for "), "text: waited and said so: " + text.stderr_text())
+    let js = relman(w, d).args(["--json", "config", "set", "a", "1"]).timeout_ms(2000).output(w)
+    debug_assert(js.timed_out && js.stderr_text() == "", "--json: waited and said nothing: " + js.stderr_text())
+    let _ = fs::unlock(w, lockf)
+    let _ = fs::close(w, lockf)
+  })
+}
+
+test "config set refuses a file it could not write back unchanged, and leaves it as it is" (w : World) {
+  cmdtest::with_temp_dir(w, "config-form", fn(d : cmdtest::TempDir) -> Unit {
+    // Comments, number and string forms, inline tables, spacing: a rewrite would
+    // change keys the edit does not touch, so the edit is refused.
+    let texts = [
+      "# settings\nroot = \"/srv\"\n",
+      "retries = 1_000\n",
+      "mask = 0x10\n",
+      "note = \"\"\"\ntwo\nlines\"\"\"\n",
+      "[server]\ninline = { a = \"b\" }\n",
+      "\"a.b\" = \"keep\"\n\n[a]\nb = \"keep\"\n",
+      "a.b = \"1\"\n",
+      "retries = 3\n",
+      "[a.empty]\n",
+      "root = \"/srv\"   # where\n",
+      " \t\n\n",
+    ]
+    let mut i = 0
+    for text in texts {
+      let f = d.write(w, "c" + i.to_string() + ".toml", text)
+      json_err(relman(w, d).env("RELMAN_CONFIG", f).args(["--json", "config", "set", "server_url", "https://x.test"]).output(w).assert_code(1).assert_stdout_eq(""), "config")
+      relman(w, d).env("RELMAN_CONFIG", f).args(["config", "unset", "root"]).output(w).assert_code(1)
+      debug_assert(fs_read(w, f).unwrap_or("") == text, "changed: " + text + " -> " + fs_read(w, f).unwrap_or(""))
+      i = i + 1
+    }
+    // What it is asked to write is checked too: a value that is not UTF-8
+    // (argv can carry any bytes) is refused, the file stays readable.
+    let k = d.write(w, "keep.toml", "keep = \"before\"\n")
+    cmdtest::cmd("sh")
+    .args(["-c", "RELMAN_CONFIG=\"$1\" \"$0\" --json config set other \"$(printf '\\377')\" 2> \"$2\"; echo $? > \"$3\"", cmdtest::test_bin_path(w), k, d.join("bad.err"), d.join("bad.code")])
+    .timeout_ms(20000)
+    .output(w)
+    .assert_code(0)
+    debug_assert(fs_read(w, d.join("bad.code")).unwrap_or("?").trim() == "1", "invalid UTF-8 value: exit " + fs_read(w, d.join("bad.code")).unwrap_or("?"))
+    debug_assert(fs_read(w, k).unwrap_or("") == "keep = \"before\"\n", "invalid UTF-8 value changed the file: " + fs_read(w, k).unwrap_or(""))
+    relman(w, d).env("RELMAN_CONFIG", k).args(["config", "get", "keep"]).output(w).assert_success().assert_stdout_eq("before\n")
+    // What relman writes, it changes again, every other byte kept.
+    let f = d.join("own.toml")
+    relman(w, d).env("RELMAN_CONFIG", f).args(["config", "set", "a", "x1"]).output(w).assert_success()
+    relman(w, d).env("RELMAN_CONFIG", f).args(["config", "set", "server_url", "https://x.test"]).output(w).assert_success()
+    let before = fs_read(w, f).unwrap_or("")
+    relman(w, d).env("RELMAN_CONFIG", f).args(["config", "set", "a", "x2"]).output(w).assert_success()
+    debug_assert(before.contains("a = \"x1\"") && fs_read(w, f).unwrap_or("") == before.replace("a = \"x1\"", "a = \"x2\""), "only a changed: " + before + " -> " + fs_read(w, f).unwrap_or(""))
+  })
+}
+
+test "eight concurrent config writers lose nothing" (w : World) {
+  cmdtest::with_temp_dir(w, "config-par", fn(d : cmdtest::TempDir) -> Unit {
+    let kids : Array[cmdtest::Running] = []
+    let mut i = 0
+    while i < 8 {
+      kids.push(relman(w, d).args(["config", "set", "par_k" + i.to_string(), i.to_string()]).background(w))
+      i = i + 1
+    }
+    for r in kids {
+      r.wait(w).assert_success()
+    }
+    let all = relman(w, d).args(["config", "list"]).output(w).assert_success().stdout_text()
+    let mut j = 0
+    while j < 8 {
+      debug_assert(all.contains("par_k" + j.to_string() + " = " + j.to_string() + "\n"), "k" + j.to_string() + " kept: " + all)
+      j = j + 1
+    }
+  })
+}
+
+// ------------------------------------------------------------------ ls
+
+test "ls as JSON and as a table" (w : World) {
+  cmdtest::with_temp_dir(w, "ls", fn(d : cmdtest::TempDir) -> Unit {
+    debug_assert(fs_mkdir_p(w, d.join("tree/sub/目录")), "mkdir")
+    d.write(w, "tree/sub/目录/f.txt", "12345")
+    let o = relman(w, d).args(["--json", "ls", d.join("tree")]).output(w).assert_success()
+    match json::parse(o.stdout_text()) {
+      Ok(v) =>
+      match json::as_arr(v) {
+        Some(items) => {
+          debug_assert(items.length() == 3, o.stdout_text())
+          debug_assert(json::stringify(json::obj_get(items[2], "size").unwrap_or(json::JsonValue::JNull)) == "5", o.stdout_text())
+        }
+        None => debug_assert(false, "an array: " + o.stdout_text())
+      }
+      Err(e) => debug_assert(false, e)
+    }
+    relman(w, d).args(["ls", d.join("tree")]).output(w).assert_success().assert_snapshot(w, "ls-table", [cmdtest::Redaction::Literal(d.path, "[tmp]"), cmdtest::Redaction::Pattern("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(Z|[+-][0-9]{2}:[0-9]{2})", "[mtime]"), cmdtest::Redaction::Pattern("0[0-7]{3}  ", "[mode]  ")])
+  })
+}
+
+// ------------------------------------------------------------------ CLI conventions
+// (exit codes, stdout / stderr, color and progress, flag > environment > config)
+
+test "exit codes: 0 done, 1 failed, 2 usage" (w : World) {
+  cmdtest::with_temp_dir(w, "codes", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).arg("--version").output(w).assert_code(0)
+    relman(w, d).args(["config", "get", "no_such_key"]).output(w).assert_code(1)
+    relman(w, d).args(["config", "get", "no_such_key"]).output(w).assert_code(1)
+    relman(w, d).arg("frob").output(w).assert_code(2)
+    relman(w, d).arg("get").output(w).assert_code(2)
+    relman(w, d).args(["run", "--timeout", "x", "--", "true"]).output(w).assert_code(2)
+  })
+}
+
+test "results on stdout, diagnostics on stderr" (w : World) {
+  cmdtest::with_temp_dir(w, "streams", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).args(["config", "set", "a_b", "1"]).output(w).assert_success().assert_stdout_eq("a_b = 1\n").assert_stderr_eq("")
+    relman(w, d).args(["config", "get", "a_b"]).output(w).assert_success().assert_stdout_eq("1\n").assert_stderr_eq("")
+    relman(w, d).args(["config", "get", "a_c"]).output(w).assert_code(1).assert_stdout_eq("").assert_stderr_contains("relman: ")
+    // `--json` keeps the split: the result object on stdout, the error object on stderr.
+    relman(w, d).args(["--json", "config", "get", "a_b"]).output(w).assert_success().assert_stderr_eq("").assert_stdout_contains("\"value\":\"1\"")
+    let o = relman(w, d).args(["--json", "config", "get", "a_c"]).output(w).assert_code(1).assert_stdout_eq("")
+    debug_assert(field(o.stderr_text(), "kind") == "\"not_found\"", "JSON error on stderr: " + o.stderr_text())
+    // Usage errors too: nothing on stdout.
+    relman(w, d).arg("frob").output(w).assert_code(2).assert_stdout_eq("")
+  })
+}
+
+test "color: never into a pipe unless forced, NO_COLOR wins" (w : World) {
+  cmdtest::with_temp_dir(w, "color-pipe", fn(d : cmdtest::TempDir) -> Unit {
+    let plain = relman(w, d).args(["config", "get", "no_such_key"]).env("TERM", "xterm-256color").env_remove("CLICOLOR_FORCE").output(w)
+    debug_assert(!plain.stderr_text().contains("\x1b["), "no escape codes into a pipe: " + plain.stderr_text())
+    relman(w, d).args(["config", "get", "no_such_key"]).env("CLICOLOR_FORCE", "1").output(w).assert_code(1).assert_stderr_contains("\x1b[31mrelman:")
+    let off = relman(w, d).args(["config", "get", "no_such_key"]).env("CLICOLOR_FORCE", "1").env("NO_COLOR", "1").output(w)
+    debug_assert(!off.stderr_text().contains("\x1b["), "NO_COLOR beats CLICOLOR_FORCE: " + off.stderr_text())
+  })
+}
+
+/// Runs relman under a pseudo-terminal for at most `limit_ms`, typing
+/// `answer` once a `?` appears; returns what it printed and its exit code
+/// (`-1` when it had to be killed at the limit).
+fn on_tty(w : World, d : cmdtest::TempDir, args : Array[String], env : Array[(String, String)], answer? : String, limit_ms? : Int) -> (String, Int) {
+  let set : Map[String, String] = Map::new()
+  set.set("RELMAN_ROOT", d.join("root"))
+  set.set("RELMAN_CONFIG", d.join("config.toml"))
+  set.set("TERM", "xterm-256color")
+  for kv in env {
+    set.set(kv.0, kv.1)
+  }
+  let unset : Array[String] = []
+  // (`CI` and `FORCE_COLOR` change the color level too: `CI=1` alone turns
+  // color off on a terminal, as supports-color does)
+  for k in ["NO_COLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "CI"] {
+    if !set.contains(k) {
+      unset.push(k)
+    }
+  }
+  let argv = [cmdtest::test_bin_path(w)]
+  argv.extend(args)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), env_set: set, env_unset: unset }
+  let pty = match proc::pty_spawn(w, argv, 100, 30, opts) {
+    Ok(p) => p
+    Err(e) => {
+      debug_assert(false, "pty_spawn: " + e.to_string())
+      return ("", -1)
+    }
+  }
+  let sb = StringBuilder()
+  let mut typed = false
+  let deadline = proc::deadline_after(w, limit_ms.unwrap_or(10000))
+  while proc::monotonic_ms(w) < deadline {
+    match answer {
+      Some(a) => if !typed && sb.to_string().contains("?") {
+        typed = true
+        let _ = proc::pty_write_str(w, pty, a)
+      }
+      None => ()
+    }
+    match proc::pty_read_timeout(w, pty, 65536, 200) {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Timeout) => ()
+      _ => break
+    }
+  }
+  // A bounded wait: still running at the limit, its tree is killed and the
+  // row fails on the -1, instead of holding up the test binary.
+  let mut code = -1
+  let stop = proc::deadline_after(w, 5000)
+  while proc::monotonic_ms(w) < stop {
+    match proc::pty_try_wait(w, pty) {
+      Ok(Some(proc::ExitStatus::Exited(c))) => {
+        code = c
+        break
+      }
+      Ok(Some(_)) | Err(_) => break
+      Ok(None) => match proc::pty_read_timeout(w, pty, 65536, 50) {
+        Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+        _ => ()
+      }
+    }
+  }
+  if code == -1 {
+    let _ = proc::pty_kill_tree(w, pty)
+    let _ = proc::pty_wait(w, pty)
+  }
+  proc::pty_close(w, pty)
+  (sb.to_string(), code)
+}
+
+test "run --foreground reads the terminal; the default mode cannot" (w : World) {
+  cmdtest::with_temp_dir(w, "fg-tty", fn(d : cmdtest::TempDir) -> Unit {
+    let ask = "printf 'name? '; read x; echo \"got $x\""
+    let (fg, c1) = on_tty(w, d, ["run", "--foreground", "--", "sh", "-c", ask], [], answer="pion\n")
+    debug_assert(c1 == 0 && fg.contains("got pion"), "--foreground: exit " + c1.to_string() + ", " + fg)
+    // Its own process group is not the terminal's foreground group: the read
+    // stops it (SIGTTIN) and the answer never arrives. Once relman and the
+    // terminal are gone, the stopped command's process group is orphaned and
+    // the system ends it (SIGHUP, then SIGCONT); the test only checks that it
+    // did, by its recorded pid, and never signals it.
+    let pidf = d.join("bg.pid")
+    let (bg, c2) = on_tty(w, d, ["run", "--", "sh", "-c", "echo $$ > '" + pidf + "'; " + ask], [], answer="pion\n", limit_ms=2000)
+    debug_assert(!bg.contains("got pion"), "default mode read the terminal: " + bg + " (exit " + c2.to_string() + ")")
+    let pid = fs_read(w, pidf).unwrap_or("").trim().to_int().unwrap_or(0)
+    debug_assert(pid > 0, "the default-mode command started")
+    debug_assert(cmdtest::wait_until(w, 10000, fn() -> Bool { !proc::pid_alive(w, pid) }), "the stopped default-mode command " + pid.to_string() + " did not end once its terminal was gone")
+  })
+}
+
+test "color on a terminal follows NO_COLOR and TERM=dumb" (w : World) {
+  cmdtest::with_temp_dir(w, "color-tty", fn(d : cmdtest::TempDir) -> Unit {
+    let (on, c1) = on_tty(w, d, ["config", "get", "no_such_key"], [])
+    debug_assert(c1 == 1 && on.contains("\x1b[31mrelman:"), "red prefix on a terminal: " + on)
+    let (no_color, c2) = on_tty(w, d, ["config", "get", "no_such_key"], [("NO_COLOR", "1")])
+    debug_assert(c2 == 1 && no_color.contains("relman: ") && !no_color.contains("\x1b["), "NO_COLOR: " + no_color)
+    let (dumb, c3) = on_tty(w, d, ["config", "get", "no_such_key"], [("TERM", "dumb")])
+    debug_assert(c3 == 1 && dumb.contains("relman: ") && !dumb.contains("\x1b["), "TERM=dumb: " + dumb)
+  })
+}
+
+test "progress only on a terminal that is not dumb" (w : World) {
+  cmdtest::with_temp_dir(w, "progress", fn(d : cmdtest::TempDir) -> Unit {
+    with_server(w, blob(), fn(base : String) -> Unit {
+      // (a progress line is a byte count after a bare `\r`; the final
+      // `saved ... (292.9 KiB, ...)` line has the only other "KiB")
+      let kib = fn(s : String) -> Int { s.split("KiB").length() - 1 }
+      let (tty, c1) = on_tty(w, d, ["get", base + "/blob", "-o", d.join("a.bin")], [])
+      debug_assert(c1 == 0 && kib(tty) >= 2, "progress drawn on a terminal: " + tty)
+      let (dumb, c2) = on_tty(w, d, ["get", base + "/blob", "-o", d.join("b.bin")], [("TERM", "dumb")])
+      debug_assert(c2 == 0 && kib(dumb) == 1, "no progress with TERM=dumb: " + dumb)
+      let piped = relman(w, d).args(["get", base + "/blob", "-o", d.join("c.bin")]).output(w).assert_success()
+      debug_assert(kib(piped.stderr_text()) == 0, "no progress into a pipe: " + piped.stderr_text())
+    })
+  })
+}
+
+test "--root beats RELMAN_ROOT beats root in the config file" (w : World) {
+  cmdtest::with_temp_dir(w, "precedence", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).args(["config", "set", "root", d.join("cfg")]).output(w).assert_success()
+    // Where `bg start` records its pid shows which root it used.
+    let used = fn(c : cmdtest::Cmd) -> String {
+      c.args(["bg", "start", "p", "--", "sleep", "30"]).output(w).assert_success()
+      let mut at = ""
+      for r in ["arg", "env", "cfg"] {
+        if fs_exists(w, d.join(r + "/run/p.pid")) {
+          at = r
+        }
+      }
+      relman(w, d).args(["--root", d.join(at), "bg", "stop", "p", "--grace", "0"]).output(w).assert_success()
+      at
+    }
+    debug_assert(used(relman(w, d).env("RELMAN_ROOT", d.join("env")).args(["--root", d.join("arg")])) == "arg", "the flag wins")
+    debug_assert(used(relman(w, d).env("RELMAN_ROOT", d.join("env"))) == "env", "then the environment")
+    debug_assert(used(relman(w, d).env_remove("RELMAN_ROOT")) == "cfg", "then the config file")
+  })
+}

@@ -99,6 +99,19 @@ fn remove(path : String) -> Unit {
   let _ = c_t_remove(path.as_cstr())
 }
 
+/// A small file's text, read by `cat` (`""` when it cannot be read): what a
+/// child wrote for a handshake, read without the call under test.
+fn read_small(path : String) -> String {
+  if win() || !exists(path) {
+    return ""
+  }
+  // (bounded: no test waits without a deadline)
+  match output_impl(["cat", path], spawn_options(), OutputOptions::{ ..output_options(), timeout_ms: 5000 }) {
+    Ok(o) => o.stdout.to_string()
+    Err(_) => ""
+  }
+}
+
 fn get_env(key : String) -> Option[String] {
   let p = c_t_getenv(key.as_cstr())
   if ptr_is_null(p) {
@@ -139,8 +152,20 @@ fn sh(script : String) -> Array[String] {
 
 /// A shell loop that sleeps for at most 60 s: what a test leaves behind by
 /// mistake ends on its own (no `'` inside, so it fits in a quoted script).
+/// Ticks of 0.1 s, so a trapped signal is handled within 0.1 s.
 fn hold() -> String {
-  "i=0; while [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done"
+  "i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
+}
+
+/// The rest of a grandchild's life, as one process: it holds what the
+/// grandchild holds (its stdout), keeps the signals it ignores (`exec`
+/// keeps ignored dispositions), and ends on its own when `stop` appears in
+/// its working directory, or after 60 s. One process, so a SIGKILL to its
+/// group releases the pipe at once. The tests never signal it by pid: where
+/// it is to survive, they write `stop` and wait for it to go. (Fits in a
+/// single-quoted script: no `'`, and `\$` for perl's own `$`.)
+fn holder() -> String {
+  "exec perl -e \"\\$n = 0; while (! -e q(stop) && \\$n < 600) { select(undef, undef, undef, 0.1); \\$n++ }\""
 }
 
 /// Waits until file `f` (a fixed name relative to the script's working
@@ -468,7 +493,7 @@ test "child_terminate: the process group is killed once the child exits, whateve
   // A grandchild that ignores TERM, prints its pid and holds the child's
   // stdout: `( ... ) &` forks it in bash and dash alike (no exec of the last
   // command), so every POSIX shell gives the same tree.
-  let gc = "(trap '' TERM; exec /bin/sh -c 'echo $$; " + hold() + "') & "
+  let gc = "(trap '' TERM; exec /bin/sh -c 'echo $$; " + holder() + "') & "
   // (row, the child's own last word, new process group, before child_terminate, grace,
   //  expected status, grandchild killed)
   let rows : Array[(String, String, Bool, String, Int, String, Bool)] = [
@@ -480,7 +505,8 @@ test "child_terminate: the process group is killed once the child exits, whateve
     ("inherit mode (no process group): the PID only", "wait", false, "", 2000, "signaled 15", false),
   ]
   for r in rows {
-    let opts = SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, new_process_group: r.2 }
+    let dir = tmp_dir("kterm")
+    let opts = SpawnOptions::{ ..quiet(), cwd: dir, stdout: Stdio::Pipe, new_process_group: r.2 }
     let c = must(start_impl(["/bin/sh", "-c", gc + r.1], opts), r.0)
     let pid = first_line_pid(c.handle)
     check(pid > 0, r.0 + ": grandchild pid")
@@ -502,10 +528,12 @@ test "child_terminate: the process group is killed once the child exits, whateve
     check(closed == r.6, r.0 + ": grandchild " + (if closed { "gone" } else { "still running" }))
     if !r.6 {
       check(pid_alive_impl(pid), r.0 + ": grandchild alive")
-      let _ = pid_signal_impl(pid, SIGKILL)
-      check(stdout_closes(c.handle, 5000), r.0 + ": grandchild gone after the test's own SIGKILL")
+      write_file(dir + "/stop", Bytes::new(0), 420)
+      check(stdout_closes(c.handle, 5000), r.0 + ": grandchild gone after `stop`")
     }
     c_proc_close(c.handle)
+    remove(dir + "/stop")
+    remove(dir)
   }
 }
 
@@ -560,7 +588,7 @@ test "kill_group_on_reap: what the child leaves in its group is killed when it i
   }
   // A grandchild that ignores TERM, prints its pid and stays in the child's
   // process group after the child exits 3 (see the child_terminate table).
-  let gc = "(trap '' TERM; exec /bin/sh -c 'echo $$; " + hold() + "') & exit 3"
+  let gc = "(trap '' TERM; exec /bin/sh -c 'echo $$; " + holder() + "') & exit 3"
   // (row, kill_group_on_reap, how the child is reaped, expected status, grandchild killed)
   let rows : Array[(String, Bool, String, String, Bool)] = [
     ("child_wait", true, "wait", "exited 3", true),
@@ -572,7 +600,8 @@ test "kill_group_on_reap: what the child leaves in its group is killed when it i
     ("reaped by someone else: nothing is sent", true, "elsewhere", "error", false),
   ]
   for r in rows {
-    let opts = SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, new_process_group: true, kill_group_on_reap: r.1 }
+    let dir = tmp_dir("kreap")
+    let opts = SpawnOptions::{ ..quiet(), cwd: dir, stdout: Stdio::Pipe, new_process_group: true, kill_group_on_reap: r.1 }
     let c = must(start_impl(["/bin/sh", "-c", gc], opts), r.0)
     let pid = first_line_pid(c.handle)
     check(pid > 0, r.0 + ": grandchild pid")
@@ -606,12 +635,14 @@ test "kill_group_on_reap: what the child leaves in its group is killed when it i
       check(gone_within(pid, 5000), r.0 + ": grandchild " + pid.to_string() + " killed")
     } else {
       check(pid_alive_impl(pid), r.0 + ": grandchild alive")
-      let _ = pid_signal_impl(pid, SIGKILL)
-      check(gone_within(pid, 5000), r.0 + ": grandchild gone after the test's own SIGKILL")
+      write_file(dir + "/stop", Bytes::new(0), 420)
+      check(gone_within(pid, 5000), r.0 + ": grandchild gone after `stop`")
     }
     if r.2 != "close" {
       c_proc_close(c.handle)
     }
+    remove(dir + "/stop")
+    remove(dir)
   }
 }
 
@@ -636,16 +667,25 @@ test "kill_group_on_reap: a grandchild holding stdout does not hold the wait" {
     }
     return
   }
-  // The child prints its background grandchild's pid and exits at once; the
-  // grandchild (sleep) keeps the child's stdout open for 30 s. On: the call
-  // ends without a timeout before a deadline the sleep outlives (20 s), so
-  // it returned because the child exited. Off: timed out at 1 s. After a
-  // timeout the two entries differ in who cleans up: `output` ends the
-  // child's whole group itself before it returns (kill_group_on_reap off
-  // only turns off the kill at the reap), so its holder must end soon after;
-  // `child_communicate` leaves the child and its group to the caller, so
-  // the holder is still alive when it returns.
-  let script = "sleep 30 & echo $!; echo gc=$! >&2"
+  // The child starts a grandchild (sleep) that keeps its stdout open for
+  // 30 s, records the grandchild's pid in `gc.pid`, writes `done` and exits;
+  // both files are in the row's own directory, the child's working
+  // directory. On: the call ends without a timeout before a deadline the
+  // sleep outlives (20 s), so it returned because the child exited. Off:
+  // timed out at a short deadline. After a timeout the two entries differ
+  // in who cleans up: `output` ends the child's whole group itself before it
+  // returns (kill_group_on_reap off only turns off the kill at the reap), so
+  // its holder must end soon after; `child_communicate` leaves the child and
+  // its group to the caller, so the holder is still alive when it returns.
+  //
+  // The premise of an off row, the child exited and the sleep holds stdout
+  // before the deadline, is read from those files, never from what the call
+  // returned. `communicate`: established before the call (the files are
+  // there and the child has exited), so the call runs once. `output` starts
+  // the child itself: if `done` is not there afterwards (the deadline came
+  // first and the group was killed), the row runs again in a new directory
+  // with a longer deadline; once it is there, the result decides.
+  let script = "perl -e \"\\$n = 0; while (! -e q(stop) && \\$n < 300) { select(undef, undef, undef, 0.1); \\$n++ }\" & echo $! > gc.pid; echo > done; exit 0"
   // (row, kill_group_on_reap, entry)
   let rows : Array[(String, Bool, String)] = [
     ("output, on: returns once the child exits", true, "output"),
@@ -654,57 +694,76 @@ test "kill_group_on_reap: a grandchild holding stdout does not hold the wait" {
     ("child_communicate, off: timed out at the deadline", false, "communicate"),
   ]
   for r in rows {
-    let deadline = if r.1 { 20000 } else { 1000 }
-    let mut out = ""
+    let deadlines = if r.1 { [20000] } else if r.2 == "output" { [300, 3000, 10000] } else { [300] }
     let mut result = ""
+    let mut pid = 0
     let mut alive_at_return = false
-    if r.2 == "output" {
-      let opts = SpawnOptions::{ ..spawn_options(), new_process_group: true, kill_group_on_reap: r.1 }
-      let oo = OutputOptions::{ ..output_options(), timeout_ms: deadline }
-      match output_impl(["/bin/sh", "-c", script], opts, oo) {
-        Ok(o) => {
-          out = o.stdout.to_string()
-          result = st_str(o.status)
+    let mut premise = false
+    let mut ended = false
+    for deadline in deadlines {
+      let dir = tmp_dir("khold")
+      result = ""
+      alive_at_return = false
+      if r.2 == "output" {
+        let opts = SpawnOptions::{ ..spawn_options(), cwd: dir, new_process_group: true, kill_group_on_reap: r.1 }
+        let oo = OutputOptions::{ ..output_options(), timeout_ms: deadline }
+        result = match output_impl(["/bin/sh", "-c", script], opts, oo) {
+          Ok(o) => st_str(o.status)
+          Err(e) => "error " + ioerr::kind_name(e.kind)
         }
-        Err(e) => {
-          result = "error " + ioerr::kind_name(e.kind)
-          // The timeout error carries stderr's tail, with the pid.
-          let at = e.message.index_of("gc=")
-          out = if at >= 0 { e.message.slice(at + 3, e.message.length()).trim().split("\n")[0].trim() } else { "" }
+      } else {
+        let opts = SpawnOptions::{ ..quiet(), cwd: dir, stdout: Stdio::Pipe, new_process_group: true, kill_group_on_reap: r.1 }
+        let c = must(start_impl(["/bin/sh", "-c", script], opts), r.0)
+        if !r.1 {
+          // The premise first: the files are there and the child has exited
+          // (not reaped: waiting without reaping does not trigger the kill).
+          let until = now_ms() + 10000L
+          while !exists(dir + "/done") && now_ms() < until {
+            nap(10)
+          }
+          check(exists(dir + "/done") && must(wait_exit_noreap(c.handle, 10000), r.0 + ": exit") == NOREAP_EXITED, r.0 + ": premise: the child exited")
         }
-      }
-    } else {
-      let opts = SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, new_process_group: true, kill_group_on_reap: r.1 }
-      let c = must(start_impl(["/bin/sh", "-c", script], opts), r.0)
-      match communicate_raw(c.handle, Bytes::new(0), deadline, -1L) {
-        Ok((comm, _, _)) => {
-          out = comm.stdout.to_string()
-          result = if comm.timed_out { "timed out" } else { "done" }
+        match communicate_raw(c.handle, Bytes::new(0), deadline, -1L) {
+          Ok((comm, _, _)) => result = if comm.timed_out { "timed out" } else { "done" }
+          Err(e) => result = "error " + e.message
         }
-        Err(e) => result = "error " + e.message
+        pid = read_small(dir + "/gc.pid").trim().to_int().unwrap_or(0)
+        alive_at_return = pid > 0 && pid_alive_impl(pid)
+        if !r.1 {
+          let _ = signal_tree_sig_impl(c.handle, SIGKILL)
+        }
+        let _ = wait_timeout_impl(c.handle, 5000)
+        c_proc_close(c.handle)
       }
-      let gc = out.trim().to_int().unwrap_or(0)
-      alive_at_return = gc > 0 && pid_alive_impl(gc)
-      if !r.1 {
-        let _ = signal_tree_sig_impl(c.handle, SIGKILL)
+      pid = read_small(dir + "/gc.pid").trim().to_int().unwrap_or(0)
+      premise = pid > 0 && exists(dir + "/done")
+      // Whether the grandchild ended by what the run did (output's or the
+      // reap's kill, or this test's kill through the child's handle) —
+      // checked before `stop`, which then ends one still there by itself.
+      ended = pid > 0 && gone_within(pid, 5000)
+      if pid > 0 && !ended {
+        write_file(dir + "/stop", Bytes::new(0), 420)
+        check(gone_within(pid, 5000), r.0 + ": the grandchild ended after `stop`")
       }
-      let _ = wait_timeout_impl(c.handle, 5000)
-      c_proc_close(c.handle)
+      remove(dir + "/stop")
+      remove(dir + "/gc.pid")
+      remove(dir + "/done")
+      remove(dir)
+      if premise || r.1 {
+        break
+      }
+      note(r.0 + ": the child had not exited within " + deadline.to_string() + " ms, again with a longer deadline")
     }
-    let pid = out.trim().to_int().unwrap_or(0)
-    check(pid > 0, r.0 + ": grandchild pid in " + out + " (" + result + ")")
+    check(premise && pid > 0, r.0 + ": premise (gc.pid and done) after " + result)
     if r.1 {
       check(result == "exited 0" || result == "done", r.0 + ": " + result + " (the deadline, 20 s, is shorter than the sleep)")
-      check(gone_within(pid, 5000), r.0 + ": grandchild " + pid.to_string() + " killed")
+      check(ended, r.0 + ": grandchild " + pid.to_string() + " killed")
     } else {
       check(result == "error timed_out" || result == "timed out", r.0 + ": " + result)
       if r.2 == "output" {
-        check(gone_within(pid, 5000), r.0 + ": the sleep holding stdout ended with output's own cleanup")
+        check(ended, r.0 + ": the process holding stdout ended with output's own cleanup")
       } else {
-        check(alive_at_return, r.0 + ": the sleep holding stdout was still alive when the call returned")
-      }
-      if pid > 0 && pid_alive_impl(pid) {
-        let _ = pid_signal_impl(pid, SIGKILL)
+        check(alive_at_return, r.0 + ": the process holding stdout was still alive when the call returned")
       }
     }
   }
@@ -715,8 +774,9 @@ test "kill_group_on_reap: TERM passed on, the child ends first, its TERM-ignorin
     note("SKIPPED: TERM forwarding row (POSIX signals)")
     return
   }
-  let gc = "(trap '' TERM; exec /bin/sh -c 'echo $$; " + hold() + "') & trap 'exit 143' TERM; " + hold()
-  let opts = SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, new_process_group: true, kill_group_on_reap: true }
+  let gc = "(trap '' TERM; exec /bin/sh -c 'echo $$; " + holder() + "') & trap 'exit 143' TERM; " + hold()
+  let dir = tmp_dir("kfwd")
+  let opts = SpawnOptions::{ ..quiet(), cwd: dir, stdout: Stdio::Pipe, new_process_group: true, kill_group_on_reap: true }
   let c = must(start_impl(["/bin/sh", "-c", gc], opts), "term row")
   let pid = first_line_pid(c.handle)
   check(pid > 0, "term row: grandchild pid")
@@ -729,6 +789,7 @@ test "kill_group_on_reap: TERM passed on, the child ends first, its TERM-ignorin
   check(st == "exited 143", "term row: the child's own status, got " + st)
   check(gone_within(pid, 5000), "term row: grandchild " + pid.to_string() + " killed when the child was reaped")
   c_proc_close(c.handle)
+  remove(dir)
 }
 
 test "kill_group_on_reap: a grandchild writing without pause does not put off the child's exit" {
@@ -808,51 +869,147 @@ fn field_int(fields : Array[String], i : Int, key : String) -> Int {
   if fields.length() > i && fields[i].starts_with(key) { fields[i].slice(key.length(), fields[i].length()).to_int().unwrap_or(0) } else { 0 }
 }
 
-test "kill_group_on_reap: a grandchild that left the group still holds output, which says the child exited" {
+/// A helper of bounded life (perl). First, still in the child's group (so
+/// a timeout before this point ends it with the group), it takes an
+/// exclusive lock on `alive`, which it holds until it exits however it
+/// exits, and writes its pid to `pid` (for messages only); then it calls
+/// setpgid(0, 0) itself — no shell job control, which dash without a
+/// terminal does not do — and writes its pid, its own process group and the
+/// child's to `rec`, then runs `rest` (perl). Files are written under
+/// another name and renamed, so a file that exists is complete. `$p` in
+/// `rest` is the child's pid. A helper is never signalled by the tests: it
+/// ends on its own (`rest` returns, or `stop` appears: `left_wait`).
+fn left_helper(rest : String) -> String {
+  "perl -e 'use Fcntl qw(:flock); open(my $a, \">\", \"alive\") or exit 1; flock($a, LOCK_EX) or exit 1; " +
+  "my $p = getppid(); open(my $q, \">\", \"pid.tmp\") or exit 1; print $q \"$$\\n\"; close($q) or exit 1; rename(\"pid.tmp\", \"pid\") or exit 1; " +
+  "my $c = getpgrp(); setpgrp(0, 0) or exit 1; open(my $f, \">\", \"rec.tmp\") or exit 1; " +
+  "print $f \"gc=$$ pgid=\" . getpgrp() . \" child=$c\\n\"; close($f) or exit 1; rename(\"rec.tmp\", \"rec\") or exit 1; " + rest + "'"
+}
+
+/// The `rest` of a helper that holds what it inherited until `stop`
+/// appears in its directory, for at most 60 s.
+fn left_hold() -> String {
+  "my $n = 0; while (!-e \"stop\" && $n < 600) { select(undef, undef, undef, 0.1); $n++ } exit 0"
+}
+
+/// After a run with `left_helper` in `dir`: asks the helper to stop
+/// (`stop`) and waits up to 10 s for its lock on `alive` to be free — free
+/// once it has exited, whatever ended it. Only `open` failing with ENOENT
+/// (no `alive` at all) means it never started. Then every file it may have
+/// written is removed, with the directory. A helper still holding the lock,
+/// or an `alive` that cannot be opened for any other reason (permissions,
+/// a symlink loop, I/O), fails the test with the helper's pid and the
+/// reason, and `stop` is left in place for it; it is never killed (it ends
+/// by itself within 60 s).
+fn left_wait(dir : String, what : String) -> Unit {
+  write_file(dir + "/stop", Bytes::new(0), 420)
+  let probe = "use Fcntl qw(:flock); open(my $a, \"<\", \"alive\") or do { exit 0 if $!{ENOENT}; print \"cannot open alive: $!\"; exit 2 }; for (1 .. 1000) { exit 0 if flock($a, LOCK_EX | LOCK_NB); select(undef, undef, undef, 0.01) } print \"still locked after 10 s\"; exit 1"
+  let (gone, why) = match output_impl(["perl", "-e", probe], SpawnOptions::{ ..spawn_options(), cwd: dir }, OutputOptions::{ ..output_options(), timeout_ms: 20000 }) {
+    Ok(o) => (st_str(o.status) == "exited 0", o.stdout.to_string())
+    Err(e) => (false, e.message)
+  }
+  check(gone, what + ": the helper (pid " + read_small(dir + "/pid").trim() + ") did not exit after `stop`: " + why)
+  if !gone {
+    return
+  }
+  for f in ["alive", "pid", "pid.tmp", "rec", "rec.tmp", "done", "stop"] {
+    remove(dir + "/" + f)
+  }
+  remove(dir)
+}
+
+/// The record `left_helper` wrote, from a text that holds it: (helper pid,
+/// its process group, the child's), zeros when it is not there.
+fn left_record(text : String) -> (Int, Int, Int) {
+  let at = text.index_of("gc=")
+  let line = if at >= 0 { text.slice(at, text.length()).split("\n")[0].trim() } else { "" }
+  let fields = line.split(" ")
+  (field_int(fields, 0, "gc="), field_int(fields, 1, "pgid="), field_int(fields, 2, "child="))
+}
+
+test "kill_group_on_reap: a grandchild that left the group holds output until it lets go" {
   if win() {
     note("SKIPPED: left-the-group row (POSIX process groups)")
     return
   }
-  // A helper of bounded life (perl, at most 60 s) calls setpgid(0, 0)
-  // itself — no shell job control, which dash without a terminal does not
-  // do — and only then writes its pid, its own process group and the
-  // child's to a file. The child waits for that record (8–9 s at most),
-  // passes it on through stderr and exits; the reap does not reach the
-  // helper, which holds stdout until the deadline. The deadline (12 s)
-  // covers the whole handshake budget with room for a loaded machine, and
-  // the helper lives longer than both. This row passes by reaching the
-  // deadline, so it always lasts those 12 s. The
-  // premise (a group of its own, apart from the child's) is checked before
-  // the behaviour. The temporary directory is the child's working
+  // The helper leaves the group (the premise, checked below), and after the
+  // child has been reaped (its pid gone: `kill 0` fails, at most 10 s) it
+  // writes `released` to the stdout it inherited and exits. The child waits
+  // for the record (8–9 s at most), passes it on through stderr and exits.
+  // `released` in the captured stdout shows that output kept reading after
+  // it reaped the child, until the helper let go; it normally takes well
+  // under a second. The temporary directory is the child's working
   // directory: the script names only `rec`.
   let dir = tmp_dir("kleft")
-  let rec = dir + "/rec"
-  let helper = "perl -e 'my $c = getpgrp(); setpgrp(0, 0) or exit 1; open(my $f, \">\", \"rec\") or exit 1; " +
-  "print $f \"gc=$$ pgid=\" . getpgrp() . \" child=$c\\n\"; close($f); sleep 60'"
+  let helper = left_helper("my $n = 0; while (kill(0, $p) && !-e \"stop\" && $n < 1000) { select(undef, undef, undef, 0.01); $n++ } print STDOUT ($n < 1000 && !-e \"stop\" ? \"released\\n\" : \"child not reaped\\n\"); exit 0")
   let script = helper + " & " + await_file("rec", 8) + "cat rec >&2; exit 0"
   let opts = SpawnOptions::{ ..spawn_options(), cwd: dir, new_process_group: true, kill_group_on_reap: true }
-  let oo = OutputOptions::{ ..output_options(), timeout_ms: 12000 }
-  let (r, msg) = match output_impl(["/bin/sh", "-c", script], opts, oo) {
-    Ok(o) => (st_str(o.status), o.stderr.to_string())
-    Err(e) => ("error " + ioerr::kind_name(e.kind), e.message)
+  let oo = OutputOptions::{ ..output_options(), timeout_ms: 30000 }
+  let (r, out, msg) = match output_impl(["/bin/sh", "-c", script], opts, oo) {
+    Ok(o) => (st_str(o.status), o.stdout.to_string(), o.stderr.to_string())
+    Err(e) => ("error " + ioerr::kind_name(e.kind), "", e.message)
   }
-  remove(rec)
-  remove(dir)
-  let at = msg.index_of("gc=")
-  let line = if at >= 0 { msg.slice(at, msg.length()).split("\n")[0].trim() } else { "" }
-  let fields = line.split(" ")
-  let pid = field_int(fields, 0, "gc=")
-  let pgid = field_int(fields, 1, "pgid=")
-  let child = field_int(fields, 2, "child=")
-  let alive = pid > 0 && pid_alive_impl(pid)
-  if alive {
-    let _ = pid_signal_impl(pid, SIGKILL)
-  }
-  check(pid > 0 && pgid == pid && child > 0 && child != pgid, "left the group: premise, got '" + line + "' (" + r + ": " + msg + ")")
-  check(r == "error timed_out", "left the group: " + r)
-  check(alive, "left the group: the helper holding stdout was alive when output returned")
-  check(msg.contains("the child exited (exit code 0) but the communication over its standard streams did not finish"), "left the group: message " + msg)
+  let (pid, pgid, child) = left_record(msg)
+  // (the helper printed `released` and then exits; `left_wait` checks it did)
+  left_wait(dir, "left the group")
+  check(pid > 0 && pgid == pid && child > 0 && child != pgid, "left the group: premise, got '" + msg + "' (" + r + ")")
+  check(r == "exited 0", "left the group: " + r + " " + msg)
+  check(out == "released\n", "left the group: the helper's last write was captured: '" + out + "'")
   check(!exists(dir), "left the group: nothing left in the temporary directory")
+}
+
+test "output's timeout when the child exited but a process it started holds its output" {
+  if win() {
+    note("SKIPPED: left-the-group timeout message (POSIX process groups)")
+    return
+  }
+  // The same helper, holding stdout for up to 60 s; the child writes `done`
+  // just before it exits. The premise, the helper left the group and the
+  // child got to its exit before the deadline, is read from `rec` and
+  // `done`, never from what output returned (at the deadline output kills
+  // the child's group, so a child that had not got there never writes
+  // `done`). Without it, the helper (identified by `rec`) is killed and
+  // waited for, and the run is repeated in a new directory with a longer
+  // deadline; with it, this run's error decides, once. (A child killed
+  // between writing `done` and exiting would be taken for one that exited:
+  // that window is the time `exit` takes.)
+  let helper = left_helper(left_hold())
+  let script = helper + " & " + await_file("rec", 8) + "cat rec >&2; echo > done; exit 0"
+  let mut r = ""
+  let mut msg = ""
+  let mut rec = (0, 0, 0)
+  let mut premise = false
+  let mut dir = ""
+  for deadline in [500, 3000, 12000] {
+    dir = tmp_dir("kleftmsg")
+    let opts = SpawnOptions::{ ..spawn_options(), cwd: dir, new_process_group: true, kill_group_on_reap: true }
+    let oo = OutputOptions::{ ..output_options(), timeout_ms: deadline }
+    match output_impl(["/bin/sh", "-c", script], opts, oo) {
+      Ok(o) => {
+        r = st_str(o.status)
+        msg = o.stderr.to_string()
+      }
+      Err(e) => {
+        r = "error " + ioerr::kind_name(e.kind)
+        msg = e.message
+      }
+    }
+    rec = left_record(read_small(dir + "/rec"))
+    premise = rec.0 > 0 && exists(dir + "/done")
+    if premise {
+      break
+    }
+    left_wait(dir, "timeout message: a run without its premise")
+    note("timeout message: premise not there within " + deadline.to_string() + " ms, again with a longer deadline")
+  }
+  let (pid, pgid, child) = rec
+  let alive = pid > 0 && pid_alive_impl(pid)
+  left_wait(dir, "timeout message")
+  check(premise && pgid == pid && child > 0 && child != pgid, "timeout message: premise, rec " + pid.to_string() + " " + pgid.to_string() + " " + child.to_string() + " (" + r + ")")
+  check(r == "error timed_out", "timeout message: " + r)
+  check(alive, "timeout message: the helper holding stdout was alive when output returned")
+  check(msg.contains("the child exited (exit code 0) but the communication over its standard streams did not finish"), "timeout message: " + msg)
+  check(!exists(dir), "timeout message: nothing left in the temporary directory")
 }
 
 test "kill_group_on_reap: output's timeout ends the whole tree" {
@@ -910,7 +1067,25 @@ test "pid_exe and pid_start_time" {
   let t1 = must(pid_start_time_impl(me), "start time self")
   check(must(pid_start_time_impl(me), "start time self again") == t1, "stable for one process")
   let tp = must(pid_start_time_impl(ppid), "start time parent")
-  check(tp != t1 || ppid == me, "parent differs from self")
+  // The parent started before this process. Linux counts start times in
+  // clock ticks (10 ms), so the two can be equal there: the parent's value is
+  // checked against its kernel field instead (field 22 of /proc/<pid>/stat,
+  // read here by `cat`, counted after the last `)`).
+  if exists("/proc/self/stat") {
+    let o = must(output_impl(["cat", "/proc/" + ppid.to_string() + "/stat"], spawn_options(), output_options()), "cat /proc/<ppid>/stat")
+    let stat = o.stdout.to_string()
+    let parts = stat.split(")")
+    let fields = parts[parts.length() - 1].trim().split(" ")
+    check(fields.length() > 19 && fields[19] == tp.to_string(), "parent start time is its kernel field: " + tp.to_string() + " vs " + stat)
+    check(tp <= t1, "parent started no later than this process: " + tp.to_string() + " vs " + t1.to_string())
+  } else {
+    // Apple counts microseconds (sysctl `p_starttime`), Windows 100 ns
+    // (`GetProcessTimes`). The parent (the test runner) created this process,
+    // so it started strictly earlier; the same strict order for a child this
+    // test starts right after reading its own time (`tc > t1` below) has held
+    // on Windows CI.
+    check(tp < t1, "parent started before this process: " + tp.to_string() + " vs " + t1.to_string())
+  }
   // A child: its program, then NotFound once it exited and was reaped.
   let prog = if win() { "C:\\Windows\\System32\\cmd.exe" } else { "/bin/sh" }
   let c = must(start_impl([prog, if win() { "/c" } else { "-c" }, if win() { "ping -n 30 127.0.0.1 >NUL" } else { "read x" }], SpawnOptions::{ ..quiet(), stdin: Stdio::Pipe }), "child")
