@@ -447,6 +447,7 @@ bench "bench name" {
   an unknown Rust-style `#[foo]` / `#![foo]` is `E_HABIT_RUST_ATTR` (§5). This holds at the top level, before `impl` blocks and on `impl` methods;
   a `#` anywhere else (struct fields, enum variants, trait method signatures, statements) is an ordinary parse error.
   A line-1 `#!...` shebang (§3.1) is not an attribute.
+  `#derive(...)` takes only `Eq`, `Json` and `Show` (also comma-separated, also `#[derive(...)]`): any other name is `E_DERIVE_UNKNOWN` (a did-you-mean hint for a near miss such as `#derive(Jsn)`), and `#derive(...)` (`Eq` included) on anything but a `struct` / `enum` is `E_DERIVE_UNKNOWN` too — unknown derive names, and `#derive(Eq)` above a function, `let` or `impl`, used to be ignored silently (behaviour change). The only attribute a struct field or an enum variant takes is `#json(...)` (see **Derives** below).
 - **`#thread_local let`**: `#thread_local` (or `#[thread_local]`) above a top-level `[pub] let` gives every OS thread its own binding.
   The initializer runs lazily, on the thread's first read (not at package init and never itself in the constant init order), at most once per thread.
   A read is a call of the initializer for ordering: a top-level `let` that reads the binding, directly or through functions, is initialized after everything the initializer reads, and `let A = TL` with `TL`'s initializer reading `A` is `E_CONST_CYCLE`;
@@ -539,6 +540,37 @@ bench "bench name" {
     When the `spawn` is inside the generic fn itself (`fn f[T : Mk](...) { ... spawn(s, fn() { T::mk() }) }`, also through generic helpers and generic forwarding, across packages via `.pionstub` `sp_dep:` marks), the obligation is checked at every concrete instantiation: `f(w, 1)` is `E_NOT_SEND` ("across a thread boundary in `f` ..., instantiated here") when `impl Mk for Int` reaches a mutable global.
     The same holds for every thread-crossing boundary inside the generic fn (`spawn`, `Channel::send`, `Mutex::new` / `set` / `unlock`) and for values reaching it through locals: a closure calling `T::m` bound to a local (`let f = fn() { T::mk() }; spawn(s, f)`), reassigned to one, pushed into a local container, moved (`(move f)()`) or called from another local closure (`let g = fn() { f() }`).
   - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method is not object-safe (`E_TYPE_MISMATCH`).
+- **Derives (`#derive(Json)`, `#derive(Show)`)**: a `struct` or `enum` (generic or not) marked `#derive(Json)` gets an encoder and a decoder, `#derive(Show)` a debug renderer.
+  They are ordinary declarations synthesized in front of type checking (after import aliases and `pub use` references are resolved, before any declaration is registered), then checked, monomorphized and compiled — native and Wasm32 — exactly like hand-written ones;
+  nothing in PIR, QBE, LLBC or the runtime knows about them, and a package with no `#derive(Json|Show)` is compiled exactly as before.
+  - **Provider contract**: the compiler knows only trait names.
+    `#derive(Json)` uses the one import of the same file whose package exports `pub trait WriteJson { write_json(self : Self, sb : StringBuilder) -> Unit }` and `pub trait FromJson { fn read_json(r : Reader) -> Result[Self, DecodeError] }` (std/json, `json = { std = true }`), `#derive(Show)` the one exporting `pub trait Show { show(self : Self, sb : StringBuilder) -> Unit }` (std/fmt);
+    the generated code reaches them through that import's alias (`import "json" as j` gives `j::WriteJson`) and also calls the provider functions listed in §7 (`write_array`, `write_option`, `write_map`, `sorted_keys`, `write_json_string`, `read_array`, `read_option`, `read_map`, `key_error`, `index_error`, `reader`, `finish`, the `Reader` methods;
+    `fmt::write_array` / `write_option` / `write_map` / `sorted_keys` / `write_string_lit`). No such import is `E_DERIVE_NO_PROVIDER` (fix-it names the `pion.toml` line and the `import`), two are `E_DERIVE_AMBIGUOUS_PROVIDER`. Such an import counts as used for `L_UNUSED_IMPORT` even without an `alias::` reference.
+  - **What is generated**: for a non-generic type, `impl <alias>::WriteJson for T`, `impl <alias>::FromJson for T` and `impl <alias>::Show for T` (so `json::to_string(v)`, `json::from_str(text)`,
+    `fmt::show(v)` and any function bounded by these traits accept it). User traits have no generic impls yet,
+    so a generic type `T[A, ...]` gets bounded generic inherent methods with the same names instead — `fn T::write_json[A : WriteJson, ...](self, sb)`, `fn T::read_json[A : FromJson, ...](r)`,
+    `fn T::show[A : Show, ...](self, sb)` — plus `fn T::to_json_string(self) -> String`, `fn T::from_json_str(text) -> Result[T[...], DecodeError]` and `fn T::show_string(self) -> String`: such a type,
+    and a top-level `Array[T]`, cannot be passed where a `WriteJson` / `FromJson` / `Show` bound is required (`E_TRAIT_NOT_IMPLEMENTED`, whose fix-it then names these methods;
+    for arrays use `json::array_to_string` / `json::array_from_str` / `fmt::show_array`). Calls written as `v.write_json(sb)`, `T::read_json(r)`, `v.show(sb)` work for both kinds and stay valid when generic impls arrive and the methods become trait impls.
+    Field types: primitives and other types with the impls call them;
+    `Option[E]`, `Array[E]` and `Map[String, E]` with an argument-free `E` call the provider's generic functions;
+    nested containers (`Array[Option[T]]`, `Map[String, Array[Int]]`), tuples (JSON arrays) and generic types are expanded in place, decoders through private helpers `T::d__read_<n>` so error paths stay complete.
+    `Float`, `Bytes` / `ImmBytes` / `BytesView` / `ImmBytesView`, `FixedArray` / `ImmArray`, `Map` with non-`String` keys, functions and `dyn` values are `E_DERIVE_UNSUPPORTED` under `#derive(Json)` (fix-it: the representable alternative);
+    `#derive(Show)` takes every type that has `Show`.
+  - **JSON shape**: an object with the fields in declaration order;
+    an enum is externally tagged — a payload-less variant is the string `"Name"`, one payload `{"Name": v}`, several `{"Name": [a, b]}` (the decoder also takes `{"Name": null}` for a payload-less one);
+    recursion works through `Array` / `Option` / `Map`. Field and variant attribute (one per member, written on the line before it, fail closed): `#json(rename = "key", default = <expr>, skip)` — `rename` (non-empty plain UTF-8 string literal, fields and variants) sets the JSON key;
+    `default` (fields) is a Pion expression of the field's type evaluated only when the key is missing, in a function of its own that sees top-level names only (a mismatch is reported on the expression);
+    `skip` (fields) leaves the field out of the output and ignores its key on input, taking `default`, which may be left out only for `Option[_]` fields.
+    Unknown keys (with a did-you-mean hint), repeated keys, a missing `=` or value, `default` / `skip` on a variant, `skip` without a value, two members under one JSON key, any other attribute on a member and `#json` on a type without `#derive(Json)` are `E_DERIVE_ATTR`. Decoding rules are in §7.
+  - **Show shape**: one line, `Name { f: v, ... }` (`Name {}`), `Variant(a, b)` / `Variant`, `[a, b]`, `Some(v)` / `None`, `{"k": v}` (keys in byte order), `(a, b)`;
+    strings and characters as Pion literals (`"a\n\""`, `'c'`, malformed UTF-8 bytes as `\xHH`), `Double` with a `.0` when integral.
+  - **Positions and tooling**: synthesized nodes carry spans on the line of the field / variant / attribute they come from, with column `1073741824 + (origin column << 12) + n`, so every checker table keyed by span stays unique;
+    diagnostics map such a span back to the origin column and prefix the message with `in code generated by `#derive`: `, a repeat of an error already reported on that line is dropped, and no `edits` target generated code.
+    Profiles and panics name the real file and line.
+    `.pionstub` and `.pionsig` carry `#derive(...)` and `#json(...)` (the `.pionsig` type line gets a ` #derive(Json, Show) field=#json(...)` suffix), dependents re-expand them;
+    `pionc fmt`, `lint`, `query defs` / `analyze`, `doc` and stubs see the declarations as written (`SourceFile.user_decls` hides the expansion, which is idempotent when `check --server` re-checks a file). Generated functions are never `#verify` (calling one from `#verify` code is `E_VERIFY_UNVERIFIED_CALLEE`) and `extract-lean` does not emit them.
 - **Trait objects (`dyn Trait`)**: `dyn Trait` / `dyn pkg::Trait` is a type usable anywhere a type is (parameters, returns, locals, struct fields, `Array[dyn T]`, `Option[dyn T]`). A value of any type with an `impl Trait for Type` (structs, enums, `Int`, `String`, ...) converts to `dyn Trait` implicitly where that type is expected (`let d : dyn Describe = Dog::{ ... }`, arguments, returns, array literal elements, `push`, `Some(...)`) or explicitly with `expr as dyn Trait`;
   a type without the impl is `E_TRAIT_NOT_IMPLEMENTED` (with an `impl` skeleton edit). Method calls on a `dyn Trait` value dispatch dynamically and are type-checked against the trait's signatures.
   - **Object safety**: every method of the trait must take `self : Self` as its first parameter, must not mention `Self` in any other parameter and must not return `Self`;
@@ -1681,6 +1713,7 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   - `E_VERIFY_UNSUPPORTED`, `E_VERIFY_MOVE`, `E_VERIFY_BORROW_ESCAPE`, `E_VERIFY_MUT_ESCAPE`, `E_VERIFY_ALIASING`, `E_VERIFY_CLOSURE_CAPTURE`, `E_VERIFY_UNVERIFIED_CALLEE` — `mut` / `#verify` rules of §3.4 (fix-its, no `edits`).
   - `E_BENCH_LOOP_CONTEXT`, `E_BENCH_LOOP_DUPLICATE`, `E_BENCH_LOOP_CONTROL_FLOW` — `bench` / `bench_loop` rules of §3.2 (fix-its, no `edits`).
   - `E_TEST_PARAMS` (`"maybe"`) — a `test` / `bench` parameter list other than one `World` parameter (§3.2); the edit rewrites the list to `(<name> : World) `.
+  - `E_DERIVE_UNKNOWN`, `E_DERIVE_NO_PROVIDER`, `E_DERIVE_AMBIGUOUS_PROVIDER`, `E_DERIVE_ATTR`, `E_DERIVE_UNSUPPORTED` — `#derive(...)` / `#json(...)` rules of §3.2 **Derives** (fix-its, no `edits`).
   - Cross-language agent habit diagnostics (zero false positives on valid Pion, Pion-JSX, `<`/`>` comparisons, bitwise `&`, `match` `=>`, and supported `#[...]` attributes):
     - `E_HABIT_ANGLE_GENERICS` — `<T>` generics in `fn`/`struct`/`enum` type parameter lists or type arguments (`Vec<Int>`, `Option<Int>`);
       attaches `"machine"` edits replacing `<...>` with `[...]` on clear single-line forms.
@@ -2461,7 +2494,7 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   prints `{"ok":true,"action":"update","packages":[{"name","ref","from","to","updated":bool}]}`. Updating a path dependency is an error;
   a failed resolution or a workspace that no longer checks restores `pion.toml` and `pion.lock` (`"check"` carries the diagnostics).
 - **`pionc init [--template hello|cli|service|invar-app] [--json] <dir>`**: scaffolds a package named after the directory (`[a-z0-9_]`) using the chosen template (default `hello`: a zero-dependency `pion.toml`, `src/main.pion` printing a greeting and `main_test.pion`, runnable on every target including `wasm32`;
-  `cli`: `pion.toml` with `json = { std = true }` and `os = { std = true }`, `src/main.pion` — subcommand dispatch (`greet [name]`, `cwd`) in at most 30 lines of plain code pointing to `pionc add cli` for more, `-h`/`--help`, `-V`/`--version`, a `--json` output switch serialized through `std/json`, exit `0` on success, `1` on failure and `2` on a usage error with the message on stderr — and `main_test.pion`;
+  `cli`: `pion.toml` with `json = { std = true }` and `os = { std = true }`, `src/main.pion` — subcommand dispatch (`greet [name]`, `cwd`) in at most 30 lines of plain code pointing to `pionc add cli` for more, `-h`/`--help`, `-V`/`--version`, a `--json` output switch (a `#derive(Json)` enum `Output` with `#json(rename = ...)` variants written by `json::to_string`, e.g. `{"greeting":"Hello, world!"}`), exit `0` on success, `1` on failure and `2` on a usage error with the message on stderr — and `main_test.pion`;
   `service`: adds `src/worker.pion` with `scope`/`spawn`/`Channel`;
   `invar-app`: dual-thread GUI skeleton with `src/protocol.pion`, `src/worker.pion`, `#render_thread`-guarded `src/view.pion`, `src/main.pion`, `main_test.pion`). The result passes `check`, `test`, `run` and `fmt --check` as is;
   JSON output includes `"template"`. Refuses to overwrite existing files or accept unknown template names.
@@ -2724,7 +2757,62 @@ Plain Pion packages that ship with the toolchain and are imported through `pion.
 inside this repository `path` dependencies work too);
 each has `*_test.pion` tests and is `pionc fmt --check` clean.
 
-- **`std/json`**: JSON values, parser and serializer.
+- **`std/json`**: JSON values, parser and serializer, and the streaming API `#derive(Json)` targets (§3.2 **Derives**).
+  - **Entry points**:
+
+    | | write into a `StringBuilder` | to a `String` | from a `String` | read from a `Reader` |
+    |---|---|---|---|---|
+    | `T : WriteJson` / `FromJson` (primitives, `JsonValue`, non-generic derived types) | `write(sb, v)` | `to_string(v)` | `from_str(text)` | `T::read_json(r)` |
+    | `Array[T]` | `write_array(sb, xs)` | `array_to_string(xs)` | `array_from_str(text)` | `read_array(r)` |
+    | `Option[T]`, `Map[String, V]` | `write_option(sb, o)`, `write_map(sb, m)` | — | — | `read_option(r)`, `read_map(r)` |
+    | generic derived `G[...]` (no trait impl yet) | `v.write_json(sb)` | `v.to_json_string()` | `G::from_json_str(text)` | `G::read_json(r)` |
+    | tree (legacy) `ToJson` / `JsonValue` | — | `encode(v)`, `stringify(v)` | `parse(text)` (`Result[JsonValue, String]`) | `JsonValue::read_json(r)` |
+
+    `ToJson` / `encode` are the earlier tree interface, kept with the same signatures: they build a `JsonValue` first;
+    `WriteJson` writes straight into the builder (no tree, no per-node allocation). `JsonValue` implements both `WriteJson` and `FromJson`, so a field can hold arbitrary JSON.
+    `reader(text)` / `reader_with_depth(text, n)` / `finish(r, res)` build a decode by hand;
+    `Reader` has `begin_object`, `next_key`, `key_is`, `key`, `begin_array`, `next_element`, `end_array(n)`, `peek_string`, `string_is`, `take_null`, `expect_null`, `skip_value`, `read_string`, `read_bool`, `read_double`, `read_int_in(min, max, name)`, `read_uint64` and the error builders `type_error`, `duplicate_key`, `missing_key`, `unknown_variant`, `unknown_variant_named`, `expected_variant`, `extra_variant_key`, `short_array`;
+    `at_key` / `at_index` (generic) and `key_error` / `index_error` put a path segment in front of an error.
+  - **Errors**: `DecodeError { kind : DecodeErrorKind, reason : String, offset : Int }` with `path()` (jq style: `$`, `$.items[3].name`, `$["a b"]`) and `to_string()` = `<path>: <reason> (byte <offset>)`;
+    `DecodeErrorKind` is `Syntax`, `Type`, `Missing`, `Duplicate`, `UnknownVariant`, `Range`, `Depth`, `Utf8` (append-only). The path is assembled only on the error path.
+  - **Decoding rules** (and how serde_json / Go `encoding/json` differ):
+
+    | input | std/json | serde_json | Go |
+    |---|---|---|---|
+    | missing non-`Option` field without `default` | `Missing` | error | zero value |
+    | missing `Option` field, or `null` for it | `None` | `None` | zero value |
+    | `null` for a non-`Option` field | `Type` | error | left unchanged |
+    | unknown object key | skipped (still validated) | skipped | skipped |
+    | repeated key in a struct | `Duplicate` | error | last wins |
+    | repeated key in a `Map[String, V]` | `Duplicate` | last wins | last wins |
+    | fraction / exponent for an integer (`1.5`, `1e2`, `1.0`) | `Type` | error | error |
+    | integer out of range (`Int`, `Int64`, `UInt64`, `Byte`, ...) | `Range` | error | error |
+    | `Double` overflow (`1e400`) / underflow (`1e-400`) | `Range` / `0.0` | error / `0.0` | error / `0` |
+    | malformed UTF-8 or an unpaired `\u` surrogate in a string | `Utf8` | error | U+FFFD |
+    | nesting | at most 128 arrays/objects (`Depth`) | at most 127 | 10000 |
+    | trailing characters, trailing commas, comments, leading zeros, `+1` | `Syntax` (`Type` for `+1`) | error | error |
+
+    Numbers are scanned once by one scanner for both `parse` and `Reader`;
+    integers in range are read by the scanner itself (no allocation);
+    any other number is first rewritten, without changing its value, as `-?0.<digits>e<p>` — the significant digits exactly as written from the first to the last non-zero one (no rounding), leading and trailing zeros folded into the decimal exponent `p`, which saturates and is clamped to ±400 (beyond that the value is 0 or ±Infinity whatever the digits), all-zero input keeping its sign — so every platform's parser sees the plainest form;
+    that text goes to the builtin `String::to_double` (correctly rounded: the C library's `strtod` on native targets, the host's `Number` on Wasm32), and a non-finite result is `Range`.
+    Scanning is linear in the input (a 100,000-digit number is scanned once).
+    Behaviour change: the old `parse` misrounded long decimals and large exponents (wrong bits for 223,772 of 280,273 random decimal strings);
+    it now agrees with `strtod`.
+  - **Encoding rules**: compact output;
+    struct fields in declaration order;
+    `Map[String, V]` keys in byte order (`Map` iteration order is a hash order);
+    strings escape `"`, `\`, `\b \f \n \r \t` and other control characters as `\u00XX`, keep all other UTF-8, and write each byte that is not well-formed UTF-8 as U+FFFD;
+    `Double` is written as `Double::to_string` prints it (the first of `%.15g`, `%.16g`, `%.17g` that reads back to the same bits), plus `.0` when that text has neither a `.` nor an exponent — `1.0`, `0.1`, `1e+16`, `1e-07`, `-0.0` — and NaN / ±Infinity become `null`, exactly as the `stringify` of earlier versions.
+    Every finite `Double` round-trips.
+    The text is byte-identical to serde_json for 7,663 of the 7,785 normal values of the corpus `std/json/e2e/oracle/serde.floats.txt` (98.43%: every normal power of two, the doubles around each power of ten, range and integer boundaries, seeded random bit patterns);
+    the rest differ in three ways: 46 powers of two get one digit more than the shortest (`7.1202363472230444e-307`), exponents are padded to two digits (`1e-07`, serde `1e-7`), and the switch between decimal and exponent form is at other points (`1e-05` / `1e+15`, serde `0.00001` / `1000000000000000.0`).
+    Subnormals keep the 15–17 digits of `%g` (`4.94065645841247e-324`), which round-trip but are not always the shortest.
+    `stringify` and `JsonValue` use the same string and number layout (behaviour change: invalid UTF-8 bytes in strings are replaced), and `parse` rejects malformed UTF-8 and reads integers up to `Int64` range as `JInt` (behaviour change: 19-digit integers used to become `JFloat`).
+    Apart from floats, the output is byte-identical to serde_json, and to Go (`SetEscapeHTML(false)`) where each declares the same shape: `std/json/e2e/oracle/README.md`.
+- **`std/fmt`**: `trait Show { show(self : Self, sb : StringBuilder) -> Unit }` (debug rendering, the one `#derive(Show)` generates;
+  shape in §3.2) with impls for the integer types, `Byte`, `Float`, `Double`, `Bool`, `Char` and `String`;
+  `show(v) -> String`, `write(sb, v)`, `show_array(xs)`, `write_array`, `write_option`, `write_map`, `sorted_keys`, `write_string_lit`.
 - **`std/http`**: HTTP/1.1 over `World` TCP — `parse_request`/`parse_response` (with `Transfer-Encoding: chunked` bodies via `decode_chunked`, rejecting stray CR in chunk-size lines), `parse_query` (`a=1&b=x%20y` → `Map[String, String]`, percent and `+` decoding), framing helpers `request_len`/`response_len`, transport-agnostic O(N) incremental framer `HttpFramer` (`http_framer_new`, `http_framer_feed -> HttpFrameStep` (`NeedMore` / `Complete(raw, tail)` / `Error(String)`), `http_framer_finish_eof -> HttpEof` (`Empty` / `Complete(raw)` / `Truncated(raw)`), all `#derive(Eq)`, shared by `std/http` and `std/tls`;
   strips leading blank lines on requests, rejects `Content-Length > MAX_MESSAGE_BYTES` and malformed chunked framing immediately without waiting for body bytes or EOF), `read_http_request`/`read_http_response`, keep-alive (`should_keep_alive`, where HTTP/1.0 defaults to close;
   `format_response_ka`/`format_request_ka`/`write_http_response_ka`) and cursor-buffered `HttpConn` (`new_conn`, `conn_buffered`, `conn_read_request`, `conn_read_response`), which keeps pipelined bytes between requests in O(1) amortized space (preserving pre-existing buffered bytes on `Err`;

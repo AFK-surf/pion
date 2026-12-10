@@ -1,0 +1,1121 @@
+///| std/json streaming: `WriteJson` writes a value straight into a
+///| `StringBuilder` (no `JsonValue` tree), `FromJson` reads one from a pull
+///| `Reader` over the input text with typed, path-carrying `DecodeError`s.
+///| `#derive(Json)` generates implementations of both traits (SPEC §3.2, §7);
+///| every function in this file is also callable by hand.
+
+/// Writes `self` as JSON text into `sb`.
+pub trait WriteJson {
+  write_json(self : Self, sb : StringBuilder) -> Unit
+}
+
+/// Reads one JSON value of type `Self` from `r`.
+pub trait FromJson {
+  fn read_json(r : Reader) -> Result[Self, DecodeError]
+}
+
+/// What a decode failure was about. Declaration order is stable; new kinds
+/// are only appended.
+pub enum DecodeErrorKind {
+  /// Malformed JSON text (also trailing characters after the value).
+  Syntax
+  /// Well-formed JSON of the wrong shape (`expected string, found number`),
+  /// including `null` for a non-`Option` field and an array of the wrong length.
+  Type
+  /// A required object key is absent.
+  Missing
+  /// The same key twice in one object (struct or `Map`).
+  Duplicate
+  /// An enum tag that names no variant.
+  UnknownVariant
+  /// A number outside the target type (`300` for `Byte`, `1e400` for `Double`).
+  Range
+  /// Nesting deeper than the reader's limit (128 by default).
+  Depth
+  /// A string that is not well-formed UTF-8 or holds an unpaired surrogate escape.
+  Utf8
+}
+
+/// A decode failure: `kind` to branch on, `reason` in words, `offset` the byte
+/// in the input where it was detected and `path()` the jq-style location
+/// (`$.items[3].name`).
+pub struct DecodeError {
+  pub kind : DecodeErrorKind
+  pub reason : String
+  pub offset : Int
+  priv rel : String
+}
+
+/// jq-style path of the failing value: `$`, `$.name`, `$.items[3]`, `$["a b"]`.
+pub fn DecodeError::path(self : DecodeError) -> String {
+  "$" + self.rel
+}
+
+/// `$.items[3].name: expected string, found number (byte 1234)`.
+pub fn DecodeError::to_string(self : DecodeError) -> String {
+  "$" + self.rel + ": " + self.reason + " (byte " + self.offset.to_string() + ")"
+}
+
+fn de_is_ident(k : String) -> Bool {
+  let n = k.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = k.code_unit_at(i)
+    let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    if !alpha && !(i > 0 && c >= 48 && c <= 57) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// `e` with `.key` (or `["key"]`) put in front of its path.
+pub fn key_error(e : DecodeError, key : String) -> DecodeError {
+  let seg = if de_is_ident(key) {
+    "." + key
+  } else {
+    let sb = StringBuilder()
+    sb.write_char('[')
+    write_json_string(sb, key)
+    sb.write_char(']')
+    sb.to_string()
+  }
+  DecodeError::{ ..e, rel: seg + e.rel }
+}
+
+/// `e` with `[i]` put in front of its path.
+pub fn index_error(e : DecodeError, i : Int) -> DecodeError {
+  DecodeError::{ ..e, rel: "[" + i.to_string() + "]" + e.rel }
+}
+
+/// Puts `.key` (or `["key"]`) in front of the error path of a failed field.
+pub fn at_key[T](res : Result[T, DecodeError], key : String) -> Result[T, DecodeError] {
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(key_error(e, key))
+  }
+}
+
+/// Puts `[i]` in front of the error path of a failed array element.
+pub fn at_index[T](res : Result[T, DecodeError], i : Int) -> Result[T, DecodeError] {
+  match res {
+    Ok(v) => Ok(v)
+    Err(e) => Err(index_error(e, i))
+  }
+}
+
+/// Pull parser over one JSON text. Strict RFC 8259: no comments, no trailing
+/// commas, well-formed UTF-8 in strings, nesting limited to `max_depth`.
+pub struct Reader {
+  priv src : String
+  priv mut pos : Int
+  priv mut depth : Int
+  priv max_depth : Int
+  /// One entry per open object / array: no element read yet.
+  priv firsts : Array[Bool]
+  /// One entry per open container: `true` for an object, `false` for an array.
+  priv kinds : Array[Bool]
+  /// Current object key: raw span `src[kstart..kend)` when it had no escapes,
+  /// otherwise decoded into `kbuf`.
+  priv mut kstart : Int
+  priv mut kend : Int
+  priv mut kesc : Bool
+  priv mut kbuf : String
+  /// Content span of the string `rd_scan_string` stepped over last.
+  priv mut sstart : Int
+  priv mut send : Int
+  /// Scratch result of the number scanner (reused for every number).
+  priv ns : NumScan
+}
+
+/// The default nesting limit (the same as serde_json's).
+pub let DEFAULT_MAX_DEPTH : Int = 128
+
+/// A reader over `text` with the default nesting limit.
+pub fn reader(text : String) -> Reader {
+  reader_with_depth(text, DEFAULT_MAX_DEPTH)
+}
+
+/// A reader over `text` that accepts at most `max_depth` nested arrays/objects.
+pub fn reader_with_depth(text : String, max_depth : Int) -> Reader {
+  Reader::{
+    src: text,
+    pos: 0,
+    depth: 0,
+    max_depth,
+    firsts: [],
+    kinds: [],
+    kstart: 0,
+    kend: 0,
+    kesc: false,
+    kbuf: "",
+    sstart: 0,
+    send: 0,
+    ns: num_scan_new(),
+  }
+}
+
+fn rd_err(r : Reader, kind : DecodeErrorKind, reason : String) -> DecodeError {
+  DecodeError::{ kind, reason, offset: r.pos, rel: "" }
+}
+
+fn rd_skip_ws(r : Reader) -> Unit {
+  let n = r.src.length()
+  while r.pos < n {
+    let c = r.src.code_unit_at(r.pos)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      r.pos = r.pos + 1
+    } else {
+      break
+    }
+  }
+}
+
+fn rd_peek(r : Reader) -> Int {
+  if r.pos < r.src.length() {
+    r.src.code_unit_at(r.pos)
+  } else {
+    -1
+  }
+}
+
+/// What the next value is, for `expected X, found Y` messages.
+fn rd_found(r : Reader) -> String {
+  let c = rd_peek(r)
+  if c < 0 {
+    "end of input"
+  } else if c == 34 {
+    "string"
+  } else if c == 123 {
+    "object"
+  } else if c == 91 {
+    "array"
+  } else if c == 116 || c == 102 {
+    "boolean"
+  } else if c == 110 {
+    "null"
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    "number"
+  } else if c >= 32 && c < 127 {
+    "character '" + r.src.slice(r.pos, r.pos + 1) + "'"
+  } else {
+    "byte " + c.to_string()
+  }
+}
+
+/// A `Type` error at the next value: `expected <what>, found <next value>`.
+pub fn Reader::type_error(self : Reader, what : String) -> DecodeError {
+  rd_skip_ws(self)
+  rd_err(self, Type, "expected " + what + ", found " + rd_found(self))
+}
+
+fn rd_word(r : Reader, w : String) -> Bool {
+  let n = w.length()
+  if r.pos + n > r.src.length() {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    if r.src.code_unit_at(r.pos + i) != w.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  r.pos = r.pos + n
+  true
+}
+
+fn rd_enter(r : Reader, object : Bool) -> Result[Unit, DecodeError] {
+  if r.depth >= r.max_depth {
+    return Err(rd_err(r, Depth, "nesting deeper than " + r.max_depth.to_string() + " levels"))
+  }
+  r.depth = r.depth + 1
+  r.pos = r.pos + 1
+  r.firsts.push(true)
+  r.kinds.push(object)
+  Ok(())
+}
+
+fn rd_leave(r : Reader) -> Unit {
+  r.pos = r.pos + 1
+  r.depth = r.depth - 1
+  r.firsts.pop()
+  let _ = r.kinds.pop()
+}
+
+/// Index of the innermost open container when it is an object (`object`) or
+/// an array, otherwise a `Syntax` error: every `Reader` method returns `Err`
+/// rather than panic when called out of order.
+fn rd_top(r : Reader, object : Bool) -> Result[Int, DecodeError] {
+  let top = r.kinds.length() - 1
+  if top < 0 || r.kinds[top] != object {
+    return Err(rd_err(r, Syntax, if object { "next_key outside an object (call begin_object first)" } else { "next_element outside an array (call begin_array first)" }))
+  }
+  Ok(top)
+}
+
+fn rd_hex4(r : Reader) -> Result[Int, DecodeError] {
+  if r.pos + 4 > r.src.length() {
+    return Err(rd_err(r, Syntax, "truncated \\u escape"))
+  }
+  let mut v = 0
+  let mut i = 0
+  while i < 4 {
+    let c = r.src.code_unit_at(r.pos + i)
+    let h = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else {
+      -1
+    }
+    if h < 0 {
+      r.pos = r.pos + i
+      return Err(rd_err(r, Syntax, "invalid hex digit in \\u escape"))
+    }
+    v = v * 16 + h
+    i = i + 1
+  }
+  r.pos = r.pos + 4
+  Ok(v)
+}
+
+/// Validates the string starting at the opening quote and steps past it:
+/// the content span goes to `r.sstart..r.send`, the result says whether it
+/// holds escapes. O(length), no allocation.
+fn rd_scan_string(r : Reader) -> Result[Bool, DecodeError] {
+  r.pos = r.pos + 1
+  let start = r.pos
+  let n = r.src.length()
+  let mut escaped = false
+  while r.pos < n {
+    let c = r.src.code_unit_at(r.pos)
+    if c == 34 {
+      r.sstart = start
+      r.send = r.pos
+      r.pos = r.pos + 1
+      return Ok(escaped)
+    }
+    if c < 32 {
+      return Err(rd_err(r, Syntax, "unescaped control character in string"))
+    }
+    if c >= 0x80 {
+      let len = utf8_seq_len(r.src, r.pos)
+      if len == 0 {
+        return Err(rd_err(r, Utf8, "invalid UTF-8 in string"))
+      }
+      r.pos = r.pos + len
+      continue
+    }
+    if c != 92 {
+      r.pos = r.pos + 1
+      continue
+    }
+    escaped = true
+    r.pos = r.pos + 1
+    if r.pos >= n {
+      return Err(rd_err(r, Syntax, "unterminated string"))
+    }
+    let e = r.src.code_unit_at(r.pos)
+    r.pos = r.pos + 1
+    if e == 117 {
+      let hi = rd_hex4(r)?
+      if hi >= 0xD800 && hi <= 0xDBFF {
+        if !rd_word(r, "\\u") {
+          return Err(rd_err(r, Utf8, "unpaired surrogate in \\u escape"))
+        }
+        let lo = rd_hex4(r)?
+        if lo < 0xDC00 || lo > 0xDFFF {
+          return Err(rd_err(r, Utf8, "invalid low surrogate in \\u escape"))
+        }
+      } else if hi >= 0xDC00 && hi <= 0xDFFF {
+        return Err(rd_err(r, Utf8, "unpaired surrogate in \\u escape"))
+      }
+    } else if e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 {
+      r.pos = r.pos - 1
+      return Err(rd_err(r, Syntax, "invalid escape character"))
+    }
+  }
+  Err(rd_err(r, Syntax, "unterminated string"))
+}
+
+fn rd_hex_at(s : String, i : Int) -> Int {
+  let mut v = 0
+  let mut k = 0
+  while k < 4 {
+    let c = s.code_unit_at(i + k)
+    let h = if c <= 57 { c - 48 } else if c >= 97 { c - 87 } else { c - 55 }
+    v = v * 16 + h
+    k = k + 1
+  }
+  v
+}
+
+/// Decodes the escapes of the already validated content `src[start..end)`.
+fn rd_unescape(src : String, start : Int, end : Int) -> String {
+  let sb = StringBuilder::with_capacity(end - start)
+  let mut run = start
+  let mut i = start
+  while i < end {
+    if src.code_unit_at(i) != 92 {
+      i = i + 1
+      continue
+    }
+    sb.write_substring(src, run, i)
+    let e = src.code_unit_at(i + 1)
+    i = i + 2
+    if e == 117 {
+      let mut cp = rd_hex_at(src, i)
+      i = i + 4
+      if cp >= 0xD800 && cp <= 0xDBFF {
+        let lo = rd_hex_at(src, i + 2)
+        i = i + 6
+        cp = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00)
+      }
+      sb.write_char(cp.unsafe_to_char())
+    } else {
+      let ch = if e == 98 { 8 } else if e == 102 { 12 } else if e == 110 { 10 } else if e == 114 { 13 } else if e == 116 { 9 } else { e }
+      sb.write_char(ch.unsafe_to_char())
+    }
+    run = i
+  }
+  sb.write_substring(src, run, end)
+  sb.to_string()
+}
+
+/// Reads a JSON string value.
+pub fn Reader::read_string(self : Reader) -> Result[String, DecodeError] {
+  rd_skip_ws(self)
+  if rd_peek(self) != 34 {
+    return Err(self.type_error("string"))
+  }
+  let esc = rd_scan_string(self)?
+  if esc {
+    Ok(rd_unescape(self.src, self.sstart, self.send))
+  } else {
+    Ok(self.src.slice(self.sstart, self.send))
+  }
+}
+
+/// Consumes `{`.
+pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
+  rd_skip_ws(self)
+  if rd_peek(self) != 123 {
+    return Err(self.type_error("object"))
+  }
+  rd_enter(self, true)
+}
+
+/// Advances to the next key of the current object and consumes its `:`;
+/// `false` (after consuming `}`) when the object ends.
+pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
+  let top = rd_top(self, true)?
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c == 125 {
+    rd_leave(self)
+    return Ok(false)
+  }
+  if !self.firsts[top] {
+    if c != 44 {
+      return Err(rd_err(self, Syntax, "expected ',' or '}' in object"))
+    }
+    self.pos = self.pos + 1
+    rd_skip_ws(self)
+  }
+  self.firsts[top] = false
+  if rd_peek(self) != 34 {
+    return Err(rd_err(self, Syntax, "expected string key in object"))
+  }
+  let esc = rd_scan_string(self)?
+  self.kstart = self.sstart
+  self.kend = self.send
+  self.kesc = esc
+  self.kbuf = if esc { rd_unescape(self.src, self.sstart, self.send) } else { "" }
+  rd_skip_ws(self)
+  if rd_peek(self) != 58 {
+    return Err(rd_err(self, Syntax, "expected ':' after object key"))
+  }
+  self.pos = self.pos + 1
+  Ok(true)
+}
+
+/// Whether the current key equals `lit` (no allocation unless it had escapes).
+pub fn Reader::key_is(self : Reader, lit : String) -> Bool {
+  if self.kesc {
+    return self.kbuf == lit
+  }
+  let n = self.kend - self.kstart
+  if n != lit.length() {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    if self.src.code_unit_at(self.kstart + i) != lit.code_unit_at(i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// The current key.
+pub fn Reader::key(self : Reader) -> String {
+  if self.kesc {
+    self.kbuf
+  } else {
+    self.src.slice(self.kstart, self.kend)
+  }
+}
+
+/// Consumes `[`.
+pub fn Reader::begin_array(self : Reader) -> Result[Unit, DecodeError] {
+  rd_skip_ws(self)
+  if rd_peek(self) != 91 {
+    return Err(self.type_error("array"))
+  }
+  rd_enter(self, false)
+}
+
+/// Advances to the next element of the current array; `false` (after
+/// consuming `]`) when the array ends.
+pub fn Reader::next_element(self : Reader) -> Result[Bool, DecodeError] {
+  let top = rd_top(self, false)?
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c == 93 {
+    rd_leave(self)
+    return Ok(false)
+  }
+  if !self.firsts[top] {
+    if c != 44 {
+      return Err(rd_err(self, Syntax, "expected ',' or ']' in array"))
+    }
+    self.pos = self.pos + 1
+    rd_skip_ws(self)
+    if rd_peek(self) == 93 {
+      return Err(rd_err(self, Syntax, "trailing comma in array"))
+    }
+  }
+  self.firsts[top] = false
+  Ok(true)
+}
+
+/// Consumes the `]` that must close a fixed-length array of `n` elements.
+pub fn Reader::end_array(self : Reader, n : Int) -> Result[Unit, DecodeError] {
+  if self.next_element()? {
+    return Err(rd_err(self, Type, "expected an array of " + n.to_string() + " elements, found more"))
+  }
+  Ok(())
+}
+
+/// `Type` error: a fixed-length array of `n` elements ended after `i`.
+pub fn Reader::short_array(self : Reader, i : Int, n : Int) -> DecodeError {
+  rd_err(self, Type, "expected an array of " + n.to_string() + " elements, found " + i.to_string())
+}
+
+/// Reads element `i` of a fixed-length array of `n` elements.
+pub fn tuple_elem[T : FromJson](r : Reader, i : Int, n : Int) -> Result[T, DecodeError] {
+  if !r.next_element()? {
+    return Err(rd_err(r, Type, "expected an array of " + n.to_string() + " elements, found " + i.to_string()))
+  }
+  at_index(T::read_json(r), i)
+}
+
+/// Whether the next value is a string (nothing consumed).
+pub fn Reader::peek_string(self : Reader) -> Bool {
+  rd_skip_ws(self)
+  rd_peek(self) == 34
+}
+
+/// Whether the next value is the string `lit` (nothing consumed; `false` when
+/// it is not a string or is malformed).
+pub fn Reader::string_is(self : Reader, lit : String) -> Bool {
+  rd_skip_ws(self)
+  if rd_peek(self) != 34 {
+    return false
+  }
+  let save = self.pos
+  let res = rd_scan_string(self)
+  self.pos = save
+  match res {
+    Ok(esc) => {
+      let s = self.sstart
+      let e = self.send
+      if esc {
+        rd_unescape(self.src, s, e) == lit
+      } else {
+        e - s == lit.length() && self.src.slice(s, e) == lit
+      }
+    }
+    Err(_) => false
+  }
+}
+
+/// Consumes `null` and returns `true` when the next value is `null`.
+pub fn Reader::take_null(self : Reader) -> Bool {
+  rd_skip_ws(self)
+  rd_peek(self) == 110 && rd_word(self, "null")
+}
+
+/// Consumes a `null` that must be there.
+pub fn Reader::expect_null(self : Reader) -> Result[Unit, DecodeError] {
+  if self.take_null() {
+    Ok(())
+  } else {
+    Err(self.type_error("null"))
+  }
+}
+
+/// Skips one complete, valid value (nesting counts against the limit).
+pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c == 123 {
+    self.begin_object()?
+    while self.next_key()? {
+      self.skip_value()?
+    }
+    Ok(())
+  } else if c == 91 {
+    self.begin_array()?
+    while self.next_element()? {
+      self.skip_value()?
+    }
+    Ok(())
+  } else if c == 34 {
+    let _ = rd_scan_string(self)?
+    Ok(())
+  } else if c == 116 {
+    if rd_word(self, "true") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
+  } else if c == 102 {
+    if rd_word(self, "false") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
+  } else if c == 110 {
+    if rd_word(self, "null") { Ok(()) } else { Err(rd_err(self, Syntax, "invalid literal")) }
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    let ns = num_scan(self.ns, self.src, self.pos)
+    self.pos = ns.end
+    if ns.err != "" {
+      return Err(rd_err(self, Syntax, ns.err))
+    }
+    Ok(())
+  } else if c < 0 {
+    Err(rd_err(self, Syntax, "unexpected end of input"))
+  } else {
+    Err(rd_err(self, Syntax, "unexpected " + rd_found(self)))
+  }
+}
+
+/// `Duplicate` error for the current key.
+pub fn Reader::duplicate_key(self : Reader) -> DecodeError {
+  rd_err(self, Duplicate, "duplicate key `" + self.key() + "`")
+}
+
+/// `Missing` error for a required key of the object that just ended.
+pub fn Reader::missing_key(self : Reader, key : String) -> DecodeError {
+  rd_err(self, Missing, "missing key `" + key + "`")
+}
+
+/// `UnknownVariant` error at the current position; `names` lists the accepted tags.
+pub fn Reader::unknown_variant(self : Reader, names : String) -> DecodeError {
+  let found = if self.firsts.length() > 0 && !self.firsts[self.firsts.length() - 1] {
+    self.key()
+  } else {
+    let save = self.pos
+    let r = self.read_string()
+    self.pos = save
+    match r {
+      Ok(s) => s
+      Err(_) => "?"
+    }
+  }
+  rd_err(self, UnknownVariant, "unknown variant `" + found + "`, expected one of " + names)
+}
+
+/// `UnknownVariant` error for the tag string `found` just read.
+pub fn Reader::unknown_variant_named(self : Reader, found : String, names : String) -> DecodeError {
+  DecodeError::{
+    kind: UnknownVariant,
+    reason: "unknown variant `" + found + "`, expected one of " + names,
+    offset: if self.sstart > 0 { self.sstart - 1 } else { 0 },
+    rel: "",
+  }
+}
+
+/// `Type` error when an enum object has no key.
+pub fn Reader::expected_variant(self : Reader, names : String) -> DecodeError {
+  rd_err(self, Type, "expected an object with one key naming a variant (" + names + "), found an empty object")
+}
+
+/// `Type` error when an enum object has more than one key.
+pub fn Reader::extra_variant_key(self : Reader) -> DecodeError {
+  rd_err(self, Type, "expected an object with exactly one key naming a variant, found another key `" + self.key() + "`")
+}
+
+fn rd_range_err(r : Reader, start : Int, end : Int, ty : String) -> DecodeError {
+  DecodeError::{ kind: Range, reason: "number `" + r.src.slice(start, end) + "` is out of range for " + ty, offset: start, rel: "" }
+}
+
+/// Reads an integer within `[min, max]` (`ty` names the target in messages).
+pub fn Reader::read_int_in(self : Reader, min : Int64, max : Int64, ty : String) -> Result[Int64, DecodeError] {
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c != 45 && !(c >= 48 && c <= 57) {
+    return Err(self.type_error("integer (" + ty + ")"))
+  }
+  let start = self.pos
+  let ns = num_scan(self.ns, self.src, start)
+  if ns.err != "" {
+    self.pos = ns.end
+    return Err(rd_err(self, Syntax, ns.err))
+  }
+  if !ns.is_int {
+    return Err(rd_err(self, Type, "expected integer (" + ty + "), found number `" + self.src.slice(start, ns.end) + "`"))
+  }
+  // Only error paths build text: a successful read allocates nothing.
+  let fits = !ns.mag_overflow &&
+  (if ns.neg { ns.mag <= 9223372036854775808UL } else { ns.mag <= 9223372036854775807UL })
+  let v = if !fits {
+    0L
+  } else if ns.neg {
+    0L - ns.mag.reinterpret_as_int64()
+  } else {
+    ns.mag.reinterpret_as_int64()
+  }
+  if !fits || v < min || v > max {
+    return Err(rd_range_err(self, start, ns.end, ty))
+  }
+  self.pos = ns.end
+  Ok(v)
+}
+
+/// Reads a non-negative integer up to `UInt64` max.
+pub fn Reader::read_uint64(self : Reader) -> Result[UInt64, DecodeError] {
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c != 45 && !(c >= 48 && c <= 57) {
+    return Err(self.type_error("integer (UInt64)"))
+  }
+  let start = self.pos
+  let ns = num_scan(self.ns, self.src, start)
+  if ns.err != "" {
+    self.pos = ns.end
+    return Err(rd_err(self, Syntax, ns.err))
+  }
+  if !ns.is_int {
+    return Err(rd_err(self, Type, "expected integer (UInt64), found number `" + self.src.slice(start, ns.end) + "`"))
+  }
+  if ns.mag_overflow || (ns.neg && ns.mag != 0UL) {
+    return Err(rd_range_err(self, start, ns.end, "UInt64"))
+  }
+  self.pos = ns.end
+  Ok(ns.mag)
+}
+
+/// Reads any JSON number as a correctly rounded `Double`.
+pub fn Reader::read_double(self : Reader) -> Result[Double, DecodeError] {
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c != 45 && !(c >= 48 && c <= 57) {
+    return Err(self.type_error("number"))
+  }
+  let start = self.pos
+  let ns = num_scan(self.ns, self.src, start)
+  if ns.err != "" {
+    self.pos = ns.end
+    return Err(rd_err(self, Syntax, ns.err))
+  }
+  let d = rd_double_at(self, start, ns.end)?
+  self.pos = ns.end
+  Ok(d)
+}
+
+/// The one way text becomes a `Double`: the builtin `String::to_double`
+/// (correctly rounded) of the scanned number `src[start..end)` in its plain
+/// form (`num_plain`), or `Range` when it overflows. `num_scan` has already
+/// checked the JSON grammar.
+fn rd_double_at(r : Reader, start : Int, end : Int) -> Result[Double, DecodeError] {
+  match num_plain(r.ns, r.src).to_double() {
+    Some(d) => if num_is_finite(d) {
+      return Ok(d)
+    }
+    None => ()
+  }
+  Err(DecodeError::{
+    kind: Range,
+    reason: "number `" + r.src.slice(start, end) + "` is out of range for Double",
+    offset: start,
+    rel: "",
+  })
+}
+
+/// Reads `true` / `false`.
+pub fn Reader::read_bool(self : Reader) -> Result[Bool, DecodeError] {
+  rd_skip_ws(self)
+  let c = rd_peek(self)
+  if c == 116 && rd_word(self, "true") {
+    Ok(true)
+  } else if c == 102 && rd_word(self, "false") {
+    Ok(false)
+  } else if c == 116 || c == 102 {
+    Err(rd_err(self, Syntax, "invalid literal"))
+  } else {
+    Err(self.type_error("boolean"))
+  }
+}
+
+/// Checks that only whitespace follows the value just read.
+pub fn finish[T](r : Reader, res : Result[T, DecodeError]) -> Result[T, DecodeError] {
+  let v = res?
+  rd_skip_ws(r)
+  if r.pos != r.src.length() {
+    return Err(rd_err(r, Syntax, "trailing characters after JSON value"))
+  }
+  Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// Entry points (SPEC §7 table)
+// ---------------------------------------------------------------------------
+
+/// Appends `v` as compact JSON to `sb`.
+pub fn write[T : WriteJson](sb : StringBuilder, v : T) -> Unit {
+  v.write_json(sb)
+}
+
+/// `v` as compact JSON text.
+pub fn to_string[T : WriteJson](v : T) -> String {
+  let sb = StringBuilder()
+  v.write_json(sb)
+  sb.to_string()
+}
+
+/// Decodes one JSON document (only whitespace may follow it).
+pub fn from_str[T : FromJson](text : String) -> Result[T, DecodeError] {
+  let r = reader(text)
+  finish(r, T::read_json(r))
+}
+
+/// `xs` as a JSON array text.
+pub fn array_to_string[T : WriteJson](xs : Array[T]) -> String {
+  let sb = StringBuilder()
+  write_array(sb, xs)
+  sb.to_string()
+}
+
+/// Decodes a JSON array document.
+pub fn array_from_str[T : FromJson](text : String) -> Result[Array[T], DecodeError] {
+  let r = reader(text)
+  finish(r, read_array(r))
+}
+
+/// Writes `xs` as a JSON array.
+pub fn write_array[T : WriteJson](sb : StringBuilder, xs : Array[T]) -> Unit {
+  sb.write_char('[')
+  let mut i = 0
+  while i < xs.length() {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    xs[i].write_json(sb)
+    i = i + 1
+  }
+  sb.write_char(']')
+}
+
+/// Reads a JSON array.
+pub fn read_array[T : FromJson](r : Reader) -> Result[Array[T], DecodeError] {
+  r.begin_array()?
+  let out : Array[T] = []
+  let mut i = 0
+  while r.next_element()? {
+    let v : T = match T::read_json(r) {
+      Ok(x) => x
+      Err(e) => return Err(index_error(e, i))
+    }
+    out.push(v)
+    i = i + 1
+  }
+  Ok(out)
+}
+
+/// Writes `Some(v)` as `v` and `None` as `null`.
+pub fn write_option[T : WriteJson](sb : StringBuilder, o : Option[T]) -> Unit {
+  match o {
+    Some(v) => v.write_json(sb)
+    None => sb.write_string("null")
+  }
+}
+
+/// Reads `null` as `None`, anything else as `Some(T)`.
+pub fn read_option[T : FromJson](r : Reader) -> Result[Option[T], DecodeError] {
+  if r.take_null() {
+    return Ok(None)
+  }
+  let v : T = T::read_json(r)?
+  Ok(Some(v))
+}
+
+/// The keys of `m` in byte order (the order `write_map` writes them: `Map`
+/// iteration order is a hash order, so output is sorted, as Go does).
+pub fn sorted_keys[V](m : Map[String, V]) -> Array[String] {
+  let ks = m.keys()
+  ks.sort()
+  ks
+}
+
+/// Writes a `Map[String, V]` as an object, keys in byte order.
+pub fn write_map[V : WriteJson](sb : StringBuilder, m : Map[String, V]) -> Unit {
+  sb.write_char('{')
+  let ks = sorted_keys(m)
+  let mut i = 0
+  while i < ks.length() {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    write_json_string(sb, ks[i])
+    sb.write_char(':')
+    match m.get(ks[i]) {
+      Some(v) => v.write_json(sb)
+      None => sb.write_string("null")
+    }
+    i = i + 1
+  }
+  sb.write_char('}')
+}
+
+/// Reads an object into a `Map[String, V]`; a repeated key is a `Duplicate` error.
+pub fn read_map[V : FromJson](r : Reader) -> Result[Map[String, V], DecodeError] {
+  r.begin_object()?
+  let m : Map[String, V] = Map([])
+  while r.next_key()? {
+    let k = r.key()
+    if m.contains(k) {
+      return Err(r.duplicate_key())
+    }
+    let v : V = match V::read_json(r) {
+      Ok(x) => x
+      Err(e) => return Err(key_error(e, k))
+    }
+    m.set(k, v)
+  }
+  Ok(m)
+}
+
+// ---------------------------------------------------------------------------
+// Implementations for built-in types
+// ---------------------------------------------------------------------------
+
+impl WriteJson for Int {
+  fn write_json(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+
+impl FromJson for Int {
+  fn read_json(r : Reader) -> Result[Int, DecodeError] {
+    let v = r.read_int_in(-2147483648L, 2147483647L, "Int")?
+    Ok(v.to_int())
+  }
+}
+
+impl WriteJson for Int64 {
+  fn write_json(self : Int64, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+
+impl FromJson for Int64 {
+  fn read_json(r : Reader) -> Result[Int64, DecodeError] {
+    r.read_int_in(-9223372036854775807L - 1L, 9223372036854775807L, "Int64")
+  }
+}
+
+impl WriteJson for UInt {
+  fn write_json(self : UInt, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+
+impl FromJson for UInt {
+  fn read_json(r : Reader) -> Result[UInt, DecodeError] {
+    let v = r.read_int_in(0L, 4294967295L, "UInt")?
+    Ok(v.to_uint64().to_uint())
+  }
+}
+
+impl WriteJson for UInt64 {
+  fn write_json(self : UInt64, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+
+impl FromJson for UInt64 {
+  fn read_json(r : Reader) -> Result[UInt64, DecodeError] {
+    r.read_uint64()
+  }
+}
+
+impl WriteJson for Int8 {
+  fn write_json(self : Int8, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_int().to_string())
+  }
+}
+
+impl FromJson for Int8 {
+  fn read_json(r : Reader) -> Result[Int8, DecodeError] {
+    let v = r.read_int_in(-128L, 127L, "Int8")?
+    Ok(v.to_int().to_int8())
+  }
+}
+
+impl WriteJson for Byte {
+  fn write_json(self : Byte, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_int().to_string())
+  }
+}
+
+impl FromJson for Byte {
+  fn read_json(r : Reader) -> Result[Byte, DecodeError] {
+    let v = r.read_int_in(0L, 255L, "Byte")?
+    Ok(v.to_int().to_byte())
+  }
+}
+
+impl WriteJson for Double {
+  fn write_json(self : Double, sb : StringBuilder) -> Unit {
+    write_json_double(sb, self)
+  }
+}
+
+impl FromJson for Double {
+  fn read_json(r : Reader) -> Result[Double, DecodeError] {
+    r.read_double()
+  }
+}
+
+impl WriteJson for Bool {
+  fn write_json(self : Bool, sb : StringBuilder) -> Unit {
+    sb.write_string(if self { "true" } else { "false" })
+  }
+}
+
+impl FromJson for Bool {
+  fn read_json(r : Reader) -> Result[Bool, DecodeError] {
+    r.read_bool()
+  }
+}
+
+impl WriteJson for String {
+  fn write_json(self : String, sb : StringBuilder) -> Unit {
+    write_json_string(sb, self)
+  }
+}
+
+impl FromJson for String {
+  fn read_json(r : Reader) -> Result[String, DecodeError] {
+    r.read_string()
+  }
+}
+
+impl WriteJson for Char {
+  fn write_json(self : Char, sb : StringBuilder) -> Unit {
+    write_json_string(sb, self.to_string())
+  }
+}
+
+impl FromJson for Char {
+  fn read_json(r : Reader) -> Result[Char, DecodeError] {
+    rd_skip_ws(r)
+    let start = r.pos
+    let s = r.read_string()?
+    let n = s.length()
+    let len = if n > 0 { utf8_seq_len(s, 0) } else { 0 }
+    if n == 0 || len != n {
+      return Err(DecodeError::{ kind: Type, reason: "expected a string of one character (Char)", offset: start, rel: "" })
+    }
+    let c0 = s.code_unit_at(0)
+    let cp = if n == 1 {
+      c0
+    } else if n == 2 {
+      ((c0 & 0x1F) << 6) | (s.code_unit_at(1) & 0x3F)
+    } else if n == 3 {
+      ((c0 & 0x0F) << 12) | ((s.code_unit_at(1) & 0x3F) << 6) | (s.code_unit_at(2) & 0x3F)
+    } else {
+      ((c0 & 0x07) << 18) | ((s.code_unit_at(1) & 0x3F) << 12) | ((s.code_unit_at(2) & 0x3F) << 6) | (s.code_unit_at(3) & 0x3F)
+    }
+    Ok(cp.unsafe_to_char())
+  }
+}
+
+impl WriteJson for JsonValue {
+  fn write_json(self : JsonValue, sb : StringBuilder) -> Unit {
+    write_json(sb, self)
+  }
+}
+
+impl FromJson for JsonValue {
+  fn read_json(r : Reader) -> Result[JsonValue, DecodeError] {
+    rd_skip_ws(r)
+    let c = rd_peek(r)
+    if c == 123 {
+      r.begin_object()?
+      let fields : Array[JsonField] = []
+      while r.next_key()? {
+        let k = r.key()
+        // No path segments here: `parse` reports `<reason> at offset <n>`
+        // and a dynamic `JsonValue` field rarely needs more than the offset.
+        let v : JsonValue = JsonValue::read_json(r)?
+        fields.push(JsonField::{ key: k, value: v })
+      }
+      Ok(JObj(fields))
+    } else if c == 91 {
+      r.begin_array()?
+      let items : Array[JsonValue] = []
+      while r.next_element()? {
+        let v : JsonValue = JsonValue::read_json(r)?
+        items.push(v)
+      }
+      Ok(JArr(items))
+    } else if c == 34 {
+      let s = r.read_string()?
+      Ok(JStr(s))
+    } else if c == 116 || c == 102 {
+      let b = r.read_bool()?
+      Ok(JBool(b))
+    } else if c == 110 {
+      if rd_word(r, "null") {
+        Ok(JNull)
+      } else {
+        Err(rd_err(r, Syntax, "invalid literal"))
+      }
+    } else if c == 45 || (c >= 48 && c <= 57) {
+      let start = r.pos
+      let ns = num_scan(r.ns, r.src, start)
+      r.pos = ns.end
+      if ns.err != "" {
+        return Err(rd_err(r, Syntax, ns.err))
+      }
+      if ns.is_int && !ns.mag_overflow {
+        if !ns.neg && ns.mag <= 9223372036854775807UL {
+          return Ok(JInt(ns.mag.reinterpret_as_int64()))
+        }
+        if ns.neg && ns.mag <= 9223372036854775808UL {
+          return Ok(JInt(0L - ns.mag.reinterpret_as_int64()))
+        }
+      }
+      let d = rd_double_at(r, start, ns.end)?
+      Ok(JFloat(d))
+    } else if c < 0 {
+      Err(rd_err(r, Syntax, "unexpected end of input"))
+    } else {
+      Err(rd_err(r, Syntax, "unexpected " + rd_found(r)))
+    }
+  }
+}

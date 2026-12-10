@@ -1,0 +1,196 @@
+///| std/json numbers: the single JSON number scanner of the package (used by
+///| `parse` and by the streaming `Reader`) and `Double` formatting. Text ->
+///| `Double` conversion is the builtin `String::to_double` (see `rd_double_at`).
+
+/// Result of scanning one JSON number at `src[start..end)`; one per `Reader`,
+/// refilled in place by `num_scan` (no allocation per number).
+struct NumScan {
+  /// `""` when the text is a valid JSON number, otherwise the reason.
+  mut err : String
+  mut end : Int
+  mut neg : Bool
+  /// No fraction and no exponent.
+  mut is_int : Bool
+  /// Integer magnitude when `is_int` (valid only when `!mag_overflow`).
+  mut mag : UInt64
+  mut mag_overflow : Bool
+  /// Where the digits start, where the integer digits end (the `.`, if any),
+  /// where the fraction ends, and the exponent, saturated at +/-10^8.
+  mut digits : Int
+  mut dot : Int
+  mut mend : Int
+  mut exp : Int
+}
+
+fn num_scan_new() -> NumScan {
+  NumScan::{ err: "", end: 0, neg: false, is_int: false, mag: 0UL, mag_overflow: false, digits: 0, dot: -1, mend: 0, exp: 0 }
+}
+
+fn num_fail(ns : NumScan, err : String, end : Int) -> NumScan {
+  ns.err = err
+  ns.end = end
+  ns.is_int = false
+  ns
+}
+
+fn num_is_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn num_code(src : String, i : Int) -> Int {
+  if i < src.length() {
+    src.code_unit_at(i)
+  } else {
+    -1
+  }
+}
+
+/// Scans `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?` at `start`
+/// into `ns`. O(length); never allocates.
+fn num_scan(ns : NumScan, src : String, start : Int) -> NumScan {
+  let mut i = start
+  let mut neg = false
+  if num_code(src, i) == 45 {
+    neg = true
+    i = i + 1
+  }
+  ns.neg = neg
+  ns.mag = 0UL
+  ns.mag_overflow = false
+  let c0 = num_code(src, i)
+  if !num_is_digit(c0) {
+    return num_fail(ns, "expected digit", i)
+  }
+  let mut mag = 0UL
+  let mut ovf = false
+  let mut dot = -1
+  let mut exp = 0
+  if c0 == 48 {
+    i = i + 1
+    if num_is_digit(num_code(src, i)) {
+      return num_fail(ns, "leading zero in number", i)
+    }
+  } else {
+    while true {
+      let c = num_code(src, i)
+      if !num_is_digit(c) {
+        break
+      }
+      let d = (c - 48).to_int64().to_uint64()
+      // 1844674407370955161 * 10 + 5 is the largest value that still fits.
+      if mag > 1844674407370955161UL || (mag == 1844674407370955161UL && d > 5UL) {
+        ovf = true
+      } else if !ovf {
+        mag = mag * 10UL + d
+      }
+      i = i + 1
+    }
+  }
+  let mut is_int = true
+  dot = i
+  if num_code(src, i) == 46 {
+    is_int = false
+    i = i + 1
+    if !num_is_digit(num_code(src, i)) {
+      return num_fail(ns, "expected digit after decimal point", i)
+    }
+    while num_is_digit(num_code(src, i)) {
+      i = i + 1
+    }
+  }
+  let mend = i
+  if (num_code(src, i) | 32) == 101 {
+    is_int = false
+    i = i + 1
+    let sgn = num_code(src, i)
+    if sgn == 43 || sgn == 45 {
+      i = i + 1
+    }
+    if !num_is_digit(num_code(src, i)) {
+      return num_fail(ns, "expected digit in exponent", i)
+    }
+    while true {
+      let c = num_code(src, i)
+      if !num_is_digit(c) {
+        break
+      }
+      if exp < 100000000 {
+        exp = exp * 10 + c - 48
+      }
+      i = i + 1
+    }
+    if sgn == 45 {
+      exp = 0 - exp
+    }
+  }
+  ns.digits = if neg { start + 1 } else { start }
+  ns.mend = mend
+  ns.dot = dot
+  ns.exp = exp
+  ns.err = ""
+  ns.end = i
+  ns.is_int = is_int
+  ns.mag = mag
+  ns.mag_overflow = ovf
+  ns
+}
+
+/// The number `num_scan` just scanned into `ns`, rewritten without changing
+/// its value as `-?0.<digits>e<p>`: the significant digits as written, from the
+/// first to the last non-zero one (no rounding), with the decimal exponent
+/// folded in and `p` clamped to +/-400 (beyond that the value is 0 or Infinity
+/// whatever the digits). Every platform's `strtod` then reads the plainest
+/// form of the number.
+fn num_plain(ns : NumScan, src : String) -> String {
+  let dot = ns.dot
+  let mut f = -1
+  let mut l = 0
+  let mut i = ns.digits
+  while i < ns.mend {
+    if src.code_unit_at(i) > 48 {
+      if f < 0 {
+        f = i
+      }
+      l = i
+    }
+    i = i + 1
+  }
+  if f < 0 {
+    // all zeros: `0.0e<p>`, keeping the sign
+    f = ns.digits
+    l = f
+  }
+  // decimal point position relative to the first significant digit
+  let mut p = ns.exp + (if f > dot { dot - f + 1 } else { dot - f })
+  p = if p > 400 { 400 } else if p < -400 { -400 } else { p }
+  let sb = StringBuilder()
+  sb.write_string(if ns.neg { "-0." } else { "0." })
+  let split = dot > f && dot < l
+  sb.write_substring(src, f, if split { dot } else { l + 1 })
+  if split {
+    sb.write_substring(src, dot + 1, l + 1)
+  }
+  sb.write_char('e')
+  sb.write_string(p.to_string())
+  sb.to_string()
+}
+
+fn num_is_finite(d : Double) -> Bool {
+  d == d && d - d == 0.0
+}
+
+/// Writes `d` as `Double::to_string` prints it (the shortest of `%.15g` /
+/// `%.17g` that round-trips), plus `.0` when that text has neither a `.` nor an
+/// exponent, so the value reads back as a float. NaN and +/-Infinity have no
+/// JSON form: `null`.
+pub fn write_json_double(sb : StringBuilder, d : Double) -> Unit {
+  if !num_is_finite(d) {
+    sb.write_string("null")
+    return
+  }
+  let s = d.to_string()
+  sb.write_string(s)
+  if !s.contains(".") && !s.contains("e") {
+    sb.write_string(".0")
+  }
+}

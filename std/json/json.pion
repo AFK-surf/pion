@@ -59,372 +59,15 @@ pub fn field(key : String, value : JsonValue) -> JsonField {
   JsonField::{ key: key, value: value }
 }
 
-struct JsonParser {
-  src : String
-  mut pos : Int
-}
-
-fn jp_err(p : JsonParser, msg : String) -> String {
-  msg + " at offset " + p.pos.to_string()
-}
-
-fn jp_skip_ws(p : JsonParser) -> Unit {
-  while p.pos < p.src.length() {
-    let c = p.src.code_unit_at(p.pos)
-    if c == 32 || c == 9 || c == 10 || c == 13 {
-      p.pos = p.pos + 1
-    } else {
-      break
-    }
-  }
-}
-
-fn jp_peek(p : JsonParser) -> Int {
-  if p.pos < p.src.length() {
-    p.src.code_unit_at(p.pos)
-  } else {
-    -1
-  }
-}
-
-fn jp_expect_word(p : JsonParser, word : String) -> Bool {
-  let n = word.length()
-  if p.pos + n > p.src.length() {
-    return false
-  }
-  let mut i = 0
-  while i < n {
-    if p.src.code_unit_at(p.pos + i) != word.code_unit_at(i) {
-      return false
-    }
-    i = i + 1
-  }
-  p.pos = p.pos + n
-  true
-}
-
-fn jp_hex_val(c : Int) -> Int {
-  if c >= 48 && c <= 57 {
-    c - 48
-  } else if c >= 97 && c <= 102 {
-    c - 87
-  } else if c >= 65 && c <= 70 {
-    c - 55
-  } else {
-    -1
-  }
-}
-
-fn jp_read_hex4(p : JsonParser) -> Result[Int, String] {
-  if p.pos + 4 > p.src.length() {
-    return Err(jp_err(p, "truncated \\u escape"))
-  }
-  let mut v = 0
-  let mut i = 0
-  while i < 4 {
-    let h = jp_hex_val(p.src.code_unit_at(p.pos + i))
-    if h < 0 {
-      return Err(jp_err(p, "invalid \\u escape"))
-    }
-    v = v * 16 + h
-    i = i + 1
-  }
-  p.pos = p.pos + 4
-  Ok(v)
-}
-
-fn jp_parse_string(p : JsonParser) -> Result[String, String] {
-  // p.pos is at the opening quote
-  p.pos = p.pos + 1
-  let start = p.pos
-  let n = p.src.length()
-  while p.pos < n {
-    let c = p.src.code_unit_at(p.pos)
-    if c == 34 {
-      let s = p.src.slice(start, p.pos)
-      p.pos = p.pos + 1
-      return Ok(s)
-    }
-    if c < 32 {
-      return Err(jp_err(p, "unescaped control character in string"))
-    }
-    if c == 92 {
-      break
-    }
-    p.pos = p.pos + 1
-  }
-  if p.pos >= n {
-    return Err(jp_err(p, "unterminated string"))
-  }
-  let sb = StringBuilder()
-  let mut run_start = start
-  while p.pos < n {
-    let c = p.src.code_unit_at(p.pos)
-    if c == 34 {
-      sb.write_string(p.src.slice(run_start, p.pos))
-      p.pos = p.pos + 1
-      return Ok(sb.to_string())
-    }
-    if c < 32 {
-      return Err(jp_err(p, "unescaped control character in string"))
-    }
-    if c == 92 {
-      sb.write_string(p.src.slice(run_start, p.pos))
-      p.pos = p.pos + 1
-      if p.pos >= n {
-        return Err(jp_err(p, "unterminated escape"))
-      }
-      let e = p.src.code_unit_at(p.pos)
-      p.pos = p.pos + 1
-      if e == 34 {
-        sb.write_char('"')
-      } else if e == 92 {
-        sb.write_char('\\')
-      } else if e == 47 {
-        sb.write_char('/')
-      } else if e == 98 {
-        sb.write_char((8).unsafe_to_char())
-      } else if e == 102 {
-        sb.write_char((12).unsafe_to_char())
-      } else if e == 110 {
-        sb.write_char('\n')
-      } else if e == 114 {
-        sb.write_char('\r')
-      } else if e == 116 {
-        sb.write_char('\t')
-      } else if e == 117 {
-        let mut cp = jp_read_hex4(p)?
-        if cp >= 55296 && cp <= 56319 {
-          // high surrogate: must be followed by `\uDC00..\uDFFF`
-          if !jp_expect_word(p, "\\u") {
-            return Err(jp_err(p, "unpaired surrogate in \\u escape"))
-          }
-          let lo = jp_read_hex4(p)?
-          if lo < 56320 || lo > 57343 {
-            return Err(jp_err(p, "invalid low surrogate in \\u escape"))
-          }
-          cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
-        } else if cp >= 56320 && cp <= 57343 {
-          return Err(jp_err(p, "unpaired surrogate in \\u escape"))
-        }
-        sb.write_char(cp.unsafe_to_char())
-      } else {
-        p.pos = p.pos - 1
-        return Err(jp_err(p, "invalid escape character"))
-      }
-      run_start = p.pos
-    } else {
-      p.pos = p.pos + 1
-    }
-  }
-  Err(jp_err(p, "unterminated string"))
-}
-
-fn jp_is_digit(c : Int) -> Bool {
-  c >= 48 && c <= 57
-}
-
-fn pow10(n : Int) -> Double {
-  let mut r = 1.0
-  let mut i = 0
-  while i < n {
-    r = r * 10.0
-    i = i + 1
-  }
-  r
-}
-
-fn jp_parse_number(p : JsonParser) -> Result[JsonValue, String] {
-  let mut neg = false
-  if jp_peek(p) == 45 {
-    neg = true
-    p.pos = p.pos + 1
-  }
-  if !jp_is_digit(jp_peek(p)) {
-    return Err(jp_err(p, "expected digit"))
-  }
-  // All digits go into one mantissa; the decimal point and exponent become a
-  // single power-of-ten scale applied at the end (one rounding step).
-  let mut ival = 0L
-  let mut mant = 0.0
-  let mut int_digits = 0
-  if jp_peek(p) == 48 {
-    p.pos = p.pos + 1
-    int_digits = 1
-    if jp_is_digit(jp_peek(p)) {
-      return Err(jp_err(p, "leading zero in number"))
-    }
-  } else {
-    while jp_is_digit(jp_peek(p)) {
-      let d = jp_peek(p) - 48
-      ival = ival * 10L + d.to_int64()
-      mant = mant * 10.0 + (d as Double)
-      int_digits = int_digits + 1
-      p.pos = p.pos + 1
-    }
-  }
-  let mut is_float = false
-  let mut scale = 0
-  if jp_peek(p) == 46 {
-    is_float = true
-    p.pos = p.pos + 1
-    if !jp_is_digit(jp_peek(p)) {
-      return Err(jp_err(p, "expected digit after decimal point"))
-    }
-    while jp_is_digit(jp_peek(p)) {
-      mant = mant * 10.0 + ((jp_peek(p) - 48) as Double)
-      scale = scale - 1
-      p.pos = p.pos + 1
-    }
-  }
-  let c = jp_peek(p)
-  if c == 101 || c == 69 {
-    is_float = true
-    p.pos = p.pos + 1
-    let mut eneg = false
-    if jp_peek(p) == 43 {
-      p.pos = p.pos + 1
-    } else if jp_peek(p) == 45 {
-      eneg = true
-      p.pos = p.pos + 1
-    }
-    if !jp_is_digit(jp_peek(p)) {
-      return Err(jp_err(p, "expected digit in exponent"))
-    }
-    let mut ex = 0
-    while jp_is_digit(jp_peek(p)) {
-      if ex < 10000 {
-        ex = ex * 10 + (jp_peek(p) - 48)
-      }
-      p.pos = p.pos + 1
-    }
-    scale = if eneg { scale - ex } else { scale + ex }
-  }
-  if !is_float && int_digits > 18 {
-    // Too large for Int64 without overflow: keep it as a float.
-    is_float = true
-  }
-  if is_float {
-    let dval = if scale < 0 {
-      mant / pow10(0 - scale)
-    } else {
-      mant * pow10(scale)
-    }
-    Ok(JFloat(if neg { 0.0 - dval } else { dval }))
-  } else {
-    Ok(JInt(if neg { 0L - ival } else { ival }))
-  }
-}
-
-fn jp_parse_value(p : JsonParser, depth : Int) -> Result[JsonValue, String] {
-  if depth > 512 {
-    return Err(jp_err(p, "nesting too deep"))
-  }
-  jp_skip_ws(p)
-  let c = jp_peek(p)
-  if c < 0 {
-    Err(jp_err(p, "unexpected end of input"))
-  } else if c == 110 {
-    if jp_expect_word(p, "null") {
-      Ok(JNull)
-    } else {
-      Err(jp_err(p, "invalid literal"))
-    }
-  } else if c == 116 {
-    if jp_expect_word(p, "true") {
-      Ok(JBool(true))
-    } else {
-      Err(jp_err(p, "invalid literal"))
-    }
-  } else if c == 102 {
-    if jp_expect_word(p, "false") {
-      Ok(JBool(false))
-    } else {
-      Err(jp_err(p, "invalid literal"))
-    }
-  } else if c == 34 {
-    let s = jp_parse_string(p)?
-    Ok(JStr(s))
-  } else if c == 91 {
-    jp_parse_array(p, depth)
-  } else if c == 123 {
-    jp_parse_object(p, depth)
-  } else if c == 45 || jp_is_digit(c) {
-    jp_parse_number(p)
-  } else {
-    Err(jp_err(p, "unexpected character '" + p.src.slice(p.pos, p.pos + 1) + "'"))
-  }
-}
-
-fn jp_parse_array(p : JsonParser, depth : Int) -> Result[JsonValue, String] {
-  p.pos = p.pos + 1
-  let items : Array[JsonValue] = []
-  jp_skip_ws(p)
-  if jp_peek(p) == 93 {
-    p.pos = p.pos + 1
-    return Ok(JArr(items))
-  }
-  while true {
-    let v = jp_parse_value(p, depth + 1)?
-    items.push(v)
-    jp_skip_ws(p)
-    let c = jp_peek(p)
-    if c == 44 {
-      p.pos = p.pos + 1
-    } else if c == 93 {
-      p.pos = p.pos + 1
-      return Ok(JArr(items))
-    } else {
-      return Err(jp_err(p, "expected ',' or ']' in array"))
-    }
-  }
-  Err(jp_err(p, "unterminated array"))
-}
-
-fn jp_parse_object(p : JsonParser, depth : Int) -> Result[JsonValue, String] {
-  p.pos = p.pos + 1
-  let fields : Array[JsonField] = []
-  jp_skip_ws(p)
-  if jp_peek(p) == 125 {
-    p.pos = p.pos + 1
-    return Ok(JObj(fields))
-  }
-  while true {
-    jp_skip_ws(p)
-    if jp_peek(p) != 34 {
-      return Err(jp_err(p, "expected string key in object"))
-    }
-    let key = jp_parse_string(p)?
-    jp_skip_ws(p)
-    if jp_peek(p) != 58 {
-      return Err(jp_err(p, "expected ':' after object key"))
-    }
-    p.pos = p.pos + 1
-    let v = jp_parse_value(p, depth + 1)?
-    fields.push(JsonField::{ key: key, value: v })
-    jp_skip_ws(p)
-    let c = jp_peek(p)
-    if c == 44 {
-      p.pos = p.pos + 1
-    } else if c == 125 {
-      p.pos = p.pos + 1
-      return Ok(JObj(fields))
-    } else {
-      return Err(jp_err(p, "expected ',' or '}' in object"))
-    }
-  }
-  Err(jp_err(p, "unterminated object"))
-}
-
-/// Parses one JSON document; errors carry the byte offset where parsing stopped.
+/// Parses one JSON document; errors carry the byte offset where parsing stopped
+/// (`<reason> at offset <n>`). Strict RFC 8259 with a nesting limit of 512;
+/// shares its scanner (strings, correctly rounded numbers) with `Reader`.
 pub fn parse(input : String) -> Result[JsonValue, String] {
-  let p = JsonParser::{ src: input, pos: 0 }
-  let v = jp_parse_value(p, 0)?
-  jp_skip_ws(p)
-  if p.pos != input.length() {
-    return Err(jp_err(p, "trailing characters after JSON value"))
+  let r = reader_with_depth(input, 512)
+  match finish(r, JsonValue::read_json(r)) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.reason + " at offset " + e.offset.to_string())
   }
-  Ok(v)
 }
 
 fn hex_digit(n : Int) -> Char {
@@ -435,7 +78,56 @@ fn hex_digit(n : Int) -> Char {
   }
 }
 
-/// Writes `s` as a quoted JSON string with full escaping.
+/// Length of the well-formed UTF-8 sequence starting at `i` (1..4), or 0 when
+/// the bytes there are not well-formed UTF-8 (overlong, surrogate, > U+10FFFF,
+/// truncated, stray continuation byte).
+fn utf8_seq_len(s : String, i : Int) -> Int {
+  let n = s.length()
+  let c = s.code_unit_at(i)
+  if c < 0x80 {
+    return 1
+  }
+  let (len, lo, hi) = if c >= 0xC2 && c <= 0xDF {
+    (2, 0x80, 0xBF)
+  } else if c == 0xE0 {
+    (3, 0xA0, 0xBF)
+  } else if c >= 0xE1 && c <= 0xEC {
+    (3, 0x80, 0xBF)
+  } else if c == 0xED {
+    (3, 0x80, 0x9F)
+  } else if c >= 0xEE && c <= 0xEF {
+    (3, 0x80, 0xBF)
+  } else if c == 0xF0 {
+    (4, 0x90, 0xBF)
+  } else if c >= 0xF1 && c <= 0xF3 {
+    (4, 0x80, 0xBF)
+  } else if c == 0xF4 {
+    (4, 0x80, 0x8F)
+  } else {
+    (0, 0, 0)
+  }
+  if len == 0 || i + len > n {
+    return 0
+  }
+  let c1 = s.code_unit_at(i + 1)
+  if c1 < lo || c1 > hi {
+    return 0
+  }
+  let mut k = 2
+  while k < len {
+    let ck = s.code_unit_at(i + k)
+    if ck < 0x80 || ck > 0xBF {
+      return 0
+    }
+    k = k + 1
+  }
+  len
+}
+
+/// Writes `s` as a quoted JSON string: `"`, `\` and control characters are
+/// escaped (`\n`, `\t`, ... or `\u00XX`), everything else is copied; each
+/// byte that is not part of well-formed UTF-8 becomes U+FFFD (as Go does), so
+/// the output is always valid UTF-8.
 // Keep RFC 8259 string escaping in sync with std/http/http.pion (http_write_json_string).
 pub fn write_json_string(sb : StringBuilder, s : String) -> Unit {
   sb.write_char('"')
@@ -444,46 +136,47 @@ pub fn write_json_string(sb : StringBuilder, s : String) -> Unit {
   let mut i = 0
   while i < n {
     let c = s.code_unit_at(i)
-    if c == 34 || c == 92 || c < 32 {
-      sb.write_string(s.slice(run_start, i))
-      if c == 34 {
-        sb.write_string("\\\"")
-      } else if c == 92 {
-        sb.write_string("\\\\")
-      } else if c == 10 {
-        sb.write_string("\\n")
-      } else if c == 13 {
-        sb.write_string("\\r")
-      } else if c == 9 {
-        sb.write_string("\\t")
-      } else if c == 8 {
-        sb.write_string("\\b")
-      } else if c == 12 {
-        sb.write_string("\\f")
-      } else {
-        sb.write_string("\\u00")
-        sb.write_char(hex_digit(c / 16))
-        sb.write_char(hex_digit(c % 16))
+    if c >= 32 && c != 34 && c != 92 && c < 0x80 {
+      i = i + 1
+      continue
+    }
+    if c >= 0x80 {
+      let len = utf8_seq_len(s, i)
+      if len > 0 {
+        i = i + len
+        continue
       }
-      run_start = i + 1
+      sb.write_string(s.slice(run_start, i))
+      sb.write_char((0xFFFD).unsafe_to_char())
+      i = i + 1
+      run_start = i
+      continue
+    }
+    sb.write_string(s.slice(run_start, i))
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 13 {
+      sb.write_string("\\r")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else if c == 8 {
+      sb.write_string("\\b")
+    } else if c == 12 {
+      sb.write_string("\\f")
+    } else {
+      sb.write_string("\\u00")
+      sb.write_char(hex_digit(c / 16))
+      sb.write_char(hex_digit(c % 16))
     }
     i = i + 1
+    run_start = i
   }
   sb.write_string(s.slice(run_start, n))
   sb.write_char('"')
-}
-
-fn write_json_float(sb : StringBuilder, d : Double) -> Unit {
-  if d != d || d - d != 0.0 {
-    // NaN or +/-Infinity have no JSON form.
-    sb.write_string("null")
-    return
-  }
-  let s = d.to_string()
-  sb.write_string(s)
-  if !s.contains(".") && !s.contains("e") && !s.contains("E") {
-    sb.write_string(".0")
-  }
 }
 
 fn write_json(sb : StringBuilder, v : JsonValue) -> Unit {
@@ -491,7 +184,7 @@ fn write_json(sb : StringBuilder, v : JsonValue) -> Unit {
     JNull => sb.write_string("null")
     JBool(b) => sb.write_string(if b { "true" } else { "false" })
     JInt(n) => sb.write_string(n.to_string())
-    JFloat(d) => write_json_float(sb, d)
+    JFloat(d) => write_json_double(sb, d)
     JStr(s) => write_json_string(sb, s)
     JArr(items) => {
       sb.write_char('[')
