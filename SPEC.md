@@ -1691,8 +1691,9 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
   ]
 }
 ```
-- `warnings` (optional, present only when non-empty, never affecting `ok` or the exit code): package-graph warnings, currently `W_STD_DUPLICATE` (§6) objects `{"code","package","dir","message","fixit"}`;
-  `pionc lint` reports the same field.
+- `warnings` (optional, present only when non-empty, never affecting `ok` or the exit code): package-graph warnings (§6), first every `W_STD_DUPLICATE` object `{"code","package","dir","message","fixit"}`, then every `W_DUPLICATE_PACKAGE` object `{"code","package","sources","message","fixit"}`;
+  with several targets (separate package graphs) all `W_STD_DUPLICATE` objects of every graph come first (target-group order, then package order), then all `W_DUPLICATE_PACKAGE` objects (target-group order, then byte order of the name).
+  `pionc lint` and `pionc check --server` (§5.7) report the same field.
 - `E_PARSE` noise control: parser `E_PARSE` diagnostics at a `(line, col)` already reported by the lexer (or exact duplicate `(line, col, message)` parser diagnostics) are deduplicated;
   downstream type-checker diagnostics whose line falls inside the enclosing top-level declaration range of an `E_PARSE` error are suppressed while unaffected sibling declarations, clean sibling files, and recoverable `E_HABIT_*` diagnostics continue to report normally.
 - `edits` (optional, emitted only when non-empty): source patches `[{"file","line","col","end_line","end_col","replacement","applicability"}]` replacing the 1-based range `[line:col, end_line:end_col)` (end exclusive, columns in bytes;
@@ -2009,9 +2010,10 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
     - All paths in `files`, `removed`, and `filter_files` must be root-relative `.pion` paths with `/` separators (no `\`, NUL, leading/trailing `/`, empty segments, `.`/`..`, drive prefixes, duplicates, case-insensitive collisions within or across `files`/`removed`/`filter_files` and active paths on all platforms, or `files`/`removed` overlap;
       `removed` paths must exist in the baseline).
     - `filter_files` is 3-state when `include_types: true`: omitted = all root files, `[]` = zero files, `[...]` = only listed root-relative files.
-    - Response: `{"id": ..., "ok": bool, "diagnostics": [...], "types": [...]}` (`"types"` included iff `include_types: true`, same schema as `query types` `files`).
+    - Response: `{"id": ..., "ok": bool, "diagnostics": [...], "warnings": [...], "types": [...]}` (`"types"` included iff `include_types: true`, same schema as `query types` `files`;
+      `"warnings"` included iff the root package's dependency closure has `W_STD_DUPLICATE` / `W_DUPLICATE_PACKAGE` warnings (§6), same objects as `pionc check` (§5.1), never affecting `ok`).
   - `{"id": ..., "reload": true}`: atomically rebuilds the workspace/upstream/baseline snapshot from disk;
-    swaps only on success (`{"id": ..., "ok": <upstream_diags==0>, "reloaded": true, "diagnostics": [...]}`), retaining the previous snapshot intact on fatal load failure (`protocol_error`).
+    swaps only on success (`{"id": ..., "ok": <upstream_diags==0>, "reloaded": true, "diagnostics": [...]}`, plus the reloaded graph's `"warnings"` when non-empty), retaining the previous snapshot intact on fatal load failure (`protocol_error`).
   - `{"id": ..., "quit": true}`: emits `{"id": ..., "ok": true, "quit": true}` and exits `0`.
 
 ### 5.8 `pionc bench [--json] [--package|-p <name>] [--filter <substr>] [--target <t>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [path]`
@@ -2366,9 +2368,23 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     `pionc fetch --json` reports them with `"source":"std"`.
   - **Errors** (exit `1`, `--json`: `{"ok":false,"code":"...","error":"..."}`, text: `error[CODE]: ...`): `E_STD_NOT_FOUND` — no standard library in any of the three places (reinstall with `scripts/install.sh` or set `PION_SRC=<pion checkout>`);
     `E_STD_UNKNOWN_PACKAGE` — no `<std root>/<name>/pion.toml` (the error lists the available packages and suggests `pionc add <name>` for a registry package).
-  - **`W_STD_DUPLICATE`**: a graph holding `std|<name>` and another package `<name>` loaded from a directory `.../std/<name>` (a `git` dependency with `subdir = "std/<name>"`, or a `path` into a pion checkout) has two distinct, type-incompatible copies;
+  - **Unit of the package-graph warnings**: one checked root, i.e. the dependency closure (the root and its transitive dependencies along the edges the command resolves) of a package the command checks: for `pionc check`, every package `--package` / `--exclude` select (all of them without filters) over production `[dependencies]`;
+    for `pionc lint`, every package of the graph, its own `[dev-dependencies]` joining its `[dependencies]` at the first hop only (a dependency's dev-dependencies never reach the root's build) and production `[dependencies]` beyond;
+    for `pionc check --server`, the root package (`--package`) over production `[dependencies]`.
+    A warning needs two copies inside one such closure, so workspace members that each use their own copy and never meet in one closure are not warned;
+    a graph without any `declared_name` under two `canon_id`s skips the closures altogether.
+  - **`W_STD_DUPLICATE`**: a closure holding `std|<name>` and another package `<name>` loaded from a directory `.../std/<name>` (a `git` dependency with `subdir = "std/<name>"`, or a `path` into a pion checkout) has two distinct, type-incompatible copies;
     they are never unified.
-    `pionc check` and `pionc lint` keep their exit code and append `"warnings":[{"code":"W_STD_DUPLICATE","package","dir","message","fixit"}]` to their JSON (the field is present only when non-empty), the fix-it naming `<name> = { std = true }`.
+    `pionc check`, `pionc check --server` and `pionc lint` keep their exit code and append `"warnings":[{"code":"W_STD_DUPLICATE","package","dir","message","fixit"}]` to their JSON (the field is present only when non-empty), the fix-it naming `<name> = { std = true }`.
+  - **`W_DUPLICATE_PACKAGE`**: a closure that holds one `declared_name` under two or more distinct `canon_id`s (from two or more sources: a `git` dependency and a local `path` copy, two repositories, two `subdir`s or two revisions that no root pin unifies) compiles and links every copy separately (each copy's code and data land in the binary) and their types do not mix.
+    Multi-source coexistence stays legal (§1), so this is a warning only, in the same `warnings` field and with the same rules as `W_STD_DUPLICATE` (never changing `ok`, the exit code or any CAS key), after the `W_STD_DUPLICATE` objects.
+    The copies `W_STD_DUPLICATE` reports in that closure are left out, so a `std` package and its `.../std/<name>` copy are reported once;
+    a further copy elsewhere is still a `W_DUPLICATE_PACKAGE` (listing `std <name>` among its sources).
+    One object `{"code":"W_DUPLICATE_PACKAGE","package":"<name>","sources":[...],"message","fixit"}` per affected name, in byte order of the name;
+    `sources` are the union over the warned closures of the copies' sources, deduplicated and sorted (the message's count is their number), in the form of the `E_TYPE_MISMATCH` fix-it (`git <url>@<rev[0..12]>`, `git <url>@<rev[0..12]> (subdir <s>)`, `path <rel_locator>` with every `|` of the locator kept, `std <name>`);
+    a `path` locator is relative to the anchor (the workspace root or the standalone root package directory), so a target outside the anchor spells the segments climbing out of it (`../../opt/x/json`, or `../D:/x/json` across Windows drives);
+    each listed source meets at least one other in some checked closure, not necessarily all of them in one;
+    the fix-it is to make every package depending on `<name>` take it from the same source (the same `git` url, rev and subdir, or the same `path`), `sources` listing the ones in use.
 - **Git dependencies, `pion.lock`, `--locked` & `--offline`**: git dependencies resolve into the global shared cache `$PION_CACHE_DIR/git/` (default `~/.cache/pion/git/`): bare repos `repos-v2/<sha256(url)>.git` configured with `gc.auto=0` / `maintenance.auto=false` and populated via batched shallow `--no-tags --depth=1` fetches (up to 64 locked commits per canonical URL in one call, or targeted `--depth=1` ref fetch for unlocked `tag`/`branch`/`HEAD`/full-hex `rev`, anchoring OID-fetched commits under `refs/pion/keep/<rev>` so `git gc` never collects commits needed for offline re-materialization after pruning, and falling back automatically to `--unshallow` full fetch on remotes that reject shallow OID wants;
   isolated from legacy `repos/<sha256(url)>.git` full mirrors so older `pionc` binaries sharing the cache never hit shallow repos,
   while pre-existing legacy mirrors are reused read-only when they already hold a locked `rev`), full read-only checkouts `checkouts/<rev>` (no `.git`,

@@ -3404,4 +3404,230 @@ if [ "$LOCAL_SPLIT_RC" -eq 0 ] || \
 fi
 echo "21. Monorepo diamond same-repo+same-subdir root_pins (URL equivalence, subdir isolation, synthetic tier1>tier2, root package attribution, local-dev fixit) -> OK"
 
+# ============================================================================
+# 22. W_DUPLICATE_PACKAGE: one package name loaded from several sources (a git
+#     tag reached through a library + a local `path` copy at the root, and two
+#     `path` copies of another package) is a `warnings` entry of `check`,
+#     `check --server` (check + reload responses) and `lint`, never an error;
+#     one entry per name in byte order with sorted host-path-free `sources`.
+#     Same-source diamonds (section 1) keep the output byte-identical.
+# ============================================================================
+DUPW="$TMP_DIR/dupw"
+mkdir -p "$DUPW/repo/pkgs/json/src" "$DUPW/vendor/json/src" "$DUPW/vendor/zeta/src" \
+         "$DUPW/vendor2/zeta/src" "$DUPW/lib_a/src" "$DUPW/app/src"
+printf '[package]\nname = "json"\nversion = "0.1.0"\n' > "$DUPW/repo/pkgs/json/pion.toml"
+echo 'pub fn ver() -> Int { 10 }' > "$DUPW/repo/pkgs/json/src/lib.pion"
+git -C "$DUPW/repo" init -q
+git -C "$DUPW/repo" add .
+git -C "$DUPW/repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q -m v1
+git -C "$DUPW/repo" tag v1
+DUPW_REV12="$(git -C "$DUPW/repo" rev-parse HEAD | cut -c1-12)"
+cp "$DUPW/repo/pkgs/json/pion.toml" "$DUPW/vendor/json/pion.toml"
+echo 'pub fn ver() -> Int { 20 }' > "$DUPW/vendor/json/src/lib.pion"
+for z in vendor vendor2; do
+  printf '[package]\nname = "zeta"\nversion = "0.1.0"\n' > "$DUPW/$z/zeta/pion.toml"
+  echo 'pub fn z() -> Int { 1 }' > "$DUPW/$z/zeta/src/lib.pion"
+done
+cat > "$DUPW/lib_a/pion.toml" <<EOF
+[package]
+name = "lib_a"
+version = "0.1.0"
+
+[dependencies]
+json = { git = "file://$DUPW/repo", tag = "v1", subdir = "pkgs/json" }
+zeta = { path = "../vendor2/zeta" }
+EOF
+printf 'import "json"\nimport "zeta"\n\npub fn a() -> Int {\n  json::ver() + zeta::z()\n}\n' > "$DUPW/lib_a/src/lib.pion"
+cat > "$DUPW/app/pion.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+zeta = { path = "../vendor/zeta" }
+lib_a = { path = "../lib_a" }
+json = { path = "../vendor/json" }
+EOF
+printf 'import "lib_a"\nimport "json"\nimport "zeta"\n\npub fn main() -> Int {\n  lib_a::a() + json::ver() + zeta::z() - 32\n}\n' > "$DUPW/app/src/main.pion"
+# Every check / lint JSON document must carry exactly these two warnings.
+dupw_assert() {
+  printf '%s' "$1" | python3 -c '
+import json, sys
+rev, label, root = sys.argv[1], sys.argv[2], sys.argv[3]
+doc = json.loads(sys.stdin.read())
+def fail(msg):
+    sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE (%s): %s\n" % (label, msg))
+    sys.exit(1)
+if doc.get("ok") is not True or doc.get("diagnostics") != []:
+    fail("ok/diagnostics changed: %r" % doc)
+ws = doc.get("warnings")
+if not isinstance(ws, list) or [w.get("code") for w in ws] != ["W_DUPLICATE_PACKAGE"] * 2:
+    fail("expected two W_DUPLICATE_PACKAGE warnings: %r" % ws)
+if [w["package"] for w in ws] != ["json", "zeta"]:
+    fail("not in package-name order: %r" % ws)
+want = [["git file://%s/repo@%s (subdir pkgs/json)" % (root, rev), "path ../vendor/json"],
+        ["path ../vendor/zeta", "path ../vendor2/zeta"]]
+if [w["sources"] for w in ws] != want:
+    fail("sources %r != %r" % ([w["sources"] for w in ws], want))
+for w in ws:
+    if set(w) != {"code", "package", "sources", "message", "fixit"}:
+        fail("unexpected keys %r" % sorted(w))
+    if "from 2 different sources" not in w["message"] or "from the same source" not in w["fixit"] or "`%s`" % w["package"] not in w["fixit"]:
+        fail("message/fixit: %r" % w)
+    if "loaded from %d different sources" % len(w["sources"]) not in w["message"]:
+        fail("copy count != len(sources): %r" % w)
+' "$DUPW_REV12" "$2" "$DUPW"
+}
+dupw_assert "$("$PIONC" check --json "$DUPW/app")" "check --json"
+# `check` prints the same JSON document without --json (exit 0 under set -e).
+dupw_assert "$("$PIONC" check "$DUPW/app")" "check"
+dupw_assert "$("$PIONC" lint --json "$DUPW/app")" "lint --json"
+# Not a compile error: the build links both copies and runs.
+"$PIONC" build -o "$TMP_DIR/dupw_bin" "$DUPW/app"
+"$TMP_DIR/dupw_bin" || { echo "FAIL: W_DUPLICATE_PACKAGE app exited non-zero" >&2; exit 1; }
+DUPW_SRV="$(printf '{"id":1}\n{"id":2,"reload":true}\n{"id":3,"quit":true}\n' | "$PIONC" check --server "$DUPW/app")"
+dupw_assert "$(printf '%s\n' "$DUPW_SRV" | sed -n 1p | sed 's/^{"id":1,/{/')" "check --server check"
+dupw_assert "$(printf '%s\n' "$DUPW_SRV" | sed -n 2p | sed 's/^{"id":2,/{/; s/"reloaded":true,//')" "check --server reload"
+# Same source under two aliases (the section 1 diamond): no `warnings` field at all.
+DIA_CHK="$("$PIONC" check --json "$TMP_DIR/diamond/app")"
+[ "$DIA_CHK" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond check output changed: $DIA_CHK" >&2; exit 1; }
+DIA_LINT="$("$PIONC" lint --json "$TMP_DIR/diamond/app")"
+[ "$DIA_LINT" = '{"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond lint output changed: $DIA_LINT" >&2; exit 1; }
+DIA_SRV="$(printf '{"id":1}\n{"id":2,"quit":true}\n' | "$PIONC" check --server "$TMP_DIR/diamond/app" | sed -n 1p)"
+[ "$DIA_SRV" = '{"id":1,"ok":true,"diagnostics":[]}' ] || { echo "FAIL: diamond check --server output changed: $DIA_SRV" >&2; exit 1; }
+echo "22. W_DUPLICATE_PACKAGE in check/check --server/lint (git+path, path+path), same-source diamond silent -> OK"
+
+# ============================================================================
+# 23. W_DUPLICATE_PACKAGE is judged per checked package: a name is reported
+#     only when the dependency closure of one checked package (the packages
+#     `check` selects, every package for `lint`, the `--package` root for
+#     `check --server`) holds two copies. Workspace members that each use their
+#     own copy and never meet are silent; `sources` keep `|` in path locators
+#     and the message's count equals `sources`' length.
+# ============================================================================
+DWS="$TMP_DIR/dupws"
+dws_pkg() { # dir name deps-lines body
+  mkdir -p "$1/src"
+  printf '[package]\nname = "%s"\nversion = "0.1.0"\n\n[dependencies]\n%s\n' "$2" "$3" > "$1/pion.toml"
+  printf '%s\n' "$4" > "$1/src/lib.pion"
+}
+dws_pkg "$DWS/one/v1/json" json "" 'pub fn ver() -> Int { 1 }'
+dws_pkg "$DWS/one/v2/json" json "" 'pub fn ver() -> Int { 2 }'
+dws_pkg "$DWS/one/ma" ma 'json = { path = "../v1/json" }' 'import "json"
+pub fn a() -> Int { json::ver() }'
+dws_pkg "$DWS/one/mb" mb 'json = { path = "../v2/json" }' 'import "json"
+pub fn b() -> Int { json::ver() }'
+printf '[workspace]\nmembers = ["ma", "mb"]\n' > "$DWS/one/pion.toml"
+# (a) Two members with their own copy, never in one closure: silent everywhere.
+DWS_CLEAN='{"ok":true,"diagnostics":[]}'
+dws_silent() { # label output
+  [ "$2" = "$DWS_CLEAN" ] || { echo "FAIL: W_DUPLICATE_PACKAGE false positive ($1): $2" >&2; exit 1; }
+}
+dws_silent "disjoint members: check" "$("$PIONC" check --json "$DWS/one")"
+dws_silent "disjoint members: check --package ma" "$("$PIONC" check --json --package ma "$DWS/one")"
+dws_silent "disjoint members: check --exclude ma" "$("$PIONC" check --json --exclude ma "$DWS/one")"
+dws_silent "disjoint members: lint" "$("$PIONC" lint --json "$DWS/one")"
+dws_silent "disjoint members: check --server --package ma" \
+  "$(printf '{"id":1}\n{"id":2,"quit":true}\n' | "$PIONC" check --server --package ma "$DWS/one" | sed -n 1p | sed 's/^{"id":1,/{/')"
+# (b) A third member depending on both: reported, but not when only an
+#     unrelated member is checked.
+cp -R "$DWS/one" "$DWS/two"
+dws_pkg "$DWS/two/mc" mc 'ma = { path = "../ma" }
+mb = { path = "../mb" }' 'import "ma"
+import "mb"
+pub fn c() -> Int { ma::a() + mb::b() }'
+printf '[workspace]\nmembers = ["ma", "mb", "mc"]\n' > "$DWS/two/pion.toml"
+dws_warns() { # label output
+  printf '%s' "$2" | python3 -c '
+import json, re, sys
+label = sys.argv[1]
+doc = json.loads(sys.stdin.read())
+ws = doc.get("warnings") or []
+want = ["path v1/json", "path v2/json"]
+if doc.get("ok") is not True or [(w["code"], w["package"], w["sources"]) for w in ws] != [("W_DUPLICATE_PACKAGE", "json", want)]:
+    sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE (%s): %r\n" % (label, doc)); sys.exit(1)
+m = re.search(r"loaded from ([0-9]+) different sources", ws[0]["message"])
+if not m or int(m.group(1)) != len(ws[0]["sources"]):
+    sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE (%s): count != len(sources): %r\n" % (label, ws[0])); sys.exit(1)
+' "$1"
+}
+dws_warns "closure of mc: check" "$("$PIONC" check --json "$DWS/two")"
+dws_warns "closure of mc: check --package mc" "$("$PIONC" check --json --package mc "$DWS/two")"
+dws_warns "closure of mc: lint" "$("$PIONC" lint --json "$DWS/two")"
+dws_warns "closure of mc: check --server --package mc" \
+  "$(printf '{"id":1}\n{"id":2,"quit":true}\n' | "$PIONC" check --server --package mc "$DWS/two" | sed -n 1p | sed 's/^{"id":1,/{/')"
+dws_silent "unrelated member: check --package ma" "$("$PIONC" check --json --package ma "$DWS/two")"
+dws_silent "unrelated member: check --exclude mc" "$("$PIONC" check --json --exclude mc "$DWS/two")"
+# The fix-it works: once every dependent takes json from the same `path`,
+# the warning is gone (byte-identical clean output).
+cp -R "$DWS/two" "$DWS/twofix"
+sed 's|\.\./v2/json|../v1/json|' "$DWS/two/mb/pion.toml" > "$DWS/twofix/mb/pion.toml"
+dws_silent "fix-it applied: check" "$("$PIONC" check --json "$DWS/twofix")"
+dws_silent "fix-it applied: lint" "$("$PIONC" lint --json "$DWS/twofix")"
+dws_silent "unrelated member: check --server --package ma" \
+  "$(printf '{"id":1}\n{"id":2,"quit":true}\n' | "$PIONC" check --server --package ma "$DWS/two" | sed -n 1p | sed 's/^{"id":1,/{/')"
+# (c) A library member with one copy and an app member bringing the second.
+mkdir -p "$DWS/three"
+cp -R "$DWS/one/v1" "$DWS/one/v2" "$DWS/three/"
+dws_pkg "$DWS/three/lib" lib 'json = { path = "../v1/json" }' 'import "json"
+pub fn l() -> Int { json::ver() }'
+dws_pkg "$DWS/three/app" app 'lib = { path = "../lib" }
+json = { path = "../v2/json" }' 'import "lib"
+import "json"
+pub fn x() -> Int { lib::l() + json::ver() }'
+printf '[workspace]\nmembers = ["lib", "app"]\n' > "$DWS/three/pion.toml"
+dws_warns "lib + app: check" "$("$PIONC" check --json "$DWS/three")"
+dws_warns "lib + app: check --package app" "$("$PIONC" check --json --package app "$DWS/three")"
+dws_warns "lib + app: lint" "$("$PIONC" lint --json "$DWS/three")"
+dws_silent "lib + app: check --package lib" "$("$PIONC" check --json --package lib "$DWS/three")"
+# (d) A `|` in a path locator survives in `sources` (skipped where the file
+#     system cannot hold such a directory name).
+if mkdir -p "$DWS/pipe/v|1" 2>/dev/null; then
+  dws_pkg "$DWS/pipe/v|1/json" json "" 'pub fn ver() -> Int { 1 }'
+  dws_pkg "$DWS/pipe/v2/json" json "" 'pub fn ver() -> Int { 2 }'
+  dws_pkg "$DWS/pipe/app" app 'json = { path = "../v|1/json" }
+j2 = { package = "json", path = "../v2/json" }' 'import "json"
+import "j2"
+pub fn main() -> Int { json::ver() + j2::ver() - 3 }'
+  PIPE_OUT="$("$PIONC" check --json "$DWS/pipe/app")"
+  printf '%s' "$PIPE_OUT" | python3 -c '
+import json, re, sys
+ws = json.loads(sys.stdin.read()).get("warnings") or []
+ok = len(ws) == 1 and ws[0]["sources"] == ["path ../v2/json", "path ../v|1/json"]
+m = re.search(r"loaded from ([0-9]+) different sources", ws[0]["message"]) if ws else None
+if not ok or not m or int(m.group(1)) != len(ws[0]["sources"]):
+    sys.stderr.write("FAIL: W_DUPLICATE_PACKAGE `|` locator: %r\n" % ws); sys.exit(1)
+'
+  echo "23d. path locator with \`|\` kept whole in sources -> OK"
+else
+  echo "23d. skipped: cannot create a directory named with \`|\` here"
+fi
+# (e) A dependency's [dev-dependencies] never reach its dependents' builds:
+#     app -> lib, app uses v1/json, lib's dev-dependency is v2/json (only for
+#     lib's own tests). The copies never meet: silent for check and lint.
+mkdir -p "$DWS/dev"
+cp -R "$DWS/one/v1" "$DWS/one/v2" "$DWS/dev/"
+dws_pkg "$DWS/dev/lib" lib '' 'pub fn l() -> Int { 3 }'
+printf '\n[dev-dependencies]\njson = { path = "../v2/json" }\n' >> "$DWS/dev/lib/pion.toml"
+dws_pkg "$DWS/dev/app" app 'lib = { path = "../lib" }
+json = { path = "../v1/json" }' 'import "lib"
+import "json"
+pub fn x() -> Int { lib::l() + json::ver() }'
+printf '[workspace]\nmembers = ["lib", "app"]\n' > "$DWS/dev/pion.toml"
+dws_silent "dev-dependency of a dependency: check" "$("$PIONC" check --json "$DWS/dev")"
+dws_silent "dev-dependency of a dependency: lint" "$("$PIONC" lint --json "$DWS/dev")"
+dws_silent "dev-dependency of a dependency: lint app" "$("$PIONC" lint --json "$DWS/dev/app")"
+dws_silent "dev-dependency of a dependency: lint lib" "$("$PIONC" lint --json "$DWS/dev/lib")"
+# (f) A package's own production and dev copies meet in its test build: lint
+#     warns, check (production only) does not.
+mkdir -p "$DWS/devown"
+cp -R "$DWS/one/v1" "$DWS/one/v2" "$DWS/devown/"
+dws_pkg "$DWS/devown/lib" lib 'json = { path = "../v1/json" }' 'import "json"
+pub fn l() -> Int { json::ver() }'
+printf '\n[dev-dependencies]\nj2 = { package = "json", path = "../v2/json" }\n' >> "$DWS/devown/lib/pion.toml"
+printf '[workspace]\nmembers = ["lib"]\n' > "$DWS/devown/pion.toml"
+dws_warns "own dev copy: lint" "$("$PIONC" lint --json "$DWS/devown")"
+dws_silent "own dev copy: check" "$("$PIONC" check --json "$DWS/devown")"
+echo "23. W_DUPLICATE_PACKAGE per checked closure (disjoint members silent; --package/--exclude/lint/--server) -> OK"
+
 echo "PASS: wave_j4b_pkg_alias"

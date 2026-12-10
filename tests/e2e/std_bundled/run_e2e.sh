@@ -273,8 +273,52 @@ expect "$DCHK" '"code":"W_STD_DUPLICATE","package":"ioerr"' "warning for os's io
 expect "$DCHK" 'os = { std = true }' "warning fixit"
 DLINT="$("$PIONC" lint --json "$DUP")"
 expect "$DLINT" '"code":"W_STD_DUPLICATE"' "lint warns on std + git std/os"
+# The copies W_STD_DUPLICATE reports are not reported again as W_DUPLICATE_PACKAGE.
+expect_not "$DCHK" 'W_DUPLICATE_PACKAGE' "check: std duplicate only once"
+expect_not "$DLINT" 'W_DUPLICATE_PACKAGE' "lint: std duplicate only once"
+DSRV="$(printf '{"id":1}\n{"id":2,"quit":true}\n' | "$PIONC" check --server "$DUP" | sed -n 1p)"
+expect "$DSRV" '^{"id":1,"ok":true,"diagnostics":\[\],"warnings":\[{"code":"W_STD_DUPLICATE"' "check --server warns on std + git std/os"
+expect_not "$DSRV" 'W_DUPLICATE_PACKAGE' "check --server: std duplicate only once"
+# A third copy of os outside any std/ directory is a W_DUPLICATE_PACKAGE next
+# to std os (the std/ copy stays W_STD_DUPLICATE only).
+mkdir -p "$W/vend"
+cp -R "$PREPO/std/os" "$W/vend/os"
+cp -R "$PREPO/std/ioerr" "$W/vend/ioerr"
+cp "$DUP/pion.toml" "$W/dup_toml_before"
+echo 'vos = { package = "os", path = "../vend/os" }' >> "$DUP/pion.toml"
+DCHK3="$("$PIONC" check --json "$DUP")"
+expect "$DCHK3" '^{"ok":true,"diagnostics":\[\],"warnings":\[{"code":"W_STD_DUPLICATE"' "check still ok with a third os copy"
+expect "$DCHK3" '"code":"W_DUPLICATE_PACKAGE","package":"ioerr","sources":\["path ../vend/ioerr","std ioerr"\]' "third ioerr copy is W_DUPLICATE_PACKAGE"
+expect "$DCHK3" '"code":"W_DUPLICATE_PACKAGE","package":"os","sources":\["path ../vend/os","std os"\]' "third os copy is W_DUPLICATE_PACKAGE"
+expect "$DCHK3" '"W_DUPLICATE_PACKAGE","package":"ioerr".*"W_DUPLICATE_PACKAGE","package":"os"' "W_DUPLICATE_PACKAGE in name order"
+expect_not "$DCHK3" '"sources":\[[^]]*pioncopy' "std/ copies stay W_STD_DUPLICATE only"
+cp "$W/dup_toml_before" "$DUP/pion.toml"
+# Several targets (separate graphs): every W_STD_DUPLICATE first, then every
+# W_DUPLICATE_PACKAGE, whatever the target order.
+PDUP="$W/pdup"
+for d in a b; do
+  mkdir -p "$PDUP/$d/zz/src"
+  printf '[package]\nname = "zz"\nversion = "0.1.0"\n' > "$PDUP/$d/zz/pion.toml"
+  printf 'pub fn z() -> Int {\n  1\n}\n' > "$PDUP/$d/zz/src/lib.pion"
+done
+mkdir -p "$PDUP/app/src"
+printf '[package]\nname = "papp"\nversion = "0.1.0"\n\n[dependencies]\nzz = { path = "../a/zz" }\nzb = { package = "zz", path = "../b/zz" }\n' > "$PDUP/app/pion.toml"
+printf 'import "zz"\nimport "zb"\n\npub fn f() -> Int {\n  zz::z() + zb::z()\n}\n' > "$PDUP/app/src/lib.pion"
+for order in "$PDUP/app $DUP" "$DUP $PDUP/app"; do
+  # shellcheck disable=SC2086
+  MT="$("$PIONC" check --json $order)"
+  printf '%s' "$MT" | python3 -c '
+import json, sys
+ws = json.loads(sys.stdin.read()).get("warnings") or []
+got = [(w["code"], w["package"]) for w in ws]
+std = [g for g in got if g[0] == "W_STD_DUPLICATE"]
+ok = len(std) == 2 and got[2:] == [("W_DUPLICATE_PACKAGE", "zz")] and got[:2] == std
+if not ok:
+    sys.stderr.write("FAIL (std_bundled): multi-target warning order %s: %r\n" % (sys.argv[1], got)); sys.exit(1)
+' "$order"
+done
 expect "$("$PIONC" check --json "$APP")" '^{"ok":true,"diagnostics":\[\]}$' "no warnings field without duplicates"
-echo "std_bundled 7) W_STD_DUPLICATE in check/lint: OK"
+echo "std_bundled 7) W_STD_DUPLICATE (+ W_DUPLICATE_PACKAGE beside it) in check/check --server/lint: OK"
 
 # --- 8) pionc add --std, doctor ---------------------------------------------
 ADD="$W/addapp"
