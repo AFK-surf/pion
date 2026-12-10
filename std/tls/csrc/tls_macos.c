@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -154,6 +155,20 @@ PION_MAC_FW_SYMS(PION_MAC_DECL)
 #undef PION_MAC_DECL
 #pragma clang diagnostic pop
 
+/* The load list: one row per symbol, filled in a loop (a row is smaller than
+ * an unrolled dlsym call). Each slot is the typed pointer above, written
+ * through `void *` as dlsym returns it (POSIX requires function and data
+ * pointers to share a representation for dlsym). */
+static const struct {
+  unsigned char fw;
+  const char *name;
+  void **slot;
+} fw_syms[] = {
+#define PION_MAC_ROW(fw, sym) {FW_##fw, #sym, (void **)&p_##sym},
+    PION_MAC_FW_SYMS(PION_MAC_ROW)
+#undef PION_MAC_ROW
+};
+
 static pthread_once_t g_fw_once = PTHREAD_ONCE_INIT;
 static int g_fw_ok = 0;
 static char g_fw_err[320];
@@ -175,17 +190,15 @@ static void fw_load(void) {
       return;
     }
   }
-#define PION_MAC_LOAD(fw, sym)                                                                          \
-  p_##sym = (__typeof__(p_##sym))dlsym(h[FW_##fw], #sym);                                                \
-  if (!p_##sym || (fail && strcmp(fail, #sym) == 0)) {                                                    \
-    snprintf(g_fw_err, sizeof(g_fw_err), "TLS unavailable: symbol %s not found in %s", #sym, paths[FW_##fw]); \
-    return;                                                                                              \
+  for (size_t i = 0; i < sizeof(fw_syms) / sizeof(fw_syms[0]); i++) {
+    void *p = dlsym(h[fw_syms[i].fw], fw_syms[i].name);
+    if (!p || (fail && strcmp(fail, fw_syms[i].name) == 0)) {
+      snprintf(g_fw_err, sizeof(g_fw_err), "TLS unavailable: symbol %s not found in %s", fw_syms[i].name,
+               paths[fw_syms[i].fw]);
+      return;
+    }
+    *fw_syms[i].slot = p;
   }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  PION_MAC_FW_SYMS(PION_MAC_LOAD)
-#pragma clang diagnostic pop
-#undef PION_MAC_LOAD
   g_fw_ok = 1;
 }
 
@@ -843,6 +856,10 @@ typedef struct {
    * belongs to the TLS connection. Before that the relay never shuts the
    * caller's socket down: a failed handshake hands it back untouched. */
   int established;
+  /* The caller's file status flags, restored when the handshake fails: the
+   * relay runs both sockets with O_NONBLOCK (send(2) with MSG_DONTWAIT can
+   * still block on Darwin). */
+  int user_fl;
   pthread_t thread;
   int started;
 } FdRelay;
@@ -990,16 +1007,17 @@ static int relay_stopped(FdRelay *r) {
 }
 
 /* Sends all of buf to `to` without ever blocking past a stop request: the
- * socket is written with MSG_DONTWAIT and waited for with poll together with
- * the wake pipe (a peer that stops reading cannot hold the relay, and so the
- * wrap that waits for it, beyond the handshake deadline). 0 sent, -1 not. */
+ * socket is non-blocking (O_NONBLOCK; MSG_DONTWAIT alone can still block in
+ * sendto on Darwin) and waited for with poll together with the wake pipe, so
+ * a peer that stops reading cannot hold the relay, and so the wrap that
+ * waits for it, beyond the handshake deadline. 0 sent, -1 not. */
 static int relay_send_all(FdRelay *r, int to, const uint8_t *buf, size_t n) {
   size_t off = 0;
   while (off < n) {
     if (relay_stopped(r)) {
       return -1;
     }
-    ssize_t w = send(to, buf + off, n - off, MSG_DONTWAIT);
+    ssize_t w = send(to, buf + off, n - off, 0);
     if (w > 0) {
       off += (size_t)w;
       continue;
@@ -1053,6 +1071,11 @@ static void *relay_thread_main(void *arg) {
   if (local_fd < 0) {
     return NULL;
   }
+  int lfl = fcntl(local_fd, F_GETFL);
+  if (lfl < 0 || fcntl(local_fd, F_SETFL, lfl | O_NONBLOCK) != 0) {
+    close(local_fd);
+    return NULL;
+  }
 
   uint8_t buf[16384];
   struct pollfd pfds[3];
@@ -1077,6 +1100,9 @@ static void *relay_thread_main(void *arg) {
     }
     if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t n = recv(local_fd, buf, sizeof(buf), 0);
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        continue;
+      }
       if (n <= 0) {
         /* Network.framework closed its side. After a failed handshake (it
          * cancels the connection before wrap returns) the socket is still the
@@ -1092,6 +1118,9 @@ static void *relay_thread_main(void *arg) {
     }
     if (!relay_stopped(r) && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
       ssize_t n = recv(r->user_fd, buf, sizeof(buf), 0);
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        continue;
+      }
       if (n <= 0) {
         shutdown(local_fd, SHUT_WR);
         break;
@@ -1600,9 +1629,20 @@ static void *macos_wrap_fd(
   relay->wake_r = wpipe[0];
   relay->wake_w = wpipe[1];
   __atomic_store_n(&relay->stop, 0, __ATOMIC_RELEASE);
+  relay->user_fl = fcntl((int)fd, F_GETFL);
+  if (relay->user_fl < 0 || fcntl((int)fd, F_SETFL, relay->user_fl | O_NONBLOCK) != 0) {
+    int e = errno;
+    close(lfd);
+    close(wpipe[0]);
+    close(wpipe[1]);
+    free(relay);
+    set_err(err_buf, err_cap, "TLS handshake with %s failed: fcntl: %s", host ? host : "", strerror(e));
+    return NULL;
+  }
 
   if (pthread_create(&relay->thread, NULL, relay_thread_main, relay) != 0) {
     int e = errno;
+    fcntl((int)fd, F_SETFL, relay->user_fl);
     close(lfd);
     close(wpipe[0]);
     close(wpipe[1]);
@@ -1621,6 +1661,8 @@ static void *macos_wrap_fd(
     ssize_t unused = write(relay->wake_w, &b, 1);
     (void)unused;
     pthread_join(relay->thread, NULL);
+    /* The socket goes back as it came: blocking mode included. */
+    fcntl((int)fd, F_SETFL, relay->user_fl);
     if (relay->listen_fd >= 0) close(relay->listen_fd);
     close(relay->wake_r);
     close(relay->wake_w);

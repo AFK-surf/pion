@@ -821,7 +821,7 @@ fn load_failure(world : World, sym : String) -> Result[Unit, String] {
 fn bad_hosts(world : World) -> Result[Unit, String] {
   let bad = ["", "a\u{0}b", "a\tb", "a b", "127.1", "0x7f.0.0.1", "[::1]", "fe80::1%lo", "localhost:443"]
   let cfg = tls::tls_config_default()
-  let entries = ["tls_connect_with", "tls_connect", "tls_wrap_fd", "tls_wrap_fd_with", "https_request"]
+  let entries = ["tls_connect_with", "tls_connect", "tls_wrap_fd", "tls_wrap_fd_with", "https_request", "tls_preflight"]
   let mut i = 0
   while i < bad.length() {
     let h = bad[i]
@@ -851,10 +851,16 @@ fn bad_hosts(world : World) -> Result[Unit, String] {
           Ok(_) => "accepted"
           Err(e) => e
         }
-      } else {
+      } else if k == 4 {
         match tls::https_request(world, h, 1, "GET", "/", "", true) {
           Ok(_) => "accepted"
           Err(e) => e
+        }
+      } else {
+        match tls::tls_preflight(h, cfg) {
+          Ok(_) => "accepted"
+          Err(tls::TlsPreflightError::Host(e)) => e
+          Err(e) => "not a host error: " + e.message()
         }
       }
       if got != want {
@@ -865,6 +871,51 @@ fn bad_hosts(world : World) -> Result[Unit, String] {
     i = i + 1
   }
   io_println(world, "bad hosts refused by every entry point: " + entries.join(","))
+  c_level_fail_closed(world)
+}
+
+extern "C" fn c_tls_wrap_fd_ex(
+  fd : Int,
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  timeout_ms : Int,
+  alpn_csv : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_wrap_fd_ex"
+
+/// The C backend refuses to verify without a host name by itself, whoever
+/// calls it (the Pion checks above are bypassed here): a connected socket and
+/// an empty host with verification on fail at once with that reason, and the
+/// socket stays the caller's.
+fn c_level_fail_closed(world : World) -> Result[Unit, String] {
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, l)
+  let c = tcp_connect(world, "127.0.0.1", port)
+  if l < 0 || c < 0 {
+    return Err("listen / connect failed")
+  }
+  let err_buf = ptr_alloc(512L)
+  ptr_write_i32(err_buf, 0L, 0)
+  let t0 = clock_monotonic_us()
+  let h = c_tls_wrap_fd_ex(c, "".as_cstr(), port, 1, 3000, "".as_cstr(), err_buf, 512)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  let usable = tcp_write(world, c, "x") == 1
+  tcp_close(world, c)
+  tcp_close(world, l)
+  if !ptr_is_null(h) {
+    return Err("C wrap accepted an empty host with verification on")
+  }
+  if !msg.starts_with("empty host name") || ms > 1000L {
+    return Err("C wrap with an empty host: `" + msg + "` after " + ms.to_string() + " ms")
+  }
+  if !usable {
+    return Err("C wrap with an empty host broke the caller's socket")
+  }
+  io_println(world, "C backend refuses an empty host itself: " + msg)
   Ok(())
 }
 

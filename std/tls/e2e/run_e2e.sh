@@ -399,10 +399,13 @@ for PKG in "$COEX/app_tls" "$COEX/app_http"; do
 done
 
 # Every public entry point that takes a peer host name runs the host check
-# first, with tls_check_host's error. The table in main.pion (`entries`) must
-# name every `pub fn` of std/tls with a `host` parameter (tls_listen* take a
-# bind address and have their own check), so a new entry point cannot skip it.
-"$PYTHON" - "$HERE/../tls.pion" "$HERE/main.pion" <<'PYEOF' || { echo "FAIL: std/tls host-check table out of date" >&2; exit 1; }
+# first, with tls_check_host's error, and reports a missing backend before
+# connecting. The tables in main.pion (bad hosts) and probe/main.pion (backend
+# unavailable, run by run_loader_e2e.sh) must name every `pub fn` of std/tls
+# with a `host` parameter (tls_listen* take a bind address and have their own
+# check), so a new entry point cannot skip either check.
+for T in "$HERE/main.pion" "$HERE/probe/main.pion"; do
+"$PYTHON" - "$HERE/../tls.pion" "$T" <<'PYEOF' || { echo "FAIL: std/tls entry table in $T out of date" >&2; exit 1; }
 import re, sys
 src = open(sys.argv[1]).read()
 pub = {m.group(1) for m in re.finditer(r"pub fn ([a-z_]+)\(([^)]*)\)", src, re.S)
@@ -412,6 +415,7 @@ table = set(re.findall(r'"([a-z_]+)"', m.group(1))) if m else set()
 if pub != table:
     sys.exit("public entry points with a host %s, table %s" % (sorted(pub), sorted(table)))
 PYEOF
+done
 "$TMP/tls_e2e" badhosts || { echo "FAIL: std/tls bad host names" >&2; exit 1; }
 
 # A handshake that cannot be sent (peer never reads, send buffer full) still

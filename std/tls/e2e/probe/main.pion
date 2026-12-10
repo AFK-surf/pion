@@ -19,6 +19,8 @@
 ///|   tls_probe unavailable <http_port> <cert.pem> <key.pem> <expect>...
 ///|       Without a usable OpenSSL: 8 threads racing the first TLS call all get
 ///|       the same `TLS unavailable: ...` error, which contains every <expect>;
+///|       every connecting entry (and fetch's https:// path) reports it against
+///|       a refused port / an invalid fd, i.e. before any lookup or connect;
 ///|       tls_connect, tls_wrap_fd (fd left open and still usable), tls_listen
 ///|       and https:// fetch fail with it, tls_version says unavailable, and
 ///|       http:// fetch from the server on <http_port> still answers 200.
@@ -153,6 +155,61 @@ fn unavailable(world : World, http_port : Int, cert : String, key : String, expe
   if !v.contains(first.slice(17, first.length())) {
     return Err("tls_version does not carry the load error: " + v)
   }
+
+  // Every entry that connects or handshakes reports the missing backend
+  // before any DNS lookup, TCP connect or use of the fd: port 1 refuses and fd
+  // -1 is invalid, so an entry that touched either would fail differently.
+  let cfg = tls::tls_config_default()
+  let entries = [
+    "tls_connect", "tls_connect_with", "tls_wrap_fd", "tls_wrap_fd_with", "https_request", "tls_preflight",
+    "fetch request()", "fetch minimal()",
+  ]
+  let mut k = 0
+  while k < entries.length() {
+    let got = if k == 0 {
+      match tls::tls_connect(world, "localhost", 1, true) {
+        Ok(_) => "accepted"
+        Err(e) => e
+      }
+    } else if k == 1 {
+      match tls::tls_connect_with(world, "localhost", 1, cfg) {
+        Ok(_) => "accepted"
+        Err(e) => e
+      }
+    } else if k == 2 {
+      match tls::tls_wrap_fd(world, -1, "localhost", true) {
+        Ok(_) => "accepted"
+        Err(e) => e
+      }
+    } else if k == 3 {
+      match tls::tls_wrap_fd_with(world, -1, "localhost", 1, cfg) {
+        Ok(_) => "accepted"
+        Err(e) => e
+      }
+    } else if k == 4 {
+      match tls::https_request(world, "localhost", 1, "GET", "/", "", true) {
+        Ok(_) => "accepted"
+        Err(e) => e
+      }
+    } else if k == 5 {
+      match tls::tls_preflight("localhost", cfg) {
+        Ok(_) => "accepted"
+        Err(tls::TlsPreflightError::Unavailable(e)) => e
+        Err(e) => "not Unavailable: " + e.message()
+      }
+    } else {
+      let req = if k == 6 { fetch::request("GET", "https://localhost:1/") } else { fetch::minimal("GET", "https://localhost:1/") }
+      match fetch::send(world, req) {
+        Ok(_) => "accepted"
+        Err(e) => if e.kind == fetch::ErrorKind::Tls && e.cause is None { e.message } else { e.to_string() }
+      }
+    }
+    if got != first {
+      return Err(entries[k] + " (refused port / invalid fd): `" + got + "`, want `" + first + "`")
+    }
+    k = k + 1
+  }
+  io_println(world, "backend unavailable, reported before any lookup or connect by: " + entries.join(","))
 
   let fd = tcp_connect(world, "127.0.0.1", http_port)
   if fd < 0 {
