@@ -2762,6 +2762,23 @@ fn drv_fs_readlink(path : String) -> Option[String] {
 }
 
 ///|
+/// SHA-256 (64 hex) of a string's raw bytes through native C at every size
+/// (`drv_sha256_str` hands strings under 256 bytes to `sha256_hex`).
+fn drv_sha256_bytes_str(s : String) -> String {
+  let ptr = c_cli_sha256_bytes(str_data_ptr(s), s.length().to_int64())
+  if ptr_is_null(ptr) {
+    return cas_sha256_hex(s)
+  }
+  let hex = cstr_to_str(ptr)
+  ptr_free(ptr)
+  if hex.length() == 64 {
+    hex
+  } else {
+    cas_sha256_hex(s)
+  }
+}
+
+///|
 /// Hardware-accelerated SHA-256 for large in-memory CLI strings (SSA chunks,
 /// source files, `.usig`/`.stub` texts), falling back to `sha256_hex` for tiny keys.
 fn drv_sha256_str(s : String) -> String {
@@ -20775,9 +20792,11 @@ fn drv_pure_pionc_link(obj_paths : Array[String], opts : DrvLinkOpts) -> Bool {
 ///|
 /// The object that gives a linked `pionc` its link id (runtime/pion_cli.c
 /// `pion_cli_link_id`, half of `pion_cli_compiler_id`): one QBE data symbol
-/// `$pion_cli_link_id` = 64 hex of SHA-256 over the target and the SHA-256 of
-/// every linked object's content, in link order. Content, not CAS keys or
-/// paths, so the same compiler sources compiled by any host give the same id;
+/// `$pion_cli_link_id` = 64 hex of SHA-256 over the target and the digest of
+/// every linked object's content (`cas_link_id_obj_digest`: its SHA-256, a
+/// Mach-O object's host deployment target left out), in link order. Content,
+/// not CAS keys or paths, so the same compiler sources compiled by any host
+/// (any macOS version included) give the same id;
 /// the strong definition replaces the weak empty one in `pion_cli.o`. Cached
 /// under `<cache>/v1/cliid/`.
 fn drv_cli_link_id_obj(
@@ -20789,18 +20808,26 @@ fn drv_cli_link_id_obj(
 ) -> Result[String, String] {
   let memo : Map[String, String] = Map::new()
   let sb = StringBuilder()
-  sb.write_string("pion-cli-link-id-v1\n")
+  sb.write_string("pion-cli-link-id-v2\n")
   sb.write_string(qbe_target)
   sb.write_string("\n")
   let mut i = 0
   while i < obj_paths.length() {
-    match drv_sha256_file(obj_paths[i], memo) {
-      Some(h) => {
-        sb.write_string(h)
-        sb.write_string("\n")
-      }
-      None => return Err("cannot hash linked object " + obj_paths[i])
+    let p = obj_paths[i]
+    let h = match memo.get(p) {
+      Some(h) => h
+      None =>
+        match fs_read(world, p) {
+          Ok(obj) => {
+            let d = cas_link_id_obj_digest(obj, drv_sha256_bytes_str)
+            memo.set(p, d)
+            d
+          }
+          Err(_) => return Err("cannot hash linked object " + p)
+        }
     }
+    sb.write_string(h)
+    sb.write_string("\n")
     i = i + 1
   }
   let id = sha256_hex(sb.to_string())
