@@ -67,7 +67,8 @@ Rules the publisher keeps:
     uses none;
   * fail-open for the job: both CI steps have `continue-on-error`, `stage` does not start past
     start_by() seconds into its job and hands off only by handoff_by(), and a watchdog ends either
-    at its deadline (children included).
+    at its deadline (children included). Not silent: `stage` outputs its `reason`, and `publish`
+    writes a per-platform table to the job summary with a warning per missing platform.
 
 Usage (Python 3 stdlib only):
   stage    --pionc P [--out-dir out] [--dist D] [--dry-run] [--rev SHA]
@@ -114,21 +115,25 @@ STALE_UPLOAD_S = 600
 # outside any watchdog (a step's `timeout-minutes` is whole minutes: the runner truncates 0.5 to
 # 0, no limit), so `stage` hands off only when the rest of the job fits by measured bounds:
 #   elapsed + UPLOAD_ALLOWANCE + POST_ALLOWANCE[platform] + HANDOFF_MARGIN <= JOB_CAP.
-# UPLOAD_ALLOWANCE = 20: twice the slowest artifact upload in those jobs (`Upload ...` steps of
-#   the 40 main runs up to 267d18c8, 2026-12-10: 2-10 s, archives of several MB to 20 MB; a
-#   toolchain package is 4-5 MB).
+# UPLOAD_ALLOWANCE = 10: the slowest artifact upload in those jobs (`Upload ...` steps of the 40
+#   main runs up to 267d18c8, 2026-12-10: 2-10 s, archives of several MB to 20 MB); the 18
+#   hand-offs of the toolchain package itself (4-5 MB) in the first four main runs after the
+#   split (a9838eff..f516a6f9) took 1-2 s. It was 20 (twice the slowest) until two Windows ARM64
+#   runs in a row reached their stage 3 s past a start gate of 116 s and published nothing: a
+#   rarer, visible failure (an upload stalled past the allowance runs into the job's 180 s cap)
+#   instead of a frequent, silent one.
 # POST_ALLOWANCE: per platform, the longest time from where `stage` sits to the end of the job
 #   (its remaining steps and post steps) in those runs, plus 2 s.
 # STAGE_SECONDS: per platform, the stage measured on the first publishing run (267d18c8):
 #   `--release` build + package-release.sh with its self-check, rounded up.
 # Per platform, then: the stage's watchdog ends it at handoff_by() (past it the package could not
 # be handed off anyway), and it does not start after start_by() = handoff_by() - STAGE_SECONDS.
-# In the 32 of those runs that ran their bootstrap jobs, it would have handed off: macOS ARM64,
-# Linux x86_64, Linux ARM64 and Windows x86_64 32/32, Windows ARM64 29/32; all five 29/32.
+# Where the Windows ARM64 stage starts (the latest of the five): the 20 most recent runs of that
+# job up to f516a6f9 (pull requests included) median 115 s, p90 124 s, max 126 s; start gate 126 s.
 # The residual risk: an upload that GitHub's side stalls past the allowance still runs into the
 # job's 180 s cap, as can every artifact upload these jobs already make.
 JOB_CAP = 180
-UPLOAD_ALLOWANCE = 20
+UPLOAD_ALLOWANCE = 10
 HANDOFF_MARGIN = 5
 POST_ALLOWANCE = {"darwin-arm64": 8, "linux-x86_64": 5, "linux-arm64": 8, "windows-x86_64": 9, "windows-arm64": 13}
 STAGE_SECONDS = {"darwin-arm64": 5, "linux-x86_64": 6, "linux-arm64": 3, "windows-x86_64": 11, "windows-arm64": 26}
@@ -831,11 +836,12 @@ def github_from_env(a):
 # the CI entry points: stage (bootstrap jobs, read-only) and publish (toolchain-publish)
 # ---------------------------------------------------------------------------
 
-def gate(a):
+def gate(a, env=None):
     """Why this run must not stage or publish, or "" (a push to refs/heads/main, not turned off)."""
-    if os.environ.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off":
+    env = os.environ if env is None else env
+    if env.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off":
         return "PION_TOOLCHAIN_PUBLISH=off"
-    ev, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
+    ev, ref = env.get("GITHUB_EVENT_NAME", ""), env.get("GITHUB_REF", "")
     if ev != "push" or ref != "refs/heads/main":
         return f"event {ev or '<none>'} on {ref or '<none>'} (only a push to refs/heads/main stages and publishes)"
     return ""
@@ -844,6 +850,13 @@ def gate(a):
 def job_start():
     start = os.environ.get("JOB_START_EPOCH", "").strip()
     return int(start) if re.fullmatch(r"\d+", start) else None
+
+
+def one_line(text, limit=200):
+    """`text` as one short line (a step output, a summary cell): control characters and `|` as
+    spaces, at most `limit` characters."""
+    t = re.sub(r"[\x00-\x20\x7f|]+", " ", _SP.redact_text(str(text))).strip()
+    return t if len(t) <= limit else t[: limit - 1] + "…"
 
 
 def write_output(name, value):
@@ -858,8 +871,10 @@ def cmd_stage(a):
     plat = host_platform()
     first = a.start_by if a.start_by is not None else start_by(plat)
     if start is not None and time.time() - start > first:
+        late = time.time() - start
         warn("toolchain not staged",
-             f"the job is {time.time() - start:.0f}s in (> {first}s for {plat}): not starting the per-commit toolchain build")
+             f"the job is {late:.0f}s in (> {first}s for {plat}): not starting the per-commit toolchain build")
+        write_output("reason", f"not started: {late:.0f}s into the job, start gate {first}s")
         return 1
     why_not = gate(a)
     if why_not and not a.dry_run:
@@ -868,16 +883,23 @@ def cmd_stage(a):
     rev = build_rev(a)
     deadline = a.deadline_s if a.deadline_s is not None else handoff_by(plat)
     start_watchdog((start + deadline) if start is not None else time.time() + 55, f"toolchain {rev[:12]} {plat} (stage)")
-    build_package(a)
+    try:
+        build_package(a)
+    except Exception as e:
+        if not a.dry_run:
+            write_output("reason", "stage failed: " + one_line(str(e) if isinstance(e, Fail) else e.__class__.__name__))
+        raise
     if a.dry_run:
         log("dry run: packaged and checked, nothing staged for publishing")
         return 0
     elapsed = time.time() - start if start is not None else 0.0
     if handoff_ok(elapsed, plat):
         write_output("handoff", "true")
+        write_output("reason", f"handed off: staged {elapsed:.0f}s into the job")
         log(f"staged in {os.path.abspath(a.dist)} for toolchain-publish, {elapsed:.0f}s into the job (hand-off by {handoff_by(plat)}s)")
     else:
         write_output("handoff", "false")
+        write_output("reason", f"not handed off: staged {elapsed:.0f}s into the job, hand-off limit {handoff_by(plat)}s")
         notice("toolchain not handed off",
                f"{plat}: staged {elapsed:.0f}s into the job; handing it off needs up to {UPLOAD_ALLOWANCE} + "
                f"{POST_ALLOWANCE.get(plat)} + {HANDOFF_MARGIN} s more, past the {JOB_CAP} s cap: no package for {plat} this run")
@@ -1050,6 +1072,8 @@ def cmd_publish(a):
     if not SHA_RE.fullmatch(rev) or rev != head:
         raise Fail(f"GITHUB_SHA {rev!r} is not the checked-out commit {head}: not publishing")
     failed, ok = [], {}
+    # What became of each platform this run, for the job summary (`published`, or why not).
+    result = {}
     work = tempfile.mkdtemp(prefix="pion-ci-publish-")
     try:
         if a.dry_run:
@@ -1068,6 +1092,7 @@ def cmd_publish(a):
             for plat in PLATFORMS:
                 art_id = os.environ.get(artifact_env(plat), "").strip()
                 if not art_id:
+                    result[plat] = "not handed off"
                     continue  # its stage was skipped or failed: no package this run
                 into = os.path.join(work, plat)
                 os.mkdir(into)
@@ -1075,9 +1100,11 @@ def cmd_publish(a):
                     staged[plat] = fetch_artifact(gh, plat, art_id, rev, run_id, into)
                 except Fail as e:
                     failed.append(plat)
+                    result[plat] = f"failed: {e}"
                     warn("toolchain publish failed", f"{plat}: {e}")
                 except Exception as e:  # anything else about one platform never stops the others
                     failed.append(plat)
+                    result[plat] = f"failed: unexpected {e.__class__.__name__}"
                     warn("toolchain publish failed", f"{plat}: unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}")
         if not staged and not failed:
             warn("toolchain publish", f"nothing staged for {rev} (every bootstrap job skipped or failed its stage)")
@@ -1091,6 +1118,7 @@ def cmd_publish(a):
                 ok[plat] = pdir
             except Exception as e:  # Fail, or anything unexpected: this platform only
                 failed.append(plat)
+                result[plat] = f"failed: {e if isinstance(e, Fail) else 'unexpected ' + e.__class__.__name__}"
                 warn("toolchain publish failed", f"{plat}: {e if isinstance(e, Fail) else f'unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}'}")
         if a.dry_run:
             log(f"dry run: {len(ok)} package(s) pass the static checks, nothing uploaded")
@@ -1099,16 +1127,70 @@ def cmd_publish(a):
             try:
                 rel, assets, state = evaluate(gh, rev, plat)
                 if state.startswith("busy:"):
+                    result[plat] = f"not published: {state.split(':', 1)[1]}"
                     notice("toolchain not published", f"{plat}: {state.split(':', 1)[1]}")
                     continue
                 publish(gh, rel, assets, rev, plat, ok[plat], a.keep)
+                result[plat] = "published"
             except Exception as e:  # this platform only
                 failed.append(plat)
+                result[plat] = f"failed: {e if isinstance(e, Fail) else 'unexpected ' + e.__class__.__name__}"
                 why = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}"
                 warn("toolchain publish failed", f"{plat}: {why} (downstream fetches of this commit miss and bootstrap from source)")
         return 1 if failed else 0
     finally:
         _SP.remove_tree(work, "publisher work directory")
+        if not a.dry_run:
+            report_platforms(rev, result)
+
+
+STAGE_ENV = "PION_TOOLCHAIN_STAGE_"
+
+
+def stage_reason(plat, env=None):
+    """What the platform's bootstrap job said of its stage step (its `reason` output, else the
+    step's outcome), as toolchain-publish's environment carries it."""
+    env = os.environ if env is None else env
+    r = one_line(env.get(STAGE_ENV + plat.upper().replace("-", "_"), ""))
+    return {"": "no stage (the bootstrap job did not reach its stage step)",
+            "failure": "stage failed (an error or its watchdog: see the bootstrap job's log)",
+            "cancelled": "stage cancelled", "skipped": "stage skipped"}.get(r, r)
+
+
+def report_platforms(rev, result, env=None, say=None):
+    """toolchain-publish's job summary: one row per platform (packaged by its bootstrap job, handed
+    off to this job, published by this run) with why not, and a warning for every platform this
+    run did not publish. A missing package is otherwise silent: every
+    bootstrap job and this one stay green."""
+    env = os.environ if env is None else env
+    say = say or log
+    # Only what this run knows: an earlier run of the same commit may have published a platform
+    # this one did not (`status` says what the release has).
+    rows = ["| platform | packaged | handed off | published by this run | why not |", "|---|---|---|---|---|"]
+    for plat in PLATFORMS:
+        stage = stage_reason(plat, env)
+        got = result.get(plat, "not published (the publish step ended before it)")
+        packaged = stage.startswith(("handed off", "not handed off"))
+        handed = bool(env.get(artifact_env(plat), "").strip())
+        if got == "published":
+            why = ""
+        elif handed:
+            why = one_line(got)
+        elif stage.startswith("handed off"):
+            why = "packaged and handed to its artifact upload, which returned no artifact ID (that upload step failed)"
+        else:
+            why = stage
+        yn = lambda b: "yes" if b else "no"
+        rows.append(f"| {plat} | {yn(packaged or handed)} | {yn(handed)} | {yn(got == 'published')} | {why} |")
+        if got != "published":
+            say(f"::warning title=toolchain not published by this run::{plat}: {why}")
+    path = env.get("GITHUB_STEP_SUMMARY", "")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"### Prebuilt toolchains of {rev}, this run\n\n" + "\n".join(rows) + "\n\n"
+                    "Only this run: an earlier run of this commit may have published more "
+                    "(`python3 .github/actions/setup-pion/setup-pion-ci.py status --rev <sha>`).\n\n")
+    say("\n".join(rows))
 
 
 def main(argv):
