@@ -83,13 +83,18 @@ def gen_run(rel, mutate):
     g = _gen_roots.get()
     try:
         f = g / rel
-        orig = f.read_text(encoding="utf-8")
-        f.write_text(mutate(orig), encoding="utf-8")
+        # Put back the exact bytes: text mode turns "\n" into "\r\n" on
+        # Windows, and the copy is shared with later cases.
+        orig = f.read_bytes()
+        text = f.read_text(encoding="utf-8")
+        changed = mutate(text)
+        if changed != text:
+            f.write_text(changed, encoding="utf-8")
         try:
             return subprocess.run([sys.executable, str(g / "scripts" / "gen-docs-index.py"), "--check"],
                                   capture_output=True, text=True, encoding="utf-8")
         finally:
-            f.write_text(orig, encoding="utf-8")
+            f.write_bytes(orig)
     finally:
         _gen_roots.put(g)
 
