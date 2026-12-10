@@ -487,12 +487,11 @@ fn env_port(w : World, name : String) -> Int {
   }
 }
 
-/// A request to the test servers: plain HTTP allowed, redirects followed, no
-/// proxy (the environment is never read without `use_env_proxy`).
+/// A request to the test servers: everything on (`request`) but no proxy,
+/// whatever the environment says.
 fn direct(method : String, url : String) -> fetch::Request {
   let r = fetch::request(method, url)
-  fetch::allow_http(r)
-  fetch::follow_redirects(r, fetch::DEFAULT_MAX_REDIRECTS)
+  fetch::no_proxy(r)
   r
 }
 
@@ -584,14 +583,19 @@ fn redirects(w : World, base : String, base2 : String) -> Unit {
   fetch::follow_redirects(lim, 3)
   let e3 = fails(fetch::send(w, lim), fetch::ErrorKind::TooManyRedirects, "limit 3")
   check(e3.contains("after 3 redirects"), e3)
-  // request() alone does not follow: the 3xx is the response.
-  let off = fetch::request("GET", base + "/many/0")
+  // minimal() does not follow: the 3xx is the response; neither does a
+  // request() after no_redirects.
+  let off = fetch::minimal("GET", base + "/many/0")
   fetch::allow_http(off)
+  let off2 = direct("GET", base + "/many/0")
+  fetch::no_redirects(off2)
+  let o2 = ok(fetch::send(w, off2), "no_redirects")
+  check(o2.status == 302 && o2.redirects == 0, "no_redirects returns the 3xx")
   let o = ok(fetch::send(w, off), "no follow")
   check(o.status == 302 && fetch::header(o, "location") == Some("/many/1") && o.redirects == 0, "redirect not followed")
-  // Without allow_http a plain URL is refused before any connection, also
-  // when redirects are on.
-  let hx = fetch::request("GET", base + "/many/0")
+  // minimal() without allow_http refuses a plain URL before any connection,
+  // also when redirects are on.
+  let hx = fetch::minimal("GET", base + "/many/0")
   fetch::follow_redirects(hx, 3)
   let he = fails_cause(fetch::send(w, hx), fetch::ErrorKind::HttpNotAllowed, None, "plain URL without allow_http")
   check(he.contains("fetch::allow_http(req)") && he.contains(base + "/many/0"), he)
@@ -773,11 +777,23 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
   let before = hits.load()
   let e1 = ok(fetch::get(w, base + "/cl"), "env proxy")
   check(fetch::text(e1).starts_with("proxied GET " + base + "/cl") && hits.load() == before + 1, "env proxy used: " + fetch::text(e1))
+  // The calls written against the previous release behave as they did:
+  // request() + send reads the proxy environment, allows http:// and follows
+  // redirects (Go's 10); minimal() does none of that.
+  let old_style = ok(fetch::send(w, fetch::request("GET", base + "/cl")), "request() through the env proxy")
+  check(fetch::text(old_style).starts_with("proxied GET " + base + "/cl") && hits.load() == before + 2, "request() reads the proxy environment: " + fetch::text(old_style))
+  let lean = fetch::minimal("GET", base + "/cl")
+  fetch::allow_http(lean)
+  check(fetch::text(ok(fetch::send(w, lean), "minimal()")) == "hello-cl" && hits.load() == before + 2, "minimal() ignores the proxy environment")
+  check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
+  let old_redirect = fails(fetch::send(w, fetch::request("GET", base + "/many/0")), fetch::ErrorKind::TooManyRedirects, "request() follows redirects")
+  check(old_redirect.contains("after 10 redirects"), old_redirect)
+  check(os::env_set(w, "http_proxy", purl) is Ok(_), "env_set")
   check(os::env_set(w, "NO_PROXY", "localhost,127.0.0.1") is Ok(_), "env_set")
   let e2 = ok(fetch::get(w, base + "/cl"), "NO_PROXY")
-  check(fetch::text(e2) == "hello-cl" && hits.load() == before + 1, "NO_PROXY bypasses the proxy")
+  check(fetch::text(e2) == "hello-cl" && hits.load() == before + 2, "NO_PROXY bypasses the proxy")
   check(os::env_unset(w, "NO_PROXY") is Ok(_), "env_unset")
-  check(fetch::text(ok(get(w, base + "/cl"), "Direct")) == "hello-cl" && hits.load() == before + 1, "Direct ignores env")
+  check(fetch::text(ok(get(w, base + "/cl"), "Direct")) == "hello-cl" && hits.load() == before + 2, "no_proxy ignores env")
   check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
   let bad = fetch::request("GET", base + "/cl")
   fetch::allow_http(bad)
