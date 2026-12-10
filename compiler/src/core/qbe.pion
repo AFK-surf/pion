@@ -21378,6 +21378,83 @@ pub fn emit_qbe_package_multi_entry_target_opts(
 }
 
 ///|
+/// Narrows `dep_pkg_names` (every transitive `[dependencies]` package, in the
+/// global Kahn init order) to the closure of real `import` edges from this
+/// package: its files' imports, then theirs (as recorded by each imported
+/// package's checked source or `.pionstub`, which keeps every import, `pub use`
+/// targets included). Code reaches another package only through such a chain, so
+/// every package that can run is still initialized, in the same order, while a
+/// declared but never imported package stays unreferenced and the linker drops
+/// its `init_consts` and all it reached. Fails open (keeps every name) when an
+/// import did not resolve or an imported package's checker is unavailable.
+fn qbe_imported_dep_names(pkg : Package, tc : TypeChecker, dep_pkg_names : Array[String]) -> Array[String] {
+  let used : Map[String, Bool] = Map([])
+  let queue : Array[String] = []
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let f = pkg.files[fi]
+    let al = tc.file_import_aliases.get(f.path)
+    let mut ii = 0
+    while ii < f.imports.length() {
+      let canon = match al {
+        Some(m) =>
+          match m.get(f.imports[ii].alias_name) {
+            Some(c) => c
+            None => return dep_pkg_names
+          }
+        None => return dep_pkg_names
+      }
+      if !used.contains(canon) {
+        used.set(canon, true)
+        queue.push(canon)
+      }
+      ii = ii + 1
+    }
+    fi = fi + 1
+  }
+  let mut qi = 0
+  while qi < queue.length() {
+    let itc = match tc.all_imported_pkgs.get(queue[qi]) {
+      Some(ip) => ip.tc
+      None => return dep_pkg_names
+    }
+    let files = itc.file_import_aliases.keys()
+    let mut k = 0
+    while k < files.length() {
+      match itc.file_import_aliases.get(files[k]) {
+        Some(m) => {
+          let als = m.keys()
+          let mut ai = 0
+          while ai < als.length() {
+            match m.get(als[ai]) {
+              Some(canon) =>
+                if !used.contains(canon) {
+                  used.set(canon, true)
+                  queue.push(canon)
+                }
+              None => ()
+            }
+            ai = ai + 1
+          }
+        }
+        None => ()
+      }
+      k = k + 1
+    }
+    qi = qi + 1
+  }
+  let out : Array[String] = []
+  let mut di = 0
+  while di < dep_pkg_names.length() {
+    if used.contains(dep_pkg_names[di]) {
+      out.push(dep_pkg_names[di])
+    }
+    di = di + 1
+  }
+  out
+}
+
+///|
 pub fn emit_qbe_package_multi_entry_target_opts_syms(
   pkg : Package,
   tc : TypeChecker,
@@ -21394,6 +21471,7 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   init_symbol~ : String = "",
 ) -> QbeEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_wasm, target_name)
+  let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
   g.collect_syms = emit_syms_sidecar
   g.prof_sites = prof_sites && emit_syms_sidecar && !target_wasm
   // Only the entry package exports the entry/init points (and keys them in the CAS).
@@ -21758,7 +21836,8 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
         EUnit(_) => "z 8"
         _ => ""
       }
-    TImmArray(elem_ty) => qbe_try_static_const_imm_array_rhs(g, cd, elem_ty)
+    TImmArray(elem_ty) => qbe_try_static_const_imm_array_rhs(g, cd, elem_ty, false)
+    TFixedArray(elem_ty) => qbe_try_static_const_imm_array_rhs(g, cd, elem_ty, true)
     TImmBytes => qbe_try_static_const_imm_bytes_rhs(g, cd)
     _ => ""
   }
@@ -21766,21 +21845,31 @@ fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String
 
 ///|
 /// Materializes a top-level `const ImmArray[scalar/String]` (`[...]`,
-/// `ImmArray::new()`, or `ImmArray::from_array([...])`) as a static immortal
-/// `PionHeader + PionArray` descriptor (`flags = FROZEN | IMMORTAL | DEEP_FROZEN`)
-/// so `init_consts` runs zero code (`0` `pion_arr_copy`, `0` `pion_rc_immortalize`).
-fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) -> String {
+/// `[...].to_imm()`, `ImmArray::new()`, or `ImmArray::from_array([...])`) as a
+/// static immortal `PionHeader + PionArray` descriptor (`flags = FROZEN | IMMORTAL |
+/// DEEP_FROZEN`) so `init_consts` runs zero code (`0` `pion_arr_copy`, `0`
+/// `pion_rc_immortalize`) and the table is reachable only from the functions that
+/// read it: the linker drops it (`--gc-sections`, `-dead_strip`, `/OPT:REF`, Wasm32
+/// reachability) when none of them is linked. `fixed` materializes a top-level
+/// `FixedArray[scalar/String]` (`[...]` or `FixedArray::from_array([...])`) the
+/// same way in its own writable, never-shared `.data` words, with the header state
+/// a runtime-initialized one reaches once immortalized (`owner_tid = 0`, `FROZEN |
+/// IMMORTAL`): stores work in place and `pion_arr_set` freezes stored objects.
+fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty, fixed : Bool) -> String {
   if qbe_is_packed_val_ty(g, elem_ty) || qbe_lookup_try_into_conv(g, expr_span(cd.value)) is Some(_) {
     return ""
   }
+  let ctor = if fixed { "FixedArray" } else { "ImmArray" }
   let elems_opt : Option[Array[Expr]] = match cd.value {
     EArrayLit(es, _) => Some(es)
-    ECall(EPath("ImmArray", "new", _), args, _) if args.length() == 0 => Some([])
-    ECall(EPath("ImmArray", "from_array", _), args, _) if args.length() == 1 =>
+    ECall(EPath(tn, "new", _), args, _) if !fixed && tn == ctor && args.length() == 0 => Some([])
+    ECall(EPath(tn, "from_array", _), args, _) if tn == ctor && args.length() == 1 =>
       match args[0] {
         EArrayLit(es, lit_sp) if qbe_lookup_try_into_conv(g, lit_sp) is None => Some(es)
         _ => None
       }
+    EMethodCall(EArrayLit(es, lit_sp), "to_imm", args, _) if !fixed && args.length() == 0 =>
+      if qbe_lookup_try_into_conv(g, lit_sp) is None { Some(es) } else { None }
     _ => None
   }
   let elems = match elems_opt {
@@ -21885,15 +21974,21 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) 
       let mut i = 0
       while i < n_elems {
         let lit = match elems[i] {
-          EDouble(raw, _) => qbe_clean_float_lit(raw)
+          EDouble(raw, _) => "d d_" + qbe_clean_float_lit(raw)
           EUnary("-", EDouble(raw, _), _) => {
             let c = qbe_clean_float_lit(raw)
-            if c.starts_with("-") { return "" } else { "-" + c }
+            if c.starts_with("-") { return "" } else { "d d_-" + c }
           }
+          ECall(EPath("Double", "from_bits", _), args, _) if args.length() == 1 =>
+            match args[0] {
+              EInt64(raw, _) | EUInt64(raw, _) | EInt(raw, _) => "l " + qbe_parse_int64_lit(raw).to_string()
+              EUnary("-", EInt64(raw, _), _) | EUnary("-", EInt(raw, _), _) =>
+                "l " + (0L - qbe_parse_int64_lit(raw)).to_string()
+              _ => return ""
+            }
           _ => return ""
         }
         if i > 0 { words.write_string(", ") }
-        words.write_string("d d_")
         words.write_string(lit)
         i = i + 1
       }
@@ -21904,15 +21999,20 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) 
       let mut i = 0
       while i < n_elems {
         let lit = match elems[i] {
-          EFloat(raw, _) | EDouble(raw, _) => qbe_clean_float_lit(raw)
+          EFloat(raw, _) | EDouble(raw, _) => "s s_" + qbe_clean_float_lit(raw)
           EUnary("-", EFloat(raw, _), _) | EUnary("-", EDouble(raw, _), _) => {
             let c = qbe_clean_float_lit(raw)
-            if c.starts_with("-") { return "" } else { "-" + c }
+            if c.starts_with("-") { return "" } else { "s s_-" + c }
           }
+          ECall(EPath(fq, "from_bits", _), args, _) if (fq == "Float" || fq == "Float32") && args.length() == 1 =>
+            match args[0] {
+              EUInt(raw, _) | EInt(raw, _) => "w " + (qbe_parse_int64_lit(raw) & 4294967295L).to_string()
+              EUnary("-", EInt(raw, _), _) => "w " + ((0L - qbe_parse_int64_lit(raw)) & 4294967295L).to_string()
+              _ => return ""
+            }
           _ => return ""
         }
         if i > 0 { words.write_string(", ") }
-        words.write_string("s s_")
         words.write_string(lit)
         i = i + 1
       }
@@ -21925,6 +22025,11 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) 
         let bv = match elems[i] {
           EByte(raw, _) => qbe_parse_char_lit(raw) & 255
           EInt(raw, _) => (qbe_parse_int64_lit(raw) & 255L).to_int()
+          EMethodCall(EInt(raw, _), "to_byte", args, _) if args.length() == 0 => {
+            let v = qbe_parse_int64_lit(raw)
+            if v < 0L || v > 255L { return "" }
+            v.to_int()
+          }
           _ => return ""
         }
         if i > 0 { words.write_string(", ") }
@@ -21965,6 +22070,12 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) 
       }
     }
     TString => {
+      // A mutable `!Send` global (`pub` `FixedArray[String]`) stays a plain object of
+      // the thread holding tid 1 (#597): a frozen static header would freeze every
+      // string stored into it.
+      if fixed && mg_const_class(g.tc, cd) == 2 {
+        return ""
+      }
       let mut vi = 0
       while vi < n_elems {
         match elems[vi] {
@@ -21997,11 +22108,22 @@ fn qbe_try_static_const_imm_array_rhs(g : QbeGen, cd : ConstDecl, elem_ty : Ty) 
   let words_s = words.to_string()
   let sym = "$" + qbe_imm_data_sym(
     g,
-    "ci|" + cd.name + "|" + align_str + "|" + elem_is_obj + "|" + stride_str + "|" + n_elems.to_string(),
+    (if fixed { "cf|" } else { "ci|" }) + cd.name + "|" + align_str + "|" + elem_is_obj + "|" +
+    stride_str + "|" + n_elems.to_string(),
   )
   let n = n_elems.to_string()
   let data = StringBuilder()
-  if n_elems > 0 {
+  if fixed {
+    // Mutable: its own words (never interned with another table) and no `.rodata`.
+    let wsym = if n_elems > 0 { sym + "_words" } else { "0" }
+    if n_elems > 0 {
+      data.write_string("data " + wsym + " = align " + align_str + " { " + words_s + " }\n")
+    }
+    data.write_string(
+      "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 3, l 0, l " +
+      n + ", l " + n + ", w " + elem_is_obj + ", w " + stride_str + ", l " + wsym + " }\n",
+    )
+  } else if n_elems > 0 {
     let wsym = qbe_intern_imm_words_sym(g, sym, align_str, is_rodata, words_s, data)
     data.write_string(
       "data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 3, h 11, l 0, l " +
@@ -22687,7 +22809,11 @@ fn qbe_emit_init_consts_block(
     let srhs = qbe_try_static_const_data_rhs(g, cd, cty)
     if srhs.length() > 0 {
       static_rhs.set(cd.name, srhs)
-      g.const_static_syms.set("const:" + tc.pkg_name + "::" + cd.name, true)
+      // A static `FixedArray` holds its literal before `init_consts` runs, but a
+      // later initializer may still write it, so readers keep the init prologue.
+      if !(cty is TFixedArray(_)) {
+        g.const_static_syms.set("const:" + tc.pkg_name + "::" + cd.name, true)
+      }
     } else {
       runtime_consts.push(cd)
     }
@@ -23286,16 +23412,32 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   }
 
   let mut init_consts_code = ""
+  // Literal `ImmArray` / `FixedArray` / `ImmBytes` tables are static data here too
+  // (decided from the declaration alone, so per-unit CAS keys stay sound): the
+  // package-wide init still calls `$pion_init_const_<name>`, now an empty `ret`.
+  let unit_static_rhs : Map[String, String] = Map([])
   if const_decls.length() > 0 {
     let csb = StringBuilder()
     let mut ci = 0
     while ci < const_decls.length() {
       let cd = const_decls[ci]
-      qbe_reset_init_const_fn_state(g, "@start", "$pion_init_const_" + cd.name)
       let cty = match tc.consts.get(cd.name) {
         Some(t) => t
         None => TError
       }
+      let srhs = match cty {
+        TImmArray(_) | TFixedArray(_) | TImmBytes => qbe_try_static_const_data_rhs(g, cd, cty)
+        _ => ""
+      }
+      if srhs.length() > 0 {
+        unit_static_rhs.set(cd.name, srhs)
+        csb.write_string("export function $pion_init_const_")
+        csb.write_string(cd.name)
+        csb.write_string("() {\n@start\n    ret\n}\n\n")
+        ci = ci + 1
+        continue
+      }
+      qbe_reset_init_const_fn_state(g, "@start", "$pion_init_const_" + cd.name)
       if !pir_try_emit_const_init(g, tc, cd, cty, "$pion_const_" + cd.name) {
         panic("ICE: PIR failed to lower unit const " + cd.name)
       }
@@ -23425,7 +23567,12 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
   while kci < g.const_order.length() {
     out.write_string("export data $pion_const_")
     out.write_string(g.const_order[kci])
-    out.write_string(" = align 8 { z 8 }\n")
+    out.write_string(" = align 8 { ")
+    match unit_static_rhs.get(g.const_order[kci]) {
+      Some(rhs) => out.write_string(rhs)
+      None => out.write_string("z 8")
+    }
+    out.write_string(" }\n")
     kci = kci + 1
   }
   out.write_string("\n")
@@ -23695,6 +23842,7 @@ pub fn emit_qbe_test_package_target_release_opts(
   j2_disable_mask : Int,
 ) -> QbeTestEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
+  let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
   g.j2_disable_mask = j2_disable_mask
   let const_decls : Array[ConstDecl] = []
   let tl_decls : Array[ConstDecl] = []
@@ -24074,6 +24222,7 @@ pub fn emit_qbe_benches_target(
   j2_disable_mask~ : Int = 0,
 ) -> QbeBenchEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
+  let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
   g.j2_disable_mask = j2_disable_mask
   g.collect_syms = emit_syms_sidecar
   g.prof_sites = prof_sites && emit_syms_sidecar && !g.target_wasm

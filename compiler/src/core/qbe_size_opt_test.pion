@@ -1761,3 +1761,126 @@ test "qbe_stable_ssa_fn_local_counters_and_content_addressed_lits" {
   }
   assert_true(found_str >= 4, "expected at least 4 content-addressed $pion_str_ refs")
 }
+
+///|
+test "qbe_size_opt_static_fixed_array_and_to_imm_consts" {
+  // Literal tables become static data, so `init_consts` never references them and
+  // the linker drops every table whose readers are not linked.
+  let src =
+    #|let IA_TO_IMM : ImmArray[Int] = [0x61, -32, 2147483647].to_imm()
+    #|let IA_TO_IMM_S : ImmArray[String] = ["a", "b"].to_imm()
+    #|let FX_U64 : FixedArray[UInt64] = [18446744073709551615UL, 1UL]
+    #|let FX_DUP : FixedArray[UInt64] = [18446744073709551615UL, 1UL]
+    #|let FX_S : FixedArray[String] = ["x", "y"]
+    #|let FX_FROM : FixedArray[Int] = FixedArray::from_array([3, 4])
+    #|let FX_BITS : FixedArray[Double] = [Double::from_bits(0x3FF0000000000000L), Double::from_bits(-1L)]
+    #|let FX_FBITS : FixedArray[Float] = [Float::from_bits(0x40490FDB), Float32::from_bits(-1)]
+    #|let FX_TB : FixedArray[Byte] = [(48).to_byte(), (255).to_byte()]
+    #|let FX_EMPTY : FixedArray[Int] = []
+    #|let FX_RUNTIME : FixedArray[Int] = FixedArray::make(4, 0)
+    #|pub let FX_PUB_S : FixedArray[String] = ["p", "q"]
+    #|pub let FX_PUB_I : FixedArray[Int] = [5, 6]
+    #|let IA_RO : ImmArray[Int] = [7, 8]
+    #|fn patch() -> Int {
+    #|  FX_PUB_I[0] = 99
+    #|  42
+    #|}
+    #|let PATCHED : Int = patch()
+    #|pub extern "C" fn read_fixed() -> Int { FX_PUB_I[0] }
+    #|pub extern "C" fn read_imm() -> Int { IA_RO[0] }
+    #|pub fn touch(k : Int) -> Int {
+    #|  FX_U64[0] = FX_U64[0] + 1UL
+    #|  FX_S[1] = "z"
+    #|  IA_TO_IMM[1] + IA_TO_IMM_S.length() + FX_DUP.length() + FX_FROM[k] + FX_BITS.length() +
+    #|  FX_FBITS.length() + FX_TB.length() + FX_EMPTY.length() + FX_RUNTIME[0] + FX_S.length() +
+    #|  FX_PUB_S.length() + PATCHED
+    #|}
+  let cr = check_source_files_full("fx_static_pkg", ["main.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let nat = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "")
+  let init_body = qso_extract_fn(nat.ssa, "$pion_init_consts__body")
+  // Runtime init only for `FixedArray::make`, the `pub` `FixedArray[String]`
+  // (a mutable `!Send` global that stays thread-owned) and the computed `Int`.
+  assert_true(qso_count_substr(init_body, ", $pion_const_") == 3, init_body)
+  assert_true(init_body.contains("$pion_const_FX_RUNTIME") && init_body.contains("$pion_const_FX_PUB_S"), init_body)
+  assert_true(nat.ssa.contains("data $pion_const_FX_PUB_I = align 8 { l $__pion_imm_"), "scalar pub FixedArray is static")
+  // A static `FixedArray` can still be written by a later initializer (`patch`), so
+  // an export reading it keeps the init prologue; an `ImmArray` reader does not.
+  let fn_fixed = qso_extract_fn(nat.ssa, "$read_fixed")
+  let fn_imm = qso_extract_fn(nat.ssa, "$read_imm")
+  assert_true(fn_fixed.contains("init_consts"), fn_fixed)
+  assert_true(!fn_imm.contains("init_consts"), fn_imm)
+  assert_true(nat.ssa.contains("data $pion_const_IA_TO_IMM = align 8 { l $__pion_imm_"), "to_imm literal is static")
+  assert_true(nat.ssa.contains("data $pion_const_FX_U64 = align 8 { l $__pion_imm_"), "FixedArray literal is static")
+  // FixedArray descriptors: FROZEN | IMMORTAL (not DEEP_FROZEN), writable words, never shared.
+  assert_true(qso_count_substr(nat.ssa, "h 3, h 3, l 0, l ") == 9, nat.ssa)
+  assert_true(nat.ssa.contains("{ l -1, l 1 }"), "UInt64 words")
+  assert_true(nat.ssa.contains("{ l 4607182418800017408, l -1 }"), "Double::from_bits words")
+  assert_true(nat.ssa.contains("{ w 1078530011, w 4294967295 }"), "Float::from_bits words")
+  assert_true(nat.ssa.contains("{ b 48, b 255 }"), "to_byte words")
+  let mut fx_words_ro = 0
+  for ln in qso_split_lines(nat.ssa) {
+    if ln.contains("section \".rodata\"") && ln.contains("{ l -1, l 1 }") { fx_words_ro = fx_words_ro + 1 }
+  }
+  assert_true(fx_words_ro == 0, "FixedArray words must stay writable")
+  assert_true(qso_count_substr(nat.ssa, "{ l -1, l 1 }") == 2, "equal FixedArray tables keep separate words")
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, true, "wasm32")
+  assert_true(emit_wasm_from_ssa(wasm.ssa).length() > 8, "Wasm32 compiles static FixedArray consts")
+  assert_true(qso_extract_fn(wasm.ssa, "$read_fixed").contains("init_consts"), "Wasm32 FixedArray export keeps init")
+
+  // Multi-path unit builds: the same tables are static, `$pion_init_const_*` is an empty `ret`.
+  let prep = match cli_prepare_qbe_units("fx_unit_pkg", ["a.pion", "b.pion"], [src, "pub fn two() -> Int { touch(0) * 2 }\n"]) {
+    Ok(p) => p
+    Err(e) => { assert_true(false, e); return }
+  }
+  let u0 = emit_qbe_unit_entry_target_opts_syms(prep, 0, true, "", "", true, 0, false).ssa
+  assert_true(u0.contains("export function $pion_init_const_FX_U64() {\n@start\n    ret\n}"), u0)
+  assert_true(u0.contains("export data $pion_const_FX_U64 = align 8 { l $__pion_imm_"), u0)
+  assert_true(qso_extract_fn(u0, "$pion_init_const_FX_RUNTIME").contains("storel "), u0)
+}
+
+///|
+fn qso_chk(name : String, src : String, imported : Array[CheckedPackage], names : Array[String]) -> CheckedPackage {
+  let imps : Array[ImportedPkg] = []
+  let mut i = 0
+  while i < imported.length() {
+    imps.push(imported_pkg_new(names[i], imported[i].tc))
+    i = i + 1
+  }
+  let cr = check_source_files_with_imports(name, [name + ".pion"], [src], imps, true)
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  cr
+}
+
+///|
+test "qbe_size_opt_init_consts_follow_import_closure_in_kahn_order" {
+  // state <- aa <- xx, state <- bb <- yy; `app` imports state, xx, yy and declares
+  // an `unused` package it never imports. Global Kahn order: state, aa, bb, unused, xx, yy.
+  let state = qso_chk("state", "let seq : Array[Int] = [0]\npub fn note(k : Int) -> Int { seq[0] = seq[0] * 10 + k; seq[0] }\n", [], [])
+  let unused = qso_chk("unused", "fn mk() -> Array[Int] { [1, 2] }\nlet T : Array[Int] = mk()\npub fn get() -> Int { T[0] }\n", [], [])
+  let aa = qso_chk("aa", "import \"state\"\npub let VALUE : Int = state::note(1)\n", [state], ["state"])
+  let bb = qso_chk("bb", "import \"state\"\npub let VALUE : Int = state::note(2)\n", [state], ["state"])
+  let xx = qso_chk("xx", "import \"state\"\nimport \"aa\"\npub let VALUE : Int = state::note(3)\n", [state, aa], ["state", "aa"])
+  let yy = qso_chk("yy", "import \"state\"\nimport \"bb\"\npub let VALUE : Int = state::note(4)\n", [state, bb], ["state", "bb"])
+  let all = [state, aa, bb, unused, xx, yy]
+  let names = ["state", "aa", "bb", "unused", "xx", "yy"]
+  let app = qso_chk("app", "import \"state\"\nimport \"xx\"\nimport \"yy\"\nfn main() -> Int { state::note(0) }\n", all, names)
+  for target in ["", "wasm32"] {
+    let ssa = emit_qbe_package_multi_entry_target(app.pkg, app.tc, true, true, names, target == "wasm32", target, "", false).ssa
+    assert_true(!ssa.contains("pion_pkg_unused_"), ssa)
+    let mut last = -1
+    for n in ["state", "aa", "bb", "xx", "yy"] {
+      let at = qso_find_substr(ssa, "call $pion_pkg_" + n + "_init_consts()")
+      assert_true(at > last, "Kahn order broken at " + n + ": " + ssa)
+      last = at
+    }
+  }
+  // A library initializes only its import closure (xx: state, aa), still in Kahn order.
+  let xx_ssa = emit_qbe_package_multi(xx.pkg, xx.tc, true, false, ["state", "aa"]).ssa
+  assert_true(qso_find_substr(xx_ssa, "call $pion_pkg_state_init_consts()") < qso_find_substr(xx_ssa, "call $pion_pkg_aa_init_consts()"), xx_ssa)
+  // The closure follows the imported package's own imports (from its checker).
+  let lone = qso_chk("lone", "import \"xx\"\npub fn f() -> Int { 1 }\n", [xx], ["xx"])
+  let lone_ssa = emit_qbe_package_multi(lone.pkg, lone.tc, true, false, ["state", "aa", "unused", "xx"]).ssa
+  assert_true(lone_ssa.contains("call $pion_pkg_state_init_consts()") && lone_ssa.contains("call $pion_pkg_aa_init_consts()"), lone_ssa)
+  assert_true(!lone_ssa.contains("unused"), lone_ssa)
+}
