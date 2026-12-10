@@ -69,22 +69,35 @@ esac
 # root, src/, tests/ — where `pionc test` looks) holds a `*_test.pion` file or
 # a `.pion` file with a top-level `test "` block; a package without any is
 # left out of the `unit-*` steps by this rule, not by a table row.
+# No subshell or process per package or file (MSYS2 forks are slow, and on
+# Windows this runs while other steps load every CPU): the globs and parameter
+# expansions are the shell's own, and the `test "` search is one `grep` per
+# package, only where no `*_test.pion` already decided it.
 has_tests() {
-  for _dir in "$1" "$1/src" "$1/tests"; do
+  _pkg=$1
+  for _dir in "$_pkg" "$_pkg/src" "$_pkg/tests"; do
     [ -d "$_dir" ] || continue
-    for _f in "$_dir"/*.pion; do
-      [ -f "$_f" ] || continue
-      case "$_f" in *_test.pion) return 0 ;; esac
-      grep -q '^test "' "$_f" && return 0
+    for _f in "$_dir"/*_test.pion; do
+      [ -f "$_f" ] && return 0
     done
   done
-  return 1
+  # Only regular files (as before: a FIFO, a directory or a dangling link
+  # named *.pion is skipped), searched by one grep.
+  set --
+  for _dir in "$_pkg" "$_pkg/src" "$_pkg/tests"; do
+    [ -d "$_dir" ] || continue
+    for _f in "$_dir"/*.pion; do
+      [ -f "$_f" ] && set -- "$@" "$_f"
+    done
+  done
+  [ $# -gt 0 ] && grep -q '^test "' "$@"
 }
 
 N=0
 for TOML in "$ROOT_DIR"/std/*/pion.toml; do
   [ -f "$TOML" ] || continue
-  PKG=$(basename -- "$(dirname -- "$TOML")")
+  PKG=${TOML%/pion.toml}
+  PKG=${PKG##*/}
   case " $EXCLUDE " in *" $PKG "*) continue ;; esac
   case "$STEP" in
     e2e-*) [ -f "$ROOT_DIR/std/$PKG/e2e/run_e2e.sh" ] || continue ;;
