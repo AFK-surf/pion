@@ -2995,7 +2995,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     Sources (POSIX `errno` constants a libc lacks are not mapped;
     every other value, and `0`, is `Other`):
     - `0 Other` (`other`): unmapped, e.g. `EBADF`, `EIO`, `ERROR_INVALID_HANDLE`, `ERROR_GEN_FAILURE`, `EAI_FAIL` / `WSANO_RECOVERY` (11003).
-    - `1 NotFound` (`not_found`): `ENOENT`;
+    - `1 NotFound` (`not_found`): `ENOENT`, `ESRCH` (no such process);
       `ERROR_FILE_NOT_FOUND` (2), `ERROR_PATH_NOT_FOUND` (3), `ERROR_INVALID_DRIVE` (15), `ERROR_BAD_NETPATH` (53), `ERROR_BAD_NET_NAME` (67). Never a host name that does not resolve (`HostNotFound`).
     - `2 PermissionDenied` (`permission_denied`): `EACCES`, `EPERM`; `ERROR_ACCESS_DENIED` (5), `ERROR_PRIVILEGE_NOT_HELD` (1314), `WSAEACCES` (10013).
     - `3 AlreadyExists` (`already_exists`): `EEXIST`; `ERROR_FILE_EXISTS` (80), `ERROR_ALREADY_EXISTS` (183).
@@ -3005,7 +3005,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     - `7 InvalidInput` (`invalid_input`): `EINVAL`;
       `ERROR_INVALID_PARAMETER` (87), `ERROR_NEGATIVE_SEEK` (131), `ERROR_NO_UNICODE_TRANSLATION` (1113), `WSAEINVAL` (10022), `WSATYPE_NOT_FOUND` (10109);
       `EAI_SERVICE`, `EAI_BADFLAGS` (Windows: 10109, 10022).
-    - `8 InvalidData` (`invalid_data`): raised by packages for malformed data (e.g. `std/fs` `read_line` past `max_line`); no OS code maps to it.
+    - `8 InvalidData` (`invalid_data`): raised by packages for malformed data (e.g. `std/fs` `read_line` past `max_line`), and a file that is not an executable format: `ENOEXEC`;
+      `ERROR_BAD_FORMAT` (11), `ERROR_INVALID_EXE_SIGNATURE` (191), `ERROR_BAD_EXE_FORMAT` (193), `ERROR_EXE_MACHINE_TYPE_MISMATCH` (216).
     - `9 TimedOut` (`timed_out`): `ETIMEDOUT`; `ERROR_SEM_TIMEOUT` (121), `WAIT_TIMEOUT` (258), `ERROR_TIMEOUT` (1460), `WSAETIMEDOUT` (10060).
     - `10 Interrupted` (`interrupted`): `EINTR`; `ERROR_OPERATION_ABORTED` (995), `WSAEINTR` (10004).
     - `11 BrokenPipe` (`broken_pipe`): `EPIPE`, `ESHUTDOWN`; `ERROR_BROKEN_PIPE` (109), `ERROR_NO_DATA` (232), `WSAESHUTDOWN` (10058).
