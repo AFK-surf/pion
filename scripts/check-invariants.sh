@@ -11,6 +11,7 @@ exec python3 - "$@" <<'PYEOF'
 from __future__ import annotations
 import os
 import re
+import subprocess
 import sys
 import tempfile
 
@@ -41,6 +42,14 @@ BANNED_COMPILER_DEP_RE = re.compile(
 BANNED_RT_CLI_RE = re.compile(
     r"\b(?:pion_cli_getpid|pion_cli_next_seq|pion_cli_is_windows|pion_cli_uname_sm|pion_cli_linux_host_arch|pion_cli_sha256_file|pion_fs_lock|pion_fs_trylock|pion_fs_unlock|pion_fs_mkdir_excl)\b"
 )
+
+# Build products must never be committed (e.g. the `<name>.obj` that
+# `zig cc -target *-windows-* -c x.c -o /dev/null` leaves in the working
+# directory). Checked against `git ls-files`, by extension, case-insensitive.
+TRACKED_ARTIFACT_RE = re.compile(r"\.(?:obj|o|a|lib|exe|dll|so|dylib|pdb)$", re.IGNORECASE)
+# Repository paths allowed to match TRACKED_ARTIFACT_RE anyway (deliberate
+# binary fixtures), each with the reason. Empty today.
+ALLOWED_TRACKED_ARTIFACTS: dict[str, str] = {}
 
 MAX_LIBPIONRT_BYTES = 65536       # AGENTS.md hard gate: < 64 KB
 MAX_PIONC_BYTES = 10 * 1024 * 1024  # 10 MB runaway code-bloat ceiling
@@ -252,6 +261,20 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                     f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC (limit <= {MAX_QBE_LOC})"
                 )
 
+    # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
+    import subprocess as git_sp
+    try:
+        r = git_sp.run(["git", "-C", repo_root, "ls-files", "-z"], capture_output=True)
+    except OSError:
+        r = None
+    if r is not None and r.returncode == 0:
+        for rel in r.stdout.decode("utf-8", errors="replace").split("\0"):
+            if rel and TRACKED_ARTIFACT_RE.search(rel) and rel not in ALLOWED_TRACKED_ARTIFACTS:
+                errors.append(
+                    f"[tracked-artifact] build product committed: {rel} "
+                    "(git rm --cached it; a deliberate fixture goes in ALLOWED_TRACKED_ARTIFACTS with its reason)"
+                )
+
     return errors
 
 
@@ -371,7 +394,29 @@ def run_self_test() -> int:
             print("FAIL self-test: failed to catch split untyped norm predicate in pir_*.pion", file=sys.stderr)
             return 1
 
-    print("[PASS] check-invariants.sh --self-test (clean + 10 violation gates)")
+        # Case 11: a committed build product must fail; an allowlisted one must not.
+        try:
+            subprocess.run(["git", "init", "-q", tmp], check=True, capture_output=True)
+            with open(os.path.join(tmp, "proc_win.obj"), "wb") as f:
+                f.write(b"\0")
+            subprocess.run(["git", "-C", tmp, "add", "proc_win.obj"], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            print(f"FAIL self-test: could not set up a git repo for the artifact gate: {e}", file=sys.stderr)
+            return 1
+        errs = check_repo(tmp)
+        if not any("[tracked-artifact] build product committed: proc_win.obj" in e for e in errs):
+            print("FAIL self-test: failed to catch a committed .obj", file=sys.stderr)
+            return 1
+        ALLOWED_TRACKED_ARTIFACTS["proc_win.obj"] = "self-test fixture"
+        try:
+            errs = check_repo(tmp)
+        finally:
+            del ALLOWED_TRACKED_ARTIFACTS["proc_win.obj"]
+        if any("[tracked-artifact]" in e for e in errs):
+            print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
+            return 1
+
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates)")
     return 0
 
 
