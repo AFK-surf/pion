@@ -42,7 +42,6 @@ pub let MAX_HEAD_BYTES : Int = 262144
 
 let READ_CHUNK : Int = 65536
 
-let FILE_FLUSH_BYTES : Int = 1048576
 
 /// One request. Build it with `request(method, url)`, adjust the fields and
 /// turn on what it needs (`allow_http`, `follow_redirects`, `use_env_proxy` /
@@ -1414,19 +1413,14 @@ pub fn send_stream(
 /// Numbers the temporary files of this process's downloads.
 let DOWNLOAD_SEQ : AtomicInt = AtomicInt::new(0)
 
-/// The download file: buffered writes to one `std/fs` handle.
+/// The download file: one `std/fs` handle, each piece written as it arrives
+/// (at most 64 KiB, the read size), so memory stays bounded by one read.
 struct FileSink {
   path : String
   mut file : Option[fs::File]
-  buf : StringBuilder
 }
 
-fn file_flush(w : World, f : FileSink) -> Result[Unit, FetchError] {
-  if f.buf.length() == 0 {
-    return Ok(())
-  }
-  let chunk = f.buf.to_string()
-  f.buf.reset()
+fn file_write(w : World, f : FileSink, chunk : String) -> Result[Unit, FetchError] {
   match f.file {
     Some(h) =>
     match fs::write_str(w, h, chunk) {
@@ -1476,26 +1470,18 @@ pub fn download(
       return memory_sink(limit, total)
     }
     // Only now (valid request, 2xx head) does the target directory get touched.
-    let f = FileSink::{ path: tmp, file: None, buf: StringBuilder() }
+    let f = FileSink::{ path: tmp, file: None }
     match fs::create(w, tmp) {
       Ok(h) => f.file = Some(h)
       Err(e) => return Err(ferr_io(ErrorKind::Io, "create " + tmp + ": " + e.message, e))
     }
     Ok(Sink::{
       put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
-        f.buf.write_string(data)
-        if f.buf.length() >= FILE_FLUSH_BYTES {
-          file_flush(w, f)?
-        }
+        file_write(w, f, data)?
         on_progress(received, t)
         Ok(())
       },
-      finish: fn() -> Result[Unit, FetchError] {
-        match file_flush(w, f) {
-          Ok(_) => file_close(w, f)
-          Err(e) => Err(e)
-        }
-      },
+      finish: fn() -> Result[Unit, FetchError] { file_close(w, f) },
       fail: fn() -> Unit {
         let _ = file_close(w, f)
         let _ = fs::remove_file(w, tmp)
