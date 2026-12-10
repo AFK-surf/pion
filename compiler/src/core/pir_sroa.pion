@@ -2486,6 +2486,80 @@ fn pir_emit_tuple_match_elems(
 }
 
 ///|
+/// Struct-update copy plan for a heap `LStruct`: the base variable with the
+/// most slots reading its same field (`fields[k] == base.<field k>`; ties go to
+/// the first seen), those slots and their count, or `("", [], 0)` below
+/// `PIR_STRUCT_COPY_MIN` slots (Wasm32: one more, so 2..4-slot structs keep the
+/// box call). Flat-array element views and flat-scalarized fields are not
+/// slot-layout objects; live type params keep the per-slot path.
+fn pir_struct_update_copy_slots(
+  pe : PirEmit,
+  sinfo : StructInfo,
+  fields : Array[LExpr],
+  ty : Ty,
+) -> (String, Array[Bool], Int) {
+  let g = pe.g
+  let n = sinfo.field_names.length()
+  let min_copy = if g.target_wasm { PIR_STRUCT_COPY_MIN + 1 } else { PIR_STRUCT_COPY_MIN }
+  if n < min_copy || fields.length() != n || g.live_tparams.length() > 0 {
+    return ("", [], 0)
+  }
+  let ty_s = ty_to_string(ty)
+  let src : Array[String] = []
+  let cands : Array[String] = []
+  let counts : Array[Int] = []
+  let mut i = 0
+  while i < n {
+    let bn = match fields[i] {
+      LField(LVar(bn, bty), fname, _, _) =>
+        if fname == sinfo.field_names[i] && !pe.flat_elem_ptrs.contains(bn) &&
+          !pe.flat_field_vals.contains(bn + "." + fname) && ty_to_string(bty) == ty_s {
+          bn
+        } else {
+          ""
+        }
+      _ => ""
+    }
+    src.push(bn)
+    if bn.length() > 0 {
+      let mut j = 0
+      while j < cands.length() && cands[j] != bn { j = j + 1 }
+      if j == cands.length() {
+        cands.push(bn)
+        counts.push(0)
+      }
+      counts[j] = counts[j] + 1
+    }
+    i = i + 1
+  }
+  let mut best = -1
+  let mut j = 0
+  while j < counts.length() {
+    if best < 0 || counts[j] > counts[best] { best = j }
+    j = j + 1
+  }
+  if best < 0 || counts[best] < min_copy {
+    return ("", [], 0)
+  }
+  let copy : Array[Bool] = []
+  i = 0
+  while i < n {
+    copy.push(src[i] == cands[best])
+    i = i + 1
+  }
+  (cands[best], copy, counts[best])
+}
+
+///|
+/// Minimum copied slots for the struct-update copy path on Native (Wasm32
+/// needs one more: its 2..4-slot structs keep the smaller box call).
+let PIR_STRUCT_COPY_MIN : Int = 4
+
+///|
+/// Copied slots from which one `memcpy` / `memory.copy` beats raw slot copies.
+let PIR_STRUCT_MEMCPY_MIN : Int = 11
+
+///|
 /// Emits a heap-allocated `LStruct` with move-elision and native chunked
 /// `$pion_rc_inc_mask` batching for borrowed RC fields.
 fn pir_emit_heap_struct_moving(
@@ -2502,9 +2576,24 @@ fn pir_emit_heap_struct_moving(
   let drop_tys : Array[Ty] = []
   let deferred_inc : Array[Int] = []
   let batch_inc = !g.target_wasm && !g.prof_sites && g.live_tparams.length() == 0 && n_fields >= 2
+  // Struct update `T::{ ..b, f: v }`: slots that read the same field of `b` are
+  // copied raw after the allocation (one `memcpy` / Wasm32 `memory.copy` from
+  // `PIR_STRUCT_MEMCPY_MIN` slots) and retained by the batched mask; only the
+  // other slots are evaluated and stored.
+  let (ub, ucopy, n_copy) = pir_struct_update_copy_slots(pe, sinfo, fields, ty)
+  // A boxed or `mut` base may come back as an owned temp: held until retained.
+  let ub_temps : Array[(String, Ty)] = []
+  let ub_reg = if ub.length() > 0 { pir_emit_expr_borrowed(pe, LVar(ub, ty), ub_temps).reg } else { "" }
   let mut i = 0
   while i < n_fields {
     let fty = sinfo.field_tys[i]
+    if ub.length() > 0 && ucopy[i] {
+      vals.push("")
+      drop_tys.push(fty)
+      if pir_needs_rc(g, fty) { deferred_inc.push(i) }
+      i = i + 1
+      continue
+    }
     let needs_rc = pir_needs_rc(g, fty)
     let is_const_null_opt = !sinfo.field_muts[i] &&
       (match fields[i] {
@@ -2562,6 +2651,7 @@ fn pir_emit_heap_struct_moving(
   if g.target_wasm &&
     tp_names.length() == 0 &&
     drop_arg.tail_words.length() == 0 &&
+    ub.length() == 0 &&
     (n_fields == 2 || n_fields == 3 || n_fields == 4) {
     let lslots : Array[String] = []
     i = 0
@@ -2589,16 +2679,47 @@ fn pir_emit_heap_struct_moving(
       ""
     }),
   )
+  if n_copy >= PIR_STRUCT_MEMCPY_MIN {
+    if g.target_wasm {
+      qbe_emit(g, "blit " + ub_reg + ", " + obj + ", " + payload_sz.to_string())
+    } else {
+      qbe_emit(g, "call $memcpy(l " + obj + ", l " + ub_reg + ", l " + payload_sz.to_string() + ")")
+    }
+  } else if n_copy > 0 {
+    // Raw 8-byte slot copies after the allocation: nothing live across the call.
+    i = 0
+    while i < n_fields {
+      if vals[i].length() == 0 {
+        let t = qbe_tmp(g)
+        qbe_emit3(g, t, " =l loadl ", pir_off_ptr(g, ub_reg, i * 8))
+        qbe_emit4(g, "storel ", t, ", ", pir_off_ptr(g, obj, i * 8))
+        vals[i] = t
+      }
+      i = i + 1
+    }
+  }
   i = 0
   while i < n_fields {
-    let fp = pir_off_ptr(g, obj, i * 8)
-    qbe_store_heap_slot(g, vals[i], fp, sinfo.field_tys[i])
+    if ub.length() == 0 || !ucopy[i] {
+      qbe_store_heap_slot(g, vals[i], pir_off_ptr(g, obj, i * 8), sinfo.field_tys[i])
+    }
     i = i + 1
   }
   qbe_emit_drop_tail_stores(g, obj, payload_sz, drop_arg.tail_words)
-  if deferred_inc.length() > 0 {
+  if g.prof_sites {
+    // `--profile` attributes each retain: retain each copied RC slot in place.
+    i = 0
+    while i < deferred_inc.length() {
+      let s = deferred_inc[i]
+      let fty = sinfo.field_tys[s]
+      let v = if vals[s].length() > 0 { vals[s] } else { qbe_load_heap_slot(g, pir_off_ptr(g, obj, s * 8), fty) }
+      qbe_rc_inc(g, v, fty)
+      i = i + 1
+    }
+  } else if deferred_inc.length() > 0 {
     qbe_emit_rc_inc_mask_for_slots(g, obj, deferred_inc, vals, sinfo.field_tys)
   }
+  pir_drop_temps(pe, ub_temps)
   qval(obj, ty)
 }
 
