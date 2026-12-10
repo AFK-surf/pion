@@ -17,6 +17,11 @@
 #   --simd-lib <path>  Output path for libpionrt_simd.a (implies --simd; default: <out-dir>/libpionrt_simd.a)
 #   --no-size-gate     Skip the < 65,536 B libpionrt.a size gate
 #   --print-flags      Print resolved host C compiler flags for pion_rt.c and exit
+#   --target <t>       With --print-flags: the flags for Pion target <t> (amd64_sysv, arm64,
+#                      rv64, amd64_win, arm64_win, arm64_apple, amd64_apple) instead of the
+#                      host, probed with $CC (which must compile for <t>). `pionc` builds
+#                      cross-target runtimes with this same table (drv_rt_target_cflags in
+#                      compiler/src/cli/cross.pion); tests/e2e/cross_toolchain diffs the two.
 #   -h, --help         Show this help
 #
 # Environment:
@@ -45,7 +50,7 @@ PRINT_FLAGS=0
 
 usage() {
   cat <<'EOF'
-usage: sh scripts/build-runtime.sh [--out-dir <dir>] [--rt-lib <path>] [--cli] [--cli-lib <path>] [--simd] [--simd-lib <path>] [--no-size-gate] [--print-flags] [<rt-lib-path>]
+usage: sh scripts/build-runtime.sh [--out-dir <dir>] [--rt-lib <path>] [--cli] [--cli-lib <path>] [--simd] [--simd-lib <path>] [--no-size-gate] [--print-flags [--target <t>]] [<rt-lib-path>]
 EOF
 }
 
@@ -152,6 +157,15 @@ while [ $# -gt 0 ]; do
       PRINT_FLAGS=1
       shift
       ;;
+    --target)
+      [ $# -ge 2 ] || { echo "error: --target requires a Pion target" >&2; exit 2; }
+      PION_RT_TARGET="$2"
+      shift 2
+      ;;
+    --target=*)
+      PION_RT_TARGET="${1#--target=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -177,6 +191,24 @@ done
 
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
+# --target selects the platform case below by Pion target instead of the host.
+PION_RT_WIN_ARCH=""
+if [ -n "${PION_RT_TARGET:-}" ]; then
+  if [ "$PRINT_FLAGS" -ne 1 ]; then
+    echo "error: --target is only supported with --print-flags (pionc builds cross-target runtimes itself)" >&2
+    exit 2
+  fi
+  case "$PION_RT_TARGET" in
+    amd64_sysv) UNAME_S="Linux"; UNAME_M="x86_64" ;;
+    arm64) UNAME_S="Linux"; UNAME_M="aarch64" ;;
+    rv64) UNAME_S="Linux"; UNAME_M="riscv64" ;;
+    amd64_win) UNAME_S="MINGW64_NT"; UNAME_M="x86_64"; PION_RT_WIN_ARCH="x86_64" ;;
+    arm64_win) UNAME_S="MINGW64_NT"; UNAME_M="aarch64"; PION_RT_WIN_ARCH="aarch64" ;;
+    arm64_apple) UNAME_S="Darwin"; UNAME_M="arm64" ;;
+    amd64_apple) UNAME_S="Darwin"; UNAME_M="x86_64" ;;
+    *) echo "error: unsupported --target: $PION_RT_TARGET" >&2; exit 2 ;;
+  esac
+fi
 
 STRIP_MODE="elf"
 RT_PROBE_FLAGS=""
@@ -274,7 +306,7 @@ case "$UNAME_S:$UNAME_M" in
     # MSYS2's own runtime is x86_64 (emulated on ARM64 hosts): `uname -m`
     # cannot tell, the toolchain in use decides (scripts/win-arch.sh).
     . "$ROOT_DIR/scripts/win-arch.sh"
-    case "$(pion_win_arch "$CC")" in
+    case "${PION_RT_WIN_ARCH:-$(pion_win_arch "$CC")}" in
       aarch64)
         UNAME_M="aarch64"
         # -Os like Linux ARM64; the COFF ARM64 object keeps one relocation

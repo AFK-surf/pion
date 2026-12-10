@@ -1,0 +1,418 @@
+#!/bin/sh
+# E2E: first-class cross compilation (SPEC.md §6.1).
+#  1. target specs: libc suffixes and one-to-one triple aliases (doctor --json);
+#  2. no toolchain (no Zig, no cross GCC): E_CROSS_NO_TOOLCHAIN with a fix,
+#     before any compile; E_TARGET_LIBC_NEEDS_ZIG; multi-target --json failure;
+#  3. target lists (--json / --out-dir, one target too; one JSON line on
+#     stdout, per-target output), option errors, E_PROFILE_STRIPPED (--strip);
+#  4. with Zig (PION_ZIG or PATH; skipped without): one command builds
+#     glibc-floor / musl / Windows x64 / Windows ARM64 executables, checks their
+#     machine types and static-ness, cache keys (same spec hits; glibc floor,
+#     libc and Zig version miss), the runtime flag table against
+#     `build-runtime.sh --print-flags --target`, and on a Linux host runs the
+#     host-arch glibc-floor and musl executables: their output equals the
+#     native build's, and on the p92 float program it differs only in libm
+#     (transcendental) results.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$(cd "$(dirname "$PIONC")" && pwd)/$(basename "$PIONC")" ;;
+esac
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pion_cross.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+export PION_CACHE_DIR="$TMP_DIR/cas"
+mkdir -p "$PION_CACHE_DIR"
+unset PION_TARGET PION_TARGET_LIBC || true
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+HOST_TARGET="$("$PIONC" --version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["target"])')"
+case "$HOST_TARGET" in
+  amd64_sysv) FOREIGN=arm64 ;;
+  *) FOREIGN=amd64_sysv ;;
+esac
+
+PKG="$TMP_DIR/app"
+mkdir -p "$PKG"
+cat > "$PKG/pion.toml" <<EOF
+[package]
+name = "xapp"
+version = "0.1.0"
+
+[dependencies]
+os = { path = "$ROOT_DIR/std/os" }
+proc = { path = "$ROOT_DIR/std/proc" }
+EOF
+cat > "$PKG/main.pion" <<'EOF'
+import "os"
+import "proc"
+
+fn main(w : World) -> Unit {
+  let mut acc = 0.0
+  let mut i = 1
+  while i <= 1000 {
+    let x = i.to_double()
+    acc = acc + 1.0 / (x * x) + x * 0.001 * 0.3
+    i = i + 1
+  }
+  io_println(w, "xapp windows=" + os::is_windows().to_string() + " float=" + acc.to_string())
+  match os::cwd(w) {
+    Ok(_) => io_println(w, "cwd ok")
+    Err(e) => io_println(w, "cwd err " + e)
+  }
+}
+EOF
+
+# ---------------------------------------------------------------- 1. specs
+EMPTY_BIN="$TMP_DIR/empty_bin"
+mkdir -p "$EMPTY_BIN"
+spec_check() {
+  # spec_check <spec> <canonical> <base> <libc>
+  out="$(env -u CC -u CXX -u PION_ZIG PATH="$EMPTY_BIN" "$PIONC" doctor --target "$1" --json || true)"
+  got="$(printf '%s' "$out" | python3 -c 'import json,sys; t=json.load(sys.stdin)["targets"][0]; print(t["target"], t["base"], t["libc"] or "-")')"
+  [ "$got" = "$2 $3 ${4:--}" ] || fail "spec $1 -> '$got', want '$2 $3 ${4:--}'"
+}
+spec_check amd64_sysv amd64_sysv amd64_sysv ""
+spec_check amd64_sysv-gnu amd64_sysv amd64_sysv ""
+spec_check amd64_sysv-gnu.2.28 amd64_sysv-gnu.2.28 amd64_sysv gnu.2.28
+spec_check arm64-musl arm64-musl arm64 musl
+spec_check rv64-gnu.2.31.1 rv64-gnu.2.31.1 rv64 gnu.2.31.1
+spec_check x86_64-linux-gnu amd64_sysv amd64_sysv ""
+spec_check x86_64-linux-gnu.2.28 amd64_sysv-gnu.2.28 amd64_sysv gnu.2.28
+spec_check aarch64-linux-gnu.2.17 arm64-gnu.2.17 arm64 gnu.2.17
+spec_check x86_64-linux-musl amd64_sysv-musl amd64_sysv musl
+spec_check aarch64-linux-musl arm64-musl arm64 musl
+spec_check riscv64-linux-musl rv64-musl rv64 musl
+spec_check aarch64-macos arm64_apple arm64_apple ""
+spec_check x86_64-macos amd64_apple amd64_apple ""
+spec_check x86_64-windows-gnu amd64_win amd64_win ""
+spec_check aarch64-windows-gnu arm64_win arm64_win ""
+for bad in amd64_win-musl arm64_apple-gnu.2.28 arm64-gnu.x arm64-gnu.2 x86_64-linux-uclibc wasm32-musl; do
+  if out="$("$PIONC" doctor --target "$bad" --json 2>&1)"; then
+    fail "doctor accepted bad spec $bad"
+  fi
+  printf '%s' "$out" | grep -q '"code":"E_TARGET_UNKNOWN"' || fail "bad spec $bad: $out"
+  if "$PIONC" build --target "$bad" -o "$TMP_DIR/bad" "$PKG" >/dev/null 2>&1; then
+    fail "build accepted bad spec $bad"
+  fi
+done
+echo "[PASS] target specs and triple aliases"
+
+# ------------------------------------------------------- 2. no toolchain
+NO_TC_ERR="$TMP_DIR/no_tc.err"
+if env -u CC -u CXX -u PION_ZIG PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/no_tc" "$PKG" 2>"$NO_TC_ERR"; then
+  fail "cross build without any toolchain succeeded"
+fi
+grep -q 'error\[E_CROSS_NO_TOOLCHAIN\]' "$NO_TC_ERR" || fail "no E_CROSS_NO_TOOLCHAIN: $(cat "$NO_TC_ERR")"
+grep -q 'PION_ZIG' "$NO_TC_ERR" || fail "no fix in: $(cat "$NO_TC_ERR")"
+if grep -q -i -E 'linker|ld:|undefined' "$NO_TC_ERR"; then
+  fail "linker output leaked: $(cat "$NO_TC_ERR")"
+fi
+[ "$(wc -l < "$NO_TC_ERR" | tr -d ' ')" = "1" ] || fail "expected one diagnostic line: $(cat "$NO_TC_ERR")"
+if env -u CC -u CXX -u PION_ZIG PATH="$EMPTY_BIN" "$PIONC" build --target "$HOST_TARGET-musl" -o "$TMP_DIR/no_tc" "$PKG" 2>"$NO_TC_ERR"; then
+  case "$HOST_TARGET" in amd64_sysv|arm64|rv64) fail "musl without Zig succeeded" ;; esac
+fi
+case "$HOST_TARGET" in
+  amd64_sysv|arm64|rv64) grep -q 'E_CROSS_NO_TOOLCHAIN' "$NO_TC_ERR" || fail "musl without Zig: $(cat "$NO_TC_ERR")" ;;
+esac
+if CC=cc PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN-gnu.2.28" -o "$TMP_DIR/no_tc" "$PKG" 2>"$NO_TC_ERR"; then
+  fail "glibc floor with CC=cc succeeded"
+fi
+grep -q 'E_TARGET_LIBC_NEEDS_ZIG' "$NO_TC_ERR" || fail "CC=cc + gnu.2.28: $(cat "$NO_TC_ERR")"
+MT_OUT="$(env -u CC -u CXX -u PION_ZIG PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN,$FOREIGN-musl" --out-dir "$TMP_DIR/mt_fail" --json "$PKG" 2>/dev/null || true)"
+printf '%s' "$MT_OUT" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is False, d
+assert [t["ok"] for t in d["targets"]] == [False, False], d
+assert all(t["exit_code"] == 1 and t["bytes"] == 0 for t in d["targets"]), d
+' || fail "multi-target failure json: $MT_OUT"
+DOC_OUT="$(env -u CC -u CXX -u PION_ZIG PATH="$EMPTY_BIN" "$PIONC" doctor --target "$FOREIGN" --json || true)"
+printf '%s' "$DOC_OUT" | grep -q '"ready":false' || fail "doctor without toolchain: $DOC_OUT"
+printf '%s' "$DOC_OUT" | grep -q '"code":"E_CROSS_NO_TOOLCHAIN"' || fail "doctor code: $DOC_OUT"
+# Only CXX set (no CC): the C side still picks its own cross driver / check.
+if env -u CC -u PION_ZIG CXX=c++ PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/no_tc" "$PKG" 2>"$NO_TC_ERR"; then
+  fail "CXX-only cross build without a C toolchain succeeded"
+fi
+grep -q 'error\[E_CROSS_NO_TOOLCHAIN\]' "$NO_TC_ERR" || fail "CXX-only: $(cat "$NO_TC_ERR")"
+[ "$(wc -l < "$NO_TC_ERR" | tr -d ' ')" = "1" ] || fail "CXX-only: expected one diagnostic line: $(cat "$NO_TC_ERR")"
+# A PION_ZIG that does not exist is rejected before compiling.
+if env -u CC -u CXX PION_ZIG="$TMP_DIR/no/such/zig" PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/no_tc" "$PKG" 2>"$NO_TC_ERR"; then
+  fail "cross build with a missing PION_ZIG succeeded"
+fi
+grep -q 'error\[E_CROSS_NO_TOOLCHAIN\].*PION_ZIG' "$NO_TC_ERR" || fail "missing PION_ZIG: $(cat "$NO_TC_ERR")"
+[ "$(wc -l < "$NO_TC_ERR" | tr -d ' ')" = "1" ] || fail "missing PION_ZIG: expected one diagnostic line: $(cat "$NO_TC_ERR")"
+# ... and so is one that names a directory.
+if env -u CC -u CXX PION_ZIG="$TMP_DIR" PATH="$EMPTY_BIN" "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/no_tc" "$PKG" 2>"$NO_TC_ERR"; then
+  fail "cross build with PION_ZIG naming a directory succeeded"
+fi
+grep -q 'error\[E_CROSS_NO_TOOLCHAIN\].*PION_ZIG' "$NO_TC_ERR" || fail "PION_ZIG directory: $(cat "$NO_TC_ERR")"
+[ "$(wc -l < "$NO_TC_ERR" | tr -d ' ')" = "1" ] || fail "PION_ZIG directory: expected one diagnostic line: $(cat "$NO_TC_ERR")"
+# The per-process driver memo is never read back from the environment.
+FORGED="$(env -u CC -u CXX "PION_CROSS_CC_MEMO_$FOREIGN=zig	/forged/zig" PATH="$EMPTY_BIN" "$PIONC" doctor --target "$FOREIGN" --json || true)"
+printf '%s' "$FORGED" | grep -q '/forged/zig' && fail "inherited driver memo trusted: $FORGED"
+echo "[PASS] missing cross toolchain diagnostics"
+
+# ------------------------------------------------------- 3. option errors
+# --json / --out-dir make even one target a list of one.
+ONE="$("$PIONC" build --target "$HOST_TARGET" --json --out-dir "$TMP_DIR/one" "$PKG")" || fail "one-target --json: $ONE"
+printf '%s' "$ONE" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and len(d["targets"]) == 1 and d["targets"][0]["ok"] and d["targets"][0]["output"] == "", d
+' || fail "one-target --json: $ONE"
+# One target fails (no cross toolchain), one builds: stdout is exactly one
+# JSON line, and each target's diagnostics stay with that target.
+set +e
+env -u CC -u CXX PION_ZIG="$TMP_DIR/no/zig" "$PIONC" build --target "$HOST_TARGET,$FOREIGN" --json --out-dir "$TMP_DIR/mixed" "$PKG" >"$TMP_DIR/mixed.out" 2>"$TMP_DIR/mixed.err"
+MIXED_RC=$?
+set -e
+[ "$MIXED_RC" = 1 ] || fail "mixed multi-target build exit $MIXED_RC"
+[ "$(wc -l < "$TMP_DIR/mixed.out" | tr -d ' ')" = "1" ] || fail "mixed --json stdout is not one line: $(cat "$TMP_DIR/mixed.out")"
+python3 - "$TMP_DIR/mixed.out" "$HOST_TARGET" "$FOREIGN" <<'PYEOF' || fail "mixed --json: $(cat "$TMP_DIR/mixed.out")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+host, foreign = d["targets"]
+assert d["ok"] is False and host["target"] == sys.argv[2] and foreign["target"] == sys.argv[3], d
+assert host["ok"] and "E_CROSS_NO_TOOLCHAIN" not in host["output"], d
+assert not foreign["ok"] and "E_CROSS_NO_TOOLCHAIN" in foreign["output"], d
+PYEOF
+case "$HOST_TARGET" in
+  amd64_win|arm64_win) ;; # children inherit the streams on Windows hosts
+  *) grep -q "^--- $FOREIGN (exit code 1) ---" "$TMP_DIR/mixed.err" || fail "per-target stderr block: $(cat "$TMP_DIR/mixed.err")" ;;
+esac
+ERR_OUT="$("$PIONC" build --target "$HOST_TARGET,$HOST_TARGET" "$PKG" 2>&1 || true)"
+printf '%s' "$ERR_OUT" | grep -q 'E_BUILD_TARGET_DUPLICATE' || fail "duplicate target: $ERR_OUT"
+ERR_OUT="$("$PIONC" build --target "" -o "$TMP_DIR/empty_t" "$PKG" 2>&1 || true)"
+printf '%s' "$ERR_OUT" | grep -q 'E_TARGET_UNKNOWN' || fail "--target \"\": $ERR_OUT"
+ERR_OUT="$("$PIONC" doctor --target "" --json 2>&1 || true)"
+printf '%s' "$ERR_OUT" | grep -q 'E_TARGET_UNKNOWN' || fail "doctor --target \"\": $ERR_OUT"
+: > "$TMP_DIR/a_file"
+ERR_OUT="$("$PIONC" build --target "$HOST_TARGET,wasm32" --out-dir "$TMP_DIR/a_file/sub" --json "$PKG" 2>&1 || true)"
+printf '%s' "$ERR_OUT" | grep -q '"code":"E_BUILD_OUT_DIR"' || fail "--out-dir under a file: $ERR_OUT"
+ERR_OUT="$("$PIONC" build --profile --strip -o "$TMP_DIR/prof" "$PKG" 2>&1 || true)"
+printf '%s' "$ERR_OUT" | grep -q 'E_PROFILE_STRIPPED' || fail "--profile --strip: $ERR_OUT"
+case "$HOST_TARGET" in
+  amd64_win|arm64_win) ;;
+  *)
+    "$PIONC" build -o "$TMP_DIR/plain" "$PKG"
+    "$PIONC" build --strip -o "$TMP_DIR/stripped" "$PKG"
+    "$PIONC" diag native-size --json "$TMP_DIR/plain" >/dev/null || fail "native-size on unstripped build"
+    case "$HOST_TARGET" in
+      arm64_apple|amd64_apple) ;; # ld64 -x -S: locals and debug info only
+      *)
+        if "$PIONC" diag native-size --json "$TMP_DIR/stripped" >/dev/null 2>&1; then
+          fail "--strip kept the ELF symbol table"
+        fi
+        ;;
+    esac
+    [ "$(wc -c < "$TMP_DIR/stripped")" -lt "$(wc -c < "$TMP_DIR/plain")" ] || fail "--strip did not shrink"
+    [ "$("$TMP_DIR/stripped")" = "$("$TMP_DIR/plain")" ] || fail "--strip changed behavior"
+    # --strip reaches --emit-cdylib links too.
+    mkdir -p "$TMP_DIR/lib"
+    printf 'pub extern "C" fn xlib_add(a : Int, b : Int) -> Int {\n  a + b\n}\n\nfn helper_one(a : Int) -> Int {\n  a * 3\n}\n\npub extern "C" fn xlib_three(a : Int) -> Int {\n  helper_one(a)\n}\n' > "$TMP_DIR/lib/lib.pion"
+    "$PIONC" build --no-main --emit-cdylib "$TMP_DIR/lib/plain.so" "$TMP_DIR/lib/lib.pion"
+    "$PIONC" build --no-main --strip --emit-cdylib "$TMP_DIR/lib/stripped.so" "$TMP_DIR/lib/lib.pion"
+    [ "$(wc -c < "$TMP_DIR/lib/stripped.so")" -lt "$(wc -c < "$TMP_DIR/lib/plain.so")" ] || fail "--strip did not shrink the cdylib"
+    ;;
+esac
+echo "[PASS] build option errors and --strip"
+
+# ---------------------------------------------------------------- 4. Zig
+ZIG="${PION_ZIG:-$(command -v zig 2>/dev/null || true)}"
+if [ -z "$ZIG" ]; then
+  echo "[SKIP] Zig not found: cross builds with Zig not exercised"
+  echo "[SUMMARY] cross_toolchain: specs, diagnostics and options PASS; Zig section skipped"
+  exit 0
+fi
+export PION_ZIG="$ZIG"
+unset CC CXX AR || true
+
+# 4a. one command, five targets (PION_CROSS_E2E_TARGETS narrows the list; CI
+#     builds only what its host runs, the full list runs on developer hosts).
+DIST="$TMP_DIR/dist"
+TARGETS="${PION_CROSS_E2E_TARGETS:-amd64_sysv-gnu.2.28,arm64-gnu.2.28,amd64_sysv-musl,amd64_win,arm64_win}"
+MULTI_JSON="$("$PIONC" build --target "$TARGETS" --out-dir "$DIST" --json "$PKG")" || fail "multi-target build: $MULTI_JSON"
+printf '%s' "$MULTI_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] is True, d
+names = [t["target"] for t in d["targets"]]
+assert names == sys.argv[1].split(","), names
+for t in d["targets"]:
+    assert t["ok"] and t["bytes"] > 0 and t["exit_code"] == 0, t
+' "$TARGETS" || fail "multi-target json: $MULTI_JSON"
+python3 - "$DIST" <<'PYEOF' || fail "artifact headers"
+import os, struct, sys
+d = sys.argv[1]
+def elf(path, machine, static):
+    b = open(path, "rb").read()
+    assert b[:4] == b"\x7fELF", path
+    assert struct.unpack_from("<H", b, 18)[0] == machine, (path, "machine")
+    phoff = struct.unpack_from("<Q", b, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", b, 54)
+    types = [struct.unpack_from("<I", b, phoff + i * phentsize)[0] for i in range(phnum)]
+    has_interp = 3 in types
+    has_dynamic = 2 in types
+    assert (not has_interp and not has_dynamic) if static else has_interp, (path, types)
+def pe(path, machine):
+    b = open(path, "rb").read()
+    assert b[:2] == b"MZ", path
+    off = struct.unpack_from("<I", b, 0x3C)[0]
+    assert b[off:off + 4] == b"PE\0\0", path
+    assert struct.unpack_from("<H", b, off + 4)[0] == machine, (path, "machine")
+checks = {
+    "xapp-amd64_sysv-gnu.2.28": lambda p: elf(p, 62, False),
+    "xapp-arm64-gnu.2.28": lambda p: elf(p, 183, False),
+    "xapp-amd64_sysv-musl": lambda p: elf(p, 62, True),
+    "xapp-arm64-musl": lambda p: elf(p, 183, True),
+    "xapp-amd64_win.exe": lambda p: pe(p, 0x8664),
+    "xapp-arm64_win.exe": lambda p: pe(p, 0xAA64),
+}
+for f in os.listdir(d):
+    checks[f](os.path.join(d, f))
+PYEOF
+echo "[PASS] one command, $(echo "$TARGETS" | tr ',' '\n' | wc -l | tr -d ' ') cross targets: $(cd "$DIST" && for f in *; do printf '%s=%s ' "$f" "$(wc -c < "$f" | tr -d ' ')"; done)"
+
+# Symbol tables like native builds: glibc Zig links keep `.symtab` (so
+# `diag native-size` works) unless --strip.
+for f in "$DIST"/*-gnu.2.28; do
+  [ -f "$f" ] || continue
+  "$PIONC" diag native-size --json "$f" >/dev/null || fail "$f lost its symbol table"
+done
+G1="${TARGETS%%,*}"
+"$PIONC" build --strip --target "$G1" -o "$TMP_DIR/stripped-$G1" "$PKG"
+if "$PIONC" diag native-size --json "$TMP_DIR/stripped-$G1" >/dev/null 2>&1; then
+  fail "--strip kept the symbol table of $G1"
+fi
+echo "[PASS] glibc cross links keep the symbol table; --strip removes it"
+
+# PION_TARGET (no libc suffix) selects a cross target like --target does:
+# cross runtime, cross driver.
+# (Windows only when this run builds Windows targets anyway: a cold MinGW
+# CRT costs CI tens of seconds.)
+PION_TARGET="$FOREIGN" "$PIONC" build -o "$TMP_DIR/envt-$FOREIGN" "$PKG" 2>"$TMP_DIR/envt.err" || fail "PION_TARGET=$FOREIGN: $(tail -5 "$TMP_DIR/envt.err")"
+case "$FOREIGN" in arm64) FOREIGN_TRIPLE=aarch64-linux-gnu ;; *) FOREIGN_TRIPLE=x86_64-linux-gnu ;; esac
+PION_TARGET="$FOREIGN_TRIPLE" "$PIONC" build -o "$TMP_DIR/envt-alias" "$PKG" 2>"$TMP_DIR/envt.err" || fail "PION_TARGET=$FOREIGN_TRIPLE: $(tail -5 "$TMP_DIR/envt.err")"
+case ",$TARGETS," in
+  *,amd64_win,*)
+    PION_TARGET=x86_64-windows-gnu "$PIONC" build -o "$TMP_DIR/envt-win" "$PKG" 2>"$TMP_DIR/envt.err" || fail "PION_TARGET=x86_64-windows-gnu: $(tail -5 "$TMP_DIR/envt.err")"
+    [ -f "$TMP_DIR/envt-win.exe" ] || fail "PION_TARGET=x86_64-windows-gnu did not produce an .exe"
+    ;;
+esac
+# CXX alone does not switch the C side off its cross driver.
+CXX=c++ "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/cxx-only" "$PKG" 2>"$TMP_DIR/envt.err" || fail "CXX-only cross build: $(tail -5 "$TMP_DIR/envt.err")"
+echo "[PASS] PION_TARGET cross builds and CXX-only environments"
+
+# 4b. cache keys: same spec hits; glibc floor / Zig version miss.
+CK="${TARGETS%%-*}"
+rt_count() {
+  find "$PION_CACHE_DIR/obj" -name "pion_rt_${CK}_*.a" | wc -l | tr -d ' '
+}
+bin_trace() {
+  PION_CAS_TRACE=1 "$PIONC" build --target "$1" -o "$TMP_DIR/k" "$PKG" 2>&1 | grep '^\[cas\] bin=' | head -1
+}
+# The first build after a cold Zig cache may re-key its C objects (Zig fills
+# its own header cache meanwhile); from then on the same spec must hit.
+bin_trace $CK-gnu.2.28 >/dev/null
+RT0="$(rt_count)"
+case "$(bin_trace $CK-gnu.2.28)" in *HIT*) ;; *) fail "same spec did not hit" ;; esac
+[ "$(rt_count)" = "$RT0" ] || fail "same spec rebuilt the runtime"
+case "$(bin_trace $CK-gnu.2.31)" in *MISS*) ;; *) fail "glibc floor change hit" ;; esac
+[ "$(rt_count)" = "$((RT0 + 1))" ] || fail "glibc floor change reused the runtime"
+mkdir -p "$TMP_DIR/zig2"
+cat > "$TMP_DIR/zig2/zig" <<EOF
+#!/bin/sh
+if [ "\$1" = version ]; then echo 0.0.0-pion-e2e; exit 0; fi
+exec "$ZIG" "\$@"
+EOF
+chmod +x "$TMP_DIR/zig2/zig"
+case "$(PION_ZIG="$TMP_DIR/zig2/zig" bin_trace $CK-gnu.2.28)" in *MISS*) ;; *) fail "Zig version change hit" ;; esac
+[ "$(rt_count)" = "$((RT0 + 2))" ] || fail "Zig version change reused the runtime"
+echo "[PASS] cross cache keys (hit / glibc floor / Zig version)"
+
+# 4c. runtime flag table == build-runtime.sh --print-flags --target.
+FLAG_TARGETS="amd64_sysv arm64 rv64 amd64_win arm64_win"
+case "$HOST_TARGET" in arm64_apple|amd64_apple) FLAG_TARGETS="$FLAG_TARGETS $HOST_TARGET" ;; esac
+for t in $FLAG_TARGETS; do
+  DJ="$("$PIONC" doctor --target "$t" --json)"
+  printf '%s' "$DJ" | python3 -c '
+import json, sys
+t = json.load(sys.stdin)["targets"][0]
+assert t["ready"], t
+w = open(sys.argv[1], "w")
+w.write("#!/bin/sh\nexec " + " ".join("\x27" + a + "\x27" for a in t["cc_command"]) + " \"$@\"\n")
+open(sys.argv[2], "w").write(" ".join(t["rt_cflags"]) + "\n")
+' "$TMP_DIR/cc-$t" "$TMP_DIR/pionc-flags-$t"
+  chmod +x "$TMP_DIR/cc-$t"
+  # The deployment-target flag is pionc's target flag (drv_target_cc_flags), not a runtime flag.
+  (cd "$TMP_DIR" && CC="$TMP_DIR/cc-$t" sh "$ROOT_DIR/scripts/build-runtime.sh" --print-flags --target "$t") |
+    tr ' ' '\n' | grep -v '^-mmacosx-version-min=' | tr '\n' ' ' | sed 's/ $//' > "$TMP_DIR/script-flags-$t"
+  echo >> "$TMP_DIR/script-flags-$t"
+  cmp -s "$TMP_DIR/pionc-flags-$t" "$TMP_DIR/script-flags-$t" ||
+    fail "runtime flags for $t: pionc '$(cat "$TMP_DIR/pionc-flags-$t")' vs build-runtime.sh '$(cat "$TMP_DIR/script-flags-$t")'"
+done
+echo "[PASS] cross runtime flags == build-runtime.sh --print-flags --target ($FLAG_TARGETS)"
+
+# 4d. run what this host can run; float output must match the native build.
+case "$HOST_TARGET" in
+  amd64_sysv|arm64)
+    "$PIONC" build -o "$TMP_DIR/native" "$PKG"
+    NATIVE_OUT="$("$TMP_DIR/native")"
+    for v in gnu.2.28 musl; do
+      "$PIONC" build --target "$HOST_TARGET-$v" -o "$TMP_DIR/run-$v" "$PKG"
+      GOT="$("$TMP_DIR/run-$v")"
+      [ "$GOT" = "$NATIVE_OUT" ] || fail "$HOST_TARGET-$v output '$GOT' != native '$NATIVE_OUT'"
+    done
+    # Float parity on an existing float E2E program (p92 math primitives).
+    awk '/^cat > "\$TMP_DIR\/math_test.pion" <</{f=1;next} f&&/^EOF$/{exit} f' \
+      "$ROOT_DIR/tests/e2e/p92_math_wasm_paths/run_e2e.sh" > "$TMP_DIR/math_test.pion"
+    [ -s "$TMP_DIR/math_test.pion" ] || fail "could not extract the p92 float program"
+    "$PIONC" build -o "$TMP_DIR/math_native" "$TMP_DIR/math_test.pion"
+    "$PIONC" build --target "$HOST_TARGET-musl" -o "$TMP_DIR/math_musl" "$TMP_DIR/math_test.pion"
+    "$PIONC" build --target "$HOST_TARGET-gnu.2.28" -o "$TMP_DIR/math_glibc" "$TMP_DIR/math_test.pion"
+    "$TMP_DIR/math_native" > "$TMP_DIR/math_native.out"
+    "$TMP_DIR/math_musl" > "$TMP_DIR/math_musl.out"
+    "$TMP_DIR/math_glibc" > "$TMP_DIR/math_glibc.out"
+    # IEEE arithmetic, sqrt, rounding, Pion's own number formatting and the
+    # runtime's math (built with -ffp-contract=off) must match the native
+    # build byte for byte. Transcendental results come from the C library's
+    # libm and may differ in the last ulp / NaN sign: musl has its own libm,
+    # and a `-gnu.2.28` floor binds the pre-2.29 symbol versions of
+    # exp/log/pow and the SVID-wrapper asin/acos.
+    libm_only_diff() {
+      python3 - "$1" "$2" <<'PYEOF'
+import re, sys
+a = open(sys.argv[1]).read().splitlines()
+b = open(sys.argv[2]).read().splitlines()
+assert len(a) == len(b), (len(a), len(b))
+libm = re.compile(r"^[dfm]_(cbrt|exp|expm1|ln|log|log2|log10|log1p|pow|sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|hypot)_")
+diff = [x.split("=")[0] for x, y in zip(a, b) if x != y]
+bad = [k for k in diff if not libm.match(k)]
+assert not bad, "non-libm float output differs: %s" % bad
+print(",".join(diff) or "none")
+PYEOF
+    }
+    # With the host's own glibc version as the floor, zig binds the same
+    # libm symbol versions as the native link: byte for byte, libm included.
+    HOST_GLIBC="$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+    if [ -n "$HOST_GLIBC" ]; then
+      "$PIONC" build --target "$HOST_TARGET-gnu.$HOST_GLIBC" -o "$TMP_DIR/math_hostglibc" "$TMP_DIR/math_test.pion"
+      "$TMP_DIR/math_hostglibc" > "$TMP_DIR/math_hostglibc.out"
+      cmp "$TMP_DIR/math_native.out" "$TMP_DIR/math_hostglibc.out" ||
+        fail "float output: native vs zig $HOST_TARGET-gnu.$HOST_GLIBC (same glibc) differs"
+      echo "[PASS] zig $HOST_TARGET-gnu.$HOST_GLIBC float output == native byte for byte ($(wc -l < "$TMP_DIR/math_native.out" | tr -d ' ') lines)"
+    fi
+    GLIBC_DIFF="$(libm_only_diff "$TMP_DIR/math_native.out" "$TMP_DIR/math_glibc.out")" || fail "float output: native vs zig glibc 2.28"
+    MUSL_DIFF="$(libm_only_diff "$TMP_DIR/math_native.out" "$TMP_DIR/math_musl.out")" || fail "float output: native vs zig musl"
+    echo "[PASS] $HOST_TARGET-gnu.2.28 / -musl run; float output == native ($(wc -l < "$TMP_DIR/math_native.out" | tr -d ' ') lines) except libm results: glibc 2.28 [$GLIBC_DIFF], musl [$MUSL_DIFF]"
+    ;;
+  *) echo "[SKIP] host $HOST_TARGET cannot run the Linux artifacts" ;;
+esac
+echo "[SUMMARY] cross_toolchain: all sections PASS"

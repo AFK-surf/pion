@@ -188,6 +188,18 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### E_MAP_KEY_TYPE | - | §3.3 | Map key must be `String`, a scalar, a unit enum or a small scalar tuple/struct
 ### E_PARSE | syntax_error | §3.1 | Syntax error (check braces, `[T]` generics, foreign syntax)
 ### E_PRIVATE_FIELD | - | §3.2 | `priv` field used from another package
+### E_CROSS_NO_TOOLCHAIN | - | §6.1 | No C compiler for a cross / libc-variant target; install Zig (or set `PION_ZIG`), a distro cross GCC, or set `CC`; `pionc doctor --target <t>` shows what is used
+
+### E_CROSS_RUNTIME_BUILD | - | §6.1 | The target's C driver could not compile `pion_rt.c` for a libc-variant target (its compiler output precedes); check `pionc doctor --target <t>`
+
+### E_TARGET_LIBC_NEEDS_ZIG | - | §6.1 | `-gnu.X.Y` with a non-Zig `CC`; unset `CC`/`CXX` (Zig is picked automatically) or set `CC=zig`
+
+### E_TARGET_UNKNOWN | - | §6.1 | Unknown spec in `pionc build --target a,b` / `doctor --target`; use a target name, `<linux>-gnu.X.Y`, `<linux>-musl` or a triple alias
+
+### E_BUILD_TARGET_DUPLICATE | - | §6.1 | The same target listed twice in a multi-target `pionc build`
+
+### E_BUILD_OUT_DIR | - | §6.1 | A multi-target `pionc build --out-dir` could not create its directory; pass a writable directory
+
 ### E_PROFILE_STRIPPED | - | §5.9 | `--profile` with a strip flag (`-s`, `-S`, `-x`, `--strip-all`, `-Wl,-x`, also via `PION_LDFLAGS`); remove it
 ### E_PROFILE_UNSUPPORTED_TARGET | - | §5.9 | No profiling on Windows targets (nor counters on `wasm32`)
 ### E_PROFILE_RT_CONFLICT | - | §5.9 | `PION_RT_LIB` set without `PION_RT_PROF_LIB` under `--profile`
@@ -214,8 +226,8 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 
 ### emit-sig | - | - | pionc emit-sig
 
-### build | - | §6 | pionc build
-`--release` strips `debug_assert`.
+### build | cross,cross-compile,zig,musl,glibc,strip | §6.1 | pionc build
+`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`, …; with no `CC` set Zig (`PATH` / `PION_ZIG`) or a distro cross GCC is used automatically. Several at once: `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols.
 
 ### run | - | §5.10 | pionc run
 
@@ -251,7 +263,8 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### search | - | §6 | pionc search
 Reuse registry packages before writing parsers or codecs.
 
-### doctor | - | - | pionc doctor
+### doctor | - | §6.1 | pionc doctor
+`--target <t>[,<t>...]` reports per target whether a C toolchain is ready, the driver command and version, and the runtime C flags.
 
 ### cache | - | §6 | pionc cache
 `$PION_CACHE_DIR` holds build CAS; `$PION_DEP_CACHE_DIR` (or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`) decouples git/registry dependency downloads from build CAS.
