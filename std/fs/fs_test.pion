@@ -17,6 +17,14 @@ extern "C" fn c_test_note_links(ok : Int, err : Ptr) -> Int = "pion_fs_test_note
 
 extern "C" fn c_test_note(line : Ptr) -> Int = "pion_fs_test_note"
 
+extern "C" fn c_test_copy_hook(on : Int, outside_dir : Ptr, outside_file : Ptr) -> Int = "pion_fs_test_copy_hook"
+
+extern "C" fn c_test_mkfifo(path : Ptr) -> Int = "pion_fs_test_mkfifo"
+
+extern "C" fn c_test_make_junction(target : Ptr, link : Ptr) -> Int = "pion_fs_test_make_junction"
+
+extern "C" fn c_test_umask() -> Int = "pion_fs_test_umask"
+
 fn check(cond : Bool, what : String) -> Unit {
   debug_assert(cond, what)
 }
@@ -52,7 +60,7 @@ fn tmp_root(tag : String) -> String {
   must(create_temp_dir_impl("", "pion-fs-" + tag + "-*"), "create_temp_dir")
 }
 
-fn write_file(path : String, content : String) -> Unit {
+fn put_file(path : String, content : String) -> Unit {
   let f = must(open_raw(path, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), "create " + path)
   must(write_str_impl(f, content), "write " + path)
   must(close_impl(f), "close " + path)
@@ -103,7 +111,7 @@ fn kind_name(k : FileKind) -> String {
 test "open, write, read to EOF, reopen and append" {
   let root = tmp_root("rw")
   let p = join(root, "数据 ✓ ü.txt")
-  write_file(p, "hello\nworld")
+  put_file(p, "hello\nworld")
   check(read_all(p) == "hello\nworld", "round trip")
   let f = must(open_raw(p, O_APPEND | O_CREATE, MODE_FILE), "open_append")
   must(write_str_impl(f, "!"), "append")
@@ -128,7 +136,7 @@ test "open, write, read to EOF, reopen and append" {
 test "zero-byte file reads Eof at once; close is idempotent" {
   let root = tmp_root("zero")
   let p = join(root, "empty")
-  write_file(p, "")
+  put_file(p, "")
   let f = must(open_raw(p, O_READ, MODE_FILE), "open")
   match must(read_impl(f, 4096), "read") {
     Eof => ()
@@ -196,7 +204,7 @@ test "seek and tell past 4 GiB on a sparse file" {
 test "line reader handles LF, CRLF, no final newline and chunk boundaries" {
   let root = tmp_root("lines")
   let p = join(root, "l.txt")
-  write_file(p, "a\r\n\nb\nlast")
+  put_file(p, "a\r\n\nb\nlast")
   let f = must(open_raw(p, O_READ, MODE_FILE), "open")
   let r = line_reader(f, 16)
   let got : Array[String] = []
@@ -239,7 +247,7 @@ test "line reader handles LF, CRLF, no final newline and chunk boundaries" {
   must(close_impl(g), "close")
   // Too long: Err, and the reader stays failed.
   let lp = join(root, "long.txt")
-  write_file(lp, "short\n0123456789abcdef-too-long\nnext\n")
+  put_file(lp, "short\n0123456789abcdef-too-long\nnext\n")
   let h = must(open_raw(lp, O_READ, MODE_FILE), "open long")
   let lr = line_reader(h, 16)
   match must(read_line_impl(lr), "short") {
@@ -251,7 +259,7 @@ test "line reader handles LF, CRLF, no final newline and chunk boundaries" {
   must(close_impl(h), "close")
   // A line of exactly max_line with CRLF and no newline at EOF both fit.
   let ep = join(root, "edge.txt")
-  write_file(ep, "0123456789abcdef\r\n0123456789abcdef")
+  put_file(ep, "0123456789abcdef\r\n0123456789abcdef")
   let e = must(open_raw(ep, O_READ, MODE_FILE), "open edge")
   let er = line_reader(e, 16)
   let mut m = 0
@@ -272,7 +280,7 @@ test "line reader handles LF, CRLF, no final newline and chunk boundaries" {
 test "stat and lstat return structured metadata" {
   let root = tmp_root("stat")
   let p = join(root, "f.txt")
-  write_file(p, "12345")
+  put_file(p, "12345")
   let m = must(stat_raw(p, true).1, "stat")
   check(kind_name(m.kind) == "file" && m.size == 5L && !m.readonly, "file meta")
   check(m.mtime_ms > 1600000000000L, "mtime ms")
@@ -306,7 +314,7 @@ test "create_dir tells existing apart; remove_dir and remove_file" {
   check(must(create_dir_impl(d, MODE_DIR), "create") == true, "created")
   check(must(create_dir_impl(d, MODE_DIR), "again") == false, "exists")
   let f = join(d, "x")
-  write_file(f, "x")
+  put_file(f, "x")
   check(must(create_dir_impl(f, MODE_DIR), "over a file") == false, "file exists there")
   let _ = must_kind(create_dir_impl(join(root, "no/such/parent"), MODE_DIR), ioerr::ErrorKind::NotFound, "missing parent")
   let _ = must_kind(remove_dir_impl(d), ioerr::ErrorKind::DirectoryNotEmpty, "rmdir non-empty")
@@ -322,10 +330,10 @@ test "create_dir tells existing apart; remove_dir and remove_file" {
 
 test "read_dir is sorted and typed" {
   let root = tmp_root("ls")
-  write_file(join(root, "b"), "")
-  write_file(join(root, "a"), "")
-  write_file(join(root, "Z"), "")
-  write_file(join(root, "é"), "")
+  put_file(join(root, "b"), "")
+  put_file(join(root, "a"), "")
+  put_file(join(root, "Z"), "")
+  put_file(join(root, "é"), "")
   let _ = must(create_dir_impl(join(root, "d"), MODE_DIR), "mkdir")
   let has_link = mklink(join(root, "d"), join(root, "l"))
   let es = must(read_dir_impl(root), "read_dir")
@@ -347,13 +355,13 @@ test "remove_all never follows links out of the tree" {
   let root = tmp_root("rmrf")
   let outside = join(root, "outside")
   let _ = must(create_dir_impl(outside, MODE_DIR), "outside")
-  write_file(join(outside, "keep.txt"), "keep")
+  put_file(join(outside, "keep.txt"), "keep")
   let tree = join(root, "tree")
   let _ = must(create_dir_impl(tree, MODE_DIR), "tree")
   let sub = join(tree, "sub ✓")
   let _ = must(create_dir_impl(sub, MODE_DIR), "sub")
-  write_file(join(sub, "a.txt"), "a")
-  write_file(join(tree, "ro.txt"), "ro")
+  put_file(join(sub, "a.txt"), "a")
+  put_file(join(tree, "ro.txt"), "ro")
   check(c_test_set_readonly(join(tree, "ro.txt").as_cstr(), 1) == 0, "readonly")
   let links = mklink(outside, join(sub, "to-outside"))
   if links {
@@ -396,12 +404,12 @@ test "walk is pre-order, sorted, skippable and loop-safe" {
   let _ = must(create_dir_impl(t, MODE_DIR), "t")
   let _ = must(create_dir_impl(join(t, "b"), MODE_DIR), "b")
   let _ = must(create_dir_impl(join(t, "b/c"), MODE_DIR), "c")
-  write_file(join(t, "a.txt"), "a")
-  write_file(join(t, "b/c/d.txt"), "d")
-  write_file(join(t, "b/x.txt"), "x")
+  put_file(join(t, "a.txt"), "a")
+  put_file(join(t, "b/c/d.txt"), "d")
+  put_file(join(t, "b/x.txt"), "x")
   let outside = join(root, "out")
   let _ = must(create_dir_impl(outside, MODE_DIR), "out")
-  write_file(join(outside, "secret"), "s")
+  put_file(join(outside, "secret"), "s")
   check(walk_listing(t, walk_options()) == "0:t=dir;1:a.txt=file;1:b=dir;2:c=dir;3:d.txt=file;2:x.txt=file;", "plain walk")
   check(walk_listing(t, WalkOptions::{ ..walk_options(), max_depth: 1 }) == "0:t=dir;1:a.txt=file;1:b=dir;", "max_depth 1")
   // Skip the subtree of `c`.
@@ -447,7 +455,7 @@ test "walk is pre-order, sorted, skippable and loop-safe" {
 test "copy_file copies bytes and permission bits" {
   let root = tmp_root("cp")
   let src = join(root, "src ✓")
-  write_file(src, "copy me")
+  put_file(src, "copy me")
   if !is_windows() {
     check(c_test_chmod(src.as_cstr(), 488) == 0, "chmod 0750")
   }
@@ -457,11 +465,11 @@ test "copy_file copies bytes and permission bits" {
   if !is_windows() {
     check(must(stat_raw(dst, true).1, "stat").mode == 488, "mode kept")
   }
-  write_file(src, "v2")
+  put_file(src, "v2")
   check(must(copy_file_impl(src, dst), "overwrite") == 2L, "overwrite size")
   check(read_all(dst) == "v2", "overwritten")
   let empty = join(root, "empty")
-  write_file(empty, "")
+  put_file(empty, "")
   check(must(copy_file_impl(empty, join(root, "empty2")), "copy empty") == 0L, "0 bytes")
   let _ = must_kind(copy_file_impl(src, src), ioerr::ErrorKind::InvalidInput, "same file")
   let _ = must_kind(copy_file_impl(root, join(root, "dircopy")), ioerr::ErrorKind::IsADirectory, "directory source")
@@ -540,7 +548,7 @@ test "paths longer than 260 characters (Windows MAX_PATH)" {
   }
   check(dir.length() > 300, "path is long: " + dir.length().to_string())
   let p = join(dir, "file.txt")
-  write_file(p, "deep")
+  put_file(p, "deep")
   check(read_all(p) == "deep", "read long path")
   check(must(stat_raw(p, true).1, "stat long").size == 4L, "stat long")
   check(must(read_dir_impl(dir), "read_dir long").length() == 1, "read_dir long")
@@ -570,7 +578,7 @@ test "remove_all empties huge directories (no entries skipped while deleting)" {
     let p = join(mixed, "e" + j.to_string())
     if j % 10 == 0 {
       let _ = must(create_dir_impl(p, MODE_DIR), "subdir")
-      write_file(join(p, "x"), "x")
+      put_file(join(p, "x"), "x")
     } else {
       let f = must(open_raw(p, O_WRITE | O_CREATE_NEW, MODE_FILE), "create")
       must(close_impl(f), "close")
@@ -590,8 +598,8 @@ test "rename_exchange swaps two directories atomically (inodes kept)" {
   let b = join(root, "b ✓")
   let _ = must(create_dir_impl(a, MODE_DIR), "a")
   let _ = must(create_dir_impl(b, MODE_DIR), "b")
-  write_file(join(a, "from-a"), "A")
-  write_file(join(b, "from-b"), "B")
+  put_file(join(a, "from-a"), "A")
+  put_file(join(b, "from-b"), "B")
   let ia = must(stat_raw(a, false).1, "stat a").ino
   let ib = must(stat_raw(b, false).1, "stat b").ino
   match rename_exchange_impl(a, b) {
@@ -621,7 +629,7 @@ test "symlink stores the target verbatim and picks dir links by target" {
   let root = tmp_root("ln")
   let d = join(root, "d")
   let _ = must(create_dir_impl(d, MODE_DIR), "d")
-  write_file(join(d, "f"), "f")
+  put_file(join(d, "f"), "f")
   // Relative targets resolve against the link's directory.
   if mklink("d", join(root, "rel-dir")) {
     check(kind_name(must(stat_raw(join(root, "rel-dir"), false).1, "lstat").kind) == "link", "is a link")
@@ -654,7 +662,7 @@ test "trailing separators never make remove_all follow a link or escape . / .." 
   let root = tmp_root("trail")
   let outside = join(root, "outside")
   let _ = must(create_dir_impl(outside, MODE_DIR), "outside")
-  write_file(join(outside, "keep.txt"), "keep")
+  put_file(join(outside, "keep.txt"), "keep")
   let sep = if is_windows() { "\\" } else { "/" }
   let link = join(root, "dirlink")
   if mklink(outside, link) {
@@ -673,7 +681,7 @@ test "trailing separators never make remove_all follow a link or escape . / .." 
   let sub = join(p2, "sub")
   let _ = must(create_dir_impl(p2, MODE_DIR), "p2")
   let _ = must(create_dir_impl(sub, MODE_DIR), "sub")
-  write_file(join(p2, "victim.txt"), "v")
+  put_file(join(p2, "victim.txt"), "v")
   let _ = must_kind(remove_all_impl(sub + sep + ".." + sep), ioerr::ErrorKind::InvalidInput, "remove_all(sub/../)")
   let _ = must_kind(remove_all_impl(sub + "/../"), ioerr::ErrorKind::InvalidInput, "remove_all(sub/../) with /")
   let _ = must_kind(remove_all_impl(p2 + sep + "." + sep), ioerr::ErrorKind::InvalidInput, "remove_all(dir/./)")
@@ -682,7 +690,7 @@ test "trailing separators never make remove_all follow a link or escape . / .." 
   if !is_windows() {
     // `\` is an ordinary character on POSIX: `foo\.` is a plain name.
     let odd = join(root, "foo\\.")
-    write_file(odd, "x")
+    put_file(odd, "x")
     must(remove_all_impl(odd), "remove_all(foo\\.)")
     check(!exists(odd), "foo\\. removed")
   }
@@ -702,7 +710,7 @@ test "open refuses truncate + append even with create_new" {
 test "line reader accepts max_line = 2147483647" {
   let root = tmp_root("maxl")
   let p = join(root, "h")
-  write_file(p, "hello")
+  put_file(p, "hello")
   let f = must(open_raw(p, O_READ, MODE_FILE), "open")
   let r = line_reader(f, 2147483647)
   match must(read_line_impl(r), "read_line") {
@@ -734,10 +742,10 @@ fn note(line : String) -> Unit {
 test "kinds: not found, already exists, (not) a directory, closed handles" {
   let root = tmp_root("kinds")
   let f = join(root, "f")
-  write_file(f, "x")
+  put_file(f, "x")
   let d = join(root, "d")
   let _ = must(create_dir_impl(d, MODE_DIR), "d")
-  write_file(join(d, "child"), "c")
+  put_file(join(d, "child"), "c")
   let missing = join(root, "missing")
   let nf = ioerr::ErrorKind::NotFound
   // NotFound, for every entry point that takes a path.
@@ -809,7 +817,7 @@ test "kinds: not found, already exists, (not) a directory, closed handles" {
 test "kinds: permission denied (read-only file, unreadable directory)" {
   let root = tmp_root("perm")
   let f = join(root, "ro")
-  write_file(f, "x")
+  put_file(f, "x")
   check(c_test_set_readonly(f.as_cstr(), 1) == 0, "make read-only")
   match open_raw(f, O_WRITE, MODE_FILE) {
     Ok(h) => {
@@ -827,7 +835,7 @@ test "kinds: permission denied (read-only file, unreadable directory)" {
         // A directory without permissions: nothing below it can be reached.
         let d = join(root, "locked")
         let _ = must(create_dir_impl(d, MODE_DIR), "locked dir")
-        write_file(join(d, "inner"), "i")
+        put_file(join(d, "inner"), "i")
         check(c_test_chmod(d.as_cstr(), 0) == 0, "chmod 000")
         let pd = ioerr::ErrorKind::PermissionDenied
         let _ = must_kind(open_raw(join(d, "inner"), O_READ, MODE_FILE), pd, "open below a 000 dir")
@@ -891,8 +899,8 @@ test "kinds: crossing filesystems is CrossesDevices (Linux /dev/shm)" {
   let other = must(create_temp_dir_impl(shm, "pion-fs-xdev-*"), "temp dir in /dev/shm")
   let a = join(root, "a")
   let b = join(other, "b")
-  write_file(a, "A")
-  write_file(b, "B")
+  put_file(a, "A")
+  put_file(b, "B")
   match rename_exchange_impl(a, b) {
     Ok(_) => panic("exchange across filesystems must fail")
     Err(e) => {
@@ -927,7 +935,7 @@ fn is_linux() -> Bool {
 test "matrix: not found" {
   let root = tmp_root("mx-nf")
   let f = join(root, "f")
-  write_file(f, "x")
+  put_file(f, "x")
   let m = join(root, "missing")
   let mx = join(m, "x")
   let k = ioerr::ErrorKind::NotFound
@@ -950,6 +958,23 @@ test "matrix: not found" {
   check(must(canonicalize_impl(mx), "canonicalize: a missing tail is appended").ends_with("x"), "canonicalize tail")
   let _ = must_kind(rename_impl(m, join(root, "r")), k, "rename src")
   let _ = must_kind(rename_impl(f, mx), k, "rename dst")
+  must(create_dir_all_impl(join(mx, "y")), "create_dir_all: creates the missing parents")
+  check(exists(join(mx, "y")), "create_dir_all created m/x/y")
+  must(remove_all_impl(m), "undo")
+  let _ = must_kind(set_permissions_impl(m, MODE_FILE), k, "set_permissions")
+  let _ = must_kind(read_link_impl(m), k, "read_link")
+  let _ = must_kind(read_file_impl(m), k, "read_file")
+  let _ = must_kind(write_file_impl(mx, "d".to_bytes()), k, "write_file")
+  let _ = must_kind(write_atomic_impl(mx, "d".to_bytes()), k, "write_atomic")
+  let _ = must_kind(copy_all_impl(m, join(root, "c")), k, "copy_all src")
+  let _ = must_kind(copy_all_impl(f, mx), k, "copy_all dst")
+  check(!exists(m), "nothing created by the failures")
+  check(must(try_exists_impl(m), "try_exists missing") == false, "try_exists: NotFound is Ok(false)")
+  check(must(try_exists_impl(f), "try_exists file") == true, "try_exists: a file")
+  let _ = must_kind(move_impl(m, join(root, "mv"), false), k, "move_path src")
+  let _ = must_kind(move_impl(m, join(root, "mv"), true), k, "move_path src (copy branch)")
+  let _ = must_kind(move_impl(f, mx, true), k, "move_path dst (copy branch)")
+  check(exists(f), "the source stays when the move fails")
   let _ = must_kind(
     rename_exchange_impl(f, m),
     if is_windows() { ioerr::ErrorKind::Unsupported } else { k },
@@ -964,7 +989,7 @@ test "matrix: not found" {
 test "matrix: already exists" {
   let root = tmp_root("mx-ae")
   let f = join(root, "f")
-  write_file(f, "x")
+  put_file(f, "x")
   let d = join(root, "d")
   let _ = must(create_dir_impl(d, MODE_DIR), "d")
   let k = ioerr::ErrorKind::AlreadyExists
@@ -979,18 +1004,27 @@ test "matrix: already exists" {
   // create / open_append / copy_file onto an existing file succeed (truncate / append / replace).
   must(close_impl(must(open_raw(f, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), "create existing")), "close")
   must(close_impl(must(open_raw(f, O_APPEND | O_CREATE, MODE_FILE), "append existing")), "close")
-  write_file(join(root, "g"), "y")
+  put_file(join(root, "g"), "y")
   let _ = must(copy_file_impl(join(root, "g"), f), "copy_file onto a file")
-  write_file(join(root, "h"), "new")
+  put_file(join(root, "h"), "new")
   must(rename_impl(join(root, "h"), f), "rename onto a file replaces it")
   check(read_all(f) == "new" && !exists(join(root, "h")), "renamed over the target")
+  // copy_all never overwrites: an existing file or link at dst is AlreadyExists.
+  let _ = must_kind(copy_all_impl(join(root, "g"), f), k, "copy_all onto a file")
+  check(read_all(f) == "new", "copy_all left the existing file alone")
+  // create_dir_all onto a file: NotADirectory (the name is taken by a non-directory).
+  let _ = must_kind(create_dir_all_impl(f), ioerr::ErrorKind::NotADirectory, "create_dir_all onto a file")
+  // write_file / write_atomic replace an existing file.
+  must(write_file_impl(f, "wf".to_bytes()), "write_file onto a file")
+  must(write_atomic_impl(f, "wa".to_bytes()), "write_atomic onto a file")
+  check(read_all(f) == "wa", "replaced")
   must(remove_all_impl(root), "cleanup")
 }
 
 test "matrix: is a directory" {
   let root = tmp_root("mx-isdir")
   let f = join(root, "f")
-  write_file(f, "x")
+  put_file(f, "x")
   let d = join(root, "d")
   let _ = must(create_dir_impl(d, MODE_DIR), "d")
   let k = ioerr::ErrorKind::IsADirectory
@@ -1004,13 +1038,24 @@ test "matrix: is a directory" {
   let _ = must_kind(copy_file_impl(d, join(root, "c")), k, "copy_file src")
   let _ = must_kind(copy_file_impl(f, d), k, "copy_file dst")
   let _ = must_kind(rename_impl(f, d), k, "rename a file onto a directory")
+  let _ = must_kind(read_file_impl(d), k, "read_file")
+  let _ = must_kind(write_file_impl(d, "x".to_bytes()), k, "write_file")
+  let _ = must_kind(write_atomic_impl(d, "x".to_bytes()), k, "write_atomic")
+  check(must(read_dir_impl(d), "d listing").length() == 0, "write_atomic left no temporary in d")
+  check(must(read_dir_impl(root), "root listing").length() == 2, "write_atomic left no temporary beside d")
+  // A file copied onto an existing directory is never put inside it.
+  let _ = must_kind(copy_all_impl(f, d), ioerr::ErrorKind::AlreadyExists, "copy_all a file onto a directory")
+  let _ = must_kind(read_link_impl(d), ioerr::ErrorKind::InvalidInput, "read_link of a directory")
+  let _ = must_kind(move_impl(f, d, false), k, "move_path a file onto a directory")
+  must(set_permissions_impl(d, MODE_DIR), "set_permissions on a directory")
+  must(create_dir_all_impl(d), "create_dir_all of an existing directory")
   must(remove_all_impl(root), "cleanup")
 }
 
 test "matrix: not a directory (a path through a file)" {
   let root = tmp_root("mx-notdir")
   let f = join(root, "f")
-  write_file(f, "x")
+  put_file(f, "x")
   let fx = join(f, "x")
   let k = ioerr::ErrorKind::NotADirectory
   let _ = must_kind(open_impl(fx, ro_opts()), k, "open")
@@ -1037,6 +1082,20 @@ test "matrix: not a directory (a path through a file)" {
   let dd = join(root, "dd")
   let _ = must(create_dir_impl(dd, MODE_DIR), "dd")
   let _ = must_kind(rename_impl(dd, f), k, "rename a directory onto a file")
+  let _ = must_kind(create_dir_all_impl(join(fx, "y")), k, "create_dir_all f/x/y")
+  let _ = must_kind(create_dir_all_impl(f + "/"), k, "create_dir_all f/")
+  let _ = must_kind(set_permissions_impl(fx, MODE_FILE), k, "set_permissions")
+  let _ = must_kind(read_link_impl(fx), k, "read_link")
+  let _ = must_kind(read_file_impl(fx), k, "read_file")
+  let _ = must_kind(write_file_impl(fx, "x".to_bytes()), k, "write_file")
+  let _ = must_kind(write_atomic_impl(fx, "x".to_bytes()), k, "write_atomic")
+  let _ = must_kind(copy_all_impl(fx, join(root, "c")), k, "copy_all src")
+  let _ = must_kind(copy_all_impl(f, join(fx, "c")), k, "copy_all dst")
+  let _ = must_kind(copy_all_impl(dd, f), k, "copy_all a directory onto a file")
+  let _ = must_kind(try_exists_impl(fx), k, "try_exists f/x is an error, not false")
+  let _ = must_kind(move_impl(fx, join(root, "mv"), true), k, "move_path src f/x")
+  let _ = must_kind(move_impl(dd, f, true), k, "move_path a directory onto a file (copy branch)")
+  check(exists(dd) && read_all(f) == "x", "both sides untouched")
   let _ = must_kind(
     rename_exchange_impl(fx, f),
     if is_windows() { ioerr::ErrorKind::Unsupported } else { k },
@@ -1055,12 +1114,13 @@ test "matrix: directory not empty" {
   let root = tmp_root("mx-dne")
   let d = join(root, "d")
   let _ = must(create_dir_impl(d, MODE_DIR), "d")
-  write_file(join(d, "child"), "c")
+  put_file(join(d, "child"), "c")
   let _ = must_kind(remove_dir_impl(d), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir")
   let _ = must_kind(remove_dir_impl(d + "/"), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir d/")
   let e = join(root, "e")
   let _ = must(create_dir_impl(e, MODE_DIR), "e")
   let _ = must_kind(rename_impl(e, d), ioerr::ErrorKind::DirectoryNotEmpty, "rename a directory onto a non-empty one")
+  let _ = must_kind(move_impl(e, d, false), ioerr::ErrorKind::DirectoryNotEmpty, "move_path a directory onto a non-empty one")
   must(remove_all_impl(d), "remove_all empties it")
   must(remove_all_impl(root), "cleanup")
 }
@@ -1070,7 +1130,7 @@ test "matrix: permission denied" {
   let k = ioerr::ErrorKind::PermissionDenied
   // Read-only file (POSIX mode bits / Windows FILE_ATTRIBUTE_READONLY).
   let ro = join(root, "ro")
-  write_file(ro, "x")
+  put_file(ro, "x")
   check(c_test_set_readonly(ro.as_cstr(), 1) == 0, "read-only")
   let superuser = match open_raw(ro, O_WRITE, MODE_FILE) {
     Ok(h) => {
@@ -1085,15 +1145,19 @@ test "matrix: permission denied" {
     let _ = must_kind(open_impl(ro, OpenOptions::{ ..open_options(), write: true }), k, "open for writing")
     let _ = must_kind(open_raw(ro, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE), k, "create")
     let _ = must_kind(open_raw(ro, O_APPEND | O_CREATE, MODE_FILE), k, "open_append")
-    write_file(join(root, "src"), "s")
+    put_file(join(root, "src"), "s")
     let _ = must_kind(copy_file_impl(join(root, "src"), ro), k, "copy_file dst read-only")
+    let _ = must_kind(write_file_impl(ro, "x".to_bytes()), k, "write_file onto a read-only file")
+    // write_atomic replaces the name (the directory is writable), keeping read-only.
+    must(write_atomic_impl(ro, "new".to_bytes()), "write_atomic onto a read-only file")
+    check(read_all(ro) == "new" && must(stat_raw(ro, true).1, "stat ro").readonly, "replaced, still read-only")
     if is_windows() {
       note("std/fs test: matrix permission row for unreadable directories SKIPPED (Windows: needs an ACL, kernel32 only)")
     } else {
       let l = join(root, "locked")
       let _ = must(create_dir_impl(l, MODE_DIR), "locked")
       let inner = join(l, "inner")
-      write_file(inner, "i")
+      put_file(inner, "i")
       check(c_test_chmod(l.as_cstr(), 0) == 0, "chmod 000")
       let _ = must_kind(open_impl(inner, ro_opts()), k, "open")
       let _ = must_kind(open_raw(inner, O_READ, MODE_FILE), k, "open_read")
@@ -1116,6 +1180,17 @@ test "matrix: permission denied" {
       let _ = must_kind(rename_exchange_impl(inner, ro), k, "rename_exchange")
       let _ = must_kind(symlink_impl("t", join(l, "n")), k, "symlink")
       let _ = must_kind(rename_impl(inner, join(root, "out")), k, "rename out of a 000 dir")
+      let _ = must_kind(create_dir_all_impl(join(join(l, "s"), "t")), k, "create_dir_all")
+      let _ = must_kind(set_permissions_impl(inner, MODE_FILE), k, "set_permissions")
+      let _ = must_kind(read_link_impl(inner), k, "read_link")
+      let _ = must_kind(read_file_impl(inner), k, "read_file")
+      let _ = must_kind(write_file_impl(join(l, "n"), "x".to_bytes()), k, "write_file")
+      let _ = must_kind(write_atomic_impl(join(l, "n"), "x".to_bytes()), k, "write_atomic")
+      let _ = must_kind(copy_all_impl(inner, join(root, "c")), k, "copy_all src")
+      let _ = must_kind(copy_all_impl(join(root, "src"), join(l, "n")), k, "copy_all dst")
+      let _ = must_kind(try_exists_impl(inner), k, "try_exists below a 000 dir is an error")
+      let _ = must_kind(move_impl(inner, join(root, "mv"), true), k, "move_path out of a 000 dir")
+      let _ = must_kind(atomic_create_impl(join(l, "n")), k, "atomic_create in a 000 dir")
       check(must(canonicalize_impl(inner), "canonicalize below 000: lexical tail").ends_with("inner"), "canonicalize")
       check(c_test_chmod(l.as_cstr(), 448) == 0, "chmod 700")
     }
@@ -1131,7 +1206,7 @@ test "matrix: symbolic link loop" {
     check(mklink("a", join(root, "b")), "b -> a")
     let ax = join(a, "x")
     let f = join(root, "f")
-    write_file(f, "x")
+    put_file(f, "x")
     let k = ioerr::ErrorKind::FilesystemLoop
     let _ = must_kind(open_impl(a, ro_opts()), k, "open")
     let _ = must_kind(open_raw(a, O_READ, MODE_FILE), k, "open_read")
@@ -1158,6 +1233,21 @@ test "matrix: symbolic link loop" {
     let _ = must_kind(symlink_impl("t", ax), k, "symlink")
     let _ = must_kind(rename_impl(ax, join(root, "r")), k, "rename src a/x")
     let _ = must_kind(rename_impl(f, ax), k, "rename dst a/x")
+    let _ = must_kind(create_dir_all_impl(ax), k, "create_dir_all a/x")
+    let _ = must_kind(create_dir_all_impl(a), k, "create_dir_all a")
+    let _ = must_kind(set_permissions_impl(a, MODE_FILE), k, "set_permissions")
+    let _ = must_kind(read_link_impl(ax), k, "read_link a/x")
+    check(must(read_link_impl(a), "read_link of the loop link itself") == "b", "read_link a")
+    let _ = must_kind(read_file_impl(a), k, "read_file")
+    let _ = must_kind(write_file_impl(a, "x".to_bytes()), k, "write_file")
+    let _ = must_kind(write_atomic_impl(ax, "x".to_bytes()), k, "write_atomic a/x")
+    let _ = must_kind(copy_all_impl(ax, join(root, "c")), k, "copy_all src a/x")
+    let _ = must_kind(copy_all_impl(f, ax), k, "copy_all dst a/x")
+    let _ = must_kind(try_exists_impl(a), k, "try_exists of a loop is an error")
+    let _ = must_kind(move_impl(ax, join(root, "mv"), true), k, "move_path src a/x")
+    // The loop link itself is copied as a link.
+    must(copy_all_impl(a, join(root, "a-copy")), "copy_all of the loop link")
+    check(must(read_link_impl(join(root, "a-copy")), "read_link copy") == "b", "loop link copied verbatim")
     // The name itself is fine: lstat sees the link, walk lists it.
     check(kind_name(must(stat_raw(a, false).1, "lstat a").kind) == "link", "lstat a")
     check(must(walk_impl(a, walk_options()), "walk a").length() == 1, "walk a lists the link")
@@ -1168,7 +1258,7 @@ test "matrix: symbolic link loop" {
 test "matrix: empty path and embedded NUL are InvalidInput" {
   let root = tmp_root("mx-inv")
   let f = join(root, "f")
-  write_file(f, "x")
+  put_file(f, "x")
   let k = ioerr::ErrorKind::InvalidInput
   let bad = ["", "a\u{0}b"]
   let mut i = 0
@@ -1195,6 +1285,18 @@ test "matrix: empty path and embedded NUL are InvalidInput" {
     let _ = must_kind(symlink_impl(p, join(root, "l")), k, "symlink target " + w)
     let _ = must_kind(rename_impl(p, f), k, "rename src " + w)
     let _ = must_kind(rename_impl(f, p), k, "rename dst " + w)
+    let _ = must_kind(create_dir_all_impl(p), k, "create_dir_all " + w)
+    let _ = must_kind(set_permissions_impl(p, MODE_FILE), k, "set_permissions " + w)
+    let _ = must_kind(read_link_impl(p), k, "read_link " + w)
+    let _ = must_kind(read_file_impl(p), k, "read_file " + w)
+    let _ = must_kind(write_file_impl(p, "x".to_bytes()), k, "write_file " + w)
+    let _ = must_kind(write_atomic_impl(p, "x".to_bytes()), k, "write_atomic " + w)
+    let _ = must_kind(copy_all_impl(p, join(root, "c")), k, "copy_all src " + w)
+    let _ = must_kind(copy_all_impl(f, p), k, "copy_all dst " + w)
+    let _ = must_kind(try_exists_impl(p), k, "try_exists " + w)
+    let _ = must_kind(move_impl(p, join(root, "mv"), false), k, "move_path src " + w)
+    let _ = must_kind(move_impl(f, p, false), k, "move_path dst " + w)
+    let _ = must_kind(atomic_create_impl(p), k, "atomic_create " + w)
     i = i + 1
   }
   // create_temp*: dir "" means temp_dir; a NUL in the dir or pattern is refused.
@@ -1214,7 +1316,7 @@ fn invalid_utf8_name(root : String) -> String {
 test "matrix: invalid UTF-8 paths" {
   let root = tmp_root("mx-utf8")
   let f = join(root, "f")
-  write_file(f, "x")
+  put_file(f, "x")
   let p = invalid_utf8_name(root)
   if is_windows() {
     // Windows converts paths strictly to UTF-16: every entry refuses it.
@@ -1241,10 +1343,22 @@ test "matrix: invalid UTF-8 paths" {
     let _ = must_kind(symlink_impl(p, join(root, "l")), k, "symlink target")
     let _ = must_kind(rename_impl(p, f), k, "rename src")
     let _ = must_kind(rename_impl(f, p), k, "rename dst")
+    let _ = must_kind(create_dir_all_impl(p), k, "create_dir_all")
+    let _ = must_kind(set_permissions_impl(p, MODE_FILE), k, "set_permissions")
+    let _ = must_kind(read_link_impl(p), k, "read_link")
+    let _ = must_kind(read_file_impl(p), k, "read_file")
+    let _ = must_kind(write_file_impl(p, "x".to_bytes()), k, "write_file")
+    let _ = must_kind(write_atomic_impl(p, "x".to_bytes()), k, "write_atomic")
+    let _ = must_kind(copy_all_impl(p, join(root, "c")), k, "copy_all src")
+    let _ = must_kind(copy_all_impl(f, p), k, "copy_all dst")
   } else {
     // POSIX names are bytes, passed verbatim: a missing one is NotFound ...
     let _ = must_kind(open_raw(p, O_READ, MODE_FILE), ioerr::ErrorKind::NotFound, "open_read")
     let _ = must_kind(stat_raw(p, false).1, ioerr::ErrorKind::NotFound, "lstat")
+    let _ = must_kind(read_file_impl(p), ioerr::ErrorKind::NotFound, "read_file")
+    let _ = must_kind(read_link_impl(p), ioerr::ErrorKind::NotFound, "read_link")
+    let _ = must_kind(set_permissions_impl(p, MODE_FILE), ioerr::ErrorKind::NotFound, "set_permissions")
+    let _ = must_kind(copy_all_impl(p, join(root, "c")), ioerr::ErrorKind::NotFound, "copy_all src")
     // ... and creating one is up to the filesystem: Linux stores it, APFS
     // refuses non-UTF-8 names (EILSEQ -> InvalidFilename).
     match open_raw(p, O_WRITE | O_CREATE | O_TRUNC, MODE_FILE) {
@@ -1264,7 +1378,7 @@ test "matrix: invalid UTF-8 paths" {
 test "rename: replace, directories, own subtree, names, other filesystems" {
   let root = tmp_root("rename")
   let a = join(root, "a")
-  write_file(a, "A")
+  put_file(a, "A")
   // A file to a new name, then back with a trailing separator on the target.
   must(rename_impl(a, join(root, "b")), "rename to a new name")
   check(!exists(a) && read_all(join(root, "b")) == "A", "moved")
@@ -1273,7 +1387,7 @@ test "rename: replace, directories, own subtree, names, other filesystems" {
   let d1 = join(root, "d1")
   let d2 = join(root, "d2")
   let _ = must(create_dir_impl(d1, MODE_DIR), "d1")
-  write_file(join(d1, "in"), "i")
+  put_file(join(d1, "in"), "i")
   let _ = must(create_dir_impl(d2, MODE_DIR), "d2")
   if is_windows() {
     let _ = must_kind(rename_impl(d1, d2), ioerr::ErrorKind::AlreadyExists, "directory onto an empty directory (Windows)")
@@ -1303,6 +1417,687 @@ test "rename: replace, directories, own subtree, names, other filesystems" {
     must(remove_all_impl(o), "cleanup shm")
   } else {
     note("std/fs test: rename crosses-devices SKIPPED (no second filesystem here)")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+// ---- create_dir_all, set_permissions, read_link, whole files, copy_all ------
+
+fn sep() -> String {
+  if is_windows() { "\\" } else { "/" }
+}
+
+fn mode_of(p : String) -> Int {
+  must(stat_raw(p, false).1, "lstat " + p).mode
+}
+
+fn names_of(dir : String) -> String {
+  let es = must(read_dir_impl(dir), "read_dir " + dir)
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < es.length() {
+    sb.write_string(es[i].name + ";")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "matrix: trailing separators on the new entry points" {
+  let root = tmp_root("mx-trail")
+  let f = join(root, "f")
+  put_file(f, "x")
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  let s = sep()
+  // create_dir_all: the trailing separators are dropped.
+  must(create_dir_all_impl(join(d, "a") + s + s), "create_dir_all d/a//")
+  check(kind_name(must(stat_raw(join(d, "a"), false).1, "lstat").kind) == "dir", "d/a created")
+  // set_permissions / read_file: a separator after a file is NotADirectory.
+  let nd = ioerr::ErrorKind::NotADirectory
+  let _ = must_kind(set_permissions_impl(f + s, MODE_FILE), nd, "set_permissions f/")
+  let _ = must_kind(read_file_impl(f + s), nd, "read_file f/")
+  let _ = must_kind(write_file_impl(f + s, "x".to_bytes()), nd, "write_file f/")
+  must(set_permissions_impl(d + s, MODE_DIR), "set_permissions d/")
+  let _ = must_kind(read_file_impl(d + s), ioerr::ErrorKind::IsADirectory, "read_file d/")
+  let _ = must_kind(write_file_impl(join(root, "new") + s, "x".to_bytes()), ioerr::ErrorKind::IsADirectory, "write_file new/")
+  check(!exists(join(root, "new")), "write_file new/ created nothing")
+  // write_atomic: a path ending in a separator, . or .. never names a file.
+  let inv = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(write_atomic_impl(f + s, "x".to_bytes()), inv, "write_atomic f/")
+  let _ = must_kind(write_atomic_impl(join(d, "."), "x".to_bytes()), inv, "write_atomic d/.")
+  let _ = must_kind(write_atomic_impl(join(d, ".."), "x".to_bytes()), inv, "write_atomic d/..")
+  let _ = must_kind(write_atomic_impl(if is_windows() { "C:\\" } else { "/" }, "x".to_bytes()), inv, "write_atomic /")
+  check(read_all(f) == "x", "f untouched")
+  // read_link and copy_all act on the names: a link given as `link/` is the link.
+  let link = join(root, "ln")
+  if mklink(d, link) {
+    check(must(read_link_impl(link + s), "read_link ln/") == d, "read_link(ln/) reads the link")
+    must(copy_all_impl(link + s, join(root, "ln-copy") + s), "copy_all ln/ ln-copy/")
+    check(kind_name(must(stat_raw(join(root, "ln-copy"), false).1, "lstat").kind) == "link", "the link was copied, not its target")
+  }
+  must(copy_all_impl(d + s, join(root, "d2") + s + s), "copy_all d/ d2//")
+  check(exists(join(join(root, "d2"), "a")), "d/ copied to d2")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "create_dir_all: parents, existing directories, files and links in the way" {
+  let root = tmp_root("mkp")
+  let deep = join(join(join(root, "a ✓"), "b"), "c")
+  must(create_dir_all_impl(deep), "create a/b/c")
+  check(kind_name(must(stat_raw(deep, false).1, "lstat").kind) == "dir", "created")
+  must(create_dir_all_impl(deep), "again: already a directory is Ok")
+  must(create_dir_all_impl(root), "an existing root is Ok")
+  must(create_dir_all_impl(if is_windows() { "C:\\" } else { "/" }, ), "the filesystem root is Ok")
+  // `..` inside the path resolves against what exists by then.
+  must(create_dir_all_impl(join(join(join(root, "x"), ".."), "y")), "x/../y")
+  check(exists(join(root, "x")) && exists(join(root, "y")), "x and y")
+  // A file at the end or in the middle.
+  let f = join(root, "f")
+  put_file(f, "x")
+  let _ = must_kind(create_dir_all_impl(f), ioerr::ErrorKind::NotADirectory, "a file is not a directory")
+  let _ = must_kind(create_dir_all_impl(join(join(f, "p"), "q")), ioerr::ErrorKind::NotADirectory, "below a file")
+  check(read_all(f) == "x", "the file is untouched")
+  if mklink(join(root, "a ✓"), join(root, "to-a")) {
+    // Through a symlink to a directory: fine (it is followed, like mkdir -p).
+    must(create_dir_all_impl(join(join(root, "to-a"), "via-link")), "below a link to a directory")
+    check(exists(join(join(root, "a ✓"), "via-link")), "created in the target")
+    must(create_dir_all_impl(join(root, "to-a")), "a link to a directory is Ok")
+    // A dangling link in the way: AlreadyExists, nothing created behind it.
+    check(mklink(join(root, "nowhere"), join(root, "dangling")), "dangling")
+    let _ = must_kind(create_dir_all_impl(join(root, "dangling")), ioerr::ErrorKind::AlreadyExists, "dangling link")
+    check(!exists(join(root, "nowhere")), "the link target was not created")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "set_permissions: POSIX bits, the Windows read-only bit, links followed" {
+  let root = tmp_root("chmod")
+  let f = join(root, "f")
+  put_file(f, "x")
+  let inv = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(set_permissions_impl(f, -1), inv, "negative mode")
+  let _ = must_kind(set_permissions_impl(f, 4096), inv, "mode 0o10000")
+  let _ = must_kind(set_permissions_impl(f, 2147483647), inv, "Int max")
+  if is_windows() {
+    must(set_permissions_impl(f, 292), "0o444")
+    check(must(stat_raw(f, true).1, "stat").readonly, "0o444 is read-only")
+    must(set_permissions_impl(f, 420), "0o644")
+    check(!must(stat_raw(f, true).1, "stat").readonly, "0o644 is writable")
+    must(set_permissions_impl(f, 365), "0o555: read-only (no 0o200)")
+    check(must(stat_raw(f, true).1, "stat").readonly, "0o555 is read-only")
+    must(set_permissions_impl(f, 128), "0o200 only")
+    check(!must(stat_raw(f, true).1, "stat").readonly, "0o200 is writable")
+  } else {
+    must(set_permissions_impl(f, 489), "0o751")
+    check(mode_of(f) == 489, "mode 0o751: " + mode_of(f).to_string())
+    must(set_permissions_impl(f, 0), "0")
+    check(mode_of(f) == 0, "mode 0")
+    must(set_permissions_impl(f, 1023), "0o1777")
+    check(mode_of(f) == 1023 || mode_of(f) == 511, "mode 0o1777 (sticky may be dropped on files)")
+    must(set_permissions_impl(f, 420), "0o644")
+  }
+  let link = join(root, "ln")
+  if mklink(f, link) {
+    must(set_permissions_impl(link, 256), "0o400 through the link")
+    check(must(stat_raw(f, true).1, "stat target").readonly, "the target became read-only")
+    check(kind_name(must(stat_raw(link, false).1, "lstat").kind) == "link", "the link is still a link")
+    must(set_permissions_impl(link, 420), "0o644 through the link")
+    check(!must(stat_raw(f, true).1, "stat target").readonly, "the target is writable again")
+  }
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  must(set_permissions_impl(d, 448), "directory 0o700")
+  if !is_windows() {
+    check(mode_of(d) == 448, "directory mode")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "read_link: targets verbatim, the link itself, not a link" {
+  let root = tmp_root("readlink")
+  let d = join(root, "d")
+  let _ = must(create_dir_impl(d, MODE_DIR), "d")
+  put_file(join(d, "f"), "f")
+  if mklink("d", join(root, "rel")) {
+    check(must(read_link_impl(join(root, "rel")), "relative") == "d", "relative target verbatim")
+    check(mklink(d, join(root, "abs")), "absolute link")
+    check(must(read_link_impl(join(root, "abs")), "absolute") == d, "absolute target")
+    check(mklink(join("..", "nowhere ✓"), join(root, "dangling")), "dangling")
+    check(must(read_link_impl(join(root, "dangling")), "dangling") == join("..", "nowhere ✓"), "dangling target")
+    check(mklink("rel", join(root, "chain")), "link to a link")
+    check(must(read_link_impl(join(root, "chain")), "chain") == "rel", "one hop only")
+    if !is_windows() {
+      check(must(read_link_impl(join(root, "rel") + "//"), "rel//") == "d", "trailing separators dropped")
+    }
+  }
+  let inv = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(read_link_impl(join(d, "f")), inv, "a file is not a link")
+  let _ = must_kind(read_link_impl(d), inv, "a directory is not a link")
+  if is_windows() {
+    let j = join(root, "junction")
+    if c_test_make_junction(d.as_cstr(), j.as_cstr()) == 0 {
+      let t = must(read_link_impl(j), "junction")
+      check(!t.starts_with("\\??\\"), "no NT prefix: " + t)
+      check(must(canonicalize_impl(t), "canon target") == must(canonicalize_impl(d), "canon d"), "junction target: " + t)
+    } else {
+      note("std/fs test: read_link junction SKIPPED (could not create a junction)")
+    }
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn pattern_bytes(n : Int, seed : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = ((i * 131 + seed + (i >> 9)) & 255).to_byte()
+    i = i + 1
+  }
+  b
+}
+
+fn same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+test "read_file / write_file: round trips, empty, large, growing, procfs" {
+  let root = tmp_root("rwf")
+  let p = join(root, "数据.bin")
+  must(write_file_impl(p, "hello".to_bytes()), "write")
+  check(must(read_file_impl(p), "read").to_string() == "hello", "round trip")
+  must(write_file_impl(p, "hi".to_bytes()), "rewrite shorter")
+  check(must(read_file_impl(p), "read").to_string() == "hi", "truncated first")
+  must(write_file_impl(p, Bytes::new(0)), "empty")
+  check(must(read_file_impl(p), "read empty").length() == 0, "empty file")
+  // Larger than the 64 KiB probe and not a multiple of it.
+  let big = pattern_bytes(300007, 3)
+  must(write_file_impl(p, big), "write big")
+  check(same_bytes(must(read_file_impl(p), "read big"), big), "big round trip")
+  // The size is only a hint: a file longer than it (grown meanwhile) is read
+  // to the end, and so is one whose size reads 0.
+  let hints = [0L, 1L, 65535L, 65536L, 300006L, 300007L, 300008L]
+  let mut i = 0
+  while i < hints.length() {
+    let f = must(open_raw(p, O_READ, MODE_FILE), "open")
+    check(same_bytes(must(read_with_hint(f, hints[i]), "read with hint"), big), "hint " + hints[i].to_string())
+    must(close_impl(f), "close")
+    i = i + 1
+  }
+  let f = must(open_raw(p, O_READ, MODE_FILE), "open")
+  let _ = must_kind(read_with_hint(f, 2147483632L), ioerr::ErrorKind::FileTooLarge, "over the Bytes limit")
+  let _ = must_kind(read_with_hint(f, 9223372036854775807L), ioerr::ErrorKind::FileTooLarge, "Int64 max")
+  must(close_impl(f), "close")
+  if is_linux() {
+    let st = must(read_file_impl("/proc/self/status"), "read /proc/self/status")
+    check(st.to_string().contains("Pid:"), "procfs content")
+  }
+  // Mode of a new file: 0o666 under the umask.
+  if !is_windows() {
+    let n = join(root, "new")
+    must(write_file_impl(n, "x".to_bytes()), "new file")
+    check(mode_of(n) == (438 & (4095 - c_test_umask())), "0o666 & ~umask: " + mode_of(n).to_string())
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn no_temporaries(dir : String) -> Bool {
+  !names_of(dir).contains(".tmp-") && !names_of(dir).contains(".pion-tmp-")
+}
+
+test "write_atomic: replace, modes kept, links replaced, failures leave no temporary" {
+  let root = tmp_root("atomic")
+  let p = join(root, "state.json")
+  must(write_atomic_impl(p, "{\"v\":1}".to_bytes()), "create")
+  check(read_all(p) == "{\"v\":1}", "content")
+  if !is_windows() {
+    check(mode_of(p) == (438 & (4095 - c_test_umask())), "new file: 0o666 & ~umask")
+    must(set_permissions_impl(p, 416), "0o640")
+  }
+  let ino0 = must(stat_raw(p, false).1, "stat").ino
+  must(write_atomic_impl(p, "{\"v\":2}".to_bytes()), "replace")
+  check(read_all(p) == "{\"v\":2}", "replaced")
+  if !is_windows() {
+    check(mode_of(p) == 416, "mode 0o640 kept: " + mode_of(p).to_string())
+    check(must(stat_raw(p, false).1, "stat").ino != ino0, "a new inode (renamed over, not rewritten)")
+  }
+  must(write_atomic_impl(p, Bytes::new(0)), "empty")
+  check(read_all(p) == "", "empty content")
+  let big = pattern_bytes(1048583, 7)
+  must(write_atomic_impl(p, big), "1 MiB")
+  check(same_bytes(must(read_file_impl(p), "read"), big), "1 MiB content")
+  check(names_of(root) == "state.json;", "only the target: " + names_of(root))
+  // A name too long for `.<name>.tmp-<16 hex>` still works.
+  let mut long = ""
+  while long.length() < 240 {
+    long = long + "n"
+  }
+  must(write_atomic_impl(join(root, long), "L".to_bytes()), "long name")
+  check(read_all(join(root, long)) == "L", "long name content")
+  // A symlink at the target is replaced by the file; its target is untouched.
+  let t = join(root, "target")
+  put_file(t, "T")
+  let l = join(root, "link")
+  if mklink(t, l) {
+    must(write_atomic_impl(l, "N".to_bytes()), "over a link")
+    check(kind_name(must(stat_raw(l, false).1, "lstat").kind) == "file", "the link became a file")
+    check(read_all(t) == "T", "the link target is untouched")
+  }
+  // Failures: target is a directory, missing directory, read-only directory.
+  let d = join(root, "dir")
+  let _ = must(create_dir_impl(d, MODE_DIR), "dir")
+  let _ = must_kind(write_atomic_impl(d, "x".to_bytes()), ioerr::ErrorKind::IsADirectory, "onto a directory")
+  let _ = must_kind(write_atomic_impl(join(join(root, "missing"), "f"), "x".to_bytes()), ioerr::ErrorKind::NotFound, "missing directory")
+  check(no_temporaries(root) && no_temporaries(d), "no temporaries after the failures: " + names_of(root))
+  if !is_windows() {
+    let ro = join(root, "ro-dir")
+    let _ = must(create_dir_impl(ro, MODE_DIR), "ro-dir")
+    put_file(join(ro, "f"), "old")
+    check(c_test_chmod(ro.as_cstr(), 365) == 0, "chmod 0o555")
+    match write_atomic_impl(join(ro, "f"), "new".to_bytes()) {
+      Ok(_) => note("std/fs test: write_atomic read-only directory check SKIPPED (superuser)")
+      Err(e) => {
+        check(ioerr::is_permission_denied(e), "read-only directory: " + ioerr::kind_name(e.kind))
+        check(read_all(join(ro, "f")) == "old", "the old content stays")
+        check(names_of(ro) == "f;", "no temporary in the read-only directory: " + names_of(ro))
+      }
+    }
+    check(c_test_chmod(ro.as_cstr(), 448) == 0, "chmod 0o700")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "copy_all: a tree with modes, read-only parts, links out and loops" {
+  let root = tmp_root("cpa")
+  let outside = join(root, "outside")
+  let _ = must(create_dir_impl(outside, MODE_DIR), "outside")
+  put_file(join(outside, "secret"), "S")
+  let src = join(root, "src")
+  let _ = must(create_dir_impl(src, MODE_DIR), "src")
+  put_file(join(src, "a.txt"), "A")
+  put_file(join(src, "empty"), "")
+  let sub = join(src, "数据 ✓")
+  let _ = must(create_dir_impl(sub, MODE_DIR), "sub")
+  put_file(join(sub, "b.bin"), "")
+  must(write_file_impl(join(sub, "b.bin"), pattern_bytes(200003, 1)), "b.bin")
+  let _ = must(create_dir_impl(join(src, "empty-dir"), MODE_DIR), "empty-dir")
+  put_file(join(src, "ro.txt"), "R")
+  check(c_test_set_readonly(join(src, "ro.txt").as_cstr(), 1) == 0, "read-only file")
+  // A read-only directory with content: copied, then made read-only.
+  let rod = join(src, "ro-dir")
+  let _ = must(create_dir_impl(rod, MODE_DIR), "ro-dir")
+  put_file(join(rod, "in"), "I")
+  if !is_windows() {
+    check(c_test_chmod(join(src, "a.txt").as_cstr(), 488) == 0, "0o750")
+    check(c_test_chmod(rod.as_cstr(), 365) == 0, "0o555 dir")
+  }
+  // 64 levels deep.
+  let mut deep = src
+  let mut i = 0
+  while i < 64 {
+    deep = join(deep, "l" + i.to_string())
+    i = i + 1
+  }
+  must(create_dir_all_impl(deep), "deep")
+  put_file(join(deep, "bottom"), "B")
+  let links = mklink(outside, join(sub, "to-outside")) &&
+  mklink(join(outside, "secret"), join(src, "to-secret")) &&
+  mklink("..", join(sub, "up")) &&
+  mklink("loop-b", join(src, "loop-a")) &&
+  mklink("loop-a", join(src, "loop-b"))
+  let dst = join(root, "dst")
+  must(copy_all_impl(src, dst), "copy_all")
+  check(read_all(join(dst, "a.txt")) == "A" && read_all(join(dst, "empty")) == "", "files")
+  check(same_bytes(must(read_file_impl(join(join(dst, "数据 ✓"), "b.bin")), "b.bin"), pattern_bytes(200003, 1)), "b.bin content")
+  check(kind_name(must(stat_raw(join(dst, "empty-dir"), false).1, "lstat").kind) == "dir", "empty dir")
+  check(must(stat_raw(join(dst, "ro.txt"), true).1, "stat").readonly, "read-only file kept read-only")
+  check(read_all(join(join(dst, "ro-dir"), "in")) == "I", "read-only dir content")
+  check(read_all(join(deep.replace(src, dst), "bottom")) == "B", "64 levels deep")
+  if !is_windows() {
+    check(mode_of(join(dst, "a.txt")) == 488, "mode 0o750 kept")
+    check(mode_of(join(dst, "ro-dir")) == 365, "dir mode 0o555 kept: " + mode_of(join(dst, "ro-dir")).to_string())
+    check(mode_of(dst) == mode_of(src), "root dir mode kept")
+  }
+  if links {
+    // Links are recreated with the same target, never followed.
+    let dsub = join(dst, "数据 ✓")
+    check(must(read_link_impl(join(dsub, "to-outside")), "to-outside") == outside, "link out kept verbatim")
+    check(names_of(dsub) == "b.bin;to-outside;up;", "nothing from outside copied in: " + names_of(dsub))
+    check(must(read_link_impl(join(dst, "to-secret")), "to-secret") == join(outside, "secret"), "file link kept")
+    check(kind_name(must(stat_raw(join(dst, "to-secret"), false).1, "lstat").kind) == "link", "still a link")
+    check(must(read_link_impl(join(dsub, "up")), "up") == "..", "link up kept")
+    check(must(read_link_impl(join(dst, "loop-a")), "loop") == "loop-b", "loop link copied")
+    check(read_all(join(outside, "secret")) == "S" && names_of(outside) == "secret;", "outside untouched")
+  }
+  // A second copy into the existing tree: directories merge, files collide.
+  let e = must_kind(copy_all_impl(src, dst), ioerr::ErrorKind::AlreadyExists, "copy again")
+  check(e.message.contains(dst), "error names the paths: " + e.message)
+  // Merge into an existing directory with unrelated content.
+  let m = join(root, "merge")
+  let _ = must(create_dir_impl(m, MODE_DIR), "merge")
+  put_file(join(m, "mine"), "M")
+  let _ = must(create_dir_impl(join(m, "数据 ✓"), MODE_DIR), "existing sub")
+  must(copy_all_impl(src, m), "merge into an existing tree")
+  check(read_all(join(m, "mine")) == "M" && read_all(join(m, "a.txt")) == "A", "merged")
+  // dst inside src, dst == src: refused before anything is created.
+  let inv = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(copy_all_impl(src, join(src, "inner")), inv, "dst inside src")
+  let _ = must_kind(copy_all_impl(src, join(join(sub, "x"), "y")), inv, "dst deep inside src")
+  let _ = must_kind(copy_all_impl(src, src), inv, "dst == src")
+  let _ = must_kind(copy_all_impl(src, join(src, ".")), inv, "dst == src/.")
+  let _ = must_kind(copy_all_impl(join(src, "a.txt"), join(src, "a.txt")), inv, "a file onto itself")
+  check(!exists(join(src, "inner")) && !exists(join(sub, "x")), "nothing created inside src")
+  let _ = must_kind(copy_all_impl(src, if is_windows() { "C:\\" } else { "/" }), inv, "dst a filesystem root")
+  let _ = must_kind(copy_all_impl(if is_windows() { "C:\\" } else { "/" }, join(root, "rootcopy")), inv, "src a filesystem root (dst inside it)")
+  if !is_windows() {
+    // `\` is an ordinary character on POSIX: the name is copied as is.
+    let bs = join(root, "bs")
+    let _ = must(create_dir_impl(bs, MODE_DIR), "bs")
+    put_file(join(bs, "back\\slash"), "B")
+    must(copy_all_impl(bs, join(root, "bs-copy")), "a name with a backslash")
+    check(read_all(join(join(root, "bs-copy"), "back\\slash")) == "B", "backslash name kept")
+  }
+  if links {
+    // Through a link to src: still inside.
+    check(mklink(src, join(root, "src-link")), "src-link")
+    let _ = must_kind(copy_all_impl(src, join(join(root, "src-link"), "inner")), inv, "dst inside src via a link")
+    // A link at the top is copied as a link.
+    must(copy_all_impl(join(root, "src-link"), join(root, "src-link-copy")), "top-level link")
+    check(must(read_link_impl(join(root, "src-link-copy")), "copy") == src, "top-level link copied")
+  }
+  // A single file.
+  must(copy_all_impl(join(src, "a.txt"), join(root, "single")), "a single file")
+  check(read_all(join(root, "single")) == "A", "single file content")
+  if !is_windows() {
+    check(c_test_chmod(join(src, "ro-dir").as_cstr(), 448) == 0, "chmod back")
+    check(c_test_chmod(join(dst, "ro-dir").as_cstr(), 448) == 0, "chmod back")
+    check(c_test_chmod(join(m, "ro-dir").as_cstr(), 448) == 0, "chmod back")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "copy_all: special files, conflicts below dst, failure leaves 0o700" {
+  let root = tmp_root("cpa2")
+  let src = join(root, "src")
+  let _ = must(create_dir_impl(src, MODE_DIR), "src")
+  let sd = join(src, "sd")
+  let _ = must(create_dir_impl(sd, MODE_DIR), "sd")
+  put_file(join(sd, "f"), "F")
+  // A file below dst where a directory goes: NotADirectory.
+  let dst = join(root, "dst")
+  let _ = must(create_dir_impl(dst, MODE_DIR), "dst")
+  put_file(join(dst, "sd"), "in the way")
+  let _ = must_kind(copy_all_impl(src, dst), ioerr::ErrorKind::NotADirectory, "a file in the way of a directory")
+  check(read_all(join(dst, "sd")) == "in the way", "not overwritten")
+  // A link below dst where a directory goes is not followed: NotADirectory.
+  let out = join(root, "out")
+  let _ = must(create_dir_impl(out, MODE_DIR), "out")
+  let dst2 = join(root, "dst2")
+  let _ = must(create_dir_impl(dst2, MODE_DIR), "dst2")
+  if mklink(out, join(dst2, "sd")) {
+    let _ = must_kind(copy_all_impl(src, dst2), ioerr::ErrorKind::NotADirectory, "a link in the way of a directory")
+    check(names_of(out) == "", "nothing written through the link")
+  }
+  if is_windows() {
+    note("std/fs test: copy_all FIFO check SKIPPED (Windows has no FIFOs in the filesystem)")
+  } else {
+    // A FIFO: InvalidInput; what was copied before stays, unfinished dirs stay 0o700.
+    check(c_test_mkfifo(join(sd, "zz-fifo").as_cstr()) == 0, "mkfifo")
+    check(c_test_chmod(sd.as_cstr(), 365) == 0, "sd 0o555")
+    let dst3 = join(root, "dst3")
+    let _ = must_kind(copy_all_impl(src, dst3), ioerr::ErrorKind::InvalidInput, "a FIFO in the tree")
+    check(read_all(join(join(dst3, "sd"), "f")) == "F", "copied before the failure stays")
+    check(mode_of(join(dst3, "sd")) == 448, "unfinished directory stays 0o700: " + mode_of(join(dst3, "sd")).to_string())
+    check(mode_of(dst3) == 448, "unfinished root stays 0o700")
+    must(remove_all_impl(dst3), "the caller can remove the partial copy")
+    check(c_test_chmod(sd.as_cstr(), 448) == 0, "sd 0o700")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "copy_all: entries changed during the copy never lead out of src" {
+  if is_windows() {
+    note("std/fs test: copy_all concurrent-change hook SKIPPED (POSIX-only test seam; Windows holds directories without delete sharing)")
+    return
+  }
+  let root = tmp_root("cpa-race")
+  let outside = join(root, "outside")
+  let _ = must(create_dir_impl(outside, MODE_DIR), "outside")
+  put_file(join(outside, "secret"), "S")
+  let src = join(root, "src")
+  let _ = must(create_dir_impl(src, MODE_DIR), "src")
+  let _ = must(create_dir_impl(join(src, "swap-dir"), MODE_DIR), "swap-dir")
+  put_file(join(join(src, "swap-dir"), "inner"), "I")
+  put_file(join(src, "swap-file"), "F")
+  put_file(join(src, "gone"), "G")
+  put_file(join(src, "stay"), "S2")
+  let _ = c_test_copy_hook(1, outside.as_cstr(), join(outside, "secret").as_cstr())
+  let dst = join(root, "dst")
+  let r = copy_all_impl(src, dst)
+  let fired = c_test_copy_hook(0, "".as_cstr(), "".as_cstr())
+  must(r, "copy_all with the tree changing underneath")
+  check(fired == 3, "all three changes happened: " + fired.to_string())
+  // The directory swapped for a link was copied as that link, the file
+  // swapped for a link likewise; nothing from outside came in.
+  check(kind_name(must(stat_raw(join(dst, "swap-dir"), false).1, "lstat").kind) == "link", "swap-dir copied as a link")
+  check(must(read_link_impl(join(dst, "swap-dir")), "rl") == outside, "its target")
+  check(kind_name(must(stat_raw(join(dst, "swap-file"), false).1, "lstat").kind) == "link", "swap-file copied as a link")
+  check(!exists(join(dst, "gone")), "the deleted file is skipped")
+  check(read_all(join(dst, "stay")) == "S2", "the rest is copied")
+  check(names_of(dst) == "stay;swap-dir;swap-file;", "listing: " + names_of(dst))
+  check(names_of(outside) == "secret;", "outside untouched")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "copy_all: Windows junctions are recreated, not followed" {
+  if !is_windows() {
+    return
+  }
+  let root = tmp_root("cpa-junction")
+  let outside = join(root, "outside")
+  let _ = must(create_dir_impl(outside, MODE_DIR), "outside")
+  put_file(join(outside, "secret"), "S")
+  let src = join(root, "src")
+  let _ = must(create_dir_impl(src, MODE_DIR), "src")
+  if c_test_make_junction(outside.as_cstr(), join(src, "j").as_cstr()) != 0 {
+    note("std/fs test: copy_all junction SKIPPED (could not create a junction)")
+    must(remove_all_impl(root), "cleanup")
+    return
+  }
+  let dst = join(root, "dst")
+  must(copy_all_impl(src, dst), "copy_all with a junction")
+  check(kind_name(must(stat_raw(join(dst, "j"), false).1, "lstat").kind) == "link", "the junction is a junction again")
+  check(must(read_link_impl(join(dst, "j")), "rl") == must(read_link_impl(join(src, "j")), "rl src"), "same target")
+  check(read_all(join(join(dst, "j"), "secret")) == "S", "it resolves to the outside")
+  must(remove_all_impl(join(dst, "j")), "removing the copy removes only the junction")
+  check(read_all(join(outside, "secret")) == "S", "outside untouched")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "entry_metadata: cached where the walk stat'ed, one stat otherwise" {
+  let root = tmp_root("wmeta")
+  let t = join(root, "t")
+  let _ = must(create_dir_impl(t, MODE_DIR), "t")
+  put_file(join(t, "a.txt"), "12345")
+  let _ = must(create_dir_impl(join(t, "sub"), MODE_DIR), "sub")
+  put_file(join(join(t, "sub"), "gone"), "g")
+  let has_link = mklink(join(t, "a.txt"), join(t, "z-link"))
+  let es = must(walk_impl(t, walk_options()), "walk")
+  let mut i = 0
+  while i < es.length() {
+    let e = es[i]
+    if e.name != "gone" {
+      let m = must(entry_metadata_impl(e), "entry_metadata " + e.name)
+      check(kind_name(m.kind) == kind_name(e.kind), "kind of " + e.name + ": " + kind_name(m.kind))
+      if e.name == "a.txt" {
+        check(m.size == 5L, "size")
+      }
+    }
+    i = i + 1
+  }
+  // Listed, then removed: NotFound (one lstat, made only now).
+  let gone = es[es.length() - (if has_link { 2 } else { 1 })]
+  check(gone.name == "gone", "the entry for gone: " + gone.name)
+  must(remove_file_impl(gone.path), "remove gone")
+  let _ = must_kind(entry_metadata_impl(gone), ioerr::ErrorKind::NotFound, "metadata of a removed entry")
+  // The root's lstat is kept: no further syscall, so it answers even now.
+  let r0 = es[0]
+  must(remove_all_impl(join(t, "sub")), "remove sub")
+  check(kind_name(must(entry_metadata_impl(r0), "root metadata").kind) == "dir", "root cached")
+  if has_link {
+    // Following: the link reports its target's kind and metadata.
+    let f = must(walk_impl(t, WalkOptions::{ ..walk_options(), follow_symlinks: true }), "walk -L")
+    let l = f[f.length() - 1]
+    check(l.name == "z-link" && kind_name(l.kind) == "file", "followed kind")
+    check(must(entry_metadata_impl(l), "followed metadata").size == 5L, "target metadata (cached)")
+    // Not following: the link's own metadata.
+    let n = must(walk_impl(t, walk_options()), "walk")
+    let nl = n[n.length() - 1]
+    check(kind_name(must(entry_metadata_impl(nl), "lstat link").kind) == "link", "the link itself")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "atomic_create / atomic_commit / atomic_abort: streaming, idempotent, nothing left" {
+  let root = tmp_root("atomicfile")
+  let p = join(root, "state")
+  put_file(p, "old")
+  let af = must(atomic_create_impl(p), "atomic_create")
+  check(af.temp_path.contains(".state.tmp-") && af.temp_path.length() == join(root, ".state.tmp-").length() + 16, "temporary name pattern: " + af.temp_path)
+  check(names_of(root) == last_component(af.temp_path) + ";state;", "the temporary sits beside the target: " + names_of(root))
+  must(write_str_impl(af.file, "new "), "write 1")
+  must(write_all_impl(af.file, "content".to_bytes()), "write 2")
+  check(read_all(p) == "old", "the target is untouched before commit")
+  must(atomic_commit_impl(af), "commit")
+  check(read_all(p) == "new content" && names_of(root) == "state;", "committed, nothing left: " + names_of(root))
+  let _ = must_kind(atomic_commit_impl(af), ioerr::ErrorKind::InvalidInput, "commit twice")
+  must(atomic_abort_impl(af), "abort after commit is Ok")
+  check(read_all(p) == "new content", "abort after commit changes nothing")
+  // Abort: the temporary goes, the target stays.
+  let b = must(atomic_create_impl(p), "atomic_create 2")
+  must(write_str_impl(b.file, "never"), "write")
+  must(atomic_abort_impl(b), "abort")
+  must(atomic_abort_impl(b), "abort twice")
+  let _ = must_kind(atomic_commit_impl(b), ioerr::ErrorKind::InvalidInput, "commit after abort")
+  check(read_all(p) == "new content" && names_of(root) == "state;", "aborted: " + names_of(root))
+  // The caller closed the file: commit refuses and cleans up.
+  let c = must(atomic_create_impl(p), "atomic_create 3")
+  must(close_impl(c.file), "close by mistake")
+  let _ = must_kind(atomic_commit_impl(c), ioerr::ErrorKind::InvalidInput, "commit of a closed file")
+  check(read_all(p) == "new content" && names_of(root) == "state;", "nothing left after a refused commit: " + names_of(root))
+  // A new target, in a relative-free path, and a name too long for the pattern.
+  let mut long = ""
+  while long.length() < 240 {
+    long = long + "q"
+  }
+  let d = must(atomic_create_impl(join(root, long)), "long name")
+  check(last_component(d.temp_path).starts_with(".pion-tmp-"), "long names use .pion-tmp-: " + d.temp_path)
+  must(atomic_commit_impl(d), "commit long")
+  check(read_all(join(root, long)) == "", "empty commit")
+  let _ = must_kind(atomic_create_impl(root + sep()), ioerr::ErrorKind::InvalidInput, "trailing separator")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "try_exists: only NotFound is false" {
+  let root = tmp_root("tryex")
+  let f = join(root, "f")
+  put_file(f, "x")
+  check(must(try_exists_impl(f), "file"), "a file exists")
+  check(must(try_exists_impl(root), "dir"), "a directory exists")
+  check(!must(try_exists_impl(join(root, "missing")), "missing"), "missing is false")
+  if mklink(join(root, "nowhere"), join(root, "dangling")) {
+    check(!must(try_exists_impl(join(root, "dangling")), "dangling"), "a dangling link is false (followed)")
+    check(mklink(f, join(root, "ok-link")), "link")
+    check(must(try_exists_impl(join(root, "ok-link")), "link"), "a link to a file is true")
+  }
+  let _ = must_kind(try_exists_impl(join(f, "x")), ioerr::ErrorKind::NotADirectory, "below a file is an error")
+  let _ = must_kind(try_exists_impl(""), ioerr::ErrorKind::InvalidInput, "empty path")
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn other_fs_dir() -> Option[String] {
+  if is_windows() {
+    return None
+  }
+  let shm = "/dev/shm"
+  let probe = must(create_temp_dir_impl("", "pion-fs-probe-*"), "probe")
+  let other = match stat_raw(shm, true).1 {
+    Ok(m) => m.dev != must(stat_raw(probe, true).1, "stat probe").dev
+    Err(_) => false
+  }
+  must(remove_all_impl(probe), "probe cleanup")
+  if !other {
+    return None
+  }
+  Some(must(create_temp_dir_impl(shm, "pion-fs-mv-*"), "dir in /dev/shm"))
+}
+
+test "move_path: rename on one filesystem, copy then remove across them" {
+  let root = tmp_root("move")
+  let a = join(root, "a.txt")
+  put_file(a, "A")
+  must(move_impl(a, join(root, "b.txt"), false), "same filesystem")
+  check(!exists(a) && read_all(join(root, "b.txt")) == "A", "renamed")
+  // The copy branch (what crossing filesystems takes), forced here.
+  let src = join(root, "src.txt")
+  put_file(src, "moved bytes")
+  if !is_windows() {
+    must(set_permissions_impl(src, 416), "0o640")
+  }
+  let dst = join(root, "dst.txt")
+  put_file(dst, "old target")
+  must(move_impl(src, dst, true), "copy branch: a file over an existing file")
+  check(!exists(src) && read_all(dst) == "moved bytes", "copied, then the source removed")
+  if !is_windows() {
+    check(mode_of(dst) == 416, "the source's mode, not the old target's: " + mode_of(dst).to_string())
+  }
+  check(no_temporaries(root), "no temporary left: " + names_of(root))
+  // A tree with a link out of it.
+  let t = join(root, "tree")
+  let _ = must(create_dir_impl(t, MODE_DIR), "tree")
+  put_file(join(t, "in"), "I")
+  let links = mklink(root, join(t, "up"))
+  must(move_impl(t, join(root, "tree2"), true), "copy branch: a tree")
+  check(!exists(t) && read_all(join(join(root, "tree2"), "in")) == "I", "tree moved")
+  if links {
+    check(must(read_link_impl(join(join(root, "tree2"), "up")), "link") == root, "link kept")
+    // A symlink moves as itself.
+    check(mklink(join(root, "b.txt"), join(root, "l1")), "l1")
+    must(move_impl(join(root, "l1"), join(root, "l2"), true), "copy branch: a link")
+    check(!exists(join(root, "l1")) && must(read_link_impl(join(root, "l2")), "l2") == join(root, "b.txt"), "link moved")
+  }
+  // Failure: a tree onto a non-empty directory; the temporary goes, both sides stay.
+  let t3 = join(root, "t3")
+  let _ = must(create_dir_impl(t3, MODE_DIR), "t3")
+  put_file(join(t3, "x"), "x")
+  let full = join(root, "full")
+  let _ = must(create_dir_impl(full, MODE_DIR), "full")
+  put_file(join(full, "keep"), "k")
+  let e = must_err(move_impl(t3, full, true), "a tree onto a non-empty directory")
+  check(ioerr::is_directory_not_empty(e) || ioerr::is_already_exists(e), "kind: " + ioerr::kind_name(e.kind))
+  check(exists(join(t3, "x")) && read_all(join(full, "keep")) == "k", "both untouched")
+  check(no_temporaries(root), "temporary removed: " + names_of(root))
+  // Really across filesystems where there are two (Linux /dev/shm).
+  match other_fs_dir() {
+    Some(o) => {
+      put_file(join(root, "x.txt"), "X")
+      must(move_impl(join(root, "x.txt"), join(o, "x.txt"), false), "a file across filesystems")
+      check(!exists(join(root, "x.txt")) && read_all(join(o, "x.txt")) == "X", "file crossed")
+      must(move_impl(join(root, "tree2"), join(o, "tree2"), false), "a tree across filesystems")
+      check(!exists(join(root, "tree2")) && read_all(join(join(o, "tree2"), "in")) == "I", "tree crossed")
+      check(no_temporaries(o), "no temporary on the other side")
+      must(remove_all_impl(o), "cleanup other fs")
+    }
+    None => note("std/fs test: move_path across filesystems SKIPPED (no /dev/shm on another filesystem; the copy branch ran forced)")
   }
   must(remove_all_impl(root), "cleanup")
 }

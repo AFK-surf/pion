@@ -8,7 +8,9 @@ import "ioerr"
 /// Walk options: `follow_symlinks` descends into symlinked directories
 /// (entries then report the target's kind; a directory already on the current
 /// path — a symlink loop — is returned but not entered); `max_depth` limits
-/// descent (`0` = the root only, `< 0` = unlimited).
+/// descent (`0` = the root only, `< 0` = unlimited). Fields are immutable (so
+/// options are `Send`): build them with struct update syntax,
+/// `fs::WalkOptions::{ ..fs::walk_options(), max_depth: 1 }`.
 pub struct WalkOptions {
   pub follow_symlinks : Bool
   pub max_depth : Int
@@ -20,12 +22,18 @@ pub fn walk_options() -> WalkOptions {
 }
 
 /// One visited path: `path` is `root` joined with the names below it, `name`
-/// its last component, `depth` `0` for the root.
+/// its last component, `depth` `0` for the root. `entry_metadata` gives its
+/// full `Metadata`.
 pub struct WalkEntry {
   pub path : String
   pub name : String
   pub kind : FileKind
   pub depth : Int
+  /// What the walk already `stat`ed for this entry (the root; with
+  /// `follow_symlinks`, every directory and link), else `None`.
+  meta : Option[Metadata]
+  /// `kind` is the link target's (`follow_symlinks` resolved a link).
+  followed : Bool
 }
 
 struct WalkFrame {
@@ -149,10 +157,41 @@ fn is_dir_kind(k : FileKind) -> Bool {
   }
 }
 
-/// Visits `path` (already known to be `kind` without following links):
-/// resolves symlinks when following, and arms descent for a directory.
-fn visit(wk : Walker, path : String, name : String, kind : FileKind, depth : Int, ancestors : Array[String]) -> WalkEntry {
+/// The `Metadata` of a walk entry (Go `fs.DirEntry.Info`, Rust walkdir
+/// `DirEntry::metadata`): of the link target when the walk followed a link
+/// to report `kind`, else of the entry itself (`lstat`). Free for what the
+/// walk already `stat`ed — the root and, with `follow_symlinks`, every
+/// directory and link; one `lstat` / `stat` for any other entry, made only
+/// when asked (`read_dir` lists names and kinds without a `stat` per entry).
+/// An entry removed after it was listed is `NotFound` (`ioerr::is_not_found`
+/// to skip it).
+pub fn entry_metadata(w : World, e : WalkEntry) -> Result[Metadata, ioerr::IoError] {
+  let _ = w
+  entry_metadata_impl(e)
+}
+
+fn entry_metadata_impl(e : WalkEntry) -> Result[Metadata, ioerr::IoError] {
+  match e.meta {
+    Some(m) => Ok(m)
+    None => stat_raw(e.path, e.followed).1
+  }
+}
+
+/// Visits `path` (already known to be `kind` without following links;
+/// `lmeta` its `lstat` when already taken): resolves symlinks when following,
+/// and arms descent for a directory.
+fn visit(
+  wk : Walker,
+  path : String,
+  name : String,
+  kind : FileKind,
+  depth : Int,
+  ancestors : Array[String],
+  lmeta : Option[Metadata],
+) -> WalkEntry {
   let mut k = kind
+  let mut meta = lmeta
+  let mut followed = false
   let mut id = ""
   let is_link = match kind {
     Symlink => true
@@ -165,6 +204,8 @@ fn visit(wk : Walker, path : String, name : String, kind : FileKind, depth : Int
       Ok(m) => {
         k = m.kind
         id = file_id(m)
+        meta = Some(m)
+        followed = is_link
       }
       Err(_) => ()
     }
@@ -177,7 +218,7 @@ fn visit(wk : Walker, path : String, name : String, kind : FileKind, depth : Int
       wk.pending_ancestors = if id == "" { ancestors } else { with_id(ancestors, id) }
     }
   }
-  WalkEntry::{ path, name, kind: k, depth }
+  WalkEntry::{ path, name, kind: k, depth, meta, followed }
 }
 
 fn walk_next_impl(wk : Walker) -> Result[Option[WalkEntry], ioerr::IoError] {
@@ -187,7 +228,7 @@ fn walk_next_impl(wk : Walker) -> Result[Option[WalkEntry], ioerr::IoError] {
     // when following, so a dangling root stays `Symlink`.
     let st = stat_raw(wk.root, false)
     match st.1 {
-      Ok(m) => return Ok(Some(visit(wk, wk.root, base_name(wk.root), m.kind, 0, [])))
+      Ok(m) => return Ok(Some(visit(wk, wk.root, base_name(wk.root), m.kind, 0, [], Some(m))))
       Err(e) => return Err(e)
     }
   }
@@ -214,7 +255,7 @@ fn walk_next_impl(wk : Walker) -> Result[Option[WalkEntry], ioerr::IoError] {
     }
     let de = fr.entries[fr.idx]
     fr.idx = fr.idx + 1
-    return Ok(Some(visit(wk, join(fr.dir, de.name), de.name, de.kind, fr.depth, fr.ancestors)))
+    return Ok(Some(visit(wk, join(fr.dir, de.name), de.name, de.kind, fr.depth, fr.ancestors, None)))
   }
   Ok(None)
 }

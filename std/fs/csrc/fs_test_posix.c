@@ -1,6 +1,9 @@
 /* std/fs test-only helpers (POSIX), linked only by `pionc test std/fs`
  * (`[link.test.<os>]`): `test` blocks have no `World`, so the fixtures the
  * built-ins would create (modes, sparse files) come from here. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -44,4 +47,67 @@ int32_t pion_fs_test_note(const char *line) {
     fprintf(stderr, "%s\n", line);
     fflush(stderr);
     return 0;
+}
+
+/* ---- copy_all: changing the tree between classification and open -------- */
+
+#include <fcntl.h>
+#include <string.h>
+
+extern void (*pion_fs_std_copy_hook)(int dirfd, const char *name);
+
+static char hook_outside_dir[4096];
+static char hook_outside_file[4096];
+static int hook_fired_dir, hook_fired_file, hook_fired_gone;
+
+/* Swaps `swap-dir` for a symlink to the outside directory, `swap-file` for a
+ * symlink to the outside file and deletes `gone`, each once, right after
+ * copy_all classified the entry and before it opens it. */
+static void copy_hook(int dirfd, const char *name) {
+    if (!hook_fired_dir && strcmp(name, "swap-dir") == 0) {
+        hook_fired_dir = 1;
+        (void)renameat(dirfd, "swap-dir", dirfd, "swap-dir.moved");
+        (void)symlinkat(hook_outside_dir, dirfd, "swap-dir");
+    } else if (!hook_fired_file && strcmp(name, "swap-file") == 0) {
+        hook_fired_file = 1;
+        (void)unlinkat(dirfd, "swap-file", 0);
+        (void)symlinkat(hook_outside_file, dirfd, "swap-file");
+    } else if (!hook_fired_gone && strcmp(name, "gone") == 0) {
+        hook_fired_gone = 1;
+        (void)unlinkat(dirfd, "gone", 0);
+    }
+}
+
+/* on != 0 installs the hook (outside dir / file targets), 0 removes it.
+ * Returns how many of the three swaps fired since the last install. */
+int32_t pion_fs_test_copy_hook(int32_t on, const char *outside_dir, const char *outside_file) {
+    int fired = hook_fired_dir + hook_fired_file + hook_fired_gone;
+    if (on) {
+        snprintf(hook_outside_dir, sizeof hook_outside_dir, "%s", outside_dir);
+        snprintf(hook_outside_file, sizeof hook_outside_file, "%s", outside_file);
+        hook_fired_dir = hook_fired_file = hook_fired_gone = 0;
+        pion_fs_std_copy_hook = copy_hook;
+    } else {
+        pion_fs_std_copy_hook = NULL;
+    }
+    return fired;
+}
+
+/* A FIFO at `path` (copy_all refuses special files). */
+int32_t pion_fs_test_mkfifo(const char *path) {
+    return mkfifo(path, 0600) == 0 ? 0 : -1;
+}
+
+/* Windows-only fixture. */
+int32_t pion_fs_test_make_junction(const char *target, const char *link) {
+    (void)target;
+    (void)link;
+    return -1;
+}
+
+/* The process umask (read without changing it for long: set and restore). */
+int32_t pion_fs_test_umask(void) {
+    mode_t m = umask(022);
+    umask(m);
+    return (int32_t)m;
 }
