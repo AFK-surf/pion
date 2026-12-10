@@ -451,6 +451,10 @@ expect "$(cat "$W/u.err")" '^error: unknown command or arguments: frobnicate' "u
 [ "$("$PIONC" run -- greet run)" = "Hello, run!" ] || fail "pionc run -- greet"
 expect "$("$PIONC" run -- --help)" '^usage: mytool' "pionc run -- --help"
 [ "$("$PIONC" run -- --version)" = "0.1.0" ] || fail "pionc run -- --version"
+# `version()` reads `let VERSION : String = pkg_version()`: bumping pion.toml is the only edit a release needs.
+sed 's/^version = "0.1.0"$/version = "0.2.0"/' pion.toml > pion.toml.new && mv pion.toml.new pion.toml
+[ "$("$PIONC" run -- --version)" = "0.2.0" ] || fail "cli --version follows pion.toml"
+sed 's/^version = "0.2.0"$/version = "0.1.0"/' pion.toml > pion.toml.new && mv pion.toml.new pion.toml
 [ "$("$PIONC" run -- greet --json)" = '{"greeting":"Hello, world!"}' ] || fail "pionc run -- greet --json"
 set +e
 "$PIONC" run -- frobnicate > /dev/null 2>&1

@@ -492,6 +492,9 @@ fi
 # never takes (Windows Job Objects here; POSIX in the Linux bootstrap job).
 bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
 bg_task_low p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
+# Compile-time builtins (include_str / include_bytes / pkg_version / build_define):
+# Windows path forms, device names, CRLF, blob objects and section GC on PE/COFF.
+bg_task embed "tests/e2e/embed_build_info/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"
 mkdir -p "$TMP_DIR/p120_tmp"
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
   bg_task_low p120 "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" env TMPDIR="$TMP_DIR/p120_tmp" PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \

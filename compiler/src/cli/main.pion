@@ -2624,6 +2624,7 @@ fn drv_cas_key_files(ek : String) -> Array[(String, String)] {
   out.push(("obj", ek + ".objs"))
   out.push(("obj", ek + ".osha"))
   out.push(("obj", ek + ".cmeta"))
+  out.push(("obj", ek + ".emb"))
   out.push(("rt", ek + ".a"))
   out.push(("bin", ek))
   out.push(("bin", "wasm_" + ek + ".wasm"))
@@ -6755,7 +6756,8 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
       drv_ends_with(name, ".deps") ||
       drv_ends_with(name, ".objs") ||
       drv_ends_with(name, ".osha") ||
-      drv_ends_with(name, ".cmeta")
+      drv_ends_with(name, ".cmeta") ||
+      drv_ends_with(name, ".emb")
   }
   if bucket == "usig" {
     return drv_ends_with(name, ".sig") ||
@@ -12772,6 +12774,9 @@ fn drv_load_workspace_dfs(
     no_io_enabled: mf.no_io_enabled,
     test_build_bin: mf.test_build_bin,
     target_rules: mf.target_rules,
+    pkg_version: Some(mf.version),
+    embed_defines: Map([]),
+    embed_inline: false,
   })
   Ok(canon_id)
 }
@@ -17042,6 +17047,8 @@ fn drv_compile_pkg_rc_sources(
 struct DrvWsBuilt {
   root_pkg_name : String
   root_checked : Option[CheckedPackage]
+  /// `root_checked`'s compile-time builtin resolution (`drv_tc`).
+  root_embed : EmbedResolved
   obj_paths : Array[String]
   syms_paths : Array[String]
   ssa_paths : Array[String]
@@ -20605,16 +20612,18 @@ fn drv_ensure_ws_imports_mode_ex(
           match stub_res {
             Ok(stub_txt) =>
               if stub_txt.length() > 0 {
-                let scr = check_source_files_with_imports_mapped_dep(
-                  unode.name,
-                  [unode.name + ".pionstub"],
-                  [stub_txt],
-                  u_imports,
-                  unode.dep_aliases,
-                  unode.deps,
-                  true,
-                  false,
-                )
+                let scr = drv_tc_types(fn() {
+                  check_source_files_with_imports_mapped_dep(
+                    unode.name,
+                    [unode.name + ".pionstub"],
+                    [stub_txt],
+                    u_imports,
+                    unode.dep_aliases,
+                    unode.deps,
+                    true,
+                    false,
+                  )
+                })
                 if scr.diagnostics.length() == 0 {
                   scr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, unode.dir))
                   scr.tc.pkg_cwd = pkg_cwd
@@ -20645,16 +20654,18 @@ fn drv_ensure_ws_imports_mode_ex(
                 }
               }
             }
-            let fcr = check_source_files_with_imports_mapped_dep(
-              unode.name,
-              unode.paths,
-              unode.sources,
-              u_imports,
-              unode.dep_aliases,
-              unode.deps,
-              true,
-              false,
-            )
+            let fcr = drv_tc_types(fn() {
+              check_source_files_with_imports_mapped_dep(
+                unode.name,
+                unode.paths,
+                unode.sources,
+                u_imports,
+                unode.dep_aliases,
+                unode.deps,
+                true,
+                false,
+              )
+            })
             match diag_out {
               Some(darr) => {
                 let mut di = 0
@@ -21046,6 +21057,9 @@ fn drv_ws_write_pkg_spec(
   keep_native_ssa : Bool,
   bad_chunks : Array[String],
   init_symbol~ : String = "",
+  embed_k0~ : String = "",
+  embed_key~ : String = "",
+  embed_pre~ : String = "",
 ) -> Result[Unit, String] {
   let pkg_indices : Array[Int] = []
   let deps_t = trans_dep_topo[pkg_topo_idx]
@@ -21127,6 +21141,33 @@ fn drv_ws_write_pkg_spec(
   sb.write_string("SSA_PATH\t")
   sb.write_string(drv_ws_spec_escape(ssa_path))
   sb.write_char('\n')
+  if embed_k0.length() > 0 {
+    // Compile-time builtins (`embed_drv.pion`) of the package compiled.
+    let enode = nodes[topo_order[pkg_topo_idx]]
+    sb.write_string("EMBED\t" + embed_k0 + "\t" + embed_key + "\t" + (if enode.embed_inline { "1" } else { "0" }) + "\n")
+    if embed_pre.length() > 0 {
+      // The `K0` redirect's resolution (`embed_res_pack`, hex): reused by
+      // the worker, which reads no embedded file again. (Known waste: it
+      // carries every blob's bytes, twice their size in hex, though the
+      // worker only references a non-inline blob's symbol and never reads
+      // them; leaving those bytes out would save that for large files.)
+      sb.write_string("EMBED_PRE\t" + embed_hex_encode(embed_pre) + "\n")
+    }
+    match enode.pkg_version {
+      Some(v) => sb.write_string("EMBED_VERSION\t" + drv_ws_spec_escape(v) + "\n")
+      None => ()
+    }
+    let dkeys = enode.embed_defines.keys()
+    drv_sort_strings(dkeys)
+    let mut dki = 0
+    while dki < dkeys.length() {
+      match enode.embed_defines.get(dkeys[dki]) {
+        Some(v) => sb.write_string("EMBED_DEFINE\t" + dkeys[dki] + "\t" + drv_ws_spec_escape(v) + "\n")
+        None => ()
+      }
+      dki = dki + 1
+    }
+  }
   if chunk_fp.length() > 0 {
     sb.write_string("CHUNK_CACHE_DIR\t")
     sb.write_string(drv_ws_spec_escape(chunk_cache_dir))
@@ -21368,6 +21409,12 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   let mut chunk_fp = ""
   let mut chunk_stage_dir = ""
   let mut keep_ssa = false
+  let mut embed_k0 = ""
+  let mut embed_key = ""
+  let mut embed_inline = false
+  let mut embed_version : Option[String] = None
+  let mut embed_pre = embed_resolved_empty()
+  let embed_defines : Map[String, String] = Map([])
   let bad_chunks : Map[String, Bool] = Map::new()
   let topo_dep_names : Array[String] = []
   let split_notes : Map[String, String] = Map([])
@@ -21432,6 +21479,19 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
         chunk_stage_dir = drv_ws_spec_unescape(parts[1])
       } else if tag == "KEEP_SSA" && parts.length() >= 2 {
         keep_ssa = parts[1] == "1"
+      } else if tag == "EMBED" && parts.length() >= 4 {
+        embed_k0 = parts[1]
+        embed_key = parts[2]
+        embed_inline = parts[3] == "1"
+      } else if tag == "EMBED_PRE" && parts.length() >= 2 {
+        embed_pre = match embed_hex_decode(parts[1]) {
+          Some(t) => embed_res_unpack(t)
+          None => embed_resolved_empty()
+        }
+      } else if tag == "EMBED_VERSION" && parts.length() >= 2 {
+        embed_version = Some(drv_ws_spec_unescape(parts[1]))
+      } else if tag == "EMBED_DEFINE" && parts.length() >= 3 {
+        embed_defines.set(parts[1], drv_ws_spec_unescape(parts[2]))
       } else if tag == "BAD_CHUNK" && parts.length() >= 2 {
         bad_chunks.set(parts[1], true)
       } else if tag == "TOPO_NAME" && parts.length() >= 2 {
@@ -21523,15 +21583,23 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     // without writing DIAG/ERR so parent falls back deterministically with full sources.
     return 86
   }
-  let cr = check_source_files_with_imports_mapped(
-    node.name,
-    node.paths,
-    node.sources,
-    k_imports,
-    node.dep_aliases,
-    node.deps,
-    true,
-    false,
+  let w_root = drv_normalize_path(drv_abs_path(world, node.dir))
+  let (cr, w_res) = drv_tc(
+    world,
+    Some(fn() { drv_embed_env(node.dir, w_root, embed_version, embed_defines, embed_inline) }),
+    Some(embed_pre),
+    fn() {
+      check_source_files_with_imports_mapped(
+        node.name,
+        node.paths,
+        node.sources,
+        k_imports,
+        node.dep_aliases,
+        node.deps,
+        true,
+        false,
+      )
+    },
   )
   if cr.diagnostics.length() > 0 {
     let _ = drv_ws_write_worker_result(
@@ -21552,6 +21620,32 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   }
   cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
   cr.tc.pkg_cwd = pkg_cwd
+  let mut embed_tbl = embed_table_empty()
+  if embed_k0.length() > 0 {
+    match drv_embed_compile(world, drv_resolve_cache_dir(world), embed_k0, embed_key, w_res) {
+      Err(e) => {
+        let _ = drv_ws_write_worker_result(world, result_path, "ERR\n" + e)
+        return 2
+      }
+      Ok((k, res)) => {
+        if res.diags.length() > 0 {
+          let _ = drv_ws_write_worker_result(
+            world,
+            result_path,
+            "DIAG\n" + check_result_to_json(drv_annotate_split_pkg_diags_with_notes(split_notes, res.diags)),
+          )
+          return 1
+        }
+        // First compilation since the sources changed: the artifacts belong
+        // under `K1`, which only the parent can re-point (it then dispatches
+        // the package again under `K1`; exit 87, no result).
+        if k != embed_key {
+          return 87
+        }
+        embed_tbl = res.table
+      }
+    }
+  }
   let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
   let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) {
     Ok(s) => s
@@ -21578,6 +21672,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       j2_mask,
       want_syms,
       init_symbol=if is_entry { init_symbol } else { "" },
+      embed=embed_tbl,
     )
     let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
     let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
@@ -21606,6 +21701,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
       want_syms,
       prof_sites=want_syms && no_inline_rc,
       init_symbol=if is_entry { init_symbol } else { "" },
+      embed=embed_tbl,
     )
     if want_syms && res.syms_sidecar.length() > 0 {
       let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
@@ -21630,7 +21726,17 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
   if parent_pid > 0L && c_cli_is_windows() == 0 && c_cli_getppid() != parent_pid {
     return 1
   }
-  if !drv_write_cas_text_atomic(world, sig_path, pionsig) {
+  let (w_sig_ok, w_stub_ok) = drv_publish_sig_stub(
+    world,
+    if embed_k0.length() > 0 { embed_k0 } else { embed_key },
+    embed_key,
+    cr.tc.embed_reqs.length() > 0,
+    sig_path,
+    pionsig,
+    stub_path,
+    Some(pionstub),
+  )
+  if !w_sig_ok {
     let _ = drv_ws_write_worker_result(
       world,
       result_path,
@@ -21638,7 +21744,7 @@ fn drv_run_ws_pkg_worker(world : World, args : Array[String]) -> Int {
     )
     return 2
   }
-  if !drv_write_cas_text_atomic(world, stub_path, pionstub) {
+  if !w_stub_ok {
     let _ = drv_ws_write_worker_result(
       world,
       result_path,
@@ -21859,6 +21965,8 @@ struct DrvWsQbeOverlap {
 
 ///|
 struct DrvWsDagOut {
+  /// Compile-time builtin resolution of each package (blob objects, Wasm data).
+  pkg_embed : Array[EmbedResolved]
   pkg_keys : Array[String]
   pkg_was_miss : Array[Bool]
   /// Missed only because a profiled build found the cached artifact without
@@ -21878,6 +21986,7 @@ struct DrvWsDagOut {
   pkg_stub_paths : Array[String]
   pkg_entry_sizes : Array[Int64]
   root_checked : Option[CheckedPackage]
+  root_embed : EmbedResolved
   sig_hashes : Map[String, String]
   stub_hashes : Map[String, String]
   sf_locks : Array[Int64]
@@ -22266,6 +22375,12 @@ fn drv_ws_run_dag_ex(
   let was_preexisting_hit : Array[Bool] = []
   let loaded_imported : Array[Option[ImportedPkg]] = []
   let pkg_keys : Array[String] = []
+  // Compile-time builtins (`embed_drv.pion`): each package's `K0`, the
+  // resolution its recorded requests (or its compilation) gave, and the `K0`
+  // primaries a key computation already found present.
+  let pkg_k0 : Array[String] = []
+  let pkg_embed : Array[EmbedResolved] = []
+  let k0_sig_present : Map[String, Bool] = Map([])
   let pkg_was_miss : Array[Bool] = []
   let pkg_syms_missing : Array[Bool] = []
   let pkg_obj_done : Array[Bool] = []
@@ -22293,6 +22408,8 @@ fn drv_ws_run_dag_ex(
     was_preexisting_hit.push(false)
     loaded_imported.push(None)
     pkg_keys.push("")
+    pkg_k0.push("")
+    pkg_embed.push(embed_resolved_empty())
     pkg_was_miss.push(false)
     pkg_syms_missing.push(false)
     pkg_obj_done.push(false)
@@ -22354,6 +22471,7 @@ fn drv_ws_run_dag_ex(
   }
 
   let mut root_checked : Option[CheckedPackage] = None
+  let root_embed_slot : Array[EmbedResolved] = [embed_resolved_empty()]
   let mut min_fail_idx = n
   let ready_miss : Array[Int] = []
   let mut stage_dir = ""
@@ -22656,7 +22774,7 @@ fn drv_ws_run_dag_ex(
       }
       qbe_target
     }
-    cas_compute_key(
+    let k0 = cas_compute_key(
       node.name,
       drv_cas_rel_paths(node),
       node.sources,
@@ -22665,6 +22783,23 @@ fn drv_ws_run_dag_ex(
       release,
       compiler_fp,
     )
+    pkg_k0[idx] = k0
+    // A package with compile-time builtin calls keeps every artifact under
+    // `K1` (`embed_drv.pion`): a signature under `K0` means it has none, and
+    // only a missing one looks for its recorded requests. (The hit check
+    // reads the same `stat` back from `k0_sig_present`.)
+    let k0_sig = cache_dir + "/sig/" + k0 + ".pionsig"
+    if drv_is_regular_file(k0_sig) {
+      k0_sig_present.set(k0_sig, true)
+      return k0
+    }
+    match drv_embed_redirect(world, cache_dir, k0, drv_embed_env_node(world, node), node.paths, pin=Some(pin)) {
+      Some((k1, res)) => {
+        pkg_embed[idx] = res
+        k1
+      }
+      None => k0
+    }
   }
 
   let unlock_dependents = fn(idx : Int) -> Unit {
@@ -22694,7 +22829,7 @@ fn drv_ws_run_dag_ex(
     stub_path : String,
   ) -> Bool {
     drv_is_nonempty_regular_file(world, primary_path) &&
-      drv_is_regular_file(sig_path) &&
+      (k0_sig_present.contains(sig_path) || drv_is_regular_file(sig_path)) &&
       drv_is_regular_file(stub_path) &&
       // When `PION_KEEP_NATIVE_SSA=1` is requested, a warm cache without the
       // package's persisted `.ssa` must re-emit it once.
@@ -22797,16 +22932,18 @@ fn drv_ws_run_dag_ex(
           None,
           None,
         )
-        let cr = check_source_files_with_imports_mapped(
-          node.name,
-          node.paths,
-          node.sources,
-          k_imports,
-          node.dep_aliases,
-          node.deps,
-          true,
-          false,
-        )
+        let (cr, r_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+          check_source_files_with_imports_mapped(
+            node.name,
+            node.paths,
+            node.sources,
+            k_imports,
+            node.dep_aliases,
+            node.deps,
+            true,
+            false,
+          )
+        })
         if cr.diagnostics.length() > 0 {
           if idx < min_fail_idx {
             min_fail_idx = idx
@@ -22815,6 +22952,7 @@ fn drv_ws_run_dag_ex(
         } else {
           cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
           cr.tc.pkg_cwd = pkg_cwd
+          root_embed_slot[0] = r_res
           root_checked = Some(cr)
           unlock_dependents(idx)
         }
@@ -22826,6 +22964,13 @@ fn drv_ws_run_dag_ex(
         let k_val = compute_pkg_key(idx)
         pkg_keys[idx] = k_val
         k_val
+      }
+      if pkg_embed[idx].diags.length() > 0 {
+        if idx < min_fail_idx {
+          min_fail_idx = idx
+        }
+        fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, pkg_embed[idx].diags))
+        continue
       }
       drv_cas_pin_add(pin, key)
       let obj_path = cache_dir + "/obj/" + key + ".o"
@@ -22905,7 +23050,7 @@ fn drv_ws_run_dag_ex(
           }
         }
         if !is_wasm && allow_split &&
-          drv_is_regular_file(sig_path) &&
+          (k0_sig_present.contains(sig_path) || drv_is_regular_file(sig_path)) &&
           drv_is_regular_file(stub_path) &&
           (!keep_native_ssa || drv_is_nonempty_regular_file(world, ssa_path)) {
           match drv_read_unit_manifest(world, cache_dir, key) {
@@ -23107,16 +23252,29 @@ fn drv_ws_run_dag_ex(
     }
   }
 
+  // Re-points package `idx` at key `k` (its `K1`, `embed_drv.pion`).
+  let point_pkg_at = fn(idx : Int, k : String) -> Unit {
+    pkg_keys[idx] = k
+    drv_cas_pin_add(pin, k)
+    pkg_obj_paths[idx] = cache_dir + "/obj/" + k + ".o"
+    pkg_ssa_paths[idx] = if is_wasm || keep_native_ssa {
+      cache_dir + "/ssa/" + k + ".ssa"
+    } else {
+      drv_temp_ssa_path(cache_dir, ssa_stage_dir, k, ssa_tmp_tag, idx)
+    }
+    pkg_sig_paths[idx] = cache_dir + "/sig/" + k + ".pionsig"
+  }
+
   let compile_in_proc = fn(idx : Int) -> Unit {
     if idx >= min_fail_idx {
       return
     }
     let node = nodes[topo_order[idx]]
     let is_entry = !is_lib_only && idx == n - 1
-    let key = pkg_keys[idx]
-    let ssa_path = pkg_ssa_paths[idx]
-    let sig_path = pkg_sig_paths[idx]
-    let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+    let mut key = pkg_keys[idx]
+    let mut ssa_path = pkg_ssa_paths[idx]
+    let mut sig_path = pkg_sig_paths[idx]
+    let mut stub_path = cache_dir + "/sig/" + key + ".pionstub"
     let k_imports = drv_ensure_ws_imports_mode_ex(
       world,
       nodes,
@@ -23131,16 +23289,18 @@ fn drv_ws_run_dag_ex(
       None,
       None,
     )
-    let cr = check_source_files_with_imports_mapped(
-      node.name,
-      node.paths,
-      node.sources,
-      k_imports,
-      node.dep_aliases,
-      node.deps,
-      true,
-      false,
-    )
+    let (cr, c_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(pkg_embed[idx]), fn() {
+      check_source_files_with_imports_mapped(
+        node.name,
+        node.paths,
+        node.sources,
+        k_imports,
+        node.dep_aliases,
+        node.deps,
+        true,
+        false,
+      )
+    })
     if cr.diagnostics.length() > 0 {
       release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
@@ -23164,6 +23324,35 @@ fn drv_ws_run_dag_ex(
     }
     cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
     cr.tc.pkg_cwd = pkg_cwd
+    match drv_embed_compile(world, cache_dir, pkg_k0[idx], key, c_res, pin=Some(pin)) {
+      Err(e) => {
+        release_pkg_sf_lock(idx)
+        if idx < min_fail_idx {
+          min_fail_idx = idx
+        }
+        fail_diag[idx] = e
+        return
+      }
+      Ok((k, res)) => {
+        if res.diags.length() > 0 {
+          release_pkg_sf_lock(idx)
+          if idx < min_fail_idx {
+            min_fail_idx = idx
+          }
+          fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags))
+          return
+        }
+        pkg_embed[idx] = res
+        // First compilation since the sources changed: the artifacts go under `K1`.
+        if k != key {
+          point_pkg_at(idx, k)
+          key = k
+          ssa_path = pkg_ssa_paths[idx]
+          sig_path = pkg_sig_paths[idx]
+          stub_path = cache_dir + "/sig/" + k + ".pionstub"
+        }
+      }
+    }
     let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
     sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
     let pionstub = match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) {
@@ -23197,6 +23386,7 @@ fn drv_ws_run_dag_ex(
         j2_mask,
         emit_syms,
         init_symbol=if is_entry { init_symbol } else { "" },
+        embed=pkg_embed[idx].table,
       )
       let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
       let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
@@ -23224,6 +23414,7 @@ fn drv_ws_run_dag_ex(
         emit_syms,
         prof_sites=emit_syms && no_inline_rc,
         init_symbol=if is_entry { init_symbol } else { "" },
+        embed=pkg_embed[idx].table,
       )
       if emit_syms && res.syms_sidecar.length() > 0 {
         let _ = drv_write_cas_text_atomic(world, cache_dir + "/ssa/" + key + ".syms", res.syms_sidecar)
@@ -23273,7 +23464,8 @@ fn drv_ws_run_dag_ex(
         m_irc_lines = m_irc_lines + pass_m[1]
       }
     }
-    if !drv_write_cas_text_atomic(world, sig_path, pionsig) {
+    let (p_sig_ok, p_stub_ok) = drv_publish_sig_stub(world, pkg_k0[idx], key, cr.tc.embed_reqs.length() > 0, sig_path, pionsig, stub_path, Some(pionstub))
+    if !p_sig_ok {
       release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
@@ -23281,7 +23473,7 @@ fn drv_ws_run_dag_ex(
       fail_diag[idx] = "failed to write CAS sig: " + sig_path
       return
     }
-    if !drv_write_cas_text_atomic(world, stub_path, pionstub) {
+    if !p_stub_ok {
       release_pkg_sf_lock(idx)
       if idx < min_fail_idx {
         min_fail_idx = idx
@@ -23610,6 +23802,35 @@ fn drv_ws_run_dag_ex(
       return true
     }
     let res_path = stage_dir + "/res_" + idx.to_string() + ".txt"
+    if rc == 87 {
+      // The worker recorded the package's compile-time builtin requests
+      // (`embed_drv.pion`): look it up again under its `K1`. The `K0`
+      // single-flight lock is released: nothing is published under `K0`.
+      release_pkg_sf_lock(idx)
+      let enode = nodes[topo_order[idx]]
+      match drv_embed_redirect(world, cache_dir, pkg_k0[idx], drv_embed_env_node(world, enode), enode.paths, pin=Some(pin)) {
+        // A failed resolution never crosses to a worker: the package fails here.
+        Some((_, res)) if res.diags.length() > 0 => {
+          if idx < min_fail_idx {
+            min_fail_idx = idx
+          }
+          fail_diag[idx] = check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags))
+          return true
+        }
+        Some((k1, res)) if k1 != pkg_keys[idx] => {
+          pkg_embed[idx] = res
+          point_pkg_at(idx, k1)
+        }
+        _ => {
+          can_spawn = false
+          note_worker_degrade("worker_rc_87")
+        }
+      }
+      if idx < min_fail_idx {
+        drv_ws_insert_sorted(ready_miss, idx)
+      }
+      return true
+    }
     if rc == 86 {
       // Image identity mismatch or watch_parent failure: degrade deterministically to serial.
       can_spawn = false
@@ -24361,6 +24582,9 @@ fn drv_ws_run_dag_ex(
         keep_native_ssa,
         dag_bad_chunks.keys(),
         init_symbol=if is_entry { init_symbol } else { "" },
+        embed_k0=pkg_k0[idx],
+        embed_key=key,
+        embed_pre=if pkg_embed[idx].reqs_text.length() > 0 { embed_res_pack(pkg_embed[idx]) } else { "" },
       ) {
         Err(_) => {
           can_spawn = false
@@ -24592,6 +24816,7 @@ fn drv_ws_run_dag_ex(
     }
   }
   Ok(DrvWsDagOut::{
+    pkg_embed: pkg_embed,
     pkg_keys: pkg_keys,
     pkg_was_miss: pkg_was_miss,
     pkg_syms_missing: pkg_syms_missing,
@@ -24609,6 +24834,7 @@ fn drv_ws_run_dag_ex(
     pkg_stub_paths: stub_paths,
     pkg_entry_sizes: pkg_entry_sizes,
     root_checked: root_checked,
+    root_embed: root_embed_slot[0],
     sig_hashes: sig_hashes,
     stub_hashes: stub_hashes,
     sf_locks: rem_sf_locks,
@@ -24641,6 +24867,8 @@ fn drv_build_workspace_objects_entry(
   will_link~ : Bool = true,
   force_keep_ssa~ : Bool = false,
   skip_link_inputs~ : Bool = false,
+  defines~ : Map[String, String] = Map([]),
+  embed_inline~ : Bool = false,
 ) -> Result[DrvWsBuilt, String] {
   let ws = match drv_load_workspace_opts_target(
     world,
@@ -24653,6 +24881,7 @@ fn drv_build_workspace_objects_entry(
     Err(e) => return Err(e)
     Ok(v) => v
   }
+  drv_embed_set_nodes(ws.nodes, defines, embed_inline)
   drv_build_nodes_objects_entry(
     world,
     ws.nodes,
@@ -25311,7 +25540,10 @@ fn drv_strict_stub_typecheck(tc : TypeChecker, stub : String) -> Result[String, 
       None => tgs.push("")
     }
   }
-  let scr = check_source_files_with_imports_mapped_dep(tc.pkg_name, [tc.pkg_name + ".pionstub"], [stub], imps, als, tgs, true, false)
+  // A stub writes a compile-time builtin's `let` as `= panic()`: nothing to resolve.
+  let scr = drv_tc_types(fn() {
+    check_source_files_with_imports_mapped_dep(tc.pkg_name, [tc.pkg_name + ".pionstub"], [stub], imps, als, tgs, true, false)
+  })
   if scr.diagnostics.length() == 0 {
     return Ok(stub)
   }
@@ -25330,6 +25562,21 @@ fn drv_strict_stub_typecheck(tc : TypeChecker, stub : String) -> Result[String, 
     ": " +
     d.message,
   )
+}
+
+///|
+/// Diagnostics of a failed stub emission or embed resolution.
+fn drv_stub_err_diags(pkg_name : String, msg : String) -> Array[Diagnostic] {
+  [drv_stub_err_diag(pkg_name, msg)]
+}
+
+///|
+fn drv_push_diags(into : Array[Diagnostic], ds : Array[Diagnostic]) -> Unit {
+  let mut i = 0
+  while i < ds.length() {
+    into.push(ds[i])
+    i = i + 1
+  }
 }
 
 ///|
@@ -25749,6 +25996,20 @@ fn drv_build_nodes_objects_entry(
     }
     k = k + 1
   }
+  // Data objects of the packages' compile-time blobs (`embed_drv.pion`).
+  if !skip_link_inputs {
+    match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, dag.pkg_embed, pin, obj_paths) {
+      Err(e) => return Err(e)
+      Ok(all) => {
+        obj_paths.clear()
+        let mut bi = 0
+        while bi < all.length() {
+          obj_paths.push(all[bi])
+          bi = bi + 1
+        }
+      }
+    }
+  }
 
   let root_pkg_name = nodes[topo.order[n - 1]].name
   // Collect `[link]` / `[link.<os>]` options and compile `c_sources` in topo order (deps first).
@@ -25872,6 +26133,7 @@ fn drv_build_nodes_objects_entry(
   Ok(DrvWsBuilt::{
     root_pkg_name: root_pkg_name,
     root_checked: root_checked,
+    root_embed: dag.root_embed,
     obj_paths: obj_paths,
     syms_paths: syms_paths,
     ssa_paths: ssa_paths,
@@ -26469,6 +26731,7 @@ fn drv_build_wasm_targets_ex(
   inline_loaded : Option[DrvLoaded],
   diag~ : Option[DrvCompileDiag] = None,
   init_symbol~ : String = "",
+  defines~ : Map[String, String] = Map([]),
 ) -> Result[String, String] {
   let effective_entry = if entry_symbol.length() > 0 { entry_symbol } else { "main" }
   let effective_wasm_names = wasm_names || prof_mask != 0
@@ -26511,6 +26774,7 @@ fn drv_build_wasm_targets_ex(
           Ok(v) => v
         }
         let nodes = ws.nodes
+        drv_embed_set_nodes(nodes, defines, emit_ssa_path != "")
         if web_rt_dst.length() > 0 {
           let mut ci = 0
           while ci < nodes.length() {
@@ -26765,6 +27029,13 @@ fn drv_build_wasm_targets_ex(
           merged_wasm_syms = msb.to_string()
         }
         let par_hooks = drv_wasm_par_hooks(world, jobs)
+        // Compile-time blobs of every package (`embed_drv.pion`).
+        let ws_blobs : Map[String, String] = Map([])
+        let mut wbi = 0
+        while wbi < dag.pkg_embed.length() {
+          drv_embed_wasm_blobs(dag.pkg_embed[wbi], ws_blobs)
+          wbi = wbi + 1
+        }
         let t_stage : Array[Int64] = [if trace_time || diag is Some(_) { clock_monotonic_us() / 1000L } else { 0L }]
         let wasm_res = if trace_time || diag is Some(_) {
           emit_wasm_from_ssa_units_prof_flags_checked_par(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(label : String) -> Unit {
@@ -26773,9 +27044,9 @@ fn drv_build_wasm_targets_ex(
             if trace_time { io_eprintln(world, "[wasm-time] " + label + "=" + duration.to_string() + "ms") }
             if diag is Some(d) { drv_diag_wasm_stage(d, label, duration) }
             t_stage[0] = now
-          }, par_hooks)
+          }, par_hooks, embed_blobs=ws_blobs)
         } else {
-          emit_wasm_from_ssa_units_prof_flags_checked_par(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }, par_hooks)
+          emit_wasm_from_ssa_units_prof_flags_checked_par(emit_ssas, effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }, par_hooks, embed_blobs=ws_blobs)
         }
         let mut wasm_bytes = match wasm_res {
           Ok(b) => b
@@ -26925,6 +27196,7 @@ fn drv_build_wasm_targets_ex(
     }
   }
   let mut compiled_syms = ""
+  let single_blobs : Map[String, String] = Map([])
   if !handled_ws {
     let loaded = match inline_loaded {
       Some(v) => v
@@ -26941,23 +27213,42 @@ fn drv_build_wasm_targets_ex(
       }
     }
     pkg_name = loaded.pkg_name
-    let compiled = match cli_compile_qbe_entry_opts(
-      loaded.pkg_name,
-      loaded.paths,
-      loaded.sources,
-      release,
-      true,
-      effective_entry,
-      no_main,
-      drv_j2_disable_mask(world),
-      emit_syms=prof_mask != 0,
-      on_phase=drv_diag_frontend(world, diag),
-      init_symbol=init_symbol,
-    ) {
+    // Compile-time builtins (`embed_drv.pion`): a single Wasm32 module is not
+    // cached by package, so the values are only resolved.
+    let w_res_slot : Array[EmbedResolved] = []
+    let w_embed = fn(tc : TypeChecker, type_diags : Array[Diagnostic]) -> Result[EmbedTable, String] {
+      // (`cli_compile_qbe_entry_opts` type-checks inside the core: its
+      // requests are resolved here, once, type errors or not.)
+      let r = drv_embed_resolve_once(world, drv_embed_env_manifestless(world, targets, inline_loaded is Some(_), defines, emit_ssa_path != ""), None, tc.embed_reqs)
+      if r.diags.length() > 0 || type_diags.length() > 0 {
+        return Err(check_result_to_json(drv_embed_merge_diags(type_diags, r.diags)))
+      }
+      w_res_slot.push(r)
+      Ok(r.table)
+    }
+    let compiled = match drv_tc_entry(fn() {
+      cli_compile_qbe_entry_opts(
+        loaded.pkg_name,
+        loaded.paths,
+        loaded.sources,
+        release,
+        true,
+        effective_entry,
+        no_main,
+        drv_j2_disable_mask(world),
+        emit_syms=prof_mask != 0,
+        on_phase=drv_diag_frontend(world, diag),
+        init_symbol=init_symbol,
+        embed=Some(w_embed),
+      )
+    }) {
       Err(diag_json) => return Err(diag_json)
       Ok(c) => c
     }
     compiled_syms = compiled.syms_sidecar
+    if w_res_slot.length() > 0 {
+      drv_embed_wasm_blobs(w_res_slot[0], single_blobs)
+    }
     let clean_started = drv_diag_now(world, diag)
     all_ssa = cleanup_wasm32_rc_ssa_opts(compiled.ssa, drv_j2_disable_mask(world))
     drv_diag_phase(world, diag, "inline_rc", clean_started)
@@ -26980,9 +27271,9 @@ fn drv_build_wasm_targets_ex(
       if trace_time { io_eprintln(world, "[wasm-time] " + label + "=" + duration.to_string() + "ms") }
       if diag is Some(d) { drv_diag_wasm_stage(d, label, duration) }
       sf_t_stage[0] = now
-    }, sf_par_hooks)
+    }, sf_par_hooks, embed_blobs=single_blobs)
   } else {
-    emit_wasm_from_ssa_units_prof_flags_checked_par([all_ssa], effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }, sf_par_hooks)
+    emit_wasm_from_ssa_units_prof_flags_checked_par([all_ssa], effective_wasm_names, prof_mask, wasm_flags, fn(_s : String) -> Unit { () }, sf_par_hooks, embed_blobs=single_blobs)
   }
   let wasm_bytes = match sf_wasm_res {
     Ok(b) => b
@@ -28700,6 +28991,7 @@ fn drv_build_targets(
   prof_mask : Int,
   diag~ : Option[DrvCompileDiag] = None,
   init_symbol~ : String = "",
+  defines~ : Map[String, String] = Map([]),
 ) -> Result[String, String] {
   drv_build_targets_with_pin(
     world,
@@ -28727,6 +29019,7 @@ fn drv_build_targets(
     None,
     diag=diag,
     init_symbol=init_symbol,
+    defines=defines,
   )
 }
 
@@ -28757,6 +29050,7 @@ fn drv_build_targets_with_pin(
   inline_loaded : Option[DrvLoaded],
   diag~ : Option[DrvCompileDiag] = None,
   init_symbol~ : String = "",
+  defines~ : Map[String, String] = Map([]),
 ) -> Result[String, String] {
   if drv_target_is_wasm(picked_target) {
     return drv_build_wasm_targets_ex(
@@ -28778,6 +29072,7 @@ fn drv_build_targets_with_pin(
       inline_loaded,
       diag=diag,
       init_symbol=init_symbol,
+      defines=defines,
     )
   }
   if prof_mask != 0 {
@@ -28833,6 +29128,8 @@ fn drv_build_targets_with_pin(
           will_link=emit_obj_path == "" && emit_staticlib_path == "" && !only_text_emit,
           force_keep_ssa=emit_ssa_path != "" || emit_asm_path != "",
           skip_link_inputs=only_text_emit,
+          defines=defines,
+          embed_inline=emit_ssa_path != "" || emit_asm_path != "" || emit_obj_path != "" || emit_staticlib_path != "" || emit_cdylib_path != "",
         ) {
           Err(e) => {
             drv_cas_pin_close(world, pin)
@@ -29056,6 +29353,16 @@ fn drv_build_targets_with_pin(
   let pkg_name = loaded.pkg_name
   let paths = loaded.paths
   let sources = loaded.sources
+  // Built only when a key misses or a package compiles (never a `stat` on a hit).
+  let embed_env_of = fn() -> DrvEmbedEnv {
+    drv_embed_env_manifestless(
+      world,
+      targets,
+      inline_loaded is Some(_),
+      defines,
+      emit_ssa_path != "" || emit_asm_path != "" || emit_obj_path != "" || emit_staticlib_path != "" || emit_cdylib_path != "",
+    )
+  }
 
   let cache_dir = drv_resolve_cache_dir(world)
   let diag_cold = diag is Some(_) && !fs_is_dir(world, cache_dir + "/obj")
@@ -29288,7 +29595,7 @@ fn drv_build_targets_with_pin(
       }
       drv_diag_phase(world, diag, "sig", sig_started)
       if summary.const_has_cycle || summary.const_has_ambiguous_method {
-        let prep = match cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) {
+        let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
           Err(diag_json) => return Err(diag_json)
           Ok(p) => p
         }
@@ -29306,7 +29613,7 @@ fn drv_build_targets_with_pin(
         unit_fn_effects = summary.unit_fn_effects
       }
     } else {
-      let prep = match cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) {
+      let prep = match drv_tc_units(fn() { cli_prepare_qbe_units(pkg_name, paths, sources, on_phase=drv_diag_frontend(world, diag)) }) {
         Err(diag_json) => return Err(diag_json)
         Ok(p) => p
       }
@@ -29352,6 +29659,9 @@ fn drv_build_targets_with_pin(
       unit_sigs_hash
     }
     let unit_keys : Array[String] = []
+    // Per unit: its `K0` and its compile-time builtin resolution (`embed_drv.pion`).
+    let unit_k0s : Array[String] = []
+    let unit_embed : Array[EmbedResolved] = []
     // Per unit: its chunk objects and chunk keys in link order (`drv_stage_unit_chunks`).
     let unit_objs : Array[Array[String]] = []
     let unit_chunk_keys : Array[Array[String]] = []
@@ -29377,7 +29687,7 @@ fn drv_build_targets_with_pin(
     ui = 0
     while ui < n_units {
       let u_sigs_hash = if ui == 0 { unit0_sigs_hash } else { unit_sigs_hash }
-      let ukey = cas_compute_unit_key(
+      let k0u = cas_compute_unit_key(
         pkg_name,
         ui,
         paths[ui],
@@ -29387,6 +29697,26 @@ fn drv_build_targets_with_pin(
         release,
         compiler_fp,
       )
+      // A unit with compile-time builtin calls keeps its artifacts under `K1`
+      // (`embed_drv.pion`); only a `K0` miss looks for its request list.
+      let mut ukey = k0u
+      let mut man_opt = drv_read_unit_manifest(world, cache_dir, k0u)
+      unit_embed.push(embed_resolved_empty())
+      if man_opt is None {
+        match drv_embed_redirect(world, cache_dir, k0u, embed_env_of(), paths, pin=Some(pin)) {
+          Some((k1, res)) => {
+            if res.diags.length() > 0 {
+              drv_cas_pin_close(world, pin)
+              return Err(check_result_to_json(res.diags))
+            }
+            ukey = k1
+            unit_embed[ui] = res
+            man_opt = drv_read_unit_manifest(world, cache_dir, k1)
+          }
+          None => ()
+        }
+      }
+      unit_k0s.push(k0u)
       unit_keys.push(ukey)
       pkg_key_sb.write_string(":")
       pkg_key_sb.write_string(ukey)
@@ -29395,7 +29725,7 @@ fn drv_build_targets_with_pin(
       is_miss.push(true)
       unit_syms_missing.push(false)
       // Action cache: the unit manifest lists its chunk objects (link order).
-      match drv_read_unit_manifest(world, cache_dir, ukey) {
+      match man_opt {
         Some(man) => {
           let ckeys = man.keys
           let keys : Array[String] = [ukey]
@@ -29543,7 +29873,7 @@ fn drv_build_targets_with_pin(
       }
       None => ()
     }
-    let pkg_key = sha256_hex(pkg_key_sb.to_string())
+    let mut pkg_key = sha256_hex(pkg_key_sb.to_string())
     let unit_ssa_stage = if miss_indices.length() == 0 || (keep_unit_ssa && !(direct_obj && has_main)) {
       WsStageHandle::{ dir: "", lock_fd: -1L }
     } else {
@@ -29588,7 +29918,7 @@ fn drv_build_targets_with_pin(
         usi = usi + 1
       }
     }
-    let pkg_link_key = if prof_mask != 0 {
+    let mut pkg_link_key = if prof_mask != 0 {
       pkg_key + "|prof:" + prof_mask.to_string()
     } else {
       pkg_key
@@ -29650,6 +29980,13 @@ fn drv_build_targets_with_pin(
           hc = hc + 1
         }
         hu = hu + 1
+      }
+      let hit_objs = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, unit_embed, pin, hit_objs) {
+        Ok(v) => v
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return Err(e)
+        }
       }
       let early_pkg_link_key = if prof_mask != 0 {
         pkg_link_key
@@ -29751,15 +30088,17 @@ fn drv_build_targets_with_pin(
           }
           drv_diag_phase(world, diag, "parse", selective_parse_started)
           let check_started = drv_diag_now(world, diag)
-          let sel = match cli_prepare_qbe_units_selective(
-            pkg_name,
-            files,
-            check_file,
-            sigs_hash,
-            const_units,
-            const_init_order,
-            unit_fn_effects,
-          ) {
+          let sel = match drv_tc_units(fn() {
+            cli_prepare_qbe_units_selective(
+              pkg_name,
+              files,
+              check_file,
+              sigs_hash,
+              const_units,
+              const_init_order,
+              unit_fn_effects,
+            )
+          }) {
             Err(diag_json) => return Err(diag_json)
             Ok(p) => p
           }
@@ -29822,6 +30161,57 @@ fn drv_build_targets_with_pin(
           }
           None => ()
         }
+      }
+      // Compile-time builtins of the missed units: resolved now, recorded under
+      // each unit's `K0`; a unit compiled for the first time since its source
+      // changed moves to its `K1` here.
+      let mut keys_moved = false
+      let mut emi = 0
+      while emi < miss_indices.length() {
+        let idx = miss_indices[emi]
+        match drv_embed_compile(world, cache_dir, unit_k0s[idx], unit_keys[idx], drv_embed_resolve_once(world, embed_env_of(), Some(unit_embed[idx]), drv_embed_reqs_of_file(prep.tc.embed_reqs, paths[idx])), pin=Some(pin)) {
+          Err(e) => {
+            cleanup_unit_ssas()
+            drv_cas_pin_close(world, pin)
+            return Err(e)
+          }
+          Ok((k, res)) => {
+            if res.diags.length() > 0 {
+              cleanup_unit_ssas()
+              drv_cas_pin_close(world, pin)
+              return Err(check_result_to_json(res.diags))
+            }
+            unit_embed[idx] = res
+            if res.reqs_text.length() > 0 {
+              prep.embed_units.set(idx, res.table)
+            }
+            if k != unit_keys[idx] {
+              unit_keys[idx] = k
+              unit_ssa_paths[idx] = if keep_unit_ssa {
+                cache_dir + "/ssa/" + k + ".ssa"
+              } else {
+                drv_temp_ssa_path(cache_dir, unit_ssa_stage.dir, k, unit_ssa_tag, idx)
+              }
+              if idx < unit_syms_paths.length() {
+                unit_syms_paths[idx] = cache_dir + "/ssa/" + k + ".syms"
+              }
+              drv_cas_pin_add(pin, k)
+              keys_moved = true
+            }
+          }
+        }
+        emi = emi + 1
+      }
+      if keys_moved {
+        let rk = StringBuilder()
+        rk.write_string(compiler_fp + ":" + unit0_sigs_hash)
+        let mut rki = 0
+        while rki < unit_keys.length() {
+          rk.write_string(":" + unit_keys[rki])
+          rki = rki + 1
+        }
+        pkg_key = sha256_hex(rk.to_string())
+        pkg_link_key = if prof_mask != 0 { pkg_key + "|prof:" + prof_mask.to_string() } else { pkg_key }
       }
 
       if direct_obj && jobs > 1 && miss_indices.length() > 0 {
@@ -30523,7 +30913,14 @@ fn drv_build_targets_with_pin(
       }
     }
 
-    let unit_objs_link = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, obj_paths) {
+    let unit_objs_embed = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, unit_embed, pin, obj_paths) {
+      Ok(v) => v
+      Err(e) => {
+        drv_cas_pin_close(world, pin)
+        return Err(e)
+      }
+    }
+    let unit_objs_link = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, unit_objs_embed) {
       Err(e) => {
         drv_cas_pin_close(world, pin)
         return Err(e)
@@ -30574,7 +30971,7 @@ fn drv_build_targets_with_pin(
   if no_inline_rc {
     single_upstream.push("__pion_no_inline_rc__:1")
   }
-  let key = cas_compute_key(
+  let k0 = cas_compute_key(
     pkg_name,
     paths,
     sources,
@@ -30583,14 +30980,59 @@ fn drv_build_targets_with_pin(
     release,
     compiler_fp,
   )
-  let sig_path = cache_dir + "/sig/" + key + ".pionsig"
-  let ssa_path = cache_dir + "/ssa/" + key + ".ssa"
-  let syms_path = cache_dir + "/ssa/" + key + ".syms"
-  let obj_path = cache_dir + "/obj/" + key + ".o"
-  let single_link_key = if prof_mask != 0 {
+  // A package with compile-time builtin calls keeps its artifacts under `K1`
+  // (`embed_drv.pion`); only a `K0` miss looks for its request list.
+  // Every artifact of a package with calls is under `K1`: a signature under
+  // `K0` means none (the hit check below reads this `stat` back).
+  let k0_sig_present = drv_is_regular_file(cache_dir + "/sig/" + k0 + ".pionsig")
+  let mut embed_res = embed_resolved_empty()
+  let mut key = k0
+  if !k0_sig_present {
+    match drv_embed_redirect(world, cache_dir, k0, embed_env_of(), paths, pin=Some(pin)) {
+      Some((k1, res)) => {
+        if res.diags.length() > 0 {
+          drv_cas_pin_close(world, pin)
+          return Err(check_result_to_json(res.diags))
+        }
+        key = k1
+        embed_res = res
+      }
+      None => ()
+    }
+  }
+  let mut sig_path = cache_dir + "/sig/" + key + ".pionsig"
+  let mut ssa_path = cache_dir + "/ssa/" + key + ".ssa"
+  let mut syms_path = cache_dir + "/ssa/" + key + ".syms"
+  let mut obj_path = cache_dir + "/obj/" + key + ".o"
+  let mut single_link_key = if prof_mask != 0 {
     key + "|prof:" + prof_mask.to_string()
   } else {
     key
+  }
+  let embed_key_slot : Array[String] = [key]
+  let embed_res_slot : Array[EmbedResolved] = []
+  let embed_apply = fn(e_res : EmbedResolved) -> Result[EmbedTable, String] {
+    match drv_embed_compile(world, cache_dir, k0, embed_key_slot[0], e_res, pin=Some(pin)) {
+      Err(e) => Err(e)
+      Ok((k, res)) => {
+        if res.diags.length() > 0 {
+          return Err(check_result_to_json(res.diags))
+        }
+        embed_key_slot[0] = k
+        embed_res_slot.push(res)
+        Ok(res.table)
+      }
+    }
+  }
+  // (`cli_compile_qbe_entry_opts` type-checks inside the core: its requests
+  // are resolved here, once, reusing the `K0` redirect's resolution.)
+  let embed_hook = fn(tc : TypeChecker, type_diags : Array[Diagnostic]) -> Result[EmbedTable, String] {
+    let r = drv_embed_resolve_once(world, embed_env_of(), Some(embed_res), tc.embed_reqs)
+    if type_diags.length() > 0 {
+      // Type errors: report them with the resolution's own, compile nothing.
+      return Err(check_result_to_json(drv_embed_merge_diags(type_diags, r.diags)))
+    }
+    embed_apply(r)
   }
 
   let keep_single_ssa = drv_keep_native_ssa(world) || emit_ssa_path != "" || emit_asm_path != ""
@@ -30604,7 +31046,7 @@ fn drv_build_targets_with_pin(
   let mut active_obj_path = obj_path
   let cache_hit = drv_is_nonempty_regular_file(world, obj_path) &&
   (!keep_single_ssa || drv_is_nonempty_regular_file(world, ssa_path)) &&
-    drv_is_regular_file(sig_path) &&
+    (if key == k0 { k0_sig_present } else { drv_is_regular_file(sig_path) }) &&
   (if keep_single_ssa {
     drv_cas_pin_and_verify(world, cache_dir, pin, [key], [obj_path, ssa_path])
   } else {
@@ -30726,10 +31168,17 @@ fn drv_build_targets_with_pin(
           Ok(p) => p
         }
       }
+      let hit_objs = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, [embed_res], pin, [obj_path]) {
+        Ok(v) => v
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return Err(e)
+        }
+      }
       let early_single_link_key = if prof_mask != 0 {
         single_link_key
       } else {
-        drv_link_content_key(world, cache_dir, single_link_key, [obj_path], single_file_hash_memo, pin)
+        drv_link_content_key(world, cache_dir, single_link_key, hit_objs, single_file_hash_memo, pin)
       }
       match
         drv_try_hit_native_bin(
@@ -30769,7 +31218,7 @@ fn drv_build_targets_with_pin(
     let mut compiled_ssa = ""
     let mut compiled_has_main = false
     if emit_syms {
-      let checked = check_source_files_full(pkg_name, paths, sources)
+      let (checked, s_res) = drv_tc(world, Some(embed_env_of), Some(embed_res), fn() { check_source_files_full(pkg_name, paths, sources) })
       if checked.diagnostics.length() > 0 {
         return Err(check_result_to_json(checked.diagnostics))
       }
@@ -30779,6 +31228,11 @@ fn drv_build_targets_with_pin(
           None => ()
         }
       }
+      let syms_embed = match embed_apply(s_res) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      syms_path = cache_dir + "/ssa/" + embed_key_slot[0] + ".syms"
       compiled_sig = emit_pionsig_tc(checked.pkg, checked.tc)
       let single_qbe_target = if release { qbe_target } else { "" }
       let res = emit_qbe_package_multi_entry_target_opts_syms(
@@ -30795,6 +31249,7 @@ fn drv_build_targets_with_pin(
         true,
         prof_sites=no_inline_rc,
         init_symbol=init_symbol,
+        embed=syms_embed,
       )
       compiled_ssa = res.ssa
       compiled_has_main = res.has_main
@@ -30802,28 +31257,44 @@ fn drv_build_targets_with_pin(
         let _ = drv_write_cas_text_atomic(world, syms_path, res.syms_sidecar)
       }
     } else {
-      let compiled = match cli_compile_qbe_entry_opts(
-        pkg_name,
-        paths,
-        sources,
-        release,
-        false,
-        entry_symbol,
-        no_main,
-        j2_mask,
-        // Pass the resolved native target on --release single-package builds so
-        // ARM64 uses hardware-saturating `fcvtzs`/`fcvtzu`, while dev/bootstrap
-        // SSA remains 100% target-independent across macOS ARM64 & Linux x86_64.
-        native_target=if release { qbe_target } else { "" },
-        on_phase=drv_diag_frontend(world, diag),
-        init_symbol=init_symbol,
-      ) {
+      let compiled = match drv_tc_entry(fn() {
+        cli_compile_qbe_entry_opts(
+          pkg_name,
+          paths,
+          sources,
+          release,
+          false,
+          entry_symbol,
+          no_main,
+          j2_mask,
+          // Pass the resolved native target on --release single-package builds so
+          // ARM64 uses hardware-saturating `fcvtzs`/`fcvtzu`, while dev/bootstrap
+          // SSA remains 100% target-independent across macOS ARM64 & Linux x86_64.
+          native_target=if release { qbe_target } else { "" },
+          on_phase=drv_diag_frontend(world, diag),
+          init_symbol=init_symbol,
+          embed=Some(embed_hook),
+        )
+      }) {
         Err(diag_json) => return Err(diag_json)
         Ok(c) => c
       }
       compiled_sig = compiled.sig
       compiled_ssa = compiled.ssa
       compiled_has_main = compiled.has_main
+    }
+    // A first compilation after a source change learns the requests only now.
+    if embed_res_slot.length() > 0 {
+      embed_res = embed_res_slot[0]
+    }
+    if embed_key_slot[0] != key {
+      key = embed_key_slot[0]
+      sig_path = cache_dir + "/sig/" + key + ".pionsig"
+      ssa_path = cache_dir + "/ssa/" + key + ".ssa"
+      syms_path = cache_dir + "/ssa/" + key + ".syms"
+      obj_path = cache_dir + "/obj/" + key + ".o"
+      single_link_key = if prof_mask != 0 { key + "|prof:" + prof_mask.to_string() } else { key }
+      active_obj_path = obj_path
     }
     let single_rc_started = drv_diag_now(world, diag)
     let final_ssa = if release && !no_inline_rc {
@@ -30834,7 +31305,8 @@ fn drv_build_targets_with_pin(
     }
     drv_diag_phase(world, diag, "inline_rc", single_rc_started)
     has_main = compiled_has_main
-    if !drv_write_cas_text_atomic(world, sig_path, compiled_sig) {
+    let (s_sig_ok, _) = drv_publish_sig_stub(world, k0, key, embed_res.reqs_text.length() > 0, sig_path, compiled_sig, "", None)
+    if !s_sig_ok {
       return Err("failed to write CAS sig: " + sig_path)
     }
     let stamp = drv_tmp_tag(world, obj_path)
@@ -31057,7 +31529,14 @@ fn drv_build_targets_with_pin(
     return res
   }
 
-  let single_objs_link = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, [active_obj_path]) {
+  let single_objs = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, sysroot, [embed_res], pin, [active_obj_path]) {
+    Ok(v) => v
+    Err(e) => {
+      drv_cas_pin_close(world, pin)
+      return Err(e)
+    }
+  }
+  let single_objs_link = match drv_append_prof_bm_obj(world, cache_dir, qbe_target, apple_tools, sysroot, prof_mask, single_objs) {
     Err(e) => {
       drv_cas_pin_close(world, pin)
       return Err(e)
@@ -34451,16 +34930,19 @@ fn drv_check_prod_sources_only(
     }
     i = i + 1
   }
-  check_source_files_with_imports_mapped(
-    pkg_name,
-    ppaths,
-    psources,
-    pimports,
-    prod_aliases,
-    prod_targets,
-    true,
-    false,
-  ).diagnostics
+  // (Types only: the test check that calls this resolved the requests.)
+  drv_tc_types(fn() {
+    check_source_files_with_imports_mapped(
+      pkg_name,
+      ppaths,
+      psources,
+      pimports,
+      prod_aliases,
+      prod_targets,
+      true,
+      false,
+    )
+  }).diagnostics
 }
 
 ///|
@@ -34669,6 +35151,14 @@ fn drv_build_needed_objects(
       } else {
         obj_keys[k] = [dag.pkg_keys[k]]
         obj_paths[k] = [dag.pkg_obj_paths[k]]
+      }
+      // Data objects of the package's compile-time blobs (`embed_drv.pion`).
+      match drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [dag.pkg_embed[k]], Some(pin), obj_paths[k], obj_keys[k]) {
+        Err(e) => return Err(e)
+        Ok((po, pk)) => {
+          obj_paths[k] = po
+          obj_keys[k] = pk
+        }
       }
     }
     k = k + 1
@@ -35869,6 +36359,8 @@ struct DrvWasmTestJob {
   ssa_units : Array[String]
   names : Array[String]
   run_idx : Array[Int]
+  /// Compile-time blob bytes by data symbol (`wasm_add_embed_blobs`).
+  embed_blobs : Map[String, String]
 }
 
 ///|
@@ -36026,6 +36518,7 @@ fn drv_exec_wasm_test_units(
   out_keep_keys : Array[String],
   pin : DrvCasPinSession,
   env : String,
+  embed_blobs~ : Map[String, String] = Map([]),
 ) -> Result[Unit, String] {
   if run_idx.length() == 0 {
     return Ok(())
@@ -36073,6 +36566,7 @@ fn drv_exec_wasm_test_units(
       0,
       0,
       fn(_s : String) -> Unit { () },
+      embed_blobs=embed_blobs,
     ) {
       Ok(b) => b
       Err(msg) => return Err(msg)
@@ -36732,10 +37226,13 @@ fn drv_prepare_ws_tests_loaded(
   if drv_target_is_wasm(active_target) {
     let dep_imported : Array[Option[ImportedPkg]] = []
     let dep_ssas : Array[String] = []
+    // Compile-time blob bytes of each package (`embed_drv.pion`); not cached.
+    let dep_blobs : Array[EmbedResolved] = []
     k = 0
     while k < n {
       dep_imported.push(None)
       dep_ssas.push("")
+      dep_blobs.push(embed_resolved_empty())
       k = k + 1
     }
     k = 0
@@ -36752,22 +37249,32 @@ fn drv_prepare_ws_tests_loaded(
           }
           u = u + 1
         }
-        let cr = check_source_files_with_imports_mapped(
-          node.name,
-          node.paths,
-          node.sources,
-          k_imports,
-          node.dep_aliases,
-          node.deps,
-          true,
-          false,
-        )
+        let (cr, d_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+          check_source_files_with_imports_mapped(
+            node.name,
+            node.paths,
+            node.sources,
+            k_imports,
+            node.dep_aliases,
+            node.deps,
+            true,
+            false,
+          )
+        })
         if cr.diagnostics.length() > 0 {
           return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
         }
         cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
         cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
-        let res = emit_qbe_package_multi_entry_target_opts(
+        let dres = match drv_embed_compile(world, cache_dir, "", "", d_res) {
+          Err(e) => return Err(e)
+          Ok((_, r)) => r
+        }
+        if dres.diags.length() > 0 {
+          return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, dres.diags)))
+        }
+        dep_blobs[k] = dres
+        let res = emit_qbe_package_multi_entry_target_opts_syms(
           cr.pkg,
           cr.tc,
           release,
@@ -36778,6 +37285,8 @@ fn drv_prepare_ws_tests_loaded(
           "main",
           false,
           j2_mask,
+          false,
+          embed=dres.table,
         )
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         dep_ssas[k] = wasm_namespace_local_ssa(cleanup_wasm32_rc_ssa_opts(res.ssa, j2_mask), ns_prefix)
@@ -36822,6 +37331,7 @@ fn drv_prepare_ws_tests_loaded(
       let k_imports : Array[ImportedPkg] = []
       let dep_names : Array[String] = []
       let ssa_units : Array[String] = []
+      let job_blobs : Map[String, String] = Map([])
       let mut u = 0
       while u < td.length() {
         let tu = td[u]
@@ -36831,18 +37341,21 @@ fn drv_prepare_ws_tests_loaded(
         }
         dep_names.push(nodes[topo_order[tu]].name)
         ssa_units.push(dep_ssas[tu])
+        drv_embed_wasm_blobs(dep_blobs[tu], job_blobs)
         u = u + 1
       }
-      let cr = check_source_files_with_imports_mapped(
-        node.name,
-        tpaths,
-        tsources,
-        k_imports,
-        tview.dep_aliases,
-        tview.deps,
-        true,
-        false,
-      )
+      let (cr, t_res0) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+        check_source_files_with_imports_mapped(
+          node.name,
+          tpaths,
+          tsources,
+          k_imports,
+          tview.dep_aliases,
+          tview.deps,
+          true,
+          false,
+        )
+      })
       if cr.diagnostics.length() > 0 {
         return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
       }
@@ -36863,16 +37376,25 @@ fn drv_prepare_ws_tests_loaded(
       local_slots.push(selected_slots[si])
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
+      let tres = match drv_embed_compile(world, cache_dir, "", "", t_res0) {
+        Err(e) => return Err(e)
+        Ok((_, r)) => r
+      }
+      if tres.diags.length() > 0 {
+        return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, tres.diags)))
+      }
       if run_idx.length() > 0 {
-        let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask)
+        let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, "wasm32", release, j2_mask, embed=tres.table)
         let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
         ssa_units.push(wasm_namespace_local_ssa(cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask), ns_prefix))
+        drv_embed_wasm_blobs(tres, job_blobs)
         local_wasm.push(Some(DrvWasmTestJob::{
           label: node.declared_name,
           pkg_dir: node.dir,
           ssa_units: ssa_units,
           names: tnames,
           run_idx: run_idx,
+          embed_blobs: job_blobs,
         }))
       } else {
         local_wasm.push(None)
@@ -37100,6 +37622,10 @@ fn drv_prepare_ws_tests_loaded(
   let miss_tsources : Array[Array[String]] = []
   let miss_deps : Array[DrvTestJobDeps] = []
   let miss_src_keys : Array[String] = []
+  // Compile-time builtins (`embed_drv.pion`): `K0` and resolution per test package.
+  let miss_k0s : Array[String] = []
+  let sel_k0s : Array[String] = []
+  let sel_embed : Array[EmbedResolved] = []
   let miss_pkg_roots : Array[String] = []
   let zero_meta_keys : Array[String] = []
   let sel_tpaths : Array[Array[String]] = []
@@ -37176,7 +37702,7 @@ fn drv_prepare_ws_tests_loaded(
     if has_ext_inputs && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }
-    let test_src_key = if bin_cache_ok {
+    let test_k0 = if bin_cache_ok {
       drv_compute_test_src_key(
         world,
         cache_dir,
@@ -37202,13 +37728,33 @@ fn drv_prepare_ws_tests_loaded(
     } else {
       ""
     }
+    // A test package with compile-time builtin calls keeps its metadata under
+    // `K1`; only a `K0` miss looks for its recorded requests.
+    let k0_meta = bin_cache_ok && pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, tm_dir + "/" + test_k0 + ".tsv")
+    let mut test_src_key = test_k0
+    let mut t_embed = embed_resolved_empty()
+    if bin_cache_ok && !k0_meta {
+      match drv_embed_redirect(world, cache_dir, test_k0, drv_embed_env_node(world, node), tpaths, pin=Some(pin)) {
+        Some((k1, res)) => {
+          if res.diags.length() > 0 {
+            return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, res.diags)))
+          }
+          test_src_key = k1
+          t_embed = res
+        }
+        None => ()
+      }
+    }
+    sel_k0s.push(test_k0)
+    sel_embed.push(t_embed)
     let meta_file = test_src_key + ".tsv"
     let meta_path = tm_dir + "/" + meta_file
     let mut parsed_meta : Option[DrvTestMeta] = None
     let mut cand_bin = ""
     let mut p_start = -1
     let mut p_cnt = 0
-    if bin_cache_ok && pin.lock_handle >= 0L && drv_is_nonempty_regular_file(world, meta_path) {
+    if bin_cache_ok && pin.lock_handle >= 0L &&
+      (if test_src_key == test_k0 { k0_meta } else { drv_is_nonempty_regular_file(world, meta_path) }) {
       match fs_read(world, meta_path) {
         Ok(meta_txt) =>
         match drv_testmeta_parse(meta_txt) {
@@ -37336,6 +37882,7 @@ fn drv_prepare_ws_tests_loaded(
         miss_tsources.push(tsources)
         miss_deps.push(sel_deps[si])
         miss_src_keys.push(test_src_key)
+        miss_k0s.push(sel_k0s[si])
         miss_pkg_roots.push(sel_pkg_roots[si])
       }
     }
@@ -37372,16 +37919,18 @@ fn drv_prepare_ws_tests_loaded(
         serial_loaded,
         tk,
       )
-      let cr0 = check_source_files_with_imports_mapped(
-        node.name,
-        tpaths,
-        tsources,
-        imports,
-        tview.dep_aliases,
-        tview.deps,
-        true,
-        false,
-      )
+      let (cr0, t_res0) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(sel_embed[cur_si]), fn() {
+        check_source_files_with_imports_mapped(
+          node.name,
+          tpaths,
+          tsources,
+          imports,
+          tview.dep_aliases,
+          tview.deps,
+          true,
+          false,
+        )
+      })
       let prod_diags = if need[tk] || cr0.diagnostics.length() > 0 {
         []
       } else {
@@ -37398,6 +37947,18 @@ fn drv_prepare_ws_tests_loaded(
       }
       cr.tc.pkg_root = miss_pkg_roots[mi]
       cr.tc.pkg_cwd = ws_pkg_cwd
+      let (t_key, t_res) = match drv_embed_compile(world, cache_dir, miss_k0s[mi], miss_src_keys[mi], t_res0, pin=Some(pin)) {
+        Err(e) => {
+          drv_remove_temp_files(world, created_ssas)
+          return Err(e)
+        }
+        Ok(v) => v
+      }
+      if t_res.diags.length() > 0 {
+        drv_remove_temp_files(world, created_ssas)
+        return Err(check_result_to_json(drv_annotate_split_pkg_diags(nodes, t_res.diags)))
+      }
+      miss_src_keys[mi] = t_key
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
       if tnames.length() == 0 {
@@ -37414,6 +37975,7 @@ fn drv_prepare_ws_tests_loaded(
           qbe_target,
           release,
           nat_j2_mask,
+          embed=t_res.table,
         )
         let cleaned_ssa = if release {
           inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
@@ -37463,6 +38025,13 @@ fn drv_prepare_ws_tests_loaded(
         }
         created_ssas.push(spath)
         let deps = miss_deps[mi]
+        let (job_objs, job_keys) = match drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [t_res], Some(pin), deps.dep_objs, deps.dep_obj_keys) {
+          Err(e) => {
+            drv_remove_temp_files(world, created_ssas)
+            return Err(e)
+          }
+          Ok(v) => v
+        }
         job_slots[cur_si] = Some(DrvTestJob::{
           label: node.declared_name,
           pkg_dir: node.dir,
@@ -37473,8 +38042,8 @@ fn drv_prepare_ws_tests_loaded(
           test_src_key: miss_src_keys[mi],
           names: tnames,
           run_idx: run_idx,
-          dep_objs: deps.dep_objs,
-          dep_obj_keys: deps.dep_obj_keys,
+          dep_objs: job_objs,
+          dep_obj_keys: job_keys,
           link_opts: deps.link_opts,
           has_local_cstub: deps.has_local_cstub,
         })
@@ -37551,6 +38120,10 @@ fn drv_prepare_ws_tests_loaded(
           drv_pack_str_list(node.dep_aliases),
           drv_pack_str_list(node.deps),
           if !need[tk] && node.dev_deps.length() > 0 { "1" } else { "0" },
+          miss_k0s[mi],
+          miss_src_keys[mi],
+          drv_embed_env_pack(drv_embed_env_node(world, node)),
+          embed_res_pack(sel_embed[cur_si]),
         ]),
       )
       moi = moi + 1
@@ -37590,6 +38163,7 @@ fn drv_prepare_ws_tests_loaded(
     let w_stamp = ssa_stamp
     let w_rel = release
     let w_j2_mask = nat_j2_mask
+    let w_cache_dir = cache_dir
     scope(world, fn(s : Scope) -> Unit {
       let mut wi = 0
       while wi < nw {
@@ -37650,6 +38224,10 @@ fn drv_prepare_ws_tests_loaded(
             let prod_aliases = drv_unpack_str_list(wf[12])
             let prod_targets = drv_unpack_str_list(wf[13])
             let has_dev = wf[14] == "1"
+            let w_k0 = wf[15]
+            let w_key = wf[16]
+            let w_env = wf[17]
+            let w_pre = embed_res_unpack(wf[18])
             let imports : Array[ImportedPkg] = []
             let mut dep_err = ""
             let mut di = 0
@@ -37676,16 +38254,18 @@ fn drv_prepare_ws_tests_loaded(
                     match fs_read(world, sp) {
                       Ok(stub_txt) =>
                       if stub_txt.length() > 0 {
-                        let scr = check_source_files_with_imports_mapped_dep(
-                          t_names[u],
-                          [t_names[u] + ".pionstub"],
-                          [stub_txt],
-                          u_imports,
-                          u_da,
-                          u_dt,
-                          true,
-                          false,
-                        )
+                        let scr = drv_tc_types(fn() {
+                          check_source_files_with_imports_mapped_dep(
+                            t_names[u],
+                            [t_names[u] + ".pionstub"],
+                            [stub_txt],
+                            u_imports,
+                            u_da,
+                            u_dt,
+                            true,
+                            false,
+                          )
+                        })
                         if scr.diagnostics.length() == 0 {
                           loaded_opt = Some(ImportedPkg::{ name: t_names[u], tc: scr.tc })
                         }
@@ -37700,16 +38280,18 @@ fn drv_prepare_ws_tests_loaded(
                     }
                     None =>
                     if t_fb_paths[u].length() > 0 {
-                      let fcr = check_source_files_with_imports_mapped_dep(
-                        t_names[u],
-                        drv_unpack_str_list(t_fb_paths[u]),
-                        drv_unpack_str_list(t_fb_srcs[u]),
-                        u_imports,
-                        u_da,
-                        u_dt,
-                        true,
-                        false,
-                      )
+                      let fcr = drv_tc_types(fn() {
+                        check_source_files_with_imports_mapped_dep(
+                          t_names[u],
+                          drv_unpack_str_list(t_fb_paths[u]),
+                          drv_unpack_str_list(t_fb_srcs[u]),
+                          u_imports,
+                          u_da,
+                          u_dt,
+                          true,
+                          false,
+                        )
+                      })
                       fcr.tc.pkg_root = t_dirs[u]
                       fcr.tc.pkg_cwd = ws_pkg_cwd
                       let ipkg = ImportedPkg::{ name: t_names[u], tc: fcr.tc }
@@ -37728,16 +38310,18 @@ fn drv_prepare_ws_tests_loaded(
               let _ = res_ch.send(drv_pack_str_list([cur_mi, "E", dep_err]))
               continue
             }
-            let cr0 = check_source_files_with_imports_mapped(
-              pkg_name,
-              tpaths,
-              tsources,
-              imports,
-              w_dep_aliases,
-              w_dep_targets,
-              true,
-              false,
-            )
+            let (cr0, w_res0) = drv_tc(world, Some(fn() { drv_embed_env_unpack(w_env) }), Some(w_pre), fn() {
+              check_source_files_with_imports_mapped(
+                pkg_name,
+                tpaths,
+                tsources,
+                imports,
+                w_dep_aliases,
+                w_dep_targets,
+                true,
+                false,
+              )
+            })
             let prod_diags = if !has_dev || cr0.diagnostics.length() > 0 {
               []
             } else {
@@ -37771,10 +38355,21 @@ fn drv_prepare_ws_tests_loaded(
               cr.tc.pkg_cwd = ws_pkg_cwd
               let tnames = drv_test_names(cr.pkg)
               let run_idx = drv_filter_tests(tnames, flt)
-              if tnames.length() == 0 {
-                let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z"]))
+              let (w_tkey, w_res, w_err) = match drv_embed_compile(world, w_cache_dir, w_k0, w_key, w_res0) {
+                Err(e) => (w_key, embed_resolved_empty(), e)
+                Ok((k, res)) =>
+                  if res.diags.length() > 0 {
+                    (k, res, check_result_to_json(drv_annotate_split_pkg_diags_with_notes(w_split_notes, res.diags)))
+                  } else {
+                    (k, res, "")
+                  }
+              }
+              if w_err.length() > 0 {
+                let _ = res_ch.send(drv_pack_str_list([cur_mi, "E", w_err]))
+              } else if tnames.length() == 0 {
+                let _ = res_ch.send(drv_pack_str_list([cur_mi, "Z", w_tkey]))
               } else if run_idx.length() > 0 {
-                let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, qt, w_rel, w_j2_mask)
+                let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, dep_names, qt, w_rel, w_j2_mask, embed=w_res.table)
                 let cleaned_ssa = if w_rel {
                   inline_pion_native_rc_ssa_opts(test_res.ssa, w_j2_mask)
                 } else {
@@ -37803,6 +38398,8 @@ fn drv_prepare_ws_tests_loaded(
                       drv_pack_int_list(run_idx),
                       okey,
                       spath,
+                      w_tkey,
+                      embed_res_pack(w_res),
                     ]),
                   )
                 }
@@ -37864,15 +38461,23 @@ fn drv_prepare_ws_tests_loaded(
       let rf = drv_unpack_str_list(results[mi])
       let cur_si = miss_si[mi]
       let node = nodes[selected[cur_si]]
-      if rf.length() >= 2 && rf[1] == "Z" {
-        zero_meta_keys.push(miss_src_keys[mi])
-      } else if rf.length() >= 6 && rf[1] == "O" {
+      if rf.length() >= 3 && rf[1] == "Z" {
+        zero_meta_keys.push(rf[2])
+      } else if rf.length() >= 8 && rf[1] == "O" {
         let tnames = drv_unpack_str_list(rf[2])
         let run_idx = drv_unpack_int_list(rf[3])
         let okey = rf[4]
         let spath = rf[5]
+        miss_src_keys[mi] = rf[6]
         let deps = miss_deps[mi]
         created_ssas.push(spath)
+        let (job_objs, job_keys) = match drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, "", [embed_res_unpack(rf[7])], Some(pin), deps.dep_objs, deps.dep_obj_keys) {
+          Err(e) => {
+            drv_remove_temp_files(world, created_ssas)
+            return Err(e)
+          }
+          Ok(v) => v
+        }
         job_slots[cur_si] = Some(DrvTestJob::{
           label: node.declared_name,
           pkg_dir: node.dir,
@@ -37883,8 +38488,8 @@ fn drv_prepare_ws_tests_loaded(
           test_src_key: miss_src_keys[mi],
           names: tnames,
           run_idx: run_idx,
-          dep_objs: deps.dep_objs,
-          dep_obj_keys: deps.dep_obj_keys,
+          dep_objs: job_objs,
+          dep_obj_keys: job_keys,
           link_opts: deps.link_opts,
           has_local_cstub: deps.has_local_cstub,
         })
@@ -38348,6 +38953,7 @@ fn drv_run_tests_cmd(
   release : Bool,
   no_run : Bool,
   out_bin_arg : String,
+  defines~ : Map[String, String] = Map([]),
 ) -> Int {
   let active_target = drv_pick_target(world, target_override)
   if !drv_target_is_valid(active_target) {
@@ -38545,6 +39151,7 @@ fn drv_run_tests_cmd(
         Some(ws) => {
           let g = groups[gi]
           let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
+          drv_embed_set_nodes(ws.nodes, defines, false)
           match drv_select_ws_tests(
             world,
             ws,
@@ -38769,6 +39376,7 @@ fn drv_run_tests_cmd(
             Some(e) => e
             None => drv_test_env_default()
           },
+          embed_blobs=wjob.embed_blobs,
         ) {
           Err(e) => {
             if as_json {
@@ -38963,7 +39571,11 @@ fn drv_run_tests_cmd(
       Ok(_) => ()
     }
   }
-  let cr = check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+  // Compile-time builtins (`embed_drv.pion`); test binaries of a manifest-less
+  // target are not cached, so nothing is recorded.
+  let (cr, t_embed) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, defines, false) }), None, fn() {
+    check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+  })
   if cr.diagnostics.length() > 0 {
     return drv_test_fail(world, as_json, check_result_to_json(cr.diagnostics))
   }
@@ -38979,7 +39591,9 @@ fn drv_run_tests_cmd(
   let pin = drv_cas_pin_open(world, cache_dir)
   if drv_target_is_wasm(active_target) {
     if run_idx.length() > 0 {
-      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "wasm32", release, j2_mask)
+      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], "wasm32", release, j2_mask, embed=t_embed.table)
+      let t_blobs : Map[String, String] = Map([])
+      drv_embed_wasm_blobs(t_embed, t_blobs)
       match drv_exec_wasm_test_units(
         world,
         "",
@@ -39000,6 +39614,7 @@ fn drv_run_tests_cmd(
         keep_keys,
         pin,
         drv_test_env_default(),
+        embed_blobs=t_blobs,
       ) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
@@ -39020,7 +39635,7 @@ fn drv_run_tests_cmd(
         Err(_) => ""
       }
       let nat_j2_mask = j2_mask | (if drv_resolve_simd_rt_lib(world, active_target, test_rt).length() > 0 { 256 } else { 0 })
-      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, nat_j2_mask)
+      let test_res = emit_qbe_test_package_target_release_opts(cr.pkg, cr.tc, [], active_target, release, nat_j2_mask, embed=t_embed.table)
       let cleaned_ssa = if release {
         inline_pion_native_rc_ssa_opts_metrics(test_res.ssa, nat_j2_mask, pass_m)
       } else {
@@ -39054,6 +39669,13 @@ fn drv_run_tests_cmd(
         )
       }
       let job_opts = drv_link_opts_from_libs(cli_libs)
+      let (blob_objs, blob_keys) = match drv_embed_link_inputs(world, cache_dir, active_target, drv_probe_apple_tools(world, active_target), "", [t_embed], Some(pin), [], []) {
+        Err(e) => {
+          drv_cas_pin_close(world, pin)
+          return drv_test_fail(world, as_json, e)
+        }
+        Ok(v) => v
+      }
       test_jobs.push(DrvTestJob::{
         label: "",
         pkg_dir: "",
@@ -39064,8 +39686,8 @@ fn drv_run_tests_cmd(
         test_src_key: "",
         names: tnames,
         run_idx: run_idx,
-        dep_objs: [],
-        dep_obj_keys: [],
+        dep_objs: blob_objs,
+        dep_obj_keys: blob_keys,
         link_opts: job_opts,
         has_local_cstub: false,
       })
@@ -42132,16 +42754,18 @@ fn drv_ws_diagnostics(nodes : Array[PkgNodeInput]) -> Array[Diagnostic] {
   let mut k = 0
   while k < topo.order.length() {
     let node = nodes[topo.order[k]]
-    let cr = check_source_files_with_imports_mapped(
-      node.name,
-      node.paths,
-      node.sources,
-      imported,
-      node.dep_aliases,
-      node.deps,
-      true,
-      false,
-    )
+    let cr = drv_tc_types(fn() {
+      check_source_files_with_imports_mapped(
+        node.name,
+        node.paths,
+        node.sources,
+        imported,
+        node.dep_aliases,
+        node.deps,
+        true,
+        false,
+      )
+    })
     let mut di = 0
     while di < cr.diagnostics.length() {
       all_diags.push(cr.diagnostics[di])
@@ -42185,6 +42809,13 @@ struct DrvCheckDiag {
 struct DrvCheckJob {
   k : Int
   key : String
+  /// Compile-time builtins (`embed_drv.pion`): the package's `K0`, the cache
+  /// and its inputs (`drv_embed_env_pack`).
+  k0 : String
+  cache_dir : String
+  embed_env : String
+  /// `embed_res_pack` of the `K0` redirect's resolution (reused).
+  embed_pre : String
   sig_path : String
   stub_path : String
   pkg_root : String
@@ -42403,10 +43034,19 @@ fn drv_ws_diagnostics_cached_ex(
   let ready_queue : Array[Int] = []
   let ready_misses : Array[Int] = []
   let miss_keys : Array[String] = []
+  // Compile-time builtins (`embed_drv.pion`): each package's `K0`, whether its
+  // recorded requests failed to resolve, and the `K0` sigs found present.
+  let check_k0 : Array[String] = []
+  let check_embed_bad : Array[Bool] = []
+  let check_embed_pre : Array[EmbedResolved] = []
+  let k0_sig_present : Map[String, Bool] = Map([])
   let err_dep_ks : Array[Int] = []
   k = 0
   while k < n {
     miss_keys.push("")
+    check_k0.push("")
+    check_embed_bad.push(false)
+    check_embed_pre.push(embed_resolved_empty())
     if is_needed(k) && in_deg[k] == 0 {
       drv_ws_insert_sorted(ready_queue, k)
     }
@@ -42425,7 +43065,7 @@ fn drv_ws_diagnostics_cached_ex(
     false
   }
 
-  let compute_check_key = fn(idx : Int) -> String {
+  let compute_check_key0 = fn(idx : Int) -> String {
     let node = nodes[topo.order[idx]]
     let upstream_sigs : Array[String] = []
     let t_names = trans_dep_names[idx]
@@ -42449,6 +43089,18 @@ fn drv_ws_diagnostics_cached_ex(
       false,
       check_fp,
     )
+  }
+  // A package with compile-time builtin calls keeps its check sig under `K1`;
+  // only a missing `K0` sig looks for its recorded requests (whose files are
+  // checked again every time, so a deleted file never passes a cached check).
+  let compute_check_key = fn(idx : Int) -> String {
+    let k0 = compute_check_key0(idx)
+    check_k0[idx] = k0
+    let node = nodes[topo.order[idx]]
+    let (key, bad, pre) = drv_embed_check_key(world, cache_dir, k0, fn() { drv_embed_env_node(world, node) }, node.paths, pin, k0_sig_present)
+    check_embed_bad[idx] = bad
+    check_embed_pre[idx] = pre
+    key
   }
 
   let unlock_dependents = fn(idx : Int) -> Unit {
@@ -42486,7 +43138,9 @@ fn drv_ws_diagnostics_cached_ex(
       let sig_path = cache_dir + "/sig/" + key + ".pionsig"
       let stub_path = cache_dir + "/sig/" + key + ".pionstub"
       let mut cas_hit = false
-      if drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path) {
+      if !check_embed_bad[cur] &&
+        (k0_sig_present.contains(sig_path) || drv_is_regular_file(sig_path)) &&
+        drv_is_regular_file(stub_path) {
         match fs_read(world, sig_path) {
           Ok(sig_text) => {
             sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
@@ -42554,16 +43208,21 @@ fn drv_ws_diagnostics_cached_ex(
       }
       di = di + 1
     }
-    let mut cr = check_source_files_with_imports_mapped(
-      node.name,
-      node.paths,
-      node.sources,
-      k_imports,
-      node.dep_aliases,
-      node.deps,
-      true,
-      false,
-    )
+    let c_env = fn() { drv_embed_env_node(world, node) }
+    let (cr_a, res_a) = drv_tc(world, Some(c_env), Some(check_embed_pre[cur]), fn() {
+      check_source_files_with_imports_mapped(
+        node.name,
+        node.paths,
+        node.sources,
+        k_imports,
+        node.dep_aliases,
+        node.deps,
+        true,
+        false,
+      )
+    })
+    let mut cr = cr_a
+    let mut c_res = res_a
     // Preserve exact real-source spans and machine-applicable edits across all
     // cross-package diagnostics (e.g. `E_PRIVATE_SYMBOL` edits, default-arg
     // expansion spans) identically across cold/warm caches and concurrency
@@ -42601,28 +43260,48 @@ fn drv_ws_diagnostics_cached_ex(
           None,
           None,
         )
-        cr = check_source_files_with_imports_mapped(
-          node.name,
-          node.paths,
-          node.sources,
-          full_imports,
-          node.dep_aliases,
-          node.deps,
-          true,
-          false,
-        )
+        let (cr_b, res_b) = drv_tc(world, Some(c_env), Some(c_res), fn() {
+          check_source_files_with_imports_mapped(
+            node.name,
+            node.paths,
+            node.sources,
+            full_imports,
+            node.dep_aliases,
+            node.deps,
+            true,
+            false,
+          )
+        })
+        cr = cr_b
+        c_res = res_b
       }
     }
     loaded_imported[cur] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
     loaded_from_stub[cur] = false
     if cr.diagnostics.length() > 0 {
-      let mut ei = 0
-      while ei < cr.diagnostics.length() {
-        pkg_diags[cur].push(cr.diagnostics[ei])
-        ei = ei + 1
-      }
+      drv_push_diags(pkg_diags[cur], cr.diagnostics)
       pkg_has_err[cur] = true
     } else {
+      let mut key = key
+      match drv_embed_compile(world, cache_dir, check_k0[cur], key, c_res, pin=Some(pin)) {
+        Err(e) => {
+          drv_push_diags(pkg_diags[cur], drv_stub_err_diags(node.name, e))
+          pkg_has_err[cur] = true
+          return
+        }
+        Ok((ek, res)) => {
+          if res.diags.length() > 0 {
+            let mut ei = 0
+            while ei < res.diags.length() {
+              pkg_diags[cur].push(res.diags[ei])
+              ei = ei + 1
+            }
+            pkg_has_err[cur] = true
+            return
+          }
+          key = ek
+        }
+      }
       let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
       sig_hashes.set(node.name, drv_effective_sig_hash(pionsig, node, sig_hashes))
       if !any_dep_err {
@@ -42630,14 +43309,13 @@ fn drv_ws_diagnostics_cached_ex(
         let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
         match drv_emit_pion_stub(world, cr.pkg, cr.tc, p_root, p_cwd) {
           Err(msg) => {
-            pkg_diags[cur].push(drv_stub_err_diag(node.name, msg))
+            drv_push_diags(pkg_diags[cur], drv_stub_err_diags(node.name, msg))
             pkg_has_err[cur] = true
           }
           Ok(pionstub) => {
             let sig_path = cache_dir + "/sig/" + key + ".pionsig"
             let stub_path = cache_dir + "/sig/" + key + ".pionstub"
-            let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
-            let ok_stub = drv_write_cas_text_atomic(world, stub_path, pionstub)
+            let (ok_sig, ok_stub) = drv_publish_sig_stub(world, check_k0[cur], key, cr.tc.embed_reqs.length() > 0, sig_path, pionsig, stub_path, Some(pionstub))
             if ok_sig && ok_stub {
               stub_paths[cur] = stub_path
               stub_bytes[cur] = pionstub.length().to_int64()
@@ -42709,6 +43387,30 @@ fn drv_ws_diagnostics_cached_ex(
   // concurrency is possible (and after it finishes, downstream dependents often
   // hit CAS via unchanged `.pionsig`), so avoid spawning worker threads until
   // >= 2 independent misses are actually ready to run in parallel.
+  // A package whose recorded requests failed to resolve (`check_embed_bad`)
+  // is checked and reported on this thread: a failed resolution never
+  // crosses a thread boundary (`embed_res_pack` refuses one).
+  let settle_bad_misses = fn() -> Unit {
+    let mut again = true
+    while again {
+      again = false
+      let mut bi = 0
+      while bi < ready_misses.length() {
+        let cur = ready_misses[bi]
+        if check_embed_bad[cur] {
+          ready_misses[bi] = ready_misses[ready_misses.length() - 1]
+          let _ = ready_misses.pop()
+          check_inline(cur, miss_keys[cur], false, true)
+          unlock_dependents(cur)
+          drain_ready()
+          again = true
+        } else {
+          bi = bi + 1
+        }
+      }
+    }
+  }
+  settle_bad_misses()
   while ready_misses.length() == 1 {
     let cur = ready_misses[0]
     let _ = ready_misses.pop()
@@ -42894,16 +43596,18 @@ fn drv_ws_diagnostics_cached_ex(
                         match fs_read(world, sp) {
                           Ok(stub_txt) =>
                             if stub_txt.length() > 0 {
-                              let scr = check_source_files_with_imports_mapped_dep(
-                                uname,
-                                [uname + ".pionstub"],
-                                [stub_txt],
-                                u_imports,
-                                u_da,
-                                u_dt,
-                                true,
-                                false,
-                              )
+                              let scr = drv_tc_types(fn() {
+                                check_source_files_with_imports_mapped_dep(
+                                  uname,
+                                  [uname + ".pionstub"],
+                                  [stub_txt],
+                                  u_imports,
+                                  u_da,
+                                  u_dt,
+                                  true,
+                                  false,
+                                )
+                              })
                               if scr.diagnostics.length() == 0 {
                                 loaded_opt = Some(ImportedPkg::{ name: uname, tc: scr.tc })
                               }
@@ -42918,16 +43622,18 @@ fn drv_ws_diagnostics_cached_ex(
                         }
                         None => {
                           local_from_stub[u] = false
-                          let fcr = check_source_files_with_imports_mapped_dep(
-                            uname,
-                            drv_imm_to_local_str_array(uspec.paths),
-                            drv_imm_to_str_array(uspec.sources),
-                            u_imports,
-                            u_da,
-                            u_dt,
-                            true,
-                            false,
-                          )
+                          let fcr = drv_tc_types(fn() {
+                            check_source_files_with_imports_mapped_dep(
+                              uname,
+                              drv_imm_to_local_str_array(uspec.paths),
+                              drv_imm_to_str_array(uspec.sources),
+                              u_imports,
+                              u_da,
+                              u_dt,
+                              true,
+                              false,
+                            )
+                          })
                           ImportedPkg::{ name: uname, tc: fcr.tc }
                         }
                       }
@@ -42942,16 +43648,21 @@ fn drv_ws_diagnostics_cached_ex(
                 let ssrcs = drv_imm_to_str_array(spec.sources)
                 let sda = drv_imm_to_local_str_array(spec.dep_aliases)
                 let sdt = drv_imm_to_local_str_array(spec.deps)
-                let mut cr = check_source_files_with_imports_mapped(
-                  sname,
-                  spaths,
-                  ssrcs,
-                  imports,
-                  sda,
-                  sdt,
-                  true,
-                  false,
-                )
+                let j_env = fn() { drv_embed_env_unpack(job.embed_env) }
+                let (cr_a, res_a) = drv_tc(world, Some(j_env), Some(embed_res_unpack(job.embed_pre)), fn() {
+                  check_source_files_with_imports_mapped(
+                    sname,
+                    spaths,
+                    ssrcs,
+                    imports,
+                    sda,
+                    sdt,
+                    true,
+                    false,
+                  )
+                })
+                let mut cr = cr_a
+                let mut j_res = res_a
                 if cr.diagnostics.length() > 0 {
                   let mut any_stub = false
                   di = 0
@@ -42981,16 +43692,18 @@ fn drv_ws_diagnostics_cached_ex(
                           }
                           ui = ui + 1
                         }
-                        let fcr = check_source_files_with_imports_mapped_dep(
-                          uname,
-                          drv_imm_to_local_str_array(uspec.paths),
-                          drv_imm_to_str_array(uspec.sources),
-                          u_imports,
-                          drv_imm_to_local_str_array(uspec.dep_aliases),
-                          drv_imm_to_local_str_array(uspec.deps),
-                          true,
-                          false,
-                        )
+                        let fcr = drv_tc_types(fn() {
+                          check_source_files_with_imports_mapped_dep(
+                            uname,
+                            drv_imm_to_local_str_array(uspec.paths),
+                            drv_imm_to_str_array(uspec.sources),
+                            u_imports,
+                            drv_imm_to_local_str_array(uspec.dep_aliases),
+                            drv_imm_to_local_str_array(uspec.deps),
+                            true,
+                            false,
+                          )
+                        })
                         let fipkg = ImportedPkg::{ name: uname, tc: fcr.tc }
                         local_loaded[u] = Some(fipkg)
                         local_from_stub[u] = false
@@ -43003,16 +43716,20 @@ fn drv_ws_diagnostics_cached_ex(
                       }
                       di = di + 1
                     }
-                    cr = check_source_files_with_imports_mapped(
-                      sname,
-                      spaths,
-                      ssrcs,
-                      full_imports,
-                      sda,
-                      sdt,
-                      true,
-                      false,
-                    )
+                    let (cr_b, res_b) = drv_tc(world, Some(j_env), Some(j_res), fn() {
+                      check_source_files_with_imports_mapped(
+                        sname,
+                        spaths,
+                        ssrcs,
+                        full_imports,
+                        sda,
+                        sdt,
+                        true,
+                        false,
+                      )
+                    })
+                    cr = cr_b
+                    j_res = res_b
                   }
                 }
                 if cr.diagnostics.length() > 0 {
@@ -43030,8 +43747,26 @@ fn drv_ws_diagnostics_cached_ex(
                 } else {
                   local_loaded[job.k] = Some(ImportedPkg::{ name: sname, tc: cr.tc })
                   local_from_stub[job.k] = false
+                  // Compile-time builtins resolve exactly as `pionc build` does.
+                  let (e_key, e_diags) = match drv_embed_compile(world, job.cache_dir, job.k0, job.key, j_res) {
+                    Err(e) => (job.key, drv_stub_err_diags(sname, e))
+                    Ok((ek, res)) => (ek, res.diags)
+                  }
                   let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
-                  match drv_emit_pion_stub(world, cr.pkg, cr.tc, job.pkg_root, job.pkg_cwd) {
+                  match if e_diags.length() > 0 { Err("") } else { drv_emit_pion_stub(world, cr.pkg, cr.tc, job.pkg_root, job.pkg_cwd) } {
+                    Err(_) if e_diags.length() > 0 => {
+                      let _ = res_ch.send(DrvCheckOut::{
+                        worker_id: my_wi,
+                        k: job.k,
+                        key: job.key,
+                        ok: false,
+                        pionsig: "",
+                        stub_path: "",
+                        stub_size: 0L,
+                        entry_size: 0L,
+                        diags: drv_diags_to_send(e_diags),
+                      })
+                    }
                     Err(msg) => {
                       let _ = res_ch.send(DrvCheckOut::{
                         worker_id: my_wi,
@@ -43042,19 +43777,20 @@ fn drv_ws_diagnostics_cached_ex(
                         stub_path: "",
                         stub_size: 0L,
                         entry_size: 0L,
-                        diags: drv_diags_to_send([drv_stub_err_diag(sname, msg)]),
+                        diags: drv_diags_to_send(drv_stub_err_diags(sname, msg)),
                       })
                     }
                     Ok(pionstub) => {
-                      let ok_sig = drv_write_cas_text_atomic(world, job.sig_path, pionsig)
-                      let ok_stub = drv_write_cas_text_atomic(world, job.stub_path, pionstub)
+                      let w_sig_path = if e_key == job.key { job.sig_path } else { job.cache_dir + "/sig/" + e_key + ".pionsig" }
+                      let w_stub_path = if e_key == job.key { job.stub_path } else { job.cache_dir + "/sig/" + e_key + ".pionstub" }
+                      let (ok_sig, ok_stub) = drv_publish_sig_stub(world, job.k0, e_key, cr.tc.embed_reqs.length() > 0, w_sig_path, pionsig, w_stub_path, Some(pionstub))
                       let _ = res_ch.send(DrvCheckOut::{
                         worker_id: my_wi,
                         k: job.k,
-                        key: job.key,
+                        key: e_key,
                         ok: true,
                         pionsig: pionsig,
-                        stub_path: if ok_sig && ok_stub { job.stub_path } else { "" },
+                        stub_path: if ok_sig && ok_stub { w_stub_path } else { "" },
                         stub_size: pionstub.length().to_int64(),
                         entry_size: (pionsig.length() + pionstub.length()).to_int64(),
                         diags: ImmArray::new(),
@@ -43098,6 +43834,7 @@ fn drv_ws_diagnostics_cached_ex(
       let ready_heap : Array[Int] = []
       let mut pending_bytes = 0L
       let mut deferred_count = 0
+      settle_bad_misses()
       while ready_misses.length() > 0 {
         let rm_k = ready_misses[ready_misses.length() - 1]
         let _ = ready_misses.pop()
@@ -43378,6 +44115,10 @@ fn drv_ws_diagnostics_cached_ex(
             let _ = worker_chs[best_wi].send(DrvCheckJob::{
               k: cur,
               key: key,
+              k0: check_k0[cur],
+              cache_dir: cache_dir,
+              embed_env: drv_embed_env_pack(drv_embed_env_node(world, node)),
+              embed_pre: embed_res_pack(check_embed_pre[cur]),
               sig_path: cache_dir + "/sig/" + key + ".pionsig",
               stub_path: cache_dir + "/sig/" + key + ".pionstub",
               pkg_root: drv_normalize_path(drv_abs_path(world, node.dir)),
@@ -43438,6 +44179,7 @@ fn drv_ws_diagnostics_cached_ex(
               }
               unlock_dependents(out.k)
               drain_ready()
+              settle_bad_misses()
               while ready_misses.length() > 0 {
                 let rm_k = ready_misses[ready_misses.length() - 1]
                 let _ = ready_misses.pop()
@@ -44757,7 +45499,9 @@ fn drv_collect_check_diags(
     Ok(loaded) => {
       let eff_jobs = if jobs > 0 { jobs } else { drv_default_jobs(world) }
       let _ = drv_parallel_prehash(world, loaded.sources, eff_jobs)
-      let cr = check_source_files(loaded.pkg_name, loaded.paths, loaded.sources)
+      let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
+        check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+      })
       Ok(cr.diagnostics)
     }
   }
@@ -45536,7 +46280,7 @@ fn drv_lint_eval(
               u = u + 1
             }
             drv_append_dep_alias_sigs(upstream_sigs, node)
-            let key = cas_compute_key(
+            let k0 = cas_compute_key(
               node.name,
               drv_cas_rel_paths(node),
               node.sources,
@@ -45545,11 +46289,17 @@ fn drv_lint_eval(
               false,
               check_fp,
             )
+            // The same keys as `pionc check`: a package with compile-time
+            // builtin requests is looked up under `K1` (its files read again).
+            // (Its `stat` of the `K0` signature is reused by the hit check.)
+            let sig_seen : Map[String, Bool] = Map([])
+            let (key, embed_bad, l_pre) = drv_embed_check_key(world, cache_dir, k0, fn() { drv_embed_env_node(world, node) }, node.paths, lint_pin, sig_seen)
             let sig_path = cache_dir + "/sig/" + key + ".pionsig"
             let stub_path = cache_dir + "/sig/" + key + ".pionstub"
             let mut cas_hit = false
             if !any_dep_err &&
-              drv_is_regular_file(sig_path) &&
+              !embed_bad &&
+              (sig_seen.contains(sig_path) || drv_is_regular_file(sig_path)) &&
               drv_is_regular_file(stub_path) &&
               drv_cas_pin_and_verify(world, cache_dir, lint_pin, [key], [sig_path, stub_path]) {
               match fs_read(world, sig_path) {
@@ -45571,23 +46321,32 @@ fn drv_lint_eval(
                 loaded_imported,
                 k,
               )
-              let cr = check_source_files_with_imports_mapped(
-                node.name,
-                node.paths,
-                node.sources,
-                k_imports,
-                node.dep_aliases,
-                node.deps,
-                true,
-                false,
-              )
+              let (cr, l_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(l_pre), fn() {
+                check_source_files_with_imports_mapped(
+                  node.name,
+                  node.paths,
+                  node.sources,
+                  k_imports,
+                  node.dep_aliases,
+                  node.deps,
+                  true,
+                  false,
+                )
+              })
               loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
-              if cr.diagnostics.length() > 0 {
-                let mut ei = 0
-                while ei < cr.diagnostics.length() {
-                  err_diags.push(cr.diagnostics[ei])
-                  ei = ei + 1
+              let (e_key, e_diags) = if cr.diagnostics.length() > 0 {
+                (key, cr.diagnostics)
+              } else {
+                match drv_embed_compile(world, cache_dir, k0, key, l_res, pin=Some(lint_pin)) {
+                  Err(e) => (key, drv_stub_err_diags(node.name, e))
+                  Ok((ek, res)) => (ek, res.diags)
                 }
+              }
+              let sig_path = cache_dir + "/sig/" + e_key + ".pionsig"
+              let stub_path = cache_dir + "/sig/" + e_key + ".pionstub"
+              let key = e_key
+              if e_diags.length() > 0 {
+                drv_push_diags(err_diags, e_diags)
                 pkg_has_err[k] = true
               } else {
                 let pionsig = emit_pionsig_tc(cr.pkg, cr.tc)
@@ -45597,12 +46356,11 @@ fn drv_lint_eval(
                   let p_cwd = drv_normalize_path(drv_abs_path(world, "."))
                   match drv_emit_pion_stub(world, cr.pkg, cr.tc, p_root, p_cwd) {
                     Err(msg) => {
-                      err_diags.push(drv_stub_err_diag(node.name, msg))
+                      drv_push_diags(err_diags, drv_stub_err_diags(node.name, msg))
                       pkg_has_err[k] = true
                     }
                     Ok(pionstub) => {
-                      let ok_sig = drv_write_cas_text_atomic(world, sig_path, pionsig)
-                      let ok_stub = drv_write_cas_text_atomic(world, stub_path, pionstub)
+                      let (ok_sig, ok_stub) = drv_publish_sig_stub(world, k0, key, cr.tc.embed_reqs.length() > 0, sig_path, pionsig, stub_path, Some(pionstub))
                       if ok_sig || ok_stub {
                         drv_cas_pin_add(lint_pin, key)
                         let s1 = fs_size(world, sig_path)
@@ -45686,23 +46444,22 @@ fn drv_lint_eval(
               manifest_apply_verify(prod_mem_sources, node.verify_enabled),
               node.no_io_enabled,
             )
-            let cr_prod = check_source_files_with_imports_mapped(
-              node.name,
-              all_prod_paths,
-              prod_check_sources,
-              k_imports,
-              node.dep_aliases,
-              node.deps,
-              true,
-              true,
-            )
+            let (cr_prod, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+              check_source_files_with_imports_mapped(
+                node.name,
+                all_prod_paths,
+                prod_check_sources,
+                k_imports,
+                node.dep_aliases,
+                node.deps,
+                true,
+                true,
+              )
+            })
             loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr_prod.tc })
-            if cr_prod.diagnostics.length() > 0 {
-              let mut ei = 0
-              while ei < cr_prod.diagnostics.length() {
-                err_diags.push(cr_prod.diagnostics[ei])
-                ei = ei + 1
-              }
+            let prod_diags = cr_prod.diagnostics
+            if prod_diags.length() > 0 {
+              drv_push_diags(err_diags, prod_diags)
               pkg_has_err[k] = true
             } else {
               let pionsig = emit_pionsig_tc(cr_prod.pkg, cr_prod.tc)
@@ -45811,16 +46568,20 @@ fn drv_lint_eval(
                     k,
                   )
                 }
-                check_source_files_with_imports_mapped(
-                  node.name,
-                  all_paths,
-                  all_check_sources,
-                  t_imports,
-                  tview.dep_aliases,
-                  tview.deps,
-                  true,
-                  true,
-                )
+                // (`*_test.pion` files resolve their requests like the rest.)
+                let (cr_t, _) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+                  check_source_files_with_imports_mapped(
+                    node.name,
+                    all_paths,
+                    all_check_sources,
+                    t_imports,
+                    tview.dep_aliases,
+                    tview.deps,
+                    true,
+                    true,
+                  )
+                })
+                cr_t
               } else {
                 cr_prod
               }
@@ -46035,16 +46796,18 @@ fn drv_lint_eval(
     }
     i = i + 1
   }
-  let cr = check_source_files_with_imports_mapped(
-    loaded.pkg_name,
-    loaded.paths,
-    mem_sources,
-    [],
-    [],
-    [],
-    false,
-    true,
-  )
+  let (cr, _) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
+    check_source_files_with_imports_mapped(
+      loaded.pkg_name,
+      loaded.paths,
+      mem_sources,
+      [],
+      [],
+      [],
+      false,
+      true,
+    )
+  })
   if cr.diagnostics.length() > 0 {
     return Ok(DrvLintEval::{
       warnings: lint_warnings,
@@ -49859,15 +50622,15 @@ fn drv_usage_text() -> String {
   "  pionc lint [--fix] [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc query defs|sig|callers|deps|analyze [--locked] [--offline] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc emit-sig <input1> [input2 ...]\n" +
-  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-o <out>] [input1 ...]\n" +
-  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
+  "  pionc build [--diag-compile=<path.json>] [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--locked] [--offline] [--target arm64_apple|amd64_apple|amd64_sysv|amd64_win|arm64_win|arm64|rv64|ios_arm64|ios_sim_arm64|android_arm64|android_x64|wasm32|<linux>-gnu.X.Y|<linux>-musl|<triple>[,<spec>...] [--out-dir <dir>] [--json]] [--strip] [--wasm-names] [--wasm-trap-panic] [--wasm-plugin] [--emit-web-rt [path]] [--sysroot <dir>] [--entry-symbol <name>] [--init-symbol <name>] [--no-main] [--emit-ssa <path>] [--emit-asm <path>] [--emit-obj <path>] [--emit-staticlib <path.a>] [--emit-cdylib <path.so|.dylib>] [--jobs <n>] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-o <out>] [input1 ...]\n" +
+  "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <name|#index>] [--json]\n" +
   "  pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]\n" +
   "  pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--release] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
-  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [input1 ...]\n" +
+  "  pionc test [--release|--dev] [--json] [--locked] [--offline] [--target <target>] [--package <name>|-p <name>]... [--exclude <name>]... [--deps|--no-deps|--only-pkg] [--filter <name>] [--jobs <n>] [--isolate] [--no-run [-o <out>]] [-l <lib>|--link <lib>] [-D KEY=VALUE]... [input1 ...]\n" +
   "  pionc doc [-p <pkg>]... [--filter <substr>] [--target <target>] [--json] [input1 ...]\n" +
   "  pionc docs [<topic> [<heading>] | <symbol> | search <words...>] [--topic <t>] [--search <q>] [--limit <n>] [--json]\n" +
   "  pionc extract-lean --out <dir> [--pkg <name>] [--locked] [--offline] [--json] [input]\n" +
@@ -50395,14 +51158,14 @@ fn drv_prepare_script_source(
     "fn main(world : World) -> Unit { let __pion_script_val : String = { " +
     body +
     "\n}; io_println(world, __pion_script_val) }\n"
-  if check_source_files_full(pkg_name, [virtual_path], [wrapped_str]).diagnostics.length() == 0 {
+  if drv_tc_types(fn() { check_source_files_full(pkg_name, [virtual_path], [wrapped_str]) }).diagnostics.length() == 0 {
     return wrapped_str
   }
   let wrapped_tostr = head +
     "fn main(world : World) -> Unit { let __pion_script_val = { " +
     body +
     "\n}; io_println(world, __pion_script_val.to_string()) }\n"
-  if check_source_files_full(pkg_name, [virtual_path], [wrapped_tostr]).diagnostics.length() == 0 {
+  if drv_tc_types(fn() { check_source_files_full(pkg_name, [virtual_path], [wrapped_tostr]) }).diagnostics.length() == 0 {
     return wrapped_tostr
   }
   head + "fn main(world : World) -> Unit { " + body + "\n}\n"
@@ -51031,16 +51794,18 @@ fn drv_main_dispatch(world : World) -> Int {
                     a_dep_targets.push(dt)
                     adi = adi + 1
                   }
-                  let cr = check_source_files_with_imports_mapped(
-                    aname,
-                    node.paths,
-                    node.sources,
-                    imported,
-                    node.dep_aliases,
-                    a_dep_targets,
-                    true,
-                    true,
-                  )
+                  let cr = drv_tc_types(fn() {
+                    check_source_files_with_imports_mapped(
+                      aname,
+                      node.paths,
+                      node.sources,
+                      imported,
+                      node.dep_aliases,
+                      a_dep_targets,
+                      true,
+                      true,
+                    )
+                  })
                   let mut di = 0
                   while di < cr.diagnostics.length() {
                     all_diags.push(cr.diagnostics[di])
@@ -51064,14 +51829,16 @@ fn drv_main_dispatch(world : World) -> Int {
               return 1
             }
             Ok(pair) => {
-              let cr = check_source_files_with_imports_ex(
-                drv_basename_pkg(targets[0]),
-                pair.paths,
-                pair.sources,
-                [],
-                false,
-                true,
-              )
+              let cr = drv_tc_types(fn() {
+                check_source_files_with_imports_ex(
+                  drv_basename_pkg(targets[0]),
+                  pair.paths,
+                  pair.sources,
+                  [],
+                  false,
+                  true,
+                )
+              })
               io_println(world, query_analyze_packages_json([cr], cr.diagnostics))
               return if cr.diagnostics.length() == 0 { 0 } else { 1 }
             }
@@ -51084,14 +51851,16 @@ fn drv_main_dispatch(world : World) -> Int {
           return 1
         }
         Ok(loaded) => {
-          let cr = check_source_files_with_imports_ex(
-            loaded.pkg_name,
-            loaded.paths,
-            loaded.sources,
-            [],
-            false,
-            true,
-          )
+          let cr = drv_tc_types(fn() {
+            check_source_files_with_imports_ex(
+              loaded.pkg_name,
+              loaded.paths,
+              loaded.sources,
+              [],
+              false,
+              true,
+            )
+          })
           io_println(world, query_analyze_packages_json([cr], cr.diagnostics))
           return if cr.diagnostics.length() == 0 { 0 } else { 1 }
         }
@@ -51278,9 +52047,16 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut multi_out_dir = ""
     let mut build_json = false
     let mut strip_opt = false
+    let defines : Map[String, String] = Map([])
+    let define_errs : Array[String] = []
     let mut i = 2
     while i < args.length() {
       let a = args[i]
+      let nd = drv_take_define_arg(args, i, defines, define_errs)
+      if nd > 0 {
+        i = i + nd
+        continue
+      }
       let nl = drv_parse_link_flag(args, i, libs)
       if nl > 0 {
         i = i + nl
@@ -51394,6 +52170,9 @@ fn drv_main_dispatch(world : World) -> Int {
         targets.push(a)
       }
       i = i + 1
+    }
+    if define_errs.length() > 0 {
+      return drv_cmd_fail(world, build_json, define_errs[0])
     }
     match drv_check_source_inputs(targets) {
       Err(msg) => return drv_cmd_fail(world, build_json, msg)
@@ -51797,6 +52576,7 @@ fn drv_main_dispatch(world : World) -> Int {
       prof_mask,
       diag=diag,
       init_symbol=init_symbol,
+      defines=defines,
     )
     let mut final_ok = true
     let mut final_err = ""
@@ -51860,10 +52640,19 @@ fn drv_main_dispatch(world : World) -> Int {
     let strip_seen : Array[String] = []
     let prog_args : Array[String] = []
     let mut after_sep = false
+    let defines : Map[String, String] = Map([])
+    let define_errs : Array[String] = []
     let mut i = 2
     while i < args.length() {
       let a = args[i]
       let has_target = target != "" || has_eval
+      if !after_sep && !has_target {
+        let nd = drv_take_define_arg(args, i, defines, define_errs)
+        if nd > 0 {
+          i = i + nd
+          continue
+        }
+      }
       if !after_sep && !has_target {
         let nl = drv_parse_link_flag(args, i, libs)
         if nl > 0 {
@@ -51945,6 +52734,9 @@ fn drv_main_dispatch(world : World) -> Int {
         prog_args.push(a)
       }
       i = i + 1
+    }
+    if define_errs.length() > 0 {
+      return drv_cmd_fail(world, as_json, define_errs[0])
     }
     if prof_mask != 0 && !explicit_dev {
       release = true
@@ -52091,6 +52883,7 @@ fn drv_main_dispatch(world : World) -> Int {
       prof_mask,
       Some(run_pin),
       inline_loaded,
+      defines=defines,
     ) {
       Err(msg) => {
         drv_cas_pin_close(world, run_pin)
@@ -52250,9 +53043,16 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut jobs = drv_default_jobs(world)
     let libs : Array[String] = []
     let targets : Array[String] = []
+    let defines : Map[String, String] = Map([])
+    let define_errs : Array[String] = []
     let mut i = 2
     while i < args.length() {
       let a = args[i]
+      let nd = drv_take_define_arg(args, i, defines, define_errs)
+      if nd > 0 {
+        i = i + nd
+        continue
+      }
       let nl = drv_parse_link_flag(args, i, libs)
       if nl > 0 {
         i = i + nl
@@ -52439,6 +53239,9 @@ fn drv_main_dispatch(world : World) -> Int {
       }
     }
     let no_deps = !explicit_deps
+    if define_errs.length() > 0 {
+      return drv_cmd_fail(world, as_json, define_errs[0])
+    }
     return drv_run_tests_cmd(
       world,
       targets,
@@ -52456,6 +53259,7 @@ fn drv_main_dispatch(world : World) -> Int {
       explicit_release,
       no_run,
       out_bin_arg,
+      defines=defines,
     )
   } else if cmd == "doc" {
     let mut as_json = false
@@ -52854,16 +53658,18 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
                   )
                   mdi = mdi + 1
                 }
-                let cr = check_source_files_with_imports_mapped(
-                  lean_name,
-                  node.paths,
-                  node.sources,
-                  imported,
-                  node.dep_aliases,
-                  mapped_deps,
-                  true,
-                  false,
-                )
+                let cr = drv_tc_types(fn() {
+                  check_source_files_with_imports_mapped(
+                    lean_name,
+                    node.paths,
+                    node.sources,
+                    imported,
+                    node.dep_aliases,
+                    mapped_deps,
+                    true,
+                    false,
+                  )
+                })
                 let mut di = 0
                 while di < cr.diagnostics.length() {
                   diags.push(cr.diagnostics[di])
@@ -52884,7 +53690,9 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
     match drv_load_targets(world, targets) {
       Err(msg) => return drv_cmd_fail(world, as_json, msg)
       Ok(loaded) => {
-        let cr = check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+        let cr = drv_tc_types(fn() {
+          check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+        })
         let mut di = 0
         while di < cr.diagnostics.length() {
           diags.push(cr.diagnostics[di])
@@ -53116,7 +53924,7 @@ fn drv_ws_prepare_upstream(
       u = u + 1
     }
     drv_append_dep_alias_sigs(upstream_sigs, node)
-    let key = cas_compute_key(
+    let k0 = cas_compute_key(
       node.name,
       drv_cas_rel_paths(node),
       node.sources,
@@ -53125,10 +53933,17 @@ fn drv_ws_prepare_upstream(
       false,
       check_fp,
     )
-    let sig_path = cache_dir + "/sig/" + key + ".pionsig"
-    let stub_path = cache_dir + "/sig/" + key + ".pionstub"
+    // Compile-time builtins: the same lookup and publishing rule as `pionc
+    // check` (`drv_embed_check_key` / `drv_embed_compile`).
+    let sig_present : Map[String, Bool] = Map([])
+    let (key0, embed_bad, u_pre) = drv_embed_check_key(world, cache_dir, k0, fn() { drv_embed_env_node(world, node) }, node.paths, pin, sig_present)
+    let mut key = key0
+    let mut sig_path = cache_dir + "/sig/" + key + ".pionsig"
+    let mut stub_path = cache_dir + "/sig/" + key + ".pionstub"
     let mut cas_hit = false
-    if !any_dep_err && drv_is_regular_file(sig_path) && drv_is_regular_file(stub_path) {
+    if !any_dep_err && !embed_bad &&
+      (sig_present.contains(sig_path) || drv_is_regular_file(sig_path)) &&
+      drv_is_regular_file(stub_path) {
       match fs_read(world, sig_path) {
         Ok(sig_text) => {
           sig_hashes.set(node.name, drv_effective_sig_hash(sig_text, node, sig_hashes))
@@ -53162,23 +53977,40 @@ fn drv_ws_prepare_upstream(
         k,
         Some(upstream_diags),
       )
-      let cr = check_source_files_with_imports_mapped(
-        node.name,
-        node.paths,
-        node.sources,
-        k_imports,
-        node.dep_aliases,
-        node.deps,
-        true,
-        false,
-      )
+      let (cr, u_res) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), Some(u_pre), fn() {
+        check_source_files_with_imports_mapped(
+          node.name,
+          node.paths,
+          node.sources,
+          k_imports,
+          node.dep_aliases,
+          node.deps,
+          true,
+          false,
+        )
+      })
       cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
       cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
       loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
-      if cr.diagnostics.length() > 0 {
+      let mut embed_diags : Array[Diagnostic] = []
+      if cr.diagnostics.length() == 0 {
+        match drv_embed_compile(world, cache_dir, k0, key, u_res, pin=Some(pin)) {
+          Err(e) => embed_diags = drv_stub_err_diags(node.name, e)
+          Ok((ek, res)) => {
+            embed_diags = res.diags
+            if ek != key {
+              key = ek
+              sig_path = cache_dir + "/sig/" + key + ".pionsig"
+              stub_path = cache_dir + "/sig/" + key + ".pionstub"
+            }
+          }
+        }
+      }
+      let all_diags = if cr.diagnostics.length() > 0 { cr.diagnostics } else { embed_diags }
+      if all_diags.length() > 0 {
         let mut ei = 0
-        while ei < cr.diagnostics.length() {
-          upstream_diags.push(cr.diagnostics[ei])
+        while ei < all_diags.length() {
+          upstream_diags.push(all_diags[ei])
           ei = ei + 1
         }
         pkg_has_err[k] = true
@@ -53188,12 +54020,11 @@ fn drv_ws_prepare_upstream(
         if !any_dep_err {
           match drv_emit_pion_stub(world, cr.pkg, cr.tc, cr.tc.pkg_root, cr.tc.pkg_cwd) {
             Err(msg) => {
-              upstream_diags.push(drv_stub_err_diag(node.name, msg))
+              drv_push_diags(upstream_diags, drv_stub_err_diags(node.name, msg))
               pkg_has_err[k] = true
             }
             Ok(pionstub) => {
-              let _ = drv_write_cas_text_atomic(world, sig_path, pionsig)
-              let _ = drv_write_cas_text_atomic(world, stub_path, pionstub)
+              let _ = drv_publish_sig_stub(world, k0, key, cr.tc.embed_reqs.length() > 0, sig_path, pionsig, stub_path, Some(pionstub))
               stub_paths[k] = stub_path
               drv_cas_pin_add(pin, key)
               new_keys.push(key)
@@ -53772,17 +54603,19 @@ fn drv_run_query_types_cmd(
       ti = ti + 1
     }
   }
-  let cr = check_parsed_files_with_imports_types(
-    snap.pkg_name,
-    parsed_files,
-    parse_diags,
-    snap.root_imports,
-    snap.dep_aliases,
-    snap.deps,
-    snap.multi_pkg,
-    0,
-    Map([]),
-  )
+  let cr = drv_tc_types(fn() {
+    check_parsed_files_with_imports_types(
+      snap.pkg_name,
+      parsed_files,
+      parse_diags,
+      snap.root_imports,
+      snap.dep_aliases,
+      snap.deps,
+      snap.multi_pkg,
+      0,
+      Map([]),
+    )
+  })
   let all_diags : Array[Diagnostic] = []
   i = 0
   while i < snap.upstream_diags.length() {
@@ -54436,30 +55269,34 @@ fn drv_run_check_server_cmd(
       si = si + 1
     }
 
-    let cr = if include_types {
-      check_parsed_files_with_imports_types(
-        snap.pkg_name,
-        parsed_files,
-        parse_diags,
-        snap.root_imports,
-        snap.dep_aliases,
-        snap.deps,
-        snap.multi_pkg,
-        filter_mode,
-        qt_filter_paths,
-      )
-    } else {
-      check_parsed_files_with_imports_mapped(
-        snap.pkg_name,
-        parsed_files,
-        parse_diags,
-        snap.root_imports,
-        snap.dep_aliases,
-        snap.deps,
-        snap.multi_pkg,
-        false,
-      )
-    }
+    // Compile-time builtins resolve per request, exactly as `pionc check`
+    // does: the embedded files are read now (no table outlives the request).
+    let (cr, _) = drv_tc(world, Some(fn() { drv_server_embed_env(world, snap) }), None, fn() {
+      if include_types {
+        check_parsed_files_with_imports_types(
+          snap.pkg_name,
+          parsed_files,
+          parse_diags,
+          snap.root_imports,
+          snap.dep_aliases,
+          snap.deps,
+          snap.multi_pkg,
+          filter_mode,
+          qt_filter_paths,
+        )
+      } else {
+        check_parsed_files_with_imports_mapped(
+          snap.pkg_name,
+          parsed_files,
+          parse_diags,
+          snap.root_imports,
+          snap.dep_aliases,
+          snap.deps,
+          snap.multi_pkg,
+          false,
+        )
+      }
+    })
 
     let all_diags : Array[Diagnostic] = []
     let mut di = 0
@@ -55831,6 +56668,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let wopt_tag = drv_wasm_opt_cas_tag(world, wopt_bin)
     let pkg_ssas : Array[String] = []
     let wasm_bench_unit_syms : Array[String] = []
+    let bench_blobs : Map[String, String] = Map([])
     let mut bench_res = qbe_bench_emit_empty()
     let mut pkg_name = "bench"
     if is_ws {
@@ -55876,21 +56714,24 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           }
           di = di + 1
         }
-        let cr = check_source_files_with_imports_mapped(
-          node.name,
-          node.paths,
-          node.sources,
-          k_imports,
-          node.dep_aliases,
-          node.deps,
-          true,
-          false,
-        )
+        let (cr, k_embed) = drv_tc(world, Some(fn() { drv_embed_env_node(world, node) }), None, fn() {
+          check_source_files_with_imports_mapped(
+            node.name,
+            node.paths,
+            node.sources,
+            k_imports,
+            node.dep_aliases,
+            node.deps,
+            true,
+            false,
+          )
+        })
         if cr.diagnostics.length() > 0 {
           drv_cas_pin_close(world, pin)
           return drv_cmd_fail(world, as_json, check_result_to_json(drv_annotate_split_pkg_diags(nodes, cr.diagnostics)))
         }
         loaded_imported[k] = Some(ImportedPkg::{ name: node.name, tc: cr.tc })
+        drv_embed_wasm_blobs(k_embed, bench_blobs)
         if k < n - 1 {
           let r = emit_qbe_package_multi_entry_target_opts_syms(
             cr.pkg,
@@ -55904,6 +56745,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             false,
             j2_mask,
             prof_mask != 0,
+            embed=k_embed.table,
           )
           let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
           let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
@@ -55923,6 +56765,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             true,
             prof_mask != 0,
             prof_mask != 0,
+            embed=k_embed.table,
           )
           let ns_prefix = "p_" + drv_wasm_ns_ident(node.name) + "__"
           let (ns_ssa, ns_syms) = wasm_namespace_local_ssa_with_syms(
@@ -55944,11 +56787,14 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         Ok(v) => v
       }
       pkg_name = loaded.pkg_name
-      let checked = check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+      let (checked, m_embed) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
+        check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+      })
       if checked.diagnostics.length() > 0 {
         drv_cas_pin_close(world, pin)
         return drv_cmd_fail(world, as_json, check_result_to_json(checked.diagnostics))
       }
+      drv_embed_wasm_blobs(m_embed, bench_blobs)
       bench_res = emit_qbe_benches_target(
         checked.pkg,
         checked.tc,
@@ -55957,6 +56803,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         true,
         prof_mask != 0,
         prof_mask != 0,
+        embed=m_embed.table,
       )
       pkg_ssas.push(cleanup_wasm32_rc_ssa_opts(bench_res.ssa, drv_j2_disable_mask(world)))
       wasm_bench_unit_syms.push(if prof_mask != 0 { bench_res.syms_sidecar } else { "" })
@@ -56014,6 +56861,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         prof_mask,
         0,
         fn(_s : String) -> Unit { () },
+        embed_blobs=bench_blobs,
       ) {
         Ok(b) => b
         Err(msg) => {
@@ -56127,6 +56975,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let mut bench_local_cstub = false
     let mut pkg_name = "bench"
     let mut bench_res = qbe_bench_emit_empty()
+    // Compile-time builtins of the benchmarked package (`embed_drv.pion`).
+    let mut bench_embed = embed_resolved_empty()
 
     if is_ws {
       let built = match drv_build_workspace_objects_entry(
@@ -56177,7 +57027,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       }
       pkg_name = built.root_pkg_name
       match built.root_checked {
-        Some(cr) =>
+        Some(cr) => {
+          bench_embed = built.root_embed
           bench_res = emit_qbe_benches_target(
             cr.pkg,
             cr.tc,
@@ -56188,7 +57039,9 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
             prof_mask != 0,
             prof_sites=no_inline_rc,
             j2_disable_mask=bench_j2_mask,
+            embed=bench_embed.table,
           )
+        }
         None => {
           drv_cas_pin_close(world, pin)
           return drv_cmd_fail(world, as_json, "failed to type-check root package for bench")
@@ -56203,11 +57056,14 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         Ok(v) => v
       }
       pkg_name = loaded.pkg_name
-      let checked = check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+      let (checked, b_res) = drv_tc(world, Some(fn() { drv_embed_env_manifestless(world, targets, false, Map([]), false) }), None, fn() {
+        check_source_files_full(loaded.pkg_name, loaded.paths, loaded.sources)
+      })
       if checked.diagnostics.length() > 0 {
         drv_cas_pin_close(world, pin)
         return drv_cmd_fail(world, as_json, check_result_to_json(checked.diagnostics))
       }
+      bench_embed = b_res
       bench_res = emit_qbe_benches_target(
         checked.pkg,
         checked.tc,
@@ -56218,6 +57074,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         prof_mask != 0,
         prof_sites=no_inline_rc,
         j2_disable_mask=bench_j2_mask,
+        embed=bench_embed.table,
       )
     }
 
@@ -56302,6 +57159,14 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         drv_cas_pin_close(world, pin)
         return drv_cmd_fail(world, as_json, "failed to write bench ssa: " + ssa_tmp)
       }
+      let bench_objs = match drv_embed_link_objs(world, cache_dir, qbe_target, apple_tools, "", [bench_embed], pin, dep_objs) {
+        Ok(v) => v
+        Err(e) => {
+          let _ = drv_drop_out_stage(world, bstage)
+          drv_cas_pin_close(world, pin)
+          return drv_cmd_fail(world, as_json, e)
+        }
+      }
       let built_res = drv_build_test_bin(
         world,
         apple_tools,
@@ -56317,7 +57182,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         true,
         link_opts,
         bench_fast_ld_flag,
-        dep_objs,
+        bench_objs,
         stamp,
         as_json,
       )

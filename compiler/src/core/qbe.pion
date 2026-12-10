@@ -163,6 +163,10 @@ pub struct QbeGen {
   i32_literal_used_syms : Map[String, Bool]
   imm_words_syms : Map[String, String]
   const_static_syms : Map[String, Bool]
+  /// Compile-time builtin values by call span (`embed~` of the emit entry points) and
+  /// the `ImmBytes` header each embedded content got in this unit.
+  mut embed : EmbedTable
+  embed_hdrs : Map[String, String]
   mut entry_symbol : String
   mut init_symbol : String
   mut extern_c_syms : Option[Map[String, Bool]]
@@ -10545,6 +10549,8 @@ fn qbe_new_for_target_name(
     i32_literal_used_syms: Map([]),
     imm_words_syms: Map([]),
     const_static_syms: Map([]),
+    embed: embed_table_empty(),
+    embed_hdrs: Map([]),
     entry_symbol: "",
     init_symbol: "",
     extern_c_syms: None,
@@ -21480,8 +21486,10 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
   emit_syms_sidecar : Bool,
   prof_sites~ : Bool = false,
   init_symbol~ : String = "",
+  embed~ : EmbedTable = embed_table_empty(),
 ) -> QbeEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_wasm, target_name)
+  g.embed = embed
   let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
   g.collect_syms = emit_syms_sidecar
   g.prof_sites = prof_sites && emit_syms_sidecar && !target_wasm
@@ -21749,7 +21757,30 @@ pub fn emit_qbe_package_multi_entry_target_opts_syms(
 }
 
 ///|
+/// A compile-time builtin's top-level `let` (`embed.pion`): its resolved value
+/// as static data (`""` for any other `let`). Decided from the declaration and
+/// the table alone, so it serves per-unit emission too.
+fn qbe_embed_let_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String {
+  match cd.value {
+    ECall(EIdent(_, _), _, csp) if g.embed.vals.length() > 0 =>
+      match g.embed.vals.get(embed_span_key(csp)) {
+        Some(v) => {
+          // The type checker admits only the builtin's exact result type.
+          if ty_to_string(cty) != embed_kind_ty_name(v.kind) {
+            panic("ICE: compile-time builtin `let " + cd.name + "` typed " + ty_to_string(cty))
+          }
+          if v.present { "l " + qbe_embed_data_sym(g, v) + " + 24" } else { "z 8" }
+        }
+        None => ""
+      }
+    _ => ""
+  }
+}
+
+///|
 fn qbe_try_static_const_data_rhs(g : QbeGen, cd : ConstDecl, cty : Ty) -> String {
+  let erhs = qbe_embed_let_rhs(g, cd, cty)
+  if erhs.length() > 0 { return erhs }
   if qbe_lookup_try_into_conv(g, expr_span(cd.value)) is Some(_) { return "" }
   match cty {
     TString =>
@@ -22194,6 +22225,37 @@ fn qbe_try_static_const_imm_bytes_rhs(g : QbeGen, cd : ConstDecl) -> String {
   }
   g.i32_literal_tables.push(data.to_string())
   "l " + sym + "_hdr + 24"
+}
+
+///|
+/// Header symbol of an embedded value: the interned string literal, or one
+/// static immortal `ImmBytes` header per content and unit whose words are
+/// inline or the blob's data symbol.
+fn qbe_embed_data_sym(g : QbeGen, v : EmbedVal) -> String {
+  if v.kind != EMBED_KIND_BYTES {
+    return "$pion_str_" + qbe_intern_string(g, v.text).to_string() + "_hdr"
+  }
+  match g.embed_hdrs.get(v.sha) {
+    Some(h) => return h
+    None => ()
+  }
+  let sym = "$" + qbe_imm_data_sym(g, "eb|" + v.sha)
+  let n = v.len.to_string()
+  let data = StringBuilder()
+  if v.len == 0 {
+    data.write_string("section \".rodata\" data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l 0, l 0, l 0 }\n")
+  } else {
+    let words = if embed_is_blob(g.embed, v) { "$" + embed_blob_sym(v.sha) } else { sym + "_words" }
+    if !embed_is_blob(g.embed, v) {
+      data.write_string("section \".rodata\" data " + words + " = align 1 { ")
+      qbe_emit_str_bytes_data(data, v.text)
+      data.write_string(" }\n")
+    }
+    data.write_string("data " + sym + "_hdr = align 8 { w 0, w 0, w 1, h 2, h 11, l 0, l " + n + ", l " + n + ", l " + words + " }\n")
+  }
+  g.i32_literal_tables.push(data.to_string())
+  g.embed_hdrs.set(v.sha, sym + "_hdr")
+  sym + "_hdr"
 }
 
 ///|
@@ -23144,6 +23206,8 @@ pub struct PreparedPackage {
   has_main : Bool
   unit_fn_effects : Map[String, SigFnEffect]
   pkg_fn_file : Map[String, Int]
+  /// Compile-time builtin values of each unit (`embed.pion`), set by the driver.
+  embed_units : Map[Int, EmbedTable]
 }
 
 ///|
@@ -23258,6 +23322,7 @@ pub fn cli_prepare_qbe_units(
     has_main: has_main,
     unit_fn_effects: parse_feff_lines(feff_lines),
     pkg_fn_file: qbe_build_pkg_fn_files(pkg),
+    embed_units: Map([]),
   }
   match on_phase {
     Some(observe) => observe("sig")
@@ -23296,6 +23361,7 @@ pub fn cli_prepare_qbe_units_selective(
     has_main: has_main,
     unit_fn_effects: unit_fn_effects,
     pkg_fn_file: qbe_build_pkg_fn_files(pkg),
+    embed_units: Map([]),
   })
 }
 
@@ -23376,6 +23442,10 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
 ) -> QbeUnitEmitResult {
   let tc = prep.tc
   let g = qbe_new_for_target_name(tc, release, true, target_name == "wasm32", target_name)
+  match prep.embed_units.get(unit_idx) {
+    Some(t) => g.embed = t
+    None => ()
+  }
   g.collect_syms = emit_syms_sidecar
   g.prof_sites = prof_sites && emit_syms_sidecar && !g.target_wasm
   g.j2_disable_mask = j2_disable_mask
@@ -23438,7 +23508,7 @@ pub fn emit_qbe_unit_entry_target_opts_syms(
       }
       let srhs = match cty {
         TImmArray(_) | TFixedArray(_) | TImmBytes => qbe_try_static_const_data_rhs(g, cd, cty)
-        _ => ""
+        _ => qbe_embed_let_rhs(g, cd, cty)
       }
       if srhs.length() > 0 {
         unit_static_rhs.set(cd.name, srhs)
@@ -23757,10 +23827,22 @@ pub fn cli_compile_qbe_entry_opts(
   prof_sites~ : Bool = false,
   on_phase~ : Option[(String) -> Unit] = None,
   init_symbol~ : String = "",
+  embed~ : Option[(TypeChecker, Array[Diagnostic]) -> Result[EmbedTable, String]] = None,
 ) -> Result[CompileQbeOut, String] {
   let checked = check_source_files_with_imports_mapped_plan(
     pkg_name, paths, sources, [], [], [], false, false, None, on_phase=on_phase,
   )
+  // The hook resolves the requests even after type errors, so a failed build
+  // reports the same diagnostics as `check` (it then always fails, with both
+  // lists merged).
+  let embed_tbl = match embed {
+    Some(resolve) =>
+      match resolve(checked.tc, checked.diagnostics) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+    None => embed_table_empty()
+  }
   if checked.diagnostics.length() > 0 {
     return Err(check_result_to_json(checked.diagnostics))
   }
@@ -23789,6 +23871,7 @@ pub fn cli_compile_qbe_entry_opts(
     emit_syms,
     prof_sites=prof_sites,
     init_symbol=init_symbol,
+    embed=embed_tbl,
   )
   match on_phase {
     Some(observe) => observe("emit")
@@ -23851,8 +23934,10 @@ pub fn emit_qbe_test_package_target_release_opts(
   target_name : String,
   release : Bool,
   j2_disable_mask : Int,
+  embed~ : EmbedTable = embed_table_empty(),
 ) -> QbeTestEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
+  g.embed = embed
   let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
   g.j2_disable_mask = j2_disable_mask
   let const_decls : Array[ConstDecl] = []
@@ -24236,8 +24321,10 @@ pub fn emit_qbe_benches_target(
   emit_syms_sidecar : Bool,
   prof_sites~ : Bool = false,
   j2_disable_mask~ : Int = 0,
+  embed~ : EmbedTable = embed_table_empty(),
 ) -> QbeBenchEmitResult {
   let g = qbe_new_for_target_name(tc, release, false, target_name == "wasm32", target_name)
+  g.embed = embed
   let dep_pkg_names = qbe_imported_dep_names(pkg, tc, dep_pkg_names)
   g.j2_disable_mask = j2_disable_mask
   g.collect_syms = emit_syms_sidecar

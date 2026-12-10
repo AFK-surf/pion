@@ -720,6 +720,11 @@ struct QtUndoEntry {
 
 ///|
 pub struct TypeChecker {
+  /// Accepted compile-time builtin calls (`embed.pion`), resolved by the driver.
+  embed_reqs : Array[EmbedReq]
+  /// The call that is the whole initializer of the top-level `let` being
+  /// checked (line 0 elsewhere): the only place a compile-time builtin may be.
+  mut embed_let_call : Span
   pkg_name : String
   mut pkg_root : String
   mut pkg_cwd : String
@@ -31745,6 +31750,10 @@ fn check_call_expr(
         }
         return check_expr(tc, env, a0, expected)
       }
+      let embed_kind = embed_builtin_kind(name)
+      if embed_kind >= 0 {
+        return tc_check_embed_call(tc, env, embed_kind, name, args, sp, expr_span(callee))
+      }
       if name == "physical_equal" {
         if env.in_verify || tc.record_analyze || env.record_pir_tys {
           tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), "builtin::physical_equal")
@@ -35903,6 +35912,8 @@ fn check_package_with_imports_mapped_plan_qt(
   let span_idx = span_index_new()
   let is_stub = pkg.files.length() > 0 && pkg.files[0].path.ends_with(".pionstub")
   let tc = TypeChecker::{
+    embed_reqs: [],
+    embed_let_call: span_new("", 0, 0),
     pkg_name: pkg.name,
     pkg_root: "",
     pkg_cwd: "",
@@ -38124,7 +38135,13 @@ fn check_package_with_imports_mapped_plan_qt(
           }
           let cd_has_move = if f.has_move_or_spawn { expr_has_move(cd.value) } else { false }
           env.track_unique = cd_has_move
+          tc.embed_let_call = if cd.is_thread_local { span_new("", 0, 0) } else { embed_let_call_span(cd.value) }
+          let embed_reqs0 = tc.embed_reqs.length()
           let vty = check_expr(tc, env, cd.value, Some(cty))
+          tc.embed_let_call = span_new("", 0, 0)
+          if tc.embed_reqs.length() > embed_reqs0 && ty_compat(cty, vty) {
+            tc_check_embed_let_type(tc, cd, cty)
+          }
           if cd_has_move {
             let cms = move_state_new()
             tc_check_moves_in_expr(tc, cms, cd.value)
