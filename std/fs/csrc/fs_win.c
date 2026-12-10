@@ -2146,6 +2146,14 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
         pion_ioerr_tag(err_buf, err_cap, PION_IOERR_INVALID_INPUT, ERROR_INVALID_PARAMETER);
         rc = -1;
     } else {
+        /* CopyFileExW's FAIL_IF_EXISTS follows a symlink at the destination
+         * name (a dangling one is written through): anything already there
+         * is AlreadyExists, as POSIX O_EXCL | O_NOFOLLOW says. */
+        if (GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES) {
+            set_win_err_at(err_buf, err_cap, "destination exists", wd, ERROR_FILE_EXISTS);
+            CloseHandle(h);
+            return -1;
+        }
         /* COPY_FILE_COPY_SYMLINK: if the file was swapped for a link after
          * the check, the link is copied, never what it points at. */
         if (CopyFileExW(ws, wd, NULL, NULL, NULL, COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_COPY_SYMLINK)) {
