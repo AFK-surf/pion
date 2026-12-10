@@ -500,6 +500,7 @@ PION_SHARD=2/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
 PION_SHARD=3/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
 PION_SHARD=4/5 sh "$ROOT_DIR/tests/e2e/p91_test_runner_cli/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_e2e.sh" "$PIONC2"
+sh "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.sh" "$PIONC2"
 # Skip 41s arm64_win seed compile on macOS (seed --seh check runs in scripts/test-linux.sh on Linux x86_64/ARM64;
 # Windows ARM64 covers the compiler via native self-hosting). Keep all 6 BSD awk mutants + fixture/pionc checks.
 P124_SKIP_SEED=1 sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$PIONC2"

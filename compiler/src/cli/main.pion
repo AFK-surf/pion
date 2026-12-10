@@ -9212,6 +9212,7 @@ struct DrvGitPruneCand {
   kind : String
   co : String
   rev : String
+  files : Int
   bytes : Int64
   last_used_ms : Int64
   superseded : Bool
@@ -9230,6 +9231,7 @@ struct DrvGitTmpOrphan {
 ///|
 struct DrvGitPruneStats {
   evicted : Int
+  evicted_files : Int
   failed_evictions : Int
   before_bytes : Int64
   after_bytes : Int64
@@ -9432,6 +9434,7 @@ fn drv_git_scan_prune_bucket(
         kind: kind,
         co: path,
         rev: name,
+        files: st.files,
         bytes: st.bytes,
         last_used_ms: used_ms,
         superseded: sup,
@@ -9472,14 +9475,21 @@ fn drv_git_scan_prune_bucket(
 /// `trash/` or `*.tmp.*`). Moves evicted dirs atomically into a locked `trash/`
 /// stage while holding `pins.flock` + non-blocking `trylock(<co>.flock)`, then
 /// recursively deletes read-only trees outside all locks. Never deletes `.flock`
-/// files or bare repos (`repos/`, `repos-v2/`).
+/// files or bare repos (`repos/`, `repos-v2/`). With `keep_revs` (`pionc cache
+/// pack-ci --locks`), every unpinned checkout whose rev is not in the set is
+/// evicted regardless of `git_max_bytes`, and kept revs are never evicted
+/// (except a superseded `sparse/<rev>`). `default_grace_ms` applies when
+/// `PION_GIT_PRUNE_GRACE_MS` is unset.
 fn drv_git_prune_checkouts(
   world : World,
   git_root : String,
   git_max_bytes : Int64,
+  keep_revs : Option[Map[String, Bool]],
+  default_grace_ms : Int64,
 ) -> Result[DrvGitPruneStats, String] {
   let zero = DrvGitPruneStats::{
     evicted: 0,
+    evicted_files: 0,
     failed_evictions: 0,
     before_bytes: 0L,
     after_bytes: 0L,
@@ -9493,7 +9503,10 @@ fn drv_git_prune_checkouts(
   let trash_orph = drv_git_sweep_trash(world, trash_root)
   drv_git_harden_repos_v2_for_gc(world, git_root)
   let now_ms = clock_now_ms(world)
-  let grace_ms = drv_parse_nonneg_int64(drv_env_str(world, "PION_GIT_PRUNE_GRACE_MS"), 60000L)
+  let grace_ms = drv_parse_nonneg_int64(
+    drv_env_str(world, "PION_GIT_PRUNE_GRACE_MS"),
+    default_grace_ms,
+  )
   let cands : Array[DrvGitPruneCand] = []
   let tmp_orphans : Array[DrvGitTmpOrphan] = []
   let b_co = drv_git_scan_prune_bucket(
@@ -9522,6 +9535,14 @@ fn drv_git_prune_checkouts(
       has_superseded = true
       break
     }
+    match keep_revs {
+      Some(k) =>
+        if !k.contains(cands[ci].rev) {
+          has_superseded = true
+          break
+        }
+      None => ()
+    }
     ci = ci + 1
   }
   let need_evict = before_bytes > git_max_bytes || has_superseded || tmp_orphans.length() > 0
@@ -9536,6 +9557,7 @@ fn drv_git_prune_checkouts(
     }
     return Ok(DrvGitPruneStats::{
       evicted: 0,
+      evicted_files: 0,
       failed_evictions: 0,
       before_bytes: before_bytes,
       after_bytes: before_bytes,
@@ -9594,6 +9616,7 @@ fn drv_git_prune_checkouts(
   }
   let mut remaining_bytes = before_bytes
   let mut evicted = 0
+  let mut evicted_files = 0
   let mut failed_evictions = 0
   let mut idx = 0
   while all_pins_readable && idx < cands.length() {
@@ -9601,7 +9624,11 @@ fn drv_git_prune_checkouts(
     let is_sup = c.kind == "sparse" &&
       drv_lstat_kind(git_root + "/checkouts/" + c.rev) == 2 &&
       drv_lstat_kind(git_root + "/checkouts/" + c.rev + ".ro") == 1
-    if !is_sup && remaining_bytes <= git_max_bytes {
+    let over_budget = match keep_revs {
+      Some(k) => !k.contains(c.rev)
+      None => remaining_bytes > git_max_bytes
+    }
+    if !is_sup && !over_budget {
       idx = idx + 1
       continue
     }
@@ -9636,6 +9663,7 @@ fn drv_git_prune_checkouts(
         let _ = fs_remove_if_exists(world, c.co + ".used")
         moved_trash.push(dst)
         evicted = evicted + 1
+        evicted_files = evicted_files + c.files
         remaining_bytes = remaining_bytes - c.bytes
         if remaining_bytes < 0L {
           remaining_bytes = 0L
@@ -9651,6 +9679,7 @@ fn drv_git_prune_checkouts(
   drv_git_drop_trash_stage(world, stage, moved_trash)
   Ok(DrvGitPruneStats::{
     evicted: evicted,
+    evicted_files: evicted_files,
     failed_evictions: failed_evictions,
     before_bytes: before_bytes,
     after_bytes: remaining_bytes,
@@ -44844,7 +44873,95 @@ fn drv_resolve_git_cache_max_bytes(
 }
 
 ///|
+/// LRU-evicts unprotected CAS index rows until their recorded bytes fit
+/// `max_bytes` (the shared core of `pionc cache prune` and `pionc cache
+/// pack-ci --max-mb`). Must run under `index.tsv.lock`. A row whose files
+/// fail to unlink is retained with its remaining on-disk bytes and added to
+/// `skip_protected` so later rounds pick other victims. Returns
+/// `(kept, evicted_ok, failed_keys)`.
+fn drv_cas_evict_to_budget(
+  world : World,
+  cache_dir : String,
+  entries : Array[CasEntry],
+  now : Int64,
+  max_bytes : Int64,
+  skip_protected : Array[String],
+) -> (Array[CasEntry], Int, Array[String]) {
+  let failed_ev : Array[String] = []
+  let mut cur_entries = entries
+  let mut evicted_ok = 0
+  let mut round = 0
+  while round < 32 {
+    let ev = cas_touch_and_evict_pinned(
+      cur_entries,
+      "__prune_sentinel__",
+      0L,
+      now,
+      max_bytes,
+      skip_protected,
+    )
+    let kept : Array[CasEntry] = []
+    let mut ki = 0
+    while ki < ev.kept.length() {
+      if ev.kept[ki].key != "__prune_sentinel__" {
+        kept.push(ev.kept[ki])
+      }
+      ki = ki + 1
+    }
+    if ev.evicted.length() == 0 {
+      cur_entries = kept
+      break
+    }
+    let round_failed : Array[String] = []
+    let mut evi = 0
+    while evi < ev.evicted.length() {
+      let ek = ev.evicted[evi]
+      if !drv_cas_remove_entry(world, cache_dir, ek) {
+        round_failed.push(ek)
+        failed_ev.push(ek)
+        skip_protected.push(ek)
+      } else {
+        evicted_ok = evicted_ok + 1
+      }
+      evi = evi + 1
+    }
+    cur_entries = drv_cas_retain_failed_evictions(world, cache_dir, cur_entries, kept, round_failed)
+    if round_failed.length() == 0 {
+      break
+    }
+    round = round + 1
+  }
+  (cur_entries, evicted_ok, failed_ev)
+}
+
+///|
 fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
+  let mut first = 2
+  while first < args.length() && args[first] == "--json" {
+    first = first + 1
+  }
+  if first < args.length() && args[first] == "pack-ci" {
+    let rest : Array[String] = [args[0], args[1]]
+    let mut ri = 2
+    while ri < args.length() {
+      if ri != first {
+        rest.push(args[ri])
+      }
+      ri = ri + 1
+    }
+    return drv_run_cache_pack_ci(world, rest, 2)
+  }
+  if first < args.length() && args[first] == "key" {
+    let rest : Array[String] = [args[0], args[1]]
+    let mut ri = 2
+    while ri < args.length() {
+      if ri != first {
+        rest.push(args[ri])
+      }
+      ri = ri + 1
+    }
+    return drv_run_cache_key(world, rest, 2)
+  }
   let mut as_json = false
   let mut ji = 2
   while ji < args.length() {
@@ -45072,51 +45189,14 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       skip_protected.push(protected[spi])
       spi = spi + 1
     }
-    let failed_ev : Array[String] = []
-    let mut cur_entries = entries
-    let mut evicted_ok = 0
-    let mut round = 0
-    while round < 32 {
-      let ev = cas_touch_and_evict_pinned(
-        cur_entries,
-        "__prune_sentinel__",
-        0L,
-        now,
-        max_bytes,
-        skip_protected,
-      )
-      let kept : Array[CasEntry] = []
-      let mut ki = 0
-      while ki < ev.kept.length() {
-        if ev.kept[ki].key != "__prune_sentinel__" {
-          kept.push(ev.kept[ki])
-        }
-        ki = ki + 1
-      }
-      if ev.evicted.length() == 0 {
-        cur_entries = kept
-        break
-      }
-      let round_failed : Array[String] = []
-      let mut evi = 0
-      while evi < ev.evicted.length() {
-        let ek = ev.evicted[evi]
-        if !drv_cas_remove_entry(world, cache_dir, ek) {
-          round_failed.push(ek)
-          failed_ev.push(ek)
-          skip_protected.push(ek)
-        } else {
-          evicted_ok = evicted_ok + 1
-        }
-        evi = evi + 1
-      }
-      cur_entries = drv_cas_retain_failed_evictions(world, cache_dir, cur_entries, kept, round_failed)
-      if round_failed.length() == 0 {
-        break
-      }
-      round = round + 1
-    }
-    let final_kept = cur_entries
+    let (final_kept, evicted_ok, failed_ev) = drv_cas_evict_to_budget(
+      world,
+      cache_dir,
+      entries,
+      now,
+      max_bytes,
+      skip_protected,
+    )
     let mut after_bytes = 0L
     let mut ki = 0
     while ki < final_kept.length() {
@@ -45141,7 +45221,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     )
     let orph_priv = drv_cleanup_stale_ws_stages_stats(world, cache_dir + "/priv_obj")
     drv_cleanup_stale_ws_stages(world, cache_dir + "/ssa_tmp")
-    let git_pr = match drv_git_prune_checkouts(world, git_root, git_max_bytes) {
+    let git_pr = match drv_git_prune_checkouts(world, git_root, git_max_bytes, None, 60000L) {
       Err(e) => return drv_cmd_fail(world, as_json, e)
       Ok(s) => s
     }
@@ -45236,8 +45316,1424 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
   drv_cmd_fail(
     world,
     as_json,
-    "unknown cache subcommand `" + sub + "` (expected stats|prune|clear)",
+    "unknown cache subcommand `" + sub + "` (expected stats|prune|clear|pack-ci|key)",
   )
+}
+
+///|
+/// Parses a `--name <v>` / `--name=<v>` option at `args[i]`: `None` when
+/// `args[i]` is not that option, `Some(Ok((value, next_i)))` on success, and
+/// `Some(Err(msg))` when the value is missing.
+fn drv_cache_opt_value(
+  args : Array[String],
+  i : Int,
+  name : String,
+) -> Option[Result[(String, Int), String]] {
+  let a = args[i]
+  if a == name {
+    if i + 1 >= args.length() {
+      return Some(Err(name + " requires a value"))
+    }
+    return Some(Ok((args[i + 1], i + 2)))
+  }
+  if drv_starts_with(a, name + "=") {
+    return Some(Ok((slice_str(a, name.length() + 1, a.length()), i + 1)))
+  }
+  None
+}
+
+///|
+/// Splits a comma-separated `--locks` list, dropping empty items.
+fn drv_cache_split_list(raw : String, out : Array[String]) -> Unit {
+  let parts = drv_split_char(raw, 44)
+  let mut i = 0
+  while i < parts.length() {
+    let t = drv_trim_ws(parts[i])
+    if t.length() > 0 {
+      out.push(t)
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// `[A-Za-z0-9._-]+`: the characters `pionc cache key` accepts in `--slot`
+/// and `--prefix` (safe in CI cache keys and shell words).
+fn drv_cache_key_safe_token(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = str_code_at(s, i)
+    let ok = (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c == 46 ||
+      c == 95 ||
+      c == 45
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Sorts and dedups strings by byte order (deterministic key input).
+fn drv_cache_sorted_unique(xs : Array[String]) -> Array[String] {
+  let v : Array[String] = []
+  let mut i = 0
+  while i < xs.length() {
+    v.push(xs[i])
+    i = i + 1
+  }
+  i = 1
+  while i < v.length() {
+    let cur = v[i]
+    let mut j = i
+    while j > 0 && lock_str_less(cur, v[j - 1]) {
+      v[j] = v[j - 1]
+      j = j - 1
+    }
+    v[j] = cur
+    i = i + 1
+  }
+  let out : Array[String] = []
+  i = 0
+  while i < v.length() {
+    if out.length() == 0 || out[out.length() - 1] != v[i] {
+      out.push(v[i])
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Canonical `os_arch` of a host target for `pionc cache key`.
+fn drv_cache_key_os_arch(host_target : String) -> String {
+  if host_target == "amd64_sysv" {
+    "linux-x64"
+  } else if host_target == "arm64" {
+    "linux-arm64"
+  } else if host_target == "rv64" {
+    "linux-riscv64"
+  } else if host_target == "arm64_apple" {
+    "darwin-arm64"
+  } else if host_target == "amd64_apple" {
+    "darwin-x64"
+  } else if host_target == "amd64_win" {
+    "win32-x64"
+  } else if host_target == "arm64_win" {
+    "win32-arm64"
+  } else {
+    host_target
+  }
+}
+
+///|
+fn drv_cache_key_hash16(text : String) -> String {
+  slice_str(drv_sha256_str(text), 0, 16)
+}
+
+///|
+/// Appends `<label>\t<sha256>` of one toolchain file to the `pion_id` input;
+/// a missing optional file is skipped, a missing required one is an error.
+fn drv_cache_key_add_file(
+  world : World,
+  sb : StringBuilder,
+  label : String,
+  path : String,
+  required : Bool,
+) -> Result[Unit, String] {
+  if path.length() == 0 || !fs_exists(world, path) {
+    if required {
+      return Err("cannot locate " + label + " (tried `" + path + "`)")
+    }
+    return Ok(())
+  }
+  match drv_cas_sha256_file_uncached(path) {
+    Some(h) => {
+      sb.write_string(label)
+      sb.write_string("\t")
+      sb.write_string(h)
+      sb.write_string("\n")
+      Ok(())
+    }
+    None => Err("cannot hash " + label + " `" + path + "`")
+  }
+}
+
+///|
+/// `pion_id`: SHA-256 (first 16 hex) over the content hashes of the running
+/// `pionc`, the resolved `qbe` and `libpionrt.a`, and — when present — the
+/// on-demand `libpionrt_simd.a` and the Wasm JS runtimes. Labels, not paths,
+/// enter the hash, so a relocated identical toolchain keeps its id.
+fn drv_cache_key_pion_id(world : World, host_target : String) -> Result[String, String] {
+  let sb = StringBuilder()
+  sb.write_string("pion-id-v1\n")
+  match drv_cache_key_add_file(world, sb, "pionc", drv_self_exe_path(world), true) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  match drv_cache_key_add_file(world, sb, "qbe", drv_find_tool_path(world, drv_resolve_qbe_bin(world)), true) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  let rt = match drv_resolve_rt_lib_quiet(world, host_target, true) {
+    Ok(p) => p
+    Err(e) => return Err(e)
+  }
+  match drv_cache_key_add_file(world, sb, "libpionrt.a", rt, true) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  match drv_cache_key_add_file(world, sb, "libpionrt_simd.a", drv_resolve_simd_rt_lib(world, host_target, rt), false) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  match drv_cache_key_add_file(world, sb, "pion_wasm_rt.mjs", drv_resolve_wasm_rt(world), false) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  match drv_cache_key_add_file(world, sb, "pion_wasm_rt_web.mjs", drv_resolve_wasm_web_rt(world), false) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  Ok(drv_cache_key_hash16(sb.to_string()))
+}
+
+///|
+/// `cc_abi`: SHA-256 (first 16 hex) over the C compiler's `--version` output
+/// and, on a macOS host, `xcrun --show-sdk-version`. Never reads runner image
+/// metadata such as `ImageVersion`.
+fn drv_cache_key_cc_abi(
+  world : World,
+  host_target : String,
+  cc_opt : String,
+) -> Result[String, String] {
+  let explicit = cc_opt.length() > 0
+  let cc_raw = if explicit {
+    cc_opt
+  } else {
+    drv_resolve_cc_driver(world, host_target, false)
+  }
+  let cc_path = drv_find_tool_path(world, cc_raw)
+  let sb = StringBuilder()
+  sb.write_string("cc-abi-v1\n")
+  if cc_path.length() == 0 {
+    if explicit {
+      return Err("C compiler `" + cc_opt + "` not found")
+    }
+    sb.write_string("cc:none\n")
+  } else if drv_is_cl_exe_driver(cc_path) {
+    // MSVC `cl.exe` prints its version banner on stderr only: hash the
+    // driver binary itself (exact per MSVC version/patch, no subprocess).
+    match drv_cas_sha256_file_uncached(cc_path) {
+      Some(h) => {
+        sb.write_string("cl:")
+        sb.write_string(h)
+        sb.write_string("\n")
+      }
+      None => return Err("cannot hash C compiler `" + cc_path + "`")
+    }
+  } else {
+    match proc_exec_capture(world, [cc_path, "--version"]) {
+      Ok(out) => {
+        sb.write_string("cc:")
+        sb.write_string(out)
+        sb.write_string("\n")
+      }
+      Err(e) => return Err("cannot run C compiler `" + cc_path + " --version`: " + e)
+    }
+  }
+  if drv_target_is_apple(host_target) {
+    match proc_exec_capture(world, ["xcrun", "--show-sdk-version"]) {
+      Ok(out) => {
+        sb.write_string("sdk:")
+        sb.write_string(drv_trim_ws(out))
+        sb.write_string("\n")
+      }
+      Err(_) => sb.write_string("sdk:none\n")
+    }
+  }
+  Ok(drv_cache_key_hash16(sb.to_string()))
+}
+
+///|
+/// `locks_hash`: `"none"` without lockfiles, else SHA-256 (first 16 hex) over
+/// the sorted, deduplicated normalized paths (as given) and the SHA-256 of each
+/// file's content. A missing or unreadable file is an error (fail-closed).
+fn drv_cache_key_locks_hash(world : World, locks : Array[String]) -> Result[String, String] {
+  if locks.length() == 0 {
+    return Ok("none")
+  }
+  let norm : Array[String] = []
+  let mut i = 0
+  while i < locks.length() {
+    norm.push(drv_normalize_path(locks[i]))
+    i = i + 1
+  }
+  let paths = drv_cache_sorted_unique(norm)
+  let sb = StringBuilder()
+  sb.write_string("locks-v1\n")
+  i = 0
+  while i < paths.length() {
+    let p = paths[i]
+    if !fs_exists(world, p) || fs_is_dir(world, p) {
+      return Err("lockfile `" + p + "` does not exist or is not a file")
+    }
+    match drv_cas_sha256_file_uncached(p) {
+      Some(h) => {
+        sb.write_string(p)
+        sb.write_string("\t")
+        sb.write_string(h)
+        sb.write_string("\n")
+      }
+      None => return Err("cannot read lockfile `" + p + "`")
+    }
+    i = i + 1
+  }
+  Ok(drv_cache_key_hash16(sb.to_string()))
+}
+
+///|
+/// `pionc cache key [--slot <name>] [--locks <p1,p2,...>] [--cc <path>]
+/// [--prefix <str>] [--json]`: a deterministic CI cache key
+/// `<prefix>-<slot>-<os_arch>-<pion_id>-<cc_abi>-<locks_hash>` plus its
+/// `restore_prefix` (the key without `<locks_hash>`). Text mode prints only
+/// the key, for `KEY=$(pionc cache key ...)`.
+fn drv_run_cache_key(world : World, args : Array[String], start : Int) -> Int {
+  let mut as_json = false
+  let mut ji = start
+  while ji < args.length() {
+    if args[ji] == "--json" {
+      as_json = true
+    }
+    ji = ji + 1
+  }
+  let mut slot = "default"
+  let mut prefix = "pion-cas-v1"
+  let mut cc_opt = ""
+  let mut cc_set = false
+  let mut locks_given = false
+  let locks : Array[String] = []
+  let mut i = start
+  while i < args.length() {
+    let a = args[i]
+    if a == "--json" {
+      i = i + 1
+      continue
+    }
+    match drv_cache_opt_value(args, i, "--slot") {
+      Some(Err(e)) => return drv_cmd_fail(world, as_json, e)
+      Some(Ok((v, ni))) => {
+        slot = v
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    match drv_cache_opt_value(args, i, "--prefix") {
+      Some(Err(e)) => return drv_cmd_fail(world, as_json, e)
+      Some(Ok((v, ni))) => {
+        prefix = v
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    match drv_cache_opt_value(args, i, "--cc") {
+      Some(Err(e)) => return drv_cmd_fail(world, as_json, e)
+      Some(Ok((v, ni))) => {
+        cc_opt = v
+        cc_set = true
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    match drv_cache_opt_value(args, i, "--locks") {
+      Some(Err(e)) => return drv_cmd_fail(world, as_json, e)
+      Some(Ok((v, ni))) => {
+        locks_given = true
+        drv_cache_split_list(v, locks)
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    return drv_cmd_fail(world, as_json, "unexpected argument `" + a + "` for `pionc cache key`")
+  }
+  if !drv_cache_key_safe_token(slot) {
+    return drv_cmd_fail(world, as_json, "invalid --slot `" + slot + "` (expected [A-Za-z0-9._-]+)")
+  }
+  if !drv_cache_key_safe_token(prefix) {
+    return drv_cmd_fail(
+      world,
+      as_json,
+      "invalid --prefix `" + prefix + "` (expected [A-Za-z0-9._-]+)",
+    )
+  }
+  if cc_set && cc_opt.length() == 0 {
+    return drv_cmd_fail(world, as_json, "--cc requires a non-empty path")
+  }
+  if locks_given && locks.length() == 0 {
+    return drv_cmd_fail(world, as_json, "--locks requires at least one lockfile path")
+  }
+  let host_target = drv_host_native_target(world)
+  let os_arch = drv_cache_key_os_arch(host_target)
+  let pion_id = match drv_cache_key_pion_id(world, host_target) {
+    Ok(v) => v
+    Err(e) => return drv_cmd_fail(world, as_json, e)
+  }
+  let cc_abi = match drv_cache_key_cc_abi(world, host_target, cc_opt) {
+    Ok(v) => v
+    Err(e) => return drv_cmd_fail(world, as_json, e)
+  }
+  let locks_hash = match drv_cache_key_locks_hash(world, locks) {
+    Ok(v) => v
+    Err(e) => return drv_cmd_fail(world, as_json, e)
+  }
+  let restore_prefix = prefix + "-" + slot + "-" + os_arch + "-" + pion_id + "-" + cc_abi + "-"
+  let key = restore_prefix + locks_hash
+  if as_json {
+    let sb = StringBuilder()
+    sb.write_string("{\"ok\":true,\"prefix\":")
+    sb.write_string(json_quote(prefix))
+    sb.write_string(",\"slot\":")
+    sb.write_string(json_quote(slot))
+    sb.write_string(",\"os_arch\":")
+    sb.write_string(json_quote(os_arch))
+    sb.write_string(",\"pion_id\":")
+    sb.write_string(json_quote(pion_id))
+    sb.write_string(",\"cc_abi\":")
+    sb.write_string(json_quote(cc_abi))
+    sb.write_string(",\"locks_hash\":")
+    sb.write_string(json_quote(locks_hash))
+    sb.write_string(",\"key\":")
+    sb.write_string(json_quote(key))
+    sb.write_string(",\"restore_prefix\":")
+    sb.write_string(json_quote(restore_prefix))
+    sb.write_string("}")
+    io_println(world, sb.to_string())
+  } else {
+    io_println(world, key)
+  }
+  0
+}
+
+///|
+/// The work queue of `pionc cache pack-ci --locks`: kept revs plus the
+/// `(rev, in-repo dir)` manifest locations still to scan, deduplicated per
+/// location (not per rev), so two packages of one monorepo commit reached
+/// along different paths are both scanned.
+struct DrvPackCiKeep {
+  keep : Map[String, Bool]
+  queued : Map[String, Bool]
+  work_rev : Array[String]
+  work_dir : Array[String]
+}
+
+///|
+/// Keeps `rev` and queues its in-repo directory `sub` (`""` = repo root) for
+/// the manifest walk. A `sub` escaping the repository is ignored (the rev is
+/// still kept).
+fn drv_pack_ci_keep_rev(st : DrvPackCiKeep, rev : String, sub : String) -> Unit {
+  if !lock_is_hex_oid(rev) {
+    return
+  }
+  st.keep.set(rev, true)
+  let ns = pkg_normalize_subdir(sub)
+  let rel = if ns.length() == 0 {
+    Some("")
+  } else {
+    drv_git_resolve_in_repo("", ns)
+  }
+  match rel {
+    Some(r) => {
+      let qk = rev + "|" + r
+      if !st.queued.contains(qk) {
+        st.queued.set(qk, true)
+        st.work_rev.push(rev)
+        st.work_dir.push(r)
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+fn drv_pack_ci_add_lock_revs(st : DrvPackCiKeep, entries : Array[LockEntry]) -> Unit {
+  let mut i = 0
+  while i < entries.length() {
+    drv_pack_ci_keep_rev(st, entries[i].rev, entries[i].subdir)
+    i = i + 1
+  }
+}
+
+///|
+/// Git deps with an explicit full hex `rev` are kept; inside a cached checkout
+/// (`at_rev` non-empty) relative `path` deps stay in the same commit and queue
+/// their directory `at_dir/<path>` for scanning too.
+fn drv_pack_ci_add_dep_revs(
+  st : DrvPackCiKeep,
+  deps : Array[ManifestDep],
+  at_rev : String,
+  at_dir : String,
+) -> Unit {
+  let mut i = 0
+  while i < deps.length() {
+    let d = deps[i]
+    if d.git.length() > 0 {
+      drv_pack_ci_keep_rev(st, d.rev, d.subdir)
+    } else if at_rev.length() > 0 && d.path.length() > 0 && !d.std {
+      match drv_git_resolve_in_repo(at_dir, d.path) {
+        Some(r) => drv_pack_ci_keep_rev(st, at_rev, r)
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+}
+
+///|
+fn drv_pack_ci_add_manifest(
+  st : DrvPackCiKeep,
+  mf : PackageManifest,
+  at_rev : String,
+  at_dir : String,
+) -> Unit {
+  drv_pack_ci_add_dep_revs(st, mf.deps, at_rev, at_dir)
+  drv_pack_ci_add_dep_revs(st, mf.dev_deps, at_rev, at_dir)
+  drv_pack_ci_add_dep_revs(st, mf.workspace_deps, at_rev, at_dir)
+}
+
+///|
+/// The git revs `pionc cache pack-ci --locks` keeps: every full hex `rev` of
+/// the given `pion.lock` files (a `pion.toml` contributes its explicit git
+/// `rev`s and the `pion.lock` beside it), closed over the manifests found in
+/// the cached checkouts of kept revs: for every `(rev, dir)` reached — the
+/// repo root, each locked `subdir`, and in-repo relative `path` deps —
+/// `checkouts/<rev>/<dir>` and `sparse/<rev>/<dir>` contribute their
+/// `pion.toml` and `pion.lock`. A listed file that is missing or does not
+/// parse is an error (fail-closed: nothing is pruned).
+fn drv_pack_ci_collect_keep_revs(
+  world : World,
+  locks : Array[String],
+  git_root : String,
+) -> Result[Map[String, Bool], String] {
+  let st = DrvPackCiKeep::{
+    keep: Map([]),
+    queued: Map([]),
+    work_rev: [],
+    work_dir: [],
+  }
+  let mut i = 0
+  while i < locks.length() {
+    let p = locks[i]
+    if !fs_exists(world, p) || fs_is_dir(world, p) {
+      return Err("lockfile `" + p + "` does not exist or is not a file")
+    }
+    let txt = match fs_read(world, p) {
+      Ok(t) => t
+      Err(e) => return Err("cannot read lockfile `" + p + "`: " + e)
+    }
+    if drv_ends_with(p, ".toml") {
+      match parse_pion_toml(txt) {
+        Ok(mf) => drv_pack_ci_add_manifest(st, mf, "", "")
+        Err(e) => return Err("cannot parse `" + p + "`: " + e)
+      }
+      let pdir = drv_path_dirname(p)
+      let sib_path = if pdir.length() == 0 {
+        "pion.lock"
+      } else {
+        drv_join_path(pdir, "pion.lock")
+      }
+      if drv_lstat_kind(sib_path) == 1 {
+        match fs_read(world, sib_path) {
+          Ok(lt) =>
+            match parse_pion_lock(lt) {
+              Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
+              Err(e) => return Err("cannot parse `" + sib_path + "`: " + e)
+            }
+          Err(e) => return Err("cannot read `" + sib_path + "`: " + e)
+        }
+      }
+    } else {
+      match parse_pion_lock(txt) {
+        Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
+        Err(e) => return Err("cannot parse lockfile `" + p + "`: " + e)
+      }
+    }
+    i = i + 1
+  }
+  // Transitive closure over manifests inside cached checkouts (best-effort:
+  // it can only add revs to keep, never drop one).
+  let mut wi = 0
+  while wi < st.work_rev.length() && wi < 100000 {
+    let rev = st.work_rev[wi]
+    let rel = st.work_dir[wi]
+    let bases = [git_root + "/checkouts/" + rev, git_root + "/sparse/" + rev]
+    let mut bi = 0
+    while bi < bases.length() {
+      let dir = if rel.length() == 0 { bases[bi] } else { bases[bi] + "/" + rel }
+      if drv_lstat_kind(bases[bi]) == 2 && drv_lstat_kind(dir) == 2 {
+        let mp = dir + "/pion.toml"
+        if drv_lstat_kind(mp) == 1 {
+          match fs_read(world, mp) {
+            Ok(t) =>
+              match parse_pion_toml(t) {
+                Ok(mf) => drv_pack_ci_add_manifest(st, mf, rev, rel)
+                Err(_) => ()
+              }
+            Err(_) => ()
+          }
+        }
+        let lp = dir + "/pion.lock"
+        if drv_lstat_kind(lp) == 1 {
+          match fs_read(world, lp) {
+            Ok(t) =>
+              match parse_pion_lock(t) {
+                Ok(ents) => drv_pack_ci_add_lock_revs(st, ents)
+                Err(_) => ()
+              }
+            Err(_) => ()
+          }
+        }
+      }
+      bi = bi + 1
+    }
+    wi = wi + 1
+  }
+  Ok(st.keep)
+}
+
+///|
+/// Number of live (kernel-locked) CAS pin sessions in `<cache_dir>/pins`
+/// after `drv_cas_collect_peer_pins` reaped the dead ones. `0` means no other
+/// `pionc` holds a CAS session, so in-flight temp files cannot exist.
+fn drv_cas_live_pin_count(world : World, cache_dir : String) -> Int {
+  let pins_dir = cache_dir + "/pins"
+  if drv_lstat_kind(pins_dir) != 2 {
+    return 0
+  }
+  let entries = fs_list_dir(world, pins_dir)
+  let mut live = 0
+  let mut i = 0
+  while i < entries.length() {
+    let name = entries[i]
+    if drv_ends_with(name, ".pin.lock") {
+      let lp = pins_dir + "/" + name
+      if drv_lstat_kind(lp) == 1 {
+        let lk = c_fs_trylock(drv_cpath(lp))
+        if lk >= 0L {
+          c_fs_unlock(lk)
+        } else {
+          live = live + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  live
+}
+
+///|
+/// A transient name `pionc cache pack-ci` reclaims inside the CAS root or a
+/// bucket: `.pion_ld.*` / `.pion_ws.*` / `.reaping.*` staging and any
+/// `*.tmp.*` file.
+fn drv_pack_ci_is_transient_name(name : String) -> Bool {
+  drv_starts_with(name, ".pion_ld.") ||
+  drv_starts_with(name, ".pion_ws.") ||
+  drv_starts_with(name, ".reaping.") ||
+  drv_find_substr(name, ".tmp.", 0) >= 0
+}
+
+///|
+/// Removes one transient file or directory (never through a symlink) when
+/// `quiescent` (no live peer CAS session) or older than 60 s. Returns the
+/// reclaimed `(files, bytes)`.
+fn drv_pack_ci_reap_transient(
+  world : World,
+  path : String,
+  quiescent : Bool,
+  now : Int64,
+) -> (Int, Int64) {
+  let k = drv_lstat_kind(path)
+  if k != 1 && k != 2 {
+    return (0, 0L)
+  }
+  if !quiescent {
+    let pp = path
+    let mt = c_cli_lpath_change_ms(drv_cpath(pp))
+    if mt <= 0L || now - mt < 60000L {
+      return (0, 0L)
+    }
+  }
+  let (f, b, _) = drv_rm_rf_native_checked(world, path)
+  (f, b)
+}
+
+///|
+/// Removes `dir` itself when it holds nothing but its own `.gc.lock` (taken
+/// while checking) — a cleared `ssa_tmp/` / `ws_stage/` / `priv_obj/` root.
+fn drv_pack_ci_drop_stage_root(world : World, dir : String) -> Bool {
+  if drv_lstat_kind(dir) != 2 {
+    return false
+  }
+  let gl = dir + "/.gc.lock"
+  let dl = dir
+  let lk = c_fs_trylock(drv_cpath(gl))
+  if lk < 0L {
+    return false
+  }
+  let entries = fs_list_dir(world, dir)
+  let mut only_lock = true
+  let mut i = 0
+  while i < entries.length() {
+    if entries[i] != ".gc.lock" && entries[i] != "." && entries[i] != ".." {
+      only_lock = false
+    }
+    i = i + 1
+  }
+  // Unlock before unlinking (as `drv_cas_collect_peer_pins` does): a Windows
+  // lock handle is opened without `FILE_SHARE_DELETE`.
+  c_fs_unlock(lk)
+  if only_lock {
+    let _ = fs_remove_if_exists(world, gl)
+    let _ = c_fs_rmdir(drv_cpath(dl))
+  }
+  drv_lstat_kind(dir) == 0
+}
+
+///|
+/// Drops the bare git mirrors (`repos/<sha256>.git`, `repos-v2/<sha256>.git`
+/// and their `.tmp.*` leftovers): each is taken under a non-blocking
+/// `trylock(<repo>.flock)` (a repo a live `pionc` is fetching into is skipped),
+/// moved into a locked `trash/` stage, and deleted outside all locks. `.flock`
+/// files stay. Returns `(stats, skipped_busy)`.
+fn drv_git_drop_bare_repos(world : World, git_root : String) -> (DrvCasSweepStats, Int) {
+  let zero = DrvCasSweepStats::{ removed_files: 0, removed_bytes: 0L }
+  if drv_lstat_kind(git_root) != 2 {
+    return (zero, 0)
+  }
+  let moved : Array[String] = []
+  let mut busy = 0
+  let mut stage_opt : Option[WsStageHandle] = None
+  let buckets = ["repos", "repos-v2"]
+  let mut bi = 0
+  while bi < buckets.length() {
+    let parent = git_root + "/" + buckets[bi]
+    if drv_lstat_kind(parent) == 2 {
+      let entries = fs_list_dir(world, parent)
+      let mut i = 0
+      while i < entries.length() {
+        let name = entries[i]
+        let p = parent + "/" + name
+        let pk = drv_lstat_kind(p)
+        let is_repo = name.length() == 68 && drv_is_pion_git_repo_entry(name)
+        let is_tmp = name.length() > 68 &&
+          drv_is_pion_git_repo_entry(name) &&
+          drv_starts_with(slice_str(name, 68, name.length()), ".tmp.")
+        if (is_repo && pk == 2) || (is_tmp && (pk == 1 || pk == 2)) {
+          let need_stage = match stage_opt {
+            Some(_) => false
+            None => true
+          }
+          if need_stage {
+            match drv_make_ws_stage(world, git_root + "/trash") {
+              Ok(s) => stage_opt = Some(s)
+              Err(_) => ()
+            }
+          }
+          match stage_opt {
+            Some(stage) => {
+              let flock_p = parent + "/" + slice_str(name, 0, 68) + ".flock"
+              let lk = c_fs_trylock(drv_cpath(flock_p))
+              if lk >= 0L {
+                let dst = stage.dir + "/" + buckets[bi] + "_" + name
+                if fs_rename(world, p, dst) {
+                  moved.push(dst)
+                }
+                c_fs_unlock(lk)
+              } else {
+                busy = busy + 1
+              }
+            }
+            None => busy = busy + 1
+          }
+        }
+        i = i + 1
+      }
+    }
+    bi = bi + 1
+  }
+  let mut files = 0
+  let mut bytes = 0L
+  match stage_opt {
+    Some(stage) => {
+      let mut mi = 0
+      while mi < moved.length() {
+        let st = drv_entry_stats_nofollow(world, moved[mi])
+        files = files + st.files
+        bytes = bytes + st.bytes
+        mi = mi + 1
+      }
+      drv_git_drop_trash_stage(world, stage, moved)
+    }
+    None => ()
+  }
+  (DrvCasSweepStats::{ removed_files: files, removed_bytes: bytes }, busy)
+}
+
+///|
+/// `(files, bytes)` under `dir` (no symlinks followed), or `(-1, -1)` when
+/// `dir` is not a directory.
+fn drv_pack_ci_dir_files(world : World, dir : String) -> (Int, Int64) {
+  if drv_lstat_kind(dir) != 2 {
+    return (-1, -1L)
+  }
+  let st = drv_dir_stats(world, dir)
+  (st.files, st.bytes)
+}
+
+///|
+/// Records `label` in `removed_dirs` when `dir` existed before (`before.0 >=
+/// 0`) and is now gone or holds fewer files or bytes (lock files a sweep
+/// creates are empty, so a reclaimed tree always shrinks one of the two).
+fn drv_pack_ci_note_dir(
+  world : World,
+  removed_dirs : Array[String],
+  label : String,
+  dir : String,
+  before : (Int, Int64),
+) -> Unit {
+  let (bf, bb) = before
+  if bf < 0 {
+    return
+  }
+  let (af, ab) = drv_pack_ci_dir_files(world, dir)
+  if af < bf || ab < bb {
+    removed_dirs.push(label)
+  }
+}
+
+///|
+/// `(files, bytes)` of every CAS bucket, for counting what `--max-mb`
+/// eviction removed.
+fn drv_pack_ci_cas_bucket_totals(world : World, cache_dir : String) -> (Int, Int64) {
+  let buckets = [
+    "obj", "rt", "bin", "testbin", "benchbin", "testmeta", "sig", "usig", "ssa", "ccver",
+    "hstat",
+  ]
+  let mut f = 0
+  let mut b = 0L
+  let mut i = 0
+  while i < buckets.length() {
+    let st = drv_bucket_stats(world, cache_dir, buckets[i])
+    f = f + st.files
+    b = b + st.bytes
+    i = i + 1
+  }
+  (f, b)
+}
+
+///|
+/// Distinct revs that still have a `checkouts/<rev>` or `sparse/<rev>` tree.
+fn drv_git_count_checkout_revs(world : World, git_root : String) -> Int {
+  let seen : Map[String, Bool] = Map([])
+  let kinds = ["checkouts", "sparse"]
+  let mut ki = 0
+  while ki < kinds.length() {
+    let parent = git_root + "/" + kinds[ki]
+    if drv_lstat_kind(parent) == 2 {
+      let entries = fs_list_dir(world, parent)
+      let mut i = 0
+      while i < entries.length() {
+        let name = entries[i]
+        if lock_is_hex_oid(name) && drv_lstat_kind(parent + "/" + name) == 2 {
+          seen.set(name, true)
+        }
+        i = i + 1
+      }
+    }
+    ki = ki + 1
+  }
+  seen.length()
+}
+
+///|
+/// Total on-disk bytes `pack-ci` reports: the CAS tree, plus the git cache
+/// tree when it does not live inside the CAS directory.
+fn drv_pack_ci_total_bytes(
+  world : World,
+  cache_dir : String,
+  git_root : String,
+  git_nested : Bool,
+) -> Int64 {
+  let mut total = 0L
+  if drv_lstat_kind(cache_dir) == 2 {
+    total = total + drv_dir_stats(world, cache_dir).bytes
+  }
+  if !git_nested && drv_lstat_kind(git_root) == 2 {
+    total = total + drv_dir_stats(world, git_root).bytes
+  }
+  total
+}
+
+///|
+/// `pionc cache pack-ci`: shrinks the CAS and git dependency cache to what a
+/// later CI job can reuse before it is uploaded (see SPEC.md). Transient
+/// per-process state (dead `pins/`, `ssa_tmp/`, `ws_stage/`, `inflight/`,
+/// `.pion_ld.*` / `.pion_ws.*` / `*.tmp.*`, bare `repos/` / `repos-v2/`,
+/// `trash/`) is always dropped; `ssa/` (Wasm32's primary CAS artefact),
+/// `testbin/`+`testmeta/` and `bin/` only on request;
+/// `--locks` evicts checkouts no lockfile references; `--max-mb` LRU-trims the
+/// rest. Live peers are respected throughout: pinned CAS keys, locked stages,
+/// pinned or locked git checkouts and repos are never touched.
+fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> Int {
+  let mut as_json = false
+  let mut ji = start
+  while ji < args.length() {
+    if args[ji] == "--json" {
+      as_json = true
+    }
+    ji = ji + 1
+  }
+  let mut cache_opt = ""
+  let mut git_opt = ""
+  let mut drop_testbin = false
+  let mut drop_bin = false
+  let mut drop_ssa = false
+  let mut max_mb = -1L
+  let mut locks_given = false
+  let locks : Array[String] = []
+  let mut i = start
+  while i < args.length() {
+    let a = args[i]
+    if a == "--json" {
+      i = i + 1
+      continue
+    }
+    if a == "--drop-testbin" {
+      drop_testbin = true
+      i = i + 1
+      continue
+    }
+    if a == "--drop-bin" {
+      drop_bin = true
+      i = i + 1
+      continue
+    }
+    if a == "--drop-ssa" {
+      drop_ssa = true
+      i = i + 1
+      continue
+    }
+    match drv_cache_opt_value(args, i, "--cache-dir") {
+      Some(Err(e)) => return drv_cmd_fail(world, as_json, e)
+      Some(Ok((v, ni))) => {
+        if v.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--cache-dir requires a non-empty path")
+        }
+        cache_opt = v
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    match drv_cache_opt_value(args, i, "--git-dir") {
+      Some(Err(e)) => return drv_cmd_fail(world, as_json, e)
+      Some(Ok((v, ni))) => {
+        if v.length() == 0 {
+          return drv_cmd_fail(world, as_json, "--git-dir requires a non-empty path")
+        }
+        git_opt = v
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    match drv_cache_opt_value(args, i, "--locks") {
+      Some(Err(e)) => return drv_cmd_fail(world, as_json, e)
+      Some(Ok((v, ni))) => {
+        locks_given = true
+        drv_cache_split_list(v, locks)
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    match drv_cache_opt_value(args, i, "--max-mb") {
+      Some(Err(_)) => return drv_cmd_fail(world, as_json, "--max-mb requires a non-negative integer value")
+      Some(Ok((v, ni))) => {
+        let n = drv_parse_nonneg_int64(v, -1L)
+        if n < 0L {
+          return drv_cmd_fail(world, as_json, "invalid --max-mb value `" + v + "`")
+        }
+        max_mb = n
+        i = ni
+        continue
+      }
+      None => ()
+    }
+    return drv_cmd_fail(world, as_json, "unexpected argument `" + a + "` for `pionc cache pack-ci`")
+  }
+  if locks_given && locks.length() == 0 {
+    return drv_cmd_fail(world, as_json, "--locks requires at least one lockfile path")
+  }
+  let cache_raw = if cache_opt.length() > 0 {
+    cache_opt
+  } else {
+    drv_resolve_cache_dir(world)
+  }
+  let cache_dir = match drv_validate_cache_root_nofollow(world, cache_raw) {
+    Ok(v) => v
+    Err(e) => return drv_cmd_fail(world, as_json, e)
+  }
+  // `--git-dir` > `$PION_GIT_CACHE_DIR` > `$PION_DEP_CACHE_DIR/git` >
+  // `<--cache-dir>/git` > the `drv_git_cache_root_raw` default chain.
+  let git_raw = if git_opt.length() > 0 {
+    git_opt
+  } else if cache_opt.length() > 0 &&
+    drv_env_str(world, "PION_GIT_CACHE_DIR").length() == 0 &&
+    drv_env_str(world, "PION_DEP_CACHE_DIR").length() == 0 {
+    drv_join_path(cache_opt, "git")
+  } else {
+    drv_git_cache_root_raw(world)
+  }
+  let git_valid = match drv_validate_cache_root_nofollow(world, git_raw) {
+    Ok(v) => v
+    Err(e) => return drv_cmd_fail(world, as_json, e)
+  }
+  let git_root = match drv_canon_out_path(world, git_valid) {
+    Ok(cp) => cp
+    Err(_) => git_valid
+  }
+  let cache_canon = match drv_canon_out_path(world, cache_dir) {
+    Ok(cp) => cp
+    Err(_) => cache_dir
+  }
+  let git_nested = drv_starts_with(git_root + "/", cache_canon + "/") ||
+    drv_starts_with(git_valid + "/", cache_dir + "/")
+  // Fail closed on the lockfiles before anything is removed.
+  let keep_opt : Option[Map[String, Bool]] = if locks_given {
+    match drv_pack_ci_collect_keep_revs(world, locks, git_root) {
+      Ok(k) => Some(k)
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+    }
+  } else {
+    None
+  }
+  let before_bytes = drv_pack_ci_total_bytes(world, cache_dir, git_root, git_nested)
+  let removed_dirs : Array[String] = []
+  let mut removed_files = 0
+  let mut removed_bytes = 0L
+  let mut evicted_entries = 0
+  let mut failed_evictions = 0
+  let mut dropped_rows = 0
+  let mut index_bytes = 0L
+  let now = clock_now_ms(world)
+  let cache_kind = drv_lstat_kind(cache_dir)
+  if cache_kind == 2 || cache_kind == 3 {
+    let lk = drv_cas_index_lock(world, cache_dir)
+    if lk < 0L {
+      return drv_cmd_fail(world, as_json, "cannot lock CAS index " + cache_dir + "/index.tsv.lock")
+    }
+    let index_path = drv_join_path(cache_dir, "index.tsv")
+    let entries = match drv_cas_read_index(world, index_path) {
+      Some(v) => v
+      None => {
+        c_fs_unlock(lk)
+        return drv_cmd_fail(world, as_json, "cannot read CAS index " + index_path)
+      }
+    }
+    // Reaps dead pin sessions (`pins/`) and collects the keys live peers hold.
+    let had_pins = drv_pack_ci_dir_files(world, cache_dir + "/pins")
+    let protected : Array[String] = []
+    drv_cas_collect_peer_pins(world, cache_dir, "", protected)
+    let quiescent = drv_cas_live_pin_count(world, cache_dir) == 0
+    if had_pins.0 >= 0 {
+      let pd = cache_dir + "/pins"
+      let _ = c_fs_rmdir(drv_cpath(pd))
+      drv_pack_ci_note_dir(world, removed_dirs, "pins", pd, had_pins)
+    }
+    let prot_keys : Map[String, Bool] = Map([])
+    let prot_files : Map[String, Bool] = Map([])
+    let mut pi = 0
+    while pi < protected.length() {
+      prot_keys.set(protected[pi], true)
+      drv_cas_mark_live_entry(prot_files, protected[pi])
+      pi = pi + 1
+    }
+    let drop : Array[String] = []
+    if drop_ssa {
+      drop.push("ssa")
+    }
+    if drop_testbin {
+      drop.push("testbin")
+      drop.push("testmeta")
+    }
+    if drop_bin {
+      drop.push("bin")
+    }
+    let drop_set : Map[String, Bool] = Map([])
+    let mut dpi = 0
+    while dpi < drop.length() {
+      drop_set.set(drop[dpi], true)
+      dpi = dpi + 1
+    }
+    // Snapshot the dropped buckets before anything in them is removed.
+    let drop_before : Array[(Int, Int64)] = []
+    dpi = 0
+    while dpi < drop.length() {
+      drop_before.push(drv_pack_ci_dir_files(world, cache_dir + "/" + drop[dpi]))
+      dpi = dpi + 1
+    }
+    // 1. Index rows: unlink their files in dropped buckets; a row left with
+    //    no bytes on disk leaves the index, a partly dropped one is re-sized.
+    let cd = cache_dir
+    let kept_rows : Array[CasEntry] = []
+    let mut ei = 0
+    while ei < entries.length() {
+      let e = entries[ei]
+      if prot_keys.contains(e.key) {
+        kept_rows.push(e)
+        ei = ei + 1
+        continue
+      }
+      let files = drv_cas_key_files(e.key)
+      let mut touched = false
+      let mut fi = 0
+      while fi < files.length() {
+        let (bucket, rel) = files[fi]
+        if drop_set.contains(bucket) {
+          let bk = bucket
+          let rn = rel
+          let sz = c_cli_cas_file_size_nofollow(drv_cpath(cd), drv_cpath(bk), drv_cpath(rn))
+          if sz >= 0L && drv_cas_remove_in_bucket(world, cache_dir, bucket, rel) {
+            touched = true
+            removed_files = removed_files + 1
+            removed_bytes = removed_bytes + sz
+          }
+        }
+        fi = fi + 1
+      }
+      if touched {
+        let rem = drv_cas_key_disk_bytes(world, cache_dir, e.key)
+        if rem > 0L {
+          kept_rows.push(CasEntry::{ key: e.key, bytes: rem, last_access_ms: e.last_access_ms })
+        } else {
+          dropped_rows = dropped_rows + 1
+        }
+      } else {
+        kept_rows.push(e)
+      }
+      ei = ei + 1
+    }
+    // 2. Unindexed leftovers in dropped buckets (files of unpinned keys,
+    //    staging dirs, temp files); symlinks are never followed nor removed.
+    dpi = 0
+    while dpi < drop.length() {
+      let bucket = drop[dpi]
+      let bdir = cache_dir + "/" + bucket
+      let b_before = drop_before[dpi]
+      if drv_lstat_kind(bdir) == 2 {
+        let names = drv_cas_list_bucket_nofollow(cache_dir, bucket)
+        let mut ni = 0
+        while ni < names.length() {
+          let name = names[ni]
+          let p = bdir + "/" + name
+          if !prot_files.contains(bucket + "/" + name) {
+            let pk = drv_lstat_kind(p)
+            if drv_pack_ci_is_transient_name(name) || drv_starts_with(name, ".") {
+              let (f, b) = drv_pack_ci_reap_transient(world, p, quiescent, now)
+              removed_files = removed_files + f
+              removed_bytes = removed_bytes + b
+            } else if pk == 1 {
+              let bk = bucket
+              let rn = name
+              let sz = c_cli_cas_file_size_nofollow(drv_cpath(cd), drv_cpath(bk), drv_cpath(rn))
+              if sz >= 0L && drv_cas_remove_in_bucket(world, cache_dir, bucket, name) {
+                removed_files = removed_files + 1
+                removed_bytes = removed_bytes + sz
+              }
+            }
+          }
+          ni = ni + 1
+        }
+        let _ = c_fs_rmdir(drv_cpath(bdir))
+        drv_pack_ci_note_dir(world, removed_dirs, bucket, bdir, b_before)
+      }
+      dpi = dpi + 1
+    }
+    // 3. `--max-mb`: LRU-evict unpinned rows down to the soft budget
+    //    (`0`: every unpinned row, whatever its size).
+    let mut final_rows = kept_rows
+    if max_mb >= 0L {
+      let (bf0, bb0) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
+      if max_mb == 0L {
+        let rest : Array[CasEntry] = []
+        let mut ki = 0
+        while ki < kept_rows.length() {
+          let e = kept_rows[ki]
+          if prot_keys.contains(e.key) {
+            rest.push(e)
+          } else if drv_cas_remove_entry(world, cache_dir, e.key) {
+            evicted_entries = evicted_entries + 1
+          } else {
+            failed_evictions = failed_evictions + 1
+            let rem = drv_cas_key_disk_bytes(world, cache_dir, e.key)
+            rest.push(CasEntry::{ key: e.key, bytes: rem, last_access_ms: e.last_access_ms })
+          }
+          ki = ki + 1
+        }
+        final_rows = rest
+      } else {
+        let budget = drv_clamp_mul_bytes(max_mb, 1024L * 1024L, 8000000000000L)
+        let skip : Array[String] = []
+        let mut si = 0
+        while si < protected.length() {
+          skip.push(protected[si])
+          si = si + 1
+        }
+        let (k2, ev_ok, failed) = drv_cas_evict_to_budget(world, cache_dir, kept_rows, now, budget, skip)
+        final_rows = k2
+        evicted_entries = ev_ok
+        failed_evictions = failed.length()
+      }
+      let (bf1, bb1) = drv_pack_ci_cas_bucket_totals(world, cache_dir)
+      if bf0 > bf1 {
+        removed_files = removed_files + (bf0 - bf1)
+      }
+      if bb0 > bb1 {
+        removed_bytes = removed_bytes + (bb0 - bb1)
+      }
+    }
+    let mut ri = 0
+    while ri < final_rows.length() {
+      index_bytes = index_bytes + final_rows[ri].bytes
+      ri = ri + 1
+    }
+    if (fs_exists(world, index_path) || final_rows.length() > 0) &&
+      !drv_write_text_atomic(world, index_path, cas_format_index(final_rows)) {
+      c_fs_unlock(lk)
+      return drv_cmd_fail(world, as_json, "failed to write CAS index " + index_path)
+    }
+    c_fs_unlock(lk)
+    // 4. Transient staging outside the index lock (own `.gc.lock` protocols).
+    let stage_roots = ["ssa_tmp", "ws_stage", "priv_obj"]
+    let mut sri = 0
+    while sri < stage_roots.length() {
+      let sr = cache_dir + "/" + stage_roots[sri]
+      let sr_before = drv_pack_ci_dir_files(world, sr)
+      if sr_before.0 >= 0 {
+        let st = drv_cleanup_stale_ws_stages_stats(world, sr)
+        removed_files = removed_files + st.removed_files
+        removed_bytes = removed_bytes + st.removed_bytes
+        let _ = drv_pack_ci_drop_stage_root(world, sr)
+        drv_pack_ci_note_dir(world, removed_dirs, stage_roots[sri], sr, sr_before)
+      }
+      sri = sri + 1
+    }
+    // `inflight/` single-flight locks: an unheld lock carries no state. The
+    // index lock was released, so re-check that no peer session started.
+    let quiescent = quiescent && drv_cas_live_pin_count(world, cache_dir) == 0
+    let sf_dir = cache_dir + "/inflight"
+    let sf_before = drv_pack_ci_dir_files(world, sf_dir)
+    if quiescent && sf_before.0 >= 0 {
+      let names = drv_cas_list_bucket_nofollow(cache_dir, "inflight")
+      let mut ni = 0
+      while ni < names.length() {
+        let name = names[ni]
+        let lp = sf_dir + "/" + name
+        if drv_starts_with(name, "sf_") && drv_ends_with(name, ".lock") && drv_lstat_kind(lp) == 1 {
+          let tlk = c_fs_trylock(drv_cpath(lp))
+          if tlk >= 0L {
+            c_fs_unlock(tlk)
+            if fs_remove(world, lp) {
+              removed_files = removed_files + 1
+            }
+          }
+        } else if name == ".last_sweep" && drv_lstat_kind(lp) == 1 {
+          if fs_remove(world, lp) {
+            removed_files = removed_files + 1
+          }
+        }
+        ni = ni + 1
+      }
+      let _ = c_fs_rmdir(drv_cpath(sf_dir))
+      drv_pack_ci_note_dir(world, removed_dirs, "inflight", sf_dir, sf_before)
+    }
+    let fb = drv_cas_priv_obj_fallback_root(world, cache_dir)
+    if fb.length() > 0 && drv_lstat_kind(fb) == 2 {
+      let st = drv_cleanup_stale_ws_stages_stats(world, fb)
+      removed_files = removed_files + st.removed_files
+      removed_bytes = removed_bytes + st.removed_bytes
+    }
+    // 5. `.pion_ld.*` / `.pion_ws.*` / `*.tmp.*` in the CAS root and buckets
+    //    (fresh ones only once no peer session is live, re-checked here).
+    let quiescent = quiescent && drv_cas_live_pin_count(world, cache_dir) == 0
+    let scan_dirs = [
+      "", "obj", "rt", "bin", "testbin", "benchbin", "testmeta", "sig", "usig", "ssa",
+      "ccver", "hstat",
+    ]
+    let mut sdi = 0
+    while sdi < scan_dirs.length() {
+      let d = if scan_dirs[sdi].length() == 0 {
+        cache_dir
+      } else {
+        cache_dir + "/" + scan_dirs[sdi]
+      }
+      if scan_dirs[sdi].length() == 0 || drv_lstat_kind(d) == 2 {
+        let names = if scan_dirs[sdi].length() == 0 {
+          fs_list_dir(world, d)
+        } else {
+          drv_cas_list_bucket_nofollow(cache_dir, scan_dirs[sdi])
+        }
+        let mut ni = 0
+        while ni < names.length() {
+          let name = names[ni]
+          if drv_pack_ci_is_transient_name(name) && name != "index.tsv.lock" {
+            let (f, b) = drv_pack_ci_reap_transient(world, d + "/" + name, quiescent, now)
+            removed_files = removed_files + f
+            removed_bytes = removed_bytes + b
+          }
+          ni = ni + 1
+        }
+      }
+      sdi = sdi + 1
+    }
+  }
+  // 6. Git dependency cache: bare mirrors, stale trash, unreferenced checkouts.
+  let mut kept_git_revs = 0
+  let mut pruned_git_revs = 0
+  let mut git_busy = 0
+  if drv_lstat_kind(git_root) == 2 {
+    let had_repos = drv_pack_ci_dir_files(world, git_root + "/repos")
+    let had_repos2 = drv_pack_ci_dir_files(world, git_root + "/repos-v2")
+    let had_trash = drv_pack_ci_dir_files(world, git_root + "/trash")
+    let had_co = drv_pack_ci_dir_files(world, git_root + "/checkouts")
+    let had_sp = drv_pack_ci_dir_files(world, git_root + "/sparse")
+    let (rs, busy) = drv_git_drop_bare_repos(world, git_root)
+    git_busy = busy
+    removed_files = removed_files + rs.removed_files
+    removed_bytes = removed_bytes + rs.removed_bytes
+    let git_pr = match drv_git_prune_checkouts(world, git_root, 9223372036854775807L, keep_opt, 0L) {
+      Err(e) => return drv_cmd_fail(world, as_json, e)
+      Ok(s) => s
+    }
+    pruned_git_revs = git_pr.evicted
+    failed_evictions = failed_evictions + git_pr.failed_evictions
+    removed_files = removed_files + git_pr.evicted_files + git_pr.orphans_removed
+    removed_bytes = removed_bytes +
+      (git_pr.before_bytes - git_pr.after_bytes) +
+      git_pr.orphan_bytes_removed
+    drv_pack_ci_note_dir(world, removed_dirs, "git/repos", git_root + "/repos", had_repos)
+    drv_pack_ci_note_dir(world, removed_dirs, "git/repos-v2", git_root + "/repos-v2", had_repos2)
+    drv_pack_ci_note_dir(world, removed_dirs, "git/trash", git_root + "/trash", had_trash)
+    drv_pack_ci_note_dir(world, removed_dirs, "git/checkouts", git_root + "/checkouts", had_co)
+    drv_pack_ci_note_dir(world, removed_dirs, "git/sparse", git_root + "/sparse", had_sp)
+    kept_git_revs = drv_git_count_checkout_revs(world, git_root)
+  }
+  let after_bytes = drv_pack_ci_total_bytes(world, cache_dir, git_root, git_nested)
+  if as_json {
+    let sb = StringBuilder()
+    sb.write_string("{\"ok\":true,\"action\":\"pack-ci\",\"cache_dir\":")
+    sb.write_string(json_quote(cache_dir))
+    sb.write_string(",\"git_dir\":")
+    sb.write_string(json_quote(git_root))
+    sb.write_string(",\"before_bytes\":")
+    sb.write_string(before_bytes.to_string())
+    sb.write_string(",\"after_bytes\":")
+    sb.write_string(after_bytes.to_string())
+    sb.write_string(",\"removed_dirs\":[")
+    let mut di = 0
+    while di < removed_dirs.length() {
+      if di > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(removed_dirs[di]))
+      di = di + 1
+    }
+    sb.write_string("],\"removed_files\":")
+    sb.write_string(removed_files.to_string())
+    sb.write_string(",\"removed_bytes\":")
+    sb.write_string(removed_bytes.to_string())
+    sb.write_string(",\"dropped_index_rows\":")
+    sb.write_string(dropped_rows.to_string())
+    sb.write_string(",\"index_bytes\":")
+    sb.write_string(index_bytes.to_string())
+    sb.write_string(",\"max_mb\":")
+    sb.write_string(if max_mb >= 0L { max_mb.to_string() } else { "null" })
+    sb.write_string(",\"evicted_entries\":")
+    sb.write_string(evicted_entries.to_string())
+    sb.write_string(",\"failed_evictions\":")
+    sb.write_string(failed_evictions.to_string())
+    sb.write_string(",\"kept_git_revs\":")
+    sb.write_string(kept_git_revs.to_string())
+    sb.write_string(",\"pruned_git_revs\":")
+    sb.write_string(pruned_git_revs.to_string())
+    sb.write_string(",\"git_busy_skipped\":")
+    sb.write_string(git_busy.to_string())
+    sb.write_string("}")
+    io_println(world, sb.to_string())
+  } else {
+    io_println(
+      world,
+      "pack-ci: " +
+      before_bytes.to_string() +
+      " -> " +
+      after_bytes.to_string() +
+      " bytes (" +
+      cache_dir +
+      ", git " +
+      git_root +
+      ")",
+    )
+    let dl = StringBuilder()
+    let mut di = 0
+    while di < removed_dirs.length() {
+      if di > 0 {
+        dl.write_string(", ")
+      }
+      dl.write_string(removed_dirs[di])
+      di = di + 1
+    }
+    io_println(
+      world,
+      "  removed: " +
+      removed_files.to_string() +
+      " file(s), " +
+      removed_bytes.to_string() +
+      " bytes [" +
+      dl.to_string() +
+      "]",
+    )
+    io_println(
+      world,
+      "  index:   " +
+      index_bytes.to_string() +
+      " bytes, " +
+      dropped_rows.to_string() +
+      " row(s) dropped, " +
+      evicted_entries.to_string() +
+      " evicted" +
+      (if max_mb >= 0L { " (max " + max_mb.to_string() + " MB)" } else { "" }),
+    )
+    io_println(
+      world,
+      "  git:     " +
+      kept_git_revs.to_string() +
+      " rev(s) kept, " +
+      pruned_git_revs.to_string() +
+      " pruned",
+    )
+  }
+  0
 }
 
 ///|
@@ -45778,6 +47274,8 @@ fn drv_usage_text() -> String {
   "  pionc search [--json] [--offline] [--refresh] [--registry <url_or_path>] [--category <cat>] [query...]\n" +
   "  pionc doctor [--json]\n" +
   "  pionc cache stats|prune|clear [--all] [--git-max-mb <N>] [--json]\n" +
+  "  pionc cache pack-ci [--cache-dir <dir>] [--git-dir <dir>] [--locks <p1,p2,...>] [--drop-ssa] [--drop-testbin] [--drop-bin] [--max-mb <N>] [--json]\n" +
+  "  pionc cache key [--slot <name>] [--locks <p1,p2,...>] [--cc <path>] [--prefix <str>] [--json]\n" +
   "  pionc clean [--all] [--json]\n" +
   "  pionc --version|-V|version [--json]\n" +
   "  pionc --help|-h|help"

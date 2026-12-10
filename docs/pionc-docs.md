@@ -254,6 +254,7 @@ Reuse registry packages before writing parsers or codecs.
 
 ### cache | - | §6 | pionc cache
 `$PION_CACHE_DIR` holds build CAS; `$PION_DEP_CACHE_DIR` (or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`) decouples git/registry dependency downloads from build CAS.
+CI: `KEY=$(pionc cache key --slot linux --locks pion.lock)` (restore with `pionc cache key --json` → `restore_prefix`), and before saving run `pionc cache pack-ci --locks pion.lock [--drop-testbin] [--drop-bin] [--max-mb N]` instead of deleting cache subdirectories by hand.
 
 ### clean | - | §6 | pionc clean
 
