@@ -332,25 +332,18 @@ fn base64(b : Bytes) -> String {
   let sb = StringBuilder()
   let n = b.length()
   let mut i = 0
-  while i + 2 < n {
-    let v = b[i].to_int() * 65536 + b[i + 1].to_int() * 256 + b[i + 2].to_int()
-    sb.write_byte(tbl[v / 262144])
-    sb.write_byte(tbl[(v / 4096) % 64])
-    sb.write_byte(tbl[(v / 64) % 64])
-    sb.write_byte(tbl[v % 64])
+  while i < n {
+    // One group of up to 3 bytes: k <= n - i of its 4 digits are data, the
+    // rest `=` padding.
+    let b1 = if i + 1 < n { b[i + 1].to_int() } else { 0 }
+    let b2 = if i + 2 < n { b[i + 2].to_int() } else { 0 }
+    let v = b[i].to_int() * 65536 + b1 * 256 + b2
+    let mut k = 0
+    while k < 4 {
+      sb.write_byte(if k <= n - i { tbl[(v >> (18 - 6 * k)) & 63] } else { 61.to_byte() })
+      k = k + 1
+    }
     i = i + 3
-  }
-  if n - i == 1 {
-    let v = b[i].to_int() * 65536
-    sb.write_byte(tbl[v / 262144])
-    sb.write_byte(tbl[(v / 4096) % 64])
-    sb.write_string("==")
-  } else if n - i == 2 {
-    let v = b[i].to_int() * 65536 + b[i + 1].to_int() * 256
-    sb.write_byte(tbl[v / 262144])
-    sb.write_byte(tbl[(v / 4096) % 64])
-    sb.write_byte(tbl[(v / 64) % 64])
-    sb.write_string("=")
   }
   sb.to_string()
 }
@@ -1192,6 +1185,10 @@ struct Hop {
 /// (301/302/303 turn a non-GET/HEAD into a bodiless GET, a cross-origin hop
 /// drops credentials like Go and curl; too many hops or a loop is an error).
 fn redirect_step(hop : Hop, status : Int, loc : String) -> Result[Unit, FetchError] {
+  if hop.hops == 0 {
+    // The first request, recorded only when there is a redirect to compare.
+    hop.visited.push(hop.method + " " + url_to_string(hop.u))
+  }
   hop.hops = hop.hops + 1
   if hop.hops > hop.max {
     return Err(ferr(ErrorKind::TooManyRedirects, "stopped after " + hop.max.to_string() + " redirects (at " + url_to_string(hop.u) + ")"))
@@ -1237,7 +1234,6 @@ fn validate(req : Request) -> Result[Unit, FetchError] {
   let mut i = 0
   while i < headers_len(req.headers) {
     let n = headers_name_at(req.headers, i)
-    lift(check_header(n, headers_value_at(req.headers, i)), ErrorKind::InvalidHeader)?
     if is_managed_header(n) {
       return Err(ferr(ErrorKind::InvalidHeader, "`" + n + "` is written by std/fetch and cannot be set"))
     }
@@ -1290,7 +1286,7 @@ fn perform(w : World, req : Request, open_sink : (Int, Int64) -> Result[Sink, Fe
   if u0.has_userinfo && !headers_has(h, "Authorization") {
     lift(headers_add(h, "Authorization", basic_value(u0.username, u0.password)), ErrorKind::InvalidHeader)?
   }
-  let hop = Hop::{ u: u0, method: req.method, body: req.body, h: h, visited: [req.method + " " + url_to_string(u0)], hops: 0, max: req.max_redirects }
+  let hop = Hop::{ u: u0, method: req.method, body: req.body, h: h, visited: [], hops: 0, max: req.max_redirects }
   while true {
     let route = open_route(w, req, hop.u, d)?
     let c = route.conn
