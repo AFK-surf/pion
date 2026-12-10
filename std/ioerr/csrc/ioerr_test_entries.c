@@ -152,6 +152,15 @@ static const struct {
 #ifdef EBADF
     NAMED(EBADF),
 #endif
+#ifdef EAFNOSUPPORT
+    NAMED(EAFNOSUPPORT),
+#endif
+#ifdef EPROTONOSUPPORT
+    NAMED(EPROTONOSUPPORT),
+#endif
+#ifdef ESOCKTNOSUPPORT
+    NAMED(ESOCKTNOSUPPORT),
+#endif
 #ifdef EIO
     NAMED(EIO),
 #endif

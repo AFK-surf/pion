@@ -1326,7 +1326,7 @@ Plain Pion packages that ship with the toolchain and are imported through `pion.
     - `4 NotADirectory` (`not_a_directory`): `ENOTDIR`; `ERROR_DIRECTORY` (267).
     - `5 IsADirectory` (`is_a_directory`): `EISDIR`; no Windows code (packages set it where Windows answers otherwise, see `std/fs`).
     - `6 DirectoryNotEmpty` (`directory_not_empty`): `ENOTEMPTY`; `ERROR_DIR_NOT_EMPTY` (145).
-    - `7 InvalidInput` (`invalid_input`): `EINVAL`; `ERROR_INVALID_PARAMETER` (87), `ERROR_NEGATIVE_SEEK` (131), `WSAEINVAL` (10022); `EAI_FAMILY`, `EAI_SOCKTYPE`, `EAI_SERVICE`, `EAI_BADFLAGS`.
+    - `7 InvalidInput` (`invalid_input`): `EINVAL`; `ERROR_INVALID_PARAMETER` (87), `ERROR_NEGATIVE_SEEK` (131), `WSAEINVAL` (10022), `WSATYPE_NOT_FOUND` (10109); `EAI_SERVICE`, `EAI_BADFLAGS` (Windows: 10109, 10022).
     - `8 InvalidData` (`invalid_data`): raised by packages for malformed data (e.g. `std/fs` `read_line` past `max_line`); no OS code maps to it.
     - `9 TimedOut` (`timed_out`): `ETIMEDOUT`; `WAIT_TIMEOUT` (258), `ERROR_TIMEOUT` (1460), `WSAETIMEDOUT` (10060).
     - `10 Interrupted` (`interrupted`): `EINTR`; `ERROR_OPERATION_ABORTED` (995), `WSAEINTR` (10004).
@@ -1339,7 +1339,7 @@ Plain Pion packages that ship with the toolchain and are imported through `pion.
     - `17 FilesystemLoop` (`filesystem_loop`): following symbolic links (Windows: reparse points) ran into a loop — `ELOOP`; `ERROR_CANT_RESOLVE_FILENAME` (1921).
     - `18 TooManyLinks` (`too_many_links`): the hard-link limit — `EMLINK`; `ERROR_TOO_MANY_LINKS` (1142).
     - `19 ResourceBusy` (`resource_busy`): `EBUSY`, `ETXTBSY`; `ERROR_SHARING_VIOLATION` (32), `ERROR_LOCK_VIOLATION` (33), `ERROR_BUSY_DRIVE` (142), `ERROR_BUSY` (170).
-    - `20 Unsupported` (`unsupported`): `ENOSYS`, `ENOTSUP`, `EOPNOTSUPP`; `ERROR_INVALID_FUNCTION` (1), `ERROR_NOT_SUPPORTED` (50), `ERROR_CALL_NOT_IMPLEMENTED` (120), `WSAEOPNOTSUPP` (10045).
+    - `20 Unsupported` (`unsupported`): `ENOSYS`, `ENOTSUP`, `EOPNOTSUPP`; `ERROR_INVALID_FUNCTION` (1), `ERROR_NOT_SUPPORTED` (50), `ERROR_CALL_NOT_IMPLEMENTED` (120), `WSAEOPNOTSUPP` (10045); `EAFNOSUPPORT`, `EPROTONOSUPPORT`, `ESOCKTNOSUPPORT`, `WSAEPROTONOSUPPORT` (10043), `WSAESOCKTNOSUPPORT` (10044), `WSAEAFNOSUPPORT` (10047); `EAI_FAMILY`, `EAI_SOCKTYPE` (on Windows these are 10047 and 10044).
     - `21 InvalidFilename` (`invalid_filename`): `ENAMETOOLONG`; `ERROR_INVALID_NAME` (123), `ERROR_FILENAME_EXCED_RANGE` (206).
     - `22 FileTooLarge` (`file_too_large`): `EFBIG`; `ERROR_FILE_TOO_LARGE` (223).
     - `23 OutOfMemory` (`out_of_memory`): `ENOMEM`, `EAI_MEMORY`; `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14).

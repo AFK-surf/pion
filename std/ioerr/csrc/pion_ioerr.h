@@ -136,6 +136,15 @@ static inline int32_t pion_ioerr_kind_from_errno(int e) {
 #ifdef ENOSYS
     if (e == ENOSYS) return PION_IOERR_UNSUPPORTED;
 #endif
+#ifdef EAFNOSUPPORT
+    if (e == EAFNOSUPPORT) return PION_IOERR_UNSUPPORTED;
+#endif
+#ifdef EPROTONOSUPPORT
+    if (e == EPROTONOSUPPORT) return PION_IOERR_UNSUPPORTED;
+#endif
+#ifdef ESOCKTNOSUPPORT
+    if (e == ESOCKTNOSUPPORT) return PION_IOERR_UNSUPPORTED;
+#endif
 #ifdef ENOTSUP
     if (e == ENOTSUP) return PION_IOERR_UNSUPPORTED;
 #endif
@@ -207,7 +216,8 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
     case 87:    /* ERROR_INVALID_PARAMETER */
     case 131:   /* ERROR_NEGATIVE_SEEK */
     case 1113:  /* ERROR_NO_UNICODE_TRANSLATION (invalid UTF-8 / UTF-16 input) */
-    case 10022: /* WSAEINVAL */
+    case 10022: /* WSAEINVAL (= EAI_BADFLAGS) */
+    case 10109: /* WSATYPE_NOT_FOUND (= EAI_SERVICE) */
         return PION_IOERR_INVALID_INPUT;
     case 258:   /* WAIT_TIMEOUT */
     case 121:   /* ERROR_SEM_TIMEOUT */
@@ -246,6 +256,9 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
     case 50:    /* ERROR_NOT_SUPPORTED */
     case 120:   /* ERROR_CALL_NOT_IMPLEMENTED */
     case 10045: /* WSAEOPNOTSUPP */
+    case 10043: /* WSAEPROTONOSUPPORT */
+    case 10044: /* WSAESOCKTNOSUPPORT (= EAI_SOCKTYPE) */
+    case 10047: /* WSAEAFNOSUPPORT (= EAI_FAMILY) */
         return PION_IOERR_UNSUPPORTED;
     case 1225:  /* ERROR_CONNECTION_REFUSED */
     case 10061: /* WSAECONNREFUSED */
@@ -324,10 +337,10 @@ static inline int32_t pion_ioerr_kind_from_gai(int gai, int sys_errno) {
     if (gai == EAI_MEMORY) return PION_IOERR_OUT_OF_MEMORY;
 #endif
 #ifdef EAI_FAMILY
-    if (gai == EAI_FAMILY) return PION_IOERR_INVALID_INPUT;
+    if (gai == EAI_FAMILY) return PION_IOERR_UNSUPPORTED;
 #endif
 #ifdef EAI_SOCKTYPE
-    if (gai == EAI_SOCKTYPE) return PION_IOERR_INVALID_INPUT;
+    if (gai == EAI_SOCKTYPE) return PION_IOERR_UNSUPPORTED;
 #endif
 #ifdef EAI_SERVICE
     if (gai == EAI_SERVICE) return PION_IOERR_INVALID_INPUT;
