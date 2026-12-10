@@ -254,6 +254,37 @@ assert (p["hw_instructions"] is None) == (p["hw_cycles"] is None), p
 print(f"OK bench: median_ns={b['benchmarks'][0]['median_ns']}, compare_status={c['comparisons'][0]['status']}, prof_win_alloc_count={ac}")
 PY
 
+# Build profile: `pionc bench` builds only `--release` (accepted, the default),
+# refuses `--dev`, and says which profile it measured (JSON and text); a
+# baseline saved before `build_profile` existed still compares.
+REL_JSON="$("$PIONC" bench --release --iters 1 --samples 1 --json "$TMP/bench_sample.pion")"
+REL_TXT="$("$PIONC" bench --iters 1 --samples 1 "$TMP/bench_sample.pion")"
+DEV_RC=0
+DEV_JSON="$("$PIONC" bench --dev --iters 1 --samples 1 --json "$TMP/bench_sample.pion")" || DEV_RC=$?
+[ "$DEV_RC" -ne 0 ] || { echo "FAIL: pionc bench --dev exited 0" >&2; exit 1; }
+# Errors found while parsing are JSON whatever the argument order.
+for args in "--json --dev" "--dev --json" "--json --profile=zz" "--profile=zz --json"; do
+  # shellcheck disable=SC2086
+  ORD_OUT="$("$PIONC" bench $args "$TMP/bench_sample.pion" 2>&1)" && { echo "FAIL: pionc bench $args exited 0" >&2; exit 1; }
+  printf '%s' "$ORD_OUT" | python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); assert d["ok"] is False and d["error"], d' ||
+    { echo "FAIL: pionc bench $args did not print a JSON error: $ORD_OUT" >&2; exit 1; }
+done
+sed 's/"build_profile":"release",//' "$TMP/bench_base.json" > "$TMP/bench_base_old.json"
+OLD_CMP="$("$PIONC" bench --iters 1 --samples 1 --json --compare "$TMP/bench_base_old.json" "$TMP/bench_sample.pion")"
+python3 - "$BENCH_JSON" "$CMP_JSON" "$REL_JSON" "$REL_TXT" "$DEV_JSON" "$OLD_CMP" "$TMP/bench_base_old.json" <<'PY'
+import json, sys
+b, c, r = (json.loads(sys.argv[i]) for i in (1, 2, 3))
+txt, dev, old = sys.argv[4], json.loads(sys.argv[5]), json.loads(sys.argv[6])
+assert b["build_profile"] == "release" and r["build_profile"] == "release", (b, r)
+assert r["benchmarks"][0]["name"] == "work", r
+assert c["build_profile"] == "release" and c["base_build_profile"] == "release", c
+assert txt.splitlines()[0] == "build profile: release", txt
+assert dev["ok"] is False and "only builds the release profile" in dev["error"], dev
+assert "build_profile" not in open(sys.argv[7]).read()
+assert old["base_build_profile"] is None and old["comparisons"][0]["name"] == "work", old
+print("OK bench build profile: --release accepted, --dev refused, build_profile in JSON/text, old baseline compares")
+PY
+
 # --profile=counters: the default --profile bench binary (no new cache entry),
 # run with PION_PROF_MODES=0 (no SIGPROF, no alloc/RC hooks), hardware
 # instruction/cycle counters only, over the bench_loop window.

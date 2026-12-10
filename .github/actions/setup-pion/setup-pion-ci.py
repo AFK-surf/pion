@@ -458,6 +458,8 @@ def cmd_restore() -> int:
     if not re.fullmatch(r"\d+", env("JOB_START_EPOCH").strip()):
         # Budget fallback for jobs without the Pion timing profile: restore runs near the job start.
         env_pairs.append(("PION_SETUP_START_EPOCH", str(int(env("PION_SETUP_NOW") or time.time()))))
+    # `working-set: true` keeps only the CAS rows used after this moment.
+    env_pairs.append(("PION_SETUP_RESTORE_EPOCH", str(int(env("PION_SETUP_NOW") or time.time()))))
     append_kv("GITHUB_ENV", env_pairs)
     append_kv(
         "GITHUB_OUTPUT",
@@ -571,7 +573,15 @@ def builtin_pack(cas_dir: str, git_dir: str, drop_ssa: bool, drop_testbin: bool,
         for d in CAS_TRANSIENT_DIRS:
             rm_any(os.path.join(cas_dir, d))
         if drop_ssa:
-            rm_any(os.path.join(cas_dir, "ssa"))
+            # Keep the small `.syms` sidecars (like `pionc cache pack-ci`):
+            # `--profile` builds recompile every cached unit without them.
+            ssa_dir = os.path.join(cas_dir, "ssa")
+            if os.path.isdir(ssa_dir) and not os.path.islink(ssa_dir):
+                for name in os.listdir(ssa_dir):
+                    if not name.endswith(".syms"):
+                        rm_any(os.path.join(ssa_dir, name))
+            else:
+                rm_any(ssa_dir)
         if drop_testbin:
             rm_any(os.path.join(cas_dir, "testbin"))
             rm_any(os.path.join(cas_dir, "testmeta"))
@@ -589,7 +599,7 @@ def builtin_pack(cas_dir: str, git_dir: str, drop_ssa: bool, drop_testbin: bool,
     return {"source": "builtin", "before_bytes": before, "after_bytes": after, "lru_evicted_files": evicted}
 
 
-def pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin, max_mb):
+def pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin, max_mb, used_since=None):
     pionc = which_or_file(pionc)
     if not pionc:
         return None
@@ -602,6 +612,8 @@ def pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin,
         argv.append("--drop-testbin")
     if drop_bin:
         argv.append("--drop-bin")
+    if used_since is not None:
+        argv += ["--used-since", str(used_since)]
     if max_mb > 0:
         argv += ["--max-mb", str(max_mb)]
     argv.append("--json")
@@ -677,8 +689,21 @@ def cmd_save() -> int:
         drop_bin = truthy(inp("drop-bin", "false"))
         locks = [p for p in env("PION_SETUP_LOCKS").split(",") if p]
         pionc = inp("pionc") or env("PION_SETUP_PIONC")
-        report = pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin, int(max_mb_s))
+        used_since = None
+        if truthy(inp("working-set", "false")):
+            for name in ("PION_SETUP_RESTORE_EPOCH", "JOB_START_EPOCH"):
+                v = env(name).strip()
+                if re.fullmatch(r"\d+", v):
+                    used_since = int(v)
+                    break
+            if used_since is None:
+                warn("working-set: no PION_SETUP_RESTORE_EPOCH or JOB_START_EPOCH; keeping the whole CAS")
+        report = pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin, int(max_mb_s), used_since)
         if report is None:
+            if used_since is not None:
+                # Only `pionc cache pack-ci` knows which rows a run used (`index.tsv`);
+                # file times would be a guess, so the fallback keeps the whole CAS.
+                warn("working-set: `pionc cache pack-ci` unavailable; the built-in pack keeps the whole CAS")
             report = builtin_pack(cas_dir, git_dir, drop_ssa, drop_testbin, drop_bin, int(max_mb_s))
         log("setup-pion: pack " + json.dumps(report, sort_keys=True))
         # Again after packing, which drops transient git state (`repos-v2/`, ...).

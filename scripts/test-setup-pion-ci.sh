@@ -345,9 +345,11 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
     r10b, cas10b, _ = restore_for_save(os.path.join(tmp, "s10b"))
     for i, mt in enumerate((100, 300, 200)):
         write(os.path.join(cas10b, "obj", f"big{i}.o"), b"\0" * (600 * 1024), mtime=mt)
+    write(os.path.join(cas10b, "ssa", "unit.syms"), b"f 0 main\n")
     s10b = Run(tmp, "save", save_env(r10b), {"drop-ssa": "true", "drop-testbin": "true", "drop-bin": "true", "max-mb": "1"})
     check("lru.rc", s10b.proc.returncode == 0, s10b.log)
-    check("lru.drop_ssa", not os.path.exists(os.path.join(cas10b, "ssa")), "ssa kept")
+    ssa10b = sorted(os.listdir(os.path.join(cas10b, "ssa"))) if os.path.isdir(os.path.join(cas10b, "ssa")) else []
+    check("lru.drop_ssa_keeps_syms", ssa10b == ["unit.syms"], ssa10b)
     check("lru.drop_testbin", not os.path.exists(os.path.join(cas10b, "testbin")) and not os.path.exists(os.path.join(cas10b, "testmeta")), "testbin/testmeta kept")
     check("lru.drop_bin", not os.path.exists(os.path.join(cas10b, "bin")), "bin kept")
     check("lru.evicts_oldest", not os.path.exists(os.path.join(cas10b, "obj", "big0.o")) and not os.path.exists(os.path.join(cas10b, "obj", "big2.o")), os.listdir(os.path.join(cas10b, "obj")))
@@ -398,12 +400,33 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         calls,
     )
     check("packci.no_builtin", os.path.exists(os.path.join(cas12, "ssa_tmp", "s")), "built-in pack also ran")
+    # 12a. `working-set: true` passes the restore step's time as `--used-since`
+    r12w, cas12w, git12w = restore_for_save(os.path.join(tmp, "s12w"), pionc=pack_pionc, PION_SETUP_NOW="1005")
+    check("workingset.restore_epoch", r12w.genv_kv.get("PION_SETUP_RESTORE_EPOCH") == "1005", r12w.genv_kv)
+    s12w = Run(tmp, "save", save_env(r12w), {"working-set": "true"})
+    calls_w = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
+    check(
+        "workingset.argv",
+        s12w.proc.returncode == 0 and calls_w and calls_w[-1] == ["cache", "pack-ci", "--cache-dir", cas12w, "--git-dir", git12w, "--locks", "pion.lock,pkgs/a/pion.lock", "--used-since", "1005", "--json"],
+        calls_w,
+    )
+    s12d = Run(tmp, "save", save_env(r12w))
+    calls_d = [c["argv"] for c in logged(pack_log) if c["argv"][:2] == ["cache", "pack-ci"]]
+    check("workingset.off_by_default", s12d.proc.returncode == 0 and calls_d and "--used-since" not in calls_d[-1], calls_d)
     check("packci.source", '"source": "pionc"' in s12.log, s12.log)
     for name, kw in (("rc", {"pack_rc": 1}), ("not_ok", {"pack_ok": False})):
         fail_pionc = mock_pionc(os.path.join(tmp, f"tc-packfail-{name}"), key=json.dumps(key_doc), **kw)
         r12b, cas12b, _ = restore_for_save(os.path.join(tmp, f"s12b-{name}"), pionc=fail_pionc)
         s12b = Run(tmp, "save", save_env(r12b))
         check(f"packci.{name}_falls_back", s12b.proc.returncode == 0 and not os.path.exists(os.path.join(cas12b, "ssa_tmp")) and os.path.exists(os.path.join(cas12b, "ssa", "unit.ssa")), s12b.log)
+    # 12c. The built-in fallback never guesses a working set from file times
+    r12c, cas12c, _ = restore_for_save(os.path.join(tmp, "s12c"))
+    s12c = Run(tmp, "save", save_env(r12c), {"working-set": "true"})
+    check(
+        "workingset.builtin_keeps_all",
+        s12c.proc.returncode == 0 and "built-in pack keeps the whole CAS" in s12c.log and os.path.exists(os.path.join(cas12c, "obj", "a.o")) and os.path.exists(os.path.join(cas12c, "ssa", "unit.ssa")),
+        s12c.log,
+    )
 
     # 13. Windows unzip shim
     r13 = restore(tmp, ws, {"pionc": old_pionc, "cc": "none", "win-unzip-shim": "true"}, RUNNER_OS="Windows", PATH=empty_path)
