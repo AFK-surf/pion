@@ -142,6 +142,77 @@ ensure_tarr(int need)
 	tarr_cap = nc;
 }
 
+/* Next use of each temporary in the block being processed (Belady order).
+ *
+ * The loop-weighted use count `cost` cannot tell apart the temporaries of a
+ * long straight-line block: in an unrolled hash round (SHA-256: 344 temps of
+ * equal cost) or a field multiplication, every short-lived intermediate and
+ * every value loaded at the top costs the same, and the tie-break on the temp
+ * number then evicts the value needed by the very next instruction while
+ * keeping one used a hundred instructions later.  When one instruction does
+ * not fit, the candidates are therefore ordered by their next use in the
+ * block (Belady): the temporaries not used again in the block are evicted
+ * first (among them the lowest cost first, as before), then the ones used
+ * later in the block, furthest next use first.  The block's jump argument is
+ * not recorded as a use: the flag or comparison a `jnz` reads is computed
+ * just before it, after every eviction point, and recording it changed no
+ * output (compiler, invar, crypto kernels).
+ *
+ * This only applies where register pressure is a property of the block:
+ * blocks inside a loop (`loop > 1`) and blocks of at least SpillNearIns
+ * instructions.  Call sites (`dopm`) and block boundaries keep the cost order,
+ * which measured better there (live-through values around calls).
+ *
+ * Both limits are empirical, chosen on a handful of workloads (the
+ * compiler itself, invar's jsx_app, pion-packages crypto kernels), not
+ * derived: with 128 a single-block field squaring (between 128 and 256
+ * instructions by the time it is spilled) still benefits and the compiler's
+ * own amd64 .text shrinks by 5.4 KB of 7.57 MB; with 256 the squaring loses
+ * it; ordering every eviction this way grew the compiler by 1.8%, mostly in
+ * call-dense driver functions.  SpillNearGpr = 16 keeps the rule to amd64
+ * (14 allocatable): on an Apple M4 (28) it made the Ed25519 field
+ * multiplication 3.0% and signing 1.8% slower (stack loads in fe_mul 32 ->
+ * 59), for no gain on SHA-256 or PBKDF2 beyond what the rotate fusion gives.
+ */
+enum {
+	SpillNearIns = 128,
+	SpillNearGpr = 16,
+};
+static int *nu_pos;          /* index in the block of the nearest later use */
+static uint32_t *nu_stamp;   /* nu_gen of the block nu_pos was set in */
+static uint32_t nu_gen;
+static int nu_order;         /* comparing inside one instruction's eviction */
+
+static inline uint
+nextuse(int t)
+{
+	return nu_stamp[t] == nu_gen ? (uint)nu_pos[t] : UINT_MAX;
+}
+
+static inline void
+nu_note(Ref r, int pos)
+{
+	if (rtype(r) == RTmp && r.val >= Tmp0) {
+		nu_pos[r.val] = pos;
+		nu_stamp[r.val] = nu_gen;
+	}
+}
+
+static void
+nu_args(Fn *fn, Ins *i, int pos)
+{
+	int n;
+	Mem *m;
+
+	for (n=0; n<2; n++)
+		if (rtype(i->arg[n]) == RMem) {
+			m = &fn->mem[i->arg[n].val];
+			nu_note(m->base, pos);
+			nu_note(m->index, pos);
+		} else
+			nu_note(i->arg[n], pos);
+}
+
 static int
 tcmp0(const void *pa, const void *pb)
 {
@@ -164,6 +235,24 @@ tcmp_fav(const void *pa, const void *pb)
 	int tb = *(const int *)pb;
 	int c = (fav_mark[tb] == fav_gen) - (fav_mark[ta] == fav_gen);
 	return c ? c : tcmp0(pa, pb);
+}
+
+/* tcmp_fav, then next use within the block, then tcmp0 (see nu_pos) */
+static int
+tcmp_fav_near(const void *pa, const void *pb)
+{
+	int ta = *(const int *)pa;
+	int tb = *(const int *)pb;
+	int c = (fav_mark[tb] == fav_gen) - (fav_mark[ta] == fav_gen);
+	uint na, nb;
+
+	if (c)
+		return c;
+	na = nextuse(ta);
+	nb = nextuse(tb);
+	if (na != nb)
+		return (na < nb) ? -1 : 1;
+	return tcmp0(pa, pb);
 }
 
 static Ref
@@ -357,7 +446,8 @@ limit2_v(BSet *v, int k1, int k2, int use_fav, int *ev_out, int ev_cap, int *nev
 		}
 	}
 
-	int (*cmp)(const void *, const void *) = use_fav ? tcmp_fav : tcmp0;
+	int (*cmp)(const void *, const void *) =
+		use_fav ? (nu_order ? tcmp_fav_near : tcmp_fav) : tcmp0;
 	if (over0) {
 		if (n0 > 1)
 			qsort(tarr0, n0, sizeof tarr0[0], cmp);
@@ -547,6 +637,10 @@ spill(Fn *fn)
 	v_tcnt[1] = 0;
 	fav_mark = alloc((size_t)(ntmp ? ntmp : 1) * sizeof *fav_mark);
 	fav_gen = 0;
+	nu_pos = 0;   /* allocated on the first eviction that needs it */
+	nu_stamp = 0;
+	nu_gen = 0;
+	nu_order = 0;
 
 	for (bp=&fn->rpo[fn->nblk]; bp!=fn->rpo;) {
 		b = *--bp;
@@ -689,8 +783,17 @@ spill(Fn *fn)
 
 		/* 2. process the block instructions */
 		curi = &insb[NIns];
+		int near = T.ngpr <= SpillNearGpr
+			&& (b->loop > 1 || b->nins >= SpillNearIns);
+		/* next uses are only recorded once the block first needs an
+		 * eviction (catching up on the instructions already passed), so
+		 * blocks that never overflow pay nothing */
+		int nu_live = 0;
+		nu_gen++;
 		for (i=&b->ins[b->nins]; i!=b->ins;) {
 			i--;
+			if (nu_live)
+				nu_args(fn, i, (int)(i - b->ins));
 			if (regcpy(i)) {
 				i = dopm(b, i, v);
 				continue;
@@ -738,11 +841,26 @@ spill(Fn *fn)
 			if (!v_fits(v, T.ngpr, T.nfpr)) {
 				int ev[32];
 				int nev = 0;
+				if (near && !nu_live) {
+					Ins *k;
+					if (!nu_pos) {
+						nu_pos = alloc((size_t)ntmp * sizeof *nu_pos);
+						nu_stamp = alloc((size_t)ntmp * sizeof *nu_stamp);
+						memset(nu_stamp, 0, (size_t)ntmp * sizeof *nu_stamp);
+					}
+					for (k=&b->ins[b->nins]; k!=i;) {
+						k--;
+						nu_args(fn, k, (int)(k - b->ins));
+					}
+					nu_live = 1;
+				}
 				fav_gen++;
 				for (pi=0; pi<np; pi++)
 					if (preferred[pi] >= Tmp0)
 						fav_mark[preferred[pi]] = fav_gen;
+				nu_order = near;
 				limit2_v(v, 0, 0, 1, ev, (int)(sizeof ev / sizeof ev[0]), &nev);
+				nu_order = 0;
 				for (n=0; n<2; n++)
 					if (rtype(i->arg[n]) == RTmp) {
 						t = i->arg[n].val;

@@ -653,6 +653,102 @@ rewrite_const_rem(Fn *fn)
 	}
 }
 
+/* Rotate idiom: `or|xor|add (shr x, c), (shl x, W - c)` -> `ror x, c`.
+ *
+ * Exact for every value of x when, as checked below:
+ *   - the right shift is logical (`shr`, never `sar`) and both shifts and the
+ *     combining instruction have the class of the result (`w`: W = 32, `l`:
+ *     W = 64; a `w` shift reads the low 32 bits of x, as `ror w` does);
+ *   - both counts are constants with 0 < c < W and c + c' == W, so the two
+ *     shifted values have disjoint bits and `or`, `xor` and `add` all equal
+ *     the rotation (variable counts are left alone: `x << (W - n)` is not a
+ *     rotation for n == 0 and QBE masks counts);
+ *   - both shifts read the same value, possibly through `copy` chains (the
+ *     front end reloads a promoted local for each use).
+ *
+ * It runs after the last GCM and if-conversion, outside the window qbe_tv
+ * validates (`After load elimination` against `After GCM`; qbe_tv models
+ * `ror` but cannot yet prove this rewrite), and before the FP-rounding and
+ * ABI lowering, so every operand is still a virtual temporary (no physical
+ * register, no ABI copy) and the uses filled by the last of those passes
+ * are current.  No later pass removes dead code before isel, so a shift
+ * whose last use was fused becomes a nop here.  Returns 1 if anything
+ * changed. */
+/* The value a shift reads: follow `copy` only while its source is another
+ * SSA temporary or a constant; stop at any other source (a register, a
+ * memory slot, ...) and return the copy's own temporary, never the source. */
+static Ref
+rotate_root(Fn *fn, Ref r)
+{
+	Ins *d;
+	Ref a;
+
+	while (rtype(r) == RTmp && r.val >= Tmp0) {
+		d = fn->tmp[r.val].def;
+		if (!d || d->op != Ocopy)
+			break;
+		a = d->arg[0];
+		if (!(rtype(a) == RTmp && a.val >= Tmp0) && rtype(a) != RCon)
+			break;
+		r = a;
+	}
+	return r;
+}
+
+static int
+fuse_rotate(Fn *fn)
+{
+	Blk *b;
+	Ins *i, *d0, *d1, *sr, *sl;
+	int64_t cr, cl, w;
+	int changed;
+
+	changed = 0;
+	for (b=fn->start; b; b=b->link)
+		for (i=b->ins; i<&b->ins[b->nins]; i++) {
+			if (i->op != Oor && i->op != Oxor && i->op != Oadd)
+				continue;
+			if (KBASE(i->cls) != 0
+			|| rtype(i->arg[0]) != RTmp || i->arg[0].val < Tmp0
+			|| rtype(i->arg[1]) != RTmp || i->arg[1].val < Tmp0)
+				continue;
+			d0 = fn->tmp[i->arg[0].val].def;
+			d1 = fn->tmp[i->arg[1].val].def;
+			if (!d0 || !d1 || d0->cls != i->cls || d1->cls != i->cls)
+				continue;
+			if (d0->op == Oshr && d1->op == Oshl) {
+				sr = d0;
+				sl = d1;
+			} else if (d0->op == Oshl && d1->op == Oshr) {
+				sr = d1;
+				sl = d0;
+			} else
+				continue;
+			if (rtype(sr->arg[1]) != RCon || fn->con[sr->arg[1].val].type != CBits
+			|| rtype(sl->arg[1]) != RCon || fn->con[sl->arg[1].val].type != CBits)
+				continue;
+			cr = fn->con[sr->arg[1].val].bits.i;
+			cl = fn->con[sl->arg[1].val].bits.i;
+			w = KWIDE(i->cls) ? 64 : 32;
+			if (cr <= 0 || cr >= w || cl <= 0 || cl >= w || cr + cl != w)
+				continue;
+			if (rtype(sr->arg[0]) != RTmp || sr->arg[0].val < Tmp0
+			|| rtype(sl->arg[0]) != RTmp || sl->arg[0].val < Tmp0)
+				continue;
+			if (!req(rotate_root(fn, sr->arg[0]), rotate_root(fn, sl->arg[0])))
+				continue;
+			i->op = Oror;
+			i->arg[0] = sr->arg[0];
+			i->arg[1] = sr->arg[1];
+			if (--fn->tmp[sr->to.val].nuse == 0)
+				*sr = (Ins){.op = Onop};
+			if (--fn->tmp[sl->to.val].nuse == 0)
+				*sl = (Ins){.op = Onop};
+			changed = 1;
+		}
+	return changed;
+}
+
 static void
 func(Fn *fn)
 {
@@ -712,6 +808,8 @@ func(Fn *fn)
 		filldom(fn);
 		ssacheck(fn);
 	}
+	if (fuse_rotate(fn))
+		filluse(fn);
 	if (strncmp(T.name, "amd64", 5) == 0)
 		amd64_lower_fp_round(fn);
 	T.abi1(fn);

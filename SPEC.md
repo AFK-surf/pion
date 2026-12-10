@@ -1116,7 +1116,11 @@ Types are classified as **Forbidden** (`World`, `Ptr`, `Scope`, `Channel`, `Mute
   `Slot coalescing` instead, counted as skipped, when coalescing killed or fused slots). **`qbe-tv --pair <before.ssa> <after.ssa>`** validates the functions of two files by name.
   Both print `VALIDATED` / `SKIPPED` / `REJECTED <fn>: <reason>` and `validated=N skipped=M rejected=K`;
   exit 1 when something is rejected, 2 under `--strict` when something is skipped.
-- **Gate.** `scripts/test-tv.sh <pionc> <qbe>` (part of `verify-all.sh` [5/6] and `test-linux.sh` [6/6]): the real `qbe -d MG` traces of `tests/tv/opt_suite.pion` and `tests/lean/{codec,algos,captable}` all validate (opt_suite with 0 skipped), the same traces with a `jnz` swapped after GCM are rejected, `tests/tv/good` validate, every `tests/tv/adversarial` miscompilation is rejected, and `tests/tv/qbe_bugs` (reproducers of the `vendor/qbe` bugs B1–B6 that `qbe-tv` + differential fuzzing found: `gvn.c` `dedupjmp` low-32-bit `jnz`, `copy.c` `phicopyref` phi class and `dwl` shift by 32, amd64 `jnz`/`sel` reusing a 64-bit ZF or a shift's ZF, amd64 text-asm shift immediates;
+- **Gate.** `scripts/test-tv.sh <pionc> <qbe>` (part of `verify-all.sh` [5/6] and `test-linux.sh` [6/6]): the real `qbe -d MG` traces of `tests/tv/opt_suite.pion` and `tests/lean/{codec,algos,captable}` all validate (opt_suite with 0 skipped),
+  the trace of `tests/e2e/p85_ror_bitops/rotfuse.ssa` validates in full (rotate idioms, which QBE fuses into `ror` only after the validated window),
+  the same traces with a `jnz` swapped after GCM are rejected, `tests/tv/good` validate, every `tests/tv/adversarial` miscompilation is rejected,
+  and `tests/tv/qbe_bugs` (reproducers of the `vendor/qbe` bugs B1–B6 that `qbe-tv` + differential fuzzing found: `gvn.c` `dedupjmp` low-32-bit `jnz`,
+  `copy.c` `phicopyref` phi class and `dwl` shift by 32, amd64 `jnz`/`sel` reusing a 64-bit ZF or a shift's ZF, amd64 text-asm shift immediates;
   and B7–B13 from the Lean-model review: `copy.c` `dwl` keeping a phi's narrowness mark after the assumption it rests on was refuted (now rolled back to the enclosing `and` arm),
   `gvn.c` `usecls` treating every jump use as 32-bit (a `retl` of the `jnz`-tested temp is 64-bit), `load.c` forwarding a narrow store to a load at a higher offset without masking the bits shifted down from above it,
   `mem.c` promoting an l-class `loadsw`/`loaduw` of a 4-byte slot to a copy instead of an extension (and not promoting one of an `s` store),

@@ -10,7 +10,8 @@ set -eu
 #      function's `After load elimination` snapshot directly against its
 #      `After GCM` snapshot with the strict checker (`qbe-tv --trace`):
 #      0 rejected; opt_suite also 0 skipped; then swap a `jnz` of every
-#      opt_suite function after GCM: all rejected;
+#      opt_suite function after GCM: all rejected; the trace of
+#      tests/e2e/p85_ror_bitops/rotfuse.ssa (rotate idioms) validates in full;
 #   3. `qbe-tv --pair` on tests/tv/good (correct rewrites): all validated;
 #   4. `qbe-tv --pair` on tests/tv/adversarial (miscompilations): every
 #      pair rejected;
@@ -81,6 +82,23 @@ for spec in "opt_suite:tests/tv/opt_suite.pion:strict" "codec:tests/lean/codec:"
 done
 if [ "$FAIL" -ne 0 ]; then
   echo "FAIL: real QBE optimisations were not all validated" >&2
+  exit 1
+fi
+# Rotate idioms (tests/e2e/p85_ror_bitops/rotfuse.ssa): QBE fuses them into
+# `ror` only after the validated window (main.c `fuse_rotate`, before isel), so
+# their trace must validate in full; a rewrite moved back inside the window
+# that qbe-tv cannot prove shows up here as a rejection.
+"$QBE" -d MG -o /dev/null "$ROOT_DIR/tests/e2e/p85_ror_bitops/rotfuse.ssa" 2> "$WORK/rotfuse.mg"
+set +e
+OUT=$("$TV" --trace "$WORK/rotfuse.mg" --strict)
+RC=$?
+set -e
+SUM=$(printf '%s\n' "$OUT" | tail -1)
+echo "rotfuse: $SUM"
+if [ "$RC" -ne 0 ] || [ "$(printf '%s' "$SUM" | sed -n 's/.*rejected=\([0-9]*\).*/\1/p')" != 0 ] \
+  || [ "$(printf '%s' "$SUM" | sed -n 's/.*skipped=\([0-9]*\).*/\1/p')" != 0 ]; then
+  printf '%s\n' "$OUT" | grep -v '^VALIDATED ' >&2 || true
+  echo "FAIL: rotate-idiom trace not fully validated" >&2
   exit 1
 fi
 
