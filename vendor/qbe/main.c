@@ -5,6 +5,16 @@
 
 Target T;
 
+/* Source identity of this build (scripts/build-qbe.sh: SHA-256 of vendor/qbe/
+ * and config.h). `pionc` reads the marker from the binary so its CAS keys
+ * follow the QBE sources, not the C compiler that built them; `--src-id`
+ * prints it. */
+#ifdef PION_QBE_SRC_ID
+char pion_qbe_src_id[] = "\nPION-QBE-SRC-ID:" PION_QBE_SRC_ID "\n";
+#else
+char pion_qbe_src_id[] = "";
+#endif
+
 char debug['Z'+1] = {
 	['P'] = 0, /* parsing */
 	['M'] = 0, /* memory optimization */
@@ -780,6 +790,7 @@ usage(FILE *hf, char *prog)
 	fprintf(hf, "\t%-18s macOS platform version (e.g. 15.0)\n", "--macos-ver <ver>");
 	fprintf(hf, "\t%-18s iOS device platform version (e.g. 16.0)\n", "--ios-ver <ver>");
 	fprintf(hf, "\t%-18s iOS simulator platform version (e.g. 16.0)\n", "--ios-sim-ver <ver>");
+	fprintf(hf, "\t%-18s print the source identity built in (exit 1 without one)\n", "--src-id");
 	fprintf(hf, "\t%-18s generate for a target among:\n", "-t <target>");
 	fprintf(hf, "\t%-18s ", "");
 	for (t=tlist, sep=""; *t; t++, sep=", ") {
@@ -878,6 +889,12 @@ main(int ac, char *av[])
 		} else if (strncmp(arg, "--ios-sim-ver=", 14) == 0) {
 			macho_platform = MACHO_PLATFORM_IOSSIM;
 			macho_ver = parse_apple_ver(arg + 14, 16u, 1, "--ios-sim-ver");
+		} else if (strcmp(arg, "--src-id") == 0) {
+			if (strlen(pion_qbe_src_id) != 17 + 64 + 1)
+				return 1;
+			fwrite(pion_qbe_src_id + 17, 1, 64, stdout);
+			fputc('\n', stdout);
+			return 0;
 		} else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
 			usage(stdout, av[0]);
 			exit(0);

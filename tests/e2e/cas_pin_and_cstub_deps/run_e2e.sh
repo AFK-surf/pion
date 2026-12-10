@@ -1833,7 +1833,7 @@ for lp in l0 la lb lc ld; do
 done
 # Edit `app` so DAG runs; pause inside `drv_cas_pin_and_verify_batch` AFTER pre-check
 # and pin_flush but BEFORE locked `lstat`, then evict ONLY `lb`'s `.o`.
-LB_PREFIX="$(sed -n 's/.*\[cas\] pkg=lb HIT key=\([0-9a-f]*\).*/\1/p' "$TMP_DIR/p_b2.trace" | head -n 1)"
+LB_PREFIX="$(sed -n 's/.*\[cas\] pkg=lb HIT key=\(p\{0,1\}[0-9a-f]*\).*/\1/p' "$TMP_DIR/p_b2.trace" | head -n 1)"
 [ -n "$LB_PREFIX" ] || fail "Scenario P failed to extract lb key prefix"
 cat > "$WS_P/app/src/main.pion" <<'EOF'
 import "l0"

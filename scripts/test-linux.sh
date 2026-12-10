@@ -786,6 +786,10 @@ PION_SHARD=2/6 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC"
 # E2E: testmeta CAS fast path, streaming test SSA, and invalidation soundness.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC"
+# CAS keys follow the semantic compiler identity: same sources built by other host toolchains HIT every front key, another compiler / QBE / runtime misses exactly its keys.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_semantic_fp/run_e2e.sh" "$PIONC"
+# Supplementary objects (`--profile` build modes) key like QBE objects: another qbe never reuses one.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cas_supplement_obj/run_e2e.sh" "$PIONC"
 # pionc install (path / git / registry).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC"
 # `{ std = true }` standard library shipped with the toolchain, install layout, `init --template cli`.

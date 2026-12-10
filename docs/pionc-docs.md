@@ -191,6 +191,7 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### E_BENCH_LOOP_CONTEXT | - | §3.2 | `bench_loop` must be a direct statement of a `bench`
 ### E_BENCH_LOOP_DUPLICATE | - | §3.2 | Only one `bench_loop` per `bench`
 ### E_BENCH_LOOP_CONTROL_FLOW | - | §3.2 | return/break/continue may not leave `bench_loop`
+### E_CACHE_FP | - | §6 | A `qbe`, `libpionrt.a` or `libpionrt_simd.a` exists but cannot be read to fingerprint the build cache; fix its permissions
 ### E_DEV_DEPENDENCY_IMPORT | - | §6 | Dev-dependency imported outside `*_test.pion`
 ### E_TEST_BUILD_BIN_NO_MAIN | - | §5.3 | `[test] build_bin = true` on a package without `fn main`
 ### E_DUPLICATE_C_SYMBOL | - | §6 | Two packages export the same `extern "C"` symbol

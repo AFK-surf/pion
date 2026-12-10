@@ -180,7 +180,7 @@ def parse_objs_v2(path, expect_unit_key=None):
             raise ValueError(f"bad entry in {path}: {line!r}")
         k, sz_s, sha = cols
         sz = int(sz_s)
-        assert len(k) == 64 and sz >= 64 and len(sha) == 64
+        assert (len(k) == 64 or (len(k) == 65 and k[0] == "p")) and sz >= 64 and len(sha) == 64  # `p`: portable class
         entries.append((k, sz, sha))
     assert len(entries) >= 1
     return ukey, entries

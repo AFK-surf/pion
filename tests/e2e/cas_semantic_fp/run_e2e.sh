@@ -1,0 +1,504 @@
+#!/bin/sh
+# CAS keys follow the compiler's semantic identity, not how the host C toolchain
+# linked it (SPEC.md §6 "Compiler Fingerprint"):
+#   B  the same compiler and QBE sources in other images (pionc build-id flipped,
+#      qbe padded): every front key (check, native packages and units, Wasm32)
+#      hits A's entries; executables (image-bound) relink; same outputs.
+#   C  a different compiler (pion_cli_link_id changed): every front key misses.
+#   Q  a different QBE source id: native package/unit keys miss; check and
+#      Wasm32 (no QBE) hit.
+#   R  a different libpionrt.a only: front keys hit; executables, test binaries
+#      and their testmeta miss.
+#   12 the same sources really relinked with another linker option (other bytes,
+#      other build-id): front equal, host differs; a workspace with a git
+#      dependency and tests hits every front key, executables and test binaries
+#      relink (a toolchain cache rebuilt by another recipe must not go cold).
+#   PION_QBE as a bare name resolves in PATH once (another QBE there misses);
+#   an unreadable qbe fails closed (E_CACHE_FP); a new libpionrt_simd.a alone
+#   relinks executables and test binaries and the test sees it.
+# Linux ELF hosts only (patching a Mach-O / PE image breaks its signature or
+# checksum); the gate pionc there must carry a semantic id.
+# Usage: sh tests/e2e/cas_semantic_fp/run_e2e.sh <pionc>
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$(CDPATH= cd -- "$(dirname -- "$PIONC")" && pwd)/$(basename -- "$PIONC")" ;;
+esac
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PATCH="python3 $HERE/patch.py"
+
+fail() {
+  echo "FAIL (cas_semantic_fp): $*" >&2
+  exit 1
+}
+
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "SKIP: cas_semantic_fp patches ELF images (Linux only)"
+  exit 0
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+T="$TMP_DIR/tc"
+mkdir -p "$T"
+
+"$PIONC" doctor --json > "$T/doctor.json"
+MODE="$($PATCH doctor "$T/doctor.json" mode)"
+if [ "$MODE" = "image" ] && [ "$($PATCH doctor "$T/doctor.json" direct_obj)" = "False" ]; then
+  # RV64 (and PION_NO_DIRECT_OBJ=1): objects come from the host assembler, so
+  # every key stays image-bound by design.
+  [ "$($PATCH doctor "$T/doctor.json" front)" = "$($PATCH doctor "$T/doctor.json" host)" ] ||
+    fail "external-assembler target: front differs from host"
+  echo "PASS: cas_semantic_fp (external assembler: image-bound keys, front == host)"
+  exit 0
+fi
+[ "$MODE" = "semantic" ] ||
+  fail "gate pionc keys its cache on its image: $($PATCH doctor "$T/doctor.json" image_reason)"
+QBE="$($PATCH doctor "$T/doctor.json" qbe)"
+RT="$($PATCH doctor "$T/doctor.json" rt_lib)"
+SEMID="$($PATCH doctor "$T/doctor.json" pionc_semid)"
+QSRC="$($PATCH doctor "$T/doctor.json" qbe_src_id)"
+FRONT_A="$($PATCH doctor "$T/doctor.json" front)"
+HOST_A="$($PATCH doctor "$T/doctor.json" host)"
+LINK_ID="$(printf '%s' "$SEMID" | cut -d: -f2)"
+OTHER_ID="$(printf '%s' "$LINK_ID" | tr '0123456789abcdef' '123456789abcdef0')"
+[ "${#LINK_ID}" -eq 64 ] || fail "unexpected pionc_semid '$SEMID'"
+
+$PATCH buildid "$PIONC" "$T/pionc_b"
+$PATCH pad "$QBE" "$T/qbe_b"
+$PATCH hex "$PIONC" "$T/pionc_c" "$LINK_ID" "$OTHER_ID"
+$PATCH qbeid "$QBE" "$T/qbe_q" "$OTHER_ID"
+$PATCH armember "$RT" "$T/rt_r.a"
+chmod +x "$T/pionc_b" "$T/qbe_b" "$T/pionc_c" "$T/qbe_q"
+for S in simd; do
+  [ -f "$(dirname -- "$RT")/libpionrt_$S.a" ] && cp "$(dirname -- "$RT")/libpionrt_$S.a" "$T/libpionrt_$S.a"
+done
+# rt_r.a resolves its libpionrt_simd.a next to itself, like the gate's.
+cp "$T/rt_r.a" "$T/libpionrt.a"
+
+# B's doctor: same front fingerprint, another image-bound one.
+PION_QBE="$T/qbe_b" PION_RT_LIB="$RT" "$T/pionc_b" doctor --json > "$T/doctor_b.json"
+[ "$($PATCH doctor "$T/doctor_b.json" front)" = "$FRONT_A" ] || fail "B front fingerprint differs from A"
+[ "$($PATCH doctor "$T/doctor_b.json" host)" != "$HOST_A" ] || fail "B host fingerprint equals A"
+[ "$($PATCH doctor "$T/doctor_b.json" pionc_image)" != "$($PATCH doctor "$T/doctor.json" pionc_image)" ] ||
+  fail "B pionc image id equals A"
+
+WS="$TMP_DIR/ws"
+mkdir -p "$WS/lib/src" "$WS/app/src" "$WS/solo/src"
+cat > "$WS/lib/pion.toml" <<'TOML'
+[package]
+name = "lib"
+version = "0.1.0"
+TOML
+cat > "$WS/lib/src/lib.pion" <<'PION'
+pub fn add3(x : Int) -> Int {
+  x + 3
+}
+PION
+cat > "$WS/lib/src/lib_test.pion" <<'PION'
+test "add3" {
+  debug_assert(add3(1) == 4, "add3")
+}
+PION
+cat > "$WS/app/pion.toml" <<'TOML'
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+lib = { path = "../lib" }
+TOML
+cat > "$WS/app/src/main.pion" <<'PION'
+import "lib" as l
+
+pub fn main(world : World) -> Int {
+  io_println(world, "sum=" + l::add3(39).to_string())
+  0
+}
+PION
+cat > "$WS/solo/pion.toml" <<'TOML'
+[package]
+name = "solo"
+version = "0.1.0"
+TOML
+cat > "$WS/solo/src/main.pion" <<'PION'
+pub fn main(world : World) -> Int {
+  io_println(world, "solo=" + twice(21).to_string())
+  0
+}
+PION
+cat > "$WS/solo/src/util.pion" <<'PION'
+pub fn twice(x : Int) -> Int {
+  x * 2
+}
+PION
+
+export PION_CACHE_DIR="$TMP_DIR/cas"
+# run <label> <pionc> <qbe> <rt>: check, native (workspace + multi-unit), Wasm32, test.
+run() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  (
+    cd "$WS"
+    export PION_QBE="$3" PION_RT_LIB="$4" PION_CAS_TRACE=1
+    "$2" check --json app > "$O/check.json" 2>> "$O/trace"
+    "$2" build -o "$O/app" app 2>> "$O/trace"
+    "$2" build --diag-compile="$O/solo.diag.json" -o "$O/solo" solo 2>> "$O/trace"
+    "$2" build --target wasm32 -o "$O/app.wasm" app 2>> "$O/trace"
+    "$2" test --json lib > "$O/test.json" 2>> "$O/trace"
+  ) || fail "$L: a command failed: $(cat "$O/trace")"
+  [ "$("$O/app")" = "sum=42" ] || fail "$L: app output"
+  [ "$("$O/solo")" = "solo=42" ] || fail "$L: solo output"
+  grep -q '"failed":0' "$O/test.json" && grep -q '"passed":1' "$O/test.json" || fail "$L: test result $(cat "$O/test.json")"
+}
+has() { grep -q -- "$2" "$TMP_DIR/out_$1/trace"; }
+need() { has "$1" "$2" || fail "$1: expected '$2' in: $(cat "$TMP_DIR/out_$1/trace")"; }
+never() { ! has "$1" "$2" || fail "$1: unexpected '$2' in: $(cat "$TMP_DIR/out_$1/trace")"; }
+# units <label> hit|miss: all solo units hit (no miss) or all miss (no hit).
+units() {
+  python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["cas"]; w=sys.argv[2]
+ok = c["miss"] == 0 and c["hit"] > 0 if w == "hit" else c["hit"] == 0 and c["miss"] > 0
+sys.exit(0 if ok else 1)' "$TMP_DIR/out_$1/solo.diag.json" "$2" ||
+    fail "$1: solo units should all $2: $(cat "$TMP_DIR/out_$1/solo.diag.json")"
+}
+
+run A "$PIONC" "$QBE" "$RT"
+need A '\[cas\] pkg=app MISS'
+
+run B "$T/pionc_b" "$T/qbe_b" "$RT"
+need B '\[cas\] pkg=app HIT'
+need B '\[cas\] pkg=lib HIT'
+never B '\[cas\] pkg=.* MISS'
+need B '\[cas-check\] pkg=app HIT'
+never B '\[cas-check\].* MISS'
+need B '\[cas-wasm\] pkg=app HIT'
+never B '\[cas-wasm\].* MISS'
+need B '\[cas-wasm-bin\] HIT'
+need B '\[cas\] bin=app MISS'
+units B hit
+cmp -s "$TMP_DIR/out_A/app.wasm" "$TMP_DIR/out_B/app.wasm" || fail "B: Wasm32 module differs"
+echo "(1) same sources, other images: check / package / unit / Wasm32 keys HIT, executables relink -> OK"
+
+# (12) The same sources really relinked with another linker option (a different
+# `--build-id`, as a CI job with `cc -fuse-ld=gold` or a cache rebuilt by another
+# recipe gives): pionc and its bytes differ, `front` does not, and a workspace with
+# a git dependency and tests hits every front key; executables and test binaries
+# relink. Needs the gate's `libpionrt_cli.a` beside its runtime and the sources.
+ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
+CLI_RT="$(dirname -- "$RT")/libpionrt_cli.a"
+if [ -f "$CLI_RT" ] && [ -d "$ROOT_DIR/compiler/src/cli" ] && command -v cc >/dev/null 2>&1; then
+  mkdir -p "$T/ccl"
+  printf '#!/bin/sh\nexec %s -Wl,--build-id=md5 "$@"\n' "$(command -v cc)" > "$T/ccl/cc"
+  chmod +x "$T/ccl/cc"
+  # Two links of the same objects (the second build only relinks): `cc`, then `cc -Wl,--build-id=md5`.
+  (
+    cd "$ROOT_DIR"
+    PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
+      "$PIONC" build -o "$T/pionc_k" compiler/src/core compiler/src/cli
+    CC="$T/ccl/cc" PION_QBE="$QBE" PION_RT_LIB="$CLI_RT" PION_CACHE_DIR="$TMP_DIR/cas_self" \
+      "$PIONC" build -o "$T/pionc_l" compiler/src/core compiler/src/cli
+  ) > "$TMP_DIR/self.log" 2>&1 || fail "relink pionc: $(tail -n 20 "$TMP_DIR/self.log")"
+  ! cmp -s "$T/pionc_k" "$T/pionc_l" || fail "the relinked pionc has the same bytes"
+  PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_k" doctor --json > "$T/doctor_k.json"
+  PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_l" doctor --json > "$T/doctor_l.json"
+  [ "$($PATCH doctor "$T/doctor_l.json" mode)" = "semantic" ] || fail "relinked pionc is not semantic"
+  [ "$($PATCH doctor "$T/doctor_l.json" front)" = "$($PATCH doctor "$T/doctor_k.json" front)" ] || fail "relinked pionc: front differs"
+  [ "$($PATCH doctor "$T/doctor_l.json" host)" != "$($PATCH doctor "$T/doctor_k.json" host)" ] || fail "relinked pionc: host equal"
+  GW="$TMP_DIR/gw"
+  G="git -c user.name=t -c user.email=t@example.com -c init.defaultBranch=main -c commit.gpgsign=false"
+  mkdir -p "$GW/src/glib/src" "$GW/gapp"
+  printf '[package]\nname = "glib"\nversion = "1.0.0"\n' > "$GW/src/glib/pion.toml"
+  printf 'pub fn answer() -> Int {\n  41\n}\n' > "$GW/src/glib/src/lib.pion"
+  (cd "$GW/src/glib" && $G init -q && $G add -A && $G commit -q -m v1)
+  GV="$(git -C "$GW/src/glib" rev-parse HEAD)"
+  git clone -q --bare "$GW/src/glib" "$GW/glib.git"
+  printf '[package]\nname = "gapp"\nversion = "0.1.0"\n\n[dependencies]\nglib = { git = "file://%s/glib.git", rev = "%s" }\n' "$GW" "$GV" > "$GW/gapp/pion.toml"
+  printf 'import "glib"\n\npub fn main(w : World) -> Int {\n  io_println(w, (glib::answer() + 1).to_string())\n  0\n}\n' > "$GW/gapp/main.pion"
+  printf 'import "glib"\n\ntest "answer" {\n  debug_assert(glib::answer() == 41, "answer")\n}\n' > "$GW/gapp/gapp_test.pion"
+  grun() {
+    L="$1"
+    O="$TMP_DIR/out_$L"
+    mkdir -p "$O"
+    (
+      cd "$GW"
+      export PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1 PION_GIT_CACHE_DIR="$TMP_DIR/git"
+      "$2" check --json gapp > "$O/check.json" 2>> "$O/trace"
+      "$2" build -o "$O/gapp" gapp 2>> "$O/trace"
+      "$2" test --json gapp > "$O/test.json" 2>> "$O/trace"
+    ) || fail "$L: a command failed: $(cat "$O/trace")"
+    [ "$("$O/gapp")" = "42" ] || fail "$L: gapp output"
+    grep -q '"failed":0' "$O/test.json" || fail "$L: test $(cat "$O/test.json")"
+  }
+  grun GA "$T/pionc_k"
+  need GA '\[cas\] pkg=glib MISS'
+  grun GL "$T/pionc_l"
+  need GL '\[cas\] pkg=glib HIT'
+  need GL '\[cas\] pkg=gapp HIT'
+  never GL '\[cas\] pkg=.* MISS'
+  never GL '\[cas-check\].* MISS'
+  need GL '\[cas\] bin=gapp MISS'
+  need GL '\[cas\] testmeta=.* MISS'
+  echo "(12) same sources relinked with another --build-id: pionc bytes and host differ, front equal; git dependency, package and test keys HIT, executables and test binaries relink -> OK"
+  # (13) A module `wasm-opt` shaped is a host tool's product: another pionc image never
+  # reuses it, even with the same optimizer path and version; pionc's own raw module does.
+  mkdir -p "$T/wopt"
+  cat > "$T/wopt/wasm-opt" <<'PY'
+#!/usr/bin/env python3
+import os, pathlib, sys
+if "--version" in sys.argv:
+    print("e2e opt 1.0")
+    sys.exit(0)
+i = sys.argv.index("-o")
+data = pathlib.Path(sys.argv[i - 1]).read_bytes()
+flavor = os.environ["E2E_WASM_FLAVOR"].encode()
+pathlib.Path(sys.argv[i + 1]).write_bytes(data + bytes([0, 1 + 1 + len(flavor), 1, 120]) + flavor)
+PY
+  chmod +x "$T/wopt/wasm-opt"
+  wrun() { # wrun <label> <pionc> <cas> <flavor> [raw]
+    O="$TMP_DIR/out_$1"
+    mkdir -p "$O"
+    (
+      cd "$WS"
+      export PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1 PION_CACHE_DIR="$3" E2E_WASM_FLAVOR="$4"
+      if [ "${5:-}" = raw ]; then export PION_NO_WASM_OPT=1; else export PION_WASM_OPT="$T/wopt/wasm-opt"; fi
+      "$2" build --release --target wasm32 -o "$O/app.wasm" app 2>> "$O/trace"
+    ) || fail "$1: wasm32 build failed: $(cat "$O/trace")"
+  }
+  wrun WA "$T/pionc_k" "$TMP_DIR/cas_w" A
+  wrun WB "$T/pionc_l" "$TMP_DIR/cas_w" B
+  wrun WC "$T/pionc_l" "$TMP_DIR/cas_wc" B
+  need WB '\[cas-wasm-bin\] MISS'
+  cmp -s "$TMP_DIR/out_WB/app.wasm" "$TMP_DIR/out_WC/app.wasm" || fail "WB: another image reused A's wasm-opt output"
+  ! cmp -s "$TMP_DIR/out_WA/app.wasm" "$TMP_DIR/out_WB/app.wasm" || fail "WA and WB modules equal"
+  wrun RA "$T/pionc_k" "$TMP_DIR/cas_w" A raw
+  wrun RB "$T/pionc_l" "$TMP_DIR/cas_w" B raw
+  need RB '\[cas-wasm-bin\] HIT'
+  cmp -s "$TMP_DIR/out_RA/app.wasm" "$TMP_DIR/out_RB/app.wasm" || fail "raw modules differ"
+  echo "(13) wasm-opt output keyed on the pionc image (another image MISS, same bytes as cold); raw module HIT -> OK"
+else
+  echo "(12) SKIP: no libpionrt_cli.a beside $RT or no compiler sources"
+fi
+
+run C "$T/pionc_c" "$QBE" "$RT"
+need C '\[cas\] pkg=app MISS'
+need C '\[cas\] pkg=lib MISS'
+need C '\[cas-check\] pkg=app MISS'
+need C '\[cas-wasm\] pkg=app MISS'
+units C miss
+echo "(2) another compiler link id: every front key MISS -> OK"
+
+run Q "$PIONC" "$T/qbe_q" "$RT"
+need Q '\[cas\] pkg=app MISS'
+need Q '\[cas\] pkg=lib MISS'
+need Q '\[cas-check\] pkg=app HIT'
+need Q '\[cas-wasm\] pkg=app HIT'
+units Q miss
+echo "(3) another QBE source id: native object keys MISS, check / Wasm32 HIT -> OK"
+
+run R "$PIONC" "$QBE" "$T/libpionrt.a"
+never R '\[cas\] pkg=.* MISS'
+need R '\[cas-check\] pkg=app HIT'
+need R '\[cas-wasm\] pkg=app HIT'
+need R '\[cas\] bin=app MISS'
+need R '\[cas\] testmeta=.* MISS'
+units R hit
+echo "(4) another libpionrt.a only: front keys HIT, executables / test binaries MISS -> OK"
+
+# (6) `PION_QBE` as a bare name resolves in PATH once: the fingerprint reads the
+# same file every `qbe` run uses.
+mkdir -p "$T/p1" "$T/p2" "$T/p3"
+cp "$QBE" "$T/p1/qbe"
+# A QBE source id no earlier step used (Q's would hit Q's entries, correctly).
+$PATCH qbeid "$QBE" "$T/p2/qbe" "$(printf '%s' "$LINK_ID" | tr '0123456789abcdef' 'fedcba9876543210')"
+chmod +x "$T/p2/qbe"
+bare() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  (
+    cd "$WS"
+    PATH="$2:$PATH" PION_QBE=qbe PION_RT_LIB="$RT" PION_CAS_TRACE=1 "$PIONC" build -o "$O/app" app 2>> "$O/trace"
+  ) || fail "$L: build failed: $(cat "$O/trace")"
+  [ "$("$O/app")" = "sum=42" ] || fail "$L: app output"
+}
+bare P1 "$T/p1"
+need P1 '\[cas\] pkg=app HIT'
+never P1 '\[cas\] pkg=.* MISS'
+PATH="$T/p1:$PATH" PION_QBE=qbe PION_RT_LIB="$RT" "$PIONC" doctor --json > "$T/doctor_p1.json"
+[ "$($PATCH doctor "$T/doctor_p1.json" front)" = "$FRONT_A" ] || fail "bare qbe name: doctor front differs from the absolute path's"
+bare P2 "$T/p2"
+need P2 '\[cas\] pkg=app MISS'
+need P2 '\[cas\] pkg=lib MISS'
+echo "(6) bare PION_QBE: same binary in PATH HIT, another QBE source in PATH MISS -> OK"
+
+# (7) A qbe that exists but cannot be read: fail-closed (E_CACHE_FP), never a key without it.
+cp "$QBE" "$T/p3/qbe"
+chmod 000 "$T/p3/qbe"
+if [ -r "$T/p3/qbe" ]; then
+  echo "(7) SKIP: running as a user who can read mode-000 files"
+else
+  RC=0
+  OUT="$(cd "$WS" && PION_QBE="$T/p3/qbe" PION_RT_LIB="$RT" "$PIONC" build -o "$TMP_DIR/unreadable" app 2>&1)" || RC=$?
+  [ "$RC" -ne 0 ] || fail "unreadable qbe: build succeeded"
+  printf '%s' "$OUT" | grep -q 'E_CACHE_FP' || fail "unreadable qbe: no E_CACHE_FP: $OUT"
+  echo "(7) unreadable qbe: E_CACHE_FP, nothing built -> OK"
+fi
+chmod 644 "$T/p3/qbe"
+
+# (8) Only libpionrt_simd.a changes (a fake i8 dot product): front keys HIT, executables,
+# test binaries and testmeta MISS, and the test sees the new archive.
+mkdir -p "$WS/simdt/src" "$T/fake"
+cat > "$WS/simdt/pion.toml" <<'TOML'
+[package]
+name = "simdt"
+version = "0.1.0"
+TOML
+cat > "$WS/simdt/src/lib.pion" <<'PION'
+pub fn dot4() -> Int {
+  let a : Array[Int8] = Array::make(4, 0)
+  let mut i = 0
+  while i < 4 {
+    a[i] = (1).to_int8()
+    i += 1
+  }
+  simd_dot_i8(a, 0, a, 0, 4)
+}
+PION
+cat > "$WS/simdt/src/lib_test.pion" <<'PION'
+test "dot4" {
+  debug_assert(dot4() == 4, "dot4")
+}
+PION
+cat > "$T/fake/fake.c" <<'C'
+#include <stdint.h>
+int32_t pion_simd_i8_dot(void *a, int32_t a_is_bytes, int32_t a_off, void *b, int32_t b_off, int32_t len) {
+  (void)a; (void)a_is_bytes; (void)a_off; (void)b; (void)b_off; (void)len;
+  return 999999;
+}
+C
+cc -c "$T/fake/fake.c" -o "$T/fake/fake.o"
+rm -f "$T/fake/libpionrt_simd.a"
+ar rcs "$T/fake/libpionrt_simd.a" "$T/fake/fake.o"
+cp "$RT" "$T/fake/libpionrt.a"
+simd() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  RC=0
+  (
+    cd "$WS"
+    export PION_QBE="$QBE" PION_RT_LIB="$2" PION_CAS_TRACE=1
+    "$PIONC" build -o "$O/app" app 2>> "$O/trace"
+    "$PIONC" test --json simdt > "$O/test.json" 2>> "$O/trace"
+  ) || RC=$?
+  echo "$RC"
+}
+[ -f "$(dirname -- "$RT")/libpionrt_simd.a" ] || fail "the gate has no libpionrt_simd.a next to $RT"
+[ "$(simd S1 "$RT")" = 0 ] || fail "S1: real simd archive: $(cat "$TMP_DIR/out_S1/trace") $(cat "$TMP_DIR/out_S1/test.json")"
+grep -q '"failed":0' "$TMP_DIR/out_S1/test.json" || fail "S1: test result $(cat "$TMP_DIR/out_S1/test.json")"
+simd S2 "$T/fake/libpionrt.a" > /dev/null
+never S2 '\[cas\] pkg=.* MISS'
+need S2 '\[cas\] bin=app MISS'
+need S2 '\[cas\] testmeta=simdt MISS'
+never S2 '\[cas\] test=simdt HIT'
+grep -q '"failed":1' "$TMP_DIR/out_S2/test.json" || fail "S2: the test did not run against the new libpionrt_simd.a: $(cat "$TMP_DIR/out_S2/test.json")"
+echo "(8) only libpionrt_simd.a changes: front HIT, executables / test binary / testmeta MISS, test sees it -> OK"
+
+# (10) Host-toolchain entries key on the compiler's real identity, not its name:
+# the same `cc` in PATH answering two different `--version`s (a C source object,
+# the profiling runtime, the executable) never shares an entry.
+ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
+REAL_CC="$(command -v cc)"
+mkdir -p "$WS/cpkg/src" "$WS/cpkg/csrc" "$T/cc1" "$T/cc2"
+cat > "$WS/cpkg/pion.toml" <<'TOML'
+[package]
+name = "cpkg"
+version = "0.1.0"
+
+[link]
+c_sources = ["csrc/seven.c"]
+TOML
+printf '#include <stdint.h>\nint64_t e2e_seven(void) { return 7; }\n' > "$WS/cpkg/csrc/seven.c"
+cat > "$WS/cpkg/src/main.pion" <<'PION'
+extern "C" fn e2e_seven() -> Int64
+
+pub fn main(world : World) -> Int {
+  io_println(world, "seven=" + e2e_seven().to_string())
+  0
+}
+PION
+for V in 1 2; do
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake cc %s"; exit 0; fi\nexec "%s" "$@"\n' "$V" "$REAL_CC" > "$T/cc$V/cc"
+  chmod +x "$T/cc$V/cc"
+done
+ccrun() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  (
+    cd "$WS"
+    export PATH="$2:$PATH" CC=cc PION_SRC="$ROOT_DIR" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1
+    "$T/pionc_b" build -o "$O/cpkg" cpkg 2>> "$O/trace"
+    # --profile builds its own runtime (`libpionrt_prof.a`) from PION_SRC with the driver.
+    env -u PION_RT_LIB -u PION_RT_PROF_LIB -u PION_RT_CLI_PROF_LIB "$T/pionc_b" build --profile=alloc -o "$O/app_prof" app 2>> "$O/trace"
+  ) || fail "$L: build failed: $(cat "$O/trace")"
+  [ "$("$O/cpkg")" = "seven=7" ] || fail "$L: cpkg output"
+}
+ccrun C1 "$T/cc1"
+need C1 '\[cas\] cstub=.*seven.c MISS'
+ccrun C2 "$T/cc2"
+need C2 '\[cas\] cstub=.*seven.c MISS'
+need C2 '\[cas\] bin=cpkg MISS'
+never C2 '\[cas\] pkg=.* MISS'
+ccrun C1b "$T/cc1"
+need C1b '\[cas\] cstub=.*seven.c HIT'
+need C1b '\[cas\] bin=cpkg HIT'
+NPROF="$(ls "$PION_CACHE_DIR/rt" 2>/dev/null | grep -c '^pion_rt_prof_.*\.a$' || true)"
+[ "$NPROF" = 2 ] || fail "profiling runtime: want one archive per compiler identity (2), got $NPROF: $(ls "$PION_CACHE_DIR/rt" 2>/dev/null)"
+echo "(10) same cc name, two compilers: C object, profiling runtime and executable miss; same compiler hits -> OK"
+
+# (11) A cross C compiler keys on the one actually resolved: two Android NDKs
+# (ANDROID_NDK_HOME) whose clang answer different versions never share a C object.
+for V in 1 2; do
+  NB="$T/ndk$V/toolchains/llvm/prebuilt/linux-x86_64/bin"
+  mkdir -p "$NB"
+  printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "e2e fake Android clang r%s"; exit 0; fi\nA=""\nfor a in "$@"; do case "$a" in --target=*|--sysroot=*) ;; *) A="$A $a" ;; esac; done\nexec "%s" $A\n' "$V" "$REAL_CC" > "$NB/x86_64-linux-android24-clang"
+  chmod +x "$NB/x86_64-linux-android24-clang"
+done
+ndkrun() {
+  L="$1"
+  O="$TMP_DIR/out_$L"
+  mkdir -p "$O"
+  (
+    cd "$WS"
+    unset CC PION_ANDROID_CC ANDROID_NDK_ROOT ANDROID_HOME ANDROID_SDK_ROOT
+    export ANDROID_NDK_HOME="$2" PION_QBE="$QBE" PION_RT_LIB="$RT" PION_CAS_TRACE=1
+    "$PIONC" build --target android_x64 -o "$O/cpkg" cpkg 2>> "$O/trace" || true
+  )
+}
+ndkrun N1 "$T/ndk1"
+need N1 '\[cas\] cstub=.*seven.c MISS'
+ndkrun N2 "$T/ndk2"
+need N2 '\[cas\] cstub=.*seven.c MISS'
+ndkrun N1b "$T/ndk1"
+need N1b '\[cas\] cstub=.*seven.c HIT'
+echo "(11) two Android NDK clangs for one target: C objects keyed on the resolved compiler -> OK"
+
+# `doctor --json` `cache_fp`: one `front` across images (their `host` differs), another for another compiler.
+D_A="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$PIONC" doctor --json)"
+D_B="$(PION_QBE="$T/qbe_b" PION_RT_LIB="$T/libpionrt.a" "$T/pionc_b" doctor --json)"
+D_C="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$T/pionc_c" doctor --json)"
+fp() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache_fp"][sys.argv[1]])' "$2"; }
+[ "$(fp "$D_A" mode)" = "semantic" ] || fail "doctor A not semantic: $D_A"
+[ "$(fp "$D_A" front)" = "$(fp "$D_B" front)" ] || fail "front differs between images"
+[ "$(fp "$D_A" host)" != "$(fp "$D_B" host)" ] || fail "host equal between images"
+[ "$(fp "$D_A" front)" != "$(fp "$D_C" front)" ] || fail "front equal for another compiler"
+# The CI key is unchanged: it names the toolchain contents, so the images differ there.
+K_A="$(PION_QBE="$QBE" PION_RT_LIB="$RT" "$PIONC" cache key --json --slot e2e | tail -n 1)"
+K_B="$(PION_QBE="$T/qbe_b" PION_RT_LIB="$T/libpionrt.a" "$T/pionc_b" cache key --json --slot e2e | tail -n 1)"
+[ "$K_A" != "$K_B" ] || fail "cache key equal between images: $K_A"
+echo "(9) doctor cache_fp: one front across images (host differs), another for another compiler; cache key unchanged -> OK"
+echo "PASS: cas_semantic_fp"

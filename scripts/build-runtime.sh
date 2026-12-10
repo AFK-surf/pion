@@ -587,12 +587,46 @@ if [ "$SIZE_GATE" -eq 1 ] && [ "$LIB_SIZE" -ge "$RT_BUDGET" ]; then
   exit 1
 fi
 
+# SHA-256 of stdin as 64 lowercase hex ("" without a hashing tool).
+pion_sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -c1-64
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | cut -c1-64
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 -r | cut -c1-64
+  else
+    cat >/dev/null
+  fi
+}
+
 CLI_OBJ=""
 if [ "$BUILD_CLI" -eq 1 ]; then
   CLI_OBJ="$WORK_DIR/pion_cli.o"
+  # The runtime's source identity, half of `pionc`'s semantic compiler id
+  # (runtime/pion_cli.c `pion_cli_compiler_id`, SPEC.md "Compiler Fingerprint"):
+  # the sources compiled into libpionrt_cli.a, never the host compiler or its
+  # flags (this script passes no macro that changes what they do). Custom
+  # PION_RT_EXTRA_CFLAGS can pull in inputs this hash does not see (`-include`,
+  # `-D...`, `-I...`), and without a hashing tool there is nothing to compile
+  # in: then no id, and `pionc` keys its cache on its own image, as before.
+  CLI_SRC_ID=""
+  if [ -z "$PION_RT_EXTRA_CFLAGS" ]; then
+    CLI_SRC_ID="$(
+      for _f in pion_rt.h pion_prof.h pion_rt.c pion_cli.c; do
+        printf '%s %s\n' "$_f" "$(wc -c < "$RT_DIR/$_f" | tr -d ' ')"
+        cat "$RT_DIR/$_f"
+      done | pion_sha256_stdin
+    )"
+  fi
+  CLI_ID_DEF=""
+  case "$CLI_SRC_ID" in
+    *[!0-9a-f]*|"") ;;
+    *) [ "${#CLI_SRC_ID}" -eq 64 ] && CLI_ID_DEF="-DPION_CLI_SRC_ID=\"$CLI_SRC_ID\"" ;;
+  esac
   set -f
   # shellcheck disable=SC2086
-  "$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$CLI_OBJ"
+  "$CC" $RT_FLAGS $PION_RT_EXTRA_CFLAGS $CLI_ID_DEF -Wall -Wextra -Werror -c "$RT_DIR/pion_cli.c" -o "$CLI_OBJ"
   set +f
   chmod 0644 "$CLI_OBJ"
   CLI_LIB_TMP="${CLI_LIB}.cli.tmp.$$"
