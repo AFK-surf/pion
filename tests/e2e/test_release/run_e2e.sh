@@ -365,7 +365,7 @@ extract_dep_obj() {
   pref="$(python3 - "$trace_f" <<'PY'
 import re, sys
 txt = open(sys.argv[1]).read()
-m = re.search(r"\[cas\] pkg=dep (?:MISS|HIT) key=([0-9a-f]+)", txt)
+m = re.search(r"\[cas\] pkg=dep (?:MISS|HIT) key=(p?[0-9a-f]+)", txt)
 assert m, txt
 print(m.group(1))
 PY

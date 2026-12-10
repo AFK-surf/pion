@@ -509,6 +509,8 @@ sh "$ROOT_DIR/tests/e2e/p_threaded_jtbl/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/testmeta_cas/run_e2e.sh" "$PIONC2"
 # Wave J3: first-class immutable Send sequence type ImmArray[T].
 sh "$ROOT_DIR/tests/e2e/p94_imm_array/run_e2e.sh" "$PIONC2"
+# Supplementary objects (`--profile` build modes) key like QBE objects: another MACOSX_DEPLOYMENT_TARGET never reuses one.
+sh "$ROOT_DIR/tests/e2e/cas_supplement_obj/run_e2e.sh" "$PIONC2"
 # #thread_local let: MT isolation (0 freeze, exit drops), workspace, value kinds, Wasm32, recursive init, ASan/TSan.
 sh "$ROOT_DIR/tests/e2e/thread_local/run_e2e.sh" "$PIONC2"
 # P129: Opt-Track Z1 compile speed (single frame stack for check_binary_chain / qbe_emit_binary_chain, lazy left-operand guards, inline_rc substring scans + ASCII batch line split, target reuse in build/run; 4,000-deep left / right binary trees, 1,500 mixed &&/||, 1,200-part String +, 300 `?` operands, owned String/Array left operands with `?` / `return` right operands, inline_rc RC / call-only / `call`-prefixed identifier / UTF-8 bodies; dev + --release native, ASan/LSan and Wasm32 output, host / explicit / PION_TARGET / wasm32 build and run, --emit-web-rt accept / reject, bounded host probes).

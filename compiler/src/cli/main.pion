@@ -735,6 +735,40 @@ fn drv_self_image_id() -> String {
 }
 
 ///|
+/// `pion_cli_compiler_id` ("" when the running `pionc` has none).
+fn drv_self_compiler_id() -> String {
+  let ptr = c_cli_compiler_id()
+  if ptr_is_null(ptr) {
+    ""
+  } else {
+    let res = cstr_to_str(ptr)
+    ptr_free(ptr)
+    res
+  }
+}
+
+///|
+/// `pion_cli_qbe_src_id` of the `qbe` binary at `qbe_bin` ("" without one).
+fn drv_qbe_src_id(qbe_bin : String) -> String {
+  if qbe_bin.length() == 0 || !drv_has_path_sep(qbe_bin) {
+    return ""
+  }
+  let p = qbe_bin
+  let ptr = c_cli_qbe_src_id(drv_cpath(p))
+  if ptr_is_null(ptr) {
+    ""
+  } else {
+    let res = cstr_to_str(ptr)
+    ptr_free(ptr)
+    if res.length() == 64 {
+      res
+    } else {
+      ""
+    }
+  }
+}
+
+///|
 fn drv_is_ascii_str(s : String) -> Bool {
   let mut i = 0
   while i < s.length() {
@@ -810,7 +844,10 @@ fn drv_parent_rel(dir : String, rel : String) -> String {
 fn drv_resolve_qbe_bin(world : World) -> String {
   let env_qbe = drv_env_str(world, "PION_QBE")
   if env_qbe.length() > 0 {
-    return env_qbe
+    // A bare name is looked up in `PATH` here, once: every `qbe` run and the
+    // compiler fingerprint (`drv_compiler_fp_parts`) then use this same file.
+    let found = drv_find_tool_path(world, env_qbe)
+    return if found.length() > 0 { found } else { env_qbe }
   }
   let exe_dir = drv_self_exe_dir(world)
   if exe_dir.length() > 0 {
@@ -843,7 +880,8 @@ fn drv_resolve_qbe_bin(world : World) -> String {
   if fs_exists(world, "../out/qbe.exe") {
     return "../out/qbe.exe"
   }
-  "qbe"
+  let found = drv_find_tool_path(world, "qbe")
+  if found.length() > 0 { found } else { "qbe" }
 }
 
 ///|
@@ -1002,6 +1040,7 @@ fn drv_std_dep_dir(
 ///|
 fn drv_ensure_msvc_rt_obj(
   world : World,
+  qbe_target : String,
   cc_bin : String,
   quiet : Bool,
   pin : DrvCasPinSession,
@@ -1024,9 +1063,24 @@ fn drv_ensure_msvc_rt_obj(
   } else {
     ""
   }
-  let key = sha256_hex("pion-rt-msvc-v2|" + cc_bin + "|" + c_hash + "|" + h_hash)
-  let cas_key = "pion_rt_msvc_" + key
   let cache_dir = drv_resolve_cache_dir(world)
+  // `cl.exe`'s real identity (its binary, `drv_cstub_cc_version_fp`) and the
+  // Windows SDK / include environment, not only its path.
+  let key = sha256_hex(
+    "pion-rt-msvc-v3|" +
+    qbe_target +
+    "|" +
+    cc_bin +
+    "|" +
+    drv_cstub_cc_version_fp(world, cache_dir, cc_bin, Map([])) +
+    "|" +
+    drv_cstub_sys_env_fp(world, qbe_target, "", false) +
+    "|" +
+    c_hash +
+    "|" +
+    h_hash,
+  )
+  let cas_key = "pion_rt_msvc_" + key
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
   let obj_path = cache_dir + "/obj/" + cas_key + ".o"
   if drv_is_nonempty_regular_file(world, obj_path) &&
@@ -1103,12 +1157,12 @@ fn drv_ensure_cross_rt_lib(
   // `PION_RT_EXTRA_CFLAGS` decide the probed flag list, so they key it.
   let (rt_base_fl, rt_probe_fl) = drv_rt_target_cflags(qbe_target)
   let key = sha256_hex(
-    "pion-rt-cross-v3|" +
+    "pion-rt-cross-v4|" +
     qbe_target +
     "|" +
     drv_join_char(cc_head, " ") +
     "|" +
-    drv_cstub_cc_version_fp(world, cache_dir, cc_bin, Map([])) +
+    drv_c_toolchain_id(world, cache_dir, qbe_target, sysroot, cc_bin, false, Map([])) +
     "|" +
     tflags_str +
     "|" +
@@ -1575,7 +1629,7 @@ fn drv_resolve_rt_lib_for_pinned_ex(
   if drv_target_is_windows(qbe_target) {
     let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
     if drv_is_windows_msvc_cc(world, qbe_target, cc_bin) {
-      match drv_ensure_msvc_rt_obj(world, cc_bin, quiet, pin) {
+      match drv_ensure_msvc_rt_obj(world, qbe_target, cc_bin, quiet, pin) {
         Err(e) => return Err(e)
         Ok(Some(obj_path)) => return Ok(obj_path)
         Ok(None) => ()
@@ -1755,10 +1809,10 @@ fn drv_ensure_prof_rt_lib(
   let tflags = drv_target_cc_flags(world, qbe_target, sysroot)
   let tflags_str = drv_join_char(tflags, "\n")
   let key = sha256_hex(
-    "rt_prof_v2|" +
+    "rt_prof_v3|" +
     qbe_target +
     "|" +
-    drv_cc_identity(world, qbe_target, cc_bin, false) +
+    drv_c_toolchain_id(world, drv_resolve_cache_dir(world), qbe_target, sysroot, cc_bin, false, Map([])) +
     "|" +
     sysroot +
     "|" +
@@ -3800,6 +3854,17 @@ extern "C" fn c_cli_self_exe_path() -> Ptr = "pion_cli_self_exe_path"
 extern "C" fn c_cli_self_image_id() -> Ptr = "pion_cli_self_image_id"
 
 ///|
+/// Semantic identity of the running `pionc` (`v1:<link id>:<runtime source
+/// id>`; NULL when it was not linked by `pionc build` against a
+/// `scripts/build-runtime.sh` `libpionrt_cli.a`; caller frees).
+extern "C" fn c_cli_compiler_id() -> Ptr = "pion_cli_compiler_id"
+
+///|
+/// The `PION-QBE-SRC-ID` marker `scripts/build-qbe.sh` compiles into `qbe`
+/// (NULL when absent; caller frees).
+extern "C" fn c_cli_qbe_src_id(path : Ptr) -> Ptr = "pion_cli_qbe_src_id"
+
+///|
 /// Single-threaded async worker subprocess launcher & reaper (`libpionrt_cli.a`).
 /// Keeps parent `pionc` in ST biased-RC mode without entering `pion_enter_mt()`.
 extern "C" fn c_cli_spawn_ws_worker(
@@ -3938,10 +4003,10 @@ fn drv_cas_obj_key_from_path(obj_path : String) -> String {
     return ""
   }
   let base = drv_path_basename(obj_path)
-  if base.length() != 66 {
+  if base.length() != 66 && base.length() != 67 {
     return ""
   }
-  let pre_len = obj_path.length() - 66
+  let pre_len = obj_path.length() - base.length()
   if pre_len < 5 {
     return ""
   }
@@ -3949,8 +4014,8 @@ fn drv_cas_obj_key_from_path(obj_path : String) -> String {
   if tail != "/obj/" && tail != "\\obj\\" && tail != "/obj\\" && tail != "\\obj/" {
     return ""
   }
-  let k = slice_str(base, 0, 64)
-  if drv_is_lower_hex_slice(k, 0, 64) {
+  let k = slice_str(base, 0, base.length() - 2)
+  if drv_is_cas_hex_key(k) {
     k
   } else {
     ""
@@ -3974,8 +4039,7 @@ fn drv_write_chunk_meta_at(
   size : Int64,
   sha : String,
 ) -> Bool {
-  if chunk_key.length() != 64 ||
-    !drv_is_lower_hex_slice(chunk_key, 0, 64) ||
+  if !drv_is_cas_hex_key(chunk_key) ||
     size < 64L ||
     sha.length() != 64 ||
     !drv_is_lower_hex_slice(sha, 0, 64) {
@@ -4675,7 +4739,7 @@ fn drv_chunk_prefix(pkg_name : String, unit_idx : Int) -> String {
 /// that shapes QBE's output (`chunk_fp`: compiler fingerprint, target and QBE
 /// flags).
 fn drv_chunk_key(chunk_fp : String, text : String) -> String {
-  sha256_hex("chunk-v1|" + chunk_fp + "|" + drv_sha256_str(text))
+  cas_tag_key(chunk_fp, sha256_hex("chunk-v1|" + chunk_fp + "|" + drv_sha256_str(text)))
 }
 
 ///|
@@ -4842,8 +4906,7 @@ fn drv_read_unit_manifest(world : World, cache_dir : String, unit_key : String) 
     let k = cols[0]
     let sz = drv_parse_pos_int64(cols[1], 0L)
     let sha = cols[2]
-    if k.length() != 64 ||
-      !drv_is_lower_hex_slice(k, 0, 64) ||
+    if !drv_is_cas_hex_key(k) ||
       sz < 64L ||
       sha.length() != 64 ||
       !drv_is_lower_hex_slice(sha, 0, 64) {
@@ -6682,6 +6745,14 @@ fn drv_cas_retain_failed_evictions(
 }
 
 ///|
+/// A CAS content key: 64 lowercase hex, or the portable-tagged `p<64 hex>`
+/// (`cas_tag_key`).
+fn drv_is_cas_hex_key(k : String) -> Bool {
+  (k.length() == 64 && drv_is_lower_hex_slice(k, 0, 64)) ||
+  (k.length() == 65 && str_code_at(k, 0) == 112 && drv_is_lower_hex_slice(k, 1, 65))
+}
+
+///|
 fn drv_is_lower_hex_slice(s : String, start : Int, end : Int) -> Bool {
   if end <= start || start < 0 || end > s.length() {
     return false
@@ -6724,7 +6795,8 @@ fn drv_cas_has_hex_key_suffix(stem : String) -> Bool {
   if n > 65 && str_code_at(stem, n - 65) == 95 && drv_is_lower_hex_slice(stem, n - 64, n) {
     return true
   }
-  false
+  // `_p<64 hex>`: a key of the portable class (`cas_tag_key`).
+  n > 66 && str_code_at(stem, n - 66) == 95 && drv_is_cas_hex_key(slice_str(stem, n - 65, n))
 }
 
 ///|
@@ -6783,8 +6855,7 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
         } else {
           stem
         }
-        (hex_stem.length() == 16 || hex_stem.length() == 64) &&
-          drv_is_lower_hex_slice(hex_stem, 0, hex_stem.length())
+        (hex_stem.length() == 16 && drv_is_lower_hex_slice(hex_stem, 0, 16)) || drv_is_cas_hex_key(hex_stem)
       }
       None => false
     }
@@ -7415,33 +7486,47 @@ fn drv_split_lines(s : String) -> Array[String] {
 }
 
 ///|
-fn drv_compute_compiler_fp(
-  world : World,
-  qbe_bin : String,
-  rt_lib : String,
-  qbe_target : String,
-  sysroot : String,
-  use_direct_obj : Bool,
-  use_ext_simd~ : Bool = false,
-) -> String {
-  let qsz = fs_size(world, qbe_bin)
-  let rsz = fs_size(world, rt_lib)
-  let q_hash = if qbe_bin.length() > 0 {
-    match drv_cas_sha256_file_uncached(qbe_bin) {
-      Some(h) => "|qsha:" + h
-      None => ""
-    }
-  } else {
-    ""
-  }
-  let r_hash = if rt_lib.length() > 0 {
-    match drv_cas_sha256_file_uncached(rt_lib) {
-      Some(h) => "|rsha:" + h
-      None => ""
-    }
-  } else {
-    ""
-  }
+/// Every input of a build's two compiler fingerprints (SPEC.md §6 "Compiler
+/// Fingerprint"); `pionc doctor --json` reports them as `cache_fp`.
+struct DrvFpParts {
+  qbe_size : Int64
+  rt_size : Int64
+  /// `|qsha:<sha256 of qbe>` / `|rsha:<sha256 of libpionrt.a>` ("" unreadable).
+  qsha : String
+  rsha : String
+  /// `|as:...` or `|iosver:...`, `|mver:...`, `|nodir:1|ascc:...[|sdk:...]`.
+  as_tag : String
+  mver_tag : String
+  nodir_tag : String
+  seh : Bool
+  ext_simd : Bool
+  /// `libpionrt_simd.a` content hash ("" when absent or unreadable).
+  simd_sha : String
+  direct_obj : Bool
+  /// `$PION_CACHE_SALT` + `|j2dis=...` + `|pir=1`.
+  env_salt : String
+  self_id : String
+  /// `self:<size>:<mtime_ms>` when there is no image id ("" otherwise).
+  self_stat : String
+  compiler_id : String
+  qbe_src_id : String
+}
+
+///|
+/// The two fingerprints of one build. `front` keys every artefact the host C
+/// toolchain cannot reach — `.pionsig` / `.pionstub` / `usig` / `fsum`, SSA and
+/// QBE direct objects — on the semantic identity of `pionc` and `qbe`
+/// (`v2:` salt). `host` is the image-bound fingerprint (the running `pionc`'s
+/// image id, `qbe` and `libpionrt.a` content hashes) that link-class keys keep.
+/// `front == host` whenever a semantic identity is missing or objects go
+/// through an external assembler.
+struct DrvCompilerFps {
+  front : String
+  host : String
+}
+
+///|
+fn drv_cache_env_salt(world : World) -> String {
   let env_salt_raw = drv_env_str(world, "PION_CACHE_SALT")
   let j2_dis = drv_env_str(world, "PION_J2_DISABLE")
   let env_salt0 = if j2_dis.length() > 0 {
@@ -7449,7 +7534,31 @@ fn drv_compute_compiler_fp(
   } else {
     env_salt_raw
   }
-  let env_salt = env_salt0 + "|pir=1"
+  env_salt0 + "|pir=1"
+}
+
+///|
+fn drv_compiler_fp_parts(
+  world : World,
+  qbe_bin : String,
+  rt_lib : String,
+  qbe_target : String,
+  sysroot : String,
+  use_direct_obj : Bool,
+  use_ext_simd : Bool,
+) -> Result[DrvFpParts, String] {
+  // Fail-closed: a toolchain file that exists but cannot be hashed never
+  // leaves the key without its identity (that would let another `qbe` /
+  // runtime hit these entries); one that does not exist is named as absent
+  // (no `qbe` run or link can then produce an entry under this key).
+  let q_hash = match drv_fp_file_tag(world, "qsha", "qbe", qbe_bin) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
+  let r_hash = match drv_fp_file_tag(world, "rsha", "rt", rt_lib) {
+    Ok(t) => t
+    Err(e) => return Err(e)
+  }
   let as_driver = drv_resolve_cc_driver(world, qbe_target, false)
   let as_tag = if use_direct_obj && (qbe_target == "ios_arm64" || qbe_target == "ios_sim_arm64") {
     "|iosver:" + drv_resolve_ios_ver(world)
@@ -7457,28 +7566,97 @@ fn drv_compute_compiler_fp(
     let as_flags = drv_target_as_flags(world, qbe_target, sysroot, as_driver)
     "|as:" + drv_join_char(as_flags, ",")
   }
-  let macos_ver_tag = if qbe_target == "arm64_apple" {
+  let mver_tag = if qbe_target == "arm64_apple" {
     "|mver:" + drv_detect_macos_ver(world)
   } else {
     ""
   }
-  let no_dir_tag = if !use_direct_obj {
+  let nodir_tag = if !use_direct_obj {
     let sdk_tag = if qbe_target == "arm64_apple" && drv_env_str(world, "CC").length() > 0 {
       "|sdk:" + drv_env_str(world, "SDKROOT")
     } else {
       ""
     }
-    "|nodir:1|ascc:" + as_driver + sdk_tag
+    "|nodir:1|ascc:" +
+    as_driver +
+    sdk_tag +
+    "|asid:" +
+    drv_c_toolchain_id(world, drv_resolve_cache_dir(world), qbe_target, sysroot, as_driver, false, Map([]))
   } else {
     ""
   }
-  let simd_tag = if use_ext_simd {
+  let simd_sha = if use_ext_simd {
     let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
     if simd_rt.length() > 0 {
       match drv_cas_sha256_file_uncached(simd_rt) {
-        Some(h) => "|extsimd:" + h
-        None => "|extsimd"
+        Some(h) => h
+        None =>
+          return Err(
+            "E_CACHE_FP: cannot read `" + simd_rt + "` to fingerprint the build cache (it is linked, so its content is part of the key)",
+          )
       }
+    } else {
+      ""
+    }
+  } else {
+    ""
+  }
+  let self_id = drv_self_image_id()
+  let self_bin = if self_id.length() == 0 { drv_self_exe_path(world) } else { "" }
+  let self_stat = if self_bin.length() > 0 && fs_exists(world, self_bin) {
+    "self:" + fs_size(world, self_bin).to_string() + ":" + fs_mtime_ms(world, self_bin).to_string()
+  } else {
+    ""
+  }
+  Ok(DrvFpParts::{
+    qbe_size: fs_size(world, qbe_bin),
+    rt_size: fs_size(world, rt_lib),
+    qsha: q_hash,
+    rsha: r_hash,
+    as_tag: as_tag,
+    mver_tag: mver_tag,
+    nodir_tag: nodir_tag,
+    seh: drv_win_seh(world, qbe_target),
+    ext_simd: use_ext_simd,
+    simd_sha: simd_sha,
+    direct_obj: use_direct_obj,
+    env_salt: drv_cache_env_salt(world),
+    self_id: self_id,
+    self_stat: self_stat,
+    compiler_id: drv_self_compiler_id(),
+    qbe_src_id: drv_qbe_src_id(qbe_bin),
+  })
+}
+
+///|
+/// `|<tag>:<sha256>` of a toolchain file for `host_fp`: `""` for no file (`path`
+/// empty: nothing of that kind is used), `|<label>:absent:<path>` when it does
+/// not exist, and an error when it exists but cannot be read.
+fn drv_fp_file_tag(world : World, tag : String, label : String, path : String) -> Result[String, String] {
+  if path.length() == 0 {
+    return Ok("")
+  }
+  // A bare `qbe` name is what `drv_resolve_qbe_bin` returns when PATH has no
+  // such tool: it runs nowhere, and a same-named file in the working directory
+  // is not it (a runtime path is handed to the linker as is, so it is read).
+  if (label == "qbe" && !drv_has_path_sep(path)) || !fs_exists(world, path) {
+    return Ok("|" + label + ":absent:" + path)
+  }
+  match drv_cas_sha256_file_uncached(path) {
+    Some(h) => Ok("|" + tag + ":" + h)
+    None =>
+      Err(
+        "E_CACHE_FP: cannot read `" + path + "` to fingerprint the build cache: without its content hash another " + label + " could reuse these entries",
+      )
+  }
+}
+
+///|
+/// The image-bound fingerprint (unchanged `objpol:k1a-v6` layout).
+fn drv_host_fp_of(p : DrvFpParts) -> String {
+  let simd_tag = if p.ext_simd {
+    if p.simd_sha.length() > 0 {
+      "|extsimd:" + p.simd_sha
     } else {
       "|extsimd"
     }
@@ -7486,46 +7664,96 @@ fn drv_compute_compiler_fp(
     ""
   }
   let obj_pol = "|objpol:k1a-v6" +
-    as_tag +
-    macos_ver_tag +
-    no_dir_tag +
-    (if drv_win_seh(world, qbe_target) { "|seh" } else { "" }) +
+    p.as_tag +
+    p.mver_tag +
+    p.nodir_tag +
+    (if p.seh { "|seh" } else { "" }) +
     simd_tag +
-    q_hash +
-    r_hash
-  let self_id = drv_self_image_id()
-  let self_bin = if self_id.length() == 0 { drv_self_exe_path(world) } else { "" }
-  let salt = if self_id.length() > 0 {
-    "selfid:" + self_id + obj_pol + "|" + env_salt
-  } else if self_bin.length() > 0 && fs_exists(world, self_bin) {
-    "self:" +
-    fs_size(world, self_bin).to_string() +
-    ":" +
-    fs_mtime_ms(world, self_bin).to_string() +
-    obj_pol +
-    "|" +
-    env_salt
+    p.qsha +
+    p.rsha
+  let salt = if p.self_id.length() > 0 {
+    "selfid:" + p.self_id + obj_pol + "|" + p.env_salt
+  } else if p.self_stat.length() > 0 {
+    p.self_stat + obj_pol + "|" + p.env_salt
   } else {
-    obj_pol + "|" + env_salt
+    obj_pol + "|" + p.env_salt
   }
-  cas_compiler_fp(qsz, rsz, salt)
+  cas_compiler_fp(p.qbe_size, p.rt_size, salt)
 }
 
 ///|
-/// Lightweight compiler fingerprint that depends on the running `pionc`
-/// executable's in-memory image identity (`pion_cli_self_image_id`, 0 disk I/O),
-/// version, `tag`, and `$PION_CACHE_SALT`, without probing `qbe` or `libpionrt.a`
-/// (used by `pionc check` and zero-toolchain `--target wasm32` CAS).
-fn drv_compute_self_fp(world : World, tag : String) -> String {
-  let self_id = drv_self_image_id()
-  let env_salt_raw = drv_env_str(world, "PION_CACHE_SALT")
-  let j2_dis = drv_env_str(world, "PION_J2_DISABLE")
-  let env_salt0 = if j2_dis.length() > 0 {
-    env_salt_raw + "|j2dis=" + j2_dis
-  } else {
-    env_salt_raw
+/// True when `front` can use the semantic identity: both `pionc` and `qbe`
+/// carry one and QBE writes the objects itself.
+fn drv_fp_semantic(p : DrvFpParts) -> Bool {
+  p.direct_obj && p.compiler_id.length() > 0 && p.qbe_src_id.length() > 0
+}
+
+///|
+/// The semantic fingerprint: no image id, binary hash or size of `pionc`,
+/// `qbe`, `libpionrt.a` or `libpionrt_simd.a` (`extsimd` stays as a codegen
+/// switch, its archive's hash only in `host`). `as` / `iosver` / `mver` / `seh`
+/// depend on the target and the environment, never on the host compiler.
+fn drv_front_fp_of(p : DrvFpParts) -> String {
+  if !drv_fp_semantic(p) {
+    return drv_host_fp_of(p)
   }
-  let env_salt = env_salt0 + "|pir=1"
+  cas_portable_tag() +
+  cas_compiler_fp(
+    0L,
+    0L,
+    "v2|semid:" +
+    p.compiler_id +
+    "|qsrc:" +
+    p.qbe_src_id +
+    "|objpol:k1a-v7" +
+    p.as_tag +
+    p.mver_tag +
+    (if p.seh { "|seh" } else { "" }) +
+    (if p.ext_simd { "|extsimd" } else { "" }) +
+    "|" +
+    p.env_salt,
+  )
+}
+
+///|
+fn drv_compute_compiler_fps(
+  world : World,
+  qbe_bin : String,
+  rt_lib : String,
+  qbe_target : String,
+  sysroot : String,
+  use_direct_obj : Bool,
+  use_ext_simd~ : Bool = false,
+) -> Result[DrvCompilerFps, String] {
+  match drv_compiler_fp_parts(world, qbe_bin, rt_lib, qbe_target, sysroot, use_direct_obj, use_ext_simd) {
+    Ok(p) => Ok(DrvCompilerFps::{ front: drv_front_fp_of(p), host: drv_host_fp_of(p) })
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Lightweight compiler fingerprint without probing `qbe` or `libpionrt.a`
+/// (used by `pionc check` and zero-toolchain `--target wasm32` CAS): the
+/// running `pionc`'s semantic identity (`pion_cli_compiler_id`) when it has
+/// one, else its in-memory image identity (`pion_cli_self_image_id`, 0 disk
+/// I/O), plus `tag` and `$PION_CACHE_SALT`.
+fn drv_compute_self_fp(world : World, tag : String) -> String {
+  let env_salt = drv_cache_env_salt(world)
+  let cid = drv_self_compiler_id()
+  if cid.length() > 0 {
+    return cas_portable_tag() + cas_compiler_fp(0L, 0L, tag + "|0.1.0|v2|semid:" + cid + "|" + env_salt)
+  }
+  drv_compute_self_image_fp(world, tag)
+}
+
+///|
+/// The running `pionc`'s image-bound fingerprint (`pion_cli_self_image_id`, else
+/// its path's size and mtime) plus `tag` and `$PION_CACHE_SALT`: the identity of
+/// an entry a host tool shaped after `pionc` (`wasm-opt`), which must not be
+/// shared across `pionc` images (SPEC.md §6 "Compiler Fingerprint").
+fn drv_compute_self_image_fp(world : World, tag : String) -> String {
+  let env_salt = drv_cache_env_salt(world)
+  let self_id = drv_self_image_id()
   if self_id.length() > 0 {
     return cas_compiler_fp(
       0L,
@@ -14688,6 +14916,45 @@ fn drv_cstub_cc_version_fp(
 }
 
 ///|
+/// The real identity of the host C toolchain behind `driver` for the key of
+/// anything it produces (SPEC.md §6 "Compiler Fingerprint", host-toolchain
+/// entries): the argv head it runs with (`drv_cc_identity`), its version probe
+/// (`drv_cstub_cc_version_fp`: `--version` / `zig version` output, else the
+/// binary's path, size and mtime) and the system header / SDK environment
+/// (`drv_cstub_sys_env_fp`: SDK `SDKSettings.json` hashes, `SDKROOT`,
+/// `DEVELOPER_DIR`, include-path variables). Same name, other compiler: other key.
+fn drv_c_toolchain_id(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  sysroot : String,
+  driver : String,
+  is_cxx : Bool,
+  ver_cache : Map[String, String],
+) -> String {
+  "cc:" +
+  drv_cc_identity(world, qbe_target, driver, is_cxx) +
+  "|ccver:" +
+  drv_cstub_cc_version_fp(world, cache_dir, driver, ver_cache) +
+  "|sys:" +
+  drv_cstub_sys_env_fp(world, qbe_target, sysroot, false)
+}
+
+///|
+/// Content identity of a host tool binary without a version flag (`rc.exe`):
+/// `bin:<sha256>` of the file it resolves to, `missing:<name>` when none.
+fn drv_tool_bin_id(world : World, tool : String) -> String {
+  let found = drv_find_tool_path(world, tool)
+  if found.length() == 0 {
+    return "missing:" + tool
+  }
+  match drv_cas_sha256_file_uncached(found) {
+    Some(h) => "bin:" + h
+    None => "unreadable:" + found
+  }
+}
+
+///|
 fn drv_cstub_is_drive_root(p : String) -> Bool {
   if p.length() != 2 && p.length() != 3 {
     return false
@@ -16950,6 +17217,11 @@ fn drv_compile_pkg_rc_sources(
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
   let is_msvc = drv_is_windows_msvc_cc(world, qbe_target, cc_bin)
   let rc_bin = drv_resolve_win_rc_bin(world, cc_bin, is_msvc)
+  // `rc.exe` has no version flag: its binary's content; `windres` also runs
+  // the C preprocessor of the driver.
+  let rc_tool_id = drv_tool_bin_id(world, rc_bin) +
+    "|" +
+    drv_c_toolchain_id(world, cache_dir, qbe_target, "", cc_bin, false, Map([]))
   let _ = fs_mkdir_p(world, cache_dir + "/obj")
   let mut ri = 0
   while ri < rc_sources.length() {
@@ -16973,12 +17245,14 @@ fn drv_compile_pkg_rc_sources(
     }
     let res_fp = drv_rc_dir_fp(world, rc_dir, file_hash_memo)
     let key = sha256_hex(
-      "rc-v1|" +
+      "rc-v2|" +
       qbe_target +
       "|" +
       (if is_msvc { "msvc" } else { "mingw" }) +
       "|" +
       rc_bin +
+      "|" +
+      rc_tool_id +
       "|" +
       rc_path +
       "|" +
@@ -17513,8 +17787,10 @@ fn drv_effective_link_context_key(
     } else {
       "15.0"
     }
-    return "|linkctx:k1a-v3|tgt:" +
+    return "|linkctx:k1a-v4|tgt:" +
       qbe_target +
+      "|sys:" +
+      drv_cstub_sys_env_fp(world, qbe_target, sysroot, false) +
       (if drv_link_strip(world) { "|strip:-x,-S" } else { "" }) +
       "|linkmode:apple_ld|ld:" +
       apple_tools.ld_bin +
@@ -17624,8 +17900,10 @@ fn drv_effective_link_context_key(
   } else {
     ""
   }
-  "|linkctx:k1a-v3|tgt:" +
+  "|linkctx:k1a-v4|tgt:" +
   qbe_target +
+  "|sys:" +
+  drv_cstub_sys_env_fp(world, qbe_target, sysroot, false) +
   "|linkmode:cc|drv:" +
   drv_cc_identity(world, qbe_target, driver, opts.has_cxx) +
   "|drvver:" +
@@ -20279,6 +20557,141 @@ fn drv_link_objects(
 }
 
 ///|
+/// Generation identity of a supplementary object `pionc` writes from its own
+/// SSA (`$pion_prof_build_modes`, `$pion_cli_link_id`): the build's `front`
+/// fingerprint (QBE identity, `as` / `iosver` / `mver` / `seh` policy, and the
+/// assembler's real identity when objects do not come from QBE directly) plus
+/// the chunk policy (`drv_make_chunk_fp`: target, QBE platform version, SEH,
+/// object mode) — what keys every QBE chunk object.
+fn drv_supplement_obj_fp(
+  world : World,
+  qbe_bin : String,
+  qbe_target : String,
+  sysroot : String,
+  direct_obj : Bool,
+  qbe_macos_ver : String,
+) -> Result[String, String] {
+  match drv_compute_compiler_fps(world, qbe_bin, "", qbe_target, sysroot, direct_obj) {
+    Ok(f) =>
+      Ok(drv_make_chunk_fp(f.front, qbe_target, qbe_macos_ver, drv_win_seh(world, qbe_target), direct_obj))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// True when this link produces a `pionc` whose runtime source id is known:
+/// `rt_lib` is exactly `libpionrt_cli.a` (not `libpionrt_cli_prof.a`, which
+/// links `pion_prof.c` the id does not cover) on a non-Windows target.
+fn drv_links_pionc(qbe_target : String, rt_lib : String) -> Bool {
+  !drv_target_is_windows(qbe_target) && drv_path_basename(rt_lib) == "libpionrt_cli.a"
+}
+
+///|
+/// True for the recognised pure-Pion `pionc` link that the link id can name in
+/// full: only Pion objects (no `c_sources` / `rc_sources` products) and no
+/// extra link input or option (`[link]` libs, frameworks, search paths,
+/// rpaths, objects, flags, C++). Any other `pionc` gets no link id and keys its
+/// cache on its image.
+fn drv_pure_pionc_link(obj_paths : Array[String], opts : DrvLinkOpts) -> Bool {
+  if opts.libs.length() > 0 ||
+    opts.frameworks.length() > 0 ||
+    opts.search_paths.length() > 0 ||
+    opts.rpaths.length() > 0 ||
+    opts.objects.length() > 0 ||
+    opts.flags.length() > 0 ||
+    opts.has_cxx ||
+    opts.autolink_unsafe {
+    return false
+  }
+  let mut i = 0
+  while i < obj_paths.length() {
+    let b = drv_path_basename(obj_paths[i])
+    if drv_starts_with(b, "cstub_") || drv_starts_with(b, "rc_") || !drv_ends_with(b, ".o") {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// The object that gives a linked `pionc` its link id (runtime/pion_cli.c
+/// `pion_cli_link_id`, half of `pion_cli_compiler_id`): one QBE data symbol
+/// `$pion_cli_link_id` = 64 hex of SHA-256 over the target and the SHA-256 of
+/// every linked object's content, in link order. Content, not CAS keys or
+/// paths, so the same compiler sources compiled by any host give the same id;
+/// the strong definition replaces the weak empty one in `pion_cli.o`. Cached
+/// under `<cache>/v1/cliid/`.
+fn drv_cli_link_id_obj(
+  world : World,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  sysroot : String,
+  obj_paths : Array[String],
+) -> Result[String, String] {
+  let memo : Map[String, String] = Map::new()
+  let sb = StringBuilder()
+  sb.write_string("pion-cli-link-id-v1\n")
+  sb.write_string(qbe_target)
+  sb.write_string("\n")
+  let mut i = 0
+  while i < obj_paths.length() {
+    match drv_sha256_file(obj_paths[i], memo) {
+      Some(h) => {
+        sb.write_string(h)
+        sb.write_string("\n")
+      }
+      None => return Err("cannot hash linked object " + obj_paths[i])
+    }
+    i = i + 1
+  }
+  let id = sha256_hex(sb.to_string())
+  let qbe_bin = drv_resolve_qbe_bin(world)
+  let direct_obj = drv_direct_obj_target(world, qbe_target)
+  let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
+  // The cached object is QBE's (or the assembler's) output: keyed on the id it
+  // encodes and the same generation identity as every other object.
+  let gen_fp = match drv_supplement_obj_fp(world, qbe_bin, qbe_target, sysroot, direct_obj, qbe_macos_ver) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  let obj_key = sha256_hex(id + "|" + gen_fp)
+  let cache_dir = drv_resolve_cache_dir(world)
+  let dir = cache_dir + "/v1/cliid"
+  let _ = fs_mkdir_p(world, dir)
+  let obj_path = dir + "/" + obj_key + ".o"
+  if drv_is_nonempty_regular_file(world, obj_path) {
+    return Ok(obj_path)
+  }
+  let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
+  let stamp = drv_tmp_tag(world, obj_path)
+  let ssa_tmp = obj_path + ".ssa." + stamp
+  let ssa = "export data $pion_cli_link_id = align 1 { b \"" + id + "\", b 0 }\n"
+  if !drv_write_text_atomic(world, ssa_tmp, ssa) {
+    return Err("failed to write pion_cli_link_id ssa: " + ssa_tmp)
+  }
+  let res = drv_compile_ssa_to_obj(
+    world,
+    qbe_bin,
+    qbe_target,
+    apple_tools,
+    direct_obj,
+    qbe_macos_ver,
+    cc1as_triple,
+    sysroot,
+    ssa_tmp,
+    obj_path,
+    stamp,
+    true,
+  )
+  let _ = fs_remove(world, ssa_tmp)
+  match res {
+    Err(e) => Err(e)
+    Ok(_) => Ok(obj_path)
+  }
+}
+
+///|
 /// Runs the linker with `-o final_bin` (no publishing; see `drv_link_objects`).
 fn drv_link_objects_to(
   world : World,
@@ -20293,6 +20706,18 @@ fn drv_link_objects_to(
   final_bin : String,
   quiet : Bool,
 ) -> Result[Unit, String] {
+  let obj_paths = if drv_links_pionc(qbe_target, rt_lib) && drv_pure_pionc_link(obj_paths, opts) {
+    match drv_cli_link_id_obj(world, qbe_target, apple_tools, sysroot, obj_paths) {
+      Err(e) => return Err(e)
+      Ok(id_obj) => {
+        let with_id = obj_paths.copy()
+        with_id.push(id_obj)
+        with_id
+      }
+    }
+  } else {
+    obj_paths
+  }
   let (rc_ld, ld_detail) = if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
     let ld_argv : Array[String] = [
       apple_tools.ld_bin,
@@ -23954,7 +24379,7 @@ fn drv_ws_run_dag_ex(
                     let mut ci = 1
                     while ci < cols.length() {
                       let ck = cols[ci]
-                      if ck.length() != 64 || !drv_is_lower_hex_slice(ck, 0, 64) {
+                      if !drv_is_cas_hex_key(ck) {
                         parse_ok = false
                         break
                       }
@@ -25842,7 +26267,11 @@ fn drv_build_nodes_objects_entry(
   }
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let use_ext_simd = will_link && drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, sysroot, direct_obj, use_ext_simd=use_ext_simd)
+  let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, sysroot, direct_obj, use_ext_simd=use_ext_simd) {
+    Err(e) => return Err(e)
+    Ok(f) => f
+  }
+  let compiler_fp = fps.front
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
@@ -25910,8 +26339,10 @@ fn drv_build_nodes_objects_entry(
   let all_miss_ssa_paths : Array[String] = []
   let miss_pkg_idxs : Array[Int] = []
   let root_checked : Option[CheckedPackage] = dag.root_checked
+  // The executable's input key: the image-bound fingerprint (`libpionrt.a`,
+  // `pionc` image) plus every package key.
   let link_key_sb = StringBuilder()
-  link_key_sb.write_string(compiler_fp)
+  link_key_sb.write_string(fps.host)
 
   let mut k = 0
   while k < n {
@@ -26286,6 +26717,18 @@ fn drv_resolve_wasm_opt(world : World) -> Result[String, String] {
     i = i + 1
   }
   Ok("")
+}
+
+///|
+/// The fingerprint a final Wasm32 module's key derives from: the semantic
+/// `wasm_fp` when the module is pionc's own output (`wopt_tag` `raw`), the
+/// running image's (`drv_compute_self_image_fp`) when `wasm-opt` shaped it.
+fn drv_wasm_out_fp(world : World, wasm_fp : String, wopt_tag : String, tag : String) -> String {
+  if wopt_tag == "raw" {
+    wasm_fp
+  } else {
+    drv_compute_self_image_fp(world, tag + "|wopt")
+  }
 }
 
 ///|
@@ -26863,9 +27306,11 @@ fn drv_build_wasm_targets_ex(
           link_key_sb.write_string(dag.pkg_keys[k])
           k = k + 1
         }
-        let wasm_bin_key = sha256_hex(
+        // A module `wasm-opt` shaped is a host tool's product: keyed on the image.
+        let wasm_out_fp = drv_wasm_out_fp(world, wasm_fp, wopt_tag, "wasm32-v3")
+        let wasm_bin_key = cas_tag_key(wasm_out_fp, sha256_hex(
           "wasm-bin-v3|" +
-          wasm_fp +
+          wasm_out_fp +
           "|" +
           (if release { "rel" } else { "dbg" }) +
           "|" +
@@ -26882,7 +27327,7 @@ fn drv_build_wasm_targets_ex(
           wopt_tag +
           "|" +
           link_key_sb.to_string(),
-        )
+        ))
         let wasm_cas_key = "wasmbin:" + wasm_bin_key
         let cached_wasm = cache_dir + "/bin/wasm_" + wasm_bin_key + ".wasm"
         let wasm_hit_ok = if out_bin_arg == "" {
@@ -27282,7 +27727,7 @@ fn drv_build_wasm_targets_ex(
   // Include the compiler fingerprint (`wasm_fp`) alongside `wopt_tag` so upgrading
   // the Wasm32 backend never collides with cached single-file `.wasm` outputs even
   // when `PION_NO_WASM_OPT=1` and the QBE SSA text is unchanged.
-  let wasm_fp = drv_compute_self_fp(world, "wasm32-v3")
+  let wasm_fp = drv_wasm_out_fp(world, drv_compute_self_fp(world, "wasm32-v3"), wopt_tag, "wasm32-v3")
   let ssa_key = drv_prefix16(
     sha256_hex(
       wasm_fp +
@@ -27926,7 +28371,7 @@ fn drv_fsum_key(compiler_fp : String, pkg_name : String, sig_hashes : Array[Stri
     sb.write_string("\n")
     i = i + 1
   }
-  sha256_hex(sb.to_string())
+  cas_tag_key(compiler_fp, sha256_hex(sb.to_string()))
 }
 
 ///|
@@ -29407,7 +29852,14 @@ fn drv_build_targets_with_pin(
     emit_staticlib_path == "" &&
     (!no_main || emit_cdylib_path != "")
   let use_ext_simd = will_link_single && drv_resolve_simd_rt_lib(world, qbe_target, rt_lib_fp).length() > 0
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib_fp, qbe_target, sysroot, direct_obj, use_ext_simd=use_ext_simd)
+  let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib_fp, qbe_target, sysroot, direct_obj, use_ext_simd=use_ext_simd) {
+    Err(e) => {
+      drv_cas_pin_close(world, pin)
+      return Err(e)
+    }
+    Ok(f) => f
+  }
+  let compiler_fp = fps.front
   let fp_pre = drv_prefix16(compiler_fp)
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let link_opts = drv_link_opts_from_libs(cli_libs)
@@ -29670,8 +30122,9 @@ fn drv_build_targets_with_pin(
     // Units whose objects verified but whose `.syms` sidecar a profiled build
     // needs is missing (`--diag-compile` reason `profile_syms_missing`).
     let unit_syms_missing : Array[Bool] = []
+    // The executable's input key (`pkg_link_key`): image-bound fingerprint + unit keys.
     let pkg_key_sb = StringBuilder()
-    pkg_key_sb.write_string(compiler_fp)
+    pkg_key_sb.write_string(fps.host)
     pkg_key_sb.write_string(":")
     pkg_key_sb.write_string(unit0_sigs_hash)
     let keep_unit_ssa = drv_keep_native_ssa(world)
@@ -31004,11 +31457,9 @@ fn drv_build_targets_with_pin(
   let mut ssa_path = cache_dir + "/ssa/" + key + ".ssa"
   let mut syms_path = cache_dir + "/ssa/" + key + ".syms"
   let mut obj_path = cache_dir + "/obj/" + key + ".o"
-  let mut single_link_key = if prof_mask != 0 {
-    key + "|prof:" + prof_mask.to_string()
-  } else {
-    key
-  }
+  // The executable's input key: the image-bound fingerprint + the object key.
+  let mut single_link_key = sha256_hex(fps.host + ":" + key) +
+    (if prof_mask != 0 { "|prof:" + prof_mask.to_string() } else { "" })
   let embed_key_slot : Array[String] = [key]
   let embed_res_slot : Array[EmbedResolved] = []
   let embed_apply = fn(e_res : EmbedResolved) -> Result[EmbedTable, String] {
@@ -31293,7 +31744,8 @@ fn drv_build_targets_with_pin(
       ssa_path = cache_dir + "/ssa/" + key + ".ssa"
       syms_path = cache_dir + "/ssa/" + key + ".syms"
       obj_path = cache_dir + "/obj/" + key + ".o"
-      single_link_key = if prof_mask != 0 { key + "|prof:" + prof_mask.to_string() } else { key }
+      single_link_key = sha256_hex(fps.host + ":" + key) +
+        (if prof_mask != 0 { "|prof:" + prof_mask.to_string() } else { "" })
       active_obj_path = obj_path
     }
     let single_rc_started = drv_diag_now(world, diag)
@@ -33333,6 +33785,7 @@ fn drv_exec_test_jobs(
   let mut qbe_bin = ""
   let mut rt_lib = ""
   let mut compiler_fp = ""
+  let mut host_fp = ""
   let mut apple_tools = AppleTools::{
     ok: false,
     clang_bin: "",
@@ -33354,7 +33807,19 @@ fn drv_exec_test_jobs(
       Ok(p) => p
     }
     direct_obj = drv_direct_obj_target(world, qbe_target)
-    compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj)
+    // Same inputs as the test build (`use_ext_simd` included): the fallback `okey`
+    // matches its object key, and `host_fp` carries the `libpionrt_simd.a` hash the
+    // test executables link (`dsb` has no other runtime input).
+    let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
+    let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd) {
+      Err(e) => {
+        drv_remove_temp_files(world, all_temp_ssa)
+        return Err(e)
+      }
+      Ok(f) => f
+    }
+    compiler_fp = fps.front
+    host_fp = fps.host
     apple_tools = drv_probe_apple_tools(world, qbe_target)
     qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
     cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
@@ -33444,8 +33909,9 @@ fn drv_exec_test_jobs(
         drv_sha256_str(job.ssa),
       )
     }
+    // The test executable links `libpionrt.a`: image-bound fingerprint.
     let dsb = StringBuilder()
-    dsb.write_string(compiler_fp)
+    dsb.write_string(host_fp)
     dsb.write_string(if release { "|testbin_rel|" } else { "|testbin|" })
     dsb.write_string(qbe_target)
     dsb.write_string("|")
@@ -35036,7 +35502,10 @@ fn drv_build_needed_objects(
   }
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd)
+  let compiler_fp = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd) {
+    Err(e) => return Err(e)
+    Ok(f) => f.front
+  }
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
@@ -37595,7 +38064,11 @@ fn drv_prepare_ws_tests_loaded(
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let use_ext_simd = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib).length() > 0
   let nat_j2_mask = j2_mask | (if use_ext_simd { 256 } else { 0 })
-  let compiler_fp = drv_compute_compiler_fp(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd)
+  let fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=use_ext_simd) {
+    Err(e) => return Err(e)
+    Ok(f) => f
+  }
+  let compiler_fp = fps.front
   let apple_tools = drv_probe_apple_tools(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
   let tb_dir = if pin.lock_handle < 0L {
@@ -37702,11 +38175,13 @@ fn drv_prepare_ws_tests_loaded(
     if has_ext_inputs && out_inputs_incomplete.length() > 0 {
       out_inputs_incomplete[0] = true
     }
+    // Names the test executable and its `testmeta` (it links `libpionrt.a`):
+    // image-bound fingerprint.
     let test_k0 = if bin_cache_ok {
       drv_compute_test_src_key(
         world,
         cache_dir,
-        compiler_fp,
+        fps.host,
         qbe_target,
         qbe_macos_ver,
         release,
@@ -47979,6 +48454,10 @@ fn drv_cache_clear_impl(
   let s_usig = drv_clear_dir_files(world, drv_join_path(cache_dir, "usig"))
   let s_ccver = drv_clear_dir_files(world, drv_join_path(cache_dir, "ccver"))
   let s_hstat = drv_clear_dir_files(world, drv_join_path(cache_dir, "hstat"))
+  // Supplementary objects `pionc` writes from its own SSA (`--profile` build
+  // modes, the `pionc` link id).
+  let s_v1bm = drv_clear_dir_files(world, drv_join_path(cache_dir, "v1/prof_bm"))
+  let s_v1id = drv_clear_dir_files(world, drv_join_path(cache_dir, "v1/cliid"))
   let orphan_stamp = drv_join_path(cache_dir, ".last_orphan_sweep")
   if drv_lstat_kind(orphan_stamp) == 1 {
     let _ = fs_remove(world, orphan_stamp)
@@ -47995,7 +48474,9 @@ fn drv_cache_clear_impl(
   s_ssa.files +
   s_usig.files +
   s_ccver.files +
-  s_hstat.files
+  s_hstat.files +
+  s_v1bm.files +
+  s_v1id.files
   let mut removed_bytes = s_obj.bytes +
   s_rt.bytes +
   s_bin.bytes +
@@ -48006,7 +48487,9 @@ fn drv_cache_clear_impl(
   s_ssa.bytes +
   s_usig.bytes +
   s_ccver.bytes +
-  s_hstat.bytes
+  s_hstat.bytes +
+  s_v1bm.bytes +
+  s_v1id.bytes
   let index_kind = drv_lstat_kind(index_path)
   if index_kind != 0 && index_kind != 1 {
     c_fs_unlock(lk)
@@ -48263,6 +48746,10 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
     let s_sig3 = drv_bucket_stats(world, cache_dir, "ssa")
     let s_ccver = drv_bucket_stats(world, cache_dir, "ccver")
     let s_hstat = drv_bucket_stats(world, cache_dir, "hstat")
+    // Supplementary objects (`v1/prof_bm`, `v1/cliid`) count with `obj`.
+    let s_v1a = drv_bucket_stats(world, cache_dir, "v1/prof_bm")
+    let s_v1b = drv_bucket_stats(world, cache_dir, "v1/cliid")
+    let s_obj = DrvDirStats::{ files: s_obj.files + s_v1a.files + s_v1b.files, bytes: s_obj.bytes + s_v1a.bytes + s_v1b.bytes }
     let git_root = match drv_git_cache_root_nofollow_checked(world) {
       Ok(v) => v
       Err(e) => return drv_cmd_fail(world, as_json, e)
@@ -49380,7 +49867,7 @@ fn drv_pack_ci_note_dir(
 fn drv_pack_ci_cas_bucket_totals(world : World, cache_dir : String) -> (Int, Int64) {
   let buckets = [
     "obj", "rt", "bin", "testbin", "benchbin", "testmeta", "sig", "usig", "ssa", "ccver",
-    "hstat",
+    "hstat", "v1/prof_bm", "v1/cliid",
   ]
   let mut f = 0
   let mut b = 0L
@@ -50127,6 +50614,73 @@ fn drv_find_tool_path(world : World, name : String) -> String {
 }
 
 ///|
+/// `pionc doctor --json` `cache_fp`: the inputs of the host target's two
+/// compiler fingerprints (SPEC.md §6 "Compiler Fingerprint"), so two machines'
+/// outputs show at a glance why their CAS keys differ.
+fn drv_cache_fp_json(world : World, host_target : String, qbe_bin : String, rt_lib : String) -> String {
+  let direct_obj = drv_direct_obj_target(world, host_target)
+  let use_ext_simd = drv_resolve_simd_rt_lib(world, host_target, rt_lib).length() > 0
+  let p = match drv_compiler_fp_parts(world, qbe_bin, rt_lib, host_target, "", direct_obj, use_ext_simd) {
+    Ok(v) => v
+    Err(e) => return "{\"mode\":\"error\",\"error\":" + json_quote(e) + "}"
+  }
+  let semantic = drv_fp_semantic(p)
+  let why = if semantic {
+    ""
+  } else if !p.direct_obj {
+    "objects go through an external assembler"
+  } else if p.compiler_id.length() == 0 {
+    "pionc has no semantic id (not linked by `pionc build` against a scripts/build-runtime.sh libpionrt_cli.a, or a Windows host)"
+  } else {
+    "qbe has no source id (not built by scripts/build-qbe.sh)"
+  }
+  let strip = fn(tag : String, pre : String) -> String {
+    if drv_starts_with(tag, pre) { slice_str(tag, pre.length(), tag.length()) } else { tag }
+  }
+  let sb = StringBuilder()
+  sb.write_string("{\"mode\":")
+  sb.write_string(json_quote(if semantic { "semantic" } else { "image" }))
+  if why.length() > 0 {
+    sb.write_string(",\"image_reason\":")
+    sb.write_string(json_quote(why))
+  }
+  sb.write_string(",\"front\":")
+  sb.write_string(json_quote(drv_front_fp_of(p)))
+  sb.write_string(",\"host\":")
+  sb.write_string(json_quote(drv_host_fp_of(p)))
+  sb.write_string(",\"abi\":")
+  sb.write_string(json_quote(pion_compiler_abi_rev()))
+  sb.write_string(",\"pionc_semid\":")
+  sb.write_string(json_quote(p.compiler_id))
+  sb.write_string(",\"pionc_image\":")
+  sb.write_string(json_quote(if p.self_id.length() > 0 { p.self_id } else { p.self_stat }))
+  sb.write_string(",\"qbe_src_id\":")
+  sb.write_string(json_quote(p.qbe_src_id))
+  sb.write_string(",\"qbe_sha256\":")
+  sb.write_string(json_quote(strip(p.qsha, "|qsha:")))
+  sb.write_string(",\"qbe_bytes\":")
+  sb.write_string(p.qbe_size.to_string())
+  sb.write_string(",\"rt_sha256\":")
+  sb.write_string(json_quote(strip(p.rsha, "|rsha:")))
+  sb.write_string(",\"rt_bytes\":")
+  sb.write_string(p.rt_size.to_string())
+  sb.write_string(",\"simd_sha256\":")
+  sb.write_string(json_quote(p.simd_sha))
+  sb.write_string(",\"direct_obj\":")
+  sb.write_string(if p.direct_obj { "true" } else { "false" })
+  sb.write_string(",\"target_tags\":")
+  sb.write_string(
+    json_quote(
+      p.as_tag + p.mver_tag + p.nodir_tag + (if p.seh { "|seh" } else { "" }) + (if p.ext_simd { "|extsimd" } else { "" }),
+    ),
+  )
+  sb.write_string(",\"salt\":")
+  sb.write_string(json_quote(p.env_salt))
+  sb.write_string("}")
+  sb.to_string()
+}
+
+///|
 fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   let mut as_json = false
   let doctor_targets : Array[String] = []
@@ -50306,6 +50860,8 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
     sb.write_string(cache_bytes.to_string())
     sb.write_string(",\"cache_max_mb\":")
     sb.write_string(cache_max_mb.to_string())
+    sb.write_string(",\"cache_fp\":")
+    sb.write_string(drv_cache_fp_json(world, host_target, qbe_path, rt_lib_path))
     sb.write_string("}")
     io_println(world, sb.to_string())
   } else {
@@ -55449,15 +56005,22 @@ fn drv_prof_build_modes_obj(
   prof_mask : Int,
 ) -> Result[String, String] {
   let bm = if (prof_mask & 4) != 0 { 7 } else { 3 }
-  let bm_dir = cache_dir + "/v1/prof_bm"
-  let _ = fs_mkdir_p(world, bm_dir)
-  let obj_path = bm_dir + "/pion_prof_bm_" + qbe_target + "_" + bm.to_string() + ".o"
-  if drv_is_nonempty_regular_file(world, obj_path) {
-    return Ok(obj_path)
-  }
   let qbe_bin = drv_resolve_qbe_bin(world)
   let direct_obj = drv_direct_obj_target(world, qbe_target)
   let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
+  // Keyed like every object QBE (or the assembler) writes: the object
+  // generation identity (`drv_supplement_obj_fp`), so a new deployment
+  // target, `qbe` or assembler never reuses an old object.
+  let gen_fp = match drv_supplement_obj_fp(world, qbe_bin, qbe_target, sysroot, direct_obj, qbe_macos_ver) {
+    Ok(f) => f
+    Err(e) => return Err(e)
+  }
+  let bm_dir = cache_dir + "/v1/prof_bm"
+  let _ = fs_mkdir_p(world, bm_dir)
+  let obj_path = bm_dir + "/pion_prof_bm_" + bm.to_string() + "_" + sha256_hex(gen_fp) + ".o"
+  if drv_is_nonempty_regular_file(world, obj_path) {
+    return Ok(obj_path)
+  }
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let stamp = drv_tmp_tag(world, obj_path)
   let ssa_tmp = obj_path + ".ssa." + stamp
@@ -56827,7 +57390,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       }
       bench_syms_txt = msb.to_string()
     }
-    let wasm_fp = drv_compute_self_fp(world, "wasm32-v3")
+    let wasm_fp = drv_wasm_out_fp(world, drv_compute_self_fp(world, "wasm32-v3"), wopt_tag, "wasm32-v3")
     let key_sb = StringBuilder()
     key_sb.write_string("benchwasm_v1|")
     key_sb.write_string(wasm_fp)
@@ -57090,6 +57653,17 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       base_final_ssa
     }
     let ssa_hash = drv_sha256_str(final_ssa)
+    // The bench SSA is compiled here by QBE (or the assembler) and linked: the
+    // image-bound fingerprint and the object generation policy name it, in
+    // single-file mode too (where there is no workspace link key).
+    let bench_fps = match drv_compute_compiler_fps(world, qbe_bin, rt_lib, qbe_target, "", direct_obj, use_ext_simd=simd_rt.length() > 0) {
+      Err(e) => {
+        drv_cas_pin_close(world, pin)
+        return drv_cmd_fail(world, as_json, e)
+      }
+      Ok(f) => f
+    }
+    let bench_gen_fp = drv_make_chunk_fp(bench_fps.host, qbe_target, qbe_macos_ver, drv_win_seh(world, qbe_target), direct_obj)
     let bench_cc_ver_cache : Map[String, String] = Map()
     let bench_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
     let (bench_fast_ld_flag, _) = drv_probe_linux_fast_ld(
@@ -57120,7 +57694,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
           qbe_target,
           "",
           rt_lib,
-          "dep:" + dep_key + "|ssa:" + ssa_hash,
+          "dep:" + dep_key + "|gen:" + bench_gen_fp + "|ssa:" + ssa_hash,
           link_opts,
           bench_cc_ver_cache,
           file_hash_memo,

@@ -56,6 +56,37 @@ if [ -z "${CC:-}" ]; then
 fi
 T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
 
+# Source identity compiled into qbe (`qbe --src-id`): SHA-256 over every
+# vendor/qbe/**/*.{c,h} (sorted relative path + content) and config.h. `pionc`
+# keys object files on it instead of the binary's content hash, so the same
+# sources built by different C compilers share one CAS (SPEC.md "Compiler
+# Fingerprint"). Without python3's hashlib no id is compiled in.
+QBE_SRC_ID="$(python3 - "$QBE_DIR" "$BUILD_DIR/config.h" <<'PYEOF' 2>/dev/null || true
+import hashlib, os, sys
+root, cfg = sys.argv[1], sys.argv[2]
+h = hashlib.sha256(b"qbe-src-v1\n")
+files = []
+for dp, dn, fn in os.walk(root):
+    dn.sort()
+    for f in fn:
+        if f.endswith((".c", ".h")):
+            files.append(os.path.relpath(os.path.join(dp, f), root).replace(os.sep, "/"))
+for rel in sorted(files):
+    data = open(os.path.join(root, rel), "rb").read()
+    h.update(("%s %d\n" % (rel, len(data))).encode())
+    h.update(data)
+data = open(cfg, "rb").read()
+h.update(("config.h %d\n" % len(data)).encode())
+h.update(data)
+print(h.hexdigest())
+PYEOF
+)"
+QBE_ID_DEF=""
+case "$QBE_SRC_ID" in
+    *[!0-9a-f]*|"") ;;
+    *) [ "${#QBE_SRC_ID}" -eq 64 ] && QBE_ID_DEF="-DPION_QBE_SRC_ID=\"$QBE_SRC_ID\"" ;;
+esac
+
 SRCS="main util parse abi cfg mem ssa alias load copy fold gvn gcm simpl ifopt live spill rega emit \
 amd64/targ amd64/sysv amd64/isel amd64/emit amd64/winabi amd64/elf \
 arm64/targ arm64/abi arm64/isel arm64/emit arm64/macho \
@@ -68,7 +99,11 @@ OBJS=""
 for s in $SRCS; do
     obj="$BUILD_DIR/$s.o"
     OBJS="$OBJS $obj"
-    "$CC" -std=c99 -O2 -I"$BUILD_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+    if [ "$s" = "main" ] && [ -n "$QBE_ID_DEF" ]; then
+        "$CC" -std=c99 -O2 "$QBE_ID_DEF" -I"$BUILD_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+    else
+        "$CC" -std=c99 -O2 -I"$BUILD_DIR" -I"$QBE_DIR" -c "$QBE_DIR/$s.c" -o "$obj" &
+    fi
     PIDS="$PIDS $!"
 done
 for pid in $PIDS; do

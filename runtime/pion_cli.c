@@ -4689,3 +4689,105 @@ void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
 }
 
 #endif /* _WIN32 */
+
+/* ---- Semantic compiler identity for CAS keys (SPEC.md §6 "Compiler Fingerprint") ----
+ *
+ * `pion_cli_compiler_id` names what decides this `pionc`'s output, never how
+ * the host C toolchain linked it: `pion_cli_link_id` is the SHA-256 over the
+ * content of every Pion object `pionc` linked into itself (a strong definition
+ * that `pionc build` adds when it links against `libpionrt_cli*.a`, overriding
+ * the weak empty one below), and `PION_CLI_SRC_ID` the SHA-256 of the runtime
+ * sources `scripts/build-runtime.sh` compiled into `libpionrt_cli.a`. Either
+ * missing (a seed linked by hand, a hand-built archive, Windows) returns NULL
+ * and `pionc` falls back to `pion_cli_self_image_id`. */
+#ifndef PION_CLI_SRC_ID
+#define PION_CLI_SRC_ID ""
+#endif
+
+#if !defined(_WIN32)
+static int pion_cli_is_hex64(const volatile char *s) {
+    for (int i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+__attribute__((weak)) const char pion_cli_link_id[65] = {0};
+#endif
+
+char *pion_cli_compiler_id(void) {
+#if defined(_WIN32)
+    return NULL;
+#else
+    static const char src[] = PION_CLI_SRC_ID;
+    const volatile char *lid = pion_cli_link_id;
+    if (sizeof(src) != 65 || !pion_cli_is_hex64(src) || !pion_cli_is_hex64(lid) || lid[64] != '\0') {
+        return NULL;
+    }
+    char *out = (char *)malloc(3 + 64 + 1 + 64 + 1);
+    if (!out) return NULL;
+    memcpy(out, "v1:", 3);
+    for (int i = 0; i < 64; i++) out[3 + i] = lid[i];
+    out[67] = ':';
+    memcpy(out + 68, src, 64);
+    out[132] = '\0';
+    return out;
+#endif
+}
+
+/* The source identity `scripts/build-qbe.sh` compiles into `qbe`
+ * (`"\nPION-QBE-SRC-ID:<64 hex>\n"`, SHA-256 of `vendor/qbe/`), read from the
+ * binary at `path`; NULL when absent, ambiguous or unreadable (`pionc` then
+ * keys on the binary's content hash). */
+char *pion_cli_qbe_src_id(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+    return NULL;
+#else
+    static const char tag[] = "\nPION-QBE-SRC-ID:";
+    const size_t tlen = sizeof(tag) - 1;
+    if (!path || !*path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    size_t cap = 1u << 20, len = 0;
+    char *buf = (char *)malloc(cap);
+    while (buf) {
+        if (len == cap) {
+            if (cap >= ((size_t)64 << 20)) { free(buf); buf = NULL; break; }
+            char *nb = (char *)realloc(buf, cap * 2);
+            if (!nb) { free(buf); buf = NULL; break; }
+            buf = nb;
+            cap *= 2;
+        }
+        size_t got = fread(buf + len, 1, cap - len, f);
+        len += got;
+        if (got == 0) break;
+    }
+    int read_err = ferror(f);
+    fclose(f);
+    if (!buf || read_err) {
+        free(buf);
+        return NULL;
+    }
+    char found[65];
+    int nfound = 0;
+    for (size_t i = 0; i + tlen + 65 <= len; i++) {
+        if (buf[i] != '\n' || memcmp(buf + i, tag, tlen) != 0) continue;
+        const char *h = buf + i + tlen;
+        if (!pion_cli_is_hex64(h) || h[64] != '\n') continue;
+        if (nfound > 0 && memcmp(found, h, 64) != 0) {
+            free(buf);
+            return NULL;
+        }
+        memcpy(found, h, 64);
+        found[64] = '\0';
+        nfound++;
+    }
+    free(buf);
+    if (nfound == 0) return NULL;
+    char *out = (char *)malloc(65);
+    if (out) memcpy(out, found, 65);
+    return out;
+#endif
+}
