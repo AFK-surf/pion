@@ -10,7 +10,7 @@
  * `MAX_PATH` without a long-path manifest, except device (`\\.\`) and
  * verbatim (`\\?\`) paths, which pass as given (`fs_path_ns.h`). A named
  * pipe (`\\.\pipe\<name>`, `\\?\pipe\<name>`, `\\<server>\pipe\<name>`,
- * `\\?\UNC\<server>\pipe\<name>`) is opened with identification-only
+ * `\\?\UNC\<server>\pipe\<name>`, `\\.\UNC\<server>\pipe\<name>`) is opened with identification-only
  * security quality of service. Handles are never inheritable.
  * Every fallible call fills `err_buf`, an std/ioerr error record
  * (`pion_ioerr.h`): the `ErrorKind` (mapped from the Win32 error), the raw

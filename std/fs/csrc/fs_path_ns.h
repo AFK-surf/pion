@@ -45,13 +45,14 @@ static inline int pion_fs_ns_remote_pipe(const uint16_t *p, int any_sep) {
     return n > 0 && p[n] != 0 && pion_fs_ns_pipe_tail(p + n + 1, any_sep);
 }
 
-/* A named pipe, in every spelling Win32 opens as one: `\\.\pipe\<name>`
- * (either separator), `\\?\pipe\<name>` (verbatim: backslashes only), a
- * pipe on a server, `\\<server>\pipe\<name>` (either separator;
- * `\\localhost\pipe\<name>` is this machine's), and its verbatim form
+/* A named pipe, in the spellings listed here: `\\.\pipe\<name>` (either
+ * separator), `\\?\pipe\<name>` (verbatim: backslashes only), a pipe on a
+ * server, `\\<server>\pipe\<name>` (either separator;
+ * `\\localhost\pipe\<name>` is this machine's), its verbatim form
  * `\\?\UNC\<server>\pipe\<name>` (the one the long-path conversion makes of
- * a long `\\<server>\pipe\...`). `pipe` and `UNC` in any case, the name
- * non-empty. */
+ * a long `\\<server>\pipe\...`) and its device form
+ * `\\.\UNC\<server>\pipe\<name>` (either separator). `pipe` and `UNC` in
+ * any case, the name non-empty. */
 static inline int pion_fs_path_is_pipe(const uint16_t *p) {
     if (p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') {
         const uint16_t *q = p + 4;
@@ -59,7 +60,11 @@ static inline int pion_fs_path_is_pipe(const uint16_t *p) {
         return pion_fs_ns_word(q, "unc") && q[3] == '\\' && pion_fs_ns_remote_pipe(q + 4, 0);
     }
     if (!(pion_fs_ns_sep(p[0]) && pion_fs_ns_sep(p[1]))) return 0;
-    if (p[2] == '.' && pion_fs_ns_sep(p[3])) return pion_fs_ns_pipe_tail(p + 4, 1);
+    if (p[2] == '.' && pion_fs_ns_sep(p[3])) {
+        const uint16_t *q = p + 4;
+        if (pion_fs_ns_pipe_tail(q, 1)) return 1;
+        return pion_fs_ns_word(q, "unc") && pion_fs_ns_sep(q[3]) && pion_fs_ns_remote_pipe(q + 4, 1);
+    }
     if (p[2] == '?' || p[2] == '.') return 0; /* `//?/...`, `\\.x\...`: not handled as pipes */
     return pion_fs_ns_remote_pipe(p + 2, 1);
 }

@@ -5,8 +5,9 @@
  * `err_buf` = std/ioerr FileTooLarge record), -1 error (an ioerr record, no
  * output; -1 and -2 are told apart by the return code, not the record); it closes
  * the child's stdin and neither signals nor reaps the child, except with
- * kill_group_on_reap: then the child's exit ends the call, what is left of
- * its group is killed and the child reaped (reap_now). */
+ * kill_group_on_reap: then, once the child exits during the call, what is
+ * left of its group is killed and the child reaped (record_exit), and the call goes
+ * on reading the outputs to EOF or the deadline. */
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN

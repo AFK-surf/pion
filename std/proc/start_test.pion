@@ -143,12 +143,14 @@ fn hold() -> String {
   "i=0; while [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done"
 }
 
-/// Waits until file `f` is non-empty, for at most 10 s by the clock (not a
-/// count of rounds, which a loaded machine stretches), then fails the script
-/// with exit 9 if it still is not: a handshake in a shell script that never
-/// waits without bound.
-fn await_file(f : String) -> String {
-  "end=$(( $(date +%s) + 10 )); while [ ! -s '" + f + "' ] && [ $(date +%s) -lt $end ]; do sleep 0.05; done; [ -s '" + f + "' ] || exit 9; "
+/// Waits until file `f` (a fixed name relative to the script's working
+/// directory, so no temporary path is spliced into shell source) is
+/// non-empty, for at most `secs` s by the clock (not a count of rounds,
+/// which a loaded machine stretches), then fails the script with exit 9 if
+/// it still is not: a handshake in a shell script that never waits without
+/// bound.
+fn await_file(f : String, secs : Int) -> String {
+  "end=$(( $(date +%s) + " + secs.to_string() + " )); while [ ! -s " + f + " ] && [ $(date +%s) -lt $end ]; do sleep 0.05; done; [ -s " + f + " ] || exit 9; "
 }
 
 fn sleeper() -> Array[String] {
@@ -636,8 +638,12 @@ test "kill_group_on_reap: a grandchild holding stdout does not hold the wait" {
   // The child prints its background grandchild's pid and exits at once; the
   // grandchild (sleep) keeps the child's stdout open for 30 s. On: the call
   // ends without a timeout before a deadline the sleep outlives (20 s), so
-  // it returned because the child exited. Off: timed out at 1 s, with the
-  // sleep still alive then.
+  // it returned because the child exited. Off: timed out at 1 s. After a
+  // timeout the two entries differ in who cleans up: `output` ends the
+  // child's whole group itself before it returns (kill_group_on_reap off
+  // only turns off the kill at the reap), so its holder must end soon after;
+  // `child_communicate` leaves the child and its group to the caller, so
+  // the holder is still alive when it returns.
   let script = "sleep 30 & echo $!; echo gc=$! >&2"
   // (row, kill_group_on_reap, entry)
   let rows : Array[(String, Bool, String)] = [
@@ -666,8 +672,6 @@ test "kill_group_on_reap: a grandchild holding stdout does not hold the wait" {
           out = if at >= 0 { e.message.slice(at + 3, e.message.length()).trim().split("\n")[0].trim() } else { "" }
         }
       }
-      let gc = out.trim().to_int().unwrap_or(0)
-      alive_at_return = gc > 0 && pid_alive_impl(gc)
     } else {
       let opts = SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, new_process_group: true, kill_group_on_reap: r.1 }
       let c = must(start_impl(["/bin/sh", "-c", script], opts), r.0)
@@ -693,7 +697,11 @@ test "kill_group_on_reap: a grandchild holding stdout does not hold the wait" {
       check(gone_within(pid, 5000), r.0 + ": grandchild " + pid.to_string() + " killed")
     } else {
       check(result == "error timed_out" || result == "timed out", r.0 + ": " + result)
-      check(alive_at_return, r.0 + ": the sleep holding stdout was still alive when the call returned")
+      if r.2 == "output" {
+        check(gone_within(pid, 5000), r.0 + ": the sleep holding stdout ended with output's own cleanup")
+      } else {
+        check(alive_at_return, r.0 + ": the sleep holding stdout was still alive when the call returned")
+      }
       if pid > 0 && pid_alive_impl(pid) {
         let _ = pid_signal_impl(pid, SIGKILL)
       }
@@ -730,21 +738,23 @@ test "kill_group_on_reap: a grandchild writing without pause does not put off th
   // writer has started, and the captured output must hold the marker. With
   // kill_group_on_reap the capture must notice the exit while the pipe is
   // busy, end the writer and return.
+  // The temporary directory is the child's working directory: the scripts
+  // name only `started`.
   let dir = tmp_dir("kbusy")
   let flag = dir + sep() + "started"
   let argv = if win() {
     [
       "cmd.exe", "/d", "/c",
-      "start /b cmd /d /c echo busy-writer-marker^& type nul^> " + flag + "^& for /l %i in (1,1,2000000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" +
+      "start /b cmd /d /c echo busy-writer-marker^& type nul^> started^& for /l %i in (1,1,2000000) do @echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" +
       // (parentheses: `for` and `if` would take the `& ...` after them)
-      " & (for /l %j in (1,1,30) do @if not exist " + flag + " ping -n 2 127.0.0.1 >NUL)" +
-      " & (if not exist " + flag + " exit 9)" +
+      " & (for /l %j in (1,1,30) do @if not exist started ping -n 2 127.0.0.1 >NUL)" +
+      " & (if not exist started exit 9)" +
       " & exit 0",
     ]
   } else {
-    ["/bin/sh", "-c", "(echo busy-writer-marker; echo x > '" + flag + "'; i=0; while [ $i -lt 20000000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done) & " + await_file(flag) + "exit 0"]
+    ["/bin/sh", "-c", "(echo busy-writer-marker; echo x > started; i=0; while [ $i -lt 20000000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done) & " + await_file("started", 10) + "exit 0"]
   }
-  let opts = SpawnOptions::{ ..spawn_options(), new_process_group: true, kill_group_on_reap: true }
+  let opts = SpawnOptions::{ ..spawn_options(), cwd: dir, new_process_group: true, kill_group_on_reap: true }
   // The writer runs longer than the deadline (40 s) and would also pass
   // the 64 MiB cap: ending with the child's status, not `TimedOut` or
   // `FileTooLarge`, means the call returned because the child exited.
@@ -772,8 +782,10 @@ test "kill_group_on_reap: exec_inherit with a group of its own ends the group's 
   // The grandchild records its pid and sleeps; the child waits (up to 10 s)
   // for the record, then exits 4. A record that never comes ends the child
   // with 9, so the blocking exec_inherit cannot wait without bound.
-  let opts = SpawnOptions::{ ..quiet(), new_process_group: true, kill_group_on_reap: true }
-  let script = "/bin/sh -c 'echo $$ > \"$0\" || exit 1; exec sleep 30' '" + pidf + "' & " + await_file(pidf) + "exit 4"
+  // (the temporary directory is the child's working directory: the script
+  // names only `gc.pid`)
+  let opts = SpawnOptions::{ ..quiet(), cwd: dir, new_process_group: true, kill_group_on_reap: true }
+  let script = "/bin/sh -c 'echo $$ > gc.pid || exit 1; exec sleep 30' & " + await_file("gc.pid", 10) + "exit 4"
   let st = match exec_inherit_impl(["/bin/sh", "-c", script], opts) {
     Ok(s) => st_str(s)
     Err(e) => "error " + e.message
@@ -803,17 +815,20 @@ test "kill_group_on_reap: a grandchild that left the group still holds output, w
   // A helper of bounded life (perl, at most 30 s) calls setpgid(0, 0)
   // itself — no shell job control, which dash without a terminal does not
   // do — and only then writes its pid, its own process group and the
-  // child's to a file. The child waits for that record (up to 10 s), passes
+  // child's to a file. The child waits for that record (up to 3 s), passes
   // it on through stderr and exits; the reap does not reach the helper, which
-  // holds stdout until the deadline. The premise (a group of its own, apart
-  // from the child's) is checked before the behaviour.
+  // holds stdout until the deadline. The deadline (5 s) covers the whole
+  // handshake budget and more, and the helper lives longer than both. The
+  // premise (a group of its own, apart from the child's) is checked before
+  // the behaviour. The temporary directory is the child's working
+  // directory: the script names only `rec`.
   let dir = tmp_dir("kleft")
   let rec = dir + "/rec"
-  let helper = "perl -e 'my $c = getpgrp(); setpgrp(0, 0) or exit 1; open(my $f, \">\", $ARGV[0]) or exit 1; " +
-  "print $f \"gc=$$ pgid=\" . getpgrp() . \" child=$c\\n\"; close($f); sleep 30' '" + rec + "'"
-  let script = helper + " & " + await_file(rec) + "cat '" + rec + "' >&2; exit 0"
-  let opts = SpawnOptions::{ ..spawn_options(), new_process_group: true, kill_group_on_reap: true }
-  let oo = OutputOptions::{ ..output_options(), timeout_ms: 1500 }
+  let helper = "perl -e 'my $c = getpgrp(); setpgrp(0, 0) or exit 1; open(my $f, \">\", \"rec\") or exit 1; " +
+  "print $f \"gc=$$ pgid=\" . getpgrp() . \" child=$c\\n\"; close($f); sleep 30'"
+  let script = helper + " & " + await_file("rec", 3) + "cat rec >&2; exit 0"
+  let opts = SpawnOptions::{ ..spawn_options(), cwd: dir, new_process_group: true, kill_group_on_reap: true }
+  let oo = OutputOptions::{ ..output_options(), timeout_ms: 5000 }
   let (r, msg) = match output_impl(["/bin/sh", "-c", script], opts, oo) {
     Ok(o) => (st_str(o.status), o.stderr.to_string())
     Err(e) => ("error " + ioerr::kind_name(e.kind), e.message)
