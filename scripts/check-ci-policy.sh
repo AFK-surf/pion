@@ -1674,6 +1674,24 @@ def check_workflow_file(
                         f"so pull_request runs save the Pion CAS/git caches (evicting default-branch caches); "
                         f"drop `save-on-pr` or guard the step with `if: github.ref == 'refs/heads/{default_branch}'`"
                     )
+            if forbid_pr_cache_save and pr_active and uses.startswith("msys2/setup-msys2@"):
+                w = st.get("with") if isinstance(st.get("with"), dict) else {}
+                # setup-msys2 defaults to `cache: true` and saves its pacman package cache from every
+                # run whose package set differs (one ~80-180 MB entry per PR ref); only an explicit
+                # false or a default-branch-guarded value keeps pull_request runs from saving.
+                cache_val = w.get("cache")
+                if (
+                    str(cache_val if cache_val is not None else "").strip().lower() != "false"
+                    and not has_default_branch_guard(cache_val, default_branch)
+                    and not has_default_branch_guard(st.get("if"), default_branch)
+                    and not has_default_branch_guard(job.get("if"), default_branch)
+                ):
+                    shown = "omitted (defaults to true)" if cache_val is None else f"`cache: {cache_val}`"
+                    errors.append(
+                        f"{loc}: [pr-cache-save] step {idx} (`{uses}`) has {shown}, so pull_request runs "
+                        f"save `msys2-pkgs-*` package caches per PR ref (evicting default-branch caches); "
+                        f"set `cache: false` or `cache: ${{{{ github.ref == 'refs/heads/{default_branch}' }}}}`"
+                    )
             run_text = st.get("run")
             if isinstance(run_text, str) and run_defines_env_image_version(strip_shell_comments(run_text)):
                 env_image_version_set = True
@@ -2681,6 +2699,35 @@ jobs:
                 {"forbid_pr_cache_save": True},
             ),
         ]
+        msys2_step = (
+            "      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2\n"
+            "        with:\n"
+            "          msystem: UCRT64\n"
+            "          update: false\n"
+            "          install: mingw-w64-ucrt-x86_64-gcc\n"
+        )
+        msys2_job = GOOD_SINGLE_JOB.replace(
+            "      - uses: actions/checkout@v4\n", "      - uses: actions/checkout@v4\n" + msys2_step
+        )
+
+        def msys2_cache(val):
+            return msys2_job.replace("          update: false\n", f"          update: false\n          cache: {val}\n")
+
+        org_negatives += [
+            ("pr-cache-save-msys2-default", "[pr-cache-save]", msys2_job, {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-true", "[pr-cache-save]", msys2_cache("true"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-quoted-true", "[pr-cache-save]", msys2_cache("'true'"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-or-guard", "[pr-cache-save]", msys2_cache(
+                "${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}"
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-push-guard", "[pr-cache-save]", msys2_cache(
+                "${{ github.event_name == 'push' }}"
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-step-or-guard", "[pr-cache-save]", msys2_job.replace(
+                msys2_step.splitlines()[0] + "\n",
+                msys2_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main' || always()\n",
+            ), {"forbid_pr_cache_save": True}),
+        ]
         for case_name, expected_tag, body, kw in org_negatives:
             p = os.path.join(wf_dir, f"bad-{case_name}.yml")
             with open(p, "w", encoding="utf-8") as f:
@@ -2793,6 +2840,16 @@ jobs:
             ("pr-cache-save-setup-pion-flag-off", setup_pion_job.replace(
                 "          mode: save\n", "          mode: save\n          save-on-pr: true\n"
             ), {}),
+            ("pr-cache-save-msys2-false", msys2_cache("false"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-false-comment", msys2_cache("false # no package cache"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-quoted-false", msys2_cache("'False'"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-main-expr", msys2_cache("${{ github.ref == 'refs/heads/main' }}"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-step-guard", msys2_job.replace(
+                msys2_step.splitlines()[0] + "\n",
+                msys2_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main'\n",
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-no-pr", msys2_job.replace("  pull_request:\n", ""), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-flag-off", msys2_job, {}),
         ]
         for case_name, body, kw in org_positives:
             p = os.path.join(wf_dir, f"good-{case_name}.yml")
