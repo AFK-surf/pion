@@ -55,6 +55,7 @@ typedef struct {
     int exit_kind;
     int exit_code;
     int kill_group_on_reap; /* SpawnOptions.kill_group_on_reap */
+    int keep_tree_on_close; /* SpawnOptions.keep_tree_on_close */
 } PionProc;
 
 typedef struct {
@@ -1076,7 +1077,7 @@ static void record_exit(PionProc *p, DWORD code) {
 }
 
 static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_group, int kill_group_on_reap,
-                            char *err_buf, int32_t err_cap) {
+                            int keep_tree_on_close, char *err_buf, int32_t err_cap) {
     HANDLE job = create_kill_job();
     DWORD job_err = job ? 0 : GetLastError();
     if (job && !AssignProcessToJobObject(job, pi->hProcess)) {
@@ -1113,6 +1114,7 @@ static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_g
         p->is_pty = 0;
         p->new_group = new_group;
         p->kill_group_on_reap = kill_group_on_reap;
+        p->keep_tree_on_close = keep_tree_on_close;
         p->stdin_ovl = parent[0] != NULL;
         handle = slot_register(p);
     }
@@ -1148,7 +1150,7 @@ static void *spawn_core(
                     mode, &pi, parent, err_buf, err_cap)) {
         return NULL;
     }
-    return register_child(&pi, parent, (flags & 1) != 0, (flags & 4) != 0, err_buf, err_cap);
+    return register_child(&pi, parent, (flags & 1) != 0, (flags & 4) != 0, (flags & 8) != 0, err_buf, err_cap);
 }
 
 /* `child_spawn`: three pipes, never on our console (CREATE_NO_WINDOW). */
@@ -1682,7 +1684,27 @@ void pion_proc_close(void *h) {
     HANDLE h_job = p->h_job; p->h_job = NULL;
     HANDLE h_proc = p->h_proc; p->h_proc = NULL;
     PionHPCON h_pty = p->h_pty; p->h_pty = NULL;
+    int keep_tree = p->keep_tree_on_close;
     LeaveCriticalSection(&p->cs);
+
+    /* keep_tree_on_close: the job lets its processes live past this handle
+     * (POSIX `child_close` never signals the group either): its limits are
+     * read, the kill-on-close bit alone taken off, and written back. When
+     * that fails, closing the handle would end the very tree the caller asked
+     * to keep: the handle is left open (the job then ends with this process,
+     * as it would have without the option). */
+    int keep_job_open = 0;
+    if (h_job && keep_tree) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+        memset(&info, 0, sizeof(info));
+        if (QueryInformationJobObject(h_job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL)) {
+            info.BasicLimitInformation.LimitFlags &= ~(DWORD)JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(h_job, JobObjectExtendedLimitInformation, &info, sizeof(info)))
+                keep_job_open = 1;
+        } else {
+            keep_job_open = 1;
+        }
+    }
 
     /* Close host pipe ends before ClosePseudoConsole so conhost.exe cannot
      * deadlock trying to flush an unread output buffer on Windows < 11 26100. */
@@ -1690,7 +1712,7 @@ void pion_proc_close(void *h) {
     if (h_out) CloseHandle(h_out);
     if (h_err) CloseHandle(h_err);
     if (h_pty && g_close_conpty) g_close_conpty(h_pty);
-    if (h_job) CloseHandle(h_job);
+    if (h_job && !keep_job_open) CloseHandle(h_job);
     if (h_proc) CloseHandle(h_proc);
 
     proc_release(p);
@@ -1945,8 +1967,9 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
 
 /* Test hooks (not part of the Pion API). `_set_sigint_ignored`: POSIX only
  * (-1 here). `_job_query`: what = 0, the BasicLimitInformation.LimitFlags of
- * a child's Job Object; what = 1, the number of processes running in it
- * (-1 without a job). */
+ * a child's Job Object; what = 1, the number of processes running in it;
+ * what = 2, the PID of a process in it other than the child itself (0 when
+ * there is none yet) (-1 without a job). */
 int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     (void)ignore;
     return -1;
@@ -1968,6 +1991,23 @@ int32_t pion_proc_test_job_query(void *h, int32_t what) {
         out = (int32_t)info.BasicLimitInformation.LimitFlags;
     } else if (what == 1 && QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acct, sizeof(acct), NULL)) {
         out = (int32_t)acct.ActiveProcesses;
+    } else if (what == 2) {
+        struct {
+            JOBOBJECT_BASIC_PROCESS_ID_LIST list;
+            ULONG_PTR more[63];
+        } ids;
+        memset(&ids, 0, sizeof(ids));
+        ids.list.NumberOfAssignedProcesses = 64;
+        if (QueryInformationJobObject(job, JobObjectBasicProcessIdList, &ids, sizeof(ids), NULL)) {
+            out = 0;
+            for (DWORD i = 0; i < ids.list.NumberOfProcessIdsInList; i++) {
+                DWORD id = (DWORD)ids.list.ProcessIdList[i];
+                if (id != p->pid) {
+                    out = (int32_t)id;
+                    break;
+                }
+            }
+        }
     }
     proc_release(p);
     return out;

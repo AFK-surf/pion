@@ -977,6 +977,82 @@ test "windows Job Objects: kill-on-close + explicit breakaway only; a grandchild
   c_proc_close(c.handle)
 }
 
+// (cmd.exe running ping.exe, every stream the null device; with `keep`: `keep_tree_on_close`): the child, its PID, and
+// ping's (the other process in its Job Object), waited for in 50 ms slices of cmd's own wait (10 s at most)
+fn spawn_cmd_ping(w : World, keep : Bool) -> (Child, Int, Int) {
+  let opts = SpawnOptions::{ ..spawn_options(), keep_tree_on_close: keep, stdin: Stdio::Null, stdout: Stdio::Null, stderr: Stdio::Null }
+  let c = match start(w, ["cmd.exe", "/d", "/c", "ping -n 60 127.0.0.1"], opts) {
+    Ok(c) => c
+    Err(e) => panic("start cmd + ping: " + e.message)
+  }
+  let mut ping = 0
+  let mut slices = 0
+  while ping <= 0 && slices < 200 {
+    ping = c_test_job_query(c.handle, 2)
+    if ping <= 0 {
+      let _ = child_wait_timeout(w, c, 50)
+    }
+    slices = slices + 1
+  }
+  (c, child_pid(c), ping)
+}
+
+test "windows keep_tree_on_close: what a launcher left running outlives its child_close; by default it ends with the job" (w : World) {
+  if !is_windows() {
+    return
+  }
+  // (the launcher's shape: cmd.exe starts ping.exe without waiting for it and exits 0; reaped, then closed)
+  let opts = SpawnOptions::{ ..spawn_options(), keep_tree_on_close: true, stdin: Stdio::Null, stdout: Stdio::Null, stderr: Stdio::Null }
+  let launcher = match start(w, ["cmd.exe", "/d", "/c", "start /b ping -n 60 127.0.0.1"], opts) {
+    Ok(c) => c
+    Err(e) => panic("start cmd: " + e.message)
+  }
+  match child_wait(w, launcher) {
+    Ok(st) => debug_assert(st.code() == Some(0), "the launcher exits 0")
+    Err(e) => debug_assert(false, "child_wait: " + e.message)
+  }
+  let left = c_test_job_query(launcher.handle, 2)
+  debug_assert(left > 0, "ping.exe left in the launcher's Job Object")
+  c_proc_close(launcher.handle)
+  match pid_wait_exit(w, left, 300) {
+    Ok(gone) => debug_assert(!gone, "ping.exe runs on 300 ms after child_close")
+    Err(e) => debug_assert(false, "pid_wait_exit: " + e.message)
+  }
+  let _ = pid_terminate(w, left, 0)
+  let (ended, ended_cmd, ended_ping) = spawn_cmd_ping(w, false)
+  debug_assert(ended_ping > 0, "ping.exe in the child's Job Object")
+  c_proc_close(ended.handle)
+  match pid_wait_exit(w, ended_ping, 10000) {
+    Ok(gone) => debug_assert(gone, "ping.exe ends with the job by default")
+    Err(e) => debug_assert(false, "pid_wait_exit: " + e.message)
+  }
+  match pid_wait_exit(w, ended_cmd, 10000) {
+    Ok(gone) => debug_assert(gone, "cmd.exe ends with the job by default")
+    Err(e) => debug_assert(false, "pid_wait_exit: " + e.message)
+  }
+}
+
+test "keep_tree_on_close is refused where there is no Child to close" (w : World) {
+  let opts = SpawnOptions::{ ..spawn_options(), keep_tree_on_close: true }
+  match spawn_detached(w, ["true"], opts) {
+    Ok(_) => debug_assert(false, "spawn_detached with keep_tree_on_close")
+    Err(e) => debug_assert(e.kind == ioerr::ErrorKind::InvalidInput, "InvalidInput: " + e.message)
+  }
+  match pty_spawn(w, ["true"], 80, 24, opts) {
+    Ok(_) => debug_assert(false, "pty_spawn with keep_tree_on_close")
+    Err(e) => debug_assert(e.kind == ioerr::ErrorKind::InvalidInput, "InvalidInput: " + e.message)
+  }
+  match exec_replace_impl(["true"], opts) {
+    Ok(_) => debug_assert(false, "exec_replace with keep_tree_on_close")
+    Err(e) => debug_assert(e.kind == ioerr::ErrorKind::InvalidInput, "InvalidInput: " + e.message)
+  }
+  let both = SpawnOptions::{ ..opts, kill_group_on_reap: true, new_process_group: true }
+  match start(w, ["true"], both) {
+    Ok(_) => debug_assert(false, "keep_tree_on_close beside kill_group_on_reap")
+    Err(e) => debug_assert(e.kind == ioerr::ErrorKind::InvalidInput, "InvalidInput: " + e.message)
+  }
+}
+
 test "cwd and Stdio paths with an embedded NUL are rejected, never truncated" {
   let win = is_windows()
   let cmd = if win { ["cmd.exe", "/d", "/c", "exit /b 0"] } else { ["/bin/sh", "-c", "exit 0"] }
