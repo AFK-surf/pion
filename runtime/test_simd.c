@@ -27,6 +27,9 @@ extern void pion_simd_over_solid_mask_rgba8(void *dst, int32_t d_off, void *mask
 extern void pion_simd_over_mask_rgba8(void *dst, int32_t d_off, void *src, int32_t s_off, void *mask, int32_t m_off, int32_t n);
 extern int32_t pion_simd_strip_line4(void *loc, void *acc, void *lines, int32_t line_off, float tile_left_x, float tile_top_y);
 extern void pion_simd_strip_flush16(void *loc, void *out, int32_t out_off, void *acc, int32_t even_odd, int32_t aliasing, int32_t reset_loc);
+extern void pion_simd_lerp_f32(void *dst, void *a, void *b, void *w, int32_t n);
+extern void pion_simd_add_scaled_sum_f32(void *dst, void *base, void *l, void *r, float k, int32_t n);
+extern void pion_simd_floor_sum_update_f32(void *dst, void *base, void *l, void *r, float bias, float k, int32_t subtract, int32_t n);
 
 static int g_oob_armed = 0;
 static int g_panic_armed = 0;
@@ -246,6 +249,9 @@ static void run_oob_case(int id) {
             pion_simd_strip_flush16(&a_loc, &bad_stride, 0, &a_acc, 0, -1, 0);
             break;
         }
+        case 31: g_exp_idx = -1; g_exp_len = 0; pion_simd_lerp_f32(dst_got, dst_got, dst_got, dst_got, -1); break;
+        case 32: g_exp_idx = -7; g_exp_len = 0; pion_simd_add_scaled_sum_f32(dst_got, dst_got, dst_got, dst_got, 1.0f, -7); break;
+        case 33: g_exp_idx = -2147483647 - 1; g_exp_len = 0; pion_simd_floor_sum_update_f32(dst_got, dst_got, dst_got, dst_got, 0.0f, 1.0f, 1, -2147483647 - 1); break;
         default: fprintf(stderr, "FAIL: unknown oob case %d\n", id); _Exit(96);
     }
     fprintf(stderr, "FAIL: expected OOB panic for case %d\n", id);
@@ -764,6 +770,227 @@ static void test_simd_strip4_parity(void) {
     }
 }
 
+/* ── f32 batch lerp / scaled-sum / floor-sum update (SPEC.md §4.2) ──────────
+ * Literal per-element IEEE-754 binary32 definitions (every step rounded on its
+ * own; this file is compiled with -ffp-contract=off) with an independent
+ * bit-level floor (musl floorf), checked bit-for-bit against the runtime. */
+static float ref_f32v_canon(float x) {
+    return (x != x) ? f32_from_bits(0x7fc00000u) : x;
+}
+
+static float ref_f32v_floor(float x) {
+    uint32_t u = f32_bits(x);
+    int e = (int)((u >> 23) & 0xffu) - 0x7f;
+    if (e >= 23) return x;
+    if (e >= 0) {
+        uint32_t m = 0x007fffffu >> e;
+        if ((u & m) == 0) return x;
+        if (u >> 31) u += m;
+        u &= ~m;
+        return f32_from_bits(u);
+    }
+    if ((u >> 31) == 0) return f32_from_bits(0u);
+    if (u << 1) return -1.0f;
+    return x;
+}
+
+static float ref_f32v_lerp(float a, float b, float w) {
+    volatile float nw = f32_from_bits(f32_bits(w) ^ 0x80000000u);
+    volatile float u = a * nw;
+    volatile float v = a + u;
+    volatile float z = b * w;
+    volatile float r = v + z;
+    return ref_f32v_canon(r);
+}
+
+static float ref_f32v_scaled(float base, float l, float r, float k) {
+    volatile float s = l + r;
+    volatile float t = s * k;
+    volatile float res = base + t;
+    return ref_f32v_canon(res);
+}
+
+static float ref_f32v_floor_upd(float base, float l, float r, float bias, float k, int subtract) {
+    volatile float s = l + r;
+    volatile float u = (bias == 0.0f) ? s : s + bias;
+    volatile float m = u * k;
+    volatile float t = ref_f32v_floor(m);
+    volatile float res = subtract ? base - t : base + t;
+    return ref_f32v_canon(res);
+}
+
+static const uint32_t g_f32v_edges[] = {
+    0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x3f000000u, 0xbf000000u,
+    0x3fc00000u, 0xbfc00000u, 0x00000001u, 0x80000001u, 0x007fffffu, 0x807fffffu,
+    0x00800000u, 0x80800000u, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u,
+    0x7fc00000u, 0xffc00000u, 0x7f800001u, 0xff800001u, 0x7fbfffffu, 0x7fc0dead,
+    0x4afffffeu, 0xcafffffeu, 0x4affffffu, 0xcaffffffu, 0x4b000000u, 0xcb000000u,
+    0x3effffffu, 0xbeffffffu, 0x3f7fffffu, 0xbf7fffffu, 0x3f800001u, 0x3f7ffffeu,
+    0x34000000u, 0x00400000u, 0x80400000u, 0x0dc00000u, 0x5f000000u, 0x40490fdbu,
+};
+
+static float f32v_rand_val(uint32_t *seed) {
+    uint32_t r = rng_next(seed);
+    uint32_t sel = r & 7u;
+    if (sel == 0) return f32_from_bits(g_f32v_edges[(r >> 8) % (sizeof(g_f32v_edges) / sizeof(g_f32v_edges[0]))]);
+    if (sel == 1) return f32_from_bits(rng_next(seed));
+    /* Mostly moderate magnitudes so the arithmetic cancels and rounds. */
+    uint32_t mant = rng_next(seed) & 0x007fffffu;
+    uint32_t ex = 100u + ((r >> 8) % 60u);
+    return f32_from_bits(((r >> 31) << 31) | (ex << 23) | mant);
+}
+
+static void f32v_check(const float *got, const float *ref, int n, const char *ctx, int round) {
+    for (int i = 0; i < n; i++) {
+        if (f32_bits(got[i]) != f32_bits(ref[i])) {
+            fprintf(stderr, "FAIL %s round %d lane %d/%d: got 0x%08x ref 0x%08x\n",
+                    ctx, round, i, n, f32_bits(got[i]), f32_bits(ref[i]));
+            abort();
+        }
+    }
+}
+
+#define F32V_CAP 600
+static void test_simd_f32v_parity(void) {
+    static const int lens[] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257 };
+    static float A[F32V_CAP], B[F32V_CAP], W[F32V_CAP], D[F32V_CAP], R[F32V_CAP];
+    static float buf[F32V_CAP + 16], rbuf[F32V_CAP + 16];
+    uint32_t seed = 0x9e3779b9u;
+
+    /* Anti-FMA discriminators (all 17 lanes cover AVX2 / SSE2|NEON / scalar tail). */
+    for (int i = 0; i < 17; i++) {
+        A[i] = -1.0f;                      /* base */
+        B[i] = f32_from_bits(0x3f800001u); /* l = 1 + 2^-23 */
+        W[i] = 0.0f;                       /* r = +0 */
+        D[i] = f32_from_bits(0xdeadbeefu);
+    }
+    pion_simd_add_scaled_sum_f32(D, A, B, W, f32_from_bits(0x3f7ffffeu) /* 1 - 2^-23 */, 17);
+    for (int i = 0; i < 17; i++) {
+        if (f32_bits(D[i]) != 0x00000000u) {
+            fprintf(stderr, "FAIL add_scaled_sum anti-FMA lane %d: 0x%08x (FMA gives -2^-46 = 0xa8800000)\n", i, f32_bits(D[i]));
+            abort();
+        }
+    }
+    for (int i = 0; i < 17; i++) {
+        A[i] = f32_from_bits(0x3f800001u); /* a = 1 + 2^-23 */
+        B[i] = 0.0f;                       /* b = +0 */
+        W[i] = f32_from_bits(0x3f7ffffeu); /* w = 1 - 2^-23 */
+    }
+    pion_simd_lerp_f32(D, A, B, W, 17);
+    for (int i = 0; i < 17; i++) {
+        if (f32_bits(D[i]) != 0x34000000u) {
+            fprintf(stderr, "FAIL lerp anti-FMA lane %d: 0x%08x (want 2^-23 = 0x34000000; FMA gives 0x34000001)\n", i, f32_bits(D[i]));
+            abort();
+        }
+    }
+
+    /* n == 0 never touches memory (NULL is fine). */
+    pion_simd_lerp_f32(NULL, NULL, NULL, NULL, 0);
+    pion_simd_add_scaled_sum_f32(NULL, NULL, NULL, NULL, 1.0f, 0);
+    pion_simd_floor_sum_update_f32(NULL, NULL, NULL, NULL, 1.0f, 1.0f, 1, 0);
+
+    static const uint32_t scalars[] = {
+        0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x3f000000u, 0x41200000u,
+        0x3dcccccdu, 0xc2c80000u, 0x00000001u, 0x7f800000u, 0xff800000u, 0x7fc00000u,
+        0x7f800001u, 0x7f7fffffu, 0x3f7ffffeu, 0xbe99999au,
+    };
+    const int ns = (int)(sizeof(scalars) / sizeof(scalars[0]));
+    long long lanes = 0;
+    int overlap_pairs[9] = { 0 };
+    for (int round = 0; round < 400; round++) {
+        int n = lens[round % (int)(sizeof(lens) / sizeof(lens[0]))];
+        if (round >= 300) n = F32V_CAP;
+        for (int i = 0; i < F32V_CAP; i++) {
+            A[i] = f32v_rand_val(&seed);
+            B[i] = f32v_rand_val(&seed);
+            W[i] = f32v_rand_val(&seed);
+            D[i] = f32_from_bits(rng_next(&seed));
+        }
+        float k = f32_from_bits(scalars[(round / 3) % ns]);
+        float bias = f32_from_bits(scalars[(round / 7) % ns]);
+        if (round % 5 == 4) k = f32v_rand_val(&seed);
+        if (round % 11 == 10) bias = f32v_rand_val(&seed);
+        int sub = round & 1;
+
+        /* lerp(dst, a, b, w) */
+        memcpy(R, D, sizeof(R));
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_lerp(A[i], B[i], W[i]);
+        pion_simd_lerp_f32(D, A, B, W, n);
+        f32v_check(D, R, F32V_CAP, "lerp", round);
+
+        /* add_scaled_sum(dst, base, l, r, k) */
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_scaled(A[i], B[i], W[i], k);
+        pion_simd_add_scaled_sum_f32(D, A, B, W, k, n);
+        f32v_check(D, R, F32V_CAP, "add_scaled_sum", round);
+
+        /* floor_sum_update(dst, base, l, r, bias, k, subtract) both signs */
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_floor_upd(A[i], B[i], W[i], bias, k, sub);
+        pion_simd_floor_sum_update_f32(D, A, B, W, bias, k, sub, n);
+        f32v_check(D, R, F32V_CAP, "floor_sum_update", round);
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_floor_upd(A[i], B[i], W[i], bias, k, !sub);
+        pion_simd_floor_sum_update_f32(D, A, B, W, bias, k, !sub, n);
+        f32v_check(D, R, F32V_CAP, "floor_sum_update(!sub)", round);
+
+        /* In place dst == base and mirrored l == r (old lane values). */
+        memcpy(D, A, sizeof(D));
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_scaled(A[i], B[i], B[i], k);
+        memcpy(R + n, D + n, sizeof(float) * (size_t)(F32V_CAP - n));
+        pion_simd_add_scaled_sum_f32(D, D, B, B, k, n);
+        f32v_check(D, R, F32V_CAP, "add_scaled_sum(dst==base, l==r)", round);
+        memcpy(D, A, sizeof(D));
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_floor_upd(A[i], B[i], B[i], bias, k, sub);
+        memcpy(R + n, D + n, sizeof(float) * (size_t)(F32V_CAP - n));
+        pion_simd_floor_sum_update_f32(D, D, B, B, bias, k, sub, n);
+        f32v_check(D, R, F32V_CAP, "floor_sum_update(dst==base, l==r)", round);
+        memcpy(D, W, sizeof(D));
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_lerp(A[i], B[i], W[i]);
+        memcpy(R + n, D + n, sizeof(float) * (size_t)(F32V_CAP - n));
+        pion_simd_lerp_f32(D, A, B, D, n);
+        f32v_check(D, R, F32V_CAP, "lerp(dst==w)", round);
+        memcpy(D, A, sizeof(D));
+        for (int i = 0; i < n; i++) R[i] = ref_f32v_lerp(A[i], A[i], A[i]);
+        memcpy(R + n, D + n, sizeof(float) * (size_t)(F32V_CAP - n));
+        pion_simd_lerp_f32(D, D, D, D, n);
+        f32v_check(D, R, F32V_CAP, "lerp(dst==a==b==w)", round);
+
+        /* Partial dst/input overlap: forward element-by-element semantics.
+         * Rounds rotate all 9 (op, overlapped input slot) pairs. */
+        if (n <= F32V_CAP - 8) {
+            static const int shifts[] = { -5, -3, -1, 1, 2, 3, 4, 5 };
+            int sh = shifts[round % 8];
+            int op = round % 3;
+            int slot = (round / 3) % 3;
+            for (int i = 0; i < F32V_CAP + 16; i++) buf[i] = f32v_rand_val(&seed);
+            memcpy(rbuf, buf, sizeof(buf));
+            float *dstp = buf + 8 + sh, *rdst = rbuf + 8 + sh;
+            float *rsrc = rbuf + 8;
+            const float *in[3] = { A, B, W };
+            in[slot] = buf + 8;
+            for (int i = 0; i < n; i++) {
+                float x0 = slot == 0 ? rsrc[i] : A[i];
+                float x1 = slot == 1 ? rsrc[i] : B[i];
+                float x2 = slot == 2 ? rsrc[i] : W[i];
+                if (op == 0) rdst[i] = ref_f32v_lerp(x0, x1, x2);
+                else if (op == 1) rdst[i] = ref_f32v_scaled(x0, x1, x2, k);
+                else rdst[i] = ref_f32v_floor_upd(x0, x1, x2, bias, k, sub);
+            }
+            if (op == 0) pion_simd_lerp_f32(dstp, (void *)in[0], (void *)in[1], (void *)in[2], n);
+            else if (op == 1) pion_simd_add_scaled_sum_f32(dstp, (void *)in[0], (void *)in[1], (void *)in[2], k, n);
+            else pion_simd_floor_sum_update_f32(dstp, (void *)in[0], (void *)in[1], (void *)in[2], bias, k, sub, n);
+            f32v_check(buf, rbuf, F32V_CAP + 16, "partial overlap", round);
+            overlap_pairs[op * 3 + slot]++;
+        }
+        lanes += 9LL * n;
+    }
+    for (int j = 0; j < 9; j++) {
+        if (overlap_pairs[j] == 0) {
+            fprintf(stderr, "FAIL: partial overlap (op %d, slot %d) never exercised\n", j / 3, j % 3);
+            abort();
+        }
+    }
+    printf("f32v: %lld lanes bit-exact (lerp / add_scaled_sum / floor_sum_update, anti-FMA, aliasing)\n", lanes);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--oob") == 0) {
         run_oob_case(atoi(argv[2]));
@@ -863,12 +1090,13 @@ int main(int argc, char **argv) {
     pion_simd_fill_rgba8(&empty, 0, 0, 0x11223344u);
     pion_simd_fill_rgba8_bytes(&empty_b, 0, 0, 0x11223344u);
 
-    for (int id = 1; id <= 30; id++) {
+    for (int id = 1; id <= 33; id++) {
         check_oob_case(argv[0], id);
     }
 
     test_simd_p75b_no_fma_golden();
     test_simd_strip4_parity();
-    printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 no-FMA kernels + OOB/overlap parity)\n");
+    test_simd_f32v_parity();
+    printf("PASS test_simd (all 5 RGBA8 + P75-B i8/f32 + strip4 + f32v no-FMA kernels + OOB/overlap parity)\n");
     return 0;
 }

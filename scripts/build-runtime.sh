@@ -632,27 +632,26 @@ if [ "$BUILD_SIMD" -eq 1 ]; then
     strip --strip-unneeded "$SIMD_OBJ"
   fi
   chmod 0644 "$SIMD_OBJ"
-  SIMD_STRIP_OBJ=""
-  if [ -f "$RT_DIR/pion_simd_strip.c" ]; then
-    SIMD_STRIP_OBJ="$WORK_DIR/pion_simd_strip.o"
-    set -f
-    # shellcheck disable=SC2086
-    "$CC" $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/pion_simd_strip.c" -o "$SIMD_STRIP_OBJ"
-    set +f
-    if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
-      strip -x "$SIMD_STRIP_OBJ"
-    elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
-      strip --strip-unneeded "$SIMD_STRIP_OBJ"
-    fi
-    chmod 0644 "$SIMD_STRIP_OBJ"
-  fi
   SIMD_LIB_TMP="${SIMD_LIB}.simd.tmp.$$"
   rm -f "$SIMD_LIB_TMP"
-  if [ -n "$SIMD_STRIP_OBJ" ]; then
-    pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ" "$SIMD_STRIP_OBJ"
-  else
-    pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
-  fi
+  pion_ar "$SIMD_LIB_TMP" "$SIMD_OBJ"
+  # Separate archive members (one per optional kernel family) so a binary
+  # links only the members whose symbols it references (+0 B otherwise).
+  for _simd_member in pion_simd_strip pion_simd_f32; do
+    [ -f "$RT_DIR/$_simd_member.c" ] || continue
+    _simd_member_obj="$WORK_DIR/$_simd_member.o"
+    set -f
+    # shellcheck disable=SC2086
+    "$CC" $SIMD_FLAGS $PION_RT_EXTRA_CFLAGS -Wall -Wextra -Werror -c "$RT_DIR/$_simd_member.c" -o "$_simd_member_obj"
+    set +f
+    if [ "$STRIP_MODE" = "darwin" ] && command -v strip >/dev/null 2>&1; then
+      strip -x "$_simd_member_obj"
+    elif [ "$STRIP_MODE" = "elf" ] && command -v strip >/dev/null 2>&1; then
+      strip --strip-unneeded "$_simd_member_obj"
+    fi
+    chmod 0644 "$_simd_member_obj"
+    pion_ar "$SIMD_LIB_TMP" "$_simd_member_obj"
+  done
 fi
 
 # Stage loose .o files for --out-dir callers before atomic publication.

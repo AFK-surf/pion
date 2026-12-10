@@ -1,0 +1,560 @@
+///| `f32` batch lerp / scaled-sum / floor-sum update SIMD primitives
+///| (`simd_lerp_f32`, `simd_add_scaled_sum_f32`, `simd_floor_sum_update_f32`).
+///|
+///| Dual-backend on-demand emission with zero `libpionrt.a` bloat (`+0 B`):
+///| - Native targets: links the `pion_simd_f32.o` member of `libpionrt_simd.a`
+///|   (ARM64 NEON / x86_64 SSE2 + runtime AVX2 / scalar) when available, or emits
+///|   file-local scalar QBE SSA helpers via `g.extra_fns`.
+///| - Wasm32 target: on-demand fixed-width `+simd128` (`v128` / `0xFD`, zero
+///|   `relaxed-simd`, so no `relaxed-madd`) internal functions with 0 host imports.
+///|
+///| Exact IEEE-754 binary32 contract (SPEC.md §4.2), every operation rounded on
+///| its own (0-FMA), signed zeros and subnormals kept, any NaN result written as
+///| `0x7fc00000`. All backends use the same two exact identities:
+///| `x + (-0.0f) == x` (so `bias == 0` adds `-0.0f`) and `x - y == x + (-y)`
+///| (so `subtract` flips the sign bit of `t`). Results equal the forward
+///| element-by-element loop under any aliasing: a partial `dst`/input overlap
+///| runs the scalar loop only.
+
+///|
+fn qbe_is_f32v_sym(sym : String) -> Bool {
+  sym == "pion_simd_lerp_f32" ||
+  sym == "pion_simd_add_scaled_sum_f32" ||
+  sym == "pion_simd_floor_sum_update_f32"
+}
+
+///|
+/// Emit the on-demand Native scalar QBE SSA helper for `sym` into
+/// `g.extra_fns` when compiling without `libpionrt_simd.a`.
+fn qbe_ensure_f32v_native_helper(g : QbeGen, sym : String) -> Unit {
+  if !qbe_is_f32v_sym(sym) || g.rgba8_emitted.contains(sym) {
+    return
+  }
+  g.rgba8_emitted.set(sym, true)
+  if sym == "pion_simd_lerp_f32" {
+    g.extra_fns.push(qbe_simd_lerp_f32_ssa())
+  } else if sym == "pion_simd_add_scaled_sum_f32" {
+    g.extra_fns.push(qbe_simd_add_scaled_sum_f32_ssa())
+  } else {
+    g.extra_fns.push(qbe_simd_floor_sum_update_f32_ssa())
+  }
+}
+
+///|
+/// Native scalar QBE SSA fallback for `pion_simd_lerp_f32`.
+fn qbe_simd_lerp_f32_ssa() -> String {
+  #|function $pion_simd_lerp_f32(l %dst, l %a, l %b, l %w, w %n) {
+  #|@start
+  #|    %neg =w csltw %n, 0
+  #|    jnz %neg, @oob, @ok
+  #|@oob
+  #|    %n64o =l extsw %n
+  #|    call $pion_panic_oob(l %n64o, l 0)
+  #|    hlt
+  #|@ok
+  #|    %n64 =l extsw %n
+  #|    %nb =l shl %n64, 2
+  #|    jmp @loop
+  #|@loop
+  #|    %i =l phi @ok 0, @store %i_next
+  #|    %more =w csltl %i, %nb
+  #|    jnz %more, @body, @done
+  #|@body
+  #|    %pa =l add %a, %i
+  #|    %av =s loads %pa
+  #|    %pw =l add %w, %i
+  #|    %wv =s loads %pw
+  #|    %wb =w cast %wv
+  #|    %nwb =w xor %wb, -2147483648
+  #|    %nw =s cast %nwb
+  #|    %u =s mul %av, %nw
+  #|    %v =s add %av, %u
+  #|    %pb =l add %b, %i
+  #|    %bv =s loads %pb
+  #|    %z =s mul %bv, %wv
+  #|    %r =s add %v, %z
+  #|    %rb =w cast %r
+  #|    %ord =w ceqs %r, %r
+  #|    jnz %ord, @store, @nan
+  #|@nan
+  #|    jmp @store
+  #|@store
+  #|    %ob =w phi @body %rb, @nan 2143289344
+  #|    %pd =l add %dst, %i
+  #|    storew %ob, %pd
+  #|    %i_next =l add %i, 4
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar QBE SSA fallback for `pion_simd_add_scaled_sum_f32`.
+fn qbe_simd_add_scaled_sum_f32_ssa() -> String {
+  #|function $pion_simd_add_scaled_sum_f32(l %dst, l %base, l %l, l %r, s %k, w %n) {
+  #|@start
+  #|    %neg =w csltw %n, 0
+  #|    jnz %neg, @oob, @ok
+  #|@oob
+  #|    %n64o =l extsw %n
+  #|    call $pion_panic_oob(l %n64o, l 0)
+  #|    hlt
+  #|@ok
+  #|    %n64 =l extsw %n
+  #|    %nb =l shl %n64, 2
+  #|    jmp @loop
+  #|@loop
+  #|    %i =l phi @ok 0, @store %i_next
+  #|    %more =w csltl %i, %nb
+  #|    jnz %more, @body, @done
+  #|@body
+  #|    %pl =l add %l, %i
+  #|    %lv =s loads %pl
+  #|    %pr =l add %r, %i
+  #|    %rv =s loads %pr
+  #|    %s =s add %lv, %rv
+  #|    %t =s mul %s, %k
+  #|    %pbs =l add %base, %i
+  #|    %bsv =s loads %pbs
+  #|    %res =s add %bsv, %t
+  #|    %rb =w cast %res
+  #|    %ord =w ceqs %res, %res
+  #|    jnz %ord, @store, @nan
+  #|@nan
+  #|    jmp @store
+  #|@store
+  #|    %ob =w phi @body %rb, @nan 2143289344
+  #|    %pd =l add %dst, %i
+  #|    storew %ob, %pd
+  #|    %i_next =l add %i, 4
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+///|
+/// Native scalar QBE SSA fallback for `pion_simd_floor_sum_update_f32`.
+fn qbe_simd_floor_sum_update_f32_ssa() -> String {
+  #|function $pion_simd_floor_sum_update_f32(l %dst, l %base, l %l, l %r, s %bias, s %k, w %sub, w %n) {
+  #|@start
+  #|    %neg =w csltw %n, 0
+  #|    jnz %neg, @oob, @ok
+  #|@oob
+  #|    %n64o =l extsw %n
+  #|    call $pion_panic_oob(l %n64o, l 0)
+  #|    hlt
+  #|@ok
+  #|    %n64 =l extsw %n
+  #|    %nb =l shl %n64, 2
+  #|    %biasb =w cast %bias
+  #|    %bz =w ceqs %bias, s_0.0
+  #|    jnz %bz, @bias_z, @bias_nz
+  #|@bias_z
+  #|    jmp @prep
+  #|@bias_nz
+  #|    jmp @prep
+  #|@prep
+  #|    %ebb =w phi @bias_z -2147483648, @bias_nz %biasb
+  #|    %eb =s cast %ebb
+  #|    %subnz =w cnew %sub, 0
+  #|    %smask =w shl %subnz, 31
+  #|    jmp @loop
+  #|@loop
+  #|    %i =l phi @prep 0, @store %i_next
+  #|    %more =w csltl %i, %nb
+  #|    jnz %more, @body, @done
+  #|@body
+  #|    %pl =l add %l, %i
+  #|    %lv =s loads %pl
+  #|    %pr =l add %r, %i
+  #|    %rv =s loads %pr
+  #|    %s =s add %lv, %rv
+  #|    %u =s add %s, %eb
+  #|    %m =s mul %u, %k
+  #|    %t =s floor %m
+  #|    %tb =w cast %t
+  #|    %tsb =w xor %tb, %smask
+  #|    %ts =s cast %tsb
+  #|    %pbs =l add %base, %i
+  #|    %bsv =s loads %pbs
+  #|    %res =s add %bsv, %ts
+  #|    %rb =w cast %res
+  #|    %ord =w ceqs %res, %res
+  #|    jnz %ord, @store, @nan
+  #|@nan
+  #|    jmp @store
+  #|@store
+  #|    %ob =w phi @body %rb, @nan 2143289344
+  #|    %pd =l add %dst, %i
+  #|    storew %ob, %pd
+  #|    %i_next =l add %i, 4
+  #|    jmp @loop
+  #|@done
+  #|    ret
+  #|}
+  #|
+  #|
+}
+
+// ── Wasm32 fixed-width +simd128 bytecode emitters ──────────────────────────
+
+///|
+/// Canonical quiet NaN `0x7fc00000` as little-endian `f32` bytes.
+fn wsimd_f32v_canon_bytes() -> Array[Int] {
+  [0x00, 0x00, 0xC0, 0x7F]
+}
+
+///|
+/// Shared prologue: validates `n` (`n < 0`, or `n > 2^30 - 1` which no Wasm32
+/// memory can hold, calls `pion_panic_oob(n, 0)`), returns early when `n == 0`,
+/// wraps the pointer params into `p_locs`, sets `nb = n * 4` and
+/// `n4b = (n & -4) * 4`, zeroes `n4b` when `dst` (`p_locs[0]`) partially
+/// overlaps any input, and splats the canonical NaN into `canon_loc`.
+fn wsimd_f32v_prologue(
+  b : Array[Int],
+  panic_oob_idx : Int,
+  n_loc : Int,
+  ptr_params : Array[Int],
+  p_locs : Array[Int],
+  n4b_loc : Int,
+  nb_loc : Int,
+  canon_loc : Int,
+) -> Unit {
+  wsimd_local_get(b, n_loc)
+  wsimd_i32_const(b, 0x3FFFFFFF)
+  b.push(0x4B) // i32.gt_u (also catches n < 0)
+  b.push(0x04)
+  b.push(0x40)
+  wsimd_local_get(b, n_loc)
+  b.push(0xAC) // i64.extend_i32_s
+  b.push(0x42)
+  wasm_push_s64(b, 0L)
+  wsimd_call(b, panic_oob_idx)
+  b.push(0x00)
+  b.push(0x0B)
+  wsimd_local_get(b, n_loc)
+  b.push(0x45) // i32.eqz
+  b.push(0x04)
+  b.push(0x40)
+  b.push(0x0F) // return
+  b.push(0x0B)
+  let mut j = 0
+  while j < ptr_params.length() {
+    wsimd_local_get(b, ptr_params[j])
+    b.push(0xA7) // i32.wrap_i64
+    wsimd_local_set(b, p_locs[j])
+    j = j + 1
+  }
+  wsimd_local_get(b, n_loc)
+  wsimd_i32_const(b, 2)
+  b.push(0x74) // i32.shl
+  wsimd_local_set(b, nb_loc)
+  wsimd_local_get(b, n_loc)
+  wsimd_i32_const(b, -4)
+  b.push(0x71) // i32.and
+  wsimd_i32_const(b, 2)
+  b.push(0x74)
+  wsimd_local_set(b, n4b_loc)
+  j = 1
+  while j < p_locs.length() {
+    wsimd_emit_partial_overlap_i32(b, p_locs[0], p_locs[j], nb_loc)
+    b.push(0x04)
+    b.push(0x40)
+    wsimd_i32_const(b, 0)
+    wsimd_local_set(b, n4b_loc)
+    b.push(0x0B)
+    j = j + 1
+  }
+  let cb = wsimd_f32v_canon_bytes()
+  let c16 : Array[Int] = []
+  let mut k = 0
+  while k < 16 {
+    c16.push(cb[k % 4])
+    k = k + 1
+  }
+  wasm_simd_const(b, c16)
+  wsimd_local_set(b, canon_loc)
+}
+
+///|
+/// Open `block; loop; br_if 1 (i >=u end)`.
+fn wsimd_f32v_loop_open(b : Array[Int], i_loc : Int, end_loc : Int) -> Unit {
+  b.push(0x02)
+  b.push(0x40)
+  b.push(0x03)
+  b.push(0x40)
+  wsimd_local_get(b, i_loc)
+  wsimd_local_get(b, end_loc)
+  b.push(0x4F) // i32.ge_u
+  b.push(0x0D)
+  wasm_push_u32(b, 1)
+}
+
+///|
+/// Close the loop: `i += step; br 0; end; end`.
+fn wsimd_f32v_loop_close(b : Array[Int], i_loc : Int, step : Int) -> Unit {
+  wsimd_local_get(b, i_loc)
+  wsimd_i32_const(b, step)
+  b.push(0x6A)
+  wsimd_local_set(b, i_loc)
+  b.push(0x0C)
+  wasm_push_u32(b, 0)
+  b.push(0x0B)
+  b.push(0x0B)
+}
+
+///|
+/// Push `p + i` (i32 address).
+fn wsimd_f32v_addr(b : Array[Int], p_loc : Int, i_loc : Int) -> Unit {
+  wsimd_local_get(b, p_loc)
+  wsimd_local_get(b, i_loc)
+  b.push(0x6A)
+}
+
+///|
+fn wsimd_f32v_vload(b : Array[Int], p_loc : Int, i_loc : Int) -> Unit {
+  wsimd_f32v_addr(b, p_loc, i_loc)
+  wasm_simd_mem(b, WASM_SIMD_V128_LOAD, 2, 0)
+}
+
+///|
+fn wsimd_f32v_sload(b : Array[Int], p_loc : Int, i_loc : Int) -> Unit {
+  wsimd_f32v_addr(b, p_loc, i_loc)
+  b.push(0x2A) // f32.load
+  wasm_push_u32(b, 2)
+  wasm_push_u32(b, 0)
+}
+
+///|
+/// `f32x4` result on the stack -> NaN lanes replaced by `canon_loc`, then `v128.store`.
+fn wsimd_f32v_vstore_canon(b : Array[Int], vr_loc : Int, canon_loc : Int) -> Unit {
+  wsimd_local_set(b, vr_loc)
+  wsimd_local_get(b, vr_loc)
+  wsimd_local_get(b, canon_loc)
+  wsimd_local_get(b, vr_loc)
+  wsimd_local_get(b, vr_loc)
+  wasm_simd_op(b, WASM_SIMD_F32X4_EQ)
+  wasm_simd_op(b, WASM_SIMD_V128_BITSELECT)
+  wasm_simd_mem(b, WASM_SIMD_V128_STORE, 2, 0)
+}
+
+///|
+/// `f32` result on the stack -> NaN replaced by `0x7fc00000`, then `f32.store`.
+fn wsimd_f32v_sstore_canon(b : Array[Int], sr_loc : Int) -> Unit {
+  wsimd_local_tee(b, sr_loc)
+  let cb = wsimd_f32v_canon_bytes()
+  b.push(0x43) // f32.const (bit pattern kept)
+  b.push(cb[0])
+  b.push(cb[1])
+  b.push(cb[2])
+  b.push(cb[3])
+  wsimd_local_get(b, sr_loc)
+  wsimd_local_get(b, sr_loc)
+  b.push(0x5B) // f32.eq
+  b.push(0x1B) // select
+  b.push(0x38) // f32.store
+  wasm_push_u32(b, 2)
+  wasm_push_u32(b, 0)
+}
+
+///|
+/// Wasm32 `+simd128` kernel:
+/// `pion_simd_lerp_f32(dst: i64, a: i64, b: i64, w: i64, n: i32) -> ()`.
+fn wasm_build_simd_lerp_f32_body(panic_oob_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst, 1=a, 2=b, 3=w (i64), 4=n (i32)
+  // Locals: i32 5=pd 6=pa 7=pb 8=pw 9=i 10=n4b 11=nb
+  //         v128 12=canon 13=va 14=vw 15=vr
+  //         f32 16=sa 17=sw 18=sr
+  b.push(3)
+  b.push(7)
+  b.push(0x7F)
+  b.push(4)
+  b.push(WASM_VALTYPE_V128)
+  b.push(3)
+  b.push(0x7D)
+  wsimd_f32v_prologue(b, panic_oob_idx, 4, [0, 1, 2, 3], [5, 6, 7, 8], 10, 11, 12)
+
+  // dst = (a + a * (-w)) + b * w, 4 lanes
+  wsimd_f32v_loop_open(b, 9, 10)
+  wsimd_f32v_addr(b, 5, 9)
+  wsimd_f32v_vload(b, 6, 9)
+  wsimd_local_tee(b, 13)
+  wsimd_local_get(b, 13)
+  wsimd_f32v_vload(b, 8, 9)
+  wsimd_local_tee(b, 14)
+  wasm_simd_op(b, WASM_SIMD_F32X4_NEG)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_f32v_vload(b, 7, 9)
+  wsimd_local_get(b, 14)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_f32v_vstore_canon(b, 15, 12)
+  wsimd_f32v_loop_close(b, 9, 16)
+
+  // Scalar tail (or the whole range on partial overlap)
+  wsimd_f32v_loop_open(b, 9, 11)
+  wsimd_f32v_addr(b, 5, 9)
+  wsimd_f32v_sload(b, 6, 9)
+  wsimd_local_tee(b, 16)
+  wsimd_local_get(b, 16)
+  wsimd_f32v_sload(b, 8, 9)
+  wsimd_local_tee(b, 17)
+  b.push(0x8C) // f32.neg
+  b.push(0x94) // f32.mul
+  b.push(0x92) // f32.add
+  wsimd_f32v_sload(b, 7, 9)
+  wsimd_local_get(b, 17)
+  b.push(0x94)
+  b.push(0x92)
+  wsimd_f32v_sstore_canon(b, 18)
+  wsimd_f32v_loop_close(b, 9, 4)
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Wasm32 `+simd128` kernel:
+/// `pion_simd_add_scaled_sum_f32(dst: i64, base: i64, l: i64, r: i64, k: f32, n: i32) -> ()`.
+fn wasm_build_simd_add_scaled_sum_f32_body(panic_oob_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst, 1=base, 2=l, 3=r (i64), 4=k (f32), 5=n (i32)
+  // Locals: i32 6=pd 7=pbase 8=pl 9=pr 10=i 11=n4b 12=nb
+  //         v128 13=canon 14=vk 15=vr
+  //         f32 16=sr
+  b.push(3)
+  b.push(7)
+  b.push(0x7F)
+  b.push(3)
+  b.push(WASM_VALTYPE_V128)
+  b.push(1)
+  b.push(0x7D)
+  wsimd_f32v_prologue(b, panic_oob_idx, 5, [0, 1, 2, 3], [6, 7, 8, 9], 11, 12, 13)
+  wsimd_local_get(b, 4)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wsimd_local_set(b, 14)
+
+  // dst = base + (l + r) * k, 4 lanes
+  wsimd_f32v_loop_open(b, 10, 11)
+  wsimd_f32v_addr(b, 6, 10)
+  wsimd_f32v_vload(b, 7, 10)
+  wsimd_f32v_vload(b, 8, 10)
+  wsimd_f32v_vload(b, 9, 10)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_get(b, 14)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_f32v_vstore_canon(b, 15, 13)
+  wsimd_f32v_loop_close(b, 10, 16)
+
+  wsimd_f32v_loop_open(b, 10, 12)
+  wsimd_f32v_addr(b, 6, 10)
+  wsimd_f32v_sload(b, 7, 10)
+  wsimd_f32v_sload(b, 8, 10)
+  wsimd_f32v_sload(b, 9, 10)
+  b.push(0x92) // f32.add
+  wsimd_local_get(b, 4)
+  b.push(0x94) // f32.mul
+  b.push(0x92)
+  wsimd_f32v_sstore_canon(b, 16)
+  wsimd_f32v_loop_close(b, 10, 4)
+  b.push(0x0B)
+  b
+}
+
+///|
+/// Wasm32 `+simd128` kernel:
+/// `pion_simd_floor_sum_update_f32(dst: i64, base: i64, l: i64, r: i64, bias: f32, k: f32, subtract: i32, n: i32) -> ()`.
+fn wasm_build_simd_floor_sum_update_f32_body(panic_oob_idx : Int) -> Array[Int] {
+  let b : Array[Int] = []
+  // Params: 0=dst, 1=base, 2=l, 3=r (i64), 4=bias, 5=k (f32), 6=subtract, 7=n (i32)
+  // Locals: i32 8=pd 9=pbase 10=pl 11=pr 12=i 13=n4b 14=nb
+  //         v128 15=canon 16=vk 17=vb 18=vs 19=vr
+  //         f32 20=eb 21=sr
+  //         i32 22=smask
+  b.push(4)
+  b.push(7)
+  b.push(0x7F)
+  b.push(5)
+  b.push(WASM_VALTYPE_V128)
+  b.push(2)
+  b.push(0x7D)
+  b.push(1)
+  b.push(0x7F)
+  wsimd_f32v_prologue(b, panic_oob_idx, 7, [0, 1, 2, 3], [8, 9, 10, 11], 13, 14, 15)
+
+  // eb = bias == 0.0f ? -0.0f : bias  (s + (-0.0f) == s exactly)
+  b.push(0x43)
+  b.push(0x00)
+  b.push(0x00)
+  b.push(0x00)
+  b.push(0x80)
+  wsimd_local_get(b, 4)
+  wsimd_local_get(b, 4)
+  wsimd_f32_zero(b)
+  b.push(0x5B) // f32.eq
+  b.push(0x1B) // select
+  wsimd_local_set(b, 20)
+  // smask = (subtract != 0) << 31  (x - t == x + (-t) exactly)
+  wsimd_local_get(b, 6)
+  wsimd_i32_const(b, 0)
+  b.push(0x47) // i32.ne
+  wsimd_i32_const(b, 31)
+  b.push(0x74)
+  wsimd_local_set(b, 22)
+  wsimd_local_get(b, 5)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wsimd_local_set(b, 16)
+  wsimd_local_get(b, 20)
+  wasm_simd_op(b, WASM_SIMD_F32X4_SPLAT)
+  wsimd_local_set(b, 17)
+  wsimd_local_get(b, 22)
+  wasm_simd_op(b, WASM_SIMD_I32X4_SPLAT)
+  wsimd_local_set(b, 18)
+
+  // dst = base + (floor(((l + r) + eb) * k) ^ smask), 4 lanes
+  wsimd_f32v_loop_open(b, 12, 13)
+  wsimd_f32v_addr(b, 8, 12)
+  wsimd_f32v_vload(b, 9, 12)
+  wsimd_f32v_vload(b, 10, 12)
+  wsimd_f32v_vload(b, 11, 12)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_get(b, 17)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_local_get(b, 16)
+  wasm_simd_op(b, WASM_SIMD_F32X4_MUL)
+  wasm_simd_op(b, WASM_SIMD_F32X4_FLOOR)
+  wsimd_local_get(b, 18)
+  wasm_simd_op(b, WASM_SIMD_V128_XOR)
+  wasm_simd_op(b, WASM_SIMD_F32X4_ADD)
+  wsimd_f32v_vstore_canon(b, 19, 15)
+  wsimd_f32v_loop_close(b, 12, 16)
+
+  wsimd_f32v_loop_open(b, 12, 14)
+  wsimd_f32v_addr(b, 8, 12)
+  wsimd_f32v_sload(b, 9, 12)
+  wsimd_f32v_sload(b, 10, 12)
+  wsimd_f32v_sload(b, 11, 12)
+  b.push(0x92) // f32.add
+  wsimd_local_get(b, 20)
+  b.push(0x92)
+  wsimd_local_get(b, 5)
+  b.push(0x94) // f32.mul
+  b.push(0x8E) // f32.floor
+  b.push(0xBC) // i32.reinterpret_f32
+  wsimd_local_get(b, 22)
+  b.push(0x73) // i32.xor
+  b.push(0xBE) // f32.reinterpret_i32
+  b.push(0x92)
+  wsimd_f32v_sstore_canon(b, 21)
+  wsimd_f32v_loop_close(b, 12, 4)
+  b.push(0x0B)
+  b
+}
