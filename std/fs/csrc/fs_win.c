@@ -1264,6 +1264,11 @@ int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, 
     free(wt);
     if (!ok) {
         set_win_err(err_buf, err_cap, "CreateSymbolicLinkW failed", e);
+        /* Onto an existing directory Windows says ERROR_ACCESS_DENIED; POSIX
+         * `symlink` says EEXIST for anything already at the name. */
+        if (e == ERROR_ACCESS_DENIED && GetFileAttributesW(wl) != INVALID_FILE_ATTRIBUTES) {
+            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_ALREADY_EXISTS, (int64_t)e);
+        }
         fix_below_file(err_buf, err_cap, wl, e);
         free(wl);
         return -1;
