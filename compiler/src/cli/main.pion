@@ -13134,7 +13134,20 @@ fn drv_collect_transitive_local_pins(
 }
 
 ///|
+/// Human form of a `source_id` (`E_TYPE_MISMATCH` fix-its, `W_DUPLICATE_PACKAGE`
+/// `sources`). A `path|<rel_locator>|<declared_name>` keeps every `|` of the
+/// locator (a declared name never holds one); a `git` URL or subdir holding a
+/// `|` cannot be told apart from the separators and is split as written.
 fn drv_format_source_id_human(source_id : String) -> String {
+  if drv_starts_with(source_id, "path|") {
+    let mut last = source_id.length() - 1
+    while last > 4 && str_code_at(source_id, last) != 124 {
+      last = last - 1
+    }
+    if last > 4 {
+      return "path " + slice_str(source_id, 5, last)
+    }
+  }
   let parts = drv_split_char(source_id, 124)
   if parts.length() >= 5 && parts[0] == "git" {
     let url = parts[1]
@@ -40307,49 +40320,286 @@ fn drv_json_err_fields(msg : String) -> String {
 }
 
 ///|
-/// Appends `W_STD_DUPLICATE` warnings (serialized JSON objects) to `out`: a
-/// standard library package reached through `{ std = true }` (`std|<name>`)
-/// and also through a `path` / `git` dependency on a copy of `std/<name>` is
-/// loaded as two distinct packages whose types do not interoperate.
-fn drv_std_dup_warnings(nodes : Array[PkgNodeInput], out : Array[String]) -> Unit {
-  let std_names : Map[String, Bool] = Map([])
-  for n in nodes {
-    if drv_starts_with(n.source_id, "std|") {
-      std_names.set(n.declared_name, true)
+/// The `W_STD_DUPLICATE` object of `n`, a copy of standard library package
+/// `n.declared_name` loaded from a `.../std/<name>` directory next to the
+/// `{ std = true }` package (`std|<name>`): two distinct packages whose types
+/// do not interoperate.
+fn drv_std_dup_warning_json(n : PkgNodeInput) -> String {
+  let name = n.declared_name
+  "{\"code\":\"W_STD_DUPLICATE\",\"package\":" +
+  drv_json_q(name) +
+  ",\"dir\":" +
+  drv_json_q(n.dir) +
+  ",\"message\":" +
+  drv_json_q(
+    "standard library package `" +
+    name +
+    "` is loaded twice: once with `std = true` and once from " +
+    n.dir +
+    "; the two copies are distinct packages and their types do not mix",
+  ) +
+  ",\"fixit\":" +
+  drv_json_q(
+    "replace the `path`/`git` dependency on " +
+    n.dir +
+    " with `" +
+    name +
+    " = { std = true }`",
+  ) +
+  "}"
+}
+
+///|
+/// The `W_DUPLICATE_PACKAGE` object of package `name` loaded from the
+/// (deduplicated, sorted) `sources`.
+fn drv_pkg_dup_warning_json(name : String, sources : Array[String]) -> String {
+  let sb = StringBuilder()
+  sb.write_string("{\"code\":\"W_DUPLICATE_PACKAGE\",\"package\":")
+  sb.write_string(drv_json_q(name))
+  sb.write_string(",\"sources\":[")
+  let mut si = 0
+  while si < sources.length() {
+    if si > 0 {
+      sb.write_string(",")
     }
+    sb.write_string(drv_json_q(sources[si]))
+    si = si + 1
   }
-  if std_names.length() == 0 {
-    return
-  }
-  for n in nodes {
-    if !drv_starts_with(n.source_id, "std|") && std_names.contains(n.declared_name) {
-      if drv_ends_with(drv_fwd_slashes(n.dir), "/std/" + n.declared_name) {
-        let name = n.declared_name
-        out.push(
-          "{\"code\":\"W_STD_DUPLICATE\",\"package\":" +
-          drv_json_q(name) +
-          ",\"dir\":" +
-          drv_json_q(n.dir) +
-          ",\"message\":" +
-          drv_json_q(
-            "standard library package `" +
-            name +
-            "` is loaded twice: once with `std = true` and once from " +
-            n.dir +
-            "; the two copies are distinct packages and their types do not mix",
-          ) +
-          ",\"fixit\":" +
-          drv_json_q(
-            "replace the `path`/`git` dependency on " +
-            n.dir +
-            " with `" +
-            name +
-            " = { std = true }`",
-          ) +
-          "}",
-        )
+  sb.write_string("],\"message\":")
+  sb.write_string(
+    drv_json_q(
+      "package `" +
+      name +
+      "` is loaded from " +
+      sources.length().to_string() +
+      " different sources (`sources`), at least two of which end up in the dependency closure of one checked package: each copy is compiled and linked separately, growing the binary, and their types do not mix",
+    ),
+  )
+  sb.write_string(",\"fixit\":")
+  sb.write_string(
+    drv_json_q(
+      "to keep one copy, make every package that depends on `" +
+      name +
+      "` take it from the same source (the same `git` url, rev and subdir, or the same `path`); `sources` lists the ones in use now",
+    ),
+  )
+  sb.write_string("}")
+  sb.to_string()
+}
+
+///|
+/// A non-std copy of a standard library package loaded from `.../std/<name>`
+/// while `std|<name>` is in the same closure (`std_names`).
+fn drv_is_std_dup_copy(n : PkgNodeInput, std_names : Map[String, Bool]) -> Bool {
+  !drv_starts_with(n.source_id, "std|") &&
+  std_names.contains(n.declared_name) &&
+  drv_ends_with(drv_fwd_slashes(n.dir), "/std/" + n.declared_name)
+}
+
+///|
+/// Package-graph `warnings` of `pionc check`, `check --server` and `lint`
+/// (SPEC §5.1, §6). The unit is one checked root: `roots` are indices into
+/// `nodes` (the packages the command checks), `dep_lists[i]` the canonical
+/// ids of `nodes[i]`'s production dependencies and `root_extra[i]` (may be
+/// shorter than `nodes`) edges followed only from a root itself, i.e. its own
+/// `[dev-dependencies]` for `lint`: a dependency's dev-dependencies never
+/// reach the root's build. A name is reported
+/// only when the closure of one root (the root and its transitive
+/// dependencies) holds several copies of it, i.e. when the copies really meet
+/// in one build:
+/// - `W_STD_DUPLICATE` (appended to `std_out` in `nodes` order) for each
+///   `.../std/<name>` copy sharing a closure with `std|<name>`;
+/// - `W_DUPLICATE_PACKAGE` (appended to `dup_out` in byte order of the name)
+///   for each `declared_name` that one closure holds under two or more distinct
+///   `canon_id`s once its `W_STD_DUPLICATE` copies are left out; `sources`
+///   are the union over such closures of the copies'
+///   `drv_format_source_id_human` forms (`path` locators are relative to the
+///   workspace / standalone root and spell the `..` segments climbing out of
+///   it), deduplicated and sorted.
+/// Multi-source coexistence is legal (SPEC §1): these never fail the run. A
+/// graph without any name under two `canon_id`s returns before any closure;
+/// otherwise the cost is O(roots x (nodes + edges)), one walk per root.
+fn drv_pkg_graph_warnings(
+  nodes : Array[PkgNodeInput],
+  dep_lists : Array[Array[String]],
+  root_extra : Array[Array[String]],
+  roots : Array[Int],
+  std_out : Array[String],
+  dup_out : Array[String],
+) -> Unit {
+  let n = nodes.length()
+  // Fast path: names held under two or more canonical ids anywhere.
+  let seen_canon : Map[String, Bool] = Map([])
+  let first_canon : Map[String, String] = Map([])
+  let cand : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < n {
+    let nd = nodes[i]
+    if !seen_canon.contains(nd.name) {
+      seen_canon.set(nd.name, true)
+      match first_canon.get(nd.declared_name) {
+        Some(c) =>
+        if c != nd.name {
+          cand.set(nd.declared_name, true)
+        }
+        None => first_canon.set(nd.declared_name, nd.name)
       }
     }
+    i = i + 1
+  }
+  if cand.length() == 0 {
+    return
+  }
+  let idx_of : Map[String, Int] = Map([])
+  i = 0
+  while i < n {
+    if !idx_of.contains(nodes[i].name) {
+      idx_of.set(nodes[i].name, i)
+    }
+    i = i + 1
+  }
+  let std_hit : Array[Bool] = []
+  let src_hit : Array[Bool] = []
+  i = 0
+  while i < n {
+    std_hit.push(false)
+    src_hit.push(false)
+    i = i + 1
+  }
+  let dup_names : Map[String, Bool] = Map([])
+  for r in roots {
+    if r < 0 || r >= n {
+      continue
+    }
+    // Closure of root `r` over `dep_lists`.
+    let in_c : Array[Bool] = []
+    i = 0
+    while i < n {
+      in_c.push(false)
+      i = i + 1
+    }
+    let members : Array[Int] = [r]
+    in_c[r] = true
+    if r < root_extra.length() {
+      for d in root_extra[r] {
+        match idx_of.get(d) {
+          Some(j) =>
+          if !in_c[j] {
+            in_c[j] = true
+            members.push(j)
+          }
+          None => ()
+        }
+      }
+    }
+    let mut mi = 0
+    while mi < members.length() {
+      let m = members[mi]
+      if m < dep_lists.length() {
+        for d in dep_lists[m] {
+          match idx_of.get(d) {
+            Some(j) =>
+            if !in_c[j] {
+              in_c[j] = true
+              members.push(j)
+            }
+            None => ()
+          }
+        }
+      }
+      mi = mi + 1
+    }
+    let std_names : Map[String, Bool] = Map([])
+    for m in members {
+      if drv_starts_with(nodes[m].source_id, "std|") {
+        std_names.set(nodes[m].declared_name, true)
+      }
+    }
+    // Copies of each candidate name in this closure (std/ copies left out).
+    let c_first : Map[String, String] = Map([])
+    let c_multi : Map[String, Bool] = Map([])
+    for m in members {
+      let nd = nodes[m]
+      if cand.contains(nd.declared_name) {
+        if drv_is_std_dup_copy(nd, std_names) {
+          std_hit[m] = true
+        } else {
+          match c_first.get(nd.declared_name) {
+            Some(c) =>
+            if c != nd.name {
+              c_multi.set(nd.declared_name, true)
+            }
+            None => c_first.set(nd.declared_name, nd.name)
+          }
+        }
+      }
+    }
+    if c_multi.length() > 0 {
+      for m in members {
+        let nd = nodes[m]
+        if c_multi.contains(nd.declared_name) && !drv_is_std_dup_copy(nd, std_names) {
+          src_hit[m] = true
+          dup_names.set(nd.declared_name, true)
+        }
+      }
+    }
+  }
+  i = 0
+  while i < n {
+    if std_hit[i] {
+      std_out.push(drv_std_dup_warning_json(nodes[i]))
+    }
+    i = i + 1
+  }
+  if dup_names.length() == 0 {
+    return
+  }
+  let names : Array[String] = []
+  i = 0
+  while i < n {
+    let dn = nodes[i].declared_name
+    if dup_names.contains(dn) && !drv_str_arr_contains(names, dn) {
+      names.push(dn)
+    }
+    i = i + 1
+  }
+  drv_sort_strings_in_place(names)
+  for name in names {
+    let sources : Array[String] = []
+    i = 0
+    while i < n {
+      if src_hit[i] && nodes[i].declared_name == name {
+        let h = drv_format_source_id_human(nodes[i].source_id)
+        if !drv_str_arr_contains(sources, h) {
+          sources.push(h)
+        }
+      }
+      i = i + 1
+    }
+    drv_sort_strings_in_place(sources)
+    dup_out.push(drv_pkg_dup_warning_json(name, sources))
+  }
+}
+
+///|
+/// Graph warnings with every package of `nodes` as a checked root (production
+/// `dep_lists`, `root_extra` from the root only), `W_STD_DUPLICATE` first.
+fn drv_pkg_graph_warnings_all(
+  nodes : Array[PkgNodeInput],
+  dep_lists : Array[Array[String]],
+  root_extra : Array[Array[String]],
+  out : Array[String],
+) -> Unit {
+  let roots : Array[Int] = []
+  let mut i = 0
+  while i < nodes.length() {
+    roots.push(i)
+    i = i + 1
+  }
+  let dup_out : Array[String] = []
+  drv_pkg_graph_warnings(nodes, dep_lists, root_extra, roots, out, dup_out)
+  for w in dup_out {
+    out.push(w)
   }
 }
 
@@ -44059,6 +44309,11 @@ fn drv_collect_check_diags(
       coalesce_enclosing,
     )
     let ws_loads : Array[Option[DrvWsLoad]] = []
+    // Graph warnings of every group: all `W_STD_DUPLICATE` objects (group
+    // order, then package order), then all `W_DUPLICATE_PACKAGE` objects
+    // (group order, then name order), each over the selected packages.
+    let std_warnings : Array[String] = []
+    let dup_warnings : Array[String] = []
     let mut gi = 0
     while gi < groups.length() {
       let g = groups[gi]
@@ -44075,11 +44330,27 @@ fn drv_collect_check_diags(
       ) {
         Err(msg) => return Err(msg)
         Ok(ws) => {
-          drv_std_dup_warnings(ws.nodes, warnings_out)
+          let w_deps : Array[Array[String]] = []
+          let w_roots : Array[Int] = []
+          let mut wi = 0
+          while wi < ws.nodes.length() {
+            w_deps.push(ws.nodes[wi].deps)
+            if drv_check_pkg_selected(ws.nodes[wi], only_pkgs, exclude_pkgs) {
+              w_roots.push(wi)
+            }
+            wi = wi + 1
+          }
+          drv_pkg_graph_warnings(ws.nodes, w_deps, [], w_roots, std_warnings, dup_warnings)
           ws_loads.push(Some(ws))
         }
       }
       gi = gi + 1
+    }
+    for w in std_warnings {
+      warnings_out.push(w)
+    }
+    for w in dup_warnings {
+      warnings_out.push(w)
     }
     match drv_validate_test_pkg_filters(groups, ws_loads, only_pkgs, exclude_pkgs) {
       Err(msg) => return Err(msg)
@@ -44619,7 +44890,8 @@ fn drv_run_check_fix_cmd(
 struct DrvLintEval {
   has_errors : Bool
   diagnostics : Array[Diagnostic]
-  /// `W_STD_DUPLICATE` objects (`drv_std_dup_warnings`); never fail the run.
+  /// `W_STD_DUPLICATE` / `W_DUPLICATE_PACKAGE` objects
+  /// (`drv_pkg_graph_warnings`, every package a checked root); never fail the run.
   warnings : Array[String]
   /// Exact source file paths eligible for `--fix` (non-symlink regular files
   /// physically owned by a selected package or explicit standalone target).
@@ -45094,7 +45366,13 @@ fn drv_lint_eval(
         }
 
         let nodes = ws.nodes
-        drv_std_dup_warnings(nodes, lint_warnings)
+        let w_deps : Array[Array[String]] = []
+        let w_dev : Array[Array[String]] = []
+        for wn in nodes {
+          w_deps.push(wn.deps)
+          w_dev.push(wn.dev_deps)
+        }
+        drv_pkg_graph_warnings_all(nodes, w_deps, w_dev, lint_warnings)
         let all_pkg_canon_dirs : Array[String] = []
         let names : Array[String] = []
         let dep_lists : Array[Array[String]] = []
@@ -52805,6 +53083,9 @@ struct DrvServerSnapshot {
   deps : Array[String]
   root_imports : Array[ImportedPkg]
   upstream_diags : Array[Diagnostic]
+  /// Package-graph `warnings` (`drv_pkg_graph_warnings`) of the loaded graph,
+  /// echoed on every check and reload response.
+  warnings : Array[String]
   base_rels : Array[String]
   base_paths : Array[String]
   base_sources : Array[String]
@@ -52817,6 +53098,24 @@ struct DrvServerSnapshot {
   /// production `files` overlay (the `base_sources` already carry them).
   verify_enabled : Bool
   no_io_enabled : Bool
+}
+
+///|
+/// `,"warnings":[...]` of a `check --server` response, nothing when empty.
+fn drv_server_write_warnings(sb : StringBuilder, warnings : Array[String]) -> Unit {
+  if warnings.length() == 0 {
+    return
+  }
+  sb.write_string(",\"warnings\":[")
+  let mut i = 0
+  while i < warnings.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(warnings[i])
+    i = i + 1
+  }
+  sb.write_string("]")
 }
 
 ///|
@@ -52924,6 +53223,16 @@ fn drv_load_server_snapshot(
       if prep.topo_diags.length() > 0 {
         return Err("cyclic package dependency in workspace")
       }
+      let graph_warnings : Array[String] = []
+      let w_deps : Array[Array[String]] = []
+      for wn in nodes {
+        w_deps.push(wn.deps)
+      }
+      let graph_dup : Array[String] = []
+      drv_pkg_graph_warnings(nodes, w_deps, [], [root_idx], graph_warnings, graph_dup)
+      for w in graph_dup {
+        graph_warnings.push(w)
+      }
       let base_rels : Array[String] = []
       let base_paths : Array[String] = []
       let base_sources : Array[String] = []
@@ -52970,6 +53279,7 @@ fn drv_load_server_snapshot(
         deps: root_node.deps,
         root_imports: prep.root_imports,
         upstream_diags: prep.upstream_diags,
+        warnings: graph_warnings,
         base_rels: base_rels,
         base_paths: base_paths,
         base_sources: base_sources,
@@ -53040,6 +53350,7 @@ fn drv_load_server_snapshot(
         deps: [],
         root_imports: [],
         upstream_diags: [],
+        warnings: [],
         base_rels: base_rels,
         base_paths: loaded.paths,
         base_sources: loaded.sources,
@@ -53632,6 +53943,7 @@ fn drv_run_check_server_cmd(
           sb.write_string(if snap.upstream_diags.length() == 0 { "true" } else { "false" })
           sb.write_string(",\"reloaded\":true,\"diagnostics\":")
           sb.write_string(diagnostics_array_to_json(snap.upstream_diags))
+          drv_server_write_warnings(sb, snap.warnings)
           sb.write_string("}")
           if !drv_write_server_line(sb.to_string()) {
             exit_code = 1
@@ -54010,6 +54322,7 @@ fn drv_run_check_server_cmd(
     sb.write_string(if all_diags.length() == 0 { "true" } else { "false" })
     sb.write_string(",\"diagnostics\":")
     sb.write_string(diagnostics_array_to_json(all_diags))
+    drv_server_write_warnings(sb, snap.warnings)
     if include_types {
       sb.write_string(",\"types\":")
       query_types_files_json_into(
