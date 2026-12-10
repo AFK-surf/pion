@@ -60,6 +60,8 @@ def pe(machine):
     opt = 0x98
     put(b, opt, struct.pack("<H", 0x20B))
     put(b, opt + 24, struct.pack("<Q", 0x140000000))
+    put(b, opt + 48, struct.pack("<HH", 6, 0))  # subsystem version: Windows Vista+
+    put(b, opt + 68, struct.pack("<H", 3))  # IMAGE_SUBSYSTEM_WINDOWS_CUI
     put(b, opt + 108, struct.pack("<I", 16))
     put(b, opt + 112 + 8 * 1, struct.pack("<II", 0x2000, 60))
     put(b, opt + 112 + 8 * 13, struct.pack("<II", 0x2100, 64))
@@ -89,6 +91,20 @@ def pe(machine):
     return bytes(b)
 
 
+def macho_minos(minos):
+    # MH_EXECUTE | MH_PIE with LC_BUILD_VERSION (platform macos, minos X.Y).
+    major, minor = minos
+    c = struct.pack("<IIIIII", 0x32, 24, 1, (major << 16) | (minor << 8), 0, 0)
+    return struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, len(c), 0x200000, 0) + c
+
+
+def elf_shared_no_deps():
+    # ET_DYN without PT_INTERP / DT_NEEDED: a shared object, not a static executable.
+    b = bytearray(elf(62, False))
+    put(b, 16, struct.pack("<H", 3))
+    return bytes(b)
+
+
 def macho():
     cmds = bytearray()
     for cmd, name in ((0xC, b"/usr/lib/libSystem.B.dylib\0"), (0x80000018, b"/usr/lib/libfoo.1.dylib\0")):
@@ -101,6 +117,59 @@ def macho():
     return hdr + bytes(cmds)
 
 
+def macho_vers(cmds):
+    # MH_EXECUTE | MH_PIE, arm64, with the given version load commands:
+    # ("build", platform, (major, minor)) or ("min", cmd, (major, minor)).
+    c = b""
+    for kind, what, (major, minor) in cmds:
+        v = (major << 16) | (minor << 8)
+        if kind == "build":
+            c += struct.pack("<IIIIII", 0x32, 24, what, v, 0, 0)
+        else:
+            c += struct.pack("<IIII", what, 16, v, 0)
+    return struct.pack("<IiiIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, len(cmds), len(c), 0x200000, 0) + c
+
+
+def elf_no_verneed():
+    # Dynamic ELF needing libc.so.6 without .gnu.version_r (DT_VERNEED gone).
+    b = bytearray(elf(62, True))
+    put(b, 0x340 + 16 * 4, struct.pack("<QQ", 0, 0))
+    return bytes(b)
+
+
+def elf_filter():
+    # libm.so.6 named by DT_FILTER instead of DT_NEEDED: still a dependency.
+    b = bytearray(elf(62, True))
+    put(b, 0x340 + 16 * 1, struct.pack("<Q", 0x7FFFFFFF))
+    return bytes(b)
+
+
+def pe_no_imports():
+    # No import / delay-import directory (and no .idata section): no DLLs.
+    b = bytearray(pe(0x8664))
+    opt = 0x98
+    put(b, opt + 112 + 8 * 1, bytes(8))
+    put(b, opt + 112 + 8 * 13, bytes(8))
+    put(b, opt + 240 + 40, b".rdata\0\0")
+    return bytes(b)
+
+
+for name, data in (
+    ("macho_noversion", macho_vers([])),
+    ("macho_zippered", macho_vers([("build", 1, (11, 0)), ("build", 6, (14, 0))])),
+    ("macho_catalyst", macho_vers([("build", 6, (14, 0))])),
+    ("macho_ios", macho_vers([("build", 2, (14, 0))])),
+    ("macho_vmin_macos", macho_vers([("min", 0x24, (10, 13))])),
+    ("bad_macho_two_macos", macho_vers([("build", 1, (11, 0)), ("build", 1, (12, 0))])),
+    ("bad_macho_build_and_min", macho_vers([("build", 1, (11, 0)), ("min", 0x24, (10, 13))])),
+    ("elf_noverneed", elf_no_verneed()),
+    ("elf_filter", elf_filter()),
+    ("pe_noimports.exe", pe_no_imports()),
+):
+    with open(f"{out}/{name}", "wb") as f:
+        f.write(data)
+
+
 for name, data in (
     ("elf_dyn", elf(62, True)),
     ("elf_static", elf(183, False)),
@@ -108,6 +177,9 @@ for name, data in (
     ("pe_arm64.exe", pe(0xAA64)),
     ("macho", macho()),
     ("truncated", b"\x7fELF\x02\x01"),
+    ("macho_minos11", macho_minos((11, 0))),
+    ("elf_shared", elf_shared_no_deps()),
+    ("pe_nosym.exe", bytes(pe(0x8664)[:0x84 + 8]) + struct.pack("<II", 0, 0) + bytes(pe(0x8664)[0x84 + 16:])),
 ):
     with open(f"{out}/{name}", "wb") as f:
         f.write(data)

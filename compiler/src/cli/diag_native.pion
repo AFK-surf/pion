@@ -413,6 +413,255 @@ fn diag_native_norm_diff_tail(
 }
 
 ///|
+/// The functions the standard library's C glue defines (`std/<pkg>/csrc`:
+/// `.c` / `.m` / `.h`, every platform's file), as name -> packages, read
+/// from the sources next to this pionc (`drv_find_std_root`; empty without
+/// them). Executables keep no record of which object a function came from
+/// (Mach-O drops even local symbols' file names), so a C function is placed
+/// by its name: a definition is a line starting at column 0 (not `#`, a
+/// comment, a brace or whitespace), not ending in `;`, whose first `name(`
+/// is not a keyword. Names several packages define (`static` helpers such
+/// as `set_err`) are resolved by address in `diag_native_place_native`.
+fn diag_native_std_c_table(world : World) -> Map[String, Array[String]] {
+  let table : Map[String, Array[String]] = Map([])
+  let root = drv_find_std_root(world)
+  for pkg in drv_std_list_packages(world, root) {
+    let dir = drv_join_path(drv_join_path(root, pkg), "csrc")
+    for f in fs_list_dir(world, dir) {
+      if !(drv_ends_with(f, ".c") || drv_ends_with(f, ".m") || drv_ends_with(f, ".h")) {
+        continue
+      }
+      let text = match fs_read(world, drv_join_path(dir, f)) {
+        Ok(t) => t
+        Err(_) => continue
+      }
+      for line in text.split("\n") {
+        let name = diag_native_c_def_name(line)
+        if name.length() == 0 {
+          continue
+        }
+        match table.get(name) {
+          Some(ps) => if !diag_native_has(ps, pkg) { ps.push(pkg) }
+          None => table.set(name, [pkg])
+        }
+      }
+    }
+  }
+  table
+}
+
+///|
+/// The function a C source line defines (see `diag_native_std_c_table`), or
+/// `""`.
+fn diag_native_c_def_name(line0 : String) -> String {
+  let mut end = line0.length()
+  while end > 0 && (line0.code_unit_at(end - 1) == 32 || line0.code_unit_at(end - 1) == 9 || line0.code_unit_at(end - 1) == 13) {
+    end = end - 1
+  }
+  let line = slice_str(line0, 0, end)
+  if line.length() == 0 || drv_ends_with(line, ";") {
+    return ""
+  }
+  let c0 = line.code_unit_at(0)
+  // ' ', '\t', '#', '/', '*', '{', '}'
+  if c0 == 32 || c0 == 9 || c0 == 35 || c0 == 47 || c0 == 42 || c0 == 123 || c0 == 125 {
+    return ""
+  }
+  let mut i = 0
+  let n = line.length()
+  while i < n {
+    let c = line.code_unit_at(i)
+    if c == 40 {
+      // `name(`: back over spaces, then the identifier.
+      let mut e = i
+      while e > 0 && line.code_unit_at(e - 1) == 32 {
+        e = e - 1
+      }
+      let mut b = e
+      while b > 0 && diag_native_is_ident_cu(line.code_unit_at(b - 1)) {
+        b = b - 1
+      }
+      if b == e {
+        return ""
+      }
+      let name = slice_str(line, b, e)
+      if name == "if" || name == "while" || name == "for" || name == "switch" || name == "return" || name == "sizeof" {
+        return ""
+      }
+      return name
+    }
+    if c == 61 || c == 59 {
+      // `=` / `;` before any `(`: a variable.
+      return ""
+    }
+    i = i + 1
+  }
+  ""
+}
+
+///|
+fn diag_native_has(xs : Array[String], x : String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn diag_native_is_ident_cu(c : Int) -> Bool {
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+///|
+/// The C function a native symbol name stands for: compiler-made clones keep
+/// their function's name before the first `.` (`f.cold.1`, `f.part.0`,
+/// `f.constprop.0`), and an Objective-C / Clang block is
+/// `__<f>_block_invoke[_N]`.
+fn diag_native_c_base_name(name : String) -> String {
+  let mut s = name
+  let dot = drv_find_substr(s, ".", 0)
+  if dot > 0 {
+    s = slice_str(s, 0, dot)
+  }
+  if drv_starts_with(s, "__") {
+    let k = drv_find_substr(s, "_block_invoke", 0)
+    if k > 2 {
+      return slice_str(s, 2, k)
+    }
+  }
+  s
+}
+
+///|
+/// Packages (`<pkg> (native)`) of the C glue functions among `ordered`
+/// symbols (`""` for every other symbol): a name only one package defines
+/// goes to it; a name several define goes to the package of the nearest
+/// placed symbol before it (else after it) among them — a C object's
+/// functions are laid out together — and to `<std native>` when no
+/// neighbour decides.
+fn diag_native_place_native(
+  ordered : Array[DiagNativeClampedSym],
+  table : Map[String, Array[String]],
+) -> Array[String] {
+  let out : Array[String] = []
+  let cands : Array[Array[String]] = []
+  for cur in ordered {
+    let ps = if diag_native_is_pion_code(cur.name) {
+      []
+    } else {
+      match table.get(diag_native_c_base_name(cur.name)) {
+        Some(v) => v
+        None => []
+      }
+    }
+    cands.push(ps)
+    out.push(if ps.length() == 1 { ps[0] } else { "" })
+  }
+  let mut i = 0
+  while i < ordered.length() {
+    if cands[i].length() > 1 {
+      let mut pick = ""
+      let mut k = i - 1
+      while k >= 0 && pick == "" {
+        if out[k] != "" && diag_native_has(cands[i], out[k]) {
+          pick = out[k]
+        }
+        k = k - 1
+      }
+      k = i + 1
+      while k < ordered.length() && pick == "" {
+        if cands[k].length() == 1 && diag_native_has(cands[i], cands[k][0]) {
+          pick = cands[k][0]
+        }
+        k = k + 1
+      }
+      out[i] = if pick == "" { "<std native>" } else { pick }
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < out.length() {
+    if out[i] != "" && out[i] != "<std native>" {
+      out[i] = out[i] + " (native)"
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// A symbol the Pion compiler made (a package-mangled name, its runtime
+/// calls into a package's code, closures): never C glue.
+fn diag_native_is_pion_code(name : String) -> Bool {
+  let s = diag_native_strip_chunk_prefix(name)
+  if drv_starts_with(s, "pion_icp_") {
+    return true
+  }
+  if drv_starts_with(s, "pion_") {
+    let (raw_pkg, _) = dm_decode_pkg_prefix(slice_str(s, 5, s.length()))
+    return raw_pkg.length() > 0
+  }
+  false
+}
+
+///|
+/// Packages of closure symbols. A closure is `pion_clo_<h>_<n>`, where `<h>`
+/// is `qbe_fn_hash8` of the QBE symbol of the function (or closure) that
+/// defines it (`qbe_begin_fn_counters`): the defining function's own symbol
+/// is in the executable too, so hashing every symbol finds it, and the
+/// closure goes to that function's package (nested closures through their
+/// parent closure). A closure whose definer is not found (inlined away, or a
+/// hash several packages share) stays with the default (`<root>`).
+fn diag_native_closure_pkgs(ordered : Array[DiagNativeClampedSym]) -> Map[String, String] {
+  // hash8 -> package ("" when two packages share it)
+  let by_hash : Map[String, String] = Map([])
+  let clos : Array[String] = []
+  for cur in ordered {
+    let s = diag_native_strip_chunk_prefix(cur.name)
+    if drv_starts_with(s, "pion_clo_") {
+      clos.push(s)
+      continue
+    }
+    let (pkg, _) = diag_native_classify_sym(s)
+    if pkg == "<runtime>" || pkg == "<external>" || pkg == "<synthetic>" {
+      continue
+    }
+    diag_native_note_hash(by_hash, qbe_fn_hash8("$" + s), pkg)
+  }
+  let out : Map[String, String] = Map([])
+  let mut changed = true
+  while changed {
+    changed = false
+    for c in clos {
+      if out.contains(c) {
+        continue
+      }
+      let h = slice_str(c, 9, if c.length() >= 17 { 17 } else { c.length() })
+      match by_hash.get(h) {
+        Some(pkg) =>
+          if pkg.length() > 0 {
+            out.set(c, pkg)
+            diag_native_note_hash(by_hash, qbe_fn_hash8("$" + c), pkg)
+            changed = true
+          }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+///|
+fn diag_native_note_hash(by_hash : Map[String, String], h : String, pkg : String) -> Unit {
+  match by_hash.get(h) {
+    Some(p) => if p != pkg { by_hash.set(h, "") }
+    None => by_hash.set(h, pkg)
+  }
+}
+
+///|
 /// Classifies a sanitized native symbol into `(raw_pkg_bucket, is_init_consts_body)`
 /// preserving the exact raw canonical package ID from the binary (no heuristic stripping).
 fn diag_native_classify_sym(name : String) -> (String, Bool) {
@@ -891,7 +1140,10 @@ fn diag_native_find_exec_end(ranges : Array[(Int64, Int64)], addr : Int64) -> In
 }
 
 ///|
-fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
+fn diag_native_analyze(
+  bytes : Bytes,
+  std_c : Map[String, Array[String]],
+) -> Result[DiagNativeReport, String] {
   let is_pe = bytes.length() >= 2 && bytes[0].to_int() == 0x4D && bytes[1].to_int() == 0x5A
   let (st, raw_secs) = if is_pe {
     match diag_native_pe_tables(bytes) {
@@ -984,6 +1236,8 @@ fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
     i = i + 1
   }
   let ordered = diag_native_sort_clamped(clamped)
+  let native_pkg = diag_native_place_native(ordered, std_c)
+  let clo_pkg = diag_native_closure_pkgs(ordered)
 
   // Sweep-line attribution: exact aliases keep the highest-priority name (already first);
   // nested and overlapping ranges only attribute uncovered bytes so attributed <= text_bytes.
@@ -1007,7 +1261,14 @@ fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
     if eff_start < cur.end_addr {
       let sz = cur.end_addr - eff_start
       covered_end = cur.end_addr
-      let (pkg, is_init) = diag_native_classify_sym(cur.name)
+      let (pkg, is_init) = if native_pkg[i] != "" {
+        (native_pkg[i], false)
+      } else {
+        match clo_pkg.get(diag_native_strip_chunk_prefix(cur.name)) {
+          Some(p) => (p, false)
+          None => diag_native_classify_sym(cur.name)
+        }
+      }
       let ds = DiagNativeSym::{
         name: cur.name,
         pkg: pkg,
@@ -1318,6 +1579,13 @@ fn diag_native_render_json(
   sb.write_string(json_quote(rep.format))
   sb.write_string(",\"symbol_bounds\":")
   sb.write_string(json_quote(rep.symbol_bounds))
+  sb.write_string(",\"analysis\":")
+  sb.write_string(json_quote(diag_native_analysis_kind(rep)))
+  let reason = diag_native_partial_reason(rep)
+  if reason.length() > 0 {
+    sb.write_string(",\"reason\":")
+    sb.write_string(json_quote(reason))
+  }
   sb.write_string(",\"total_bytes\":")
   sb.write_string(rep.total_bytes.to_string())
   sb.write_string(",\"text_bytes\":")
@@ -1460,6 +1728,29 @@ fn diag_native_render_json(
 }
 
 ///|
+/// `"partial"` when the symbols cover less than 90% of the executable code
+/// (a stripped Mach-O keeps exported symbols only), else `"full"`.
+fn diag_native_analysis_kind(rep : DiagNativeReport) -> String {
+  if rep.text_bytes > 0L && rep.attributed_code_bytes * 10L < rep.text_bytes * 9L {
+    "partial"
+  } else {
+    "full"
+  }
+}
+
+///|
+/// Why an analysis is partial (`""` when it is full).
+fn diag_native_partial_reason(rep : DiagNativeReport) -> String {
+  if diag_native_analysis_kind(rep) != "partial" {
+    ""
+  } else if (rep.format == "pe32+" || rep.format == "pe32") && rep.attributed_code_bytes == 0L {
+    "this PE has no COFF symbol table (Zig's link step never keeps one): sections only; for per-package attribution run on the Linux / macOS build of the same program or a MinGW-linked PE"
+  } else {
+    "symbols cover less than 90% of the code (local symbols stripped: a default macOS link keeps exported names only); attribution is a lower bound"
+  }
+}
+
+///|
 fn diag_native_render_text(
   rep : DiagNativeReport,
   old : Option[DiagNativeReport],
@@ -1468,6 +1759,7 @@ fn diag_native_render_text(
   let sb = StringBuilder()
   sb.write_string("format: " + rep.format +
     "  bounds: " + rep.symbol_bounds +
+    (if diag_native_analysis_kind(rep) == "partial" { "  analysis: partial (" + diag_native_partial_reason(rep) + ")" } else { "" }) +
     "  total: " + rep.total_bytes.to_string() + " B" +
     "  text: " + rep.text_bytes.to_string() + " B" +
     "  attributed: " + rep.attributed_code_bytes.to_string() + " B" +
@@ -1590,31 +1882,31 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
       as_json = true
     } else if arg == "--diff" {
       if i + 1 >= args.length() || drv_starts_with(args[i + 1], "--") || args[i + 1] == "" {
-        return drv_cmd_fail(world, as_json, "missing value for --diff")
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "missing value for --diff")
       }
       if compare != "" {
-        return drv_cmd_fail(world, as_json, "duplicate option --diff")
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "duplicate option --diff")
       }
       i = i + 1
       compare = args[i]
     } else if drv_starts_with(arg, "--diff=") {
       if compare != "" {
-        return drv_cmd_fail(world, as_json, "duplicate option --diff")
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "duplicate option --diff")
       }
       compare = slice_str(arg, 7, arg.length())
       if compare == "" {
-        return drv_cmd_fail(world, as_json, "missing value for --diff")
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "missing value for --diff")
       }
     } else if arg == "--top" {
       if i + 1 >= args.length() || !diag_wasm_is_uint(args[i + 1]) {
-        return drv_cmd_fail(world, as_json, "--top requires a non-negative integer")
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "--top requires a non-negative integer")
       }
       i = i + 1
       top_n = diag_native_parse_nonneg(args[i])
     } else if drv_starts_with(arg, "--top=") {
       let tv = slice_str(arg, 6, arg.length())
       if !diag_wasm_is_uint(tv) {
-        return drv_cmd_fail(world, as_json, "--top requires a non-negative integer")
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "--top requires a non-negative integer")
       }
       top_n = diag_native_parse_nonneg(tv)
     } else if arg == "--max-bytes" || drv_starts_with(arg, "--max-bytes=") {
@@ -1629,22 +1921,22 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
         slice_str(arg, 12, arg.length())
       }
       if !diag_wasm_is_uint(mv) {
-        return drv_cmd_fail(world, as_json, "--max-bytes requires a non-negative integer")
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "--max-bytes requires a non-negative integer")
       }
       max_bytes = drv_parse_nonneg_int64(mv, 0L)
     } else if drv_starts_with(arg, "-") || file != "" {
-      return drv_cmd_fail(world, as_json, "unexpected argument " + arg)
+      return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", "unexpected argument " + arg)
     } else {
       file = arg
     }
     i = i + 1
   }
   if file == "" {
-    return drv_cmd_fail(world, as_json, usage)
+    return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_USAGE", usage)
   }
   let cur_bytes = match fs_read_bytes(world, file) {
     Ok(b) => b
-    Err(e) => return drv_cmd_fail(world, as_json, file + ": " + e)
+    Err(e) => return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_FORMAT", file + ": " + e)
   }
   let total = cur_bytes.length().to_int64()
   let over = max_bytes >= 0L && total > max_bytes
@@ -1654,20 +1946,21 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
     total.to_string() +
     " bytes, over --max-bytes " +
     max_bytes.to_string()
-  let rep = match diag_native_analyze(cur_bytes) {
+  let std_c = diag_native_std_c_table(world)
+  let rep = match diag_native_analyze(cur_bytes, std_c) {
     Ok(r) => r
     Err(e) => {
       if max_bytes < 0L {
-        return drv_cmd_fail(world, as_json, file + ": " + e)
+        return diag_native_fail_analysis(world, as_json, file, cur_bytes, e)
       }
       // Only an executable the format reader accepts (`diag deps`' checks)
       // may pass the size gate without symbols; anything else is an error.
       match dd_parse(cur_bytes) {
         Ok(_) => ()
-        Err(fe) => return drv_cmd_fail(world, as_json, file + ": not an executable this command reads: " + fe)
+        Err(fe) => return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_FORMAT", file + ": not an executable this command reads: " + fe)
       }
       if compare != "" {
-        return drv_cmd_fail(world, as_json, file + ": --diff needs symbol analysis, which is unavailable: " + e)
+        return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_NO_SYMBOLS", file + ": --diff needs symbol analysis, which is unavailable: " + e)
       }
       // The size gate needs no symbols: stripped executables still get it.
       if as_json {
@@ -1701,11 +1994,11 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
   } else {
     let ob = match fs_read_bytes(world, compare) {
       Ok(b) => b
-      Err(e) => return drv_cmd_fail(world, as_json, compare + ": " + e)
+      Err(e) => return drv_cmd_fail_code(world, as_json, "E_DIAG_NATIVE_FORMAT", compare + ": " + e)
     }
-    match diag_native_analyze(ob) {
+    match diag_native_analyze(ob, std_c) {
       Ok(r) => Some(r)
-      Err(e) => return drv_cmd_fail(world, as_json, compare + ": " + e)
+      Err(e) => return diag_native_fail_analysis(world, as_json, compare, ob, e)
     }
   }
   if as_json {
@@ -1736,4 +2029,16 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
   } else {
     0
   }
+}
+
+///|
+/// A failed analysis with a stable code: `E_DIAG_NATIVE_NO_SYMBOLS` for an
+/// executable `diag deps` reads (stripped, or a PE without a COFF symbol
+/// table), `E_DIAG_NATIVE_FORMAT` for anything else.
+fn diag_native_fail_analysis(world : World, as_json : Bool, file : String, b : Bytes, e : String) -> Int {
+  let code = match dd_parse(b) {
+    Ok(_) => "E_DIAG_NATIVE_NO_SYMBOLS"
+    Err(_) => "E_DIAG_NATIVE_FORMAT"
+  }
+  drv_cmd_fail_code(world, as_json, code, file + ": " + e)
 }

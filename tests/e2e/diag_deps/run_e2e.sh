@@ -58,6 +58,50 @@ done
 deps_case 0 'd["format"] == "macho64" and d["machine"] == "arm64" and d["needed"] == ["/usr/lib/libSystem.B.dylib", "/usr/lib/libfoo.1.dylib"]' "$TMP_DIR/macho"
 deps_case 1 '[(v["kind"], v["subject"]) for v in d["violations"]] == [("not_allowed", "/usr/lib/libfoo.1.dylib")]' "$TMP_DIR/macho" --allow-system
 deps_case 0 'd["ok"]' "$TMP_DIR/macho" --allow-system --allow libfoo.1.dylib
+# kind, sorted glibc versions, minimum OS versions, the --max-macos gate.
+deps_case 0 'd["kind"] == "exe" and d["glibc_versions"] == ["GLIBC_2.3.4", "GLIBC_2.17", "GLIBC_2.28", "GLIBC_PRIVATE"] and d["min_os"] is None' "$E"
+deps_case 1 'd["kind"] == "shared" and not d["static"] and [v["kind"] for v in d["violations"]] == ["not_static"]' "$TMP_DIR/elf_shared" --static
+deps_case 0 'd["kind"] == "pie" and d["platform"] == "macos" and d["min_os"] == "11.0"' "$TMP_DIR/macho_minos11" --max-macos 11.0
+deps_case 1 '[(v["kind"], v["subject"]) for v in d["violations"]] == [("macos_too_new", "minos 11.0")]' "$TMP_DIR/macho_minos11" --max-macos 10.15
+deps_case 0 'd["kind"] == "exe" and d["platform"] == "console" and d["min_os"] == "6.0"' "$TMP_DIR/pe_x64.exe"
+# Every gate where its field cannot be read (SPEC.md §6.1): an unparsable
+# file is E_DIAG_DEPS_FORMAT, a format that does not record the field
+# rejects (`not_applicable`), a recorded-but-missing field rejects as
+# unknown; only a field the format records as empty passes.
+#   gate             ELF                     Mach-O                         PE
+#   --allow(-system) needed (static: [])     dylibs (none: [])              imports (no directory: [])
+#   --max-glibc      GLIBC_* (none: pass)    not_applicable                 not_applicable
+#   --max-macos      not_applicable          macos minos; none / only iOS   not_applicable
+#                                            / Catalyst: minos unknown
+#   --static         static ELF executable   not_static                     not_static
+V='[(v["kind"], v["subject"]) for v in d["violations"]]'
+for g in "--allow x" --allow-system "--max-glibc 2.17" "--max-macos 11.0" --static; do
+  # shellcheck disable=SC2086
+  deps_case 1 'd["code"] == "E_DIAG_DEPS_FORMAT"' "$TMP_DIR/truncated" $g
+done
+deps_case 0 'd["needed"] == [] and d["ok"]' "$TMP_DIR/elf_static" --allow x --allow-system
+deps_case 1 "d['needed'] == ['libc.so.6', 'libm.so.6'] and $V == [('not_allowed', 'libm.so.6')]" "$TMP_DIR/elf_filter" --allow libc.so.6
+deps_case 0 'd["needed"] == [] and d["ok"]' "$TMP_DIR/macho_noversion" --allow x --allow-system
+deps_case 0 'd["needed"] == [] and d["ok"]' "$TMP_DIR/pe_noimports.exe" --allow x --allow-system
+deps_case 0 'd["glibc_versions"] == [] and d["needed"] == ["libc.so.6", "libm.so.6"] and d["ok"]' "$TMP_DIR/elf_noverneed" --max-glibc 2.17
+deps_case 0 'd["ok"]' "$TMP_DIR/elf_static" --max-glibc 2.17
+deps_case 1 "$V == [('not_applicable', '--max-glibc')]" "$TMP_DIR/macho_minos11" --max-glibc 2.17
+deps_case 1 "$V == [('not_applicable', '--max-glibc')]" "$TMP_DIR/pe_x64.exe" --max-glibc 2.17
+deps_case 1 "$V == [('not_applicable', '--max-macos')]" "$E" --max-macos 10.15
+deps_case 1 "$V == [('not_applicable', '--max-macos')]" "$TMP_DIR/pe_x64.exe" --max-macos 10.15
+deps_case 0 'd["platform"] == "macos" and d["min_os"] == "10.13"' "$TMP_DIR/macho_vmin_macos" --max-macos 10.13
+deps_case 1 "$V == [('macos_too_new', 'minos 10.13')]" "$TMP_DIR/macho_vmin_macos" --max-macos 10.12
+# Zippered (macOS + Mac Catalyst): both listed, the macOS one gated.
+deps_case 0 'd["platform"] == "macos" and d["min_os"] == "11.0" and d["platforms"] == [{"platform": "macos", "min_os": "11.0"}, {"platform": "maccatalyst", "min_os": "14.0"}]' "$TMP_DIR/macho_zippered" --max-macos 11.0
+deps_case 1 "$V == [('macos_too_new', 'minos 11.0')]" "$TMP_DIR/macho_zippered" --max-macos 10.15
+for f in macho_catalyst macho_ios macho_noversion macho; do
+  deps_case 1 "$V == [('macos_too_new', 'minos unknown')]" "$TMP_DIR/$f" --max-macos 99.0
+done
+# (subject: the path as pionc prints it, a Windows path under MSYS2)
+deps_case 1 "[v['kind'] for v in d['violations']] == ['not_static'] and d['violations'][0]['subject'].endswith('macho_minos11')" "$TMP_DIR/macho_minos11" --static
+for f in bad_macho_two_macos bad_macho_build_and_min; do
+  deps_case 1 'd["code"] == "E_DIAG_DEPS_FORMAT"' "$TMP_DIR/$f"
+done
 set +e
 out="$("$PIONC" diag deps --json "$TMP_DIR/truncated")"
 rc=$?
@@ -113,6 +157,21 @@ assert d["ok"] and d["format"] == "pe32+" and d["symbol_bounds"] == "next_symbol
 assert d["text_bytes"] == 256 and d["attributed_code_bytes"] == 256, d
 assert [(s["name"], s["bytes"]) for s in d["top_symbols"]] == [("aux_fn", 128), ("helper_function_long_name", 64), ("main", 64)], d
 ' || fail "native-size PE: $NS"
+printf '%s' "$NS" | grep -q '"analysis":"full"' || fail "native-size PE analysis kind: $NS"
+# A PE without a COFF symbol table (every Zig link): sections only, partial, with the reason.
+NS2="$("$PIONC" diag native-size --json "$TMP_DIR/pe_nosym.exe")" || fail "native-size PE without symbols: $NS2"
+printf '%s' "$NS2" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and d["analysis"] == "partial" and "COFF symbol table" in d["reason"] and d["packages"] == [] and d["text_bytes"] == 256, d
+' || fail "native-size PE without symbols: $NS2"
+# Failures carry a stable code: an unreadable file vs an executable without symbols.
+OUT="$("$PIONC" diag native-size --json "$TMP_DIR/not_a_binary.txt" 2>&1 || true)"
+printf '%s' "$OUT" | grep -q '"code":"E_DIAG_NATIVE_FORMAT"' || fail "native-size non-binary code: $OUT"
+OUT="$("$PIONC" diag native-size --json "$TMP_DIR/elf_static" 2>&1 || true)"
+printf '%s' "$OUT" | grep -q '"code":"E_DIAG_NATIVE_NO_SYMBOLS"' || fail "native-size stripped code: $OUT"
+OUT="$("$PIONC" diag native-size --json --top x "$TMP_DIR/pe_x64.exe" 2>&1 || true)"
+printf '%s' "$OUT" | grep -q '"code":"E_DIAG_NATIVE_USAGE"' || fail "native-size usage code: $OUT"
 echo "[PASS] diag native-size reads PE32+ sections and COFF symbols"
 
 # Size budget (`--max-bytes`), with and without a symbol table.
@@ -154,4 +213,72 @@ case "$(printf '%s' "$HOST_JSON" | python3 -c 'import json,sys; print(json.load(
   pe32+) "$PIONC" diag native-size --json "$BIN" >/dev/null || fail "native-size on a MinGW PE build" ;;
 esac
 echo "[PASS] host executable: $(printf '%s' "$HOST_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["format"], d["machine"], ",".join(d["needed"]), d["glibc_max"] or "")')"
+
+# native-size places the standard library's C glue (std/<pkg>/csrc) under
+# `<pkg> (native)`, never `<runtime>` / `<root>` / `<external>` (Linux and
+# macOS hosts: std/fetch's TLS builds there without extra libraries).
+case "$(uname -s)" in
+  Linux|Darwin)
+    ROOT_DIR="$(CDPATH= cd -- "$HERE/../../.." && pwd)"
+    mkdir -p "$TMP_DIR/glue"
+    printf '[package]\nname = "glue"\nversion = "0.1.0"\n\n[dependencies]\nproc = { path = "%s/std/proc" }\nfetch = { path = "%s/std/fetch" }\n' "$ROOT_DIR" "$ROOT_DIR" > "$TMP_DIR/glue/pion.toml"
+    cat > "$TMP_DIR/glue/main.pion" <<'PIONEOF'
+import "proc"
+import "fetch"
+
+fn main(w : World) -> Unit {
+  let args = world_args(w)
+  // A closure of the program's own package.
+  let picks : Array[(Int) -> String] = [fn(i : Int) -> String { args[i % args.length()] }]
+  if args.length() > 2 {
+    io_println(w, picks[0](7))
+    match fetch::get(w, args[1]) {
+      Ok(r) => io_println(w, r.status.to_string())
+      Err(e) => io_println(w, e.to_string())
+    }
+    match proc::child_spawn(w, [args[2]], proc::spawn_options()) {
+      Ok(_) => io_println(w, "spawned")
+      Err(_) => io_println(w, "spawn failed")
+    }
+  }
+}
+PIONEOF
+    "$PIONC" build --release -o "$TMP_DIR/glue/glue" "$TMP_DIR/glue" || fail "std glue app build"
+    "$PIONC" diag native-size --json --top 100000 "$TMP_DIR/glue/glue" > "$TMP_DIR/glue/ns.json" || fail "native-size of the std glue app"
+    python3 - "$TMP_DIR/glue/ns.json" "$ROOT_DIR/std" <<'PYEOF' || fail "std C glue attribution"
+import json, os, re, sys
+d = json.load(open(sys.argv[1]))
+# Every function name std/<pkg>/csrc defines (column-0 definitions).
+names = {}
+for pkg in os.listdir(sys.argv[2]):
+    cdir = os.path.join(sys.argv[2], pkg, "csrc")
+    if not os.path.isdir(cdir):
+        continue
+    for f in os.listdir(cdir):
+        if f.endswith((".c", ".m", ".h")):
+            for line in open(os.path.join(cdir, f), errors="replace"):
+                line = line.rstrip()
+                if line and line[0] not in " \t#/*{}" and not line.endswith(";"):
+                    m = re.match(r"[^(=;]*?([A-Za-z_][A-Za-z0-9_]*) *\(", line)
+                    if m and m.group(1) not in ("if", "while", "for", "switch", "return", "sizeof"):
+                        names.setdefault(m.group(1), set()).add(pkg)
+def base(n):
+    n = n.split(".")[0]
+    m = re.match(r"__(.+?)_block_invoke", n)
+    return m.group(1) if m else n
+bad = [(s["pkg"], s["name"]) for s in d["top_symbols"]
+       if s["pkg"] in ("<runtime>", "<root>", "<external>") and base(s["name"]) in names]
+assert not bad, "std C glue outside its package: %s" % bad[:10]
+pk = {p["pkg"]: p["code_bytes"] for p in d["packages"]}
+# Closures go to the package of the function that defines them.
+clo = [(s["pkg"], s["name"]) for s in d["top_symbols"] if "pion_clo_" in s["name"]]
+assert clo and not [c for c in clo if c[0].startswith("<")], "closures without their package: %s" % clo
+assert any(p.startswith("fetch__") for p, _ in clo) and any(p == "glue" for p, _ in clo), clo
+# (std/ioerr's C helpers are static inline: GCC may inline every copy.)
+for want in ("proc (native)", "dial (native)", "tls (native)"):
+    assert pk.get(want, 0) > 0, (want, pk)
+print("[PASS] native-size: closures by defining package (%d), std C glue " % len(clo) + ", ".join("%s %d B" % (k, v) for k, v in sorted(pk.items()) if k.endswith("(native)")))
+PYEOF
+    ;;
+esac
 echo "[SUMMARY] diag_deps: all sections PASS"

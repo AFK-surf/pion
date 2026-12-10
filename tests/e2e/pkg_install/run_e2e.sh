@@ -1,0 +1,388 @@
+#!/bin/sh
+# E2E: `pionc install` (SPEC.md §6.1) from a local path, a git URL (tag +
+# subdir, with a git dependency of its own) and a local registry; installed
+# executables run, reinstalling is idempotent (unchanged bytes are not
+# rewritten), --offline reinstalls from the cached rev, --locked follows the
+# package's own pion.lock, the shared git checkout is never written, and bad
+# arguments fail with stable codes. On Windows (MSYS2) the local-path source
+# and the git-free error cases run; git `file://` sources are POSIX-only here.
+set -eu
+
+PIONC="${1:?usage: run_e2e.sh <pionc>}"
+case "$PIONC" in
+  /*) ;;
+  *) PIONC="$(cd "$(dirname "$PIONC")" && pwd)/$(basename "$PIONC")" ;;
+esac
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pion_install.XXXXXX")"
+trap 'chmod -R u+w "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
+export PION_CACHE_DIR="$TMP_DIR/cas"
+export PION_GIT_CACHE_DIR="$TMP_DIR/git_cache"
+export PION_REGISTRY=off
+unset PION_INSTALL_ROOT || true
+mkdir -p "$PION_CACHE_DIR"
+GIT="git -c user.email=e2e@example.com -c user.name=e2e -c init.defaultBranch=main -c commit.gpgsign=false -c tag.gpgsign=false"
+EXE=""
+case "$("$PIONC" --version --json)" in *_win*) EXE=".exe" ;; esac
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+url_of() {
+  case "$1" in
+    /*) echo "file://$1" ;;
+    *) echo "file:///$1" ;;
+  esac
+}
+
+if [ -z "$EXE" ]; then
+# A library and a tool that depends on it through git, in one repository.
+REPO="$TMP_DIR/repo"
+mkdir -p "$REPO/libs/greet" "$REPO/tools/hello"
+cat > "$REPO/libs/greet/pion.toml" <<'EOF'
+[package]
+name = "greet"
+version = "1.0.0"
+EOF
+printf 'pub fn greet(n : String) -> String {\n  "hello " + n\n}\n' > "$REPO/libs/greet/lib.pion"
+(cd "$REPO" && $GIT init -q && $GIT add -A && $GIT commit -q -m lib && $GIT tag v1)
+REPO_URL="$(url_of "$REPO")"
+cat > "$REPO/tools/hello/pion.toml" <<EOF
+[package]
+name = "hello_tool"
+version = "0.2.0"
+
+[dependencies]
+greet = { git = "$REPO_URL", tag = "v1", subdir = "libs/greet" }
+EOF
+printf 'import "greet"\n\nfn main(w : World) -> Unit {\n  io_println(w, greet::greet("install"))\n}\n' > "$REPO/tools/hello/main.pion"
+(cd "$REPO" && $GIT add -A && $GIT commit -q -m tool && $GIT tag v2)
+else
+  REPO_URL="https://example.invalid/pion-e2e.git"
+fi
+
+# 1. Local path, default prefix from PION_INSTALL_ROOT, idempotent.
+LOCAL="$TMP_DIR/local_tool"
+mkdir -p "$LOCAL"
+printf '[package]\nname = "local_tool"\nversion = "0.1.0"\n' > "$LOCAL/pion.toml"
+printf 'fn main(w : World) -> Unit {\n  io_println(w, "local ok")\n}\n' > "$LOCAL/main.pion"
+PFX="$TMP_DIR/prefix"
+# Environment variables reach a native Windows pionc unconverted.
+PFX_ENV="$PFX"
+[ -z "$EXE" ] || PFX_ENV="$(cygpath -m "$PFX")"
+J1="$(PION_INSTALL_ROOT="$PFX_ENV" "$PIONC" install --json "$LOCAL")" || fail "path install: $J1"
+printf '%s' "$J1" | python3 -c '
+import json, os, sys
+d = json.load(sys.stdin)
+assert d["ok"] and d["action"] == "install" and d["package"] == "local_tool" and d["version"] == "0.1.0", d
+assert d["source"] == "path" and d["rev"] == "" and d["changed"] is True and d["bytes"] > 0, d
+p = d["path"].replace("\\", "/")
+assert os.path.isabs(d["path"]) and p.endswith("/prefix/bin/local_tool" + sys.argv[1]), d
+' "$EXE" || fail "path install json: $J1"
+[ -f "$PFX/bin/local_tool$EXE" ] || fail "no $PFX/bin/local_tool$EXE"
+[ "$("$PFX/bin/local_tool$EXE" | tr -d '\r')" = "local ok" ] || fail "installed path tool output"
+PION_INSTALL_ROOT="$PFX_ENV" "$PIONC" install --json "$LOCAL" >/dev/null
+J3="$("$PIONC" install --root "$PFX" --json "$LOCAL")"
+printf '%s' "$J3" | grep -q '"changed":false' || fail "third install of an unchanged path rewrote the binary: $J3"
+ls -a "$PFX/bin" | grep -q '^\.pion-install-' && fail "stage directory left behind"
+# --opt=value, --help, and an inherited PION_TARGET (always installs for the host).
+"$PIONC" install --root="$PFX" --bin=local_eq --json "$LOCAL" | grep -q '"ok":true' || fail "--root= / --bin= forms"
+[ -f "$PFX/bin/local_eq$EXE" ] || fail "--bin=local_eq was not honoured"
+"$PIONC" install --help | grep -q '^usage: pionc install' || fail "--help"
+"$PIONC" install -h --json | grep -q '"usage":"usage: pionc install' || fail "-h --json"
+HOST_T="$("$PIONC" --version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["target"])')"
+case "$HOST_T" in amd64_sysv) OTHER_T=arm64 ;; *) OTHER_T=amd64_sysv ;; esac
+PION_TARGET="$OTHER_T" "$PIONC" install --root "$PFX" --bin local_envt "$LOCAL" >/dev/null || fail "install with PION_TARGET=$OTHER_T in the environment"
+[ "$("$PFX/bin/local_envt$EXE" | tr -d '\r')" = "local ok" ] || fail "PION_TARGET=$OTHER_T leaked into the installed executable"
+echo "[PASS] install from a local path (idempotent, --opt=value, --help, host target under PION_TARGET)"
+
+if [ -z "$EXE" ]; then
+# 2. Git URL + tag + subdir; the tool's own git dependency resolves too.
+J4="$("$PIONC" install --root "$PFX" --json "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "git install: $J4"
+printf '%s' "$J4" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and d["package"] == "hello_tool" and d["version"] == "0.2.0" and d["source"] == "git", d
+assert len(d["rev"]) == 40, d
+' || fail "git install json: $J4"
+[ "$("$PFX/bin/hello_tool$EXE")" = "hello install" ] || fail "installed git tool output"
+"$PIONC" install --root "$PFX" "$REPO_URL" --tag v2 --subdir tools/hello >/dev/null
+J5="$("$PIONC" install --root "$PFX" --json --offline "$REPO_URL" --tag v2 --subdir tools/hello)" || fail "offline git reinstall: $J5"
+printf '%s' "$J5" | grep -q '"changed":false' || fail "offline reinstall rewrote the binary: $J5"
+if find "$PION_GIT_CACHE_DIR" -name pion.lock | grep -q .; then
+  fail "install wrote pion.lock into the shared git checkout"
+fi
+# --locked: the tool has no committed pion.lock, so its git dependency is unlocked.
+if "$PIONC" install --root "$PFX" --locked "$REPO_URL" --tag v2 --subdir tools/hello 2>"$TMP_DIR/locked.err"; then
+  fail "--locked install without the package's pion.lock succeeded"
+fi
+grep -q 'E_INSTALL_BUILD' "$TMP_DIR/locked.err" || fail "--locked: $(cat "$TMP_DIR/locked.err")"
+grep -q 'not locked in pion.lock' "$TMP_DIR/locked.err" || fail "--locked cause: $(cat "$TMP_DIR/locked.err")"
+# Failures after the checkout copy leave no copy behind.
+err_out="$("$PIONC" install --root "$PFX" --bin ../evil --json "$REPO_URL" --tag v2 --subdir tools/hello 2>/dev/null || true)"
+printf '%s' "$err_out" | grep -q '"code":"E_INSTALL_USAGE"' || fail "--bin ../evil: $err_out"
+if ls -d "$PION_CACHE_DIR"/install/src-* 2>/dev/null | grep -v '\.\(flock\|pion\.lock\)$' | grep -q .; then
+  fail "failed install left its checkout copy: $(ls "$PION_CACHE_DIR/install")"
+fi
+# Symbolic links in a source tree are never followed out of it.
+LREPO="$TMP_DIR/linkrepo"
+OUTSIDE="$TMP_DIR/outside"
+mkdir -p "$LREPO" "$OUTSIDE"
+printf 'fn main(w : World) -> Unit {\n  io_println(w, "outside the checkout")\n}\n' > "$OUTSIDE/main.pion"
+printf '[package]\nname = "linked_tool"\nversion = "0.1.0"\n' > "$LREPO/pion.toml"
+ln -s "$OUTSIDE/main.pion" "$LREPO/main.pion"
+(cd "$LREPO" && $GIT init -q && $GIT add -A && $GIT commit -q -m l)
+if "$PIONC" install --root "$PFX" "$(url_of "$LREPO")" >/dev/null 2>&1; then
+  fail "install followed a symlink out of the checkout"
+fi
+[ ! -e "$PFX/bin/linked_tool" ] || fail "symlinked source produced an executable"
+echo "[PASS] install from a git URL (tag + subdir, offline reinstall, --locked, cleanup, no symlink following)"
+
+# 3. Registry package name (local registry), --bin rename.
+REG="$TMP_DIR/registry"
+mkdir -p "$REG/index"
+cat > "$REG/index/hello_tool.toml" <<EOF
+name = "hello_tool"
+version = "0.2.0"
+git = "$REPO_URL"
+tag = "v2"
+subdir = "tools/hello"
+EOF
+(cd "$REG" && $GIT init -q && $GIT add -A && $GIT commit -q -m reg)
+J6="$("$PIONC" install --root "$PFX" --registry "$REG" --bin hi --json hello_tool)" || fail "registry install: $J6"
+printf '%s' "$J6" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["ok"] and d["package"] == "hello_tool" and d["source"] == "registry" and len(d["rev"]) == 40, d
+assert d["path"].replace("\\", "/").endswith("/bin/hi" + ("" if not d["path"].endswith(".exe") else ".exe")), d
+' || fail "registry install json: $J6"
+[ "$("$PFX/bin/hi$EXE")" = "hello install" ] || fail "installed registry tool output"
+"$PIONC" install --root "$PFX" --registry "$REG" --bin hi --offline hello_tool >/dev/null || fail "offline registry reinstall"
+echo "[PASS] install from a registry name (--bin, --offline)"
+else
+  echo "[SKIP] git / registry sources (file:// git URLs are exercised on POSIX hosts)"
+fi
+
+# 4. Source classification (one decision point, table-driven): which kind a
+# source is shows in the error it reaches without network or a build.
+# GIT_ALLOW_PROTOCOL=file makes every non-file git URL fail at once.
+cls_case() {
+  want="$1"
+  shift
+  out="$(GIT_ALLOW_PROTOCOL=file "$PIONC" install --json --root "$PFX" "$@" 2>/dev/null || true)"
+  case "$want" in
+    usage) printf '%s' "$out" | grep -q '"code":"E_INSTALL_USAGE"' ;;
+    path) printf '%s' "$out" | grep -q '"code":"E_INSTALL_SOURCE","error":"no such path' ;;
+    git) printf '%s' "$out" | grep -q '"code":"E_INSTALL_SOURCE"' && ! printf '%s' "$out" | grep -q 'no such path\|registry' ;;
+    registry) printf '%s' "$out" | grep -q '"code":"E_REGISTRY_DISABLED"' ;;
+  esac || fail "install $* -> $out (want $want)"
+}
+cls_case usage --path "$LOCAL" --git "$REPO_URL"
+cls_case usage --path "$LOCAL" --git "$REPO_URL" --tag v1
+cls_case usage --git "$REPO_URL" "$LOCAL"
+cls_case usage --path "$LOCAL" "$LOCAL"
+cls_case usage --path "$LOCAL" --subdir x
+cls_case usage --tag v1 some_tool
+cls_case usage --registry "$TMP_DIR/reg" "$LOCAL"
+cls_case usage --registry "$TMP_DIR/reg" "$REPO_URL"
+cls_case usage 'bad name!'
+cls_case path ./does_not_exist
+cls_case path ../does_not_exist
+cls_case path "$TMP_DIR/does_not_exist"
+cls_case git alice@git.example.invalid:org/repo
+cls_case git https://git.example.invalid/org/repo
+cls_case git does_not_exist.git
+cls_case registry some_tool
+# Given-or-not is decided by presence, never by an empty value; no option twice.
+cls_case usage --git ""
+cls_case usage --path ""
+cls_case usage --path= "$LOCAL"
+cls_case usage ""
+cls_case usage --tag v1 --tag v2 "$REPO_URL"
+cls_case usage --root "$PFX" "$LOCAL"
+echo "[PASS] install source classification table"
+
+if [ -z "$EXE" ]; then
+# 5. Lock semantics = `pionc build`'s, on a cold cache: {committed pion.lock,
+# none} x {single package, workspace member} x {--locked, --offline, neither},
+# then a warm --offline reinstall of each. `--locked` governs only the
+# package's own pion.lock (where `pionc build` keeps it: the workspace root
+# for a member); the install's own source lookup is never "locked".
+mk_lock_repo() {
+  # mk_lock_repo <dir> <single|ws> <lock|nolock>
+  r="$1"
+  mkdir -p "$r"
+  if [ "$2" = ws ]; then
+    printf '[workspace]\nmembers = ["tools/app"]\n' > "$r/pion.toml"
+    app="$r/tools/app"
+  else
+    app="$r"
+  fi
+  mkdir -p "$app"
+  cat > "$app/pion.toml" <<EOF2
+[package]
+name = "lk_$2_$3"
+version = "0.1.0"
+
+[dependencies]
+greet = { git = "$REPO_URL", tag = "v1", subdir = "libs/greet" }
+EOF2
+  printf 'import "greet"\n\nfn main(w : World) -> Unit {\n  io_println(w, greet::greet("lock"))\n}\n' > "$app/main.pion"
+  if [ "$3" = lock ]; then
+    "$PIONC" build -o "$TMP_DIR/lk_tmp_bin" "$app" >/dev/null 2>&1 || fail "pre-build for the committed lock of $r"
+    rm -f "$TMP_DIR/lk_tmp_bin" "$TMP_DIR/lk_tmp_bin.exe"
+    [ -f "$r/pion.lock" ] || fail "no pion.lock at $r after build"
+  fi
+  (cd "$r" && $GIT init -q && $GIT add -A && $GIT commit -q -m lk && $GIT tag t1)
+}
+for shape in single ws; do
+  for lk in lock nolock; do
+    R="$TMP_DIR/lk_${shape}_$lk"
+    mk_lock_repo "$R" "$shape" "$lk"
+    SUB=""
+    [ "$shape" = single ] || SUB="--subdir tools/app"
+    for flag in none --locked --offline; do
+      CAS="$TMP_DIR/lk_cas_${shape}_${lk}_$flag"
+      FL=""
+      [ "$flag" = none ] || FL="$flag"
+      set +e
+      # shellcheck disable=SC2086
+      OUT="$(PION_CACHE_DIR="$CAS" PION_GIT_CACHE_DIR="$CAS/git" "$PIONC" install --json --root "$TMP_DIR/lk_pfx" $FL "$(url_of "$R")" --tag t1 $SUB 2>"$TMP_DIR/lk.err")"
+      RC=$?
+      set -e
+      case "$flag:$lk" in
+        none:*|--locked:lock) WANT=ok ;;
+        --locked:nolock) WANT=E_INSTALL_BUILD ;;
+        --offline:*) WANT=E_INSTALL_SOURCE ;;
+      esac
+      if [ "$WANT" = ok ]; then
+        [ "$RC" = 0 ] || fail "cold install $shape/$lk/$flag: $OUT $(cat "$TMP_DIR/lk.err")"
+      else
+        [ "$RC" = 1 ] && printf '%s' "$OUT" | grep -q "\"code\":\"$WANT\"" || fail "cold install $shape/$lk/$flag: rc=$RC $OUT (want $WANT) $(cat "$TMP_DIR/lk.err")"
+        printf '%s' "$OUT" | grep -q 'install_target' && fail "internal name leaked: $OUT"
+      fi
+    done
+    # Warm --offline reinstall (in the cache of the plain install above).
+    CAS="$TMP_DIR/lk_cas_${shape}_${lk}_none"
+    # shellcheck disable=SC2086
+    OUT="$(PION_CACHE_DIR="$CAS" PION_GIT_CACHE_DIR="$CAS/git" "$PIONC" install --json --root "$TMP_DIR/lk_pfx" --offline "$(url_of "$R")" --tag t1 $SUB 2>&1)" ||
+      fail "warm --offline reinstall $shape/$lk: $OUT"
+    [ "$("$TMP_DIR/lk_pfx/bin/lk_${shape}_$lk")" = "hello lock" ] || fail "installed lk_${shape}_$lk output"
+  done
+done
+echo "[PASS] install lock matrix (cold: committed lock / none x single / workspace member x --locked / --offline / neither; warm --offline)"
+fi
+
+if [ -z "$EXE" ]; then
+# 6. When the source is resolved again: online, always against the remote
+# (a branch / the default branch follows new commits; a tag is immutable
+# like a git dependency's, --rev exact); --offline reinstalls what the install lock
+# recorded; --locked never changes this (it is about the package's own
+# pion.lock). One check per cell of source kind x online / offline x --locked.
+TR="$TMP_DIR/track"
+mkdir -p "$TR"
+printf '[package]\nname = "track_tool"\nversion = "0.1.0"\n' > "$TR/pion.toml"
+put_ver() {
+  printf 'fn main(w : World) -> Unit {\n  io_println(w, "%s")\n}\n' "$1" > "$TR/main.pion"
+  (cd "$TR" && $GIT add -A && $GIT commit -q -m "$1")
+}
+(cd "$TR" && $GIT init -q)
+put_ver v1
+(cd "$TR" && $GIT tag t1)
+V1="$(cd "$TR" && git rev-parse HEAD)"
+TR_URL="$(url_of "$TR")"
+TPFX="$TMP_DIR/track_pfx"
+track() {
+  # track <want-output> <want-changed:true|false|any> <args...>
+  want="$1"
+  wch="$2"
+  shift 2
+  out="$("$PIONC" install --json --root "$TPFX" --bin track_tool "$@" "$TR_URL" 2>"$TMP_DIR/track.err")" ||
+    fail "install $* -> $out $(cat "$TMP_DIR/track.err")"
+  got="$("$TPFX/bin/track_tool")"
+  [ "$got" = "$want" ] || fail "install $*: runs '$got', want '$want' ($out)"
+  case "$wch" in
+    any) ;;
+    *) printf '%s' "$out" | grep -q "\"changed\":$wch" || fail "install $*: want changed $wch: $out" ;;
+  esac
+}
+for LK in "" --locked; do
+  # A fresh install lock per round: distinct --subdir-free sources share
+  # one lock key per ref, so each round starts from the same remote state.
+  rm -rf "$PION_CACHE_DIR/install"
+  # Each round starts from its own git cache too.
+  SAVED_GIT_CACHE="$PION_GIT_CACHE_DIR"
+  export PION_GIT_CACHE_DIR="$TMP_DIR/git_cache_track${LK}"
+  (cd "$TR" && $GIT checkout -q main && $GIT reset -q --hard "$V1" && $GIT tag -f t1 "$V1" >/dev/null)
+  for REF in "--branch main" "" "--tag t1" "--rev $V1"; do
+    # shellcheck disable=SC2086
+    track v1 any $LK $REF
+  done
+  put_ver v2
+  V2="$(cd "$TR" && git rev-parse HEAD)"
+  (cd "$TR" && $GIT tag -f t1 "$V2" >/dev/null)
+  # Offline: the recorded commit, whatever the remote did since.
+  # shellcheck disable=SC2086
+  track v1 any --offline $LK --branch main
+  # shellcheck disable=SC2086
+  track v1 any --offline $LK
+  # shellcheck disable=SC2086
+  track v1 any --offline $LK --tag t1
+  # shellcheck disable=SC2086
+  track v1 any --offline $LK --rev "$V1"
+  # Online: the branch and the default branch move on; a tag and --rev stay.
+  # shellcheck disable=SC2086
+  track v2 true $LK --branch main
+  # Same commit again: unchanged (macOS may rewrite once after a bin-cache
+  # miss, since the -o link and the CAS copy carry different ad-hoc signatures).
+  # shellcheck disable=SC2086
+  track v2 any $LK --branch main
+  # shellcheck disable=SC2086
+  track v2 false $LK --branch main
+  # shellcheck disable=SC2086
+  track v2 any $LK
+  # A tag is immutable, as for git dependencies (and Go modules): once a
+  # commit is cached for it, a tag moved on the remote is not followed; the
+  # git cache already holds the tag, so no network query: no warning either.
+  # shellcheck disable=SC2086
+  track v1 any $LK --tag t1
+  if grep -q "^warning: tag" "$TMP_DIR/track.err"; then
+    fail "tag in the shared git cache: unexpected warning $(cat "$TMP_DIR/track.err")"
+  fi
+  # A fresh git cache sees the moved tag: still the recorded commit, with a warning.
+  # shellcheck disable=SC2086
+  PION_GIT_CACHE_DIR="$TMP_DIR/git_cache_fresh_$LK" track v1 any $LK --tag t1
+  grep -q "^warning: tag \`t1\` of .* now points to ${V2%"${V2#????????????}"}, not to ${V1%"${V1#????????????}"}" "$TMP_DIR/track.err" ||
+    fail "moved tag without a warning: $(cat "$TMP_DIR/track.err")"
+  # shellcheck disable=SC2086
+  track v1 any $LK --rev "$V1"
+  # Offline after the online update: the newly recorded commit.
+  # shellcheck disable=SC2086
+  track v2 true --offline $LK --branch main
+  export PION_GIT_CACHE_DIR="$SAVED_GIT_CACHE"
+done
+echo "[PASS] install re-resolution table (branch / default / tag / rev x online / offline x --locked)"
+fi
+
+# 7. Errors.
+err_case() {
+  code="$1"
+  shift
+  out="$("$PIONC" install --json "$@" 2>/dev/null || true)"
+  printf '%s' "$out" | grep -q "\"code\":\"$code\"" || fail "install $* -> $out (want $code)"
+}
+err_case E_INSTALL_USAGE --root "$PFX" "$LOCAL" "$LOCAL"
+err_case E_INSTALL_USAGE --root "$PFX" --tag v1 "$LOCAL"
+err_case E_INSTALL_USAGE --root "$PFX" --tag v1 --rev abc "$REPO_URL"
+err_case E_INSTALL_USAGE --root "$PFX" --bin ../x "$LOCAL"
+[ -n "$EXE" ] || err_case E_INSTALL_SOURCE --root "$PFX" --registry "$REG" no_such_tool
+err_case E_INSTALL_SOURCE --root "$PFX" "$TMP_DIR"
+err_case E_REGISTRY_DISABLED --root "$PFX" some_registry_tool
+BROKEN="$TMP_DIR/broken"
+mkdir -p "$BROKEN"
+printf '[package]\nname = "broken"\nversion = "0.1.0"\n' > "$BROKEN/pion.toml"
+printf 'fn main(w : World) -> Unit {\n  io_println(w, 1 + "x")\n}\n' > "$BROKEN/main.pion"
+err_case E_INSTALL_BUILD --root "$PFX" "$BROKEN"
+[ ! -e "$PFX/bin/broken$EXE" ] || fail "failed build left an executable"
+echo "[PASS] install errors"
+echo "[SUMMARY] pkg_install: all sections PASS"

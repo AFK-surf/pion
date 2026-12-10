@@ -313,67 +313,98 @@ fn drv_is_zig_driver(driver : String) -> Bool {
 }
 
 ///|
-/// Leading arguments a C driver needs before any flag: `zig` takes the
-/// `cc` / `c++` sub-command, the target triple and plain-`cc` defaults. Empty for every other
-/// driver (single executable, no prefix — the pre-existing behavior).
-fn drv_cc_prefix_args(
-  world : World,
-  qbe_target : String,
-  driver : String,
-  is_cxx : Bool,
-) -> Array[String] {
-  if !drv_is_zig_driver(driver) {
-    return []
+/// The words of a C driver value (`CC`, `CXX`, `PION_ANDROID_CC`, an
+/// automatic choice): the whole value when it names an existing executable
+/// (a path with spaces), else the value split on whitespace (`zig cc`,
+/// `ccache gcc`, `gcc -m32`; no quote processing). Values without
+/// whitespace never touch the file system.
+fn drv_cc_words(world : World, driver : String) -> Array[String] {
+  let words = drv_split_ws(driver)
+  if words.length() == 1 && words[0] == driver {
+    return words
   }
-  let out : Array[String] = [if is_cxx { "c++" } else { "cc" }]
-  let triple = drv_zig_triple(qbe_target, drv_target_libc(world, qbe_target))
-  if triple.length() > 0 {
-    out.push("-target")
-    out.push(triple)
+  if words.length() == 0 || drv_find_tool_path(world, driver).length() > 0 {
+    return [driver]
   }
-  // Without an `-O` flag `zig cc` builds in Debug mode: UBSan traps plus its
-  // runtime and DWARF in every object. A plain `cc` does neither; later
-  // flags (`-O3`, user `-g` / `-fsanitize=…`) still override these.
-  out.push("-fno-sanitize=all")
-  out.push("-g0")
-  // Zig passes Windows-only driver flags even when assembling.
-  out.push("-Wno-unused-command-line-argument")
-  out
+  words
 }
 
 ///|
-/// `[driver] + drv_cc_prefix_args(...)`: the head of every C driver argv.
+/// The executable of a C driver value (`drv_cc_words(...)[0]`).
+fn drv_cc_exe(world : World, driver : String) -> String {
+  drv_cc_words(world, driver)[0]
+}
+
+///|
+/// Whether a C driver value runs Zig (`zig`, `/opt/zig/zig`, `zig cc`).
+fn drv_is_zig_cc(world : World, driver : String) -> Bool {
+  drv_is_zig_driver(drv_cc_exe(world, driver))
+}
+
+///|
+fn drv_is_target_flag(w : String) -> Bool {
+  w == "-target" || w == "--target" || drv_starts_with(w, "-target=") || drv_starts_with(w, "--target=")
+}
+
+///|
+/// The head of every C driver argv: the driver's words (`drv_cc_words`),
+/// and for Zig its `cc` / `c++` sub-command, the target triple and plain-`cc`
+/// defaults ahead of the user's own words (`CC="zig cc -target …"` keeps its
+/// triple; a sub-command in the value is not repeated). Every other driver
+/// runs as written.
 fn drv_cc_head(
   world : World,
   qbe_target : String,
   driver : String,
   is_cxx : Bool,
 ) -> Array[String] {
-  let argv : Array[String] = [driver]
-  let pre = drv_cc_prefix_args(world, qbe_target, driver, is_cxx)
-  let mut i = 0
-  while i < pre.length() {
-    argv.push(pre[i])
-    i = i + 1
+  let words = drv_cc_words(world, driver)
+  if !drv_is_zig_driver(words[0]) {
+    return words
+  }
+  let mut rest = 1
+  if words.length() > 1 && (words[1] == "cc" || words[1] == "c++") {
+    rest = 2
+  }
+  let argv : Array[String] = [words[0], if is_cxx { "c++" } else { "cc" }]
+  let mut has_target = false
+  let mut k = rest
+  while k < words.length() {
+    if drv_is_target_flag(words[k]) {
+      has_target = true
+    }
+    k = k + 1
+  }
+  let triple = drv_zig_triple(qbe_target, drv_target_libc(world, qbe_target))
+  if triple.length() > 0 && !has_target {
+    argv.push("-target")
+    argv.push(triple)
+  }
+  // Without an `-O` flag `zig cc` builds in Debug mode: UBSan traps plus its
+  // runtime and DWARF in every object. A plain `cc` does neither; later
+  // flags (`-O3`, user `-g` / `-fsanitize=…`) still override these.
+  argv.push("-fno-sanitize=all")
+  argv.push("-g0")
+  // Zig passes Windows-only driver flags even when assembling.
+  argv.push("-Wno-unused-command-line-argument")
+  while rest < words.length() {
+    argv.push(words[rest])
+    rest = rest + 1
   }
   argv
 }
 
 ///|
-/// Identity of a C driver for cache keys: the executable plus its prefix
-/// (so `zig cc -target x86_64-linux-gnu.2.28` and `…-musl` never share).
+/// Identity of a C driver for cache keys: the argv head it runs with
+/// (`drv_cc_head`), so `zig cc -target x86_64-linux-gnu.2.28` and `…-musl`
+/// never share, and `CC="ccache gcc"` keys on its words.
 fn drv_cc_identity(
   world : World,
   qbe_target : String,
   driver : String,
   is_cxx : Bool,
 ) -> String {
-  let pre = drv_cc_prefix_args(world, qbe_target, driver, is_cxx)
-  if pre.length() == 0 {
-    driver
-  } else {
-    driver + " " + drv_join_char(pre, " ")
-  }
+  drv_join_char(drv_cc_head(world, qbe_target, driver, is_cxx), " ")
 }
 
 ///|
@@ -389,7 +420,7 @@ fn drv_target_libc_link_flags(
   driver : String,
 ) -> Array[String] {
   let out : Array[String] = []
-  if drv_is_zig_driver(driver) {
+  if drv_is_zig_cc(world, driver) {
     out.push("-Os")
     // Zig strips every ReleaseSmall link unless a `-g` is present. glibc
     // targets link no Zig-built libc, so `-g` only keeps the symbol table
@@ -428,7 +459,7 @@ fn drv_cross_preflight(world : World, qbe_target : String) -> Result[Unit, (Stri
     // Explicit CC/CXX with a libc suffix: only a Zig driver can honor a glibc
     // floor; musl works with any musl-targeting driver (`musl-gcc`, …).
     let cc = drv_env_str(world, "CC")
-    if drv_starts_with(libc, "gnu.") && !drv_is_zig_driver(cc) {
+    if drv_starts_with(libc, "gnu.") && !drv_is_zig_cc(world, cc) {
       return Err(
         (
           "E_TARGET_LIBC_NEEDS_ZIG",
@@ -583,7 +614,13 @@ fn drv_rt_early_probe_cflags(qbe_target : String) -> Array[Array[String]] {
 /// `PION_RT_EXTRA_CFLAGS`, whitespace-split like `build-runtime.sh` (no quote
 /// processing), appended after the canonical flags.
 fn drv_rt_extra_cflags(world : World) -> Array[String] {
-  let raw = drv_env_str(world, "PION_RT_EXTRA_CFLAGS")
+  drv_split_ws(drv_env_str(world, "PION_RT_EXTRA_CFLAGS"))
+}
+
+///|
+/// Splits on spaces, tabs and newlines (no quote processing); empty words
+/// are dropped.
+fn drv_split_ws(raw : String) -> Array[String] {
   let out : Array[String] = []
   let sb = StringBuilder()
   let mut n = 0
@@ -1020,7 +1057,18 @@ fn drv_run_build_multi(
 /// First non-empty line of a driver's version output (`zig version`,
 /// `<cc> --version`), `""` when it does not run.
 fn drv_cc_version_line(world : World, driver : String) -> String {
-  let argv = if drv_is_zig_driver(driver) { [driver, "version"] } else { [driver, "--version"] }
+  let words = drv_cc_words(world, driver)
+  let argv : Array[String] = [words[0]]
+  if drv_is_zig_driver(words[0]) {
+    argv.push("version")
+  } else {
+    let mut wi = 1
+    while wi < words.length() {
+      argv.push(words[wi])
+      wi = wi + 1
+    }
+    argv.push("--version")
+  }
   match proc_exec_capture_bytes(world, argv) {
     Ok(b) => {
       let lines = drv_split_char(b.to_string(), 10)
@@ -1042,7 +1090,12 @@ fn drv_cc_version_line(world : World, driver : String) -> String {
 /// `pionc doctor --target <spec>[,<spec>...] [--json]`: per target, whether a
 /// C toolchain is ready, which driver `pionc` will use (and why), its version,
 /// the driver command prefix and the runtime C flags it resolves to.
-fn drv_run_doctor_targets(world : World, specs : Array[String], as_json : Bool) -> Int {
+fn drv_run_doctor_targets(
+  world : World,
+  specs : Array[String],
+  as_json : Bool,
+  project : String,
+) -> Int {
   let items = StringBuilder()
   let mut all_ok = true
   let mut i = 0
@@ -1091,7 +1144,7 @@ fn drv_run_doctor_targets(world : World, specs : Array[String], as_json : Bool) 
       } else {
         "default"
       }
-      if ready && drv_find_tool_path(world, driver).length() == 0 {
+      if ready && drv_find_tool_path(world, drv_cc_exe(world, driver)).length() == 0 {
         ready = false
         code = "E_CROSS_NO_TOOLCHAIN"
         msg = "C driver `" + driver + "` not found; set CC or install Zig (PION_ZIG=/path/to/zig)"
@@ -1099,6 +1152,17 @@ fn drv_run_doctor_targets(world : World, specs : Array[String], as_json : Bool) 
     }
     let version = if ready && driver.length() > 0 { drv_cc_version_line(world, driver) } else { "" }
     let head = if driver.length() > 0 { drv_cc_head(world, base, driver, false) } else { [] }
+    // Link-only flags (`zig` ReleaseSmall / `-g`, musl `-static`): the link
+    // runs `head` + these + the target flags; compiles run `head` alone.
+    let link_flags = if driver.length() > 0 { drv_target_libc_link_flags(world, base, driver) } else { [] }
+    let natives : Array[DrvPkgNative] = if project.length() > 0 && !drv_target_is_wasm(base) {
+      match drv_pkg_natives_load(world, project, base) {
+        Ok(p) => p
+        Err(e) => return drv_cmd_fail_code(world, as_json, "E_DOCTOR_PROJECT", e)
+      }
+    } else {
+      []
+    }
     let rt_flags : Array[String] = if ready && driver.length() > 0 {
       let cache_dir = drv_resolve_cache_dir(world)
       let _ = fs_mkdir_p(world, cache_dir + "/obj")
@@ -1129,7 +1193,24 @@ fn drv_run_doctor_targets(world : World, specs : Array[String], as_json : Bool) 
       items.write_string(",\"driver\":" + drv_json_q(driver))
       items.write_string(",\"driver_version\":" + drv_json_q(version))
       items.write_string(",\"cc_command\":" + drv_json_str_array(head))
+      items.write_string(",\"link_flags\":" + drv_json_str_array(link_flags))
       items.write_string(",\"rt_cflags\":" + drv_json_str_array(rt_flags))
+      if project.length() > 0 {
+        items.write_string(",\"packages\":[")
+        let mut pi = 0
+        while pi < natives.length() {
+          let np = natives[pi]
+          if pi > 0 {
+            items.write_string(",")
+          }
+          items.write_string("{\"name\":" + drv_json_q(np.name))
+          items.write_string(",\"libs\":" + drv_json_str_array(np.libs))
+          items.write_string(",\"lib_tables\":" + drv_json_str_array(np.lib_tables))
+          items.write_string(",\"c_sources\":" + drv_json_str_array(np.c_sources) + "}")
+          pi = pi + 1
+        }
+        items.write_string("]")
+      }
       if code.length() > 0 {
         items.write_string(",\"code\":" + drv_json_q(code) + ",\"error\":" + drv_json_q(msg))
       }
@@ -1146,8 +1227,29 @@ fn drv_run_doctor_targets(world : World, specs : Array[String], as_json : Bool) 
         (if version.length() > 0 { ", " + version } else { "" }) +
         ")",
       )
+      if ready && link_flags.length() > 0 {
+        io_println(world, "      link adds: " + drv_join_char(link_flags, " "))
+      }
       if !ready {
         io_println(world, "      error[" + code + "]: " + msg)
+      }
+      if project.length() > 0 {
+        if natives.length() == 0 {
+          io_println(world, "      native inputs: none (pure Pion)")
+        }
+        for np in natives {
+          io_println(
+            world,
+            "      package " +
+            np.name +
+            ": " +
+            (if np.lib_tables.length() > 0 { drv_join_char(np.lib_tables, ", ") } else { "no system libraries" }) +
+            (if np.c_sources.length() > 0 { "; " + np.c_sources.length().to_string() + " c_sources" } else { "" }),
+          )
+        }
+        if drv_pkg_natives_libs_text(natives).length() > 0 && (base != host || libc.length() > 0) {
+          io_println(world, "      the target's sysroot must provide these system libraries (Zig bundles only libc)")
+        }
       }
     }
     i = i + 1
@@ -1186,4 +1288,194 @@ fn drv_rt_early_probe_key(qbe_target : String) -> String {
     sb.write_string(";")
   }
   sb.to_string()
+}
+
+///|
+/// A package's native inputs for one target: the system libraries it links
+/// (`libs` of `[link]` / `[link.<os>]` / `[link.<target>]`, with the table
+/// each comes from) and its `c_sources` (resolved paths).
+struct DrvPkgNative {
+  name : String
+  lib_tables : Array[String]
+  libs : Array[String]
+  c_sources : Array[String]
+}
+
+///|
+fn drv_pkg_native_add(
+  out : DrvPkgNative,
+  node : PkgNodeInput,
+  table : String,
+  spec : LinkSpec,
+) -> Unit {
+  if spec.libs.length() > 0 {
+    let sb = StringBuilder()
+    sb.write_string("[" + table + "] libs = [")
+    let mut i = 0
+    while i < spec.libs.length() {
+      if i > 0 {
+        sb.write_string(", ")
+      }
+      sb.write_string("\"" + spec.libs[i] + "\"")
+      if !out.libs.contains(spec.libs[i]) {
+        out.libs.push(spec.libs[i])
+      }
+      i = i + 1
+    }
+    sb.write_string("]")
+    out.lib_tables.push(sb.to_string())
+  }
+  let mut j = 0
+  while j < spec.c_sources.length() {
+    out.c_sources.push(drv_resolve_pkg_path(node.dir, spec.c_sources[j]))
+    j = j + 1
+  }
+}
+
+///|
+/// Native inputs per package of a loaded graph for `qbe_target` (the
+/// production `[link]` tables, merged as a build merges them); packages
+/// without any are left out.
+fn drv_pkg_natives(nodes : Array[PkgNodeInput], qbe_target : String) -> Array[DrvPkgNative] {
+  let os = drv_target_os(qbe_target)
+  let out : Array[DrvPkgNative] = []
+  for node in nodes {
+    if node.test_only {
+      continue
+    }
+    let p = DrvPkgNative::{ name: node.declared_name, lib_tables: [], libs: [], c_sources: [] }
+    drv_pkg_native_add(p, node, "link", node.link_common)
+    let os_spec = if os == "macos" {
+      node.link_macos
+    } else if os == "ios" {
+      node.link_ios
+    } else if os == "android" {
+      node.link_android
+    } else if os == "windows" {
+      node.link_windows
+    } else if os == "wasm" {
+      node.link_wasm
+    } else {
+      node.link_linux
+    }
+    let os_table = if os == "macos" || os == "ios" || os == "android" || os == "windows" || os == "wasm" {
+      "link." + os
+    } else {
+      "link.linux"
+    }
+    drv_pkg_native_add(p, node, os_table, os_spec)
+    match node.link_targets.get(qbe_target) {
+      Some(tspec) => drv_pkg_native_add(p, node, "link." + qbe_target, tspec)
+      None => ()
+    }
+    if p.libs.length() > 0 || p.c_sources.length() > 0 {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// `drv_pkg_natives` of the project at `dir` (a package directory, its
+/// `pion.toml`, or a workspace root), loaded read-only and offline.
+fn drv_pkg_natives_load(world : World, dir : String, qbe_target : String) -> Result[Array[DrvPkgNative], String] {
+  let root = match drv_detect_manifest_dir(world, dir) {
+    Some(d) => d
+    None => return Err("no pion.toml at `" + dir + "`")
+  }
+  match drv_load_workspace_opts_target_ro(world, root, false, true, "", qbe_target) {
+    Ok(ws) => Ok(drv_pkg_natives(ws.nodes, qbe_target))
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// `drv_pkg_natives_load`, empty when the project does not load.
+fn drv_pkg_natives_at(world : World, dir : String, qbe_target : String) -> Array[DrvPkgNative] {
+  match drv_pkg_natives_load(world, dir, qbe_target) {
+    Ok(p) => p
+    Err(_) => []
+  }
+}
+
+///|
+/// `pkg` ([link.linux] libs = ["ssl"]), … for the packages linking system
+/// libraries (`""` when none does).
+fn drv_pkg_natives_libs_text(pkgs : Array[DrvPkgNative]) -> String {
+  let parts : Array[String] = []
+  for p in pkgs {
+    if p.libs.length() > 0 {
+      parts.push("`" + p.name + "` (" + drv_join_char(p.lib_tables, ", ") + ")")
+    }
+  }
+  drv_join_char(parts, "; ")
+}
+
+///|
+/// Rewrites a failed C compile or link of a cross / libc-variant build into a
+/// stable code that names what the target's sysroot must provide:
+/// - `E_CROSS_C_SOURCE`: a package's `c_sources` file did not compile;
+/// - `E_CROSS_LINK`: the link failed; lists the packages declaring system
+///   libraries for the target.
+/// Other errors, and native builds, pass through unchanged. Runs only after a
+/// failure (it loads the project's manifests again).
+fn drv_cross_failure_text(world : World, qbe_target : String, project : String, msg : String) -> String {
+  let libc = drv_target_libc(world, qbe_target)
+  if drv_target_is_wasm(qbe_target) || (qbe_target == drv_host_native_target(world) && libc.length() == 0) {
+    return msg
+  }
+  let spec = drv_target_spec_name(qbe_target, libc)
+  let c_pfx = "failed to compile c_source "
+  let l_pfx = "linker failed with exit code "
+  if drv_starts_with(msg, c_pfx) {
+    let rest = slice_str(msg, c_pfx.length(), msg.length())
+    let w = drv_find_substr(rest, " with ", 0)
+    let src = if w >= 0 { slice_str(rest, 0, w) } else { rest }
+    let tail = if w >= 0 { slice_str(rest, w + 1, rest.length()) } else { "" }
+    let pkgs = if project.length() > 0 { drv_pkg_natives_at(world, project, qbe_target) } else { [] }
+    let mut owner = ""
+    for p in pkgs {
+      if p.c_sources.contains(src) {
+        owner = p.name
+      }
+    }
+    return "E_CROSS_C_SOURCE: c_source `" +
+      src +
+      "`" +
+      (if owner.length() > 0 { " of package `" + owner + "`" } else { "" }) +
+      " does not compile for target `" +
+      spec +
+      "`" +
+      (if tail.length() > 0 { " (" + tail + ")" } else { "" }) +
+      "; a cross build compiles every package's `c_sources` with the target's C driver, so each header it includes beyond libc (Zig bundles only libc headers) must come from the target's sysroot; fix: pass `--sysroot <dir>` with the target's headers and libraries, or set CC to a C compiler for `" +
+      spec +
+      "`; list the project's native inputs with `pionc doctor --target " +
+      spec +
+      (if project.length() > 0 { " " + project } else { " <path>" }) +
+      "`"
+  }
+  if drv_starts_with(msg, l_pfx) {
+    let rc = slice_str(msg, l_pfx.length(), msg.length())
+    let pkgs = if project.length() > 0 { drv_pkg_natives_at(world, project, qbe_target) } else { [] }
+    let libs = drv_pkg_natives_libs_text(pkgs)
+    return "E_CROSS_LINK: linking for target `" +
+      spec +
+      "` failed (exit code " +
+      rc +
+      "; linker output above); " +
+      (if libs.length() > 0 {
+        "packages linking system libraries: " +
+        libs +
+        "; the target's sysroot must provide each of them (Zig bundles only libc)"
+      } else {
+        "no package declares a system library for this target"
+      }) +
+      "; fix: pass `--sysroot <dir>` with the target's libraries, or set CC to a C compiler for `" +
+      spec +
+      "`; check with `pionc doctor --target " +
+      spec +
+      (if project.length() > 0 { " " + project } else { " <path>" }) +
+      "`"
+  }
+  msg
 }

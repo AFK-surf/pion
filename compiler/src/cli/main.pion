@@ -3256,14 +3256,22 @@ fn drv_is_windows_msvc_cc(
   if abi == "mingw" || abi == "gnu" {
     return false
   }
-  if drv_is_clang_cl_driver(cc_bin) {
+  let cc_words = drv_cc_words(world, cc_bin)
+  if drv_is_clang_cl_driver(cc_words[0]) {
     return true
   }
-  if drv_is_zig_driver(cc_bin) {
+  if drv_is_zig_driver(cc_words[0]) {
     // `zig cc -target *-windows-gnu`: MinGW ABI.
     return false
   }
-  match proc_exec_capture(world, [cc_bin, "-dumpmachine"]) {
+  let dm_argv : Array[String] = []
+  let mut dmi = 0
+  while dmi < cc_words.length() {
+    dm_argv.push(cc_words[dmi])
+    dmi = dmi + 1
+  }
+  dm_argv.push("-dumpmachine")
+  match proc_exec_capture(world, dm_argv) {
     Ok(out) =>
       drv_find_substr(out, "msvc", 0) >= 0 ||
       drv_find_substr(out, "MSVC", 0) >= 0
@@ -8666,6 +8674,37 @@ fn drv_walk_enclosing_workspace(
 }
 
 ///|
+/// Directory whose `pion.lock` a load of `root_dir` reads and writes: the
+/// workspace root when `root_dir` is one or lies in one, else `root_dir`.
+fn drv_lock_base_of(root_dir : String, enclosing_ws : Option[DrvEnclosingWs]) -> String {
+  match enclosing_ws {
+    Some(ws) => ws.root_dir
+    None => drv_normalize_path(root_dir)
+  }
+}
+
+///|
+/// `pion.lock` that `pionc build <root_dir>` reads and writes (`None` when
+/// `root_dir` has no readable manifest).
+fn drv_lock_path_for(world : World, root_dir : String) -> Option[String] {
+  let mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
+  let txt = match fs_read(world, mf_path) {
+    Ok(t) => t
+    Err(_) => return None
+  }
+  let mf = match parse_pion_toml(txt) {
+    Ok(m) => m
+    Err(_) => return None
+  }
+  let ws = if mf.is_workspace {
+    Some(DrvEnclosingWs::{ root_dir: drv_abs_path(world, root_dir), manifest: mf, manifest_text: txt })
+  } else {
+    drv_find_enclosing_workspace(world, root_dir)
+  }
+  Some(drv_join_path(drv_lock_base_of(root_dir, ws), "pion.lock"))
+}
+
+///|
 /// Walks upward from `start_dir` (up to 16 parent levels) to find the nearest
 /// enclosing directory whose `pion.toml` declares `[workspace]` and explicitly
 /// includes `start_dir` (matched by canonical physical directory). Checks
@@ -12773,10 +12812,7 @@ fn drv_load_workspace_core_ex(
     }
     None => ()
   }
-  let lock_base = match enclosing_ws {
-    Some(ws) => ws.root_dir
-    None => drv_normalize_path(root_dir)
-  }
+  let lock_base = drv_lock_base_of(root_dir, enclosing_ws)
   let lock_path = drv_join_path(lock_base, "pion.lock")
   let has_lock = fs_exists(world, lock_path)
   let old_text = if has_lock {
@@ -13866,12 +13902,15 @@ fn drv_cstub_cc_version_info(
     }
     _ => ()
   }
-  let disk_path = drv_cstub_cc_version_disk_key_tagged(
-    world,
-    cache_dir,
-    compiler,
-    "ccver-v2",
-  )
+  // `CC="ccache gcc"` / `CC="gcc -m32"`: all words run (the wrapped
+  // compiler's version); only a single-word driver keeps an on-disk memo.
+  let words = drv_cc_words(world, compiler)
+  let exe = words[0]
+  let disk_path = if words.length() == 1 {
+    drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, "ccver-v2")
+  } else {
+    ""
+  }
   match drv_cstub_cc_version_read_disk_v2(world, disk_path) {
     Some((fp, fam, maj)) => {
       ver_cache.set(compiler, fp)
@@ -13880,13 +13919,20 @@ fn drv_cstub_cc_version_info(
     }
     None => ()
   }
-  let argv : Array[String] = if drv_is_cl_exe_driver(compiler) {
-    [compiler]
-  } else if drv_is_zig_driver(compiler) {
+  let argv : Array[String] = if drv_is_zig_driver(exe) {
     // `zig version`: the bundled Clang, libcs and linker all follow it.
-    [compiler, "version"]
+    [exe, "version"]
   } else {
-    [compiler, "--version"]
+    let va : Array[String] = []
+    let mut vi = 0
+    while vi < words.length() {
+      va.push(words[vi])
+      vi = vi + 1
+    }
+    if !drv_is_cl_exe_driver(exe) {
+      va.push("--version")
+    }
+    va
   }
   let (fp, fam, maj) = match proc_exec_capture(world, argv) {
     Ok(out) =>
@@ -13894,11 +13940,11 @@ fn drv_cstub_cc_version_info(
         let (f, m) = drv_parse_cc_family_major(out)
         ("ver:" + sha256_hex(out), f, m)
       } else {
-        let resolved = if fs_exists(world, compiler) {
-          compiler
+        let resolved = if fs_exists(world, exe) {
+          exe
         } else {
-          let found = drv_find_in_path(world, compiler)
-          if found.length() > 0 { found } else { compiler }
+          let found = drv_find_in_path(world, exe)
+          if found.length() > 0 { found } else { exe }
         }
         (
           "bin:" +
@@ -13912,11 +13958,11 @@ fn drv_cstub_cc_version_info(
         )
       }
     Err(_) => {
-      let resolved = if fs_exists(world, compiler) {
-        compiler
+      let resolved = if fs_exists(world, exe) {
+        exe
       } else {
-        let found = drv_find_in_path(world, compiler)
-        if found.length() > 0 { found } else { compiler }
+        let found = drv_find_in_path(world, exe)
+        if found.length() > 0 { found } else { exe }
       }
       (
         "bin:" +
@@ -13931,12 +13977,7 @@ fn drv_cstub_cc_version_info(
     }
   }
   if disk_path.length() > 0 && drv_starts_with(fp, "ver:") {
-    let post_disk_path = drv_cstub_cc_version_disk_key_tagged(
-      world,
-      cache_dir,
-      compiler,
-      "ccver-v2",
-    )
+    let post_disk_path = drv_cstub_cc_version_disk_key_tagged(world, cache_dir, exe, "ccver-v2")
     if post_disk_path == disk_path {
       let _ = fs_mkdir_p(world, cache_dir + "/ccver")
       let _ = drv_write_cas_text_atomic(
@@ -15619,9 +15660,7 @@ fn drv_compile_ws_c_sources(
     if need_pic && !drv_target_is_windows(qbe_target) {
       cc_flags.push("-fPIC")
     }
-    if release && !user_has_opt {
-      cc_flags.push("-O3")
-    }
+    drv_cstub_push_default_opt(world, cc_flags, release, user_has_opt, cc_bin)
     i = 0
     while i < user_cc_flags.length() {
       cc_flags.push(user_cc_flags[i])
@@ -15654,6 +15693,7 @@ fn drv_compile_ws_c_sources(
         eff_cc_flags.push(sec_flags[efi])
         efi = efi + 1
       }
+      drv_cstub_push_default_unwind(eff_cc_flags, release, src_path, compiler, qbe_target, user_cc_flags)
       let eff_cc_flags_joined = drv_join_char(eff_cc_flags, "\n")
       let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
         Some(h) => h
@@ -18704,9 +18744,9 @@ fn drv_resolve_ar_tool(world : World, qbe_target : String) -> String {
     return env_ar
   }
   let cc_bin = drv_resolve_cc_driver(world, qbe_target, false)
-  if drv_is_zig_driver(cc_bin) {
+  if drv_is_zig_cc(world, cc_bin) {
     // `zig ar` (llvm-ar); `drv_archive_static_lib` adds the sub-command.
-    return cc_bin
+    return drv_cc_exe(world, cc_bin)
   }
   if drv_find_substr(cc_bin, "/", 0) >= 0 {
     let dir = drv_parent_dir(cc_bin)
@@ -19162,7 +19202,7 @@ fn drv_link_shared_lib(
     cc_ver_cache,
   )
   let ld_argv : Array[String] = drv_cc_head(world, qbe_target, driver, opts.has_cxx)
-  if drv_is_zig_driver(driver) {
+  if drv_is_zig_cc(world, driver) {
     // ReleaseSmall libc / compiler-rt parts, as for executables.
     ld_argv.push("-Os")
   }
@@ -31539,10 +31579,16 @@ fn drv_collect_toolchain_inputs(
     }
   } else {
     push_tool(drv_resolve_qbe_bin(world))
-    push_tool(drv_resolve_cc_driver(world, active_target, false))
-    push_tool(drv_resolve_cc_driver(world, active_target, true))
-    push_tool(drv_env_str(world, "CC"))
-    push_tool(drv_env_str(world, "CXX"))
+    push_tool(drv_cc_exe(world, drv_resolve_cc_driver(world, active_target, false)))
+    push_tool(drv_cc_exe(world, drv_resolve_cc_driver(world, active_target, true)))
+    let env_cc = drv_env_str(world, "CC")
+    if env_cc.length() > 0 {
+      push_tool(drv_cc_exe(world, env_cc))
+    }
+    let env_cxx = drv_env_str(world, "CXX")
+    if env_cxx.length() > 0 {
+      push_tool(drv_cc_exe(world, env_cxx))
+    }
     if drv_target_is_apple(active_target) {
       let at = drv_probe_apple_tools(world, active_target)
       push_tool(at.clang_bin)
@@ -34115,6 +34161,73 @@ fn drv_cstub_fail_with_cleanup(
 }
 
 ///|
+/// The optimization level of `c_sources` (SPEC.md §6.1): `--release` builds
+/// them for size, `-Os` (`/O1` for `cl.exe` / `clang-cl`, which have no
+/// `-Os`: `/O1` is their "minimize size"), unless the package's `cc_flags`
+/// name a level (`-O*` / `/O*`: a package with hot C loops asks for `-O2` /
+/// `-O3` there). Debug builds add none (fastest compile, plain frames). The
+/// flag is part of every C object's cache key.
+fn drv_cstub_push_default_opt(
+  world : World,
+  cc_flags : Array[String],
+  release : Bool,
+  user_has_opt : Bool,
+  cc_bin : String,
+) -> Unit {
+  if !release || user_has_opt {
+    return
+  }
+  let words = drv_cc_words(world, cc_bin)
+  let exe = if words.length() > 0 { words[0] } else { cc_bin }
+  if drv_is_cl_exe_driver(exe) || drv_is_clang_cl_driver(exe) {
+    cc_flags.push("/O1")
+  } else {
+    cc_flags.push("-Os")
+  }
+}
+
+///|
+/// Release builds compile plain C `c_sources` (`.c`; never C++ / ObjC++,
+/// whose exceptions and `@try` need the tables) without unwind tables, with
+/// exactly the unwind flags `scripts/build-runtime.sh` gives the runtime for
+/// this target (read from `drv_rt_target_cflags`, its mirror that
+/// `tests/e2e/cross_toolchain` diffs against the script). Not on Windows
+/// targets (SEH keeps `.pdata` / `.xdata`), not for targets the runtime table
+/// does not cover (iOS, Android), not with `cl.exe` / `clang-cl`, and not
+/// when the package's `cc_flags` mention unwind tables or a sanitizer
+/// (`-fsanitize=`: its reports unwind). Nothing else reads these tables: the
+/// profiler walks frame pointers (`runtime/pion_prof.c`), no std C glue
+/// throws, cancels threads or longjmps, and QBE code and the runtime carry
+/// none. Part of the C object's cache key like every flag.
+fn drv_cstub_push_default_unwind(
+  eff_cc_flags : Array[String],
+  release : Bool,
+  src_path : String,
+  compiler : String,
+  qbe_target : String,
+  user_cc_flags : Array[String],
+) -> Unit {
+  if !release ||
+    !drv_ends_with(src_path, ".c") ||
+    drv_target_is_windows(qbe_target) ||
+    drv_is_cl_exe_driver(compiler) ||
+    drv_is_clang_cl_driver(compiler) {
+    return
+  }
+  for f in user_cc_flags {
+    if drv_find_substr(f, "unwind-tables", 0) >= 0 || drv_starts_with(f, "-fsanitize") {
+      return
+    }
+  }
+  let (rt_flags, _) = drv_rt_target_cflags(qbe_target)
+  for f in rt_flags {
+    if drv_find_substr(f, "unwind-tables", 0) >= 0 {
+      eff_cc_flags.push(f)
+    }
+  }
+}
+
+///|
 fn drv_cstub_append_user_flags(
   pkg_dir : String,
   spec : LinkSpec,
@@ -34185,9 +34298,7 @@ fn drv_cstub_queue_group(
     cc_flags.push(base_cc_flags[i])
     i = i + 1
   }
-  if release && !user_has_opt {
-    cc_flags.push("-O3")
-  }
+  drv_cstub_push_default_opt(world, cc_flags, release, user_has_opt, cc_bin)
   i = 0
   while i < user_cc_flags.length() {
     cc_flags.push(user_cc_flags[i])
@@ -34224,6 +34335,7 @@ fn drv_cstub_queue_group(
       eff_cc_flags.push(sec_flags[efi])
       efi = efi + 1
     }
+    drv_cstub_push_default_unwind(eff_cc_flags, release, src_path, compiler, qbe_target, user_cc_flags)
     let eff_cc_flags_joined = drv_join_char(eff_cc_flags, "\n")
     let src_hash = match drv_sha256_file(src_path, file_hash_memo) {
       Some(h) => h
@@ -46684,9 +46796,22 @@ fn drv_cache_key_cc_abi(
   } else {
     drv_resolve_cc_driver(world, host_target, false)
   }
-  let cc_path = drv_find_tool_path(world, cc_raw)
+  // `CC="ccache gcc"` / `CC="gcc -m32"`: the executable is the first word,
+  // and the extra words take part in the key.
+  let cc_words = drv_cc_words(world, cc_raw)
+  let cc_path = drv_find_tool_path(world, cc_words[0])
   let sb = StringBuilder()
   sb.write_string("cc-abi-v1\n")
+  if cc_words.length() > 1 {
+    sb.write_string("cc-args:")
+    let mut wi = 1
+    while wi < cc_words.length() {
+      sb.write_string(" ")
+      sb.write_string(cc_words[wi])
+      wi = wi + 1
+    }
+    sb.write_string("\n")
+  }
   if cc_path.length() == 0 {
     if explicit {
       return Err("C compiler `" + cc_opt + "` not found")
@@ -46704,7 +46829,14 @@ fn drv_cache_key_cc_abi(
       None => return Err("cannot hash C compiler `" + cc_path + "`")
     }
   } else {
-    match proc_exec_capture(world, [cc_path, "--version"]) {
+    let ver_argv : Array[String] = [cc_path]
+    let mut vi = 1
+    while vi < cc_words.length() {
+      ver_argv.push(cc_words[vi])
+      vi = vi + 1
+    }
+    ver_argv.push("--version")
+    match proc_exec_capture(world, ver_argv) {
       Ok(out) => {
         sb.write_string("cc:")
         sb.write_string(out)
@@ -47946,6 +48078,7 @@ fn drv_find_tool_path(world : World, name : String) -> String {
 fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
   let mut as_json = false
   let doctor_targets : Array[String] = []
+  let mut doctor_project = ""
   let mut i = 2
   while i < args.length() {
     if args[i] == "--json" {
@@ -47955,13 +48088,22 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
       i = i + 1
     } else if drv_starts_with(args[i], "--target=") {
       drv_push_target_specs(doctor_targets, slice_str(args[i], 9, args[i].length()))
+    } else if !drv_starts_with(args[i], "-") && doctor_project.length() == 0 {
+      doctor_project = args[i]
     } else {
       return drv_cmd_fail(world, as_json, "unknown option `" + args[i] + "`")
     }
     i = i + 1
   }
   if doctor_targets.length() > 0 {
-    return drv_run_doctor_targets(world, doctor_targets, as_json)
+    return drv_run_doctor_targets(world, doctor_targets, as_json, doctor_project)
+  }
+  if doctor_project.length() > 0 {
+    return drv_cmd_fail(
+      world,
+      as_json,
+      "a project path needs --target: `pionc doctor --target <spec> " + doctor_project + "`",
+    )
   }
   let host_target = drv_resolve_qbe_target(world)
   let self_path = drv_self_exe_path(world)
@@ -47994,11 +48136,11 @@ fn drv_run_doctor_cmd(world : World, args : Array[String]) -> Int {
     spi = spi + 1
   }
   let cc_raw = drv_resolve_cc_driver(world, host_target, false)
-  let cc_resolved = drv_find_tool_path(world, cc_raw)
+  let cc_resolved = drv_find_tool_path(world, drv_cc_exe(world, cc_raw))
   let cc_exists = cc_resolved.length() > 0
   let cc_path = if cc_exists { cc_resolved } else { cc_raw }
   let cxx_raw = drv_resolve_cc_driver(world, host_target, true)
-  let cxx_resolved = drv_find_tool_path(world, cxx_raw)
+  let cxx_resolved = drv_find_tool_path(world, drv_cc_exe(world, cxx_raw))
   let cxx_exists = cxx_resolved.length() > 0
   let cxx_path = if cxx_exists { cxx_resolved } else { cxx_raw }
   let win_abi = if drv_target_is_windows(host_target) {
@@ -48432,7 +48574,7 @@ fn drv_usage_text() -> String {
   "  pionc run [--package <name>|-p <name>] [--release|--dev] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--profile-hz <Hz>] [--retained] [--json] [--locked] [--offline] [--target <target>] [--wasm-names] [-l <lib>|--link <lib>] [-e <code>|--eval <code>|-|input] [-- args...]\n" +
   "  pionc diag wasm-size <file.wasm> [--diff <old.wasm>] [--what-if-cut <name|#index>] [--json]\n" +
   "  pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]\n" +
-  "  pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--static] [--json]\n" +
+  "  pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]\n" +
   "  pionc profile summary|diff [options] <file> [<patched>]\n" +
   "  pionc bench [--json] [--package <name>|-p <name>] [--filter <substr>] [--target <target>] [--iters <N>] [--samples <K>] [--warmup-ms <ms>] [--time-ms <ms>] [--save <path>] [--compare <base.json>] [--profile[=cpu|alloc|rc|all|counters]] [--profile-out <path>] [--sample-rate <N>] [--retained] [path]\n" +
   "  pionc fmt [--check] [--json] [--jobs <n>] [input1 ...]\n" +
@@ -48443,10 +48585,11 @@ fn drv_usage_text() -> String {
   "  pionc init [--template hello|cli|service|invar-app] [--json] <dir>\n" +
   "  pionc fetch [--locked] [--offline] [--json] [dir]\n" +
   "  pionc add [--json] [--dev] <name> (--std | --path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]\n" +
+  "  pionc install [<path>|<git-url>|<name>] [--path <p>|--git <url>] [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] [--registry <url_or_path>] [--root <prefix>] [--bin <name>] [--locked] [--offline] [--json]\n" +
   "  pionc remove [--json] <name> [dir]\n" +
   "  pionc update [--json] [pkg] [dir]\n" +
   "  pionc search [--json] [--offline] [--refresh] [--registry <url_or_path>] [--category <cat>] [query...]\n" +
-  "  pionc doctor [--target <spec>[,<spec>...]] [--json]\n" +
+  "  pionc doctor [--target <spec>[,<spec>...] [<project>]] [--json]\n" +
   "  pionc cache stats|prune|clear [--all] [--git-max-mb <N>] [--json]\n" +
   "  pionc cache pack-ci [--cache-dir <dir>] [--git-dir <dir>] [--locks <p1,p2,...>] [--drop-ssa] [--drop-testbin] [--drop-bin] [--max-mb <N>] [--json]\n" +
   "  pionc cache key [--slot <name>] [--locks <p1,p2,...>] [--cc <path>] [--prefix <str>] [--json]\n" +
@@ -49084,6 +49227,9 @@ fn drv_main_dispatch(world : World) -> Int {
   }
   if cmd == "add" {
     return drv_run_add_cmd(world, args)
+  }
+  if cmd == "install" {
+    return drv_run_install_cmd(world, args)
   }
   if cmd == "remove" {
     return drv_run_remove_cmd(world, args)
@@ -50385,7 +50531,12 @@ fn drv_main_dispatch(world : World) -> Int {
       }
       Err(msg) => {
         final_ok = false
-        final_err = msg
+        final_err = drv_cross_failure_text(
+          world,
+          build_resolve_target,
+          if targets.length() == 1 { targets[0] } else { "" },
+          msg,
+        )
       }
     }
     if !final_ok {
@@ -50654,7 +50805,12 @@ fn drv_main_dispatch(world : World) -> Int {
     ) {
       Err(msg) => {
         drv_cas_pin_close(world, run_pin)
-        io_eprintln(world, drv_coded_err_text(msg))
+        let shown = if build_targets.length() == 1 {
+          drv_cross_failure_text(world, run_resolve_target, build_targets[0], msg)
+        } else {
+          msg
+        }
+        io_eprintln(world, drv_coded_err_text(shown))
         return 1
       }
       Ok(bin_path) => {

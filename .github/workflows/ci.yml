@@ -156,6 +156,8 @@ jobs:
             --allow-legacy-shard ci.yml:macos-arm64-e2e=3 \
             --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
           sh scripts/check-ci-policy.sh --self-test
+          sh scripts/test-ci-zig-libcache.sh
+          sh scripts/check-std-csrc-warnings.sh
           sh scripts/test-docs-index-merge.sh
           python3 scripts/e2e-shards.py check
           sh scripts/test-setup-pion-ci.sh
@@ -189,6 +191,55 @@ jobs:
           path: out/linux_stage.ssa
           if-no-files-found: error
           retention-days: 7
+
+      # Zig distribution + the libraries Zig builds, as plain files
+      # (scripts/ci-zig-libcache.py): Zig's own cache keys them on inode
+      # numbers, so a restored copy of it would miss; these files do not.
+      # Every job's Zig steps share PION_CI_ZIG_DEADLINE = job start + 150 s:
+      # a cold library build starts only until 45 s before it, and a Zig step
+      # still running at it is killed (SKIPPED after a cold build in the job,
+      # a failure otherwise), so the steps after it (cache save ~10 s,
+      # artifact upload ~2 s) end by ~165 s of the 180 s limit.
+      - name: Restore pinned Zig and its libraries (prep)
+        id: zigcache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-x64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-restore
+          restore-keys: |
+            cross-zig-0.17.1-linux-x64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
+            cross-zig-0.17.1-linux-x64-prep-v5-
+
+      - name: Zig cross prep (amd64_win executable for the Windows jobs)
+        timeout-minutes: 2
+        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
+
+      # The key names the entries it holds: a run that added entries (a cold
+      # cache fills over one or two runs) saves them under a new key, which
+      # the next run restores by prefix and continues from.
+      - name: Digest of the cached Zig libraries (x64-prep)
+        id: zigdigest
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: echo "d=$(ls ~/.cache/pion-ci-zig-libs 2>/dev/null | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Save pinned Zig and its libraries (x64-prep, default branch, new entries only)
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-x64-prep-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-x64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-${{ steps.zigdigest.outputs.d }}
+
+      - name: Upload the Zig-cross-compiled Windows executable
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cross-win-x64
+          path: cross-prep/*
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Check 60s duration target
         if: always()
@@ -254,13 +305,45 @@ jobs:
           echo "kernel.core_pattern was: $(cat /proc/sys/kernel/core_pattern)"
           sudo sysctl -w kernel.core_pattern=core || echo "::warning title=core_pattern::could not set kernel.core_pattern"
 
-      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2)
+      # Zig distribution + the libraries Zig builds, as plain files
+      # (scripts/ci-zig-libcache.py): Zig's own cache keys them on inode
+      # numbers, so a restored copy of it would miss; these files do not.
+      - name: Restore pinned Zig and its libraries (e2e, shard 1)
+        if: matrix.shard == 1
+        id: zigcache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-restore
+          restore-keys: |
+            cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
+            cross-zig-0.17.1-linux-x64-e2e-v5-
+
+      # Shard 1 also runs the Zig cross E2E (scripts/ci-cross-zig.sh), started
+      # first beside the E2E pool instead of after it: it used to add its
+      # whole 30-45 s serially to the slowest job of the workflow.
+      - name: test-linux (--e2e-only --shard ${{ matrix.shard }}/2; shard 1 + Zig cross E2E alongside)
         env:
           PION_REQUIRE_SANITIZERS: "1"
           PION_SKIP_WASM_PLUGIN_JS_E2E: "1"
         run: |
           ulimit -c 0
-          sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2"
+          ZIG_PID=""
+          if [ "${{ matrix.shard }}" = 1 ]; then
+            ( set -eu; T0=$(date +%s); PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux; echo "[TIME] Zig cross E2E $(( $(date +%s) - T0 ))s" ) > zig-e2e.log 2>&1 &
+            ZIG_PID=$!
+          fi
+          rc=0
+          sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2" || rc=1
+          if [ -n "$ZIG_PID" ]; then
+            wait "$ZIG_PID" || rc=1
+            echo "::group::Zig cross E2E (shard 1)"
+            cat zig-e2e.log
+            echo "::endgroup::"
+          fi
+          exit "$rc"
 
       - name: Wasm32 Plugin Non-JIT Native Host E2E (JS == Rust wasmi, shard 0)
         if: matrix.shard == 0
@@ -268,27 +351,22 @@ jobs:
           PION_WASMI_TARGET_DIR: /tmp/pion-wasmi-target
         run: sh examples/wasm_plugin/run_e2e.sh --require-wasmi out/pionc_linux
 
-      # Only the Zig distribution is cached: Zig's own cache keys the libcs it
-      # builds on inode numbers, so a restored copy would miss anyway
-      # (scripts/ci-cross-zig.sh keeps it outside this directory).
-      - name: Restore pinned Zig (cross toolchain E2E, shard 1)
-        if: matrix.shard == 1
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/pion-ci-zig
-          key: cross-zig-0.17.1-linux-x64-dist-v4
+      # The key names the entries it holds: a run that added entries (a cold
+      # cache fills over one or two runs) saves them under a new key, which
+      # the next run restores by prefix and continues from.
+      - name: Digest of the cached Zig libraries (x64-e2e)
+        id: zigdigest
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+        run: echo "d=$(ls ~/.cache/pion-ci-zig-libs 2>/dev/null | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
-      - name: Cross toolchain E2E with Zig (glibc floor / musl run here, shard 1)
-        if: matrix.shard == 1
-        timeout-minutes: 2
-        run: sh scripts/ci-cross-zig.sh out/pionc_linux
-
-      - name: Save pinned Zig (default branch, shard 1)
-        if: ${{ always() && matrix.shard == 1 && github.ref == 'refs/heads/main' }}
+      - name: Save pinned Zig and its libraries (x64-e2e, default branch, new entries only)
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-x64-e2e-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.cache/pion-ci-zig
-          key: cross-zig-0.17.1-linux-x64-dist-v4
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-x64-e2e-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-${{ steps.zigdigest.outputs.d }}
 
       - name: Check 60s duration target
         if: always()
@@ -333,25 +411,53 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Only the Zig distribution is cached: Zig's own cache keys the libcs it
-      # builds on inode numbers, so a restored copy would miss anyway
-      # (scripts/ci-cross-zig.sh keeps it outside this directory).
-      - name: Restore pinned Zig (distribution)
+      # Zig distribution + the libraries Zig builds, as plain files
+      # (scripts/ci-zig-libcache.py): Zig's own cache keys them on inode
+      # numbers, so a restored copy of it would miss; these files do not.
+      - name: Restore pinned Zig and its libraries (prep)
+        id: zigcache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.cache/pion-ci-zig
-          key: cross-zig-0.17.1-linux-arm64-dist-v4
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-restore
+          restore-keys: |
+            cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-
+            cross-zig-0.17.1-linux-arm64-prep-v5-
+
+      - name: Zig cross prep (arm64_win executable for the Windows jobs)
+        timeout-minutes: 2
+        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
+
+      - name: Upload the Zig-cross-compiled Windows executable
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cross-win-arm64
+          path: cross-prep/*
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Cross toolchain E2E with Zig (ARM64 glibc floor / musl run here)
         timeout-minutes: 2
-        run: sh scripts/ci-cross-zig.sh out/pionc_linux
+        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux
 
-      - name: Save pinned Zig (default branch)
-        if: ${{ always() && github.ref == 'refs/heads/main' }}
+      # The key names the entries it holds: a run that added entries (a cold
+      # cache fills over one or two runs) saves them under a new key, which
+      # the next run restores by prefix and continues from.
+      - name: Digest of the cached Zig libraries (arm64-prep)
+        id: zigdigest
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: echo "d=$(ls ~/.cache/pion-ci-zig-libs 2>/dev/null | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Save pinned Zig and its libraries (arm64-prep, default branch, new entries only)
+        if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.zigcache.outputs.cache-matched-key != format('cross-zig-0.17.1-linux-arm64-prep-v5-{0}-{1}', hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion'), steps.zigdigest.outputs.d) }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.cache/pion-ci-zig
-          key: cross-zig-0.17.1-linux-arm64-dist-v4
+          path: |
+            ~/.cache/pion-ci-zig
+            ~/.cache/pion-ci-zig-libs
+          key: cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-${{ steps.zigdigest.outputs.d }}
 
       - name: Check 60s duration target
         if: always()
@@ -477,7 +583,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: diag deps / PE native-size E2E
+      - name: diag deps / PE native-size and pionc install (local path) E2E
         timeout-minutes: 1
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
@@ -489,6 +595,7 @@ jobs:
             export PATH="$PATH:$PY_SHIM"
           fi
           sh tests/e2e/diag_deps/run_e2e.sh out/pionc_win.exe
+          sh tests/e2e/pkg_install/run_e2e.sh out/pionc_win.exe
 
       - name: Check 60s duration target
         if: always()
@@ -503,7 +610,7 @@ jobs:
   windows-x86_64-e2e:
     name: Windows x86_64 E2E (core, std, p98, p120, tls, benchmarks)
     runs-on: windows-latest
-    needs: [windows-x86_64-bootstrap]
+    needs: [windows-x86_64-bootstrap, linux-x86_64-bootstrap]
     timeout-minutes: 3
     defaults:
       run:
@@ -557,6 +664,16 @@ jobs:
           command -v openssl >/dev/null || { echo "FAIL: openssl CLI missing (std/tls e2e would be skipped)" >&2; exit 1; }
           sh scripts/test-windows.sh --e2e-only
 
+      - name: Download the Zig-cross-compiled amd64_win executable
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cross-win-x64
+          path: cross-win
+
+      - name: Cross-compiled amd64_win executable runs (output == native build)
+        timeout-minutes: 1
+        run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-amd64_win.exe
+
       - name: Check 60s duration target
         if: always()
         shell: pwsh
@@ -570,6 +687,7 @@ jobs:
   windows-arm64:
     name: Windows ARM64 (arm64_win native bootstrap Stage 3 == Stage 4, p124 PE/COFF + unwind + execution)
     runs-on: windows-11-arm
+    needs: [linux-x86_64-bootstrap, linux-arm64-bootstrap]
     timeout-minutes: 3
     defaults:
       run:
@@ -618,6 +736,17 @@ jobs:
           clang --version | head -n 1
           # --bootstrap-only on ARM64 also runs p124 (overlapped with Stage 4)
           sh scripts/test-windows.sh --bootstrap-only
+
+      - name: Download the Zig-cross-compiled Windows executables
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: cross-win-*
+          merge-multiple: true
+          path: cross-win
+
+      - name: Cross-compiled arm64_win (and emulated amd64_win) executables run (output == native build)
+        timeout-minutes: 1
+        run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe
 
       - name: Check 60s duration target
         if: always()

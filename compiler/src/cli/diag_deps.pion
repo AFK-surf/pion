@@ -13,9 +13,22 @@
 struct DiagDepsReport {
   format : String
   machine : String
+  /// `exe` (fixed address), `pie` (position-independent executable, also a
+  /// static PIE) or `shared` (ELF shared object, Mach-O dylib / bundle, DLL).
+  kind : String
   interp : String
   needed : Array[String]
   glibc_versions : Array[String]
+  /// Minimum OS version the binary declares (`""` when none): Mach-O
+  /// `LC_BUILD_VERSION` / `LC_VERSION_MIN_*` minos, PE subsystem version.
+  min_os : String
+  /// Mach-O `LC_BUILD_VERSION` platform (`macos`, `ios`, …) or PE subsystem
+  /// (`console`, `gui`, …); `""` otherwise. With several Mach-O version
+  /// commands (a zippered macOS + Mac Catalyst binary), the macOS one.
+  platform : String
+  /// Every Mach-O version command as `(platform, minos)`, in file order
+  /// (empty for ELF / PE).
+  os_versions : Array[(String, String)]
 }
 
 ///|
@@ -181,6 +194,11 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
     return Err("unsupported ELF version")
   }
   let machine = dd_elf_machine(dd_u16(r, 18))
+  let e_type = dd_u16(r, 16)
+  if e_type != 2 && e_type != 3 {
+    return Err("not an ELF executable or shared object (e_type " + e_type.to_string() + ")")
+  }
+  let mut flags_1 = 0L
   let phoff = dd_u64(r, 32)
   let phentsize = dd_u16(r, 54).to_int64()
   let phnum = dd_u16(r, 56).to_int64()
@@ -268,7 +286,9 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
         }
         seen.set(tag, true)
       }
-      if tag == 1L {
+      // DT_NEEDED, and the filtees of DT_AUXILIARY / DT_FILTER (the loader
+      // loads those too).
+      if tag == 1L || tag == 0x7ffffffdL || tag == 0x7fffffffL {
         needed_offs.push(dval)
       } else if tag == 5L {
         strtab_va = dval
@@ -278,6 +298,8 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
         verneed_va = dval
       } else if tag == 0x6fffffffL {
         verneed_num = dval
+      } else if tag == 0x6ffffffbL {
+        flags_1 = dval
       }
       d = d + 16L
     }
@@ -391,7 +413,28 @@ fn dd_parse_elf(r : DdR) -> Result[DiagDepsReport, String] {
     Ok(_) => ()
     Err(e) => return Err(e)
   }
-  Ok(DiagDepsReport::{ format: "elf64", machine, interp, needed, glibc_versions: versions })
+  // ET_EXEC is a fixed-address executable; ET_DYN is a PIE when it has an
+  // interpreter or says so (DF_1_PIE, a static PIE), else a shared object.
+  let kind = if e_type == 2 {
+    "exe"
+  } else if has_interp || (flags_1 & 0x08000000L) != 0L {
+    "pie"
+  } else {
+    "shared"
+  }
+  Ok(
+    DiagDepsReport::{
+      format: "elf64",
+      machine,
+      kind,
+      interp,
+      needed,
+      glibc_versions: dd_sort_glibc(versions),
+      min_os: "",
+      platform: "",
+      os_versions: [],
+    },
+  )
 }
 
 ///|
@@ -464,6 +507,73 @@ fn dd_elf_check_sections(
 }
 
 ///|
+/// `X.Y[.Z]` of a Mach-O `xxxx.yy.zz` nibble-encoded version.
+fn dd_macho_version(v : Int64) -> String {
+  let major = (v >> 16) & 0xffffL
+  let minor = (v >> 8) & 0xffL
+  let patch = v & 0xffL
+  major.to_string() + "." + minor.to_string() + (if patch != 0L { "." + patch.to_string() } else { "" })
+}
+
+///|
+fn dd_macho_platform(p : Int64) -> String {
+  if p == 1L {
+    "macos"
+  } else if p == 2L {
+    "ios"
+  } else if p == 3L {
+    "tvos"
+  } else if p == 4L {
+    "watchos"
+  } else if p == 6L {
+    "maccatalyst"
+  } else if p == 7L {
+    "ios-simulator"
+  } else if p == 11L {
+    "visionos"
+  } else {
+    "platform_" + p.to_string()
+  }
+}
+
+///|
+/// `GLIBC_x.y[.z]` versions in ascending numeric order, then the others
+/// (`GLIBC_PRIVATE`) in the order they were found (stable).
+fn dd_sort_glibc(vs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for v in vs {
+    // Insertion sort: a handful of versions.
+    let mut at = out.length()
+    let mut k = 0
+    while k < out.length() {
+      if dd_glibc_before(v, out[k]) {
+        at = k
+        break
+      }
+      k = k + 1
+    }
+    out.push(v)
+    let mut j = out.length() - 1
+    while j > at {
+      out[j] = out[j - 1]
+      j = j - 1
+    }
+    out[at] = v
+  }
+  out
+}
+
+///|
+fn dd_glibc_before(a : String, b : String) -> Bool {
+  match (dd_glibc_ver(a), dd_glibc_ver(b)) {
+    (Some(x), Some(y)) => dd_ver_gt(y, x)
+    (Some(_), None) => true
+    (None, Some(_)) => false
+    (None, None) => false
+  }
+}
+
+///|
 fn dd_parse_macho(r : DdR) -> Result[DiagDepsReport, String] {
   if r.b.length() < 32 {
     return Err("truncated Mach-O header")
@@ -476,6 +586,18 @@ fn dd_parse_macho(r : DdR) -> Result[DiagDepsReport, String] {
   } else {
     "macho_cpu_" + cputype.to_string()
   }
+  let filetype = dd_u32(r, 12)
+  let kind = if filetype == 2L {
+    if (dd_u32(r, 24) & 0x200000L) != 0L { "pie" } else { "exe" }
+  } else if filetype == 6L || filetype == 8L {
+    "shared"
+  } else {
+    return Err("not a Mach-O executable, dylib or bundle (filetype " + filetype.to_string() + ")")
+  }
+  // (platform, minos) of every version command.
+  let os_versions : Array[(String, String)] = []
+  let mut has_build_version = false
+  let mut has_version_min = false
   let ncmds = dd_u32(r, 16)
   let sizeofcmds = dd_u32(r, 20)
   if !dd_in(r, 32L, sizeofcmds) {
@@ -517,10 +639,72 @@ fn dd_parse_macho(r : DdR) -> Result[DiagDepsReport, String] {
         Err(e) => return Err("dylib name: " + e)
       }
     }
+    // LC_BUILD_VERSION (platform, minos): one per platform (a zippered
+    // binary has macOS and Mac Catalyst ones); or a single
+    // LC_VERSION_MIN_{MACOSX,IPHONEOS,TVOS,WATCHOS} (version). ld64 never
+    // writes both kinds.
+    if cmd == 0x32L || cmd == 0x24L || cmd == 0x25L || cmd == 0x2fL || cmd == 0x30L {
+      if size < 16L {
+        return Err("version load command shorter than its fields")
+      }
+      if cmd == 0x32L {
+        if has_version_min {
+          return Err("both LC_BUILD_VERSION and LC_VERSION_MIN_* load commands")
+        }
+        has_build_version = true
+        let plat = dd_macho_platform(dd_u32(r, off.to_int() + 8))
+        let mut q = 0
+        while q < os_versions.length() {
+          if os_versions[q].0 == plat {
+            return Err("two LC_BUILD_VERSION load commands for platform " + plat)
+          }
+          q = q + 1
+        }
+        os_versions.push((plat, dd_macho_version(dd_u32(r, off.to_int() + 12))))
+      } else {
+        if has_build_version || has_version_min {
+          return Err("more than one minimum OS version load command")
+        }
+        has_version_min = true
+        let plat = if cmd == 0x24L {
+          "macos"
+        } else if cmd == 0x25L {
+          "ios"
+        } else if cmd == 0x2fL {
+          "tvos"
+        } else {
+          "watchos"
+        }
+        os_versions.push((plat, dd_macho_version(dd_u32(r, off.to_int() + 8))))
+      }
+    }
     off = off + size
     i = i + 1L
   }
-  Ok(DiagDepsReport::{ format: "macho64", machine, interp: "", needed, glibc_versions: [] })
+  // `min_os` / `platform`: the macOS entry when there is one, else the first.
+  let mut min_os = ""
+  let mut platform = ""
+  let mut q = 0
+  while q < os_versions.length() {
+    if platform == "" || os_versions[q].0 == "macos" {
+      platform = os_versions[q].0
+      min_os = os_versions[q].1
+    }
+    q = q + 1
+  }
+  Ok(
+    DiagDepsReport::{
+      format: "macho64",
+      machine,
+      kind,
+      interp: "",
+      needed,
+      glibc_versions: [],
+      min_os,
+      platform,
+      os_versions,
+    },
+  )
 }
 
 ///|
@@ -638,6 +822,26 @@ fn dd_parse_pe(r : DdR) -> Result[DiagDepsReport, String] {
     return Err("PE optional header too small for its data directories")
   }
   let ndirs = dd_u32(r, opt + dd - 4)
+  // Subsystem and its version (the minimum Windows version the loader
+  // accepts): same offsets in PE32 and PE32+.
+  let kind = if (dd_u16(r, coff + 18) & 0x2000) != 0 {
+    "shared"
+  } else if (dd_u16(r, opt + 70) & 0x40) != 0 {
+    "pie"
+  } else {
+    "exe"
+  }
+  let sub = dd_u16(r, opt + 68)
+  let platform = if sub == 2 {
+    "gui"
+  } else if sub == 3 {
+    "console"
+  } else if sub == 10 {
+    "efi_application"
+  } else {
+    "subsystem_" + sub.to_string()
+  }
+  let min_os = dd_u16(r, opt + 48).to_string() + "." + dd_u16(r, opt + 50).to_string()
   // An `.idata` section (MinGW `ld`) holds the import table: tools that
   // read it by section name must not see imports the directory hides.
   let mut has_idata = false
@@ -707,9 +911,13 @@ fn dd_parse_pe(r : DdR) -> Result[DiagDepsReport, String] {
     DiagDepsReport::{
       format: if magic == 0x20b { "pe32+" } else { "pe32" },
       machine,
+      kind,
       interp: "",
       needed,
       glibc_versions: [],
+      min_os,
+      platform,
+      os_versions: [],
     },
   )
 }
@@ -886,7 +1094,7 @@ fn dd_is_system_lib(format : String, lib : String) -> Bool {
 /// `pionc diag deps <bin> [--allow <name>[,<name>...]]... [--allow-system]
 /// [--max-glibc X.Y[.Z]] [--static] [--json]`.
 fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
-  let usage = "usage: pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--static] [--json]"
+  let usage = "usage: pionc diag deps <bin> [--allow <lib>[,<lib>...]]... [--allow-system] [--max-glibc X.Y[.Z]] [--max-macos X.Y[.Z]] [--static] [--json]"
   let mut as_json = false
   let mut scan = 3
   while scan < args.length() {
@@ -900,6 +1108,7 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
   let mut allow_given = false
   let mut allow_system = false
   let mut max_glibc = ""
+  let mut max_macos = ""
   let mut want_static = false
   let mut i = 3
   while i < args.length() {
@@ -913,7 +1122,7 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
       return 0
     } else if a == "--json" {
       ()
-    } else if (a == "--allow" || a == "--max-glibc") && i + 1 >= args.length() {
+    } else if (a == "--allow" || a == "--max-glibc" || a == "--max-macos") && i + 1 >= args.length() {
       return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_USAGE", "missing value for " + a + "; " + usage)
     } else if a == "--allow" || drv_starts_with(a, "--allow=") {
       let v = if a == "--allow" {
@@ -941,6 +1150,21 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
           "--max-glibc expects X.Y or X.Y.Z (e.g. 2.28), got `" + max_glibc + "`",
         )
       }
+    } else if a == "--max-macos" || drv_starts_with(a, "--max-macos=") {
+      max_macos = if a == "--max-macos" {
+        i = i + 1
+        args[i]
+      } else {
+        slice_str(a, 12, a.length())
+      }
+      if dd_glibc_ver(max_macos) is None {
+        return drv_cmd_fail_code(
+          world,
+          as_json,
+          "E_DIAG_DEPS_USAGE",
+          "--max-macos expects X.Y or X.Y.Z (e.g. 11.0), got `" + max_macos + "`",
+        )
+      }
     } else if a == "--static" {
       want_static = true
     } else if drv_starts_with(a, "-") || file != "" {
@@ -961,7 +1185,9 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
     Ok(r) => r
     Err(e) => return drv_cmd_fail_code(world, as_json, "E_DIAG_DEPS_FORMAT", file + ": " + e)
   }
-  let is_static = rep.format == "elf64" && rep.interp == "" && rep.needed.length() == 0
+  // Only an executable can be static: a shared object without dependencies
+  // is just that (`kind: "shared"`).
+  let is_static = rep.format == "elf64" && rep.kind != "shared" && rep.interp == "" && rep.needed.length() == 0
   let glibc_max = dd_glibc_max(rep.glibc_versions)
   // Gates: (kind, subject, detail).
   let viols : Array[(String, String, String)] = []
@@ -987,6 +1213,12 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
       n = n + 1
     }
   }
+  // A gate whose field the format does not record rejects (it cannot be
+  // shown to hold); an empty field the format does record passes (an ELF
+  // without `GLIBC_*` requirements needs no particular glibc).
+  if max_glibc != "" && rep.format != "elf64" {
+    viols.push(("not_applicable", "--max-glibc", rep.format + " records no glibc requirements (ELF only)"))
+  }
   if max_glibc != "" {
     match (dd_glibc_ver(max_glibc), dd_glibc_ver(glibc_max)) {
       (Some(lim), Some(got)) =>
@@ -996,11 +1228,47 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
       _ => ()
     }
   }
+  // The minimum macOS version a Mach-O declares is its glibc floor, read
+  // only from a `macos` version command: a Mach-O without one (none at all,
+  // or only iOS / Mac Catalyst ones, whose minos counts iOS versions)
+  // cannot be shown to run on the floor, and other formats record none.
+  if max_macos != "" && rep.format != "macho64" {
+    viols.push(("not_applicable", "--max-macos", rep.format + " records no macOS version (Mach-O only)"))
+  } else if max_macos != "" {
+    let mut mac = ""
+    let mut q = 0
+    while q < rep.os_versions.length() {
+      if rep.os_versions[q].0 == "macos" {
+        mac = rep.os_versions[q].1
+      }
+      q = q + 1
+    }
+    match (dd_glibc_ver(max_macos), dd_glibc_ver(mac)) {
+      (Some(lim), Some(got)) =>
+        if dd_ver_gt(got, lim) {
+          viols.push(("macos_too_new", "minos " + mac, "needs macOS " + mac + " > --max-macos " + max_macos))
+        }
+      _ =>
+        viols.push(
+          (
+            "macos_too_new",
+            "minos unknown",
+            if rep.os_versions.length() == 0 {
+              "no minimum macOS version recorded (LC_BUILD_VERSION)"
+            } else {
+              "no macOS version command (platform " + rep.platform + ")"
+            },
+          ),
+        )
+    }
+  }
   if want_static && !is_static {
     let what = if rep.interp != "" {
       "PT_INTERP " + rep.interp
     } else if rep.needed.length() > 0 {
       rep.needed.length().to_string() + " dynamic dependencies"
+    } else if rep.kind == "shared" {
+      "a shared object, not an executable"
     } else {
       rep.format + " executables always load system libraries"
     }
@@ -1031,15 +1299,44 @@ fn drv_run_diag_deps_cmd(world : World, args : Array[String]) -> Int {
     sb.write_string(",\"file\":" + json_quote(file))
     sb.write_string(",\"format\":" + json_quote(rep.format))
     sb.write_string(",\"machine\":" + json_quote(rep.machine))
+    sb.write_string(",\"kind\":" + json_quote(rep.kind))
     sb.write_string(",\"static\":" + is_static.to_string())
     sb.write_string(",\"interp\":" + (if rep.interp == "" { "null" } else { json_quote(rep.interp) }))
     sb.write_string(",\"needed\":" + drv_json_str_array(rep.needed))
     sb.write_string(",\"glibc_max\":" + (if glibc_max == "" { "null" } else { json_quote(glibc_max) }))
     sb.write_string(",\"glibc_versions\":" + drv_json_str_array(rep.glibc_versions))
+    sb.write_string(",\"min_os\":" + (if rep.min_os == "" { "null" } else { json_quote(rep.min_os) }))
+    sb.write_string(",\"platform\":" + (if rep.platform == "" { "null" } else { json_quote(rep.platform) }))
+    let plats = StringBuilder()
+    let mut q = 0
+    while q < rep.os_versions.length() {
+      plats.write_string(
+        (if q > 0 { "," } else { "" }) +
+        "{\"platform\":" +
+        json_quote(rep.os_versions[q].0) +
+        ",\"min_os\":" +
+        json_quote(rep.os_versions[q].1) +
+        "}",
+      )
+      q = q + 1
+    }
+    sb.write_string(",\"platforms\":[" + plats.to_string() + "]")
     sb.write_string(",\"violations\":[" + viol.to_string() + "]}")
     io_println(world, sb.to_string())
   } else {
-    io_println(world, file + ": " + rep.format + " " + rep.machine + (if is_static { " static" } else { "" }))
+    io_println(
+      world,
+      file +
+      ": " +
+      rep.format +
+      " " +
+      rep.machine +
+      " " +
+      rep.kind +
+      (if is_static { " static" } else { "" }) +
+      (if rep.platform != "" { " " + rep.platform } else { "" }) +
+      (if rep.min_os != "" { " >= " + rep.min_os } else { "" }),
+    )
     if rep.interp != "" {
       io_println(world, "  interp " + rep.interp)
     }
@@ -1126,7 +1423,23 @@ fn diag_native_pe_tables_r(r : DdR) -> Result[(SymTab, Array[BinSection]), Strin
     return Err("COFF symbol table pointer and count disagree")
   }
   if symoff == 0L {
-    return Err("stripped PE executable: no COFF symbol table (rebuild without --strip / zig, or with a MinGW toolchain)")
+    // No COFF symbol table (every Zig / lld link): sections only; the
+    // report says `analysis: "partial"` and why (`diag_native_partial_reason`).
+    return Ok(
+      (
+        SymTab::{
+          format: fmt,
+          entries: [],
+          by_name: Map([]),
+          has_local_syms: false,
+          has_func_starts: false,
+          text_start: if text_start < 0L { 0L } else { text_start },
+          text_end: if text_end < 0L { 0L } else { text_end },
+          has_text_bounds: text_start >= 0L,
+        },
+        out_secs,
+      ),
+    )
   }
   if !dd_in(r, symoff, nsyms * 18L + 4L) {
     return Err("COFF symbol table out of bounds")

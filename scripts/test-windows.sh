@@ -685,6 +685,29 @@ pub fn main(w : World) -> Int {
   0
 }
 EOF
+# A package whose c_sources name no optimization level: `--release` adds
+# pionc's default for them (-Os; /O1 for cl.exe / clang-cl).
+mkdir -p "$MSVC_CS_WS/msvc_plain/src"
+cat <<'EOF' > "$MSVC_CS_WS/msvc_plain/plain_c.c"
+#include <stdint.h>
+int32_t msvc_plain_c(void) { return 99; }
+EOF
+cat <<'EOF' > "$MSVC_CS_WS/msvc_plain/pion.toml"
+[package]
+name = "msvc_plain"
+version = "0.1.0"
+
+[link]
+c_sources = ["plain_c.c"]
+EOF
+cat <<'EOF' > "$MSVC_CS_WS/msvc_plain/src/main.pion"
+extern "C" fn msvc_plain_c() -> Int = "msvc_plain_c"
+
+pub fn main(w : World) -> Int {
+  io_println(w, "msvc_plain=" + msvc_plain_c().to_string())
+  0
+}
+EOF
 cat <<'EOF' > "$MSVC_CS_WS/msvc_app/src/msvc_test.pion"
 test "msvc_cstub_ok" {
   debug_assert(msvc_total() == 936, "msvc_cstub_ok")
@@ -703,6 +726,9 @@ MSVC_EXE2_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_2.exe")"
 MSVC_EXE3_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_3.exe")"
 MSVC_EXE4_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_4.exe")"
 MSVC_EXE5_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_5.exe")"
+MSVC_EXE6_WIN="$(cygpath -w "$TMP_DIR/win_msvc_plain_rel.exe")"
+MSVC_PLAIN_WIN="$(cygpath -w "$MSVC_CS_WS/msvc_plain")"
+MSVC_CAS6_WIN="$(cygpath -w "$TMP_DIR/cas_win_msvc_plain")"
 MSVC_TR1_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_1.trace")"
 MSVC_TR2_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_2.trace")"
 MSVC_TR3_WIN="$(cygpath -w "$TMP_DIR/win_msvc_cstub_3.trace")"
@@ -861,6 +887,10 @@ set "_LINK_="
 set "LIB=%ORIG_LIB%;C:\Program Files\LLVM\lib_winlib_miss_probe"
 "${PIONC_WIN}" build --jobs 2 -o "${MSVC_EXE5_WIN}" "${MSVC_APP_WIN}" 2>"${MSVC_TR5_WIN}" || exit /b 16
 echo [MSVC_TIMER] after_build5_winlib_miss %TIME%
+set "LIB=%ORIG_LIB%"
+set "PION_CACHE_DIR=${MSVC_CAS6_WIN}"
+"${PIONC_WIN}" build --release -o "${MSVC_EXE6_WIN}" "${MSVC_PLAIN_WIN}" 2>nul || exit /b 17
+echo [MSVC_TIMER] after_build6_release_default_opt %TIME%
 EOF
 MSVC_BAT_WIN="$(cygpath -w "$MSVC_BAT")"
 MSVC_RC=0
@@ -896,6 +926,8 @@ MSVC_OUT4="$("$TMP_DIR/win_msvc_cstub_4.exe" | tr -d '\r')"
 [ "$MSVC_OUT4" = "msvc_cstub=936" ] || { echo "FAIL: WIN_CSTUB_PAR MSVC _LINK_-env output mismatch: '$MSVC_OUT4'" >&2; exit 1; }
 MSVC_OUT5="$("$TMP_DIR/win_msvc_cstub_5.exe" | tr -d '\r')"
 [ "$MSVC_OUT5" = "msvc_cstub=936" ] || { echo "FAIL: WIN_CSTUB_PAR MSVC switched-LIB output mismatch: '$MSVC_OUT5'" >&2; exit 1; }
+MSVC_OUT6="$("$TMP_DIR/win_msvc_plain_rel.exe" | tr -d '\r')"
+[ "$MSVC_OUT6" = "msvc_plain=99" ] || { echo "FAIL: WIN_CSTUB_PAR MSVC --release default-optimized c_sources output mismatch: '$MSVC_OUT6'" >&2; exit 1; }
 for _tr in "$TMP_DIR/win_msvc_cstub_1.trace" "$TMP_DIR/win_msvc_cstub_2.trace" "$TMP_DIR/win_msvc_cstub_test.trace"; do
   if grep -q "(local:" "$_tr"; then
     echo "FAIL: WIN_CSTUB_PAR MSVC fell back to local in $_tr" >&2
