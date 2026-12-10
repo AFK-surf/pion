@@ -251,6 +251,22 @@ pub fn draw(width : Int) -> Int {
 }
 ```
 
+### E_TEST_PARAMS
+
+A `test` or `bench` block's parameter list is something other than exactly one `World` parameter (for example `()`, two parameters, or a non-`World` type). Drop the list, or take the test binary's `World` with `(w : World)`; the `"maybe"` edit rewrites the list to that form.
+
+```pion before
+test "reads input" (path : String) {
+  debug_assert(path.length() > 0)
+}
+```
+
+```pion after
+test "reads input" (w : World) {
+  io_println(w, "ok")
+}
+```
+
 ### E_MISSING_TYPE
 
 A top-level function omits its return type annotation `-> T` (or an empty collection cannot have its element type inferred). Add the explicit type annotation.

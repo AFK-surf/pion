@@ -64,7 +64,7 @@ Standard library (`os`, `proc`, `json`, `http`, `tls`, ...) ships with pionc: `o
 `import "a"` then `pub use a::Foo` / `pub use a::Foo as Bar`: downstream `b::Bar` is `a::Foo` (same type, no wrapper, no `import "a"` needed). One explicit `pub` symbol per line; no `*`, no bare `use`.
 
 ### test | tests,debug_assert,bench,bench_loop | §3.2 | `test` and `bench` blocks
-`test "t" { debug_assert(f() == 3, "f") }` runs under `pionc test`; `bench "b" { bench_loop { f() } }` under `pionc bench`.
+`test "t" { debug_assert(f() == 3, "f") }` runs under `pionc test`; `bench "b" { bench_loop { f() } }` under `pionc bench`. `test "io" (w : World) { ... }` gets the test binary's `World` for IO (`E_TEST_PARAMS` for any other parameter list).
 
 ## types — Types, structs, enums, traits, Send
 
@@ -172,6 +172,7 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### E_BENCH_LOOP_DUPLICATE | - | §3.2 | Only one `bench_loop` per `bench`
 ### E_BENCH_LOOP_CONTROL_FLOW | - | §3.2 | return/break/continue may not leave `bench_loop`
 ### E_DEV_DEPENDENCY_IMPORT | - | §6 | Dev-dependency imported outside `*_test.pion`
+### E_TEST_BUILD_BIN_NO_MAIN | - | §5.3 | `[test] build_bin = true` on a package without `fn main`
 ### E_DUPLICATE_C_SYMBOL | - | §6 | Two packages export the same `extern "C"` symbol
 ### E_DUPLICATE_PACKAGE | - | §6 | Package name used twice in the workspace
 ### E_DUP_DEF | duplicate | §6 | Something is defined twice; rename one
@@ -251,7 +252,7 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### fmt | - | - | pionc fmt
 
 ### test | - | §5.3 | pionc test
-`--no-run [-o <out>]` builds test binaries and prints paths + ordered test names (`--json`) without running tests.
+`--no-run [-o <out>]` builds test binaries and prints paths + ordered test names (`--json`) without running tests. `[test] build_bin = true` in `pion.toml` builds the package executable first and exports `PION_TEST_BIN` (`std/cmdtest`).
 
 ### doc | - | §5.4 | pionc doc
 

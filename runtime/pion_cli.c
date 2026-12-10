@@ -511,6 +511,218 @@ static int pion_cli_win_append_quoted(wchar_t **buf, size_t *len, size_t *cap, c
     return 0;
 }
 
+/* `pion_cli_exec_env`: see the POSIX definition for the contract. */
+static SRWLOCK g_cli_exec_env_lock = SRWLOCK_INIT;
+
+static int pion_cli_env_key_eq_ci(const wchar_t *a, size_t alen, const wchar_t *b, size_t blen) {
+    if (alen != blen) return 0;
+    for (size_t i = 0; i < alen; i++) {
+        wchar_t x = a[i], y = b[i];
+        if (x >= L'a' && x <= L'z') x = (wchar_t)(x - 32);
+        if (y >= L'a' && y <= L'z') y = (wchar_t)(y - 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static size_t pion_cli_env_key_len(const wchar_t *e) {
+    /* `=C:=C:\x` style drive entries keep their leading `=` in the key. */
+    const wchar_t *eq = wcschr(e + (e[0] == L'=' ? 1 : 0), L'=');
+    return eq ? (size_t)(eq - e) : wcslen(e);
+}
+
+uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                           int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    if (exit_code_out) *exit_code_out = 127;
+    if (out_len) *out_len = 0;
+    if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
+    /* Command line: every NUL-terminated argv item quoted. */
+    wchar_t *cmd = NULL;
+    size_t clen = 0, ccap = 0;
+    for (int64_t i = 0; i < argv_len;) {
+        size_t n = strlen(argv_blob + i);
+        wchar_t *wa = n == 0 ? (wchar_t *)calloc(1, sizeof(wchar_t)) : pion_cli_utf8_to_wide(argv_blob + i, n);
+        if (!wa || pion_cli_win_append_quoted(&cmd, &clen, &ccap, wa) != 0) {
+            free(wa);
+            free(cmd);
+            return NULL;
+        }
+        free(wa);
+        i += (int64_t)n + 1;
+    }
+    if (!cmd) return NULL;
+    /* Edits: `K=V` sets, `K` unsets (any number). */
+    int max_edits = 0;
+    for (int64_t i = 0; env_blob && i < env_len; i++) {
+        if (env_blob[i] == '\0') max_edits++;
+    }
+    wchar_t **edits = (wchar_t **)calloc((size_t)max_edits + 1, sizeof(wchar_t *));
+    if (!edits) {
+        free(cmd);
+        return NULL;
+    }
+    int n_edits = 0;
+    for (int64_t i = 0; env_blob && i < env_len && n_edits < max_edits;) {
+        size_t n = strnlen(env_blob + i, (size_t)(env_len - i));
+        if (n > 0) {
+            wchar_t *we = pion_cli_utf8_to_wide(env_blob + i, n);
+            if (!we) {
+                for (int k = 0; k < n_edits; k++) free(edits[k]);
+                free(edits);
+                free(cmd);
+                return NULL;
+            }
+            edits[n_edits++] = we;
+        }
+        i += (int64_t)n + 1;
+    }
+    wchar_t *cur = GetEnvironmentStringsW();
+    size_t blen = 0, bcap = 4096;
+    wchar_t *block = (wchar_t *)malloc(bcap * sizeof(wchar_t));
+    int ok_block = block != NULL;
+    for (int pass = 0; pass < 2 && ok_block; pass++) {
+        const wchar_t *e = cur;
+        int ei = 0;
+        while (ok_block) {
+            const wchar_t *item = NULL;
+            if (pass == 0) {
+                if (!e || !*e) break;
+                item = e;
+                e += wcslen(e) + 1;
+                size_t kl = pion_cli_env_key_len(item);
+                int drop = 0;
+                for (int k = 0; k < n_edits && !drop; k++) {
+                    drop = pion_cli_env_key_eq_ci(item, kl, edits[k], pion_cli_env_key_len(edits[k]));
+                }
+                if (drop) continue;
+            } else {
+                if (ei >= n_edits) break;
+                item = edits[ei++];
+                if (!wcschr(item, L'=')) continue;
+            }
+            size_t il = wcslen(item);
+            if (blen + il + 2 > bcap) {
+                while (blen + il + 2 > bcap) bcap *= 2;
+                wchar_t *nb = (wchar_t *)realloc(block, bcap * sizeof(wchar_t));
+                if (!nb) { ok_block = 0; break; }
+                block = nb;
+            }
+            memcpy(block + blen, item, il * sizeof(wchar_t));
+            blen += il;
+            block[blen++] = L'\0';
+        }
+    }
+    if (cur) FreeEnvironmentStringsW(cur);
+    for (int k = 0; k < n_edits; k++) free(edits[k]);
+    free(edits);
+    if (!ok_block) {
+        free(block);
+        free(cmd);
+        return NULL;
+    }
+    if (blen == 0) block[blen++] = L'\0';
+    block[blen++] = L'\0';
+
+    SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = FALSE;
+    AcquireSRWLockExclusive(&g_cli_exec_env_lock);
+    /* Inheritable handles live only inside this lock and reach the child
+     * through an explicit handle list, so concurrent spawns never leak them. */
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    BOOL piped = !capture || CreatePipe(&rd, &wr, &sa, 0);
+    if (piped && capture) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    if (piped && nul_in != INVALID_HANDLE_VALUE) {
+        HANDLE h_out = capture ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
+        HANDLE h_err = GetStdHandle(STD_ERROR_HANDLE);
+        STARTUPINFOEXW siex;
+        memset(&siex, 0, sizeof(siex));
+        siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOW);
+        siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdInput = nul_in;
+        siex.StartupInfo.hStdOutput = h_out;
+        siex.StartupInfo.hStdError = h_err;
+        HANDLE raw[3] = { nul_in, h_out, h_err };
+        HANDLE list[3];
+        DWORD n = 0;
+        for (int i = 0; i < 3; i++) {
+            DWORD fl = 0;
+            HANDLE h = raw[i];
+            if (!h || h == INVALID_HANDLE_VALUE || !GetHandleInformation(h, &fl) || !(fl & HANDLE_FLAG_INHERIT)) continue;
+            DWORD j = 0;
+            while (j < n && list[j] != h) j++;
+            if (j == n) list[n++] = h;
+        }
+        DWORD flags = CREATE_UNICODE_ENVIRONMENT;
+        LPPROC_THREAD_ATTRIBUTE_LIST al = NULL;
+        BOOL inherit = FALSE;
+        if (n > 0) {
+            SIZE_T asz = 0;
+            (void)InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+            al = asz > 0 ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(asz) : NULL;
+            if (al && InitializeProcThreadAttributeList(al, 1, 0, &asz)) {
+                if (UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list,
+                                              (SIZE_T)n * sizeof(HANDLE), NULL, NULL)) {
+                    siex.StartupInfo.cb = (DWORD)sizeof(siex);
+                    siex.lpAttributeList = al;
+                    flags |= EXTENDED_STARTUPINFO_PRESENT;
+                    inherit = TRUE;
+                } else {
+                    DeleteProcThreadAttributeList(al);
+                    free(al);
+                    al = NULL;
+                }
+            } else {
+                free(al);
+                al = NULL;
+            }
+        }
+        ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit, flags, block, NULL, &siex.StartupInfo, &pi);
+        if (al) {
+            DeleteProcThreadAttributeList(al);
+            free(al);
+        }
+    }
+    if (wr) CloseHandle(wr);
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    ReleaseSRWLockExclusive(&g_cli_exec_env_lock);
+    free(cmd);
+    free(block);
+    if (!ok) {
+        if (rd) CloseHandle(rd);
+        return NULL;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (capture) {
+        size_t cap = 4096;
+        buf = (uint8_t *)malloc(cap);
+        while (buf) {
+            if (len + 4096 > cap) {
+                cap *= 2;
+                uint8_t *nb = (uint8_t *)realloc(buf, cap);
+                if (!nb) { free(buf); buf = NULL; break; }
+                buf = nb;
+            }
+            DWORD got = 0;
+            if (!ReadFile(rd, buf + len, (DWORD)(cap - len), &got, NULL) || got == 0) break;
+            len += (size_t)got;
+        }
+        CloseHandle(rd);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (exit_code_out) *exit_code_out = (int32_t)code;
+    if (out_len) *out_len = (int64_t)len;
+    return buf;
+}
+
 int64_t pion_cli_spawn_ws_worker(const char *exe, const char *spec_path,
                                  const char *res_path, const char *expected_fp,
                                  const char *parent_pid_str) {
@@ -2396,6 +2608,157 @@ int32_t pion_cli_is_native_exe(const char *path) {
 char *pion_fs_readlink(const char *path) {
     if (!path || !*path) return NULL;
     return pion_cli_readlink(path);
+}
+
+/* Runs a child for `pionc test`: `argv_blob` holds `argv_len` bytes of
+ * NUL-terminated arguments (argv[0] resolved through PATH); the child's
+ * environment is this process's with the NUL-terminated `env_blob` edits
+ * applied (`KEY=VALUE` sets, a bare `KEY` removes; at most 64); its stdin
+ * is the null device. `capture` = 1 pipes stdout into the returned malloc'd
+ * buffer (`*out_len` bytes, free with `pion_cli_free_buf`; stderr inherited),
+ * 0 inherits stdout and returns NULL. `*exit_code_out` is the exit code,
+ * 128 + signal, or 127 when the child could not be started (then NULL). */
+#if !defined(__linux__) && !defined(__APPLE__)
+static pthread_mutex_t g_cli_exec_env_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static int pion_cli_env_key_match(const char *entry, const char *edit) {
+    size_t kl = 0;
+    while (edit[kl] && edit[kl] != '=') kl++;
+    return strncmp(entry, edit, kl) == 0 && entry[kl] == '=';
+}
+
+uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *env_blob, int64_t env_len,
+                           int32_t capture, int32_t *exit_code_out, int64_t *out_len) {
+    if (exit_code_out) *exit_code_out = 127;
+    if (out_len) *out_len = 0;
+    if (!argv_blob || argv_len <= 0 || argv_blob[argv_len - 1] != '\0') return NULL;
+    size_t argc = 0;
+    for (int64_t i = 0; i < argv_len; i++) {
+        if (argv_blob[i] == '\0') argc++;
+    }
+    size_t max_edits = 0;
+    for (int64_t i = 0; env_blob && i < env_len; i++) {
+        if (env_blob[i] == '\0') max_edits++;
+    }
+    const char **edits = (const char **)calloc(max_edits + 1, sizeof(char *));
+    size_t n_edits = 0;
+    for (int64_t i = 0; edits && env_blob && i < env_len && n_edits < max_edits;) {
+        size_t n = strnlen(env_blob + i, (size_t)(env_len - i));
+        if (n > 0 && (int64_t)n < env_len - i) edits[n_edits++] = env_blob + i;
+        i += (int64_t)n + 1;
+    }
+    size_t n_env = 0;
+    while (environ && environ[n_env]) n_env++;
+    char **argv = (char **)calloc(argc + 1, sizeof(char *));
+    char **envp = (char **)calloc(n_env + n_edits + 1, sizeof(char *));
+    if (!argv || !envp || !edits) {
+        free(argv);
+        free(envp);
+        free(edits);
+        return NULL;
+    }
+    size_t ai = 0;
+    for (int64_t i = 0; i < argv_len; i += (int64_t)strlen(argv_blob + i) + 1) argv[ai++] = (char *)(argv_blob + i);
+    size_t ne = 0;
+    for (size_t i = 0; i < n_env; i++) {
+        int drop = 0;
+        for (size_t k = 0; k < n_edits && !drop; k++) drop = pion_cli_env_key_match(environ[i], edits[k]);
+        if (!drop) envp[ne++] = environ[i];
+    }
+    for (size_t k = 0; k < n_edits; k++) {
+        if (strchr(edits[k], '=')) envp[ne++] = (char *)edits[k];
+    }
+    int pfd[2] = {-1, -1};
+    pid_t pid = 0;
+    int rc = -1;
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        free(argv);
+        free(envp);
+        free(edits);
+        return NULL;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        free(argv);
+        free(envp);
+        free(edits);
+        return NULL;
+    }
+#if !defined(__linux__) && !defined(__APPLE__)
+    pthread_mutex_lock(&g_cli_exec_env_mu);
+#endif
+    int prc = 0;
+    if (capture) {
+#ifdef __linux__
+        prc = pipe2(pfd, O_CLOEXEC);
+#else
+        prc = pipe(pfd);
+        if (prc == 0) {
+            (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        }
+#endif
+    }
+    if (prc == 0) {
+        int frc = posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+#ifdef __APPLE__
+        /* Lock-free: only the stdio slots reach the child (no other thread's pipe). */
+        if (frc == 0) frc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        for (int fd = 1; fd <= 2 && frc == 0; fd++) {
+            if (fd == STDOUT_FILENO && capture) continue;
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0 && !(fl & FD_CLOEXEC)) frc = posix_spawn_file_actions_addinherit_np(&fa, fd);
+        }
+#endif
+        if (frc == 0 && capture) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+        if (frc == 0) rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, envp);
+    }
+#if !defined(__linux__) && !defined(__APPLE__)
+    pthread_mutex_unlock(&g_cli_exec_env_mu);
+#endif
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    free(argv);
+    free(envp);
+    free(edits);
+    if (pfd[1] >= 0) close(pfd[1]);
+    if (prc != 0 || rc != 0) {
+        if (pfd[0] >= 0) close(pfd[0]);
+        return NULL;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (capture) {
+        size_t cap = 4096;
+        buf = (uint8_t *)malloc(cap);
+        while (buf) {
+            if (len + 4096 > cap) {
+                cap *= 2;
+                uint8_t *nb = (uint8_t *)realloc(buf, cap);
+                if (!nb) { free(buf); buf = NULL; break; }
+                buf = nb;
+            }
+            ssize_t got = read(pfd[0], buf + len, cap - len);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            len += (size_t)got;
+        }
+        close(pfd[0]);
+    }
+    int status = 0;
+    int32_t code = -1;
+    int waited = 0;
+    while (!(waited = waitpid(pid, &status, 0) >= 0)) {
+        if (errno != EINTR) break;
+    }
+    if (waited && WIFEXITED(status)) code = WEXITSTATUS(status);
+    else if (waited && WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+    if (exit_code_out) *exit_code_out = code;
+    if (out_len) *out_len = (int64_t)len;
+    return buf;
 }
 
 #endif /* _WIN32 */

@@ -1081,3 +1081,490 @@ test "a failed exec_replace with new_process_group leaves the process group as i
   }
   debug_assert(c_test_getpgid() == before, "process group restored: " + before.to_string() + " -> " + c_test_getpgid().to_string())
 }
+
+test "child_communicate: stdin round trip, both streams, empty input, PTY rejected, deadline" (w : World) {
+  let timing_t0 = clock_now_ms(w)
+  let win = is_windows()
+  // 300 KiB through `cat`: more than any pipe buffer in both directions.
+  let cat = if win { ["cmd.exe", "/c", "findstr .*"] } else { ["/bin/sh", "-c", "cat; printf 'tail' >&2"] }
+  let input = Bytes::new(307200)
+  let mut i = 0
+  while i < input.length() {
+    input[i] = (if i % 64 == 63 { 10 } else { 97 + i % 26 }).to_byte()
+    i = i + 1
+  }
+  let c = match child_spawn(w, cat, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  match child_communicate(w, c, input, 60000) {
+    Ok(r) => {
+      debug_assert(!r.timed_out, "timed out")
+      debug_assert(r.stdin_written == input.length().to_int64(), "stdin_written " + r.stdin_written.to_string())
+      let out = r.stdout.to_string().replace("\r\n", "\n")
+      debug_assert(out == input.to_string(), "stdout length " + out.length().to_string())
+      if !win {
+        debug_assert(r.stderr.to_string() == "tail", r.stderr.to_string())
+      }
+    }
+    Err(e) => panic(e)
+  }
+  debug_assert(child_wait(w, c) is Ok(ExitStatus::Exited(0)), "cat exit")
+  child_close(w, c)
+  // Empty input: stdin is closed at once, so `cat` ends.
+  let c2 = match child_spawn(w, cat, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  match child_communicate(w, c2, Bytes::new(0), 60000) {
+    Ok(r) => debug_assert(!r.timed_out && r.stdout.length() == 0, "empty input")
+    Err(e) => panic(e)
+  }
+  debug_assert(child_wait(w, c2) is Ok(_), "cat wait")
+  child_close(w, c2)
+  // A child that never reads stdin nor exits: the deadline ends it at once.
+  let hang = if win { ["cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul"] } else { ["/bin/sh", "-c", "sleep 30"] }
+  let c3 = match child_spawn(w, hang, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let t0 = clock_now_ms(w)
+  match child_communicate(w, c3, Bytes::new(1048576), 300) {
+    Ok(r) => {
+      debug_assert(r.timed_out, "expected a timeout")
+      debug_assert(r.stdin_written < 1048576L, "a child that never reads took all of stdin")
+    }
+    Err(e) => panic(e)
+  }
+  debug_assert(clock_now_ms(w) - t0 < 10000L, "deadline not honored")
+  debug_assert(child_kill_tree(w, c3) is Ok(_), "kill")
+  debug_assert(child_wait(w, c3) is Ok(_), "wait after kill")
+  child_close(w, c3)
+  // A child that exits without reading stdin: a broken pipe is not an
+  // error, `stdin_written` tells how much the pipe took.
+  let quit = if win { ["cmd.exe", "/c", "exit 0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let c4 = match child_spawn(w, quit, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  match child_communicate(w, c4, Bytes::new(4194304), 60000) {
+    Ok(r) => {
+      debug_assert(!r.timed_out, "early stdin close timed out")
+      debug_assert(r.stdin_written < 4194304L, "4 MiB accepted by a child that never read")
+    }
+    Err(e) => panic(e)
+  }
+  debug_assert(child_wait(w, c4) is Ok(ExitStatus::Exited(0)), "quit exit")
+  // Repeated call: stdin is already closed, outputs at EOF.
+  match child_communicate(w, c4, "more".to_bytes(), 1000) {
+    Ok(r) => debug_assert(!r.timed_out && r.stdin_written == 0L && r.stdout.length() == 0, "second call")
+    Err(e) => panic(e)
+  }
+  child_close(w, c4)
+  // A PTY child (ConPTY on Windows) is rejected.
+  let pty_argv = if win { ["cmd.exe", "/c", "exit 0"] } else { ["/bin/sh", "-c", "true"] }
+  let p = match pty_spawn(w, pty_argv, 80, 24, spawn_options()) {
+    Ok(p) => p
+    Err(e) => panic(e)
+  }
+  debug_assert(communicate_impl(p.handle, Bytes::new(0), 100, -1L) is Err(_), "PTY must be rejected")
+  let _ = pty_kill_tree(w, p)
+  let _ = pty_wait(w, p)
+  pty_close(w, p)
+  test_timing(w, "child_communicate: stdin round trip, both streams, empty input, PTY rejected, deadline", timing_t0)
+}
+
+/// One spawn of `argv` with the given input and deadline; the child is
+/// killed and reaped afterwards. Returns the result and the elapsed ms.
+fn comm_once(w : World, argv : Array[String], input : Bytes, timeout_ms : Int) -> (Communicated, Int64) {
+  let c = match child_spawn(w, argv, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let t0 = clock_now_ms(w)
+  let r = match child_communicate(w, c, input, timeout_ms) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+  let ms = clock_now_ms(w) - t0
+  let _ = child_kill_tree(w, c)
+  let _ = child_wait(w, c)
+  child_close(w, c)
+  (r, ms)
+}
+
+test "child_communicate stress: deadlines hold for silent, flooding and non-reading children" (w : World) {
+  let timing_t0 = clock_now_ms(w)
+  let win = is_windows()
+  let sleeper = if win { ["cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul"] } else { ["/bin/sh", "-c", "sleep 30"] }
+  let flood = if win { ["cmd.exe", "/c", "for /l %i in (1,0,2) do @echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"] } else { ["/bin/sh", "-c", "while :; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; done"] }
+  let rounds = match env_get(w, "PION_PROC_STRESS") {
+    Some(v) =>
+    match v.to_int() {
+      Some(n) => if n > 0 { n } else { 1 }
+      None => 1
+    }
+    None => 1
+  }
+  let mut round = 0
+  while round < rounds {
+    // timeout_ms = 0: one round of work, then back at once.
+    let (r0, ms0) = comm_once(w, sleeper, Bytes::new(1048576), 0)
+    debug_assert(r0.timed_out, "timeout 0 did not time out")
+    debug_assert(ms0 < 5000L, "timeout 0 took " + ms0.to_string() + " ms")
+    // A child that never reads stdin, input far beyond any pipe buffer.
+    let (r1, ms1) = comm_once(w, sleeper, Bytes::new(8388608), 100)
+    debug_assert(r1.timed_out && r1.stdin_written < 8388608L, "non-reader")
+    debug_assert(ms1 < 5000L, "non-reader took " + ms1.to_string() + " ms")
+    // A child flooding stdout: back on time. The 100 ms window starts only
+    // once the child has printed (process start-up is not timed).
+    let fc = match child_spawn(w, flood, spawn_options()) {
+      Ok(c) => c
+      Err(e) => panic(e)
+    }
+    match child_read_stdout_timeout(w, fc, 64, 20000) {
+      Ok(ReadChunk::Data(_)) => ()
+      _ => panic("flood printed nothing within 20 s")
+    }
+    let t2 = clock_now_ms(w)
+    let r2 = match child_communicate(w, fc, Bytes::new(0), 100) {
+      Ok(r) => r
+      Err(e) => panic(e)
+    }
+    let ms2 = clock_now_ms(w) - t2
+    let _ = child_kill_tree(w, fc)
+    let _ = child_wait(w, fc)
+    child_close(w, fc)
+    debug_assert(r2.timed_out, "flood did not time out")
+    debug_assert(ms2 < 5000L, "flood took " + ms2.to_string() + " ms")
+    round = round + 1
+  }
+  test_timing(w, "child_communicate stress: deadlines hold for silent, flooding and non-reading children", timing_t0)
+}
+
+test "child_communicate: state after a timeout matches the contract" (w : World) {
+  let timing_t0 = clock_now_ms(w)
+  let win = is_windows()
+  let talker = if win { ["cmd.exe", "/c", "echo first & ping -n 30 127.0.0.1 >nul"] } else { ["/bin/sh", "-c", "echo first; sleep 30"] }
+  let c = match child_spawn(w, talker, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let r = match child_communicate(w, c, Bytes::new(16), 300) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+  debug_assert(r.timed_out, "expected a timeout")
+  // stdin is closed, the child still runs, stdout is still readable.
+  debug_assert(child_write_stdin(w, c, "x".to_bytes()) is Err(_), "stdin still open after communicate")
+  debug_assert(child_try_wait(w, c) is Ok(None), "child no longer running after a timeout")
+  debug_assert(child_read_stdout_timeout(w, c, 4096, 50) is Ok(_), "stdout not readable after a timeout")
+  debug_assert(child_kill_tree(w, c) is Ok(_), "kill")
+  debug_assert(child_wait(w, c) is Ok(_), "wait")
+  child_close(w, c)
+  test_timing(w, "child_communicate: state after a timeout matches the contract", timing_t0)
+}
+
+test "child_communicate C layer: max_bytes per stream returns what was read with a FileTooLarge record" (w : World) {
+  let timing_t0 = clock_now_ms(w)
+  let win = is_windows()
+  // An endless stream of short lines on stdout only; stderr silent.
+  let flood = if win { ["cmd.exe", "/c", "for /l %i in (1,0,2) do @echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"] } else { ["/bin/sh", "-c", "while :; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; done"] }
+  let limit = 4096L
+  let c = match child_spawn(w, flood, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  match communicate_impl(c.handle, Bytes::new(0), 30000, limit) {
+    Ok((r, code, note)) => {
+      debug_assert(code == COMM_TOO_LARGE, "code " + code.to_string())
+      debug_assert(!r.timed_out, "the limit is not a timeout")
+      let n = r.stdout.length().to_int64()
+      // POSIX reads at most one byte past the limit, Windows one 64 KiB buffer.
+      let slack = if win { 65536L } else { 1L }
+      debug_assert(n > limit && n <= limit + slack, "stdout bytes " + n.to_string())
+      debug_assert(r.stderr.length() == 0, "stderr")
+      debug_assert(note.contains("stdout") && note.contains("4096"), note)
+    }
+    Err(e) => panic(e)
+  }
+  // The C layer neither signals nor reaps: the child still runs.
+  debug_assert(child_try_wait(w, c) is Ok(None), "the limit ended the child")
+  debug_assert(child_kill_tree(w, c) is Ok(_), "kill")
+  debug_assert(child_wait(w, c) is Ok(_), "wait")
+  child_close(w, c)
+  // Under the limit: an ordinary completion; max_bytes = 0 with no output too.
+  let quiet = if win { ["cmd.exe", "/c", "echo hi"] } else { ["/bin/sh", "-c", "echo hi"] }
+  let c2 = match child_spawn(w, quiet, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  match communicate_impl(c2.handle, Bytes::new(0), 30000, 1000L) {
+    Ok((r, code, _)) => debug_assert(code == COMM_DONE && r.stdout.to_string().starts_with("hi"), "under the limit")
+    Err(e) => panic(e)
+  }
+  let _ = child_wait(w, c2)
+  child_close(w, c2)
+  let c3 = match child_spawn(w, quiet, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  match communicate_impl(c3.handle, Bytes::new(0), 30000, 0L) {
+    Ok((r, code, _)) => debug_assert(code == COMM_TOO_LARGE && r.stdout.length() >= 1, "max_bytes 0")
+    Err(e) => panic(e)
+  }
+  let _ = child_kill_tree(w, c3)
+  let _ = child_wait(w, c3)
+  child_close(w, c3)
+  test_timing(w, "child_communicate C layer: max_bytes per stream returns what was read with a FileTooLarge record", timing_t0)
+}
+
+test "child_communicate C layer: a timeout still returns what the child last printed" (w : World) {
+  let timing_t0 = clock_now_ms(w)
+  let win = is_windows()
+  let talker = if win { ["cmd.exe", "/c", "echo last words & ping -n 30 127.0.0.1 >nul"] } else { ["/bin/sh", "-c", "echo last words; sleep 30"] }
+  let c = match child_spawn(w, talker, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  // Short deadlines, repeated (each call collects what arrived so far): no
+  // assumption on how fast the child prints, only that a timed-out call hands
+  // back its output. Gives up after about 20 s.
+  let sb = StringBuilder()
+  let mut tries = 0
+  while tries < 40 && !sb.to_string().contains("last words") {
+    match communicate_impl(c.handle, Bytes::new(0), 500, -1L) {
+      Ok((r, code, _)) => {
+        debug_assert(code == COMM_TIMEOUT && r.timed_out, "expected a timeout")
+        sb.write_string(r.stdout.to_string())
+      }
+      Err(e) => panic(e)
+    }
+    tries = tries + 1
+  }
+  debug_assert(sb.to_string().contains("last words"), "lost the last output: " + sb.to_string())
+  let _ = child_kill_tree(w, c)
+  let _ = child_wait(w, c)
+  child_close(w, c)
+  test_timing(w, "child_communicate C layer: a timeout still returns what the child last printed", timing_t0)
+}
+
+test "child_communicate C layer: huge max_bytes, and a busy stream does not starve a finished one" (w : World) {
+  let timing_t0 = clock_now_ms(w)
+  let win = is_windows()
+  let quiet = if win { ["cmd.exe", "/c", "echo hi"] } else { ["/bin/sh", "-c", "echo hi"] }
+  // A limit near Int64's maximum behaves as "no limit" (no overflow).
+  for lim in [9223372036854775807L, 9223372036854775806L] {
+    let c = match child_spawn(w, quiet, spawn_options()) {
+      Ok(c) => c
+      Err(e) => panic(e)
+    }
+    match communicate_impl(c.handle, Bytes::new(0), 30000, lim) {
+      Ok((r, code, _)) => debug_assert(code == COMM_DONE && r.stdout.to_string().starts_with("hi"), "limit " + lim.to_string())
+      Err(e) => panic(e)
+    }
+    let _ = child_wait(w, c)
+    child_close(w, c)
+  }
+  // stderr gets a short line first, then stdout floods past the limit: the
+  // stderr line must be in the result when the limit ends the call. A read of
+  // a pipe that holds data completes at once with what is there, so even a
+  // slow writer (a cmd.exe echo loop) keeps stdout completing
+  // round after round; 256 KiB is many rounds and keeps the test short.
+  let both = if win {
+    ["cmd.exe", "/c", "echo marker 1>&2 & for /l %i in (1,0,2) do @echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"]
+  } else {
+    ["/bin/sh", "-c", "echo marker >&2; while :; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy; done"]
+  }
+  let c2 = match child_spawn(w, both, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  match communicate_impl(c2.handle, Bytes::new(0), 30000, 262144L) {
+    Ok((r, code, _)) => {
+      debug_assert(code == COMM_TOO_LARGE, "code " + code.to_string())
+      debug_assert(r.stderr.to_string().contains("marker"), "stderr starved: " + r.stderr.length().to_string() + " bytes")
+    }
+    Err(e) => panic(e)
+  }
+  let _ = child_kill_tree(w, c2)
+  let _ = child_wait(w, c2)
+  child_close(w, c2)
+  test_timing(w, "child_communicate C layer: huge max_bytes, and a busy stream does not starve a finished one", timing_t0)
+}
+
+/// With `PION_PROC_TEST_TIMING=1` (the Windows CI job sets it, to keep an
+/// eye on its time budget): one stderr line with a test's wall time.
+fn test_timing(w : World, name : String, t0 : Int64) -> Unit {
+  if env_get(w, "PION_PROC_TEST_TIMING") == Some("1") {
+    io_eprintln(w, "std/proc test timing: " + name + ": " + (clock_now_ms(w) - t0).to_string() + " ms")
+  }
+}
+
+/// One raw `pion_proc_communicate` call, with the slots read as the C layer
+/// left them (NULL-ness included).
+struct RawComm {
+  rc : Int
+  out_null : Bool
+  out_len : Int64
+  err_null : Bool
+  err_len : Int64
+  written : Int64
+  kind : Int64
+  code : Int64
+  msg : String
+  out : String
+}
+
+fn raw_comm(handle : Ptr, input : Bytes, timeout_ms : Int, max_bytes : Int64) -> RawComm {
+  let slots = ptr_alloc(40L)
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  ptr_write_i64(err_buf, 0L, -1L)
+  let in_ptr = bytes_data_ptr(input)
+  let rc = c_proc_communicate(handle, in_ptr, input.length().to_int64(), timeout_ms, max_bytes, slots, err_buf, ERR_BUF_CAP)
+  let p0 = ptr_read_ptr(slots, 0L)
+  let p1 = ptr_read_ptr(slots, 16L)
+  let r = RawComm::{
+    rc: rc,
+    out_null: ptr_is_null(p0),
+    out_len: ptr_read_i64(slots, 8L),
+    err_null: ptr_is_null(p1),
+    err_len: ptr_read_i64(slots, 24L),
+    written: ptr_read_i64(slots, 32L),
+    kind: if rc == COMM_TOO_LARGE { ptr_read_i64(err_buf, 0L) } else { -1L },
+    code: if rc == COMM_TOO_LARGE { ptr_read_i64(err_buf, 8L) } else { -1L },
+    // -2: the record's message (after kind and code); -1: a plain C string.
+    msg: if rc == COMM_TOO_LARGE { cstr_to_str(ptr_offset(err_buf, 16L)) } else if rc == -1 { cstr_to_str(err_buf) } else { "" },
+    out: if ptr_is_null(p0) { "" } else { bytes_from_ptr(p0, ptr_read_i64(slots, 8L).to_int()).to_string() },
+  }
+  if !ptr_is_null(p0) {
+    c_proc_free_buf(p0)
+  }
+  if !ptr_is_null(p1) {
+    c_proc_free_buf(p1)
+  }
+  ptr_free(slots)
+  ptr_free(err_buf)
+  r
+}
+
+fn spawn_or_die(w : World, argv : Array[String]) -> Child {
+  match child_spawn(w, argv, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+}
+
+fn reap(w : World, c : Child) -> Unit {
+  let _ = child_kill_tree(w, c)
+  let _ = child_wait(w, c)
+  child_close(w, c)
+}
+
+/// A child that writes `data` to stdout, then `ready` to stderr, then waits:
+/// once `ready` is read from stderr, `data` is sitting in the stdout pipe.
+fn spawn_buffered(w : World) -> Child {
+  let argv = if is_windows() {
+    ["cmd.exe", "/c", "echo data& echo ready 1>&2& ping -n 30 127.0.0.1 >nul"]
+  } else {
+    ["/bin/sh", "-c", "printf 'data\\n'; echo ready >&2; sleep 30"]
+  }
+  let c = spawn_or_die(w, argv)
+  let sb = StringBuilder()
+  let mut tries = 0
+  while tries < 200 && !sb.to_string().contains("ready") {
+    match child_read_stderr_timeout(w, c, 64, 100) {
+      Ok(ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(_) => ()
+      Err(e) => panic(e)
+    }
+    tries = tries + 1
+  }
+  debug_assert(sb.to_string().contains("ready"), "the child never signalled ready")
+  c
+}
+
+test "child_communicate C contract, sentence by sentence (table)" (w : World) {
+  let timing_t0 = clock_now_ms(w)
+  let win = is_windows()
+  let silent = if win { ["cmd.exe", "/c", "exit 0"] } else { ["/bin/sh", "-c", "exit 0"] }
+  let hello = if win { ["cmd.exe", "/c", "echo hello"] } else { ["/bin/sh", "-c", "echo hello"] }
+  // 1. Empty output: both pointers NULL, lengths 0, done.
+  let c1 = spawn_or_die(w, silent)
+  let r1 = raw_comm(c1.handle, Bytes::new(0), 30000, -1L)
+  debug_assert(r1.rc == COMM_DONE && r1.out_null && r1.out_len == 0L && r1.err_null && r1.err_len == 0L, "empty output")
+  reap(w, c1)
+  // The exact size of `hello`'s output on this platform.
+  let c2 = spawn_or_die(w, hello)
+  let r2 = raw_comm(c2.handle, Bytes::new(0), 30000, -1L)
+  debug_assert(r2.rc == COMM_DONE && r2.out_len > 0L, "hello")
+  reap(w, c2)
+  let n = r2.out_len
+  // 2. Output exactly at the limit: done, all of it.
+  // 3. One byte over: -2, the data there (POSIX exactly n, Windows at least n),
+  //    an ioerr FileTooLarge (22) record.
+  // 4. Limit near Int64's maximum: no overflow, done.
+  let rows : Array[(Int64, Int, String)] = [
+    (n, COMM_DONE, "exactly at the limit"),
+    (n - 1L, COMM_TOO_LARGE, "one byte over"),
+    (9223372036854775807L, COMM_DONE, "Int64 max"),
+    (9223372036854775806L, COMM_DONE, "Int64 max - 1"),
+  ]
+  for row in rows {
+    let c = spawn_or_die(w, hello)
+    let r = raw_comm(c.handle, Bytes::new(0), 30000, row.0)
+    debug_assert(r.rc == row.1, row.2 + ": rc " + r.rc.to_string())
+    debug_assert(r.out_len == n && r.out.starts_with("hello"), row.2 + ": " + r.out_len.to_string() + " bytes")
+    if row.1 == COMM_TOO_LARGE {
+      debug_assert(r.kind == 22L && r.code == 0L, row.2 + ": record kind " + r.kind.to_string() + " code " + r.code.to_string())
+      debug_assert(r.msg.contains("stdout"), row.2 + ": " + r.msg)
+    }
+    reap(w, c)
+  }
+  // 5. timeout_ms = 0 with data already in the pipe: those bytes come back.
+  let c5 = spawn_buffered(w)
+  let r5 = raw_comm(c5.handle, Bytes::new(0), 0, -1L)
+  debug_assert(r5.rc == COMM_TIMEOUT && r5.out.starts_with("data"), "timeout 0: " + r5.out)
+  reap(w, c5)
+  // 6. The deadline passing with data over the limit is -2, data returned.
+  let c6 = spawn_buffered(w)
+  let r6 = raw_comm(c6.handle, Bytes::new(0), 0, 2L)
+  debug_assert(r6.rc == COMM_TOO_LARGE && r6.out.starts_with("dat") && r6.out_len > 2L && r6.kind == 22L && r6.code == 0L, "timeout + over limit: rc " + r6.rc.to_string())
+  reap(w, c6)
+  // 7. Output handles that are not pipes (an inherit-mode child): EOF at
+  //    once, NULL pointers, done.
+  let c7 = match child_spawn_inherit(w, silent, spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let r7 = raw_comm(c7.handle, Bytes::new(0), 30000, -1L)
+  debug_assert(r7.rc == COMM_DONE && r7.out_null && r7.err_null, "inherit-mode child")
+  let _ = child_wait(w, c7)
+  child_close(w, c7)
+  // 8. An error (-1): both pointers NULL.
+  let c8 = spawn_or_die(w, silent)
+  let _ = child_wait(w, c8)
+  child_close(w, c8)
+  let r8 = raw_comm(c8.handle, Bytes::new(0), 1000, -1L)
+  debug_assert(r8.rc == -1 && r8.out_null && r8.err_null, "error on a closed handle")
+  debug_assert(r8.msg.contains("closed"), "-1 carries a plain message: " + r8.msg)
+  // 9. stderr over the limit: -2 naming stderr, stdout untouched.
+  let errflood = if win {
+    ["cmd.exe", "/c", "for /l %i in (1,0,2) do @echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy 1>&2"]
+  } else {
+    ["/bin/sh", "-c", "while :; do echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy >&2; done"]
+  }
+  let c9 = spawn_or_die(w, errflood)
+  let r9 = raw_comm(c9.handle, Bytes::new(0), 30000, 4096L)
+  let slack9 = if win { 65536L } else { 1L }
+  debug_assert(r9.rc == COMM_TOO_LARGE && r9.kind == 22L && r9.code == 0L, "stderr over the limit: rc " + r9.rc.to_string())
+  debug_assert(r9.err_len > 4096L && r9.err_len <= 4096L + slack9, "stderr bytes " + r9.err_len.to_string())
+  debug_assert(r9.out_null && r9.msg.contains("stderr") && r9.msg.contains("4096"), "stderr record: " + r9.msg)
+  reap(w, c9)
+  // 10. timeout_ms < 0: no deadline, runs to completion.
+  let c10 = spawn_or_die(w, hello)
+  let r10 = raw_comm(c10.handle, Bytes::new(0), -1, -1L)
+  debug_assert(r10.rc == COMM_DONE && r10.out.starts_with("hello"), "no deadline: rc " + r10.rc.to_string())
+  reap(w, c10)
+  test_timing(w, "child_communicate C contract, sentence by sentence (table)", timing_t0)
+}

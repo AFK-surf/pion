@@ -20879,6 +20879,55 @@ fn tc_no_io_carries_world(tc : TypeChecker, t : Ty) -> Bool {
 }
 
 ///|
+/// `test "n" (w : World) { ... }` / `bench`: the parameter list is either
+/// absent or exactly one `World` (the test binary passes its own `World`).
+fn tc_check_test_params(tc : TypeChecker, env : Env, td : TestDecl) -> Unit {
+  let kw = if td.is_bench { "bench" } else { "test" }
+  let wname = test_decl_world_name(td)
+  let p0 = if td.params.length() > 0 { td.params[0] } else { Param::{ name: "", is_mut: false, is_into: false, ty: TyMissing(td.params_span), label_kind: 0, default_expr: None, span: td.params_span } }
+  if wname == "" || p0.is_mut || p0.is_into || p0.label_kind != 0 || p0.default_expr is Some(_) {
+    let sp = if td.params.length() > 1 { td.params[1].span } else { p0.span }
+    tc_err(
+      tc,
+      sp,
+      "E_TEST_PARAMS",
+      "`" + kw + " \"" + td.name + "\"` takes either no parameters or exactly one `World` parameter",
+      "`(w : World)` or no parameter list",
+      "(" + td.params.length().to_string() + " parameter" + (if td.params.length() == 1 { "" } else { "s" }) + ")",
+      "write `" + kw + " \"" + td.name + "\" (w : World) { ... }` to use IO in the " + kw + ", or drop the parameter list",
+    )
+    let ps = td.params_span
+    let pe = td.params_end_span
+    if ps.line > 0 && pe.line == ps.line && pe.col > ps.col {
+      let rep = if wname != "" { "(" + wname + " : World) " } else if p0.name != "" { "(" + p0.name + " : World) " } else { "(w : World) " }
+      tc_add_edit_at(tc, tc_find_diag(tc, "E_TEST_PARAMS", sp), text_edit_replace(ps.file, ps.line, ps.col, pe.line, pe.col, rep, "maybe"))
+    }
+    // Bind every named parameter as an error type so the body reports
+    // nothing further about it (no undefined-identifier / capability cascade).
+    // A `World` written with a wrong modifier keeps its type; anything else
+    // is an error type and stands in for the capability the body may use.
+    for tp in td.params {
+      if tp.name != "" && tp.name != "_" {
+        let is_world = match tp.ty { TyName(n, a, _) => n == "World" && a.length() == 0; _ => false }
+        env_define_param(env, tp.name, if is_world { TWorld } else { TError }, false, tp.span.line)
+      }
+    }
+    env.has_world = true
+    return
+  }
+  let mut pty = TWorld
+  if td.no_io {
+    tc_no_io_param_err(tc, p0.span, kw + " \"" + td.name + "\"", TWorld)
+    pty = TError
+  }
+  env.fn_has_params = true
+  env_define_param(env, wname, pty, false, p0.span.line)
+  if tc.record_types && wname != "_" {
+    qt_record_binding(tc, env, p0.span, "param", 0, wname, pty)
+  }
+}
+
+///|
 /// Reports `E_NO_IO_VIOLATION` for a `#no_io` parameter whose type carries `World`.
 fn tc_no_io_param_err(tc : TypeChecker, sp : Span, fn_name : String, t : Ty) -> Unit {
   tc_err(
@@ -38022,6 +38071,13 @@ fn check_package_with_imports_mapped_plan_qt(
           tc_begin_decl_mg(tc)
           if td.is_bench {
             env.in_bench_top = true
+          }
+          // `#![no_io]` / `#no_io` cover the block like a `#no_io` fn: no World
+          // parameter, World IO builtins or World-taking closures inside.
+          env.in_no_io = td.no_io
+          env.no_io_fn_name = (if td.is_bench { "bench" } else { "test" }) + " \"" + td.name + "\""
+          if td.has_params {
+            tc_check_test_params(tc, env, td)
           }
           if qbe_pir_is_enabled() && td.span.line > 0 {
             env.record_pir_tys = true

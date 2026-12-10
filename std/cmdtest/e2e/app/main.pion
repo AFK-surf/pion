@@ -1,0 +1,139 @@
+///| std/cmdtest demo CLI: the program under test of `main_test.pion`
+///| (`[test] build_bin = true`). Every subcommand exercises one thing a
+///| command-line test needs to observe: argv, environment, cwd, stdin,
+///| stdout / stderr, exit codes, a hung child and large interleaved output.
+import "os"
+import "proc"
+
+let USAGE : String = "usage: cmdtest_demo <command> [args...]\ncommands: echo, env, cwd, cat, fail, spin, flood, time, blocks, noread, tree\n"
+
+fn flood(w : World, n : Int) -> Unit {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 1024 {
+    sb.write_char('x')
+    i = i + 1
+  }
+  let line = sb.to_string()
+  i = 0
+  while i < n {
+    io_print(w, line)
+    io_eprintln(w, line)
+    i = i + 1
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if args.length() < 2 || args[1] == "--help" || args[1] == "-h" {
+    io_print(w, USAGE)
+    return 0
+  }
+  let sub = args[1]
+  if sub == "echo" {
+    let mut i = 2
+    while i < args.length() {
+      io_println(w, args[i])
+      i = i + 1
+    }
+    0
+  } else if sub == "env" && args.length() == 3 {
+    match env_get(w, args[2]) {
+      Some(v) => io_println(w, args[2] + "=" + v)
+      None => io_println(w, args[2] + " unset")
+    }
+    0
+  } else if sub == "cwd" {
+    match os::cwd(w) {
+      Ok(d) => io_println(w, d)
+      Err(e) => {
+        io_eprintln(w, "cwd: " + e.message)
+        return 1
+      }
+    }
+    0
+  } else if sub == "cat" {
+    match os::stdin_read_all_bytes(w) {
+      Ok(b) => {
+        io_print(w, b.to_string())
+        io_eprintln(w, "read " + b.length().to_string() + " bytes")
+      }
+      Err(e) => {
+        io_eprintln(w, "cat: " + e.message)
+        return 1
+      }
+    }
+    0
+  } else if sub == "fail" && args.length() == 4 {
+    io_eprintln(w, args[3])
+    match args[2].to_int() {
+      Some(c) => c
+      None => 1
+    }
+  } else if sub == "spin" {
+    // Never exits on its own: the deadline must kill it.
+    io_println(w, "spinning")
+    let mut n = 0L
+    while n >= 0L {
+      n = n + clock_now_ms(w) % 2L
+    }
+    0
+  } else if sub == "flood" {
+    flood(w, 2048)
+    0
+  } else if sub == "blocks" && args.length() == 3 {
+    // `n` blocks of 64 KiB on stdout only; stderr stays silent and open.
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < 65536 {
+      sb.write_char('b')
+      i = i + 1
+    }
+    let block = sb.to_string()
+    let n = match args[2].to_int() {
+      Some(v) => v
+      None => 0
+    }
+    i = 0
+    while i < n {
+      io_print(w, block)
+      i = i + 1
+    }
+    0
+  } else if sub == "noread" {
+    // Never reads stdin and never stops writing.
+    while true {
+      io_println(w, "busy")
+    }
+    0
+  } else if sub == "tree" {
+    // A grandchild in this process's group (inherit mode), its pid on
+    // stdout, then both spin until killed.
+    match os::current_exe(w) {
+      Ok(exe) =>
+      match proc::child_spawn_inherit(w, [exe, "spin"], proc::spawn_options()) {
+        Ok(c) => io_println(w, "grandchild " + proc::child_pid(c).to_string())
+        Err(e) => {
+          io_eprintln(w, "spawn: " + e)
+          return 1
+        }
+      }
+      Err(e) => {
+        io_eprintln(w, "current_exe: " + e.message)
+        return 1
+      }
+    }
+    let mut n = 0L
+    while n >= 0L {
+      n = n + clock_now_ms(w) % 2L
+    }
+    0
+  } else if sub == "time" {
+    let t0 = clock_now_ms(w)
+    io_println(w, "built /tmp/cmdtest_demo-" + os::pid(w).to_string() + "/out in " + (clock_now_ms(w) - t0 + 17L).to_string() + " ms")
+    0
+  } else {
+    io_eprintln(w, "error: unknown command `" + sub + "` (see --help)")
+    2
+  }
+}

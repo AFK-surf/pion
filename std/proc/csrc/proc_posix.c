@@ -1,3 +1,9 @@
+/* std/proc C glue. `pion_proc_communicate` (shared contract, see its comment
+ * in proc_posix.c): pion_proc_communicate(h, in, in_len, timeout_ms,
+ * max_bytes, slots, err_buf, err_cap) returns 1 done, 0 timeout (output so
+ * far returned), -2 an output stream over `max_bytes` (output so far returned,
+ * `err_buf` = std/ioerr FileTooLarge record), -1 error (plain message, no
+ * output); it never signals or reaps the child and closes its stdin. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -1864,6 +1870,257 @@ int32_t pion_proc_test_last_failed_pid(void) {
 /* Test hook (not part of the Pion API): this process's process group. */
 int32_t pion_proc_test_getpgid(void) {
     return (int32_t)getpgid(0);
+}
+
+/* One growing output buffer of `pion_proc_communicate`. */
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} PionCommBuf;
+
+static int comm_buf_reserve(PionCommBuf *b, size_t extra) {
+    if (extra > SIZE_MAX - b->len) return 0;
+    if (b->len + extra <= b->cap) return 1;
+    size_t ncap = b->cap ? b->cap : 65536;
+    while (ncap < b->len + extra) {
+        if (ncap > SIZE_MAX / 2) return 0;
+        ncap *= 2;
+    }
+    uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
+    if (!nd) return 0;
+    b->data = nd;
+    b->cap = ncap;
+    return 1;
+}
+
+/* Bytes to ask for next: 64 KiB, or the room left under `max_bytes` plus
+ * one byte (to see the limit crossed), computed without overflow for any
+ * `max_bytes` up to INT64_MAX (the caller stops once len > max_bytes). */
+static size_t comm_want(const PionCommBuf *b, int64_t max_bytes) {
+    if (max_bytes < 0) return 65536;
+    int64_t room = max_bytes - (int64_t)b->len;
+    if (room < 0) return 1;
+    return room >= 65536 ? 65536 : (size_t)room + 1;
+}
+
+static void comm_close_stdin(PionProc *p) {
+    pthread_mutex_lock(&p->mu);
+    int fd = p->stdin_fd;
+    p->stdin_fd = -1;
+    pthread_mutex_unlock(&p->mu);
+    if (fd >= 0) close(fd);
+}
+
+/* `pion_proc_communicate` contract (POSIX and Windows alike):
+ *   pion_proc_communicate(h, in, in_len, timeout_ms, max_bytes, slots, err_buf, err_cap)
+ * Writes `in` to the child's stdin while reading its stdout and stderr in one
+ * multiplexed wait (POSIX: poll(); Windows: overlapped I/O on all three
+ * pipes) until both outputs reach EOF and all of `in` is written or the child
+ * stopped reading stdin (a broken pipe is not an error), or `timeout_ms`
+ * passes (< 0: no limit). Each round starts at most one read or write per
+ * stream and checks the deadline, so no wait outlives it and no stream
+ * starves another. `max_bytes` (< 0: no limit) caps each output stream.
+ * Results go to `slots` (40 bytes): stdout pointer and length at +0 / +8,
+ * stderr at +16 / +24 (malloc'd, free with `pion_proc_free_buf`; NULL when
+ * empty), stdin bytes accepted at +32. stdin is closed on every return;
+ * stdout / stderr stay open; the child is never signaled or waited for. A
+ * missing output handle (not a pipe) counts as EOF. Return codes:
+ *    1  done: both outputs at EOF, input written or refused;
+ *    0  PION_PROC_COMM_TIMEOUT: the deadline passed; output so far returned
+ *       (including one last non-blocking read per open output stream);
+ *   -2  PION_PROC_COMM_TOO_LARGE: an output stream exceeded `max_bytes`
+ *       (POSIX reads at most one byte past it, Windows at most one buffer);
+ *       `err_buf` holds a `std/ioerr` record (kind FileTooLarge, code 0,
+ *       message naming the stream and the limit); output so far returned;
+ *   -1  error: `err_buf` holds the message (a plain C string); nothing is
+ *       allocated in `slots` except the stdin count. */
+#define PION_PROC_COMM_TIMEOUT 0
+#define PION_PROC_COMM_TOO_LARGE (-2)
+/* = PION_IOERR_FILE_TOO_LARGE in std/ioerr/csrc/pion_ioerr.h (ErrorKind order). */
+#define PION_PROC_IOERR_FILE_TOO_LARGE 22
+
+static void comm_too_large(char *err_buf, int32_t err_cap, int stream, int64_t max_bytes) {
+    if (!err_buf || err_cap < 17) return;
+    int64_t kind = PION_PROC_IOERR_FILE_TOO_LARGE, code = 0;
+    memcpy(err_buf, &kind, 8);
+    memcpy(err_buf + 8, &code, 8);
+    snprintf(err_buf + 16, (size_t)(err_cap - 16), "child %s exceeded the %lld-byte limit",
+             stream == 0 ? "stdout" : "stderr", (long long)max_bytes);
+}
+
+/* The one place an output read is done and accounted (main loop and the
+ * final drain alike): reads at most `comm_want` bytes from `fd` into `b`,
+ * marks EOF, and applies `max_bytes` to `*rc` (1 or timeout -> too large).
+ * Returns 0, or -1 for a read error / out of memory (message in err_buf). */
+static int comm_read_once(int fd, PionCommBuf *b, int *done, int64_t max_bytes, int stream,
+                          int *rc, int *too_large, char *err_buf, int32_t err_cap) {
+    size_t want = comm_want(b, max_bytes);
+    if (!comm_buf_reserve(b, want)) {
+        set_err(err_buf, err_cap, "out of memory");
+        return -1;
+    }
+    ssize_t r = read(fd, b->data + b->len, want);
+    if (r < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        set_errno_err(err_buf, err_cap, "read failed", errno);
+        return -1;
+    }
+    if (r == 0) {
+        *done = 1;
+        return 0;
+    }
+    b->len += (size_t)r;
+    if (max_bytes >= 0 && (int64_t)b->len > max_bytes && (*rc == 1 || *rc == PION_PROC_COMM_TIMEOUT)) {
+        *too_large = stream;
+        *rc = PION_PROC_COMM_TOO_LARGE;
+    }
+    return 0;
+}
+
+int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_t timeout_ms,
+                              int64_t max_bytes, void *slots, char *err_buf, int32_t err_cap) {
+    pthread_once(&g_sigpipe_once, pion_proc_ignore_sigpipe);
+    if (!slots || in_len < 0 || (in_len > 0 && !in)) {
+        set_err(err_buf, err_cap, "invalid communicate arguments");
+        return -1;
+    }
+    memset(slots, 0, 40);
+    PionProc *p = slot_acquire(h);
+    if (!p) {
+        set_err(err_buf, err_cap, "process handle is closed");
+        return -1;
+    }
+    pthread_mutex_lock(&p->mu);
+    int is_pty = p->is_pty;
+    int in_fd = p->stdin_fd;
+    int fds[2] = { p->stdout_fd, p->stderr_fd };
+    pthread_mutex_unlock(&p->mu);
+    if (is_pty) {
+        set_err(err_buf, err_cap, "communicate does not apply to a PTY child");
+        proc_release(p);
+        return -1;
+    }
+    PionCommBuf bufs[2];
+    memset(bufs, 0, sizeof(bufs));
+    int done[2] = { fds[0] < 0, fds[1] < 0 };
+    int64_t off = 0;
+    if (in_fd >= 0 && in_len == 0) {
+        comm_close_stdin(p);
+        in_fd = -1;
+    }
+    int64_t deadline = timeout_ms >= 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
+    int rc = 1;
+    int too_large = -1;
+    while (rc == 1 && (!done[0] || !done[1] || in_fd >= 0)) {
+        struct pollfd pf[3];
+        int map[3];
+        int n = 0;
+        for (int s = 0; s < 2; s++) {
+            if (!done[s]) {
+                pf[n].fd = fds[s];
+                pf[n].events = POLLIN;
+                pf[n].revents = 0;
+                map[n++] = s;
+            }
+        }
+        if (in_fd >= 0) {
+            pf[n].fd = in_fd;
+            pf[n].events = POLLOUT;
+            pf[n].revents = 0;
+            map[n++] = 2;
+        }
+        int wait = -1;
+        if (timeout_ms >= 0) {
+            int64_t left = deadline - monotonic_ms();
+            if (left <= 0) {
+                rc = PION_PROC_COMM_TIMEOUT;
+                break;
+            }
+            wait = left > (int64_t)INT_MAX ? INT_MAX : (int)left;
+        }
+        int pr = poll(pf, (nfds_t)n, wait);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            set_errno_err(err_buf, err_cap, "poll failed", errno);
+            rc = -1;
+            break;
+        }
+        if (pr == 0) {
+            rc = PION_PROC_COMM_TIMEOUT;
+            break;
+        }
+        for (int i = 0; i < n && rc == 1; i++) {
+            short ev = pf[i].revents;
+            if (!ev) continue;
+            int s = map[i];
+            if (s == 2) {
+                if (ev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    comm_close_stdin(p); /* the child stopped reading stdin */
+                    in_fd = -1;
+                    continue;
+                }
+                int64_t left = in_len - off;
+                size_t chunk = left > (int64_t)PIPE_BUF ? (size_t)PIPE_BUF : (size_t)left;
+                ssize_t w = write(in_fd, in + off, chunk);
+                if (w < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    comm_close_stdin(p); /* EPIPE: the child closed stdin */
+                    in_fd = -1;
+                    continue;
+                }
+                off += (int64_t)w;
+                if (off >= in_len) {
+                    comm_close_stdin(p);
+                    in_fd = -1;
+                }
+                continue;
+            }
+            if (comm_read_once(fds[s], &bufs[s], &done[s], max_bytes, s, &rc, &too_large, err_buf, err_cap) < 0) {
+                rc = -1;
+            }
+        }
+    }
+    if (rc == PION_PROC_COMM_TIMEOUT) {
+        /* What is already in the pipes: one non-blocking read per open stream. */
+        for (int s = 0; s < 2 && rc != -1; s++) {
+            if (done[s]) continue;
+            struct pollfd q;
+            q.fd = fds[s];
+            q.events = POLLIN;
+            q.revents = 0;
+            if (poll(&q, 1, 0) <= 0 || !(q.revents & (POLLIN | POLLHUP))) continue;
+            if (comm_read_once(fds[s], &bufs[s], &done[s], max_bytes, s, &rc, &too_large, err_buf, err_cap) < 0) {
+                rc = -1;
+            }
+        }
+    }
+    if (in_fd >= 0) comm_close_stdin(p);
+    proc_release(p);
+    memcpy((uint8_t *)slots + 32, &off, 8);
+    if (rc == -1) {
+        free(bufs[0].data);
+        free(bufs[1].data);
+        return -1;
+    }
+    if (rc == PION_PROC_COMM_TOO_LARGE) comm_too_large(err_buf, err_cap, too_large, max_bytes);
+    for (int s = 0; s < 2; s++) {
+        if (bufs[s].len == 0) { /* empty output: NULL, as the contract says */
+            free(bufs[s].data);
+            bufs[s].data = NULL;
+        }
+    }
+    uint8_t *ptrs[2] = { bufs[0].data, bufs[1].data };
+    int64_t lens[2] = { (int64_t)bufs[0].len, (int64_t)bufs[1].len };
+    memcpy((uint8_t *)slots, &ptrs[0], sizeof(void *));
+    memcpy((uint8_t *)slots + 8, &lens[0], 8);
+    memcpy((uint8_t *)slots + 16, &ptrs[1], sizeof(void *));
+    memcpy((uint8_t *)slots + 24, &lens[1], 8);
+    return rc;
+}
+
+void pion_proc_free_buf(void *buf) {
+    free(buf);
 }
 
 int32_t pion_proc_is_windows(void) {

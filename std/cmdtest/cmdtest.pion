@@ -1,0 +1,811 @@
+///| std/cmdtest: end-to-end tests of command-line programs from
+///| `test "name" (w : World) { ... }` blocks (`assert_cmd` + `trycmd` /
+///| `insta`, `testscript` style). Runs a program (by default the package's
+///| own executable built by `[test] build_bin = true`, exported as
+///| `PION_TEST_BIN`) through `std/proc` with argv, environment, cwd, stdin
+///| bytes and a deadline; asserts on its exit code, stdout and stderr with
+///| line diffs; compares output against snapshot files; and hands out
+///| per-test temporary directories.
+import "fs"
+import "proc"
+import "regex"
+
+/// Default deadline of `Cmd::output`: 60 s.
+pub let DEFAULT_TIMEOUT_MS : Int = 60000
+
+/// A command to run: argv, environment edits, working directory, stdin bytes
+/// and deadline. Builder methods mutate it in place and return it, so calls
+/// chain: `cmdtest::bin(w).arg("--help").output(w)`.
+pub struct Cmd {
+  mut argv : Array[String]
+  mut env_set : Map[String, String]
+  mut env_unset : Array[String]
+  mut clear_env : Bool
+  mut cwd : String
+  mut stdin : Bytes
+  mut timeout_ms : Int
+}
+
+/// What a finished (or timed-out) command produced. `code` is the exit
+/// code, or `-1` when the process was ended by a signal (`signal` then holds
+/// it) or killed at the deadline (`timed_out`). `stdout` / `stderr` are the
+/// raw bytes, untouched.
+pub struct Output {
+  pub code : Int
+  pub signal : Int
+  pub timed_out : Bool
+  pub stdout : Bytes
+  pub stderr : Bytes
+  pub argv : Array[String]
+}
+
+/// A rewrite applied to text before a snapshot comparison (and before it is
+/// written in update mode): `Literal(from, to)` replaces every occurrence of
+/// `from`; `Pattern(re, to)` every match of the `std/regex` pattern `re`
+/// (e.g. `Pattern("[0-9]+ ms", "[ms]")`).
+pub enum Redaction {
+  Literal(String, String)
+  Pattern(String, String)
+}
+
+/// A per-test temporary directory (`temp_dir`); `close` removes it.
+pub struct TempDir {
+  pub path : String
+  mut closed : Bool
+}
+
+// ---- locating the program under test ----------------------------------------
+
+fn env_name_part(pkg : String) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < pkg.length() {
+    let c = pkg.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    sb.write_char(if ok { c.unsafe_to_char() } else { '_' })
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn env_or_panic(w : World, key : String, hint : String) -> String {
+  match env_get(w, key) {
+    Some(v) => if v.length() > 0 { v } else { panic("cmdtest: `" + key + "` is empty; " + hint) }
+    None => panic("cmdtest: `" + key + "` is not set; " + hint)
+  }
+}
+
+/// Path of the executable `pionc test` built for this package
+/// (`[test] build_bin = true` in its `pion.toml`; env `PION_TEST_BIN`).
+pub fn test_bin_path(w : World) -> String {
+  env_or_panic(w, "PION_TEST_BIN", "add `[test]` + `build_bin = true` to this package's pion.toml")
+}
+
+/// Path of package `pkg`'s executable (it declares `[test] build_bin =
+/// true` and is tested in the same run), to start another package's program
+/// (env `PION_TEST_BIN_<pkg>`).
+pub fn test_bin_path_of(w : World, pkg : String) -> String {
+  env_or_panic(w, "PION_TEST_BIN_" + env_name_part(pkg), "add `[test]` + `build_bin = true` to package `" + pkg + "`'s pion.toml")
+}
+
+/// Directory holding this package's `pion.toml` (env `PION_TEST_PKG_DIR`,
+/// which `pionc test` sets for every test process).
+pub fn test_pkg_dir(w : World) -> String {
+  env_or_panic(w, "PION_TEST_PKG_DIR", "run the test through `pionc test` on a pion.toml package, or pass explicit paths")
+}
+
+/// Directory of package `pkg` of the same run when it declares
+/// `[test] build_bin = true` (env `PION_TEST_PKG_DIR_<pkg>`).
+pub fn test_pkg_dir_of(w : World, pkg : String) -> String {
+  env_or_panic(w, "PION_TEST_PKG_DIR_" + env_name_part(pkg), "add `[test]` + `build_bin = true` to package `" + pkg + "`'s pion.toml")
+}
+
+/// A command for any program (resolved through `PATH` when it has no
+/// separator, like `std/proc`).
+pub fn cmd(program : String) -> Cmd {
+  Cmd::{
+    argv: [program],
+    env_set: Map::new(),
+    env_unset: [],
+    clear_env: false,
+    cwd: "",
+    stdin: Bytes::new(0),
+    timeout_ms: DEFAULT_TIMEOUT_MS,
+  }
+}
+
+/// A command for this package's own executable (`test_bin_path`).
+pub fn bin(w : World) -> Cmd {
+  cmd(test_bin_path(w))
+}
+
+/// A command for package `pkg`'s executable (`test_bin_path_of`).
+pub fn bin_of(w : World, pkg : String) -> Cmd {
+  cmd(test_bin_path_of(w, pkg))
+}
+
+// ---- builder -----------------------------------------------------------------
+
+/// Appends one argument (passed verbatim: no shell, no splitting).
+pub fn Cmd::arg(self : Cmd, a : String) -> Cmd {
+  self.argv.push(a)
+  self
+}
+
+/// Appends several arguments.
+pub fn Cmd::args(self : Cmd, xs : Array[String]) -> Cmd {
+  for a in xs {
+    self.argv.push(a)
+  }
+  self
+}
+
+/// Sets `key=value` in the child's environment (and cancels an earlier
+/// `env_remove` of `key`).
+pub fn Cmd::env(self : Cmd, key : String, value : String) -> Cmd {
+  self.env_set.set(key, value)
+  let kept : Array[String] = []
+  for k in self.env_unset {
+    if k != key { kept.push(k) }
+  }
+  self.env_unset = kept
+  self
+}
+
+/// Removes `key` from the child's environment.
+pub fn Cmd::env_remove(self : Cmd, key : String) -> Cmd {
+  self.env_set.remove(key)
+  self.env_unset.push(key)
+  self
+}
+
+/// Starts the child from an empty environment (only `env` entries set after
+/// this call, and before it, are passed).
+pub fn Cmd::env_clear(self : Cmd) -> Cmd {
+  self.clear_env = true
+  self
+}
+
+/// Runs the child in `dir` (the test's own working directory is untouched).
+pub fn Cmd::current_dir(self : Cmd, dir : String) -> Cmd {
+  self.cwd = dir
+  self
+}
+
+/// Bytes written to the child's stdin, which is then closed (empty by
+/// default: stdin is closed right away).
+pub fn Cmd::stdin(self : Cmd, data : Bytes) -> Cmd {
+  self.stdin = data
+  self
+}
+
+/// `stdin` with a string's UTF-8 bytes.
+pub fn Cmd::stdin_str(self : Cmd, data : String) -> Cmd {
+  self.stdin = data.to_bytes()
+  self
+}
+
+/// Deadline for the whole run in milliseconds (`<= 0`: the default). At the
+/// deadline the child's process tree is killed and `timed_out` is set.
+pub fn Cmd::timeout_ms(self : Cmd, ms : Int) -> Cmd {
+  self.timeout_ms = if ms <= 0 { DEFAULT_TIMEOUT_MS } else { ms }
+  self
+}
+
+// ---- running -----------------------------------------------------------------
+
+fn spawn_opts(c : Cmd) -> proc::SpawnOptions {
+  let set : Map[String, String] = Map::new()
+  for k in c.env_set.keys() {
+    match c.env_set.get(k) {
+      Some(v) => set.set(k, v)
+      None => ()
+    }
+  }
+  proc::SpawnOptions::{ ..proc::spawn_options(), cwd: c.cwd, env_set: set, env_unset: c.env_unset.copy(), clear_env: c.clear_env }
+}
+
+/// Runs the command to completion (or its deadline) and returns what it
+/// produced; `Err` only when it could not be started or its pipes failed.
+/// stdin, stdout and stderr are handled together by
+/// `proc::child_communicate` (one multiplexed wait, so a child filling one
+/// pipe never deadlocks and silence on one stream costs nothing), all under
+/// one deadline that also bounds waiting for the exit; at the deadline the
+/// child's process tree is killed.
+pub fn Cmd::run(self : Cmd, w : World) -> Result[Output, String] {
+  let argv = self.argv.copy()
+  let child = match proc::child_spawn(w, argv, spawn_opts(self)) {
+    Ok(ch) => ch
+    Err(e) => return Err("cmdtest: cannot start `" + argv[0] + "`: " + e)
+  }
+  let deadline = clock_now_ms(w) + self.timeout_ms.to_int64()
+  let comm = match proc::child_communicate(w, child, self.stdin, self.timeout_ms) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      return Err("cmdtest: talking to `" + argv[0] + "` failed: " + e)
+    }
+  }
+  let mut timed_out = comm.timed_out
+  let mut failure = ""
+  // Both pipes are closed; a child may still run (it closed its stdio or
+  // handed it to a grandchild): wait for it under the same deadline.
+  let nap : Channel[Int] = Channel::new(1)
+  let mut exited : Option[proc::ExitStatus] = None
+  while !timed_out && failure == "" {
+    match proc::child_try_wait(w, child) {
+      Ok(Some(st0)) => {
+        exited = Some(st0)
+        break
+      }
+      Ok(None) => ()
+      Err(e) => failure = e
+    }
+    if failure == "" && clock_now_ms(w) >= deadline {
+      timed_out = true
+    } else if failure == "" {
+      let _ = nap.recv_timeout(5L)
+    }
+  }
+  if timed_out || failure != "" {
+    let _ = proc::child_kill_tree(w, child)
+  }
+  let st = match exited {
+    Some(st1) => Ok(st1)
+    None => proc::child_wait(w, child)
+  }
+  proc::child_close(w, child)
+  if failure != "" {
+    return Err("cmdtest: waiting for `" + argv[0] + "` failed: " + failure)
+  }
+  let (code, sig) = match st {
+    Ok(proc::ExitStatus::Exited(c)) => (if timed_out { -1 } else { c }, 0)
+    Ok(proc::ExitStatus::Signaled(s)) => (-1, s)
+    Err(e) => return Err("cmdtest: waiting for `" + argv[0] + "` failed: " + e)
+  }
+  Ok(
+    Output::{
+      code: code,
+      signal: sig,
+      timed_out: timed_out,
+      stdout: comm.stdout,
+      stderr: comm.stderr,
+      argv: argv,
+    },
+  )
+}
+
+/// `run`, failing the test when the program cannot be started.
+pub fn Cmd::output(self : Cmd, w : World) -> Output {
+  match self.run(w) {
+    Ok(o) => o
+    Err(e) => panic(e)
+  }
+}
+
+// ---- text helpers ------------------------------------------------------------
+
+/// `s` with every `\r\n` turned into `\n` (Windows console programs).
+pub fn normalize_newlines(s : String) -> String {
+  if !s.contains("\r\n") { s } else { s.replace("\r\n", "\n") }
+}
+
+/// stdout decoded as UTF-8 with `\r\n` normalized to `\n`.
+pub fn Output::stdout_text(self : Output) -> String {
+  normalize_newlines(self.stdout.to_string())
+}
+
+/// stderr decoded as UTF-8 with `\r\n` normalized to `\n`.
+pub fn Output::stderr_text(self : Output) -> String {
+  normalize_newlines(self.stderr.to_string())
+}
+
+fn describe(o : Output) -> String {
+  let sb = StringBuilder()
+  sb.write_string("command:")
+  for a in o.argv {
+    sb.write_string(" ")
+    sb.write_string(quote_arg(a))
+  }
+  sb.write_string("\nstatus:  ")
+  sb.write_string(status_text(o))
+  sb.write_string("\n--- stdout ---\n")
+  sb.write_string(o.stdout_text())
+  sb.write_string("\n--- stderr ---\n")
+  sb.write_string(o.stderr_text())
+  sb.to_string()
+}
+
+fn status_text(o : Output) -> String {
+  if o.timed_out {
+    "killed at the deadline (timeout)"
+  } else if o.signal != 0 {
+    "killed by signal " + o.signal.to_string()
+  } else {
+    "exit code " + o.code.to_string()
+  }
+}
+
+/// `s` in double quotes with `"`, `\\` and control bytes escaped (messages).
+fn show(s : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('"')
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 || c == 92 {
+      sb.write_char('\\')
+      sb.write_char(c.unsafe_to_char())
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c < 32 || c == 127 {
+      sb.write_string("\\x" + hex2(c))
+    } else {
+      sb.write_string(s.view(i, i + 1).to_string())
+    }
+    i = i + 1
+  }
+  sb.write_char('"')
+  sb.to_string()
+}
+
+fn hex2(c : Int) -> String {
+  let d = "0123456789abcdef"
+  d.view(c / 16, c / 16 + 1).to_string() + d.view(c % 16, c % 16 + 1).to_string()
+}
+
+/// `a` quoted for display only (never run through a shell).
+fn quote_arg(a : String) -> String {
+  let mut plain = a.length() > 0
+  let mut i = 0
+  while i < a.length() {
+    let c = a.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 47 || c == 61 || c == 58) {
+      plain = false
+    }
+    i = i + 1
+  }
+  if plain { a } else { "'" + a.replace("'", "'\\''") + "'" }
+}
+
+/// Lines of `s` split on `\n` (a trailing `\n` adds no empty line).
+fn lines_of(s : String) -> Array[String] {
+  let parts = s.split("\n")
+  if parts.length() > 0 && parts[parts.length() - 1] == "" && s.length() > 0 {
+    let _ = parts.pop()
+  }
+  if s.length() == 0 { [] } else { parts }
+}
+
+/// Largest LCS table (changed middle lines, expected x actual) diffed line
+/// by line; larger differences get a first-difference summary.
+let DIFF_MAX_CELLS : Int = 4000000
+
+/// A unified line diff of `want` against `got` (`-` expected, `+` actual,
+/// 3 lines of context), `""` when they are equal. Common leading and
+/// trailing lines are matched first, so only the changed middle is
+/// compared line by line (bounded by `DIFF_MAX_CELLS`).
+pub fn diff_lines(want : String, got : String) -> String {
+  if want == got {
+    return ""
+  }
+  let a = lines_of(want)
+  let b = lines_of(got)
+  let n = a.length()
+  let m = b.length()
+  let mut pre = 0
+  while pre < n && pre < m && a[pre] == b[pre] {
+    pre = pre + 1
+  }
+  let mut suf = 0
+  while suf < n - pre && suf < m - pre && a[n - 1 - suf] == b[m - 1 - suf] {
+    suf = suf + 1
+  }
+  let an = n - pre - suf
+  let bm = m - pre - suf
+  if an > 0 && bm > 0 && an > DIFF_MAX_CELLS / bm {
+    return first_difference(a, b)
+  }
+  // LCS suffix lengths over the changed middle, (an + 1) x (bm + 1).
+  let width = bm + 1
+  let t : Array[Int] = Array::make((an + 1) * width, 0)
+  let mut i = an - 1
+  while i >= 0 {
+    let mut j = bm - 1
+    while j >= 0 {
+      t[i * width + j] = if a[pre + i] == b[pre + j] {
+        t[(i + 1) * width + j + 1] + 1
+      } else if t[(i + 1) * width + j] >= t[i * width + j + 1] {
+        t[(i + 1) * width + j]
+      } else {
+        t[i * width + j + 1]
+      }
+      j = j - 1
+    }
+    i = i - 1
+  }
+  // Edit script over all lines: 0 keep, 1 delete (a), 2 insert (b).
+  let ops : Array[Int] = []
+  let ia : Array[Int] = []
+  let ib : Array[Int] = []
+  let mut k0 = 0
+  while k0 < pre {
+    ops.push(0)
+    ia.push(k0)
+    ib.push(k0)
+    k0 = k0 + 1
+  }
+  i = 0
+  let mut j = 0
+  while i < an || j < bm {
+    if i < an && j < bm && a[pre + i] == b[pre + j] {
+      ops.push(0)
+      ia.push(pre + i)
+      ib.push(pre + j)
+      i = i + 1
+      j = j + 1
+    } else if i < an && (j >= bm || t[(i + 1) * width + j] >= t[i * width + j + 1]) {
+      ops.push(1)
+      ia.push(pre + i)
+      ib.push(pre + j)
+      i = i + 1
+    } else {
+      ops.push(2)
+      ia.push(pre + i)
+      ib.push(pre + j)
+      j = j + 1
+    }
+  }
+  k0 = 0
+  while k0 < suf {
+    ops.push(0)
+    ia.push(n - suf + k0)
+    ib.push(m - suf + k0)
+    k0 = k0 + 1
+  }
+  let sb = StringBuilder()
+  sb.write_string("--- expected\n+++ actual\n")
+  let ctx = 3
+  let k_n = ops.length()
+  let mut k = 0
+  while k < k_n {
+    if ops[k] == 0 {
+      k = k + 1
+      continue
+    }
+    // Hunk from `start` to `end` (exclusive), merging changes <= 2*ctx apart.
+    let start = if k - ctx > 0 { k - ctx } else { 0 }
+    let mut end = k
+    while end < k_n {
+      if ops[end] != 0 {
+        end = end + 1
+        continue
+      }
+      let mut run = 0
+      while end + run < k_n && ops[end + run] == 0 {
+        run = run + 1
+      }
+      if end + run >= k_n || run > 2 * ctx {
+        end = end + (if run < ctx { run } else { ctx })
+        break
+      }
+      end = end + run
+    }
+    sb.write_string("@@ -" + (ia[start] + 1).to_string() + " +" + (ib[start] + 1).to_string() + " @@\n")
+    let mut q = start
+    while q < end {
+      if ops[q] == 0 {
+        sb.write_string(" " + a[ia[q]] + "\n")
+      } else if ops[q] == 1 {
+        sb.write_string("-" + a[ia[q]] + "\n")
+      } else {
+        sb.write_string("+" + b[ib[q]] + "\n")
+      }
+      q = q + 1
+    }
+    k = end
+  }
+  if want.length() > 0 && got.length() > 0 && want.ends_with("\n") != got.ends_with("\n") {
+    sb.write_string("\\ trailing newline differs (expected " + (if want.ends_with("\n") { "one" } else { "none" }) + ")\n")
+  }
+  sb.to_string()
+}
+
+fn first_difference(a : Array[String], b : Array[String]) -> String {
+  let mut i = 0
+  while i < a.length() && i < b.length() && a[i] == b[i] { i = i + 1 }
+  let wa = if i < a.length() { "-" + a[i] } else { "(end of expected text)" }
+  let wb = if i < b.length() { "+" + b[i] } else { "(end of actual text)" }
+  "--- expected (" + a.length().to_string() + " lines)\n+++ actual (" + b.length().to_string() + " lines)\nfirst difference at line " + (i + 1).to_string() + ":\n" + wa + "\n" + wb + "\n"
+}
+
+// ---- assertions --------------------------------------------------------------
+
+fn fail(o : Output, what : String, detail : String) -> Unit {
+  panic("cmdtest: " + what + "\n" + detail + (if detail.ends_with("\n") || detail.length() == 0 { "" } else { "\n" }) + describe(o))
+}
+
+/// The exit code is `code` (and the program was not killed).
+pub fn Output::assert_code(self : Output, code : Int) -> Output {
+  if self.timed_out || self.signal != 0 || self.code != code {
+    fail(self, "expected exit code " + code.to_string() + ", got " + status_text(self), "")
+  }
+  self
+}
+
+/// Exit code 0.
+pub fn Output::assert_success(self : Output) -> Output {
+  self.assert_code(0)
+}
+
+/// Exited normally with a non-zero code (a timeout or signal is not a
+/// failure exit and fails this assertion).
+pub fn Output::assert_failure(self : Output) -> Output {
+  if self.timed_out || self.signal != 0 || self.code == 0 {
+    fail(self, "expected a non-zero exit code, got " + status_text(self), "")
+  }
+  self
+}
+
+/// stdout (newline-normalized) equals `want`; a line diff on failure.
+pub fn Output::assert_stdout_eq(self : Output, want : String) -> Output {
+  let got = self.stdout_text()
+  if got != want {
+    fail(self, "stdout differs", diff_lines(want, got))
+  }
+  self
+}
+
+/// stderr (newline-normalized) equals `want`; a line diff on failure.
+pub fn Output::assert_stderr_eq(self : Output, want : String) -> Output {
+  let got = self.stderr_text()
+  if got != want {
+    fail(self, "stderr differs", diff_lines(want, got))
+  }
+  self
+}
+
+/// stdout contains `needle`.
+pub fn Output::assert_stdout_contains(self : Output, needle : String) -> Output {
+  if !self.stdout_text().contains(needle) {
+    fail(self, "stdout does not contain " + show(needle), "")
+  }
+  self
+}
+
+/// stderr contains `needle`.
+pub fn Output::assert_stderr_contains(self : Output, needle : String) -> Output {
+  if !self.stderr_text().contains(needle) {
+    fail(self, "stderr does not contain " + show(needle), "")
+  }
+  self
+}
+
+fn must_regex(pattern : String) -> regex::Regex {
+  match regex::compile(pattern) {
+    Ok(r) => r
+    Err(e) => panic("cmdtest: bad pattern " + show(pattern) + ": " + e)
+  }
+}
+
+/// stdout has a match of the `std/regex` pattern.
+pub fn Output::assert_stdout_matches(self : Output, pattern : String) -> Output {
+  if !regex::is_match(must_regex(pattern), self.stdout_text()) {
+    fail(self, "stdout does not match /" + pattern + "/", "")
+  }
+  self
+}
+
+/// stderr has a match of the `std/regex` pattern.
+pub fn Output::assert_stderr_matches(self : Output, pattern : String) -> Output {
+  if !regex::is_match(must_regex(pattern), self.stderr_text()) {
+    fail(self, "stderr does not match /" + pattern + "/", "")
+  }
+  self
+}
+
+// ---- snapshots ---------------------------------------------------------------
+
+/// `text` with every redaction applied in order.
+pub fn redact(text : String, rules : Array[Redaction]) -> String {
+  let mut s = text
+  for r in rules {
+    match r {
+      Literal(from, to) => if from.length() > 0 { s = s.replace(from, to) }
+      Pattern(re, to) => s = regex::replace_all(must_regex(re), s, to)
+    }
+  }
+  s
+}
+
+/// Whether snapshot files are rewritten instead of compared
+/// (`PION_UPDATE_SNAPSHOTS=1`).
+pub fn update_mode(w : World) -> Bool {
+  match env_get(w, "PION_UPDATE_SNAPSHOTS") {
+    Some(v) => v == "1"
+    None => false
+  }
+}
+
+/// A snapshot name is a plain file stem: `[A-Za-z0-9_.-]+`, not `.`/`..`.
+fn check_snapshot_name(name : String) -> Unit {
+  let mut ok = name.length() > 0 && name != "." && name != ".."
+  let mut i = 0
+  while i < name.length() {
+    let c = name.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46) {
+      ok = false
+    }
+    i = i + 1
+  }
+  if !ok {
+    panic("cmdtest: snapshot name " + show(name) + " must be non-empty, only `A-Z a-z 0-9 _ . -`, and not `.` / `..`")
+  }
+}
+
+/// The directory part of `path` (`.` when it has none).
+fn parent_dir(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 {
+    let c = path.code_unit_at(i)
+    if c == 47 || (c == 92 && fs::is_windows()) {
+      return if i == 0 { path.view(0, 1).to_string() } else { path.view(0, i).to_string() }
+    }
+    i = i - 1
+  }
+  "."
+}
+
+/// Compares `actual` (after `rules`, newlines normalized) with the snapshot
+/// file at `path`; with `update` it rewrites the file instead (temp file +
+/// rename). `Err` carries the failure message: a missing file (with how to
+/// create it) or a unified line diff.
+pub fn snapshot_check(w : World, path : String, actual : String, rules : Array[Redaction], update : Bool) -> Result[Unit, String] {
+  if path.length() == 0 || path.contains("\0") {
+    return Err("cmdtest: snapshot path must be non-empty and hold no NUL")
+  }
+  let got = redact(normalize_newlines(actual), rules)
+  if update {
+    // A fresh exclusive temp file next to the snapshot, then an atomic
+    // rename: concurrent updates of one snapshot never share a temp file.
+    let f = match fs::create_temp(w, parent_dir(path), ".snap-*.tmp") {
+      Ok(f) => f
+      Err(e) => return Err("cmdtest: creating a temp file for snapshot " + path + " failed: " + e.message)
+    }
+    let tmp = f.path
+    let wrote = fs::write_str(w, f, got)
+    let closed = fs::close(w, f)
+    match (wrote, closed) {
+      (Ok(_), Ok(_)) => ()
+      (Err(e), _) | (_, Err(e)) => {
+        fs_remove(w, tmp)
+        return Err("cmdtest: writing snapshot " + tmp + " failed: " + e.message)
+      }
+    }
+    // create_temp makes 0600 files; a snapshot is an ordinary source file.
+    fs_chmod(w, tmp, 420)
+    // Windows refuses to replace a file another process or thread is
+    // replacing at that instant (a transient sharing violation): retry
+    // briefly; POSIX `rename` never fails that way.
+    let nap : Channel[Int] = Channel::new(1)
+    let mut tries = 0
+    while !fs_rename(w, tmp, path) {
+      tries = tries + 1
+      if tries >= 100 {
+        fs_remove(w, tmp)
+        return Err("cmdtest: replacing snapshot " + path + " failed")
+      }
+      let _ = nap.recv_timeout(2L)
+    }
+    return Ok(())
+  }
+  let want = match fs_read_if_exists(w, path) {
+    Ok(Some(s)) => normalize_newlines(s)
+    Ok(None) =>
+    return Err(
+      "cmdtest: snapshot " + path + " does not exist; run the tests once with PION_UPDATE_SNAPSHOTS=1 to create it, then review and commit it\n--- actual ---\n" + got,
+    )
+    Err(e) => return Err("cmdtest: reading snapshot " + path + " failed: " + e)
+  }
+  if want != got {
+    return Err(
+      "cmdtest: snapshot " + path + " differs (rerun with PION_UPDATE_SNAPSHOTS=1 to accept the new output)\n" + diff_lines(want, got),
+    )
+  }
+  Ok(())
+}
+
+/// `snapshot_check` in the current mode (`update_mode`), failing the test
+/// on `Err`.
+pub fn assert_snapshot_at(w : World, path : String, actual : String, rules : Array[Redaction]) -> Unit {
+  match snapshot_check(w, path, actual, rules, update_mode(w)) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+}
+
+/// `assert_snapshot_at` on `<package dir>/snapshots/<name>.snap`
+/// (`test_pkg_dir`; the `snapshots` directory is created in update mode).
+pub fn assert_snapshot(w : World, name : String, actual : String, rules : Array[Redaction]) -> Unit {
+  check_snapshot_name(name)
+  let dir = test_pkg_dir(w) + "/snapshots"
+  if update_mode(w) {
+    if !fs_mkdir_p(w, dir) {
+      panic("cmdtest: creating " + dir + " failed")
+    }
+  }
+  assert_snapshot_at(w, dir + "/" + name + ".snap", actual, rules)
+}
+
+/// Snapshot of a whole run: status line, stdout and stderr in one file
+/// (`trycmd` style), after `rules`.
+pub fn Output::assert_snapshot(self : Output, w : World, name : String, rules : Array[Redaction]) -> Output {
+  let sb = StringBuilder()
+  sb.write_string("status: ")
+  sb.write_string(status_text(self))
+  sb.write_string("\n--- stdout\n")
+  let so = self.stdout_text()
+  sb.write_string(so)
+  if so.length() > 0 && !so.ends_with("\n") {
+    sb.write_string("\n")
+  }
+  sb.write_string("--- stderr\n")
+  sb.write_string(self.stderr_text())
+  assert_snapshot(w, name, sb.to_string(), rules)
+  self
+}
+
+// ---- temporary directories ---------------------------------------------------
+
+/// A fresh, private (`0700`) directory under the system temp dir, named
+/// after `label` (sanitized). `close` removes it with everything in it.
+pub fn temp_dir(w : World, label : String) -> TempDir {
+  let stem = env_name_part(if label.length() == 0 { "t" } else { label })
+  match fs::create_temp_dir(w, fs::temp_dir(w), "cmdtest-" + stem + "-*") {
+    Ok(p) => TempDir::{ path: p, closed: false }
+    Err(e) => panic("cmdtest: cannot create a temporary directory: " + e.message)
+  }
+}
+
+/// `path` joined under the temporary directory.
+pub fn TempDir::join(self : TempDir, rel : String) -> String {
+  self.path + "/" + rel
+}
+
+/// Writes `content` to `rel` under the directory (parents created).
+pub fn TempDir::write(self : TempDir, w : World, rel : String, content : String) -> String {
+  let p = self.join(rel)
+  let mut slash = p.length() - 1
+  while slash > 0 && p.code_unit_at(slash) != 47 { slash = slash - 1 }
+  if slash > 0 && !fs_mkdir_p(w, p.view(0, slash).to_string()) {
+    panic("cmdtest: mkdir for " + p + " failed")
+  }
+  match fs_write(w, p, content) {
+    Ok(_) => ()
+    Err(e) => panic("cmdtest: writing " + p + " failed: " + e)
+  }
+  p
+}
+
+/// Removes the directory tree (idempotent; failures fail the test).
+pub fn TempDir::close(self : TempDir, w : World) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  match fs::remove_all(w, self.path) {
+    Ok(_) => ()
+    Err(e) => panic("cmdtest: removing " + self.path + " failed: " + e.message)
+  }
+}
+
+/// Runs `body` with a fresh temporary directory and removes it afterwards
+/// (when `body` panics the test process ends; the directory is left under
+/// the system temp dir with a `cmdtest-` prefix).
+pub fn with_temp_dir(w : World, label : String, body : (TempDir) -> Unit) -> Unit {
+  let d = temp_dir(w, label)
+  body(d)
+  d.close(w)
+}

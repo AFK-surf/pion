@@ -1,0 +1,158 @@
+///| std/fs cross-process E2E (Linux, macOS, Windows): this package's
+///| executable (`[test] build_bin = true`) runs `rm -rf`, `cp -r`, `find`
+///| and `hash` written with std/fs over a fixture with Unicode names, an
+///| empty file, a read-only file and (where the OS allows) symlinks out of
+///| the tree and into a loop, and races itself for file locks.
+import "cmdtest"
+import "fs"
+
+let SUB : String = "数据 ✓"
+
+/// A fresh fixture `<tmp>/tree` + `<tmp>/outside`; whether links exist.
+fn fixture(w : World, d : cmdtest::TempDir) -> Bool {
+  let o = cmdtest::bin(w).args(["mkfixture", d.path]).output(w).assert_success()
+  let line = o.stdout_text()
+  if line == "fixture ok\n" {
+    true
+  } else {
+    // Only Windows without Developer Mode / the symlink privilege.
+    debug_assert(fs::is_windows() && line.starts_with("fixture ok (no symlinks:"), line)
+    io_println(w, "std/fs e2e: " + line.trim() + " -> running without symlink fixtures")
+    false
+  }
+}
+
+fn find_plain(links : Bool) -> String {
+  let base = "d .\nf ./a.txt\nf ./empty\nf ./ro.txt\nd ./" + SUB + "\nf ./" + SUB + "/b.txt\nd ./" + SUB + "/deep\nf ./" + SUB + "/deep/c.txt\n"
+  if links { base + "l ./" + SUB + "/deep/up\nl ./" + SUB + "/to-outside\n" } else { base }
+}
+
+fn find(w : World, args : Array[String]) -> String {
+  let argv = ["find"]
+  for a in args { argv.push(a) }
+  cmdtest::bin(w).args(argv).output(w).assert_success().stdout_text()
+}
+
+fn read(w : World, p : String) -> String {
+  match fs_read(w, p) {
+    Ok(s) => s
+    Err(e) => panic("read " + p + ": " + e)
+  }
+}
+
+test "find: sorted pre-order, links not followed, -L loop-safe, -maxdepth, -prune" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-find")
+  let links = fixture(w, d)
+  let tree = d.join("tree")
+  debug_assert(find(w, [tree]) == find_plain(links), find(w, [tree]))
+  let follow = if links {
+    // `deep/up` (-> ..) loops back to an ancestor: listed, not entered;
+    // `to-outside` is entered.
+    "d .\nf ./a.txt\nf ./empty\nf ./ro.txt\nd ./" + SUB + "\nf ./" + SUB + "/b.txt\nd ./" + SUB + "/deep\nf ./" + SUB + "/deep/c.txt\nd ./" + SUB + "/deep/up\nd ./" + SUB + "/to-outside\nf ./" + SUB + "/to-outside/keep.txt\n"
+  } else {
+    find_plain(false)
+  }
+  debug_assert(find(w, ["-L", tree]) == follow, find(w, ["-L", tree]))
+  let top = "d .\nf ./a.txt\nf ./empty\nf ./ro.txt\nd ./" + SUB + "\n"
+  debug_assert(find(w, ["-maxdepth", "1", tree]) == top)
+  debug_assert(find(w, ["-prune", SUB, tree]) == top)
+  d.close(w)
+}
+
+test "cp -r: same tree and bytes, read-only bit and link targets kept" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-cpr")
+  let links = fixture(w, d)
+  let tree = d.join("tree")
+  let copy = d.join("copy")
+  cmdtest::bin(w).args(["cpr", tree, copy]).output(w).assert_success()
+  debug_assert(find(w, [copy]) == find_plain(links))
+  for f in ["a.txt", "empty", "ro.txt", SUB + "/b.txt", SUB + "/deep/c.txt"] {
+    debug_assert(read(w, fs::join(tree, f)) == read(w, fs::join(copy, f)), "content of " + f)
+  }
+  match fs::stat(w, fs::join(copy, "ro.txt")) {
+    Ok(m) => debug_assert(m.readonly, "cp -r lost the read-only bit")
+    Err(e) => panic(e.message)
+  }
+  if links && !fs::is_windows() {
+    match fs_readlink(w, fs::join(copy, SUB + "/to-outside")) {
+      Ok(t) => debug_assert(t == d.join("outside"), t)
+      Err(e) => panic(e)
+    }
+    match fs_readlink(w, fs::join(copy, SUB + "/deep/up")) {
+      Ok(t) => debug_assert(t == "..", t)
+      Err(e) => panic(e)
+    }
+  }
+  cmdtest::bin(w).args(["rmrf", copy]).output(w).assert_success()
+  d.close(w)
+}
+
+test "rm -rf: trees gone, outside untouched, missing path fine" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-rmrf")
+  fixture(w, d)
+  let tree = d.join("tree")
+  let copy = d.join("copy")
+  cmdtest::bin(w).args(["cpr", tree, copy]).output(w).assert_success()
+  cmdtest::bin(w).args(["rmrf", copy, tree, d.join("never-existed")]).output(w).assert_success()
+  debug_assert(!fs_exists(w, tree) && !fs_exists(w, copy), "rm -rf left the tree")
+  debug_assert(read(w, d.join("outside/keep.txt")) == "keep", "rm -rf touched the outside")
+  match fs::read_dir(w, d.join("outside")) {
+    Ok(es) => debug_assert(es.length() == 1 && es[0].name == "keep.txt", "rm -rf changed the outside listing")
+    Err(e) => panic(e.message)
+  }
+  d.close(w)
+}
+
+test "streaming hash of a multi-chunk file" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-hash")
+  // ~2.4 MB (38 64 KiB chunks); FNV-1a 64 computed here independently.
+  let n = 2500003
+  let data = Bytes::new(n)
+  let mut h = -3750763034362895579L
+  let mut i = 0
+  while i < n {
+    let b = (i * 131 + i / 512) % 256
+    data[i] = b.to_byte()
+    h = (h ^ b.to_int64()) * 1099511628211L
+    i = i + 1
+  }
+  let p = d.join("big.bin")
+  debug_assert(fs_write_bytes(w, p, data) is Ok(_))
+  cmdtest::bin(w).args(["hash", p]).output(w).assert_success()
+  .assert_stdout_eq(n.to_string() + " " + h.reinterpret_as_uint64().to_string() + "\n")
+  d.close(w)
+}
+
+test "locks across processes: holder, waiter, killed holder, shared holders" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-locks")
+  // No sleeps: every step waits on a child's line.
+  cmdtest::bin(w).args(["drive", d.path]).timeout_ms(120000).output(w).assert_success()
+  .assert_stdout_eq("fs_e2e locks ok\n")
+  d.close(w)
+}
+
+test "caller-side IoError: missing config gives defaults, others by kind" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-config")
+  // A missing config gives the defaults, a present one is read, any other
+  // failure (here: a directory) is reported by kind with exit code 2.
+  cmdtest::bin(w).args(["config", d.join("no-such.conf")]).output(w).assert_success().assert_stdout_eq("config: <defaults>\n")
+  let conf = d.write(w, "app.conf", "port=8080\nx\n")
+  cmdtest::bin(w).args(["config", conf]).output(w).assert_success().assert_stdout_eq("config: port=8080\n")
+  cmdtest::bin(w).args(["config", d.path]).output(w).assert_code(2).assert_stdout_eq("config error: is_a_directory\n")
+  d.close(w)
+}
+
+test "? on fs:: calls inside a Result[_, String] caller" (w : World) {
+  let d = cmdtest::temp_dir(w, "fs-upcase")
+  let src = d.write(w, "in.txt", "hello\nWorld 42\n")
+  let dst = d.join("out.txt")
+  cmdtest::bin(w).args(["upcase", src, dst]).output(w).assert_success().assert_stdout_eq("upcase ok\n")
+  debug_assert(read(w, dst).replace("\r\n", "\n") == "HELLO\nWORLD 42\n", read(w, dst))
+  // A missing source fails with its message, exit code 3, before the output
+  // file is created.
+  let o = cmdtest::bin(w).args(["upcase", d.join("missing.txt"), d.join("out2.txt")]).output(w).assert_code(3)
+  let line = o.stdout_text()
+  debug_assert(line.starts_with("upcase error: ") && line.trim().ends_with("missing.txt"), line)
+  debug_assert(!fs_exists(w, d.join("out2.txt")), "upcase created the output before failing on the input")
+  d.close(w)
+}

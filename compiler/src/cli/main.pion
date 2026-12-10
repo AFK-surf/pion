@@ -12066,6 +12066,7 @@ fn drv_load_workspace_dfs(
     link_test_targets: mf.link_test_targets,
     verify_enabled: mf.verify_enabled,
     no_io_enabled: mf.no_io_enabled,
+    test_build_bin: mf.test_build_bin,
     target_rules: mf.target_rules,
   })
   Ok(canon_id)
@@ -30180,6 +30181,8 @@ fn drv_build_targets_with_pin(
 /// it links against (topo order) and the test indices selected by `--filter`.
 struct DrvTestJob {
   label : String
+  /// The package directory (`DrvPkgNode.dir`): the key of its test environment.
+  pkg_dir : String
   ssa : String
   ssa_path : String
   okey : String
@@ -30922,14 +30925,85 @@ fn drv_plan_job_units(
 }
 
 ///|
-fn drv_exec_test_child(world : World, bin : String, idx : String, as_json : Bool) -> Int {
+extern "C" fn c_cli_exec_env(
+  argv : Ptr,
+  argv_len : Int64,
+  env : Ptr,
+  env_len : Int64,
+  capture : Int,
+  code_slot : Ptr,
+  len_slot : Ptr,
+) -> Ptr = "pion_cli_exec_env"
+
+///|
+/// `items` each followed by a NUL byte (the `pion_cli_exec_env` blob format).
+fn drv_nul_blob(items : Array[String]) -> String {
+  let sb = StringBuilder()
+  for it in items {
+    sb.write_string(it)
+    sb.write_string("\0")
+  }
+  sb.to_string()
+}
+
+///|
+/// Environment edits of a test process without a package (bare `.pion`
+/// targets): the unsuffixed `[test]` variables are removed.
+fn drv_test_env_default() -> String {
+  drv_nul_blob(["PION_TEST_BIN", "PION_TEST_PKG_DIR"])
+}
+
+///|
+/// Runs a test process like `proc_exec` (`capture = false`, returns the exit
+/// code) or `proc_exec_capture` (`capture = true`: `Ok(stdout)` on exit 0,
+/// otherwise `Err("exit <code>: <stdout>")`), but with stdin on the null
+/// device and the NUL-separated environment edits `env` (`K=V` / `K`), so
+/// each package's tests see their own `PION_TEST_BIN` / `PION_TEST_PKG_DIR`
+/// (`SPEC.md` §5.3) and a test reading stdin gets EOF instead of blocking.
+fn drv_test_exec(argv : Array[String], env : String, capture : Bool) -> (Int, Result[String, String]) {
+  let ab = drv_nul_blob(argv)
+  let ap = str_data_ptr(ab)
+  let ep = str_data_ptr(env)
+  let slots = ptr_alloc(16L)
+  ptr_write_i64(slots, 0L, 0L)
+  ptr_write_i64(slots, 8L, 0L)
+  let out = c_cli_exec_env(
+    ap,
+    ab.length().to_int64(),
+    ep,
+    env.length().to_int64(),
+    if capture { 1 } else { 0 },
+    slots,
+    ptr_offset(slots, 8L),
+  )
+  let code = ptr_read_i32(slots, 0L)
+  let n = ptr_read_i64(slots, 8L)
+  ptr_free(slots)
+  let text = if ptr_is_null(out) {
+    ""
+  } else {
+    let b = bytes_from_ptr(out, n.to_int())
+    c_cli_free_buf(out)
+    b.to_string()
+  }
+  if code == 0 {
+    (0, Ok(text))
+  } else {
+    (code, Err("exit " + code.to_string() + ": " + text))
+  }
+}
+
+///|
+fn drv_exec_test_child(world : World, bin : String, idx : String, as_json : Bool, env : String) -> Int {
+  let _ = world
+  let (code, res) = drv_test_exec([bin, idx], env, as_json)
   if as_json {
-    match proc_exec_capture(world, [bin, idx]) {
+    match res {
       Ok(_) => 0
       Err(_) => 1
     }
   } else {
-    proc_exec(world, [bin, idx])
+    code
   }
 }
 
@@ -31004,6 +31078,7 @@ fn drv_exec_test_batch(
   bin : String,
   args_usep : String,
   as_json : Bool,
+  env : String,
 ) -> Int {
   let tok = "__PION_BATCH_DONE_" +
     sha256_hex(bin + "|" + args_usep + "|" + drv_tmp_tag(world, "btok"))
@@ -31015,7 +31090,7 @@ fn drv_exec_test_batch(
     argv.push(parts[pi])
     pi = pi + 1
   }
-  match proc_exec_capture(world, argv) {
+  match drv_test_exec(argv, env, true).1 {
     Ok(out) => {
       let p = drv_parse_batch_tokens(out, tok)
       if p.count == expected + 1 && p.ended_with_tok {
@@ -31057,17 +31132,25 @@ fn drv_exec_test_batch(
 }
 
 ///|
+/// The environment edits of job `idx_str` (a decimal job index).
+fn drv_job_env(envs : ImmArray[String], idx_str : String) -> String {
+  let i = drv_msg_idx(idx_str + "\t")
+  if i >= 0 && i < envs.length() { envs[i] } else { drv_test_env_default() }
+}
+
+///|
 fn drv_exec_test_unit(
   world : World,
   bin : String,
   args_usep : String,
   is_batch : Bool,
   as_json : Bool,
+  env : String,
 ) -> Int {
   if is_batch {
-    drv_exec_test_batch(world, bin, args_usep, as_json)
+    drv_exec_test_batch(world, bin, args_usep, as_json, env)
   } else {
-    drv_exec_test_child(world, bin, args_usep, as_json)
+    drv_exec_test_child(world, bin, args_usep, as_json, env)
   }
 }
 
@@ -31169,6 +31252,7 @@ fn drv_record_test_unit_rc(
 ///|
 struct DrvTestBuiltBin {
   pkg : String
+  pkg_dir : String
   binary : String
   tests : Array[String]
   selected : Array[Int]
@@ -31182,6 +31266,7 @@ fn drv_format_test_norun_json(
   packages : Array[String],
   built : Array[DrvTestBuiltBin],
   deps_skipped : Int,
+  envs : Map[String, String],
 ) -> String {
   let sb = StringBuilder()
   sb.write_string("{\"ok\":true,\"no_run\":true,\"target\":")
@@ -31212,7 +31297,19 @@ fn drv_format_test_norun_json(
     sb.write_string(json_quote(item.pkg))
     sb.write_string(",\"binary\":")
     sb.write_string(json_quote(item.binary))
-    sb.write_string(",\"tests\":[")
+    sb.write_string(",\"env\":{")
+    let kvs = drv_test_env_pairs(envs, item.pkg_dir)
+    let mut ki = 0
+    while ki < kvs.length() {
+      if ki > 0 {
+        sb.write_string(",")
+      }
+      sb.write_string(json_quote(kvs[ki].0))
+      sb.write_string(":")
+      sb.write_string(json_quote(kvs[ki].1))
+      ki = ki + 1
+    }
+    sb.write_string("},\"tests\":[")
     let mut ti = 0
     while ti < item.tests.length() {
       if ti > 0 {
@@ -31630,6 +31727,7 @@ fn drv_publish_test_norun_out(
     Ok(final_path) => {
       built[0] = DrvTestBuiltBin::{
         pkg: built[0].pkg,
+        pkg_dir: built[0].pkg_dir,
         binary: drv_manifest_abs_path(world, final_path),
         tests: built[0].tests,
         selected: built[0].selected,
@@ -31640,11 +31738,30 @@ fn drv_publish_test_norun_out(
 }
 
 ///|
+/// The `KEY=VALUE` settings of a package's test environment (`drv_test_envs`).
+fn drv_test_env_pairs(envs : Map[String, String], pkg : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match envs.get(pkg) {
+    Some(blob) => {
+      for e in drv_split_char(blob, 0) {
+        let eq = drv_find_substr(e, "=", 0)
+        if eq > 0 {
+          out.push((slice_str(e, 0, eq), slice_str(e, eq + 1, e.length())))
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
 fn drv_print_test_norun_text(
   world : World,
   built : Array[DrvTestBuiltBin],
   deps_skipped : Int,
   ok : Bool,
+  envs : Map[String, String],
 ) -> Unit {
   let mut total_sel = 0
   let mut bi = 0
@@ -31660,6 +31777,15 @@ fn drv_print_test_norun_text(
     }
     let prefix = if item.pkg.length() > 0 { "built " + item.pkg + " " } else { "built " }
     io_println(world, prefix + "(" + cnt_str + " test(s)): " + item.binary)
+    let kvs = drv_test_env_pairs(envs, item.pkg_dir)
+    if kvs.length() > 0 {
+      let eb = StringBuilder()
+      eb.write_string("  env:")
+      for kv in kvs {
+        eb.write_string(" " + kv.0 + "=" + kv.1)
+      }
+      io_println(world, eb.to_string())
+    }
     bi = bi + 1
   }
   if ok {
@@ -31729,7 +31855,13 @@ fn drv_exec_test_jobs(
   out_keep_keys : Array[String],
   out_ephemeral_bins : Array[String],
   pin : DrvCasPinSession,
+  test_env : Map[String, String],
 ) -> Result[Bool, String] {
+  let job_env_a : Array[String] = []
+  for jb in jobs_list {
+    job_env_a.push(match test_env.get(jb.pkg_dir) { Some(e) => e; None => drv_test_env_default() })
+  }
+  let job_env = ImmArray::from_array(job_env_a)
   if jobs_list.length() == 0 {
     return Ok(false)
   }
@@ -32293,7 +32425,7 @@ fn drv_exec_test_jobs(
                   }
                 }
                 if f[6] != "-" && (!as_json || abort_runs.load() == 0) {
-                  let rc = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json)
+                  let rc = drv_exec_test_unit(world, f[2], f[6], f[15] == "1", as_json, drv_job_env(job_env, f[7]))
                   let _ = first_ch.send(f[7] + "\t" + f[14] + "\t" + f[15] + "\t" + rc.to_string())
                 }
               }
@@ -32308,7 +32440,7 @@ fn drv_exec_test_jobs(
                   }
                   let uf = drv_split_char(uitem, 9)
                   if uf.length() >= 5 {
-                    let rc = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json)
+                    let rc = drv_exec_test_unit(world, uf[0], uf[1], uf[4] == "1", as_json, drv_job_env(job_env, uf[2]))
                     let _ = run_res_ch.send(
                       uf[2] + "\t" + uf[3] + "\t" + uf[4] + "\t" + rc.to_string(),
                     )
@@ -32593,6 +32725,7 @@ fn drv_exec_test_jobs(
       if !build_failed[nj] && bins[nj].length() > 0 {
         out_bins.push(DrvTestBuiltBin::{
           pkg: jobs_list[nj].label,
+          pkg_dir: jobs_list[nj].pkg_dir,
           binary: drv_manifest_abs_path(world, bins[nj]),
           tests: jobs_list[nj].names,
           selected: jobs_list[nj].run_idx,
@@ -32677,7 +32810,7 @@ fn drv_exec_test_jobs(
       let ji = drv_msg_idx(f[2] + "\t")
       let ui = drv_msg_idx(f[3] + "\t")
       let is_b = f[4] == "1"
-      let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json)
+      let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]))
       if ji >= 0 && ji < all_units.length() && ui >= 0 && ui < all_units[ji].length() {
         let ugis = all_units[ji][ui].gis
         drv_record_test_unit_rc(
@@ -32703,7 +32836,7 @@ fn drv_exec_test_jobs(
               let job = jobs_list[cb.job_idx]
               let jgi = job_gis[cb.job_idx]
               let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
-              let crc = drv_exec_test_batch(world, bins[cb.job_idx], c_args, as_json)
+              let crc = drv_exec_test_batch(world, bins[cb.job_idx], c_args, as_json, job_env[cb.job_idx])
               n_bisects = n_bisects + 1
               drv_record_test_unit_rc(
                 rcs,
@@ -32728,7 +32861,7 @@ fn drv_exec_test_jobs(
             if rcs[gi_cur] == -2 {
               let local_i = gi_cur - jgi
               let t_i0 = clock_now_ms(world)
-              let irc = drv_exec_test_child(world, bins[ji], job.run_idx[local_i].to_string(), as_json)
+              let irc = drv_exec_test_child(world, bins[ji], job.run_idx[local_i].to_string(), as_json, job_env[ji])
               let iso_ms = clock_now_ms(world) - t_i0
               rcs[gi_cur] = if irc == 0 { 0 } else { 1 }
               fb_ms[gi_cur] = if iso_ms >= 0L { iso_ms } else { 0L }
@@ -32757,7 +32890,7 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[ri], 9)
             let is_b = f[4] == "1"
-            let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json)
+            let rc = drv_exec_test_unit(world, f[0], f[1], is_b, as_json, drv_job_env(job_env, f[2]))
             let _ = res_ch.send(f[2] + "\t" + f[3] + "\t" + f[4] + "\t" + rc.to_string())
           }
         })
@@ -32807,7 +32940,7 @@ fn drv_exec_test_jobs(
       let job = jobs_list[cb.job_idx]
       let jgi = job_gis[cb.job_idx]
       let c_args = drv_test_gis_args_usep(job, jgi, cb.gis, usep)
-      sub_lines.push(bins[cb.job_idx] + "\t" + c_args)
+      sub_lines.push(bins[cb.job_idx] + "\t" + c_args + "\t" + cb.job_idx.to_string())
       pi = pi + 1
     }
     let ns = sub_lines.length()
@@ -32822,7 +32955,7 @@ fn drv_exec_test_jobs(
       si = 0
       while si < ns {
         let f = drv_split_char(sub_lines[si], 9)
-        sub_rcs[si] = drv_exec_test_batch(world, f[0], f[1], as_json)
+        sub_rcs[si] = drv_exec_test_batch(world, f[0], f[1], as_json, drv_job_env(job_env, f[2]))
         si = si + 1
       }
     } else {
@@ -32841,7 +32974,7 @@ fn drv_exec_test_jobs(
                 break
               }
               let f = drv_split_char(items[idx], 9)
-              let rc = drv_exec_test_batch(world, f[0], f[1], as_json)
+              let rc = drv_exec_test_batch(world, f[0], f[1], as_json, drv_job_env(job_env, f[2]))
               let _ = res_ch.send(idx.to_string() + "\t" + rc.to_string())
             }
           })
@@ -32891,7 +33024,7 @@ fn drv_exec_test_jobs(
     let mut ri = 0
     while ri < job.run_idx.length() {
       if rcs[gi_fb] == -2 {
-        fb_lines.push(bins[j] + "\t" + job.run_idx[ri].to_string() + "\t" + gi_fb.to_string())
+        fb_lines.push(bins[j] + "\t" + job.run_idx[ri].to_string() + "\t" + gi_fb.to_string() + "\t" + j.to_string())
       }
       gi_fb = gi_fb + 1
       ri = ri + 1
@@ -32905,7 +33038,7 @@ fn drv_exec_test_jobs(
       let f = drv_split_char(fb_lines[fi], 9)
       let gi = drv_msg_idx(f[2] + "\t")
       let t_i0 = clock_now_ms(world)
-      let rc = drv_exec_test_child(world, f[0], f[1], as_json)
+      let rc = drv_exec_test_child(world, f[0], f[1], as_json, drv_job_env(job_env, f[3]))
       let iso_ms = clock_now_ms(world) - t_i0
       rcs[gi] = if rc == 0 { 0 } else { 1 }
       fb_ms[gi] = if iso_ms >= 0L { iso_ms } else { 0L }
@@ -32928,7 +33061,7 @@ fn drv_exec_test_jobs(
             }
             let f = drv_split_char(items[fi], 9)
             let t_i0 = clock_now_ms(world)
-            let rc = drv_exec_test_child(world, f[0], f[1], as_json)
+            let rc = drv_exec_test_child(world, f[0], f[1], as_json, drv_job_env(job_env, f[3]))
             let iso_ms = clock_now_ms(world) - t_i0
             let ms_v = if iso_ms >= 0L { iso_ms } else { 0L }
             let _ = res_ch.send(f[2] + "\t" + rc.to_string() + "\t" + ms_v.to_string())
@@ -34721,6 +34854,7 @@ fn drv_test_fail(world : World, as_json : Bool, msg : String) -> Int {
 ///|
 struct DrvWasmTestJob {
   label : String
+  pkg_dir : String
   ssa_units : Array[String]
   names : Array[String]
   run_idx : Array[Int]
@@ -34806,6 +34940,7 @@ fn drv_run_wasm_test_batch(
   run_idx : ImmArray[Int],
   positions : Array[Int],
   out : Channel[DrvWasmTestRes],
+  env : String,
 ) -> Unit {
   let mut rest = positions
   let mut is_cont = false
@@ -34818,7 +34953,7 @@ fn drv_run_wasm_test_batch(
       argv.push(run_idx[rest[k]].to_string())
       k = k + 1
     }
-    let raw = match proc_exec_capture(world, argv) {
+    let raw = match drv_test_exec(argv, env, true).1 {
       Ok(o) => o
       Err(e) => {
         let sep = drv_find_substr(e, ": ", 0)
@@ -34863,6 +34998,7 @@ fn drv_run_wasm_test_batch(
 fn drv_exec_wasm_test_units(
   world : World,
   label : String,
+  pkg_dir : String,
   ssa_units : Array[String],
   tnames : Array[String],
   run_idx : Array[Int],
@@ -34878,6 +35014,7 @@ fn drv_exec_wasm_test_units(
   out_bins : Array[DrvTestBuiltBin],
   out_keep_keys : Array[String],
   pin : DrvCasPinSession,
+  env : String,
 ) -> Result[Unit, String] {
   if run_idx.length() == 0 {
     return Ok(())
@@ -34958,6 +35095,7 @@ fn drv_exec_wasm_test_units(
   if no_run {
     out_bins.push(DrvTestBuiltBin::{
       pkg: label,
+      pkg_dir: pkg_dir,
       binary: drv_manifest_abs_path(world, active_wasm_path),
       tests: tnames,
       selected: run_idx,
@@ -35012,7 +35150,7 @@ fn drv_exec_wasm_test_units(
     if nw <= 1 {
       let mut ui = 0
       while ui < n_units {
-        drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch)
+        drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch, env)
         ui = ui + 1
       }
     } else {
@@ -35026,7 +35164,7 @@ fn drv_exec_wasm_test_units(
               if ui >= n_units {
                 break
               }
-              drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch)
+              drv_run_wasm_test_batch(world, rt_mjs, wpath, run_imm, drv_wasm_unit_positions(n, n_units, ui), res_ch, env)
             }
           })
           wi = wi + 1
@@ -35055,12 +35193,12 @@ fn drv_exec_wasm_test_units(
     } else if as_json {
       // No batch receipt (single test, `--isolate`, or its batch process
       // died): run it alone exactly as `node <rt> <wasm> <idx>`.
-      match proc_exec_capture(world, ["node", rt_mjs, active_wasm_path, tidx.to_string()]) {
+      match drv_test_exec(["node", rt_mjs, active_wasm_path, tidx.to_string()], env, true).1 {
         Ok(_) => 0
         Err(_) => 1
       }
     } else {
-      proc_exec(world, ["node", rt_mjs, active_wasm_path, tidx.to_string()])
+      drv_test_exec(["node", rt_mjs, active_wasm_path, tidx.to_string()], env, false).0
     }
     let ok = rc == 0
     out_pkgs.push(label)
@@ -35526,6 +35664,7 @@ fn drv_prepare_ws_tests_loaded(
   pin : DrvCasPinSession,
   out_tested : Array[String],
   out_tested_slots : Array[Int],
+  out_tested_dirs : Array[String],
   out_native_jobs : Array[Option[DrvTestJob]],
   out_wasm_jobs : Array[Option[DrvWasmTestJob]],
   out_temp_ssas : Array[String],
@@ -35621,6 +35760,7 @@ fn drv_prepare_ws_tests_loaded(
       k = k + 1
     }
     let local_tested : Array[String] = []
+    let local_dirs : Array[String] = []
     let local_slots : Array[Int] = []
     let local_wasm : Array[Option[DrvWasmTestJob]] = []
     si = 0
@@ -35693,6 +35833,7 @@ fn drv_prepare_ws_tests_loaded(
       cr.tc.pkg_root = drv_normalize_path(drv_abs_path(world, node.dir))
       cr.tc.pkg_cwd = drv_normalize_path(drv_abs_path(world, "."))
       local_tested.push(node.declared_name)
+      local_dirs.push(node.dir)
       local_slots.push(selected_slots[si])
       let tnames = drv_test_names(cr.pkg)
       let run_idx = drv_filter_tests(tnames, filter)
@@ -35702,6 +35843,7 @@ fn drv_prepare_ws_tests_loaded(
         ssa_units.push(wasm_namespace_local_ssa(cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask), ns_prefix))
         local_wasm.push(Some(DrvWasmTestJob::{
           label: node.declared_name,
+          pkg_dir: node.dir,
           ssa_units: ssa_units,
           names: tnames,
           run_idx: run_idx,
@@ -35715,6 +35857,7 @@ fn drv_prepare_ws_tests_loaded(
     while si < local_tested.length() {
       out_tested.push(local_tested[si])
       out_tested_slots.push(local_slots[si])
+      out_tested_dirs.push(local_dirs[si])
       out_native_jobs.push(None)
       out_wasm_jobs.push(local_wasm[si])
       si = si + 1
@@ -36124,6 +36267,7 @@ fn drv_prepare_ws_tests_loaded(
               if run_idx.length() > 0 {
                 job_slots[si] = Some(DrvTestJob::{
                   label: node.declared_name,
+                  pkg_dir: node.dir,
                   ssa: "",
                   ssa_path: "",
                   okey: "",
@@ -36295,6 +36439,7 @@ fn drv_prepare_ws_tests_loaded(
         let deps = miss_deps[mi]
         job_slots[cur_si] = Some(DrvTestJob::{
           label: node.declared_name,
+          pkg_dir: node.dir,
           ssa: "",
           ssa_path: spath,
           okey: okey,
@@ -36704,6 +36849,7 @@ fn drv_prepare_ws_tests_loaded(
         created_ssas.push(spath)
         job_slots[cur_si] = Some(DrvTestJob::{
           label: node.declared_name,
+          pkg_dir: node.dir,
           ssa: "",
           ssa_path: spath,
           okey: okey,
@@ -36756,6 +36902,7 @@ fn drv_prepare_ws_tests_loaded(
   while si < nsel {
     out_tested.push(nodes[selected[si]].declared_name)
     out_tested_slots.push(selected_slots[si])
+    out_tested_dirs.push(nodes[selected[si]].dir)
     out_native_jobs.push(job_slots[si])
     out_wasm_jobs.push(None)
     si = si + 1
@@ -37014,6 +37161,150 @@ fn drv_resolve_existing_wasm_rt(world : World) -> String {
 }
 
 ///|
+/// `PION_TEST_BIN_<name>` / `PION_TEST_PKG_DIR_<name>`: the package name with every byte outside
+/// `[A-Za-z0-9_]` replaced by `_`.
+fn drv_test_bin_env_name(prefix : String, pkg : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  let mut i = 0
+  while i < pkg.length() {
+    let c = str_code_at(pkg, i)
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    sb.write_char(if ok { c.unsafe_to_char() } else { '_' })
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Whether a package's production sources declare a top-level `fn main`
+/// (parsed, like `drv_pkg_dir_has_main`), checked before `[test] build_bin`
+/// builds the package's executable.
+fn drv_sources_have_main(name : String, paths : Array[String], sources : Array[String]) -> Bool {
+  let pkg = parse_package(name, paths, sources)
+  for f in pkg.files {
+    for d in f.decls {
+      match d {
+        DFn(fd) => if fd.name == "main" && fd.receiver_type == "" { return true }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+///|
+/// The environment of every test process of a run (`SPEC.md` §5.3), as
+/// `pion_cli_exec_env` edits per tested package directory (`DrvPkgNode.dir`,
+/// so two packages sharing a name across `--deps` roots keep their own):
+/// `PION_TEST_PKG_DIR` (the package's absolute manifest directory) for every
+/// package, and
+/// `PION_TEST_BIN` for packages with `[test] build_bin = true` (removed
+/// otherwise, so a caller's value never leaks into another package). Those
+/// packages' executables are built first through the regular `pionc build`
+/// path (same `--release` / target, CAS-cached, pinned by `pin`; not for
+/// `wasm32`, where no test can start a process) and also exported as
+/// `PION_TEST_BIN_<name>` / `PION_TEST_PKG_DIR_<name>` to every process of
+/// the run, for a test that starts another package's program.
+fn drv_test_envs(
+  world : World,
+  ws_loads : Array[Option[DrvWsLoad]],
+  tested_dirs : Array[String],
+  release : Bool,
+  jobs : Int,
+  active_target : String,
+  cli_libs : Array[String],
+  locked : Bool,
+  offline : Bool,
+  pin : DrvCasPinSession,
+  out : Array[(String, String, String, String)],
+  envs : Map[String, String],
+) -> Result[Unit, String] {
+  let want : Map[String, Bool] = Map([])
+  for t in tested_dirs { want.set(t, true) }
+  let seen : Map[String, Bool] = Map([])
+  let is_wasm = drv_target_is_wasm(active_target)
+  let mut cwd = ""
+  for wl in ws_loads {
+    match wl {
+      Some(ws) => {
+        for nd in ws.nodes {
+          if !want.contains(nd.dir) || seen.contains(nd.dir) {
+            continue
+          }
+          seen.set(nd.dir, true)
+          let dir = if drv_is_host_abs_path(nd.dir) {
+            nd.dir
+          } else {
+            if cwd == "" { cwd = drv_cwd(world) }
+            drv_join_native_child(c_cli_is_windows() != 0, cwd, nd.dir)
+          }
+          if !nd.test_build_bin || is_wasm {
+            envs.set(nd.dir, drv_nul_blob(["PION_TEST_PKG_DIR=" + dir, "PION_TEST_BIN"]))
+            continue
+          }
+          if !drv_sources_have_main(nd.declared_name, nd.paths, nd.sources) {
+            return Err(
+              "E_TEST_BUILD_BIN_NO_MAIN: package `" + nd.declared_name +
+              "` sets `[test] build_bin = true` but has no `fn main`; add `fn main(w : World) { ... }` or remove `build_bin` from " +
+              drv_join_path(nd.dir, "pion.toml"),
+            )
+          }
+          match drv_build_targets_with_pin(
+            world, [nd.dir], release, "", "", "", jobs, active_target, "", "", "", "",
+            cli_libs, false, 0, "", false, "", locked, offline, 0, Some(pin), None,
+          ) {
+            Err(e) => return Err("[test] build_bin: building package `" + nd.declared_name + "` failed: " + e)
+            Ok(bin) => {
+              let abs_bin = drv_manifest_abs_path(world, bin)
+              out.push((nd.declared_name, drv_test_bin_env_name("PION_TEST_BIN_", nd.declared_name), abs_bin, dir))
+              envs.set(nd.dir, drv_nul_blob(["PION_TEST_PKG_DIR=" + dir, "PION_TEST_BIN=" + abs_bin]))
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let env_seen : Map[String, String] = Map([])
+  for b in out {
+    match env_seen.get(b.1) {
+      Some(other) =>
+        return Err(
+          "[test] build_bin: packages `" + other + "` and `" + b.0 + "` both map to " + b.1 +
+          " (bytes outside [A-Za-z0-9_] become `_`); rename one of them or drop `build_bin` from one",
+        )
+      None => env_seen.set(b.1, b.0)
+    }
+  }
+  for b in out {
+    drv_setenv(b.1, b.2)
+    drv_setenv(drv_test_bin_env_name("PION_TEST_PKG_DIR_", b.0), b.3)
+  }
+  Ok(())
+}
+
+///|
+/// Appends `"test_bins":[{"package","env","path","pkg_dir"}]` to a `pionc test --json`
+/// object when `[test] build_bin` built anything (output unchanged otherwise).
+fn drv_json_with_test_bins(json : String, bins : Array[(String, String, String, String)]) -> String {
+  if bins.length() == 0 || !drv_ends_with(json, "}") {
+    return json
+  }
+  let sb = StringBuilder()
+  sb.write_string(slice_str(json, 0, json.length() - 1))
+  sb.write_string(",\"test_bins\":[")
+  let mut i = 0
+  while i < bins.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string("{\"package\":" + json_quote(bins[i].0) + ",\"env\":" + json_quote(bins[i].1) + ",\"path\":" + json_quote(bins[i].2) + ",\"pkg_dir\":" + json_quote(bins[i].3) + "}")
+    i = i + 1
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+///|
 fn drv_run_tests_cmd(
   world : World,
   targets : Array[String],
@@ -37151,6 +37442,7 @@ fn drv_run_tests_cmd(
     // roots continue so passing roots still run and report.
     let prep_tested : Array[String] = []
     let prep_slots : Array[Int] = []
+    let prep_dirs : Array[String] = []
     let prep_native_jobs : Array[Option[DrvTestJob]] = []
     let prep_wasm_jobs : Array[Option[DrvWasmTestJob]] = []
     let prep_temp_ssas : Array[String] = []
@@ -37308,6 +37600,7 @@ fn drv_run_tests_cmd(
             pin,
             prep_tested,
             prep_slots,
+            prep_dirs,
             prep_native_jobs,
             prep_wasm_jobs,
             prep_temp_ssas,
@@ -37361,6 +37654,18 @@ fn drv_run_tests_cmd(
         }
         Ok(_) => ()
       }
+    }
+    // `[test] build_bin = true`: build each tested package's own executable
+    // (CAS, pinned for this run) and export it before any test process starts.
+    let test_bins : Array[(String, String, String, String)] = []
+    let test_env : Map[String, String] = Map([])
+    match drv_test_envs(world, ws_loads, prep_dirs, release, jobs, active_target, cli_libs, locked, offline, pin, test_bins, test_env) {
+      Err(e) => {
+        drv_remove_temp_files(world, prep_temp_ssas)
+        drv_cas_pin_close(world, pin)
+        return drv_test_fail(world, as_json, e)
+      }
+      Ok(_) => ()
     }
     // Phase 2: bucket all prepared packages in O(S + P) by original CLI target
     // slot before starting any test execution, so both `--jobs 1` execution
@@ -37418,6 +37723,7 @@ fn drv_run_tests_cmd(
         match drv_exec_wasm_test_units(
           world,
           wjob.label,
+          wjob.pkg_dir,
           wjob.ssa_units,
           wjob.names,
           wjob.run_idx,
@@ -37433,6 +37739,10 @@ fn drv_run_tests_cmd(
           built_bins,
           keep_keys,
           pin,
+          match test_env.get(wjob.pkg_dir) {
+            Some(e) => e
+            None => drv_test_env_default()
+          },
         ) {
           Err(e) => {
             if as_json {
@@ -37464,6 +37774,7 @@ fn drv_run_tests_cmd(
         keep_keys,
         ws_ephemeral_bins,
         pin,
+        test_env,
       ) {
         Err(e) => {
           drv_remove_temp_files(world, ws_ephemeral_bins)
@@ -37505,7 +37816,7 @@ fn drv_run_tests_cmd(
             lbi = lbi + 1
           }
           if live_bins.length() > 0 {
-            drv_print_test_norun_text(world, live_bins, total_deps_skipped, false)
+            drv_print_test_norun_text(world, live_bins, total_deps_skipped, false, test_env)
           }
         }
         return 1
@@ -37514,17 +37825,21 @@ fn drv_run_tests_cmd(
         let wasm_rt = if is_wasm { drv_resolve_existing_wasm_rt(world) } else { "" }
         io_println(
           world,
-          drv_format_test_norun_json(
-            active_target,
-            release,
-            wasm_rt,
-            all_tested,
-            built_bins,
-            total_deps_skipped,
+          drv_json_with_test_bins(
+            drv_format_test_norun_json(
+              active_target,
+              release,
+              wasm_rt,
+              all_tested,
+              built_bins,
+              total_deps_skipped,
+              test_env,
+            ),
+            test_bins,
           ),
         )
       } else {
-        drv_print_test_norun_text(world, built_bins, total_deps_skipped, true)
+        drv_print_test_norun_text(world, built_bins, total_deps_skipped, true, test_env)
       }
       return 0
     }
@@ -37546,12 +37861,15 @@ fn drv_run_tests_cmd(
     if as_json {
       io_println(
         world,
-        format_workspace_test_report_json(
-          all_tested,
-          all_pkgs,
-          all_names,
-          all_oks,
-          total_deps_skipped,
+        drv_json_with_test_bins(
+          format_workspace_test_report_json(
+            all_tested,
+            all_pkgs,
+            all_names,
+            all_oks,
+            total_deps_skipped,
+          ),
+          test_bins,
         ),
       )
       let mut fi = 0
@@ -37639,6 +37957,7 @@ fn drv_run_tests_cmd(
       match drv_exec_wasm_test_units(
         world,
         "",
+        "",
         [cleanup_wasm32_rc_ssa_opts(test_res.ssa, j2_mask)],
         tnames,
         run_idx,
@@ -37654,6 +37973,7 @@ fn drv_run_tests_cmd(
         built_bins,
         keep_keys,
         pin,
+        drv_test_env_default(),
       ) {
         Err(e) => {
           drv_cas_pin_close(world, pin)
@@ -37710,6 +38030,7 @@ fn drv_run_tests_cmd(
       let job_opts = drv_link_opts_from_libs(cli_libs)
       test_jobs.push(DrvTestJob::{
         label: "",
+        pkg_dir: "",
         ssa: cleaned_ssa,
         ssa_path: "",
         okey: "",
@@ -37741,6 +38062,7 @@ fn drv_run_tests_cmd(
       keep_keys,
       single_ephemeral_bins,
       pin,
+      Map([]),
     ) {
       Err(e) => {
         drv_remove_temp_files(world, single_ephemeral_bins)
@@ -37782,10 +38104,10 @@ fn drv_run_tests_cmd(
         }
         io_println(
           world,
-          drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0),
+          drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0, Map([])),
         )
       } else {
-        drv_print_test_norun_text(world, built_bins, 0, true)
+        drv_print_test_norun_text(world, built_bins, 0, true, Map([]))
       }
       return 0
     }
@@ -37816,10 +38138,10 @@ fn drv_run_tests_cmd(
       }
       io_println(
         world,
-        drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0),
+        drv_format_test_norun_json(active_target, release, wasm_rt, [], built_bins, 0, Map([])),
       )
     } else {
-      drv_print_test_norun_text(world, built_bins, 0, true)
+      drv_print_test_norun_text(world, built_bins, 0, true, Map([]))
     }
     return 0
   }

@@ -1,3 +1,9 @@
+/* std/proc C glue. `pion_proc_communicate` (shared contract, see its comment
+ * in proc_posix.c): pion_proc_communicate(h, in, in_len, timeout_ms,
+ * max_bytes, slots, err_buf, err_cap) returns 1 done, 0 timeout (output so
+ * far returned), -2 an output stream over `max_bytes` (output so far returned,
+ * `err_buf` = std/ioerr FileTooLarge record), -1 error (plain message, no
+ * output); it never signals or reaps the child and closes its stdin. */
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,6 +36,8 @@ typedef struct {
     HANDLE h_proc;
     HANDLE h_job;
     HANDLE h_stdin;
+    /* `h_stdin` is our overlapped end of a named pipe (`child_spawn`). */
+    int stdin_ovl;
     HANDLE h_stdout;
     HANDLE h_stderr;
     PionHPCON h_pty;
@@ -616,6 +624,45 @@ static int create_overlapped_read_pipe(HANDLE *parent_read, HANDLE *child_write,
     return 1;
 }
 
+/* stdin of a `child_spawn` child: our write end is an overlapped named pipe
+ * (so `pion_proc_communicate` can wait on it with the outputs), the child's
+ * read end an ordinary synchronous handle. */
+static int create_overlapped_write_pipe(HANDLE *parent_write, HANDLE *child_read,
+                                        char *err_buf, int32_t err_cap) {
+    LONG seq = InterlockedIncrement(&g_pipe_seq);
+    WCHAR name[128];
+    swprintf(name, 128, L"\\\\.\\pipe\\pion-proc-%lu-%ld",
+             (unsigned long)GetCurrentProcessId(), (long)seq);
+
+    HANDLE wr = CreateNamedPipeW(
+        name,
+        PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_WAIT,
+        1, 65536, 65536, 0, NULL);
+    if (wr == INVALID_HANDLE_VALUE) {
+        set_win_err(err_buf, err_cap, "CreateNamedPipeW failed", GetLastError());
+        return 0;
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE rd = CreateFileW(
+        name, GENERIC_READ, 0, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (rd == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        CloseHandle(wr);
+        set_win_err(err_buf, err_cap, "CreateFileW pipe client failed", e);
+        return 0;
+    }
+
+    *parent_write = wr;
+    *child_read = rd;
+    return 1;
+}
+
 static HANDLE create_kill_job(void) {
     HANDLE job = CreateJobObjectW(NULL, NULL);
     if (!job) return NULL;
@@ -735,8 +782,7 @@ void *pion_proc_spawn(
     HANDLE out_rd = NULL, out_wr = NULL;
     HANDLE err_rd = NULL, err_wr = NULL;
 
-    if (!CreatePipe(&in_rd, &in_wr, &sa_inh, 0) ||
-        !SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0) ||
+    if (!create_overlapped_write_pipe(&in_wr, &in_rd, err_buf, err_cap) ||
         !create_overlapped_read_pipe(&out_rd, &out_wr, err_buf, err_cap) ||
         !create_overlapped_read_pipe(&err_rd, &err_wr, err_buf, err_cap)) {
         if (err_buf && err_buf[0] == '\0') set_win_err(err_buf, err_cap, "pipe setup failed", GetLastError());
@@ -800,6 +846,7 @@ void *pion_proc_spawn(
     p->h_proc = pi.hProcess;
     p->h_job = job;
     p->h_stdin = in_wr;
+    p->stdin_ovl = 1;
     p->h_stdout = out_rd;
     p->h_stderr = err_rd;
     p->is_pty = 0;
@@ -1347,6 +1394,7 @@ int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
 
     EnterCriticalSection(&p->cs);
     HANDLE fh = p->h_stdin;
+    int ovl = p->stdin_ovl;
     LeaveCriticalSection(&p->cs);
 
     if (!fh) {
@@ -1355,7 +1403,26 @@ int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
         return -1;
     }
     DWORD written = 0;
-    if (!WriteFile(fh, buf, (DWORD)len, &written, NULL)) {
+    if (ovl) {
+        /* Blocking write on the overlapped stdin pipe: issue, then wait. */
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!ov.hEvent) {
+            set_win_err(err_buf, err_cap, "CreateEventW failed", GetLastError());
+            proc_release(p);
+            return -1;
+        }
+        BOOL ok = WriteFile(fh, buf, (DWORD)len, &written, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(fh, &ov, &written, TRUE);
+        DWORD e = ok ? 0 : GetLastError();
+        CloseHandle(ov.hEvent);
+        if (!ok) {
+            set_win_err(err_buf, err_cap, "WriteFile failed", e);
+            proc_release(p);
+            return -1;
+        }
+    } else if (!WriteFile(fh, buf, (DWORD)len, &written, NULL)) {
         set_win_err(err_buf, err_cap, "WriteFile failed", GetLastError());
         proc_release(p);
         return -1;
@@ -1800,6 +1867,313 @@ int32_t pion_proc_test_last_failed_pid(void) {
 /* Test hook (not part of the Pion API): no process groups to report. */
 int32_t pion_proc_test_getpgid(void) {
     return -1;
+}
+
+/* `pion_proc_communicate`: the contract (arguments, `slots`, return codes 1 /
+ * 0 timeout / -2 too large / -1 error) is spelled out in proc_posix.c and is
+ * the same here. Windows: at the deadline, operations that already completed
+ * are collected before the rest are cancelled, then each open output stream
+ * that `PeekNamedPipe` shows data in gets one more read; `max_bytes` is
+ * checked after each completed 64 KiB read (at most one buffer past the
+ * limit). Every completion goes through `comm_finish`. Shaped like
+ * the POSIX loop: stdin (an overlapped named pipe, see
+ * `create_overlapped_write_pipe`), stdout and stderr are overlapped handles;
+ * each round starts at most one operation per stream, then waits on the
+ * pending ones together, and every round checks the deadline. No helper
+ * thread, nothing ever waits without a bound, and a stream that keeps
+ * completing immediately cannot starve the others or the deadline. */
+static void comm_close_stdin(PionProc *p) {
+    EnterCriticalSection(&p->cs);
+    HANDLE fh = p->h_stdin;
+    p->h_stdin = NULL;
+    LeaveCriticalSection(&p->cs);
+    if (fh) CloseHandle(fh);
+}
+
+static int comm_append(uint8_t **data, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+    if (n > SIZE_MAX - *len) return 0;
+    if (*len + n > *cap) {
+        size_t ncap = *cap ? *cap : 65536;
+        while (ncap < *len + n) {
+            if (ncap > SIZE_MAX / 2) return 0;
+            ncap *= 2;
+        }
+        uint8_t *nd = (uint8_t *)realloc(*data, ncap);
+        if (!nd) return 0;
+        *data = nd;
+        *cap = ncap;
+    }
+    memcpy(*data + *len, src, n);
+    *len += n;
+    return 1;
+}
+
+#define PION_PROC_COMM_TIMEOUT 0
+#define PION_PROC_COMM_TOO_LARGE (-2)
+/* = PION_IOERR_FILE_TOO_LARGE in std/ioerr/csrc/pion_ioerr.h (ErrorKind order). */
+#define PION_PROC_IOERR_FILE_TOO_LARGE 22
+
+static void comm_too_large(char *err_buf, int32_t err_cap, int stream, int64_t max_bytes) {
+    if (!err_buf || err_cap < 17) return;
+    int64_t kind = PION_PROC_IOERR_FILE_TOO_LARGE, code = 0;
+    memcpy(err_buf, &kind, 8);
+    memcpy(err_buf + 8, &code, 8);
+    snprintf(err_buf + 16, (size_t)(err_cap - 16), "child %s exceeded the %lld-byte limit",
+             stream == 0 ? "stdout" : "stderr", (long long)max_bytes);
+}
+
+/* State of one `pion_proc_communicate` call. Streams: 0 stdout, 1 stderr
+ * (reads), 2 stdin (writes). */
+typedef struct {
+    PionProc *p;
+    HANDLE fh[3];
+    OVERLAPPED ov[3];
+    HANDLE ev[3];
+    uint8_t *chunk[2];
+    uint8_t *data[2];
+    size_t len[2], cap[2];
+    int done[3], pending[3];
+    const uint8_t *in;
+    int64_t in_len, off, max_bytes;
+    int rc, too_large;
+    char *err_buf;
+    int32_t err_cap;
+} PionComm;
+
+/* The one place a finished operation is accounted, however it finished
+ * (at once, after a wait, or collected after a cancel): `ok`/`got`/`err` as
+ * from ReadFile / WriteFile / GetOverlappedResult. Appends read data, marks
+ * EOF (0 bytes or a broken pipe), counts stdin bytes and closes stdin when
+ * all is written or refused, applies `max_bytes` (1 or timeout -> too
+ * large), and turns failures and out-of-memory into -1. */
+static void comm_finish(PionComm *c, int s, BOOL ok, DWORD got, DWORD err) {
+    int broken = !ok && (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_NO_DATA);
+    if (!ok && !broken && err != ERROR_OPERATION_ABORTED) {
+        if (c->rc != -1) {
+            set_win_err(c->err_buf, c->err_cap, s == 2 ? "WriteFile failed" : "ReadFile failed", err);
+            c->rc = -1;
+        }
+        return;
+    }
+    if (s == 2) {
+        c->off += (int64_t)got;
+        if (broken || c->off >= c->in_len) {
+            comm_close_stdin(c->p); /* all written, or the child closed stdin */
+            c->done[2] = 1;
+        }
+        return;
+    }
+    if (got > 0) {
+        if (!comm_append(&c->data[s], &c->len[s], &c->cap[s], c->chunk[s], got)) {
+            if (c->rc != -1) {
+                set_err(c->err_buf, c->err_cap, "out of memory");
+                c->rc = -1;
+            }
+            return;
+        }
+        if (c->max_bytes >= 0 && (int64_t)c->len[s] > c->max_bytes &&
+            (c->rc == 1 || c->rc == PION_PROC_COMM_TIMEOUT)) {
+            c->too_large = s;
+            c->rc = PION_PROC_COMM_TOO_LARGE;
+        }
+    } else if (ok || broken) {
+        c->done[s] = 1; /* EOF (a 0-byte read counts as one) */
+    }
+}
+
+/* Starts one operation on stream `s`; a synchronous completion is finished
+ * right away. Returns 1 when it completed at once, 0 when pending. */
+static int comm_start(PionComm *c, int s) {
+    memset(&c->ov[s], 0, sizeof(c->ov[s]));
+    ResetEvent(c->ev[s]);
+    c->ov[s].hEvent = c->ev[s];
+    DWORD got = 0;
+    BOOL ok;
+    if (s < 2) {
+        ok = ReadFile(c->fh[s], c->chunk[s], 65536, &got, &c->ov[s]);
+    } else {
+        int64_t left = c->in_len - c->off;
+        DWORD want = left > 65536 ? 65536 : (DWORD)left;
+        ok = WriteFile(c->fh[2], c->in + c->off, want, &got, &c->ov[s]);
+    }
+    DWORD e = ok ? 0 : GetLastError();
+    if (!ok && e == ERROR_IO_PENDING) {
+        c->pending[s] = 1;
+        return 0;
+    }
+    comm_finish(c, s, ok, got, e);
+    return 1;
+}
+
+/* Finishes the pending operation of stream `s`; `wait`: block until it is
+ * done (used after CancelIoEx, where it completes at once). */
+static void comm_collect(PionComm *c, int s, BOOL wait) {
+    DWORD got = 0;
+    BOOL ok = GetOverlappedResult(c->fh[s], &c->ov[s], &got, wait);
+    DWORD e = ok ? 0 : GetLastError();
+    c->pending[s] = 0;
+    comm_finish(c, s, ok, got, e);
+}
+
+int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_t timeout_ms,
+                              int64_t max_bytes, void *slots, char *err_buf, int32_t err_cap) {
+    if (!slots || in_len < 0 || (in_len > 0 && !in)) {
+        set_err(err_buf, err_cap, "invalid communicate arguments");
+        return -1;
+    }
+    memset(slots, 0, 40);
+    PionProc *p = slot_acquire(h);
+    if (!p) {
+        set_err(err_buf, err_cap, "process handle is closed");
+        return -1;
+    }
+    PionComm c;
+    memset(&c, 0, sizeof(c));
+    c.p = p;
+    c.in = in;
+    c.in_len = in_len;
+    c.max_bytes = max_bytes;
+    c.rc = 1;
+    c.too_large = -1;
+    c.err_buf = err_buf;
+    c.err_cap = err_cap;
+    EnterCriticalSection(&p->cs);
+    int is_pty = p->is_pty;
+    int in_ovl = p->stdin_ovl;
+    c.fh[0] = p->h_stdout;
+    c.fh[1] = p->h_stderr;
+    c.fh[2] = p->h_stdin;
+    LeaveCriticalSection(&p->cs);
+    if (is_pty) {
+        set_err(err_buf, err_cap, "communicate does not apply to a PTY child");
+        proc_release(p);
+        return -1;
+    }
+    if (c.fh[2] && !in_ovl) {
+        set_err(err_buf, err_cap, "communicate needs a child_spawn child");
+        proc_release(p);
+        return -1;
+    }
+    for (int s = 0; s < 3; s++) c.done[s] = c.fh[s] == NULL;
+    if (!c.done[2] && in_len == 0) {
+        comm_close_stdin(p);
+        c.done[2] = 1;
+    }
+    ULONGLONG deadline = timeout_ms >= 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
+    for (int s = 0; s < 3 && c.rc == 1; s++) {
+        if (s < 2) {
+            c.chunk[s] = (uint8_t *)malloc(65536);
+            if (!c.chunk[s]) {
+                set_err(err_buf, err_cap, "out of memory");
+                c.rc = -1;
+            }
+        }
+        if (c.rc == 1) {
+            c.ev[s] = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (!c.ev[s]) {
+                set_win_err(err_buf, err_cap, "CreateEventW failed", GetLastError());
+                c.rc = -1;
+            }
+        }
+    }
+    while (c.rc == 1 && (!c.done[0] || !c.done[1] || !c.done[2])) {
+        if (timeout_ms >= 0 && GetTickCount64() >= deadline) {
+            c.rc = PION_PROC_COMM_TIMEOUT;
+            break;
+        }
+        /* At most one new operation per idle stream this round. */
+        int progressed = 0;
+        for (int s = 0; s < 3 && c.rc == 1; s++) {
+            if (!c.done[s] && !c.pending[s]) progressed |= comm_start(&c, s);
+        }
+        if (c.rc != 1) break;
+        HANDLE waits[3];
+        int map[3];
+        DWORD nw = 0;
+        for (int s = 0; s < 3; s++) {
+            if (c.pending[s]) {
+                waits[nw] = c.ev[s];
+                map[nw++] = s;
+            }
+        }
+        if (nw == 0) continue;
+        /* After immediate progress only collect what has already completed
+         * (0 ms), so a stream that keeps completing at once never keeps
+         * another's finished operation waiting; otherwise wait. */
+        DWORD wait_ms = INFINITE;
+        if (progressed) {
+            wait_ms = 0;
+        } else if (timeout_ms >= 0) {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline) {
+                c.rc = PION_PROC_COMM_TIMEOUT;
+                break;
+            }
+            ULONGLONG left = deadline - now;
+            wait_ms = left > 0x7ffffffeULL ? 0x7ffffffeUL : (DWORD)left;
+        }
+        DWORD w = WaitForMultipleObjects(nw, waits, FALSE, wait_ms);
+        if (w == WAIT_TIMEOUT) {
+            if (progressed) continue;
+            c.rc = PION_PROC_COMM_TIMEOUT;
+            break;
+        }
+        if (w >= WAIT_OBJECT_0 + nw) {
+            set_win_err(err_buf, err_cap, "WaitForMultipleObjects failed", GetLastError());
+            c.rc = -1;
+            break;
+        }
+        comm_collect(&c, map[w - WAIT_OBJECT_0], FALSE);
+    }
+    /* Operations still in flight: one that already completed is collected as
+     * is, the others are cancelled (a cancelled pipe operation completes at
+     * once) and whatever they moved is kept. */
+    for (int s = 0; s < 3; s++) {
+        if (!c.pending[s]) continue;
+        if (!HasOverlappedIoCompleted(&c.ov[s])) CancelIoEx(c.fh[s], &c.ov[s]);
+        comm_collect(&c, s, TRUE);
+    }
+    if (c.rc == PION_PROC_COMM_TIMEOUT) {
+        /* What is already in the pipes: one read per open output stream that
+         * PeekNamedPipe says has data (completes at once; cancelled if not). */
+        for (int s = 0; s < 2 && c.rc != -1; s++) {
+            DWORD avail = 0;
+            if (c.done[s] || !PeekNamedPipe(c.fh[s], NULL, 0, NULL, &avail, NULL) || avail == 0) continue;
+            if (!comm_start(&c, s)) {
+                if (!HasOverlappedIoCompleted(&c.ov[s])) CancelIoEx(c.fh[s], &c.ov[s]);
+                comm_collect(&c, s, TRUE);
+            }
+        }
+    }
+    for (int s = 0; s < 3; s++) {
+        if (s < 2) free(c.chunk[s]);
+        if (c.ev[s]) CloseHandle(c.ev[s]);
+    }
+    comm_close_stdin(p);
+    proc_release(p);
+    memcpy((uint8_t *)slots + 32, &c.off, 8);
+    if (c.rc == -1) {
+        free(c.data[0]);
+        free(c.data[1]);
+        return -1;
+    }
+    if (c.rc == PION_PROC_COMM_TOO_LARGE) comm_too_large(err_buf, err_cap, c.too_large, max_bytes);
+    for (int s = 0; s < 2; s++) {
+        if (c.len[s] == 0) { /* empty output: NULL, as the contract says */
+            free(c.data[s]);
+            c.data[s] = NULL;
+        }
+    }
+    int64_t l0 = (int64_t)c.len[0], l1 = (int64_t)c.len[1];
+    memcpy((uint8_t *)slots, &c.data[0], sizeof(void *));
+    memcpy((uint8_t *)slots + 8, &l0, 8);
+    memcpy((uint8_t *)slots + 16, &c.data[1], sizeof(void *));
+    memcpy((uint8_t *)slots + 24, &l1, 8);
+    return c.rc;
+}
+
+void pion_proc_free_buf(void *buf) {
+    free(buf);
 }
 
 int32_t pion_proc_is_windows(void) {
