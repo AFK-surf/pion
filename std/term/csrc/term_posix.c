@@ -276,6 +276,16 @@ static int make_pw_pipe(void) {
     return 0;
 }
 
+/* Test hook: deliver `sig` (SIGINT or SIGTERM) once, in the window between
+ * the reader's signal check and its poll (it must still end the read). */
+static volatile sig_atomic_t g_pw_test_sig_in_window = 0;
+
+int32_t pion_term_test_ctrl_in_password_read(int32_t sig) {
+    if (sig != SIGINT && sig != SIGTERM) return -1;
+    g_pw_test_sig_in_window = sig;
+    return 0;
+}
+
 char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap) {
     if (!isatty(0)) {
         set_err(err_buf, err_cap, "read_password: stdin is not a terminal");
@@ -350,6 +360,13 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
         pfd[1].fd = g_pw_pipe[0];
         pfd[1].events = POLLIN;
         pfd[1].revents = 0;
+        if (g_pw_test_sig_in_window != 0) {
+            int ts = (int)g_pw_test_sig_in_window;
+            g_pw_test_sig_in_window = 0;
+            /* Only a signal this read catches (one inherited as ignored stays
+             * ignored and would not end it). */
+            if (replaced[ts == SIGINT ? 0 : 1]) (void)raise(ts);
+        }
         int pr = poll(pfd, 2, -1);
         if (pr < 0) {
             if (errno == EINTR) continue;
