@@ -3,12 +3,46 @@ description: >-
   Org-wide Pion CI cache wiring: restore/save the Pion CAS and git dependency caches with
   ImageVersion-free keys (delegating to `pionc cache key` / `pionc cache pack-ci` when available),
   a decoupled PION_GIT_CACHE_DIR, default-branch + time-budget save guards and an optional
-  fail-closed Windows unzip shim. Python 3 stdlib only.
+  fail-closed Windows unzip shim; `mode: fetch` downloads the prebuilt toolchain AFK-surf/pion's
+  CI publishes for a commit (fail-open: a miss leaves the caller's source bootstrap to run).
+  Python 3 stdlib only.
 
 inputs:
   mode:
-    description: "`restore` (early in the job, after the toolchain is available) or `save` (late in the job)."
+    description: "`fetch` (get the prebuilt toolchain for `pion-rev`), `restore` (early in the job, after the toolchain is available) or `save` (late in the job)."
     required: true
+  pion-rev:
+    description: "fetch: the pinned AFK-surf/pion commit, a full 40-hex SHA of a main commit (no tags or branches: anything else is a miss without a request)."
+    required: false
+    default: ""
+  toolchain-dir:
+    description: "fetch: install directory; must not exist or be empty (fetch never reuses or replaces anything; otherwise a miss). Default: a new directory under $RUNNER_TEMP on every call. Read the result from the `toolchain-dir` output."
+    required: false
+    default: ""
+  platform:
+    description: "fetch: override the platform (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`, `windows-arm64`); default from RUNNER_OS/RUNNER_ARCH."
+    required: false
+    default: ""
+  repo-url:
+    description: "fetch: repository serving `releases/download/...` (default https://github.com/AFK-surf/pion; for mirrors and tests)."
+    required: false
+    default: ""
+  fetch-timeout-s:
+    description: "fetch: seconds for both downloads together (checksum + archive) and the unpack; past it the fetch is a miss."
+    required: false
+    default: "20"
+  self-test:
+    description: "fetch: `run` (default: files present, `--version --json` reporting the platform's target, then `pionc init` + `pionc run` of a hello in an empty environment) or `version` (when no C toolchain is installed yet)."
+    required: false
+    default: "run"
+  self-test-timeout-s:
+    description: "fetch: seconds for the self-test. A watchdog ends the whole fetch (miss, exit 0) after fetch-timeout-s + self-test-timeout-s + 5 seconds, whatever it is blocked in."
+    required: false
+    default: "40"
+  add-to-path:
+    description: "fetch: on a hit, add the toolchain's bin/ to PATH for later steps."
+    required: false
+    default: "true"
   pionc:
     description: "Path to pionc (default: `pionc` on PATH). Used for `pionc cache key|pack-ci` and the built-in pion_id hash."
     required: false
@@ -87,6 +121,21 @@ inputs:
     default: "false"
 
 outputs:
+  toolchain-hit:
+    description: "fetch: `true` when a verified, self-tested toolchain is ready (`pionc`), else `false` (run the source bootstrap)."
+    value: ${{ steps.fetch.outputs.toolchain-hit }}
+  pionc:
+    description: "fetch: path of the fetched pionc on a hit."
+    value: ${{ steps.fetch.outputs.pionc }}
+  toolchain-dir:
+    description: "fetch: the toolchain directory on a hit (a new one under $RUNNER_TEMP unless `toolchain-dir` was given)."
+    value: ${{ steps.fetch.outputs.toolchain-dir }}
+  toolchain-source:
+    description: "fetch: `download` (hit) or `none` (miss)."
+    value: ${{ steps.fetch.outputs.toolchain-source }}
+  miss-reason:
+    description: "fetch: why there is no hit (404 / not published, network, timeout, checksum mismatch, wrong package (another commit or platform), self-test, platform)."
+    value: ${{ steps.fetch.outputs.miss-reason }}
   cas-key:
     value: ${{ steps.keys.outputs.cas-key || steps.plan.outputs.cas-key }}
   cas-lock-prefix:
@@ -124,9 +173,36 @@ runs:
         PION_SETUP_IN_MODE: ${{ inputs.mode }}
       run: |
         case "$PION_SETUP_IN_MODE" in
-          restore|save) ;;
-          *) echo "::error title=setup-pion::mode must be restore or save (got '$PION_SETUP_IN_MODE')"; exit 1 ;;
+          fetch|restore|save) ;;
+          *) echo "::error title=setup-pion::mode must be fetch, restore or save (got '$PION_SETUP_IN_MODE')"; exit 1 ;;
         esac
+
+    # Fail-open: every failure (no Python included) is `toolchain-hit=false`, never a failed step.
+    - name: Fetch the prebuilt Pion toolchain
+      id: fetch
+      if: inputs.mode == 'fetch'
+      shell: bash
+      env:
+        PION_SETUP_IN_PION_REV: ${{ inputs.pion-rev }}
+        PION_SETUP_IN_TOOLCHAIN_DIR: ${{ inputs.toolchain-dir }}
+        PION_SETUP_IN_PLATFORM: ${{ inputs.platform }}
+        PION_SETUP_IN_REPO_URL: ${{ inputs.repo-url }}
+        PION_SETUP_IN_FETCH_TIMEOUT_S: ${{ inputs.fetch-timeout-s }}
+        PION_SETUP_IN_SELF_TEST: ${{ inputs.self-test }}
+        PION_SETUP_IN_SELF_TEST_TIMEOUT_S: ${{ inputs.self-test-timeout-s }}
+        PION_SETUP_IN_ADD_TO_PATH: ${{ inputs.add-to-path }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ] || ! "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" fetch; then
+          echo "::warning title=setup-pion: no prebuilt toolchain::the fetch helper could not run; the caller's source bootstrap takes over"
+          printf 'toolchain-hit=false\ntoolchain-source=none\nmiss-reason=fetch helper failed\n' >> "$GITHUB_OUTPUT"
+        fi
 
     - name: Compute Pion cache keys
       id: keys

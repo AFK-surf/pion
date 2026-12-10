@@ -47,13 +47,13 @@ jobs:
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       # ... restore or build the pinned toolchain so `pionc` is on PATH ...
-      - uses: AFK-surf/pion/.github/actions/setup-pion@main
+      - uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}   # optional: skip hashing pionc + libpionrt.a
           win-unzip-shim: ${{ runner.os == 'Windows' }}
       - run: pionc test --json
-      - uses: AFK-surf/pion/.github/actions/setup-pion@main
+      - uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
         with:
           mode: save
           job-timeout-s: 180
@@ -61,11 +61,56 @@ jobs:
           drop-testbin: true
 ```
 
+### Prebuilt toolchains of `main` commits (`setup-pion` `mode: fetch`)
+
+`AFK-surf/pion`'s `main` CI publishes, at the end of each platform's bootstrap job, the toolchain that job just built and checked, with the layout and zero-environment self-check of the `v*` releases (`bin/pionc`, `bin/qbe`, `lib/libpionrt.a`, `share/pion/{std,runtime,pion_wasm_rt*.mjs}`):
+
+```
+https://github.com/AFK-surf/pion/releases/download/ci-toolchains-<sha[0]>/pion-<full PION_REV sha>-<platform>.tar.gz   (.zip on Windows)
+https://github.com/AFK-surf/pion/releases/download/ci-toolchains-<sha[0]>/pion-<full PION_REV sha>-<platform>.tar.gz.sha256
+```
+
+`<sha[0]>` is the first hex digit of the lower-case SHA (`ci-toolchains-0` … `ci-toolchains-f`, 16 prereleases, never `Latest`), and `<platform>` one of `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`, `windows-arm64`. GitHub allows 1000 assets per release and each commit adds 10 (5 platforms × archive + `.sha256`), so each release keeps each platform's newest 48 commits (≤ 480 assets; newest by when each commit's first asset was uploaded, except that the commit a run publishes always counts as the newest in that run, so re-running an old commit's CI keeps it and prunes the oldest other one instead of deleting what it just checked): 16 × 48 = 768 commits in all, about 15–25 days of `main` at 30–50 commits a day. While an asset exists it is never replaced: it keeps the bytes first uploaded. A commit pruned from its release and published again (someone re-ran its `main` CI) gets a package built from the same sources, possibly other bytes with their own `.sha256`. **Provenance:** only `main` push CI publishes, with `scripts/ci-toolchain.py run` right after `actions/checkout`, so the package is built from that commit's clean checkout (`run` reads the commit from `.git` and assumes the working tree is its clean checkout; there is no stand-alone package or publish entry point, and a local `run --dry-run` promises nothing about where its working tree came from). Only a push to `main` publishes: no flag or variable makes `run` publish from a pull request, `workflow_dispatch` or another branch. Before uploading, `run` checks the package it just built with the same function `mode: fetch` uses to accept a download (size and unpack limits, directory name, `pion-package.json`, and the version and target that freshly built compiler reports). Before reporting success it reads the published pair back anonymously with the fetch's bounded download and checks the archive's sha256 against the `.sha256` and the archive's static identity (size, unpack limits, directory name, `pion-package.json`); it never executes what it reads back, so the compiler's own version/target report is checked only on the local build, before the upload (and again by every fetch before use). A publish job executes nothing it did not build itself.
+
+**Best effort, not every commit.** There is no toolchain for a commit when: (1) its `main` push only touched `paths-ignore` files (docs, `site/`, …), so CI did not run; (2) its `main` CI run was superseded in the shared concurrency group before it started (several quick merges); (3) a platform's bootstrap job reached the publish step too late (past 115 s into the job: a cold run, such as the first run of a branch with empty caches, gets there at about 117 s and skips) or the step failed or ran out of time (it is `continue-on-error`, so the job stays green with a warning). **Time budget:** the step starts only before 115 s; it then has until whichever comes first, its own `timeout-minutes: 1` (60 s from its start) or the publisher's watchdog at 160 s into the job (which reports the failure, then kills the build or self-check it is running, child processes included, and exits by 163 s, before the job's 180 s cap). On recent `main` runs the tests before it end 48–106 s into the job (Linux x86_64 65–76 s, Windows x86_64 58–87 s, macOS ARM64 62–98 s, Linux ARM64 48–85 s, Windows ARM64 74–106 s), so the step usually gets 54–60 s. A publish is the `--release` compiler build, `package-release.sh` with its zero-environment self-check, the identity check and two uploads: about 15 s on an idle Linux x86_64 machine (9 s build + 5 s package), but more than a minute on a loaded one, so a slow runner publishes nothing for that platform. Nothing partial is ever reported as published: an upload cut off midway stays incomplete (`.sha256` missing or not `uploaded`), the fetch misses it, and a later run of that commit replaces a stale incomplete upload after 10 minutes. Re-running that bootstrap job of the commit's `main` run runs the step again (first write wins, so a rerun never changes what is published). Before bumping a pin, pick a commit that has all five:
+
+```sh
+python3 .github/actions/setup-pion/setup-pion-ci.py status            # newest main commits, which are complete
+python3 .github/actions/setup-pion/setup-pion-ci.py status --rev <sha> # one commit, per platform
+```
+
+(anonymous, bounded by `--timeout-s`, never fails; `--json` for scripts).
+
+`mode: fetch` downloads, over HTTPS only (every redirect hop included; plain HTTP only to a loopback mirror), the archive for `pion-rev` (a full 40-hex commit SHA only: a tag, branch or short SHA is a miss without a request), checks it against its `.sha256` (one line, at most 4096 bytes), unpacks it (regular files and directories only; unique, Windows-valid, consistently cased names; bounded size and entry count) into a private staging directory, checks that it is the package it asked for (the checksum only proves the bytes match their `.sha256`: the single top-level directory must be `pion-X.Y.Z-g<first 12 hex of the SHA>-<platform>`, and the package must hold a `pion-package.json` of at most 4096 bytes naming exactly that commit, platform and `X.Y.Z-g<sha12>` version, which `scripts/package-release.sh` writes for the per-commit packages), self-tests it there in an empty environment (`bin/pionc`, `bin/qbe`, `lib/libpionrt.a` present; `pionc --version --json` reports the package's `X.Y.Z` and the platform's target: `arm64_apple`, `arm64`, `amd64_sysv`, `arm64_win` or `amd64_win`, else it is a wrong package too; with `self-test: run`, the default, `pionc init` + `pionc run` of a hello), and moves it with one rename into `toolchain-dir`. It is **fail-open**: a 404, network error, checksum mismatch (also a `::warning title=setup-pion: toolchain checksum mismatch::`), a package of another commit, platform or version (also a `::warning title=setup-pion: wrong toolchain package::`), unsafe archive, failed self-test, unknown platform, or running out of time (`fetch-timeout-s`, default 20 s, for the downloads and the unpack; `self-test-timeout-s`, default 40 s; a watchdog ends the whole step after `fetch-timeout-s + self-test-timeout-s + 5` s whatever it is blocked in, the final rename included: it reports the miss 2 s before that, then spends at most those 2 s killing the self-test's process tree and removing the staging directory, and exits whether or not a slow filesystem let it finish; a directory it could not remove is named in a `::warning title=setup-pion: leftover directory::`) is `toolchain-hit=false` and exit 0; the job's own source bootstrap then runs as before. Outputs: `toolchain-hit`, `pionc`, `toolchain-dir`, `toolchain-source` (`download` / `none`), `miss-reason`; on a hit `bin/` is added to `PATH`.
+
+The fetch never reuses or replaces anything on disk: `toolchain-dir` must not exist or be empty (anything else is a miss without a download), and without it every fetch installs into a new directory under `$RUNNER_TEMP`. Call it once per job, read the directory from its `toolchain-dir` output, and do not put that directory in `actions/cache`: each job downloads again (1–4 s). Keep the job's fallback (cache restore + bootstrap) in a directory of its own, with `PION_REV` in that cache's key and no restore prefix that spans revs, so the fallback never picks up another rev's compiler either.
+
+Recommended order in a job: **fetch → only on a miss: the job's own toolchain cache + source bootstrap (another directory) → `setup-pion` `restore` → build/test → `setup-pion` `save`**. Pin the action to a commit: it executes the binaries it downloads, and `@main` would run whatever `main` holds on each run.
+
+```yaml
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>   # pinned, not @main
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+      - name: Restore Pion toolchain (miss only)
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        # ... actions/cache/restore + source bootstrap + actions/cache/save of ~/.cache/pion-toolchain, as in the template below ...
+      - uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+        with:
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+      # later steps: the toolchain is ${{ steps.pion.outputs.toolchain-dir }} on a hit, ~/.cache/pion-toolchain otherwise
+```
+
+On Windows, pass `self-test: version` when the C toolchain the hello needs to link (MSYS2 gcc, or MSVC with `PION_WIN_ABI=msvc`) is only installed after the fetch, and skip `msys2/setup-msys2` on a hit when nothing else in the job needs it.
+
 ---
 
 ## Standard Single-Job Workflow Template (Linux, macOS, Windows)
 
-Copy and adapt this template for Pion repositories. Pin action SHAs and set `PION_REV` to the Pion commit/tag your repository builds against.
+Copy and adapt this template for Pion repositories. Pin action SHAs and set `PION_REV` to the full Pion commit SHA your repository builds against (setup-pion's `mode: fetch` takes only full SHAs).
 
 ```yaml
 name: ci
@@ -83,7 +128,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: "<pinned-pion-sha-or-tag>"
+  PION_REV: "<pinned-pion-commit-sha>"
 
 jobs:
   linux:
@@ -96,17 +141,27 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # The toolchain AFK-surf/pion's CI published for PION_REV, in the action's own directory
+      # (fail-open: a miss runs the bootstrap below into ~/.cache/pion-toolchain). Same layout.
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+
       # Split restore + save avoids `actions/cache` `!` exclusions and lets us
       # skip checking out and bootstrapping Pion completely on a cache hit.
-      - name: Restore Pion toolchain
+      - name: Restore Pion toolchain (fetch miss only)
         id: pion-toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
           key: pion-toolchain-linux-x86_64-${{ env.PION_REV }}
 
-      - name: Build Pion toolchain (cache miss only)
-        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+      - name: Build Pion toolchain (fetch and cache miss only)
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
         run: |
           set -eu
           git clone --depth 1 https://github.com/AFK-surf/pion.git /tmp/pion-src
@@ -120,7 +175,7 @@ jobs:
           rm -rf /tmp/pion-src
 
       - name: Save Pion toolchain
-        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion-toolchain
@@ -136,11 +191,14 @@ jobs:
             pion-cas-linux-x86_64-${{ env.PION_REV }}-
 
       - name: Format, check, and test (single-runner multicore)
+        env:
+          PION_FETCHED_DIR: ${{ steps.pion.outputs.toolchain-dir }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cache/pion-toolchain/bin:$PATH"
-          export PION_QBE="$HOME/.cache/pion-toolchain/bin/qbe"
-          export PION_RT_LIB="$HOME/.cache/pion-toolchain/lib/libpionrt.a"
+          TC="${PION_FETCHED_DIR:-$HOME/.cache/pion-toolchain}"   # the fetched toolchain, else the bootstrapped one
+          export PATH="$TC/bin:$PATH"
+          export PION_QBE="$TC/bin/qbe"
+          export PION_RT_LIB="$TC/lib/libpionrt.a"
           export PION_CACHE_DIR="$HOME/.cache/pion/cas"
 
           # Run independent read-only checks concurrently on the runner's cores.
@@ -189,15 +247,23 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Restore Pion toolchain
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+
+      - name: Restore Pion toolchain (fetch miss only)
         id: pion-toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
           key: pion-toolchain-darwin-arm64-${{ env.PION_REV }}
 
-      - name: Build Pion toolchain (cache miss only)
-        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+      - name: Build Pion toolchain (fetch and cache miss only)
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
         run: |
           set -eu
           git clone --depth 1 https://github.com/AFK-surf/pion.git /tmp/pion-src
@@ -211,7 +277,7 @@ jobs:
           rm -rf /tmp/pion-src
 
       - name: Save Pion toolchain
-        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion-toolchain
@@ -226,11 +292,14 @@ jobs:
             pion-cas-darwin-arm64-${{ env.PION_REV }}-
 
       - name: Check and test
+        env:
+          PION_FETCHED_DIR: ${{ steps.pion.outputs.toolchain-dir }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cache/pion-toolchain/bin:$PATH"
-          export PION_QBE="$HOME/.cache/pion-toolchain/bin/qbe"
-          export PION_RT_LIB="$HOME/.cache/pion-toolchain/lib/libpionrt.a"
+          TC="${PION_FETCHED_DIR:-$HOME/.cache/pion-toolchain}"   # the fetched toolchain, else the bootstrapped one
+          export PATH="$TC/bin:$PATH"
+          export PION_QBE="$TC/bin/qbe"
+          export PION_RT_LIB="$TC/lib/libpionrt.a"
           export PION_CACHE_DIR="$HOME/.cache/pion/cas"
           CHK="$(pionc check --json)"
           printf '%s' "$CHK" | grep -q '"ok":true'
@@ -264,11 +333,22 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Restore Pion toolchain
+      # `self-test: version`: gcc (MSYS2) is installed only below. The fetched toolchain is in the
+      # action's own directory; the fallback bootstraps into RUNNER_TEMP/pion-bootstrap.
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@<full commit sha>
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          self-test: version
+
+      - name: Restore Pion toolchain (fetch miss only)
         id: pion-toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
         uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/pion-toolchain
+          path: ${{ runner.temp }}/pion-bootstrap
           key: pion-toolchain-windows-x86_64-${{ env.PION_REV }}
 
       - uses: msys2/setup-msys2@v2
@@ -281,25 +361,26 @@ jobs:
             gzip
             diffutils
 
-      - name: Build Pion toolchain (cache miss only)
-        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+      - name: Build Pion toolchain (fetch and cache miss only)
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
         run: |
           set -eu
+          TC="$(cygpath -u "$RUNNER_TEMP")/pion-bootstrap"
           git clone --depth 1 https://github.com/AFK-surf/pion.git /tmp/pion-src
           git -C /tmp/pion-src fetch --depth 1 origin "$PION_REV"
           git -C /tmp/pion-src checkout --detach "$PION_REV"
           (cd /tmp/pion-src && sh scripts/build-release.sh)
-          mkdir -p "$HOME/.cache/pion-toolchain/bin" "$HOME/.cache/pion-toolchain/lib"
-          cp /tmp/pion-src/out/pionc_release.exe "$HOME/.cache/pion-toolchain/bin/pionc.exe"
-          cp /tmp/pion-src/out/qbe.exe "$HOME/.cache/pion-toolchain/bin/qbe.exe"
-          cp /tmp/pion-src/out/libpionrt.a "$HOME/.cache/pion-toolchain/lib/libpionrt.a"
+          mkdir -p "$TC/bin" "$TC/lib"
+          cp /tmp/pion-src/out/pionc_release.exe "$TC/bin/pionc.exe"
+          cp /tmp/pion-src/out/qbe.exe "$TC/bin/qbe.exe"
+          cp /tmp/pion-src/out/libpionrt.a "$TC/lib/libpionrt.a"
           rm -rf /tmp/pion-src
 
       - name: Save Pion toolchain
-        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+        if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ~/.cache/pion-toolchain
+          path: ${{ runner.temp }}/pion-bootstrap
           key: pion-toolchain-windows-x86_64-${{ env.PION_REV }}
 
       - name: Cache Pion CAS
@@ -311,11 +392,14 @@ jobs:
             pion-cas-windows-x86_64-${{ env.PION_REV }}-
 
       - name: Check and test
+        env:
+          PION_FETCHED_DIR: ${{ steps.pion.outputs.toolchain-dir }}
         run: |
           set -euo pipefail
-          export PATH="$HOME/.cache/pion-toolchain/bin:$PATH"
-          export PION_QBE="$HOME/.cache/pion-toolchain/bin/qbe.exe"
-          export PION_RT_LIB="$HOME/.cache/pion-toolchain/lib/libpionrt.a"
+          if [ -n "${PION_FETCHED_DIR:-}" ]; then TC="$(cygpath -u "$PION_FETCHED_DIR")"; else TC="$(cygpath -u "$RUNNER_TEMP")/pion-bootstrap"; fi
+          export PATH="$TC/bin:$PATH"
+          export PION_QBE="$TC/bin/qbe.exe"
+          export PION_RT_LIB="$TC/lib/libpionrt.a"
           export PION_CACHE_DIR="$HOME/.cache/pion/cas"
           CHK="$(pionc.exe check --json)"
           printf '%s' "$CHK" | grep -q '"ok":true'

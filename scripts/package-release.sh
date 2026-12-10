@@ -1,6 +1,9 @@
 #!/bin/sh
 # Assemble, package, and self-test a relocatable Pion toolchain archive:
 #   pion-<version>-<os>-<arch>/{bin/{pionc,qbe},lib/libpionrt.a,share/pion/{pion_wasm_rt.mjs,runtime/pion_rt.{c,h},std/<pkg>/,licenses/QBE-LICENSE},README.md,LICENSE,THIRD_PARTY_NOTICES.md}
+# With PION_PACKAGE_COMMIT=<40-hex SHA> (scripts/ci-toolchain.py's per-commit packages) the
+# package also holds pion-package.json: {"commit": <sha>, "platform": "<os>-<arch>", "version": ...},
+# which setup-pion's fetch checks against the commit and platform it asked for.
 # Usage: sh scripts/package-release.sh [out_dir]
 set -eu
 
@@ -8,6 +11,11 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT_DIR="$ROOT_DIR/out"
 DIST_DIR="${1:-$ROOT_DIR/dist}"
 VERSION="${PION_VERSION:-0.1.0}"
+PACKAGE_COMMIT="${PION_PACKAGE_COMMIT:-}"
+if [ -n "$PACKAGE_COMMIT" ] && ! printf '%s\n' "$PACKAGE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+  echo "error: invalid PION_PACKAGE_COMMIT (expected a lower-case 40-hex SHA): $PACKAGE_COMMIT" >&2
+  exit 1
+fi
 
 case "$VERSION" in
   ""|*[!0-9A-Za-z.-]*)
@@ -124,6 +132,9 @@ cp "$QBE_LICENSE" "$STAGE/share/pion/licenses/QBE-LICENSE"
 [ -f "$ROOT_DIR/README.md" ] && cp "$ROOT_DIR/README.md" "$STAGE/README.md"
 cp "$LICENSE_FILE" "$STAGE/LICENSE"
 cp "$NOTICES_FILE" "$STAGE/THIRD_PARTY_NOTICES.md"
+if [ -n "$PACKAGE_COMMIT" ]; then
+  printf '{"commit":"%s","platform":"%s","version":"%s"}\n' "$PACKAGE_COMMIT" "$OS_NAME-$ARCH_NAME" "$VERSION" > "$STAGE/pion-package.json"
+fi
 
 mkdir -p "$DIST_DIR"
 DIST_ABS=$(CDPATH= cd -- "$DIST_DIR" && pwd)
@@ -168,6 +179,10 @@ else
 fi
 
 EXTRACTED="$VERIFY_DIR/$PKG_NAME"
+if [ -n "$PACKAGE_COMMIT" ] && ! grep -q "\"commit\":\"$PACKAGE_COMMIT\"" "$EXTRACTED/pion-package.json" 2>/dev/null; then
+  echo "FAIL: pion-package.json missing or not naming $PACKAGE_COMMIT in the archive" >&2
+  exit 1
+fi
 for lic in \
   "$EXTRACTED/LICENSE" \
   "$EXTRACTED/THIRD_PARTY_NOTICES.md" \

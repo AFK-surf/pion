@@ -13,11 +13,18 @@ GitHub `${{ inputs.* }}` values are never interpolated into shell code):
                cache (`pionc cache pack-ci --json`, else the built-in equivalent) and emit
                `save-cas`/`save-git` outputs for the `actions/cache/save` steps.
   unzip        Fail-closed `zipfile` replacement for `unzip` (installed by `restore`).
+  fetch        Download the prebuilt toolchain `AFK-surf/pion`'s CI publishes for a commit
+               (`<repo-url>/releases/download/ci-toolchains-<sha[0]>/pion-<sha>-<platform>.<ext>` + `.sha256`),
+               verify the checksum, unpack it, self-test it and report a hit or a miss. Fail-open:
+               any failure is a miss (exit 0) for the caller's own source bootstrap to take over.
+  status       [--rev SHA] [--limit N] [--json]: which platforms have a published toolchain for
+               a commit, or which of the newest main commits have all five (anonymous, bounded).
 """
 
 import fnmatch
 import glob
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -27,7 +34,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 
 KEY_FIELDS = ("cas_key", "cas_lock_prefix", "cas_restore_prefix", "git_key", "git_restore_prefix")
@@ -727,6 +740,961 @@ def cmd_save() -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Prebuilt toolchain (fetch, status)
+# ---------------------------------------------------------------------------
+
+TOOLCHAIN_REPO_URL = "https://github.com/AFK-surf/pion"
+# `AFK-surf/pion`'s CI uploads its main commits' toolchains to the prerelease named by the
+# commit's first hex digit, `ci-toolchains-0` ... `ci-toolchains-f` (scripts/ci-toolchain.py:
+# SHARDS / KEEP_PER_SHARD). fetch takes only these per-commit packages (a full commit SHA), no
+# release tags: one package format, one identity rule.
+TOOLCHAIN_RELEASE_PREFIX = "ci-toolchains-"
+# `<os>-<arch>` as scripts/package-release.sh names its archives.
+TOOLCHAIN_PLATFORMS = ("darwin-arm64", "linux-arm64", "linux-x86_64", "windows-arm64", "windows-x86_64")
+# The `target` a platform's pionc reports in `pionc --version --json` (compiler/src/cli/main.pion
+# drv_host_native_target / drv_windows_host_target, with no PION_TARGET set).
+TOOLCHAIN_TARGETS = {
+    "darwin-arm64": "arm64_apple",
+    "linux-arm64": "arm64",
+    "linux-x86_64": "amd64_sysv",
+    "windows-arm64": "arm64_win",
+    "windows-x86_64": "amd64_win",
+}
+TOOLCHAIN_SHA_RE = re.compile(r"[0-9a-f]{40}")
+TOOLCHAIN_MAX_ARCHIVE = 256 << 20
+TOOLCHAIN_SHA_MAX = 4096  # a `.sha256` sidecar is one line; anything longer is refused unread
+TOOLCHAIN_MAX_UNPACKED = 1 << 30
+TOOLCHAIN_MAX_MEMBERS = 20000
+# Names Windows cannot create (any extension), and characters it refuses in a path component.
+WIN_RESERVED_RE = re.compile(r"(con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)(\..*)?", re.IGNORECASE)
+WIN_BAD_CHARS_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
+# Variables that point a pionc at another toolchain's pieces: the self-test runs without them.
+SELFTEST_KEEP_ENV = ("PION_WIN_ABI", "PION_JOBS")
+
+
+class ToolchainMiss(Exception):
+    """The prebuilt toolchain cannot be used; `warn` marks a miss worth a warning (not a plain 404)."""
+
+    def __init__(self, reason: str, warn: bool = False):
+        super().__init__(reason)
+        self.reason = reason
+        self.warn = warn
+
+
+def popen_group(argv, **kw):
+    """Start a child whose whole process tree `kill_tree` can kill, even after the child itself
+    has exited: its own session (process group) on POSIX, a job object on Windows (the child is
+    created suspended, put in the job, then resumed, so none of its descendants escape). On
+    Windows a child that cannot be put in a job is terminated before it ever runs, and this
+    raises OSError (the fetch counts it as a miss, the publisher as a failure)."""
+    if os.name != "nt":
+        kw["start_new_session"] = True
+        return subprocess.Popen(argv, **kw)
+    import ctypes
+
+    kw["creationflags"] = kw.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP | 0x4  # CREATE_SUSPENDED
+    p = subprocess.Popen(argv, **kw)
+    p.pion_job = None
+    handle = ctypes.c_void_p(int(p._handle))
+    job = None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        job = k32.CreateJobObjectW(None, None)
+        assigned = bool(job) and bool(k32.AssignProcessToJobObject(ctypes.c_void_p(job), handle))
+        err = ctypes.get_last_error()
+    except (OSError, AttributeError) as e:
+        assigned, err = False, e
+    if not assigned:
+        try:
+            p.kill()  # still suspended: it never ran a single instruction
+            p.wait(5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if job:
+            try:
+                ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(job))
+            except (OSError, AttributeError):
+                pass
+        raise OSError(f"cannot put {argv[0]} in a job object ({err}); not starting it")
+    p.pion_job = job
+    if ctypes.WinDLL("ntdll").NtResumeProcess(handle) != 0:
+        kill_tree(p)
+        release_job(p)
+        raise OSError(f"cannot resume {argv[0]}")
+    return p
+
+
+def job_active_processes(job):
+    """How many processes still run in the Windows job object `job` (None if unknown)."""
+    import ctypes
+
+    class Accounting(ctypes.Structure):  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        _fields_ = [("times", ctypes.c_int64 * 4), ("TotalPageFaultCount", ctypes.c_uint32),
+                    ("TotalProcesses", ctypes.c_uint32), ("ActiveProcesses", ctypes.c_uint32),
+                    ("TotalTerminatedProcesses", ctypes.c_uint32)]
+
+    info = Accounting()
+    ok = ctypes.WinDLL("kernel32").QueryInformationJobObject(ctypes.c_void_p(job), 1, ctypes.byref(info), ctypes.sizeof(info), None)
+    return info.ActiveProcesses if ok else None
+
+
+def wait_gone(proc, deadline: float):
+    """Wait (until `deadline`, time.monotonic()) for a killed `proc` and its tree to have really
+    exited: on Windows TerminateJobObject only starts the termination, and the executable of a
+    process that has not exited yet cannot be deleted (its staging directory would be left)."""
+    if proc is None:
+        return
+    job = getattr(proc, "pion_job", None)
+    if os.name == "nt" and job:
+        while time.monotonic() < deadline:
+            n = job_active_processes(job)
+            if n is None or n == 0:
+                break
+            time.sleep(0.02)
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def kill_tree(proc, wait_s: float = 5.0):
+    """Kill `proc` and every process it started, whether or not `proc` itself still runs, then
+    wait at most `wait_s` until they have really exited (wait_gone)."""
+    if proc is None:
+        return
+    try:
+        if os.name == "nt":
+            job = getattr(proc, "pion_job", None)
+            if job:
+                import ctypes
+
+                ctypes.WinDLL("kernel32").TerminateJobObject(ctypes.c_void_p(job), 1)
+            elif proc.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
+        else:
+            import signal
+
+            os.killpg(proc.pid, signal.SIGKILL)  # the group outlives its leader
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    wait_gone(proc, time.monotonic() + wait_s)
+
+
+class ChildGuard:
+    """The child processes one process runs, for its watchdog. Starting a child and registering it
+    happen under one lock, and `stop()` takes that lock first, so a deadline can never fall
+    between the two: after `stop()` no child starts, and every child that did start is killed
+    with its tree. Shared by the fetch and scripts/ci-toolchain.py."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.procs = []
+        self.stopped = False
+
+    def spawn(self, argv, **kw):
+        """popen_group + registration, atomically; OSError once stopped."""
+        with self.lock:
+            if self.stopped:
+                raise OSError(f"not starting {argv[0]}: the watchdog has stopped this process")
+            p = popen_group(argv, **kw)
+            self.procs.append(p)
+            return p
+
+    def done(self, p):
+        with self.lock:
+            if p in self.procs:
+                self.procs.remove(p)
+
+    def stop(self, wait_s: float):
+        """Refuse new children, kill every registered tree, wait (at most `wait_s` in all) until
+        they have exited."""
+        with self.lock:
+            self.stopped = True
+            procs = list(self.procs)
+            for p in procs:
+                kill_tree(p, 0)
+            end = time.monotonic() + wait_s
+            for p in procs:
+                wait_gone(p, end)
+
+
+def remove_tree(path: str, what: str) -> str:
+    """Delete the directory `path`, never silently failing: read-only entries (zip members on
+    Windows) are made writable and retried, and on Windows a few short retries cover a file whose
+    last handle is still closing. Returns "" when `path` is gone, else the error (path, errno and
+    winerror), which is also printed as a warning."""
+    if not os.path.lexists(path):
+        return ""
+
+    def make_writable():
+        # Read-only directories keep their entries from being deleted, read-only files (zip
+        # members on Windows) cannot be deleted themselves: open everything up, then retry.
+        for dp, dns, fns in os.walk(path):
+            for n, mode in [(dp, stat.S_IRWXU)] + [(os.path.join(dp, d), stat.S_IRWXU) for d in dns] + \
+                    [(os.path.join(dp, f), stat.S_IREAD | stat.S_IWRITE) for f in fns]:
+                try:
+                    if not os.path.islink(n):
+                        os.chmod(n, mode)
+                except OSError:
+                    pass
+
+    err = None
+    for i in range(25 if os.name == "nt" else 3):
+        try:
+            shutil.rmtree(path)
+            return ""
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            err = e
+        if not os.path.lexists(path):
+            return ""
+        make_writable()
+        if i:
+            time.sleep(0.1)
+    why = (f"cannot remove {what} {path}: {err.__class__.__name__} errno={getattr(err, 'errno', None)} "
+           f"winerror={getattr(err, 'winerror', None)} on {getattr(err, 'filename', None)}: {getattr(err, 'strerror', err)}")
+    print(f"::warning title=setup-pion: leftover directory::{why}", flush=True)
+    return why
+
+
+def release_job(proc):
+    """Close the Windows job object handle `popen_group` made for `proc` (once it has ended or
+    been killed with `kill_tree`); nothing on POSIX."""
+    job = getattr(proc, "pion_job", None)
+    if job:
+        proc.pion_job = None
+        try:
+            import ctypes
+
+            ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(job))
+        except (OSError, AttributeError):
+            pass
+
+
+class Watchdog:
+    """Hard wall-clock limit that does not depend on the main thread returning from a blocked
+    call (a trickling download, an unpack, a hung self-test). At the deadline a daemon thread:
+    stops `guard` from starting children, reports at once (`on_expire`: the fetch writes its miss
+    before anything that could block), then, within at most `grace_s`, kills the registered child
+    trees, waits for them and removes the `cleanup` directories (a slow or stuck filesystem gets no
+    more than that window), and exits with `exit_code` whatever is left. `claim()` lets the main
+    thread finish instead (whoever claims first wins). Shared by the fetch and
+    scripts/ci-toolchain.py."""
+
+    def __init__(self, on_expire, exit_code: int, grace_s: float = 3.0):
+        self.lock = threading.Lock()
+        self.deadline = None
+        self.done = False
+        self.guard = ChildGuard()
+        self.on_expire = on_expire
+        self.exit_code = exit_code
+        self.grace_s = grace_s
+        self.stop = threading.Event()
+        self.cleanup = {}  # directories to delete if the deadline ends the process (path -> what)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def arm(self, seconds):
+        with self.lock:
+            self.deadline = None if seconds is None else time.monotonic() + seconds
+
+    def left(self):
+        with self.lock:
+            return None if self.deadline is None else self.deadline - time.monotonic()
+
+    def claim(self) -> bool:
+        with self.lock:
+            if self.done:
+                return False
+            self.done = True
+            self.stop.set()
+            return True
+
+    def _run(self):
+        while not self.stop.wait(0.05):
+            with self.lock:
+                if self.done or self.deadline is None or time.monotonic() < self.deadline:
+                    continue
+                self.done = True
+            end = time.monotonic() + self.grace_s
+            with self.guard.lock:
+                self.guard.stopped = True  # no child starts from now on
+            try:
+                self.on_expire()
+            except Exception:
+                pass
+            sys.stdout.flush()
+
+            def wind_down():
+                self.guard.stop(max(0.0, end - time.monotonic() - 0.5))
+                for path, what in list(self.cleanup.items()):
+                    remove_tree(path, what)
+
+            t = threading.Thread(target=wind_down, daemon=True)
+            t.start()
+            t.join(max(0.0, end - time.monotonic()))
+            sys.stdout.flush()
+            os._exit(self.exit_code)
+
+
+WATCHDOG = None  # the fetch's Watchdog (its guard starts and registers the children)
+_LOOSE = ChildGuard()
+FETCH_GRACE_S = 2.0  # after the fetch's deadline: stop children, remove staging, then exit regardless  # children started with no watchdog (in-process callers, tests)
+
+
+def toolchain_platform() -> str:
+    """`darwin-arm64`, `linux-x86_64`, `windows-arm64`, ... (scripts/package-release.sh spelling)."""
+    osn = (env("RUNNER_OS") or platform.system()).lower()
+    if osn.startswith(("mingw", "msys", "cygwin")):
+        osn = "windows"
+    osn = {"macos": "darwin", "win32": "windows"}.get(osn, osn)
+    arch = (env("RUNNER_ARCH") or platform.machine()).lower()
+    arch = {"x64": "x86_64", "amd64": "x86_64", "aarch64": "arm64"}.get(arch, arch)
+    return f"{osn}-{arch}"
+
+
+def normalize_rev(rev: str) -> str:
+    rev = rev.strip()
+    return rev.lower() if TOOLCHAIN_SHA_RE.fullmatch(rev.lower()) else rev
+
+
+def toolchain_asset(rev: str, plat: str):
+    """(release tag, asset name) of `rev`'s toolchain for `plat`; one name per (rev, plat)."""
+    if not TOOLCHAIN_SHA_RE.fullmatch(rev):
+        raise ToolchainMiss(f"pion-rev `{rev}` is not a full 40-hex commit SHA (fetch takes only commit SHAs: no tags or branches)")
+    ext = ".zip" if plat.startswith("windows-") else ".tar.gz"
+    return TOOLCHAIN_RELEASE_PREFIX + rev[0], f"pion-{rev}-{plat}{ext}"
+
+
+# In a per-commit package (scripts/package-release.sh with PION_PACKAGE_COMMIT): the commit,
+# platform and PION_VERSION it was built with.
+TOOLCHAIN_MANIFEST = "pion-package.json"
+TOOLCHAIN_MANIFEST_MAX = 4096
+
+
+def toolchain_top_version(top: str, rev: str, plat: str) -> str:
+    """The PION_VERSION (`X.Y.Z-g<first 12 hex of rev>`) in an archive's single top-level
+    directory if it is the package `rev` names for `plat` as scripts/package-release.sh spells it
+    (`pion-<PION_VERSION>-<os>-<arch>`, PION_VERSION from scripts/ci-toolchain.py), else ""."""
+    m = re.fullmatch(rf"pion-(\d+\.\d+\.\d+-g{rev[:12]})-{re.escape(plat)}", top)
+    return m.group(1) if m else ""
+
+
+def toolchain_identity(top: str, rev: str, plat: str):
+    """(problem, X.Y.Z): why the unpacked package in `top` is not `rev`'s for `plat` ("" if it
+    is), and the compiler version it must report. The checksum only proves the bytes match their
+    `.sha256`; this proves they are the package asked for: the directory name, and a
+    TOOLCHAIN_MANIFEST (required, at most TOOLCHAIN_MANIFEST_MAX bytes) naming exactly `rev`,
+    `plat` and the directory's version."""
+    name = os.path.basename(top)
+    version = toolchain_top_version(name, rev, plat)
+    if not version:
+        return f"it holds {name!r}, not the package of {rev} for {plat}", ""
+    path = os.path.join(top, TOOLCHAIN_MANIFEST)
+    if not os.path.isfile(path):
+        return f"it has no {TOOLCHAIN_MANIFEST} naming {rev} and {plat}", ""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(TOOLCHAIN_MANIFEST_MAX + 1)
+        if len(raw) > TOOLCHAIN_MANIFEST_MAX:
+            return f"its {TOOLCHAIN_MANIFEST} is over {TOOLCHAIN_MANIFEST_MAX} bytes", ""
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        return f"its {TOOLCHAIN_MANIFEST} is unreadable: {e}", ""
+    if not isinstance(doc, dict):
+        return f"its {TOOLCHAIN_MANIFEST} is not a JSON object", ""
+    got = (doc.get("commit"), doc.get("platform"), doc.get("version"))
+    if got != (rev, plat, version):
+        return (f"its {TOOLCHAIN_MANIFEST} names commit {got[0]!r} / platform {got[1]!r} / version {got[2]!r}, "
+                f"not {rev} / {plat} / {version}"), ""
+    return "", version.split("-", 1)[0]
+
+
+def toolchain_pair_problem(asset: str, sha_body: bytes, digest: str = None):
+    """The one rule for a published (archive, `.sha256`) pair, shared by the fetch and by
+    scripts/ci-toolchain.py before it reports a publish done: the `.sha256` is exactly one
+    `<64 hex>  <asset>` line naming this archive, and (when `digest`, the archive's sha256, is
+    given) its digest is the archive's. Returns ("", "") or (kind, reason) with kind `malformed`
+    or `mismatch`."""
+    if len(sha_body) > TOOLCHAIN_SHA_MAX:
+        return "malformed", f"the .sha256 of {asset} is {len(sha_body)} bytes (> {TOOLCHAIN_SHA_MAX})"
+    want = parse_sha_line(sha_body, asset)
+    if not want:
+        return "malformed", f"the .sha256 of {asset} is not one sha256 line naming {asset}"
+    if digest is not None and digest.lower() != want:
+        return "mismatch", f"{asset}: sha256 {digest.lower()} != published {want}"
+    return "", ""
+
+
+def toolchain_url(repo_url: str, rev: str, plat: str) -> str:
+    tag, asset = toolchain_asset(rev, plat)
+    return f"{repo_url.rstrip('/')}/releases/download/{tag}/{asset}"
+
+
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+def url_problem(url: str) -> str:
+    """Why an anonymous download may not use `url`, or "": HTTPS only (an archive and its
+    `.sha256` come from the same origin, so over plain HTTP the checksum proves nothing about
+    where they came from); plain HTTP only to a loopback address (local mirrors and tests)."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK_HOSTS):
+        return ""
+    return f"refusing {url}: downloads use HTTPS only (plain HTTP only to a loopback address)"
+
+
+class AnonRedirect(urllib.request.HTTPRedirectHandler):
+    """Every redirect hop passes url_problem (no HTTPS -> HTTP downgrade), and a HEAD stays a HEAD
+    (Python < 3.13 turns it into a GET, which downloads the whole archive)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        why = url_problem(newurl)
+        if why:
+            raise ToolchainMiss(f"redirect from {req.full_url}: {why}", warn=True)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and req.get_method() == "HEAD":
+            new.method = "HEAD"
+        return new
+
+
+def anon_open(req, timeout: float):
+    """Open an anonymous request under the download URL policy (first URL and every redirect);
+    raises ToolchainMiss for a refused URL, otherwise like urllib.request.urlopen. Shared with
+    scripts/ci-toolchain.py's public reads."""
+    why = url_problem(req.full_url)
+    if why:
+        raise ToolchainMiss(why, warn=True)
+    return urllib.request.build_opener(AnonRedirect).open(req, timeout=timeout)
+
+
+def http_head(url: str, timeout: float):
+    """Anonymous HEAD `url` (redirects followed with HEAD); raises like anon_open."""
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "setup-pion"})
+    with anon_open(req, timeout) as r:
+        return r.status
+
+
+def http_get(url: str, deadline: float, max_bytes: int, sink=None, accept: str = "application/octet-stream"):
+    """Anonymous GET `url` (redirects followed) before `deadline` (time.monotonic()); returns
+    (bytes or None, sha256 hex). The process Watchdog is the hard limit; this one turns the
+    common slow cases into a clean miss reason."""
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ToolchainMiss(f"fetch timeout reached before {url}", warn=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "setup-pion", "Accept": accept})
+    h = hashlib.sha256()
+    chunks = []
+    total = 0
+    try:
+        with anon_open(req, max(1.0, min(10.0, remaining))) as r:
+            declared = r.headers.get("Content-Length")
+            if declared and declared.isdigit() and int(declared) > max_bytes:
+                raise ToolchainMiss(f"{url} is {declared} bytes (> {max_bytes})", warn=True)
+            while True:
+                if time.monotonic() > deadline:
+                    raise ToolchainMiss(f"fetch timeout while downloading {url} ({total} bytes so far)", warn=True)
+                b = r.read1(1 << 16) if hasattr(r, "read1") else r.read(1 << 16)
+                if not b:
+                    break
+                total += len(b)
+                if total > max_bytes:
+                    raise ToolchainMiss(f"{url} exceeds {max_bytes} bytes", warn=True)
+                h.update(b)
+                if sink is not None:
+                    sink.write(b)
+                else:
+                    chunks.append(b)
+            if declared and declared.isdigit() and int(declared) != total:
+                raise ToolchainMiss(f"{url}: connection closed after {total} of {declared} bytes", warn=True)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise ToolchainMiss(f"not published: {url} (HTTP 404)")
+        raise ToolchainMiss(f"HTTP {e.code} for {url}", warn=True)
+    except ToolchainMiss:
+        raise
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
+        raise ToolchainMiss(f"network error for {url}: {e.__class__.__name__}: {e}", warn=True)
+    return (None if sink is not None else b"".join(chunks)), h.hexdigest()
+
+
+def archive_parts(name: str):
+    norm = name.replace("\\", "/")
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm) or ".." in parts:
+        raise ToolchainMiss(f"archive entry with an unsafe path: {name!r}", warn=True)
+    for p in parts:
+        if WIN_RESERVED_RE.fullmatch(p) or WIN_BAD_CHARS_RE.search(p) or p.endswith((".", " ")):
+            raise ToolchainMiss(f"archive entry with a name Windows cannot hold: {name!r}", warn=True)
+    return parts
+
+
+def unpack_toolchain(archive: str, dest: str) -> str:
+    """Unpack `archive` into the empty `dest` (regular files and directories only, unique
+    case-insensitive paths, bounded entry count and bytes actually written); returns its one
+    top-level directory. The archive is closed on every path (Windows keeps open files)."""
+    if archive.endswith(".zip"):
+        n = zip_entry_count(archive)
+        if n is None or n > TOOLCHAIN_MAX_MEMBERS:
+            raise ToolchainMiss(f"archive has more than {TOOLCHAIN_MAX_MEMBERS} entries (or no readable directory)", warn=True)
+        with zipfile.ZipFile(archive) as zf:
+            entries = []
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise ToolchainMiss(f"archive entry is a symlink: {info.filename!r}", warn=True)
+                entries.append((info.filename, info.is_dir(), mode & 0o777, lambda i=info: zf.open(i)))
+            return unpack_entries(entries, dest)
+    with tarfile.open(archive, "r:gz") as tf:
+        entries = []
+        for m in tf:  # streamed: the entry limit applies while the index is read
+            if not (m.isdir() or m.isreg()):
+                raise ToolchainMiss(f"archive entry is not a file or directory: {m.name!r}", warn=True)
+            entries.append((m.name, m.isdir(), m.mode & 0o777, lambda m=m: tf.extractfile(m)))
+            if len(entries) > TOOLCHAIN_MAX_MEMBERS:
+                raise ToolchainMiss(f"archive has more than {TOOLCHAIN_MAX_MEMBERS} entries", warn=True)
+        return unpack_entries(entries, dest)
+
+
+def zip_entry_count(path: str):
+    """Entry count from the zip's end-of-central-directory record, read before zipfile indexes
+    the archive (None when there is no plain record: zip64 or a broken file)."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - 65557))
+        tail = f.read()
+    i = tail.rfind(b"PK\x05\x06")
+    if i < 0 or len(tail) < i + 22:
+        return None
+    n = int.from_bytes(tail[i + 10:i + 12], "little")
+    return None if n == 0xFFFF else n
+
+
+def unpack_entries(raw, dest: str) -> str:
+    if len(raw) > TOOLCHAIN_MAX_MEMBERS:
+        raise ToolchainMiss(f"archive has more than {TOOLCHAIN_MAX_MEMBERS} entries", warn=True)
+    entries, kinds, spelling = [], {}, {}
+    for name, is_dir, mode, opener in raw:
+        parts = archive_parts(name)
+        # Every path prefix has one spelling (no `Sub/` beside `sub/`) and one kind.
+        for k in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:k])
+            low = prefix.lower()
+            if spelling.setdefault(low, prefix) != prefix:
+                raise ToolchainMiss(f"archive has case-colliding paths: {spelling[low]!r} and {prefix!r}", warn=True)
+        key = "/".join(parts).lower()
+        if key in kinds and not (kinds[key] and is_dir):
+            raise ToolchainMiss(f"archive has a duplicate entry: {name!r}", warn=True)
+        kinds[key] = is_dir
+        entries.append((parts, is_dir, mode, opener))
+    tops = {e[0][0] for e in entries if e[0]}
+    if len(tops) != 1 or not next(iter(tops)).startswith("pion-"):
+        raise ToolchainMiss(f"archive must hold exactly one top-level pion-* directory, found {sorted(tops)[:5]}", warn=True)
+    written = 0
+    for parts, is_dir, mode, opener in entries:
+        if not parts:
+            continue
+        target = os.path.join(dest, *parts)
+        if is_dir:
+            os.makedirs(target, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with opener() as src, open(target, "xb") as dst:
+            while True:
+                b = src.read(1 << 20)
+                if not b:
+                    break
+                written += len(b)  # what is really written, not the size the header claims
+                if written > TOOLCHAIN_MAX_UNPACKED:
+                    raise ToolchainMiss("archive unpacks to more than 1 GiB", warn=True)
+                dst.write(b)
+        if mode & 0o111:
+            os.chmod(target, 0o755)
+    return os.path.join(dest, next(iter(tops)))
+
+
+def toolchain_files(root: str, plat: str):
+    """(pionc, qbe, libpionrt.a) paths a package for `plat` has (scripts/package-release.sh layout)."""
+    exe = ".exe" if plat.startswith("windows-") else ""
+    return (os.path.join(root, "bin", "pionc" + exe), os.path.join(root, "bin", "qbe" + exe),
+            os.path.join(root, "lib", "libpionrt.a"))
+
+
+def missing_files(root: str, plat: str):
+    return [os.path.relpath(p, root).replace("\\", "/") for p in toolchain_files(root, plat) if not os.path.isfile(p)]
+
+
+def selftest_env(work: str) -> dict:
+    e = {k: v for k, v in os.environ.items() if not k.startswith("PION_") or k in SELFTEST_KEEP_ENV}
+    e["PION_CACHE_DIR"] = os.path.join(work, "cas")
+    e["PION_GIT_CACHE_DIR"] = os.path.join(work, "git")
+    return e
+
+
+def run_selftest_cmd(argv, cwd, e, deadline, guard=None):
+    """Run one self-test command, started and registered atomically by `guard` (the caller's
+    watchdog's ChildGuard; default: the fetch's)."""
+    if guard is None:
+        guard = WATCHDOG.guard if WATCHDOG is not None else _LOOSE
+    label = " ".join(argv[1:])
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.1:
+        raise ToolchainMiss(f"self-test timed out before `{label}`", warn=True)
+    try:
+        p = guard.spawn(argv, cwd=cwd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    except OSError as ex:
+        raise ToolchainMiss(f"self-test `{label}` could not start: {ex}", warn=True)
+    try:
+        out, err = p.communicate(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        kill_tree(p)
+        try:
+            p.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        raise ToolchainMiss(f"self-test `{label}` timed out", warn=True)
+    finally:
+        guard.done(p)
+        release_job(p)
+    out = out.decode("utf-8", "replace")
+    if p.returncode != 0:
+        tail = (out + err.decode("utf-8", "replace")).strip().replace("\r", "")[-600:]
+        raise ToolchainMiss(f"self-test `{label}` exited {p.returncode}: {tail}", warn=True)
+    return out
+
+
+def parse_version(out: str) -> dict:
+    """The object `pionc --version --json` printed (its last JSON line) if it has a string
+    `version`, else {}."""
+    for line in reversed([ln for ln in out.splitlines() if ln.strip()]):
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("version"), str):
+            return doc
+        break
+    return {}
+
+
+def selftest_toolchain(root: str, plat: str, version: str, mode: str, timeout_s: float, guard=None):
+    """Zero-environment check of the toolchain in `root`: its files are there, `--version --json`
+    reports `version` (the package's X.Y.Z) and the target of `plat` (TOOLCHAIN_TARGETS), and
+    (mode `run`) a fresh `pionc init` hello builds and runs. Returns ("", "") or (kind, why):
+    kind `wrong` (the compiler is not the package's version or platform) or `selftest`."""
+    gone = missing_files(root, plat)
+    if gone:
+        return "selftest", f"missing {', '.join(gone)}"
+    pionc = os.path.abspath(toolchain_files(root, plat)[0])
+    deadline = time.monotonic() + timeout_s
+    work = tempfile.mkdtemp(prefix="pion-selftest-")
+    try:
+        e = selftest_env(work)
+        doc = parse_version(run_selftest_cmd([pionc, "--version", "--json"], work, e, deadline, guard))
+        ver = doc.get("version", "")
+        if not ver:
+            return "selftest", "`pionc --version --json` reported no version"
+        if doc.get("target") != TOOLCHAIN_TARGETS[plat]:
+            return "wrong", f"pionc reports target {doc.get('target')!r}, not {TOOLCHAIN_TARGETS[plat]!r} of {plat}"
+        if ver != version:
+            return "wrong", f"pionc reports version {ver!r}, not the package's {version}"
+        if mode == "run":
+            run_selftest_cmd([pionc, "init", "hello"], work, e, deadline, guard)
+            run_selftest_cmd([pionc, "run"], os.path.join(work, "hello"), e, deadline, guard)
+        return "", ""
+    except ToolchainMiss as ex:
+        return "selftest", ex.reason
+    finally:
+        remove_tree(work, "self-test directory")
+
+
+def toolchain_package_check(archive: str, rev: str, plat: str, mode: str, selftest_s: float, work: str, deadline: float = None,
+                            guard=None):
+    """The one acceptance rule for a per-commit package file, shared by the fetch and by
+    scripts/ci-toolchain.py, in two tiers the caller picks with `mode`:
+      * `static` executes nothing: at most TOOLCHAIN_MAX_ARCHIVE bytes, unpacks into the empty
+        `work` under unpack_toolchain's limits, passes toolchain_identity (directory name and
+        pion-package.json commit / platform / version);
+      * `version` / `run` add selftest_toolchain, which RUNS the package's compiler: it must
+        report the package's version and `plat`'s target (TOOLCHAIN_TARGETS); `run` also builds
+        and runs a hello. Only for a package the caller is about to use (the fetch) or built
+        itself (the publisher before uploading), never for bytes a publisher merely read back.
+    `guard` (a ChildGuard; default: the fetch's watchdog's) starts and registers every child the
+    executing tier runs.
+    Returns (kind, why, top): kind "" (accepted; `top` is the unpacked package), `unpack`,
+    `wrong`, `selftest` or `timeout`."""
+    if mode not in ("static", "version", "run"):
+        raise ValueError(f"toolchain_package_check: unknown mode {mode!r}")
+    size = os.path.getsize(archive)
+    if size > TOOLCHAIN_MAX_ARCHIVE:
+        return "unpack", f"{os.path.basename(archive)} is {size} bytes (> {TOOLCHAIN_MAX_ARCHIVE})", ""
+    try:
+        top = unpack_toolchain(archive, work)
+    except ToolchainMiss as e:
+        return "unpack", e.reason, ""
+    except (OSError, tarfile.TarError, zipfile.BadZipFile, EOFError, ValueError) as e:
+        return "unpack", f"cannot unpack {os.path.basename(archive)}: {e}", ""
+    why, version = toolchain_identity(top, rev, plat)
+    if why:
+        return "wrong", why, top
+    gone = missing_files(top, plat)  # static: both tiers require the package's files
+    if gone:
+        return "selftest", f"missing {', '.join(gone)}", top
+    if mode == "static":
+        return "", "", top
+    if deadline is not None and time.monotonic() > deadline:
+        return "timeout", f"fetch timeout after unpacking {os.path.basename(archive)}", top
+    kind, why = selftest_toolchain(top, plat, version, mode, selftest_s, guard)
+    return kind, why, top
+
+
+def fetch_toolchain(info: dict):
+    """Fills `info` with outputs; raises ToolchainMiss. Installs only into a directory that does
+    not exist or is empty: no reuse of anything already on disk (proving that a pile of files
+    equals a published package is not worth the 1-4 s a download costs)."""
+    rev = normalize_rev(inp("pion-rev"))
+    plat = inp("platform") or toolchain_platform()
+    info["platform"] = plat
+    if not rev:
+        raise ToolchainMiss("no pion-rev given")
+    if plat not in TOOLCHAIN_PLATFORMS:
+        raise ToolchainMiss(f"no prebuilt toolchain for platform `{plat}` (published: {', '.join(TOOLCHAIN_PLATFORMS)})")
+    _, asset = toolchain_asset(rev, plat)
+    url = toolchain_url(inp("repo-url") or TOOLCHAIN_REPO_URL, rev, plat)
+    info["url"] = url
+    mode = (inp("self-test") or "run").lower()
+    if mode not in ("run", "version"):
+        raise ToolchainMiss(f"self-test must be `run` or `version`, got `{mode}`", warn=True)
+    timeout_s = inp("fetch-timeout-s", "20")
+    selftest_s = inp("self-test-timeout-s", "40")
+    if not (re.fullmatch(r"\d+", timeout_s) and re.fullmatch(r"\d+", selftest_s)):
+        raise ToolchainMiss("fetch-timeout-s and self-test-timeout-s must be integers", warn=True)
+    timeout_s, selftest_s = int(timeout_s), int(selftest_s)
+    dest = inp("toolchain-dir")
+    if dest:
+        dest = os.path.abspath(os.path.expanduser(dest))
+        if os.path.lexists(dest) and not (os.path.isdir(dest) and not os.path.islink(dest) and not os.listdir(dest)):
+            raise ToolchainMiss(f"toolchain-dir {dest} must not exist or be empty (fetch never reuses or replaces anything)")
+    else:
+        base = env("RUNNER_TEMP") or os.path.join(os.path.expanduser("~"), ".cache")
+        os.makedirs(base, exist_ok=True)
+        dest = tempfile.mkdtemp(prefix=f"pion-toolchain-{rev[:12]}-{plat}-", dir=base)  # a fresh one every time
+    info["toolchain-dir"] = dest
+    if WATCHDOG is not None:
+        # Hard limit over everything below, the final rename included: the miss is reported at
+        # +3 s, and the process is gone by +5 s (FETCH_GRACE_S to stop children and clean up).
+        WATCHDOG.arm(timeout_s + selftest_s + 5 - FETCH_GRACE_S)
+    return download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selftest_s)
+
+
+def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selftest_s):
+    deadline = time.monotonic() + timeout_s
+    sha_body, _ = http_get(url + ".sha256", deadline, TOOLCHAIN_SHA_MAX)
+    kind, why = toolchain_pair_problem(asset, sha_body)
+    if kind:
+        raise ToolchainMiss(f"{why} ({url}.sha256)", warn=True)
+    want = parse_sha_line(sha_body, asset)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    # Private staging next to `dest` (same filesystem): the candidate is downloaded, unpacked and
+    # fully self-tested here, then moved into place with one rename.
+    staging = tempfile.mkdtemp(prefix=".pion-fetch-", dir=parent)
+    if WATCHDOG is not None:
+        WATCHDOG.cleanup[staging] = "fetch staging directory"
+    try:
+        archive = os.path.join(staging, asset)
+        with open(archive, "wb") as f:
+            _, got = http_get(url, deadline, TOOLCHAIN_MAX_ARCHIVE, sink=f)
+        kind, why = toolchain_pair_problem(asset, sha_body, got)
+        if kind:
+            print(
+                f"::warning title=setup-pion: toolchain checksum mismatch::{why} "
+                f"({url}). Not using it; falling back to the source bootstrap. If this repeats, the published asset "
+                "or the network path is corrupt: report it to AFK-surf/pion.",
+                flush=True,
+            )
+            raise ToolchainMiss(f"checksum mismatch: {got} != {want}")
+        log(f"setup-pion: downloaded {asset} ({os.path.getsize(archive)} bytes, sha256 {got} verified)")
+        kind, why, top = toolchain_package_check(archive, rev, plat, mode, selftest_s, os.path.join(staging, "x"), deadline)
+        if kind == "wrong":
+            print(f"::warning title=setup-pion: wrong toolchain package::{asset} is not the requested package: {why} ({url}). "
+                  "Not using it; falling back to the source bootstrap.", flush=True)
+            raise ToolchainMiss(f"wrong package: {why}")
+        if kind == "selftest":
+            raise ToolchainMiss(f"{asset} failed its self-test: {why}", warn=True)
+        if kind:
+            raise ToolchainMiss(why, warn=True)
+        try:
+            if os.path.isdir(dest):
+                os.rmdir(dest)  # empty (checked above); fails if something appeared meanwhile
+            os.rename(top, dest)
+        except OSError as e:
+            raise ToolchainMiss(f"cannot move the toolchain into {dest}: {e}", warn=True)
+    finally:
+        remove_tree(staging, "fetch staging directory")
+        if WATCHDOG is not None:
+            WATCHDOG.cleanup.pop(staging, None)
+    info.update(pionc=toolchain_files(dest, plat)[0], source="download", sha256=want)
+    return info
+
+
+def parse_sha_line(body: bytes, asset: str) -> str:
+    """The digest of a `<64 hex>  <asset>` line naming exactly `asset`, or ""."""
+    m = re.fullmatch(r"([0-9a-fA-F]{64})[ \t]+\*?([^\r\n/\\]+)\r?\n?", body.decode("utf-8", "replace"))
+    return m.group(1).lower() if m and m.group(2).strip() == asset else ""
+
+
+def fetch_outputs(hit: bool, out: dict, reason: str):
+    return [
+        ("toolchain-hit", "true" if hit else "false"),
+        ("pionc", out.get("pionc", "") if hit else ""),
+        ("toolchain-dir", out.get("toolchain-dir", "") if hit else ""),
+        ("toolchain-source", out.get("source", "") if hit else "none"),
+        ("toolchain-platform", out.get("platform", "")),
+        ("toolchain-url", out.get("url", "")),
+        ("miss-reason", reason.replace("\n", " ").replace("\r", " ")),
+    ]
+
+
+def report_miss(out: dict, reason: str, warn_level: bool):
+    level = "warning" if warn_level else "notice"
+    print(f"::{level} title=setup-pion: no prebuilt toolchain::{reason}; the caller's source bootstrap takes over", flush=True)
+    try:
+        append_kv("GITHUB_OUTPUT", fetch_outputs(False, out, reason))
+    except (OSError, SetupError) as e:
+        print(f"::warning title=setup-pion::cannot write outputs: {e}", flush=True)
+
+
+def cmd_fetch() -> int:
+    """Fail-open: whatever goes wrong (a hung download or self-test included), report
+    `toolchain-hit=false` and exit 0."""
+    global WATCHDOG
+    t0 = time.monotonic()
+    out = {"platform": "", "url": "", "toolchain-dir": ""}
+    WATCHDOG = Watchdog(
+        lambda: report_miss(out, f"fetch exceeded its time budget after {time.monotonic() - t0:.0f}s (watchdog)", True), 0,
+        grace_s=FETCH_GRACE_S,
+    )
+    WATCHDOG.arm(120)  # until fetch_toolchain sets the real budget from the inputs
+    try:
+        fetch_toolchain(out)
+        hit, reason, warn_level = True, "", False
+    except ToolchainMiss as e:
+        hit, reason, warn_level = False, e.reason, e.warn
+    except Exception as e:  # fail-open on anything unexpected too
+        hit, reason, warn_level = False, f"internal error: {e.__class__.__name__}: {e}", True
+    if not WATCHDOG.claim():
+        time.sleep(60)  # the watchdog is reporting and exiting the process
+    elapsed = time.monotonic() - t0
+    if not hit and not inp("toolchain-dir") and out.get("toolchain-dir"):
+        try:
+            os.rmdir(out["toolchain-dir"])  # the fresh default directory, still empty
+        except OSError:
+            pass
+    if not hit:
+        log(f"setup-pion: toolchain miss after {elapsed:.1f}s: {reason}")
+        report_miss(out, reason, warn_level)
+        return 0
+    log(f"setup-pion: toolchain hit ({out['source']}) {out['pionc']} in {elapsed:.1f}s")
+    if truthy(inp("add-to-path", "true")):
+        append_kv_path(os.path.dirname(out["pionc"]))
+    try:
+        append_kv("GITHUB_OUTPUT", fetch_outputs(True, out, ""))
+    except (OSError, SetupError) as e:
+        print(f"::warning title=setup-pion::cannot write outputs: {e}", flush=True)
+    return 0
+
+
+def cmd_status(argv) -> int:
+    """Which platforms have a published toolchain for a rev, or (no --rev) which of the newest
+    main commits have all of them. Anonymous, bounded by --timeout-s, never fails (exit 0)."""
+    import argparse
+    import concurrent.futures
+
+    ap = argparse.ArgumentParser(prog="setup-pion-ci.py status")
+    ap.add_argument("--rev", default="")
+    ap.add_argument("--limit", type=int, default=30, help="newest main commits to check without --rev")
+    ap.add_argument("--branch", default="main")
+    ap.add_argument("--repo-url", default=TOOLCHAIN_REPO_URL)
+    ap.add_argument("--api-url", default="https://api.github.com")
+    ap.add_argument("--timeout-s", type=int, default=30)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+
+    def give_up():
+        print(json.dumps({"ok": False, "error": f"no answer within {a.timeout_s}s"}) if a.json
+              else f"status: no answer within {a.timeout_s}s (unknown)", flush=True)
+
+    wd = Watchdog(give_up, 0)
+    wd.arm(a.timeout_s)
+    deadline = time.monotonic() + a.timeout_s
+
+    def published(rev, plat):
+        """True: a well-formed `.sha256` naming the asset, and the archive itself answers
+        (HEAD, nothing downloaded); False: either is 404 or the checksum file is malformed;
+        None: unknown (network, timeout, other status)."""
+        url = toolchain_url(a.repo_url, rev, plat)
+        try:
+            body, _ = http_get(url + ".sha256", deadline, TOOLCHAIN_SHA_MAX)
+            if not parse_sha_line(body, url.rsplit("/", 1)[1]):
+                return False
+            http_head(url, max(1.0, min(10.0, deadline - time.monotonic())))
+            return True
+        except ToolchainMiss as e:
+            return False if "HTTP 404" in e.reason else None
+        except urllib.error.HTTPError as e:
+            return False if e.code == 404 else None
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
+            return None
+
+    def check(rev):
+        with concurrent.futures.ThreadPoolExecutor(len(TOOLCHAIN_PLATFORMS)) as ex:
+            res = dict(zip(TOOLCHAIN_PLATFORMS, ex.map(lambda p: published(rev, p), TOOLCHAIN_PLATFORMS)))
+        # One platform known to be missing settles it; unknown only when none is known missing
+        # and some could not be checked.
+        complete = False if any(v is False for v in res.values()) else (True if all(v is True for v in res.values()) else None)
+        return {"rev": rev, "platforms": res, "complete": complete}
+
+    try:
+        if a.rev:
+            rev = normalize_rev(a.rev)
+            toolchain_asset(rev, TOOLCHAIN_PLATFORMS[0])
+            rows = [check(rev)]
+        else:
+            owner_repo = "/".join(urllib.parse.urlparse(a.repo_url).path.strip("/").split("/")[:2])
+            body, _ = http_get(f"{a.api_url.rstrip('/')}/repos/{owner_repo}/commits?sha={urllib.parse.quote(a.branch)}"
+                               f"&per_page={max(1, min(a.limit, 100))}", deadline, 4 << 20, accept="application/vnd.github+json")
+            revs = [c["sha"] for c in json.loads(body) if isinstance(c, dict) and TOOLCHAIN_SHA_RE.fullmatch(c.get("sha", ""))]
+            with concurrent.futures.ThreadPoolExecutor(4) as ex:
+                rows = list(ex.map(check, revs))
+        result = {"ok": True, "rows": rows, "complete": [r["rev"] for r in rows if r["complete"] is True]}
+    except (ToolchainMiss, ValueError, KeyError, TypeError) as e:
+        result = {"ok": False, "error": getattr(e, "reason", str(e))}
+    if not wd.claim():
+        time.sleep(60)
+    if a.json:
+        print(json.dumps(result, sort_keys=True))
+    elif not result["ok"]:
+        print(f"status: unknown ({result['error']})")
+    else:
+        for r in result["rows"]:
+            marks = " ".join(f"{p}={'yes' if v else ('no' if v is False else '?')}" for p, v in r["platforms"].items())
+            n = sum(1 for v in r["platforms"].values() if v)
+            state = {True: "complete", None: "unknown "}.get(r["complete"], "none    " if n == 0 else "partial ")
+            print(f"{r['rev']}  {state}  {marks}")
+        if not a.rev:
+            print(f"newest commit with all {len(TOOLCHAIN_PLATFORMS)} platforms: {result['complete'][0] if result['complete'] else 'none in range'}")
+    return 0
+
+
 def main(argv) -> int:
     if not argv:
         print(__doc__, file=sys.stderr)
@@ -734,6 +1702,10 @@ def main(argv) -> int:
     cmd, rest = argv[0], argv[1:]
     if cmd == "unzip":
         return unzip_main(rest)
+    if cmd == "fetch":
+        return cmd_fetch()
+    if cmd == "status":
+        return cmd_status(rest)
     try:
         if cmd == "restore":
             return cmd_restore()

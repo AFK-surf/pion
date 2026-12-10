@@ -51,11 +51,15 @@ jobs:
     name: macOS ARM64 bootstrap (runtime, 9/9 self-host, core tests, fmt)
     runs-on: macos-15
     timeout-minutes: 3
+    permissions:
+      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Toolchain versions
         run: |
@@ -77,6 +81,23 @@ jobs:
           path: out-macos.tar
           if-no-files-found: error
           retention-days: 1
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
+      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
+      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
+      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
+      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
+      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
+      # too, but this step never runs there, and their authors already have write access.
+      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: python3 scripts/ci-toolchain.py run --pionc out/pionc2
 
       - name: Check 60s duration target
         if: always()
@@ -143,14 +164,23 @@ jobs:
     name: Linux x86_64 bootstrap (zero-as ELF64, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Enforce CI policy & constitution invariant linters
         run: |
+          # The setup-pion toolchain section (fetch/publish/status against local mocks) mostly waits
+          # on timeouts and spawns: it runs beside the single-threaded linters, joined at the end.
+          TC_LOG="${RUNNER_TEMP:-/tmp}/setup-pion-toolchain.log"
+          ( PION_SETUP_TEST_ONLY=toolchain PION_SETUP_TEST_DEADLINE_S=100 sh scripts/test-setup-pion-ci.sh > "$TC_LOG" 2>&1 ) &
+          TC_PID=$!
           sh scripts/check-ci-policy.sh \
             --default-branch main --forbid-pr-cache-save \
             --allow-legacy-shard ci.yml:macos-arm64-e2e=3 \
@@ -160,11 +190,19 @@ jobs:
           sh scripts/check-std-csrc-warnings.sh
           sh scripts/test-docs-index-merge.sh
           python3 scripts/e2e-shards.py check
-          sh scripts/test-setup-pion-ci.sh
+          PION_SETUP_TEST_SKIP=toolchain sh scripts/test-setup-pion-ci.sh
           sh scripts/check-invariants.sh
           sh scripts/check-invariants.sh --self-test
           python3 scripts/spec-linebreak.py --check
           sh scripts/test-bg-tasks.sh
+          tc_rc=0
+          wait "$TC_PID" || tc_rc=$?
+          cat "$TC_LOG"
+          rm -f "$TC_LOG"
+          if [ "$tc_rc" -ne 0 ]; then
+            echo "::error title=setup-pion toolchain tests failed::see the log above"
+            exit 1
+          fi
 
       - name: test-linux (--bootstrap-only)
         env:
@@ -240,6 +278,23 @@ jobs:
           path: cross-prep/*
           if-no-files-found: error
           retention-days: 1
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
+      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
+      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
+      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
+      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
+      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
+      # too, but this step never runs there, and their authors already have write access.
+      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: python3 scripts/ci-toolchain.py run --pionc out/pionc_linux
 
       - name: Check 60s duration target
         if: always()
@@ -381,11 +436,15 @@ jobs:
     name: Linux ARM64 bootstrap (aarch64 native, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
+    permissions:
+      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install clang for fast ARM64 ASan+UBSan QBE
         timeout-minutes: 1
@@ -459,6 +518,23 @@ jobs:
             ~/.cache/pion-ci-zig-libs
           key: cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-${{ steps.zigdigest.outputs.d }}
 
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
+      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
+      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
+      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
+      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
+      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
+      # too, but this step never runs there, and their authors already have write access.
+      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: python3 scripts/ci-toolchain.py run --pionc out/pionc_linux
+
       - name: Check 60s duration target
         if: always()
         run: |
@@ -530,6 +606,8 @@ jobs:
     name: Windows x86_64 bootstrap (amd64_win, Stage 3 == Stage 4)
     runs-on: windows-latest
     timeout-minutes: 3
+    permissions:
+      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
     defaults:
       run:
         shell: msys2 {0}
@@ -541,6 +619,8 @@ jobs:
           "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
@@ -596,6 +676,32 @@ jobs:
           fi
           sh tests/e2e/diag_deps/run_e2e.sh out/pionc_win.exe
           sh tests/e2e/pkg_install/run_e2e.sh out/pionc_win.exe
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
+      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
+      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
+      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
+      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
+      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
+      # too, but this step never runs there, and their authors already have write access.
+      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: |
+          PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
+          export PATH="$PATH:$(dirname "$PY_EXE")"
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_SHIM="$(mktemp -d)"
+            printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
+            chmod +x "$PY_SHIM/python3"
+            export PATH="$PATH:$PY_SHIM"
+          fi
+          python3 scripts/ci-toolchain.py run --pionc out/pionc_win.exe
 
       - name: Check 60s duration target
         if: always()
@@ -689,6 +795,8 @@ jobs:
     runs-on: windows-11-arm
     needs: [linux-x86_64-bootstrap, linux-arm64-bootstrap]
     timeout-minutes: 3
+    permissions:
+      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
     defaults:
       run:
         shell: msys2 {0}
@@ -700,6 +808,8 @@ jobs:
           "JOB_START_EPOCH=$epoch" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
@@ -747,6 +857,32 @@ jobs:
       - name: Cross-compiled arm64_win (and emulated amd64_win) executables run (output == native build)
         timeout-minutes: 1
         run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe
+
+      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
+      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
+      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
+      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
+      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
+      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
+      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
+      # too, but this step never runs there, and their authors already have write access.
+      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+        run: |
+          PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
+          export PATH="$PATH:$(dirname "$PY_EXE")"
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_SHIM="$(mktemp -d)"
+            printf '#!/bin/sh\nexec "%s" "$@"\n' "$PY_EXE" > "$PY_SHIM/python3"
+            chmod +x "$PY_SHIM/python3"
+            export PATH="$PATH:$PY_SHIM"
+          fi
+          python3 scripts/ci-toolchain.py run --pionc out/pionc_win.exe
 
       - name: Check 60s duration target
         if: always()
