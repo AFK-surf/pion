@@ -1,0 +1,119 @@
+///| std/rand in-process tests. `test` blocks have no `World`, so they drive
+///| the `*_impl` layer, which is the whole implementation.
+
+test "random_bytes sizes, validation and that two draws differ" {
+  match random_bytes_impl(0) {
+    Ok(b) => debug_assert(b.length() == 0, "n = 0 is empty")
+    Err(e) => debug_assert(false, "n = 0 failed: " + e)
+  }
+  debug_assert(random_bytes_impl(-1) is Err(_), "n < 0 is Err")
+  let a = match random_bytes_impl(32) {
+    Ok(b) => b
+    Err(e) => {
+      debug_assert(false, "random_bytes failed: " + e)
+      return
+    }
+  }
+  let b = match random_bytes_impl(32) {
+    Ok(b) => b
+    Err(e) => {
+      debug_assert(false, "random_bytes failed: " + e)
+      return
+    }
+  }
+  debug_assert(a.length() == 32 && b.length() == 32, "32 bytes each")
+  let mut same = 0
+  let mut i = 0
+  while i < 32 {
+    if a[i] == b[i] {
+      same = same + 1
+    }
+    i = i + 1
+  }
+  // 2^-256 chance of a false failure.
+  debug_assert(same < 32, "two 256-bit draws differ")
+  // A large request spans several OS calls and is not left zero-filled.
+  match random_bytes_impl(3000000) {
+    Ok(big) => {
+      let mut zeros = 0
+      let mut j = 0
+      while j < big.length() {
+        if big[j] == 0.to_byte() {
+          zeros = zeros + 1
+        }
+        j = j + 1
+      }
+      debug_assert(big.length() == 3000000, "3 MB length")
+      // Expected 11719 zero bytes (sd ~108).
+      debug_assert(zeros > 10000 && zeros < 13500, "byte 0 frequency: " + zeros.to_string())
+    }
+    Err(e) => debug_assert(false, "3 MB failed: " + e)
+  }
+}
+
+test "random_hex is lowercase hex of the requested size" {
+  match random_hex_impl(16) {
+    Ok(h) => {
+      debug_assert(h.length() == 32, "32 digits")
+      let bytes = h.to_bytes()
+      let mut i = 0
+      while i < bytes.length() {
+        let c = bytes[i].to_int()
+        debug_assert((c >= 48 && c <= 57) || (c >= 97 && c <= 102), "hex digit")
+        i = i + 1
+      }
+    }
+    Err(e) => debug_assert(false, "random_hex failed: " + e)
+  }
+  debug_assert(hex_of("\u{0}\u{1}\u{7f}".to_bytes()) == "00017f", "hex_of")
+  debug_assert(random_hex_impl(0) == Ok(""), "empty hex")
+  debug_assert(random_hex_impl(-3) is Err(_), "negative hex")
+  debug_assert(random_hex_impl(2147483647) is Err(_), "Int max hex is Err, not an overflow")
+}
+
+test "rejection threshold is 2^64 mod n and u64 assembly is big-endian" {
+  debug_assert(reject_below(1UL) == 0UL, "n = 1")
+  debug_assert(reject_below(2UL) == 0UL, "powers of two never reject")
+  debug_assert(reject_below(1024UL) == 0UL, "1024")
+  debug_assert(reject_below(3UL) == 1UL, "2^64 mod 3 = 1")
+  debug_assert(reject_below(6UL) == 4UL, "2^64 mod 6 = 4")
+  debug_assert(reject_below(10UL) == 6UL, "2^64 mod 10 = 6")
+  // n just over 2^63: almost half of all draws rejected, never more.
+  let big = 9223372036854775809UL
+  debug_assert(reject_below(big) == 9223372036854775807UL, "2^64 mod (2^63 + 1)")
+  let b = Bytes::new(8)
+  let mut i = 0
+  while i < 8 {
+    b[i] = (i + 1).to_byte()
+    i = i + 1
+  }
+  debug_assert(u64_of(b) == 0x0102030405060708UL, "big-endian assembly")
+}
+
+test "random_below stays in range, is roughly uniform and validates n" {
+  debug_assert(random_below64_impl(0L) is Err(_), "n = 0")
+  debug_assert(random_below64_impl(-5L) is Err(_), "n < 0")
+  debug_assert(random_below64_impl(1L) == Ok(0L), "n = 1 is always 0")
+  let counts = [0, 0, 0, 0, 0, 0]
+  let mut i = 0
+  while i < 12000 {
+    match random_below64_impl(6L) {
+      Ok(v) => {
+        debug_assert(v >= 0L && v < 6L, "in [0, 6)")
+        counts[v.to_int()] = counts[v.to_int()] + 1
+      }
+      Err(e) => debug_assert(false, "random_below failed: " + e)
+    }
+    i = i + 1
+  }
+  let mut k = 0
+  while k < 6 {
+    // Expected 2000 each (sd ~41): 1700..2300 is > 7 sd.
+    debug_assert(counts[k] > 1700 && counts[k] < 2300, "bucket " + k.to_string() + ": " + counts[k].to_string())
+    k = k + 1
+  }
+  match random_below64_impl(9223372036854775807L) {
+    Ok(v) => debug_assert(v >= 0L, "max Int64 bound")
+    Err(e) => debug_assert(false, "max bound failed: " + e)
+  }
+}

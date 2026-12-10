@@ -106,6 +106,245 @@ fn signal_of_group_event() -> Int {
   if os::is_windows() { os::SIGINT } else { os::SIGTERM }
 }
 
+fn drain_bytes(w : World, c : proc::Child, err : Bool) -> Bytes {
+  let parts : Array[Bytes] = []
+  let mut total = 0
+  while true {
+    let r = if err { proc::child_read_stderr(w, c, 65536) } else { proc::child_read_stdout(w, c, 65536) }
+    match r {
+      Ok(proc::ReadChunk::Data(b)) => {
+        parts.push(b)
+        total = total + b.length()
+      }
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => ()
+      Err(e) => panic("read: " + e)
+    }
+  }
+  let out = Bytes::new(total)
+  let mut off = 0
+  let mut i = 0
+  while i < parts.length() {
+    parts[i].blit_to(out, 0, off, parts[i].length())
+    off = off + parts[i].length()
+    i = i + 1
+  }
+  out
+}
+
+fn bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// 1 MiB covering every byte value, led by NUL, CR LF, Ctrl+Z and 0xFF.
+fn binary_payload(n : Int) -> Bytes {
+  let data = Bytes::new(n)
+  let prefix = [0, 13, 10, 26, 255, 13, 0, 10, 26, 26]
+  let mut i = 0
+  while i < n {
+    let v = if i < prefix.length() { prefix[i] } else { (i * 131 + i / 7) % 256 }
+    data[i] = v.to_byte()
+    i = i + 1
+  }
+  data
+}
+
+fn mixed_input() -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 6000 {
+    let mut k = 0
+    while k < i % 53 {
+      sb.write_string(((i + k) % 10).to_string())
+      k = k + 1
+    }
+    sb.write_string(" #" + i.to_string() + "\n")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn dir_line(name : String, r : Result[String, String]) -> String {
+  match r {
+    Ok(d) => name + "=" + d
+    Err(e) => name + "=ERR:" + e
+  }
+}
+
+fn dirs_expect(win : Bool, mac : Bool, set : Bool) -> String {
+  let lines = if win && set {
+    ["home=C:\\u", "config=C:\\u\\R", "cache=C:\\u\\L", "data=C:\\u\\R"]
+  } else if win {
+    [
+      "home=ERR:%USERPROFILE% is not defined",
+      "config=ERR:%AppData% is not defined",
+      "cache=ERR:%LocalAppData% is not defined",
+      "data=ERR:%AppData% is not defined",
+    ]
+  } else if mac && set {
+    ["home=/h/u", "config=/h/u/Library/Application Support", "cache=/h/u/Library/Caches", "data=/h/u/Library/Application Support"]
+  } else if mac {
+    ["home=ERR:$HOME is not defined", "config=ERR:$HOME is not defined", "cache=ERR:$HOME is not defined", "data=ERR:$HOME is not defined"]
+  } else if set {
+    ["home=/h/u", "config=/x/c", "cache=/h/u/.cache", "data=ERR:path in $XDG_DATA_HOME is relative"]
+  } else {
+    [
+      "home=ERR:$HOME is not defined",
+      "config=ERR:neither $XDG_CONFIG_HOME nor $HOME are defined",
+      "cache=ERR:neither $XDG_CACHE_HOME nor $HOME are defined",
+      "data=ERR:neither $XDG_DATA_HOME nor $HOME are defined",
+    ]
+  }
+  lines.join("\n") + "\n"
+}
+
+/// std/os CLI additions: raw stream bytes + ordering, chunked/line stdin mix,
+/// exit + flush, known dirs, signal subscription (group USR1/USR2, PTY WINCH).
+fn drive_cli(w : World) -> Unit {
+  let win = os::is_windows()
+  let mac = os::os_name() == "macos"
+
+  // 11. 1 MiB of binary through stdout_write, in order with io_print.
+  let payload = binary_payload(1048576)
+  let bc = spawn_self(w, ["bin-out"], proc::spawn_options())
+  proc::child_close_stdin(w, bc)
+  let got = drain_bytes(w, bc, false)
+  check(finish(w, bc) == 0, "bin-out exit")
+  let want = Bytes::new(payload.length() + 3)
+  want[0] = b'<'
+  payload.blit_to(want, 0, 1, 524288)
+  want[524289] = b'|'
+  payload.blit_to(want, 524288, 524290, 524288)
+  want[1048578] = b'>'
+  check(bytes_eq(got, want), "stdout bytes: got " + got.length().to_string() + " bytes")
+  let ec = spawn_self(w, ["bin-err"], proc::spawn_options())
+  proc::child_close_stdin(w, ec)
+  let got_err = drain_bytes(w, ec, true)
+  check(finish(w, ec) == 0, "bin-err exit")
+  let want_err = Bytes::new(65536)
+  payload.blit_to(want_err, 0, 0, 65536)
+  check(bytes_eq(got_err, want_err), "stderr bytes: got " + got_err.length().to_string())
+
+  // 12. stdin_read chunks and read_line alternate without losing a byte.
+  let input = mixed_input()
+  let mc = spawn_self(w, ["mix-read"], proc::spawn_options())
+  let ib = input.to_bytes()
+  let mut off = 0
+  while off < ib.length() {
+    let end = if off + 65536 < ib.length() { off + 65536 } else { ib.length() }
+    let chunk = ib.slice(off, end)
+    let mut sent = 0
+    while sent < chunk.length() {
+      match proc::child_write_stdin(w, mc, chunk.slice(sent, chunk.length())) {
+        Ok(n) => sent = sent + n
+        Err(e) => check(false, "write stdin: " + e)
+      }
+    }
+    off = end
+  }
+  proc::child_close_stdin(w, mc)
+  let mix_out = drain(w, mc)
+  check(finish(w, mc) == 0, "mix-read exit")
+  check(mix_out == stdin_digest(ib) + "\n", "mixed stdin: " + mix_out + " want " + stdin_digest(ib))
+
+  // 13. exit: code and flush of io_print / stdout_write / a flushed BufWriter.
+  let (exit_out, exit_code) = run_self(w, ["exit-flush"], proc::spawn_options())
+  check(exit_out == "p1;raw;bw;", "exit-flush output: " + exit_out)
+  check(exit_code == 42, "exit-flush code " + exit_code.to_string())
+
+  // 14. Known directories with the variables set and unset.
+  let set_opts = proc::spawn_options()
+  if win {
+    set_opts.env_set.set("USERPROFILE", "C:\\u")
+    set_opts.env_set.set("APPDATA", "C:\\u\\R")
+    set_opts.env_set.set("LOCALAPPDATA", "C:\\u\\L")
+  } else {
+    set_opts.env_set.set("HOME", "/h/u")
+    set_opts.env_set.set("XDG_CONFIG_HOME", "/x/c")
+    set_opts.env_set.set("XDG_DATA_HOME", "rel/d")
+    set_opts.env_unset.push("XDG_CACHE_HOME")
+  }
+  let (dirs_set, _) = run_self(w, ["dirs"], set_opts)
+  check(dirs_set == dirs_expect(win, mac, true), "dirs (set):\n" + dirs_set)
+  let unset_opts = proc::spawn_options()
+  let keys = if win {
+    ["USERPROFILE", "APPDATA", "LOCALAPPDATA"]
+  } else {
+    ["HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"]
+  }
+  let mut i = 0
+  while i < keys.length() {
+    unset_opts.env_unset.push(keys[i])
+    i = i + 1
+  }
+  let (dirs_unset, _) = run_self(w, ["dirs"], unset_opts)
+  check(dirs_unset == dirs_expect(win, mac, false), "dirs (unset):\n" + dirs_unset)
+
+  // 15-17: the timing-dependent signal cases (also looped by `stress`).
+  check_signals(w)
+}
+
+/// USR1 / USR2 to the child's own process group (POSIX) or a real console
+/// Ctrl+Break to signal_notify(SIGINT) (Windows); both termination/notify
+/// install orders with resets (POSIX); SIGWINCH from a PTY resize (POSIX).
+fn check_signals(w : World) -> Unit {
+  let win = os::is_windows()
+  // 15. Signals sent to the child's own process group / console reach signal_wait.
+  if win {
+    let (b_out, b_code) = run_self(w, ["notify-break"], proc::spawn_options())
+    check(b_out == "BREAK=" + os::SIGINT.to_string() + "\n" && b_code == 0, "notify-break: " + b_out)
+    let (u_out, _) = run_self(w, ["usr"], proc::spawn_options())
+    check(u_out == "USR=unsupported\n", "usr on Windows: " + u_out)
+    return
+  }
+  let (usr_out, usr_code) = run_self(w, ["usr"], proc::spawn_options())
+  let usr_expect = "USR=" + os::sigusr1().to_string() + "," + os::sigusr2().to_string() + "\n"
+  check(usr_out == usr_expect && usr_code == 0, "usr: " + usr_out)
+
+  // 17. Termination handler and signal_notify share one handler: both
+  // install orders, reset of a queued arrival, reset of a termination signal.
+  let (o1, c1) = run_self(w, ["sig-order", "install-first"], proc::spawn_options())
+  check(o1 == "ORDER ok\n" && c1 == 0, "sig-order install-first: " + o1)
+  let (o2, c2) = run_self(w, ["sig-order", "notify-first"], proc::spawn_options())
+  check(o2 == "ORDER ok\n" && c2 == 0, "sig-order notify-first: " + o2)
+
+  // 16. SIGWINCH from a PTY resize (std/proc pty_resize).
+  let pty = match proc::pty_spawn(w, [self_exe(w), "winch"], 80, 24, proc::spawn_options()) {
+    Ok(p) => p
+    Err(e) => panic("pty_spawn winch: " + e)
+  }
+  let sb = StringBuilder()
+  let mut resized = false
+  while !sb.to_string().contains("WINCH=") {
+    if !resized && sb.to_string().contains("READY") {
+      match proc::pty_resize(w, pty, 100, 30) {
+        Ok(_) => ()
+        Err(e) => check(false, "pty_resize: " + e)
+      }
+      resized = true
+    }
+    match proc::pty_read_timeout(w, pty, 4096, 10000) {
+      Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(proc::ReadChunk::Eof) => break
+      Ok(proc::ReadChunk::Timeout) => break
+      Err(_) => break
+    }
+  }
+  let _ = proc::pty_wait(w, pty)
+  proc::pty_close(w, pty)
+  check(sb.to_string().contains("WINCH=" + os::sigwinch().to_string()), "winch under a PTY: " + sb.to_string())
+}
+
 fn drive(w : World, tmp : String, unicode_arg : String) -> Unit {
   let win = os::is_windows()
   // 1. Runtime argv / env_get see real UTF-8 from the launching shell.
@@ -285,6 +524,8 @@ fn drive(w : World, tmp : String, unicode_arg : String) -> Unit {
   check(sup_out == sup_expect, "supervise output:\n" + sup_out)
   check(sup_code == os::exit_code_for_signal(want), "supervise exit " + sup_code.to_string())
 
+  drive_cli(w)
+
   // 10. exec_inherit: the child writes straight to our stdout / stderr and reads our stdin.
   io_println(w, "before-inherit")
   match proc::exec_inherit(w, [self_exe(w), "inherit-child"], proc::spawn_options()) {
@@ -352,6 +593,14 @@ fn supervise(w : World, ready : String) -> Int {
   }
   io_println(w, "cleanup sig=" + sig.to_string() + " child=" + child_desc)
   os::exit_code_for_signal(sig)
+}
+
+fn greet(w : World) -> Result[Unit, String] {
+  os::stdout_write_str(w, "into-ok\n")?
+  let bw = os::buf_writer(os::Stream::Stdout)
+  os::bw_writeln(w, bw, "bw-into-ok")?
+  os::bw_flush(w, bw)?
+  Ok(())
 }
 
 pub fn main(w : World) -> Int {
@@ -423,6 +672,224 @@ pub fn main(w : World) -> Int {
     io_println(w, "INHERIT_IN=" + input)
     io_eprintln(w, "INHERIT_ERR")
     return 7
+  }
+  if mode == "bin-out" {
+    let data = binary_payload(1048576)
+    io_print(w, "<")
+    match os::stdout_write(w, data.slice(0, 524288)) {
+      Ok(_) => ()
+      Err(e) => panic("stdout_write: " + e.message)
+    }
+    io_print(w, "|")
+    match os::stdout_write(w, data.slice(524288, 1048576)) {
+      Ok(_) => ()
+      Err(e) => panic("stdout_write: " + e.message)
+    }
+    io_print(w, ">")
+    return 0
+  }
+  if mode == "bin-err" {
+    match os::stderr_write(w, binary_payload(65536)) {
+      Ok(_) => ()
+      Err(e) => panic("stderr_write: " + e.message)
+    }
+    return 0
+  }
+  if mode == "mix-read" {
+    let sb = StringBuilder()
+    let mut line_turn = true
+    while true {
+      if line_turn {
+        match io_read_line(w) {
+          Some(l) => sb.write_string(l + "\n")
+          None => break
+        }
+      } else {
+        match os::stdin_read(w, 13) {
+          Ok(Some(b)) => sb.write_string(b.to_string())
+          Ok(None) => break
+          Err(e) => panic("stdin_read: " + e)
+        }
+      }
+      line_turn = !line_turn
+    }
+    io_println(w, stdin_digest(sb.to_string().to_bytes()))
+    return 0
+  }
+  if mode == "exit-flush" {
+    io_print(w, "p1;")
+    match os::stdout_write_str(w, "raw;") {
+      Ok(_) => ()
+      Err(e) => panic("stdout_write_str: " + e.message)
+    }
+    let bw = os::buf_writer(os::Stream::Stdout)
+    let _ = os::bw_write_str(w, bw, "bw;")
+    let _ = os::bw_flush(w, bw)
+    let _ = os::bw_write_str(w, bw, "lost;")
+    os::exit(w, 42)
+    io_println(w, "NOT REACHED")
+    return 1
+  }
+  if mode == "dirs" {
+    io_println(w, dir_line("home", os::home_dir(w)))
+    io_println(w, dir_line("config", os::config_dir(w)))
+    io_println(w, dir_line("cache", os::cache_dir(w)))
+    io_println(w, dir_line("data", os::data_dir(w)))
+    return 0
+  }
+  if mode == "usr" {
+    if os::is_windows() {
+      check(os::signal_notify(w, [os::sigusr1()]) is Err(_), "USR1 rejected on Windows")
+      io_println(w, "USR=unsupported")
+      return 0
+    }
+    match os::signal_notify(w, [os::sigusr1(), os::sigusr2()]) {
+      Ok(_) => ()
+      Err(e) => panic("signal_notify: " + e)
+    }
+    check(c_signal_group(os::sigusr1()) == 0, "kill(0, USR1)")
+    check(c_signal_group(os::sigusr2()) == 0, "kill(0, USR2)")
+    let a = os::signal_wait(w, 10000)
+    let b = os::signal_wait(w, 10000)
+    io_println(w, "USR=" + a.to_string() + "," + b.to_string())
+    return 0
+  }
+  if mode == "notify-break" {
+    // Windows: a real Ctrl+Break on this child's private console reaches
+    // signal_notify(SIGINT) (no termination handler installed).
+    match os::signal_notify(w, [os::SIGINT]) {
+      Ok(_) => ()
+      Err(e) => panic("signal_notify SIGINT: " + e)
+    }
+    check(c_signal_group(os::SIGINT) == 0, "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)")
+    let s = os::signal_wait(w, 10000)
+    io_println(w, "BREAK=" + s.to_string())
+    return 0
+  }
+  if mode == "stress" {
+    // Repeats every timing-dependent signal case `n` times.
+    let n = match args[2].to_int() {
+      Some(v) => v
+      None => 1
+    }
+    let mut i = 0
+    while i < n {
+      check_signals(w)
+      i = i + 1
+    }
+    io_println(w, "STRESS ok " + n.to_string())
+    return 0
+  }
+  if mode == "sig-order" {
+    let usr1 = os::sigusr1()
+    let ok = fn(r : Result[Unit, String], what : String) -> Unit {
+      match r {
+        Ok(_) => ()
+        Err(e) => panic(what + ": " + e)
+      }
+    }
+    if args[2] == "install-first" {
+      ok(os::install_terminate_handler(w), "install")
+      ok(os::signal_notify(w, [os::SIGTERM, usr1]), "notify TERM + USR1")
+      check(c_signal_group(usr1) == 0, "raise USR1")
+      ok(os::signal_reset(w, [usr1, os::SIGTERM]), "reset USR1 + TERM")
+      ok(os::signal_notify(w, [usr1]), "notify USR1 again")
+      check(os::signal_wait(w, 0) == 0, "reset arrival stays dropped")
+      // TERM is no longer subscribed but still a termination signal: recorded,
+      // not fatal. (Not SIGHUP / SIGINT / SIGQUIT: a background or `nohup` job
+      // inherits those ignored, and the termination handler keeps them so.)
+      check(c_signal_group(os::SIGTERM) == 0, "raise TERM")
+      check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
+      check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
+      check(c_signal_group(usr1) == 0, "raise USR1 again")
+      check(os::signal_wait(w, 10000) == usr1, "USR1 delivered")
+      check(os::signal_wait(w, 0) == 0, "USR1 delivered once")
+    } else {
+      ok(os::signal_notify(w, [os::SIGTERM]), "notify TERM")
+      ok(os::install_terminate_handler(w), "install after notify")
+      check(c_signal_group(os::SIGTERM) == 0, "raise TERM")
+      check(os::signal_wait(w, 10000) == os::SIGTERM, "TERM delivered to notify")
+      check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
+      ok(os::signal_reset(w, [os::SIGTERM]), "reset TERM")
+      check(c_signal_group(os::SIGTERM) == 0, "raise TERM after reset")
+      check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
+      check(os::wait_terminated(w, 0) == os::SIGTERM, "still caught by the termination handler")
+    }
+    io_println(w, "ORDER ok")
+    return 0
+  }
+  if mode == "winch" {
+    match os::signal_notify(w, [os::sigwinch()]) {
+      Ok(_) => ()
+      Err(e) => panic("signal_notify: " + e)
+    }
+    io_println(w, "READY")
+    let s = os::signal_wait(w, 10000)
+    io_println(w, "WINCH=" + s.to_string())
+    return 0
+  }
+  if mode == "epipe" {
+    // argv[2]: result file. stdout is a pipe whose reader stops after a few bytes.
+    let chunk = binary_payload(65536)
+    let mut i = 0
+    let mut result = "NOERR"
+    while i < 100000 {
+      match os::stdout_write(w, chunk) {
+        Ok(_) => ()
+        Err(e) => {
+          let kind = if e.kind == os::StreamErrorKind::BrokenPipe { "broken-pipe" } else { "other" }
+          result = "ERR:" + kind + ":" + e.message
+          break
+        }
+      }
+      i = i + 1
+    }
+    check(fs_write(w, args[2], result) is Ok(_), "write epipe result")
+    return 0
+  }
+  if mode == "yes" {
+    // `yes | head -1`: stop quietly with 0 once the reader is gone, by kind, not by text.
+    while true {
+      match os::stdout_write_str(w, "y\n") {
+        Ok(_) => ()
+        Err(e) => return if e.kind == os::StreamErrorKind::BrokenPipe { 0 } else { 1 }
+      }
+    }
+    return 1
+  }
+  if mode == "into" {
+    // `?` on a StreamError inside a Result[_, String] function goes through `#into`.
+    match greet(w) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(w, "into: " + e)
+        return 3
+      }
+    }
+  }
+  if mode == "bw-lines" || mode == "println-lines" {
+    let n = match args[2].to_int() {
+      Some(v) => v
+      None => 0
+    }
+    let bw = os::buf_writer(os::Stream::Stdout)
+    let mut i = 0
+    while i < n {
+      if mode == "bw-lines" {
+        match os::bw_writeln(w, bw, "line " + i.to_string()) {
+          Ok(_) => ()
+          Err(e) => panic("bw_writeln: " + e.message)
+        }
+      } else {
+        io_println(w, "line " + i.to_string())
+      }
+      i = i + 1
+    }
+    match os::bw_flush(w, bw) {
+      Ok(_) => ()
+      Err(e) => panic("bw_flush: " + e.message)
+    }
+    return 0
   }
   io_eprintln(w, "unknown mode: " + mode)
   2

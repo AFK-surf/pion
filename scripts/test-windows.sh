@@ -1028,7 +1028,7 @@ CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
 echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
-for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/ioerr std/term std/tls std/fetch; do
+for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/ioerr std/term std/rand std/tls std/fetch; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'

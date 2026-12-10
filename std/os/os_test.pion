@@ -6,6 +6,27 @@
 
 extern "C" fn c_os_test_signal_self(sig : Int) -> Int = "pion_os_test_signal_self"
 
+extern "C" fn c_os_test_stdout_closed_pipe(on : Int) -> Int = "pion_os_test_stdout_closed_pipe"
+
+extern "C" fn c_os_test_utc_offset_fixed(
+  secs : Int64,
+  bias_minutes : Int,
+  off_out : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_os_test_utc_offset_fixed"
+
+/// Windows: utc_offset in a fixed zone `bias_minutes` (UTC = local + bias).
+fn fixed_offset(secs : Int64, bias_minutes : Int) -> Result[Int, String] {
+  let off = ptr_alloc(4L)
+  let err_buf = ptr_alloc(256L)
+  let rc = c_os_test_utc_offset_fixed(secs, bias_minutes, off, err_buf, 256)
+  let r = if rc == 0 { Ok(ptr_read_i32(off, 0L)) } else { Err(cstr_to_str(err_buf)) }
+  ptr_free(off)
+  ptr_free(err_buf)
+  r
+}
+
 fn is_absolute(p : String) -> Bool {
   if is_windows() {
     p.contains(":\\") || p.starts_with("\\\\")
@@ -18,6 +39,13 @@ fn expect_err(r : Result[Unit, String], what : String) -> Unit {
   match r {
     Ok(_) => debug_assert(false, what + " must fail")
     Err(e) => debug_assert(e.length() > 0, what + " error message")
+  }
+}
+
+fn expect_stream_ok(r : Result[Unit, StreamError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, what + " failed: " + e.message)
   }
 }
 
@@ -136,4 +164,318 @@ test "trim_memory is safe and idempotent after small, medium, and large bursts" 
     check_b[0] == 42.to_byte() && check_b[299999] == 99.to_byte(),
     "post-trim large alloc",
   )
+}
+
+fn env_of(pairs : Array[(String, String)]) -> Map[String, String] {
+  let m : Map[String, String] = Map::new()
+  let mut i = 0
+  while i < pairs.length() {
+    let (k, v) = pairs[i]
+    m.set(k, v)
+    i = i + 1
+  }
+  m
+}
+
+fn expect_dir(r : Result[String, String], want : String, what : String) -> Unit {
+  match r {
+    Ok(d) => debug_assert(d == want, what + ": got " + d + ", want " + want)
+    Err(e) => debug_assert(false, what + " failed: " + e)
+  }
+}
+
+fn expect_dir_err(r : Result[String, String], want : String, what : String) -> Unit {
+  match r {
+    Ok(d) => debug_assert(false, what + " must fail, got " + d)
+    Err(e) => debug_assert(e == want, what + ": error " + e)
+  }
+}
+
+test "known directories follow XDG / macOS / Windows rules and never guess" {
+  let full = env_of([
+    ("HOME", "/home/u"),
+    ("XDG_CONFIG_HOME", "/x/cfg"),
+    ("XDG_CACHE_HOME", "/x/cache"),
+    ("XDG_DATA_HOME", "/x/data"),
+  ])
+  let home_only = env_of([("HOME", "/home/u")])
+  let none : Map[String, String] = Map::new()
+  let empty_home = env_of([("HOME", ""), ("XDG_CONFIG_HOME", "")])
+  // Linux / Android: XDG wins, else $HOME fallbacks.
+  expect_dir(known_dir_impl(0, "linux", full), "/home/u", "linux home")
+  expect_dir(known_dir_impl(1, "linux", full), "/x/cfg", "linux config XDG")
+  expect_dir(known_dir_impl(2, "linux", full), "/x/cache", "linux cache XDG")
+  expect_dir(known_dir_impl(3, "android", full), "/x/data", "android data XDG")
+  expect_dir(known_dir_impl(1, "linux", home_only), "/home/u/.config", "linux config fallback")
+  expect_dir(known_dir_impl(2, "linux", home_only), "/home/u/.cache", "linux cache fallback")
+  expect_dir(known_dir_impl(3, "linux", home_only), "/home/u/.local/share", "linux data fallback")
+  expect_dir_err(
+    known_dir_impl(1, "linux", env_of([("HOME", "/h"), ("XDG_CONFIG_HOME", "rel/cfg")])),
+    "path in $XDG_CONFIG_HOME is relative",
+    "relative XDG",
+  )
+  expect_dir_err(known_dir_impl(0, "linux", none), "$HOME is not defined", "linux home unset")
+  expect_dir_err(known_dir_impl(0, "linux", empty_home), "$HOME is not defined", "linux home empty")
+  expect_dir_err(
+    known_dir_impl(1, "linux", empty_home),
+    "neither $XDG_CONFIG_HOME nor $HOME are defined",
+    "linux config unset",
+  )
+  expect_dir(known_dir_impl(3, "linux", env_of([("XDG_DATA_HOME", "/d")])), "/d", "XDG without HOME")
+  expect_dir(known_dir_impl(1, "linux", env_of([("HOME", "/")])), "/.config", "HOME=/ is not //.config")
+  expect_dir(known_dir_impl(2, "macos", env_of([("HOME", "/Users/u/")])), "/Users/u/Library/Caches", "trailing / on HOME")
+  expect_dir(known_dir_impl(0, "linux", env_of([("HOME", "/home/u/")])), "/home/u/", "home_dir itself is returned as set")
+  // macOS / iOS: ~/Library, XDG ignored.
+  expect_dir(known_dir_impl(1, "macos", full), "/home/u/Library/Application Support", "macos config")
+  expect_dir(known_dir_impl(2, "macos", full), "/home/u/Library/Caches", "macos cache")
+  expect_dir(known_dir_impl(3, "ios", full), "/home/u/Library/Application Support", "ios data")
+  expect_dir_err(known_dir_impl(2, "macos", none), "$HOME is not defined", "macos cache unset")
+  // Windows: %USERPROFILE%, %AppData%, %LocalAppData%; HOME / XDG ignored.
+  let win = env_of([
+    ("HOME", "/ignored"),
+    ("USERPROFILE", "C:\\Users\\u"),
+    ("APPDATA", "C:\\Users\\u\\AppData\\Roaming"),
+    ("LOCALAPPDATA", "C:\\Users\\u\\AppData\\Local"),
+  ])
+  expect_dir(known_dir_impl(0, "windows", win), "C:\\Users\\u", "windows home")
+  expect_dir(known_dir_impl(1, "windows", win), "C:\\Users\\u\\AppData\\Roaming", "windows config")
+  expect_dir(known_dir_impl(2, "windows", win), "C:\\Users\\u\\AppData\\Local", "windows cache")
+  expect_dir(known_dir_impl(3, "windows", win), "C:\\Users\\u\\AppData\\Roaming", "windows data")
+  expect_dir_err(known_dir_impl(0, "windows", home_only), "%USERPROFILE% is not defined", "windows home unset")
+  expect_dir_err(known_dir_impl(1, "windows", none), "%AppData% is not defined", "windows config unset")
+  expect_dir_err(known_dir_impl(2, "windows", none), "%LocalAppData% is not defined", "windows cache unset")
+}
+
+test "os_name, arch, os_version, hostname and cpu_count describe this machine" {
+  let name = os_name()
+  debug_assert(
+    name == "linux" || name == "macos" || name == "windows" || name == "ios" || name == "android",
+    "os_name: " + name,
+  )
+  debug_assert((name == "windows") == is_windows(), "os_name agrees with is_windows")
+  let a = arch()
+  debug_assert(a == "x86_64" || a == "aarch64" || a == "riscv64", "arch: " + a)
+  match os_version_impl() {
+    Ok(v) => debug_assert(v.length() > 0 && v.contains("."), "os_version: " + v)
+    Err(e) => debug_assert(false, "os_version failed: " + e)
+  }
+  match hostname_impl() {
+    Ok(h) => debug_assert(h.length() > 0, "hostname empty")
+    Err(e) => debug_assert(false, "hostname failed: " + e)
+  }
+  debug_assert(c_os_cpu_count() >= 1, "cpu_count >= 1")
+}
+
+/// `want = None`: must be `Err`.
+fn expect_fixed(secs : Int64, bias_minutes : Int, want : Option[Int], what : String) -> Unit {
+  match fixed_offset(secs, bias_minutes) {
+    Ok(o) =>
+    match want {
+      Some(v) => debug_assert(o == v, what + ": got " + o.to_string() + ", want " + v.to_string())
+      None => debug_assert(false, what + ": want Err, got " + o.to_string())
+    }
+    Err(e) =>
+    match want {
+      Some(_) => debug_assert(false, what + ": " + e)
+      None => ()
+    }
+  }
+}
+
+/// Either the exact offset or `Err`, never another number.
+fn expect_fixed_or_err(secs : Int64, bias_minutes : Int, want : Int, what : String) -> Unit {
+  match fixed_offset(secs, bias_minutes) {
+    Ok(o) => debug_assert(o == want, what + ": got " + o.to_string() + ", want " + want.to_string())
+    Err(_) => ()
+  }
+}
+
+fn expect_offset(secs : Int64, want : Int, what : String) -> Unit {
+  match utc_offset_impl(secs) {
+    Ok(o) => debug_assert(o == want, what + ": got " + o.to_string() + ", want " + want.to_string())
+    Err(e) => debug_assert(false, what + " failed: " + e)
+  }
+}
+
+test "utc_offset follows TZ, including daylight saving" {
+  let jan = 1704067200L // 2024-01-01T00:00:00Z
+  let jul = 1719792000L // 2024-07-01T00:00:00Z
+  if is_windows() {
+    // Windows uses the system time zone and ignores TZ: only the range is portable.
+    match utc_offset_impl(jan) {
+      Ok(o) => debug_assert(o >= -50400 && o <= 50400, "offset in range: " + o.to_string())
+      Err(e) => debug_assert(false, "utc_offset failed: " + e)
+    }
+    // The same conversion in fixed zones, up to the last accepted instant
+    // (30827-12-30T00:00:00Z), where FILETIME ticks are within 1 s of
+    // INT64_MAX: east of UTC the local time passes it.
+    let last = 910692730085L - 172800L
+    expect_fixed(jan, -480, Some(28800), "UTC+8 in January")
+    expect_fixed(jan, 300, Some(-18000), "UTC-5 in January")
+    // Near the top of the range Windows itself may refuse the conversion
+    // (ERROR_INVALID_PARAMETER): a refusal is fine, a wrong number is not.
+    // Binary-search the latest instant it converts in UTC+8 and check the
+    // offset there, where the FILETIME ticks are largest.
+    let mut lo = jan
+    let mut hi = last
+    while hi - lo > 1L {
+      let mid = lo + (hi - lo) / 2L
+      match fixed_offset(mid, -480) {
+        Ok(_) => lo = mid
+        Err(_) => hi = mid
+      }
+    }
+    let top = match fixed_offset(hi, -480) {
+      Ok(_) => hi
+      Err(_) => lo
+    }
+    expect_fixed(top, -480, Some(28800), "UTC+8 at the latest convertible instant")
+    expect_fixed_or_err(last, -480, 28800, "UTC+8 at the upper bound")
+    expect_fixed_or_err(last, -840, 50400, "UTC+14 at the upper bound")
+    expect_fixed_or_err(last, 720, -43200, "UTC-12 at the upper bound")
+    expect_fixed(last + 1L, -480, None, "past the upper bound")
+    debug_assert(utc_offset_impl(910692730085L) is Err(_), "old upper bound is Err now")
+    expect_fixed_or_err(-11644473600L, 0, 0, "1601-01-01 in UTC")
+    return
+  }
+  expect_ok(env_set_impl("TZ", "UTC0"), "TZ=UTC0")
+  expect_offset(jan, 0, "UTC")
+  expect_ok(env_set_impl("TZ", "CST-8"), "TZ=CST-8")
+  expect_offset(jan, 28800, "UTC+8")
+  expect_ok(env_set_impl("TZ", "EST5EDT,M3.2.0,M11.1.0"), "TZ=EST5EDT")
+  expect_offset(jan, -18000, "EST in January")
+  expect_offset(jul, -14400, "EDT in July")
+  expect_ok(env_unset_impl("TZ"), "unset TZ")
+}
+
+test "signal numbers, notify validation, arrival order, merging and reset" {
+  let usr1 = sigusr1()
+  let usr2 = sigusr2()
+  let winch = sigwinch()
+  debug_assert(usr1 != usr2 && usr1 > 0 && usr2 > 0 && winch > 0, "distinct signal numbers")
+  if os_name() == "linux" || os_name() == "android" {
+    debug_assert(usr1 == 10 && usr2 == 12 && winch == 28, "linux numbers")
+  } else if os_name() == "macos" || os_name() == "ios" {
+    debug_assert(usr1 == 30 && usr2 == 31 && winch == 28, "darwin numbers")
+  }
+  expect_err(signal_notify_impl([0]), "signal 0")
+  expect_err(signal_notify_impl([9]), "SIGKILL")
+  expect_err(signal_reset_impl([1000]), "reset of an unknown signal")
+  if is_windows() {
+    expect_err(signal_notify_impl([usr1]), "SIGUSR1 on Windows")
+    expect_err(signal_notify_impl([SIGHUP]), "SIGHUP on Windows")
+    expect_err(signal_notify_impl([winch]), "SIGWINCH on Windows")
+    expect_ok(signal_notify_impl([SIGINT]), "notify SIGINT")
+    debug_assert(c_os_signal_wait(0) == 0, "nothing queued yet")
+    // The registered handler routine run as for Ctrl+Break, twice: merged.
+    debug_assert(c_os_test_signal_self(SIGINT) == 0, "ctrl+break 1")
+    debug_assert(c_os_test_signal_self(SIGINT) == 0, "ctrl+break 2")
+    debug_assert(c_os_signal_wait(-1) == SIGINT, "SIGINT delivered")
+    debug_assert(c_os_signal_wait(0) == 0, "repeat merged")
+    expect_ok(signal_reset_impl([SIGINT]), "reset SIGINT")
+    return
+  }
+  debug_assert(c_os_signal_wait(0) == 0, "nothing before notify")
+  expect_ok(signal_notify_impl([usr1, usr2]), "notify USR1 + USR2")
+  expect_ok(signal_notify_impl([winch]), "notify WINCH (adds up)")
+  expect_ok(signal_notify_impl([usr1]), "notify twice is fine")
+  debug_assert(c_os_signal_wait(0) == 0, "poll before any signal")
+  debug_assert(c_os_signal_wait(20) == 0, "timeout before any signal")
+  debug_assert(c_os_test_signal_self(usr2) == 0, "raise USR2")
+  debug_assert(c_os_test_signal_self(usr1) == 0, "raise USR1")
+  debug_assert(c_os_test_signal_self(usr2) == 0, "raise USR2 again")
+  debug_assert(c_os_test_signal_self(winch) == 0, "raise WINCH")
+  debug_assert(c_os_signal_wait(-1) == usr2, "USR2 first")
+  debug_assert(c_os_signal_wait(-1) == usr1, "then USR1")
+  debug_assert(c_os_signal_wait(-1) == winch, "repeat USR2 merged, then WINCH")
+  debug_assert(c_os_signal_wait(0) == 0, "queue drained")
+  debug_assert(c_os_test_signal_self(usr1) == 0, "raise USR1 after drain")
+  debug_assert(c_os_signal_wait(1000) == usr1, "a new arrival after a take is queued again")
+  // Reset: a queued WINCH is dropped; afterwards WINCH has its default (ignore).
+  debug_assert(c_os_test_signal_self(winch) == 0, "raise WINCH before reset")
+  expect_ok(signal_reset_impl([winch]), "reset WINCH")
+  expect_ok(signal_reset_impl([winch]), "reset twice")
+  debug_assert(c_os_test_signal_self(winch) == 0, "raise WINCH after reset")
+  debug_assert(c_os_signal_wait(0) == 0, "reset signal is not delivered")
+  // A queued arrival dropped by reset stays dropped after notify again, and a
+  // later arrival is delivered exactly once.
+  debug_assert(c_os_test_signal_self(usr1) == 0, "raise USR1 before reset")
+  expect_ok(signal_reset_impl([usr1]), "reset USR1 with an arrival queued")
+  expect_ok(signal_notify_impl([usr1]), "notify USR1 again")
+  let ghost = c_os_signal_wait(0)
+  debug_assert(ghost == 0, "dropped arrival must not come back, got " + ghost.to_string())
+  debug_assert(c_os_test_signal_self(usr1) == 0, "raise USR1 after re-notify")
+  debug_assert(c_os_signal_wait(1000) == usr1, "new arrival delivered")
+  let dup = c_os_signal_wait(0)
+  debug_assert(dup == 0, "new arrival delivered once, got " + dup.to_string())
+}
+
+test "stream writes of nothing, stdin_read bounds and BufWriter buffering" {
+  expect_stream_ok(stream_write_bytes_impl(1, Bytes::new(0)), "empty stdout write")
+  expect_stream_ok(stream_write_str_impl(2, ""), "empty stderr write")
+  match stdin_read_impl(0) {
+    Ok(_) => debug_assert(false, "max 0 must fail")
+    Err(e) => debug_assert(e.length() > 0, "max 0 error")
+  }
+  match stdin_read_impl(-5) {
+    Ok(_) => debug_assert(false, "negative max must fail")
+    Err(_) => ()
+  }
+  // A full-capacity writer and an Int-max-sized write request never overflow.
+  let tiny = buf_writer_with_capacity(Stream::Stdout, 4)
+  expect_stream_ok(bw_write_str_impl(tiny, "abc"), "3 of 4")
+  expect_stream_ok(bw_write_impl(tiny, "d".to_bytes()), "exactly fills to capacity")
+  debug_assert(bw_buffered(tiny) == 4, "full")
+  let bw = buf_writer_with_capacity(Stream::Stdout, 16)
+  debug_assert(bw_buffered(bw) == 0, "starts empty")
+  expect_stream_ok(bw_write_impl(bw, "abc".to_bytes()), "write 3")
+  expect_stream_ok(bw_write_str_impl(bw, "\u{0}\r\n"), "write NUL CR LF")
+  expect_stream_ok(bw_writeln_impl(bw, "xyz"), "writeln")
+  debug_assert(bw_buffered(bw) == 10, "10 bytes held: " + bw_buffered(bw).to_string())
+  let expect = "abc\u{0}\r\nxyz\n".to_bytes()
+  let mut i = 0
+  while i < 10 {
+    debug_assert(bw.buf[i] == expect[i], "byte " + i.to_string())
+    i = i + 1
+  }
+  debug_assert(bw_buffered(buf_writer(Stream::Stderr)) == 0, "default writer")
+  debug_assert(buf_writer_with_capacity(Stream::Stdout, 0).buf.length() == BUF_WRITER_CAPACITY, "cap 0 -> default")
+  debug_assert(buf_writer(Stream::Stdout).buf.length() == 65536, "64 KiB default")
+}
+
+test "stdout_write into a pipe whose reader is gone returns Err, without SIGPIPE" {
+  // fd 1 -> a pipe with its read end closed (EPIPE on POSIX, ERROR_NO_DATA on
+  // Windows); a SIGPIPE would kill this test process.
+  debug_assert(c_os_test_stdout_closed_pipe(1) == 0, "redirect stdout")
+  let small = stream_write_str_impl(1, "x")
+  let big = stream_write_bytes_impl(1, Bytes::new(200000))
+  let empty = stream_write_str_impl(1, "")
+  debug_assert(c_os_test_stdout_closed_pipe(0) == 0, "restore stdout")
+  match small {
+    Ok(_) => debug_assert(false, "small write must fail")
+    Err(e) => {
+      debug_assert(e.kind == StreamErrorKind::BrokenPipe, "small write kind: " + e.message)
+      debug_assert(e.message.starts_with("write stdout failed"), "small write error: " + e.message)
+    }
+  }
+  match big {
+    Ok(_) => debug_assert(false, "large write must fail")
+    Err(e) => debug_assert(e.kind == StreamErrorKind::BrokenPipe, "large write kind: " + e.message)
+  }
+  debug_assert(empty is Ok(_), "an empty write does not touch the pipe")
+}
+
+test "stdout_write with bytes left in the C stdout buffer and a closed reader returns Err" {
+  if is_windows() {
+    return // no SIGPIPE on Windows; the plain closed-pipe case above covers ERROR_NO_DATA
+  }
+  // fd 1 -> closed pipe, then bytes put into the C `stdout` buffer without a
+  // flush: the fflush stdout_write does first must not raise SIGPIPE either.
+  debug_assert(c_os_test_stdout_closed_pipe(2) == 0, "redirect + buffer")
+  let r = stream_write_str_impl(1, "x")
+  debug_assert(c_os_test_stdout_closed_pipe(0) == 0, "restore stdout")
+  match r {
+    Ok(_) => debug_assert(false, "write must fail")
+    Err(e) => debug_assert(e.kind == StreamErrorKind::BrokenPipe, "kind: " + e.message)
+  }
 }
