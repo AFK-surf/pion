@@ -1013,6 +1013,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/generic_arith_mono/run_e2e.sh" "$PIONC
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/generic_tuple_array_lit/run_e2e.sh" "$PIONC"
 # `Bytes` / `BytesView` value equality + built-in `Eq` bound (dev, --release, wasm32, ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/bytes_eq/run_e2e.sh" "$PIONC"
+# String literal `\xHH` raw bytes never alias `U+E080..U+E0FF` scalars, incl. across `.pionstub` (dev, --release, wasm32).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/str_lit_raw_bytes/run_e2e.sh" "$PIONC"
 # C-style `for x = init; cond; step` loop-scoped fresh binding (dev, --release, wasm32, ASan/LSan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/for_init_scoping/run_e2e.sh" "$PIONC"
 # Deterministic O(N^2) scaling gate & anti-silent-serial parallel contract gate.

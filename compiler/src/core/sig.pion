@@ -150,7 +150,12 @@ fn format_simple_default_expr(e : Expr) -> Option[String] {
     EBool(b, _) => Some(if b { "true" } else { "false" })
     EByte(s, _) => Some("b'" + s + "'")
     EChar(s, _) => Some("'" + s + "'")
-    EString(s, _) => Some(json_quote(s))
+    EString(s, _) => {
+      // Pion escapes (not JSON's): distinct raw `\xHH` bytes keep distinct sigs.
+      let lit = StringBuilder()
+      stub_write_str_lit(lit, s)
+      Some(lit.to_string())
+    }
     EIdent(name, _) => if name == "None" { Some("None") } else { None }
     EUnit(_) => Some("()")
     EUnary(op, inner, _) =>
@@ -12312,21 +12317,27 @@ fn stub_write_char_lit(sb : StringBuilder, prefix : String, s : String) -> Unit 
 
 ///|
 /// Escape a decoded string payload using Pion's own string escape syntax
-/// (`\n`, `\r`, `\t`, `\\`, `\"`, `\0`, and `\u{XX}` for other control bytes),
-/// avoiding JSON `\u00XX` escapes that Pion's lexer rejects.
+/// (`\n`, `\r`, `\t`, `\\`, `\"`, `\0`, `\u{XX}` for other control bytes and
+/// `\xHH` for raw non-UTF-8 bytes), avoiding JSON `\u00XX` escapes that Pion's
+/// lexer rejects.
 fn stub_write_str_escaped(sb : StringBuilder, s : String) -> Unit {
   let len = s.length()
   let mut i = 0
   while i < len {
     let ch = s.code_unit_at(i)
     if ch >= 0x80 {
-      // Copy the whole non-ASCII UTF-8 run unchanged (never slice byte-by-byte).
-      let mut j = i + 1
-      while j < len && s.code_unit_at(j) >= 0x80 {
-        j = j + 1
+      // Copy each well-formed UTF-8 scalar unchanged; a raw `\x80`..`\xFF`
+      // byte re-lexes only as `\xHH`.
+      let n = utf8_valid_scalar_len(s, i)
+      if n == 0 {
+        sb.write_string("\\x")
+        sb.write_char(hex_digit((ch >> 4) & 15))
+        sb.write_char(hex_digit(ch & 15))
+        i = i + 1
+      } else {
+        sb.write_substring(s, i, i + n)
+        i = i + n
       }
-      sb_write_range(sb, s, i, j)
-      i = j
       continue
     }
     if ch == 92 {

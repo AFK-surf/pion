@@ -85,6 +85,10 @@ fn sha256_k_table() -> Array[Int] {
 }
 
 ///|
+/// The bytes of `s` as the compiled program sees them. On a UTF-8 host this is
+/// exactly the code units of `s`, including raw `\x80`..`\xFF` escape bytes the
+/// lexer stored verbatim (so a literal `U+E080`..`U+E0FF` scalar can never be
+/// mistaken for one); a UTF-16 host re-encodes each scalar as UTF-8.
 fn str_to_utf8_ints(s : String) -> Array[Int] {
   let len = s.length()
   let out : Array[Int] = Array::with_capacity(len)
@@ -100,16 +104,14 @@ fn str_to_utf8_ints(s : String) -> Array[Int] {
     if mode == 0 {
       mode = if host_str_is_utf8() { 1 } else { 2 }
     }
-    let utf8 = mode == 1
-    // Decode one scalar from the host encoding (UTF-8 bytes in Pion, UTF-16
-    // units in MoonBit) and re-encode it, so both hosts emit identical bytes.
-    let cp = str_scalar_at(s, i, utf8)
-    i = i + str_scalar_len(s, i, utf8)
-    if cp >= 0xE080 && cp <= 0xE0FF {
-      // Raw byte escape (\x80..\xFF) encoded by lexer as PUA sentinel so
-      // Stage 0 (UTF-16 MoonBit) and Stage 1 (UTF-8 Pion) emit identical bytes.
-      out.push(cp - 0xE000)
-    } else if cp < 0x800 {
+    if mode == 1 {
+      out.push(c)
+      i = i + 1
+      continue
+    }
+    let cp = str_scalar_at(s, i, false)
+    i = i + str_scalar_len(s, i, false)
+    if cp < 0x800 {
       out.push(0xC0 | (cp >> 6))
       out.push(0x80 | (cp & 0x3F))
     } else if cp < 0x10000 {
@@ -259,41 +261,8 @@ fn cas_sha256_ints(bytes : Array[Int]) -> String {
 }
 
 ///|
-/// Returns true iff `s` (on a UTF-8 host) is round-tripped identically by
-/// `str_to_utf8_ints(s)` (no malformed bytes, no overlong sequences, and no
-/// raw-byte PUA sentinels `U+E080..U+E0FF`), so native `sha256_hex(s)` hashes
-/// the exact same byte sequence.
-fn cas_utf8_raw_matches_canonical(s : String) -> Bool {
-  let n = s.length()
-  let mut i = 0
-  while i < n {
-    let c = s.code_unit_at(i)
-    if c < 0x80 {
-      i = i + 1
-    } else {
-      let step = str_scalar_len(s, i, true)
-      if step <= 1 {
-        return false
-      }
-      if step >= 3 {
-        let cp = str_scalar_at(s, i, true)
-        if step == 3 {
-          if cp < 0x800 || (cp >= 0xE080 && cp <= 0xE0FF) {
-            return false
-          }
-        } else if cp < 0x10000 {
-          return false
-        }
-      }
-      i = i + step
-    }
-  }
-  true
-}
-
-///|
 pub fn cas_sha256_hex(s : String) -> String {
-  if host_str_is_utf8() && cas_utf8_raw_matches_canonical(s) {
+  if host_str_is_utf8() {
     let h = sha256_hex(s)
     if h.length() == 64 {
       return h

@@ -3453,3 +3453,53 @@ test "cfdef: callables stored in constants order the constants they read" {
   assert_true(r_data.stage == 1, "data struct const stage=" + r_data.stage.to_string())
   assert_true(r_data.scanned_fns == 0, "data struct const scanned=" + r_data.scanned_fns.to_string())
 }
+
+///|
+fn sig_t_fn_str_body(f : SourceFile, name : String) -> String {
+  let mut di = 0
+  while di < f.decls.length() {
+    match f.decls[di] {
+      DFn(fd) if fd.name == name && fd.body.length() == 1 =>
+        match fd.body[0] {
+          SExpr(EString(s, _), _) => return s
+          _ => ()
+        }
+      _ => ()
+    }
+    di = di + 1
+  }
+  "<missing>"
+}
+
+///|
+test "stub: string literal raw \\xHH bytes and U+E080..U+E0FF scalars round-trip" {
+  let src =
+    "pub fn raw[T](_x : T) -> String {\n  \"\\xA9\\x80\\xFF\\xEE\\x82\"\n}\n" +
+    "pub fn glyph[T](_x : T) -> String {\n  \"\\u{E0A9}\\xA9\"\n}\n" +
+    "pub fn dflt(s : String = \"\\xA9\\u{E0A9}\") -> String {\n  s\n}\n"
+  let pr0 = parse_source("pua.pion", src)
+  assert_eq(pr0.diagnostics.length(), 0)
+  let stub = emit_file_stub(pr0.file)
+  // Raw bytes re-lex only as `\xHH`; well-formed scalars are copied as text.
+  assert_true(t_str_find(stub, "\"\\xa9\\x80\\xff\\xee\\x82\"") is Some(_), "raw stub:\n" + stub)
+  assert_true(t_str_find(stub, "\"\\xa9\"") is Some(_), "glyph stub:\n" + stub)
+  let pr1 = parse_source("pua.pionstub", stub)
+  assert_eq(pr1.diagnostics.length(), 0)
+  assert_eq(sig_t_fn_str_body(pr1.file, "raw"), "\xA9\x80\xFF\xEE\x82")
+  assert_eq(sig_t_fn_str_body(pr1.file, "glyph"), "\u{E0A9}\u{E0FF}\xA9")
+  assert_eq(sig_t_fn_str_body(pr1.file, "glyph"), sig_t_fn_str_body(pr0.file, "glyph"))
+  // Signature defaults keep distinct raw bytes distinct (no U+FFFD folding).
+  let mut di = 0
+  let mut seen = false
+  while di < pr0.file.decls.length() {
+    match pr0.file.decls[di] {
+      DFn(fd) if fd.name == "dflt" => {
+        assert_eq(format_fn_sig(fd), "fn dflt(s: String = \"\\xa9\") -> String")
+        seen = true
+      }
+      _ => ()
+    }
+    di = di + 1
+  }
+  assert_true(seen, "dflt present")
+}
