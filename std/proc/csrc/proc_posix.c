@@ -447,13 +447,24 @@ void *pion_proc_spawn(
     }
 
     if (pid == 0) {
-        /* Child: strictly async-signal-safe calls only */
-        (void)setpgid(0, 0);
+        /* Child: strictly async-signal-safe calls only. Only the child moves
+         * itself into its new group, and a failure is a spawn error: the
+         * parent blocks on ctl_p until execve (close-on-exec EOF) or an
+         * errno, so the group exists whenever spawn succeeds. Never also
+         * setpgid(pid, pid) from the parent: the two calls race (macOS
+         * answers one of them EPERM and can leave the exec'd child in the
+         * caller's group), and then kill(0, sig) in the child or
+         * signal_tree(-pgid) miss their target. */
         (void)signal(SIGPIPE, SIG_DFL);
         close(in_p[1]);
         close(out_p[0]);
         close(err_p[0]);
         close(ctl_p[0]);
+        if (setpgid(0, 0) != 0) {
+            int e = errno;
+            (void)write(ctl_p[1], &e, sizeof(e));
+            _exit(127);
+        }
 
         if (dup2(in_p[0], STDIN_FILENO) < 0 ||
             dup2(out_p[1], STDOUT_FILENO) < 0 ||
@@ -479,7 +490,6 @@ void *pion_proc_spawn(
     }
 
     /* Parent */
-    (void)setpgid(pid, pid);
     close(in_p[0]);
     close(out_p[1]);
     close(err_p[1]);
@@ -712,8 +722,9 @@ void *pion_proc_spawn_inherit(
          * caught signals (e.g. std/os termination handlers) to SIG_DFL. */
         (void)signal(SIGPIPE, SIG_DFL);
         close(ctl_p[0]);
-        if (new_group) (void)setpgid(0, 0);
-        if (stdio_apply_child(&sio) != 0 ||
+        /* new_group: only the child calls setpgid (see pion_proc_spawn). */
+        if ((new_group && setpgid(0, 0) != 0) ||
+            stdio_apply_child(&sio) != 0 ||
             (child_cwd && chdir(child_cwd) != 0)) {
             int e = errno;
             (void)write(ctl_p[1], &e, sizeof(e));
@@ -726,7 +737,6 @@ void *pion_proc_spawn_inherit(
     }
 
     /* Parent */
-    if (new_group) (void)setpgid(pid, pid);
     close(ctl_p[1]);
     stdio_close(&sio);
     free(exec_path);
@@ -908,7 +918,16 @@ void *pion_proc_pty_spawn(
             (void)write(ctl_p[1], &e, sizeof(e));
             _exit(127);
         }
-        (void)ioctl(slave, TIOCSCTTY, 0);
+        /* The PTY becomes our controlling terminal (Linux / macOS take it
+         * on open already: then TIOCSCTTY may fail, harmlessly). Without
+         * it Ctrl+C on the PTY would reach nobody: a spawn error. */
+        if (ioctl(slave, TIOCSCTTY, 0) != 0) {
+            int e = errno;
+            if (tcgetsid(slave) != getpid()) {
+                (void)write(ctl_p[1], &e, sizeof(e));
+                _exit(127);
+            }
+        }
         (void)ioctl(slave, TIOCSWINSZ, &ws);
         if (dup2(slave, STDIN_FILENO) < 0 ||
             dup2(slave, STDOUT_FILENO) < 0 ||
@@ -1383,7 +1402,14 @@ int32_t pion_proc_exec_replace(
     }
     if (flags & 1) {
         pid_t before = getpgrp();
-        if (before != getpid() && setpgid(0, 0) == 0) old_pgid = before;
+        if (before != getpid()) {
+            if (setpgid(0, 0) != 0) {
+                e = errno;
+                what = "exec: setpgid failed";
+                goto undo;
+            }
+            old_pgid = before;
+        }
     }
     {
         struct sigaction dfl;

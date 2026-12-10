@@ -5,7 +5,12 @@
 import "os"
 import "proc"
 
-extern "C" fn c_signal_group(sig : Int) -> Int = "pion_os_test_signal_group"
+// csrc/group_{posix,win}.c: signals to "the own process group" only from a
+// group the sender created itself and checked (see `private_group`).
+extern "C" fn c_lead_group() -> Int = "pion_os_e2e_lead_group"
+extern "C" fn c_group_private() -> Int = "pion_os_e2e_group_private"
+extern "C" fn c_group_info(which : Int) -> Int = "pion_os_e2e_group_info"
+extern "C" fn c_signal_group(sig : Int) -> Int = "pion_os_e2e_signal_group"
 
 fn hex(b : Bytes) -> String {
   let digits = "0123456789abcdef".to_bytes()
@@ -24,6 +29,35 @@ fn check(cond : Bool, what : String) -> Unit {
   if !cond {
     panic("os e2e FAIL: " + what)
   }
+}
+
+fn group_desc() -> String {
+  if os::is_windows() {
+    "pid=" + c_group_info(0).to_string() + " console_procs=" + c_group_info(1).to_string() + " ppid=" +
+    c_group_info(2).to_string() + " parent_on_console=" + c_group_info(3).to_string()
+  } else {
+    "pid=" + c_group_info(0).to_string() + " pgrp=" + c_group_info(1).to_string() + " ppid=" +
+    c_group_info(2).to_string() + " parent_pgrp=" + c_group_info(3).to_string()
+  }
+}
+
+/// Every mode that signals its own process group (POSIX kill(0, sig),
+/// Windows Ctrl+Break to its console) calls this first: POSIX makes the group
+/// itself (setpgid(0, 0); nothing to do when std/proc already did), then
+/// both check that the group / console is private (we lead it, the parent is
+/// outside). Not private: fail with the reason instead of signalling the
+/// driver, the shell running run_e2e.sh and whoever else shares the group.
+fn private_group(what : String) -> Unit {
+  let rc = c_lead_group()
+  check(rc == 0, what + ": setpgid(0, 0) failed (errno " + rc.to_string() + "): " + group_desc())
+  check(c_group_private() == 1, what + ": not in a private process group / console: " + group_desc())
+}
+
+/// Signals the caller's own (checked private) group; re-checked right before sending.
+fn signal_group(sig : Int, what : String) -> Unit {
+  let rc = c_signal_group(sig)
+  check(rc != -2, what + ": refused, not a private process group / console: " + group_desc())
+  check(rc == 0, what + ": sending signal " + sig.to_string() + " to the own group failed")
 }
 
 fn self_exe(w : World) -> String {
@@ -549,6 +583,7 @@ fn sleeper(w : World, ready : String) -> Int {
 }
 
 fn supervise(w : World, ready : String) -> Int {
+  private_group("supervise")
   match os::install_terminate_handler(w) {
     Ok(_) => ()
     Err(e) => panic("install: " + e)
@@ -563,7 +598,7 @@ fn supervise(w : World, ready : String) -> Int {
     polls = polls + 1
   }
   check(fs_exists(w, ready), "sleeper became ready")
-  check(c_signal_group(os::SIGTERM) == 0, "deliver group termination event")
+  signal_group(os::SIGTERM, "deliver group termination event")
   // Wait for the signal, give the child up to ~5 s to exit on its own, then stop the tree.
   let sig = os::wait_terminated(w, 10000)
   let mut status : Option[proc::ExitStatus] = None
@@ -649,11 +684,12 @@ pub fn main(w : World) -> Int {
     return 0
   }
   if mode == "sig-self" {
+    private_group("sig-self")
     match os::install_terminate_handler(w) {
       Ok(_) => ()
       Err(e) => panic("install: " + e)
     }
-    check(c_signal_group(os::SIGINT) == 0, "deliver group interrupt event")
+    signal_group(os::SIGINT, "deliver group interrupt event")
     let s = os::wait_terminated(w, 10000)
     io_println(w, "SIG=" + s.to_string())
     return os::exit_code_for_signal(s)
@@ -743,25 +779,27 @@ pub fn main(w : World) -> Int {
       io_println(w, "USR=unsupported")
       return 0
     }
+    private_group("usr")
     match os::signal_notify(w, [os::sigusr1(), os::sigusr2()]) {
       Ok(_) => ()
       Err(e) => panic("signal_notify: " + e)
     }
-    check(c_signal_group(os::sigusr1()) == 0, "kill(0, USR1)")
-    check(c_signal_group(os::sigusr2()) == 0, "kill(0, USR2)")
+    signal_group(os::sigusr1(), "kill(0, USR1)")
+    signal_group(os::sigusr2(), "kill(0, USR2)")
     let a = os::signal_wait(w, 10000)
     let b = os::signal_wait(w, 10000)
     io_println(w, "USR=" + a.to_string() + "," + b.to_string())
     return 0
   }
   if mode == "notify-break" {
+    private_group("notify-break")
     // Windows: a real Ctrl+Break on this child's private console reaches
     // signal_notify(SIGINT) (no termination handler installed).
     match os::signal_notify(w, [os::SIGINT]) {
       Ok(_) => ()
       Err(e) => panic("signal_notify SIGINT: " + e)
     }
-    check(c_signal_group(os::SIGINT) == 0, "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)")
+    signal_group(os::SIGINT, "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)")
     let s = os::signal_wait(w, 10000)
     io_println(w, "BREAK=" + s.to_string())
     return 0
@@ -781,6 +819,7 @@ pub fn main(w : World) -> Int {
     return 0
   }
   if mode == "sig-order" {
+    private_group("sig-order")
     let usr1 = os::sigusr1()
     let ok = fn(r : Result[Unit, String], what : String) -> Unit {
       match r {
@@ -791,27 +830,27 @@ pub fn main(w : World) -> Int {
     if args[2] == "install-first" {
       ok(os::install_terminate_handler(w), "install")
       ok(os::signal_notify(w, [os::SIGTERM, usr1]), "notify TERM + USR1")
-      check(c_signal_group(usr1) == 0, "raise USR1")
+      signal_group(usr1, "raise USR1")
       ok(os::signal_reset(w, [usr1, os::SIGTERM]), "reset USR1 + TERM")
       ok(os::signal_notify(w, [usr1]), "notify USR1 again")
       check(os::signal_wait(w, 0) == 0, "reset arrival stays dropped")
       // TERM is no longer subscribed but still a termination signal: recorded,
       // not fatal. (Not SIGHUP / SIGINT / SIGQUIT: a background or `nohup` job
       // inherits those ignored, and the termination handler keeps them so.)
-      check(c_signal_group(os::SIGTERM) == 0, "raise TERM")
+      signal_group(os::SIGTERM, "raise TERM")
       check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
       check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
-      check(c_signal_group(usr1) == 0, "raise USR1 again")
+      signal_group(usr1, "raise USR1 again")
       check(os::signal_wait(w, 10000) == usr1, "USR1 delivered")
       check(os::signal_wait(w, 0) == 0, "USR1 delivered once")
     } else {
       ok(os::signal_notify(w, [os::SIGTERM]), "notify TERM")
       ok(os::install_terminate_handler(w), "install after notify")
-      check(c_signal_group(os::SIGTERM) == 0, "raise TERM")
+      signal_group(os::SIGTERM, "raise TERM")
       check(os::signal_wait(w, 10000) == os::SIGTERM, "TERM delivered to notify")
       check(os::terminated_signal(w) == os::SIGTERM, "TERM recorded as termination")
       ok(os::signal_reset(w, [os::SIGTERM]), "reset TERM")
-      check(c_signal_group(os::SIGTERM) == 0, "raise TERM after reset")
+      signal_group(os::SIGTERM, "raise TERM after reset")
       check(os::signal_wait(w, 0) == 0, "TERM not delivered after reset")
       check(os::wait_terminated(w, 0) == os::SIGTERM, "still caught by the termination handler")
     }

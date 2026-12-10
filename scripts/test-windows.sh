@@ -567,14 +567,11 @@ fi
 # console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio; then the
 # std/proc app (exec_replace, spawn_detached, Stdio, pid_*, look_path) and
 # std/term under ConPTY, sequentially on the same CAS.
-# std/term read_password stress (PION_TERM_E2E_PW_REPEAT): 40 sessions on a
-# pull request whose branch name contains "std-term", 1 everywhere else.
-case "${GITHUB_HEAD_REF:-}" in
-  *std-term*) TERM_PW_REPEAT=40 ;;
-  *) TERM_PW_REPEAT=1 ;;
-esac
+# Stress loops (std/os, std/term, std/proc) only on a pull request whose
+# branch names the package: scripts/e2e-stress-env.sh.
+. "$ROOT_DIR/scripts/e2e-stress-env.sh"
+pion_e2e_stress_env
 bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" \
-  PION_TERM_E2E_PW_REPEAT="${PION_TERM_E2E_PW_REPEAT:-$TERM_PW_REPEAT}" \
   sh -eu -c 'sh "$1/std/os/e2e/run_e2e.sh" "$2"; sh "$1/std/proc/e2e/run_e2e.sh" "$2"; sh "$1/std/term/e2e/run_e2e.sh" "$2"' \
   sh "$ROOT_DIR" "$PIONC"
 OS_PID="$BG_PID"

@@ -755,7 +755,10 @@ sh "$ROOT_DIR/tests/e2e/aot_script_mode/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/extern_fn_value/run_e2e.sh" "$PIONC2"
 E2E
 # Every std/<pkg>/e2e/run_e2e.sh (std/tls has its own spots above; see
-# scripts/std-pkgs.sh), then the site.
+# scripts/std-pkgs.sh), then the site. Their stress loops run only on a pull
+# request whose branch names the package (scripts/e2e-stress-env.sh).
+. "$ROOT_DIR/scripts/e2e-stress-env.sh"
+pion_e2e_stress_env
 STD_E2E=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-macos)
 for STD_PKG in $STD_E2E; do
   printf 'sh "$ROOT_DIR/%s/e2e/run_e2e.sh" "$PIONC2"\n' "$STD_PKG" >> "$E2E_CMDS"

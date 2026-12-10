@@ -5,7 +5,10 @@ set -eu
 # 1. (all platforms) std/proc/e2e/app: exec_replace (same PID on POSIX, cwd /
 #    env / stdio / exit code), spawn_detached outliving its parent with
 #    redirected files and stopped by PID, byte-exact Stdio redirection,
-#    new_process_group, PID operations on exited / foreign PIDs, look_path.
+#    new_process_group, every child_spawn child leading its own process group
+#    (200 children, PION_PROC_E2E_STRESS=<n> for a stress run; see
+#    scripts/e2e-stress-env.sh), PID operations on exited / foreign PIDs,
+#    look_path.
 # 2. (POSIX) streaming Child + PtyChild + kill_tree + ASan/LSan + fd-leak
 #    conservation regression.
 PIONC="${1:-}"
@@ -13,6 +16,10 @@ if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
   exit 1
 fi
+
+case "${PION_PROC_E2E_STRESS:-200}" in
+  '' | *[!0-9]* | 0) echo "PION_PROC_E2E_STRESS must be a positive integer, got '${PION_PROC_E2E_STRESS:-}'" >&2; exit 1 ;;
+esac
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 CC_BIN="${CC:-cc}"
@@ -35,7 +42,7 @@ if [ "$APP_OUT" != "std_proc_app_e2e ok" ] || [ -s "$TMP_DIR/app_stderr.txt" ]; 
   cat "$TMP_DIR/app_stderr.txt" >&2
   exit 1
 fi
-echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group, pid_*, look_path) in $(( $(date +%s) - APP_START ))s"
+echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group, ${PION_PROC_E2E_STRESS:-200} child_spawn groups, pid_*, look_path) in $(( $(date +%s) - APP_START ))s"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
