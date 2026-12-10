@@ -785,8 +785,62 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   Ok(())
 }
 
+/// macOS: with `PION_TLS_TEST_MACOS_LOAD_FAIL=<symbol>` the backend cannot
+/// complete its framework table. Every entry point fails with the same error
+/// naming the symbol, before any connection, and nothing leaks.
+fn load_failure(world : World, sym : String) -> Result[Unit, String] {
+  let want = "TLS unavailable: symbol " + sym + " not found"
+  let fds0 = fs_list_dir(world, "/dev/fd").length()
+  let cfg = tls::tls_config_default()
+  let mut i = 0
+  while i < 2 {
+    match tls::tls_connect_with(world, "localhost", 1, cfg) {
+      Ok(c) => {
+        tls::tls_close(world, c)
+        return Err("connect succeeded without the framework table")
+      }
+      Err(e) => if !e.contains(want) { return Err("connect #" + i.to_string() + ": " + e) }
+    }
+    i = i + 1
+  }
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  match tls::tls_wrap_fd(world, l, "localhost", true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      return Err("wrap_fd succeeded without the framework table")
+    }
+    Err(e) => if !e.contains(want) { return Err("wrap_fd: " + e) }
+  }
+  // On Err the fd is still the caller's.
+  tcp_close(world, l)
+  match tls::tls_listen(world, "127.0.0.1", 0, "/nonexistent/cert.pem", "/nonexistent/key.pem") {
+    Ok(lh) => {
+      tls::tls_listener_close(world, lh)
+      return Err("listen succeeded without the framework table")
+    }
+    Err(e) => if !e.contains(want) { return Err("listen: " + e) }
+  }
+  let fds1 = fs_list_dir(world, "/dev/fd").length()
+  if fds1 != fds0 {
+    return Err("descriptors " + fds0.to_string() + " -> " + fds1.to_string())
+  }
+  Ok(())
+}
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
+  if args.length() == 3 && args[1] == "loadfail" {
+    match load_failure(world, args[2]) {
+      Ok(_) => {
+        io_println(world, "tls loadfail ok")
+        return 0
+      }
+      Err(e) => {
+        io_eprintln(world, "tls loadfail FAILED: " + e)
+        return 1
+      }
+    }
+  }
   if args.length() != 3 && args.length() != 4 {
     io_eprintln(world, "usage: tls_e2e <port> <expected protocol> [stall_port]")
     return 2

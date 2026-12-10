@@ -398,6 +398,24 @@ for PKG in "$COEX/app_tls" "$COEX/app_http"; do
   fi
 done
 
+# macOS: the frameworks are opened on first use, never linked (`csrc/tls_macos.c`):
+# the only dynamic dependency is libSystem, and a framework table that cannot be
+# completed makes every entry point fail with the same error, without leaks.
+if [ "$(uname -s)" = Darwin ]; then
+  "$PIONC" diag deps --allow /usr/lib/libSystem.B.dylib "$TMP/tls_e2e" > "$TMP/deps.txt" 2>&1 || {
+    echo "FAIL: a std/tls program links more than libSystem on macOS:" >&2
+    cat "$TMP/deps.txt" >&2
+    exit 1
+  }
+  for SYM in nw_connection_create kSecAttrKeyType CFRelease; do
+    PION_TLS_TEST_MACOS_LOAD_FAIL=$SYM "$TMP/tls_e2e" loadfail $SYM || {
+      echo "FAIL: std/tls macOS load failure ($SYM)" >&2
+      exit 1
+    }
+  done
+  echo "std/tls macOS: only libSystem linked; framework load failure handled (3 symbols)"
+fi
+
 # iOS (`[link.ios]`): the same client links for the iOS device and the iOS Simulator, each binary stamped with its
 # platform. Built and linked only (no simulator is booted here); `PION_TLS_IOS_SIM_RUN=1` also runs the Simulator
 # build in a booted simulator (`xcrun simctl spawn`, the device `PION_TLS_IOS_SIM_DEVICE`, default `booted`) against
