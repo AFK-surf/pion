@@ -16,6 +16,7 @@
 #   1. Dual external processes racing on shared CAS (incl. legitimate 0-byte .pionsig/.pionstub)
 #   2. Parent SIGKILL pre-publish barrier (worker exits, 0 partial CAS, .lock-based stage GC)
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -1556,7 +1557,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # R2 P1: `--emit-obj` (direct QBE) vs `--emit-asm --emit-obj` (assembler) must use distinct CAS keys
   # and cross hot-hit into the assembler CAS must still emit the direct QBE object byte-for-byte.
   MAC_SF="$TMP_DIR/mac_obj_mode.pion"
-  cat > "$MAC_SF" <<'EOF'
+  wf > "$MAC_SF" <<'EOF'
 pub fn main() -> Int { 42 }
 EOF
   CAS_MAC_OBJ_DIR="$TMP_DIR/cas_mac_obj_dir"
@@ -1642,7 +1643,7 @@ PY
   # Use a CC wrapper that clears MACOSX_DEPLOYMENT_TARGET in the child compiler
   # so this check genuinely catches omitting `-mmacosx-version-min` in build-runtime.sh.
   CC_NO_ENV="$TMP_DIR/cc_no_deploy_env.sh"
-  cat > "$CC_NO_ENV" <<'EOF'
+  wf > "$CC_NO_ENV" <<'EOF'
 #!/bin/sh
 unset MACOSX_DEPLOYMENT_TARGET
 exec /usr/bin/clang "$@"
@@ -1686,16 +1687,16 @@ fi
 # a clean cold CAS (both native and wasm32).
 HERM_WS="$TMP_DIR/ws_hermetic_cas"
 mkdir -p "$HERM_WS/ulib/src" "$HERM_WS/extra/src" "$HERM_WS/app/src"
-cat > "$HERM_WS/pion.toml" <<'EOF'
+wf > "$HERM_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["ulib", "extra", "app"]
 EOF
-cat > "$HERM_WS/ulib/pion.toml" <<'EOF'
+wf > "$HERM_WS/ulib/pion.toml" <<'EOF'
 [package]
 name = "ulib"
 version = "0.1.0"
 EOF
-cat > "$HERM_WS/ulib/src/lib.pion" <<'EOF'
+wf > "$HERM_WS/ulib/src/lib.pion" <<'EOF'
 pub struct Pod2 { x : Int, y : Int }
 pub struct Boxed { tag : Int, label : String }
 pub fn read_pod(p : Pod2) -> Int {
@@ -1750,15 +1751,15 @@ pub fn verify_cdiv[T](t : T, d : Int) -> Int {
   n
 }
 EOF
-cat > "$HERM_WS/extra/pion.toml" <<'EOF'
+wf > "$HERM_WS/extra/pion.toml" <<'EOF'
 [package]
 name = "extra"
 version = "0.1.0"
 EOF
-cat > "$HERM_WS/extra/src/lib.pion" <<'EOF'
+wf > "$HERM_WS/extra/src/lib.pion" <<'EOF'
 pub fn unused_dep() -> Int { 7 }
 EOF
-cat > "$HERM_WS/app/src/main.pion" <<'EOF'
+wf > "$HERM_WS/app/src/main.pion" <<'EOF'
 import "ulib"
 pub fn main(world : World) -> Int {
   let items = [ulib::Boxed::{ tag: 3, label: "ab" }, ulib::Boxed::{ tag: 5, label: "cde" }]
@@ -1788,7 +1789,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-cat > "$HERM_WS/app/pion.toml" <<'EOF'
+wf > "$HERM_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1809,7 +1810,7 @@ PION_CACHE_DIR="$CAS_HERM_COLD" \
   "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_cold/prof_app" >/dev/null)
 
 # Now warm CAS with `base` (extra present in [dependencies]), then switch back to `head`
-cat > "$HERM_WS/app/pion.toml" <<'EOF'
+wf > "$HERM_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1825,7 +1826,7 @@ PION_CACHE_DIR="$CAS_HERM_WARM" \
 (cd "$HERM_WS/ulib" && env -u PION_RT_LIB PION_CACHE_DIR="$CAS_PROF_WARM" \
   "$PIONC" build --profile=alloc --jobs 2 "$HERM_WS/app" -o "$TMP_DIR/d5_base/prof_app" >/dev/null)
 
-cat > "$HERM_WS/app/pion.toml" <<'EOF'
+wf > "$HERM_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1908,19 +1909,19 @@ fi
 # Empty-stub generic-only dependency file rename must invalidate downstream CAS
 RENAME_WS="$TMP_DIR/ws_empty_stub_rename"
 mkdir -p "$RENAME_WS/tiny/src" "$RENAME_WS/app/src" "$TMP_DIR/d5_ren_cold" "$TMP_DIR/d5_ren_warm"
-cat > "$RENAME_WS/pion.toml" <<'EOF'
+wf > "$RENAME_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["tiny", "app"]
 EOF
-cat > "$RENAME_WS/tiny/pion.toml" <<'EOF'
+wf > "$RENAME_WS/tiny/pion.toml" <<'EOF'
 [package]
 name = "tiny"
 version = "0.1.0"
 EOF
-cat > "$RENAME_WS/tiny/src/old.pion" <<'EOF'
+wf > "$RENAME_WS/tiny/src/old.pion" <<'EOF'
 pub fn get[T](opt : Option[T]) -> T { match opt { Some(v) => v, None => panic("missing") } }
 EOF
-cat > "$RENAME_WS/app/pion.toml" <<'EOF'
+wf > "$RENAME_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1928,7 +1929,7 @@ version = "0.1.0"
 [dependencies]
 tiny = { path = "../tiny" }
 EOF
-cat > "$RENAME_WS/app/src/main.pion" <<'EOF'
+wf > "$RENAME_WS/app/src/main.pion" <<'EOF'
 import "tiny"
 pub fn main(world : World) -> Int {
   let _ = world
@@ -1959,16 +1960,16 @@ TOPO_WS="$TMP_DIR/ws_canonical_topo"
 mkdir -p "$TOPO_WS/dmath/src" "$TOPO_WS/zip/src" "$TOPO_WS/pixels/src" "$TOPO_WS/paint/src" \
   "$TOPO_WS/signals/src" "$TOPO_WS/text/src" "$TOPO_WS/flex/src" "$TOPO_WS/host/src" \
   "$TOPO_WS/view/src" "$TOPO_WS/app/src" "$TOPO_WS/extra_wrap/src" "$TOPO_WS/zzz_dev_helper/src"
-cat > "$TOPO_WS/pion.toml" <<'EOF'
+wf > "$TOPO_WS/pion.toml" <<'EOF'
 [workspace]
 members = ["zip", "text", "signals", "flex", "dmath", "pixels", "paint", "view", "host", "app", "extra_wrap", "zzz_dev_helper"]
 EOF
-cat > "$TOPO_WS/zzz_dev_helper/pion.toml" <<'EOF'
+wf > "$TOPO_WS/zzz_dev_helper/pion.toml" <<'EOF'
 [package]
 name = "zzz_dev_helper"
 version = "0.1.0"
 EOF
-cat > "$TOPO_WS/zzz_dev_helper/src/lib.pion" <<'EOF'
+wf > "$TOPO_WS/zzz_dev_helper/src/lib.pion" <<'EOF'
 pub fn dev_ok() -> Int { 1 }
 EOF
 for p in dmath zip signals flex; do
@@ -1976,28 +1977,28 @@ for p in dmath zip signals flex; do
     # Add a `[dev-dependencies]` edge pointing outside `host`/`app`'s production closure
     # (`zzz_dev_helper` sorts after `zip`/`flex`/`signals`), verifying `pionc test` dev
     # edges never perturb production `init_consts` order in shared CAS `.o` files.
-    cat > "$TOPO_WS/$p/pion.toml" <<'EOF'
+    wf > "$TOPO_WS/$p/pion.toml" <<'EOF'
 [package]
 name = "dmath"
 version = "0.1.0"
 [dev-dependencies]
 zzz_dev_helper = { path = "../zzz_dev_helper" }
 EOF
-    cat > "$TOPO_WS/$p/src/lib.pion" <<'EOF'
+    wf > "$TOPO_WS/$p/src/lib.pion" <<'EOF'
 pub let TAG_dmath : String = "dmath" + "_c"
 pub fn val_dmath() -> Int { TAG_dmath.length() }
 EOF
-    cat > "$TOPO_WS/$p/src/dmath_test.pion" <<'EOF'
+    wf > "$TOPO_WS/$p/src/dmath_test.pion" <<'EOF'
 import "zzz_dev_helper"
 test "t_dmath" { if val_dmath() + zzz_dev_helper::dev_ok() <= 0 { panic("bad") } }
 EOF
   else
-    cat > "$TOPO_WS/$p/pion.toml" <<EOF
+    wf > "$TOPO_WS/$p/pion.toml" <<EOF
 [package]
 name = "$p"
 version = "0.1.0"
 EOF
-    cat > "$TOPO_WS/$p/src/lib.pion" <<EOF
+    wf > "$TOPO_WS/$p/src/lib.pion" <<EOF
 pub let TAG_$p : String = "$p" + "_c"
 pub fn val_$p() -> Int { TAG_$p.length() }
 test "t_$p" { if val_$p() <= 0 { panic("bad") } }
@@ -2005,21 +2006,21 @@ EOF
   fi
 done
 for p in pixels text; do
-  cat > "$TOPO_WS/$p/pion.toml" <<EOF
+  wf > "$TOPO_WS/$p/pion.toml" <<EOF
 [package]
 name = "$p"
 version = "0.1.0"
 [dependencies]
 dmath = { path = "../dmath" }
 EOF
-  cat > "$TOPO_WS/$p/src/lib.pion" <<EOF
+  wf > "$TOPO_WS/$p/src/lib.pion" <<EOF
 import "dmath"
 pub let TAG_$p : String = dmath::TAG_dmath + "_$p"
 pub fn val_$p() -> Int { TAG_$p.length() }
 test "t_$p" { if val_$p() <= 0 { panic("bad") } }
 EOF
 done
-cat > "$TOPO_WS/paint/pion.toml" <<'EOF'
+wf > "$TOPO_WS/paint/pion.toml" <<'EOF'
 [package]
 name = "paint"
 version = "0.1.0"
@@ -2027,14 +2028,14 @@ version = "0.1.0"
 pixels = { path = "../pixels" }
 dmath = { path = "../dmath" }
 EOF
-cat > "$TOPO_WS/paint/src/lib.pion" <<'EOF'
+wf > "$TOPO_WS/paint/src/lib.pion" <<'EOF'
 import "pixels"
 import "dmath"
 pub let TAG_paint : String = pixels::TAG_pixels + dmath::TAG_dmath
 pub fn val_paint() -> Int { TAG_paint.length() }
 test "t_paint" { if val_paint() <= 0 { panic("bad") } }
 EOF
-cat > "$TOPO_WS/host/pion.toml" <<'EOF'
+wf > "$TOPO_WS/host/pion.toml" <<'EOF'
 [package]
 name = "host"
 version = "0.1.0"
@@ -2045,7 +2046,7 @@ text = { path = "../text" }
 dmath = { path = "../dmath" }
 zip = { path = "../zip" }
 EOF
-cat > "$TOPO_WS/host/src/lib.pion" <<'EOF'
+wf > "$TOPO_WS/host/src/lib.pion" <<'EOF'
 import "paint"
 import "pixels"
 import "text"
@@ -2055,7 +2056,7 @@ pub let TAG_host : String = paint::TAG_paint + pixels::TAG_pixels + text::TAG_te
 pub fn val_host() -> Int { TAG_host.length() }
 test "t_host" { if val_host() <= 0 { panic("bad") } }
 EOF
-cat > "$TOPO_WS/view/pion.toml" <<'EOF'
+wf > "$TOPO_WS/view/pion.toml" <<'EOF'
 [package]
 name = "view"
 version = "0.1.0"
@@ -2064,7 +2065,7 @@ flex = { path = "../flex" }
 signals = { path = "../signals" }
 paint = { path = "../paint" }
 EOF
-cat > "$TOPO_WS/view/src/lib.pion" <<'EOF'
+wf > "$TOPO_WS/view/src/lib.pion" <<'EOF'
 import "flex"
 import "signals"
 import "paint"
@@ -2072,7 +2073,7 @@ pub let TAG_view : String = flex::TAG_flex + signals::TAG_signals + paint::TAG_p
 pub fn val_view() -> Int { TAG_view.length() }
 test "t_view" { if val_view() <= 0 { panic("bad") } }
 EOF
-cat > "$TOPO_WS/app/pion.toml" <<'EOF'
+wf > "$TOPO_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -2081,7 +2082,7 @@ host = { path = "../host" }
 signals = { path = "../signals" }
 view = { path = "../view" }
 EOF
-cat > "$TOPO_WS/app/src/main.pion" <<'EOF'
+wf > "$TOPO_WS/app/src/main.pion" <<'EOF'
 import "host"
 import "signals"
 import "view"
@@ -2092,14 +2093,14 @@ pub fn main(world : World) -> Unit {
 EOF
 # `extra_wrap` depends on `app` (which has `fn main()`) so workspace `pionc test --release`
 # compiles `app` as a library (`is_entry=false`) into the shared CAS before `pionc build app`!
-cat > "$TOPO_WS/extra_wrap/pion.toml" <<'EOF'
+wf > "$TOPO_WS/extra_wrap/pion.toml" <<'EOF'
 [package]
 name = "extra_wrap"
 version = "0.1.0"
 [dependencies]
 app = { path = "../app" }
 EOF
-cat > "$TOPO_WS/extra_wrap/src/lib.pion" <<'EOF'
+wf > "$TOPO_WS/extra_wrap/src/lib.pion" <<'EOF'
 import "app"
 test "t_extra_wrap" { if app::helper_from_app() <= 0 { panic("bad") } }
 EOF
@@ -2129,7 +2130,7 @@ fi
 # 3. Also build Wasm32 before and after reordering `[dependencies]` in `app/pion.toml` and `host/pion.toml`:
 #    both native & Wasm32 outputs must remain 100% byte-identical AND Wasm32 deps must HIT in shared CAS!
 PION_CACHE_DIR="$CAS_D6_SHARED" "$PIONC" build --release --target wasm32 --jobs 4 "$TOPO_WS/app" -o "$TMP_DIR/d6_out/app_w1.wasm" >/dev/null
-cat > "$TOPO_WS/host/pion.toml" <<'EOF'
+wf > "$TOPO_WS/host/pion.toml" <<'EOF'
 [package]
 name = "host"
 version = "0.1.0"
@@ -2140,7 +2141,7 @@ text = { path = "../text" }
 pixels = { path = "../pixels" }
 paint = { path = "../paint" }
 EOF
-cat > "$TOPO_WS/app/pion.toml" <<'EOF'
+wf > "$TOPO_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -2180,7 +2181,7 @@ D7_FIFO="$D7_DIR/release.fifo"
 mkdir -p "$D7_WS/slow_pkg/src" "$D7_WS/fast1/src" "$D7_WS/fast2/src" "$D7_WS/fast3/src" "$D7_WS/app/src" "$D7_CAS" "$D7_DONE"
 mkfifo "$D7_FIFO"
 
-cat > "$D7_WS/slow_pkg/pion.toml" <<'EOF'
+wf > "$D7_WS/slow_pkg/pion.toml" <<'EOF'
 [package]
 name = "slow_pkg"
 version = "0.1.0"
@@ -2198,17 +2199,17 @@ EOF
 } > "$D7_WS/slow_pkg/src/lib.pion"
 
 for fn in fast1 fast2 fast3; do
-  cat > "$D7_WS/$fn/pion.toml" <<EOF
+  wf > "$D7_WS/$fn/pion.toml" <<EOF
 [package]
 name = "$fn"
 version = "0.1.0"
 EOF
-  cat > "$D7_WS/$fn/src/lib.pion" <<EOF
+  wf > "$D7_WS/$fn/src/lib.pion" <<EOF
 pub fn get_val(x : Int) -> Int { x + 1 }
 EOF
 done
 
-cat > "$D7_WS/app/pion.toml" <<'EOF'
+wf > "$D7_WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -2218,7 +2219,7 @@ fast1 = { path = "../fast1" }
 fast2 = { path = "../fast2" }
 fast3 = { path = "../fast3" }
 EOF
-cat > "$D7_WS/app/src/main.pion" <<'EOF'
+wf > "$D7_WS/app/src/main.pion" <<'EOF'
 import "slow_pkg"
 import "fast1"
 import "fast2"
@@ -2235,7 +2236,7 @@ if [ ! -x "$REAL_QBE" ]; then
   REAL_QBE="$(dirname "$PIONC")/qbe"
 fi
 D7_QBE_WRAP="$D7_DIR/qbe_wrap.sh"
-cat > "$D7_QBE_WRAP" <<EOF
+wf > "$D7_QBE_WRAP" <<EOF
 #!/bin/sh
 set -eu
 SSA=""
@@ -2305,13 +2306,13 @@ fi
 # Also exercise drv_build_multi_pkg_native's multi-file non-direct-obj pool path.
 D7_MULTI="$D7_DIR/multi"
 mkdir -p "$D7_MULTI" "$D7_DIR/cas_multi"
-cat > "$D7_MULTI/a.pion" <<'EOF'
+wf > "$D7_MULTI/a.pion" <<'EOF'
 pub fn fa() -> Int { 10 }
 EOF
-cat > "$D7_MULTI/b.pion" <<'EOF'
+wf > "$D7_MULTI/b.pion" <<'EOF'
 pub fn fb() -> Int { 20 }
 EOF
-cat > "$D7_MULTI/c.pion" <<'EOF'
+wf > "$D7_MULTI/c.pion" <<'EOF'
 pub fn main(w : World) -> Int {
   io_println(w, "d7m=" + (fa() + fb()).to_string())
   0
@@ -2331,24 +2332,24 @@ fi
 # -----------------------------------------------------------------------------
 D8_DIR="$TMP_DIR/d8_p474"
 mkdir -p "$D8_DIR/monoid/sub/proto/src" "$D8_DIR/monoid/sub/sdk/src"
-cat > "$D8_DIR/monoid/sub/proto/pion.toml" <<'EOF'
+wf > "$D8_DIR/monoid/sub/proto/pion.toml" <<'EOF'
 [package]
 name = "d8_proto"
 EOF
-cat > "$D8_DIR/monoid/sub/proto/src/lib.pion" <<'EOF'
+wf > "$D8_DIR/monoid/sub/proto/src/lib.pion" <<'EOF'
 pub enum InvRes {
   Ok(Int)
   Fail(String)
 }
 EOF
-cat > "$D8_DIR/monoid/sub/sdk/pion.toml" <<'EOF'
+wf > "$D8_DIR/monoid/sub/sdk/pion.toml" <<'EOF'
 [package]
 name = "d8_sdk"
 
 [dependencies]
 d8_proto = { path = "../proto" }
 EOF
-cat > "$D8_DIR/monoid/sub/sdk/src/lib.pion" <<'EOF'
+wf > "$D8_DIR/monoid/sub/sdk/src/lib.pion" <<'EOF'
 import "d8_proto" as pr
 pub fn done(v : Int) -> pr::InvRes { pr::InvRes::Ok(v + 7) }
 pub fn fail(msg : String) -> pr::InvRes { pr::InvRes::Fail(msg) }
@@ -2357,7 +2358,7 @@ pub fn helper2(x : Int) -> Int { x * 3 + 2 }
 EOF
 for _a in app_a app_b app_c; do
   mkdir -p "$D8_DIR/monoid/sub/$_a/src"
-  cat > "$D8_DIR/monoid/sub/$_a/pion.toml" <<EOF
+  wf > "$D8_DIR/monoid/sub/$_a/pion.toml" <<EOF
 [package]
 name = "d8_${_a}"
 
@@ -2365,7 +2366,7 @@ name = "d8_${_a}"
 d8_proto = { path = "../proto" }
 d8_sdk = { path = "../sdk" }
 EOF
-  cat > "$D8_DIR/monoid/sub/$_a/src/lib.pion" <<EOF
+  wf > "$D8_DIR/monoid/sub/$_a/src/lib.pion" <<EOF
 import "d8_proto" as pr
 import "d8_sdk" as sdk
 

@@ -9,6 +9,7 @@
 #
 # Usage: sh tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh <pionc>
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -33,12 +34,12 @@ WS_A="$TMP_DIR/ws_pin"
 mkdir -p "$WS_A/base/src" "$WS_A/base/csrc" \
          "$WS_A/p1/src" "$WS_A/p2/src" "$WS_A/p3/src" "$WS_A/p4/src" "$WS_A/app/src"
 
-cat > "$WS_A/pion.toml" <<'EOF'
+wf > "$WS_A/pion.toml" <<'EOF'
 [workspace]
 members = ["base", "p1", "p2", "p3", "p4", "app"]
 EOF
 
-cat > "$WS_A/base/pion.toml" <<'EOF'
+wf > "$WS_A/base/pion.toml" <<'EOF'
 [package]
 name = "base"
 version = "0.1.0"
@@ -46,21 +47,21 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/base.c"]
 EOF
-cat > "$WS_A/base/csrc/base.c" <<'EOF'
+wf > "$WS_A/base/csrc/base.c" <<'EOF'
 #include <stdint.h>
 int64_t cas_pin_base_c(void) { return 7; }
 EOF
-cat > "$WS_A/base/src/lib.pion" <<'EOF'
+wf > "$WS_A/base/src/lib.pion" <<'EOF'
 extern "C" fn cas_pin_base_c() -> Int64
 pub fn base_val() -> Int64 { cas_pin_base_c() }
 EOF
-cat > "$WS_A/base/src/base_test.pion" <<'EOF'
+wf > "$WS_A/base/src/base_test.pion" <<'EOF'
 test "base_t1" { debug_assert(base_val() == 7L, "base_t1") }
 test "base_t2" { debug_assert(base_val() + 1L == 8L, "base_t2") }
 EOF
 
 for N in 1 2 3 4; do
-  cat > "$WS_A/p${N}/pion.toml" <<EOF
+  wf > "$WS_A/p${N}/pion.toml" <<EOF
 [package]
 name = "p${N}"
 version = "0.1.0"
@@ -68,17 +69,17 @@ version = "0.1.0"
 [dependencies]
 base = { path = "../base" }
 EOF
-  cat > "$WS_A/p${N}/src/lib.pion" <<EOF
+  wf > "$WS_A/p${N}/src/lib.pion" <<EOF
 import "base"
 pub fn val_${N}() -> Int64 { base::base_val() + ${N}L }
 EOF
-  cat > "$WS_A/p${N}/src/p${N}_test.pion" <<EOF
+  wf > "$WS_A/p${N}/src/p${N}_test.pion" <<EOF
 test "p${N}_t1" { debug_assert(val_${N}() == $((7 + N))L, "p${N}_t1") }
 test "p${N}_t2" { debug_assert(val_${N}() * 2L == $((2 * (7 + N)))L, "p${N}_t2") }
 EOF
 done
 
-cat > "$WS_A/app/pion.toml" <<'EOF'
+wf > "$WS_A/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -89,7 +90,7 @@ p2 = { path = "../p2" }
 p3 = { path = "../p3" }
 p4 = { path = "../p4" }
 EOF
-cat > "$WS_A/app/src/main.pion" <<'EOF'
+wf > "$WS_A/app/src/main.pion" <<'EOF'
 import "p1"
 import "p2"
 import "p3"
@@ -103,7 +104,7 @@ fn main(world : World) -> Unit {
   io_println(world, "pin_sum=" + total_val().to_string())
 }
 EOF
-cat > "$WS_A/app/src/app_test.pion" <<'EOF'
+wf > "$WS_A/app/src/app_test.pion" <<'EOF'
 test "app_sum" { debug_assert(total_val() == 38L, "app_sum") }
 EOF
 
@@ -152,21 +153,21 @@ echo "(A) PION_CACHE_MAX_KB=1 test --jobs 4 + build + post-run trim -> OK"
 WS_B="$TMP_DIR/ws_cstub"
 mkdir -p "$WS_B/pkg/src" "$WS_B/native/fetch" "$WS_B/ext_inc"
 
-cat > "$WS_B/native/win_compat.h" <<'EOF'
+wf > "$WS_B/native/win_compat.h" <<'EOF'
 #define COMPAT_VAL 100
 EOF
 
-cat > "$WS_B/ext_inc/sub.h" <<'EOF'
+wf > "$WS_B/ext_inc/sub.h" <<'EOF'
 #define SUB_VAL 000
 EOF
 
-cat > "$WS_B/ext_inc/ext.h" <<'EOF'
+wf > "$WS_B/ext_inc/ext.h" <<'EOF'
 #include "sub.h"
 #define EXT_VAL SUB_VAL
 EOF
 
 # Note: ZERO .h files exist in $WS_B/pkg or $WS_B/native/fetch!
-cat > "$WS_B/native/fetch/fetch.c" <<'EOF'
+wf > "$WS_B/native/fetch/fetch.c" <<'EOF'
 #include <stdint.h>
 #include "../win_compat.h"
 #include "ext.h"
@@ -176,7 +177,7 @@ int64_t fetch_combined_val(void) {
 }
 EOF
 
-cat > "$WS_B/pkg/pion.toml" <<'EOF'
+wf > "$WS_B/pkg/pion.toml" <<'EOF'
 [package]
 name = "fetch_pkg"
 version = "0.1.0"
@@ -186,7 +187,7 @@ c_sources = ["../native/fetch/fetch.c"]
 cc_flags = ["-I../ext_inc"]
 EOF
 
-cat > "$WS_B/pkg/src/main.pion" <<'EOF'
+wf > "$WS_B/pkg/src/main.pion" <<'EOF'
 extern "C" fn fetch_combined_val() -> Int64
 
 pub fn get_val() -> Int64 {
@@ -198,7 +199,7 @@ fn main(world : World) -> Unit {
 }
 EOF
 
-cat > "$WS_B/pkg/src/pkg_test.pion" <<'EOF'
+wf > "$WS_B/pkg/src/pkg_test.pion" <<'EOF'
 test "fetch_val_matches_env" {
   // Always assert positive; exact value is checked via build output AND a
   // dedicated test expectation updated in lockstep below.
@@ -226,7 +227,7 @@ grep -q "cstub=.*fetch\.c HIT key=" "$TMP_DIR/b_test1.trace" || fail "expected w
 
 # 3) Modify ../win_compat.h: 100 -> 200 with IDENTICAL byte length AND IDENTICAL mtime!
 cp -p "$WS_B/native/win_compat.h" "$TMP_DIR/win_compat.ref"
-cat > "$WS_B/native/win_compat.h" <<'EOF'
+wf > "$WS_B/native/win_compat.h" <<'EOF'
 #define COMPAT_VAL 200
 EOF
 touch -r "$TMP_DIR/win_compat.ref" "$WS_B/native/win_compat.h"
@@ -240,7 +241,7 @@ assert int(s1.st_mtime) == int(s2.st_mtime), f"mtime changed: {s1.st_mtime} vs {
 PYEOF
 
 # Test with `pionc test --jobs 2` first (uses drv_compile_ws_c_sources_parallel)
-cat > "$WS_B/pkg/src/pkg_test.pion" <<'EOF'
+wf > "$WS_B/pkg/src/pkg_test.pion" <<'EOF'
 test "fetch_val_200" {
   debug_assert(get_val() == 200L, "expected 200 after ../win_compat.h edit")
 }
@@ -256,14 +257,14 @@ PYEOF
 # Also verify `pionc build` picks up 200 (now HIT from test's published cstub, or fresh MISS in separate CAS)
 CAS_B_BUILD="$TMP_DIR/cas_b_build"
 mkdir -p "$CAS_B_BUILD"
-cat > "$WS_B/native/win_compat.h" <<'EOF'
+wf > "$WS_B/native/win_compat.h" <<'EOF'
 #define COMPAT_VAL 100
 EOF
 touch -r "$TMP_DIR/win_compat.ref" "$WS_B/native/win_compat.h"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_B_BUILD" "$PIONC" build -o "$TMP_DIR/b_bin_b1" "$WS_B/pkg" 2>/dev/null
 [ "$("$TMP_DIR/b_bin_b1")" = "100" ] || fail "expected 100 in CAS_B_BUILD"
 
-cat > "$WS_B/native/win_compat.h" <<'EOF'
+wf > "$WS_B/native/win_compat.h" <<'EOF'
 #define COMPAT_VAL 200
 EOF
 touch -r "$TMP_DIR/win_compat.ref" "$WS_B/native/win_compat.h"
@@ -273,7 +274,7 @@ grep -q "cstub=.*fetch\.c MISS key=" "$TMP_DIR/b_build3.trace" || fail "expected
 
 # 4) Modify transitive header ext_inc/sub.h: 000 -> 100 (total 200+100=300), SAME byte length & SAME mtime!
 cp -p "$WS_B/ext_inc/sub.h" "$TMP_DIR/sub.ref"
-cat > "$WS_B/ext_inc/sub.h" <<'EOF'
+wf > "$WS_B/ext_inc/sub.h" <<'EOF'
 #define SUB_VAL 100
 EOF
 touch -r "$TMP_DIR/sub.ref" "$WS_B/ext_inc/sub.h"
@@ -282,7 +283,7 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_B_BUILD" "$PIONC" build -o "$TMP_DIR/b_bin
 grep -q "cstub=.*fetch\.c MISS key=" "$TMP_DIR/b_build4.trace" || fail "expected build cstub MISS after transitive sub.h edit"
 [ "$("$TMP_DIR/b_bin_b3")" = "300" ] || fail "expected 300 on build after transitive sub.h edit"
 
-cat > "$WS_B/pkg/src/pkg_test.pion" <<'EOF'
+wf > "$WS_B/pkg/src/pkg_test.pion" <<'EOF'
 test "fetch_val_300" {
   debug_assert(get_val() == 300L, "expected 300 after transitive sub.h edit")
 }
@@ -298,7 +299,7 @@ PYEOF
 # 5) Compiler --version change invalidates cstub CAS key even when compiler path is identical!
 REAL_CC_ABS="$(command -v "${CC:-cc}")"
 MOCK_CC="$TMP_DIR/mock_cc.sh"
-cat > "$MOCK_CC" <<'EOF'
+wf > "$MOCK_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   echo "mockcc ${MOCK_CC_VER:-1.0}"
@@ -331,19 +332,19 @@ echo "(B) cstub Direct Mode (../, -I, transitive same-size/same-mtime, --version
 WS_C="$TMP_DIR/ws_mtime"
 mkdir -p "$WS_C/dep/src" "$WS_C/dep/csrc" "$WS_C/app/src"
 
-cat > "$WS_C/ext_obj.c" <<'EOF'
+wf > "$WS_C/ext_obj.c" <<'EOF'
 #include <stdint.h>
 int64_t mtime_ext_lib_val(void) { return 42; }
 EOF
 "${CC:-cc}" -c "$WS_C/ext_obj.c" -o "$WS_C/ext_obj.o"
 ar rcs "$WS_C/app/libext_mtime.a" "$WS_C/ext_obj.o"
 
-cat > "$WS_C/pion.toml" <<'EOF'
+wf > "$WS_C/pion.toml" <<'EOF'
 [workspace]
 members = ["dep", "app"]
 EOF
 
-cat > "$WS_C/dep/pion.toml" <<'EOF'
+wf > "$WS_C/dep/pion.toml" <<'EOF'
 [package]
 name = "dep"
 version = "0.1.0"
@@ -351,23 +352,23 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/dep.c"]
 EOF
-cat > "$WS_C/dep/csrc/dep.h" <<'EOF'
+wf > "$WS_C/dep/csrc/dep.h" <<'EOF'
 #define DEP_C_VAL 15
 EOF
-cat > "$WS_C/dep/csrc/dep.c" <<'EOF'
+wf > "$WS_C/dep/csrc/dep.c" <<'EOF'
 #include <stdint.h>
 #include "dep.h"
 int64_t mtime_dep_c_val(void) { return DEP_C_VAL; }
 EOF
-cat > "$WS_C/dep/src/lib.pion" <<'EOF'
+wf > "$WS_C/dep/src/lib.pion" <<'EOF'
 extern "C" fn mtime_dep_c_val() -> Int64
 pub fn dep_val() -> Int64 { mtime_dep_c_val() }
 EOF
-cat > "$WS_C/dep/src/dep_test.pion" <<'EOF'
+wf > "$WS_C/dep/src/dep_test.pion" <<'EOF'
 test "dep_mtime_ok" { debug_assert(dep_val() == 15L, "dep_mtime_ok") }
 EOF
 
-cat > "$WS_C/app/pion.toml" <<'EOF'
+wf > "$WS_C/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -378,7 +379,7 @@ dep = { path = "../dep" }
 [link]
 objects = ["libext_mtime.a"]
 EOF
-cat > "$WS_C/app/src/main.pion" <<'EOF'
+wf > "$WS_C/app/src/main.pion" <<'EOF'
 import "dep"
 extern "C" fn mtime_ext_lib_val() -> Int64
 
@@ -388,7 +389,7 @@ fn main(world : World) -> Unit {
   io_println(world, "mtime_sum=" + combined().to_string())
 }
 EOF
-cat > "$WS_C/app/src/app_test.pion" <<'EOF'
+wf > "$WS_C/app/src/app_test.pion" <<'EOF'
 test "app_mtime_ok" { debug_assert(combined() == 57L, "app_mtime_ok") }
 EOF
 
@@ -531,15 +532,15 @@ echo "(D) cross-process kernel-locked CAS pin + cache prune + real concurrent pi
 # ============================================================================
 WS_E="$TMP_DIR/ws_wasm_pin"
 mkdir -p "$WS_E/lib_w/src" "$WS_E/app_w/src"
-cat > "$WS_E/lib_w/pion.toml" <<'EOF'
+wf > "$WS_E/lib_w/pion.toml" <<'EOF'
 [package]
 name = "lib_w"
 version = "0.1.0"
 EOF
-cat > "$WS_E/lib_w/src/lib.pion" <<'EOF'
+wf > "$WS_E/lib_w/src/lib.pion" <<'EOF'
 pub fn answer() -> Int { 42 }
 EOF
-cat > "$WS_E/app_w/pion.toml" <<'EOF'
+wf > "$WS_E/app_w/pion.toml" <<'EOF'
 [package]
 name = "app_w"
 version = "0.1.0"
@@ -547,7 +548,7 @@ version = "0.1.0"
 [dependencies]
 lib_w = { path = "../lib_w" }
 EOF
-cat > "$WS_E/app_w/src/main.pion" <<'EOF'
+wf > "$WS_E/app_w/src/main.pion" <<'EOF'
 import "lib_w"
 fn main(world : World) -> Unit {
   io_println(world, "wasm_pin=" + lib_w::answer().to_string())
@@ -582,7 +583,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 2 and d["failed"] == 0, d
 PYEOF
-cat > "$WS_C/ext_obj.c" <<'EOF'
+wf > "$WS_C/ext_obj.c" <<'EOF'
 #include <stdint.h>
 int64_t mtime_ext_lib_val(void) { return 99; }
 EOF
@@ -620,15 +621,15 @@ echo "(F) external .a content edit with identical size & st_mtime_ns (untouched 
 # G1: -I search-order shadowing
 WS_G="$TMP_DIR/ws_shadow"
 mkdir -p "$WS_G/pkg/src" "$WS_G/inc_first" "$WS_G/inc_second"
-cat > "$WS_G/inc_second/val.h" <<'EOF'
+wf > "$WS_G/inc_second/val.h" <<'EOF'
 #define SHADOW_VAL 10
 EOF
-cat > "$WS_G/pkg/stub.c" <<'EOF'
+wf > "$WS_G/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "val.h"
 int64_t shadow_val(void) { return SHADOW_VAL; }
 EOF
-cat > "$WS_G/pkg/pion.toml" <<'EOF'
+wf > "$WS_G/pkg/pion.toml" <<'EOF'
 [package]
 name = "shadow_pkg"
 version = "0.1.0"
@@ -637,7 +638,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I../inc_first", "-I../inc_second"]
 EOF
-cat > "$WS_G/pkg/src/main.pion" <<'EOF'
+wf > "$WS_G/pkg/src/main.pion" <<'EOF'
 extern "C" fn shadow_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, shadow_val().to_string()) }
 EOF
@@ -646,7 +647,7 @@ mkdir -p "$CAS_G"
 PION_CACHE_DIR="$CAS_G" "$PIONC" build -o "$TMP_DIR/g1_bin1" "$WS_G/pkg"
 [ "$("$TMP_DIR/g1_bin1")" = "10" ] || fail "Scenario G1 cold expected 10"
 # Add shadowing header in higher-priority -I../inc_first
-cat > "$WS_G/inc_first/val.h" <<'EOF'
+wf > "$WS_G/inc_first/val.h" <<'EOF'
 #define SHADOW_VAL 99
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_G" "$PIONC" build -o "$TMP_DIR/g1_bin2" "$WS_G/pkg" 2>"$TMP_DIR/g1_shadow.trace"
@@ -656,15 +657,15 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/g1_shadow.trace" || fail "Scenario
 # G2: UTF-8 Chinese directory & header path
 WS_U8="$TMP_DIR/中文目录"
 mkdir -p "$WS_U8/pkg/src" "$WS_U8/头文件"
-cat > "$WS_U8/头文件/配置.h" <<'EOF'
+wf > "$WS_U8/头文件/配置.h" <<'EOF'
 #define U8_VAL 101
 EOF
-cat > "$WS_U8/pkg/stub.c" <<'EOF'
+wf > "$WS_U8/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "配置.h"
 int64_t u8_val(void) { return U8_VAL; }
 EOF
-cat > "$WS_U8/pkg/pion.toml" <<'EOF'
+wf > "$WS_U8/pkg/pion.toml" <<'EOF'
 [package]
 name = "u8_pkg"
 version = "0.1.0"
@@ -673,7 +674,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I../头文件"]
 EOF
-cat > "$WS_U8/pkg/src/main.pion" <<'EOF'
+wf > "$WS_U8/pkg/src/main.pion" <<'EOF'
 extern "C" fn u8_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, u8_val().to_string()) }
 EOF
@@ -684,7 +685,7 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_U8" "$PIONC" build -o "$TMP_DIR/u8_bin1" "
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_U8" "$PIONC" build -o "$TMP_DIR/u8_bin2" "$WS_U8/pkg" 2>"$TMP_DIR/u8_2.trace"
 grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/u8_2.trace" || fail "Scenario G2 expected warm HIT on UTF-8 path"
 cp -p "$WS_U8/头文件/配置.h" "$TMP_DIR/u8.ref"
-cat > "$WS_U8/头文件/配置.h" <<'EOF'
+wf > "$WS_U8/头文件/配置.h" <<'EOF'
 #define U8_VAL 202
 EOF
 touch -r "$TMP_DIR/u8.ref" "$WS_U8/头文件/配置.h"
@@ -695,15 +696,15 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/u8_3.trace" || fail "Scenario G2 e
 # G3: Racy compile-time header edit must NOT poison .deps manifest permanently
 WS_RACY="$TMP_DIR/ws_racy"
 mkdir -p "$WS_RACY/pkg/src"
-cat > "$WS_RACY/pkg/racy.h" <<'EOF'
+wf > "$WS_RACY/pkg/racy.h" <<'EOF'
 #define RACY_VAL 10
 EOF
-cat > "$WS_RACY/pkg/stub.c" <<'EOF'
+wf > "$WS_RACY/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "racy.h"
 int64_t racy_val(void) { return RACY_VAL; }
 EOF
-cat > "$WS_RACY/pkg/pion.toml" <<'EOF'
+wf > "$WS_RACY/pkg/pion.toml" <<'EOF'
 [package]
 name = "racy_pkg"
 version = "0.1.0"
@@ -711,13 +712,13 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-cat > "$WS_RACY/pkg/src/main.pion" <<'EOF'
+wf > "$WS_RACY/pkg/src/main.pion" <<'EOF'
 extern "C" fn racy_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, racy_val().to_string()) }
 EOF
 
 RACY_CC="$TMP_DIR/racy_cc.sh"
-cat > "$RACY_CC" <<'EOF'
+wf > "$RACY_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   exec "${REAL_CC_BIN}" --version
@@ -756,15 +757,15 @@ echo "(G) -I shadowing + UTF-8 Chinese path + racy compile-time edit self-heal -
 # ============================================================================
 WS_H="$TMP_DIR/ws_nested_shadow"
 mkdir -p "$WS_H/pkg/src" "$WS_H/inc/sub"
-cat > "$WS_H/inc/sub/nested.h" <<'EOF'
+wf > "$WS_H/inc/sub/nested.h" <<'EOF'
 #define NESTED_VAL 11
 EOF
-cat > "$WS_H/pkg/stub.c" <<'EOF'
+wf > "$WS_H/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "nested.h"
 int64_t nested_val(void) { return NESTED_VAL; }
 EOF
-cat > "$WS_H/pkg/pion.toml" <<'EOF'
+wf > "$WS_H/pkg/pion.toml" <<'EOF'
 [package]
 name = "nested_shadow_pkg"
 version = "0.1.0"
@@ -773,7 +774,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I../inc", "-I../inc/sub"]
 EOF
-cat > "$WS_H/pkg/src/main.pion" <<'EOF'
+wf > "$WS_H/pkg/src/main.pion" <<'EOF'
 extern "C" fn nested_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, nested_val().to_string()) }
 EOF
@@ -782,7 +783,7 @@ mkdir -p "$CAS_H"
 PION_CACHE_DIR="$CAS_H" "$PIONC" build -o "$TMP_DIR/h_bin1" "$WS_H/pkg"
 [ "$("$TMP_DIR/h_bin1")" = "11" ] || fail "Scenario H cold expected 11"
 # Introduce shadowing header at higher-priority parent `-I../inc/nested.h`
-cat > "$WS_H/inc/nested.h" <<'EOF'
+wf > "$WS_H/inc/nested.h" <<'EOF'
 #define NESTED_VAL 88
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_H" "$PIONC" build -o "$TMP_DIR/h_bin2" "$WS_H/pkg" 2>"$TMP_DIR/h_shadow.trace"
@@ -795,19 +796,19 @@ echo "(H) nested -I dir -I dir/sub header shadowing -> OK"
 # ============================================================================
 WS_I="$TMP_DIR/ws_sym_hdr"
 mkdir -p "$WS_I/pkg/src" "$WS_I/inc" "$WS_I/vers"
-cat > "$WS_I/vers/v1.h" <<'EOF'
+wf > "$WS_I/vers/v1.h" <<'EOF'
 #define SYM_VAL 31
 EOF
-cat > "$WS_I/vers/v2.h" <<'EOF'
+wf > "$WS_I/vers/v2.h" <<'EOF'
 #define SYM_VAL 62
 EOF
 ln -s "$WS_I/vers/v1.h" "$WS_I/inc/h.h"
-cat > "$WS_I/pkg/stub.c" <<'EOF'
+wf > "$WS_I/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "h.h"
 int64_t sym_val(void) { return SYM_VAL; }
 EOF
-cat > "$WS_I/pkg/pion.toml" <<'EOF'
+wf > "$WS_I/pkg/pion.toml" <<'EOF'
 [package]
 name = "sym_hdr_pkg"
 version = "0.1.0"
@@ -816,7 +817,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I../inc"]
 EOF
-cat > "$WS_I/pkg/src/main.pion" <<'EOF'
+wf > "$WS_I/pkg/src/main.pion" <<'EOF'
 extern "C" fn sym_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, sym_val().to_string()) }
 EOF
@@ -836,16 +837,16 @@ echo "(I) header symlink retargeting (v1.h intact) -> OK"
 # ============================================================================
 WS_J="$TMP_DIR/ws_racy_rename"
 mkdir -p "$WS_J/pkg/src"
-cat > "$WS_J/pkg/hdr.h" <<'EOF'
+wf > "$WS_J/pkg/hdr.h" <<'EOF'
 #define RENAME_VAL 100
 EOF
 touch -t 202001010000 "$WS_J/pkg/hdr.h"
-cat > "$WS_J/pkg/stub.c" <<'EOF'
+wf > "$WS_J/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "hdr.h"
 int64_t rename_val(void) { return RENAME_VAL; }
 EOF
-cat > "$WS_J/pkg/pion.toml" <<'EOF'
+wf > "$WS_J/pkg/pion.toml" <<'EOF'
 [package]
 name = "racy_rename_pkg"
 version = "0.1.0"
@@ -853,13 +854,13 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-cat > "$WS_J/pkg/src/main.pion" <<'EOF'
+wf > "$WS_J/pkg/src/main.pion" <<'EOF'
 extern "C" fn rename_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, rename_val().to_string()) }
 EOF
 
 RACY_RENAME_CC="$TMP_DIR/racy_rename_cc.sh"
-cat > "$RACY_RENAME_CC" <<'EOF'
+wf > "$RACY_RENAME_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   exec "${REAL_CC_BIN}" --version
@@ -899,18 +900,18 @@ echo "(J) preserved-mtime atomic header rename during compile -> ctime/dir guard
 # K1: Transitive header `a/a.h` includes `"b.h"` hitting `inc/b.h`; adding `a/b.h` shadows it
 WS_K1="$TMP_DIR/ws_k1"
 mkdir -p "$WS_K1/pkg/src" "$WS_K1/a" "$WS_K1/inc"
-cat > "$WS_K1/inc/b.h" <<'EOF'
+wf > "$WS_K1/inc/b.h" <<'EOF'
 #define K1_VAL 17
 EOF
-cat > "$WS_K1/a/a.h" <<'EOF'
+wf > "$WS_K1/a/a.h" <<'EOF'
 #include "b.h"
 EOF
-cat > "$WS_K1/pkg/stub.c" <<'EOF'
+wf > "$WS_K1/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "../a/a.h"
 int64_t k1_val(void) { return K1_VAL; }
 EOF
-cat > "$WS_K1/pkg/pion.toml" <<'EOF'
+wf > "$WS_K1/pkg/pion.toml" <<'EOF'
 [package]
 name = "k1_pkg"
 version = "0.1.0"
@@ -919,7 +920,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I../inc"]
 EOF
-cat > "$WS_K1/pkg/src/main.pion" <<'EOF'
+wf > "$WS_K1/pkg/src/main.pion" <<'EOF'
 extern "C" fn k1_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, k1_val().to_string()) }
 EOF
@@ -943,7 +944,7 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_K1" "$PIONC" build -o "$TMP_DIR/k2_bin" "$
 grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/k2.trace" || fail "Scenario K2 expected MISS on truncated .deps manifest"
 [ "$("$TMP_DIR/k2_bin")" = "17" ] || fail "Scenario K2 expected 17 after self-heal"
 # Now introduce sibling `a/b.h` shadowing `inc/b.h` for `a/a.h`
-cat > "$WS_K1/a/b.h" <<'EOF'
+wf > "$WS_K1/a/b.h" <<'EOF'
 #define K1_VAL 71
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_K1" "$PIONC" build -o "$TMP_DIR/k1_bin2" "$WS_K1/pkg" 2>"$TMP_DIR/k1.trace"
@@ -953,19 +954,19 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/k1.trace" || fail "Scenario K1 exp
 # K3: Header reached via symlinked directory + `..` (`sym_dir -> d1/sub`, `sym_dir/../target.h`)
 WS_K3="$TMP_DIR/ws_k3"
 mkdir -p "$WS_K3/pkg/src" "$WS_K3/d1/sub" "$WS_K3/d2/sub"
-cat > "$WS_K3/d1/target.h" <<'EOF'
+wf > "$WS_K3/d1/target.h" <<'EOF'
 #define K3_VAL 101
 EOF
-cat > "$WS_K3/d2/target.h" <<'EOF'
+wf > "$WS_K3/d2/target.h" <<'EOF'
 #define K3_VAL 202
 EOF
 ln -s "$WS_K3/d1/sub" "$WS_K3/pkg/sym_dir"
-cat > "$WS_K3/pkg/stub.c" <<'EOF'
+wf > "$WS_K3/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "sym_dir/../target.h"
 int64_t k3_val(void) { return K3_VAL; }
 EOF
-cat > "$WS_K3/pkg/pion.toml" <<'EOF'
+wf > "$WS_K3/pkg/pion.toml" <<'EOF'
 [package]
 name = "k3_pkg"
 version = "0.1.0"
@@ -973,7 +974,7 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-cat > "$WS_K3/pkg/src/main.pion" <<'EOF'
+wf > "$WS_K3/pkg/src/main.pion" <<'EOF'
 extern "C" fn k3_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, k3_val().to_string()) }
 EOF
@@ -996,19 +997,19 @@ echo "(K) transitive parent shadowing + truncated v3 .deps + symlink-dir/.. reta
 # L1 (Opus R4): Two non-/usr dirs with same-named header both included via #include_next
 WS_L1="$TMP_DIR/ws_l1"
 mkdir -p "$WS_L1/pkg/src" "$WS_L1/inc_a" "$WS_L1/inc_b"
-cat > "$WS_L1/inc_b/dual.h" <<'EOF'
+wf > "$WS_L1/inc_b/dual.h" <<'EOF'
 #define DUAL_B 30
 EOF
-cat > "$WS_L1/inc_a/dual.h" <<'EOF'
+wf > "$WS_L1/inc_a/dual.h" <<'EOF'
 #include_next "dual.h"
 #define DUAL_A (DUAL_B + 12)
 EOF
-cat > "$WS_L1/pkg/stub.c" <<'EOF'
+wf > "$WS_L1/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "dual.h"
 int64_t l1_val(void) { return DUAL_A; }
 EOF
-cat > "$WS_L1/pkg/pion.toml" <<'EOF'
+wf > "$WS_L1/pkg/pion.toml" <<'EOF'
 [package]
 name = "l1_pkg"
 version = "0.1.0"
@@ -1017,7 +1018,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I../inc_a", "-I../inc_b"]
 EOF
-cat > "$WS_L1/pkg/src/main.pion" <<'EOF'
+wf > "$WS_L1/pkg/src/main.pion" <<'EOF'
 extern "C" fn l1_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, l1_val().to_string()) }
 EOF
@@ -1032,18 +1033,18 @@ grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/l1_hot.trace" || fail "Scenario L1 
 # L2 (Astra #3): Nested project header quotes external/system header, then sibling added
 WS_L2="$TMP_DIR/ws_l2"
 mkdir -p "$WS_L2/pkg/src" "$WS_L2/sub" "$WS_L2/ext_sdk/include"
-cat > "$WS_L2/ext_sdk/include/ext_sys.h" <<'EOF'
+wf > "$WS_L2/ext_sdk/include/ext_sys.h" <<'EOF'
 #define EXT_SYS_VAL 50
 EOF
-cat > "$WS_L2/sub/a.h" <<'EOF'
+wf > "$WS_L2/sub/a.h" <<'EOF'
 #include "ext_sys.h"
 EOF
-cat > "$WS_L2/pkg/stub.c" <<'EOF'
+wf > "$WS_L2/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "../sub/a.h"
 int64_t l2_val(void) { return EXT_SYS_VAL; }
 EOF
-cat > "$WS_L2/pkg/pion.toml" <<EOF
+wf > "$WS_L2/pkg/pion.toml" <<EOF
 [package]
 name = "l2_pkg"
 version = "0.1.0"
@@ -1052,7 +1053,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-isystem", "$WS_L2/ext_sdk/include"]
 EOF
-cat > "$WS_L2/pkg/src/main.pion" <<'EOF'
+wf > "$WS_L2/pkg/src/main.pion" <<'EOF'
 extern "C" fn l2_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, l2_val().to_string()) }
 EOF
@@ -1063,7 +1064,7 @@ PION_CACHE_DIR="$CAS_L2" "$PIONC" build -o "$TMP_DIR/l2_bin1" "$WS_L2/pkg"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_L2" "$PIONC" build -o "$TMP_DIR/l2_bin2" "$WS_L2/pkg" 2>"$TMP_DIR/l2_hot.trace"
 grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/l2_hot.trace" || fail "Scenario L2 expected warm HIT before shadowing"
 # Now add sibling `sub/ext_sys.h` shadowing the -isystem header for `sub/a.h`
-cat > "$WS_L2/sub/ext_sys.h" <<'EOF'
+wf > "$WS_L2/sub/ext_sys.h" <<'EOF'
 #define EXT_SYS_VAL 95
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_L2" "$PIONC" build -o "$TMP_DIR/l2_bin3" "$WS_L2/pkg" 2>"$TMP_DIR/l2_miss.trace"
@@ -1073,20 +1074,20 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/l2_miss.trace" || fail "Scenario L
 # L3 (Astra #2): Intermediate directory symlink swap during compile with preserved old mtime
 WS_L3="$TMP_DIR/ws_l3"
 mkdir -p "$WS_L3/pkg/src" "$WS_L3/dir_v1" "$WS_L3/dir_v2"
-cat > "$WS_L3/dir_v1/hdr.h" <<'EOF'
+wf > "$WS_L3/dir_v1/hdr.h" <<'EOF'
 #define L3_VAL 111
 EOF
-cat > "$WS_L3/dir_v2/hdr.h" <<'EOF'
+wf > "$WS_L3/dir_v2/hdr.h" <<'EOF'
 #define L3_VAL 222
 EOF
 touch -t 202001010000 "$WS_L3/dir_v1/hdr.h" "$WS_L3/dir_v2/hdr.h" "$WS_L3/dir_v1" "$WS_L3/dir_v2"
 ln -s "$WS_L3/dir_v1" "$WS_L3/pkg/inc_link"
-cat > "$WS_L3/pkg/stub.c" <<'EOF'
+wf > "$WS_L3/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "inc_link/hdr.h"
 int64_t l3_val(void) { return L3_VAL; }
 EOF
-cat > "$WS_L3/pkg/pion.toml" <<'EOF'
+wf > "$WS_L3/pkg/pion.toml" <<'EOF'
 [package]
 name = "l3_pkg"
 version = "0.1.0"
@@ -1094,13 +1095,13 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-cat > "$WS_L3/pkg/src/main.pion" <<'EOF'
+wf > "$WS_L3/pkg/src/main.pion" <<'EOF'
 extern "C" fn l3_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, l3_val().to_string()) }
 EOF
 
 RACY_SYMLINK_CC="$TMP_DIR/racy_symlink_cc.sh"
-cat > "$RACY_SYMLINK_CC" <<'EOF'
+wf > "$RACY_SYMLINK_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   exec "${REAL_CC_BIN}" --version
@@ -1136,7 +1137,7 @@ echo "(L) dual-header #include_next HIT + external sibling shadow + intermediate
 #   -isystem SDK -I gen compiler search order, and 2-hop symlink chain swap
 # ============================================================================
 # M1: Single-file library (no fn main) without -o under PION_CACHE_MAX_KB=1 -> .o survives
-cat > "$TMP_DIR/nomain_lib.pion" <<'EOF'
+wf > "$TMP_DIR/nomain_lib.pion" <<'EOF'
 pub fn add_one(x : Int) -> Int { x + 1 }
 EOF
 CAS_M1="$TMP_DIR/cas_m1"
@@ -1148,15 +1149,15 @@ M1_OBJ="$(ls "$CAS_M1/obj/"*.o 2>/dev/null | head -n 1 || true)"
 # M2: `-isystem SDK -I gen` (flag order puts -isystem first, but compiler searches -I first!)
 WS_M2="$TMP_DIR/ws_m2"
 mkdir -p "$WS_M2/pkg/src" "$WS_M2/sdk" "$WS_M2/gen"
-cat > "$WS_M2/sdk/cfg.h" <<'EOF'
+wf > "$WS_M2/sdk/cfg.h" <<'EOF'
 #define M2_VAL 10
 EOF
-cat > "$WS_M2/pkg/stub.c" <<'EOF'
+wf > "$WS_M2/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "cfg.h"
 int64_t m2_val(void) { return M2_VAL; }
 EOF
-cat > "$WS_M2/pkg/pion.toml" <<EOF
+wf > "$WS_M2/pkg/pion.toml" <<EOF
 [package]
 name = "m2_pkg"
 version = "0.1.0"
@@ -1165,7 +1166,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-isystem", "$WS_M2/sdk", "-I../gen"]
 EOF
-cat > "$WS_M2/pkg/src/main.pion" <<'EOF'
+wf > "$WS_M2/pkg/src/main.pion" <<'EOF'
 extern "C" fn m2_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, m2_val().to_string()) }
 EOF
@@ -1174,7 +1175,7 @@ mkdir -p "$CAS_M2"
 PION_CACHE_DIR="$CAS_M2" "$PIONC" build -o "$TMP_DIR/m2_bin1" "$WS_M2/pkg"
 [ "$("$TMP_DIR/m2_bin1")" = "10" ] || fail "Scenario M2 cold expected 10"
 # Add gen/cfg.h which outranks -isystem sdk despite appearing later on argv!
-cat > "$WS_M2/gen/cfg.h" <<'EOF'
+wf > "$WS_M2/gen/cfg.h" <<'EOF'
 #define M2_VAL 77
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_M2" "$PIONC" build -o "$TMP_DIR/m2_bin2" "$WS_M2/pkg" 2>"$TMP_DIR/m2.trace"
@@ -1184,21 +1185,21 @@ grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/m2.trace" || fail "Scenario M2 exp
 # M3: 2-hop directory symlink chain (`proj_link -> sdk_sel -> dir_v1`), swap mid-hop `sdk_sel -> dir_v2`
 WS_M3="$TMP_DIR/ws_m3"
 mkdir -p "$WS_M3/pkg/src" "$WS_M3/dir_v1" "$WS_M3/dir_v2"
-cat > "$WS_M3/dir_v1/hdr.h" <<'EOF'
+wf > "$WS_M3/dir_v1/hdr.h" <<'EOF'
 #define M3_VAL 123
 EOF
-cat > "$WS_M3/dir_v2/hdr.h" <<'EOF'
+wf > "$WS_M3/dir_v2/hdr.h" <<'EOF'
 #define M3_VAL 456
 EOF
 touch -t 202001010000 "$WS_M3/dir_v1/hdr.h" "$WS_M3/dir_v2/hdr.h" "$WS_M3/dir_v1" "$WS_M3/dir_v2"
 ln -s "$WS_M3/dir_v1" "$WS_M3/sdk_sel"
 ln -s "$WS_M3/sdk_sel" "$WS_M3/pkg/proj_link"
-cat > "$WS_M3/pkg/stub.c" <<'EOF'
+wf > "$WS_M3/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include "proj_link/hdr.h"
 int64_t m3_val(void) { return M3_VAL; }
 EOF
-cat > "$WS_M3/pkg/pion.toml" <<'EOF'
+wf > "$WS_M3/pkg/pion.toml" <<'EOF'
 [package]
 name = "m3_pkg"
 version = "0.1.0"
@@ -1206,7 +1207,7 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-cat > "$WS_M3/pkg/src/main.pion" <<'EOF'
+wf > "$WS_M3/pkg/src/main.pion" <<'EOF'
 extern "C" fn m3_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, m3_val().to_string()) }
 EOF
@@ -1227,11 +1228,11 @@ echo "(M) single-file no-main .o + -isystem/-I order + 2-hop symlink swap -> OK"
 CUSTOM_TMP="$TMP_DIR/custom_tmpdir"
 WS_M4="$CUSTOM_TMP/ws_m4"
 mkdir -p "$WS_M4/pkg/src"
-cat > "$WS_M4/pkg/stub.c" <<'EOF'
+wf > "$WS_M4/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 int64_t m4_val(void) { return 88; }
 EOF
-cat > "$WS_M4/pkg/pion.toml" <<'EOF'
+wf > "$WS_M4/pkg/pion.toml" <<'EOF'
 [package]
 name = "m4_pkg"
 version = "0.1.0"
@@ -1239,12 +1240,12 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-cat > "$WS_M4/pkg/src/main.pion" <<'EOF'
+wf > "$WS_M4/pkg/src/main.pion" <<'EOF'
 extern "C" fn m4_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, m4_val().to_string()) }
 EOF
 SIBLING_TMP_CC="$TMP_DIR/sibling_tmp_cc.sh"
-cat > "$SIBLING_TMP_CC" <<'EOF'
+wf > "$SIBLING_TMP_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   exec "${REAL_CC_BIN}" --version
@@ -1306,15 +1307,15 @@ echo "(M5) PION_RT_LIB in \$CAS/obj -> cold publish + 100% warm HIT + 0 obj/ blo
 # ============================================================================
 WS_N1="$TMP_DIR/ws_n1"
 mkdir -p "$WS_N1/app/src"
-cat > "$WS_N1/app/stub.h" <<'EOF'
+wf > "$WS_N1/app/stub.h" <<'EOF'
 #define N1_VAL 11
 EOF
-cat > "$WS_N1/app/stub.c" <<'EOF'
+wf > "$WS_N1/app/stub.c" <<'EOF'
 #include <stdint.h>
 #include "stub.h"
 int64_t n1_stub_val(void) { return N1_VAL; }
 EOF
-cat > "$WS_N1/app/pion.toml" <<'EOF'
+wf > "$WS_N1/app/pion.toml" <<'EOF'
 [package]
 name = "n1_app"
 version = "0.1.0"
@@ -1322,7 +1323,7 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-cat > "$WS_N1/app/src/main.pion" <<'EOF'
+wf > "$WS_N1/app/src/main.pion" <<'EOF'
 extern "C" fn n1_stub_val() -> Int64
 fn main(world : World) -> Unit {
   io_println(world, "n1=" + n1_stub_val().to_string())
@@ -1330,7 +1331,7 @@ fn main(world : World) -> Unit {
 EOF
 
 N1_CC="$TMP_DIR/n1_cc.sh"
-cat > "$N1_CC" <<'EOF'
+wf > "$N1_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   echo "n1_mockcc ${N1_CC_VER:-1.0}"
@@ -1343,10 +1344,10 @@ chmod +x "$N1_CC"
 
 # Prepare a copy of libpionrt.a with an extra marker object so we can swap its
 # content with identical size & mtime to test rt_lib SHA-256 invalidation.
-cat > "$TMP_DIR/n1_rt_m1.c" <<'EOF'
+wf > "$TMP_DIR/n1_rt_m1.c" <<'EOF'
 const char n1_rt_marker_sym[] = "RT_MARK_V1";
 EOF
-cat > "$TMP_DIR/n1_rt_m2.c" <<'EOF'
+wf > "$TMP_DIR/n1_rt_m2.c" <<'EOF'
 const char n1_rt_marker_sym[] = "RT_MARK_V2";
 EOF
 "${REAL_CC_ABS}" -c "$TMP_DIR/n1_rt_m1.c" -o "$TMP_DIR/n1_rt_m1.o"
@@ -1389,7 +1390,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
 fi
 
 # 3) Source edit -> MISS
-cat > "$WS_N1/app/src/main.pion" <<'EOF'
+wf > "$WS_N1/app/src/main.pion" <<'EOF'
 extern "C" fn n1_stub_val() -> Int64
 fn main(world : World) -> Unit {
   io_println(world, "n1_src=" + n1_stub_val().to_string())
@@ -1404,7 +1405,7 @@ grep -q "\[cas\] bin=n1_app MISS key=" "$TMP_DIR/n1_3.trace" || \
 [ "$("$TMP_DIR/n1_out3")" = "n1_src=11" ] || fail "Scenario N1 src edit output mismatch"
 
 # 4) Header edit -> MISS
-cat > "$WS_N1/app/stub.h" <<'EOF'
+wf > "$WS_N1/app/stub.h" <<'EOF'
 #define N1_VAL 22
 EOF
 : > "$N1_CC_LOG"
@@ -1439,14 +1440,14 @@ grep -q "\[cas\] bin=n1_app MISS key=" "$TMP_DIR/n1_6.trace" || \
 # 7) Package with `search_paths` (-L) falls back to direct link (never false-hits nativebin:)
 WS_N1L="$TMP_DIR/ws_n1_libpath"
 mkdir -p "$WS_N1L/app/src" "$WS_N1L/app/extlib"
-cat > "$WS_N1L/ext.c" <<'EOF'
+wf > "$WS_N1L/ext.c" <<'EOF'
 #include <stdint.h>
 int64_t n1_ext_val(void) { return 100; }
 EOF
 "${REAL_CC_ABS}" -c "$WS_N1L/ext.c" -o "$WS_N1L/ext.o"
 ar rcs "$WS_N1L/app/extlib/libn1ext.a" "$WS_N1L/ext.o"
 cp -p "$WS_N1L/app/extlib/libn1ext.a" "$TMP_DIR/libn1ext.ref"
-cat > "$WS_N1L/app/pion.toml" <<'EOF'
+wf > "$WS_N1L/app/pion.toml" <<'EOF'
 [package]
 name = "n1_libpath_app"
 version = "0.1.0"
@@ -1455,7 +1456,7 @@ version = "0.1.0"
 search_paths = ["extlib"]
 libs = ["n1ext"]
 EOF
-cat > "$WS_N1L/app/src/main.pion" <<'EOF'
+wf > "$WS_N1L/app/src/main.pion" <<'EOF'
 extern "C" fn n1_ext_val() -> Int64
 fn main(world : World) -> Unit {
   io_println(world, n1_ext_val().to_string())
@@ -1468,7 +1469,7 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1L" "$PIONC" build -o "$TMP_DIR/n1l_1" "$
 if grep -q "\[cas\] bin=n1_libpath_app" "$TMP_DIR/n1l_1.trace"; then
   fail "Scenario N1 -L package must bypass nativebin CAS: $(cat "$TMP_DIR/n1l_1.trace")"
 fi
-cat > "$WS_N1L/ext.c" <<'EOF'
+wf > "$WS_N1L/ext.c" <<'EOF'
 #include <stdint.h>
 int64_t n1_ext_val(void) { return 200; }
 EOF
@@ -1482,14 +1483,14 @@ PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1L" "$PIONC" build -o "$TMP_DIR/n1l_2" "$
 # 8) LIBRARY_PATH + libs = ["n1ext"] (without search_paths) must also bypass nativebin CAS
 WS_N1ENV="$TMP_DIR/ws_n1_env"
 mkdir -p "$WS_N1ENV/app/src" "$WS_N1ENV/extlib"
-cat > "$WS_N1ENV/ext.c" <<'EOF'
+wf > "$WS_N1ENV/ext.c" <<'EOF'
 #include <stdint.h>
 int64_t n1_env_val(void) { return 100; }
 EOF
 "${REAL_CC_ABS}" -c "$WS_N1ENV/ext.c" -o "$WS_N1ENV/ext.o"
 ar rcs "$WS_N1ENV/extlib/libn1env.a" "$WS_N1ENV/ext.o"
 cp -p "$WS_N1ENV/extlib/libn1env.a" "$TMP_DIR/libn1env.ref"
-cat > "$WS_N1ENV/app/pion.toml" <<'EOF'
+wf > "$WS_N1ENV/app/pion.toml" <<'EOF'
 [package]
 name = "n1_env_app"
 version = "0.1.0"
@@ -1497,7 +1498,7 @@ version = "0.1.0"
 [link]
 libs = ["n1env"]
 EOF
-cat > "$WS_N1ENV/app/src/main.pion" <<'EOF'
+wf > "$WS_N1ENV/app/src/main.pion" <<'EOF'
 extern "C" fn n1_env_val() -> Int64
 fn main(world : World) -> Unit {
   io_println(world, n1_env_val().to_string())
@@ -1508,7 +1509,7 @@ mkdir -p "$CAS_N1ENV"
 LIBRARY_PATH="$WS_N1ENV/extlib" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1ENV" \
   "$PIONC" build -o "$TMP_DIR/n1env_1" "$WS_N1ENV/app" 2>"$TMP_DIR/n1env_1.trace"
 [ "$("$TMP_DIR/n1env_1")" = "100" ] || fail "Scenario N1 LIBRARY_PATH run 1 expected 100"
-cat > "$WS_N1ENV/ext.c" <<'EOF'
+wf > "$WS_N1ENV/ext.c" <<'EOF'
 #include <stdint.h>
 int64_t n1_env_val(void) { return 200; }
 EOF
@@ -1523,7 +1524,7 @@ LIBRARY_PATH="$WS_N1ENV/extlib" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1ENV" \
 # 9) Non-whitelisted linker flag `-Wl,--library-path=<extlib>` (GNU ld) or `-Wl,-L,<extlib>` (Darwin) must bypass nativebin CAS
 WS_N1WL="$TMP_DIR/ws_n1_wl"
 mkdir -p "$WS_N1WL/app/src" "$WS_N1WL/extlib"
-cat > "$WS_N1WL/ext.c" <<'EOF'
+wf > "$WS_N1WL/ext.c" <<'EOF'
 #include <stdint.h>
 int64_t n1_wl_val(void) { return 100; }
 EOF
@@ -1535,7 +1536,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
 else
   N1_WL_FLAG="-Wl,--library-path=$WS_N1WL/extlib"
 fi
-cat > "$WS_N1WL/app/pion.toml" <<EOF
+wf > "$WS_N1WL/app/pion.toml" <<EOF
 [package]
 name = "n1_wl_app"
 version = "0.1.0"
@@ -1544,7 +1545,7 @@ version = "0.1.0"
 flags = ["$N1_WL_FLAG"]
 libs = ["n1wl"]
 EOF
-cat > "$WS_N1WL/app/src/main.pion" <<'EOF'
+wf > "$WS_N1WL/app/src/main.pion" <<'EOF'
 extern "C" fn n1_wl_val() -> Int64
 fn main(world : World) -> Unit {
   io_println(world, n1_wl_val().to_string())
@@ -1555,7 +1556,7 @@ mkdir -p "$CAS_N1WL"
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_N1WL" \
   "$PIONC" build -o "$TMP_DIR/n1wl_1" "$WS_N1WL/app" 2>"$TMP_DIR/n1wl_1.trace"
 [ "$("$TMP_DIR/n1wl_1")" = "100" ] || fail "Scenario N1 -Wl,--library-path run 1 expected 100"
-cat > "$WS_N1WL/ext.c" <<'EOF'
+wf > "$WS_N1WL/ext.c" <<'EOF'
 #include <stdint.h>
 int64_t n1_wl_val(void) { return 200; }
 EOF
@@ -1584,16 +1585,16 @@ fi
 if [ -n "$SYS_INC_N2" ]; then
   WS_N2="$TMP_DIR/ws_n2_sysinc"
   mkdir -p "$WS_N2/pkg/src"
-  cat > "$WS_N2/pkg/local_n2.h" <<'EOF'
+  wf > "$WS_N2/pkg/local_n2.h" <<'EOF'
 #define N2_VAL 77
 EOF
-  cat > "$WS_N2/pkg/stub.c" <<'EOF'
+  wf > "$WS_N2/pkg/stub.c" <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include "local_n2.h"
 int64_t n2_val(void) { return N2_VAL; }
 EOF
-  cat > "$WS_N2/pkg/pion.toml" <<EOF
+  wf > "$WS_N2/pkg/pion.toml" <<EOF
 [package]
 name = "n2_sysinc"
 version = "0.1.0"
@@ -1602,7 +1603,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I${SYS_INC_N2}"]
 EOF
-  cat > "$WS_N2/pkg/src/main.pion" <<'EOF'
+  wf > "$WS_N2/pkg/src/main.pion" <<'EOF'
 extern "C" fn n2_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, n2_val().to_string()) }
 EOF
@@ -1640,19 +1641,19 @@ fi
 # ============================================================================
 WS_O1="$TMP_DIR/ws_o1_ancestor"
 mkdir -p "$WS_O1/proj/src" "$WS_O1/proj/csrc" "$WS_O1/inc" "$WS_O1/inc_v2"
-cat > "$WS_O1/inc/o1.h" <<'EOF'
+wf > "$WS_O1/inc/o1.h" <<'EOF'
 #define O1_VAL 111
 EOF
-cat > "$WS_O1/inc_v2/o1.h" <<'EOF'
+wf > "$WS_O1/inc_v2/o1.h" <<'EOF'
 #define O1_VAL 222
 EOF
 touch -t 202001010000 "$WS_O1/inc/o1.h" "$WS_O1/inc_v2/o1.h" "$WS_O1/inc" "$WS_O1/inc_v2"
-cat > "$WS_O1/proj/csrc/stub.c" <<'EOF'
+wf > "$WS_O1/proj/csrc/stub.c" <<'EOF'
 #include <stdint.h>
 #include "o1.h"
 int64_t o1_val(void) { return O1_VAL; }
 EOF
-cat > "$WS_O1/proj/pion.toml" <<'EOF'
+wf > "$WS_O1/proj/pion.toml" <<'EOF'
 [package]
 name = "o1_app"
 version = "0.1.0"
@@ -1661,13 +1662,13 @@ version = "0.1.0"
 c_sources = ["csrc/stub.c"]
 cc_flags = ["-I../inc"]
 EOF
-cat > "$WS_O1/proj/src/main.pion" <<'EOF'
+wf > "$WS_O1/proj/src/main.pion" <<'EOF'
 extern "C" fn o1_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, o1_val().to_string()) }
 EOF
 
 O1_SIB_CC="$TMP_DIR/o1_sib_cc.sh"
-cat > "$O1_SIB_CC" <<'EOF'
+wf > "$O1_SIB_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   exec "${REAL_CC_BIN}" --version
@@ -1702,7 +1703,7 @@ grep -q "\[cas\] bin=o1_app HIT key=" "$TMP_DIR/o1_2.trace" || \
 
 # Now test genuine ordinary directory swap during compile (preserved old mtime!)
 O1_SWAP_CC="$TMP_DIR/o1_swap_cc.sh"
-cat > "$O1_SWAP_CC" <<'EOF'
+wf > "$O1_SWAP_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   exec "${REAL_CC_BIN}" --version
@@ -1772,32 +1773,32 @@ echo "(O2) native cc --version disk memoization + TOOLCHAINS bypass + cache stat
 # ============================================================================
 WS_P="$TMP_DIR/ws_p"
 mkdir -p "$WS_P/l0/src" "$WS_P/la/src" "$WS_P/lb/src" "$WS_P/lc/src" "$WS_P/ld/src" "$WS_P/app/src"
-cat > "$WS_P/pion.toml" <<'EOF'
+wf > "$WS_P/pion.toml" <<'EOF'
 [workspace]
 members = ["la", "l0", "lb", "lc", "ld", "app"]
 EOF
-cat > "$WS_P/l0/pion.toml" <<'EOF'
+wf > "$WS_P/l0/pion.toml" <<'EOF'
 [package]
 name = "l0"
 version = "0.1.0"
 EOF
-cat > "$WS_P/l0/src/lib.pion" <<'EOF'
+wf > "$WS_P/l0/src/lib.pion" <<'EOF'
 pub fn val_l0() -> Int { 0 }
 EOF
 for lp in la lb lc ld; do
-  cat > "$WS_P/$lp/pion.toml" <<EOF
+  wf > "$WS_P/$lp/pion.toml" <<EOF
 [package]
 name = "$lp"
 version = "0.1.0"
 EOF
-  cat > "$WS_P/$lp/src/lib.pion" <<EOF
+  wf > "$WS_P/$lp/src/lib.pion" <<EOF
 pub fn val_$lp() -> Int { 10 }
 test "t_$lp" {
   if val_$lp() != 10 { panic("bad") }
 }
 EOF
 done
-cat > "$WS_P/app/pion.toml" <<'EOF'
+wf > "$WS_P/app/pion.toml" <<'EOF'
 [package]
 name = "p_app"
 version = "0.1.0"
@@ -1809,7 +1810,7 @@ lb = { path = "../lb" }
 lc = { path = "../lc" }
 ld = { path = "../ld" }
 EOF
-cat > "$WS_P/app/src/main.pion" <<'EOF'
+wf > "$WS_P/app/src/main.pion" <<'EOF'
 import "l0"
 import "la"
 import "lb"
@@ -1835,7 +1836,7 @@ done
 # and pin_flush but BEFORE locked `lstat`, then evict ONLY `lb`'s `.o`.
 LB_PREFIX="$(sed -n 's/.*\[cas\] pkg=lb HIT key=\(p\{0,1\}[0-9a-f]*\).*/\1/p' "$TMP_DIR/p_b2.trace" | head -n 1)"
 [ -n "$LB_PREFIX" ] || fail "Scenario P failed to extract lb key prefix"
-cat > "$WS_P/app/src/main.pion" <<'EOF'
+wf > "$WS_P/app/src/main.pion" <<'EOF'
 import "l0"
 import "la"
 import "lb"
@@ -1941,20 +1942,20 @@ echo "(P) wave-batched CAS pin/verify mid-batch concurrent eviction isolation (b
 # ============================================================================
 WS_Q="$TMP_DIR/ws_q_absent_inc"
 mkdir -p "$WS_Q/pkg/src" "$WS_Q/pkg/csrc" "$WS_Q/fallback_inc" "$WS_Q/anc" "$WS_Q/anc_v2"
-cat > "$WS_Q/fallback_inc/q_hdr.h" <<'EOF'
+wf > "$WS_Q/fallback_inc/q_hdr.h" <<'EOF'
 #define Q_VAL 101
 EOF
-cat > "$WS_Q/pkg/csrc/q_stub.c" <<'EOF'
+wf > "$WS_Q/pkg/csrc/q_stub.c" <<'EOF'
 #include <stdint.h>
 #include "q_hdr.h"
 int64_t q_val(void) { return Q_VAL; }
 EOF
-cat > "$WS_Q/pkg/src/main.pion" <<'EOF'
+wf > "$WS_Q/pkg/src/main.pion" <<'EOF'
 extern "C" fn q_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, q_val().to_string()) }
 test "q_val_pos" { debug_assert(q_val() > 0L, "q_val_pos") }
 EOF
-cat > "$WS_Q/pkg/pion.toml" <<EOF
+wf > "$WS_Q/pkg/pion.toml" <<EOF
 [package]
 name = "q_app"
 version = "0.1.0"
@@ -1987,7 +1988,7 @@ grep -q "cstub=.*q_stub\.c HIT key=" "$TMP_DIR/q1_t1.trace" || \
 
 # Q2: Later creating the formerly absent -I dir + shadowing header MUST invalidate cache
 mkdir -p "$WS_Q/rel_missing_a/rel_missing_b/inc"
-cat > "$WS_Q/rel_missing_a/rel_missing_b/inc/q_hdr.h" <<'EOF'
+wf > "$WS_Q/rel_missing_a/rel_missing_b/inc/q_hdr.h" <<'EOF'
 #define Q_VAL 202
 EOF
 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_Q1" "$PIONC" build -o "$TMP_DIR/q2_bin" "$WS_Q/pkg" 2>"$TMP_DIR/q2.trace"
@@ -1998,7 +1999,7 @@ rm -rf "$WS_Q/rel_missing_a"
 
 # Wrapper CC for Q3/Q4/Q5/Q6 mid-compile mutations
 Q_MUT_CC="$TMP_DIR/q_mut_cc.sh"
-cat > "$Q_MUT_CC" <<'EOF'
+wf > "$Q_MUT_CC" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
   exec "${REAL_CC_BIN}" --version
@@ -2054,7 +2055,7 @@ rm -rf "$WS_Q/rel_missing_a"
 
 # Q5: Mid-compile deletion of an existing -I dir -> racy_search_dir
 mkdir -p "$WS_Q/del_me_inc"
-cat > "$WS_Q/pkg/pion.toml" <<EOF
+wf > "$WS_Q/pkg/pion.toml" <<EOF
 [package]
 name = "q_app"
 version = "0.1.0"
@@ -2098,10 +2099,10 @@ echo "(Q) multi-level absent -I search dirs cache cleanly + shadow/mid-dir/leaf/
 # ============================================================================
 WS_R="$TMP_DIR/ws_r_syshdr"
 mkdir -p "$WS_R/pkg/src" "$WS_R/cpath_inc" "$WS_R/shadow_inc"
-cat > "$WS_R/pkg/local_r.h" <<'EOF'
+wf > "$WS_R/pkg/local_r.h" <<'EOF'
 #define R_LOCAL 10
 EOF
-cat > "$WS_R/pkg/stub.c" <<'EOF'
+wf > "$WS_R/pkg/stub.c" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2118,7 +2119,7 @@ cat > "$WS_R/pkg/stub.c" <<'EOF'
 #endif
 int64_t r_val(void) { return (int64_t)(R_LOCAL + R_EXTRA + R_CPATH_VAL); }
 EOF
-cat > "$WS_R/pkg/pion.toml" <<'EOF'
+wf > "$WS_R/pkg/pion.toml" <<'EOF'
 [package]
 name = "r_syshdr"
 version = "0.1.0"
@@ -2127,7 +2128,7 @@ version = "0.1.0"
 c_sources = ["stub.c"]
 cc_flags = ["-I../shadow_inc"]
 EOF
-cat > "$WS_R/pkg/src/main.pion" <<'EOF'
+wf > "$WS_R/pkg/src/main.pion" <<'EOF'
 extern "C" fn r_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, r_val().to_string()) }
 EOF
@@ -2167,7 +2168,7 @@ grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/r2.trace" || fail "Scenario R1 warm
 
 # R1b: Introducing a project `-I` header shadowing a skipped versioned system/compiler
 #      header (`stddef.h`) MUST trigger SHADOW invalidation and MISS!
-cat > "$WS_R/shadow_inc/stddef.h" <<'EOF'
+wf > "$WS_R/shadow_inc/stddef.h" <<'EOF'
 #include_next <stddef.h>
 #define R_SHADOW_VAL 89
 EOF
@@ -2196,10 +2197,10 @@ PION_CSTUB_HASH_SYS_HDRS=1 PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" bui
 grep -q "cstub=.*stub\.c HIT key=" "$TMP_DIR/r4.trace" || fail "Scenario R2 warm expected HIT"
 
 # R3: CPATH env var change invalidates base_key and tracks user headers from CPATH
-cat > "$WS_R/cpath_inc/cpath_hdr.h" <<'EOF'
+wf > "$WS_R/cpath_inc/cpath_hdr.h" <<'EOF'
 #define R_CPATH_VAL 30
 EOF
-cat > "$WS_R/pkg/pion.toml" <<'EOF'
+wf > "$WS_R/pkg/pion.toml" <<'EOF'
 [package]
 name = "r_syshdr"
 version = "0.1.0"
@@ -2210,14 +2211,14 @@ cc_flags = ["-I../shadow_inc", "-DR_FROM_CPATH"]
 EOF
 CPATH="$WS_R/cpath_inc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin5" "$WS_R/pkg" 2>"$TMP_DIR/r5.trace"
 [ "$("$TMP_DIR/r_bin5")" = "40" ] || fail "Scenario R3 cold CPATH expected 40"
-cat > "$WS_R/cpath_inc/cpath_hdr.h" <<'EOF'
+wf > "$WS_R/cpath_inc/cpath_hdr.h" <<'EOF'
 #define R_CPATH_VAL 55
 EOF
 CPATH="$WS_R/cpath_inc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin6" "$WS_R/pkg" 2>"$TMP_DIR/r6.trace"
 grep -q "cstub=.*stub\.c MISS key=" "$TMP_DIR/r6.trace" || fail "Scenario R3 expected MISS after editing CPATH header"
 [ "$("$TMP_DIR/r_bin6")" = "65" ] || fail "Scenario R3 expected 65 after editing CPATH header"
 mkdir -p "$WS_R/cpath_inc2"
-cat > "$WS_R/cpath_inc2/cpath_hdr.h" <<'EOF'
+wf > "$WS_R/cpath_inc2/cpath_hdr.h" <<'EOF'
 #define R_CPATH_VAL 90
 EOF
 CPATH="$WS_R/cpath_inc2" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_R" "$PIONC" build -o "$TMP_DIR/r_bin7" "$WS_R/pkg" 2>"$TMP_DIR/r7.trace"
@@ -2239,18 +2240,18 @@ if [ -n "$SYS_STDINT_R" ]; then
   WS_R4="$TMP_DIR/ws_r4_symsys"
   mkdir -p "$WS_R4/pkg/src"
   ln -s "$SYS_STDINT_R" "$WS_R4/pkg/sym_sys.h"
-  cat > "$WS_R4/pkg/alt_hdr.h" <<'EOF'
+  wf > "$WS_R4/pkg/alt_hdr.h" <<'EOF'
 #include <stdint.h>
 #define R4_OVERRIDE 77
 EOF
-  cat > "$WS_R4/pkg/stub.c" <<'EOF'
+  wf > "$WS_R4/pkg/stub.c" <<'EOF'
 #include "sym_sys.h"
 #ifndef R4_OVERRIDE
 #define R4_OVERRIDE 11
 #endif
 int64_t r4_val(void) { return (int64_t)R4_OVERRIDE; }
 EOF
-  cat > "$WS_R4/pkg/pion.toml" <<'EOF'
+  wf > "$WS_R4/pkg/pion.toml" <<'EOF'
 [package]
 name = "r4_symsys"
 version = "0.1.0"
@@ -2258,7 +2259,7 @@ version = "0.1.0"
 [link]
 c_sources = ["stub.c"]
 EOF
-  cat > "$WS_R4/pkg/src/main.pion" <<'EOF'
+  wf > "$WS_R4/pkg/src/main.pion" <<'EOF'
 extern "C" fn r4_val() -> Int64
 fn main(world : World) -> Unit { io_println(world, r4_val().to_string()) }
 EOF

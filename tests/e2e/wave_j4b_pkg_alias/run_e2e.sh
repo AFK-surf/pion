@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 # Wave J4b E2E: Cargo-style dependency aliases (`package = "..."`), canonical
 # package ID (`canon_id`) symbol/CAS isolation, `pion.lock` v1 compatibility &
@@ -20,16 +21,6 @@ HAVE_NODE=0
 if command -v node >/dev/null 2>&1; then
   HAVE_NODE=1
 fi
-
-# Every fixture repository: no background maintenance (`git maintenance` /
-# auto-gc), whose lock files come and go under `cp -R` of a fresh repository.
-# Set per repository, not through `GIT_CONFIG_*`: pionc's own git child
-# processes must keep their own settings (pkg_cli asserts them).
-git_fixture_init() {
-  git -C "$1" init -q
-  git -C "$1" config maintenance.auto false
-  git -C "$1" config gc.auto 0
-}
 
 run_native_and_wasm() {
   pkg_dir="$1"
@@ -64,12 +55,12 @@ mkdir -p "$TMP_DIR/diamond/vendor/json/src" \
          "$TMP_DIR/diamond/lib_b/src" \
          "$TMP_DIR/diamond/app/src"
 
-cat > "$TMP_DIR/diamond/vendor/json/pion.toml" <<'EOF'
+wf > "$TMP_DIR/diamond/vendor/json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/diamond/vendor/json/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/diamond/vendor/json/src/lib.pion" <<'EOF'
 pub struct Doc {
   num : Int
 }
@@ -83,7 +74,7 @@ pub fn read_doc(d : Doc) -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/diamond/lib_a/pion.toml" <<'EOF'
+wf > "$TMP_DIR/diamond/lib_a/pion.toml" <<'EOF'
 [package]
 name = "lib_a"
 version = "0.1.0"
@@ -91,7 +82,7 @@ version = "0.1.0"
 [dependencies]
 j1 = { package = "json", path = "../vendor/json" }
 EOF
-cat > "$TMP_DIR/diamond/lib_a/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/diamond/lib_a/src/lib.pion" <<'EOF'
 import "j1"
 
 pub fn produce(n : Int) -> j1::Doc {
@@ -99,7 +90,7 @@ pub fn produce(n : Int) -> j1::Doc {
 }
 EOF
 
-cat > "$TMP_DIR/diamond/lib_b/pion.toml" <<'EOF'
+wf > "$TMP_DIR/diamond/lib_b/pion.toml" <<'EOF'
 [package]
 name = "lib_b"
 version = "0.1.0"
@@ -107,7 +98,7 @@ version = "0.1.0"
 [dependencies]
 j2 = { package = "json", path = "../vendor/json" }
 EOF
-cat > "$TMP_DIR/diamond/lib_b/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/diamond/lib_b/src/lib.pion" <<'EOF'
 import "j2"
 
 pub fn consume(d : j2::Doc) -> Int {
@@ -115,7 +106,7 @@ pub fn consume(d : j2::Doc) -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/diamond/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/diamond/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -124,7 +115,7 @@ version = "0.1.0"
 lib_a = { path = "../lib_a" }
 lib_b = { path = "../lib_b" }
 EOF
-cat > "$TMP_DIR/diamond/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/diamond/app/src/main.pion" <<'EOF'
 import "lib_a"
 import "lib_b"
 
@@ -147,12 +138,12 @@ mkdir -p "$TMP_DIR/coexist/local_json/src" \
          "$TMP_DIR/coexist/ext_json/src" \
          "$TMP_DIR/coexist/app/src"
 
-cat > "$TMP_DIR/coexist/local_json/pion.toml" <<'EOF'
+wf > "$TMP_DIR/coexist/local_json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/coexist/local_json/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/coexist/local_json/src/lib.pion" <<'EOF'
 pub struct Val {
   x : Int
 }
@@ -166,12 +157,12 @@ pub fn get_val(v : Val) -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/coexist/ext_json/pion.toml" <<'EOF'
+wf > "$TMP_DIR/coexist/ext_json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.2.0"
 EOF
-cat > "$TMP_DIR/coexist/ext_json/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/coexist/ext_json/src/lib.pion" <<'EOF'
 pub struct Val {
   x : Int
 }
@@ -185,7 +176,7 @@ pub fn get_val(v : Val) -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/coexist/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/coexist/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -194,7 +185,7 @@ version = "0.1.0"
 json = { path = "../local_json" }
 ext_json = { package = "json", path = "../ext_json" }
 EOF
-cat > "$TMP_DIR/coexist/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/coexist/app/src/main.pion" <<'EOF'
 import "json"
 import "ext_json"
 
@@ -213,7 +204,7 @@ mkdir -p "$TMP_DIR/coexist_bad/app/src"
 cp "$TMP_DIR/coexist/app/pion.toml" "$TMP_DIR/coexist_bad/app/pion.toml"
 sed 's|\.\./local_json|../../coexist/local_json|g; s|\.\./ext_json|../../coexist/ext_json|g' \
   "$TMP_DIR/coexist/app/pion.toml" > "$TMP_DIR/coexist_bad/app/pion.toml"
-cat > "$TMP_DIR/coexist_bad/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/coexist_bad/app/src/main.pion" <<'EOF'
 import "json"
 import "ext_json"
 
@@ -255,7 +246,7 @@ if grep -q "MISS" "$TMP_DIR/wt2.err"; then
 fi
 
 # Remove ext_json from coexist_wt2/app -> local_json MUST still be a CAS HIT!
-cat > "$TMP_DIR/coexist_wt2/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/coexist_wt2/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -263,7 +254,7 @@ version = "0.1.0"
 [dependencies]
 json = { path = "../local_json" }
 EOF
-cat > "$TMP_DIR/coexist_wt2/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/coexist_wt2/app/src/main.pion" <<'EOF'
 import "json"
 
 pub fn main(world : World) -> Int {
@@ -284,12 +275,12 @@ echo "3. Worktree relocation (100% CAS HIT) + unrelated same-name removal stabil
 # ============================================================================
 GIT_REPO="$TMP_DIR/git_json_repo"
 mkdir -p "$GIT_REPO/packages/json/src"
-cat > "$GIT_REPO/packages/json/pion.toml" <<'EOF'
+wf > "$GIT_REPO/packages/json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "1.0.0"
 EOF
-cat > "$GIT_REPO/packages/json/src/lib.pion" <<'EOF'
+wf > "$GIT_REPO/packages/json/src/lib.pion" <<'EOF'
 pub fn ver() -> Int { 10 }
 EOF
 git_fixture_init "$GIT_REPO"
@@ -300,7 +291,7 @@ git -C "$GIT_REPO" commit -q -m "v1"
 git -C "$GIT_REPO" tag v1
 REV_V1="$(git -C "$GIT_REPO" rev-parse HEAD)"
 
-cat > "$GIT_REPO/packages/json/src/lib.pion" <<'EOF'
+wf > "$GIT_REPO/packages/json/src/lib.pion" <<'EOF'
 pub fn ver() -> Int { 20 }
 EOF
 git -C "$GIT_REPO" add .
@@ -309,7 +300,7 @@ git -C "$GIT_REPO" tag v2
 REV_V2="$(git -C "$GIT_REPO" rev-parse HEAD)"
 
 mkdir -p "$TMP_DIR/git_app/src"
-cat > "$TMP_DIR/git_app/pion.toml" <<EOF
+wf > "$TMP_DIR/git_app/pion.toml" <<EOF
 [package]
 name = "git_app"
 version = "0.1.0"
@@ -318,7 +309,7 @@ version = "0.1.0"
 j_v1 = { package = "json", git = "file://$GIT_REPO", tag = "v1", subdir = "packages/json" }
 j_v2 = { package = "json", git = "file://$GIT_REPO", tag = "v2", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/git_app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/git_app/src/main.pion" <<'EOF'
 import "j_v1"
 import "j_v2"
 
@@ -349,7 +340,7 @@ if [ "$OFF_FAIL_RC" -eq 0 ] || [ -f "$TMP_DIR/git_app/pion.lock" ]; then
 fi
 
 # Seed a legacy v1 pion.lock (no `package` key, only `name = "json"`) for both refs!
-cat > "$TMP_DIR/git_app/pion.lock" <<EOF
+wf > "$TMP_DIR/git_app/pion.lock" <<EOF
 # pion.lock: generated by pionc; do not edit by hand.
 version = 1
 
@@ -390,15 +381,15 @@ echo "4. Git dual-rev alias + legacy v1 pion.lock + --locked/--offline -> OK"
 # 5. Declared `[package].name` mismatch guard
 # ============================================================================
 mkdir -p "$TMP_DIR/mismatch/real_pkg/src" "$TMP_DIR/mismatch/app/src"
-cat > "$TMP_DIR/mismatch/real_pkg/pion.toml" <<'EOF'
+wf > "$TMP_DIR/mismatch/real_pkg/pion.toml" <<'EOF'
 [package]
 name = "actual_name"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/mismatch/real_pkg/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/mismatch/real_pkg/src/lib.pion" <<'EOF'
 pub fn f() -> Int { 1 }
 EOF
-cat > "$TMP_DIR/mismatch/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/mismatch/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -406,7 +397,7 @@ version = "0.1.0"
 [dependencies]
 my_alias = { package = "wrong_name", path = "../real_pkg" }
 EOF
-cat > "$TMP_DIR/mismatch/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/mismatch/app/src/main.pion" <<'EOF'
 import "my_alias"
 pub fn main() -> Int { my_alias::f() }
 EOF
@@ -424,27 +415,27 @@ echo "5. Declared [package].name mismatch guard -> OK"
 # 6. C export symbol collision explicit compile-time diagnostic (`E_DUPLICATE_C_SYMBOL`)
 # ============================================================================
 mkdir -p "$TMP_DIR/c_dup/lib1/src" "$TMP_DIR/c_dup/lib2/src" "$TMP_DIR/c_dup/app/src"
-cat > "$TMP_DIR/c_dup/lib1/pion.toml" <<'EOF'
+wf > "$TMP_DIR/c_dup/lib1/pion.toml" <<'EOF'
 [package]
 name = "clib"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/c_dup/lib1/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/c_dup/lib1/src/lib.pion" <<'EOF'
 pub extern "C" fn exp1() -> Int = "shared_c_export" {
   1
 }
 EOF
-cat > "$TMP_DIR/c_dup/lib2/pion.toml" <<'EOF'
+wf > "$TMP_DIR/c_dup/lib2/pion.toml" <<'EOF'
 [package]
 name = "clib"
 version = "0.2.0"
 EOF
-cat > "$TMP_DIR/c_dup/lib2/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/c_dup/lib2/src/lib.pion" <<'EOF'
 pub extern "C" fn exp2() -> Int = "shared_c_export" {
   2
 }
 EOF
-cat > "$TMP_DIR/c_dup/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/c_dup/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -453,7 +444,7 @@ version = "0.1.0"
 c1 = { package = "clib", path = "../lib1" }
 c2 = { package = "clib", path = "../lib2" }
 EOF
-cat > "$TMP_DIR/c_dup/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/c_dup/app/src/main.pion" <<'EOF'
 import "c1"
 import "c2"
 
@@ -475,22 +466,22 @@ echo "6. C export symbol collision (E_DUPLICATE_C_SYMBOL) -> OK"
 # 7. Workspace `[workspace.dependencies]` alias inheritance
 # ============================================================================
 mkdir -p "$TMP_DIR/ws_alias/vendor/json/src" "$TMP_DIR/ws_alias/app/src"
-cat > "$TMP_DIR/ws_alias/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_alias/pion.toml" <<'EOF'
 [workspace]
 members = ["app"]
 
 [workspace.dependencies]
 ws_json = { package = "json", path = "vendor/json" }
 EOF
-cat > "$TMP_DIR/ws_alias/vendor/json/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_alias/vendor/json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/ws_alias/vendor/json/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_alias/vendor/json/src/lib.pion" <<'EOF'
 pub fn answer() -> Int { 77 }
 EOF
-cat > "$TMP_DIR/ws_alias/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_alias/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -498,7 +489,7 @@ version = "0.1.0"
 [dependencies]
 ws_json = { workspace = true }
 EOF
-cat > "$TMP_DIR/ws_alias/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/ws_alias/app/src/main.pion" <<'EOF'
 import "ws_json"
 
 pub fn main(world : World) -> Int {
@@ -523,12 +514,12 @@ mkdir -p "$SWAP_CAS" \
          "$TMP_DIR/swap/app_ty/src" \
          "$TMP_DIR/swap/app_val/src"
 
-cat > "$TMP_DIR/swap/json_a/pion.toml" <<'EOF'
+wf > "$TMP_DIR/swap/json_a/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/swap/json_a/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/swap/json_a/src/lib.pion" <<'EOF'
 pub struct Doc {
   n : Int
 }
@@ -542,12 +533,12 @@ pub fn read(d : Doc) -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/swap/json_b/pion.toml" <<'EOF'
+wf > "$TMP_DIR/swap/json_b/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.2.0"
 EOF
-cat > "$TMP_DIR/swap/json_b/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/swap/json_b/src/lib.pion" <<'EOF'
 pub struct Doc {
   n : Int
 }
@@ -561,7 +552,7 @@ pub fn read(d : Doc) -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/swap/mid/pion.toml" <<'EOF'
+wf > "$TMP_DIR/swap/mid/pion.toml" <<'EOF'
 [package]
 name = "mid"
 version = "0.1.0"
@@ -570,7 +561,7 @@ version = "0.1.0"
 j = { package = "json", path = "../json_a" }
 k = { package = "json", path = "../json_b" }
 EOF
-cat > "$TMP_DIR/swap/mid/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/swap/mid/src/lib.pion" <<'EOF'
 import "j"
 import "k"
 
@@ -583,7 +574,7 @@ pub fn get() -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/swap/app_ty/pion.toml" <<'EOF'
+wf > "$TMP_DIR/swap/app_ty/pion.toml" <<'EOF'
 [package]
 name = "app_ty"
 version = "0.1.0"
@@ -593,7 +584,7 @@ mid = { path = "../mid" }
 ja = { package = "json", path = "../json_a" }
 jb = { package = "json", path = "../json_b" }
 EOF
-cat > "$TMP_DIR/swap/app_ty/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/swap/app_ty/src/main.pion" <<'EOF'
 import "mid"
 import "ja"
 import "jb"
@@ -606,7 +597,7 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
-cat > "$TMP_DIR/swap/app_val/pion.toml" <<'EOF'
+wf > "$TMP_DIR/swap/app_val/pion.toml" <<'EOF'
 [package]
 name = "app_val"
 version = "0.1.0"
@@ -614,7 +605,7 @@ version = "0.1.0"
 [dependencies]
 mid = { path = "../mid" }
 EOF
-cat > "$TMP_DIR/swap/app_val/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/swap/app_val/src/main.pion" <<'EOF'
 import "mid"
 
 pub fn main(world : World) -> Int {
@@ -628,7 +619,7 @@ PION_CACHE_DIR="$SWAP_CAS" "$PIONC" check --json "$TMP_DIR/swap/app_ty" | grep -
 PION_CACHE_DIR="$SWAP_CAS" run_native_and_wasm "$TMP_DIR/swap/app_val" "swap_val=210" "swap_before"
 
 # Swap j <-> k in mid/pion.toml
-cat > "$TMP_DIR/swap/mid/pion.toml" <<'EOF'
+wf > "$TMP_DIR/swap/mid/pion.toml" <<'EOF'
 [package]
 name = "mid"
 version = "0.1.0"
@@ -663,25 +654,25 @@ echo "8. Upstream alias swap CAS invalidation (check + native + wasm32) -> OK"
 # ============================================================================
 CDUP_HOT_CAS="$TMP_DIR/cdup_hot_cas"
 mkdir -p "$CDUP_HOT_CAS" "$TMP_DIR/c_hot/lib1/src" "$TMP_DIR/c_hot/lib2/src" "$TMP_DIR/c_hot/app/src"
-cat > "$TMP_DIR/c_hot/lib1/pion.toml" <<'EOF'
+wf > "$TMP_DIR/c_hot/lib1/pion.toml" <<'EOF'
 [package]
 name = "clib"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/c_hot/lib1/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/c_hot/lib1/src/lib.pion" <<'EOF'
 pub extern "C" fn exp1() -> Int = "hot_shared_c_sym" {
   1
 }
 EOF
-cat > "$TMP_DIR/c_hot/lib2/pion.toml" <<'EOF'
+wf > "$TMP_DIR/c_hot/lib2/pion.toml" <<'EOF'
 [package]
 name = "clib"
 version = "0.2.0"
 EOF
-cat > "$TMP_DIR/c_hot/lib2/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/c_hot/lib2/src/lib.pion" <<'EOF'
 pub extern "C" fn exp2() -> Int = "hot_shared_c_sym"
 EOF
-cat > "$TMP_DIR/c_hot/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/c_hot/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -690,7 +681,7 @@ version = "0.1.0"
 c1 = { package = "clib", path = "../lib1" }
 c2 = { package = "clib", path = "../lib2" }
 EOF
-cat > "$TMP_DIR/c_hot/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/c_hot/app/src/main.pion" <<'EOF'
 import "c1"
 import "c2"
 
@@ -703,7 +694,7 @@ EOF
 PION_CACHE_DIR="$CDUP_HOT_CAS" "$PIONC" check --json "$TMP_DIR/c_hot/app" | grep -q '"ok":true'
 
 # Now turn lib2's declaration into a definition -> BOTH hot CAS and cold CAS must fail with E_DUPLICATE_C_SYMBOL
-cat > "$TMP_DIR/c_hot/lib2/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/c_hot/lib2/src/lib.pion" <<'EOF'
 pub extern "C" fn exp2() -> Int = "hot_shared_c_sym" {
   2
 }
@@ -733,12 +724,12 @@ echo "9. Cold/hot E_DUPLICATE_C_SYMBOL consistency (extern decl -> def) -> OK"
 GIT_URL1="$TMP_DIR/git_same_rev_1"
 GIT_URL2="$TMP_DIR/git_same_rev_2"
 mkdir -p "$GIT_URL1/pkg/src"
-cat > "$GIT_URL1/pkg/pion.toml" <<'EOF'
+wf > "$GIT_URL1/pkg/pion.toml" <<'EOF'
 [package]
 name = "boxpkg"
 version = "0.1.0"
 EOF
-cat > "$GIT_URL1/pkg/src/lib.pion" <<'EOF'
+wf > "$GIT_URL1/pkg/src/lib.pion" <<'EOF'
 pub struct Box {
   x : Int
 }
@@ -762,7 +753,7 @@ cp -R "$GIT_URL1" "$GIT_URL2"
 for order in ab ba; do
   mkdir -p "$TMP_DIR/dfs_git_$order/src"
   if [ "$order" = "ab" ]; then
-    cat > "$TMP_DIR/dfs_git_$order/pion.toml" <<EOF
+    wf > "$TMP_DIR/dfs_git_$order/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -772,7 +763,7 @@ g1 = { package = "boxpkg", git = "file://$GIT_URL1", tag = "v1", subdir = "pkg" 
 g2 = { package = "boxpkg", git = "file://$GIT_URL2", tag = "v1", subdir = "pkg" }
 EOF
   else
-    cat > "$TMP_DIR/dfs_git_$order/pion.toml" <<EOF
+    wf > "$TMP_DIR/dfs_git_$order/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -782,7 +773,7 @@ g2 = { package = "boxpkg", git = "file://$GIT_URL2", tag = "v1", subdir = "pkg" 
 g1 = { package = "boxpkg", git = "file://$GIT_URL1", tag = "v1", subdir = "pkg" }
 EOF
   fi
-  cat > "$TMP_DIR/dfs_git_$order/src/main.pion" <<'EOF'
+  wf > "$TMP_DIR/dfs_git_$order/src/main.pion" <<'EOF'
 import "g1"
 import "g2"
 
@@ -804,12 +795,12 @@ done
 # (b) Symlink dedup: real path + symlink path -> single canon_id, compatible types!
 mkdir -p "$TMP_DIR/sym_dedup/real_pkg/src" "$TMP_DIR/sym_dedup/app/src"
 ln -s "$TMP_DIR/sym_dedup/real_pkg" "$TMP_DIR/sym_dedup/link_pkg"
-cat > "$TMP_DIR/sym_dedup/real_pkg/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_dedup/real_pkg/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sym_dedup/real_pkg/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sym_dedup/real_pkg/src/lib.pion" <<'EOF'
 pub struct Doc {
   v : Int
 }
@@ -822,7 +813,7 @@ pub fn read(d : Doc) -> Int {
   d.v
 }
 EOF
-cat > "$TMP_DIR/sym_dedup/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_dedup/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -831,7 +822,7 @@ version = "0.1.0"
 j_real = { package = "json", path = "../real_pkg" }
 j_link = { package = "json", path = "../link_pkg" }
 EOF
-cat > "$TMP_DIR/sym_dedup/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/sym_dedup/app/src/main.pion" <<'EOF'
 import "j_real"
 import "j_link"
 
@@ -851,12 +842,12 @@ echo "10. DFS dedup (distinct git URLs stay separate; symlink path dedupes) -> O
 # 11a: Two git branches of same `json` package -> `pionc update j_b1` updates ONLY j_b1
 GIT_UPD="$TMP_DIR/git_upd_repo"
 mkdir -p "$GIT_UPD/packages/json/src"
-cat > "$GIT_UPD/packages/json/pion.toml" <<'EOF'
+wf > "$GIT_UPD/packages/json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "1.0.0"
 EOF
-cat > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
+wf > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 1 }
 EOF
 git_fixture_init "$GIT_UPD"
@@ -865,7 +856,7 @@ git -C "$GIT_UPD" config user.name "Pion Test"
 git -C "$GIT_UPD" add .
 git -C "$GIT_UPD" commit -q -m "base"
 git -C "$GIT_UPD" checkout -q -b b1
-cat > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
+wf > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 11 }
 EOF
 git -C "$GIT_UPD" add .
@@ -873,7 +864,7 @@ git -C "$GIT_UPD" commit -q -m "b1-v1"
 B1_OLD="$(git -C "$GIT_UPD" rev-parse HEAD)"
 
 git -C "$GIT_UPD" checkout -q -b b2 HEAD~1
-cat > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
+wf > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 21 }
 EOF
 git -C "$GIT_UPD" add .
@@ -881,7 +872,7 @@ git -C "$GIT_UPD" commit -q -m "b2-v1"
 B2_OLD="$(git -C "$GIT_UPD" rev-parse HEAD)"
 
 mkdir -p "$TMP_DIR/upd_app/src"
-cat > "$TMP_DIR/upd_app/pion.toml" <<EOF
+wf > "$TMP_DIR/upd_app/pion.toml" <<EOF
 [package]
 name = "upd_app"
 version = "0.1.0"
@@ -890,7 +881,7 @@ version = "0.1.0"
 j_b1 = { package = "json", git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 j_b2 = { package = "json", git = "file://$GIT_UPD", branch = "b2", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/upd_app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/upd_app/src/main.pion" <<'EOF'
 import "j_b1"
 import "j_b2"
 
@@ -900,7 +891,7 @@ EOF
 
 # Advance BOTH branches upstream
 git -C "$GIT_UPD" checkout -q b1
-cat > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
+wf > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 12 }
 EOF
 git -C "$GIT_UPD" add .
@@ -908,7 +899,7 @@ git -C "$GIT_UPD" commit -q -m "b1-v2"
 B1_NEW="$(git -C "$GIT_UPD" rev-parse HEAD)"
 
 git -C "$GIT_UPD" checkout -q b2
-cat > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
+wf > "$GIT_UPD/packages/json/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 22 }
 EOF
 git -C "$GIT_UPD" add .
@@ -936,7 +927,7 @@ if [ "$LEGACY_BEFORE" != "$LEGACY_AFTER" ]; then
 fi
 
 # 11c: Healthy `pionc remove j_b2` precisely prunes j_b2's lock entry and keeps j_b1's.
-cat > "$TMP_DIR/upd_app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/upd_app/src/main.pion" <<'EOF'
 import "j_b1"
 pub fn main() -> Int { j_b1::v() }
 EOF
@@ -953,7 +944,7 @@ mkdir -p "$REG_IDX/index"
 git -C "$GIT_UPD" checkout -q b1
 git -C "$GIT_UPD" tag v0.1.0 "$B1_OLD"
 git -C "$GIT_UPD" tag v0.2.0 "$B1_NEW"
-cat > "$REG_IDX/index/json.toml" <<EOF
+wf > "$REG_IDX/index/json.toml" <<EOF
 name = "json"
 version = "0.2.0"
 git = "file://$GIT_UPD"
@@ -967,7 +958,7 @@ git -C "$REG_IDX" add .
 git -C "$REG_IDX" commit -q -m "index"
 
 mkdir -p "$TMP_DIR/reg_app/src"
-cat > "$TMP_DIR/reg_app/pion.toml" <<EOF
+wf > "$TMP_DIR/reg_app/pion.toml" <<EOF
 [package]
 name = "reg_app"
 version = "0.1.0"
@@ -975,7 +966,7 @@ version = "0.1.0"
 [dependencies]
 my_reg = { package = "json", git = "file://$GIT_UPD", tag = "v0.1.0", subdir = "packages/json", version = "0.1.0", registry = "file://$REG_IDX" }
 EOF
-cat > "$TMP_DIR/reg_app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/reg_app/src/main.pion" <<'EOF'
 import "my_reg"
 pub fn main() -> Int { my_reg::v() }
 EOF
@@ -1001,7 +992,7 @@ echo "11. pionc update/remove aliases (git + registry) & legacy lockfile --locke
 # 12. `--locked` & `--offline` honored in `check --fix` and `query`
 # ============================================================================
 mkdir -p "$TMP_DIR/lock_cli_app/src"
-cat > "$TMP_DIR/lock_cli_app/pion.toml" <<EOF
+wf > "$TMP_DIR/lock_cli_app/pion.toml" <<EOF
 [package]
 name = "lock_cli_app"
 version = "0.1.0"
@@ -1009,7 +1000,7 @@ version = "0.1.0"
 [dependencies]
 j = { package = "json", git = "file://$GIT_REPO", tag = "v1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/lock_cli_app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/lock_cli_app/src/main.pion" <<'EOF'
 import "j"
 pub fn main() -> Int { j::ver() }
 EOF
@@ -1063,7 +1054,7 @@ if ! printf '%s' "$ALGOS_JSON" | grep -q '"name":"vlib","lean_mod":"Vlib"' || [ 
 fi
 # Dual same-declared-name deps (with [verify] enabled = true) still emit distinct hashed modules!
 mkdir -p "$TMP_DIR/lean_dup/j1/src" "$TMP_DIR/lean_dup/j2/src" "$TMP_DIR/lean_dup/app/src"
-cat > "$TMP_DIR/lean_dup/j1/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_dup/j1/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
@@ -1071,10 +1062,10 @@ version = "0.1.0"
 [verify]
 enabled = true
 EOF
-cat > "$TMP_DIR/lean_dup/j1/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_dup/j1/src/lib.pion" <<'EOF'
 pub fn f(x : Int) -> Int { x + 1 }
 EOF
-cat > "$TMP_DIR/lean_dup/j2/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_dup/j2/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.2.0"
@@ -1082,10 +1073,10 @@ version = "0.2.0"
 [verify]
 enabled = true
 EOF
-cat > "$TMP_DIR/lean_dup/j2/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_dup/j2/src/lib.pion" <<'EOF'
 pub fn f(x : Int) -> Int { x + 2 }
 EOF
-cat > "$TMP_DIR/lean_dup/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_dup/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1097,7 +1088,7 @@ enabled = true
 ja = { package = "json", path = "../j1" }
 jb = { package = "json", path = "../j2" }
 EOF
-cat > "$TMP_DIR/lean_dup/app/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_dup/app/src/lib.pion" <<'EOF'
 import "ja"
 import "jb"
 
@@ -1114,7 +1105,7 @@ if [ "$JSON_MOD_CNT" != "2" ]; then
 fi
 # Colliding Lean module names (`my_pkg` vs `my__pkg` both fold to `MyPkg`) must also disambiguate!
 mkdir -p "$TMP_DIR/lean_mod_col/p1/src" "$TMP_DIR/lean_mod_col/p2/src" "$TMP_DIR/lean_mod_col/app/src"
-cat > "$TMP_DIR/lean_mod_col/p1/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col/p1/pion.toml" <<'EOF'
 [package]
 name = "my_pkg"
 version = "0.1.0"
@@ -1122,10 +1113,10 @@ version = "0.1.0"
 [verify]
 enabled = true
 EOF
-cat > "$TMP_DIR/lean_mod_col/p1/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col/p1/src/lib.pion" <<'EOF'
 pub fn f1(x : Int) -> Int { x + 1 }
 EOF
-cat > "$TMP_DIR/lean_mod_col/p2/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col/p2/pion.toml" <<'EOF'
 [package]
 name = "my__pkg"
 version = "0.1.0"
@@ -1133,10 +1124,10 @@ version = "0.1.0"
 [verify]
 enabled = true
 EOF
-cat > "$TMP_DIR/lean_mod_col/p2/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col/p2/src/lib.pion" <<'EOF'
 pub fn f2(x : Int) -> Int { x + 2 }
 EOF
-cat > "$TMP_DIR/lean_mod_col/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1148,7 +1139,7 @@ enabled = true
 my_pkg = { path = "../p1" }
 my__pkg = { path = "../p2" }
 EOF
-cat > "$TMP_DIR/lean_mod_col/app/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col/app/src/lib.pion" <<'EOF'
 import "my_pkg"
 import "my__pkg"
 
@@ -1170,7 +1161,7 @@ cp "$TMP_DIR/lean_mod_col/p1/pion.toml" "$TMP_DIR/lean_mod_col3/p1/pion.toml"
 cp "$TMP_DIR/lean_mod_col/p1/src/lib.pion" "$TMP_DIR/lean_mod_col3/p1/src/lib.pion"
 cp "$TMP_DIR/lean_mod_col/p2/pion.toml" "$TMP_DIR/lean_mod_col3/p2/pion.toml"
 cp "$TMP_DIR/lean_mod_col/p2/src/lib.pion" "$TMP_DIR/lean_mod_col3/p2/src/lib.pion"
-cat > "$TMP_DIR/lean_mod_col3/p3/pion.toml" <<EOF
+wf > "$TMP_DIR/lean_mod_col3/p3/pion.toml" <<EOF
 [package]
 name = "my__pkg__$MY_PKG_HASH"
 version = "0.1.0"
@@ -1178,10 +1169,10 @@ version = "0.1.0"
 [verify]
 enabled = true
 EOF
-cat > "$TMP_DIR/lean_mod_col3/p3/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col3/p3/src/lib.pion" <<'EOF'
 pub fn f3(x : Int) -> Int { x + 3 }
 EOF
-cat > "$TMP_DIR/lean_mod_col3/app/pion.toml" <<EOF
+wf > "$TMP_DIR/lean_mod_col3/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -1194,7 +1185,7 @@ my_pkg = { path = "../p1" }
 my__pkg = { path = "../p2" }
 p3_alias = { package = "my__pkg__$MY_PKG_HASH", path = "../p3" }
 EOF
-cat > "$TMP_DIR/lean_mod_col3/app/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_mod_col3/app/src/lib.pion" <<'EOF'
 import "my_pkg"
 import "my__pkg"
 import "p3_alias"
@@ -1212,7 +1203,7 @@ if [ "$COL3_CHECK" != "OK" ]; then
 fi
 # Case-insensitive Lean module collision: `my_pkg` (MyPkg) vs `mypkg` (Mypkg) must get distinct lowercased mods!
 mkdir -p "$TMP_DIR/lean_case_col/p1/src" "$TMP_DIR/lean_case_col/p2/src" "$TMP_DIR/lean_case_col/app/src"
-cat > "$TMP_DIR/lean_case_col/p1/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_case_col/p1/pion.toml" <<'EOF'
 [package]
 name = "my_pkg"
 version = "0.1.0"
@@ -1220,10 +1211,10 @@ version = "0.1.0"
 [verify]
 enabled = true
 EOF
-cat > "$TMP_DIR/lean_case_col/p1/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_case_col/p1/src/lib.pion" <<'EOF'
 pub fn f1(x : Int) -> Int { x + 1 }
 EOF
-cat > "$TMP_DIR/lean_case_col/p2/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_case_col/p2/pion.toml" <<'EOF'
 [package]
 name = "mypkg"
 version = "0.1.0"
@@ -1231,10 +1222,10 @@ version = "0.1.0"
 [verify]
 enabled = true
 EOF
-cat > "$TMP_DIR/lean_case_col/p2/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_case_col/p2/src/lib.pion" <<'EOF'
 pub fn f2(x : Int) -> Int { x + 2 }
 EOF
-cat > "$TMP_DIR/lean_case_col/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/lean_case_col/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1246,7 +1237,7 @@ enabled = true
 my_pkg = { path = "../p1" }
 mypkg = { path = "../p2" }
 EOF
-cat > "$TMP_DIR/lean_case_col/app/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/lean_case_col/app/src/lib.pion" <<'EOF'
 import "my_pkg"
 import "mypkg"
 
@@ -1274,12 +1265,12 @@ ln -s "$SYM_CACHE_REAL" "$SYM_CACHE_LINK"
 GIT_SYM1="$TMP_DIR/git_sym_repo1"
 GIT_SYM2="$TMP_DIR/git_sym_repo2"
 mkdir -p "$GIT_SYM1/model/src" "$GIT_SYM1/api/src"
-cat > "$GIT_SYM1/model/pion.toml" <<'EOF'
+wf > "$GIT_SYM1/model/pion.toml" <<'EOF'
 [package]
 name = "model"
 version = "0.1.0"
 EOF
-cat > "$GIT_SYM1/model/src/lib.pion" <<'EOF'
+wf > "$GIT_SYM1/model/src/lib.pion" <<'EOF'
 pub struct Token {
   id : Int
 }
@@ -1292,7 +1283,7 @@ pub fn rd(t : Token) -> Int {
   t.id
 }
 EOF
-cat > "$GIT_SYM1/api/pion.toml" <<'EOF'
+wf > "$GIT_SYM1/api/pion.toml" <<'EOF'
 [package]
 name = "api"
 version = "0.1.0"
@@ -1300,7 +1291,7 @@ version = "0.1.0"
 [dependencies]
 model = { path = "../model" }
 EOF
-cat > "$GIT_SYM1/api/src/lib.pion" <<'EOF'
+wf > "$GIT_SYM1/api/src/lib.pion" <<'EOF'
 import "model"
 
 pub fn make_tok(n : Int) -> model::Token {
@@ -1321,7 +1312,7 @@ cp -R "$GIT_SYM1" "$GIT_SYM2"
 
 # (a) Cross-origin: two distinct Git URLs with same commit + relative ../model -> E_TYPE_MISMATCH
 mkdir -p "$TMP_DIR/sym_git_cross/src"
-cat > "$TMP_DIR/sym_git_cross/pion.toml" <<EOF
+wf > "$TMP_DIR/sym_git_cross/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -1330,7 +1321,7 @@ version = "0.1.0"
 a1 = { package = "api", git = "file://$GIT_SYM1", tag = "v1", subdir = "api" }
 a2 = { package = "api", git = "file://$GIT_SYM2", tag = "v1", subdir = "api" }
 EOF
-cat > "$TMP_DIR/sym_git_cross/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/sym_git_cross/src/main.pion" <<'EOF'
 import "a1"
 import "a2"
 
@@ -1356,7 +1347,7 @@ fi
 
 # (b) Same-origin dual-alias: two aliases to GIT_SYM1 -> types compatible!
 mkdir -p "$TMP_DIR/sym_git_same/src"
-cat > "$TMP_DIR/sym_git_same/pion.toml" <<EOF
+wf > "$TMP_DIR/sym_git_same/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -1365,7 +1356,7 @@ version = "0.1.0"
 a1 = { package = "api", git = "file://$GIT_SYM1", tag = "v1", subdir = "api" }
 a2 = { package = "api", git = "file://$GIT_SYM1", tag = "v1", subdir = "api" }
 EOF
-cat > "$TMP_DIR/sym_git_same/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/sym_git_same/src/main.pion" <<'EOF'
 import "a1"
 import "a2"
 
@@ -1381,7 +1372,7 @@ echo "14. Symlinked PION_CACHE_DIR git_origin & ../model isolation + fetch sourc
 # 15. `pionc remove` preserves `pion.lock` when graph load fails (transitive path dep pin)
 # ============================================================================
 mkdir -p "$TMP_DIR/rm_shared/helper/src" "$TMP_DIR/rm_shared/app/src"
-cat > "$TMP_DIR/rm_shared/helper/pion.toml" <<EOF
+wf > "$TMP_DIR/rm_shared/helper/pion.toml" <<EOF
 [package]
 name = "helper"
 version = "0.1.0"
@@ -1389,11 +1380,11 @@ version = "0.1.0"
 [dependencies]
 j_inner = { package = "json", git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/rm_shared/helper/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/rm_shared/helper/src/lib.pion" <<'EOF'
 import "j_inner"
 pub fn hv() -> Int { j_inner::v() }
 EOF
-cat > "$TMP_DIR/rm_shared/app/pion.toml" <<EOF
+wf > "$TMP_DIR/rm_shared/app/pion.toml" <<EOF
 [package]
 name = "rm_shared"
 version = "0.1.0"
@@ -1402,21 +1393,21 @@ version = "0.1.0"
 helper = { path = "../helper" }
 j2 = { package = "json", git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/rm_shared/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/rm_shared/app/src/main.pion" <<'EOF'
 import "helper"
 import "j2"
 pub fn main() -> Int { helper::hv() + j2::v() }
 EOF
 "$PIONC" fetch "$TMP_DIR/rm_shared/app" >/dev/null
 # Add an unrelated broken dep so remove cannot load the full graph
-cat >> "$TMP_DIR/rm_shared/app/pion.toml" <<'EOF'
+wf >> "$TMP_DIR/rm_shared/app/pion.toml" <<'EOF'
 broken_dep = { path = "../missing_dir_xyz" }
 EOF
 "$PIONC" remove --json j2 "$TMP_DIR/rm_shared/app" | grep -q '"ok":true'
 # Restore broken_dep and remove j2 import; transitive helper pin MUST still pass --locked --offline!
 sed '/broken_dep/d' "$TMP_DIR/rm_shared/app/pion.toml" > "$TMP_DIR/rm_shared/app/pion.toml.clean"
 mv "$TMP_DIR/rm_shared/app/pion.toml.clean" "$TMP_DIR/rm_shared/app/pion.toml"
-cat > "$TMP_DIR/rm_shared/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/rm_shared/app/src/main.pion" <<'EOF'
 import "helper"
 pub fn main() -> Int { helper::hv() }
 EOF
@@ -1428,14 +1419,14 @@ echo "15. pionc remove preserves pion.lock on incomplete graph (transitive helpe
 #     + `[workspace.dependencies]` registry alias update + rollback on sibling break
 # ============================================================================
 mkdir -p "$TMP_DIR/ws_upd/mem_a/src" "$TMP_DIR/ws_upd/mem_b/src"
-cat > "$TMP_DIR/ws_upd/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_upd/pion.toml" <<EOF
 [workspace]
 members = ["mem_a", "mem_b"]
 
 [workspace.dependencies]
 my_reg = { package = "json", git = "file://$GIT_UPD", tag = "v0.1.0", subdir = "packages/json", version = "0.1.0", registry = "file://$REG_IDX" }
 EOF
-cat > "$TMP_DIR/ws_upd/mem_a/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_upd/mem_a/pion.toml" <<EOF
 [package]
 name = "mem_a"
 version = "0.1.0"
@@ -1444,12 +1435,12 @@ version = "0.1.0"
 ja = { package = "json", git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 my_reg = { workspace = true }
 EOF
-cat > "$TMP_DIR/ws_upd/mem_a/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_upd/mem_a/src/lib.pion" <<'EOF'
 import "ja"
 import "my_reg"
 pub fn fa() -> Int { ja::v() + my_reg::v() }
 EOF
-cat > "$TMP_DIR/ws_upd/mem_b/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_upd/mem_b/pion.toml" <<EOF
 [package]
 name = "mem_b"
 version = "0.1.0"
@@ -1457,7 +1448,7 @@ version = "0.1.0"
 [dependencies]
 jb = { package = "json", git = "file://$GIT_UPD", tag = "v0.1.0", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/ws_upd/mem_b/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_upd/mem_b/src/lib.pion" <<'EOF'
 import "jb"
 pub fn fb() -> Int { jb::v() }
 EOF
@@ -1491,12 +1482,12 @@ fi
 # (d) Breaking sibling member B on `pionc update my_reg` from member A MUST fail & restore all files byte-for-byte!
 GIT_BRK="$TMP_DIR/git_brk_repo"
 mkdir -p "$GIT_BRK/src"
-cat > "$GIT_BRK/pion.toml" <<'EOF'
+wf > "$GIT_BRK/pion.toml" <<'EOF'
 [package]
 name = "brklib"
 version = "0.1.0"
 EOF
-cat > "$GIT_BRK/src/lib.pion" <<'EOF'
+wf > "$GIT_BRK/src/lib.pion" <<'EOF'
 pub fn common() -> Int { 1 }
 pub fn only_v1() -> Int { 2 }
 EOF
@@ -1506,7 +1497,7 @@ git -C "$GIT_BRK" config user.name "Pion Test"
 git -C "$GIT_BRK" add .
 git -C "$GIT_BRK" commit -q -m "v1"
 git -C "$GIT_BRK" tag v1
-cat > "$GIT_BRK/src/lib.pion" <<'EOF'
+wf > "$GIT_BRK/src/lib.pion" <<'EOF'
 pub fn common() -> Int { 10 }
 EOF
 git -C "$GIT_BRK" add .
@@ -1515,7 +1506,7 @@ git -C "$GIT_BRK" tag v2
 
 REG_BRK="$TMP_DIR/reg_brk_idx"
 mkdir -p "$REG_BRK/index"
-cat > "$REG_BRK/index/brklib.toml" <<EOF
+wf > "$REG_BRK/index/brklib.toml" <<EOF
 name = "brklib"
 version = "0.2.0"
 git = "file://$GIT_BRK"
@@ -1528,14 +1519,14 @@ git -C "$REG_BRK" add .
 git -C "$REG_BRK" commit -q -m "idx"
 
 mkdir -p "$TMP_DIR/ws_brk/ma/src" "$TMP_DIR/ws_brk/mb/src"
-cat > "$TMP_DIR/ws_brk/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_brk/pion.toml" <<EOF
 [workspace]
 members = ["ma", "mb"]
 
 [workspace.dependencies]
 my_brk = { package = "brklib", git = "file://$GIT_BRK", tag = "v1", version = "0.1.0", registry = "file://$REG_BRK" }
 EOF
-cat > "$TMP_DIR/ws_brk/ma_real_pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_brk/ma_real_pion.toml" <<'EOF'
 [package]
 name = "ma"
 version = "0.1.0"
@@ -1544,11 +1535,11 @@ version = "0.1.0"
 my_brk = { workspace = true }
 EOF
 ln -s "$TMP_DIR/ws_brk/ma_real_pion.toml" "$TMP_DIR/ws_brk/ma/pion.toml"
-cat > "$TMP_DIR/ws_brk/ma/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_brk/ma/src/lib.pion" <<'EOF'
 import "my_brk"
 pub fn fa() -> Int { my_brk::common() }
 EOF
-cat > "$TMP_DIR/ws_brk/mb/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_brk/mb/pion.toml" <<'EOF'
 [package]
 name = "mb"
 version = "0.1.0"
@@ -1556,7 +1547,7 @@ version = "0.1.0"
 [dependencies]
 my_brk = { workspace = true }
 EOF
-cat > "$TMP_DIR/ws_brk/mb/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_brk/mb/src/lib.pion" <<'EOF'
 import "my_brk"
 pub fn fb() -> Int { my_brk::only_v1() }
 EOF
@@ -1587,12 +1578,12 @@ fi
 #     sibling B's floating `stable` pin at `X` (NOT float to upstream `Y`)!
 GIT_FLT="$TMP_DIR/git_flt_repo"
 mkdir -p "$GIT_FLT/src"
-cat > "$GIT_FLT/pion.toml" <<'EOF'
+wf > "$GIT_FLT/pion.toml" <<'EOF'
 [package]
 name = "fltlib"
 version = "0.1.0"
 EOF
-cat > "$GIT_FLT/src/lib.pion" <<'EOF'
+wf > "$GIT_FLT/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 1 }
 EOF
 git_fixture_init "$GIT_FLT"
@@ -1605,7 +1596,7 @@ FLT_X="$(git -C "$GIT_FLT" rev-parse HEAD)"
 
 REG_FLT="$TMP_DIR/reg_flt_idx"
 mkdir -p "$REG_FLT/index"
-cat > "$REG_FLT/index/fltlib.toml" <<EOF
+wf > "$REG_FLT/index/fltlib.toml" <<EOF
 name = "fltlib"
 version = "0.1.0"
 git = "file://$GIT_FLT"
@@ -1618,11 +1609,11 @@ git -C "$REG_FLT" add .
 git -C "$REG_FLT" commit -q -m "idx-v1"
 
 mkdir -p "$TMP_DIR/ws_flt/ma/src" "$TMP_DIR/ws_flt/mb/src"
-cat > "$TMP_DIR/ws_flt/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_flt/pion.toml" <<'EOF'
 [workspace]
 members = ["ma", "mb"]
 EOF
-cat > "$TMP_DIR/ws_flt/ma/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_flt/ma/pion.toml" <<EOF
 [package]
 name = "ma"
 version = "0.1.0"
@@ -1630,11 +1621,11 @@ version = "0.1.0"
 [dependencies]
 my_flt = { package = "fltlib", git = "file://$GIT_FLT", branch = "stable", version = "0.1.0", registry = "file://$REG_FLT" }
 EOF
-cat > "$TMP_DIR/ws_flt/ma/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_flt/ma/src/lib.pion" <<'EOF'
 import "my_flt"
 pub fn fa() -> Int { my_flt::v() }
 EOF
-cat > "$TMP_DIR/ws_flt/mb/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_flt/mb/pion.toml" <<EOF
 [package]
 name = "mb"
 version = "0.1.0"
@@ -1642,14 +1633,14 @@ version = "0.1.0"
 [dependencies]
 fb_dep = { package = "fltlib", git = "file://$GIT_FLT", branch = "stable" }
 EOF
-cat > "$TMP_DIR/ws_flt/mb/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_flt/mb/src/lib.pion" <<'EOF'
 import "fb_dep"
 pub fn fb() -> Int { fb_dep::v() }
 EOF
 "$PIONC" fetch "$TMP_DIR/ws_flt" >/dev/null
 
 # Advance upstream `stable` to Y and publish tag `v2` (at Z) in registry
-cat > "$GIT_FLT/src/lib.pion" <<'EOF'
+wf > "$GIT_FLT/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 99 }
 EOF
 git -C "$GIT_FLT" add .
@@ -1657,7 +1648,7 @@ git -C "$GIT_FLT" commit -q -m "stable-Y"
 FLT_Y="$(git -C "$GIT_FLT" rev-parse HEAD)"
 
 git -C "$GIT_FLT" checkout -q -b rel_v2 "$FLT_X"
-cat > "$GIT_FLT/src/lib.pion" <<'EOF'
+wf > "$GIT_FLT/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 2 }
 EOF
 git -C "$GIT_FLT" add .
@@ -1666,7 +1657,7 @@ git -C "$GIT_FLT" tag v2
 FLT_Z="$(git -C "$GIT_FLT" rev-parse HEAD)"
 git -C "$GIT_FLT" checkout -q stable
 
-cat > "$REG_FLT/index/fltlib.toml" <<EOF
+wf > "$REG_FLT/index/fltlib.toml" <<EOF
 name = "fltlib"
 version = "0.2.0"
 git = "file://$GIT_FLT"
@@ -1689,12 +1680,12 @@ echo "16. Workspace member targeted/no-arg update, sibling pin stability & symli
 #     (b) `pionc update` with unreadable `pion.lock` fails without modifying files
 # ============================================================================
 mkdir -p "$TMP_DIR/sym_test_real/src"
-cat > "$TMP_DIR/sym_test_real/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_test_real/pion.toml" <<'EOF'
 [package]
 name = "sym_test"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sym_test_real/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sym_test_real/src/lib.pion" <<'EOF'
 pub fn add(a : Int, b : Int) -> Int { a + b }
 
 test "symlinked root runs tests" {
@@ -1733,11 +1724,11 @@ fi
 # (c) `pionc remove` with read-only workspace root (pion.lock write fails) must fail & restore member pion.toml
 if [ "$(id -u)" -ne 0 ]; then
   mkdir -p "$TMP_DIR/ws_ro/m/src"
-  cat > "$TMP_DIR/ws_ro/pion.toml" <<'EOF'
+  wf > "$TMP_DIR/ws_ro/pion.toml" <<'EOF'
 [workspace]
 members = ["m"]
 EOF
-  cat > "$TMP_DIR/ws_ro/m/pion.toml" <<EOF
+  wf > "$TMP_DIR/ws_ro/m/pion.toml" <<EOF
 [package]
 name = "m"
 version = "0.1.0"
@@ -1745,7 +1736,7 @@ version = "0.1.0"
 [dependencies]
 j = { package = "json", git = "file://$GIT_REPO", tag = "v1", subdir = "packages/json" }
 EOF
-  cat > "$TMP_DIR/ws_ro/m/src/lib.pion" <<'EOF'
+  wf > "$TMP_DIR/ws_ro/m/src/lib.pion" <<'EOF'
 import "j"
 pub fn f() -> Int { j::ver() }
 EOF
@@ -1770,19 +1761,19 @@ EOF
 fi
 # (d) `pionc check --json <symlink_to_ws>` preserves caller symlink prefix in diagnostic & fix-it `file`
 mkdir -p "$TMP_DIR/sym_diag_real/pkg_a/src" "$TMP_DIR/sym_diag_real/pkg_b/src"
-cat > "$TMP_DIR/sym_diag_real/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_diag_real/pion.toml" <<'EOF'
 [workspace]
 members = ["pkg_a", "pkg_b"]
 EOF
-cat > "$TMP_DIR/sym_diag_real/pkg_a/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_diag_real/pkg_a/pion.toml" <<'EOF'
 [package]
 name = "pkg_a"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sym_diag_real/pkg_a/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sym_diag_real/pkg_a/src/lib.pion" <<'EOF'
 pub fn bad_a() -> Int { "not_int" }
 EOF
-cat > "$TMP_DIR/sym_diag_real/pkg_b/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_diag_real/pkg_b/pion.toml" <<'EOF'
 [package]
 name = "pkg_b"
 version = "0.1.0"
@@ -1790,7 +1781,7 @@ version = "0.1.0"
 [dependencies]
 pkg_a = { path = "../pkg_a" }
 EOF
-cat > "$TMP_DIR/sym_diag_real/pkg_b/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sym_diag_real/pkg_b/src/lib.pion" <<'EOF'
 import "pkg_a"
 pub fn bad_b() -> Int {
   let _ = pkg_a::bad_a()
@@ -1819,23 +1810,23 @@ echo "17. pionc test/check via symlinked dir + unreadable pion.lock + read-only 
 mkdir -p "$TMP_DIR/sym_rel/real/packages/lib/src" \
          "$TMP_DIR/sym_rel/real/packages/app/src" \
          "$TMP_DIR/sym_rel/view/lib/src"
-cat > "$TMP_DIR/sym_rel/real/packages/lib/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_rel/real/packages/lib/pion.toml" <<'EOF'
 [package]
 name = "lib"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sym_rel/real/packages/lib/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sym_rel/real/packages/lib/src/lib.pion" <<'EOF'
 pub fn num() -> Int { 111 }
 EOF
-cat > "$TMP_DIR/sym_rel/view/lib/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_rel/view/lib/pion.toml" <<'EOF'
 [package]
 name = "lib"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sym_rel/view/lib/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sym_rel/view/lib/src/lib.pion" <<'EOF'
 pub fn num() -> Int { 999 }
 EOF
-cat > "$TMP_DIR/sym_rel/real/packages/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_rel/real/packages/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -1843,7 +1834,7 @@ version = "0.1.0"
 [dependencies]
 lib = { path = "../lib" }
 EOF
-cat > "$TMP_DIR/sym_rel/real/packages/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/sym_rel/real/packages/app/src/main.pion" <<'EOF'
 import "lib"
 
 pub fn main(world : World) -> Int {
@@ -1857,19 +1848,19 @@ run_native_and_wasm "$TMP_DIR/sym_rel/view/app" "rel=111" "sym_rel_view"
 
 # (b) Member `pionc add` preserves sibling member's same-name different-source pin
 mkdir -p "$TMP_DIR/ws_add/ma/src" "$TMP_DIR/ws_add/mb/src"
-cat > "$TMP_DIR/ws_add/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_add/pion.toml" <<'EOF'
 [workspace]
 members = ["ma", "mb"]
 EOF
-cat > "$TMP_DIR/ws_add/ma/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_add/ma/pion.toml" <<'EOF'
 [package]
 name = "ma"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/ws_add/ma/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_add/ma/src/lib.pion" <<'EOF'
 pub fn fa() -> Int { 1 }
 EOF
-cat > "$TMP_DIR/ws_add/mb/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_add/mb/pion.toml" <<EOF
 [package]
 name = "mb"
 version = "0.1.0"
@@ -1877,7 +1868,7 @@ version = "0.1.0"
 [dependencies]
 json = { git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/ws_add/mb/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_add/mb/src/lib.pion" <<'EOF'
 import "json"
 pub fn fb() -> Int { json::v() }
 EOF
@@ -1892,7 +1883,7 @@ fi
 
 # (c) Early load failure preserves symlinked `pion.lock` untouched
 mkdir -p "$TMP_DIR/sym_lock/app/src"
-cat > "$TMP_DIR/sym_lock/app/pion.toml" <<EOF
+wf > "$TMP_DIR/sym_lock/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -1900,7 +1891,7 @@ version = "0.1.0"
 [dependencies]
 j = { package = "json", git = "file://$GIT_REPO", tag = "v1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/sym_lock/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/sym_lock/app/src/main.pion" <<'EOF'
 import "j"
 pub fn main() -> Int { j::ver() }
 EOF
@@ -1909,7 +1900,7 @@ mv "$TMP_DIR/sym_lock/app/pion.lock" "$TMP_DIR/sym_lock/real_pion.lock"
 ln -s "$TMP_DIR/sym_lock/real_pion.lock" "$TMP_DIR/sym_lock/app/pion.lock"
 SYM_LOCK_BEFORE="$(cat "$TMP_DIR/sym_lock/app/pion.lock")"
 # Add a missing path dep so `pionc update` fails early during workspace load (before writing lock)
-cat >> "$TMP_DIR/sym_lock/app/pion.toml" <<'EOF'
+wf >> "$TMP_DIR/sym_lock/app/pion.toml" <<'EOF'
 missing_dep = { path = "../does_not_exist_r6" }
 EOF
 set +e
@@ -1952,19 +1943,19 @@ fi
 
 # (b) External symlink to workspace member finds enclosing workspace & updates root pion.lock only
 mkdir -p "$TMP_DIR/ws_ext_sym/ma/src" "$TMP_DIR/ws_ext_sym/mb/src" "$TMP_DIR/ext_view"
-cat > "$TMP_DIR/ws_ext_sym/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_ext_sym/pion.toml" <<'EOF'
 [workspace]
 members = ["ma", "mb"]
 EOF
-cat > "$TMP_DIR/ws_ext_sym/ma/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_ext_sym/ma/pion.toml" <<'EOF'
 [package]
 name = "ma"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/ws_ext_sym/ma/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_ext_sym/ma/src/lib.pion" <<'EOF'
 pub fn fa() -> Int { 1 }
 EOF
-cat > "$TMP_DIR/ws_ext_sym/mb/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_ext_sym/mb/pion.toml" <<EOF
 [package]
 name = "mb"
 version = "0.1.0"
@@ -1972,7 +1963,7 @@ version = "0.1.0"
 [dependencies]
 json = { git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/ws_ext_sym/mb/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_ext_sym/mb/src/lib.pion" <<'EOF'
 import "json"
 pub fn fb() -> Int { json::v() }
 EOF
@@ -1991,20 +1982,20 @@ fi
 mkdir -p "$TMP_DIR/sym_add/real2/packages/lib/src" \
          "$TMP_DIR/sym_add/real2/packages/app/src" \
          "$TMP_DIR/sym_add/view2"
-cat > "$TMP_DIR/sym_add/real2/packages/lib/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_add/real2/packages/lib/pion.toml" <<'EOF'
 [package]
 name = "lib"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sym_add/real2/packages/lib/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/sym_add/real2/packages/lib/src/lib.pion" <<'EOF'
 pub fn val_r7() -> Int { 777 }
 EOF
-cat > "$TMP_DIR/sym_add/real2/packages/app/pion.toml" <<'EOF'
+wf > "$TMP_DIR/sym_add/real2/packages/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/sym_add/real2/packages/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/sym_add/real2/packages/app/src/main.pion" <<'EOF'
 pub fn main(world : World) -> Int {
   io_println(world, "init")
   0
@@ -2012,7 +2003,7 @@ pub fn main(world : World) -> Int {
 EOF
 ln -s "$TMP_DIR/sym_add/real2/packages/app" "$TMP_DIR/sym_add/view2/app"
 "$PIONC" add --json lib --path ../lib "$TMP_DIR/sym_add/view2/app" | grep -q '"ok":true'
-cat > "$TMP_DIR/sym_add/real2/packages/app/src/main.pion" <<'EOF'
+wf > "$TMP_DIR/sym_add/real2/packages/app/src/main.pion" <<'EOF'
 import "lib"
 
 pub fn main(world : World) -> Int {
@@ -2025,20 +2016,20 @@ run_native_and_wasm "$TMP_DIR/sym_add/view2/app" "r7=777" "sym_add_view2"
 # (d) Outward member symlink (`ws_out_sym/ma -> ext_member/ma`) finds enclosing workspace
 #     and updates ONLY `ws_out_sym/pion.lock` (preserving sibling pin, never writing `ext_member/ma/pion.lock`)
 mkdir -p "$TMP_DIR/ext_member/ma/src" "$TMP_DIR/ws_out_sym/mb/src"
-cat > "$TMP_DIR/ws_out_sym/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_out_sym/pion.toml" <<'EOF'
 [workspace]
 members = ["ma", "mb"]
 EOF
-cat > "$TMP_DIR/ext_member/ma/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ext_member/ma/pion.toml" <<'EOF'
 [package]
 name = "ma"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/ext_member/ma/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ext_member/ma/src/lib.pion" <<'EOF'
 pub fn fa_out() -> Int { 2 }
 EOF
 ln -s "$TMP_DIR/ext_member/ma" "$TMP_DIR/ws_out_sym/ma"
-cat > "$TMP_DIR/ws_out_sym/mb/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_out_sym/mb/pion.toml" <<EOF
 [package]
 name = "mb"
 version = "0.1.0"
@@ -2046,7 +2037,7 @@ version = "0.1.0"
 [dependencies]
 json = { git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/ws_out_sym/mb/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_out_sym/mb/src/lib.pion" <<'EOF'
 import "json"
 pub fn fb_out() -> Int { json::v() }
 EOF
@@ -2064,19 +2055,19 @@ fi
 #     `pionc add` on `ma` must fail citing `mb`, keep `ma/pion.toml` & `ws/pion.lock` byte-identical,
 #     and never create `ma/pion.lock`.
 mkdir -p "$TMP_DIR/ws_missing_sib/ma/src" "$TMP_DIR/ws_missing_sib/mb/src"
-cat > "$TMP_DIR/ws_missing_sib/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_missing_sib/pion.toml" <<'EOF'
 [workspace]
 members = ["ma", "mb"]
 EOF
-cat > "$TMP_DIR/ws_missing_sib/ma/pion.toml" <<'EOF'
+wf > "$TMP_DIR/ws_missing_sib/ma/pion.toml" <<'EOF'
 [package]
 name = "ma"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/ws_missing_sib/ma/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_missing_sib/ma/src/lib.pion" <<'EOF'
 pub fn ma_fn() -> Int { 1 }
 EOF
-cat > "$TMP_DIR/ws_missing_sib/mb/pion.toml" <<EOF
+wf > "$TMP_DIR/ws_missing_sib/mb/pion.toml" <<EOF
 [package]
 name = "mb"
 version = "0.1.0"
@@ -2084,7 +2075,7 @@ version = "0.1.0"
 [dependencies]
 json = { git = "file://$GIT_UPD", branch = "b1", subdir = "packages/json" }
 EOF
-cat > "$TMP_DIR/ws_missing_sib/mb/src/lib.pion" <<'EOF'
+wf > "$TMP_DIR/ws_missing_sib/mb/src/lib.pion" <<'EOF'
 import "json"
 pub fn mb_fn() -> Int { json::v() }
 EOF
@@ -2159,12 +2150,12 @@ echo "20. Legacy writable git checkout repair & symlink fail-closed guard (check
 MONO_WORK="$TMP_DIR/mono_work"
 MONO_GIT="$TMP_DIR/mono_pkgs.git"
 mkdir -p "$MONO_WORK/packages/proxy/src" "$MONO_WORK/packages/shadowsocks/src"
-cat > "$MONO_WORK/packages/proxy/pion.toml" <<'EOF'
+wf > "$MONO_WORK/packages/proxy/pion.toml" <<'EOF'
 [package]
 name = "proxy"
 version = "0.1.0"
 EOF
-cat > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
+wf > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
 pub struct Addr {
   pub port : Int
 }
@@ -2175,7 +2166,7 @@ pub fn make_addr(p : Int) -> Addr {
 
 pub fn addr_tag() -> Int { 10 }
 EOF
-cat > "$MONO_WORK/packages/shadowsocks/pion.toml" <<'EOF'
+wf > "$MONO_WORK/packages/shadowsocks/pion.toml" <<'EOF'
 [package]
 name = "shadowsocks"
 version = "0.1.0"
@@ -2183,7 +2174,7 @@ version = "0.1.0"
 [dependencies]
 proxy = { path = "../proxy" }
 EOF
-cat > "$MONO_WORK/packages/shadowsocks/src/lib.pion" <<'EOF'
+wf > "$MONO_WORK/packages/shadowsocks/src/lib.pion" <<'EOF'
 import "proxy"
 
 pub fn wrap(a : proxy::Addr) -> Int {
@@ -2203,7 +2194,7 @@ git -C "$MONO_WORK" tag proxy-v0.1.0
 git -C "$MONO_WORK" tag ss-v0.1.0
 REV_SS="$(git -C "$MONO_WORK" rev-parse HEAD)"
 
-cat > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
+wf > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
 pub struct Addr {
   pub port : Int
 }
@@ -2219,7 +2210,7 @@ git -C "$MONO_WORK" commit -q -m "proxy v0.1.1"
 git -C "$MONO_WORK" tag proxy-v0.1.1
 REV_P1="$(git -C "$MONO_WORK" rev-parse HEAD)"
 
-cat > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
+wf > "$MONO_WORK/packages/proxy/src/lib.pion" <<'EOF'
 pub struct Addr {
   pub port : Int
 }
@@ -2244,11 +2235,11 @@ REV_P2_12="$(printf '%s' "$REV_P2" | cut -c1-12)"
 #      member B depends on A (path) + shadowsocks@ss-v0.1.0 (which has path = "../proxy").
 WS_TERN="$TMP_DIR/ws_tern"
 mkdir -p "$WS_TERN/packages/tern_proxy/src" "$WS_TERN/packages/tern_daemon/src"
-cat > "$WS_TERN/pion.toml" <<'EOF'
+wf > "$WS_TERN/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/tern_proxy", "packages/tern_daemon"]
 EOF
-cat > "$WS_TERN/packages/tern_proxy/pion.toml" <<EOF
+wf > "$WS_TERN/packages/tern_proxy/pion.toml" <<EOF
 [package]
 name = "tern_proxy"
 version = "0.1.0"
@@ -2256,14 +2247,14 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
 EOF
-cat > "$WS_TERN/packages/tern_proxy/src/lib.pion" <<'EOF'
+wf > "$WS_TERN/packages/tern_proxy/src/lib.pion" <<'EOF'
 import "proxy"
 
 pub fn mk(p : Int) -> proxy::Addr {
   proxy::make_addr(p)
 }
 EOF
-cat > "$WS_TERN/packages/tern_daemon/pion.toml" <<EOF
+wf > "$WS_TERN/packages/tern_daemon/pion.toml" <<EOF
 [package]
 name = "tern_daemon"
 version = "0.1.0"
@@ -2272,7 +2263,7 @@ version = "0.1.0"
 tern_proxy = { path = "../tern_proxy" }
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$WS_TERN/packages/tern_daemon/src/main.pion" <<'EOF'
+wf > "$WS_TERN/packages/tern_daemon/src/main.pion" <<'EOF'
 import "tern_proxy"
 import "shadowsocks"
 
@@ -2285,7 +2276,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-cat > "$WS_TERN/packages/tern_daemon/src/daemon_test.pion" <<'EOF'
+wf > "$WS_TERN/packages/tern_daemon/src/daemon_test.pion" <<'EOF'
 test "monorepo diamond converges to proxy-v0.1.1" {
   if run_val() != 27 {
     panic("expected 27")
@@ -2306,11 +2297,11 @@ run_native_and_wasm "$WS_TERN/packages/tern_daemon" "tern=27" "tern_monorepo_dia
 #      and E_TYPE_MISMATCH fixit lists both conflicting git sources without raw canon_id hash.
 WS_SPLIT="$TMP_DIR/ws_split"
 mkdir -p "$WS_SPLIT/packages/member_a/src" "$WS_SPLIT/packages/member_b/src" "$WS_SPLIT/packages/app/src"
-cat > "$WS_SPLIT/pion.toml" <<'EOF'
+wf > "$WS_SPLIT/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/member_a", "packages/member_b", "packages/app"]
 EOF
-cat > "$WS_SPLIT/packages/member_a/pion.toml" <<EOF
+wf > "$WS_SPLIT/packages/member_a/pion.toml" <<EOF
 [package]
 name = "member_a"
 version = "0.1.0"
@@ -2318,11 +2309,11 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
 EOF
-cat > "$WS_SPLIT/packages/member_a/src/lib.pion" <<'EOF'
+wf > "$WS_SPLIT/packages/member_a/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn mk_a(p : Int) -> proxy::Addr { proxy::make_addr(p) }
 EOF
-cat > "$WS_SPLIT/packages/member_b/pion.toml" <<EOF
+wf > "$WS_SPLIT/packages/member_b/pion.toml" <<EOF
 [package]
 name = "member_b"
 version = "0.1.0"
@@ -2330,11 +2321,11 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.2", subdir = "packages/proxy" }
 EOF
-cat > "$WS_SPLIT/packages/member_b/src/lib.pion" <<'EOF'
+wf > "$WS_SPLIT/packages/member_b/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn tag_b() -> Int { proxy::addr_tag() }
 EOF
-cat > "$WS_SPLIT/packages/app/pion.toml" <<EOF
+wf > "$WS_SPLIT/packages/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -2344,7 +2335,7 @@ member_a = { path = "../member_a" }
 member_b = { path = "../member_b" }
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$WS_SPLIT/packages/app/src/main.pion" <<'EOF'
+wf > "$WS_SPLIT/packages/app/src/main.pion" <<'EOF'
 import "member_a"
 import "member_b"
 import "shadowsocks"
@@ -2395,38 +2386,38 @@ check_split_diag "build" "$SP_BLD_OUT" "$SP_BLD_RC"
 #       emit `loaded from multiple sources`.
 SPLIT_FILT="$TMP_DIR/split_diag_filter"
 mkdir -p "$SPLIT_FILT/a/json/src" "$SPLIT_FILT/b/json/src" "$SPLIT_FILT/mid/src" "$SPLIT_FILT/app_unrel/src" "$SPLIT_FILT/app_same/src"
-cat > "$SPLIT_FILT/a/json/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/a/json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-cat > "$SPLIT_FILT/a/json/src/lib.pion" <<'EOF'
+wf > "$SPLIT_FILT/a/json/src/lib.pion" <<'EOF'
 pub struct Tag { x : Int }
 pub struct Other { y : Int }
 pub fn mk() -> Tag { Tag::{ x: 1 } }
 pub fn mk_other() -> Other { Other::{ y: 2 } }
 EOF
-cat > "$SPLIT_FILT/b/json/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/b/json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-cat > "$SPLIT_FILT/b/json/src/lib.pion" <<'EOF'
+wf > "$SPLIT_FILT/b/json/src/lib.pion" <<'EOF'
 pub struct Tag { x : Int }
 pub fn mk() -> Tag { Tag::{ x: 9 } }
 EOF
-cat > "$SPLIT_FILT/mid/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/mid/pion.toml" <<'EOF'
 [package]
 name = "mid"
 version = "0.1.0"
 [dependencies]
 json = { path = "../b/json" }
 EOF
-cat > "$SPLIT_FILT/mid/src/lib.pion" <<'EOF'
+wf > "$SPLIT_FILT/mid/src/lib.pion" <<'EOF'
 import "json"
 pub fn mid_val() -> Int { json::mk().x }
 EOF
-cat > "$SPLIT_FILT/app_unrel/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/app_unrel/pion.toml" <<'EOF'
 [package]
 name = "app_unrel"
 version = "0.1.0"
@@ -2434,7 +2425,7 @@ version = "0.1.0"
 json = { path = "../a/json" }
 mid = { path = "../mid" }
 EOF
-cat > "$SPLIT_FILT/app_unrel/src/main.pion" <<'EOF'
+wf > "$SPLIT_FILT/app_unrel/src/main.pion" <<'EOF'
 import "json"
 import "mid"
 pub fn main() -> Int {
@@ -2443,7 +2434,7 @@ pub fn main() -> Int {
   0
 }
 EOF
-cat > "$SPLIT_FILT/app_same/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/app_same/pion.toml" <<'EOF'
 [package]
 name = "app_same"
 version = "0.1.0"
@@ -2451,7 +2442,7 @@ version = "0.1.0"
 json = { path = "../a/json" }
 mid = { path = "../mid" }
 EOF
-cat > "$SPLIT_FILT/app_same/src/main.pion" <<'EOF'
+wf > "$SPLIT_FILT/app_same/src/main.pion" <<'EOF'
 import "json"
 import "mid"
 pub fn main() -> Int {
@@ -2480,12 +2471,12 @@ XREPO_A="$TMP_DIR/xrepo_json_a.git"
 XREPO_B="$TMP_DIR/xrepo_json_b.git"
 for XR in "$XREPO_A" "$XREPO_B"; do
   mkdir -p "$XR/json/src"
-  cat > "$XR/json/pion.toml" <<'EOF'
+  wf > "$XR/json/pion.toml" <<'EOF'
 [package]
 name = "json"
 version = "0.1.0"
 EOF
-  cat > "$XR/json/src/lib.pion" <<'EOF'
+  wf > "$XR/json/src/lib.pion" <<'EOF'
 pub struct Tag { x : Int }
 pub fn mk() -> Tag { Tag::{ x: 1 } }
 EOF
@@ -2498,18 +2489,18 @@ done
 REV_XA="$(git -C "$XREPO_A" rev-parse HEAD)"
 REV_XB="$(git -C "$XREPO_B" rev-parse HEAD)"
 mkdir -p "$SPLIT_FILT/xmid/src" "$SPLIT_FILT/xapp/src"
-cat > "$SPLIT_FILT/xmid/pion.toml" <<EOF
+wf > "$SPLIT_FILT/xmid/pion.toml" <<EOF
 [package]
 name = "xmid"
 version = "0.1.0"
 [dependencies]
 json = { git = "file://$XREPO_B", rev = "$REV_XB", subdir = "json" }
 EOF
-cat > "$SPLIT_FILT/xmid/src/lib.pion" <<'EOF'
+wf > "$SPLIT_FILT/xmid/src/lib.pion" <<'EOF'
 import "json"
 pub fn mk_b() -> json::Tag { json::mk() }
 EOF
-cat > "$SPLIT_FILT/xapp/pion.toml" <<EOF
+wf > "$SPLIT_FILT/xapp/pion.toml" <<EOF
 [package]
 name = "xapp"
 version = "0.1.0"
@@ -2517,7 +2508,7 @@ version = "0.1.0"
 json = { git = "file://$XREPO_A", rev = "$REV_XA", subdir = "json" }
 xmid = { path = "../xmid" }
 EOF
-cat > "$SPLIT_FILT/xapp/src/main.pion" <<'EOF'
+wf > "$SPLIT_FILT/xapp/src/main.pion" <<'EOF'
 import "json"
 import "xmid"
 pub fn main() -> Int {
@@ -2545,34 +2536,34 @@ fi
 
 # (c) Root-package self-collision (`Addr` vs `proxy::Addr`, plus path-only wording):
 mkdir -p "$SPLIT_FILT/self_other/src" "$SPLIT_FILT/self_mid/src" "$SPLIT_FILT/self_root/src"
-cat > "$SPLIT_FILT/self_other/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/self_other/pion.toml" <<'EOF'
 [package]
 name = "proxy"
 version = "0.1.0"
 EOF
-cat > "$SPLIT_FILT/self_other/src/lib.pion" <<'EOF'
+wf > "$SPLIT_FILT/self_other/src/lib.pion" <<'EOF'
 pub struct Addr { port : Int }
 pub fn mk() -> Addr { Addr::{ port: 80 } }
 EOF
-cat > "$SPLIT_FILT/self_mid/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/self_mid/pion.toml" <<'EOF'
 [package]
 name = "self_mid"
 version = "0.1.0"
 [dependencies]
 proxy = { path = "../self_other" }
 EOF
-cat > "$SPLIT_FILT/self_mid/src/lib.pion" <<'EOF'
+wf > "$SPLIT_FILT/self_mid/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn mk_other() -> proxy::Addr { proxy::mk() }
 EOF
-cat > "$SPLIT_FILT/self_root/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/self_root/pion.toml" <<'EOF'
 [package]
 name = "proxy"
 version = "0.1.0"
 [dependencies]
 self_mid = { path = "../self_mid" }
 EOF
-cat > "$SPLIT_FILT/self_root/src/main.pion" <<'EOF'
+wf > "$SPLIT_FILT/self_root/src/main.pion" <<'EOF'
 import "self_mid"
 pub struct Addr { port : Int }
 pub fn main() -> Int {
@@ -2599,18 +2590,18 @@ fi
 #     vs `file://$XREPO_A/.git`) MUST be recognized as the SAME repo (align rev/tag),
 #     NOT falsely labeled as "different repositories".
 mkdir -p "$SPLIT_FILT/same_url_mid/src" "$SPLIT_FILT/same_url_app/src"
-cat > "$SPLIT_FILT/same_url_mid/pion.toml" <<EOF
+wf > "$SPLIT_FILT/same_url_mid/pion.toml" <<EOF
 [package]
 name = "same_url_mid"
 version = "0.1.0"
 [dependencies]
 json = { git = "file://$XREPO_A/.git", rev = "$REV_XA", subdir = "json" }
 EOF
-cat > "$SPLIT_FILT/same_url_mid/src/lib.pion" <<'EOF'
+wf > "$SPLIT_FILT/same_url_mid/src/lib.pion" <<'EOF'
 import "json"
 pub fn mk_alt() -> json::Tag { json::mk() }
 EOF
-cat > "$SPLIT_FILT/same_url_app/pion.toml" <<EOF
+wf > "$SPLIT_FILT/same_url_app/pion.toml" <<EOF
 [package]
 name = "same_url_app"
 version = "0.1.0"
@@ -2618,7 +2609,7 @@ version = "0.1.0"
 json = { git = "file://$XREPO_A", rev = "$REV_XA", subdir = "json" }
 same_url_mid = { path = "../same_url_mid" }
 EOF
-cat > "$SPLIT_FILT/same_url_app/src/main.pion" <<'EOF'
+wf > "$SPLIT_FILT/same_url_app/src/main.pion" <<'EOF'
 import "json"
 import "same_url_mid"
 pub fn main() -> Int {
@@ -2645,7 +2636,7 @@ fi
 #     mismatched against `json::Tag` while `json` is split in the graph must NOT emit
 #     `loaded from multiple sources`.
 mkdir -p "$SPLIT_FILT/app_local_tag/src"
-cat > "$SPLIT_FILT/app_local_tag/pion.toml" <<'EOF'
+wf > "$SPLIT_FILT/app_local_tag/pion.toml" <<'EOF'
 [package]
 name = "app_local_tag"
 version = "0.1.0"
@@ -2653,7 +2644,7 @@ version = "0.1.0"
 json = { path = "../a/json" }
 mid = { path = "../mid" }
 EOF
-cat > "$SPLIT_FILT/app_local_tag/src/main.pion" <<'EOF'
+wf > "$SPLIT_FILT/app_local_tag/src/main.pion" <<'EOF'
 import "json"
 import "mid"
 struct Tag { x : Int }
@@ -2680,15 +2671,15 @@ fi
 #      clobber the unaliased root pin for "proxy".
 ALIAS_PIN="$TMP_DIR/alias_pin_ws"
 mkdir -p "$ALIAS_PIN/local_alt_proxy/src" "$ALIAS_PIN/app/src"
-cat > "$ALIAS_PIN/local_alt_proxy/pion.toml" <<'EOF'
+wf > "$ALIAS_PIN/local_alt_proxy/pion.toml" <<'EOF'
 [package]
 name = "proxy"
 version = "0.1.0"
 EOF
-cat > "$ALIAS_PIN/local_alt_proxy/src/lib.pion" <<'EOF'
+wf > "$ALIAS_PIN/local_alt_proxy/src/lib.pion" <<'EOF'
 pub fn alt_val() -> Int { 99 }
 EOF
-cat > "$ALIAS_PIN/app/pion.toml" <<EOF
+wf > "$ALIAS_PIN/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -2698,7 +2689,7 @@ proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/pro
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 alt_proxy = { package = "proxy", path = "../local_alt_proxy" }
 EOF
-cat > "$ALIAS_PIN/app/src/main.pion" <<'EOF'
+wf > "$ALIAS_PIN/app/src/main.pion" <<'EOF'
 import "proxy"
 import "shadowsocks"
 import "alt_proxy"
@@ -2715,7 +2706,7 @@ run_native_and_wasm "$ALIAS_PIN/app" "alias_pin=124" "alias_pin_isolation"
 #      a transitive local path dep's conflicting pin (Tier 3: proxy-v0.1.2).
 P1_1="$TMP_DIR/p1_1_standalone_tier"
 mkdir -p "$P1_1/util/src" "$P1_1/app/src"
-cat > "$P1_1/util/pion.toml" <<EOF
+wf > "$P1_1/util/pion.toml" <<EOF
 [package]
 name = "util"
 version = "0.1.0"
@@ -2723,11 +2714,11 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.2", subdir = "packages/proxy" }
 EOF
-cat > "$P1_1/util/src/lib.pion" <<'EOF'
+wf > "$P1_1/util/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn util_tag() -> Int { proxy::addr_tag() }
 EOF
-cat > "$P1_1/app/pion.toml" <<EOF
+wf > "$P1_1/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -2737,7 +2728,7 @@ proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/pro
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 util = { path = "../util" }
 EOF
-cat > "$P1_1/app/src/main.pion" <<'EOF'
+wf > "$P1_1/app/src/main.pion" <<'EOF'
 import "proxy"
 import "shadowsocks"
 import "util"
@@ -2756,19 +2747,19 @@ run_native_and_wasm "$P1_1/app" "p1_1=55" "p1_1_tier2_beats_tier3"
 #      Tier-2 member git pin for the same git repo.
 P1_2="$TMP_DIR/p1_2_local_no_hijack"
 mkdir -p "$P1_2/proxy/src" "$P1_2/app/src"
-cat > "$P1_2/pion.toml" <<'EOF'
+wf > "$P1_2/pion.toml" <<'EOF'
 [workspace]
 members = ["proxy", "app"]
 EOF
-cat > "$P1_2/proxy/pion.toml" <<'EOF'
+wf > "$P1_2/proxy/pion.toml" <<'EOF'
 [package]
 name = "proxy"
 version = "0.1.0"
 EOF
-cat > "$P1_2/proxy/src/lib.pion" <<'EOF'
+wf > "$P1_2/proxy/src/lib.pion" <<'EOF'
 pub fn local_only() -> Int { 77 }
 EOF
-cat > "$P1_2/app/pion.toml" <<EOF
+wf > "$P1_2/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -2777,7 +2768,7 @@ version = "0.1.0"
 proxy = { path = "../proxy" }
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$P1_2/app/src/main.pion" <<'EOF'
+wf > "$P1_2/app/src/main.pion" <<'EOF'
 import "proxy"
 import "shadowsocks"
 
@@ -2794,14 +2785,14 @@ run_native_and_wasm "$P1_2/app" "p1_2=87" "p1_2_local_no_hijack"
 # 21f2. Tier-1 `[workspace.dependencies]` same-repo git pin MUST beat Tier-2 member git pin.
 P1_2T="$TMP_DIR/p1_2_tier1_git_beats_tier2"
 mkdir -p "$P1_2T/app/src" "$P1_2T/other/src"
-cat > "$P1_2T/pion.toml" <<EOF
+wf > "$P1_2T/pion.toml" <<EOF
 [workspace]
 members = ["app", "other"]
 
 [workspace.dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
 EOF
-cat > "$P1_2T/app/pion.toml" <<EOF
+wf > "$P1_2T/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -2810,7 +2801,7 @@ version = "0.1.0"
 proxy = { workspace = true }
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$P1_2T/app/src/main.pion" <<'EOF'
+wf > "$P1_2T/app/src/main.pion" <<'EOF'
 import "proxy"
 import "shadowsocks"
 
@@ -2819,7 +2810,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-cat > "$P1_2T/other/pion.toml" <<EOF
+wf > "$P1_2T/other/pion.toml" <<EOF
 [package]
 name = "other"
 version = "0.1.0"
@@ -2827,7 +2818,7 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.2", subdir = "packages/proxy" }
 EOF
-cat > "$P1_2T/other/src/lib.pion" <<'EOF'
+wf > "$P1_2T/other/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn other_tag() -> Int { proxy::addr_tag() }
 EOF
@@ -2842,11 +2833,11 @@ run_native_and_wasm "$P1_2T/app" "p1_2t=21" "p1_2t_tier1_git_beats_tier2"
 #      identical, and pass `--locked --offline` without fetching unrelated sibling deps.
 P1_3="$TMP_DIR/p1_3_invoc_indep"
 mkdir -p "$P1_3/packages/a/src" "$P1_3/packages/b/src"
-cat > "$P1_3/pion.toml" <<'EOF'
+wf > "$P1_3/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/a", "packages/b"]
 EOF
-cat > "$P1_3/packages/a/pion.toml" <<EOF
+wf > "$P1_3/packages/a/pion.toml" <<EOF
 [package]
 name = "a"
 version = "0.1.0"
@@ -2854,11 +2845,11 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "proxy-v0.1.1", subdir = "packages/proxy" }
 EOF
-cat > "$P1_3/packages/a/src/lib.pion" <<'EOF'
+wf > "$P1_3/packages/a/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn a_tag() -> Int { proxy::addr_tag() }
 EOF
-cat > "$P1_3/packages/b/pion.toml" <<EOF
+wf > "$P1_3/packages/b/pion.toml" <<EOF
 [package]
 name = "b"
 version = "0.1.0"
@@ -2866,7 +2857,7 @@ version = "0.1.0"
 [dependencies]
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$P1_3/packages/b/src/main.pion" <<'EOF'
+wf > "$P1_3/packages/b/src/main.pion" <<'EOF'
 import "shadowsocks"
 
 pub fn main(world : World) -> Int {
@@ -2874,7 +2865,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-cat > "$P1_3/packages/b/src/b_test.pion" <<'EOF'
+wf > "$P1_3/packages/b/src/b_test.pion" <<'EOF'
 import "shadowsocks"
 
 test "independent member resolves same Tier-2 pin from root and member" {
@@ -2893,7 +2884,7 @@ if [ "$(cat "$P1_3/pion.lock")" != "$P1_3_LOCK_BEFORE" ]; then
 fi
 # Lazy Tier-2 safety: adding an unrelated unreachable git dep on member `a` must NOT
 # break `pionc build/test --locked --offline` on independent member `b` (which never asks for it).
-cat >> "$P1_3/packages/a/pion.toml" <<'EOF'
+wf >> "$P1_3/packages/a/pion.toml" <<'EOF'
 unrelated_unreachable = { git = "file:///nonexistent/pion-lazy-pin-guard.git", tag = "v0" }
 EOF
 "$PIONC" test --locked --offline "$P1_3/packages/b" >/dev/null
@@ -2905,11 +2896,11 @@ MONO_GIT_MIRROR="$TMP_DIR/mono_pkgs_mirror.git"
 git clone -q --bare "$MONO_WORK" "$MONO_GIT_MIRROR"
 P2_C0="$TMP_DIR/p2_c_mirror_no_hijack"
 mkdir -p "$P2_C0/packages/m2/src" "$P2_C0/packages/b/src"
-cat > "$P2_C0/pion.toml" <<'EOF'
+wf > "$P2_C0/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/m2", "packages/b"]
 EOF
-cat > "$P2_C0/packages/m2/pion.toml" <<EOF
+wf > "$P2_C0/packages/m2/pion.toml" <<EOF
 [package]
 name = "m2"
 version = "0.1.0"
@@ -2917,11 +2908,11 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT_MIRROR", rev = "$REV_P1", subdir = "packages/proxy" }
 EOF
-cat > "$P2_C0/packages/m2/src/lib.pion" <<'EOF'
+wf > "$P2_C0/packages/m2/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn t2() -> Int { proxy::addr_tag() }
 EOF
-cat > "$P2_C0/packages/b/pion.toml" <<EOF
+wf > "$P2_C0/packages/b/pion.toml" <<EOF
 [package]
 name = "b"
 version = "0.1.0"
@@ -2929,7 +2920,7 @@ version = "0.1.0"
 [dependencies]
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$P2_C0/packages/b/src/main.pion" <<'EOF'
+wf > "$P2_C0/packages/b/src/main.pion" <<'EOF'
 import "shadowsocks"
 
 pub fn main(world : World) -> Int {
@@ -2942,11 +2933,11 @@ run_native_and_wasm "$P2_C0/packages/b" "p2_c0=10" "p2_c_mirror_no_hijack"
 
 P2_C="$TMP_DIR/p2_c_distinct_url_same_repo_converge"
 mkdir -p "$P2_C/packages/m1/src" "$P2_C/packages/m2/src" "$P2_C/packages/b/src"
-cat > "$P2_C/pion.toml" <<'EOF'
+wf > "$P2_C/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/m1", "packages/m2", "packages/b"]
 EOF
-cat > "$P2_C/packages/m1/pion.toml" <<EOF
+wf > "$P2_C/packages/m1/pion.toml" <<EOF
 [package]
 name = "m1"
 version = "0.1.0"
@@ -2954,11 +2945,11 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", rev = "$REV_P1", subdir = "packages/proxy" }
 EOF
-cat > "$P2_C/packages/m1/src/lib.pion" <<'EOF'
+wf > "$P2_C/packages/m1/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn t1() -> Int { proxy::addr_tag() }
 EOF
-cat > "$P2_C/packages/m2/pion.toml" <<EOF
+wf > "$P2_C/packages/m2/pion.toml" <<EOF
 [package]
 name = "m2"
 version = "0.1.0"
@@ -2966,11 +2957,11 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT_MIRROR", rev = "$REV_P1", subdir = "packages/proxy" }
 EOF
-cat > "$P2_C/packages/m2/src/lib.pion" <<'EOF'
+wf > "$P2_C/packages/m2/src/lib.pion" <<'EOF'
 import "proxy"
 pub fn t2() -> Int { proxy::addr_tag() }
 EOF
-cat > "$P2_C/packages/b/pion.toml" <<EOF
+wf > "$P2_C/packages/b/pion.toml" <<EOF
 [package]
 name = "b"
 version = "0.1.0"
@@ -2978,7 +2969,7 @@ version = "0.1.0"
 [dependencies]
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$P2_C/packages/b/src/main.pion" <<'EOF'
+wf > "$P2_C/packages/b/src/main.pion" <<'EOF'
 import "shadowsocks"
 
 pub fn main(world : World) -> Int {
@@ -2986,7 +2977,7 @@ pub fn main(world : World) -> Int {
   0
 }
 EOF
-cat > "$P2_C/packages/b/src/b_test.pion" <<'EOF'
+wf > "$P2_C/packages/b/src/b_test.pion" <<'EOF'
 import "shadowsocks"
 
 test "same-repo URL pin converges without interference from mirror URL" {
@@ -3005,28 +2996,28 @@ run_native_and_wasm "$P2_C/packages/b" "p2_c=20" "p2_c_distinct_url_isolated"
 REPO_A_WORK="$TMP_DIR/repo_a_work"
 REPO_A_GIT="$TMP_DIR/repo_a.git"
 mkdir -p "$REPO_A_WORK/packages/zip/src" "$REPO_A_WORK/packages/pixels/src" "$REPO_A_WORK/vendor/zip/src"
-cat > "$REPO_A_WORK/packages/zip/pion.toml" <<'EOF'
+wf > "$REPO_A_WORK/packages/zip/pion.toml" <<'EOF'
 [package]
 name = "zip"
 version = "0.1.0"
 EOF
-cat > "$REPO_A_WORK/packages/zip/src/lib.pion" <<'EOF'
+wf > "$REPO_A_WORK/packages/zip/src/lib.pion" <<'EOF'
 pub struct ZipTok {
   pub v : Int
 }
 pub fn mk_tok() -> ZipTok { ZipTok::{ v: 101 } }
 pub fn invar_deflate() -> Int { 101 }
 EOF
-cat > "$REPO_A_WORK/vendor/zip/pion.toml" <<'EOF'
+wf > "$REPO_A_WORK/vendor/zip/pion.toml" <<'EOF'
 [package]
 name = "zip"
 version = "0.1.0"
 EOF
-cat > "$REPO_A_WORK/vendor/zip/src/lib.pion" <<'EOF'
+wf > "$REPO_A_WORK/vendor/zip/src/lib.pion" <<'EOF'
 pub fn invar_deflate() -> Int { 999 }
 pub fn vendor_zip_id() -> Int { 999 }
 EOF
-cat > "$REPO_A_WORK/packages/pixels/pion.toml" <<'EOF'
+wf > "$REPO_A_WORK/packages/pixels/pion.toml" <<'EOF'
 [package]
 name = "pixels"
 version = "0.1.0"
@@ -3034,7 +3025,7 @@ version = "0.1.0"
 [dependencies]
 zip = { path = "../zip" }
 EOF
-cat > "$REPO_A_WORK/packages/pixels/src/lib.pion" <<'EOF'
+wf > "$REPO_A_WORK/packages/pixels/src/lib.pion" <<'EOF'
 import "zip"
 pub fn decode_png() -> Int { zip::invar_deflate() }
 pub fn read_tok(t : zip::ZipTok) -> Int { t.v }
@@ -3045,7 +3036,7 @@ git -C "$REPO_A_WORK" config user.name "Test"
 git -C "$REPO_A_WORK" add .
 git -C "$REPO_A_WORK" commit -q -m "repoA v1"
 git -C "$REPO_A_WORK" tag invar-v1
-cat > "$REPO_A_WORK/packages/zip/src/lib.pion" <<'EOF'
+wf > "$REPO_A_WORK/packages/zip/src/lib.pion" <<'EOF'
 pub struct ZipTok {
   pub v : Int
 }
@@ -3059,15 +3050,15 @@ git clone -q --bare "$REPO_A_WORK" "$REPO_A_GIT"
 REPO_B_WORK="$TMP_DIR/repo_b_work"
 REPO_B_GIT="$TMP_DIR/repo_b.git"
 mkdir -p "$REPO_B_WORK/packages/zip/src" "$REPO_B_WORK/packages/tar/src"
-cat > "$REPO_B_WORK/packages/zip/pion.toml" <<'EOF'
+wf > "$REPO_B_WORK/packages/zip/pion.toml" <<'EOF'
 [package]
 name = "zip"
 version = "0.1.0"
 EOF
-cat > "$REPO_B_WORK/packages/zip/src/lib.pion" <<'EOF'
+wf > "$REPO_B_WORK/packages/zip/src/lib.pion" <<'EOF'
 pub fn archive_open() -> Int { 202 }
 EOF
-cat > "$REPO_B_WORK/packages/tar/pion.toml" <<'EOF'
+wf > "$REPO_B_WORK/packages/tar/pion.toml" <<'EOF'
 [package]
 name = "tar"
 version = "0.1.0"
@@ -3075,7 +3066,7 @@ version = "0.1.0"
 [dependencies]
 zip = { path = "../zip" }
 EOF
-cat > "$REPO_B_WORK/packages/tar/src/lib.pion" <<'EOF'
+wf > "$REPO_B_WORK/packages/tar/src/lib.pion" <<'EOF'
 import "zip"
 pub fn untar() -> Int { zip::archive_open() }
 EOF
@@ -3085,7 +3076,7 @@ git -C "$REPO_B_WORK" config user.name "Test"
 git -C "$REPO_B_WORK" add .
 git -C "$REPO_B_WORK" commit -q -m "repoB v1"
 git -C "$REPO_B_WORK" tag tar-v1
-cat > "$REPO_B_WORK/packages/zip/src/lib.pion" <<'EOF'
+wf > "$REPO_B_WORK/packages/zip/src/lib.pion" <<'EOF'
 pub fn archive_open() -> Int { 203 }
 EOF
 git -C "$REPO_B_WORK" commit -qam "repoB zip v2"
@@ -3094,7 +3085,7 @@ git clone -q --bare "$REPO_B_WORK" "$REPO_B_GIT"
 
 WS_XREPO="$TMP_DIR/ws_cross_repo_zip"
 mkdir -p "$WS_XREPO/app/src"
-cat > "$WS_XREPO/pion.toml" <<EOF
+wf > "$WS_XREPO/pion.toml" <<EOF
 [workspace]
 members = ["app"]
 
@@ -3103,7 +3094,7 @@ pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixe
 tar = { git = "file://$REPO_B_GIT", tag = "tar-v1", subdir = "packages/tar" }
 zip = { git = "file://$REPO_B_GIT", tag = "zip-v2", subdir = "packages/zip" }
 EOF
-cat > "$WS_XREPO/app/pion.toml" <<'EOF'
+wf > "$WS_XREPO/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -3113,7 +3104,7 @@ pixels = { workspace = true }
 tar = { workspace = true }
 zip = { workspace = true }
 EOF
-cat > "$WS_XREPO/app/src/main.pion" <<'EOF'
+wf > "$WS_XREPO/app/src/main.pion" <<'EOF'
 import "pixels"
 import "tar"
 import "zip"
@@ -3138,11 +3129,11 @@ run_native_and_wasm "$WS_XREPO/app" "xrepo=101,203,203" "xrepo_same_name_no_hija
 #      plus root-pin error attribution citing the declaring member path.
 WS_DUAL="$TMP_DIR/ws_dual_mono_zip"
 mkdir -p "$WS_DUAL/packages/m_a/src" "$WS_DUAL/packages/m_b/src" "$WS_DUAL/packages/app/src"
-cat > "$WS_DUAL/pion.toml" <<'EOF'
+wf > "$WS_DUAL/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/m_a", "packages/m_b", "packages/app"]
 EOF
-cat > "$WS_DUAL/packages/m_a/pion.toml" <<EOF
+wf > "$WS_DUAL/packages/m_a/pion.toml" <<EOF
 [package]
 name = "m_a"
 version = "0.1.0"
@@ -3150,11 +3141,11 @@ version = "0.1.0"
 [dependencies]
 zip = { git = "file://$REPO_A_GIT", tag = "invar-zip-v2", subdir = "packages/zip" }
 EOF
-cat > "$WS_DUAL/packages/m_a/src/lib.pion" <<'EOF'
+wf > "$WS_DUAL/packages/m_a/src/lib.pion" <<'EOF'
 import "zip"
 pub fn va() -> Int { zip::invar_deflate() }
 EOF
-cat > "$WS_DUAL/packages/m_b/pion.toml" <<EOF
+wf > "$WS_DUAL/packages/m_b/pion.toml" <<EOF
 [package]
 name = "m_b"
 version = "0.1.0"
@@ -3162,11 +3153,11 @@ version = "0.1.0"
 [dependencies]
 zip = { git = "file://$REPO_B_GIT", tag = "zip-v2", subdir = "packages/zip" }
 EOF
-cat > "$WS_DUAL/packages/m_b/src/lib.pion" <<'EOF'
+wf > "$WS_DUAL/packages/m_b/src/lib.pion" <<'EOF'
 import "zip"
 pub fn vb() -> Int { zip::archive_open() }
 EOF
-cat > "$WS_DUAL/packages/app/pion.toml" <<EOF
+wf > "$WS_DUAL/packages/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -3175,7 +3166,7 @@ version = "0.1.0"
 pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixels" }
 tar = { git = "file://$REPO_B_GIT", tag = "tar-v1", subdir = "packages/tar" }
 EOF
-cat > "$WS_DUAL/packages/app/src/main.pion" <<'EOF'
+wf > "$WS_DUAL/packages/app/src/main.pion" <<'EOF'
 import "pixels"
 import "tar"
 
@@ -3190,11 +3181,11 @@ run_native_and_wasm "$WS_DUAL/packages/app" "dual=102,203" "dual_mono_zip_conver
 # Error attribution: broken git tag in sibling member `packages/bad_sib` cites `declared in packages/bad_sib`
 WS_BAD_SIB="$TMP_DIR/ws_bad_sib_attr"
 mkdir -p "$WS_BAD_SIB/packages/bad_sib/src" "$WS_BAD_SIB/packages/app/src"
-cat > "$WS_BAD_SIB/pion.toml" <<'EOF'
+wf > "$WS_BAD_SIB/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/bad_sib", "packages/app"]
 EOF
-cat > "$WS_BAD_SIB/packages/bad_sib/pion.toml" <<EOF
+wf > "$WS_BAD_SIB/packages/bad_sib/pion.toml" <<EOF
 [package]
 name = "bad_sib"
 version = "0.1.0"
@@ -3202,10 +3193,10 @@ version = "0.1.0"
 [dependencies]
 proxy = { git = "file://$MONO_GIT", tag = "no-such-tag-r1400", subdir = "packages/proxy" }
 EOF
-cat > "$WS_BAD_SIB/packages/bad_sib/src/lib.pion" <<'EOF'
+wf > "$WS_BAD_SIB/packages/bad_sib/src/lib.pion" <<'EOF'
 pub fn unused() -> Int { 0 }
 EOF
-cat > "$WS_BAD_SIB/packages/app/pion.toml" <<EOF
+wf > "$WS_BAD_SIB/packages/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -3213,7 +3204,7 @@ version = "0.1.0"
 [dependencies]
 shadowsocks = { git = "file://$MONO_GIT", tag = "ss-v0.1.0", subdir = "packages/shadowsocks" }
 EOF
-cat > "$WS_BAD_SIB/packages/app/src/main.pion" <<'EOF'
+wf > "$WS_BAD_SIB/packages/app/src/main.pion" <<'EOF'
 import "shadowsocks"
 pub fn main() -> Int { shadowsocks::ss_tag() }
 EOF
@@ -3231,7 +3222,7 @@ fi
 REPO_A_NO_DOTGIT="$TMP_DIR/repo_a"
 WS_DOTGIT="$TMP_DIR/ws_dotgit_equiv"
 mkdir -p "$WS_DOTGIT/src"
-cat > "$WS_DOTGIT/pion.toml" <<EOF
+wf > "$WS_DOTGIT/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -3240,7 +3231,7 @@ version = "0.1.0"
 pixels = { git = "file://$REPO_A_NO_DOTGIT", tag = "invar-v1", subdir = "packages/pixels" }
 zip = { git = "file://localhost$REPO_A_GIT/", tag = "invar-zip-v2", subdir = "packages/zip" }
 EOF
-cat > "$WS_DOTGIT/src/main.pion" <<'EOF'
+wf > "$WS_DOTGIT/src/main.pion" <<'EOF'
 import "pixels"
 import "zip"
 
@@ -3256,7 +3247,7 @@ run_native_and_wasm "$WS_DOTGIT" "dotgit=102,102" "same_repo_dotgit_equiv"
 #      `packages/pixels -> ../zip`.
 WS_SUBDIR="$TMP_DIR/ws_same_repo_diff_subdir"
 mkdir -p "$WS_SUBDIR/src"
-cat > "$WS_SUBDIR/pion.toml" <<EOF
+wf > "$WS_SUBDIR/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -3265,7 +3256,7 @@ version = "0.1.0"
 pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixels" }
 zip = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "vendor/zip" }
 EOF
-cat > "$WS_SUBDIR/src/main.pion" <<'EOF'
+wf > "$WS_SUBDIR/src/main.pion" <<'EOF'
 import "pixels"
 import "zip"
 
@@ -3281,15 +3272,15 @@ run_native_and_wasm "$WS_SUBDIR" "sub=101,999" "same_repo_diff_subdir_no_hijack"
 #      still takes precedence over Tier-2 git dep.
 SYNTH_EXT="$PION_CACHE_DIR/git/synth_ext_r1400"
 mkdir -p "$SYNTH_EXT/consumer/src" "$SYNTH_EXT/synth_dep/src"
-cat > "$SYNTH_EXT/synth_dep/pion.toml" <<'EOF'
+wf > "$SYNTH_EXT/synth_dep/pion.toml" <<'EOF'
 [package]
 name = "synth_dep"
 version = "0.1.0"
 EOF
-cat > "$SYNTH_EXT/synth_dep/src/lib.pion" <<'EOF'
+wf > "$SYNTH_EXT/synth_dep/src/lib.pion" <<'EOF'
 pub fn num() -> Int { 1 }
 EOF
-cat > "$SYNTH_EXT/consumer/pion.toml" <<'EOF'
+wf > "$SYNTH_EXT/consumer/pion.toml" <<'EOF'
 [package]
 name = "synth_consumer"
 version = "0.1.0"
@@ -3297,25 +3288,25 @@ version = "0.1.0"
 [dependencies]
 synth_dep = { path = "../synth_dep" }
 EOF
-cat > "$SYNTH_EXT/consumer/src/lib.pion" <<'EOF'
+wf > "$SYNTH_EXT/consumer/src/lib.pion" <<'EOF'
 import "synth_dep"
 pub fn read_val() -> Int { synth_dep::num() }
 EOF
 WS_SYNTH="$TMP_DIR/ws_synth_tier1_gt_tier2"
 mkdir -p "$WS_SYNTH/packages/synth_dep/src" "$WS_SYNTH/packages/other/src" "$WS_SYNTH/packages/app/src"
-cat > "$WS_SYNTH/pion.toml" <<'EOF'
+wf > "$WS_SYNTH/pion.toml" <<'EOF'
 [workspace]
 members = ["packages/synth_dep", "packages/other", "packages/app"]
 EOF
-cat > "$WS_SYNTH/packages/synth_dep/pion.toml" <<'EOF'
+wf > "$WS_SYNTH/packages/synth_dep/pion.toml" <<'EOF'
 [package]
 name = "synth_dep"
 version = "0.1.0"
 EOF
-cat > "$WS_SYNTH/packages/synth_dep/src/lib.pion" <<'EOF'
+wf > "$WS_SYNTH/packages/synth_dep/src/lib.pion" <<'EOF'
 pub fn num() -> Int { 42 }
 EOF
-cat > "$WS_SYNTH/packages/other/pion.toml" <<EOF
+wf > "$WS_SYNTH/packages/other/pion.toml" <<EOF
 [package]
 name = "other"
 version = "0.1.0"
@@ -3323,10 +3314,10 @@ version = "0.1.0"
 [dependencies]
 synth_dep = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/zip" }
 EOF
-cat > "$WS_SYNTH/packages/other/src/lib.pion" <<'EOF'
+wf > "$WS_SYNTH/packages/other/src/lib.pion" <<'EOF'
 pub fn unused() -> Int { 0 }
 EOF
-cat > "$WS_SYNTH/packages/app/pion.toml" <<EOF
+wf > "$WS_SYNTH/packages/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -3334,7 +3325,7 @@ version = "0.1.0"
 [dependencies]
 synth_consumer = { path = "$SYNTH_EXT/consumer" }
 EOF
-cat > "$WS_SYNTH/packages/app/src/main.pion" <<'EOF'
+wf > "$WS_SYNTH/packages/app/src/main.pion" <<'EOF'
 import "synth_consumer"
 pub fn main(world : World) -> Int {
   io_println(world, "synth=" + synth_consumer::read_val().to_string())
@@ -3347,7 +3338,7 @@ run_native_and_wasm "$WS_SYNTH/packages/app" "synth=42" "synth_non_git_tier1_win
 #      git+path split E_TYPE_MISMATCH fixit advises switching consumed packages to path deps.
 WS_ROOT_ATTR="$TMP_DIR/ws_root_pkg_attr"
 mkdir -p "$WS_ROOT_ATTR/src"
-cat > "$WS_ROOT_ATTR/pion.toml" <<EOF
+wf > "$WS_ROOT_ATTR/pion.toml" <<EOF
 [package]
 name = "standalone_app"
 version = "0.1.0"
@@ -3356,7 +3347,7 @@ version = "0.1.0"
 pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixels" }
 zip = { git = "file://$REPO_A_GIT", tag = "no-such-root-tag", subdir = "packages/zip" }
 EOF
-cat > "$WS_ROOT_ATTR/src/main.pion" <<'EOF'
+wf > "$WS_ROOT_ATTR/src/main.pion" <<'EOF'
 import "pixels"
 pub fn main() -> Int { pixels::decode_png() }
 EOF
@@ -3371,22 +3362,22 @@ fi
 
 WS_LOCAL_SPLIT="$TMP_DIR/ws_local_vs_git_fixit"
 mkdir -p "$WS_LOCAL_SPLIT/zip/src" "$WS_LOCAL_SPLIT/app/src"
-cat > "$WS_LOCAL_SPLIT/pion.toml" <<'EOF'
+wf > "$WS_LOCAL_SPLIT/pion.toml" <<'EOF'
 [workspace]
 members = ["zip", "app"]
 EOF
-cat > "$WS_LOCAL_SPLIT/zip/pion.toml" <<'EOF'
+wf > "$WS_LOCAL_SPLIT/zip/pion.toml" <<'EOF'
 [package]
 name = "zip"
 version = "0.1.0"
 EOF
-cat > "$WS_LOCAL_SPLIT/zip/src/lib.pion" <<'EOF'
+wf > "$WS_LOCAL_SPLIT/zip/src/lib.pion" <<'EOF'
 pub struct ZipTok {
   pub v : Int
 }
 pub fn mk_tok() -> ZipTok { ZipTok::{ v: 55 } }
 EOF
-cat > "$WS_LOCAL_SPLIT/app/pion.toml" <<EOF
+wf > "$WS_LOCAL_SPLIT/app/pion.toml" <<EOF
 [package]
 name = "app"
 version = "0.1.0"
@@ -3395,7 +3386,7 @@ version = "0.1.0"
 pixels = { git = "file://$REPO_A_GIT", tag = "invar-v1", subdir = "packages/pixels" }
 zip = { path = "../zip" }
 EOF
-cat > "$WS_LOCAL_SPLIT/app/src/main.pion" <<'EOF'
+wf > "$WS_LOCAL_SPLIT/app/src/main.pion" <<'EOF'
 import "pixels"
 import "zip"
 pub fn main() -> Int { pixels::read_tok(zip::mk_tok()) }
@@ -3436,7 +3427,7 @@ for z in vendor vendor2; do
   printf '[package]\nname = "zeta"\nversion = "0.1.0"\n' > "$DUPW/$z/zeta/pion.toml"
   echo 'pub fn z() -> Int { 1 }' > "$DUPW/$z/zeta/src/lib.pion"
 done
-cat > "$DUPW/lib_a/pion.toml" <<EOF
+wf > "$DUPW/lib_a/pion.toml" <<EOF
 [package]
 name = "lib_a"
 version = "0.1.0"
@@ -3446,7 +3437,7 @@ json = { git = "file://$DUPW/repo", tag = "v1", subdir = "pkgs/json" }
 zeta = { path = "../vendor2/zeta" }
 EOF
 printf 'import "json"\nimport "zeta"\n\npub fn a() -> Int {\n  json::ver() + zeta::z()\n}\n' > "$DUPW/lib_a/src/lib.pion"
-cat > "$DUPW/app/pion.toml" <<'EOF'
+wf > "$DUPW/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"

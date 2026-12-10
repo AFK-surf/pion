@@ -68,6 +68,22 @@ fail() {
 }
 [ -x "$QBE" ] || fail "QBE binary not found at $QBE"
 
+# macOS ARM64 runs only what it alone can: the mixed alloc4 / alloc8 / alloc16
+# frames of arm64_apple executed natively (text through the system assembler,
+# and `--obj`). Everything else here reads QBE text or object output, which is
+# the same on every host, and runs on Linux (x86-64 hosts also execute the
+# Win64 frames). PION_P120_ALL=1 runs every section on macOS too.
+if [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] && [ "${PION_P120_ALL:-0}" != 1 ]; then
+  "$QBE" -t arm64_apple -o "$TMP_DIR/mix_arm64_apple.s" "$DIR/mix_alloc.ssa"
+  "$QBE" -t arm64_apple --obj -o "$TMP_DIR/mix_arm64.o" "$DIR/mix_alloc.ssa"
+  "$CC_BIN" -std=c99 -O1 "$DIR/mix_drv.c" "$TMP_DIR/mix_arm64_apple.s" -o "$TMP_DIR/mix_txt"
+  "$TMP_DIR/mix_txt" || fail "arm64_apple text mix_alloc alignment"
+  "$CC_BIN" -std=c99 -O1 "$DIR/mix_drv.c" "$TMP_DIR/mix_arm64.o" -o "$TMP_DIR/mix_obj"
+  "$TMP_DIR/mix_obj" || fail "arm64_apple --obj mix_alloc alignment"
+  echo "p120 OK (macOS ARM64: native arm64_apple mixed-alloc frames, text and --obj; the host-independent sections run on Linux)"
+  exit 0
+fi
+
 F="$TMP_DIR/fix dir"
 python3 -E "$DIR/gen_il.py" "$F"
 [ "$(wc -l < "$F/expect.txt" | tr -d ' ')" -eq 25 ] || fail "expect.txt length"
@@ -584,59 +600,8 @@ python3 -E "$DIR/check_frames.py" "$TMP_DIR/vol_only.s" --all-nosave
 # all QBE targets: slot area must be padded to the max alloc alignment so both
 # bottom-up (amd64_win) and top-down (amd64_sysv/apple rbp, arm64, rv64) keep
 # every alloc aligned.
-cat > "$TMP_DIR/mix_alloc.ssa" <<'SSAEOF'
-export function l $mix48_call() {
-@start
-	%a4 =l alloc4 4
-	%b8 =l alloc8 8
-	storew 1, %a4
-	storel 2, %b8
-	call $p120_sink(l %a4, l %b8)
-	%m =l and %b8, 7
-	ret %m
-}
-export function l $mix48_leaf() {
-@start
-	%a4 =l alloc4 4
-	%b8 =l alloc8 8
-	storew 1, %a4
-	storel 2, %b8
-	%m =l and %b8, 7
-	ret %m
-}
-export function l $mix4816_call() {
-@start
-	%a4 =l alloc4 4
-	%b8 =l alloc8 8
-	%c16 =l alloc16 16
-	storew 1, %a4
-	storel 2, %b8
-	storel 3, %c16
-	call $p120_sink3(l %a4, l %b8, l %c16)
-	%m1 =l and %b8, 7
-	%m2 =l and %c16, 15
-	%m =l or %m1, %m2
-	ret %m
-}
-SSAEOF
-cat > "$TMP_DIR/mix_drv.c" <<'CEOF'
-#include <stdio.h>
-void p120_sink(void *a, void *b) { (void)a; (void)b; }
-void p120_sink3(void *a, void *b, void *c) { (void)a; (void)b; (void)c; }
-extern long long mix48_call(void);
-extern long long mix48_leaf(void);
-extern long long mix4816_call(void);
-int main(void) {
-  long long r1 = mix48_call();
-  long long r2 = mix48_leaf();
-  long long r3 = mix4816_call();
-  if (r1 || r2 || r3) {
-    fprintf(stderr, "BAD mix_alloc: r1=%lld r2=%lld r3=%lld\n", r1, r2, r3);
-    return 1;
-  }
-  return 0;
-}
-CEOF
+cp "$DIR/mix_alloc.ssa" "$TMP_DIR/mix_alloc.ssa"
+cp "$DIR/mix_drv.c" "$TMP_DIR/mix_drv.c"
 for TGT in amd64_sysv amd64_apple amd64_win arm64 arm64_apple rv64; do
   "$QBE" -t "$TGT" -o "$TMP_DIR/mix_$TGT.s" "$TMP_DIR/mix_alloc.ssa"
 done

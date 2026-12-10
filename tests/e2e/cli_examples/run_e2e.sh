@@ -75,13 +75,9 @@ fetch_all() {
   return 1
 }
 
-# The guide's code blocks are copies of the code tested below.
-python3 "$root/scripts/guide-snippets.py" --self-test
-python3 "$root/scripts/guide-snippets.py" --check
-# The five Pion implementations of the benchmark differ only in argument
-# parsing and fetch configuration (benchmarks/cli_rosetta/pion_same.py).
-python3 "$root/benchmarks/cli_rosetta/pion_same.py" --self-test
-python3 "$root/benchmarks/cli_rosetta/pion_same.py"
+# The offline checks of the guide's code blocks and of benchmarks/cli_rosetta
+# are tests/e2e/cli_guide_snippets (the per-PR Linux E2E list); this suite needs
+# GitHub and runs once a day (.github/workflows/ecosystem-online.yml).
 
 fetch_err=""
 if ! fetch_all; then

@@ -2,6 +2,7 @@
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache env vars
 # (`PION_DEP_CACHE_DIR`, `PION_GIT_CACHE_DIR`, `PION_REGISTRY_CACHE_DIR`).
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 unset LIBRARY_PATH
 
 # Clear caller-inherited dep-cache overrides so precedence tests stay hermetic.
@@ -16,23 +17,32 @@ esac
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
+# Helpers in the shell instead of one python3 start-up each (they ran ~30 times;
+# each python3 start costs ~60 ms on the macOS runners). Same bytes, same digests.
+sha256_of() { # <file> -> lower-case hex sha256 of its bytes
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -c1-64; else shasum -a 256 < "$1" | cut -c1-64; fi
+}
+fill_bytes() { # <char> <count> <file>: exactly <count> copies of <char>, no newline
+  head -c "$2" /dev/zero | tr '\0' "$1" > "$3"
+}
+
 # ---------------------------------------------------------------------------
 # 1. Single package `--no-run` (dev + --release), failing test NOT executed,
 #    exact ordered test list, direct binary index invocation, warm CAS HIT.
 # ---------------------------------------------------------------------------
 PKG1="$TMP/pkg1"
 mkdir -p "$PKG1/src"
-cat > "$PKG1/pion.toml" <<'EOF'
+wf > "$PKG1/pion.toml" <<'EOF'
 [package]
 name = "norun_pkg"
 version = "0.1.0"
 EOF
-cat > "$PKG1/src/lib.pion" <<'EOF'
+wf > "$PKG1/src/lib.pion" <<'EOF'
 pub fn add(a : Int, b : Int) -> Int {
   a + b
 }
 EOF
-cat > "$PKG1/lib_test.pion" <<'EOF'
+wf > "$PKG1/lib_test.pion" <<'EOF'
 test "alpha" {
   debug_assert(add(2, 3) == 5, "alpha")
 }
@@ -152,38 +162,38 @@ fi
 # Workspace with 2 tested packages + 1 zero-test package
 WS="$TMP/ws"
 mkdir -p "$WS/pkg_a/src" "$WS/pkg_b/src" "$WS/pkg_zero/src"
-cat > "$WS/pion.toml" <<'EOF'
+wf > "$WS/pion.toml" <<'EOF'
 [workspace]
 members = ["pkg_a", "pkg_b", "pkg_zero"]
 EOF
-cat > "$WS/pkg_a/pion.toml" <<'EOF'
+wf > "$WS/pkg_a/pion.toml" <<'EOF'
 [package]
 name = "pkg_a"
 version = "0.1.0"
 EOF
-cat > "$WS/pkg_a/src/lib.pion" <<'EOF'
+wf > "$WS/pkg_a/src/lib.pion" <<'EOF'
 pub fn a() -> Int { 1 }
 EOF
-cat > "$WS/pkg_a/a_test.pion" <<'EOF'
+wf > "$WS/pkg_a/a_test.pion" <<'EOF'
 test "a1" { debug_assert(a() == 1, "a1") }
 EOF
-cat > "$WS/pkg_b/pion.toml" <<'EOF'
+wf > "$WS/pkg_b/pion.toml" <<'EOF'
 [package]
 name = "pkg_b"
 version = "0.1.0"
 EOF
-cat > "$WS/pkg_b/src/lib.pion" <<'EOF'
+wf > "$WS/pkg_b/src/lib.pion" <<'EOF'
 pub fn b() -> Int { 2 }
 EOF
-cat > "$WS/pkg_b/b_test.pion" <<'EOF'
+wf > "$WS/pkg_b/b_test.pion" <<'EOF'
 test "b1" { debug_assert(b() == 2, "b1") }
 EOF
-cat > "$WS/pkg_zero/pion.toml" <<'EOF'
+wf > "$WS/pkg_zero/pion.toml" <<'EOF'
 [package]
 name = "pkg_zero"
 version = "0.1.0"
 EOF
-cat > "$WS/pkg_zero/src/lib.pion" <<'EOF'
+wf > "$WS/pkg_zero/src/lib.pion" <<'EOF'
 pub fn z() -> Int { 0 }
 EOF
 
@@ -217,9 +227,9 @@ PYEOF
 
 # -o overlapping package inputs (src/*.pion, *_test.pion, pion.toml) must fail without modifying them;
 # non-colliding package-internal output path must still succeed.
-LIB_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/src/lib.pion")"
-TEST_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/lib_test.pion")"
-TOML_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/pion.toml")"
+LIB_SHA_BEFORE="$(sha256_of "$PKG1/src/lib.pion")"
+TEST_SHA_BEFORE="$(sha256_of "$PKG1/lib_test.pion")"
+TOML_SHA_BEFORE="$(sha256_of "$PKG1/pion.toml")"
 for BAD_TARGET in "$PKG1/src/lib.pion" "$PKG1/lib_test.pion" "$PKG1/pion.toml"; do
   if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$BAD_TARGET" --json "$PKG1" > "$TMP/err_pkg_overlap.json" 2>&1; then
     echo "FAIL: -o overlapping package input $BAD_TARGET unexpectedly succeeded" >&2
@@ -227,9 +237,9 @@ for BAD_TARGET in "$PKG1/src/lib.pion" "$PKG1/lib_test.pion" "$PKG1/pion.toml"; 
   fi
   grep -q 'overlaps input' "$TMP/err_pkg_overlap.json"
 done
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/src/lib.pion")" = "$LIB_SHA_BEFORE" ]
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/lib_test.pion")" = "$TEST_SHA_BEFORE" ]
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$PKG1/pion.toml")" = "$TOML_SHA_BEFORE" ]
+[ "$(sha256_of "$PKG1/src/lib.pion")" = "$LIB_SHA_BEFORE" ]
+[ "$(sha256_of "$PKG1/lib_test.pion")" = "$TEST_SHA_BEFORE" ]
+[ "$(sha256_of "$PKG1/pion.toml")" = "$TOML_SHA_BEFORE" ]
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$PKG1/out_pkg_bin" --json "$PKG1" > "$TMP/pkg1_inner_out.json"
 python3 - "$TMP/pkg1_inner_out.json" <<'PYEOF'
 import json, subprocess, sys
@@ -241,8 +251,8 @@ rm -f "$PKG1/out_pkg_bin" "$PKG1/out_pkg_bin.exe"
 
 # Single-member call inside virtual workspace must protect enclosing workspace pion.toml & pion.lock!
 printf '# lock sentinel\n' > "$WS/pion.lock"
-WS_TOML_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.toml")"
-WS_LOCK_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.lock")"
+WS_TOML_SHA="$(sha256_of "$WS/pion.toml")"
+WS_LOCK_SHA="$(sha256_of "$WS/pion.lock")"
 for WS_PROT in "$WS/pion.toml" "$WS/pion.lock"; do
   if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$WS_PROT" --json "$WS/pkg_a" > "$TMP/err_ws_parent.json" 2>&1; then
     echo "FAIL: single-member -o overlapping enclosing workspace $WS_PROT unexpectedly succeeded" >&2
@@ -250,15 +260,15 @@ for WS_PROT in "$WS/pion.toml" "$WS/pion.lock"; do
   fi
   grep -q 'overlaps input' "$TMP/err_ws_parent.json"
 done
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.toml")" = "$WS_TOML_SHA" ]
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$WS/pion.lock")" = "$WS_LOCK_SHA" ]
+[ "$(sha256_of "$WS/pion.toml")" = "$WS_TOML_SHA" ]
+[ "$(sha256_of "$WS/pion.lock")" = "$WS_LOCK_SHA" ]
 rm -f "$WS/pion.lock"
 
 # Native `[link.test] c_sources` AND included project headers (`value.h`) must be protected
 # from `-o` overwrite on BOTH cold compile AND warm CAS hit!
 C_PKG="$TMP/c_link_pkg"
 mkdir -p "$C_PKG/src"
-cat > "$C_PKG/pion.toml" <<'EOF'
+wf > "$C_PKG/pion.toml" <<'EOF'
 [package]
 name = "c_link_pkg"
 version = "0.1.0"
@@ -266,23 +276,23 @@ version = "0.1.0"
 [link.test]
 c_sources = ["helper.c"]
 EOF
-cat > "$C_PKG/value.h" <<'EOF'
+wf > "$C_PKG/value.h" <<'EOF'
 #define C_LINK_VALUE 42
 EOF
-cat > "$C_PKG/helper.c" <<'EOF'
+wf > "$C_PKG/helper.c" <<'EOF'
 #include <stdint.h>
 #include "value.h"
 int64_t c_link_helper(void) { return C_LINK_VALUE; }
 EOF
-cat > "$C_PKG/src/lib.pion" <<'EOF'
+wf > "$C_PKG/src/lib.pion" <<'EOF'
 pub fn id(x : Int) -> Int { x }
 EOF
-cat > "$C_PKG/c_test.pion" <<'EOF'
+wf > "$C_PKG/c_test.pion" <<'EOF'
 extern "C" fn c_link_helper() -> Int64 = "c_link_helper"
 test "c_helper" { debug_assert(c_link_helper() == 42L, "c_helper") }
 EOF
-C_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/helper.c")"
-H_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/value.h")"
+C_SHA_BEFORE="$(sha256_of "$C_PKG/helper.c")"
+H_SHA_BEFORE="$(sha256_of "$C_PKG/value.h")"
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$C_PKG/helper.c" --json "$C_PKG" > "$TMP/err_c_overlap.json" 2>&1; then
   echo "FAIL: -o overlapping [link.test] c_sources unexpectedly succeeded" >&2
   exit 1
@@ -295,7 +305,7 @@ if PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$C_PKG/value.h" --json 
   exit 1
 fi
 grep -q 'overlaps input' "$TMP/err_h_cold.json"
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
+[ "$(sha256_of "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
 # Warm CAS hit (normal build first, then retry -o value.h against warm CAS + testmeta)
 PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$TMP/c_link_ok_bin" --json "$C_PKG" > "$TMP/c_link_ok.json"
 python3 - "$TMP/c_link_ok.json" <<'PYEOF'
@@ -309,14 +319,14 @@ if PION_CACHE_DIR="$CAS_CHDR" "$PIONC" test --no-run -o "$C_PKG/value.h" --json 
   exit 1
 fi
 grep -q 'overlaps input' "$TMP/err_h_warm.json"
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/helper.c")" = "$C_SHA_BEFORE" ]
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
+[ "$(sha256_of "$C_PKG/helper.c")" = "$C_SHA_BEFORE" ]
+[ "$(sha256_of "$C_PKG/value.h")" = "$H_SHA_BEFORE" ]
 
 # Unparseable C depfile (e.g. cc_flags = ["-MP"]): exporting to a NEW path succeeds,
 # while overwriting an EXISTING file (such as value.h) fails closed!
 C_MP_PKG="$TMP/c_mp_pkg"
 mkdir -p "$C_MP_PKG/src"
-cat > "$C_MP_PKG/pion.toml" <<'EOF'
+wf > "$C_MP_PKG/pion.toml" <<'EOF'
 [package]
 name = "c_mp_pkg"
 version = "0.1.0"
@@ -337,12 +347,12 @@ d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and len(d["binaries"]) == 1, d
 assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
 PYEOF
-MP_H_SHA="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_MP_PKG/value.h")"
+MP_H_SHA="$(sha256_of "$C_MP_PKG/value.h")"
 if PION_CACHE_DIR="$CAS_MP" "$PIONC" test --no-run -o "$C_MP_PKG/value.h" --json "$C_MP_PKG" > "$TMP/err_mp_exist.json" 2>&1; then
   echo "FAIL: -MP incomplete depfile unexpectedly allowed overwriting existing value.h" >&2
   exit 1
 fi
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$C_MP_PKG/value.h")" = "$MP_H_SHA" ]
+[ "$(sha256_of "$C_MP_PKG/value.h")" = "$MP_H_SHA" ]
 
 # Atomic create-exclusive race under incomplete deps: two concurrent exports to
 # the SAME new path must yield exactly 1 success and 1 failure (no silent overwrite).
@@ -368,7 +378,7 @@ PYEOF
 # `dir_a/sub -> dir_b/deep` means `dir_a/sub/../t.pion` resolves to `dir_b/t.pion`, NOT `dir_a/t.pion`!
 mkdir -p "$TMP/symdot_a" "$TMP/symdot_b/deep"
 ln -s "$TMP/symdot_b/deep" "$TMP/symdot_a/sub"
-cat > "$TMP/symdot_a/t.pion" <<'EOF'
+wf > "$TMP/symdot_a/t.pion" <<'EOF'
 test "symdot_ok" { debug_assert(1 == 1, "ok") }
 EOF
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/symdot_a/sub/../t.pion" --json "$TMP/symdot_a/t.pion" > "$TMP/symdot_ok.json"
@@ -380,21 +390,21 @@ assert os.path.isfile(sys.argv[2]), f"expected output at OS-resolved path {sys.a
 assert subprocess.run([d["binaries"][0]["binary"], "0"]).returncode == 0
 PYEOF
 rm -f "$TMP/symdot_b/t.pion"
-cat > "$TMP/symdot_b/real_b.pion" <<'EOF'
+wf > "$TMP/symdot_b/real_b.pion" <<'EOF'
 test "symdot_b_ok" { debug_assert(2 == 2, "ok") }
 EOF
-B_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/symdot_b/real_b.pion")"
+B_SHA_BEFORE="$(sha256_of "$TMP/symdot_b/real_b.pion")"
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/symdot_a/sub/../real_b.pion" --json "$TMP/symdot_b/real_b.pion" > "$TMP/err_symdot_rev.json" 2>&1; then
   echo "FAIL: -o via symlink/.. colliding with dir_b input unexpectedly succeeded" >&2
   exit 1
 fi
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP/symdot_b/real_b.pion")" = "$B_SHA_BEFORE" ]
+[ "$(sha256_of "$TMP/symdot_b/real_b.pion")" = "$B_SHA_BEFORE" ]
 
 # Bare .pion file with --no-run -o (direct overlap + symlinked parent alias overlap, native + wasm32)
 mkdir -p "$TMP/real_bare"
 BARE="$TMP/real_bare/bare_test.pion"
 ln -s "$TMP/real_bare" "$TMP/alias_bare"
-cat > "$BARE" <<'EOF'
+wf > "$BARE" <<'EOF'
 test "bare_ok" {
   debug_assert(1 + 1 == 2, "ok")
 }
@@ -402,7 +412,7 @@ test "bare_boom" {
   panic("must not run")
 }
 EOF
-BARE_SHA_BEFORE="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$BARE")"
+BARE_SHA_BEFORE="$(sha256_of "$BARE")"
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$BARE" --json "$BARE" > "$TMP/err_overlap.json" 2>&1; then
   echo "FAIL: -o overlapping input file unexpectedly succeeded" >&2
   exit 1
@@ -415,7 +425,7 @@ if PION_CACHE_DIR="$CAS2" "$PIONC" test --target wasm32 --no-run -o "$TMP/alias_
   echo "FAIL: wasm32 -o overlapping symlinked-parent input file unexpectedly succeeded" >&2
   exit 1
 fi
-[ "$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$BARE")" = "$BARE_SHA_BEFORE" ]
+[ "$(sha256_of "$BARE")" = "$BARE_SHA_BEFORE" ]
 PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run -o "$TMP/bare_bin" --json "$BARE" > "$TMP/bare.json"
 python3 - "$TMP/bare.json" <<'PYEOF'
 import json, subprocess, sys
@@ -441,20 +451,20 @@ PYEOF
 P_GOOD="$TMP/p_good"
 P_BAD="$TMP/p_bad"
 mkdir -p "$P_GOOD/src" "$P_BAD/src"
-cat > "$P_GOOD/pion.toml" <<'EOF'
+wf > "$P_GOOD/pion.toml" <<'EOF'
 [package]
 name = "good"
 version = "0.1.0"
 EOF
-cat > "$P_GOOD/src/lib.pion" <<'EOF'
+wf > "$P_GOOD/src/lib.pion" <<'EOF'
 test "good_ok" { debug_assert(true, "ok") }
 EOF
-cat > "$P_BAD/pion.toml" <<'EOF'
+wf > "$P_BAD/pion.toml" <<'EOF'
 [package]
 name = "bad"
 version = "0.1.0"
 EOF
-cat > "$P_BAD/src/lib.pion" <<'EOF'
+wf > "$P_BAD/src/lib.pion" <<'EOF'
 test "bad_err" { let x : Int = "not_an_int" }
 EOF
 if PION_CACHE_DIR="$CAS2" "$PIONC" test --no-run "$P_GOOD" "$P_BAD" > "$TMP/partial_out.txt" 2> "$TMP/partial_err.txt"; then
@@ -528,12 +538,12 @@ PYEOF
 # ---------------------------------------------------------------------------
 GIT_DEP_SRC="$TMP/dep_repo"
 mkdir -p "$GIT_DEP_SRC/src"
-cat > "$GIT_DEP_SRC/pion.toml" <<'EOF'
+wf > "$GIT_DEP_SRC/pion.toml" <<'EOF'
 [package]
 name = "gdep"
 version = "0.1.0"
 EOF
-cat > "$GIT_DEP_SRC/src/lib.pion" <<'EOF'
+wf > "$GIT_DEP_SRC/src/lib.pion" <<'EOF'
 pub fn magic() -> Int { 77 }
 EOF
 git -C "$GIT_DEP_SRC" init -q
@@ -545,7 +555,7 @@ DEP_REV="$(git -C "$GIT_DEP_SRC" rev-parse HEAD)"
 
 REG_REPO="$TMP/reg_repo"
 mkdir -p "$REG_REPO/index"
-cat > "$REG_REPO/catalog.json" <<'EOF'
+wf > "$REG_REPO/catalog.json" <<'EOF'
 {
   "schema_version": 1,
   "packages": [
@@ -559,7 +569,7 @@ cat > "$REG_REPO/catalog.json" <<'EOF'
   ]
 }
 EOF
-cat > "$REG_REPO/index/gdep.toml" <<EOF
+wf > "$REG_REPO/index/gdep.toml" <<EOF
 name = "gdep"
 git = "file://$GIT_DEP_SRC"
 rev = "$DEP_REV"
@@ -572,7 +582,7 @@ git -C "$REG_REPO" commit -q -m "init registry"
 
 APP_GIT="$TMP/app_git"
 mkdir -p "$APP_GIT/src"
-cat > "$APP_GIT/pion.toml" <<EOF
+wf > "$APP_GIT/pion.toml" <<EOF
 [package]
 name = "app_git"
 version = "0.1.0"
@@ -580,14 +590,14 @@ version = "0.1.0"
 [dependencies]
 gdep = { git = "file://$GIT_DEP_SRC", rev = "$DEP_REV" }
 EOF
-cat > "$APP_GIT/src/lib.pion" <<'EOF'
+wf > "$APP_GIT/src/lib.pion" <<'EOF'
 import "gdep"
 
 pub fn get_val() -> Int {
   gdep::magic()
 }
 EOF
-cat > "$APP_GIT/app_test.pion" <<'EOF'
+wf > "$APP_GIT/app_test.pion" <<'EOF'
 test "uses_git_dep" {
   debug_assert(get_val() == 77, "magic")
 }
@@ -733,8 +743,8 @@ SD_RIGHT="$TMP/sd_right"
 FAKE_REV="1111111111111111111111111111111111111111"
 mkdir -p "$SD_LEFT/git/checkouts" "$SD_RIGHT/deep" "$SD_RIGHT/git/checkouts"
 ln -s "$SD_RIGHT/deep" "$SD_LEFT/link"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"L" * 17)' "$SD_LEFT/git/checkouts/$FAKE_REV.ro"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"R" * 31)' "$SD_RIGHT/git/checkouts/$FAKE_REV.ro"
+fill_bytes L 17 "$SD_LEFT/git/checkouts/$FAKE_REV.ro"
+fill_bytes R 31 "$SD_RIGHT/git/checkouts/$FAKE_REV.ro"
 CAS_SD="$TMP/cas_sd"
 PION_CACHE_DIR="$CAS_SD" PION_DEP_CACHE_DIR="$SD_LEFT/link/.." "$PIONC" cache stats --json > "$TMP/stats_sd.json"
 python3 - "$TMP/stats_sd.json" "$SD_RIGHT" <<'PYEOF'
@@ -767,7 +777,7 @@ PYEOF
 BS_ROOT="$TMP/bs_root\\"
 CAS_BSR="$TMP/cas_bsr"
 mkdir -p "$BS_ROOT/checkouts" "$CAS_BSR"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"T" * 29)' "$BS_ROOT/checkouts/$FAKE_REV.ro"
+fill_bytes T 29 "$BS_ROOT/checkouts/$FAKE_REV.ro"
 PION_CACHE_DIR="$CAS_BSR" PION_GIT_CACHE_DIR="$BS_ROOT" "$PIONC" cache stats --json > "$TMP/stats_bsr.json"
 python3 - "$TMP/stats_bsr.json" <<'PYEOF'
 import json, sys
@@ -782,7 +792,7 @@ PION_CACHE_DIR="$CAS_BSR" PION_GIT_CACHE_DIR="$BS_ROOT" "$PIONC" cache clear --a
 DOT_OUT="$TMP/dot_outside"
 DOT_BASE="$TMP/dot_base"
 mkdir -p "$DOT_OUT/checkouts" "$DOT_BASE/alias"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"O" * 31)' "$DOT_OUT/checkouts/$FAKE_REV.ro"
+fill_bytes O 31 "$DOT_OUT/checkouts/$FAKE_REV.ro"
 ln -s "$DOT_OUT" "$DOT_BASE/leaf"
 CAS_DOT="$TMP/cas_dot"
 PION_CACHE_DIR="$CAS_DOT" PION_GIT_CACHE_DIR="$DOT_BASE/alias/../leaf/." "$PIONC" cache stats --json > "$TMP/stats_dot.json"
@@ -799,7 +809,7 @@ ELOOP_DIR="$TMP/eloop_dir"
 mkdir -p "$ELOOP_DIR/real_b/checkouts"
 ln -s "$ELOOP_DIR/b" "$ELOOP_DIR/a"
 ln -s "$ELOOP_DIR/a" "$ELOOP_DIR/b"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"E" * 17)' "$ELOOP_DIR/real_b/checkouts/$FAKE_REV.ro"
+fill_bytes E 17 "$ELOOP_DIR/real_b/checkouts/$FAKE_REV.ro"
 CAS_ELOOP="$TMP/cas_eloop"
 if PION_CACHE_DIR="$CAS_ELOOP" PION_GIT_CACHE_DIR="$ELOOP_DIR/a/../real_b" "$PIONC" cache stats --json > "$TMP/stats_eloop.json" 2>&1; then
   echo "FAIL: ELOOP git cache root unexpectedly succeeded in cache stats" >&2
@@ -848,7 +858,7 @@ done
 SHARED_ROOT="$TMP/shared_git_and_wt"
 LOCAL_FAIL_PKG="$SHARED_ROOT/worktrees/local_pkg"
 mkdir -p "$LOCAL_FAIL_PKG/src"
-cat > "$LOCAL_FAIL_PKG/pion.toml" <<'EOF'
+wf > "$LOCAL_FAIL_PKG/pion.toml" <<'EOF'
 [package]
 name = "local_pkg"
 version = "0.1.0"
@@ -881,13 +891,13 @@ PYEOF
 DEV_HELPER="$SHARED_ROOT/checkouts/other_tool/helper"
 DEV_APP="$SHARED_ROOT/checkouts/other_tool/app"
 mkdir -p "$DEV_HELPER/src" "$DEV_APP/src" "$SHARED_ROOT/pins/team.pin"
-cat > "$DEV_HELPER/pion.toml" <<'EOF'
+wf > "$DEV_HELPER/pion.toml" <<'EOF'
 [package]
 name = "dev_helper"
 version = "0.1.0"
 EOF
 echo 'pub fn magic() -> Int { 99 }' > "$DEV_HELPER/src/lib.pion"
-cat > "$DEV_APP/pion.toml" <<'EOF'
+wf > "$DEV_APP/pion.toml" <<'EOF'
 [package]
 name = "dev_app"
 version = "0.1.0"
@@ -911,8 +921,8 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is True and d["passed"] == 1 and d["failed"] == 0, d
 PYEOF
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"K" * 37)' "$SHARED_ROOT/pins/team.pin/keep.txt"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"P" * 19)' "$SHARED_ROOT/pins/1234_5678_9.pin"
+fill_bytes K 37 "$SHARED_ROOT/pins/team.pin/keep.txt"
+fill_bytes P 19 "$SHARED_ROOT/pins/1234_5678_9.pin"
 PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache stats --json > "$TMP/pins_stats.json"
 python3 - "$TMP/pins_stats.json" <<'PYEOF'
 import json, sys
@@ -930,23 +940,23 @@ PION_CACHE_DIR="$CAS_SHL" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" cache clear
 SH_PROJ="$SHARED_ROOT/worktrees/project"
 SH_VENDOR="$SHARED_ROOT/worktrees/vendor/choice"
 mkdir -p "$SH_PROJ/consumer/src" "$SH_PROJ/choice/src" "$SH_VENDOR/src"
-cat > "$SH_PROJ/pion.toml" <<'EOF'
+wf > "$SH_PROJ/pion.toml" <<'EOF'
 [workspace]
 members = ["consumer", "choice"]
 EOF
-cat > "$SH_PROJ/choice/pion.toml" <<'EOF'
+wf > "$SH_PROJ/choice/pion.toml" <<'EOF'
 [package]
 name = "choice"
 version = "0.1.0"
 EOF
 echo 'pub fn pick() -> Int { 42 }' > "$SH_PROJ/choice/src/lib.pion"
-cat > "$SH_VENDOR/pion.toml" <<'EOF'
+wf > "$SH_VENDOR/pion.toml" <<'EOF'
 [package]
 name = "choice"
 version = "0.1.0"
 EOF
 echo 'pub fn pick() -> Int { 1 }' > "$SH_VENDOR/src/lib.pion"
-cat > "$SH_PROJ/consumer/pion.toml" <<'EOF'
+wf > "$SH_PROJ/consumer/pion.toml" <<'EOF'
 [package]
 name = "consumer"
 version = "0.1.0"
@@ -954,7 +964,7 @@ version = "0.1.0"
 [dependencies]
 choice = { path = "../../vendor/choice" }
 EOF
-cat > "$SH_PROJ/consumer/src/main.pion" <<'EOF'
+wf > "$SH_PROJ/consumer/src/main.pion" <<'EOF'
 import "choice"
 pub fn main(world : World) -> Int {
   io_println(world, choice::pick().to_string())
@@ -974,27 +984,27 @@ PION_CACHE_DIR="$CAS_SH_P" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" build "$SH
 OUT_CLIENT="$TMP/client_ws_out"
 LIB_WS_IN="$SHARED_ROOT/worktrees/lib_ws"
 mkdir -p "$OUT_CLIENT/app/src" "$OUT_CLIENT/choice/src" "$LIB_WS_IN/consumer/src" "$LIB_WS_IN/vendor/choice/src"
-cat > "$OUT_CLIENT/pion.toml" <<'EOF'
+wf > "$OUT_CLIENT/pion.toml" <<'EOF'
 [workspace]
 members = ["app", "choice"]
 EOF
-cat > "$OUT_CLIENT/choice/pion.toml" <<'EOF'
+wf > "$OUT_CLIENT/choice/pion.toml" <<'EOF'
 [package]
 name = "choice"
 version = "0.1.0"
 EOF
 echo 'pub fn pick() -> Int { 42 }' > "$OUT_CLIENT/choice/src/lib.pion"
-cat > "$LIB_WS_IN/pion.toml" <<'EOF'
+wf > "$LIB_WS_IN/pion.toml" <<'EOF'
 [workspace]
 members = ["consumer", "vendor/choice"]
 EOF
-cat > "$LIB_WS_IN/vendor/choice/pion.toml" <<'EOF'
+wf > "$LIB_WS_IN/vendor/choice/pion.toml" <<'EOF'
 [package]
 name = "choice"
 version = "0.1.0"
 EOF
 echo 'pub fn pick() -> Int { 1 }' > "$LIB_WS_IN/vendor/choice/src/lib.pion"
-cat > "$LIB_WS_IN/consumer/pion.toml" <<'EOF'
+wf > "$LIB_WS_IN/consumer/pion.toml" <<'EOF'
 [package]
 name = "lib_consumer"
 version = "0.1.0"
@@ -1002,11 +1012,11 @@ version = "0.1.0"
 [dependencies]
 choice = { path = "../vendor/choice" }
 EOF
-cat > "$LIB_WS_IN/consumer/src/lib.pion" <<'EOF'
+wf > "$LIB_WS_IN/consumer/src/lib.pion" <<'EOF'
 import "choice"
 pub fn get_pick() -> Int { choice::pick() }
 EOF
-cat > "$OUT_CLIENT/app/pion.toml" <<EOF
+wf > "$OUT_CLIENT/app/pion.toml" <<EOF
 [package]
 name = "client_app"
 version = "0.1.0"
@@ -1014,7 +1024,7 @@ version = "0.1.0"
 [dependencies]
 lib_consumer = { path = "$LIB_WS_IN/consumer" }
 EOF
-cat > "$OUT_CLIENT/app/src/main.pion" <<'EOF'
+wf > "$OUT_CLIENT/app/src/main.pion" <<'EOF'
 import "lib_consumer"
 pub fn main(world : World) -> Int {
   io_println(world, lib_consumer::get_pick().to_string())
@@ -1034,7 +1044,7 @@ PION_CACHE_DIR="$TMP/cas_xws_sh" PION_GIT_CACHE_DIR="$SHARED_ROOT" "$PIONC" buil
 #    refused without overwriting `lib/libpayload.a`.
 LIB_PKG="$TMP/link_archive_pkg"
 mkdir -p "$LIB_PKG/src" "$LIB_PKG/lib"
-cat > "$LIB_PKG/pion.toml" <<'EOF'
+wf > "$LIB_PKG/pion.toml" <<'EOF'
 [package]
 name = "link_archive_pkg"
 version = "0.1.0"
@@ -1044,7 +1054,7 @@ search_paths = ["lib"]
 libs = ["payload"]
 EOF
 echo 'pub fn ok() -> Int { 1 }' > "$LIB_PKG/src/lib.pion"
-cat > "$LIB_PKG/archive_test.pion" <<'EOF'
+wf > "$LIB_PKG/archive_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 
 test "payload_is_7" {
@@ -1081,7 +1091,7 @@ fi
 # (c) 4 `pionc test --no-run --json` runs (no `-o`) deduplicate by content SHA-256 to 1 `uc_*` file.
 UC_PKG="$TMP/uc_dedup_pkg"
 mkdir -p "$UC_PKG/src" "$UC_PKG/vendor"
-cat > "$UC_PKG/pion.toml" <<'EOF'
+wf > "$UC_PKG/pion.toml" <<'EOF'
 [package]
 name = "uc_dedup_pkg"
 version = "0.1.0"
@@ -1168,7 +1178,7 @@ PYEOF
 # still allows repeatedly updating the caller's own `-o` output path.
 OBJ_PKG="$TMP/plain_obj_pkg"
 mkdir -p "$OBJ_PKG/src" "$OBJ_PKG/lib"
-cat > "$OBJ_PKG/pion.toml" <<'EOF'
+wf > "$OBJ_PKG/pion.toml" <<'EOF'
 [package]
 name = "plain_obj_pkg"
 version = "0.1.0"
@@ -1177,7 +1187,7 @@ version = "0.1.0"
 objects = ["lib/bridge.o"]
 EOF
 echo 'pub fn ok() -> Int { 1 }' > "$OBJ_PKG/src/lib.pion"
-cat > "$OBJ_PKG/obj_test.pion" <<'EOF'
+wf > "$OBJ_PKG/obj_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 test "obj_is_7" { debug_assert(payload_val() == 7, "expected 7") }
 EOF
@@ -1201,7 +1211,7 @@ fi
 if [ "$(uname -s)" = "Linux" ] && command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
   DEP_PKG="$TMP/deplibs_pkg"
   mkdir -p "$DEP_PKG/src" "$DEP_PKG/lib"
-  cat > "$DEP_PKG/pion.toml" <<'EOF'
+  wf > "$DEP_PKG/pion.toml" <<'EOF'
 [package]
 name = "deplibs_pkg"
 version = "0.1.0"
@@ -1211,7 +1221,7 @@ objects = ["lib/bridge.o"]
 flags = ["-fuse-ld=lld"]
 EOF
   echo 'pub fn ok() -> Int { 1 }' > "$DEP_PKG/src/lib.pion"
-  cat > "$DEP_PKG/dep_test.pion" <<'EOF'
+  wf > "$DEP_PKG/dep_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 test "deplibs_is_7" { debug_assert(payload_val() == 7, "expected 7") }
 EOF
@@ -1241,7 +1251,7 @@ if ar crsT "$TMP/probe_thin.a" "$TMP/payload7.o" > /dev/null 2>&1 &&
   rm -f "$TMP/probe_thin.a"
   THIN_PKG="$TMP/thin_obj_pkg"
   mkdir -p "$THIN_PKG/src" "$THIN_PKG/lib"
-  cat > "$THIN_PKG/pion.toml" <<'EOF'
+  wf > "$THIN_PKG/pion.toml" <<'EOF'
 [package]
 name = "thin_obj_pkg"
 version = "0.1.0"
@@ -1250,7 +1260,7 @@ version = "0.1.0"
 objects = ["lib/libpayload.a"]
 EOF
   echo 'pub fn ok() -> Int { 1 }' > "$THIN_PKG/src/lib.pion"
-  cat > "$THIN_PKG/thin_test.pion" <<'EOF'
+  wf > "$THIN_PKG/thin_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 test "thin_is_7" { debug_assert(payload_val() == 7, "expected 7") }
 EOF
@@ -1274,7 +1284,7 @@ EOF
 
   LDS_PKG="$TMP/ldscript_obj_pkg"
   mkdir -p "$LDS_PKG/src" "$LDS_PKG/lib"
-  cat > "$LDS_PKG/pion.toml" <<'EOF'
+  wf > "$LDS_PKG/pion.toml" <<'EOF'
 [package]
 name = "ldscript_obj_pkg"
 version = "0.1.0"
@@ -1283,7 +1293,7 @@ version = "0.1.0"
 objects = ["lib/libpayload.so"]
 EOF
   echo 'pub fn ok() -> Int { 1 }' > "$LDS_PKG/src/lib.pion"
-  cat > "$LDS_PKG/lds_test.pion" <<'EOF'
+  wf > "$LDS_PKG/lds_test.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 test "lds_is_7" { debug_assert(payload_val() == 7, "expected 7") }
 EOF
@@ -1346,7 +1356,7 @@ cmp -s "$TMP/team_git_config.before" "$SH_PRUNE_ROOT/repos-v2/team.git/config"
 NOTES_GIT="$TMP/notes_only_git"
 CAS_NOTES="$TMP/cas_notes"
 mkdir -p "$NOTES_GIT" "$CAS_NOTES"
-python3 -c 'import sys; open(sys.argv[1], "wb").write(b"x" * 1024)' "$NOTES_GIT/team-notes.txt"
+fill_bytes x 1024 "$NOTES_GIT/team-notes.txt"
 PION_CACHE_DIR="$CAS_NOTES" PION_GIT_CACHE_DIR="$NOTES_GIT" "$PIONC" cache stats --json > "$TMP/stats_notes.json"
 python3 - "$TMP/stats_notes.json" <<'PYEOF'
 import json, sys
@@ -1475,7 +1485,7 @@ if command -v clang >/dev/null 2>&1 && [ "$(uname -s)" = "Linux" ] && (command -
   CSRC_DEPLIB_PKG="$TMP/csrc_deplib_pkg"
   mkdir -p "$CSRC_DEPLIB_PKG/src"
   CSRC_PAY_A="$CSRC_DEPLIB_PKG/payload.a"
-  cat > "$CSRC_DEPLIB_PKG/pion.toml" <<'EOF'
+  wf > "$CSRC_DEPLIB_PKG/pion.toml" <<'EOF'
 [package]
 name = "csrc_deplib_pkg"
 version = "0.1.0"
@@ -1484,25 +1494,25 @@ version = "0.1.0"
 c_sources = ["bridge.c"]
 flags = ["-fuse-ld=lld"]
 EOF
-  cat > "$CSRC_DEPLIB_PKG/bridge.c" <<EOF
+  wf > "$CSRC_DEPLIB_PKG/bridge.c" <<EOF
 #include <stdint.h>
 #pragma comment(lib, "$CSRC_PAY_A")
 extern int64_t payload_val(void);
 int64_t bridge_val(void) { return payload_val(); }
 EOF
-  cat > "$CSRC_DEPLIB_PKG/src/main.pion" <<'EOF'
+  wf > "$CSRC_DEPLIB_PKG/src/main.pion" <<'EOF'
 extern "C" fn bridge_val() -> Int = "bridge_val"
 pub fn main(world : World) -> Int {
   io_println(world, bridge_val().to_string())
   0
 }
 EOF
-  cat > "$CSRC_DEPLIB_PKG/src/lib_test.pion" <<'EOF'
+  wf > "$CSRC_DEPLIB_PKG/src/lib_test.pion" <<'EOF'
 test "csrc_deplib_payload" {
   debug_assert(bridge_val() == 7, "csrc_deplib_payload")
 }
 EOF
-  cat > "$CSRC_DEPLIB_PKG/src/lib_bench.pion" <<'EOF'
+  wf > "$CSRC_DEPLIB_PKG/src/lib_bench.pion" <<'EOF'
 bench "csrc_deplib_bench" {
   bench_loop {
     if bridge_val() != 7 {
@@ -1584,7 +1594,7 @@ fi
 # input is not part of the `benchbin:` key, so updating it must rebuild instead of replaying.
 BENCH_OBJ_PKG="$TMP/bench_obj_pkg"
 mkdir -p "$BENCH_OBJ_PKG/src"
-cat > "$BENCH_OBJ_PKG/pion.toml" <<'EOF'
+wf > "$BENCH_OBJ_PKG/pion.toml" <<'EOF'
 [package]
 name = "bench_obj_pkg"
 version = "0.1.0"
@@ -1592,7 +1602,7 @@ version = "0.1.0"
 [link]
 objects = ["payload.o"]
 EOF
-cat > "$BENCH_OBJ_PKG/src/lib.pion" <<'EOF'
+wf > "$BENCH_OBJ_PKG/src/lib.pion" <<'EOF'
 extern "C" fn payload_val() -> Int
 
 bench "bench_obj_payload" {
@@ -1693,7 +1703,7 @@ fi
 BAD_UC_PKG="$TMP/bad_uc_link_pkg"
 CAS_BAD_UC="$TMP/cas_bad_uc_link"
 mkdir -p "$BAD_UC_PKG/src" "$BAD_UC_PKG/empty_lib" "$CAS_BAD_UC"
-cat > "$BAD_UC_PKG/pion.toml" <<'EOF'
+wf > "$BAD_UC_PKG/pion.toml" <<'EOF'
 [package]
 name = "bad_uc_link_pkg"
 version = "0.1.0"
@@ -1702,10 +1712,10 @@ version = "0.1.0"
 search_paths = ["empty_lib"]
 libs = ["nonexistent_pion_r14_lib_xyz"]
 EOF
-cat > "$BAD_UC_PKG/src/lib.pion" <<'EOF'
+wf > "$BAD_UC_PKG/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-cat > "$BAD_UC_PKG/src/lib_test.pion" <<'EOF'
+wf > "$BAD_UC_PKG/src/lib_test.pion" <<'EOF'
 test "t" { debug_assert(one() == 1, "one") }
 EOF
 for _r in 1 2 3; do
@@ -1727,7 +1737,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   CAS_INCBIN="$TMP/cas_incbin"
   mkdir -p "$INCBIN_PKG/src" "$CAS_INCBIN"
   INCBIN_BLOB="$INCBIN_PKG/fixture.bin"
-  cat > "$INCBIN_PKG/pion.toml" <<'EOF'
+  wf > "$INCBIN_PKG/pion.toml" <<'EOF'
 [package]
 name = "incbin_pkg"
 version = "0.1.0"
@@ -1735,22 +1745,22 @@ version = "0.1.0"
 [link.test]
 c_sources = ["asset.c"]
 EOF
-  cat > "$INCBIN_PKG/src/lib.pion" <<'EOF'
+  wf > "$INCBIN_PKG/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-  cat > "$INCBIN_PKG/src/lib_test.pion" <<'EOF'
+  wf > "$INCBIN_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn asset_byte() -> Int = "asset_byte"
 test "incbin_value" { debug_assert(asset_byte() == 7, "incbin changed") }
 EOF
   if [ "$(uname -s)" = "Darwin" ]; then
-    cat > "$INCBIN_PKG/asset.c" <<EOF
+    wf > "$INCBIN_PKG/asset.c" <<EOF
 #include <stdint.h>
 __asm__(".const_data\n_asset_data:\n.incbin \"$INCBIN_BLOB\"\n");
 extern const unsigned char asset_data[];
 int64_t asset_byte(void) { return (int64_t)asset_data[0]; }
 EOF
   else
-    cat > "$INCBIN_PKG/asset.c" <<EOF
+    wf > "$INCBIN_PKG/asset.c" <<EOF
 #include <stdint.h>
 __asm__(".pushsection .rodata\nasset_data:\n.incbin \"$INCBIN_BLOB\"\n.popsection\n");
 extern const unsigned char asset_data[];
@@ -1817,7 +1827,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   CAS_RSP="$TMP/cas_cc_rsp"
   mkdir -p "$RSP_PKG/src" "$CAS_RSP"
   RSP_FILE="$TMP/compiler-flags.rsp"
-  cat > "$RSP_PKG/pion.toml" <<EOF
+  wf > "$RSP_PKG/pion.toml" <<EOF
 [package]
 name = "cc_rsp_pkg"
 version = "0.1.0"
@@ -1826,10 +1836,10 @@ version = "0.1.0"
 c_sources = ["bridge.c"]
 cc_flags = ["@$RSP_FILE"]
 EOF
-  cat > "$RSP_PKG/src/lib.pion" <<'EOF'
+  wf > "$RSP_PKG/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-  cat > "$RSP_PKG/src/lib_test.pion" <<'EOF'
+  wf > "$RSP_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
 test "rsp_value" { debug_assert(bridge() == 7, "rsp changed") }
 EOF
@@ -1857,7 +1867,7 @@ fi
 CMT_PKG="$TMP/cmt_embed_pkg"
 CAS_CMT="$TMP/cas_cmt_embed"
 mkdir -p "$CMT_PKG/src" "$CAS_CMT"
-cat > "$CMT_PKG/pion.toml" <<'EOF'
+wf > "$CMT_PKG/pion.toml" <<'EOF'
 [package]
 name = "cmt_embed_pkg"
 version = "0.1.0"
@@ -1865,10 +1875,10 @@ version = "0.1.0"
 [link.test]
 c_sources = ["bridge.c"]
 EOF
-cat > "$CMT_PKG/src/lib.pion" <<'EOF'
+wf > "$CMT_PKG/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-cat > "$CMT_PKG/src/lib_test.pion" <<'EOF'
+wf > "$CMT_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
 test "cmt_ok" { debug_assert(bridge() == 7, "ok") }
 EOF
@@ -1895,7 +1905,7 @@ fi
 HASINC_PKG="$TMP/hasinc_pkg"
 CAS_HASINC="$TMP/cas_hasinc"
 mkdir -p "$HASINC_PKG/src" "$CAS_HASINC"
-cat > "$HASINC_PKG/pion.toml" <<'EOF'
+wf > "$HASINC_PKG/pion.toml" <<'EOF'
 [package]
 name = "hasinc_pkg"
 version = "0.1.0"
@@ -1903,14 +1913,14 @@ version = "0.1.0"
 [link.test]
 c_sources = ["bridge.c"]
 EOF
-cat > "$HASINC_PKG/src/lib.pion" <<'EOF'
+wf > "$HASINC_PKG/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-cat > "$HASINC_PKG/src/lib_test.pion" <<'EOF'
+wf > "$HASINC_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
 test "hasinc_val" { debug_assert(bridge() == 7, "expected 7") }
 EOF
-cat > "$HASINC_PKG/bridge.c" <<'EOF'
+wf > "$HASINC_PKG/bridge.c" <<'EOF'
 #include <stdint.h>
 #if __has_include("generated-config.h")
 #include "generated-config.h"
@@ -1935,7 +1945,7 @@ if [ "$(uname -s)" = "Linux" ] && command -v gcc >/dev/null 2>&1; then
   GCH_PKG="$TMP/gch_pkg"
   CAS_GCH="$TMP/cas_gch"
   mkdir -p "$GCH_PKG/src" "$CAS_GCH"
-  cat > "$GCH_PKG/pion.toml" <<'EOF'
+  wf > "$GCH_PKG/pion.toml" <<'EOF'
 [package]
 name = "gch_pkg"
 version = "0.1.0"
@@ -1943,10 +1953,10 @@ version = "0.1.0"
 [link.test]
 c_sources = ["bridge.c"]
 EOF
-  cat > "$GCH_PKG/src/lib.pion" <<'EOF'
+  wf > "$GCH_PKG/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-  cat > "$GCH_PKG/src/lib_test.pion" <<'EOF'
+  wf > "$GCH_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
 test "gch_val" { debug_assert(bridge() == 7, "expected 7") }
 EOF
@@ -2009,7 +2019,7 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   CAS_MINCBIN="$TMP/cas_macro_incbin"
   mkdir -p "$MINCBIN_PKG/src" "$CAS_MINCBIN"
   MINCBIN_BLOB="$MINCBIN_PKG/data.bin"
-  cat > "$MINCBIN_PKG/pion.toml" <<'EOF'
+  wf > "$MINCBIN_PKG/pion.toml" <<'EOF'
 [package]
 name = "macro_incbin_pkg"
 version = "0.1.0"
@@ -2017,15 +2027,15 @@ version = "0.1.0"
 [link.test]
 c_sources = ["bridge.c"]
 EOF
-  cat > "$MINCBIN_PKG/src/lib.pion" <<'EOF'
+  wf > "$MINCBIN_PKG/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-  cat > "$MINCBIN_PKG/src/lib_test.pion" <<'EOF'
+  wf > "$MINCBIN_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn bridge() -> Int = "bridge"
 test "macro_incbin_value" { debug_assert(bridge() == 7, "macro incbin changed") }
 EOF
   if [ "$(uname -s)" = "Darwin" ]; then
-    cat > "$MINCBIN_PKG/bridge.c" <<EOF
+    wf > "$MINCBIN_PKG/bridge.c" <<EOF
 #include <stdint.h>
 #define GAS_OP(name) "." #name
 __asm__(".const_data\n_asset_data:\n" GAS_OP(incbin) " \"$MINCBIN_BLOB\"\n");
@@ -2033,7 +2043,7 @@ extern const unsigned char asset_data[];
 int64_t bridge(void) { return (int64_t)asset_data[0]; }
 EOF
   else
-    cat > "$MINCBIN_PKG/bridge.c" <<EOF
+    wf > "$MINCBIN_PKG/bridge.c" <<EOF
 #include <stdint.h>
 #define GAS_OP(name) "." #name
 __asm__(".pushsection .rodata\nasset_data:\n" GAS_OP(incbin) " \"$MINCBIN_BLOB\"\n.popsection\n");
@@ -2057,7 +2067,7 @@ fi
 R19_PURE="$TMP/r19_pure_pkg"
 CAS_R19="$TMP/cas_r19_pure"
 mkdir -p "$R19_PURE/src" "$CAS_R19"
-cat > "$R19_PURE/pion.toml" <<'EOF'
+wf > "$R19_PURE/pion.toml" <<'EOF'
 [package]
 name = "r19_pure"
 version = "0.1.0"
@@ -2123,13 +2133,13 @@ if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
   R21_PKG="$R21_LIB_DIR/pkg"
   CAS_R21_LIB="$TMP/cas_r21_lib"
   mkdir -p "$R21_PKG/src" "$CAS_R21_LIB"
-  cat > "$R21_PKG/pion.toml" <<'EOF'
+  wf > "$R21_PKG/pion.toml" <<'EOF'
 [package]
 name = "r21_libcheck"
 version = "0.1.0"
 EOF
   printf 'pub fn one() -> Int { 1 }\n' > "$R21_PKG/src/lib.pion"
-  cat > "$R21_PKG/src/lib_test.pion" <<'EOF'
+  wf > "$R21_PKG/src/lib_test.pion" <<'EOF'
 extern "C" fn r21_sample_val() -> Int
 test "seven" { debug_assert(r21_sample_val() == 7, "val") }
 EOF

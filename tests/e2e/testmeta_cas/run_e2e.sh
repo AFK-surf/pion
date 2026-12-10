@@ -20,6 +20,7 @@
 #
 # Usage: sh tests/e2e/testmeta_cas/run_e2e.sh <pionc>
 set -eu
+. "$(dirname -- "$0")/../lib.sh"
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
 case "$PIONC" in
@@ -48,7 +49,7 @@ echo "=== E2E: pionc test --deps testmeta CAS fast path & soundness ==="
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/dep/src" "$WS/dep/csrc" "$WS/mid/src" "$WS/notests/src" "$WS/app/src"
 
-cat > "$WS/dep/pion.toml" <<'EOF'
+wf > "$WS/dep/pion.toml" <<'EOF'
 [package]
 name = "dep"
 version = "0.1.0"
@@ -56,19 +57,19 @@ version = "0.1.0"
 [link]
 c_sources = ["csrc/dep_c.c"]
 EOF
-cat > "$WS/dep/csrc/dep_c.c" <<'EOF'
+wf > "$WS/dep/csrc/dep_c.c" <<'EOF'
 #include <stdint.h>
 int64_t tm_dep_c_val(void) { return 10; }
 EOF
-cat > "$WS/dep/src/lib.pion" <<'EOF'
+wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
 pub fn dep_num() -> Int64 { tm_dep_c_val() + 1L }
 EOF
-cat > "$WS/dep/src/dep_test.pion" <<'EOF'
+wf > "$WS/dep/src/dep_test.pion" <<'EOF'
 test "dep_basic" { debug_assert(dep_num() == 11L, "dep_basic") }
 EOF
 
-cat > "$WS/mid/pion.toml" <<'EOF'
+wf > "$WS/mid/pion.toml" <<'EOF'
 [package]
 name = "mid"
 version = "0.1.0"
@@ -76,25 +77,25 @@ version = "0.1.0"
 [dependencies]
 dep = { path = "../dep" }
 EOF
-cat > "$WS/mid/src/lib.pion" <<'EOF'
+wf > "$WS/mid/src/lib.pion" <<'EOF'
 import "dep"
 pub fn mid_num() -> Int64 { dep::dep_num() * 2L }
 EOF
-cat > "$WS/mid/src/mid_test.pion" <<'EOF'
+wf > "$WS/mid/src/mid_test.pion" <<'EOF'
 test "mid_alpha" { debug_assert(mid_num() == 22L, "mid_alpha") }
 test "mid_beta" { debug_assert(mid_num() + 1L == 23L, "mid_beta") }
 EOF
 
-cat > "$WS/notests/pion.toml" <<'EOF'
+wf > "$WS/notests/pion.toml" <<'EOF'
 [package]
 name = "notests"
 version = "0.1.0"
 EOF
-cat > "$WS/notests/src/lib.pion" <<'EOF'
+wf > "$WS/notests/src/lib.pion" <<'EOF'
 pub fn helper() -> Int64 { 5L }
 EOF
 
-cat > "$WS/app/pion.toml" <<'EOF'
+wf > "$WS/app/pion.toml" <<'EOF'
 [package]
 name = "app"
 version = "0.1.0"
@@ -103,12 +104,12 @@ version = "0.1.0"
 mid = { path = "../mid" }
 notests = { path = "../notests" }
 EOF
-cat > "$WS/app/src/lib.pion" <<'EOF'
+wf > "$WS/app/src/lib.pion" <<'EOF'
 import "mid"
 import "notests"
 pub fn app_num() -> Int64 { mid::mid_num() + notests::helper() }
 EOF
-cat > "$WS/app/src/app_test.pion" <<'EOF'
+wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_alpha" { debug_assert(app_num() == 27L, "app_alpha") }
 test "app_beta" { debug_assert(app_num() + 3L == 30L, "app_beta") }
 EOF
@@ -189,7 +190,7 @@ echo "(1-2) hot testmeta HIT + 0-test package + --filter sharing -> OK"
 # 3. Soundness invalidation matrix
 # ----------------------------------------------------------------------------
 # (a) Edit test source (`app_test.pion`) -> must fail stale assertion
-cat > "$WS/app/src/app_test.pion" <<'EOF'
+wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_alpha" { debug_assert(app_num() == 999L, "app_alpha_edited") }
 test "app_beta" { debug_assert(app_num() + 3L == 30L, "app_beta") }
 EOF
@@ -206,13 +207,13 @@ assert "[cas] testmeta=app MISS" in t, t
 assert "[cas] testmeta=dep HIT" in t and "[cas] testmeta=mid HIT" in t, t
 PYEOF
 # Restore app_test.pion
-cat > "$WS/app/src/app_test.pion" <<'EOF'
+wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_alpha" { debug_assert(app_num() == 27L, "app_alpha") }
 test "app_beta" { debug_assert(app_num() + 3L == 30L, "app_beta") }
 EOF
 
 # (b) Edit tested package source (`app/src/lib.pion`) -> must invalidate app
-cat > "$WS/app/src/lib.pion" <<'EOF'
+wf > "$WS/app/src/lib.pion" <<'EOF'
 import "mid"
 import "notests"
 pub fn app_num() -> Int64 { mid::mid_num() + notests::helper() + 1L }
@@ -225,14 +226,14 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["ok"] is False and d["failed"] == 2, d
 PYEOF
-cat > "$WS/app/src/lib.pion" <<'EOF'
+wf > "$WS/app/src/lib.pion" <<'EOF'
 import "mid"
 import "notests"
 pub fn app_num() -> Int64 { mid::mid_num() + notests::helper() }
 EOF
 
 # (c) Edit upstream dep implementation ONLY (`.o` changes, `.pionsig` UNCHANGED!)
-cat > "$WS/dep/src/lib.pion" <<'EOF'
+wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
 pub fn dep_num() -> Int64 { tm_dep_c_val() + 2L }
 EOF
@@ -252,13 +253,13 @@ assert "[cas] testmeta=dep MISS" in t, t
 assert "[cas] testmeta=mid HIT" in t and "[cas] testmeta=app HIT" in t, t
 assert "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t and "obj=HIT" in t, t
 PYEOF
-cat > "$WS/dep/src/lib.pion" <<'EOF'
+wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
 pub fn dep_num() -> Int64 { tm_dep_c_val() + 1L }
 EOF
 
 # (d) Edit upstream dep public signature (`.pionsig` changes) -> must invalidate downstream
-cat > "$WS/dep/src/lib.pion" <<'EOF'
+wf > "$WS/dep/src/lib.pion" <<'EOF'
 extern "C" fn tm_dep_c_val() -> Int64
 pub fn dep_num() -> Int64 { tm_dep_c_val() + 1L }
 pub fn dep_extra() -> Int64 { 7L }
@@ -274,7 +275,7 @@ assert "[cas] testmeta=dep MISS" in t and "[cas] testmeta=mid MISS" in t and "[c
 PYEOF
 
 # (e) Edit `c_sources` -> must invalidate dep, mid, app
-cat > "$WS/dep/csrc/dep_c.c" <<'EOF'
+wf > "$WS/dep/csrc/dep_c.c" <<'EOF'
 #include <stdint.h>
 int64_t tm_dep_c_val(void) { return 20; }
 EOF
@@ -290,7 +291,7 @@ assert d["ok"] is False and d["failed"] == 5, d
 # A changed C object relinks every binary linking it (content-keyed `testbin`).
 assert "[cas] test=dep MISS bin=" in t and "[cas] test=mid MISS bin=" in t and "[cas] test=app MISS bin=" in t, t
 PYEOF
-cat > "$WS/dep/csrc/dep_c.c" <<'EOF'
+wf > "$WS/dep/csrc/dep_c.c" <<'EOF'
 #include <stdint.h>
 int64_t tm_dep_c_val(void) { return 10; }
 EOF
@@ -315,7 +316,7 @@ echo "(3a-3f) soundness invalidation matrix -> OK"
 # ----------------------------------------------------------------------------
 CAS_ERR="$TMP_DIR/cas_err"
 mkdir -p "$CAS_ERR"
-cat > "$WS/app/src/app_test.pion" <<'EOF'
+wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_bad_type" {
   let x : Int = "not_an_int"
   debug_assert(x == 0, "bad")
@@ -332,7 +333,7 @@ metas = glob.glob(os.path.join(cas, "testmeta", "*.tsv"))
 assert len(metas) == 0, f"compile error must not write testmeta, found: {metas}"
 PYEOF
 # Restore valid app_test.pion
-cat > "$WS/app/src/app_test.pion" <<'EOF'
+wf > "$WS/app/src/app_test.pion" <<'EOF'
 test "app_alpha" { debug_assert(app_num() == 27L, "app_alpha") }
 test "app_beta" { debug_assert(app_num() + 3L == 30L, "app_beta") }
 EOF
@@ -377,18 +378,18 @@ echo "(5) cache stats / prune (evicts testmeta) / clean -> OK"
 # ----------------------------------------------------------------------------
 WS_V="$TMP_DIR/ws_verify"
 mkdir -p "$WS_V/vdep/src" "$WS_V/vapp/src"
-cat > "$WS_V/vdep/pion.toml" <<'EOF'
+wf > "$WS_V/vdep/pion.toml" <<'EOF'
 [package]
 name = "vdep"
 version = "0.1.0"
 EOF
-cat > "$WS_V/vdep/src/lib.pion" <<'EOF'
+wf > "$WS_V/vdep/src/lib.pion" <<'EOF'
 pub fn ok_val() -> Int { 1 }
 EOF
-cat > "$WS_V/vdep/src/vdep_test.pion" <<'EOF'
+wf > "$WS_V/vdep/src/vdep_test.pion" <<'EOF'
 test "vdep_ok" { debug_assert(ok_val() == 1, "vdep_ok") }
 EOF
-cat > "$WS_V/vapp/pion.toml" <<'EOF'
+wf > "$WS_V/vapp/pion.toml" <<'EOF'
 [package]
 name = "vapp"
 version = "0.1.0"
@@ -399,11 +400,11 @@ enabled = true
 [dependencies]
 vdep = { path = "../vdep" }
 EOF
-cat > "$WS_V/vapp/src/lib.pion" <<'EOF'
+wf > "$WS_V/vapp/src/lib.pion" <<'EOF'
 import "vdep"
 pub fn bad_float(x : Float) -> Float { x + 1.0 }
 EOF
-cat > "$WS_V/vapp/src/vapp_test.pion" <<'EOF'
+wf > "$WS_V/vapp/src/vapp_test.pion" <<'EOF'
 test "vapp_bad" { debug_assert(bad_float(1.0) > 0.0, "vapp_bad") }
 EOF
 for J in 1 4; do
@@ -430,7 +431,7 @@ mkdir -p "$CAS_TOCTOU"
 REAL_CC="$(command -v "${CC:-cc}")"
 MUTATE_FLAG="$TMP_DIR/toctou_mutated"
 WRAP_CC="$TMP_DIR/wrap_cc.sh"
-cat > "$WRAP_CC" <<EOF
+wf > "$WRAP_CC" <<EOF
 #!/bin/sh
 if [ ! -f "$MUTATE_FLAG" ]; then
   touch "$MUTATE_FLAG"
@@ -448,7 +449,7 @@ chmod +x "$WRAP_CC"
 CC="$WRAP_CC" PION_CACHE_DIR="$CAS_TOCTOU" "$PIONC" test --deps --jobs 4 --json "$WS/app" > "$TMP_DIR/toctou1.json"
 [ -f "$MUTATE_FLAG" ] || fail "(7) CC wrapper did not fire"
 # Restore original app/src/lib.pion and run hot -> MUST hit testmeta and pass (not poisoned with 999L!)
-cat > "$WS/app/src/lib.pion" <<'EOF'
+wf > "$WS/app/src/lib.pion" <<'EOF'
 import "mid"
 import "notests"
 pub fn app_num() -> Int64 { mid::mid_num() + notests::helper() }
@@ -510,15 +511,15 @@ echo "(9) link failure writes 0 testbin testmeta and leaks 0 temp SSA -> OK"
 # ----------------------------------------------------------------------------
 WS_SP="$TMP_DIR/ws_special"
 mkdir -p "$WS_SP/sp/src"
-cat > "$WS_SP/sp/pion.toml" <<'EOF'
+wf > "$WS_SP/sp/pion.toml" <<'EOF'
 [package]
 name = "sp"
 version = "0.1.0"
 EOF
-cat > "$WS_SP/sp/src/lib.pion" <<'EOF'
+wf > "$WS_SP/sp/src/lib.pion" <<'EOF'
 pub fn one() -> Int { 1 }
 EOF
-cat > "$WS_SP/sp/src/sp_test.pion" <<'EOF'
+wf > "$WS_SP/sp/src/sp_test.pion" <<'EOF'
 test "tab\tname\\slash\"quote" { debug_assert(one() == 1, "sp1") }
 test "plain_other" { debug_assert(one() == 1, "sp2") }
 EOF
@@ -571,23 +572,23 @@ echo "(11) --jobs 1 vs --jobs 4 parity + cli_libs invalidation -> OK"
 WS_Z="$TMP_DIR/ws_zero_stub"
 mkdir -p "$WS_Z/empty_dep/src" "$WS_Z/gen_dep/src" "$WS_Z/use_a/src" "$WS_Z/use_b/src" "$WS_Z/root/src"
 
-cat > "$WS_Z/empty_dep/pion.toml" <<'EOF'
+wf > "$WS_Z/empty_dep/pion.toml" <<'EOF'
 [package]
 name = "empty_dep"
 version = "0.1.0"
 EOF
 : > "$WS_Z/empty_dep/src/lib.pion"
 
-cat > "$WS_Z/gen_dep/pion.toml" <<'EOF'
+wf > "$WS_Z/gen_dep/pion.toml" <<'EOF'
 [package]
 name = "gen_dep"
 version = "0.1.0"
 EOF
-cat > "$WS_Z/gen_dep/src/lib.pion" <<'EOF'
+wf > "$WS_Z/gen_dep/src/lib.pion" <<'EOF'
 pub fn id[T](x : T) -> T { x }
 EOF
 
-cat > "$WS_Z/use_a/pion.toml" <<'EOF'
+wf > "$WS_Z/use_a/pion.toml" <<'EOF'
 [package]
 name = "use_a"
 version = "0.1.0"
@@ -596,16 +597,16 @@ version = "0.1.0"
 empty_dep = { path = "../empty_dep" }
 gen_dep = { path = "../gen_dep" }
 EOF
-cat > "$WS_Z/use_a/src/lib.pion" <<'EOF'
+wf > "$WS_Z/use_a/src/lib.pion" <<'EOF'
 import "empty_dep"
 import "gen_dep"
 pub fn a_val() -> Int { gen_dep::id(42) }
 EOF
-cat > "$WS_Z/use_a/src/use_a_test.pion" <<'EOF'
+wf > "$WS_Z/use_a/src/use_a_test.pion" <<'EOF'
 test "use_a_gen" { debug_assert(a_val() == 42, "use_a_gen") }
 EOF
 
-cat > "$WS_Z/use_b/pion.toml" <<'EOF'
+wf > "$WS_Z/use_b/pion.toml" <<'EOF'
 [package]
 name = "use_b"
 version = "0.1.0"
@@ -614,16 +615,16 @@ version = "0.1.0"
 empty_dep = { path = "../empty_dep" }
 gen_dep = { path = "../gen_dep" }
 EOF
-cat > "$WS_Z/use_b/src/lib.pion" <<'EOF'
+wf > "$WS_Z/use_b/src/lib.pion" <<'EOF'
 import "empty_dep"
 import "gen_dep"
 pub fn b_val() -> String { gen_dep::id("ok") }
 EOF
-cat > "$WS_Z/use_b/src/use_b_test.pion" <<'EOF'
+wf > "$WS_Z/use_b/src/use_b_test.pion" <<'EOF'
 test "use_b_gen" { debug_assert(b_val() == "ok", "use_b_gen") }
 EOF
 
-cat > "$WS_Z/root/pion.toml" <<'EOF'
+wf > "$WS_Z/root/pion.toml" <<'EOF'
 [package]
 name = "root"
 version = "0.1.0"
@@ -632,12 +633,12 @@ version = "0.1.0"
 use_a = { path = "../use_a" }
 use_b = { path = "../use_b" }
 EOF
-cat > "$WS_Z/root/src/lib.pion" <<'EOF'
+wf > "$WS_Z/root/src/lib.pion" <<'EOF'
 import "use_a"
 import "use_b"
 pub fn root_ok() -> Bool { use_a::a_val() == 42 && use_b::b_val() == "ok" }
 EOF
-cat > "$WS_Z/root/src/root_test.pion" <<'EOF'
+wf > "$WS_Z/root/src/root_test.pion" <<'EOF'
 test "root_both" { debug_assert(root_ok(), "root_both") }
 EOF
 
@@ -668,7 +669,7 @@ echo "(12) 0-byte .pionstub (empty lib + small generic pkg) cold --jobs 4 vs --j
 #     while file extensions / colon-prefixed / response-file / traversal forms still BYPASS fail-closed (#538).
 DOT_WS="$TMP_DIR/ws_dot_libs"
 mkdir -p "$DOT_WS/ok_pkg/src" "$DOT_WS/ext_pkg/src" "$DOT_WS/sover_pkg/src" "$DOT_WS/colon_pkg/src" "$DOT_WS/trav_pkg/src" "$DOT_WS/lead_pkg/src" "$DOT_WS/rsp_pkg/src"
-cat > "$DOT_WS/ok_pkg/pion.toml" <<'EOF'
+wf > "$DOT_WS/ok_pkg/pion.toml" <<'EOF'
 [package]
 name = "ok_pkg"
 version = "0.1.0"
@@ -676,17 +677,17 @@ version = "0.1.0"
 [link]
 libs = ["glib-2.0", "pango-1.0", "charset.1", "c++.1"]
 EOF
-cat > "$DOT_WS/ok_pkg/src/lib.pion" <<'EOF'
+wf > "$DOT_WS/ok_pkg/src/lib.pion" <<'EOF'
 pub fn v() -> Int { 7 }
 EOF
-cat > "$DOT_WS/ok_pkg/src/ok_test.pion" <<'EOF'
+wf > "$DOT_WS/ok_pkg/src/ok_test.pion" <<'EOF'
 test "dot_ok" { debug_assert(v() == 7, "dot_ok") }
 EOF
 
 for bad_pair in "ext_pkg:foo.a" "sover_pkg:foo.so.2" "colon_pkg::libfoo.a" "trav_pkg:foo..bar" "lead_pkg:.foo" "rsp_pkg:@args.rsp"; do
   bname="${bad_pair%%:*}"
   blib="${bad_pair#*:}"
-  cat > "$DOT_WS/$bname/pion.toml" <<EOF
+  wf > "$DOT_WS/$bname/pion.toml" <<EOF
 [package]
 name = "$bname"
 version = "0.1.0"
@@ -701,7 +702,7 @@ done
 # Thin CC wrapper that strips only the synthetic test `-l` args before invoking real CC
 REAL_CC_DOT="$(command -v "${CC:-cc}")"
 CC_DOT_WRAP="$TMP_DIR/cc_dot_wrap.sh"
-cat > "$CC_DOT_WRAP" <<EOF
+wf > "$CC_DOT_WRAP" <<EOF
 #!/bin/sh
 exec python3 - "$REAL_CC_DOT" "\$@" <<'PYW'
 import os, sys
@@ -752,7 +753,7 @@ echo "(13) versioned dotted -l stems HIT testmeta/testbin while file/colon/rsp/t
 WIN_DOT_DIR="$TMP_DIR/win_dot_cwd"
 mkdir -p "$WIN_DOT_DIR/tool" "$WIN_DOT_DIR/fix_dot/src" "$WIN_DOT_DIR/fix_local/src" "$WIN_DOT_DIR/fix_sys/src"
 # Fake clang-cl linker that embeds the contents of any CWD `.lib` passed on argv into the output file
-cat > "$WIN_DOT_DIR/tool/clang-cl" <<'EOF'
+wf > "$WIN_DOT_DIR/tool/clang-cl" <<'EOF'
 #!/bin/sh
 exec python3 - "$@" <<'PYW'
 import os, sys
@@ -795,7 +796,7 @@ open(sys.argv[1], "wb").write(b"!<arch>\n" + hdr + obj)
 PYW
 
 # Positive control: non-dotted Windows system lib (not in CWD) hits nativebin cache (links once across 2 builds)
-cat > "$WIN_DOT_DIR/fix_sys/pion.toml" <<'EOF'
+wf > "$WIN_DOT_DIR/fix_sys/pion.toml" <<'EOF'
 [package]
 name = "fix_sys"
 version = "0.1.0"
@@ -822,7 +823,7 @@ printf 'fn main() -> Unit {}\n' > "$WIN_DOT_DIR/fix_sys/src/main.pion"
 for wcase in "fix_dot:probe.1" "fix_local:probe_local"; do
   wdir="${wcase%%:*}"
   wlib="${wcase#*:}"
-  cat > "$WIN_DOT_DIR/$wdir/pion.toml" <<EOF
+  wf > "$WIN_DOT_DIR/$wdir/pion.toml" <<EOF
 [package]
 name = "$wdir"
 version = "0.1.0"
