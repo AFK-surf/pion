@@ -233,6 +233,10 @@ extern "C" fn c_proc_signal_tree(
 
 extern "C" fn c_proc_signal_tree_sig(h : Ptr, sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_proc_signal_tree_sig"
 
+extern "C" fn c_proc_reaped(h : Ptr, out_kind : Ptr, out_code : Ptr) -> Int = "pion_proc_reaped"
+
+extern "C" fn c_proc_wait_exit_noreap(h : Ptr, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_proc_wait_exit_noreap"
+
 extern "C" fn c_proc_close(h : Ptr) -> Unit = "pion_proc_close"
 
 extern "C" fn c_proc_is_windows() -> Int = "pion_proc_is_windows"
@@ -281,6 +285,27 @@ pub enum Stdio {
 /// their own group / session on POSIX: the child makes it before exec and
 /// the spawn returns after that exec, so it exists whenever the spawn
 /// returns `Ok`; when the child cannot make it, the spawn returns `Err`.
+/// `kill_group_on_reap` (default `false`): when this process reaps the
+/// child (any wait, `child_try_wait` or `child_close` that collects its exit
+/// status), whatever is left of its process group is killed first — POSIX
+/// `SIGKILL` to the group while the child is still an unreaped zombie, so the
+/// group id cannot belong to anyone else; Windows `TerminateJobObject` on
+/// its Job Object. The status reported is the child's own. It needs a group
+/// of its own (`new_process_group: true`, or `child_spawn`, which always
+/// makes one) and a `Child` (`start`, `output`, `child_spawn`,
+/// `child_spawn_inherit`, `exec_inherit`); anything else is `InvalidInput`.
+/// A child reaped by someone else (`SIGCHLD` ignored, another `waitpid(-1)`)
+/// gets nothing sent. `child_communicate` and `output` reap the child as
+/// soon as it exits, so a grandchild still in its process group that holds
+/// a captured pipe does not keep them waiting; one that left the group
+/// (`setsid`, a shell's `set -m`) is not killed and still holds them until
+/// it closes the pipe or the deadline passes. Precondition (as for `child_terminate`): `std/proc` is the
+/// only reaper of its children; other code in the process that reaps any
+/// child can slip in between seeing the exit and signalling the group, and
+/// then the group signal is no longer guaranteed to miss unrelated
+/// processes. Killing is best effort for members the caller may not signal;
+/// the child's status is still reported. Windows: a child that asked for it
+/// and cannot be put in a Job Object is ended and the spawn fails.
 /// The fields are immutable (an options value stays `Send`, so it can be
 /// handed to another thread): build one from `spawn_options()` with the
 /// update syntax, naming only what differs, e.g.
@@ -294,6 +319,7 @@ pub struct SpawnOptions {
   pub env_unset : Array[String]
   pub clear_env : Bool
   pub new_process_group : Bool
+  pub kill_group_on_reap : Bool
   pub stdin : Stdio
   pub stdout : Stdio
   pub stderr : Stdio
@@ -309,6 +335,7 @@ pub fn spawn_options() -> SpawnOptions {
     env_unset: [],
     clear_env: false,
     new_process_group: false,
+    kill_group_on_reap: false,
     stdin: Stdio::Inherit,
     stdout: Stdio::Inherit,
     stderr: Stdio::Inherit,
@@ -630,6 +657,14 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
   if mode != LAUNCH_PIPED && mode != LAUNCH_SPAWN && has_pipe(opts) {
     return Err(invalid("Stdio::Pipe is only for start and output: nothing would read or write the pipe"))
   }
+  if opts.kill_group_on_reap {
+    if mode == LAUNCH_EXEC || mode == LAUNCH_DETACHED {
+      return Err(invalid("kill_group_on_reap is only for a Child this process reaps (start, output, child_spawn, child_spawn_inherit, exec_inherit)"))
+    }
+    if mode != LAUNCH_PIPED && !opts.new_process_group {
+      return Err(invalid("kill_group_on_reap needs new_process_group: true (the child would share this process's group)"))
+    }
+  }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []
   let mut i = 0
@@ -651,7 +686,7 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
   let unset_ptr = alloc_cstr_array(opts.env_unset)
   let err_buf = new_err_buf()
   let clear_flag = if opts.clear_env { 1 } else { 0 }
-  let flags = if opts.new_process_group { 1 } else { 0 }
+  let flags = (if opts.new_process_group { 1 } else { 0 }) + (if opts.kill_group_on_reap { 4 } else { 0 })
   let mut h = ptr_null()
   let mut rc = 0
   if mode == LAUNCH_PIPED {
@@ -982,6 +1017,13 @@ fn with_stderr_tail(e : ioerr::IoError, stderr : Bytes) -> ioerr::IoError {
   ioerr::with_context(e, "; stderr" + cut + ":\n" + tail_text(stderr))
 }
 
+fn st_text(st : ExitStatus) -> String {
+  match st {
+    Exited(c) => "exit code " + c.to_string()
+    Signaled(s) => "signal " + s.to_string()
+  }
+}
+
 fn timed_out(timeout_ms : Int) -> ioerr::IoError {
   ioerr::new(ioerr::ErrorKind::TimedOut, "output: the child did not finish within " + timeout_ms.to_string() + " ms")
 }
@@ -1016,7 +1058,24 @@ fn output_impl(argv : Array[String], opts : SpawnOptions, oo : OutputOptions) ->
     None => ()
   }
   if rc == COMM_TIMEOUT {
-    return Err(abandon(child, with_stderr_tail(timed_out(oo.timeout_ms), comm.stderr)))
+    // The child itself may be done and only the streams unfinished (an
+    // output a process it started still holds, or stdin it does not read):
+    // say that it exited, without guessing which stream.
+    let done = "but the communication over its standard streams did not finish within " + oo.timeout_ms.to_string() + " ms"
+    let e = match reaped_status(child.handle) {
+      Some(st) => ioerr::new(ioerr::ErrorKind::TimedOut, "output: the child exited (" + st_text(st) + ") " + done)
+      None =>
+      match wait_exit_noreap(child.handle, 0) {
+        Ok(state) =>
+        if state == NOREAP_EXITED {
+          ioerr::new(ioerr::ErrorKind::TimedOut, "output: the child exited " + done)
+        } else {
+          timed_out(oo.timeout_ms)
+        }
+        Err(_) => timed_out(oo.timeout_ms)
+      }
+    }
+    return Err(abandon(child, with_stderr_tail(e, comm.stderr)))
   }
   // Both outputs reached EOF; the child may still be running (it closed
   // them, or they were not captured): wait for what is left of the deadline.
@@ -1740,25 +1799,65 @@ pub fn child_wait_until(w : World, child : Child, deadline : Int64) -> Result[Op
   wait_timeout_impl(child.handle, left_until(deadline))
 }
 
+/// The status of a child reaped already (`child_wait` and friends), else `None`.
+fn reaped_status(handle : Ptr) -> Option[ExitStatus] {
+  let out_kind = ptr_alloc(4L)
+  let out_code = ptr_alloc(4L)
+  let rc = c_proc_reaped(handle, out_kind, out_code)
+  let kind = ptr_read_i32(out_kind, 0L)
+  let code = ptr_read_i32(out_code, 0L)
+  ptr_free(out_kind)
+  ptr_free(out_code)
+  if rc != 1 {
+    None
+  } else if kind == 1 {
+    Some(ExitStatus::Signaled(code))
+  } else {
+    Some(ExitStatus::Exited(code))
+  }
+}
+
+/// `wait_exit_noreap` results.
+let NOREAP_RUNNING : Int = 0
+
+let NOREAP_EXITED : Int = 1
+
+let NOREAP_GONE : Int = 2
+
+/// Waits up to `timeout_ms` (`0`: look once) for the child to exit without
+/// reaping it: `NOREAP_EXITED` (a zombie holds its PID, or this handle
+/// reaped it), `NOREAP_RUNNING`, or `NOREAP_GONE` (reaped by someone else:
+/// `SIGCHLD` ignored, another `waitpid` in the process — no zombie holds the
+/// PID any more).
+fn wait_exit_noreap(handle : Ptr, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let rc = c_proc_wait_exit_noreap(handle, timeout_ms, err_buf, ERR_BUF_CAP)
+  if rc < 0 {
+    return Err(take_err(err_buf))
+  }
+  ptr_free(err_buf)
+  Ok(rc)
+}
+
+/// One path for every way the child can be when this is called: reaped
+/// already (its status, nothing sent), exited but not reaped, or running.
+/// The child gets the grace period; then its process group is killed
+/// unconditionally — while the child is still an unreaped zombie, which
+/// keeps the group id from being reused — and only then reaped.
 fn terminate_impl(handle : Ptr, grace_ms : Int) -> Result[ExitStatus, ioerr::IoError] {
-  match wait_timeout_impl(handle, 0) {
-    Ok(Some(st)) => return Ok(st)
-    Ok(None) => ()
-    Err(e) => return Err(e)
+  match reaped_status(handle) {
+    Some(st) => return Ok(st)
+    None => ()
   }
-  match signal_tree_sig_impl(handle, SIGTERM) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
+  let mut state = wait_exit_noreap(handle, 0)?
+  if state == NOREAP_RUNNING {
+    signal_tree_sig_impl(handle, SIGTERM)?
+    state = wait_exit_noreap(handle, if grace_ms < 0 { 0 } else { grace_ms })?
   }
-  let grace = if grace_ms < 0 { 0 } else { grace_ms }
-  match wait_timeout_impl(handle, grace) {
-    Ok(Some(st)) => return Ok(st)
-    Ok(None) => ()
-    Err(e) => return Err(e)
-  }
-  match signal_tree_sig_impl(handle, SIGKILL) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
+  // Reaped by someone else: no zombie holds the PID, so the group id may
+  // already name other processes. Nothing is sent; the reap below reports it.
+  if state != NOREAP_GONE {
+    signal_tree_sig_impl(handle, SIGKILL)?
   }
   match wait_timeout_impl(handle, 5000) {
     Ok(Some(st)) => Ok(st)
@@ -1768,14 +1867,25 @@ fn terminate_impl(handle : Ptr, grace_ms : Int) -> Result[ExitStatus, ioerr::IoE
 }
 
 /// Stops `child` and reaps it (the `child` counterpart of `pid_terminate`):
-/// `SIGTERM` to its tree as `child_signal_tree` sends it, up to `grace_ms`
-/// (negative counts as `0`) for it to exit, then `SIGKILL` to the tree and
-/// up to 5 s more. Returns its exit status (already exited: that status,
-/// nothing sent). Windows: `SIGTERM` already ends the tree (exit code
-/// `143`). `TimedOut` if it is somehow still there; `child_close` it after.
-/// It does not watch for signals meanwhile: a wrapper that kills at once on
-/// a second Ctrl+C sends `SIGTERM` with `child_signal_tree` and waits out
-/// the grace period with `child_wait_event_until` instead.
+/// `SIGTERM` to its tree as `child_signal_tree` sends it, then up to
+/// `grace_ms` (negative counts as `0`) for the child itself to exit; once it
+/// has exited (or the grace period is over) whatever is left in its process
+/// group gets `SIGKILL`, and it is reaped (up to 5 s more). On `Ok`, every
+/// process still in the child's process group has been sent `SIGKILL`;
+/// processes that left the group (`setsid`, `setpgid`) are not reached. A
+/// child that was reaped already (`child_wait` and friends) returns its
+/// status and nothing is sent: what it left behind is no longer this
+/// handle's. A child reaped by someone else (`SIGCHLD` ignored, another
+/// `waitpid` in the process) gets nothing either — its group id may name
+/// other processes by then — and the call returns the reap's error. That
+/// check is best effort: it assumes `std/proc` is the only reaper of its
+/// children (see `SpawnOptions.kill_group_on_reap`). An inherit-mode child
+/// (no group of its own) is signalled by
+/// PID only. Windows: `SIGTERM` already ends the tree (its Job Object; exit
+/// code `143`). `TimedOut` if it is somehow still there; `child_close` it
+/// after. It does not watch for signals meanwhile: a wrapper that kills at
+/// once on a second Ctrl+C sends `SIGTERM` with `child_signal_tree` and
+/// waits out the grace period with `child_wait_event_until` instead.
 pub fn child_terminate(w : World, child : Child, grace_ms : Int) -> Result[ExitStatus, ioerr::IoError] {
   let _ = w
   terminate_impl(child.handle, grace_ms)
@@ -1814,6 +1924,9 @@ fn pty_spawn_impl(
   }
   if has_redirect(opts) {
     return Err(invalid("pty_spawn attaches stdin/stdout/stderr to the PTY: Stdio redirection is not supported"))
+  }
+  if opts.kill_group_on_reap {
+    return Err(invalid("kill_group_on_reap is not supported for pty_spawn"))
   }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []

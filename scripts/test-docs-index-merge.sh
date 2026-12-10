@@ -17,9 +17,10 @@ fail() {
 for v in base a b both; do
   mkdir -p "$TMP/$v/scripts" "$TMP/$v/compiler/src"
   cp "$ROOT_DIR/scripts/gen-docs-index.py" "$TMP/$v/scripts/"
-  cp "$ROOT_DIR/SPEC.md" "$TMP/$v/"
+  cp "$ROOT_DIR/SPEC.md" "$ROOT_DIR/README.md" "$TMP/$v/"
   cp -R "$ROOT_DIR/docs" "$TMP/$v/docs"
   cp -R "$ROOT_DIR/compiler/src/core" "$ROOT_DIR/compiler/src/cli" "$TMP/$v/compiler/src/"
+  cp -R "$ROOT_DIR/std" "$TMP/$v/std"
 done
 # Entry A in the first topic, entry B in the last one.
 add_entry() {

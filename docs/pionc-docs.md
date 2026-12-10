@@ -9,7 +9,13 @@ from the repository, into `compiler/src/cli/docs_index.pion`:
     first paragraph; every diagnostic code emitted by the compiler must be documented
     (there or here) and every documented code must still be emitted;
   - cli: the usage line of each command is read from `drv_usage_text()`;
-  - world: the `World`-gated builtin list is read from `is_world_builtin`.
+  - world: the `World`-gated builtin list is read from `is_world_builtin`; the
+    `world-builtins` entry gives every builtin's signature and one line, checked
+    against that list and the return types of `check_world_builtin_call`, and
+    becomes one entry per builtin;
+  - std: one entry per `std/<pkg>` (the first sentence of its SPEC.md §7 item and
+    every `pub` name); `pionc docs <pkg>::<name>` adds the full signatures at run
+    time from the toolchain's `std` directory. The topic has no curated entries.
 Every `§N.N` reference must name a SPEC.md heading and every `Type::method` must exist.
 After editing, run `python3 scripts/gen-docs-index.py` (CI runs it with `--check`).
 
@@ -338,3 +344,41 @@ No `World`, IO or `scope` inside (`E_NO_IO_VIOLATION`); move IO to a worker behi
 
 ### ffi | extern,c,ptr | §4.2 | C FFI
 `extern "C" fn f(p : Int) -> Int = "c_sym"`; `Ptr`, `ptr_alloc`, `cstr_to_str`; link with `-l <lib>`. Raw `Float` slots: `ptr_read_float(p, off) -> Float` / `ptr_write_float(p, off, v : Float)` (bare 32-bit FP load/store; `ptr_read_f32`/`ptr_write_f32` go through `Double`).
+
+### world-builtins | - | §4.2 | `World` built-in signatures
+io_print(world, s : String) -> Unit | Writes `s` to stdout, no newline.
+io_println(world, s : String) -> Unit | Writes `s` and a newline to stdout.
+io_eprintln(world, s : String) -> Unit | Writes `s` and a newline to stderr.
+io_read_line(world) -> Option[String] | One line of stdin without its `\n` / `\r\n`; `None` at end of input.
+fs_read(world, path : String) -> Result[String, String] | A whole file as UTF-8 text.
+fs_read_if_exists(world, path : String) -> Result[Option[String], String] | `Ok(None)` only when the file does not exist; regular files only.
+fs_write(world, path : String, content : String) -> Result[Unit, String] | Creates or truncates the file.
+fs_read_bytes(world, path : String) -> Result[Bytes, String] | A whole file as bytes.
+fs_read_bytes_if_exists(world, path : String) -> Result[Option[Bytes], String] | `Ok(None)` only when the file does not exist; regular files only.
+fs_write_bytes(world, path : String, data : Bytes) -> Result[Unit, String] | Creates or truncates the file.
+fs_append(world, path : String, content : String) -> Result[Unit, String] | Appends, creating the file.
+fs_mtime_ms(world, path : String) -> Int64 | Modification time in ms since the Unix epoch, links followed; `-1` on any error, a missing file included.
+fs_exists(world, path : String) -> Bool | Whether the path exists, links followed (a dangling link does not); `false` on any error (`std/fs` `try_exists` reports it).
+fs_is_dir(world, path : String) -> Bool | Whether the path is a directory.
+fs_mkdir_p(world, path : String) -> Bool | Creates the directory and its parents (`std/fs` `create_dir_all` reports why it failed).
+fs_list_dir(world, path : String) -> Array[String] | Entry names, sorted; empty on error (`std/fs` `read_dir` reports it).
+fs_remove(world, path : String) -> Bool | Removes a file (`unlink`); a directory is never removed (`false`; `std/fs` `remove_dir` / `remove_all`).
+fs_remove_if_exists(world, path : String) -> Result[Bool, String] | `Ok(false)` only when missing; a directory is an error.
+fs_rename(world, from : String, to : String) -> Bool | Renames (`std/fs` `rename` reports the error kind).
+fs_size(world, path : String) -> Int64 | File size in bytes, links followed; `-1` on any error, a missing file included.
+fs_lstat(world, path : String) -> Result[String, String] | `"<kind>|<size>|<exec01>|<mtime_ms>|<dev>"`, kind `file`/`dir`/`link`/`other`, links not followed.
+fs_readlink(world, path : String) -> Result[String, String] | A symlink's target (Windows: the fully resolved path).
+fs_symlink(world, target : String, linkpath : String) -> Bool | Creates a symlink; always `false` on Windows (use `std/fs` `symlink`).
+fs_chmod(world, path : String, mode : Int) -> Bool | Sets permission bits; on Windows only the read-only attribute, from `0o200` (`std/fs` `set_permissions` reports the error).
+fs_read_range_nofollow(world, path : String, offset : Int64, length : Int, expected_size : Int64) -> Result[Bytes, String] | Reads a range without following links; `Err("changed")` if the file changed.
+clock_now_ms(world) -> Int64 | Wall-clock ms since the Unix epoch.
+proc_exec(world, argv : Array[String]) -> Int | Runs `argv` on the caller's stdio and returns its exit code.
+proc_exec_capture(world, argv : Array[String]) -> Result[String, String] | `Ok(stdout)` on exit code 0, else `Err("exit <code>: <stdout>")`.
+proc_exec_capture_bytes(world, argv : Array[String]) -> Result[Bytes, String] | `Ok(stdout)` as raw bytes on exit code 0, else `Err("exit <code>")`; the child's stderr is discarded.
+env_get(world, name : String) -> Option[String] | An environment variable.
+args_get(world) -> Array[String] | The command line, program name first (same as `world_args`).
+world_args(world) -> Array[String] | The command line, program name first.
+world_argc(world) -> Int | Number of command-line arguments, program name included.
+world_argv(world, i : Int) -> String | Command-line argument `i` (`0` is the program name).
+
+## std — Standard library packages (`pionc docs fs`, `pionc docs fs::read_file`)

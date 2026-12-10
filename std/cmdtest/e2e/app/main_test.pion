@@ -150,6 +150,69 @@ test "the deadline kills the whole process tree" (w : World) {
   }
 }
 
+test "what a command leaves in its process group dies with it, unless kept" (w : World) {
+  if os::is_windows() {
+    io_println(w, "SKIPPED: leftover process group (the commands are POSIX shell)")
+    return
+  }
+  let script = "sleep 30 </dev/null >/dev/null 2>&1 & echo $!"
+  for keep in [false, true] {
+    let row = if keep { "kill_group_on_reap(false)" } else { "the default" }
+    let c = cmdtest::cmd("/bin/sh").args(["-c", script])
+    let o = (if keep { c.kill_group_on_reap(false) } else { c }).output(w).assert_code(0)
+    let pid = o.stdout_text().trim().to_int().unwrap_or(0)
+    debug_assert(pid > 0, row + ": no pid in " + o.stdout_text())
+    let gone = match proc::pid_wait_exit(w, pid, if keep { 300 } else { 5000 }) {
+      Ok(g) => g
+      Err(e) => panic(e)
+    }
+    debug_assert(gone != keep, row + ": the background sleep " + (if gone { "was killed" } else { "runs on" }))
+    if keep {
+      let _ = proc::pid_signal(w, pid, proc::SIGKILL)
+    }
+  }
+  // background(): started by proc::start, reaped by Running::wait.
+  let o = cmdtest::cmd("/bin/sh").args(["-c", script]).background(w).wait(w).assert_code(0)
+  let pid = o.stdout_text().trim().to_int().unwrap_or(0)
+  debug_assert(pid > 0, "background: no pid in " + o.stdout_text())
+  match proc::pid_wait_exit(w, pid, 5000) {
+    Ok(gone) => debug_assert(gone, "background: the sleep " + pid.to_string() + " runs on")
+    Err(e) => panic(e)
+  }
+}
+
+test "a grandchild holding stdout does not hold output() or wait() past the command's exit" (w : World) {
+  if os::is_windows() {
+    io_println(w, "SKIPPED: grandchild holding stdout (the commands are POSIX shell)")
+    return
+  }
+  // The grandchild (sleep) inherits stdout and keeps it open for 30 s.
+  let script = "sleep 30 & echo $!"
+  let check_gone = fn(row : String, out : String) -> Unit {
+    let pid = out.trim().to_int().unwrap_or(0)
+    debug_assert(pid > 0, row + ": no pid in " + out)
+    match proc::pid_wait_exit(w, pid, 5000) {
+      Ok(gone) => debug_assert(gone, row + ": the sleep " + pid.to_string() + " runs on")
+      Err(e) => panic(e)
+    }
+  }
+  let t0 = proc::monotonic_ms(w)
+  let o = cmdtest::cmd("/bin/sh").args(["-c", script]).timeout_ms(10000).output(w).assert_code(0)
+  let took = proc::monotonic_ms(w) - t0
+  debug_assert(took < 3000L, "output: took " + took.to_string() + " ms")
+  check_gone("output", o.stdout_text())
+  let t1 = proc::monotonic_ms(w)
+  let o2 = cmdtest::cmd("/bin/sh").args(["-c", script]).timeout_ms(10000).background(w).wait(w).assert_code(0)
+  let took2 = proc::monotonic_ms(w) - t1
+  debug_assert(took2 < 3000L, "background wait: took " + took2.to_string() + " ms")
+  check_gone("background wait", o2.stdout_text())
+  // Kept: the pipe stays open, so the run lasts until its deadline.
+  let t2 = proc::monotonic_ms(w)
+  let o3 = cmdtest::cmd("/bin/sh").args(["-c", script]).kill_group_on_reap(false).timeout_ms(1000).output(w)
+  let took3 = proc::monotonic_ms(w) - t2
+  debug_assert(o3.timed_out && took3 >= 900L, "kept: timed_out " + o3.timed_out.to_string() + " after " + took3.to_string() + " ms")
+}
+
 test "a missing program is an Err, not a hang" (w : World) {
   match cmdtest::cmd("/nonexistent/cmdtest-no-such-program").run(w) {
     Ok(o) => debug_assert(o.code != 0, "spawn of a missing program reported success")

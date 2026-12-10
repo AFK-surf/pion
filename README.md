@@ -154,7 +154,22 @@ Run `pionc --help` or `pionc docs cli` for every flag.
 ## Targets, Standard Library & Ecosystem
 
 - **Targets**: macOS (`arm64_apple`, `amd64_apple`), Linux (`amd64_sysv`, `arm64`, `rv64`), Windows (`amd64_win`, `arm64_win`), iOS (`ios_arm64`, `ios_sim_arm64`), Android (`android_arm64`, `android_x64`), and Web (`wasm32` + `runtime/pion_wasm_rt_web.mjs` + `--wasm-plugin`).
-- **Standard packages (`std/`)**: `std/json` (with `#derive(Json)`), `std/fmt` (`Show`, `#derive(Show)`), `std/http`, `std/net` (`kqueue`/`epoll`, `SO_REUSEPORT`), `std/os`, `std/proc` (subprocesses + PTY/ConPTY), `std/regex` (linear-time Pike VM), and `std/tls` (system-native TLS: macOS/iOS `Network.framework`, Windows `Schannel`, Android `SSLEngine` JNI, Linux OpenSSL; server mode on Linux and macOS).
+- **Standard library (`std/`)**: ships with `pionc` (`fs = { std = true }` in `pion.toml`, never pinned in `pion.lock`); `pionc docs std` lists the packages with these same summaries and `pionc docs fs::read_file` shows one signature.
+  - `std/cmdtest`: End-to-end tests of command-line programs from `test "name" (w : World)` blocks.
+  - `std/dial`: TCP connect with a deadline.
+  - `std/fetch`: Blocking HTTP/1.1 and HTTPS client for CLIs in pure Pion over `std/http`.
+  - `std/fmt`: `trait Show { show(self : Self, sb : StringBuilder) -> Unit }`.
+  - `std/fs`: Filesystem APIs for CLIs beyond the `World` built-ins.
+  - `std/http`: HTTP/1.1 over `World` TCP.
+  - `std/ioerr`: The standard library's error type with a kind.
+  - `std/json`: JSON values, parser and serializer, and the streaming API `#derive(Json)` targets.
+  - `std/net`: Non-blocking event-loop poller.
+  - `std/os`: Process environment for CLIs.
+  - `std/proc`: Subprocesses.
+  - `std/rand`: The operating system's CSPRNG.
+  - `std/regex`: Pure-Pion Thompson NFA executed by a Pike VM.
+  - `std/term`: The `World` layer under terminal UIs and prompts.
+  - `std/tls`: System-native TLS 1.2/1.3 client and server with zero OpenSSL dependency on macOS, iOS, Android, …
 - **Ecosystem**: [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) is the built-in default registry for `pionc search` and `pionc add`.
 - **For AI Agents**: read `pionc docs` and [`BEST_PRACTICES.md`](BEST_PRACTICES.md); close every edit with `pionc check --json`, `pionc lint --json`, and `pionc test --json`; optimize only with `pionc bench` + `--profile` (never guess hot spots).
 

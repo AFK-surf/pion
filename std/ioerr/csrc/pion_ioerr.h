@@ -260,6 +260,7 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
     case 33:    /* ERROR_LOCK_VIOLATION */
     case 142:   /* ERROR_BUSY_DRIVE */
     case 170:   /* ERROR_BUSY */
+    case 231:   /* ERROR_PIPE_BUSY (every instance of a named pipe is taken) */
         return PION_IOERR_RESOURCE_BUSY;
     case 1:     /* ERROR_INVALID_FUNCTION */
     case 50:    /* ERROR_NOT_SUPPORTED */
@@ -278,6 +279,7 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
     case 1236:  /* ERROR_CONNECTION_ABORTED */
     case 10053: /* WSAECONNABORTED */
         return PION_IOERR_CONNECTION_ABORTED;
+    case 233:   /* ERROR_PIPE_NOT_CONNECTED (no process is on the other end of the pipe) */
     case 10057: /* WSAENOTCONN */
         return PION_IOERR_NOT_CONNECTED;
     case 10048: /* WSAEADDRINUSE */

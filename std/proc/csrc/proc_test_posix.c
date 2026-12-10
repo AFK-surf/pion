@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -107,3 +108,15 @@ int32_t pion_proc_test_block(int32_t sig, int32_t block) {
     sigaddset(&one, sig);
     return pthread_sigmask(block ? SIG_BLOCK : SIG_UNBLOCK, &one, NULL) == 0 ? 0 : -1;
 }
+
+/* Reaps `pid` behind the handle's back, as a process that ignores SIGCHLD
+ * or runs its own waitpid(-1) would: 1 when it was reaped. */
+int32_t pion_proc_test_reap_behind(int32_t pid) {
+    int st = 0;
+    pid_t r;
+    do {
+        r = waitpid((pid_t)pid, &st, 0);
+    } while (r < 0 && errno == EINTR);
+    return r == (pid_t)pid ? 1 : 0;
+}
+

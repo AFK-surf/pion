@@ -3,7 +3,11 @@
  * max_bytes, slots, err_buf, err_cap) returns 1 done, 0 timeout (output so
  * far returned), -2 an output stream over `max_bytes` (output so far returned,
  * `err_buf` = std/ioerr FileTooLarge record), -1 error (an ioerr record, no
- * output; -1 and -2 are told apart by the return code, not the record); it never signals or reaps the child and closes its stdin. */
+ * output; -1 and -2 are told apart by the return code, not the record); it closes
+ * the child's stdin and neither signals nor reaps the child, except with
+ * kill_group_on_reap: then, once the child exits during the call, what is
+ * left of its group is killed and the child reaped (reap_now), and the call goes
+ * on reading the outputs to EOF or the deadline. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -67,6 +71,7 @@ typedef struct {
     int exit_code;
     int closed;
     int term_reported; /* child_wait_event returned the termination signal */
+    int kill_group_on_reap; /* SpawnOptions.kill_group_on_reap (pgid > 0 only) */
 } PionProc;
 
 typedef struct {
@@ -599,6 +604,58 @@ static void record_wait_status(PionProc *p, int status) {
     }
 }
 
+/* The one place a Child is reaped: every wait, try-wait and close of a
+ * Child comes here (std/proc/e2e/run_e2e.sh checks that `waitpid(` appears
+ * elsewhere only in the launch paths that reap a child that never got a
+ * handle: spawn_core, pion_proc_pty_spawn, pion_proc_spawn_detached).
+ * `block` waits for the child to exit. With kill_group_on_reap the child is
+ * first seen as exited without being reaped (waitid WNOWAIT: the zombie
+ * keeps its PID, so its process group id cannot have been taken by an
+ * unrelated process), what is left of its group is killed, and only then is
+ * the status collected; the child's own status is what is reported. A child
+ * reaped by someone else (ECHILD) gets nothing sent: no zombie holds the id.
+ * 1 reaped (status out), 0 still running, -1 error. */
+static int32_t reap_now(PionProc *p, pid_t pid, int block, int32_t *out_kind, int32_t *out_code,
+                        char *err_buf, int32_t err_cap) {
+    pthread_mutex_lock(&p->mu);
+    int done = p->reaped;
+    pid_t pgid = p->kill_group_on_reap ? p->pgid : 0;
+    pthread_mutex_unlock(&p->mu);
+    int status = 0;
+    pid_t r = 0;
+    if (!done) {
+        if (pgid > 0) {
+            siginfo_t si;
+            int w;
+            do {
+                memset(&si, 0, sizeof(si));
+                w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | (block ? 0 : WNOHANG));
+            } while (w != 0 && errno == EINTR);
+            if (w == 0 && si.si_pid != pid) return 0; /* WNOHANG: still running */
+            if (w == 0) (void)kill(-pgid, SIGKILL);
+            /* w != 0 (ECHILD, ...): the waitpid below reports it. */
+        }
+        do {
+            r = waitpid(pid, &status, block ? 0 : WNOHANG);
+        } while (r < 0 && errno == EINTR);
+    }
+    int werr = errno;
+    pthread_mutex_lock(&p->mu);
+    if (r == pid && !p->reaped) record_wait_status(p, status);
+    done = p->reaped;
+    if (done) {
+        if (out_kind) *out_kind = p->exit_kind;
+        if (out_code) *out_code = p->exit_code;
+    }
+    pthread_mutex_unlock(&p->mu);
+    if (done) return 1;
+    if (r < 0) {
+        set_errno_err(err_buf, err_cap, "waitpid failed", werr);
+        return -1;
+    }
+    return 0;
+}
+
 /* ---- Standard streams (`Stdio`) -----------------------------------------
  * kind: 0 = inherit, 1 = null device, 2 = file (stdin reads it; stdout /
  * stderr create or truncate it), 3 = append (stdout / stderr; stdin reads),
@@ -700,6 +757,7 @@ static int stdio_apply_child(const PionStdio *s) {
 
 #define LAUNCH_NEW_GROUP 1    /* `new_process_group` */
 #define LAUNCH_ALWAYS_GROUP 2 /* `child_spawn`: piped children always lead a group */
+#define LAUNCH_KILL_GROUP_ON_REAP 4 /* `kill_group_on_reap` (with a group only) */
 
 /* Every `Child` launch (`child_spawn`, `child_spawn_inherit`, `start`):
  * fork + execve with the standard streams `kinds` / `paths`. A child in a
@@ -808,6 +866,7 @@ static void *spawn_core(
         p->refcnt = 1;
         p->pid = pid;
         p->pgid = new_group ? pid : 0;
+        p->kill_group_on_reap = new_group && (flags & LAUNCH_KILL_GROUP_ON_REAP) != 0;
         p->is_pty = 0;
         p->stdin_fd = sio.parent[0];
         p->stdout_fd = sio.parent[1];
@@ -842,11 +901,11 @@ void *pion_proc_spawn(
     int32_t clear_env,
     int32_t flags,
     char *err_buf, int32_t err_cap) {
-    (void)flags;
     const int32_t kinds[3] = {PION_STDIO_PIPE, PION_STDIO_PIPE, PION_STDIO_PIPE};
     const char *const paths[3] = {"", "", ""};
     return spawn_core("spawn failed", argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
-                      env_unset_keys, env_unset_count, clear_env, LAUNCH_ALWAYS_GROUP, kinds, paths,
+                      env_unset_keys, env_unset_count, clear_env,
+                      LAUNCH_ALWAYS_GROUP | (flags & LAUNCH_KILL_GROUP_ON_REAP), kinds, paths,
                       err_buf, err_cap);
 }
 
@@ -871,7 +930,8 @@ void *pion_proc_spawn_inherit(
     const int32_t kinds[3] = {in_kind, out_kind, err_kind};
     const char *const paths[3] = {in_path, out_path, err_path};
     return spawn_core("spawn failed", argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
-                      env_unset_keys, env_unset_count, clear_env, flags & LAUNCH_NEW_GROUP, kinds, paths,
+                      env_unset_keys, env_unset_count, clear_env,
+                      flags & (LAUNCH_NEW_GROUP | LAUNCH_KILL_GROUP_ON_REAP), kinds, paths,
                       err_buf, err_cap);
 }
 
@@ -891,7 +951,8 @@ void *pion_proc_spawn2(
     const int32_t kinds[3] = {in_kind, out_kind, err_kind};
     const char *const paths[3] = {in_path, out_path, err_path};
     return spawn_core("spawn failed", argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
-                      env_unset_keys, env_unset_count, clear_env, flags & LAUNCH_NEW_GROUP, kinds, paths,
+                      env_unset_keys, env_unset_count, clear_env,
+                      flags & (LAUNCH_NEW_GROUP | LAUNCH_KILL_GROUP_ON_REAP), kinds, paths,
                       err_buf, err_cap);
 }
 
@@ -1278,53 +1339,12 @@ int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_c
         set_err(err_buf, err_cap, BADARG, "process handle is closed");
         return -1;
     }
-
     pthread_mutex_lock(&p->mu);
-    if (p->reaped) {
-        if (out_kind) *out_kind = p->exit_kind;
-        if (out_code) *out_code = p->exit_code;
-        pthread_mutex_unlock(&p->mu);
-        proc_release(p);
-        return 1;
-    }
     pid_t pid = p->pid;
     pthread_mutex_unlock(&p->mu);
-
-    int status = 0;
-    pid_t r;
-    do {
-        r = waitpid(pid, &status, block ? 0 : WNOHANG);
-    } while (r < 0 && errno == EINTR);
-
-    if (r == 0) {
-        proc_release(p);
-        return 0; /* still running */
-    }
-    if (r < 0) {
-        /* Could have been reaped concurrently by another thread */
-        pthread_mutex_lock(&p->mu);
-        if (p->reaped) {
-            if (out_kind) *out_kind = p->exit_kind;
-            if (out_code) *out_code = p->exit_code;
-            pthread_mutex_unlock(&p->mu);
-            proc_release(p);
-            return 1;
-        }
-        pthread_mutex_unlock(&p->mu);
-        set_errno_err(err_buf, err_cap, "waitpid failed", errno);
-        proc_release(p);
-        return -1;
-    }
-
-    pthread_mutex_lock(&p->mu);
-    if (!p->reaped) {
-        record_wait_status(p, status);
-    }
-    if (out_kind) *out_kind = p->exit_kind;
-    if (out_code) *out_code = p->exit_code;
-    pthread_mutex_unlock(&p->mu);
+    int32_t rc = reap_now(p, pid, block, out_kind, out_code, err_buf, err_cap);
     proc_release(p);
-    return 1;
+    return rc;
 }
 
 int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err_cap) {
@@ -1423,13 +1443,8 @@ void pion_proc_close(void *h) {
     if (pty_fd >= 0) close(pty_fd);
 
     if (!reaped && pid > 0) {
-        int st = 0;
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) {
-            pthread_mutex_lock(&p->mu);
-            if (!p->reaped) record_wait_status(p, st);
-            pthread_mutex_unlock(&p->mu);
-        }
+        char ignored[64];
+        (void)reap_now(p, pid, 0, NULL, NULL, ignored, (int32_t)sizeof(ignored));
     }
 
     proc_release(p);
@@ -1959,29 +1974,6 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
  * pid_wait_exit) and then reaps with waitpid; polls waitpid with a 1 ms ..
  * 20 ms backoff only where no notification exists. Our unreaped child's PID
  * cannot be reused, so the notification is for this very process. */
-static int try_reap(PionProc *p, pid_t pid, int block, int32_t *out_kind, int32_t *out_code,
-                    char *err_buf, int32_t err_cap) {
-    int status = 0;
-    pid_t r;
-    do {
-        r = waitpid(pid, &status, block ? 0 : WNOHANG);
-    } while (r < 0 && errno == EINTR);
-    pthread_mutex_lock(&p->mu);
-    if (r == pid && !p->reaped) record_wait_status(p, status);
-    int done = p->reaped;
-    if (done) {
-        if (out_kind) *out_kind = p->exit_kind;
-        if (out_code) *out_code = p->exit_code;
-    }
-    pthread_mutex_unlock(&p->mu);
-    if (done) return 1;
-    if (r < 0) {
-        set_errno_err(err_buf, err_cap, "waitpid failed", errno);
-        return -1;
-    }
-    return 0;
-}
-
 int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, int32_t *out_code,
                                char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
@@ -1992,13 +1984,13 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
     pthread_mutex_lock(&p->mu);
     pid_t pid = p->pid;
     pthread_mutex_unlock(&p->mu);
-    int rc = try_reap(p, pid, 0, out_kind, out_code, err_buf, err_cap);
+    int rc = reap_now(p, pid, 0, out_kind, out_code, err_buf, err_cap);
     if (rc != 0 || timeout_ms == 0) {
         proc_release(p);
         return rc;
     }
     if (timeout_ms < 0) {
-        rc = try_reap(p, pid, 1, out_kind, out_code, err_buf, err_cap);
+        rc = reap_now(p, pid, 1, out_kind, out_code, err_buf, err_cap);
         proc_release(p);
         return rc;
     }
@@ -2015,12 +2007,12 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
         }
         /* Fired: the child has exited, so a blocking waitpid returns at
          * once (NOTE_EXIT can fire a moment before it is a zombie). */
-        rc = try_reap(p, pid, r == 1, out_kind, out_code, err_buf, err_cap);
+        rc = reap_now(p, pid, r == 1, out_kind, out_code, err_buf, err_cap);
         proc_release(p);
         return rc;
     }
     if (nfd == -2) {
-        rc = try_reap(p, pid, 1, out_kind, out_code, err_buf, err_cap);
+        rc = reap_now(p, pid, 1, out_kind, out_code, err_buf, err_cap);
         proc_release(p);
         return rc;
     }
@@ -2031,12 +2023,124 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
         long nap = left < step_ms ? (long)left : step_ms;
         struct timespec ts = {nap / 1000, (nap % 1000) * 1000000L};
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
-        rc = try_reap(p, pid, 0, out_kind, out_code, err_buf, err_cap);
+        rc = reap_now(p, pid, 0, out_kind, out_code, err_buf, err_cap);
         if (rc != 0) break;
         if (step_ms < 20) step_ms *= 2;
     }
     proc_release(p);
     return rc;
+}
+
+/* ---- child_terminate's waits -------------------------------------------------
+ * child_terminate kills what is left of the child's process group while the
+ * child is still an unreaped zombie: a zombie keeps its PID, so the group id
+ * cannot be reused by an unrelated process between the wait and the kill.
+ * These two never reap. */
+
+/* 1 when the child was reaped already (its status out), 0 when not. */
+int32_t pion_proc_reaped(void *h, int32_t *out_kind, int32_t *out_code) {
+    PionProc *p = slot_acquire(h);
+    if (!p) return -1;
+    pthread_mutex_lock(&p->mu);
+    int done = p->reaped;
+    if (done) {
+        if (out_kind) *out_kind = p->exit_kind;
+        if (out_code) *out_code = p->exit_code;
+    }
+    pthread_mutex_unlock(&p->mu);
+    proc_release(p);
+    return done ? 1 : 0;
+}
+
+/* `pid`, a child of ours: 1 when it has exited and waits to be reaped
+ * (waitid WNOWAIT: the status stays for waitpid), 0 while it runs, 2 when it
+ * is no longer ours to wait for (ECHILD: reaped by someone else — SIGCHLD
+ * ignored, SA_NOCLDWAIT, another waitpid(-1) in the process). In that last
+ * case no zombie holds the PID, so nothing may be sent to its group. */
+static int exited_noreap(pid_t pid) {
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int r;
+    do {
+        r = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+    } while (r != 0 && errno == EINTR);
+    if (r != 0) return errno == ECHILD ? 2 : 0;
+    return si.si_pid == pid ? 1 : 0;
+}
+
+/* Waits until the child has exited, without reaping it: 1 exited (a zombie
+ * holds its PID, or this handle reaped it already), 0 still running at the
+ * deadline (timeout_ms 0: look once; < 0: no deadline), 2 gone without this
+ * handle reaping it (see exited_noreap), -1 on error. The kernel's exit
+ * notification (pidfd / kqueue NOTE_EXIT) when there is one, else waitid
+ * polling with a 1 ms .. 20 ms backoff; NOTE_EXIT can fire a moment before the
+ * child is a zombie, so a fired notification is followed by the same polling
+ * until waitid sees it. A Child is not Send in Pion, so no other thread can
+ * reap through this handle between this wait and the caller's next step. */
+static int32_t noreap_state(PionProc *p, pid_t pid) {
+    pthread_mutex_lock(&p->mu);
+    int reaped = p->reaped;
+    pthread_mutex_unlock(&p->mu);
+    return reaped ? 1 : exited_noreap(pid);
+}
+
+int32_t pion_proc_wait_exit_noreap(void *h, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
+    PionProc *p = slot_acquire(h);
+    if (!p) {
+        set_err(err_buf, err_cap, BADARG, "process handle is closed");
+        return -1;
+    }
+    pthread_mutex_lock(&p->mu);
+    pid_t pid = p->pid;
+    pthread_mutex_unlock(&p->mu);
+    int32_t st = noreap_state(p, pid);
+    if (st != 0 || timeout_ms == 0) {
+        proc_release(p);
+        return st;
+    }
+    int64_t deadline = timeout_ms > 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
+    int fired = 0;
+    int nfd = exit_notifier(pid);
+    if (nfd >= 0) {
+        int r = wait_notifier(nfd, timeout_ms, deadline);
+        int e = errno;
+        close(nfd);
+        if (r < 0) {
+            set_errno_err(err_buf, err_cap, "waiting for process exit failed", e);
+            proc_release(p);
+            return -1;
+        }
+        if (r == 0) {
+            st = noreap_state(p, pid);
+            proc_release(p);
+            return st;
+        }
+        fired = 1;
+    } else if (nfd == -2) {
+        fired = 1;
+    }
+    /* After a notification the zombie appears within moments: allow a second
+     * past the deadline for that. */
+    int64_t limit = fired ? monotonic_ms() + 1000 : deadline;
+    long step_ms = 1;
+    for (;;) {
+        st = noreap_state(p, pid);
+        if (st != 0) {
+            proc_release(p);
+            return st;
+        }
+        long nap = step_ms;
+        if (limit > 0 || fired) {
+            int64_t left = limit - monotonic_ms();
+            if (left <= 0) break;
+            if (left < nap) nap = (long)left;
+        }
+        struct timespec ts = {nap / 1000, (nap % 1000) * 1000000L};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+        if (step_ms < 20) step_ms *= 2;
+    }
+    proc_release(p);
+    return 0;
 }
 
 /* ---- child_wait_event ------------------------------------------------------
@@ -2083,7 +2187,7 @@ int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_fd64, int
     pthread_mutex_lock(&p->mu);
     pid_t pid = p->pid;
     pthread_mutex_unlock(&p->mu);
-    int rc = try_reap(p, pid, 0, out_kind, out_code, err_buf, err_cap);
+    int rc = reap_now(p, pid, 0, out_kind, out_code, err_buf, err_cap);
     if (rc != 0) {
         proc_release(p);
         return rc;
@@ -2097,7 +2201,7 @@ int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_fd64, int
     int64_t deadline = timeout_ms > 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
     int nfd = exit_notifier(pid);
     if (nfd == -2) {
-        rc = try_reap(p, pid, 1, out_kind, out_code, err_buf, err_cap);
+        rc = reap_now(p, pid, 1, out_kind, out_code, err_buf, err_cap);
         proc_release(p);
         return rc;
     }
@@ -2163,7 +2267,7 @@ int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_fd64, int
             break;
         }
         /* The child first: an exit that raced a signal is never hidden. */
-        rc = try_reap(p, pid, exited, out_kind, out_code, err_buf, err_cap);
+        rc = reap_now(p, pid, exited, out_kind, out_code, err_buf, err_cap);
         if (rc != 0) break;
         if (term) { rc = 2; break; }
         if (notify) { rc = 3; break; }
@@ -2350,7 +2454,7 @@ int32_t pion_proc_pid_start_time(int32_t pid, int64_t *out, char *err_buf, int32
 
 /* Test hooks (not part of the Pion API). `_set_sigint_ignored`: set SIGINT
  * to SIG_IGN (1) or SIG_DFL (0), returning 1 when it was ignored before.
- * `_job_limit_flags`: Windows only (-1 here). */
+ * `_job_query`: Windows only (-1 here). */
 int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     struct sigaction sa, old;
     memset(&sa, 0, sizeof(sa));
@@ -2360,8 +2464,9 @@ int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     return old.sa_handler == SIG_IGN ? 1 : 0;
 }
 
-int32_t pion_proc_test_job_limit_flags(void *h) {
+int32_t pion_proc_test_job_query(void *h, int32_t what) {
     (void)h;
+    (void)what;
     return -1;
 }
 
@@ -2486,8 +2591,14 @@ static void comm_close_stdin(PionProc *p) {
  * Results go to `slots` (40 bytes): stdout pointer and length at +0 / +8,
  * stderr at +16 / +24 (malloc'd, free with `pion_proc_free_buf`; NULL when
  * empty), stdin bytes accepted at +32. stdin is closed on every return;
- * stdout / stderr stay open; the child is never signaled or waited for. A
- * missing output handle (not a pipe) counts as EOF. Return codes:
+ * stdout / stderr stay open. The child is neither signaled nor waited for,
+ * except with kill_group_on_reap: then its exit is one more event the wait
+ * watches, and once it has exited it is reaped there (reap_now: what is left
+ * of its process group is killed, and with it the write ends a grandchild
+ * held), after which the outputs are still read to EOF, so nothing written
+ * before is lost. Without the option a grandchild that keeps a pipe open
+ * holds the call until it exits or the deadline. A missing output handle
+ * (not a pipe) counts as EOF. Return codes:
  *    1  done: both outputs at EOF, input written or refused;
  *    0  PION_PROC_COMM_TIMEOUT: the deadline passed; output so far returned
  *       (including one last non-blocking read per open output stream);
@@ -2556,11 +2667,25 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     int is_pty = p->is_pty;
     int in_fd = p->stdin_fd;
     int fds[2] = { p->stdout_fd, p->stderr_fd };
+    pid_t pid = p->pid;
+    int watch_exit = p->kill_group_on_reap && p->pgid > 0 && !p->reaped;
     pthread_mutex_unlock(&p->mu);
     if (is_pty) {
         set_err(err_buf, err_cap, BADARG, "communicate does not apply to a PTY child");
         proc_release(p);
         return -1;
+    }
+    /* kill_group_on_reap: the exit notification (pidfd / kqueue) joins the
+     * poll set; where there is none, the wait is cut into 20 ms slices and
+     * waitid(WNOWAIT) looks between them. */
+    int exit_fd = -1;
+    if (watch_exit) {
+        exit_fd = exit_notifier(pid);
+        if (exit_fd == -2) {
+            char ignored[64];
+            (void)reap_now(p, pid, 1, NULL, NULL, ignored, (int32_t)sizeof(ignored));
+            watch_exit = 0;
+        }
     }
     PionCommBuf bufs[2];
     memset(bufs, 0, sizeof(bufs));
@@ -2574,8 +2699,8 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     int rc = 1;
     int too_large = -1;
     while (rc == 1 && (!done[0] || !done[1] || in_fd >= 0)) {
-        struct pollfd pf[3];
-        int map[3];
+        struct pollfd pf[4];
+        int map[4];
         int n = 0;
         for (int s = 0; s < 2; s++) {
             if (!done[s]) {
@@ -2591,6 +2716,12 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             pf[n].revents = 0;
             map[n++] = 2;
         }
+        if (watch_exit && exit_fd >= 0) {
+            pf[n].fd = exit_fd;
+            pf[n].events = POLLIN;
+            pf[n].revents = 0;
+            map[n++] = 3;
+        }
         int wait = -1;
         if (timeout_ms >= 0) {
             int64_t left = deadline - monotonic_ms();
@@ -2600,6 +2731,7 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             }
             wait = left > (int64_t)INT_MAX ? INT_MAX : (int)left;
         }
+        if (watch_exit && exit_fd < 0 && (wait < 0 || wait > 20)) wait = 20;
         int pr = poll(pf, (nfds_t)n, wait);
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -2607,14 +2739,32 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             rc = -1;
             break;
         }
+        if (watch_exit && exit_fd < 0 && exited_noreap(pid) != 0) {
+            char ignored[64];
+            (void)reap_now(p, pid, 1, NULL, NULL, ignored, (int32_t)sizeof(ignored));
+            watch_exit = 0;
+        }
         if (pr == 0) {
-            rc = PION_PROC_COMM_TIMEOUT;
-            break;
+            if (timeout_ms >= 0 && deadline - monotonic_ms() <= 0) {
+                rc = PION_PROC_COMM_TIMEOUT;
+                break;
+            }
+            continue;
         }
         for (int i = 0; i < n && rc == 1; i++) {
             short ev = pf[i].revents;
             if (!ev) continue;
             int s = map[i];
+            if (s == 3) {
+                /* The child exited (the notifier can fire a moment before it
+                 * is a zombie: reap_now's blocking waitid covers that). */
+                char ignored[64];
+                (void)reap_now(p, pid, 1, NULL, NULL, ignored, (int32_t)sizeof(ignored));
+                watch_exit = 0;
+                close(exit_fd);
+                exit_fd = -1;
+                continue;
+            }
             if (s == 2) {
                 if (ev & (POLLERR | POLLHUP | POLLNVAL)) {
                     comm_close_stdin(p); /* the child stopped reading stdin */
@@ -2660,6 +2810,7 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
         }
     }
     if (in_fd >= 0) comm_close_stdin(p);
+    if (exit_fd >= 0) close(exit_fd);
     proc_release(p);
     memcpy((uint8_t *)slots + 32, &off, 8);
     if (rc == -1) {

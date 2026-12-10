@@ -3,7 +3,11 @@
  * max_bytes, slots, err_buf, err_cap) returns 1 done, 0 timeout (output so
  * far returned), -2 an output stream over `max_bytes` (output so far returned,
  * `err_buf` = std/ioerr FileTooLarge record), -1 error (an ioerr record, no
- * output; -1 and -2 are told apart by the return code, not the record); it never signals or reaps the child and closes its stdin. */
+ * output; -1 and -2 are told apart by the return code, not the record); it closes
+ * the child's stdin and neither signals nor reaps the child, except with
+ * kill_group_on_reap: then, once the child exits during the call, what is
+ * left of its group is killed and the child reaped (record_exit), and the call goes
+ * on reading the outputs to EOF or the deadline. */
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -50,6 +54,7 @@ typedef struct {
     int reaped;
     int exit_kind;
     int exit_code;
+    int kill_group_on_reap; /* SpawnOptions.kill_group_on_reap */
 } PionProc;
 
 typedef struct {
@@ -1058,13 +1063,38 @@ static int win_launch(
 
 /* Wraps a launched, still suspended child: kill-on-close Job Object, resume,
  * register. NULL (and the tree ended) on failure. */
-static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_group,
+/* Records the exit of a child whose process handle is signalled. With
+ * kill_group_on_reap, what is left of its Job Object is ended right away
+ * (POSIX kills its process group at the same point); the child's own exit
+ * code was read before, so it is the one reported. Called with p->cs held. */
+static void record_exit(PionProc *p, DWORD code) {
+    if (p->reaped) return;
+    p->reaped = 1;
+    p->exit_kind = 0;
+    p->exit_code = (int)code;
+    if (p->kill_group_on_reap && p->h_job) (void)TerminateJobObject(p->h_job, 137);
+}
+
+static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_group, int kill_group_on_reap,
                             char *err_buf, int32_t err_cap) {
     HANDLE job = create_kill_job();
+    DWORD job_err = job ? 0 : GetLastError();
     if (job && !AssignProcessToJobObject(job, pi->hProcess)) {
         /* Graceful fallback when parent is in a non-nested job */
+        job_err = GetLastError();
         CloseHandle(job);
         job = NULL;
+    }
+    if (!job && kill_group_on_reap) {
+        /* The caller asked for what only a Job Object gives: no handle
+         * without that guarantee; the child is ended (child_spawn and
+         * inherit-mode children are still suspended here). */
+        TerminateProcess(pi->hProcess, 137);
+        CloseHandle(pi->hThread);
+        CloseHandle(pi->hProcess);
+        for (int i = 0; i < 3; i++) if (parent[i]) CloseHandle(parent[i]);
+        set_win_err(err_buf, err_cap, "kill_group_on_reap: the child could not be put in a Job Object", job_err ? job_err : ERROR_NOT_SUPPORTED);
+        return NULL;
     }
     ResumeThread(pi->hThread);
     CloseHandle(pi->hThread);
@@ -1082,6 +1112,7 @@ static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_g
         p->h_stderr = parent[2];
         p->is_pty = 0;
         p->new_group = new_group;
+        p->kill_group_on_reap = kill_group_on_reap;
         p->stdin_ovl = parent[0] != NULL;
         handle = slot_register(p);
     }
@@ -1117,7 +1148,7 @@ static void *spawn_core(
                     mode, &pi, parent, err_buf, err_cap)) {
         return NULL;
     }
-    return register_child(&pi, parent, (flags & 1) != 0, err_buf, err_cap);
+    return register_child(&pi, parent, (flags & 1) != 0, (flags & 4) != 0, err_buf, err_cap);
 }
 
 /* `child_spawn`: three pipes, never on our console (CREATE_NO_WINDOW). */
@@ -1544,9 +1575,7 @@ int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_c
         return -1;
     }
     EnterCriticalSection(&p->cs);
-    p->reaped = 1;
-    p->exit_kind = 0;
-    p->exit_code = (int)code;
+    record_exit(p, code);
     if (out_kind) *out_kind = p->exit_kind;
     if (out_code) *out_code = p->exit_code;
     LeaveCriticalSection(&p->cs);
@@ -1915,14 +1944,15 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
 }
 
 /* Test hooks (not part of the Pion API). `_set_sigint_ignored`: POSIX only
- * (-1 here). `_job_limit_flags`: the BasicLimitInformation.LimitFlags of a
- * child's Job Object (-1 without a job). */
+ * (-1 here). `_job_query`: what = 0, the BasicLimitInformation.LimitFlags of
+ * a child's Job Object; what = 1, the number of processes running in it
+ * (-1 without a job). */
 int32_t pion_proc_test_set_sigint_ignored(int32_t ignore) {
     (void)ignore;
     return -1;
 }
 
-int32_t pion_proc_test_job_limit_flags(void *h) {
+int32_t pion_proc_test_job_query(void *h, int32_t what) {
     PionProc *p = slot_acquire(h);
     if (!p) return -1;
     EnterCriticalSection(&p->cs);
@@ -1930,9 +1960,14 @@ int32_t pion_proc_test_job_limit_flags(void *h) {
     LeaveCriticalSection(&p->cs);
     int32_t out = -1;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acct;
     memset(&info, 0, sizeof(info));
-    if (job && QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL)) {
+    memset(&acct, 0, sizeof(acct));
+    if (!job) {
+    } else if (what == 0 && QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info), NULL)) {
         out = (int32_t)info.BasicLimitInformation.LimitFlags;
+    } else if (what == 1 && QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &acct, sizeof(acct), NULL)) {
+        out = (int32_t)acct.ActiveProcesses;
     }
     proc_release(p);
     return out;
@@ -2157,6 +2192,11 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     c.fh[0] = p->h_stdout;
     c.fh[1] = p->h_stderr;
     c.fh[2] = p->h_stdin;
+    /* kill_group_on_reap: the process handle joins the wait; once it is
+     * signalled the exit is recorded (record_exit ends the rest of the Job
+     * Object, which closes the pipe ends its members held) and the outputs
+     * are read on to EOF (see proc_posix.c). */
+    HANDLE watch_proc = (p->kill_group_on_reap && !p->reaped) ? p->h_proc : NULL;
     LeaveCriticalSection(&p->cs);
     if (is_pty) {
         set_err(err_buf, err_cap, BADARG, "communicate does not apply to a PTY child");
@@ -2195,14 +2235,28 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             c.rc = PION_PROC_COMM_TIMEOUT;
             break;
         }
+        /* kill_group_on_reap: look at the process handle every round, not
+         * only when the wait below returns it: reads that complete at once,
+         * or a stream that is ready every time (WaitForMultipleObjects
+         * reports the lowest ready index, and the handle comes last), would
+         * otherwise put the exit off for as long as a grandchild writes. */
+        if (watch_proc && WaitForSingleObject(watch_proc, 0) == WAIT_OBJECT_0) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(watch_proc, &code)) {
+                EnterCriticalSection(&p->cs);
+                record_exit(p, code);
+                LeaveCriticalSection(&p->cs);
+            }
+            watch_proc = NULL;
+        }
         /* At most one new operation per idle stream this round. */
         int progressed = 0;
         for (int s = 0; s < 3 && c.rc == 1; s++) {
             if (!c.done[s] && !c.pending[s]) progressed |= comm_start(&c, s);
         }
         if (c.rc != 1) break;
-        HANDLE waits[3];
-        int map[3];
+        HANDLE waits[4];
+        int map[4];
         DWORD nw = 0;
         for (int s = 0; s < 3; s++) {
             if (c.pending[s]) {
@@ -2211,6 +2265,10 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             }
         }
         if (nw == 0) continue;
+        if (watch_proc) {
+            waits[nw] = watch_proc;
+            map[nw++] = 3;
+        }
         /* After immediate progress only collect what has already completed
          * (0 ms), so a stream that keeps completing at once never keeps
          * another's finished operation waiting; otherwise wait. */
@@ -2236,6 +2294,16 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
             set_win_err(err_buf, err_cap, "WaitForMultipleObjects failed", GetLastError());
             c.rc = -1;
             break;
+        }
+        if (map[w - WAIT_OBJECT_0] == 3) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(watch_proc, &code)) {
+                EnterCriticalSection(&p->cs);
+                record_exit(p, code);
+                LeaveCriticalSection(&p->cs);
+            }
+            watch_proc = NULL;
+            continue;
         }
         comm_collect(&c, map[w - WAIT_OBJECT_0], FALSE);
     }
@@ -2315,11 +2383,7 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
             return -1;
         }
         EnterCriticalSection(&p->cs);
-        if (!p->reaped) {
-            p->reaped = 1;
-            p->exit_kind = 0;
-            p->exit_code = (int)code;
-        }
+        record_exit(p, code);
         LeaveCriticalSection(&p->cs);
     }
     EnterCriticalSection(&p->cs);
@@ -2328,6 +2392,43 @@ int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, i
     LeaveCriticalSection(&p->cs);
     proc_release(p);
     return 1;
+}
+
+/* ---- child_terminate's waits (see the POSIX file): Windows has no zombies;
+ * these wait on the process handle without recording the child as reaped. */
+int32_t pion_proc_reaped(void *h, int32_t *out_kind, int32_t *out_code) {
+    PionProc *p = slot_acquire(h);
+    if (!p) return -1;
+    EnterCriticalSection(&p->cs);
+    int done = p->reaped;
+    if (done) {
+        if (out_kind) *out_kind = p->exit_kind;
+        if (out_code) *out_code = p->exit_code;
+    }
+    LeaveCriticalSection(&p->cs);
+    proc_release(p);
+    return done ? 1 : 0;
+}
+
+int32_t pion_proc_wait_exit_noreap(void *h, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
+    PionProc *p = slot_acquire(h);
+    if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
+    EnterCriticalSection(&p->cs);
+    int reaped = p->reaped;
+    HANDLE h_proc = p->h_proc;
+    LeaveCriticalSection(&p->cs);
+    int32_t rc = 1;
+    if (!reaped) {
+        DWORD wr = WaitForSingleObject(h_proc, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        if (wr == WAIT_TIMEOUT) {
+            rc = 0;
+        } else if (wr != WAIT_OBJECT_0) {
+            set_win_err(err_buf, err_cap, "WaitForSingleObject failed", GetLastError());
+            rc = -1;
+        }
+    }
+    proc_release(p);
+    return rc;
 }
 
 /* ---- child_wait_event (see the POSIX file): WaitForMultipleObjects on the

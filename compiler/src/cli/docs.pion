@@ -396,7 +396,125 @@ fn drv_run_docs_cmd(world : World, args : Array[String]) -> Int {
     return docs_print(world, idx, "topic", q, t, found, limit, as_json)
   }
   let q = drv_join_char(words, " ")
-  docs_print(world, idx, "symbol", q, topic, docs_find_symbol(idx, q, topic), limit, as_json)
+  let found = docs_find_symbol(idx, q, topic)
+  if found.length() == 0 && (topic == "" || topic == "std") {
+    return docs_print(world, idx, "symbol", q, topic, docs_std_lookup(world, idx, q), limit, as_json)
+  }
+  docs_print(world, idx, "symbol", q, topic, found, limit, as_json)
+}
+
+///|
+/// `<pkg>::<name>` or a bare `<name>` exported by a `std` package (the `exports:`
+/// line of its generated entry): one entry per package, its body the full
+/// signatures read at run time from the toolchain's `std` directory.
+fn docs_std_lookup(world : World, idx : Array[DocsEntry], q : String) -> Array[DocsEntry] {
+  let out : Array[DocsEntry] = []
+  let sep = drv_find_substr(q, "::", 0)
+  let pkg = if sep > 0 { slice_str(q, 0, sep) } else { "" }
+  let member = if sep > 0 { slice_str(q, sep + 2, q.length()) } else { q }
+  if member == "" || drv_find_substr(member, " ", 0) >= 0 {
+    return out
+  }
+  let mut i = 0
+  while i < idx.length() {
+    let e = idx[i]
+    if e.topic == "std" && (pkg == "" || e.key == pkg) && e.body.length() > 0 &&
+    drv_starts_with(e.body[0], "exports: ") {
+      let names = drv_split_char(slice_str(e.body[0], 9, e.body[0].length()), 32)
+      if names.contains(member) {
+        out.push(DocsEntry::{
+          topic: "std",
+          key: e.key + "::" + member,
+          names: [e.key + "::" + member],
+          spec: e.spec,
+          title: e.title,
+          body: docs_std_signatures(world, e.key, member),
+        })
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// The `pionc doc` lines of `std/<pkg>` that declare `member` (a `fn`, a type, or
+/// one of its methods); a note instead when the toolchain has no `std` directory.
+fn docs_std_signatures(world : World, pkg : String, member : String) -> Array[String] {
+  let root = drv_find_std_root(world)
+  if root == "" {
+    return ["signatures: unavailable (no `std` directory next to `pionc`; set `PION_SRC`)"]
+  }
+  let loaded = match drv_load_targets(world, [drv_join_path(root, pkg)]) {
+    Ok(l) => l
+    Err(msg) => return ["signatures: unavailable (" + msg + ")"]
+  }
+  let (p, _) = parse_package_with_diagnostics(pkg, loaded.paths, loaded.sources)
+  let sources : Map[String, String] = Map::new()
+  let mut si = 0
+  while si < loaded.paths.length() && si < loaded.sources.length() {
+    sources.set(loaded.paths[si], loaded.sources[si])
+    si = si + 1
+  }
+  let text = doc_packages_render([p], [""], [[]], [[]], sources, [true], member, false)
+  let lines = drv_split_lines(text)
+  let out : Array[String] = []
+  let mut i = 0
+  while i < lines.length() {
+    let l = drv_trim_ws(lines[i])
+    if docs_declares(l, member) {
+      out.push(l)
+    }
+    i = i + 1
+  }
+  if out.length() == 0 {
+    out.push("signatures: `" + member + "` not found in " + drv_join_path(root, pkg))
+  }
+  out
+}
+
+///|
+/// Whether a `pionc doc` line declares `member` itself (`fn member(`,
+/// `struct member`, `fn Member::m(` ...), not something that merely mentions it.
+fn docs_declares(line : String, member : String) -> Bool {
+  // (attributes such as `#derive(Eq, Show)` / `#into` come before the
+  // keyword: an attribute ends after its balanced parentheses, or at the
+  // first space when it has none)
+  let mut l = line
+  while drv_starts_with(l, "#") {
+    let mut i = 1
+    let mut depth = 0
+    while i < l.length() {
+      let ch = str_code_at(l, i)
+      if ch == 40 {
+        depth = depth + 1
+      } else if ch == 41 {
+        depth = depth - 1
+      } else if ch == 32 && depth == 0 {
+        break
+      }
+      i = i + 1
+    }
+    while i < l.length() && str_code_at(l, i) == 32 {
+      i = i + 1
+    }
+    if i >= l.length() {
+      return false
+    }
+    l = slice_str(l, i, l.length())
+  }
+  let sp = drv_find_substr(l, " ", 0)
+  if sp <= 0 {
+    return false
+  }
+  let rest = slice_str(l, sp + 1, l.length())
+  if !drv_starts_with(rest, member) || rest.length() == member.length() {
+    return false
+  }
+  let c = str_code_at(rest, member.length())
+  // `(` a function, ` ` / `[` / `:` a type, constant or method path
+  // (`let X : Int`, `const X: Int`, `fn T::m(`)
+  c == 40 || c == 32 || c == 91 || c == 58
 }
 
 ///|

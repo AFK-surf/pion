@@ -4,7 +4,7 @@ set -eu
 # std/fs cross-process E2E (Linux, macOS, Windows MSYS2). Steps 1-6 live in
 # std/fs/e2e/app/main_test.pion as `test "..." (w : World)` blocks that drive
 # the package's own executable (`[test] build_bin = true`) through std/cmdtest;
-# steps 7-13 are still shell below.
+# steps 7-14 are still shell below.
 PIONC="${1:-}"
 if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
   echo "usage: $0 <path-to-pionc>" >&2
@@ -16,7 +16,7 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 "$PIONC" test "$ROOT_DIR/std/fs/e2e/app"
 
 # Steps 7-13 (#591) stay in shell for now: process races, ulimit, FIFOs and
-# a second filesystem.
+# a second filesystem; step 14 needs a named pipe server (Python on Windows).
 TMP_DIR=$(mktemp -d)
 SHM_DIR=""
 trap 'chmod -R u+w "$TMP_DIR" 2>/dev/null || true; rm -rf "$TMP_DIR"; [ -z "$SHM_DIR" ] || rm -rf "$SHM_DIR"' EXIT
@@ -199,4 +199,24 @@ else
   echo "std/fs e2e: write_atomic file-size limit, read_file FIFO and descriptor-limit checks SKIPPED (Windows: no RLIMIT_FSIZE, no FIFOs, no RLIMIT_NOFILE)"
 fi
 
-echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO)"
+# 14. The named-pipe client of docs/cli-guide.md (fs::open + write_all +
+#     sync, retrying on ResourceBusy) against a real named pipe server
+#     (pipe_server.py, ctypes CreateNamedPipeW): a free pipe gets the line
+#     byte for byte and can only identify the client (SQOS), a missing pipe is
+#     NotFound, a busy single-instance pipe is ResourceBusy (ERROR_PIPE_BUSY)
+#     until it is free; the verbatim spelling `\\?\pipe\` and (when this
+#     machine reaches itself over SMB, else SKIPPED) `\\localhost\pipe\`
+#     are pipes too.
+if [ "$IS_WIN" = 1 ]; then
+  T0=$(date +%s)
+  APP_W=$APP
+  if command -v cygpath >/dev/null 2>&1; then
+    APP_W=$(cygpath -w "$APP")
+  fi
+  python3 "$ROOT_DIR/std/fs/e2e/pipe_server.py" "$APP_W" || fail "named pipe client (details above)"
+  echo "std/fs e2e: named pipe client: $(( $(date +%s) - T0 ))s"
+else
+  echo "std/fs e2e: named pipe client SKIPPED (Windows only)"
+fi
+
+echo "[PASS] std/fs e2e (World tests: find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers; shell: copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO, a named pipe client on Windows)"

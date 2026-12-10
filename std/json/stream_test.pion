@@ -402,3 +402,49 @@ test "the plain form handed to to_double keeps every value" {
   }
   debug_assert(nfail == 0, nfail.to_string() + " plain-form mismatches:" + failed.to_string())
 }
+
+test "map_to_string / map_from_str: symmetric with the array pair" {
+  // String values, keys written in byte order whatever the insertion order.
+  let m : Map[String, String] = Map([])
+  m.set("b", "2")
+  m.set("a", "1 \"quoted\"")
+  let text = map_to_string(m)
+  debug_assert(text == "{\"a\":\"1 \\\"quoted\\\"\",\"b\":\"2\"}", text)
+  let back : Result[Map[String, String], DecodeError] = map_from_str(text)
+  match back {
+    Ok(b) => debug_assert(b.length() == 2 && b.get("a") == Some("1 \"quoted\"") && b.get("b") == Some("2"), "round trip")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  // Values other than strings: integers; nesting through `JsonValue` values
+  // (a value type needs the traits itself: `Array[Int]` or another `Map`
+  // as `V` has no impl yet, as for `array_from_str`).
+  let ints : Result[Map[String, Int], DecodeError] = map_from_str(" {\"x\": 1, \"y\": -2} ")
+  match ints {
+    Ok(n) => debug_assert(n.get("x") == Some(1) && n.get("y") == Some(-2), "ints")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let deep : Result[Map[String, JsonValue], DecodeError] = map_from_str("{\"o\":{\"t\":[true,null]},\"n\":1.5}")
+  match deep {
+    Ok(d) => debug_assert(map_to_string(d) == "{\"n\":1.5,\"o\":{\"t\":[true,null]}}", map_to_string(d))
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  // Errors: a repeated key (as `read_map`), a value of the wrong type with
+  // its path, a document that is not an object, trailing text.
+  let dup : Result[Map[String, String], DecodeError] = map_from_str("{\"k\":\"1\",\"k\":\"2\"}")
+  match dup {
+    Ok(_) => debug_assert(false, "repeated key accepted")
+    Err(e) => debug_assert(e.kind is Duplicate, e.to_string())
+  }
+  let wrong : Result[Map[String, Int], DecodeError] = map_from_str("{\"a\":1,\"b\":\"x\"}")
+  match wrong {
+    Ok(_) => debug_assert(false, "string accepted as Int")
+    Err(e) => debug_assert(e.path() == "$.b" && e.to_string().contains("expected"), e.to_string())
+  }
+  let arr : Result[Map[String, Int], DecodeError] = map_from_str("[1]")
+  debug_assert(arr is Err(_), "an array accepted as an object")
+  let tail : Result[Map[String, Int], DecodeError] = map_from_str("{} x")
+  match tail {
+    Ok(_) => debug_assert(false, "trailing text accepted")
+    Err(e) => debug_assert(e.to_string().contains("trailing"), e.to_string())
+  }
+}
