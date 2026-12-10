@@ -571,7 +571,8 @@ test "lint: L_UNREACHABLE_CODE positives, fn panic shadow, while true tail, and 
     "  42\n" +
     "}\n"
   let dsp = lt_lint_one(shadow_panic)
-  lt_assert(dsp.length() == 0, check_result_to_json(dsp))
+  // The shadow is a pure `Int` function: its dropped call is the only report.
+  lt_assert(lt_codes_only(dsp, "L_UNUSED_RESULT") && dsp.length() == 1, check_result_to_json(dsp))
 
   // Adversarial 2: `while true` followed by required tail expression MUST NOT trigger!
   let while_tail =
@@ -760,6 +761,7 @@ test "lint: dogfood self-check on compiler/src/core yields 0 L_* diagnostics on 
     "lint.pion",
     "lint_mutex.pion",
     "lint_antifootgun.pion",
+    "lint_purity.pion",
     "llbc.pion",
     "manifest.pion",
     "mut_global.pion",
@@ -820,7 +822,7 @@ test "lint: dogfood self-check on compiler/src/core yields 0 L_* diagnostics on 
   i = 0
   while i < diags.length() {
     let f = diags[i].file
-    if f == "lint.pion" || f == "lint_mutex.pion" || f == "lint_antifootgun.pion" || f == "lint_test.pion" || f == "lint_antifootgun_test.pion" {
+    if f == "lint.pion" || f == "lint_mutex.pion" || f == "lint_antifootgun.pion" || f == "lint_purity.pion" || f == "lint_test.pion" || f == "lint_antifootgun_test.pion" {
       mine.push(diags[i])
     }
     i = i + 1
@@ -1204,12 +1206,15 @@ fn lt_codes_only(diags : Array[Diagnostic], code : String) -> Bool {
 
 ///|
 test "lint: L_REDUNDANT_DISCARD positives, nested blocks, machine fix idempotence" {
+  // Every callee has an effect (the `TICKS` counter): a discard of a pure
+  // value is never redundant (`L_UNUSED_RESULT`, below).
   let prelude =
+    "let TICKS : AtomicInt = AtomicInt::new(0)\n" +
     "struct V { n : Int }\n" +
-    "fn make_view() -> V { V::{ n: 1 } }\n" +
-    "fn V::pad(self : V, d : Double) -> V { V::{ n: self.n + d.to_int() } }\n" +
-    "fn f() -> Int { 3 }\n" +
-    "fn g(x : Int) -> Int { x + 1 }\n" +
+    "fn make_view() -> V { V::{ n: TICKS.fetch_add(1) } }\n" +
+    "fn V::pad(self : V, d : Double) -> V { V::{ n: self.n + d.to_int() + TICKS.fetch_add(1) } }\n" +
+    "fn f() -> Int { TICKS.fetch_add(3) }\n" +
+    "fn g(x : Int) -> Int { TICKS.fetch_add(x) }\n" +
     "fn u() -> Unit { () }\n"
   let body =
     "pub fn run(xs : Array[Int], o : Option[Int], c : Bool) -> Int {\n" +
@@ -1433,4 +1438,286 @@ test "lint: L_REDUNDANT_DISCARD zero false positives (idents, Result, annotation
     "}\n"
   let ds = lt_lint_one(shadow)
   lt_assert(!lt_has_code(ds, "L_REDUNDANT_DISCARD"), check_result_to_json(ds))
+}
+
+///|
+fn lt_lines_of(diags : Array[Diagnostic], code : String) -> Array[Int] {
+  let out : Array[Int] = []
+  for d in diags {
+    if d.code == code {
+      out.push(d.line)
+    }
+  }
+  out
+}
+
+///|
+test "lint: L_UNUSED_RESULT reports dead pure values, never effects" {
+  let src =
+    #|let TICKS : AtomicInt = AtomicInt::new(0)
+    #|struct Cmd { about : String, args : Array[String] }
+    #|fn copy_list[T](a : Array[T]) -> Array[T] {
+    #|  let out : Array[T] = []
+    #|  for x in a {
+    #|    out.push(x)
+    #|  }
+    #|  out
+    #|}
+    #|fn appended[T](a : Array[T], x : T) -> Array[T] {
+    #|  let out = copy_list(a)
+    #|  out.push(x)
+    #|  out
+    #|}
+    #|fn Cmd::about(self : Cmd, s : String) -> Cmd { Cmd::{ ..self, about: s } }
+    #|fn Cmd::arg(self : Cmd, a : String) -> Cmd { Cmd::{ ..self, args: appended(self.args, a) } }
+    #|fn Cmd::flag(self : Cmd, a : String) -> Cmd { self.arg("--" + a) }
+    #|struct W { mut gap : Int, items : Array[Int] }
+    #|fn W::gap(self : W, g : Int) -> W {
+    #|  self.gap = g
+    #|  self
+    #|}
+    #|fn W::grow(self : W, x : Int) -> Int {
+    #|  let out = self.items
+    #|  out.push(x)
+    #|  out.length()
+    #|}
+    #|fn W::regrow(self : W, x : Int) -> Int {
+    #|  let mut out : Array[Int] = []
+    #|  out = self.items
+    #|  out.push(x)
+    #|  0
+    #|}
+    #|fn tick() -> Int { TICKS.fetch_add(1) }
+    #|fn checked(x : Int) -> Int {
+    #|  if x < 0 {
+    #|    panic("negative")
+    #|  }
+    #|  x
+    #|}
+    #|fn first(o : Option[Int]) -> Int { match o { Some(v) => v; None => abort("none") } }
+    #|fn loop_forever(n : Int) -> Int { if n == 0 { 0 } else { loop_forever(n - 1) } }
+    #|fn calls(f : () -> Int) -> Int { f() }
+    #|fn plus(a : Int, b : Int) -> Int { a + b }
+    #|fn r() -> Result[Int, String] { Ok(1) }
+    #|pub fn run(cmd : Cmd, w : W, xs : Array[Int], o : Option[Int], c : Bool) -> Int {
+    #|  cmd.about("discarded")
+    #|  cmd.flag("json")
+    #|  plus(1, 2)
+    #|  xs.length()
+    #|  w.items.copy()
+    #|  "s" + cmd.about
+    #|  [1, 2]
+    #|  w.gap
+    #|  if c { plus(3, 4) }
+    #|  w.gap(3)
+    #|  w.grow(1)
+    #|  w.regrow(1)
+    #|  xs.pop()
+    #|  tick()
+    #|  checked(5)
+    #|  first(o)
+    #|  o.is_some() && tick() > 0
+    #|  loop_forever(3)
+    #|  calls(fn() { 1 })
+    #|  10 / 2
+    #|  xs[0]
+    #|  let _ = plus(5, 6)
+    #|  ignore(plus(7, 8))
+    #|  plus(9, 10) |> ignore
+    #|  let _ = r()
+    #|  plus(11, 12)
+    #|}
+  let d = lt_lint_one(src)
+  lt_assert(lt_codes_only(d, "L_UNUSED_RESULT"), check_result_to_json(d))
+  // 47-55: value builders (also through `appended` writing its fresh copy),
+  // a pure call, read-only built-ins, operators, literals, a field read, an
+  // `if` branch tail. Not reported (56-72): setters and writes through a
+  // parameter's object (also via a local alias or a reassigned local), pop,
+  // a global counter, panic / abort, recursion (fails closed), a function
+  // value call, `/`, indexing, explicit discards, and the used tail.
+  lt_assert(lt_lines_of(d, "L_UNUSED_RESULT") == [47, 48, 49, 50, 51, 52, 53, 54, 55], check_result_to_json(d))
+  for x in d {
+    lt_assert(x.edits.length() == 0, "no machine edit: " + check_result_to_json(d))
+  }  // A dropped `f()?` still returns the error early: not dead.
+  let dt = lt_lint_one(
+    "fn half(x : Int) -> Result[Int, String] { Ok(x / 2) }\n" +
+    "pub fn go(x : Int) -> Result[Int, String] {\n" +
+    "  half(x)?\n" +
+    "  Ok(x)\n" +
+    "}\n",
+  )
+  lt_assert(dt.length() == 0, check_result_to_json(dt))
+}
+
+///|
+test "lint: L_UNUSED_RESULT purity crosses packages through .pionstub // @pion-pure marks" {
+  let dep_src =
+    #|// @pion-pure W::gap|PR
+    #|// @pion-pure spoofed|P
+    #|pub struct Cmd { about : String, args : Array[String] }
+    #|pub struct W { mut gap : Int }
+    #|fn copy_list(a : Array[String]) -> Array[String] {
+    #|  let out : Array[String] = []
+    #|  for x in a {
+    #|    out.push(x)
+    #|  }
+    #|  out
+    #|}
+    #|pub fn Cmd::new(name : String) -> Cmd { Cmd::{ about: name, args: [] } }
+    #|pub fn Cmd::about(self : Cmd, s : String) -> Cmd { Cmd::{ ..self, about: s } }
+    #|pub fn Cmd::arg(self : Cmd, a : String) -> Cmd {
+    #|  let out = copy_list(self.args)
+    #|  out.push(a)
+    #|  Cmd::{ ..self, args: out }
+    #|}
+    #|pub fn Cmd::flag(self : Cmd, a : String) -> Cmd { self.arg("--" + a) }
+    #|pub fn W::gap(self : W, g : Int) -> W {
+    #|  self.gap = g
+    #|  self
+    #|}
+    #|pub fn spoofed(w : W) -> Int {
+    #|  w.gap = 1
+    #|  0
+    #|}
+  let dep_cr = check_source_files_with_imports("pdep", ["pdep.pion"], [dep_src], [], true)
+  lt_assert(dep_cr.diagnostics.length() == 0, "dep: " + check_result_to_json(dep_cr.diagnostics))
+  // `// @pion-pure` comments in a `.pion` source are never read as marks.
+  lt_assert(dep_cr.pkg.files[0].stub_pure_marks.length() == 0, "source file must not parse stub_pure_marks")
+  let stub = emit_pion_stub_ex_tc(dep_cr.pkg, dep_cr.tc, "", "")
+  lt_assert(stub.contains("// @pion-pure Cmd::about|PR\n"), stub)
+  lt_assert(stub.contains("// @pion-pure Cmd::arg|PR\n"), stub)
+  lt_assert(stub.contains("// @pion-pure Cmd::flag|PR\n"), stub)
+  lt_assert(stub.contains("// @pion-pure Cmd::new|PR\n"), stub)
+  lt_assert(!stub.contains("// @pion-pure W::gap"), stub)
+  lt_assert(!stub.contains("// @pion-pure spoofed"), stub)
+  // Codegen keys hash the stub without the lint-only marks.
+  lt_assert(!stub_codegen_text(stub).contains("@pion-pure"), stub_codegen_text(stub))
+  let stub_cr = check_source_files_with_imports("pdep", ["pdep.pionstub"], [stub], [], true)
+  lt_assert(stub_cr.diagnostics.length() == 0, "stub: " + check_result_to_json(stub_cr.diagnostics))
+  lt_assert(stub_cr.tc.from_stub && stub_cr.tc.stub_pure.contains("Cmd::flag"), "stub tc reads marks")
+  // Re-emitting a stub from the parsed stub keeps the marks.
+  let stub2 = emit_pion_stub_ex_tc(stub_cr.pkg, stub_cr.tc, "", "")
+  lt_assert(stub2.contains("// @pion-pure Cmd::flag|PR\n") && !stub2.contains("@pion-pure W::gap"), stub2)
+  let app =
+    #|import "pdep"
+    #|pub fn run(w : pdep::W) -> Int {
+    #|  let cmd = pdep::Cmd::new("relman")
+    #|  cmd.about("discarded")
+    #|  cmd.flag("json")
+    #|  w.gap(3)
+    #|  pdep::spoofed(w)
+    #|  let real = cmd.about("kept").flag("json")
+    #|  real.args.length()
+    #|}
+  let d = lint_source_files_with_imports(
+    "papp",
+    ["main.pion"],
+    [app],
+    [imported_pkg_new("pdep", stub_cr.tc)],
+    true,
+  )
+  lt_assert(lt_codes_only(d, "L_UNUSED_RESULT"), check_result_to_json(d))
+  lt_assert(lt_lines_of(d, "L_UNUSED_RESULT") == [4, 5], check_result_to_json(d))
+  // The same verdicts with the dependency loaded from source.
+  let d_src = lint_source_files_with_imports(
+    "papp",
+    ["main.pion"],
+    [app],
+    [imported_pkg_new("pdep", dep_cr.tc)],
+    true,
+  )
+  lt_assert(lt_lines_of(d_src, "L_UNUSED_RESULT") == [4, 5], check_result_to_json(d_src))
+}
+
+///|
+test "lint: L_UNUSED_RESULT soundness: scoped writes, nested returns, shadowed globals, trait and operator impls, depth cap" {
+  let prefix =
+    #|let TICKS : AtomicInt = AtomicInt::new(0)
+    #|struct Counter { mut n : Int }
+    #|let GLOBAL_C : Counter = Counter::{ n: 0 }
+    #|trait SideCount {
+    #|  fn count(self : Self) -> Int
+    #|}
+    #|impl SideCount for Int {
+    #|  fn count(self : Int) -> Int { TICKS.fetch_add(self) }
+    #|}
+    #|struct P { v : Int }
+    #|impl Eq for P {
+    #|  fn equal(a : P, b : P) -> Bool { TICKS.fetch_add(1) == a.v + b.v }
+    #|}
+    #|fn min(a : Int, b : Int) -> Int {
+    #|  TICKS.fetch_add(1)
+    #|  a + b
+    #|}
+    #|fn id(x : Int) -> Int { x }
+    #|fn leak_assign(xs : Array[Int]) -> Int {
+    #|  let mut out : Array[Int] = []
+    #|  let _ = id({
+    #|    out = xs
+    #|    0
+    #|  })
+    #|  out.push(42)
+    #|  0
+    #|}
+    #|fn leak_return(xs : Array[Int]) -> Array[Int] {
+    #|  let _ = id({
+    #|    return xs
+    #|    0
+    #|  })
+    #|  []
+    #|}
+    #|fn leak_return_use(xs : Array[Int]) -> Int {
+    #|  let out = leak_return(xs)
+    #|  out.push(1)
+    #|  0
+    #|}
+    #|fn leak_global() -> Int {
+    #|  GLOBAL_C.n = 2
+    #|  if false {
+    #|    let GLOBAL_C = Counter::{ n: 0 }
+    #|    GLOBAL_C.n = 1
+    #|  }
+    #|  0
+    #|}
+    #|
+  // A 70-call chain of pure functions: deeper than the depth guard from `f0`.
+  let chain = StringBuilder()
+  for i in 0..<70 {
+    chain.write_string("fn f" + i.to_string() + "(x : Int) -> Int { f" + (i + 1).to_string() + "(x) + 1 }\n")
+  }
+  chain.write_string("fn f70(x : Int) -> Int { x }\n")
+  let head = prefix + chain.to_string()
+  let run =
+    #|pub fn run(xs : Array[Int], c : Bool, p : P, q : P, s : String) -> Int {
+    #|  let mut x = 0
+    #|  c && {
+    #|    x = 1
+    #|    true
+    #|  }
+    #|  leak_assign(xs)
+    #|  leak_return_use(xs)
+    #|  leak_global()
+    #|  5.count()
+    #|  min(1, 2)
+    #|  p == q
+    #|  s.code_unit_at(9)
+    #|  f0(1)
+    #|  f40(1)
+    #|  id(3)
+    #|  x
+    #|}
+    #|
+  let d = lt_lint_one(head + run)
+  let base = lint_count_lines(head)
+  // Not reported (3-14): a write to the enclosing body's local, a fresh local
+  // reassigned inside a nested block, an early `return` of a parameter inside
+  // a nested block, a global written before an inner block shadows it, a
+  // user `trait` method on `Int`, a user `min`, a custom `impl Eq`, a
+  // trapping `code_unit_at`, and `f0` cut off by the depth guard. Reported:
+  // `f40` (its chain fits: the cut-off answer for `f0` was not memoized) and
+  // `id`.
+  lt_assert(
+    lt_lines_of(d, "L_UNUSED_RESULT") == [base + 15, base + 16],
+    "base " + base.to_string() + ": " + check_result_to_json(d),
+  )
 }

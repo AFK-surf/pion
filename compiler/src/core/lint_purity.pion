@@ -1,0 +1,1420 @@
+///|
+// =============================================================================
+// Observational purity summaries (`L_UNUSED_RESULT`)
+// =============================================================================
+//
+// A function is observationally pure (`P`) when calling it has no effect a
+// caller can see, so dropping its result makes the whole call dead code:
+//   - no `mut`, `World` parameter, and it is not `extern`;
+//   - no write to a global, to a parameter's object or to any object it did
+//     not create itself: field / index writes and mutating built-in methods
+//     (`push`, `pop`, `set`, `write_string`, ...) are allowed only on a local
+//     declared once in the body, in scope at the write, and holding a fresh
+//     object in every binding (`[]`, `S::{..}`, `Map([])`, `StringBuilder()`,
+//     `xs.copy()`, a call returning fresh);
+//   - no `panic` / `abort` / `unwrap` / `debug_assert`, no `scope` / `spawn`,
+//     no call of a function value (closure parameter or local);
+//   - every callee (functions, methods, built-in methods of the receiver's
+//     own built-in table) is itself pure; operators on user types (custom
+//     `impl Eq`), trait methods, cycles and depth > 64 fail closed.
+// `R` (fresh result): pure, and every returned value is fresh, so a caller
+// may mutate it as its own (`let out = copy_list(xs); out.push(x); out`).
+//
+// Summaries of the package being checked are computed from its bodies; those
+// of a dependency loaded from a `.pionstub` (whose non-generic bodies are
+// folded to `{ panic() }`) come from its `// @pion-pure <fn key>|<flags>`
+// header lines, written when the stub was emitted from source.
+
+///|
+/// Compiler-only `.pionstub` header prefix carrying purity summaries (mirrors
+/// `FEFF_MARK` and `MUT_GLOBAL_MARK`; ignored in ordinary `.pion` sources).
+let PURE_MARK : String = "// @pion-pure "
+
+///|
+let PUR_P : Int = 1
+
+///|
+let PUR_R : Int = 2
+
+///|
+let PUR_DONE : Int = 4
+
+///|
+let PUR_BUSY : Int = 8
+
+///|
+/// Set on a result cut off by `PUR_MAX_DEPTH`: never memoized, so a verdict
+/// never depends on the order in which summaries were first asked for.
+let PUR_CAP : Int = 16
+
+///|
+/// Call-chain depth guard (cycles are cut by `PUR_BUSY`; this only bounds
+/// the recursion of the analysis itself).
+let PUR_MAX_DEPTH : Int = 64
+
+///|
+fn pure_marks_at(path : String, text : String) -> Array[String] {
+  if !path.ends_with(".pionstub") || !lex_eq_at(text, 0, "// @pion-") {
+    return []
+  }
+  let out : Array[String] = []
+  let n = text.length()
+  let mut pos = 0
+  while pos < n {
+    let mut eol = pos
+    while eol < n && text.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let line_end = if eol > pos && text.code_unit_at(eol - 1) == 13 { eol - 1 } else { eol }
+    if lex_eq_at(text, pos, HANDLE_MARK) || lex_eq_at(text, pos, FEFF_MARK) || lex_eq_at(text, pos, MUT_GLOBAL_MARK) {
+      pos = if eol < n { eol + 1 } else { n }
+      continue
+    }
+    if lex_eq_at(text, pos, PURE_MARK) {
+      let item = slice_str(text, pos + PURE_MARK.length(), line_end)
+      if item.length() > 0 {
+        out.push(item)
+      }
+      pos = if eol < n { eol + 1 } else { n }
+      continue
+    }
+    break
+  }
+  out
+}
+
+///|
+/// `<fn key>|<flags>` lines -> fn key -> `PUR_P` / `PUR_R` bits.
+fn parse_pure_marks(lines : Array[String]) -> Map[String, Int] {
+  let out : Map[String, Int] = Map([])
+  for line in lines {
+    let bar = line.index_of("|")
+    if bar <= 0 {
+      continue
+    }
+    let mut f = 0
+    let mut i = bar + 1
+    while i < line.length() {
+      let c = line.code_unit_at(i)
+      if c == 80 {
+        f = f | PUR_P
+      } else if c == 82 {
+        f = f | PUR_R
+      }
+      i = i + 1
+    }
+    if (f & PUR_P) != 0 {
+      out.set(slice_str(line, 0, bar), f & (PUR_P | PUR_R))
+    }
+  }
+  out
+}
+
+///|
+fn pur_flags_str(f : Int) -> String {
+  if (f & PUR_R) != 0 { "PR" } else { "P" }
+}
+
+///|
+/// `// @pion-pure` header lines of the `.pionstub` emitted for `pkg`: the pure
+/// non-generic functions and methods a dependent may reach (`pub` ones and the
+/// private ones kept for generic bodies). A package re-emitted from its own
+/// stub keeps the marks it was loaded with.
+fn pure_mark_lines(pkg : Package, tc_opt : Option[TypeChecker], keep_priv_fns : Map[String, Bool]) -> String {
+  let sb = StringBuilder()
+  match tc_opt {
+    Some(tc) if !tc.from_stub => {
+      let keys : Array[String] = []
+      let seen : Map[String, Bool] = Map([])
+      for f in pkg.files {
+        for d in f.decls {
+          match d {
+            DFn(fd) =>
+            if fd.type_params.length() == 0 && fd.type_bounds.length() == 0 {
+              let k = stub_fn_key(fd)
+              if (fd.is_pub || keep_priv_fns.contains(k)) && !seen.contains(k) {
+                seen.set(k, true)
+                keys.push(k)
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      sig_sort_strs_fast(keys)
+      for k in keys {
+        let fl = pur_fn_flags(tc, k, 0)
+        if (fl & PUR_P) != 0 {
+          sb.write_string(PURE_MARK)
+          sb.write_string(k)
+          sb.write_string("|")
+          sb.write_string(pur_flags_str(fl))
+          sb.write_string("\n")
+        }
+      }
+    }
+    _ =>
+    if pkg.files.length() == 1 {
+      for item in pkg.files[0].stub_pure_marks {
+        sb.write_string(PURE_MARK)
+        sb.write_string(item)
+        sb.write_string("\n")
+      }
+    }
+  }
+  sb.to_string()
+}
+
+///|
+struct PurCtx {
+  tc : TypeChecker
+  depth : Int
+  /// Lexical scopes of the analysed body: name -> 1 (writable binding: `let`,
+  /// param, loop variable) or 2 (pattern binding).
+  lex : Array[Map[String, Int]]
+  /// Every name bound anywhere in the body: a call of such a name may call a
+  /// local function value (fails closed).
+  bound : Map[String, Bool]
+  /// Locals declared once in the body whose every binding holds a fresh object.
+  fresh : Map[String, Bool]
+  /// Types of params and once-declared locals, for bodies checked without
+  /// recorded expression types (dependencies).
+  ltys : Map[String, Ty]
+  /// Enclosing scopes of the lint walk (dropped-expression mode).
+  outer : Array[Map[String, Int]]
+  /// `true` while analysing a function body; `false` for one dropped
+  /// expression, where no write is local and explicit traps count.
+  in_fn : Bool
+  mut impure : Bool
+  mut capped : Bool
+}
+
+///|
+fn pur_ctx_new(tc : TypeChecker, depth : Int, outer : Array[Map[String, Int]], in_fn : Bool) -> PurCtx {
+  PurCtx::{
+    tc,
+    depth,
+    lex: [Map([])],
+    bound: Map([]),
+    fresh: Map([]),
+    ltys: Map([]),
+    outer,
+    in_fn,
+    impure: false,
+    capped: false,
+  }
+}
+
+///|
+fn pur_push(ctx : PurCtx) -> Unit {
+  ctx.lex.push(Map([]))
+}
+
+///|
+fn pur_pop(ctx : PurCtx) -> Unit {
+  let _ = ctx.lex.pop()
+}
+
+///|
+fn pur_bind(ctx : PurCtx, n : String, kind : Int) -> Unit {
+  if n.length() > 0 && n != "_" {
+    ctx.lex[ctx.lex.length() - 1].set(n, kind)
+  }
+}
+
+///|
+/// Kind of the innermost lexical binding of `n` in the analysed body, or 0.
+fn pur_lex_kind(ctx : PurCtx, n : String) -> Int {
+  let mut i = ctx.lex.length() - 1
+  while i >= 0 {
+    match ctx.lex[i].get(n) {
+      Some(k) => return k
+      None => ()
+    }
+    i = i - 1
+  }
+  0
+}
+
+///|
+/// `n` may name a local (a call of it may call a function value).
+fn pur_may_be_local(ctx : PurCtx, n : String) -> Bool {
+  if ctx.bound.contains(n) || pur_lex_kind(ctx, n) != 0 {
+    return true
+  }
+  for s in ctx.outer {
+    if s.contains(n) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// `n` here is the once-declared fresh local of the body.
+fn pur_is_fresh(ctx : PurCtx, n : String) -> Bool {
+  ctx.fresh.contains(n) && pur_lex_kind(ctx, n) == 1
+}
+
+///|
+/// Merges a callee's flags into `ctx` (a depth-capped one taints the result).
+fn pur_note(ctx : PurCtx, f : Int) -> Int {
+  if (f & PUR_CAP) != 0 {
+    ctx.capped = true
+  }
+  f
+}
+
+///|
+/// Purity flags of fn / method `key` (`f`, `T::m`) declared in `tc`'s package
+/// (`PUR_CAP` set when the answer was cut off by the depth guard).
+pub fn pur_fn_flags(tc : TypeChecker, key : String, depth : Int) -> Int {
+  match tc.pure_memo.get(key) {
+    Some(v) => return if (v & PUR_BUSY) != 0 { 0 } else { v & (PUR_P | PUR_R) }
+    None => ()
+  }
+  if depth > PUR_MAX_DEPTH {
+    return PUR_CAP
+  }
+  if tc.from_stub {
+    match tc.stub_pure.get(key) {
+      Some(f) => return f
+      None => ()
+    }
+  }
+  let fi_opt = match tc.methods.get(key) {
+    Some(fi) => Some(fi)
+    None => tc.fns.get(key)
+  }
+  let fi = match fi_opt {
+    Some(fi) if !fi.is_imported => fi
+    _ => return 0
+  }
+  // A stub folds non-generic bodies to `{ panic() }`: only its marks count.
+  if tc.from_stub && fi.decl.type_params.length() == 0 {
+    return 0
+  }
+  tc.pure_memo.set(key, PUR_BUSY)
+  let f = pur_analyze_fn(tc, fi, depth)
+  if (f & PUR_CAP) != 0 {
+    tc.pure_memo.remove(key)
+    return f
+  }
+  tc.pure_memo.set(key, f | PUR_DONE)
+  f
+}
+
+///|
+fn pur_te_is_world(t : TypeExpr) -> Bool {
+  match t {
+    TyName("World", _, _) => true
+    _ => false
+  }
+}
+
+///|
+fn pur_analyze_fn(tc : TypeChecker, fi : FnInfo, depth : Int) -> Int {
+  let fd = fi.decl
+  if fd.body.length() == 0 {
+    return 0
+  }
+  let ctx = pur_ctx_new(tc, depth, [], true)
+  let counts : Map[String, Int] = Map([])
+  let nonfresh : Map[String, Bool] = Map([])
+  let mut pi = 0
+  for p in fd.params {
+    if p.is_mut || pur_te_is_world(p.ty) {
+      return 0
+    }
+    pur_bind(ctx, p.name, 1)
+    pur_count(ctx, counts, nonfresh, p.name)
+    if pi < fi.param_tys.length() {
+      ctx.ltys.set(p.name, fi.param_tys[pi])
+    }
+    pi = pi + 1
+  }
+  // Fresh locals: declared once, and every `let` / `=` binding is fresh.
+  let cand : Map[String, Bool] = Map([])
+  pur_prescan_stmts(ctx, fd.body, counts, cand, nonfresh)
+  for k in counts.keys() {
+    match counts.get(k) {
+      Some(c) => if c > 1 { ctx.ltys.remove(k) }
+      None => ()
+    }
+  }
+  for k in cand.keys() {
+    if !nonfresh.contains(k) && counts.get(k) == Some(1) {
+      ctx.fresh.set(k, true)
+    }
+  }
+  for p in fd.params {
+    match p.default_expr {
+      Some(de) => pur_expr(ctx, de)
+      None => ()
+    }
+  }
+  pur_stmts(ctx, fd.body)
+  let cap = if ctx.capped { PUR_CAP } else { 0 }
+  if ctx.impure {
+    return cap
+  }
+  let fresh_ret = pur_block_fresh(ctx, fd.body) && pur_returns_fresh_stmts(ctx, fd.body)
+  if ctx.impure {
+    return cap
+  }
+  cap | (if fresh_ret { PUR_P | PUR_R } else { PUR_P })
+}
+
+///|
+fn pur_count(ctx : PurCtx, counts : Map[String, Int], nonfresh : Map[String, Bool], n : String) -> Unit {
+  if n.length() == 0 || n == "_" {
+    return
+  }
+  ctx.bound.set(n, true)
+  counts.set(
+    n,
+    match counts.get(n) {
+      Some(c) => c + 1
+      None => 1
+    },
+  )
+  // Declared again (or as a param / pattern / loop variable): never fresh.
+  if counts.get(n) != Some(1) {
+    nonfresh.set(n, true)
+  }
+}
+
+///|
+fn pur_count_pat(ctx : PurCtx, counts : Map[String, Int], nonfresh : Map[String, Bool], p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => {
+      pur_count(ctx, counts, nonfresh, n)
+      nonfresh.set(n, true)
+    }
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for x in ps {
+        pur_count_pat(ctx, counts, nonfresh, x)
+      }
+    }
+    PWild(_) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => ()
+  }
+}
+
+///|
+/// Direct sub-expressions of `e` (statement blocks come from `pur_sub_blocks`).
+fn pur_sub_exprs(e : Expr) -> Array[Expr] {
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EIdent(_, _)
+    | EPath(_, _, _)
+    | EUnit(_)
+    | EBlock(_, _)
+    | EClosure(_, _, _, _) => []
+    EDotVariant(_, xs, _) | EArrayLit(xs, _) | ETuple(xs, _) | EInterp(xs, _) => xs
+    EUnary(_, x, _) | EField(x, _, _) | EMove(x, _) | EAs(x, _, _) | ETry(x, _) | ENamedArg(_, _, x, _) | EMutArg(x, _) | EIs(x, _, _) => [
+      x,
+    ]
+    EBinary(_, l, r, _) | EIndex(l, r, _) | EScope(l, r, _) | ESpawn(l, r, _) => [l, r]
+    ECall(c, args, _) => {
+      let out = [c]
+      for a in args {
+        out.push(a)
+      }
+      out
+    }
+    EMethodCall(o, _, args, _) => {
+      let out = [o]
+      for a in args {
+        out.push(a)
+      }
+      out
+    }
+    EStructLit(_, base, fields, _) => {
+      let out : Array[Expr] = []
+      match base {
+        Some(b) => out.push(b)
+        None => ()
+      }
+      for f in fields {
+        out.push(f.value)
+      }
+      out
+    }
+    EIf(c, _, el, _) =>
+    match el {
+      Some(x) => [c, x]
+      None => [c]
+    }
+    EMatch(sc, arms, _) => {
+      let out = [sc]
+      for a in arms {
+        match a.guard_expr {
+          Some(g) => out.push(g)
+          None => ()
+        }
+        out.push(a.body)
+      }
+      out
+    }
+  }
+}
+
+///|
+/// Statement blocks directly inside `e` (closure bodies only with `closures`).
+fn pur_sub_blocks(e : Expr, closures : Bool) -> Array[Array[Stmt]] {
+  match e {
+    EBlock(stmts, _) => [stmts]
+    EIf(_, t, _, _) => [t]
+    EClosure(_, _, body, _) => if closures { [body] } else { [] }
+    _ => []
+  }
+}
+
+///|
+fn pur_prescan_stmts(
+  ctx : PurCtx,
+  stmts : Array[Stmt],
+  counts : Map[String, Int],
+  cand : Map[String, Bool],
+  nonfresh : Map[String, Bool],
+) -> Unit {
+  for s in stmts {
+    pur_prescan_stmt(ctx, s, counts, cand, nonfresh)
+  }
+}
+
+///|
+fn pur_prescan_stmt(
+  ctx : PurCtx,
+  s : Stmt,
+  counts : Map[String, Int],
+  cand : Map[String, Bool],
+  nonfresh : Map[String, Bool],
+) -> Unit {
+  match s {
+    SLet(n, _, te, init, _) => {
+      pur_prescan_expr(ctx, init, counts, cand, nonfresh)
+      pur_count(ctx, counts, nonfresh, n)
+      let lt = match pur_te_ty(ctx, te) {
+        Some(t) => Some(t)
+        None => pur_ty(ctx, init)
+      }
+      match lt {
+        Some(t) => ctx.ltys.set(n, t)
+        None => ()
+      }
+      if pur_fresh_expr(ctx, init) {
+        cand.set(n, true)
+      } else {
+        nonfresh.set(n, true)
+      }
+    }
+    SLetTuple(ns, _, init, _) => {
+      pur_prescan_expr(ctx, init, counts, cand, nonfresh)
+      for n in ns {
+        pur_count(ctx, counts, nonfresh, n)
+        nonfresh.set(n, true)
+      }
+    }
+    SAssign(l, r, _) => {
+      match l {
+        EIdent(n, _) => if !pur_fresh_expr(ctx, r) { nonfresh.set(n, true) }
+        _ => ()
+      }
+      pur_prescan_expr(ctx, l, counts, cand, nonfresh)
+      pur_prescan_expr(ctx, r, counts, cand, nonfresh)
+    }
+    SCompoundAssign(_, l, r, _) => {
+      match l {
+        EIdent(n, _) => nonfresh.set(n, true)
+        _ => ()
+      }
+      pur_prescan_expr(ctx, l, counts, cand, nonfresh)
+      pur_prescan_expr(ctx, r, counts, cand, nonfresh)
+    }
+    SGuard(c, els, _) => {
+      pur_prescan_expr(ctx, c, counts, cand, nonfresh)
+      pur_prescan_stmts(ctx, els, counts, cand, nonfresh)
+    }
+    SWhile(c, body, _) => {
+      pur_prescan_expr(ctx, c, counts, cand, nonfresh)
+      pur_prescan_stmts(ctx, body, counts, cand, nonfresh)
+    }
+    SBenchLoop(body, _) => pur_prescan_stmts(ctx, body, counts, cand, nonfresh)
+    SFor(i, c, st, body, _) => {
+      pur_prescan_stmt(ctx, i, counts, cand, nonfresh)
+      pur_prescan_expr(ctx, c, counts, cand, nonfresh)
+      pur_prescan_stmt(ctx, st, counts, cand, nonfresh)
+      pur_prescan_stmts(ctx, body, counts, cand, nonfresh)
+    }
+    SForRange(v, a, b, _, body, _) => {
+      pur_count(ctx, counts, nonfresh, v)
+      nonfresh.set(v, true)
+      pur_prescan_expr(ctx, a, counts, cand, nonfresh)
+      pur_prescan_expr(ctx, b, counts, cand, nonfresh)
+      pur_prescan_stmts(ctx, body, counts, cand, nonfresh)
+    }
+    SForIn(k, v, it, body, _) => {
+      pur_count(ctx, counts, nonfresh, k)
+      pur_count(ctx, counts, nonfresh, v)
+      nonfresh.set(k, true)
+      nonfresh.set(v, true)
+      pur_prescan_expr(ctx, it, counts, cand, nonfresh)
+      pur_prescan_stmts(ctx, body, counts, cand, nonfresh)
+    }
+    SReturn(Some(e), _) | SExpr(e, _) => pur_prescan_expr(ctx, e, counts, cand, nonfresh)
+    SDebugAssert(a, b, _) => {
+      pur_prescan_expr(ctx, a, counts, cand, nonfresh)
+      pur_prescan_expr(ctx, b, counts, cand, nonfresh)
+    }
+    SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+  }
+}
+
+///|
+/// Every binding and assignment nested anywhere in `e` (closures included).
+fn pur_prescan_expr(
+  ctx : PurCtx,
+  e : Expr,
+  counts : Map[String, Int],
+  cand : Map[String, Bool],
+  nonfresh : Map[String, Bool],
+) -> Unit {
+  match e {
+    EIs(_, pat, _) => pur_count_pat(ctx, counts, nonfresh, pat)
+    EMatch(_, arms, _) => {
+      for a in arms {
+        pur_count_pat(ctx, counts, nonfresh, a.pat)
+      }
+    }
+    EClosure(ps, _, _, _) => {
+      for p in ps {
+        pur_count(ctx, counts, nonfresh, p.name)
+        nonfresh.set(p.name, true)
+      }
+    }
+    _ => ()
+  }
+  for x in pur_sub_exprs(e) {
+    pur_prescan_expr(ctx, x, counts, cand, nonfresh)
+  }
+  for b in pur_sub_blocks(e, true) {
+    pur_prescan_stmts(ctx, b, counts, cand, nonfresh)
+  }
+}
+
+///|
+fn pur_bind_pat(ctx : PurCtx, p : Pattern) -> Unit {
+  match p {
+    PIdent(n, _) => pur_bind(ctx, n, 2)
+    PVariant(_, _, ps, _, _) | PTuple(ps, _) => {
+      for x in ps {
+        pur_bind_pat(ctx, x)
+      }
+    }
+    PWild(_) | PBool(_, _) | PInt(_, _) | PString(_, _) | PChar(_, _) => ()
+  }
+}
+
+///|
+fn pur_bind_cond(ctx : PurCtx, e : Expr) -> Unit {
+  match e {
+    EIs(_, pat, _) => pur_bind_pat(ctx, pat)
+    EBinary("&&", l, r, _) => {
+      pur_bind_cond(ctx, l)
+      pur_bind_cond(ctx, r)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn pur_is_builtin_container(n : String) -> Bool {
+  n == "Map" ||
+  n == "Array" ||
+  n == "FixedArray" ||
+  n == "ImmArray" ||
+  n == "Bytes" ||
+  n == "ImmBytes" ||
+  n == "StringBuilder"
+}
+
+///|
+fn pur_is_builtin_type_name(n : String) -> Bool {
+  pur_is_builtin_container(n) ||
+  n == "String" ||
+  n == "Int" ||
+  n == "Int64" ||
+  n == "UInt" ||
+  n == "UInt64" ||
+  n == "Int8" ||
+  n == "Byte" ||
+  n == "Char" ||
+  n == "Bool" ||
+  n == "Double" ||
+  n == "Float" ||
+  n == "Math" ||
+  n == "Option" ||
+  n == "Result"
+}
+
+///|
+/// A fresh object: one nobody else holds a reference to.
+fn pur_fresh_expr(ctx : PurCtx, e : Expr) -> Bool {
+  match e {
+    EArrayLit(_, _) | EStructLit(_, _, _, _) | ETuple(_, _) | EString(_, _) | EInterp(_, _) => true
+    EIdent(n, _) => pur_is_fresh(ctx, n)
+    ECall(callee, _, _) => (pur_note(ctx, pur_call_flags(ctx, callee)) & PUR_R) != 0
+    EMethodCall(obj, m, _, _) => (pur_note(ctx, pur_method_flags(ctx, obj, m)) & PUR_R) != 0
+    EBlock(stmts, _) => pur_block_fresh(ctx, stmts)
+    EIf(_, t, Some(el), _) => pur_block_fresh(ctx, t) && pur_fresh_expr(ctx, el)
+    EMatch(_, arms, _) => {
+      if arms.length() == 0 {
+        return false
+      }
+      for a in arms {
+        if !pur_fresh_expr(ctx, a.body) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn pur_block_fresh(ctx : PurCtx, stmts : Array[Stmt]) -> Bool {
+  if stmts.length() == 0 {
+    return false
+  }
+  match stmts[stmts.length() - 1] {
+    SExpr(e, _) => pur_fresh_expr(ctx, e)
+    SReturn(_, _) => true
+    _ => false
+  }
+}
+
+///|
+/// Every `return v` of the body (outside closures) returns a fresh object.
+/// The checked names are those in scope at the end of the body: a `return` of
+/// a name declared in an inner block is not proven fresh.
+fn pur_returns_fresh_stmts(ctx : PurCtx, stmts : Array[Stmt]) -> Bool {
+  for s in stmts {
+    let ok = match s {
+      SReturn(Some(v), _) => pur_fresh_expr(ctx, v) && pur_returns_fresh_expr(ctx, v)
+      SReturn(None, _) => false
+      SLet(_, _, _, x, _) | SLetTuple(_, _, x, _) | SExpr(x, _) => pur_returns_fresh_expr(ctx, x)
+      SAssign(l, r, _) | SCompoundAssign(_, l, r, _) => pur_returns_fresh_expr(ctx, l) && pur_returns_fresh_expr(ctx, r)
+      SGuard(c, b, _) | SWhile(c, b, _) => pur_returns_fresh_expr(ctx, c) && pur_returns_fresh_stmts(ctx, b)
+      SBenchLoop(b, _) => pur_returns_fresh_stmts(ctx, b)
+      SFor(i, c, st, b, _) =>
+      pur_returns_fresh_stmts(ctx, [i, st]) && pur_returns_fresh_expr(ctx, c) && pur_returns_fresh_stmts(ctx, b)
+      SForRange(_, a, z, _, b, _) =>
+      pur_returns_fresh_expr(ctx, a) && pur_returns_fresh_expr(ctx, z) && pur_returns_fresh_stmts(ctx, b)
+      SForIn(_, _, it, b, _) => pur_returns_fresh_expr(ctx, it) && pur_returns_fresh_stmts(ctx, b)
+      SDebugAssert(a, b, _) => pur_returns_fresh_expr(ctx, a) && pur_returns_fresh_expr(ctx, b)
+      SBreak(_) | SContinue(_) => true
+    }
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// No `return` / `?` nested in `e` (outside closures) leaves with a value that
+/// is not fresh.
+fn pur_returns_fresh_expr(ctx : PurCtx, e : Expr) -> Bool {
+  match e {
+    // `?` returns the error early: not a fresh object of the return type.
+    ETry(_, _) => return false
+    EClosure(_, _, _, _) => return true
+    _ => ()
+  }
+  for x in pur_sub_exprs(e) {
+    if !pur_returns_fresh_expr(ctx, x) {
+      return false
+    }
+  }
+  for b in pur_sub_blocks(e, false) {
+    if !pur_returns_fresh_stmts(ctx, b) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn pur_obj_is_builtin(ctx : PurCtx, obj : Expr) -> Bool {
+  match pur_ty(ctx, obj) {
+    Some(t) => pur_is_builtin_recv(t)
+    None => false
+  }
+}
+
+///|
+/// Head type of a type annotation (enough to resolve methods on it).
+fn pur_te_ty(ctx : PurCtx, te : TypeExpr) -> Option[Ty] {
+  match te {
+    TyName(n, _, _) =>
+    if n == "Array" {
+      Some(TArray(TError))
+    } else if n == "FixedArray" {
+      Some(TFixedArray(TError))
+    } else if n == "ImmArray" {
+      Some(TImmArray(TError))
+    } else if n == "Map" {
+      Some(TMap(TError, TError))
+    } else if n == "Option" {
+      Some(TOption(TError))
+    } else if n == "String" {
+      Some(TString)
+    } else if n == "StringBuilder" {
+      Some(TStringBuilder)
+    } else if n == "Bytes" {
+      Some(TBytes)
+    } else if n == "Int" {
+      Some(TInt)
+    } else if n == "Int64" {
+      Some(TInt64)
+    } else if n == "Bool" {
+      Some(TBool)
+    } else if n == "Double" {
+      Some(TDouble)
+    } else if has_qual_sep(n) {
+      let qp = split_qual_name(n)
+      match resolve_alias_pkg(ctx.tc, qp.prefix) {
+        Some(ip) => Some(TStruct(ip.name + "::" + qp.name, []))
+        None => None
+      }
+    } else if ctx.tc.structs.contains(n) {
+      Some(TStruct(n, []))
+    } else if ctx.tc.enums.contains(n) {
+      Some(TEnum(n, []))
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+/// The package (type checker) that declares user type `n` as seen from `ctx`,
+/// its local name there, and the package name to qualify its types with.
+fn pur_type_owner(ctx : PurCtx, n : String) -> Option[(TypeChecker, String, String)] {
+  if has_qual_sep(n) {
+    let qp = split_qual_name(n)
+    match lookup_imported_pkg_transitive(ctx.tc, qp.prefix) {
+      Some(ip) => Some((ip.tc, qp.name, ip.name))
+      None => None
+    }
+  } else {
+    Some((ctx.tc, n, ""))
+  }
+}
+
+///|
+fn pur_qualify(foreign : String, t : Ty) -> Ty {
+  if foreign == "" { t } else { qualify_imported_ty(foreign, t) }
+}
+
+///|
+fn pur_fn_ret_ty(tc : TypeChecker, key : String, foreign : String) -> Option[Ty] {
+  match tc.methods.get(key) {
+    Some(fi) => Some(pur_qualify(foreign, fi.ret_ty))
+    None =>
+    match tc.fns.get(key) {
+      Some(fi) => Some(pur_qualify(foreign, fi.ret_ty))
+      None => None
+    }
+  }
+}
+
+///|
+/// The checker's type of `e`, or (in a body checked without recorded
+/// expression types) the type the declarations it names give it.
+fn pur_ty(ctx : PurCtx, e : Expr) -> Option[Ty] {
+  match tc_expr_ty_get(ctx.tc, expr_span(e)) {
+    Some(t) => return Some(t)
+    None => ()
+  }
+  match e {
+    EIdent(n, _) => if pur_lex_kind(ctx, n) != 0 { ctx.ltys.get(n) } else { None }
+    EInt(_, _) => Some(TInt)
+    EInt64(_, _) => Some(TInt64)
+    EUInt(_, _) => Some(TUInt)
+    EUInt64(_, _) => Some(TUInt64)
+    EDouble(_, _) => Some(TDouble)
+    EBool(_, _) => Some(TBool)
+    EChar(_, _) => Some(TChar)
+    EByte(_, _) => Some(TByte)
+    EString(_, _) | EInterp(_, _) => Some(TString)
+    EArrayLit(_, _) => Some(TArray(TError))
+    EStructLit(n, _, _, _) => pur_te_ty(ctx, TyName(n, [], EMPTY_SPAN))
+    ECall(EIdent(f, _), _, _) =>
+    if pur_may_be_local(ctx, f) {
+      None
+    } else {
+      match ctx.tc.fns.get(f) {
+        Some(fi) => Some(fi.ret_ty)
+        None =>
+        if f == "Map" {
+          Some(TMap(TError, TError))
+        } else if f == "StringBuilder" {
+          Some(TStringBuilder)
+        } else {
+          None
+        }
+      }
+    }
+    ECall(EPath(q, m, _), _, _) =>
+    if has_qual_sep(q) {
+      let qp = split_qual_name(q)
+      match resolve_alias_pkg(ctx.tc, qp.prefix) {
+        Some(ip) => pur_fn_ret_ty(ip.tc, qp.name + "::" + m, ip.name)
+        None => None
+      }
+    } else {
+      match resolve_alias_pkg(ctx.tc, q) {
+        Some(ip) => pur_fn_ret_ty(ip.tc, m, ip.name)
+        None =>
+        match pur_fn_ret_ty(ctx.tc, q + "::" + m, "") {
+          Some(t) => Some(t)
+          None => pur_te_ty(ctx, TyName(q, [], EMPTY_SPAN))
+        }
+      }
+    }
+    EMethodCall(obj, m, _, _) =>
+    match pur_ty(ctx, obj) {
+      Some(TStruct(n, _)) | Some(TEnum(n, _)) =>
+      match pur_type_owner(ctx, n) {
+        Some((otc, ln, foreign)) => pur_fn_ret_ty(otc, ln + "::" + m, foreign)
+        None => None
+      }
+      Some(t) => if m == "copy" { Some(t) } else { None }
+      None => None
+    }
+    EField(obj, f, _) =>
+    match pur_ty(ctx, obj) {
+      Some(TStruct(n, _)) =>
+      match pur_type_owner(ctx, n) {
+        Some((otc, ln, foreign)) =>
+        match otc.structs.get(ln) {
+          Some(si) => {
+            let mut i = 0
+            while i < si.field_names.length() {
+              if si.field_names[i] == f && i < si.field_tys.length() {
+                return Some(pur_qualify(foreign, si.field_tys[i]))
+              }
+              i = i + 1
+            }
+            None
+          }
+          None => None
+        }
+        None => None
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+///|
+/// Receivers whose methods are the built-in ones (`tc_builtin_method_names`).
+fn pur_is_builtin_recv(t : Ty) -> Bool {
+  match t {
+    TInt | TInt64 | TUInt | TUInt64 | TDouble | TFloat | TBool | TByte | TInt8 | TChar => true
+    TString | TStringBuilder | TBytes | TImmBytes | TStrView | TBytesView | TImmBytesView => true
+    TArray(_) | TFixedArray(_) | TImmArray(_) | TOption(_) | TResult(_, _) | TMap(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn pur_str_in(m : String, names : Array[String]) -> Bool {
+  for n in names {
+    if n == m {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Built-in methods that change their receiver (allowed on a fresh local).
+fn pur_is_mutating_builtin_method(m : String) -> Bool {
+  pur_str_in(
+    m,
+    [
+      "clear", "extend", "insert", "pop", "push", "remove", "reverse", "sort", "swap", "truncate",
+      "fill", "set", "reset", "write_builder", "write_byte", "write_bytes", "write_char",
+      "write_string", "write_substring",
+    ],
+  )
+}
+
+///|
+/// Built-in methods with an effect outside their receiver: they write another
+/// object (`blit_to`, `copy_from_*`) or hand the receiver's buffer over.
+fn pur_is_effect_builtin_method(m : String) -> Bool {
+  pur_str_in(
+    m,
+    [
+      "blit_to", "copy_from_fixed_array", "copy_from_string", "take_imm", "take_bytes",
+      "take_imm_bytes",
+    ],
+  )
+}
+
+///|
+/// Built-in methods that trap on a bad index or range: a dropped call is kept
+/// as a bounds check, like `xs[i]`.
+fn pur_is_trapping_builtin_method(m : String) -> Bool {
+  pur_str_in(m, ["code_unit_at", "slice", "subview", "unsafe_to_char"])
+}
+
+///|
+/// Flags of a call `callee(...)`.
+fn pur_call_flags(ctx : PurCtx, callee : Expr) -> Int {
+  let tc = ctx.tc
+  match callee {
+    EIdent(n, _) => {
+      if pur_may_be_local(ctx, n) || tc.consts.contains(n) || tc.extern_fns.contains(n) {
+        return 0
+      }
+      match tc.fns.get(n) {
+        Some(fi) => return if fi.is_imported { 0 } else { pur_fn_flags(tc, n, ctx.depth + 1) }
+        None => ()
+      }
+      if tc.variant_to_enum.contains(n) {
+        return PUR_P
+      }
+      if n == "Some" || n == "Ok" || n == "Err" || n == "ignore" || n == "min" || n == "max" {
+        return PUR_P
+      }
+      if n == "Map" || n == "StringBuilder" {
+        return PUR_P | PUR_R
+      }
+      0
+    }
+    EPath(q, m, _) => {
+      if has_qual_sep(q) {
+        let qp = split_qual_name(q)
+        return match resolve_alias_pkg(tc, qp.prefix) {
+          Some(ip) => pur_fn_flags(ip.tc, qp.name + "::" + m, ctx.depth + 1)
+          None => 0
+        }
+      }
+      match resolve_alias_pkg(tc, q) {
+        Some(ip) =>
+        return if ip.tc.fns.contains(m) {
+          pur_fn_flags(ip.tc, m, ctx.depth + 1)
+        } else if ip.tc.variant_to_enum.contains(m) {
+          PUR_P
+        } else {
+          0
+        }
+        None => ()
+      }
+      let key = q + "::" + m
+      match tc.methods.get(key) {
+        Some(fi) => return if fi.is_imported { 0 } else { pur_fn_flags(tc, key, ctx.depth + 1) }
+        None => ()
+      }
+      match tc.enums.get(q) {
+        Some(ei) => {
+          for v in ei.variants {
+            if v.name == m {
+              return PUR_P
+            }
+          }
+          return 0
+        }
+        None => ()
+      }
+      if tc.structs.contains(q) || tc.traits.contains(q) {
+        return 0
+      }
+      if pur_is_builtin_type_name(q) {
+        if pur_is_builtin_container(q) && (m == "new" || m == "make" || m == "with_capacity") {
+          return PUR_P | PUR_R
+        }
+        return PUR_P
+      }
+      0
+    }
+    _ => 0
+  }
+}
+
+///|
+/// Flags of a method call `obj.m(...)`. On a built-in receiver only the
+/// methods of its built-in table count as built-in (a user `trait` method
+/// on a built-in type is not resolved: fails closed).
+fn pur_method_flags(ctx : PurCtx, obj : Expr, m : String) -> Int {
+  match pur_ty(ctx, obj) {
+    Some(TStruct(n, _)) | Some(TEnum(n, _)) =>
+    match pur_type_owner(ctx, n) {
+      Some((otc, ln, _)) => pur_fn_flags(otc, ln + "::" + m, ctx.depth + 1)
+      None => 0
+    }
+    Some(t) => {
+      if !pur_is_builtin_recv(t) || !pur_str_in(m, tc_builtin_method_names(t)) || pur_is_effect_builtin_method(m) {
+        return 0
+      }
+      if !ctx.in_fn && pur_is_trapping_builtin_method(m) {
+        return 0
+      }
+      if pur_is_mutating_builtin_method(m) {
+        return match obj {
+          EIdent(n, _) => if ctx.in_fn && pur_is_fresh(ctx, n) { PUR_P } else { 0 }
+          _ => 0
+        }
+      }
+      if m == "copy" { PUR_P | PUR_R } else { PUR_P }
+    }
+    None => 0
+  }
+}
+
+///|
+/// Operator operands: a user `struct` / `enum` (custom `impl Eq`), a type
+/// parameter or `dyn` value may run user code (fails closed).
+fn pur_operand_user(ctx : PurCtx, e : Expr) -> Bool {
+  match pur_ty(ctx, e) {
+    Some(TStruct(_, _)) | Some(TEnum(_, _)) | Some(TParam(_)) | Some(TDynTrait(_)) => true
+    _ => false
+  }
+}
+
+///|
+fn pur_exprs(ctx : PurCtx, es : Array[Expr]) -> Unit {
+  for e in es {
+    pur_expr(ctx, e)
+  }
+}
+
+///|
+fn pur_expr(ctx : PurCtx, e : Expr) -> Unit {
+  if ctx.impure {
+    return
+  }
+  match e {
+    EInt(_, _)
+    | EInt64(_, _)
+    | EUInt(_, _)
+    | EUInt64(_, _)
+    | EDouble(_, _)
+    | EFloat(_, _)
+    | EBool(_, _)
+    | EByte(_, _)
+    | EChar(_, _)
+    | EString(_, _)
+    | EIdent(_, _)
+    | EPath(_, _, _)
+    | EUnit(_) => ()
+    EUnary(_, x, _) =>
+    if pur_operand_user(ctx, x) {
+      ctx.impure = true
+    } else {
+      pur_expr(ctx, x)
+    }
+    EBinary(op, l, r, _) => {
+      if !ctx.in_fn && (op == "/" || op == "%") {
+        ctx.impure = true
+        return
+      }
+      if op != "&&" && op != "||" && (pur_operand_user(ctx, l) || pur_operand_user(ctx, r)) {
+        ctx.impure = true
+        return
+      }
+      pur_expr(ctx, l)
+      if op == "&&" {
+        // `a is P && b`: `P`'s bindings are in scope in `b`.
+        pur_push(ctx)
+        pur_bind_cond(ctx, l)
+        pur_expr(ctx, r)
+        pur_pop(ctx)
+      } else {
+        pur_expr(ctx, r)
+      }
+    }
+    // Indexing is built-in; as a dropped statement it is kept as a bounds check.
+    EIndex(o, i, _) => {
+      if !ctx.in_fn {
+        ctx.impure = true
+        return
+      }
+      pur_expr(ctx, o)
+      pur_expr(ctx, i)
+    }
+    EField(o, _, _) | EMove(o, _) | EAs(o, _, _) | ENamedArg(_, _, o, _) => pur_expr(ctx, o)
+    // `?` returns an error early: a dropped `f()?` still propagates it.
+    ETry(o, _) =>
+    if ctx.in_fn {
+      pur_expr(ctx, o)
+    } else {
+      ctx.impure = true
+    }
+    ECall(callee, args, _) => {
+      if (pur_note(ctx, pur_call_flags(ctx, callee)) & PUR_P) == 0 {
+        ctx.impure = true
+        return
+      }
+      pur_exprs(ctx, args)
+    }
+    EMethodCall(obj, m, args, _) => {
+      if (pur_note(ctx, pur_method_flags(ctx, obj, m)) & PUR_P) == 0 {
+        ctx.impure = true
+        return
+      }
+      pur_expr(ctx, obj)
+      pur_exprs(ctx, args)
+    }
+    EArrayLit(xs, _) | ETuple(xs, _) | EDotVariant(_, xs, _) | EInterp(xs, _) => pur_exprs(ctx, xs)
+    EStructLit(_, base, fields, _) => {
+      match base {
+        Some(b) => pur_expr(ctx, b)
+        None => ()
+      }
+      for f in fields {
+        pur_expr(ctx, f.value)
+      }
+    }
+    EBlock(stmts, _) => pur_block(ctx, stmts)
+    EIf(c, t, el, _) => {
+      pur_push(ctx)
+      pur_expr(ctx, c)
+      pur_bind_cond(ctx, c)
+      pur_stmts(ctx, t)
+      pur_pop(ctx)
+      match el {
+        Some(x) => pur_expr(ctx, x)
+        None => ()
+      }
+    }
+    EMatch(s, arms, _) => {
+      pur_expr(ctx, s)
+      for a in arms {
+        pur_push(ctx)
+        pur_bind_pat(ctx, a.pat)
+        match a.guard_expr {
+          Some(g) => {
+            pur_expr(ctx, g)
+            pur_bind_cond(ctx, g)
+          }
+          None => ()
+        }
+        pur_expr(ctx, a.body)
+        pur_pop(ctx)
+      }
+    }
+    // `x is P` outside a condition binds nothing visible to later code here.
+    EIs(x, _, _) => pur_expr(ctx, x)
+    // Running the closure is what matters: its body is checked as if run here,
+    // where no captured local counts as fresh (it may run after the body).
+    EClosure(ps, _, body, _) => {
+      let saved = ctx.lex.copy()
+      ctx.lex.clear()
+      for m in saved {
+        let shadow : Map[String, Int] = Map([])
+        for k in m.keys() {
+          shadow.set(k, 2)
+        }
+        ctx.lex.push(shadow)
+      }
+      pur_push(ctx)
+      for p in ps {
+        pur_bind(ctx, p.name, 2)
+      }
+      pur_stmts(ctx, body)
+      ctx.lex.clear()
+      for m in saved {
+        ctx.lex.push(m)
+      }
+    }
+    EScope(_, _, _) | ESpawn(_, _, _) | EMutArg(_, _) => ctx.impure = true
+  }
+}
+
+///|
+fn pur_block(ctx : PurCtx, stmts : Array[Stmt]) -> Unit {
+  pur_push(ctx)
+  pur_stmts(ctx, stmts)
+  pur_pop(ctx)
+}
+
+///|
+fn pur_stmts(ctx : PurCtx, stmts : Array[Stmt]) -> Unit {
+  for s in stmts {
+    if ctx.impure {
+      return
+    }
+    pur_stmt(ctx, s)
+  }
+}
+
+///|
+/// A write to `lhs`: a writable local of the analysed body, or one level into
+/// its fresh local. A name of an enclosing scope of the lint walk (dropped-
+/// expression mode) or a global is never local to the expression.
+fn pur_place_write(ctx : PurCtx, lhs : Expr) -> Unit {
+  match lhs {
+    EIdent(n, _) => if pur_lex_kind(ctx, n) != 1 { ctx.impure = true }
+    EField(EIdent(n, _), _, _) => if !pur_is_fresh(ctx, n) { ctx.impure = true }
+    EIndex(EIdent(n, _), i, _) => if !pur_is_fresh(ctx, n) { ctx.impure = true } else { pur_expr(ctx, i) }
+    _ => ctx.impure = true
+  }
+}
+
+///|
+fn pur_stmt(ctx : PurCtx, s : Stmt) -> Unit {
+  match s {
+    SLet(n, _, _, init, _) => {
+      pur_expr(ctx, init)
+      pur_bind(ctx, n, 1)
+    }
+    SLetTuple(ns, _, init, _) => {
+      pur_expr(ctx, init)
+      for n in ns {
+        pur_bind(ctx, n, 1)
+      }
+    }
+    SAssign(lhs, rhs, _) => {
+      pur_expr(ctx, rhs)
+      match lhs {
+        EIndex(_, _, _) | EField(_, _, _) => pur_expr(ctx, lhs_base(lhs))
+        _ => ()
+      }
+      pur_place_write(ctx, lhs)
+    }
+    SCompoundAssign(_, lhs, rhs, _) => {
+      if pur_operand_user(ctx, lhs) {
+        ctx.impure = true
+        return
+      }
+      pur_expr(ctx, rhs)
+      pur_place_write(ctx, lhs)
+    }
+    SGuard(c, els, _) => {
+      pur_expr(ctx, c)
+      pur_block(ctx, els)
+      pur_bind_cond(ctx, c)
+    }
+    SWhile(c, body, _) => {
+      pur_push(ctx)
+      pur_expr(ctx, c)
+      pur_bind_cond(ctx, c)
+      pur_stmts(ctx, body)
+      pur_pop(ctx)
+    }
+    SFor(i, c, st, body, _) => {
+      pur_push(ctx)
+      pur_stmt(ctx, i)
+      pur_expr(ctx, c)
+      pur_block(ctx, body)
+      pur_stmt(ctx, st)
+      pur_pop(ctx)
+    }
+    SForRange(v, a, b, _, body, _) => {
+      pur_expr(ctx, a)
+      pur_expr(ctx, b)
+      pur_push(ctx)
+      pur_bind(ctx, v, 1)
+      pur_stmts(ctx, body)
+      pur_pop(ctx)
+    }
+    SForIn(k, v, it, body, _) => {
+      pur_expr(ctx, it)
+      pur_push(ctx)
+      pur_bind(ctx, k, 1)
+      pur_bind(ctx, v, 1)
+      pur_stmts(ctx, body)
+      pur_pop(ctx)
+    }
+    // Leaving the body is local to a function, but not to a dropped expression.
+    SReturn(_, _) | SBreak(_) | SContinue(_) if !ctx.in_fn => ctx.impure = true
+    SReturn(Some(x), _) | SExpr(x, _) => pur_expr(ctx, x)
+    SReturn(None, _) | SBreak(_) | SContinue(_) => ()
+    SBenchLoop(_, _) | SDebugAssert(_, _, _) => ctx.impure = true
+  }
+}
+
+///|
+/// The object a place `a.f` / `a[i]` writes into (`a`), evaluated as a read.
+fn lhs_base(lhs : Expr) -> Expr {
+  match lhs {
+    EField(o, _, _) | EIndex(o, _, _) => o
+    _ => lhs
+  }
+}
+
+///|
+/// `L_UNUSED_RESULT`: `e` is dropped at a statement position of a body whose
+/// enclosing scopes are `scopes`; true when evaluating it has no observable
+/// effect (and no explicit trap such as `/`, `%`, `[i]`, `slice`), so the
+/// statement is dead.
+pub fn pur_dropped_is_pure(tc : TypeChecker, scopes : Array[Map[String, Int]], e : Expr) -> Bool {
+  let ctx = pur_ctx_new(tc, 0, scopes, false)
+  pur_expr(ctx, e)
+  !ctx.impure
+}
+
+///|
+/// The one predicate `L_UNUSED_RESULT` reports and `L_REDUNDANT_DISCARD`
+/// keeps the explicit discard of: a dropped value of a real type (not `Unit`,
+/// `Never`, an error type or unresolved), not must-check (`Result`,
+/// `Channel::send`: `E_UNHANDLED_RESULT` / `L_IGNORED_MUST_CHECK`), whose
+/// evaluation is observationally pure.
+pub fn lint_is_dead_value(tc : TypeChecker, scopes : Array[Map[String, Int]], e : Expr) -> Bool {
+  match tc_expr_ty_get(tc, expr_span(e)) {
+    Some(TUnit) | Some(TNever) | Some(TError) | Some(TResult(_, _)) | None => false
+    Some(ty) =>
+    !ty_has_unresolved(ty) && !lint_is_must_check_expr(tc, e) && pur_dropped_is_pure(tc, scopes, e)
+  }
+}
+
+///|
+/// `stub` without its `// @pion-pure` header lines: what codegen CAS keys hash
+/// (`drv_stub_hash`), so a body edit that only flips a lint-only purity
+/// summary never invalidates downstream object files. Only the leading
+/// `// @pion-` header block is scanned; the rest is copied as is.
+pub fn stub_codegen_text(stub : String) -> String {
+  if !lex_eq_at(stub, 0, "// @pion-") {
+    return stub
+  }
+  let sb = StringBuilder()
+  let n = stub.length()
+  let mut pos = 0
+  let mut dropped = false
+  while pos < n && lex_eq_at(stub, pos, "// @pion-") {
+    let mut eol = pos
+    while eol < n && stub.code_unit_at(eol) != 10 {
+      eol = eol + 1
+    }
+    let next = if eol < n { eol + 1 } else { n }
+    if lex_eq_at(stub, pos, PURE_MARK) {
+      dropped = true
+    } else {
+      sb.write_string(slice_str(stub, pos, next))
+    }
+    pos = next
+  }
+  if !dropped {
+    return stub
+  }
+  sb.write_string(slice_str(stub, pos, n))
+  sb.to_string()
+}
