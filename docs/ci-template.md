@@ -8,12 +8,56 @@ Every repository that builds or tests with Pion follows a single-job, fast-feedb
 - **Target**: `<= 60 s` wall clock per job, measured from `JOB_START_EPOCH` in step 1 and checked on `if: always()` in the final step (`::warning title=CI duration > 60s::...`).
 - **Cache warming**: every workflow with `pull_request` MUST also trigger on default-branch `push` (e.g. `push: branches: [main]`) so PRs read warm caches instead of cold-bootstrapping on every run.
 - **No job splitting or matrix sharding**: **NEVER** split a slow job into multiple jobs or add `strategy.matrix.shard` / `chunk` / `split` / `part` / `batch` to duck under the 3-minute cap. Splitting jobs saturates runner concurrency and causes long queues. Optimize inside the existing single job instead.
+- **Concurrency**: every workflow triggered by an active `pull_request`/`pull_request_target` or a branch `push` defines a top-level `concurrency:` with a non-empty `group:` and an explicit `cancel-in-progress:`. When `push` covers the default branch, `cancel-in-progress` must never cancel default-branch runs: use `${{ github.ref != 'refs/heads/main' }}` (or `false`).
+- **macOS cache keys**: never put `ImageVersion` in a macOS cache key (hosted macOS pools rotate two images, so the key keeps missing); hash `clang --version` + `xcrun --show-sdk-version` instead. On any OS, `${{ env.ImageVersion }}` in a cache key is an empty string unless the workflow/job/step `env:` declares it.
 
 Validate any repository's workflows locally or in CI with:
 
 ```sh
 sh scripts/check-ci-policy.sh
 sh scripts/check-ci-policy.sh --self-test
+```
+
+Non-Pion org repositories keep every org-wide hard rule but may relax the Pion profile with `--max-timeout 5 --no-require-timing`; `--forbid-pr-cache-save` additionally rejects `actions/cache` / `actions/cache/save` of heavy build caches (`pion-cas`, `.cache/pion`, `PION_CACHE_DIR`, `target`, `ms-playwright`, `mbc-store`) that are not guarded to the default branch in `pull_request` workflows.
+
+### Org-wide reusable policy gate
+
+Any AFK-surf repository, public or private, can run the same linter without vendoring it:
+
+```yaml
+jobs:
+  ci-policy:
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@main
+    with:
+      # policy-ref: <sha>        # when pinning `@<sha>`, pass the same sha here
+      max-timeout: 5            # Pion repos keep the default 3
+      require-timing: false     # Pion repos keep the default true
+      forbid-pr-cache-save: true
+      # allow-legacy-shards: "ci.yml:e2e=2"
+      # allow-notarize-timeouts: "release.yml:macos-release"
+```
+
+### Org-wide `setup-pion` cache action
+
+`AFK-surf/pion/.github/actions/setup-pion` (Python 3 stdlib only) restores and saves the Pion CAS and git dependency caches. Keys come from `pionc cache key --json` (toolchain identity, `cc --version` + macOS `xcrun --show-sdk-version`, never `ImageVersion`, and the `pion.lock` files); an older `pionc`, `pion-id:` or `cc: none` uses an equivalent built-in implementation. The CAS is saved at most once per lock state per UTC day (`<key>-<YYYY-MM-DD>`) and restored by the same-locks prefix first, then by the toolchain prefix; the git cache is keyed by the lock files alone. Packing delegates to `pionc cache pack-ci --json` the same way. `mode: restore` always exports both `PION_CACHE_DIR` and an explicit `PION_GIT_CACHE_DIR` (never derived from `PION_CACHE_DIR`), so a later `PION_CACHE_DIR` override cannot orphan the restored git cache. `mode: save` only saves on the default branch (unless `save-on-pr: true`), only when `JOB_START_EPOCH + job-timeout-s - now >= save-reserve-s` (without `JOB_START_EPOCH`, measured from the restore step), and only on a non-exact hit; before saving it drops transient state (`pins/`, `ssa_tmp/`, `ws_stage/`, `priv_obj/`, `inflight/`, `.pion_ld.*`, `.pion_ws.*`, `*.tmp.*`, git `repos-v2/`/`repos/`/`trash/`; optional `drop-ssa`, `drop-testbin`, `drop-bin` and `max-mb` LRU) while keeping `ssa/` by default (wasm32 units hit on `ssa/<key>.ssa`).
+
+```yaml
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      # ... restore or build the pinned toolchain so `pionc` is on PATH ...
+      - uses: AFK-surf/pion/.github/actions/setup-pion@main
+        with:
+          mode: restore
+          pion-id: ${{ env.PION_REV }}   # optional: skip hashing pionc + libpionrt.a
+          win-unzip-shim: ${{ runner.os == 'Windows' }}
+      - run: pionc test --json
+      - uses: AFK-surf/pion/.github/actions/setup-pion@main
+        with:
+          mode: save
+          job-timeout-s: 180
+          save-reserve-s: 35
+          drop-testbin: true
 ```
 
 ---
@@ -35,7 +79,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   PION_REV: "<pinned-pion-sha-or-tag>"
@@ -348,3 +392,10 @@ sh scripts/check-ci-policy.sh --allow-notarize-timeout release.yml:macos-release
 | Ending a `run:` block with `[ -n "$pid" ] && wait "$pid"` | When the `[ ... ]` condition is false, it is the last command and exits with status `1` | Write `if [ -n "$pid" ]; then wait "$pid"; fi` |
 | `xargs` worker exiting `1` on failure | `xargs` keeps dispatching remaining tasks after a failure | Exit `255` inside the worker to stop `xargs` immediately |
 | Running code generators concurrently with `pionc fmt --check` | Race condition reading/writing the same `.pion` files | Run codegen before `fmt --check`, never in parallel with it |
+| PR or branch-push workflow without top-level `concurrency:` (or without explicit `cancel-in-progress:`) | Superseded runs keep queueing and burning runners | `concurrency: { group: ci-${{ github.ref }}, cancel-in-progress: ${{ github.ref != 'refs/heads/main' }} }` |
+| `cancel-in-progress: true` on a workflow whose `push` covers the default branch | Back-to-back merges cancel each other, so the default branch never finishes saving warm caches | `${{ github.ref != 'refs/heads/main' }}` (or `false`) |
+| `ImageVersion` in a macOS cache key (or exported to `$GITHUB_ENV`/`$GITHUB_OUTPUT` for one) | Hosted macOS pools rotate two images, so the key keeps missing | Hash `clang --version` + `xcrun --show-sdk-version` (what `setup-pion` does) |
+| `${{ env.ImageVersion }}` in a cache key without declaring it in `env:` | The `env` expression context never sees runner OS variables, so it is silently empty | Compute the value in a `run:` step and read it from `steps.<id>.outputs` (not on macOS) |
+| Saving `PION_CACHE_DIR`/`target`/`ms-playwright`/`mbc-store` from `pull_request` runs | PR snapshots evict default-branch caches from the repository quota | Split restore/save and guard the save with `if: github.ref == 'refs/heads/main'` (`--forbid-pr-cache-save`) |
+| Overriding `PION_CACHE_DIR` after restoring a git cache that lives under `$PION_CACHE_DIR/git` | `pionc` looks for git deps under the new `PION_CACHE_DIR`, orphaning the restored cache | Export an explicit `PION_GIT_CACHE_DIR` (`setup-pion` always does) |
+| Deleting `ssa/` from the CAS before saving | `--target wasm32` units hit on `ssa/<key>.ssa`, so every wasm32 build goes cold | Trim only transient dirs (`pins/`, `ssa_tmp/`, `ws_stage/`, `inflight/`, `*.tmp.*`) |

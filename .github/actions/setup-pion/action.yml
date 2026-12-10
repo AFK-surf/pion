@@ -1,0 +1,230 @@
+name: setup-pion
+description: >-
+  Org-wide Pion CI cache wiring: restore/save the Pion CAS and git dependency caches with
+  ImageVersion-free keys (delegating to `pionc cache key` / `pionc cache pack-ci` when available),
+  a decoupled PION_GIT_CACHE_DIR, default-branch + time-budget save guards and an optional
+  fail-closed Windows unzip shim. Python 3 stdlib only.
+
+inputs:
+  mode:
+    description: "`restore` (early in the job, after the toolchain is available) or `save` (late in the job)."
+    required: true
+  pionc:
+    description: "Path to pionc (default: `pionc` on PATH). Used for `pionc cache key|pack-ci` and the built-in pion_id hash."
+    required: false
+    default: ""
+  rt-lib:
+    description: "libpionrt.a hashed into pion_id by the built-in keys (default: $PION_RT_LIB, else next to pionc)."
+    required: false
+    default: ""
+  pion-id:
+    description: "Explicit toolchain identity (e.g. the pinned PION_REV) instead of hashing pionc + libpionrt.a."
+    required: false
+    default: ""
+  slot:
+    description: "Cache slot name separating jobs that build different things (default: the job id)."
+    required: false
+    default: ""
+  prefix:
+    description: "Cache key prefix."
+    required: false
+    default: "pion"
+  locks:
+    description: "Newline/comma-separated globs of lock files hashed into the keys."
+    required: false
+    default: "**/pion.lock"
+  cc:
+    description: "C compiler whose `--version` (+ macOS `xcrun --show-sdk-version`) forms cc_abi. Empty: pionc's own driver resolution ($CC / platform default, MSVC cl.exe); `none` skips it (built-in keys)."
+    required: false
+    default: ""
+  cas-dir:
+    description: "Pion CAS directory (default: $PION_CACHE_DIR, else $RUNNER_TEMP/pion-cas). Exported as PION_CACHE_DIR."
+    required: false
+    default: ""
+  git-dir:
+    description: "Git dependency cache directory (default: $PION_GIT_CACHE_DIR, else $RUNNER_TEMP/pion-git). Always exported as PION_GIT_CACHE_DIR."
+    required: false
+    default: ""
+  win-unzip-shim:
+    description: "On Windows, install a fail-closed Python zipfile `unzip` shim when unzip is missing."
+    required: false
+    default: "false"
+  default-branch:
+    description: "Only runs on refs/heads/<default-branch> save caches (unless save-on-pr)."
+    required: false
+    default: "main"
+  save-on-pr:
+    description: "Also save from non-default refs (pull requests). Off by default to protect default-branch caches."
+    required: false
+    default: "false"
+  job-timeout-s:
+    description: "Job budget in seconds (timeout-minutes x 60) for the save time guard, measured from JOB_START_EPOCH (else from the restore step)."
+    required: false
+    default: "180"
+  save-reserve-s:
+    description: "Skip saving when fewer seconds than this remain (JOB_START_EPOCH + job-timeout-s - now)."
+    required: false
+    default: "35"
+  drop-ssa:
+    description: "Drop the CAS ssa/ bucket before saving (kept by default: wasm32 units hit on ssa/<key>.ssa)."
+    required: false
+    default: "false"
+  drop-testbin:
+    description: "Drop the CAS testbin/ and testmeta/ buckets before saving."
+    required: false
+    default: "false"
+  drop-bin:
+    description: "Drop the CAS bin/ bucket before saving."
+    required: false
+    default: "false"
+  max-mb:
+    description: "If > 0, evict least-recently-modified CAS artefacts until the CAS fits in this many MB."
+    required: false
+    default: "0"
+
+outputs:
+  cas-key:
+    value: ${{ steps.keys.outputs.cas-key || steps.plan.outputs.cas-key }}
+  cas-lock-prefix:
+    description: "Restore prefix for the same toolchain and lock files (any UTC day)."
+    value: ${{ steps.keys.outputs.cas-lock-prefix }}
+  cas-restore-prefix:
+    description: "Restore prefix for the same toolchain (any lock files)."
+    value: ${{ steps.keys.outputs.cas-restore-prefix }}
+  git-key:
+    value: ${{ steps.keys.outputs.git-key || steps.plan.outputs.git-key }}
+  cas-dir:
+    value: ${{ steps.keys.outputs.cas-dir || steps.plan.outputs.cas-dir }}
+  git-dir:
+    value: ${{ steps.keys.outputs.git-dir || steps.plan.outputs.git-dir }}
+  key-source:
+    description: "`pionc` (pionc cache key) or `builtin`."
+    value: ${{ steps.keys.outputs.key-source }}
+  cas-hit:
+    value: ${{ steps.hits.outputs.cas-hit }}
+  git-hit:
+    value: ${{ steps.hits.outputs.git-hit }}
+  save-cas:
+    value: ${{ steps.plan.outputs.save-cas }}
+  save-git:
+    value: ${{ steps.plan.outputs.save-git }}
+  skip-reason:
+    value: ${{ steps.plan.outputs.skip-reason }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check mode
+      shell: bash
+      env:
+        PION_SETUP_IN_MODE: ${{ inputs.mode }}
+      run: |
+        case "$PION_SETUP_IN_MODE" in
+          restore|save) ;;
+          *) echo "::error title=setup-pion::mode must be restore or save (got '$PION_SETUP_IN_MODE')"; exit 1 ;;
+        esac
+
+    - name: Compute Pion cache keys
+      id: keys
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        PION_SETUP_IN_PIONC: ${{ inputs.pionc }}
+        PION_SETUP_IN_RT_LIB: ${{ inputs.rt-lib }}
+        PION_SETUP_IN_PION_ID: ${{ inputs.pion-id }}
+        PION_SETUP_IN_SLOT: ${{ inputs.slot }}
+        PION_SETUP_IN_PREFIX: ${{ inputs.prefix }}
+        PION_SETUP_IN_LOCKS: ${{ inputs.locks }}
+        PION_SETUP_IN_CC: ${{ inputs.cc }}
+        PION_SETUP_IN_CAS_DIR: ${{ inputs.cas-dir }}
+        PION_SETUP_IN_GIT_DIR: ${{ inputs.git-dir }}
+        PION_SETUP_IN_WIN_UNZIP_SHIM: ${{ inputs.win-unzip-shim }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ]; then echo "::error title=setup-pion::python3 not found"; exit 1; fi
+        "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" restore
+
+    - name: Restore Pion git dependency cache
+      id: git-cache
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.keys.outputs.git-dir }}
+        key: ${{ steps.keys.outputs.git-key }}
+        restore-keys: ${{ steps.keys.outputs.git-restore-prefix }}
+
+    - name: Restore Pion CAS
+      id: cas-cache
+      if: inputs.mode == 'restore'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.keys.outputs.cas-dir }}
+        key: ${{ steps.keys.outputs.cas-key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.cas-lock-prefix }}
+          ${{ steps.keys.outputs.cas-restore-prefix }}
+
+    - name: Record cache hits
+      id: hits
+      if: inputs.mode == 'restore'
+      shell: bash
+      env:
+        PION_SETUP_CAS_HIT_RAW: ${{ steps.cas-cache.outputs.cache-hit }}
+        PION_SETUP_GIT_HIT_RAW: ${{ steps.git-cache.outputs.cache-hit }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ]; then echo "::error title=setup-pion::python3 not found"; exit 1; fi
+        "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" record-hits
+
+    - name: Plan and pack Pion cache save
+      id: plan
+      if: inputs.mode == 'save'
+      shell: bash
+      env:
+        PION_SETUP_IN_PIONC: ${{ inputs.pionc }}
+        PION_SETUP_IN_DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        PION_SETUP_IN_SAVE_ON_PR: ${{ inputs.save-on-pr }}
+        PION_SETUP_IN_JOB_TIMEOUT_S: ${{ inputs.job-timeout-s }}
+        PION_SETUP_IN_SAVE_RESERVE_S: ${{ inputs.save-reserve-s }}
+        PION_SETUP_IN_DROP_SSA: ${{ inputs.drop-ssa }}
+        PION_SETUP_IN_DROP_TESTBIN: ${{ inputs.drop-testbin }}
+        PION_SETUP_IN_DROP_BIN: ${{ inputs.drop-bin }}
+        PION_SETUP_IN_MAX_MB: ${{ inputs.max-mb }}
+      run: |
+        PY=""
+        for cand in python3 python; do
+          # Windows runners ship a WindowsApps python3.exe Store stub that `command -v` finds but cannot run.
+          if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+            PY="$cand"; break
+          fi
+        done
+        if [ -z "$PY" ]; then echo "::error title=setup-pion::python3 not found"; exit 1; fi
+        "$PY" "$GITHUB_ACTION_PATH/setup-pion-ci.py" save
+
+    - name: Save Pion git dependency cache
+      if: inputs.mode == 'save' && steps.plan.outputs.save-git == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.plan.outputs.git-dir }}
+        key: ${{ steps.plan.outputs.git-key }}
+
+    - name: Save Pion CAS
+      if: inputs.mode == 'save' && steps.plan.outputs.save-cas == 'true'
+      continue-on-error: true
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: ${{ steps.plan.outputs.cas-dir }}
+        key: ${{ steps.plan.outputs.cas-key }}

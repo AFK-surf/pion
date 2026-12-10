@@ -3,8 +3,14 @@
 # Zero external dependencies (POSIX sh + Python 3 standard library; no PyYAML).
 #
 # Usage:
-#   sh scripts/check-ci-policy.sh [--default-branch <name>] [--allow-legacy-shard <workflow>:<job>=<max_total>]... [--allow-notarize-timeout <workflow>:<job>]... [repo_root]
+#   sh scripts/check-ci-policy.sh [--default-branch <name>] [--allow-legacy-shard <workflow>:<job>=<max_total>]... [--allow-notarize-timeout <workflow>:<job>]...
+#                                 [--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save] [repo_root]
 #   sh scripts/check-ci-policy.sh --self-test
+#
+# Defaults are the Pion profile (`timeout-minutes <= 3`, JOB_START_EPOCH + `CI duration > 60s` timing).
+# Other org repositories keep every org-wide hard rule but may pass `--max-timeout 5 --no-require-timing`.
+# Org-wide rules: [timeout] [no-shard] [cache-warm] [cache-negation] [shell-wait] [concurrency]
+# [concurrency-main] [macos-image-version] [empty-env-image-version]; opt-in: [pr-cache-save].
 set -eu
 
 exec python3 - "$@" <<'PYEOF'
@@ -19,7 +25,7 @@ FORBIDDEN_MATRIX_KEYS = frozenset({"shard", "shards", "chunk", "split", "part", 
 FORBIDDEN_JOB_SUFFIX_RE = re.compile(r"-(?:shard|part|split)-?\d+$", re.IGNORECASE)
 PION_REF_RE = re.compile(r"\b(?:pion|pionc|PION_CACHE_DIR)\b")
 TIMEOUT_EXPR_RE = re.compile(r"^\$\{\{(.*)\}\}$", re.DOTALL)
-TIMEOUT_FALLBACK_3_END_RE = re.compile(r"^(.+?)\s*\|\|\s*3$")
+TIMEOUT_FALLBACK_END_RE = re.compile(r"^(.+?)\s*\|\|\s*([1-9]\d*)$")
 TIMEOUT_COND_AND_N_RE = re.compile(r"^(.+?)\s+&&\s+([1-9]\d*)$")
 SAFE_RELEASE_ATOM_RES = (
     re.compile(r"^startsWith\(\s*github\.ref\s*,\s*['\"]refs/tags/['\"]\s*\)$"),
@@ -936,13 +942,13 @@ def strip_balanced_parens(s: str) -> str:
     return s
 
 
-def is_valid_timeout_expr(tm: str) -> bool:
+def is_valid_timeout_expr(tm: str, max_timeout: int = 3) -> bool:
     m = TIMEOUT_EXPR_RE.match(tm.strip())
     if not m:
         return False
     inner = strip_balanced_parens(m.group(1))
-    fm = TIMEOUT_FALLBACK_3_END_RE.match(inner)
-    if not fm:
+    fm = TIMEOUT_FALLBACK_END_RE.match(inner)
+    if not fm or int(fm.group(2)) > max_timeout:
         return False
     lhs = strip_balanced_parens(fm.group(1))
     bm = TIMEOUT_COND_AND_N_RE.match(lhs)
@@ -977,12 +983,12 @@ def is_release_gated_if(if_val) -> bool:
     return True
 
 
-def is_step_timeout_le_3(st: dict) -> bool:
+def is_step_timeout_le_max(st: dict, max_timeout: int = 3) -> bool:
     tm = st.get("timeout-minutes")
     if tm is None:
         return False
     s = str(tm).strip()
-    return bool(re.fullmatch(r"\d+", s)) and 1 <= int(s) <= 3
+    return bool(re.fullmatch(r"\d+", s)) and 1 <= int(s) <= max_timeout
 
 
 def compute_matrix_total_jobs(matrix: dict):
@@ -1154,11 +1160,238 @@ def parse_on_triggers(on_node, default_branch: str):
     return has_pr, True
 
 
+def is_active_pr_cfg(cfg) -> bool:
+    """A pull_request(_target) trigger is active unless it only fires on `types: [closed]`."""
+    if not isinstance(cfg, dict) or "types" not in cfg:
+        return True
+    types = {t.strip() for t in as_str_list(cfg.get("types"))}
+    return not (types and types <= {"closed"})
+
+
+def needs_concurrency(on_node) -> bool:
+    """True when the workflow fires on an active pull_request/pull_request_target or a
+    non-tag-only push (workflow_call/workflow_dispatch/schedule/tag-only push/closed-only PR are exempt)."""
+    if on_node is None:
+        return False
+    if isinstance(on_node, str):
+        return on_node.strip() in ("pull_request", "pull_request_target", "push")
+    if isinstance(on_node, list):
+        evs = {str(x).strip() for x in on_node if x is not None}
+        return bool(evs & {"pull_request", "pull_request_target", "push"})
+    if not isinstance(on_node, dict):
+        return False
+    for ev in ("pull_request", "pull_request_target"):
+        if ev in on_node and is_active_pr_cfg(on_node[ev]):
+            return True
+    if "push" in on_node:
+        push_cfg = on_node["push"]
+        if not isinstance(push_cfg, dict) or not push_cfg:
+            return True
+        has_branch_filter = "branches" in push_cfg or "branches-ignore" in push_cfg
+        has_tags = "tags" in push_cfg or "tags-ignore" in push_cfg
+        if has_branch_filter or not has_tags:
+            return True
+    return False
+
+
+def has_active_pr(on_node) -> bool:
+    if isinstance(on_node, str):
+        return on_node.strip() in ("pull_request", "pull_request_target")
+    if isinstance(on_node, list):
+        return bool({str(x).strip() for x in on_node if x is not None} & {"pull_request", "pull_request_target"})
+    if isinstance(on_node, dict):
+        return any(ev in on_node and is_active_pr_cfg(on_node[ev]) for ev in ("pull_request", "pull_request_target"))
+    return False
+
+
+def unwrap_expr(val) -> str:
+    s = "" if val is None else str(val).strip()
+    m = TIMEOUT_EXPR_RE.match(s)
+    return strip_balanced_parens(m.group(1)) if m else s
+
+
+def is_safe_main_cancel(val, default_branch: str) -> bool:
+    """`cancel-in-progress` values that never cancel a default-branch push run."""
+    raw = "" if val is None else str(val).strip()
+    if raw.lower() == "false":
+        return True
+    if not TIMEOUT_EXPR_RE.match(raw):
+        return False
+    inner = re.sub(r"\s+", " ", unwrap_expr(raw))
+    q = r"""['"]"""
+    br = re.escape(default_branch)
+    safe = (
+        rf"^github\.ref != {q}refs/heads/{br}{q}$",
+        rf"^{q}refs/heads/{br}{q} != github\.ref$",
+        rf"^github\.ref_name != {q}{br}{q}$",
+        rf"^github\.event_name == {q}pull_request(?:_target)?{q}$",
+        r"^false$",
+    )
+    if any(re.match(rx, inner) for rx in safe):
+        return True
+    # `<cond> && github.ref != 'refs/heads/<default>'` is still false on the default branch.
+    if "||" in inner:
+        return False
+    atoms = [strip_balanced_parens(a) for a in inner.split("&&")]
+    return len(atoms) > 1 and any(re.match(rx, a) for rx in safe[:4] for a in atoms)
+
+
+def flatten_strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, list):
+        for x in node:
+            yield from flatten_strings(x)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield str(k)
+            yield from flatten_strings(v)
+
+
+MATRIX_FIELD_RE = re.compile(r"\bmatrix\.([A-Za-z_][\w-]*)")
+
+
+def job_may_run_on_macos(job: dict) -> bool:
+    runs_on = " ".join(flatten_strings(job.get("runs-on")))
+    if "macos" in runs_on.lower():
+        return True
+    if "${{" not in runs_on:
+        return False
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    fields = set(MATRIX_FIELD_RE.findall(runs_on))
+    exprs = re.findall(r"\$\{\{(.*?)\}\}", runs_on, re.DOTALL)
+    only_matrix = fields and all(
+        re.fullmatch(r"\s*matrix\.[A-Za-z_][\w-]*\s*", e) for e in exprs
+    )
+    if only_matrix and isinstance(matrix, dict):
+        # `runs-on: ${{ matrix.os }}`: only the values of the referenced fields can pick the runner.
+        values = []
+        for f in fields:
+            values.extend(flatten_strings(matrix.get(f)))
+            for inc in matrix.get("include") or []:
+                if isinstance(inc, dict):
+                    values.extend(flatten_strings(inc.get(f)))
+        if isinstance(matrix.get(next(iter(fields))), str) and len(fields) == 1:
+            return True  # `os: ${{ fromJSON(...) }}`: not statically known
+        return any("macos" in v.lower() for v in values)
+    return any("macos" in s.lower() for s in flatten_strings(matrix))
+
+
+IMAGE_VERSION_RE = re.compile(r"\bImageVersion\b")
+ENV_IMAGE_VERSION_RE = re.compile(r"\benv\s*(?:\.\s*ImageVersion\b|\[\s*['\"]ImageVersion['\"]\s*\])")
+HEAVY_CACHE_SUBSTRINGS = ("pion-cas", ".cache/pion", "ms-playwright", "mbc-store", "PION_CACHE_DIR")
+
+
+SHELL_ASSIGN_RE = re.compile(
+    r"""(?:^|[\s;&|(`{])(?:export\s+|local\s+|readonly\s+|declare\s+(?:-\w+\s+)*)?([A-Za-z_]\w*)=("(?:[^"\\]|\\.)*"|'[^']*'|\$\((?:[^()]|\([^()]*\))*\)|[^\s;&|]*)"""
+)
+HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+GITHUB_FILE_RE = re.compile(r"GITHUB_(?:ENV|OUTPUT)")
+
+
+def github_file_writes(code: str):
+    """Yield (text, target) for every shell text that is appended to `$GITHUB_ENV`/`$GITHUB_OUTPUT`:
+    a redirecting line itself, plus the body of a heredoc whose command redirects into one."""
+    lines = code.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        hd = HEREDOC_RE.search(line)
+        target = GITHUB_FILE_RE.search(line)
+        if hd:
+            body = []
+            j = i + 1
+            while j < len(lines) and lines[j].strip() != hd.group(2):
+                body.append(lines[j])
+                j += 1
+            if target:
+                yield "\n".join([line] + body), target.group(0)
+            i = j + 1
+            continue
+        if target:
+            yield line, target.group(0)
+        i += 1
+
+
+def image_version_tainted_vars(code: str):
+    tainted = set()
+    changed = True
+    while changed:
+        changed = False
+        for line in code.splitlines():
+            for m in SHELL_ASSIGN_RE.finditer(line):
+                rhs = m.group(2)
+                if m.group(1) not in tainted and (
+                    IMAGE_VERSION_RE.search(rhs) or any(re.search(rf"\$\{{?{v}\b", rhs) for v in tainted)
+                ):
+                    tainted.add(m.group(1))
+                    changed = True
+    return tainted
+
+
+def writes_image_version(code: str, target_prefix: str = "GITHUB_") -> bool:
+    tainted = image_version_tainted_vars(code)
+    for text, target in github_file_writes(code):
+        if not target.startswith(target_prefix):
+            continue
+        if IMAGE_VERSION_RE.search(text) or any(re.search(rf"\$\{{?{v}\b", text) for v in tainted):
+            return True
+    return False
+
+
+def run_exports_image_version(code: str) -> bool:
+    """True when a shell step writes `ImageVersion` (directly, via a variable assigned from it, or in a
+    heredoc) to `$GITHUB_ENV`/`$GITHUB_OUTPUT`; merely testing whether it is set is fine."""
+    return writes_image_version(code)
+
+
+def run_defines_env_image_version(code: str) -> bool:
+    """True when a step appends an `ImageVersion=...` entry to `$GITHUB_ENV` (so later
+    `${{ env.ImageVersion }}` is defined)."""
+    for text, target in github_file_writes(code):
+        if target == "GITHUB_ENV" and re.search(r"(?:^|[\s\"'])ImageVersion=", text, re.MULTILINE):
+            return True
+    return False
+
+
+def is_heavy_cache_path(path_val) -> bool:
+    for line in str(path_val or "").splitlines():
+        p = line.strip().replace("\\", "/")
+        if not p or p.startswith("!"):
+            continue
+        if any(s in p for s in HEAVY_CACHE_SUBSTRINGS):
+            return True
+        if any(seg == "target" for seg in p.split("/")):
+            return True
+    return False
+
+
+def has_default_branch_guard(if_val, default_branch: str) -> bool:
+    s = re.sub(r"\s+", " ", unwrap_expr(if_val))
+    if not s:
+        return False
+    q = r"""['"]"""
+    br = re.escape(default_branch)
+    guards = (
+        rf"github\.ref == {q}refs/heads/{br}{q}",
+        rf"{q}refs/heads/{br}{q} == github\.ref",
+    )
+    # The guard must be a top-level `&&` conjunct, so `guard || x` cannot bypass it.
+    if "||" in s:
+        return False
+    atoms = [strip_balanced_parens(a) for a in s.split("&&")]
+    return any(re.fullmatch(g, a) for g in guards for a in atoms)
+
+
 def check_workflow_file(
     wf_path: str,
     allow_legacy_shards: dict,
     default_branch: str = "main",
     allow_notarize_timeouts=None,
+    max_timeout: int = 3,
+    require_timing: bool = True,
+    forbid_pr_cache_save: bool = False,
 ):
     if allow_notarize_timeouts is None:
         allow_notarize_timeouts = set()
@@ -1192,6 +1425,36 @@ def check_workflow_file(
             f"triggers on pull_request, so it MUST also trigger on push to default branch "
             f"`{default_branch}` (e.g. `push: branches: [{default_branch}]`) to prevent PR cache starvation"
         )
+
+    # Rule (f): top-level concurrency for PR / branch-push workflows
+    conc = doc.get("concurrency")
+    if needs_concurrency(on_node):
+        if not isinstance(conc, dict):
+            errors.append(
+                f"{wf_name}: [concurrency] workflow triggers on pull_request or branch push, so it MUST "
+                f"define a top-level `concurrency:` mapping with a non-empty `group:` and an explicit "
+                f"`cancel-in-progress:` (e.g. `${{{{ github.ref != 'refs/heads/{default_branch}' }}}}`)"
+            )
+        else:
+            grp = conc.get("group")
+            if grp is None or not str(grp).strip():
+                errors.append(f"{wf_name}: [concurrency] top-level `concurrency.group` must be non-empty")
+            if "cancel-in-progress" not in conc or conc.get("cancel-in-progress") is None:
+                errors.append(
+                    f"{wf_name}: [concurrency] top-level `concurrency` must set `cancel-in-progress:` explicitly"
+                )
+    # Rule (g): never cancel default-branch push runs (that starves the default-branch cache)
+    if push_ok and isinstance(conc, dict) and conc.get("cancel-in-progress") is not None:
+        cip = conc.get("cancel-in-progress")
+        if not is_safe_main_cancel(cip, default_branch):
+            errors.append(
+                f"{wf_name}: [concurrency-main] push covers default branch `{default_branch}` but "
+                f"`cancel-in-progress: {cip}` can cancel default-branch runs (back-to-back merges then never "
+                f"save warm caches); use `${{{{ github.ref != 'refs/heads/{default_branch}' }}}}` or `false`"
+            )
+
+    pr_active = has_active_pr(on_node)
+    wf_env = doc.get("env") if isinstance(doc.get("env"), dict) else {}
 
     for job_id, job in jobs.items():
         loc = f"{wf_name}:{job_id}"
@@ -1259,26 +1522,29 @@ def check_workflow_file(
         tm_raw = job.get("timeout-minutes")
         tm = "" if tm_raw is None else str(tm_raw).strip()
         if not tm:
-            errors.append(f"{loc}: [timeout] missing required `timeout-minutes` (must be <= 3)")
+            errors.append(
+                f"{loc}: [timeout] missing required `timeout-minutes` (must be <= {max_timeout})"
+            )
         elif re.fullmatch(r"-?\d+", tm):
             val = int(tm)
-            if val < 1 or val > 3:
+            if val < 1 or val > max_timeout:
                 errors.append(
-                    f"{loc}: [timeout] `timeout-minutes: {val}` exceeds hard cap of 3 minutes"
+                    f"{loc}: [timeout] `timeout-minutes: {val}` exceeds hard cap of {max_timeout} minutes"
                 )
         elif TIMEOUT_EXPR_RE.match(tm):
             if loc not in allow_notarize_timeouts:
                 errors.append(
                     f"{loc}: [timeout] expression `timeout-minutes: {tm}` requires explicit "
-                    f"`--allow-notarize-timeout {loc}`; all normal jobs must use integer <= 3"
+                    f"`--allow-notarize-timeout {loc}`; all normal jobs must use integer <= {max_timeout}"
                 )
             else:
-                if not is_valid_timeout_expr(tm):
+                if not is_valid_timeout_expr(tm, max_timeout):
                     errors.append(
                         f"{loc}: [timeout] expression `timeout-minutes: {tm}` MUST only use "
-                        f"tag/workflow_dispatch predicates combined with `||`, followed by `&& <N> || 3`"
+                        f"tag/workflow_dispatch predicates combined with `||`, followed by "
+                        f"`&& <N> || <M>` with M <= {max_timeout}"
                     )
-                # Every non-tag/dispatch-gated middle `run:` step MUST explicitly set timeout-minutes <= 3,
+                # Every non-tag/dispatch-gated middle `run:` step MUST explicitly set timeout-minutes <= max,
                 # and at least one middle `run:` step must be tag/dispatch-gated (for external notarization).
                 middle_steps = steps[1:-1] if len(steps) >= 3 else []
                 middle_run_steps = [
@@ -1301,14 +1567,14 @@ def check_workflow_file(
                 if not ungated_runs:
                     errors.append(
                         f"{loc}: [timeout] notarization-allowed job must have at least one "
-                        f"build/test `run:` step with explicit `timeout-minutes: 3`"
+                        f"build/test `run:` step with explicit `timeout-minutes <= {max_timeout}`"
                     )
                 for st_idx, st in ungated_runs:
-                    if not is_step_timeout_le_3(st):
+                    if not is_step_timeout_le_max(st, max_timeout):
                         st_name = st.get("name") or f"step {st_idx}"
                         errors.append(
                             f"{loc}: [timeout] non-release-gated `run:` step `{st_name}` MUST "
-                            f"explicitly set integer `timeout-minutes <= 3`"
+                            f"explicitly set integer `timeout-minutes <= {max_timeout}`"
                         )
                 if not gated_runs:
                     errors.append(
@@ -1317,11 +1583,11 @@ def check_workflow_file(
                     )
         else:
             errors.append(
-                f"{loc}: [timeout] invalid `timeout-minutes: {tm}` (expected integer <= 3)"
+                f"{loc}: [timeout] invalid `timeout-minutes: {tm}` (expected integer <= {max_timeout})"
             )
 
         # Rule (b): JOB_START_EPOCH first step (no skipping `if:`) & if: always() + CI duration > 60s last step
-        if steps:
+        if steps and require_timing:
             first_step = steps[0] if isinstance(steps[0], dict) else {}
             first_if = first_step.get("if")
             if first_if is not None and not is_always_if(first_if):
@@ -1348,12 +1614,61 @@ def check_workflow_file(
                 )
 
         # Rule (e): known pitfalls in steps
+        job_macos = job_may_run_on_macos(job)
+        job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+        env_image_version_set = False  # an earlier step appended ImageVersion=... to $GITHUB_ENV
         for idx, st in enumerate(steps, 1):
             if not isinstance(st, dict):
                 continue
             uses = str(st.get("uses") or "").strip()
+            st_env = st.get("env") if isinstance(st.get("env"), dict) else {}
             if uses.startswith("actions/cache"):
-                w = st.get("with")
+                w = st.get("with") if isinstance(st.get("with"), dict) else {}
+                key_text = "\n".join(
+                    str(w.get(k)) for k in ("key", "restore-keys") if w.get(k) is not None
+                )
+                if job_macos and IMAGE_VERSION_RE.search(key_text):
+                    errors.append(
+                        f"{loc}: [macos-image-version] step {idx} (`{uses}`) puts `ImageVersion` in a macOS "
+                        f"cache key; hosted macOS pools rotate two images so the key keeps missing — hash "
+                        f"`clang --version` + `xcrun --show-sdk-version` instead"
+                    )
+                if (
+                    ENV_IMAGE_VERSION_RE.search(key_text)
+                    and not env_image_version_set
+                    and not any("ImageVersion" in e for e in (wf_env, job_env, st_env))
+                ):
+                    errors.append(
+                        f"{loc}: [empty-env-image-version] step {idx} (`{uses}`) reads `env.ImageVersion` "
+                        f"in its cache key, but the `env` expression context only sees workflow/job/step "
+                        f"`env:` (not runner OS variables), so it silently expands to an empty string"
+                    )
+                is_saver = uses.startswith("actions/cache@") or uses.startswith("actions/cache/save@")
+                if (
+                    forbid_pr_cache_save
+                    and pr_active
+                    and is_saver
+                    and is_heavy_cache_path(w.get("path"))
+                    and not has_default_branch_guard(st.get("if"), default_branch)
+                    and not has_default_branch_guard(job.get("if"), default_branch)
+                ):
+                    errors.append(
+                        f"{loc}: [pr-cache-save] step {idx} (`{uses}`) can save a heavy build cache "
+                        f"from pull_request runs (evicting default-branch caches); split into "
+                        f"`actions/cache/restore` + `actions/cache/save` with "
+                        f"`if: github.ref == 'refs/heads/{default_branch}'`"
+                    )
+            run_text = st.get("run")
+            if isinstance(run_text, str) and run_defines_env_image_version(strip_shell_comments(run_text)):
+                env_image_version_set = True
+            if job_macos and isinstance(run_text, str):
+                if run_exports_image_version(strip_shell_comments(run_text)):
+                    errors.append(
+                        f"{loc}: [macos-image-version] step {idx} exports `ImageVersion` via "
+                        f"`$GITHUB_ENV`/`$GITHUB_OUTPUT` on a macOS job (cache keys built from it keep "
+                        f"missing as hosted images rotate); hash `clang --version` + `xcrun --show-sdk-version`"
+                    )
+            if uses.startswith("actions/cache"):
                 if isinstance(w, dict) and w.get("path") is not None:
                     wpath = str(w["path"])
                     for pline in wpath.splitlines():
@@ -1384,6 +1699,9 @@ def check_repo(
     allow_legacy_shards: dict,
     default_branch=None,
     allow_notarize_timeouts=None,
+    max_timeout: int = 3,
+    require_timing: bool = True,
+    forbid_pr_cache_save: bool = False,
 ):
     wf_dir = os.path.join(repo_root, ".github", "workflows")
     if not os.path.isdir(wf_dir):
@@ -1399,7 +1717,15 @@ def check_repo(
     all_errors = []
     for wf in wf_files:
         all_errors.extend(
-            check_workflow_file(wf, allow_legacy_shards, branch, allow_notarize_timeouts)
+            check_workflow_file(
+                wf,
+                allow_legacy_shards,
+                branch,
+                allow_notarize_timeouts,
+                max_timeout=max_timeout,
+                require_timing=require_timing,
+                forbid_pr_cache_save=forbid_pr_cache_save,
+            )
         )
     return all_errors
 
@@ -1410,6 +1736,10 @@ on:
   push:
     branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   linux:
@@ -1482,6 +1812,10 @@ on:
     - main
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -1503,6 +1837,10 @@ jobs:
 # mentions pion and pionc and PION_CACHE_DIR only in comments
 on:
   pull_request:
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:
@@ -1836,6 +2174,7 @@ jobs:
                 "    branches: [&main-br main]\n"
                 "  pull_request:\n"
                 "    branches: [*main-br]\n"
+                "concurrency: {group: 'ci-${{ github.ref }}', cancel-in-progress: false}\n"
                 "jobs:\n"
                 "  build:\n"
                 "    timeout-minutes: &job-timeout 3\n"
@@ -2034,9 +2373,380 @@ jobs:
                 )
                 return 1
 
+        # 7. Org-wide rules: concurrency, concurrency-main, ImageVersion, CLI profile flags, PR cache save
+        conc_block = (
+            "concurrency:\n  group: ci-${{ github.ref }}\n"
+            "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n"
+        )
+        mac_job = GOOD_SINGLE_JOB.replace("runs-on: ubuntu-latest", "runs-on: macos-15")
+        mac_matrix_job = GOOD_SINGLE_JOB.replace(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest, macos-15]\n",
+        )
+        img_out_step = (
+            "      - name: Cache keys\n"
+            "        id: k\n"
+            "        run: echo \"img=$ImageVersion\" >> \"$GITHUB_OUTPUT\"\n"
+            "      - name: Build and test\n"
+        )
+        org_negatives = [
+            ("conc-missing", "[concurrency]", GOOD_SINGLE_JOB.replace(conc_block, ""), {}),
+            (
+                "conc-pr-only-missing",
+                "[concurrency]",
+                GOOD_SINGLE_JOB.replace("  push:\n    branches: [main]\n", "  push:\n    branches: [main]\n  pull_request_target:\n    types: [opened]\n").replace(conc_block, ""),
+                {},
+            ),
+            (
+                "conc-string-form",
+                "[concurrency]",
+                GOOD_SINGLE_JOB.replace(conc_block, "concurrency: ci-${{ github.ref }}\n"),
+                {},
+            ),
+            (
+                "conc-empty-group",
+                "[concurrency]",
+                GOOD_SINGLE_JOB.replace("  group: ci-${{ github.ref }}\n", "  group: ''\n"),
+                {},
+            ),
+            (
+                "conc-no-cancel",
+                "[concurrency]",
+                GOOD_SINGLE_JOB.replace("  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n", ""),
+                {},
+            ),
+            (
+                "conc-branch-push-only",
+                "[concurrency]",
+                GOOD_SINGLE_JOB.replace("  pull_request:\n", "").replace(conc_block, ""),
+                {},
+            ),
+            (
+                "conc-main-true",
+                "[concurrency-main]",
+                GOOD_SINGLE_JOB.replace("${{ github.ref != 'refs/heads/main' }}", "true"),
+                {},
+            ),
+            (
+                "conc-main-expr-true",
+                "[concurrency-main]",
+                GOOD_SINGLE_JOB.replace("${{ github.ref != 'refs/heads/main' }}", "${{ true }}"),
+                {},
+            ),
+            (
+                "conc-main-wrong-branch",
+                "[concurrency-main]",
+                GOOD_SINGLE_JOB.replace("refs/heads/main' }}", "refs/heads/master' }}"),
+                {},
+            ),
+            (
+                "conc-main-or-bypass",
+                "[concurrency-main]",
+                GOOD_SINGLE_JOB.replace(
+                    "${{ github.ref != 'refs/heads/main' }}",
+                    "${{ github.ref != 'refs/heads/main' || true }}",
+                ),
+                {},
+            ),
+            (
+                "conc-main-and-without-guard",
+                "[concurrency-main]",
+                GOOD_SINGLE_JOB.replace(
+                    "${{ github.ref != 'refs/heads/main' }}",
+                    "${{ github.workflow == 'ci' && github.event_name != 'schedule' }}",
+                ),
+                {},
+            ),
+            (
+                "conc-main-unfiltered-push",
+                "[concurrency-main]",
+                GOOD_SINGLE_JOB.replace("  push:\n    branches: [main]\n", "  push:\n").replace(
+                    "${{ github.ref != 'refs/heads/main' }}", "true"
+                ),
+                {},
+            ),
+            (
+                "mac-key-image-version",
+                "[macos-image-version]",
+                mac_job.replace("key: pion-linux-v1", "key: pion-mac-${{ steps.k.outputs.ImageVersion }}"),
+                {},
+            ),
+            (
+                "mac-restore-keys-image-version",
+                "[macos-image-version]",
+                mac_job.replace(
+                    "key: pion-linux-v1",
+                    "key: pion-mac-v1\n          restore-keys: |\n            pion-mac-${{ steps.k.outputs.image }}-ImageVersion-",
+                ),
+                {},
+            ),
+            (
+                "mac-run-image-version-output",
+                "[macos-image-version]",
+                mac_job.replace("      - name: Build and test\n", img_out_step),
+                {},
+            ),
+            (
+                "mac-matrix-run-image-version-env",
+                "[macos-image-version]",
+                mac_matrix_job.replace(
+                    "      - name: Build and test\n",
+                    img_out_step.replace("$GITHUB_OUTPUT", "$GITHUB_ENV"),
+                ),
+                {},
+            ),
+            (
+                "mac-run-image-version-via-var",
+                "[macos-image-version]",
+                mac_job.replace(
+                    "      - name: Build and test\n",
+                    "      - name: Cache keys\n"
+                    "        run: |\n"
+                    "          img=\"${ImageVersion:-${VERSION_ID:-unknown}}\"\n"
+                    "          key=\"mac-$img\"\n"
+                    "          echo \"image_ver=${key}\" >> \"$GITHUB_OUTPUT\"\n"
+                    "      - name: Build and test\n",
+                ),
+                {},
+            ),
+            (
+                "empty-env-image-version-linux",
+                "[empty-env-image-version]",
+                GOOD_SINGLE_JOB.replace("key: pion-linux-v1", "key: pion-linux-${{ env.ImageVersion }}"),
+                {},
+            ),
+            (
+                "empty-env-image-version-index",
+                "[empty-env-image-version]",
+                GOOD_SINGLE_JOB.replace("key: pion-linux-v1", "key: pion-linux-${{ env['ImageVersion'] }}"),
+                {},
+            ),
+            (
+                "max-timeout-5-rejects-6",
+                "[timeout]",
+                GOOD_SINGLE_JOB.replace("timeout-minutes: 3", "timeout-minutes: 6"),
+                {"max_timeout": 5},
+            ),
+            (
+                "pr-cache-save-combined",
+                "[pr-cache-save]",
+                GOOD_SINGLE_JOB.replace("uses: actions/cache/restore@v4", "uses: actions/cache@v4"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-unguarded",
+                "[pr-cache-save]",
+                GOOD_SINGLE_JOB.replace("uses: actions/cache/restore@v4", "uses: actions/cache/save@v4"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-or-guard",
+                "[pr-cache-save]",
+                GOOD_SINGLE_JOB.replace(
+                    "      - uses: actions/cache/restore@v4\n",
+                    "      - uses: actions/cache/save@v4\n        if: github.ref == 'refs/heads/main' || always()\n",
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-event-name-guard",
+                "[pr-cache-save]",
+                GOOD_SINGLE_JOB.replace(
+                    "      - uses: actions/cache/restore@v4\n",
+                    "      - uses: actions/cache/save@v4\n        if: github.event_name != 'pull_request'\n",
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-push-guard",
+                "[pr-cache-save]",
+                GOOD_SINGLE_JOB.replace(
+                    "      - uses: actions/cache/restore@v4\n",
+                    "      - uses: actions/cache/save@v4\n        if: github.event_name == 'push'\n",
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "mac-run-image-version-inline-assign",
+                "[macos-image-version]",
+                mac_job.replace(
+                    "      - name: Build and test\n",
+                    "      - name: Cache keys\n"
+                    "        run: |\n"
+                    "          if [ -n \"${ImageVersion:-}\" ]; then img=\"$ImageVersion\"; else img=own; fi\n"
+                    "          echo \"img=$img\" >> \"$GITHUB_OUTPUT\"\n"
+                    "      - name: Build and test\n",
+                ),
+                {},
+            ),
+            (
+                "mac-run-image-version-heredoc",
+                "[macos-image-version]",
+                mac_job.replace(
+                    "      - name: Build and test\n",
+                    "      - name: Cache keys\n"
+                    "        run: |\n"
+                    "          cat <<EOF >> \"$GITHUB_OUTPUT\"\n"
+                    "          img=$ImageVersion\n"
+                    "          EOF\n"
+                    "      - name: Build and test\n",
+                ),
+                {},
+            ),
+            (
+                "notary-fallback-above-max",
+                "[timeout]",
+                GOOD_NOTARY_AND_REUSABLE.replace("&& 15 || 3", "&& 15 || 6"),
+                {"allow_notarize_timeouts": {"bad-notary-fallback-above-max.yml:macos-release"}, "max_timeout": 5},
+            ),
+            (
+                "pr-cache-save-rust-target",
+                "[pr-cache-save]",
+                GOOD_SINGLE_JOB.replace("uses: actions/cache/restore@v4", "uses: actions/cache@v4").replace(
+                    "            ~/.cache/pion/cas\n            out/pionc\n", "            ~/.cargo/registry\n            target\n"
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-playwright",
+                "[pr-cache-save]",
+                GOOD_SINGLE_JOB.replace("uses: actions/cache/restore@v4", "uses: actions/cache/save@v4").replace(
+                    "            ~/.cache/pion/cas\n", "            ~/.cache/ms-playwright\n"
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+        ]
+        for case_name, expected_tag, body, kw in org_negatives:
+            p = os.path.join(wf_dir, f"bad-{case_name}.yml")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+            errs = check_workflow_file(p, {}, **kw)
+            if not any(expected_tag in e for e in errs):
+                print(
+                    f"SELF-TEST FAIL (org case {case_name}: expected {expected_tag}, got {errs})",
+                    file=sys.stderr,
+                )
+                return 1
+
+        no_timing_job = GOOD_SINGLE_JOB.replace("JOB_START_EPOCH", "START_TS").replace(
+            "        if: always()\n", ""
+        ).replace("CI duration > 60s", "slow")
+        org_positives = [
+            ("tag-only-push-no-conc", GOOD_NOTARY_AND_REUSABLE.replace("  call-shared:\n    uses: ./.github/workflows/shared.yml\n\n", "").replace(
+                "    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && 15 || 3 }}\n",
+                "    timeout-minutes: 3\n",
+            ), {}),
+            ("pr-closed-only-no-conc", GOOD_NON_PION_WITH_COMMENT.replace(
+                "  pull_request:\n", "  pull_request:\n    types: [closed]\n"
+            ).replace("concurrency:\n  group: docs-${{ github.ref }}\n  cancel-in-progress: true\n\n", ""), {}),
+            ("workflow-call-no-conc", GOOD_SAME_INDENT_SEQ.replace(
+                "on:\n  push:\n    branches:\n    - main\n  pull_request:\n",
+                "on:\n  workflow_call:\n  workflow_dispatch:\n  schedule:\n    - cron: '0 0 * * *'\n",
+            ).replace(conc_block + "\n", ""), {}),
+            ("pr-only-cancel-true", GOOD_NON_PION_WITH_COMMENT, {}),
+            ("main-cancel-false", GOOD_SINGLE_JOB.replace("${{ github.ref != 'refs/heads/main' }}", "false"), {}),
+            ("main-cancel-pr-only", GOOD_SINGLE_JOB.replace(
+                "${{ github.ref != 'refs/heads/main' }}", "${{ github.event_name == 'pull_request' }}"
+            ), {}),
+            ("main-cancel-and-guard", GOOD_SINGLE_JOB.replace(
+                "${{ github.ref != 'refs/heads/main' }}",
+                "${{ github.workflow == 'ci' && github.ref != 'refs/heads/main' }}",
+            ), {}),
+            ("main-cancel-ref-name", GOOD_SINGLE_JOB.replace(
+                "${{ github.ref != 'refs/heads/main' }}", "${{ github.ref_name != \"main\" }}"
+            ), {}),
+            ("mac-image-version-presence-only", mac_job.replace(
+                "      - name: Build and test\n",
+                "      - name: Cache keys\n"
+                "        run: |\n"
+                "          if [ -z \"${ImageVersion:-}\" ]; then img=own; else img=$(clang --version | shasum | cut -c1-12); fi\n"
+                "          echo \"IMG=$img\" >> \"$GITHUB_ENV\"\n"
+                "          echo \"image=${ImageVersion:-own}\"\n"
+                "      - name: Build and test\n",
+            ), {}),
+            ("linux-matrix-target-macos-field", GOOD_SINGLE_JOB.replace(
+                "    runs-on: ubuntu-latest\n",
+                "    runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-latest]\n        target: [linux, macos]\n",
+            ).replace("      - name: Build and test\n", img_out_step), {}),
+            ("env-image-version-from-earlier-step", GOOD_SINGLE_JOB.replace(
+                "      - name: Build and test\n",
+                "      - name: Export image\n"
+                "        run: echo \"ImageVersion=$ImageVersion\" >> \"$GITHUB_ENV\"\n"
+                "      - name: Build and test\n",
+            ).replace(
+                "      - uses: actions/cache/restore@v4\n",
+                "      - name: Export image early\n"
+                "        run: echo \"ImageVersion=${ImageVersion}\" >> \"$GITHUB_ENV\"\n"
+                "      - uses: actions/cache/restore@v4\n",
+            ).replace("key: pion-linux-v1", "key: pion-linux-${{ env.ImageVersion }}"), {}),
+            ("notary-max-timeout-5", GOOD_NOTARY_AND_REUSABLE.replace("&& 15 || 3", "&& 15 || 5").replace(
+                "        timeout-minutes: 3\n        run: pionc test", "        timeout-minutes: 5\n        run: pionc test"
+            ), {"allow_notarize_timeouts": {"good-notary-max-timeout-5.yml:macos-release"}, "max_timeout": 5}),
+            ("linux-run-image-version", GOOD_SINGLE_JOB.replace("      - name: Build and test\n", img_out_step).replace(
+                "key: pion-linux-v1", "key: pion-linux-${{ steps.k.outputs.img }}"
+            ), {}),
+            ("declared-env-image-version", GOOD_SINGLE_JOB.replace(
+                "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    env:\n      ImageVersion: pinned-1\n"
+            ).replace("key: pion-linux-v1", "key: pion-linux-${{ env.ImageVersion }}"), {}),
+            ("max-timeout-5-accepts-5", GOOD_SINGLE_JOB.replace("timeout-minutes: 3", "timeout-minutes: 5"), {"max_timeout": 5}),
+            ("no-require-timing", no_timing_job, {"require_timing": False}),
+            ("pr-cache-save-flag-off", GOOD_SINGLE_JOB.replace("uses: actions/cache/restore@v4", "uses: actions/cache@v4"), {}),
+            ("pr-cache-restore-only", GOOD_SINGLE_JOB, {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-guarded", GOOD_SINGLE_JOB.replace(
+                "      - uses: actions/cache/restore@v4\n",
+                "      - uses: actions/cache/save@v4\n        if: success() && github.ref == 'refs/heads/main'\n",
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-light-path", GOOD_SINGLE_JOB.replace("uses: actions/cache/restore@v4", "uses: actions/cache@v4").replace(
+                "            ~/.cache/pion/cas\n            out/pionc\n", "            ~/.cargo/registry/index\n"
+            ), {"forbid_pr_cache_save": True}),
+        ]
+        for case_name, body, kw in org_positives:
+            p = os.path.join(wf_dir, f"good-{case_name}.yml")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+            errs = check_workflow_file(p, {}, **kw)
+            if errs:
+                print(f"SELF-TEST FAIL (org case good-{case_name} should pass): {errs}", file=sys.stderr)
+                return 1
+        if not any("[timing]" in e for e in check_workflow_file(
+            os.path.join(wf_dir, "good-no-require-timing.yml"), {}
+        )):
+            print("SELF-TEST FAIL (timing must stay required by default)", file=sys.stderr)
+            return 1
+
+        # 8. CLI flag parsing end-to-end through main()
+        cli_repo = os.path.join(tmp, "cli-repo")
+        os.makedirs(os.path.join(cli_repo, ".github", "workflows"))
+        with open(os.path.join(cli_repo, ".github", "workflows", "ci.yml"), "w", encoding="utf-8") as f:
+            f.write(no_timing_job.replace("timeout-minutes: 3", "timeout-minutes: 5"))
+        devnull = open(os.devnull, "w")
+        saved_out, saved_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = devnull, devnull
+        try:
+            cli_checks = [
+                (["--default-branch", "main", cli_repo], 1),
+                (["--default-branch", "main", "--max-timeout", "5", cli_repo], 1),
+                (["--default-branch", "main", "--max-timeout", "5", "--no-require-timing", cli_repo], 0),
+                (["--default-branch", "main", "--max-timeout", "4", "--no-require-timing", cli_repo], 1),
+                (["--default-branch", "main", "--max-timeout", "5", "--no-require-timing", "--forbid-pr-cache-save", cli_repo], 0),
+                (["--max-timeout", "0", cli_repo], 2),
+                (["--max-timeout", "x", cli_repo], 2),
+                (["--max-timeout"], 2),
+            ]
+            cli_results = [(argv, want, main(argv)) for argv, want in cli_checks]
+        finally:
+            sys.stdout, sys.stderr = saved_out, saved_err
+            devnull.close()
+        for argv, want, got in cli_results:
+            if got != want:
+                print(f"SELF-TEST FAIL (main({argv}) returned {got}, want {want})", file=sys.stderr)
+                return 1
+
     print(
         f"PASS: check-ci-policy.sh --self-test "
-        f"({len(positives) + 2} positive + {len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES) + 1 + len(anchor_fail_cases)} negative + branch, legacy-cap & yaml-anchor cases)"
+        f"({len(positives) + 2 + len(org_positives)} positive + "
+        f"{len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES) + 1 + len(anchor_fail_cases) + len(org_negatives)} negative "
+        f"+ {len(cli_results)} CLI + branch, legacy-cap & yaml-anchor cases)"
     )
     return 0
 
@@ -2054,6 +2764,9 @@ def main(argv):
     allow_legacy_shards = {}
     allow_notarize_timeouts = set()
     default_branch = None
+    max_timeout = 3
+    require_timing = True
+    forbid_pr_cache_save = False
     repo_root = "."
     saw_root = False
     i = 0
@@ -2067,6 +2780,22 @@ def main(argv):
                 return 2
             default_branch = argv[i + 1].strip()
             i += 2
+            continue
+        if arg == "--max-timeout":
+            raw = argv[i + 1].strip() if i + 1 < len(argv) else ""
+            if not re.fullmatch(r"[1-9]\d*", raw):
+                print("error: --max-timeout requires a positive integer <N>", file=sys.stderr)
+                return 2
+            max_timeout = int(raw)
+            i += 2
+            continue
+        if arg == "--no-require-timing":
+            require_timing = False
+            i += 1
+            continue
+        if arg == "--forbid-pr-cache-save":
+            forbid_pr_cache_save = True
+            i += 1
             continue
         if arg == "--allow-notarize-timeout":
             if i + 1 >= len(argv) or ":" not in argv[i + 1]:
@@ -2102,7 +2831,8 @@ def main(argv):
                 "Usage: sh scripts/check-ci-policy.sh "
                 "[--default-branch <name>] "
                 "[--allow-legacy-shard <workflow>:<job>=<max_total>]... "
-                "[--allow-notarize-timeout <workflow>:<job>]... [repo_root]\n"
+                "[--allow-notarize-timeout <workflow>:<job>]... "
+                "[--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save] [repo_root]\n"
                 "       sh scripts/check-ci-policy.sh --self-test"
             )
             return 0
@@ -2116,7 +2846,15 @@ def main(argv):
         saw_root = True
         i += 1
 
-    errors = check_repo(repo_root, allow_legacy_shards, default_branch, allow_notarize_timeouts)
+    errors = check_repo(
+        repo_root,
+        allow_legacy_shards,
+        default_branch,
+        allow_notarize_timeouts,
+        max_timeout=max_timeout,
+        require_timing=require_timing,
+        forbid_pr_cache_save=forbid_pr_cache_save,
+    )
     if errors:
         print(f"FAIL: CI policy violations found ({len(errors)}):", file=sys.stderr)
         for e in errors:

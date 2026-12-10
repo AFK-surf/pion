@@ -1,0 +1,120 @@
+name: reusable-ci-policy
+
+# Org-wide CI policy gate. Any AFK-surf repository (public or private) calls it with:
+#
+#   jobs:
+#     ci-policy:
+#       uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@main
+#       with:
+#         max-timeout: 5          # non-Pion repos (e.g. monoid, Cue)
+#         require-timing: false   # keep every org-wide hard rule, drop the Pion timing profile
+#
+# When pinning `@<sha>`, pass the same `policy-ref: <sha>` so the linter matches the workflow.
+# It checks out the caller's .github/workflows plus scripts/check-ci-policy.sh from AFK-surf/pion@policy-ref
+# and runs it against the caller's .github/workflows. Inputs reach the shell only through `env:`.
+
+on:
+  workflow_call:
+    inputs:
+      policy-ref:
+        description: AFK-surf/pion ref providing scripts/check-ci-policy.sh
+        type: string
+        default: main
+      default-branch:
+        description: Caller default branch
+        type: string
+        default: main
+      max-timeout:
+        description: Maximum job timeout-minutes (Pion repos 3; other org repos may use 5)
+        type: number
+        default: 3
+      require-timing:
+        description: Require JOB_START_EPOCH first step and if-always CI duration > 60s last step
+        type: boolean
+        default: true
+      forbid-pr-cache-save:
+        description: Reject unguarded saves of heavy build caches from pull_request workflows
+        type: boolean
+        default: false
+      allow-legacy-shards:
+        description: Whitespace/comma-separated <workflow>:<job>=<max_total> legacy shard allowances
+        type: string
+        default: ''
+      allow-notarize-timeouts:
+        description: Whitespace/comma-separated <workflow>:<job> notarization timeout allowances
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  ci-policy:
+    name: Org CI policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Check out caller repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: caller
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows
+
+      - name: Check out CI policy linter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ inputs.policy-ref }}
+          path: .pion-ci-policy
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/check-ci-policy.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Run check-ci-policy.sh
+        env:
+          IN_DEFAULT_BRANCH: ${{ inputs.default-branch }}
+          IN_MAX_TIMEOUT: ${{ inputs.max-timeout }}
+          IN_REQUIRE_TIMING: ${{ inputs.require-timing }}
+          IN_FORBID_PR_CACHE_SAVE: ${{ inputs.forbid-pr-cache-save }}
+          IN_ALLOW_LEGACY_SHARDS: ${{ inputs.allow-legacy-shards }}
+          IN_ALLOW_NOTARIZE_TIMEOUTS: ${{ inputs.allow-notarize-timeouts }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          def items(name):
+              return [x for x in re.split(r"[\s,]+", os.environ.get(name, "")) if x]
+
+          branch = os.environ.get("IN_DEFAULT_BRANCH", "").strip() or "main"
+          max_timeout = os.environ.get("IN_MAX_TIMEOUT", "").strip()
+          if not re.fullmatch(r"[1-9]\d*", max_timeout):
+              print(f"::error title=ci-policy::max-timeout must be a positive integer, got {max_timeout!r}")
+              sys.exit(2)
+          argv = ["sh", ".pion-ci-policy/scripts/check-ci-policy.sh", "--default-branch", branch, "--max-timeout", max_timeout]
+          if os.environ.get("IN_REQUIRE_TIMING", "true").strip().lower() == "false":
+              argv.append("--no-require-timing")
+          if os.environ.get("IN_FORBID_PR_CACHE_SAVE", "false").strip().lower() == "true":
+              argv.append("--forbid-pr-cache-save")
+          for spec in items("IN_ALLOW_LEGACY_SHARDS"):
+              argv += ["--allow-legacy-shard", spec]
+          for spec in items("IN_ALLOW_NOTARIZE_TIMEOUTS"):
+              argv += ["--allow-notarize-timeout", spec]
+          argv.append("caller")
+          print("+ " + " ".join(argv), flush=True)
+          sys.exit(subprocess.call(argv))
+          PY
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job ci-policy duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ci-policy took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
