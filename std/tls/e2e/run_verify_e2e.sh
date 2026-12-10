@@ -138,22 +138,23 @@ else
   TRUSTED="$TMP/trusted.pem"
 fi
 
+cp "$HERE/loopback.py" loopback.py
 cat > server.py <<'PYEOF'
 # server.py <cert>:<connections>[:<bind address>] ... : one TLS listener per
 # argument, each serving exactly that many connections, then closing. The
 # ports go out on one line (0 when the address cannot be bound, e.g. no IPv6).
-import socket, ssl, sys, threading
+# The default address is loopback.py's: 127.0.0.1, and on Windows also ::1.
+import os, socket, ssl, sys, threading
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loopback import loopback_listener
 specs = []
 for a in sys.argv[1:]:
     name, count, *addr = a.split(":", 2)
     addr = addr[0] if addr else "127.0.0.1"
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(name + ".pem", name + ".key")
-    fam = socket.AF_INET6 if ":" in addr else socket.AF_INET
     try:
-        s = socket.socket(fam, socket.SOCK_STREAM)
-        s.bind((addr, 0))
-        s.listen(8)
+        s = loopback_listener(8, (), addr)
         s.settimeout(20)
     except OSError:
         s = None

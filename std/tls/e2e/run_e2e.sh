@@ -42,8 +42,11 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -keyout "$TMP/key.pem" -out "$TMP/cert.pem" 2>/dev/null
 "$PIONC" build -o "$TMP/tls_e2e" "$HERE"
 
+cp "$HERE/loopback.py" "$TMP/loopback.py"
 cat > "$TMP/server.py" <<'PYEOF'
-import json, socket, ssl, sys, threading, time
+import json, os, socket, ssl, sys, threading, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loopback import loopback_listener
 cert, key, maxver, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
@@ -56,19 +59,16 @@ seen = {"sni": ""}
 def on_sni(sslobj, name, c):
     seen["sni"] = name or ""
 ctx.sni_callback = on_sni
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", 0))
-srv.listen(8)
+# Loopback only; on Windows also ::1, so "localhost" connects at once (loopback.py).
+srv = loopback_listener(8, [(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)])
 # Only a failure path waits this long: a client that died early sends no more
 # connections, and the server must not block the run forever.
 srv.settimeout(60)
-stall_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-stall_srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-stall_srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-stall_srv.bind(("127.0.0.1", 0))
-stall_srv.listen(8)
+stall_srv = loopback_listener(8, [
+    (socket.SOL_SOCKET, socket.SO_REUSEADDR, 1),
+    (socket.SOL_SOCKET, socket.SO_RCVBUF, 4096),
+    (socket.IPPROTO_TCP, socket.TCP_NODELAY, 1),
+])
 stall_srv.settimeout(60)
 stall_workers = []
 def drain_slow(s):

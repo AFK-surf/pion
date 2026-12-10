@@ -1,0 +1,142 @@
+#!/bin/sh
+# Self-test of scripts/bg-tasks.sh (+ bg-lib.sh, scripts/bg-tasks-watchdog.py)
+# on the paths a green CI run never takes: a failing step, a step that hangs
+# while it is being joined (still visible to the watchdog, dumped and killed
+# when the gate is interrupted), and the registry bookkeeping.
+#
+#   sh scripts/test-bg-tasks.sh
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+fail() {
+  echo "FAIL: test-bg-tasks.sh: $*" >&2
+  exit 1
+}
+# wait_for <seconds> <command...>: poll a condition (a bounded wait for an
+# external process, not test synchronisation between our own steps).
+wait_for() {
+  _wf_n=$(($1 * 10))
+  shift
+  while ! "$@"; do
+    _wf_n=$((_wf_n - 1))
+    [ "$_wf_n" -gt 0 ] || return 1
+    sleep 0.1
+  done
+}
+alive() {
+  kill -0 "$1" 2>/dev/null
+}
+not_alive() {
+  ! kill -0 "$1" 2>/dev/null
+}
+
+# The harness every case runs in: the same prelude as scripts/test-windows.sh.
+cat > "$WORK/prelude.sh" <<'EOF'
+now_ms() {
+  python3 -c 'import time; print(int(time.time()*1000))'
+}
+T_GATE_START="$(now_ms)"
+. "$ROOT_DIR/scripts/bg-lib.sh"
+. "$ROOT_DIR/scripts/bg-tasks.sh"
+cleanup() {
+  _ec=$?
+  if [ "$_ec" -ne 0 ]; then
+    dump_active_bg_logs
+  fi
+  # shellcheck disable=SC2046
+  bg_kill $(bg_task_pids)
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+EOF
+
+# 1. Registry bookkeeping, join of one step, join of the rest, unknown id.
+mkdir -p "$WORK/t1"
+cat > "$WORK/t1.sh" <<'EOF'
+set -eu
+. "$WORK/prelude.sh"
+bg_task a "step a" sh -c 'echo A-OUT'
+bg_task b "step b (x)" sh -c 'echo B-OUT'
+bg_task_running a || { echo "a not registered" >&2; exit 1; }
+bg_task_running b || { echo "b not registered" >&2; exit 1; }
+bg_task_running c && { echo "c registered" >&2; exit 1; }
+grep -q "^a	" "$TMP_DIR/bg_tasks.tsv" || { echo "a missing from bg_tasks.tsv" >&2; exit 1; }
+grep -q "^b	.*	step b (x)\$" "$TMP_DIR/bg_tasks.tsv" || { echo "b missing from bg_tasks.tsv" >&2; exit 1; }
+[ "$(bg_task_pids | wc -w | tr -d ' ')" = 2 ] || { echo "expected 2 pids" >&2; exit 1; }
+if (bg_task a "dup" true) 2>/dev/null; then echo "duplicate id accepted" >&2; exit 1; fi
+bg_task_join b
+bg_task_running b && { echo "b still registered after its join" >&2; exit 1; }
+grep -q "^b	" "$TMP_DIR/bg_tasks.tsv" && { echo "b still in bg_tasks.tsv" >&2; exit 1; }
+bg_task_join nope
+bg_task_join_all
+[ -z "$BG_TASKS" ] || { echo "registry not empty after join_all" >&2; exit 1; }
+[ ! -s "$TMP_DIR/bg_tasks.tsv" ] || { echo "bg_tasks.tsv not empty after join_all" >&2; exit 1; }
+seg_mark "t1 done"
+echo T1-END
+EOF
+OUT="$(WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t1" sh "$WORK/t1.sh" 2>&1)" || fail "case 1 failed: $OUT"
+for want in "B-OUT" "A-OUT" "[BG_TIME] step b (x): start=+" "[BG_TIME] step a: start=+" "[SEG] t1 done: +" "T1-END"; do
+  case "$OUT" in *"$want"*) ;; *) fail "case 1 output lacks '$want': $OUT" ;; esac
+done
+echo "[PASS] bg-tasks: registry, join one, join all, unknown id, duplicate id"
+
+# 2. A failing step fails the gate with its label and its log.
+mkdir -p "$WORK/t2"
+cat > "$WORK/t2.sh" <<'EOF'
+set -eu
+. "$WORK/prelude.sh"
+bg_task bad "the failing step" sh -c 'echo BAD-LOG; exit 3'
+bg_task good "a good step" sh -c 'echo GOOD-LOG'
+bg_task_join_all
+echo UNREACHABLE
+EOF
+RC=0
+OUT="$(WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t2" sh "$WORK/t2.sh" 2>&1)" || RC=$?
+[ "$RC" -ne 0 ] || fail "case 2: a failing step did not fail the gate: $OUT"
+case "$OUT" in *UNREACHABLE*) fail "case 2: the gate went on after a failed step" ;; esac
+for want in "BAD-LOG" "FAIL: the failing step" "[BG_TIME] the failing step:"; do
+  case "$OUT" in *"$want"*) ;; *) fail "case 2 output lacks '$want': $OUT" ;; esac
+done
+echo "[PASS] bg-tasks: a failing step fails the gate (rc=$RC) with its label and log"
+
+# 3. A step that hangs while it is joined stays registered: the watchdog dumps
+#    its log, and interrupting the gate dumps it again and kills it.
+mkdir -p "$WORK/t3"
+cat > "$WORK/t3.sh" <<'EOF'
+set -eu
+. "$WORK/prelude.sh"
+bg_task slow "the hanging step" sh -c 'echo $$ > "$1"; echo SLOW-STARTED; exec sleep 120' slow "$TMP_DIR/slow.pid"
+bg_task quick "a quick step" sh -c 'echo QUICK'
+bg_task_join quick
+: > "$TMP_DIR/joining"
+bg_task_join slow
+echo UNREACHABLE
+EOF
+WORK="$WORK" ROOT_DIR="$ROOT_DIR" TMP_DIR="$WORK/t3" sh "$WORK/t3.sh" > "$WORK/t3.out" 2> "$WORK/t3.err" &
+GATE=$!
+has_join_marker() { [ -e "$WORK/t3/joining" ] && [ -s "$WORK/t3/slow.pid" ]; }
+wait_for 30 has_join_marker || { kill "$GATE" 2>/dev/null || true; fail "case 3: the gate never reached its join (stderr: $(cat "$WORK/t3.err"))"; }
+SLOW_PID="$(tr -d '\r\n ' < "$WORK/t3/slow.pid")"
+alive "$SLOW_PID" || fail "case 3: the hanging step is not running"
+grep -q "^slow	.*	the hanging step\$" "$WORK/t3/bg_tasks.tsv" || fail "case 3: the step being joined is missing from bg_tasks.tsv: $(cat "$WORK/t3/bg_tasks.tsv")"
+grep -q "^quick	" "$WORK/t3/bg_tasks.tsv" && fail "case 3: a joined step is still in bg_tasks.tsv"
+WD_DIR="$WORK/t3"
+if command -v cygpath >/dev/null 2>&1; then WD_DIR="$(cygpath -w "$WD_DIR")"; fi
+WD_ERR="$(python3 "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$(($(date +%s) - 1))" "$WD_DIR" 0 2>&1 >/dev/null)"
+case "$WD_ERR" in
+  *"[watchdog tail: the hanging step]"*SLOW-STARTED*) ;;
+  *) fail "case 3: the watchdog did not dump the step being joined: $WD_ERR" ;;
+esac
+case "$WD_ERR" in *"a quick step"*) fail "case 3: the watchdog dumped a joined step" ;; esac
+kill -TERM "$GATE"
+RC=0
+wait "$GATE" || RC=$?
+[ "$RC" -ne 0 ] || fail "case 3: the interrupted gate exited 0"
+grep -q UNREACHABLE "$WORK/t3.out" && fail "case 3: the interrupted join returned"
+grep -q "interrupted tail: the hanging step" "$WORK/t3.err" || fail "case 3: cleanup did not dump the step being joined: $(cat "$WORK/t3.err")"
+wait_for 10 not_alive "$SLOW_PID" || fail "case 3: cleanup left the hanging step running (pid $SLOW_PID)"
+echo "[PASS] bg-tasks: a hanging step stays registered while joined (watchdog dump), is dumped and killed when the gate is interrupted (rc=$RC)"
