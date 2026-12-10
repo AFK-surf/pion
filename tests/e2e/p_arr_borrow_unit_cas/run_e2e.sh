@@ -433,6 +433,112 @@ fn run_elem_ty() -> Int {
   sum * 100 + log.length() * 10 + counts[0]
 }
 
+// Growing / reordering the borrowed array releases no element, so the same-type borrow stays
+// 0-RC across `push` (forced reallocation), `insert`, `swap` and `reverse`; recursion cycles are
+// borrow-safe only when no function on the cycle releases an element (`rg_*` must keep RC, and a
+// result proven under a withdrawn recursion assumption must not be reused: `tg_*`).
+fn grow_reorder(xs : Array[String]) -> Int {
+  let t = xs[0]
+  let mut k = 0
+  while k < 64 {
+    xs.push("grow_" + k.to_string())
+    k = k + 1
+  }
+  xs.insert(0, "front_" + k.to_string())
+  xs.swap(0, 1)
+  xs.reverse()
+  ("<" + t + ">").length() + xs.length()
+}
+
+fn walk_push(src : Array[String], out : Array[String], n : Int) -> Unit {
+  if n > 0 {
+    out.push(src[n % src.length()] + "/" + n.to_string())
+    walk_push(src, out, n - 1)
+  }
+}
+
+fn walk_borrow(xs : Array[String]) -> Int {
+  let t = xs[0]
+  walk_push(xs, xs, 40)
+  ("<" + t + ">").length() + xs.length()
+}
+
+fn rg_m(xs : Array[String], n : Int) -> Int {
+  if n <= 0 { 0 } else { rg_n(xs, n - 1) + 1 }
+}
+
+fn rg_n(xs : Array[String], n : Int) -> Int {
+  if n == 3 {
+    xs.clear()
+    xs.push("refill_" + n.to_string())
+  }
+  if n <= 0 { 1 } else { rg_m(xs, n - 1) + 1 }
+}
+
+fn rg_borrow(xs : Array[String]) -> Int {
+  let t = xs[0]
+  let k = rg_m(xs, 8)
+  ("<" + t + ">").length() + k
+}
+
+fn tg_a(xs : Array[String], n : Int) -> Int {
+  if n <= 0 { return 0 }
+  let k = tg_b(xs, n - 1)
+  tg_kill(xs)
+  k
+}
+
+fn tg_b(xs : Array[String], n : Int) -> Int {
+  let mut s = 0
+  let mut i = 0
+  while i < n {
+    s = s + xs[i % xs.length()].length() * (i + 3) - (s >> 2)
+    i = i + 1
+  }
+  if n <= 0 { s + 1 } else { s + tg_a(xs, n - 1) }
+}
+
+fn tg_kill(xs : Array[String]) -> Unit {
+  let mut j = 0
+  while j < xs.length() {
+    xs[j] = "killed_" + j.to_string()
+    j = j + 1
+  }
+}
+
+fn tg_pair(xs : Array[String]) -> Int {
+  let t = xs[0]
+  let k = tg_a(xs, 4) + ("<" + t + ">").length()
+  let u = xs[1]
+  let m = tg_b(xs, 5)
+  k + ("<" + u + ">").length() + m
+}
+
+fn ge_check(s : String) -> Result[Int, String] {
+  if s.length() > 12 { Err("long:" + s) } else { Ok(s.length()) }
+}
+
+fn ge_pick(xs : Array[String], early : Bool) -> Result[Int, String] {
+  let t = xs[0]
+  xs.push("tail_" + xs.length().to_string())
+  if early {
+    return Err("early:" + t)
+  }
+  let n = ge_check(t + "_suffix")?
+  Ok(n + ("<" + t + ">").length())
+}
+
+fn run_grow_rec() -> Int {
+  let a = grow_reorder(["head_" + (80 + 1).to_string(), "b"])
+  let b = walk_borrow(["root_" + (80 + 2).to_string(), "c"])
+  let c = rg_borrow(["cyc_" + (80 + 3).to_string(), "d"])
+  let d = tg_pair(["tent_" + (80 + 4).to_string(), "tent_" + (80 + 5).to_string(), "e"])
+  let e1 = match ge_pick(["ok_" + (80 + 6).to_string()], false) { Ok(v) => v; Err(m) => m.length() * 1000 }
+  let e2 = match ge_pick(["early_" + (80 + 7).to_string()], true) { Ok(v) => v; Err(m) => m.length() * 1000 }
+  let e3 = match ge_pick(["way_too_long_" + (80 + 8).to_string()], false) { Ok(v) => v; Err(m) => m.length() * 1000 }
+  a + b * 10 + c * 100 + d * 1000 + e1 + e2 + e3
+}
+
 pub fn main(world : World) -> Int {
   let items : Array[Item] = [
     Item::{ x: 5, tag: "a" },
@@ -452,6 +558,7 @@ pub fn main(world : World) -> Int {
   let r7 = run_adv_into()
   let r8 = run_adv_s3w1()
   let r9 = run_elem_ty()
+  let r10 = run_grow_rec()
   io_println(
     world,
     "arr_borrow_ok r1=" + r1.to_string() +
@@ -462,13 +569,14 @@ pub fn main(world : World) -> Int {
       " r6=" + r6.to_string() +
       " r7=" + r7.to_string() +
       " r8=" + r8.to_string() +
-      " r9=" + r9.to_string(),
+      " r9=" + r9.to_string() +
+      " r10=" + r10.to_string(),
   )
   0
 }
 EOF
 
-EXPECTED="arr_borrow_ok r1=12 r2=15 r3=8 r4=10 r5=8 r6=11 r7=14 r8=40 r9=49746"
+EXPECTED="arr_borrow_ok r1=12 r2=15 r3=8 r4=10 r5=8 r6=11 r7=14 r8=40 r9=49746 r10=360205"
 
 DEV_OUT="$(PION_CACHE_DIR="$CAS_DIR/dev" "$PIONC" run "$TMP_DIR/arr_borrow_e2e.pion")"
 echo "p_arr_borrow_unit_cas dev -> $DEV_OUT"
@@ -1107,6 +1215,91 @@ EOF
     echo "FAIL: w3b phase7 unit #into ASan mismatch ($INTO_UNIT)" >&2; exit 1
   }
   echo "inc_cas_reg phase7 (#into xpkg + unit Fusion 3/4/chain ASan/LSan) -> $INTO_XPKG / $INTO_UNIT (PASS)"
+
+  # Phase 8: a recursion assumption withdrawn in unit mode must not leak into the cross-file
+  # `#feff` cache. `first` asks about `cyc_a`: `cyc_b` holds only while `cyc_a` is assumed safe,
+  # `cyc_a` then calls the sibling-file `sib_x` (whose `#feff` walk reaches `cyc_b`) and fails on
+  # `kill`; `uaf_trigger` must still retain `u` across `sib_x` (it frees `b.s` via `kill`).
+  XF_DIR="$TMP_DIR/xfile"
+  mkdir -p "$XF_DIR"
+  cat > "$XF_DIR/a.pion" <<'EOF'
+struct XBox {
+  mut s : String
+}
+
+fn cyc_a(b : XBox, n : Int) -> Int {
+  if n <= 0 { return 0 }
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + b.s.length() * (i + 3) - (acc >> 2)
+    i = i + 1
+  }
+  let k = cyc_b(b, n - 1)
+  let j = sib_x(b, n - 1)
+  kill(b, n)
+  acc + k + j
+}
+
+fn cyc_b(b : XBox, n : Int) -> Int {
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    acc = acc + b.s.length() * (i + 5) - (acc >> 3)
+    i = i + 1
+  }
+  if n <= 0 { acc + 1 } else { acc + cyc_a(b, n - 1) }
+}
+
+fn kill(b : XBox, n : Int) -> Unit {
+  b.s = "killed_" + n.to_string()
+}
+
+fn first(b : XBox) -> Int {
+  let u = b.s
+  let k = cyc_a(b, 3)
+  ("<" + u + ">").length() + k
+}
+
+fn uaf_trigger(b : XBox) -> Int {
+  let u = b.s
+  let k = sib_x(b, 4)
+  ("<" + u + ">").length() + k
+}
+
+pub fn main(world : World) -> Int {
+  let r1 = first(XBox::{ s: "first_" + 41.to_string() })
+  let r2 = uaf_trigger(XBox::{ s: "uaf_" + 42.to_string() })
+  io_println(world, "xfile r1=" + r1.to_string() + " r2=" + r2.to_string())
+  0
+}
+EOF
+  cat > "$XF_DIR/b.pion" <<'EOF'
+fn sib_x(b : XBox, n : Int) -> Int {
+  if n <= 0 { 0 } else { cyc_b(b, n - 1) }
+}
+EOF
+  XF_EXPECTED="xfile r1=236 r2=175"
+  PION_CACHE_DIR="$TMP_DIR/xf_cas/dev" "$PIONC" build -o "$TMP_DIR/xf_dev" "$XF_DIR/a.pion" "$XF_DIR/b.pion"
+  XF_DEV="$("$TMP_DIR/xf_dev")"
+  PION_CACHE_DIR="$TMP_DIR/xf_cas/rel" "$PIONC" build --release -o "$TMP_DIR/xf_rel" "$XF_DIR/a.pion" "$XF_DIR/b.pion"
+  XF_REL="$("$TMP_DIR/xf_rel")"
+  CC="$TMP_DIR/cc_asan.sh" PION_RT_LIB="$TMP_DIR/libpionrt_asan.a" PION_CACHE_DIR="$TMP_DIR/xf_cas/asan" \
+    "$PIONC" build --release -o "$TMP_DIR/xf_asan" "$XF_DIR/a.pion" "$XF_DIR/b.pion"
+  XF_ASAN="$(ASAN_OPTIONS="$ASAN_OPTS" "$TMP_DIR/xf_asan")"
+  for XF_OUT in "$XF_DEV" "$XF_REL" "$XF_ASAN"; do
+    [ "$XF_OUT" = "$XF_EXPECTED" ] || { echo "FAIL: phase8 unit-mode withdrawn assumption ($XF_OUT)" >&2; exit 1; }
+  done
+  if command -v node >/dev/null 2>&1; then
+    for XF_MODE in dev rel; do
+      XF_FLAG=""
+      [ "$XF_MODE" = rel ] && XF_FLAG="--release"
+      PION_CACHE_DIR="$TMP_DIR/xf_cas/w_$XF_MODE" "$PIONC" build $XF_FLAG --target wasm32 -o "$TMP_DIR/xf_$XF_MODE.wasm" "$XF_DIR/a.pion" "$XF_DIR/b.pion"
+      XF_WASM="$(node "$ROOT_DIR/runtime/pion_wasm_rt.mjs" "$TMP_DIR/xf_$XF_MODE.wasm")"
+      [ "$XF_WASM" = "$XF_EXPECTED" ] || { echo "FAIL: phase8 wasm32 $XF_MODE ($XF_WASM)" >&2; exit 1; }
+    done
+  fi
+  echo "inc_cas_reg phase8 (unit-mode withdrawn recursion assumption vs #feff, dev/rel/Wasm32/ASan+LSan) -> $XF_ASAN (PASS)"
 else
   echo "FAIL: cc -fsanitize=address unavailable; ASan verification required" >&2
   exit 1
