@@ -642,9 +642,67 @@ fn tls_write_err(d : Deadline, e : String) -> FetchError {
   }
 }
 
+/// TLS over the connected blocking socket `fd` (`tls_wrap_fd_with`) to `u`,
+/// the handshake bounded by what is left of the connect budget `cd`: past it
+/// the request fails like a slow connect (`ConnectTimeout`, or `Timeout` when
+/// the total timeout was the bound); any other handshake failure is `Tls`.
+/// Neither has a `cause` (a handshake failure is no system error). Closes
+/// `fd` on failure.
+fn tls_over(
+  w : World,
+  fd : Int,
+  u : Url,
+  req : Request,
+  d : Deadline,
+  cd : Deadline,
+  by_total : Bool,
+  what : String,
+) -> Result[Conn, FetchError] {
+  let rem = remaining_ms(cd)
+  if rem == 0 {
+    tcp_close(w, fd)
+    return Err(connect_timed_out(d, by_total, what, req.connect_timeout_ms, "TLS handshake"))
+  }
+  let cfg = tls::TlsConfig::{
+    verify_cert: req.tls.verify_cert,
+    connect_timeout_ms: if rem > 0 { rem } else { 0 },
+    read_timeout_ms: 0,
+    write_timeout_ms: 0,
+    alpn: [],
+  }
+  match tls::tls_wrap_fd_with(w, fd, u.host, u.port, cfg) {
+    Ok(t) => Ok(Conn::{ fd: fd, tls_conn: Some(t), poller: None, rbuf: StringBuilder() })
+    Err(e) => {
+      tcp_close(w, fd)
+      if rem > 0 && e.contains("timed out") {
+        Err(connect_timed_out(d, by_total, what, req.connect_timeout_ms, e))
+      } else {
+        Err(ferr(ErrorKind::Tls, e))
+      }
+    }
+  }
+}
+
 /// Opens a TLS connection directly to `u`, bounded by the connect and total
-/// timeouts.
+/// timeouts: TCP through `std/dial` (so a refused port or an unknown host
+/// carries its `cause`), then the handshake over that socket. Exception: where
+/// the TLS backend connects through the platform itself (Apple
+/// Network.framework, `tls::tls_prefers_native_connect()`), `tls_connect_with`
+/// keeps doing the whole connect: wrapping a socket there means a loopback
+/// relay thread per connection and losing Happy Eyeballs and the system's VPN
+/// / proxy routing; those connect failures have no `cause`.
 fn tls_open(w : World, u : Url, req : Request, d : Deadline) -> Result[Conn, FetchError] {
+  if tls::tls_prefers_native_connect() {
+    return tls_open_native(w, u, req, d)
+  }
+  let (ms, by_total) = connect_budget(d, req.connect_timeout_ms)?
+  let cd = if ms > 0 { deadline_new(ms, d.idle_ms) } else { d }
+  let fd = tcp_open(w, u.host, u.port, d, req.connect_timeout_ms, ErrorKind::Connect)?
+  tls_over(w, fd, u, req, d, cd, by_total, url_host_header(u))
+}
+
+/// Apple: `tls_connect_with` connects and handshakes in Network.framework.
+fn tls_open_native(w : World, u : Url, req : Request, d : Deadline) -> Result[Conn, FetchError] {
   let (ms, by_total) = connect_budget(d, req.connect_timeout_ms)?
   let cfg = tls::TlsConfig::{
     verify_cert: req.tls.verify_cert,
@@ -664,10 +722,11 @@ fn tls_open(w : World, u : Url, req : Request, d : Deadline) -> Result[Conn, Fet
   }
 }
 
-/// `Connect` for the TCP / name-resolution failures every `std/tls` backend
-/// reports (OpenSSL and Schannel `connect to h:p failed: ...`, Android
-/// `cannot connect to` / `cannot resolve`, Apple Network.framework POSIX and
-/// DNS error domains `domain=1` / `domain=2` and the waiting state), else `Tls`.
+/// `Connect` for the TCP / name-resolution failures `tls_connect_with`
+/// reports as text (Apple Network.framework POSIX and DNS error domains
+/// `domain=1` / `domain=2` and the waiting state; the OpenSSL / Schannel /
+/// Android forms are kept for completeness), else `Tls`. Only the Apple
+/// branch (`tls_open_native`) needs it: elsewhere TCP goes through `std/dial`.
 fn tls_connect_error_kind(e : String) -> ErrorKind {
   if e.starts_with("connect to ") ||
   e.starts_with("cannot connect to ") ||
@@ -690,9 +749,9 @@ fn proxy_auth_value(proxy : Url) -> String {
 }
 
 /// Plain connection to the proxy, then `CONNECT host:port` and TLS over the
-/// tunnel (`tls_wrap_fd`). The TCP connect, the `CONNECT` request and the
-/// proxy's answer (interim 1xx skipped) share the connect budget; the TLS
-/// handshake inside the tunnel is not bounded (`tls_wrap_fd` takes no timeout).
+/// tunnel (`tls_wrap_fd_with`). The TCP connect, the `CONNECT` request, the
+/// proxy's answer (interim 1xx skipped) and the TLS handshake inside the
+/// tunnel share the connect budget.
 fn tunnel_open(w : World, u : Url, proxy : Url, req : Request, d : Deadline) -> Result[Conn, FetchError] {
   let cto = req.connect_timeout_ms
   let (ms, by_total) = connect_budget(d, cto)?
@@ -764,13 +823,8 @@ fn tunnel_open(w : World, u : Url, proxy : Url, req : Request, d : Deadline) -> 
     tcp_close(w, fd)
     return Err(ferr(ErrorKind::Io, "cannot make the tunnel socket blocking"))
   }
-  match tls::tls_wrap_fd(w, fd, u.host, req.tls.verify_cert) {
-    Ok(t) => Ok(Conn::{ fd: fd, tls_conn: Some(t), poller: None, rbuf: StringBuilder() })
-    Err(e) => {
-      tcp_close(w, fd)
-      Err(ferr(ErrorKind::Tls, e))
-    }
-  }
+  // The handshake inside the tunnel shares the connect budget.
+  tls_over(w, fd, u, req, d, cd, by_total, "proxy " + shown)
 }
 
 // ---------------------------------------------------------------- responses

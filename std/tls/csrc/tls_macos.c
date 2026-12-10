@@ -1204,10 +1204,17 @@ void *pion_tls_connect(
   return pion_tls_connect_ex(host, port, verify_cert, 0, NULL, out_fd, err_buf, err_cap);
 }
 
-void *pion_tls_wrap_fd(
+/* pion_tls_wrap_fd[_ex]: Network.framework cannot take a socket, so a
+ * relay thread pumps bytes between `fd` and a one-shot loopback listener the
+ * nw_connection connects to. `timeout_ms` bounds the relay accept plus the
+ * handshake. */
+static void *macos_wrap_fd(
     int32_t fd,
     const char *host,
+    int32_t display_port,
     int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
@@ -1274,7 +1281,7 @@ void *pion_tls_wrap_fd(
   relay->started = 1;
 
   PionMacConn *c = macos_client_connect_endpoint(
-      "127.0.0.1", local_port, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
+      "127.0.0.1", local_port, host ? host : "", display_port, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
   if (!c) {
     /* Handshake failed: tear down local relay, do NOT close user_fd! */
     relay->stop = 1;
@@ -1293,6 +1300,31 @@ void *pion_tls_wrap_fd(
   c->owns_user_fd = 1;
   c->relay = relay;
   return c;
+}
+
+void *pion_tls_wrap_fd(
+    int32_t fd,
+    const char *host,
+    int32_t verify_cert,
+    char *err_buf,
+    int32_t err_cap) {
+  return macos_wrap_fd(fd, host, -1, verify_cert, 0, NULL, err_buf, err_cap);
+}
+
+void *pion_tls_wrap_fd_ex(
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap) {
+  return macos_wrap_fd(fd, host, port > 0 ? port : -1, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
+}
+
+int32_t pion_tls_native_connect(void) {
+  return 1;
 }
 
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {

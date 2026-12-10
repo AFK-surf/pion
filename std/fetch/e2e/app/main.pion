@@ -369,6 +369,10 @@ fn serve_silent(w : World, lfd : Int) -> Unit {
         quit = true
         break
       }
+      // A client whose handshake timed out checks its socket still works.
+      if b.contains("PING") {
+        let _ = tcp_write(w, fd, "PONG")
+      }
     }
     tcp_close(w, fd)
     if quit {
@@ -377,8 +381,26 @@ fn serve_silent(w : World, lfd : Int) -> Unit {
   }
 }
 
+/// Answers whatever arrives first (a ClientHello) with a plain HTTP error and
+/// hangs up, until a connection sends `QUIT`.
+fn serve_garbage(w : World, lfd : Int) -> Unit {
+  while true {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 {
+      return
+    }
+    let b = tcp_read(w, fd, 65536)
+    if b.contains("QUIT") {
+      tcp_close(w, fd)
+      return
+    }
+    let _ = tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    tcp_close(w, fd)
+  }
+}
+
 fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String) -> Unit {
-  let l = match tls::tls_listen(w, "127.0.0.1", 0, cert, key) {
+  let l = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
     Ok(l) => l
     Err(e) => {
       io_eprintln(w, "fetch e2e: no TLS server on this platform (" + e + "), HTTPS cases skipped")
@@ -566,7 +588,7 @@ fn redirects(w : World, base : String, base2 : String) -> Unit {
   let _ = fails(get(w, base + "/bad/location"), fetch::ErrorKind::Protocol, "unsupported Location scheme")
 }
 
-fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
+fn timeouts(w : World, base : String, silent_port : Int, garbage_port : Int) -> Unit {
   let r = direct("GET", base + "/stall")
   r.read_timeout_ms = 200
   let t0 = clock_monotonic_us()
@@ -635,18 +657,105 @@ fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
   c.connect_timeout_ms = 300
   let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
   check(ce.contains("300 ms"), ce)
-  // Direct HTTPS connects inside std/tls, which reports text only: no cause.
-  let _ = fails_cause(get(w, "https://127.0.0.1:1/"), fetch::ErrorKind::Connect, None, "HTTPS connection refused")
+  // Direct HTTPS: TCP through std/dial carries the cause, except where the
+  // TLS backend connects natively (Apple), which reports text only.
+  let native = tls::tls_prefers_native_connect()
+  let _ = fails_cause(
+    get(w, "https://127.0.0.1:1/"),
+    fetch::ErrorKind::Connect,
+    if native { None } else { Some(ioerr::ErrorKind::ConnectionRefused) },
+    "HTTPS connection refused",
+  )
   // A host std/tls refuses is an invalid URL, refused before any connection
   // (`127.1` would resolve to 127.0.0.1 but be verified as a DNS name).
   let t0 = clock_monotonic_us()
   let he = fails_cause(get(w, "https://127.1/"), fetch::ErrorKind::InvalidUrl, None, "ambiguous numeric HTTPS host")
   check(he.contains("ambiguous numeric host name `127.1`"), he)
   check((clock_monotonic_us() - t0) / 1000L < 1000L, "refused without connecting")
-  let _ = fails_cause(get(w, "https://no-such-host.invalid/"), fetch::ErrorKind::Connect, None, "HTTPS name not resolved")
+  match get(w, "https://no-such-host.invalid/") {
+    Ok(_) => check(false, "HTTPS unresolvable host resolved")
+    Err(e) => {
+      check(e.kind == fetch::ErrorKind::Connect, "HTTPS unresolvable: " + e.to_string())
+      let ck = fetch::cause_kind(e)
+      check(
+        if native { ck is None } else { ck == Some(ioerr::ErrorKind::HostNotFound) || ck == Some(ioerr::ErrorKind::HostLookupTemporary) },
+        "HTTPS unresolvable cause: " + e.to_string(),
+      )
+    }
+  }
+  // A TLS handshake past the connect budget has no cause.
+  let c3 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+  c3.connect_timeout_ms = 300
+  let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
+  // A plain HTTP server answering the ClientHello with garbage: Tls, and the
+  // socket is closed every time (no descriptor leak, POSIX).
+  let plain = "https://127.0.0.1:" + garbage_port.to_string() + "/"
+  let fds0 = open_fds(w)
+  let mut k = 0
+  while k < 20 {
+    let _ = fails_cause(fetch::send(w, direct("GET", plain)), fetch::ErrorKind::Tls, None, "HTTPS to a plain HTTP server")
+    k = k + 1
+  }
+  let fds1 = open_fds(w)
+  if fds0 >= 0 {
+    // Other connections may close meanwhile; 20 leaked sockets cannot hide.
+    check(fds1 <= fds0, "no descriptor leaked by failed handshakes: " + fds0.to_string() + " -> " + fds1.to_string())
+  } else {
+    io_eprintln(w, "fetch e2e: descriptor count unavailable here (Windows), leak check SKIPPED")
+  }
+  wrap_with_cases(w, silent_port, garbage_port)
   let c2 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
   c2.timeout_ms = 300
   let _ = fails(fetch::send(w, c2), fetch::ErrorKind::Timeout, "total timeout during handshake")
+}
+
+/// Open descriptors of this process (POSIX `/dev/fd`), `-1` where unknown.
+fn open_fds(w : World) -> Int {
+  if os::is_windows() {
+    return -1
+  }
+  // fs_list_dir is empty for a missing directory.
+  let names = fs_list_dir(w, "/dev/fd")
+  if names.length() == 0 { -1 } else { names.length() }
+}
+
+/// `tls_wrap_fd_with` directly: a handshake past its deadline, after which the
+/// socket is still the caller's and blocking (it answers PING with PONG on a
+/// blocking read), and a peer answering with garbage.
+fn wrap_with_cases(w : World, silent_port : Int, garbage_port : Int) -> Unit {
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 300, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
+  let fd = match dial::tcp_connect_timeout(w, "127.0.0.1", silent_port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial silent: " + e.message)
+  }
+  let t0 = clock_monotonic_us()
+  match tls::tls_wrap_fd_with(w, fd, "localhost", silent_port, cfg) {
+    Ok(_) => check(false, "handshake with a silent peer succeeded")
+    Err(e) => check(e.contains("timed out"), "wrap timeout: " + e)
+  }
+  let dt = (clock_monotonic_us() - t0) / 1000L
+  check(dt >= 250L && dt < 5000L, "wrap handshake timeout took " + dt.to_string() + " ms")
+  check(tcp_write(w, fd, "PING") == 4, "write after a failed handshake")
+  let mut got = ""
+  while !got.contains("PONG") {
+    let r = tcp_read(w, fd, 64)
+    if r.length() == 0 {
+      break
+    }
+    got = got + r
+  }
+  check(got.contains("PONG"), "the socket is blocking again after the failed handshake: '" + got + "'")
+  tcp_close(w, fd)
+  let port = garbage_port
+  let fd2 = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial plain: " + e.message)
+  }
+  match tls::tls_wrap_fd_with(w, fd2, "localhost", port, cfg) {
+    Ok(_) => check(false, "handshake with a plain HTTP server succeeded")
+    Err(e) => check(!e.contains("timed out"), "garbage is a handshake error, not a timeout: " + e)
+  }
+  tcp_close(w, fd2)
 }
 
 fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : AtomicInt) -> Unit {
@@ -864,6 +973,32 @@ fn https_cases(w : World, tls_port : Int, dir : String) -> Unit {
   if !os::is_windows() {
     check(fetch::text(ok(fetch::send(w, nv), "verify off")).starts_with("hello-tls"), "verify_cert = false")
   }
+  // tls_wrap_fd_with offers ALPN and verifies like tls_connect_with.
+  let fd = match dial::tcp_connect_timeout(w, "localhost", tls_port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial tls: " + e.message)
+  }
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 5000, read_timeout_ms: 5000, write_timeout_ms: 0, alpn: ["http/1.1"] }
+  match tls::tls_wrap_fd_with(w, fd, "localhost", tls_port, cfg) {
+    Ok(t) => {
+      check(tls::tls_alpn(t) == "http/1.1", "ALPN over tls_wrap_fd_with: '" + tls::tls_alpn(t) + "'")
+      let _ = tls::tls_write(w, t, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      let mut body = ""
+      while true {
+        let r = tls::tls_read(w, t, 4096)
+        if r.length() == 0 {
+          break
+        }
+        body = body + r
+      }
+      check(body.contains("hello-tls"), "request over tls_wrap_fd_with: " + body)
+      tls::tls_close(w, t)
+    }
+    Err(e) => {
+      tcp_close(w, fd)
+      check(false, "tls_wrap_fd_with: " + e)
+    }
+  }
 }
 
 fn quit_plain(w : World, port : Int) -> Unit {
@@ -934,7 +1069,9 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let l2 = tcp_listen(w, "127.0.0.1", 0)
   let lp = tcp_listen(w, "127.0.0.1", 0)
   let ls = tcp_listen(w, "127.0.0.1", 0)
-  check(l1 >= 0 && l2 >= 0 && lp >= 0 && ls >= 0, "listen")
+  let lg = tcp_listen(w, "127.0.0.1", 0)
+  check(l1 >= 0 && l2 >= 0 && lp >= 0 && ls >= 0 && lg >= 0, "listen")
+  let pg = tcp_local_port(w, lg)
   let p1 = tcp_local_port(w, l1)
   let p2 = tcp_local_port(w, l2)
   let pp = tcp_local_port(w, lp)
@@ -955,6 +1092,9 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
       serve_silent(w, ls)
     })
     spawn(s, fn() -> Unit {
+      serve_garbage(w, lg)
+    })
+    spawn(s, fn() -> Unit {
       serve_tls(w, cert, key, tls_ready, piece)
     })
     let tls_port = match tls_ready.recv() {
@@ -965,7 +1105,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     let base2 = "http://127.0.0.1:" + p2.to_string()
     bodies_and_headers(w, base)
     redirects(w, base, base2)
-    timeouts(w, base, ps)
+    timeouts(w, base, ps, pg)
     proxies(w, base, pp, tls_port, hits)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
@@ -984,11 +1124,17 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
       let _ = tcp_write(w, sfd, "QUIT")
       tcp_close(w, sfd)
     }
+    let gfd = tcp_connect(w, "127.0.0.1", pg)
+    if gfd >= 0 {
+      let _ = tcp_write(w, gfd, "QUIT")
+      tcp_close(w, gfd)
+    }
   })
   tcp_close(w, l1)
   tcp_close(w, l2)
   tcp_close(w, lp)
   tcp_close(w, ls)
+  tcp_close(w, lg)
 }
 
 /// Downloads `n` bytes from an in-process server; prints the elapsed time.

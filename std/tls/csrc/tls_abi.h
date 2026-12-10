@@ -34,6 +34,25 @@ void *pion_tls_wrap_fd(
     char *err_buf,
     int32_t err_cap);
 
+/* pion_tls_wrap_fd with a handshake deadline (`timeout_ms` > 0), ALPN and the
+ * peer's port (session cache key, error messages). Same fd ownership as
+ * pion_tls_wrap_fd: owned by the connection on success, left to the caller
+ * (in blocking mode) on failure. */
+void *pion_tls_wrap_fd_ex(
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap);
+
+/* 1 when the backend's own connect (pion_tls_connect_ex) uses the platform's
+ * connection establishment and pion_tls_wrap_fd relays through a loopback
+ * thread (Apple Network.framework); 0 when both run over a plain socket. */
+int32_t pion_tls_native_connect(void);
+
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap);
 int32_t pion_tls_cipher(void *h, char *buf, int32_t cap);
 int32_t pion_tls_peer_sni(void *h, char *buf, int32_t cap);

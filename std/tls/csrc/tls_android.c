@@ -1329,6 +1329,23 @@ void *pion_tls_wrap_fd(
   return android_wrap_fd_port(fd, host, 443, verify_cert, 0, NULL, err_buf, err_cap);
 }
 
+void *pion_tls_wrap_fd_ex(
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap) {
+  int64_t deadline = timeout_ms > 0 ? android_now_ms() + timeout_ms : 0;
+  return android_wrap_fd_port(fd, host, port > 0 ? port : 443, verify_cert, deadline, alpn_csv, err_buf, err_cap);
+}
+
+int32_t pion_tls_native_connect(void) {
+  return 0;
+}
+
 void *pion_tls_connect_ex(
     const char *host,
     int32_t port,

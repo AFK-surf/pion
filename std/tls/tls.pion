@@ -59,6 +59,19 @@ extern "C" fn c_tls_wrap_fd(
   err_buf : Ptr,
   err_cap : Int,
 ) -> Ptr = "pion_tls_wrap_fd"
+extern "C" fn c_tls_wrap_fd_ex(
+  fd : Int,
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  timeout_ms : Int,
+  alpn_csv : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_wrap_fd_ex"
+
+extern "C" fn c_tls_native_connect() -> Int = "pion_tls_native_connect"
+
 extern "C" fn c_tls_protocol(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_protocol"
 extern "C" fn c_tls_cipher(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_cipher"
 extern "C" fn c_tls_alpn(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_alpn"
@@ -670,6 +683,63 @@ pub fn tls_wrap_fd(
     write_timeout_ms: AtomicInt::new(0),
     wake_token: c_tls_wake_token_of(h),
   })
+}
+
+/// `tls_wrap_fd` with a configuration: `cfg.connect_timeout_ms` (`> 0`)
+/// bounds the handshake, `cfg.alpn` is offered, `cfg.verify_cert` as in
+/// `tls_connect_with`, and `cfg.read_timeout_ms` / `write_timeout_ms` are set
+/// once connected. `port` (`<= 0`: unknown) is the peer's port: the session
+/// cache key on Android and part of error messages. Same `fd` ownership as
+/// `tls_wrap_fd`: the connection owns it on `Ok`; on `Err` it stays the
+/// caller's, in blocking mode, and the caller closes it. A handshake past the
+/// deadline is an `Err` containing `timed out`.
+pub fn tls_wrap_fd_with(
+  w : World,
+  fd : Int,
+  host : String,
+  port : Int,
+  cfg : TlsConfig,
+) -> Result[TlsConn, String] {
+  let alpn_csv = encode_alpn_csv(cfg.alpn)?
+  let err_buf = ptr_alloc(512L)
+  ptr_write_i32(err_buf, 0L, 0)
+  let vflag = if cfg.verify_cert { 1 } else { 0 }
+  let alpn_ptr = if alpn_csv.length() > 0 { alpn_csv.as_cstr() } else { ptr_null() }
+  let h = c_tls_wrap_fd_ex(fd, host.as_cstr(), port, vflag, cfg.connect_timeout_ms, alpn_ptr, err_buf, 512)
+  if ptr_is_null(h) {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(err_buf)
+    return Err(if msg.length() > 0 { msg } else { "TLS handshake with " + host + " failed" })
+  }
+  ptr_free(err_buf)
+  let conn = TlsConn::{
+    handle: h,
+    fd: fd,
+    host: host,
+    closed: AtomicInt::new(0),
+    write_timeout_ms: AtomicInt::new(0),
+    wake_token: c_tls_wake_token_of(h),
+  }
+  if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0 {
+    match tls_set_timeout(w, conn, cfg.read_timeout_ms, cfg.write_timeout_ms) {
+      Ok(_) => ()
+      Err(e) => {
+        tls_close(w, conn)
+        return Err(e)
+      }
+    }
+  }
+  Ok(conn)
+}
+
+/// `true` when `tls_connect_with` connects through the platform's own
+/// connection establishment (Apple Network.framework: Happy Eyeballs, VPN and
+/// proxy routing) and `tls_wrap_fd*` relays the socket through a loopback
+/// thread; `false` when both run over a plain socket (OpenSSL, Schannel,
+/// Android `SSLEngine`). Callers that can choose prefer `tls_connect_with`
+/// when this is `true`.
+pub fn tls_prefers_native_connect() -> Bool {
+  c_tls_native_connect() != 0
 }
 
 /// Negotiated protocol, e.g. `TLSv1.3` or `TLSv1.2`.
