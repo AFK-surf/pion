@@ -69,3 +69,163 @@ test "a host that is not UTF-8: Windows refuses it, POSIX asks the resolver" {
     }
   }
 }
+
+// ---- Happy Eyeballs ----------------------------------------------------------
+// Timing bounds: lower bounds are exact (an attempt never starts before the
+// fallback delay, a timeout never fires before the deadline); upper bounds
+// are wide (loaded CI runners) and only separate "about 250 ms" from "about
+// 2 s or more". Tight bounds live in the branch's stress loop only.
+
+extern "C" fn c_test_listen(v6 : Int, port_out : Ptr) -> Int = "pion_dial_test_listen"
+
+extern "C" fn c_test_close(fd : Int) -> Unit = "pion_dial_test_close"
+
+extern "C" fn c_test_connect_spec(spec : Ptr, timeout_ms : Int, err_out : Ptr, started_out : Ptr) -> Int64 = "pion_dial_test_connect_spec"
+
+extern "C" fn c_test_fd_state(fd : Int) -> Int = "pion_dial_test_fd_state"
+
+extern "C" fn c_test_open_fds() -> Int = "pion_dial_test_open_fds"
+
+extern "C" fn c_test_note(line : Ptr) -> Int = "pion_dial_test_note"
+
+fn listen_on(v6 : Bool) -> (Int, Int) {
+  let p = ptr_alloc(4L)
+  let fd = c_test_listen(if v6 { 1 } else { 0 }, p)
+  let port = ptr_read_i32(p, 0L)
+  ptr_free(p)
+  (fd, port)
+}
+
+/// One black-holed attempt, run before a descriptor count is taken: the first
+/// socket, `select` or `poll` of a process may open handles of its own (Winsock
+/// loads its provider lazily) that must not be counted as a leak.
+fn warm_up() -> Unit {
+  let e = ptr_alloc(4L)
+  let st = ptr_alloc(4L)
+  let _ = c_test_connect_spec("bh".as_cstr(), 20, e, st)
+  ptr_free(e)
+  ptr_free(st)
+}
+
+fn elapsed_ms(t0 : Int64) -> Int64 {
+  (clock_monotonic_us() - t0) / 1000L
+}
+
+/// (fd or -1 / -2, first errno, attempts started)
+fn connect_spec(spec : String, timeout_ms : Int) -> (Int64, Int, Int) {
+  let e = ptr_alloc(4L)
+  let st = ptr_alloc(4L)
+  let fd = c_test_connect_spec(spec.as_cstr(), timeout_ms, e, st)
+  let r = (fd, ptr_read_i32(e, 0L), ptr_read_i32(st, 0L))
+  ptr_free(e)
+  ptr_free(st)
+  r
+}
+
+test "localhost reaches an IPv4-only listener without waiting on ::1" {
+  let (l, port) = listen_on(false)
+  debug_assert(l >= 0, "IPv4 listener")
+  let t0 = clock_monotonic_us()
+  match connect_impl("localhost", port, 10000) {
+    Ok(fd) => {
+      let ms = elapsed_ms(t0)
+      debug_assert(ms < 1500L, "IPv4-only localhost took " + ms.to_string() + " ms (Windows used to wait ~2 s on ::1)")
+      debug_assert((c_test_fd_state(fd) & 7) == 7, "winner is blocking, TCP_NODELAY, not inherited: " + c_test_fd_state(fd).to_string())
+      c_test_close(fd)
+    }
+    Err(e) => panic("localhost -> 127.0.0.1: " + e.message)
+  }
+  c_test_close(l)
+}
+
+test "localhost reaches an IPv6-only listener" {
+  let (l, port) = listen_on(true)
+  if l < 0 {
+    let _ = c_test_note("std/dial test: no IPv6 loopback here, IPv6-only listener case SKIPPED".as_cstr())
+    return
+  }
+  let t0 = clock_monotonic_us()
+  match connect_impl("localhost", port, 10000) {
+    Ok(fd) => {
+      let ms = elapsed_ms(t0)
+      debug_assert(ms < 1500L, "IPv6-only localhost took " + ms.to_string() + " ms")
+      c_test_close(fd)
+    }
+    Err(e) => {
+      // A resolver that maps localhost to 127.0.0.1 only cannot reach it.
+      let _ = c_test_note(("std/dial test: localhost has no ::1 here (" + e.message + "), IPv6-only case SKIPPED").as_cstr())
+    }
+  }
+  c_test_close(l)
+}
+
+test "a black-holed first address falls back to the second after the delay" {
+  let (l, port) = listen_on(false)
+  warm_up()
+  let fds0 = c_test_open_fds()
+  let t0 = clock_monotonic_us()
+  let (fd, _, started) = connect_spec("bh,127.0.0.1:" + port.to_string(), 10000)
+  let ms = elapsed_ms(t0)
+  debug_assert(fd >= 0L, "connected through the second address")
+  debug_assert(started == 2, "two attempts started: " + started.to_string())
+  debug_assert(ms >= 240L, "the second attempt waited for the fallback delay: " + ms.to_string() + " ms")
+  debug_assert(ms < 2000L, "and did not wait for the first to fail: " + ms.to_string() + " ms")
+  c_test_close(fd.to_int())
+  if fds0 >= 0 {
+    debug_assert(c_test_open_fds() == fds0, "the black hole's socket was closed")
+  }
+  c_test_close(l)
+}
+
+test "a failed first attempt starts the next at once, and the first error is reported" {
+  let (l, port) = listen_on(false)
+  let t0 = clock_monotonic_us()
+  let (fd, _, started) = connect_spec("127.0.0.1:1,127.0.0.1:" + port.to_string(), 10000)
+  debug_assert(fd >= 0L && started == 2, "refused, then connected")
+  c_test_close(fd.to_int())
+  c_test_close(l)
+  // Every target refused: the first one's error (ECONNREFUSED / WSAECONNREFUSED).
+  let (fd2, err, started2) = connect_spec("127.0.0.1:1,127.0.0.1:2", 10000)
+  debug_assert(fd2 == -1L && started2 == 2, "both refused")
+  match connect_impl("127.0.0.1", 1, 10000) {
+    Ok(_) => panic("port 1 accepted")
+    Err(e) => debug_assert(e.code == err && ioerr::is_kind(e, ioerr::ErrorKind::ConnectionRefused), "same first error: " + err.to_string())
+  }
+  let _ = elapsed_ms(t0)
+}
+
+test "two reachable targets: one winner, the loser closed, no descriptor leaked" {
+  let (l, port) = listen_on(false)
+  warm_up()
+  let fds0 = c_test_open_fds()
+  let mut i = 0
+  while i < 20 {
+    let spec = "127.0.0.1:" + port.to_string() + ",127.0.0.1:" + port.to_string()
+    let (fd, _, _) = connect_spec(spec, 10000)
+    debug_assert(fd >= 0L, "connected")
+    debug_assert((c_test_fd_state(fd.to_int()) & 7) == 7, "winner blocking with options")
+    c_test_close(fd.to_int())
+    i = i + 1
+  }
+  if fds0 >= 0 {
+    debug_assert(c_test_open_fds() == fds0, "descriptors before and after: " + fds0.to_string() + " vs " + c_test_open_fds().to_string())
+  } else {
+    let _ = c_test_note("std/dial test: descriptor count unavailable here, leak check SKIPPED".as_cstr())
+  }
+  c_test_close(l)
+}
+
+test "all black holes: TimedOut at the deadline, never before, every socket closed" {
+  warm_up()
+  let fds0 = c_test_open_fds()
+  let t0 = clock_monotonic_us()
+  let (fd, _, started) = connect_spec("bh,bh,bh", 600)
+  let ms = elapsed_ms(t0)
+  debug_assert(fd == -2L, "timed out")
+  debug_assert(started == 3, "every target tried before the deadline: " + started.to_string())
+  debug_assert(ms >= 600L, "not before the deadline: " + ms.to_string() + " ms")
+  debug_assert(ms < 2600L, "not long after it: " + ms.to_string() + " ms")
+  if fds0 >= 0 {
+    debug_assert(c_test_open_fds() == fds0, "no socket left open")
+  }
+}

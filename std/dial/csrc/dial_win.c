@@ -1,6 +1,11 @@
 /* std/dial Windows glue (MSVC, MinGW-w64 and arm64 Windows; kernel32 +
  * ws2_32 + CRT only): TCP connect with a deadline over every address
- * `GetAddrInfoW` returns (IPv4 and IPv6). Linked only into programs that
+ * `GetAddrInfoW` returns (IPv4 and IPv6), Happy Eyeballs style (RFC 8305):
+ * IPv6 and IPv4 interleaved, the next attempt started 250 ms after the
+ * previous or as soon as one fails, the first to connect wins; single-threaded
+ * over `select` (which reports a refused connect in `exceptfds` on every
+ * Windows version). Windows retries a refused connect for about 2 s, so a
+ * refused `::1` no longer holds up `127.0.0.1`. Linked only into programs that
  * import `dial` (`[link.windows] c_sources`). */
 #ifdef _WIN32
 
@@ -18,6 +23,7 @@
 #include <string.h>
 
 #include "pion_ioerr.h"
+#include "dial_internal.h"
 
 int32_t pion_dial_is_windows(void) {
     return 1;
@@ -33,13 +39,6 @@ static void set_errk(char *rec, int32_t cap, int32_t kind, int64_t code, const c
     vsnprintf(buf, (size_t)(cap - PION_IOERR_HDR), fmt, ap);
     va_end(ap);
 }
-
-/* The error reported when every address failed is the first one (Go's
- * rule): `first_err` keeps it, later failures are ignored. */
-#define NOTE_ERR(e) \
-    do { \
-        if (!first_err) first_err = (e); \
-    } while (0)
 
 /* "<text> (wsaerr=N)" for a Winsock / Win32 error code, as UTF-8. */
 static void win_err_text(DWORD err, char *out, size_t cap) {
@@ -118,135 +117,248 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
         if (res) FreeAddrInfoW(res);
         return -1;
     }
-    ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
-    DWORD first_err = 0;
-    SOCKET fd = INVALID_SOCKET;
-    int timed_out = 0;
-    for (ADDRINFOW *ai = res; ai && fd == INVALID_SOCKET && !timed_out; ai = ai->ai_next) {
-        /* Each address gets an even share of what is left (the last one all
-         * of it): Windows retries a refused connect for about 2 s, so a
-         * refused IPv6 `localhost` must not use up the deadline before
-         * 127.0.0.1 is tried. */
-        ULONGLONG addr_deadline = 0;
-        if (deadline) {
-            ULONGLONG now = GetTickCount64();
-            if (now >= deadline) {
-                timed_out = 1;
-                break;
-            }
-            ULONGLONG left = deadline - now;
-            ULONGLONG addrs = 0;
-            for (ADDRINFOW *r = ai; r; r = r->ai_next) addrs++;
-            ULONGLONG share = left / addrs;
-            addr_deadline = now + share;
-        }
-        SOCKET s = WSASocketW(ai->ai_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
-        if (s == INVALID_SOCKET) {
-            NOTE_ERR((DWORD)WSAGetLastError());
-            continue;
-        }
-        u_long nb = 1;
-        if (ioctlsocket(s, FIONBIO, &nb) != 0) {
-            NOTE_ERR((DWORD)WSAGetLastError());
-            closesocket(s);
-            continue;
-        }
-        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) != 0) {
-            int e = WSAGetLastError();
-            if (e != WSAEWOULDBLOCK) {
-                NOTE_ERR((DWORD)e);
-                closesocket(s);
-                continue;
-            }
-            /* select() reports a failed non-blocking connect in exceptfds on
-             * every Windows version (WSAPoll did not before Windows 10 2004). */
-            int wait_failed = 0;
-            int addr_expired = 0;
-            for (;;) {
-                struct timeval tv;
-                struct timeval *tvp = NULL;
-                if (addr_deadline) {
-                    ULONGLONG now = GetTickCount64();
-                    if (now >= addr_deadline) {
-                        addr_expired = 1;
-                        break;
-                    }
-                    ULONGLONG left = addr_deadline - now;
-                    tv.tv_sec = (long)(left / 1000);
-                    tv.tv_usec = (long)((left % 1000) * 1000);
-                    tvp = &tv;
-                }
-                fd_set wfds, efds;
-                FD_ZERO(&wfds);
-                FD_ZERO(&efds);
-                FD_SET(s, &wfds);
-                FD_SET(s, &efds);
-                int sr = select(0, NULL, &wfds, &efds, tvp);
-                if (sr > 0) break;
-                if (sr == 0) {
-                    addr_expired = 1;
-                    break;
-                }
-                DWORD we = (DWORD)WSAGetLastError();
-                if (we != WSAEINTR) {
-                    NOTE_ERR(we);
-                    wait_failed = 1;
-                    break;
-                }
-            }
-            if (addr_expired) {
-                closesocket(s);
-                if (GetTickCount64() >= deadline) {
-                    timed_out = 1;
-                    break;
-                }
-                NOTE_ERR(WSAETIMEDOUT);
-                continue;
-            }
-            if (wait_failed) {
-                /* The connect is still in progress: never hand it out. */
-                closesocket(s);
-                continue;
-            }
-            int soerr = 0;
-            int sl = (int)sizeof(soerr);
-            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) != 0) soerr = WSAGetLastError();
-            if (soerr != 0) {
-                NOTE_ERR((DWORD)soerr);
-                closesocket(s);
-                continue;
-            }
-            /* Belt and braces: only a socket with a peer counts as connected. */
-            struct sockaddr_storage peer;
-            int pl = (int)sizeof(peer);
-            if (getpeername(s, (struct sockaddr *)&peer, &pl) != 0) {
-                NOTE_ERR((DWORD)WSAGetLastError());
-                closesocket(s);
-                continue;
-            }
-        }
-        nb = 0;
-        if (ioctlsocket(s, FIONBIO, &nb) != 0) {
-            NOTE_ERR((DWORD)WSAGetLastError());
-            closesocket(s);
-            continue;
-        }
-        BOOL one = TRUE;
-        (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
-        fd = s;
+    size_t n = 0;
+    for (ADDRINFOW *ai = res; ai; ai = ai->ai_next) n++;
+    DialTarget *in = (DialTarget *)calloc(n * 2, sizeof(DialTarget));
+    if (!in) {
+        FreeAddrInfoW(res);
+        set_errk(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, ERROR_NOT_ENOUGH_MEMORY, "connect to %s:%d: out of memory",
+                 host, (int)port);
+        return -1;
     }
+    size_t k = 0;
+    for (ADDRINFOW *ai = res; ai; ai = ai->ai_next, k++) {
+        in[k].addr = ai->ai_addr;
+        in[k].addr_len = (int)ai->ai_addrlen;
+        in[k].family = ai->ai_family;
+        in[k].blackhole = 0;
+    }
+    pion_dial_interleave(in, n, in + n);
+    DialResult r;
+    int64_t fd = pion_dial_connect_targets(in + n, n, timeout_ms, &r);
+    free(in);
     FreeAddrInfoW(res);
-    if (fd != INVALID_SOCKET) return (int32_t)fd;
-    if (timed_out) {
+    if (fd >= 0) return (int32_t)fd;
+    if (r.timed_out) {
         set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, WSAETIMEDOUT, "connect to %s:%d timed out after %d ms", host,
                  (int)port, (int)timeout_ms);
         return -2;
     }
     char t[600];
-    if (!first_err) first_err = WSAECONNREFUSED;
+    DWORD first_err = (DWORD)r.err;
     win_err_text(first_err, t, sizeof(t));
     set_errk(err_buf, err_cap, pion_ioerr_kind_from_win32(first_err), (int64_t)first_err, "connect to %s:%d failed: %s",
              host, (int)port, t);
+    return -1;
+}
+
+/* ---- Happy Eyeballs core ------------------------------------------------- */
+
+/* Monotonic microseconds (QueryPerformanceCounter): GetTickCount64 ticks in
+ * 10-16 ms steps, which would let a deadline fire that much early. */
+static int64_t now_us(void) {
+    static LARGE_INTEGER freq;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (int64_t)(c.QuadPart / freq.QuadPart) * 1000000 + (int64_t)(c.QuadPart % freq.QuadPart) * 1000000 / freq.QuadPart;
+}
+
+void pion_dial_interleave(const DialTarget *in, size_t n, DialTarget *out) {
+    size_t o = 0, i6 = 0, i4 = 0;
+    while (o < n) {
+        while (i6 < n && in[i6].family != AF_INET6) i6++;
+        if (i6 < n) out[o++] = in[i6++];
+        if (o >= n) break;
+        while (i4 < n && in[i4].family == AF_INET6) i4++;
+        if (i4 < n) out[o++] = in[i4++];
+    }
+}
+
+static SOCKET new_socket(int family) {
+    return WSASocketW(family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+}
+
+/* 1 connected at once, 0 in progress, -1 failed (`*err`). */
+static int start_attempt(const DialTarget *t, SOCKET *out, DWORD *err) {
+    u_long nb = 1;
+    if (t->blackhole) {
+        /* A listening socket is never writable nor in error: a connect whose
+         * SYN is lost, the same on every platform. */
+        SOCKET s = new_socket(AF_INET);
+        if (s == INVALID_SOCKET) {
+            *err = (DWORD)WSAGetLastError();
+            return -1;
+        }
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 1) != 0 || ioctlsocket(s, FIONBIO, &nb) != 0) {
+            *err = (DWORD)WSAGetLastError();
+            closesocket(s);
+            return -1;
+        }
+        *out = s;
+        return 0;
+    }
+    SOCKET s = new_socket(t->family);
+    if (s == INVALID_SOCKET) {
+        *err = (DWORD)WSAGetLastError();
+        return -1;
+    }
+    if (ioctlsocket(s, FIONBIO, &nb) != 0) {
+        *err = (DWORD)WSAGetLastError();
+        closesocket(s);
+        return -1;
+    }
+    if (connect(s, (const struct sockaddr *)t->addr, t->addr_len) == 0) {
+        *out = s;
+        return 1;
+    }
+    int e = WSAGetLastError();
+    if (e != WSAEWOULDBLOCK) {
+        *err = (DWORD)e;
+        closesocket(s);
+        return -1;
+    }
+    *out = s;
+    return 0;
+}
+
+/* A ready in-progress socket: 1 connected, 0 failed with `*err`. */
+static int attempt_connected(SOCKET s, DWORD *err) {
+    int soerr = 0;
+    int sl = (int)sizeof(soerr);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) != 0) soerr = WSAGetLastError();
+    if (soerr != 0) {
+        *err = (DWORD)soerr;
+        return 0;
+    }
+    struct sockaddr_storage peer;
+    int pl = (int)sizeof(peer);
+    if (getpeername(s, (struct sockaddr *)&peer, &pl) != 0) {
+        *err = (DWORD)WSAGetLastError();
+        return 0;
+    }
+    return 1;
+}
+
+int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout_ms, DialResult *r) {
+    r->timed_out = 0;
+    r->err = 0;
+    r->started = 0;
+    int64_t deadline = timeout_ms > 0 ? now_us() + (int64_t)timeout_ms * 1000 : 0;
+    SOCKET socks[DIAL_MAX_INFLIGHT];
+    size_t idx[DIAL_MAX_INFLIGHT];
+    size_t active = 0, next = 0;
+    DWORD first_err = 0;
+    size_t first_err_idx = (size_t)-1;
+    int64_t next_start = 0;
+    SOCKET winner = INVALID_SOCKET;
+#define NOTE_FAIL(i, e)                                            \
+    do {                                                           \
+        if (first_err_idx == (size_t)-1 || (i) < first_err_idx) { \
+            first_err_idx = (i);                                   \
+            first_err = (e);                                       \
+        }                                                          \
+    } while (0)
+    for (;;) {
+        int64_t now = now_us();
+        if (deadline && now >= deadline) {
+            r->timed_out = 1;
+            break;
+        }
+        while (winner == INVALID_SOCKET && next < n && active < DIAL_MAX_INFLIGHT && (active == 0 || now >= next_start)) {
+            SOCKET s = INVALID_SOCKET;
+            DWORD e = 0;
+            int st = start_attempt(&t[next], &s, &e);
+            r->started++;
+            if (st == 1) {
+                winner = s;
+            } else if (st == 0) {
+                socks[active] = s;
+                idx[active] = next;
+                active++;
+                next_start = now + (int64_t)DIAL_FALLBACK_MS * 1000;
+            } else {
+                NOTE_FAIL(next, e);
+                next_start = now;
+            }
+            next++;
+        }
+        if (winner != INVALID_SOCKET) break;
+        if (active == 0) {
+            if (next >= n) break;
+            continue;
+        }
+        /* Microseconds, so select (which takes them) never returns early. */
+        int64_t wait_us = -1;
+        if (next < n && active < DIAL_MAX_INFLIGHT) wait_us = next_start > now ? next_start - now : 0;
+        if (deadline) {
+            int64_t w = deadline > now ? deadline - now : 0;
+            if (wait_us < 0 || w < wait_us) wait_us = w;
+        }
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        for (size_t k = 0; k < active; k++) {
+            FD_SET(socks[k], &wfds);
+            FD_SET(socks[k], &efds);
+        }
+        struct timeval tv;
+        struct timeval *tvp = NULL;
+        if (wait_us >= 0) {
+            tv.tv_sec = (long)(wait_us / 1000000);
+            tv.tv_usec = (long)(wait_us % 1000000);
+            tvp = &tv;
+        }
+        int sr = select(0, NULL, &wfds, &efds, tvp);
+        if (sr == SOCKET_ERROR) {
+            DWORD e = (DWORD)WSAGetLastError();
+            if (e == WSAEINTR) continue;
+            NOTE_FAIL(idx[0], e);
+            for (size_t k = 0; k < active; k++) closesocket(socks[k]);
+            active = 0;
+            if (next >= n) break;
+            continue;
+        }
+        if (sr == 0) continue;
+        size_t keep = 0;
+        for (size_t k = 0; k < active; k++) {
+            int ready = FD_ISSET(socks[k], &wfds) || FD_ISSET(socks[k], &efds);
+            if (winner == INVALID_SOCKET && ready) {
+                DWORD e = 0;
+                if (attempt_connected(socks[k], &e)) {
+                    winner = socks[k];
+                    continue;
+                }
+                NOTE_FAIL(idx[k], e);
+                closesocket(socks[k]);
+                next_start = now;
+                continue;
+            }
+            socks[keep] = socks[k];
+            idx[keep] = idx[k];
+            keep++;
+        }
+        active = keep;
+        if (winner != INVALID_SOCKET) break;
+    }
+#undef NOTE_FAIL
+    for (size_t k = 0; k < active; k++) closesocket(socks[k]);
+    if (winner != INVALID_SOCKET) {
+        u_long nb = 0;
+        if (ioctlsocket(winner, FIONBIO, &nb) != 0) {
+            r->err = (long)WSAGetLastError();
+            closesocket(winner);
+            return -1;
+        }
+        BOOL one = TRUE;
+        (void)setsockopt(winner, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, (int)sizeof(one));
+        return (int64_t)winner;
+    }
+    r->err = (long)(first_err ? first_err : WSAECONNREFUSED);
     return -1;
 }
 

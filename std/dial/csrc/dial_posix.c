@@ -1,5 +1,8 @@
 /* std/dial POSIX (macOS, iOS, Linux, Android) glue: TCP connect with a
- * deadline over every address `getaddrinfo` returns (IPv4 and IPv6).
+ * deadline over every address `getaddrinfo` returns (IPv4 and IPv6), Happy
+ * Eyeballs style (RFC 8305): IPv6 and IPv4 interleaved, the next attempt
+ * started 250 ms after the previous or as soon as one fails, the first to
+ * connect wins; single-threaded over `poll`.
  * Linked only into programs that import `dial` (`[link.<os>] c_sources`). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -21,11 +24,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "pion_ioerr.h"
+#include "dial_internal.h"
 
 int32_t pion_dial_is_windows(void) {
     return 0;
@@ -42,17 +47,19 @@ static void set_errk(char *rec, int32_t cap, int32_t kind, int64_t code, const c
     va_end(ap);
 }
 
-/* The error reported when every address failed is the first one (Go's
- * rule): `first_err` keeps it, later failures are ignored. */
-#define NOTE_ERR(e) \
-    do { \
-        if (!first_err) first_err = (e); \
-    } while (0)
-
-static int64_t net_now_ms(void) {
+/* Monotonic microseconds: a millisecond clock would let a deadline fire up
+ * to 1 ms early, since the start time is truncated. */
+static int64_t net_now_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+    return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
+}
+
+/* A wait in microseconds as a `poll` timeout, rounded up (never early). */
+static int wait_ms_ceil(int64_t us) {
+    if (us <= 0) return 0;
+    int64_t ms = (us + 999) / 1000;
+    return ms > 0x7fffffff ? 0x7fffffff : (int)ms;
 }
 
 static int net_set_nonblock(int fd, int on) {
@@ -79,10 +86,217 @@ static int net_socket(int family) {
     return fd;
 }
 
+/* Starts a non-blocking connect to `t`: 1 connected at once, 0 in progress,
+ * -1 failed (`*err`). `*fd` is the socket for 1 and 0. */
+static int start_attempt(const DialTarget *t, int *fd, int *err) {
+    int s;
+    if (t->blackhole) {
+        /* A listening socket never becomes writable: a connect that never
+         * completes, the same on every platform. */
+        s = net_socket(AF_INET);
+        if (s < 0) {
+            *err = errno;
+            return -1;
+        }
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 1) != 0 || net_set_nonblock(s, 1) != 0) {
+            *err = errno;
+            close(s);
+            return -1;
+        }
+        *fd = s;
+        return 0;
+    }
+    s = net_socket(t->family);
+    if (s < 0) {
+        *err = errno;
+        return -1;
+    }
+    if (net_set_nonblock(s, 1) != 0) {
+        *err = errno;
+        close(s);
+        return -1;
+    }
+    int rc;
+    do {
+        rc = connect(s, (const struct sockaddr *)t->addr, (socklen_t)t->addr_len);
+    } while (rc != 0 && errno == EINTR);
+    if (rc == 0) {
+        *fd = s;
+        return 1;
+    }
+    if (errno != EINPROGRESS) {
+        *err = errno;
+        close(s);
+        return -1;
+    }
+    *fd = s;
+    return 0;
+}
+
+/* A writable in-progress socket: 1 connected (SO_ERROR clear and a peer),
+ * 0 failed with `*err`. */
+static int attempt_connected(int s, int *err) {
+    int soerr = 0;
+    socklen_t sl = sizeof(soerr);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0) soerr = errno;
+    if (soerr != 0) {
+        *err = soerr;
+        return 0;
+    }
+    struct sockaddr_storage peer;
+    socklen_t pl = sizeof(peer);
+    if (getpeername(s, (struct sockaddr *)&peer, &pl) != 0) {
+        *err = errno == ENOTCONN ? ECONNREFUSED : errno;
+        return 0;
+    }
+    return 1;
+}
+
+/* The winner: blocking again, TCP_NODELAY, SO_NOSIGPIPE where available. */
+static int finish_winner(int s, int *err) {
+    if (net_set_nonblock(s, 0) != 0) {
+        *err = errno;
+        return -1;
+    }
+    int one = 1;
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    return 0;
+}
+
+void pion_dial_interleave(const DialTarget *in, size_t n, DialTarget *out) {
+    size_t o = 0, i6 = 0, i4 = 0;
+    while (o < n) {
+        /* Next IPv6 target, then the next of any other family, in turn. */
+        while (i6 < n && in[i6].family != AF_INET6) i6++;
+        if (i6 < n) out[o++] = in[i6++];
+        if (o >= n) break;
+        while (i4 < n && in[i4].family == AF_INET6) i4++;
+        if (i4 < n) out[o++] = in[i4++];
+    }
+}
+
+int64_t pion_dial_connect_targets(const DialTarget *t, size_t n, int32_t timeout_ms, DialResult *r) {
+    r->timed_out = 0;
+    r->err = 0;
+    r->started = 0;
+    int64_t deadline = timeout_ms > 0 ? net_now_us() + (int64_t)timeout_ms * 1000 : 0;
+    int fds[DIAL_MAX_INFLIGHT];
+    size_t idx[DIAL_MAX_INFLIGHT];
+    size_t active = 0, next = 0;
+    long first_err = 0;
+    size_t first_err_idx = (size_t)-1;
+    int64_t next_start = 0; /* start the first attempt at once */
+    int winner = -1;
+#define NOTE_FAIL(i, e)                                  \
+    do {                                                 \
+        if (first_err_idx == (size_t)-1 || (i) < first_err_idx) { \
+            first_err_idx = (i);                         \
+            first_err = (e);                             \
+        }                                                \
+    } while (0)
+    for (;;) {
+        int64_t now = net_now_us();
+        if (deadline && now >= deadline) {
+            r->timed_out = 1;
+            break;
+        }
+        /* Start attempts: the first at once, then one per fallback delay or
+         * as soon as none is in flight (a failure frees the turn). */
+        while (winner < 0 && next < n && active < DIAL_MAX_INFLIGHT && (active == 0 || now >= next_start)) {
+            int s = -1, e = 0;
+            int st = start_attempt(&t[next], &s, &e);
+            r->started++;
+            if (st == 1) {
+                winner = s;
+            } else if (st == 0) {
+                fds[active] = s;
+                idx[active] = next;
+                active++;
+                next_start = now + (int64_t)DIAL_FALLBACK_MS * 1000;
+            } else {
+                NOTE_FAIL(next, e);
+                next_start = now; /* failed at once: the next may start now */
+            }
+            next++;
+        }
+        if (winner >= 0) break;
+        if (active == 0) {
+            if (next >= n) break; /* every target failed */
+            continue;
+        }
+        int wait_ms = -1;
+        if (next < n && active < DIAL_MAX_INFLIGHT) wait_ms = wait_ms_ceil(next_start - now);
+        if (deadline) {
+            int w = wait_ms_ceil(deadline - now);
+            if (wait_ms < 0 || w < wait_ms) wait_ms = w;
+        }
+        struct pollfd pfd[DIAL_MAX_INFLIGHT];
+        for (size_t k = 0; k < active; k++) {
+            pfd[k].fd = fds[k];
+            pfd[k].events = POLLOUT;
+            pfd[k].revents = 0;
+        }
+        int pr = poll(pfd, (nfds_t)active, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            /* The wait itself failed: no attempt can be judged. */
+            NOTE_FAIL(idx[0], errno);
+            for (size_t k = 0; k < active; k++) close(fds[k]);
+            active = 0;
+            if (next >= n) break;
+            continue;
+        }
+        if (pr == 0) continue;
+        /* Ready sockets, in try order: the first connected one wins; failed
+         * ones are noted and closed. */
+        size_t keep = 0;
+        for (size_t k = 0; k < active; k++) {
+            if (winner < 0 && pfd[k].revents != 0) {
+                int e = 0;
+                if (attempt_connected(fds[k], &e)) {
+                    winner = fds[k];
+                    continue;
+                }
+                NOTE_FAIL(idx[k], e);
+                close(fds[k]);
+                next_start = now; /* a failure frees the turn */
+                continue;
+            }
+            fds[keep] = fds[k];
+            idx[keep] = idx[k];
+            keep++;
+        }
+        active = keep;
+        if (winner >= 0) break;
+    }
+#undef NOTE_FAIL
+    /* Every attempt still in flight loses (closing a socket that never
+     * connected sends nothing, so no SIGPIPE). */
+    for (size_t k = 0; k < active; k++) close(fds[k]);
+    if (winner >= 0) {
+        int e = 0;
+        if (finish_winner(winner, &e) != 0) {
+            close(winner);
+            r->err = e;
+            return -1;
+        }
+        return winner;
+    }
+    r->err = first_err ? first_err : ECONNREFUSED;
+    return -1;
+}
+
 /* Returns a connected blocking socket (close-on-exec, TCP_NODELAY, and
  * SO_NOSIGPIPE where available), -2 when `timeout_ms` (> 0) elapsed, or -1
- * with a message in `err_buf`. Every address is tried in order under one
- * shared deadline, each address getting an even share of what is left;
+ * with an error record in `err_buf`. The addresses `getaddrinfo` returns are
+ * tried Happy Eyeballs style (pion_dial_connect_targets) under one deadline;
  * `timeout_ms <= 0` waits as long as the OS does. */
 int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
                              char *err_buf, int32_t err_cap) {
@@ -112,128 +326,33 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
         if (res) freeaddrinfo(res);
         return -1;
     }
-    int64_t deadline = timeout_ms > 0 ? net_now_ms() + timeout_ms : 0;
-    int first_err = 0;
-    int fd = -1;
-    int timed_out = 0;
-    for (struct addrinfo *ai = res; ai && fd < 0 && !timed_out; ai = ai->ai_next) {
-        /* Each address gets an even share of what is left (the last one all
-         * of it), so a first address that hangs or is refused slowly (an IPv6
-         * `localhost` with nothing listening) cannot use up the deadline
-         * before the others are tried. */
-        int64_t addr_deadline = 0;
-        if (deadline) {
-            int64_t now = net_now_ms();
-            if (now >= deadline) {
-                timed_out = 1;
-                break;
-            }
-            int64_t left = deadline - now;
-            int64_t addrs = 0;
-            for (struct addrinfo *r = ai; r; r = r->ai_next) addrs++;
-            int64_t share = left / addrs;
-            addr_deadline = now + share;
-        }
-        int s = net_socket(ai->ai_family);
-        if (s < 0) {
-            NOTE_ERR(errno);
-            continue;
-        }
-        if (net_set_nonblock(s, 1) != 0) {
-            NOTE_ERR(errno);
-            close(s);
-            continue;
-        }
-        int rc;
-        do {
-            rc = connect(s, ai->ai_addr, ai->ai_addrlen);
-        } while (rc != 0 && errno == EINTR);
-        if (rc != 0 && errno != EINPROGRESS) {
-            NOTE_ERR(errno);
-            close(s);
-            continue;
-        }
-        if (rc != 0) {
-            int wait_failed = 0;
-            int addr_expired = 0;
-            for (;;) {
-                int wait_ms = -1;
-                if (addr_deadline) {
-                    int64_t left = addr_deadline - net_now_ms();
-                    if (left <= 0) {
-                        addr_expired = 1;
-                        break;
-                    }
-                    wait_ms = left > 0x7fffffff ? 0x7fffffff : (int)left;
-                }
-                struct pollfd pfd;
-                pfd.fd = s;
-                pfd.events = POLLOUT;
-                pfd.revents = 0;
-                int pr = poll(&pfd, 1, wait_ms);
-                if (pr > 0) break;
-                if (pr == 0) {
-                    addr_expired = 1;
-                    break;
-                }
-                if (errno != EINTR) {
-                    NOTE_ERR(errno);
-                    wait_failed = 1;
-                    break;
-                }
-            }
-            if (addr_expired) {
-                close(s);
-                if (net_now_ms() >= deadline) {
-                    timed_out = 1;
-                    break;
-                }
-                NOTE_ERR(ETIMEDOUT);
-                continue;
-            }
-            if (wait_failed) {
-                /* The connect is still in progress: never hand it out. */
-                close(s);
-                continue;
-            }
-            int soerr = 0;
-            socklen_t sl = sizeof(soerr);
-            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0) soerr = errno;
-            if (soerr != 0) {
-                NOTE_ERR(soerr);
-                close(s);
-                continue;
-            }
-            /* Belt and braces: only a socket with a peer counts as connected. */
-            struct sockaddr_storage peer;
-            socklen_t pl = sizeof(peer);
-            if (getpeername(s, (struct sockaddr *)&peer, &pl) != 0) {
-                NOTE_ERR(errno == ENOTCONN ? ECONNREFUSED : errno);
-                close(s);
-                continue;
-            }
-        }
-        if (net_set_nonblock(s, 0) != 0) {
-            NOTE_ERR(errno);
-            close(s);
-            continue;
-        }
-        int one = 1;
-        (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-        (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-        fd = s;
+    size_t n = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) n++;
+    DialTarget *in = (DialTarget *)calloc(n * 2, sizeof(DialTarget));
+    if (!in) {
+        freeaddrinfo(res);
+        set_errk(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, ENOMEM, "connect to %s:%d: out of memory", host, (int)port);
+        return -1;
     }
+    size_t k = 0;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next, k++) {
+        in[k].addr = ai->ai_addr;
+        in[k].addr_len = (int)ai->ai_addrlen;
+        in[k].family = ai->ai_family;
+        in[k].blackhole = 0;
+    }
+    pion_dial_interleave(in, n, in + n);
+    DialResult r;
+    int64_t fd = pion_dial_connect_targets(in + n, n, timeout_ms, &r);
+    free(in);
     freeaddrinfo(res);
     if (fd >= 0) return (int32_t)fd;
-    if (timed_out) {
+    if (r.timed_out) {
         set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, ETIMEDOUT, "connect to %s:%d timed out after %d ms", host,
                  (int)port, (int)timeout_ms);
         return -2;
     }
-    if (!first_err) first_err = ECONNREFUSED;
-    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(first_err), first_err, "connect to %s:%d failed: %s", host,
-             (int)port, strerror(first_err));
+    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno((int)r.err), r.err, "connect to %s:%d failed: %s", host,
+             (int)port, strerror((int)r.err));
     return -1;
 }
