@@ -1,0 +1,271 @@
+///| Compile-time builtins (`embed.pion`): type checking (the top-level `let`
+///| rule, requests, shadowing), stubs, lowering from a table, and the helper
+///| encodings. The driver side (reading
+///| files, `-D`, CAS keys, blobs) is covered by
+///| `tests/e2e/embed_build_info/run_e2e.sh`.
+
+///|
+fn emb_check(src : String) -> CheckedPackage {
+  check_source_files_full("embpkg", ["e.pion"], [src])
+}
+
+///|
+fn emb_codes(diags : Array[Diagnostic]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < diags.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(diags[i].code + "@" + diags[i].line.to_string())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn emb_reqs(reqs : Array[EmbedReq]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < reqs.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(embed_kind_name(reqs[i].kind) + "(" + reqs[i].arg + ")@" + reqs[i].at.line.to_string())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+test "embed: a top-level let's whole initializer is accepted and recorded" {
+  let src = "let S : String = include_str(\"a.txt\")\n" +
+    "let B : ImmBytes = include_bytes(\"b.bin\")\n" +
+    "let V : String = pkg_version()\n" +
+    "let D : Option[String] = build_define(\"SHA\")\n" +
+    "let P : String = \"c.txt\" |> include_str\n" +
+    "pub fn f[T](x : T, s : String = S) -> String {\n  let g = fn() -> String { V }\n  s + g() + P + B.length().to_string() + (match D { Some(x) => x\n None => \"\" })\n}\n"
+  let cr = emb_check(src)
+  assert_eq(emb_codes(cr.diagnostics), "")
+  assert_eq(
+    emb_reqs(cr.tc.embed_reqs),
+    "include_str(a.txt)@1,include_bytes(b.bin)@2,pkg_version()@3,build_define(SHA)@4,include_str(c.txt)@5",
+  )
+}
+
+///|
+test "embed: anywhere but a top-level let's whole initializer is E_EMBED_CONTEXT" {
+  let src = "pub fn body() -> String {\n  include_str(\"a.txt\")\n}\n\n" +
+    "pub fn gen[T](x : T) -> String {\n  pkg_version()\n}\n\n" +
+    "pub fn dflt(s : String = include_str(\"a.txt\")) -> String {\n  s\n}\n\n" +
+    "pub fn clo() -> String {\n  let f = fn() -> String { pkg_version() }\n  f()\n}\n\n" +
+    "pub fn local() -> ImmBytes {\n  let b : ImmBytes = include_bytes(\"b.bin\")\n  b\n}\n\n" +
+    "let BIG : String = pkg_version() + \"x\"\n\n" +
+    "#thread_local\nlet TL : String = include_str(\"a.txt\")\n\n" +
+    // Line 29, a trait method's default: not checked by the language today,
+    // so no diagnostic (see the next test); `E_TRAIT_METHOD_SIGNATURE` later.
+    "pub trait Tr {\n  fn m(self : Self, s : String = pkg_version()) -> String\n}\n\n" +
+    "#verify\nfn pure(x : Int) -> Int {\n  let _ = build_define(\"K\")\n  x\n}\n"
+  let cr = emb_check(src)
+  assert_eq(
+    emb_codes(cr.diagnostics),
+    "E_EMBED_CONTEXT@2,E_EMBED_CONTEXT@6,E_EMBED_CONTEXT@9,E_EMBED_CONTEXT@14,E_EMBED_CONTEXT@19,E_EMBED_CONTEXT@23,E_EMBED_CONTEXT@26,E_EMBED_CONTEXT@34",
+  )
+  assert_eq(cr.tc.embed_reqs.length(), 0)
+}
+
+///|
+test "embed: bad arguments record nothing (a nested call is never resolved)" {
+  let src = "fn k() -> String {\n  \"x\"\n}\n\n" +
+    "let A : String = include_str(k())\n" +
+    "let B : String = include_str(include_str(\"inner.txt\"))\n" +
+    "let C : String = pkg_version(\"x\")\n" +
+    "let D : Option[String] = build_define(\"not a key\")\n" +
+    "let E : ImmBytes = include_bytes()\n"
+  let cr = emb_check(src)
+  assert_eq(emb_codes(cr.diagnostics), "E_EMBED_ARG@5,E_EMBED_ARG@6,E_EMBED_ARG@7,E_EMBED_ARG@8,E_EMBED_ARG@9")
+  assert_eq(cr.tc.embed_reqs.length(), 0)
+}
+
+///|
+test "embed: a user definition of a builtin name shadows it" {
+  let src = "fn include_str(p : String) -> String {\n  p\n}\n\n" +
+    "pub fn f() -> String {\n" +
+    "  let pkg_version = fn() -> String { \"v\" }\n" +
+    "  include_str(\"x\") + pkg_version()\n" +
+    "}\n"
+  let cr = emb_check(src)
+  assert_eq(emb_codes(cr.diagnostics), "")
+  assert_eq(cr.tc.embed_reqs.length(), 0)
+}
+
+///|
+test "embed: a stub writes a builtin's let as panic, never the call or a value" {
+  let src = "let PRIV : String = include_str(\"w.txt\")\n\n" +
+    "pub let PUB : String = pkg_version()\n\n" +
+    "let N : Int = 3\n\n" +
+    "pub fn word[T](x : T) -> String {\n  PRIV + PUB\n}\n\n" +
+    "pub fn n() -> Int {\n  N\n}\n\npub fn n2() -> Int {\n  2\n}\n\npub fn n3() -> Int {\n  3\n}\n\npub fn n4() -> Int {\n  4\n}\n"
+  let cr = emb_check(src)
+  assert_eq(emb_codes(cr.diagnostics), "")
+  let stub = match emit_pion_stub_checked_tc(cr.pkg, cr.tc, "", "") {
+    Ok(s) => s
+    Err(e) => e
+  }
+  assert_true(!stub.contains("include_str") && !stub.contains("pkg_version"), "no call in the stub")
+  assert_true(stub.contains("let PRIV : String = panic()") && stub.contains("pub let PUB : String = panic()"), "lets written as panic")
+  // The same source without builtin calls: the private `let` is copied.
+  let cr2 = emb_check("let PRIV : String = \"w\"\n\npub fn word[T](x : T) -> String {\n  PRIV\n}\n\npub fn a() -> Int {\n  1\n}\n\npub fn b() -> Int {\n  2\n}\n\npub fn c() -> Int {\n  3\n}\n\npub fn d() -> Int {\n  4\n}\n")
+  let stub2 = match emit_pion_stub_checked_tc(cr2.pkg, cr2.tc, "", "") {
+    Ok(s) => s
+    Err(e) => e
+  }
+  assert_true(stub2.contains("let PRIV : String = \"w\""), "plain let copied")
+}
+
+///|
+test "embed: lowering emits each let's value as static data from the table" {
+  let src = "let S : String = include_str(\"a.txt\")\n" +
+    "let B : ImmBytes = include_bytes(\"b.bin\")\n" +
+    "let D : Option[String] = build_define(\"K\")\n" +
+    "let E : Option[String] = build_define(\"L\")\n" +
+    "pub fn main(world : World) -> Int {\n" +
+    "  io_println(world, S + D.unwrap_or(\"-\") + E.unwrap_or(\"-\") + B.length().to_string())\n" +
+    "  0\n" +
+    "}\n"
+  let cr = emb_check(src)
+  assert_eq(emb_codes(cr.diagnostics), "")
+  let vals : Map[String, EmbedVal] = Map([])
+  let mut i = 0
+  while i < cr.tc.embed_reqs.length() {
+    let r = cr.tc.embed_reqs[i]
+    let v = if r.kind == EMBED_KIND_STR {
+      EmbedVal::{ kind: r.kind, present: true, text: "embedded-text", sha: "", len: 13 }
+    } else if r.kind == EMBED_KIND_DEFINE && r.arg == "K" {
+      EmbedVal::{ kind: r.kind, present: true, text: "kval", sha: "", len: 4 }
+    } else if r.kind == EMBED_KIND_DEFINE {
+      EmbedVal::{ kind: r.kind, present: false, text: "", sha: "", len: 0 }
+    } else {
+      EmbedVal::{ kind: r.kind, present: true, text: "xyz", sha: "ab", len: 3 }
+    }
+    vals.set(embed_span_key(r.span), v)
+    i = i + 1
+  }
+  let res = emit_qbe_package_multi_entry_target_opts_syms(
+    cr.pkg,
+    cr.tc,
+    false,
+    true,
+    [],
+    false,
+    "",
+    "main",
+    false,
+    0,
+    false,
+    embed=EmbedTable::{ vals, inline_blobs: false },
+  )
+  assert_true(res.ssa.contains("embedded-text") && res.ssa.contains("kval") && res.ssa.contains("\"xyz\""), "values")
+  assert_true(res.ssa.contains("h 2, h 11, l 0, l 3, l 3"), "static ImmBytes header")
+  // An absent define is the null niche.
+  assert_true(res.ssa.contains("z 8"), "None")
+}
+
+///|
+test "embed: a resolution survives the pack / unpack round trip, field by field" {
+  // Every field of `EmbedResolved` is listed here (a new field fails this
+  // literal) with a non-default value; `diags` must be empty to cross.
+  let bsb = StringBuilder()
+  bsb.write_string("\u{0}\u{ff}")
+  let mut bi = 0
+  while bi < 5000 {
+    bsb.write_string("b")
+    bi = bi + 1
+  }
+  let big = bsb.to_string()
+  let vals : Map[String, EmbedVal] = Map([])
+  vals.set("1:18:a.pion", EmbedVal::{ kind: EMBED_KIND_STR, present: true, text: "t:x\n", sha: "", len: 4 })
+  vals.set("2:18:a.pion", EmbedVal::{ kind: EMBED_KIND_BYTES, present: true, text: big, sha: "abcd", len: big.length() })
+  vals.set("3:27:a.pion", EmbedVal::{ kind: EMBED_KIND_DEFINE, present: false, text: "", sha: "", len: 0 })
+  let blobs : Map[String, String] = Map([])
+  blobs.set("abcd", big)
+  let res = EmbedResolved::{
+    table: EmbedTable::{ vals, inline_blobs: true },
+    reqs_text: "0\t61\t\t1\t18\t1\t18\n",
+    digest: "pion-embed-v1 inline\nf\t0\tx\n",
+    diags: [],
+    blob_bytes: blobs,
+  }
+  let back = embed_res_unpack(embed_res_pack(res))
+  assert_eq(back.reqs_text, res.reqs_text)
+  assert_eq(back.digest, res.digest)
+  assert_eq(back.diags.length(), 0)
+  assert_true(back.table.inline_blobs, "blob mode")
+  assert_eq(back.table.vals.length(), 3)
+  let keys = vals.keys()
+  let mut i = 0
+  while i < keys.length() {
+    match (vals.get(keys[i]), back.table.vals.get(keys[i])) {
+      (Some(a), Some(b)) =>
+        assert_true(a.kind == b.kind && a.present == b.present && a.text == b.text && a.sha == b.sha && a.len == b.len, "value " + keys[i])
+      _ => assert_true(false, "missing " + keys[i])
+    }
+    i = i + 1
+  }
+  // Inline mode keeps blobs in the text; without it the blob's bytes come back.
+  let res2 = EmbedResolved::{ ..res, table: EmbedTable::{ vals, inline_blobs: false } }
+  let back2 = embed_res_unpack(embed_res_pack(res2))
+  assert_eq(back2.blob_bytes.get("abcd"), Some(big))
+}
+
+///|
+test "embed: helper encodings" {
+  assert_eq(embed_builtin_kind("include_str"), EMBED_KIND_STR)
+  assert_eq(embed_builtin_kind("include_bytes"), EMBED_KIND_BYTES)
+  assert_eq(embed_builtin_kind("pkg_version"), EMBED_KIND_VERSION)
+  assert_eq(embed_builtin_kind("build_define"), EMBED_KIND_DEFINE)
+  assert_eq(embed_builtin_kind("include_strs"), -1)
+  assert_eq(embed_builtin_kind("black_box"), -1)
+  assert_true(embed_define_key_ok("GIT_SHA") && embed_define_key_ok("_a1"), "line 202")
+  assert_true(!embed_define_key_ok("") && !embed_define_key_ok("1X") && !embed_define_key_ok("A-B"), "line 203")
+  let raw = "a\u{0}\u{ff}\n"
+  assert_eq(embed_hex_encode(raw), "6100c3bf0a")
+  assert_eq(embed_hex_decode(embed_hex_encode("hello")), Some("hello"))
+  assert_eq(embed_hex_decode("abc"), None)
+  assert_eq(embed_hex_decode("zz"), None)
+  assert_eq(embed_span_key(span_new("a:b.pion", 3, 7)), "3:7:a:b.pion")
+  let d = embed_blob_qbe_data("00", "a\"?\n")
+  assert_true(d.contains("$pion_embed_00") && d.contains("b \"a\\042\\077\\012\", b 0"), "line 211")
+}
+
+///|
+/// A trait method's default argument and a closure parameter's default are
+/// neither type-checked nor evaluated by the language today: a builtin call
+/// there gives no diagnostic and records no request (inert), and the names
+/// used there as names are ordinary names. Once the language checks those
+/// defaults this becomes `E_TRAIT_METHOD_SIGNATURE` / `E_PARSE`.
+test "embed: builtin calls in unchecked defaults are inert" {
+  let src = "let pkg_version : String = \"v\"\n\n" +
+    "pub trait Tn {\n" +
+    "  fn n(self : Self, s : String = pkg_version) -> String\n" +
+    "  fn k(self : Self, n : Int = { let g = fn(include_str : Int) -> Int { include_str }; g(1) }) -> Int\n" +
+    "  fn l(self : Self, n : Int = { let include_str = fn(x : Int) -> Int { x }; include_str(1) }) -> Int\n" +
+    "  fn d(self : Self, s : String = { let g = fn(x : String = include_str(\"a.txt\")) -> String { x }; g(\"a\") }) -> String\n" +
+    "  fn b(self : Self, s : ImmBytes = include_bytes(\"b.bin\")) -> Int\n" +
+    "}\n\n" +
+    "pub fn f() -> Int {\n" +
+    "  let g = fn(include_bytes : Int = 2, b : String = pkg_version, c : Option[String] = build_define(\"K\")) -> Int { include_bytes }\n" +
+    "  g(1, \"x\", None)\n" +
+    "}\n"
+  let cr = emb_check(src)
+  assert_eq(emb_codes(cr.diagnostics), "")
+  assert_eq(cr.tc.embed_reqs.length(), 0)
+}
+
+///|
+/// An unknown declared type is reported once (no second `E_TYPE_MISMATCH`
+/// against the builtin's type).
+test "embed: an unknown declared type is one diagnostic" {
+  let cr = emb_check("let X : NoSuchType = include_str(\"a.txt\")\n")
+  assert_eq(cr.diagnostics.length(), 1)
+}

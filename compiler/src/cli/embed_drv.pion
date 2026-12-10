@@ -1,0 +1,1115 @@
+///| Driver side of the compile-time builtins (`include_str`, `include_bytes`,
+///| `pkg_version`, `build_define`; SPEC §3.3, `compiler/src/core/embed.pion`).
+///|
+///| The type checker records each accepted call of a package as an `EmbedReq`.
+///| After type checking, the driver resolves those requests (`drv_embed_resolve`)
+///| into an `EmbedTable` it passes to lowering, reporting every problem
+///| (missing file, escape, invalid UTF-8, ...) as a diagnostic at the call.
+///|
+///| CAS keys. Every existing key `K0` is a function of the package's sources
+///| and signatures only, and so is its request list. A package with requests
+///| stores no artifact under `K0`: it stores `obj/K0.emb` (the request list,
+///| `drv_embed_reqs_text`) and every artifact under
+///| `K1 = drv_embed_k1(K0, digest)`, where the digest covers each requested
+///| file's path below the package root and content hash, the package version
+///| and the requested define values (`drv_embed_resolve`). A lookup that
+///| misses `K0` reads `K0.emb` (`drv_embed_redirect`), resolves it again and
+///| looks up `K1`; a package without requests never reaches that code.
+///| Nothing here outlives one package compilation: no process-wide state.
+
+///|
+/// Inputs of a package's compile-time builtin values other than its sources.
+struct DrvEmbedEnv {
+  /// Package directory as the driver names it (request paths are rebased on it).
+  dir : String
+  /// Absolute, normalized package root: the `pion.toml` directory, or the
+  /// target directory (a single target file's directory; the working
+  /// directory for `run -e` / stdin) without one.
+  root : String
+  /// `[package] version` of `pion.toml`; `None` without a manifest.
+  version : Option[String]
+  /// `-D KEY=VALUE` of this invocation.
+  defines : Map[String, String]
+  /// Keep every blob in the QBE text (self-contained `--emit-*` outputs).
+  inline_blobs : Bool
+}
+
+///|
+fn drv_embed_env(dir : String, root : String, version : Option[String], defines : Map[String, String], inline_blobs : Bool) -> DrvEmbedEnv {
+  DrvEmbedEnv::{ dir, root, version, defines, inline_blobs }
+}
+
+///|
+/// `K1` of a package with compile-time builtin requests.
+fn drv_embed_k1(k0 : String, digest : String) -> String {
+  sha256_hex("pion-embed-k1\n" + k0 + "\n" + digest)
+}
+
+///|
+fn drv_embed_emb_path(cache_dir : String, k0 : String) -> String {
+  cache_dir + "/obj/" + k0 + ".emb"
+}
+
+///|
+/// Path of a source below the package directory (as in `drv_cas_rel_paths`).
+fn drv_embed_rel_src(env : DrvEmbedEnv, path : String) -> String {
+  if drv_starts_with(path, "<") {
+    path
+  } else {
+    pkg_rebase_rel_path(env.dir, path)
+  }
+}
+
+///|
+/// Requests sorted by source, line and column, without duplicates (a call
+/// type-checked twice is one request).
+fn drv_embed_sorted_reqs(env : DrvEmbedEnv, reqs : Array[EmbedReq]) -> Array[(String, EmbedReq)] {
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[(String, EmbedReq)] = []
+  let mut i = 0
+  while i < reqs.length() {
+    let r = reqs[i]
+    let k = embed_span_key(r.span)
+    if !seen.contains(k) {
+      seen.set(k, true)
+      out.push((drv_embed_rel_src(env, r.span.file), r))
+    }
+    i = i + 1
+  }
+  // Insertion sort: a package has few requests.
+  let mut a = 1
+  while a < out.length() {
+    let cur = out[a]
+    let mut b = a - 1
+    while b >= 0 && drv_embed_req_lt(cur, out[b]) {
+      out[b + 1] = out[b]
+      b = b - 1
+    }
+    out[b + 1] = cur
+    a = a + 1
+  }
+  out
+}
+
+///|
+fn drv_embed_req_lt(x : (String, EmbedReq), y : (String, EmbedReq)) -> Bool {
+  let (xf, xr) = x
+  let (yf, yr) = y
+  if xf != yf {
+    return drv_str_lt(xf, yf)
+  }
+  if xr.span.line != yr.span.line {
+    return xr.span.line < yr.span.line
+  }
+  xr.span.col < yr.span.col
+}
+
+///|
+fn drv_embed_err(out : EmbedResolved, sp : Span, code : String, msg : String, expected : String, fix : String) -> Unit {
+  out.diags.push(diag_new(sp, code, msg, expected, "", fix))
+}
+
+///|
+/// True when `p` (normalized, absolute) is `root` or lies below it.
+fn drv_path_within(p : String, root : String) -> Bool {
+  if p == root {
+    return true
+  }
+  let r = if drv_ends_with(root, "/") { root } else { root + "/" }
+  drv_starts_with(p, r)
+}
+
+///|
+/// Resolves a package's requests: the table for lowering, the canonical
+/// request list and the digest of every resolved value. Each problem is a
+/// diagnostic at the call; the table then lacks that call.
+fn drv_embed_resolve(world : World, env : DrvEmbedEnv, reqs : Array[EmbedReq]) -> EmbedResolved {
+  let out = embed_resolved_empty()
+  if reqs.length() == 0 {
+    return out
+  }
+  let table = EmbedTable::{ vals: Map([]), inline_blobs: env.inline_blobs }
+  let sorted = drv_embed_sorted_reqs(env, reqs)
+  let rsb = StringBuilder()
+  let dsb = StringBuilder()
+  dsb.write_string(if env.inline_blobs { "pion-embed-v1 inline\n" } else { "pion-embed-v1\n" })
+  let mut root_canon = ""
+  let mut i = 0
+  while i < sorted.length() {
+    let (rel_src, r) = sorted[i]
+    rsb.write_string(drv_embed_req_line(rel_src, r))
+    let key = embed_span_key(r.span)
+    if r.kind == EMBED_KIND_VERSION {
+      match env.version {
+        Some(v) => {
+          dsb.write_string("v\t" + embed_hex_encode(v) + "\n")
+          table.vals.set(key, EmbedVal::{ kind: r.kind, present: true, text: v, sha: "", len: v.length() })
+        }
+        None =>
+          drv_embed_err(
+            out,
+            r.at,
+            "E_EMBED_NO_VERSION",
+            "`pkg_version()` needs the package's pion.toml (`[package] version`); none was found for " + env.root,
+            "a package built through its pion.toml",
+            "build the package through its pion.toml, or pass the version with `-D` and read it with `build_define`",
+          )
+      }
+    } else if r.kind == EMBED_KIND_DEFINE {
+      match env.defines.get(r.arg) {
+        Some(v) => {
+          dsb.write_string("d\t" + r.arg + "\t" + embed_hex_encode(v) + "\n")
+          table.vals.set(key, EmbedVal::{ kind: r.kind, present: true, text: v, sha: "", len: v.length() })
+        }
+        None => {
+          dsb.write_string("d\t" + r.arg + "\t-\n")
+          table.vals.set(key, EmbedVal::{ kind: r.kind, present: false, text: "", sha: "", len: 0 })
+        }
+      }
+    } else {
+      if root_canon.length() == 0 {
+        root_canon = match drv_canon_out_path(world, env.root) {
+          Ok(c) => drv_normalize_path(c)
+          Err(_) => env.root
+        }
+      }
+      match drv_embed_read_file(world, env, root_canon, r, out) {
+        Some((real, content)) => {
+          let sha = sha256_hex(content)
+          let rel = if drv_starts_with(real, root_canon + "/") {
+            slice_str(real, root_canon.length() + 1, real.length())
+          } else {
+            real
+          }
+          dsb.write_string("f\t" + r.kind.to_string() + "\t" + embed_hex_encode(rel) + "\t" + sha + "\n")
+          let v = EmbedVal::{ kind: r.kind, present: true, text: content, sha, len: content.length() }
+          if embed_is_blob(table, v) {
+            out.blob_bytes.set(sha, content)
+          }
+          table.vals.set(key, v)
+        }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  EmbedResolved::{ ..out, table, reqs_text: rsb.to_string(), digest: dsb.to_string() }
+}
+
+///|
+/// Reads the file of an `include_str` / `include_bytes` request: the
+/// canonical path and the content, or `None` after reporting why not.
+fn drv_embed_read_file(
+  world : World,
+  env : DrvEmbedEnv,
+  root_canon : String,
+  r : EmbedReq,
+  out : EmbedResolved,
+) -> Option[(String, String)] {
+  let arg = r.arg
+  let is_bytes = r.kind == EMBED_KIND_BYTES
+  let name = embed_kind_name(r.kind)
+  let shown = "`" + name + "(\"" + arg + "\")`"
+  let sp = r.at
+  let rel_fix = "name a file relative to this source file, e.g. `" + name + "(\"data/help.txt\")`"
+  if arg.length() == 0 || arg.contains("\u{0}") {
+    drv_embed_err(out, sp, "E_EMBED_PATH", shown + ": the path is empty or holds a NUL byte", "a relative path", rel_fix)
+    return None
+  }
+  if arg.contains("\\") {
+    drv_embed_err(out, sp, "E_EMBED_PATH", shown + ": `\\` is not a path separator here", "`/` separators", "write the path with `/` separators so it means the same file on every host")
+    return None
+  }
+  // `/x`, `//server/share`, `C:/x` and the drive-relative `C:x` all name
+  // something outside the package on some host.
+  let c0 = str_code_at(arg, 0)
+  let drive_prefix = arg.length() >= 2 && str_code_at(arg, 1) == 58 &&
+    ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122))
+  if c0 == 47 || drive_prefix {
+    drv_embed_err(out, sp, "E_EMBED_ESCAPE", shown + ": absolute paths are not allowed", "a path inside the package", "copy the file into the package and name it relative to this source file")
+    return None
+  }
+  if drv_ends_with(arg, "/") {
+    drv_embed_err(out, sp, "E_EMBED_NOT_FILE", shown + ": the path names a directory", "a regular file", "name a regular file (drop the trailing `/`)")
+    return None
+  }
+  // Both the base directory and the root are compared resolved (the same
+  // directory may be named through a linked prefix, e.g. `/var` vs `/private/var`).
+  let base0 = if drv_starts_with(sp.file, "<") {
+    env.root
+  } else {
+    drv_parent_dir(drv_normalize_path(drv_abs_path(world, sp.file)))
+  }
+  let base = match drv_canon_out_path(world, base0) {
+    Ok(c) => drv_normalize_path(c)
+    Err(_) => base0
+  }
+  let lex = drv_normalize_path(drv_join_path(base, arg))
+  if !drv_path_within(lex, root_canon) {
+    drv_embed_err(out, sp, "E_EMBED_ESCAPE", shown + " resolves to " + lex + ", outside the package root " + root_canon, "a path inside the package", "keep embedded files inside the package directory (the one holding pion.toml)")
+    return None
+  }
+  let real = match drv_canon_out_path(world, lex) {
+    Ok(c) => drv_normalize_path(c)
+    Err(_) => {
+      drv_embed_err(out, sp, "E_EMBED_NOT_FOUND", shown + ": file not found (or a symbolic-link loop): " + lex, "an existing file", "create the file, or fix the path (it is relative to this source file's directory)")
+      return None
+    }
+  }
+  if !drv_path_within(real, root_canon) {
+    drv_embed_err(out, sp, "E_EMBED_ESCAPE", shown + " follows a symbolic link to " + real + ", outside the package root " + root_canon, "a path inside the package", "copy the file into the package instead of linking to it")
+    return None
+  }
+  let cap = if is_bytes { EMBED_MAX_BYTES } else { EMBED_MAX_STR_BYTES }
+  // Test hook for the check-then-open race: `PION_TEST_EMBED_SWAP=<from>=><to>`
+  // renames `<from>` over `<to>` (when `<to>` is this file) after the checks
+  // above and before the open below, which must still refuse what it opened.
+  let swap = drv_env_str(world, "PION_TEST_EMBED_SWAP")
+  if swap.length() > 0 {
+    let at = drv_find_substr(swap, "=>", 0)
+    if at > 0 && drv_normalize_path(slice_str(swap, at + 2, swap.length())) == lex {
+      let _ = fs_rename(world, slice_str(swap, 0, at), slice_str(swap, at + 2, swap.length()))
+    }
+  }
+  // The authoritative checks are made on the opened file itself (its type,
+  // its final path below the root, its size), then read from it: the path
+  // checks above only explain early what goes wrong.
+  let content = match drv_embed_read_opened(lex, root_canon, cap) {
+    Ok(c) => c
+    Err(code) => {
+      if code == -1 {
+        drv_embed_err(out, sp, "E_EMBED_NOT_FOUND", shown + ": file not found: " + lex, "an existing file", "create the file, or fix the path (it is relative to this source file's directory)")
+      } else if code == -3 {
+        drv_embed_err(out, sp, "E_EMBED_ESCAPE", shown + ": the file opened at " + lex + " is outside the package root " + root_canon, "a path inside the package", "keep embedded files inside the package directory and do not link out of it")
+      } else if code == -4 {
+        drv_embed_err(
+          out,
+          sp,
+          "E_EMBED_TOO_LARGE",
+          shown + ": " + real + " is over the " + cap.to_string() + "-byte limit of `" + name + "`",
+          "at most " + cap.to_string() + " bytes",
+          if is_bytes { "load a file this large at run time (`fs_mmap_ro`) instead of embedding it" } else { "use `include_bytes` (limit " + EMBED_MAX_BYTES.to_string() + " bytes), or load the file at run time" },
+        )
+      } else {
+        drv_embed_err(out, sp, "E_EMBED_NOT_FILE", shown + ": cannot read " + real + " as a regular file", "a regular, readable file", "name a regular, readable file")
+      }
+      return None
+    }
+  }
+  if !is_bytes {
+    let n = content.length()
+    let mut i = 0
+    while i < n {
+      let l = drv_utf8_seq_len(content, i)
+      if l == 0 {
+        drv_embed_err(out, sp, "E_EMBED_INVALID_UTF8", shown + ": " + real + " is not valid UTF-8 (byte offset " + i.to_string() + ")", "UTF-8 text", "use `include_bytes` for binary data, or re-encode the file as UTF-8")
+        return None
+      }
+      i = i + l
+    }
+  }
+  Some((real, content))
+}
+
+///|
+/// `obj/K0.emb`: `pion-embed-req-v1\t<K0>\t<lines>\t<sha256 of body>` and the body.
+fn drv_embed_emb_text(k0 : String, reqs_text : String) -> String {
+  let mut lines = 0
+  let mut i = 0
+  while i < reqs_text.length() {
+    if reqs_text.code_unit_at(i) == 10 {
+      lines = lines + 1
+    }
+    i = i + 1
+  }
+  "pion-embed-req-v1\t" + k0 + "\t" + lines.to_string() + "\t" + sha256_hex(reqs_text) + "\n" + reqs_text
+}
+
+///|
+/// The request list `obj/K0.emb` records, or `None` when it is missing, of
+/// another version, bound to another key, truncated or altered: all of which
+/// are a plain miss (the next compilation writes it again).
+fn drv_embed_read_emb(world : World, cache_dir : String, k0 : String) -> Option[String] {
+  let text = match fs_read_if_exists(world, drv_embed_emb_path(cache_dir, k0)) {
+    Ok(Some(t)) => t
+    _ => return None
+  }
+  let nl = drv_find_substr(text, "\n", 0)
+  if nl < 0 {
+    return None
+  }
+  let head = slice_str(text, 0, nl).split("\t")
+  let body = slice_str(text, nl + 1, text.length())
+  if head.length() != 4 || head[0] != "pion-embed-req-v1" || head[1] != k0 || drv_embed_emb_text(k0, body) != text {
+    return None
+  }
+  if head[2] == "0" {
+    return None
+  }
+  Some(body)
+}
+
+///|
+/// Parses a request list back into requests whose spans name the package's
+/// sources as `paths` does (diagnostics then point where a check would).
+fn drv_embed_parse_reqs(env : DrvEmbedEnv, body : String, paths : Array[String]) -> Option[Array[EmbedReq]] {
+  let by_rel : Map[String, String] = Map([])
+  let mut pi = 0
+  while pi < paths.length() {
+    by_rel.set(drv_embed_rel_src(env, paths[pi]), paths[pi])
+    pi = pi + 1
+  }
+  let out : Array[EmbedReq] = []
+  let lines = body.split("\n")
+  let mut li = 0
+  while li < lines.length() {
+    let line = lines[li]
+    li = li + 1
+    if line.length() == 0 {
+      continue
+    }
+    let f = line.split("\t")
+    if f.length() != 7 {
+      return None
+    }
+    let kind = match f[0].to_int() {
+      Some(k) if k >= 0 && k <= 3 => k
+      _ => return None
+    }
+    let arg = match embed_hex_decode(f[1]) {
+      Some(a) => a
+      None => return None
+    }
+    let rel = match embed_hex_decode(f[2]) {
+      Some(a) => a
+      None => return None
+    }
+    let file = match by_rel.get(rel) {
+      Some(p) => p
+      None => return None
+    }
+    let (line_no, col, at_line, at_col) = match (f[3].to_int(), f[4].to_int(), f[5].to_int(), f[6].to_int()) {
+      (Some(l), Some(c), Some(al), Some(ac)) => (l, c, al, ac)
+      _ => return None
+    }
+    out.push(EmbedReq::{ kind, arg, span: span_new(file, line_no, col), at: span_new(file, at_line, at_col) })
+  }
+  Some(out)
+}
+
+///|
+/// The `K1` a package whose `K0` missed is stored under: `None` when it has
+/// no valid `obj/K0.emb` (no requests, or never compiled), else the resolution
+/// of its recorded requests (diagnostics included: a file deleted since the
+/// last build fails this one) and its key.
+fn drv_embed_redirect(
+  world : World,
+  cache_dir : String,
+  k0 : String,
+  env : DrvEmbedEnv,
+  paths : Array[String],
+  pin~ : Option[DrvCasPinSession] = None,
+) -> Option[(String, EmbedResolved)] {
+  let body = match drv_embed_read_emb(world, cache_dir, k0) {
+    Some(b) => b
+    None => return None
+  }
+  match pin {
+    Some(p) => drv_cas_pin_add(p, k0)
+    None => ()
+  }
+  let reqs = match drv_embed_parse_reqs(env, body, paths) {
+    Some(r) => r
+    None => return None
+  }
+  let res = drv_embed_resolve(world, env, reqs)
+  if res.reqs_text != body {
+    return None
+  }
+  Some((drv_embed_k1(k0, res.digest), res))
+}
+
+///|
+/// After type checking a package whose `K0` is `k0`, looked up under `key`
+/// (`k0`, or the `K1` its recorded requests gave), with its requests resolved
+/// by `drv_tc` (`res`): records them in `obj/K0.emb`. Returns the resolution and the key its
+/// artifacts go under (`k0` itself without requests; a package compiled for
+/// the first time since its sources changed moves from `k0` to its `K1`). A
+/// request list that differs from the one already recorded for `k0` is an
+/// internal error (`E_EMBED_INTERNAL`): `K0` would no longer determine it.
+/// A package without requests looked up under `k0` costs no I/O here.
+///
+/// Every pipeline that compiles a package calls it for the key its artifacts
+/// go under; `drv_publish_sig_stub` refuses a package with requests under
+/// its `K0`.
+fn drv_embed_compile(
+  world : World,
+  cache_dir : String,
+  k0 : String,
+  key : String,
+  res : EmbedResolved,
+  pin~ : Option[DrvCasPinSession] = None,
+) -> Result[(String, EmbedResolved), String] {
+  if res.reqs_text.length() == 0 && key == k0 {
+    return Ok((k0, res))
+  }
+  if k0.length() == 0 {
+    // Not cached (no key).
+    return Ok(("", res))
+  }
+  let recorded = drv_embed_read_emb(world, cache_dir, k0)
+  let forced = drv_env_str(world, "PION_TEST_EMBED_REQS_MISMATCH") == "1"
+  match recorded {
+    Some(body) if body != res.reqs_text || forced =>
+      return Err(
+        "E_EMBED_INTERNAL: the compile-time builtin requests of this package differ from the ones recorded for its sources (" +
+        drv_embed_emb_path(cache_dir, k0) + "):\nrecorded:\n" + body + "now:\n" + res.reqs_text,
+      )
+    Some(_) => ()
+    None =>
+      if res.reqs_text.length() > 0 {
+        // Atomic (temporary file + rename); recorded under `K0` in the CAS
+        // index like any artifact (`drv_cas_key_files`: `obj/<K0>.emb`).
+        let _ = fs_mkdir_p(world, cache_dir + "/obj")
+        let emb = drv_embed_emb_text(k0, res.reqs_text)
+        if drv_write_cas_text_atomic(world, drv_embed_emb_path(cache_dir, k0), emb) {
+          match pin {
+            Some(p) => {
+              drv_cas_pin_add(p, k0)
+              drv_cas_record_and_evict_pinned(world, cache_dir, k0, emb.length().to_int64(), p)
+            }
+            None => drv_cas_record_and_evict(world, cache_dir, k0, emb.length().to_int64())
+          }
+        }
+      }
+  }
+  if res.reqs_text.length() == 0 {
+    return Ok((k0, res))
+  }
+  Ok((drv_embed_k1(k0, res.digest), res))
+}
+
+///|
+/// Diagnostics of a resolution as a check-result JSON error (`None` when clean).
+fn drv_embed_diags_json(res : EmbedResolved) -> Option[String] {
+  if res.diags.length() == 0 {
+    None
+  } else {
+    Some(check_result_to_json(res.diags))
+  }
+}
+
+///|
+/// One data-only object per blob of `res`, defining `$pion_embed_<sha256>`
+/// (Native). Each object is a pure function of the blob, the target and the
+/// compiler ABI, so it is cached in `obj/` under that key and built only once
+/// (QBE reads the bytes from one quoted data item, never one item per byte).
+/// A blob no live code references is dropped by the linker's section GC.
+fn drv_embed_blob_objs(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  sysroot : String,
+  res : EmbedResolved,
+  pin : Option[DrvCasPinSession],
+) -> Result[Array[String], String] {
+  let out : Array[String] = []
+  if res.blob_bytes.length() == 0 || qbe_target == "wasm32" {
+    return Ok(out)
+  }
+  let shas = res.blob_bytes.keys()
+  drv_sort_strings(shas)
+  let ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
+  let direct = drv_direct_obj_target(world, qbe_target)
+  let qbe_bin = drv_resolve_qbe_bin(world)
+  let seh = drv_win_seh(world, qbe_target)
+  let _ = fs_mkdir_p(world, cache_dir + "/obj")
+  let mut i = 0
+  while i < shas.length() {
+    let sha = shas[i]
+    let key = embed_blob_obj_key(sha, qbe_target, ver, seh, direct)
+    let obj = cache_dir + "/obj/" + key + ".o"
+    match pin {
+      Some(p) => drv_cas_pin_add(p, key)
+      None => ()
+    }
+    if !drv_is_nonempty_regular_file(world, obj) {
+      let bytes = match res.blob_bytes.get(sha) {
+        Some(b) => b
+        None => return Err("E_EMBED_INTERNAL: no bytes for the embedded blob " + sha)
+      }
+      let tag = drv_tmp_tag(world, key)
+      let ssa = obj + ".ssa.tmp." + tag
+      let tmp = obj + ".tmp." + tag
+      match fs_write(world, ssa, embed_blob_qbe_data(sha, bytes)) {
+        Err(e) => return Err("failed to write " + ssa + ": " + e)
+        Ok(_) => ()
+      }
+      let rc = if direct {
+        let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, ver, seh, true)
+        argv.push(ssa)
+        argv.push(tmp)
+        drv_exec_quiet(world, argv, true)
+      } else {
+        let asm = tmp + ".s"
+        let rq = drv_exec_quiet(world, drv_qbe_text_argv(qbe_bin, drv_target_qbe_arch(qbe_target), seh, asm, ssa), true)
+        let ra = if rq != 0 {
+          rq
+        } else {
+          let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(ver)
+          let (ra0, _) = drv_assemble_file(world, qbe_target, apple_tools, cc1as_triple, sysroot, asm, tmp, true)
+          ra0
+        }
+        let _ = fs_remove(world, asm)
+        ra
+      }
+      let _ = fs_remove(world, ssa)
+      if rc != 0 {
+        let _ = fs_remove(world, tmp)
+        return Err("failed to build the data object of an embedded file (sha256 " + sha + "): exit code " + rc.to_string())
+      }
+      if !drv_publish_tmp(world, tmp, obj, true) {
+        return Err("failed to publish " + obj)
+      }
+      drv_cas_record_and_evict(world, cache_dir, key, fs_size(world, obj))
+    }
+    out.push(obj)
+    i = i + 1
+  }
+  Ok(out)
+}
+
+///|
+/// Blob bytes by data symbol for the Wasm32 module (`wasm_add_embed_blobs`).
+fn drv_embed_wasm_blobs(res : EmbedResolved, into : Map[String, String]) -> Unit {
+  let shas = res.blob_bytes.keys()
+  let mut i = 0
+  while i < shas.length() {
+    match res.blob_bytes.get(shas[i]) {
+      Some(b) => into.set(embed_blob_sym(shas[i]), b)
+      None => ()
+    }
+    i = i + 1
+  }
+}
+
+///|
+/// Package root of a manifest-less build: the target directory, a single
+/// target file's directory, or the working directory for `run -e` / stdin.
+fn drv_embed_env_manifestless(
+  world : World,
+  targets : Array[String],
+  inline_src : Bool,
+  defines : Map[String, String],
+  inline_blobs : Bool,
+) -> DrvEmbedEnv {
+  let dir = if inline_src || targets.length() == 0 {
+    "."
+  } else if fs_is_dir(world, targets[0]) {
+    targets[0]
+  } else {
+    let d = drv_parent_dir(targets[0])
+    if d.length() == 0 { "." } else { d }
+  }
+  drv_embed_env(dir, drv_normalize_path(drv_abs_path(world, dir)), None, defines, inline_blobs)
+}
+
+///|
+/// Parses `-D KEY=VALUE` / `-DKEY=VALUE` at `args[i]` into `defines`: the
+/// number of arguments consumed (`0` when `args[i]` is not `-D`), or an
+/// `E_INVALID_ARGS` message.
+fn drv_parse_define_flag(args : Array[String], i : Int, defines : Map[String, String]) -> Result[Int, String] {
+  let a = args[i]
+  if !drv_starts_with(a, "-D") {
+    return Ok(0)
+  }
+  let mut used = 1
+  let kv = if a == "-D" {
+    if i + 1 >= args.length() {
+      return Err("E_INVALID_ARGS: -D requires KEY=VALUE (e.g. -D GIT_SHA=abc123)")
+    }
+    used = 2
+    args[i + 1]
+  } else {
+    slice_str(a, 2, a.length())
+  }
+  let eq = drv_find_substr(kv, "=", 0)
+  if eq < 0 {
+    return Err(
+      "E_INVALID_ARGS: -D `" + kv + "` has no `=`: write -D " + kv + "=VALUE (or -D " + kv + "= for an empty value)",
+    )
+  }
+  let key = slice_str(kv, 0, eq)
+  let value = slice_str(kv, eq + 1, kv.length())
+  if !embed_define_key_ok(key) {
+    return Err(
+      "E_INVALID_ARGS: -D key `" + key + "` must match [A-Za-z_][A-Za-z0-9_]* (e.g. -D GIT_SHA=" + value + ")",
+    )
+  }
+  match defines.get(key) {
+    Some(prev) if prev != value =>
+      return Err(
+        "E_INVALID_ARGS: -D " + key + " is given twice with different values (`" + prev + "` and `" + value + "`): pass it once",
+      )
+    _ => ()
+  }
+  defines.set(key, value)
+  Ok(used)
+}
+
+///|
+/// The requests of one source of a package (a unit of a multi-file build).
+fn drv_embed_reqs_of_file(reqs : Array[EmbedReq], path : String) -> Array[EmbedReq] {
+  let out : Array[EmbedReq] = []
+  let mut i = 0
+  while i < reqs.length() {
+    if reqs[i].span.file == path {
+      out.push(reqs[i])
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// The blobs of several resolutions (the units of a package) as one.
+fn drv_embed_merge(parts : Array[EmbedResolved]) -> EmbedResolved {
+  let out = embed_resolved_empty()
+  let mut i = 0
+  while i < parts.length() {
+    let shas = parts[i].blob_bytes.keys()
+    let mut k = 0
+    while k < shas.length() {
+      match parts[i].blob_bytes.get(shas[k]) {
+        Some(b) => out.blob_bytes.set(shas[k], b)
+        None => ()
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Compile-time builtin inputs of a workspace package.
+fn drv_embed_env_node(world : World, node : PkgNodeInput) -> DrvEmbedEnv {
+  drv_embed_env(node.dir, drv_normalize_path(drv_abs_path(world, node.dir)), node.pkg_version, node.embed_defines, node.embed_inline)
+}
+
+///|
+/// Sets the invocation's `-D` set and blob mode on every package.
+fn drv_embed_set_nodes(nodes : Array[PkgNodeInput], defines : Map[String, String], inline_blobs : Bool) -> Unit {
+  let mut i = 0
+  while i < nodes.length() {
+    nodes[i].embed_defines = defines
+    nodes[i].embed_inline = inline_blobs
+    i = i + 1
+  }
+}
+
+///|
+/// CAS key of a blob data object path `<cache>/obj/<key>.o`.
+fn drv_embed_obj_key_of(obj : String) -> String {
+  let base = drv_path_basename(obj)
+  if drv_ends_with(base, ".o") { slice_str(base, 0, base.length() - 2) } else { base }
+}
+
+///|
+/// `env` as one string for a worker thread (`drv_embed_env_unpack`).
+fn drv_embed_env_pack(env : DrvEmbedEnv) -> String {
+  let defs : Array[String] = []
+  let keys = env.defines.keys()
+  drv_sort_strings(keys)
+  let mut i = 0
+  while i < keys.length() {
+    match env.defines.get(keys[i]) {
+      Some(v) => {
+        defs.push(keys[i])
+        defs.push(v)
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  drv_pack_str_list([
+    env.dir,
+    env.root,
+    match env.version { Some(_) => "1"  None => "0" },
+    match env.version { Some(v) => v  None => "" },
+    if env.inline_blobs { "1" } else { "0" },
+    drv_pack_str_list(defs),
+  ])
+}
+
+///|
+fn drv_embed_env_unpack(s : String) -> DrvEmbedEnv {
+  let f = drv_unpack_str_list(s)
+  let defines : Map[String, String] = Map([])
+  let defs = drv_unpack_str_list(f[5])
+  let mut i = 0
+  while i + 1 < defs.length() {
+    defines.set(defs[i], defs[i + 1])
+    i = i + 2
+  }
+  drv_embed_env(f[0], f[1], if f[2] == "1" { Some(f[3]) } else { None }, defines, f[4] == "1")
+}
+
+///|
+/// Compile-time builtin inputs of a `check --server` root package (read per
+/// request: the manifest's version as it is now).
+fn drv_server_embed_env(world : World, snap : DrvServerSnapshot) -> DrvEmbedEnv {
+  let dir = if snap.pinned_pkg_dir.length() > 0 {
+    snap.pinned_pkg_dir
+  } else if snap.manifest_mode && snap.manifest_dir.length() > 0 {
+    snap.manifest_dir
+  } else {
+    snap.root_dir
+  }
+  if snap.manifest_mode {
+    drv_embed_env_pkg_dir(world, dir, Map([]))
+  } else {
+    drv_embed_env(dir, drv_normalize_path(drv_abs_path(world, dir)), None, Map([]), false)
+  }
+}
+
+///|
+/// Compile-time builtin inputs of the package whose `pion.toml` is in `dir`.
+fn drv_embed_env_pkg_dir(world : World, dir : String, defines : Map[String, String]) -> DrvEmbedEnv {
+  let version = match fs_read_if_exists(world, drv_join_path(dir, "pion.toml")) {
+    Ok(Some(txt)) =>
+      match parse_pion_toml(txt) {
+        Ok(mf) => Some(mf.version)
+        Err(_) => None
+      }
+    _ => None
+  }
+  drv_embed_env(dir, drv_normalize_path(drv_abs_path(world, dir)), version, defines, false)
+}
+
+///|
+/// The request list text of `reqs` (`drv_embed_resolve`'s `reqs_text`)
+/// without reading anything.
+fn drv_embed_reqs_text(env : DrvEmbedEnv, reqs : Array[EmbedReq]) -> String {
+  let sorted = drv_embed_sorted_reqs(env, reqs)
+  let rsb = StringBuilder()
+  let mut i = 0
+  while i < sorted.length() {
+    let (rel_src, r) = sorted[i]
+    rsb.write_string(drv_embed_req_line(rel_src, r))
+    i = i + 1
+  }
+  rsb.to_string()
+}
+
+///|
+fn drv_embed_req_line(rel_src : String, r : EmbedReq) -> String {
+  r.kind.to_string() + "\t" + embed_hex_encode(r.arg) + "\t" + embed_hex_encode(rel_src) + "\t" +
+  r.span.line.to_string() + "\t" + r.span.col.to_string() + "\t" + r.at.line.to_string() + "\t" +
+  r.at.col.to_string() + "\n"
+}
+
+///|
+/// `reqs` resolved, reusing `pre` (a resolution of the same request list
+/// already made in this build, e.g. through `obj/<K0>.emb`) instead of
+/// reading the files again.
+fn drv_embed_resolve_once(
+  world : World,
+  env : DrvEmbedEnv,
+  pre : Option[EmbedResolved],
+  reqs : Array[EmbedReq],
+) -> EmbedResolved {
+  if reqs.length() == 0 {
+    return embed_resolved_empty()
+  }
+  match pre {
+    Some(p) if p.reqs_text.length() > 0 && p.reqs_text == drv_embed_reqs_text(env, reqs) => p
+    _ => drv_embed_resolve(world, env, reqs)
+  }
+}
+
+///|
+/// A type check whose compile-time builtin requests are not this command's to
+/// resolve (`query`, `doc`, `extract-lean`, the types of an imported package,
+/// a second check of files another `drv_tc` call already resolved): the
+/// counterpart of `drv_tc` with `env_of = None`, for code without a `World`.
+fn drv_tc_types(check : () -> CheckedPackage) -> CheckedPackage {
+  check()
+}
+
+///|
+/// `cli_compile_qbe_entry_opts` (a single package or file, Native or Wasm32,
+/// type-checked inside the core) as `drv_tc` sees it: its `embed=` hook
+/// resolves the requests once, with `drv_embed_resolve_once`.
+fn drv_tc_entry[T](compile : () -> T) -> T {
+  compile()
+}
+
+///|
+/// `cli_prepare_qbe_units` (the multi-file unit pipeline's type check) as
+/// `drv_tc` sees it: the units' requests are resolved right after, one unit
+/// at a time and once each, by `drv_embed_resolve_once` (reusing the
+/// resolution of a unit redirected through its `obj/<K0>.emb`).
+fn drv_tc_units(prepare : () -> Result[PreparedPackage, String]) -> Result[PreparedPackage, String] {
+  prepare()
+}
+
+///|
+/// The one place `compiler/src/cli` type-checks sources (`scripts/check-invariants.sh`
+/// fails on any other call of `check_source_files*` / `check_package*`): runs
+/// `check`, then resolves the compile-time builtin requests of the checked
+/// package once (`env_of`; `None` where the command resolves nothing: `query`,
+/// `doc`, `extract-lean`, the types of an imported package) and merges their
+/// diagnostics into the result in source order, so every command reports the
+/// same problems. `pre` is a resolution already made for the same requests
+/// (a `K0` miss redirected through `obj/<K0>.emb`): reused, nothing is read
+/// again. The resolution is what every later step uses (`drv_embed_compile`,
+/// lowering, blob objects): an embedded file is read exactly once.
+fn drv_tc(
+  world : World,
+  env_of : Option[() -> DrvEmbedEnv],
+  pre : Option[EmbedResolved],
+  check : () -> CheckedPackage,
+) -> (CheckedPackage, EmbedResolved) {
+  let cr = check()
+  let reqs = cr.tc.embed_reqs
+  if reqs.length() == 0 {
+    return (cr, embed_resolved_empty())
+  }
+  match env_of {
+    None => (cr, embed_resolved_empty())
+    Some(env_f) => {
+      let res = drv_embed_resolve_once(world, env_f(), pre, reqs)
+      if res.diags.length() > 0 {
+        let merged = drv_embed_merge_diags(cr.diagnostics, res.diags)
+        while cr.diagnostics.length() > 0 {
+          let _ = cr.diagnostics.pop()
+        }
+        let mut i = 0
+        while i < merged.length() {
+          cr.diagnostics.push(merged[i])
+          i = i + 1
+        }
+      }
+      (cr, res)
+    }
+  }
+}
+
+///|
+/// Stable merge of two diagnostic lists by file, line and column. Without
+/// resolution diagnostics (`b` empty) the type checker's list comes back as
+/// it is, in its own order: programs without builtins report exactly what
+/// they did before.
+fn drv_embed_merge_diags(a : Array[Diagnostic], b : Array[Diagnostic]) -> Array[Diagnostic] {
+  if b.length() == 0 {
+    return a
+  }
+  let out : Array[Diagnostic] = []
+  let mut i = 0
+  while i < a.length() {
+    out.push(a[i])
+    i = i + 1
+  }
+  i = 0
+  while i < b.length() {
+    out.push(b[i])
+    i = i + 1
+  }
+  // Insertion sort (stable): few diagnostics.
+  let mut x = 1
+  while x < out.length() {
+    let cur = out[x]
+    let mut y = x - 1
+    while y >= 0 && drv_embed_diag_lt(cur, out[y]) {
+      out[y + 1] = out[y]
+      y = y - 1
+    }
+    out[y + 1] = cur
+    x = x + 1
+  }
+  out
+}
+
+///|
+fn drv_embed_diag_lt(p : Diagnostic, q : Diagnostic) -> Bool {
+  if p.file != q.file {
+    return drv_str_lt(p.file, q.file)
+  }
+  if p.line != q.line {
+    return p.line < q.line
+  }
+  p.col < q.col
+}
+
+///|
+/// The one place blob data objects join a link: `objs` (with their CAS
+/// `keys`, parallel, or none) without repeated paths, then the data object of
+/// every blob of `parts` not already among them. Two packages embedding the
+/// same content share one object; every link (build, run, test, bench) and
+/// every per-package object list goes through here.
+fn drv_embed_link_inputs(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  sysroot : String,
+  parts : Array[EmbedResolved],
+  pin : Option[DrvCasPinSession],
+  objs : Array[String],
+  keys : Array[String],
+) -> Result[(Array[String], Array[String]), String] {
+  let with_keys = keys.length() == objs.length()
+  let seen : Map[String, Bool] = Map([])
+  let o2 : Array[String] = []
+  let k2 : Array[String] = []
+  let mut i = 0
+  while i < objs.length() {
+    if !seen.contains(objs[i]) {
+      seen.set(objs[i], true)
+      o2.push(objs[i])
+      if with_keys {
+        k2.push(keys[i])
+      }
+    }
+    i = i + 1
+  }
+  let merged = drv_embed_merge(parts)
+  if merged.blob_bytes.length() == 0 {
+    return Ok((o2, k2))
+  }
+  match drv_embed_blob_objs(world, cache_dir, qbe_target, apple_tools, sysroot, merged, pin) {
+    Err(e) => Err(e)
+    Ok(bo) => {
+      i = 0
+      while i < bo.length() {
+        if !seen.contains(bo[i]) {
+          seen.set(bo[i], true)
+          o2.push(bo[i])
+          if with_keys {
+            k2.push(drv_embed_obj_key_of(bo[i]))
+          }
+        }
+        i = i + 1
+      }
+      Ok((o2, k2))
+    }
+  }
+}
+
+///|
+/// `drv_embed_link_inputs` for a plain object list.
+fn drv_embed_link_objs(
+  world : World,
+  cache_dir : String,
+  qbe_target : String,
+  apple_tools : AppleTools,
+  sysroot : String,
+  parts : Array[EmbedResolved],
+  pin : DrvCasPinSession,
+  objs : Array[String],
+) -> Result[Array[String], String] {
+  match drv_embed_link_inputs(world, cache_dir, qbe_target, apple_tools, sysroot, parts, Some(pin), objs, []) {
+    Ok((o, _)) => Ok(o)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// The key a check-style lookup (signature and stub only) uses for a package
+/// whose `K0` is `k0`, and whether its recorded requests failed to resolve
+/// (then it must not hit: it is checked again, and the diagnostics come from
+/// that check), with the resolution itself (reused by `drv_tc`). A signature
+/// under `K0` means the package has no requests
+/// (`drv_embed_compile` never publishes one there otherwise); `sig_present`
+/// records that `stat` for the caller's hit check.
+fn drv_embed_check_key(
+  world : World,
+  cache_dir : String,
+  k0 : String,
+  env_of : () -> DrvEmbedEnv,
+  paths : Array[String],
+  pin : DrvCasPinSession,
+  sig_present : Map[String, Bool],
+) -> (String, Bool, EmbedResolved) {
+  let k0_sig = cache_dir + "/sig/" + k0 + ".pionsig"
+  if drv_is_regular_file(k0_sig) {
+    sig_present.set(k0_sig, true)
+    return (k0, false, embed_resolved_empty())
+  }
+  match drv_embed_redirect(world, cache_dir, k0, env_of(), paths, pin=Some(pin)) {
+    Some((k1, res)) => (k1, res.diags.length() > 0, res)
+    None => (k0, false, embed_resolved_empty())
+  }
+}
+
+
+///|
+/// The only writer of a compiled package's `.pionsig` / `.pionstub`
+/// (`scripts/check-invariants.sh` checks that no other code writes them).
+/// Writes `sig` to `sig_path` and `stub` to `stub_path` (`None`: signature
+/// only), except that a package with compile-time builtin requests
+/// (`has_reqs`) is never published under its `K0` (`key == k0`): its `K0` holds
+/// only the request record (`obj/<K0>.emb`), so a later lookup can never take
+/// an unchecked signature for a checked one. Returns what was written.
+fn drv_publish_sig_stub(
+  world : World,
+  k0 : String,
+  key : String,
+  has_reqs : Bool,
+  sig_path : String,
+  sig : String,
+  stub_path : String,
+  stub : Option[String],
+) -> (Bool, Bool) {
+  if has_reqs && key == k0 {
+    return (false, false)
+  }
+  let sig_ok = drv_write_cas_text_atomic(world, sig_path, sig)
+  let stub_ok = match stub {
+    Some(t) => drv_write_cas_text_atomic(world, stub_path, t)
+    None => true
+  }
+  (sig_ok, stub_ok)
+}
+
+///|
+/// The `-D` argument of `build` / `run` / `test` at `args[i]`: the number of
+/// arguments it takes (`0` when `args[i]` is not `-D`). An invalid one is
+/// skipped and its error kept in `errs`, which the command reports (as JSON
+/// under `--json`) once its arguments are parsed.
+fn drv_take_define_arg(args : Array[String], i : Int, defines : Map[String, String], errs : Array[String]) -> Int {
+  match drv_parse_define_flag(args, i, defines) {
+    Ok(nd) => nd
+    Err(msg) => {
+      errs.push(msg)
+      if args[i] == "-D" && i + 1 < args.length() { 2 } else { 1 }
+    }
+  }
+}
+
+///|
+extern "C" fn c_cli_embed_read(path : Ptr, root : Ptr, cap : Int64) -> Ptr = "pion_cli_embed_read"
+
+///|
+/// `path` opened once (`pion_cli_embed_read`): its bytes when the opened
+/// object is a regular file at or below `root` of at most `cap` bytes, else
+/// the code (-1 not found, -2 not a regular readable file, -3 outside `root`,
+/// -4 too large, -5 path of the opened file unknown).
+fn drv_embed_read_opened(path : String, root : String, cap : Int) -> Result[String, Int] {
+  let p = path
+  let r = root
+  let blk = c_cli_embed_read(drv_cpath(p), drv_cpath(r), cap.to_int64())
+  if ptr_is_null(blk) {
+    return Err(-2)
+  }
+  let n = ptr_read_i64(blk, 0L)
+  if n < 0L {
+    ptr_free(blk)
+    return Err(n.to_int())
+  }
+  let b = bytes_from_ptr(ptr_offset(blk, 8L), n.to_int())
+  ptr_free(blk)
+  Ok(b.to_string())
+}

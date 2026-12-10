@@ -225,6 +225,8 @@ This spec is the **single source of truth** shared by `runtime/`, `vendor/qbe/`,
         Non-git synthetic external cache paths retain path/git pin fallback.
         `root_pins` stops at external workspace boundaries, never folds explicitly aliased or `{ workspace = true }` dependencies, treats lower tiers as fallback only for names absent from higher tiers, fails closed when eligible candidates within the winning tier disagree on canonical directory or normalized git URL, and canonicalizes symlinked `PION_CACHE_DIR` ancestors on cold caches.
         When a workspace still loads multiple distinct `canon_id`s sharing the same `declared_name` and triggers `E_TYPE_MISMATCH`, the diagnostic `fixit` lists the conflicting sources (`git <url>@<rev> (subdir ...)` / `path <rel>`).
+   - **Build defines**: `-D KEY=VALUE` / `-DKEY=VALUE` (repeatable) on `build`/`run`/`test` (for `run`, before the input) set the value `build_define("KEY")` returns (§3.3). `KEY` must match `[A-Za-z_][A-Za-z0-9_]*`, `VALUE` is everything after the first `=` and may be empty;
+     a missing `=`, a bad key or one key given twice with different values is `E_INVALID_ARGS` (repeating an identical definition is accepted). Only the keys a package reads, with their values, enter that package's cache keys (§6), so the order of `-D` flags and keys no package reads never cause a rebuild.
 
 ---
 
@@ -843,6 +845,47 @@ bench "bench name" {
   - `s.to_int() -> Option[Int]`, `s.to_int64() -> Option[Int64]`, `s.to_double() -> Option[Double]` on `String` (`None` on any malformed or out-of-range input; no exceptions, no partial parses)
   - `o.is_some()`, `o.is_none()`, `o.unwrap_or(default)` on `Option[T]`
   - `r.is_ok()`, `r.is_err()`, `r.unwrap_or(default)` on `Result[T, E]`
+  - **Compile-time builtins** `include_str`, `include_bytes`, `pkg_version`, `build_define`: builtins like `black_box` (a package-level function, extern function, function-typed top-level `let` or callable local binding of the same name shadows them, and the call is then that ordinary call;
+    a bare builtin name is no value). A call may only be the whole initializer of a top-level, non-`#thread_local` `let`, whose declared type must be exactly the builtin's result type, with no implicit conversion (`dyn Trait` boxing included;
+    anything else is `E_TYPE_MISMATCH` on the `let`): `let HELP : String = include_str("help.txt")`, `let LOGO : ImmBytes = include_bytes("logo.png")`, `let VERSION : String = pkg_version()`, `let SHA : Option[String] = build_define("GIT_SHA")`.
+    Anywhere else (a function or method body, generic or not, a closure, a default argument, a `#json(default = ...)`, a local `let`, a larger expression such as `pkg_version() + "x"`, a `#thread_local` `let`) it is `E_EMBED_CONTEXT`, with a fix-it naming the `let` to declare.
+    Two positions are a known gap of the language today: a trait method's default argument and a closure parameter's default are neither type-checked nor evaluated (a concrete or generic-bound call that leaves out a trait method's argument receives a zero value, and through `dyn T` leaving it out is an arity error at compile time;
+    a closure's default is never applied), so a builtin call written there has no effect at all: no file is read, no request is recorded and no diagnostic is given.
+    Do not write one there: once the language checks trait method defaults where they are written and refuses closure parameter defaults at parse time, these become errors (`E_TRAIT_METHOD_SIGNATURE` at the trait declaration, `E_PARSE`).
+    The value is supplied by `pionc` at compile time as static immortal read-only data of that `let` (`libpionrt.a` +0 B, no initializer runs);
+    all code reads it through the `let`, dependents through its symbol (a package that writes a non-empty `.pionstub` writes such a `let` there as `= panic()`, never the call or the value;
+    a small generic-only package's empty stub makes dependents type-check its sources, still reading the value through the symbol), so generic code, default arguments and closures of any package may use the `let` freely:
+    - `include_str("rel/path") -> String`: the file's contents, which must be valid UTF-8 (`E_EMBED_INVALID_UTF8`; use `include_bytes` for binary data); a string literal.
+    - `include_bytes("rel/path") -> ImmBytes`: the file's bytes in a static immortal `PionBytes` (the §4.1 layout: tag `2`, flags `11`;
+      one object per content per compilation unit, so every evaluation in a unit returns the same object). Files of 4,096 bytes or more bypass the QBE text: the object's words are the data symbol `$pion_embed_<sha256>` (the bytes followed by one NUL), which Native links from a data-only object built once per content, target and compiler ABI (`obj/` CAS entry, built by QBE from a single quoted data item;
+      a blob no live code references is dropped by the linker's section GC, checked by `tests/e2e/embed_build_info` on macOS, Linux and Windows) and Wasm32 writes into the data segment as one raw item.
+      An `extern "C"` declaration binding a `pion_embed_<sha256>` symbol itself is FFI and as unchecked as any other `extern` binding.
+      `build --emit-ssa|--emit-asm|--emit-obj|--emit-staticlib|--emit-cdylib` keep every blob in the QBE text so those outputs stay self-contained.
+      Both paths read back the same bytes.
+    - Paths: a string literal using `/` separators, relative to the directory of the calling source file (`run -e` / `run -` code: the working directory). It must stay inside the package root (the directory holding the package's `pion.toml`;
+      for a manifest-less build the target directory, a single target file's directory, or the working directory for `-e` / stdin), both lexically and after resolving symbolic links.
+      Empty, NUL-holding or `\`-separated paths are `E_EMBED_PATH`;
+      absolute (`/x`, `//server/share/x`, `C:/x`) and drive-relative (`C:x`) paths, `..` that leaves the root and links that point outside it are `E_EMBED_ESCAPE`;
+      a missing file or a symbolic-link loop is `E_EMBED_NOT_FOUND`;
+      a directory, FIFO, device or unreadable file is `E_EMBED_NOT_FILE`;
+      a file over 16 MiB (`include_str`) or 256 MiB (`include_bytes`) is `E_EMBED_TOO_LARGE`, decided from its size before it is read (a file that grows past the limit while it is read is reported the same way).
+      The path checks explain a problem early;
+      the deciding checks (type, final path below the root, size) are made on the file as opened, which is the one read (`pion_cli_embed_read`, §4.2), so a path replaced between the checks and the open is refused too.
+    - `pkg_version() -> String`: the `[package] version` of the calling package's `pion.toml` (`E_EMBED_NO_VERSION` without one, e.g. a manifest-less build or `run -e`).
+      That is the package whose source writes the call, never the executable being built: a library's `pkg_version()` is the library's version, so an executable's version is read in the executable's package (`let VERSION : String = pkg_version()`, as `pionc init --template cli` writes it) and passed to its libraries as an argument.
+    - `build_define("KEY") -> Option[String]`: `Some(value)` for `pionc build|run|test -D KEY=VALUE`, else `None`. `KEY` must match `[A-Za-z_][A-Za-z0-9_]*`. Defines are global to the invocation.
+    - The argument must be a single string literal (none for `pkg_version`): anything else, including a nested builtin call, is `E_EMBED_ARG`, and nothing of that call is resolved.
+      All are ordinary diagnostics (§5.1) at the builtin's name, with a fix-it.
+    - Resolution: the type checker records each accepted call (kind, literal, call span);
+      after type checking, `pionc build|run|test|bench|check|lint` and `check --server` resolve the package's calls (reading each file once through `pion_cli_embed_read`, the manifest version and the `-D` set) into a table keyed by call span that lowering receives as a parameter, reporting every problem as a diagnostic at the call.
+      In `compiler/src/cli` every type check goes through one function, `drv_tc`, which resolves and merges these diagnostics, so every command reports the same ones (`scripts/check-invariants.sh` fails on a type check outside it).
+      Each resolution reads a file once, through that one entry, and its bytes are what that compilation uses (lowering, blob objects, other threads and worker processes receive them, never a path).
+      A package can be resolved more than once in one command, each time through the same entry, and only one resolution's result is used for its artifacts: a worker process that finds a cold package must move from `K0` to `K1` (exit 87) makes the parent resolve it again and dispatch it with that resolution, whose bytes and `K1` come from the same read;
+      `lint` resolves a package's production files again in its test view.
+      A failed resolution never crosses a thread or process boundary: whoever resolved it reports the package.
+      `check --server` resolves the dependencies' calls when it starts and on `reload`, and the checked package's calls on every request.
+      `pionc fmt|query|doc|emit-sig|extract-lean` resolve nothing.
+      No table or embedded content outlives the package compilation or the server request that resolved it.
 - Operators: `+`, `-`, `*`, `/`, `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`, `&`, `|`, `^`, `<<`, `>>`, unary `-`, range `..` / `..<` / `..=`, pipe `|>`, pattern test `is`, compound assign `+=`/`-=`/`*=`/`/=`/`%=`/`&=`/`|=`/`^=`/`<<=`/`>>=`, postfix `?`.
 - Equality & built-in `Eq` bound: `==` / `!=` compare by value and are defined on `Int`, `Int64`, `UInt`, `UInt64`, `Double`, `Float`, `Bool`, `Byte`, `Int8`, `Char`, `String` (content), `StrView` (content), `Bytes` (length + byte content;
   capacity is ignored), `BytesView` (length + content of the viewed range, regardless of owner or offset;
@@ -1496,6 +1539,9 @@ Process `argv` and `env_get` are UTF-8 on Windows too (see `pion_world_init` / `
     the `read`/`sha256` variants open once with `O_NONBLOCK | O_CLOEXEC | O_NOCTTY`, `fstat` before and after reading/hashing the same fd, and verify both `fstat` snapshots match and `size == bytes_read`: `pion_cli_read_file_with_fp` emits a header line of `s:<fp>` for stable files, `r:` for racy-but-consistent reads (so `--diag-compile` counts racy reads without a second `stat`), or empty on mismatch/non-regular/error, while `pion_cli_sha256_file_with_fp` keeps emitting a non-empty fingerprint only for stable `s:<fp>` files;
     `NULL` for a missing / non-regular path and always on Windows;
     backs the `hstat/` source-hash cache and `obj/<key>.osha` sidecars)
+  - `void*   pion_cli_embed_read(const char *path, const char *root, int64_t cap);` (the file of an `include_str` / `include_bytes` call, §3.3, opened once and checked as the opened object: a regular file (`fstat` / `GetFileInformationByHandle`) whose final path (`F_GETPATH` on macOS, `/proc/self/fd` on Linux, `GetFinalPathNameByHandleW` on Windows, case- and separator-insensitive there) lies at or below `root`, of at most `cap` bytes, then read from that handle with a bound of `cap + 1` bytes;
+    returns a `malloc`-allocated block, an `int64_t` byte count `n >= 0` followed by the `n` bytes, or a negative code alone: `-1` not found, `-2` not a regular readable file, `-3` outside `root`, `-4` over `cap`, `-5` final path unknown;
+    `NULL` only when out of memory)
   - `char*   pion_fs_readlink(const char *path);` (single-hop POSIX `readlink` returning a `malloc`-allocated raw symlink target string or `NULL` on non-link/error;
     returns `NULL` on Windows for fail-closed handling;
     used by `cstub` multi-hop symlink chain race checking)
@@ -2355,6 +2401,16 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
     Otherwise both macOS and Linux link through `$CXX`/`c++` (when `has_cxx`) or `$CC`/`cc` with argument order `obj_paths` (including `cstub_*.o`) → `libpionrt.a` → `objects` → `-L<search_paths>` → `-Wl,-rpath,<rpaths>` → (macOS: `-framework <fw>`) → `-l<libs>` → `flags` → (Linux: `-lm -lpthread`).
     Linux ELF executables and shared libraries (not Android, whose loader before API 23 reads only SysV `.hash`) also get `-Wl,--hash-style=gnu`, so only `.gnu.hash` is emitted (about 1 KB less than with a SysV `.hash` beside it), unless a `flags` entry sets the hash style itself — `--hash-style[=…]` as its own argument (also after `-Xlinker`) or as a comma-separated item of `-Wl,…` (`-Wl,--hash-style=both`, `-Wl,--hash-style,sysv`) — which is then left to the user (a path such as `-Wl,-rpath,/opt/hash-style/lib` is not).
     Both `pionc build`/`run` and `pionc test` include all resolved link options plus pure-content fingerprints (explicit CAS keys for CAS-produced `.o`s, streaming `pion_cli_sha256_file` for external `objects` and `.rc` resource directories — zero `mtime` in any CAS key so cross-runner cache restores achieve 100% HIT).
+  - **Compile-time builtins** (§3.3) and the CAS: every cache key (`cas_compute_key`, `cas_compute_unit_key`, the test source key) stays a function of the sources, signatures and options (`K0`), and so is a package's (unit's) list of builtin calls.
+    A package without such calls is looked up and stored under `K0` exactly as before: no extra hashing or I/O on a hit, and on a miss one failed probe of `obj/<K0>.emb` (113 failed system calls in a cold build of the compiler's 53 units, about 1 ms).
+    A package with calls stores nothing under `K0` but `obj/<K0>.emb` (`pion-embed-req-v1\t<K0>\t<lines>\t<sha256 of the body>` and one line per call: kind, hex literal, hex source path below the package root, call line and column, name line and column;
+    written atomically and recorded in the CAS index under `K0`;
+    the one function that writes `.pionsig` / `.pionstub`, `drv_publish_sig_stub`, refuses a package with calls under its `K0`, and `scripts/check-invariants.sh` checks that nothing else writes them), and every artifact (`.pionsig`, `.pionstub`, `.ssa`, `.o`, unit manifest, test metadata, check signatures;
+    a unit's `usig/` signature stays keyed by its source, which alone determines it) under `K1 = sha256("pion-embed-k1\n" + K0 + "\n" + digest)`, where the digest covers each requested file's path below the resolved package root and content SHA-256, the package version and the value (or absence) of each requested define, and the self-contained blob mode.
+    Only a `K0` miss reads `obj/<K0>.emb` (a missing, truncated, altered or other-version record is a plain miss), resolves it again (so a file deleted since the last build fails `check` and `build` alike) and looks up `K1`;
+    a compilation records the list it found and moves a package compiled for the first time since its sources changed from `K0` to `K1`. A list that differs from the one recorded for the same `K0` is `E_EMBED_INTERNAL`. Editing an embedded file rebuilds the packages (units) that embed it;
+    their signature bytes are unchanged, so dependents hit.
+    A multi-file unit's `K1` covers only that unit's calls.
 - **Standard library dependencies (`{ std = true }`)**: `<name> = { std = true }` (optionally `package = "<std name>"` to alias it) depends on package `<name>` of the standard library that ships with the running `pionc`, the way Go's `GOROOT/src`, Rust's sysroot or Zig's `lib/std` do: its version is the toolchain's. There is no implicit import (`std/json` coexists with a registry `json` under another alias). `std = true` excludes `path`, `git`, `tag`, `rev`, `branch`, `subdir`, `registry`, `version` and `workspace = true` (manifest error with the line number);
   `std = false` is the same as leaving the key out, and `[workspace.dependencies]` may declare it for members to inherit with `{ workspace = true }`.
   - **Resolution** (same order as the runtime sources): `$PION_SRC/std` (a source checkout), `<pionc dir>/../share/pion/std` (an installed prefix or release archive), `<pionc dir>/../std` (`out/pionc*` of a checkout);

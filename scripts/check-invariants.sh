@@ -63,6 +63,180 @@ MAX_PIR_TREE_FNS = 165            # Bounded LBlock/LStmt/LExpr helper fns across
 PIR_TREE_SIG_RE = re.compile(r"\b(?:LBlock|LStmt|LExpr)\b")
 
 
+CLI_SIG_WRITE_RE = re.compile(r"drv_write_cas_text_atomic\(\s*world\s*,\s*[A-Za-z_.]*(sig|stub)_path\b")
+CLI_RAW_TC_RE = re.compile(r"\b(check_source_files\w*|check_package\w*|check_parsed_files\w*|cli_prepare_qbe_units\w*|cli_compile_qbe_entry\w*)\s*\(")
+CLI_TC_WRAPPERS = ("drv_tc", "drv_tc_types", "drv_tc_units", "drv_tc_entry")
+CLI_EMBED_READ_OK = {"drv_embed_read_emb", "drv_server_embed_env", "drv_embed_env_pkg_dir", "drv_embed_read_opened"}
+
+
+def _pion_code_only(text: str) -> str:
+    """`text` with string literal contents and `//` comments blanked (same
+    length, newlines kept), so brackets and names are only code."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if c == "#" and i + 1 < n and text[i + 1] == "|":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if c == '"':
+            out.append('"')
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append('"')
+                i += 1
+            continue
+        if c == "'" and i + 2 < n and (text[i + 2] == "'" or (text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'")):
+            k = i + (4 if text[i + 1] == "\\" else 3)
+            out.append(" " * (k - i))
+            i = k
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _fn_spans(code: str) -> list:
+    """(name, start, end) of each top-level `fn`."""
+    starts = [(m.group(1), m.start()) for m in re.finditer(r"^(?:pub )?fn ([A-Za-z0-9_]+)", code, re.M)]
+    spans = []
+    for k, (nm, st) in enumerate(starts):
+        en = starts[k + 1][1] if k + 1 < len(starts) else len(code)
+        spans.append((nm, st, en))
+    return spans
+
+
+def _fn_at(spans: list, pos: int) -> str:
+    for nm, st, en in spans:
+        if st <= pos < en:
+            return nm
+    return ""
+
+
+def _inside_tc_wrapper(code: str, pos: int) -> bool:
+    """Whether `pos` lies in a closure passed directly to one of
+    CLI_TC_WRAPPERS: the innermost enclosing `fn(...) {` closure (blocks such
+    as `if ... {` in between are skipped) must be an argument of a call whose
+    callee is a wrapper."""
+    stack = []
+    for k in range(pos):
+        c = code[k]
+        if c in "({[":
+            stack.append(k)
+        elif c in ")}]":
+            if stack:
+                stack.pop()
+    for idx in range(len(stack) - 1, -1, -1):
+        b = stack[idx]
+        if code[b] != "{":
+            continue
+        head = code[max(0, b - 200):b].rstrip()
+        if not re.search(r"\bfn\s*\([^()]*\)\s*(->\s*[^{}]*)?$", head):
+            continue
+        # The closure: its enclosing bracket must be the `(` of a wrapper call.
+        for up in range(idx - 1, -1, -1):
+            o = stack[up]
+            if code[o] == "(":
+                callee = re.search(r"([A-Za-z0-9_]+)\s*(\[[^\]]*\])?\s*$", code[max(0, o - 80):o])
+                return bool(callee) and callee.group(1) in CLI_TC_WRAPPERS
+            return False
+        return False
+    return False
+
+
+def check_cli_seams(files: dict) -> list:
+    """8. `.pionsig` / `.pionstub` are written only by `drv_publish_sig_stub`.
+    9. Every type check goes through `drv_tc` (or `drv_tc_types` /
+       `drv_tc_units` / `drv_tc_entry`): a raw call must sit in a closure
+       passed directly to one of them.
+    10. An embedded file is read only through `drv_embed_read_opened`, which
+       only `drv_embed_read_file` calls; no other file read in
+       `embed_drv.pion` but the `.emb` record and the manifest version."""
+    errs = []
+    for fname, text in sorted(files.items()):
+        code = _pion_code_only(text)
+        spans = _fn_spans(code)
+        line_of = lambda pos: code.count("\n", 0, pos) + 1
+        for m in CLI_SIG_WRITE_RE.finditer(code):
+            fn = _fn_at(spans, m.start())
+            if fn != "drv_publish_sig_stub":
+                errs.append(f"[sig-publish] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) writes a signature/stub; use `drv_publish_sig_stub`")
+        for m in CLI_RAW_TC_RE.finditer(code):
+            fn = _fn_at(spans, m.start())
+            if fn in CLI_TC_WRAPPERS or re.match(r"(pub )?fn ", code[code.rfind("\n", 0, m.start()) + 1:m.start()].strip() + " "):
+                continue
+            if not _inside_tc_wrapper(code, m.start()):
+                errs.append(f"[tc-entry] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) type-checks outside `drv_tc`")
+        for m in re.finditer(r"\b(c_cli_embed_read|pion_cli_embed_read)\s*\(", code):
+            if re.search(r"\bfn\s+$", code[code.rfind("\n", 0, m.start()) + 1:m.start()]):
+                continue  # the `extern "C" fn` declaration itself
+            fn = _fn_at(spans, m.start())
+            if fn != "drv_embed_read_opened":
+                errs.append(f"[embed-read] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) opens an embedded file outside `drv_embed_read_opened`")
+        for m in re.finditer(r"\bdrv_embed_read_opened\s*\(", code):
+            fn = _fn_at(spans, m.start())
+            if fn not in ("drv_embed_read_file", "drv_embed_read_opened"):
+                errs.append(f"[embed-read] compiler/src/cli/{fname}:{line_of(m.start())} (fn `{fn}`) calls `drv_embed_read_opened` outside `drv_embed_read_file`")
+        if fname == "embed_drv.pion":
+            for m in re.finditer(r"\b(fs_read\w*|fs_mmap_ro|pion_cli_read_file\w*|c_cli_read_file\w*)\s*\(", code):
+                fn = _fn_at(spans, m.start())
+                if fn not in CLI_EMBED_READ_OK:
+                    errs.append(f"[embed-read] compiler/src/cli/embed_drv.pion:{line_of(m.start())} (fn `{fn}`) reads a file outside `drv_embed_read_opened`")
+    return errs
+
+
+def cli_seams_self_test() -> list:
+    """Violations each rule must catch, and forms it must accept."""
+    bad = {
+        "plain fn": "fn f() -> Unit {\n  let cr = check_source_files_full(\"p\", [], [])\n}\n",
+        "closure not passed to a wrapper": "fn f() -> Unit {\n  let g = fn() {\n    check_source_files_full(\"p\", [], [])\n  }\n}\n",
+        "after a finished wrapper call": "fn f() -> Unit {\n  let a = drv_tc_types(fn() { x() })\n  let g = fn() {\n    check_package_x(1)\n  }\n}\n",
+        "wrapper named, not called": "fn f() -> Unit {\n  let h = drv_tc_types\n  let g = fn() {\n    check_source_files_full(\"p\", [], [])\n  }\n}\n",
+        "wrapper state across fns": "fn a() -> Unit {\n  let x = drv_tc(world, None, None,\n}\n\nfn b() -> Unit {\n  let g = fn() {\n    check_source_files_full(\"p\", [], [])\n  }\n}\n",
+        "core entry": "fn f() -> Unit {\n  let c = cli_compile_qbe_entry_opts(\"p\", [], [])\n}\n",
+        "units": "fn f() -> Unit {\n  let c = cli_prepare_qbe_units_selective(\"p\")\n}\n",
+        "parsed": "fn f() -> Unit {\n  let c = check_parsed_files_with_imports_mapped(\"p\")\n}\n",
+        "nested closure in a wrapper closure": "fn f() -> Unit {\n  drv_tc_types(fn() {\n    let g = fn() { check_source_files_full(\"p\", [], []) }\n    g()\n  })\n}\n",
+        "embed read outside": "fn other() -> Unit {\n  let r = c_cli_embed_read(p, r, 1L)\n}\n",
+        "read_opened caller": "fn other() -> Unit {\n  let r = drv_embed_read_opened(p, r, 1)\n}\n",
+        "embed_drv fs_read": "fn drv_embed_x(world : World) -> Unit {\n  let t = fs_read(world, p)\n}\n",
+        "embed_drv mmap": "fn drv_embed_x(world : World) -> Unit {\n  let t = fs_mmap_ro(world, p)\n}\n",
+        "sig write": "fn f(world : World) -> Unit {\n  let _ = drv_write_cas_text_atomic(world, sig_path, s)\n}\n",
+    }
+    good = {
+        "multi-line wrapper": "fn f() -> Unit {\n  let (cr, r) = drv_tc(world, Some(fn() { env() }), None, fn() {\n    check_source_files_full(\n      \"p\",\n      [],\n      [],\n    )\n  })\n}\n",
+        "one-line wrapper": "fn f() -> Unit {\n  let cr = drv_tc_types(fn() { check_source_files_full(\"p\", [], []) })\n}\n",
+        "branches inside a wrapper closure": "fn f() -> Unit {\n  let (cr, _) = drv_tc(world, None, None, fn() {\n    if t {\n      check_parsed_files_with_imports_types(a)\n    } else {\n      check_parsed_files_with_imports_mapped(a)\n    }\n  })\n}\n",
+        "units and entry wrappers": "fn f() -> Unit {\n  let p = drv_tc_units(fn() { cli_prepare_qbe_units(n, p, s) })\n  let c = drv_tc_entry(fn() {\n    cli_compile_qbe_entry_opts(\n      n,\n    )\n  })\n}\n",
+        "mention in a string or comment": "fn f() -> Unit {\n  // check_source_files_full(...) is wrapped elsewhere\n  let s = \"check_source_files_full(\"\n}\n",
+        "the wrappers themselves": "fn drv_tc_units(prepare : () -> R) -> R {\n  prepare()\n}\n",
+        "embed reads in place": "fn drv_embed_read_opened(path : String) -> Unit {\n  let p = c_cli_embed_read(a, b, c)\n}\n\nfn drv_embed_read_file() -> Unit {\n  let x = drv_embed_read_opened(a, b, c)\n}\n\nfn drv_embed_read_emb(world : World) -> Unit {\n  let t = fs_read_if_exists(world, p)\n}\n",
+    }
+    errs = []
+    for label, src in bad.items():
+        if not check_cli_seams({"embed_drv.pion" if "embed_drv" in label else "main.pion": src}):
+            errs.append(f"cli seams self-test: not caught: {label}")
+    for label, src in good.items():
+        got = check_cli_seams({"embed_drv.pion": src})
+        if got:
+            errs.append(f"cli seams self-test: false positive ({label}): {got}")
+    return errs
+
+
 def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
     errors: list[str] = []
 
@@ -261,6 +435,16 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
                     f"[qbe-budget] compiler/src/core/qbe.pion is {qbe_loc} LOC (limit <= {MAX_QBE_LOC})"
                 )
 
+    # 8.-10. compiler/src/cli seams of the compile-time builtins (SPEC.md §3.3, §6).
+    cli_dir = os.path.join(repo_root, "compiler", "src", "cli")
+    if os.path.isdir(cli_dir):
+        cli_files = {}
+        for fname in sorted(os.listdir(cli_dir)):
+            if fname.endswith(".pion"):
+                with open(os.path.join(cli_dir, fname), encoding="utf-8") as f:
+                    cli_files[fname] = f.read()
+        errors.extend(check_cli_seams(cli_files))
+
     # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
     import subprocess as git_sp
     try:
@@ -416,7 +600,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates)")
+    seam_errs = cli_seams_self_test()
+    if seam_errs:
+        for e in seam_errs:
+            print("FAIL self-test: " + e, file=sys.stderr)
+        return 1
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms)")
     return 0
 
 

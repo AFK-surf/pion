@@ -5064,6 +5064,51 @@ static void test_fs_lstat_kind(void) {
         assert(got_mem && strcmp(got_mem, sha_cases[ci].hex) == 0);
         free(got_mem);
     }
+    /* pion_cli_embed_read: the opened file itself is checked (kind, final
+     * path below the root, size) and read with a bound. */
+    {
+        f = fopen(file, "wb");
+        assert(f);
+        assert(fwrite("embed", 1, 5, f) == 5);
+        fclose(f);
+        char *croot = pion_fs_canon_path(base);
+        char *cfile = pion_fs_canon_path(file);
+        assert(croot && cfile);
+        int64_t n = -9;
+        void *blk = pion_cli_embed_read(cfile, croot, 5);
+        assert(blk);
+        memcpy(&n, blk, sizeof(n));
+        assert(n == 5 && memcmp((char *)blk + sizeof(int64_t), "embed", 5) == 0);
+        free(blk);
+        static const struct { int which; int64_t cap; int64_t want; } er[] = {
+            { 0, 4, -4 },   /* over the cap */
+            { 1, 64, -3 },  /* root is the file's sibling, not its parent */
+            { 2, 64, -1 },  /* missing */
+            { 3, 64, -2 },  /* a directory */
+            { 0, -1, -2 },  /* bad cap */
+        };
+        size_t rl = strlen(croot);
+        char *sib = (char *)malloc(rl + 3);
+        assert(sib);
+        memcpy(sib, croot, rl);
+        memcpy(sib + rl, "x", 2);
+        char *miss = (char *)malloc(strlen(cfile) + 3);
+        assert(miss);
+        sprintf(miss, "%s.q", cfile);
+        for (size_t ei = 0; ei < sizeof(er) / sizeof(er[0]); ei++) {
+            const char *pth = er[ei].which == 2 ? miss : er[ei].which == 3 ? croot : cfile;
+            const char *rt = er[ei].which == 1 ? sib : croot;
+            void *b2 = pion_cli_embed_read(pth, rt, er[ei].cap);
+            assert(b2);
+            memcpy(&n, b2, sizeof(n));
+            assert(n == er[ei].want);
+            free(b2);
+        }
+        free(sib);
+        free(miss);
+        free(croot);
+        free(cfile);
+    }
     /* pion_cli_sha256_bytes: NULL/negative/zero -> empty, misaligned offsets match pion_sha256_hex */
     {
         char *h0 = pion_cli_sha256_bytes(NULL, 0);

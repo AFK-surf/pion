@@ -43,6 +43,9 @@ fn docs_index_text() -> String {
   #|Standard library (`os`, `proc`, `json`, `http`, `tls`, ...) ships with pionc: `os = { std = true }` (`pionc add --std os`), no git rev, works `--offline`.
   #|@E pub_use use,reexport,re-export,facade §3.2 `pub use` re-exports
   #|`import "a"` then `pub use a::Foo` / `pub use a::Foo as Bar`: downstream `b::Bar` is `a::Foo` (same type, no wrapper, no `import "a"` needed). One explicit `pub` symbol per line; no `*`, no bare `use`.
+  #|@E embed include_str,include_bytes,pkg_version,build_define,go_embed,ldflags,version §3.3 Compile-time files and build info
+  #|Only as the whole initializer of a top-level `let`: `let HELP : String = include_str("help.txt")`, `let LOGO : ImmBytes = include_bytes("logo.png")` (path a string literal relative to the source file, inside the package), `let VERSION : String = pkg_version()` (`[package] version` of the package that writes the call, not of the executable: read it in the executable's package and pass it to libraries), `let SHA : Option[String] = build_define("GIT_SHA")` (`pionc build|run|test -D GIT_SHA=$(git rev-parse HEAD)`).
+  #|- Static immortal data of that `let`, resolved by pionc after type checking; use the `let` anywhere (generic code, default arguments, other packages). Anywhere else the call is `E_EMBED_CONTEXT`. Contents, version and the `-D` values a package reads are part of its cache keys. A user definition of the same name wins, as for every builtin.
   #|@E test tests,debug_assert,bench,bench_loop §3.2 `test` and `bench` blocks
   #|`test "t" { debug_assert(f() == 3, "f") }` runs under `pionc test`; `bench "b" { bench_loop { f() } }` under `pionc bench`. `test "io" (w : World) { ... }` gets the test binary's `World` for IO (`E_TEST_PARAMS` for any other parameter list).
   #|@S types
@@ -158,6 +161,16 @@ fn docs_index_text() -> String {
   #|@E E_IMPORT_CYCLE - §6 Cyclic package dependency; split out the shared code
   #|@E E_UNKNOWN_PACKAGE - §6 Package not declared in `pion.toml` (`pionc add`)
   #|@E E_INTERNAL_STUB - §6 `.pionstub` round-trip failure under `PION_STRICT_STUB=1` (compiler bug)
+  #|@E E_EMBED_ARG - §3.3 Compile-time builtin needs a string literal argument (no argument for `pkg_version()`), or a define key `[A-Za-z_][A-Za-z0-9_]*`
+  #|@E E_EMBED_CONTEXT - §3.3 Compile-time builtin anywhere but as the whole initializer of a top-level `let`; declare `let NAME : T = include_str("...")` and use `NAME`
+  #|@E E_EMBED_ESCAPE - §3.3 Embedded path is absolute or leaves the package root (`..`, symbolic link); keep the file inside the package
+  #|@E E_EMBED_INTERNAL - §3.3 A package's compile-time requests differ from the ones recorded for the same sources (compiler bug)
+  #|@E E_EMBED_INVALID_UTF8 - §3.3 `include_str` file is not UTF-8; use `include_bytes`
+  #|@E E_EMBED_NOT_FILE - §3.3 Embedded path names a directory or a non-regular file
+  #|@E E_EMBED_NOT_FOUND - §3.3 Embedded file does not exist (paths are relative to the source file)
+  #|@E E_EMBED_NO_VERSION - §3.3 `pkg_version()` outside a package with a `pion.toml`
+  #|@E E_EMBED_PATH - §3.3 Embedded path is empty, holds NUL or uses `\`; write it with `/`
+  #|@E E_EMBED_TOO_LARGE - §3.3 Embedded file over the limit (16 MiB `include_str`, 256 MiB `include_bytes`; also when it grows past it while read); load it at run time
   #|@E E_INVALID_ARGS - §5 Bad command-line arguments (see `pionc --help`)
   #|@E E_INTERNAL_ARTIFACT_INPUT - §5 A `.pionstub` / `.pionsig` path was given as source; these are compiler-internal CAS files, pass `.pion` files or a package directory
   #|@E E_INVALID_MANIFEST - §6 Unreadable or invalid `pion.toml`
@@ -258,7 +271,7 @@ fn docs_index_text() -> String {
   #|@E query - §5.2 pionc query
   #|@E emit-sig - - pionc emit-sig
   #|@E build cross,cross-compile,zig,musl,glibc,strip §6.1 pionc build
-  #|`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`, …; with no `CC` set Zig (`PATH` / `PION_ZIG`) or a distro cross GCC is used automatically. Several at once: `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols (PE links by Zig / llvm-mingw have none anyway). `CC="zig cc"` / `CC="ccache gcc"` are split into words. Cross failures: `E_CROSS_C_SOURCE` / `E_CROSS_LINK` name the package and its `[link.<os>] libs`; the target's sysroot must provide them. In CI, cache the Zig distribution but not its global cache: Zig keys it on inode numbers, so a restored copy always misses.
+  #|`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`, …; with no `CC` set Zig (`PATH` / `PION_ZIG`) or a distro cross GCC is used automatically. Several at once: `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols (PE links by Zig / llvm-mingw have none anyway). `CC="zig cc"` / `CC="ccache gcc"` are split into words. Cross failures: `E_CROSS_C_SOURCE` / `E_CROSS_LINK` name the package and its `[link.<os>] libs`; the target's sysroot must provide them. In CI, cache the Zig distribution but not its global cache: Zig keys it on inode numbers, so a restored copy always misses. `-D KEY=VALUE` (repeatable, also `run`/`test`) sets the value `build_define("KEY")` reads.
   #|@E run - §5.10 pionc run
   #|@E diag deps,ldd,otool,imports,glibc §6.1 pionc diag
   #|`deps` lists an executable's dynamic dependencies (ELF `NEEDED` + highest `GLIBC_x.y`, Mach-O dylibs, PE import DLLs) and gates them: `--allow-system`, `--allow <lib,...>`, `--max-glibc 2.28`, `--max-macos 11.0`, `--static` (a gate on a field the binary does not record rejects). `wasm-size` attributes Wasm32 code/dominator/what-if-cut bytes; `native-size` attributes ELF64/Mach-O64/PE32+ executable sections, per-package `.text` bytes (the standard library's C glue as `<pkg> (native)`), direct `init_consts`/`init_chunk_*` body bytes (not transitive reachability), and canon-hash-normalized `--diff` deltas.

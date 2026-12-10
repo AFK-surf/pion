@@ -3955,6 +3955,112 @@ char *pion_cli_cas_dir_stats_nofollow(const char *root_dir, const char *subdir) 
     return out;
 }
 
+
+/* pion_cli_embed_read: a compile-time builtin's file, opened once and checked
+ * as that opened object (no check-then-open gap): it must be a regular file
+ * whose final path lies at or below `root` (the resolved package root), of at
+ * most `cap` bytes. Returns a malloc'd block: int64 at offset 0 = the byte
+ * count n (>= 0) followed by the n bytes, or a negative code alone: -1 not
+ * found, -2 not a regular readable file, -3 outside `root`, -4 over `cap`,
+ * -5 the opened file's path is unknown. NULL only when out of memory. */
+static void *pion_cli_embed_code(int64_t code) {
+    int64_t *b = (int64_t *)malloc(sizeof(int64_t));
+    if (b) b[0] = code;
+    return b;
+}
+
+static int pion_cli_embed_wchar_eq(wchar_t a, wchar_t b) {
+    if (a == L'/') a = L'\\';
+    if (b == L'/') b = L'\\';
+    if (a >= L'A' && a <= L'Z') a = (wchar_t)(a - L'A' + L'a');
+    if (b >= L'A' && b <= L'Z') b = (wchar_t)(b - L'A' + L'a');
+    return a == b;
+}
+
+void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
+    if (!path || !*path || !root || !*root || cap < 0) return pion_cli_embed_code(-2);
+    wchar_t *wp = pion_cli_utf8_to_wide(path, strlen(path));
+    wchar_t *wr = pion_cli_utf8_to_wide(root, strlen(root));
+    if (!wp || !wr) {
+        free(wp);
+        free(wr);
+        return pion_cli_embed_code(-2);
+    }
+    HANDLE h = CreateFileW(wp, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        free(wr);
+        return pion_cli_embed_code((e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ||
+                                    e == ERROR_CANT_RESOLVE_FILENAME) ? -1 : -2);
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &fi) ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        CloseHandle(h);
+        free(wr);
+        return pion_cli_embed_code(-2);
+    }
+    wchar_t *src = NULL;
+    DWORD slen = 0;
+    wchar_t *wbuf = pion_cli_final_path(h, &src, &slen);
+    if (!wbuf) {
+        CloseHandle(h);
+        free(wr);
+        return pion_cli_embed_code(-5);
+    }
+    size_t rl = wcslen(wr);
+    while (rl > 1 && (wr[rl - 1] == L'\\' || wr[rl - 1] == L'/')) rl--;
+    int inside = (size_t)slen >= rl;
+    for (size_t i = 0; inside && i < rl; i++) {
+        if (!pion_cli_embed_wchar_eq(src[i], wr[i])) inside = 0;
+    }
+    if (inside && (size_t)slen > rl && src[rl] != L'\\' && src[rl] != L'/') inside = 0;
+    free(wbuf);
+    free(wr);
+    if (!inside) {
+        CloseHandle(h);
+        return pion_cli_embed_code(-3);
+    }
+    uint64_t size = ((uint64_t)fi.nFileSizeHigh << 32) | (uint64_t)fi.nFileSizeLow;
+    if (size > (uint64_t)cap) {
+        CloseHandle(h);
+        return pion_cli_embed_code(-4);
+    }
+    size_t want = (size_t)size;
+    char *blk = (char *)malloc(sizeof(int64_t) + want + 1);
+    if (!blk) {
+        CloseHandle(h);
+        return NULL;
+    }
+    size_t total = 0;
+    for (;;) {
+        size_t room = want + 1 - total;
+        if (room == 0) break;
+        DWORD got = 0;
+        DWORD ask = (DWORD)(room > 0x40000000u ? 0x40000000u : room);
+        if (!ReadFile(h, blk + sizeof(int64_t) + total, ask, &got, NULL)) {
+            free(blk);
+            CloseHandle(h);
+            return pion_cli_embed_code(-2);
+        }
+        if (got == 0) break;
+        total += got;
+        if (total > want) break;
+    }
+    CloseHandle(h);
+    if (total > want || (int64_t)total > cap) {
+        free(blk);
+        return pion_cli_embed_code(-4);
+    }
+    int64_t n = (int64_t)total;
+    memcpy(blk, &n, sizeof(n));
+    return blk;
+}
+
+
 #else /* POSIX */
 
 static int64_t pion_cli_stat_mtime_ms(const struct stat *st) {
@@ -4494,6 +4600,92 @@ void pion_cli_close_locked_fd(int64_t handle) {
     int fd = (int)handle;
     (void)flock(fd, LOCK_UN);
     close(fd);
+}
+
+/* pion_cli_embed_read: see the Windows definition above (same contract). */
+static void *pion_cli_embed_code(int64_t code) {
+    int64_t *b = (int64_t *)malloc(sizeof(int64_t));
+    if (b) b[0] = code;
+    return b;
+}
+
+void *pion_cli_embed_read(const char *path, const char *root, int64_t cap) {
+    if (!path || !*path || !root || !*root || cap < 0) return pion_cli_embed_code(-2);
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return pion_cli_embed_code((errno == ENOENT || errno == ELOOP || errno == ENOTDIR) ? -1 : -2);
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return pion_cli_embed_code(-2);
+    }
+    /* The opened object's own path, not the name that was opened. */
+    char real[4096];
+#if defined(__APPLE__)
+    if (fcntl(fd, F_GETPATH, real) == -1) {
+        close(fd);
+        return pion_cli_embed_code(-5);
+    }
+#elif defined(__linux__)
+    {
+        char link[64];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        ssize_t rn = readlink(link, real, sizeof(real) - 1);
+        if (rn <= 0 || (size_t)rn >= sizeof(real) - 1) {
+            close(fd);
+            return pion_cli_embed_code(-5);
+        }
+        real[rn] = '\0';
+    }
+#else
+    close(fd);
+    return pion_cli_embed_code(-5);
+#endif
+    size_t rl = strlen(root);
+    while (rl > 1 && root[rl - 1] == '/') rl--;
+    int inside = strncmp(real, root, rl) == 0 &&
+                 (real[rl] == '\0' || real[rl] == '/' || (rl == 1 && root[0] == '/'));
+    if (!inside) {
+        close(fd);
+        return pion_cli_embed_code(-3);
+    }
+    if ((uint64_t)st.st_size > (uint64_t)cap) {
+        close(fd);
+        return pion_cli_embed_code(-4);
+    }
+    size_t want = (size_t)st.st_size;
+    char *blk = (char *)malloc(sizeof(int64_t) + want + 1);
+    if (!blk) {
+        close(fd);
+        return NULL;
+    }
+    size_t total = 0;
+    for (;;) {
+        size_t room = want + 1 - total;
+        if (room == 0) break;
+        ssize_t got = read(fd, blk + sizeof(int64_t) + total, room > (1u << 30) ? (1u << 30) : room);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            free(blk);
+            close(fd);
+            return pion_cli_embed_code(-2);
+        }
+        if (got == 0) break;
+        total += (size_t)got;
+        if (total > want) break;
+    }
+    close(fd);
+    if (total > want || (int64_t)total > cap) {
+        free(blk);
+        return pion_cli_embed_code(-4);
+    }
+    int64_t n = (int64_t)total;
+    memcpy(blk, &n, sizeof(n));
+    return blk;
 }
 
 #endif /* _WIN32 */

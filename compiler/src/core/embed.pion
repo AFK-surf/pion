@@ -1,0 +1,531 @@
+///| Compile-time builtins (SPEC §3.3): `include_str`, `include_bytes`,
+///| `pkg_version` and `build_define` (+ `pionc build|run|test -D KEY=VALUE`).
+///|
+///| They are ordinary builtins whose value the driver supplies:
+///|   1. the type checker accepts a call only as the whole initializer of a
+///|      top-level `let` (with a single string-literal argument) and appends
+///|      an `EmbedReq` (kind, literal, call span) to `TypeChecker.embed_reqs`;
+///|   2. after type checking, the driver resolves the requests of the package
+///|      it compiles (reads the files, the `-D` set, the manifest version) into
+///|      an `EmbedTable` keyed by call span, reporting errors at the call;
+///|   3. lowering receives the table as a parameter (`embed~` of the
+///|      `emit_qbe_*` entry points) and turns each call into static immortal
+///|      read-only data of the top-level `let` it initializes (`qbe_embed_let_rhs`).
+///|      Everything else, dependents included, reads that `let`'s symbol: a
+///|      `.pionstub` writes such a `let` as `= panic()`.
+///| Nothing here is process-wide: requests die with their `TypeChecker`, the
+///| table with its `QbeGen`.
+
+///|
+pub let EMBED_KIND_STR : Int = 0
+
+///|
+pub let EMBED_KIND_BYTES : Int = 1
+
+///|
+pub let EMBED_KIND_VERSION : Int = 2
+
+///|
+pub let EMBED_KIND_DEFINE : Int = 3
+
+///|
+/// Kind of the compile-time builtin `n` names, `-1` for any other name
+/// (length gate first: this runs for every call of an unresolved identifier).
+pub fn embed_builtin_kind(n : String) -> Int {
+  let len = n.length()
+  if len == 11 {
+    if n == "include_str" {
+      EMBED_KIND_STR
+    } else if n == "pkg_version" {
+      EMBED_KIND_VERSION
+    } else {
+      -1
+    }
+  } else if len == 13 && n == "include_bytes" {
+    EMBED_KIND_BYTES
+  } else if len == 12 && n == "build_define" {
+    EMBED_KIND_DEFINE
+  } else {
+    -1
+  }
+}
+
+///|
+pub fn embed_kind_name(kind : Int) -> String {
+  if kind == EMBED_KIND_STR {
+    "include_str"
+  } else if kind == EMBED_KIND_BYTES {
+    "include_bytes"
+  } else if kind == EMBED_KIND_VERSION {
+    "pkg_version"
+  } else {
+    "build_define"
+  }
+}
+
+///|
+/// One compile-time builtin call accepted by the type checker. `arg` is the
+/// string literal (a path or a define key; empty for `pkg_version`).
+pub struct EmbedReq {
+  kind : Int
+  arg : String
+  /// The call's span: the key of its value (`embed_span_key`).
+  span : Span
+  /// The builtin name's span: where a diagnostic about the call points.
+  at : Span
+}
+
+///|
+/// The resolved value of one call. `text` holds the string (`include_str`,
+/// `pkg_version`, a present define) or the raw bytes (`include_bytes`,
+/// empty for a blob that is not inlined); `present` is false only for an
+/// absent define. A bytes value of at least `EMBED_BLOB_MIN_BYTES` is a blob:
+/// its data symbol is `$pion_embed_<sha>`.
+pub struct EmbedVal {
+  kind : Int
+  present : Bool
+  text : String
+  sha : String
+  len : Int
+}
+
+///|
+/// Resolved values by call span (`embed_span_key`). `inline_blobs` keeps every
+/// blob in the QBE text (self-contained `--emit-*` outputs).
+pub struct EmbedTable {
+  vals : Map[String, EmbedVal]
+  inline_blobs : Bool
+}
+
+///|
+pub fn embed_table_empty() -> EmbedTable {
+  EmbedTable::{ vals: Map([]), inline_blobs: false }
+}
+
+///|
+/// What the driver resolved for one package or unit: the values by call
+/// span, the request list (`obj/<K0>.emb`), the digest that keys `K1`, the
+/// problems found (as diagnostics at the calls), and each blob's bytes as
+/// read and checked once (`pion_cli_embed_read`): nothing reads an embedded
+/// file again by its path.
+pub struct EmbedResolved {
+  table : EmbedTable
+  reqs_text : String
+  digest : String
+  diags : Array[Diagnostic]
+  /// Blob content hash -> its bytes (Native data objects, Wasm32 data).
+  blob_bytes : Map[String, String]
+}
+
+///|
+pub fn embed_resolved_empty() -> EmbedResolved {
+  EmbedResolved::{ table: embed_table_empty(), reqs_text: "", digest: "", diags: [], blob_bytes: Map([]) }
+}
+
+///|
+fn embed_pack_put(sb : StringBuilder, t : String) -> Unit {
+  sb.write_string(t.length().to_string())
+  sb.write_string(":")
+  sb.write_string(t)
+}
+
+///|
+/// A successful resolution as one string for another thread or a worker
+/// process (`embed_res_unpack`): request list, digest, blob mode and values,
+/// the bytes included, never a path to read again. A failed resolution never
+/// crosses a boundary (whoever resolved it reports the package), so `diags`
+/// must be empty: this is an internal error otherwise. `blob_bytes` is
+/// rebuilt from the values; the round trip is tested field by field
+/// (`embed_test.pion`).
+pub fn embed_res_pack(res : EmbedResolved) -> String {
+  if res.diags.length() > 0 {
+    panic("ICE: a compile-time builtin resolution with diagnostics was handed to another thread or process")
+  }
+  let sb = StringBuilder()
+  embed_pack_put(sb, res.reqs_text)
+  embed_pack_put(sb, res.digest)
+  embed_pack_put(sb, if res.table.inline_blobs { "1" } else { "0" })
+  let keys = res.table.vals.keys()
+  let mut i = 0
+  while i < keys.length() {
+    match res.table.vals.get(keys[i]) {
+      Some(v) => {
+        embed_pack_put(sb, keys[i])
+        embed_pack_put(sb, v.kind.to_string())
+        embed_pack_put(sb, if v.present { "1" } else { "0" })
+        embed_pack_put(sb, v.text)
+        embed_pack_put(sb, v.sha)
+        embed_pack_put(sb, v.len.to_string())
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn embed_pack_fields(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut pos = 0
+  while pos < s.length() {
+    let mut n = 0
+    while pos < s.length() && str_code_at(s, pos) != 58 {
+      n = n * 10 + (str_code_at(s, pos) - 48)
+      pos = pos + 1
+    }
+    pos = pos + 1
+    out.push(slice_str(s, pos, pos + n))
+    pos = pos + n
+  }
+  out
+}
+
+///|
+pub fn embed_res_unpack(s : String) -> EmbedResolved {
+  let f = embed_pack_fields(s)
+  if f.length() < 3 {
+    return embed_resolved_empty()
+  }
+  let table = EmbedTable::{ vals: Map([]), inline_blobs: f[2] == "1" }
+  let out = EmbedResolved::{ ..embed_resolved_empty(), table, reqs_text: f[0], digest: f[1] }
+  let mut i = 3
+  while i + 5 < f.length() {
+    let v = EmbedVal::{
+      kind: match f[i + 1].to_int() {
+        Some(k) => k
+        None => -1
+      },
+      present: f[i + 2] == "1",
+      text: f[i + 3],
+      sha: f[i + 4],
+      len: match f[i + 5].to_int() {
+        Some(n) => n
+        None => 0
+      },
+    }
+    table.vals.set(f[i], v)
+    if v.kind == EMBED_KIND_BYTES && embed_is_blob(table, v) {
+      out.blob_bytes.set(v.sha, v.text)
+    }
+    i = i + 6
+  }
+  out
+}
+
+///|
+/// Table key of a call span (numbers first: a path may hold `:`).
+pub fn embed_span_key(sp : Span) -> String {
+  sp.line.to_string() + ":" + sp.col.to_string() + ":" + sp.file
+}
+
+///|
+/// Bytes-builtin files at least this large skip the QBE text: their bytes go
+/// to a data-only object (Native) or straight into the data segment (Wasm32).
+pub let EMBED_BLOB_MIN_BYTES : Int = 4096
+
+///|
+/// True when an `include_bytes` value is a blob in this table.
+pub fn embed_is_blob(t : EmbedTable, v : EmbedVal) -> Bool {
+  v.kind == EMBED_KIND_BYTES && v.len >= EMBED_BLOB_MIN_BYTES && !t.inline_blobs
+}
+
+///|
+/// Data symbol holding a blob's bytes (followed by one NUL byte).
+pub fn embed_blob_sym(sha : String) -> String {
+  "pion_embed_" + sha
+}
+
+///|
+/// QBE data text defining a blob (`export`ed so the user objects that
+/// reference it link against it): printable bytes in quoted runs, the rest
+/// as 3-digit octal escapes, then one NUL like every Pion string literal.
+pub fn embed_blob_qbe_data(sha : String, bytes : String) -> String {
+  let sb = StringBuilder()
+  sb.write_string("export section \".rodata\" data $" + embed_blob_sym(sha) + " = align 8 { ")
+  let n = bytes.length()
+  let mut i = 0
+  while i < n {
+    let end = if n - i > 4096 { i + 4096 } else { n }
+    sb.write_string("b \"")
+    while i < end {
+      let c = bytes.code_unit_at(i)
+      // `?` too: an assembler fed through a C preprocessor would read `??x` as a trigraph.
+      if c >= 32 && c < 127 && c != 34 && c != 92 && c != 63 {
+        sb.write_byte(c.to_byte())
+      } else {
+        sb.write_byte(92.to_byte())
+        sb.write_byte((48 + (c >> 6)).to_byte())
+        sb.write_byte((48 + ((c >> 3) & 7)).to_byte())
+        sb.write_byte((48 + (c & 7)).to_byte())
+      }
+      i = i + 1
+    }
+    sb.write_string("\", ")
+  }
+  sb.write_string("b 0 }\n")
+  sb.to_string()
+}
+
+///|
+/// Largest file the string builtin embeds (it becomes a string literal, which goes
+/// through the QBE text like every literal).
+pub let EMBED_MAX_STR_BYTES : Int = 16777216
+
+///|
+/// Largest file the bytes builtin embeds.
+pub let EMBED_MAX_BYTES : Int = 268435456
+
+///|
+/// CAS key of a blob's data object: every input that changes the object
+/// (the bytes, target, OS version, SEH unwind mode, direct object vs assembler
+/// path, compiler ABI).
+pub fn embed_blob_obj_key(sha : String, qbe_target : String, ver : String, seh : Bool, direct : Bool) -> String {
+  sha256_hex(
+    "embed-blob-v2|" + sha + "|" + qbe_target + "|" + ver + "|" + (if seh { "seh" } else { "noseh" }) + "|" +
+    (if direct { "obj" } else { "asm" }) + "|" + pion_compiler_abi_rev(),
+  )
+}
+
+///|
+/// A `-D` / `build_define` key: `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn embed_define_key_ok(k : String) -> Bool {
+  let n = k.length()
+  if n == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < n {
+    let c = k.code_unit_at(i)
+    let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    if !(alpha || (i > 0 && c >= 48 && c <= 57)) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+pub fn embed_hex_encode(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    sb.write_char(hex_digit(c >> 4))
+    sb.write_char(hex_digit(c & 15))
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
+fn embed_hex_val(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    -1
+  }
+}
+
+///|
+/// Decodes lower-case hex into raw bytes; `None` for odd length or any other
+/// character.
+pub fn embed_hex_decode(h : String) -> Option[String] {
+  if h.length() % 2 != 0 {
+    return None
+  }
+  let n = h.length() / 2
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let hi = embed_hex_val(h.code_unit_at(2 * i))
+    let lo = embed_hex_val(h.code_unit_at(2 * i + 1))
+    if hi < 0 || lo < 0 {
+      return None
+    }
+    sb.write_byte((hi * 16 + lo).to_byte())
+    i = i + 1
+  }
+  Some(sb.to_string())
+}
+
+///|
+/// The call a top-level `let` may hold a compile-time builtin in: its whole
+/// initializer when that is a call (line 0 otherwise).
+fn embed_let_call_span(value : Expr) -> Span {
+  match value {
+    ECall(_, _, csp) => csp
+    _ => span_new("", 0, 0)
+  }
+}
+
+///|
+/// Type-checks a call of the compile-time builtin `name` (of `kind`). It may
+/// only be the whole initializer of a top-level, non-`#thread_local` `let`
+/// (`tc.embed_let_call`): its value is then static data of this package that
+/// every user, dependents included, reads through the `let`'s symbol. Its
+/// argument is one string literal (none for `pkg_version`). An accepted call
+/// is recorded in `tc.embed_reqs`; a rejected one records nothing, so its
+/// argument (which may itself be a call) is never resolved.
+fn tc_check_embed_call(
+  tc : TypeChecker,
+  env : Env,
+  kind : Int,
+  name : String,
+  args : Array[Expr],
+  call_sp : Span,
+  sp : Span,
+) -> Ty {
+  let _ = env
+  let ret = if kind == EMBED_KIND_BYTES {
+    TImmBytes
+  } else if kind == EMBED_KIND_DEFINE {
+    TOption(TString)
+  } else {
+    TString
+  }
+  let ret_s = if kind == EMBED_KIND_BYTES {
+    "ImmBytes"
+  } else if kind == EMBED_KIND_DEFINE {
+    "Option[String]"
+  } else {
+    "String"
+  }
+  let want = if kind == EMBED_KIND_VERSION {
+    "`" + name + "()`"
+  } else if kind == EMBED_KIND_DEFINE {
+    "`" + name + "(\"KEY\")`"
+  } else {
+    "`" + name + "(\"rel/path\")`"
+  }
+  let at_let = tc.embed_let_call.line > 0 && embed_span_key(tc.embed_let_call) == embed_span_key(call_sp)
+  if !at_let {
+    tc_err(
+      tc,
+      sp,
+      "E_EMBED_CONTEXT",
+      "`" + name + "` may only be the whole initializer of a top-level `let`",
+      "`let NAME : " + ret_s + " = " + name + "(...)` at the top level",
+      "a call elsewhere",
+      "declare `let NAME : " + ret_s + " = " + name + "(...)` at the top level of the package and use `NAME` here",
+    )
+    return ret
+  }
+  let nargs = if kind == EMBED_KIND_VERSION { 0 } else { 1 }
+  let lit = if args.length() != nargs {
+    None
+  } else if nargs == 0 {
+    Some("")
+  } else {
+    match args[0] {
+      EString(s, _) => Some(s)
+      _ => None
+    }
+  }
+  let arg = match lit {
+    Some(s) => s
+    None => {
+      tc_err(
+        tc,
+        sp,
+        "E_EMBED_ARG",
+        "`" + name + "` takes " + (if nargs == 0 { "no arguments" } else { "one string literal" }),
+        want,
+        args.length().to_string() + " argument(s)" + (if args.length() == nargs { ", not a string literal" } else { "" }),
+        "write " + want + "; the argument must be a literal, not a variable, constant or call",
+      )
+      return ret
+    }
+  }
+  if kind == EMBED_KIND_DEFINE && !embed_define_key_ok(arg) {
+    tc_err(
+      tc,
+      sp,
+      "E_EMBED_ARG",
+      "`" + name + "` key `" + arg + "` is not an identifier",
+      "[A-Za-z_][A-Za-z0-9_]*",
+      arg,
+      "use a key such as `GIT_SHA` and pass it with `-D GIT_SHA=value`",
+    )
+    return ret
+  }
+  tc.embed_reqs.push(EmbedReq::{ kind, arg, span: call_sp, at: sp })
+  tc.call_targets.set(span_idx_intern_base(tc.span_idx, call_sp), "builtin::" + name)
+  ret
+}
+
+///|
+/// The type a builtin's `let` must be declared with: exactly the builtin's
+/// result, with no implicit conversion (`dyn Trait` boxing is the one a `let`
+/// would otherwise accept), since the value is emitted as that type's static
+/// data (`qbe_embed_let_rhs`).
+pub fn embed_kind_ty_name(kind : Int) -> String {
+  if kind == EMBED_KIND_BYTES {
+    "ImmBytes"
+  } else if kind == EMBED_KIND_DEFINE {
+    "Option[String]"
+  } else {
+    "String"
+  }
+}
+
+///|
+/// After the initializer of `cd` was accepted as a builtin call (the last
+/// request): its declared type `cty` must be exactly the builtin's result.
+fn tc_check_embed_let_type(tc : TypeChecker, cd : ConstDecl, cty : Ty) -> Unit {
+  let r = tc.embed_reqs[tc.embed_reqs.length() - 1]
+  let want = embed_kind_ty_name(r.kind)
+  // An unknown declared type was reported already: nothing more to say.
+  if cty is TError || ty_to_string(cty) == want {
+    return
+  }
+  let _ = tc.embed_reqs.pop()
+  tc_err(
+    tc,
+    cd.span,
+    "E_TYPE_MISMATCH",
+    "`" + cd.name + "` holds `" + embed_kind_name(r.kind) + "`, whose value is static data of type `" + want + "`: the declared type must be exactly that",
+    want,
+    ty_to_string(cty),
+    "declare `let " + cd.name + " : " + want + " = ...` and convert where `" + cd.name + "` is used",
+  )
+}
+
+///|
+/// Names of the top-level `let`s of `pkg` whose initializer is one of the
+/// accepted calls `reqs` (empty without requests).
+pub fn embed_let_names(pkg : Package, reqs : Array[EmbedReq]) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  if reqs.length() == 0 {
+    return out
+  }
+  let keys : Map[String, Bool] = Map([])
+  let mut ri = 0
+  while ri < reqs.length() {
+    keys.set(embed_span_key(reqs[ri].span), true)
+    ri = ri + 1
+  }
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let decls = pkg.files[fi].decls
+    let mut di = 0
+    while di < decls.length() {
+      match decls[di] {
+        DConst(cd) =>
+          match cd.value {
+            ECall(_, _, csp) => if keys.contains(embed_span_key(csp)) { out.set(cd.name, true) }
+            _ => ()
+          }
+        _ => ()
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  out
+}
+
