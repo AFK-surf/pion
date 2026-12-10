@@ -932,6 +932,7 @@ import PionProofs.WaveAA1Wasm
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_dec_bisim
 #print axioms PionWaveAA2InlineRc.SingleSite.stale_cache_inc_exact
 #print axioms PionWaveAA2InlineRc.SingleSite.stale_cache_dec_exact
+#print axioms PionWaveAA2InlineRc.SingleSite.inline_immortal_miss_noop
 #print axioms PionWaveAA2InlineRc.SingleSite.rt_rc_inc_preserves_wf
 #print axioms PionWaveAA2InlineRc.SingleSite.rt_rc_dec_preserves_wf
 #print axioms PionWaveAA2InlineRc.SingleSite.inline_rc_inc_preserves_wf

@@ -12,7 +12,9 @@
 ///|      path covering both thread-owned objects (`owner_tid == %_rc_tid`,
 ///|      `local_rc` at `-20`, ST and MT alike) and single-threaded frozen
 ///|      objects (`owner_tid == 0 && !(flags & 2)`, `shared_rc` at `-16`);
-///|      MT misses call `pion_rc_inc` / `pion_rc_dec`.
+///|      a miss on an immortal object (`flags & 2`) is a no-op in ST and MT
+///|      alike, and only non-immortal MT misses call `pion_rc_inc` /
+///|      `pion_rc_dec`.
 ///| Stage-0 bootstrap safe (pure Pion, zero external dependencies).
 
 ///|
@@ -7143,9 +7145,15 @@ fn irc_write_tpl(out : StringBuilder, tpl : String, id_s : String, arg : String)
 /// One expanded RC site (`kind` 1 = inc, 2 = dec) on `arg`:
 /// - `owner_tid == %_rc_tid`: non-atomic `local_rc` (`arg - 20`) update, in ST
 ///   and MT alike (every thread-owned object);
-/// - otherwise, re-read `pion_mt_flag` (MT may have been entered after the
-///   prologue): MT -> full `pion_rc_inc` / `pion_rc_dec`; ST -> immortal check,
-///   then non-atomic frozen `shared_rc` (`arg - 16`) update.
+/// - otherwise, `PION_FLAG_IMMORTAL` (`flags`, `arg - 10`, same header line as
+///   `owner_tid`) first: an immortal object (string literal, `None`, unit enum,
+///   immortalized global) is a no-op in ST and MT alike, with no call and no
+///   `pion_mt_flag` load. The bit is monotonic and the read is the one
+///   `pion_rc_inc` / `pion_rc_dec` perform right after the same `owner_tid`
+///   miss, so it adds no access the runtime call did not make;
+/// - not immortal: re-read `pion_mt_flag` (MT may have been entered after the
+///   prologue): MT -> full `pion_rc_inc` / `pion_rc_dec` (atomic `shared_rc`);
+///   ST -> non-atomic frozen `shared_rc` (`arg - 16`) update.
 /// A decrement that would reach zero stores nothing and calls `pion_rc_dec`
 /// on the untouched header, which owns the drop (and its MT `shared_rc` guard).
 fn irc_write_rc_site(
@@ -7159,13 +7167,13 @@ fn irc_write_rc_site(
   if kind == 1 {
     irc_write_tpl(
       out,
-      "    %_rci_nz_` =w cnel ~, 0\n    jnz %_rci_nz_`, @_rci_nn_`, @_rci_end_`\n@_rci_nn_`\n    %_rci_oa_` =l add ~, -24\n    %_rci_ot_` =w loaduw %_rci_oa_`\n    %_rci_la_` =l add ~, -20\n    %_rci_hit_` =w ceqw %_rci_ot_`, %_rc_tid\n    jnz %_rci_hit_`, @_rci_fast_`, @_rci_miss_`\n@_rci_miss_`\n    %_rci_mt_` =w loaduw $pion_mt_flag\n    jnz %_rci_mt_`, @_rci_slow_`, @_rci_imm_`\n@_rci_imm_`\n    %_rci_fa_` =l add ~, -10\n    %_rci_fl_` =w loaduh %_rci_fa_`\n    %_rci_im_` =w and %_rci_fl_`, 2\n    %_rci_sa_` =l add ~, -16\n    jnz %_rci_im_`, @_rci_end_`, @_rci_fast_`\n@_rci_fast_`\n    %_rci_ra_` =l phi ",
+      "    %_rci_nz_` =w cnel ~, 0\n    jnz %_rci_nz_`, @_rci_nn_`, @_rci_end_`\n@_rci_nn_`\n    %_rci_oa_` =l add ~, -24\n    %_rci_ot_` =w loaduw %_rci_oa_`\n    %_rci_la_` =l add ~, -20\n    %_rci_hit_` =w ceqw %_rci_ot_`, %_rc_tid\n    jnz %_rci_hit_`, @_rci_fast_`, @_rci_miss_`\n@_rci_miss_`\n    %_rci_fa_` =l add ~, -10\n    %_rci_fl_` =w loaduh %_rci_fa_`\n    %_rci_im_` =w and %_rci_fl_`, 2\n    jnz %_rci_im_`, @_rci_end_`, @_rci_shr_`\n@_rci_shr_`\n    %_rci_mt_` =w loaduw $pion_mt_flag\n    %_rci_sa_` =l add ~, -16\n    jnz %_rci_mt_`, @_rci_slow_`, @_rci_fast_`\n@_rci_fast_`\n    %_rci_ra_` =l phi ",
       id_s,
       arg,
     )
     irc_emit_mapped_lbl("@_rci_nn_" + id_s, has_remap, tail_map, out)
     irc_write_tpl(out, " %_rci_la_`, ", id_s, arg)
-    irc_emit_mapped_lbl("@_rci_imm_" + id_s, has_remap, tail_map, out)
+    irc_emit_mapped_lbl("@_rci_shr_" + id_s, has_remap, tail_map, out)
     irc_write_tpl(
       out,
       " %_rci_sa_`\n    %_rci_rc_` =w loaduw %_rci_ra_`\n    %_rci_r1_` =w add %_rci_rc_`, 1\n    storew %_rci_r1_`, %_rci_ra_`\n    jmp @_rci_end_`\n@_rci_slow_`\n    call $pion_rc_inc(l ~)\n@_rci_end_`\n",
@@ -7175,13 +7183,13 @@ fn irc_write_rc_site(
   } else {
     irc_write_tpl(
       out,
-      "    %_rcd_nz_` =w cnel ~, 0\n    jnz %_rcd_nz_`, @_rcd_nn_`, @_rcd_end_`\n@_rcd_nn_`\n    %_rcd_oa_` =l add ~, -24\n    %_rcd_ot_` =w loaduw %_rcd_oa_`\n    %_rcd_la_` =l add ~, -20\n    %_rcd_hit_` =w ceqw %_rcd_ot_`, %_rc_tid\n    jnz %_rcd_hit_`, @_rcd_fast_`, @_rcd_miss_`\n@_rcd_miss_`\n    %_rcd_mt_` =w loaduw $pion_mt_flag\n    jnz %_rcd_mt_`, @_rcd_slow_`, @_rcd_imm_`\n@_rcd_imm_`\n    %_rcd_fa_` =l add ~, -10\n    %_rcd_fl_` =w loaduh %_rcd_fa_`\n    %_rcd_im_` =w and %_rcd_fl_`, 2\n    %_rcd_sa_` =l add ~, -16\n    jnz %_rcd_im_`, @_rcd_end_`, @_rcd_fast_`\n@_rcd_fast_`\n    %_rcd_ra_` =l phi ",
+      "    %_rcd_nz_` =w cnel ~, 0\n    jnz %_rcd_nz_`, @_rcd_nn_`, @_rcd_end_`\n@_rcd_nn_`\n    %_rcd_oa_` =l add ~, -24\n    %_rcd_ot_` =w loaduw %_rcd_oa_`\n    %_rcd_la_` =l add ~, -20\n    %_rcd_hit_` =w ceqw %_rcd_ot_`, %_rc_tid\n    jnz %_rcd_hit_`, @_rcd_fast_`, @_rcd_miss_`\n@_rcd_miss_`\n    %_rcd_fa_` =l add ~, -10\n    %_rcd_fl_` =w loaduh %_rcd_fa_`\n    %_rcd_im_` =w and %_rcd_fl_`, 2\n    jnz %_rcd_im_`, @_rcd_end_`, @_rcd_shr_`\n@_rcd_shr_`\n    %_rcd_mt_` =w loaduw $pion_mt_flag\n    %_rcd_sa_` =l add ~, -16\n    jnz %_rcd_mt_`, @_rcd_slow_`, @_rcd_fast_`\n@_rcd_fast_`\n    %_rcd_ra_` =l phi ",
       id_s,
       arg,
     )
     irc_emit_mapped_lbl("@_rcd_nn_" + id_s, has_remap, tail_map, out)
     irc_write_tpl(out, " %_rcd_la_`, ", id_s, arg)
-    irc_emit_mapped_lbl("@_rcd_imm_" + id_s, has_remap, tail_map, out)
+    irc_emit_mapped_lbl("@_rcd_shr_" + id_s, has_remap, tail_map, out)
     irc_write_tpl(
       out,
       " %_rcd_sa_`\n    %_rcd_rc_` =w loaduw %_rcd_ra_`\n    %_rcd_r1_` =w sub %_rcd_rc_`, 1\n    jnz %_rcd_r1_`, @_rcd_st_`, @_rcd_slow_`\n@_rcd_st_`\n    storew %_rcd_r1_`, %_rcd_ra_`\n    jmp @_rcd_end_`\n@_rcd_slow_`\n    call $pion_rc_dec(l ~)\n@_rcd_end_`\n",

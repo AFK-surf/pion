@@ -3,7 +3,10 @@ Wave AA2 formal verification (`compiler/src/core/inline_rc.pion`):
   1. `SingleSite`: Exact state-machine bisimulation between the inlined QBE SSA
      fast path (`@_rci_*` / `@_rcd_*`, including 32-bit modular wrap, the
      zero-reaching decrement delegated to `pion_rc_dec`, the `isImmortal` flag
-     check, the MT miss delegation and post-split `phi` predecessor remapping)
+     check that every `owner_tid` miss takes first (immortal objects are a
+     no-op in ST and MT alike, with no call and no `pion_mt_flag` load), the
+     MT non-immortal miss delegation and post-split `phi` predecessor
+     remapping)
      and the C runtime `pion_rc_inc` / `pion_rc_dec` in `runtime/pion_rt.c`
      (thread-owned check `owner_tid == cur_tid && cur_tid != 0` first, then
      `PION_FLAG_IMMORTAL`, then ST plain / MT atomic `shared_rc`).
@@ -15,7 +18,8 @@ Wave AA2 formal verification (`compiler/src/core/inline_rc.pion`):
      whose prologue ran single-threaded stays exact after its own thread
      enters MT. A stale cache (another thread entered MT) is exact on every
      object it does not claim (`stale_cache_{inc,dec}_exact`: the site misses
-     and calls the runtime). `HeapWf` (immortal => `owner_tid == 0`) is
+     and either skips an immortal object, which `HeapWf` keeps unowned, or
+     calls the runtime). `HeapWf` (immortal => `owner_tid == 0`) is
      preserved by the runtime and the inlined sites.
      Scope boundary: models the flag/owner_tid/counter state machine of one
      thread; the MT `shared_rc` atomics are opaque (`mtInc` / `mtDec`); does not
@@ -118,7 +122,7 @@ def rtRcDec (mtDec : HeapState → Ptr → HeapState) (st : HeapState) (p : Ptr)
 
 /-- Counter field selected by the `phi` in `@_rci_fast_*` / `@_rcd_fast_*`:
     `localSlot` corresponds to `arg - 20` (`local_rc`, from `@_rc*_nn_*`),
-    `sharedSlot` corresponds to `arg - 16` (`shared_rc`, from `@_rc*_imm_*`). -/
+    `sharedSlot` corresponds to `arg - 16` (`shared_rc`, from `@_rc*_shr_*`). -/
 inductive RcSlot where
   | localSlot
   | sharedSlot
@@ -127,13 +131,13 @@ inductive RcSlot where
 /-- Predecessor label entering `@_rc*_fast_*`. -/
 inductive FastPred where
   | fromNn
-  | fromImm
+  | fromShr
   deriving DecidableEq
 
-/-- Exact `phi @_rc*_nn_* %la, @_rc*_imm_* %sa` address selection. -/
+/-- Exact `phi @_rc*_nn_* %la, @_rc*_shr_* %sa` address selection. -/
 def fastPhiSlot : FastPred → RcSlot
   | .fromNn  => .localSlot
-  | .fromImm => .sharedSlot
+  | .fromShr => .sharedSlot
 
 def readSlot (h : RcHeader) : RcSlot → UInt32
   | .localSlot  => h.localRc
@@ -144,18 +148,19 @@ def writeSlot (h : RcHeader) (slot : RcSlot) (v : UInt32) : RcHeader :=
   | .localSlot  => { h with localRc := v }
   | .sharedSlot => { h with sharedRc := v }
 
-/-- `@_rc*_nn_*` -> `@_rc*_miss_*` -> `@_rc*_imm_*` routing to the fast block:
-    `owner_tid == %_rc_tid` hits `local_rc`; a miss in MT goes to the slow call
-    (`none`); a miss in ST skips immortals (`none` too, handled by the caller)
-    and otherwise takes `shared_rc`. -/
+/-- `@_rc*_nn_*` -> `@_rc*_miss_*` -> `@_rc*_shr_*` routing to the fast block:
+    `owner_tid == %_rc_tid` hits `local_rc`; a miss first skips immortals
+    (`none`, to `@_rc*_end_*`), then reads `pion_mt_flag`: MT goes to the slow
+    call (`none` too; the caller tells the two apart by `isImmortal`), ST takes
+    `shared_rc`. -/
 def fastPred? (t : UInt32) (st : HeapState) (h : RcHeader) : Option FastPred :=
   if h.ownerTid == t then some .fromNn
-  else if st.mtFlag != 0 then none
   else if isImmortal h then none
-  else some .fromImm
+  else if st.mtFlag != 0 then none
+  else some .fromShr
 
 /-- Block-by-block execution of the inlined `pion_rc_inc` template with cached
-    tid `t` (`@_rci_nn`, `@_rci_miss`, `@_rci_imm`, `@_rci_fast`, `@_rci_slow`,
+    tid `t` (`@_rci_nn`, `@_rci_miss`, `@_rci_shr`, `@_rci_fast`, `@_rci_slow`,
     `@_rci_end`); `@_rci_slow` calls the runtime `pion_rc_inc`. -/
 def inlineRcInc (mtInc : HeapState → Ptr → HeapState) (t : UInt32)
     (st : HeapState) (p : Ptr) : HeapState :=
@@ -169,10 +174,10 @@ def inlineRcInc (mtInc : HeapState → Ptr → HeapState) (t : UInt32)
         let slot := fastPhiSlot pred
         { st with objs := updateObj st.objs p (writeSlot h slot (readSlot h slot + 1)) }
       | none =>
-        if st.mtFlag != 0 then rtRcInc mtInc st p else st
+        if isImmortal h then st else rtRcInc mtInc st p
 
 /-- Block-by-block execution of the inlined `pion_rc_dec` template with cached
-    tid `t` (`@_rcd_nn`, `@_rcd_miss`, `@_rcd_imm`, `@_rcd_fast`, `@_rcd_st`,
+    tid `t` (`@_rcd_nn`, `@_rcd_miss`, `@_rcd_shr`, `@_rcd_fast`, `@_rcd_st`,
     `@_rcd_slow`, `@_rcd_end`): a decrement that would reach zero stores
     nothing and calls the runtime `pion_rc_dec` on the untouched header. -/
 def inlineRcDec (mtDec : HeapState → Ptr → HeapState) (t : UInt32)
@@ -189,7 +194,7 @@ def inlineRcDec (mtDec : HeapState → Ptr → HeapState) (t : UInt32)
         if r1 != 0 then { st with objs := updateObj st.objs p (writeSlot h slot r1) }
         else rtRcDec mtDec st p
       | none =>
-        if st.mtFlag != 0 then rtRcDec mtDec st p else st
+        if isImmortal h then st else rtRcDec mtDec st p
 
 theorem inline_rc_inc_bisim (mtInc : HeapState → Ptr → HeapState)
     (t : UInt32) (st : HeapState) (p : Ptr) (hc : CacheOk t st) :
@@ -210,10 +215,10 @@ theorem inline_rc_inc_bisim (mtInc : HeapState → Ptr → HeapState)
         simp [fastPred?, hhit, fastPhiSlot, readSlot, writeSlot, rtRcInc, hp, hobj, ht0]
       · have hrt : (h.ownerTid == rtTid st && rtTid st != 0) = false := by
           simp [hhit]
-        by_cases hmt : (st.mtFlag != 0) = true
-        · simp [fastPred?, hhit, hmt]
-        · by_cases himm : isImmortal h = true
-          · simp [fastPred?, hhit, hmt, himm, rtRcInc, hp, hobj, hrt]
+        by_cases himm : isImmortal h = true
+        · simp [fastPred?, hhit, himm, rtRcInc, hp, hobj, hrt]
+        · by_cases hmt : (st.mtFlag != 0) = true
+          · simp [fastPred?, hhit, himm, hmt]
           · have hmt0 : st.mtFlag = 0 := by simpa using hmt
             simp [fastPred?, hhit, himm, fastPhiSlot, readSlot, writeSlot,
               rtRcInc, hp, hobj, hrt, hmt0]
@@ -241,10 +246,10 @@ theorem inline_rc_dec_bisim (mtDec : HeapState → Ptr → HeapState)
         · simp [fastPred?, hhit, fastPhiSlot, readSlot, hz]
       · have hrt : (h.ownerTid == rtTid st && rtTid st != 0) = false := by
           simp [hhit]
-        by_cases hmt : (st.mtFlag != 0) = true
-        · simp [fastPred?, hhit, hmt]
-        · by_cases himm : isImmortal h = true
-          · simp [fastPred?, hhit, hmt, himm, rtRcDec, hp, hobj, hrt]
+        by_cases himm : isImmortal h = true
+        · simp [fastPred?, hhit, himm, rtRcDec, hp, hobj, hrt]
+        · by_cases hmt : (st.mtFlag != 0) = true
+          · simp [fastPred?, hhit, himm, hmt]
           · have hmt0 : st.mtFlag = 0 := by simpa using hmt
             by_cases hz : (h.sharedRc - 1 != 0) = true
             · have hz' : (h.sharedRc - 1 == 0) = false := by simpa [bne] using hz
@@ -256,12 +261,15 @@ theorem inline_rc_dec_bisim (mtDec : HeapState → Ptr → HeapState)
     object at `p` has `ownerTid = t` (e.g. a frame whose prologue cached
     `%_rc_tid = 1` single-threaded before another thread called
     `pion_enter_mt()` and took tid `1`, touching objects owned by its own new
-    tid `>= 2` or frozen with `ownerTid = 0`), every expanded inc site misses,
-    re-reads `pion_mt_flag` and calls the runtime `pion_rc_inc`: no non-atomic
-    write happens on the inline path and the result is the runtime's. -/
+    tid `>= 2` or frozen with `ownerTid = 0`), every expanded inc site misses;
+    an immortal object (unowned, `hwf`) is skipped exactly as the runtime skips
+    it, and any other re-reads `pion_mt_flag` and calls the runtime
+    `pion_rc_inc`: no non-atomic write happens on the inline path and the result
+    is the runtime's. -/
 theorem stale_cache_inc_exact (mtInc : HeapState → Ptr → HeapState)
     (t : UInt32) (st : HeapState) (p : Ptr) (hmt : st.mtFlag ≠ 0)
-    (hne : ∀ h, st.objs p = some h → h.ownerTid ≠ t) :
+    (hne : ∀ h, st.objs p = some h → h.ownerTid ≠ t)
+    (hwf : ∀ h, st.objs p = some h → isImmortal h = true → h.ownerTid = 0) :
     inlineRcInc mtInc t st p = rtRcInc mtInc st p := by
   unfold inlineRcInc
   by_cases hp : (p == 0) = true
@@ -271,12 +279,21 @@ theorem stale_cache_inc_exact (mtInc : HeapState → Ptr → HeapState)
     | none => simp [rtRcInc, hp, hobj]
     | some h =>
       have hot : h.ownerTid ≠ t := hne h hobj
-      simp [fastPred?, hot, hmt]
+      by_cases himm : isImmortal h = true
+      · have hrt : (h.ownerTid == rtTid st && rtTid st != 0) = false := by
+          rw [hwf h hobj himm]
+          by_cases hr : rtTid st = 0
+          · simp [hr]
+          · have hr' : (0 : UInt32) ≠ rtTid st := fun e => hr e.symm
+            simp [hr']
+        simp [fastPred?, hot, himm, rtRcInc, hp, hobj, hrt]
+      · simp [fastPred?, hot, himm, hmt]
 
 /-- Decrement counterpart of `stale_cache_inc_exact`. -/
 theorem stale_cache_dec_exact (mtDec : HeapState → Ptr → HeapState)
     (t : UInt32) (st : HeapState) (p : Ptr) (hmt : st.mtFlag ≠ 0)
-    (hne : ∀ h, st.objs p = some h → h.ownerTid ≠ t) :
+    (hne : ∀ h, st.objs p = some h → h.ownerTid ≠ t)
+    (hwf : ∀ h, st.objs p = some h → isImmortal h = true → h.ownerTid = 0) :
     inlineRcDec mtDec t st p = rtRcDec mtDec st p := by
   unfold inlineRcDec
   by_cases hp : (p == 0) = true
@@ -286,7 +303,31 @@ theorem stale_cache_dec_exact (mtDec : HeapState → Ptr → HeapState)
     | none => simp [rtRcDec, hp, hobj]
     | some h =>
       have hot : h.ownerTid ≠ t := hne h hobj
-      simp [fastPred?, hot, hmt]
+      by_cases himm : isImmortal h = true
+      · have hrt : (h.ownerTid == rtTid st && rtTid st != 0) = false := by
+          rw [hwf h hobj himm]
+          by_cases hr : rtTid st = 0
+          · simp [hr]
+          · have hr' : (0 : UInt32) ≠ rtTid st := fun e => hr e.symm
+            simp [hr']
+        simp [fastPred?, hot, himm, rtRcDec, hp, hobj, hrt]
+      · simp [fastPred?, hot, himm, hmt]
+
+/-- An `owner_tid` miss on an immortal object leaves the heap state unchanged
+    on the inline path in ST and MT alike: the result is `st` for every
+    `mtInc` / `mtDec` and every `mtFlag`. This theorem proves only that the
+    state is unchanged; that the site calls no runtime function and loads no
+    `pion_mt_flag` follows from the inline template's control flow (the
+    immortal check branches straight to `@_rc*_end_*`), which the SSA
+    assertions in `backend_test.pion` and `tests/e2e/mt_inline_rc` check. -/
+theorem inline_immortal_miss_noop (mtInc mtDec : HeapState → Ptr → HeapState)
+    (t : UInt32) (st : HeapState) (p : Ptr) (h : RcHeader) (hp : p ≠ 0)
+    (hobj : st.objs p = some h) (hot : h.ownerTid ≠ t) (himm : isImmortal h = true) :
+    inlineRcInc mtInc t st p = st ∧ inlineRcDec mtDec t st p = st := by
+  have hp' : (p == 0) = false := beq_false_of_ne hp
+  constructor
+  · simp [inlineRcInc, fastPred?, hp', hobj, hot, himm]
+  · simp [inlineRcDec, fastPred?, hp', hobj, hot, himm]
 
 /-- Heap well-formedness matching `runtime/pion_rt.c`: every immortal object has
     `ownerTid = 0` (`pion_rc_immortalize` clears `owner_tid` or defers until

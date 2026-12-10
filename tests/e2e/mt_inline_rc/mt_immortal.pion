@@ -1,0 +1,145 @@
+// MT inline RC on immortal objects (`compiler/src/core/inline_rc.pion`): a site
+// whose `owner_tid` misses checks `PION_FLAG_IMMORTAL` before `pion_mt_flag`, so
+// in MT a string literal, `None` or unit enum variant loaded from memory, or an
+// immortalized global, never reaches `pion_rc_inc` / `pion_rc_dec`, while
+// frozen non-immortal objects (records a global held before MT) still
+// take the runtime's atomic `shared_rc` path.
+
+pub enum Mode {
+  Idle
+  Busy
+  Named(String)
+}
+
+let g_words : ImmArray[String] = ["alpha", "beta", "gamma", "delta"]
+
+// Computed at run time: immortalized when the program enters MT.
+let g_title : String = "title_" + (42).to_string()
+
+// Literals, `None` and unit variants stored in arrays: their immortality is only
+// known at run time, so every site below is a dynamic RC site.
+fn mk_lits() -> Array[String] {
+  ["red", "green", "blue", g_title, "cyan", "magenta", "yellow", "black"]
+}
+
+fn mk_opts() -> Array[Option[String]] {
+  [None, None, Some("lit"), None, None, None, Some("x"), None]
+}
+
+fn mk_modes() -> Array[Mode] {
+  [Mode::Idle, Mode::Busy, Mode::Idle, Mode::Busy, Mode::Busy, Mode::Idle, Mode::Busy, Mode::Idle]
+}
+
+fn word_loop(rounds : Int) -> Int {
+  let mut acc = 0
+  let mut best = g_words[0]
+  let mut i = 0
+  while i < rounds {
+    let w = g_words[i & 3]
+    if i % 3 == 0 {
+      best = w
+    }
+    acc = acc + w.length() + best.length()
+    i = i + 1
+  }
+  acc
+}
+
+fn lit_loop(lits : Array[String], rounds : Int) -> Int {
+  let mut acc = 0
+  let mut best = lits[0]
+  let mut i = 0
+  while i < rounds {
+    let s = lits[i & 7]
+    if i % 3 == 0 {
+      best = s
+    }
+    acc = acc + s.length() + best.length()
+    i = i + 1
+  }
+  acc
+}
+
+fn opt_loop(opts : Array[Option[String]], rounds : Int) -> Int {
+  let mut acc = 0
+  let mut keep = opts[0]
+  let mut i = 0
+  while i < rounds {
+    let o = opts[i & 7]
+    if i % 3 == 0 {
+      keep = o
+    }
+    acc = acc + (if keep.is_none() { 1 } else { 2 })
+    i = i + 1
+  }
+  acc
+}
+
+fn mode_loop(modes : Array[Mode], rounds : Int) -> Int {
+  let mut acc = 0
+  let mut keep = modes[0]
+  let mut i = 0
+  while i < rounds {
+    let m = modes[i & 7]
+    if i % 3 == 0 {
+      keep = m
+    }
+    acc = acc + (match keep { Mode::Idle => 1, Mode::Busy => 2, Mode::Named(_) => 3 })
+    i = i + 1
+  }
+  acc
+}
+
+pub struct Item {
+  pub id : Int
+  pub name : String
+}
+
+// Records pushed while single-threaded: `pion_enter_mt()` freezes them (frozen,
+// not immortal), so in MT the miss path must still reach the runtime's atomic
+// `shared_rc` update.
+let g_items : Array[Item] = []
+
+fn frozen_loop(rounds : Int) -> Int {
+  let mut acc = 0
+  let mut best = g_items[0]
+  let mut i = 0
+  while i < rounds {
+    let it = g_items[i & 7]
+    if i % 3 == 0 {
+      best = it
+    }
+    acc = acc + it.id + best.name.length()
+    i = i + 1
+  }
+  acc
+}
+
+fn immortal_all(rounds : Int) -> Int {
+  word_loop(rounds) + lit_loop(mk_lits(), rounds) + opt_loop(mk_opts(), rounds) + mode_loop(mk_modes(), rounds)
+}
+
+pub fn main(w : World) -> Int {
+  let rounds = 20000
+  let mut k = 0
+  while k < 8 {
+    g_items.push(Item::{ id: k, name: "name_" + k.to_string() })
+    k = k + 1
+  }
+  let st = immortal_all(rounds)
+  let total = AtomicInt::new(0)
+  let frozen = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let mut j = 0
+    while j < 4 {
+      spawn(s, fn() -> Unit {
+        let _ = total.fetch_add(immortal_all(rounds))
+      })
+      j = j + 1
+    }
+    let _ = total.fetch_add(immortal_all(rounds))
+    let _ = frozen.fetch_add(frozen_loop(rounds))
+  })
+  io_println(w, "mt_immortal st=" + st.to_string() + " mt=" + total.load().to_string() + " frozen=" + frozen.load().to_string())
+  0
+}
