@@ -230,8 +230,21 @@ if [ "$IS_WIN" = 0 ]; then
   printf 'through a fifo' > "$W2/fifo"
   wait "$P1" || fail "readfile fifo"
   expect_eq "read_file fifo" "$(tr -d '\r' < "$W2/fifo.out")" "readfile 14 through a fifo"
+  # 13. A tree deeper than the descriptor limit allows (each level holds two
+  #     descriptors in copy_all, one in remove_all): RLIMIT_NOFILE lowered to
+  #     64 in a child, 100 levels. Both fail with Other (code EMFILE, 24 on
+  #     Linux and macOS) — no panic, no descriptor left open (40 files open
+  #     after it), and what copy_all already copied stays, its unfinished
+  #     directories at 0o700.
+  "$APP" mkdeep "$W2/deep" 100 > /dev/null
+  OUT=$( (ulimit -n 64 && exec "$APP" fdlimit cpa "$W2/deep" "$W2/deep-copy") | tr -d '\r')
+  expect_eq "copy_all past RLIMIT_NOFILE" "$OUT" "cpa: other code=24; 40 files opened after it"
+  [ -d "$W2/deep-copy/d/d/d" ] || fail "copy_all past RLIMIT_NOFILE: the copied part is missing"
+  [ "$(ls -ld "$W2/deep-copy/d" | cut -c1-10)" = "drwx------" ] || fail "copy_all past RLIMIT_NOFILE: unfinished directory not 0700"
+  OUT=$( (ulimit -n 64 && exec "$APP" fdlimit rma "$W2/deep") | tr -d '\r')
+  expect_eq "remove_all past RLIMIT_NOFILE" "$OUT" "rma: other code=24; 40 files opened after it"
 else
-  echo "std/fs e2e: write_atomic file-size limit and read_file FIFO SKIPPED (Windows: no RLIMIT_FSIZE, no FIFOs)"
+  echo "std/fs e2e: write_atomic file-size limit, read_file FIFO and descriptor-limit checks SKIPPED (Windows: no RLIMIT_FSIZE, no FIFOs, no RLIMIT_NOFILE)"
 fi
 
 echo "[PASS] std/fs e2e (find / find -L loop-safe / -maxdepth / prune, cp -r incl. read-only + links, rm -rf without leaving the tree, streaming hash, cross-process locks incl. killed holder, IoError kinds + ? in Result[_, String] callers, copy_all, mv via move_path (rename / copy + remove across devices), create_dir_all and write_atomic raced between processes, write_atomic past RLIMIT_FSIZE, read_file of a FIFO)"

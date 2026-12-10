@@ -295,6 +295,83 @@ fn read_with_hint(f : File, hint : Int64) -> Result[Bytes, ioerr::IoError] {
   }
 }
 
+/// The whole content of `path` as text (Rust `fs::read_to_string`):
+/// `read_file`, then the bytes must be valid UTF-8 — overlong forms,
+/// surrogates (U+D800..U+DFFF), code points past U+10FFFF and truncated
+/// sequences are `InvalidData`, whose message gives the byte offset. A
+/// leading byte-order mark is kept (as Rust and Go do). Every other error is
+/// `read_file`'s.
+pub fn read_to_string(w : World, path : String) -> Result[String, ioerr::IoError] {
+  let _ = w
+  read_to_string_impl(path)
+}
+
+fn read_to_string_impl(path : String) -> Result[String, ioerr::IoError] {
+  let b = match read_file_impl(path) {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
+  let bad = utf8_error_at(b)
+  if bad >= 0 {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidData, "read_to_string: invalid UTF-8 at byte " + bad.to_string() + ": " + path))
+  }
+  Ok(b.to_string())
+}
+
+/// The offset of the first byte that does not start a valid UTF-8 sequence
+/// (RFC 3629: shortest form only, no surrogates, at most U+10FFFF), or -1.
+fn utf8_error_at(b : Bytes) -> Int {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c = b[i].to_int()
+    if c < 128 {
+      i = i + 1
+      continue
+    }
+    // Sequence length and the allowed range of the second byte.
+    let mut len = 0
+    let mut lo = 128
+    let mut hi = 191
+    if c >= 194 && c <= 223 {
+      len = 2
+    } else if c >= 224 && c <= 239 {
+      len = 3
+      if c == 224 {
+        lo = 160
+      } else if c == 237 {
+        hi = 159
+      }
+    } else if c >= 240 && c <= 244 {
+      len = 4
+      if c == 240 {
+        lo = 144
+      } else if c == 244 {
+        hi = 143
+      }
+    } else {
+      return i
+    }
+    if i + len > n {
+      return i
+    }
+    let c1 = b[i + 1].to_int()
+    if c1 < lo || c1 > hi {
+      return i
+    }
+    let mut k = 2
+    while k < len {
+      let ck = b[i + k].to_int()
+      if ck < 128 || ck > 191 {
+        return i
+      }
+      k = k + 1
+    }
+    i = i + len
+  }
+  -1
+}
+
 /// Writes `data` to `path`, creating it (mode `MODE_FILE` under the umask)
 /// or truncating it first (Go `os.WriteFile`, Rust `fs::write`). Not atomic
 /// and not synced: a crash or failure midway can leave a partial file (use

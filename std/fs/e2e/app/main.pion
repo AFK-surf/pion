@@ -548,6 +548,53 @@ fn tool_readfile(w : World, path : String) -> Unit {
   io_println(w, "readfile " + b.length().to_string() + " " + b.to_string())
 }
 
+// ---- descriptor limit: copy_all / remove_all on a tree deeper than it --------
+
+/// `<dir>` holding `n` nested directories `d/d/...` and a file at the bottom.
+fn tool_mkdeep(w : World, dir : String, n : Int) -> Unit {
+  let mut p = dir
+  let mut i = 0
+  while i < n {
+    p = fs::join(p, "d")
+    i = i + 1
+  }
+  mustf(fs::create_dir_all(w, p), "create_dir_all deep")
+  mustf(fs::write_file(w, fs::join(p, "bottom"), "b".to_bytes()), "bottom")
+  io_println(w, "mkdeep ok")
+}
+
+/// Runs `copy_all` (`cpa`) or `remove_all` (`rma`) on `src`, prints the
+/// error kind and code, then opens 40 files at once to show the failed call
+/// left no descriptor open (the caller lowers RLIMIT_NOFILE first).
+fn tool_fdlimit(w : World, op : String, src : String, dst : String) -> Int {
+  let r = if op == "cpa" { fs::copy_all(w, src, dst) } else { fs::remove_all(w, src) }
+  let what = match r {
+    Ok(_) => "ok"
+    Err(e) => ioerr::kind_name(e.kind) + " code=" + e.code.to_string()
+  }
+  let files : Array[fs::File] = []
+  let mut i = 0
+  while i < 40 {
+    match fs::create_temp(w, "", "pion-fd-probe-*") {
+      Ok(f) => files.push(f)
+      Err(e) => {
+        io_println(w, op + ": " + what + "; leak: could open only " + i.to_string() + " files: " + e.message)
+        return 6
+      }
+    }
+    i = i + 1
+  }
+  let mut j = 0
+  while j < files.length() {
+    let f = files[j]
+    let _ = fs::close(w, f)
+    let _ = fs::remove_file(w, f.path)
+    j = j + 1
+  }
+  io_println(w, op + ": " + what + "; 40 files opened after it")
+  0
+}
+
 pub fn main(w : World) -> Int {
   let a = world_args(w)
   let mode = if a.length() > 1 { a[1] } else { "" }
@@ -591,10 +638,14 @@ pub fn main(w : World) -> Int {
     tool_atomic_read(w, rest[0], num(rest[1]), [0, 1, 2])
   } else if mode == "atomic-one" {
     tool_atomic_one(w, rest[0], num(rest[1]))
+  } else if mode == "mkdeep" {
+    tool_mkdeep(w, rest[0], num(rest[1]))
+  } else if mode == "fdlimit" {
+    return tool_fdlimit(w, rest[0], rest[1], if rest.length() > 2 { rest[2] } else { "" })
   } else if mode == "readfile" {
     tool_readfile(w, rest[0])
   } else {
-    panic("usage: fs_e2e rmrf|cpr|cpa|mv|find|hash|mkfixture|hold|hold-shared|wait|drive|config|upcase|mkdirp-race|atomic-write|atomic-read|atomic-one|readfile ...")
+    panic("usage: fs_e2e rmrf|cpr|cpa|mv|find|hash|mkfixture|hold|hold-shared|wait|drive|config|upcase|mkdirp-race|atomic-write|atomic-read|atomic-one|readfile|mkdeep|fdlimit ...")
   }
   0
 }

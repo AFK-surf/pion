@@ -1205,14 +1205,17 @@ static int wpath_real_dir(const WCHAR *wp) {
     return (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
-/* `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` without `MOVEFILE_COPY_ALLOWED`:
- * an existing file `to` is replaced atomically, another volume is
+/* FileRenameInfoEx on the opened entry (POSIX semantics, read-only target
+ * replaced), else `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`; both without
+ * copying: an existing file `to` is replaced atomically, another volume is
  * ERROR_NOT_SAME_DEVICE (CrossesDevices), never a silent copy. Windows never
  * replaces an existing directory; failures are reported as POSIX `rename`
  * would: a file onto a directory IsADirectory, a directory onto a file
  * NotADirectory, onto a non-empty directory DirectoryNotEmpty, onto an empty
  * one AlreadyExists (POSIX would replace it), into its own subtree
  * InvalidInput. */
+static int rename_handle(HANDLE h, const WCHAR *wto, DWORD *err);
+
 int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32_t tlen,
                            char *err_buf, int32_t err_cap) {
     WCHAR *wf = wpath(from, flen, err_buf, err_cap);
@@ -1231,9 +1234,37 @@ int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32
         free(wt);
         return -1;
     }
-    if (!MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING)) {
-        DWORD e = GetLastError();
-        set_win_err(err_buf, err_cap, "MoveFileExW failed", e);
+    /* Rust's `fs::rename`: rename the opened entry itself (a link is not
+     * followed) with FileRenameInfoEx and POSIX semantics, so a read-only
+     * target or one others hold open with delete sharing is replaced as on
+     * POSIX; where that information class is missing (before Windows 10
+     * 1607, FAT) or refused, fall back to MoveFileExW by name. Never
+     * MOVEFILE_COPY_ALLOWED: another volume stays ERROR_NOT_SAME_DEVICE. */
+    DWORD e = 0;
+    const char *what = "rename failed";
+    HANDLE h = CreateFileW(wf, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        e = GetLastError();
+    } else {
+        WCHAR *full = long_path_ex(_wcsdup(wt), 1);
+        if (!full) {
+            e = ERROR_NOT_ENOUGH_MEMORY;
+        } else if (!rename_handle(h, full, &e)) {
+            if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION) {
+                CloseHandle(h);
+                h = INVALID_HANDLE_VALUE;
+                e = MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+                what = "MoveFileExW failed";
+            }
+        } else {
+            e = 0;
+        }
+        free(full);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    if (e != 0) {
+        set_win_err(err_buf, err_cap, what, e);
         int fdir = wpath_real_dir(wf);
         int tdir = wpath_real_dir(wt);
         size_t fl = wcslen(wf);
