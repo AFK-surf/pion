@@ -1397,24 +1397,9 @@ fn lb_snap_for_expr(b : LB, tc : TypeChecker, v : LExpr, later : Expr) -> LExpr 
 ///|
 /// Snapshots `v` if any `es[start..]` may write locals, or (in `pir_mode`) if
 /// `v` reads mutable heap memory and any `es[start..]` may call heap-mutating code.
-fn lb_snap_for_exprs(b : LB, tc : TypeChecker, v : LExpr, es : Array[Expr], start : Int) -> LExpr {
-  let mut j = start
-  while j < es.length() {
-    if l_expr_writes(tc, es[j]) {
-      return lb_snapshot(b, v)
-    }
-    j = j + 1
-  }
-  if b.g.pir_mode && l_lexpr_reads_mut_heap(b, v) {
-    j = start
-    while j < es.length() {
-      if l_expr_writes_heap(tc, es[j]) {
-        return lb_snapshot(b, v)
-      }
-      j = j + 1
-    }
-  }
-  v
+fn lb_snap_for_exprs(b : LB, v : LExpr, es : Array[Expr], start : Int) -> LExpr {
+  let (lw, lh) = l_last_writes(b, es)
+  lb_snap_last(b, v, lw, lh, start - 1)
 }
 
 ///|
@@ -1437,13 +1422,36 @@ fn lb_snapshot(b : LB, v : LExpr) -> LExpr {
 /// may write variables (or mutable heap memory read by the operand in `pir_mode`).
 fn lb_exprs(b : LB, es : Array[Expr]) -> Array[LExpr] {
   let out : Array[LExpr] = []
+  let (lw, lh) = l_last_writes(b, es)
   let mut i = 0
   while i < es.length() {
     let v = lb_expr(b, es[i])
-    out.push(lb_snap_for_exprs(b, b.tc, v, es, i + 1))
+    out.push(lb_snap_last(b, v, lw, lh, i))
     i = i + 1
   }
   out
+}
+
+///|
+/// Indices of the last of `es` that may write locals and (in `pir_mode`) heap
+/// memory, -1 if none: one backward scan per list, where rescanning the later
+/// siblings of every operand is quadratic in large literals and argument lists.
+fn l_last_writes(b : LB, es : Array[Expr]) -> (Int, Int) {
+  let mut lw = es.length() - 1
+  while lw >= 0 && !l_expr_writes(b.tc, es[lw]) {
+    lw = lw - 1
+  }
+  let mut lh = if b.g.pir_mode { es.length() - 1 } else { -1 }
+  while lh >= 0 && !l_expr_writes_heap(b.tc, es[lh]) {
+    lh = lh - 1
+  }
+  (lw, lh)
+}
+
+///|
+/// `lb_snap_for_exprs(b, v, es, i + 1)` given `(lw, lh) = l_last_writes(b, es)`.
+fn lb_snap_last(b : LB, v : LExpr, lw : Int, lh : Int, i : Int) -> LExpr {
+  if lw > i || (lh > i && l_lexpr_reads_mut_heap(b, v)) { lb_snapshot(b, v) } else { v }
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,7 +1962,8 @@ fn lb_call_closure_val(b : LB, cv0 : LExpr, raw_args : Array[Expr], ty : Ty, sp 
     lb_err(b, sp, "indirect call arity mismatch", ty_to_string(cty))
     return l_unit()
   }
-  let cv = lb_snap_for_exprs(b, b.tc, cv0, raw_args, 0)
+  let (lw, lh) = l_last_writes(b, raw_args)
+  let cv = lb_snap_last(b, cv0, lw, lh, -1)
   let args : Array[LArg] = []
   let mut i = 0
   while i < raw_args.length() {
@@ -1965,7 +1974,7 @@ fn lb_call_closure_val(b : LB, cv0 : LExpr, raw_args : Array[Expr], ty : Ty, sp 
       }
       ae => {
         let av0 = lb_refine_empty_init(lb_expr(b, ae), ptys[i])
-        let av = lb_snap_for_exprs(b, b.tc, av0, raw_args, i + 1)
+        let av = lb_snap_last(b, av0, lw, lh, i)
         args.push(AVal(av))
       }
     }
@@ -2897,6 +2906,7 @@ fn lb_apply_into_conv(b : LB, v : LExpr, conv : IntoConv, sp : Span) -> LExpr {
 fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
   let prefix = span_key(sp) + "#"
   let out : Array[LExpr] = []
+  let (lw, lh) = l_last_writes(b, es)
   let mut i = 0
   while i < es.length() {
     let v0 = lb_expr(b, es[i])
@@ -2904,7 +2914,7 @@ fn lb_exprs_into(b : LB, es : Array[Expr], sp : Span) -> Array[LExpr] {
       Some(conv) => lb_apply_into_conv(b, v0, conv, sp)
       None => v0
     }
-    out.push(lb_snap_for_exprs(b, b.tc, v, es, i + 1))
+    out.push(lb_snap_last(b, v, lw, lh, i))
     i = i + 1
   }
   out
@@ -4004,7 +4014,7 @@ fn lb_builtin_method(
             let is_bytes_inner = match lb_expr_ty(b, inner) { TBytes | TImmBytes => true; _ => false }
             if is_bytes_inner && lb_tc_trait_at(b.tc, slice_sp) == "" {
               let iv = lb_expr(b, inner)
-              let iv2 = lb_snap_for_exprs(b, b.tc, iv, slice_args, 0)
+              let iv2 = lb_snap_for_exprs(b, iv, slice_args, 0)
               let svs = lb_exprs(b, slice_args)
               let all : Array[LArg] = [AVal(iv2), AVal(svs[0]), AVal(svs[1])]
               if l_wants_value(ty) {
@@ -4020,7 +4030,7 @@ fn lb_builtin_method(
         }
       }
       let ov = lb_expr(b, obj)
-      let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+      let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
       let unwrapped : Array[Expr] = []
       let mut ui = 0
       while ui < raw_args.length() {
@@ -4067,7 +4077,7 @@ fn lb_builtin_method(
       if mutating {
         if pir {
           let ov = lb_expr(b, obj)
-          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+          let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           let et = l_elem_ty(rt)
           let args : Array[LArg] = [AVal(ov2)]
@@ -4132,7 +4142,7 @@ fn lb_builtin_method(
         return l_unit()
       }
       let ov = lb_expr(b, obj)
-      let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+      let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
       let vs = lb_exprs(b, raw_args)
       let all : Array[LExpr] = [ov2]
       let mut i = 0
@@ -4214,7 +4224,7 @@ fn lb_builtin_method(
       if mutating {
         if pir {
           let ov = lb_expr(b, obj)
-          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+          let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           let args : Array[LArg] = [AVal(ov2)]
           let mut i = 0
@@ -4246,7 +4256,7 @@ fn lb_builtin_method(
         return l_unit()
       }
       let ov = lb_expr(b, obj)
-      let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+      let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
       let vs = lb_exprs(b, raw_args)
       let all : Array[LExpr] = [ov2]
       let mut i = 0
@@ -4278,7 +4288,7 @@ fn lb_builtin_method(
         return LPure("Pion.Double." + m, [lb_expr(b, obj)], ty)
       }
       if (m == "compare" || m == "pow" || m == "atan2") && raw_args.length() == 1 {
-        let ov2 = lb_snap_for_exprs(b, b.tc, lb_expr(b, obj), raw_args, 0)
+        let ov2 = lb_snap_for_exprs(b, lb_expr(b, obj), raw_args, 0)
         let vs = lb_exprs(b, raw_args)
         return LPure((match rt { TDouble => "Pion.Double."; _ => "Pion.Float." }) + m, [ov2, vs[0]], ty)
       }
@@ -4293,7 +4303,7 @@ fn lb_builtin_method(
       }
       if m == "is_some" || m == "is_none" || m == "is_ok" || m == "is_err" || m == "unwrap_or" {
         let ov = lb_expr(b, obj)
-        let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+        let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
         let vs = lb_exprs(b, raw_args)
         let all : Array[LExpr] = [ov2]
         let mut i = 0
@@ -4328,7 +4338,7 @@ fn lb_builtin_method(
         }
         if is_rot_ty {
           let ov = lb_expr(b, obj)
-          let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+          let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
           let vs = lb_exprs(b, raw_args)
           return LPure(l_scalar_ns(rt) + "." + m, [ov2, vs[0]], ty)
         }
@@ -4414,7 +4424,7 @@ fn lb_method(b : LB, e : Expr) -> LExpr {
     TDynTrait(tname) if b.g.pir_mode => {
       let gt = l_gq(b.pkg, tname)
       let ov = lb_expr(b, obj)
-      let ov2 = lb_snap_for_exprs(b, b.tc, ov, raw_args, 0)
+      let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
       let vs = lb_exprs(b, raw_args)
       let tm_ptys : Array[Ty] = match lookup_trait_canonical(b.tc, tname) {
         Some(ti) => {
