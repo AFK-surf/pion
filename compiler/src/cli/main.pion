@@ -13356,6 +13356,9 @@ struct DrvLinkOpts {
   objects : Array[String]
   flags : Array[String]
   mut has_cxx : Bool
+  /// Set when a linked C object embeds a linker directive (`#pragma comment(lib, ...)`)
+  /// naming an input the binary key cannot track (see `drv_obj_autolink_safe`).
+  mut autolink_unsafe : Bool
 }
 
 ///|
@@ -13368,6 +13371,7 @@ fn drv_link_opts_empty() -> DrvLinkOpts {
     objects: [],
     flags: [],
     has_cxx: false,
+    autolink_unsafe: false,
   }
 }
 
@@ -16635,6 +16639,11 @@ fn drv_probe_linux_fast_ld(
   if drv_env_str(world, "COMPILER_PATH").length() > 0 {
     return ("", "")
   }
+  // `LD_RUN_PATH` is a GNU ld contract (DT_RUNPATH when no `-rpath` is given)
+  // that lld ignores: never silently swap linkers under a caller relying on it.
+  if drv_env_str(world, "LD_RUN_PATH").length() > 0 {
+    return ("", "")
+  }
   if drv_flags_has_explicit_ld(opts.flags) {
     return ("", "")
   }
@@ -17248,13 +17257,390 @@ fn drv_lib_name_is_safe_for_bin_cache(lib : String, allow_dotted : Bool) -> Bool
 }
 
 ///|
+/// ASCII text of `b[off, off + len)`, or `None` when it holds a NUL or a
+/// non-ASCII byte (never a library name the binary cache could prove safe).
+fn drv_autolink_ascii(b : Bytes, off : Int, len : Int) -> Option[String] {
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < len {
+    let c = b[off + i].to_int() & 255
+    if c == 0 || c >= 128 {
+      return None
+    }
+    sb.write_char(c.unsafe_to_char())
+    i = i + 1
+  }
+  Some(sb.to_string())
+}
+
+///|
+/// A library named by an object's embedded linker directive is safe for the
+/// binary cache exactly when the same name would be accepted as a `[link]`
+/// `libs` entry by `drv_bin_cache_eligible`: a bare library name the linker
+/// resolves through its (system-only) search path, never a path, an explicit
+/// archive/object file, or a name shadowed by a file in the working directory
+/// (ELF lld and COFF linkers try the literal name relative to the cwd first).
+fn drv_autolink_lib_is_safe(world : World, lib : String, coff : Bool) -> Bool {
+  if coff {
+    let base = if drv_ends_with(drv_ascii_lower(lib), ".lib") {
+      slice_str(lib, 0, lib.length() - 4)
+    } else {
+      lib
+    }
+    drv_lib_name_is_safe_for_bin_cache(base, false) &&
+      !fs_exists(world, lib) &&
+      !fs_exists(world, base + ".lib") &&
+      !fs_exists(world, base)
+  } else {
+    drv_lib_name_is_safe_for_bin_cache(lib, true) && !fs_exists(world, lib)
+  }
+}
+
+///|
+/// ELF: `SHT_LLVM_DEPENDENT_LIBRARIES` (`.deplibs`, emitted by clang for
+/// `#pragma comment(lib, ...)` and honoured by lld) entries must all be safe
+/// library names; any `SHT_LLVM_LINKER_OPTIONS` payload fails closed.
+fn drv_elf_autolink_safe(world : World, b : Bytes) -> Bool {
+  let n = b.length()
+  let cls = b[4].to_int() & 255
+  if (b[5].to_int() & 255) != 1 || (cls != 1 && cls != 2) {
+    return false
+  }
+  let is64 = cls == 2
+  if n < (if is64 { 64 } else { 52 }) {
+    return false
+  }
+  let w = if is64 { 8 } else { 4 }
+  let shoff = drv_ar_word_le(b, if is64 { 40 } else { 32 }, w)
+  let shentsize = drv_rt_lib_u16_le(b, if is64 { 58 } else { 46 })
+  let mut shnum = drv_rt_lib_u16_le(b, if is64 { 60 } else { 48 })
+  if shoff == 0 {
+    return shnum == 0
+  }
+  let min_ent = if is64 { 64 } else { 40 }
+  if shoff < 0 || shentsize < min_ent || shoff > n - min_ent {
+    return false
+  }
+  if shnum == 0 {
+    shnum = drv_ar_word_le(b, shoff + (if is64 { 32 } else { 20 }), w)
+  }
+  if shnum < 0 || shnum > (n - shoff) / shentsize {
+    return false
+  }
+  let mut i = 0
+  while i < shnum {
+    let base = shoff + i * shentsize
+    let typ = drv_rt_lib_u32_le(b, base + 4)
+    // 0x6fff4c04 = SHT_LLVM_DEPENDENT_LIBRARIES, 0x6fff4c01 = SHT_LLVM_LINKER_OPTIONS
+    if typ == 1879002116 || typ == 1879002113 {
+      // SHF_COMPRESSED payloads are not plain NUL-separated names: fail closed.
+      if (drv_ar_word_le(b, base + 8, w) & 2048) != 0 {
+        return false
+      }
+      let off = drv_ar_word_le(b, base + (if is64 { 24 } else { 16 }), w)
+      let size = drv_ar_word_le(b, base + (if is64 { 32 } else { 20 }), w)
+      if off < 0 || size < 0 || off > n || size > n - off {
+        return false
+      }
+      if typ == 1879002113 {
+        if size > 0 {
+          return false
+        }
+      } else {
+        let end = off + size
+        let mut start = off
+        let mut j = off
+        while j < end {
+          if (b[j].to_int() & 255) == 0 {
+            if j > start {
+              match drv_autolink_ascii(b, start, j - start) {
+                Some(lib) =>
+                  if !drv_autolink_lib_is_safe(world, lib, false) {
+                    return false
+                  }
+                None => return false
+              }
+            }
+            start = j + 1
+          }
+          j = j + 1
+        }
+        if start < end {
+          return false
+        }
+      }
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Mach-O: every `LC_LINKER_OPTION` must be `-l<safe name>` or
+/// `-framework`/`-weak_framework`/`-needed_framework <safe name>`.
+fn drv_macho_autolink_safe(world : World, b : Bytes, hdr : Int) -> Bool {
+  let n = b.length()
+  if n < hdr {
+    return false
+  }
+  let ncmds = drv_rt_lib_u32_le(b, 16)
+  let end = hdr + drv_rt_lib_u32_le(b, 20)
+  if end > n {
+    return false
+  }
+  let mut lc = hdr
+  let mut i = 0
+  while i < ncmds {
+    if lc + 8 > end {
+      return false
+    }
+    let cmd = drv_rt_lib_u32_le(b, lc)
+    let cs = drv_rt_lib_u32_le(b, lc + 4)
+    if cs < 8 || cs > end - lc {
+      return false
+    }
+    // 0x2d = LC_LINKER_OPTION
+    if cmd == 45 {
+      if cs < 12 {
+        return false
+      }
+      let count = drv_rt_lib_u32_le(b, lc + 8)
+      let pend = lc + cs
+      let toks : Array[String] = []
+      let mut p = lc + 12
+      let mut k = 0
+      while k < count {
+        let mut j = p
+        while j < pend && (b[j].to_int() & 255) != 0 {
+          j = j + 1
+        }
+        if j >= pend {
+          return false
+        }
+        match drv_autolink_ascii(b, p, j - p) {
+          Some(t) => toks.push(t)
+          None => return false
+        }
+        p = j + 1
+        k = k + 1
+      }
+      let mut t = 0
+      while t < toks.length() {
+        let tok = toks[t]
+        if drv_starts_with(tok, "-l") && tok.length() > 2 {
+          if !drv_autolink_lib_is_safe(world, slice_str(tok, 2, tok.length()), false) {
+            return false
+          }
+          t = t + 1
+        } else if tok == "-framework" || tok == "-weak_framework" || tok == "-needed_framework" {
+          if t + 1 >= toks.length() || !drv_lib_name_is_safe_for_bin_cache(toks[t + 1], false) {
+            return false
+          }
+          t = t + 2
+        } else {
+          return false
+        }
+      }
+    }
+    lc = lc + cs
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// COFF `.drectve` options that never name a linker input file. Anything else
+/// (e.g. `/libpath:`, or an option this list does not know) fails closed.
+fn drv_drectve_opt_is_inert(opt : String) -> Bool {
+  opt == "nodefaultlib" ||
+    opt == "export" ||
+    opt == "include" ||
+    opt == "includeoptional" ||
+    opt == "alternatename" ||
+    opt == "failifmismatch" ||
+    opt == "exclude-symbols" ||
+    opt == "merge" ||
+    opt == "section" ||
+    opt == "aligncomm" ||
+    opt == "manifestdependency" ||
+    opt == "guardsym" ||
+    opt == "disallowlib" ||
+    opt == "subsystem" ||
+    opt == "stack" ||
+    opt == "heap" ||
+    opt == "entry" ||
+    opt == "release" ||
+    opt == "throwingnew" ||
+    opt == "editandcontinue" ||
+    opt == "incremental"
+}
+
+///|
+/// COFF (plain or `/bigobj`): `.drectve` `/DEFAULTLIB:` names must be safe
+/// bare library names (MSVC's own `/DEFAULTLIB:"LIBCMT"` / `"OLDNAMES"` stay
+/// cacheable, exactly like `[link] libs`), other options must be inert.
+fn drv_coff_autolink_safe(world : World, b : Bytes, nsec : Int, sec_base : Int) -> Bool {
+  let n = b.length()
+  if nsec < 0 || sec_base > n || nsec > (n - sec_base) / 40 {
+    return false
+  }
+  let mut si = 0
+  while si < nsec {
+    let sh = sec_base + si * 40
+    if drv_ar_name_is(b, sh, 8, ".drectve") {
+      let size = drv_rt_lib_u32_le(b, sh + 16)
+      let ptr = drv_rt_lib_u32_le(b, sh + 20)
+      if size > 0 && (ptr > n || size > n - ptr) {
+        return false
+      }
+      let end = ptr + size
+      let mut p = ptr
+      if size >= 3 &&
+        (b[p].to_int() & 255) == 239 &&
+        (b[p + 1].to_int() & 255) == 187 &&
+        (b[p + 2].to_int() & 255) == 191 {
+        p = p + 3
+      }
+      while p < end {
+        let c = b[p].to_int() & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 0 {
+          p = p + 1
+          continue
+        }
+        let sb = StringBuilder::new()
+        let mut in_q = false
+        while p < end {
+          let d = b[p].to_int() & 255
+          if !in_q && (d == 32 || d == 9 || d == 10 || d == 13 || d == 0) {
+            break
+          }
+          if d == 34 {
+            in_q = !in_q
+          } else if d >= 128 || d == 0 {
+            return false
+          } else {
+            sb.write_char(d.unsafe_to_char())
+          }
+          p = p + 1
+        }
+        if in_q {
+          return false
+        }
+        let tok = sb.to_string()
+        let t0 = str_code_at(tok, 0)
+        if tok.length() < 2 || (t0 != 47 && t0 != 45) {
+          return false
+        }
+        let colon = drv_find_substr(tok, ":", 1)
+        let opt = drv_ascii_lower(slice_str(tok, 1, if colon >= 0 { colon } else { tok.length() }))
+        if opt == "defaultlib" {
+          if colon < 0 || !drv_autolink_lib_is_safe(world, slice_str(tok, colon + 1, tok.length()), true) {
+            return false
+          }
+        } else if !drv_drectve_opt_is_inert(opt) {
+          return false
+        }
+      }
+    }
+    si = si + 1
+  }
+  true
+}
+
+///|
+/// `ANON_OBJECT_HEADER_BIGOBJ` ClassID `{D1BAA1C7-BAEE-4BA9-AF20-FAF66AA4DCB8}`
+/// at offset 12 of the anonymous object header.
+fn drv_coff_is_bigobj_class(b : Bytes) -> Bool {
+  let cid = [199, 161, 186, 209, 238, 186, 169, 75, 175, 32, 250, 246, 106, 164, 220, 184]
+  let mut i = 0
+  while i < 16 {
+    if (b[12 + i].to_int() & 255) != cid[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// Whether a linked C object's embedded linker directives (clang's
+/// `#pragma comment(lib, ...)`: ELF `.deplibs`, Mach-O `LC_LINKER_OPTION`,
+/// COFF `.drectve`) only name inputs the `nativebin:`/`testbin:`/`benchbin:`
+/// keys already account for. Such directives make the linker pull files that
+/// appear nowhere in `DrvLinkOpts`, so an object naming a path (or anything we
+/// cannot prove is a plain system library) must bypass binary caching.
+/// Unreadable or unrecognised objects (LTO bitcode, fat Mach-O, ...) fail
+/// closed. Results are memoised per path (CAS objects are content-addressed).
+fn drv_obj_autolink_safe(world : World, path : String, memo : Map[String, Bool]) -> Bool {
+  match memo.get(path) {
+    Some(v) => return v
+    None => ()
+  }
+  let res = match fs_read_bytes(world, path) {
+    Err(_) => false
+    Ok(b) => {
+      let n = b.length()
+      if n >= 16 &&
+        (b[0].to_int() & 255) == 127 &&
+        (b[1].to_int() & 255) == 69 &&
+        (b[2].to_int() & 255) == 76 &&
+        (b[3].to_int() & 255) == 70 {
+        drv_elf_autolink_safe(world, b)
+      } else if n >= 28 && drv_rt_lib_u32_le(b, 0) == 4277009103 {
+        drv_macho_autolink_safe(world, b, 32)
+      } else if n >= 28 && drv_rt_lib_u32_le(b, 0) == 4277009102 {
+        drv_macho_autolink_safe(world, b, 28)
+      } else if n >= 4 && drv_rt_lib_u16_le(b, 0) == 0 && drv_rt_lib_u16_le(b, 2) == 65535 {
+        // Anonymous object header: only `ANON_OBJECT_HEADER_BIGOBJ` (version 2 +
+        // its ClassID) is a section-bearing COFF object; MSVC `/GL` LTCG
+        // (`ANON_OBJECT_HEADER_V2`), import objects and the rest fail closed.
+        if n >= 56 && drv_rt_lib_u16_le(b, 4) == 2 && drv_coff_is_bigobj_class(b) {
+          drv_coff_autolink_safe(world, b, drv_rt_lib_u32_le(b, 44), 56)
+        } else {
+          false
+        }
+      } else if n >= 20 {
+        let m = drv_rt_lib_u16_le(b, 0)
+        if m == 34404 || m == 43620 || m == 332 || m == 452 || m == 42561 || m == 42574 {
+          drv_coff_autolink_safe(world, b, drv_rt_lib_u16_le(b, 2), 20 + drv_rt_lib_u16_le(b, 16))
+        } else {
+          false
+        }
+      } else {
+        false
+      }
+    }
+  }
+  memo.set(path, res)
+  res
+}
+
+///|
+/// Marks `opts` as binary-cache ineligible when any object in `objs` carries an
+/// unsafe embedded linker directive (see `drv_obj_autolink_safe`).
+fn drv_note_autolink_objs(
+  world : World,
+  objs : Array[String],
+  opts : DrvLinkOpts,
+  memo : Map[String, Bool],
+) -> Unit {
+  let mut i = 0
+  while i < objs.length() && !opts.autolink_unsafe {
+    if !drv_obj_autolink_safe(world, objs[i], memo) {
+      opts.autolink_unsafe = true
+    }
+    i = i + 1
+  }
+}
+
+///|
 /// Fail-closed guard for `nativebin:` linked executable CAS caching.
 fn drv_bin_cache_eligible(
   world : World,
   qbe_target : String,
   opts : DrvLinkOpts,
 ) -> Bool {
-  if opts.search_paths.length() > 0 || opts.objects.length() > 0 {
+  if opts.autolink_unsafe || opts.search_paths.length() > 0 || opts.objects.length() > 0 {
     return false
   }
   if drv_env_str(world, "LIBRARY_PATH").length() > 0 {
@@ -24440,6 +24826,7 @@ fn drv_build_nodes_objects_entry(
         }
       }
     }
+    drv_note_autolink_objs(world, cstub_objs, ws_link_opts, Map([]))
     let mut ci = 0
     while ci < cstub_objs.length() {
       obj_paths.push(cstub_objs[ci])
@@ -29928,6 +30315,8 @@ fn drv_hash_field(sb : StringBuilder, s : String) -> Unit {
 
 ///|
 fn drv_collect_test_job_deps(
+  world : World,
+  autolink_memo : Map[String, Bool],
   nodes : Array[PkgNodeInput],
   topo_order : Array[Int],
   td : Array[Int],
@@ -29963,6 +30352,7 @@ fn drv_collect_test_job_deps(
     }
     let dcstubs = pkg_cstub_objs[tu]
     let dcstub_keys = pkg_cstub_keys[tu]
+    drv_note_autolink_objs(world, dcstubs, job_opts, autolink_memo)
     let mut ci = 0
     while ci < dcstubs.length() {
       dep_objs.push(dcstubs[ci])
@@ -29987,6 +30377,7 @@ fn drv_collect_test_job_deps(
   }
   let self_cstubs = pkg_cstub_objs[tk]
   let self_cstub_keys = pkg_cstub_keys[tk]
+  drv_note_autolink_objs(world, self_cstubs, job_opts, autolink_memo)
   let mut ci = 0
   while ci < self_cstubs.length() {
     dep_objs.push(self_cstubs[ci])
@@ -29999,6 +30390,7 @@ fn drv_collect_test_job_deps(
   }
   let self_test_cstubs = pkg_test_cstub_objs[tk]
   let self_test_cstub_keys = pkg_test_cstub_keys[tk]
+  drv_note_autolink_objs(world, self_test_cstubs, job_opts, autolink_memo)
   ci = 0
   while ci < self_test_cstubs.length() {
     dep_objs.push(self_test_cstubs[ci])
@@ -31792,6 +32184,8 @@ fn drv_exec_test_jobs(
               objects: drv_split_char(f[11], 31),
               flags: drv_split_char(f[12], 31),
               has_cxx: f[13] == "1",
+              // Workers only link; cache eligibility was decided by the parent.
+              autolink_unsafe: false,
             }
             match drv_build_test_bin(
               world,
@@ -35289,6 +35683,7 @@ fn drv_prepare_ws_tests_loaded(
   let sel_pin_cnt : Array[Int] = []
   let tm_pin_keys : Array[String] = []
   let tm_pin_paths : Array[String] = []
+  let autolink_memo : Map[String, Bool] = Map([])
   si = 0
   while si < nsel {
     let node = nodes[selected[si]]
@@ -35320,6 +35715,8 @@ fn drv_prepare_ws_tests_loaded(
     let clos = sel_clos[si]
     let tview = drv_node_test_view(node)
     let deps = drv_collect_test_job_deps(
+      world,
+      autolink_memo,
       nodes,
       topo.order,
       clos,
@@ -53495,18 +53892,6 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     }
     let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
     let bench_j2_mask = j2_mask | (if simd_rt.length() > 0 { 256 } else { 0 })
-    let simd_hash = if simd_rt.length() > 0 {
-      match drv_sha256_file(simd_rt, file_hash_memo) {
-        Some(h) => "|simdrt:" + h
-        None => "|simdrt:missing:" + simd_rt
-      }
-    } else {
-      ""
-    }
-    let rt_hash = match drv_sha256_file(rt_lib, file_hash_memo) {
-      Some(h) => h + simd_hash
-      None => "missing:" + rt_lib + simd_hash
-    }
     let apple_tools = drv_probe_apple_tools(world, qbe_target)
     let direct_obj = drv_direct_obj_target(world, qbe_target)
     let qbe_macos_ver = drv_qbe_apple_ver(world, qbe_target, apple_tools)
@@ -53516,6 +53901,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let mut dep_syms : Array[String] = []
     let mut link_opts = drv_link_opts_from_libs(libs)
     let mut dep_key = ""
+    let mut bench_local_cstub = false
     let mut pkg_name = "bench"
     let mut bench_res = qbe_bench_emit_empty()
 
@@ -53547,6 +53933,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       dep_objs = built.obj_paths
       dep_syms = built.syms_paths
       dep_key = built.link_key
+      bench_local_cstub = built.has_local_cstub
       link_opts = built.link_opts
       let mut li = 0
       while li < libs.length() {
@@ -53625,7 +54012,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let ssa_hash = drv_sha256_str(final_ssa)
     let bench_cc_ver_cache : Map[String, String] = Map()
     let bench_driver = drv_resolve_cc_driver(world, qbe_target, link_opts.has_cxx)
-    let (bench_fast_ld_flag, bench_fast_ld_fp) = drv_probe_linux_fast_ld(
+    let (bench_fast_ld_flag, _) = drv_probe_linux_fast_ld(
       world,
       cache_dir,
       qbe_target,
@@ -53634,28 +54021,30 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       link_opts,
       bench_cc_ver_cache,
     )
-    let bench_fast_ld_ctx = if bench_fast_ld_fp.length() > 0 {
-      "|fastld:" + bench_fast_ld_flag + ":" + bench_fast_ld_fp
-    } else {
-      ""
-    }
+    // Same fail-closed contract and link-context key as `nativebin:`: link
+    // inputs the key cannot track (local cstubs, `[link] objects`, `-L`,
+    // path libs, unsafe `#pragma comment(lib, ...)` directives) build privately.
+    // `drv_bin_key` already folds in the runtime/SIMD runtime hashes and the
+    // fast-linker identity (`drv_effective_link_context_key`).
+    let bench_cache_ok = !bench_local_cstub && drv_bin_cache_eligible(world, qbe_target, link_opts)
     let bkey = drv_prefix16(
       sha256_hex(
-        "benchbin_v1|" +
+        "benchbin_v2|" +
         qbe_target +
         "|prof:" +
         prof_mask.to_string() +
-        "|rt:" +
-        rt_hash +
-        "|link:" +
-        drv_join_char(link_opts.flags, ",") +
-        "|" +
-        drv_join_char(link_opts.libs, ",") +
-        "|dep:" +
-        dep_key +
-        "|ssa:" +
-        ssa_hash +
-        bench_fast_ld_ctx,
+        "|bin:" +
+        drv_bin_key(
+          world,
+          cache_dir,
+          qbe_target,
+          "",
+          rt_lib,
+          "dep:" + dep_key + "|ssa:" + ssa_hash,
+          link_opts,
+          bench_cc_ver_cache,
+          file_hash_memo,
+        ),
       ),
     )
     let safe_b_pkg = drv_cas_safe_stem(pkg_name)
@@ -53663,7 +54052,8 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
     let cached_bin = bb_dir + "/" + bin_name
     let obj_name = safe_b_pkg + "_" + bkey + ".o"
     let bin_cas_key = "benchbin:" + bin_name
-    let nat_hit = drv_is_nonempty_regular_file(world, cached_bin) &&
+    let nat_hit = bench_cache_ok &&
+      drv_is_nonempty_regular_file(world, cached_bin) &&
       drv_cas_pin_and_verify_strict(world, cache_dir, pin, [bin_cas_key], [cached_bin])
     let mut nat_shared = nat_hit
     if nat_hit {
@@ -53720,7 +54110,7 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
         }
         Ok(_) => ()
       }
-      let npub_st = if cas_is_safe_key(bin_cas_key) {
+      let npub_st = if bench_cache_ok && cas_is_safe_key(bin_cas_key) {
         drv_cas_publish_file_pinned_status(world, cache_dir, pin, [bin_cas_key], bin_tmp, cached_bin)
       } else {
         0
