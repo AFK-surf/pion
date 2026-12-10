@@ -7870,7 +7870,9 @@ fn drv_trim_ws(s : String) -> String {
 }
 
 ///|
-/// Runs `git <args>` without a terminal prompt and with only the
+/// Runs `git --literal-pathspecs <args>` (every pathspec is a plain path, even
+/// under `GIT_LITERAL_PATHSPECS=1`, and glob characters never match) without a
+/// terminal prompt and with only the
 /// `file`/`http`/`https`/`ssh` transports allowed (no `ext::` helpers); stdout
 /// is captured and trimmed (never mixed into pionc's own JSON output).
 fn drv_git(world : World, args : Array[String]) -> Result[String, String] {
@@ -8006,6 +8008,21 @@ fn drv_git_raw_ex(
     let prev_msys = env_get(world, "MSYS")
     let has_idx = index_file.length() > 0
     let prev_idx = if has_idx { env_get(world, "GIT_INDEX_FILE") } else { None }
+    // `--literal-pathspecs` conflicts with an inherited glob / icase mode
+    // (git exits 128): run git with literal pathspecs only.
+    let prev_lit = env_get(world, "GIT_LITERAL_PATHSPECS")
+    let prev_glob = env_get(world, "GIT_GLOB_PATHSPECS")
+    let prev_noglob = env_get(world, "GIT_NOGLOB_PATHSPECS")
+    let prev_icase = env_get(world, "GIT_ICASE_PATHSPECS")
+    drv_unsetenv("GIT_GLOB_PATHSPECS")
+    drv_unsetenv("GIT_NOGLOB_PATHSPECS")
+    drv_unsetenv("GIT_ICASE_PATHSPECS")
+    let restore_ps = fn() -> Unit {
+      drv_restore_env("GIT_LITERAL_PATHSPECS", prev_lit)
+      drv_restore_env("GIT_GLOB_PATHSPECS", prev_glob)
+      drv_restore_env("GIT_NOGLOB_PATHSPECS", prev_noglob)
+      drv_restore_env("GIT_ICASE_PATHSPECS", prev_icase)
+    }
     let msys_target = match prev_msys {
       Some(v) =>
         if v.length() == 0 {
@@ -8020,7 +8037,9 @@ fn drv_git_raw_ex(
     if !drv_setenv_checked("GIT_TERMINAL_PROMPT", "0") ||
       !drv_setenv_checked("GIT_ALLOW_PROTOCOL", "file:http:https:ssh") ||
       !drv_setenv_checked("MSYS", msys_target) ||
+      !drv_setenv_checked("GIT_LITERAL_PATHSPECS", "1") ||
       (has_idx && !drv_setenv_checked("GIT_INDEX_FILE", index_file)) {
+      restore_ps()
       drv_restore_env("GIT_TERMINAL_PROMPT", prev_prompt)
       drv_restore_env("GIT_ALLOW_PROTOCOL", prev_proto)
       drv_restore_env("MSYS", prev_msys)
@@ -8029,7 +8048,7 @@ fn drv_git_raw_ex(
       }
       return Err("failed to configure git child environment on Windows")
     }
-    let argv : Array[String] = [git_exe]
+    let argv : Array[String] = [git_exe, "--literal-pathspecs"]
     let mut i = 0
     while i < args.length() {
       argv.push(args[i])
@@ -8039,6 +8058,7 @@ fn drv_git_raw_ex(
       Ok(b) => Ok(b.to_string())
       Err(e) => Err(e)
     }
+    restore_ps()
     drv_restore_env("GIT_TERMINAL_PROMPT", prev_prompt)
     drv_restore_env("GIT_ALLOW_PROTOCOL", prev_proto)
     drv_restore_env("MSYS", prev_msys)
@@ -8047,25 +8067,22 @@ fn drv_git_raw_ex(
     }
     res
   } else {
-    let argv : Array[String] = [
-      "sh",
-      "-c",
-      drv_git_sh_wrap("\"$@\""),
-      "pionc-git",
-      "env",
-      "GIT_TERMINAL_PROMPT=0",
-      "GIT_ALLOW_PROTOCOL=file:http:https:ssh",
-    ]
-    if index_file.length() > 0 {
-      argv.push("GIT_INDEX_FILE=" + index_file)
+    let has_idx = index_file.length() > 0
+    let script = if has_idx {
+      "export GIT_INDEX_FILE=\"$1\"; shift; git --literal-pathspecs \"$@\""
+    } else {
+      "git --literal-pathspecs \"$@\""
     }
-    argv.push("git")
+    let sargs : Array[String] = []
+    if has_idx {
+      sargs.push(index_file)
+    }
     let mut i = 0
     while i < args.length() {
-      argv.push(args[i])
+      sargs.push(args[i])
       i = i + 1
     }
-    proc_exec_capture(world, argv)
+    drv_git_sh_run(world, script, sargs)
   }
   match r {
     Ok(out) => Ok(out)
@@ -8074,12 +8091,68 @@ fn drv_git_raw_ex(
 }
 
 ///|
-/// The `sh` prologue/epilogue around a git command (`$f` holds its stderr):
-/// on failure the stderr is printed after `drv_git_err_mark()`.
-fn drv_git_sh_wrap(cmd : String) -> String {
-  "f=$(mktemp) || exit 125; " +
-  cmd +
-  " 2>\"$f\"; rc=$?; if [ $rc -ne 0 ]; then printf '\\036PION_GIT_STDERR\\036'; cat \"$f\"; fi; rm -f \"$f\"; exit $rc"
+/// Writes `text` into `stdin` inside a fresh private directory (`0700`,
+/// native exclusive `mkdir`) under `$TMPDIR` and returns that directory, or
+/// "" when it cannot. A git that reads a list from it keeps the command line
+/// O(1) whatever the list, environment or stack limit (no `E2BIG`).
+fn drv_git_stdin_dir(world : World, text : String) -> String {
+  let tmp_env = drv_env_str(world, "TMPDIR")
+  let tmp_root = if tmp_env.length() > 0 && str_code_at(tmp_env, 0) == 47 {
+    drv_strip_trailing_slash(tmp_env)
+  } else {
+    "/tmp"
+  }
+  let dir = match drv_mktemp_dir_near(world, tmp_root + "/pionc-git") {
+    Ok(d) => d
+    Err(_) => return ""
+  }
+  match fs_write(world, dir + "/stdin", text) {
+    Ok(_) => dir
+    Err(_) => {
+      drv_git_stdin_done(world, dir)
+      ""
+    }
+  }
+}
+
+///|
+/// Removes a `drv_git_stdin_dir` directory.
+fn drv_git_stdin_done(world : World, dir : String) -> Unit {
+  let _ = fs_remove_if_exists(world, dir + "/stdin")
+  let _ = c_fs_rmdir(drv_cpath(dir))
+}
+
+///|
+/// Runs `script` under `sh -c` with git's prompt and transport policy
+/// exported, literal pathspecs only (`GIT_LITERAL_PATHSPECS=1`, the glob /
+/// noglob / icase modes that conflict with `--literal-pathspecs` unset) (`$1`... are `args`). Its stdout goes straight to pionc; its
+/// stderr is collected by the shell itself (`$(...)` with stdout moved to fd
+/// 3), so a git call is one `sh` plus git: no `mktemp`/`env`/`cat`/`rm`
+/// children and no temporary file, even when pionc is killed mid-run.
+/// A failed run's text is `exit <code>: <stdout>` then, after
+/// `drv_git_err_mark()`, the script's stderr.
+fn drv_git_sh_run(
+  world : World,
+  script : String,
+  args : Array[String],
+) -> Result[String, String] {
+  let argv : Array[String] = [
+    "sh",
+    "-c",
+    "unset GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS; " +
+    "export GIT_LITERAL_PATHSPECS=1 GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file:http:https:ssh; " +
+    "{ e=$( { " +
+    script +
+    "\n} 2>&1 1>&3 3>&- ); } 3>&1; rc=$?; " +
+    "if [ $rc -ne 0 ]; then printf '\\036PION_GIT_STDERR\\036%s' \"$e\"; fi; exit $rc",
+    "pionc-git",
+  ]
+  let mut i = 0
+  while i < args.length() {
+    argv.push(args[i])
+    i = i + 1
+  }
+  proc_exec_capture(world, argv)
 }
 
 ///|
@@ -8231,6 +8304,10 @@ struct DrvGitCtx {
   pin_seen : Map[String, Bool]
   /// Per-load memoization of checkouts whose `.used` LRU marker was checked/updated.
   touched_co : Map[String, Bool]
+  /// Per-load memoization of git answers that cannot change until the next
+  /// fetch (`drv_git_resolve_rev_memo`, `drv_git_has_commit_memo`); every
+  /// fetch clears it.
+  git_memo : Map[String, String]
   /// Standard library root (`drv_find_std_root`), probed lazily on the first
   /// `{ std = true }` edge of this load so graphs without one pay no I/O.
   mut std_root : String
@@ -9050,6 +9127,53 @@ fn drv_git_resolve_rev(
     return Err("refusing git revision `" + spec + "`: it must not start with `-`")
   }
   drv_git(world, ["--git-dir", repo, "rev-parse", "--verify", "--quiet", spec])
+}
+
+///|
+fn drv_git_rev_memo_key(repo : String, dep : ManifestDep) -> String {
+  "r\n" + repo + "\n" + dep.tag + "\n" + dep.rev + "\n" + dep.branch
+}
+
+///|
+/// `drv_git_resolve_rev` memoized in `ctx.git_memo` (successes only; a fetch
+/// clears the memo, so a fetched tag or branch is always read again).
+fn drv_git_resolve_rev_memo(
+  world : World,
+  ctx : DrvGitCtx,
+  repo : String,
+  dep : ManifestDep,
+) -> Result[String, String] {
+  let key = drv_git_rev_memo_key(repo, dep)
+  match ctx.git_memo.get(key) {
+    Some(sha) => return Ok(sha)
+    None => ()
+  }
+  match drv_git_resolve_rev(world, repo, dep) {
+    Ok(sha) => {
+      ctx.git_memo.set(key, sha)
+      Ok(sha)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// `drv_git_has_commit` memoized in `ctx.git_memo` (positive answers only).
+fn drv_git_has_commit_memo(
+  world : World,
+  ctx : DrvGitCtx,
+  repo : String,
+  rev : String,
+) -> Bool {
+  let key = "c\n" + repo + "\n" + rev
+  if ctx.git_memo.contains(key) {
+    return true
+  }
+  if drv_git_has_commit(world, repo, rev) {
+    ctx.git_memo.set(key, "1")
+    return true
+  }
+  false
 }
 
 ///|
@@ -10056,7 +10180,7 @@ fn drv_git_ancestors_have_symlink(
   let mut i = 0
   while i < segs.length() {
     cur = if i == 0 { segs[i] } else { cur + "/" + segs[i] }
-    argv.push(":(literal)" + cur)
+    argv.push(cur)
     i = i + 1
   }
   match drv_git_raw(world, argv) {
@@ -10078,7 +10202,7 @@ fn drv_git_has_symlink_in(
   let argv : Array[String] = ["--git-dir", repo, "ls-tree", "-r", rev, "--"]
   let mut i = 0
   while i < paths.length() {
-    argv.push(":(literal)" + paths[i])
+    argv.push(paths[i])
     i = i + 1
   }
   match drv_git_raw(world, argv) {
@@ -10165,12 +10289,264 @@ struct DrvGitSparsePlan {
 }
 
 ///|
+/// What the sparse planner knows about one commit: every entry a
+/// `git ls-tree -r -t -z` listing printed (repo-relative path -> entry) and
+/// the pathspecs listed so far. A listed directory is listed recursively, and
+/// `-t` also prints every tree on the way to a listed path, so a lookup inside
+/// a listed path is answered exactly as `git show <rev>:<path>` /
+/// `git cat-file -e` / `git ls-tree` would answer it (none of them follows a
+/// symlink in the tree either).
+struct DrvGitTreeView {
+  ents : Map[String, DrvTreeEnt]
+  listed_set : Map[String, Bool]
+  /// Contents of the `pion.toml` blobs read so far (`git cat-file --batch`).
+  texts : Map[String, String]
+}
+
+///|
+/// True when `p` is a plain repo-relative path (no empty, `.` or `..`
+/// segment, no leading or trailing `/`), the only form the view indexes.
+fn drv_git_rel_is_clean(p : String) -> Bool {
+  if p.length() == 0 {
+    return false
+  }
+  let segs = drv_split_char(p, 47)
+  let mut i = 0
+  while i < segs.length() {
+    let s = segs[i]
+    if s.length() == 0 || s == "." || s == ".." {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// True when `p` lies at or under a path the view has listed.
+fn drv_git_view_covers(view : DrvGitTreeView, p : String) -> Bool {
+  if !drv_git_rel_is_clean(p) {
+    return false
+  }
+  let mut cur = p
+  while cur.length() > 0 {
+    if view.listed_set.contains(cur) {
+      return true
+    }
+    cur = drv_git_parent_rel(cur)
+  }
+  false
+}
+
+///|
+/// Makes the view answer for `paths`: the clean ones it does not cover yet are
+/// listed with one `git ls-tree -r -t -z`, then every manifest the planner
+/// looks up there (each `pion.toml` path given, each directory's own
+/// `pion.toml`, never nested ones) whose text the view lacks is read with one
+/// `git cat-file --batch`, in `paths` order, including manifests an earlier
+/// recursive listing already printed (a nested package's own directory is
+/// never listed twice). `false` when git fails.
+fn drv_git_view_list(
+  world : World,
+  repo : String,
+  rev : String,
+  view : DrvGitTreeView,
+  paths : Array[String],
+) -> Bool {
+  let argv : Array[String] = ["--git-dir", repo, "ls-tree", "-r", "-t", "-z", rev, "--"]
+  let want_list : Array[String] = []
+  let want_seen : Map[String, Bool] = Map([])
+  let mut n = 0
+  let mut i = 0
+  while i < paths.length() {
+    let p = paths[i]
+    if drv_git_rel_is_clean(p) {
+      let w = if p == "pion.toml" || drv_ends_with(p, "/pion.toml") {
+        p
+      } else {
+        p + "/pion.toml"
+      }
+      if !want_seen.contains(w) {
+        want_seen.set(w, true)
+        want_list.push(w)
+      }
+      if !drv_git_view_covers(view, p) {
+        view.listed_set.set(p, true)
+        argv.push(p)
+        n = n + 1
+      }
+    }
+    i = i + 1
+  }
+  if n > 0 {
+    match drv_git_raw(world, argv) {
+      Ok(out) => {
+        let ents = drv_parse_ls_tree_z(out)
+        i = 0
+        while i < ents.length() {
+          let e = ents[i]
+          if !view.ents.contains(e.name) {
+            view.ents.set(e.name, e)
+          }
+          i = i + 1
+        }
+      }
+      Err(_) => return false
+    }
+  }
+  let names : Array[String] = []
+  let oids : Array[String] = []
+  i = 0
+  while i < want_list.length() {
+    let w = want_list[i]
+    if !view.texts.contains(w) {
+      match view.ents.get(w) {
+        Some(e) =>
+          if e.kind == "blob" {
+            names.push(w)
+            oids.push(e.oid)
+          }
+        None => ()
+      }
+    }
+    i = i + 1
+  }
+  match drv_git_cat_batch(world, repo, oids) {
+    Err(_) => false
+    Ok(texts) => {
+      i = 0
+      while i < names.length() {
+        view.texts.set(names[i], texts[i])
+        i = i + 1
+      }
+      true
+    }
+  }
+}
+
+///|
+/// `git show <rev>:<rel>` of a `pion.toml` from the view: `Ok(Some(text))` for
+/// a blob, `Ok(None)` when there is none (or it is a gitlink), `Err(())` when it
+/// is a tree (whose `git show` listing never parses as a manifest). Paths the
+/// view does not cover are read with `git show` itself.
+fn drv_git_view_toml(
+  world : World,
+  repo : String,
+  rev : String,
+  view : DrvGitTreeView,
+  rel : String,
+) -> Result[Option[String], Unit] {
+  if !drv_git_view_covers(view, rel) {
+    return Ok(drv_git_show_file(world, repo, rev, rel))
+  }
+  match view.ents.get(rel) {
+    None => Ok(None)
+    Some(e) =>
+      if e.kind == "blob" {
+        match view.texts.get(rel) {
+          Some(t) => Ok(Some(t))
+          None => Ok(drv_git_show_file(world, repo, rev, rel))
+        }
+      } else if e.kind == "tree" {
+        Err(())
+      } else {
+        Ok(None)
+      }
+  }
+}
+
+///|
+/// `git cat-file -e <rev>:<rel>` from the view (a gitlink counts as absent).
+fn drv_git_view_has(
+  world : World,
+  repo : String,
+  rev : String,
+  view : DrvGitTreeView,
+  rel : String,
+) -> Bool {
+  if !drv_git_view_covers(view, rel) {
+    return drv_git_has_object(world, repo, rev, rel)
+  }
+  match view.ents.get(rel) {
+    None => false
+    Some(e) => e.kind == "blob" || e.kind == "tree"
+  }
+}
+
+///|
+/// `drv_git_ancestors_have_symlink` (every prefix of `rel`, itself included)
+/// from the view; asks git only when some prefix is not in the view.
+fn drv_git_view_ancestors_have_symlink(
+  world : World,
+  repo : String,
+  rev : String,
+  view : DrvGitTreeView,
+  rel : String,
+) -> Bool {
+  if !drv_git_rel_is_clean(rel) {
+    return drv_git_ancestors_have_symlink(world, repo, rev, rel)
+  }
+  let mut cur = rel
+  while cur.length() > 0 {
+    match view.ents.get(cur) {
+      Some(e) =>
+        if e.mode == "120000" {
+          return true
+        }
+      None => return drv_git_ancestors_have_symlink(world, repo, rev, rel)
+    }
+    cur = drv_git_parent_rel(cur)
+  }
+  false
+}
+
+///|
+/// Every directory `d` of `dirs` plus, for each ancestor of `d`, its
+/// `pion.toml` and `.gitattributes`: what processing `d` reads.
+fn drv_git_plan_wave_paths(dirs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < dirs.length() {
+    let d = dirs[i]
+    if !seen.contains(d) {
+      seen.set(d, true)
+      out.push(d)
+    }
+    let mut anc = drv_git_parent_rel(d)
+    let mut done = false
+    while !done {
+      let t = if anc.length() == 0 { "pion.toml" } else { anc + "/pion.toml" }
+      let a = if anc.length() == 0 { ".gitattributes" } else { anc + "/.gitattributes" }
+      if !seen.contains(t) {
+        seen.set(t, true)
+        out.push(t)
+        seen.set(a, true)
+        out.push(a)
+      }
+      if anc.length() == 0 {
+        done = true
+      } else {
+        anc = drv_git_parent_rel(anc)
+      }
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
 /// Computes the complete intra-repo sparse checkout closure for `req_sub` (plus
-/// any valid `extra_locked_subs` sharing the same commit) directly from `repo`
-/// via `git show`, including ancestor `pion.toml` and `.gitattributes` files,
-/// and falling back to full checkout (`is_full = true` -> `checkouts/<rev>`)
-/// on any native/C-link package, root-referencing dep, unparseable manifest, or
-/// symlink.
+/// any valid `extra_locked_subs` sharing the same commit) directly from `repo`,
+/// including ancestor `pion.toml` and `.gitattributes` files, and falling back
+/// to full checkout (`is_full = true` -> `checkouts/<rev>`) on any native/C-link
+/// package, root-referencing dep, unparseable manifest, or symlink.
+/// The closure is read breadth-first, one wave of package directories at a
+/// time: each wave costs one `git ls-tree -r -t -z` (the directories
+/// recursively, the trees on the way to them and their ancestors' manifest and
+/// attribute files) plus one `git cat-file --batch` for the manifests it
+/// found, and the final symlink checks read the same listings, so a closure
+/// costs two git runs per dependency level instead of several per file.
 fn drv_git_compute_sparse_plan(
   world : World,
   repo : String,
@@ -10188,12 +10564,30 @@ fn drv_git_compute_sparse_plan(
   if req_sub.length() == 0 || !drv_git_sub_sealable(req_sub) {
     return full_plan
   }
+  let view = DrvGitTreeView::{
+    ents: Map([]),
+    listed_set: Map([]),
+    texts: Map([]),
+  }
+  // Wave 1: the required subdir and every sealable extra locked subdir.
+  let first : Array[String] = [req_sub]
+  let mut ei = 0
+  while ei < extra_locked_subs.length() {
+    let es = extra_locked_subs[ei]
+    if drv_git_sub_sealable(es) && es != req_sub {
+      first.push(es)
+    }
+    ei = ei + 1
+  }
+  if !drv_git_view_list(world, repo, rev, view, drv_git_plan_wave_paths(first)) {
+    return full_plan
+  }
   // Check the required subdir's pion.toml first.
-  let req_toml_opt = drv_git_show_file(world, repo, rev, req_sub + "/pion.toml")
-  let req_toml = match req_toml_opt {
-    Some(t) => t
-    None => {
-      if drv_git_ancestors_have_symlink(world, repo, rev, req_sub) {
+  let req_toml = match drv_git_view_toml(world, repo, rev, view, req_sub + "/pion.toml") {
+    Err(_) => return full_plan
+    Ok(Some(t)) => t
+    Ok(None) => {
+      if drv_git_view_ancestors_have_symlink(world, repo, rev, view, req_sub) {
         return full_plan
       }
       return DrvGitSparsePlan::{
@@ -10212,18 +10606,21 @@ fn drv_git_compute_sparse_plan(
   seen_dirs.set(req_sub, true)
   let mf_text_cache : Map[String, String] = Map([])
   mf_text_cache.set(req_sub, req_toml)
-  let mut ei = 0
+  ei = 0
   while ei < extra_locked_subs.length() {
     let es = extra_locked_subs[ei]
     if drv_git_sub_sealable(es) && !seen_dirs.contains(es) {
-      match drv_git_show_file(world, repo, rev, es + "/pion.toml") {
-        Some(t) => {
+      match drv_git_view_toml(world, repo, rev, view, es + "/pion.toml") {
+        Ok(Some(t)) => {
           seen_dirs.set(es, true)
           sealed_subs.push(es)
           queue.push(es)
           mf_text_cache.set(es, t)
         }
-        None => ()
+        // A tree named pion.toml: `git show` prints its listing, which never
+        // parses, so the queued manifest forces a full checkout below.
+        Err(_) => return full_plan
+        Ok(None) => ()
       }
     }
     ei = ei + 1
@@ -10236,7 +10633,21 @@ fn drv_git_compute_sparse_plan(
   let anc_checked : Map[String, Bool] = Map([])
   let anc_ws : Map[String, PackageManifest] = Map([])
   let mut qi = 0
+  let mut wave_end = queue.length()
   while qi < queue.length() {
+    if qi == wave_end {
+      // The previous wave queued these dirs: list them all at once.
+      let wave : Array[String] = []
+      let mut wi = qi
+      while wi < queue.length() {
+        wave.push(queue[wi])
+        wi = wi + 1
+      }
+      wave_end = queue.length()
+      if !drv_git_view_list(world, repo, rev, view, drv_git_plan_wave_paths(wave)) {
+        return full_plan
+      }
+    }
     let d = queue[qi]
     qi = qi + 1
     // Walk ancestors of `d` to include ancestor pion.toml + .gitattributes and find enclosing [workspace].
@@ -10247,18 +10658,26 @@ fn drv_git_compute_sparse_plan(
       if !anc_checked.contains(anc) {
         anc_checked.set(anc, true)
         let anc_toml_rel = if anc.length() == 0 { "pion.toml" } else { anc + "/pion.toml" }
-        match drv_git_show_file(world, repo, rev, anc_toml_rel) {
+        let anc_txt : Option[String] = match drv_git_view_toml(world, repo, rev, view, anc_toml_rel) {
+          Ok(Some(t)) => Some(t)
+          // A tree: present (its `git show` listing never parses).
+          Err(_) => Some("")
+          Ok(None) => None
+        }
+        match anc_txt {
           Some(atxt) => {
             if !seen_paths.contains(anc_toml_rel) {
               seen_paths.set(anc_toml_rel, true)
               extra_paths.push(anc_toml_rel)
             }
-            match parse_pion_toml(atxt) {
-              Ok(amf) =>
-                if amf.is_workspace {
-                  anc_ws.set(anc, amf)
-                }
-              Err(_) => ()
+            if atxt.length() > 0 {
+              match parse_pion_toml(atxt) {
+                Ok(amf) =>
+                  if amf.is_workspace {
+                    anc_ws.set(anc, amf)
+                  }
+                Err(_) => ()
+              }
             }
           }
           None => ()
@@ -10268,7 +10687,8 @@ fn drv_git_compute_sparse_plan(
         } else {
           anc + "/.gitattributes"
         }
-        if !seen_attrs.contains(anc_attr_rel) && drv_git_has_object(world, repo, rev, anc_attr_rel) {
+        if !seen_attrs.contains(anc_attr_rel) &&
+          drv_git_view_has(world, repo, rev, view, anc_attr_rel) {
           seen_attrs.set(anc_attr_rel, true)
           attr_paths.push(anc_attr_rel)
         }
@@ -10305,13 +10725,14 @@ fn drv_git_compute_sparse_plan(
     let mf_txt = match mf_text_cache.get(d) {
       Some(t) => t
       None =>
-        match drv_git_show_file(world, repo, rev, d + "/pion.toml") {
-          Some(t) => {
+        match drv_git_view_toml(world, repo, rev, view, d + "/pion.toml") {
+          Err(_) => return full_plan
+          Ok(Some(t)) => {
             mf_text_cache.set(d, t)
             t
           }
-          None =>
-            if drv_git_ancestors_have_symlink(world, repo, rev, d) {
+          Ok(None) =>
+            if drv_git_view_ancestors_have_symlink(world, repo, rev, view, d) {
               return full_plan
             } else {
               continue
@@ -10415,9 +10836,43 @@ fn drv_git_compute_sparse_plan(
     sym_check.push(paths[i])
     i = i + 1
   }
-  if drv_git_has_symlink_in(world, repo, rev, sym_check) {
-    return full_plan
+  // Every path checked was listed recursively; one the view does not cover
+  // (never for clean paths) sends the whole check to `git ls-tree -r`.
+  let mut all_covered = true
+  i = 0
+  while i < sym_check.length() {
+    if !drv_git_view_covers(view, sym_check[i]) {
+      all_covered = false
+    }
+    i = i + 1
   }
+  if !all_covered {
+    if drv_git_has_symlink_in(world, repo, rev, sym_check) {
+      return full_plan
+    }
+  } else {
+    let ent_keys = view.ents.keys()
+    i = 0
+    while i < ent_keys.length() {
+      let k = ent_keys[i]
+      match view.ents.get(k) {
+        Some(e) =>
+          if e.mode == "120000" {
+            let mut j = 0
+            while j < sym_check.length() {
+              if drv_git_path_within(k, sym_check[j]) {
+                return full_plan
+              }
+              j = j + 1
+            }
+          }
+        None => ()
+      }
+      i = i + 1
+    }
+  }
+  // Ancestors of every package dir: `-t` printed each one on the way to a
+  // listed dir; any the view lacks is asked from git (one `ls-tree`).
   let seen_anc_check : Map[String, Bool] = Map([])
   let anc_argv : Array[String] = ["--git-dir", repo, "ls-tree", rev, "--"]
   let mut anc_count = 0
@@ -10426,8 +10881,16 @@ fn drv_git_compute_sparse_plan(
     let mut par = drv_git_parent_rel(queue[i])
     while par.length() > 0 && !seen_anc_check.contains(par) {
       seen_anc_check.set(par, true)
-      anc_argv.push(":(literal)" + par)
-      anc_count = anc_count + 1
+      match view.ents.get(par) {
+        Some(e) =>
+          if e.mode == "120000" {
+            return full_plan
+          }
+        None => {
+          anc_argv.push(par)
+          anc_count = anc_count + 1
+        }
+      }
       par = drv_git_parent_rel(par)
     }
     i = i + 1
@@ -10525,6 +10988,61 @@ fn drv_git_keep_rev_ref(world : World, repo : String, rev : String) -> Unit {
 }
 
 ///|
+/// `drv_git_keep_rev_ref` for every rev of `revs`. On POSIX one `sh` does them
+/// all: `git cat-file --batch-check` (reading the rev list from a private
+/// temporary file, so the command line stays O(1)) keeps the revs whose
+/// `<rev>^0` is a commit of `repo` (exactly `drv_git_has_commit`; its exit
+/// status is checked, `sh` has no `pipefail`), and one
+/// `git update-ref --stdin` transaction anchors those. When that fails or no
+/// temporary file can be made, and on Windows, each rev takes the single
+/// checked path.
+fn drv_git_keep_rev_refs(world : World, repo : String, revs : Array[String]) -> Unit {
+  let todo : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < revs.length() {
+    let rev = revs[i]
+    if lock_is_hex_oid(rev) &&
+      !seen.contains(rev) &&
+      drv_lstat_kind(repo + "/refs/pion/keep/" + rev) != 1 {
+      seen.set(rev, true)
+      todo.push(rev)
+    }
+    i = i + 1
+  }
+  if todo.length() == 0 {
+    return
+  }
+  let windows = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
+  if !windows {
+    let sb = StringBuilder()
+    i = 0
+    while i < todo.length() {
+      sb.write_string(todo[i] + "^0 " + todo[i] + "\n")
+      i = i + 1
+    }
+    let dir = drv_git_stdin_dir(world, sb.to_string())
+    if dir.length() > 0 {
+      let res = drv_git_sh_run(
+        world,
+        "out=$(git --git-dir \"$1\" cat-file --batch-check='%(objecttype) %(rest)' < \"$2\") || exit $?; printf '%s\\n' \"$out\" | while read -r t s; do if [ \"$t\" = commit ]; then printf 'update refs/pion/keep/%s %s\\n' \"$s\" \"$s\"; fi; done | git --git-dir \"$1\" update-ref --stdin",
+        [repo, dir + "/stdin"],
+      )
+      drv_git_stdin_done(world, dir)
+      match res {
+        Ok(_) => return
+        Err(_) => ()
+      }
+    }
+  }
+  i = 0
+  while i < todo.length() {
+    drv_git_keep_rev_ref(world, repo, todo[i])
+    i = i + 1
+  }
+}
+
+///|
 /// Idempotently hardens pre-existing `repos-v2/*.git` bare repos (e.g. caches
 /// populated before `refs/pion/keep/<rev>` and `gc.auto=0` existed): ensures
 /// `gc.auto = 0` / `maintenance.auto = false` in `config` and anchors any
@@ -10583,11 +11101,7 @@ fn drv_git_harden_repos_v2_for_gc(world : World, git_root : String) -> Unit {
             if need_cfg {
               drv_git_harden_repo_config(world, repo)
             }
-            let mut mi = 0
-            while mi < missing.length() {
-              drv_git_keep_rev_ref(world, repo, missing[mi])
-              mi = mi + 1
-            }
+            drv_git_keep_rev_refs(world, repo, missing)
             c_fs_unlock(rlk)
           }
         }
@@ -10598,22 +11112,26 @@ fn drv_git_harden_repos_v2_for_gc(world : World, git_root : String) -> Unit {
 }
 
 ///|
+/// Moves a freshly fetched temporary `target` into place at `repo`. `Ok(true)`
+/// when `repo` now is `target` (what was fetched into it is there), `Ok(false)`
+/// when a concurrent process put its own repo there first.
 fn drv_git_commit_target_repo(
   world : World,
   target : String,
   repo : String,
   is_tmp : Bool,
-) -> Result[Unit, String] {
+) -> Result[Bool, String] {
   if !is_tmp {
-    return Ok(())
+    return Ok(true)
   }
   if !fs_rename(world, target, repo) {
     drv_rm_rf(world, target)
     if !fs_is_dir(world, repo) {
       return Err("failed to move git repo into " + repo)
     }
+    return Ok(false)
   }
-  Ok(())
+  Ok(true)
 }
 
 ///|
@@ -10742,7 +11260,7 @@ fn drv_git_fetch_locked_revs(
             }
           }
         }
-        if !already_ok && repo_exists && drv_git_has_commit(world, repo, e.rev) {
+        if !already_ok && repo_exists && drv_git_has_commit_memo(world, ctx, repo, e.rev) {
           already_ok = true
         }
         if !already_ok {
@@ -10755,6 +11273,7 @@ fn drv_git_fetch_locked_revs(
   }
   collect_from(ctx.old_lock)
   collect_from(ctx.new_lock)
+  ctx.git_memo.clear()
   let (target, is_tmp) = match drv_git_prepare_target_repo(world, ctx, repo, url) {
     Err(e) => return Err(e)
     Ok(p) => p
@@ -10796,17 +11315,18 @@ fn drv_git_fetch_locked_revs(
       }
       Ok(_) => {
         ctx.fetched.set(repo, true)
-        let mut ki = 0
-        while ki < batch.length() {
-          drv_git_keep_rev_ref(world, target, batch[ki])
-          ki = ki + 1
-        }
+        drv_git_keep_rev_refs(world, target, batch)
       }
     }
   }
   match drv_git_commit_target_repo(world, target, repo, is_tmp) {
     Err(e) => Err(e)
-    Ok(_) => Ok(())
+    Ok(moved) => {
+      if moved && ok {
+        ctx.git_memo.set("c\n" + repo + "\n" + want_rev, "1")
+      }
+      Ok(())
+    }
   }
 }
 
@@ -10842,17 +11362,22 @@ fn drv_git_fetch_unlocked_dep(
   if drv_starts_with(dep.tag, "-") || drv_starts_with(dep.branch, "-") || drv_starts_with(dep.rev, "-") {
     return Err("refusing git revision starting with `-`")
   }
+  ctx.git_memo.clear()
   let (target, is_tmp) = match drv_git_prepare_target_repo(world, ctx, repo, url) {
     Err(e) => return Err(e)
     Ok(p) => p
   }
   let mut shallow_ok = false
+  let mut shallow_sha = ""
   if dep.tag.length() > 0 {
     let refspec = "+refs/tags/" + dep.tag + ":refs/tags/" + dep.tag
     match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
       Ok(_) =>
         match drv_git_resolve_rev(world, target, dep) {
-          Ok(_) => shallow_ok = true
+          Ok(sha) => {
+            shallow_ok = true
+            shallow_sha = sha
+          }
           Err(_) => ()
         }
       Err(_) => ()
@@ -10862,7 +11387,10 @@ fn drv_git_fetch_unlocked_dep(
     match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
       Ok(_) =>
         match drv_git_resolve_rev(world, target, dep) {
-          Ok(_) => shallow_ok = true
+          Ok(sha) => {
+            shallow_ok = true
+            shallow_sha = sha
+          }
           Err(_) => ()
         }
       Err(_) => ()
@@ -10873,7 +11401,10 @@ fn drv_git_fetch_unlocked_dep(
       match drv_git(world, ["--git-dir", target, "fetch", "--quiet", "--no-tags", "--depth=1", "--", url, refspec]) {
         Ok(_) =>
           match drv_git_resolve_rev(world, target, dep) {
-            Ok(_) => shallow_ok = true
+            Ok(sha) => {
+              shallow_ok = true
+              shallow_sha = sha
+            }
             Err(_) => ()
           }
         Err(_) => ()
@@ -10885,7 +11416,11 @@ fn drv_git_fetch_unlocked_dep(
   if shallow_ok {
     match drv_git_commit_target_repo(world, target, repo, is_tmp) {
       Err(e) => return Err(e)
-      Ok(_) => ()
+      Ok(moved) =>
+        if moved && shallow_sha.length() > 0 {
+          // What the caller resolves next: the ref this fetch just verified.
+          ctx.git_memo.set(drv_git_rev_memo_key(repo, dep), shallow_sha)
+        }
     }
     ctx.fetched.set(fetch_key, true)
     return Ok(())
@@ -11139,12 +11674,12 @@ fn drv_git_checkout_into_tmp(
     // match a full commit checkout byte-for-byte.
     let mut ai = 0
     while ai < attr_paths.length() {
-      argv.push(":(literal)" + attr_paths[ai])
+      argv.push(attr_paths[ai])
       ai = ai + 1
     }
     let mut pi = 0
     while pi < paths.length() {
-      argv.push(":(literal)" + paths[pi])
+      argv.push(paths[pi])
       pi = pi + 1
     }
   }
@@ -11470,13 +12005,13 @@ fn drv_git_materialize_locked(
       Ok(None) => ()
     }
     // Locked, but this machine has not materialized `norm_sub` yet: make sure the commit is local.
-    let mut have = fs_is_dir(world, repo) && drv_git_has_commit(world, repo, rev)
+    let mut have = fs_is_dir(world, repo) && drv_git_has_commit_memo(world, ctx, repo, rev)
     if !have {
       match drv_git_fetch_locked_revs(world, ctx, repo, url, rev) {
         Err(e) => return Err(e)
         Ok(_) => ()
       }
-      have = drv_git_has_commit(world, repo, rev)
+      have = drv_git_has_commit_memo(world, ctx, repo, rev)
     }
     if !have {
       return Err(
@@ -11492,7 +12027,7 @@ fn drv_git_materialize_locked(
         Ok(_) => ()
       }
     }
-    let mut resolved = match drv_git_resolve_rev(world, repo, dep) {
+    let mut resolved = match drv_git_resolve_rev_memo(world, ctx, repo, dep) {
       Ok(r) => r
       Err(_) => ""
     }
@@ -11501,7 +12036,7 @@ fn drv_git_materialize_locked(
         Err(e) => return Err(e)
         Ok(_) => ()
       }
-      resolved = match drv_git_resolve_rev(world, repo, dep) {
+      resolved = match drv_git_resolve_rev_memo(world, ctx, repo, dep) {
         Ok(r) => r
         Err(_) => ""
       }
@@ -11601,7 +12136,7 @@ fn drv_git_dep_dir(
       Err(e) => Err("git dependency `" + dep.name + "`: " + e)
       Ok(Some(c)) => Ok(Some(c))
       Ok(None) =>
-        if fs_is_dir(world, legacy_repo) && drv_git_has_commit(world, legacy_repo, rev) {
+        if fs_is_dir(world, legacy_repo) && drv_git_has_commit_memo(world, ctx, legacy_repo, rev) {
           match drv_git_checkout_for_sub(world, ctx, legacy_repo, url, rev, norm_sub) {
             Err(e) => Err("git dependency `" + dep.name + "`: " + e)
             Ok(c) => Ok(Some(c))
@@ -12894,6 +13429,7 @@ fn drv_load_workspace_core_ex(
     pin_revs: [],
     pin_seen: Map([]),
     touched_co: Map([]),
+    git_memo: Map([]),
     std_root: "",
     std_root_probed: false,
   }
@@ -39125,7 +39661,7 @@ fn drv_registry_sync_head(
   world : World,
   repo : String,
   old_oid : String,
-) -> Result[Unit, String] {
+) -> Result[String, String] {
   let out = match drv_git(world, ["--git-dir", repo, "ls-remote", "--symref", "origin", "HEAD"]) {
     Err(e) => return Err(e)
     Ok(o) => o
@@ -39176,7 +39712,7 @@ fn drv_registry_sync_head(
   if drv_registry_mirror_oid(world, repo) != oid {
     return Err("mirror HEAD does not match upstream HEAD " + oid)
   }
-  Ok(())
+  Ok(oid)
 }
 
 ///|
@@ -39248,22 +39784,24 @@ fn drv_registry_is_fresh(world : World, repo : String) -> Bool {
 /// its bare mirror, re-points the mirror's `HEAD` at the upstream default
 /// branch, and returns the mirror's path. Only a run that leaves `HEAD`
 /// resolving to a commit renews the mirror's fetch stamp.
-fn drv_registry_sync(
+fn drv_registry_sync_oid(
   world : World,
   url : String,
   fetched : Map[String, Bool],
-) -> Result[String, String] {
+) -> Result[(String, String), String] {
   let root = drv_registry_cache_root(world)
   let repo = drv_registry_repo_path(world, url)
   if fetched.contains(repo) {
-    return Ok(repo)
+    return Ok((repo, ""))
   }
   fetched.set(repo, true)
   if drv_starts_with(url, "-") {
     return Err("refusing registry `" + url + "`: it must not start with `-`")
   }
   let existing = fs_is_dir(world, repo)
-  if !existing || drv_registry_mirror_oid(world, repo).length() == 0 {
+  let cur_oid = if existing { drv_registry_mirror_oid(world, repo) } else { "" }
+  let mut new_oid = ""
+  if cur_oid.length() == 0 {
     // No usable mirror (none, or an empty / broken one from earlier): clone
     // a fresh one aside and only put it in place once it has a commit.
     let _ = fs_mkdir_p(world, root)
@@ -39284,6 +39822,7 @@ fn drv_registry_sync(
       drv_rm_rf(world, tmp)
       return Err("registry " + url + " has no commit on its default branch")
     }
+    new_oid = init_oid
     match drv_git(world, ["--git-dir", tmp, "update-ref", "--no-deref", "HEAD", init_oid]) {
       Err(e) => {
         drv_rm_rf(world, tmp)
@@ -39332,24 +39871,29 @@ fn drv_registry_sync(
       if !fs_is_dir(world, repo) {
         return Err("failed to move registry mirror into " + repo)
       }
-      return Ok(repo)
+      return Ok((repo, ""))
     }
   } else {
     // The published snapshot is the mirror's detached HEAD (also its GC
     // root); a fetch never moves it. A mirror from an older pionc may still
     // have a symbolic HEAD: detach it once, compare-and-swap against the
     // value just read so a concurrent publish is never overwritten.
-    let old_oid = drv_registry_mirror_oid(world, repo)
-    if old_oid.length() == 0 {
-      return Err("registry mirror " + repo + " changed concurrently")
+    let old_oid = cur_oid
+    // A `HEAD` file holding a bare commit id is already detached; anything
+    // else (a symbolic ref, or a reftable stub) asks git.
+    let head_detached = match fs_read(world, repo + "/HEAD") {
+      Ok(t) => lock_is_hex_oid(drv_trim_ws(t))
+      Err(_) => false
     }
-    match drv_git(world, ["--git-dir", repo, "symbolic-ref", "--quiet", "HEAD"]) {
-      Ok(_) =>
-        match drv_git(world, ["--git-dir", repo, "update-ref", "--no-deref", "HEAD", old_oid, old_oid]) {
-          Err(e) => return Err("cannot detach the HEAD of registry mirror " + repo + ": " + e)
-          Ok(_) => ()
-        }
-      Err(_) => ()
+    if !head_detached {
+      match drv_git(world, ["--git-dir", repo, "symbolic-ref", "--quiet", "HEAD"]) {
+        Ok(_) =>
+          match drv_git(world, ["--git-dir", repo, "update-ref", "--no-deref", "HEAD", old_oid, old_oid]) {
+            Err(e) => return Err("cannot detach the HEAD of registry mirror " + repo + ": " + e)
+            Ok(_) => ()
+          }
+        Err(_) => ()
+      }
     }
     // One fetch; --prune only touches branches and tags.
     match drv_git(
@@ -39362,16 +39906,28 @@ fn drv_registry_sync(
       Err(e) => return Err("cannot fetch registry " + url + ": " + e)
       Ok(_) => ()
     }
+    // `drv_registry_sync_head` has checked that `HEAD` now resolves to the
+    // upstream commit, and the clone above detached it at its first commit.
     match drv_registry_sync_head(world, repo, old_oid) {
       Err(e) => return Err("cannot read the default branch of registry " + url + ": " + e)
-      Ok(_) => ()
+      Ok(o) => new_oid = o
     }
   }
-  if drv_registry_mirror_oid(world, repo).length() == 0 {
-    return Err("registry " + url + " has no commit on its default branch")
-  }
   drv_registry_stamp(world, repo)
-  Ok(repo)
+  Ok((repo, new_oid))
+}
+
+///|
+/// `drv_registry_sync_oid` without the published commit.
+fn drv_registry_sync(
+  world : World,
+  url : String,
+  fetched : Map[String, Bool],
+) -> Result[String, String] {
+  match drv_registry_sync_oid(world, url, fetched) {
+    Ok((repo, _)) => Ok(repo)
+    Err(e) => Err(e)
+  }
 }
 
 ///|
@@ -40294,10 +40850,11 @@ fn drv_parse_size(s : String) -> Int64 {
 }
 
 ///|
-/// Reads the blobs `oids` of `repo` with a single `git cat-file --batch`
-/// whose stdin is a temporary `<oid>\n` list file (no argv size limit), and
+/// Reads the blobs `oids` of `repo` with one `git cat-file --batch` whose
+/// stdin is the oid list in a private temporary file (`drv_git_stdin_dir`), and
 /// splits its output by the exact byte length of each `<oid> blob <size>`
-/// header. On Windows (no `sh`) each blob is read with `git cat-file blob`.
+/// header. On Windows (no `sh`), or when no temporary file can be made, each
+/// blob is read with `git cat-file blob`.
 fn drv_git_cat_batch(
   world : World,
   repo : String,
@@ -40307,7 +40864,23 @@ fn drv_git_cat_batch(
   if oids.length() == 0 {
     return Ok(res)
   }
-  if drv_env_str(world, "OS") == "Windows_NT" {
+  // The oid list is git's stdin, read from a private file: the command
+  // line stays O(1) (no `E2BIG` whatever the count, environment or stack).
+  let windows = c_cli_is_windows() != 0 || drv_env_str(world, "OS") == "Windows_NT"
+  let dir = if windows {
+    ""
+  } else {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < oids.length() {
+      sb.write_string(oids[i])
+      sb.write_string("\n")
+      i = i + 1
+    }
+    drv_git_stdin_dir(world, sb.to_string())
+  }
+  if dir.length() == 0 {
+    // Windows (no `sh`), or no private temporary file: one blob per run.
     let mut w = 0
     while w < oids.length() {
       match drv_git_raw(world, ["--git-dir", repo, "cat-file", "blob", oids[w]]) {
@@ -40318,34 +40891,12 @@ fn drv_git_cat_batch(
     }
     return Ok(res)
   }
-  let list = match proc_exec_capture(world, ["mktemp"]) {
-    Err(e) => return Err("cannot create a temporary file: " + e)
-    Ok(t) => drv_trim_ws(t)
-  }
-  let sb = StringBuilder()
-  let mut i = 0
-  while i < oids.length() {
-    sb.write_string(oids[i])
-    sb.write_string("\n")
-    i = i + 1
-  }
-  match fs_write(world, list, sb.to_string()) {
-    Err(e) => {
-      let _ = fs_remove(world, list)
-      return Err("cannot write " + list + ": " + e)
-    }
-    Ok(_) => ()
-  }
-  let got = proc_exec_capture(
+  let got = drv_git_sh_run(
     world,
-    [
-      "sh", "-c", drv_git_sh_wrap(
-        "env GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=file:http:https:ssh git --git-dir \"$1\" cat-file --batch < \"$2\"",
-      ),
-      "pionc-git", repo, list,
-    ],
+    "git --git-dir \"$1\" cat-file --batch < \"$2\"",
+    [repo, dir + "/stdin"],
   )
-  let _ = fs_remove(world, list)
+  drv_git_stdin_done(world, dir)
   let out = match got {
     Err(e) => return Err("git cat-file --batch failed: " + drv_git_err_text(e))
     Ok(o) => o
@@ -40401,7 +40952,14 @@ fn drv_registry_packages(
   repo : String,
   oid : String,
 ) -> Result[DrvRegistryPkgs, String] {
-  let root_ls = match drv_git_raw(world, ["--git-dir", repo, "ls-tree", "-z", oid]) {
+  // One listing: the root's `catalog.json` and `index` entries (`-t`) and the
+  // direct children of `index/` (not recursive: nested trees are not read).
+  let root_ls = match drv_git_raw(
+    world,
+    [
+      "--git-dir", repo, "ls-tree", "-t", "-z", oid, "--", "catalog.json", "index/",
+    ],
+  ) {
     Err(e) => return Err("cannot list commit " + oid + ": " + e)
     Ok(o) => o
   }
@@ -40425,18 +40983,20 @@ fn drv_registry_packages(
   let oids : Array[String] = []
   let installable : Map[String, Bool] = Map([])
   if idx_i >= 0 {
-    let idx_ls = match drv_git_raw(world, ["--git-dir", repo, "ls-tree", "-z", ents[idx_i].oid]) {
-      Err(e) => return Err("cannot list index/ at " + oid + ": " + e)
-      Ok(o) => o
-    }
-    let ients = drv_parse_ls_tree_z(idx_ls)
     i = 0
-    while i < ients.length() {
-      let e = ients[i]
-      if (e.mode == "100644" || e.mode == "100755") &&
+    while i < ents.length() {
+      let e = ents[i]
+      let base = if drv_starts_with(e.name, "index/") {
+        slice_str(e.name, 6, e.name.length())
+      } else {
+        ""
+      }
+      if base.length() > 0 &&
+        drv_find_substr(base, "/", 0) < 0 &&
+        (e.mode == "100644" || e.mode == "100755") &&
         e.kind == "blob" &&
-        drv_ends_with(e.name, ".toml") {
-        let stem = slice_str(e.name, 0, e.name.length() - 5)
+        drv_ends_with(base, ".toml") {
+        let stem = slice_str(base, 0, base.length() - 5)
         if manifest_valid_dep_name(stem) {
           names.push(stem)
           oids.push(e.oid)
@@ -40777,18 +41337,24 @@ fn drv_run_search_cmd(world : World, args : Array[String]) -> Int {
   let repo = drv_registry_repo_path(world, url)
   let mut stale = false
   let mut warning = ""
+  let mut synced_oid = ""
   if !offline && (refresh || !drv_registry_is_fresh(world, repo)) {
-    match drv_registry_sync(world, url, Map([])) {
-      Ok(_) => ()
+    match drv_registry_sync_oid(world, url, Map([])) {
+      Ok((_, o)) => synced_oid = o
       Err(e) => {
         stale = true
         warning = e
       }
     }
   }
-  // One commit for the whole query; a mirror whose HEAD resolves to no commit
-  // (none cached, empty, default branch gone) is unusable.
-  let oid = drv_registry_mirror_oid(world, repo)
+  // One commit for the whole query (the one this run just published, else
+  // what the mirror's HEAD resolves to); a mirror whose HEAD resolves to no
+  // commit (none cached, empty, default branch gone) is unusable.
+  let oid = if synced_oid.length() > 0 {
+    synced_oid
+  } else {
+    drv_registry_mirror_oid(world, repo)
+  }
   if oid.length() == 0 {
     let why = if offline {
       "registry " + url + " has no usable cached mirror (run `pionc search` once online)"
