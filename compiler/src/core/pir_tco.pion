@@ -40,16 +40,6 @@ fn pir_tco_is_trma_ty(ty : Ty) -> Bool {
 }
 
 ///|
-fn pir_tco_zero_lit(ty : Ty) -> LExpr {
-  match ty {
-    TInt64 => LLit("int64", "0", TInt64)
-    TUInt => LLit("uint", "0", TUInt)
-    TUInt64 => LLit("uint64", "0", TUInt64)
-    _ => LLit("int", "0", TInt)
-  }
-}
-
-///|
 fn pir_tco_expr_is_zero_int(e : LExpr) -> Bool {
   match e {
     LLit(k, txt, _) =>
@@ -74,46 +64,6 @@ fn pir_tco_fresh_name(
     }
   }
   prefix
-}
-
-///|
-fn pir_tco_expr_uses_var(e : LExpr, target : String) -> Bool {
-  match e {
-    LVar(v, _) => v == target
-    LLit(_, _, _) | LConstRef(_, _) | LFnRef(_, _, _) => false
-    LUn(_, x, _) | LField(x, _, _, _) | LTupleGet(x, _, _) =>
-      pir_tco_expr_uses_var(x, target)
-    LBin(_, l, r, _) =>
-      pir_tco_expr_uses_var(l, target) || pir_tco_expr_uses_var(r, target)
-    LIte(c, t, el, _) =>
-      pir_tco_expr_uses_var(c, target) ||
-      pir_tco_expr_uses_var(t, target) ||
-      pir_tco_expr_uses_var(el, target)
-    LCtor(_, _, xs, _)
-    | LStruct(_, xs, _)
-    | LTuple(xs, _)
-    | LArrayLit(xs, _)
-    | LPure(_, xs, _) => {
-      let mut i = 0
-      while i < xs.length() {
-        if pir_tco_expr_uses_var(xs[i], target) {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-    LClosure(_, _, caps, _, _, _) => {
-      let mut i = 0
-      while i < caps.length() {
-        if caps[i].0 == target {
-          return true
-        }
-        i = i + 1
-      }
-      false
-    }
-  }
 }
 
 ///|
@@ -469,7 +419,7 @@ fn pir_tco_try_trma_operand(
   roots : Map[String, Bool],
   pre_mut_vars : Map[String, Bool],
 ) -> Option[PirTcoMatch] {
-  if pir_tco_expr_uses_var(delta_e, cand_var) ||
+  if l_expr_mentions(delta_e, cand_var) ||
     pir_tco_expr_cannot_reorder(g, delta_e) {
     return None
   }
@@ -493,7 +443,7 @@ fn pir_tco_try_trma_operand(
         }
       LSLet(ln, _, le) =>
         if ln == cand_var ||
-          pir_tco_expr_uses_var(le, cand_var) ||
+          l_expr_mentions(le, cand_var) ||
           pir_tco_expr_cannot_reorder(g, le) {
           return None
         }
@@ -657,18 +607,12 @@ fn pir_tco_stmt_tail_kind(
 }
 
 ///|
-fn pir_tco_analyze_block(
-  g : QbeGen,
-  lfn : LFnDef,
-  self_key : String,
-  blk : LBlock,
-  is_tail : Bool,
-  roots : Map[String, Bool],
-  undo : Array[PirTcoRootUndo],
-  tuple_elem_roots : Map[String, Array[Bool]],
-  pre_mut_vars : Map[String, Bool],
-  stats : PirTcoStats,
-) -> Unit {
+fn pir_tco_analyze_block(ctx : PirTcoCtx, blk : LBlock, is_tail : Bool, stats : PirTcoStats) -> Unit {
+  let g = ctx.g
+  let lfn = ctx.lfn
+  let roots = ctx.roots
+  let undo = ctx.undo
+  let pre_mut_vars = ctx.pre_mut_vars
   let mark = undo.length()
   let n = blk.stmts.length()
   let mut i = 0
@@ -678,7 +622,7 @@ fn pir_tco_analyze_block(
         match pir_tco_match_tail_site(
           g,
           lfn,
-          self_key,
+          ctx.self_key,
           blk.stmts,
           i,
           Some(re),
@@ -690,30 +634,8 @@ fn pir_tco_analyze_block(
         }
       LSIf(_, tb, eb, dest, _) => {
         let (_, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, lfn.ret_ty)
-        pir_tco_analyze_block(
-          g,
-          lfn,
-          self_key,
-          tb,
-          child_tail,
-          roots,
-          undo,
-          tuple_elem_roots,
-          pre_mut_vars,
-          stats,
-        )
-        pir_tco_analyze_block(
-          g,
-          lfn,
-          self_key,
-          eb,
-          child_tail,
-          roots,
-          undo,
-          tuple_elem_roots,
-          pre_mut_vars,
-          stats,
-        )
+        pir_tco_analyze_block(ctx, tb, child_tail, stats)
+        pir_tco_analyze_block(ctx, eb, child_tail, stats)
       }
       LSMatch(scrut, _, arms, dest, _) => {
         let (_, child_tail) = pir_tco_stmt_tail_kind(blk.stmts, blk.tail, i, dest, is_tail, lfn.ret_ty)
@@ -726,7 +648,7 @@ fn pir_tco_analyze_block(
         let elem_roots_opt = pir_tco_tuple_match_elem_roots(
           g,
           scrut,
-          tuple_elem_roots,
+          ctx.tuple_elem_roots,
           roots,
           pre_mut_vars,
         )
@@ -741,18 +663,7 @@ fn pir_tco_analyze_block(
             undo,
             pre_mut_vars,
           )
-          pir_tco_analyze_block(
-            g,
-            lfn,
-            self_key,
-            arms[j].body,
-            child_tail,
-            roots,
-            undo,
-            tuple_elem_roots,
-            pre_mut_vars,
-            stats,
-          )
+          pir_tco_analyze_block(ctx, arms[j].body, child_tail, stats)
           pir_tco_root_restore(roots, undo, amark)
           j = j + 1
         }
@@ -760,28 +671,17 @@ fn pir_tco_analyze_block(
       LSLoop(body) =>
         // Explicit `LSReturn(self_call(...))` inside an inner loop is still
         // eligible for TCO/TRMA via `__pir_tco_continue`.
-        pir_tco_analyze_block(
-          g,
-          lfn,
-          self_key,
-          body,
-          false,
-          roots,
-          undo,
-          tuple_elem_roots,
-          pre_mut_vars,
-          stats,
-        )
+        pir_tco_analyze_block(ctx, body, false, stats)
       _ => ()
     }
-    pir_tco_step_roots(g, blk.stmts[i], roots, undo, tuple_elem_roots, pre_mut_vars)
+    pir_tco_step_roots(g, blk.stmts[i], roots, undo, ctx.tuple_elem_roots, pre_mut_vars)
     i = i + 1
   }
   if is_tail {
     match pir_tco_match_tail_site(
       g,
       lfn,
-      self_key,
+      ctx.self_key,
       blk.stmts,
       n,
       blk.tail,
@@ -1153,20 +1053,23 @@ fn pir_opt_tco_block(
     has_trma: false,
     changed_params: changed_params,
   }
-  let undo : Array[PirTcoRootUndo] = []
-  let tuple_elem_roots : Map[String, Array[Bool]] = Map([])
-  pir_tco_analyze_block(
-    g,
-    lfn,
-    self_key,
-    body,
-    true,
-    roots,
-    undo,
-    tuple_elem_roots,
-    mut_vars,
-    stats,
-  )
+  // Analysis ctx: `mode` / `acc_name` / `used_names` / `tmp_counter` are only
+  // read by the rewrite phase (`rw_ctx` below).
+  let ctx = PirTcoCtx::{
+    g: g,
+    lfn: lfn,
+    self_key: self_key,
+    mode: 0,
+    acc_name: "",
+    changed_params: changed_params,
+    roots: roots,
+    undo: [],
+    tuple_elem_roots: Map([]),
+    pre_mut_vars: mut_vars,
+    used_names: Map([]),
+    tmp_counter: [0],
+  }
+  pir_tco_analyze_block(ctx, body, true, stats)
   if !stats.has_direct && !stats.has_trma {
     return None
   }
@@ -1212,17 +1115,11 @@ fn pir_opt_tco_block(
     mut_vars.set(acc_name, true)
     lfn.var_tys.set(acc_name, lfn.ret_ty)
   }
-  let rw_tuple_elem_roots : Map[String, Array[Bool]] = Map([])
   let rw_ctx = PirTcoCtx::{
-    g: g,
-    lfn: lfn,
-    self_key: self_key,
+    ..ctx,
     mode: mode,
     acc_name: acc_name,
-    changed_params: stats.changed_params,
-    roots: roots,
-    undo: undo,
-    tuple_elem_roots: rw_tuple_elem_roots,
+    tuple_elem_roots: Map([]),
     pre_mut_vars: pre_mut_vars,
     used_names: used_names,
     tmp_counter: tmp_counter,
@@ -1230,7 +1127,7 @@ fn pir_opt_tco_block(
   let loop_body = pir_tco_rewrite_block(rw_ctx, body, true, false)
   let top_stmts : Array[LStmt] = []
   if mode == 2 {
-    top_stmts.push(LSLet(acc_name, lfn.ret_ty, pir_tco_zero_lit(lfn.ret_ty)))
+    top_stmts.push(LSLet(acc_name, lfn.ret_ty, l_int_lit(0, lfn.ret_ty)))
   }
   top_stmts.push(LSLoop(loop_body))
   Some(LBlock::{ stmts: top_stmts, tail: None })

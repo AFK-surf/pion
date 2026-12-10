@@ -1720,6 +1720,30 @@ fn pir_emit_cast(pe : PirEmit, v : QbeVal, rty : Ty) -> QbeVal {
 }
 
 ///|
+/// `is_inf` / `is_finite` of a `Double` (`fk = "d"`, `ik = "l"`) or `Float`
+/// (`"s"`, `"w"`): `(bits & mask) <cmp> cval` on the IEEE bit pattern.
+fn pir_emit_flt_bits_test(
+  g : QbeGen,
+  freg : String,
+  fk : String,
+  ik : String,
+  mask : String,
+  cmp : String,
+  cval : String,
+) -> QbeVal {
+  let ft = pir_as_temp(g, freg, fk)
+  let bits = qbe_tmp(g)
+  let masked = qbe_tmp(g)
+  let w = qbe_tmp(g)
+  let r = qbe_tmp(g)
+  pir_emit6(g, bits, " =", ik, " cast ", ft, "")
+  pir_emit6(g, masked, " =", ik, " and ", bits, ", " + mask)
+  pir_emit6(g, w, " =w ", cmp, " ", masked, ", " + cval)
+  qbe_emit3(g, r, " =l extuw ", w)
+  qval(r, TBool)
+}
+
+///|
 /// Emits a pure builtin and returns an **owned (`+1`)** result for RC types.
 fn pir_emit_pure_builtin(
   pe : PirEmit,
@@ -1855,30 +1879,17 @@ fn pir_emit_pure_builtin(
     qbe_emit3(g, r, " =l extuw ", hw)
     return qval(r, TBool)
   }
-  if name == "Pion.Map.copy" {
+  if name == "Pion.Map.copy" || name == "Pion.Map.keys" {
+    let op = if name == "Pion.Map.copy" { "copy" } else { "keys" }
     let temps : Array[(String, Ty)] = []
     let ov = pir_emit_expr_borrowed(pe, args[0], temps)
     let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
     let r = qbe_tmp(g)
     if qbe_is_vmap_key_ty(g, kty_u) {
       let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      pir_emit6(g, r, " =l call $pion_vmap_copy_", m, "(l ", ov.reg, ")")
+      pir_emit7(g, r, " =l call $pion_vmap_", op, "_", m, "(l " + ov.reg, ")")
     } else {
-      qbe_emit4(g, r, " =l call $pion_map_copy(l ", ov.reg, ")")
-    }
-    pir_drop_temps(pe, temps)
-    return qval(r, ty)
-  }
-  if name == "Pion.Map.keys" {
-    let temps : Array[(String, Ty)] = []
-    let ov = pir_emit_expr_borrowed(pe, args[0], temps)
-    let (kty_u, vty_u) = pir_map_kv_tys(g, ov.ty)
-    let r = qbe_tmp(g)
-    if qbe_is_vmap_key_ty(g, kty_u) {
-      let m = qbe_ensure_vmap_fns(g, kty_u, vty_u)
-      pir_emit6(g, r, " =l call $pion_vmap_keys_", m, "(l ", ov.reg, ")")
-    } else {
-      qbe_emit4(g, r, " =l call $pion_map_keys(l ", ov.reg, ")")
+      pir_emit6(g, r, " =l call $pion_map_", op, "(l ", ov.reg, ")")
     }
     pir_drop_temps(pe, temps)
     return qval(r, ty)
@@ -2228,27 +2239,9 @@ fn pir_emit_pure_builtin(
       qbe_emit3(g, r, " =l extuw ", w)
       qval(r, TBool)
     } else if m == "is_inf" {
-      let dt = pir_as_temp(g, dreg, "d")
-      let bits = qbe_tmp(g)
-      let mag = qbe_tmp(g)
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit3(g, bits, " =l cast ", dt)
-      qbe_emit4(g, mag, " =l and ", bits, ", 9223372036854775807")
-      qbe_emit4(g, w, " =w ceql ", mag, ", 9218868437227405312")
-      qbe_emit3(g, r, " =l extuw ", w)
-      qval(r, TBool)
+      pir_emit_flt_bits_test(g, dreg, "d", "l", "9223372036854775807", "ceql", "9218868437227405312")
     } else if m == "is_finite" {
-      let dt = pir_as_temp(g, dreg, "d")
-      let bits = qbe_tmp(g)
-      let exp = qbe_tmp(g)
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit3(g, bits, " =l cast ", dt)
-      qbe_emit4(g, exp, " =l and ", bits, ", 9218868437227405312")
-      qbe_emit4(g, w, " =w cnel ", exp, ", 9218868437227405312")
-      qbe_emit3(g, r, " =l extuw ", w)
-      qval(r, TBool)
+      pir_emit_flt_bits_test(g, dreg, "d", "l", "9218868437227405312", "cnel", "9218868437227405312")
     } else if m == "sqrt" || m == "floor" || m == "ceil" || m == "trunc" {
       let r = qbe_tmp(g)
       qbe_emit5(g, r, " =d ", m, " ", dreg)
@@ -2299,27 +2292,9 @@ fn pir_emit_pure_builtin(
       qbe_emit3(g, r, " =l extuw ", w)
       qval(r, TBool)
     } else if m == "is_inf" {
-      let ft = pir_as_temp(g, freg, "s")
-      let bits = qbe_tmp(g)
-      let mag = qbe_tmp(g)
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit3(g, bits, " =w cast ", ft)
-      qbe_emit4(g, mag, " =w and ", bits, ", 2147483647")
-      qbe_emit4(g, w, " =w ceqw ", mag, ", 2139095040")
-      qbe_emit3(g, r, " =l extuw ", w)
-      qval(r, TBool)
+      pir_emit_flt_bits_test(g, freg, "s", "w", "2147483647", "ceqw", "2139095040")
     } else if m == "is_finite" {
-      let ft = pir_as_temp(g, freg, "s")
-      let bits = qbe_tmp(g)
-      let exp = qbe_tmp(g)
-      let w = qbe_tmp(g)
-      let r = qbe_tmp(g)
-      qbe_emit3(g, bits, " =w cast ", ft)
-      qbe_emit4(g, exp, " =w and ", bits, ", 2139095040")
-      qbe_emit4(g, w, " =w cnew ", exp, ", 2139095040")
-      qbe_emit3(g, r, " =l extuw ", w)
-      qval(r, TBool)
+      pir_emit_flt_bits_test(g, freg, "s", "w", "2139095040", "cnew", "2139095040")
     } else if m == "abs" && g.target_wasm {
       let r = qbe_tmp(g); qbe_emit4(g, r, " =s call $fabsf(s ", freg, ")"); qval(r, TFloat)
     } else if m == "abs" {
@@ -2505,56 +2480,27 @@ fn pir_emit_pure_builtin(
       _ => false
     }
     let cls = if is64 { "l" } else { "w" }
-    let res = if m == "count_ones" {
-      if g.target_wasm {
-        if is64 {
-          let t = qbe_tmp(g)
-          qbe_emit3(g, t, " =l popcnt ", oreg)
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =w copy ", t)
-          qval(r, TInt)
-        } else {
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =w popcnt ", oreg)
-          qval(r, TInt)
-        }
-      } else {
-        qval(qbe_emit_swar_popcnt(g, oreg, is64), TInt)
-      }
-    } else if m == "trailing_zeros" {
-      if g.target_wasm {
-        if is64 {
-          let t = qbe_tmp(g)
-          qbe_emit3(g, t, " =l ctz ", oreg)
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =w copy ", t)
-          qval(r, TInt)
-        } else {
-          let r = qbe_tmp(g)
-          qbe_emit3(g, r, " =w ctz ", oreg)
-          qval(r, TInt)
-        }
-      } else {
-        let neg = qbe_tmp(g)
-        qbe_emit5(g, neg, " =", cls, " sub 0, ", oreg)
-        let lsb = qbe_tmp(g)
-        pir_emit7(g, lsb, " =", cls, " and ", oreg, ", ", neg)
-        let mm = qbe_tmp(g)
-        pir_emit6(g, mm, " =", cls, " sub ", lsb, ", 1")
-        qval(qbe_emit_swar_popcnt(g, mm, is64), TInt)
-      }
-    } else if g.target_wasm {
+    let res = if g.target_wasm {
+      let op = if m == "count_ones" { "popcnt" } else if m == "trailing_zeros" { "ctz" } else { "clz" }
+      let t = qbe_tmp(g)
+      qbe_emit5(g, t, " =", cls, " " + op + " ", oreg)
       if is64 {
-        let t = qbe_tmp(g)
-        qbe_emit3(g, t, " =l clz ", oreg)
         let r = qbe_tmp(g)
         qbe_emit3(g, r, " =w copy ", t)
         qval(r, TInt)
       } else {
-        let r = qbe_tmp(g)
-        qbe_emit3(g, r, " =w clz ", oreg)
-        qval(r, TInt)
+        qval(t, TInt)
       }
+    } else if m == "count_ones" {
+      qval(qbe_emit_swar_popcnt(g, oreg, is64), TInt)
+    } else if m == "trailing_zeros" {
+      let neg = qbe_tmp(g)
+      qbe_emit5(g, neg, " =", cls, " sub 0, ", oreg)
+      let lsb = qbe_tmp(g)
+      pir_emit7(g, lsb, " =", cls, " and ", oreg, ", ", neg)
+      let mm = qbe_tmp(g)
+      pir_emit6(g, mm, " =", cls, " sub ", lsb, ", 1")
+      qval(qbe_emit_swar_popcnt(g, mm, is64), TInt)
     } else {
       let sh1 = qbe_tmp(g)
       pir_emit6(g, sh1, " =", cls, " shr ", oreg, ", 1")
@@ -2591,7 +2537,7 @@ fn pir_emit_pure_builtin(
     pir_drop_temps(pe, temps)
     return res
   }
-  let res = if m == "to_double" {
+  let res = if m == "to_double" || m == "to_float" {
     let op = match rty {
       TInt => "swtof"
       TUInt => "uwtof"
@@ -2600,19 +2546,9 @@ fn pir_emit_pure_builtin(
     }
     let src = pir_as_temp(g, oreg, qbe_abi_ty(rty))
     let r = qbe_tmp(g)
-    qbe_emit5(g, r, " =d ", op, " ", src)
-    qval(r, TDouble)
-  } else if m == "to_float" {
-    let op = match rty {
-      TInt => "swtof"
-      TUInt => "uwtof"
-      TUInt64 => "ultof"
-      _ => "sltof"
-    }
-    let src = pir_as_temp(g, oreg, qbe_abi_ty(rty))
-    let r = qbe_tmp(g)
-    qbe_emit5(g, r, " =s ", op, " ", src)
-    qval(r, TFloat)
+    let is_d = m == "to_double"
+    qbe_emit5(g, r, if is_d { " =d " } else { " =s " }, op, " ", src)
+    qval(r, if is_d { TDouble } else { TFloat })
   } else if m == "reinterpret_as_double" {
     let src = pir_as_temp(g, oreg, "l")
     let r = qbe_tmp(g)
@@ -7895,12 +7831,10 @@ fn pir_unhoist_loop_arr_hdrs(pe : PirEmit, hoisted : Array[String]) -> Unit {
 }
 
 ///|
-fn pir_emit_while_cond_prefix(pe : PirEmit, prefix : Array[LStmt]) -> Unit {
-  let mut i = 0
-  while i < prefix.length() {
-    pir_emit_stmt(pe, prefix[i])
-    i = i + 1
-  }
+/// Emits the `while` condition prefix statements, then branches on `wm.cond`.
+fn pir_emit_while_cond(pe : PirEmit, wm : PirWhileMatch, t_lbl : String, f_lbl : String) -> Unit {
+  for st in wm.prefix { pir_emit_stmt(pe, st) }
+  pir_emit_cond_branch(pe, wm.cond, t_lbl, f_lbl)
 }
 
 ///|
@@ -8190,7 +8124,7 @@ fn pir_try_emit_while_bce(
   let l_scond = if static_proven { "" } else { qbe_lbl(g, "wh_sc") }
 
   // Entry check: exact 32-bit source condition (0 iterations -> skip directly to `@wh_e`).
-  pir_emit_while_cond_prefix(pe, wm.prefix)
+  for st in wm.prefix { pir_emit_stmt(pe, st) }
   let mut eff_bnd_l = ""
   if static_proven {
     match extra_cond {
@@ -8421,8 +8355,7 @@ fn pir_try_emit_while_bce(
     qbe_emit_term2(g, "jmp ", l_fcond)
   }
   qbe_emit_lbl(g, l_fcond)
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, wm.cond, l_fast, l_end)
+  pir_emit_while_cond(pe, wm, l_fast, l_end)
   gi = 0
   while gi < added_keys.length() {
     pe.bce_proven.remove(added_keys[gi])
@@ -8454,8 +8387,7 @@ fn pir_try_emit_while_bce(
       qbe_emit_term2(g, "jmp ", l_scond)
     }
     qbe_emit_lbl(g, l_scond)
-    pir_emit_while_cond_prefix(pe, wm.prefix)
-    pir_emit_cond_branch(pe, wm.cond, l_slow, l_end)
+    pir_emit_while_cond(pe, wm, l_slow, l_end)
     pir_restore_bce_emit_keys(pe, key_snaps)
     pir_restore_pinned_anchors(pe, pre_pinned_keys)
     pir_clear_oob_cache(pe)
@@ -8705,8 +8637,7 @@ fn pir_try_emit_bottom_tested_while(
   let l_body = qbe_lbl(g, "wh_b")
   let l_cond = qbe_lbl(g, "wh_c")
   let l_exit = qbe_lbl(g, "wh_e")
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, wm.cond, l_body, l_exit)
+  pir_emit_while_cond(pe, wm, l_body, l_exit)
   qbe_emit_lbl(g, l_body)
   let is_hot = pir_is_hot_inner_loop(wm.wbody)
   if is_hot {
@@ -8726,8 +8657,7 @@ fn pir_try_emit_bottom_tested_while(
     qbe_emit_term2(g, "jmp ", l_cond)
   }
   qbe_emit_lbl(g, l_cond)
-  pir_emit_while_cond_prefix(pe, wm.prefix)
-  pir_emit_cond_branch(pe, wm.cond, l_body, l_exit)
+  pir_emit_while_cond(pe, wm, l_body, l_exit)
   qbe_emit_lbl(g, l_exit)
   true
 }

@@ -30,6 +30,72 @@ fn pir_unqual_targs(g : QbeGen, targs : Array[Ty]) -> Array[Ty] {
 }
 
 ///|
+/// Substitutes the unqualified `targs` for `tparams` in every type of `tys`.
+fn pir_inst_tys(g : QbeGen, tparams : Array[String], targs : Array[Ty], tys : Array[Ty]) -> Array[Ty] {
+  let subst = make_subst(tparams, pir_unqual_targs(g, targs))
+  let out : Array[Ty] = []
+  let mut i = 0
+  while i < tys.length() {
+    out.push(subst_ty(tys[i], subst))
+    i = i + 1
+  }
+  out
+}
+
+///|
+/// Builds a non-polymorphic `PirCalleeSpec` whose return ABI type is `rt`.
+fn pir_plain_callee_spec(
+  sym : String,
+  ptys : Array[Ty],
+  p_abi_tys : Array[Ty],
+  pmuts : Array[Bool],
+  rt : Ty,
+  is_extern_void : Bool,
+  is_sret : Bool,
+) -> PirCalleeSpec {
+  PirCalleeSpec::{
+    sym: sym,
+    param_tys: ptys,
+    param_abi_tys: p_abi_tys,
+    param_is_mut: pmuts,
+    ret_ty: rt,
+    ret_abi_ty: rt,
+    poly_tp_flags: [],
+    is_extern_void: is_extern_void,
+    is_sret: is_sret,
+    is_poly_ret: false,
+  }
+}
+
+///|
+/// `PirCalleeSpec` of a non-generic callee `fi` with signature types
+/// package-qualified as seen from `pkg`.
+fn pir_gq_callee_spec(sym : String, pkg : String, fi : FnInfo, is_sret : Bool) -> PirCalleeSpec {
+  let fd = fi.decl
+  let ptys : Array[Ty] = []
+  let pmuts : Array[Bool] = []
+  let mut i = 0
+  while i < fi.param_tys.length() {
+    ptys.push(l_gq_ty(pkg, fi.param_tys[i]))
+    pmuts.push(fd.params[i].is_mut)
+    i = i + 1
+  }
+  let rt = l_gq_ty(pkg, fi.ret_ty)
+  PirCalleeSpec::{
+    sym: sym,
+    param_tys: ptys,
+    param_abi_tys: ptys,
+    param_is_mut: pmuts,
+    ret_ty: rt,
+    ret_abi_ty: rt,
+    poly_tp_flags: [],
+    is_extern_void: false,
+    is_sret: is_sret,
+    is_poly_ret: false,
+  }
+}
+
+///|
 /// Instantiates `StructInfo` field types for concrete `TStruct(name, targs)`.
 /// Fast-paths `targs.length() == 0` with zero allocation.
 fn pir_lookup_struct_info_inst(
@@ -45,19 +111,10 @@ fn pir_lookup_struct_info_inst(
       if si.decl.type_params.length() != targs.length() {
         return None
       }
-      let utargs = pir_unqual_targs(g, targs)
-      let subst = make_subst(si.decl.type_params, utargs)
-      let ftys : Array[Ty] = []
-      let mut i = 0
-      while i < si.field_tys.length() {
-        let fty = subst_ty(si.field_tys[i], subst)
-        ftys.push(fty)
-        i = i + 1
-      }
       Some(StructInfo::{
         decl: si.decl,
         field_names: si.field_names,
-        field_tys: ftys,
+        field_tys: pir_inst_tys(g, si.decl.type_params, targs, si.field_tys),
         field_muts: si.field_muts,
         field_privs: si.field_privs,
       })
@@ -115,21 +172,12 @@ fn pir_lookup_enum_variant_inst(
       if einfo.decl.type_params.length() != eargs.length() {
         return None
       }
-      let ueargs = pir_unqual_targs(g, eargs)
-      let subst = make_subst(einfo.decl.type_params, ueargs)
-      let ftys : Array[Ty] = []
-      let mut i = 0
-      while i < vi.field_tys.length() {
-        let fty = subst_ty(vi.field_tys[i], subst)
-        ftys.push(fty)
-        i = i + 1
-      }
       Some((
         einfo,
         tag,
         VariantInfo::{
           name: vi.name,
-          field_tys: ftys,
+          field_tys: pir_inst_tys(g, einfo.decl.type_params, eargs, vi.field_tys),
         },
       ))
     }
@@ -205,47 +253,19 @@ fn pir_resolve_citem(
               return None
             }
           }
-          let ptys : Array[Ty] = []
-          let pmuts : Array[Bool] = []
-          let mut i = 0
-          while i < fi.param_tys.length() {
-            let pt = l_gq_ty(cpkg, fi.param_tys[i])
-            ptys.push(pt)
-            pmuts.push(fd.params[i].is_mut)
-            i = i + 1
-          }
-          let rt = l_gq_ty(cpkg, fi.ret_ty)
           let sym = if needs_priv_mono && emit_mono {
             qbe_request_mono(g, base_sym, qfi, Map([]), decl_pkg).sym
           } else {
             base_sym
           }
           let is_sret = if needs_priv_mono { false } else { qbe_fn_uses_sret_ret(g, qfi) }
-          return Some(
-            PirCalleeSpec::{
-              sym: sym,
-              param_tys: ptys,
-              param_abi_tys: ptys,
-              param_is_mut: pmuts,
-              ret_ty: rt,
-              ret_abi_ty: rt,
-              poly_tp_flags: [],
-              is_extern_void: false,
-              is_sret: is_sret,
-              is_poly_ret: false,
-            },
-          )
+          return Some(pir_gq_callee_spec(sym, cpkg, fi, is_sret))
         }
         // Generic call: concrete `targs` matching `fd.type_params`.
         if fd.type_params.length() != targs.length() {
           return None
         }
-        let utargs : Array[Ty] = []
-        let mut ti = 0
-        while ti < targs.length() {
-          utargs.push(pir_unqual_local_ty(g, targs[ti]))
-          ti = ti + 1
-        }
+        let utargs = pir_unqual_targs(g, targs)
         let subst = make_subst(fd.type_params, utargs)
         let mono_subst = if decl_pkg == "" {
           subst
@@ -284,27 +304,14 @@ fn pir_resolve_citem(
           } else {
             base_sym
           }
-          return Some(
-            PirCalleeSpec::{
-              sym: sym,
-              param_tys: ptys,
-              param_abi_tys: p_abi_tys,
-              param_is_mut: pmuts,
-              ret_ty: rt,
-              ret_abi_ty: rt,
-              poly_tp_flags: [],
-              is_extern_void: false,
-              is_sret: false,
-              is_poly_ret: false,
-            },
-          )
+          return Some(pir_plain_callee_spec(sym, ptys, p_abi_tys, pmuts, rt, false, false))
         }
         // Erased polymorphic direct call (matching `qbe_emit_finfo_direct_call_core`).
         if qbe_fn_uses_sret_ret(g, qfi) {
           return None
         }
         let tp_flags : Array[String] = []
-        ti = 0
+        let mut ti = 0
         while ti < utargs.length() {
           tp_flags.push(qbe_is_obj_flag(g, utargs[ti]))
           ti = ti + 1
@@ -384,30 +391,7 @@ fn pir_resolve_citem(
                 return None
               }
               let sym = qbe_impl_method_sym(g, ii.pkg_name, ii.trait_name, ii.target_type, mname)
-              let ptys : Array[Ty] = []
-              let pmuts : Array[Bool] = []
-              let mut i = 0
-              while i < fi.param_tys.length() {
-                let pt = l_gq_ty(ipkg, fi.param_tys[i])
-                ptys.push(pt)
-                pmuts.push(fd.params[i].is_mut)
-                i = i + 1
-              }
-              let rt = l_gq_ty(ipkg, fi.ret_ty)
-              return Some(
-                PirCalleeSpec::{
-                  sym: sym,
-                  param_tys: ptys,
-                  param_abi_tys: ptys,
-                  param_is_mut: pmuts,
-                  ret_ty: rt,
-                  ret_abi_ty: rt,
-                  poly_tp_flags: [],
-                  is_extern_void: false,
-                  is_sret: false,
-                  is_poly_ret: false,
-                },
-              )
+              return Some(pir_gq_callee_spec(sym, ipkg, fi, false))
             }
             None => return None
           }
@@ -453,20 +437,7 @@ fn pir_resolve_citem(
             if pir_needs_rc(g, rt) || (!is_void && qbe_c_abi_ty(rt) != qbe_abi_ty(rt)) {
               return None
             }
-            return Some(
-              PirCalleeSpec::{
-                sym: "$" + ei.decl.c_symbol,
-                param_tys: ptys,
-                param_abi_tys: ptys,
-                param_is_mut: pmuts,
-                ret_ty: rt,
-                ret_abi_ty: rt,
-                poly_tp_flags: [],
-                is_extern_void: is_void,
-                is_sret: false,
-                is_poly_ret: false,
-              },
-            )
+            return Some(pir_plain_callee_spec("$" + ei.decl.c_symbol, ptys, ptys, pmuts, rt, is_void, false))
           }
           None => return None
         }
