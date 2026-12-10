@@ -1,4 +1,18 @@
 #!/bin/sh
+# Windows gate (bootstrap, or e2e on a prebuilt out/). The CI job has a hard
+# 3-minute cap and a shared 4-CPU runner, so every addition shows its cost:
+#
+# - A background step (independent work in its own temp dir, ephemeral ports):
+#     bg_task <id> "<label>" <cmd...>        # log: $TMP_DIR/<id>.log
+#   (bg_task_low for CPU-heavy steps off the critical path). It is joined by
+#   bg_task_join_all before the gate ends (or earlier by bg_task_join <id>);
+#   cleanup, the failure dump and the CI watchdog pick it up from the registry.
+#   Use the gate CAS ($PION_CACHE_DIR) unless the step asserts CAS hits/misses,
+#   then give it `env PION_CACHE_DIR="$TMP_DIR/cas_<id>"`.
+# - A foreground step: run it in place and end it with `seg_mark "<label>"`.
+#
+# The log then has `[SEG] <label>: +<t>s (<dt>s)` for foreground sections and
+# `[BG_TIME] <label>: start/end/dur/joined` (+ `[BG_CPU]`) for background steps.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -52,47 +66,8 @@ win_asm_link() {
 
 TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
-RT_PID=""
-P98_PID=""
-P120_PID=""
-LINK_TEST_PID=""
-FP_ASM_PID=""
-CORE_PID=""
-TLS_PID=""
-TLS_VERIFY_PID=""
-OS_PID=""
-STD_REST_PID=""
-FETCH_PID=""
-MSVC_CSTUB_PID=""
-P124_PID=""
-P144_0_PID=""
-P144_1_PID=""
+. "$ROOT_DIR/scripts/bg-tasks.sh"
 DEADLINE_PID=""
-dump_active_bg_logs() {
-  for _pair in \
-    "p98:$P98_PID:$TMP_DIR/p98.log" \
-    "p120:$P120_PID:$TMP_DIR/p120.log" \
-    "link_test:$LINK_TEST_PID:$TMP_DIR/p_link_test_section.log" \
-    "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
-    "tls:$TLS_PID:$TMP_DIR/tls.log" \
-    "tls_verify:$TLS_VERIFY_PID:$TMP_DIR/tls_verify.log" \
-    "os:$OS_PID:$TMP_DIR/os.log" \
-    "std_rest:$STD_REST_PID:$TMP_DIR/std_rest.log" \
-    "fetch:$FETCH_PID:$TMP_DIR/fetch.log" \
-    "msvc_cstub:$MSVC_CSTUB_PID:$TMP_DIR/msvc_cstub.log" \
-    "p124:$P124_PID:$TMP_DIR/p124.log" \
-    "p144_0:$P144_0_PID:$TMP_DIR/p144_0.log" \
-    "p144_1:$P144_1_PID:$TMP_DIR/p144_1.log"; do
-    _name="${_pair%%:*}"
-    _rest="${_pair#*:}"
-    _pid="${_rest%%:*}"
-    _log="${_rest#*:}"
-    if [ -n "$_pid" ] && [ -s "$_log" ]; then
-      echo "=== [interrupted tail: $_name] ===" >&2
-      tail -n 40 "$_log" >&2 || true
-    fi
-  done
-}
 cleanup() {
   _ec=$?
   if [ -n "$DEADLINE_PID" ]; then
@@ -103,20 +78,13 @@ cleanup() {
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$TLS_VERIFY_PID" "$OS_PID" "$STD_REST_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
+  # shellcheck disable=SC2046
+  bg_kill $(bg_task_pids)
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-# bg_finish <name> <pid> <log>: join a background step and fail the gate if it failed.
-bg_finish() {
-  if ! bg_join "$2" "$3"; then
-    echo "FAIL: $1" >&2
-    exit 1
-  fi
-}
 
 # Verify Windows Job Object cleanup and fail-closed startup gates:
 # 1. A failing wrapper that leaves a detached native child must propagate
@@ -248,16 +216,19 @@ PYEOF
 if [ "$MODE" != "e2e" ]; then
 verify_bg_win_job
 
+seg_mark "bg-lib Job Object probes"
 echo "=== [1/5] Windows ${WIN_ARCH} Environment & QBE (T_${WIN_QBE_T}) Build ==="
 uname -a
 "$CC" --version | head -n 1
 CC="$CC" sh "$ROOT_DIR/scripts/build-qbe.sh" "$OUT_DIR/qbe.exe"
 
+seg_mark "[1/5] QBE build"
 echo "=== [2/5] Build Win32 libpionrt.a & Run test_rt.c ==="
 CC="$CC" sh "$ROOT_DIR/scripts/build-runtime.sh" --out-dir "$OUT_DIR" --cli
 
+seg_mark "[2/5] runtime build"
 # test_rt only depends on libpionrt.a: overlap it with the Stage 0 bootstrap below.
-bg_start "$TMP_DIR/test_rt.log" sh -euc '
+bg_task test_rt "test_rt (runtime unit + MT + TCP loopback)" sh -euc '
   CC="$1"
   RT_DIR="$2"
   OUT_DIR="$3"
@@ -298,7 +269,6 @@ bg_start "$TMP_DIR/test_rt.log" sh -euc '
     exit 1
   fi
 ' test_rt "$CC" "$RT_DIR" "$OUT_DIR" "$TMP_DIR"
-RT_PID="$BG_PID"
 
 echo "=== [3/5] Native Windows ${WIN_ARCH} pionc Bootstrap from bootstrap/pionc-seed.ssa.gz ==="
 SEED_SSA="$TMP_DIR/pionc-seed.ssa"
@@ -313,8 +283,9 @@ T_B1="$(now_ms)"
 PIONC_SIZE="$(wc -c < "$OUT_DIR/pionc_win.exe" | tr -d ' ')"
 echo "Native Windows ${WIN_ARCH} pionc_win.exe: qbe=$((T_BQ - T_B0))ms, assemble+link=$((T_B1 - T_BQ))ms, size=${PIONC_SIZE} bytes"
 "$OUT_DIR/pionc_win.exe" --version
-bg_finish "test_rt (runtime unit + MT + TCP loopback)" "$RT_PID" "$TMP_DIR/test_rt.log"
-RT_PID=""
+seg_mark "[3/5] Stage 0 from the seed"
+# test_rt (about 12-17 s, mostly one core) keeps running through Stage 3/4 and
+# is joined after the fixed-point check below.
 
 export PION_QBE="$OUT_DIR/qbe.exe"
 export PION_RT_LIB="$OUT_DIR/libpionrt.a"
@@ -343,6 +314,7 @@ T_S3_0="$(now_ms)"
   -o "$TMP_DIR/pionc_win_s3.exe"
 T_S3_1="$(now_ms)"
 S3_SIZE="$(wc -c < "$TMP_DIR/pionc_win_s3.exe" | tr -d ' ')"
+seg_mark "[4/5] Stage 3"
 echo "Windows ${WIN_ARCH} native self-host Stage 3: build=$((T_S3_1 - T_S3_0))ms, binary=${S3_SIZE} bytes"
 
 # This tree's driver links Windows with `-lws2_32 -Wl,--stack,16777216`: prove `run` end to end.
@@ -365,11 +337,10 @@ if [ "$WIN_QBE_T" = arm64_win ]; then
   # overlapped with Stage 4 and joined before the gate ends. The bootstrap
   # above already covers the whole compiler as arm64_win (P124_SKIP_SEED).
   mkdir -p "$TMP_DIR/p124_tmp"
-  bg_start "$TMP_DIR/p124.log" env TMPDIR="$TMP_DIR/p124_tmp" PION_QBE="$OUT_DIR/qbe.exe" \
+  bg_task p124 "p124 arm64_win" env TMPDIR="$TMP_DIR/p124_tmp" PION_QBE="$OUT_DIR/qbe.exe" \
     PION_RT_LIB="$OUT_DIR/libpionrt.a" PION_CACHE_DIR="$TMP_DIR/cas_p124" P124_SKIP_SEED=1 \
     PION_REQUIRE_ARM64_WIN="${CI:+1}" \
     sh "$ROOT_DIR/tests/e2e/p124_arm64_win/run_e2e.sh" "$TMP_DIR/pionc_win_s3.exe"
-  P124_PID="$BG_PID"
 fi
 
 # Stage 4 runs with PION_TARGET unset to prove pionc_win_s3 auto-detects Windows -> amd64_win / arm64_win!
@@ -403,10 +374,13 @@ if ! cmp -s "$TMP_DIR/win_stage3.ssa" "$TMP_DIR/win_stage4.ssa"; then
   FP_B=5
 fi
 cmp "$TMP_DIR/win_stage${FP_A}.ssa" "$TMP_DIR/win_stage${FP_B}.ssa"
+seg_mark "[4/5] Stage 4 (+ Stage 5 when the seed is stale)"
 echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Native Self-Hosting Fixed-Point (Stage ${FP_A} == Stage ${FP_B} SSA BIT-FOR-BIT IDENTICAL)!"
+bg_task_join test_rt
+seg_mark "test_rt join"
 # The text assembly of both stages must be identical too: two more QBE runs over
 # the whole compiler, overlapped with [5/5] and joined at its end.
-bg_start "$TMP_DIR/fp_asm.log" sh -euc '
+bg_task fp_asm "Stage ${FP_A} == Stage ${FP_B} assembly" sh -euc '
   "$1" -t "$4" -o "$2.s" "$2.ssa" &
   PA=$!
   "$1" -t "$4" -o "$3.s" "$3.ssa" &
@@ -416,13 +390,9 @@ bg_start "$TMP_DIR/fp_asm.log" sh -euc '
   test -s "$2.s"
   cmp "$2.s" "$3.s"
 ' fp_asm "$OUT_DIR/qbe.exe" "$TMP_DIR/win_stage${FP_A}" "$TMP_DIR/win_stage${FP_B}" "$WIN_QBE_T"
-FP_ASM_PID="$BG_PID"
 
 # p124 (arm64_win) joins here on both the --bootstrap-only and the full path
-if [ -n "$P124_PID" ]; then
-  bg_finish "p124 arm64_win" "$P124_PID" "$TMP_DIR/p124.log"
-  P124_PID=""
-fi
+bg_task_join p124
 
 cp "$TMP_DIR/pionc_win_s4.exe" "$OUT_DIR/pionc_win.exe"
 PIONC="$OUT_DIR/pionc_win.exe"
@@ -468,10 +438,10 @@ for _round in 1 2; do
   fi
 done
 echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) multi-unit parallel direct_obj build --release (2/2 fresh CAS)"
+seg_mark "[4.5/5] multi-unit parallel build"
 
 if [ "$MODE" = "bootstrap" ]; then
-  bg_finish "Stage ${FP_A} == Stage ${FP_B} assembly" "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"
-  FP_ASM_PID=""
+  bg_task_join fp_asm
 
   echo "[PASS] Windows ${WIN_ARCH} (${WIN_QBE_T}) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
   echo "ALL WINDOWS ${WIN_ARCH} (${WIN_QBE_T}) BOOTSTRAP GATES PASSED!"
@@ -495,6 +465,7 @@ else
   mkdir -p "$PION_CACHE_DIR"
 fi
 
+seg_mark "before [5/5]"
 echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Checksums ==="
 # In GitHub Actions (180s hard cap), GitHub's Ctrl+C cancellation on Windows
 # kills cmd.exe/sh before EXIT/TERM traps can flush background logs. Arm a
@@ -504,103 +475,69 @@ echo "=== [5/5] Native Windows x86_64 pionc: core / std / e2e / V1 Benchmark Che
 # prematurely killing a slow 171-179s passing run).
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${JOB_START_EPOCH:-}" ] && command -v python3 >/dev/null 2>&1; then
   _WD_TMP="$(cygpath -w "$TMP_DIR" 2>/dev/null || printf '%s' "$TMP_DIR")"
-  python3 - "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" <<'PYWD' &
-import os, sys, time
-try:
-    start_epoch = int(sys.argv[1])
-    tmp_dir = sys.argv[2]
-    limit_s = int(sys.argv[3])
-except (IndexError, ValueError):
-    sys.exit(0)
-rem = (start_epoch + limit_s) - time.time()
-if rem > 0:
-    time.sleep(rem)
-sys.stderr.write(f"\n=== [CI WATCHDOG {int(time.time() - start_epoch)}s] dumping active logs (non-terminating) ===\n")
-for label, fname in (
-    ("p98", "p98.log"),
-    ("p120", "p120.log"),
-    ("link_test", "p_link_test_section.log"),
-    ("core_test", "core_test.log"),
-    ("tls", "tls.log"),
-    ("tls_verify", "tls_verify.log"),
-    ("msvc_cstub", "msvc_cstub.log"),
-    ("msvc_build1_trace", "win_msvc_cstub_1.trace"),
-    ("p144_0", "p144_0.log"),
-    ("p144_1", "p144_1.log"),
-):
-    p = os.path.join(tmp_dir, fname)
-    if os.path.isfile(p) and os.path.getsize(p) > 0:
-        try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()[-40:]
-            sys.stderr.write(f"=== [watchdog tail: {label}] ===\n")
-            sys.stderr.writelines(lines)
-        except OSError:
-            pass
-sys.stderr.flush()
-PYWD
+  python3 "$ROOT_DIR/scripts/bg-tasks-watchdog.py" "$JOB_START_EPOCH" "$_WD_TMP" "${PION_WIN_DEADLINE_SECS:-170}" \
+    win_msvc_cstub_1.trace &
   DEADLINE_PID="$!"
 fi
-# The long, independent steps (each with its own CAS) overlap the rest of [5/5]:
-# p98 (two >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI +
-# COFF unwind + seed frame validation), the core unit tests and the std/tls
-# handshakes; all are joined before the benchmarks.
-bg_start "$TMP_DIR/p98.log" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
-P98_PID="$BG_PID"
+# The long, independent steps overlap the rest of [5/5]: p98 (two
+# >65,279-section COFF big-obj assemblies), p120 (Win64 xmm6..xmm15 ABI + COFF
+# unwind + seed frame validation), the core unit tests and the std e2e runs;
+# all are joined before the benchmarks. The std e2e steps share the gate's CAS
+# ($PION_CACHE_DIR, also used by the std unit tests below) so a std package
+# and its dependencies are compiled once per key, not once per step: concurrent
+# pionc processes may share one CAS (atomic staging + kernel file locks, SPEC.md
+# "Decoupled dependency caches"), and none of these steps asserts CAS hits or
+# misses on it (the ones that do use their own directories).
+# The background-step registry itself, on the failure/hang paths a green run
+# never takes (Windows Job Objects here; POSIX in the Linux bootstrap job).
+bg_task bg_tasks_selftest "scripts/test-bg-tasks.sh" sh "$ROOT_DIR/scripts/test-bg-tasks.sh"
+bg_task_low p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 mkdir -p "$TMP_DIR/p120_tmp"
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
-  bg_start "$TMP_DIR/p120.log" env TMPDIR="$TMP_DIR/p120_tmp" PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \
+  bg_task_low p120 "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" env TMPDIR="$TMP_DIR/p120_tmp" PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \
     sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
 else
-  bg_start "$TMP_DIR/p120.log" env TMPDIR="$TMP_DIR/p120_tmp" \
+  bg_task_low p120 "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" env TMPDIR="$TMP_DIR/p120_tmp" \
     sh "$ROOT_DIR/tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$PIONC"
 fi
-P120_PID="$BG_PID"
-bg_start "$TMP_DIR/p_link_test_section.log" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
-LINK_TEST_PID="$BG_PID"
-bg_start "$TMP_DIR/core_test.log" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
+bg_task_low link_test "tests/e2e/p_link_test_section/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
+bg_task_low core_test "compiler core unit tests" env PION_CACHE_DIR="$TMP_DIR/cas_core" \
   sh "$ROOT_DIR/scripts/core-test.sh" "$PIONC"
-CORE_PID="$BG_PID"
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-  bg_start "$TMP_DIR/tls.log" env PION_CACHE_DIR="$TMP_DIR/cas_tls" \
+  bg_task tls "std/tls e2e" \
     sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC"
-  TLS_PID="$BG_PID"
   # Certificate verification (untrusted, wrong host, expired) beside the client
-  # e2e, not after it: that one is the longest background task.
-  bg_start "$TMP_DIR/tls_verify.log" env PION_CACHE_DIR="$TMP_DIR/cas_tls_verify" \
+  # e2e, not after it, on its own CAS.
+  bg_task tls_verify "std/tls verify e2e" env PION_CACHE_DIR="$TMP_DIR/cas_tls_verify" \
     sh "$ROOT_DIR/std/tls/e2e/run_verify_e2e.sh" "$PIONC"
-  TLS_VERIFY_PID="$BG_PID"
 fi
 # std/os + std/proc inherit mode: UTF-16 argv/env, binary stdin, ConPTY isatty,
 # console Ctrl+Break, supervisor 128 + sig, exec_inherit stdio; then the
 # std/proc app (exec_replace, spawn_detached, Stdio, pid_*, look_path) and
 # std/term under ConPTY, sequentially on the same CAS.
 # Stress loops (std/os, std/term, std/proc) only on a pull request whose
-# branch names the package: scripts/e2e-stress-env.sh.
+# branch names the package: scripts/e2e-stress-env.sh (it exports the
+# switches, which the step inherits).
 . "$ROOT_DIR/scripts/e2e-stress-env.sh"
 pion_e2e_stress_env
-bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" \
-  sh -eu -c 'sh "$1/std/os/e2e/run_e2e.sh" "$2"; sh "$1/std/proc/e2e/run_e2e.sh" "$2"; sh "$1/std/term/e2e/run_e2e.sh" "$2"' \
+bg_task os "std/os + std/proc + std/term e2e" \
+  sh -eu -c 'for PKG in os proc term; do T0=$(date +%s); sh "$1/std/$PKG/e2e/run_e2e.sh" "$2"; echo "[SUB_TIME] std/$PKG e2e: $(( $(date +%s) - T0 ))s"; done' \
   sh "$ROOT_DIR" "$PIONC"
-OS_PID="$BG_PID"
 # Every other std/<pkg>/e2e/run_e2e.sh, one after another in one background
 # job (scripts/std-pkgs.sh e2e-windows-rest; std/fs today: rm -rf / cp -r /
 # find, read-only files, streaming hash, LockFileEx raced between processes).
 STD_E2E_REST=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-windows-rest)
-bg_start "$TMP_DIR/std_rest.log" env PION_CACHE_DIR="$TMP_DIR/cas_std_rest" \
-  sh -eu -c 'R="$1"; P="$2"; shift 2; for PKG in "$@"; do sh "$R/$PKG/e2e/run_e2e.sh" "$P"; done' \
+bg_task std_rest "std e2e ($(echo $STD_E2E_REST))" \
+  sh -eu -c 'R="$1"; P="$2"; shift 2; for PKG in "$@"; do T0=$(date +%s); sh "$R/$PKG/e2e/run_e2e.sh" "$P"; echo "[SUB_TIME] $PKG e2e: $(( $(date +%s) - T0 ))s"; done' \
   sh "$ROOT_DIR" "$PIONC" $STD_E2E_REST
-STD_REST_PID="$BG_PID"
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   # std/fetch over loopback (Schannel has no server side: HTTPS cases skipped).
-  bg_start "$TMP_DIR/fetch.log" env PION_CACHE_DIR="$TMP_DIR/cas_fetch" \
+  bg_task fetch "std/fetch e2e" \
     sh "$ROOT_DIR/std/fetch/e2e/run_e2e.sh" "$PIONC"
-  FETCH_PID="$BG_PID"
 fi
 
-# Keep run_msvc_cstub_job.sh staged here, launched right after the foreground
-# checks finish (~40s) so it overlaps the std/tls e2e + p98/p120 tail instead
-# of thrashing at t=0 or sitting idle waiting on TLS_PID before starting.
+# run_msvc_cstub_job.sh is written here and launched after the std unit tests
+# below (see there).
 # MSVC INCLUDE/LIB/PATH and VS/Windows Kits variables are discovered directly in
 # Python (~40-450 ms instead of 5-41 s for vcvars64.bat), falling back to
 # vcvars64.bat only if the standard layout is absent.
@@ -1036,6 +973,7 @@ CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
 echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
+seg_mark "[5/5] start the background steps"
 # Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net).
 STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
 for TPKG in examples/text_stats $STD_UNIT; do
@@ -1045,6 +983,34 @@ for TPKG in examples/text_stats $STD_UNIT; do
   printf '%s' "$PKG_JSON" | grep -q '"failed":0'
 done
 
+seg_mark "[5/5] std unit tests"
+# Launch WIN_CSTUB_PAR MSVC and the p144 shards once the std unit tests are
+# done: the runner's 4 CPUs are saturated until then (the background steps
+# above plus the unit tests), and mostly idle afterwards; started after the
+# whole foreground they used to end 2-38 s after everything else on slow runners.
+bg_task msvc_cstub "WIN_CSTUB_PAR MSVC" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
+if command -v python3 >/dev/null 2>&1; then
+  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0); run unit (0/4) and workspace (1/4) concurrently.
+  bg_task p144_0 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+  bg_task p144_1 "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
+fi
+# The pionc CLI checks below are independent of the foreground (each works in
+# its own temporary directory) and run one after another in one background
+# step next to it.
+PIONC_W="$(cygpath -w "$PIONC")"
+bg_task cli_checks "pionc CLI checks (CAS GC/quota, cache pack-ci, setup-pion-ci, diag wasm-size, docs, diag compile)" \
+  env PIONC_W="$PIONC_W" ROOT_DIR="$ROOT_DIR" sh -eu -c '
+    t() { T0=$(date +%s); "$@"; echo "[SUB_TIME] $(basename -- "$(dirname -- "$2")")/$(basename -- "$2"): $(( $(date +%s) - T0 ))s"; }
+    t python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$PIONC_W"
+    t python3 "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.py" "$PIONC_W"
+    T0=$(date +%s)
+    PION_TEST_REAL_PIONC="$PIONC_W" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
+    echo "[SUB_TIME] scripts/test-setup-pion-ci.sh: $(( $(date +%s) - T0 ))s"
+    t python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$PIONC_W"
+    t python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$PIONC_W"
+    t python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$PIONC_W"
+  '
+seg_mark "[5/5] start MSVC cstub + p144 + CLI checks"
 P27A_OUT="$("$PIONC" run "$ROOT_DIR/tests/e2e/p27a_ergonomics_bug4.pion" | tr -d '\r')"
 echo "pionc_win run p27a_ergonomics_bug4 -> $P27A_OUT"
 if [ "$P27A_OUT" != "p27a_ergonomics_bug4 ok" ]; then
@@ -1054,6 +1020,7 @@ fi
 
 sh "$ROOT_DIR/tests/e2e/p27c2_float_uint_fixedarray/run_e2e.sh" "$PIONC"
 
+seg_mark "[5/5] p27a + p27c2"
 # Windows directory junction collision regression for --emit-web-rt
 JUNC_BASE="$TMP_DIR/junc_web_rt"
 JUNC_REAL="$JUNC_BASE/real"
@@ -1119,6 +1086,7 @@ if [ -e "$JUNC_REAL/new.mjs" ]; then
 fi
 MSYS_NO_PATHCONV=1 cmd /c rmdir "$JUNC_LINK_WIN" >/dev/null 2>&1 || true
 echo "[PASS] Windows directory junction, relative & drive-root --emit-web-rt collision guards verified"
+seg_mark "[5/5] junction collision guards"
 
 # Lightweight Windows parallel workspace build smoke test (exercises CreateProcessW / WaitForMultipleObjects)
 WIN_PAR_WS="$TMP_DIR/win_par_ws"
@@ -1168,6 +1136,7 @@ if [ "$WINPAR_OUT1" != "winpar=42" ] || [ "$WINPAR_OUT4" != "winpar=42" ]; then
   exit 1
 fi
 echo "[PASS] Windows multi-package parallel build smoke (--jobs 1 vs --jobs 4)"
+seg_mark "[5/5] multi-package parallel build"
 
 # Lightweight Windows cstub CAS (cold -> warm HIT with 0 obj/ bloat -> header edit MISS) + extern "C" fn value smoke (< 3s)
 WIN_CSTUB_WS="$TMP_DIR/win_cstub_ws"
@@ -1238,6 +1207,7 @@ grep -q "cstub=.*win_stub\.c MISS key=" "$TMP_DIR/win_cstub_3.trace" || { echo "
 WIN_CSTUB_OUT3="$("$TMP_DIR/win_cstub_3.exe" | tr -d '\r')"
 [ "$WIN_CSTUB_OUT3" = "win_cstub=207,half=5" ] || { echo "FAIL: Windows cstub header-edit output mismatch: '$WIN_CSTUB_OUT3'" >&2; exit 1; }
 echo "[PASS] Windows cstub CAS (cold -> warm HIT -> header edit MISS) + extern \"C\" fn value smoke"
+seg_mark "[5/5] cstub CAS"
 
 # Multi-file parallel (--jobs 2) Windows cstub CAS E2E (< 15s):
 #   1) MSYS2 gcc/g++: par_lib (2 .c + 2 .cpp + par_hdr.h) + par_app (1 .c + test)
@@ -1360,6 +1330,7 @@ if [ "$WIN_PAR_CS_HITS_T" != "5" ] || grep -q '\[cas\] cstub=.* MISS ' "$TMP_DIR
   exit 1
 fi
 echo "[PASS] Windows parallel cstub CAS (MSYS2 --jobs 2: 2 .c + 2 .cpp + app .c, cold -> warm build HIT -> warm test HIT)"
+seg_mark "[5/5] parallel cstub CAS (MinGW)"
 
 # Regression for issues #266 and #268: locked git dependency resolution on Windows
 # must work WITHOUT MSYS=noglob in the caller environment (direct `git` invocation,
@@ -1476,94 +1447,52 @@ PY
 WIN_GIT_OUT="$("$TMP_DIR/win_gapp.exe" | tr -d '\r')"
 [ "$WIN_GIT_OUT" = "wingit=77" ] || { echo "FAIL: WIN_GIT_DEP output mismatch: '$WIN_GIT_OUT'" >&2; cat "$TMP_DIR/win_git_build.err" >&2; exit 1; }
 echo "[PASS] Windows locked git dependency (cold 2nd CAS) without MSYS=noglob & atomic native read-only checkout"
+seg_mark "[5/5] locked git dependency"
 
-python3 "$ROOT_DIR/tests/e2e/cas_orphan_gc_and_quota/run_windows_e2e.py" "$(cygpath -w "$PIONC")"
-python3 "$ROOT_DIR/tests/e2e/cache_pack_ci_and_key/run_e2e.py" "$(cygpath -w "$PIONC")"
-PION_TEST_REAL_PIONC="$(cygpath -w "$PIONC")" sh "$ROOT_DIR/scripts/test-setup-pion-ci.sh"
-python3 "$ROOT_DIR/tests/e2e/diag_wasm_size/check.py" "$(cygpath -w "$PIONC")"
-python3 "$ROOT_DIR/tests/e2e/pionc_docs/check.py" "$(cygpath -w "$PIONC")"
-python3 "$ROOT_DIR/tests/e2e/diag_compile/check.py" "$(cygpath -w "$PIONC")"
 
-verify_bench() {
-  name="$1"
-  expected="$2"
-  shift 2
-  tb0="$(now_ms)"
-  got="$("$PIONC" run --release "$ROOT_DIR/benchmarks/pion/${name}.pion" "$@" | tr -d '\r')"
-  tb1="$(now_ms)"
-  echo "WINDOWS_X64 ${name}: $((tb1 - tb0))ms out='${got}'"
-  if [ "$got" != "$expected" ]; then
-    echo "FAIL: ${name} checksum mismatch! expected='${expected}' got='${got}'" >&2
-    exit 1
-  fi
-}
-
-# Launch WIN_CSTUB_PAR MSVC and p144 shards as soon as foreground checks finish
-# (overlapping the long std/tls e2e + p98/p120 tail instead of sitting idle for
-# ~34s waiting on TLS_PID before starting them).
-bg_start "$TMP_DIR/msvc_cstub.log" sh -eu "$TMP_DIR/run_msvc_cstub_job.sh" "$TMP_DIR" "$ROOT_DIR" "$PIONC" "$PION_QBE"
-MSVC_CSTUB_PID="$BG_PID"
-if command -v python3 >/dev/null 2>&1; then
-  # Shards 2/4 and 3/4 are POSIX-only (IS_WIN=0); run unit (0/4) and workspace (1/4) concurrently.
-  bg_start "$TMP_DIR/p144_0.log" env PION_SHARD=0/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-  P144_0_PID="$BG_PID"
-  bg_start "$TMP_DIR/p144_1.log" env PION_SHARD=1/4 sh "$ROOT_DIR/tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh" "$PIONC"
-  P144_1_PID="$BG_PID"
-fi
-if [ -n "$TLS_VERIFY_PID" ]; then
-  bg_finish "std/tls verify e2e" "$TLS_VERIFY_PID" "$TMP_DIR/tls_verify.log"
-  TLS_VERIFY_PID=""
-fi
-if [ -n "$TLS_PID" ]; then
-  bg_finish "std/tls e2e" "$TLS_PID" "$TMP_DIR/tls.log"
-  TLS_PID=""
-fi
-bg_finish "std/os + std/proc + std/term e2e" "$OS_PID" "$TMP_DIR/os.log"
-OS_PID=""
-bg_finish "std e2e ($(echo $STD_E2E_REST))" "$STD_REST_PID" "$TMP_DIR/std_rest.log"
-STD_REST_PID=""
-if [ -n "$FETCH_PID" ]; then
-  bg_finish "std/fetch e2e" "$FETCH_PID" "$TMP_DIR/fetch.log"
-  FETCH_PID=""
-fi
-bg_finish "compiler core unit tests" "$CORE_PID" "$TMP_DIR/core_test.log"
-CORE_PID=""
-bg_finish "tests/e2e/p_link_test_section/run_e2e.sh" "$LINK_TEST_PID" "$TMP_DIR/p_link_test_section.log"
-LINK_TEST_PID=""
-if [ -n "$FP_ASM_PID" ]; then
-  bg_finish "Stage ${FP_A} == Stage ${FP_B} assembly" "$FP_ASM_PID" "$TMP_DIR/fp_asm.log"
-  FP_ASM_PID=""
+# V1 benchmark checksums (`run --release`, timings printed for reference only):
+# a background step that overlaps the tail of the other background steps.
+bg_task bench "V1 benchmark checksums" env PIONC="$PIONC" ROOT_DIR="$ROOT_DIR" sh -eu -c '
+  ms() {
+    _t="$(date +%s%N 2>/dev/null || true)"
+    case "$_t" in
+      "" | *[!0-9]*) python3 -c "import time; print(int(time.time()*1000))" ;;
+      *) echo $((_t / 1000000)) ;;
+    esac
+  }
+  verify_bench() {
+    name="$1"
+    expected="$2"
+    shift 2
+    tb0=$(ms)
+    got="$("$PIONC" run --release "$ROOT_DIR/benchmarks/pion/${name}.pion" "$@" | tr -d "\r")"
+    tb1=$(ms)
+    echo "WINDOWS_X64 ${name}: $((tb1 - tb0))ms out='"'"'${got}'"'"'"
+    if [ "$got" != "$expected" ]; then
+      echo "FAIL: ${name} checksum mismatch! expected='"'"'${expected}'"'"' got='"'"'${got}'"'"'" >&2
+      exit 1
+    fi
+  }
+  verify_bench nbody "-0.169075164 -0.169083134"
+  verify_bench binarytrees "stretch=262143 long=131071 total=14592688"
+  verify_bench fannkuchredux "73196 38"
+  verify_bench mandelbrot_mt "6351041 721219984" -- 4
+  verify_bench hashmap_str "200000 208681440 205599 815496841"
+'
+FP_ASM_WAS_RUNNING=0
+if bg_task_running fp_asm; then FP_ASM_WAS_RUNNING=1; fi
+bg_task_join_all
+if [ "$FP_ASM_WAS_RUNNING" = 1 ]; then
   echo "[PASS] Windows x86_64 (amd64_win) Stage ${FP_A} == Stage ${FP_B} ASM BIT-FOR-BIT IDENTICAL"
 fi
-bg_finish "tests/e2e/p98_section_gc/run_e2e.sh" "$P98_PID" "$TMP_DIR/p98.log"
-P98_PID=""
-bg_finish "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" "$P120_PID" "$TMP_DIR/p120.log"
-P120_PID=""
-if [ -n "$MSVC_CSTUB_PID" ]; then
-  bg_finish "WIN_CSTUB_PAR MSVC" "$MSVC_CSTUB_PID" "$TMP_DIR/msvc_cstub.log"
-  MSVC_CSTUB_PID=""
-fi
-if [ -n "$P144_0_PID" ]; then
-  bg_finish "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [0/4]" "$P144_0_PID" "$TMP_DIR/p144_0.log"
-  P144_0_PID=""
-fi
-if [ -n "$P144_1_PID" ]; then
-  bg_finish "tests/e2e/p144_unit_chunk_action_cache/run_e2e.sh [1/4]" "$P144_1_PID" "$TMP_DIR/p144_1.log"
-  P144_1_PID=""
-fi
-
-verify_bench nbody "-0.169075164 -0.169083134"
-verify_bench binarytrees "stretch=262143 long=131071 total=14592688"
-verify_bench fannkuchredux "73196 38"
-verify_bench mandelbrot_mt "6351041 721219984" -- 4
-verify_bench hashmap_str "200000 208681440 205599 815496841"
+seg_mark "[5/5] join the background steps (incl. benchmark checksums)"
 
 echo "ALL WINDOWS X86_64 (amd64_win) NATIVE BUILD, SELF-HOST & BENCHMARK CHECKSUM GATES PASSED!"
 GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))
 echo "test-windows.sh total duration: ${GATE_ELAPSED_S}s"
 if [ "$GATE_ELAPSED_S" -gt 60 ]; then
   if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-    echo "::warning title=CI duration > 60s::test-windows.sh took ${GATE_ELAPSED_S}s (target <= 60s, hard timeout 300s)"
+    echo "::warning title=CI duration > 60s::test-windows.sh took ${GATE_ELAPSED_S}s (target <= 60s, hard timeout 180s)"
   fi
   echo "[WARN] test-windows.sh took ${GATE_ELAPSED_S}s (> 60s target)"
 fi

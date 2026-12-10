@@ -97,6 +97,12 @@ if not job:
     sys.exit(97)
 ext = _EXT()
 ext.BasicLimitInformation.LimitFlags = 0x2000
+# PION_BG_PRIORITY=below_normal: the whole step (every process in its job) runs
+# at BELOW_NORMAL_PRIORITY_CLASS, so the critical-path foreground work of a gate gets
+# the CPUs first and this step fills the idle time.
+if child_env.pop("PION_BG_PRIORITY", "") == "below_normal":
+    ext.BasicLimitInformation.LimitFlags |= 0x20
+    ext.BasicLimitInformation.PriorityClass = 0x4000
 if not k32.SetInformationJobObject(job, 9, ctypes.byref(ext), ctypes.sizeof(ext)):
     err = ctypes.get_last_error()
     k32.CloseHandle(job)
@@ -146,8 +152,11 @@ except OSError:
     sys.exit(97)
 rc = p.wait()
 acct = _ACCT()
-if k32.QueryInformationJobObject(job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None) and acct.ActiveProcesses > 0:
-    sys.stderr.write("[WARN] bg-lib: reaping %d straggler Windows job process(es)\n" % acct.ActiveProcesses)
+if k32.QueryInformationJobObject(job, 1, ctypes.byref(acct), ctypes.sizeof(acct), None):
+    sys.stderr.write("[BG_CPU] user=%.1fs kernel=%.1fs processes=%d\n" % (
+        acct.TotalUserTime / 1e7, acct.TotalKernelTime / 1e7, acct.TotalProcesses))
+    if acct.ActiveProcesses > 0:
+        sys.stderr.write("[WARN] bg-lib: reaping %d straggler Windows job process(es)\n" % acct.ActiveProcesses)
 k32.TerminateJobObject(job, 1)
 deadline = time.time() + 2.0
 while time.time() < deadline:
