@@ -141,6 +141,11 @@ fn ferr(kind : ErrorKind, msg : String) -> FetchError {
   FetchError::{ kind: kind, message: msg, cause: None }
 }
 
+/// The value after a loop that always returns (never produced).
+fn unreachable() -> FetchError {
+  ferr(ErrorKind::Io, "unreachable")
+}
+
 /// A `FetchError` caused by the system error `e` (`msg` should contain its text).
 fn ferr_io(kind : ErrorKind, msg : String, e : ioerr::IoError) -> FetchError {
   FetchError::{ kind: kind, message: msg, cause: Some(e) }
@@ -625,7 +630,7 @@ fn tls_read(w : World, t : tls::TlsConn, d : Deadline) -> Result[Chunk, FetchErr
       tls::TlsReadResult::Error(e) => return Err(ferr(ErrorKind::Tls, e))
     }
   }
-  Err(ferr(ErrorKind::Io, "unreachable read state"))
+  Err(unreachable())
 }
 
 fn plain_read(w : World, pl : Plain, d : Deadline) -> Result[Chunk, FetchError] {
@@ -645,7 +650,7 @@ fn plain_read(w : World, pl : Plain, d : Deadline) -> Result[Chunk, FetchError] 
       }
     }
   }
-  Err(ferr(ErrorKind::Io, "unreachable read state"))
+  Err(unreachable())
 }
 
 /// Waits until the plain socket accepts more bytes, within the total budget.
@@ -897,20 +902,16 @@ fn tunnel_open(w : World, u : Url, proxy : Url, verify : Bool, cto : Int, d : De
 
 /// Offset and length of the blank line ending a head in `s`, searching from `from`.
 fn find_head_end(s : String, from : Int) -> (Int, Int) {
-  let n = s.length()
-  let mut i = if from < 0 { 0 } else { from }
-  while i < n {
-    if s.code_unit_at(i) == 10 {
-      if i + 1 < n && s.code_unit_at(i + 1) == 10 {
-        return (i, 2)
-      }
-      if i + 2 < n && s.code_unit_at(i + 1) == 13 && s.code_unit_at(i + 2) == 10 {
-        return (i, 3)
-      }
-    }
-    i = i + 1
+  let t = if from > 0 { s.slice(from, s.length()) } else { s }
+  let a = t.index_of("\n\n")
+  let b = t.index_of("\n\r\n")
+  if b >= 0 && (a < 0 || b < a) {
+    (from + b, 3)
+  } else if a >= 0 {
+    (from + a, 2)
+  } else {
+    (-1, 0)
   }
-  (-1, 0)
 }
 
 /// Reads response heads until a final (non-1xx) one: `(head, bytes after it)`.
@@ -977,7 +978,7 @@ fn read_final_head(c : Conn, d : Deadline) -> Result[(http::ResponseHead, String
       )
     }
   }
-  Err(ferr(ErrorKind::Protocol, "unreachable head state"))
+  Err(unreachable())
 }
 
 fn head_too_large() -> FetchError {
@@ -1289,71 +1290,77 @@ fn perform(w : World, req : Request, open_sink : (Int, Int64) -> Result[Sink, Fe
   let hop = Hop::{ u: u0, method: req.method, body: req.body, h: h, visited: [], hops: 0, max: req.max_redirects }
   while true {
     let route = open_route(w, req, hop.u, d)?
-    let c = route.conn
-    let fail = fn(e : FetchError) -> Result[Response, FetchError] {
-      (c.close)()
+    let r = one_hop(req, hop, route, d, open_sink)
+    (route.conn.close)()
+    match r? {
+      Some(resp) => return Ok(resp)
+      None => () // redirected: `hop` holds the next request
+    }
+  }
+  Err(unreachable())
+}
+
+/// One request over `route`: the response, or `None` after a redirect step.
+/// The caller closes the connection.
+fn one_hop(
+  req : Request,
+  hop : Hop,
+  route : Route,
+  d : Deadline,
+  open_sink : (Int, Int64) -> Result[Sink, FetchError],
+) -> Result[Option[Response], FetchError] {
+  let c = route.conn
+  let head = format_request_head_impl(hop.method, hop.u, hop.h, hop.body.length(), route.absolute, route.pauth)
+  let (rh, rest) = exchange(c, d, head, hop.body)?
+  let rhdrs = headers_from(rh.names, rh.values)
+  match req.redirect {
+    Some(step) =>
+    if is_redirect(rh.status) {
+      match headers_get(rhdrs, "Location") {
+        Some(loc) => {
+          step(hop, rh.status, loc)?
+          return Ok(None)
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let fr = body_framing(hop.method, rh.status, rhdrs)?
+  let total = match fr {
+    Framing::Length(n) => n
+    Framing::NoBody => 0L
+    _ => -1L
+  }
+  let s = open_sink(rh.status, total)?
+  let done = match read_body(c, d, fr, rest, s, total) {
+    Ok(n) =>
+    match (s.finish)() {
+      Ok(_) => Ok(n)
+      Err(e) => Err(e)
+    }
+    Err(e) => Err(e)
+  }
+  match done {
+    Ok(received) =>
+    Ok(
+      Some(
+        Response::{
+          status: rh.status,
+          status_text: rh.status_text,
+          headers: rhdrs,
+          body: (s.body)(),
+          url: url_to_string(hop.u),
+          redirects: hop.hops,
+          received: received,
+        },
+      ),
+    )
+    Err(e) => {
+      (s.fail)()
       Err(e)
     }
-    let head = format_request_head_impl(hop.method, hop.u, h, hop.body.length(), route.absolute, route.pauth)
-    let (rh, rest) = match exchange(c, d, head, hop.body) {
-      Ok(x) => x
-      Err(e) => return fail(e)
-    }
-    let rhdrs = headers_from(rh.names, rh.values)
-    match req.redirect {
-      Some(step) =>
-      if is_redirect(rh.status) {
-        match headers_get(rhdrs, "Location") {
-          Some(loc) => {
-            (c.close)()
-            step(hop, rh.status, loc)?
-            continue
-          }
-          None => ()
-        }
-      }
-      None => ()
-    }
-    let fr = match body_framing(hop.method, rh.status, rhdrs) {
-      Ok(f) => f
-      Err(e) => return fail(e)
-    }
-    let total = match fr {
-      Framing::Length(n) => n
-      Framing::NoBody => 0L
-      _ => -1L
-    }
-    let s = match open_sink(rh.status, total) {
-      Ok(s) => s
-      Err(e) => return fail(e)
-    }
-    let br = read_body(c, d, fr, rest, s, total)
-    (c.close)()
-    let received = match br {
-      Ok(n) => n
-      Err(e) => {
-        (s.fail)()
-        return Err(e)
-      }
-    }
-    match (s.finish)() {
-      Ok(_) => ()
-      Err(e) => {
-        (s.fail)()
-        return Err(e)
-      }
-    }
-    return Ok(Response::{
-      status: rh.status,
-      status_text: rh.status_text,
-      headers: rhdrs,
-      body: (s.body)(),
-      url: url_to_string(hop.u),
-      redirects: hop.hops,
-      received: received,
-    })
   }
-  Err(ferr(ErrorKind::Io, "unreachable redirect state"))
 }
 
 /// Writes the request and reads the final (non-1xx) response head.
