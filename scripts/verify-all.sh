@@ -73,6 +73,8 @@ if [ "${1:-}" = "--group" ]; then
       printf '%s' "$INIT_TEST" | grep -q '"failed":0'
       "$PIONC2" run "$G_TMP/demo"
       "$PIONC2" fmt --check --json "$G_TMP/demo" | grep -q '"ok":true'
+      # std/ioerr: every error code pion_ioerr.h maps is documented in SPEC.md.
+      sh "$ROOT_DIR/scripts/check-ioerr-spec.sh"
       for DPKG in std/json std/http std/regex std/proc std/os std/fs std/ioerr std/term std/fetch; do
         "$PIONC2" doc --json "$ROOT_DIR/$DPKG" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("pionc2 doc --json %s -> valid JSON, %d package(s), %d public item(s)" % (sys.argv[1], len(d["packages"]), sum(len(p["items"]) for p in d["packages"])))' "$DPKG"
       done

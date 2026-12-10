@@ -75,6 +75,7 @@ if [ "${1:-}" = "--group" ]; then
       echo "pionc_linux test --json std/ioerr -> $IOERR_JSON"
       printf '%s' "$IOERR_JSON" | grep -q '"ok":true'
       printf '%s' "$IOERR_JSON" | grep -q '"failed":0'
+      sh "$ROOT_DIR/scripts/check-ioerr-spec.sh"
       echo "[SUMMARY] std_tests (text_stats, std/*, http_event_server): OK"
       ;;
     standalone_e2e)
