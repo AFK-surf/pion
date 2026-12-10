@@ -261,6 +261,7 @@ pub struct QbeGen {
   mut need_bb_s : Bool
   mut need_bb_d : Bool
   mut need_int_to_str_radix : Bool
+  mut mg_imm_sym : String
   mut collect_syms : Bool
   syms_sidecar : StringBuilder
   mut prof_sites : Bool
@@ -10642,6 +10643,7 @@ fn qbe_new_for_target_name(
     need_bb_s: false,
     need_bb_d: false,
     need_int_to_str_radix: false,
+    mg_imm_sym: "",
     collect_syms: false,
     syms_sidecar: StringBuilder(),
     prof_sites: false,
@@ -22484,11 +22486,43 @@ fn qbe_match_direct_str1_const_init(
 }
 
 ///|
+/// Publishes a freshly stored top-level `let` root. `Send`, closure and
+/// read-only lookup roots are immortalized (deep-frozen by `pion_enter_mt()`).
+/// A mutable `!Send` global (`mg_const_class == 2`, which `E_NOT_SEND` keeps off
+/// every `spawn`) stays a plain object of the thread holding tid `1`, so its
+/// writes keep non-atomic RC after `spawn`; only when the package initializes
+/// after `pion_enter_mt()` (its owner is then not tid `1`) does the file-local
+/// `$__pion_mg_imm` (suffixed `_<k>` past user C symbols) immortalize it as
+/// before. Wasm32 has a single thread.
+fn qbe_emit_const_root(g : QbeGen, owned_mut : Bool, reg : String) -> Unit {
+  if !owned_mut {
+    qbe_emit(g, "call $pion_rc_immortalize(l " + reg + ")")
+  } else if !g.target_wasm {
+    if g.mg_imm_sym.length() == 0 {
+      let taken = qbe_extern_c_syms(g)
+      let mut cand = "__pion_mg_imm"
+      let mut k = 1
+      while taken.contains(cand) {
+        cand = "__pion_mg_imm_" + k.to_string()
+        k = k + 1
+      }
+      g.mg_imm_sym = "$" + cand
+      g.extra_fns.push(
+        "function " + g.mg_imm_sym +
+        "(l %o) {\n@start\n    %m =w loaduw $pion_mt_flag\n    jnz %m, @imm, @ret\n@imm\n    call $pion_rc_immortalize(l %o)\n@ret\n    ret\n}\n\n",
+      )
+    }
+    qbe_emit(g, "call " + g.mg_imm_sym + "(l " + reg + ")")
+  }
+}
+
+///|
 fn qbe_emit_str1_const_batch(
   g : QbeGen,
   callee_sym : String,
   const_names : Array[String],
   str_lits : Array[String],
+  owned_mut : Bool,
 ) -> Unit {
   let n = const_names.length()
   let use_ptr32 = g.target_wasm
@@ -22564,7 +22598,7 @@ fn qbe_emit_str1_const_batch(
   }
   let res = qbe_tmp(g)
   qbe_emit(g, res + " =l call " + callee_sym + "(l " + arg + ")")
-  qbe_emit(g, "call $pion_rc_immortalize(l " + res + ")")
+  qbe_emit_const_root(g, owned_mut, res)
   qbe_emit(g, "storel " + res + ", " + dst)
   let ni = qbe_tmp(g)
   qbe_emit(g, ni + " =l add " + iv + ", 1")
@@ -22587,6 +22621,7 @@ fn qbe_try_emit_str1_const_batch(
   let cd = runtime_consts[ri]
   match qbe_match_direct_str1_const_init(g, tc, cd) {
     Some((bsym, bstr0)) => {
+      let owned_mut = mg_const_class(tc, cd) == 2
       let b_names : Array[String] = [cd.name]
       let b_strs : Array[String] = [bstr0]
       let mut bj = ri + 1
@@ -22597,7 +22632,7 @@ fn qbe_try_emit_str1_const_batch(
         }
         match qbe_match_direct_str1_const_init(g, tc, bcd) {
           Some((bsym2, bstr2)) =>
-            if bsym2 == bsym {
+            if bsym2 == bsym && (mg_const_class(tc, bcd) == 2) == owned_mut {
               b_names.push(bcd.name)
               b_strs.push(bstr2)
               bj = bj + 1
@@ -22608,7 +22643,7 @@ fn qbe_try_emit_str1_const_batch(
         }
       }
       if b_names.length() >= 8 {
-        qbe_emit_str1_const_batch(g, bsym, b_names, b_strs)
+        qbe_emit_str1_const_batch(g, bsym, b_names, b_strs, owned_mut)
         bj - 1
       } else {
         -1

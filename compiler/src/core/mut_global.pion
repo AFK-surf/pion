@@ -436,6 +436,33 @@ fn mg_ro_scan_stmts(stmts : Array[Stmt], st : MgRoState) -> Unit {
 }
 
 ///|
+/// Classifies a top-level `let` from its own declaration alone (type, `pub`,
+/// `#thread_local`): `0` = not a mutable global (`Send`, closure or thread-local),
+/// `1` = private `Send`-element `Array`/`FixedArray`/`Bytes` read-only lookup
+/// candidate (mutable only if some reference in the package mutates it), `2` =
+/// mutable `!Send` global whatever its uses. Class `2` never depends on other
+/// files' bodies, so codegen may rely on it (`pir_try_emit_const_init`).
+fn mg_const_class(tc : TypeChecker, cd : ConstDecl) -> Int {
+  if cd.is_thread_local {
+    return 0
+  }
+  match tc.consts.get(cd.name) {
+    Some(cty) =>
+    if is_send_ty(tc, cty, []) {
+      0
+    } else {
+      match cty {
+        TFn(_, _) => 0
+        TBytes => if cd.is_pub { 2 } else { 1 }
+        TArray(el) | TFixedArray(el) => if !cd.is_pub && is_send_ty(tc, el, []) { 1 } else { 2 }
+        _ => 2
+      }
+    }
+    None => 0
+  }
+}
+
+///|
 fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
   let mut_globals : Map[String, Bool] = Map([])
   let ro_cands : Map[String, Bool] = Map([])
@@ -445,29 +472,12 @@ fn mg_find_mut_globals(pkg : Package, tc : TypeChecker) -> Map[String, Bool] {
     let mut di = 0
     while di < f.decls.length() {
       match f.decls[di] {
-        DConst(cd) =>
-        if !cd.is_thread_local {
-          match tc.consts.get(cd.name) {
-            Some(cty) =>
-            if !is_send_ty(tc, cty, []) {
-              match cty {
-                TFn(_, _) => ()
-                TBytes =>
-                if !cd.is_pub {
-                  ro_cands.set(cd.name, true)
-                } else {
-                  mut_globals.set(cd.name, true)
-                }
-                TArray(el) | TFixedArray(el) =>
-                if !cd.is_pub && is_send_ty(tc, el, []) {
-                  ro_cands.set(cd.name, true)
-                } else {
-                  mut_globals.set(cd.name, true)
-                }
-                _ => mut_globals.set(cd.name, true)
-              }
-            }
-            None => ()
+        DConst(cd) => {
+          let k = mg_const_class(tc, cd)
+          if k == 1 {
+            ro_cands.set(cd.name, true)
+          } else if k == 2 {
+            mut_globals.set(cd.name, true)
           }
         }
         _ => ()

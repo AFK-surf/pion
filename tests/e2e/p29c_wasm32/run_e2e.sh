@@ -7281,12 +7281,13 @@ const { pathToFileURL } = require("url");
     }
     return live;
   };
-  // Pure-Wasm pion_rc_immortalize matches C pion_rt.c recursive Array/Map immortalization,
-  // marking all 8 tuple elements immortal so only the 1 raw backing buffer owned by PAIRS stays non-immortal.
+  // Mutable `!Send` globals are plain objects on Wasm32 (never immortalized): the `pub` PAIRS
+  // (header, raw backing buffer, 8 tuples) and the ui `SEQ` counter = 11 live non-immortal objects;
+  // the immutable Send Style constants are immortal. The probe must not add any.
   const baseLive = countNonImmortal();
   const probe1 = instance.exports.w3a_temp_probe(20);
   const afterLive = countNonImmortal();
-  if (baseLive !== 1 || afterLive !== baseLive || probe1 <= 0) {
+  if (baseLive !== 11 || afterLive !== baseLive || probe1 <= 0) {
     console.error("FAIL w3a leak check: baseLive=" + baseLive + " afterLive=" + afterLive + " probe1=" + probe1);
     process.exit(1);
   }
@@ -8186,7 +8187,8 @@ const { pathToFileURL } = require("url");
   }
   const p = instance.exports.w3c_probe(20);
   const afterLive = countNonImmortal();
-  if (p <= 0 || baseLive !== 0 || afterLive !== 0) {
+  // The only live non-immortal object is the mutable global W3C_HOLD itself (never immortalized on Wasm32).
+  if (p <= 0 || baseLive !== 1 || afterLive !== 1) {
     console.error("FAIL w3c_arr leak:", { baseLive, afterLive, p });
     process.exit(1);
   }
