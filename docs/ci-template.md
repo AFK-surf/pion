@@ -128,6 +128,18 @@ Recommended order in a job: **fetch → only on a miss: the job's own toolchain 
 
 On Windows, pass `self-test: version` when the C toolchain the hello needs to link (MSYS2 gcc, or MSVC with `PION_WIN_ABI=msvc`) is only installed after the fetch, and skip `msys2/setup-msys2` on a hit when nothing else in the job needs it.
 
+
+**Merge-queue batches.** `AFK-surf/pion` merges through a GitHub merge queue (rebase, up to 5 pull requests per merge). A batch moves `main` by several commits with one push, so only the batch's last commit gets a `main` push run and a published toolchain; the commits inside the batch get none. Pin `PION_REV` to a commit that has one (`python3 .github/actions/setup-pion/setup-pion-ci.py status` lists them), or rely on the fail-open miss, which bootstraps from source as before.
+
+### Merge queue: one required check
+
+A repository that merges through a merge queue triggers its CI on `pull_request` **and** `merge_group`, and requires one aggregate job (`name: CI required`) rather than the individual jobs:
+
+- A matrix job skipped by a job-level `if` reports a single check with the unexpanded name (`E2E (shard ${{ matrix.shard }}/3)`), so a required `E2E (shard 0/3)` waits forever on a run that skipped it, and every renamed job means a ruleset edit.
+- A required check of a workflow a path filter never started stays pending, so a pull request touching only ignored paths could never be queued. Put no `paths`/`paths-ignore` on `pull_request`/`merge_group`; a first `changes` job decides instead (`AFK-surf/pion`: `scripts/ci-changes.py` over `scripts/ci-ignored-paths.txt`, which `on.push.paths-ignore` must equal) and the heavy jobs `needs:` it and skip on `code_changed == 'false'`.
+- `CI required` runs with `if: always()`, needs every other job, hands `${{ toJSON(needs) }}` to its verdict and, with a `changes` job, checks `needs.changes.result` and `needs.changes.outputs.code_changed` explicitly: a failed, cancelled or skipped `changes`, or a missing output, is red, never "all skipped, so green" (`scripts/check-ci-policy.sh` `[required-gate]`; `AFK-surf/pion`'s verdict is `scripts/ci-required.py`, which also fails a re-run queue run, `run_attempt > 1`).
+- Jobs a pull request may skip (`AFK-surf/pion`: the macOS lane while repository variable `PION_MERGE_QUEUE=on`) are listed in the verdict; on `merge_group` nothing may be skipped. Caches a `merge_group` run saves are scoped to its temporary branch and read by no one: keep saving from `main` pushes.
+
 ---
 
 ## Standard Single-Job Workflow Template (Linux, macOS, Windows)

@@ -11,7 +11,7 @@
 #
 # Defaults are the Pion profile (`timeout-minutes <= 3`, JOB_START_EPOCH + `CI duration > 60s` timing).
 # Other org repositories keep every org-wide hard rule but may pass `--max-timeout 5 --no-require-timing`.
-# Org-wide rules: [timeout] [no-shard] [cache-warm] [cache-negation] [shell-wait] [concurrency]
+# Org-wide rules: [timeout] [no-shard] [cache-warm] [cache-negation] [shell-wait] [concurrency] [required-gate] [untrusted-checkout]
 # [concurrency-main] [macos-image-version] [empty-env-image-version] [cache-parity]; opt-in: [pr-cache-save]
 # [write-isolation].
 # [write-isolation] (--isolate-write-jobs, repeatable): in a workflow that runs code not yet merged
@@ -1965,6 +1965,70 @@ def check_workflow_file(
                         f"non-zero when the condition is false; use `if [ ... ]; then wait ...; fi`"
                     )
 
+    # Rule [required-gate]: the aggregate `CI required` job a branch ruleset / merge queue
+    # requires must judge every job of the workflow, whatever happened to them. A gate that
+    # skips with a failed dependency, misses a job, only sees its own success, or (with a
+    # `changes` path-decision job) does not look at that job's result and output would turn
+    # "changes failed, everything skipped" or "a job not listed failed" into a green check.
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict) or str(job.get("name") or "").strip() != "CI required":
+            continue
+        loc = f"{wf_name}:{job_id}"
+        if not is_always_if(job.get("if")):
+            errors.append(f"{loc}: [required-gate] `CI required` must run with `if: always()` (it judges failed and skipped jobs)")
+        needs = as_str_list(job.get("needs"))
+        missing = [j for j in jobs if j != job_id and j not in needs]
+        if missing:
+            errors.append(f"{loc}: [required-gate] `CI required` must need every other job; missing: {', '.join(missing)}")
+        texts = [re.sub(r"\s+", "", t) for t in flatten_strings(job)]
+        if not any("toJSON(needs)" in t for t in texts):
+            errors.append(f"{loc}: [required-gate] `CI required` must hand `${{{{ toJSON(needs) }}}}` to its verdict (every job's result)")
+        if "changes" in jobs:
+            for ref in ("needs.changes.result", "needs.changes.outputs.code_changed"):
+                if not any(ref in t for t in texts):
+                    errors.append(
+                        f"{loc}: [required-gate] with a `changes` job, `CI required` must check `{ref}` explicitly "
+                        f"(a failed/cancelled `changes` or a missing output must be red, never all-skipped green)"
+                    )
+
+    # Rule [untrusted-checkout]: a workflow that runs with this repository's token and cache
+    # scope whatever the pull request's origin (workflow_dispatch, pull_request_target,
+    # workflow_run) must never check out or fetch pull-request code: a fork's code would run
+    # with the base repository's permissions (release assets downstream CI executes, the default
+    # branch's caches). Pull-request code runs under `pull_request` only (read-only token for
+    # forks, cache scoped to the pull request).
+    evs = set()
+    if isinstance(on_node, str):
+        evs = {on_node.strip()}
+    elif isinstance(on_node, list):
+        evs = {str(x).strip() for x in on_node if x is not None}
+    elif isinstance(on_node, dict):
+        evs = {str(k).strip() for k in on_node}
+    risky = sorted(evs & {"workflow_dispatch", "pull_request_target", "workflow_run"})
+    if risky:
+        ref_bad = re.compile(r"refs/pull/|pull_request\.head|github\.head_ref|workflow_run\.head_|\binputs\.|github\.event\.inputs\.")
+        run_bad = re.compile(r"refs/pull/|\bgh\s+pr\s+checkout\b|pull_request\.head|github\.head_ref|workflow_run\.head_")
+        for job_id, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+            loc = f"{wf_name}:{job_id}"
+            if isinstance(job.get("uses"), str) and isinstance(job.get("with"), dict):
+                for k, v in job["with"].items():
+                    if isinstance(v, str) and ("ref" in str(k).lower()) and ref_bad.search(v):
+                        errors.append(f"{loc}: [untrusted-checkout] {'/'.join(risky)} workflow passes a pull-request or input ref (`{k}: {v}`) to `{job['uses']}`; run pull-request code under `pull_request` only")
+            for idx, st in enumerate(job.get("steps") or []):
+                if not isinstance(st, dict):
+                    continue
+                uses = str(st.get("uses") or "")
+                w = st.get("with") if isinstance(st.get("with"), dict) else {}
+                if uses.startswith("actions/checkout") and isinstance(w.get("ref"), str) and ref_bad.search(w["ref"]):
+                    errors.append(f"{loc}: [untrusted-checkout] step {idx} checks out `{w['ref']}` in a {'/'.join(risky)} workflow; run pull-request code under `pull_request` only")
+                if uses.startswith("actions/checkout") and isinstance(w.get("repository"), str) and ref_bad.search(w["repository"]):
+                    errors.append(f"{loc}: [untrusted-checkout] step {idx} checks out repository `{w['repository']}` in a {'/'.join(risky)} workflow")
+                run_text = st.get("run")
+                if isinstance(run_text, str) and run_bad.search(strip_shell_comments(run_text)):
+                    errors.append(f"{loc}: [untrusted-checkout] step {idx} fetches pull-request code in a {'/'.join(risky)} workflow; run pull-request code under `pull_request` only")
+
     return errors
 
 
@@ -2991,6 +3055,75 @@ jobs:
                 msys2_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main' || always()\n",
             ), {"forbid_pr_cache_save": True}),
         ]
+        gate_wf = GOOD_SINGLE_JOB.replace("jobs:\n  linux:\n", (
+            "jobs:\n"
+            "  changes:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    timeout-minutes: 3\n"
+            "    outputs:\n"
+            "      code_changed: ${{ steps.d.outputs.code_changed }}\n"
+            "    steps:\n"
+            "      - name: Record job start\n"
+            "        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n"
+            "      - id: d\n"
+            "        run: echo code_changed=true >> \"$GITHUB_OUTPUT\"\n"
+            "      - name: Check 60s duration target\n"
+            "        if: always()\n"
+            "        run: |\n"
+            "          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))\n"
+            "          if [ \"$ELAPSED\" -gt 60 ]; then\n"
+            "            echo \"::warning title=CI duration > 60s::changes took ${ELAPSED}s\"\n"
+            "          fi\n"
+            "  linux:\n"
+            "    needs: [changes]\n"
+        )) + (
+            "  gate:\n"
+            "    name: CI required\n"
+            "    runs-on: ubuntu-latest\n"
+            "    needs: [changes, linux]\n"
+            "    if: always()\n"
+            "    timeout-minutes: 3\n"
+            "    steps:\n"
+            "      - name: Record job start\n"
+            "        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n"
+            "      - name: Verdict\n"
+            "        env:\n"
+            "          NEEDS: ${{ toJSON(needs) }}\n"
+            "          CHANGES_RESULT: ${{ needs.changes.result }}\n"
+            "          CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}\n"
+            "        run: python3 verdict.py\n"
+            "      - name: Check 60s duration target\n"
+            "        if: always()\n"
+            "        run: |\n"
+            "          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))\n"
+            "          if [ \"$ELAPSED\" -gt 60 ]; then\n"
+            "            echo \"::warning title=CI duration > 60s::gate took ${ELAPSED}s\"\n"
+            "          fi\n"
+        )
+        org_negatives += [
+            ("required-gate-no-always", "[required-gate]", gate_wf.replace("    needs: [changes, linux]\n    if: always()\n", "    needs: [changes, linux]\n"), {}),
+            ("required-gate-success-only", "[required-gate]", gate_wf.replace("    needs: [changes, linux]\n    if: always()\n", "    needs: [changes, linux]\n    if: success()\n"), {}),
+            ("required-gate-missing-job", "[required-gate]", gate_wf.replace("    needs: [changes, linux]\n    if: always()", "    needs: [changes]\n    if: always()"), {}),
+            ("required-gate-missing-changes", "[required-gate]", gate_wf.replace("    needs: [changes, linux]\n    if: always()", "    needs: [linux]\n    if: always()"), {}),
+            ("required-gate-no-needs-json", "[required-gate]", gate_wf.replace("          NEEDS: ${{ toJSON(needs) }}\n", ""), {}),
+            ("required-gate-no-changes-result", "[required-gate]", gate_wf.replace("          CHANGES_RESULT: ${{ needs.changes.result }}\n", ""), {}),
+            ("required-gate-no-code-changed", "[required-gate]", gate_wf.replace("          CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}\n", ""), {}),
+        ]
+        def dispatch_wf(on_block, checkout_with, run_extra=""):
+            return GOOD_SINGLE_JOB.replace("on:\n  push:\n    branches: [main]\n  pull_request:\n", "on:\n  push:\n    branches: [main]\n  pull_request:\n" + on_block).replace(
+                "      - uses: actions/checkout@v4\n", "      - uses: actions/checkout@v4\n" + checkout_with).replace(
+                "          pionc check\n", "          pionc check\n" + run_extra)
+        org_negatives += [
+            ("untrusted-dispatch-pull-ref", "[untrusted-checkout]", dispatch_wf("  workflow_dispatch:\n    inputs:\n      pr:\n        type: string\n", "        with:\n          ref: ${{ format('refs/pull/{0}/merge', inputs.pr) }}\n"), {}),
+            ("untrusted-dispatch-input-ref", "[untrusted-checkout]", dispatch_wf("  workflow_dispatch:\n    inputs:\n      ref:\n        type: string\n", "        with:\n          ref: ${{ inputs.ref }}\n"), {}),
+            ("untrusted-prt-head-sha", "[untrusted-checkout]", dispatch_wf("  pull_request_target:\n", "        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n"), {}),
+            ("untrusted-prt-head-repo", "[untrusted-checkout]", dispatch_wf("  pull_request_target:\n", "        with:\n          repository: ${{ github.event.pull_request.head.repo.full_name }}\n"), {}),
+            ("untrusted-workflow-run-head", "[untrusted-checkout]", dispatch_wf("  workflow_run:\n    workflows: [ci]\n", "        with:\n          ref: ${{ github.event.workflow_run.head_sha }}\n"), {}),
+            ("untrusted-dispatch-gh-pr-checkout", "[untrusted-checkout]", dispatch_wf("  workflow_dispatch:\n", "", "          gh pr checkout 7\n"), {}),
+            ("untrusted-dispatch-fetch-pull", "[untrusted-checkout]", dispatch_wf("  workflow_dispatch:\n", "", "          git fetch origin refs/pull/7/head\n"), {}),
+            ("untrusted-dispatch-reusable-ref", "[untrusted-checkout]", dispatch_wf("  workflow_dispatch:\n    inputs:\n      pr:\n        type: string\n", "").replace(
+                "jobs:\n", "jobs:\n  call:\n    uses: ./.github/workflows/lanes.yml\n    with:\n      ref: ${{ format('refs/pull/{0}/merge', inputs.pr) }}\n"), {}),
+        ]
         for case_name, expected_tag, body, kw in org_negatives:
             p = os.path.join(wf_dir, f"bad-{case_name}.yml")
             with open(p, "w", encoding="utf-8") as f:
@@ -3210,6 +3343,12 @@ jobs:
         if not iso_check("bad-write-isolation-merge-key", merge_key):
             print("SELF-TEST FAIL (a merge key in permissions must fail closed)", file=sys.stderr)
             return 1
+        org_positives += [("required-gate", gate_wf, {})]
+        org_positives += [
+            ("trusted-pull-request-pull-ref", dispatch_wf("", "        with:\n          ref: refs/pull/7/merge\n"), {}),
+            ("trusted-dispatch-no-ref", dispatch_wf("  workflow_dispatch:\n", ""), {}),
+            ("trusted-dispatch-tag-ref", dispatch_wf("  workflow_dispatch:\n", "        with:\n          ref: refs/tags/v1.2.3\n"), {}),
+        ]
         for case_name, body, kw in org_positives:
             p = os.path.join(wf_dir, f"good-{case_name}.yml")
             with open(p, "w", encoding="utf-8") as f:

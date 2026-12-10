@@ -1,0 +1,294 @@
+"""Which CI runs only touch ignored paths, and which std stress loops a change needs.
+
+`on.push.paths-ignore` keeps a `main` push of an ignored-only change from
+starting `ci`. pull_request and merge_group runs cannot use a path filter (a
+required check of a run that never started stays pending), so their `changes`
+job runs this script instead, and ci-macos.yml does the same before its lane.
+Both run the BASE commit's copy of this file with the base's
+scripts/ci-ignored-paths.txt (`git show <base>:...`), never the candidate's: a
+pull request that edits them is judged by the old ones; a base without them
+means "everything runs, no stress loops".
+
+  python3 scripts/ci-changes.py decide --base <sha> --list <patterns file> [--head <rev>]
+      `git diff --name-only -z <base> <head>` (trees only); prints and appends
+      `code_changed=true|false` and `stress_pkgs=<names>` to $GITHUB_OUTPUT.
+      No changed file counts as a code change (fail-safe). stress_pkgs names
+      std-os / std-term / std-proc when files under std/os/, std/term/,
+      std/proc/ changed (scripts/e2e-stress-env.sh).
+  python3 scripts/ci-changes.py check-workflow <ci.yml>
+      on.push.paths-ignore lists exactly the patterns of scripts/ci-ignored-paths.txt,
+      in order; pull_request and merge_group carry no path filter.
+  python3 scripts/ci-changes.py self-test
+"""
+import os, re, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIST = os.path.join(ROOT, "scripts", "ci-ignored-paths.txt")
+STRESS = (("std/os/", "std-os"), ("std/term/", "std-term"), ("std/proc/", "std-proc"))
+
+
+def patterns(path=LIST):
+    out = []
+    for line in open(path, encoding="utf-8"):
+        s = line.strip()
+        if s and not s.startswith("#"):
+            # GitHub path filters also know `!negation` and `[classes]`; this matcher does
+            # not, and reading them literally would skip CI that a push still runs.
+            if s.startswith("!") or "[" in s or "]" in s:
+                sys.exit("ci-changes: %s: unsupported pattern %r (no `!` negation or `[...]` class)" % (path, s))
+            out.append(s)
+    if not out:
+        sys.exit("ci-changes: %s lists no pattern" % path)
+    return out
+
+
+def glob_re(pat):
+    # GitHub filter patterns: `**` any characters, `*` any but `/`, `?` one character.
+    rx, i = "", 0
+    while i < len(pat):
+        if pat.startswith("**", i):
+            rx += ".*"
+            i += 2
+        elif pat[i] == "*":
+            rx += "[^/]*"
+            i += 1
+        elif pat[i] == "?":
+            rx += "[^/]"
+            i += 1
+        else:
+            rx += re.escape(pat[i])
+            i += 1
+    return re.compile(rx + r"\Z", re.S)
+
+
+def code_changed(paths, pats):
+    if not paths:
+        return True
+    rxs = [glob_re(p) for p in pats]
+    return any(not any(r.match(p) for r in rxs) for p in paths)
+
+
+def stress_pkgs(paths):
+    return sorted({name for p in paths for pre, name in STRESS if p.startswith(pre)})
+
+
+def changed(base, head, cwd=None):
+    # -z: one NUL-terminated path per file, unquoted, whatever bytes it holds.
+    r = subprocess.run(["git", "diff", "--name-only", "--no-renames", "-z", base, head], capture_output=True, cwd=cwd)
+    if r.returncode != 0:
+        sys.exit("ci-changes: git diff %s %s failed: %s" % (base, head, r.stderr.decode("utf-8", "replace").strip()))
+    return [os.fsdecode(p) for p in r.stdout.split(b"\0") if p]
+
+
+def decide(base, head, lst):
+    pats = patterns(lst)  # refuse an unsupported list before anything else
+    paths = changed(base, head)
+    cc = code_changed(paths, pats)
+    for p in paths:
+        print("  %s %r" % ("ignored" if not code_changed([p], pats) else "code   ", p))
+    lines = ["code_changed=%s" % ("true" if cc else "false"), "stress_pkgs=%s" % " ".join(stress_pkgs(paths))]
+    print("\n".join(lines))
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+
+def workflow_filters(text):
+    """{event: {key: [items]}} for the path filters under `on:` (indentation-based, the
+    layout ci.yml uses: two-space event keys, four-space filter keys, `- 'x'` items)."""
+    lines = text.splitlines()
+    try:
+        start = next(i for i, l in enumerate(lines) if re.match(r"^on:\s*$", l))
+    except StopIteration:
+        sys.exit("ci-changes: no top-level `on:` block")
+    res, ev, key = {}, None, None
+    for l in lines[start + 1:]:
+        if l and not l[0].isspace() and not l.startswith("#"):
+            break
+        m = re.match(r"^  ([A-Za-z_]+):", l)
+        if m:
+            ev, key = m.group(1), None
+            res.setdefault(ev, {})
+            continue
+        m = re.match(r"^    ([A-Za-z_-]+):", l)
+        if m and ev:
+            key = m.group(1)
+            res[ev].setdefault(key, [])
+            continue
+        m = re.match(r"^\s+-\s+['\"]?([^'\"]+?)['\"]?\s*$", l)
+        if m and ev and key:
+            res[ev][key].append(m.group(1))
+    return res
+
+
+def required_step_order(text):
+    """Errors unless, in the `ci-required` job, the verdict step comes before every other
+    step that runs a candidate-tree script (today the benchmark tables check): run first,
+    such a script could rewrite scripts/ci-required.py before the verdict reads it."""
+    lines = text.splitlines()
+    try:
+        start = next(i for i, l in enumerate(lines) if l == "  ci-required:")
+    except StopIteration:
+        return ["no `ci-required` job"]
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"  [A-Za-z0-9_-]+:\s*$", lines[i])), len(lines))
+    names = [l.split("- name:", 1)[1].strip() for l in lines[start:end] if l.strip().startswith("- name:")]
+    runs = [l for l in lines[start:end] if "python3 scripts/" in l]
+    verdict = next((i for i, n in enumerate(names) if n.startswith("Verdict")), None)
+    tables = next((i for i, n in enumerate(names) if n.startswith("Benchmark tables")), None)
+    errs = []
+    if verdict is None:
+        errs.append("the `ci-required` job has no `Verdict` step")
+    elif tables is not None and tables < verdict:
+        errs.append("in `ci-required` the benchmark tables check runs before the verdict: it must come after it")
+    if runs and "ci-required.py verdict" not in runs[0]:
+        errs.append("in `ci-required` the first python3 script is not the verdict (%s)" % runs[0].strip())
+    return errs
+
+
+def check_workflow(path):
+    text = open(path, encoding="utf-8").read()
+    f = workflow_filters(text)
+    errs = required_step_order(text)
+    got = f.get("push", {}).get("paths-ignore")
+    if got != patterns():
+        errs.append("on.push.paths-ignore of %s must list exactly scripts/ci-ignored-paths.txt, in order "
+                    "(got %s)" % (path, got))
+    for ev in ("pull_request", "merge_group"):
+        if ev not in f:
+            errs.append("%s does not trigger on %s" % (path, ev))
+        for k in ("paths", "paths-ignore"):
+            if k in f.get(ev, {}):
+                errs.append("on.%s.%s in %s: a path-filtered pull_request/merge_group run leaves required "
+                            "checks pending; the `changes` job decides instead" % (ev, k, path))
+    for e in errs:
+        print("FAIL: ci-changes: " + e)
+    if errs:
+        sys.exit(1)
+    print("[PASS] ci-changes: %s path filters match scripts/ci-ignored-paths.txt; the verdict runs first in ci-required" % path)
+
+
+def self_test():
+    pats = patterns()
+    bad = 0
+    cases = [
+        ([], True),
+        (["README.md"], False),
+        (["site/index.html", "site/a/b/c.css"], False),
+        (["benchmarks/v2/x/y.rs", "AGENTS.md"], False),
+        (["README.md", "compiler/src/core/a.pion"], True),
+        (["docs/ci-template.md"], False),
+        (["docs/cli-guide.md"], True),
+        (["benchmarks/README.md.bak"], True),
+        (["sub/README.md"], True),
+        (["siteX/a"], True),
+        (["README.md\nsite/x"], True),  # one path with a newline is not two ignored paths
+        # benchmarks/tools/ lists its files: the Linux E2E build bench_measure.c, a new file runs CI.
+        (["benchmarks/tools/gen_compile_bench.c"], False),
+        (["benchmarks/tools/bench_measure.c"], True),
+        (["benchmarks/tools/new_tool.c"], True),
+        (["benchmarks/results/x.json", "benchmarks/README.md", "README.md"], False),
+        (["benchmarks/go/main.go", "benchmarks/http_service/a/b.rs"], False),
+        (["scripts/bench-tables.py"], True),
+    ]
+    for paths, want in cases:
+        if code_changed(paths, pats) != want:
+            bad += 1
+            print("FAIL: ci-changes self-test: %r -> %s, want %s" % (paths, not want, want))
+    for paths, want in ((["std/os/os.pion"], ["std-os"]), (["std/proc/csrc/p.c", "std/term/e2e/x.sh"], ["std-proc", "std-term"]),
+                        (["std/osx/a"], []), (["compiler/src/core/a.pion"], []), (["std/os/a\tb.pion"], ["std-os"])):
+        if stress_pkgs(paths) != want:
+            bad += 1
+            print("FAIL: ci-changes self-test: stress_pkgs(%r) = %s, want %s" % (paths, stress_pkgs(paths), want))
+    # The verdict runs before any other candidate-tree script of `ci-required`.
+    job = ("jobs:\n  ci-required:\n    steps:\n      - name: Record job start\n        run: true\n"
+           "      - name: %s\n        run: python3 scripts/%s\n      - name: %s\n        run: python3 scripts/%s\n"
+           "  other:\n    steps:\n      - run: python3 scripts/x.py\n")
+    good = job % ("Verdict (x)", "ci-required.py verdict", "Benchmark tables agree", "bench-tables.py --check")
+    bad1 = job % ("Benchmark tables agree", "bench-tables.py --check", "Verdict (x)", "ci-required.py verdict")
+    for name, text, want in (("verdict first", good, []), ("tables first", bad1, 2), ("no verdict", "jobs:\n  ci-required:\n    steps:\n      - run: true\n", 1)):
+        got = required_step_order(text)
+        if (want == [] and got) or (want != [] and len(got) < 1):
+            bad += 1
+            print("FAIL: ci-changes self-test: step order (%s) -> %s" % (name, got))
+    # Unsupported GitHub pattern forms are refused, never read literally.
+    for pat in ("!site/build.sh", "site/[ab].md", "docs/x]"):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write("README.md\n%s\n" % pat)
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), "decide", "--base", "0" * 40, "--list", f.name],
+                           capture_output=True, text=True)
+        os.unlink(f.name)
+        if r.returncode == 0 or "unsupported pattern" not in (r.stderr + r.stdout):
+            bad += 1
+            print("FAIL: ci-changes self-test: pattern %r was not refused" % pat)
+    # Real git: every file name comes back as exactly one path (-z), whatever it holds.
+    names = [b"plain.txt", b"with space.md", b"tab\there", b"new\nline", "u2028\u2028README.md".encode(), b"std/os/x\ty.pion",
+             b"README.md\nsite"]
+    if sys.platform.startswith("linux"):
+        names.append(b"bad\xffbyte")  # not UTF-8 (APFS refuses such names)
+    d = tempfile.mkdtemp()
+    try:
+        g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", *a], cwd=d, capture_output=True, check=True)
+        g("init", "-q")
+        g("commit", "-q", "--allow-empty", "-m", "base")
+        base = g("rev-parse", "HEAD").stdout.decode().strip()
+        for n in names:
+            p = os.path.join(os.fsencode(d), n)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, "wb").write(b"x")
+        g("add", "-A")
+        g("commit", "-q", "-m", "files")
+        got = sorted(os.fsencode(p) for p in changed(base, "HEAD", cwd=d))
+        if got != sorted(names):
+            bad += 1
+            print("FAIL: ci-changes self-test: git paths %r, want %r" % (got, sorted(names)))
+        if not code_changed([os.fsdecode(n) for n in [b"README.md\nsite"]], pats):
+            bad += 1
+            print("FAIL: ci-changes self-test: 'README.md\\nsite' counted as ignored")
+        if stress_pkgs(changed(base, "HEAD", cwd=d)) != ["std-os"]:
+            bad += 1
+            print("FAIL: ci-changes self-test: std/os file with a tab not seen")
+    finally:
+        subprocess.run(["rm", "-rf", d])
+    good = "on:\n  push:\n    branches: [main]\n    paths-ignore:\n" + "".join("      - '%s'\n" % p for p in pats) + \
+        "  pull_request:\n  merge_group:\n\njobs:\n"
+    if workflow_filters(good).get("push", {}).get("paths-ignore") != pats:
+        bad += 1
+        print("FAIL: ci-changes self-test: workflow_filters misread push.paths-ignore")
+    bad_wf = good.replace("  pull_request:\n", "  pull_request:\n    paths-ignore:\n      - 'README.md'\n")
+    if "paths-ignore" not in workflow_filters(bad_wf).get("pull_request", {}):
+        bad += 1
+        print("FAIL: ci-changes self-test: pull_request path filter not detected")
+    if bad:
+        sys.exit(1)
+    print("[PASS] ci-changes self-test (%d cases)" % (len(cases) + 5 + 3 + 3 + 2))
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "decide":
+        base, head, lst, i = None, "HEAD", None, 2
+        while i < len(argv):
+            if argv[i] in ("--base", "--head", "--list") and i + 1 < len(argv):
+                v = argv[i + 1]
+                if argv[i] == "--base":
+                    base = v
+                elif argv[i] == "--head":
+                    head = v
+                else:
+                    lst = v
+                i += 2
+            else:
+                sys.exit(__doc__)
+        if not base or not re.fullmatch(r"[0-9a-f]{40}", base) or not lst:
+            sys.exit("ci-changes: decide needs --base <40-hex sha> and --list <file>")
+        decide(base, head, lst)
+    elif len(argv) == 3 and argv[1] == "check-workflow":
+        check_workflow(argv[2])
+    elif len(argv) == 2 and argv[1] == "self-test":
+        self_test()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
