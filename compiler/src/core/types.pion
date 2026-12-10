@@ -20337,6 +20337,54 @@ pub struct ResolvedCallArgs {
 }
 
 ///|
+/// A trait method parameter takes no default: an omitted argument would be
+/// an expression re-evaluated at every call site, through every impl, bound
+/// and `dyn`, in another package's context (`E_TRAIT_METHOD_SIGNATURE`; a
+/// fallback is an `opt? : T` the impl unwraps, or the caller's argument).
+fn tc_check_trait_defaults(tc : TypeChecker, td : TraitDecl) -> Unit {
+  for tm in td.methods {
+    for p in tm.params {
+      match p.default_expr {
+        Some(def) =>
+          tc_err(
+            tc,
+            expr_span(def),
+            "E_TRAIT_METHOD_SIGNATURE",
+            "parameter `" + p.name + "` of trait method `" + td.name + "::" + tm.name + "` cannot have a default",
+            "no default",
+            "default value",
+            "declare `" + p.name + "? : T` and let the impl handle `None` (e.g. `unwrap_or`), or have callers pass it",
+          )
+        None => ()
+      }
+    }
+  }
+}
+
+///|
+/// A trait method's or trait impl method's receiver `self` is a plain
+/// parameter: `self~` / `self?` would make the dot-call receiver an argument
+/// of another kind (`E_TRAIT_METHOD_SIGNATURE`).
+fn tc_err_trait_receiver(tc : TypeChecker, p : Param, what : String) -> Unit {
+  tc_err(
+    tc,
+    p.span,
+    "E_TRAIT_METHOD_SIGNATURE",
+    "receiver `" + param_shape(p) + "` of " + what + " must be a plain `self` (no `~` or `?`)",
+    "self",
+    param_shape(p),
+    "write `self : Self` (an optional argument is a later `p? : T`)",
+  )
+}
+
+///|
+/// `into name~` / `name?`: how a parameter is declared.
+fn param_shape(p : Param) -> String {
+  let lbl = if p.label_kind == 1 { "~" } else if p.label_kind == 2 { "?" } else { "" }
+  (if p.is_into { "into " } else { "" }) + p.name + lbl
+}
+
+///|
 fn fn_params_flags(params : Array[Param]) -> (Int, Bool) {
   let mut last_named_or_def = -1
   let mut has_def = false
@@ -24586,10 +24634,13 @@ fn check_method_call(
   // Builtin methods on standard types
   match recv_ty {
     TError => {
-      let mut i = 0
-      while i < args.length() {
-        let _ = check_expr(tc, env, args[i], None)
-        i = i + 1
+      // The receiver's error was reported: check what the arguments carry,
+      // not their call form (`name=`, `mut`), which only a callee can judge.
+      for a in args {
+        let _ = match a {
+          ENamedArg(_, _, x, _) | EMutArg(x, _) => check_expr(tc, env, x, None)
+          x => check_expr(tc, env, x, None)
+        }
       }
       if tc.record_types {
         qt_record_call(tc, env, sp, "EMethodCall", "", "unresolved", [], [], TError)
@@ -27689,55 +27740,7 @@ fn check_method_call(
                   canon_trait_name(tc, tname) + "::" + method_name,
                 )
               }
-              let want_args = if tm.param_tys.length() > 0 {
-                tm.param_tys.length() - 1
-              } else {
-                0
-              }
-              if args.length() != want_args {
-                tc_err(
-                  tc,
-                  sp,
-                  "E_TYPE_MISMATCH",
-                  "trait method `dyn " +
-                  tname +
-                  "::" +
-                  method_name +
-                  "` expects " +
-                  want_args.to_string() +
-                  " argument(s), found " +
-                  args.length().to_string(),
-                  want_args.to_string() + " args",
-                  args.length().to_string() + " args",
-                  "pass " + want_args.to_string() + " argument(s)",
-                )
-              }
-              let mut ai = 0
-              while ai < args.length() {
-                let p_idx = ai + 1
-                let exp_p : Option[Ty] = if p_idx < tm.param_tys.length() {
-                  Some(tm.param_tys[p_idx])
-                } else {
-                  None
-                }
-                let aty = check_expr(tc, env, args[ai], exp_p)
-                if p_idx < tm.param_tys.length() && !ty_compat(tm.param_tys[p_idx], aty) {
-                  tc_err(
-                    tc,
-                    expr_span(args[ai]),
-                    "E_TYPE_MISMATCH",
-                    "argument type mismatch in `dyn " +
-                    tname +
-                    "::" +
-                    method_name +
-                    "`",
-                    ty_to_string(tm.param_tys[p_idx]),
-                    ty_to_string(aty),
-                    "pass a value of type `" + ty_to_string(tm.param_tys[p_idx]) + "`",
-                  )
-                }
-                ai = ai + 1
-              }
+              check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm.param_tys, 1, args, "dyn " + tname + "::" + method_name, sp)
               match tm.ret_ty {
                 TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
                 _ => ()
@@ -27772,47 +27775,13 @@ fn check_method_call(
                   let tm = tinfo.methods[mi]
                   // A static method (`T::m(...)`) is not a candidate for `t.m(...)`.
                   if tm.name == method_name && trait_method_has_recv(tinfo, mi) {
-                    let tm_params = if mi < tinfo.decl.methods.length() {
-                      tinfo.decl.methods[mi].params
-                    } else {
-                      []
+                    let tm_ptys : Array[Ty] = []
+                    let mut pi = 0
+                    while pi < tm.param_tys.length() {
+                      tm_ptys.push(subst_ty(tm.param_tys[pi], self_subst))
+                      pi = pi + 1
                     }
-                    let mut ai = 0
-                    while ai < args.length() {
-                      let p_idx = ai + 1
-                      let exp_p : Option[Ty] = if p_idx < tm.param_tys.length() {
-                        Some(subst_ty(tm.param_tys[p_idx], self_subst))
-                      } else {
-                        None
-                      }
-                      let aty = check_call_arg(
-                        tc,
-                        env,
-                        param_at(tm_params, p_idx),
-                        args[ai],
-                        exp_p,
-                        bound_traits[bi] + "::" + method_name,
-                      )
-                      if p_idx < tm.param_tys.length() {
-                        let pty = subst_ty(tm.param_tys[p_idx], self_subst)
-                        if !ty_compat(pty, aty) {
-                          tc_err(
-                            tc,
-                            expr_span(args[ai]),
-                            "E_TYPE_MISMATCH",
-                            "argument type mismatch in trait method `" +
-                            bound_traits[bi] +
-                            "::" +
-                            method_name +
-                            "`",
-                            ty_to_string(pty),
-                            ty_to_string(aty),
-                            "pass a value of type `" + ty_to_string(pty) + "`",
-                          )
-                        }
-                      }
-                      ai = ai + 1
-                    }
+                    check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, tm_ptys, 1, args, bound_traits[bi] + "::" + method_name, sp)
                     let c_bound_tr = canon_trait_name(tc, bound_traits[bi])
                     let sp_base = span_idx_intern_base(tc.span_idx, sp)
                     tc.resolved_trait_methods.set(sp_base, c_bound_tr)
@@ -27864,44 +27833,10 @@ fn check_method_call(
   }
   match find_impl_method(tc, recv_ty, method_name) {
     Some(minfo) => {
-      let itarget = find_impl_trait_name(tc, recv_ty, method_name) +
-        "::" +
-        ty_base_name(recv_ty) +
-        "::" +
-        method_name
-      let mut i = 0
-      while i < args.length() {
-        let p_idx = i + 1
-        let exp_p : Option[Ty] = if p_idx < minfo.param_tys.length() {
-          Some(minfo.param_tys[p_idx])
-        } else {
-          None
-        }
-        let aty = check_call_arg(
-          tc,
-          env,
-          param_at(minfo.decl.params, p_idx),
-          args[i],
-          exp_p,
-          itarget,
-        )
-        if p_idx < minfo.param_tys.length() &&
-          (
-            !ty_compat(minfo.param_tys[p_idx], aty) ||
-            (param_is_mut_at(minfo.decl.params, p_idx) && !ty_compat(aty, minfo.param_tys[p_idx]))
-          ) {
-          tc_err(
-            tc,
-            expr_span(args[i]),
-            "E_TYPE_MISMATCH",
-            "argument type mismatch in trait method `" + method_name + "`",
-            ty_to_string(minfo.param_tys[p_idx]),
-            ty_to_string(aty),
-            "pass a value of type `" + ty_to_string(minfo.param_tys[p_idx]) + "`",
-          )
-        }
-        i = i + 1
-      }
+      let itrait = find_impl_trait_name(tc, recv_ty, method_name)
+      let itarget = itrait + "::" + ty_base_name(recv_ty) + "::" + method_name
+      let tparams = tc_trait_method_params(tc, itrait, method_name, minfo.decl.params)
+      check_trait_call_args(tc, env, tparams, minfo.param_tys, 1, args, itarget, sp)
       rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, ty_base_name(recv_ty) + "::" + method_name)
       if fn_statically_diverges(minfo) {
         tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
@@ -33111,7 +33046,7 @@ fn check_call_expr(
         }
         None => ()
       }
-      match check_impl_static_call(tc, env, qual, mem, args, expected, qsp, sp) {
+      match check_impl_static_call(tc, env, qual, mem, args, qsp, sp) {
         Some(t) => return t
         None => ()
       }
@@ -36700,7 +36635,22 @@ fn check_package_with_imports_mapped_plan_qt(
               if pi == 0 && tm.params[pi].name == "self" && (tm.params[pi].ty is TyMissing(_)) {
                 ptys.push(TParam("Self"))
               } else {
-                ptys.push(resolve_type_expr(tc, tm.params[pi].ty, self_tp))
+                let raw_p = resolve_type_expr(tc, tm.params[pi].ty, self_tp)
+                ptys.push(if tm.params[pi].label_kind == 2 { TOption(raw_p) } else { raw_p })
+              }
+              if tm.params[pi].is_into {
+                tc_err(
+                  tc,
+                  tm.params[pi].span,
+                  "E_TRAIT_METHOD_SIGNATURE",
+                  "parameter `" + tm.params[pi].name + "` of trait method `" + td.name + "::" + tm.name + "` cannot be `into`",
+                  "plain, labeled or optional parameter",
+                  "into " + tm.params[pi].name,
+                  "remove `into` and convert at the call site",
+                )
+              }
+              if pi == 0 && tm.params[pi].name == "self" && tm.params[pi].label_kind != 0 {
+                tc_err_trait_receiver(tc, tm.params[pi], "trait method `" + td.name + "::" + tm.name + "`")
               }
               pi = pi + 1
             }
@@ -37290,11 +37240,30 @@ fn check_package_with_imports_mapped_plan_qt(
             let ptys : Array[Ty] = []
             let mut pi = 0
             while pi < md.params.length() {
-              if pi == 0 && md.params[pi].name == "self" && (md.params[pi].ty is TyMissing(_)) {
+              let mp = md.params[pi]
+              if pi == 0 && mp.name == "self" && (mp.ty is TyMissing(_)) {
                 ptys.push(target_ty)
               } else {
-                let raw_p = resolve_type_expr(tc, md.params[pi].ty, self_tp)
-                ptys.push(subst_ty(raw_p, self_subst))
+                let raw_p = subst_ty(resolve_type_expr(tc, mp.ty, self_tp), self_subst)
+                ptys.push(if mp.label_kind == 2 { TOption(raw_p) } else { raw_p })
+              }
+              // No method of an `impl Trait for T` block takes a default (one
+              // the trait does not declare included), and its receiver is plain.
+              match mp.default_expr {
+                Some(def) =>
+                  tc_err(
+                    tc,
+                    expr_span(def),
+                    "E_TRAIT_METHOD_SIGNATURE",
+                    "parameter `" + mp.name + "` of `" + md.name + "` in `impl " + id.trait_name + " for " + id.target_type + "` cannot have a default",
+                    "no default",
+                    "default value",
+                    "declare `" + mp.name + "? : T` and handle `None`, or have callers pass it",
+                  )
+                None => ()
+              }
+              if pi == 0 && mp.name == "self" && mp.label_kind != 0 {
+                tc_err_trait_receiver(tc, mp, "`" + md.name + "` in `impl " + id.trait_name + " for " + id.target_type + "`")
               }
               pi = pi + 1
             }
@@ -37402,6 +37371,18 @@ fn check_package_with_imports_mapped_plan_qt(
                           if tm_decl_params[mq].is_mut { "mut parameter" } else { "plain parameter" },
                           if impl_fi.decl.params[mq].is_mut { "mut parameter" } else { "plain parameter" },
                           "make the `mut` markers of `" + tm.name + "` match the trait declaration",
+                        )
+                      }
+                      let (ip, tp) = (impl_fi.decl.params[mq], tm_decl_params[mq])
+                      if ip.label_kind != tp.label_kind || ip.is_into != tp.is_into || (tp.label_kind != 0 && ip.name != tp.name) {
+                        tc_err(
+                          tc,
+                          ip.span,
+                          "E_TRAIT_METHOD_SIGNATURE",
+                          "parameter `" + ip.name + "` of `" + tm.name + "` in `impl " + id.trait_name + " for " + id.target_type + "` must be declared as `" + param_shape(tp) + "` like the trait (a labeled or optional parameter keeps the trait's name, label and `?`: named arguments bind by the trait's names)",
+                          param_shape(tp),
+                          param_shape(ip),
+                          "write `" + param_shape(tp) + " : ...`",
                         )
                       }
                       mq = mq + 1
@@ -38187,6 +38168,7 @@ fn check_package_with_imports_mapped_plan_qt(
           tc_end_decl_mg(tc, fi, di, 0)
           env_release(tc, env)
         }
+        DTrait(td) => tc_check_trait_defaults(tc, td)
         _ => ()
       }
       di = di + 1
@@ -38834,6 +38816,109 @@ fn tc_err_static_self_method(tc : TypeChecker, sp : Span, qual : String, trait_n
 }
 
 ///|
+/// The declared parameters of method `mem` of trait `tname` (the single
+/// source of labels and defaults for every impl), `fallback` when unknown.
+fn tc_trait_method_params(tc : TypeChecker, tname : String, mem : String, fallback : Array[Param]) -> Array[Param] {
+  match lookup_trait_allow_private(tc, canon_trait_name(tc, tname)) {
+    Some(ti) => {
+      let mi = trait_method_index(ti, mem)
+      if mi >= 0 && mi < ti.decl.methods.length() { ti.decl.methods[mi].params } else { fallback }
+    }
+    None => fallback
+  }
+}
+
+///|
+/// Checks the arguments `args` of a trait method call against the trait's
+/// declared parameters from `offset` (1 after a receiver), whatever the
+/// receiver (impl, bound, `dyn`): named / punned arguments, defaults and
+/// `opt?` resolve as in a function call, and a call writing every parameter
+/// positionally passes them in order (labels included). `ptys` are the
+/// parameter types with `Self` substituted. Records the slot order (an
+/// omitted parameter is an `opt?`, lowered to `None` of its type).
+fn check_trait_call_args(
+  tc : TypeChecker,
+  env : Env,
+  params : Array[Param],
+  ptys : Array[Ty],
+  offset : Int,
+  args : Array[Expr],
+  name : String,
+  sp : Span,
+) -> Unit {
+  let n = if params.length() > offset { params.length() - offset } else { 0 }
+  let mut order : Array[Int] = []
+  if !fn_need_named_resolution(false, args) && (args.length() == n || !params_need_named_resolution(params, offset, [])) {
+    if args.length() != n {
+      tc_err(
+        tc,
+        sp,
+        "E_ARITY_MISMATCH",
+        "trait method `" + name + "` expects " + n.to_string() + " argument(s), found " + args.length().to_string(),
+        n.to_string() + " args",
+        args.length().to_string() + " args",
+        "pass " + n.to_string() + " argument(s)",
+      )
+    }
+    let mut k = 0
+    while k < n {
+      order.push(if k < args.length() { k } else { -1 })
+      k = k + 1
+    }
+  } else {
+    order = resolve_call_args_impl(Some(tc), params, offset, args, name, sp).raw_idx
+  }
+  let arg_slot : Array[Int] = []
+  for _ in args {
+    arg_slot.push(-1)
+  }
+  for k, ai in order {
+    if ai >= 0 && ai < args.length() {
+      arg_slot[ai] = offset + k
+    }
+  }
+  let muts : Array[Bool] = []
+  let mut ai = 0
+  while ai < args.length() {
+    let pk = arg_slot[ai]
+    let (inner, wrap) = match args[ai] {
+      ENamedArg(_, fwd, x, _) => (x, !fwd && pk >= 0 && params[pk].label_kind == 2)
+      x => (x, false)
+    }
+    let exp : Option[Ty] = if pk >= 0 && pk < ptys.length() {
+      match ptys[pk] {
+        TOption(t) if wrap => Some(t)
+        t => Some(t)
+      }
+    } else {
+      None
+    }
+    let aty = check_call_arg(tc, env, param_at(params, pk), inner, exp, name)
+    match exp {
+      Some(pty) =>
+        if !ty_compat(pty, aty) || (param_is_mut_at(params, pk) && !ty_compat(aty, pty)) {
+          tc_err(
+            tc,
+            expr_span(inner),
+            "E_TYPE_MISMATCH",
+            "argument type mismatch in trait method `" + name + "`",
+            ty_to_string(pty),
+            ty_to_string(aty),
+            "pass a value of type `" + ty_to_string(pty) + "`",
+          )
+        }
+      None => ()
+    }
+    muts.push(param_is_mut_at(params, pk))
+    ai = ai + 1
+  }
+  if params_have_mut(params) {
+    check_mut_call_aliasing(tc, args, muts, name)
+  }
+  tc_record_arg_order(tc, env, sp, true, order, n)
+}
+
+///|
 /// `T::m(args)` where `T` is a type parameter: resolves `m` among the static
 /// (no `self`) methods of `T`'s trait bounds, substituting `Self -> T`.
 fn check_tparam_static_call(
@@ -38925,18 +39010,6 @@ fn check_tparam_static_call(
     }
   }
   let tm = tinfo.methods[mi]
-  let tm_params = if mi < tinfo.decl.methods.length() { tinfo.decl.methods[mi].params } else { [] }
-  if args.length() != tm.param_tys.length() {
-    tc_err(
-      tc,
-      sp,
-      "E_ARITY_MISMATCH",
-      "trait method `" + bound + "::" + mem + "` expects " + tm.param_tys.length().to_string() + " argument(s), found " + args.length().to_string(),
-      tm.param_tys.length().to_string() + " args",
-      args.length().to_string() + " args",
-      "pass " + tm.param_tys.length().to_string() + " argument(s)",
-    )
-  }
   let self_subst : Map[String, Ty] = Map([])
   self_subst.set("Self", TParam(tp_name))
   let ptys : Array[Ty] = []
@@ -38945,37 +39018,11 @@ fn check_tparam_static_call(
     ptys.push(subst_ty(tm.param_tys[pi], self_subst))
     pi = pi + 1
   }
-  let mut ai = 0
-  while ai < args.length() {
-    let exp_p : Option[Ty] = if ai < ptys.length() { Some(ptys[ai]) } else { None }
-    let aty = check_call_arg(tc, env, param_at(tm_params, ai), args[ai], exp_p, bound + "::" + mem)
-    if ai < ptys.length() && !ty_compat(ptys[ai], aty) {
-      tc_err(
-        tc,
-        expr_span(args[ai]),
-        "E_TYPE_MISMATCH",
-        "argument type mismatch in trait method `" + bound + "::" + mem + "`",
-        ty_to_string(ptys[ai]),
-        ty_to_string(aty),
-        "pass a value of type `" + ty_to_string(ptys[ai]) + "`",
-      )
-    }
-    ai = ai + 1
-  }
-  if params_have_mut(tm_params) {
-    let muts : Array[Bool] = []
-    let mut k = 0
-    while k < args.length() {
-      muts.push(param_is_mut_at(tm_params, k))
-      k = k + 1
-    }
-    check_mut_call_aliasing(tc, args, muts, mem)
-  }
+  check_trait_call_args(tc, env, tinfo.decl.methods[mi].params, ptys, 0, args, bound + "::" + mem, sp)
   let c_trait = canon_trait_name(tc, bound)
   let target = bound + "::" + tp_name + "::" + mem
   tc.tparam_trait_calls.set(span_idx_intern_base(tc.span_idx, sp), tp_name + "|" + c_trait + "::" + mem)
   tc_record_static_trait_call(tc, env, TParam(tp_name), c_trait, target, qsp, sp)
-  tc_record_arg_order(tc, env, sp, false, [], args.length())
   let rt = subst_ty(tm.ret_ty, self_subst)
   match rt {
     TNever => tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
@@ -39022,15 +39069,14 @@ fn tc_static_qual_ty(tc : TypeChecker, qual : String) -> Option[Ty] {
 
 ///|
 /// `Type::m(args)` where `m` is a static method of an `impl Trait for Type`
-/// (a built-in, local or imported type; generic impls infer their type
-/// parameters like any generic call). `None` when no impl of `Type` has `m`.
+/// (a built-in, local or imported type); its arguments resolve against the
+/// trait's declaration. `None` when no impl of `Type` has `m`.
 fn check_impl_static_call(
   tc : TypeChecker,
   env : Env,
   qual : String,
   mem : String,
   args : Array[Expr],
-  expected : Option[Ty],
   qsp : Span,
   sp : Span,
 ) -> Option[Ty] {
@@ -39096,14 +39142,18 @@ fn check_impl_static_call(
     }
   }
   let target = ii.trait_name + "::" + tname + "::" + mem
-  let rt = check_fn_call(tc, env, minfo, args, expected, sp, target)
+  check_trait_call_args(tc, env, tc_trait_method_params(tc, ii.trait_name, mem, minfo.decl.params), minfo.param_tys, 0, args, target, sp)
+  let rt = minfo.ret_ty
+  tc_check_verify_callee(tc, env, minfo.decl, target, sp)
+  if env.in_verify || tc.record_analyze || env.record_pir_tys {
+    tc.call_targets.set(span_idx_intern_base(tc.span_idx, sp), target)
+  }
+  if fn_statically_diverges(minfo) {
+    tc.never_calls.set(span_idx_intern_base(tc.span_idx, sp), true)
+  }
   if tc.record_types {
     // `query types` reports it like `T::m(...)`, not as a plain fn call.
-    let qk = span_key(sp) + "#ECall"
-    match tc.qt_call_infos.get(qk) {
-      Some(r) if !r.ambiguous => tc.qt_call_infos.set(qk, QtCallRec::{ ..r, kind: "trait_method" })
-      _ => ()
-    }
+    qt_record_call(tc, env, sp, "ECall", target, "trait_method", [], minfo.param_tys, rt)
   }
   rm_set(tc.resolved_method_calls, sp, RM_TAG_BARE, tname + "::" + mem)
   tc_record_static_trait_call(tc, env, self_ty, canon_trait_name(tc, ii.trait_name), target, qsp, sp)

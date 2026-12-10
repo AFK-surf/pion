@@ -13,8 +13,9 @@
 #   2. refused: every other position x the four builtins (`E_EMBED_CONTEXT`
 #      where written, with a fix-it; a dependent build fails the same way),
 #      and every declared type but the builtin's (`E_TYPE_MISMATCH`);
-#   2b. inert: trait method and closure parameter defaults, which the language
-#      neither checks nor evaluates today;
+#   2b. refused before they could run: a trait method parameter default
+#      (`E_TRAIT_METHOD_SIGNATURE` at the trait) and a closure parameter
+#      default (`E_PARSE`) holding a builtin call;
 #   3. consumers x bad inputs: every command reports the same code at the same
 #      place for a missing file, an escape, invalid UTF-8, a bad position and
 #      an embed error next to a type error (both, in order); 3a. a program
@@ -312,11 +313,10 @@ def accept_row(name):
     return "unknown row " + name
 
 # The four names used as ordinary names (a package `let`, a closure
-# parameter, a local closure called by that name), also inside the defaults
-# the language does not check (a trait method's, a closure parameter's): no
+# parameter, a local closure called by that name, a function's default): no
 # diagnostic.
 NAMES = os.path.join(root, "names")
-write(os.path.join(NAMES, "main.pion"), 'let pkg_version : String = "v"\n\npub trait Tn {\n  fn n(self : Self, s : String = pkg_version) -> String\n  fn k(self : Self, n : Int = { let g = fn(include_str : Int) -> Int { include_str }; g(1) }) -> Int\n  fn l(self : Self, n : Int = { let include_str = fn(x : Int) -> Int { x }; include_str(1) }) -> Int\n}\n\npub fn f() -> Int {\n  let g = fn(include_bytes : Int = 2, b : String = pkg_version) -> Int { include_bytes }\n  g(1, "x")\n}\n\nfn takes(s : String = pkg_version) -> String {\n  s\n}\n\npub fn main(world : World) -> Int {\n  io_println(world, takes() + f().to_string())\n  0\n}\n')
+write(os.path.join(NAMES, "main.pion"), 'let pkg_version : String = "v"\n\npub fn k() -> Int {\n  let g = fn(include_str : Int) -> Int { include_str }\n  g(1)\n}\n\npub fn l() -> Int {\n  let include_str = fn(x : Int) -> Int { x }\n  include_str(1)\n}\n\npub fn f() -> Int {\n  let g = fn(include_bytes : Int, b : String) -> Int { include_bytes }\n  g(1, "x")\n}\n\nfn takes(s : String = pkg_version) -> String {\n  s\n}\n\npub fn main(world : World) -> Int {\n  io_println(world, takes() + (f() + k() + l() - 2).to_string())\n  0\n}\n')
 ACCEPT = ["ws native dev", "ws native release", "ws run", "ws test", "ws bench", "ws emit-ssa",
           "sp native", "mu native", "mu test", "ml native", "ml run", "ml test", "ml bench", "ml pkg_version",
           "check", "lint", "check --server", "names, not calls"]
@@ -393,72 +393,44 @@ with cf.ThreadPoolExecutor(JOBS) as ex:
         errors.extend(r)
 print("embed_build_info refused: 9 positions x 4 builtins")
 
-# ---- 2b. inert: the defaults the language neither checks nor evaluates ---------------
-# A trait method's default argument and a closure parameter's default are not
-# type-checked or evaluated by the language today (an omitted trait method
-# argument arrives as a zero value; closure defaults are never applied), so a
-# builtin call there has no effect: no diagnostic, no request record, the
-# value never appears, strict stubs (which carry the default as written) type
-# check. Once the language checks trait method defaults where they are
-# written and refuses closure parameter defaults at parse time, these cells
-# become E_TRAIT_METHOD_SIGNATURE (trait rows) and E_PARSE (closure rows).
-SENTINELS = ("LIBFILE", "APPFILE", "1.0.7", "2.0.7", "SECRETDEF")
-INERT_ARG = {"String": '"given"', "ImmBytes": 'ImmBytes::from_string("given")', "Option[String]": "None"}
-def inert_source(call, ty):
-    # (The method does not read the argument: an omitted trait method
-    # argument arrives as a zero value, which crashes when read, a defect of
-    # the language's own.)
-    mc_call = "Sc::{ n: 1 }.mc()"
-    cells = [
-        ("trait default, method never called", "pub trait Tr {\n  fn m(self : Self, v : %s = @) -> Int\n}\n" % ty),
-        ("trait default, method called", "pub trait Tc {\n  fn mc(self : Self, v : %s = @) -> String\n}\n\npub struct Sc {\n  n : Int\n}\n\nimpl Tc for Sc {\n  fn mc(self : Sc, v : %s) -> String {\n    \"called\"\n  }\n}\n\npub fn p7() -> String {\n  %s\n}\n" % (ty, ty, mc_call)),
-        ("closure in a trait default", "pub trait Tn {\n  fn mn(self : Self, v : Int = { let g = fn(x : %s = @) -> Int { 1 }; 1 }) -> Int\n}\n" % ty),
-        ("closure default", "pub fn p6() -> Int {\n  let g = fn(v : %s = @) -> Int { 1 }\n  g(%s)\n}\n" % (ty, INERT_ARG[ty])),
-        ("closure in a closure default", "pub fn p8() -> Int {\n  let g = fn(v : Int = { let h = fn() -> %s { @ }; 1 }) -> Int { v }\n  g(1)\n}\n" % ty),
+# ---- 2b. refused defaults: no builtin call can sit in a default that never runs -----
+# A trait method parameter takes no default (`E_TRAIT_METHOD_SIGNATURE` at the
+# trait declaration, whether the method is called or not) and a closure
+# parameter none (`E_PARSE`, nested in another default too): a builtin call
+# written there is refused with the default itself, reads no file, records
+# no request and builds nothing.
+def refused_default_cells(call, ty):
+    return [
+        ("trait default, method never called", "E_TRAIT_METHOD_SIGNATURE", "pub trait Tr {\n  fn m(self : Self, v : %s = @) -> Int\n}\n" % ty),
+        ("trait default, method called", "E_TRAIT_METHOD_SIGNATURE", "pub trait Tc {\n  fn mc(self : Self, v : %s = @) -> String\n}\n\npub struct Sc {\n  n : Int\n}\n\nimpl Tc for Sc {\n  fn mc(self : Sc, v : %s) -> String {\n    \"called\"\n  }\n}\n\npub fn main(world : World) -> Int {\n  io_println(world, Sc::{ n: 1 }.mc())\n  0\n}\n" % (ty, ty)),
+        ("closure in a trait default", "E_PARSE", "pub trait Tn {\n  fn mn(self : Self, v : Int = { let g = fn(x : %s = @) -> Int { 1 }; 1 }) -> Int\n}\n" % ty),
+        ("closure default", "E_PARSE", "pub fn main(world : World) -> Int {\n  let g = fn(v : %s = @) -> Int { 1 }\n  io_println(world, g().to_string())\n  0\n}\n" % ty),
+        ("closure in a closure default", "E_PARSE", "pub fn main(world : World) -> Int {\n  let g = fn(v : Int = { let h = fn() -> %s { @ }; 1 }) -> Int { v }\n  io_println(world, g(1).to_string())\n  0\n}\n" % ty),
     ]
-    src = "".join(t.replace("@", call) + "\n" for _, t in cells)
-    return src + "pub fn show_all() -> String {\n  p7() + \" \" + p6().to_string() + \" \" + p8().to_string()\n}\n", [c for c, _ in cells]
-def inert_row(bn):
+def refused_default_row(bn):
     name, call, ty, jexpr, jty = [b for b in BUILTINS if b[0] == bn][0]
-    d = os.path.join(root, "inert", bn)
-    src, _ = inert_source(call, ty)
-    write(os.path.join(d, "lib", "pion.toml"), toml("il", "1.0.7"))
-    write(os.path.join(d, "lib", "src", "a.txt"), "LIBFILE")
-    write(os.path.join(d, "lib", "src", "lib.pion"), src)
-    write(os.path.join(d, "app", "pion.toml"), toml("ia", "2.0.7", 'il = { path = "../lib" }\n'))
-    write(os.path.join(d, "app", "src", "a.txt"), "APPFILE")
-    write(os.path.join(d, "app", "src", "main.pion"), 'import "il"\n\npub fn main(world : World) -> Int {\n  io_println(world, il::show_all())\n  0\n}\n')
     res = []
-    rc, o = run(["check", "--json", os.path.join(d, "lib")], os.path.join(d, "cas_c"))
-    if rc != 0 or diags(o):
-        res.append("%s: check lib gave rc %d %r" % (bn, rc, diags(o)))
-    want_p7 = "called"
-    combos = [(strict, t) for strict in (False, True) for t in [[]] + ([["--target", "wasm32"]] if have_node else [])]
-    if SAMPLE:
-        # One (strict stubs, target) combination per builtin, each at least once.
-        bi = [b[0] for b in BUILTINS].index(bn)
-        combos = [combos[bi % len(combos)]]
-    for strict, t in combos:
-        tag = ("wasm32" if t else "native") + (" strict" if strict else "")
-        cas = os.path.join(d, "cas_" + tag.replace(" ", "_"))
-        out_bin = os.path.join(d, "b_" + tag.replace(" ", "_") + (".wasm" if t else EXE))
-        rc, o = run(["build", "-D", "K=SECRETDEF"] + t + ["-o", out_bin, os.path.join(d, "app")], cas, env_extra={"PION_STRICT_STUB": "1"} if strict else None)
-        if rc != 0:
-            res.append("%s %s: dependent build: %s" % (bn, tag, o[:400]))
-            continue
-        rr, so = exe_out(out_bin)
-        if rr != 0 or so != "%s 1 1\n" % want_p7 or any(x in so for x in SENTINELS):
-            res.append("%s %s: printed %r (rc %d), want %r" % (bn, tag, so, rr, "%s 1 1\n" % want_p7))
+    for ci, (cell, code, tmpl) in enumerate(refused_default_cells(call, ty)):
+        d = os.path.join(root, "refused_default", bn, str(ci))
+        write(os.path.join(d, "pion.toml"), toml("rd", "1.0.7"))
+        write(os.path.join(d, "src", "a.txt"), "LIBFILE")
+        write(os.path.join(d, "src", "main.pion"), tmpl.replace("@", call))
+        cas = os.path.join(d, "cas")
+        rc, o = run(["check", "--json", d], cas)
+        codes = sorted(set(c for c, _, _ in diags(o)))
+        if rc == 0 or codes != [code]:
+            res.append("%s [%s]: check gave rc %d %r, want only %s" % (bn, cell, rc, diags(o), code))
+        rc, o = run(["build", "-D", "K=SECRETDEF", "-o", os.path.join(d, "b" + EXE), d], cas)
+        if rc == 0 or os.path.exists(os.path.join(d, "b" + EXE)):
+            res.append("%s [%s]: built" % (bn, cell))
         embs = [f for _, _, fs in os.walk(cas) for f in fs if f.endswith(".emb")]
         if embs:
-            res.append("%s %s: request records %r" % (bn, tag, embs))
+            res.append("%s [%s]: request records %r" % (bn, cell, embs))
     return res
 with cf.ThreadPoolExecutor(JOBS) as ex:
-    for r in ex.map(inert_row, [b[0] for b in BUILTINS]):
+    for r in ex.map(refused_default_row, [b[0] for b in BUILTINS]):
         errors.extend(r)
-INERT_COMBOS = 2 * (2 if have_node else 1)
-count("inert builds (builtin x strict stubs x target)", 4 if SAMPLE else 4 * INERT_COMBOS, 4 * INERT_COMBOS)
-print("embed_build_info inert (unchecked defaults): %d cells x 4 builtins x {check, native%s} x {strict stubs off, on}" % (len(inert_source("x", "String")[1]), ", wasm32" if have_node else ""))
+print("embed_build_info refused defaults: %d cells x 4 builtins x {check, build}" % len(refused_default_cells("x", "String")))
 # A builtin's `let` must be declared with exactly the builtin's type: every
 # other type the `let` could take (the implicit `dyn Trait` boxing, an
 # `Option` around it, a view, an `#into` target, a neighbouring type) is

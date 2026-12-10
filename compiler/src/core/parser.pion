@@ -1405,6 +1405,50 @@ fn p_parse_enum_decl(
 }
 
 ///|
+/// Closure parameters: a closure type `(T1, T2) -> R` carries no labels or
+/// defaults, so `mut`, `into`, `x~`, `x?` and `x : T = d` are `E_PARSE`;
+/// the returned parameters drop labels and defaults, so no `EClosure` ever
+/// holds a default that nothing checks or evaluates.
+fn p_closure_params(p : Parser, params : Array[Param]) -> Array[Param] {
+  let out : Array[Param] = []
+  for prm in params {
+    if prm.is_mut {
+      p_err(
+        p,
+        prm.span,
+        "closure parameter `" + prm.name + "` cannot be `mut`",
+        "plain closure parameter",
+        "mut " + prm.name,
+        "only top-level `fn`s, methods and trait methods take `mut` parameters",
+      )
+    }
+    if prm.is_into {
+      p_err(
+        p,
+        prm.span,
+        "closure parameter `" + prm.name + "` cannot be `into`",
+        "plain closure parameter",
+        "into " + prm.name,
+        "remove `into` from closure parameter `" + prm.name + "`",
+      )
+    }
+    if prm.label_kind != 0 || prm.default_expr is Some(_) {
+      let what = if prm.label_kind == 1 { prm.name + "~" } else if prm.label_kind == 2 { prm.name + "?" } else { prm.name + " = ..." }
+      p_err(
+        p,
+        prm.span,
+        "closure parameter `" + prm.name + "` cannot be labeled, optional or defaulted (a closure is called positionally with every argument)",
+        "plain closure parameter `" + prm.name + " : T`",
+        what,
+        "write `" + prm.name + " : T` and pass the argument at every call",
+      )
+    }
+    out.push(Param::{ ..prm, is_into: false, label_kind: 0, default_expr: None })
+  }
+  out
+}
+
+///|
 fn p_parse_params(p : Parser) -> Array[Param] {
   let params : Array[Param] = []
   p_expect_lparen(p)
@@ -4010,31 +4054,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
     }
     TKwFn => {
       let sp = p_advance_span(p)
-      let params = p_parse_params(p)
-      let mut cpi = 0
-      while cpi < params.length() {
-        if params[cpi].is_mut {
-          p_err(
-            p,
-            params[cpi].span,
-            "closure parameter `" + params[cpi].name + "` cannot be `mut`",
-            "plain closure parameter",
-            "mut " + params[cpi].name,
-            "only top-level `fn`s, methods and trait methods take `mut` parameters",
-          )
-        }
-        if params[cpi].is_into {
-          p_err(
-            p,
-            params[cpi].span,
-            "closure parameter `" + params[cpi].name + "` cannot be `into`",
-            "plain closure parameter",
-            "into " + params[cpi].name,
-            "remove `into` from closure parameter `" + params[cpi].name + "`",
-          )
-        }
-        cpi = cpi + 1
-      }
+      let params = p_closure_params(p, p_parse_params(p))
       let ret_ty = if p_match_kind_arrow(p) {
         p_parse_type_expr(p)
       } else {
@@ -4065,7 +4085,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
     TLParen => {
       let sp = p_peek_span(p)
       if p_looks_like_arrow_fn(p) {
-        let params = p_parse_params(p)
+        let params = p_closure_params(p, p_parse_params(p))
         let arrow_sp = p_advance_span(p) // consume '=>'
         p_err_code(
           p,
@@ -4248,7 +4268,7 @@ fn p_parse_primary_expr(p : Parser) -> Expr {
             "machine",
           ),
         )
-        let params = p_parse_params(p)
+        let params = p_closure_params(p, p_parse_params(p))
         let ret_ty = if p_match_kind_arrow(p) {
           p_parse_type_expr(p)
         } else {

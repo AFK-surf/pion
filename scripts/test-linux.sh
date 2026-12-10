@@ -980,6 +980,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/aot_script_mode/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p74a_topo_init_and_variant/run_e2e.sh" "$PIONC"
 # Mutex[MutableStruct] + unlock(v) + update(f) under OS threads (dev, release, Wasm32, ASan, TSan) + L_MUTEX_LOCK_UNBALANCED.
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/mutex_struct_update/run_e2e.sh" "$PIONC"
+# Trait method labels / `opt?` resolved against the trait on every call path, no trait method defaults (concrete, bound, dyn, static; single package + 3-package workspace, Native + Wasm32 dev / --release, ASan/LSan, strict stubs, fail-closed declarations, impls and calls, extract-lean).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_trait_method_defaults/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p107_qbe_codegen_fixes/run_e2e.sh" "$PIONC"
 # P109: native 3..8 part concat_n Int / Int64 `.to_string()` stack scratch parts (SSA + Native + Wasm32 + ASan).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p109_concat_scratch/run_e2e.sh" "$PIONC"

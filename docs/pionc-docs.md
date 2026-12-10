@@ -95,6 +95,7 @@ No `mut` fields, all fields `Send`; stored flat in arrays (no per-element alloca
   impl Show for Item { fn show(self : Item) -> String { self.id.to_string() } }
 `E_TRAIT_NOT_IMPLEMENTED` (edit adds an `impl` skeleton), `E_TRAIT_METHOD_MISSING`, `E_TRAIT_METHOD_SIGNATURE`, `E_UNKNOWN_TRAIT`. `#derive(Eq)` gives structural `==`.
 Static methods (no `self`): `trait FromArg { fn parse_arg(s : String) -> Option[Self] }`, called by path through a bound (`[T : FromArg]`) or on an impl target type; not values (wrap in a closure), not `dyn`-safe.
+Labels and `opt?` are declared in the trait (`fn fmt(self : Self, width~ : Int, pre? : String)`) and repeated by impls; every call (concrete, bound, `dyn`, static) takes named arguments and an omitted `opt?` is `None`. Trait method parameters take no defaults (`E_TRAIT_METHOD_SIGNATURE`): use `opt?` and `unwrap_or` in the impl.
 
 ### derive | json,show,serialize,deserialize,debug,#json | §3.2 | `#derive(Json)` / `#derive(Show)`
   import "json"   // json = { std = true }; `#derive(Show)` needs `import "fmt"`
@@ -267,7 +268,7 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### E_PROFILE_RT_MISSING | - | §5.9 | `libpionrt_prof.a` not found; reinstall
 ### E_TEMP_DATA_PTR | - | §4.2 | Temporary passed to `*_data_ptr`; bind it to a local
 ### E_TRAIT_METHOD_MISSING | - | §3.2 | `impl` lacks a trait method
-### E_TRAIT_METHOD_SIGNATURE | - | §3.4 | `impl` method differs from the trait (types or `mut`)
+### E_TRAIT_METHOD_SIGNATURE | - | §3.4 | `impl` method differs from the trait (types, `mut`, labels, names), or a trait or trait impl method parameter has a default or a `self~` / `self?` receiver
 ### E_UNKNOWN_TRAIT | - | §3.2 | Unknown or unimported trait
 ### E_UNKNOWN_VARIANT | - | §3.2 | Enum has no such variant
 ### E_USE_AFTER_MOVE | moved | §1 | Value used after `move`; copy it first

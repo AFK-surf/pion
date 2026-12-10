@@ -591,8 +591,6 @@ struct LB {
   mut type_subst : Map[String, Ty]
   callees : Array[String]
   mut ret_ty : Ty
-  mut scope_floor : Int
-  mut def_subst : Map[String, Ty]
   mut aborted : Bool
 }
 
@@ -622,8 +620,6 @@ fn lb_new(g : LG, tc : TypeChecker, fn_name : String, type_params : Array[String
     type_subst: Map([]),
     callees: [],
     ret_ty: TUnit,
-    scope_floor: 0,
-    def_subst: Map([]),
     aborted: false,
   }
 }
@@ -636,8 +632,7 @@ fn lb_err(b : LB, sp : Span, msg : String, found : String) -> Unit {
 
 ///|
 fn lb_ty_of(b : LB, t : Ty) -> Ty {
-  let st = if b.def_subst.length() > 0 { subst_ty(t, b.def_subst) } else { t }
-  let q0 = l_gq_ty(b.pkg, st)
+  let q0 = l_gq_ty(b.pkg, t)
   let q = if b.type_subst.length() > 0 { subst_ty(q0, b.type_subst) } else { q0 }
   lg_note_ty(b.g, q)
   q
@@ -810,7 +805,7 @@ fn lb_declare(b : LB, pion_name : String, ty : Ty) -> String {
 ///|
 fn lb_lookup(b : LB, pion_name : String) -> Option[String] {
   let mut i = b.scopes.length() - 1
-  while i >= b.scope_floor {
+  while i >= 0 {
     match b.scopes[i].get(pion_name) {
       Some(n) => return Some(n)
       None => ()
@@ -1911,8 +1906,6 @@ fn lb_lower_closure(b : LB, params : Array[Param], body : Array[Stmt], e : Expr,
     type_subst: b.type_subst,
     callees: b.callees,
     ret_ty: rty,
-    scope_floor: 0,
-    def_subst: b.def_subst,
     aborted: false,
   }
   ci = 0
@@ -2606,136 +2599,6 @@ fn lb_dict(b : LB, trait_key : String, concrete : Ty, sp : Span) -> LDict {
 }
 
 ///|
-/// Lowers the arguments of a call into `args`, collecting `mut` places.
-/// `slots` are the resolved arguments in parameter order; `wrap_some` marks
-/// optional parameters given `name=value` (wrapped into `Some`).
-fn lb_call_args(
-  b : LB,
-  slots : Array[Expr],
-  slot_tys : Array[Ty],
-  slot_mut : Array[Bool],
-  wrap_some : Array[Bool],
-  from_default : Array[Bool],
-  def_pkg : String,
-  def_subst : Map[String, Ty],
-  args : Array[LArg],
-  places : Array[LPlace],
-) -> Unit {
-  let mut i = 0
-  while i < slots.length() {
-    let a = slots[i]
-    let mut later_writes = false
-    let mut j = i + 1
-    while j < slots.length() {
-      // A `mut` argument's place is only read here (the call writes it
-      // after every argument is evaluated, and `#verify` aliasing rules keep
-      // it disjoint from the other arguments): only nested writes count.
-      let w_tc = if j < from_default.length() && from_default[j] && def_pkg.length() > 0 && def_pkg != b.pkg {
-        match lg_tc(b.g, def_pkg) {
-          Some(ftc) => ftc
-          None => b.tc
-        }
-      } else {
-        b.tc
-      }
-      let w = match slots[j] {
-        EMutArg(p, _) => l_expr_writes(w_tc, p)
-        x => l_expr_writes(w_tc, x)
-      }
-      if w {
-        later_writes = true
-        break
-      }
-      j = j + 1
-    }
-    let mut later_heap = false
-    if !later_writes && b.g.pir_mode {
-      let mut hj = i + 1
-      while hj < slots.length() {
-        let w_tc = if hj < from_default.length() && from_default[hj] && def_pkg.length() > 0 && def_pkg != b.pkg {
-          match lg_tc(b.g, def_pkg) {
-            Some(ftc) => ftc
-            None => b.tc
-          }
-        } else {
-          b.tc
-        }
-        let hw = match slots[hj] {
-          EMutArg(p, _) => l_expr_writes_heap(w_tc, p)
-          x => l_expr_writes_heap(w_tc, x)
-        }
-        if hw {
-          later_heap = true
-          break
-        }
-        hj = hj + 1
-      }
-    }
-    let inner = match a {
-      EMutArg(p, _) => p
-      _ => a
-    }
-    if slot_mut[i] {
-      match lb_place(b, inner) {
-        Some(pl0) => {
-          let pl = lb_snap_place_base(b, pl0, false)
-          let v = lb_place_read(b, pl)
-          args.push(AMut(if later_writes || (later_heap && l_lexpr_reads_mut_heap(b, v)) { lb_snapshot(b, v) } else { v }))
-          places.push(pl)
-        }
-        None => {
-          lb_err(b, expr_span(a), "`mut` argument is not a place", "expression")
-          args.push(AMut(l_unit()))
-        }
-      }
-    } else {
-      let implicit_none = match inner {
-        EIdent("None", _) =>
-          match lb_lookup(b, "None") {
-            Some(_) => false
-            None => true
-          }
-        _ => false
-      }
-      let is_def = i < from_default.length() && from_default[i]
-      let v0 = if implicit_none {
-        LCtor("Option", "None", [], slot_tys[i])
-      } else if is_def {
-        lb_push_scope(b)
-        let saved_floor = b.scope_floor
-        let saved_pkg = b.pkg
-        let saved_tc = b.tc
-        let saved_subst = b.def_subst
-        b.scope_floor = b.scopes.length() - 1
-        if def_pkg.length() > 0 && def_pkg != b.pkg {
-          b.pkg = def_pkg
-          match lg_tc(b.g, def_pkg) {
-            Some(ftc) => b.tc = ftc
-            None => ()
-          }
-        }
-        b.def_subst = def_subst
-        let r = lb_expr(b, inner)
-        b.def_subst = saved_subst
-        b.tc = saved_tc
-        b.pkg = saved_pkg
-        b.scope_floor = saved_floor
-        lb_pop_scope(b)
-        r
-      } else {
-        lb_expr(b, inner)
-      }
-      let v1 = lb_refine_empty_init(
-        if wrap_some[i] { LCtor("Option", "Some", [v0], slot_tys[i]) } else { v0 },
-        slot_tys[i],
-      )
-      args.push(AVal(if later_writes || (later_heap && l_lexpr_reads_mut_heap(b, v1)) { lb_snapshot(b, v1) } else { v1 }))
-    }
-    i = i + 1
-  }
-}
-
-///|
 /// Emits a monadic call with `mut` write-backs; returns its value.
 fn lb_emit_call(
   b : LB,
@@ -2984,7 +2847,8 @@ fn lb_snap_for_args(
 /// A call of a user function / method (`finfo` as seen from `fpkg`).
 /// Evaluates arguments in source-written order (SPEC §3.4/§3.5), applies
 /// `#into` conversions by written argument index before `Some(...)` wrapping,
-/// and packs `args` / `places` in parameter order.
+/// and packs `args` / `places` in parameter order. A dictionary / `dyn` call
+/// passes its callee as `via` (for `key`) and its `Self` type.
 fn lb_call_user(
   b : LB,
   key : String,
@@ -2995,9 +2859,13 @@ fn lb_call_user(
   recv_mut : Bool,
   sp : Span,
   ret_ty : Ty,
+  via? : LCallee,
+  self_ty? : Ty,
 ) -> LExpr {
-  lg_enqueue(b.g, key)
-  l_push_unique(b.callees, key)
+  if via is None {
+    lg_enqueue(b.g, key)
+    l_push_unique(b.callees, key)
+  }
   let pir = b.g.pir_mode
   let tparams = finfo.decl.type_params
   let targs : Array[Ty] = []
@@ -3020,6 +2888,10 @@ fn lb_call_user(
         i = i + 1
       }
     }
+    None => ()
+  }
+  match self_ty {
+    Some(st) => subst.set("Self", st)
     None => ()
   }
   let params = finfo.decl.params
@@ -3346,7 +3218,7 @@ fn lb_call_user(
   }
   let dicts = lb_collect_call_dicts(b, fpkg, finfo, subst, sp)
   let eff_ret = if pir && (match ret_ty { TError => true; _ => false }) { subst_ty(l_gq_ty(fpkg, finfo.ret_ty), subst) } else { ret_ty }
-  lb_emit_call(b, eff_ret, CItem(key, targs, dicts), args, places)
+  lb_emit_call(b, eff_ret, match via { Some(c) => c; None => CItem(key, targs, dicts) }, args, places)
 }
 
 ///|
@@ -4423,70 +4295,11 @@ fn lb_method(b : LB, e : Expr) -> LExpr {
   match raw_rt {
     TDynTrait(tname) if b.g.pir_mode => {
       let gt = l_gq(b.pkg, tname)
-      let ov = lb_expr(b, obj)
-      let ov2 = lb_snap_for_exprs(b, ov, raw_args, 0)
-      let vs = lb_exprs(b, raw_args)
-      let tm_ptys : Array[Ty] = match lookup_trait_canonical(b.tc, tname) {
-        Some(ti) => {
-          let mut found : Array[Ty] = []
-          let mut ti_i = 0
-          while ti_i < ti.methods.length() {
-            if ti.methods[ti_i].name == m { found = ti.methods[ti_i].param_tys; break }
-            ti_i = ti_i + 1
-          }
-          found
-        }
-        None => []
-      }
-      let all : Array[LArg] = [AVal(ov2)]
-      let mut ai = 0
-      while ai < vs.length() {
-        let av = if ai + 1 < tm_ptys.length() { lb_refine_empty_init(vs[ai], lb_ty_of(b, tm_ptys[ai + 1])) } else { vs[ai] }
-        all.push(AVal(av))
-        ai = ai + 1
-      }
-      if l_wants_value(ty) {
-        let n = lb_temp(b, ty)
-        lb_emit(b, LSCall(n, ty, CBuiltin("Pion.Dyn.call:" + gt + "|" + m), all, [], false, sp))
-        return LVar(n, ty)
-      }
-      lb_emit(b, LSCall("", TUnit, CBuiltin("Pion.Dyn.call:" + gt + "|" + m), all, [], false, sp))
-      return l_unit()
+      return lb_trait_dispatch(b, gt, m, raw_rt, CBuiltin("Pion.Dyn.call:" + gt + "|" + m), raw_args, Some(obj), false, sp, ty)
     }
     TParam(tp) =>
       match lb_bound_trait_for(b, tp, m) {
-        Some((tk, ti)) => {
-          let mut mi = 0
-          while mi < ti.methods.length() {
-            if ti.methods[mi].name == m {
-              break
-            }
-            mi = mi + 1
-          }
-          let tm = ti.methods[mi]
-          let tdecl = ti.decl.methods[mi]
-          let qp = split_qual_name(tk)
-          let self_sub : Map[String, Ty] = Map([])
-          self_sub.set("Self", TParam(tp))
-          let slots : Array[Expr] = [obj]
-          let tys : Array[Ty] = [TParam(tp)]
-          let muts : Array[Bool] = [recv_mut]
-          let wraps : Array[Bool] = [false]
-          let mut k = 1
-          while k < tdecl.params.length() {
-            if k - 1 < raw_args.length() {
-              slots.push(raw_args[k - 1])
-            }
-            tys.push(subst_ty(l_gq_ty(qp.prefix, tm.param_tys[k]), self_sub))
-            muts.push(tdecl.params[k].is_mut)
-            wraps.push(false)
-            k = k + 1
-          }
-          let args : Array[LArg] = []
-          let places : Array[LPlace] = []
-          lb_call_args(b, slots, tys, muts, wraps, [], "", Map([]), args, places)
-          return lb_emit_call(b, ty, CDictMethod(LDParam(tp, tk), m), args, places)
-        }
+        Some((tk, _)) => return lb_trait_dispatch(b, tk, m, raw_rt, CDictMethod(LDParam(tp, tk), m), raw_args, Some(obj), recv_mut, sp, ty)
         None => {
           lb_err(b, sp, "no trait bound of `" + tp + "` declares `" + m + "`", tp)
           return l_unit()
