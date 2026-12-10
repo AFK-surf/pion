@@ -27,7 +27,6 @@ import "http"
 import "tls"
 import "net"
 import "dial"
-import "os"
 import "fs"
 import "ioerr"
 
@@ -1251,9 +1250,15 @@ fn validate(req : Request) -> Result[Unit, FetchError] {
 /// `http` (refused before any connection without `allow_http`).
 fn open_route(w : World, req : Request, u : Url, d : Deadline) -> Result[Route, FetchError] {
   if u.scheme == "https" {
-    // The host std/tls would refuse (an ambiguous numeric name such as
-    // `127.1`, a zone id, ...) is an invalid URL, refused before connecting.
-    lift(tls::tls_check_host(u.host), ErrorKind::InvalidUrl)?
+    // std/tls's checks before any DNS or TCP: a host it would refuse (an
+    // ambiguous numeric name such as `127.1`, a zone id, ...) is an invalid
+    // URL; a TLS backend that cannot work (OpenSSL missing, ...) is `Tls`.
+    match tls::tls_preflight(u.host, tls::TlsConfig::{ ..req.tls, alpn: [] }) {
+      Ok(_) => ()
+      Err(tls::TlsPreflightError::Host(m)) => return Err(ferr(ErrorKind::InvalidUrl, m))
+      Err(tls::TlsPreflightError::Config(m)) => return Err(ferr(ErrorKind::InvalidRequest, m))
+      Err(tls::TlsPreflightError::Unavailable(m)) => return Err(ferr(ErrorKind::Tls, m))
+    }
   } else if req.plain is None {
     return Err(
       ferr(
@@ -1407,50 +1412,19 @@ pub fn send_stream(
   })
 }
 
-/// Numbers the temporary files of this process's downloads.
-let DOWNLOAD_SEQ : AtomicInt = AtomicInt::new(0)
-
-/// The download file: one `std/fs` handle, each piece written as it arrives
-/// (at most 64 KiB, the read size), so memory stays bounded by one read.
-struct FileSink {
-  path : String
-  mut file : Option[fs::File]
-}
-
-fn file_write(w : World, f : FileSink, chunk : String) -> Result[Unit, FetchError] {
-  match f.file {
-    Some(h) =>
-    match fs::write_str(w, h, chunk) {
-      Ok(_) => Ok(())
-      Err(e) => Err(ferr_io(ErrorKind::Io, "write " + f.path + ": " + e.message, e))
-    }
-    None => Err(ferr(ErrorKind::Io, "write " + f.path + ": download file is not open"))
-  }
-}
-
-/// Closes the download file (a close error, e.g. a late ENOSPC on some
-/// filesystems, fails the download like a write error).
-fn file_close(w : World, f : FileSink) -> Result[Unit, FetchError] {
-  match f.file {
-    Some(h) => {
-      f.file = None
-      match fs::close(w, h) {
-        Ok(_) => Ok(())
-        Err(e) => Err(ferr_io(ErrorKind::Io, "close " + f.path + ": " + e.message, e))
-      }
-    }
-    None => Ok(())
-  }
-}
-
-/// Downloads the body of a 2xx final response to `path` with bounded memory.
-/// Only once the request is valid and a 2xx head arrived is the temporary
-/// file `<path>.fetch-<pid>-<n>.part` (process id plus a per-process sequence
-/// number) created in the same directory; it is renamed over `path` after the
-/// whole body arrived, and any error removes it and leaves `path` untouched.
+/// Downloads the body of a 2xx final response to `path` with bounded memory,
+/// through `std/fs`'s atomic replacement (`fs::atomic_create` /
+/// `atomic_commit` / `atomic_abort`, the standard library's one
+/// write-then-rename path). Only once the request is valid and a 2xx head
+/// arrived is the temporary created, exclusively, in the same directory
+/// (`.<name>.tmp-<16 hex digits>`, `fs::is_atomic_temp`); each piece is
+/// written as it arrives; after the whole body it is flushed to the device
+/// and renamed over `path` (keeping an existing `path`'s permission bits, a
+/// new file `0o666` under the umask). Any error removes it and leaves `path`
+/// untouched; a failure of the file is `Io` with the `std/fs` `cause`.
 /// `on_progress(received, total)` runs after every piece (`total` is `-1`
-/// without `Content-Length`). For a non-2xx final status nothing is created and
-/// the (capped) body is returned in `Response.body`.
+/// without `Content-Length`). For a non-2xx final status nothing is created
+/// and the (capped) body is returned in `Response.body`.
 pub fn download(
   w : World,
   req : Request,
@@ -1460,42 +1434,37 @@ pub fn download(
   if path.length() == 0 {
     return Err(ferr(ErrorKind::InvalidRequest, "empty download path"))
   }
-  let tmp = path + ".fetch-" + os::pid(w).to_string() + "-" + DOWNLOAD_SEQ.fetch_add(1).to_string() + ".part"
   let limit = req.max_body_bytes
-  let resp = perform(w, req, fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
+  perform(w, req, fn(status : Int, total : Int64) -> Result[Sink, FetchError] {
     if status < 200 || status > 299 {
       return memory_sink(limit, total)
     }
     // Only now (valid request, 2xx head) does the target directory get touched.
-    let f = FileSink::{ path: tmp, file: None }
-    match fs::create(w, tmp) {
-      Ok(h) => f.file = Some(h)
-      Err(e) => return Err(ferr_io(ErrorKind::Io, "create " + tmp + ": " + e.message, e))
+    let af = match fs::atomic_create(w, path) {
+      Ok(af) => af
+      Err(e) => return Err(ferr_io(ErrorKind::Io, "create " + path + ": " + e.message, e))
     }
     Ok(Sink::{
       put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
-        file_write(w, f, data)?
+        match fs::write_str(w, af.file, data) {
+          Ok(_) => ()
+          Err(e) => return Err(ferr_io(ErrorKind::Io, "write " + af.temp_path + ": " + e.message, e))
+        }
         on_progress(received, t)
         Ok(())
       },
-      finish: fn() -> Result[Unit, FetchError] { file_close(w, f) },
+      finish: fn() -> Result[Unit, FetchError] {
+        match fs::atomic_commit(w, af) {
+          Ok(_) => Ok(())
+          Err(e) => Err(ferr_io(ErrorKind::Io, "replace " + path + ": " + e.message, e))
+        }
+      },
       fail: fn() -> Unit {
-        let _ = file_close(w, f)
-        let _ = fs::remove_file(w, tmp)
+        let _ = fs::atomic_abort(w, af)
       },
       body: fn() -> Bytes { Bytes::new(0) },
     })
-  })?
-  if resp.status >= 200 && resp.status <= 299 {
-    match fs::rename(w, tmp, path) {
-      Ok(_) => ()
-      Err(e) => {
-        let _ = fs::remove_file(w, tmp)
-        return Err(ferr_io(ErrorKind::Io, "rename " + tmp + " to " + path + ": " + e.message, e))
-      }
-    }
-  }
-  Ok(resp)
+  })
 }
 
 /// `GET url` with everything on: plain `http://`, up to

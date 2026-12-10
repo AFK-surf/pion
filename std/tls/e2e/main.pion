@@ -868,6 +868,77 @@ fn bad_hosts(world : World) -> Result[Unit, String] {
   Ok(())
 }
 
+/// A wrap whose handshake cannot even be sent: the peer never reads, the
+/// socket's send buffer is already full. The handshake deadline must still
+/// end the call (macOS: the relay thread's sends wait together with its stop
+/// request), the fd stays the caller's, nothing leaks.
+fn full_send_buffer_once(world : World, fds0 : Int) -> Result[Int, String] {
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, l)
+  let c = tcp_connect(world, "127.0.0.1", port)
+  if l < 0 || c < 0 {
+    return Err("listen / connect failed")
+  }
+  let pb = StringBuilder()
+  let mut k = 0
+  while k < 65536 {
+    pb.write_string("x")
+    k = k + 1
+  }
+  let piece = pb.to_string()
+  let _ = tcp_set_nonblock(world, c, true)
+  let mut filled = 0
+  while filled < 1024 {
+    if tcp_write_nb(world, c, piece, 0) < 0 {
+      break
+    }
+    filled = filled + 1
+  }
+  // Then byte by byte, so not even a small ClientHello fits.
+  let mut bytes = 0
+  while bytes < 1048576 {
+    if tcp_write_nb(world, c, "x", 0) < 0 {
+      break
+    }
+    bytes = bytes + 1
+  }
+  let _ = tcp_set_nonblock(world, c, false)
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 500 }
+  let t0 = clock_monotonic_us()
+  let r = tls::tls_wrap_fd_with(world, c, "localhost", port, cfg)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  match r {
+    Ok(conn) => {
+      tls::tls_close(world, conn)
+      return Err("handshake succeeded against a peer that never reads")
+    }
+    Err(e) => {
+      if !e.contains("timed out") {
+        return Err("not a timeout: " + e)
+      }
+    }
+  }
+  if ms >= 3000L {
+    return Err("the wrap took " + ms.to_string() + " ms for a 500 ms handshake deadline")
+  }
+  tcp_close(world, c)
+  tcp_close(world, l)
+  let fds1 = fs_list_dir(world, "/dev/fd").length()
+  if fds0 >= 0 && fds1 != fds0 {
+    return Err("descriptors " + fds0.to_string() + " -> " + fds1.to_string())
+  }
+  io_println(world, "full send buffer: wrap timed out in " + ms.to_string() + " ms (" + filled.to_string() + " x 64 KiB queued), fd still the caller's")
+  Ok(fds1)
+}
+
+/// Twice: the first run also brings up the TLS backend (which may keep
+/// descriptors of its own); the second must leave the count unchanged.
+fn full_send_buffer(world : World) -> Result[Unit, String] {
+  let fds = full_send_buffer_once(world, -1)?
+  let _ = full_send_buffer_once(world, fds)?
+  Ok(())
+}
+
 /// A refused port: outside Apple the connect is std/dial's, and so is the
 /// error text. Its own mode, run once: Windows retries a refused connect ~2 s.
 fn refused(world : World) -> Result[Unit, String] {
@@ -886,6 +957,8 @@ fn refused(world : World) -> Result[Unit, String] {
   }
 }
 
+extern "C" fn c_tls_test_fail_load(sym : Ptr) -> Int = "pion_tls_test_fail_load"
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
   if args.length() == 2 && args[1] == "badhosts" {
@@ -893,6 +966,15 @@ pub fn main(world : World) -> Int {
       Ok(_) => return 0
       Err(e) => {
         io_eprintln(world, "tls badhosts FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "fullbuf" {
+    match full_send_buffer(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls fullbuf FAILED: " + e)
         return 1
       }
     }
@@ -907,6 +989,10 @@ pub fn main(world : World) -> Int {
     }
   }
   if args.length() == 3 && args[1] == "loadfail" {
+    if c_tls_test_fail_load(args[2].as_cstr()) != 0 {
+      io_eprintln(world, "tls loadfail FAILED: the hook was not armed (not macOS, or TLS already used)")
+      return 1
+    }
     match load_failure(world, args[2]) {
       Ok(_) => {
         io_println(world, "tls loadfail ok")

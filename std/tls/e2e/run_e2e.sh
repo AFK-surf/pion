@@ -414,6 +414,10 @@ if pub != table:
 PYEOF
 "$TMP/tls_e2e" badhosts || { echo "FAIL: std/tls bad host names" >&2; exit 1; }
 
+# A handshake that cannot be sent (peer never reads, send buffer full) still
+# ends at its deadline and leaves the fd to the caller.
+"$TMP/tls_e2e" fullbuf || { echo "FAIL: std/tls wrap with a full send buffer" >&2; exit 1; }
+
 # A refused port, once: the connect (std/dial outside Apple) and its error text.
 "$TMP/tls_e2e" refused || { echo "FAIL: std/tls refused connect" >&2; exit 1; }
 
@@ -426,13 +430,13 @@ if [ "$(uname -s)" = Darwin ]; then
     cat "$TMP/deps.txt" >&2
     exit 1
   }
-  for SYM in nw_connection_create kSecAttrKeyType CFRelease; do
-    PION_TLS_TEST_MACOS_LOAD_FAIL=$SYM "$TMP/tls_e2e" loadfail $SYM || {
+  for SYM in nw_connection_create kSecAttrKeyType CFRelease _nw_parameters_configure_protocol_default_configuration; do
+    "$TMP/tls_e2e" loadfail $SYM || {
       echo "FAIL: std/tls macOS load failure ($SYM)" >&2
       exit 1
     }
   done
-  echo "std/tls macOS: only libSystem linked; framework load failure handled (3 symbols)"
+  echo "std/tls macOS: only libSystem linked; framework load failure handled (4 symbols: a function, a data constant, a CoreFoundation function, a global block)"
 fi
 
 # iOS (`[link.ios]`): the same client links for the iOS device and the iOS Simulator, each binary stamped with its

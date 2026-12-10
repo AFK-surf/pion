@@ -73,6 +73,8 @@ extern "C" fn c_tls_wrap_fd_ex(
 
 extern "C" fn c_tls_native_connect() -> Int = "pion_tls_native_connect"
 
+extern "C" fn c_tls_client_ready(verify_cert : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_tls_client_ready"
+
 extern "C" fn c_tls_protocol(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_protocol"
 extern "C" fn c_tls_cipher(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_cipher"
 extern "C" fn c_tls_alpn(h : Ptr, buf : Ptr, cap : Int) -> Int = "pion_tls_alpn"
@@ -536,13 +538,84 @@ fn check_host(host : String, allow_empty : Bool) -> Result[Unit, String] {
   Ok(())
 }
 
-/// The host check `tls_connect*` and `tls_wrap_fd` (with verification) apply
-/// before any connection or handshake, for a caller that wants to refuse a
-/// host before it connects the socket itself (`std/fetch` does, so a host the
-/// TLS layer would refuse never costs a TCP connect). `Err` carries the same
-/// message the connect would give.
+/// The host check alone (see `check_host`), as `tls_preflight` applies it for
+/// a connection.
 pub fn tls_check_host(host : String) -> Result[Unit, String] {
   check_host(host, false)
+}
+
+/// Why a TLS client connection cannot start, found before any DNS, socket or
+/// fd operation (`tls_preflight`).
+pub enum TlsPreflightError {
+  /// The peer host name is refused (`tls_check_host`'s rules).
+  Host(String)
+  /// The configuration is invalid (`alpn`).
+  Config(String)
+  /// The TLS backend cannot make a client connection now: OpenSSL could not be
+  /// loaded (Linux), the macOS frameworks could not be opened, the JVM is not
+  /// registered or `verify_cert = false` was asked for (Android).
+  Unavailable(String)
+}
+
+/// The text of the error (what every connecting entry point returns).
+pub fn TlsPreflightError::message(self : TlsPreflightError) -> String {
+  match self {
+    TlsPreflightError::Host(m) => m
+    TlsPreflightError::Config(m) => m
+    TlsPreflightError::Unavailable(m) => m
+  }
+}
+
+/// The checks every entry point that connects or handshakes (`tls_connect*`,
+/// `tls_wrap_fd*`, `https_request`) runs first, before it resolves a name,
+/// opens a socket or touches the caller's fd: the host name, the
+/// configuration and the backend's readiness, in that order. For a caller
+/// that connects the socket itself (`std/fetch` does: a request std/tls would
+/// refuse never costs a DNS lookup or a TCP connect).
+pub fn tls_preflight(host : String, cfg : TlsConfig) -> Result[Unit, TlsPreflightError] {
+  let _ = preflight(host, cfg, false)?
+  Ok(())
+}
+
+/// `tls_preflight` with `allow_empty` (an empty host is accepted only by
+/// `tls_wrap_fd*` without verification); the encoded ALPN list.
+fn preflight(host : String, cfg : TlsConfig, allow_empty : Bool) -> Result[String, TlsPreflightError] {
+  match check_host(host, allow_empty) {
+    Ok(_) => ()
+    Err(e) => return Err(TlsPreflightError::Host(e))
+  }
+  let alpn_csv = match encode_alpn_csv(cfg.alpn) {
+    Ok(a) => a
+    Err(e) => return Err(TlsPreflightError::Config(e))
+  }
+  let err_buf = ptr_alloc(512L)
+  ptr_write_i32(err_buf, 0L, 0)
+  let rc = c_tls_client_ready(if cfg.verify_cert { 1 } else { 0 }, err_buf, 512)
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  if rc != 0 {
+    return Err(TlsPreflightError::Unavailable(if msg.length() > 0 { msg } else { "TLS unavailable" }))
+  }
+  Ok(alpn_csv)
+}
+
+/// `preflight` with its error as text.
+fn preflight_text(host : String, cfg : TlsConfig, allow_empty : Bool) -> Result[String, String] {
+  match preflight(host, cfg, allow_empty) {
+    Ok(a) => Ok(a)
+    Err(e) => Err(e.message())
+  }
+}
+
+/// Sets a fresh connection's timeouts. Cannot fail: every backend's
+/// `pion_tls_set_timeout` fails only for a NULL handle, and a handle the
+/// caller just got is not NULL; so an entry point never has to close the
+/// caller's fd after a successful handshake.
+fn apply_timeouts(conn : TlsConn, cfg : TlsConfig) -> Unit {
+  if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0 {
+    let _ = c_tls_set_timeout(conn.handle, cfg.read_timeout_ms, cfg.write_timeout_ms)
+    conn.write_timeout_ms.store(if cfg.write_timeout_ms > 0 { cfg.write_timeout_ms } else { 0 })
+  }
 }
 
 /// True when `s` contains a NUL, which would end the C string a backend gets.
@@ -573,9 +646,9 @@ pub fn tls_connect_with(
   port : Int,
   cfg : TlsConfig,
 ) -> Result[TlsConn, String] {
-  // The host check comes first: a refused host never costs a TCP connect.
-  check_host(host, false)?
-  let alpn_csv = encode_alpn_csv(cfg.alpn)?
+  // Host, configuration and backend first: a connection that cannot work
+  // never costs a DNS lookup or a TCP connect.
+  let alpn_csv = preflight_text(host, cfg, false)?
   if !tls_prefers_native_connect() {
     let t0 = clock_monotonic_us()
     let fd = match dial::tcp_connect_timeout(w, host, port, cfg.connect_timeout_ms) {
@@ -635,15 +708,7 @@ pub fn tls_connect_with(
     write_timeout_ms: AtomicInt::new(0),
     wake_token: c_tls_wake_token_of(h),
   }
-  if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0 {
-    match tls_set_timeout(w, conn, cfg.read_timeout_ms, cfg.write_timeout_ms) {
-      Ok(_) => ()
-      Err(e) => {
-        tls_close(w, conn)
-        return Err(e)
-      }
-    }
-  }
+  apply_timeouts(conn, cfg)
   Ok(conn)
 }
 
@@ -687,7 +752,7 @@ pub fn tls_wrap_fd(
   verify_cert : Bool,
 ) -> Result[TlsConn, String] {
   let _ = w
-  check_host(host, !verify_cert)?
+  let _ = preflight_text(host, TlsConfig::{ ..tls_config_default(), verify_cert: verify_cert }, !verify_cert)?
   let err_buf = ptr_alloc(512L)
   ptr_write_i32(err_buf, 0L, 0)
   let vflag = if verify_cert { 1 } else { 0 }
@@ -729,10 +794,8 @@ pub fn tls_wrap_fd_with(
   port : Int,
   cfg : TlsConfig,
 ) -> Result[TlsConn, String] {
-  // The host check of every entry point that takes a host (`tls_wrap_fd`'s
-  // rule: an empty host only without verification), before the fd is touched.
-  check_host(host, !cfg.verify_cert)?
-  let alpn_csv = encode_alpn_csv(cfg.alpn)?
+  // Before the fd is touched (an empty host only without verification).
+  let alpn_csv = preflight_text(host, cfg, !cfg.verify_cert)?
   let err_buf = ptr_alloc(512L)
   ptr_write_i32(err_buf, 0L, 0)
   let vflag = if cfg.verify_cert { 1 } else { 0 }
@@ -752,15 +815,7 @@ pub fn tls_wrap_fd_with(
     write_timeout_ms: AtomicInt::new(0),
     wake_token: c_tls_wake_token_of(h),
   }
-  if cfg.read_timeout_ms > 0 || cfg.write_timeout_ms > 0 {
-    match tls_set_timeout(w, conn, cfg.read_timeout_ms, cfg.write_timeout_ms) {
-      Ok(_) => ()
-      Err(e) => {
-        tls_close(w, conn)
-        return Err(e)
-      }
-    }
-  }
+  apply_timeouts(conn, cfg)
   Ok(conn)
 }
 

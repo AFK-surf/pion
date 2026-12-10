@@ -53,6 +53,14 @@ void *pion_tls_wrap_fd_ex(
  * thread (Apple Network.framework); 0 when both run over a plain socket. */
 int32_t pion_tls_native_connect(void);
 
+/* 0 when the backend can make a client connection with `verify_cert` now
+ * (its library loaded, the platform ready, the mode supported), else -1 with
+ * the reason in err_buf. Called before any DNS, socket or fd operation. */
+int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap);
+
+/* Test hook (macOS): make the load of `sym` fail; -1 elsewhere or too late. */
+int32_t pion_tls_test_fail_load(const char *sym);
+
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap);
 int32_t pion_tls_cipher(void *h, char *buf, int32_t cap);
 int32_t pion_tls_peer_sni(void *h, char *buf, int32_t cap);

@@ -60,8 +60,9 @@ extern SecIdentityRef SecIdentityCreate(
  * - All or nothing: one `pthread_once`; if any dlopen or dlsym fails, the
  *   backend stays unusable and every entry point returns the same error
  *   naming the missing piece. No entry point uses a half-filled table.
- * - `PION_TLS_TEST_MACOS_LOAD_FAIL=<symbol>` (test hook) makes the load of
- *   that symbol fail, to exercise the failure path.
+ * - `pion_tls_test_fail_load(symbol)` (test hook, called by the e2e program
+ *   before any TLS use; nothing reads the environment) makes the load of that
+ *   symbol fail, to exercise the failure path.
  * iOS links the frameworks as before (`TARGET_OS_OSX` below).
  */
 #if TARGET_OS_OSX
@@ -156,6 +157,7 @@ PION_MAC_FW_SYMS(PION_MAC_DECL)
 static pthread_once_t g_fw_once = PTHREAD_ONCE_INIT;
 static int g_fw_ok = 0;
 static char g_fw_err[320];
+static char g_fw_test_fail[128];
 
 static void fw_load(void) {
   static const char *const paths[FW_COUNT] = {
@@ -164,7 +166,7 @@ static void fw_load(void) {
       "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
   };
   void *h[FW_COUNT];
-  const char *fail = getenv("PION_TLS_TEST_MACOS_LOAD_FAIL");
+  const char *fail = g_fw_test_fail[0] ? g_fw_test_fail : NULL;
   for (int i = 0; i < FW_COUNT; i++) {
     h[i] = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
     if (!h[i]) {
@@ -187,7 +189,17 @@ static void fw_load(void) {
   g_fw_ok = 1;
 }
 
-/* The gate at the top of every entry point: 1 when the table is complete,
+/* Test hook: the symbol whose load is to fail. Effective only before the
+ * first TLS use (the table loads once); 0 when set, -1 when too late. */
+int32_t pion_tls_test_fail_load(const char *sym) {
+  if (g_fw_ok || g_fw_err[0] || !sym) {
+    return -1;
+  }
+  snprintf(g_fw_test_fail, sizeof(g_fw_test_fail), "%s", sym);
+  return 0;
+}
+
+/* The gate at the top of every entry point that uses the frameworks: 1 when the table is complete,
  * else 0 with the load error in `err_buf`. */
 static int fw_ready(char *err_buf, int32_t err_cap) {
   pthread_once(&g_fw_once, fw_load);
@@ -275,6 +287,11 @@ static int fw_ready(char *err_buf, int32_t err_cap) {
 #define kCFTypeDictionaryKeyCallBacks (*p_kCFTypeDictionaryKeyCallBacks)
 #define kCFTypeDictionaryValueCallBacks (*p_kCFTypeDictionaryValueCallBacks)
 #else
+int32_t pion_tls_test_fail_load(const char *sym) {
+  (void)sym;
+  return -1;
+}
+
 static int fw_ready(char *err_buf, int32_t err_cap) {
   (void)err_buf;
   (void)err_cap;
@@ -821,7 +838,7 @@ typedef struct {
   int user_fd;
   int wake_r;
   int wake_w;
-  volatile int stop;
+  int stop; /* atomic (__atomic_*): set by the owner, read by the relay thread */
   /* Set (release) once the handshake succeeded and the caller's socket
    * belongs to the TLS connection. Before that the relay never shuts the
    * caller's socket down: a failed handshake hands it back untouched. */
@@ -968,6 +985,46 @@ static int mac_rx_append_locked(PionMacConn *c, const uint8_t *data, size_t len)
   return 1;
 }
 
+static int relay_stopped(FdRelay *r) {
+  return __atomic_load_n(&r->stop, __ATOMIC_ACQUIRE);
+}
+
+/* Sends all of buf to `to` without ever blocking past a stop request: the
+ * socket is written with MSG_DONTWAIT and waited for with poll together with
+ * the wake pipe (a peer that stops reading cannot hold the relay, and so the
+ * wrap that waits for it, beyond the handshake deadline). 0 sent, -1 not. */
+static int relay_send_all(FdRelay *r, int to, const uint8_t *buf, size_t n) {
+  size_t off = 0;
+  while (off < n) {
+    if (relay_stopped(r)) {
+      return -1;
+    }
+    ssize_t w = send(to, buf + off, n - off, MSG_DONTWAIT);
+    if (w > 0) {
+      off += (size_t)w;
+      continue;
+    }
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+      struct pollfd p[2];
+      p[0].fd = to;
+      p[0].events = POLLOUT;
+      p[0].revents = 0;
+      p[1].fd = r->wake_r;
+      p[1].events = POLLIN;
+      p[1].revents = 0;
+      if (poll(p, 2, -1) < 0 && errno != EINTR) {
+        return -1;
+      }
+      if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        return -1;
+      }
+      continue;
+    }
+    return -1;
+  }
+  return 0;
+}
+
 static void *relay_thread_main(void *arg) {
   FdRelay *r = (FdRelay *)arg;
   struct pollfd lpfd[2];
@@ -977,7 +1034,7 @@ static void *relay_thread_main(void *arg) {
   lpfd[1].events = POLLIN;
 
   int local_fd = -1;
-  while (!r->stop && local_fd < 0) {
+  while (!relay_stopped(r) && local_fd < 0) {
     int pr = poll(lpfd, 2, -1);
     if (pr < 0) {
       if (errno == EINTR) continue;
@@ -999,7 +1056,7 @@ static void *relay_thread_main(void *arg) {
 
   uint8_t buf[16384];
   struct pollfd pfds[3];
-  while (!r->stop) {
+  while (!relay_stopped(r)) {
     pfds[0].fd = local_fd;
     pfds[0].events = POLLIN;
     pfds[0].revents = 0;
@@ -1029,30 +1086,18 @@ static void *relay_thread_main(void *arg) {
         }
         break;
       }
-      ssize_t off = 0;
-      while (off < n) {
-        ssize_t w = send(r->user_fd, buf + off, (size_t)(n - off), 0);
-        if (w <= 0) {
-          r->stop = 1;
-          break;
-        }
-        off += w;
+      if (relay_send_all(r, r->user_fd, buf, (size_t)n) != 0) {
+        break;
       }
     }
-    if (!r->stop && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+    if (!relay_stopped(r) && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
       ssize_t n = recv(r->user_fd, buf, sizeof(buf), 0);
       if (n <= 0) {
         shutdown(local_fd, SHUT_WR);
         break;
       }
-      ssize_t off = 0;
-      while (off < n) {
-        ssize_t w = send(local_fd, buf + off, (size_t)(n - off), 0);
-        if (w <= 0) {
-          r->stop = 1;
-          break;
-        }
-        off += w;
+      if (relay_send_all(r, local_fd, buf, (size_t)n) != 0) {
+        break;
       }
     }
   }
@@ -1065,7 +1110,7 @@ static void stop_relay(PionMacConn *c) {
     return;
   }
   FdRelay *r = c->relay;
-  r->stop = 1;
+  __atomic_store_n(&r->stop, 1, __ATOMIC_RELEASE);
   if (r->wake_w >= 0) {
     uint8_t b = 1;
     ssize_t unused = write(r->wake_w, &b, 1);
@@ -1249,6 +1294,13 @@ static PionMacConn *macos_client_connect_endpoint(
     const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
+  /* Fail closed: verification needs the name to verify the peer against;
+   * without one the trust evaluation would have no host to match. (Pion
+   * checks first; this holds whoever the caller.) */
+  if (verify_cert && !(tls_host && tls_host[0])) {
+    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
     return NULL;
@@ -1490,6 +1542,13 @@ static void *macos_wrap_fd(
     const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
+  /* Fail closed: verification needs the name to verify the peer against;
+   * without one the trust evaluation would have no host to match. (Pion
+   * checks first; this holds whoever the caller.) */
+  if (verify_cert && !(host && host[0])) {
+    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (fd < 0) {
     set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
@@ -1540,7 +1599,7 @@ static void *macos_wrap_fd(
   relay->user_fd = (int)fd;
   relay->wake_r = wpipe[0];
   relay->wake_w = wpipe[1];
-  relay->stop = 0;
+  __atomic_store_n(&relay->stop, 0, __ATOMIC_RELEASE);
 
   if (pthread_create(&relay->thread, NULL, relay_thread_main, relay) != 0) {
     int e = errno;
@@ -1557,7 +1616,7 @@ static void *macos_wrap_fd(
       "127.0.0.1", local_port, host ? host : "", display_port, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
   if (!c) {
     /* Handshake failed: tear down local relay, do NOT close user_fd! */
-    relay->stop = 1;
+    __atomic_store_n(&relay->stop, 1, __ATOMIC_RELEASE);
     uint8_t b = 1;
     ssize_t unused = write(relay->wake_w, &b, 1);
     (void)unused;
@@ -1601,6 +1660,11 @@ void *pion_tls_wrap_fd_ex(
     return NULL;
   }
   return macos_wrap_fd(fd, host, port > 0 ? port : -1, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
+}
+
+int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
+  (void)verify_cert;
+  return fw_ready(err_buf, err_cap) ? 0 : -1;
 }
 
 int32_t pion_tls_native_connect(void) {
