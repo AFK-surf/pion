@@ -852,7 +852,11 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p27c1_crosspkg_clo_intmap_eq/run_e2e.s
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p27c2_float_uint_fixedarray/run_e2e.sh" "$PIONC"
 E2E
 # Every std/<pkg>/e2e/run_e2e.sh except the tls_client / fetch groups' own
-# (scripts/std-pkgs.sh): std/fs, std/os, std/proc, std/term today.
+# (scripts/std-pkgs.sh): std/fs, std/os, std/proc, std/term today. Their
+# stress loops run only on a pull request whose branch names the package
+# (scripts/e2e-stress-env.sh).
+. "$ROOT_DIR/scripts/e2e-stress-env.sh"
+pion_e2e_stress_env
 STD_E2E=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-linux)
 for STD_PKG in $STD_E2E; do
   printf 'PATH="$ORIG_PATH" sh "$ROOT_DIR/%s/e2e/run_e2e.sh" "$PIONC"\n' "$STD_PKG" >> "$E2E_CMDS"

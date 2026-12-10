@@ -64,6 +64,20 @@ static pthread_mutex_t g_table_mu = PTHREAD_MUTEX_INITIALIZER;
 static PionProcSlot g_slots[PION_PROC_MAX_SLOTS];
 static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
 
+/* Test hooks: make the next children's setpgid(0, 0) fail with EPERM, and
+ * remember the PID of the last child whose spawn failed after fork. */
+static volatile int g_test_fail_setpgid = 0;
+static volatile pid_t g_test_last_failed_pid = 0;
+
+/* setpgid(0, 0) in a forked child (async-signal-safe), or the injected EPERM. */
+static int child_new_group(void) {
+    if (g_test_fail_setpgid) {
+        errno = EPERM;
+        return -1;
+    }
+    return setpgid(0, 0);
+}
+
 #ifndef __linux__
 static pthread_mutex_t g_ptsname_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -447,13 +461,24 @@ void *pion_proc_spawn(
     }
 
     if (pid == 0) {
-        /* Child: strictly async-signal-safe calls only */
-        (void)setpgid(0, 0);
+        /* Child: strictly async-signal-safe calls only. Only the child moves
+         * itself into its new group, and a failure is a spawn error: the
+         * parent blocks on ctl_p until execve (close-on-exec EOF) or an
+         * errno, so the group exists whenever spawn succeeds. Never also
+         * setpgid(pid, pid) from the parent: the two calls race (macOS
+         * answers one of them EPERM and can leave the exec'd child in the
+         * caller's group), and then kill(0, sig) in the child or
+         * signal_tree(-pgid) miss their target. */
         (void)signal(SIGPIPE, SIG_DFL);
         close(in_p[1]);
         close(out_p[0]);
         close(err_p[0]);
         close(ctl_p[0]);
+        if (child_new_group() != 0) {
+            int e = errno;
+            (void)write(ctl_p[1], &e, sizeof(e));
+            _exit(127);
+        }
 
         if (dup2(in_p[0], STDIN_FILENO) < 0 ||
             dup2(out_p[1], STDOUT_FILENO) < 0 ||
@@ -479,7 +504,6 @@ void *pion_proc_spawn(
     }
 
     /* Parent */
-    (void)setpgid(pid, pid);
     close(in_p[0]);
     close(out_p[1]);
     close(err_p[1]);
@@ -505,6 +529,7 @@ void *pion_proc_spawn(
     if (got == (ssize_t)sizeof(child_err)) {
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        g_test_last_failed_pid = pid;
         close(in_p[1]);
         close(out_p[0]);
         close(err_p[0]);
@@ -712,8 +737,9 @@ void *pion_proc_spawn_inherit(
          * caught signals (e.g. std/os termination handlers) to SIG_DFL. */
         (void)signal(SIGPIPE, SIG_DFL);
         close(ctl_p[0]);
-        if (new_group) (void)setpgid(0, 0);
-        if (stdio_apply_child(&sio) != 0 ||
+        /* new_group: only the child calls setpgid (see pion_proc_spawn). */
+        if ((new_group && child_new_group() != 0) ||
+            stdio_apply_child(&sio) != 0 ||
             (child_cwd && chdir(child_cwd) != 0)) {
             int e = errno;
             (void)write(ctl_p[1], &e, sizeof(e));
@@ -726,7 +752,6 @@ void *pion_proc_spawn_inherit(
     }
 
     /* Parent */
-    if (new_group) (void)setpgid(pid, pid);
     close(ctl_p[1]);
     stdio_close(&sio);
     free(exec_path);
@@ -740,13 +765,14 @@ void *pion_proc_spawn_inherit(
     if (failed) {
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        g_test_last_failed_pid = pid;
         set_errno_err(err_buf, err_cap, "spawn failed", child_err);
         return NULL;
     }
 
     PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
     if (!p) {
-        (void)kill(pid, SIGKILL);
+        (void)kill(new_group ? -pid : pid, SIGKILL); /* the child's whole new group */
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         set_err(err_buf, err_cap, "out of memory");
@@ -764,7 +790,7 @@ void *pion_proc_spawn_inherit(
 
     void *handle = slot_register(p);
     if (!handle) {
-        (void)kill(pid, SIGKILL);
+        (void)kill(new_group ? -pid : pid, SIGKILL); /* the child's whole new group */
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         pthread_mutex_destroy(&p->mu);
@@ -908,7 +934,18 @@ void *pion_proc_pty_spawn(
             (void)write(ctl_p[1], &e, sizeof(e));
             _exit(127);
         }
-        (void)ioctl(slave, TIOCSCTTY, 0);
+        /* The PTY becomes our controlling terminal (Linux / macOS take it
+         * on open already: then TIOCSCTTY may fail, harmlessly). Without
+         * it Ctrl+C on the PTY would reach nobody: a spawn error. The check
+         * uses tcgetpgrp (async-signal-safe, unlike tcgetsid): only on our
+         * controlling terminal is the foreground group our new group. */
+        if (ioctl(slave, TIOCSCTTY, 0) != 0) {
+            int e = errno;
+            if (tcgetpgrp(slave) != getpid()) {
+                (void)write(ctl_p[1], &e, sizeof(e));
+                _exit(127);
+            }
+        }
         (void)ioctl(slave, TIOCSWINSZ, &ws);
         if (dup2(slave, STDIN_FILENO) < 0 ||
             dup2(slave, STDOUT_FILENO) < 0 ||
@@ -1383,7 +1420,14 @@ int32_t pion_proc_exec_replace(
     }
     if (flags & 1) {
         pid_t before = getpgrp();
-        if (before != getpid() && setpgid(0, 0) == 0) old_pgid = before;
+        if (before != getpid()) {
+            if (setpgid(0, 0) != 0) {
+                e = errno;
+                what = "exec: setpgid failed";
+                goto undo;
+            }
+            old_pgid = before;
+        }
     }
     {
         struct sigaction dfl;
@@ -1802,6 +1846,19 @@ int32_t pion_proc_test_job_limit_flags(void *h) {
  * its standard streams. */
 int32_t pion_proc_test_close_fd(int32_t fd) {
     return close(fd) == 0 ? 0 : -1;
+}
+
+/* Test hooks (not part of the Pion API): `on != 0` makes the setpgid(0, 0)
+ * of every following child fail with EPERM (`0` restores it);
+ * `_last_failed_pid`: the PID of the last child whose spawn failed after
+ * fork (already reaped). */
+int32_t pion_proc_test_fail_setpgid(int32_t on) {
+    g_test_fail_setpgid = on != 0;
+    return 0;
+}
+
+int32_t pion_proc_test_last_failed_pid(void) {
+    return (int32_t)g_test_last_failed_pid;
 }
 
 /* Test hook (not part of the Pion API): this process's process group. */

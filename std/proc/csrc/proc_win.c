@@ -1787,6 +1787,16 @@ int32_t pion_proc_test_close_fd(int32_t fd) {
     return -1;
 }
 
+/* Test hooks (not part of the Pion API): POSIX only (-1 here). */
+int32_t pion_proc_test_fail_setpgid(int32_t on) {
+    (void)on;
+    return -1;
+}
+
+int32_t pion_proc_test_last_failed_pid(void) {
+    return -1;
+}
+
 /* Test hook (not part of the Pion API): no process groups to report. */
 int32_t pion_proc_test_getpgid(void) {
     return -1;

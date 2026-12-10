@@ -10,6 +10,10 @@ extern "C" fn c_getpgid() -> Int = "pion_proc_test_getpgid"
 
 extern "C" fn c_close_fd(fd : Int) -> Int = "pion_proc_test_close_fd"
 
+extern "C" fn c_fail_setpgid(on : Int) -> Int = "pion_proc_test_fail_setpgid"
+
+extern "C" fn c_last_failed_pid() -> Int = "pion_proc_test_last_failed_pid"
+
 fn check(cond : Bool, what : String) -> Unit {
   if !cond {
     panic("proc e2e FAIL: " + what)
@@ -253,6 +257,119 @@ fn check_process_group(w : World, tmp : String) -> Unit {
   check(line_value(d, "PGID") == c_getpgid().to_string(), "default: child stays in our group: " + d)
 }
 
+// 4b. (POSIX) Every child_spawn child leads its own process group from the
+// moment child_spawn returns: the child calls setpgid(0, 0) itself before
+// execve and the parent waits for that execve, never racing the child with
+// its own setpgid(pid, pid) (that race left a child in the caller's group on
+// macOS). `PION_PROC_E2E_STRESS=<n>` children instead of 200 (stress run, see
+// scripts/e2e-stress-env.sh). The children are started from `groups`, a
+// child in a private group of its own that subscribes SIGTERM / SIGUSR1, so
+// a signal that leaks into the caller's group is seen there, not by the
+// shell running run_e2e.sh.
+fn check_spawn_groups(w : World) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let n = match env_get(w, "PION_PROC_E2E_STRESS") {
+    Some(v) => v
+    None => "200"
+  }
+  let c = match proc::child_spawn(w, argv_self(w, ["groups", n]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("spawn groups: " + e)
+  }
+  proc::child_close_stdin(w, c)
+  let out = drain(w, c, false)
+  let err = drain(w, c, true)
+  let code = finish(w, c)
+  check(code == 0 && out == "GROUPS ok " + n + "\n", "spawn groups (exit " + code.to_string() + "): " + out + err)
+}
+
+fn open_fds(w : World) -> Int {
+  let linux_fds = fs_list_dir(w, "/proc/self/fd")
+  if linux_fds.length() > 0 {
+    return linux_fds.length()
+  }
+  fs_list_dir(w, "/dev/fd").length()
+}
+
+// 4c. (POSIX) A child that cannot make its process group is a spawn `Err`
+// (never a child left running in our group): child_spawn and
+// child_spawn_inherit with new_process_group, setpgid failure injected by a
+// test hook. The failed child is reaped (no zombie: kill(pid, 0) is ESRCH)
+// and every pipe of the attempt is closed.
+fn check_spawn_group_failure(w : World) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let before = open_fds(w)
+  check(c_fail_setpgid(1) == 0, "inject setpgid failure")
+  let piped = proc::child_spawn(w, argv_self(w, ["pgid"]), proc::spawn_options())
+  let piped_pid = c_last_failed_pid()
+  let grouped = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true }
+  let inherit = proc::child_spawn_inherit(w, argv_self(w, ["pgid"]), grouped)
+  let inherit_pid = c_last_failed_pid()
+  check(c_fail_setpgid(0) == 0, "restore setpgid")
+  match piped {
+    Ok(_) => check(false, "child_spawn with a failing setpgid returned Ok")
+    Err(e) => check(e.contains("spawn failed") && e.contains("not permitted"), "child_spawn setpgid error: " + e)
+  }
+  match inherit {
+    Ok(_) => check(false, "child_spawn_inherit(new_process_group) with a failing setpgid returned Ok")
+    Err(e) => check(e.contains("spawn failed") && e.contains("not permitted"), "child_spawn_inherit setpgid error: " + e)
+  }
+  check(piped_pid > 0 && inherit_pid > 0 && piped_pid != inherit_pid, "failed children forked: " + piped_pid.to_string() + ", " + inherit_pid.to_string())
+  check(proc::pid_signal(w, piped_pid, 0) is Err(_), "failed child_spawn child reaped (no zombie)")
+  check(proc::pid_signal(w, inherit_pid, 0) is Err(_), "failed child_spawn_inherit child reaped (no zombie)")
+  check(open_fds(w) == before, "no fd leaked by the failed spawns: " + before.to_string() + " -> " + open_fds(w).to_string())
+  // Spawning works again once the injection is off.
+  let (out, code) = match proc::child_spawn(w, argv_self(w, ["pgid"]), proc::spawn_options()) {
+    Ok(c) => {
+      proc::child_close_stdin(w, c)
+      let o = drain(w, c, false)
+      (o, finish(w, c))
+    }
+    Err(e) => panic("spawn after the injection: " + e)
+  }
+  check(code == 0 && line_value(out, "PGID") == line_value(out, "PID"), "spawn after the injection: " + out)
+}
+
+fn spawn_groups(w : World, n : Int) -> Unit {
+  let me = os::pid(w)
+  check(c_getpgid() == me, "groups: leads its own group (pgid " + c_getpgid().to_string() + ", pid " + me.to_string() + ")")
+  match os::signal_notify(w, [os::SIGTERM, os::sigusr1()]) {
+    Ok(_) => ()
+    Err(e) => panic("groups: signal_notify: " + e)
+  }
+  let mut i = 0
+  while i < n {
+    let c = match proc::child_spawn(w, argv_self(w, ["pgid"]), proc::spawn_options()) {
+      Ok(c) => c
+      Err(e) => panic("groups: spawn " + i.to_string() + ": " + e)
+    }
+    proc::child_close_stdin(w, c)
+    let out = drain(w, c, false)
+    check(finish(w, c) == 0, "groups: pgid child exit")
+    check(line_value(out, "PGID") == line_value(out, "PID"), "groups: child " + i.to_string() + " of " + n.to_string() + " does not lead its own group: " + out)
+    i = i + 1
+  }
+  // Tree signals reach the child's group and nothing of ours.
+  let t = match proc::child_spawn(w, argv_self(w, ["copy-stdin"]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("groups: spawn terminate victim: " + e)
+  }
+  check(proc::child_terminate_tree(w, t) is Ok(_), "groups: child_terminate_tree")
+  check(finish(w, t) == 1000 + proc::SIGTERM, "groups: terminate_tree ends the child by SIGTERM")
+  let k = match proc::child_spawn(w, argv_self(w, ["copy-stdin"]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("groups: spawn kill victim: " + e)
+  }
+  check(proc::child_kill_tree(w, k) is Ok(_), "groups: child_kill_tree")
+  check(finish(w, k) == 1000 + proc::SIGKILL, "groups: kill_tree ends the child by SIGKILL")
+  let leaked = os::signal_wait(w, 0)
+  check(leaked == 0, "groups: signal " + leaked.to_string() + " reached the caller's process group")
+}
+
 // 5. PID operations on exited, nonexistent and foreign PIDs.
 fn check_pids(w : World) -> Unit {
   let c = match proc::child_spawn(w, argv_self(w, ["noisy"]), proc::spawn_options()) {
@@ -378,6 +495,8 @@ fn drive(w : World, tmp : String) -> Unit {
   check_detached(w, tmp)
   check_redirect(w, tmp)
   check_process_group(w, tmp)
+  check_spawn_groups(w)
+  check_spawn_group_failure(w)
   check_pids(w)
   check_look_path(w, tmp)
 }
@@ -492,6 +611,15 @@ pub fn main(w : World) -> Int {
     let err = drain(w, c, true)
     let _ = finish(w, c)
     check(fs_write(w, tmp + "/cs_report.txt", "pipe-out=" + out + "pipe-err=" + err) is Ok(_), "write cs_report")
+    return 0
+  }
+  if mode == "groups" {
+    let n = match args[2].to_int() {
+      Some(v) => v
+      None => 0
+    }
+    spawn_groups(w, n)
+    io_println(w, "GROUPS ok " + n.to_string())
     return 0
   }
   if mode == "pgid" {

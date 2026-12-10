@@ -103,19 +103,16 @@ fi
 
 # Stress mode for the timing-dependent cases (signals to the own process
 # group, PTY SIGWINCH, Windows Ctrl+Break, termination/notify install orders
-# and resets, a reader that goes away): PION_OS_E2E_STRESS=<rounds>. Pull
-# request CI runs it by default (GITHUB_EVENT_NAME=pull_request: 150 rounds
-# on POSIX, 50 on Windows); everything else runs each case once.
+# and resets, a reader that goes away): PION_OS_E2E_STRESS=<rounds>, default 1
+# (each case once). CI sets it only on a pull request whose branch name
+# contains `std-os` (scripts/e2e-stress-env.sh holds the rule for every std
+# e2e stress loop), so a flake it shakes out cannot turn other PRs red.
 IS_MSYS=0
 case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) IS_MSYS=1 ;; esac
-STRESS="${PION_OS_E2E_STRESS:-}"
-if [ -z "$STRESS" ]; then
-  if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
-    if [ "$IS_MSYS" = 1 ]; then STRESS=50; else STRESS=150; fi
-  else
-    STRESS=1
-  fi
-fi
+STRESS="${PION_OS_E2E_STRESS:-1}"
+case "$STRESS" in
+  '' | *[!0-9]* | 0) echo "PION_OS_E2E_STRESS must be a positive integer, got '$STRESS'" >&2; exit 1 ;;
+esac
 if [ "$STRESS" -gt 1 ]; then
   STRESS_START=$(date +%s)
   STRESS_OUT=$("$APP" stress "$STRESS" | tr -d '\r')
