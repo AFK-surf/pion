@@ -155,6 +155,9 @@ static const struct {
 #ifdef EAFNOSUPPORT
     NAMED(EAFNOSUPPORT),
 #endif
+#ifdef ENOTTY
+    NAMED(ENOTTY),
+#endif
 #ifdef EPROTONOSUPPORT
     NAMED(EPROTONOSUPPORT),
 #endif

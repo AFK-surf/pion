@@ -25,13 +25,25 @@
 #include <time.h>
 #include <unistd.h>
 
-static void set_errf(char *buf, int32_t cap, const char *fmt, ...) {
-    if (!buf || cap <= 0) return;
+#include "pion_ioerr.h"
+
+/* Fills the std/ioerr error record `rec` (`pion_ioerr.h`): kind, raw code
+ * and the formatted message. */
+static void set_errk(char *rec, int32_t cap, int32_t kind, int64_t code, const char *fmt, ...) {
+    char *buf = pion_ioerr_tag(rec, cap, kind, code);
+    if (!buf) return;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, (size_t)cap, fmt, ap);
+    vsnprintf(buf, (size_t)(cap - PION_IOERR_HDR), fmt, ap);
     va_end(ap);
 }
+
+/* The error reported when every address failed is the first one (Go's
+ * rule): `first_err` keeps it, later failures are ignored. */
+#define NOTE_ERR(e) \
+    do { \
+        if (!first_err) first_err = (e); \
+    } while (0)
 
 static int64_t net_now_ms(void) {
     struct timespec ts;
@@ -70,13 +82,12 @@ static int net_socket(int family) {
  * `timeout_ms <= 0` waits as long as the OS does. */
 int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
                              char *err_buf, int32_t err_cap) {
-    if (err_buf && err_cap > 0) err_buf[0] = '\0';
     if (!host || host_len <= 0 || strlen(host) != (size_t)host_len) {
-        set_errf(err_buf, err_cap, "connect: empty host or host with NUL");
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect: empty host or host with NUL");
         return -1;
     }
     if (port < 1 || port > 65535) {
-        set_errf(err_buf, err_cap, "connect to %s:%d: invalid port", host, (int)port);
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: invalid port", host, (int)port);
         return -1;
     }
     char port_s[16];
@@ -89,13 +100,16 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     struct addrinfo *res = NULL;
     int gai = getaddrinfo(host, port_s, &hints, &res);
     if (gai != 0 || !res) {
-        set_errf(err_buf, err_cap, "connect to %s:%d: cannot resolve host: %s", host, (int)port,
-                 gai == EAI_SYSTEM ? strerror(errno) : gai_strerror(gai));
+        int sys = errno;
+        int32_t kind = gai != 0 ? pion_ioerr_kind_from_gai(gai, sys) : PION_IOERR_HOST_NOT_FOUND;
+        set_errk(err_buf, err_cap, kind, gai == EAI_SYSTEM ? (int64_t)sys : (int64_t)gai,
+                 "connect to %s:%d: cannot resolve host: %s", host, (int)port,
+                 gai == EAI_SYSTEM ? strerror(sys) : gai_strerror(gai));
         if (res) freeaddrinfo(res);
         return -1;
     }
     int64_t deadline = timeout_ms > 0 ? net_now_ms() + timeout_ms : 0;
-    int last_err = ECONNREFUSED;
+    int first_err = 0;
     int fd = -1;
     int timed_out = 0;
     for (struct addrinfo *ai = res; ai && fd < 0 && !timed_out; ai = ai->ai_next) {
@@ -118,11 +132,11 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
         }
         int s = net_socket(ai->ai_family);
         if (s < 0) {
-            last_err = errno;
+            NOTE_ERR(errno);
             continue;
         }
         if (net_set_nonblock(s, 1) != 0) {
-            last_err = errno;
+            NOTE_ERR(errno);
             close(s);
             continue;
         }
@@ -131,7 +145,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
             rc = connect(s, ai->ai_addr, ai->ai_addrlen);
         } while (rc != 0 && errno == EINTR);
         if (rc != 0 && errno != EINPROGRESS) {
-            last_err = errno;
+            NOTE_ERR(errno);
             close(s);
             continue;
         }
@@ -159,7 +173,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
                     break;
                 }
                 if (errno != EINTR) {
-                    last_err = errno;
+                    NOTE_ERR(errno);
                     wait_failed = 1;
                     break;
                 }
@@ -170,7 +184,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
                     timed_out = 1;
                     break;
                 }
-                last_err = ETIMEDOUT;
+                NOTE_ERR(ETIMEDOUT);
                 continue;
             }
             if (wait_failed) {
@@ -182,7 +196,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
             socklen_t sl = sizeof(soerr);
             if (getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0) soerr = errno;
             if (soerr != 0) {
-                last_err = soerr;
+                NOTE_ERR(soerr);
                 close(s);
                 continue;
             }
@@ -190,13 +204,13 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
             struct sockaddr_storage peer;
             socklen_t pl = sizeof(peer);
             if (getpeername(s, (struct sockaddr *)&peer, &pl) != 0) {
-                last_err = errno == ENOTCONN ? ECONNREFUSED : errno;
+                NOTE_ERR(errno == ENOTCONN ? ECONNREFUSED : errno);
                 close(s);
                 continue;
             }
         }
         if (net_set_nonblock(s, 0) != 0) {
-            last_err = errno;
+            NOTE_ERR(errno);
             close(s);
             continue;
         }
@@ -210,10 +224,12 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     freeaddrinfo(res);
     if (fd >= 0) return (int32_t)fd;
     if (timed_out) {
-        set_errf(err_buf, err_cap, "connect to %s:%d timed out after %d ms", host, (int)port,
-                 (int)timeout_ms);
+        set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, ETIMEDOUT, "connect to %s:%d timed out after %d ms", host,
+                 (int)port, (int)timeout_ms);
         return -2;
     }
-    set_errf(err_buf, err_cap, "connect to %s:%d failed: %s", host, (int)port, strerror(last_err));
+    if (!first_err) first_err = ECONNREFUSED;
+    set_errk(err_buf, err_cap, pion_ioerr_kind_from_errno(first_err), first_err, "connect to %s:%d failed: %s", host,
+             (int)port, strerror(first_err));
     return -1;
 }

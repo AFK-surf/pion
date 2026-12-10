@@ -1,0 +1,50 @@
+///| std/dial in-process tests: argument checks, a refused port and a name
+///| that does not resolve, asserted by `ioerr::ErrorKind` (`test` blocks
+///| have no `World`, so they drive `connect_impl`). Deadlines against a full
+///| listener run in `std/fetch/e2e`.
+
+import "ioerr"
+
+fn kind_is(r : Result[Int, ioerr::IoError], k : ioerr::ErrorKind, what : String) -> ioerr::IoError {
+  match r {
+    Ok(fd) => panic(what + " must fail, got fd " + fd.to_string())
+    Err(e) => {
+      debug_assert(
+        ioerr::is_kind(e, k) && e.message.length() > 0,
+        what + ": " + ioerr::kind_name(e.kind) + ", want " + ioerr::kind_name(k) + " (" + e.message + ")",
+      )
+      e
+    }
+  }
+}
+
+test "invalid arguments are InvalidInput, before any system call" {
+  let k = ioerr::ErrorKind::InvalidInput
+  let _ = kind_is(connect_impl("", 80, 0), k, "empty host")
+  let _ = kind_is(connect_impl("a\u{0}b", 80, 0), k, "host with NUL")
+  let _ = kind_is(connect_impl("127.0.0.1", 0, 0), k, "port 0")
+  let _ = kind_is(connect_impl("127.0.0.1", -1, 0), k, "port -1")
+  let _ = kind_is(connect_impl("127.0.0.1", 65536, 0), k, "port 65536")
+  let _ = kind_is(connect_impl("127.0.0.1", 2147483647, 0), k, "port max Int")
+}
+
+test "a closed port is ConnectionRefused with the OS code" {
+  // Nothing listens on port 1 (tcpmux) of the loopback address.
+  let e = kind_is(connect_impl("127.0.0.1", 1, 5000), ioerr::ErrorKind::ConnectionRefused, "127.0.0.1:1")
+  debug_assert(e.code != 0 && e.message.contains("127.0.0.1:1"), "code and address: " + e.message)
+}
+
+test "a name that does not resolve is HostNotFound, never NotFound" {
+  // `.invalid` never resolves (RFC 2606); an offline resolver may only be
+  // able to say "try again".
+  match connect_impl("no-such-host.invalid", 80, 2000) {
+    Ok(fd) => panic("resolved .invalid to fd " + fd.to_string())
+    Err(e) => {
+      debug_assert(!ioerr::is_not_found(e), "not NotFound: " + e.message)
+      debug_assert(
+        ioerr::is_host_not_found(e) || ioerr::is_kind(e, ioerr::ErrorKind::HostLookupTemporary),
+        "host lookup: " + ioerr::kind_name(e.kind) + " " + e.message,
+      )
+    }
+  }
+}

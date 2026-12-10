@@ -7,6 +7,7 @@
 import "os"
 import "proc"
 import "term"
+import "ioerr"
 
 // Test hook (not part of the API): the next read_password is interrupted
 // between its event check and its blocking read. sig 2: POSIX SIGINT /
@@ -242,15 +243,23 @@ fn check_password(w : World) -> Unit {
   check(between(out, "ECHO4?", "LINE4=").contains("vis-four"), "echo restored after SIGTERM / close: " + out)
 }
 
-/// read_password's Err, reduced to what the driver checks.
-fn pw_err(e : String) -> String {
-  if e.contains("interrupted by signal 2") {
-    return "interrupted-2"
+/// read_password's Err, reduced to what the driver checks: the kind
+/// (`Interrupted` with the signal from the message, `UnexpectedEof`).
+fn pw_err(e : ioerr::IoError) -> String {
+  if ioerr::is_interrupted(e) {
+    if e.message.contains("interrupted by signal 2") {
+      return "interrupted-2"
+    }
+    if e.message.contains("interrupted by signal 15") {
+      return "interrupted-15"
+    }
+    return "interrupted-? " + e.message
   }
-  if e.contains("interrupted by signal 15") {
-    return "interrupted-15"
+  if ioerr::is_kind(e, ioerr::ErrorKind::UnexpectedEof) {
+    "EOF"
+  } else {
+    ioerr::kind_name(e.kind) + " " + e.message
   }
-  if e.contains("EOF") { "EOF" } else { e }
 }
 
 fn pw_interrupted(w : World, tag : String, prompt : String) -> Unit {
@@ -355,7 +364,7 @@ pub fn main(w : World) -> Int {
         }
         Ok(term::InputChunk::Timeout) => panic("read_input timeout")
         Ok(term::InputChunk::Eof) => panic("read_input eof")
-        Err(e) => panic("read_input: " + e)
+        Err(e) => panic("read_input: " + e.message)
       }
     }
     // A paste larger than one console read, consumed 5 bytes at a time:
@@ -400,7 +409,7 @@ pub fn main(w : World) -> Int {
     check(os::install_terminate_handler(w) is Ok(_), "install terminate handler")
     match term::read_password(w, "PW1?") {
       Ok(p) => io_println(w, "PW1=" + hex(p.to_bytes()))
-      Err(e) => io_println(w, "PW1-ERR=" + e)
+      Err(e) => io_println(w, "PW1-ERR=" + pw_err(e))
     }
     pw_interrupted(w, "PW2", "PW2?")
     io_println(w, "ECHO1?")

@@ -6,7 +6,9 @@
 ///| `tcp_read` / `tcp_write` / `tcp_close`, `tcp_set_nonblock` + `Poller`, and
 ///| `std/tls` `tls_wrap_fd`. It is its own package so `std/net` stays pure Pion
 ///| (no C compiler needed). Name resolution itself (`getaddrinfo`) is not
-///| bounded by the deadline.
+///| bounded by the deadline. Failures are `ioerr::IoError`s.
+
+import "ioerr"
 
 extern "C" fn c_dial_tcp_connect(
   host : Ptr,
@@ -17,45 +19,28 @@ extern "C" fn c_dial_tcp_connect(
   err_cap : Int,
 ) -> Int = "pion_dial_tcp_connect"
 
-/// Outcome of `tcp_connect_result`.
-#derive(Eq)
-pub enum ConnectResult {
-  /// A connected socket (close it with `tcp_close`).
-  Connected(Int)
-  /// The deadline passed before any address accepted the connection.
-  TimedOut
-  /// Resolution failed or every address refused / failed (OS error text).
-  Failed(String)
-}
-
 /// Connects to `host:port` within `timeout_ms` milliseconds (`<= 0`: no
-/// deadline beyond the OS's own). IPv6 literals are given without brackets.
-pub fn tcp_connect_result(w : World, host : String, port : Int, timeout_ms : Int) -> ConnectResult {
+/// deadline beyond the OS's own) and returns the connected socket (close it
+/// with `tcp_close`). IPv6 literals are given without brackets. Errors are
+/// `ioerr::IoError`s: `InvalidInput` (empty host, NUL, port outside
+/// `1..65535`, Windows invalid UTF-8), the resolver's kind (`HostNotFound`,
+/// `HostLookupTemporary`, ...), `TimedOut` when the shared deadline passed,
+/// otherwise the kind of the *first* address's failure (Go's rule:
+/// `ConnectionRefused`, `NetworkUnreachable`, ...).
+pub fn tcp_connect_timeout(w : World, host : String, port : Int, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
   let _ = w
-  if host.length() == 0 || host.contains("\u{0}") {
-    return ConnectResult::Failed("connect: empty host or host with NUL")
-  }
-  let err_buf = ptr_alloc(512L)
-  ptr_write_i32(err_buf, 0L, 0)
-  let fd = c_dial_tcp_connect(host.as_cstr(), host.length(), port, timeout_ms, err_buf, 512)
-  let msg = cstr_to_str(err_buf)
-  ptr_free(err_buf)
-  if fd >= 0 {
-    ConnectResult::Connected(fd)
-  } else if fd == -2 {
-    ConnectResult::TimedOut
-  } else {
-    ConnectResult::Failed(msg)
-  }
+  connect_impl(host, port, timeout_ms)
 }
 
-/// `tcp_connect_result` as a `Result`: the socket, or the OS error text
-/// (`connect to <host>:<port> timed out after <n> ms` on timeout).
-pub fn tcp_connect_timeout(w : World, host : String, port : Int, timeout_ms : Int) -> Result[Int, String] {
-  match tcp_connect_result(w, host, port, timeout_ms) {
-    ConnectResult::Connected(fd) => Ok(fd)
-    ConnectResult::TimedOut =>
-    Err("connect to " + host + ":" + port.to_string() + " timed out after " + timeout_ms.to_string() + " ms")
-    ConnectResult::Failed(e) => Err(e)
+fn connect_impl(host : String, port : Int, timeout_ms : Int) -> Result[Int, ioerr::IoError] {
+  if host.length() == 0 || host.contains("\u{0}") {
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "connect: empty host or host with NUL"))
   }
+  let rec = ioerr::record_new()
+  let fd = c_dial_tcp_connect(host.as_cstr(), host.length(), port, timeout_ms, rec, ioerr::RECORD_CAP)
+  if fd >= 0 {
+    ioerr::record_free(rec)
+    return Ok(fd)
+  }
+  Err(ioerr::record_take(rec))
 }

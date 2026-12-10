@@ -2,7 +2,20 @@
 ///| `World`, so they drive the `*_impl` / C layer; behavior on a real
 ///| terminal (size after a resize, raw byte input without echo, echo coming
 ///| back, password reads) runs under a PTY / ConPTY in
-///| `std/term/e2e/run_e2e.sh`.
+///| `std/term/e2e/run_e2e.sh`. Failures are asserted by `ioerr::ErrorKind`.
+
+import "ioerr"
+
+fn kind_is[T](r : Result[T, ioerr::IoError], k : ioerr::ErrorKind, what : String) -> Unit {
+  match r {
+    Ok(_) => debug_assert(false, what + " must fail")
+    Err(e) =>
+    debug_assert(
+      ioerr::is_kind(e, k) && e.message.length() > 0,
+      what + ": " + ioerr::kind_name(e.kind) + ", want " + ioerr::kind_name(k) + " (" + e.message + ")",
+    )
+  }
+}
 
 test "color_enabled follows NO_COLOR, CLICOLOR_FORCE, tty and TERM=dumb in that order" {
   // (is_tty, NO_COLOR, CLICOLOR_FORCE, TERM) -> expected
@@ -24,14 +37,10 @@ test "fd validation: size, make_raw, restore and read_input arguments" {
   debug_assert(size_impl(-1) is None, "size(-1)")
   debug_assert(size_impl(3) is None, "size(3)")
   debug_assert(c_term_isatty(-1) == 0 && c_term_isatty(3) == 0, "isatty outside 0..2")
-  match make_raw_impl(3) {
-    Ok(_) => debug_assert(false, "make_raw(3) must fail")
-    Err(e) => debug_assert(e.length() > 0, "make_raw(3) error")
-  }
-  match restore_impl(-1) {
-    Ok(_) => debug_assert(false, "restore(-1) must fail")
-    Err(e) => debug_assert(e.length() > 0, "restore(-1) error")
-  }
+  kind_is(make_raw_impl(3), ioerr::ErrorKind::InvalidInput, "make_raw(3)")
+  kind_is(make_raw_impl(-1), ioerr::ErrorKind::InvalidInput, "make_raw(-1)")
+  kind_is(restore_impl(-1), ioerr::ErrorKind::InvalidInput, "restore(-1)")
+  kind_is(restore_impl(3), ioerr::ErrorKind::InvalidInput, "restore(3)")
   // restore without make_raw is a no-op, any number of times.
   let mut fd = 0
   while fd < 3 {
@@ -39,21 +48,19 @@ test "fd validation: size, make_raw, restore and read_input arguments" {
     debug_assert(restore_impl(fd) is Ok(_), "restore(" + fd.to_string() + ") twice")
     fd = fd + 1
   }
-  match read_input_impl(0, 0) {
-    Ok(_) => debug_assert(false, "max_bytes 0 must fail")
-    Err(e) => debug_assert(e.length() > 0, "max_bytes error")
-  }
+  kind_is(read_input_impl(0, 0), ioerr::ErrorKind::InvalidInput, "read_input max_bytes 0")
+  kind_is(read_input_impl(-5, 0), ioerr::ErrorKind::InvalidInput, "read_input max_bytes < 0")
 }
 
 test "streams that are not terminals: no size, no raw mode, no VT, no password" {
   let mut fd = 0
+  let mut non_tty = 0
   while fd < 3 {
     if c_term_isatty(fd) == 0 {
+      non_tty = non_tty + 1
       debug_assert(size_impl(fd) is None, "no size for non-terminal fd " + fd.to_string())
-      match make_raw_impl(fd) {
-        Ok(_) => debug_assert(false, "make_raw on a non-terminal fd " + fd.to_string() + " must fail")
-        Err(e) => debug_assert(e.length() > 0, "make_raw non-terminal error")
-      }
+      // Not a terminal: Unsupported everywhere (POSIX ENOTTY, Windows "not a console").
+      kind_is(make_raw_impl(fd), ioerr::ErrorKind::Unsupported, "make_raw on non-terminal fd " + fd.to_string())
       debug_assert(c_term_enable_vt(fd) == 0, "no VT output on non-terminal fd " + fd.to_string())
     } else {
       match size_impl(fd) {
@@ -63,11 +70,13 @@ test "streams that are not terminals: no size, no raw mode, no VT, no password" 
     }
     fd = fd + 1
   }
+  // The test harness captures stdout, so at least one stream is not a terminal.
+  debug_assert(non_tty >= 1, "a non-terminal standard stream exists")
   if c_term_isatty(0) == 0 {
-    let err_buf = ptr_alloc(512L)
-    let p = c_term_read_password("never shown: ".as_cstr(), err_buf, 512)
+    let err_buf = ioerr::record_new()
+    let p = c_term_read_password("never shown: ".as_cstr(), err_buf, ioerr::RECORD_CAP)
     debug_assert(ptr_is_null(p), "read_password needs a terminal on stdin")
-    debug_assert(cstr_to_str(err_buf).contains("not a"), "read_password error: " + cstr_to_str(err_buf))
-    ptr_free(err_buf)
+    let e = ioerr::record_take(err_buf)
+    debug_assert(ioerr::is_unsupported(e) && e.message.contains("not a"), "read_password: " + ioerr::kind_name(e.kind) + " " + e.message)
   }
 }

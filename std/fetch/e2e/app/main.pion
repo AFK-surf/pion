@@ -7,6 +7,7 @@
 ///| downloads `n` bytes through `fetch::download` from an in-process server so
 ///| the driver script can measure peak RSS.
 import "fetch"
+import "ioerr"
 import "http"
 import "tls"
 import "os"
@@ -45,6 +46,33 @@ fn ok(r : Result[fetch::Response, fetch::FetchError], what : String) -> fetch::R
     Err(e) => {
       check(false, what + ": " + e.to_string())
       no_response()
+    }
+  }
+}
+
+/// `r` failed with `kind` and the system cause `cause` (`None`: no cause).
+fn fails_cause(
+  r : Result[fetch::Response, fetch::FetchError],
+  kind : fetch::ErrorKind,
+  cause : Option[ioerr::ErrorKind],
+  what : String,
+) -> String {
+  match r {
+    Ok(resp) => {
+      check(false, what + ": expected an error, got " + resp.status.to_string())
+      ""
+    }
+    Err(e) => {
+      check(e.kind == kind, what + ": wrong error kind: " + e.to_string())
+      match (e.cause, cause) {
+        (Some(c), Some(k)) => check(ioerr::is_kind(c, k), what + ": cause " + ioerr::kind_name(c.kind) + ", want " + ioerr::kind_name(k))
+        (None, None) => ()
+        (Some(c), None) => check(false, what + ": unexpected cause " + ioerr::kind_name(c.kind))
+        (None, Some(k)) => check(false, what + ": no cause, want " + ioerr::kind_name(k))
+      }
+      // The cause's text is already in the message, said once.
+      check(e.to_string() == "fetch " + fetch::kind_name(e.kind) + ": " + e.message, what + ": to_string format")
+      e.to_string()
     }
   }
 }
@@ -461,9 +489,16 @@ fn bodies_and_headers(w : World, base : String) -> Unit {
   check(hd.status == 200 && hd.body.length() == 0 && fetch::content_length(hd) == 8L, "HEAD has no body")
   let lh = ok(get(w, base.replace("127.0.0.1", "localhost") + "/cl"), "localhost resolves (IPv6 then IPv4)")
   check(fetch::text(lh) == "hello-cl", "localhost body")
-  let refused = fails(get(w, "http://127.0.0.1:1/"), fetch::ErrorKind::Connect, "refused connect")
+  let refused = fails_cause(get(w, "http://127.0.0.1:1/"), fetch::ErrorKind::Connect, Some(ioerr::ErrorKind::ConnectionRefused), "refused connect")
   check(refused.contains("127.0.0.1:1"), refused)
-  let _ = fails(get(w, "http://no-such-host.invalid/"), fetch::ErrorKind::Connect, "unresolvable host")
+  match get(w, "http://no-such-host.invalid/") {
+    Ok(_) => check(false, "unresolvable host resolved")
+    Err(e) => {
+      check(e.kind == fetch::ErrorKind::Connect, "unresolvable host: " + e.to_string())
+      let ck = fetch::cause_kind(e)
+      check(ck == Some(ioerr::ErrorKind::HostNotFound) || ck == Some(ioerr::ErrorKind::HostLookupTemporary), "unresolvable host cause: " + e.to_string())
+    }
+  }
   let v6 = env_port(w, "FETCH_E2E_V6_PORT")
   if v6 > 0 {
     let r6 = ok(get(w, "http://[::1]:" + v6.to_string() + "/x"), "IPv6 literal")
@@ -549,23 +584,29 @@ fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
       check(tcp_read(w, fd, 4096).contains("hello-cl"), "read on a dialed socket")
       tcp_close(w, fd)
     }
-    Err(e) => check(false, "dial localhost: " + e)
+    Err(e) => check(false, "dial localhost: " + e.message)
   }
   match dial::tcp_connect_timeout(w, "127.0.0.1", 1, 5000) {
     Ok(_) => check(false, "dial to a closed port succeeded")
-    Err(e) => check(e.contains("127.0.0.1:1 failed"), "dial refused: " + e)
+    Err(e) => check(e.kind == ioerr::ErrorKind::ConnectionRefused && e.message.contains("127.0.0.1:1 failed"), "dial refused: " + e.message)
   }
-  check(dial::tcp_connect_result(w, "no-such-host.invalid", 80, 2000) is dial::ConnectResult::Failed(_), "dial unresolvable")
-  check(dial::tcp_connect_result(w, "", 80, 0) is dial::ConnectResult::Failed(_), "dial empty host")
+  match dial::tcp_connect_timeout(w, "no-such-host.invalid", 80, 2000) {
+    Ok(_) => check(false, "dial unresolvable succeeded")
+    Err(e) => check(e.kind == ioerr::ErrorKind::HostNotFound || e.kind == ioerr::ErrorKind::HostLookupTemporary, "dial unresolvable: " + ioerr::kind_name(e.kind))
+  }
+  match dial::tcp_connect_timeout(w, "", 80, 0) {
+    Ok(_) => check(false, "dial empty host succeeded")
+    Err(e) => check(e.kind == ioerr::ErrorKind::InvalidInput, "dial empty host: " + ioerr::kind_name(e.kind))
+  }
   let full = env_port(w, "FETCH_E2E_FULL_PORT")
   if full > 0 {
     match dial::tcp_connect_timeout(w, "127.0.0.1", full, 200) {
       Ok(_) => check(false, "dial to a full listener succeeded")
-      Err(e) => check(e.contains("timed out after 200 ms"), "dial timeout: " + e)
+      Err(e) => check(e.kind == ioerr::ErrorKind::TimedOut && e.message.contains("timed out after 200 ms"), "dial timeout: " + e.message)
     }
     let pc = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
     pc.connect_timeout_ms = 300
-    let pe = fails(fetch::send(w, pc), fetch::ErrorKind::ConnectTimeout, "plain TCP connect timeout")
+    let pe = fails_cause(fetch::send(w, pc), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "plain TCP connect timeout")
     check(pe.contains("not connected within 300 ms"), pe)
     let pt = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
     pt.timeout_ms = 300
@@ -579,8 +620,9 @@ fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
   c.connect_timeout_ms = 300
   let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
   check(ce.contains("300 ms"), ce)
-  let _ = fails(get(w, "https://127.0.0.1:1/"), fetch::ErrorKind::Connect, "HTTPS connection refused")
-  let _ = fails(get(w, "https://no-such-host.invalid/"), fetch::ErrorKind::Connect, "HTTPS name not resolved")
+  // Direct HTTPS connects inside std/tls, which reports text only: no cause.
+  let _ = fails_cause(get(w, "https://127.0.0.1:1/"), fetch::ErrorKind::Connect, None, "HTTPS connection refused")
+  let _ = fails_cause(get(w, "https://no-such-host.invalid/"), fetch::ErrorKind::Connect, None, "HTTPS name not resolved")
   let c2 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
   c2.timeout_ms = 300
   let _ = fails(fetch::send(w, c2), fetch::ErrorKind::Timeout, "total timeout during handshake")
@@ -717,7 +759,9 @@ fn streaming(w : World, base : String, dir : String) -> Unit {
   let _ = fails(fetch::download(w, direct("GET", "ftp://bad/"), gone, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::InvalidUrl, "download invalid URL")
   let nf2 = ok(fetch::download(w, direct("GET", base + "/404"), gone, fn(g : Int64, t : Int64) -> Unit {}), "download 404 into a missing directory")
   check(nf2.status == 404 && fetch::text(nf2) == "nope", "404 without creating anything")
-  let _ = fails(fetch::download(w, direct("GET", base + "/cl"), gone, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Io, "2xx into a missing directory")
+  let _ = fails_cause(fetch::download(w, direct("GET", base + "/cl"), gone, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Io, Some(ioerr::ErrorKind::NotFound), "2xx into a missing directory")
+  // Below a file: the download file cannot be created (NotADirectory).
+  let _ = fails_cause(fetch::download(w, direct("GET", base + "/cl"), path + "/x.bin", fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Io, Some(ioerr::ErrorKind::NotADirectory), "2xx below a file")
   let left = fs_list_dir(w, dir)
   let mut i = 0
   while i < left.length() {
