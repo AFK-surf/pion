@@ -62,26 +62,29 @@ static int hook_fired_dir, hook_fired_file, hook_fired_gone;
 
 /* Swaps `swap-dir` for a symlink to the outside directory, `swap-file` for a
  * symlink to the outside file and deletes `gone`, each once, right after
- * copy_all classified the entry and before it opens it. */
+ * copy_all classified the entry and before it opens it. A swap counts as
+ * fired only when every step of it succeeded (a flag of 2: tried, failed),
+ * so the test sees a swap that did not happen. */
 static void copy_hook(int dirfd, const char *name) {
     if (!hook_fired_dir && strcmp(name, "swap-dir") == 0) {
-        hook_fired_dir = 1;
-        (void)renameat(dirfd, "swap-dir", dirfd, "swap-dir.moved");
-        (void)symlinkat(hook_outside_dir, dirfd, "swap-dir");
+        hook_fired_dir = renameat(dirfd, "swap-dir", dirfd, "swap-dir.moved") == 0 &&
+                                 symlinkat(hook_outside_dir, dirfd, "swap-dir") == 0
+                             ? 1
+                             : 2;
     } else if (!hook_fired_file && strcmp(name, "swap-file") == 0) {
-        hook_fired_file = 1;
-        (void)unlinkat(dirfd, "swap-file", 0);
-        (void)symlinkat(hook_outside_file, dirfd, "swap-file");
+        hook_fired_file = unlinkat(dirfd, "swap-file", 0) == 0 &&
+                                  symlinkat(hook_outside_file, dirfd, "swap-file") == 0
+                              ? 1
+                              : 2;
     } else if (!hook_fired_gone && strcmp(name, "gone") == 0) {
-        hook_fired_gone = 1;
-        (void)unlinkat(dirfd, "gone", 0);
+        hook_fired_gone = unlinkat(dirfd, "gone", 0) == 0 ? 1 : 2;
     }
 }
 
 /* on != 0 installs the hook (outside dir / file targets), 0 removes it.
  * Returns how many of the three swaps fired since the last install. */
 int32_t pion_fs_test_copy_hook(int32_t on, const char *outside_dir, const char *outside_file) {
-    int fired = hook_fired_dir + hook_fired_file + hook_fired_gone;
+    int fired = (hook_fired_dir == 1) + (hook_fired_file == 1) + (hook_fired_gone == 1);
     if (on) {
         snprintf(hook_outside_dir, sizeof hook_outside_dir, "%s", outside_dir);
         snprintf(hook_outside_file, sizeof hook_outside_file, "%s", outside_file);

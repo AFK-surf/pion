@@ -226,6 +226,179 @@ case "$HOST_TARGET" in
 esac
 echo "[PASS] build option errors and --strip"
 
+# 3b. A project's native inputs (doctor --target <spec> <project>), link-only
+# flags, and C driver values with arguments (CC="cc -O0", a path with spaces).
+NAT="$TMP_DIR/natproj"
+mkdir -p "$NAT/csrc"
+cat > "$NAT/pion.toml" <<EOF
+[package]
+name = "natproj"
+version = "0.1.0"
+
+[link.linux]
+libs = ["xnosuchlib_e2e"]
+c_sources = ["csrc/glue.c"]
+
+[link.windows]
+libs = ["xnosuchlib_e2e"]
+c_sources = ["csrc/glue.c"]
+EOF
+printf '#include <xnosuch_e2e_header.h>\nint nat_glue(void) { return 1; }\n' > "$NAT/csrc/glue.c"
+printf 'fn main(w : World) -> Unit {\n  io_println(w, "nat")\n}\n' > "$NAT/main.pion"
+DJ="$(env -u CC -u CXX "$PIONC" doctor --target "$FOREIGN" --json "$NAT" || true)"
+printf '%s' "$DJ" | python3 -c '
+import json, sys
+t = json.load(sys.stdin)["targets"][0]
+assert "link_flags" in t, t
+p = [x for x in t["packages"] if x["name"] == "natproj"]
+assert p and p[0]["libs"] == ["xnosuchlib_e2e"] and p[0]["lib_tables"] == ["[link.linux] libs = [\"xnosuchlib_e2e\"]"], t
+assert len(p[0]["c_sources"]) == 1 and p[0]["c_sources"][0].endswith("csrc/glue.c"), t
+' || fail "doctor --target $FOREIGN <project>: $DJ"
+OUT="$("$PIONC" doctor --target "$FOREIGN" --json "$TMP_DIR/no_such_project" 2>&1 || true)"
+printf '%s' "$OUT" | grep -q '"code":"E_DOCTOR_PROJECT"' || fail "doctor with a missing project: $OUT"
+case "$HOST_TARGET" in
+  amd64_win|arm64_win) ;;
+  *)
+    command -v cc >/dev/null 2>&1 || fail "no cc on a POSIX host"
+    mkdir -p "$TMP_DIR/cc dir"
+    ln -s "$(command -v cc)" "$TMP_DIR/cc dir/cc"
+    for ccv in "cc -O0" "$TMP_DIR/cc dir/cc"; do
+      rm -f "$TMP_DIR/ccw"
+      CC="$ccv" "$PIONC" build -o "$TMP_DIR/ccw" "$PKG" 2>"$TMP_DIR/ccw.err" || fail "CC='$ccv': $(tail -3 "$TMP_DIR/ccw.err")"
+      "$TMP_DIR/ccw" | grep -q '^xapp windows=false' || fail "CC='$ccv' output"
+    done
+    ;;
+esac
+echo "[PASS] doctor <project> native inputs / link flags; CC with arguments"
+
+# 3c. The optimization level of c_sources: --release adds -Os (/O1 for
+# cl.exe / clang-cl), debug adds none, a package's own -O* in cc_flags wins,
+# and the level is part of the C object's cache key.
+case "$HOST_TARGET" in
+  amd64_win|arm64_win) ;;
+  *)
+    OL="$TMP_DIR/optlvl"
+    mkdir -p "$OL/drv" "$OL/own/csrc" "$OL/plain/csrc"
+    REAL_CC="$(command -v cc)"
+    cat > "$OL/drv/cc" <<CCEOF
+#!/bin/sh
+case " \$* " in *" -c "*) echo "\$*" >> "$OL/log" ;; esac
+exec "$REAL_CC" "\$@"
+CCEOF
+    # A cl.exe / clang-cl stand-in: answers the version probe, logs a
+    # compile and fails it (the flags are what is checked).
+    for n in cl clang-cl; do
+      cat > "$OL/drv/$n" <<CLEOF
+#!/bin/sh
+[ \$# = 0 ] && { echo "Microsoft (R) C/C++ Optimizing Compiler Version 19.40.0 for x64" >&2; exit 0; }
+echo "\$*" >> "$OL/log.$n"
+exit 1
+CLEOF
+    done
+    chmod +x "$OL/drv/cc" "$OL/drv/cl" "$OL/drv/clang-cl"
+    for d in own plain; do
+      printf 'int %s_glue(void) { return 7; }\n' "$d" > "$OL/$d/csrc/glue.c"
+      printf 'extern "C" fn %s_glue() -> Int\n\nfn main(w : World) -> Unit {\n  io_println(w, %s_glue().to_string())\n}\n' "$d" "$d" > "$OL/$d/main.pion"
+    done
+    printf '[package]\nname = "own"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/glue.c"]\ncc_flags = ["-O2", "-funwind-tables"]\n' > "$OL/own/pion.toml"
+    printf '[package]\nname = "plain"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/glue.c"]\n' > "$OL/plain/pion.toml"
+    # olvl <log> <the one -O*/ /O* flag of every glue.c compile, "" for none> <flag never present> [<flag always present>]
+    olvl() {
+      python3 - "$@" <<'PYEOF' || fail "c_sources optimization level ($1): $(head -3 "$1" 2>/dev/null)"
+import sys
+log, want, never = sys.argv[1], sys.argv[2], sys.argv[3]
+always = sys.argv[4] if len(sys.argv) > 4 else ""
+lines = [l.split() for l in open(log) if "glue.c" in l]
+assert lines, "no glue.c compile logged"
+for t in lines:
+    opts = [x for x in t if x.startswith(("-O", "/O"))]
+    assert (opts == [want]) if want else not opts, (want, opts)
+    assert never not in t, (never, t)
+    assert not always or always in t, (always, t)
+PYEOF
+    }
+    CAS_OL="$OL/cas"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_OL" CC="$OL/drv/cc" "$PIONC" build -o "$OL/p_dbg" "$OL/plain" >/dev/null 2>&1 || fail "c_sources debug build"
+    olvl "$OL/log" "" -fno-asynchronous-unwind-tables
+    rm -f "$OL/log"
+    # Same CAS: the release object is compiled again (the level is in its key).
+    PION_CACHE_DIR="$CAS_OL" CC="$OL/drv/cc" "$PIONC" build --release -o "$OL/p_rel" "$OL/plain" >/dev/null 2>&1 || fail "c_sources release build"
+    # Release: also no unwind tables (the runtime's flags, scripts/build-runtime.sh).
+    olvl "$OL/log" -Os -O3 -fno-asynchronous-unwind-tables
+    [ "$("$OL/p_rel")" = 7 ] || fail "c_sources release build output"
+    rm -f "$OL/log"
+    PION_CACHE_DIR="$CAS_OL" CC="$OL/drv/cc" "$PIONC" build --release -o "$OL/o_rel" "$OL/own" >/dev/null 2>&1 || fail "c_sources release build with cc_flags -O2"
+    # The package's own level and unwind choice win.
+    olvl "$OL/log" -O2 -fno-asynchronous-unwind-tables
+    for n in cl clang-cl; do
+      PION_CACHE_DIR="$OL/cas_$n" CC="$OL/drv/$n" CXX="$OL/drv/$n" "$PIONC" build --release -o "$OL/x_$n" "$OL/plain" >/dev/null 2>&1 || true
+      olvl "$OL/log.$n" /O1 -fno-asynchronous-unwind-tables
+    done
+    # Unwind-table default, one assertion per row of
+    # language (C / C++ / ObjC++) x target (this host; Linux glibc / musl and
+    # Windows through a Zig stand-in) x mode (debug / release / release
+    # --profile (host only) / the package's own -funwind-tables / -fsanitize=address):
+    # only release builds of plain C for non-Windows targets get the
+    # runtime's flags (scripts/build-runtime.sh: Linux -fno-unwind-tables
+    # -fno-asynchronous-unwind-tables, macOS -fno-asynchronous-unwind-tables).
+    MX="$OL/mx"
+    mkdir -p "$MX/csrc"
+    printf 'int mx_c(void) { return 1; }\n' > "$MX/csrc/g.c"
+    printf 'extern "C" int mx_cc(void) { return 1; }\n' > "$MX/csrc/x.cc"
+    printf 'extern "C" int mx_mm(void) { return 1; }\n' > "$MX/csrc/y.mm"
+    printf 'fn main(w : World) -> Unit {\n  io_println(w, "mx")\n}\n' > "$MX/main.pion"
+    cat > "$OL/drv/fakecc" <<FCEOF
+#!/bin/sh
+[ \$# = 0 ] && exit 0
+[ "\$1" = version ] && { echo 0.17.1; exit 0; }
+case " \$* " in *" -c "*) echo "\$*" >> "\$MX_LOG" ;; esac
+exit 1
+FCEOF
+    chmod +x "$OL/drv/fakecc"
+    python3 - "$PIONC" "$MX" "$OL/drv/fakecc" "$HOST_TARGET" <<'PYEOF' || fail "c_sources unwind-table matrix"
+import os, subprocess, sys
+pionc, mx, fake, host = sys.argv[1:5]
+UNW = {"linux": ["-fno-unwind-tables", "-fno-asynchronous-unwind-tables"], "apple": ["-fno-asynchronous-unwind-tables"]}
+host_kind = "apple" if host.endswith("_apple") else "linux"
+targets = [("host", host_kind, []), ("amd64_sysv-gnu.2.28", "linux", ["--target", "amd64_sysv-gnu.2.28"]),
+           ("arm64-musl", "linux", ["--target", "arm64-musl"]), ("amd64_win", "windows", ["--target", "amd64_win"])]
+modes = [("debug", [], []), ("release", ["--release"], []), ("release --profile", ["--release", "--profile"], []),
+         ("own -funwind-tables", ["--release"], ["-funwind-tables"]), ("-fsanitize=address", ["--release"], ["-fsanitize=address"])]
+rows = 0
+for tname, tkind, targs in targets:
+    for mname, margs, own in modes:
+        if "--profile" in margs and tname != "host":
+            continue  # --profile builds for the host only
+        flags = ", ".join('"%s"' % f for f in own)
+        open(os.path.join(mx, "pion.toml"), "w").write(
+            '[package]\nname = "mx"\nversion = "0.1.0"\n\n[link]\nc_sources = ["csrc/g.c", "csrc/x.cc", "csrc/y.mm"]\n'
+            + ("cc_flags = [%s]\n" % flags if own else ""))
+        log = os.path.join(mx, "log")
+        if os.path.exists(log):
+            os.unlink(log)
+        env = dict(os.environ, MX_LOG=log, PION_ZIG=fake, PION_CACHE_DIR=os.path.join(mx, "cas"))
+        if tname == "host":
+            env.update(CC=fake, CXX=fake)
+        subprocess.run([pionc, "build"] + margs + targs + ["-o", os.path.join(mx, "o"), mx], env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        seen = {}
+        for line in open(log) if os.path.exists(log) else []:
+            t = line.split()
+            src = next((x for x in t if x.endswith(("g.c", "x.cc", "y.mm"))), None)
+            if src:
+                seen[os.path.basename(src)] = [x for x in t if "unwind-tables" in x and x not in own]
+        for src, lang in (("g.c", "C"), ("x.cc", "C++"), ("y.mm", "ObjC++")):
+            assert src in seen, (tname, mname, src, "not compiled")
+            want = UNW.get(tkind, []) if (lang == "C" and margs and not own and tkind != "windows") else []
+            assert seen[src] == want, (tname, mname, lang, seen[src], want)
+            rows += 1
+print("    unwind-table matrix: %d rows" % rows)
+PYEOF
+    echo "[PASS] c_sources defaults: release -Os (/O1 for cl.exe / clang-cl) and no unwind tables, debug neither, the package's -O2 / -funwind-tables win, in the cache key"
+    ;;
+esac
+
 # ---------------------------------------------------------------- 4. Zig
 ZIG="${PION_ZIG:-$(command -v zig 2>/dev/null || true)}"
 if [ -z "$ZIG" ]; then
@@ -324,6 +497,37 @@ esac
 # CXX alone does not switch the C side off its cross driver.
 CXX=c++ "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/cxx-only" "$PKG" 2>"$TMP_DIR/envt.err" || fail "CXX-only cross build: $(tail -5 "$TMP_DIR/envt.err")"
 echo "[PASS] PION_TARGET cross builds and CXX-only environments"
+
+# 4a'. A cross build that fails in a package's c_sources or at the link names
+# the package and its [link.<os>] libs with a stable code.
+set +e
+OUT="$("$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/nat" "$NAT" 2>&1)"
+RC=$?
+set -e
+[ "$RC" = 1 ] || fail "cross build with a missing header succeeded"
+printf '%s' "$OUT" | grep -q 'error\[E_CROSS_C_SOURCE\]: c_source `.*csrc/glue.c` of package `natproj` does not compile for target' || fail "E_CROSS_C_SOURCE: $OUT"
+printf '#include <stdint.h>\nint nat_glue(void) { return 1; }\n' > "$NAT/csrc/glue.c"
+# The link failure itself comes from a Zig whose link step fails the way a
+# missing library does (a real one would first build the target's libc,
+# tens of seconds on a cold Zig cache, only to fail).
+mkdir -p "$TMP_DIR/zigfail"
+cat > "$TMP_DIR/zigfail/zig" <<EOF
+#!/bin/sh
+case " \$* " in
+  *" -c "*|*" version "*|" ar "*) exec "$ZIG" "\$@" ;;
+esac
+[ "\$1" = cc ] || [ "\$1" = c++ ] || exec "$ZIG" "\$@"
+echo "ld.lld: error: unable to find library -lxnosuchlib_e2e" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/zigfail/zig"
+set +e
+OUT="$(PION_ZIG="$TMP_DIR/zigfail/zig" "$PIONC" build --target "$FOREIGN" -o "$TMP_DIR/nat" "$NAT" 2>&1)"
+RC=$?
+set -e
+[ "$RC" = 1 ] || fail "cross build with a missing system library succeeded"
+printf '%s' "$OUT" | grep -q 'error\[E_CROSS_LINK\]: linking for target .* packages linking system libraries: `natproj` (\[link.linux\] libs = \["xnosuchlib_e2e"\])' || fail "E_CROSS_LINK: $OUT"
+echo "[PASS] cross c_sources / link failures name the package and its system libraries"
 
 # 4b. cache keys: same spec hits; glibc floor / Zig version miss.
 CK="${TARGETS%%-*}"

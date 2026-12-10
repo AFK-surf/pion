@@ -377,6 +377,8 @@ sh scripts/check-ci-policy.sh --allow-notarize-timeout release.yml:macos-release
 - Include `PION_REV`, all transitive dependency/submodule gitlink SHAs, and source content hashes in the `PION_CACHE_DIR` cache key; keep `restore-keys` strictly prefixed by `PION_REV`.
 - To cache git/registry downloads independently of build CAS eviction (e.g. keyed only by `pion.lock`), set `PION_DEP_CACHE_DIR` (or `PION_GIT_CACHE_DIR` / `PION_REGISTRY_CACHE_DIR`). For external sharded test runners, use `pionc test --no-run --json [-o <out>]` against the shared `PION_CACHE_DIR` directly instead of symlinking internal CAS subdirectories; under a bounded `PION_CACHE_DIR` quota, `keep_keys` only protects returned CAS paths from the current `pionc` invocation's own post-run eviction, so deferred or multi-process sharded runs should export each package binary with `-p <pkg> -o <caller-owned-path>`.
 
+- Cross-compiling with Zig (`pionc build --target amd64_sysv-musl`, `…-gnu.2.28`, `amd64_win`): cache the Zig distribution (or install it), never `$ZIG_GLOBAL_CACHE_DIR`. Zig's cache keys the libc / compiler-rt it builds on file inode numbers, so a restored copy always misses — even at the same path with identical modification times — and only costs restore / save time; budget 20–40 s for each job that links Zig-built libcs (musl, MinGW, compiler-rt).
+
 ---
 
 ## Common Anti-Patterns (Rejected by `scripts/check-ci-policy.sh` or CI Reviews)

@@ -204,6 +204,12 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 
 ### E_CROSS_RUNTIME_BUILD | - | §6.1 | The target's C driver could not compile `pion_rt.c` for a libc-variant target (its compiler output precedes); check `pionc doctor --target <t>`
 
+### E_CROSS_C_SOURCE | - | §6.1 | A package's `c_sources` file did not compile for a cross / libc-variant target (compiler output precedes); its headers beyond libc must come from the target's sysroot (`--sysroot`) or a `CC` for the target; `pionc doctor --target <t> <project>` lists native inputs
+
+### E_CROSS_LINK | - | §6.1 | A cross / libc-variant link failed; the message lists the packages linking system libraries (`[link.<os>] libs`), which the target's sysroot must provide (Zig bundles only libc)
+
+### E_DOCTOR_PROJECT | - | §6.1 | `pionc doctor --target <t> <project>`: no `pion.toml` there, or the project does not load
+
 ### E_TARGET_LIBC_NEEDS_ZIG | - | §6.1 | `-gnu.X.Y` with a non-Zig `CC`; unset `CC`/`CXX` (Zig is picked automatically) or set `CC=zig`
 
 ### E_TARGET_UNKNOWN | - | §6.1 | Unknown spec in `pionc build --target a,b` / `doctor --target`; use a target name, `<linux>-gnu.X.Y`, `<linux>-musl` or a triple alias
@@ -212,7 +218,13 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 
 ### E_BUILD_OUT_DIR | - | §6.1 | A multi-target `pionc build --out-dir` could not create its directory; pass a writable directory
 
-### E_DIAG_DEPS_GATE | - | §6.1 | `pionc diag deps` gate failed (`violations[]`: `not_allowed`, `glibc_too_new`, `not_static`); rebuild with a lower glibc floor (`--target <t>-gnu.X.Y`) / `-musl`, or widen `--allow`
+### E_DIAG_DEPS_GATE | - | §6.1 | `pionc diag deps` gate failed (`violations[]`: `not_allowed`, `glibc_too_new`, `macos_too_new`, `not_static`, `not_applicable` — a `--max-glibc` / `--max-macos` gate on a format that does not record it); rebuild with a lower glibc floor (`--target <t>-gnu.X.Y`) / `-musl`, or widen `--allow`
+
+### E_DIAG_NATIVE_FORMAT | - | §6.1 | `pionc diag native-size`: the file is not an executable it reads (or cannot be read); check the path
+
+### E_DIAG_NATIVE_NO_SYMBOLS | - | §6.1 | `pionc diag native-size`: the ELF / Mach-O executable has no symbols to attribute (stripped); build without `--strip`, or use `--max-bytes` (needs no symbols). A Zig-linked PE gets a sections-only `"analysis":"partial"` report instead
+
+### E_DIAG_NATIVE_USAGE | - | §6.1 | Bad `pionc diag native-size` arguments
 
 ### E_DIAG_SIZE_BUDGET | - | §6.1 | `pionc diag native-size --max-bytes N`: the executable is larger than N bytes; shrink it (`--release`, `--strip`, drop dependencies) or raise the budget
 
@@ -255,12 +267,12 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### emit-sig | - | - | pionc emit-sig
 
 ### build | cross,cross-compile,zig,musl,glibc,strip | §6.1 | pionc build
-`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`, …; with no `CC` set Zig (`PATH` / `PION_ZIG`) or a distro cross GCC is used automatically. Several at once: `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols.
+`--release` strips `debug_assert`. Cross: `--target amd64_sysv-gnu.2.28` (glibc floor), `arm64-musl` (fully static), `x86_64-windows-gnu`, …; with no `CC` set Zig (`PATH` / `PION_ZIG`) or a distro cross GCC is used automatically. Several at once: `--target arm64_apple,amd64_sysv-musl,amd64_win --out-dir dist [--json]` → `dist/<name>-<target>`. `--strip` drops symbols (PE links by Zig / llvm-mingw have none anyway). `CC="zig cc"` / `CC="ccache gcc"` are split into words. Cross failures: `E_CROSS_C_SOURCE` / `E_CROSS_LINK` name the package and its `[link.<os>] libs`; the target's sysroot must provide them. In CI, cache the Zig distribution but not its global cache: Zig keys it on inode numbers, so a restored copy always misses.
 
 ### run | - | §5.10 | pionc run
 
 ### diag | deps,ldd,otool,imports,glibc | §6.1 | pionc diag
-`deps` lists an executable's dynamic dependencies (ELF `NEEDED` + highest `GLIBC_x.y`, Mach-O dylibs, PE import DLLs) and gates them: `--allow-system`, `--allow <lib,...>`, `--max-glibc 2.28`, `--static`. `wasm-size` attributes Wasm32 code/dominator/what-if-cut bytes; `native-size` attributes ELF64/Mach-O64/PE32+ executable sections, per-package `.text` bytes, direct `init_consts`/`init_chunk_*` body bytes (not transitive reachability), and canon-hash-normalized `--diff` deltas.
+`deps` lists an executable's dynamic dependencies (ELF `NEEDED` + highest `GLIBC_x.y`, Mach-O dylibs, PE import DLLs) and gates them: `--allow-system`, `--allow <lib,...>`, `--max-glibc 2.28`, `--max-macos 11.0`, `--static` (a gate on a field the binary does not record rejects). `wasm-size` attributes Wasm32 code/dominator/what-if-cut bytes; `native-size` attributes ELF64/Mach-O64/PE32+ executable sections, per-package `.text` bytes (the standard library's C glue as `<pkg> (native)`), direct `init_consts`/`init_chunk_*` body bytes (not transitive reachability), and canon-hash-normalized `--diff` deltas.
 
 ### profile | - | §5.9 | pionc profile
 
@@ -295,7 +307,7 @@ Builds a package's release executable and installs it into `<prefix>/bin` (`--ro
 Reuse registry packages before writing parsers or codecs.
 
 ### doctor | - | §6.1 | pionc doctor
-`--target <t>[,<t>...]` reports per target whether a C toolchain is ready, the driver command and version, and the runtime C flags.
+`--target <t>[,<t>...] [<project>]` reports per target whether a C toolchain is ready, the driver command and version, the link-only flags, the runtime C flags, and with a project the packages whose system libraries / `c_sources` the target's sysroot must provide.
 
 ### cache | - | §6 | pionc cache
 `$PION_CACHE_DIR` holds build CAS; `$PION_DEP_CACHE_DIR` (or `$PION_GIT_CACHE_DIR`/`$PION_REGISTRY_CACHE_DIR`) decouples git/registry dependency downloads from build CAS.

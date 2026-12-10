@@ -2,9 +2,9 @@
 
 run-e2e-parallel.sh assigns the commands of an E2E list to shards by index
 (snake order), so the order of the lists in scripts/verify-all.sh (macOS
-ARM64 E2E, 3 shards) and scripts/test-linux.sh (Linux x86_64 and ARM64 E2E,
-2 shards each) decides how many seconds each shard runs. This script keeps
-that even, from reference times per suite in scripts/e2e-shard-times.tsv:
+ARM64 E2E, 3 shards) and scripts/test-linux.sh (Linux x86_64 E2E, 2
+shards; Linux ARM64 runs its list in one job) decides how many seconds
+each shard runs. This script keeps that even, from reference times per suite in scripts/e2e-shard-times.tsv:
 
   python3 scripts/e2e-shards.py check
       Rebuilds each list as the CI job builds it, sums the reference seconds
@@ -31,8 +31,7 @@ MAX_SPREAD = 40.0
 JOBS = [
     ("macos-arm64", "verify-all", 3, {}),
     ("linux-x86_64", "test-linux", 2, {"PION_SKIP_WASM_PLUGIN_JS_E2E": "1"}),
-    ("linux-arm64", "test-linux", 2, {}),
-]
+]  # (Linux ARM64 E2E runs its whole list in one job: nothing to balance.)
 JOB_NAMES = {"macos-arm64": "macOS ARM64 E2E", "linux-x86_64": "Linux x86_64 E2E", "linux-arm64": "Linux ARM64 E2E"}
 HEAD = "cat >> \"$E2E_CMDS\" <<'E2E'"
 
