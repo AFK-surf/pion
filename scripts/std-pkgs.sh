@@ -7,6 +7,7 @@
 #   sh scripts/std-pkgs.sh <step>     prints one `std/<pkg>` per line
 #
 # Steps:
+#   (every unit-* step lists only packages that have `test` blocks; see has_tests)
 #   unit-macos        verify-all.sh std_tests: `pionc test --json`
 #   doc-macos         verify-all.sh std_tests: `pionc doc --json`
 #   e2e-macos         verify-all.sh E2E list: `std/<pkg>/e2e/run_e2e.sh`
@@ -49,6 +50,22 @@ case "$STEP" in
     ;;
 esac
 
+# A package has unit tests when one of its source directories (the package
+# root, src/, tests/ — where `pionc test` looks) holds a `*_test.pion` file or
+# a `.pion` file with a top-level `test "` block; a package without any is
+# left out of the `unit-*` steps by this rule, not by a table row.
+has_tests() {
+  for _dir in "$1" "$1/src" "$1/tests"; do
+    [ -d "$_dir" ] || continue
+    for _f in "$_dir"/*.pion; do
+      [ -f "$_f" ] || continue
+      case "$_f" in *_test.pion) return 0 ;; esac
+      grep -q '^test "' "$_f" && return 0
+    done
+  done
+  return 1
+}
+
 N=0
 for TOML in "$ROOT_DIR"/std/*/pion.toml; do
   [ -f "$TOML" ] || continue
@@ -56,6 +73,7 @@ for TOML in "$ROOT_DIR"/std/*/pion.toml; do
   case " $EXCLUDE " in *" $PKG "*) continue ;; esac
   case "$STEP" in
     e2e-*) [ -f "$ROOT_DIR/std/$PKG/e2e/run_e2e.sh" ] || continue ;;
+    unit-*) has_tests "$ROOT_DIR/std/$PKG" || continue ;;
   esac
   echo "std/$PKG"
   N=$((N + 1))

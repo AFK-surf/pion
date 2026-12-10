@@ -46,11 +46,31 @@ if [ "${1:-}" = "--group" ]; then
       printf '%s' "$STD_JSON" | grep -q '"failed":0'
       # Every std/<pkg> except the tls_client / fetch groups' own (see
       # scripts/std-pkgs.sh). Pure-Pion packages run under the zero-`as` PATH;
-      # a package with C glue (csrc/) needs the real `as` via ORIG_PATH. stdin
+      # one with C glue (csrc/), its own or a dependency's, needs the real
+      # `as` via ORIG_PATH. stdin
       # is /dev/null (std/term's tests must not see a terminal).
       STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-linux)
+      # std/proc's child_communicate stress loop: 10 rounds on its own branch only.
+      case "${GITHUB_HEAD_REF:-}" in feat/test-world) PION_PROC_STRESS="${PION_PROC_STRESS:-10}"; export PION_PROC_STRESS ;; esac
+      # A package needs the real `as` when it or any std package it depends on
+      # (through `path = "../<pkg>"`, transitively) has C glue.
+      std_needs_as() {
+        _todo="${1#std/}"
+        _seen=" "
+        while [ -n "$_todo" ]; do
+          _pkg="${_todo%% *}"
+          case "$_todo" in *" "*) _todo="${_todo#* }" ;; *) _todo="" ;; esac
+          case "$_seen" in *" $_pkg "*) continue ;; esac
+          _seen="$_seen$_pkg "
+          [ -d "$ROOT_DIR/std/$_pkg/csrc" ] && return 0
+          for _dep in $(sed -n 's/.*path *= *"\.\.\/\([A-Za-z0-9_-]*\)".*/\1/p' "$ROOT_DIR/std/$_pkg/pion.toml"); do
+            _todo="${_todo:+$_todo }$_dep"
+          done
+        done
+        return 1
+      }
       for TPKG in $STD_UNIT; do
-        if [ -d "$ROOT_DIR/$TPKG/csrc" ]; then
+        if std_needs_as "$TPKG"; then
           STD_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/$TPKG" </dev/null)"
         else
           STD_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG" </dev/null)"
@@ -863,6 +883,8 @@ for STD_PKG in $STD_E2E; do
   printf 'PATH="$ORIG_PATH" sh "$ROOT_DIR/%s/e2e/run_e2e.sh" "$PIONC"\n' "$STD_PKG" >> "$E2E_CMDS"
 done
 cat >> "$E2E_CMDS" <<'E2E'
+# test "..." (w : World) native + wasm32, per-package test env, [test] build_bin, no_io, snapshots.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_world/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p101_map_init_arg_order/run_e2e.sh" "$PIONC"
 # P26-A: native link (c_sources .c/.cc invoke system cc/c++ which need real `as`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/native_link/run_e2e.sh" "$PIONC"

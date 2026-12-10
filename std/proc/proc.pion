@@ -128,6 +128,19 @@ extern "C" fn c_proc_write(
 
 extern "C" fn c_proc_close_stdin(h : Ptr) -> Unit = "pion_proc_close_stdin"
 
+extern "C" fn c_proc_communicate(
+  h : Ptr,
+  input : Ptr,
+  in_len : Int64,
+  timeout_ms : Int,
+  max_bytes : Int64,
+  slots : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_proc_communicate"
+
+extern "C" fn c_proc_free_buf(buf : Ptr) -> Unit = "pion_proc_free_buf"
+
 extern "C" fn c_proc_pty_resize(
   h : Ptr,
   cols : Int,
@@ -831,6 +844,94 @@ pub fn child_write_stdin(w : World, child : Child, data : Bytes) -> Result[Int, 
 
 pub fn child_write_stdin_str(w : World, child : Child, data : String) -> Result[Int, String] {
   child_write_stdin(w, child, data.to_bytes())
+}
+
+/// What `child_communicate` collected: everything the child wrote to stdout
+/// and stderr before both ended (or the deadline), how many bytes of the
+/// input the child's stdin accepted (fewer than given when the child closed
+/// stdin early or the deadline came first), and whether the deadline ended
+/// the exchange.
+pub struct Communicated {
+  pub stdout : Bytes
+  pub stderr : Bytes
+  pub stdin_written : Int64
+  pub timed_out : Bool
+}
+
+fn take_buf(slots : Ptr, off : Int64) -> Bytes {
+  let p = ptr_read_ptr(slots, off)
+  let n = ptr_read_i64(slots, off + 8L)
+  if ptr_is_null(p) {
+    return Bytes::new(0)
+  }
+  let b = bytes_from_ptr(p, n.to_int())
+  c_proc_free_buf(p)
+  b
+}
+
+/// `pion_proc_communicate` return codes (see proc_posix.c): done, deadline,
+/// an output stream over `max_bytes`; -1 is an error.
+let COMM_DONE : Int = 1
+
+let COMM_TIMEOUT : Int = 0
+
+let COMM_TOO_LARGE : Int = -2
+
+/// The raw call: `(result, code)` with `code` one of `COMM_*`; for
+/// `COMM_TOO_LARGE` the second string is the `std/ioerr` record's message
+/// (kind `FileTooLarge`, checked here). `max_bytes < 0`: no limit.
+fn communicate_impl(handle : Ptr, input : Bytes, timeout_ms : Int, max_bytes : Int64) -> Result[(Communicated, Int, String), String] {
+  let slots = ptr_alloc(40L)
+  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let in_ptr = bytes_data_ptr(input)
+  let rc = c_proc_communicate(handle, in_ptr, input.length().to_int64(), timeout_ms, max_bytes, slots, err_buf, ERR_BUF_CAP)
+  if rc == -1 {
+    let msg = cstr_to_str(err_buf)
+    ptr_free(slots)
+    ptr_free(err_buf)
+    return Err(msg)
+  }
+  let note = if rc == COMM_TOO_LARGE {
+    let kind = ptr_read_i64(err_buf, 0L)
+    let m = cstr_to_str(ptr_offset(err_buf, 16L))
+    if kind == 22L { m } else { "unexpected error record kind " + kind.to_string() + ": " + m }
+  } else {
+    ""
+  }
+  let out = take_buf(slots, 0L)
+  let err = take_buf(slots, 16L)
+  let written = ptr_read_i64(slots, 32L)
+  ptr_free(slots)
+  ptr_free(err_buf)
+  Ok((Communicated::{ stdout: out, stderr: err, stdin_written: written, timed_out: rc == COMM_TIMEOUT }, rc, note))
+}
+
+/// Feeds `input` to a `child_spawn` child's stdin while reading its stdout
+/// and stderr in one wait (POSIX `poll`, Windows overlapped I/O on all three
+/// pipes; each round at most one operation per stream), until both outputs reach EOF and all of `input` is
+/// written or the child closed its stdin (a broken pipe is not an error:
+/// `stdin_written` says how much it took) — or until `timeout_ms` passes
+/// (`< 0`: no limit), which sets `timed_out` and returns what arrived so far
+/// at once. A child filling one pipe while another is pending never
+/// deadlocks it, and no wait outlives the deadline. On every return the
+/// child's stdin is closed; stdout and stderr stay open (`child_read_*` reads
+/// what comes later) and the child is not waited for or signaled — on a
+/// timeout it keeps running until `child_kill_tree` / `child_wait`. `Err`
+/// (the OS text) only for a closed handle, a PTY child or a failing read;
+/// nothing of the output is returned then. An inherit-mode child has no
+/// pipes: the call returns at once with empty output. Repeated calls write
+/// nothing more (stdin is closed) and collect further output.
+pub fn child_communicate(
+  w : World,
+  child : Child,
+  input : Bytes,
+  timeout_ms : Int,
+) -> Result[Communicated, String] {
+  let _ = w
+  match communicate_impl(child.handle, input, timeout_ms, -1L) {
+    Ok((r, _, _)) => Ok(r)
+    Err(e) => Err(e)
+  }
 }
 
 pub fn child_close_stdin(w : World, child : Child) -> Unit {

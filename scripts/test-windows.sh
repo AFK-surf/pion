@@ -976,6 +976,11 @@ MSVCEOF
 seg_mark "[5/5] start the background steps"
 # Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net).
 STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
+# std/proc's child_communicate stress loop: 10 rounds on its own branch only.
+case "${GITHUB_HEAD_REF:-}" in feat/test-world) PION_PROC_STRESS="${PION_PROC_STRESS:-10}"; export PION_PROC_STRESS ;; esac
+# One stderr line per std/proc child_communicate test with its wall time: this
+# job's 3-minute budget is watched, and these cmd.exe cases are its slow ones.
+PION_PROC_TEST_TIMING=1; export PION_PROC_TEST_TIMING
 for TPKG in examples/text_stats $STD_UNIT; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"

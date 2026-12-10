@@ -171,6 +171,10 @@ pub struct PackageManifest {
   /// `[no_io] enabled = true` (alias `[render_thread]`): every fn / method /
   /// impl method of the package's production sources is `#no_io`.
   no_io_enabled : Bool
+  /// `[test] build_bin = true`: `pionc test` first builds this package's
+  /// executable and exports its path as `PION_TEST_BIN_<name>` (and
+  /// `PION_TEST_BIN` when it is the only such package of the run).
+  test_build_bin : Bool
   /// `[targets]` file-level conditional compilation rules: normalized relative
   /// path -> non-empty array of valid target/group predicates (OR semantics).
   target_rules : Map[String, Array[String]]
@@ -211,6 +215,7 @@ pub struct PkgNodeInput {
   link_test_targets : Map[String, LinkSpec]
   verify_enabled : Bool
   no_io_enabled : Bool
+  test_build_bin : Bool
   target_rules : Map[String, Array[String]]
 }
 
@@ -253,6 +258,7 @@ pub fn pkg_node_input_new(
     link_test_targets: Map([]),
     verify_enabled: false,
     no_io_enabled: false,
+    test_build_bin: false,
     target_rules: Map([]),
   }
 }
@@ -1580,6 +1586,8 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   let mut registry = ""
   let mut verify_enabled = false
   let mut no_io_enabled = false
+  let mut test_build_bin = false
+  let mut test_line = 0
   // Header line of `[no_io]` / `[render_thread]` (0 = absent) and whether a
   // `[package]` table exists (a virtual workspace root has none).
   let mut no_io_line = 0
@@ -1613,6 +1621,9 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
       }
       if section == "package" {
         saw_package = true
+      }
+      if section == "test" && test_line == 0 {
+        test_line = i + 1
       }
       if section == "no_io" || section == "render_thread" {
         if no_io_line > 0 {
@@ -1775,6 +1786,14 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
           "]",
         )
       }
+    } else if section == "test" {
+      if key != "build_bin" {
+        return Err("pion.toml line " + start_line.to_string() + ": unknown key `" + key + "` in [test] (expected `build_bin`)")
+      }
+      if raw_val != "true" && raw_val != "false" {
+        return Err("pion.toml line " + start_line.to_string() + ": `build_bin` in [test] must be `true` or `false`")
+      }
+      test_build_bin = raw_val == "true"
     } else if section == "link" {
       match toml_apply_link_key(link_common, section, key, raw_val) {
         Ok(_) => ()
@@ -1946,6 +1965,13 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
   if pkg_name.length() == 0 && !is_workspace {
     return Err("pion.toml: missing `[package]` `name = \"...\"`")
   }
+  if test_line > 0 && is_workspace && !saw_package {
+    return Err(
+      "pion.toml line " +
+      test_line.to_string() +
+      ": `[test]` in a virtual workspace root (no `[package]`) applies to no package; declare it in each member's pion.toml",
+    )
+  }
   if no_io_line > 0 && is_workspace && !saw_package {
     return Err(
       "pion.toml line " +
@@ -2014,6 +2040,7 @@ pub fn parse_pion_toml(text : String) -> Result[PackageManifest, String] {
     workspace_deps: workspace_deps,
     verify_enabled: verify_enabled,
     no_io_enabled: no_io_enabled,
+    test_build_bin: test_build_bin,
     target_rules: target_rules,
   })
 }

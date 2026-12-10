@@ -1,8 +1,9 @@
-///| std/fs in-process tests (POSIX + Windows). `test` blocks have no `World`,
-///| so they drive the `*_impl` / C layer; symlink, mode and sparse-file
-///| fixtures come from `csrc/fs_test_*.c` (`[link.test.<os>]`). Cross-process
-///| cases (two processes racing for a lock, a killed lock holder) and the
-///| `rm -rf` / `cp -r` / `find` tools run in `std/fs/e2e/run_e2e.sh`.
+///| std/fs in-process tests (POSIX + Windows). Most tests drive the `*_impl`
+///| / C layer directly; the ones written `test "..." (w : World)` use only the
+///| public API. Symlink, mode and sparse-file fixtures come from
+///| `csrc/fs_test_*.c` (`[link.test.<os>]`). Cross-process cases (two
+///| processes racing for a lock, a killed lock holder) and the `rm -rf` /
+///| `cp -r` / `find` tools are tested end to end in `std/fs/e2e/app`.
 ///| Failures are asserted by `ioerr::ErrorKind`, never by message text.
 
 import "ioerr"
@@ -108,69 +109,96 @@ fn kind_name(k : FileKind) -> String {
   }
 }
 
-test "open, write, read to EOF, reopen and append" {
-  let root = tmp_root("rw")
+// The next three tests take a `World` and drive only the public API (no
+// `*_impl`), the way a downstream package would.
+
+fn w_root(w : World, tag : String) -> String {
+  must(create_temp_dir(w, temp_dir(w), "pion-fs-" + tag + "-*"), "create_temp_dir")
+}
+
+fn w_write(w : World, path : String, content : String) -> Unit {
+  let f = must(create(w, path), "create " + path)
+  must(write_str(w, f, content), "write " + path)
+  must(close(w, f), "close " + path)
+}
+
+fn w_read_all(w : World, path : String) -> String {
+  let f = must(open_read(w, path), "open " + path)
+  let sb = StringBuilder()
+  while true {
+    match must(read(w, f, 7), "read " + path) {
+      Data(b) => sb.write_bytes(b)
+      Eof => break
+    }
+  }
+  must(close(w, f), "close")
+  sb.to_string()
+}
+
+test "open, write, read to EOF, reopen and append" (w : World) {
+  let root = w_root(w, "rw")
   let p = join(root, "数据 ✓ ü.txt")
-  put_file(p, "hello\nworld")
-  check(read_all(p) == "hello\nworld", "round trip")
-  let f = must(open_raw(p, O_APPEND | O_CREATE, MODE_FILE), "open_append")
-  must(write_str_impl(f, "!"), "append")
-  must(close_impl(f), "close")
-  check(read_all(p) == "hello\nworld!", "append lands at end")
+  w_write(w, p, "hello\nworld")
+  check(w_read_all(w, p) == "hello\nworld", "round trip")
+  let f = must(open_append(w, p), "open_append")
+  must(write_str(w, f, "!"), "append")
+  must(close(w, f), "close")
+  check(w_read_all(w, p) == "hello\nworld!", "append lands at end")
   // EOF is distinct from data and repeats.
-  let r = must(open_raw(p, O_READ, MODE_FILE), "open")
-  let _ = must(seek_impl(r, 0L, Whence::End), "seek end")
-  match must(read_impl(r, 16), "read at end") {
+  let r = must(open_read(w, p), "open")
+  let _ = must(seek(w, r, 0L, Whence::End), "seek end")
+  match must(read(w, r, 16), "read at end") {
     Eof => ()
     Data(_) => check(false, "read at end must be Eof")
   }
-  match must(read_impl(r, 16), "read at end again") {
+  match must(read(w, r, 16), "read at end again") {
     Eof => ()
     Data(_) => check(false, "Eof repeats")
   }
-  let _ = must_kind(read_impl(r, 0), ioerr::ErrorKind::InvalidInput, "max_bytes 0")
-  must(close_impl(r), "close")
-  must(remove_all_impl(root), "cleanup")
+  let _ = must_kind(read(w, r, 0), ioerr::ErrorKind::InvalidInput, "max_bytes 0")
+  must(close(w, r), "close")
+  must(remove_all(w, root), "cleanup")
+  check(!fs_exists(w, root), "cleanup removed the tree")
 }
 
-test "zero-byte file reads Eof at once; close is idempotent" {
-  let root = tmp_root("zero")
+test "zero-byte file reads Eof at once; close is idempotent" (w : World) {
+  let root = w_root(w, "zero")
   let p = join(root, "empty")
-  put_file(p, "")
-  let f = must(open_raw(p, O_READ, MODE_FILE), "open")
-  match must(read_impl(f, 4096), "read") {
+  w_write(w, p, "")
+  let f = must(open_read(w, p), "open")
+  match must(read(w, f, 4096), "read") {
     Eof => ()
     Data(_) => check(false, "empty file must be Eof")
   }
-  check(must(file_metadata_impl(f), "fstat").size == 0L, "size 0")
+  check(must(file_metadata(w, f), "fstat").size == 0L, "size 0")
   let copy = f
-  must(close_impl(f), "close")
+  must(close(w, f), "close")
   check(is_closed(copy), "copies share the closed state")
-  must(close_impl(copy), "second close is Ok")
-  let _ = must_kind(read_impl(f, 1), ioerr::ErrorKind::InvalidInput, "read after close")
-  let _ = must_kind(write_str_impl(f, "x"), ioerr::ErrorKind::InvalidInput, "write after close")
-  let _ = must_kind(write_str_impl(f, ""), ioerr::ErrorKind::InvalidInput, "empty write after close")
-  let _ = must_kind(seek_impl(f, 0L, Whence::Start), ioerr::ErrorKind::InvalidInput, "seek after close")
-  must(remove_all_impl(root), "cleanup")
+  must(close(w, copy), "second close is Ok")
+  let _ = must_kind(read(w, f, 1), ioerr::ErrorKind::InvalidInput, "read after close")
+  let _ = must_kind(write_str(w, f, "x"), ioerr::ErrorKind::InvalidInput, "write after close")
+  let _ = must_kind(write_str(w, f, ""), ioerr::ErrorKind::InvalidInput, "empty write after close")
+  let _ = must_kind(seek(w, f, 0L, Whence::Start), ioerr::ErrorKind::InvalidInput, "seek after close")
+  must(remove_all(w, root), "cleanup")
 }
 
-test "open options are validated and create_new is exclusive" {
-  let root = tmp_root("opts")
+test "open options are validated and create_new is exclusive" (w : World) {
+  let root = w_root(w, "opts")
   let p = join(root, "f")
   let base = open_options()
-  let _ = must_kind(open_impl(p, OpenOptions::{ ..base, truncate: true }), ioerr::ErrorKind::InvalidInput, "truncate without write")
-  let _ = must_kind(open_impl(p, OpenOptions::{ ..base, read: false }), ioerr::ErrorKind::InvalidInput, "no access mode")
-  let _ = must_kind(open_impl(p, OpenOptions::{ ..base, write: true, append: true, truncate: true }), ioerr::ErrorKind::InvalidInput, "truncate + append")
+  let _ = must_kind(open(w, p, OpenOptions::{ ..base, truncate: true }), ioerr::ErrorKind::InvalidInput, "truncate without write")
+  let _ = must_kind(open(w, p, OpenOptions::{ ..base, read: false }), ioerr::ErrorKind::InvalidInput, "no access mode")
+  let _ = must_kind(open(w, p, OpenOptions::{ ..base, write: true, append: true, truncate: true }), ioerr::ErrorKind::InvalidInput, "truncate + append")
   let o = OpenOptions::{ ..base, write: true, create_new: true }
-  let f = must(open_impl(p, o), "create_new")
-  must(close_impl(f), "close")
-  let e = must_kind(open_impl(p, o), ioerr::ErrorKind::AlreadyExists, "create_new on existing")
+  let f = must(open(w, p, o), "create_new")
+  must(close(w, f), "close")
+  let e = must_kind(open(w, p, o), ioerr::ErrorKind::AlreadyExists, "create_new on existing")
   check(e.message.contains(p), "error names the path: " + e.message)
   check(e.code != 0, "OS code kept: " + e.code.to_string())
-  let _ = must_kind(open_raw("", O_READ, MODE_FILE), ioerr::ErrorKind::InvalidInput, "empty path")
-  let _ = must_kind(open_raw("a\u{0}b", O_READ, MODE_FILE), ioerr::ErrorKind::InvalidInput, "embedded NUL")
-  let _ = must_kind(open_raw(join(root, "missing"), O_READ, MODE_FILE), ioerr::ErrorKind::NotFound, "missing file")
-  must(remove_all_impl(root), "cleanup")
+  let _ = must_kind(open_read(w, ""), ioerr::ErrorKind::InvalidInput, "empty path")
+  let _ = must_kind(open_read(w, "a\u{0}b"), ioerr::ErrorKind::InvalidInput, "embedded NUL")
+  let _ = must_kind(open_read(w, join(root, "missing")), ioerr::ErrorKind::NotFound, "missing file")
+  must(remove_all(w, root), "cleanup")
 }
 
 test "seek and tell past 4 GiB on a sparse file" {

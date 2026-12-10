@@ -43,6 +43,8 @@ if [ "${1:-}" = "--group" ]; then
     std_tests)
       # Every std/<pkg> (scripts/std-pkgs.sh holds the exclusions and why).
       STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-macos)
+      # std/proc's child_communicate stress loop: 10 rounds on its own branch only.
+      case "${GITHUB_HEAD_REF:-}" in feat/test-world) PION_PROC_STRESS="${PION_PROC_STRESS:-10}"; export PION_PROC_STRESS ;; esac
       for TPKG in examples/text_stats $STD_UNIT; do
         if [ "$TPKG" = "examples/text_stats" ]; then
           TEST_OUT=$(PION_STRICT_STUB=1 "$PIONC2" test --deps --json "$ROOT_DIR/$TPKG")
@@ -772,6 +774,8 @@ for STD_PKG in $STD_E2E; do
   printf 'sh "$ROOT_DIR/%s/e2e/run_e2e.sh" "$PIONC2"\n' "$STD_PKG" >> "$E2E_CMDS"
 done
 cat >> "$E2E_CMDS" <<'E2E'
+# test "..." (w : World) native + wasm32, per-package test env, [test] build_bin, no_io, snapshots.
+sh "$ROOT_DIR/tests/e2e/test_world/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/site/run_e2e.sh" "$PIONC2"
 E2E
 if [ -n "$E2E_SHARD" ]; then
