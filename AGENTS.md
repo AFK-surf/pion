@@ -41,9 +41,11 @@ Pion is a systems language built for AI agents to write and iterate on at high f
 sh scripts/verify-all.sh                          # macOS ARM64 gate, 6/6: runtime, pure-Pion seed bootstrap + compiler/src/core tests, fmt, tests, e2e, dogfood
 sh scripts/test-linux.sh                          # Linux x86_64 gate, 6/6: runtime size, standalone seed or PION_LINUX_SSA ELF, Stage 3 == Stage 4, compiler/src/core tests
 sh scripts/test-lean.sh <pionc>                   # Lean 4 extraction gate: extract-lean, lake build PionLean/PionProofs (0 sorry, axiom check), native-vs-Lean diff
-sh scripts/bench-v2-exec.sh [--quick]             # cross-language execution speed (checksums must match)
+sh scripts/bench.sh                               # cross-language execution speed: classic kernels + startup, 6 languages (checksums must match)
+sh scripts/bench-http-service.sh                  # one HTTP service in Pion / Rust / Go under the same load
+PKGS=<pion-packages> sh scripts/bench-packages.sh # Pion libraries against the native Rust / C / Go ones (same input, same output)
 sh scripts/bench-v2-compile.sh                    # cross-language cold/incremental/multi-worktree build speed
-sh scripts/bench.sh                               # archived P8 suite
+sh scripts/bench-v2-exec.sh [--quick]             # short-process workloads: peak RSS and binary sizes (not a speed ranking)
 sh benchmarks/agent_eval/run.sh                   # agent-in-the-loop eval vs MoonBit / Rust / Go
 pionc bench --json --save base.json [path]        # clean per-iteration timings (ns/iter, MAD, CV) of `bench "..." {}` blocks
 pionc bench --profile --profile-out base.prof.json [path]  # profile only the `bench_loop` window: hot functions, memory domains, hints[]

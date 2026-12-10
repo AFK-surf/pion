@@ -1,5 +1,22 @@
+fn parse_count(s : String, fallback : Int) -> Int {
+  if s.length() == 0 || s.length() > 9 {
+    return fallback
+  }
+  let mut v = 0
+  for i = 0; i < s.length(); i = i + 1 {
+    let c = s.code_unit_at(i).to_int()
+    if c < 48 || c > 57 {
+      return fallback
+    }
+    v = v * 10 + (c - 48)
+  }
+  v
+}
+
 fn main {
-  let n = 100000
+  // 100,000 keys by default, `hashmap_str <keys>` for another count.
+  let args = @env.args()
+  let n = if args.length() > 1 { parse_count(args[1], 100000) } else { 100000 }
   let m : Map[String, Int] = Map([])
   for i = 0; i < n; i = i + 1 {
     let tag = (i * 2654435) & 0xffff

@@ -1,6 +1,6 @@
 # `Pion`
 
-**An agent-first, zero-LLVM, C-speed, memory-safe, natively multithreaded systems programming language with bit-for-bit self-hosting.**
+**An agent-first, zero-LLVM, memory-safe, natively multithreaded systems programming language that builds in milliseconds, compiles to native code in C's class, and self-hosts bit for bit.**
 
 [`SPEC.md`](SPEC.md) (language, ABI & JSON spec) · [`BEST_PRACTICES.md`](BEST_PRACTICES.md) (engineering & profiling guide) · [`benchmarks/README.md`](benchmarks/README.md) (full benchmarks) · [`AFK-surf/pion-packages`](https://github.com/AFK-surf/pion-packages) (package registry)
 
@@ -81,7 +81,7 @@ See [`SPEC.md`](SPEC.md) for the full language (`val struct`, `ImmArray`/`ImmByt
 
 ## Core Benchmarks
 
-Measured on **Apple M5 Max (18 cores), Darwin 27.0.0 arm64** (`main@6948ac1`, 2026-12-09) with bit-for-bit identical checksums across every language.
+Measured on **Apple M5 Max (18 cores), Darwin 27.0.0 arm64** (`main@6948ac1`, 2026-12-09) with bit-for-bit identical checksums across every language; section 2 names its own host and date.
 Toolchains: C Apple clang 21.0.0 (`-O2`, `make -j18`), MoonBit `0.1.20261117` (`--target native --release`), Zig `0.17.1` (`-OReleaseFast`, pre-warmed global `compiler_rt`/`libc` cache), Rust `1.100.0` (`-O` / `--release`), Go `1.27.3` (`go build`, pre-warmed stdlib `GOCACHE`), Pion `pionc2 0.1.0` (`build --release`, `abi pionc-v0.41`).
 
 ### 1. Compile Speed & Worktree Cache — 50k LOC / 50 packages (`sh scripts/bench-v2-compile.sh`)
@@ -99,19 +99,94 @@ Toolchains: C Apple clang 21.0.0 (`-O2`, `make -j18`), MoonBit `0.1.20261117` (`
 
 With fair pre-warmed caches, Pion cold-builds 2.5–42× faster than C, Rust, MoonBit, and Zig (`355.5 ms`, trailing Go's `264.0 ms`), leads all six languages on body-only incremental edits (`74.6 ms` core body / `109.1 ms` leaf edit, 2.3× faster than Go and 7.5× faster than Rust on core body edits), ranks 2nd on core signature edits (`212.3 ms`), and builds 5 independent worktrees fastest (`827.1 ms`, 1.9–91× faster) with `0.00 MB` in-tree artifacts and `5.99 MB` shared global CAS (`13.5×` smaller than Go's `80.59 MB` cache).
 
-### 2. Execution Speed & Binary Size — V2 real workloads (`sh scripts/bench-v2-exec.sh`)
+### 2. Execution Speed (`sh scripts/bench.sh`, `sh scripts/bench-http-service.sh`)
 
-Full mode (1 warmup + 5 runs, median; same quiet window on 18 cores); checksums identical across all 6 languages and `1T == 4T`. Best per row in **bold**.
+This section was measured on an idle 12-vCPU cloud VM (**Intel Xeon 2.20 GHz, Linux 6.6 x86_64**; compiler `main@558855c`, 2026-12-10; Ubuntu clang 18.1.3, MoonBit `0.1.20261207`, Zig `0.17.1`, Rust `1.100.0`, Go `1.27.3`), because the M5 Max was too loaded for clean timing.
+The languages take turns within every round. Every version in a row does the same work ([audit](benchmarks/README.md#work-parity)); the numbers are also in [`benchmarks/results/`](benchmarks/results).
 
-| Median ms (Peak RSS MB) | C (`-O2`) | MoonBit | Zig | Rust | Go | **Pion (`pionc2`)** |
+**Classic kernels**: fastest of 15 rounds, wall ms, bit-for-bit identical output across all 6 languages (best per row in **bold**).
+
+<!-- bench-table:classic-best -->
+| Benchmark | C (`-O2`) | MoonBit | Zig (`-OReleaseFast`) | Rust (`-O`) | Go | **Pion** |
 |---|---:|---:|---:|---:|---:|---:|
-| `json_query` (11.6 MB JSON) | 47.05 (77.0) | 68.59 (93.0) | 46.94 (81.8) | **41.56** (67.6) | 50.01 (106.9) | 50.52 (108.5) |
-| `bytecode_vm` | 51.79 (2.6) | 56.42 (2.9) | 45.67 (2.7) | 49.52 (2.8) | 42.02 (10.3) | **41.51** (**2.6**) |
-| `mt_log_pipeline_1t` (17.5 MB log) | 47.38 (18.7) | 72.10 (19.1) | 46.69 (18.7) | 47.34 (19.0) | **35.54** (39.6) | 46.21 (18.9) |
-| `mt_log_pipeline_4t` | 39.68 (18.8) | N/A (1T) | 40.63 (18.9) | 40.66 (19.1) | **25.85** (41.8) | 32.73 (19.6) |
-| 3 binaries total (stripped) | **101.1 KB** | 739.5 KB | 493.2 KB | 1.11 MB | 6.83 MB | 218.7 KB |
+| `nbody` | 429.66 | 578.35 | **223.95** | 355.51 | 559.55 | 610.22 |
+| `binarytrees` | 415.50 | **332.38** | 439.14 | 449.15 | 439.66 | 402.52 |
+| `spectralnorm` | 227.10 | 237.93 | **226.15** | 248.94 | 319.33 | 261.32 |
+| `fannkuchredux` | 260.14 | 398.14 | **247.21** | 308.36 | 282.87 | 344.21 |
+| `mandelbrot_1t` | 1,710.13 | **1,660.35** | 1,720.06 | 1,689.66 | 1,767.66 | 1,911.84 |
+| `mandelbrot_4t` | 649.27 | N/A (1T) | 645.32 | **640.45** | 670.01 | 707.39 |
+| `hashmap_str` | 632.20 | 764.56 | **371.88** | 712.20 | 620.70 | 699.06 |
+| `hello_startup` (process start to exit) | **0.72** | **0.72** | 0.73 | 0.82 | 1.24 | 0.75 |
+<!-- /bench-table -->
 
-Strengths: Pion matches Go on `bytecode_vm` (`41.51 ms` vs `42.02 ms`, overlapping min–max ranges, lowest RSS at `2.55 MB`, beating C, Rust, Zig, and MoonBit), ranks 2nd of 5 on `mt_log_pipeline_4t` (`32.73 ms`, 17–20% faster than C, Zig, and Rust with the fewest retired instructions `653.4M` and `19.6 MB` RSS — 2.1× less than Go's `41.8 MB`), matches Zig/Rust/C on `mt_log_pipeline_1t` (`46.21 ms`, overlapping range with Zig `46.69 ms`, beating MoonBit at `18.9 MB` RSS), beats MoonBit and tracks Go within ~1% (`+1.02%`) on `json_query` (`50.52 ms` vs Go `50.01 ms`, fewer retired instructions `915.5M` than C and Go), and emits `218.7 KB` total stripped across all 3 binaries (second only to C; `hello` stripped: `50.1 KB`, see [`benchmarks/README.md`](benchmarks/README.md)). Weaknesses: Pion trails Go on `mt_log_pipeline` (1T and 4T), trails Rust, Zig, C, and Go on `json_query` (`50.52 ms`, 22% slower than Rust), uses higher peak RSS on `json_query` (`108.5 MB`), and does not perform automatic SIMD vectorization in QBE (explicit `simd_*` primitives are provided instead).
+How far Pion is from C depends on the machine, so the same kernels were also timed on an AMD Ryzen 7 7700 (Debian clang 19.1.7; a shared host, fastest of 15 rounds). Below 1.00× Pion is the faster one:
+
+<!-- bench-table:classic-vs-c -->
+| Benchmark | C ms (Xeon 2.2 GHz, clang 18) | Pion ms | Pion / C | C ms (Ryzen 7 7700, clang 19) | Pion ms | Pion / C |
+|---|---:|---:|---:|---:|---:|---:|
+| `nbody` | 429.66 | 610.22 | 1.42× | 198.92 | 242.13 | 1.22× |
+| `binarytrees` | 415.50 | 402.52 | **0.97×** | 152.69 | 122.18 | **0.80×** |
+| `spectralnorm` | 227.10 | 261.32 | 1.15× | 139.92 | 140.33 | 1.00× |
+| `fannkuchredux` | 260.14 | 344.21 | 1.32× | 149.88 | 136.69 | **0.91×** |
+| `mandelbrot_1t` | 1,710.13 | 1,911.84 | 1.12× | 672.68 | 655.11 | **0.97×** |
+| `mandelbrot_4t` | 649.27 | 707.39 | 1.09× | 298.57 | 288.99 | **0.97×** |
+| `hashmap_str` | 632.20 | 699.06 | 1.11× | 333.82 | 359.59 | 1.08× |
+| `hello_startup` | 0.72 | 0.75 | 1.04× | 0.37 | 0.41 | 1.11× |
+<!-- /bench-table -->
+
+On the Xeon Pion is 9–15% slower than C on `spectralnorm`, both `mandelbrot` rows and `hashmap_str`, 32% slower on `fannkuchredux`, 42% slower on `nbody`, and 3% faster on the allocation-heavy `binarytrees`.
+On the Ryzen it is within 9% of C on five of the seven kernels, 20% faster on `binarytrees` and 22% slower on `nbody`.
+It leads no row on the Xeon, where Zig is 2.7× faster on `nbody` and 1.9× faster on `hashmap_str`; QBE does no automatic SIMD vectorization (explicit `simd_*` primitives are provided instead).
+A Pion process starts and exits in 0.75 ms, like C (0.72 ms).
+
+**Libraries**: packages written in Pion ([`pion-packages`](https://github.com/AFK-surf/pion-packages)) against the native implementations people already use, on the same kind of VM (`sh scripts/bench-packages.sh`; median of 9 rounds; the last column is Pion's time over the other's, so below 1.00× Pion is faster). Both sides get the same input and must print the same output; the `css` row is the exception (the two programs print different totals, and the trees are compared by the package's audit instead). One row per package; all 37 head-to-head comparisons and what each pair does differently are in [`benchmarks/README.md`](benchmarks/README.md#4-libraries-against-native-implementations-sh-scriptsbench-packagessh).
+
+<!-- bench-table:packages-short -->
+| Package | What | Against | Pion ms | Its ms | Pion time / its |
+|---|---|---|---:|---:|---|
+| `json5` | parse JSON5 into a tree | Rust `json5` + `serde_json` | 343.26 | 500.42 | **0.69×** |
+| `sql` | parse PostgreSQL statements | Rust `sqlparser` | 296.85 | 1,044.89 | **0.28×** |
+| `fts` | index 10,000 documents, 600 ranked queries | SQLite FTS5 (C) | 99.42 | 606.75 | **0.16×** |
+| `unicode_segment` | grapheme / word / sentence boundaries | Rust `unicode-segmentation` | 516.60 | 977.26 | **0.53×** |
+| `html` | parse HTML into a tree | Rust `html5ever` (`scraper`) | 394.39 | 395.72 | 1.00× |
+| `html` | sanitize user HTML | Rust `ammonia` | 736.64 | 1,045.57 | **0.70×** |
+| `css` | parse CSS into a rule tree | a tree built on Rust `cssparser` | 266.93 | 395.18 | **0.68×** |
+| `markdown` | Markdown to HTML | Rust `pulldown-cmark` | 505.61 | 468.16 | 1.08× |
+| `gif` | decode and composite a GIF animation | Go `image/gif` | 582.01 | 600.05 | **0.97×** |
+| `webp` | decode a lossless WebP | libwebp (C) | 378.61 | 179.24 | 2.11× |
+| `texmath` | TeX math to MathML | Rust `math-core` | 545.50 | 303.46 | 1.80× |
+| `wgsl` | compile WGSL to MSL and GLSL | Rust `naga` | 878.70 | 1,007.90 | **0.87×** (not the same work) |
+<!-- /bench-table -->
+
+Same class as the native implementations, ahead on some rows and behind on others; against C with hand-written SIMD (libwebp) Pion's decoder takes 2.1× as long.
+The two largest leads each carry a condition: `fts` is an in-memory index against a database engine's, and `sqlparser` runs 1.4× faster than shown when it is linked with mimalloc.
+
+**A service under load**: one JSON key-value HTTP service in Pion ([`examples/http_event_server`](examples/http_event_server)), Rust (`tokio` + `hyper`) and Go (`net/http`), 1,000 keep-alive connections × 2,000 requests on 4 server workers (median of 7 rounds; best per column in **bold**).
+
+<!-- bench-table:http-service-short -->
+| Server | Requests/s | P50 (ms) | P99 (ms) | Peak RSS (MB) | Stripped binary | Clean build (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Pion** | 329,171 | 2.261 | **6.339** | **3.00** | **142.2 KB** | **206** |
+| Rust (`tokio` + `hyper`) | **347,738** | **1.975** | 10.062 | 16.63 | 1.12 MB | 10,047 |
+| Go (`net/http`) | 155,547 | 6.135 | 11.940 | 41.25 | 6.43 MB | 585 |
+<!-- /bench-table -->
+
+Pion serves 95% of the Rust server's throughput and 2.1× the Go server's, with the lowest P99, 5.5× less memory than Rust and 13.8× less than Go. Rust leads on throughput and median latency.
+
+**Binary size and peak memory** of the three V2 programs (`sh scripts/bench-v2-exec.sh --sizes`; Apple M5 Max, macOS arm64, compiler `main@558855c`, 2026-12-10; neither number depends on host load):
+
+<!-- bench-table:v2-sizes -->
+|  | C (`-O2`) | MoonBit | Zig | Rust | Go | **Pion** |
+|---|---:|---:|---:|---:|---:|---:|
+| 3 binaries total (stripped) | **101.1 KB (103,576 B)** | 739.5 KB (757,240 B) | 493.2 KB (505,064 B) | 1.11 MB (1,167,848 B) | 6.83 MB (7,159,144 B) | 218.7 KB (223,992 B) |
+| `json_query` peak RSS | 77.12 MB | 93.00 MB | 81.77 MB | **67.73 MB** | 106.91 MB | 108.48 MB |
+| `bytecode_vm` peak RSS | 2.64 MB | 2.88 MB | 2.77 MB | 2.89 MB | 10.12 MB | **2.61 MB** |
+| `mt_log_pipeline_1t` peak RSS | **18.70 MB** | 19.14 MB | 18.73 MB | 19.03 MB | 39.67 MB | 18.94 MB |
+| `mt_log_pipeline_4t` peak RSS | **18.91 MB** | N/A (1T) | 18.95 MB | 19.22 MB | 40.97 MB | 19.55 MB |
+<!-- /bench-table -->
+
+Pion's three binaries total 5.2× less than Rust's and 32.0× less than Go's; C's are 2.2× smaller than Pion's.
+Those three programs run for only 30–50 ms each, so their wall times are not a ranking of execution speed and are listed with that caveat in [`benchmarks/README.md`](benchmarks/README.md#v2-short-process-workloads-sh-scriptsbench-v2-execsh). `hello` stripped is `50.1 KB` (51,320 B) on macOS arm64.
 
 ### 3. Agent-in-the-Loop Evaluation (`sh benchmarks/agent_eval/run.sh`)
 
@@ -130,7 +205,7 @@ Strengths: Pion matches Go on `bytecode_vm` (`41.51 ms` vs `42.02 ms`, overlappi
 
 3 of Pion's 12 machine edits require a second step (`e07` trait impl body, `e08` locked access inside `Mutex`, `e10` caller passing `world`), and Pion vs Go ordering on single-worktree edit→test loops varies with host load (Go's cached private-body edit loop is faster here than macOS Mach-O relink + ad-hoc launch).
 
-> **More benchmarks & dogfood apps**: see [`benchmarks/README.md`](benchmarks/README.md) (V1 classic kernels, 10k LOC compile, and Linux/macOS dogfood servers `http_event_server`, `http_kv_service`, `pion_station`), [`benchmarks/related_post_gen/README.md`](benchmarks/related_post_gen/README.md), and [`examples/`](examples/).
+> **More benchmarks & dogfood apps**: see [`benchmarks/README.md`](benchmarks/README.md) (min–max spreads, peak RSS, the work-parity audit, JSON encode/decode against `serde_json` and `encoding/json`, 10k LOC compile, and the dogfood servers `http_event_server`, `http_kv_service`, `pion_station`), [`benchmarks/related_post_gen/README.md`](benchmarks/related_post_gen/README.md), and [`examples/`](examples/).
 
 ---
 

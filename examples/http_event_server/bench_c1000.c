@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -108,6 +109,18 @@ static void build_request(Conn *c) {
     c->out_off = 0;
 }
 
+/* Value of the Content-Length header in the header block [s, end), -1 if it has
+ * none. Header names are case-insensitive (RFC 9110): some servers write
+ * `content-length`. */
+static int content_length(const char *s, const char *end) {
+    static const char name[] = "content-length:";
+    const size_t n = sizeof(name) - 1;
+    for (const char *p = s; p + n <= end; p++) {
+        if (p[-1] == '\n' && strncasecmp(p, name, n) == 0) return atoi(p + n);
+    }
+    return -1;
+}
+
 /* Length of the complete response at the front of c->in, 0 if incomplete, -1 if malformed. */
 static int response_len(Conn *c, int *status) {
     c->in[c->in_len] = '\0';
@@ -115,9 +128,9 @@ static int response_len(Conn *c, int *status) {
     if (!he) return c->in_len >= BUF_CAP - 1 ? -1 : 0;
     if (strncmp(c->in, "HTTP/1.1 ", 9) != 0) return -1;
     *status = atoi(c->in + 9);
-    char *cl = strstr(c->in, "Content-Length: ");
-    if (!cl || cl > he) return -1;
-    int body = atoi(cl + 16);
+    /* The status line is at least 9 bytes, so p[-1] above stays inside c->in. */
+    int body = content_length(c->in + 9, he);
+    if (body < 0) return -1;
     int total = (int)(he - c->in) + 4 + body;
     if (total >= BUF_CAP) return -1;
     return c->in_len >= total ? total : 0;

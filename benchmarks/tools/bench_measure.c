@@ -13,8 +13,20 @@
  *   bench_measure once -- <cmd> [args...]
  *     Runs <cmd> once with CLOCK_MONOTONIC and prints:
  *       <wall_ms>
+ *
+ *   bench_measure usage <result-file> -- <cmd> [args...]
+ *     Runs <cmd> with this process's stdin/stdout/stderr (a server whose output
+ *     the caller redirects) and, once it exits, writes one line to <result-file>:
+ *       <exit_code> <peak_rss_kib> <cpu_ms>
+ *     (`wait4` rusage: peak RSS, user + system CPU time; exit_code is 128 + the
+ *     signal number for a killed process.) Measure a server's peak RSS with
+ *     this, never from a Python wrapper: `ru_maxrss` after fork + exec is the
+ *     larger of the child before and after exec, so a wrapper as large as a
+ *     Python interpreter puts a floor of about 10 MB under every result.
  */
-#if !defined(__APPLE__)
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE /* wait4 */
+#else
 #define _DEFAULT_SOURCE /* wait4 */
 #endif
 #include <errno.h>
@@ -169,11 +181,61 @@ static int cmp_ll(const void *a, const void *b) {
     return (la > lb) - (la < lb);
 }
 
+/* `usage` mode: see the header comment. */
+static int run_usage(const char *result_path, char **cmd_argv) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (pid == 0) {
+        execvp(cmd_argv[0], cmd_argv);
+        perror("execvp");
+        _exit(127);
+    }
+    int status = 0;
+    struct rusage ru;
+    memset(&ru, 0, sizeof ru);
+    pid_t got;
+    do {
+        got = wait4(pid, &status, 0, &ru);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        perror("wait4");
+        return 1;
+    }
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+#if defined(__APPLE__)
+    long long rss_kib = (long long)ru.ru_maxrss / 1024LL; /* bytes on macOS */
+#else
+    long long rss_kib = (long long)ru.ru_maxrss; /* KiB on Linux/BSD */
+#endif
+    long long cpu_ms = (long long)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000LL +
+                       (long long)(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000LL;
+    FILE *f = fopen(result_path, "w");
+    if (!f) {
+        perror(result_path);
+        return 1;
+    }
+    fprintf(f, "%d %lld %lld\n", code, rss_kib, cpu_ms);
+    if (fclose(f) != 0) {
+        perror(result_path);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s exec <warmup> <runs> -- <cmd> [args...]\n"
-                        "       %s once -- <cmd> [args...]\n", argv[0], argv[0]);
+                        "       %s once -- <cmd> [args...]\n"
+                        "       %s usage <result-file> -- <cmd> [args...]\n", argv[0], argv[0], argv[0]);
         return 2;
+    }
+
+    if (strcmp(argv[1], "usage") == 0) {
+        if (argc < 5 || strcmp(argv[3], "--") != 0) return 2;
+        return run_usage(argv[2], &argv[4]);
     }
 
     if (strcmp(argv[1], "once") == 0) {

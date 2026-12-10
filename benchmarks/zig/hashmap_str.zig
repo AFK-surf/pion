@@ -2,9 +2,15 @@ const std = @import("std");
 
 extern "c" fn printf(fmt: [*:0]const u8, ...) c_int;
 
-pub fn main() !void {
+pub export fn main(argc: c_int, argv: [*][*:0]u8) c_int {
+    run(argc, argv) catch return 1;
+    return 0;
+}
+
+fn run(argc: c_int, argv: [*][*:0]u8) !void {
     const alloc = std.heap.c_allocator;
-    const n: i32 = 100_000;
+    // 100,000 keys by default, `hashmap_str <keys>` for another count.
+    const n: i32 = if (argc > 1) std.fmt.parseInt(i32, std.mem.span(argv[1]), 10) catch 100_000 else 100_000;
 
     var map = std.StringHashMap(i32).init(alloc);
     defer {

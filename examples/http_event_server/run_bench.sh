@@ -47,19 +47,14 @@ T0="$(python3 -c 'import time; print(int(time.time()*1000))')"
 T1="$(python3 -c 'import time; print(int(time.time()*1000))')"
 strip -o "$TMP/http_event_server.stripped" "$TMP/http_event_server" 2>/dev/null || cp "$TMP/http_event_server" "$TMP/http_event_server.stripped"
 cc -O2 -pthread -o "$TMP/bench_c1000" "$HERE/bench_c1000.c"
+cc -O2 -o "$TMP/bench_measure" "$ROOT/benchmarks/tools/bench_measure.c"
 
 TOTAL=$((CONNS * REQS + 1))
 mkfifo "$TMP/port.fifo"
-# Peak RSS of the server process (ru_maxrss: KiB on Linux, bytes on macOS).
-python3 - "$TMP/rss" "$TMP/http_event_server" --port 0 --workers "$WORKERS" --max-reqs "$TOTAL" \
-  --port-file "$TMP/port.fifo" > "$TMP/server.out" 2> "$TMP/server.err" <<'PYEOF' &
-import resource, subprocess, sys
-rc = subprocess.call(sys.argv[2:])
-kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-if sys.platform == "darwin":
-    kb //= 1024
-open(sys.argv[1], "w").write("%d %d\n" % (rc, kb))
-PYEOF
+# Peak RSS of the server process, through a small C launcher (a Python wrapper
+# would report its own ~10 MB: see benchmarks/tools/bench_measure.c).
+"$TMP/bench_measure" usage "$TMP/rss" -- "$TMP/http_event_server" --port 0 --workers "$WORKERS" \
+  --max-reqs "$TOTAL" --port-file "$TMP/port.fifo" > "$TMP/server.out" 2> "$TMP/server.err" &
 SRV=$!
 read PORT < "$TMP/port.fifo"
 set +e
@@ -67,12 +62,12 @@ set +e
 CLIENT_RC=$?
 set -e
 wait "$SRV"
-read SRV_RC RSS_KB < "$TMP/rss"
+read SRV_RC RSS_KB CPU_MS < "$TMP/rss"
 echo "client: $(cat "$TMP/client.json")"
 echo "server final stats: $(cat "$TMP/server.out")"
 echo "server stderr:"
 sed 's/^/  /' "$TMP/server.err" | head -60
-echo "server: rc=$SRV_RC workers=$WORKERS peak_rss_kb=$RSS_KB peak_rss_mb=$(python3 -c "print('%.2f' % ($RSS_KB/1024))")"
+echo "server: rc=$SRV_RC workers=$WORKERS peak_rss_kb=$RSS_KB peak_rss_mb=$(python3 -c "print('%.2f' % ($RSS_KB/1024))") cpu_ms=$CPU_MS"
 echo "binary: build_ms=$((T1 - T0)) size=$(wc -c < "$TMP/http_event_server" | tr -d ' ') stripped=$(wc -c < "$TMP/http_event_server.stripped" | tr -d ' ')"
 if grep -q 'ERROR: \(AddressSanitizer\|LeakSanitizer\)' "$TMP/server.err"; then
   echo "FAIL: sanitizer report" >&2

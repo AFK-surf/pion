@@ -6,7 +6,8 @@
 # KEEP_ALIVE=1 sends every request of a client thread on one HTTP/1.1
 # keep-alive connection (bench_load --keep-alive) instead of one per request.
 #
-#   [KEEP_ALIVE=1] [BENCH_LOAD=<prebuilt client>] sh examples/http_kv_service/run_bench.sh <pionc> [conns=8] [reqs=500] [workers=8]
+#   [KEEP_ALIVE=1] [BENCH_LOAD=<prebuilt client>] [BENCH_MEASURE=<prebuilt benchmarks/tools/bench_measure>] \
+#     sh examples/http_kv_service/run_bench.sh <pionc> [conns=8] [reqs=500] [workers=8]
 set -eu
 PIONC="$1"
 CONNS="${2:-8}"
@@ -27,6 +28,12 @@ if [ -n "${BENCH_LOAD:-}" ]; then
 else
   "$CC" -O2 -pthread -o "$TMP/bench_load" "$HERE/bench_load.c"
 fi
+# BENCH_MEASURE: the prebuilt launcher that reads the server's peak RSS.
+if [ -n "${BENCH_MEASURE:-}" ]; then
+  cp "$BENCH_MEASURE" "$TMP/bench_measure"
+else
+  "$CC" -O2 -o "$TMP/bench_measure" "$HERE/../../benchmarks/tools/bench_measure.c"
+fi
 
 # Connections the server accepts: every request (or every client thread with
 # keep-alive), plus the final /stats call.
@@ -38,16 +45,10 @@ else
   TOTAL=$((CONNS * REQS + 1))
 fi
 mkfifo "$TMP/port.fifo"
-# Peak RSS of the server process (ru_maxrss: KiB on Linux, bytes on macOS).
-python3 - "$TMP/rss" "$TMP/http_kv_service" --port 0 --workers "$WORKERS" --max-conns "$TOTAL" \
-  --port-file "$TMP/port.fifo" > "$TMP/server.out" <<'PYEOF' &
-import resource, subprocess, sys
-rc = subprocess.call(sys.argv[2:])
-kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-if sys.platform == "darwin":
-    kb //= 1024
-open(sys.argv[1], "w").write("%d %d\n" % (rc, kb))
-PYEOF
+# Peak RSS of the server process, through a small C launcher (a Python wrapper
+# would report its own ~10 MB: see benchmarks/tools/bench_measure.c).
+"$TMP/bench_measure" usage "$TMP/rss" -- "$TMP/http_kv_service" --port 0 --workers "$WORKERS" \
+  --max-conns "$TOTAL" --port-file "$TMP/port.fifo" > "$TMP/server.out" &
 SRV=$!
 read PORT < "$TMP/port.fifo"
 set +e
@@ -55,10 +56,10 @@ set +e
 CLIENT_RC=$?
 set -e
 wait "$SRV"
-read SRV_RC RSS_KB < "$TMP/rss"
+read SRV_RC RSS_KB CPU_MS < "$TMP/rss"
 echo "client: $(cat "$TMP/client.json")"
 echo "server final stats: $(cat "$TMP/server.out")"
-echo "server: rc=$SRV_RC peak_rss_kb=$RSS_KB peak_rss_mb=$(python3 -c "print('%.2f' % ($RSS_KB/1024))")"
+echo "server: rc=$SRV_RC peak_rss_kb=$RSS_KB peak_rss_mb=$(python3 -c "print('%.2f' % ($RSS_KB/1024))") cpu_ms=$CPU_MS"
 echo "binary: build_ms=$((T1 - T0)) size=$(wc -c < "$TMP/http_kv_service" | tr -d ' ') stripped=$(wc -c < "$TMP/http_kv_service.stripped" | tr -d ' ')"
 if [ "$CLIENT_RC" -ne 0 ] || [ "$SRV_RC" -ne 0 ]; then
   echo "FAIL: http_kv_service load test (client rc=$CLIENT_RC, server rc=$SRV_RC)" >&2

@@ -379,6 +379,7 @@ fi
 
 # The KV load client is plain C: build it while `as` is still reachable.
 "$CC" -O2 -pthread -o "$OUT_DIR/bench_load" "$ROOT_DIR/examples/http_kv_service/bench_load.c"
+"$CC" -O2 -o "$OUT_DIR/bench_measure" "$ROOT_DIR/benchmarks/tools/bench_measure.c"
 
 # On x86_64 (`amd64_sysv`) and aarch64 (`arm64`), every object file comes straight from
 # `qbe --obj` (ELF64): a failing `as` first on PATH proves no step assembles text. On
@@ -1199,9 +1200,12 @@ rm -f "$OUT_DIR/http_event_server"
 KV_TEST="$("$PIONC" test --json "$ROOT_DIR/examples/http_kv_service")"
 echo "pionc_linux test --json examples/http_kv_service -> $KV_TEST"
 printf '%s' "$KV_TEST" | grep -q '"failed":0'
-BENCH_LOAD="$OUT_DIR/bench_load" sh "$ROOT_DIR/examples/http_kv_service/run_bench.sh" "$PIONC" 8 500 8
+BENCH_LOAD="$OUT_DIR/bench_load" BENCH_MEASURE="$OUT_DIR/bench_measure" sh "$ROOT_DIR/examples/http_kv_service/run_bench.sh" "$PIONC" 8 500 8
 # Same load over HTTP/1.1 keep-alive (one connection per client thread).
-KEEP_ALIVE=1 BENCH_LOAD="$OUT_DIR/bench_load" sh "$ROOT_DIR/examples/http_kv_service/run_bench.sh" "$PIONC" 8 500 8
+KEEP_ALIVE=1 BENCH_LOAD="$OUT_DIR/bench_load" BENCH_MEASURE="$OUT_DIR/bench_measure" sh "$ROOT_DIR/examples/http_kv_service/run_bench.sh" "$PIONC" 8 500 8
+
+# The benchmark tables of README.md and benchmarks/README.md are generated from benchmarks/results/*.json.
+python3 "$ROOT_DIR/scripts/bench-tables.py" --check
 
 echo "ALL LINUX ${LINUX_ARCH_LABEL} (${LINUX_TARGET}) NATIVE BUILD, SELF-HOST & BENCHMARK CHECKSUM GATES PASSED!"
 GATE_ELAPSED_S=$(( ($(now_ms) - T_GATE_START) / 1000 ))
