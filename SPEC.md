@@ -4005,7 +4005,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     That is atomic replacement, not durability: `path` never holds part of a body, but nothing is flushed to the device (no `fsync`, like curl or Go's `http.Get` + `io.Copy`);
     a caller that needs the file to survive a power loss syncs it after the download.
     Creating, writing or closing the temporary fails with `Io` and the `std/fs` cause, the rename with `Io` and no cause (the runtime `fs_rename` reports no system error);
-    any error removes the temporary file and leaves `path` untouched;
+    on any error `path` is untouched and the temporary file is removed (a failure to remove it is not reported);
     for a non-2xx final status (or an invalid request) nothing is created and the capped body is returned in `body` (an invalid request fails with its own kind, not `Io`). Memory stays bounded: a 100 MiB plain-HTTP download peaks at about 2.4 MiB RSS on Linux x86_64 (a `hello` is 1.7 MiB);
     over HTTPS the TLS library's own buffers come on top (OpenSSL: about 9.3 MiB in all;
     macOS Network.framework: about 24 MiB). `std/fetch/e2e` checks a bound with client and server in one process.
