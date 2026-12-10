@@ -898,11 +898,16 @@ class ChildGuard:
         self.stopped = False
 
     def spawn(self, argv, **kw):
-        """popen_group + registration, atomically; OSError once stopped."""
+        """popen_group + registration, atomically; OSError once stopped. A watchdog marks the
+        guard stopped without waiting for this lock (a process creation that hangs must not
+        delay its report); a child whose creation finished after that is killed here at once."""
         with self.lock:
             if self.stopped:
                 raise OSError(f"not starting {argv[0]}: the watchdog has stopped this process")
             p = popen_group(argv, **kw)
+            if self.stopped:
+                kill_tree(p, 0)
+                raise OSError(f"{argv[0]} started as the watchdog stopped this process; killed")
             self.procs.append(p)
             return p
 
@@ -1023,8 +1028,10 @@ class Watchdog:
                     continue
                 self.done = True
             end = time.monotonic() + self.grace_s
-            with self.guard.lock:
-                self.guard.stopped = True  # no child starts from now on
+            # No child starts from now on. Set without the guard's lock: a spawn stuck in process
+            # creation holds it, and the report must not wait for that (spawn re-checks the flag
+            # after creating; guard.stop below takes the lock within the grace window).
+            self.guard.stopped = True
             try:
                 self.on_expire()
             except Exception:
@@ -1655,13 +1662,51 @@ def cmd_status(argv) -> int:
         except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
             return None
 
+    owner_repo = "/".join(urllib.parse.urlparse(a.repo_url).path.strip("/").split("/")[:2])
+    shard_memo = {}
+    shard_lock = threading.Lock()
+
+    def api_found(path):
+        """True / False (HTTP 404) / None (unknown) for an anonymous API GET."""
+        try:
+            http_get(f"{a.api_url.rstrip('/')}/repos/{owner_repo}/{path}", deadline, 1 << 20, accept="application/vnd.github+json")
+            return True
+        except ToolchainMiss as e:
+            return False if "HTTP 404" in e.reason else None
+
+    def shard_problem(rev):
+        """Why nothing at all is published for `rev`, when its shard release is the reason: the
+        release was deleted while its tag remains (it must be re-created), or it never existed."""
+        tag = TOOLCHAIN_RELEASE_PREFIX + rev[0]
+        with shard_lock:
+            if tag in shard_memo:
+                return shard_memo[tag]
+        why = ""
+        if api_found(f"releases/tags/{tag}") is False:
+            has_tag = api_found(f"git/ref/tags/{tag}")
+            if has_tag is True:
+                why = (f"release `{tag}` is missing but its tag still exists: re-create the release for that tag "
+                       "(every package of this shard is unreachable until then)")
+            elif has_tag is False:
+                why = f"release `{tag}` does not exist (nothing has been published in this shard yet)"
+        with shard_lock:
+            shard_memo[tag] = why
+        return why
+
     def check(rev):
         with concurrent.futures.ThreadPoolExecutor(len(TOOLCHAIN_PLATFORMS)) as ex:
             res = dict(zip(TOOLCHAIN_PLATFORMS, ex.map(lambda p: published(rev, p), TOOLCHAIN_PLATFORMS)))
         # One platform known to be missing settles it; unknown only when none is known missing
         # and some could not be checked.
         complete = False if any(v is False for v in res.values()) else (True if all(v is True for v in res.values()) else None)
-        return {"rev": rev, "platforms": res, "complete": complete}
+        row = {"rev": rev, "platforms": res, "complete": complete}
+        # Single-commit diagnosis only: in the list mode an all-missing commit is common (docs-only
+        # pushes, superseded runs) and each shard query costs anonymous API quota.
+        if a.rev and all(v is False for v in res.values()):
+            why = shard_problem(rev)
+            if why:
+                row["shard_problem"] = why
+        return row
 
     try:
         if a.rev:
@@ -1669,7 +1714,6 @@ def cmd_status(argv) -> int:
             toolchain_asset(rev, TOOLCHAIN_PLATFORMS[0])
             rows = [check(rev)]
         else:
-            owner_repo = "/".join(urllib.parse.urlparse(a.repo_url).path.strip("/").split("/")[:2])
             body, _ = http_get(f"{a.api_url.rstrip('/')}/repos/{owner_repo}/commits?sha={urllib.parse.quote(a.branch)}"
                                f"&per_page={max(1, min(a.limit, 100))}", deadline, 4 << 20, accept="application/vnd.github+json")
             revs = [c["sha"] for c in json.loads(body) if isinstance(c, dict) and TOOLCHAIN_SHA_RE.fullmatch(c.get("sha", ""))]
@@ -1689,7 +1733,9 @@ def cmd_status(argv) -> int:
             marks = " ".join(f"{p}={'yes' if v else ('no' if v is False else '?')}" for p, v in r["platforms"].items())
             n = sum(1 for v in r["platforms"].values() if v)
             state = {True: "complete", None: "unknown "}.get(r["complete"], "none    " if n == 0 else "partial ")
-            print(f"{r['rev']}  {state}  {marks}")
+            if "release `" in r.get("shard_problem", "") and "missing" in r["shard_problem"]:
+                state = "no-release"
+            print(f"{r['rev']}  {state}  {marks}" + (f"  ({r['shard_problem']})" if r.get("shard_problem") else ""))
         if not a.rev:
             print(f"newest commit with all {len(TOOLCHAIN_PLATFORMS)} platforms: {result['complete'][0] if result['complete'] else 'none in range'}")
     return 0

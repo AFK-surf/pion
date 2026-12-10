@@ -9,6 +9,10 @@
 #        PION_SETUP_TEST_SKIP=toolchain sh scripts/test-setup-pion-ci.sh   # all but that section
 #        PION_SETUP_TEST_ONLY=toolchain-windows sh scripts/test-setup-pion-ci.sh   # its Windows-only cases (test-windows.sh)
 #        PION_SETUP_TEST_DEADLINE_S=<s>: exit 1 with what failed or never finished past <s> seconds
+# In GitHub Actions the toolchain section (PION_SETUP_TEST_ONLY=toolchain / toolchain-windows)
+# runs only when a file in TOOLCHAIN_INPUTS changed since the base (pull request: its base
+# commit; main push: the previous commit; anything it cannot tell: it runs). The check that
+# TOOLCHAIN_INPUTS covers every repository file the toolchain code refers to always runs.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -289,6 +293,7 @@ class MockGitHub:
         self.upload_422 = set()  # names whose upload answers 422 without storing anything
         self.api_garbage = False
         self.commits = []
+        self.orphan_tags = set()  # tags whose release was deleted (the tag remains)
         self.requests = []  # (method, path, has Authorization)
         self.next_id = 100
         self.clock = 0
@@ -349,6 +354,10 @@ class MockGitHub:
                         if rest[:2] == ["releases", "tags"]:
                             rel = mock.releases.get(rest[2])
                             return self.js(200, mock.public(rel)) if rel else self.js(404, {"message": "Not Found"})
+                        if rest[:3] == ["git", "ref", "tags"] and len(rest) == 4:
+                            if rest[3] in mock.releases or rest[3] in mock.orphan_tags:
+                                return self.js(200, {"ref": "refs/tags/" + rest[3], "object": {"type": "commit", "sha": "0" * 40}})
+                            return self.js(404, {"message": "Not Found"})
                         if rest[:1] == ["releases"] and len(rest) == 3 and rest[2] == "assets":
                             rel = next((r for r in mock.releases.values() if str(r["id"]) == rest[1]), None)
                             if not rel:
@@ -418,7 +427,7 @@ class MockGitHub:
                 with mock.lock:
                     if parts == ["api", "repos", "o", "r", "releases"]:
                         req = json.loads(data)
-                        if req["tag_name"] in mock.releases:
+                        if req["tag_name"] in mock.releases or req["tag_name"] in mock.orphan_tags:
                             return self.js(422, {"message": "Validation Failed", "errors": [{"code": "already_exists"}]})
                         rel = mock.rel(req["tag_name"][len("ci-toolchains-"):], req)
                         return self.js(201, mock.public(rel))
@@ -881,6 +890,67 @@ def remove_tree_tests(tmp):
           and "::warning title=setup-pion: leftover directory::" in buf.getvalue(), (why, buf.getvalue()))
 
 
+def gate_tests(tmp):
+    """toolchain_gate against a throwaway git history (needs git; not in the Windows subset)."""
+    git = shutil.which("git")
+    if not git:
+        return
+    repo = os.path.join(tmp, "gate-repo")
+    os.makedirs(repo)
+
+    def g(*a):
+        return subprocess.run([git, "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *a],
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    g("init", "-q")
+    write(os.path.join(repo, "a.txt"), b"1")
+    write(os.path.join(repo, "scripts", "ci-toolchain.py"), b"1")
+    g("add", "-A"); g("commit", "-q", "-m", "c1"); c1 = g("rev-parse", "HEAD")
+    write(os.path.join(repo, "a.txt"), b"2")
+    g("commit", "-q", "-am", "c2"); c2 = g("rev-parse", "HEAD")
+    write(os.path.join(repo, "scripts", "ci-toolchain.py"), b"2")
+    g("commit", "-q", "-am", "c3"); c3 = g("rev-parse", "HEAD")
+    # c4: the input moved out of the set (one file deleted, one added): still a change to it.
+    g("mv", "scripts/ci-toolchain.py", "scripts/moved.py")
+    g("commit", "-q", "-m", "c4"); c4 = g("rev-parse", "HEAD")
+
+    def gate(head, ev, payload):
+        g("checkout", "-q", "--detach", head)
+        pp = os.path.join(tmp, "event.json")
+        write(pp, json.dumps(payload).encode())
+        return toolchain_gate(repo, {"GITHUB_EVENT_NAME": ev, "GITHUB_EVENT_PATH": pp})
+
+    for label, (head, ev, payload, want) in {
+        "push_unrelated": (c2, "push", {"before": c1}, False),
+        "push_related": (c3, "push", {"before": c2}, True),
+        "pr_related": (c3, "pull_request", {"pull_request": {"base": {"sha": c1}}}, True),
+        "pr_unrelated": (c2, "pull_request", {"pull_request": {"base": {"sha": c1}}}, False),
+        "rename_out_of_set": (c4, "push", {"before": c3}, True),
+        "merge_group_related": (c3, "merge_group", {"merge_group": {"base_sha": c2, "head_sha": c3}}, True),
+        "merge_group_unrelated": (c2, "merge_group", {"merge_group": {"base_sha": c1, "head_sha": c2}}, False),
+        "new_branch": (c2, "push", {"before": "0" * 40}, True),
+        "dispatch": (c2, "workflow_dispatch", {}, True),
+        "unknown_base": (c2, "push", {"before": "f" * 40}, True),  # not in the repo, no origin: run
+    }.items():
+        run, why = gate(head, ev, payload)
+        check(f"tc.gate.{label}", run is want, why)
+    run, why = toolchain_gate(repo, {})
+    check("tc.gate.outside_actions", run is True, why)
+    # The gate's own time is not counted in PION_SETUP_TEST_DEADLINE_S: a 3 s gate under a 1.5 s
+    # deadline that decides "skip" exits 0 (counted, the deadline would fire in the middle of it).
+    if subprocess.run([git, "-C", REPO, "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode == 0:
+        pp = os.path.join(tmp, "event-head.json")
+        write(pp, json.dumps({"before": subprocess.run([git, "-C", REPO, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()}).encode())
+        e = dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_EVENT_PATH=pp, PION_SETUP_TEST_ONLY="toolchain-windows",
+                 PION_SETUP_TEST_DEADLINE_S="1.5", PION_SETUP_TEST_GATE_DELAY_S="3")
+        rd = subprocess.run(["sh", os.path.join(REPO, "scripts", "test-setup-pion-ci.sh")], env=e, capture_output=True, text=True, timeout=60)
+        check("tc.gate.not_in_deadline", rd.returncode == 0 and "skipped: no toolchain-related change" in rd.stdout
+              and "exceeded PION_SETUP_TEST_DEADLINE_S" not in rd.stderr, rd.stdout + rd.stderr)
+    run, why = toolchain_gate(repo, {"GITHUB_EVENT_NAME": "push", "GITHUB_EVENT_PATH": os.path.join(tmp, "missing.json")})
+    check("tc.gate.no_payload", run is True, why)
+    check("tc.gate.skip_names_base", "no toolchain-related change since " + c1[:12] in gate(c2, "push", {"before": c1})[1], c1)
+
+
 def guard_tests(tmp):
     """setup-pion-ci.py ChildGuard / Watchdog, shared by the fetch and the publisher (all hosts,
     Windows included). Test hooks are monkeypatches of this process's own module copy only."""
@@ -946,6 +1016,38 @@ time.sleep(60)
     total = end - float(armed.group(1)) if armed else None
     check("tc.watchdog.reports_before_cleanup", miss is not None and float(miss.group(1)) < 0.15 + 5, r.stdout + r.stderr)
     check("tc.watchdog.cleanup_window_bounded", r.returncode == 0 and total is not None and total < 0.15 + 0.5 + 5, (total, r.stdout + r.stderr))
+
+    # 3. A process creation that hangs (here 1.2 s) holds the guard's lock: the deadline still
+    #    reports at once, and the child, once created, is killed rather than left running.
+    script2 = os.path.join(tmp, "slow-spawn.py")
+    pidf = os.path.join(tmp, "slow-spawn.pid")
+    write(script2, (r"""
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("sp", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+real = m.popen_group
+def slow(argv, **kw):
+    time.sleep(1.2)  # a hung CreateProcess / fork
+    p = real(argv, **kw)
+    open(sys.argv[2], "w").write(str(p.pid))
+    return p
+m.popen_group = slow
+t0 = time.time()
+w = m.Watchdog(lambda: print("MISS %.3f" % (time.time() - t0), flush=True), 0, grace_s=3)
+w.arm(0.15)
+try:
+    w.guard.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
+    print("SPAWNED", flush=True)
+except OSError as e:
+    print("REFUSED", e, flush=True)
+time.sleep(60)
+""").encode())
+    r2 = subprocess.run([sys.executable, script2, SCRIPT, pidf], capture_output=True, text=True, timeout=60)
+    miss2 = re.search(r"MISS ([0-9.]+)", r2.stdout)
+    check("tc.watchdog.report_not_held_by_stuck_spawn", miss2 is not None and float(miss2.group(1)) < 1.0, r2.stdout + r2.stderr)
+    cpid = int(open(pidf).read()) if os.path.exists(pidf) else None
+    check("tc.watchdog.late_child_killed", cpid is None or gone_within(cpid), f"child {cpid} of a creation that finished after the deadline survived")
 
 
 def head_rev_tests(tmp):
@@ -1018,6 +1120,7 @@ def toolchain_tests(tmp):
     in the Linux lint step."""
     if not WIN_SUBSET:
         archive_unit_tests(tmp)
+        gate_tests(tmp)
     head_rev_tests(tmp)
     remove_tree_tests(tmp)
     guard_tests(tmp)
@@ -1317,6 +1420,14 @@ def publisher_tests(tmp, mock):
         pm2, _ = publish(tmp, mock, revm, ("Linux", "X64"), good)
         check(f"tc.publish.published_missing_{gone.split('/')[-1]}_refused", pm2.returncode == 1 and f"missing {gone}" in pm2.stdout
               and "publish done" not in pm2.stdout and mock.asset(nm + ".sha256") is None, pm2.stdout + pm2.stderr)
+
+    # P5i. The shard release was deleted but its tag remains: GitHub refuses to create the release
+    # again (422); the failure says so, distinct from an upload failure.
+    mock.orphan_tags.add("ci-toolchains-8")
+    n_r = len(mock.requests)
+    po2, _ = publish(tmp, mock, "8a" * 20, ("Linux", "X64"), good)
+    check("tc.publish.release_missing_tag_kept", po2.returncode == 1 and "release `ci-toolchains-8` is missing but its tag still exists" in po2.stdout
+          and "not an upload failure" in po2.stdout and not any(p_.startswith("/upload/") for m_, p_, _ in mock.writes(n_r)), po2.stdout + po2.stderr)
 
     # P5e. What is already published is checked too: an archive there whose checksum is missing
     # but which is not this commit's package (another run's bad upload) is a failure, never "done".
@@ -1777,6 +1888,26 @@ def status_tests(tmp, mock):
           and row["platforms"]["darwin-arm64"] is False and row.get("complete") is False, r.stdout + r.stderr)
     check("tc.status.anonymous", all(not auth for _, _, auth in mock.requests[n_req:]), mock.requests[n_req:])
     check("tc.status.archive_probed_not_downloaded", any(m_ == "HEAD" for m_, _, _ in mock.requests[n_req:]), mock.requests[n_req:])
+    # A shard whose release was deleted while its tag remains, and one that never had a release:
+    # each says why nothing is published, instead of looking like an ordinary "none".
+    mock.orphan_tags.add("ci-toolchains-e")
+    for rv_, want, state in (("e1" * 20, "release `ci-toolchains-e` is missing but its tag still exists", "no-release"),
+                             ("a1" * 20, "release `ci-toolchains-a` does not exist", "none")):
+        rj = json.loads(status("--rev", rv_).stdout or "{}")
+        row_ = (rj.get("rows") or [{}])[0]
+        rt = subprocess.run([PY, SCRIPT, "status", "--repo-url", mock.url + "/o/r", "--api-url", mock.url + "/api", "--rev", rv_],
+                            capture_output=True, text=True, timeout=60)
+        check(f"tc.status.shard_{state}", want in row_.get("shard_problem", "") and row_.get("complete") is False
+              and rt.stdout.split()[1:2] == [state] and want in rt.stdout, (rj, rt.stdout))
+    rp = json.loads(status("--rev", partial).stdout or "{}")
+    check("tc.status.partial_has_no_shard_problem", "shard_problem" not in ((rp.get("rows") or [{}])[0]), rp)
+    # The list mode never asks about shards (an all-missing commit is common there, and the
+    # anonymous API quota is 60 an hour per shared runner IP).
+    mock.commits = ["e1" * 20, "a1" * 20]
+    n_req = len(mock.requests)
+    rl = json.loads(status().stdout or "{}")
+    shard_reqs = [p_ for m_, p_, _ in mock.requests[n_req:] if "/releases/tags/" in p_ or "/git/ref/" in p_]
+    check("tc.status.list_mode_no_shard_queries", rl.get("ok") and shard_reqs == [] and all("shard_problem" not in r for r in rl.get("rows", [])), (shard_reqs, rl))
     mock.commits = [partial, sidecars_only, malformed, full, "b2" * 20]
     r = status()
     doc = json.loads(r.stdout or "{}")
@@ -1839,6 +1970,119 @@ def finish():
     sys.exit(0)
 
 
+# What the toolchain section tests: a change to any of these runs it in CI (toolchain_gate).
+# Conservative on purpose: when unsure whether a file matters, it is listed. Directories end in /.
+TOOLCHAIN_INPUTS = (
+    ".github/actions/setup-pion/",
+    "scripts/ci-toolchain.py",
+    "scripts/package-release.sh",   # the per-commit archive layout
+    "scripts/build-release.sh",     # the --release step ci-toolchain.py mirrors
+    "scripts/test-setup-pion-ci.sh",
+)
+# Repository files the toolchain code names that cannot change what the toolchain section tests
+# (each with why). Everything else it names must be in TOOLCHAIN_INPUTS (toolchain_inputs_complete).
+_CALLER = "a caller, named only in comments and usage text; the section never reads it, and running the section cannot catch a caller that stops calling it"
+TOOLCHAIN_NOT_INPUTS = {
+    "compiler/src/cli/main.pion": "named in a comment as where TOOLCHAIN_TARGETS' names come from; the section runs stand-in compilers",
+    ".github/workflows/ci.yml": _CALLER,
+    "scripts/test-windows.sh": _CALLER,
+    "scripts/test-linux.sh": _CALLER,
+    "scripts/verify-all.sh": _CALLER,
+}
+# The code whose references toolchain_inputs_complete reads.
+TOOLCHAIN_CODE = (
+    ".github/actions/setup-pion/setup-pion-ci.py",
+    ".github/actions/setup-pion/action.yml",
+    "scripts/ci-toolchain.py",
+    "scripts/test-setup-pion-ci.sh",
+)
+REPO = os.path.dirname(os.path.dirname(PUBLISHER))
+
+
+def toolchain_relevant(path):
+    return any(path.startswith(x) if x.endswith("/") else path == x for x in TOOLCHAIN_INPUTS)
+
+
+def toolchain_inputs_complete():
+    """Every repository file the toolchain code refers to (a path literal such as
+    `scripts/x.sh`, or os.path.join(ROOT, "a", "b")) is a TOOLCHAIN_INPUT or a listed
+    TOOLCHAIN_NOT_INPUT: a new dependency outside the set fails here, so the gate below cannot
+    silently skip a run that it should make. Directories (build arguments such as
+    compiler/src/core) are not files the section reads."""
+    lit = re.compile(r"(?<![\w./-])((?:\.github|scripts|runtime|compiler|std|tests|bootstrap|docs|tools|lean|vendor)/[\w./-]*\w)")
+    join = re.compile(r"""os\.path\.join\(\s*(?:ROOT|REPO)\s*,((?:\s*(?:"[^"]+"|'[^']+')\s*,?)+)\)""")
+    missing = []
+    for code in TOOLCHAIN_CODE:
+        with open(os.path.join(REPO, code), encoding="utf-8") as f:
+            text = f.read()
+        refs = set(lit.findall(text))
+        for m in join.finditer(text):
+            refs.add("/".join(a or b for a, b in re.findall(r""""([^"]+)"|'([^']+)'""", m.group(1))))
+        for ref in sorted(refs):
+            if os.path.isfile(os.path.join(REPO, ref)) and not toolchain_relevant(ref) and ref not in TOOLCHAIN_NOT_INPUTS:
+                missing.append(f"{code} -> {ref}")
+    return missing
+
+
+def toolchain_gate(repo=None, env=None):
+    """(run, why): in GitHub Actions, whether a TOOLCHAIN_INPUT changed since the base (pull
+    request: its base commit; merge queue: merge_group.base_sha; push: `before`); outside it, or
+    whenever the base or the diff cannot be had (each git call is cut at 8 s), run.
+    Known edge: a main push whose run was superseded in the concurrency group is not covered by
+    the next push's gate (its base is `before`); such changes ran this section in their own pull
+    request, and under a merge queue the edge goes away."""
+    repo = repo or REPO
+    env = os.environ if env is None else env
+    if env.get("PION_SETUP_TEST_GATE_DELAY_S"):  # this test script's own hook (tc.gate.not_in_deadline)
+        time.sleep(float(env["PION_SETUP_TEST_GATE_DELAY_S"]))
+    ev, payload_path = env.get("GITHUB_EVENT_NAME", ""), env.get("GITHUB_EVENT_PATH", "")
+    if not ev or not payload_path:
+        return True, "not a GitHub Actions run"
+    try:
+        with open(payload_path, encoding="utf-8") as f:
+            payload = json.load(f)
+        base = (payload.get("pull_request") or {}).get("base", {}).get("sha", "") if ev == "pull_request" else \
+            (payload.get("merge_group") or {}).get("base_sha", "") if ev == "merge_group" else \
+            payload.get("before", "") if ev == "push" else ""
+    except (OSError, ValueError, AttributeError) as e:
+        return True, f"cannot read the event payload ({e})"
+    if not re.fullmatch(r"[0-9a-f]{40}", base or "") or set(base) == {"0"}:
+        return True, f"no base commit for event {ev}"
+    git = shutil.which("git")
+    if not git and WIN:  # the Windows job has Git for Windows, not always on PATH
+        for cand in (r"C:\Program Files\Git\cmd\git.exe", r"C:\Program Files\Git\bin\git.exe"):
+            if os.path.isfile(cand):
+                git = cand
+                break
+    if not git:
+        return True, "no git to compare with the base"
+
+    # Never wait on a credential prompt (a 401 or an odd answer from the remote): no stdin, no
+    # terminal prompt, no credential-manager dialog.
+    genv = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+
+    def g(*args, timeout=8):
+        return subprocess.run([git, "-C", repo, *args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, env=genv)
+
+    try:
+        if g("cat-file", "-e", base + "^{commit}").returncode != 0:
+            # Names only: no blobs (the base tree holds a 7.5 MB seed), and a short cap.
+            g("fetch", "--no-tags", "--quiet", "--depth=1", "--filter=blob:none", "origin", base, timeout=8)
+        # --no-renames: names only, both sides of a rename (a moved input is a change to it),
+        # and no rename detection, which in this blob-less partial clone would fetch blobs one
+        # by one for every added/deleted pair.
+        r = g("diff", "--no-renames", "--name-only", base, "HEAD")
+    except (OSError, subprocess.SubprocessError) as e:
+        return True, f"cannot diff against {base[:12]} ({e})"
+    if r.returncode != 0:
+        return True, f"cannot diff against {base[:12]}: {r.stderr.strip()[:200]}"
+    hit = [n for n in r.stdout.splitlines() if toolchain_relevant(n)]
+    if hit:
+        return True, f"{len(hit)} toolchain-related change(s) since {base[:12]}: {', '.join(hit[:5])}"
+    return False, f"no toolchain-related change since {base[:12]}"
+
+
 # PION_SETUP_TEST_ONLY=toolchain: only the per-commit toolchain section (what the Windows CI job runs).
 ONLY = os.environ.get("PION_SETUP_TEST_ONLY", "")
 if ONLY not in ("", "toolchain", "toolchain-windows"):
@@ -1846,10 +2090,17 @@ if ONLY not in ("", "toolchain", "toolchain-windows"):
     sys.exit(2)
 WIN_SUBSET = ONLY == "toolchain-windows"
 _deadline = os.environ.get("PION_SETUP_TEST_DEADLINE_S", "")
-if _deadline:
-    # A hard limit of its own: past it, report what failed or never finished and exit 1 (inside a
-    # CI job with a hard cap, a failure with a log beats the whole job being cancelled).
-    def _expire(limit=float(_deadline), t0=time.time()):
+
+
+def start_deadline():
+    """A hard limit of its own: past it, report what failed or never finished and exit 1 (inside a
+    CI job with a hard cap, a failure with a log beats the whole job being cancelled). Started
+    only once the tests themselves start: the toolchain gate's own git calls are not counted."""
+    if not _deadline:
+        return
+    print(f"[deadline] {float(_deadline):g}s from now", flush=True)
+
+    def _expire(limit=float(_deadline)):
         time.sleep(limit)
         with CHECK_LOCK:
             for f in FAILS:
@@ -1860,13 +2111,24 @@ if _deadline:
             os._exit(1)
 
     threading.Thread(target=_expire, daemon=True).start()
+
+
 if ONLY in ("toolchain", "toolchain-windows"):
     t_start = time.time()
+    gap = toolchain_inputs_complete()
+    check("tc.inputs_complete", gap == [], "not in TOOLCHAIN_INPUTS (add them, or to TOOLCHAIN_NOT_INPUTS with why): " + "; ".join(gap))
+    run, why = toolchain_gate()
+    if not run:
+        print(f"skipped: {why} (toolchain section, PION_SETUP_TEST_ONLY={ONLY})")
+        finish()
+    print(f"running the toolchain section: {why}")
+    start_deadline()
     with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         toolchain_tests(tmp)
     print(f"[TIME] toolchain section: {time.time() - t_start:.1f}s ({', '.join(GROUP_TIMES)})")
     finish()
 
+start_deadline()
 with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
     ws = os.path.join(tmp, "ws")
     write(os.path.join(ws, "pion.lock"), b"lock-v1\n")

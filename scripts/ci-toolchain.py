@@ -519,8 +519,22 @@ def ensure_release(gh, rev):
             raise
     rel = get_release(gh, rev)
     if rel is None:
+        if tag_exists(gh, tag):
+            raise Fail(f"release `{tag}` is missing but its tag still exists: re-create the release for that tag "
+                       "(GitHub refuses to create it over the existing tag; every package of this shard is unreachable "
+                       "until then). This is not an upload failure")
         raise Fail(f"release {tag} neither created nor found")
     return rel
+
+
+def tag_exists(gh, tag):
+    try:
+        gh.request("GET", f"/git/ref/tags/{tag}")
+        return True
+    except HttpStatus as e:
+        if e.status == 404:
+            return False
+        raise
 
 
 def list_assets(gh, rel):
@@ -807,10 +821,15 @@ def main(argv):
         print("error: --keep must be >= 1", file=sys.stderr)
         return 2
     try:
-        return cmd_run(a)
+        rc = cmd_run(a)
     except Fail as e:
         warn("toolchain publish failed", f"{e} (downstream fetches of this commit miss and bootstrap from source)")
-        return 1
+        rc = 1
+    # Whoever claims first wins: if the watchdog already fired, it is reporting and exiting the
+    # process with 1; this thread must not race it to a different exit code.
+    if WATCHDOG is not None and not WATCHDOG.claim():
+        time.sleep(60)
+    return rc
 
 
 if __name__ == "__main__":
