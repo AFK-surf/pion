@@ -51,6 +51,18 @@ static void set_win_err(char *rec, int32_t cap, const char *ctx, DWORD err) {
     }
 }
 
+/* A failed CRT stdio call (`fflush`, `fread`): the Win32 code the CRT kept in
+ * `_doserrno` when it has one, else its `errno`, else `Other`. */
+static void crt_err(char *rec, int32_t cap, const char *ctx) {
+    DWORD de = (DWORD)_doserrno;
+    int e = errno;
+    if (de != 0) {
+        set_win_err(rec, cap, ctx, de);
+    } else {
+        set_err_k(rec, cap, e ? pion_ioerr_kind_from_errno(e) : PION_IOERR_OTHER, e, ctx);
+    }
+}
+
 /* `s` holds exactly `len` bytes with no embedded NUL. */
 static int is_clean_cstr(const char *s, int32_t len) {
     return s && len >= 0 && strlen(s) == (size_t)len;
@@ -108,7 +120,7 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
         if (n < cap) {
             char *out = wide_to_utf8(buf);
             free(buf);
-            if (!out) set_err(err_buf, err_cap, "executable path is not convertible to UTF-8");
+            if (!out) set_err_k(err_buf, err_cap, PION_IOERR_INVALID_DATA, 0, "executable path is not convertible to UTF-8");
             return out;
         }
         free(buf);
@@ -145,12 +157,12 @@ char *pion_os_cwd(char *err_buf, int32_t err_cap) {
 
 int32_t pion_os_chdir(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(path, len) || len == 0) {
-        set_err(err_buf, err_cap, "chdir: path must be non-empty and NUL-free");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "chdir: path must be non-empty and NUL-free");
         return -1;
     }
     WCHAR *w = utf8_to_wide(path);
     if (!w) {
-        set_err(err_buf, err_cap, "chdir: path is not valid UTF-8");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "chdir: path is not valid UTF-8");
         return -1;
     }
     BOOL ok = SetCurrentDirectoryW(w);
@@ -165,18 +177,18 @@ int32_t pion_os_chdir(const char *path, int32_t len, char *err_buf, int32_t err_
 
 static WCHAR *checked_env_key(const char *key, int32_t klen, char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(key, klen) || klen == 0 || strchr(key, '=')) {
-        set_err(err_buf, err_cap, "environment variable name must be non-empty and contain no '=' or NUL");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable name must be non-empty and contain no '=' or NUL");
         return NULL;
     }
     WCHAR *w = utf8_to_wide(key);
-    if (!w) set_err(err_buf, err_cap, "environment variable name is not valid UTF-8");
+    if (!w) set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable name is not valid UTF-8");
     return w;
 }
 
 int32_t pion_os_env_set(const char *key, int32_t klen, const char *val, int32_t vlen,
                         char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(val, vlen)) {
-        set_err(err_buf, err_cap, "environment variable value must not contain NUL");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable value must not contain NUL");
         return -1;
     }
     WCHAR *wk = checked_env_key(key, klen, err_buf, err_cap);
@@ -184,7 +196,7 @@ int32_t pion_os_env_set(const char *key, int32_t klen, const char *val, int32_t 
     WCHAR *wv = utf8_to_wide(val);
     if (!wv) {
         free(wk);
-        set_err(err_buf, err_cap, "environment variable value is not valid UTF-8");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable value is not valid UTF-8");
         return -1;
     }
     BOOL ok = SetEnvironmentVariableW(wk, wv);
@@ -213,9 +225,16 @@ int32_t pion_os_env_unset(const char *key, int32_t klen, char *err_buf, int32_t 
 
 /* Reads stdin until EOF in binary mode (no CRLF translation, no Ctrl+Z EOF),
  * through the same CRT `stdin` buffer `read_line` uses. */
-uint8_t *pion_os_stdin_read_all(int32_t *len_out, char *err_buf, int32_t err_cap) {
+uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, int32_t err_cap) {
     (void)_setmode(_fileno(stdin), _O_BINARY);
-    size_t cap = 65536, len = 0;
+    /* More than `max` bytes (`max` + 1 read) is FileTooLarge; `max` <= 1 GiB
+     * keeps the length an int32_t. */
+    if (max < 0) max = 0;
+    if (max > (int64_t)1 << 30) max = (int64_t)1 << 30;
+    size_t limit = (size_t)max + 1u;
+    size_t cap = limit < 65536u ? limit : 65536u, len = 0;
+    char too_large[64];
+    snprintf(too_large, sizeof(too_large), "stdin input exceeds %lld bytes", (long long)max);
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
         set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
@@ -223,27 +242,28 @@ uint8_t *pion_os_stdin_read_all(int32_t *len_out, char *err_buf, int32_t err_cap
     }
     for (;;) {
         if (len == cap) {
-            if (cap >= (size_t)INT32_MAX / 2u) {
-                free(buf);
-                set_err(err_buf, err_cap, "stdin input exceeds 1 GiB");
-                return NULL;
-            }
-            uint8_t *nb = (uint8_t *)realloc(buf, cap * 2u);
+            size_t ncap = cap * 2u > limit ? limit : cap * 2u;
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap);
             if (!nb) {
                 free(buf);
                 set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
                 return NULL;
             }
             buf = nb;
-            cap *= 2u;
+            cap = ncap;
         }
         size_t n = fread(buf + len, 1, cap - len, stdin);
         len += n;
+        if (len > (size_t)max) {
+            free(buf);
+            set_err_k(err_buf, err_cap, PION_IOERR_FILE_TOO_LARGE, 0, too_large);
+            return NULL;
+        }
         if (n == 0) {
             if (ferror(stdin)) {
                 clearerr(stdin);
                 free(buf);
-                set_err(err_buf, err_cap, "read stdin failed");
+                crt_err(err_buf, err_cap, "read stdin failed");
                 return NULL;
             }
             break;
@@ -578,9 +598,11 @@ int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
     FILE *f = s == 2 ? stderr : stdout;
     const char *what = s == 2 ? "write stderr failed" : "write stdout failed";
     _lock_file(f);
+    errno = 0;
+    _doserrno = 0;
     if (fflush(f) != 0) {
+        crt_err(err_buf, err_cap, s == 2 ? "flush stderr failed" : "flush stdout failed");
         _unlock_file(f);
-        set_err(err_buf, err_cap, s == 2 ? "flush stderr failed" : "flush stdout failed");
         return -1;
     }
     intptr_t raw = _get_osfhandle(s);
@@ -656,9 +678,9 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
         size_t take = avail < (long)max ? (size_t)avail : (size_t)max;
         size_t n = fread(buf, 1, take, stdin);
         if (n == 0 && ferror(stdin)) {
+            crt_err(err_buf, err_cap, "read stdin failed");
             clearerr(stdin);
             _unlock_file(stdin);
-            set_err(err_buf, err_cap, "read stdin failed");
             return -1;
         }
         out = (int32_t)n;
@@ -854,6 +876,55 @@ int32_t pion_os_test_utc_offset_fixed(int64_t secs, int32_t bias_minutes, int32_
     return utc_offset_in(NULL, &tz, secs, off_out, err_buf, err_cap);
 }
 
+/* Test hook: `len >= 0` makes fd 0 a pipe holding `data` then EOF (saving the
+ * real stdin, `len` <= 4096); `len < 0` puts the real stdin back. */
+static int g_saved_stdin = -1;
+
+int32_t pion_os_test_stdin_bytes(const uint8_t *data, int32_t len) {
+    if (len >= 0) {
+        int fds[2];
+        if (len > 4096 || _pipe(fds, 8192, _O_BINARY) != 0) return -1;
+        if (g_saved_stdin < 0) g_saved_stdin = _dup(0);
+        if (g_saved_stdin < 0 || _write(fds[1], data, (unsigned)len) != len || _dup2(fds[0], 0) != 0) return -1;
+        _close(fds[0]);
+        _close(fds[1]);
+    } else {
+        if (g_saved_stdin < 0 || _dup2(g_saved_stdin, 0) != 0) return -1;
+        _close(g_saved_stdin);
+        g_saved_stdin = -1;
+    }
+    clearerr(stdin);
+    return 0;
+}
+
+int32_t pion_os_test_mkdir(const char *path, int32_t mode) {
+    (void)mode;
+    return CreateDirectoryA(path, NULL) ? 0 : -1;
+}
+
+int32_t pion_os_test_chmod(const char *path, int32_t mode) {
+    (void)path;
+    (void)mode;
+    return -1;
+}
+
+int32_t pion_os_test_rmdir(const char *path) {
+    return RemoveDirectoryA(path) ? 0 : -1;
+}
+
+/* Windows: no POSIX modes to deny a directory with; the PermissionDenied and
+ * deleted-cwd cases are POSIX only. */
+/* Test hook: one greppable stderr line (kept in CI logs) for a skipped case. */
+int32_t pion_os_test_note(const char *line) {
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+    return 0;
+}
+
+int32_t pion_os_test_perms_apply(void) {
+    return 0;
+}
+
 /* Test hook (not part of the Pion API): run the registered handler routine
  * as Windows would for Ctrl+Break (whatever `sig` is). (A real Ctrl+Break to
  * the caller's console lives in the std/os e2e app, csrc/group_win.c,
@@ -912,7 +983,8 @@ char *pion_os_environ(int64_t *len_out) {
         return NULL;
     }
     for (LPWCH e = block; *e; e += wcslen(e) + 1) {
-        if (e[0] == L'=') continue;
+        /* Hidden `=C:=C:\` entries pass through: parse_environ (os.pion) skips
+         * every entry with an empty name, the same rule on every platform. */
         int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, e, -1, NULL, 0, NULL, NULL);
         if (n <= 0) continue; /* not valid UTF-16: env_get gives None for it too */
         if (off + (size_t)n > cap) {

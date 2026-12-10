@@ -11,6 +11,22 @@ extern "C" fn c_os_test_signal_self(sig : Int) -> Int = "pion_os_test_signal_sel
 
 extern "C" fn c_os_test_stdout_closed_pipe(on : Int) -> Int = "pion_os_test_stdout_closed_pipe"
 
+extern "C" fn c_os_test_stdin_bytes(data : Ptr, len : Int) -> Int = "pion_os_test_stdin_bytes"
+
+extern "C" fn c_os_test_mkdir(path : Ptr, mode : Int) -> Int = "pion_os_test_mkdir"
+
+extern "C" fn c_os_test_chmod(path : Ptr, mode : Int) -> Int = "pion_os_test_chmod"
+
+extern "C" fn c_os_test_rmdir(path : Ptr) -> Int = "pion_os_test_rmdir"
+
+extern "C" fn c_os_test_perms_apply() -> Int = "pion_os_test_perms_apply"
+
+extern "C" fn c_os_test_note(line : Ptr) -> Int = "pion_os_test_note"
+
+fn note(line : String) -> Unit {
+  let _ = c_os_test_note(line.as_cstr())
+}
+
 extern "C" fn c_os_test_utc_offset_fixed(
   secs : Int64,
   bias_minutes : Int,
@@ -42,13 +58,6 @@ fn is_absolute(p : String) -> Bool {
   }
 }
 
-fn expect_err(r : Result[Unit, String], what : String) -> Unit {
-  match r {
-    Ok(_) => debug_assert(false, what + " must fail")
-    Err(e) => debug_assert(e.length() > 0, what + " error message")
-  }
-}
-
 /// `r` failed with kind `k`.
 fn expect_kind[T](r : Result[T, ioerr::IoError], k : ioerr::ErrorKind, what : String) -> Unit {
   match r {
@@ -75,10 +84,10 @@ fn expect_stream_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
   }
 }
 
-fn expect_ok(r : Result[Unit, String], what : String) -> Unit {
+fn expect_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
   match r {
     Ok(_) => ()
-    Err(e) => debug_assert(false, what + " failed: " + e)
+    Err(e) => debug_assert(false, what + " failed: " + e.message)
   }
 }
 
@@ -86,29 +95,82 @@ test "pid, current_exe and cwd describe this process" {
   debug_assert(c_os_pid() > 0, "pid > 0")
   match current_exe_impl() {
     Ok(p) => debug_assert(is_absolute(p) && !p.contains("\u{0}"), "current_exe absolute: " + p)
-    Err(e) => debug_assert(false, "current_exe failed: " + e)
+    Err(e) => debug_assert(false, "current_exe failed: " + e.message)
   }
   match cwd_impl() {
     Ok(d) => debug_assert(is_absolute(d), "cwd absolute: " + d)
-    Err(e) => debug_assert(false, "cwd failed: " + e)
+    Err(e) => debug_assert(false, "cwd failed: " + e.message)
   }
 }
 
-test "chdir validates its path and round-trips" {
-  let here = match cwd_impl() {
-    Ok(d) => d
-    Err(e) => {
-      debug_assert(false, "cwd failed: " + e)
-      return
-    }
-  }
-  expect_err(chdir_impl(""), "empty path")
-  expect_err(chdir_impl(here + "/pion-os-missing-dir-xyz"), "missing dir")
-  expect_err(chdir_impl("a\u{0}b"), "embedded NUL")
-  expect_ok(chdir_impl(here), "chdir(cwd)")
+fn here_dir() -> String {
   match cwd_impl() {
-    Ok(d) => debug_assert(d == here, "cwd unchanged: " + d)
-    Err(e) => debug_assert(false, "cwd failed: " + e)
+    Ok(d) => d
+    Err(e) => panic("cwd failed: " + e.message)
+  }
+}
+
+test "chdir: InvalidInput, NotFound, NotADirectory, PermissionDenied, and a round trip" {
+  let here = here_dir()
+  expect_kind(chdir_impl(""), ioerr::ErrorKind::InvalidInput, "empty path")
+  expect_kind(chdir_impl("a\u{0}b"), ioerr::ErrorKind::InvalidInput, "embedded NUL")
+  expect_kind(chdir_impl(here + "/pion-os-missing-dir-xyz"), ioerr::ErrorKind::NotFound, "missing dir")
+  match current_exe_impl() {
+    Ok(exe) => expect_kind(chdir_impl(exe), ioerr::ErrorKind::NotADirectory, "a regular file")
+    Err(e) => panic("current_exe: " + e.message)
+  }
+  if c_os_test_perms_apply() != 0 {
+    // A directory without search permission (mode 000), POSIX non-root only.
+    let locked = "/tmp/pion-os-locked-" + c_os_pid().to_string()
+    debug_assert(c_os_test_mkdir(locked.as_cstr(), 0) == 0, "mkdir " + locked)
+    expect_kind(chdir_impl(locked), ioerr::ErrorKind::PermissionDenied, "mode 000 directory")
+    let _ = c_os_test_chmod(locked.as_cstr(), 448)
+    debug_assert(c_os_test_rmdir(locked.as_cstr()) == 0, "rmdir " + locked)
+  } else {
+    note("std/os test: no permission checks here (Windows or root), chdir PermissionDenied case SKIPPED")
+  }
+  expect_ok(chdir_impl(here), "chdir(cwd)")
+  debug_assert(here_dir() == here, "cwd unchanged")
+}
+
+test "cwd of a deleted directory is NotFound (POSIX)" {
+  if is_windows() {
+    // Windows refuses to delete a process's current directory.
+    note("std/os test: a current directory cannot be deleted on Windows, cwd NotFound case SKIPPED")
+    return
+  }
+  let here = here_dir()
+  let gone = "/tmp/pion-os-gone-" + c_os_pid().to_string()
+  debug_assert(c_os_test_mkdir(gone.as_cstr(), 448) == 0, "mkdir " + gone)
+  expect_ok(chdir_impl(gone), "chdir into it")
+  debug_assert(c_os_test_rmdir(gone.as_cstr()) == 0, "rmdir the current directory")
+  let r = cwd_impl()
+  expect_ok(chdir_impl(here), "chdir back")
+  expect_kind(r, ioerr::ErrorKind::NotFound, "cwd after rmdir")
+}
+
+/// `stdin_read_all_impl(max)` over a stdin that holds `data` then EOF.
+fn read_all_from(data : String, max : Int64) -> Result[Bytes, ioerr::IoError] {
+  debug_assert(c_os_test_stdin_bytes(data.as_cstr(), data.length()) == 0, "stdin pipe")
+  let r = stdin_read_all_impl(max)
+  debug_assert(c_os_test_stdin_bytes(ptr_null(), -1) == 0, "stdin restored")
+  r
+}
+
+test "stdin_read_all_bytes: up to the limit, then FileTooLarge" {
+  match read_all_from("hello", 5L) {
+    Ok(b) => debug_assert(b.to_string() == "hello", "exactly the limit: " + b.to_string())
+    Err(e) => panic("5 bytes, limit 5: " + e.message)
+  }
+  expect_kind(read_all_from("hello", 4L), ioerr::ErrorKind::FileTooLarge, "one byte over the limit")
+  match read_all_from("", 0L) {
+    Ok(b) => debug_assert(b.length() == 0, "empty input")
+    Err(e) => panic("empty input: " + e.message)
+  }
+  expect_kind(read_all_from("x", 0L), ioerr::ErrorKind::FileTooLarge, "limit 0")
+  match read_all_from("x", 1073741824L) {
+    Ok(b) => debug_assert(b.to_string() == "x", "default limit")
+    Err(e) => panic("default limit: " + e.message)
   }
 }
 
@@ -118,12 +180,12 @@ test "env_set / env_unset validate keys and values" {
   expect_ok(env_set_impl(key, ""), "env_set empty value")
   expect_ok(env_unset_impl(key), "env_unset")
   expect_ok(env_unset_impl(key), "env_unset of a missing variable")
-  expect_err(env_set_impl("", "x"), "empty key")
-  expect_err(env_set_impl("A=B", "x"), "key with =")
-  expect_err(env_set_impl("A\u{0}B", "x"), "key with NUL")
-  expect_err(env_set_impl(key, "a\u{0}b"), "value with NUL")
-  expect_err(env_unset_impl(""), "unset empty key")
-  expect_err(env_unset_impl("A=B"), "unset key with =")
+  expect_kind(env_set_impl("", "x"), ioerr::ErrorKind::InvalidInput, "empty key")
+  expect_kind(env_set_impl("A=B", "x"), ioerr::ErrorKind::InvalidInput, "key with =")
+  expect_kind(env_set_impl("A\u{0}B", "x"), ioerr::ErrorKind::InvalidInput, "key with NUL")
+  expect_kind(env_set_impl(key, "a\u{0}b"), ioerr::ErrorKind::InvalidInput, "value with NUL")
+  expect_kind(env_unset_impl(""), ioerr::ErrorKind::InvalidInput, "unset empty key")
+  expect_kind(env_unset_impl("A=B"), ioerr::ErrorKind::InvalidInput, "unset key with =")
 }
 
 test "isatty rejects out-of-range fds and exit_code_for_signal follows 128 + sig" {
@@ -538,12 +600,27 @@ test "environ lists the live environment, set and unset included" {
   debug_assert(environ_value(environ_impl(), key) is None, "unset variable gone")
 }
 
-test "parse_environ: first occurrence wins, Windows names fold case" {
-  let block = "A=1\u{0}B=x=y\u{0}A=2\u{0}noeq\u{0}=C:=C:\\\u{0}path=p\u{0}PATH=P\u{0}".to_bytes()
-  let posix = parse_environ(block, false)
-  debug_assert(environ_value(posix, "A") == Some("1"), "first A")
-  debug_assert(environ_value(posix, "B") == Some("x=y"), "value with '='")
-  debug_assert(environ_value(posix, "path") == Some("p") && environ_value(posix, "PATH") == Some("P"), "POSIX names are case-sensitive")
-  let win = parse_environ(block, true)
-  debug_assert(environ_value(win, "path") == Some("p") && environ_value(win, "PATH") is None, "Windows: Path and PATH are one name")
+fn pairs_str(env : Array[(String, String)]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < env.length() {
+    let (k, v) = env[i]
+    sb.write_string("[" + k + "|" + v + "]")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "parse_environ: first occurrence wins, empty names skipped, Windows names fold case" {
+  let block = "A=1\u{0}B=x=y\u{0}A=2\u{0}noeq\u{0}=C:=C:\\\u{0}=FOO=bar\u{0}=\u{0}E=\u{0}path=p\u{0}PATH=P\u{0}".to_bytes()
+  // The whole result, in order: `noeq` (no '='), `=C:=C:\`, `=FOO=bar` and `=`
+  // (empty names) are skipped; `E=` keeps its empty value.
+  let posix = pairs_str(parse_environ(block, false))
+  debug_assert(posix == "[A|1][B|x=y][E|][path|p][PATH|P]", "POSIX: " + posix)
+  let win = pairs_str(parse_environ(block, true))
+  debug_assert(win == "[A|1][B|x=y][E|][path|p]", "Windows: " + win)
+  // Edge blocks: empty, one entry without a trailing NUL, only skipped entries.
+  debug_assert(pairs_str(parse_environ("".to_bytes(), false)) == "", "empty block")
+  debug_assert(pairs_str(parse_environ("K=v".to_bytes(), false)) == "[K|v]", "no trailing NUL")
+  debug_assert(pairs_str(parse_environ("=\u{0}==\u{0}noeq\u{0}".to_bytes(), false)) == "", "nothing named")
 }

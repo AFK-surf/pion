@@ -587,12 +587,14 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     DWORD quiet = mode & ~(DWORD)(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT |
                                   ENABLE_VIRTUAL_TERMINAL_INPUT);
     const char *what = NULL;
+    int32_t what_kind = PION_IOERR_OTHER; /* the kind of `what` when `err` is 0 */
     DWORD err = 0;
     size_t cap = 128, len = 0;
     WCHAR *w = (WCHAR *)malloc(cap * sizeof(WCHAR));
     int done = 0, ctrl_c = 0, aborted = 0;
     if (!w) {
         what = "read_password: out of memory";
+        what_kind = PION_IOERR_OUT_OF_MEMORY;
     } else if (!SetConsoleMode(in, quiet)) {
         err = GetLastError();
         what = "read_password: SetConsoleMode failed";
@@ -656,6 +658,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
             }
         } else if (len + 1 >= 32768) {
             what = "read_password: line longer than 32 Ki characters";
+            what_kind = PION_IOERR_INVALID_DATA;
         } else {
             if (len + 2 > cap) {
                 /* Grow by copying, so the old block is wiped, not left
@@ -663,6 +666,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
                 WCHAR *nw = (WCHAR *)malloc(cap * 2 * sizeof(WCHAR));
                 if (!nw) {
                     what = "read_password: out of memory";
+                    what_kind = PION_IOERR_OUT_OF_MEMORY;
                     break;
                 }
                 memcpy(nw, w, len * sizeof(WCHAR));
@@ -714,7 +718,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     if (what) {
         free_secret(w, cap);
         if (err) set_win_err(err_buf, err_cap, what, err);
-        else set_err(err_buf, err_cap, PION_IOERR_OTHER, 0, what);
+        else set_err(err_buf, err_cap, what_kind, 0, what);
         return NULL;
     }
     /* Ctrl+Z alone on the line is the console's EOF. */

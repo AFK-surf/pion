@@ -383,6 +383,20 @@ expect "$HELP" '^usage: mytool \[--json\] <command>' "cli --help"
 [ "$("$W/mytool_bin" greet 'a"b\c' --json)" = '{"greeting":"Hello, a\"b\\c!"}' ] || fail "cli --json escapes through std/json"
 CWD_JSON="$("$W/mytool_bin" cwd --json)"
 expect "$CWD_JSON" '^{"cwd":"' "cli cwd --json"
+# The error path of the skeleton: os::cwd's IoError printed through to_string,
+# exit 1 (POSIX only: Windows cannot delete a process's current directory).
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) echo "SKIP: std_bundled 11) cli cwd error path (Windows cannot delete the current directory)" ;;
+  *)
+    mkdir "$W/gone_cwd"
+    set +e
+    (cd "$W/gone_cwd" && rmdir "$W/gone_cwd" && "$W/mytool_bin" cwd > "$W/g.out" 2> "$W/g.err")
+    GRC=$?
+    set -e
+    [ "$GRC" = 1 ] || fail "cli cwd in a deleted directory must exit 1, got $GRC"
+    expect "$(cat "$W/g.err")" '^error: ..*' "cli cwd error goes to stderr as 'error: <message>'"
+    ;;
+esac
 set +e
 "$W/mytool_bin" frobnicate > "$W/u.out" 2> "$W/u.err"
 URC=$?

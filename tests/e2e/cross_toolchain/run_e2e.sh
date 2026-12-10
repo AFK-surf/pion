@@ -66,7 +66,7 @@ fn main(w : World) -> Unit {
   io_println(w, "xapp windows=" + os::is_windows().to_string() + " float=" + acc.to_string())
   match os::cwd(w) {
     Ok(_) => io_println(w, "cwd ok")
-    Err(e) => io_println(w, "cwd err " + e)
+    Err(e) => io_println(w, "cwd err " + e.message)
   }
 }
 EOF

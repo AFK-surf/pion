@@ -70,7 +70,7 @@ fn fails_cause(
         (Some(c), None) => check(false, what + ": unexpected cause " + ioerr::kind_name(c.kind))
         (None, Some(k)) => check(false, what + ": no cause, want " + ioerr::kind_name(k))
       }
-      // The cause's text is already in the message, said once.
+      // to_string prints the message once; the cause is not repeated in it.
       check(e.to_string() == "fetch " + fetch::kind_name(e.kind) + ": " + e.message, what + ": to_string format")
       e.to_string()
     }
@@ -226,6 +226,9 @@ fn handle_origin(w : World, fd : Int, piece : String) -> Bool {
     out = http_resp("404 Not Found", "", "nope")
   } else if p == "/bad/status" {
     out = "HTTP/1.1 2x0 OK\r\n\r\n"
+  } else if req.method == "CONNECT" && p.starts_with("garbage.") {
+    // Used as a proxy: a CONNECT answer that is not HTTP.
+    out = "garbage\r\n\r\n"
   } else if p == "/bad/garbage" {
     out = "garbage\r\n\r\n"
   } else if p == "/bad/chunk" {
@@ -610,11 +613,22 @@ fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
     check(pe.contains("not connected within 300 ms"), pe)
     let pt = direct("GET", "http://127.0.0.1:" + full.to_string() + "/")
     pt.timeout_ms = 300
-    let _ = fails(fetch::send(w, pt), fetch::ErrorKind::Timeout, "total timeout during TCP connect")
+    let _ = fails_cause(fetch::send(w, pt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "total timeout during TCP connect")
     let pp = fetch::request("GET", "http://example.invalid/")
     pp.proxy = fetch::Proxy::Via("http://127.0.0.1:" + full.to_string())
     pp.connect_timeout_ms = 300
-    let _ = fails(fetch::send(w, pp), fetch::ErrorKind::ConnectTimeout, "proxy connect timeout")
+    let _ = fails_cause(fetch::send(w, pp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "proxy connect timeout")
+    // HTTPS through a proxy: the TCP connect to the proxy is part of the
+    // CONNECT budget, and the rebuilt ConnectTimeout keeps the dial cause.
+    let tp = fetch::request("GET", "https://example.invalid/")
+    tp.proxy = fetch::Proxy::Via("http://127.0.0.1:" + full.to_string())
+    tp.connect_timeout_ms = 300
+    let te = fails_cause(fetch::send(w, tp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect timeout")
+    check(te.contains("proxy 127.0.0.1:" + full.to_string() + " not connected within 300 ms (CONNECT)"), te)
+    let tt = fetch::request("GET", "https://example.invalid/")
+    tt.proxy = fetch::Proxy::Via("http://127.0.0.1:" + full.to_string())
+    tt.timeout_ms = 300
+    let _ = fails_cause(fetch::send(w, tt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect under the total timeout")
   }
   let c = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
   c.connect_timeout_ms = 300
@@ -651,6 +665,12 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
   let bad = fetch::request("GET", base + "/cl")
   bad.proxy = fetch::Proxy::Via("socks5://127.0.0.1:1")
   let _ = fails(fetch::send(w, bad), fetch::ErrorKind::Proxy, "socks proxy refused")
+  // A proxy whose CONNECT answer is not HTTP: Protocol rebuilt as Proxy, with
+  // the (absent) cause of the protocol error carried over.
+  let gp = fetch::request("GET", "https://garbage.example/")
+  gp.proxy = fetch::Proxy::Via(base)
+  let ge = fails_cause(fetch::send(w, gp), fetch::ErrorKind::Proxy, None, "garbage CONNECT answer")
+  check(ge.contains("CONNECT: "), ge)
   if tls_port > 0 {
     let tun = fetch::request("GET", "https://localhost:" + tls_port.to_string() + "/hello")
     tun.proxy = fetch::Proxy::Via("http://u:p@127.0.0.1:" + proxy_port.to_string())
@@ -676,7 +696,8 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
   stall.connect_timeout_ms = 250
   stall.read_timeout_ms = 3000
   let t0 = clock_monotonic_us()
-  let se = fails(fetch::send(w, stall), fetch::ErrorKind::ConnectTimeout, "CONNECT stall")
+  // A CONNECT that times out on the socket read has no system error: no cause.
+  let se = fails_cause(fetch::send(w, stall), fetch::ErrorKind::ConnectTimeout, None, "CONNECT stall")
   let dt = (clock_monotonic_us() - t0) / 1000L
   check(dt < 3000L && se.contains("250 ms"), "CONNECT stall took " + dt.to_string() + " ms: " + se)
   let stall2 = fetch::request("GET", "https://stall.invalid/")

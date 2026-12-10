@@ -111,7 +111,10 @@ pub enum ErrorKind {
 /// containing URL passwords) and, when the failure came from a system call,
 /// its `cause` (`ioerr::IoError`: `ConnectionRefused`, `HostNotFound`,
 /// `StorageFull`, ...; Rust `ureq::Error::Io`, Go `errors.As`). `message`
-/// already carries the cause's text. `to_string` gives `fetch <kind>:
+/// carries the cause's text, except for the connect timeouts (`ConnectTimeout`,
+/// or `Timeout` when the total budget ran out first): their `message` names the
+/// budget that ran out (`... not connected within <n> ms`) and the cause holds
+/// what the connect itself saw. `to_string` gives `fetch <kind>:
 /// <message>` and is an `#into` conversion, so `?` works in functions
 /// returning `Result[_, String]`.
 pub struct FetchError {
@@ -673,9 +676,11 @@ fn tunnel_open(w : World, u : Url, proxy : Url, req : Request, d : Deadline) -> 
   let (ms, by_total) = connect_budget(d, cto)?
   let cd = if ms > 0 { deadline_new(ms, d.idle_ms) } else { d }
   let shown = url_host_header(proxy)
+  // A new error built from `e` keeps `e.cause` (the dial error of a timed-out
+  // TCP connect to the proxy).
   let lift_budget = fn(e : FetchError) -> FetchError {
     if ms > 0 && e.kind == ErrorKind::Timeout {
-      connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT")
+      FetchError::{ ..connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT"), cause: e.cause }
     } else {
       e
     }
@@ -704,7 +709,13 @@ fn tunnel_open(w : World, u : Url, proxy : Url, req : Request, d : Deadline) -> 
     Ok(hr) => hr
     Err(e) => {
       conn_close(w, c)
-      return Err(if e.kind == ErrorKind::Protocol { ferr(ErrorKind::Proxy, "CONNECT: " + e.message) } else { lift_budget(e) })
+      return Err(
+        if e.kind == ErrorKind::Protocol {
+          FetchError::{ ..e, kind: ErrorKind::Proxy, message: "CONNECT: " + e.message }
+        } else {
+          lift_budget(e)
+        },
+      )
     }
   }
   if rh.status < 200 || rh.status > 299 {

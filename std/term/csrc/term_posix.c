@@ -338,11 +338,13 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     quiet.c_iflag |= ICRNL;
     int err = 0;
     const char *what = NULL;
+    int32_t what_kind = PION_IOERR_OTHER; /* the kind of `what` when `err` is 0 */
     size_t cap = 128, len = 0;
     char *out = (char *)malloc(cap);
     int done = 0, eof = 0;
     if (!out) {
         what = "read_password: out of memory";
+        what_kind = PION_IOERR_OUT_OF_MEMORY;
     } else if (g_pw_sig != 0) {
         /* A signal arrived before echo went off: no prompt, no read. */
     } else if (tcsetattr(0, TCSANOW, &quiet) != 0) {
@@ -407,11 +409,13 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
         if (len + 2 > cap) {
             if (cap >= (1u << 16)) {
                 what = "read_password: line longer than 64 KiB";
+                what_kind = PION_IOERR_INVALID_DATA;
                 break;
             }
             char *nb = (char *)realloc(out, cap * 2u);
             if (!nb) {
                 what = "read_password: out of memory";
+                what_kind = PION_IOERR_OUT_OF_MEMORY;
                 break;
             }
             out = nb;
@@ -442,7 +446,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     if (what) {
         free(out);
         if (err) set_errno_err(err_buf, err_cap, what, err);
-        else set_err(err_buf, err_cap, PION_IOERR_OTHER, 0, what);
+        else set_err(err_buf, err_cap, what_kind, 0, what);
         return NULL;
     }
     if (eof && len == 0) {

@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -143,7 +144,7 @@ char *pion_os_cwd(char *err_buf, int32_t err_cap) {
 
 int32_t pion_os_chdir(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(path, len) || len == 0) {
-        set_err(err_buf, err_cap, "chdir: path must be non-empty and NUL-free");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "chdir: path must be non-empty and NUL-free");
         return -1;
     }
     if (chdir(path) != 0) {
@@ -155,7 +156,7 @@ int32_t pion_os_chdir(const char *path, int32_t len, char *err_buf, int32_t err_
 
 static int check_env_key(const char *key, int32_t klen, char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(key, klen) || klen == 0 || strchr(key, '=')) {
-        set_err(err_buf, err_cap, "environment variable name must be non-empty and contain no '=' or NUL");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable name must be non-empty and contain no '=' or NUL");
         return 0;
     }
     return 1;
@@ -165,7 +166,7 @@ int32_t pion_os_env_set(const char *key, int32_t klen, const char *val, int32_t 
                         char *err_buf, int32_t err_cap) {
     if (!check_env_key(key, klen, err_buf, err_cap)) return -1;
     if (!is_clean_cstr(val, vlen)) {
-        set_err(err_buf, err_cap, "environment variable value must not contain NUL");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable value must not contain NUL");
         return -1;
     }
     if (setenv(key, val, 1) != 0) {
@@ -186,8 +187,15 @@ int32_t pion_os_env_unset(const char *key, int32_t klen, char *err_buf, int32_t 
 
 /* Reads stdin (through the same `FILE *stdin` buffer `read_line` uses) until
  * EOF. Returns a malloc'd buffer (never NULL on success, even when empty). */
-uint8_t *pion_os_stdin_read_all(int32_t *len_out, char *err_buf, int32_t err_cap) {
-    size_t cap = 65536, len = 0;
+uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, int32_t err_cap) {
+    /* More than `max` bytes (`max` + 1 read) is FileTooLarge; `max` <= 1 GiB
+     * keeps the length an int32_t. */
+    if (max < 0) max = 0;
+    if (max > (int64_t)1 << 30) max = (int64_t)1 << 30;
+    size_t limit = (size_t)max + 1u;
+    size_t cap = limit < 65536u ? limit : 65536u, len = 0;
+    char too_large[64];
+    snprintf(too_large, sizeof(too_large), "stdin input exceeds %lld bytes", (long long)max);
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
         set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
@@ -195,22 +203,23 @@ uint8_t *pion_os_stdin_read_all(int32_t *len_out, char *err_buf, int32_t err_cap
     }
     for (;;) {
         if (len == cap) {
-            if (cap >= (size_t)INT32_MAX / 2u) {
-                free(buf);
-                set_err(err_buf, err_cap, "stdin input exceeds 1 GiB");
-                return NULL;
-            }
-            uint8_t *nb = (uint8_t *)realloc(buf, cap * 2u);
+            size_t ncap = cap * 2u > limit ? limit : cap * 2u;
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap);
             if (!nb) {
                 free(buf);
                 set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
                 return NULL;
             }
             buf = nb;
-            cap *= 2u;
+            cap = ncap;
         }
         size_t n = fread(buf + len, 1, cap - len, stdin);
         len += n;
+        if (len > (size_t)max) {
+            free(buf);
+            set_err_k(err_buf, err_cap, PION_IOERR_FILE_TOO_LARGE, 0, too_large);
+            return NULL;
+        }
         if (n == 0) {
             if (ferror(stdin)) {
                 int e = errno;
@@ -759,6 +768,53 @@ int32_t pion_os_utc_offset(int64_t secs, int32_t *off_out, char *err_buf, int32_
  * csrc/group_posix.c, behind a private-group check.) */
 int32_t pion_os_test_signal_self(int32_t sig) {
     return kill(getpid(), sig) == 0 ? 0 : -1;
+}
+
+/* Test hook: `len >= 0` makes fd 0 a pipe holding `data` then EOF (saving the
+ * real stdin, `len` <= 4096 so the write never blocks); `len < 0` puts the
+ * real stdin back. Either way the C `stdin` buffer starts empty. */
+static int g_saved_stdin = -1;
+
+int32_t pion_os_test_stdin_bytes(const uint8_t *data, int32_t len) {
+    if (len >= 0) {
+        int fds[2];
+        if (len > 4096 || pipe(fds) != 0) return -1;
+        if (g_saved_stdin < 0) g_saved_stdin = dup(0);
+        if (g_saved_stdin < 0 || write(fds[1], data, (size_t)len) != (ssize_t)len || dup2(fds[0], 0) < 0) return -1;
+        close(fds[0]);
+        close(fds[1]);
+    } else {
+        if (g_saved_stdin < 0 || dup2(g_saved_stdin, 0) < 0) return -1;
+        close(g_saved_stdin);
+        g_saved_stdin = -1;
+    }
+    clearerr(stdin);
+    return 0;
+}
+
+/* Test hooks for the kinds of chdir / cwd: mkdir with `mode`, rmdir, and
+ * whether permission checks apply to this process (not for root). */
+int32_t pion_os_test_mkdir(const char *path, int32_t mode) {
+    return mkdir(path, (mode_t)mode) == 0 ? 0 : -1;
+}
+
+int32_t pion_os_test_chmod(const char *path, int32_t mode) {
+    return chmod(path, (mode_t)mode) == 0 ? 0 : -1;
+}
+
+int32_t pion_os_test_rmdir(const char *path) {
+    return rmdir(path) == 0 ? 0 : -1;
+}
+
+/* Test hook: one greppable stderr line (kept in CI logs) for a skipped case. */
+int32_t pion_os_test_note(const char *line) {
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+    return 0;
+}
+
+int32_t pion_os_test_perms_apply(void) {
+    return geteuid() != 0 ? 1 : 0;
 }
 
 /* Test hook for the Windows fixed-zone path; POSIX zones come from `TZ`. */
