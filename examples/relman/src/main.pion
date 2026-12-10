@@ -45,6 +45,7 @@ pub fn main(w : World) -> Int {
 fn run_action(w : World, g : relcore::Global, action : relcore::Action) -> Int {
   match action {
     relcore::Action::Get(url, out, sha, timeout_ms) => cmd_get(w, g, url, out, sha, timeout_ms)
+    relcore::Action::Install(name, file) => cmd_install(w, g, name, file)
     relcore::Action::Run(argv, timeout_ms, grace_ms, foreground) => cmd_run(w, g, argv, timeout_ms, grace_ms, foreground)
     relcore::Action::BgStart(name, argv) => cmd_bg_start(w, g, name, argv)
     relcore::Action::BgStatus(name) => cmd_bg_status(w, g, name)
@@ -277,6 +278,81 @@ fn get_into(w : World, g : relcore::Global, af : fs::AtomicFile, url : String, o
     "saved " + out + " (" + relcore::human_bytes(received) + ", sha256 " + digest + ")",
     [("path", out), ("bytes", received.to_string()), ("sha256", digest)],
   )
+  0
+}
+
+// ------------------------------------------------------------------ install
+
+/// Installs `file` as `<root>/apps/<name>/current/<file's name>`, only if
+/// `name` is not installed yet. The copy is made in a staging directory of
+/// its own next to `current` and published in one step by
+/// `fs::rename_noreplace`, which refuses when `current` exists: whether it
+/// does is decided there, not by a check before it, so of two installs at
+/// once exactly one wins. Every failure tries to remove the staging directory
+/// this call created, and only that (a failure to remove it leaves it). The
+/// published directory is `0o700`, as
+/// `create_temp_dir` makes it: to let other users read it, `set_permissions`
+/// on the staging directory before it is published.
+fn cmd_install(w : World, g : relcore::Global, name : String, file : String) -> Int {
+  // A check of what `file` is, before anything is created: a FIFO, a device
+  // or a directory is refused here (copying from a FIFO would wait for a
+  // writer). It checks the input's type only: the copy opens `file` again,
+  // so what is copied is what the path names then. Whether the name is
+  // installed is decided by `rename_noreplace` below.
+  match fs::stat(w, file) {
+    Ok(m) => match m.kind {
+      fs::FileKind::File => ()
+      _ => return fail(w, g, "invalid_input", file + ": not a regular file")
+    }
+    Err(e) => return fail_io(w, g, e)
+  }
+  let windows = os::is_windows()
+  let root = match root_of(w, g) {
+    Ok(r) => r
+    Err(e) => return fail(w, g, "config", e)
+  }
+  let dir = relcore::app_dir(windows, root, name)
+  match fs::create_dir_all(w, dir) {
+    Ok(_) => ()
+    Err(e) => return fail_io(w, g, e)
+  }
+  let stage = match fs::create_temp_dir(w, dir, ".stage-*") {
+    Ok(s) => s
+    Err(e) => return fail_io(w, g, e)
+  }
+  let code = install_from(w, g, name, file, stage, relcore::current_dir(windows, root, name))
+  if code != 0 {
+    let _ = fs::remove_all(w, stage)
+  }
+  code
+}
+
+/// Copies `file` into `stage`, makes it executable and publishes `stage` as
+/// `current`; any non-zero result leaves `stage` to the caller to remove.
+fn install_from(w : World, g : relcore::Global, name : String, file : String, stage : String, current : String) -> Int {
+  let windows = os::is_windows()
+  let base = relcore::basename(windows, file)
+  match fs::copy_file(w, file, relcore::join(windows, [stage, base])) {
+    Ok(_) => ()
+    Err(e) => return fail_io(w, g, e)
+  }
+  match fs::set_permissions(w, relcore::join(windows, [stage, base]), 493) {
+    Ok(_) => ()
+    Err(e) => return fail_io(w, g, e)
+  }
+  match fs::rename_noreplace(w, stage, current) {
+    Ok(_) => ()
+    Err(e) =>
+    if ioerr::is_kind(e, ioerr::ErrorKind::AlreadyExists) {
+      return fail(w, g, "already_installed", name + " is already installed (" + current + ")")
+    } else if ioerr::is_unsupported(e) {
+      return fail(w, g, "unsupported", "cannot install " + name + " here: this filesystem cannot rename without replacing (" + e.to_string() + ")")
+    } else {
+      return fail_io(w, g, e)
+    }
+  }
+  let path = relcore::join(windows, [current, base])
+  say(w, g, "installed " + name + " (" + path + ")", [("name", name), ("path", path)])
   0
 }
 

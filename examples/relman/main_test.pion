@@ -5,6 +5,7 @@
 ///| this test process runs on 127.0.0.1.
 import "cmdtest"
 import "fs"
+import "os"
 import "proc"
 import "http"
 import "json"
@@ -204,7 +205,7 @@ test "help and version" (w : World) {
 test "usage errors exit 2 on stderr" (w : World) {
   cmdtest::with_temp_dir(w, "usage", fn(d : cmdtest::TempDir) -> Unit {
     let all = StringBuilder()
-    for args in [[], ["frob"], ["get", "http://x"], ["bg", "start", "../x", "--", "true"], ["--jsn"], ["config", "set", "a..b", "1"]] {
+    for args in [[], ["frob"], ["get", "http://x"], ["bg", "start", "../x", "--", "true"], ["--jsn"], ["config", "set", "a..b", "1"], ["install", "tool"]] {
       let o = relman(w, d).args(args).output(w).assert_code(2).assert_stdout_eq("")
       all.write_string("$ relman " + args.join(" ") + "\n" + o.stderr_text() + "\n")
     }
@@ -223,6 +224,7 @@ test "completion scripts and dynamic completion" (w : World) {
       relman(w, d).args(["completion", sh]).output(w).assert_success().assert_stdout_contains("relman")
     }
     relman(w, d).args(["__complete", "con"]).output(w).assert_success().assert_stdout_contains("config")
+    relman(w, d).args(["__complete", "ins"]).output(w).assert_success().assert_stdout_contains("install")
   })
 }
 
@@ -307,6 +309,7 @@ test "names: bad names refused before anything is created" (w : World) {
       relman(w, d).args(["bg", "start", n, "--", "true"]).output(w).assert_code(2)
       relman(w, d).args(["bg", "status", n]).output(w).assert_code(2)
       relman(w, d).args(["bg", "stop", n]).output(w).assert_code(2)
+      relman(w, d).args(["install", n, d.join("x")]).output(w).assert_code(2)
     }
     debug_assert(!fs_exists(w, d.join("root")), "a bad name created " + listing(w, d.join("root")))
   })
@@ -463,6 +466,125 @@ test "eight concurrent bg starts of one name: exactly one runs" (w : World) {
     }
     debug_assert(started == 1 && refused == 7, "started " + started.to_string() + ", refused " + refused.to_string())
     relman(w, d).args(["bg", "stop", "one", "--grace", "200"]).output(w).assert_success().assert_stdout_contains("stopped one")
+  })
+}
+
+// ------------------------------------------------------------------ install
+
+/// Whether `path` has an executable bit (always true on Windows, which has none).
+fn executable(w : World, path : String) -> Bool {
+  if os::is_windows() {
+    return true
+  }
+  match fs::stat(w, path) {
+    Ok(m) => m.is_exec
+    Err(_) => false
+  }
+}
+
+test "install: once; a second install of the name is refused and changes nothing" (w : World) {
+  cmdtest::with_temp_dir(w, "install", fn(d : cmdtest::TempDir) -> Unit {
+    let a = d.write(w, "tool-a", "#!/bin/sh\necho A\n")
+    let b = d.write(w, "tool-b", "#!/bin/sh\necho B\n")
+    let ok = relman(w, d).args(["--json", "install", "tool", a]).output(w).assert_success().assert_stderr_eq("")
+    let cur = d.join("root/apps/tool/current")
+    debug_assert(field(ok.stdout_text(), "name") == "\"tool\"" && field(ok.stdout_text(), "path").contains("tool-a"), ok.stdout_text())
+    debug_assert(listing(w, cur) == "tool-a" && fs_read(w, cur + "/tool-a").unwrap_or("") == "#!/bin/sh\necho A\n", "installed: " + tree(w, cur))
+    debug_assert(executable(w, cur + "/tool-a"), "the installed file is not executable")
+    if os::is_windows() {
+      io_println(w, "SKIPPED: running the installed shell script (POSIX)")
+    } else {
+      cmdtest::cmd(cur + "/tool-a").output(w).assert_success().assert_stdout_eq("A\n")
+    }
+    let before = tree(w, d.join("root/apps"))
+    relman(w, d).args(["install", "tool", b]).output(w).assert_code(1).assert_stdout_eq("").assert_stderr_contains("tool is already installed")
+    json_err(relman(w, d).args(["--json", "install", "tool", b]).output(w).assert_code(1).assert_stdout_eq(""), "already_installed")
+    // `current` as it was, and no staging directory left beside it.
+    debug_assert(tree(w, d.join("root/apps")) == before, "changed: " + before + " -> " + tree(w, d.join("root/apps")))
+    debug_assert(listing(w, d.join("root/apps/tool")) == "current", "left: " + listing(w, d.join("root/apps/tool")))
+    // Another name is another install.
+    relman(w, d).args(["install", "other", b]).output(w).assert_success().assert_stdout_contains("installed other")
+  })
+}
+
+test "install: eight installs of one name at once, exactly one wins" (w : World) {
+  cmdtest::with_temp_dir(w, "install-par", fn(d : cmdtest::TempDir) -> Unit {
+    let kids : Array[cmdtest::Running] = []
+    let mut i = 0
+    while i < 8 {
+      let f = d.write(w, "tool-" + i.to_string(), "#!/bin/sh\necho " + i.to_string() + "\n")
+      kids.push(relman(w, d).args(["install", "tool", f]).background(w))
+      i = i + 1
+    }
+    let mut winner = -1
+    let mut won = 0
+    let mut refused = 0
+    let odd = StringBuilder()
+    i = 0
+    for r in kids {
+      let out = r.wait(w)
+      if out.code == 0 {
+        won = won + 1
+        winner = i
+      } else if out.code == 1 && out.stderr_text().contains("already installed") {
+        refused = refused + 1
+      } else {
+        odd.write_string("; install " + i.to_string() + " exited " + out.code.to_string() + ": " + out.stderr_text())
+      }
+      i = i + 1
+    }
+    debug_assert(won == 1 && refused == 7, "won " + won.to_string() + ", refused " + refused.to_string() + odd.to_string())
+    let cur = d.join("root/apps/tool/current")
+    let name = "tool-" + winner.to_string()
+    debug_assert(listing(w, cur) == name && fs_read(w, cur + "/" + name).unwrap_or("") == "#!/bin/sh\necho " + winner.to_string() + "\n", "current is not the winner's: " + tree(w, cur))
+    debug_assert(listing(w, d.join("root/apps/tool")) == "current", "left: " + listing(w, d.join("root/apps/tool")))
+  })
+}
+
+test "install: a source that is missing, not a regular file or unreadable leaves nothing" (w : World) {
+  cmdtest::with_temp_dir(w, "install-bad", fn(d : cmdtest::TempDir) -> Unit {
+    relman(w, d).args(["install", "tool", d.join("nope")]).output(w).assert_code(1).assert_stdout_eq("").assert_stderr_contains("nope")
+    json_err(relman(w, d).args(["--json", "install", "tool", d.join("nope")]).output(w).assert_code(1), "not_found")
+    // A directory, or a link to one or to nothing: refused before anything is created.
+    fs_mkdir_p(w, d.join("adir"))
+    json_err(relman(w, d).args(["--json", "install", "tool", d.join("adir")]).output(w).assert_code(1), "invalid_input")
+    if !os::is_windows() {
+      cmdtest::cmd("ln").args(["-s", d.join("adir"), d.join("to-dir")]).output(w).assert_success()
+      cmdtest::cmd("ln").args(["-s", d.join("nothing"), d.join("dangling")]).output(w).assert_success()
+      json_err(relman(w, d).args(["--json", "install", "tool", d.join("to-dir")]).output(w).assert_code(1), "invalid_input")
+      json_err(relman(w, d).args(["--json", "install", "tool", d.join("dangling")]).output(w).assert_code(1), "not_found")
+      // A FIFO with no writer, and a link to one: refused at once, not waited
+      // on (the command is ended after 5 s and fails the test then).
+      cmdtest::cmd("mkfifo").args([d.join("fifo")]).output(w).assert_success()
+      cmdtest::cmd("ln").args(["-s", d.join("fifo"), d.join("to-fifo")]).output(w).assert_success()
+      json_err(relman(w, d).args(["--json", "install", "tool", d.join("fifo")]).timeout_ms(5000).output(w).assert_code(1), "invalid_input")
+      json_err(relman(w, d).args(["--json", "install", "tool", d.join("to-fifo")]).timeout_ms(5000).output(w).assert_code(1), "invalid_input")
+    } else {
+      io_println(w, "SKIPPED: install from a FIFO or a symbolic link (POSIX)")
+    }
+    debug_assert(!fs_exists(w, d.join("root/apps")), "a refused source created " + listing(w, d.join("root/apps")))
+    if os::is_windows() {
+      io_println(w, "SKIPPED: install of an unreadable file (Windows has no mode bits)")
+      return
+    }
+    let f = d.write(w, "secret", "x")
+    debug_assert(fs_chmod(w, f, 0), "chmod 000")
+    let readable = match fs::open_read(w, f) {
+      Ok(h) => {
+        let _ = fs::close(w, h)
+        true
+      }
+      Err(_) => false
+    }
+    if readable {
+      io_println(w, "SKIPPED: install of an unreadable file (running as root: mode 000 is still readable)")
+    } else {
+      json_err(relman(w, d).args(["--json", "install", "tool", f]).output(w).assert_code(1), "permission_denied")
+      // (a regular file: the name's directory is made, and stays empty; only
+      // the staging directory is removed)
+      debug_assert(listing(w, d.join("root/apps/tool")) == "", "left: " + listing(w, d.join("root/apps/tool")))
+    }
+    debug_assert(fs_chmod(w, f, 420), "chmod 644")
   })
 }
 

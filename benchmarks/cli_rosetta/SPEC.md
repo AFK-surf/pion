@@ -16,40 +16,48 @@ relman-min -V | --version | -h | --help
 `--json` is a global flag: accepted before or after the subcommand name (and
 before `--`).
 
-## Compared byte for byte (`check.py`)
+## What `check.py` compares
 
-stdout, the exit code and the files a command writes must be exactly as
-below. stderr is only checked to be non-empty where an error is reported:
-help, usage and error *texts* differ between argument parsers and are not
-compared. `--help` / `-h` must exit 0 with a non-empty stdout.
+Each case checks what its row says, and nothing else. "Exactly" means byte
+for byte. "As JSON" means the file is parsed with Python's `json.loads` and
+compared as data, so its spacing is free (a key given twice is not
+refused there: the last one counts). "Strictly as JSON" means it is parsed
+as one JSON object of UTF-8 text with no key twice, no lone surrogate and
+numbers kept as their text (`strict_json`). Where a row does not name
+stdout or stderr, they are not looked at; stderr is only ever checked for
+being non-empty, since help, usage and error texts differ between argument
+parsers.
 
-| Case | Expected |
+| Case | What is checked |
 |---|---|
-| `-V`, `--version` | stdout `relman-min 0.1.0\n`, exit 0 |
-| usage errors: no arguments; `frob`; `api` without URL; `config` without KEY; `config a b c`; `run` with no command; `--nope` | exit 2, stdout empty, stderr non-empty |
-| `api <base>/hello` | stdout is the body (`hello "world"\n`), exit 0 |
-| `api <base>/auth --token abc` | `auth=Bearer abc\n` (the server echoes the header) |
-| `RELMAN_TOKEN=xyz api <base>/auth` | `auth=Bearer xyz\n`; with `--token abc` too: `auth=Bearer abc\n` |
-| `--json api <base>/hello`, `api <base>/hello --json` | `{"status":200,"body":"hello \"world\"\n"}\n`, exit 0 |
-| `api <base>/missing` | stdout `not found\n` (the body), exit 1; with `--json`: `{"status":404,"body":"not found\n"}\n`, exit 1 |
-| `api http://127.0.0.1:1/` | stdout empty, stderr non-empty, exit 1 |
-| `download <base>/blob -o F` | exit 0, stdout empty, `F` holds the 1 MiB body exactly |
+| `-V`, `--version` | exit 0, stdout exactly `relman-min 0.1.0\n` |
+| `-h`, `--help` | exit 0, stdout not empty (its text is not compared) |
+| usage errors: no arguments; `frob`; `api` without URL; `config` without KEY; `config a b c`; `run` with no command; `--nope` | exit 2, stdout exactly empty, stderr not empty |
+| `api <base>/hello` | exit 0, stdout exactly the body (`hello "world"\n`) |
+| `api <base>/auth --token abc` | exit 0, stdout exactly `auth=Bearer abc\n` (the server echoes the header) |
+| `RELMAN_TOKEN=xyz api <base>/auth` | exit 0, stdout exactly `auth=Bearer xyz\n`; with `--token abc` too: `auth=Bearer abc\n` |
+| `--json api <base>/hello`, `api <base>/hello --json` | exit 0, stdout exactly `{"status":200,"body":"hello \"world\"\n"}\n` |
+| `api <base>/missing` | exit 1, stdout exactly `not found\n` (the body); with `--json`: exactly `{"status":404,"body":"not found\n"}\n` |
+| `api http://127.0.0.1:1/` | exit 1, stdout exactly empty, stderr not empty |
+| `download <base>/blob -o F` | exit 0, stdout exactly empty, `F` exactly the 1 MiB body |
 | `download <base>/missing -o G` | exit 1, `G` does not exist |
-| config, with `RELMAN_MIN_CONFIG=<dir>/sub/config.json` (the directory does not exist yet): `config a 1`, `config b 2`, `config a 3` | each exit 0 with empty stdout; then the file is exactly `{"b":"2","a":"3"}` (no newline): setting a key removes it and appends it |
-| `config a` / `--json config a` | `"3"\n`, exit 0 |
-| `config zz` | stdout empty, stderr non-empty, exit 1 |
-| `config q 'x"y\z'` then `config q` | file ends `,"q":"x\"y\\z"}`; prints `"x\"y\\z"\n` |
+| config, with `RELMAN_MIN_CONFIG=<dir>/sub/config.json` (the directory does not exist yet): `config a 1`, `config b 2`, `config a 3` | each exit 0 with stdout exactly empty; then the file is exactly `{"b":"2","a":"3"}` (no newline): setting a key removes it and appends it |
+| `config a` / `--json config a` | exit 0, stdout exactly `"3"\n` |
+| `config zz` | exit 1, stdout exactly empty, stderr not empty |
+| `config q 'x"y\z'` then `config q` | exit 0 with stdout exactly empty; the file exactly `{"b":"2","a":"3","q":"x\"y\\z"}`; then exit 0, stdout exactly `"x\"y\\z"\n` |
 | `run -- sh -c 'exit 7'` | exit 7 |
-| `run -- sh -c 'echo out; echo err >&2'` | stdout `out\n`, exit 0 (stdio inherited) |
-| `run -- /nonexistent/program` | exit 1, stderr non-empty |
-| `run -- sh -c 'echo $$ > P; exec sleep 30'`, then `TERM` to relman-min | exit 143 and the child is gone; `INT` instead: exit 130 |
-| config file that exists but cannot be read (mode `0200`, not as root) | non-zero exit, stderr non-empty, the file unchanged |
-| files beside the targets named `f.bin.part`, `f.bin.tmp`, `.f.bin.part`, `f.bin.0.part`, `.config.json.tmp`, `config.json.tmp`, `config.json.part`, `config.json.0.tmp`, then a `download` and a `config` write | each still holds what it held; nothing else is left beside the targets |
-| a config of 300 keys written with whitespace (`"k" : "v"` on separate lines): read a key, then set a new one | the value printed; the file then holds the 300 keys in order plus the new one |
-| two `config` writes at once (3 rounds) | both exit 0; the file is one valid object with every earlier key and at least one of the two new ones |
-| a config that is not a JSON object of strings (`{"a": `, `["a", "b"]`, `{"a":"1"} trailing`), then a write | non-zero exit, stderr non-empty, the file unchanged |
-| a config with a value that is not a string (`18446744073709551615`, `9007199254740993.0`, `0.123456789012345678901`), then setting another key | either that value is kept byte for byte, or a non-zero exit with the file unchanged |
-| `download` whose last step fails (the target is a non-empty directory) | non-zero exit, the directory as it was, nothing left beside it |
+| `run -- sh -c 'echo out; echo err >&2'` | exit 0, stdout exactly `out\n` (stdio inherited) |
+| `run -- /nonexistent/program` | exit 1, stderr not empty |
+| `run -- sh -c 'echo $$ > P; exec sleep 30'`, then `TERM` to relman-min | exit 143 and the child gone within 2 s; `INT` instead: exit 130 |
+| config file that exists but cannot be read (mode `0200`, not as root) | non-zero exit, stderr not empty, the file exactly as it was |
+| files beside the targets named `f.bin.part`, `f.bin.tmp`, `.f.bin.part`, `f.bin.0.part`, `.config.json.tmp`, `config.json.tmp`, `config.json.part`, `config.json.0.tmp`, then a `download` and a `config` write | both exit 0 with stdout exactly empty; each of those files exactly as it was; the directory holds exactly them and the two targets |
+| a config of 300 keys written with whitespace (`"k" : "v"` on separate lines): read a key, then set a new one | the read: exit 0, stdout exactly `"vk150"\n`; the write: exit 0, stdout exactly empty, and the file, as JSON, the 300 keys with their values in order, then the new one |
+| two `config` writes at once (3 rounds) | both exit 0; the file, as JSON, holds every key and value it held before, at least one of the two new keys with its value, and no other key; after the rounds nothing else is beside it |
+| a config with `\u0000` inside a value, then setting another key | either refused (non-zero exit, stderr not empty, the file exactly as it was), or the file, strictly as JSON, is exactly that value whole and the new key |
+| a config that is not a JSON object of strings (`{"a": `, `["a", "b"]`, `{"a":"1"} trailing`), then a write | non-zero exit, stderr not empty, the file exactly as it was |
+| a config with a value that is not a string (`18446744073709551615`, `9007199254740993.0`, `0.123456789012345678901`), then setting another key | either refused (as above), or the file, strictly as JSON, holds exactly the two keys, the new value, and that number with the same text as before |
+| a value that is not UTF-8; a key that is not UTF-8 and would become the name of a key already there | either refused (as above), or the file, strictly as JSON, holds every earlier key with its value plus exactly one new key holding a string (for the value case the new key is the one given; for the key case the value is the one given) |
+| `download` whose last step fails (the target is a directory holding one file) | exit 1, the directory still lists only that file, nothing else beside it |
 
 `check.py` is the definition of "the same program": the implementations are claimed to be equivalent in what it checks and in nothing else.
 The four Pion implementations differ only in argument parsing and, in `pion_small`, the fetch configuration: `pion_same.py` checks that every other function is the same text in all four (run by `tests/e2e/cli_examples`).

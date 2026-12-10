@@ -88,6 +88,7 @@ match m.subcommand() {
 - `cli` builders are values: `cmd.about("x")` on its own line returns a new command and changes nothing. `pionc lint` reports it (`L_UNUSED_RESULT`); write `cmd = cmd.about("x")` or chain the calls.
 - `cli` treats a word starting with `-` after an option as the next option, not its value: `--name -x` is a usage error, as in `clap`. Opt in with `.allow_hyphen_values(true)`. `cli_lex`'s `value()` takes whatever word comes next (the §2 test pins both behaviours).
 - A positional `Multi` needs `.last(true)` to collect everything after `--` (relman's `run -- <command>…`).
+- Declare each key once, as a top-level `let` (`K_NAME` above), and read with that value. A key built again where it is read, `m.one(cli::Opt::string("naem"))`, compiles (`pionc check` reports nothing) and panics on every run that reaches it, given the option or not: `cli: mismatch between definition and access: argument id 'naem' is not defined`, exit 134.
 
 ## 3. Output
 
@@ -131,6 +132,7 @@ Draw progress (`progress`) only on a terminal that is not `dumb`, and never with
 - `table::add_row` takes plain text: give colored cells as `Cell::new(text).style(...)` (relman's `ls`), not text with escape codes in it, which is measured and shown literally.
 - Two registry packages of the same name from different revisions are both linked in; `pionc check` warns `W_DUPLICATE_PACKAGE` and lists the sources. Pin the shared ones at the top level (or depend on releases cut from one commit), and see what each copy costs with `pionc diag native-size`.
 - Padding colored text by its length counts the escape codes; pad by the plain text (`cmd_list` in the example).
+- On Windows, a console shows non-ASCII text correctly when it is written with `os::stdout_write_str` / `os::stderr_write_str`, which hand a console its text through `WriteConsoleW`; the built-ins `io_print`, `io_println` and `io_eprintln` write the UTF-8 bytes through the C runtime, and the console shows them in its own code page.
 
 ## 4. Files
 
@@ -140,7 +142,7 @@ Draw progress (`progress`) only on a terminal that is not `dumb`, and never with
   For several steps under one decision, `atomic_create` → `write_all` → `atomic_commit` / `atomic_abort`.
 - Read-modify-write by several processes: take `fs::lock` on a separate lock file (`<path>.lock`) around the read and the write; `try_lock` when you would rather fail than wait.
 - Directories: `create_dir_all`; `remove_all` (does not follow links, removes read-only entries); `copy_all` (keeps modes and link targets).
-- Publishing a directory to a place that must not exist yet (an install's staging directory to `current`): `fs::rename_noreplace`, not `rename` (which replaces an empty directory there) and not a check before it (a gap another process can use). It never replaces another file, directory or link, in one kernel step; when the target is the source file itself (the same path, a case variant, another hard link of it) the answer differs by platform (SPEC §7 `std/fs`).
+- Publishing a directory to a place that must not exist yet, as relman's `install` does (its staging directory to `current`, `cmd_install`): `fs::rename_noreplace`, not `rename` (which replaces an empty directory there) and not a check before it (a gap another process can use). The staging directory from `create_temp_dir` is `0700`, and so is what is published: to let other users read it, `set_permissions` on the staging directory before the rename. It never replaces another file, directory or link, in one kernel step; when the target is the source file itself (the same path, a case variant, another hard link of it) the answer differs by platform (SPEC §7 `std/fs`).
 - Moving: `rename` within a filesystem; `move_path` when the target may be on another one (it copies and removes when `rename` says `CrossesDevices`). It brings the tree copy and removal into the program, so a program that only ever moves within one filesystem is smaller with `rename`.
 - Walking a tree: `walker` + `walk_next`, `entry_metadata` when you need sizes and modes.
 - Splitting and joining paths (`dirname`, `basename`, `extname`, `join`, with POSIX or Windows rules): the registry's `path` package, as relman and the guide's `set` do; do not write your own (the guide's first one got roots wrong, `/config.json` → `.`).
@@ -149,7 +151,7 @@ Draw progress (`progress`) only on a terminal that is not `dumb`, and never with
 **Example.**
 `§4 set and get: one locked, atomic config file, nothing left beside it` sets three keys, reads them back, checks that only the file and its lock remain, and that a file that is not a JSON object is reported, not overwritten.
 
-**In relman.** `edit_config` (read and check, then lock + read + `write_atomic`); `cmd_ls` (`walker`). A relman command that fails leaves no half-written content: the old file or nothing. It may leave lock files, log files and directories of its own under its root (empty ones, or a log with what a failed start wrote). One case is not undone: when `write_atomic` has renamed the new file into place and only flushing the directory fails, the new content is in place and the error says so (the `std/fs` contract).
+**In relman.** `edit_config` (read and check, then lock + read + `write_atomic`); `cmd_ls` (`walker`); `cmd_install` (the source checked to be a regular file before anything is created, so a FIFO cannot make it wait; a staging directory from `create_temp_dir` next to `current`, published by `rename_noreplace`, whose `AlreadyExists` is the answer to "is it installed"; on any failure it tries to remove that staging directory, and only that, which stays behind if the removal fails). A relman command that fails leaves no half-written content: the old file or nothing. It may leave lock files, log files and directories of its own under its root (empty ones, or a log with what a failed start wrote). One case is not undone: when `write_atomic` has renamed the new file into place and only flushing the directory fails, the new content is in place and the error says so (the `std/fs` contract).
 
 **Pitfalls.**
 - The `World` built-ins `fs_rename`, `fs_mkdir_p`, `fs_write_atomic_bytes` and friends answer `Bool` or `Result[_, String]` and lose the error kind; use `std/fs` wherever the caller branches on what went wrong.
@@ -295,6 +297,10 @@ Open it write-only (`read: false`): `open_options()` starts from `read: true`, a
 - Large bodies: `send_stream` hands the body over in pieces; `download(w, req, path, on_progress)` writes beside `path` and renames into place only after a 2xx answer arrived in full — on any failure `path` is left as it was, and the temporary file is removed (best effort: a failure to remove it is not reported).
 - Timeouts: `connect_timeout_ms`, `read_timeout_ms` and `timeout_ms` on the request.
 - Errors: `FetchError.kind` is fetch's own (`connect`, `tls`, `timeout`, `protocol`, …); `cause` carries the operating system's `IoError` when there is one (`connection_refused`).
+- Compression: `std/fetch` decodes no content coding and sends no `Accept-Encoding` of its own; a response that arrives encoded anyway is handed over with its encoded bytes as the body, so code that reads a body checks `Content-Encoding` first.
+  To have a body compressed in transit, a program sets `Accept-Encoding` itself, reads every `Content-Encoding` value of the response (one field can list several codings, and there can be several fields), passes over the statuses that have no body (`204`, `205`, `304`, and any answer to `HEAD`), decompresses gzip with the registry's `flate` under a limit (`gzip_decompress_with_limit`), and refuses any other coding or more than one.
+  That costs about 62 KB in a program that uses `std/fetch` (146,880 → 208,672 B stripped, `flate` 0.1.4, measured once at commit `945c9aa6` on Debian 13 with GCC 14.2 and GNU ld 2.44), 16.6 KB of it with `import "flate"` alone (its tables are built at start-up).
+  This guide has no tested example of it.
 
 **Example.**
 `§6 fetch: the file appears whole or not at all` downloads from a server the test runs on 127.0.0.1, then checks a 404 (exit 1, `http_status`), a refused connection (`connect` caused by `connection_refused`) and that only the good file is left.
@@ -396,6 +402,7 @@ The CLI conventions relman checks, one test each: exit codes 0 / 1 / 2; results 
 - The glibc floor is the host's unless you name one: `amd64_sysv-gnu.2.28` runs on any Linux with glibc 2.28 or later.
 - Check what a binary needs: `pionc diag deps out/tool --allow-system --max-glibc 2.28 [--static] --json`.
 - Keep the size in check: `pionc diag native-size out/tool --max-bytes N` fails above a budget; `--diff old` shows what grew, by package.
+- On Linux, `pionc` links with `ld.mold` or `ld.lld` when it finds one, and they leave out GNU ld's page padding: a stripped `hello` is 26,336 B with LLD 18.1.3, 29,552 B with mold 2.30 and 34,984 B with GNU ld 2.42 (Ubuntu 24.04, GCC 13.3; [cli_rosetta](../benchmarks/cli_rosetta/RESULTS.md) has more programs).
 - Install from source: `pionc install` builds a package's release executable and puts it in `<prefix>/bin` (a path, a git URL or a registry name; `--root` picks the prefix).
 
 **Example.** [`examples/relman-min/measure.sh`](../examples/relman-min/measure.sh) builds the size yardstick and breaks it down by package (run by hand; not part of CI).
@@ -405,12 +412,15 @@ The CLI conventions relman checks, one test each: exit codes 0 / 1 / 2; results 
 **Pitfalls.**
 - macOS executables grow in 16 KB page steps: a change of a few hundred bytes can show as 0 or as 16 KB.
 - `native-size` attributes code by package on ELF and Mach-O; on Windows (PE) budget by file size.
+- With GNU ld only, `[link] flags = ["-Wl,-z,noseparate-code"]` saves up to 8 KB (0, 4 or 8 KB on the `cli_rosetta` and example programs measured on Ubuntu 24.04 with GNU ld 2.42), but it puts the read-only data in the executable segment, which GNU ld's default `-z separate-code` is there to avoid.
+- `"-Wl,--rosegment"` keeps the read-only data out of the executable segment and saves up to a page (4,096 B on a `hello` on Debian 13 with GNU ld 2.44); it needs GNU ld 2.43 or later (GNU ld 2.42 on Ubuntu 24.04 stopped the link with an error).
 
 ## Appendix A. Where the numbers come from
 
 All sizes are stripped release executables (`--release --strip`); start-up times are the median of 1,000 runs of `--version` started with `fork` / `exec` / `wait4`, on an idle machine; downloads are 100 MiB from a server on the same machine.
 The full tables, machines and methods are in [`benchmarks/cli_rosetta/RESULTS.md`](../benchmarks/cli_rosetta/RESULTS.md).
-The only benchmark numbers in this guide are those of the §2 table; they come from that file's latest run (its base commit and machines are named there) and are checked against it by `scripts/guide-snippets.py`, so a rerun that changes them fails the check until the guide follows.
+The numbers of the §2 table come from that file's latest run (its base commit and machines are named there) and are checked against it by `scripts/guide-snippets.py`, so a rerun that changes them fails the check until the guide follows.
+The other benchmark numbers are in §6 and §10. §6's cost of `flate` was measured once, at the commit and on the machine named next to it. In §10, the `hello` sizes with each linker come from the section "Pion on Linux with lld" of `RESULTS.md` (measured at the commit named there); the savings of the two GNU ld flags were measured separately, on the machines named next to them. The script checks none of them.
 
 ## Appendix B. Common CLI needs and the API for each
 
@@ -459,6 +469,7 @@ The only benchmark numbers in this guide are those of the §2 table; they come f
 | HTTP(S) request | `fetch::get`, `fetch::request` + `fetch::send` |
 | Request headers, bearer token, proxy | `fetch::set_header`, `fetch::set_bearer`; `fetch::request` reads the proxy environment, `fetch::set_proxy` sets one |
 | Large body, download | `fetch::send_stream`, `fetch::download` |
+| Compressed transfer (gzip) | No tested example in this guide: set `Accept-Encoding`, read every `Content-Encoding` value, decompress with `flate` (registry) `gzip_decompress_with_limit` (§6) |
 | TCP with a deadline | `dial::tcp_connect_timeout` |
 | JSON | `json::parse`, `json::stringify` |
 | JSON object to and from a `Map` | `json::map_to_string`, `json::map_from_str` |
