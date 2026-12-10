@@ -2745,6 +2745,34 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   Over budget, the exit status is `1`, text output adds `error[E_DIAG_SIZE_BUDGET]: <bin> is <n> bytes, over --max-bytes <N>` on stderr and `--json` starts `{"ok":false,"code":"E_DIAG_SIZE_BUDGET","max_bytes":N,...}` (within budget `{"ok":true,"max_bytes":N,...}`), followed by the usual report.
   The gate needs no symbols: for an executable the report cannot analyse (stripped, any Zig musl / Windows link) it still applies and `--json` is `{"ok":bool[,"code"],"total_bytes","max_bytes","analysis":"unavailable","analysis_error"}` — but only for a file that passes `diag deps`' structural checks (§6.1) as an ELF64, Mach-O 64-bit or PE executable;
   anything else (a text file, a malformed binary) is an error, and so is `--diff` when either side cannot be analysed or the `--diff` file cannot be read.
+- **`pionc install [<path>|<git-url>|<name>] [--path <p>|--git <url>] [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] [--registry <url_or_path>] [--root <prefix>] [--bin <name>] [--locked] [--offline] [--json]`**: builds the release executable of a package and installs it as `<prefix>/bin/<name>[.exe]`. Source — decided in one place (`drv_install_classify`): at most one of the positional argument, `--path` and `--git` (two is `E_INSTALL_USAGE`);
+  none means `--path .`. A positional argument is a path when written as one (`/…`, `./…`, `../…`, `~/…`, `C:\…` / `C:/…`, any `\`;
+  existing or not — a missing one is `E_INSTALL_SOURCE` "no such path", never a registry lookup) or when it exists;
+  else a git URL when it has a scheme (`https://`, `ssh://`, `file://`), the scp-like `user@host:path` form (any user) or a `.git` suffix;
+  else a registry package name (letters, digits, `_`, `-`) resolved like `pionc add` (registry choice §6, `--registry`);
+  anything else is `E_INSTALL_USAGE`. `--tag` / `--rev` / `--branch` / `--subdir` need a git source and `--registry` a registry name (`E_INSTALL_USAGE` otherwise). Git and registry sources resolve through the shared git cache like a git dependency (§6). When the source is resolved again:
+
+  | Source ref | Online (with or without `--locked`) | `--offline` |
+  |---|---|---|
+  | `--branch b` / none (default branch) | the remote's current commit every time: new commits are installed, the same commit is `changed: false` | the commit the last install recorded |
+  | `--tag t` | the tag's commit. A tag is treated as immutable, as for git dependencies: when the remote moves it to another commit, a reinstall still installs the commit first resolved (to switch, use `--rev` or another tag); a reinstall resolves the tag from the git cache when it already holds it (`$PION_GIT_CACHE_DIR`, shared by every project and install: no network query, so a move goes unnoticed);
+only when the tag is fetched from the remote again (not in that cache, e.g. a fresh `$PION_GIT_CACHE_DIR`) and resolves to a different commit than the install lock recorded, it prints `warning: tag `t` of <url> now points to <new>, not to <old> …` and installs the recorded commit | the commit the last install recorded |
+  | `--rev r` | exactly `r` | exactly `r` |
+
+  The recorded commit lives in a per-source install lock under `$PION_CACHE_DIR/install/` that only `--offline` reads (no network;
+  the registry index is then read from its existing mirror);
+  `--locked` never affects this table.
+  the checkout's regular files and directories are copied to a private `$PION_CACHE_DIR/install/src-<hash>` (removed afterwards, on failure too;
+  symbolic links are skipped, never followed, and names that collide on the destination file system are an error) so the shared checkout is never written, even when the build records a `pion.lock`;
+  the package's lock is the one `pionc build` uses for it (`drv_lock_path_for`: the workspace root's `pion.lock` for a workspace member — taken from the commit when a sparse checkout left it out — else the package's own);
+  for a package that ships none, the one its last successful install resolved is kept beside the copy (`src-<hash>.pion.lock`) and put back there before the next build, so reinstalls and `--offline` pick the same dependency revs.
+  Options take `--opt value` or `--opt=value`;
+  an option is given or not — an explicit empty value (`--git ""`, `--path=`, an empty positional argument) and a repeated option are `E_INSTALL_USAGE`, never "not given";
+  `--help` / `-h` prints the usage (`{"ok":true,"usage":...}` with `--json`). The build is `pionc build --release --target <host> [--locked] [--offline] -o <stage>` (always the host, whatever `PION_TARGET` says): `--locked` / `--offline` mean what they mean for `build` — `--locked` (like `cargo install --locked`) only requires the package's own committed `pion.lock` to be current and never applies to looking up the install source itself (a cold cache with a committed lock installs);
+  `--offline` fetches nothing, so a source not installed before fails with `E_INSTALL_SOURCE`. `<prefix>` is `--root`, else `$PION_INSTALL_ROOT`, else `$HOME/.pion` (`%USERPROFILE%\.pion`), the prefix `scripts/install.sh` installs the toolchain into;
+  `<name>` is `--bin` or the package name.
+  The executable is staged under its final name in an exclusively created private directory inside `<prefix>/bin` and renamed over the destination only when its bytes differ, so reinstalling an unchanged source is a no-op (`changed: false`;
+  on macOS the first reinstall after a bin-cache miss may still rewrite once, since a fresh `-o` link and the CAS copy carry different ad-hoc signatures). Output: `installed|unchanged <pkg> <version> (<source> <location>[ @ <rev12>]) -> <path>`, or with `--json` `{"ok":true,"action":"install","package","version","source":"path|git|registry","location","rev","path","bytes","changed":bool}`. Errors: `E_INSTALL_USAGE`, `E_INSTALL_SOURCE`, `E_INSTALL_BUILD` (after the build's own diagnostics), `E_INSTALL_WRITE`, and the registry codes of §6 (`E_REGISTRY_DISABLED`).
 - **`pionc build --strip`**: links executables and `--emit-cdylib` libraries (whose dynamic symbol table stays) without the symbol table and debug info: `-s` for ELF / PE;
   for Mach-O, whose `ld64` has no full strip, `-x -S` (local symbols — every Pion-internal function — and debug info;
   exported symbols stay). The flags are part of the link context key (`eff:` / `|strip:` on the direct `ld64` path). With `--profile` it fails with `E_PROFILE_STRIPPED`. Internally the switch travels as `PION_LINK_STRIP=1`, cleared on every invocation.

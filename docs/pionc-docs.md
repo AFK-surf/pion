@@ -220,6 +220,14 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 
 ### E_DIAG_DEPS_USAGE | - | §6.1 | Bad `pionc diag deps` arguments (`--max-glibc` takes X.Y[.Z])
 
+### E_INSTALL_USAGE | - | §6.1 | Bad `pionc install` arguments (one source; refs and `--subdir` only with git)
+
+### E_INSTALL_SOURCE | - | §6.1 | `pionc install` could not resolve the source (no `pion.toml`, unknown registry package, git fetch failed, `--offline` without a cached copy)
+
+### E_INSTALL_BUILD | - | §6.1 | The release build of the package failed (its diagnostics precede this line)
+
+### E_INSTALL_WRITE | - | §6.1 | Could not write into `<prefix>/bin` (check `--root` / `PION_INSTALL_ROOT` permissions)
+
 ### E_PROFILE_STRIPPED | - | §5.9 | `--profile` with a strip flag (`-s`, `-S`, `-x`, `--strip-all`, `-Wl,-x`, also via `PION_LDFLAGS`); remove it
 ### E_PROFILE_UNSUPPORTED_TARGET | - | §5.9 | No profiling on Windows targets (nor counters on `wasm32`)
 ### E_PROFILE_RT_CONFLICT | - | §5.9 | `PION_RT_LIB` set without `PION_RT_PROF_LIB` under `--profile`
@@ -275,6 +283,9 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### fetch | - | §6 | pionc fetch
 
 ### add | - | §6 | pionc add
+
+### install | go_install,cargo_install | §6.1 | pionc install
+Builds a package's release executable and installs it into `<prefix>/bin` (`--root`, `$PION_INSTALL_ROOT`, default `~/.pion`): `pionc install ./tool`, `pionc install https://host/repo.git --tag v1 --subdir tools/x`, `pionc install <registry-name>`. Reinstalling unchanged sources is a no-op.
 
 ### remove | - | §6 | pionc remove
 

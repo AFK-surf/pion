@@ -8666,6 +8666,37 @@ fn drv_walk_enclosing_workspace(
 }
 
 ///|
+/// Directory whose `pion.lock` a load of `root_dir` reads and writes: the
+/// workspace root when `root_dir` is one or lies in one, else `root_dir`.
+fn drv_lock_base_of(root_dir : String, enclosing_ws : Option[DrvEnclosingWs]) -> String {
+  match enclosing_ws {
+    Some(ws) => ws.root_dir
+    None => drv_normalize_path(root_dir)
+  }
+}
+
+///|
+/// `pion.lock` that `pionc build <root_dir>` reads and writes (`None` when
+/// `root_dir` has no readable manifest).
+fn drv_lock_path_for(world : World, root_dir : String) -> Option[String] {
+  let mf_path = drv_join_path(drv_normalize_path(root_dir), "pion.toml")
+  let txt = match fs_read(world, mf_path) {
+    Ok(t) => t
+    Err(_) => return None
+  }
+  let mf = match parse_pion_toml(txt) {
+    Ok(m) => m
+    Err(_) => return None
+  }
+  let ws = if mf.is_workspace {
+    Some(DrvEnclosingWs::{ root_dir: drv_abs_path(world, root_dir), manifest: mf, manifest_text: txt })
+  } else {
+    drv_find_enclosing_workspace(world, root_dir)
+  }
+  Some(drv_join_path(drv_lock_base_of(root_dir, ws), "pion.lock"))
+}
+
+///|
 /// Walks upward from `start_dir` (up to 16 parent levels) to find the nearest
 /// enclosing directory whose `pion.toml` declares `[workspace]` and explicitly
 /// includes `start_dir` (matched by canonical physical directory). Checks
@@ -12773,10 +12804,7 @@ fn drv_load_workspace_core_ex(
     }
     None => ()
   }
-  let lock_base = match enclosing_ws {
-    Some(ws) => ws.root_dir
-    None => drv_normalize_path(root_dir)
-  }
+  let lock_base = drv_lock_base_of(root_dir, enclosing_ws)
   let lock_path = drv_join_path(lock_base, "pion.lock")
   let has_lock = fs_exists(world, lock_path)
   let old_text = if has_lock {
@@ -48443,6 +48471,7 @@ fn drv_usage_text() -> String {
   "  pionc init [--template hello|cli|service|invar-app] [--json] <dir>\n" +
   "  pionc fetch [--locked] [--offline] [--json] [dir]\n" +
   "  pionc add [--json] [--dev] <name> (--std | --path <p> | --git <url> [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] | [--registry <url_or_path>]) [dir]\n" +
+  "  pionc install [<path>|<git-url>|<name>] [--path <p>|--git <url>] [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] [--registry <url_or_path>] [--root <prefix>] [--bin <name>] [--locked] [--offline] [--json]\n" +
   "  pionc remove [--json] <name> [dir]\n" +
   "  pionc update [--json] [pkg] [dir]\n" +
   "  pionc search [--json] [--offline] [--refresh] [--registry <url_or_path>] [--category <cat>] [query...]\n" +
@@ -49084,6 +49113,9 @@ fn drv_main_dispatch(world : World) -> Int {
   }
   if cmd == "add" {
     return drv_run_add_cmd(world, args)
+  }
+  if cmd == "install" {
+    return drv_run_install_cmd(world, args)
   }
   if cmd == "remove" {
     return drv_run_remove_cmd(world, args)

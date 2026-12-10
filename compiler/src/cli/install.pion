@@ -1,0 +1,758 @@
+///| `pionc install` (SPEC.md §6.1): builds the release executable of a
+///| package from a local path, a git URL or the registry and installs it into
+///| `<prefix>/bin`, like `go install` / `cargo install`. Source resolution
+///| reuses the dependency machinery (git cache, registry lookup, locked revs);
+///| the build is an ordinary `pionc build --release` of the resolved package
+///| directory, so CAS hits make a repeated install a no-op.
+
+///|
+/// `<prefix>`: `--root`, else `$PION_INSTALL_ROOT`, else the prefix
+/// `scripts/install.sh` installs the toolchain into (`$HOME/.pion`).
+fn drv_install_prefix(world : World, root_flag : String) -> String {
+  if root_flag.length() > 0 {
+    return root_flag
+  }
+  let env_root = drv_env_str(world, "PION_INSTALL_ROOT")
+  if env_root.length() > 0 {
+    return env_root
+  }
+  let home0 = drv_env_str(world, "HOME")
+  let home = if home0.length() > 0 { home0 } else { drv_env_str(world, "USERPROFILE") }
+  if home.length() > 0 {
+    drv_join_path(home, ".pion")
+  } else {
+    drv_join_path(drv_temp_dir(world), ".pion")
+  }
+}
+
+///|
+/// A positional argument written as a path: absolute (`/x`, `C:\x`, `C:/x`,
+/// `\\host\x`), relative to `.` / `..` / `~`, or with a backslash.
+fn drv_install_looks_like_path(s : String) -> Bool {
+  if s == "." || s == ".." || s == "~" {
+    return true
+  }
+  if drv_starts_with(s, "/") ||
+    drv_starts_with(s, "./") ||
+    drv_starts_with(s, "../") ||
+    drv_starts_with(s, "~/") ||
+    drv_starts_with(s, ".\\") ||
+    drv_starts_with(s, "..\\") ||
+    drv_find_substr(s, "\\", 0) >= 0 {
+    return true
+  }
+  // `C:/…`, `C:\…`
+  s.length() >= 3 &&
+  str_code_at(s, 1) == 58 &&
+  (str_code_at(s, 2) == 47 || str_code_at(s, 2) == 92) &&
+  ((str_code_at(s, 0) >= 65 && str_code_at(s, 0) <= 90) || (str_code_at(s, 0) >= 97 && str_code_at(s, 0) <= 122))
+}
+
+///|
+/// A git URL: a URL scheme (`https://`, `ssh://`, `file://`), the scp-like
+/// `user@host:path` form (any user name), or a `.git` suffix.
+fn drv_install_looks_like_git(s : String) -> Bool {
+  let scheme = drv_find_substr(s, "://", 0)
+  if scheme > 0 {
+    return true
+  }
+  let at = drv_find_substr(s, "@", 0)
+  let colon = drv_find_substr(s, ":", 0)
+  let slash = drv_find_substr(s, "/", 0)
+  if at > 0 && colon > at + 1 && (slash < 0 || slash > colon) {
+    return true
+  }
+  drv_ends_with(s, ".git")
+}
+
+///|
+/// A sparse checkout of a workspace member carries the ancestor manifests
+/// but not the workspace root's committed `pion.lock`, which is the one
+/// `pionc build` reads for that member: copy it from the commit.
+fn drv_install_fill_lock(world : World, copy_root : String, pkg_dir : String, url : String, rev : String) -> Unit {
+  let lock = match drv_lock_path_for(world, pkg_dir) {
+    Some(p) => p
+    None => return
+  }
+  let lock_n = drv_normalize_path(drv_abs_path(world, lock))
+  let root_n = drv_normalize_path(drv_abs_path(world, copy_root))
+  if fs_exists(world, lock) || !drv_starts_with(lock_n, root_n + "/") {
+    return
+  }
+  let rel = slice_str(lock_n, root_n.length() + 1, lock_n.length())
+  let git_root = match drv_git_cache_root_checked(world) {
+    Ok(g) => g
+    Err(_) => return
+  }
+  let key = sha256_hex(pkg_normalize_git_url(url)) + ".git"
+  for repo in [git_root + "/repos-v2/" + key, git_root + "/repos/" + key] {
+    if fs_is_dir(world, repo) {
+      match drv_git_show_file(world, repo, rev, rel) {
+        Some(t) => {
+          let _ = drv_write_text_atomic(world, lock, t)
+          return
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+///|
+/// `e` with the internal dependency name `install_target` replaced by the
+/// source the user gave.
+fn drv_install_unname(e : String, source : String) -> String {
+  let key = "`install_target`"
+  let at = drv_find_substr(e, key, 0)
+  if at < 0 {
+    return e
+  }
+  slice_str(e, 0, at) + "`" + source + "`" + drv_install_unname(slice_str(e, at + key.length(), e.length()), source)
+}
+
+///|
+/// A registry package name: letters, digits, `_` and `-`.
+fn drv_install_is_pkg_name(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = str_code_at(s, i)
+    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// The one place that decides what an install source is: `("path", p)`,
+/// `("git", url)` or `("registry", name)`, or `Err` (a usage error) for
+/// conflicting or meaningless combinations. `pos_exists` says whether the
+/// positional argument names an existing file system entry.
+/// - at most one of positional / `--path` / `--git`; none means `--path .`;
+/// - a positional argument is a path when written as one (`./x`, `/x`, …;
+///   existing or not) or when it exists, else a git URL when it looks like
+///   one, else a registry name when it is a valid package name;
+/// - `--tag` / `--rev` / `--branch` / `--subdir` only with a git source,
+///   `--registry` only with a registry name.
+fn drv_install_classify(
+  pos : String,
+  path : String,
+  git : String,
+  has_ref : Bool,
+  subdir : String,
+  registry : String,
+  pos_exists : Bool,
+) -> Result[(String, String), String] {
+  let n = (if pos.length() > 0 { 1 } else { 0 }) +
+    (if path.length() > 0 { 1 } else { 0 }) +
+    (if git.length() > 0 { 1 } else { 0 })
+  if n > 1 {
+    return Err("pass one source: a positional argument, --path or --git")
+  }
+  let (kind, value) = if path.length() > 0 {
+    ("path", path)
+  } else if git.length() > 0 {
+    ("git", git)
+  } else if pos.length() == 0 {
+    ("path", ".")
+  } else if drv_install_looks_like_path(pos) || pos_exists {
+    ("path", pos)
+  } else if drv_install_looks_like_git(pos) {
+    ("git", pos)
+  } else if drv_install_is_pkg_name(pos) {
+    ("registry", pos)
+  } else {
+    return Err("`" + pos + "` is neither an existing path, a git URL nor a package name")
+  }
+  if kind != "git" && (has_ref || subdir.length() > 0) {
+    return Err("--tag/--rev/--branch/--subdir need a git source")
+  }
+  if kind != "registry" && registry.length() > 0 {
+    return Err("--registry applies to registry package names only")
+  }
+  Ok((kind, value))
+}
+
+///|
+/// Resolves a git source (`dep.git` + ref + subdir) through the shared git
+/// cache. Online, the ref is resolved again every time (a branch or the
+/// default branch follows new commits; a tag is immutable, as for git
+/// dependencies, and `--rev` exact); the result is recorded in a per-source install
+/// lock that only `--offline` reads, to reinstall exactly what was installed
+/// before without fetching. Returns `(package dir, rev, checkout root)`.
+fn drv_install_resolve_git(
+  world : World,
+  dep : ManifestDep,
+  offline : Bool,
+) -> Result[(String, String, String), String] {
+  let cache_dir = drv_resolve_cache_dir(world)
+  let key = slice_str(
+    sha256_hex(
+      "install-v1|" +
+      pkg_normalize_git_url(dep.git) +
+      "|" +
+      manifest_dep_ref(dep) +
+      "|" +
+      pkg_normalize_subdir(dep.subdir),
+    ),
+    0,
+    16,
+  )
+  let state_dir = cache_dir + "/install"
+  let _ = fs_mkdir_p(world, state_dir)
+  let lock_path = state_dir + "/" + key + ".lock"
+  let recorded : Array[LockEntry] = if fs_exists(world, lock_path) {
+    match fs_read(world, lock_path) {
+      Ok(t) =>
+        match parse_pion_lock(t) {
+          Ok(es) => es
+          Err(_) => []
+        }
+      Err(_) => []
+    }
+  } else {
+    []
+  }
+  let git_root = match drv_git_cache_root_checked(world) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let ctx = drv_install_git_ctx(world, git_root, state_dir, if offline { recorded } else { [] }, offline)
+  let r = match drv_git_dep_dir(world, ctx, dep) {
+    Err(e) => return Err(e)
+    Ok(r) => r
+  }
+  // A tag is immutable: when it now resolves to another commit than the one
+  // recorded for it, say so and keep installing the recorded commit. (The
+  // git cache answers for a tag it already holds without asking the remote,
+  // so this only sees a move when the tag was fetched again.)
+  let mut old_rev = ""
+  for e in recorded {
+    old_rev = e.rev
+  }
+  if !offline && dep.tag.length() > 0 && old_rev.length() > 0 && old_rev != r.origin.rev {
+    io_eprintln(
+      world,
+      "warning: tag `" +
+      dep.tag +
+      "` of " +
+      dep.git +
+      " now points to " +
+      slice_str(r.origin.rev, 0, 12) +
+      ", not to " +
+      slice_str(old_rev, 0, 12) +
+      " recorded when it was first installed; tags are treated as immutable, so " +
+      slice_str(old_rev, 0, 12) +
+      " is installed (use --rev " +
+      r.origin.rev +
+      " or another tag to install the new commit)",
+    )
+    let ctx2 = drv_install_git_ctx(world, git_root, state_dir, recorded, false)
+    return match drv_git_dep_dir(world, ctx2, dep) {
+      Err(e) => Err(e)
+      Ok(r2) => {
+        let _ = drv_write_text_atomic(world, lock_path, format_pion_lock(ctx2.new_lock))
+        Ok((r2.dir, r2.origin.rev, r2.origin.checkout_root))
+      }
+    }
+  }
+  let _ = drv_write_text_atomic(world, lock_path, format_pion_lock(ctx.new_lock))
+  Ok((r.dir, r.origin.rev, r.origin.checkout_root))
+}
+
+///|
+fn drv_install_git_ctx(
+  world : World,
+  git_root : String,
+  state_dir : String,
+  old_lock : Array[LockEntry],
+  offline : Bool,
+) -> DrvGitCtx {
+  DrvGitCtx::{
+    git_root,
+    git_root_canon: drv_canon_dir(world, git_root),
+    explicit_git_root: drv_env_str(world, "PION_GIT_CACHE_DIR").length() > 0 ||
+    drv_env_str(world, "PION_DEP_CACHE_DIR").length() > 0,
+    old_lock,
+    new_lock: [],
+    fetched: Map([]),
+    ws_root: None,
+    ws_member_canon: Map([]),
+    anchor_root: drv_canon_dir(world, state_dir),
+    tier1_pins: Map([]),
+    tier2_pins: Map([]),
+    tier3_pins: Map([]),
+    root_pin_resolved: Map([]),
+    locked: false,
+    offline,
+    active_target: drv_host_native_target(world),
+    dev_mode: 0,
+    dev_roots: Map([]),
+    dev_skipped: false,
+    dev_pending: [],
+    canon_memo: Map([]),
+    co_seal_memo: Map([]),
+    pin_fd: -1L,
+    pin_data_path: "",
+    pin_revs: [],
+    pin_seen: Map([]),
+    touched_co: Map([]),
+    std_root: "",
+    std_root_probed: false,
+  }
+}
+
+///|
+/// `pionc install [<path>|<git-url>|<name>] [--path <p>|--git <url>]
+/// [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] [--registry <url>]
+/// [--root <prefix>] [--bin <name>] [--locked] [--offline] [--json]`.
+fn drv_run_install_cmd(world : World, args : Array[String]) -> Int {
+  let mut as_json = false
+  let mut pos = ""
+  let mut path = ""
+  let mut git = ""
+  let mut tag = ""
+  let mut rev = ""
+  let mut branch = ""
+  let mut subdir = ""
+  let mut registry = ""
+  let mut root = ""
+  let mut bin_name = ""
+  let mut locked = false
+  let mut offline = false
+  let mut i = 2
+  while i < args.length() {
+    if args[i] == "--json" {
+      as_json = true
+    }
+    i = i + 1
+  }
+  let usage = "usage: pionc install [<path>|<git-url>|<name>] [--path <p>|--git <url>] [--tag <t>|--rev <r>|--branch <b>] [--subdir <s>] [--registry <url_or_path>] [--root <prefix>] [--bin <name>] [--locked] [--offline] [--json]"
+  let seen_opts : Map[String, Bool] = Map([])
+  let value_opts = ["--path", "--git", "--tag", "--rev", "--branch", "--subdir", "--registry", "--root", "--bin"]
+  i = 2
+  while i < args.length() {
+    let raw = args[i]
+    if raw == "--help" || raw == "-h" {
+      if as_json {
+        io_println(world, "{\"ok\":true,\"usage\":" + json_quote(usage) + "}")
+      } else {
+        io_println(world, usage)
+      }
+      return 0
+    }
+    // `--opt value` and `--opt=value` alike.
+    let eq = if drv_starts_with(raw, "--") { drv_find_substr(raw, "=", 0) } else { -1 }
+    let a = if eq > 0 { slice_str(raw, 0, eq) } else { raw }
+    let mut is_value_opt = false
+    for vo in value_opts {
+      if a == vo {
+        is_value_opt = true
+      }
+    }
+    let mut v = ""
+    if is_value_opt {
+      if eq > 0 {
+        v = slice_str(raw, eq + 1, raw.length())
+      } else if i + 1 < args.length() {
+        v = args[i + 1]
+        i = i + 1
+      } else {
+        return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", a + " requires a value; " + usage)
+      }
+      // An option is given or not: an explicit empty value never means
+      // "not given", and a second occurrence never silently wins.
+      if v == "" {
+        return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", a + " needs a non-empty value")
+      }
+      if seen_opts.contains(a) {
+        return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", a + " given more than once")
+      }
+      seen_opts.set(a, true)
+    } else if eq > 0 {
+      return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", "unknown option for `pionc install`: " + raw + "; " + usage)
+    }
+    if a == "--json" {
+      ()
+    } else if a == "--locked" {
+      locked = true
+    } else if a == "--offline" {
+      offline = true
+    } else if a == "--path" {
+      path = v
+    } else if a == "--git" {
+      git = v
+    } else if a == "--tag" {
+      tag = v
+    } else if a == "--rev" {
+      rev = v
+    } else if a == "--branch" {
+      branch = v
+    } else if a == "--subdir" {
+      subdir = v
+    } else if a == "--registry" {
+      registry = v
+    } else if a == "--root" {
+      root = v
+    } else if a == "--bin" {
+      bin_name = v
+    } else if drv_starts_with(a, "-") {
+      return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", "unknown option for `pionc install`: " + a + "; " + usage)
+    } else if pos.length() > 0 {
+      return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", "unexpected argument `" + a + "` (one source per install)")
+    } else if a == "" {
+      return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", "empty source argument")
+    } else {
+      pos = a
+    }
+    i = i + 1
+  }
+  let nrefs = (if tag.length() > 0 { 1 } else { 0 }) +
+    (if rev.length() > 0 { 1 } else { 0 }) +
+    (if branch.length() > 0 { 1 } else { 0 })
+  if nrefs > 1 {
+    return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", "pass at most one of --tag, --rev, --branch")
+  }
+  match
+    drv_install_classify(
+      pos,
+      path,
+      git,
+      nrefs > 0,
+      subdir,
+      registry,
+      pos.length() > 0 && fs_exists(world, pos),
+    ) {
+    Err(e) => return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", e)
+    Ok((kind, value)) =>
+      if kind == "path" {
+        path = value
+        git = ""
+      } else if kind == "git" {
+        git = value
+        path = ""
+      } else {
+        path = ""
+        git = ""
+      }
+  }
+  let mut source = ""
+  let mut location = ""
+  let mut src_rev = ""
+  let mut copy_root = ""
+  let mut copy_lock = -1L
+  let pkg_dir = if path.length() > 0 {
+    source = "path"
+    let d = match drv_detect_manifest_dir(world, path) {
+      Some(d) => d
+      None =>
+        return drv_cmd_fail_code(
+          world,
+          as_json,
+          "E_INSTALL_SOURCE",
+          (if fs_exists(world, path) { "no pion.toml at " } else { "no such path: " }) + path,
+        )
+    }
+    location = drv_abs_path(world, d)
+    location
+  } else {
+    let dep = if git.length() > 0 {
+      source = "git"
+      location = git
+      manifest_dep_new("install_target", "", git, tag, rev, branch, subdir)
+    } else {
+      source = "registry"
+      let pick = drv_pick_registry(world, registry, drv_abs_path(world, "."), "")
+      if pick.code.length() > 0 {
+        return drv_cmd_fail_code(world, as_json, pick.code, "no source for `" + pos + "`: " + pick.error)
+      }
+      location = pick.url
+      let fetched : Map[String, Bool] = Map([])
+      if offline {
+        // Read the index from its existing mirror, never fetch it.
+        let mirror = drv_registry_repo_path(world, pick.url)
+        if !fs_is_dir(world, mirror) {
+          return drv_cmd_fail_code(
+            world,
+            as_json,
+            "E_INSTALL_SOURCE",
+            "registry " + pick.url + " is not cached and --offline prevents fetching it (run once without --offline)",
+          )
+        }
+        fetched.set(mirror, true)
+      }
+      match drv_registry_lookup(world, pick.url, pos, fetched) {
+        Err(e) => return drv_cmd_fail_code(world, as_json, "E_INSTALL_SOURCE", e)
+        Ok(d) => d
+      }
+    }
+    // `--locked` is about the package's own `pion.lock` (the build below);
+    // resolving the install source itself only honours `--offline`.
+    match drv_install_resolve_git(world, dep, offline) {
+      Err(e) => {
+        // The dependency machinery names the source `install_target`
+        // (internal): say what the user asked for instead.
+        let msg = if offline && drv_find_substr(e, "--offline", 0) >= 0 {
+          "`" + location + "` has not been installed (fetched) before and --offline prevents fetching it; run once without --offline"
+        } else {
+          drv_install_unname(e, location)
+        }
+        return drv_cmd_fail_code(world, as_json, "E_INSTALL_SOURCE", msg)
+      }
+      Ok((d, r, co)) => {
+        src_rev = r
+        // Build a private copy of the checkout: the shared git cache stays
+        // immutable even when the package writes its own `pion.lock`, and
+        // in-repository `../` path dependencies keep their layout. The copy
+        // is of the (sparse) checkout only, never `.git`: measured at 3.5 MB /
+        // 294 files / ~70 ms for a package of AFK-surf/pion-packages (of a
+        // 0.3 s install), and 0.24 s for a whole 32 MB / 1306-file tree.
+        let co_canon = drv_canon_dir(world, co)
+        let d_canon = drv_canon_dir(world, d)
+        let rel = if d_canon.length() > co_canon.length() {
+          slice_str(d_canon, co_canon.length() + 1, d_canon.length())
+        } else {
+          ""
+        }
+        // One stable copy per (rev, subdir) — a stable source path keeps a
+        // reinstall a CAS hit — held under `<copy>.flock` until the build ends.
+        copy_root = drv_resolve_cache_dir(world) +
+          "/install/src-" +
+          slice_str(sha256_hex(r + "|" + rel), 0, 16)
+        copy_lock = drv_git_co_lock(world, drv_resolve_cache_dir(world) + "/install", copy_root)
+        if fs_exists(world, copy_root) {
+          drv_rm_rf(world, copy_root)
+        }
+        match drv_install_copy_tree(world, co_canon, copy_root) {
+          Err(e) => {
+            drv_rm_rf(world, copy_root)
+            if copy_lock >= 0L {
+              c_fs_unlock(copy_lock)
+            }
+            return drv_cmd_fail_code(world, as_json, "E_INSTALL_WRITE", e)
+          }
+          Ok(_) => ()
+        }
+        let pd = if rel.length() > 0 { drv_join_path(copy_root, rel) } else { copy_root }
+        drv_install_fill_lock(world, copy_root, pd, dep.git, r)
+        pd
+      }
+    }
+  }
+  // Everything after the source is resolved runs in one place, so the
+  // private checkout copy and its lock are released on every path.
+  let rc = drv_install_finish(
+    world, as_json, pkg_dir, source, location, src_rev, copy_root, pos, bin_name, root, locked, offline,
+  )
+  if copy_root.length() > 0 {
+    drv_rm_rf(world, copy_root)
+  }
+  if copy_lock >= 0L {
+    c_fs_unlock(copy_lock)
+  }
+  rc
+}
+
+///|
+/// The part of `pionc install` after the source is resolved: validates the
+/// package, builds it for the host and places the executable.
+fn drv_install_finish(
+  world : World,
+  as_json : Bool,
+  pkg_dir : String,
+  source : String,
+  location : String,
+  src_rev : String,
+  copy_root : String,
+  pos : String,
+  bin_name : String,
+  root : String,
+  locked : Bool,
+  offline : Bool,
+) -> Int {
+  let mf = match fs_read(world, drv_join_path(pkg_dir, "pion.toml")) {
+    Err(e) => return drv_cmd_fail_code(world, as_json, "E_INSTALL_SOURCE", pkg_dir + "/pion.toml: " + e)
+    Ok(t) =>
+      match parse_pion_toml(t) {
+        Err(e) => return drv_cmd_fail_code(world, as_json, "E_INSTALL_SOURCE", pkg_dir + "/pion.toml: " + e)
+        Ok(m) => m
+      }
+  }
+  if mf.name.length() == 0 {
+    return drv_cmd_fail_code(
+      world,
+      as_json,
+      "E_INSTALL_SOURCE",
+      pkg_dir + " is a virtual workspace root; install a member package (--subdir / its path)",
+    )
+  }
+  if source == "registry" && mf.name != pos {
+    return drv_cmd_fail_code(
+      world,
+      as_json,
+      "E_INSTALL_SOURCE",
+      "registry entry `" + pos + "` resolves to package `" + mf.name + "`",
+    )
+  }
+  let name = if bin_name.length() > 0 { bin_name } else { mf.name }
+  if name.length() == 0 ||
+    drv_find_substr(name, "/", 0) >= 0 ||
+    drv_find_substr(name, "\\", 0) >= 0 ||
+    name == "." ||
+    name == ".." {
+    return drv_cmd_fail_code(world, as_json, "E_INSTALL_USAGE", "invalid executable name `" + name + "`")
+  }
+  let prefix = drv_abs_path(world, drv_install_prefix(world, root))
+  let bin_dir = drv_join_path(prefix, "bin")
+  if !fs_mkdir_p(world, bin_dir) {
+    return drv_cmd_fail_code(world, as_json, "E_INSTALL_WRITE", "cannot create " + bin_dir)
+  }
+  let host = drv_host_native_target(world)
+  let dest = drv_linked_exe_path(host, drv_join_path(bin_dir, name))
+  // A private, exclusively created stage directory next to `dest` (same
+  // file system for the final rename); the executable keeps its final base
+  // name there because Mach-O ad-hoc signatures embed it.
+  let stage_dir = match drv_make_out_stage(world, bin_dir) {
+    Ok(d) => d
+    Err(e) => return drv_cmd_fail_code(world, as_json, "E_INSTALL_WRITE", "cannot stage in " + bin_dir + ": " + e)
+  }
+  let stage_base = drv_join_path(stage_dir, name)
+  let stage = drv_linked_exe_path(host, stage_base)
+  // Always the host: an inherited PION_TARGET must not put another
+  // architecture's executable into <prefix>/bin.
+  let argv : Array[String] = [drv_self_exe_path(world), "build", "--release", "--target", host]
+  if locked {
+    argv.push("--locked")
+  }
+  if offline {
+    argv.push("--offline")
+  }
+  argv.push("-o")
+  argv.push(stage_base)
+  argv.push(pkg_dir)
+  // The lock a previous install of this copy resolved, for packages that do
+  // not ship one: reinstalls (and `--offline`) reuse the same dependency revs.
+  // `--locked` keeps the package's own `pion.lock` as the only authority.
+  // Where `pionc build` keeps this package's lock (the workspace root for a
+  // workspace member), so the saved copy is the one the build reads.
+  let pkg_lock = match drv_lock_path_for(world, pkg_dir) {
+    Some(p) => p
+    None => drv_join_path(pkg_dir, "pion.lock")
+  }
+  let saved_lock = copy_root + ".pion.lock"
+  if copy_root.length() > 0 && !locked && !fs_exists(world, pkg_lock) && fs_exists(world, saved_lock) {
+    let _ = drv_copy_file(world, saved_lock, pkg_lock)
+  }
+  // Build output (diagnostics) goes to stderr; stdout stays the result.
+  let rc = proc_exec(world, argv)
+  if copy_root.length() > 0 && rc == 0 && fs_exists(world, pkg_lock) {
+    let _ = drv_copy_file(world, pkg_lock, saved_lock)
+  }
+  if rc != 0 || !fs_exists(world, stage) {
+    let _ = drv_drop_out_stage(world, stage_dir)
+    return drv_cmd_fail_code(
+      world,
+      as_json,
+      "E_INSTALL_BUILD",
+      "building " + mf.name + " (" + pkg_dir + ") failed with exit code " + rc.to_string(),
+    )
+  }
+  let new_hash = drv_cas_sha256_file_uncached(stage)
+  let old_hash = if fs_exists(world, dest) { drv_cas_sha256_file_uncached(dest) } else { None }
+  let changed = match (new_hash, old_hash) {
+    (Some(a), Some(b)) => a != b
+    _ => true
+  }
+  if changed {
+    if !fs_rename(world, stage, dest) {
+      let _ = drv_drop_out_stage(world, stage_dir)
+      return drv_cmd_fail_code(world, as_json, "E_INSTALL_WRITE", "cannot install " + dest + " (rename failed)")
+    }
+  }
+  let _ = drv_drop_out_stage(world, stage_dir)
+  let bytes = fs_size(world, dest)
+  if as_json {
+    io_println(
+      world,
+      "{\"ok\":true,\"action\":\"install\",\"package\":" +
+      drv_json_q(mf.name) +
+      ",\"version\":" +
+      drv_json_q(mf.version) +
+      ",\"source\":" +
+      drv_json_q(source) +
+      ",\"location\":" +
+      drv_json_q(location) +
+      ",\"rev\":" +
+      drv_json_q(src_rev) +
+      ",\"path\":" +
+      drv_json_q(dest) +
+      ",\"bytes\":" +
+      bytes.to_string() +
+      ",\"changed\":" +
+      changed.to_string() +
+      "}",
+    )
+  } else {
+    io_println(
+      world,
+      (if changed { "installed " } else { "unchanged " }) +
+      mf.name +
+      " " +
+      mf.version +
+      " (" +
+      source +
+      " " +
+      location +
+      (if src_rev.length() > 0 { " @ " + slice_str(src_rev, 0, 12) } else { "" }) +
+      ") -> " +
+      dest,
+    )
+  }
+  0
+}
+
+///|
+/// Recursive copy of the regular files and directories of a checkout.
+/// Symbolic links (and other special files) are skipped, never followed;
+/// entries that would collide on the destination file system are an error.
+fn drv_install_copy_tree(world : World, src : String, dst : String) -> Result[Unit, String] {
+  if !fs_mkdir_p(world, dst) {
+    return Err("cannot create " + dst)
+  }
+  let entries = fs_list_dir(world, src)
+  let mut i = 0
+  while i < entries.length() {
+    let name = entries[i]
+    if name == "." || name == ".." || drv_find_substr(name, "/", 0) >= 0 || drv_find_substr(name, "\\", 0) >= 0 {
+      return Err("refusing entry name `" + name + "` in " + src)
+    }
+    let s = drv_join_path(src, name)
+    let d = drv_join_path(dst, name)
+    // Never follow links: a checkout must not pull in anything outside it.
+    let k = drv_lstat_kind(s)
+    if k == 1 || k == 2 {
+      if drv_lstat_kind(d) != 0 {
+        // Two names that one file system folds together (`A` / `a` on a
+        // case-insensitive disk) would silently overwrite each other.
+        return Err("`" + s + "` collides with another entry of the same directory on this file system")
+      }
+    }
+    if k == 2 {
+      match drv_install_copy_tree(world, s, d) {
+        Err(e) => return Err(e)
+        Ok(_) => ()
+      }
+    } else if k == 1 {
+      match drv_copy_file(world, s, d) {
+        Err(e) => return Err("cannot copy " + s + ": " + e)
+        Ok(_) => ()
+      }
+    }
+    i = i + 1
+  }
+  Ok(())
+}

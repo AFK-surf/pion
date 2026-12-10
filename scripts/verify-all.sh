@@ -524,6 +524,8 @@ sh "$ROOT_DIR/tests/e2e/p108_read_pair_and_byte_scan/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/fsum_stat_cache/run_e2e.sh" "$PIONC2"
 # pionc diag deps (ELF/Mach-O/PE dependency gates) + PE native-size.
 sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC2"
+# pionc install (path / git / registry).
+sh "$ROOT_DIR/tests/e2e/pkg_install/run_e2e.sh" "$PIONC2"
 # CLI input contract: `.pionstub` / `.pionsig` paths are rejected as source (E_INTERNAL_ARTIFACT_INPUT); stray stubs in packages are never collected.
 sh "$ROOT_DIR/tests/e2e/cli_reject_internal_artifacts/run_e2e.sh" "$PIONC2"
 PION_SHARD=3/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
