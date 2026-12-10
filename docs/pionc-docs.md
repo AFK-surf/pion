@@ -179,6 +179,7 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 ### E_UNKNOWN_PACKAGE | - | §6 | Package not declared in `pion.toml` (`pionc add`)
 ### E_INTERNAL_STUB | - | §6 | `.pionstub` round-trip failure under `PION_STRICT_STUB=1` (compiler bug)
 ### E_INVALID_ARGS | - | §5 | Bad command-line arguments (see `pionc --help`)
+### E_INTERNAL_ARTIFACT_INPUT | - | §5 | A `.pionstub` / `.pionsig` path was given as source; these are compiler-internal CAS files, pass `.pion` files or a package directory
 ### E_INVALID_MANIFEST | - | §6 | Unreadable or invalid `pion.toml`
 ### E_REGISTRY_DISABLED | - | §6 | `$PION_REGISTRY=off` and no `--registry`/`--path`/`--git`
 ### E_REGISTRY_UNREACHABLE | - | §6 | Registry fetch failed or no offline mirror

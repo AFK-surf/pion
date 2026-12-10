@@ -318,6 +318,64 @@ fn drv_is_source_file(name : String) -> Bool {
 }
 
 ///|
+/// True when `p` names a compiler-internal CAS artefact (`.pionstub` /
+/// `.pionsig`), compared ASCII case-insensitively after dropping trailing
+/// `/`, backslash, `.` and spaces (case-insensitive file systems and Windows path
+/// normalisation open such names as the same file).
+fn drv_is_internal_artifact_path(p : String) -> Bool {
+  let mut n = p.length()
+  while n > 0 {
+    let c = str_code_at(p, n - 1)
+    if c != 47 && c != 92 && c != 46 && c != 32 {
+      break
+    }
+    n = n - 1
+  }
+  drv_ends_with_ascii_ci(p, n, ".pionstub") || drv_ends_with_ascii_ci(p, n, ".pionsig")
+}
+
+///|
+fn drv_ends_with_ascii_ci(s : String, n : Int, suf : String) -> Bool {
+  let sufl = suf.length()
+  if n < sufl {
+    return false
+  }
+  let off = n - sufl
+  let mut i = 0
+  while i < sufl {
+    let mut c = str_code_at(s, off + i)
+    if c >= 65 && c <= 90 {
+      c = c + 32
+    }
+    if c != str_code_at(suf, i) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// CLI input contract (SPEC.md §5): user source paths given on the command line
+/// must never be compiler-internal `.pionstub` / `.pionsig` artefacts, whose
+/// file suffix unlocks stub-only privileges (`from_stub`, `// @pion-*` header
+/// summaries). Rejected before any read, parse or type check.
+fn drv_check_source_inputs(targets : Array[String]) -> Result[Unit, String] {
+  let mut i = 0
+  while i < targets.length() {
+    if drv_is_internal_artifact_path(targets[i]) {
+      return Err(
+        "E_INTERNAL_ARTIFACT_INPUT: `" +
+        targets[i] +
+        "` is a compiler-internal artefact (`.pionstub` / `.pionsig`), not a Pion source file; pass `.pion` files or a package directory",
+      )
+    }
+    i = i + 1
+  }
+  Ok(())
+}
+
+///|
 fn drv_is_test_source_file(name : String) -> Bool {
   name.length() > 0 &&
   str_code_at(name, 0) != 46 &&
@@ -48879,6 +48937,10 @@ fn drv_main_dispatch(world : World) -> Int {
     if parse_err.length() > 0 {
       return drv_cmd_fail(world, as_json, parse_err)
     }
+    match drv_check_source_inputs(targets) {
+      Err(msg) => return drv_cmd_fail(world, as_json, msg)
+      Ok(_) => ()
+    }
     if target_override != "" && !drv_target_is_valid(target_override) {
       return drv_cmd_fail(
         world,
@@ -49001,6 +49063,15 @@ fn drv_main_dispatch(world : World) -> Int {
         drv_cmd_fail(world, as_json, parse_err)
       }
     }
+    match drv_check_source_inputs(targets) {
+      Err(msg) =>
+        return if do_fix {
+          drv_lint_fix_fail(world, as_json, msg)
+        } else {
+          drv_cmd_fail(world, as_json, msg)
+        }
+      Ok(_) => ()
+    }
     if target_override != "" && !drv_target_is_valid(target_override) {
       let msg = "unknown target `" +
         target_override +
@@ -49047,6 +49118,7 @@ fn drv_main_dispatch(world : World) -> Int {
     let mut include_tests = false
     let mut target_override = ""
     let mut pkg_filter = ""
+    let mut query_json = false
     let targets : Array[String] = []
     let mut i = 3
     while i < args.length() {
@@ -49074,10 +49146,16 @@ fn drv_main_dispatch(world : World) -> Int {
         i = i + 1
       } else if drv_starts_with(args[i], "--target=") {
         target_override = drv_take_target_spec(world, slice_str(args[i], 9, args[i].length()))
-      } else if args[i] != "--json" {
+      } else if args[i] == "--json" {
+        query_json = true
+      } else {
         targets.push(args[i])
       }
       i = i + 1
+    }
+    match drv_check_source_inputs(targets) {
+      Err(msg) => return drv_cmd_fail(world, query_json, msg)
+      Ok(_) => ()
     }
     if target_override != "" && !drv_target_is_valid(target_override) {
       io_eprintln(
@@ -49376,6 +49454,10 @@ fn drv_main_dispatch(world : World) -> Int {
       targets.push(args[i])
       i = i + 1
     }
+    match drv_check_source_inputs(targets) {
+      Err(msg) => return drv_cmd_fail(world, false, msg)
+      Ok(_) => ()
+    }
     if targets.length() == 0 {
       drv_usage(world)
       return 1
@@ -49540,6 +49622,10 @@ fn drv_main_dispatch(world : World) -> Int {
         targets.push(a)
       }
       i = i + 1
+    }
+    match drv_check_source_inputs(targets) {
+      Err(msg) => return drv_cmd_fail(world, build_json, msg)
+      Ok(_) => ()
     }
     for ts in target_specs {
       if ts.length() == 0 {
@@ -50120,6 +50206,10 @@ fn drv_main_dispatch(world : World) -> Int {
         ni = ni + 1
       }
     }
+    match drv_check_source_inputs([target]) {
+      Err(msg) => return drv_cmd_fail(world, as_json, msg)
+      Ok(_) => ()
+    }
     if target == "" && !has_eval {
       if drv_has_default_project(world) {
         target = "."
@@ -50335,6 +50425,10 @@ fn drv_main_dispatch(world : World) -> Int {
       }
       i = i + 1
     }
+    match drv_check_source_inputs(targets) {
+      Err(msg) => return drv_cmd_fail(world, as_json, msg)
+      Ok(_) => ()
+    }
     if targets.length() == 0 {
       if drv_has_default_project(world) {
         targets.push(".")
@@ -50502,6 +50596,10 @@ fn drv_main_dispatch(world : World) -> Int {
       }
       i = i + 1
     }
+    match drv_check_source_inputs(targets) {
+      Err(msg) => return drv_cmd_fail(world, as_json, msg)
+      Ok(_) => ()
+    }
     if explicit_release && explicit_dev {
       return drv_cmd_fail(
         world,
@@ -50620,6 +50718,10 @@ fn drv_main_dispatch(world : World) -> Int {
         targets.push(args[i])
       }
       i = i + 1
+    }
+    match drv_check_source_inputs(targets) {
+      Err(msg) => return drv_cmd_fail(world, as_json, msg)
+      Ok(_) => ()
     }
     if target_override != "" && !drv_target_is_valid(target_override) {
       return drv_cmd_fail(
@@ -50795,6 +50897,10 @@ fn drv_run_extract_lean_cmd(world : World, args : Array[String]) -> Int {
       targets.push(a)
     }
     i = i + 1
+  }
+  match drv_check_source_inputs(targets) {
+    Err(msg) => return drv_cmd_fail(world, as_json, msg)
+    Ok(_) => ()
   }
   if out_dir.length() == 0 {
     return drv_cmd_fail(world, as_json, "extract-lean requires --out <dir>")
@@ -53813,6 +53919,10 @@ fn drv_run_bench_cmd(world : World, args : Array[String]) -> Int {
       targets.push(a)
     }
     i = i + 1
+  }
+  match drv_check_source_inputs(targets) {
+    Err(msg) => return drv_cmd_fail(world, as_json, msg)
+    Ok(_) => ()
   }
   if targets.length() == 0 {
     if drv_has_default_project(world) {
