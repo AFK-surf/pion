@@ -858,7 +858,7 @@ typedef struct {
   int established;
   /* The caller's file status flags, restored when the handshake fails: the
    * relay runs both sockets with O_NONBLOCK (send(2) with MSG_DONTWAIT can
-   * still block on Darwin). */
+   * still block on Darwin; see relay_send_all). */
   int user_fl;
   pthread_t thread;
   int started;
@@ -1007,10 +1007,17 @@ static int relay_stopped(FdRelay *r) {
 }
 
 /* Sends all of buf to `to` without ever blocking past a stop request: the
- * socket is non-blocking (O_NONBLOCK; MSG_DONTWAIT alone can still block in
- * sendto on Darwin) and waited for with poll together with the wake pipe, so
- * a peer that stops reading cannot hold the relay, and so the wrap that
- * waits for it, beyond the handshake deadline. 0 sent, -1 not. */
+ * socket is non-blocking and waited for with poll together with the wake
+ * pipe, so a peer that stops reading cannot hold the relay, and so the wrap
+ * that waits for it, beyond the handshake deadline. 0 sent, -1 not.
+ *
+ * Why O_NONBLOCK and not send(..., MSG_DONTWAIT): on macOS 27.0.1 (Darwin
+ * 27.0.0, ARM64) a minimal C probe -- a blocking loopback TCP socket whose
+ * peer never reads, sent to in a loop with MSG_DONTWAIT and a poll for
+ * POLLOUT on EAGAIN -- blocked inside sendto once the send buffer was nearly
+ * full (killed after 20 s), while the same loop on an O_NONBLOCK socket got
+ * EAGAIN at once. Here that showed as a wrap past its deadline (5.1 s for a
+ * 500 ms handshake, or hung for over a minute). Do not go back to MSG_DONTWAIT. */
 static int relay_send_all(FdRelay *r, int to, const uint8_t *buf, size_t n) {
   size_t off = 0;
   while (off < n) {
