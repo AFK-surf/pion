@@ -75,6 +75,68 @@ test "embed: anywhere but a top-level let's whole initializer is E_EMBED_CONTEXT
 }
 
 ///|
+fn emb_fixits(diags : Array[Diagnostic], code : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 0
+  while i < diags.length() {
+    if diags[i].code == code {
+      out.push(diags[i].line.to_string() + ": " + diags[i].fixit)
+    }
+    i = i + 1
+  }
+  out
+}
+
+///|
+test "embed: E_EMBED_CONTEXT's fix-it writes each builtin's call as it is written" {
+  let src = "pub fn a() -> String {\n  pkg_version()\n}\n\n" +
+    "pub fn b() -> Option[String] {\n  build_define(\"K\")\n}\n\n" +
+    "pub fn c() -> String {\n  include_str(\"a.txt\")\n}\n\n" +
+    "pub fn d() -> ImmBytes {\n  include_bytes(\"b.bin\")\n}\n"
+  let cr = emb_check(src)
+  assert_eq(
+    emb_fixits(cr.diagnostics, "E_EMBED_CONTEXT").join("\n"),
+    "2: declare `let NAME : String = pkg_version()` at the top level of the package and use `NAME` here\n" +
+    "6: declare `let NAME : Option[String] = build_define(\"KEY\")` at the top level of the package and use `NAME` here\n" +
+    "10: declare `let NAME : String = include_str(\"rel/path\")` at the top level of the package and use `NAME` here\n" +
+    "14: declare `let NAME : ImmBytes = include_bytes(\"rel/path\")` at the top level of the package and use `NAME` here",
+  )
+}
+
+///|
+test "embed: E_MISSING_TYPE on a builtin's let names the builtin's result type" {
+  let src = "let V = pkg_version()\n" +
+    "let S = include_str(\"a.txt\")\n" +
+    "let B = include_bytes(\"b.bin\")\n" +
+    "let D = build_define(\"K\")\n" +
+    "let N = 3\n"
+  let cr = emb_check(src)
+  assert_eq(
+    emb_fixits(cr.diagnostics, "E_MISSING_TYPE").join("\n"),
+    "1: add `: String` to `let V`\n" +
+    "2: add `: String` to `let S`\n" +
+    "3: add `: ImmBytes` to `let B`\n" +
+    "4: add `: Option[String]` to `let D`\n" +
+    "5: add `: Type` to `let N`",
+  )
+  // A package function of the builtin's name, declared after the `let`,
+  // shadows it: its type is not the builtin's to name.
+  let cr2 = emb_check("let V = pkg_version()\n\nfn pkg_version() -> Int {\n  1\n}\n")
+  assert_eq(emb_fixits(cr2.diagnostics, "E_MISSING_TYPE").join("\n"), "1: add `: Type` to `let V`")
+  // A method of that name, or a `let` of that name that is no function,
+  // does not shadow it: the call is still the builtin, and so is the type.
+  let cr3 = emb_check(
+    "struct Tool {\n  count : Int\n}\n\nfn Tool::pkg_version(self : Tool) -> Int {\n  self.count\n}\n\nlet V = pkg_version()\n",
+  )
+  assert_eq(emb_fixits(cr3.diagnostics, "E_MISSING_TYPE").join("\n"), "9: add `: String` to `let V`")
+  let cr4 = emb_check("let V = include_bytes(\"b.bin\")\n\nlet include_bytes : Int = 3\n")
+  assert_eq(emb_fixits(cr4.diagnostics, "E_MISSING_TYPE").join("\n"), "1: add `: ImmBytes` to `let V`")
+  // A function-typed top-level `let` of that name shadows it.
+  let cr5 = emb_check("let V = pkg_version()\n\nlet pkg_version : () -> Int = fn() -> Int { 1 }\n")
+  assert_eq(emb_fixits(cr5.diagnostics, "E_MISSING_TYPE").join("\n"), "1: add `: Type` to `let V`")
+}
+
+///|
 test "embed: bad arguments record nothing (a nested call is never resolved)" {
   let src = "fn k() -> String {\n  \"x\"\n}\n\n" +
     "let A : String = include_str(k())\n" +

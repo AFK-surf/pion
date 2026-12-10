@@ -360,6 +360,63 @@ pub fn embed_hex_decode(h : String) -> Option[String] {
 }
 
 ///|
+/// How a call of the builtin of `kind` is written, its argument as a
+/// placeholder (`pkg_version` takes none).
+fn embed_call_form(kind : Int) -> String {
+  if kind == EMBED_KIND_VERSION {
+    "pkg_version()"
+  } else if kind == EMBED_KIND_DEFINE {
+    "build_define(\"KEY\")"
+  } else {
+    embed_kind_name(kind) + "(\"rel/path\")"
+  }
+}
+
+///|
+/// The type a top-level `let` written without one (`E_MISSING_TYPE`) must
+/// declare when its whole initializer is a call of a compile-time builtin that
+/// no declaration of `pkg` shadows (as `check_call` resolves the name): that builtin's result type; `""` for any
+/// other initializer. Only the fix-it uses it: the call itself is checked by
+/// `tc_check_embed_call` like any other.
+pub fn embed_missing_let_ty(pkg : Package, value : Expr) -> String {
+  let name = match value {
+    ECall(EIdent(n, _), _, _) => n
+    _ => return ""
+  }
+  let kind = embed_builtin_kind(name)
+  if kind < 0 {
+    return ""
+  }
+  let mut fi = 0
+  while fi < pkg.files.length() {
+    let decls = pkg.files[fi].decls
+    let mut di = 0
+    while di < decls.length() {
+      // What shadows a builtin in a call (`check_call`): a package function
+      // (not a method: `Tool::pkg_version` does not), an extern function, or
+      // a function-typed top-level `let`.
+      let shadows = match decls[di] {
+        DFn(fd) => fd.receiver_type == "" && fd.name == name
+        DExternFn(ed) => ed.name == name
+        DConst(cd) =>
+          cd.name == name &&
+          (match cd.ty {
+            TyFn(_, _, _) => true
+            _ => false
+          })
+        _ => false
+      }
+      if shadows {
+        return ""
+      }
+      di = di + 1
+    }
+    fi = fi + 1
+  }
+  embed_kind_ty_name(kind)
+}
+
+///|
 /// The call a top-level `let` may hold a compile-time builtin in: its whole
 /// initializer when that is a call (line 0 otherwise).
 fn embed_let_call_span(value : Expr) -> Span {
@@ -394,30 +451,19 @@ fn tc_check_embed_call(
   } else {
     TString
   }
-  let ret_s = if kind == EMBED_KIND_BYTES {
-    "ImmBytes"
-  } else if kind == EMBED_KIND_DEFINE {
-    "Option[String]"
-  } else {
-    "String"
-  }
-  let want = if kind == EMBED_KIND_VERSION {
-    "`" + name + "()`"
-  } else if kind == EMBED_KIND_DEFINE {
-    "`" + name + "(\"KEY\")`"
-  } else {
-    "`" + name + "(\"rel/path\")`"
-  }
+  let ret_s = embed_kind_ty_name(kind)
+  let want = "`" + embed_call_form(kind) + "`"
   let at_let = tc.embed_let_call.line > 0 && embed_span_key(tc.embed_let_call) == embed_span_key(call_sp)
   if !at_let {
+    let decl = "let NAME : " + ret_s + " = " + embed_call_form(kind)
     tc_err(
       tc,
       sp,
       "E_EMBED_CONTEXT",
       "`" + name + "` may only be the whole initializer of a top-level `let`",
-      "`let NAME : " + ret_s + " = " + name + "(...)` at the top level",
+      "`" + decl + "` at the top level",
       "a call elsewhere",
-      "declare `let NAME : " + ret_s + " = " + name + "(...)` at the top level of the package and use `NAME` here",
+      "declare `" + decl + "` at the top level of the package and use `NAME` here",
     )
     return ret
   }

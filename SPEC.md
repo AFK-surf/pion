@@ -865,6 +865,7 @@ bench "bench name" {
     a bare builtin name is no value). A call may only be the whole initializer of a top-level, non-`#thread_local` `let`, whose declared type must be exactly the builtin's result type, with no implicit conversion (`dyn Trait` boxing included;
     anything else is `E_TYPE_MISMATCH` on the `let`): `let HELP : String = include_str("help.txt")`, `let LOGO : ImmBytes = include_bytes("logo.png")`, `let VERSION : String = pkg_version()`, `let SHA : Option[String] = build_define("GIT_SHA")`.
     Anywhere else (a function or method body, generic or not, a closure, a default argument, a `#json(default = ...)`, a local `let`, a larger expression such as `pkg_version() + "x"`, a `#thread_local` `let`) it is `E_EMBED_CONTEXT`, with a fix-it naming the `let` to declare.
+    Such a `let` written without its type (`let V = pkg_version()`) is `E_MISSING_TYPE`, whose fix-it names the builtin's result type.
     A trait method parameter takes no default (`E_TRAIT_METHOD_SIGNATURE` at the trait declaration) and a closure parameter none (`E_PARSE`), so a builtin call cannot hide in a default that is never checked or evaluated.
     The value is supplied by `pionc` at compile time as static immortal read-only data of that `let` (`libpionrt.a` +0 B, no initializer runs);
     all code reads it through the `let`, dependents through its symbol (a package that writes a non-empty `.pionstub` writes such a `let` there as `= panic()`, never the call or the value;
