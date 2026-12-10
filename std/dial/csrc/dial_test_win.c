@@ -142,6 +142,11 @@ int32_t pion_dial_test_accept(int32_t lfd) {
     return a == INVALID_SOCKET ? -1 : (int32_t)a;
 }
 
+/* The WSA code of a refused connect. */
+int32_t pion_dial_test_refused_code(void) {
+    return WSAECONNREFUSED;
+}
+
 int32_t pion_dial_test_note(const char *line) {
     fprintf(stderr, "%s\n", line);
     fflush(stderr);

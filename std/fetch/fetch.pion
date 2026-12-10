@@ -42,7 +42,6 @@ pub let MAX_HEAD_BYTES : Int = 262144
 
 let READ_CHUNK : Int = 65536
 
-
 /// One request. Build it with `request(method, url)`, adjust the fields and
 /// turn on what it needs (`allow_http`, `follow_redirects`, `use_env_proxy` /
 /// `set_proxy`), then `send` / `send_stream` / `download` it. Timeouts are
@@ -921,14 +920,16 @@ fn find_head_end(s : String, from : Int) -> (Int, Int) {
   (-1, 0)
 }
 
-/// Reads one response head: `(head without the final blank line, bytes after
-/// it)`. Each read is scanned once (with the two bytes before it, as the blank
-/// line may straddle reads), so a byte-at-a-time server costs O(N); a head
-/// longer than `MAX_HEAD_BYTES` is refused however its bytes are split.
-fn read_head(c : Conn, d : Deadline, pending : String) -> Result[(String, String), FetchError] {
+/// Reads response heads until a final (non-1xx) one: `(head, bytes after it)`.
+/// Each read is scanned once (with the two bytes before it, as the blank line
+/// may straddle reads), so a byte-at-a-time server costs O(N); a head longer
+/// than `MAX_HEAD_BYTES` is refused however its bytes are split. `101` and
+/// more than `MAX_INTERIM_RESPONSES` interim responses are `Protocol`.
+fn read_final_head(c : Conn, d : Deadline) -> Result[(http::ResponseHead, String), FetchError] {
   let sb = StringBuilder()
   let mut tail = ""
-  let mut chunk = pending
+  let mut chunk = ""
+  let mut interim = 0
   while true {
     if chunk.length() > 0 {
       let base = sb.length() - tail.length()
@@ -942,7 +943,26 @@ fn read_head(c : Conn, d : Deadline, pending : String) -> Result[(String, String
         }
         let s = sb.to_string()
         let cut = if end > 0 && s.code_unit_at(end - 1) == 13 { end - 1 } else { end }
-        return Ok((s.slice(0, cut), s.slice(end + sep, s.length())))
+        let rh = match http::parse_response_head(s.slice(0, cut)) {
+          Ok(rh) => rh
+          Err(e) => return Err(ferr(ErrorKind::Protocol, e))
+        }
+        let rest = s.slice(end + sep, s.length())
+        if rh.status == 101 {
+          return Err(ferr(ErrorKind::Protocol, "unexpected 101 Switching Protocols"))
+        }
+        if rh.status >= 200 {
+          return Ok((rh, rest))
+        }
+        interim = interim + 1
+        if interim > MAX_INTERIM_RESPONSES {
+          return Err(ferr(ErrorKind::Protocol, "more than " + MAX_INTERIM_RESPONSES.to_string() + " interim (1xx) responses"))
+        }
+        // An interim response: the next head starts in what followed it.
+        sb.reset()
+        tail = ""
+        chunk = rest
+        continue
       }
       if sb.length() > MAX_HEAD_BYTES {
         return Err(head_too_large())
@@ -973,32 +993,6 @@ fn head_too_large() -> FetchError {
 
 /// Most interim (1xx) responses skipped before the final one.
 let MAX_INTERIM_RESPONSES : Int = 16
-
-/// Reads heads until a final (non-1xx) one: `(head, bytes after it)`. `101`
-/// and more than `MAX_INTERIM_RESPONSES` interim responses are `Protocol`.
-fn read_final_head(c : Conn, d : Deadline) -> Result[(http::ResponseHead, String), FetchError] {
-  let mut pending = ""
-  let mut interim = 0
-  while true {
-    let (raw, rest) = read_head(c, d, pending)?
-    let rh = match http::parse_response_head(raw) {
-      Ok(rh) => rh
-      Err(e) => return Err(ferr(ErrorKind::Protocol, e))
-    }
-    if rh.status == 101 {
-      return Err(ferr(ErrorKind::Protocol, "unexpected 101 Switching Protocols"))
-    }
-    if rh.status >= 200 {
-      return Ok((rh, rest))
-    }
-    interim = interim + 1
-    if interim > MAX_INTERIM_RESPONSES {
-      return Err(ferr(ErrorKind::Protocol, "more than " + MAX_INTERIM_RESPONSES.to_string() + " interim (1xx) responses"))
-    }
-    pending = rest
-  }
-  Err(ferr(ErrorKind::Protocol, "unreachable"))
-}
 
 /// Parses a decimal length of up to 18 digits.
 fn parse_len(s : String) -> Option[Int64] {

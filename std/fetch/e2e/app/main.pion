@@ -519,8 +519,7 @@ fn bodies_and_headers(w : World, base : String) -> Unit {
   check(hd.status == 200 && hd.body.length() == 0 && fetch::content_length(hd) == 8L, "HEAD has no body")
   let lh = ok(get(w, base.replace("127.0.0.1", "localhost") + "/cl"), "localhost resolves (IPv6 then IPv4)")
   check(fetch::text(lh) == "hello-cl", "localhost body")
-  let refused = fails_cause(get(w, "http://127.0.0.1:1/"), fetch::ErrorKind::Connect, Some(ioerr::ErrorKind::ConnectionRefused), "refused connect")
-  check(refused.contains("127.0.0.1:1"), refused)
+  refused_cases(w)
   match get(w, "http://no-such-host.invalid/") {
     Ok(_) => check(false, "unresolvable host resolved")
     Err(e) => {
@@ -623,10 +622,6 @@ fn timeouts(w : World, base : String, silent_port : Int, garbage_port : Int) -> 
     }
     Err(e) => check(false, "dial localhost: " + e.message)
   }
-  match dial::tcp_connect_timeout(w, "127.0.0.1", 1, 5000) {
-    Ok(_) => check(false, "dial to a closed port succeeded")
-    Err(e) => check(e.kind == ioerr::ErrorKind::ConnectionRefused && e.message.contains("127.0.0.1:1 failed"), "dial refused: " + e.message)
-  }
   match dial::tcp_connect_timeout(w, "no-such-host.invalid", 80, 2000) {
     Ok(_) => check(false, "dial unresolvable succeeded")
     Err(e) => check(e.kind == ioerr::ErrorKind::HostNotFound || e.kind == ioerr::ErrorKind::HostLookupTemporary, "dial unresolvable: " + ioerr::kind_name(e.kind))
@@ -669,15 +664,7 @@ fn timeouts(w : World, base : String, silent_port : Int, garbage_port : Int) -> 
   c.connect_timeout_ms = 300
   let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
   check(ce.contains("300 ms"), ce)
-  // Direct HTTPS: TCP through std/dial carries the cause, except where the
-  // TLS backend connects natively (Apple), which reports text only.
   let native = tls::tls_prefers_native_connect()
-  let _ = fails_cause(
-    get(w, "https://127.0.0.1:1/"),
-    fetch::ErrorKind::Connect,
-    if native { None } else { Some(ioerr::ErrorKind::ConnectionRefused) },
-    "HTTPS connection refused",
-  )
   // A host std/tls refuses is an invalid URL, refused before any connection
   // (`127.1` would resolve to 127.0.0.1 but be verified as a DNS name).
   let t0 = clock_monotonic_us()
@@ -980,7 +967,7 @@ fn secrets_stay_hidden(w : World, base : String) -> Unit {
   check(fetch::set_bearer(l, "tok-secret") is Ok(_), "bearer")
   hidden(fails(fetch::send(w, l), fetch::ErrorKind::RedirectLoop, "loop with credentials"), "redirect-loop error")
   hidden(fails(get(w, cred + "/many/0"), fetch::ErrorKind::TooManyRedirects, "limit with credentials"), "too-many-redirects error")
-  hidden(fails(get(w, "http://user:secret@127.0.0.1:1/"), fetch::ErrorKind::Connect, "refused with credentials"), "connect error")
+  hidden(fails(get(w, "http://user:secret@no-such-host.invalid/"), fetch::ErrorKind::Connect, "unresolvable with credentials"), "connect error")
   hidden(fails(get(w, "http://user:sec%zzret@127.0.0.1/"), fetch::ErrorKind::InvalidUrl, "bad URL with credentials"), "invalid-url error")
 }
 
@@ -1036,6 +1023,34 @@ fn quit_plain(w : World, port : Int) -> Unit {
   }
 }
 
+/// The connects to a closed port, run at the same time: Windows retries a
+/// refused connect for about 2 s, so one at a time they cost 2 s each.
+fn refused_cases(w : World) -> Unit {
+  let native = tls::tls_prefers_native_connect()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let refused = fails_cause(get(w, "http://127.0.0.1:1/"), fetch::ErrorKind::Connect, Some(ioerr::ErrorKind::ConnectionRefused), "refused connect")
+      check(refused.contains("127.0.0.1:1"), refused)
+    })
+    spawn(s, fn() -> Unit {
+      match dial::tcp_connect_timeout(w, "127.0.0.1", 1, 5000) {
+        Ok(_) => check(false, "dial to a closed port succeeded")
+        Err(e) => check(e.kind == ioerr::ErrorKind::ConnectionRefused && e.message.contains("127.0.0.1:1 failed"), "dial refused: " + e.message)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      // Direct HTTPS: TCP through std/dial carries the cause, except where the
+      // TLS backend connects natively (Apple), which reports text only.
+      let _ = fails_cause(
+        get(w, "https://127.0.0.1:1/"),
+        fetch::ErrorKind::Connect,
+        if native { None } else { Some(ioerr::ErrorKind::ConnectionRefused) },
+        "HTTPS connection refused",
+      )
+    })
+  })
+}
+
 /// One step of a CLI that returns `ioerr::IoError` and mixes `?` over
 /// `std/fs`, `std/os` and `std/fetch` (FetchError's second `#into`).
 fn io_step(w : World, step : Int, dir : String, base : String) -> Result[String, ioerr::IoError] {
@@ -1044,7 +1059,7 @@ fn io_step(w : World, step : Int, dir : String, base : String) -> Result[String,
   } else if step == 1 {
     os::chdir(w, dir + "/no-such-dir")?
   } else if step == 2 {
-    let _ = fetch::get(w, "http://127.0.0.1:1/")?
+    let _ = fetch::get(w, "http://no-such-host.invalid/")?
   } else if step == 3 {
     let r = fetch::request("GET", base + "/stall")
     fetch::allow_http(r)
@@ -1063,17 +1078,19 @@ fn io_mixed(w : World, dir : String, base : String) -> Unit {
   let want = [
     ioerr::ErrorKind::NotFound,
     ioerr::ErrorKind::NotFound,
-    ioerr::ErrorKind::ConnectionRefused,
+    ioerr::ErrorKind::HostNotFound,
     ioerr::ErrorKind::TimedOut,
     ioerr::ErrorKind::Other,
   ]
-  let what = ["fs open", "os chdir", "fetch refused (cause)", "fetch read timeout (no cause)", "fetch invalid URL"]
+  let what = ["fs open", "os chdir", "fetch unresolvable (cause)", "fetch read timeout (no cause)", "fetch invalid URL"]
   let mut i = 0
   while i < want.length() {
     match io_step(w, i, dir, base) {
       Ok(_) => check(false, "io_step " + what[i] + " succeeded")
       Err(e) => {
-        check(e.kind == want[i], "io_step " + what[i] + ": " + ioerr::kind_name(e.kind) + " (" + e.message + ")")
+        // Offline resolvers answer "try again" instead of "no such host".
+        let kind_ok = e.kind == want[i] || (i == 2 && e.kind == ioerr::ErrorKind::HostLookupTemporary)
+        check(kind_ok, "io_step " + what[i] + ": " + ioerr::kind_name(e.kind) + " (" + e.message + ")")
         if i >= 2 {
           check(e.message.starts_with("fetch "), "the fetch text is kept whole: " + e.message)
         }

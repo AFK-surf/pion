@@ -148,20 +148,6 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
     Err(e) => io_println(world, "verify rejects 127.0.0.1: " + e)
   }
 
-  // 3b. A refused port: outside Apple the connect is std/dial's, and so is the text.
-  match tls::tls_connect(world, "127.0.0.1", 1, true) {
-    Ok(c) => {
-      tls::tls_close(world, c)
-      return Err("127.0.0.1:1 accepted a connection")
-    }
-    Err(e) => {
-      if !tls::tls_prefers_native_connect() && !e.starts_with("connect to 127.0.0.1:1 failed: ") {
-        return Err("refused connect is not std/dial's error: " + e)
-      }
-      io_println(world, "refused connect: " + e)
-    }
-  }
-
   // 4. Without verification the same address works (no SNI for IP literals).
   let r4 = tls::https_request(world, "127.0.0.1", port, "GET", "/info", "", false)?
   if r4.status != 200 || str_field(r4.body, "version") != want_proto || str_field(r4.body, "sni") != "" {
@@ -827,8 +813,35 @@ fn load_failure(world : World, sym : String) -> Result[Unit, String] {
   Ok(())
 }
 
+/// A refused port: outside Apple the connect is std/dial's, and so is the
+/// error text. Its own mode, run once: Windows retries a refused connect ~2 s.
+fn refused(world : World) -> Result[Unit, String] {
+  match tls::tls_connect(world, "127.0.0.1", 1, true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      Err("127.0.0.1:1 accepted a connection")
+    }
+    Err(e) => {
+      if !tls::tls_prefers_native_connect() && !e.starts_with("connect to 127.0.0.1:1 failed: ") {
+        return Err("refused connect is not std/dial's error: " + e)
+      }
+      io_println(world, "refused connect: " + e)
+      Ok(())
+    }
+  }
+}
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
+  if args.length() == 2 && args[1] == "refused" {
+    match refused(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls refused FAILED: " + e)
+        return 1
+      }
+    }
+  }
   if args.length() == 3 && args[1] == "loadfail" {
     match load_failure(world, args[2]) {
       Ok(_) => {

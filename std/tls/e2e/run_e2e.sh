@@ -398,6 +398,9 @@ for PKG in "$COEX/app_tls" "$COEX/app_http"; do
   fi
 done
 
+# A refused port, once: the connect (std/dial outside Apple) and its error text.
+"$TMP/tls_e2e" refused || { echo "FAIL: std/tls refused connect" >&2; exit 1; }
+
 # macOS: the frameworks are opened on first use, never linked (`csrc/tls_macos.c`):
 # the only dynamic dependency is libSystem, and a framework table that cannot be
 # completed makes every entry point fail with the same error, without leaks.

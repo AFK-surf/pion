@@ -143,6 +143,11 @@ int32_t pion_dial_test_accept(int32_t lfd) {
 
 #include <stdio.h>
 
+/* The errno of a refused connect. */
+int32_t pion_dial_test_refused_code(void) {
+    return ECONNREFUSED;
+}
+
 /* One greppable stderr line (kept in CI logs) for a skipped case. */
 int32_t pion_dial_test_note(const char *line) {
     fprintf(stderr, "%s\n", line);
