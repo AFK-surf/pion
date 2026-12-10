@@ -1,0 +1,292 @@
+///| The command line: every subcommand, its flags and what a parsed command
+///| line asks for (`Action`). No IO: `decide` turns `argv` and the
+///| environment into either text to print with an exit code or an `Action`.
+import "cli"
+import "strs"
+
+/// Usage errors exit with 2, like clap and the shells.
+pub let EXIT_USAGE : Int = 2
+
+/// The width help text is wrapped to.
+let HELP_WIDTH : Int = 100
+
+// ------------------------------------------------------------------ keys
+
+pub let K_JSON : cli::Flag = cli::Flag::new("json").long("json").global(true).help("Print JSON instead of text")
+
+pub let K_ROOT : cli::Opt[String] = cli::Opt::string("root")
+.long("root")
+.global(true)
+.env("RELMAN_ROOT")
+.value_name("DIR")
+.value_hint(cli::ValueHint::DirPath)
+.help("Where pid files and logs live")
+
+pub let K_URL : cli::Opt[String] = cli::Opt::string("url").index(1).required(true).value_name("URL").help("http:// or https:// URL")
+
+pub let K_OUTPUT : cli::Opt[String] = cli::Opt::string("output")
+.short('o')
+.long("output")
+.required(true)
+.value_name("FILE")
+.value_hint(cli::ValueHint::FilePath)
+.help("Where to save the file")
+
+pub let K_SHA256 : cli::Opt[String] = cli::Opt::custom("sha256", parse_sha256)
+.long("sha256")
+.value_name("HEX")
+.help("Expected SHA-256 of the file (64 hex digits)")
+
+pub let K_TIMEOUT : cli::Opt[Int] = cli::Opt::int("timeout")
+.long("timeout")
+.value_name("SECONDS")
+.range_int64(0L, 86400L)
+.help("Give up after this many seconds (0: never)")
+
+pub let K_FOREGROUND : cli::Flag = cli::Flag::new("foreground")
+.long("foreground")
+.help("Keep the command in relman's process group, so that it can read the terminal; a timeout then ends only the command, not what it started")
+
+pub let K_APP : cli::Opt[String] = cli::Opt::custom("app", parse_name).index(1).required(true).value_name("NAME").help("App name")
+
+pub let K_GRACE : cli::Opt[Int] = cli::Opt::int("grace")
+.long("grace")
+.value_name("MS")
+.default_value("2000")
+.range_int64(0L, 600000L)
+.help("How long a stopped process gets before it is killed")
+
+pub let K_COMMAND : cli::Multi[String] = cli::Multi::string("command")
+.positional()
+.required(true)
+.last(true)
+.value_name("COMMAND")
+.help("The program and its arguments, after --")
+
+pub let K_KEY : cli::Opt[String] = cli::Opt::custom("key", parse_key).index(1).required(true).value_name("KEY")
+
+pub let K_VALUE : cli::Opt[String] = cli::Opt::string("value").index(2).required(true).value_name("VALUE")
+
+pub let K_DIR : cli::Opt[String] = cli::Opt::string("dir")
+.index(1)
+.default_value(".")
+.value_name("DIR")
+.value_hint(cli::ValueHint::DirPath)
+
+pub let K_DEPTH : cli::Opt[Int] = cli::Opt::int("depth")
+.long("depth")
+.short('d')
+.default_value("-1")
+.range_int64(-1L, 4096L)
+.value_name("N")
+.help("Do not go deeper than N levels (-1: no limit)")
+
+pub let K_SHELL : cli::Opt[String] = cli::Opt::string("shell")
+.index(1)
+.required(true)
+.possible_values(["bash", "zsh", "fish", "powershell", "elvish"])
+.value_name("SHELL")
+
+// ------------------------------------------------------------------ values
+
+/// 64 hex digits, returned in lower case.
+pub fn parse_sha256(s : String) -> Result[String, String] {
+  let t = strs::to_ascii_lower(s)
+  if t.length() != 64 {
+    return Err("expected 64 hex digits, got " + t.length().to_string() + " characters")
+  }
+  let mut i = 0
+  while i < t.length() {
+    let c = t.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) {
+      return Err("not a hex digit at position " + (i + 1).to_string())
+    }
+    i = i + 1
+  }
+  Ok(t)
+}
+
+/// A name (of a background process) is one path component: lower-case
+/// letters, digits, `.`, `_` and `-`, not starting with `.` (so never `.` or
+/// `..`). Lower case only, so two names never meet in one directory on a
+/// case-insensitive filesystem.
+pub fn parse_name(s : String) -> Result[String, String] {
+  if s.length() == 0 || s.length() > 64 {
+    return Err("a name has 1 to 64 characters")
+  }
+  if s.starts_with(".") {
+    return Err("a name does not start with '.'")
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let ok = c >= 48 && c <= 57 || c >= 97 && c <= 122 || c == 46 || c == 95 || c == 45
+    if !ok {
+      return Err("a name holds only lower-case letters, digits, '.', '_' and '-'")
+    }
+    i = i + 1
+  }
+  Ok(s)
+}
+
+/// A config key: bare, `[A-Za-z0-9_-]+` (no dots, no paths).
+pub fn parse_key(s : String) -> Result[String, String] {
+  if is_bare_key(s) { Ok(s) } else { Err("a key holds only letters, digits, '_' and '-'") }
+}
+
+// ------------------------------------------------------------------ command
+
+/// The whole command tree. `version` is what `--version` prints: the
+/// executable passes its own `pkg_version()` (called here it would be this
+/// library's version).
+pub fn command(version : String) -> cli::Command {
+  cli::Command::new("relman")
+  .version(version)
+  .about("Download release binaries, run and supervise processes")
+  .help_style(cli::HelpStyle::plain(HELP_WIDTH))
+  .subcommand_required(true)
+  .flag(K_JSON)
+  .opt(K_ROOT)
+  .subcommand(
+    cli::Command::new("get")
+    .about("Download a file, check its SHA-256 and move it into place")
+    .opt(K_URL)
+    .opt(K_OUTPUT)
+    .opt(K_SHA256)
+    .opt(K_TIMEOUT),
+  )
+  .subcommand(
+    cli::Command::new("run")
+    .about("Run a command, forward INT and TERM to it and exit with its code")
+    .opt(K_TIMEOUT)
+    .opt(K_GRACE)
+    .flag(K_FOREGROUND)
+    .multi(K_COMMAND),
+  )
+  .subcommand(
+    cli::Command::new("bg")
+    .about("Start, inspect and stop background processes")
+    .subcommand_required(true)
+    .subcommand(cli::Command::new("start").about("Start a detached process and record its pid").opt(K_APP).multi(K_COMMAND))
+    .subcommand(cli::Command::new("status").about("Whether the recorded process is alive").opt(K_APP))
+    .subcommand(cli::Command::new("stop").about("Stop the recorded process (TERM, then KILL)").opt(K_APP).opt(K_GRACE)),
+  )
+  .subcommand(
+    cli::Command::new("config")
+    .about("Read and change the config file")
+    .subcommand_required(true)
+    .subcommand(cli::Command::new("path").about("Print the config file's path"))
+    .subcommand(cli::Command::new("list").about("Print every key"))
+    .subcommand(cli::Command::new("get").about("Print one key").opt(K_KEY))
+    .subcommand(cli::Command::new("set").about("Set one key").opt(K_KEY).opt(K_VALUE))
+    .subcommand(cli::Command::new("unset").about("Remove one key").opt(K_KEY)),
+  )
+  .subcommand(cli::Command::new("ls").about("List a directory tree with sizes, modes and times").opt(K_DIR).opt(K_DEPTH))
+  .subcommand(cli::Command::new("completion").about("Print a shell completion script").opt(K_SHELL))
+  .subcommand(cli::complete_command())
+}
+
+/// Options every subcommand sees.
+pub struct Global {
+  pub json : Bool
+  pub root : Option[String]
+}
+
+/// What a command line asks for.
+pub enum Action {
+  Get(String, String, Option[String], Int)
+  Run(Array[String], Int, Int, Bool)
+  BgStart(String, Array[String])
+  BgStatus(String)
+  BgStop(String, Int)
+  ConfigPath
+  ConfigList
+  ConfigGet(String)
+  ConfigSet(String, String)
+  ConfigUnset(String)
+  Ls(String, Int)
+  Completion(String)
+}
+
+/// Either text to print and an exit code, or an action to carry out.
+pub enum Decision {
+  Print(String, String, Int)
+  Do(Global, Action)
+}
+
+/// The shell named on the command line (one of `K_SHELL`'s values).
+pub fn shell_of(name : String) -> cli::Shell {
+  match name {
+    "zsh" => cli::Shell::Zsh
+    "fish" => cli::Shell::Fish
+    "powershell" => cli::Shell::PowerShell
+    "elvish" => cli::Shell::Elvish
+    _ => cli::Shell::Bash
+  }
+}
+
+fn sub_of(m : cli::ArgMatches) -> (String, cli::ArgMatches) {
+  match m.subcommand() {
+    Some(pair) => pair
+    None => ("", cli::ArgMatches::empty())
+  }
+}
+
+/// Decides what `argv` (program name first) asks for. `env` looks up the
+/// environment variables the command line falls back on (`env_keys`).
+pub fn decide(version : String, argv : Array[String], env : (String) -> Option[String]) -> Decision {
+  let app = command(version)
+  match cli::complete_argv(app, argv) {
+    Some(out) => return Decision::Print(out, "", 0)
+    None => ()
+  }
+  let m = match app.try_parse_argv_with(argv, env) {
+    Ok(m) => m
+    Err(f) => {
+      let text = f.message(cli::HelpStyle::plain(HELP_WIDTH)) + "\n"
+      return if f.use_stderr() {
+        Decision::Print("", text, f.exit_code())
+      } else {
+        Decision::Print(text, "", f.exit_code())
+      }
+    }
+  }
+  let g = Global::{ json: m.flag(K_JSON), root: m.one(K_ROOT) }
+  let (name, sub) = sub_of(m)
+  let action = match name {
+    "get" => Action::Get(sub.one(K_URL).unwrap_or(""), sub.one(K_OUTPUT).unwrap_or(""), sub.one(K_SHA256), sub.one(K_TIMEOUT).unwrap_or(0) * 1000)
+    "run" => Action::Run(sub.all(K_COMMAND), sub.one(K_TIMEOUT).unwrap_or(0) * 1000, sub.one(K_GRACE).unwrap_or(2000), sub.flag(K_FOREGROUND))
+    "bg" => {
+      let (verb, bm) = sub_of(sub)
+      let app_name = bm.one(K_APP).unwrap_or("")
+      match verb {
+        "start" => Action::BgStart(app_name, bm.all(K_COMMAND))
+        "status" => Action::BgStatus(app_name)
+        _ => Action::BgStop(app_name, bm.one(K_GRACE).unwrap_or(2000))
+      }
+    }
+    "config" => {
+      let (verb, cm) = sub_of(sub)
+      match verb {
+        "path" => Action::ConfigPath
+        "list" => Action::ConfigList
+        "get" => Action::ConfigGet(cm.one(K_KEY).unwrap_or(""))
+        "set" => Action::ConfigSet(cm.one(K_KEY).unwrap_or(""), cm.one(K_VALUE).unwrap_or(""))
+        _ => Action::ConfigUnset(cm.one(K_KEY).unwrap_or(""))
+      }
+    }
+    "ls" => Action::Ls(sub.one(K_DIR).unwrap_or("."), sub.one(K_DEPTH).unwrap_or(-1))
+    _ => Action::Completion(sub.one(K_SHELL).unwrap_or("bash"))
+  }
+  Decision::Do(g, action)
+}
+
+/// The completion script for `shell`.
+pub fn completion_script(shell : String) -> String {
+  cli::generate_dynamic_completions("relman", shell_of(shell))
+}
+
+/// Every environment variable the command line falls back on.
+pub fn env_keys() -> Array[String] {
+  cli::env_keys(command(""))
+}

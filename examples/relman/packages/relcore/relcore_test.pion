@@ -1,0 +1,280 @@
+///| relcore unit tests: argument decisions, layouts and plans, formatting,
+///| config editing. No IO.
+import "strs"
+import "ansi"
+
+fn argv(words : Array[String]) -> Array[String] {
+  let out = ["relman"]
+  for w in words {
+    out.push(w)
+  }
+  out
+}
+
+fn decide_words(words : Array[String]) -> Decision {
+  decide("9.8.7-test", argv(words), fn(_k : String) -> Option[String] { None })
+}
+
+fn printed_code(d : Decision) -> Int {
+  match d {
+    Decision::Print(_, _, code) => code
+    Decision::Do(_, _) => -1
+  }
+}
+
+fn action_of(d : Decision) -> Option[Action] {
+  match d {
+    Decision::Do(_, a) => Some(a)
+    Decision::Print(_, _, _) => None
+  }
+}
+
+test "help and version print to stdout and exit 0" {
+  match decide_words(["--help"]) {
+    Decision::Print(out, err, code) => {
+      debug_assert(code == 0 && err == "", "--help exits 0 on stdout")
+      debug_assert(out.contains("Usage: relman [OPTIONS] <COMMAND>"), "usage line: " + out)
+      debug_assert(out.contains("completion"), "lists completion")
+    }
+    _ => debug_assert(false, "--help is printed")
+  }
+  match decide_words(["--version"]) {
+    Decision::Print(out, _, code) => debug_assert(code == 0 && out == "relman 9.8.7-test\n", "version: " + out)
+    _ => debug_assert(false, "--version is printed")
+  }
+}
+
+test "usage errors exit 2 on stderr" {
+  for words in [[], ["frob"], ["get"], ["get", "http://x", "-o"], ["bg", "start", "../x", "--", "true"], ["run"], ["run", "--timeout", "-3", "--", "x"]] {
+    match decide_words(words) {
+      Decision::Print(out, err, code) => {
+        debug_assert(code == EXIT_USAGE, "exit 2 for " + words.join(" ") + ": " + code.to_string())
+        debug_assert(out == "" && err.starts_with("error: "), "stderr for " + words.join(" ") + ": " + err)
+      }
+      _ => debug_assert(false, "usage error expected for " + words.join(" "))
+    }
+  }
+}
+
+test "get decides url, output, checksum and timeout" {
+  let sha = "AB" + strs::repeat("cd", 31)
+  match action_of(decide_words(["--json", "get", "http://h/f", "-o", "out", "--sha256", sha, "--timeout", "5"])) {
+    Some(Action::Get(url, out, s, t)) => {
+      debug_assert(url == "http://h/f" && out == "out" && t == 5000, "get fields")
+      debug_assert(s == Some("ab" + strs::repeat("cd", 31)), "sha256 is lower-cased")
+    }
+    _ => debug_assert(false, "get action")
+  }
+  debug_assert(printed_code(decide_words(["get", "http://h/f", "-o", "x", "--sha256", "abc"])) == EXIT_USAGE, "short sha256 rejected")
+  debug_assert(printed_code(decide_words(["get", "http://h/f", "-o", "x", "--sha256", strs::repeat("g", 64)])) == EXIT_USAGE, "non-hex sha256 rejected")
+}
+
+test "run and bg take everything after --" {
+  match action_of(decide_words(["run", "--timeout", "2", "--", "sh", "-c", "exit 3", "--help"])) {
+    Some(Action::Run(cmd, t, grace, fg)) => {
+      debug_assert(cmd.length() == 4 && cmd[1] == "-c" && cmd[3] == "--help", "argv after --: " + cmd.join("|"))
+      debug_assert(t == 2000 && grace == 2000 && !fg, "timeout, default grace, own process group")
+    }
+    _ => debug_assert(false, "run action")
+  }
+  match action_of(decide_words(["run", "--foreground", "--", "vi"])) {
+    Some(Action::Run(cmd, _, _, fg)) => debug_assert(fg && cmd.join(" ") == "vi", "run --foreground")
+    _ => debug_assert(false, "run --foreground action")
+  }
+  match action_of(decide_words(["--root", "/r", "bg", "start", "web", "--", "srv", "-p", "8"])) {
+    Some(Action::BgStart(name, cmd)) => debug_assert(name == "web" && cmd.join(" ") == "srv -p 8", "bg start")
+    _ => debug_assert(false, "bg start action")
+  }
+  match decide("9.8.7-test", argv(["bg", "stop", "web", "--grace", "10"]), fn(_k : String) -> Option[String] { None }) {
+    Decision::Do(g, Action::BgStop(name, grace)) => debug_assert(name == "web" && grace == 10 && g.root is None, "bg stop")
+    _ => debug_assert(false, "bg stop action")
+  }
+}
+
+test "root comes from --root or RELMAN_ROOT" {
+  let env : Map[String, String] = Map::new()
+  env["RELMAN_ROOT"] = "/from/env"
+  match decide("9.8.7-test", argv(["bg", "status", "app"]), fn(k : String) -> Option[String] { env.get(k) }) {
+    Decision::Do(g, _) => debug_assert(g.root == Some("/from/env"), "env root")
+    _ => debug_assert(false, "bg status action")
+  }
+  match decide("9.8.7-test", argv(["--root", "/flag", "bg", "status", "app"]), fn(k : String) -> Option[String] { env.get(k) }) {
+    Decision::Do(g, _) => debug_assert(g.root == Some("/flag"), "flag wins over env")
+    _ => debug_assert(false, "bg status action")
+  }
+}
+
+test "the command definition passes cli's own check" {
+  match command("9.8.7-test").check() {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, "cli check: " + e.to_string())
+  }
+}
+
+test "the environment the command line reads" {
+  debug_assert(env_keys().join(",") == "RELMAN_ROOT", "env keys: " + env_keys().join(","))
+  match decide_words(["--help"]) {
+    Decision::Print(out, _, _) => {
+      for k in env_keys() {
+        debug_assert(out.contains("[env: " + k + "="), "--help documents " + k)
+      }
+    }
+    _ => debug_assert(false, "--help is printed")
+  }
+}
+
+test "names and keys" {
+  for ok in ["a", "my-app_2.1", "a9", "version"] {
+    debug_assert(parse_name(ok).is_ok(), "name ok: " + ok)
+  }
+  for bad in ["", ".", "..", ".hidden", ".relman", "a/b", "a\\b", "/abs", "x y", "A9", "Tool", "a:b", strs::repeat("a", 65)] {
+    debug_assert(parse_name(bad).is_err(), "name rejected: " + bad)
+  }
+  debug_assert(parse_key("server_url").is_ok() && parse_key("a").is_ok() && parse_key("A-9").is_ok(), "keys ok")
+  for bad in ["", ".a", "a.", "a..b", "a.b", "a b", "\"a\"", "caf\u{E9}"] {
+    debug_assert(parse_key(bad).is_err(), "key rejected: " + bad)
+  }
+}
+
+test "completion scripts name the program" {
+  for sh in ["bash", "zsh", "fish", "powershell", "elvish"] {
+    debug_assert(completion_script(sh).contains("relman"), "script for " + sh)
+  }
+  debug_assert(printed_code(decide_words(["completion", "tcsh"])) == EXIT_USAGE, "unknown shell is a usage error")
+  match decide_words(["__complete", "con"]) {
+    Decision::Print(out, _, code) => debug_assert(code == 0 && out.contains("config"), "dynamic completion: " + out)
+    _ => debug_assert(false, "__complete is answered")
+  }
+}
+
+// ------------------------------------------------------------------ layout
+
+test "default root and config path" {
+  debug_assert(default_root(false, Ok("/home/u/.local/share")) == Ok("/home/u/.local/share/relman"), "posix data dir")
+  debug_assert(default_root(true, Ok("C:\\Users\\u\\AppData\\Roaming")) == Ok("C:\\Users\\u\\AppData\\Roaming\\relman"), "windows")
+  debug_assert(default_root(false, Err("HOME is not set")) == Err("HOME is not set; pass --root"), "no data dir")
+  debug_assert(config_path(false, None, Ok("/h/.config")) == Ok("/h/.config/relman/config.toml"), "posix config")
+  debug_assert(config_path(false, Some("/c.toml"), Ok("/h/.config")) == Ok("/c.toml"), "explicit config")
+  debug_assert(config_path(false, Some(""), Ok("/h")) == Ok("/h/relman/config.toml"), "empty RELMAN_CONFIG is unset")
+  debug_assert(config_path(true, None, Ok("C:\\R")) == Ok("C:\\R\\relman\\config.toml"), "windows config")
+  debug_assert(config_path(false, None, Err("x")).is_err(), "no config dir")
+}
+
+test "windows paths" {
+  debug_assert(dirname(true, "C:\\d\\f.exe") == "C:\\d" && basename(true, "C:\\d\\f.exe") == "f.exe", "absolute")
+  debug_assert(dirname(true, "f.exe") == "." && dirname(false, "f") == ".", "bare names live in .")
+  debug_assert(dirname(true, "a/b\\c") == "a/b", "both separators: " + dirname(true, "a/b\\c"))
+  debug_assert(join(true, ["C:\\r", "run", "web.pid"]) == "C:\\r\\run\\web.pid", "join")
+  debug_assert(pid_file(true, "C:\\r", "web") == "C:\\r\\run\\web.pid", "pid file")
+}
+
+test "pid files" {
+  debug_assert(pid_record(123, 456L) == "123 456\n", "record")
+  debug_assert(parse_pid_record("123 456\n") == Some((123, 456L)), "parse")
+  debug_assert(parse_pid_record(" 7  9 ") == Some((7, 9L)), "spaces")
+  for bad in ["", "x", "123", "0 5", "-4 5", "1 2 3", "1 x"] {
+    debug_assert(parse_pid_record(bad) is None, "bad record: " + bad)
+  }
+  debug_assert(pid_file(false, "/r", "web") == "/r/run/web.pid" && log_file(false, "/r", "web") == "/r/logs/web.log", "paths")
+}
+
+// ------------------------------------------------------------------ format
+
+test "sizes" {
+  debug_assert(human_bytes(0L) == "0 B" && human_bytes(1023L) == "1023 B", "bytes: " + human_bytes(1023L))
+  debug_assert(human_bytes(1536L) == "1.50 KiB" && human_bytes(3145728L) == "3.00 MiB", "units: " + human_bytes(1536L))
+}
+
+test "ls table and json" {
+  let rows = [
+    LsRow::{ path: "a/目录", kind: "dir", size: 96L, mode: 493, mtime_ms: 0L, offset_secs: 0, depth: 1 },
+    LsRow::{ path: "a/目录/f", kind: "file", size: 12345L, mode: 420, mtime_ms: 1700000000123L, offset_secs: 0, depth: 2 },
+  ]
+  let t = ls_table(rows, ansi::ColorLevel::NoColor)
+  let lines = t.split("\n")
+  debug_assert(lines[0] == "KIND   MODE    SIZE   MODIFIED               PATH", "header: " + lines[0])
+  debug_assert(lines[1] == "dir    0755       -   1970-01-01T00:00:00Z   a/目录", "dir row: " + lines[1])
+  debug_assert(lines[2] == "file   0644   12345   2023-11-14T22:13:20Z   a/目录/f", "file row: " + lines[2])
+  // An untrusted file name cannot reach the terminal as escape sequences.
+  let evil = [LsRow::{ path: "x\u{1b}]0;pwned\u{7}\u{202e}", kind: "file", size: 1L, mode: 420, mtime_ms: 0L, offset_secs: 0, depth: 1 }]
+  let shown = ls_table(evil, ansi::ColorLevel::TrueColor)
+  debug_assert(!shown.contains("\u{1b}]") && !shown.contains("\u{202e}"), "sanitized: " + ansi::sanitize(shown))
+  let colored = ls_table(rows, ansi::ColorLevel::Ansi16)
+  debug_assert(colored.contains("\u{1b}[34ma/目录\u{1b}[39m"), "dir painted: " + ansi::sanitize(colored))
+  let j = ls_json(rows)
+  debug_assert(j.starts_with("[{\"path\":\"a/目录\",\"kind\":\"dir\",\"size\":96,\"mode\":\"0755\""), "json: " + j)
+  debug_assert(utc_time(-1L) == "1969-12-31T23:59:59Z", "before the epoch")
+  debug_assert(local_time(1700000000123L, 28800) == "2023-11-15T06:13:20+08:00", "local: " + local_time(1700000000123L, 28800))
+  debug_assert(local_time(0L, -18000) == "1969-12-31T19:00:00-05:00", "west: " + local_time(0L, -18000))
+  debug_assert(json_error("not_found", "x \"y\"") == "{\"error\":\"x \\\"y\\\"\",\"kind\":\"not_found\"}", "json error")
+}
+
+// ------------------------------------------------------------------ config
+
+test "the config file has one form: bare keys, string values, as set writes them" {
+  // What set writes reads back as itself.
+  let c0 = empty_config()
+  let c1 = config_set(c0, "url", "https://h").unwrap_or(c0)
+  let c2 = config_set(c1, "retries", "3").unwrap_or(c0)
+  let c3 = config_set(c2, "url", "https://i").unwrap_or(c0)
+  debug_assert(config_get(c3, "url") == Some("https://i") && config_get(c3, "retries") == Some("3"), "set and get")
+  let text = render_config(c3).unwrap_or("?")
+  debug_assert(text == "url = \"https://i\"\nretries = \"3\"\n", "written: " + text)
+  match parse_config(text) {
+    Ok(back) => debug_assert(config_list(back) == [("retries", "3"), ("url", "https://i")], "read back, sorted")
+    Err(e) => debug_assert(false, e)
+  }
+  let (c4, found) = config_unset(c3, "url")
+  debug_assert(found && config_get(c4, "url") is None && render_config(c4) == Ok("retries = \"3\"\n"), "unset one")
+  let (c5, _) = config_unset(c4, "retries")
+  debug_assert(render_config(c5) == Ok(""), "no entries: zero bytes")
+  // Only zero bytes are empty; everything outside the one form is refused.
+  debug_assert(parse_config("").is_ok(), "zero bytes")
+  for bad in [
+    " \t\n\n",
+    "# note\na = \"1\"\n",
+    "a = \"1\" # note\n",
+    "a = 1\n",
+    "a = true\n",
+    "\"a.b\" = \"keep\"\n\n[a]\nb = \"keep\"\n",
+    "[a]\nb = \"1\"\n",
+    "a.b = \"1\"\n",
+    "\"q\" = \"1\"\n",
+    "a = 'x'\n",
+    "a=\"1\"\n",
+    "[a.empty]\n",
+    "\"a b\" = \"1\"\n",
+    "\"caf\u{E9}\" = \"1\"\n",
+  ] {
+    debug_assert(parse_config(bad).is_err(), "refused: " + bad)
+  }
+}
+
+test "edits are checked before they are written" {
+  let before = match parse_config("a = \"1\"\nb = \"2\"\n") {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let set_a = config_set(before, "a", "x").unwrap_or(before)
+  debug_assert(render_edit(before, set_a, "a") == Ok("a = \"x\"\nb = \"2\"\n"), "a set: " + render_edit(before, set_a, "a").unwrap_or("?"))
+  let (no_a, found) = config_unset(before, "a")
+  debug_assert(found && render_edit(before, no_a, "a") == Ok("b = \"2\"\n"), "a unset")
+  // Another key lost, or changed, by what claims to change `a`: refused.
+  let (no_b, _) = config_unset(before, "b")
+  debug_assert(render_edit(before, no_b, "a").is_err(), "b lost under a change of a")
+  let set_b = config_set(before, "b", "y").unwrap_or(before)
+  debug_assert(render_edit(before, set_b, "a").is_err(), "b changed under a change of a")
+  // Keys that some normalization would merge are different keys here, or
+  // not keys at all.
+  let ab = config_set(config_set(before, "Key", "1").unwrap_or(before), "key", "2").unwrap_or(before)
+  debug_assert(config_get(ab, "Key") == Some("1") && config_get(ab, "key") == Some("2"), "case: two keys")
+  debug_assert(config_set(before, "a.b", "x").is_err() && config_set(before, "caf\u{E9}", "x").is_err(), "a dotted or non-ASCII key is not a key")
+  debug_assert(config_set(before, "a", "\u{FFFD}").is_ok(), "U+FFFD itself is a character")
+}
+
+test "human_ms: whole seconds as s, the rest as ms" {
+  debug_assert(human_ms(2000L) == "2 s", "2000")
+  debug_assert(human_ms(1500L) == "1500 ms", "1500")
+  debug_assert(human_ms(300L) == "300 ms", "300")
+  debug_assert(human_ms(0L) == "0 ms", "0")
+}

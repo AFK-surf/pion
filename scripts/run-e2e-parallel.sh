@@ -9,7 +9,8 @@
 # Each line runs in its own `sh -c` (so `$VAR` expands there: export what the
 # lines use) and its own process group, with stdout+stderr captured to a
 # private file. A finished command prints `[PASS] <name> (<s>s)` plus the
-# `[SUMMARY] ...` lines of its log; a failed one
+# `[SUMMARY] ...` lines of its log (and its `::warning ...` GitHub annotations,
+# unindented); a failed one
 # prints `[FAIL] <name> (exit <rc>, <s>s)` followed by its full log. Every line
 # runs even after a failure; the exit status is 1 if any failed. Blank lines and
 # `#` comments are skipped. Put the slowest commands first (better packing).
@@ -149,6 +150,10 @@ def run(idx_cmd):
                 for line in text.splitlines():
                     if line.startswith("[SUMMARY] "):
                         print("  " + line, flush=True)
+                    elif line.startswith("::warning "):
+                        # A GitHub Actions annotation (a suite that ended
+                        # SKIPPED says why), kept at the start of the line.
+                        print(line, flush=True)
         else:
             print("[FAIL] %s (exit %d, %.1fs, cpu %.1fs)\n--- command: %s\n--- log:" % (name_of(cmd), rc, dt, cpu, cmd), flush=True)
             sys.stdout.write(text)

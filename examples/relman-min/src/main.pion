@@ -1,0 +1,265 @@
+///| relman-min: a size yardstick, not a product. It keeps only what a small
+///| system CLI typically needs — subcommands and flags, `--json`, a config
+///| file in the config directory written atomically, a child process whose
+///| exit code is passed on, an HTTP(S) API call, cleanup on INT / TERM and
+///| raw standard streams — so its size tracks what such a program costs in
+///| Pion. `measure.sh` breaks it down by package.
+import "cli"
+import "os"
+import "proc"
+import "fetch"
+import "json"
+
+/// `[package] version` from pion.toml, read at compile time.
+let VERSION : String = pkg_version()
+
+let K_JSON : cli::Flag = cli::Flag::new("json").long("json").global(true)
+let K_URL : cli::Opt[String] = cli::Opt::string("url").index(1).required(true)
+let K_TOKEN : cli::Opt[String] = cli::Opt::string("token").long("token").env("RELMAN_TOKEN")
+let K_KEY : cli::Opt[String] = cli::Opt::string("key").index(1).required(true)
+let K_VALUE : cli::Opt[String] = cli::Opt::string("value").index(2)
+let K_OUTPUT : cli::Opt[String] = cli::Opt::string("output").short('o').required(true)
+
+let K_COMMAND : cli::Multi[String] = cli::Multi::string("command").positional().required(true).last(true)
+
+fn app() -> cli::Command {
+  cli::Command::new("relman-min")
+  .version(VERSION)
+  .subcommand_required(true)
+  .flag(K_JSON)
+  .subcommand(cli::Command::new("api").about("GET a URL and print the body").opt(K_URL).opt(K_TOKEN))
+  .subcommand(cli::Command::new("download").about("Stream a URL into a file").opt(K_URL).opt(K_OUTPUT))
+  .subcommand(cli::Command::new("config").about("Read or set a config key").opt(K_KEY).opt(K_VALUE))
+  .subcommand(cli::Command::new("run").about("Run a command and exit with its code").multi(K_COMMAND))
+}
+
+fn out(w : World, s : String) -> Unit {
+  let _ = os::stdout_write_str(w, s)
+}
+
+fn fail(w : World, json_out : Bool, msg : String) -> Int {
+  let text = if json_out { json::stringify(json::JsonValue::JObj([json::field("error", json::JsonValue::JStr(msg))])) } else { "relman-min: " + msg }
+  let _ = os::stderr_write_str(w, text + "\n")
+  1
+}
+
+fn cmd_api(w : World, j : Bool, url : String, token : Option[String]) -> Int {
+  let req = fetch::request("GET", url)
+  match token {
+    // (a token with a line break or another byte a header cannot carry is
+    // refused, not sent)
+    Some(t) =>
+    match fetch::set_bearer(req, t) {
+      Ok(_) => ()
+      Err(e) => return fail(w, j, e.to_string())
+    }
+    None => ()
+  }
+  match fetch::send(w, req) {
+    Ok(r) => {
+      if j {
+        out(w, json::stringify(json::JsonValue::JObj([json::field("status", json::JsonValue::JInt(r.status.to_int64())), json::field("body", json::JsonValue::JStr(fetch::text(r)))])) + "\n")
+      } else {
+        out(w, fetch::text(r))
+      }
+      if r.status >= 200 && r.status < 300 { 0 } else { 1 }
+    }
+    Err(e) => fail(w, j, e.to_string())
+  }
+}
+
+fn cmd_download(w : World, j : Bool, url : String, out_path : String) -> Int {
+  match fetch::download(w, fetch::request("GET", url), out_path, fn(_got : Int64, _total : Int64) -> Unit { () }) {
+    Ok(r) => if r.status >= 200 && r.status < 300 { 0 } else { fail(w, j, url + ": HTTP " + r.status.to_string()) }
+    Err(e) => fail(w, j, e.to_string())
+  }
+}
+
+fn cmd_config(w : World, j : Bool, key : String, value : Option[String]) -> Int {
+  let path = match env_get(w, "RELMAN_MIN_CONFIG") {
+    Some(p) => p
+    None =>
+    match os::config_dir(w) {
+      Ok(d) => d + "/relman-min/config.json"
+      Err(e) => return fail(w, j, e.to_string())
+    }
+  }
+  let mut cut = path.length() - 1
+  // (a separator: `/`, and on Windows `\` too)
+  while cut > 0 && path.code_unit_at(cut) != 47 && !(os::is_windows() && path.code_unit_at(cut) == 92) {
+    cut = cut - 1
+  }
+  let dir = if cut > 0 { path.slice(0, cut) } else { "." }
+  let fields : Array[json::JsonField] = []
+  // Only a missing file is an empty config; any other read error stops here,
+  // before anything is written back.
+  match fs_read_if_exists(w, path) {
+    Ok(Some(t)) =>
+    match json::parse(t) {
+      Ok(json::JsonValue::JObj(fs)) => {
+        for f in fs {
+          match f.value {
+            json::JsonValue::JStr(_) => fields.push(f)
+            // (written back, another value could change: a big integer or
+            // a long fraction becomes a Double)
+            _ => return fail(w, j, path + ": not a JSON object of strings")
+          }
+        }
+      }
+      _ => return fail(w, j, path + ": not a JSON object")
+    }
+    Ok(None) => ()
+    Err(e) => return fail(w, j, path + ": " + e)
+  }
+  match value {
+    None => {
+      for f in fields {
+        if f.key == key {
+          out(w, json::stringify(f.value) + "\n")
+          return 0
+        }
+      }
+      fail(w, j, key + ": not set")
+    }
+    Some(v) => {
+      // (a command line can carry any bytes; as JSON they would turn into
+      // U+FFFD and could become another key)
+      if !valid_utf8(key) || !valid_utf8(v) {
+        return fail(w, j, "the key and the value must be valid UTF-8")
+      }
+      let next : Array[json::JsonField] = []
+      for f in fields {
+        if f.key != key {
+          next.push(f)
+        }
+      }
+      next.push(json::field(key, json::JsonValue::JStr(v)))
+      let text = json::stringify(json::JsonValue::JObj(next))
+      // Checked before it is written: it reads back as exactly these keys
+      // and values (none lost, none changed, no two merged).
+      if !reads_back(text, next) {
+        return fail(w, j, path + ": the new config would not read back as written; nothing was changed")
+      }
+      if !fs_mkdir_p(w, dir) {
+        return fail(w, j, "cannot create " + dir)
+      }
+      match fs_write_atomic_bytes(path, text.to_bytes()) {
+        Ok(_) => 0
+        Err(e) => fail(w, j, e)
+      }
+    }
+  }
+}
+
+/// Whether `text` parses to exactly `fields` (same keys in the same order,
+/// the same string values, compared as strings) and writes back to itself.
+fn reads_back(text : String, fields : Array[json::JsonField]) -> Bool {
+  let back = match json::parse(text) {
+    Ok(json::JsonValue::JObj(fs)) => fs
+    _ => return false
+  }
+  if back.length() != fields.length() || json::stringify(json::JsonValue::JObj(back)) != text {
+    return false
+  }
+  let mut i = 0
+  while i < back.length() {
+    let same = match (back[i].value, fields[i].value) {
+      (json::JsonValue::JStr(x), json::JsonValue::JStr(y)) => x == y
+      _ => false
+    }
+    if back[i].key != fields[i].key || !same {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+/// Whether `s` is well-formed UTF-8 (its bytes, as the command line gave them).
+fn valid_utf8(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    let (len, lo) = if c < 0x80 {
+      (1, 0)
+    } else if c >= 0xC2 && c <= 0xDF {
+      (2, 0x80)
+    } else if c >= 0xE0 && c <= 0xEF {
+      (3, if c == 0xE0 { 0xA0 } else { 0x80 })
+    } else if c >= 0xF0 && c <= 0xF4 {
+      (4, if c == 0xF0 { 0x90 } else { 0x80 })
+    } else {
+      return false
+    }
+    if i + len > n {
+      return false
+    }
+    let mut k = 1
+    while k < len {
+      let b = s.code_unit_at(i + k)
+      let hi = if k == 1 && c == 0xED { 0x9F } else if k == 1 && c == 0xF4 { 0x8F } else { 0xBF }
+      if b < (if k == 1 { lo } else { 0x80 }) || b > hi {
+        return false
+      }
+      k = k + 1
+    }
+    i = i + len
+  }
+  true
+}
+
+fn cmd_run(w : World, j : Bool, argv : Array[String]) -> Int {
+  let _ = os::install_terminate_handler(w)
+  let c = match proc::child_spawn_inherit(w, argv, proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true }) {
+    Ok(c) => c
+    Err(e) => return fail(w, j, e.to_string())
+  }
+  while true {
+    match proc::child_try_wait(w, c) {
+      Ok(Some(proc::ExitStatus::Exited(n))) => {
+        proc::child_close(w, c)
+        return n
+      }
+      Ok(Some(proc::ExitStatus::Signaled(s))) => {
+        proc::child_close(w, c)
+        return os::exit_code_for_signal(s)
+      }
+      Ok(None) => ()
+      Err(e) => {
+        // (the child is not left running, nor its handle open)
+        let _ = proc::child_kill_tree(w, c)
+        let _ = proc::child_wait(w, c)
+        proc::child_close(w, c)
+        return fail(w, j, e.to_string())
+      }
+    }
+    let sig = os::wait_terminated(w, 20)
+    if sig != 0 {
+      let _ = proc::child_terminate_tree(w, c)
+      let _ = proc::child_wait(w, c)
+      proc::child_close(w, c)
+      return os::exit_code_for_signal(sig)
+    }
+  }
+  0
+}
+
+pub fn main(w : World) -> Int {
+  let m = match app().try_parse_argv_with(world_args(w), fn(k : String) -> Option[String] { env_get(w, k) }) {
+    Ok(m) => m
+    Err(f) => {
+      let s = f.message(cli::HelpStyle::plain(100)) + "\n"
+      let _ = if f.use_stderr() { os::stderr_write_str(w, s) } else { os::stdout_write_str(w, s) }
+      return f.exit_code()
+    }
+  }
+  let j = m.flag(K_JSON)
+  match m.subcommand() {
+    Some(("api", s)) => cmd_api(w, j, s.one(K_URL).unwrap_or(""), s.one(K_TOKEN))
+    Some(("download", s)) => cmd_download(w, j, s.one(K_URL).unwrap_or(""), s.one(K_OUTPUT).unwrap_or(""))
+    Some(("config", s)) => cmd_config(w, j, s.one(K_KEY).unwrap_or(""), s.one(K_VALUE))
+    Some(("run", s)) => cmd_run(w, j, s.all(K_COMMAND))
+    _ => 2
+  }
+}

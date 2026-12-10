@@ -1,0 +1,682 @@
+///| relman: download release binaries, run and supervise processes.
+///|
+///| The thin `World` shell around `relcore` (the pure core: argument
+///| parsing, layouts, formatting, config editing). Every
+///| failure is decided by its error kind (`ioerr::ErrorKind`,
+///| `fetch::ErrorKind`), never by its text. Exit codes: 0 success, 1
+///| failure, 2 usage error, 3 `bg status` of a process that is not running,
+///| 124 `run --timeout` expired, 128 + N ended by signal N. A command that
+///| fails leaves no half-written content; it may leave lock files, log files
+///| and directories of its own under its root. A usage error (2) is text even
+///| with `--json`; `--json` covers the errors after a successful parse.
+import "relcore"
+import "os"
+import "fs"
+import "ioerr"
+import "proc"
+import "term"
+import "fetch"
+import "crypto"
+import "ansi"
+import "progress"
+
+// guide:begin version
+/// The version `--version` prints: this package's `[package] version`, read
+/// at compile time. It is read here, in the executable, and passed to
+/// `relcore`: `pkg_version()` gives the version of the package it is written in.
+let VERSION : String = pkg_version()
+// guide:end
+
+pub fn main(w : World) -> Int {
+  match relcore::decide(VERSION, world_args(w), fn(k : String) -> Option[String] { env_get(w, k) }) {
+    relcore::Decision::Print(out, err, code) => {
+      if out.length() > 0 {
+        io_print(w, out)
+      }
+      if err.length() > 0 {
+        let _ = os::stderr_write_str(w, err)
+      }
+      code
+    }
+    relcore::Decision::Do(g, action) => run_action(w, g, action)
+  }
+}
+
+fn run_action(w : World, g : relcore::Global, action : relcore::Action) -> Int {
+  match action {
+    relcore::Action::Get(url, out, sha, timeout_ms) => cmd_get(w, g, url, out, sha, timeout_ms)
+    relcore::Action::Run(argv, timeout_ms, grace_ms, foreground) => cmd_run(w, g, argv, timeout_ms, grace_ms, foreground)
+    relcore::Action::BgStart(name, argv) => cmd_bg_start(w, g, name, argv)
+    relcore::Action::BgStatus(name) => cmd_bg_status(w, g, name)
+    relcore::Action::BgStop(name, grace_ms) => cmd_bg_stop(w, g, name, grace_ms)
+    relcore::Action::ConfigPath => cmd_config_path(w, g)
+    relcore::Action::ConfigList => cmd_config_list(w, g)
+    relcore::Action::ConfigGet(key) => cmd_config_get(w, g, key)
+    relcore::Action::ConfigSet(key, value) => cmd_config_set(w, g, key, value)
+    relcore::Action::ConfigUnset(key) => cmd_config_unset(w, g, key)
+    relcore::Action::Ls(dir, depth) => cmd_ls(w, g, dir, depth)
+    relcore::Action::Completion(shell) => {
+      io_print(w, relcore::completion_script(shell))
+      0
+    }
+  }
+}
+
+// ------------------------------------------------------------------ output
+
+/// Prints a result: `text` as is, or `fields` as one JSON object.
+fn say(w : World, g : relcore::Global, text : String, fields : Array[(String, String)]) -> Unit {
+  if g.json {
+    io_println(w, relcore::json_object(fields))
+  } else {
+    io_println(w, text)
+  }
+}
+
+/// Reports a failure on stderr (`{"error","kind"}` with `--json`; kinds
+/// are snake_case like `ioerr::kind_name`) and
+/// returns exit code 1. The `relman:` prefix is red when stderr takes color
+/// (`color_level`), and the message is sanitized: it can carry file names
+/// and server text.
+fn fail(w : World, g : relcore::Global, kind : String, message : String) -> Int {
+  if g.json {
+    io_eprintln(w, relcore::json_error(kind, message))
+  } else {
+    let red = ansi::Style::new().fg(ansi::Color::Ansi(1))
+    io_eprintln(w, ansi::paint(red, "relman:", color_level(w, 2)) + " " + ansi::sanitize(message))
+  }
+  1
+}
+
+/// Whether to draw a progress line on stderr: a terminal that is not `dumb`,
+/// and not `--json`.
+fn show_progress(w : World, g : relcore::Global) -> Bool {
+  !g.json && term::is_terminal(w, 2) && env_get(w, "TERM") != Some("dumb")
+}
+
+/// The color level for stream `fd`, from everything `ansi::detect_level`
+/// reads (`NO_COLOR`, `FORCE_COLOR`, `TERM`, `--color`, ...).
+fn color_level(w : World, fd : Int) -> ansi::ColorLevel {
+  let mut env = ansi::ColorEnv::new(term::is_terminal(w, fd)).args(world_args(w))
+  if os::is_windows() {
+    env = env.windows(0, term::enable_vt_output(w, fd))
+  }
+  for name in ansi::color_env_vars() {
+    match env_get(w, name) {
+      Some(v) => env = env.var(name, v)
+      None => ()
+    }
+  }
+  ansi::detect_level(env)
+}
+
+fn fail_io(w : World, g : relcore::Global, e : ioerr::IoError) -> Int {
+  fail(w, g, ioerr::kind_name(e.kind), e.to_string())
+}
+
+/// An `IoError` result as the `String` one relcore takes.
+fn str_err(r : Result[String, ioerr::IoError]) -> Result[String, String] {
+  match r {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e.to_string())
+  }
+}
+
+/// The root: `--root`, else `$RELMAN_ROOT` (both through `cli`), else `root`
+/// in the config file, else the platform default.
+fn root_of(w : World, g : relcore::Global) -> Result[String, String] {
+  match g.root {
+    Some(r) => return Ok(r)
+    None => ()
+  }
+  match config_file(w) {
+    Ok(path) =>
+    match load_config(w, path) {
+      Ok(doc) =>
+      match relcore::config_get(doc, "root") {
+        Some(r) => if r != "" {
+          return Ok(r)
+        }
+        None => ()
+      }
+      Err(e) => return Err(e)
+    }
+    // (no config file can be named: there is none to read, and the default
+    // root below needs the same directories, so it reports why)
+    Err(_) => ()
+  }
+  relcore::default_root(os::is_windows(), str_err(os::data_dir(w)))
+}
+
+// ------------------------------------------------------------------ files
+
+/// An exclusive lock on `path` (created if missing), held until `unlock`.
+/// While it waits it says so on stderr, except with `--json`, where stderr
+/// carries only the one JSON error a failure prints.
+fn lock(w : World, g : relcore::Global, path : String) -> Result[fs::File, ioerr::IoError] {
+  let f = fs::open(w, path, fs::OpenOptions::{ ..fs::open_options(), write: true, create: true })?
+  match lock_open(w, g, path, f) {
+    Ok(_) => Ok(f)
+    Err(e) => {
+      // (closed here, outside `lock_open`: none of its `?` can leak it)
+      let _ = fs::close(w, f)
+      Err(e)
+    }
+  }
+}
+
+fn lock_open(w : World, g : relcore::Global, path : String, f : fs::File) -> Result[Unit, ioerr::IoError] {
+  if !fs::try_lock(w, f)? {
+    if !g.json {
+      io_eprintln(w, "relman: waiting for " + path)
+    }
+    fs::lock(w, f)?
+  }
+  Ok(())
+}
+
+fn unlock(w : World, f : fs::File) -> Unit {
+  let _ = fs::unlock(w, f)
+  let _ = fs::close(w, f)
+}
+
+// ------------------------------------------------------------------ get
+
+fn cmd_get(w : World, g : relcore::Global, url : String, out : String, sha : Option[String], timeout_ms : Int) -> Int {
+  // (written beside `out` and put in place in one step by `atomic_commit`)
+  let af = match fs::atomic_create(w, out) {
+    Ok(f) => f
+    Err(e) => return fail_io(w, g, e)
+  }
+  // The cleanup lives here, outside the function that does the work: every
+  // early return in `get_into`, present or added later, ends up below.
+  let code = get_into(w, g, af, url, out, sha, timeout_ms)
+  if code != 0 {
+    let _ = fs::atomic_abort(w, af)
+  }
+  code
+}
+
+/// Downloads `url` into `af` and commits it; any non-zero result leaves
+/// `af` to the caller to abort.
+fn get_into(w : World, g : relcore::Global, af : fs::AtomicFile, url : String, out : String, sha : Option[String], timeout_ms : Int) -> Int {
+  let _ = os::install_terminate_handler(w)
+  let show = show_progress(w, g)
+  let hasher = crypto::Sha256::new()
+  let cols = match term::size(w, 2) {
+    Some(sz) => sz.cols
+    None => 80
+  }
+  let mut received = 0L
+  let level = color_level(w, 2)
+  // (the bar's times are on the monotonic clock: elapsed time and rate stay
+  // right when the system clock is set meanwhile)
+  let started = clock_monotonic_us() / 1000L
+  // (`send_stream` does not tell the total: a spinner with the byte count
+  // and rate instead of a bar)
+  let bar = progress::Bar::spinner(started).template(
+    match progress::Template::parse("{spinner} {bytes} {bytes_per_sec} {elapsed}") {
+      Ok(t) => t
+      Err(e) => return fail(w, g, "internal", e.message())
+    },
+  )
+  let frame = progress::Frame::new()
+  let throttle = progress::Throttle::new(10, started)
+  let req = fetch::request("GET", url)
+  req.timeout_ms = timeout_ms
+  // (`send_stream` reports the status only when it returns, after the body:
+  // a non-2xx answer's body goes through `on_chunk` too and is thrown away with `af`)
+  let sent = fetch::send_stream(w, req, fn(chunk : Bytes) -> Result[Unit, String] {
+    let sig = os::terminated_signal(w)
+    if sig != 0 {
+      return Err("interrupted by signal " + sig.to_string())
+    }
+    match fs::write_all(w, af.file, chunk) {
+      Ok(_) => ()
+      Err(e) => return Err(e.to_string())
+    }
+    hasher.update(chunk)
+    received = received + chunk.length().to_int64()
+    let now = clock_monotonic_us() / 1000L
+    bar.set_position(received, now)
+    if show && throttle.should_draw(now) {
+      let _ = os::stderr_write_str(w, frame.redraw([bar.render(now, cols, level)], cols))
+    }
+    Ok(())
+  })
+  if show && frame.rows() > 0 {
+    let _ = os::stderr_write_str(w, frame.clear())
+  }
+  let sig = os::terminated_signal(w)
+  if sig != 0 {
+    return os::exit_code_for_signal(sig)
+  }
+  let resp = match sent {
+    Ok(r) => r
+    Err(e) => {
+      return fail(w, g, "fetch_" + fetch::kind_name(e.kind).replace("-", "_"), e.to_string())
+    }
+  }
+  if resp.status < 200 || resp.status > 299 {
+    return fail(w, g, "http_status", url + ": HTTP " + resp.status.to_string() + " " + resp.status_text)
+  }
+  let digest = hasher.finalize_hex()
+  match sha {
+    Some(want) => if want != digest {
+      return fail(w, g, "checksum_mismatch", url + ": SHA-256 is " + digest + ", expected " + want)
+    }
+    None => ()
+  }
+  match fs::atomic_commit(w, af) {
+    Ok(_) => ()
+    Err(e) => return fail_io(w, g, e)
+  }
+  say(
+    w,
+    g,
+    "saved " + out + " (" + relcore::human_bytes(received) + ", sha256 " + digest + ")",
+    [("path", out), ("bytes", received.to_string()), ("sha256", digest)],
+  )
+  0
+}
+
+// ------------------------------------------------------------------ run
+
+/// Runs `argv` and ends as it ends. `foreground` keeps it in relman's
+/// process group, as `timeout --foreground` does: it can read the terminal
+/// and gets the terminal's signals, but a timeout or a stop reaches only the
+/// command, not what it started (POSIX; on Windows its Job Object still ends
+/// the whole tree).
+fn cmd_run(w : World, g : relcore::Global, argv : Array[String], timeout_ms : Int, grace_ms : Int, foreground : Bool) -> Int {
+  // (every INT / TERM is reported to `child_wait_event` and passed on)
+  match os::signal_notify(w, [os::SIGINT, os::SIGTERM]) {
+    Ok(_) => ()
+    Err(e) => return fail(w, g, "signal", e.to_string())
+  }
+  // A scratch directory for the command, removed however it ends.
+  let scratch = match fs::create_temp_dir(w, "", "relman-run-*") {
+    Ok(d) => d
+    Err(e) => return fail_io(w, g, e)
+  }
+  // (its own process group, so a timeout or a stop reaches everything it
+  // started, and what it leaves in that group ends when it is reaped; INT
+  // and TERM from the terminal are passed on by us)
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: !foreground, kill_group_on_reap: !foreground }
+  opts.env_set["RELMAN_SCRATCH"] = scratch
+  let child = match proc::start(w, argv, opts) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = fs::remove_all(w, scratch)
+      fail_io(w, g, e)
+      return proc::exit_code_for_spawn_error(e)
+    }
+  }
+  // (on the monotonic clock: setting the system clock does not move it)
+  let deadline = if timeout_ms > 0 { proc::deadline_after(w, timeout_ms) } else { proc::NO_DEADLINE }
+  let mut code = 0
+  while true {
+    match proc::child_wait_event_until(w, child, deadline) {
+      Ok(proc::WaitEvent::Exited(st)) => {
+        code = st.shell_code()
+        break
+      }
+      Ok(proc::WaitEvent::Signal(sig)) => {
+        // Passed on as it came (the command decides what INT means); it gets
+        // the grace period to end, then its tree is killed and we end as
+        // the signal says.
+        let _ = proc::child_signal_tree(w, child, sig)
+        code = match proc::child_wait_timeout(w, child, grace_ms) {
+          Ok(Some(st)) => st.shell_code()
+          _ => {
+            let _ = proc::child_kill_tree(w, child)
+            let _ = proc::child_wait(w, child)
+            os::exit_code_for_signal(sig)
+          }
+        }
+        break
+      }
+      Ok(proc::WaitEvent::Timeout) => {
+        let _ = proc::child_terminate(w, child, grace_ms)
+        fail(w, g, "timed_out", argv[0] + ": timed out after " + relcore::human_ms(timeout_ms.to_int64()))
+        code = 124
+        break
+      }
+      Err(e) => {
+        code = fail_io(w, g, e)
+        break
+      }
+    }
+  }
+  proc::child_close(w, child)
+  let _ = fs::remove_all(w, scratch)
+  code
+}
+
+// ------------------------------------------------------------------ bg
+
+/// The pid recorded for `name` when that very process is still running: the
+/// pid file holds the pid and its start time, and a pid that another
+/// process has taken since does not count. No pid file means not running;
+/// a pid file that cannot be read or parsed is an error (assuming "not
+/// running" there would start a second copy).
+fn running_pid(w : World, file : String) -> Result[Option[Int], ioerr::IoError] {
+  let (pid, started) = match fs::read_file(w, file) {
+    Ok(b) =>
+    match relcore::parse_pid_record(b.to_string()) {
+      Some(r) => r
+      None => return Err(ioerr::new(ioerr::ErrorKind::InvalidData, file + ": not a pid record (remove it if no copy is running)"))
+    }
+    Err(e) => if ioerr::is_not_found(e) { return Ok(None) } else { return Err(e) }
+  }
+  match proc::pid_start_time(w, pid) {
+    Ok(t) => Ok(if t == started { Some(pid) } else { None })
+    Err(e) => if ioerr::is_not_found(e) { Ok(None) } else { Err(e) }
+  }
+}
+
+fn cmd_bg_start(w : World, g : relcore::Global, name : String, argv : Array[String]) -> Int {
+  let windows = os::is_windows()
+  let root = match root_of(w, g) {
+    Ok(r) => r
+    Err(e) => return fail(w, g, "config", e)
+  }
+  let pid_file = relcore::pid_file(windows, root, name)
+  let log = relcore::log_file(windows, root, name)
+  for d in [relcore::dirname(windows, pid_file), relcore::dirname(windows, log)] {
+    match fs::create_dir_all(w, d) {
+      Ok(_) => ()
+      Err(e) => return fail_io(w, g, e)
+    }
+  }
+  // Check, start and record under one lock per name: two starts at once
+  // cannot both see "not running". (The work is in an inner function, so
+  // every way out of it releases the lock here.)
+  let held = match lock(w, g, relcore::bg_lock_file(windows, root, name)) {
+    Ok(f) => f
+    Err(e) => return fail_io(w, g, e)
+  }
+  let code = bg_start_locked(w, g, name, argv, pid_file, log)
+  unlock(w, held)
+  code
+}
+
+fn bg_start_locked(w : World, g : relcore::Global, name : String, argv : Array[String], pid_file : String, log : String) -> Int {
+  match running_pid(w, pid_file) {
+    Ok(Some(pid)) => return fail(w, g, "already_running", name + " is already running (pid " + pid.to_string() + ")")
+    Ok(None) => ()
+    Err(e) => return fail_io(w, g, e)
+  }
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Append(log), stderr: proc::Stdio::Append(log) }
+  let pid = match proc::spawn_detached(w, argv, opts) {
+    Ok(p) => p
+    Err(e) => {
+      fail_io(w, g, e)
+      return proc::exit_code_for_spawn_error(e)
+    }
+  }
+  // (taken at once: a process that already ended has no start time, and
+  // then there is nothing to record)
+  let started = match proc::pid_start_time(w, pid) {
+    Ok(t) => t
+    Err(e) => {
+      if !ioerr::is_not_found(e) {
+        // (still running but not recordable: stopped rather than left
+        // running where `bg stop` cannot find it)
+        let _ = proc::pid_terminate(w, pid, 0)
+        return fail_io(w, g, e)
+      }
+      return fail_io(w, g, ioerr::with_context(e, " (" + name + " ended right after it started; see " + log + ")"))
+    }
+  }
+  match fs::write_atomic(w, pid_file, relcore::pid_record(pid, started).to_bytes()) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = proc::pid_terminate(w, pid, 0)
+      return fail_io(w, g, e)
+    }
+  }
+  say(w, g, "started " + name + " (pid " + pid.to_string() + ", log " + log + ")", [("name", name), ("pid", pid.to_string()), ("log", log)])
+  0
+}
+
+fn cmd_bg_status(w : World, g : relcore::Global, name : String) -> Int {
+  let root = match root_of(w, g) {
+    Ok(r) => r
+    Err(e) => return fail(w, g, "config", e)
+  }
+  match running_pid(w, relcore::pid_file(os::is_windows(), root, name)) {
+    Ok(Some(pid)) => {
+      say(w, g, name + " is running (pid " + pid.to_string() + ")", [("name", name), ("state", "running"), ("pid", pid.to_string())])
+      0
+    }
+    Ok(None) => {
+      say(w, g, name + " is not running", [("name", name), ("state", "stopped")])
+      3
+    }
+    Err(e) => fail_io(w, g, e)
+  }
+}
+
+fn cmd_bg_stop(w : World, g : relcore::Global, name : String, grace_ms : Int) -> Int {
+  let windows = os::is_windows()
+  let root = match root_of(w, g) {
+    Ok(r) => r
+    Err(e) => return fail(w, g, "config", e)
+  }
+  let pid_file = relcore::pid_file(windows, root, name)
+  match fs::try_exists(w, relcore::dirname(windows, pid_file)) {
+    Ok(true) => ()
+    Ok(false) => {
+      say(w, g, name + " is not running", [("name", name), ("state", "stopped")])
+      return 0
+    }
+    Err(e) => return fail_io(w, g, e)
+  }
+  // The same lock as `bg start`.
+  let held = match lock(w, g, relcore::bg_lock_file(windows, root, name)) {
+    Ok(f) => f
+    Err(e) => return fail_io(w, g, e)
+  }
+  let code = bg_stop_locked(w, g, name, grace_ms, pid_file)
+  unlock(w, held)
+  code
+}
+
+fn bg_stop_locked(w : World, g : relcore::Global, name : String, grace_ms : Int, pid_file : String) -> Int {
+  let pid = match running_pid(w, pid_file) {
+    Ok(Some(p)) => p
+    Ok(None) => {
+      let _ = fs::remove_file(w, pid_file)
+      say(w, g, name + " is not running", [("name", name), ("state", "stopped")])
+      return 0
+    }
+    Err(e) => return fail_io(w, g, e)
+  }
+  match proc::pid_terminate(w, pid, grace_ms) {
+    Ok(_) => ()
+    Err(e) => return fail_io(w, g, e)
+  }
+  let _ = fs::remove_file(w, pid_file)
+  say(w, g, "stopped " + name + " (pid " + pid.to_string() + ")", [("name", name), ("state", "stopped"), ("pid", pid.to_string())])
+  0
+}
+
+// ------------------------------------------------------------------ config
+
+fn config_file(w : World) -> Result[String, String] {
+  relcore::config_path(os::is_windows(), env_get(w, "RELMAN_CONFIG"), str_err(os::config_dir(w)))
+}
+
+/// The config document (an absent file is empty).
+fn load_config(w : World, path : String) -> Result[relcore::ConfigDoc, String] {
+  match fs::read_file(w, path) {
+    Ok(b) => relcore::parse_config(b.to_string())
+    Err(e) => if ioerr::is_not_found(e) { Ok(relcore::empty_config()) } else { Err(e.to_string()) }
+  }
+}
+
+fn cmd_config_path(w : World, g : relcore::Global) -> Int {
+  match config_file(w) {
+    Ok(p) => {
+      say(w, g, p, [("path", p)])
+      0
+    }
+    Err(e) => fail(w, g, "config", e)
+  }
+}
+
+/// The config file's document.
+fn current_config(w : World) -> Result[relcore::ConfigDoc, String] {
+  load_config(w, config_file(w)?)
+}
+
+fn cmd_config_list(w : World, g : relcore::Global) -> Int {
+  let doc = match current_config(w) {
+    Ok(d) => d
+    Err(e) => return fail(w, g, "config", e)
+  }
+  let items = relcore::config_list(doc)
+  if g.json {
+    io_println(w, relcore::json_object(items))
+  } else {
+    for kv in items {
+      io_println(w, kv.0 + " = " + kv.1)
+    }
+  }
+  0
+}
+
+fn cmd_config_get(w : World, g : relcore::Global, key : String) -> Int {
+  let doc = match current_config(w) {
+    Ok(d) => d
+    Err(e) => return fail(w, g, "config", e)
+  }
+  match relcore::config_get(doc, key) {
+    Some(v) => {
+      say(w, g, v, [("key", key), ("value", v)])
+      0
+    }
+    None => fail(w, g, "not_found", key + ": not set")
+  }
+}
+
+/// Changes the config under its lock and writes it back atomically; an edit
+/// that returns `None` changes nothing and nothing is written.
+fn edit_config(w : World, g : relcore::Global, key : String, edit : (relcore::ConfigDoc) -> Result[Option[relcore::ConfigDoc], String]) -> Result[Unit, String] {
+  let path = config_file(w)?
+  // A config that cannot be read or parsed stops here, before anything is
+  // created (checked again under the lock).
+  let _ = load_config(w, path)?
+  let windows = os::is_windows()
+  match fs::create_dir_all(w, relcore::dirname(windows, path)) {
+    Ok(_) => ()
+    Err(e) => return Err(e.to_string())
+  }
+  let held = match lock(w, g, path + ".lock") {
+    Ok(f) => f
+    Err(e) => return Err(e.to_string())
+  }
+  let r = edit_locked(w, path, key, edit)
+  unlock(w, held)
+  r
+}
+
+/// `edit` changes only `key`; what it makes is checked against the old
+/// document before anything is written (`relcore::render_edit`).
+fn edit_locked(w : World, path : String, key : String, edit : (relcore::ConfigDoc) -> Result[Option[relcore::ConfigDoc], String]) -> Result[Unit, String] {
+  let before = load_config(w, path)?
+  let doc = match edit(before)? {
+    Some(d) => d
+    None => return Ok(())
+  }
+  let text = relcore::render_edit(before, doc, key)?
+  match fs::write_atomic(w, path, text.to_bytes()) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.to_string())
+  }
+}
+
+fn cmd_config_set(w : World, g : relcore::Global, key : String, value : String) -> Int {
+  match edit_config(w, g, key, fn(doc : relcore::ConfigDoc) -> Result[Option[relcore::ConfigDoc], String] { Ok(Some(relcore::config_set(doc, key, value)?)) }) {
+    Ok(_) => {
+      say(w, g, key + " = " + value, [("key", key), ("value", value)])
+      0
+    }
+    Err(e) => fail(w, g, "config", e)
+  }
+}
+
+fn cmd_config_unset(w : World, g : relcore::Global, key : String) -> Int {
+  // A key that is not set: nothing to do, and nothing is created (no
+  // directory, lock or config file). Checked again under the lock.
+  match current_config(w) {
+    Ok(doc) => if relcore::config_get(doc, key).is_none() {
+      return fail(w, g, "not_found", key + ": not set")
+    }
+    Err(e) => return fail(w, g, "config", e)
+  }
+  let mut found = false
+  match edit_config(w, g, key, fn(doc : relcore::ConfigDoc) -> Result[Option[relcore::ConfigDoc], String] {
+    let (out, f) = relcore::config_unset(doc, key)
+    found = f
+    Ok(if f { Some(out) } else { None })
+  }) {
+    Ok(_) => if found {
+      say(w, g, "removed " + key, [("key", key)])
+      0
+    } else {
+      fail(w, g, "not_found", key + ": not set")
+    }
+    Err(e) => fail(w, g, "config", e)
+  }
+}
+
+// ------------------------------------------------------------------ ls
+
+fn kind_name(k : fs::FileKind) -> String {
+  match k {
+    fs::FileKind::File => "file"
+    fs::FileKind::Dir => "dir"
+    fs::FileKind::Symlink => "link"
+    fs::FileKind::Other => "other"
+  }
+}
+
+fn cmd_ls(w : World, g : relcore::Global, dir : String, depth : Int) -> Int {
+  let wk = fs::walker(w, dir, fs::WalkOptions::{ ..fs::walk_options(), max_depth: depth })
+  let rows : Array[relcore::LsRow] = []
+  while true {
+    match fs::walk_next(w, wk) {
+      Ok(Some(e)) => if e.depth > 0 {
+        match fs::entry_metadata(w, e) {
+          Ok(m) =>
+          rows.push(
+            relcore::LsRow::{
+              path: e.path,
+              kind: kind_name(m.kind),
+              size: m.size,
+              mode: m.mode,
+              mtime_ms: m.mtime_ms,
+              offset_secs: os::utc_offset(w, m.mtime_ms / 1000L).unwrap_or(0),
+              depth: e.depth,
+            },
+          )
+          // (removed between the listing and the lstat: skip it)
+          Err(err) => if !ioerr::is_not_found(err) {
+            return fail_io(w, g, err)
+          }
+        }
+      }
+      Ok(None) => break
+      Err(e) => return fail_io(w, g, e)
+    }
+  }
+  // (the table is aligned over all rows, so it is built whole and written
+  // once; a reader that went away, as `relman ls | head` does, ends us
+  // quietly with 0)
+  let text = if g.json { relcore::ls_json(rows) + "\n" } else { relcore::ls_table(rows, color_level(w, 1)) }
+  match os::stdout_write_str(w, text) {
+    Ok(_) => 0
+    Err(e) => if ioerr::is_broken_pipe(e) { 0 } else { fail_io(w, g, e) }
+  }
+}

@@ -45,6 +45,7 @@ scope(world, fn(s : Scope) -> Unit {
 - For shared mutable state, wrap `Array`, `FixedArray`, `Bytes`, `Map`, or a mutable `struct` in `Mutex[...]` and prefer `with_lock(fn(v) { ... })` / `update(fn(v) { ... })` over manual `lock()`/`unlock()` (checked by `L_MUTEX_LOCK_UNBALANCED`); or transfer ownership cleanly with `move`.
 - Break reference cycles on one thread (parent links, callbacks stored in the object they touch) with `Strong[T]` / `Weak[T]`: the owner holds the `Strong`, everything pointing back captures `s.downgrade()` and calls `upgrade()`.
 - Scaffold background services with `pionc init --template service <dir>`.
+- Command-line tools start from `pionc init --template cli <dir>`; [`docs/cli-guide.md`](docs/cli-guide.md) covers arguments, output, files, subprocesses, network, exit codes, end-to-end tests and distribution, sections 1–7 and 9 backed by tests in `examples/cli-guide`.
 
 ## 3. Zero-Allocation Hot Paths & Scalarization
 
