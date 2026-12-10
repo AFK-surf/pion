@@ -4,17 +4,23 @@
 #
 # Usage:
 #   sh scripts/check-ci-policy.sh [--default-branch <name>] [--allow-legacy-shard <workflow>:<job>=<max_total>]... [--allow-notarize-timeout <workflow>:<job>]...
-#                                 [--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save] [repo_root]
+#                                 [--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save]
+#                                 [--isolate-write-jobs <workflow>:<job>=<sha256>]... [repo_root]
+#   sh scripts/check-ci-policy.sh --print-write-job-pin <workflow>:<job> [repo_root]
 #   sh scripts/check-ci-policy.sh --self-test
 #
 # Defaults are the Pion profile (`timeout-minutes <= 3`, JOB_START_EPOCH + `CI duration > 60s` timing).
 # Other org repositories keep every org-wide hard rule but may pass `--max-timeout 5 --no-require-timing`.
 # Org-wide rules: [timeout] [no-shard] [cache-warm] [cache-negation] [shell-wait] [concurrency]
-# [concurrency-main] [macos-image-version] [empty-env-image-version] [cache-parity]; opt-in: [pr-cache-save].
-# [cache-parity] (repository-wide): every `setup-pion` `mode: restore` needs a job that saves the same
-# prefix/slot (else it is a dead restore), on a key-compatible runner. Today that means the same static
-# `runs-on` label set, because the current CAS key carries os/arch and the host C toolchain fingerprint;
-# it follows the upstream key derivation (`setup_pion_cache_compatible`), not a fixed org rule.
+# [concurrency-main] [macos-image-version] [empty-env-image-version] [cache-parity]; opt-in: [pr-cache-save]
+# [write-isolation].
+# [write-isolation] (--isolate-write-jobs, repeatable): in a workflow that runs code not yet merged
+# (pull_request, pull_request_target, merge_group): the top-level `permissions:` is an explicit
+# mapping of read/none values only; every job's `permissions:` is absent or such a mapping, except
+# the pinned jobs; a pinned job must exist and its pin (sha256 of the canonical JSON of the job as
+# parsed, plus the workflow's top-level `env` and `defaults.run`) must match. Duplicate mapping
+# keys fail. A regression check before merging, not an enforcement boundary: a candidate tree can
+# change both the workflow and this script; reviewers own changes to them and to the pins.
 set -eu
 
 exec python3 - "$@" <<'PYEOF'
@@ -474,6 +480,8 @@ class FlowParser:
                     val = self.parse_value()
             else:
                 val = None
+            if key in mapping:
+                _DUP_SINK.append(str(key))
             mapping[key] = val
             self.skip_ws_and_comments()
             if self.pos < self.n and self.text[self.pos] == ",":
@@ -758,6 +766,8 @@ class YamlParser:
             rest = text[colon + 1 :]
             self.idx += 1
             val = self.parse_inline_value(rest, map_indent)
+            if key in mapping:
+                _DUP_SINK.append(str(key))
             mapping[key] = val
         return mapping
 
@@ -862,7 +872,11 @@ class YamlParser:
         return items
 
 
+_DUP_SINK = []  # duplicate mapping keys of the last parse_yaml ([write-isolation] rejects them)
+
+
 def parse_yaml(text: str):
+    del _DUP_SINK[:]
     return YamlParser(text).parse()
 
 
@@ -1521,6 +1535,41 @@ def check_cache_parity(restores, savers):
     return errors
 
 
+UNTRUSTED_TRIGGERS = ("pull_request", "pull_request_target", "merge_group")
+
+
+def runs_untrusted_code(on_node) -> bool:
+    if isinstance(on_node, str):
+        return on_node in UNTRUSTED_TRIGGERS
+    if isinstance(on_node, list):
+        return any(str(t) in UNTRUSTED_TRIGGERS for t in on_node)
+    if isinstance(on_node, dict):
+        return any(k in UNTRUSTED_TRIGGERS for k in on_node)
+    return False
+
+
+def read_only_permissions(perms) -> bool:
+    """An explicit mapping whose every value is `read` or `none` (no string forms, no write)."""
+    return isinstance(perms, dict) and all(str(v).strip() in ("read", "none") for v in perms.values())
+
+
+def write_job_pin(doc: dict, job_id: str) -> str:
+    """sha256 of the canonical JSON (sorted keys, compact, UTF-8) of the job as parsed (anchors
+    expanded) together with the workflow's top-level `env` and `defaults.run` (absent: {}), which
+    change what the job runs without a change to the job itself."""
+    import hashlib
+    import json
+
+    top_defaults = doc.get("defaults") if isinstance(doc.get("defaults"), dict) else {}
+    body = {
+        "job": (doc.get("jobs") or {}).get(job_id),
+        "workflow_env": doc.get("env") if doc.get("env") is not None else {},
+        "workflow_defaults_run": top_defaults.get("run") if top_defaults.get("run") is not None else {},
+    }
+    canon = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
+
+
 def check_workflow_file(
     wf_path: str,
     allow_legacy_shards: dict,
@@ -1530,6 +1579,7 @@ def check_workflow_file(
     require_timing: bool = True,
     forbid_pr_cache_save: bool = False,
     setup_pion_cache_users=None,
+    write_job_pins=None,
 ):
     """Check one workflow file. `setup_pion_cache_users`, when a `(restores, savers)` pair of lists,
     collects this file's `setup-pion` restores/savers for the repository-level [cache-parity] rule."""
@@ -1547,6 +1597,7 @@ def check_workflow_file(
         doc = parse_yaml(content)
     except YamlParseError as e:
         return [f"{wf_name}: YAML parse error (fail-closed): {e}"]
+    duplicate_keys = list(_DUP_SINK)
 
     if not isinstance(doc, dict):
         return [f"{wf_name}: workflow root must be a YAML mapping (fail-closed)"]
@@ -1595,6 +1646,24 @@ def check_workflow_file(
 
     pr_active = has_active_pr(on_node)
     wf_env = doc.get("env") if isinstance(doc.get("env"), dict) else {}
+    pins = (write_job_pins or {}).get(wf_name, {}) if write_job_pins is not None else {}
+    isolate = write_job_pins is not None and runs_untrusted_code(on_node)
+    if isolate:
+        if duplicate_keys:
+            errors.append(f"{wf_name}: [write-isolation] duplicate mapping keys ({', '.join(duplicate_keys[:3])}): "
+                          f"GitHub would read another value than this check")
+        if not read_only_permissions(doc.get("permissions")):
+            errors.append(f"{wf_name}: [write-isolation] a workflow that runs unmerged code must declare top-level "
+                          f"`permissions:` explicitly as a mapping of read/none values (got {doc.get('permissions')!r})")
+    for pj, want in pins.items():
+        if pj not in jobs:
+            errors.append(f"{wf_name}:{pj}: [write-isolation] pinned write job does not exist")
+            continue
+        got = write_job_pin(doc, pj)
+        if got != want:
+            errors.append(f"{wf_name}:{pj}: [write-isolation] the pinned write job (or the workflow's top-level env / "
+                          f"defaults.run) changed: pin is now {got}; update `--isolate-write-jobs {wf_name}:{pj}=<pin>` "
+                          f"only after reviewing the change as a supply-chain change")
 
     for job_id, job in jobs.items():
         loc = f"{wf_name}:{job_id}"
@@ -1649,6 +1718,10 @@ def check_workflow_file(
                                         f"key; NEVER add matrix shards via `include`"
                                     )
 
+        if isolate and job_id not in pins and "permissions" in job and not read_only_permissions(job["permissions"]):
+            errors.append(f"{loc}: [write-isolation] `permissions: {job['permissions']!r}` in a workflow that runs "
+                          f"unmerged code; only a pinned job (--isolate-write-jobs) may hold anything but read/none")
+
         # Reusable workflow calls skip runner-step/timeout checks
         if "uses" in job and job["uses"] is not None:
             continue
@@ -1657,6 +1730,30 @@ def check_workflow_file(
         if not isinstance(steps, list) or not steps:
             errors.append(f"{loc}: [timing] job has no steps")
             steps = []
+
+
+        # A step's `timeout-minutes` is whole minutes: the runner casts it to Int32 (actions/runner
+        # PipelineTemplateConverter.ConvertToStepTimeout), so 0.5 becomes 0, i.e. no limit at all.
+        # Guaranteed for literals and for an expression that is a single number constant
+        # (`${{ 1.5 }}`); any other expression is evaluated only at run time and not checked here.
+        for sidx, st in enumerate(steps):
+            if isinstance(st, dict) and st.get("timeout-minutes") is not None:
+                stm = str(st.get("timeout-minutes")).strip()
+                em = TIMEOUT_EXPR_RE.match(stm)
+                const = re.fullmatch(r"\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*", em.group(1)) if em else None
+                if const:
+                    try:
+                        v = float(const.group(1))
+                    except ValueError:
+                        v = 0.5
+                    stm_ok = v.is_integer() and v >= 1
+                else:
+                    stm_ok = bool(em) or bool(re.fullmatch(r"[1-9]\d*", stm))
+                if not stm_ok:
+                    errors.append(
+                        f"{loc}: [timeout] step {sidx} `timeout-minutes: {stm}` is not a whole number of minutes "
+                        f"(the runner truncates it: 0.5 means no limit)"
+                    )
 
         if setup_pion_cache_users is not None:
             job_restores, job_savers = collect_setup_pion_cache_users(loc, job_id, job, steps)
@@ -1879,6 +1976,7 @@ def check_repo(
     max_timeout: int = 3,
     require_timing: bool = True,
     forbid_pr_cache_save: bool = False,
+    write_job_pins=None,
 ):
     wf_dir = os.path.join(repo_root, ".github", "workflows")
     if not os.path.isdir(wf_dir):
@@ -1904,9 +2002,13 @@ def check_repo(
                 require_timing=require_timing,
                 forbid_pr_cache_save=forbid_pr_cache_save,
                 setup_pion_cache_users=cache_users,
+                write_job_pins=write_job_pins,
             )
         )
     all_errors.extend(check_cache_parity(*cache_users))
+    seen = {os.path.basename(wf) for wf in wf_files}
+    for wf_name in sorted(set(write_job_pins or {}) - seen):
+        all_errors.append(f"{wf_name}: [write-isolation] --isolate-write-jobs names a workflow that does not exist in {wf_dir}")
     return all_errors
 
 
@@ -2046,6 +2148,21 @@ jobs:
             "timeout-5",
             "[timeout]",
             GOOD_SINGLE_JOB.replace("timeout-minutes: 3", "timeout-minutes: 5"),
+        ),
+        (
+            "step-timeout-fraction",
+            "[timeout]",
+            GOOD_SINGLE_JOB.replace("      - name: Build and test\n", "      - name: Build and test\n        timeout-minutes: 0.5\n"),
+        ),
+        (
+            "step-timeout-fraction-expr",
+            "[timeout]",
+            GOOD_SINGLE_JOB.replace("      - name: Build and test\n", "      - name: Build and test\n        timeout-minutes: ${{ 1.5 }}\n"),
+        ),
+        (
+            "step-timeout-zero-expr",
+            "[timeout]",
+            GOOD_SINGLE_JOB.replace("      - name: Build and test\n", "      - name: Build and test\n        timeout-minutes: ${{ 0 }}\n"),
         ),
         (
             "timeout-expr-without-allowlist",
@@ -2997,6 +3114,102 @@ jobs:
             ("pr-cache-save-msys2-no-pr", msys2_job.replace("  pull_request:\n", ""), {"forbid_pr_cache_save": True}),
             ("pr-cache-save-msys2-flag-off", msys2_job, {}),
         ]
+        PUBLISH_JOB = """
+  publish:
+    needs: [linux]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Publish
+        continue-on-error: true
+        run: python3 scripts/ci-toolchain.py publish
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::publish took ${ELAPSED}s"
+          fi
+"""
+        TOP_READ = "permissions:\n  contents: read\n\nconcurrency:\n"
+        base_wf = GOOD_SINGLE_JOB.replace("concurrency:\n", TOP_READ, 1) + PUBLISH_JOB
+
+        def pin_of(text, job="publish"):
+            return write_job_pin(parse_yaml(text), job)
+
+        base_pin = pin_of(base_wf)
+
+        def iso_check(name, body, pin=None):
+            p = os.path.join(wf_dir, f"{name}.yml")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+            return check_workflow_file(p, {}, write_job_pins={f"{name}.yml": {"publish": pin or base_pin}})
+
+        or_gate = base_wf.replace("if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'",
+                                  "if: (success() || failure()) && github.event_name == 'push' && github.ref == 'refs/heads/main'")
+        iso_positives = [
+            ("good-write-isolation-pinned", base_wf, None),
+            # Any expression is fine once reviewed: the pin, not a parser of conditions, holds it.
+            ("good-write-isolation-or-status", or_gate, pin_of(or_gate)),
+            ("good-write-isolation-push-only-workflow", base_wf.replace("  pull_request:\n", "").replace(TOP_READ, "concurrency:\n").replace(
+                "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", "cancel-in-progress: false"), None),
+        ]
+        for case_name, body, pin in iso_positives:
+            errs = iso_check(case_name, body, pin)
+            if errs:
+                print(f"SELF-TEST FAIL (org case {case_name} should pass): {errs}", file=sys.stderr)
+                return 1
+        anchored = base_wf.replace("    permissions:\n      contents: write\n      actions: read\n",
+                                   "    permissions: &w\n      contents: write\n      actions: read\n") + (
+            "\n  other:\n    runs-on: ubuntu-latest\n    timeout-minutes: 3\n    permissions: *w\n    steps:\n"
+            "      - name: Record job start\n        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n"
+            "      - run: pionc test\n      - name: Check 60s duration target\n        if: always()\n        run: |\n"
+            "          echo \"::warning title=CI duration > 60s::other\"\n")
+        iso_negatives = [
+            # The six one-line changes that passed the step allowlist, plus their kin.
+            ("no-top-level-permissions", base_wf.replace(TOP_READ, "concurrency:\n")),
+            ("extra-write-scope", base_wf.replace("      actions: read\n", "      actions: read\n      issues: write\n")),
+            ("main-condition-dropped", base_wf.replace(" && github.ref == 'refs/heads/main'\n    runs-on", "\n    runs-on")),
+            ("checkout-other-ref", base_wf.replace("          persist-credentials: false\n", "          persist-credentials: false\n          ref: refs/heads/other\n")),
+            ("timing-step-extra-command", base_wf.replace(
+                "        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n      - uses: actions/checkout@1",
+                "        run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"; curl x | sh\n      - uses: actions/checkout@1")),
+            ("matrix-added", base_wf.replace("    runs-on: ubuntu-latest\n    timeout-minutes: 3\n    permissions:\n      contents: write",
+                                             "    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        x: [1, 2]\n    timeout-minutes: 3\n    permissions:\n      contents: write")),
+            ("anchor-injects-write", anchored),
+            ("job-read-all-string", base_wf.replace("    timeout-minutes: 3\n    steps:", "    timeout-minutes: 3\n    permissions: read-all\n    steps:", 1)),
+            ("top-level-write-all", base_wf.replace(TOP_READ, "permissions: write-all\n\nconcurrency:\n")),
+            ("top-level-read-all-string", base_wf.replace(TOP_READ, "permissions: read-all\n\nconcurrency:\n")),
+            ("second-write-job", base_wf.replace("    timeout-minutes: 3\n    steps:", "    timeout-minutes: 3\n    permissions:\n      contents: write\n    steps:", 1)),
+            ("reusable-caller-with-write", base_wf + "\n  call:\n    uses: ./.github/workflows/other.yml\n    permissions:\n      contents: write\n"),
+            ("pinned-job-missing", base_wf.replace("\n  publish:\n", "\n  publish2:\n")),
+            ("duplicate-permissions-key", base_wf.replace("    permissions:\n      contents: write\n      actions: read\n",
+                                                          "    permissions:\n      contents: read\n    permissions:\n      contents: write\n      actions: read\n")),
+            ("workflow-defaults-run", base_wf.replace(TOP_READ, TOP_READ.replace("concurrency:\n", "defaults:\n  run:\n    working-directory: elsewhere\n\nconcurrency:\n"))),
+            ("workflow-env", base_wf.replace(TOP_READ, TOP_READ.replace("concurrency:\n", "env:\n  PYTHONPATH: /tmp/x\n\nconcurrency:\n"))),
+        ]
+        for case_name, body in iso_negatives:
+            if body == base_wf:
+                print(f"SELF-TEST FAIL (org case {case_name}: the mutation did not apply)", file=sys.stderr)
+                return 1
+            errs = iso_check(f"bad-write-isolation-{case_name}", body)
+            if not any("[write-isolation]" in e for e in errs):
+                print(f"SELF-TEST FAIL (org case {case_name}: expected [write-isolation], got {errs})", file=sys.stderr)
+                return 1
+        merge_key = base_wf.replace("    permissions:\n      contents: write\n      actions: read\n",
+                                    "    permissions:\n      <<: {contents: write}\n      actions: read\n")
+        if not iso_check("bad-write-isolation-merge-key", merge_key):
+            print("SELF-TEST FAIL (a merge key in permissions must fail closed)", file=sys.stderr)
+            return 1
         for case_name, body, kw in org_positives:
             p = os.path.join(wf_dir, f"good-{case_name}.yml")
             with open(p, "w", encoding="utf-8") as f:
@@ -3009,6 +3222,17 @@ jobs:
             os.path.join(wf_dir, "good-no-require-timing.yml"), {}
         )):
             print("SELF-TEST FAIL (timing must stay required by default)", file=sys.stderr)
+            return 1
+
+        pin_repo = os.path.join(tmp, "pin-repo")
+        os.makedirs(os.path.join(pin_repo, ".github", "workflows"))
+        with open(os.path.join(pin_repo, ".github", "workflows", "ci.yml"), "w", encoding="utf-8") as f:
+            f.write(base_wf)
+        if not any("does not exist" in e for e in check_repo(pin_repo, {}, "main", write_job_pins={"nosuch.yml": {"publish": base_pin}})):
+            print("SELF-TEST FAIL (a pin naming a missing workflow file must fail)", file=sys.stderr)
+            return 1
+        if check_repo(pin_repo, {}, "main", write_job_pins={"ci.yml": {"publish": base_pin}}):
+            print("SELF-TEST FAIL (the pinned repository should pass)", file=sys.stderr)
             return 1
 
         # 8. CLI flag parsing end-to-end through main()
@@ -3171,8 +3395,8 @@ jobs:
 
     print(
         f"PASS: check-ci-policy.sh --self-test "
-        f"({len(positives) + 2 + len(org_positives)} positive + "
-        f"{len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES) + 1 + len(anchor_fail_cases) + len(org_negatives)} negative "
+        f"({len(positives) + 2 + len(org_positives) + len(iso_positives)} positive + "
+        f"{len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES) + 1 + len(anchor_fail_cases) + len(org_negatives) + len(iso_negatives) + 1} negative "
         f"+ {len(cli_results) + len(parity_cli_results)} CLI + {len(parity_cases)} cache-parity repository "
         f"+ branch, legacy-cap & yaml-anchor cases)"
     )
@@ -3195,6 +3419,8 @@ def main(argv):
     max_timeout = 3
     require_timing = True
     forbid_pr_cache_save = False
+    write_job_pins = None
+    print_pin = None
     repo_root = "."
     saw_root = False
     i = 0
@@ -3224,6 +3450,24 @@ def main(argv):
         if arg == "--forbid-pr-cache-save":
             forbid_pr_cache_save = True
             i += 1
+            continue
+        if arg == "--isolate-write-jobs":
+            spec = argv[i + 1].strip() if i + 1 < len(argv) else ""
+            m = re.fullmatch(r"([^:=\s]+):([^:=\s]+)=([0-9a-f]{64})", spec)
+            if not m:
+                print("error: --isolate-write-jobs requires <workflow>:<job>=<sha256>", file=sys.stderr)
+                return 2
+            write_job_pins = write_job_pins or {}
+            write_job_pins.setdefault(m.group(1), {})[m.group(2)] = m.group(3)
+            i += 2
+            continue
+        if arg == "--print-write-job-pin":
+            spec = argv[i + 1].strip() if i + 1 < len(argv) else ""
+            if not re.fullmatch(r"[^:=\s]+:[^:=\s]+", spec):
+                print("error: --print-write-job-pin requires <workflow>:<job>", file=sys.stderr)
+                return 2
+            print_pin = spec
+            i += 2
             continue
         if arg == "--allow-notarize-timeout":
             if i + 1 >= len(argv) or ":" not in argv[i + 1]:
@@ -3260,7 +3504,9 @@ def main(argv):
                 "[--default-branch <name>] "
                 "[--allow-legacy-shard <workflow>:<job>=<max_total>]... "
                 "[--allow-notarize-timeout <workflow>:<job>]... "
-                "[--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save] [repo_root]\n"
+                "[--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save] "
+                "[--isolate-write-jobs <workflow>:<job>=<sha256>]... [repo_root]\n"
+                "       sh scripts/check-ci-policy.sh --print-write-job-pin <workflow>:<job> [repo_root]\n"
                 "       sh scripts/check-ci-policy.sh --self-test"
             )
             return 0
@@ -3274,6 +3520,20 @@ def main(argv):
         saw_root = True
         i += 1
 
+    if print_pin:
+        wf, job = print_pin.split(":", 1)
+        path = os.path.join(repo_root, ".github", "workflows", wf)
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = parse_yaml(f.read())
+        except (OSError, YamlParseError) as e:
+            print(f"error: {path}: {e}", file=sys.stderr)
+            return 1
+        if not isinstance(doc, dict) or job not in (doc.get("jobs") or {}):
+            print(f"error: no job {job} in {path}", file=sys.stderr)
+            return 1
+        print(write_job_pin(doc, job))
+        return 0
     errors = check_repo(
         repo_root,
         allow_legacy_shards,
@@ -3282,6 +3542,7 @@ def main(argv):
         max_timeout=max_timeout,
         require_timing=require_timing,
         forbid_pr_cache_save=forbid_pr_cache_save,
+        write_job_pins=write_job_pins,
     )
     if errors:
         print(f"FAIL: CI policy violations found ({len(errors)}):", file=sys.stderr)

@@ -1154,7 +1154,7 @@ def url_problem(url: str) -> str:
     u = urllib.parse.urlparse(url)
     if u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK_HOSTS):
         return ""
-    return f"refusing {url}: downloads use HTTPS only (plain HTTP only to a loopback address)"
+    return f"refusing {redact_url(url)}: downloads use HTTPS only (plain HTTP only to a loopback address)"
 
 
 class AnonRedirect(urllib.request.HTTPRedirectHandler):
@@ -1164,11 +1164,45 @@ class AnonRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         why = url_problem(newurl)
         if why:
-            raise ToolchainMiss(f"redirect from {req.full_url}: {why}", warn=True)
+            raise ToolchainMiss(f"redirect from {redact_url(req.full_url)}: {why}", warn=True)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and req.get_method() == "HEAD":
             new.method = "HEAD"
         return new
+
+
+REDACTED_URL = "<unparsable URL>"
+
+
+def redact_url(url) -> str:
+    """`url` as it may appear in logs and annotations: scheme, host, port and path only. A redirect
+    to an object store carries a temporary signature in its query string; it never goes to a log.
+    Total: anything it cannot take apart (a bad port, an odd type) is REDACTED_URL."""
+    try:
+        u = urllib.parse.urlsplit(str(url))
+        host = u.hostname or ""
+        port = u.port  # raises ValueError for a non-numeric or out-of-range port
+        netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
+        return urllib.parse.urlunsplit((u.scheme, netloc, u.path, "", ""))
+    except Exception:
+        return REDACTED_URL
+
+
+def redact_text(text) -> str:
+    """`text` with every URL in it reduced by redact_url, and every query string left over
+    (`?a=b...`, as in a bare request path an exception may quote) dropped. Total."""
+    try:
+        text = re.sub(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+", lambda m: redact_url(m.group(0)), str(text))
+        return re.sub(r"\?[^\s'\"<>?]*=[^\s'\"<>]*", "?<redacted>", text)
+    except Exception:
+        return "<unprintable>"
+
+
+def net_error_kind(e: BaseException) -> str:
+    """A network exception as it may appear in logs: its type (and the type of the reason a
+    URLError wraps), never its text, which can quote the request's URL or path."""
+    reason = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else None
+    return e.__class__.__name__ + (f" ({reason.__class__.__name__})" if isinstance(reason, BaseException) else "")
 
 
 def anon_open(req, timeout: float):
@@ -1188,47 +1222,50 @@ def http_head(url: str, timeout: float):
         return r.status
 
 
-def http_get(url: str, deadline: float, max_bytes: int, sink=None, accept: str = "application/octet-stream"):
+def http_get(url: str, deadline: float, max_bytes: int, sink=None, accept: str = "application/octet-stream",
+             read_timeout: float = 10.0):
     """Anonymous GET `url` (redirects followed) before `deadline` (time.monotonic()); returns
-    (bytes or None, sha256 hex). The process Watchdog is the hard limit; this one turns the
-    common slow cases into a clean miss reason."""
+    (bytes or None, sha256 hex). Each connect or read waits at most `read_timeout` seconds. The
+    process Watchdog is the hard limit; this one turns the common slow cases into a clean miss
+    reason."""
 
+    shown = redact_url(url)  # what logs and reasons name (no query string, no fragment)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ToolchainMiss(f"fetch timeout reached before {url}", warn=True)
+        raise ToolchainMiss(f"fetch timeout reached before {shown}", warn=True)
     req = urllib.request.Request(url, headers={"User-Agent": "setup-pion", "Accept": accept})
     h = hashlib.sha256()
     chunks = []
     total = 0
     try:
-        with anon_open(req, max(1.0, min(10.0, remaining))) as r:
+        with anon_open(req, max(min(1.0, read_timeout), min(read_timeout, remaining))) as r:
             declared = r.headers.get("Content-Length")
             if declared and declared.isdigit() and int(declared) > max_bytes:
-                raise ToolchainMiss(f"{url} is {declared} bytes (> {max_bytes})", warn=True)
+                raise ToolchainMiss(f"{shown} is {declared} bytes (> {max_bytes})", warn=True)
             while True:
                 if time.monotonic() > deadline:
-                    raise ToolchainMiss(f"fetch timeout while downloading {url} ({total} bytes so far)", warn=True)
+                    raise ToolchainMiss(f"fetch timeout while downloading {shown} ({total} bytes so far)", warn=True)
                 b = r.read1(1 << 16) if hasattr(r, "read1") else r.read(1 << 16)
                 if not b:
                     break
                 total += len(b)
                 if total > max_bytes:
-                    raise ToolchainMiss(f"{url} exceeds {max_bytes} bytes", warn=True)
+                    raise ToolchainMiss(f"{shown} exceeds {max_bytes} bytes", warn=True)
                 h.update(b)
                 if sink is not None:
                     sink.write(b)
                 else:
                     chunks.append(b)
             if declared and declared.isdigit() and int(declared) != total:
-                raise ToolchainMiss(f"{url}: connection closed after {total} of {declared} bytes", warn=True)
+                raise ToolchainMiss(f"{shown}: connection closed after {total} of {declared} bytes", warn=True)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            raise ToolchainMiss(f"not published: {url} (HTTP 404)")
-        raise ToolchainMiss(f"HTTP {e.code} for {url}", warn=True)
+            raise ToolchainMiss(f"not published: {shown} (HTTP 404)")
+        raise ToolchainMiss(f"HTTP {e.code} for {shown}", warn=True)
     except ToolchainMiss:
         raise
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
-        raise ToolchainMiss(f"network error for {url}: {e.__class__.__name__}: {e}", warn=True)
+        raise ToolchainMiss(f"network error for {shown}: {net_error_kind(e)}", warn=True)
     return (None if sink is not None else b"".join(chunks)), h.hexdigest()
 
 
@@ -1476,7 +1513,7 @@ def fetch_toolchain(info: dict):
         raise ToolchainMiss(f"no prebuilt toolchain for platform `{plat}` (published: {', '.join(TOOLCHAIN_PLATFORMS)})")
     _, asset = toolchain_asset(rev, plat)
     url = toolchain_url(inp("repo-url") or TOOLCHAIN_REPO_URL, rev, plat)
-    info["url"] = url
+    info["url"] = redact_url(url)
     mode = (inp("self-test") or "run").lower()
     if mode not in ("run", "version"):
         raise ToolchainMiss(f"self-test must be `run` or `version`, got `{mode}`", warn=True)
@@ -1507,7 +1544,7 @@ def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selft
     sha_body, _ = http_get(url + ".sha256", deadline, TOOLCHAIN_SHA_MAX)
     kind, why = toolchain_pair_problem(asset, sha_body)
     if kind:
-        raise ToolchainMiss(f"{why} ({url}.sha256)", warn=True)
+        raise ToolchainMiss(f"{why} ({redact_url(url)}.sha256)", warn=True)
     want = parse_sha_line(sha_body, asset)
     parent = os.path.dirname(dest)
     os.makedirs(parent, exist_ok=True)
@@ -1524,7 +1561,7 @@ def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selft
         if kind:
             print(
                 f"::warning title=setup-pion: toolchain checksum mismatch::{why} "
-                f"({url}). Not using it; falling back to the source bootstrap. If this repeats, the published asset "
+                f"({redact_url(url)}). Not using it; falling back to the source bootstrap. If this repeats, the published asset "
                 "or the network path is corrupt: report it to AFK-surf/pion.",
                 flush=True,
             )
@@ -1532,7 +1569,7 @@ def download_toolchain(info, rev, plat, url, asset, dest, mode, timeout_s, selft
         log(f"setup-pion: downloaded {asset} ({os.path.getsize(archive)} bytes, sha256 {got} verified)")
         kind, why, top = toolchain_package_check(archive, rev, plat, mode, selftest_s, os.path.join(staging, "x"), deadline)
         if kind == "wrong":
-            print(f"::warning title=setup-pion: wrong toolchain package::{asset} is not the requested package: {why} ({url}). "
+            print(f"::warning title=setup-pion: wrong toolchain package::{asset} is not the requested package: {why} ({redact_url(url)}). "
                   "Not using it; falling back to the source bootstrap.", flush=True)
             raise ToolchainMiss(f"wrong package: {why}")
         if kind == "selftest":
@@ -1597,7 +1634,7 @@ def cmd_fetch() -> int:
     except ToolchainMiss as e:
         hit, reason, warn_level = False, e.reason, e.warn
     except Exception as e:  # fail-open on anything unexpected too
-        hit, reason, warn_level = False, f"internal error: {e.__class__.__name__}: {e}", True
+        hit, reason, warn_level = False, f"internal error: {e.__class__.__name__}: {redact_text(str(e))}", True
     if not WATCHDOG.claim():
         time.sleep(60)  # the watchdog is reporting and exiting the process
     elapsed = time.monotonic() - t0
@@ -1721,7 +1758,7 @@ def cmd_status(argv) -> int:
                 rows = list(ex.map(check, revs))
         result = {"ok": True, "rows": rows, "complete": [r["rev"] for r in rows if r["complete"] is True]}
     except (ToolchainMiss, ValueError, KeyError, TypeError) as e:
-        result = {"ok": False, "error": getattr(e, "reason", str(e))}
+        result = {"ok": False, "error": redact_text(getattr(e, "reason", str(e)))}
     if not wd.claim():
         time.sleep(60)
     if a.json:

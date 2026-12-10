@@ -1,23 +1,38 @@
 #!/usr/bin/env python3
-"""Per-commit prebuilt toolchains: package this host's bootstrapped compiler and publish it.
+"""Per-commit prebuilt toolchains: package each platform's bootstrapped compiler, publish them.
 
-`.github/workflows/ci.yml` runs this at the end of each platform's existing bootstrap job on a
-push to `main` (no extra job or runner): it builds the `--release` pionc with the compiler the
-job just bootstrapped, packages it with `scripts/package-release.sh` (same layout and
-zero-environment self-check as the `v*` releases) and uploads
+Two steps in `.github/workflows/ci.yml`, on a push to `main` only:
 
-    pion-<full commit sha>-<platform>.tar.gz   (.zip on Windows)
-    pion-<full commit sha>-<platform>.tar.gz.sha256
+  stage    in each platform's existing bootstrap job, which is read-only (`contents: read`, no
+           token): build the `--release` pionc with the compiler the job just bootstrapped,
+           package it with `scripts/package-release.sh` (same layout and zero-environment
+           self-check as the `v*` releases), check it with setup-pion's own acceptance function
+           (executing tier: the compiler it just built must report the package's version and the
+           platform's target), and leave
 
-to the prerelease `ci-toolchains-<first hex digit of the sha>` of this repository, where
-`.github/actions/setup-pion` (`mode: fetch`) finds them by `PION_REV` and platform alone:
+               pion-<full commit sha>-<platform>.tar.gz   (.zip on Windows)
+               pion-<full commit sha>-<platform>.tar.gz.sha256
 
-    https://github.com/<owner>/<repo>/releases/download/ci-toolchains-<sha[0]>/<asset>
+           in --dist, which the job uploads as a one-day artifact `toolchain-<platform>`;
+  publish  in `toolchain-publish`, the workflow's only job with write access, which needs the
+           five bootstrap jobs and runs whatever they produced: takes each platform's package by
+           the artifact ID its job output (PION_TOOLCHAIN_ARTIFACT_<PLATFORM>), checks the
+           artifact (this run and commit, its exact name, the server's digest of the bytes
+           fetched without the token), reads the two expected ZIP entries in memory
+           (fetch_artifact), checks the package statically (the same function, static tier: size
+           and unpack limits, top-level directory, pion-package.json naming GITHUB_SHA and the
+           platform its file name says; nothing in a package is ever executed here) and uploads it to the
+           prerelease `ci-toolchains-<first hex digit of the sha>` of this repository, where
+           `.github/actions/setup-pion` (`mode: fetch`) finds it by `PION_REV` and platform alone:
+
+               https://github.com/<owner>/<repo>/releases/download/ci-toolchains-<sha[0]>/<asset>
 
 Best effort, not every commit: a `main` push that only touches `paths-ignore` files does not run
-CI, a `main` run superseded in the shared concurrency group never runs, and a job that reaches
-the step too late (START_BY) or fails it publishes nothing. Re-running that bootstrap job runs
-the step again (first write wins). `setup-pion-ci.py status` shows what is published.
+CI, a `main` run superseded in the shared concurrency group never runs, and a bootstrap job that
+reaches `stage` too late (start_by), finishes it too late to hand it off (handoff_by) or fails it
+publishes nothing for its platform (the others are
+published). Re-running the run's failed jobs runs both steps again (first write wins).
+`setup-pion-ci.py status` shows what is published.
 
 Rules the publisher keeps:
   * while an asset exists it is never replaced (first write wins): a rerun that built other
@@ -29,36 +44,34 @@ Rules the publisher keeps:
     run (a re-run of an old commit keeps it and prunes the oldest other commit instead);
   * an upload that is not `uploaded` is another run's work in progress until it is STALE_UPLOAD_S
     old; only then is it deleted and redone;
-  * only a package setup-pion's fetch would accept goes up: before uploading, `run` checks the
-    archive it just built with the fetch's own acceptance function (setup-pion-ci.py
-    toolchain_package_check, executing tier: size and unpack limits, top-level directory,
-    pion-package.json commit / platform / version, and the version and target the compiler it
-    just built reports, against the same TOOLCHAIN_TARGETS table). It reports a publish done only
-    after a fresh listing shows both assets uploaded and the published pair, read back
-    anonymously with the fetch's bounded download (http_get: `.sha256` at most TOOLCHAIN_SHA_MAX
-    bytes, archive at most TOOLCHAIN_MAX_ARCHIVE), passes the fetch's pair rule, its sha256 and
-    the static tier of that function (identity only). It never executes anything it did not
-    build itself: a read-back package, or one already published by an earlier run, is not run;
-  * only a push to refs/heads/main publishes: no flag or variable publishes from any other
-    event (PION_TOOLCHAIN_PUBLISH=off only turns publishing off);
-  * provenance: `run` packages the checked-out HEAD (read from .git, no git process) and assumes
-    the working tree is that commit's clean checkout, which the only publishing caller, `main`
-    push CI right after actions/checkout, guarantees. A local `run --dry-run` makes no promise
-    about where its working tree came from. There is no other entry point (no stand-alone
-    package or publish of an existing archive);
+  * only a package setup-pion's fetch would accept goes up: `stage` checks what it built with the
+    executing tier of setup-pion-ci.py toolchain_package_check; `publish` checks it again with the
+    static tier before uploading, and reports a publish done only after a fresh listing shows
+    both assets uploaded and the published pair, read back anonymously with the fetch's bounded
+    download (http_get), passes the fetch's pair rule, its sha256 and that static tier;
+  * the process holding the write token executes nothing it did not write itself: `publish`
+    starts no child process at all; it reads and unpacks packages only through
+    unpack_toolchain's limits (entry count, bytes written, path checks before anything is
+    written) into its own temporary directories;
+  * only a push to refs/heads/main stages or publishes: no flag or variable does it from any
+    other event (PION_TOOLCHAIN_PUBLISH=off only turns it off); elsewhere only --dry-run, which
+    stages without an artifact or checks a --dist without uploading;
+  * provenance: `stage` packages the checked-out HEAD (read from .git, no git process; GITHUB_SHA,
+    when set, must be it) and assumes the working tree is that commit's clean checkout, which
+    `main` push CI right after actions/checkout guarantees. `publish` accepts only packages named
+    and labelled (pion-package.json) for GITHUB_SHA, which must also be its own checked-out HEAD,
+    from the --dist its job downloaded from this run's artifacts; there is no other entry point;
   * the token is read once at start-up and removed from the environment before anything else
     runs; it is used only for HTTPS API / upload requests (plain HTTP only to a loopback test
-    server), which never follow redirects; public assets are read anonymously; no child process
-    (compiler, packaging) sees the token;
-  * fail-open for the job: the CI step has `continue-on-error`, `run` does not start past
-    START_BY seconds into the job, and a watchdog kills the process tree and exits at DEADLINE.
+    server), which never follow redirects; public assets are read anonymously; `stage` needs and
+    uses none;
+  * fail-open for the job: both CI steps have `continue-on-error`, `stage` does not start past
+    start_by() seconds into its job and hands off only by handoff_by(), and a watchdog ends either
+    at its deadline (children included).
 
 Usage (Python 3 stdlib only):
-  run  --pionc P [--out-dir out] [--dist D] [--dry-run] [--keep N] [--rev SHA]
-       gate, check what is already published, build --release + package + identity-check if
-       needed, publish (a push to refs/heads/main only: there is no flag or variable that
-       publishes from any other event; PION_TOOLCHAIN_PUBLISH=off only turns it off; --dry-run
-       packages and stops). --rev, when given, must be HEAD.
+  stage    --pionc P [--out-dir out] [--dist D] [--dry-run] [--rev SHA]
+  publish  [--keep N] | --dry-run --dist D
 """
 
 import argparse
@@ -67,10 +80,13 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import math
 import os
 import platform as pyplatform
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -79,6 +95,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RELEASE_PREFIX = "ci-toolchains-"
@@ -92,15 +109,43 @@ SHARDS = 16
 KEEP_PER_SHARD = 48
 # A non-`uploaded` asset younger than this is another run's upload in progress.
 STALE_UPLOAD_S = 600
-# Time budget of the CI step, in seconds after JOB_START_EPOCH (the job has `timeout-minutes: 3`,
-# 180 s). After this step come only the 60 s check step and the job's post steps (checkout
-# cleanup), which take up to ~10 s on Windows runners.
-#   START_BY = 115: `run` does not start later. With the step's `timeout-minutes: 1` the runner's
-#     own kill lands by 115 + 60 = 175 s even if this process were wedged.
-#   DEADLINE = 160: the watchdog kills the process tree and exits 1 whatever the main thread is
-#     blocked in, leaving 20 s for the remaining steps.
-START_BY = 115
-DEADLINE = 160
+# Time budget of the CI steps, in seconds after JOB_START_EPOCH (each job has `timeout-minutes: 3`,
+# 180 s). In a bootstrap job the package is handed off by actions/upload-artifact after `stage`,
+# outside any watchdog (a step's `timeout-minutes` is whole minutes: the runner truncates 0.5 to
+# 0, no limit), so `stage` hands off only when the rest of the job fits by measured bounds:
+#   elapsed + UPLOAD_ALLOWANCE + POST_ALLOWANCE[platform] + HANDOFF_MARGIN <= JOB_CAP.
+# UPLOAD_ALLOWANCE = 20: twice the slowest artifact upload in those jobs (`Upload ...` steps of
+#   the 40 main runs up to 267d18c8, 2026-12-10: 2-10 s, archives of several MB to 20 MB; a
+#   toolchain package is 4-5 MB).
+# POST_ALLOWANCE: per platform, the longest time from where `stage` sits to the end of the job
+#   (its remaining steps and post steps) in those runs, plus 2 s.
+# STAGE_SECONDS: per platform, the stage measured on the first publishing run (267d18c8):
+#   `--release` build + package-release.sh with its self-check, rounded up.
+# Per platform, then: the stage's watchdog ends it at handoff_by() (past it the package could not
+# be handed off anyway), and it does not start after start_by() = handoff_by() - STAGE_SECONDS.
+# In the 32 of those runs that ran their bootstrap jobs, it would have handed off: macOS ARM64,
+# Linux x86_64, Linux ARM64 and Windows x86_64 32/32, Windows ARM64 29/32; all five 29/32.
+# The residual risk: an upload that GitHub's side stalls past the allowance still runs into the
+# job's 180 s cap, as can every artifact upload these jobs already make.
+JOB_CAP = 180
+UPLOAD_ALLOWANCE = 20
+HANDOFF_MARGIN = 5
+POST_ALLOWANCE = {"darwin-arm64": 8, "linux-x86_64": 5, "linux-arm64": 8, "windows-x86_64": 9, "windows-arm64": 13}
+STAGE_SECONDS = {"darwin-arm64": 5, "linux-x86_64": 6, "linux-arm64": 3, "windows-x86_64": 11, "windows-arm64": 26}
+
+
+def handoff_by(plat):
+    """The latest second into a bootstrap job at which `stage` may still hand its package off."""
+    return JOB_CAP - UPLOAD_ALLOWANCE - POST_ALLOWANCE.get(plat, max(POST_ALLOWANCE.values())) - HANDOFF_MARGIN
+
+
+def start_by(plat):
+    return handoff_by(plat) - STAGE_SECONDS.get(plat, max(STAGE_SECONDS.values()))
+
+
+#   PUBLISH_DEADLINE = 160: the watchdog of `publish`, in toolchain-publish's own 180 s.
+PUBLISH_DEADLINE = 160
+DEADLINE = PUBLISH_DEADLINE
 GRACE_S = 3  # after DEADLINE: kill the children, wait for them, exit (163 s < the job's 180 s)
 PLATFORMS = ("darwin-arm64", "linux-arm64", "linux-x86_64", "windows-arm64", "windows-x86_64")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -208,7 +253,7 @@ def head_rev(root=None):
 
 
 def build_rev(a):
-    """The commit `run` builds and names a package after: always the checked-out HEAD.
+    """The commit `stage` builds and names a package after: always the checked-out HEAD.
     `--rev` and GITHUB_SHA, when given, are assertions about it: a mismatch fails before
     anything is built (a package must never carry another commit's name or pion-package.json)."""
     head = head_rev()
@@ -405,7 +450,7 @@ def identity_problem(archive, rev, plat, execute):
                                                 guard=guard())
         return f"{kind}: {why}" if kind else ""
     except Exception as e:  # anything unexpected is a refusal too, never an upload
-        return f"cannot check it: {e.__class__.__name__}: {e}"
+        return f"cannot check it: {e.__class__.__name__}: {_SP.redact_text(str(e))}"
     finally:
         _SP.remove_tree(work, "publisher work directory")
 
@@ -425,15 +470,26 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 AUTH_OPENER = urllib.request.build_opener(NoRedirect)
 
 
+def read_timeout_s():
+    """Seconds one connect or read of a public download may wait: 10, or less with
+    PION_TOOLCHAIN_READ_TIMEOUT_S (1-10; it can only shorten the wait, e.g. in tests)."""
+    v = os.environ.get("PION_TOOLCHAIN_READ_TIMEOUT_S", "").strip()
+    try:
+        f = float(v) if v else 10.0
+    except ValueError:
+        return 10.0
+    return min(10.0, max(1.0, f)) if math.isfinite(f) else 10.0
+
+
 def public_get(url, timeout, max_bytes, sink=None):
     """Anonymous GET of a public asset with the fetch's own bounded download (setup-pion-ci.py
     http_get: HTTPS, plain HTTP only to loopback, on the first URL and every redirect; at most
     `max_bytes`, streamed to `sink` when given; a short read is an error). Returns (bytes or
     None, sha256 hex)."""
     try:
-        return _SP.http_get(url, time.monotonic() + timeout, max_bytes, sink=sink)
+        return _SP.http_get(url, time.monotonic() + timeout, max_bytes, sink=sink, read_timeout=read_timeout_s())
     except _SP.ToolchainMiss as e:
-        raise Fail(f"GET {url}: {e.reason}")
+        raise Fail(f"GET {_SP.redact_url(url)}: {_SP.redact_text(e.reason)}")
 
 
 class _Discard:
@@ -456,7 +512,7 @@ class GitHub:
             url = f"{self.api}/repos/{self.repo}{url}"
         u = urllib.parse.urlparse(url)
         if u.netloc not in self.hosts or not (u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK)):
-            raise Fail(f"refusing to send the token to {url} (HTTPS to {sorted(self.hosts)} only; plain HTTP only to loopback)")
+            raise Fail(f"refusing to send the token to {_SP.redact_url(url)} (HTTPS to {sorted(self.hosts)} only; plain HTTP only to loopback)")
         data = None
         headers = {
             "Accept": "application/vnd.github+json",
@@ -475,10 +531,32 @@ class GitHub:
         except urllib.error.HTTPError as e:
             status, payload = e.code, e.read()
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-            raise Fail(f"{method} {url}: {e.__class__.__name__}: {e}")
+            raise Fail(f"{method} {_SP.redact_url(url)}: {_SP.net_error_kind(e)}")
         if status not in ok:
-            raise HttpStatus(status, f"{method} {url}: HTTP {status}: {payload[:300]!r}")
+            raise HttpStatus(status, f"{method} {_SP.redact_url(url)}: HTTP {status}: {_SP.redact_text(repr(payload[:300]))}")
         return json.loads(payload) if payload.strip() else None
+
+    def redirect_location(self, url):
+        """The Location an authenticated GET of `url` redirects to, without following it: the
+        token stays with the API; the next hop is read anonymously (public_get)."""
+        if not url.startswith("http"):
+            url = f"{self.api}/repos/{self.repo}{url}"
+        u = urllib.parse.urlparse(url)
+        if u.netloc not in self.hosts or not (u.scheme == "https" or (u.scheme == "http" and u.hostname in LOOPBACK)):
+            raise Fail(f"refusing to send the token to {_SP.redact_url(url)}")
+        req = urllib.request.Request(url, method="GET", headers={
+            "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
+            "User-Agent": "pion-ci-toolchain", "X-GitHub-Api-Version": "2022-11-28"})
+        self.calls += 1
+        try:
+            with AUTH_OPENER.open(req, timeout=15) as r:
+                raise Fail(f"GET {_SP.redact_url(url)}: HTTP {r.status} without the expected redirect")
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                return urllib.parse.urljoin(url, e.headers["Location"])
+            raise HttpStatus(e.code, f"GET {_SP.redact_url(url)}: HTTP {e.code}")
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            raise Fail(f"GET {_SP.redact_url(url)}: {_SP.net_error_kind(e)}")
 
 
 def get_release(gh, rev):
@@ -750,78 +828,318 @@ def github_from_env(a):
 
 
 # ---------------------------------------------------------------------------
-# run (the CI entry point)
+# the CI entry points: stage (bootstrap jobs, read-only) and publish (toolchain-publish)
 # ---------------------------------------------------------------------------
 
 def gate(a):
-    """Why `run` must not publish, or ""."""
-    if a.dry_run:
-        return "--dry-run"
+    """Why this run must not stage or publish, or "" (a push to refs/heads/main, not turned off)."""
     if os.environ.get("PION_TOOLCHAIN_PUBLISH", "").strip().lower() == "off":
         return "PION_TOOLCHAIN_PUBLISH=off"
     ev, ref = os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("GITHUB_REF", "")
     if ev != "push" or ref != "refs/heads/main":
-        return f"event {ev or '<none>'} on {ref or '<none>'} (only a push to refs/heads/main publishes)"
+        return f"event {ev or '<none>'} on {ref or '<none>'} (only a push to refs/heads/main stages and publishes)"
     return ""
 
 
-def cmd_run(a):
+def job_start():
     start = os.environ.get("JOB_START_EPOCH", "").strip()
-    start = int(start) if re.fullmatch(r"\d+", start) else None
-    if start is not None and time.time() - start > a.start_by:
-        warn("toolchain publish skipped",
-             f"the job is {time.time() - start:.0f}s in (> {a.start_by}s): not starting the per-commit toolchain build")
+    return int(start) if re.fullmatch(r"\d+", start) else None
+
+
+def write_output(name, value):
+    path = os.environ.get("GITHUB_OUTPUT", "")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{name}={value}\n")
+
+
+def cmd_stage(a):
+    start = job_start()
+    plat = host_platform()
+    first = a.start_by if a.start_by is not None else start_by(plat)
+    if start is not None and time.time() - start > first:
+        warn("toolchain not staged",
+             f"the job is {time.time() - start:.0f}s in (> {first}s for {plat}): not starting the per-commit toolchain build")
         return 1
+    why_not = gate(a)
+    if why_not and not a.dry_run:
+        log(f"not staging: {why_not}")
+        return 0
+    rev = build_rev(a)
+    deadline = a.deadline_s if a.deadline_s is not None else handoff_by(plat)
+    start_watchdog((start + deadline) if start is not None else time.time() + 55, f"toolchain {rev[:12]} {plat} (stage)")
+    build_package(a)
+    if a.dry_run:
+        log("dry run: packaged and checked, nothing staged for publishing")
+        return 0
+    elapsed = time.time() - start if start is not None else 0.0
+    if handoff_ok(elapsed, plat):
+        write_output("handoff", "true")
+        log(f"staged in {os.path.abspath(a.dist)} for toolchain-publish, {elapsed:.0f}s into the job (hand-off by {handoff_by(plat)}s)")
+    else:
+        write_output("handoff", "false")
+        notice("toolchain not handed off",
+               f"{plat}: staged {elapsed:.0f}s into the job; handing it off needs up to {UPLOAD_ALLOWANCE} + "
+               f"{POST_ALLOWANCE.get(plat)} + {HANDOFF_MARGIN} s more, past the {JOB_CAP} s cap: no package for {plat} this run")
+    return 0
+
+
+def handoff_ok(elapsed, plat):
+    """Whether the artifact upload and the rest of the job fit in the job's cap by measured bounds."""
+    return elapsed <= handoff_by(plat)
+
+
+def publish_candidates(dist, rev):
+    """{platform: archive name} of the packages in `dist` named for `rev` (a .sha256 beside each),
+    and what else is there (never published)."""
+    found, other = {}, []
+    names = sorted(os.listdir(dist)) if os.path.isdir(dist) else []
+    for n in names:
+        m = ASSET_RE.fullmatch(n)
+        if m and m.group(1) == rev and m.group(2) in PLATFORMS and not m.group(3) and asset_names(rev, m.group(2))[0] == n \
+                and os.path.isfile(os.path.join(dist, n)) and os.path.isfile(os.path.join(dist, n + ".sha256")):
+            found[m.group(2)] = n
+    for n in names:
+        if n not in found.values() and not (n.endswith(".sha256") and n[:-7] in found.values()):
+            other.append(n)
+    return found, other
+
+
+def check_staged(dist, rev, plat, archive):
+    """The static checks `publish` makes on a staged package before any upload: its `.sha256` is
+    the fetch's pair for this archive, and the archive passes the static tier of the fetch's
+    acceptance function for `rev` / `plat` (nothing in it is executed)."""
+    path = os.path.join(dist, archive)
+    with open(os.path.join(dist, archive + ".sha256"), "rb") as f:
+        body = f.read(_SP.TOOLCHAIN_SHA_MAX + 1)
+    kind, why = _SP.toolchain_pair_problem(archive, body, sha256_file(path))
+    if kind:
+        raise Fail(f"staged {archive}: {why}")
+    why = identity_problem(path, rev, plat, execute=False)
+    if why:
+        raise Fail(f"staged {archive} would be refused by setup-pion's fetch: {why}")
+
+
+ARTIFACT_ENV = "PION_TOOLCHAIN_ARTIFACT_"  # + platform, upper case, `-` as `_`: its artifact ID
+# A staged artifact is a ZIP of one ~4-5 MB archive and its .sha256: 64 MiB is an order of
+# magnitude of headroom, and the most a single entry may expand to when read.
+ARTIFACT_MAX = 64 << 20
+ARTIFACT_CD_MAX = 4096  # central directory bytes: two entries need a few hundred
+
+
+def artifact_env(plat):
+    return ARTIFACT_ENV + plat.upper().replace("-", "_")
+
+
+def fetch_artifact(gh, plat, art_id, rev, run_id, into):
+    """This platform's staged package, from the artifact `art_id` its bootstrap job reported, into
+    the new directory `into`: the artifact must belong to this run and commit, carry exactly the
+    name `toolchain-<plat>`, not be expired, and its ZIP (fetched from the store anonymously,
+    bounded) must hash to the server's `digest`. The ZIP is read in memory: it must hold exactly
+    the two expected entries (compared as strings: no path it names is ever used), regular files,
+    not encrypted, each read to its size limit + 1; the bytes go to files this process creates
+    itself (O_EXCL) under the names it computed. Raises Fail; nothing is written elsewhere."""
+    if not re.fullmatch(r"[1-9]\d{0,18}", art_id):
+        raise Fail(f"artifact ID {art_id[:40]!r} is not a number")
+    meta = gh.request("GET", f"/actions/artifacts/{art_id}")
+    if not isinstance(meta, dict):
+        raise Fail(f"artifact {art_id}: its metadata is not an object")
+    wr = meta.get("workflow_run")
+    for field, value, types in (("workflow_run", wr, (dict,)), ("name", meta.get("name"), (str,)), ("expired", meta.get("expired"), (bool,)),
+                                ("digest", meta.get("digest"), (str,))):
+        if not isinstance(value, types):
+            raise Fail(f"artifact {art_id}: metadata field {field} is {type(value).__name__}, not {types[0].__name__}")
+    if not isinstance(wr.get("id"), int) or isinstance(wr.get("id"), bool) or not isinstance(wr.get("head_sha"), str):
+        raise Fail(f"artifact {art_id}: workflow_run.id / head_sha have the wrong types")
+    if str(wr.get("id")) != run_id:
+        raise Fail(f"artifact {art_id} belongs to run {wr.get('id')}, not this run {run_id}")
+    if wr.get("head_sha") != rev:
+        raise Fail(f"artifact {art_id} was made for {wr.get('head_sha')}, not {rev}")
+    if meta.get("name") != "toolchain-" + plat:
+        raise Fail(f"artifact {art_id} is named {meta.get('name')!r}, not toolchain-{plat}")
+    if meta.get("expired") is not False:
+        raise Fail(f"artifact {art_id} is expired")
+    digest = str(meta.get("digest") or "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise Fail(f"artifact {art_id} has no sha256 digest in its metadata")
+    zpath = os.path.join(into, "artifact.zip")
+    with open(zpath, "xb") as f:
+        _, got = public_get(gh.redirect_location(f"/actions/artifacts/{art_id}/zip"), 60, ARTIFACT_MAX, sink=f)
+    if got != digest[7:]:
+        raise Fail(f"artifact {art_id}: downloaded bytes hash to {got}, the server says {digest[7:]}")
+    pkg = os.path.join(into, "pkg")
+    os.mkdir(pkg)
+    return pkg, read_artifact_zip(zpath, art_id, rev, plat, pkg)
+
+
+def check_zip_trailer(zpath, art_id):
+    """Before zipfile indexes anything, only the form actions/upload-artifact produces: the
+    end-of-central-directory record is the file's last 22 bytes (no comment), on one disk, with at
+    most two entries in a central directory of at most ARTIFACT_CD_MAX bytes inside the file, and
+    the 20 bytes in front of it (where zipfile looks, by absolute offset) are no ZIP64 locator."""
+    size = os.path.getsize(zpath)
+    if size < 22:
+        raise Fail(f"artifact {art_id}: no ZIP end record")
+    with open(zpath, "rb") as f:
+        f.seek(size - 22)
+        end = f.read(22)
+        f.seek(max(0, size - 42))
+        before = f.read(min(20, size - 22))
+    if end[:4] != b"PK\x05\x06":
+        raise Fail(f"artifact {art_id}: no ZIP end record in the last 22 bytes (a comment or trailing data)")
+    disk, cd_disk, n_disk, n_total, cd_size, cd_off, comment = struct.unpack("<HHHHIIH", end[4:22])
+    if comment:
+        raise Fail(f"artifact {art_id}: the ZIP end record carries a {comment}-byte comment")
+    if disk or cd_disk or n_disk != n_total:
+        raise Fail(f"artifact {art_id}: a multi-disk ZIP")
+    if before[:4] == b"PK\x06\x07":
+        raise Fail(f"artifact {art_id}: a ZIP64 archive")
+    if n_total > 2 or cd_size > ARTIFACT_CD_MAX or cd_off + cd_size > size - 22:
+        raise Fail(f"artifact {art_id}: its ZIP declares {n_total} entries in a {cd_size}-byte directory")
+
+
+def read_artifact_zip(zpath, art_id, rev, plat, pkg):
+    """The two expected entries of the artifact's ZIP into the new directory `pkg` (see
+    fetch_artifact); returns the archive's name."""
+    archive, sha_name = asset_names(rev, plat)
+    limits = {archive: ARTIFACT_MAX, sha_name: _SP.TOOLCHAIN_SHA_MAX}
+    check_zip_trailer(zpath, art_id)
+    try:
+        with zipfile.ZipFile(zpath) as zf:
+            infos = zf.infolist()
+            names = [i.filename for i in infos]
+            if len(names) != 2 or set(names) != set(limits):
+                raise Fail(f"artifact {art_id} holds {names[:4]!r}{'...' if len(names) > 4 else ''}, not exactly {archive} and {sha_name}")
+            for info in infos:
+                mode = (info.external_attr >> 16) & 0o170000
+                if info.flag_bits & 0x1:
+                    raise Fail(f"artifact {art_id}: {info.filename} is encrypted")
+                if mode and mode != stat.S_IFREG:
+                    raise Fail(f"artifact {art_id}: {info.filename} is not a regular file")
+                cap = limits[info.filename]
+                if info.file_size > cap:
+                    raise Fail(f"artifact {art_id}: {info.filename} declares {info.file_size} bytes (> {cap})")
+                with zf.open(info) as src:
+                    data = src.read(cap + 1)
+                if len(data) > cap:
+                    raise Fail(f"artifact {art_id}: {info.filename} is over {cap} bytes")
+                name = archive if info.filename == archive else sha_name  # our own string, not the entry's
+                fd = os.open(os.path.join(pkg, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    out.write(data)
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, NotImplementedError, EOFError, OSError, ValueError) as e:
+        raise Fail(f"artifact {art_id}: unreadable ZIP: {e.__class__.__name__}: {e}")
+    return archive
+
+
+def cmd_publish(a):
     why_not = gate(a)
     if why_not and not a.dry_run:
         log(f"not publishing: {why_not}")
         return 0
-    rev = build_rev(a)
-    plat = host_platform()
-    start_watchdog((start + a.deadline_s) if start is not None else time.time() + 55, f"toolchain {rev[:12]} {plat}")
-    if a.dry_run:
-        build_package(a)
-        log("dry run: packaged and self-checked, not published")
-        return 0
-    gh = github_from_env(a)
-    rel, assets, state = evaluate(gh, rev, plat)
-    if state.startswith("busy:"):
-        notice("toolchain not published", state.split(":", 1)[1])
-        return 0
-    dist = None
-    if state == "build":
-        build_package(a)
-        dist = os.path.abspath(a.dist)
-    else:
-        log(f"{asset_names(rev, plat)[0]} is already published: not building it again")
-    publish(gh, rel, assets, rev, plat, dist, a.keep)
-    return 0
+    if a.dist and not a.dry_run:
+        raise Fail("--dist is for --dry-run only: publishing takes this run's artifacts, by the IDs its bootstrap jobs output")
+    start = job_start()
+    start_watchdog((start + a.deadline_s) if start is not None else time.time() + 120, "toolchain publish")
+    rev = os.environ.get("GITHUB_SHA", "").strip().lower()
+    head = head_rev()
+    if not rev:
+        if not a.dry_run:
+            raise Fail("GITHUB_SHA is required to publish")
+        rev = head
+    if not SHA_RE.fullmatch(rev) or rev != head:
+        raise Fail(f"GITHUB_SHA {rev!r} is not the checked-out commit {head}: not publishing")
+    failed, ok = [], {}
+    work = tempfile.mkdtemp(prefix="pion-ci-publish-")
+    try:
+        if a.dry_run:
+            dist = os.path.abspath(a.dist or os.path.join(ROOT, "out", "ci-toolchain"))
+            found, other = publish_candidates(dist, rev)
+            for n in other:
+                warn("toolchain publish", f"{n} in {dist} is not a staged package of {rev}: ignored")
+            staged = {plat: (dist, name) for plat, name in found.items()}
+            gh = None
+        else:
+            run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+            if not re.fullmatch(r"\d+", run_id):
+                raise Fail("GITHUB_RUN_ID is required to publish")
+            gh = github_from_env(a)
+            staged = {}
+            for plat in PLATFORMS:
+                art_id = os.environ.get(artifact_env(plat), "").strip()
+                if not art_id:
+                    continue  # its stage was skipped or failed: no package this run
+                into = os.path.join(work, plat)
+                os.mkdir(into)
+                try:
+                    staged[plat] = fetch_artifact(gh, plat, art_id, rev, run_id, into)
+                except Fail as e:
+                    failed.append(plat)
+                    warn("toolchain publish failed", f"{plat}: {e}")
+                except Exception as e:  # anything else about one platform never stops the others
+                    failed.append(plat)
+                    warn("toolchain publish failed", f"{plat}: unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}")
+        if not staged and not failed:
+            warn("toolchain publish", f"nothing staged for {rev} (every bootstrap job skipped or failed its stage)")
+            return 1
+        log(f"staged for {rev}: {', '.join(sorted(staged)) or 'none usable'}; missing: "
+            f"{', '.join(p for p in PLATFORMS if p not in staged and p not in failed) or 'none'}")
+        for plat in sorted(staged):
+            pdir, name = staged[plat]
+            try:
+                check_staged(pdir, rev, plat, name)
+                ok[plat] = pdir
+            except Exception as e:  # Fail, or anything unexpected: this platform only
+                failed.append(plat)
+                warn("toolchain publish failed", f"{plat}: {e if isinstance(e, Fail) else f'unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}'}")
+        if a.dry_run:
+            log(f"dry run: {len(ok)} package(s) pass the static checks, nothing uploaded")
+            return 1 if failed else 0
+        for plat in sorted(ok):
+            try:
+                rel, assets, state = evaluate(gh, rev, plat)
+                if state.startswith("busy:"):
+                    notice("toolchain not published", f"{plat}: {state.split(':', 1)[1]}")
+                    continue
+                publish(gh, rel, assets, rev, plat, ok[plat], a.keep)
+            except Exception as e:  # this platform only
+                failed.append(plat)
+                why = e if isinstance(e, Fail) else f"unexpected {e.__class__.__name__}: {_SP.redact_text(str(e))}"
+                warn("toolchain publish failed", f"{plat}: {why} (downstream fetches of this commit miss and bootstrap from source)")
+        return 1 if failed else 0
+    finally:
+        _SP.remove_tree(work, "publisher work directory")
 
 
 def main(argv):
     take_token()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("run")
-    s.add_argument("--dist", default=os.path.join(os.environ["RUNNER_TEMP"], "pion-ci-toolchain") if os.environ.get("RUNNER_TEMP") else os.path.join(ROOT, "out", "ci-toolchain"))
+    default_dist = os.path.join(os.environ["RUNNER_TEMP"], "pion-ci-toolchain") if os.environ.get("RUNNER_TEMP") else os.path.join(ROOT, "out", "ci-toolchain")
+    s = sub.add_parser("stage")
+    s.add_argument("--dist", default=default_dist)
     s.add_argument("--rev", default="", help="an assertion: must be the checked-out HEAD")
-    s.add_argument("--keep", type=int, default=KEEP_PER_SHARD)
-    s.add_argument("--repo", default="")
-    s.add_argument("--api", default="")
     s.add_argument("--pionc", required=True)
     s.add_argument("--out-dir", default=os.path.join(ROOT, "out"))
     s.add_argument("--dry-run", action="store_true")
-    s.add_argument("--start-by", type=int, default=START_BY, help="skip when the job is older than this (s)")
-    s.add_argument("--deadline-s", type=int, default=DEADLINE, help="watchdog exit this long after JOB_START_EPOCH")
+    s.add_argument("--start-by", type=int, default=None, help="skip when the job is older than this (s; default per platform)")
+    s.add_argument("--deadline-s", type=int, default=None, help="watchdog exit this long after JOB_START_EPOCH (default per platform)")
+    q = sub.add_parser("publish")
+    q.add_argument("--dist", default="", help="with --dry-run: check the packages of a local stage directory")
+    q.add_argument("--keep", type=int, default=KEEP_PER_SHARD)
+    q.add_argument("--repo", default="")
+    q.add_argument("--api", default="")
+    q.add_argument("--dry-run", action="store_true")
+    q.add_argument("--deadline-s", type=int, default=DEADLINE, help="watchdog exit this long after JOB_START_EPOCH")
     a = p.parse_args(argv)
-    if a.rev and not SHA_RE.fullmatch(a.rev):
+    if getattr(a, "rev", "") and not SHA_RE.fullmatch(a.rev):
         print(f"error: --rev must be a full 40-hex SHA, got {a.rev!r}", file=sys.stderr)
         return 2
-    if a.keep < 1:
+    if getattr(a, "keep", 1) < 1:
         print("error: --keep must be >= 1", file=sys.stderr)
         return 2
     try:
-        rc = cmd_run(a)
+        rc = cmd_stage(a) if a.cmd == "stage" else cmd_publish(a)
     except Fail as e:
         warn("toolchain publish failed", f"{e} (downstream fetches of this commit miss and bootstrap from source)")
         rc = 1

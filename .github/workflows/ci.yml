@@ -51,8 +51,9 @@ jobs:
     name: macOS ARM64 bootstrap (runtime, 9/9 self-host, core tests, fmt)
     runs-on: macos-15
     timeout-minutes: 3
-    permissions:
-      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -83,21 +84,33 @@ jobs:
           retention-days: 1
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
-      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
-      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
-      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
-      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
-      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
-      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
-      # too, but this step never runs there, and their authors already have write access.
-      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+        id: stage_toolchain
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
         continue-on-error: true
         timeout-minutes: 1
         env:
-          GH_TOKEN: ${{ github.token }}
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: python3 scripts/ci-toolchain.py run --pionc out/pionc2
+        run: python3 scripts/ci-toolchain.py stage --pionc out/pionc2
+
+      - name: Hand the staged toolchain to toolchain-publish (main push only)
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-darwin-arm64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
 
       - name: Check 60s duration target
         if: always()
@@ -164,8 +177,9 @@ jobs:
     name: Linux x86_64 bootstrap (zero-as ELF64, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-latest
     timeout-minutes: 3
-    permissions:
-      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -183,6 +197,7 @@ jobs:
           TC_PID=$!
           sh scripts/check-ci-policy.sh \
             --default-branch main --forbid-pr-cache-save \
+            --isolate-write-jobs ci.yml:toolchain-publish=984b6e38754b8beece1e0ee2d093f5f40c85c2f7267f02115f840b360ee7d842 \
             --allow-legacy-shard ci.yml:macos-arm64-e2e=3 \
             --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
           sh scripts/check-ci-policy.sh --self-test
@@ -280,21 +295,33 @@ jobs:
           retention-days: 1
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
-      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
-      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
-      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
-      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
-      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
-      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
-      # too, but this step never runs there, and their authors already have write access.
-      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+        id: stage_toolchain
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
         continue-on-error: true
         timeout-minutes: 1
         env:
-          GH_TOKEN: ${{ github.token }}
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: python3 scripts/ci-toolchain.py run --pionc out/pionc_linux
+        run: python3 scripts/ci-toolchain.py stage --pionc out/pionc_linux
+
+      - name: Hand the staged toolchain to toolchain-publish (main push only)
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-linux-x86_64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
 
       - name: Check 60s duration target
         if: always()
@@ -436,8 +463,9 @@ jobs:
     name: Linux ARM64 bootstrap (aarch64 native, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 3
-    permissions:
-      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -519,21 +547,33 @@ jobs:
           key: cross-zig-0.17.1-linux-arm64-prep-v5-${{ hashFiles('scripts/ci-zig-libcache.py', 'scripts/ci-cross-zig.sh', 'compiler/src/cli/cross.pion') }}-${{ steps.zigdigest.outputs.d }}
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
-      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
-      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
-      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
-      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
-      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
-      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
-      # too, but this step never runs there, and their authors already have write access.
-      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+        id: stage_toolchain
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
         continue-on-error: true
         timeout-minutes: 1
         env:
-          GH_TOKEN: ${{ github.token }}
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: python3 scripts/ci-toolchain.py run --pionc out/pionc_linux
+        run: python3 scripts/ci-toolchain.py stage --pionc out/pionc_linux
+
+      - name: Hand the staged toolchain to toolchain-publish (main push only)
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-linux-arm64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
 
       - name: Check 60s duration target
         if: always()
@@ -606,11 +646,12 @@ jobs:
     name: Windows x86_64 bootstrap (amd64_win, Stage 3 == Stage 4)
     runs-on: windows-latest
     timeout-minutes: 3
-    permissions:
-      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
     defaults:
       run:
         shell: msys2 {0}
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
     steps:
       - name: Record job start
         shell: pwsh
@@ -678,19 +719,18 @@ jobs:
           sh tests/e2e/pkg_install/run_e2e.sh out/pionc_win.exe
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
-      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
-      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
-      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
-      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
-      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
-      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
-      # too, but this step never runs there, and their authors already have write access.
-      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+        id: stage_toolchain
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
         continue-on-error: true
         timeout-minutes: 1
         env:
-          GH_TOKEN: ${{ github.token }}
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
@@ -701,7 +741,20 @@ jobs:
             chmod +x "$PY_SHIM/python3"
             export PATH="$PATH:$PY_SHIM"
           fi
-          python3 scripts/ci-toolchain.py run --pionc out/pionc_win.exe
+          python3 scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
+
+      - name: Hand the staged toolchain to toolchain-publish (main push only)
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-windows-x86_64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
 
       - name: Check 60s duration target
         if: always()
@@ -795,11 +848,12 @@ jobs:
     runs-on: windows-11-arm
     needs: [linux-x86_64-bootstrap, linux-arm64-bootstrap]
     timeout-minutes: 3
-    permissions:
-      contents: write # the publish step below (main pushes only) uploads release assets; see its comment
     defaults:
       run:
         shell: msys2 {0}
+    outputs:
+      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
+      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
     steps:
       - name: Record job start
         shell: pwsh
@@ -859,19 +913,18 @@ jobs:
         run: sh tests/e2e/cross_toolchain/run_windows_artifacts.sh out/pionc_win.exe cross-win xapp-arm64_win.exe xapp-amd64_win.exe
 
       # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
-      # the compiler bootstrapped above and uploaded to the `ci-toolchains-<sha[0]>` prerelease
-      # (scripts/ci-toolchain.py; best effort: re-run this job to retry). main pushes only; never
-      # fails or stalls the job: continue-on-error, not started past 115 s into the job, and a
-      # watchdog ends it at 160 s (115 + this step's 1 min = 175 s even without it; see START_BY /
-      # DEADLINE). Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off without a commit.
-      # The job's `contents: write` cannot be narrowed per event: same-repository PRs run with it
-      # too, but this step never runs there, and their authors already have write access.
-      - name: Publish this commit's prebuilt toolchain (main push only, fail-open)
+      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
+      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
+      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
+      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
+      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
+      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
+      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
+        id: stage_toolchain
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
         continue-on-error: true
         timeout-minutes: 1
         env:
-          GH_TOKEN: ${{ github.token }}
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
         run: |
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
@@ -882,7 +935,20 @@ jobs:
             chmod +x "$PY_SHIM/python3"
             export PATH="$PATH:$PY_SHIM"
           fi
-          python3 scripts/ci-toolchain.py run --pionc out/pionc_win.exe
+          python3 scripts/ci-toolchain.py stage --pionc out/pionc_win.exe
+
+      - name: Hand the staged toolchain to toolchain-publish (main push only)
+        id: hand_toolchain
+        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
+        continue-on-error: true
+        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: toolchain-windows-arm64
+          path: ${{ runner.temp }}/pion-ci-toolchain/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run of this job replaces its earlier attempt's package
 
       - name: Check 60s duration target
         if: always()
@@ -893,3 +959,57 @@ jobs:
           if ($elapsed -gt 60) {
             Write-Host "::warning title=CI duration > 60s::windows-arm64 took ${elapsed}s (target <= 60s, hard timeout 180s)"
           }
+
+  # The workflow's only job with write access (scripts/check-ci-policy.sh [write-isolation] keeps
+  # it so): main pushes only, after the five bootstrap jobs whatever their outcome, it publishes
+  # the toolchain packages they staged to the `ci-toolchains-<sha[0]>` prerelease. It runs nothing
+  # but a sparse actions/checkout of its own script and scripts/ci-toolchain.py publish, which takes
+  # each platform's package by the artifact ID its bootstrap job output (an empty output: none this
+  # run), checks the artifact (this run, its exact name, the server's digest of the bytes
+  # downloaded), reads the two expected entries of the ZIP in memory (writing no path the archive
+  # names), checks the package statically (named and labelled for this commit, size and unpack
+  # limits) and executes nothing from it. Fail-open: a failed or partial publish leaves `main`
+  # green with a warning (`status` shows what is published). Re-running only this job reuses the
+  # packages of this run's earlier successful stages (same commit; first write wins).
+  toolchain-publish:
+    name: Publish this commit's prebuilt toolchains (main push only, fail-open)
+    needs: [macos-arm64-bootstrap, linux-x86_64-bootstrap, linux-arm64-bootstrap, windows-x86_64-bootstrap, windows-arm64]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write # uploads release assets of the ci-toolchains-* prereleases
+      actions: read # reads this run's toolchain artifacts
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci-toolchain.py
+            .github/actions/setup-pion
+          sparse-checkout-cone-mode: false
+
+      - name: Publish this run's staged toolchains (fail-open)
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
+          PION_TOOLCHAIN_ARTIFACT_DARWIN_ARM64: ${{ needs.macos-arm64-bootstrap.outputs.toolchain-artifact-id }}
+          PION_TOOLCHAIN_ARTIFACT_LINUX_X86_64: ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-artifact-id }}
+          PION_TOOLCHAIN_ARTIFACT_LINUX_ARM64: ${{ needs.linux-arm64-bootstrap.outputs.toolchain-artifact-id }}
+          PION_TOOLCHAIN_ARTIFACT_WINDOWS_X86_64: ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-artifact-id }}
+          PION_TOOLCHAIN_ARTIFACT_WINDOWS_ARM64: ${{ needs.windows-arm64.outputs.toolchain-artifact-id }}
+        run: python3 scripts/ci-toolchain.py publish
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job toolchain-publish duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::toolchain-publish took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
