@@ -740,10 +740,11 @@ fn move_impl(from : String, to : String, force_copy : Bool) -> Result[Unit, ioer
   let src = entry_path(from)
   let dst = entry_path(to)
   let where_ = ": " + from + " -> " + to
-  let kind = match stat_raw(src, false).1 {
-    Ok(m) => m.kind
+  let sm = match stat_raw(src, false).1 {
+    Ok(m) => m
     Err(e) => return Err(ctx(e, where_))
   }
+  let kind = sm.kind
   match kind {
     File => {
       let af = match atomic_create_impl(dst) {
@@ -774,9 +775,29 @@ fn move_impl(from : String, to : String, force_copy : Bool) -> Result[Unit, ioer
         Ok(_) => ()
         Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
       }
+      // Moving a directory to another parent rewrites its `..`, which needs
+      // write permission on the directory itself (POSIX `rename` EACCES):
+      // a read-only copy is renamed writable and given its mode afterwards.
+      let is_dir = match kind {
+        Dir => true
+        _ => false
+      }
+      let lift = is_dir && !is_windows() && (sm.mode & 128) == 0
+      if lift {
+        match set_permissions_impl(tmp, sm.mode | 128) {
+          Ok(_) => ()
+          Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
+        }
+      }
       match rename_impl(tmp, dst) {
         Ok(_) => ()
         Err(e) => return Err(ctx(with_cleanup(e, tmp, discard_impl(tmp)), where_))
+      }
+      if lift {
+        match set_permissions_impl(dst, sm.mode) {
+          Ok(_) => ()
+          Err(e) => return Err(ctx(e, " (the moved tree is complete but its top directory keeps owner write; the source was not removed)" + where_))
+        }
       }
     }
   }
