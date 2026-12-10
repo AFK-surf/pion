@@ -18,7 +18,7 @@ sh scripts/check-ci-policy.sh
 sh scripts/check-ci-policy.sh --self-test
 ```
 
-Non-Pion org repositories keep every org-wide hard rule but may relax the Pion profile with `--max-timeout 5 --no-require-timing`; `--forbid-pr-cache-save` additionally rejects `actions/cache` / `actions/cache/save` of heavy build caches (`pion-cas`, `.cache/pion`, `PION_CACHE_DIR`, `target`, `ms-playwright`, `mbc-store`) and `setup-pion` steps with any `save-on-pr` other than `false` that are not guarded to the default branch in `pull_request` workflows.
+Non-Pion org repositories keep every org-wide hard rule but may relax the Pion profile with `--max-timeout 5 --no-require-timing`; `--forbid-pr-cache-save` additionally rejects `actions/cache` / `actions/cache/save` of heavy build caches (`pion-cas`, `.cache/pion`, `PION_CACHE_DIR`, `target`, `ms-playwright`, `mbc-store`), `setup-pion` steps with any `save-on-pr` other than `false`, and `msys2/setup-msys2` steps without `cache: false` (its default `cache: true` saves a `msys2-pkgs-*` package cache per PR ref) that are not guarded to the default branch in `pull_request` workflows.
 
 ### Org-wide reusable policy gate
 
@@ -274,7 +274,7 @@ jobs:
         with:
           msystem: UCRT64
           update: false
-          cache: true
+          cache: false # pacman downloads faster than a cache restores; true saves one per PR ref
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             gzip
@@ -397,5 +397,6 @@ sh scripts/check-ci-policy.sh --allow-notarize-timeout release.yml:macos-release
 | `ImageVersion` in a macOS cache key (or exported to `$GITHUB_ENV`/`$GITHUB_OUTPUT` for one) | Hosted macOS pools rotate two images, so the key keeps missing | Hash `clang --version` + `xcrun --show-sdk-version` (what `setup-pion` does) |
 | `${{ env.ImageVersion }}` in a cache key without declaring it in `env:` | The `env` expression context never sees runner OS variables, so it is silently empty | Compute the value in a `run:` step and read it from `steps.<id>.outputs` (not on macOS) |
 | Saving `PION_CACHE_DIR`/`target`/`ms-playwright`/`mbc-store` from `pull_request` runs | PR snapshots evict default-branch caches from the repository quota | Split restore/save and guard the save with `if: github.ref == 'refs/heads/main'` (`--forbid-pr-cache-save`) |
+| `msys2/setup-msys2` with `cache: true` (or `cache` omitted: it defaults to `true`) | Every PR whose package set differs (e.g. `release: false` on rotating `windows-11-arm` images) saves its own ~80-180 MB `msys2-pkgs-*` cache, filling the 10 GB repository quota | `cache: false`: pacman fetches the packages in seconds (`--forbid-pr-cache-save`) |
 | Overriding `PION_CACHE_DIR` after restoring a git cache that lives under `$PION_CACHE_DIR/git` | `pionc` looks for git deps under the new `PION_CACHE_DIR`, orphaning the restored cache | Export an explicit `PION_GIT_CACHE_DIR` (`setup-pion` always does) |
 | Deleting `ssa/` from the CAS before saving | `--target wasm32` units hit on `ssa/<key>.ssa`, so every wasm32 build goes cold | Trim only transient dirs (`pins/`, `ssa_tmp/`, `ws_stage/`, `inflight/`, `*.tmp.*`) |
