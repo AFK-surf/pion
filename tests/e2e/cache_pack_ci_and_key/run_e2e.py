@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def fail(msg):
@@ -101,20 +102,35 @@ def main():
             fail("wasm32 build left no ssa/ entries")
         os.makedirs(os.path.join(ssa_dir, ".pion_ld.99999.5"))
         write(os.path.join(ssa_dir, ".pion_ld.99999.5", "w.ssa"), "x")
-        write(os.path.join(ssa_dir, "abc.ssa.tmp.99999"), "x")
+        write(os.path.join(ssa_dir, "abc.ssa.tmp.1796000000000_0123456789ab"), "x")
         write(os.path.join(cas, "ssa_tmp", ".gc.lock"), "")
         write(os.path.join(cas, "ssa_tmp", ".pion_ws.99999.7", ".lock"), "")
         write(os.path.join(cas, "ssa_tmp", ".pion_ws.99999.7", "a.ssa"), "x")
         write(os.path.join(cas, "ws_stage", ".gc.lock"), "")
         write(os.path.join(cas, "ws_stage", ".pion_ws.99999.8", ".lock"), "")
+        # The index is lost too (a run killed before it wrote it, a cache
+        # restored without it) and every file an hour old: pack-ci adopts every
+        # row back under the same key and size, and the rebuild below hits.
+        idx_path = os.path.join(cas, "index.tsv")
+        with open(idx_path) as f:
+            idx_before = sorted(tuple(l.split("\t")[:2]) for l in f if l.strip())
+        os.remove(idx_path)
+        old = time.time() - 3600
+        for d7, _, fs in os.walk(cas):
+            for f7 in fs:
+                os.utime(os.path.join(d7, f7), (old, old))
         d = js(run(pionc, ["cache", "pack-ci", "--json"], cas))
         print("pack-ci ->", json.dumps(d))
+        with open(idx_path) as f:
+            idx_after = sorted(tuple(l.split("\t")[:2]) for l in f if l.strip())
+        if idx_after != idx_before or d["adopted_index_rows"] != len(idx_before):
+            fail("lost index not adopted back: %r -> %r (%r)" % (idx_before, idx_after, d))
         for name in ("ssa_tmp", "ws_stage"):
             if os.path.exists(os.path.join(cas, name)):
                 fail("pack-ci left %s/ (contents: %r)" % (name, os.listdir(os.path.join(cas, name))))
             if name not in d["removed_dirs"]:
                 fail("removed_dirs lacks %s: %r" % (name, d))
-        for rel in (".pion_ld.99999.5", "abc.ssa.tmp.99999"):
+        for rel in (".pion_ld.99999.5", "abc.ssa.tmp.1796000000000_0123456789ab"):
             if os.path.exists(os.path.join(ssa_dir, rel)):
                 fail("pack-ci left ssa/%s" % rel)
         if sorted(n for n in os.listdir(ssa_dir) if n.endswith(".ssa")) != ssa_files:
@@ -157,6 +173,7 @@ def main():
         if d["kept_git_revs"] != 4 or d["pruned_git_revs"] != 1:
             fail("--locks counters: %r" % d)
         print("[PASS] pack-ci --locks monorepo diamond")
+
         print("[SUMMARY] cache_pack_ci_and_key.py passed")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

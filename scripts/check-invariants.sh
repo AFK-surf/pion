@@ -321,6 +321,66 @@ def check_cas_class(files: dict) -> list:
     return errs
 
 
+# 12. Temporary names (SPEC.md §6 CAS): one naming rule, `<final>.tmp.<tag>`,
+# produced only by `drv_tmp_path` and recognised only by
+# `drv_pack_ci_is_transient_name`, so every sweep reclaims every temporary the
+# compiler writes. No name may be spliced as `<x>.<word>.` + <something>
+# (`.s.<stamp>`, `.ssa.<stamp>`, `.raw.<tag>`, `.pion_uc.<tag>`, ...) outside
+# the functions that own another naming scheme, listed with the reason.
+TMP_NAME_FN = "drv_tmp_path"
+TMP_SPLICE_OWNERS = {
+    "drv_tmp_path": "the one temporary name",
+    "drv_make_out_stage": "`.pion_ld.<pid>.<seq>` output staging dirs (own lock protocol, recognised as transient)",
+    "drv_make_ws_stage": "`.pion_ws.<pid>.<seq>` workspace staging dirs (own lock protocol, recognised as transient)",
+    "drv_cleanup_stale_ws_stages_stats": "`.reaping.<pid>.<seq>` dirs being removed (recognised as transient)",
+    "drv_close_ws_stage_at": "`.reaping.<pid>.<seq>` dirs being removed (recognised as transient)",
+    "drv_ws_run_dag_ex": "`.reaping.<pid>.<seq>` dirs being removed (recognised as transient)",
+    "drv_git_sweep_trash": "`.reaping.` dirs under the git cache trash (git cache, not a CAS bucket)",
+    "drv_stage_private_obj_move": "`.part.<seq>` inside a session's private object stage (removed with the stage)",
+    "drv_stage_private_obj_copy_verified": "`.part.<seq>` inside a session's private object stage (removed with the stage)",
+}
+TMP_BUILD_RES = [
+    (re.compile(r'"[^"\n]*\.[A-Za-z_]+\."\s*\+'), "splices a `<x>.<word>.` + ... name"),
+    (re.compile(r'\+\s*"\.[A-Za-z_]+\."'), "splices a `<x>.<word>.` + ... name"),
+]
+
+
+def check_tmp_names(files: dict) -> list:
+    """`files`: path under compiler/src/cli -> text (non-test `.pion` only).
+    12. A temporary path is built only by `drv_tmp_path`."""
+    errs = []
+    for fname, text in sorted(files.items()):
+        spans = _fn_spans(text)
+        for rx, what in TMP_BUILD_RES:
+            for m in rx.finditer(text):
+                line_start = text.rfind("\n", 0, m.start()) + 1
+                if text[line_start:m.start()].lstrip().startswith("//"):
+                    continue
+                fn = _fn_at(spans, m.start())
+                if fn in TMP_SPLICE_OWNERS:
+                    continue
+                errs.append(f"[tmp-name] compiler/src/cli/{fname}:{text.count(chr(10), 0, m.start()) + 1} (fn `{fn}`) {what}; use `{TMP_NAME_FN}`")
+    return errs
+
+
+def tmp_names_self_test() -> list:
+    good = 'fn drv_tmp_path(final_path : String, tag : String) -> String {\n  final_path + ".tmp." + tag\n}\n\nfn drv_w() -> Unit {\n  let t = drv_tmp_path(p + ".s", stamp)\n  // was p + ".tmp." + stamp\n  let k = drv_find_substr(name, ".tmp.", 0)\n}\n'
+    bad = {
+        "tmp literal": 'fn drv_w() -> Unit {\n  let t = p + ".tmp." + stamp\n}\n',
+        "asm stamp": 'fn drv_w() -> Unit {\n  let a = obj + ".s." + stamp\n}\n',
+        "ssa stamp": 'fn drv_w() -> Unit {\n  let a = dir + "/" + k + ".ssa." + tag\n}\n',
+        "uc dir": 'fn drv_w() -> Unit {\n  let d = tb + "/.pion_uc." + tag\n}\n',
+        "raw stamp": 'fn drv_w() -> Unit {\n  let r = bin + ".raw." + wasm_tag\n}\n',
+    }
+    errs = []
+    if check_tmp_names({"main.pion": good}):
+        errs.append(f"tmp names self-test: false positive: {check_tmp_names({'main.pion': good})}")
+    for label, extra in bad.items():
+        if not any("[tmp-name]" in e for e in check_tmp_names({"main.pion": good + "\n" + extra})):
+            errs.append(f"tmp names self-test: not caught: {label}")
+    return errs
+
+
 def cas_class_self_test() -> list:
     base = {
         "core/cas.pion": 'pub fn cas_portable_tag() -> String {\n  "p"\n}\n\npub fn cas_fp_is_semantic(fp : String) -> Bool {\n  fp.code_unit_at(0) == 112\n}\n\npub fn cas_tag_key(fp : String, h : String) -> String {\n  if cas_fp_is_semantic(fp) { cas_portable_tag() + h } else { h }\n}\n\npub fn cas_compute_key() -> String {\n  let fp = if compiler_fp.length() > 0 { compiler_fp } else { abi() }\n  sb.write_string(fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn cas_compute_unit_key() -> String {\n  sb.write_string(compiler_fp)\n  cas_tag_key(compiler_fp, cas_sha256_hex(sb.to_string()))\n}\n\npub fn embed_blob_obj_key() -> String {\n  cas_tag_key(fp, sha256_hex(fp + h))\n}\n',
@@ -576,6 +636,17 @@ def check_repo(repo_root: str, out_dir: str = "") -> list[str]:
         if "core/cas.pion" in src_files:
             errors.extend(check_cas_class(src_files))
 
+    # 12. Temporary names: one naming function.
+    if os.path.isdir(comp_dir):
+        cli_src = {}
+        cli_d = os.path.join(comp_dir, "cli")
+        if os.path.isdir(cli_d):
+            for fname in sorted(os.listdir(cli_d)):
+                if fname.endswith(".pion") and not fname.endswith("_test.pion"):
+                    with open(os.path.join(cli_d, fname), encoding="utf-8") as f:
+                        cli_src[fname] = f.read()
+        errors.extend(check_tmp_names(cli_src))
+
     # 7. No committed build products (`git ls-files`; skipped outside a git checkout).
     import subprocess as git_sp
     try:
@@ -731,12 +802,12 @@ def run_self_test() -> int:
             print("FAIL self-test: rejected an allowlisted artifact", file=sys.stderr)
             return 1
 
-    seam_errs = cli_seams_self_test() + cas_class_self_test()
+    seam_errs = cli_seams_self_test() + cas_class_self_test() + tmp_names_self_test()
     if seam_errs:
         for e in seam_errs:
             print("FAIL self-test: " + e, file=sys.stderr)
         return 1
-    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 10 violations)")
+    print("[PASS] check-invariants.sh --self-test (clean + 11 violation gates + cli seams: 14 violations, 7 accepted forms + cas class: 10 violations + tmp names: 5 violations)")
     return 0
 
 

@@ -481,7 +481,7 @@ case "$(basename "$A_OUT")" in "$A_KEY"*) ;; *) fail "interleave: A's staged nam
 # Same CC and link options, A alone: its published binary is a CAS hit and passes.
 A2=$(CC="$W/fakecc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS_IL" "$PIONC" test --jobs 4 --json "$WS2/pkgs/a" 2>&1) \
   || fail "interleave: A alone after the interleaved run failed: $A2"
-expect "$A2" "\\[cas\\] test=il_a HIT bin=$A_KEY" "interleave: A's published binary is reused"
+expect "$A2" "il_a HIT bin=$A_KEY" "interleave: A's published binary (and its testmeta, published per job) is reused"
 expect "$A2" '"passed":1' "interleave: A's test passes"
 expect "$A2" '"failed":0' "interleave: A's test passes"
 echo "p97 interleave: A paused in its stage, B failed + removed from a sibling stage, then A published (runs; CAS hit passes); 0 leftovers: OK"

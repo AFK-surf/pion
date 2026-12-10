@@ -6,7 +6,8 @@
 #      (never `restore_prefix`); `--locks` order/duplicates do not matter;
 #      `--slot`/`--prefix` take effect; bad tokens, a missing lockfile and a
 #      missing `--cc` fail closed.
-#   2. `cache pack-ci` (default): reaps dead `pins/`, `ssa_tmp/`, `ws_stage/`,
+#   2. `cache pack-ci` (default): adopts back every row of a lost index (same
+#      keys and sizes), reaps dead `pins/`, `ssa_tmp/`, `ws_stage/`,
 #      `inflight/`, `.pion_ld.*` / `.pion_ws.*` / `*.tmp.*` and the bare git
 #      mirrors, keeps `ssa/` / `testbin/` / `bin/`, user files and symlink
 #      targets; the next native build (`--offline`, no bare repo left) and the
@@ -24,6 +25,13 @@
 #      a unit missed for a lost sidecar reports `profile_syms_missing`;
 #      `--used-since` keeps the rows used since then (a plain and a profiled
 #      rebuild hit 100%) and drops the rest.
+#   6. A test pool killed at a FIFO-held link keeps its progress (published
+#      binaries and per-job `testmeta`), a live run's temporaries and
+#      published files survive `pack-ci --max-mb 0` and `prune` and a session
+#      that starts mid-reap keeps its temporaries (FIFO-held pack-ci), adoption
+#      goes by file ownership and format (empty `.pionsig`, `uctmp_`, re-size),
+#      ghost rows leave the index only once all their buckets were listed, and
+#      package names containing `.tmp.` / `.s.` / `.ssa.` stay artifacts.
 #
 # Usage: sh tests/e2e/cache_pack_ci_and_key/run_e2e.sh <pionc>
 set -eu
@@ -37,6 +45,10 @@ esac
 TMP_DIR="$(mktemp -d)"
 HOLDER_PID=""
 cleanup() {
+  # Release any wrapper `CC` / pack-ci still waiting on a handshake FIFO.
+  for f in "$TMP_DIR"/s6*/go "$TMP_DIR"/s6*/reap.go; do
+    [ -p "$f" ] && python3 -c 'import os, sys; os.write(os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK), b"stop\n")' "$f" 2>/dev/null || true
+  done
   if [ -n "$HOLDER_PID" ]; then
     kill "$HOLDER_PID" 2>/dev/null || true
     wait "$HOLDER_PID" 2>/dev/null || true
@@ -62,6 +74,18 @@ d = json.load(sys.stdin)
 if not eval(sys.argv[1]):
     sys.exit("assertion failed: %s\n%s" % (sys.argv[1], json.dumps(d)))
 ' "$2" || fail "$3"
+}
+
+age_all() { # age_all <dir>: every file one hour old (a restored CI cache)
+  python3 - "$1" <<'PY'
+import os, sys, time
+t = time.time() - 3600
+for d, _, fs in os.walk(sys.argv[1]):
+    for f in fs:
+        p = os.path.join(d, f)
+        if not os.path.islink(p):
+            os.utime(p, (t, t))
+PY
 }
 
 no_miss() { # no_miss <trace output> <what>
@@ -179,7 +203,8 @@ ls -d "$GIT/repos-v2/"*.git > /dev/null 2>&1 || fail "bare mirror missing"
 SSA_N="$(ls "$CAS/ssa" | wc -l | tr -d ' ')"
 TBIN_N="$(ls "$CAS/testbin" | wc -l | tr -d ' ')"
 
-# Crash leftovers / transient state.
+# Crash leftovers / transient state (real `drv_tmp_tag` shapes).
+LEG="1796000000000_0123456789ab"
 mkdir -p "$CAS/pins" "$CAS/ssa_tmp/.pion_ws.99999.7" "$CAS/ws_stage/.pion_ws.99999.8" "$CAS/.pion_ld.99999.3" "$CAS/obj/.pion_ld.99999.4" "$CAS/inflight"
 printf 'dead\n' > "$CAS/pins/99999_1_1.pin"
 : > "$CAS/pins/99999_1_1.pin.lock"
@@ -189,11 +214,18 @@ printf 'x' > "$CAS/ssa_tmp/.pion_ws.99999.7/a.ssa"
 printf 'x' > "$CAS/ws_stage/.pion_ws.99999.8/src.pion"
 printf 'x' > "$CAS/.pion_ld.99999.3/app"
 printf 'x' > "$CAS/obj/.pion_ld.99999.4/a.o"
-printf 'x' > "$CAS/obj/abc.o.tmp.99999"
-printf 'x' > "$CAS/index.tsv.tmp.99999"
+printf 'x' > "$CAS/obj/abc.o.tmp.${LEG}"
+printf 'x' > "$CAS/index.tsv.tmp.${LEG}"
 mkdir -p "$CAS/ssa/.pion_ld.99999.5"
 printf 'x' > "$CAS/ssa/.pion_ld.99999.5/w.ssa"
-printf 'x' > "$CAS/ssa/abc.ssa.tmp.99999"
+printf 'x' > "$CAS/ssa/abc.ssa.tmp.${LEG}"
+# Temporary names of compilers before every one went through `drv_tmp_path`.
+mkdir -p "$CAS/testbin/.pion_uc.${LEG}"
+printf 'x' > "$CAS/testbin/.pion_uc.${LEG}/b"
+printf 'x' > "$CAS/obj/abc.o.s.${LEG}_3"
+printf 'x' > "$CAS/testbin/abc.ssa.${LEG}"
+# A profiled Wasm32 link's temporary symbol sidecar (`<tmp>.syms`).
+printf 'x' > "$CAS/bin/wasm_${H2:=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}.wasm.tmp.${LEG}.syms"
 : > "$CAS/inflight/sf_0000000000000000000000000000000000000000000000000000000000000000.lock"
 mkdir -p "$GIT/trash/.pion_ws.99999.9/checkouts_dead"
 printf 'x' > "$GIT/trash/.pion_ws.99999.9/checkouts_dead/f"
@@ -205,15 +237,23 @@ printf 'keep\n' > "$CAS/userdir/keep.txt"
 printf 'outside\n' > "$TMP_DIR/outside/target.txt"
 ln -s "$TMP_DIR/outside/target.txt" "$CAS/obj/zz_link.o.tmp.1"
 
+# The index is lost too (a run killed before it wrote it, or a cache restored
+# without it) and every file is an hour old: pack-ci adopts every artifact back
+# under the very key and size its writer recorded.
+IDX_BEFORE="$(cut -f1,2 "$CAS/index.tsv" | sort)"
+rm -f "$CAS/index.tsv"
+age_all "$CAS"
 OUT="$("$PIONC" cache pack-ci --json)"
 echo "pack-ci (default) -> $OUT"
+[ "$(cut -f1,2 "$CAS/index.tsv" | sort)" = "$IDX_BEFORE" ] || fail "adopted index differs from the written one: $(cut -f1,2 "$CAS/index.tsv" | sort | diff - "$(printf '%s\n' "$IDX_BEFORE" > "$TMP_DIR/idx_before"; echo "$TMP_DIR/idx_before")")"
+jassert "$OUT" 'd["adopted_index_rows"] == '"$(printf '%s\n' "$IDX_BEFORE" | grep -c .)" "every row adopted back"
 jassert "$OUT" 'd["ok"] is True and d["action"] == "pack-ci"' "pack-ci ok"
 jassert "$OUT" 'd["cache_dir"] == "'"$CAS"'" and d["git_dir"].endswith("/cas/git")' "pack-ci dirs"
 jassert "$OUT" 'd["after_bytes"] < d["before_bytes"] and d["removed_files"] > 0' "pack-ci shrinks"
 jassert "$OUT" 'all(x in d["removed_dirs"] for x in ("pins","ssa_tmp","ws_stage","inflight","git/repos-v2","git/trash"))' "removed_dirs"
 jassert "$OUT" 'not any(x in d["removed_dirs"] for x in ("ssa","testbin","testmeta","bin"))' "reusable buckets kept"
 jassert "$OUT" 'd["evicted_entries"] == 0 and d["max_mb"] is None and d["kept_git_revs"] == 1 and d["pruned_git_revs"] == 0' "pack-ci counters"
-for p in pins ssa_tmp ws_stage inflight .pion_ld.99999.3 obj/.pion_ld.99999.4 obj/abc.o.tmp.99999 index.tsv.tmp.99999 ssa/.pion_ld.99999.5 ssa/abc.ssa.tmp.99999; do
+for p in pins ssa_tmp ws_stage inflight .pion_ld.99999.3 obj/.pion_ld.99999.4 obj/abc.o.tmp.${LEG} index.tsv.tmp.${LEG} ssa/.pion_ld.99999.5 ssa/abc.ssa.tmp.${LEG} "testbin/.pion_uc.${LEG}" "obj/abc.o.s.${LEG}_3" "testbin/abc.ssa.${LEG}" "bin/wasm_${H2}.wasm.tmp.${LEG}.syms"; do
   [ ! -e "$CAS/$p" ] || fail "pack-ci left $p"
 done
 [ ! -e "$GIT/trash/.pion_ws.99999.9" ] || fail "pack-ci left the stale git trash stage"
@@ -523,4 +563,268 @@ PY
 fi
 echo "[PASS] pack-ci --used-since working set"
 
-echo "[SUMMARY] cache_pack_ci_and_key: cache key + pack-ci (default, drop flags, max-mb, live pin, locks, .syms kept, used-since) passed"
+# ============================================================================
+# 6. A run killed mid-pool keeps its progress, deterministically: a wrapper `CC`
+#    stops `pionc test --jobs 1` at the third test-binary link (FIFO
+#    handshake, no `sleep`), when jobs 1 and 2 have published their object,
+#    binary and `testmeta` and job 3 holds real temporaries (its staged
+#    `testmeta` and test SSA). While that run is live, `pack-ci --max-mb 0`
+#    and `prune` (every file aged an hour, as a restored CI cache) keep its
+#    temporaries and published `testmeta`; after `kill -9` (checked: the run
+#    died of SIGKILL) job 3 left no finished file, the next `pack-ci` reclaims
+#    the temporaries, and the rerun hits the two finished jobs.
+#    Then files no index row owns: an empty `.pionsig` is adopted (never
+#    swept), a one-run `uctmp_` link is swept (never adopted), a row adopted
+#    from part of its files is re-sized when the rest appears, and a file a
+#    row already owns under another key is not adopted again.
+# ============================================================================
+# wait_fifo <fifo> <pid>: wait for a line on <fifo> against one deadline, failing
+# at once if <pid> ends first (a writer fd of our own keeps the FIFO from
+# reporting EOF meanwhile).
+wait_fifo() {
+  python3 - "$1" "$2" <<'PY'
+import os, select, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+keep = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
+pid, end = int(sys.argv[2]), time.time() + 120
+while time.time() < end:
+    if select.select([fd], [], [], 0.5)[0] and os.read(fd, 64):
+        sys.exit(0)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        sys.exit("process %d exited before the handshake" % pid)
+sys.exit("timeout")
+PY
+}
+CAS6="$TMP_DIR/cas6"
+W6="$TMP_DIR/w6"
+S6="$TMP_DIR/s6"
+mkdir -p "$CAS6" "$S6"
+for i in 1 2 3; do
+  mkdir -p "$W6/t$i/src"
+  printf '[package]\nname = "t%s"\nversion = "0.1.0"\n' "$i" > "$W6/t$i/pion.toml"
+  printf 'pub fn f() -> Int {\n  %s\n}\n' "$i" > "$W6/t$i/src/lib.pion"
+  printf 'test "t%s" {\n  debug_assert(f() == %s, "f")\n}\n' "$i" "$i" > "$W6/t$i/src/lib_test.pion"
+done
+printf '[workspace]\nmembers = ["t1", "t2", "t3"]\n' > "$W6/pion.toml"
+mkfifo "$S6/ready" "$S6/go" "$S6/reap.ready" "$S6/reap.go"
+cat > "$S6/cc" <<'CCEOF'
+#!/bin/sh
+# The third link step (an `-o`, no -c/-S/-E) reports on $T6/ready and waits on
+# $T6/go: `go` links, anything else fails; every other call runs the real compiler.
+link=1; out=""; prev=""
+for a in "$@"; do
+  case "$a" in -c|-S|-E) link=0 ;; esac
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ "$link" = 1 ] && [ -n "$out" ]; then
+  n=$(( $(cat "$T6/links" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$T6/links"
+  if [ "$n" = 3 ]; then
+    echo ready > "$T6/ready"
+    read -r go < "$T6/go"
+    [ "$go" = go ] || exit 3
+  fi
+fi
+exec "$T6_CC" "$@"
+CCEOF
+chmod +x "$S6/cc"
+# The run starts while a `pack-ci` is reaping: pack-ci pauses after its first
+# directory (test hook) and goes on once the run is held at its link with its
+# temporaries written; it re-checks under the index lock per directory, sees
+# the live session and removes none of them.
+printf 'x' > "$CAS6/leftover.tmp.1796000000000_0123456789ab"
+PION_TEST_REAP_PAUSE="$S6/reap" PION_CACHE_DIR="$CAS6" "$PIONC" cache pack-ci --json > "$TMP_DIR/r6.out" 2>&1 &
+RPID=$!
+wait_fifo "$S6/reap.ready" "$RPID" || { cat "$TMP_DIR/r6.out" >&2; fail "reap race: pack-ci did not pause"; }
+[ ! -e "$CAS6/leftover.tmp.1796000000000_0123456789ab" ] || fail "reap race: pack-ci paused before reaping the root"
+T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" > "$TMP_DIR/t6.out" 2>&1 &
+TPID=$!
+wait_fifo "$S6/ready" "$TPID" || { kill -9 "$TPID" 2>/dev/null; echo go > "$S6/reap.go"; cat "$TMP_DIR/t6.out" >&2; fail "killed run: no pause at the third link"; }
+TMPS6="$(cd "$CAS6" && ls testmeta/*.tsv.tmp.* testbin/*.ssa.tmp.* 2>/dev/null || true)"
+echo go > "$S6/reap.go"
+wait "$RPID" || fail "reap race: pack-ci failed: $(cat "$TMP_DIR/r6.out")"
+for f in $TMPS6; do
+  [ -e "$CAS6/$f" ] || fail "reap race: pack-ci removed $f of a session that started while it ran"
+done
+bins6() { ls "$CAS6/testbin" | grep -Ec '^[0-9a-f]+(\.exe)?$' || true; }
+metas6() { ls "$CAS6/testmeta" | grep -Ec '\.tsv$' || true; }
+[ "$(bins6)" = 2 ] && [ "$(metas6)" = 2 ] || fail "paused run: expected 2 published binaries and testmeta, got $(bins6) / $(metas6)"
+# Job 3's real temporaries: its staged `testmeta` and its test SSA input.
+printf '%s\n' "$TMPS6" | grep -q '^testmeta/.*\.tsv\.tmp\.' || fail "paused run: no staged testmeta ($TMPS6)"
+printf '%s\n' "$TMPS6" | grep -q '^testbin/.*\.ssa\.tmp\.' || fail "paused run: no test SSA temporary ($TMPS6)"
+age_all "$CAS6"
+OUT="$(PION_CACHE_DIR="$CAS6" "$PIONC" cache pack-ci --max-mb 0 --json)"
+PR="$(PION_CACHE_DIR="$CAS6" "$PIONC" cache prune --json)"
+for f in $TMPS6; do
+  [ -e "$CAS6/$f" ] || fail "pack-ci/prune removed $f of a live run: $OUT / $PR"
+done
+[ "$(bins6)" = 2 ] && [ "$(metas6)" = 2 ] || fail "pack-ci --max-mb 0 evicted a live run's published artifacts ($(bins6) binaries, $(metas6) testmeta): $OUT"
+kill -9 "$TPID"
+echo stop > "$S6/go"
+set +e
+wait "$TPID"
+RC6=$?
+set -e
+[ "$RC6" = 137 ] || fail "killed run: pionc exited $RC6, not by SIGKILL"
+[ "$(bins6)" = 2 ] && [ "$(metas6)" = 2 ] || fail "killed run: job 3 left a finished file ($(bins6) binaries, $(metas6) testmeta)"
+OUT="$(PION_CACHE_DIR="$CAS6" "$PIONC" cache pack-ci --json)"
+for f in $TMPS6; do
+  [ ! -e "$CAS6/$f" ] || fail "pack-ci kept $f once its run was gone"
+done
+[ "$(grep -c '^testmeta:' "$CAS6/index.tsv")" = 2 ] || fail "killed run: testmeta rows: $(grep '^testmeta:' "$CAS6/index.tsv")"
+age_all "$CAS6"
+# Same `CC` (the binaries' keys carry the linker's identity); link 3 is past.
+TR6="$(T6="$S6" T6_CC="${CC:-cc}" CC="$S6/cc" PION_CAS_TRACE=1 PION_CACHE_DIR="$CAS6" "$PIONC" test --jobs 1 --json "$W6" 2>&1)"
+printf '%s\n' "$TR6" | grep -q '"passed":3' || fail "rerun after kill: $TR6"
+[ "$(printf '%s\n' "$TR6" | grep -c '^\[cas\] testmeta=t[0-9]* HIT')" = 2 ] || fail "rerun after kill: testmeta hits: $TR6"
+[ "$(printf '%s\n' "$TR6" | grep -c '^\[cas\] test=t[0-9]* MISS')" = 1 ] || fail "rerun after kill: job 3 alone builds: $TR6"
+OUT="$(PION_CACHE_DIR="$CAS6" "$PIONC" cache pack-ci --json)"
+jassert "$OUT" 'd["adopted_index_rows"] == 0' "index matches the artifacts after the rerun"
+OUT="$(PION_CACHE_DIR="$CAS6" "$PIONC" cache prune --json)"
+jassert "$OUT" 'd["orphans_removed"] == 0' "prune keeps adopted artifacts"
+echo "killed run: 2 of 3 jobs kept (binary + testmeta), live temporaries kept (also from a pack-ci that started first), rerun hit them"
+
+
+CAS6P="$TMP_DIR/cas6p"
+mkdir -p "$CAS6P/sig" "$CAS6P/obj" "$CAS6P/testbin" "$CAS6P/bin"
+# A package stem that merely contains `.s.` names an artifact, not a temporary.
+printf 'x' > "$CAS6P/bin/my.s.lib_0123456789abcdef"
+H6="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+: > "$CAS6P/sig/p$H6.pionsig"
+printf 'x' > "$CAS6P/sig/$H6.pionsig"
+printf 'x' > "$CAS6P/testbin/uctmp_$H6"
+age_all "$CAS6P"
+OUT="$(PION_CACHE_DIR="$CAS6P" "$PIONC" cache pack-ci --json)"
+jassert "$OUT" 'd["adopted_index_rows"] == 3' "an empty .pionsig, a 1-byte one and a binary adopted, the uctmp_ link not"
+grep -q "^p$H6	0	" "$CAS6P/index.tsv" && grep -q '^nativebin:my\.s\.lib_0123456789abcdef	' "$CAS6P/index.tsv" && ! grep -q '^testbin:' "$CAS6P/index.tsv" || fail "adopted rows: $(cat "$CAS6P/index.tsv")"
+OUT="$(PION_CACHE_DIR="$CAS6P" "$PIONC" cache prune --json)"
+jassert "$OUT" 'd["orphans_removed"] == 1' "prune sweeps only the uctmp_ link"
+[ -f "$CAS6P/sig/p$H6.pionsig" ] && [ ! -e "$CAS6P/testbin/uctmp_$H6" ] || fail "empty .pionsig swept or uctmp_ link kept"
+# The rest of a partly adopted key: re-sized on the next pass, so the budget sees it.
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"o" * 2097152)' "$CAS6P/obj/$H6.o"
+OUT="$(PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$CAS6P" "$PIONC" cache prune --json)"
+[ ! -e "$CAS6P/obj/$H6.o" ] || fail "a 2 MiB file of a partly adopted key escaped a 1 MB budget: $OUT"
+# (A single-file Wasm32 binary keeps its own `nativebin:` key when its index is
+# lost: section 2 adopts the `wz` build back row for row.)
+# `pionc doctor --target` probes the C compiler in a private directory whose name
+# no sweep takes for a transient: a pack-ci that runs while a probe is held
+# (wrapper `CC`, FIFO) cannot change the result.
+HT="$(PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" doctor --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["host_target"])')"
+RT0="$(PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" doctor --json --target "$HT" | python3 -c 'import json, sys; print(json.load(sys.stdin)["targets"][0]["rt_cflags"])')"
+S6D="$TMP_DIR/s6d"
+mkdir -p "$S6D"
+mkfifo "$S6D/ready" "$S6D/go"
+cat > "$S6D/cc" <<'CCEOF'
+#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    */probe.c)
+      if [ ! -e "$T6D/held" ]; then
+        : > "$T6D/held"
+        echo ready > "$T6D/ready"
+        read -r go < "$T6D/go"
+      fi
+      ;;
+  esac
+done
+exec "$T6D_CC" "$@"
+CCEOF
+chmod +x "$S6D/cc"
+# Worst case: `TMPDIR` is the CAS root itself, so the probe directory sits right
+# where pack-ci reaps transients; its name is no transient shape.
+mkdir -p "$TMP_DIR/cas6d"
+TMPDIR="$TMP_DIR/cas6d" T6D="$S6D" T6D_CC="${CC:-cc}" CC="$S6D/cc" PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" doctor --json --target "$HT" > "$TMP_DIR/d6.out" 2>&1 &
+DPID=$!
+wait_fifo "$S6D/ready" "$DPID" || fail "doctor: no C probe held: $(cat "$TMP_DIR/d6.out")"
+[ -z "$(ls -A "$TMP_DIR/cas6d/obj" 2>/dev/null)" ] || fail "doctor probes inside the CAS: $(ls -A "$TMP_DIR/cas6d/obj")"
+PION_CACHE_DIR="$TMP_DIR/cas6d" "$PIONC" cache pack-ci --json > /dev/null
+echo go > "$S6D/go"
+wait "$DPID" || fail "doctor failed: $(cat "$TMP_DIR/d6.out")"
+RT1="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["targets"][0]["rt_cflags"])' "$TMP_DIR/d6.out")"
+[ "$RT1" = "$RT0" ] || fail "doctor probed other flags across a concurrent pack-ci: $RT0 -> $RT1"
+
+# `prune` removes a transient only once it is 10 min old (pack-ci at once).
+CAS6T="$TMP_DIR/cas6t"
+mkdir -p "$CAS6T/obj"
+printf 'x' > "$CAS6T/obj/young.o.tmp.1796000000000_0123456789ab"
+printf 'x' > "$CAS6T/obj/old.o.tmp.1796000000000_0123456789ab"
+python3 -c 'import os, sys, time; t = time.time(); os.utime(sys.argv[1], (t - 120, t - 120)); os.utime(sys.argv[2], (t - 660, t - 660))' "$CAS6T/obj/young.o.tmp.1796000000000_0123456789ab" "$CAS6T/obj/old.o.tmp.1796000000000_0123456789ab"
+PION_CACHE_DIR="$CAS6T" "$PIONC" cache prune --json > /dev/null
+[ -e "$CAS6T/obj/young.o.tmp.1796000000000_0123456789ab" ] && [ ! -e "$CAS6T/obj/old.o.tmp.1796000000000_0123456789ab" ] || fail "prune: a 2-min-old transient must stay and an 11-min-old one go: $(ls -A "$CAS6T/obj")"
+# Package names that merely contain a temporary-looking part are artifacts: their
+# binaries survive the end-of-run sweep, pack-ci and prune, rows included (one
+# real build; the other names as binaries a run left without rows).
+CAS6N="$TMP_DIR/cas6n"
+mkdir -p "$TMP_DIR/n6/report.tmp.old"
+printf '[package]\nname = "report.tmp.old"\nversion = "0.1.0"\n' > "$TMP_DIR/n6/report.tmp.old/pion.toml"
+printf 'pub fn main() -> Int {\n  0\n}\n' > "$TMP_DIR/n6/report.tmp.old/main.pion"
+PION_CACHE_DIR="$CAS6N" "$PIONC" build "$TMP_DIR/n6/report.tmp.old" > /dev/null
+for pn in a.s.b x.ssa.y p.tmp.1700000000000_0123456789ab; do
+  printf 'b' > "$CAS6N/bin/${pn}_0123456789abcdef"
+done
+age_all "$CAS6N"
+PION_CACHE_DIR="$CAS6N" "$PIONC" cache pack-ci --json > /dev/null
+PION_CACHE_DIR="$CAS6N" "$PIONC" cache prune --json > /dev/null
+for pn in report.tmp.old a.s.b x.ssa.y p.tmp.1700000000000_0123456789ab; do
+  [ "$(ls "$CAS6N/bin" | grep -cF "${pn}_")" -ge 1 ] || fail "the binary of package $pn was removed: $(ls -A "$CAS6N/bin")"
+  grep -qF "nativebin:${pn}_" "$CAS6N/index.tsv" || fail "the row of package $pn was dropped"
+done
+# Ghost rows (files long gone) leave the index once every bucket their key can
+# hold files in was listed, so they never push a real file out of the budget;
+# a row is left untouched (bytes included) while one of those buckets cannot
+# be listed.
+ghost_case() { # ghost_case <dir> <indexed: 1|0>
+  mkdir -p "$1/testbin"
+  python3 - "$1" "$2" <<'PY'
+import os, sys, time
+cas, indexed = sys.argv[1], sys.argv[2] == "1"
+real = "a" * 64 + ".o"
+rp = os.path.join(cas, "testbin", real)
+open(rp, "wb").write(b"r" * 204800)
+# The real object is the older one (a restored cache), so a 2 MiB ghost row
+# counted in the total makes LRU evict it first.
+old = time.time() - 3600
+os.utime(rp, (old, old))
+now = int(time.time() * 1000)
+rows = ["testbin:%s.o\t2097152\t%d\n" % ("b" * 64, now)]
+if indexed:
+    rows.append("testbin:%s\t204800\t%d\n" % (real, int(old * 1000)))
+open(os.path.join(cas, "index.tsv"), "w").write("".join(rows))
+PY
+  OUT="$(PION_CACHE_MAX_MB=1 PION_CACHE_DIR="$1" "$PIONC" cache prune --json)"
+  [ -f "$1/testbin/$(printf 'a%.0s' $(seq 64)).o" ] || fail "ghost row pushed a real object out (indexed=$2): $OUT"
+  ! grep -q "^testbin:bbbb" "$1/index.tsv" || fail "ghost row kept (indexed=$2): $(cat "$1/index.tsv")"
+  jassert "$OUT" 'd["after_bytes"] == 204800' "after_bytes equals the bytes on disk (indexed=$2)"
+}
+ghost_case "$TMP_DIR/cas6g1" 1
+ghost_case "$TMP_DIR/cas6g2" 0
+CAS6B="$TMP_DIR/cas6b"
+mkdir -p "$CAS6B/sig" "$CAS6B/obj"
+printf 'k' > "$CAS6B/sig/$H6.pionsig"
+printf "%s\t999\t1\n" "$H6" > "$CAS6B/index.tsv"
+chmod 000 "$CAS6B/obj"
+OUT="$(PION_CACHE_DIR="$CAS6B" "$PIONC" cache pack-ci --json)" || true
+chmod 755 "$CAS6B/obj"
+grep -q "^$H6	999	" "$CAS6B/index.tsv" || fail "a row with an unlistable bucket was rewritten: $(cat "$CAS6B/index.tsv")"
+# A bucket that lists but whose entries cannot be stat'ed (no search permission)
+# was not enumerated either: both rows stay exactly as they were.
+CAS6S="$TMP_DIR/cas6s"
+mkdir -p "$CAS6S/obj" "$CAS6S/sig"
+K6A="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+K6B="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+python3 -c 'import sys; [open(p, "wb").write(b"o" * 999) for p in sys.argv[1:3]]; open(sys.argv[3], "wb").write(b"s")' "$CAS6S/obj/$K6A.o" "$CAS6S/obj/$K6B.o" "$CAS6S/sig/$K6B.pionsig"
+printf '%s\t999\t1\n%s\t1000\t1\n' "$K6A" "$K6B" > "$CAS6S/index.tsv"
+chmod 444 "$CAS6S/obj"
+OUT="$(PION_CACHE_DIR="$CAS6S" "$PIONC" cache prune --json)"
+chmod 755 "$CAS6S/obj"
+grep -q "^$K6A	999	" "$CAS6S/index.tsv" && grep -q "^$K6B	1000	" "$CAS6S/index.tsv" || fail "rows of a bucket whose entries cannot be stat'ed changed: $(cat "$CAS6S/index.tsv") / $OUT"
+rm -f "$CAS6B/sig/$H6.pionsig"
+printf 'o' > "$CAS6B/obj/$H6.o"
+OUT="$(PION_CACHE_DIR="$CAS6B" "$PIONC" cache pack-ci --json)"
+grep -q "^$H6	1	" "$CAS6B/index.tsv" || fail "a bare key whose sig/ is empty but obj/ holds its object lost its row: $(cat "$CAS6B/index.tsv")"
+echo "[PASS] killed pools keep their progress; adoption by file ownership and format"
+
+echo "[SUMMARY] cache_pack_ci_and_key: cache key + pack-ci (default, drop flags, max-mb, live pin, locks, .syms kept, used-since, killed-run adoption) passed"

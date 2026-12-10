@@ -1163,16 +1163,22 @@ fn drv_run_doctor_targets(
     } else {
       []
     }
+    // The C probes run in a directory of this process's own under the system
+    // temporary directory, not in the shared CAS: `doctor` holds no CAS session,
+    // so a concurrent `pionc cache pack-ci` could reap a CAS staging directory
+    // mid-probe and silently change the probed flags. Its name is no transient
+    // shape (`cas_doctor_probe_dir_name`), so it is safe even when `TMPDIR` is
+    // the CAS root; it is removed with everything the probes left in it.
     let rt_flags : Array[String] = if ready && driver.length() > 0 {
-      let cache_dir = drv_resolve_cache_dir(world)
-      let _ = fs_mkdir_p(world, cache_dir + "/obj")
-      match drv_make_out_stage(world, cache_dir + "/obj") {
-        Ok(d) => {
+      let tmpd = drv_env_str(world, "TMPDIR")
+      let tmp_root = if tmpd.length() > 0 { drv_strip_trailing_slash(tmpd) } else { drv_temp_dir(world) }
+      match drv_doctor_probe_dir(tmp_root) {
+        Some(d) => {
           let fl = drv_rt_resolve_cflags(world, base, head, drv_target_cc_flags(world, base, ""), d)
-          let _ = drv_drop_out_stage(world, d)
+          let _ = drv_remove_tree_nofollow(world, d)
           fl
         }
-        Err(_) => []
+        None => []
       }
     } else {
       []
@@ -1478,4 +1484,25 @@ fn drv_cross_failure_text(world : World, qbe_target : String, project : String, 
       "`"
   }
   msg
+}
+
+///|
+/// Creates `pionc doctor`'s private probe directory under `root`
+/// (`cas_doctor_probe_dir_name`, native exclusive `mkdir`; a taken name moves
+/// on, up to 32 tries). `None` when none could be created.
+fn drv_doctor_probe_dir(root : String) -> Option[String] {
+  let pid = c_cli_getpid().to_string()
+  let mut k = 0
+  while k < 32 {
+    let cand = root + "/" + cas_doctor_probe_dir_name(pid, c_cli_next_seq().to_string())
+    let st = c_fs_mkdir_excl_status(drv_cpath(cand))
+    if st == 0 {
+      return Some(cand)
+    }
+    if st != 1 {
+      return None
+    }
+    k = k + 1
+  }
+  None
 }

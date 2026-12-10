@@ -1088,7 +1088,7 @@ fn drv_ensure_msvc_rt_obj(
     return Ok(Some(obj_path))
   }
   let stamp = drv_tmp_tag(world, obj_path)
-  let obj_tmp = obj_path + ".tmp." + stamp
+  let obj_tmp = drv_tmp_path(obj_path, stamp)
   let argv : Array[String] = [
     cc_bin,
     "-std=c11",
@@ -1194,7 +1194,7 @@ fn drv_ensure_cross_rt_lib(
     Ok(d) => d
   }
   let obj_tmp = tmp_dir + "/pion_rt.o"
-  let ar_tmp = ar_path + ".tmp." + stamp
+  let ar_tmp = drv_tmp_path(ar_path, stamp)
   let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
   let mut fi = 0
   while fi < tflags.length() {
@@ -1842,7 +1842,7 @@ fn drv_ensure_prof_rt_lib(
   }
   let obj_rt = tmp_dir + "/pion_rt_prof.o"
   let obj_prof = tmp_dir + "/pion_prof.o"
-  let ar_tmp = ar_path + ".tmp." + stamp
+  let ar_tmp = drv_tmp_path(ar_path, stamp)
   let compile_one = fn(src : String, dst : String) -> (Int, String) {
     let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
     let mut fi = 0
@@ -2500,6 +2500,9 @@ extern "C" fn c_cli_unsetenv(name : Ptr) -> Int = "pion_cli_unsetenv"
 
 extern "C" fn c_cli_cas_list_bucket_nofollow(cache_dir : Ptr, bucket : Ptr) -> Ptr = "pion_cli_cas_list_bucket_nofollow"
 
+///|
+extern "C" fn c_cli_cas_list_bucket_sizes_nofollow(cache_dir : Ptr, bucket : Ptr) -> Ptr = "pion_cli_cas_list_bucket_sizes_nofollow"
+
 extern "C" fn c_cli_cas_unlink_in_bucket_nofollow(cache_dir : Ptr, bucket : Ptr, name : Ptr) -> Int = "pion_cli_cas_unlink_in_bucket_nofollow"
 
 extern "C" fn c_cli_cas_unlink_regular_if_old(cache_dir : Ptr, bucket : Ptr, name : Ptr, now_ms : Int64, grace_ms : Int64) -> Int64 = "pion_cli_cas_unlink_regular_if_old"
@@ -2545,6 +2548,73 @@ fn drv_cas_safe_stem(name : String) -> String {
   } else {
     res
   }
+}
+
+///|
+/// One listing of `<cache_dir>/<bucket>` with every entry's size, decoded from
+/// `pion_cli_cas_list_bucket_sizes_nofollow` (`<byte_len>:<raw_name>\t<bytes>\n`,
+/// one `fstatat` per entry on the directory's own fd): `(names, sizes)`, a size
+/// `-1` for anything but a regular file (a symlink is never followed). `None`
+/// when the bucket could not be enumerated: it exists but is not a real
+/// directory, or cannot be opened or read. A bucket that does not exist is
+/// enumerated and empty.
+fn drv_cas_list_bucket_sizes_nofollow(cache_dir : String, bucket : String) -> Option[(Array[String], Array[Int64])] {
+  let names : Array[String] = []
+  let sizes : Array[Int64] = []
+  let bk = drv_lstat_kind(cache_dir + "/" + bucket)
+  if bk == 0 {
+    return Some((names, sizes))
+  }
+  if bk != 2 {
+    return None
+  }
+  let c = cache_dir
+  let b = bucket
+  let ptr = c_cli_cas_list_bucket_sizes_nofollow(drv_cpath(c), drv_cpath(b))
+  if ptr_is_null(ptr) {
+    return None
+  }
+  let txt = cstr_to_str(ptr)
+  ptr_free(ptr)
+  let n = txt.length()
+  let mut i = 0
+  while i < n {
+    let mut len = 0
+    let mut has_dig = false
+    while i < n && str_code_at(txt, i) >= 48 && str_code_at(txt, i) <= 57 && len <= 100000000 {
+      has_dig = true
+      len = len * 10 + (str_code_at(txt, i) - 48)
+      i = i + 1
+    }
+    if !has_dig || i >= n || str_code_at(txt, i) != 58 {
+      break
+    }
+    i = i + 1
+    if len > n - i {
+      break
+    }
+    let name = slice_str(txt, i, i + len)
+    i = i + len
+    if i >= n || str_code_at(txt, i) != 9 {
+      break
+    }
+    i = i + 1
+    let neg = i < n && str_code_at(txt, i) == 45
+    if neg {
+      i = i + 1
+    }
+    let mut sz = 0L
+    while i < n && str_code_at(txt, i) >= 48 && str_code_at(txt, i) <= 57 {
+      sz = sz * 10L + (str_code_at(txt, i) - 48).to_int64()
+      i = i + 1
+    }
+    if i < n && str_code_at(txt, i) == 10 {
+      i = i + 1
+    }
+    names.push(name)
+    sizes.push(if neg { -1L } else { sz })
+  }
+  Some((names, sizes))
 }
 
 ///|
@@ -2617,73 +2687,12 @@ fn drv_list_dir_checked_nofollow(_world : World, dir : String) -> Option[Array[S
 }
 
 ///|
-/// Single source of truth mapping a safe CAS index key `ek` to all on-disk
-/// `(bucket, filename)` pairs it owns. Shared by disk-byte accounting/healing
-/// (`drv_cas_key_disk_bytes`), eviction removal (`drv_cas_remove_entry`), and
-/// orphan live-set marking (`drv_cas_mark_live_entry`).
+/// The `(bucket, filename)` pairs CAS index key `ek` owns (`cas_key_files`, the
+/// single source of truth shared with adoption's inverse `cas_adoptable_key`):
+/// disk-byte accounting (`drv_cas_key_disk_bytes`), eviction removal
+/// (`drv_cas_remove_entry`) and orphan live-set marking (`drv_cas_mark_live_entry`).
 fn drv_cas_key_files(ek : String) -> Array[(String, String)] {
-  let out : Array[(String, String)] = []
-  if !cas_is_safe_key(ek) {
-    return out
-  }
-  if drv_starts_with(ek, "nativebin:") {
-    let bname = slice_str(ek, 10, ek.length())
-    out.push(("bin", bname))
-    out.push(("bin", bname + ".syms"))
-    return out
-  }
-  if drv_starts_with(ek, "testbin:") {
-    out.push(("testbin", slice_str(ek, 8, ek.length())))
-    return out
-  }
-  if drv_starts_with(ek, "testmeta:") {
-    out.push(("testmeta", slice_str(ek, 9, ek.length())))
-    return out
-  }
-  if drv_starts_with(ek, "wasmbin:") {
-    let wname = "wasm_" + slice_str(ek, 8, ek.length()) + ".wasm"
-    out.push(("bin", wname))
-    out.push(("bin", wname + ".syms"))
-    return out
-  }
-  if drv_starts_with(ek, "usig:") {
-    let uname = slice_str(ek, 5, ek.length())
-    out.push(("usig", uname + ".sig"))
-    out.push(("usig", uname + ".stub"))
-    out.push(("usig", uname + ".sigh"))
-    out.push(("usig", uname + ".fsig"))
-    out.push(("usig", uname + ".fsigh"))
-    return out
-  }
-  if drv_starts_with(ek, "fsum:") {
-    out.push(("usig", slice_str(ek, 5, ek.length()) + ".fsum"))
-    return out
-  }
-  if drv_starts_with(ek, "benchbin:") {
-    let bname = slice_str(ek, 9, ek.length())
-    out.push(("benchbin", bname))
-    out.push(("benchbin", bname + ".syms"))
-    out.push(("benchbin", bname + ".root.syms"))
-    return out
-  }
-  out.push(("sig", ek + ".pionsig"))
-  out.push(("sig", ek + ".pionstub"))
-  out.push(("ssa", ek + ".ssa"))
-  out.push(("ssa", ek + ".syms"))
-  out.push(("obj", ek + ".o"))
-  out.push(("obj", ek + ".d"))
-  out.push(("obj", ek + ".a"))
-  out.push(("obj", ek + ".res"))
-  out.push(("obj", ek + ".deps"))
-  out.push(("obj", ek + ".objs"))
-  out.push(("obj", ek + ".osha"))
-  out.push(("obj", ek + ".cmeta"))
-  out.push(("obj", ek + ".emb"))
-  out.push(("rt", ek + ".a"))
-  out.push(("bin", ek))
-  out.push(("bin", "wasm_" + ek + ".wasm"))
-  out.push(("bin", "wasm_" + ek + ".wasm.syms"))
-  out
+  cas_key_files(ek)
 }
 
 ///|
@@ -3947,6 +3956,16 @@ fn drv_lstat_kind(path : String) -> Int {
 }
 
 ///|
+/// The one temporary name of `final_path`: `<final_path>.tmp.<tag>` (a staging
+/// file renamed into place, or a scratch file or directory beside it). Every
+/// temporary path the compiler writes is built here, and every sweep recognises
+/// them by `drv_pack_ci_is_transient_name` (`check-invariants.sh` §12), so a
+/// run killed at any point leaves nothing the sweeps cannot reclaim.
+fn drv_tmp_path(final_path : String, tag : String) -> String {
+  final_path + ".tmp." + tag
+}
+
+///|
 /// Builds a process-unique temporary suffix so concurrent `pionc` processes
 /// running in the same millisecond never collide on shared CAS `.tmp.*` files.
 fn drv_tmp_tag(world : World, salt : String) -> String {
@@ -4824,7 +4843,7 @@ fn drv_write_unit_manifest(
   let csum = sha256_hex("objs-v2|" + unit_key + "|" + body)
   let full = "objs-v2\t" + unit_key + "\t" + csum + "\n" + body
   let man = drv_unit_manifest_path(cache_dir, unit_key)
-  let man_tmp = man + ".tmp." + drv_tmp_tag(world, man + "|" + c_cli_next_seq().to_string())
+  let man_tmp = drv_tmp_path(man, drv_tmp_tag(world, man + "|" + c_cli_next_seq().to_string()))
   match fs_write(world, man_tmp, full) {
     Err(_) => {
       let _ = fs_remove(world, man_tmp)
@@ -5019,7 +5038,7 @@ fn drv_stage_unit_chunks(
       !bad_chunks.contains(key) &&
       drv_verify_cached_chunk_obj(world, cache_dir, key, sha_memo, osha_updated_keys)
     if !reusable {
-      let basename = key + ".o.ssa.tmp." + tag + "_" + c.to_string()
+      let basename = drv_tmp_path(key + ".o.ssa", tag + "_" + c.to_string())
       let sp = if stage_dir.length() == 0 {
         cache_dir + "/ssa/" + basename
       } else {
@@ -5435,7 +5454,7 @@ fn drv_is_nonempty_regular_file(world : World, path : String) -> Bool {
 /// Writes `content` to the user-named `path` atomically (temp + rename); false
 /// when it could not be replaced, even if an older `path` exists.
 fn drv_write_text_atomic(world : World, path : String, content : String) -> Bool {
-  let tmp = path + ".tmp." + drv_tmp_tag(world, path + "|" + c_cli_next_seq().to_string())
+  let tmp = drv_tmp_path(path, drv_tmp_tag(world, path + "|" + c_cli_next_seq().to_string()))
   match fs_write(world, tmp, content) {
     Err(_) => {
       let _ = fs_remove(world, tmp)
@@ -5474,7 +5493,7 @@ fn drv_publish_cas_text_tmp(
 /// `drv_publish_cas_text_tmp`): losing the publish race to an identical file
 /// (including legitimate 0-byte `.pionsig` / `.pionstub`) succeeds.
 fn drv_write_cas_text_atomic(world : World, path : String, content : String) -> Bool {
-  let tmp = path + ".tmp." + drv_tmp_tag(world, path)
+  let tmp = drv_tmp_path(path, drv_tmp_tag(world, path))
   match fs_write(world, tmp, content) {
     Err(_) => {
       let _ = fs_remove(world, tmp)
@@ -6807,11 +6826,10 @@ fn drv_cas_is_sweepable_orphan_name(bucket : String, name : String) -> Bool {
   if name.length() == 0 || name == "." || name == ".." {
     return false
   }
+  // A temporary is never an artifact (the one recogniser of temporary names).
   if drv_starts_with(name, ".") ||
     drv_ends_with(name, ".lock") ||
-    name.contains(".tmp.") ||
-    name.contains(".s.") ||
-    name.contains(".ssa.") {
+    drv_pack_ci_is_transient_name(name) {
     return false
   }
   if bucket == "sig" {
@@ -6886,7 +6904,8 @@ struct DrvCasSweepStats {
 ///   active temp files (`.tmp.*`, `.s.*`, `.ssa.*`), lock files, symlinks, or dirs.
 /// - Phase 2 (regular files): ONLY when candidates exist, acquires `index.tsv.lock`
 ///   in bounded 64-entry batches, freshly re-reads `index.tsv` and active peer pins
-///   on every batch, and deletes only still-unindexed, still-unpinned, still-old
+///   on every batch, adopts still-unindexed non-empty artifacts a key owns (at any
+///   age) and deletes only the other still-unindexed, still-unpinned, still-old
 ///   regular files via handle/dirfd-bound unlink.
 fn drv_cas_sweep_orphans(
   world : World,
@@ -6922,17 +6941,7 @@ fn drv_cas_sweep_orphans(
     drv_cas_mark_live_entry(live, protected[i])
     i = i + 1
   }
-  let buckets : Array[String] = [
-    "sig",
-    "ssa",
-    "obj",
-    "bin",
-    "testbin",
-    "testmeta",
-    "usig",
-    "rt",
-    "benchbin",
-  ]
+  let buckets = drv_cas_artifact_buckets()
   let cand_file_buckets : Array[String] = []
   let cand_file_names : Array[String] = []
   let cand_file_mtimes : Array[Int64] = []
@@ -6949,7 +6958,13 @@ fn drv_cas_sweep_orphans(
         let fp = bdir + "/" + name
         if drv_lstat_kind(fp) == 1 {
           let mt = fs_mtime_ms(world, fp)
-          if mt > 0L && now_ms - mt >= grace_ms {
+          // An adoptable artifact is a candidate at any age (it is adopted, never
+          // unlinked); anything else only once older than `grace_ms`.
+          let adoptable = match drv_cas_adoption_key(bucket, name) {
+            Some(_) => true
+            None => false
+          }
+          if adoptable || (mt > 0L && now_ms - mt >= grace_ms) {
             cand_file_buckets.push(bucket)
             cand_file_names.push(name)
             cand_file_mtimes.push(mt)
@@ -6964,9 +6979,8 @@ fn drv_cas_sweep_orphans(
   let mut removed_bytes = 0L
   // Phase 2: re-verify regular-file orphan candidates under `index.tsv.lock` in
   // batches of 64, freshly reading `index.tsv` and active peer pins on every batch.
-  // On automatic post-run sweeps (`min_interval_ms > 0`), valid non-empty external
-  // cross-toolchain artifacts in `obj/` (`cstub_<64hex>.o`, `cstub_dep_<64hex>.deps`,
-  // `rc_<64hex>.res`) restored without `index.tsv` (e.g. CI `actions/cache`) are
+  // Finished artifacts a key owns (`drv_cas_adoption_key`: published by
+  // an interrupted run, or restored without their row by CI `actions/cache`) are
   // adopted into `index.tsv` for normal LRU accounting rather than deleted.
   let index_path = cache_dir + "/index.tsv"
   let mut fi = 0
@@ -7012,35 +7026,37 @@ fn drv_cas_sweep_orphans(
       if !idx_live.contains(rel) && !peer_live.contains(rel) {
         let mut adopted = false
         let mut skip_unlink = false
-        if min_interval_ms > 0L {
-          match cas_adoptable_external_obj_key(b, n) {
-            Some(adopt_key) => {
-              let c_dir = cache_dir
-              let c_b = b
-              let c_n = n
-              let sz = c_cli_cas_file_size_nofollow(
-                drv_cpath(c_dir),
-                drv_cpath(c_b),
-                drv_cpath(c_n),
-              )
-              if sz > 0L {
-                let mt = cand_file_mtimes[j]
-                let ts = if mt > 0L && mt <= eff_now { mt } else { eff_now }
-                fresh_entries.push(CasEntry::{
-                  key: adopt_key,
-                  bytes: sz,
-                  last_access_ms: ts,
-                })
-                drv_cas_mark_live_entry(idx_live, adopt_key)
-                adopted = true
-                adopted_any = true
-              } else if sz < 0L {
-                // Missing or replaced with a symlink/non-regular file: never follow or unlink.
-                skip_unlink = true
-              }
+        // Adoption and deletion are one decision per file under the same lock:
+        // a finished artifact with a valid key (non-empty, or empty in a format
+        // that may be: `cas_artifact_may_be_empty`) is adopted, never unlinked
+        // (the other files of its key then count as indexed in this batch).
+        match drv_cas_adoption_key(b, n) {
+          Some(adopt_key) => {
+            let c_dir = cache_dir
+            let c_b = b
+            let c_n = n
+            let sz = c_cli_cas_file_size_nofollow(
+              drv_cpath(c_dir),
+              drv_cpath(c_b),
+              drv_cpath(c_n),
+            )
+            if sz > 0L || (sz == 0L && cas_artifact_may_be_empty(b, n)) {
+              let mt = cand_file_mtimes[j]
+              let ts = if mt > 0L && mt <= eff_now { mt } else { eff_now }
+              fresh_entries.push(CasEntry::{
+                key: adopt_key,
+                bytes: drv_cas_key_disk_bytes(world, cache_dir, adopt_key),
+                last_access_ms: ts,
+              })
+              drv_cas_mark_live_entry(idx_live, adopt_key)
+              adopted = true
+              adopted_any = true
+            } else if sz < 0L {
+              // Missing or replaced with a symlink/non-regular file: never follow or unlink.
+              skip_unlink = true
             }
-            None => ()
           }
+          None => ()
         }
         if !adopted && !skip_unlink {
           let c_dir = cache_dir
@@ -7069,6 +7085,19 @@ fn drv_cas_sweep_orphans(
     c_fs_unlock(lk)
     fi = end
   }
+  // Phase 3: transient leftovers of killed runs (`drv_pack_ci_is_transient_name`)
+  // in the CAS root and every bucket, the path `pionc cache pack-ci` and `prune`
+  // share (`drv_cas_reap_transients`): only while no other CAS session is live,
+  // re-checked under `index.tsv.lock` per directory, and here (end-of-run sweep
+  // and `pionc cache prune` alike) once older than `drv_cas_transient_grace_ms`.
+  // Phase 2 never touches a transient name.
+  let dirs : Array[String] = [""]
+  for b in drv_cas_artifact_buckets() {
+    dirs.push(b)
+  }
+  let (f3, b3) = drv_cas_reap_transients(world, cache_dir, dirs, now_ms, drv_cas_transient_grace_ms())
+  removed_files = removed_files + f3
+  removed_bytes = removed_bytes + b3
   DrvCasSweepStats::{
     removed_files: removed_files,
     removed_bytes: removed_bytes,
@@ -7076,53 +7105,171 @@ fn drv_cas_sweep_orphans(
 }
 
 ///|
-/// Adopts unindexed, non-empty regular cross-toolchain external artifacts in `obj/`
-/// (`cstub_<64hex>.o`, `cstub_dep_<64hex>.deps`, `rc_<64hex>.res`) into `entries`
-/// under `index.tsv.lock` before LRU eviction in `pionc cache prune`.
-fn drv_cas_adopt_external_obj_entries(
+/// The index key owning the finished artifact `<bucket>/<name>` when it may be
+/// adopted into `index.tsv`: only a name the orphan sweeper recognises as a
+/// finished artifact (`drv_cas_is_sweepable_orphan_name`, which knows both key
+/// shapes, `<64 hex>` and `p<64 hex>`, through `drv_is_cas_hex_key`) whose key
+/// (`cas_adoptable_key`) owns that very file (`drv_cas_key_files`), so adoption,
+/// sweeping and the key-to-files map can never disagree.
+fn drv_cas_adoption_key(bucket : String, name : String) -> Option[String] {
+  if !drv_cas_is_sweepable_orphan_name(bucket, name) {
+    return None
+  }
+  match cas_adoptable_key(bucket, name) {
+    Some(k) => {
+      for f in drv_cas_key_files(k) {
+        let (fb, fname) = f
+        if fb == bucket && fname == name {
+          return Some(k)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+/// The CAS buckets holding indexed artifacts (orphan sweep, adoption).
+fn drv_cas_artifact_buckets() -> Array[String] {
+  ["sig", "ssa", "obj", "bin", "testbin", "testmeta", "usig", "rt", "benchbin"]
+}
+
+///|
+/// Reconciles `index.tsv` with the bucket directories (caller holds
+/// `index.tsv.lock`): the directory is the truth and the index its cache.
+/// Ownership is decided per file, as in the orphan sweeper's live set (the
+/// rows' `drv_cas_key_files`), by looking up the few keys that can own it
+/// (`cas_file_owner_keys`) in the index: a file some row owns adds its size to
+/// that row, and a row whose files add up to another size is re-sized (a key
+/// adopted from part of its files whose publisher was killed before it wrote
+/// its row with the rest), or dropped when it holds no file (a ghost row that
+/// would only inflate the LRU total), both only once every bucket the key can
+/// hold files in was enumerated. A finished regular artifact no row owns is adopted
+/// as an ordinary LRU entry under the key `drv_cas_adoption_key` gives it
+/// (`last_access_ms` = its newest mtime, clamped to `now_ms`) instead of being
+/// left an orphan: a run killed before it wrote the index, or a CI cache
+/// restored without its rows. A 0-byte file is adopted only in a format that
+/// may be empty (`cas_artifact_may_be_empty`). Every artifact is published by
+/// writing a temporary name and renaming it, so a file with an artifact name is
+/// complete. Returns the number of rows added.
+fn drv_cas_adopt_unindexed_entries(
   world : World,
   cache_dir : String,
   entries : Array[CasEntry],
   now_ms : Int64,
-) -> Bool {
-  let seen : Map[String, Bool] = Map([])
-  let mut i = 0
-  while i < entries.length() {
-    seen.set(entries[i].key, true)
-    i = i + 1
+) -> Int {
+  let row_of : Map[String, Int] = Map([])
+  let mut ei = 0
+  while ei < entries.length() {
+    if !row_of.contains(entries[ei].key) {
+      row_of.set(entries[ei].key, ei)
+    }
+    ei = ei + 1
   }
-  let names = drv_cas_list_bucket_nofollow(cache_dir, "obj")
-  let mut adopted_any = false
-  let mut ni = 0
-  while ni < names.length() {
-    let name = names[ni]
-    match cas_adoptable_external_obj_key("obj", name) {
-      Some(adopt_key) =>
-        if !seen.contains(adopt_key) {
-          let c_dir = cache_dir
-          let c_n = name
-          let sz = c_cli_cas_file_size_nofollow(
-            drv_cpath(c_dir),
-            drv_cpath("obj"),
-            drv_cpath(c_n),
-          )
-          if sz > 0L {
-            let mt = fs_mtime_ms(world, cache_dir + "/obj/" + name)
-            let ts = if mt > 0L && mt <= now_ms { mt } else { now_ms }
-            entries.push(CasEntry::{
-              key: adopt_key,
-              bytes: sz,
-              last_access_ms: ts,
-            })
-            seen.set(adopt_key, true)
-            adopted_any = true
+  // One listing pass with sizes (one `fstatat` per entry on the bucket's fd):
+  // every file's size goes to its owning row or to the new key adopting it.
+  let disk : Array[Int64] = []
+  ei = 0
+  while ei < entries.length() {
+    disk.push(-1L)
+    ei = ei + 1
+  }
+  let new_keys : Array[String] = []
+  let new_bytes : Map[String, Int64] = Map([])
+  let new_mtime : Map[String, Int64] = Map([])
+  let enumerated : Map[String, Bool] = Map([])
+  for bucket in drv_cas_artifact_buckets() {
+    let (names, name_sizes) = match drv_cas_list_bucket_sizes_nofollow(cache_dir, bucket) {
+      Some(v) => {
+        enumerated.set(bucket, true)
+        v
+      }
+      None => ([], [])
+    }
+    let mut ni = 0
+    while ni < names.length() {
+      let name = names[ni]
+      let sz = name_sizes[ni]
+      ni = ni + 1
+      let mut owner_row = -1
+      for ok in cas_file_owner_keys(bucket, name) {
+        if owner_row < 0 {
+          match row_of.get(ok) {
+            Some(r) => owner_row = r
+            None => ()
           }
         }
-      None => ()
+      }
+      match (if owner_row >= 0 { Some(owner_row) } else { None }) {
+        Some(oi) =>
+          if sz >= 0L {
+            disk[oi] = (if disk[oi] < 0L { 0L } else { disk[oi] }) + sz
+          }
+        None =>
+          match drv_cas_adoption_key(bucket, name) {
+            Some(key) =>
+              if sz > 0L || (sz == 0L && cas_artifact_may_be_empty(bucket, name)) {
+                let mt = fs_mtime_ms(world, cache_dir + "/" + bucket + "/" + name)
+                match new_bytes.get(key) {
+                  Some(prev) => new_bytes.set(key, prev + sz)
+                  None => {
+                    new_keys.push(key)
+                    new_bytes.set(key, sz)
+                  }
+                }
+                let prev_mt = match new_mtime.get(key) {
+                  Some(v) => v
+                  None => 0L
+                }
+                if mt > prev_mt {
+                  new_mtime.set(key, mt)
+                }
+              }
+            None => ()
+          }
+      }
     }
-    ni = ni + 1
   }
-  adopted_any
+  // A row is re-sized, or dropped when it holds no file at all, only once every
+  // bucket its key can hold files in was enumerated (`cas_key_buckets`): a
+  // bucket that could not be listed leaves the row exactly as it was.
+  let kept_rows : Array[CasEntry] = []
+  ei = 0
+  while ei < entries.length() {
+    let e = entries[ei]
+    let mut all_listed = true
+    for b in cas_key_buckets(e.key) {
+      if !enumerated.contains(b) {
+        all_listed = false
+      }
+    }
+    if !all_listed || row_of.get(e.key) != Some(ei) {
+      kept_rows.push(e)
+    } else if disk[ei] >= 0L {
+      kept_rows.push(if disk[ei] != e.bytes { CasEntry::{ ..e, bytes: disk[ei] } } else { e })
+    }
+    ei = ei + 1
+  }
+  entries.clear()
+  for e in kept_rows {
+    entries.push(e)
+  }
+  for key in new_keys {
+    let mt = match new_mtime.get(key) {
+      Some(v) => v
+      None => 0L
+    }
+    entries.push(CasEntry::{
+      key,
+      bytes: match new_bytes.get(key) {
+        Some(v) => v
+        None => 0L
+      },
+      last_access_ms: if mt > 0L && mt <= now_ms { mt } else { now_ms },
+    })
+  }
+  new_keys.length()
 }
 
 ///|
@@ -12008,7 +12155,7 @@ fn drv_git_checkout_into_tmp(
   paths : Array[String],
 ) -> Result[String, String] {
   let _ = fs_mkdir_p(world, parent_dir)
-  let tmp = co + ".tmp." + drv_tmp_tag(world, co)
+  let tmp = drv_tmp_path(co, drv_tmp_tag(world, co))
   if !fs_mkdir_p(world, tmp) {
     return Err("failed to create temporary checkout directory " + tmp)
   }
@@ -17279,7 +17426,7 @@ fn drv_compile_pkg_rc_sources(
         )
       }
       let stamp = drv_tmp_tag(world, res_path + ":" + ri.to_string())
-      let res_tmp = res_path + ".tmp." + stamp + "_" + ri.to_string()
+      let res_tmp = drv_tmp_path(res_path, stamp + "_" + ri.to_string())
       let argv : Array[String] = if is_msvc {
         [rc_bin, "-I", rc_dir, "-fo", res_tmp, rc_path]
       } else {
@@ -19742,7 +19889,7 @@ fn drv_compile_ssa_to_obj(
   sha_memo~ : Option[Map[String, String]] = None,
   priv_objs_out~ : Option[Map[String, String]] = None,
 ) -> Result[Unit, String] {
-  let obj_tmp = obj_path + ".tmp." + stamp
+  let obj_tmp = drv_tmp_path(obj_path, stamp)
   let qbe_seh = drv_win_seh(world, qbe_target)
   if direct_obj {
     let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, false)
@@ -19761,7 +19908,7 @@ fn drv_compile_ssa_to_obj(
       Err(e) => Err(e)
     }
   } else {
-    let asm_path = obj_path + ".s." + stamp
+    let asm_path = drv_tmp_path(obj_path + ".s", stamp)
     let qbe_arch = drv_target_qbe_arch(qbe_target)
     let (rc_qbe, qdetail) = drv_exec_tool(world, drv_qbe_text_argv(qbe_bin, qbe_arch, qbe_seh, asm_path, ssa_path), quiet)
     if rc_qbe != 0 {
@@ -19872,7 +20019,7 @@ fn drv_append_apple_ld_objs_or_filelist(
       i = i + 1
     }
     if can_fl {
-      let fl_path = out_base + ".objs.tmp." + drv_tmp_tag(world, out_base + "|" + c_cli_next_seq().to_string()) + ".filelist"
+      let fl_path = drv_tmp_path(out_base + ".objs", drv_tmp_tag(world, out_base + "|" + c_cli_next_seq().to_string()) + ".filelist")
       match fs_write(world, fl_path, sb.to_string()) {
         Ok(_) => {
           argv.push("-filelist")
@@ -19965,7 +20112,7 @@ fn drv_append_objs_or_rsp(
 ) -> String {
   let max_chars = if c_cli_is_windows() != 0 { 16000 } else { 131072 }
   if obj_paths.length() > 1 && drv_obj_paths_argv_chars(obj_paths) > max_chars {
-    let rsp_path = rsp_base + ".objs.tmp." + drv_tmp_tag(world, rsp_base + "|" + c_cli_next_seq().to_string()) + ".rsp"
+    let rsp_path = drv_tmp_path(rsp_base + ".objs", drv_tmp_tag(world, rsp_base + "|" + c_cli_next_seq().to_string()) + ".rsp")
     if drv_write_obj_rsp_file(world, rsp_path, obj_paths) {
       argv.push("@" + rsp_path)
       return rsp_path
@@ -20665,7 +20812,7 @@ fn drv_cli_link_id_obj(
   }
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let stamp = drv_tmp_tag(world, obj_path)
-  let ssa_tmp = obj_path + ".ssa." + stamp
+  let ssa_tmp = drv_tmp_path(obj_path + ".ssa", stamp)
   let ssa = "export data $pion_cli_link_id = align 1 { b \"" + id + "\", b 0 }\n"
   if !drv_write_text_atomic(world, ssa_tmp, ssa) {
     return Err("failed to write pion_cli_link_id ssa: " + ssa_tmp)
@@ -22638,7 +22785,7 @@ fn drv_temp_ssa_path(
   if ssa_stage_dir.length() > 0 {
     ssa_stage_dir + "/" + key + "_" + idx.to_string() + ".ssa"
   } else {
-    cache_dir + "/ssa/" + key + ".ssa.tmp." + tag + "_" + idx.to_string()
+    drv_tmp_path(cache_dir + "/ssa/" + key + ".ssa", tag + "_" + idx.to_string())
   }
 }
 
@@ -25582,8 +25729,8 @@ fn drv_compile_missed_asm_pool(
     let mi = lpt_order[oi]
     let u_ssa = miss_ssa_paths[mi]
     let u_obj = miss_obj_paths[mi]
-    let u_asm = u_obj + ".s." + stamp_base + "_" + mi.to_string()
-    let u_tmp = u_obj + ".tmp." + stamp_base + "_" + mi.to_string()
+    let u_asm = drv_tmp_path(u_obj + ".s", stamp_base + "_" + mi.to_string())
+    let u_tmp = drv_tmp_path(u_obj, stamp_base + "_" + mi.to_string())
     all_tmps.push(u_tmp)
     all_objs.push(u_obj)
     let payload = drv_ws_spec_escape(u_ssa) +
@@ -25755,7 +25902,7 @@ fn drv_compile_missed(
       let mut mi = 0
       while mi < n_miss {
         let u_obj = miss_obj_paths[mi]
-        let u_tmp = u_obj + ".tmp." + stamp_base + "_" + mi.to_string()
+        let u_tmp = drv_tmp_path(u_obj, stamp_base + "_" + mi.to_string())
         tmps.push(u_tmp)
         objs.push(u_obj)
         mi = mi + 1
@@ -25832,7 +25979,7 @@ fn drv_compile_missed(
         }
         let u_ssa = miss_ssa_paths[idx]
         let u_obj = miss_obj_paths[idx]
-        let u_tmp = u_obj + ".tmp." + stamp_base + "_" + idx.to_string()
+        let u_tmp = drv_tmp_path(u_obj, stamp_base + "_" + idx.to_string())
         bucket_ssas[best].push(u_ssa)
         bucket_tmps[best].push(u_tmp)
         bucket_loads[best] = bucket_loads[best] + ssa_sizes[idx]
@@ -27504,10 +27651,10 @@ fn drv_build_wasm_targets_ex(
         emit_ssas = []
         all_ssa = ""
         let wasm_tag = drv_tmp_tag(world, cached_wasm)
-        let tmp_bin = cached_wasm + ".tmp." + wasm_tag
+        let tmp_bin = drv_tmp_path(cached_wasm, wasm_tag)
         if wopt_bin != "" {
           let wasm_uses_simd = wasm_module_uses_simd(wasm_bytes)
-          let tmp_raw = cached_wasm + ".raw." + wasm_tag
+          let tmp_raw = drv_tmp_path(cached_wasm + ".raw", wasm_tag)
           match fs_write_bytes(world, tmp_raw, wasm_bytes) {
             Err(e) => {
               let _ = fs_remove(world, tmp_raw)
@@ -29622,7 +29769,7 @@ fn drv_build_targets_with_pin(
           drv_ensure_parent_dir(world, emit_asm_path)
           let mut si = 0
           while si < built.ssa_paths.length() {
-            let tmp_s = emit_asm_path + ".tmp." + asm_tag + "." + si.to_string()
+            let tmp_s = drv_tmp_path(emit_asm_path, asm_tag + "." + si.to_string())
             let rc_qbe = proc_exec(
               world,
               drv_qbe_text_argv(qbe_bin, qbe_arch, qbe_seh, tmp_s, built.ssa_paths[si]),
@@ -31768,7 +31915,7 @@ fn drv_build_targets_with_pin(
       drv_open_temp_ssa_stage(world, cache_dir)
     }
     let ssa_tmp = if keep_single_ssa || single_ssa_stage.dir.length() == 0 {
-      ssa_path + ".tmp." + stamp
+      drv_tmp_path(ssa_path, stamp)
     } else {
       single_ssa_stage.dir + "/" + key + ".ssa"
     }
@@ -31825,7 +31972,7 @@ fn drv_build_targets_with_pin(
     }
 
     let single_qbe_started = drv_diag_now(world, diag)
-    let obj_tmp = obj_path + ".tmp." + stamp
+    let obj_tmp = drv_tmp_path(obj_path, stamp)
     let mut published_obj = false
     if direct_obj {
       let argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, false)
@@ -31849,7 +31996,7 @@ fn drv_build_targets_with_pin(
         obj_path,
       )
     } else {
-      let asm_path = cache_dir + "/obj/" + key + ".s." + stamp
+      let asm_path = drv_tmp_path(cache_dir + "/obj/" + key + ".s", stamp)
       let rc_qbe = proc_exec(
         world,
         drv_qbe_text_argv(qbe_bin, qbe_arch, qbe_seh, asm_path, ssa_tmp),
@@ -33850,6 +33997,9 @@ fn drv_exec_test_jobs(
   let dedup_jobs : Array[Int] = []
   let dedup_dirs : Array[String] = []
   let pending_meta_keys : Array[String] = []
+  // `testmeta` staged before the pool, renamed into place by the worker that
+  // finishes the job (published per job, not at the end of the pool).
+  let meta_stages : Array[String] = []
   let pending_meta_bkeys : Array[String] = []
   let pending_meta_job_idx : Array[Int] = []
   // rcs[gi]: -1 = pending, 0 = passed, 1 = failed (isolated), -2 = batch failed (needs isolated rerun).
@@ -33959,7 +34109,7 @@ fn drv_exec_test_jobs(
     let obj_path = tb_dir + "/" + okey + ".o"
     let bkey_file = drv_linked_exe_path(qbe_target, bkey)
     let bin_path = if job_dedup {
-      let dd = tb_dir + "/.pion_uc." + tmp_uc_tag
+      let dd = tb_dir + "/" + drv_tmp_path(".pion_uc", tmp_uc_tag)
       let _ = fs_mkdir_p(world, dd)
       dedup_dirs.push(dd)
       drv_linked_exe_path(qbe_target, dd + "/" + bkey)
@@ -33984,6 +34134,17 @@ fn drv_exec_test_jobs(
       if trace_cas {
         io_eprintln(world, "[cas] test=" + job.label + " HIT bin=" + drv_prefix16(bkey))
       }
+      // The binary's own object is part of this run's working set too: pinned,
+      // so the post-run pass keeps (or re-adds) its index row.
+      if !use_priv_tb && drv_is_nonempty_regular_file(world, obj_path) {
+        drv_cas_pin_add(pin, "testbin:" + okey + ".o")
+      }
+      // A cached binary's `testmeta` goes in now, not when the pool ends.
+      if !use_priv_tb && job_bin_cache_ok && job.test_src_key.length() > 0 {
+        let no_keys : Array[String] = []
+        let no_sizes : Array[Int64] = []
+        drv_write_testmeta_entry(world, cache_dir, job.test_src_key, bkey_file, job.names, pin, no_keys, no_sizes)
+      }
     } else {
       let obj_hit = !use_priv_tb &&
         drv_is_nonempty_regular_file(world, obj_path) &&
@@ -33998,7 +34159,7 @@ fn drv_exec_test_jobs(
       let mut ssa_path = job.ssa_path
       if need_qbe {
         if ssa_path.length() == 0 {
-          ssa_path = tb_dir + "/" + okey + ".ssa." + drv_tmp_tag(world, okey + "_" + j.to_string())
+          ssa_path = drv_tmp_path(tb_dir + "/" + okey + ".ssa", drv_tmp_tag(world, okey + "_" + j.to_string()))
           if !drv_write_cas_text_atomic(world, ssa_path, job.ssa) {
             drv_remove_temp_files(world, all_temp_ssa)
             let mut ddi_e = 0
@@ -34069,6 +34230,24 @@ fn drv_exec_test_jobs(
       } else {
         "-"
       }
+      // The job's `testmeta` is staged now and renamed into place by the worker as
+      // soon as the binary is published (fields 19 and 20). Its key is pinned
+      // with the job's object and binary, before the pool's pin flush, so a
+      // concurrent LRU pass never evicts a `testmeta` this live run published.
+      let mut meta_stage = "-"
+      let mut meta_final = "-"
+      if !use_priv_tb && job_bin_cache_ok && job.test_src_key.length() > 0 {
+        drv_cas_pin_add(pin, "testmeta:" + job.test_src_key + ".tsv")
+        let tm_dir = cache_dir + "/testmeta"
+        let _ = fs_mkdir_p(world, tm_dir)
+        let final_p = tm_dir + "/" + job.test_src_key + ".tsv"
+        let stage_p = drv_tmp_path(final_p, drv_tmp_tag(world, job.test_src_key + "_" + j.to_string()))
+        if drv_write_cas_text_atomic(world, stage_p, drv_testmeta_format(bkey_file, job.names)) {
+          meta_stage = stage_p
+          meta_final = final_p
+          meta_stages.push(stage_p)
+        }
+      }
       build_lines.push(
         ssa_path +
         "\t" +
@@ -34114,7 +34293,11 @@ fn drv_exec_test_jobs(
           drv_resolve_cc_driver(world, qbe_target, job.link_opts.has_cxx),
           job.link_opts,
           link_cc_ver_cache,
-        ).0,
+        ).0 +
+        "\t" +
+        meta_stage +
+        "\t" +
+        meta_final,
       )
     }
     j = j + 1
@@ -34289,6 +34472,11 @@ fn drv_exec_test_jobs(
                 }
               }
               Ok(_) => {
+                // Publish this job's `testmeta` now that its binary is in the CAS:
+                // a run killed later keeps it (adopted into `index.tsv` later).
+                if f.length() > 20 && f[19] != "-" {
+                  let _ = fs_rename(world, f[19], f[20])
+                }
                 if use_unified_pool {
                   if (!as_json || abort_runs.load() == 0) && f[17] != "-" && f[17].length() > 0 {
                     let extras = drv_split_char(f[17], 30)
@@ -34338,6 +34526,8 @@ fn drv_exec_test_jobs(
       }
     })
     pool_ms = clock_now_ms(world) - t_pool0
+    // Staged `testmeta` of jobs that failed (renamed ones are gone already).
+    drv_remove_temp_files(world, meta_stages)
     err_ch.close()
     first_ch.close()
     run_res_ch.close()
@@ -37040,7 +37230,7 @@ fn drv_exec_wasm_test_units(
       Ok(b) => b
       Err(msg) => return Err(msg)
     }
-    let tmp_path = wasm_path + ".tmp." + drv_tmp_tag(world, wkey)
+    let tmp_path = drv_tmp_path(wasm_path, drv_tmp_tag(world, wkey))
     match fs_write_bytes(world, tmp_path, wasm_bytes) {
       Err(e) => {
         let _ = fs_remove(world, tmp_path)
@@ -38493,7 +38683,7 @@ fn drv_prepare_ws_tests_loaded(
           (if release { "|rel|" } else { "|" }) +
           drv_sha256_str(cleaned_ssa),
         )
-        let spath = tb_dir + "/" + okey + ".ssa.tmp." + ssa_stamp + "_" + cur_si.to_string()
+        let spath = drv_tmp_path(tb_dir + "/" + okey + ".ssa", ssa_stamp + "_" + cur_si.to_string())
         if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
           drv_remove_temp_files(world, created_ssas)
           return Err("failed to write test ssa: " + spath)
@@ -38859,7 +39049,7 @@ fn drv_prepare_ws_tests_loaded(
                   (if w_rel { "|rel|" } else { "|" }) +
                   drv_sha256_str(cleaned_ssa),
                 )
-                let spath = w_tb_dir + "/" + okey + ".ssa.tmp." + w_stamp + "_" + cur_si
+                let spath = drv_tmp_path(w_tb_dir + "/" + okey + ".ssa", w_stamp + "_" + cur_si)
                 if !drv_write_cas_text_atomic(world, spath, cleaned_ssa) {
                   let _ = res_ch.send(
                     drv_pack_str_list([cur_mi, "E", "failed to write test ssa: " + spath]),
@@ -41213,7 +41403,7 @@ fn drv_mktemp_dir_near(world : World, path : String) -> Result[String, String] {
   let mut k = 0
   while k < 32 {
     let seq = c_cli_next_seq().to_string()
-    let cand = path + ".tmp." + drv_tmp_tag(world, path + "#" + seq) + "." + seq
+    let cand = drv_tmp_path(path, drv_tmp_tag(world, path + "#" + seq) + "." + seq)
     let st = c_fs_mkdir_excl_status(drv_cpath(cand))
     if st == 0 {
       return Ok(cand)
@@ -48899,7 +49089,7 @@ fn drv_run_cache_cmd(world : World, args : Array[String]) -> Int {
       }
     }
     let now = clock_now_ms(world)
-    let _ = drv_cas_adopt_external_obj_entries(world, cache_dir, entries, now)
+    let _ = drv_cas_adopt_unindexed_entries(world, cache_dir, entries, now)
     let mut before_bytes = 0L
     let mut ei = 0
     while ei < entries.length() {
@@ -49687,39 +49877,109 @@ fn drv_cas_live_pin_count(world : World, cache_dir : String) -> Int {
 }
 
 ///|
-/// A transient name `pionc cache pack-ci` reclaims inside the CAS root or a
-/// bucket: `.pion_ld.*` / `.pion_ws.*` / `.reaping.*` staging and any
-/// `*.tmp.*` file.
+/// The one recogniser of transient names in the CAS root or a bucket
+/// (`cas_is_transient_name`), shared by `pionc cache pack-ci`, `pionc cache
+/// prune` and the end-of-run sweep (`drv_cas_reap_transient`).
 fn drv_pack_ci_is_transient_name(name : String) -> Bool {
-  drv_starts_with(name, ".pion_ld.") ||
-  drv_starts_with(name, ".pion_ws.") ||
-  drv_starts_with(name, ".reaping.") ||
-  drv_find_substr(name, ".tmp.", 0) >= 0
+  cas_is_transient_name(name)
 }
 
 ///|
-/// Removes one transient file or directory (never through a symlink) when
-/// `quiescent` (no live peer CAS session) or older than 60 s. Returns the
-/// reclaimed `(files, bytes)`.
-fn drv_pack_ci_reap_transient(
+/// The one rule for transient leftovers (`drv_pack_ci_is_transient_name`) shared
+/// by `pionc cache pack-ci`, `pionc cache prune` and the end-of-run sweep:
+/// removes one transient file or directory (never through a symlink) only when
+/// `quiescent` (no live CAS session but the caller's own: a live session may
+/// still be writing or reading any temporary name, whatever its age) and its
+/// mtime is at least `min_age_ms` old (a restored CI cache keeps the old mtime
+/// while its ctime is the restore time). Returns the reclaimed `(files, bytes)`.
+fn drv_cas_reap_transient(
   world : World,
   path : String,
   quiescent : Bool,
   now : Int64,
+  min_age_ms : Int64,
 ) -> (Int, Int64) {
+  if !quiescent {
+    return (0, 0L)
+  }
   let k = drv_lstat_kind(path)
   if k != 1 && k != 2 {
     return (0, 0L)
   }
-  if !quiescent {
-    let pp = path
-    let mt = c_cli_lpath_change_ms(drv_cpath(pp))
-    if mt <= 0L || now - mt < 60000L {
+  if min_age_ms > 0L {
+    let mt = fs_mtime_ms(world, path)
+    if mt <= 0L || now - mt < min_age_ms {
       return (0, 0L)
     }
   }
   let (f, b, _) = drv_rm_rf_native_checked(world, path)
   (f, b)
+}
+
+///|
+/// Age a transient leftover must reach before the orphan sweeps (end-of-run and
+/// `pionc cache prune`) remove it: 10 minutes, as the end-of-run sweep's own
+/// grace. Only `pionc cache pack-ci` (end of a CI job) removes them at once.
+fn drv_cas_transient_grace_ms() -> Int64 {
+  600000L
+}
+
+///|
+/// Removes the transient leftovers (`drv_pack_ci_is_transient_name`) of the CAS
+/// root (`""`) and of `dirs`' buckets by the one rule (`drv_cas_reap_transient`),
+/// one directory per hold of `index.tsv.lock`: under the lock it re-checks that
+/// no other CAS session is live, then lists and removes that directory's batch
+/// before releasing it. A session registers its pin under the same lock
+/// (`drv_cas_pin_open`) before it writes any temporary, so one starting
+/// meanwhile is either seen live (and nothing more is removed) or has not
+/// written anything yet. `pionc cache pack-ci`, `prune` and the end-of-run
+/// sweep all reap through here. Returns the reclaimed `(files, bytes)`.
+fn drv_cas_reap_transients(
+  world : World,
+  cache_dir : String,
+  dirs : Array[String],
+  now : Int64,
+  min_age_ms : Int64,
+) -> (Int, Int64) {
+  let mut files = 0
+  let mut bytes = 0L
+  let pause = drv_env_str(world, "PION_TEST_REAP_PAUSE")
+  let mut paused = pause.length() == 0
+  for d in dirs {
+    let lk = drv_cas_index_lock(world, cache_dir)
+    if lk < 0L {
+      break
+    }
+    if drv_cas_live_pin_count(world, cache_dir) != 0 {
+      c_fs_unlock(lk)
+      break
+    }
+    let path = if d.length() == 0 { cache_dir } else { cache_dir + "/" + d }
+    let names = if d.length() == 0 {
+      fs_list_dir(world, cache_dir)
+    } else if drv_lstat_kind(path) == 2 {
+      drv_cas_list_bucket_nofollow(cache_dir, d)
+    } else {
+      []
+    }
+    let f0 = files
+    for name in names {
+      if name != "index.tsv.lock" && drv_pack_ci_is_transient_name(name) {
+        let (f, b) = drv_cas_reap_transient(world, path + "/" + name, true, now, min_age_ms)
+        files = files + f
+        bytes = bytes + b
+      }
+    }
+    c_fs_unlock(lk)
+    // Test hook: after the first directory that lost something, report on
+    // `<path>.ready` and wait for `<path>.go` (FIFOs), outside the lock.
+    if !paused && files > f0 {
+      paused = true
+      let _ = fs_write(world, pause + ".ready", "paused\n")
+      let _ = fs_read(world, pause + ".go")
+    }
+  }
+  (files, bytes)
 }
 
 ///|
@@ -50102,6 +50362,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
   let mut evicted_entries = 0
   let mut failed_evictions = 0
   let mut dropped_rows = 0
+  let mut adopted_rows = 0
   let mut index_bytes = 0L
   let mut ws_kept_entries = 0
   let mut ws_kept_bytes = 0L
@@ -50122,6 +50383,9 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
         return drv_cmd_fail(world, as_json, "cannot read CAS index " + index_path)
       }
     }
+    // 0. Rows for finished artifacts published without one (a run killed before
+    //    it wrote the index, a cache restored without its rows): kept as entries.
+    adopted_rows = drv_cas_adopt_unindexed_entries(world, cache_dir, entries, now)
     // Reaps dead pin sessions (`pins/`) and collects the keys live peers hold.
     let had_pins = drv_pack_ci_dir_files(world, cache_dir + "/pins")
     let protected : Array[String] = []
@@ -50221,7 +50485,7 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
           if !prot_files.contains(bucket + "/" + name) {
             let pk = drv_lstat_kind(p)
             if drv_pack_ci_is_transient_name(name) || drv_starts_with(name, ".") {
-              let (f, b) = drv_pack_ci_reap_transient(world, p, quiescent, now)
+              let (f, b) = drv_cas_reap_transient(world, p, quiescent, now, 0L)
               removed_files = removed_files + f
               removed_bytes = removed_bytes + b
             } else if pk == 1 && !drv_pack_ci_keeps_in_dropped(bucket, name) {
@@ -50382,39 +50646,17 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
       removed_files = removed_files + st.removed_files
       removed_bytes = removed_bytes + st.removed_bytes
     }
-    // 5. `.pion_ld.*` / `.pion_ws.*` / `*.tmp.*` in the CAS root and buckets
-    //    (fresh ones only once no peer session is live, re-checked here).
-    let quiescent = quiescent && drv_cas_live_pin_count(world, cache_dir) == 0
-    let scan_dirs = [
-      "", "obj", "rt", "bin", "testbin", "benchbin", "testmeta", "sig", "usig", "ssa",
-      "ccver", "hstat",
-    ]
-    let mut sdi = 0
-    while sdi < scan_dirs.length() {
-      let d = if scan_dirs[sdi].length() == 0 {
-        cache_dir
-      } else {
-        cache_dir + "/" + scan_dirs[sdi]
-      }
-      if scan_dirs[sdi].length() == 0 || drv_lstat_kind(d) == 2 {
-        let names = if scan_dirs[sdi].length() == 0 {
-          fs_list_dir(world, d)
-        } else {
-          drv_cas_list_bucket_nofollow(cache_dir, scan_dirs[sdi])
-        }
-        let mut ni = 0
-        while ni < names.length() {
-          let name = names[ni]
-          if drv_pack_ci_is_transient_name(name) && name != "index.tsv.lock" {
-            let (f, b) = drv_pack_ci_reap_transient(world, d + "/" + name, quiescent, now)
-            removed_files = removed_files + f
-            removed_bytes = removed_bytes + b
-          }
-          ni = ni + 1
-        }
-      }
-      sdi = sdi + 1
-    }
+    // 5. Transient leftovers in the CAS root and buckets, by the one rule,
+    //    a directory per `index.tsv.lock` hold with the live-session re-check.
+    let (f5, b5) = drv_cas_reap_transients(
+      world,
+      cache_dir,
+      ["", "obj", "rt", "bin", "testbin", "benchbin", "testmeta", "sig", "usig", "ssa", "ccver", "hstat"],
+      now,
+      0L,
+    )
+    removed_files = removed_files + f5
+    removed_bytes = removed_bytes + b5
   }
   // 6. Git dependency cache: bare mirrors, stale trash, unreferenced checkouts.
   let mut kept_git_revs = 0
@@ -50473,6 +50715,8 @@ fn drv_run_cache_pack_ci(world : World, args : Array[String], start : Int) -> In
     sb.write_string(removed_bytes.to_string())
     sb.write_string(",\"dropped_index_rows\":")
     sb.write_string(dropped_rows.to_string())
+    sb.write_string(",\"adopted_index_rows\":")
+    sb.write_string(adopted_rows.to_string())
     sb.write_string(",\"index_bytes\":")
     sb.write_string(index_bytes.to_string())
     sb.write_string(",\"used_since\":")
@@ -56028,7 +56272,7 @@ fn drv_prof_build_modes_obj(
   }
   let cc1as_triple = "arm64-apple-macosx" + drv_macos_ver_3part(qbe_macos_ver)
   let stamp = drv_tmp_tag(world, obj_path)
-  let ssa_tmp = obj_path + ".ssa." + stamp
+  let ssa_tmp = drv_tmp_path(obj_path + ".ssa", stamp)
   let ssa = "export data $pion_prof_build_modes = align 4 { w " + bm.to_string() + " }\n"
   if !drv_write_text_atomic(world, ssa_tmp, ssa) {
     return Err("failed to write prof_build_modes ssa: " + ssa_tmp)
