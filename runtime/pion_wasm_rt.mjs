@@ -1809,10 +1809,37 @@ export function createPionRuntime(options = {}) {
     return pion_str_slice(s, BigInt(a), BigInt(b));
   }
 
+  // `split("")`: one part per UTF-8 scalar; a byte that does not start a
+  // well-formed scalar (truncated, bad continuation, overlong, surrogate,
+  // > U+10FFFF) is a 1-byte part, byte-for-byte like Native/pure-Wasm.
+  function splitScalars(s) {
+    const ps = pNum(s);
+    syncViews();
+    const len = ps ? Number(dv.getBigInt64(ps, true)) : 0;
+    const cuts = [];
+    for (let i = 0, n; i < len; i += n) {
+      const q = ps + 8 + i, c = u8[q];
+      n = 1;
+      if (((c - 0xC2) >>> 0) < 0x33) {
+        const w = 2 + (c >= 0xE0) + (c >= 0xF0);
+        let k = 1, cp = c & (0x7F >> w);
+        for (; k < w && k < len - i && (u8[q + k] & 0xC0) === 0x80; k++) cp = (cp << 6) | (u8[q + k] & 0x3F);
+        if (k === w && cp >>> (5 * w - 4) !== 0 && ((cp - 0xD800) >>> 0) >= 0x800 && cp <= 0x10FFFF) n = w;
+      }
+      cuts.push(i, i + n);
+    }
+    const arr = pion_arr_new(BigInt(cuts.length >> 1), 1);
+    for (let j = 0; j < cuts.length; j += 2) pion_arr_push_owned(arr, pion_str_slice(s, BigInt(cuts[j]), BigInt(cuts[j + 1])));
+    return arr;
+  }
+
   function pion_str_split(s, sep) {
+    const psep = pNum(sep);
+    syncViews();
+    if (!psep || dv.getBigInt64(psep, true) === 0n) return splitScalars(s);
     const str = readPionStr(s);
     const sp = readPionStr(sep);
-    const parts = sp.length === 0 ? [str] : str.split(sp);
+    const parts = str.split(sp);
     const arr = pion_arr_new(BigInt(parts.length), 1);
     for (let i = 0; i < parts.length; i++) {
       const partObj = makePionStr(parts[i]);
