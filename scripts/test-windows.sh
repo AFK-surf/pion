@@ -502,7 +502,10 @@ bg_task setup_pion_tc "scripts/test-setup-pion-ci.sh (toolchain, Windows cases)"
 bg_task_low p98 "tests/e2e/p98_section_gc/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/p98_section_gc/run_e2e.sh" "$PIONC"
 # Compile-time builtins (include_str / include_bytes / pkg_version / build_define):
 # Windows path forms, device names, CRLF, blob objects and section GC on PE/COFF.
-bg_task embed "tests/e2e/embed_build_info/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"
+# The script runs a Windows sample (its header and ACCEPT list say which rows
+# are left to macOS and Linux). CPU-bound and off the critical path: below
+# normal priority, like p98.
+bg_task_low embed "tests/e2e/embed_build_info/run_e2e.sh" sh "$ROOT_DIR/tests/e2e/embed_build_info/run_e2e.sh" "$PIONC"
 mkdir -p "$TMP_DIR/p120_tmp"
 if [ "${CI:-}" = "true" ] || [ "${CI:-}" = "1" ]; then
   bg_task_low p120 "tests/e2e/p120_win64_xmm_callee_saved/run_e2e.sh" env TMPDIR="$TMP_DIR/p120_tmp" PION_REQUIRE_COFF=1 PION_REQUIRE_PE_LINK=1 \
@@ -1018,7 +1021,8 @@ MSVCEOF
 
 seg_mark "[5/5] start the background steps"
 # Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net;
-# std/proc runs in the background step below).
+# std/proc and std/dial run in the background steps below; std/cmdtest and
+# std/fetch hold pure tests only, run on macOS and Linux).
 STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
 # Stress knobs (std/proc's child_communicate loop among them): scripts/e2e-stress-env.sh.
 . "$ROOT_DIR/scripts/e2e-stress-env.sh"
@@ -1038,6 +1042,17 @@ PION_PROC_TEST_TIMING=1; export PION_PROC_TEST_TIMING
 bg_task proc_unit "std/proc unit tests" sh -euc '
   J="$("$1" test --json "$2/std/proc")"
   echo "pionc_win test --json std/proc -> $J"
+  printf "%s" "$J" | grep -q "\"ok\":true"
+  printf "%s" "$J" | grep -q "\"failed\":0"
+' sh "$PIONC" "$ROOT_DIR"
+# std/dial's unit tests wait on the network stack, not the CPU: Windows
+# retries a refused loopback connect for about 2 s (two of them here), plus
+# the fallback delays and deadlines of the Happy Eyeballs cases. Beside the
+# other packages' instead of on the foreground path (9.7 s there on the
+# 107 s run of ed295f4).
+bg_task dial_unit "std/dial unit tests" sh -euc '
+  J="$("$1" test --json "$2/std/dial")"
+  echo "pionc_win test --json std/dial -> $J"
   printf "%s" "$J" | grep -q "\"ok\":true"
   printf "%s" "$J" | grep -q "\"failed\":0"
 ' sh "$PIONC" "$ROOT_DIR"

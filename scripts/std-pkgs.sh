@@ -31,6 +31,18 @@
 #   unit-windows      proc   own background job in test-windows.sh: its tests
 #                            mostly wait on cmd.exe children, so they run beside
 #                            the other packages' instead of after them
+#   unit-windows      dial   own background job in test-windows.sh: its tests
+#                            mostly wait on the network stack (Windows retries a
+#                            refused connect for about 2 s; fallback delays and
+#                            deadlines), not on the CPU
+#   unit-windows      cmdtest
+#                            pure helpers only (no World, no C glue; both path
+#                            forms are tested on every platform): run on macOS
+#                            and Linux; Windows builds and runs the package end
+#                            to end in its e2e (std e2e background job)
+#   unit-windows      fetch  pure URL / header / proxy / request-head tests (no
+#                            World, no C glue): run on macOS and Linux; Windows
+#                            runs the package over loopback in std/fetch e2e
 #   e2e-windows-rest  tls    own background job, only when openssl is present
 #   e2e-windows-rest  fetch  own background job, only when openssl is present
 #   e2e-windows-rest  os proc term
@@ -45,7 +57,7 @@ case "$STEP" in
   unit-macos | doc-macos) EXCLUDE="" ;;
   e2e-macos) EXCLUDE="tls" ;;
   unit-linux | e2e-linux) EXCLUDE="tls fetch" ;;
-  unit-windows) EXCLUDE="net proc" ;;
+  unit-windows) EXCLUDE="net proc dial cmdtest fetch" ;;
   e2e-windows-rest) EXCLUDE="tls fetch os proc term" ;;
   *)
     echo "usage: sh scripts/std-pkgs.sh unit-macos|doc-macos|e2e-macos|unit-linux|e2e-linux|unit-windows|e2e-windows-rest" >&2

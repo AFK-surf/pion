@@ -27,8 +27,12 @@
 #   record, determinism, deletion; 11. pipeline seams (cache order, two
 #   processes, same content in two packages, the opened-object checks,
 #   whose version an executable and its library read).
-# Native Windows samples the matrices of 1.-3. and 11. (one row per pipeline,
-# consumer and builtin at least; `SAMPLE:` lines say how many).
+# Native Windows (and PION_E2E_EMBED_SAMPLE=1) runs a sample; macOS and
+# Linux run everything. Sampled: 1. (the rows listed at ACCEPT below), 3. and
+# 11. a) (a subset of rows each). Not run on Windows: 2., 2b., the refused
+# types and 3a. (front-end diagnostics, the same on every target: macOS and
+# Linux). Run in full on Windows: 3b., 4.-10., 11. b)-e). `SAMPLE:` lines say
+# how many rows ran.
 set -eu
 
 PIONC="${1:?usage: run_e2e.sh <pionc>}"
@@ -322,6 +326,24 @@ ACCEPT = ["ws native dev", "ws native release", "ws run", "ws test", "ws bench",
           "check", "lint", "check --server", "names, not calls"]
 if have_node:
     ACCEPT += ["ws wasm32 dev", "ws wasm32 release", "ws test wasm32", "ws bench wasm32", "sp wasm32", "mu wasm32", "ml wasm32"]
+ACCEPT_ALL = len(ACCEPT)
+if SAMPLE:
+    # Windows keeps the rows that build, link and run a PE/COFF executable
+    # with the values in it: a dependency's values read through its symbols
+    # (ws native dev), release section GC (ws native release), `run`, a test
+    # binary (ws test), the blob symbols and one copy of the dependency's text
+    # in the emitted program (ws emit-ssa), several units (mu native), no
+    # manifest (ml native). Not run on Windows, covered on macOS and Linux
+    # only (Windows itself is not covered for these combinations):
+    #   ws bench, ml bench   the bench pipeline over the same values
+    #   sp native            one package, one file (ws covers the code paths)
+    #   mu test, ml test     `test` on units / without a manifest (ws test)
+    #   ml run               `run` without a manifest (ws run, ml native)
+    #   ml pkg_version       E_EMBED_NO_VERSION from `check`
+    #   check, lint, check --server   zero diagnostics on the workspace
+    #   names, not calls     the builtin names used as ordinary names
+    ACCEPT = [r for r in ACCEPT if r in ("ws native dev", "ws native release", "ws run", "ws test", "ws emit-ssa", "mu native", "ml native")]
+count("accepted pipelines", len(ACCEPT), ACCEPT_ALL)
 with cf.ThreadPoolExecutor(JOBS) as ex:
     for nm, e in zip(ACCEPT, ex.map(accept_row, ACCEPT)):
         if e:
@@ -389,9 +411,10 @@ def refused_row(bn):
         res.append("%s: dependent build rc %d gave %r" % (bn, rc, diags(o)))
     return res
 with cf.ThreadPoolExecutor(JOBS) as ex:
-    for r in ex.map(refused_row, [b[0] for b in BUILTINS]):
+    for r in ex.map(refused_row, [] if SAMPLE else [b[0] for b in BUILTINS]):
         errors.extend(r)
-print("embed_build_info refused: 9 positions x 4 builtins")
+count("refused positions", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
+print("embed_build_info refused: 9 positions x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
 
 # ---- 2b. refused defaults: no builtin call can sit in a default that never runs -----
 # A trait method parameter takes no default (`E_TRAIT_METHOD_SIGNATURE` at the
@@ -428,9 +451,10 @@ def refused_default_row(bn):
             res.append("%s [%s]: request records %r" % (bn, cell, embs))
     return res
 with cf.ThreadPoolExecutor(JOBS) as ex:
-    for r in ex.map(refused_default_row, [b[0] for b in BUILTINS]):
+    for r in ex.map(refused_default_row, [] if SAMPLE else [b[0] for b in BUILTINS]):
         errors.extend(r)
-print("embed_build_info refused defaults: %d cells x 4 builtins x {check, build}" % len(refused_default_cells("x", "String")))
+count("refused defaults", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
+print("embed_build_info refused defaults: %d cells x %d builtins x {check, build}" % (len(refused_default_cells("x", "String")), 0 if SAMPLE else len(BUILTINS)))
 # A builtin's `let` must be declared with exactly the builtin's type: every
 # other type the `let` could take (the implicit `dyn Trait` boxing, an
 # `Option` around it, a view, an `#into` target, a neighbouring type) is
@@ -463,10 +487,11 @@ def typed_row(bn):
         return "%s: unknown declared type gave %d diagnostics: %s" % (bn, len(unk), o[:400])
     return "" if got == sorted(want) else "%s: got %r, want %r" % (bn, got, sorted(want))
 with cf.ThreadPoolExecutor(JOBS) as ex:
-    for e in ex.map(typed_row, [b[0] for b in BUILTINS]):
+    for e in ex.map(typed_row, [] if SAMPLE else [b[0] for b in BUILTINS]):
         if e:
             errors.append("typed let " + e)
-print("embed_build_info refused types: 5 declared types + an unknown one x 4 builtins")
+count("refused types", 0 if SAMPLE else len(BUILTINS), len(BUILTINS))
+print("embed_build_info refused types: 5 declared types + an unknown one x %d builtins" % (0 if SAMPLE else len(BUILTINS)))
 
 # ---- 3. consumers x bad inputs --------------------------------------------------------
 # Each bad input sits on line 3 of the file it is in, the builtin at column 18
@@ -611,11 +636,14 @@ def nob_row(cell):
         got = o[:300]
     return "" if rc != 0 and got == NOB_WANT else "%s: rc %d, got %r, want %r" % (cell, rc, got, NOB_WANT)
 NOB_CELLS = ["check", "check wasm32", "build", "build wasm32"]
+count("without builtins", 0 if SAMPLE else len(NOB_CELLS), len(NOB_CELLS))
+if SAMPLE:
+    NOB_CELLS = []
 with cf.ThreadPoolExecutor(JOBS) as ex:
     for e in ex.map(nob_row, NOB_CELLS):
         if e:
             errors.append("no builtins " + e)
-print("embed_build_info a program without builtins reports as before: %s" % ", ".join(NOB_CELLS))
+print("embed_build_info a program without builtins reports as before: %s" % (", ".join(NOB_CELLS) or "none run"))
 
 # ---- 3b. warm and parallel: the same diagnostics -----------------------------------------
 # Two independent members embed a file each; both files go missing. Every
