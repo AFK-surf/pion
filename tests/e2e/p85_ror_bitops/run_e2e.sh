@@ -243,4 +243,67 @@ printf '%s' "$PP_ERR" | grep -q "leaf" || {
 }
 echo "  6. User Probe::count_ones() preserves evaluation order (leaf before method): OK"
 
+# 7. QBE rotate fusion (vendor/qbe/main.c `fuse_rotate`): rotfuse.ssa's p_* fold to one
+#    `ror` each, n_* (sar, counts not summing to W, c == 0, variable count,
+#    different values, and/sub, same direction, two different call results)
+#    keep their shifts, and every result matches C on 4096 inputs
+#    (rotfuse_driver.c; n_twocalls_w(0) must be 0x02000001).
+HERE="$ROOT_DIR/tests/e2e/p85_ror_bitops"
+QBE="${PION_QBE:-$ROOT_DIR/out/qbe}"
+QT=""
+case "$(uname -s):$(uname -m)" in
+  Linux:x86_64|Linux:amd64) QT=amd64_sysv ;;
+  Linux:aarch64|Linux:arm64) QT=arm64 ;;
+  Darwin:arm64) QT=arm64_apple ;;
+esac
+# Text of function $2 in asm $1 (ELF `name:` or Mach-O `_name:`), up to the next
+# global label (local block labels are `.L*` on ELF and `L<n>` on Mach-O).
+fn_asm() {
+  awk -v f="$2" '
+    $0 ~ "^_?" f ":" { on = 1; next }
+    on && /^_?[A-Za-z_][A-Za-z0-9_]*:/ && !/^L[0-9]+:/ { on = 0 }
+    on { print }' "$1"
+}
+if [ -n "$QT" ] && [ -x "$QBE" ]; then
+  "$QBE" -t "$QT" -o "$TMP_DIR/rotfuse.s" "$HERE/rotfuse.ssa"
+  for f in p_or_w p_xor_w p_add_w p_or_l p_xor_l p_add_l p_copy_w p_call_w; do
+    n=$(fn_asm "$TMP_DIR/rotfuse.s" "$f" | grep -cE '[[:space:]]ror[lq]?[[:space:]]' || true)
+    [ "$n" -eq 1 ] || { echo "FAIL: $f: expected one ror, got $n" >&2; fn_asm "$TMP_DIR/rotfuse.s" "$f" >&2; exit 1; }
+  done
+  for f in n_sar_w n_sar_l n_sum_w n_sum_l n_zero_w n_var_w n_diff_w n_and_w n_sub_w n_same_w n_twocalls_w n_twocalls_l; do
+    n=$(fn_asm "$TMP_DIR/rotfuse.s" "$f" | grep -cE '[[:space:]]ror[lq]?[[:space:]]' || true)
+    [ "$n" -eq 0 ] || { echo "FAIL: $f: must not fuse into ror" >&2; fn_asm "$TMP_DIR/rotfuse.s" "$f" >&2; exit 1; }
+  done
+  "${CC:-cc}" -c "$TMP_DIR/rotfuse.s" -o "$TMP_DIR/rotfuse.o"
+  "${CC:-cc}" -O1 "$HERE/rotfuse_driver.c" "$TMP_DIR/rotfuse.o" -o "$TMP_DIR/rotfuse"
+  "$TMP_DIR/rotfuse" | grep -q '^ROTFUSE_OK$' || { echo "FAIL: rotfuse results differ from C" >&2; "$TMP_DIR/rotfuse" >&2; exit 1; }
+  echo "  7. QBE rotate fusion: 8 idioms -> ror, 12 non-rotations kept, results match C: OK"
+else
+  echo "  7. QBE rotate fusion skipped on $(uname -s) $(uname -m)"
+fi
+
+# 8. ARX kernel with 16 live words (arx.pion): written with shift pairs, it must
+#    get its 32 rotations as `ror` and keep its spills near the minimum the
+#    block-local next-use eviction order gives (vendor/qbe/spill.c, amd64 only):
+#    amd64 80 stack accesses (227 with the cost-only order), arm64 4 (callee
+#    saves; its 28 registers hold all 16 words).
+"$PIONC" build --release --emit-asm "$TMP_DIR/arx.s" -o "$TMP_DIR/arx" "$HERE/arx.pion"
+"$TMP_DIR/arx" | grep -q '^ARX 631782994$' || { echo "FAIL: arx checksum" >&2; "$TMP_DIR/arx" >&2; exit 1; }
+ARX_FN=$(grep -oE '^_?[A-Za-z0-9_]*fn_arx_mix:' "$TMP_DIR/arx.s" | head -1 | sed 's/^_//; s/:$//')
+fn_asm "$TMP_DIR/arx.s" "$ARX_FN" > "$TMP_DIR/arx_fn.s"
+ARX_ROR=$(grep -cE '[[:space:]]ror[lq]?[[:space:]]' "$TMP_DIR/arx_fn.s" || true)
+ARX_STK=$(grep -cE '\[(x29|sp)|\((%rbp|%rsp)\)' "$TMP_DIR/arx_fn.s" || true)
+case "$(uname -m)" in
+  x86_64|amd64) ARX_MAX=140 ;;
+  arm64|aarch64) ARX_MAX=24 ;;
+  *) ARX_MAX="" ;;
+esac
+if [ -n "$ARX_MAX" ]; then
+  [ "$ARX_ROR" -ge 32 ] || { echo "FAIL: arx_mix: $ARX_ROR ror (< 32)" >&2; exit 1; }
+  [ "$ARX_STK" -le "$ARX_MAX" ] || { echo "FAIL: arx_mix: $ARX_STK stack accesses (> $ARX_MAX)" >&2; exit 1; }
+  echo "  8. ARX kernel: $ARX_ROR ror, $ARX_STK stack accesses (<= $ARX_MAX), checksum: OK"
+else
+  echo "  8. ARX kernel: checksum OK (asm bounds skipped on $(uname -m))"
+fi
+
 echo "PASS: p85_ror_bitops"
