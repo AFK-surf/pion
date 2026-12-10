@@ -157,9 +157,11 @@ def main():
         create_junction(os.path.join(cas3_real, "obj", "ext_reparse"), ext_dir)
 
         old_t = time.time() - 7200
+        # Empty: no key owns it as an artifact, so it is swept (a non-empty named
+        # artifact would be adopted into the index instead).
         orphan_p = os.path.join(cas3_real, "obj", "win_stale_orphan.o")
         with open(orphan_p, "wb") as f:
-            f.write(b"X" * 2048)
+            pass
         os.utime(orphan_p, (old_t, old_t))
 
         tmp_p = os.path.join(cas3_real, "obj", "active.o.tmp.1234.1")
@@ -218,7 +220,7 @@ def main():
         assert os.path.isfile(cstub_o) and os.path.getsize(cstub_o) == 2048
         assert os.path.isfile(cstub_d) and os.path.getsize(cstub_d) == 3
         assert os.path.isfile(rc_res) and os.path.getsize(rc_res) == 1024
-        assert not os.path.exists(stale_bad), "stale non-cstub orphan survived auto sweep on Windows"
+        assert os.path.isfile(stale_bad), "stale named artifact was swept instead of adopted on Windows"
         assert not os.path.exists(zero_cstub), "0-byte cstub survived auto sweep on Windows"
         idx4 = {}
         with open(os.path.join(cas4, "index.tsv"), "r", encoding="utf-8") as f:
@@ -229,6 +231,7 @@ def main():
         assert idx4.get(f"cstub_{h64}") == 2048, idx4
         assert idx4.get(f"cstub_dep_{h64}") == 3, idx4
         assert idx4.get(f"rc_{h64}") == 1024, idx4
+        assert idx4.get("win_bad_orphan") == 1024, idx4
 
         print("[PASS] Windows CAS E2E (eviction, 30% sub-quota, peer pin, junction root, reparse boundary, cstub/rc adopt)")
     finally:

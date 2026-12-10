@@ -1148,7 +1148,7 @@ expected_sha = os.path.basename(got_bin)[3:]
 actual_sha = hashlib.sha256(open(got_bin, "rb").read()).hexdigest()
 assert actual_sha == expected_sha, f"digest mismatch: {actual_sha} != {expected_sha}"
 subprocess.run([got_bin, "0"], check=True, stdout=subprocess.DEVNULL)
-# (2) Unindexed aged `uc_<sha>` in empty CAS -> reaped by `cache prune --json`
+# (2) Unindexed aged `uc_<sha>` in empty CAS -> adopted into the index, then LRU-evicted by `cache prune --json`
 cas_orp = os.path.join(tmp, "cas_uc_orphan")
 os.makedirs(os.path.join(cas_orp, "testbin"), exist_ok=True)
 orphan = os.path.join(cas_orp, "testbin", base)
@@ -1158,8 +1158,8 @@ os.utime(orphan, (old, old))
 env2 = dict(os.environ, PION_CACHE_DIR=cas_orp, PION_CACHE_MAX_KB="1")
 out2 = subprocess.check_output([pionc, "cache", "prune", "--json"], env=env2, text=True)
 d2 = json.loads(out2)
-assert d2["ok"] is True and d2["orphans_removed"] >= 1, d2
-assert not os.path.exists(orphan), f"aged unindexed uc_ binary escaped orphan GC: {orphan}"
+assert d2["ok"] is True and d2["evicted"] >= 1, d2
+assert not os.path.exists(orphan), f"aged unindexed uc_ binary escaped adoption + LRU eviction: {orphan}"
 PYEOF
 
 # Any user-supplied `[link.test] objects` (even a plain `.o` that may carry `.deplibs` /

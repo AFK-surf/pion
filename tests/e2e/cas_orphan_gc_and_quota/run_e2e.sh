@@ -269,11 +269,18 @@ try:
     res = subprocess.run([pionc, "cache", "prune", "--json"], env=env, capture_output=True, text=True, check=True)
     info = json.loads(res.stdout)
     assert info["ok"] is True, info
-    assert info["orphans_removed"] >= 10, f"expected >=10 orphans removed, got {info}"
-    assert info["orphan_bytes_removed"] >= 10 * 2048, f"expected 10*2048 orphan bytes removed, got {info}"
+    # Every stale artifact a key owns is adopted into the index (it leaves only through
+    # LRU eviction); only the name no key owns (a newline in it) is swept.
+    assert info["orphans_removed"] == 1 and info["orphan_bytes_removed"] == 2048, f"expected exactly the unowned orphan removed, got {info}"
     assert info["failed_evictions"] == 0, info
+    idx_keys = {line.split("\t")[0] for line in open(os.path.join(cas, "index.tsv")) if line.strip()}
     for b, name in stale_orphans:
-        assert not os.path.exists(os.path.join(cas, b, name)), f"stale orphan survived: {b}/{name!r}"
+        if "\n" in name:
+            assert not os.path.exists(os.path.join(cas, b, name)), f"unowned orphan survived: {b}/{name!r}"
+        else:
+            assert os.path.isfile(os.path.join(cas, b, name)), f"adoptable artifact was swept: {b}/{name!r}"
+    for k in ("deadbeef01", "deadbeef02", "deadbeef03", "nativebin:orphan_0123456789abcdef", "testmeta:orphan_tm_06.tsv", "usig:deadbeef07", "pion_rt_prof_orphan08", "benchbin:orphan_fedcba9876543210"):
+        assert k in idx_keys, f"stale artifact not adopted as {k}: {sorted(idx_keys)}"
     for pf in protected_non_allowlisted:
         assert os.path.isfile(pf), f"non-allowlisted in-progress file was swept: {pf}"
     for sd in protected_dirs:
@@ -310,6 +317,9 @@ python3 - "$CAS3" <<'PY'
 import os, sys, time
 cas = sys.argv[1]
 old_t = time.time() - 7200
+empty_p = os.path.join(cas, "obj", "auto_empty_orphan.o")
+open(empty_p, "wb").close()
+os.utime(empty_p, (old_t, old_t))
 old_p = os.path.join(cas, "obj", "auto_stale_orphan.o")
 with open(old_p, "wb") as f:
     f.write(b"A" * 4096)
@@ -319,9 +329,11 @@ with open(fresh_p, "wb") as f:
     f.write(b"B" * 4096)
 PY
 PION_CACHE_DIR="$CAS3" "$PIONC" build "$TMP_DIR/mfile" -o "$TMP_DIR/mfile_bin3" > /dev/null
-[ ! -e "$CAS3/obj/auto_stale_orphan.o" ] || { echo "FAIL: auto post-run sweep missed stale orphan" >&2; exit 1; }
+[ ! -e "$CAS3/obj/auto_empty_orphan.o" ] || { echo "FAIL: auto post-run sweep missed a stale empty orphan" >&2; exit 1; }
+[ -f "$CAS3/obj/auto_stale_orphan.o" ] || { echo "FAIL: auto post-run sweep deleted an adoptable artifact" >&2; exit 1; }
+grep -q '^auto_stale_orphan	' "$CAS3/index.tsv" || { echo "FAIL: auto post-run sweep did not adopt auto_stale_orphan" >&2; exit 1; }
 [ -f "$CAS3/obj/auto_fresh_orphan.o" ] || { echo "FAIL: auto post-run sweep deleted fresh file" >&2; exit 1; }
-echo "(3) automatic post-run orphan sweep on normal build -> OK"
+echo "(3) automatic post-run sweep adopts named artifacts, removes stale unowned ones -> OK"
 
 # ---------------------------------------------------------------------------
 # 4. 30% binary sub-quota evicts older binaries before reusable obj/sig
@@ -530,7 +542,7 @@ assert os.path.isfile(os.path.join(cas, "index.tsv")), "space-filename build ski
 keys = [line.split("\t")[0] for line in open(os.path.join(cas, "index.tsv")) if line.strip()]
 assert any(k.startswith("nativebin:") and k.endswith(".wasm") for k in keys), f"missing wasm key: {keys}"
 assert any(k.startswith("nativebin:") and not k.endswith(".wasm") for k in keys), f"missing native space-filename key: {keys}"
-assert not os.path.exists(os.path.join(cas, "obj", "wspace_stale.o")), "single-file wasm did not trigger auto orphan sweep!"
+assert "wspace_stale" in keys and os.path.isfile(os.path.join(cas, "obj", "wspace_stale.o")), "single-file wasm did not trigger the auto sweep (which adopts wspace_stale.o)!"
 PY
 
 # Symlinked `PION_CACHE_DIR` root MUST allow quota eviction & orphan sweep on disk!
@@ -833,7 +845,7 @@ with open(rc_p, "wb") as fh:
     fh.write(b"R" * 1200000)
 os.utime(rc_p, (old_t, old_t))
 
-# Stale non-adoptable files MUST still be swept:
+# Stale named artifacts are adopted too (any key's `<key>.o`); only the empty one is swept:
 for bad_name, data in [
     ("auto_stale_orphan7.o", b"A" * 1024),
     ("cstub_short.o", b"B" * 1024),
@@ -878,9 +890,12 @@ rc_p = os.path.join(ci_obj, rc_key + ".res")
 assert os.path.isfile(rc_p) and os.path.getsize(rc_p) == 1200000, "restored rc_.res was deleted"
 expected_keys.append((rc_key, 1200000))
 
-# Non-adoptable / 0-byte files must have been swept
-for swept in ("auto_stale_orphan7.o", "cstub_short.o", "cstub_" + ("0" * 64) + ".o"):
+# 0-byte files must have been swept; other stale named artifacts are adopted
+for swept in ("cstub_" + ("0" * 64) + ".o",):
     assert not os.path.exists(os.path.join(ci_obj, swept)), f"expected {swept} to be swept"
+for kept in ("auto_stale_orphan7", "cstub_short"):
+    assert os.path.isfile(os.path.join(ci_obj, kept + ".o")), f"expected {kept}.o to be adopted, not swept"
+    expected_keys.append((kept, 1024))
 
 # Symlink must remain untouched and NOT adopted
 sym_key = "cstub_" + ("f" * 64)
@@ -948,10 +963,10 @@ h2 = "8877665544332211" * 4
 assert os.path.isfile(os.path.join(obj, f"cstub_{h1}.o")), "cache prune deleted valid restored cstub .o under budget"
 assert os.path.isfile(os.path.join(obj, f"cstub_dep_{h1}.deps")), "cache prune deleted valid restored cstub .deps under budget"
 assert os.path.isfile(os.path.join(obj, f"rc_{h2}.res")), "cache prune deleted valid restored rc .res under budget"
-assert not os.path.exists(os.path.join(obj, "stale_prune_bad.o")), "cache prune missed stale non-cstub orphan"
+assert os.path.isfile(os.path.join(obj, "stale_prune_bad.o")), "cache prune swept an adoptable named artifact"
 assert not os.path.exists(os.path.join(obj, f"cstub_{'0' * 64}.o")), "cache prune missed 0-byte cstub"
 idx = {l.split("\t")[0]: int(l.split("\t")[1]) for l in open(os.path.join(cas, "index.tsv")) if len(l.split("\t")) == 3}
-assert idx.get(f"cstub_{h1}") == 4096 and idx.get(f"cstub_dep_{h1}") == 3 and idx.get(f"rc_{h2}") == 1200000, idx
+assert idx.get(f"cstub_{h1}") == 4096 and idx.get(f"cstub_dep_{h1}") == 3 and idx.get(f"rc_{h2}") == 1200000 and idx.get("stale_prune_bad") == 1024, idx
 PY
 PION_CACHE_DIR="$CAS7_PRUNE" PION_CACHE_MAX_MB=1 "$PIONC" cache prune --json > /dev/null
 python3 - "$CAS7_PRUNE" <<'PY'

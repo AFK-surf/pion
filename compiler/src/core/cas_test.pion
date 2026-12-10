@@ -631,3 +631,153 @@ test "cas_tag_key: only a verified semantic fingerprint tags a key" {
   let k1 = cas_compute_key("pkg", [], [], [], "amd64_sysv", false, front)
   assert_true(k1.length() == 65 && k1.code_unit_at(0) == 112, "tagged key " + k1)
 }
+
+///|
+test "cas_adoptable_key maps every bucket's artifact names back to their index key" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_eq(cas_adoptable_key("obj", h + ".o"), Some(h))
+  assert_eq(cas_adoptable_key("obj", h + ".objs"), Some(h))
+  assert_eq(cas_adoptable_key("obj", h + ".osha"), Some(h))
+  assert_eq(cas_adoptable_key("obj", h + ".cmeta"), Some(h))
+  assert_eq(cas_adoptable_key("obj", "cstub_" + h + ".o"), Some("cstub_" + h))
+  assert_eq(cas_adoptable_key("sig", h + ".pionsig"), Some(h))
+  assert_eq(cas_adoptable_key("sig", h + ".pionstub"), Some(h))
+  assert_eq(cas_adoptable_key("ssa", h + ".syms"), Some(h))
+  assert_eq(cas_adoptable_key("rt", h + ".a"), Some(h))
+  assert_eq(cas_adoptable_key("usig", "ab_" + h + ".sig"), Some("usig:ab_" + h))
+  assert_eq(cas_adoptable_key("usig", "ab_" + h + ".fsigh"), Some("usig:ab_" + h))
+  assert_eq(cas_adoptable_key("usig", h + ".fsum"), Some("fsum:" + h))
+  assert_eq(cas_adoptable_key("testmeta", h + ".tsv"), Some("testmeta:" + h + ".tsv"))
+  assert_eq(cas_adoptable_key("testbin", h + ".o"), Some("testbin:" + h + ".o"))
+  assert_eq(cas_adoptable_key("testbin", h), Some("testbin:" + h))
+  assert_eq(cas_adoptable_key("bin", "app_0123456789abcdef"), Some("nativebin:app_0123456789abcdef"))
+  assert_eq(cas_adoptable_key("bin", "app_0123456789abcdef.syms"), Some("nativebin:app_0123456789abcdef"))
+  assert_eq(cas_adoptable_key("bin", "wasm_" + h + ".wasm"), Some("wasmbin:" + h))
+  assert_eq(cas_adoptable_key("benchbin", "b_0123456789abcdef.root.syms"), Some("benchbin:b_0123456789abcdef"))
+  // Portable-tagged keys (`cas_tag_key`: `p<64 hex>`) map back the same way.
+  let ph = "p" + h
+  assert_eq(cas_adoptable_key("obj", ph + ".o"), Some(ph))
+  assert_eq(cas_adoptable_key("obj", ph + ".osha"), Some(ph))
+  assert_eq(cas_adoptable_key("ssa", ph + ".syms"), Some(ph))
+  assert_eq(cas_adoptable_key("testbin", ph + ".o"), Some("testbin:" + ph + ".o"))
+  assert_eq(cas_adoptable_key("testbin", ph), Some("testbin:" + ph))
+  assert_eq(cas_adoptable_key("bin", "wasm_" + ph + ".wasm"), Some("wasmbin:" + ph))
+  assert_eq(cas_adoptable_key("bin", "app_" + ph), Some("nativebin:app_" + ph))
+  // Not owned by any key: never adopted.
+  assert_eq(cas_adoptable_key("testmeta", h + ".txt"), None)
+  assert_eq(cas_adoptable_key("obj", ".o"), None)
+  assert_eq(cas_adoptable_key("obj", h + ".unknown"), None)
+  assert_eq(cas_adoptable_key("nope", h + ".o"), None)
+  assert_eq(cas_adoptable_key("obj", "bad name.o"), None)
+}
+
+///|
+fn cas_test_owns(k : String, b : String, n : String) -> Bool {
+  for f in cas_key_files(k) {
+    let (fb, fname) = f
+    if fb == b && fname == n {
+      return true
+    }
+  }
+  false
+}
+
+///|
+test "cas_adoptable_key names a key cas_key_files gives the file to, for every key shape" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let keys = [
+    h, "p" + h, "cstub_" + h, "nativebin:app_" + h, "nativebin:app_0123456789abcdef.exe",
+    "wasmbin:" + h, "nativebin:wasm_" + h + ".wasm", "nativebin:wasm_0123456789abcdef.wasm", "testbin:" + h, "testbin:" + h + ".o", "testbin:uc_" + h, "testmeta:" + h + ".tsv",
+    "usig:ab_" + h, "fsum:" + h, "benchbin:b_0123456789abcdef",
+  ]
+  // Files whose adoption key is another key that owns the same file (the
+  // index may hold either): a bare key's `bin/` files are `nativebin:` /
+  // `wasmbin:` names too.
+  let shared = [
+    "bin/" + h, "bin/wasm_" + h + ".wasm", "bin/wasm_" + h + ".wasm.syms",
+    "bin/p" + h, "bin/wasm_p" + h + ".wasm", "bin/wasm_p" + h + ".wasm.syms",
+    "bin/cstub_" + h, "bin/wasm_cstub_" + h + ".wasm", "bin/wasm_cstub_" + h + ".wasm.syms",
+  ]
+  for k in keys {
+    // `cas_key_buckets` names exactly the buckets of `cas_key_files`.
+    let bs : Array[String] = []
+    for f in cas_key_files(k) {
+      let (b, _) = f
+      if !bs.contains(b) {
+        bs.push(b)
+      }
+    }
+    let kb = cas_key_buckets(k)
+    assert_true(kb.length() == bs.length(), k + ": bucket count")
+    for b in bs {
+      assert_true(kb.contains(b), k + ": bucket " + b + " missing")
+    }
+    for f in cas_key_files(k) {
+      let (b, n) = f
+      // Ownership is exact both ways: `k` is among the file's owner keys, and
+      // every owner key owns the file.
+      let owners = cas_file_owner_keys(b, n)
+      assert_true(owners.contains(k), b + "/" + n + " of " + k + " not among its owners")
+      for o in owners {
+        assert_true(cas_test_owns(o, b, n), b + "/" + n + " listed owner " + o + " does not own it")
+      }
+      match cas_adoptable_key(b, n) {
+        Some(a) => {
+          assert_true(cas_test_owns(a, b, n), b + "/" + n + " adopted as " + a + ", which does not own it")
+          if a != k {
+            assert_true(shared.contains(b + "/" + n), b + "/" + n + " of " + k + " adopted as " + a)
+          }
+        }
+        None => assert_true(false, b + "/" + n + " of " + k + " is not adoptable")
+      }
+    }
+  }
+  // Only `wasm_<CAS key>.wasm` is a workspace Wasm32 binary.
+  assert_eq(cas_adoptable_key("bin", "wasm_tools_" + h + ".wasm"), Some("nativebin:wasm_tools_" + h + ".wasm"))
+  assert_eq(cas_adoptable_key("bin", "wasm_p" + h + ".wasm"), Some("wasmbin:p" + h))
+  // A one-run private test link is swept, never adopted.
+  assert_eq(cas_adoptable_key("testbin", "uctmp_" + h), None)
+  assert_eq(cas_adoptable_key("testbin", "uc_" + h), Some("testbin:uc_" + h))
+}
+
+///|
+test "cas_artifact_may_be_empty: text formats that may be empty, never objects or binaries" {
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  assert_true(cas_artifact_may_be_empty("sig", h + ".pionsig"), "pionsig")
+  assert_true(cas_artifact_may_be_empty("sig", "p" + h + ".pionstub"), "pionstub")
+  assert_true(cas_artifact_may_be_empty("usig", "ab_" + h + ".sig"), "usig sig")
+  assert_true(cas_artifact_may_be_empty("usig", "ab_" + h + ".stub"), "usig stub")
+  assert_true(cas_artifact_may_be_empty("ssa", h + ".syms"), "syms")
+  assert_true(!cas_artifact_may_be_empty("obj", h + ".o"), "o")
+  assert_true(!cas_artifact_may_be_empty("ssa", h + ".ssa"), "ssa")
+  assert_true(!cas_artifact_may_be_empty("testbin", h), "testbin")
+  assert_true(!cas_artifact_may_be_empty("testmeta", h + ".tsv"), "testmeta")
+  assert_true(!cas_artifact_may_be_empty("usig", "ab_" + h + ".sigh"), "sigh")
+}
+
+///|
+test "cas_is_transient_name: exact temporary shapes only; doctor's probe directory never" {
+  let tag = "1796000000000_0123456789ab"
+  for n in [
+    "x.o.tmp." + tag, "index.tsv.tmp." + tag, "a.o.tmp." + tag + "_3", "m.tmp." + tag + ".7",
+    "o.objs.tmp." + tag + ".filelist", "o.objs.tmp." + tag + ".rsp", "wasm_a.wasm.tmp." + tag + ".syms",
+    "b.o.tmp." + tag + ".s", ".pion_ld.123.4", ".pion_ws.1.2", ".reaping.5", ".reaping.1.2.3",
+    ".pion_uc." + tag, "k.o.s." + tag + "_1", "k.ssa." + tag, "w.wasm.raw." + tag,
+  ] {
+    assert_true(cas_is_transient_name(n), n)
+  }
+  for n in [
+    "report.tmp.old_0123456789abcdef", "a.s.b_0123456789abcdef", "x.ssa.y_0123456789abcdef",
+    "p.tmp.1700000000000_0123456789ab_0123456789abcdef", "abc.o.tmp.99999", ".pion_ld.x.1", ".pion_ld.1",
+    "user_note.txt", "index.tsv", "index.tsv.lock",
+  ] {
+    assert_true(!cas_is_transient_name(n), n)
+  }
+  // The very name `pionc doctor` probes in, for any pid and sequence number.
+  for pid in ["1", "4242", "99999999"] {
+    for seq in ["0", "7", "123456"] {
+      let d = cas_doctor_probe_dir_name(pid, seq)
+      assert_true(!cas_is_transient_name(d), d)
+    }
+  }
+}

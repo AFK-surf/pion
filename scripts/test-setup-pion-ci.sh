@@ -2484,7 +2484,7 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         os.makedirs(rws)
         rcas, rgit = os.path.join(tmp, "real", "cas"), os.path.join(tmp, "real", "git")
         bare = "0" * 63 + "1" + ".git"
-        for rel in ("ssa/unit.ssa", "ssa/abc.ssa.tmp.99999", "ssa/.pion_ld.99999.5/w.ssa"):
+        for rel in ("ssa/unit.ssa", "ssa/abc.ssa.tmp.1796000000000_0123456789ab", "ssa/.pion_ld.99999.5/w.ssa"):
             write(os.path.join(rcas, rel))
         write(os.path.join(rgit, "repos-v2", bare, "HEAD"), b"ref: refs/heads/main\n")
         # A reusable checkout survives pack-ci (the bare mirror does not), so the git cache is saved.
@@ -2505,7 +2505,7 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         check("real.save_outputs", rs.out.get("save-cas") == "true" and rs.out.get("save-git") == "true", rs.out)
         check("real.keeps_checkout", os.path.isfile(os.path.join(rgit, "checkouts", "a" * 40, "pion.toml")), rs.log)
         check("real.keeps_ssa", os.path.isfile(os.path.join(rcas, "ssa", "unit.ssa")), "ssa/unit.ssa removed")
-        check("real.drops_tmp", not os.path.lexists(os.path.join(rcas, "ssa", "abc.ssa.tmp.99999")) and not os.path.lexists(os.path.join(rcas, "ssa", ".pion_ld.99999.5")), os.listdir(os.path.join(rcas, "ssa")))
+        check("real.drops_tmp", not os.path.lexists(os.path.join(rcas, "ssa", "abc.ssa.tmp.1796000000000_0123456789ab")) and not os.path.lexists(os.path.join(rcas, "ssa", ".pion_ld.99999.5")), os.listdir(os.path.join(rcas, "ssa")))
         check("real.drops_bare_mirrors", not os.path.lexists(os.path.join(rgit, "repos-v2", bare)), rs.log)
 
     # 15. Per-commit prebuilt toolchains: publish, fetch, status (pure Python, no real pionc: the

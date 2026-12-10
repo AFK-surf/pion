@@ -578,6 +578,358 @@ fn cas_is_lower_hex_slice(s : String, start : Int, end : Int) -> Bool {
 }
 
 ///|
+fn cas_ends_with(s : String, suf : String) -> Bool {
+  s.length() >= suf.length() && slice_str(s, s.length() - suf.length(), s.length()) == suf
+}
+
+///|
+/// `name` without the first of `sufs` it ends with (`None`: none matches or only
+/// the suffix is left).
+fn cas_strip_suffix_of(name : String, sufs : Array[String]) -> Option[String] {
+  for suf in sufs {
+    if name.length() > suf.length() && cas_ends_with(name, suf) {
+      return Some(slice_str(name, 0, name.length() - suf.length()))
+    }
+  }
+  None
+}
+
+///|
+/// Single source of truth mapping a safe CAS index key `ek` to all on-disk
+/// `(bucket, filename)` pairs it owns. Shared by disk-byte accounting,
+/// eviction, the orphan sweeper's live set and adoption (whose inverse,
+/// `cas_adoptable_key`, must name a key this map gives the file to).
+pub fn cas_key_files(ek : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if !cas_is_safe_key(ek) {
+    return out
+  }
+  if cas_starts_with(ek, "nativebin:") {
+    let bname = slice_str(ek, 10, ek.length())
+    out.push(("bin", bname))
+    out.push(("bin", bname + ".syms"))
+    return out
+  }
+  if cas_starts_with(ek, "testbin:") {
+    out.push(("testbin", slice_str(ek, 8, ek.length())))
+    return out
+  }
+  if cas_starts_with(ek, "testmeta:") {
+    out.push(("testmeta", slice_str(ek, 9, ek.length())))
+    return out
+  }
+  if cas_starts_with(ek, "wasmbin:") {
+    let wname = "wasm_" + slice_str(ek, 8, ek.length()) + ".wasm"
+    out.push(("bin", wname))
+    out.push(("bin", wname + ".syms"))
+    return out
+  }
+  if cas_starts_with(ek, "usig:") {
+    let uname = slice_str(ek, 5, ek.length())
+    out.push(("usig", uname + ".sig"))
+    out.push(("usig", uname + ".stub"))
+    out.push(("usig", uname + ".sigh"))
+    out.push(("usig", uname + ".fsig"))
+    out.push(("usig", uname + ".fsigh"))
+    return out
+  }
+  if cas_starts_with(ek, "fsum:") {
+    out.push(("usig", slice_str(ek, 5, ek.length()) + ".fsum"))
+    return out
+  }
+  if cas_starts_with(ek, "benchbin:") {
+    let bname = slice_str(ek, 9, ek.length())
+    out.push(("benchbin", bname))
+    out.push(("benchbin", bname + ".syms"))
+    out.push(("benchbin", bname + ".root.syms"))
+    return out
+  }
+  out.push(("sig", ek + ".pionsig"))
+  out.push(("sig", ek + ".pionstub"))
+  out.push(("ssa", ek + ".ssa"))
+  out.push(("ssa", ek + ".syms"))
+  out.push(("obj", ek + ".o"))
+  out.push(("obj", ek + ".d"))
+  out.push(("obj", ek + ".a"))
+  out.push(("obj", ek + ".res"))
+  out.push(("obj", ek + ".deps"))
+  out.push(("obj", ek + ".objs"))
+  out.push(("obj", ek + ".osha"))
+  out.push(("obj", ek + ".cmeta"))
+  out.push(("obj", ek + ".emb"))
+  out.push(("rt", ek + ".a"))
+  out.push(("bin", ek))
+  out.push(("bin", "wasm_" + ek + ".wasm"))
+  out.push(("bin", "wasm_" + ek + ".wasm.syms"))
+  out
+}
+
+///|
+/// The buckets `cas_key_files(ek)` can name, without building the file list:
+/// whether a row may hold a file is decided only once every one of them was
+/// enumerated (a bare key spans `sig/`, `ssa/`, `obj/`, `rt/` and `bin/`).
+pub fn cas_key_buckets(ek : String) -> Array[String] {
+  if !cas_is_safe_key(ek) {
+    return []
+  }
+  if cas_starts_with(ek, "nativebin:") || cas_starts_with(ek, "wasmbin:") {
+    return ["bin"]
+  }
+  if cas_starts_with(ek, "testbin:") {
+    return ["testbin"]
+  }
+  if cas_starts_with(ek, "testmeta:") {
+    return ["testmeta"]
+  }
+  if cas_starts_with(ek, "usig:") || cas_starts_with(ek, "fsum:") {
+    return ["usig"]
+  }
+  if cas_starts_with(ek, "benchbin:") {
+    return ["benchbin"]
+  }
+  ["sig", "ssa", "obj", "rt", "bin"]
+}
+
+///|
+/// The one recogniser of transient names in the CAS root or a bucket, shared by
+/// `pionc cache pack-ci`, `pionc cache prune` and the end-of-run sweep. It
+/// accepts only the exact shapes the compiler writes, never a substring, so a
+/// finished artifact whose name merely contains `.tmp.` (a package
+/// `report.tmp.old` gives `bin/report.tmp.old_<16 hex>`) is never taken for
+/// one: `<final>.tmp.<tag>` (`drv_tmp_path`, `<tag>` a `drv_tmp_tag` with its
+/// optional suffix, `cas_is_tmp_tag_tail`), the staging directories
+/// `.pion_ld.<pid>.<seq>` / `.pion_ws.<pid>.<seq>` / `.reaping.<n>[.<n>...]`,
+/// and the names older compilers wrote before every temporary went through
+/// `drv_tmp_path` (`<x>.s.<tag>`, `<x>.ssa.<tag>`, `<x>.raw.<tag>`,
+/// `.pion_uc.<tag>`), still found in restored caches. Artifact names end in a
+/// key or `_<16 hex>` (plus an extension), which no tag tail matches.
+pub fn cas_is_transient_name(name : String) -> Bool {
+  cas_is_dotted_digits_after(name, ".pion_ld.", 2) ||
+  cas_is_dotted_digits_after(name, ".pion_ws.", 2) ||
+  cas_is_dotted_digits_after(name, ".reaping.", 0) ||
+  (cas_starts_with(name, ".pion_uc.") && cas_is_tmp_tag_tail(slice_str(name, 9, name.length()))) ||
+  cas_is_tmp_name_with(name, ".tmp.") ||
+  cas_is_tmp_name_with(name, ".s.") ||
+  cas_is_tmp_name_with(name, ".ssa.") ||
+  cas_is_tmp_name_with(name, ".raw.")
+}
+
+///|
+/// The directory `pionc doctor` probes the C compiler in (under the system
+/// temporary directory): `pionc-doctor-<pid>-<seq>`. No transient shape
+/// (`cas_is_transient_name`) matches it, so even with `TMPDIR` set to the CAS
+/// root no sweep or `pack-ci` removes it while a probe runs.
+pub fn cas_doctor_probe_dir_name(pid : String, seq : String) -> String {
+  "pionc-doctor-" + pid + "-" + seq
+}
+
+///|
+fn cas_is_ascii_digits(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+///|
+/// `name` is `<prefix><n>.<n>...` (non-empty digit groups; exactly `groups` of
+/// them when `groups > 0`, at least one otherwise).
+fn cas_is_dotted_digits_after(name : String, prefix : String, groups : Int) -> Bool {
+  if !cas_starts_with(name, prefix) {
+    return false
+  }
+  let rest = slice_str(name, prefix.length(), name.length())
+  let mut n = 0
+  let mut start = 0
+  let mut i = 0
+  while i <= rest.length() {
+    if i == rest.length() || rest.code_unit_at(i) == 46 {
+      if !cas_is_ascii_digits(slice_str(rest, start, i)) {
+        return false
+      }
+      n = n + 1
+      start = i + 1
+    }
+    i = i + 1
+  }
+  groups == 0 || n == groups
+}
+
+///|
+/// `name` is `<x><mid><tag tail>` for its last `mid` (`x` non-empty).
+fn cas_is_tmp_name_with(name : String, mid : String) -> Bool {
+  let m = mid.length()
+  let mut at = name.length() - m
+  while at > 0 {
+    if slice_str(name, at, at + m) == mid {
+      return cas_is_tmp_tag_tail(slice_str(name, at + m, name.length()))
+    }
+    at = at - 1
+  }
+  false
+}
+
+///|
+/// A `drv_tmp_tag` (`<1..16 digits>_<12 lowercase hex>`) with at most one
+/// suffix the compiler appends to a temporary name: `_<1..6 digits>`,
+/// `.<1..6 digits>`, `.filelist`, `.rsp`, or a derived sidecar `.syms` (a
+/// profiled Wasm32 link's symbols) / `.s` (an embedded blob's assembly).
+fn cas_is_tmp_tag_tail(t : String) -> Bool {
+  let mut us = -1
+  let mut i = 0
+  while i < t.length() && us < 0 {
+    if t.code_unit_at(i) == 95 {
+      us = i
+    }
+    i = i + 1
+  }
+  if us < 1 || us > 16 || !cas_is_ascii_digits(slice_str(t, 0, us)) {
+    return false
+  }
+  let h = us + 1
+  if t.length() < h + 12 || !cas_is_lower_hex_slice(t, h, h + 12) {
+    return false
+  }
+  let rest = slice_str(t, h + 12, t.length())
+  if rest.length() == 0 || rest == ".filelist" || rest == ".rsp" || rest == ".syms" || rest == ".s" {
+    return true
+  }
+  let c0 = rest.code_unit_at(0)
+  (c0 == 95 || c0 == 46) && rest.length() >= 2 && rest.length() <= 7 && cas_is_ascii_digits(slice_str(rest, 1, rest.length()))
+}
+
+///|
+/// Whether a finished artifact `<bucket>/<name>` may legitimately hold 0 bytes:
+/// the text formats whose writer publishes empty content as a valid result
+/// (`drv_write_cas_text_atomic`): a package signature or stub with nothing
+/// public (`sig/*.pionsig`, `sig/*.pionstub`), a source file's unit signature,
+/// stub or function signatures with no declarations (`usig/*.sig`, `*.stub`,
+/// `*.fsig`) and a symbol sidecar of a unit with no symbols (`*.syms`). Objects,
+/// archives, binaries, hashes and metadata are never empty.
+pub fn cas_artifact_may_be_empty(bucket : String, name : String) -> Bool {
+  if bucket == "sig" {
+    return cas_ends_with(name, ".pionsig") || cas_ends_with(name, ".pionstub")
+  }
+  if bucket == "usig" {
+    return cas_ends_with(name, ".sig") || cas_ends_with(name, ".stub") || cas_ends_with(name, ".fsig")
+  }
+  if bucket == "ssa" || bucket == "bin" || bucket == "benchbin" {
+    return cas_ends_with(name, ".syms")
+  }
+  false
+}
+
+///|
+/// The `index.tsv` key that owns a finished artifact file `<bucket>/<name>`, for
+/// adopting files published without an index row (an interrupted run, a cache
+/// restored without its index): the inverse of the driver's key-to-files map
+/// (`cas_key_files`), which the caller checks the result against. `None`
+/// for names no key owns. Keys follow the bucket's prefix: `testbin:`,
+/// `testmeta:`, `benchbin:`, `nativebin:` / `wasmbin:` (`bin/`), `usig:` /
+/// `fsum:` (`usig/`) or a bare key (`obj/`, `sig/`, `ssa/`, `rt/`).
+pub fn cas_adoptable_key(bucket : String, name : String) -> Option[String] {
+  match cas_adoptable_external_obj_key(bucket, name) {
+    Some(k) => return Some(k)
+    None => ()
+  }
+  let key = if bucket == "obj" {
+    cas_strip_suffix_of(name, [".objs", ".osha", ".cmeta", ".deps", ".res", ".emb", ".o", ".d", ".a"])
+  } else if bucket == "sig" {
+    cas_strip_suffix_of(name, [".pionsig", ".pionstub"])
+  } else if bucket == "ssa" {
+    cas_strip_suffix_of(name, [".ssa", ".syms"])
+  } else if bucket == "rt" {
+    cas_strip_suffix_of(name, [".a"])
+  } else if bucket == "usig" {
+    match cas_strip_suffix_of(name, [".fsum"]) {
+      Some(b) => Some("fsum:" + b)
+      None =>
+        match cas_strip_suffix_of(name, [".fsigh", ".fsig", ".sigh", ".sig", ".stub"]) {
+          Some(b) => Some("usig:" + b)
+          None => None
+        }
+    }
+  } else if bucket == "testmeta" {
+    if cas_ends_with(name, ".tsv") { Some("testmeta:" + name) } else { None }
+  } else if bucket == "testbin" {
+    // `uctmp_<64 hex>`: a one-run private link of a deduplicated test binary
+    // (`tmp_uc_tag`), never hit by a later run: swept, not adopted.
+    if cas_starts_with(name, "uctmp_") { None } else { Some("testbin:" + name) }
+  } else if bucket == "bin" {
+    let stem = match cas_strip_suffix_of(name, [".syms"]) {
+      Some(b) => b
+      None => name
+    }
+    // `wasm_<CAS key>.wasm` (a full 64-hex key) is a workspace Wasm32 binary
+    // (`wasmbin:`); any other name is `nativebin:<name>`, a single-file Wasm32
+    // build's `<stem>_<16 hex>.wasm` included (stem `wasm` too).
+    let mid = if cas_starts_with(stem, "wasm_") && cas_ends_with(stem, ".wasm") && stem.length() > 10 {
+      slice_str(stem, 5, stem.length() - 5)
+    } else {
+      ""
+    }
+    if (mid.length() == 65 && cas_fp_is_semantic(mid)) || (mid.length() == 64 && cas_is_lower_hex_slice(mid, 0, 64)) {
+      Some("wasmbin:" + mid)
+    } else {
+      Some("nativebin:" + stem)
+    }
+  } else if bucket == "benchbin" {
+    match cas_strip_suffix_of(name, [".root.syms", ".syms"]) {
+      Some(b) => Some("benchbin:" + b)
+      None => Some("benchbin:" + name)
+    }
+  } else {
+    None
+  }
+  match key {
+    Some(k) => if cas_is_safe_key(k) { Some(k) } else { None }
+    None => None
+  }
+}
+
+///|
+/// Every key whose `cas_key_files` hold `<bucket>/<name>`, the adoption key
+/// (`cas_adoptable_key`) first: the per-file ownership test of adoption, which
+/// looks these few keys up in the index instead of expanding every row's file
+/// list. A name has more than one only in `bin/`, where a bare key also owns
+/// `<key>` and `wasm_<key>.wasm[.syms]`, and `nativebin:wasm_<key>.wasm` the
+/// same file as `wasmbin:<key>`.
+pub fn cas_file_owner_keys(bucket : String, name : String) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(k : String) {
+    if cas_is_safe_key(k) && !out.contains(k) {
+      out.push(k)
+    }
+  }
+  match cas_adoptable_key(bucket, name) {
+    Some(k) => add(k)
+    None => ()
+  }
+  if bucket == "bin" {
+    add(name)
+    let stem = match cas_strip_suffix_of(name, [".syms"]) {
+      Some(b) => b
+      None => name
+    }
+    add("nativebin:" + stem)
+    if cas_starts_with(stem, "wasm_") && cas_ends_with(stem, ".wasm") && stem.length() > 10 {
+      let mid = slice_str(stem, 5, stem.length() - 5)
+      add(mid)
+      add("wasmbin:" + mid)
+    }
+  }
+  out
+}
+
+///|
 /// Returns the CAS index key for a cross-toolchain reusable external artifact in
 /// `obj/` (`cstub_<64hex>.o`, `cstub_dep_<64hex>.deps`, `rc_<64hex>.res`), or
 /// `None` for any other bucket/filename. Used by automatic post-run orphan

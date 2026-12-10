@@ -3747,8 +3747,9 @@ static int pion_cli_win_dispose_bound_child(const BY_HANDLE_FILE_INFORMATION *pa
 }
 
 /* Length-prefixed listing (`<byte_len>:<utf8_name>\n`) so filenames containing
- * newlines or arbitrary UTF-8 round-trip losslessly. */
-char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
+ * newlines or arbitrary UTF-8 round-trip losslessly. With `sizes`, each name is
+ * followed by `\t<bytes>` (`-1` for a directory or reparse point). */
+static char *pion_cli_cas_list_bucket_impl(const char *cache_dir, const char *bucket, int sizes) {
     wchar_t *bucket_final = NULL;
     HANDLE hb = INVALID_HANDLE_VALUE;
     if (!bucket || !bucket[0]) {
@@ -3789,12 +3790,24 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         char *u8 = pion_cli_wide_to_cstr(fd.cFileName, (DWORD)wcslen(fd.cFileName));
-        if (!u8) continue;
+        if (!u8) {
+            if (sizes) { free(out); FindClose(h); CloseHandle(hb); return NULL; }
+            continue;
+        }
         size_t ul = strlen(u8);
         char hdr[32];
         int hl = snprintf(hdr, sizeof(hdr), "%zu:", ul);
-        if (hl <= 0 || len + (size_t)hl + ul + 2 > cap) {
-            size_t need = len + (size_t)(hl > 0 ? hl : 0) + ul + 2;
+        char tail[32];
+        int tl = 0;
+        if (sizes) {
+            long long sz = (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+                ? -1LL
+                : (long long)((((unsigned long long)fd.nFileSizeHigh) << 32) | (unsigned long long)fd.nFileSizeLow);
+            tl = snprintf(tail, sizeof(tail), "\t%lld", sz);
+            if (tl < 0) tl = 0;
+        }
+        if (hl <= 0 || len + (size_t)hl + ul + (size_t)tl + 2 > cap) {
+            size_t need = len + (size_t)(hl > 0 ? hl : 0) + ul + (size_t)tl + 2;
             size_t nc = cap * 2;
             while (nc < need) nc *= 2;
             char *nb = (char *)realloc(out, nc);
@@ -3806,13 +3819,32 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
         len += (size_t)hl;
         memcpy(out + len, u8, ul);
         len += ul;
+        if (tl > 0) {
+            memcpy(out + len, tail, (size_t)tl);
+            len += (size_t)tl;
+        }
         out[len++] = '\n';
         out[len] = '\0';
         free(u8);
     } while (FindNextFileW(h, &fd));
+    /* With `sizes`, only ERROR_NO_MORE_FILES ends an enumeration. */
+    if (sizes && GetLastError() != ERROR_NO_MORE_FILES) {
+        free(out);
+        FindClose(h);
+        CloseHandle(hb);
+        return NULL;
+    }
     FindClose(h);
     CloseHandle(hb);
     return out;
+}
+
+char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
+    return pion_cli_cas_list_bucket_impl(cache_dir, bucket, 0);
+}
+
+char *pion_cli_cas_list_bucket_sizes_nofollow(const char *cache_dir, const char *bucket) {
+    return pion_cli_cas_list_bucket_impl(cache_dir, bucket, 1);
 }
 
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
@@ -4091,8 +4123,11 @@ static int pion_cli_open_bucket_fd(const char *cache_dir, const char *bucket) {
 }
 
 /* Length-prefixed listing (`<byte_len>:<raw_name>\n`) so filenames containing
- * newlines or arbitrary bytes round-trip losslessly. */
-char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
+ * newlines or arbitrary bytes round-trip losslessly. With `sizes`, each name is
+ * followed by `\t<bytes>` (`-1` for anything but a regular file, never
+ * following a symlink), and an entry whose state cannot be read (anything but
+ * ENOENT) or a `readdir` that stops on an error fails the whole listing (NULL). */
+static char *pion_cli_cas_list_bucket_impl(const char *cache_dir, const char *bucket, int sizes) {
     int bfd = (bucket && bucket[0])
         ? pion_cli_open_bucket_fd(cache_dir, bucket)
         : ((cache_dir && cache_dir[0])
@@ -4109,15 +4144,43 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
     if (!out) { closedir(dp); return NULL; }
     out[0] = '\0';
     struct dirent *de;
-    while ((de = readdir(dp)) != NULL) {
+    for (;;) {
+        errno = 0;
+        de = readdir(dp);
+        if (de == NULL) {
+            /* With `sizes`, a listing cut short by an error is no enumeration. */
+            if (sizes && errno != 0) {
+                free(out);
+                closedir(dp);
+                return NULL;
+            }
+            break;
+        }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         size_t nl = strlen(de->d_name);
         char hdr[32];
         int hl = snprintf(hdr, sizeof(hdr), "%zu:", nl);
         if (hl <= 0) continue;
-        if (len + (size_t)hl + nl + 2 > cap) {
+        char tail[32];
+        int tl = 0;
+        if (sizes) {
+            struct stat st;
+            long long sz = -1LL;
+            if (fstatat(dirfd(dp), de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (S_ISREG(st.st_mode)) sz = (long long)st.st_size;
+            } else if (errno != ENOENT) {
+                /* An entry whose state cannot be read: the bucket was not
+                 * enumerated (a vanished entry is just absent). */
+                free(out);
+                closedir(dp);
+                return NULL;
+            }
+            tl = snprintf(tail, sizeof(tail), "\t%lld", sz);
+            if (tl < 0) tl = 0;
+        }
+        if (len + (size_t)hl + nl + (size_t)tl + 2 > cap) {
             size_t nc = cap * 2;
-            while (nc < len + (size_t)hl + nl + 2) nc *= 2;
+            while (nc < len + (size_t)hl + nl + (size_t)tl + 2) nc *= 2;
             char *nb = (char *)realloc(out, nc);
             if (!nb) { free(out); closedir(dp); return NULL; }
             out = nb;
@@ -4127,11 +4190,23 @@ char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucke
         len += (size_t)hl;
         memcpy(out + len, de->d_name, nl);
         len += nl;
+        if (tl > 0) {
+            memcpy(out + len, tail, (size_t)tl);
+            len += (size_t)tl;
+        }
         out[len++] = '\n';
         out[len] = '\0';
     }
     closedir(dp);
     return out;
+}
+
+char *pion_cli_cas_list_bucket_nofollow(const char *cache_dir, const char *bucket) {
+    return pion_cli_cas_list_bucket_impl(cache_dir, bucket, 0);
+}
+
+char *pion_cli_cas_list_bucket_sizes_nofollow(const char *cache_dir, const char *bucket) {
+    return pion_cli_cas_list_bucket_impl(cache_dir, bucket, 1);
 }
 
 int32_t pion_cli_cas_unlink_in_bucket_nofollow(const char *cache_dir, const char *bucket, const char *name) {
