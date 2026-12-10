@@ -35027,35 +35027,40 @@ fn drv_pkg_matches_name_set(node : PkgNodeInput, names : Map[String, Bool]) -> B
 }
 
 ///|
-fn drv_prepare_ws_tests_loaded(
+/// One manifest group's `pionc test` selection, computed before any build so
+/// the selections of several command-line roots can be deduplicated against
+/// each other (`drv_run_tests_cmd`).
+struct DrvWsTestSel {
+  topo_order : Array[Int]
+  node_to_topo : Array[Int]
+  trans : DrvTrans
+  /// Node indices to test, in reporting order within the group.
+  selected : Array[Int]
+  /// First CLI target slot that reaches each selected node.
+  selected_slots : Array[Int]
+  /// Each selected node's test closure (topo indices).
+  clos : Array[Array[Int]]
+  /// Each selected node's test identity: equal keys build and run the same
+  /// test binary (`drv_ws_test_identity_key`).
+  keys : Array[String]
+  /// Canonical dirs of every selected node.
+  canons : Array[String]
+  /// Canonical dirs of local path dependencies skipped without `--deps`.
+  skipped_canons : Array[String]
+}
+
+///|
+fn drv_select_ws_tests(
   world : World,
   ws : DrvWsLoad,
   root_dir : String,
-  as_json : Bool,
-  filter : String,
-  cli_libs : Array[String],
   explicit_member_dirs : Array[String],
   slot_indices : Array[Int],
   slot_member_canons : Array[String],
   only_pkgs : Array[String],
   exclude_pkgs : Array[String],
   no_deps : Bool,
-  jobs : Int,
-  active_target : String,
-  release : Bool,
-  no_run : Bool,
-  pin : DrvCasPinSession,
-  out_tested : Array[String],
-  out_tested_slots : Array[Int],
-  out_native_jobs : Array[Option[DrvTestJob]],
-  out_wasm_jobs : Array[Option[DrvWasmTestJob]],
-  out_temp_ssas : Array[String],
-  out_input_paths : Array[String],
-  out_inputs_incomplete : Array[Bool],
-  out_trace_ms : Array[Int64],
-) -> Result[Int, String] {
-  let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
-  let t_start = clock_now_ms(world)
+) -> Result[DrvWsTestSel, String] {
   let nodes = ws.nodes
   let names : Array[String] = []
   let dep_lists : Array[Array[String]] = []
@@ -35069,7 +35074,8 @@ fn drv_prepare_ws_tests_loaded(
   if topo.diagnostics.length() > 0 {
     return Err(check_result_to_json(topo.diagnostics))
   }
-  let n = topo.order.length()
+  let topo_order = topo.order
+  let n = topo_order.length()
   let node_to_topo : Array[Int] = []
   ni = 0
   while ni < nodes.length() {
@@ -35078,16 +35084,19 @@ fn drv_prepare_ws_tests_loaded(
   }
   let mut k = 0
   while k < n {
-    node_to_topo[topo.order[k]] = k
+    node_to_topo[topo_order[k]] = k
     k = k + 1
   }
-  let trans = drv_trans_deps(nodes, topo.order)
+  let trans = drv_trans_deps(nodes, topo_order)
 
   let canon_to_node : Map[String, Int] = Map([])
+  let node_canons : Array[String] = []
   let node_first_slot : Array[Int] = []
   ni = 0
   while ni < nodes.length() {
-    canon_to_node.set(drv_canon_dir(world, nodes[ni].dir), ni)
+    let nc = drv_canon_dir(world, nodes[ni].dir)
+    canon_to_node.set(nc, ni)
+    node_canons.push(nc)
     node_first_slot.push(-1)
     ni = ni + 1
   }
@@ -35115,7 +35124,7 @@ fn drv_prepare_ws_tests_loaded(
             let td = trans.topo[tk]
             let mut u = 0
             while u < td.length() {
-              let dep_ni = topo.order[td[u]]
+              let dep_ni = topo_order[td[u]]
               if node_first_slot[dep_ni] < 0 {
                 node_first_slot[dep_ni] = sli
               }
@@ -35144,7 +35153,7 @@ fn drv_prepare_ws_tests_loaded(
   }
 
   let raw_selected : Array[Int] = []
-  let mut deps_skipped = 0
+  let skipped_canons : Array[String] = []
   if only_pkgs.length() > 0 {
     ni = 0
     while ni < nodes.length() {
@@ -35172,7 +35181,7 @@ fn drv_prepare_ws_tests_loaded(
             let td = trans.topo[tk]
             let mut u = 0
             while u < td.length() {
-              let dep_ni = topo.order[td[u]]
+              let dep_ni = topo_order[td[u]]
               if !drv_is_git_source_id(nodes[dep_ni].source_id) &&
                 !sel_seen.contains(dep_ni) {
                 sel_seen.set(dep_ni, true)
@@ -35198,12 +35207,12 @@ fn drv_prepare_ws_tests_loaded(
         let td = trans.topo[tk]
         let mut u = 0
         while u < td.length() {
-          let dep_ni = topo.order[td[u]]
+          let dep_ni = topo_order[td[u]]
           if !sel_seen.contains(dep_ni) &&
             !skipped_seen.contains(dep_ni) &&
             !drv_is_git_source_id(nodes[dep_ni].source_id) {
             skipped_seen.set(dep_ni, true)
-            deps_skipped = deps_skipped + 1
+            skipped_canons.push(node_canons[dep_ni])
           }
           u = u + 1
         }
@@ -35250,11 +35259,10 @@ fn drv_prepare_ws_tests_loaded(
     while ni < nodes.length() {
       let local = !drv_is_git_source_id(nodes[ni].source_id) && !nodes[ni].test_only
       if no_deps {
-        let node_abs = drv_canon_dir(world, nodes[ni].dir)
-        if no_deps_dirs.contains(node_abs) {
+        if no_deps_dirs.contains(node_canons[ni]) {
           raw_selected.push(ni)
         } else if local {
-          deps_skipped = deps_skipped + 1
+          skipped_canons.push(node_canons[ni])
         }
       } else if local {
         raw_selected.push(ni)
@@ -35274,24 +35282,219 @@ fn drv_prepare_ws_tests_loaded(
     }
     ri = ri + 1
   }
+  let name_to_canon : Map[String, String] = Map([])
+  ni = 0
+  while ni < nodes.length() {
+    name_to_canon.set(nodes[ni].name, node_canons[ni])
+    ni = ni + 1
+  }
+  // Each tested package's own test graph: its production closure plus its
+  // `[dev-dependencies]` and their production closures (never propagated).
+  let clos : Array[Array[Int]] = []
+  let keys : Array[String] = []
+  let canons : Array[String] = []
+  let mut si = 0
+  while si < selected.length() {
+    let c = drv_test_closure(nodes, topo_order, trans, node_to_topo[selected[si]])
+    clos.push(c)
+    keys.push(
+      drv_ws_test_identity_key(nodes, topo_order, node_canons, name_to_canon, selected[si], c),
+    )
+    canons.push(node_canons[selected[si]])
+    si = si + 1
+  }
+  Ok(DrvWsTestSel::{
+    topo_order: topo_order,
+    node_to_topo: node_to_topo,
+    trans: trans,
+    selected: selected,
+    selected_slots: selected_slots,
+    clos: clos,
+    keys: keys,
+    canons: canons,
+    skipped_canons: skipped_canons,
+  })
+}
+
+///|
+/// `sel` without the packages an earlier group already prepared (`prepared`),
+/// each kept package reporting at the first CLI slot reaching its identity.
+fn drv_ws_test_sel_unclaimed(
+  sel : DrvWsTestSel,
+  prepared : Map[String, Bool],
+  key_min_slot : Map[String, Int],
+) -> DrvWsTestSel {
+  let selected : Array[Int] = []
+  let slots : Array[Int] = []
+  let clos : Array[Array[Int]] = []
+  let keys : Array[String] = []
+  let canons : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < sel.selected.length() {
+    let key = sel.keys[i]
+    if !prepared.contains(key) && !seen.contains(key) {
+      seen.set(key, true)
+      selected.push(sel.selected[i])
+      slots.push(match key_min_slot.get(key) {
+        Some(s) => if s < sel.selected_slots[i] { s } else { sel.selected_slots[i] }
+        None => sel.selected_slots[i]
+      })
+      clos.push(sel.clos[i])
+      keys.push(key)
+      canons.push(sel.canons[i])
+    }
+    i = i + 1
+  }
+  DrvWsTestSel::{
+    ..sel,
+    selected: selected,
+    selected_slots: slots,
+    clos: clos,
+    keys: keys,
+    canons: canons,
+  }
+}
+
+///|
+fn drv_key_field(sb : StringBuilder, s : String) -> Unit {
+  sb.write_string(s.length().to_string())
+  sb.write_string(":")
+  sb.write_string(s)
+}
+
+///|
+fn drv_key_fields(sb : StringBuilder, xs : Array[String]) -> Unit {
+  sb.write_string("[")
+  sb.write_string(xs.length().to_string())
+  let mut i = 0
+  while i < xs.length() {
+    sb.write_string(",")
+    drv_key_field(sb, xs[i])
+    i = i + 1
+  }
+  sb.write_string("]")
+}
+
+///|
+/// Identity of the package at canonical dir `node_canons[ni]` as one entry of
+/// a test identity: its manifest name, git source (path packages are fully
+/// identified by their dir) and each resolved edge as `alias=<dep identity
+/// dir>`. Internal graph names (`core__<hash>`) and display paths are left out:
+/// they differ between a group where the package is the root and one where it
+/// is a dependency, without changing what is compiled.
+fn drv_ws_test_node_entry(
+  sb : StringBuilder,
+  node : PkgNodeInput,
+  canon : String,
+  name_to_canon : Map[String, String],
+  deps : Array[String],
+  aliases : Array[String],
+) -> Unit {
+  drv_key_field(sb, canon)
+  drv_key_field(sb, node.declared_name)
+  drv_key_field(sb, if drv_is_git_source_id(node.source_id) { node.source_id } else { "" })
+  let edges : Array[String] = []
+  let mut i = 0
+  while i < deps.length() {
+    let esb = StringBuilder()
+    drv_key_field(esb, if i < aliases.length() { aliases[i] } else { deps[i] })
+    drv_key_field(esb, match name_to_canon.get(deps[i]) {
+      Some(c) => c
+      None => "?" + deps[i]
+    })
+    edges.push(esb.to_string())
+    i = i + 1
+  }
+  drv_sort_strings(edges)
+  drv_key_fields(sb, edges)
+}
+
+///|
+/// Identity of testing node `ni`: its own entry (with `[dev-dependencies]`
+/// edges) plus the entry of every package of its test closure. Two
+/// command-line roots that reach the same package through different lockfiles
+/// or sources get different keys and both test it; equal keys load the same
+/// sources with the same resolved imports, so one test run stands for both.
+/// Closure entries are sorted so the key does not depend on a group's node
+/// order.
+fn drv_ws_test_identity_key(
+  nodes : Array[PkgNodeInput],
+  order : Array[Int],
+  node_canons : Array[String],
+  name_to_canon : Map[String, String],
+  ni : Int,
+  clos : Array[Int],
+) -> String {
+  let node = nodes[ni]
+  let sb = StringBuilder()
+  sb.write_string("wstest_v1;")
+  drv_ws_test_node_entry(sb, node, node_canons[ni], name_to_canon, node.deps, node.dep_aliases)
+  drv_ws_test_node_entry(
+    sb,
+    node,
+    node_canons[ni],
+    name_to_canon,
+    node.dev_deps,
+    node.dev_dep_aliases,
+  )
+  let entries : Array[String] = []
+  let mut u = 0
+  while u < clos.length() {
+    let di = order[clos[u]]
+    let d = nodes[di]
+    let esb = StringBuilder()
+    drv_ws_test_node_entry(esb, d, node_canons[di], name_to_canon, d.deps, d.dep_aliases)
+    entries.push(esb.to_string())
+    u = u + 1
+  }
+  drv_sort_strings(entries)
+  drv_key_fields(sb, entries)
+  sb.to_string()
+}
+
+///|
+fn drv_prepare_ws_tests_loaded(
+  world : World,
+  ws : DrvWsLoad,
+  as_json : Bool,
+  filter : String,
+  cli_libs : Array[String],
+  sel : DrvWsTestSel,
+  jobs : Int,
+  active_target : String,
+  release : Bool,
+  no_run : Bool,
+  pin : DrvCasPinSession,
+  out_tested : Array[String],
+  out_tested_slots : Array[Int],
+  out_native_jobs : Array[Option[DrvTestJob]],
+  out_wasm_jobs : Array[Option[DrvWasmTestJob]],
+  out_temp_ssas : Array[String],
+  out_input_paths : Array[String],
+  out_inputs_incomplete : Array[Bool],
+  out_trace_ms : Array[Int64],
+) -> Result[Unit, String] {
+  let trace = drv_env_str(world, "PION_CAS_TRACE") == "1"
+  let t_start = clock_now_ms(world)
+  let nodes = ws.nodes
+  let topo_order = sel.topo_order
+  let node_to_topo = sel.node_to_topo
+  let trans = sel.trans
+  let n = topo_order.length()
+  let selected = sel.selected
+  let selected_slots = sel.selected_slots
+  let sel_clos = sel.clos
   if selected.length() == 0 {
-    return Ok(deps_skipped)
+    return Ok(())
   }
   let need : Array[Bool] = []
-  k = 0
+  let mut k = 0
   while k < n {
     need.push(false)
     k = k + 1
   }
-  // Each tested package's own test graph: its production closure plus its
-  // `[dev-dependencies]` and their production closures (never propagated).
-  let sel_clos : Array[Array[Int]] = []
   let mut si = 0
-  while si < selected.length() {
-    sel_clos.push(drv_test_closure(nodes, topo.order, trans, node_to_topo[selected[si]]))
-    si = si + 1
-  }
-  si = 0
   while si < selected.length() {
     let td = sel_clos[si]
     let mut u = 0
@@ -35315,7 +35518,7 @@ fn drv_prepare_ws_tests_loaded(
     k = 0
     while k < n {
       if need[k] {
-        let node = nodes[topo.order[k]]
+        let node = nodes[topo_order[k]]
         let td = trans.topo[k]
         let k_imports : Array[ImportedPkg] = []
         let mut u = 0
@@ -35402,7 +35605,7 @@ fn drv_prepare_ws_tests_loaded(
           Some(ip) => k_imports.push(ip)
           None => ()
         }
-        dep_names.push(nodes[topo.order[tu]].name)
+        dep_names.push(nodes[topo_order[tu]].name)
         ssa_units.push(dep_ssas[tu])
         u = u + 1
       }
@@ -35458,10 +35661,10 @@ fn drv_prepare_ws_tests_loaded(
       out_wasm_jobs.push(local_wasm[si])
       si = si + 1
     }
-    return Ok(deps_skipped)
+    return Ok(())
   }
   let t_loaded = clock_now_ms(world)
-  let built = match drv_build_needed_objects(world, nodes, topo.order, trans, need, jobs, as_json, active_target, release, pin) {
+  let built = match drv_build_needed_objects(world, nodes, topo_order, trans, need, jobs, as_json, active_target, release, pin) {
     Err(msg) => return Err(msg)
     Ok(v) => v
   }
@@ -35515,7 +35718,7 @@ fn drv_prepare_ws_tests_loaded(
   match drv_compile_ws_c_sources_parallel(
     world,
     nodes,
-    topo.order,
+    topo_order,
     need_cstub,
     is_selected,
     qbe_target,
@@ -35560,7 +35763,7 @@ fn drv_prepare_ws_tests_loaded(
       let rc_keys : Array[String] = []
       match drv_compile_pkg_rc_sources(
         world,
-        nodes[topo.order[k]],
+        nodes[topo_order[k]],
         qbe_target,
         cache_dir,
         trace,
@@ -35595,7 +35798,7 @@ fn drv_prepare_ws_tests_loaded(
         let trc_keys : Array[String] = []
         match drv_compile_pkg_rc_sources(
           world,
-          nodes[topo.order[k]],
+          nodes[topo_order[k]],
           qbe_target,
           cache_dir,
           trace,
@@ -35718,7 +35921,7 @@ fn drv_prepare_ws_tests_loaded(
       world,
       autolink_memo,
       nodes,
-      topo.order,
+      topo_order,
       clos,
       node,
       tk,
@@ -35759,8 +35962,8 @@ fn drv_prepare_ws_tests_loaded(
         ws_pkg_cwd,
         tpaths,
         tsources,
-        drv_sorted_copy(drv_topo_names_of(nodes, topo.order, clos)),
-        drv_topo_names_of(nodes, topo.order, clos),
+        drv_sorted_copy(drv_topo_names_of(nodes, topo_order, clos)),
+        drv_topo_names_of(nodes, topo_order, clos),
         built.sig_hashes,
         built.stub_hashes,
         deps.dep_objs,
@@ -35935,7 +36138,7 @@ fn drv_prepare_ws_tests_loaded(
       let imports = drv_ensure_ws_imports(
         world,
         nodes,
-        topo.order,
+        topo_order,
         drv_trans_with_closure(trans.topo, tk, clos),
         built.stub_paths,
         serial_loaded,
@@ -35979,7 +36182,7 @@ fn drv_prepare_ws_tests_loaded(
         let test_res = emit_qbe_test_package_target_release_opts(
           cr.pkg,
           cr.tc,
-          drv_topo_names_of(nodes, topo.order, clos),
+          drv_topo_names_of(nodes, topo_order, clos),
           qbe_target,
           release,
           nat_j2_mask,
@@ -36059,7 +36262,7 @@ fn drv_prepare_ws_tests_loaded(
     let topo_entries : Array[String] = []
     k = 0
     while k < n {
-      let unode = nodes[topo.order[k]]
+      let unode = nodes[topo_order[k]]
       let sp = built.stub_paths[k]
       let pack_fb = need[k] && (sp.length() == 0 || !drv_is_nonempty_regular_file(world, sp))
       let fb_paths = if pack_fb { drv_pack_str_list(unode.paths) } else { "" }
@@ -36110,7 +36313,7 @@ fn drv_prepare_ws_tests_loaded(
           node.name,
           drv_pack_str_list(miss_tpaths[mi]),
           drv_pack_str_list(miss_tsources[mi]),
-          drv_pack_str_list(drv_topo_names_of(nodes, topo.order, sel_clos[cur_si])),
+          drv_pack_str_list(drv_topo_names_of(nodes, topo_order, sel_clos[cur_si])),
           miss_pkg_roots[mi],
           drv_pack_str_list(drv_node_test_view(node).dep_aliases),
           drv_pack_str_list(drv_node_test_view(node).deps),
@@ -36505,7 +36708,7 @@ fn drv_prepare_ws_tests_loaded(
     out_trace_ms[1] = out_trace_ms[1] + (t_built - t_loaded)
     out_trace_ms[2] = out_trace_ms[2] + (t_checked - t_built)
   }
-  Ok(deps_skipped)
+  Ok(())
 }
 
 ///|
@@ -36950,26 +37153,96 @@ fn drv_run_tests_cmd(
         Ok(_) => ()
       }
     }
-    let mut total_deps_skipped = 0
+    // Select every group's packages before building anything. Several
+    // command-line roots (independent packages, or a root that is also another
+    // root's path dependency) can reach the same package: a package whose test
+    // identity (`drv_ws_test_identity_key`: canonical dir + resolved test
+    // graph) was already prepared by an earlier group is neither built nor run
+    // again, and reports at the first CLI slot that reaches it. Different
+    // lockfiles / sources give different identities, so both keep their run.
+    let sels : Array[Option[DrvWsTestSel]] = []
+    let key_min_slot : Map[String, Int] = Map([])
+    let tested_canons : Map[String, Bool] = Map([])
     gi = 0
     while gi < groups.length() {
       match ws_loads[gi] {
         Some(ws) => {
           let g = groups[gi]
           let edirs : Array[String] = if g.all_members { [] } else { g.explicit_member_dirs }
-          match drv_prepare_ws_tests_loaded(
+          match drv_select_ws_tests(
             world,
             ws,
             g.root_dir,
-            as_json,
-            filter,
-            cli_libs,
             edirs,
             g.slot_indices,
             g.slot_member_canons,
             only_pkgs,
             exclude_pkgs,
             no_deps,
+          ) {
+            Err(msg) => {
+              if as_json {
+                drv_cas_pin_close(world, pin)
+                return drv_test_fail(world, true, msg)
+              }
+              let _ = drv_test_fail(world, false, msg)
+              had_prep_err = true
+              sels.push(None)
+            }
+            Ok(sel) => {
+              let mut ki = 0
+              while ki < sel.keys.length() {
+                let slot = sel.selected_slots[ki]
+                match key_min_slot.get(sel.keys[ki]) {
+                  Some(s0) => if slot < s0 { key_min_slot.set(sel.keys[ki], slot) }
+                  None => key_min_slot.set(sel.keys[ki], slot)
+                }
+                tested_canons.set(sel.canons[ki], true)
+                ki = ki + 1
+              }
+              sels.push(Some(sel))
+            }
+          }
+        }
+        None => sels.push(None)
+      }
+      gi = gi + 1
+    }
+    // Local path dependencies left untested, counted once per canonical dir
+    // across all roots, and not at all when another root tests them.
+    let skipped_seen : Map[String, Bool] = Map([])
+    let mut total_deps_skipped = 0
+    gi = 0
+    while gi < sels.length() {
+      match sels[gi] {
+        Some(sel) => {
+          let mut ci = 0
+          while ci < sel.skipped_canons.length() {
+            let c = sel.skipped_canons[ci]
+            if !tested_canons.contains(c) && !skipped_seen.contains(c) {
+              skipped_seen.set(c, true)
+              total_deps_skipped = total_deps_skipped + 1
+            }
+            ci = ci + 1
+          }
+        }
+        None => ()
+      }
+      gi = gi + 1
+    }
+    let prepared_keys : Map[String, Bool] = Map([])
+    gi = 0
+    while gi < groups.length() {
+      match (ws_loads[gi], sels[gi]) {
+        (Some(ws), Some(sel0)) => {
+          let sel = drv_ws_test_sel_unclaimed(sel0, prepared_keys, key_min_slot)
+          match drv_prepare_ws_tests_loaded(
+            world,
+            ws,
+            as_json,
+            filter,
+            cli_libs,
+            sel,
             jobs,
             active_target,
             release,
@@ -36993,10 +37266,18 @@ fn drv_run_tests_cmd(
               let _ = drv_test_fail(world, false, msg)
               had_prep_err = true
             }
-            Ok(ds) => total_deps_skipped = total_deps_skipped + ds
+            Ok(_) => {
+              // Only a successfully prepared group covers its packages: when a
+              // text-mode group fails, later roots still test what they share.
+              let mut ki = 0
+              while ki < sel.keys.length() {
+                prepared_keys.set(sel.keys[ki], true)
+                ki = ki + 1
+              }
+            }
           }
         }
-        None => ()
+        _ => ()
       }
       gi = gi + 1
     }

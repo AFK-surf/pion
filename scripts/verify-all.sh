@@ -739,6 +739,8 @@ sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC2"
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC2"
+# E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
+sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC2"
 # E2E: `[link.<target>]`, `[link.test]`, `[link.test.<os>]`, `[link.test.<target>]` native link sections.
 sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC2"
 # E2E: `[dev-dependencies]` (test-only loading, production exclusion, E_DEV_DEPENDENCY_IMPORT, pion.lock, add --dev/update/remove).

@@ -1028,6 +1028,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_release/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/wasm_test_batch/run_e2e.sh" "$PIONC"
 # E2E: `pionc test --no-run [-o <out>]` and decoupled dependency cache (`PION_DEP_CACHE_DIR`/`PION_GIT_CACHE_DIR`/`PION_REGISTRY_CACHE_DIR`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_norun_and_dep_cache/run_e2e.sh" "$PIONC"
+# E2E: `pionc test --deps <root>...` tests a package shared by several roots once (identity = canonical dir + resolved test graph).
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/test_deps_multiroot_dedup/run_e2e.sh" "$PIONC"
 # E2E: `[link.test]` / `[link.test.<os>]` test-only native link sections (direct + transitive, isolated from `pionc build`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_link_test_section/run_e2e.sh" "$PIONC"
 # E2E: Native host Linux fast linker (`ld.mold` / `ld.lld`) auto-probe, gating, opt-outs & CAS isolation.
