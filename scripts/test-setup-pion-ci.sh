@@ -361,6 +361,27 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
     check("hit.both_skip", s11.out.get("save-cas") == "false" and s11.out.get("save-git") == "false" and "exact cache hit" in s11.out.get("skip-reason", ""), s11.out)
     s11b = Run(tmp, "save", save_env(r11, PION_SETUP_CAS_HIT="false", PION_SETUP_GIT_HIT="true"))
     check("hit.git_only_hit", s11b.out.get("save-cas") == "true" and s11b.out.get("save-git") == "false", s11b.out)
+    # 11c. No git dependencies: an empty (or transient-only) git cache dir is never saved
+    r11c, cas11c, git11c = restore_for_save(os.path.join(tmp, "s11c"))
+    shutil.rmtree(git11c)
+    write(os.path.join(git11c, "repos-v2", "r2"))  # dropped by the pack, leaving no regular file
+    s11c = Run(tmp, "save", save_env(r11c))
+    check("emptygit.rc", s11c.proc.returncode == 0, s11c.log)
+    check("emptygit.skip_git", s11c.out.get("save-cas") == "true" and s11c.out.get("save-git") == "false" and s11c.out.get("skip-reason") == "", s11c.out)
+    check("emptygit.log", "git cache dir empty; skipping git cache save" in s11c.log, s11c.log)
+    shutil.rmtree(git11c)
+    s11d = Run(tmp, "save", save_env(r11c))
+    check("emptygit.missing_dir", s11d.proc.returncode == 0 and s11d.out.get("save-git") == "false" and s11d.out.get("save-cas") == "true", (s11d.out, s11d.log))
+    s11e = Run(tmp, "save", save_env(r11c, PION_SETUP_CAS_HIT="true"))
+    check("emptygit.cas_hit_reason", s11e.out.get("save-cas") == "false" and s11e.out.get("save-git") == "false" and "git cache dir empty" in s11e.out.get("skip-reason", ""), s11e.out)
+    check("emptygit.cas_hit_no_pack", "setup-pion: pack" not in s11e.log, s11e.log)
+    write(os.path.join(git11c, "repos-v2", "r2"))  # transient only: empty once packed
+    s11g = Run(tmp, "save", save_env(r11c, PION_SETUP_CAS_HIT="true"))
+    check("emptygit.cas_hit_transient_packs", "setup-pion: pack" in s11g.log and not os.path.lexists(os.path.join(git11c, "repos-v2")), s11g.log)
+    check("emptygit.cas_hit_transient_reason", s11g.out.get("save-cas") == "false" and s11g.out.get("save-git") == "false" and s11g.out.get("skip-reason") == "exact CAS hit and git cache dir empty", s11g.out)
+    write(os.path.join(git11c, "checkouts", "c", "f"))
+    s11f = Run(tmp, "save", save_env(r11c))
+    check("emptygit.nonempty_saves", s11f.out.get("save-git") == "true" and "git cache dir empty" not in s11f.log, (s11f.out, s11f.log))
     rh = Run(tmp, "record-hits", {"PION_SETUP_CAS_HIT_RAW": "true", "PION_SETUP_GIT_HIT_RAW": ""})
     check("hit.record", rh.genv_kv.get("PION_SETUP_CAS_HIT") == "true" and rh.genv_kv.get("PION_SETUP_GIT_HIT") == "false", rh.genv_kv)
 
@@ -471,6 +492,8 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         for rel in ("ssa/unit.ssa", "ssa/abc.ssa.tmp.99999", "ssa/.pion_ld.99999.5/w.ssa"):
             write(os.path.join(rcas, rel))
         write(os.path.join(rgit, "repos-v2", bare, "HEAD"), b"ref: refs/heads/main\n")
+        # A reusable checkout survives pack-ci (the bare mirror does not), so the git cache is saved.
+        write(os.path.join(rgit, "checkouts", "a" * 40, "pion.toml"), b"[package]\n")
         rr = restore(tmp, rws, {"pionc": real, "slot": "real", "cas-dir": rcas, "git-dir": rgit}, keep_toolchain_env=True)
         ro = rr.out
         check("real.restore_rc", rr.proc.returncode == 0, rr.log)
@@ -485,6 +508,7 @@ with tempfile.TemporaryDirectory(prefix="setup-pion-ci-test-") as tmp:
         check("real.save_rc", rs.proc.returncode == 0, rs.log)
         check("real.pack_source_pionc", '"source": "pionc"' in rs.log and '"action": "pack-ci"' in rs.log, rs.log)
         check("real.save_outputs", rs.out.get("save-cas") == "true" and rs.out.get("save-git") == "true", rs.out)
+        check("real.keeps_checkout", os.path.isfile(os.path.join(rgit, "checkouts", "a" * 40, "pion.toml")), rs.log)
         check("real.keeps_ssa", os.path.isfile(os.path.join(rcas, "ssa", "unit.ssa")), "ssa/unit.ssa removed")
         check("real.drops_tmp", not os.path.lexists(os.path.join(rcas, "ssa", "abc.ssa.tmp.99999")) and not os.path.lexists(os.path.join(rcas, "ssa", ".pion_ld.99999.5")), os.listdir(os.path.join(rcas, "ssa")))
         check("real.drops_bare_mirrors", not os.path.lexists(os.path.join(rgit, "repos-v2", bare)), rs.log)

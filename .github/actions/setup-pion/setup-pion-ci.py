@@ -623,6 +623,15 @@ def pionc_pack(pionc, cas_dir, git_dir, locks, drop_ssa, drop_testbin, drop_bin,
     return {"source": "pionc", "report": doc}
 
 
+def skip_empty_git(save_cas: bool, save_git: bool, git_dir: str, reason: str):
+    if save_git and (not os.path.isdir(git_dir) or tree_bytes(git_dir) == 0):
+        save_git = False
+        log(f"setup-pion: git cache dir empty; skipping git cache save ({git_dir})")
+        if not save_cas:
+            reason = "exact CAS hit and git cache dir empty"
+    return save_git, reason
+
+
 def cmd_save() -> int:
     cas_key = env("PION_SETUP_CAS_KEY").strip()
     git_key = env("PION_SETUP_GIT_KEY").strip()
@@ -656,6 +665,9 @@ def cmd_save() -> int:
     save_git = not reason and env("PION_SETUP_GIT_HIT") != "true"
     if not reason and not (save_cas or save_git):
         reason = "exact cache hit for both caches"
+    # A repo with no git dependencies would otherwise upload an empty `PION_GIT_CACHE_DIR`
+    # entry; checked before packing too, so a CAS hit with an empty git dir packs nothing.
+    save_git, reason = skip_empty_git(save_cas, save_git, git_dir, reason)
     if save_cas or save_git:
         max_mb_s = inp("max-mb", "0")
         if not re.fullmatch(r"\d+", max_mb_s):
@@ -669,6 +681,8 @@ def cmd_save() -> int:
         if report is None:
             report = builtin_pack(cas_dir, git_dir, drop_ssa, drop_testbin, drop_bin, int(max_mb_s))
         log("setup-pion: pack " + json.dumps(report, sort_keys=True))
+        # Again after packing, which drops transient git state (`repos-v2/`, ...).
+        save_git, reason = skip_empty_git(save_cas, save_git, git_dir, reason)
     if reason:
         log(f"setup-pion: skip cache save: {reason}")
     else:

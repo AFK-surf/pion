@@ -1658,6 +1658,22 @@ def check_workflow_file(
                         f"`actions/cache/restore` + `actions/cache/save` with "
                         f"`if: github.ref == 'refs/heads/{default_branch}'`"
                     )
+            if forbid_pr_cache_save and pr_active and (
+                "/.github/actions/setup-pion@" in uses or uses.rstrip("/") == "./.github/actions/setup-pion"
+            ):
+                w = st.get("with") if isinstance(st.get("with"), dict) else {}
+                # Anything but an explicit false (an expression included) may save from PRs.
+                save_on_pr = str(w.get("save-on-pr") or "").strip().lower()
+                if (
+                    save_on_pr not in ("", "false", "0", "no", "off")
+                    and not has_default_branch_guard(st.get("if"), default_branch)
+                    and not has_default_branch_guard(job.get("if"), default_branch)
+                ):
+                    errors.append(
+                        f"{loc}: [pr-cache-save] step {idx} (`{uses}`) sets `save-on-pr: {w.get('save-on-pr')}`, "
+                        f"so pull_request runs save the Pion CAS/git caches (evicting default-branch caches); "
+                        f"drop `save-on-pr` or guard the step with `if: github.ref == 'refs/heads/{default_branch}'`"
+                    )
             run_text = st.get("run")
             if isinstance(run_text, str) and run_defines_env_image_version(strip_shell_comments(run_text)):
                 env_image_version_set = True
@@ -2616,6 +2632,55 @@ jobs:
                 {"forbid_pr_cache_save": True},
             ),
         ]
+        setup_pion_step = (
+            "      - uses: AFK-surf/pion/.github/actions/setup-pion@0123456789abcdef0123456789abcdef01234567\n"
+            "        with:\n"
+            "          mode: save\n"
+        )
+        setup_pion_job = GOOD_SINGLE_JOB.replace(
+            "      - name: Check 60s duration target\n", setup_pion_step + "      - name: Check 60s duration target\n"
+        )
+        org_negatives += [
+            (
+                "pr-cache-save-setup-pion-save-on-pr",
+                "[pr-cache-save]",
+                setup_pion_job.replace("          mode: save\n", "          mode: save\n          save-on-pr: true\n"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-local-setup-pion-yes",
+                "[pr-cache-save]",
+                setup_pion_job.replace(
+                    "AFK-surf/pion/.github/actions/setup-pion@0123456789abcdef0123456789abcdef01234567", "./.github/actions/setup-pion"
+                ).replace("          mode: save\n", "          mode: save\n          save-on-pr: 'yes'\n"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-setup-pion-on",
+                "[pr-cache-save]",
+                setup_pion_job.replace("          mode: save\n", "          mode: save\n          save-on-pr: 'on'\n"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-setup-pion-expr",
+                "[pr-cache-save]",
+                setup_pion_job.replace(
+                    "          mode: save\n", "          mode: save\n          save-on-pr: ${{ github.event_name == 'pull_request' }}\n"
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-setup-pion-or-guard",
+                "[pr-cache-save]",
+                setup_pion_job.replace(
+                    "          mode: save\n", "          mode: save\n          save-on-pr: '1'\n"
+                ).replace(
+                    setup_pion_step.splitlines()[0] + "\n",
+                    setup_pion_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main' || always()\n",
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+        ]
         for case_name, expected_tag, body, kw in org_negatives:
             p = os.path.join(wf_dir, f"bad-{case_name}.yml")
             with open(p, "w", encoding="utf-8") as f:
@@ -2699,6 +2764,35 @@ jobs:
             ("pr-cache-save-light-path", GOOD_SINGLE_JOB.replace("uses: actions/cache/restore@v4", "uses: actions/cache@v4").replace(
                 "            ~/.cache/pion/cas\n            out/pionc\n", "            ~/.cargo/registry/index\n"
             ), {"forbid_pr_cache_save": True}),
+        ]
+        org_positives += [
+            ("pr-cache-save-setup-pion-default", setup_pion_job, {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-false", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: false\n"
+            ), {"forbid_pr_cache_save": True}),
+            *[
+                (f"pr-cache-save-setup-pion-falsy-{v}", setup_pion_job.replace(
+                    "          mode: save\n", f"          mode: save\n          save-on-pr: '{v}'\n"
+                ), {"forbid_pr_cache_save": True})
+                for v in ("0", "no", "off")
+            ],
+            ("pr-cache-save-setup-pion-other-local-action", setup_pion_job.replace(
+                "AFK-surf/pion/.github/actions/setup-pion@0123456789abcdef0123456789abcdef01234567", "./.github/actions/setup-pion-foo"
+            ).replace("          mode: save\n", "          mode: save\n          save-on-pr: true\n"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-step-guard", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: true\n"
+            ).replace(
+                setup_pion_step.splitlines()[0] + "\n",
+                setup_pion_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main'\n",
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-job-guard", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: true\n"
+            ).replace(
+                "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    if: github.ref == 'refs/heads/main'\n"
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-flag-off", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: true\n"
+            ), {}),
         ]
         for case_name, body, kw in org_positives:
             p = os.path.join(wf_dir, f"good-{case_name}.yml")
