@@ -1941,13 +1941,15 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   let bv_body = slice_str(nat_ssa, bv_pos, bv_end)
   assert_true(bv_body.contains("call $pion_alloc_uninit(w 16, w 4102, l 2)"), bv_body)
   assert_true(nat_ssa.contains("call $pion_alloc_uninit(w 24, w 4100, l 1)"), nat_ssa)
-  // Module-level const struct, StrView, and BytesView immortalize recursively via
-  // pion_rc_immortalize (which traverses DROP_MASK slots directly).
+  // Module-level const struct and StrView immortalize recursively via
+  // pion_rc_immortalize (which traverses DROP_MASK slots directly); the `!Send`
+  // BytesView is a mutable global, immortalized only if initialized after MT entry.
   let init_pos = p18_find_from(nat_ssa, "function $pion_init_consts__body()", 0)
   let init_end = p18_find_from(nat_ssa, "\n}", init_pos)
   assert_true(init_pos >= 0 && init_end > init_pos, nat_ssa)
   let init_body = slice_str(nat_ssa, init_pos, init_end)
-  assert_true(p30b_count_in_range(init_body, "call $pion_rc_immortalize(", 0, init_body.length()) >= 3, init_body)
+  assert_true(p30b_count_in_range(init_body, "call $pion_rc_immortalize(", 0, init_body.length()) >= 2, init_body)
+  assert_true(init_body.contains("call $__pion_mg_imm(l "), init_body)
   // Wasm32 single-threaded closures never emit DROP_MASK, $pion_freeze_clo_, or extra
   // closure monomorphizations (zero Wasm code-size overhead).
   let wasm_ssa = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
@@ -2010,6 +2012,128 @@ test "p141_closure_deep_freeze_layout_dedup_and_wasm_invariance" {
   assert_true(!fwd_wasm.contains("submit__mono_"), fwd_wasm)
   assert_true(!fwd_wasm.contains("enqueue__mono_"), fwd_wasm)
   assert_true(!fwd_wasm.contains("forward_method__mono_"), fwd_wasm)
+}
+
+///|
+test "mut_global_mt_owned: helper symbol avoids user C symbols" {
+  let src =
+    #|extern "C" fn taken1() -> Int = "__pion_mg_imm_1"
+    #|pub extern "C" fn taken0() -> Int = "__pion_mg_imm" { 7 }
+    #|let LOG : Array[String] = ["a" + 1.to_string()]
+    #|pub let REG : Map[String, Int] = Map([])
+    #|pub fn touch() -> Int {
+    #|  LOG.push("b")
+    #|  REG.set("k", 1)
+    #|  LOG.length() + REG.length()
+    #|}
+  let cr = check_source_files_full("mgo_sym", ["mgo_sym.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  assert_eq(p30b_count_in_range(ssa, "function $__pion_mg_imm_2(l %o) {", 0, ssa.length()), 1)
+  assert_eq(p30b_count_in_range(ssa, " $__pion_mg_imm(", 0, ssa.length()), 1)
+  assert_true(!ssa.contains("function $__pion_mg_imm(l %o)") && !ssa.contains("function $__pion_mg_imm_1("), ssa)
+  assert_true(mgo_root_call(ssa, "REG").contains("call $__pion_mg_imm_2(l "), ssa)
+}
+
+///|
+/// The instruction that publishes runtime const `name` (the line before its store).
+fn mgo_root_call(ssa : String, name : String) -> String {
+  let st = p18_find_from(ssa, ", $pion_const_" + name + "\n", 0)
+  if st < 0 {
+    return ""
+  }
+  let mut e = st
+  while e > 0 && ssa.code_unit_at(e) != 10 {
+    e = e - 1
+  }
+  let mut b = e - 1
+  while b > 0 && ssa.code_unit_at(b) != 10 {
+    b = b - 1
+  }
+  slice_str(ssa, b + 1, e)
+}
+
+///|
+test "mut_global_mt_owned: only class-2 mutable globals skip immortalization" {
+  let src =
+    #|struct Cell { mut v : Int }
+    #|struct Tag { name : String }
+    #|fn mk_cell(s : String) -> Cell { Cell::{ v: s.length() } }
+    #|fn mk_tag(s : String) -> Tag { Tag::{ name: s + "!" } }
+    #|fn mk_arr(s : String) -> Array[Int] { [s.length()] }
+    #|let SEND_S : String = "s" + 1.to_string()
+    #|let CELL : Cell = Cell::{ v: 1 }
+    #|let REG : Map[String, Int] = Map([])
+    #|pub let PUB_ARR : Array[Int] = []
+    #|let PRIV_MUT : Array[Int] = []
+    #|let PRIV_RO : Array[Int] = [1, 2, 3]
+    #|let NESTED : Array[Array[Int]] = []
+    #|let CB : () -> Int = { let c = CELL; fn() -> Int { c.v } }
+    #|#thread_local
+    #|let TL : Array[Int] = []
+    #|let C0 : Cell = mk_cell("a0")
+    #|let C1 : Cell = mk_cell("a1")
+    #|let C2 : Cell = mk_cell("a2")
+    #|let C3 : Cell = mk_cell("a3")
+    #|let C4 : Cell = mk_cell("a4")
+    #|let C5 : Cell = mk_cell("a5")
+    #|let C6 : Cell = mk_cell("a6")
+    #|let C7 : Cell = mk_cell("a7")
+    #|let T0 : Tag = mk_tag("b0")
+    #|let T1 : Tag = mk_tag("b1")
+    #|let T2 : Tag = mk_tag("b2")
+    #|let T3 : Tag = mk_tag("b3")
+    #|let T4 : Tag = mk_tag("b4")
+    #|let T5 : Tag = mk_tag("b5")
+    #|let T6 : Tag = mk_tag("b6")
+    #|let T7 : Tag = mk_tag("b7")
+    #|pub let A0 : Array[Int] = mk_arr("c0")
+    #|pub let A1 : Array[Int] = mk_arr("c1")
+    #|pub let A2 : Array[Int] = mk_arr("c2")
+    #|pub let A3 : Array[Int] = mk_arr("c3")
+    #|let A4 : Array[Int] = mk_arr("c4")
+    #|pub let A5 : Array[Int] = mk_arr("c5")
+    #|pub let A6 : Array[Int] = mk_arr("c6")
+    #|pub let A7 : Array[Int] = mk_arr("c7")
+    #|pub let A8 : Array[Int] = mk_arr("c8")
+    #|pub let A9 : Array[Int] = mk_arr("c9")
+    #|pub fn touch() -> Int {
+    #|  PRIV_MUT.push(1)
+    #|  REG.set("a", 1)
+    #|  CELL.v = CELL.v + 1
+    #|  TL.push(1)
+    #|  NESTED.push([1])
+    #|  PRIV_RO[0] + PRIV_MUT.length() + PUB_ARR.length() + CB() + C0.v + T0.name.length() + SEND_S.length() + A4[0]
+    #|}
+  let cr = check_source_files_full("mgo", ["mgo.pion"], [src])
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, false).ssa
+  let mg = ["CELL", "REG", "PUB_ARR", "NESTED"]
+  let mut i = 0
+  while i < mg.length() {
+    assert_true(mgo_root_call(ssa, mg[i]).contains("call $__pion_mg_imm(l "), mg[i] + ": " + ssa)
+    i = i + 1
+  }
+  let imm = ["SEND_S", "PRIV_MUT", "PRIV_RO", "CB"]
+  i = 0
+  while i < imm.length() {
+    assert_true(mgo_root_call(ssa, imm[i]).contains("call $pion_rc_immortalize(l "), imm[i] + ": " + ssa)
+    i = i + 1
+  }
+  assert_true(!ssa.contains("$pion_const_TL"), ssa)
+  // `str1` batches never mix classes: the 8 `Cell`s share one `$__pion_mg_imm`
+  // loop, the 8 `Tag`s one immortalizing loop, and the private `A4` (a read-only
+  // lookup candidate) splits `A0..A9` into runs too short to batch.
+  assert_eq(p30b_count_in_range(ssa, "@icb_body_", 0, ssa.length()), 4)
+  assert_eq(p30b_count_in_range(ssa, "call $__pion_mg_imm(l ", 0, ssa.length()), 4 + 1 + 9)
+  assert_true(mgo_root_call(ssa, "A4").contains("call $pion_rc_immortalize(l "), ssa)
+  assert_true(mgo_root_call(ssa, "A9").contains("call $__pion_mg_imm(l "), ssa)
+  assert_eq(p30b_count_in_range(ssa, "function $__pion_mg_imm(l %o) {", 0, ssa.length()), 1)
+  assert_true(ssa.contains("    %m =w loaduw $pion_mt_flag\n    jnz %m, @imm, @ret\n@imm\n    call $pion_rc_immortalize(l %o)"), ssa)
+  // Wasm32 runs one thread: mutable globals are stored as plain objects.
+  let wasm = emit_qbe_package_with_tc_target(cr.pkg, cr.tc, false, "wasm32").ssa
+  assert_true(!wasm.contains("__pion_mg_imm"), wasm)
+  assert_true(mgo_root_call(wasm, "SEND_S").contains("call $pion_rc_immortalize(l "), wasm)
 }
 
 ///|

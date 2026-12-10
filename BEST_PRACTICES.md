@@ -102,7 +102,7 @@ bench "checksum_simple" {
 }
 ```
 
-- Put fixtures in setup **inside the `bench` block**, not in top-level `let` constants: top-level constants are immortalized, so RC traffic on them is skipped and the profile no longer reflects real code.
+- Put fixtures in setup **inside the `bench` block**, not in top-level `let` constants: `Send`, closure, and read-only lookup top-level constants are immortalized (so RC traffic on them is skipped and the profile no longer reflects real code), while mutable `!Send` top-level globals initialized single-threaded keep thread-owned RC but persist across iterations.
 - Keep the timed body free of setup work; use one `bench_loop` per `bench` (`E_BENCH_LOOP_DUPLICATE`), directly at the top level of the block (`E_BENCH_LOOP_CONTEXT`), with no `return` or `break`/`continue` that leaves it (`E_BENCH_LOOP_CONTROL_FLOW`).
 - Wrap loop-invariant inputs in `black_box(x)` so they are not constant-folded; `black_box` costs one call, adds no RC operations, and is rejected in `#verify` code.
 - `bench` blocks cost 0 bytes in `pionc build`/`run`/`test` output; they are compiled only by `pionc bench`.
