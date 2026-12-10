@@ -1,0 +1,85 @@
+name: ci-macos
+
+# The full macOS ARM64 lane for one pull request, on demand, while the merge
+# queue is on (repository variable PION_MERGE_QUEUE=on; ci.yml then skips
+# macOS on pull requests and the queue runs it). Not a required check.
+# Label `ci:macos` (`gh pr edit <N> --add-label ci:macos`): runs when the label
+# is added and on every later push while it stays. Worth it before queueing
+# changes to Mach-O writing or sections, native linking, CAS cold/warm
+# identity, Darwin branches of std/*/csrc, or the runtime size (AGENTS.md,
+# "Merging"). Only `pull_request` runs it: a fork's pull request gets a
+# read-only token and its own cache scope, and this workflow grants no write
+# permission (never add a workflow_dispatch / pull_request_target path that
+# checks out a pull request: check-ci-policy.sh [untrusted-checkout]).
+# A label event for any other label gets its own concurrency group, so it
+# neither starts the lane nor cancels a running one.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.event.pull_request.number }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:macos' && format('-other-label-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  # The same base-commit decision as ci.yml's `changes` job (the BASE copy of
+  # scripts/ci-changes.py), so the lane runs the same std stress loops the
+  # merge queue will.
+  stress:
+    name: Stress packages
+    if: >-
+      vars.PION_MERGE_QUEUE == 'on' && (
+        (github.event.action == 'labeled' && github.event.label.name == 'ci:macos') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ci:macos')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      stress_pkgs: ${{ steps.decide.outputs.stress_pkgs }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout: scripts
+
+      - name: Decide stress_pkgs (base commit's classifier)
+        id: decide
+        timeout-minutes: 1
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"
+          BASE_CI="$RUNNER_TEMP/base-ci"
+          mkdir -p "$BASE_CI"
+          if git show "$BASE_SHA:scripts/ci-changes.py" > "$BASE_CI/ci-changes.py" 2>/dev/null &&
+             git show "$BASE_SHA:scripts/ci-ignored-paths.txt" > "$BASE_CI/ci-ignored-paths.txt" 2>/dev/null; then
+            python3 -I "$BASE_CI/ci-changes.py" decide --base "$BASE_SHA" --head HEAD --list "$BASE_CI/ci-ignored-paths.txt"
+          else
+            echo "The base commit has no scripts/ci-changes.py: no stress loops"
+            echo "stress_pkgs=" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job stress duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::stress took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  macos:
+    name: macOS ARM64 (on demand)
+    needs: [stress]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos-lanes.yml
+    with:
+      e2e: true
+      stress_pkgs: ${{ needs.stress.outputs.stress_pkgs }}

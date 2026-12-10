@@ -19,16 +19,19 @@
 #   PION_PROC_STRESS=<rounds>          std/proc unit tests: child_communicate
 #                                      deadline stress (default 1)
 #
-# CI sets a knob only on a pull request whose branch name names the package
-# (GITHUB_HEAD_REF matching *std-os* / *std-term* / *std-proc*), so a flake
-# that the loop shakes out can only turn that package's own pull requests
-# red, and nobody else pays its seconds. A value already in the environment always wins
+# CI sets a knob only for a change to that package: its files changed against
+# the base (PION_E2E_STRESS_PKGS, from ci.yml's `changes` job: std-os /
+# std-term / std-proc; pull requests and merge-queue runs alike) or a pull
+# request whose branch name names it (GITHUB_HEAD_REF matching *std-os* /
+# *std-term* / *std-proc*). So a flake that the loop shakes out can only turn
+# that package's own changes red, and nobody else pays its seconds. A value already in the environment always wins
 # (local runs: `PION_OS_E2E_STRESS=300 sh std/os/e2e/run_e2e.sh <pionc>`).
 # verify-all.sh, test-linux.sh and test-windows.sh call
 # pion_e2e_stress_env before starting their std e2e suites.
 
 pion_e2e_stress_env() {
-  case "${GITHUB_HEAD_REF:-}" in
+  _stress_sel=" ${GITHUB_HEAD_REF:-} ${PION_E2E_STRESS_PKGS:-} "
+  case "$_stress_sel" in
     *std-os*)
       if [ -z "${PION_OS_E2E_STRESS:-}" ]; then
         case "$(uname -s)" in
@@ -38,10 +41,10 @@ pion_e2e_stress_env() {
       fi
       ;;
   esac
-  case "${GITHUB_HEAD_REF:-}" in
+  case "$_stress_sel" in
     *std-term*) PION_TERM_E2E_PW_REPEAT="${PION_TERM_E2E_PW_REPEAT:-40}" ;;
   esac
-  case "${GITHUB_HEAD_REF:-}" in
+  case "$_stress_sel" in
     *std-proc*)
       PION_PROC_E2E_STRESS="${PION_PROC_E2E_STRESS:-2000}"
       # Windows: fewer rounds (every round spawns cmd.exe children), so the

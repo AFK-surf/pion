@@ -19,25 +19,16 @@ on:
       - 'benchmarks/rust/**'
       - 'benchmarks/zig/**'
       - 'benchmarks/moonbit/**'
-      - 'benchmarks/tools/**'
+      - 'benchmarks/go/**'
+      - 'benchmarks/http_service/**'
+      - 'benchmarks/results/**'
+      - 'benchmarks/tools/gen_compile_bench.c'
+  # No path filter on pull_request / merge_group: a required check of a run that
+  # never started stays pending (the PR could never be queued). The `changes`
+  # job applies scripts/ci-ignored-paths.txt instead (push keeps paths-ignore,
+  # checked equal to that file by scripts/ci-changes.py check-workflow).
   pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'BEST_PRACTICES.md'
-      - 'AGENTS.md'
-      - 'LICENSE'
-      - 'THIRD_PARTY_NOTICES.md'
-      - 'docs/ci-template.md'
-      - 'site/**'
-      - 'benchmarks/README.md'
-      - 'benchmarks/related_post_gen/**'
-      - 'benchmarks/agent_eval/**'
-      - 'benchmarks/v2/**'
-      - 'benchmarks/c/**'
-      - 'benchmarks/rust/**'
-      - 'benchmarks/zig/**'
-      - 'benchmarks/moonbit/**'
-      - 'benchmarks/tools/**'
+  merge_group:
 
 permissions:
   contents: read
@@ -47,13 +38,20 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  macos-arm64-bootstrap:
-    name: macOS ARM64 bootstrap (runtime, 9/9 self-host, core tests, fmt)
-    runs-on: macos-15
+  # Whether this run touches anything outside scripts/ci-ignored-paths.txt.
+  # Every heavy job needs it and skips on code_changed=false; `CI required`
+  # is red unless this job succeeded with exactly true/false (never "all
+  # skipped, so green" after a failure here).
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read # merge_group: the queued pull request's commit count
     outputs:
-      # toolchain-publish takes this platform's staged package by this ID only (empty: none).
-      toolchain-artifact-id: ${{ steps.hand_toolchain.outputs.artifact-id }}
+      code_changed: ${{ steps.decide.outputs.code_changed }}
+      stress_pkgs: ${{ steps.decide.outputs.stress_pkgs }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -61,121 +59,124 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout: scripts
 
-      - name: Toolchain versions
-        run: |
-          cc --version
-          python3 --version
-
-      - name: verify-all (--bootstrap-only)
-        env:
-          PION_REQUIRE_SANITIZERS: "1"
-        run: sh scripts/verify-all.sh --bootstrap-only
-
-      - name: Package prebuilt out/ for E2E shards
-        run: tar -cf out-macos.tar out
-
-      - name: Upload prebuilt macOS ARM64 out/
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: out-macos-arm64
-          path: out-macos.tar
-          if-no-files-found: error
-          retention-days: 1
-
-      # This commit's prebuilt toolchain for downstream CI (`setup-pion` `mode: fetch`), built from
-      # the compiler bootstrapped above, packaged, checked (it runs the compiler it just built) and
-      # handed to `toolchain-publish` as a one-day artifact (scripts/ci-toolchain.py stage; this
-      # job stays read-only and holds no token). main pushes only; never fails or stalls the job:
-      # continue-on-error, a per-platform start gate and watchdog, and a hand-off only when the
-      # upload and the rest of the job fit by measured bounds (see handoff_by in the script).
-      # Repository variable PION_TOOLCHAIN_PUBLISH=off turns it off.
-      - name: Stage this commit's prebuilt toolchain (main push only, fail-open)
-        id: stage_toolchain
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
-        continue-on-error: true
+      # Runs no code of the candidate tree: the commit-count rules are shell
+      # here, and the ignored-path / stress decision runs the BASE commit's
+      # scripts/ci-changes.py on the base's scripts/ci-ignored-paths.txt (a pull
+      # request that edits them is judged by the old ones; none on the base:
+      # everything runs, no stress loops). One commit per pull request (the
+      # queue rebases, each commit keeps its author): on the pull request in
+      # queue mode (early feedback), and always in the queue itself, so no green
+      # check from before the switch can carry a multi-commit pull request in.
+      - name: Decide code_changed and stress_pkgs (one commit per PR)
+        id: decide
         timeout-minutes: 1
         env:
-          PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-        run: python3 scripts/ci-toolchain.py stage --pionc out/pionc2
-
-      - name: Hand the staged toolchain to toolchain-publish (main push only)
-        id: hand_toolchain
-        if: steps.stage_toolchain.outcome == 'success' && steps.stage_toolchain.outputs.handoff == 'true'
-        continue-on-error: true
-        timeout-minutes: 1 # a backstop only (whole minutes); `stage` hands off only when this upload fits by measured bounds
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: toolchain-darwin-arm64
-          path: ${{ runner.temp }}/pion-ci-toolchain/
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true # a re-run of this job replaces its earlier attempt's package
+          EVENT: ${{ github.event_name }}
+          MERGE_QUEUE: ${{ vars.PION_MERGE_QUEUE }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_TOKEN: ${{ github.token }} # only for the one `gh api` call below, then unset
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            # push already left out ignored-only changes (on.push.paths-ignore).
+            printf 'code_changed=true\nstress_pkgs=\n' | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT" = pull_request ] && [ "$MERGE_QUEUE" = on ] && [ "$PR_COMMITS" != 1 ]; then
+            echo "::error title=One commit per pull request::$PR_COMMITS commits: squash them into one (git reset --soft <base> && git commit) and force-push"
+            exit 1
+          fi
+          if [ "$EVENT" = merge_group ]; then
+            PR=$(printf '%s\n' "$QUEUE_REF" | sed -n 's#^\(refs/heads/\)\{0,1\}gh-readonly-queue/[^/]*/pr-\([0-9][0-9]*\)-[0-9a-f]*$#\2#p')
+            [ -n "$PR" ] || { echo "::error title=Merge queue ref::cannot read the pull request number from '$QUEUE_REF'"; exit 1; }
+            N=$(GH_TOKEN="$QUEUE_TOKEN" gh api "repos/$REPO/pulls/$PR" --jq .commits)
+            if [ "$N" != 1 ]; then
+              echo "::error title=One commit per pull request::#$PR has $N commits; squash them into one and queue it again"
+              exit 1
+            fi
+          fi
+          unset QUEUE_TOKEN
+          git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE_SHA"
+          BASE_CI="$RUNNER_TEMP/base-ci"
+          mkdir -p "$BASE_CI"
+          if git show "$BASE_SHA:scripts/ci-changes.py" > "$BASE_CI/ci-changes.py" 2>/dev/null &&
+             git show "$BASE_SHA:scripts/ci-ignored-paths.txt" > "$BASE_CI/ci-ignored-paths.txt" 2>/dev/null; then
+            python3 -I "$BASE_CI/ci-changes.py" decide --base "$BASE_SHA" --head HEAD --list "$BASE_CI/ci-ignored-paths.txt"
+          else
+            echo "The base commit has no scripts/ci-changes.py + ci-ignored-paths.txt: every job runs, no stress loops"
+            printf 'code_changed=true\nstress_pkgs=\n' | tee -a "$GITHUB_OUTPUT"
+          fi
 
       - name: Check 60s duration target
         if: always()
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job macos-arm64-bootstrap duration: ${ELAPSED}s"
+          echo "Job changes duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::macos-arm64-bootstrap took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+            echo "::warning title=CI duration > 60s::changes took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
-  macos-arm64-e2e:
-    name: macOS ARM64 E2E (shard ${{ matrix.shard }}/3)
-    runs-on: macos-15
-    needs: [macos-arm64-bootstrap, linux-x86_64-bootstrap]
-    if: ${{ !cancelled() && needs.macos-arm64-bootstrap.result == 'success' }}
+  # macOS ARM64 bootstrap + 3 E2E shards (macos-lanes.yml). With the merge queue
+  # on (repository variable PION_MERGE_QUEUE=on): skipped on pull requests (the
+  # queue runs it; on demand: ci-macos.yml), bootstrap only on a main push (its
+  # toolchain publish step; the queue already ran the E2E on that commit).
+  # Unset or `off`: exactly what ran before the merge queue (rollback switch).
+  macos:
+    name: macOS ARM64
+    needs: [changes]
+    if: needs.changes.outputs.code_changed == 'true' && !(github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on')
+    uses: ./.github/workflows/macos-lanes.yml
+    with:
+      e2e: ${{ !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on') }}
+      stress_pkgs: ${{ needs.changes.outputs.stress_pkgs }}
+
+  stage-ssa-cross-host-parity:
+    name: Self-hosting SSA macOS ARM64 == Linux x86_64 (byte-for-byte)
+    runs-on: ubuntu-latest
+    needs: [changes, macos, linux-x86_64-bootstrap]
+    if: needs.changes.outputs.code_changed == 'true' && !(github.event_name != 'merge_group' && vars.PION_MERGE_QUEUE == 'on')
     timeout-minutes: 3
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2]
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Download prebuilt macOS ARM64 out/
+      - name: Download macOS ARM64 fixed-point SSA
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: out-macos-arm64
+          name: stage-ssa-macos-arm64
+          path: macos-ssa
 
-      - name: Extract prebuilt out/
-        run: tar -xf out-macos.tar
-
-      - name: verify-all (--e2e-only --shard ${{ matrix.shard }}/3)
-        env:
-          PION_REQUIRE_SANITIZERS: "1"
-        run: sh scripts/verify-all.sh --e2e-only --shard "${{ matrix.shard }}/3"
-
-      - name: Download Linux x86_64 fixed-point SSA (shard 0 cross-host parity)
-        if: ${{ matrix.shard == 0 && !cancelled() && needs.linux-x86_64-bootstrap.result == 'success' }}
+      - name: Download Linux x86_64 fixed-point SSA
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: stage-ssa-linux-x64
           path: linux-ssa
 
-      - name: Enforce macOS ARM64 == Linux x86_64 fixed-point SSA parity (shard 0)
-        if: ${{ matrix.shard == 0 && !cancelled() && needs.linux-x86_64-bootstrap.result == 'success' }}
+      - name: Enforce macOS ARM64 == Linux x86_64 fixed-point SSA parity
         run: |
-          shasum -a 256 out/stage2.ssa linux-ssa/linux_stage.ssa
-          cmp out/stage2.ssa linux-ssa/linux_stage.ssa
+          sha256sum macos-ssa/stage2.ssa linux-ssa/linux_stage.ssa
+          cmp macos-ssa/stage2.ssa linux-ssa/linux_stage.ssa
           echo "PASS: macOS ARM64 == Linux x86_64 self-hosting SSA (byte-for-byte)"
 
       - name: Check 60s duration target
         if: always()
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job macos-arm64-e2e (${{ matrix.shard }}/3) duration: ${ELAPSED}s"
+          echo "Job stage-ssa-cross-host-parity duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::macos-arm64-e2e-${{ matrix.shard }} took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+            echo "::warning title=CI duration > 60s::stage-ssa-cross-host-parity took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
   linux-x86_64-bootstrap:
     name: Linux x86_64 bootstrap (zero-as ELF64, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-latest
+    needs: [changes]
+    if: needs.changes.outputs.code_changed == 'true'
     timeout-minutes: 3
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
@@ -183,6 +184,18 @@ jobs:
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      # The merge queue rebases (linear history, commit author kept): a pull
+      # request is exactly one commit (AGENTS.md, "Merging").
+      - name: Pull request is one commit (merge queue)
+        if: github.event_name == 'pull_request' && vars.PION_MERGE_QUEUE == 'on'
+        env:
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          if [ "$PR_COMMITS" != 1 ]; then
+            echo "::error title=One commit per pull request::this pull request has $PR_COMMITS commits; squash them into one (git rebase -i / git reset --soft) and force-push"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -197,10 +210,13 @@ jobs:
           TC_PID=$!
           sh scripts/check-ci-policy.sh \
             --default-branch main --forbid-pr-cache-save \
-            --isolate-write-jobs ci.yml:toolchain-publish=984b6e38754b8beece1e0ee2d093f5f40c85c2f7267f02115f840b360ee7d842 \
-            --allow-legacy-shard ci.yml:macos-arm64-e2e=3 \
+            --isolate-write-jobs ci.yml:toolchain-publish=a873bb9ac7f45d9bc92682795211abde771259d0cf8ab3ac068fe2fbac60f933 \
+            --allow-legacy-shard macos-lanes.yml:macos-arm64-e2e=3 \
             --allow-legacy-shard ci.yml:linux-x86_64-e2e=2
           sh scripts/check-ci-policy.sh --self-test
+          python3 scripts/ci-changes.py check-workflow .github/workflows/ci.yml
+          python3 scripts/ci-changes.py self-test
+          python3 scripts/ci-required.py self-test
           sh scripts/test-ci-zig-libcache.sh
           sh scripts/check-std-csrc-warnings.sh
           sh scripts/test-docs-index-merge.sh
@@ -267,7 +283,7 @@ jobs:
 
       - name: Zig cross prep (amd64_win executable for the Windows jobs)
         timeout-minutes: 2
-        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
+        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
 
       # The key names the entries it holds: a run that added entries (a cold
       # cache fills over one or two runs) saves them under a new key, which
@@ -335,8 +351,16 @@ jobs:
   linux-x86_64-e2e:
     name: Linux x86_64 E2E (shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
-    needs: [linux-x86_64-bootstrap]
+    needs: [changes, linux-x86_64-bootstrap]
+    if: needs.changes.outputs.code_changed == 'true'
     timeout-minutes: 3
+    env:
+      # Merge queue on, main push: the queue ran this E2E on this very commit;
+      # only the default-branch cache producers run: shard 1's Zig cross E2E
+      # (the x64-e2e Zig cache only this job writes) and shard 0's wasmi host
+      # cache + wasm plugin E2E (queue runs cannot save caches other refs read).
+      PION_CI_CACHE_ONLY: ${{ github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on' && '1' || '0' }}
+      PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
     strategy:
       fail-fast: false
       matrix:
@@ -348,6 +372,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install E2E libraries
+        if: env.PION_CI_CACHE_ONLY != '1'
         timeout-minutes: 1
         run: |
           MISSING=""
@@ -414,11 +439,15 @@ jobs:
           ulimit -c 0
           ZIG_PID=""
           if [ "${{ matrix.shard }}" = 1 ]; then
-            ( set -eu; T0=$(date +%s); PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux; echo "[TIME] Zig cross E2E $(( $(date +%s) - T0 ))s" ) > zig-e2e.log 2>&1 &
+            ( set -eu; T0=$(date +%s); PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux; echo "[TIME] Zig cross E2E $(( $(date +%s) - T0 ))s" ) > zig-e2e.log 2>&1 &
             ZIG_PID=$!
           fi
           rc=0
-          sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2" || rc=1
+          if [ "$PION_CI_CACHE_ONLY" = 1 ]; then
+            echo "Merge queue on, main push: test-linux E2E ran in the queue on this commit; cache producers only"
+          else
+            sh scripts/test-linux.sh --e2e-only --shard "${{ matrix.shard }}/2" || rc=1
+          fi
           if [ -n "$ZIG_PID" ]; then
             wait "$ZIG_PID" || rc=1
             echo "::group::Zig cross E2E (shard 1)"
@@ -462,6 +491,8 @@ jobs:
   linux-arm64-bootstrap:
     name: Linux ARM64 bootstrap (aarch64 native, Stage 3 == Stage 4, core tests)
     runs-on: ubuntu-24.04-arm
+    needs: [changes]
+    if: needs.changes.outputs.code_changed == 'true'
     timeout-minutes: 3
     outputs:
       # toolchain-publish takes this platform's staged package by this ID only (empty: none).
@@ -515,7 +546,7 @@ jobs:
 
       - name: Zig cross prep (arm64_win executable for the Windows jobs)
         timeout-minutes: 2
-        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
+        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh --prepare cross-prep out/pionc_linux
 
       - name: Upload the Zig-cross-compiled Windows executable
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -527,7 +558,7 @@ jobs:
 
       - name: Cross toolchain E2E with Zig (ARM64 glibc floor / musl run here)
         timeout-minutes: 2
-        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name == 'pull_request' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux
+        run: PION_CI_ZIG_LIBCACHE="$HOME/.cache/pion-ci-zig-libs" PION_CI_ZIG_MISS="${{ github.event_name != 'push' && 'skip' || 'allow' }}" PION_CI_ZIG_DEADLINE="$((JOB_START_EPOCH + 150))" sh scripts/ci-cross-zig.sh out/pionc_linux
 
       # The key names the entries it holds: a run that added entries (a cold
       # cache fills over one or two runs) saves them under a new key, which
@@ -587,8 +618,12 @@ jobs:
   linux-arm64-e2e:
     name: Linux ARM64 E2E
     runs-on: ubuntu-24.04-arm
-    needs: [linux-arm64-bootstrap]
+    needs: [changes, linux-arm64-bootstrap]
+    # Merge queue on: a main push skips it (the queue ran it on this commit).
+    if: needs.changes.outputs.code_changed == 'true' && !(github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on')
     timeout-minutes: 3
+    env:
+      PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -645,6 +680,8 @@ jobs:
   windows-x86_64-bootstrap:
     name: Windows x86_64 bootstrap (amd64_win, Stage 3 == Stage 4)
     runs-on: windows-latest
+    needs: [changes]
+    if: needs.changes.outputs.code_changed == 'true'
     timeout-minutes: 3
     defaults:
       run:
@@ -769,11 +806,20 @@ jobs:
   windows-x86_64-e2e:
     name: Windows x86_64 E2E (core, std, p98, p120, tls, benchmarks)
     runs-on: windows-latest
-    needs: [windows-x86_64-bootstrap, linux-x86_64-bootstrap]
+    needs: [changes, windows-x86_64-bootstrap, linux-x86_64-bootstrap]
+    if: needs.changes.outputs.code_changed == 'true'
     timeout-minutes: 3
     defaults:
       run:
         shell: msys2 {0}
+    env:
+      # Merge queue on, main push: the queue ran test-windows on this commit.
+      # What still runs is the native x64 execution of the Zig-cross-compiled
+      # amd64_win executable: pull request and queue runs skip it on a Zig cache
+      # miss (SKIPPED marker), the main push builds it with `allow`, so this is
+      # where a cold cache still gets that assertion on a native x64 runner.
+      PION_CI_CACHE_ONLY: ${{ github.event_name == 'push' && vars.PION_MERGE_QUEUE == 'on' && '1' || '0' }}
+      PION_E2E_STRESS_PKGS: ${{ needs.changes.outputs.stress_pkgs }}
     steps:
       - name: Record job start
         shell: pwsh
@@ -811,6 +857,10 @@ jobs:
       - name: test-windows (x86_64 --e2e-only)
         run: |
           tar -xf out-win-x64.tar
+          if [ "$PION_CI_CACHE_ONLY" = 1 ]; then
+            echo "Merge queue on, main push: test-windows ran in the queue on this commit; cross-compiled executable check only"
+            exit 0
+          fi
           PY_EXE="$(cygpath -u "$PION_WIN_PYTHON")"
           export PATH="$PATH:$(dirname "$PY_EXE")"
           if ! command -v python3 >/dev/null 2>&1; then
@@ -846,7 +896,8 @@ jobs:
   windows-arm64:
     name: Windows ARM64 (arm64_win native bootstrap Stage 3 == Stage 4, p124 PE/COFF + unwind + execution)
     runs-on: windows-11-arm
-    needs: [linux-x86_64-bootstrap, linux-arm64-bootstrap]
+    needs: [changes, linux-x86_64-bootstrap, linux-arm64-bootstrap]
+    if: needs.changes.outputs.code_changed == 'true'
     timeout-minutes: 3
     defaults:
       run:
@@ -973,7 +1024,7 @@ jobs:
   # packages of this run's earlier successful stages (same commit; first write wins).
   toolchain-publish:
     name: Publish this commit's prebuilt toolchains (main push only, fail-open)
-    needs: [macos-arm64-bootstrap, linux-x86_64-bootstrap, linux-arm64-bootstrap, windows-x86_64-bootstrap, windows-arm64]
+    needs: [macos, linux-x86_64-bootstrap, linux-arm64-bootstrap, windows-x86_64-bootstrap, windows-arm64]
     if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PION_TOOLCHAIN_PUBLISH != 'off'
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -998,7 +1049,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PION_TOOLCHAIN_PUBLISH: ${{ vars.PION_TOOLCHAIN_PUBLISH }}
-          PION_TOOLCHAIN_ARTIFACT_DARWIN_ARM64: ${{ needs.macos-arm64-bootstrap.outputs.toolchain-artifact-id }}
+          PION_TOOLCHAIN_ARTIFACT_DARWIN_ARM64: ${{ needs.macos.outputs.toolchain-artifact-id }}
           PION_TOOLCHAIN_ARTIFACT_LINUX_X86_64: ${{ needs.linux-x86_64-bootstrap.outputs.toolchain-artifact-id }}
           PION_TOOLCHAIN_ARTIFACT_LINUX_ARM64: ${{ needs.linux-arm64-bootstrap.outputs.toolchain-artifact-id }}
           PION_TOOLCHAIN_ARTIFACT_WINDOWS_X86_64: ${{ needs.windows-x86_64-bootstrap.outputs.toolchain-artifact-id }}
@@ -1012,4 +1063,59 @@ jobs:
           echo "Job toolchain-publish duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::toolchain-publish took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  # The one check the branch ruleset requires (pull_request and merge_group):
+  # scripts/ci-required.py holds the rules (what may be skipped when, the
+  # `changes` guard, no re-run of a queue run). Never add a job without adding
+  # it here and to JOBS in that script (an unknown job is red).
+  ci-required:
+    name: CI required
+    runs-on: ubuntu-latest
+    needs: [changes, macos, stage-ssa-cross-host-parity, linux-x86_64-bootstrap, linux-x86_64-e2e, linux-arm64-bootstrap, linux-arm64-e2e, windows-x86_64-bootstrap, windows-x86_64-e2e, windows-arm64, toolchain-publish]
+    if: always()
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # cone mode: also the files directly under the repository root and benchmarks/
+          sparse-checkout: |
+            scripts
+            benchmarks/results
+
+      - name: Verdict (changes guard, allowed skips, no queue re-run)
+        timeout-minutes: 1
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          MERGE_QUEUE: ${{ vars.PION_MERGE_QUEUE }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code_changed }}
+        run: python3 scripts/ci-required.py verdict
+
+      # The one check of README.md / benchmarks/README.md / benchmarks/results/**, which
+      # skip every heavy job (scripts/ci-ignored-paths.txt): their tables agree (0.03 s). It runs
+      # only after the verdict (default `if: success()`), so this candidate-tree script cannot
+      # touch the verdict's files first (scripts/ci-changes.py check-workflow keeps the order).
+      - name: Benchmark tables agree (scripts/bench-tables.py --check, when present)
+        timeout-minutes: 1
+        run: |
+          if [ -f scripts/bench-tables.py ]; then
+            python3 scripts/bench-tables.py --check
+          else
+            echo "scripts/bench-tables.py not in this tree: nothing to check"
+          fi
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job ci-required duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ci-required took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi

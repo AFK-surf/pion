@@ -15,6 +15,12 @@
 # runs even after a failure; the exit status is 1 if any failed. Blank lines and
 # `#` comments are skipped. Put the slowest commands first (better packing).
 #
+# --shard i/N runs the lines whose trailing `# shard K` comment says K == i
+# (a line without one: a stable hash of its name; scripts/e2e-shards.py).
+# When N is not the shard count the list is marked for, every line goes by
+# the hash of its name (deterministic, e.g. for a local --shard 0/2); under
+# GitHub Actions that mismatch is an error instead.
+#
 # Jobs: -j N, else $PION_E2E_JOBS, else min(usable CPUs, 8).
 # PION_E2E_VERBOSE=1 also prints the log of passing commands.
 #
@@ -40,7 +46,7 @@ while [ $# -gt 0 ]; do
 done
 
 exec python3 -c '
-import os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import hashlib, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 def usable_cpus():
@@ -66,6 +72,28 @@ verbose = os.environ.get("PION_E2E_VERBOSE") == "1"
 
 cmds = [l.strip() for l in sys.stdin.read().splitlines()]
 cmds = [c for c in cmds if c and not c.startswith("#")]
+def name_of(cmd):
+    cmd = re.sub(r"\s+#\s*shard\s+[0-9]+\s*$", "", cmd)
+    m = re.search(r"([A-Za-z0-9_.-]+/(?:e2e|tests)/[A-Za-z0-9_.-]+/run_[A-Za-z0-9_]+\.sh|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/run_[A-Za-z0-9_]+\.sh|scripts/[A-Za-z0-9_.-]+\.sh)", cmd)
+    base = m.group(1) if m else cmd[:80]
+    gm = re.search(r"\.sh\"? --group ([A-Za-z0-9_]+)", cmd)
+    if m and gm:
+        base += " --group " + gm.group(1)
+    sm = re.search(r"PION_SHARD=([0-9]+/[0-9]+)", cmd)
+    return "%s [%s]" % (base, sm.group(1)) if sm else base
+
+SHARD_MARK = re.compile(r"\s+#\s*shard\s+([0-9]+)\s*$")
+
+def shard_of(cmd, n):
+    # A command line ends in `# shard K` (its CI shard: scripts/e2e-shards.py
+    # check / rebalance keep these balanced by predicted wall time); a line a
+    # script generates (e.g. one per std package) without it goes to a stable
+    # hash of its name, so adding a suite never moves the others.
+    m = SHARD_MARK.search(cmd)
+    if m:
+        return int(m.group(1))
+    return int(hashlib.sha256(name_of(cmd).encode()).hexdigest(), 16) % n
+
 if shard_arg:
     m = re.fullmatch(r"(\d+)/(\d+)", shard_arg)
     if not m:
@@ -73,18 +101,17 @@ if shard_arg:
     si, sn = int(m.group(1)), int(m.group(2))
     if sn < 1 or si < 0 or si >= sn:
         sys.exit("run-e2e-parallel: invalid --shard %s" % shard_arg)
-    # Snake (zig-zag) assignment on the LPT-ordered list balances heavy suites
-    # evenly across shards (0..sn-1, sn-1..0, ...) without biasing shard 0.
-    def shard_of(idx, total):
-        pos = idx % (2 * total)
-        return pos if pos < total else (2 * total - 1 - pos)
-    cmds = [c for idx, c in enumerate(cmds) if shard_of(idx, sn) == si]
-
-def name_of(cmd):
-    m = re.search(r"([A-Za-z0-9_.-]+/(?:e2e|tests)/[A-Za-z0-9_.-]+/run_[A-Za-z0-9_]+\.sh|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/run_[A-Za-z0-9_]+\.sh|scripts/[A-Za-z0-9_.-]+\.sh)", cmd)
-    base = m.group(1) if m else cmd[:80]
-    sm = re.search(r"PION_SHARD=([0-9]+/[0-9]+)", cmd)
-    return "%s [%s]" % (base, sm.group(1)) if sm else base
+    marks = [int(m.group(1)) for c in cmds for m in [SHARD_MARK.search(c)] if m]
+    if marks and max(marks) + 1 != sn:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # In CI this is a stale list or matrix, never a choice: fail, do not reshuffle.
+            sys.exit("run-e2e-parallel: --shard %s but the list is marked for %d shards (python3 scripts/e2e-shards.py check / rebalance)" % (shard_arg, max(marks) + 1))
+        # Not the CI shard count of this list (e.g. a local --shard 0/2 of the
+        # 3-shard macOS list): every line goes by the hash of its name.
+        print("run-e2e-parallel: --shard %s: the list is marked for %d shards; all lines by name hash" % (shard_arg, max(marks) + 1), flush=True)
+        cmds = [c for c in cmds if int(hashlib.sha256(name_of(c).encode()).hexdigest(), 16) % sn == si]
+    else:
+        cmds = [c for c in cmds if shard_of(c, sn) == si]
 
 procs = set()
 proc_lock = threading.Lock()  # guards procs + the stopping check before each Popen
