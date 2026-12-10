@@ -409,59 +409,119 @@ diff -r "$W/hello_expect" "$W/hello_app" || fail "bare pionc init must keep the 
 expect "$("$PIONC" init --json --template hello hello2)" '"template":"hello"' "init --template hello"
 
 # --- 11) pionc init --template cli -------------------------------------------
-"$PIONC" init --template cli mytool > /dev/null
-grep -qx 'os = { std = true }' mytool/pion.toml || fail "cli template must depend on std os"
-grep -qx 'json = { std = true }' mytool/pion.toml || fail "cli template must depend on std json"
+# The skeleton depends on the standard library only (no network), runs its
+# tests against the built executable (std/cmdtest, `[test] build_bin`) and
+# follows docs/cli-guide.md §1-§3 and §7; README.md says when to move to the
+# registry `cli` / `cli_lex` packages.
+INIT_OUT="$("$PIONC" init --template cli mytool)"
+expect "$INIT_OUT" 'docs/cli-guide.md' "init --template cli points to the CLI guide"
+for D in ioerr json os; do
+  grep -qx "$D = { std = true }" mytool/pion.toml || fail "cli template must depend on std $D"
+done
+grep -qx 'cmdtest = { std = true }' mytool/pion.toml || fail "cli template tests through std cmdtest"
+grep -qx 'build_bin = true' mytool/pion.toml || fail "cli template builds the executable for its tests"
+expect_not "$(cat mytool/pion.toml)" 'git' "cli template has no registry dependency"
+expect "$(cat mytool/README.md)" 'pionc add cli_lex' "README names cli_lex"
+expect "$(cat mytool/README.md)" 'docs/cli-guide.md' "README points to the CLI guide"
 cd mytool
 expect "$("$PIONC" check)" '"ok":true' "cli template check"
 expect "$("$PIONC" test --json)" '"failed":0' "cli template test"
 expect "$("$PIONC" fmt --check --json)" '"ok":true' "cli template fmt --check"
 [ "$("$PIONC" lint --json)" = '{"ok":true,"diagnostics":[]}' ] || fail "cli template lint"
+[ ! -e pion.lock ] || fail "a standard-library-only package writes no pion.lock"
 "$PIONC" build -o "$W/mytool_bin"
-HELP="$("$W/mytool_bin" --help)"
-expect "$HELP" '^usage: mytool \[--json\] <command>' "cli --help"
-[ "$("$W/mytool_bin" --version)" = "0.1.0" ] || fail "cli --version"
-[ "$("$W/mytool_bin" --version --json)" = '{"version":"0.1.0"}' ] || fail "cli --version --json"
-[ "$("$W/mytool_bin" greet pion)" = "Hello, pion!" ] || fail "cli greet"
-[ "$("$W/mytool_bin" greet --json)" = '{"greeting":"Hello, world!"}' ] || fail "cli greet --json"
-[ "$("$W/mytool_bin" greet 'a"b\c' --json)" = '{"greeting":"Hello, a\"b\\c!"}' ] || fail "cli --json escapes through std/json"
-CWD_JSON="$("$W/mytool_bin" cwd --json)"
-expect "$CWD_JSON" '^{"cwd":"' "cli cwd --json"
-# The error path of the skeleton: os::cwd's IoError printed through to_string,
-# exit 1 (POSIX only: Windows cannot delete a process's current directory).
+B="$W/mytool_bin"
+# run_cli <name> <args...>: stdout, stderr and exit code into $W/c.out, c.err, c.rc.
+run_cli() {
+  set +e
+  "$B" "$@" > "$W/c.out" 2> "$W/c.err"
+  echo $? > "$W/c.rc"
+  set -e
+}
+# --help / --version: stdout, exit 0, stderr empty (anywhere before `--`).
+for H in --help -h help "greet --help"; do
+  run_cli $H
+  [ "$(cat "$W/c.rc")" = 0 ] && [ ! -s "$W/c.err" ] || fail "cli $H: exit $(cat "$W/c.rc"), stderr $(cat "$W/c.err")"
+  expect "$(cat "$W/c.out")" '^usage: mytool \[--json\] <command>' "cli $H on stdout"
+done
+[ "$("$B" --version)" = "0.1.0" ] || fail "cli --version"
+[ "$("$B" --version --json)" = '{"version":"0.1.0"}' ] || fail "cli --version --json"
+[ "$("$B" greet pion)" = "Hello, pion!" ] || fail "cli greet"
+[ "$("$B" greet --json)" = '{"greeting":"Hello, world!"}' ] || fail "cli greet --json"
+[ "$("$B" greet 'a"b\c' --json)" = '{"greeting":"Hello, a\"b\\c!"}' ] || fail "cli --json escapes through std/json"
+# After `--` every word is an argument, `--json` and `-h` included.
+[ "$("$B" greet -- --json)" = "Hello, --json!" ] || fail "cli greet -- --json"
+[ "$("$B" --json greet -- -h)" = '{"greeting":"Hello, -h!"}' ] || fail "cli --json greet -- -h"
+expect "$("$B" cwd --json)" '^{"cwd":"' "cli cwd --json"
+# Usage errors: exit 2, nothing on stdout, the reason (an unknown option by
+# name) and the usage line on stderr; text even with --json.
+for U in "frobnicate|unknown command 'frobnicate'" "greet --bogus|unknown option '--bogus'" "--json -x greet|unknown option '-x'" "greet a b|too many arguments for 'greet'" "cwd x|too many arguments for 'cwd'"; do
+  run_cli ${U%%|*}
+  [ "$(cat "$W/c.rc")" = 2 ] || fail "cli ${U%%|*}: exit $(cat "$W/c.rc"), want 2"
+  [ ! -s "$W/c.out" ] || fail "cli ${U%%|*}: a usage error wrote stdout"
+  expect "$(cat "$W/c.err")" "^error: ${U#*|}" "cli ${U%%|*}: the reason on stderr"
+  expect "$(cat "$W/c.err")" '^usage: mytool ' "cli ${U%%|*}: the usage line on stderr"
+done
 case "$(uname -s)" in
-  MINGW* | MSYS* | CYGWIN*) echo "SKIP: std_bundled 11) cli cwd error path (Windows cannot delete the current directory)" ;;
+  MINGW* | MSYS* | CYGWIN*) echo "SKIP: std_bundled 11) cli cwd error path and closed stdout (POSIX: a deleted current directory, SIGPIPE)" ;;
   *)
+    # A failure after a successful parse: `error: <message>` on stderr, exit 1;
+    # with --json one JSON object with the error kind.
     mkdir "$W/gone_cwd"
     set +e
-    (cd "$W/gone_cwd" && rmdir "$W/gone_cwd" && "$W/mytool_bin" cwd > "$W/g.out" 2> "$W/g.err")
+    (cd "$W/gone_cwd" && rmdir "$W/gone_cwd" && "$B" cwd > "$W/g.out" 2> "$W/g.err")
     GRC=$?
+    (mkdir "$W/gone_cwd" && cd "$W/gone_cwd" && rmdir "$W/gone_cwd" && "$B" --json cwd > "$W/gj.out" 2> "$W/gj.err")
+    GJRC=$?
     set -e
-    [ "$GRC" = 1 ] || fail "cli cwd in a deleted directory must exit 1, got $GRC"
+    [ "$GRC" = 1 ] && [ "$GJRC" = 1 ] || fail "cli cwd in a deleted directory must exit 1, got $GRC / $GJRC"
+    [ ! -s "$W/g.out" ] && [ ! -s "$W/gj.out" ] || fail "cli cwd failure wrote stdout"
     expect "$(cat "$W/g.err")" '^error: ..*' "cli cwd error goes to stderr as 'error: <message>'"
+    python3 -c 'import json, sys; d = json.loads(open(sys.argv[1], encoding="utf-8").read()); assert set(d) == {"error", "kind"} and d["kind"] == "not_found", d' "$W/gj.err" || fail "cli --json cwd error: $(cat "$W/gj.err")"
+    # stdout is a pipe whose read end is closed before the program starts, so
+    # its first write fails: a reader that went away is not an error (exit 0,
+    # stderr empty), for a result and for the help text alike.
+    # Any other failure to write stdout after a successful parse is reported
+    # like the others: stdout a descriptor opened read-only gives EBADF ->
+    # exit 1, and with --json one JSON object (kind "other") on stderr.
+    python3 - "$B" <<'PY' || fail "cli stdout write failures"
+import json, os, subprocess, sys
+b = sys.argv[1]
+def run(args, out):
+    p = subprocess.run([b] + args, stdout=out, stderr=subprocess.PIPE, timeout=60)
+    return p.returncode, p.stderr.decode("utf-8")
+for args in (["--help"], ["--json", "--help"], ["greet", "pion"], ["--json", "greet"]):
+    r, w = os.pipe()
+    os.close(r)
+    try:
+        rc, err = run(args, w)
+    finally:
+        os.close(w)
+    assert rc == 0 and err == "", ("closed pipe", args, rc, err)
+ro = os.open(".", os.O_RDONLY)
+try:
+    rc, err = run(["--help"], ro)
+    assert rc == 1 and err.startswith("error: "), ("read-only stdout", rc, err)
+    rc, err = run(["--json", "--help"], ro)
+    d = json.loads(err)
+    assert rc == 1 and set(d) == {"error", "kind"} and d["kind"], ("read-only stdout --json", rc, err)
+finally:
+    os.close(ro)
+PY
     ;;
 esac
-set +e
-"$W/mytool_bin" frobnicate > "$W/u.out" 2> "$W/u.err"
-URC=$?
-set -e
-[ "$URC" = 2 ] || fail "unknown subcommand must exit 2, got $URC"
-[ ! -s "$W/u.out" ] || fail "usage error must not write stdout"
-expect "$(cat "$W/u.err")" '^error: unknown command or arguments: frobnicate' "usage error on stderr"
 [ "$("$PIONC" run -- greet run)" = "Hello, run!" ] || fail "pionc run -- greet"
 expect "$("$PIONC" run -- --help)" '^usage: mytool' "pionc run -- --help"
-[ "$("$PIONC" run -- --version)" = "0.1.0" ] || fail "pionc run -- --version"
-# `version()` reads `let VERSION : String = pkg_version()`: bumping pion.toml is the only edit a release needs.
+# `--version` reads `let VERSION : String = pkg_version()`: bumping pion.toml is the only edit a release needs.
 sed 's/^version = "0.1.0"$/version = "0.2.0"/' pion.toml > pion.toml.new && mv pion.toml.new pion.toml
 [ "$("$PIONC" run -- --version)" = "0.2.0" ] || fail "cli --version follows pion.toml"
 sed 's/^version = "0.2.0"$/version = "0.1.0"/' pion.toml > pion.toml.new && mv pion.toml.new pion.toml
-[ "$("$PIONC" run -- greet --json)" = '{"greeting":"Hello, world!"}' ] || fail "pionc run -- greet --json"
 set +e
 "$PIONC" run -- frobnicate > /dev/null 2>&1
 RRC=$?
 set -e
 [ "$RRC" = 2 ] || fail "pionc run -- <unknown> must exit 2, got $RRC"
-echo "std_bundled 11) init --template cli: check/test/fmt/lint, --help/--version/--json, exit 2: OK"
+echo "std_bundled 11) init --template cli: check/test/fmt/lint, --help/--version/--json, --, exit 1/2, closed pipe: OK"
 
 # --- 12) review regressions ---------------------------------------------------
 # 12a) `pionc update <std pkg>` says it follows pionc (single package, workspace root, member).

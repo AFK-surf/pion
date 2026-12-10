@@ -2614,7 +2614,14 @@ A self-contained, offline quick reference for agents writing Pion, compiled into
   prints `{"ok":true,"action":"update","packages":[{"name","ref","from","to","updated":bool}]}`. Updating a path dependency is an error;
   a failed resolution or a workspace that no longer checks restores `pion.toml` and `pion.lock` (`"check"` carries the diagnostics).
 - **`pionc init [--template hello|cli|service|invar-app] [--json] <dir>`**: scaffolds a package named after the directory (`[a-z0-9_]`) using the chosen template (default `hello`: a zero-dependency `pion.toml`, `src/main.pion` printing a greeting and `main_test.pion`, runnable on every target including `wasm32`;
-  `cli`: `pion.toml` with `json = { std = true }` and `os = { std = true }`, `src/main.pion` — subcommand dispatch (`greet [name]`, `cwd`) in at most 30 lines of plain code pointing to `pionc add cli` for more, `-h`/`--help`, `-V`/`--version`, a `--json` output switch (a `#derive(Json)` enum `Output` with `#json(rename = ...)` variants written by `json::to_string`, e.g. `{"greeting":"Hello, world!"}`), exit `0` on success, `1` on failure and `2` on a usage error with the message on stderr — and `main_test.pion`;
+  `cli`: standard-library dependencies only (`ioerr`, `json`, `os`, and `cmdtest` under `[dev-dependencies]`, so it builds offline), `[test] build_bin = true`,
+  `src/main.pion` with hand-written dispatch (`greet [name]`, `cwd`): options anywhere before `--` and none after it, an unknown option a usage error that names it,
+  `-h`/`--help` and `-V`/`--version` (`let VERSION : String = pkg_version()`) on stdout with exit `0`, a `--json` switch for results (a `#derive(Json)` enum `Output` written by `json::to_string`,
+  e.g. `{"greeting":"Hello, world!"}`) and for failures after a successful parse (`{"error":...,"kind":...}` on stderr, `kind` from `ioerr::kind_name`),
+  output through `os::stdout_write_str` with a closed reader not an error, exit `1` on failure and `2` on a usage error (text on stderr with the usage line, even with `--json`),
+  `main_test.pion` (`parse_args` and `render` directly, then the built executable through `std/cmdtest`) and `README.md`,
+  which says when to move the parsing to the registry `cli` or `cli_lex` package (executable size and cold build time of the same program three ways) and points to `docs/cli-guide.md`,
+  as the last line `init` prints does;
   `service`: adds `src/worker.pion` with `scope`/`spawn`/`Channel`;
   `invar-app`: dual-thread GUI skeleton with `src/protocol.pion`, `src/worker.pion`, `#render_thread`-guarded `src/view.pion`, `src/main.pion`, `main_test.pion`). The result passes `check`, `test`, `run` and `fmt --check` as is;
   JSON output includes `"template"`. Refuses to overwrite existing files or accept unknown template names.
