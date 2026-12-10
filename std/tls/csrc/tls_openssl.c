@@ -763,6 +763,14 @@ static void *openssl_client_handshake(
     const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
+  /* Fail closed: verification needs the name to verify the peer against;
+   * without one the host check below would be skipped and any certificate a
+   * trusted CA issued accepted. (Pion checks first; this holds whoever the
+   * caller.) Before the fd is touched. */
+  if (verify_cert && !(host && host[0])) {
+    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
   if (bad_colon_host(host, err_buf, err_cap)) {
     return NULL;
   }
@@ -818,7 +826,7 @@ static void *openssl_client_handshake(
   if (ok && !ip && host && host[0]) {
     ok = (SSL_set_tlsext_host_name(ssl, host) == 1);
   }
-  if (ok && verify_cert && host && host[0]) {
+  if (ok && verify_cert) {
     if (ip) {
       ok = (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host) == 1);
     } else {
@@ -1171,6 +1179,39 @@ void *pion_tls_wrap_fd(
     return NULL;
   }
   return openssl_client_handshake((int)fd, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
+}
+
+void *pion_tls_wrap_fd_ex(
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap) {
+  if (fd < 0) {
+    set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
+    return NULL;
+  }
+  int64_t deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
+  return openssl_client_handshake(
+      (int)fd, host ? host : "", port > 0 ? port : -1, verify_cert, deadline, alpn_csv, err_buf, err_cap);
+}
+
+int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
+  (void)verify_cert;
+  return ossl_ready(err_buf, err_cap) ? 0 : -1;
+}
+
+/* Test hook of the macOS framework loader; nothing to make fail here. */
+int32_t pion_tls_test_fail_load(const char *sym) {
+  (void)sym;
+  return -1;
+}
+
+int32_t pion_tls_native_connect(void) {
+  return 0;
 }
 
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {

@@ -398,6 +398,52 @@ for PKG in "$COEX/app_tls" "$COEX/app_http"; do
   fi
 done
 
+# Every public entry point that takes a peer host name runs the host check
+# first, with tls_check_host's error, and reports a missing backend before
+# connecting. The tables in main.pion (bad hosts) and probe/main.pion (backend
+# unavailable, run by run_loader_e2e.sh) must name every `pub fn` of std/tls
+# with a `host` parameter (tls_listen* take a bind address and have their own
+# check), so a new entry point cannot skip either check.
+for T in "$HERE/main.pion" "$HERE/probe/main.pion"; do
+"$PYTHON" - "$HERE/../tls.pion" "$T" <<'PYEOF' || { echo "FAIL: std/tls entry table in $T out of date" >&2; exit 1; }
+import re, sys
+src = open(sys.argv[1]).read()
+pub = {m.group(1) for m in re.finditer(r"pub fn ([a-z_]+)\(([^)]*)\)", src, re.S)
+       if re.search(r"\bhost : String", m.group(2))} - {"tls_check_host", "tls_listen", "tls_listen_with_alpn"}
+m = re.search(r"let entries = \[([^\]]*)\]", open(sys.argv[2]).read())
+table = set(re.findall(r'"([a-z_]+)"', m.group(1))) if m else set()
+if pub != table:
+    sys.exit("public entry points with a host %s, table %s" % (sorted(pub), sorted(table)))
+PYEOF
+done
+"$TMP/tls_e2e" badhosts || { echo "FAIL: std/tls bad host names" >&2; exit 1; }
+
+# A handshake that cannot be sent (peer never reads, send buffer full) still
+# ends at its deadline and leaves the fd to the caller.
+"$TMP/tls_e2e" fullbuf || { echo "FAIL: std/tls wrap with a full send buffer" >&2; exit 1; }
+"$TMP/tls_e2e" fdstate || { echo "FAIL: std/tls failed wrap changed the caller's socket" >&2; exit 1; }
+
+# A refused port, once: the connect (std/dial outside Apple) and its error text.
+"$TMP/tls_e2e" refused || { echo "FAIL: std/tls refused connect" >&2; exit 1; }
+
+# macOS: the frameworks are opened on first use, never linked (`csrc/tls_macos.c`):
+# the only dynamic dependency is libSystem, and a framework table that cannot be
+# completed makes every entry point fail with the same error, without leaks.
+if [ "$(uname -s)" = Darwin ]; then
+  "$PIONC" diag deps --allow /usr/lib/libSystem.B.dylib "$TMP/tls_e2e" > "$TMP/deps.txt" 2>&1 || {
+    echo "FAIL: a std/tls program links more than libSystem on macOS:" >&2
+    cat "$TMP/deps.txt" >&2
+    exit 1
+  }
+  for SYM in nw_connection_create kSecAttrKeyType CFRelease _nw_parameters_configure_protocol_default_configuration; do
+    "$TMP/tls_e2e" loadfail $SYM || {
+      echo "FAIL: std/tls macOS load failure ($SYM)" >&2
+      exit 1
+    }
+  done
+  echo "std/tls macOS: only libSystem linked; framework load failure handled (4 symbols: a function, a data constant, a CoreFoundation function, a global block)"
+fi
+
 # iOS (`[link.ios]`): the same client links for the iOS device and the iOS Simulator, each binary stamped with its
 # platform. Built and linked only (no simulator is booted here); `PION_TLS_IOS_SIM_RUN=1` also runs the Simulator
 # build in a booted simulator (`xcrun simctl spawn`, the device `PION_TLS_IOS_SIM_DEVICE`, default `booted`) against

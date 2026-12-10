@@ -1167,6 +1167,12 @@ static void *android_wrap_fd_port(
     set_err(err_buf, err_cap, "unsupported: Android TLS always verifies the server");
     return NULL;
   }
+  /* Fail closed: endpoint identification needs the name to verify the peer
+   * against. (Pion checks first; this holds whoever the caller.) */
+  if (!host || !host[0]) {
+    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
   if (android_validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
     return NULL;
   }
@@ -1327,6 +1333,37 @@ fail:
 void *pion_tls_wrap_fd(
     int32_t fd, const char *host, int32_t verify_cert, char *err_buf, int32_t err_cap) {
   return android_wrap_fd_port(fd, host, 443, verify_cert, 0, NULL, err_buf, err_cap);
+}
+
+void *pion_tls_wrap_fd_ex(
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap) {
+  int64_t deadline = timeout_ms > 0 ? android_now_ms() + timeout_ms : 0;
+  return android_wrap_fd_port(fd, host, port > 0 ? port : 443, verify_cert, deadline, alpn_csv, err_buf, err_cap);
+}
+
+int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
+  if (!verify_cert) {
+    set_err(err_buf, err_cap, "unsupported: Android TLS always verifies the server");
+    return -1;
+  }
+  return ensure_jni_init(err_buf, err_cap) ? 0 : -1;
+}
+
+/* Test hook of the macOS framework loader; nothing to make fail here. */
+int32_t pion_tls_test_fail_load(const char *sym) {
+  (void)sym;
+  return -1;
+}
+
+int32_t pion_tls_native_connect(void) {
+  return 0;
 }
 
 void *pion_tls_connect_ex(

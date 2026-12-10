@@ -117,6 +117,8 @@ typedef struct {
   int has_cred;
   int has_ctxt;
   int owns_sock;
+  /* This handshake switched the caller's socket to non-blocking (undone on failure). */
+  int nb_set;
   int eof;
   int io_err;
   int in_renegotiate;
@@ -628,7 +630,18 @@ static int verify_peer_cert(PionWinConn *c, const char *host, char *err_buf, siz
     return 0;
   }
 
-  WCHAR *host_w = utf8_to_wide(host);
+  /* Fail closed: an empty or unconvertible name would make the policy skip
+   * the host check and accept any certificate a trusted CA issued. */
+  WCHAR *host_w = (host && host[0]) ? utf8_to_wide(host) : NULL;
+  if (!host_w || !host_w[0]) {
+    free(host_w);
+    snprintf(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    CertFreeCertificateChain(chain_ctx);
+    if (engine) CertFreeCertificateChainEngine(engine);
+    if (custom_store) CertCloseStore(custom_store, 0);
+    CertFreeCertificateContext(peer_cert);
+    return 0;
+  }
   SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl_para;
   memset(&ssl_para, 0, sizeof(ssl_para));
   ssl_para.cbSize = sizeof(ssl_para);
@@ -845,6 +858,13 @@ static void *win_client_handshake(
     const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
+  /* Fail closed, before the socket is touched: verification needs the name
+   * to verify the peer against (the policy check below refuses an empty one
+   * too). (Pion checks first; this holds whoever the caller.) */
+  if (verify_cert && !(host && host[0])) {
+    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
   ensure_wsa();
   if (win_validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
     return NULL;
@@ -869,10 +889,13 @@ static void *win_client_handshake(
    * (including pion_tls_wrap_fd), leave the caller's socket mode untouched until
    * ownership transfers on success so failures preserve both blocking and
    * non-blocking sockets cleanly. */
-  if (hs_deadline > 0 && win_set_nonblocking(sock, 1) != 0) {
-    set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
-    free_win_conn(c);
-    return NULL;
+  if (hs_deadline > 0) {
+    if (win_set_nonblocking(sock, 1) != 0) {
+      set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
+      free_win_conn(c);
+      return NULL;
+    }
+    c->nb_set = 1;
   }
 
   SECURITY_STATUS ss;
@@ -1052,9 +1075,12 @@ static void *win_client_handshake(
     set_err(err_buf, err_cap, "TLS handshake with %s timed out", host ? host : "");
     goto fail;
   }
-  if (hs_deadline == 0 && win_set_nonblocking(sock, 1) != 0) {
-    set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
-    goto fail;
+  if (hs_deadline == 0) {
+    if (win_set_nonblocking(sock, 1) != 0) {
+      set_err(err_buf, err_cap, "TLS socket setup failed (WSA %d)", WSAGetLastError());
+      goto fail;
+    }
+    c->nb_set = 1;
   }
   c->wake_token = pion_tls_wake_reg_add(c);
   if (c->wake_token == 0) {
@@ -1070,6 +1096,12 @@ static void *win_client_handshake(
   return c;
 
 fail:
+  /* The socket stays the caller's: give it back in blocking mode (an event
+   * selection forces non-blocking, so drop it first). */
+  if (!c->owns_sock && c->nb_set && c->sock != INVALID_SOCKET) {
+    if (c->sock_ev != WSA_INVALID_EVENT) WSAEventSelect(c->sock, NULL, 0);
+    (void)win_set_nonblocking(c->sock, 0);
+  }
   free_win_conn(c);
   return NULL;
 }
@@ -1231,6 +1263,41 @@ void *pion_tls_wrap_fd(
     return NULL;
   }
   return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
+}
+
+void *pion_tls_wrap_fd_ex(
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap) {
+  if (fd < 0) {
+    set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
+    return NULL;
+  }
+  ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
+  return win_client_handshake((SOCKET)(uintptr_t)(uint32_t)fd, host ? host : "", port > 0 ? port : -1, verify_cert,
+                              deadline, alpn_csv, err_buf, err_cap);
+}
+
+int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
+  (void)verify_cert;
+  (void)err_buf;
+  (void)err_cap;
+  return 0; /* Schannel is part of the system: always there. */
+}
+
+/* Test hook of the macOS framework loader; nothing to make fail here. */
+int32_t pion_tls_test_fail_load(const char *sym) {
+  (void)sym;
+  return -1;
+}
+
+int32_t pion_tls_native_connect(void) {
+  return 0;
 }
 
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {

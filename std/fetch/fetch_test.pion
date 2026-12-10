@@ -129,6 +129,11 @@ test "request heads" {
   debug_assert(validate(r2) is Err(_), "bad method")
   debug_assert(base64("".to_bytes()) == "" && base64("f".to_bytes()) == "Zg==", "b64 1")
   debug_assert(base64("fo".to_bytes()) == "Zm8=" && base64("foobar".to_bytes()) == "Zm9vYmFy", "b64 2")
+  debug_assert(base64("foo".to_bytes()) == "Zm9v" && base64("foob".to_bytes()) == "Zm9vYg==" && base64("fooba".to_bytes()) == "Zm9vYmE=", "b64 RFC 4648 vectors")
+  let hb = Bytes::new(3)
+  hb[0] = 255.to_byte()
+  hb[1] = 254.to_byte()
+  debug_assert(base64(hb) == "//4A", "b64 high bytes")
   debug_assert(basic_value("Aladdin", "open sesame") == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "basic")
   let r3 = request("POST", "http://h/")
   debug_assert(set_bearer(r3, "tok") is Ok(_) && headers_get(r3.headers, "authorization") == Some("Bearer tok"), "bearer")
@@ -358,5 +363,47 @@ test "FetchError converts with ? into String and into IoError" {
       )
     }
     i = i + 1
+  }
+}
+
+test "minimal() starts with the least, request() with everything; the setters switch paths" {
+  let r = minimal("GET", "https://example.com/")
+  debug_assert(r.redirect is None && r.max_redirects == 0, "no redirects by default")
+  debug_assert(r.proxy is None, "no proxy by default (the environment is not read)")
+  debug_assert(r.plain is None, "https only by default")
+  allow_http(r)
+  follow_redirects(r, 4)
+  use_env_proxy(r)
+  debug_assert(r.plain is Some(_) && r.redirect is Some(_) && r.max_redirects == 4 && r.proxy is Some(_), "turned on")
+  no_proxy(r)
+  debug_assert(r.proxy is None, "no_proxy")
+  let f = request("GET", "http://example.com/")
+  debug_assert(f.plain is Some(_) && f.redirect is Some(_) && f.max_redirects == DEFAULT_MAX_REDIRECTS && f.proxy is Some(_), "request() / get / post_json: everything on")
+  no_redirects(f)
+  debug_assert(f.redirect is None && f.max_redirects == 0, "no_redirects")
+  debug_assert(kind_name(ErrorKind::HttpNotAllowed) == "http_not_allowed", "kind name")
+}
+
+test "redirect_step: method rewrite, cross-origin stripping, limit and loop" {
+  let h = headers_new()
+  let _ = headers_add(h, "Authorization", "Bearer x")
+  let _ = headers_add(h, "Content-Type", "text/plain")
+  let u = url_of("https://a.example/start")
+  let hop = Hop::{ u: u, method: "POST", body: "b".to_bytes(), h: h, visited: [], hops: 0, max: 2 }
+  match redirect_step(hop, 302, "https://b.example/next") {
+    Ok(_) => ()
+    Err(e) => panic(e.to_string())
+  }
+  debug_assert(hop.method == "GET" && hop.body.length() == 0 && !headers_has(hop.h, "Content-Type"), "302 turns POST into a bodiless GET")
+  debug_assert(!headers_has(hop.h, "Authorization"), "credentials dropped across origins")
+  debug_assert(url_to_string(hop.u) == "https://b.example/next" && hop.hops == 1, "moved")
+  match redirect_step(hop, 307, "/next") {
+    Ok(_) => panic("loop accepted")
+    Err(e) => debug_assert(e.kind == ErrorKind::RedirectLoop, e.to_string())
+  }
+  hop.hops = 2
+  match redirect_step(hop, 307, "/other") {
+    Ok(_) => panic("limit not enforced")
+    Err(e) => debug_assert(e.kind == ErrorKind::TooManyRedirects && e.message.contains("after 2 redirects"), e.to_string())
   }
 }

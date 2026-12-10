@@ -108,8 +108,16 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   }
   io_println(world, "https_request POST /echo: 200, " + r1.body.length().to_string() + " bytes echoed exactly")
 
-  // 2. Low-level API, reading the response in small pieces.
+  // 2. Low-level API, reading the response in small pieces. The server listens
+  //    on 127.0.0.1 only: `localhost` must not wait on a refused ::1 (Windows
+  //    retries a refused connect for ~2 s; std/dial's Happy Eyeballs starts
+  //    127.0.0.1 after 250 ms at the latest).
+  let t2 = clock_monotonic_us()
   let conn = tls::tls_connect(world, "localhost", port, true)?
+  let ms2 = (clock_monotonic_us() - t2) / 1000L
+  if ms2 >= 1500L {
+    return Err("tls_connect localhost (IPv4-only server) took " + ms2.to_string() + " ms")
+  }
   let proto = tls::tls_protocol(conn)
   let cipher = tls::tls_cipher(conn)
   let req = http::format_request("GET", "localhost", port, "/info", "")
@@ -763,8 +771,339 @@ fn run(world : World, port : Int, want_proto : String, stall_port : Int) -> Resu
   Ok(())
 }
 
+/// macOS: after the test hook `pion_tls_test_fail_load(<symbol>)` the backend cannot
+/// complete its framework table. Every entry point fails with the same error
+/// naming the symbol, before any connection, and nothing leaks.
+fn load_failure(world : World, sym : String) -> Result[Unit, String] {
+  let want = "TLS unavailable: symbol " + sym + " not found"
+  let fds0 = fs_list_dir(world, "/dev/fd").length()
+  let cfg = tls::tls_config_default()
+  let mut i = 0
+  while i < 2 {
+    match tls::tls_connect_with(world, "localhost", 1, cfg) {
+      Ok(c) => {
+        tls::tls_close(world, c)
+        return Err("connect succeeded without the framework table")
+      }
+      Err(e) => if !e.contains(want) { return Err("connect #" + i.to_string() + ": " + e) }
+    }
+    i = i + 1
+  }
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  match tls::tls_wrap_fd(world, l, "localhost", true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      return Err("wrap_fd succeeded without the framework table")
+    }
+    Err(e) => if !e.contains(want) { return Err("wrap_fd: " + e) }
+  }
+  // On Err the fd is still the caller's.
+  tcp_close(world, l)
+  match tls::tls_listen(world, "127.0.0.1", 0, "/nonexistent/cert.pem", "/nonexistent/key.pem") {
+    Ok(lh) => {
+      tls::tls_listener_close(world, lh)
+      return Err("listen succeeded without the framework table")
+    }
+    Err(e) => if !e.contains(want) { return Err("listen: " + e) }
+  }
+  let fds1 = fs_list_dir(world, "/dev/fd").length()
+  if fds1 != fds0 {
+    return Err("descriptors " + fds0.to_string() + " -> " + fds1.to_string())
+  }
+  Ok(())
+}
+
+/// Every public entry point that takes a peer host name refuses the same bad
+/// names with the same error as `tls_check_host`, before it touches the fd or
+/// the network (fd -1 and port 1 would fail differently). `run_e2e.sh` checks
+/// that this table names every `pub fn` of std/tls with a `host` parameter.
+/// (`tls_listen*` take a bind address, not a peer name: their own check.)
+fn bad_hosts(world : World) -> Result[Unit, String] {
+  let bad = ["", "a\u{0}b", "a\tb", "a b", "127.1", "0x7f.0.0.1", "[::1]", "fe80::1%lo", "localhost:443"]
+  let cfg = tls::tls_config_default()
+  let entries = ["tls_connect_with", "tls_connect", "tls_wrap_fd", "tls_wrap_fd_with", "https_request", "tls_preflight"]
+  let mut i = 0
+  while i < bad.length() {
+    let h = bad[i]
+    let want = match tls::tls_check_host(h) {
+      Ok(_) => return Err("tls_check_host accepted `" + h + "`")
+      Err(e) => e
+    }
+    let mut k = 0
+    while k < entries.length() {
+      let got = if k == 0 {
+        match tls::tls_connect_with(world, h, 1, cfg) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 1 {
+        match tls::tls_connect(world, h, 1, true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 2 {
+        match tls::tls_wrap_fd(world, -1, h, true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 3 {
+        match tls::tls_wrap_fd_with(world, -1, h, 1, cfg) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else if k == 4 {
+        match tls::https_request(world, h, 1, "GET", "/", "", true) {
+          Ok(_) => "accepted"
+          Err(e) => e
+        }
+      } else {
+        match tls::tls_preflight(h, cfg) {
+          Ok(_) => "accepted"
+          Err(tls::TlsPreflightError::Host(e)) => e
+          Err(e) => "not a host error: " + e.message()
+        }
+      }
+      if got != want {
+        return Err(entries[k] + "(`" + h + "`): `" + got + "`, want `" + want + "`")
+      }
+      k = k + 1
+    }
+    i = i + 1
+  }
+  io_println(world, "bad hosts refused by every entry point: " + entries.join(","))
+  c_level_fail_closed(world)
+}
+
+extern "C" fn c_tls_wrap_fd_ex(
+  fd : Int,
+  host : Ptr,
+  port : Int,
+  verify_cert : Int,
+  timeout_ms : Int,
+  alpn_csv : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_tls_wrap_fd_ex"
+
+/// The C backend refuses to verify without a host name by itself, whoever
+/// calls it (the Pion checks above are bypassed here): a connected socket and
+/// an empty host with verification on fail at once with that reason, and the
+/// socket stays the caller's.
+fn c_level_fail_closed(world : World) -> Result[Unit, String] {
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, l)
+  let c = tcp_connect(world, "127.0.0.1", port)
+  if l < 0 || c < 0 {
+    return Err("listen / connect failed")
+  }
+  let err_buf = ptr_alloc(512L)
+  ptr_write_i32(err_buf, 0L, 0)
+  let t0 = clock_monotonic_us()
+  let h = c_tls_wrap_fd_ex(c, "".as_cstr(), port, 1, 3000, "".as_cstr(), err_buf, 512)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  let msg = cstr_to_str(err_buf)
+  ptr_free(err_buf)
+  let usable = tcp_write(world, c, "x") == 1
+  tcp_close(world, c)
+  tcp_close(world, l)
+  if !ptr_is_null(h) {
+    return Err("C wrap accepted an empty host with verification on")
+  }
+  if !msg.starts_with("empty host name") || ms > 1000L {
+    return Err("C wrap with an empty host: `" + msg + "` after " + ms.to_string() + " ms")
+  }
+  if !usable {
+    return Err("C wrap with an empty host broke the caller's socket")
+  }
+  io_println(world, "C backend refuses an empty host itself: " + msg)
+  Ok(())
+}
+
+extern "C" fn c_fd_flags(fd : Int) -> Int = "tls_e2e_fd_flags"
+
+/// A failed wrap hands the socket back as it came: a blocking and a
+/// non-blocking socket whose peer never answers time out, keep their file
+/// status flags (POSIX; Windows has none to read, Schannel hands the socket
+/// back blocking) and can still be written to.
+fn fd_state(world : World) -> Result[Unit, String] {
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 300 }
+  let mut nb = 0
+  while nb < 2 {
+    let l = tcp_listen(world, "127.0.0.1", 0)
+    let port = tcp_local_port(world, l)
+    let c = tcp_connect(world, "127.0.0.1", port)
+    if l < 0 || c < 0 {
+      return Err("listen / connect failed")
+    }
+    let _ = tcp_set_nonblock(world, c, nb == 1)
+    let before = c_fd_flags(c)
+    let r = tls::tls_wrap_fd_with(world, c, "localhost", port, cfg)
+    let after = c_fd_flags(c)
+    let sent = if nb == 1 { tcp_write_nb(world, c, "a", 0) } else { tcp_write(world, c, "a") }
+    tcp_close(world, c)
+    tcp_close(world, l)
+    let mode = if nb == 1 { "non-blocking" } else { "blocking" }
+    match r {
+      Ok(_) => return Err(mode + ": the handshake succeeded against a silent peer")
+      Err(e) => if !e.contains("timed out") { return Err(mode + ": " + e) }
+    }
+    if before != after {
+      return Err(mode + ": flags " + before.to_string() + " before the wrap, " + after.to_string() + " after")
+    }
+    if sent != 1 {
+      return Err(mode + ": the socket cannot be written after the failed wrap (" + sent.to_string() + ")")
+    }
+    io_println(world, "failed wrap keeps a " + mode + " socket as it came (flags " + before.to_string() + ")")
+    nb = nb + 1
+  }
+  Ok(())
+}
+
+/// A wrap whose handshake cannot even be sent: the peer never reads, the
+/// socket's send buffer is already full. The handshake deadline must still
+/// end the call (macOS: the relay thread's sends wait together with its stop
+/// request), the fd stays the caller's, nothing leaks.
+fn full_send_buffer_once(world : World, fds0 : Int) -> Result[Int, String] {
+  let l = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, l)
+  let c = tcp_connect(world, "127.0.0.1", port)
+  if l < 0 || c < 0 {
+    return Err("listen / connect failed")
+  }
+  let pb = StringBuilder()
+  let mut k = 0
+  while k < 65536 {
+    pb.write_string("x")
+    k = k + 1
+  }
+  let piece = pb.to_string()
+  let _ = tcp_set_nonblock(world, c, true)
+  let mut filled = 0
+  while filled < 1024 {
+    if tcp_write_nb(world, c, piece, 0) < 0 {
+      break
+    }
+    filled = filled + 1
+  }
+  // Then byte by byte, so not even a small ClientHello fits.
+  let mut bytes = 0
+  while bytes < 1048576 {
+    if tcp_write_nb(world, c, "x", 0) < 0 {
+      break
+    }
+    bytes = bytes + 1
+  }
+  let _ = tcp_set_nonblock(world, c, false)
+  let cfg = tls::TlsConfig::{ ..tls::tls_config_default(), connect_timeout_ms: 500 }
+  let t0 = clock_monotonic_us()
+  let r = tls::tls_wrap_fd_with(world, c, "localhost", port, cfg)
+  let ms = (clock_monotonic_us() - t0) / 1000L
+  match r {
+    Ok(conn) => {
+      tls::tls_close(world, conn)
+      return Err("handshake succeeded against a peer that never reads")
+    }
+    Err(e) => {
+      if !e.contains("timed out") {
+        return Err("not a timeout: " + e)
+      }
+    }
+  }
+  if ms >= 3000L {
+    return Err("the wrap took " + ms.to_string() + " ms for a 500 ms handshake deadline")
+  }
+  tcp_close(world, c)
+  tcp_close(world, l)
+  let fds1 = fs_list_dir(world, "/dev/fd").length()
+  if fds0 >= 0 && fds1 != fds0 {
+    return Err("descriptors " + fds0.to_string() + " -> " + fds1.to_string())
+  }
+  io_println(world, "full send buffer: wrap timed out in " + ms.to_string() + " ms (" + filled.to_string() + " x 64 KiB queued), fd still the caller's")
+  Ok(fds1)
+}
+
+/// Twice: the first run also brings up the TLS backend (which may keep
+/// descriptors of its own); the second must leave the count unchanged.
+fn full_send_buffer(world : World) -> Result[Unit, String] {
+  let fds = full_send_buffer_once(world, -1)?
+  let _ = full_send_buffer_once(world, fds)?
+  Ok(())
+}
+
+/// A refused port: outside Apple the connect is std/dial's, and so is the
+/// error text. Its own mode, run once: Windows retries a refused connect ~2 s.
+fn refused(world : World) -> Result[Unit, String] {
+  match tls::tls_connect(world, "127.0.0.1", 1, true) {
+    Ok(c) => {
+      tls::tls_close(world, c)
+      Err("127.0.0.1:1 accepted a connection")
+    }
+    Err(e) => {
+      if !tls::tls_prefers_native_connect() && !e.starts_with("connect to 127.0.0.1:1 failed: ") {
+        return Err("refused connect is not std/dial's error: " + e)
+      }
+      io_println(world, "refused connect: " + e)
+      Ok(())
+    }
+  }
+}
+
+extern "C" fn c_tls_test_fail_load(sym : Ptr) -> Int = "pion_tls_test_fail_load"
+
 pub fn main(world : World) -> Int {
   let args = world_args(world)
+  if args.length() == 2 && args[1] == "badhosts" {
+    match bad_hosts(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls badhosts FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "fullbuf" {
+    match full_send_buffer(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls fullbuf FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "fdstate" {
+    match fd_state(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls fdstate FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 2 && args[1] == "refused" {
+    match refused(world) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(world, "tls refused FAILED: " + e)
+        return 1
+      }
+    }
+  }
+  if args.length() == 3 && args[1] == "loadfail" {
+    if c_tls_test_fail_load(args[2].as_cstr()) != 0 {
+      io_eprintln(world, "tls loadfail FAILED: the hook was not armed (not macOS, or TLS already used)")
+      return 1
+    }
+    match load_failure(world, args[2]) {
+      Ok(_) => {
+        io_println(world, "tls loadfail ok")
+        return 0
+      }
+      Err(e) => {
+        io_eprintln(world, "tls loadfail FAILED: " + e)
+        return 1
+      }
+    }
+  }
   if args.length() != 3 && args.length() != 4 {
     io_eprintln(world, "usage: tls_e2e <port> <expected protocol> [stall_port]")
     return 2

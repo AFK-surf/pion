@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -24,10 +25,291 @@
 #include <unistd.h>
 
 #if !TARGET_OS_IPHONE
+/* The one symbol whose type does not come from a public SDK header: the macOS
+ * SDK exports SecIdentityCreate (Security.framework's .tbd lists it) but no
+ * public header declares it. The signature is the one in Apple's open-source
+ * Security project (SecIdentityPriv.h), unchanged since macOS 10.x; the
+ * runtime table below takes its type from this declaration. */
 extern SecIdentityRef SecIdentityCreate(
     CFAllocatorRef allocator,
     SecCertificateRef certificate,
     SecKeyRef privateKey);
+#endif
+
+/* ------------------------------------------------------------------------- */
+/* macOS: Network / Security / CoreFoundation loaded on first use            */
+/* ------------------------------------------------------------------------- */
+/*
+ * Linking the three frameworks makes dyld map them (and what they pull in)
+ * before `main` of every program that imports std/tls: about 1.3-2 ms and
+ * 4 MiB per start, also for `--version`. They are opened instead the first
+ * time a TLS entry point runs (`fw_ready`), with dlopen by absolute path and
+ * dlsym for every symbol this file uses.
+ *
+ * - No prototype is written by hand: each pointer is declared with
+ *   `__typeof__(&symbol)` from the SDK headers included above, and the
+ *   `#define symbol (*p_symbol)` renames come after every SDK header, so the
+ *   rest of the file calls through pointers of exactly the SDK's types.
+ *   `[link.macos]` no longer lists the frameworks: a direct reference left
+ *   anywhere in this file would be an undefined symbol at link time.
+ * - The paths are the absolute paths dyld uses for the linked frameworks
+ *   (`/System/Library/Frameworks/<X>.framework/<X>`, served from the dyld
+ *   shared cache); no bare name, no search path, so the set of code that can
+ *   end up in the process is the same as with link-time loading
+ *   (DYLD_* variables apply to both alike, and are ignored for hardened
+ *   binaries either way).
+ * - All or nothing: one `pthread_once`; if any dlopen or dlsym fails, the
+ *   backend stays unusable and every entry point returns the same error
+ *   naming the missing piece. No entry point uses a half-filled table.
+ * - `pion_tls_test_fail_load(symbol)` (test hook, called by the e2e program
+ *   before any TLS use; nothing reads the environment) makes the load of that
+ *   symbol fail, to exercise the failure path.
+ * iOS links the frameworks as before (`TARGET_OS_OSX` below).
+ */
+#if TARGET_OS_OSX
+#include <dlfcn.h>
+
+#define PION_MAC_FW_SYMS(X) \
+  X(NW, _nw_content_context_default_message) \
+  X(NW, _nw_parameters_configure_protocol_default_configuration) \
+  X(NW, nw_connection_cancel) \
+  X(NW, nw_connection_copy_protocol_metadata) \
+  X(NW, nw_connection_create) \
+  X(NW, nw_connection_receive) \
+  X(NW, nw_connection_send) \
+  X(NW, nw_connection_set_queue) \
+  X(NW, nw_connection_set_state_changed_handler) \
+  X(NW, nw_connection_start) \
+  X(NW, nw_endpoint_create_host) \
+  X(NW, nw_error_get_error_code) \
+  X(NW, nw_error_get_error_domain) \
+  X(NW, nw_listener_cancel) \
+  X(NW, nw_listener_create) \
+  X(NW, nw_listener_get_port) \
+  X(NW, nw_listener_set_new_connection_handler) \
+  X(NW, nw_listener_set_queue) \
+  X(NW, nw_listener_set_state_changed_handler) \
+  X(NW, nw_listener_start) \
+  X(NW, nw_parameters_create_secure_tcp) \
+  X(NW, nw_parameters_set_local_endpoint) \
+  X(NW, nw_parameters_set_reuse_local_address) \
+  X(NW, nw_protocol_copy_tls_definition) \
+  X(NW, nw_release) \
+  X(NW, nw_retain) \
+  X(NW, nw_tls_copy_sec_protocol_metadata) \
+  X(NW, nw_tls_copy_sec_protocol_options) \
+  X(SEC, SecCertificateCopyKey) \
+  X(SEC, SecCertificateCreateWithData) \
+  X(SEC, SecIdentityCreate) \
+  X(SEC, SecKeyCopyExternalRepresentation) \
+  X(SEC, SecKeyCopyPublicKey) \
+  X(SEC, SecKeyCreateWithData) \
+  X(SEC, SecPolicyCreateSSL) \
+  X(SEC, SecTrustEvaluateWithError) \
+  X(SEC, SecTrustSetAnchorCertificates) \
+  X(SEC, SecTrustSetAnchorCertificatesOnly) \
+  X(SEC, SecTrustSetPolicies) \
+  X(SEC, kSecAttrKeyClass) \
+  X(SEC, kSecAttrKeyClassPrivate) \
+  X(SEC, kSecAttrKeyType) \
+  X(SEC, kSecAttrKeyTypeECSECPrimeRandom) \
+  X(SEC, kSecAttrKeyTypeRSA) \
+  X(SEC, sec_identity_create) \
+  X(SEC, sec_identity_create_with_certificates) \
+  X(SEC, sec_protocol_metadata_get_negotiated_protocol) \
+  X(SEC, sec_protocol_metadata_get_negotiated_tls_ciphersuite) \
+  X(SEC, sec_protocol_metadata_get_negotiated_tls_protocol_version) \
+  X(SEC, sec_protocol_metadata_get_server_name) \
+  X(SEC, sec_protocol_options_add_tls_application_protocol) \
+  X(SEC, sec_protocol_options_set_local_identity) \
+  X(SEC, sec_protocol_options_set_max_tls_protocol_version) \
+  X(SEC, sec_protocol_options_set_min_tls_protocol_version) \
+  X(SEC, sec_protocol_options_set_tls_server_name) \
+  X(SEC, sec_protocol_options_set_verify_block) \
+  X(SEC, sec_release) \
+  X(SEC, sec_trust_copy_ref) \
+  X(CF, CFArrayAppendValue) \
+  X(CF, CFArrayCreateMutable) \
+  X(CF, CFArrayGetCount) \
+  X(CF, CFArrayGetValueAtIndex) \
+  X(CF, CFDataCreate) \
+  X(CF, CFDictionaryCreate) \
+  X(CF, CFEqual) \
+  X(CF, CFErrorCopyDescription) \
+  X(CF, CFErrorGetCode) \
+  X(CF, CFRelease) \
+  X(CF, CFStringCreateWithCString) \
+  X(CF, CFStringGetCString) \
+  X(CF, kCFTypeArrayCallBacks) \
+  X(CF, kCFTypeDictionaryKeyCallBacks) \
+  X(CF, kCFTypeDictionaryValueCallBacks)
+
+enum { FW_NW, FW_SEC, FW_CF, FW_COUNT };
+
+/* Deprecated declarations are still the SDK's types; the calls below keep
+ * using them as before. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#define PION_MAC_DECL(fw, sym) static __typeof__(&sym) p_##sym;
+PION_MAC_FW_SYMS(PION_MAC_DECL)
+#undef PION_MAC_DECL
+#pragma clang diagnostic pop
+
+/* The load list: one row per symbol, filled in a loop (a row is smaller than
+ * an unrolled dlsym call). Each slot is the typed pointer above, written
+ * through `void *` as dlsym returns it (POSIX requires function and data
+ * pointers to share a representation for dlsym). */
+static const struct {
+  unsigned char fw;
+  const char *name;
+  void **slot;
+} fw_syms[] = {
+#define PION_MAC_ROW(fw, sym) {FW_##fw, #sym, (void **)&p_##sym},
+    PION_MAC_FW_SYMS(PION_MAC_ROW)
+#undef PION_MAC_ROW
+};
+
+static pthread_once_t g_fw_once = PTHREAD_ONCE_INIT;
+static int g_fw_ok = 0;
+static char g_fw_err[320];
+static char g_fw_test_fail[128];
+
+static void fw_load(void) {
+  static const char *const paths[FW_COUNT] = {
+      "/System/Library/Frameworks/Network.framework/Network",
+      "/System/Library/Frameworks/Security.framework/Security",
+      "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+  };
+  void *h[FW_COUNT];
+  const char *fail = g_fw_test_fail[0] ? g_fw_test_fail : NULL;
+  for (int i = 0; i < FW_COUNT; i++) {
+    h[i] = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+    if (!h[i]) {
+      const char *why = dlerror();
+      snprintf(g_fw_err, sizeof(g_fw_err), "TLS unavailable: cannot load %s: %s", paths[i], why ? why : "dlopen failed");
+      return;
+    }
+  }
+  for (size_t i = 0; i < sizeof(fw_syms) / sizeof(fw_syms[0]); i++) {
+    void *p = dlsym(h[fw_syms[i].fw], fw_syms[i].name);
+    if (!p || (fail && strcmp(fail, fw_syms[i].name) == 0)) {
+      snprintf(g_fw_err, sizeof(g_fw_err), "TLS unavailable: symbol %s not found in %s", fw_syms[i].name,
+               paths[fw_syms[i].fw]);
+      return;
+    }
+    *fw_syms[i].slot = p;
+  }
+  g_fw_ok = 1;
+}
+
+/* Test hook: the symbol whose load is to fail. Effective only before the
+ * first TLS use (the table loads once); 0 when set, -1 when too late. */
+int32_t pion_tls_test_fail_load(const char *sym) {
+  if (g_fw_ok || g_fw_err[0] || !sym) {
+    return -1;
+  }
+  snprintf(g_fw_test_fail, sizeof(g_fw_test_fail), "%s", sym);
+  return 0;
+}
+
+/* The gate at the top of every entry point that uses the frameworks: 1 when the table is complete,
+ * else 0 with the load error in `err_buf`. */
+static int fw_ready(char *err_buf, int32_t err_cap) {
+  pthread_once(&g_fw_once, fw_load);
+  if (g_fw_ok) {
+    return 1;
+  }
+  if (err_buf && err_cap > 0) {
+    snprintf(err_buf, (size_t)err_cap, "%s", g_fw_err);
+  }
+  return 0;
+}
+
+/* From here on, every use of a framework symbol goes through the table. */
+#define _nw_content_context_default_message (*p__nw_content_context_default_message)
+#define _nw_parameters_configure_protocol_default_configuration (*p__nw_parameters_configure_protocol_default_configuration)
+#define nw_connection_cancel (*p_nw_connection_cancel)
+#define nw_connection_copy_protocol_metadata (*p_nw_connection_copy_protocol_metadata)
+#define nw_connection_create (*p_nw_connection_create)
+#define nw_connection_receive (*p_nw_connection_receive)
+#define nw_connection_send (*p_nw_connection_send)
+#define nw_connection_set_queue (*p_nw_connection_set_queue)
+#define nw_connection_set_state_changed_handler (*p_nw_connection_set_state_changed_handler)
+#define nw_connection_start (*p_nw_connection_start)
+#define nw_endpoint_create_host (*p_nw_endpoint_create_host)
+#define nw_error_get_error_code (*p_nw_error_get_error_code)
+#define nw_error_get_error_domain (*p_nw_error_get_error_domain)
+#define nw_listener_cancel (*p_nw_listener_cancel)
+#define nw_listener_create (*p_nw_listener_create)
+#define nw_listener_get_port (*p_nw_listener_get_port)
+#define nw_listener_set_new_connection_handler (*p_nw_listener_set_new_connection_handler)
+#define nw_listener_set_queue (*p_nw_listener_set_queue)
+#define nw_listener_set_state_changed_handler (*p_nw_listener_set_state_changed_handler)
+#define nw_listener_start (*p_nw_listener_start)
+#define nw_parameters_create_secure_tcp (*p_nw_parameters_create_secure_tcp)
+#define nw_parameters_set_local_endpoint (*p_nw_parameters_set_local_endpoint)
+#define nw_parameters_set_reuse_local_address (*p_nw_parameters_set_reuse_local_address)
+#define nw_protocol_copy_tls_definition (*p_nw_protocol_copy_tls_definition)
+#define nw_release (*p_nw_release)
+#define nw_retain (*p_nw_retain)
+#define nw_tls_copy_sec_protocol_metadata (*p_nw_tls_copy_sec_protocol_metadata)
+#define nw_tls_copy_sec_protocol_options (*p_nw_tls_copy_sec_protocol_options)
+#define SecCertificateCopyKey (*p_SecCertificateCopyKey)
+#define SecCertificateCreateWithData (*p_SecCertificateCreateWithData)
+#define SecIdentityCreate (*p_SecIdentityCreate)
+#define SecKeyCopyExternalRepresentation (*p_SecKeyCopyExternalRepresentation)
+#define SecKeyCopyPublicKey (*p_SecKeyCopyPublicKey)
+#define SecKeyCreateWithData (*p_SecKeyCreateWithData)
+#define SecPolicyCreateSSL (*p_SecPolicyCreateSSL)
+#define SecTrustEvaluateWithError (*p_SecTrustEvaluateWithError)
+#define SecTrustSetAnchorCertificates (*p_SecTrustSetAnchorCertificates)
+#define SecTrustSetAnchorCertificatesOnly (*p_SecTrustSetAnchorCertificatesOnly)
+#define SecTrustSetPolicies (*p_SecTrustSetPolicies)
+#define kSecAttrKeyClass (*p_kSecAttrKeyClass)
+#define kSecAttrKeyClassPrivate (*p_kSecAttrKeyClassPrivate)
+#define kSecAttrKeyType (*p_kSecAttrKeyType)
+#define kSecAttrKeyTypeECSECPrimeRandom (*p_kSecAttrKeyTypeECSECPrimeRandom)
+#define kSecAttrKeyTypeRSA (*p_kSecAttrKeyTypeRSA)
+#define sec_identity_create (*p_sec_identity_create)
+#define sec_identity_create_with_certificates (*p_sec_identity_create_with_certificates)
+#define sec_protocol_metadata_get_negotiated_protocol (*p_sec_protocol_metadata_get_negotiated_protocol)
+#define sec_protocol_metadata_get_negotiated_tls_ciphersuite (*p_sec_protocol_metadata_get_negotiated_tls_ciphersuite)
+#define sec_protocol_metadata_get_negotiated_tls_protocol_version (*p_sec_protocol_metadata_get_negotiated_tls_protocol_version)
+#define sec_protocol_metadata_get_server_name (*p_sec_protocol_metadata_get_server_name)
+#define sec_protocol_options_add_tls_application_protocol (*p_sec_protocol_options_add_tls_application_protocol)
+#define sec_protocol_options_set_local_identity (*p_sec_protocol_options_set_local_identity)
+#define sec_protocol_options_set_max_tls_protocol_version (*p_sec_protocol_options_set_max_tls_protocol_version)
+#define sec_protocol_options_set_min_tls_protocol_version (*p_sec_protocol_options_set_min_tls_protocol_version)
+#define sec_protocol_options_set_tls_server_name (*p_sec_protocol_options_set_tls_server_name)
+#define sec_protocol_options_set_verify_block (*p_sec_protocol_options_set_verify_block)
+#define sec_release (*p_sec_release)
+#define sec_trust_copy_ref (*p_sec_trust_copy_ref)
+#define CFArrayAppendValue (*p_CFArrayAppendValue)
+#define CFArrayCreateMutable (*p_CFArrayCreateMutable)
+#define CFArrayGetCount (*p_CFArrayGetCount)
+#define CFArrayGetValueAtIndex (*p_CFArrayGetValueAtIndex)
+#define CFDataCreate (*p_CFDataCreate)
+#define CFDictionaryCreate (*p_CFDictionaryCreate)
+#define CFEqual (*p_CFEqual)
+#define CFErrorCopyDescription (*p_CFErrorCopyDescription)
+#define CFErrorGetCode (*p_CFErrorGetCode)
+#define CFRelease (*p_CFRelease)
+#define CFStringCreateWithCString (*p_CFStringCreateWithCString)
+#define CFStringGetCString (*p_CFStringGetCString)
+#define kCFTypeArrayCallBacks (*p_kCFTypeArrayCallBacks)
+#define kCFTypeDictionaryKeyCallBacks (*p_kCFTypeDictionaryKeyCallBacks)
+#define kCFTypeDictionaryValueCallBacks (*p_kCFTypeDictionaryValueCallBacks)
+#else
+int32_t pion_tls_test_fail_load(const char *sym) {
+  (void)sym;
+  return -1;
+}
+
+static int fw_ready(char *err_buf, int32_t err_cap) {
+  (void)err_buf;
+  (void)err_cap;
+  return 1;
+}
 #endif
 
 static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
@@ -569,7 +851,15 @@ typedef struct {
   int user_fd;
   int wake_r;
   int wake_w;
-  volatile int stop;
+  int stop; /* atomic (__atomic_*): set by the owner, read by the relay thread */
+  /* Set (release) once the handshake succeeded and the caller's socket
+   * belongs to the TLS connection. Before that the relay never shuts the
+   * caller's socket down: a failed handshake hands it back untouched. */
+  int established;
+  /* The caller's file status flags, restored when the handshake fails: the
+   * relay runs both sockets with O_NONBLOCK (send(2) with MSG_DONTWAIT can
+   * still block on Darwin; see relay_send_all). */
+  int user_fl;
   pthread_t thread;
   int started;
 } FdRelay;
@@ -712,6 +1002,54 @@ static int mac_rx_append_locked(PionMacConn *c, const uint8_t *data, size_t len)
   return 1;
 }
 
+static int relay_stopped(FdRelay *r) {
+  return __atomic_load_n(&r->stop, __ATOMIC_ACQUIRE);
+}
+
+/* Sends all of buf to `to` without ever blocking past a stop request: the
+ * socket is non-blocking and waited for with poll together with the wake
+ * pipe, so a peer that stops reading cannot hold the relay, and so the wrap
+ * that waits for it, beyond the handshake deadline. 0 sent, -1 not.
+ *
+ * Why O_NONBLOCK and not send(..., MSG_DONTWAIT): on macOS 27.0.1 (Darwin
+ * 27.0.0, ARM64) a minimal C probe -- a blocking loopback TCP socket whose
+ * peer never reads, sent to in a loop with MSG_DONTWAIT and a poll for
+ * POLLOUT on EAGAIN -- blocked inside sendto once the send buffer was nearly
+ * full (killed after 20 s), while the same loop on an O_NONBLOCK socket got
+ * EAGAIN at once. Here that showed as a wrap past its deadline (5.1 s for a
+ * 500 ms handshake, or hung for over a minute). Do not go back to MSG_DONTWAIT. */
+static int relay_send_all(FdRelay *r, int to, const uint8_t *buf, size_t n) {
+  size_t off = 0;
+  while (off < n) {
+    if (relay_stopped(r)) {
+      return -1;
+    }
+    ssize_t w = send(to, buf + off, n - off, 0);
+    if (w > 0) {
+      off += (size_t)w;
+      continue;
+    }
+    if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+      struct pollfd p[2];
+      p[0].fd = to;
+      p[0].events = POLLOUT;
+      p[0].revents = 0;
+      p[1].fd = r->wake_r;
+      p[1].events = POLLIN;
+      p[1].revents = 0;
+      if (poll(p, 2, -1) < 0 && errno != EINTR) {
+        return -1;
+      }
+      if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+        return -1;
+      }
+      continue;
+    }
+    return -1;
+  }
+  return 0;
+}
+
 static void *relay_thread_main(void *arg) {
   FdRelay *r = (FdRelay *)arg;
   struct pollfd lpfd[2];
@@ -721,7 +1059,7 @@ static void *relay_thread_main(void *arg) {
   lpfd[1].events = POLLIN;
 
   int local_fd = -1;
-  while (!r->stop && local_fd < 0) {
+  while (!relay_stopped(r) && local_fd < 0) {
     int pr = poll(lpfd, 2, -1);
     if (pr < 0) {
       if (errno == EINTR) continue;
@@ -740,10 +1078,15 @@ static void *relay_thread_main(void *arg) {
   if (local_fd < 0) {
     return NULL;
   }
+  int lfl = fcntl(local_fd, F_GETFL);
+  if (lfl < 0 || fcntl(local_fd, F_SETFL, lfl | O_NONBLOCK) != 0) {
+    close(local_fd);
+    return NULL;
+  }
 
   uint8_t buf[16384];
   struct pollfd pfds[3];
-  while (!r->stop) {
+  while (!relay_stopped(r)) {
     pfds[0].fd = local_fd;
     pfds[0].events = POLLIN;
     pfds[0].revents = 0;
@@ -764,34 +1107,33 @@ static void *relay_thread_main(void *arg) {
     }
     if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t n = recv(local_fd, buf, sizeof(buf), 0);
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        continue;
+      }
       if (n <= 0) {
-        shutdown(r->user_fd, SHUT_WR);
+        /* Network.framework closed its side. After a failed handshake (it
+         * cancels the connection before wrap returns) the socket is still the
+         * caller's: leave it as it is. */
+        if (__atomic_load_n(&r->established, __ATOMIC_ACQUIRE)) {
+          shutdown(r->user_fd, SHUT_WR);
+        }
         break;
       }
-      ssize_t off = 0;
-      while (off < n) {
-        ssize_t w = send(r->user_fd, buf + off, (size_t)(n - off), 0);
-        if (w <= 0) {
-          r->stop = 1;
-          break;
-        }
-        off += w;
+      if (relay_send_all(r, r->user_fd, buf, (size_t)n) != 0) {
+        break;
       }
     }
-    if (!r->stop && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+    if (!relay_stopped(r) && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
       ssize_t n = recv(r->user_fd, buf, sizeof(buf), 0);
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        continue;
+      }
       if (n <= 0) {
         shutdown(local_fd, SHUT_WR);
         break;
       }
-      ssize_t off = 0;
-      while (off < n) {
-        ssize_t w = send(local_fd, buf + off, (size_t)(n - off), 0);
-        if (w <= 0) {
-          r->stop = 1;
-          break;
-        }
-        off += w;
+      if (relay_send_all(r, local_fd, buf, (size_t)n) != 0) {
+        break;
       }
     }
   }
@@ -804,7 +1146,7 @@ static void stop_relay(PionMacConn *c) {
     return;
   }
   FdRelay *r = c->relay;
-  r->stop = 1;
+  __atomic_store_n(&r->stop, 1, __ATOMIC_RELEASE);
   if (r->wake_w >= 0) {
     uint8_t b = 1;
     ssize_t unused = write(r->wake_w, &b, 1);
@@ -988,6 +1330,13 @@ static PionMacConn *macos_client_connect_endpoint(
     const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
+  /* Fail closed: verification needs the name to verify the peer against;
+   * without one the trust evaluation would have no host to match. (Pion
+   * checks first; this holds whoever the caller.) */
+  if (verify_cert && !(tls_host && tls_host[0])) {
+    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (validate_alpn_csv(alpn_csv, err_buf, err_cap) != 0) {
     return NULL;
@@ -1183,6 +1532,12 @@ void *pion_tls_connect_ex(
     int32_t *out_fd,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   if (out_fd) {
     *out_fd = -1;
   }
@@ -1201,15 +1556,35 @@ void *pion_tls_connect(
     int32_t *out_fd,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   return pion_tls_connect_ex(host, port, verify_cert, 0, NULL, out_fd, err_buf, err_cap);
 }
 
-void *pion_tls_wrap_fd(
+/* pion_tls_wrap_fd[_ex]: Network.framework cannot take a socket, so a
+ * relay thread pumps bytes between `fd` and a one-shot loopback listener the
+ * nw_connection connects to. `timeout_ms` bounds the relay accept plus the
+ * handshake. */
+static void *macos_wrap_fd(
     int32_t fd,
     const char *host,
+    int32_t display_port,
     int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
+  /* Fail closed: verification needs the name to verify the peer against;
+   * without one the trust evaluation would have no host to match. (Pion
+   * checks first; this holds whoever the caller.) */
+  if (verify_cert && !(host && host[0])) {
+    set_err(err_buf, err_cap, "empty host name: verifying the peer needs the name it should have");
+    return NULL;
+  }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (fd < 0) {
     set_err(err_buf, err_cap, "TLS handshake with %s failed: invalid fd %d", host ? host : "", (int)fd);
@@ -1260,10 +1635,21 @@ void *pion_tls_wrap_fd(
   relay->user_fd = (int)fd;
   relay->wake_r = wpipe[0];
   relay->wake_w = wpipe[1];
-  relay->stop = 0;
+  __atomic_store_n(&relay->stop, 0, __ATOMIC_RELEASE);
+  relay->user_fl = fcntl((int)fd, F_GETFL);
+  if (relay->user_fl < 0 || fcntl((int)fd, F_SETFL, relay->user_fl | O_NONBLOCK) != 0) {
+    int e = errno;
+    close(lfd);
+    close(wpipe[0]);
+    close(wpipe[1]);
+    free(relay);
+    set_err(err_buf, err_cap, "TLS handshake with %s failed: fcntl: %s", host ? host : "", strerror(e));
+    return NULL;
+  }
 
   if (pthread_create(&relay->thread, NULL, relay_thread_main, relay) != 0) {
     int e = errno;
+    fcntl((int)fd, F_SETFL, relay->user_fl);
     close(lfd);
     close(wpipe[0]);
     close(wpipe[1]);
@@ -1274,14 +1660,16 @@ void *pion_tls_wrap_fd(
   relay->started = 1;
 
   PionMacConn *c = macos_client_connect_endpoint(
-      "127.0.0.1", local_port, host ? host : "", -1, verify_cert, 0, NULL, err_buf, err_cap);
+      "127.0.0.1", local_port, host ? host : "", display_port, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
   if (!c) {
     /* Handshake failed: tear down local relay, do NOT close user_fd! */
-    relay->stop = 1;
+    __atomic_store_n(&relay->stop, 1, __ATOMIC_RELEASE);
     uint8_t b = 1;
     ssize_t unused = write(relay->wake_w, &b, 1);
     (void)unused;
     pthread_join(relay->thread, NULL);
+    /* The socket goes back as it came: blocking mode included. */
+    fcntl((int)fd, F_SETFL, relay->user_fl);
     if (relay->listen_fd >= 0) close(relay->listen_fd);
     close(relay->wake_r);
     close(relay->wake_w);
@@ -1289,13 +1677,53 @@ void *pion_tls_wrap_fd(
     return NULL;
   }
 
+  __atomic_store_n(&relay->established, 1, __ATOMIC_RELEASE);
   c->has_relay = 1;
   c->owns_user_fd = 1;
   c->relay = relay;
   return c;
 }
 
+void *pion_tls_wrap_fd(
+    int32_t fd,
+    const char *host,
+    int32_t verify_cert,
+    char *err_buf,
+    int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    return NULL;
+  }
+  return macos_wrap_fd(fd, host, -1, verify_cert, 0, NULL, err_buf, err_cap);
+}
+
+void *pion_tls_wrap_fd_ex(
+    int32_t fd,
+    const char *host,
+    int32_t port,
+    int32_t verify_cert,
+    int32_t timeout_ms,
+    const char *alpn_csv,
+    char *err_buf,
+    int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    return NULL;
+  }
+  return macos_wrap_fd(fd, host, port > 0 ? port : -1, verify_cert, timeout_ms, alpn_csv, err_buf, err_cap);
+}
+
+int32_t pion_tls_client_ready(int32_t verify_cert, char *err_buf, int32_t err_cap) {
+  (void)verify_cert;
+  return fw_ready(err_buf, err_cap) ? 0 : -1;
+}
+
+int32_t pion_tls_native_connect(void) {
+  return 1;
+}
+
 int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   if (!h) {
     return copy_cstr("", buf, cap);
   }
@@ -1304,6 +1732,9 @@ int32_t pion_tls_protocol(void *h, char *buf, int32_t cap) {
 }
 
 int32_t pion_tls_cipher(void *h, char *buf, int32_t cap) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   if (!h) {
     return copy_cstr("", buf, cap);
   }
@@ -1312,6 +1743,9 @@ int32_t pion_tls_cipher(void *h, char *buf, int32_t cap) {
 }
 
 int32_t pion_tls_peer_sni(void *h, char *buf, int32_t cap) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   if (!h) {
     return copy_cstr("", buf, cap);
   }
@@ -1320,6 +1754,9 @@ int32_t pion_tls_peer_sni(void *h, char *buf, int32_t cap) {
 }
 
 int32_t pion_tls_alpn(void *h, char *buf, int32_t cap) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   if (!h) {
     return copy_cstr("", buf, cap);
   }
@@ -1328,6 +1765,9 @@ int32_t pion_tls_alpn(void *h, char *buf, int32_t cap) {
 }
 
 int32_t pion_tls_set_timeout(void *h, int32_t read_timeout_ms, int32_t write_timeout_ms) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   if (!h) {
     return -1;
   }
@@ -1353,6 +1793,9 @@ int32_t pion_tls_write_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    return -1;
+  }
   if (!h) {
     set_err(err_buf, err_cap, "TLS write on closed connection");
     return -1;
@@ -1446,6 +1889,9 @@ int32_t pion_tls_write(
     int32_t len,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    return -1;
+  }
   return pion_tls_write_ex(h, data, len, 0, err_buf, err_cap);
 }
 
@@ -1498,6 +1944,9 @@ int32_t pion_tls_read_ex(
     int32_t timeout_ms,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    return -1;
+  }
   if (err_buf && err_cap > 0) {
     err_buf[0] = '\0';
   }
@@ -1560,11 +2009,17 @@ int32_t pion_tls_read_ex(
 }
 
 int32_t pion_tls_read(void *h, uint8_t *buf, int32_t max_bytes) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   int32_t n = pion_tls_read_ex(h, buf, max_bytes, 0, NULL, 0);
   return (n == -2 || n == -3) ? -1 : n;
 }
 
 int32_t pion_tls_wake(void *h) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   if (!h) {
     return -1;
   }
@@ -1577,14 +2032,23 @@ int32_t pion_tls_wake(void *h) {
 }
 
 int64_t pion_tls_wake_token_of(void *h) {
+  if (!fw_ready(NULL, 0)) {
+    return 0;
+  }
   return h ? ((PionMacConn *)h)->wake_token : 0;
 }
 
 int32_t pion_tls_wake_token(int64_t token) {
+  if (!fw_ready(NULL, 0)) {
+    return -1;
+  }
   return pion_tls_wake_reg_signal(token);
 }
 
 void pion_tls_close(void *h) {
+  if (!fw_ready(NULL, 0)) {
+    return;
+  }
   destroy_conn((PionMacConn *)h);
 }
 
@@ -1593,6 +2057,12 @@ void pion_tls_close(void *h) {
 
 void *pion_tls_listen_ex(const char *host, int32_t port, const char *cert_pem, const char *key_pem,
                          const char *alpn_csv, int32_t *out_fd, int32_t *out_port, char *err_buf, int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   (void)host; (void)port; (void)cert_pem; (void)key_pem; (void)alpn_csv;
   if (out_fd) *out_fd = -1;
   if (out_port) *out_port = 0;
@@ -1602,17 +2072,32 @@ void *pion_tls_listen_ex(const char *host, int32_t port, const char *cert_pem, c
 
 void *pion_tls_listen(const char *host, int32_t port, const char *cert_pem, const char *key_pem, int32_t *out_fd,
                       int32_t *out_port, char *err_buf, int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
 void *pion_tls_accept(void *lh, int32_t *out_fd, char *sni_buf, int32_t sni_cap, char *err_buf, int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   (void)lh; (void)sni_buf; (void)sni_cap;
   if (out_fd) *out_fd = -1;
   set_err(err_buf, err_cap, "unsupported: no TLS server on iOS");
   return NULL;
 }
 
-void pion_tls_listener_close(void *lh) { (void)lh; }
+void pion_tls_listener_close(void *lh) {
+  if (!fw_ready(NULL, 0)) {
+    return;
+  } (void)lh; }
 #else
 /* ------------------------------------------------------------------------- */
 /* Server side: nw_listener + in-memory SecIdentityCreate                    */
@@ -1647,6 +2132,12 @@ void *pion_tls_listen_ex(
     int32_t *out_port,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (out_fd) {
     *out_fd = -1;
@@ -1836,6 +2327,12 @@ void *pion_tls_listen(
     int32_t *out_port,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   return pion_tls_listen_ex(host, port, cert_pem, key_pem, NULL, out_fd, out_port, err_buf, err_cap);
 }
 
@@ -1846,6 +2343,12 @@ void *pion_tls_accept(
     int32_t sni_cap,
     char *err_buf,
     int32_t err_cap) {
+  if (!fw_ready(err_buf, err_cap)) {
+    if (out_fd) {
+      *out_fd = -1;
+    }
+    return NULL;
+  }
   if (out_fd) {
     *out_fd = -1;
   }
@@ -1919,6 +2422,9 @@ void *pion_tls_accept(
 }
 
 void pion_tls_listener_close(void *lh) {
+  if (!fw_ready(NULL, 0)) {
+    return;
+  }
   if (!lh) {
     return;
   }

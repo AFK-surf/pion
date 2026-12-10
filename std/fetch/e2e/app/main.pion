@@ -369,6 +369,10 @@ fn serve_silent(w : World, lfd : Int) -> Unit {
         quit = true
         break
       }
+      // A client whose handshake timed out checks its socket still works.
+      if b.contains("PING") {
+        let _ = tcp_write(w, fd, "PONG")
+      }
     }
     tcp_close(w, fd)
     if quit {
@@ -377,8 +381,26 @@ fn serve_silent(w : World, lfd : Int) -> Unit {
   }
 }
 
+/// Answers whatever arrives first (a ClientHello) with a plain HTTP error and
+/// hangs up, until a connection sends `QUIT`.
+fn serve_garbage(w : World, lfd : Int) -> Unit {
+  while true {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 {
+      return
+    }
+    let b = tcp_read(w, fd, 65536)
+    if b.contains("QUIT") {
+      tcp_close(w, fd)
+      return
+    }
+    let _ = tcp_write(w, fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    tcp_close(w, fd)
+  }
+}
+
 fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece : String) -> Unit {
-  let l = match tls::tls_listen(w, "127.0.0.1", 0, cert, key) {
+  let l = match tls::tls_listen_with_alpn(w, "127.0.0.1", 0, cert, key, ["http/1.1"]) {
     Ok(l) => l
     Err(e) => {
       io_eprintln(w, "fetch e2e: no TLS server on this platform (" + e + "), HTTPS cases skipped")
@@ -400,6 +422,8 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
         let _ = tls::tls_write(w, c, http_resp("200 OK", "", "bye"))
       } else if req.path == "/hello" {
         let _ = tls::tls_write(w, c, http_resp("200 OK", "", "hello-tls " + hdr(req, "host")))
+      } else if req.path == "/down" {
+        let _ = tls::tls_write(w, c, http_resp("302 Found", "Location: " + q(req, "to") + "\r\n", ""))
       } else if req.path == "/big" {
         let n = parse_i64(q(req, "n"))
         let _ = tls::tls_write(w, c, "HTTP/1.1 200 OK\r\nContent-Length: " + n.to_string() + "\r\nConnection: close\r\n\r\n")
@@ -427,9 +451,10 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
 // ---------------------------------------------------------------- examples
 
 /// Acceptance example 1: POST a body with an `Authorization` header and read
-/// the status and the body (5 lines).
+/// the status and the body (6 lines; the test server speaks plain HTTP).
 fn example_post(w : World, url : String, token : String) -> Result[(Int, String), String] {
   let req = fetch::request("POST", url)
+  fetch::allow_http(req)
   fetch::set_bearer(req, token)?
   fetch::set_body_string(req, "{\"op\":\"ping\"}")
   let resp = fetch::send(w, req)?
@@ -464,9 +489,11 @@ fn env_port(w : World, name : String) -> Int {
   }
 }
 
+/// A request to the test servers: everything on (`request`) but no proxy,
+/// whatever the environment says.
 fn direct(method : String, url : String) -> fetch::Request {
   let r = fetch::request(method, url)
-  r.proxy = fetch::Proxy::Direct
+  fetch::no_proxy(r)
   r
 }
 
@@ -493,8 +520,7 @@ fn bodies_and_headers(w : World, base : String) -> Unit {
   check(hd.status == 200 && hd.body.length() == 0 && fetch::content_length(hd) == 8L, "HEAD has no body")
   let lh = ok(get(w, base.replace("127.0.0.1", "localhost") + "/cl"), "localhost resolves (IPv6 then IPv4)")
   check(fetch::text(lh) == "hello-cl", "localhost body")
-  let refused = fails_cause(get(w, "http://127.0.0.1:1/"), fetch::ErrorKind::Connect, Some(ioerr::ErrorKind::ConnectionRefused), "refused connect")
-  check(refused.contains("127.0.0.1:1"), refused)
+  refused_cases(w)
   match get(w, "http://no-such-host.invalid/") {
     Ok(_) => check(false, "unresolvable host resolved")
     Err(e) => {
@@ -517,7 +543,7 @@ fn bodies_and_headers(w : World, base : String) -> Unit {
   let pr = ok(fetch::post_json(w, base + "/echo", "{}"), "post_json")
   check(fetch::text(pr).starts_with("POST||application/json||{}|127.0.0.1:"), "post_json " + fetch::text(pr))
   let b2 = fetch::request("PUT", base + "/echo")
-  b2.proxy = fetch::Proxy::Direct
+  fetch::allow_http(b2)
   fetch::set_body(b2, "raw".to_bytes())
   check(fetch::text(ok(fetch::send(w, b2), "set_body")).starts_with("PUT||||raw|"), "set_body")
 }
@@ -556,17 +582,29 @@ fn redirects(w : World, base : String, base2 : String) -> Unit {
   let e = fails(get(w, base + "/many/0"), fetch::ErrorKind::TooManyRedirects, "default limit")
   check(e.contains("after 10 redirects"), e)
   let lim = direct("GET", base + "/many/0")
-  lim.max_redirects = 3
+  fetch::follow_redirects(lim, 3)
   let e3 = fails(fetch::send(w, lim), fetch::ErrorKind::TooManyRedirects, "limit 3")
   check(e3.contains("after 3 redirects"), e3)
-  let off = direct("GET", base + "/many/0")
-  off.follow_redirects = false
+  // minimal() does not follow: the 3xx is the response; neither does a
+  // request() after no_redirects.
+  let off = fetch::minimal("GET", base + "/many/0")
+  fetch::allow_http(off)
+  let off2 = direct("GET", base + "/many/0")
+  fetch::no_redirects(off2)
+  let o2 = ok(fetch::send(w, off2), "no_redirects")
+  check(o2.status == 302 && o2.redirects == 0, "no_redirects returns the 3xx")
   let o = ok(fetch::send(w, off), "no follow")
   check(o.status == 302 && fetch::header(o, "location") == Some("/many/1") && o.redirects == 0, "redirect not followed")
+  // minimal() without allow_http refuses a plain URL before any connection,
+  // also when redirects are on.
+  let hx = fetch::minimal("GET", base + "/many/0")
+  fetch::follow_redirects(hx, 3)
+  let he = fails_cause(fetch::send(w, hx), fetch::ErrorKind::HttpNotAllowed, None, "plain URL without allow_http")
+  check(he.contains("fetch::allow_http(req)") && he.contains(base + "/many/0"), he)
   let _ = fails(get(w, base + "/bad/location"), fetch::ErrorKind::Protocol, "unsupported Location scheme")
 }
 
-fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
+fn timeouts(w : World, base : String, silent_port : Int, garbage_port : Int) -> Unit {
   let r = direct("GET", base + "/stall")
   r.read_timeout_ms = 200
   let t0 = clock_monotonic_us()
@@ -590,10 +628,6 @@ fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
     }
     Err(e) => check(false, "dial localhost: " + e.message)
   }
-  match dial::tcp_connect_timeout(w, "127.0.0.1", 1, 5000) {
-    Ok(_) => check(false, "dial to a closed port succeeded")
-    Err(e) => check(e.kind == ioerr::ErrorKind::ConnectionRefused && e.message.contains("127.0.0.1:1 failed"), "dial refused: " + e.message)
-  }
   match dial::tcp_connect_timeout(w, "no-such-host.invalid", 80, 2000) {
     Ok(_) => check(false, "dial unresolvable succeeded")
     Err(e) => check(e.kind == ioerr::ErrorKind::HostNotFound || e.kind == ioerr::ErrorKind::HostLookupTemporary, "dial unresolvable: " + ioerr::kind_name(e.kind))
@@ -616,18 +650,19 @@ fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
     pt.timeout_ms = 300
     let _ = fails_cause(fetch::send(w, pt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "total timeout during TCP connect")
     let pp = fetch::request("GET", "http://example.invalid/")
-    pp.proxy = fetch::Proxy::Via("http://127.0.0.1:" + full.to_string())
+    fetch::allow_http(pp)
+    fetch::set_proxy(pp, "http://127.0.0.1:" + full.to_string())
     pp.connect_timeout_ms = 300
     let _ = fails_cause(fetch::send(w, pp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "proxy connect timeout")
     // HTTPS through a proxy: the TCP connect to the proxy is part of the
     // CONNECT budget, and the rebuilt ConnectTimeout keeps the dial cause.
     let tp = fetch::request("GET", "https://example.invalid/")
-    tp.proxy = fetch::Proxy::Via("http://127.0.0.1:" + full.to_string())
+    fetch::set_proxy(tp, "http://127.0.0.1:" + full.to_string())
     tp.connect_timeout_ms = 300
     let te = fails_cause(fetch::send(w, tp), fetch::ErrorKind::ConnectTimeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect timeout")
     check(te.contains("proxy 127.0.0.1:" + full.to_string() + " not connected within 300 ms (CONNECT)"), te)
     let tt = fetch::request("GET", "https://example.invalid/")
-    tt.proxy = fetch::Proxy::Via("http://127.0.0.1:" + full.to_string())
+    fetch::set_proxy(tt, "http://127.0.0.1:" + full.to_string())
     tt.timeout_ms = 300
     let _ = fails_cause(fetch::send(w, tt), fetch::ErrorKind::Timeout, Some(ioerr::ErrorKind::TimedOut), "HTTPS proxy connect under the total timeout")
   }
@@ -635,56 +670,151 @@ fn timeouts(w : World, base : String, silent_port : Int) -> Unit {
   c.connect_timeout_ms = 300
   let ce = fails(fetch::send(w, c), fetch::ErrorKind::ConnectTimeout, "TLS handshake connect timeout")
   check(ce.contains("300 ms"), ce)
-  // Direct HTTPS connects inside std/tls, which reports text only: no cause.
-  let _ = fails_cause(get(w, "https://127.0.0.1:1/"), fetch::ErrorKind::Connect, None, "HTTPS connection refused")
+  let native = tls::tls_prefers_native_connect()
   // A host std/tls refuses is an invalid URL, refused before any connection
   // (`127.1` would resolve to 127.0.0.1 but be verified as a DNS name).
   let t0 = clock_monotonic_us()
   let he = fails_cause(get(w, "https://127.1/"), fetch::ErrorKind::InvalidUrl, None, "ambiguous numeric HTTPS host")
   check(he.contains("ambiguous numeric host name `127.1`"), he)
   check((clock_monotonic_us() - t0) / 1000L < 1000L, "refused without connecting")
-  let _ = fails_cause(get(w, "https://no-such-host.invalid/"), fetch::ErrorKind::Connect, None, "HTTPS name not resolved")
+  match get(w, "https://no-such-host.invalid/") {
+    Ok(_) => check(false, "HTTPS unresolvable host resolved")
+    Err(e) => {
+      check(e.kind == fetch::ErrorKind::Connect, "HTTPS unresolvable: " + e.to_string())
+      let ck = fetch::cause_kind(e)
+      check(
+        if native { ck is None } else { ck == Some(ioerr::ErrorKind::HostNotFound) || ck == Some(ioerr::ErrorKind::HostLookupTemporary) },
+        "HTTPS unresolvable cause: " + e.to_string(),
+      )
+    }
+  }
+  // A TLS handshake past the connect budget has no cause.
+  let c3 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
+  c3.connect_timeout_ms = 300
+  let _ = fails_cause(fetch::send(w, c3), fetch::ErrorKind::ConnectTimeout, None, "handshake timeout has no cause")
+  // A plain HTTP server answering the ClientHello with garbage: Tls, and the
+  // socket is closed every time (no descriptor leak, POSIX).
+  let plain = "https://127.0.0.1:" + garbage_port.to_string() + "/"
+  let fds0 = open_fds(w)
+  let mut k = 0
+  while k < 20 {
+    let _ = fails_cause(fetch::send(w, direct("GET", plain)), fetch::ErrorKind::Tls, None, "HTTPS to a plain HTTP server")
+    k = k + 1
+  }
+  let fds1 = open_fds(w)
+  if fds0 >= 0 {
+    // Other connections may close meanwhile; 20 leaked sockets cannot hide.
+    check(fds1 <= fds0, "no descriptor leaked by failed handshakes: " + fds0.to_string() + " -> " + fds1.to_string())
+  } else {
+    io_eprintln(w, "fetch e2e: descriptor count unavailable here (Windows), leak check SKIPPED")
+  }
+  wrap_with_cases(w, silent_port, garbage_port)
   let c2 = direct("GET", "https://localhost:" + silent_port.to_string() + "/")
   c2.timeout_ms = 300
   let _ = fails(fetch::send(w, c2), fetch::ErrorKind::Timeout, "total timeout during handshake")
 }
 
+/// Open descriptors of this process (POSIX `/dev/fd`), `-1` where unknown.
+fn open_fds(w : World) -> Int {
+  if os::is_windows() {
+    return -1
+  }
+  // fs_list_dir is empty for a missing directory.
+  let names = fs_list_dir(w, "/dev/fd")
+  if names.length() == 0 { -1 } else { names.length() }
+}
+
+/// `tls_wrap_fd_with` directly: a handshake past its deadline, after which the
+/// socket is still the caller's and blocking (it answers PING with PONG on a
+/// blocking read), and a peer answering with garbage.
+fn wrap_with_cases(w : World, silent_port : Int, garbage_port : Int) -> Unit {
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 300, read_timeout_ms: 0, write_timeout_ms: 0, alpn: [] }
+  let fd = match dial::tcp_connect_timeout(w, "127.0.0.1", silent_port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial silent: " + e.message)
+  }
+  let t0 = clock_monotonic_us()
+  match tls::tls_wrap_fd_with(w, fd, "localhost", silent_port, cfg) {
+    Ok(_) => check(false, "handshake with a silent peer succeeded")
+    Err(e) => check(e.contains("timed out"), "wrap timeout: " + e)
+  }
+  let dt = (clock_monotonic_us() - t0) / 1000L
+  check(dt >= 250L && dt < 5000L, "wrap handshake timeout took " + dt.to_string() + " ms")
+  check(tcp_write(w, fd, "PING") == 4, "write after a failed handshake")
+  let mut got = ""
+  while !got.contains("PONG") {
+    let r = tcp_read(w, fd, 64)
+    if r.length() == 0 {
+      break
+    }
+    got = got + r
+  }
+  check(got.contains("PONG"), "the socket is blocking again after the failed handshake: '" + got + "'")
+  tcp_close(w, fd)
+  let port = garbage_port
+  let fd2 = match dial::tcp_connect_timeout(w, "127.0.0.1", port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial plain: " + e.message)
+  }
+  match tls::tls_wrap_fd_with(w, fd2, "localhost", port, cfg) {
+    Ok(_) => check(false, "handshake with a plain HTTP server succeeded")
+    Err(e) => check(!e.contains("timed out"), "garbage is a handshake error, not a timeout: " + e)
+  }
+  tcp_close(w, fd2)
+}
+
 fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : AtomicInt) -> Unit {
   let purl = "http://127.0.0.1:" + proxy_port.to_string()
   let v = fetch::request("GET", "http://example.invalid/x?y=1")
-  v.proxy = fetch::Proxy::Via(purl)
+  fetch::allow_http(v)
+  fetch::set_proxy(v, purl)
   let vr = ok(fetch::send(w, v), "explicit proxy")
   check(fetch::text(vr) == "proxied GET http://example.invalid/x?y=1 auth=", "absolute form: " + fetch::text(vr))
   let va = fetch::request("GET", "http://example.invalid/a")
-  va.proxy = fetch::Proxy::Via("http://u:p@127.0.0.1:" + proxy_port.to_string())
+  fetch::allow_http(va)
+  fetch::set_proxy(va, "http://u:p@127.0.0.1:" + proxy_port.to_string())
   check(fetch::text(ok(fetch::send(w, va), "proxy auth")).ends_with("auth=Basic dTpw"), "Proxy-Authorization")
   // Environment: http_proxy used, NO_PROXY exempts, Direct ignores it.
   check(os::env_set(w, "http_proxy", purl) is Ok(_), "env_set")
   let before = hits.load()
   let e1 = ok(fetch::get(w, base + "/cl"), "env proxy")
   check(fetch::text(e1).starts_with("proxied GET " + base + "/cl") && hits.load() == before + 1, "env proxy used: " + fetch::text(e1))
+  // The calls written against the previous release behave as they did:
+  // request() + send reads the proxy environment, allows http:// and follows
+  // redirects (Go's 10); minimal() does none of that.
+  let old_style = ok(fetch::send(w, fetch::request("GET", base + "/cl")), "request() through the env proxy")
+  check(fetch::text(old_style).starts_with("proxied GET " + base + "/cl") && hits.load() == before + 2, "request() reads the proxy environment: " + fetch::text(old_style))
+  let lean = fetch::minimal("GET", base + "/cl")
+  fetch::allow_http(lean)
+  check(fetch::text(ok(fetch::send(w, lean), "minimal()")) == "hello-cl" && hits.load() == before + 2, "minimal() ignores the proxy environment")
+  check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
+  check(fetch::text(ok(fetch::send(w, fetch::request("GET", base + "/cl")), "request() on http://")) == "hello-cl" && hits.load() == before + 2, "request() allows http:// and connects directly without a proxy variable")
+  let old_redirect = fails(fetch::send(w, fetch::request("GET", base + "/many/0")), fetch::ErrorKind::TooManyRedirects, "request() follows redirects")
+  check(old_redirect.contains("after 10 redirects"), old_redirect)
+  check(os::env_set(w, "http_proxy", purl) is Ok(_), "env_set")
   check(os::env_set(w, "NO_PROXY", "localhost,127.0.0.1") is Ok(_), "env_set")
   let e2 = ok(fetch::get(w, base + "/cl"), "NO_PROXY")
-  check(fetch::text(e2) == "hello-cl" && hits.load() == before + 1, "NO_PROXY bypasses the proxy")
+  check(fetch::text(e2) == "hello-cl" && hits.load() == before + 2, "NO_PROXY bypasses the proxy")
   check(os::env_unset(w, "NO_PROXY") is Ok(_), "env_unset")
-  check(fetch::text(ok(get(w, base + "/cl"), "Direct")) == "hello-cl" && hits.load() == before + 1, "Direct ignores env")
+  check(fetch::text(ok(get(w, base + "/cl"), "Direct")) == "hello-cl" && hits.load() == before + 2, "no_proxy ignores env")
   check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
   let bad = fetch::request("GET", base + "/cl")
-  bad.proxy = fetch::Proxy::Via("socks5://127.0.0.1:1")
+  fetch::allow_http(bad)
+  fetch::set_proxy(bad, "socks5://127.0.0.1:1")
   let _ = fails(fetch::send(w, bad), fetch::ErrorKind::Proxy, "socks proxy refused")
   // A proxy whose CONNECT answer is not HTTP: Protocol rebuilt as Proxy, with
   // the (absent) cause of the protocol error carried over.
   let gp = fetch::request("GET", "https://garbage.example/")
-  gp.proxy = fetch::Proxy::Via(base)
+  fetch::set_proxy(gp, base)
   let ge = fails_cause(fetch::send(w, gp), fetch::ErrorKind::Proxy, None, "garbage CONNECT answer")
   check(ge.contains("CONNECT: "), ge)
   if tls_port > 0 {
     let tun = fetch::request("GET", "https://localhost:" + tls_port.to_string() + "/hello")
-    tun.proxy = fetch::Proxy::Via("http://u:p@127.0.0.1:" + proxy_port.to_string())
+    fetch::set_proxy(tun, "http://u:p@127.0.0.1:" + proxy_port.to_string())
     let tr = ok(fetch::send(w, tun), "CONNECT tunnel")
     check(fetch::text(tr) == "hello-tls localhost:" + tls_port.to_string(), "tunnel body " + fetch::text(tr))
     let deny = fetch::request("GET", "https://localhost:" + tls_port.to_string() + "/hello")
-    deny.proxy = fetch::Proxy::Via(purl)
+    fetch::set_proxy(deny, purl)
     let de = fails(fetch::send(w, deny), fetch::ErrorKind::Proxy, "CONNECT refused")
     check(de.contains("407"), de)
     check(os::env_set(w, "HTTPS_PROXY", "http://u:p@127.0.0.1:" + proxy_port.to_string()) is Ok(_), "env_set")
@@ -693,13 +823,13 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
     check(fetch::text(te).starts_with("hello-tls") && hits.load() == h0 + 1, "HTTPS_PROXY tunnel")
     check(os::env_unset(w, "HTTPS_PROXY") is Ok(_), "env_unset")
     let interim = fetch::request("GET", "https://localhost:" + tls_port.to_string() + "/hello")
-    interim.proxy = fetch::Proxy::Via("http://u2:p@127.0.0.1:" + proxy_port.to_string())
+    fetch::set_proxy(interim, "http://u2:p@127.0.0.1:" + proxy_port.to_string())
     check(fetch::text(ok(fetch::send(w, interim), "CONNECT after 100 Continue")).starts_with("hello-tls"), "1xx before CONNECT 200")
   }
   // A proxy that accepts the TCP connection but never answers CONNECT is
   // bounded by connect_timeout_ms alone.
   let stall = fetch::request("GET", "https://stall.invalid/")
-  stall.proxy = fetch::Proxy::Via(purl)
+  fetch::set_proxy(stall, purl)
   stall.connect_timeout_ms = 250
   stall.read_timeout_ms = 3000
   let t0 = clock_monotonic_us()
@@ -708,7 +838,7 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
   let dt = (clock_monotonic_us() - t0) / 1000L
   check(dt < 3000L && se.contains("250 ms"), "CONNECT stall took " + dt.to_string() + " ms: " + se)
   let stall2 = fetch::request("GET", "https://stall.invalid/")
-  stall2.proxy = fetch::Proxy::Via(purl)
+  fetch::set_proxy(stall2, purl)
   stall2.timeout_ms = 250
   let _ = fails(fetch::send(w, stall2), fetch::ErrorKind::Timeout, "CONNECT stall under the total timeout")
 }
@@ -790,10 +920,22 @@ fn streaming(w : World, base : String, dir : String) -> Unit {
   let _ = fails_cause(fetch::download(w, direct("GET", base + "/cl"), gone, fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Io, Some(ioerr::ErrorKind::NotFound), "2xx into a missing directory")
   // Below a file: the download file cannot be created (NotADirectory).
   let _ = fails_cause(fetch::download(w, direct("GET", base + "/cl"), path + "/x.bin", fn(g : Int64, t : Int64) -> Unit {}), fetch::ErrorKind::Io, Some(ioerr::ErrorKind::NotADirectory), "2xx below a file")
+  // A directory as the target: the final rename fails (Io; the runtime
+  // rename reports no system error, so no cause), the directory untouched,
+  // no temporary left.
+  let tdir = dir + "/dl-target-dir"
+  check(fs::create_dir(w, tdir) is Ok(_) && fs_write(w, tdir + "/keep", "x") is Ok(_), "target directory")
+  match fetch::download(w, direct("GET", base + "/cl"), tdir, fn(g : Int64, t : Int64) -> Unit {}) {
+    Ok(r) => check(false, "download over a directory succeeded: " + r.status.to_string())
+    Err(e) => {
+      check(e.kind == fetch::ErrorKind::Io && e.message == "replace " + tdir + ": rename failed", "a directory as the target: " + e.to_string())
+      check(fs_read(w, tdir + "/keep") == Ok("x"), "target directory untouched")
+    }
+  }
   let left = fs_list_dir(w, dir)
   let mut i = 0
   while i < left.length() {
-    check(!left[i].contains(".part"), "temporary file left behind: " + left[i])
+    check(!left[i].ends_with(".part"), "temporary file left behind: " + left[i])
     i = i + 1
   }
 }
@@ -845,12 +987,19 @@ fn secrets_stay_hidden(w : World, base : String) -> Unit {
   check(fetch::set_bearer(l, "tok-secret") is Ok(_), "bearer")
   hidden(fails(fetch::send(w, l), fetch::ErrorKind::RedirectLoop, "loop with credentials"), "redirect-loop error")
   hidden(fails(get(w, cred + "/many/0"), fetch::ErrorKind::TooManyRedirects, "limit with credentials"), "too-many-redirects error")
-  hidden(fails(get(w, "http://user:secret@127.0.0.1:1/"), fetch::ErrorKind::Connect, "refused with credentials"), "connect error")
+  hidden(fails(get(w, "http://user:secret@no-such-host.invalid/"), fetch::ErrorKind::Connect, "unresolvable with credentials"), "connect error")
   hidden(fails(get(w, "http://user:sec%zzret@127.0.0.1/"), fetch::ErrorKind::InvalidUrl, "bad URL with credentials"), "invalid-url error")
 }
 
-fn https_cases(w : World, tls_port : Int, dir : String) -> Unit {
+fn https_cases(w : World, tls_port : Int, dir : String, plain : String) -> Unit {
   let base = "https://localhost:" + tls_port.to_string()
+  // https -> http redirect: request() follows it, as on the previous release
+  // (no downgrade check); minimal() + follow_redirects refuses the plain hop.
+  let down = ok(fetch::send(w, direct("GET", base + "/down?to=" + plain + "/cl")), "https -> http redirect")
+  check(fetch::text(down) == "hello-cl" && down.url == plain + "/cl" && down.redirects == 1, "request() follows https -> http: " + down.url)
+  let strict = fetch::minimal("GET", base + "/down?to=" + plain + "/cl")
+  fetch::follow_redirects(strict, fetch::DEFAULT_MAX_REDIRECTS)
+  let _ = fails(fetch::send(w, strict), fetch::ErrorKind::HttpNotAllowed, "minimal() refuses an https -> http redirect")
   let h = ok(fetch::send(w, direct("GET", base + "/hello")), "https GET")
   check(fetch::text(h) == "hello-tls localhost:" + tls_port.to_string(), "https body " + fetch::text(h))
   match example_download(w, base + "/big?n=8388608", dir + "/tls.bin") {
@@ -864,6 +1013,32 @@ fn https_cases(w : World, tls_port : Int, dir : String) -> Unit {
   if !os::is_windows() {
     check(fetch::text(ok(fetch::send(w, nv), "verify off")).starts_with("hello-tls"), "verify_cert = false")
   }
+  // tls_wrap_fd_with offers ALPN and verifies like tls_connect_with.
+  let fd = match dial::tcp_connect_timeout(w, "localhost", tls_port, 3000) {
+    Ok(fd) => fd
+    Err(e) => panic("dial tls: " + e.message)
+  }
+  let cfg = tls::TlsConfig::{ verify_cert: true, connect_timeout_ms: 5000, read_timeout_ms: 5000, write_timeout_ms: 0, alpn: ["http/1.1"] }
+  match tls::tls_wrap_fd_with(w, fd, "localhost", tls_port, cfg) {
+    Ok(t) => {
+      check(tls::tls_alpn(t) == "http/1.1", "ALPN over tls_wrap_fd_with: '" + tls::tls_alpn(t) + "'")
+      let _ = tls::tls_write(w, t, "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      let mut body = ""
+      while true {
+        let r = tls::tls_read(w, t, 4096)
+        if r.length() == 0 {
+          break
+        }
+        body = body + r
+      }
+      check(body.contains("hello-tls"), "request over tls_wrap_fd_with: " + body)
+      tls::tls_close(w, t)
+    }
+    Err(e) => {
+      tcp_close(w, fd)
+      check(false, "tls_wrap_fd_with: " + e)
+    }
+  }
 }
 
 fn quit_plain(w : World, port : Int) -> Unit {
@@ -875,6 +1050,34 @@ fn quit_plain(w : World, port : Int) -> Unit {
   }
 }
 
+/// The connects to a closed port, run at the same time: Windows retries a
+/// refused connect for about 2 s, so one at a time they cost 2 s each.
+fn refused_cases(w : World) -> Unit {
+  let native = tls::tls_prefers_native_connect()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let refused = fails_cause(get(w, "http://127.0.0.1:1/"), fetch::ErrorKind::Connect, Some(ioerr::ErrorKind::ConnectionRefused), "refused connect")
+      check(refused.contains("127.0.0.1:1"), refused)
+    })
+    spawn(s, fn() -> Unit {
+      match dial::tcp_connect_timeout(w, "127.0.0.1", 1, 5000) {
+        Ok(_) => check(false, "dial to a closed port succeeded")
+        Err(e) => check(e.kind == ioerr::ErrorKind::ConnectionRefused && e.message.contains("127.0.0.1:1 failed"), "dial refused: " + e.message)
+      }
+    })
+    spawn(s, fn() -> Unit {
+      // Direct HTTPS: TCP through std/dial carries the cause, except where the
+      // TLS backend connects natively (Apple), which reports text only.
+      let _ = fails_cause(
+        get(w, "https://127.0.0.1:1/"),
+        fetch::ErrorKind::Connect,
+        if native { None } else { Some(ioerr::ErrorKind::ConnectionRefused) },
+        "HTTPS connection refused",
+      )
+    })
+  })
+}
+
 /// One step of a CLI that returns `ioerr::IoError` and mixes `?` over
 /// `std/fs`, `std/os` and `std/fetch` (FetchError's second `#into`).
 fn io_step(w : World, step : Int, dir : String, base : String) -> Result[String, ioerr::IoError] {
@@ -883,9 +1086,10 @@ fn io_step(w : World, step : Int, dir : String, base : String) -> Result[String,
   } else if step == 1 {
     os::chdir(w, dir + "/no-such-dir")?
   } else if step == 2 {
-    let _ = fetch::get(w, "http://127.0.0.1:1/")?
+    let _ = fetch::get(w, "http://no-such-host.invalid/")?
   } else if step == 3 {
     let r = fetch::request("GET", base + "/stall")
+    fetch::allow_http(r)
     r.read_timeout_ms = 100
     let _ = fetch::send(w, r)?
   } else if step == 4 {
@@ -901,17 +1105,19 @@ fn io_mixed(w : World, dir : String, base : String) -> Unit {
   let want = [
     ioerr::ErrorKind::NotFound,
     ioerr::ErrorKind::NotFound,
-    ioerr::ErrorKind::ConnectionRefused,
+    ioerr::ErrorKind::HostNotFound,
     ioerr::ErrorKind::TimedOut,
     ioerr::ErrorKind::Other,
   ]
-  let what = ["fs open", "os chdir", "fetch refused (cause)", "fetch read timeout (no cause)", "fetch invalid URL"]
+  let what = ["fs open", "os chdir", "fetch unresolvable (cause)", "fetch read timeout (no cause)", "fetch invalid URL"]
   let mut i = 0
   while i < want.length() {
     match io_step(w, i, dir, base) {
       Ok(_) => check(false, "io_step " + what[i] + " succeeded")
       Err(e) => {
-        check(e.kind == want[i], "io_step " + what[i] + ": " + ioerr::kind_name(e.kind) + " (" + e.message + ")")
+        // Offline resolvers answer "try again" instead of "no such host".
+        let kind_ok = e.kind == want[i] || (i == 2 && e.kind == ioerr::ErrorKind::HostLookupTemporary)
+        check(kind_ok, "io_step " + what[i] + ": " + ioerr::kind_name(e.kind) + " (" + e.message + ")")
         if i >= 2 {
           check(e.message.starts_with("fetch "), "the fetch text is kept whole: " + e.message)
         }
@@ -934,7 +1140,9 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
   let l2 = tcp_listen(w, "127.0.0.1", 0)
   let lp = tcp_listen(w, "127.0.0.1", 0)
   let ls = tcp_listen(w, "127.0.0.1", 0)
-  check(l1 >= 0 && l2 >= 0 && lp >= 0 && ls >= 0, "listen")
+  let lg = tcp_listen(w, "127.0.0.1", 0)
+  check(l1 >= 0 && l2 >= 0 && lp >= 0 && ls >= 0 && lg >= 0, "listen")
+  let pg = tcp_local_port(w, lg)
   let p1 = tcp_local_port(w, l1)
   let p2 = tcp_local_port(w, l2)
   let pp = tcp_local_port(w, lp)
@@ -955,6 +1163,9 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
       serve_silent(w, ls)
     })
     spawn(s, fn() -> Unit {
+      serve_garbage(w, lg)
+    })
+    spawn(s, fn() -> Unit {
       serve_tls(w, cert, key, tls_ready, piece)
     })
     let tls_port = match tls_ready.recv() {
@@ -965,7 +1176,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     let base2 = "http://127.0.0.1:" + p2.to_string()
     bodies_and_headers(w, base)
     redirects(w, base, base2)
-    timeouts(w, base, ps)
+    timeouts(w, base, ps, pg)
     proxies(w, base, pp, tls_port, hits)
     injection_and_malformed(w, base)
     streaming(w, base, dir)
@@ -973,7 +1184,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     secrets_stay_hidden(w, base)
     io_mixed(w, dir, base)
     if tls_port > 0 {
-      https_cases(w, tls_port, dir)
+      https_cases(w, tls_port, dir, base)
       let _ = fetch::send(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/quit"))
     }
     quit_plain(w, p1)
@@ -984,11 +1195,17 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
       let _ = tcp_write(w, sfd, "QUIT")
       tcp_close(w, sfd)
     }
+    let gfd = tcp_connect(w, "127.0.0.1", pg)
+    if gfd >= 0 {
+      let _ = tcp_write(w, gfd, "QUIT")
+      tcp_close(w, gfd)
+    }
   })
   tcp_close(w, l1)
   tcp_close(w, l2)
   tcp_close(w, lp)
   tcp_close(w, ls)
+  tcp_close(w, lg)
 }
 
 /// Downloads `n` bytes from an in-process server; prints the elapsed time.
