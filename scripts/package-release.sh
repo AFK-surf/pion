@@ -109,8 +109,14 @@ cp "$RT_LIB" "$STAGE/lib/libpionrt.a"
 if [ -s "$RT_SIMD_LIB" ]; then
   cp "$RT_SIMD_LIB" "$STAGE/lib/libpionrt_simd.a"
 fi
+# The profiling runtime (`--profile`, SPEC.md §5.9) is part of every non-Windows package
+# (scripts/build-release.sh builds it); Windows packages carry its sources in share/pion/runtime
+# and `--profile` builds it on demand there (a C compiler is needed).
 if [ -s "$RT_PROF_LIB" ]; then
   cp "$RT_PROF_LIB" "$STAGE/lib/libpionrt_prof.a"
+elif [ "$IS_WIN" -eq 0 ]; then
+  echo "FAIL: missing or empty $RT_PROF_LIB (sh scripts/build-prof-rt.sh --out-dir <out> builds it)" >&2
+  exit 1
 fi
 cp "$WASM_RT" "$STAGE/share/pion/pion_wasm_rt.mjs"
 cp "$WASM_WEB_RT" "$STAGE/share/pion/pion_wasm_rt_web.mjs"
@@ -254,6 +260,12 @@ mkdir -p "$WORK"
     echo "FAIL: packaged pionc doctor failed: $DOC_JSON" >&2
     exit 1
   }
+  # Its CAS keys use the semantic fingerprint (SPEC.md §6 "Compiler Fingerprint"), so caches
+  # are shared with every other official build of this commit; Windows keys on the image.
+  if [ "$IS_WIN" -eq 0 ] && ! printf '%s' "$DOC_JSON" | grep -q '"cache_fp":{"mode":"semantic"'; then
+    echo "FAIL: packaged pionc's cache_fp.mode is not semantic: $DOC_JSON" >&2
+    exit 1
+  fi
 
   pionc init demo >/dev/null
   cd demo
