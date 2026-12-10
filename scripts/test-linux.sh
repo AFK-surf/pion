@@ -40,47 +40,27 @@ if [ "${1:-}" = "--group" ]; then
       TEST_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --deps --json "$ROOT_DIR/examples/text_stats")"
       echo "pionc_linux test --deps --json examples/text_stats -> $TEST_JSON"
       printf '%s' "$TEST_JSON" | grep -q '"failed":0'
-      for TPKG in std/json std/http std/net std/regex examples/http_event_server; do
-        if [ "$TPKG" = "examples/http_event_server" ]; then
-          STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/$TPKG")"
+      STD_JSON="$(PION_STRICT_STUB=1 "$PIONC" test --json "$ROOT_DIR/examples/http_event_server")"
+      echo "pionc_linux test --json examples/http_event_server -> $STD_JSON"
+      printf '%s' "$STD_JSON" | grep -q '"ok":true'
+      printf '%s' "$STD_JSON" | grep -q '"failed":0'
+      # Every std/<pkg> except the tls_client / fetch groups' own (see
+      # scripts/std-pkgs.sh). Pure-Pion packages run under the zero-`as` PATH;
+      # a package with C glue (csrc/) needs the real `as` via ORIG_PATH. stdin
+      # is /dev/null (std/term's tests must not see a terminal).
+      STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-linux)
+      for TPKG in $STD_UNIT; do
+        if [ -d "$ROOT_DIR/$TPKG/csrc" ]; then
+          STD_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/$TPKG" </dev/null)"
         else
-          STD_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
+          STD_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG" </dev/null)"
         fi
         echo "pionc_linux test --json $TPKG -> $STD_JSON"
         printf '%s' "$STD_JSON" | grep -q '"ok":true'
         printf '%s' "$STD_JSON" | grep -q '"failed":0'
       done
-      # std/proc: streaming subprocess + cross-platform PTY (c_sources needs real `as` via ORIG_PATH).
-      PROC_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/proc")"
-      echo "pionc_linux test --json std/proc -> $PROC_JSON"
-      printf '%s' "$PROC_JSON" | grep -q '"ok":true'
-      printf '%s' "$PROC_JSON" | grep -q '"failed":0'
-      # std/os: process environment + termination signals (c_sources, real `as`).
-      OS_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/os")"
-      echo "pionc_linux test --json std/os -> $OS_JSON"
-      printf '%s' "$OS_JSON" | grep -q '"ok":true'
-      printf '%s' "$OS_JSON" | grep -q '"failed":0'
-      # std/fs: file handles, metadata, rm -rf, walk, copy, temp files, locks (c_sources, real `as`).
-      FS_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/fs")"
-      echo "pionc_linux test --json std/fs -> $FS_JSON"
-      printf '%s' "$FS_JSON" | grep -q '"ok":true'
-      printf '%s' "$FS_JSON" | grep -q '"failed":0'
-      # std/term: terminal size / raw mode / password input (c_sources, real `as`).
-      TERM_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/term" </dev/null)"
-      echo "pionc_linux test --json std/term -> $TERM_JSON"
-      printf '%s' "$TERM_JSON" | grep -q '"ok":true'
-      printf '%s' "$TERM_JSON" | grep -q '"failed":0'
-      # std/ioerr: errno / Windows / getaddrinfo code -> ErrorKind tables, records, `?` via #into.
-      IOERR_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/ioerr")"
-      echo "pionc_linux test --json std/ioerr -> $IOERR_JSON"
-      printf '%s' "$IOERR_JSON" | grep -q '"ok":true'
-      printf '%s' "$IOERR_JSON" | grep -q '"failed":0'
+      # std/ioerr: every error code pion_ioerr.h maps is documented in SPEC.md.
       sh "$ROOT_DIR/scripts/check-ioerr-spec.sh"
-      # std/rand: system CSPRNG (c_sources, real `as`).
-      RAND_JSON="$(PATH="$ORIG_PATH" "$PIONC" test --json "$ROOT_DIR/std/rand")"
-      echo "pionc_linux test --json std/rand -> $RAND_JSON"
-      printf '%s' "$RAND_JSON" | grep -q '"ok":true'
-      printf '%s' "$RAND_JSON" | grep -q '"failed":0'
       echo "[SUMMARY] std_tests (text_stats, std/*, http_event_server): OK"
       ;;
     standalone_e2e)
@@ -635,8 +615,10 @@ if [ "$HTTP_OUT" != "$(printf 'http in-process ok\nhttp_request ok: 200 text/pla
   exit 1
 fi
 
-FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std/json" "$ROOT_DIR/std/http" \
-  "$ROOT_DIR/std/net" "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/std/regex" "$ROOT_DIR/std/proc" "$ROOT_DIR/std/proc/e2e/app" "$ROOT_DIR/std/os" "$ROOT_DIR/std/os/e2e/app" "$ROOT_DIR/std/fs" "$ROOT_DIR/std/fs/e2e/app" "$ROOT_DIR/std/ioerr" "$ROOT_DIR/std/term" "$ROOT_DIR/std/term/e2e/app" "$ROOT_DIR/std/rand" "$ROOT_DIR/std/tls" "$ROOT_DIR/std/dial" "$ROOT_DIR/std/fetch" "$ROOT_DIR/std/fetch/e2e/app" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
+# `fmt --check` on a directory covers every package below it: "$ROOT_DIR/std"
+# is every std package with its e2e apps.
+FMT_JSON="$("$PIONC" fmt --check --json "$ROOT_DIR/examples/text_stats" "$ROOT_DIR/benchmarks/pion" "$ROOT_DIR/std" \
+  "$ROOT_DIR/examples/http_event_server" "$ROOT_DIR/tests/e2e/p17a_ergonomics_mt.pion" \
   "$ROOT_DIR/examples/https_server" "$ROOT_DIR/tests/e2e/dyn_trait.pion" \
   "$ROOT_DIR/tests/e2e/p22a_systems_io.pion" "$ROOT_DIR/tests/e2e/p25a_c_varargs.pion" "$ROOT_DIR/examples/pion_station")"
 echo "pionc_linux fmt --check --json -> $FMT_JSON"
@@ -859,15 +841,14 @@ sh "$ROOT_DIR/tests/e2e/p27b_freeze_named_args/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p27c1_crosspkg_clo_intmap_eq/run_e2e.sh" "$PIONC"
 # P27-C2: Float (IEEE-754 f32), UInt/UInt64 (unsigned 32/64-bit), FixedArray[T] + Array::make + C FFI + ASan/LSan (0 runtime bytes).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p27c2_float_uint_fixedarray/run_e2e.sh" "$PIONC"
-# std/proc: streaming subprocess + cross-platform PTY (native + ASan).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/std/proc/e2e/run_e2e.sh" "$PIONC"
-# std/os + std/proc inherit mode (UTF-8 argv/env, binary stdin, PTY isatty, signals, exec_inherit)
-# and the CLI layer (raw stream bytes, stdin_read, exit, known dirs, signal_notify, BufWriter).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/std/os/e2e/run_e2e.sh" "$PIONC"
-# std/fs: rm -rf / cp -r / find over links, streaming hash, cross-process locks.
-PATH="$ORIG_PATH" sh "$ROOT_DIR/std/fs/e2e/run_e2e.sh" "$PIONC"
-# std/term under a PTY (size after resize, raw input, password echo, color).
-PATH="$ORIG_PATH" sh "$ROOT_DIR/std/term/e2e/run_e2e.sh" "$PIONC"
+E2E
+# Every std/<pkg>/e2e/run_e2e.sh except the tls_client / fetch groups' own
+# (scripts/std-pkgs.sh): std/fs, std/os, std/proc, std/term today.
+STD_E2E=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-linux)
+for STD_PKG in $STD_E2E; do
+  printf 'PATH="$ORIG_PATH" sh "$ROOT_DIR/%s/e2e/run_e2e.sh" "$PIONC"\n' "$STD_PKG" >> "$E2E_CMDS"
+done
+cat >> "$E2E_CMDS" <<'E2E'
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p101_map_init_arg_order/run_e2e.sh" "$PIONC"
 # P26-A: native link (c_sources .c/.cc invoke system cc/c++ which need real `as`).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/native_link/run_e2e.sh" "$PIONC"

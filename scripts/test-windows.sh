@@ -60,7 +60,7 @@ FP_ASM_PID=""
 CORE_PID=""
 TLS_PID=""
 OS_PID=""
-FS_PID=""
+STD_REST_PID=""
 FETCH_PID=""
 MSVC_CSTUB_PID=""
 P124_PID=""
@@ -75,7 +75,7 @@ dump_active_bg_logs() {
     "core_test:$CORE_PID:$TMP_DIR/core_test.log" \
     "tls:$TLS_PID:$TMP_DIR/tls.log" \
     "os:$OS_PID:$TMP_DIR/os.log" \
-    "fs:$FS_PID:$TMP_DIR/fs.log" \
+    "std_rest:$STD_REST_PID:$TMP_DIR/std_rest.log" \
     "fetch:$FETCH_PID:$TMP_DIR/fetch.log" \
     "msvc_cstub:$MSVC_CSTUB_PID:$TMP_DIR/msvc_cstub.log" \
     "p124:$P124_PID:$TMP_DIR/p124.log" \
@@ -101,7 +101,7 @@ cleanup() {
   if [ "$_ec" -ne 0 ]; then
     dump_active_bg_logs
   fi
-  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$FS_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
+  bg_kill "$RT_PID" "$P98_PID" "$P120_PID" "$LINK_TEST_PID" "$FP_ASM_PID" "$CORE_PID" "$TLS_PID" "$OS_PID" "$STD_REST_PID" "$FETCH_PID" "$MSVC_CSTUB_PID" "$P124_PID" "$P144_0_PID" "$P144_1_PID"
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -578,11 +578,14 @@ bg_start "$TMP_DIR/os.log" env PION_CACHE_DIR="$TMP_DIR/cas_os" \
   sh -eu -c 'sh "$1/std/os/e2e/run_e2e.sh" "$2"; sh "$1/std/proc/e2e/run_e2e.sh" "$2"; sh "$1/std/term/e2e/run_e2e.sh" "$2"' \
   sh "$ROOT_DIR" "$PIONC"
 OS_PID="$BG_PID"
-# std/fs: rm -rf / cp -r / find, read-only files, streaming hash, LockFileEx
-# raced between processes (holder / waiter / killed holder / shared).
-bg_start "$TMP_DIR/fs.log" env PION_CACHE_DIR="$TMP_DIR/cas_fs" \
-  sh "$ROOT_DIR/std/fs/e2e/run_e2e.sh" "$PIONC"
-FS_PID="$BG_PID"
+# Every other std/<pkg>/e2e/run_e2e.sh, one after another in one background
+# job (scripts/std-pkgs.sh e2e-windows-rest; std/fs today: rm -rf / cp -r /
+# find, read-only files, streaming hash, LockFileEx raced between processes).
+STD_E2E_REST=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-windows-rest)
+bg_start "$TMP_DIR/std_rest.log" env PION_CACHE_DIR="$TMP_DIR/cas_std_rest" \
+  sh -eu -c 'R="$1"; P="$2"; shift 2; for PKG in "$@"; do sh "$R/$PKG/e2e/run_e2e.sh" "$P"; done' \
+  sh "$ROOT_DIR" "$PIONC" $STD_E2E_REST
+STD_REST_PID="$BG_PID"
 if command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   # std/fetch over loopback (Schannel has no server side: HTTPS cases skipped).
   bg_start "$TMP_DIR/fetch.log" env PION_CACHE_DIR="$TMP_DIR/cas_fetch" \
@@ -1028,7 +1031,9 @@ CSRC_END=$(date +%s%N 2>/dev/null || echo 0)
 echo "[PASS] std/*/csrc/*_win.c MSVC ABI compile (x86_64-pc-windows-msvc, -Wall -Wextra -Werror): $CSRC_N files in $(( (CSRC_END - CSRC_START) / 1000000 )) ms"
 MSVCEOF
 
-for TPKG in examples/text_stats std/json std/http std/regex std/proc std/os std/fs std/ioerr std/term std/rand std/tls std/fetch; do
+# Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net).
+STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
+for TPKG in examples/text_stats $STD_UNIT; do
   PKG_JSON="$("$PIONC" test --json "$ROOT_DIR/$TPKG")"
   echo "pionc_win test --json $TPKG -> $PKG_JSON"
   printf '%s' "$PKG_JSON" | grep -q '"ok":true'
@@ -1506,8 +1511,8 @@ if [ -n "$TLS_PID" ]; then
 fi
 bg_finish "std/os + std/proc + std/term e2e" "$OS_PID" "$TMP_DIR/os.log"
 OS_PID=""
-bg_finish "std/fs e2e" "$FS_PID" "$TMP_DIR/fs.log"
-FS_PID=""
+bg_finish "std e2e ($(echo $STD_E2E_REST))" "$STD_REST_PID" "$TMP_DIR/std_rest.log"
+STD_REST_PID=""
 if [ -n "$FETCH_PID" ]; then
   bg_finish "std/fetch e2e" "$FETCH_PID" "$TMP_DIR/fetch.log"
   FETCH_PID=""
