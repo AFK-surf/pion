@@ -892,13 +892,29 @@ fn diag_native_find_exec_end(ranges : Array[(Int64, Int64)], addr : Int64) -> In
 
 ///|
 fn diag_native_analyze(bytes : Bytes) -> Result[DiagNativeReport, String] {
-  let st = match symtab_parse_for_size(bytes) {
-    Ok(v) => v
-    Err(e) => return Err(e)
-  }
-  let raw_secs = match symtab_parse_sections(bytes) {
-    Ok(v) => v
-    Err(e) => return Err(e)
+  let is_pe = bytes.length() >= 2 && bytes[0].to_int() == 0x4D && bytes[1].to_int() == 0x5A
+  let (st, raw_secs) = if is_pe {
+    match diag_native_pe_tables(bytes) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+  } else {
+    let st0 = match symtab_parse_for_size(bytes) {
+      Ok(v) => v
+      Err(e) =>
+        return Err(
+          if drv_starts_with(e, "unsupported executable format") {
+            "unsupported executable format (expected ELF64, Mach-O 64-bit or PE)"
+          } else {
+            e
+          },
+        )
+    }
+    let secs0 = match symtab_parse_sections(bytes) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    (st0, secs0)
   }
   let secs : Array[BinSection] = []
   let raw_exec : Array[(Int64, Int64)] = []
@@ -1547,7 +1563,7 @@ fn diag_native_parse_nonneg(s : String) -> Int {
 
 ///|
 fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
-  let usage = "usage: pionc diag native-size <bin> [--diff <old>] [--top <N>] [--json]"
+  let usage = "usage: pionc diag native-size <bin> [--diff <old>] [--top <N>] [--max-bytes <N>] [--json]"
   let mut as_json = false
   let mut scan = 3
   while scan < args.length() {
@@ -1559,6 +1575,7 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
   let mut file = ""
   let mut compare = ""
   let mut top_n = 25
+  let mut max_bytes = -1L
   let mut i = 3
   while i < args.length() {
     let arg = args[i]
@@ -1600,6 +1617,21 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
         return drv_cmd_fail(world, as_json, "--top requires a non-negative integer")
       }
       top_n = diag_native_parse_nonneg(tv)
+    } else if arg == "--max-bytes" || drv_starts_with(arg, "--max-bytes=") {
+      let mv = if arg == "--max-bytes" {
+        if i + 1 >= args.length() {
+          ""
+        } else {
+          i = i + 1
+          args[i]
+        }
+      } else {
+        slice_str(arg, 12, arg.length())
+      }
+      if !diag_wasm_is_uint(mv) {
+        return drv_cmd_fail(world, as_json, "--max-bytes requires a non-negative integer")
+      }
+      max_bytes = drv_parse_nonneg_int64(mv, 0L)
     } else if drv_starts_with(arg, "-") || file != "" {
       return drv_cmd_fail(world, as_json, "unexpected argument " + arg)
     } else {
@@ -1614,9 +1646,55 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
     Ok(b) => b
     Err(e) => return drv_cmd_fail(world, as_json, file + ": " + e)
   }
+  let total = cur_bytes.length().to_int64()
+  let over = max_bytes >= 0L && total > max_bytes
+  let budget_code = "E_DIAG_SIZE_BUDGET"
+  let budget_msg = file +
+    " is " +
+    total.to_string() +
+    " bytes, over --max-bytes " +
+    max_bytes.to_string()
   let rep = match diag_native_analyze(cur_bytes) {
     Ok(r) => r
-    Err(e) => return drv_cmd_fail(world, as_json, file + ": " + e)
+    Err(e) => {
+      if max_bytes < 0L {
+        return drv_cmd_fail(world, as_json, file + ": " + e)
+      }
+      // Only an executable the format reader accepts (`diag deps`' checks)
+      // may pass the size gate without symbols; anything else is an error.
+      match dd_parse(cur_bytes) {
+        Ok(_) => ()
+        Err(fe) => return drv_cmd_fail(world, as_json, file + ": not an executable this command reads: " + fe)
+      }
+      if compare != "" {
+        return drv_cmd_fail(world, as_json, file + ": --diff needs symbol analysis, which is unavailable: " + e)
+      }
+      // The size gate needs no symbols: stripped executables still get it.
+      if as_json {
+        io_println(
+          world,
+          "{\"ok\":" +
+          (!over).to_string() +
+          (if over { ",\"code\":" + json_quote(budget_code) } else { "" }) +
+          ",\"total_bytes\":" +
+          total.to_string() +
+          ",\"max_bytes\":" +
+          max_bytes.to_string() +
+          ",\"analysis\":\"unavailable\",\"analysis_error\":" +
+          json_quote(e) +
+          "}",
+        )
+      } else {
+        io_println(
+          world,
+          file + ": " + total.to_string() + " B (--max-bytes " + max_bytes.to_string() + "); symbol analysis unavailable: " + e,
+        )
+        if over {
+          io_eprintln(world, "error[" + budget_code + "]: " + budget_msg)
+        }
+      }
+      return if over { 1 } else { 0 }
+    }
   }
   let old_rep : Option[DiagNativeReport] = if compare == "" {
     None
@@ -1631,9 +1709,31 @@ fn drv_run_diag_native_size_cmd(world : World, args : Array[String]) -> Int {
     }
   }
   if as_json {
-    io_println(world, diag_native_render_json(rep, old_rep, top_n))
+    let js = diag_native_render_json(rep, old_rep, top_n)
+    if max_bytes >= 0L {
+      // `{"ok":true,...` → budget fields right after `ok`.
+      let rest = slice_str(js, 10, js.length())
+      io_println(
+        world,
+        "{\"ok\":" +
+        (!over).to_string() +
+        (if over { ",\"code\":" + json_quote(budget_code) } else { "" }) +
+        ",\"max_bytes\":" +
+        max_bytes.to_string() +
+        rest,
+      )
+    } else {
+      io_println(world, js)
+    }
   } else {
     io_print(world, diag_native_render_text(rep, old_rep, top_n))
+    if over {
+      io_eprintln(world, "error[" + budget_code + "]: " + budget_msg)
+    }
   }
-  0
+  if over {
+    1
+  } else {
+    0
+  }
 }

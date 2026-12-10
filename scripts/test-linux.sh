@@ -763,6 +763,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC"
 # First-class cross compilation (target specs, missing-toolchain diagnostics; Zig section when zig is installed).
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cross_toolchain/run_e2e.sh" "$PIONC"
+# pionc diag deps (ELF/Mach-O/PE dependency gates) + PE native-size.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC"
 E2E
 STATION_LIB_PATH="${LIBRARY_PATH:-}"
 if [ -f /usr/include/openssl/ssl.h ] || pkg-config --exists openssl 2>/dev/null; then

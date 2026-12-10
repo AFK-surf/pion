@@ -7,7 +7,7 @@
 #     stdout, per-target output), option errors, E_PROFILE_STRIPPED (--strip);
 #  4. with Zig (PION_ZIG or PATH; skipped without): one command builds
 #     glibc-floor / musl / Windows x64 / Windows ARM64 executables, checks their
-#     machine types and static-ness, cache keys (same spec hits; glibc floor,
+#     machine types and static-ness (and `diag deps` gates), cache keys (same spec hits; glibc floor,
 #     libc and Zig version miss), the runtime flag table against
 #     `build-runtime.sh --print-flags --target`, and on a Linux host runs the
 #     host-arch glibc-floor and musl executables: their output equals the
@@ -278,6 +278,19 @@ checks = {
 for f in os.listdir(d):
     checks[f](os.path.join(d, f))
 PYEOF
+# Post-link checks with the built-in reader: glibc floor, fully static musl,
+# Windows machine types with system DLLs only.
+for f in "$DIST"/*; do
+  case "$f" in
+    *-gnu.2.28) "$PIONC" diag deps --allow-system --max-glibc 2.28 "$f" >/dev/null || fail "$f: glibc floor 2.28 / system libs" ;;
+    *-musl) "$PIONC" diag deps --static "$f" >/dev/null || fail "$f is not fully static" ;;
+    *.exe)
+      WJ="$("$PIONC" diag deps --json --allow-system "$f")" || fail "$f imports: $WJ"
+      case "$f" in *amd64_win.exe) M=x86_64 ;; *) M=arm64 ;; esac
+      printf '%s' "$WJ" | grep -q "\"machine\":\"$M\"" || fail "$f machine: $WJ"
+      ;;
+  esac
+done
 echo "[PASS] one command, $(echo "$TARGETS" | tr ',' '\n' | wc -l | tr -d ' ') cross targets: $(cd "$DIST" && for f in *; do printf '%s=%s ' "$f" "$(wc -c < "$f" | tr -d ' ')"; done)"
 
 # Symbol tables like native builds: glibc Zig links keep `.symtab` (so
