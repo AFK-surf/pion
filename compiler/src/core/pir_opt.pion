@@ -2164,6 +2164,15 @@ fn pir_builtin_arr_borrow_safe(g : QbeGen, bname : String, arg0_ty : Ty, arr_kin
   }
   if mut_kind == 0 { return false }
   if field_borrow || base_kind != mut_kind { return true }
+  // A borrowed one-word element is an object pointer loaded out of the buffer, not a pointer into
+  // it, and growing, inserting, swapping or reversing releases no element (inline `val struct`
+  // elements are addressed in the buffer, so they keep the conservative rule).
+  if (bname == "Pion.Array.push" || bname == "Pion.Array.insert" || bname == "Pion.Array.extend" ||
+    bname == "Pion.Array.reverse" || bname == "Pion.Array.swap" ||
+    bname == "Pion.FixedArray.reverse" || bname == "Pion.FixedArray.swap") &&
+    qbe_flat_pod_stride(g, arr_elem_ty) == 0 {
+    return true
+  }
   let arr_elem_norm = pir_ty_concrete_norm(g, arr_elem_ty)
   if arr_elem_norm.length() == 0 { return false }
   match (match arg0_ty {
@@ -2190,8 +2199,11 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
   let ckey0 = if req_kind == 0 { key } else if req_kind == 20 { "@fm:" + mut_field + ":" + key } else { "@afm:" + mut_field + ":" + key }
   let ckey = if en.length() == 0 { ckey0 } else { "@ae" + bk.to_string() + ":" + en + ":" + ckey0 }
   let mut vi = 0
-  while vi < vis.length() { if vis[vi] == ckey { st[0] = st[0] | 1; return false }; vi = vi + 1 }
+  // A recursive call back into a function still being scanned is assumed safe (greatest fixed
+  // point): every body on the cycle is scanned in full, and the first violation fails the whole query.
+  while vi < vis.length() { if vis[vi] == ckey { st[0] = st[0] | 1; return true }; vi = vi + 1 }
   match g.no_arr_mut_cache.get(ckey) { Some(v) => return v; None => () }
+  if g.no_arr_mut_tent.contains(ckey) { st[0] = st[0] | 1; return true }
   match pir_lookup_citem_fn(g, lg, key) {
     Some((cpkg, item, ctc, cfi)) => {
       let cfd = cfi.decl
@@ -2214,7 +2226,18 @@ fn pir_fn_no_arr_mut_vis(g : QbeGen, lg : LG, key : String, req_kind : Int, mut_
           let ok = pir_arr_borrow_scan_stmts(g, lg, clfn.body.stmts, 0, clfn.body.stmts.length(), clfn.body.tail, "", "", rk, ety, mut_field, vis, st)
           let _ = vis.pop()
           let sub_cyc = st[0]
-          if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) { g.no_arr_mut_cache.set(ckey, ok) }
+          // A `true` resting on an open assumption never enters the shared cache (the cross-file
+          // `#feff` walk reads it too): it waits in `no_arr_mut_tent` and is committed only when the
+          // outermost query succeeds; a failure anywhere fails that query and drops it.
+          if ok && (sub_cyc & 1) != 0 && vis.length() > 0 {
+            g.no_arr_mut_tent.push(ckey)
+          } else if ok || ((sub_cyc & 2) == 0 && (sub_cyc == 0 || vis.length() == 0)) {
+            g.no_arr_mut_cache.set(ckey, ok)
+          }
+          if vis.length() == 0 {
+            if ok { for k in g.no_arr_mut_tent { g.no_arr_mut_cache.set(k, true) } }
+            g.no_arr_mut_tent.clear()
+          }
           st[0] = had_cyc | sub_cyc; st[1] = saved_b; st[2] = saved_d
           ok
         }

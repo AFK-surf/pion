@@ -12124,6 +12124,7 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
     #|}
     #|fn trans_h(xs : Array[Item], fresh : Item) -> Unit {
     #|  xs.push(fresh)
+    #|  xs[0] = fresh
     #|}
     #|fn trans_g(xs : Array[Item], fresh : Item) -> Unit {
     #|  trans_h(xs, fresh)
@@ -12255,12 +12256,15 @@ test "p1_arr_borrow_mutates_any_array_negative_cases" {
   let cr = check_source_files_full("p1_neg", ["neg.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
   let ssa = emit_qbe_package_with_tc(cr.pkg, cr.tc, true).ssa
+  // `push` / `reverse` release no element, so `item` stays borrowed: only the pushed `fresh` is retained.
+  let f_push = j2_extract_fn(ssa, "export function w $pion_fn_neg_push(")
+  assert_true(f_push.split("call $pion_rc_inc").length() - 1 == 1 && f_push.contains("call $pion_rc_inc(l %p1)"), "neg_push must retain only `fresh`:\n" + f_push)
+  let f_rev = j2_extract_fn(ssa, "export function w $pion_fn_neg_reverse(")
+  assert_true(f_rev.length() > 0 && !f_rev.contains("call $pion_rc_inc"), "neg_reverse keeps `item` borrowed:\n" + f_rev)
   let neg_fns : Array[String] = [
-    "neg_push",
     "neg_pop",
     "neg_clear",
     "neg_truncate",
-    "neg_reverse",
     "neg_sort",
     "neg_idx_assign",
     "neg_transitive",
@@ -17235,15 +17239,29 @@ test "step3_w1: block-scoped borrowed-read RC elimination positives and adversar
     #|  }
     #|  ""
     #|}
-    #|pub fn neg_same_ty_push_before_use(xs : Array[String]) -> Int {
+    #|pub fn pos_same_ty_push_before_use(xs : Array[String]) -> Int {
     #|  let t = xs[0]
     #|  xs.push("grow")
+    #|  xs.insert(0, "front")
+    #|  xs.swap(0, 1)
+    #|  xs.reverse()
+    #|  t.length()
+    #|}
+    #|pub fn neg_same_ty_set_before_use(xs : Array[String]) -> Int {
+    #|  let t = xs[0]
+    #|  xs.push("grow")
+    #|  xs[0] = "replaced"
+    #|  t.length()
+    #|}
+    #|pub fn neg_same_ty_pop_before_use(xs : Array[String]) -> Int {
+    #|  let t = xs[0]
+    #|  let _ = xs.pop()
     #|  t.length()
     #|}
     #|fn generic_mut_inner[T](strs : Array[String], xs : Array[T], v : T) -> Int {
     #|  let t = strs[0]
-    #|  xs.push(v)
-    #|  t.length()
+    #|  let _ = xs.pop()
+    #|  t.length() + xs.length()
     #|}
     #|pub fn neg_generic_alias_mut(strs : Array[String], v : String) -> Int {
     #|  generic_mut_inner(strs, strs, v)
@@ -17299,10 +17317,58 @@ test "step3_w1: block-scoped borrowed-read RC elimination positives and adversar
     #|  let args = inst.args
     #|  op.length() + args.length()
     #|}
-    #|pub fn neg_rec_cycle(xs : Array[String], n : Int) -> Int {
+    #|pub fn pos_rec_cycle(xs : Array[String], n : Int) -> Int {
     #|  let t = xs[0]
     #|  let k = rec_a(n)
     #|  t.length() + k
+    #|}
+    #|fn walk_push(xs : Array[String], out : Array[String], n : Int) -> Unit {
+    #|  if n > 0 {
+    #|    out.push(xs[0])
+    #|    walk_push(xs, out, n - 1)
+    #|  }
+    #|}
+    #|pub fn pos_self_rec_walk(xs : Array[String], out : Array[String], n : Int) -> Int {
+    #|  let t = xs[0]
+    #|  walk_push(xs, out, n)
+    #|  t.length()
+    #|}
+    #|fn rec_m(xs : Array[String], n : Int) -> Int {
+    #|  if n <= 0 { 0 } else { rec_n(xs, n - 1) }
+    #|}
+    #|fn rec_n(xs : Array[String], n : Int) -> Int {
+    #|  if n == 3 { xs.clear() }
+    #|  if n <= 0 { 1 } else { rec_m(xs, n - 1) }
+    #|}
+    #|pub fn neg_rec_cycle_mut(xs : Array[String], n : Int) -> Int {
+    #|  let t = xs[0]
+    #|  let k = rec_m(xs, n)
+    #|  t.length() + k
+    #|}
+    #|fn tent_a(xs : Array[String], n : Int) -> Int {
+    #|  if n <= 0 { return 0 }
+    #|  let k = tent_b(xs, n - 1)
+    #|  tent_kill(xs)
+    #|  k
+    #|}
+    #|fn tent_b(xs : Array[String], n : Int) -> Int {
+    #|  let mut s = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    s = s + xs[i % xs.length()].length() * (i + 3) - (s >> 2)
+    #|    i = i + 1
+    #|  }
+    #|  if n <= 0 { s + 1 } else { s + tent_a(xs, n - 1) }
+    #|}
+    #|fn tent_kill(xs : Array[String]) -> Unit {
+    #|  if xs.length() > 2 { xs[0] = "killed" }
+    #|}
+    #|pub fn neg_tent_pair(xs : Array[String], n : Int) -> Int {
+    #|  let t = xs[0]
+    #|  let k = tent_a(xs, n) + t.length()
+    #|  let u = xs[1]
+    #|  let m = tent_b(xs, n)
+    #|  k + u.length() + m
     #|}
   let cr = check_source_files_full("s3w1_borrow", ["s3w1_borrow.pion"], [src])
   assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
@@ -17325,12 +17391,24 @@ test "step3_w1: block-scoped borrowed-read RC elimination positives and adversar
   assert_eq(f_pos8.split("call $pion_rc_inc").length() - 1, 4)
   let f_pos9 = j2_extract_fn(ssa, "export function w $pion_fn_pos_derived_rc_fields_owned(")
   assert_eq(f_pos9.split("call $pion_rc_inc").length() - 1, 1)
+  // Growing / reordering the borrowed array releases no element, and a recursion cycle with no
+  // releasing write anywhere on it is safe (greatest fixed point).
+  let poss : Array[String] = ["pos_same_ty_push_before_use", "pos_rec_cycle", "pos_self_rec_walk"]
+  for pn in poss {
+    let f = j2_extract_fn(ssa, "export function w $pion_fn_" + pn + "(")
+    assert_true(f.length() > 0 && !f.contains("call $pion_rc_inc") && !f.contains("call $pion_rc_dec"), pn + " must be 0-RC:\n" + f)
+  }
+  // `t` is scanned first: `tent_b` holds only under the assumption on `tent_a`, which then fails on
+  // `tent_kill`; `u` must not reuse that withdrawn result, so both elements stay retained.
+  let f_tent = j2_extract_fn(ssa, "export function w $pion_fn_neg_tent_pair(")
+  assert_true(f_tent.split("call $pion_rc_inc").length() - 1 == 2, "neg_tent_pair must retain both elements:\n" + f_tent)
   let negs : Array[String] = [
-    "neg_same_ty_push_before_use",
+    "neg_same_ty_set_before_use",
+    "neg_same_ty_pop_before_use",
     "neg_noescape_clo_cap",
     "neg_mut_field_overwrite",
     "neg_mut_local_reassign",
-    "neg_rec_cycle",
+    "neg_rec_cycle_mut",
   ]
   let mut ni = 0
   while ni < negs.length() {
@@ -17339,7 +17417,76 @@ test "step3_w1: block-scoped borrowed-read RC elimination positives and adversar
     ni = ni + 1
   }
   let f_gen = j2_extract_fn(ssa, "function w $pion_fn_generic_mut_inner")
-  assert_true(f_gen.contains("call $pion_rc_inc"), "generic_mut_inner must fail-closed and retain RC:\n" + f_gen)
+  // `pop` on the `Array[T]` alias releases an element and nothing else is retained, so the one
+  // `rc_inc` is `t`'s: an untyped element type must fail closed.
+  assert_true(f_gen.length() > 0 && f_gen.split("call $pion_rc_inc").length() - 1 == 1, "generic_mut_inner must fail-closed and retain `t`:\n" + f_gen)
+}
+
+///|
+test "step3_w1: a recursion assumption withdrawn in unit mode never reaches the cross-file #feff cache" {
+  // `first` asks about `cyc_a`: `cyc_b` holds only while `cyc_a` is assumed safe, `cyc_a` then
+  // calls the sibling-file `sib_x` (summarised by `#feff`, which reaches `cyc_b`) and finally
+  // fails on `kill`. `sib_x` must not keep a `true` built on that withdrawn assumption, so
+  // `uaf_trigger` retains `u` exactly as when `first` is absent (cold).
+  let a_warm =
+    #|pub struct XBox {
+    #|  mut s : String
+    #|}
+    #|fn cyc_a(b : XBox, n : Int) -> Int {
+    #|  if n <= 0 { return 0 }
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    acc = acc + b.s.length() * (i + 3) - (acc >> 2)
+    #|    i = i + 1
+    #|  }
+    #|  let k = cyc_b(b, n - 1)
+    #|  let j = sib_x(b, n - 1)
+    #|  kill(b, n)
+    #|  acc + k + j
+    #|}
+    #|fn cyc_b(b : XBox, n : Int) -> Int {
+    #|  let mut acc = 0
+    #|  let mut i = 0
+    #|  while i < n {
+    #|    acc = acc + b.s.length() * (i + 5) - (acc >> 3)
+    #|    i = i + 1
+    #|  }
+    #|  if n <= 0 { acc + 1 } else { acc + cyc_a(b, n - 1) }
+    #|}
+    #|fn kill(b : XBox, n : Int) -> Unit {
+    #|  b.s = "killed_" + n.to_string()
+    #|}
+    #|pub fn first(b : XBox) -> Int {
+    #|  let u = b.s
+    #|  let k = cyc_a(b, 3)
+    #|  ("<" + u + ">").length() + k
+    #|}
+    #|pub fn uaf_trigger(b : XBox) -> Int {
+    #|  let u = b.s
+    #|  let k = sib_x(b, 4)
+    #|  ("<" + u + ">").length() + k
+    #|}
+  let sib =
+    #|fn sib_x(b : XBox, n : Int) -> Int {
+    #|  if n <= 0 { 0 } else { cyc_b(b, n - 1) }
+    #|}
+  let a_cold = a_warm.replace("let k = cyc_a(b, 3)", "let k = 3")
+  assert_true(a_cold.length() < a_warm.length(), "cold variant must drop `first`")
+  let fns : Array[String] = []
+  for src in [a_warm, a_cold] {
+    let prep = match cli_prepare_qbe_units("s3w1_xfile", ["a.pion", "b.pion"], [src, sib]) {
+      Ok(p) => p
+      Err(e) => {
+        assert_true(false, "prepare failed: " + e)
+        return
+      }
+    }
+    let f = j2_extract_fn(emit_qbe_unit(prep, 0, true), "export function w $pion_fn_uaf_trigger(")
+    assert_true(f.split("call $pion_rc_inc").length() - 1 == 1, "uaf_trigger must retain `u` across `sib_x`:\n" + f)
+    fns.push(f)
+  }
+  assert_eq(fns[0], fns[1])
 }
 
 ///|
