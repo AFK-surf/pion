@@ -133,6 +133,42 @@ pub fn main() -> String {
 }
 ```
 
+### E_TRAIT_METHOD_SIGNATURE
+
+A trait method or its `impl` breaks the trait's signature rules: the impl's parameter types, `mut`, labels or names differ from the trait's, a parameter has a default, or the receiver is wrong. The receiver is a plain first parameter `self` of type `Self` (in an impl, the target type), and the trait decides which methods have one: an impl names its first parameter `self` exactly when the trait does. An optional value is a later `p? : T` parameter, not `self : Option[Self]`. The fix is by hand (`check --fix` applies no edit for it): rename the impl's first parameter and its uses in the body.
+
+```pion before
+trait Take {
+  fn take(self : Self, n : Int) -> Int
+}
+
+struct S {
+  v : Int
+}
+
+impl Take for S {
+  fn take(value : S, n : Int) -> Int {
+    value.v + n
+  }
+}
+```
+
+```pion after
+trait Take {
+  fn take(self : Self, n : Int) -> Int
+}
+
+struct S {
+  v : Int
+}
+
+impl Take for S {
+  fn take(self : S, n : Int) -> Int {
+    self.v + n
+  }
+}
+```
+
 ### E_AMBIGUOUS_TRAIT_METHOD
 
 A static trait method call `T::m(...)` matches a static method `m` declared by more than one trait bound of `T` (or, for `Type::m(...)`, by more than one `impl Trait for Type`), so the callee is ambiguous. Rename one of the methods, or call it from a helper generic over a single bound.

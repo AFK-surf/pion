@@ -120,7 +120,7 @@ neg_checks() {
     { echo "FAIL: query defs lacks the trait method's labels / defaults" >&2; exit 1; }
 }
 
-# An imported trait's impl: an optional receiver, renamed labeled / optional
+# An imported trait's impl: an optional receiver (reported once), renamed labeled / optional
 # parameters, an extra method with a default (source and strict stubs).
 neg_workspace() {
   for st in 0 1; do
@@ -131,7 +131,7 @@ neg_workspace() {
 import collections, json, sys
 c = collections.Counter(d["code"] for d in json.load(sys.stdin)["diagnostics"])
 print(" ".join("%s:%d" % kv for kv in sorted(c.items())))')
-    [ "$got" = "E_TRAIT_METHOD_SIGNATURE:6" ] || { echo "FAIL: negws (strict stub $st): got '$got': $out" >&2; exit 1; }
+    [ "$got" = "E_TRAIT_METHOD_SIGNATURE:4" ] || { echo "FAIL: negws (strict stub $st): got '$got': $out" >&2; exit 1; }
   done
 }
 
@@ -189,7 +189,7 @@ for f in default_type default_hygiene world_value world_value2 io_nocap io_world
   case "$f" in
     io_chain | default_hygiene) n=2 ;;
     impl_rename) n=3 ;;
-    receiver) n=8 ;;
+    receiver) n=7 ;;
     *) n=1 ;;
   esac
   lane "neg.$f" neg_refused "$f" "$n"

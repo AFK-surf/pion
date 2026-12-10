@@ -21670,3 +21670,466 @@ test "closure parameters take no labels, `?`, defaults or `into`" {
     )
   }
 }
+
+///|
+test "trait receivers: impl-side and trait-side dot-call eligibility agree" {
+  // Concrete calls and the PIR impl lookup (`impl_method_has_recv`) and bound
+  // calls (`trait_method_has_recv`) classify every impl method of a user
+  // trait alike. The impl's own signature (`impl_fn_has_recv`, kept for the
+  // built-in `Eq`) would not: `impl T for Int`'s static `mk(n : Int)` has a
+  // first parameter of the target type.
+  let cr = check_source_files_full(
+    "recv_agree",
+    ["main.pion"],
+    [
+      "trait T {\n" +
+      "  fn r(self : Self, n : Int) -> Int\n" +
+      "  fn m(mut self : Self) -> Int\n" +
+      "  fn add(a : Self, b : Self) -> Self\n" +
+      "  fn lab(a~ : Self) -> Int\n" +
+      "  fn opt(a? : Self) -> Int\n" +
+      "  fn arr(a : Array[Self]) -> Int\n" +
+      "  fn mk(n : Int) -> Self\n" +
+      "  fn z() -> Self\n" +
+      "}\n" +
+      "struct S { v : Int }\n" +
+      "impl T for S {\n" +
+      "  fn r(self : S, n : Int) -> Int { self.v + n }\n" +
+      "  fn m(mut self) -> Int { self.v }\n" +
+      "  fn add(a : S, b : S) -> S { S::{ v: a.v + b.v } }\n" +
+      "  fn lab(a~ : S) -> Int { a.v }\n" +
+      "  fn opt(a? : S) -> Int { 0 }\n" +
+      "  fn arr(a : Array[S]) -> Int { a.length() }\n" +
+      "  fn mk(n : Int) -> S { S::{ v: n } }\n" +
+      "  fn z() -> S { S::{ v: 0 } }\n" +
+      "}\n" +
+      "impl T for Int {\n" +
+      "  fn r(self, n : Int) -> Int { self + n }\n" +
+      "  fn m(mut self : Int) -> Int { self }\n" +
+      "  fn add(x : Int, y : Int) -> Int { x + y }\n" +
+      "  fn lab(a~ : Int) -> Int { a }\n" +
+      "  fn opt(a? : Int) -> Int { 0 }\n" +
+      "  fn arr(a : Array[Int]) -> Int { a.length() }\n" +
+      "  fn mk(n : Int) -> Int { n }\n" +
+      "  fn z() -> Int { 0 }\n" +
+      "}\n" +
+      "pub fn main() -> Int { 0 }\n",
+    ],
+  )
+  assert_true(cr.diagnostics.length() == 0, check_result_to_json(cr.diagnostics))
+  let want = "r:true m:true add:true lab:true opt:false arr:false mk:false z:false"
+  let mut seen = 0
+  let own_sig_differs : Array[String] = []
+  for key in cr.tc.impls.keys() {
+    match cr.tc.impls.get(key) {
+      Some(ii) if ii.trait_name != "@builtin:Eq" =>
+        match lookup_trait(cr.tc, ii.trait_name) {
+          Some(ti) => {
+            let parts : Array[String] = []
+            for mn in ii.method_names {
+              let mi = trait_method_index(ti, mn)
+              match ii.methods.get(mn) {
+                Some(fi) => {
+                  let t_side = trait_method_has_recv(ti, mi)
+                  assert_true(impl_method_has_recv(cr.tc, ii, mn, fi) == t_side, ii.target_type + " " + mn)
+                  if impl_fn_has_recv(ii.target_type, fi) != t_side {
+                    own_sig_differs.push(ii.target_type + "::" + mn)
+                  }
+                  parts.push(mn + ":" + t_side.to_string())
+                }
+                None => ()
+              }
+            }
+            assert_true(parts.join(" ") == want, parts.join(" "))
+            seen = seen + 1
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  assert_true(seen == 2, seen.to_string())
+  assert_true(own_sig_differs.join(" ") == "Int::mk", own_sig_differs.join(" "))
+}
+
+///|
+test "trait receivers: receiver type, self-ness agreement, dyn and static dot-calls" {
+  let codes = fn(name : String, src : String) -> String {
+    let cr = check_source_files(name, ["main.pion"], [src])
+    let parts : Array[String] = []
+    for d in cr.diagnostics {
+      parts.push(d.line.to_string() + ":" + d.code)
+    }
+    parts.join(",")
+  }
+  let s = "struct S { v : Int }\n"
+  let main = "pub fn main() -> Int { 0 }\n"
+  // A receiver `self` has type `Self` (the impl's target in an impl): an
+  // `Option[Self]` one is reported in the trait and in the impl, once each.
+  assert_eq(
+    codes(
+      "recv_type",
+      "trait P { fn pick(self : Option[Self], n? : Int) -> Int }\n" + s +
+      "impl P for S { fn pick(self : Option[S], n? : Int) -> Int { 0 } }\n" + main,
+    ),
+    "1:E_TRAIT_METHOD_SIGNATURE,3:E_TRAIT_METHOD_SIGNATURE",
+  )
+  // The impl names its first parameter `self` exactly when the trait does.
+  assert_eq(
+    codes(
+      "recv_static_impl_self",
+      "trait T { fn take(value : Self, n? : Int) -> Int }\n" + s +
+      "impl T for S { fn take(self : S, n? : Int) -> Int { 0 } }\n" + main,
+    ),
+    "3:E_TRAIT_METHOD_SIGNATURE",
+  )
+  assert_eq(
+    codes(
+      "recv_self_impl_static",
+      "trait T { fn take(self : Self, n? : Int) -> Int }\n" + s +
+      "impl T for S { fn take(value : S, n? : Int) -> Int { 0 } }\n" + main,
+    ),
+    "3:E_TRAIT_METHOD_SIGNATURE",
+  )
+  // The rename carries no edit: the body's uses of the old name would dangle
+  // (or bind to a package-level name of that spelling).
+  // (A rename alone made `v.x` below read the package-level `v`: 99, not 7.)
+  let (_, rj, _) = check_one(
+    "struct S { x : Int }\nlet v : S = S::{ x: 99 }\ntrait T { fn n(self : Self) -> Int }\n" +
+    "impl T for S { fn n(v : S) -> Int { v.x } }\npub fn main() -> Int { S::{ x: 7 }.n() }\n",
+  )
+  assert_true(str_contains(rj, "rename the first parameter to `self` and its uses in the body"), rj)
+  assert_true(!str_contains(rj, "\"edits\""), rj)
+  let (_, rj2, _) = check_one(
+    "trait T { fn take(value : Self) -> Int }\nstruct S { x : Int }\n" +
+    "impl T for S { fn take(self : S) -> Int { self.x } }\npub fn main() -> Int { 0 }\n",
+  )
+  assert_true(str_contains(rj2, "rename the first parameter to `value` and its uses in the body"), rj2)
+  assert_true(!str_contains(rj2, "\"edits\""), rj2)
+  // A static method whose first parameter is of type `Self` is no receiver:
+  // `dyn` of its trait is not object-safe.
+  assert_eq(
+    codes(
+      "recv_dyn",
+      "trait T { fn take(v : Self, n? : Int) -> Int }\n" + s +
+      "impl T for S { fn take(v : S, n? : Int) -> Int { v.v } }\n" +
+      "fn f(d : dyn T) -> Int { 0 }\n" + main,
+    ),
+    "4:E_TYPE_MISMATCH",
+  )
+  // User traits have no generic impls: a target that takes type parameters
+  // (a generic struct / enum, a built-in container), bare or instantiated,
+  // is refused at the declaration, once per impl (dispatch keys on the base
+  // type, so its parameters would go unchecked).
+  let bx = "struct Box[T] { v : T }\ntrait Tr { fn n(self : Self) -> Int }\n"
+  assert_eq(
+    codes(
+      "impl_targs",
+      bx + "impl Tr for Box[Int] { fn n(self) -> Int { 1 } }\nimpl Tr for FixedArray[Int] { fn n(self) -> Int { 2 } }\n" +
+      "impl Tr for Box[Nope] { fn n(self) -> Int { 3 } }\n" + main,
+    ),
+    "3:E_TYPE_MISMATCH,4:E_TYPE_MISMATCH,5:E_TYPE_MISMATCH",
+  )
+  assert_eq(
+    codes(
+      "impl_bare_generic",
+      bx + "enum Opt2[T] { No, Yes(T) }\n" +
+      // A bare target's extra method narrowing the receiver.
+      "impl Tr for Box {\n  fn n(self) -> Int { 0 }\n  fn a(self : Box[Int]) -> Int { self.v }\n}\n" +
+      // A container's trait method narrowing it (146 through `dyn` and a bound).
+      "impl Tr for FixedArray { fn n(self : FixedArray[Int]) -> Int { 73 } }\n" +
+      "impl Tr for Opt2 { fn n(self) -> Int { 0 } }\n" +
+      "impl Tr for Map { fn n(self) -> Int { self.length() } }\n" +
+      "pub fn main() -> Int { let b : Box[String] = Box::{ v: \"s\" }\n b.a() }\n",
+    ),
+    // (the refused impl is not registered: `b.a()` finds no method)
+    "4:E_TYPE_MISMATCH,8:E_TYPE_MISMATCH,9:E_TYPE_MISMATCH,10:E_TYPE_MISMATCH,12:E_TYPE_MISMATCH",
+  )
+  // The container's element type unchecked (`self[0]`) and a static `make()`
+  // returning one instantiation: refused at the declaration too.
+  assert_eq(
+    codes(
+      "impl_bare_container",
+      "trait Tr { fn n(self : Self) -> Int\n fn make() -> Self }\n" +
+      "impl Tr for FixedArray {\n  fn n(self : Self) -> Int { self[0] }\n  fn make() -> Self { FixedArray::make(1, 7) }\n}\n" +
+      "fn wrong(b : FixedArray[String]) -> Int { b.n() }\nfn mk2[T : Tr]() -> T { T::make() }\n" + main,
+    ),
+    "3:E_TYPE_MISMATCH,7:E_TYPE_MISMATCH",
+  )
+  // Known by the declaration, before the target is resolved: a bare
+  // `ImmArray` / `Strong` / `Weak` reports this, not a missing type argument;
+  // a package's own non-generic `Strong` is an ordinary target.
+  let gen_msg = fn(name : String, src : String, want : String) {
+    let (_, j, _) = check_one(src)
+    assert_true(str_contains(j, want), name + ": " + j)
+    assert_true(!str_contains(j, "E_ARITY_MISMATCH"), name + ": " + j)
+  }
+  let tr1 = "trait Tr { fn n(self : Self) -> Int }\n"
+  gen_msg("ImmArray", tr1 + "impl Tr for ImmArray { fn n(self) -> Int { 0 } }\n" + main, "`impl Tr for ImmArray`: `ImmArray` takes type parameters")
+  gen_msg("Strong", tr1 + "impl Tr for Strong { fn n(self) -> Int { 0 } }\n" + main, "`impl Tr for Strong`: `Strong` takes type parameters")
+  gen_msg("Weak", tr1 + "impl Tr for Weak { fn n(self) -> Int { 0 } }\n" + main, "`impl Tr for Weak`: `Weak` takes type parameters")
+  // Exactly one diagnostic, bare or instantiated; type arguments on a type
+  // that takes none are an arity error, not this one.
+  let one = fn(name : String, src : String, want : String) {
+    let cr = check_source_files(name, ["main.pion"], [src])
+    let parts : Array[String] = []
+    for d in cr.diagnostics {
+      parts.push(d.code + ": " + d.message)
+    }
+    assert_eq(parts.join(" | "), want)
+  }
+  one(
+    "imm_inst",
+    tr1 + "impl Tr for ImmArray[Int] { fn n(self) -> Int { 0 } }\n" + main,
+    "E_TYPE_MISMATCH: `impl Tr for ImmArray[Int]`: `ImmArray` takes type parameters, and a user trait cannot be implemented for a generic type yet",
+  )
+  one(
+    "imm_bare",
+    tr1 + "impl Tr for ImmArray { fn n(self) -> Int { 0 } }\n" + main,
+    "E_TYPE_MISMATCH: `impl Tr for ImmArray`: `ImmArray` takes type parameters, and a user trait cannot be implemented for a generic type yet",
+  )
+  one(
+    "int_args",
+    tr1 + "impl Tr for Int[String] { fn n(self) -> Int { 0 } }\n" + main,
+    "E_ARITY_MISMATCH: `Int` takes no type arguments, found 1",
+  )
+  one(
+    "unknown_args",
+    tr1 + "impl Tr for NoSuch[Int] { fn n(self) -> Int { 0 } }\n" + main,
+    "E_TYPE_MISMATCH: unknown type `NoSuch`",
+  )
+  // A package's own type named like a built-in generic (`Map`, `Option`, ...)
+  // is declared without error but never shadows it: `Map` in a type position,
+  // an impl target included, is the built-in `Map` (only `Strong` / `Weak`
+  // are shadowable).
+  one(
+    "user_map",
+    tr1 + "struct Map { v : Int }\nimpl Tr for Map { fn n(self) -> Int { 0 } }\n" + main,
+    "E_DUP_DEF: `Map` is a built-in type name and cannot name a user struct: in a type position `Map` always means the built-in one",
+  )
+  one(
+    "user_option",
+    "enum Option { A }\n" + main,
+    "E_DUP_DEF: `Option` is a built-in type name and cannot name a user enum: in a type position `Option` always means the built-in one",
+  )
+  // (A literal `Map::{ v: 4 }` reached the user type and the impl dispatched
+  // on it, while `Map` in a type position is the built-in: now refused where
+  // the type is declared.)
+  one(
+    "user_map_literal",
+    "trait X { fn tag(self : Self) -> Int }\nstruct Map { v : Int }\nimpl X for Map { fn tag(self) -> Int { 19 } }\n" +
+    "pub fn main() -> Int { 0 }\n",
+    "E_DUP_DEF: `Map` is a built-in type name and cannot name a user struct: in a type position `Map` always means the built-in one",
+  )
+  // A refused impl is not registered: the diagnostics do not depend on its
+  // order against a valid impl of the same trait and base type.
+  let ord = fn(first : String, second : String) -> String {
+    let cr = check_source_files(
+      "impl_order",
+      ["main.pion"],
+      [
+        "trait Tr { fn n(self : Self) -> Int }\n" + first + second +
+        "fn g[T : Tr](x : T) -> Int { x.n() }\nfn d(x : dyn Tr) -> Int { x.n() }\npub fn main() -> Int { 5.n() + g(5) + d(5) }\n",
+      ],
+    )
+    let parts : Array[String] = []
+    for d in cr.diagnostics {
+      parts.push(d.code + ": " + d.message)
+    }
+    parts.join(" | ")
+  }
+  let good = "impl Tr for Int { fn n(self) -> Int { self } }\n"
+  let bad = "impl Tr for Int[String] { fn n(self) -> Int { 0 } }\n"
+  assert_eq(ord(good, bad), "E_ARITY_MISMATCH: `Int` takes no type arguments, found 1")
+  assert_eq(ord(bad, good), ord(good, bad))
+  // Its methods serve no call: the dot call, the bound and `dyn` report the
+  // missing method / impl, nothing about its signature.
+  assert_eq(
+    codes(
+      "impl_refused_calls",
+      bx + "impl Tr for Box { fn n(self) -> Int { 0 } }\nfn g[T : Tr](x : T) -> Int { x.n() }\nfn d(x : dyn Tr) -> Int { x.n() }\n" +
+      "pub fn main() -> Int { let b : Box[Int] = Box::{ v: 1 }\n b.n() + g(b) + d(b) }\n",
+    ),
+    "3:E_TYPE_MISMATCH,7:E_TYPE_MISMATCH,7:E_TRAIT_NOT_IMPLEMENTED,7:E_TRAIT_NOT_IMPLEMENTED",
+  )
+  // A missing impl for a generic type does not suggest declaring one.
+  let (_, nj, _) = check_one(
+    bx + "fn g[T : Tr](x : T) -> Int { x.n() }\nfn d(x : dyn Tr) -> Int { x.n() }\n" +
+    "pub fn main() -> Int { let b : Box[String] = Box::{ v: \"s\" }\n g(b) + d(b) }\n",
+  )
+  assert_true(!str_contains(nj, "add `impl"), nj)
+  assert_true(!str_contains(nj, "\"edits\""), nj)
+  assert_true(
+    str_contains(nj, "a user trait cannot be implemented for a generic type like `Box[String]` yet: wrap the value in a struct without type parameters and implement `Tr` for that"),
+    nj,
+  )
+  let (_, pj, _) = check_one(
+    "trait Tr { fn n(self : Self) -> Int }\nstruct P { v : Int }\nfn g[T : Tr](x : T) -> Int { x.n() }\nfn d(x : dyn Tr) -> Int { x.n() }\n" +
+    "pub fn main() -> Int { g(P::{ v: 1 }) + d(P::{ v: 1 }) }\n",
+  )
+  assert_true(str_contains(pj, "add `impl Tr for P { ... }`"), pj)
+  // Same through a generic `Eq` comparison propagating a user trait bound.
+  let eqsrc = fn(arg_ty : String) -> String {
+    "trait Mark { fn ok(self : Self) -> Bool }\nstruct Box[T] { v : T }\n" +
+    "impl[T : Mark] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { true } }\n" +
+    "fn wrap[T](k : Box[T]) -> Bool { k == k }\nfn f(x : " + arg_ty + ") -> Bool { wrap(Box::{ v: x }) }\npub fn main() -> Int { 0 }\n"
+  }
+  let (_, ej1, _) = check_one(eqsrc("FixedArray[Int]"))
+  assert_true(
+    str_contains(ej1, "a user trait cannot be implemented for a generic type like `FixedArray[Int]` yet"),
+    ej1,
+  )
+  assert_true(!str_contains(ej1, "add `impl"), ej1)
+  let (_, ej2, _) = check_one(eqsrc("Int"))
+  assert_true(str_contains(ej2, "add `impl Mark for Int { ... }`"), ej2)
+  // An imported generic type, directly or through an alias: one diagnostic
+  // too (caught on the resolved type, no arity error first).
+  let lib_cr = check_source_files_with_imports(
+    "lib",
+    ["lib.pion"],
+    ["pub struct Box[T] { v : T }\npub trait Tr { fn n(self : Self) -> Int }\n"],
+    [],
+    true,
+  )
+  assert_true(lib_cr.diagnostics.length() == 0, check_result_to_json(lib_cr.diagnostics))
+  let xp = check_source_files_with_imports(
+    "app",
+    ["app.pion"],
+    [
+      "import \"lib\"\nimport \"lib\" as l2\nimpl lib::Tr for lib::Box { fn n(self) -> Int { 0 } }\n" +
+      "impl lib::Tr for l2::Box { fn n(self) -> Int { 0 } }\npub fn main() -> Int { 0 }\n",
+    ],
+    [imported_pkg_new("lib", lib_cr.tc)],
+    true,
+  )
+  let xparts : Array[String] = []
+  for d in xp.diagnostics {
+    xparts.push(d.line.to_string() + ":" + d.code)
+  }
+  assert_eq(xparts.join(","), "3:E_TYPE_MISMATCH,4:E_TYPE_MISMATCH")
+  one(
+    "plain_args",
+    tr1 + "struct P { v : Int }\nimpl Tr for P[Int] { fn n(self) -> Int { 0 } }\n" + main,
+    "E_ARITY_MISMATCH: `P` takes no type arguments, found 1",
+  )
+  assert_eq(
+    codes(
+      "impl_user_strong",
+      tr1 + "struct Strong { v : Int }\nimpl Tr for Strong { fn n(self) -> Int { self.v } }\n" +
+      "pub fn main() -> Int { Strong::{ v: 1 }.n() }\n",
+    ),
+    "",
+  )
+  // The built-in `impl Eq` of a generic type keeps its own rules.
+  assert_eq(
+    codes(
+      "impl_eq_generic",
+      "struct Box[T] { v : T }\nimpl[T : Eq] Eq for Box[T] { fn equal(a : Box[T], b : Box[T]) -> Bool { a.v == b.v } }\n" +
+      "pub fn main() -> Int { let a : Box[Int] = Box::{ v: 1 }\n if a == a { 1 } else { 0 } }\n",
+    ),
+    "",
+  )
+  // A non-generic target's receiver is exactly that type.
+  assert_eq(
+    codes(
+      "impl_plain_target",
+      "trait Tr { fn n(self : Self) -> Int }\nstruct P { v : Int }\n" +
+      "impl Tr for P { fn n(self : P) -> Int { self.v } }\nimpl Tr for Bytes { fn n(self) -> Int { self.length() } }\n" +
+      "impl Tr for String { fn n(self : Self) -> Int { self.length() } }\n" +
+      "pub fn main() -> Int { P::{ v: 1 }.n() + Bytes::new(2).n() + \"ab\".n() }\n",
+    ),
+    "",
+  )
+  // One diagnostic per receiver mistake.
+  assert_eq(
+    codes("recv_opt_static", "trait C { fn mk(self? : Int) -> Self }\n" + main),
+    "1:E_TRAIT_METHOD_SIGNATURE",
+  )
+  assert_eq(
+    codes(
+      "recv_impl_opt",
+      "trait T { fn pick(self : Self) -> Int }\n" + s + "impl T for S { fn pick(self? : S) -> Int { 0 } }\n" + main,
+    ),
+    "3:E_TRAIT_METHOD_SIGNATURE",
+  )
+  let (_, dj, _) = check_one("trait D { fn m(self : Self = None) -> Int }\npub fn main() -> Int { 0 }\n")
+  assert_true(str_contains(dj, "remove the default: the receiver takes none"), dj)
+  assert_true(!str_contains(dj, "self? :"), dj)
+  // Dot-call eligibility follows the trait: a static method whose first
+  // parameter is of the impl's target type (but not `Self`) is called by
+  // path only, by a concrete receiver as by a bound one.
+  let st =
+    "trait G { fn mk(n : Int) -> Self }\nimpl G for Int { fn mk(n : Int) -> Int { n * 10 } }\n" +
+    "trait FromArg { fn parse_arg(s : String) -> Option[Self] }\n" +
+    "impl FromArg for String { fn parse_arg(s : String) -> Option[String] { Some(s) } }\n" +
+    "trait Acc { fn weight(x : Int64) -> Self }\nimpl Acc for Int64 { fn weight(x : Int64) -> Int64 { x } }\n"
+  assert_eq(
+    codes(
+      "recv_static_dot",
+      st + "fn g[T : G](t : T) -> Int { let _ = t.mk(); 0 }\n" +
+      "pub fn main() -> Int { let a = 5.mk()\n let b = \"x\".parse_arg()\n let c = 3L.weight()\n 0 }\n",
+    ),
+    "7:E_TYPE_MISMATCH,8:E_TYPE_MISMATCH,9:E_TYPE_MISMATCH,10:E_TYPE_MISMATCH",
+  )
+  assert_eq(
+    codes(
+      "recv_static_path",
+      st + "pub fn main() -> Int { let a = Int::mk(5)\n let b = String::parse_arg(\"x\")\n let c = Int64::weight(3L)\n a }\n",
+    ),
+    "",
+  )
+  let (_, mj, _) = check_one(st + "pub fn main() -> Int { 5.mk() }\n")
+  assert_true(str_contains(mj, "`G::mk` is a static method"), mj)
+  assert_true(str_contains(mj, "`Int::mk(5)`"), mj)
+  // The fix-it names the path call and carries no edit: whether `Int::mk`
+  // resolves back to this method is not known here (an enum variant of that
+  // name wins: `x.Make()` would become the constructor `E::Make(x)`).
+  let no_edit = fn(src : String, want : String) {
+    let (_, j, _) = check_one(src)
+    assert_true(str_contains(j, want), j)
+    assert_true(!str_contains(j, "\"edits\""), j)
+  }
+  no_edit(st + "pub fn main() -> Int { let k = 2\n k.mk() + k.mk () }\n", "`Int::mk(k)`")
+  no_edit(st + "pub fn main() -> Int { let k = 2\n (k + 1).mk() }\n", "`Int::mk(<value>)`")
+  no_edit(st + "pub fn main() -> Int { 0x5.mk() }\n", "`Int::mk(0x5)`")
+  // No path example where it would name something else: an enum variant of
+  // that name, or a type parameter of the type's name in scope.
+  no_edit(
+    "enum E { A, Make(E) }\ntrait T { fn Make(a : E) -> E }\nimpl T for E { fn Make(a : E) -> E { E::A } }\n" +
+    "pub fn main() -> Int { let x = E::A\n let _ = x.Make()\n 0 }\n",
+    "a static method is called by path, but `E::Make` here names the enum variant `Make`",
+  )
+  let (_, ej, _) = check_one(
+    "enum E { A, Make(E) }\ntrait T { fn Make(a : E) -> E }\nimpl T for E { fn Make(a : E) -> E { E::A } }\n" +
+    "pub fn main() -> Int { let x = E::A\n let _ = x.Make()\n 0 }\n",
+  )
+  assert_true(!str_contains(ej, "E::Make(x)"), ej)
+  no_edit(
+    "struct S { v : Int }\ntrait K { fn mk(s : S) -> Self }\nimpl K for S { fn mk(s : S) -> S { s } }\n" +
+    "fn make_s() -> S { S::{ v: 1 } }\nfn g[S](t : S) -> Int { let c = make_s()\n let _ = c.mk()\n 0 }\n" +
+    "pub fn main() -> Int { 0 }\n",
+    "a static method is called by path, but `S::mk` here names a member of the type parameter `S`",
+  )
+  // Edges of a static method with a first parameter of type `Self`: a
+  // labeled one is dot-callable (the receiver binds `a`, a path call names
+  // it); an optional one or an `Array[Self]` one is not, on either path.
+  let z =
+    "trait Z {\n  fn lab(a~ : Self, b : Int) -> Int\n  fn opt(a? : Self) -> Int\n  fn arr(a : Array[Self]) -> Int\n}\n" + s +
+    "impl Z for S {\n  fn lab(a~ : S, b : Int) -> Int { a.v + b }\n  fn opt(a? : S) -> Int { 0 }\n  fn arr(a : Array[S]) -> Int { a.length() }\n}\n"
+  assert_eq(
+    codes(
+      "recv_edges_ok",
+      z + "fn g[T : Z](x : T) -> Int { x.lab(1) + T::lab(a=x, 2) + T::opt(a=x) + T::arr([x]) }\n" +
+      "pub fn main() -> Int { let s = S::{ v: 1 }\n s.lab(1) + S::lab(a=s, 2) + S::opt() + S::arr([s]) + g(s) }\n",
+    ),
+    "",
+  )
+  assert_eq(
+    codes(
+      "recv_edges_bad",
+      z + "fn g[T : Z](x : T) -> Int { x.opt() + x.arr() }\n" +
+      "pub fn main() -> Int { let s = S::{ v: 1 }\n s.opt() + s.arr() }\n",
+    ),
+    "12:E_TYPE_MISMATCH,12:E_TYPE_MISMATCH,14:E_TYPE_MISMATCH,14:E_TYPE_MISMATCH",
+  )
+}

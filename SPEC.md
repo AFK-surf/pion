@@ -542,10 +542,22 @@ bench "bench name" {
   A positional parameter may be renamed.
   No method of an `impl Trait for T` block takes a default, a method the trait does not declare included (`E_TRAIT_METHOD_SIGNATURE`).
   The receiver `self` of a trait method and of its impl is a plain parameter: `self~` / `self?`, typed or not, is `E_TRAIT_METHOD_SIGNATURE`.
+  A user `struct` or `enum` cannot be named `Array`, `FixedArray`, `ImmArray`, `Option`, `Result`, `Map`, `Channel` or `Mutex` (`E_DUP_DEF` where it is declared): in a type position these names always mean the built-in type;
+  `Strong` and `Weak` stay shadowable (a package's own declaration of that name wins).
+  The target of an `impl Trait for T` of a user trait is a type without type parameters (a struct, an enum, `Int`, `String`, `Bytes`, ...): user traits have no generic impls yet, so a generic struct or enum or a built-in container (`Array`, `FixedArray`, `Map`, `Option`, `Result`, ...) is `E_TYPE_MISMATCH` as a target, bare (`impl Tr for Box`) or instantiated (`impl Tr for Box[Int]`).
+  Its type is `Self` (in an impl `self`, `self : Self` or the impl's target type itself, in every method of the block): any other type (`self : Option[Self]`) is `E_TRAIT_METHOD_SIGNATURE`, and an optional value is a later parameter `p? : T`.
+  The trait decides which methods have a receiver: an impl method names its first parameter `self` exactly when the trait method does (`E_TRAIT_METHOD_SIGNATURE`;
+  no edit, since renaming the parameter alone could leave or rebind the body's uses of the old name), so `Type::m(...)`, `T::m(...)` and `x.m(...)` classify every impl's method alike.
   `into` is not allowed on trait method parameters (`E_TRAIT_METHOD_SIGNATURE`).
   As for functions this costs nothing at run time: every call site passes every argument (Native, Wasm32 and `pionc extract-lean` alike).
 - **Static trait methods**: a trait method whose first parameter is not `self` (`fn parse_arg(s : String) -> Option[Self]`, `fn zero() -> Self`, `fn add(a : Self, b : Self) -> Self`) is called by path (`T::m(...)` / `Type::m(...)`);
-  one whose first parameter is of type `Self` (`add`) can also still be called on a value (`x.add(y)`), the others (`parse_arg`, `zero`) cannot:
+  one whose first parameter is of type `Self` (`add`) can also still be called on a value (`x.add(y)`), the others (`parse_arg`, `zero`) cannot.
+  This is decided by the trait's declaration alone, for a concrete receiver (`5.m()`) and a type parameter's bound alike, whatever the impl's parameter types:
+  a static method of `trait G { fn mk(n : Int) -> Self }` is called by path even on an `Int`, by `impl G for Int`.
+  The first parameter has exactly the type `Self`: a labeled one (`fn lab(a~ : Self, b : Int)`) takes the receiver as `a` (`x.lab(1)`, by path `T::lab(a=x, 1)`), while `a? : Self`, `Array[Self]` and `Option[Self]` are called by path only.
+  Calling a static method on a value is `E_TYPE_MISMATCH` ("unknown method `mk` on type `Int`: `G::mk` is a static method"), whose fix-it names the path call (`Int::mk(5)`, `Int::mk(<value>)` for a receiver it cannot quote).
+  It carries no edit: whether `Int::mk` resolves back to this method is not checked (an enum variant of that name wins).
+  An inherent method (`fn Type::m`, no trait) keeps its own rule: it can be called on a value when its first parameter is `self` or of type `Type`.
   - `T::m(args)` where `T` is a type parameter in scope resolves `m` among the trait bounds of `T` (`T : A + B`, local, imported `pkg::Trait` or a `pub use` re-export), with `Self` replaced by `T` in the parameter and return types;
     the arguments resolve against the trait's declaration (trait method parameters above), and the return type participates in inference like any call (`let v : Option[Int] = parse_as("42")` instantiates `parse_as[T : FromArg]` with `T = Int`). Two bounds declaring `m` is `E_AMBIGUOUS_TRAIT_METHOD`;
     no bound declaring it is `E_TYPE_MISMATCH`;
@@ -559,7 +571,7 @@ bench "bench name" {
   - `mut_global`: a mutable top-level `let` reached through `T::m` (per instantiation) or `Type::m` (including an impl declared by an imported package for a built-in or foreign type) is `E_NOT_SEND` across `spawn`, like a method call.
     When the `spawn` is inside the generic fn itself (`fn f[T : Mk](...) { ... spawn(s, fn() { T::mk() }) }`, also through generic helpers and generic forwarding, across packages via `.pionstub` `sp_dep:` marks), the obligation is checked at every concrete instantiation: `f(w, 1)` is `E_NOT_SEND` ("across a thread boundary in `f` ..., instantiated here") when `impl Mk for Int` reaches a mutable global.
     The same holds for every thread-crossing boundary inside the generic fn (`spawn`, `Channel::send`, `Mutex::new` / `set` / `unlock`) and for values reaching it through locals: a closure calling `T::m` bound to a local (`let f = fn() { T::mk() }; spawn(s, f)`), reassigned to one, pushed into a local container, moved (`(move f)()`) or called from another local closure (`let g = fn() { f() }`).
-  - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method is not object-safe (`E_TYPE_MISMATCH`).
+  - A trait method is never a first-class function value by path: a static `T::m` / `Type::m` without a call is `E_TYPE_MISMATCH` (wrap it in a closure `fn(x) { T::m(x) }`), one taking `self` is `E_TYPE_MISMATCH` (call it on a value: `value.m(...)`). Because `dyn Trait` requires `self : Self` first in every method, a trait with a static method (one whose first parameter is of type `Self` included) is not object-safe (`E_TYPE_MISMATCH`).
 - **Derives (`#derive(Json)`, `#derive(Show)`)**: a `struct` or `enum` (generic or not) marked `#derive(Json)` gets an encoder and a decoder, `#derive(Show)` a debug renderer.
   They are ordinary declarations synthesized in front of type checking (after import aliases and `pub use` references are resolved, before any declaration is registered), then checked, monomorphized and compiled — native and Wasm32 — exactly like hand-written ones;
   nothing in PIR, QBE, LLBC or the runtime knows about them, and a package with no `#derive(Json|Show)` is compiled exactly as before.
@@ -596,7 +608,7 @@ bench "bench name" {
     `pionc fmt`, `lint`, `query defs` / `analyze`, `doc` and stubs see the declarations as written (`SourceFile.user_decls` hides the expansion, which is idempotent when `check --server` re-checks a file). Generated functions are never `#verify` (calling one from `#verify` code is `E_VERIFY_UNVERIFIED_CALLEE`) and `extract-lean` does not emit them.
 - **Trait objects (`dyn Trait`)**: `dyn Trait` / `dyn pkg::Trait` is a type usable anywhere a type is (parameters, returns, locals, struct fields, `Array[dyn T]`, `Option[dyn T]`). A value of any type with an `impl Trait for Type` (structs, enums, `Int`, `String`, ...) converts to `dyn Trait` implicitly where that type is expected (`let d : dyn Describe = Dog::{ ... }`, arguments, returns, array literal elements, `push`, `Some(...)`) or explicitly with `expr as dyn Trait`;
   a type without the impl is `E_TRAIT_NOT_IMPLEMENTED` (with an `impl` skeleton edit). Method calls on a `dyn Trait` value dispatch dynamically and are type-checked against the trait's signatures.
-  - **Object safety**: every method of the trait must take `self : Self` as its first parameter, must not mention `Self` in any other parameter and must not return `Self`;
+  - **Object safety**: every method of the trait must take the receiver `self : Self` as its first parameter (a static `fn take(v : Self)` has none), must not mention `Self` in any other parameter and must not return `Self`;
     otherwise `dyn Trait` is `E_TYPE_MISMATCH` ("trait `T` is not object-safe ..."). An unknown trait name is `E_UNKNOWN_TRAIT`;
     a private trait of an imported package is `E_PRIVATE_SYMBOL`.
   - `dyn Trait` is `!Send` (it may hide a non-`Send` value): capturing one in `spawn` or sending it over a `Channel` is `E_NOT_SEND`. `==`/`!=` are not defined on it.
@@ -3841,7 +3853,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     When `to` names the file `from` names (the same path, a name the filesystem takes as the same, or another hard link of it), the result is the platform's and is not to be relied on (a case-only rename is `rename`'s job).
     Measured: the same path is `AlreadyExists` on Linux and succeeds with nothing changed on macOS and Windows;
     another hard link is `AlreadyExists` on Linux and macOS, while Windows succeeds, removing the name `from` and leaving the file under `to`;
-    a case variant on a case-insensitive macOS volume succeeds and renames the entry to it (Windows not yet measured).
+    a case variant on a case-insensitive volume succeeds and renames the entry to it (measured on macOS and on Windows NTFS).
     In none of these is another file replaced.
     `ENOSYS` / `ENOTSUP` / `EINVAL` from a kernel or filesystem that cannot do it are `Unsupported`, as for `rename_exchange` (on POSIX `EINVAL` also covers a directory into its own subtree;
     on Windows that case is a failure with the system's code, as above);

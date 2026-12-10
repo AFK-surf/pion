@@ -268,7 +268,6 @@ Pointers from `fixed_array_data_ptr(a)`, `n` counts `Float`s (`n < 0` panics); e
 ### E_PROFILE_RT_MISSING | - | §5.9 | `libpionrt_prof.a` not found; reinstall
 ### E_TEMP_DATA_PTR | - | §4.2 | Temporary passed to `*_data_ptr`; bind it to a local
 ### E_TRAIT_METHOD_MISSING | - | §3.2 | `impl` lacks a trait method
-### E_TRAIT_METHOD_SIGNATURE | - | §3.4 | `impl` method differs from the trait (types, `mut`, labels, names), or a trait or trait impl method parameter has a default or a `self~` / `self?` receiver
 ### E_UNKNOWN_TRAIT | - | §3.2 | Unknown or unimported trait
 ### E_UNKNOWN_VARIANT | - | §3.2 | Enum has no such variant
 ### E_USE_AFTER_MOVE | moved | §1 | Value used after `move`; copy it first
