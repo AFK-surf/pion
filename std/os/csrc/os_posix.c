@@ -741,16 +741,11 @@ int32_t pion_os_utc_offset(int64_t secs, int32_t *off_out, char *err_buf, int32_
     return 0;
 }
 
-/* Test hooks (not part of the Pion API). `_self`: deliver `sig` to this
- * process. `_group`: to the caller's whole process group, the way a
- * terminal's Ctrl+C reaches a foreground job (only for a process that
- * `std/proc` put in its own group). */
+/* Test hook (not part of the Pion API): deliver `sig` to this process. (A
+ * signal to the caller's whole process group lives in the std/os e2e app,
+ * csrc/group_posix.c, behind a private-group check.) */
 int32_t pion_os_test_signal_self(int32_t sig) {
     return kill(getpid(), sig) == 0 ? 0 : -1;
-}
-
-int32_t pion_os_test_signal_group(int32_t sig) {
-    return kill(0, sig) == 0 ? 0 : -1;
 }
 
 /* Test hook for the Windows fixed-zone path; POSIX zones come from `TZ`. */

@@ -18,8 +18,15 @@ if [ -z "$PIONC" ] || [ ! -x "$PIONC" ]; then
 fi
 
 case "${PION_PROC_E2E_STRESS:-200}" in
-  '' | *[!0-9]* | 0) echo "PION_PROC_E2E_STRESS must be a positive integer, got '${PION_PROC_E2E_STRESS:-}'" >&2; exit 1 ;;
+  '' | *[!0-9]*) echo "PION_PROC_E2E_STRESS must be a positive integer, got '${PION_PROC_E2E_STRESS:-}'" >&2; exit 1 ;;
 esac
+# Decimal, without leading zeros (the app echoes the count it parsed).
+GROUPS_N=$(printf '%s' "${PION_PROC_E2E_STRESS:-200}" | sed 's/^0*//')
+if [ -z "$GROUPS_N" ]; then
+  echo "PION_PROC_E2E_STRESS must be a positive integer, got '${PION_PROC_E2E_STRESS:-}'" >&2
+  exit 1
+fi
+export PION_PROC_E2E_STRESS="$GROUPS_N"
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 CC_BIN="${CC:-cc}"
@@ -42,7 +49,11 @@ if [ "$APP_OUT" != "std_proc_app_e2e ok" ] || [ -s "$TMP_DIR/app_stderr.txt" ]; 
   cat "$TMP_DIR/app_stderr.txt" >&2
   exit 1
 fi
-echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group, ${PION_PROC_E2E_STRESS:-200} child_spawn groups, pid_*, look_path) in $(( $(date +%s) - APP_START ))s"
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) GROUPS_DONE="" ;;
+  *) GROUPS_DONE=" $GROUPS_N child_spawn groups + setpgid failure," ;;
+esac
+echo "[PASS] std/proc app e2e (exec_replace, spawn_detached, Stdio redirection, new_process_group,$GROUPS_DONE pid_*, look_path) in $(( $(date +%s) - APP_START ))s"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)

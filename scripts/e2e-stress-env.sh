@@ -1,9 +1,11 @@
 # Stress loops of the timing-dependent std e2e suites (sourced, not run).
 #
-# The rule: every std/<pkg>/e2e/run_e2e.sh runs each case once by default. A
-# stress loop (the same timing-dependent cases repeated N times: signals,
-# PTY / ConPTY sessions, console control events, termination handlers) runs
-# only when its knob is set explicitly:
+# The rule: stress loops are off by default. A stress loop (the same
+# timing-dependent cases repeated N times: signals, PTY / ConPTY sessions,
+# console control events, termination handlers, process-group creation) runs
+# only when its knob is set explicitly; without it every case runs once, and
+# std/proc's 200-child process-group invariant is a regular regression case
+# (< 1 s), not a stress loop:
 #
 #   PION_OS_E2E_STRESS=<rounds>        std/os: signals to the own process
 #                                      group, install / reset orders, PTY

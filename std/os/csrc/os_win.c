@@ -842,21 +842,15 @@ int32_t pion_os_test_utc_offset_fixed(int64_t secs, int32_t bias_minutes, int32_
     return utc_offset_in(NULL, &tz, secs, off_out, err_buf, err_cap);
 }
 
-/* Test hooks (not part of the Pion API). `_self`: run the registered handler
- * routine as Windows would for Ctrl+Break (whatever `sig` is). `_group`: raise a real Ctrl+Break
- * in every process attached to the caller's console, the way a console's
- * Ctrl+C reaches a foreground job (only for a process owning a private
- * console, e.g. one `std/proc` spawned with CREATE_NO_WINDOW). */
+/* Test hook (not part of the Pion API): run the registered handler routine
+ * as Windows would for Ctrl+Break (whatever `sig` is). (A real Ctrl+Break to
+ * the caller's console lives in the std/os e2e app, csrc/group_win.c,
+ * behind a private-console check.) */
 int32_t pion_os_test_signal_self(int32_t sig) {
     (void)sig;
     if (!g_term_ev && !g_notify_ev) return -1;
     on_console_ctrl(CTRL_BREAK_EVENT);
     return 0;
-}
-
-int32_t pion_os_test_signal_group(int32_t sig) {
-    (void)sig;
-    return GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) ? 0 : -1;
 }
 
 /* Test hook: `on != 0` points CRT fd 1 at an anonymous pipe whose read end

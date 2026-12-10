@@ -772,7 +772,7 @@ void *pion_proc_spawn_inherit(
 
     PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
     if (!p) {
-        (void)kill(pid, SIGKILL);
+        (void)kill(new_group ? -pid : pid, SIGKILL); /* the child's whole new group */
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         set_err(err_buf, err_cap, "out of memory");
@@ -790,7 +790,7 @@ void *pion_proc_spawn_inherit(
 
     void *handle = slot_register(p);
     if (!handle) {
-        (void)kill(pid, SIGKILL);
+        (void)kill(new_group ? -pid : pid, SIGKILL); /* the child's whole new group */
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         pthread_mutex_destroy(&p->mu);
