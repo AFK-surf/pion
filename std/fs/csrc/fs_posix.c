@@ -1540,7 +1540,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             int e = errno;
             free(target);
             if (rc != 0) {
-                set_entry_err(err_buf, err_cap, "symlink failed", name, e);
+                set_entry_err(err_buf, err_cap, "symlink failed", dname, e);
                 return -1;
             }
             return 0;
@@ -1571,7 +1571,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             }
             int created = mkdirat(dfd, dname, 0700) == 0;
             if (!created && errno != EEXIST) {
-                set_entry_err(err_buf, err_cap, "mkdir failed", name, errno);
+                set_entry_err(err_buf, err_cap, "mkdir failed", dname, errno);
                 close(cfd);
                 return -1;
             }
@@ -1580,7 +1580,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
                 int e = errno;
                 /* Something else (a file, or a link we refuse to follow) is
                  * in the way: not a directory. */
-                set_entry_err(err_buf, err_cap, "destination is not a directory", name, e);
+                set_entry_err(err_buf, err_cap, "destination is not a directory", dname, e);
                 if (e == ELOOP) pion_ioerr_tag(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, e);
                 close(cfd);
                 return -1;
@@ -1607,7 +1607,7 @@ static int copy_entry(int sfd, const char *name, int dfd, const char *dname, int
             }
             int rc = copy_dir_contents(cfd, dcfd, depth + 1, cx, err_buf, err_cap);
             if (rc == 0 && created && fchmod(dcfd, cst.st_mode & 07777) != 0) {
-                set_entry_err(err_buf, err_cap, "fchmod failed", name, errno);
+                set_entry_err(err_buf, err_cap, "fchmod failed", dname, errno);
                 rc = -1;
             }
             close(dcfd);

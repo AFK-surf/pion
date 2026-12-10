@@ -178,6 +178,7 @@ static char *wide_to_utf8(const WCHAR *w) {
  * `force`) or when already `\\?\`-prefixed, else the absolute
  * `\\?\C:\...` / `\\?\UNC\...`. */
 static WCHAR *long_path_ex(WCHAR *w, int force) {
+    if (!w) return NULL; /* a failed allocation passed straight in */
     size_t n = wcslen(w);
     if ((n < 248 && !force) || wcsncmp(w, L"\\\\?\\", 4) == 0) return w;
     DWORD need = GetFullPathNameW(w, 0, NULL, NULL);
@@ -1208,12 +1209,12 @@ static int wpath_real_dir(const WCHAR *wp) {
 /* FileRenameInfoEx on the opened entry (POSIX semantics, read-only target
  * replaced), else `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`; both without
  * copying: an existing file `to` is replaced atomically, another volume is
- * ERROR_NOT_SAME_DEVICE (CrossesDevices), never a silent copy. Windows never
- * replaces an existing directory; failures are reported as POSIX `rename`
- * would: a file onto a directory IsADirectory, a directory onto a file
- * NotADirectory, onto a non-empty directory DirectoryNotEmpty, onto an empty
- * one AlreadyExists (POSIX would replace it), into its own subtree
- * InvalidInput. */
+ * ERROR_NOT_SAME_DEVICE (CrossesDevices), never a silent copy. A directory
+ * replaces an empty directory through FileRenameInfoEx (as POSIX); only the
+ * MoveFileExW fallback refuses that (AlreadyExists). Failures are reported
+ * as POSIX `rename` would: a file onto a directory IsADirectory, a directory
+ * onto a file NotADirectory (checked first), onto a non-empty directory
+ * DirectoryNotEmpty, into its own subtree InvalidInput. */
 static int rename_handle(HANDLE h, const WCHAR *wto, DWORD *err);
 
 int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32_t tlen,
@@ -1911,7 +1912,7 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
 
 /* Creates the symlink `wd` with the target of the link open at `h`; a
  * directory link when the source link is one. */
-static int wcopy_symlink(HANDLE h, const WCHAR *wd, DWORD attrs, char *err_buf, int32_t err_cap) {
+static int wcopy_symlink(HANDLE h, const WCHAR *ws, const WCHAR *wd, DWORD attrs, char *err_buf, int32_t err_cap) {
     BYTE *buf = (BYTE *)malloc(FS_REPARSE_MAX);
     if (!buf) {
         set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
@@ -1921,7 +1922,7 @@ static int wcopy_symlink(HANDLE h, const WCHAR *wd, DWORD attrs, char *err_buf, 
     char *t8 = NULL;
     if (!read_reparse(h, buf, &got, &e) || !(t8 = reparse_target(buf, got, &e))) {
         free(buf);
-        set_win_err_at(err_buf, err_cap, "read link failed", wd, e);
+        set_win_err_at(err_buf, err_cap, "read link failed", ws, e);
         return -1;
     }
     free(buf);
@@ -1952,7 +1953,7 @@ static int wcopy_symlink(HANDLE h, const WCHAR *wd, DWORD attrs, char *err_buf, 
 
 /* Recreates the junction open at `h` as a new junction `wd`: an empty
  * directory given the same reparse data (no privilege needed). */
-static int wcopy_junction(HANDLE h, const WCHAR *wd, char *err_buf, int32_t err_cap) {
+static int wcopy_junction(HANDLE h, const WCHAR *ws, const WCHAR *wd, char *err_buf, int32_t err_cap) {
     BYTE *buf = (BYTE *)malloc(FS_REPARSE_MAX);
     if (!buf) {
         set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, "out of memory");
@@ -1961,7 +1962,7 @@ static int wcopy_junction(HANDLE h, const WCHAR *wd, char *err_buf, int32_t err_
     DWORD got = 0, e = 0;
     if (!read_reparse(h, buf, &got, &e)) {
         free(buf);
-        set_win_err_at(err_buf, err_cap, "read junction failed", wd, e);
+        set_win_err_at(err_buf, err_cap, "read junction failed", ws, e);
         return -1;
     }
     if (!CreateDirectoryW(wd, NULL)) {
@@ -2140,9 +2141,9 @@ static int wcopy_entry(const WCHAR *ws, const WCHAR *wd, int depth, WCopyCtx *cx
     int rc;
     DWORD a = ti.FileAttributes;
     if ((a & FILE_ATTRIBUTE_REPARSE_POINT) && ti.ReparseTag == IO_REPARSE_TAG_SYMLINK) {
-        rc = wcopy_symlink(h, wd, a, err_buf, err_cap);
+        rc = wcopy_symlink(h, ws, wd, a, err_buf, err_cap);
     } else if ((a & FILE_ATTRIBUTE_REPARSE_POINT) && ti.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
-        rc = wcopy_junction(h, wd, err_buf, err_cap);
+        rc = wcopy_junction(h, ws, wd, err_buf, err_cap);
     } else if (a & FILE_ATTRIBUTE_DIRECTORY) {
         rc = wcopy_dir(h, ws, wd, a, depth, cx, err_buf, err_cap);
     } else if (GetFileType(h) != FILE_TYPE_DISK || (a & FILE_ATTRIBUTE_DEVICE)) {
