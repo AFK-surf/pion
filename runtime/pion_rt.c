@@ -3335,7 +3335,7 @@ PION_MINSIZE void *pion_arr_join(void *a_ptr, void *sep_ptr) {
     return out;
 }
 
-/* Sorts of Int64 / Int32 arrays: an introsort with the comparison inlined (no qsort comparator call per
+/* Sorts of Int64 / Int32 arrays (Int32 widened to Int64): an introsort with the comparison inlined (no qsort comparator call per
  * comparison): median-of-three quicksort, recursion on the smaller side and a loop on the larger (stack depth
  * O(log n)), heapsort once the depth passes 2*log2(n) (worst case O(n log n)), insertion sort under 24 elements.
  * Equal integers are indistinguishable, so the result is the one qsort gives. Byte arrays are counted (O(n + 256)). */
@@ -3396,7 +3396,6 @@ PION_MINSIZE void *pion_arr_join(void *a_ptr, void *sep_ptr) {
         }                                                                                      \
     }
 PION_SORT_DEF(pion_sort_i64, int64_t)
-PION_SORT_DEF(pion_sort_i32, int32_t)
 
 PION_MINSIZE void pion_arr_sort_int(void *a_ptr) {
     PionArray *a = (PionArray *)a_ptr;
@@ -3411,7 +3410,14 @@ PION_MINSIZE void pion_arr_sort_int(void *a_ptr) {
         for (size_t v = 0, i = 0; v < 256; v++)
             for (size_t c = count[v]; c > 0; c--) b[i++] = (uint8_t)v;
     } else if (a->elem_stride == 4) {
-        pion_sort_i32((int32_t *)a->data, n, depth);
+        /* (widened into a buffer of its own, sorted as Int64, narrowed back: one sort's code for both widths) */
+        int32_t *d = (int32_t *)a->data;
+        int64_t *w = (int64_t *)malloc(n * sizeof(int64_t));
+        if (!w) pion_oom();
+        for (size_t i = 0; i < n; i++) w[i] = d[i];
+        pion_sort_i64(w, n, depth);
+        for (size_t i = 0; i < n; i++) d[i] = (int32_t)w[i];
+        free(w);
     } else {
         pion_sort_i64((int64_t *)a->data, n, depth);
     }
