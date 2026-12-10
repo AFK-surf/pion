@@ -1223,6 +1223,14 @@ int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32
         return -1;
     }
     int32_t rc = 0;
+    /* MoveFileExW(REPLACE_EXISTING) puts a directory over an existing file;
+     * POSIX rename refuses that (ENOTDIR): check first. */
+    if (wpath_real_dir(wf) == 1 && wpath_real_dir(wt) == 0) {
+        set_err(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, "rename failed: the target is not a directory");
+        free(wf);
+        free(wt);
+        return -1;
+    }
     if (!MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING)) {
         DWORD e = GetLastError();
         set_win_err(err_buf, err_cap, "MoveFileExW failed", e);
