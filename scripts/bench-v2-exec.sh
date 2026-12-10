@@ -1,4 +1,14 @@
 #!/bin/sh
+# V2 short-process workloads (json_query, bytecode_vm, mt_log_pipeline) in 6
+# languages: identical checksums, peak RSS, binary sizes and whole-process wall
+# time. Each program lives for 30-50 ms, so the wall times do not rank execution
+# speed (benchmarks/README.md says why); the sizes and peak RSS are sound.
+#
+#   sh scripts/bench-v2-exec.sh [--quick | --sizes]
+#
+# --sizes builds everything, runs each program once to check the checksums and
+# read its peak RSS, and writes only out/v2-sizes.json (exact bytes, no times):
+# neither number depends on how busy the host is.
 set -eu
 
 export PATH="$HOME/.moon/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/go/bin:/usr/bin:/bin:$PATH"
@@ -12,10 +22,16 @@ mkdir -p "$OUT_DIR"
 WARMUP=1
 RUNS=5
 MODE_LABEL="full (1 warmup + 5 runs)"
+SIZES_ONLY=0
 if [ "${1:-}" = "--quick" ]; then
   WARMUP=1
   RUNS=1
   MODE_LABEL="quick (1 warmup + 1 run)"
+elif [ "${1:-}" = "--sizes" ]; then
+  WARMUP=0
+  RUNS=1
+  MODE_LABEL="sizes (1 run, sizes and peak RSS only)"
+  SIZES_ONLY=1
 fi
 
 if [ -z "${PIONC:-}" ] && [ -x "$OUT_DIR/pionc2" ]; then
@@ -237,6 +253,60 @@ for lang in $LANGS; do
     printf '%s\t%s\t%s\t%s\n' "$lang" "$b" "$def_sz" "$str_sz" >> "$SIZE_TSV"
   done
 done
+
+# 3b. --sizes: exact bytes and peak RSS only (out/v2-sizes.json)
+if [ "$SIZES_ONLY" -eq 1 ]; then
+  # The AFK-surf/pion commit the compiler was built from: this checkout's HEAD,
+  # or PION_COMMIT when PIONC is a prebuilt toolchain of another commit.
+  PION_COMMIT="${PION_COMMIT:-$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo "unknown")}"
+  SIZES_OUT="$OUT_DIR/v2-sizes.json"
+  {
+    printf '{\n'
+    printf '  "suite": "v2_sizes",\n'
+    printf '  "pion_commit": "%s",\n' "$PION_COMMIT"
+    printf '  "date": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '  "host": {\n'
+    printf '    "cpu": "%s",\n' "$(json_escape "$CPU_BRAND")"
+    printf '    "cores": %s,\n' "$CPU_CORES"
+    printf '    "os": "%s"\n' "$(json_escape "$OS_VER")"
+    printf '  },\n'
+    printf '  "datasets": {\n'
+    printf '    "dataset_json_bytes": %s,\n' "$JSON_BYTES"
+    printf '    "logs_txt_bytes": %s\n' "$LOGS_BYTES"
+    printf '  },\n'
+    printf '  "toolchains": {\n'
+    printf '    "c": "%s",\n' "$(json_escape "$CLANG_VER")"
+    printf '    "moonbit": "%s",\n' "$(json_escape "$MOON_VER")"
+    printf '    "zig": "%s",\n' "$(json_escape "$ZIG_VER")"
+    printf '    "rust": "%s",\n' "$(json_escape "$RUST_VER")"
+    printf '    "go": "%s",\n' "$(json_escape "$GO_VER")"
+    printf '    "pion": "%s"\n' "$(json_escape "$PION_VER")"
+    printf '  },\n'
+    printf '  "binary_sizes": [\n'
+    awk -F'\t' '
+      NR > 1 { printf ",\n" }
+      { printf "    {\"lang\":\"%s\",\"bench\":\"%s\",\"default_bytes\":%s,\"stripped_bytes\":%s}", $1, $2, $3, $4 }
+      END { printf "\n" }
+    ' "$SIZE_TSV"
+    printf '  ],\n'
+    printf '  "peak_rss": [\n'
+    awk -F'\t' '
+      NR > 1 { printf ",\n" }
+      {
+        if ($3 == "N/A") {
+          printf "    {\"bench\":\"%s\",\"lang\":\"%s\",\"peak_rss_mb\":null,\"checksum\":null}", $1, $2
+        } else {
+          printf "    {\"bench\":\"%s\",\"lang\":\"%s\",\"peak_rss_mb\":%s,\"checksum\":\"%s\"}", $1, $2, $6, $8
+        }
+      }
+      END { printf "\n" }
+    ' "$EXEC_TSV"
+    printf '  ]\n'
+    printf '}\n'
+  } > "$SIZES_OUT"
+  echo "Sizes and peak RSS written to: $SIZES_OUT"
+  exit 0
+fi
 
 # 4. Emit structured JSON (out/v2-exec-results.json)
 JSON_OUT="$OUT_DIR/v2-exec-results.json"

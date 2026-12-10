@@ -1,7 +1,21 @@
 #!/bin/sh
+# Classic kernels across 6 languages (C, MoonBit, Zig, Rust, Go, Pion): execution
+# speed with bit-for-bit checksum parity, process startup (`hello`), binary
+# sizes, and the 10,000-LOC / 20-package compile benchmark (5 languages, no Go:
+# the 50k-LOC suite in bench-v2-compile.sh covers Go).
+#
+#   PIONC=/path/to/pionc sh scripts/bench.sh
+#
+# BENCH_RUNS=<n> (default 5, at most 64) sets the timed rounds. Every round runs
+# each language once, in turn, so a load spike on a shared host hits all of them
+# alike instead of whichever language happened to be running. Each cell reports
+# the fastest, the median and the slowest round: on a shared host read the
+# fastest (other tenants only ever add time, and the median lands on whichever
+# side of a busy spell it happens to fall), on a quiet one the three agree.
+# Runs on macOS and Linux (instructions retired are reported on macOS only).
 set -eu
 
-export PATH="$HOME/.moon/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:$PATH"
+export PATH="$HOME/.moon/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/go/bin:/usr/bin:/bin:$PATH"
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BENCH_DIR="$ROOT_DIR/benchmarks"
@@ -16,7 +30,16 @@ fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-bench.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-mkdir -p "$WORK/bin" "$WORK/exec" "$WORK/scale10k"
+mkdir -p "$WORK/bin" "$WORK/exec" "$WORK/scale10k" "$WORK/samples"
+
+RUNS="${BENCH_RUNS:-5}"
+case "$RUNS" in
+  ''|*[!0-9]*) echo "BENCH_RUNS must be a number from 1 to 64" >&2; exit 2 ;;
+esac
+if [ "$RUNS" -lt 1 ] || [ "$RUNS" -gt 64 ]; then
+  echo "BENCH_RUNS must be a number from 1 to 64" >&2
+  exit 2
+fi
 
 # Build pure-C benchmark tools (zero Python)
 clang -O2 -Wall -Wextra -o "$WORK/bin/bench_measure" "$BENCH_DIR/tools/bench_measure.c"
@@ -75,16 +98,24 @@ fi
 # Helper functions
 # ---------------------------------------------------------------------------
 file_bytes() {
-  stat -f%z "$1" 2>/dev/null || wc -c < "$1" | tr -d ' '
+  wc -c < "$1" | tr -d ' '
 }
 
+# Exact bytes of the regular files under a directory (du rounds to blocks).
 dir_bytes() {
   if [ ! -d "$1" ]; then
     echo 0
     return
   fi
-  # du -sk returns KiB; use find+stat for exact bytes on macOS
-  find "$1" -type f -exec stat -f%z {} + 2>/dev/null | awk '{s+=$1} END {printf "%d\n", s+0}'
+  find "$1" -type f -exec cat {} + | wc -c | tr -d ' '
+}
+
+load_1min() {
+  if [ -r /proc/loadavg ]; then
+    cut -d' ' -f1 /proc/loadavg
+  else
+    sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}'
+  fi
 }
 
 stripped_bytes() {
@@ -106,19 +137,27 @@ HAS_C=0; command -v clang >/dev/null 2>&1 && HAS_C=1
 HAS_MOON=0; command -v moon >/dev/null 2>&1 && HAS_MOON=1
 HAS_ZIG=0; command -v zig >/dev/null 2>&1 && HAS_ZIG=1
 HAS_RUST=0; command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1 && HAS_RUST=1
+HAS_GO=0; command -v go >/dev/null 2>&1 && HAS_GO=1
 HAS_PION=0
 if [ -n "${PIONC:-}" ] && [ -x "${PIONC:-}" ]; then
   HAS_PION=1
 fi
 
-CPU_BRAND=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m)
-CPU_CORES=$(sysctl -n hw.ncpu 2>/dev/null || echo 1)
+CPU_BRAND=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo 2>/dev/null | head -n 1)
+[ -n "$CPU_BRAND" ] || CPU_BRAND=$(uname -m)
+CPU_CORES=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
 OS_VER=$(uname -srm)
 CLANG_VER=$(clang --version 2>&1 | head -n 1 || echo "N/A")
 MOON_VER=$( [ "$HAS_MOON" -eq 1 ] && moon --version 2>&1 | head -n 1 || echo "N/A" )
 ZIG_VER=$( [ "$HAS_ZIG" -eq 1 ] && zig version 2>&1 | head -n 1 || echo "N/A" )
 RUST_VER=$( [ "$HAS_RUST" -eq 1 ] && rustc --version 2>&1 | head -n 1 || echo "N/A" )
 CARGO_VER=$( [ "$HAS_RUST" -eq 1 ] && cargo --version 2>&1 | head -n 1 || echo "N/A" )
+GO_VER=$( [ "$HAS_GO" -eq 1 ] && go version 2>&1 | head -n 1 || echo "N/A" )
+# The AFK-surf/pion commit the compiler was built from: this checkout's HEAD,
+# or PION_COMMIT when PIONC is a prebuilt toolchain of another commit.
+PION_COMMIT="${PION_COMMIT:-$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo "unknown")}"
+RUN_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+LOAD_START=$(load_1min)
 PION_VER=$( [ "$HAS_PION" -eq 1 ] && ("$PIONC" --version 2>&1 | head -n 1 || echo "$PIONC") || echo "not provided (pass PIONC=/path/to/pionc)" )
 
 echo "================================================================="
@@ -129,7 +168,9 @@ echo "C      : $CLANG_VER"
 echo "MoonBit: $MOON_VER"
 echo "Zig    : $ZIG_VER"
 echo "Rust   : $RUST_VER / $CARGO_VER"
+echo "Go     : $GO_VER"
 echo "pion     : $PION_VER"
+echo "Rounds : 1 warmup + $RUNS timed, languages interleaved | 1-min load $LOAD_START"
 echo "================================================================="
 
 # ---------------------------------------------------------------------------
@@ -137,7 +178,7 @@ echo "================================================================="
 # ---------------------------------------------------------------------------
 BENCHES="hello nbody binarytrees spectralnorm fannkuchredux mandelbrot_mt hashmap_str"
 
-mkdir -p "$WORK/exec/c" "$WORK/exec/zig" "$WORK/exec/rust" "$WORK/exec/pion"
+mkdir -p "$WORK/exec/c" "$WORK/exec/zig" "$WORK/exec/rust" "$WORK/exec/go" "$WORK/exec/pion"
 
 if [ "$HAS_C" -eq 1 ]; then
   echo ">>> Building C (-O2 -ffp-contract=off)..."
@@ -171,6 +212,14 @@ if [ "$HAS_RUST" -eq 1 ]; then
   done
 fi
 
+if [ "$HAS_GO" -eq 1 ]; then
+  echo ">>> Building Go (go build)..."
+  mkdir -p "$WORK/go-cache"
+  for b in $BENCHES; do
+    GOCACHE="$WORK/go-cache" GOFLAGS= go build -o "$WORK/exec/go/$b" "$BENCH_DIR/go/$b.go"
+  done
+fi
+
 if [ "$HAS_PION" -eq 1 ]; then
   echo ">>> Building pion ($PIONC build --release)..."
   export PION_CACHE_DIR="$WORK/pion-cas"
@@ -188,12 +237,13 @@ bin_path() {
     moonbit) echo "$WORK/exec/moonbit/_build/native/release/build/$bench/$bench.exe" ;;
     zig)     echo "$WORK/exec/zig/$bench" ;;
     rust)    echo "$WORK/exec/rust/$bench" ;;
+    go)      echo "$WORK/exec/go/$bench" ;;
     pion)      echo "$WORK/exec/pion/$bench" ;;
   esac
 }
 
 # ---------------------------------------------------------------------------
-# 2. Run execution benchmarks (1 warmup + 5 timed runs, assert exact checksums)
+# 2. Run execution benchmarks (1 warmup + $RUNS timed rounds, assert exact checksums)
 # ---------------------------------------------------------------------------
 EXEC_TSV="$WORK/exec_results.tsv"
 : > "$EXEC_TSV"
@@ -205,7 +255,14 @@ LANGS=""
 [ "$HAS_MOON" -eq 1 ] && LANGS="$LANGS moonbit"
 [ "$HAS_ZIG" -eq 1 ] && LANGS="$LANGS zig"
 [ "$HAS_RUST" -eq 1 ] && LANGS="$LANGS rust"
+[ "$HAS_GO" -eq 1 ] && LANGS="$LANGS go"
 [ "$HAS_PION" -eq 1 ] && LANGS="$LANGS pion"
+
+# Middle (index n/2 of the sorted values, as bench_measure does), smallest and
+# largest of the numbers on stdin: "<median> <min> <max>".
+median_min_max() {
+  sort -n | awk '{ a[NR] = $1 } END { print a[int(NR / 2) + 1], a[1], a[NR] }'
+}
 
 run_case() {
   case_name="$1"
@@ -214,35 +271,49 @@ run_case() {
   skip_moon="${4:-0}"
 
   expected_ck=""
-  echo ">>> Benchmarking $case_name (1 warmup + 5 runs)..."
+  echo ">>> Benchmarking $case_name (1 warmup + $RUNS rounds)..."
+  # Round 0 is the warmup. Each round runs every language once, in turn.
+  round=0
+  while [ "$round" -le "$RUNS" ]; do
+    for lang in $LANGS; do
+      if [ "$lang" = "moonbit" ] && [ "$skip_moon" -eq 1 ]; then
+        continue
+      fi
+      bp=$(bin_path "$lang" "$bench_bin")
+      if [ -n "$extra_arg" ]; then
+        line=$(BENCH_THREADS="$extra_arg" "$MEASURE" exec 0 1 -- "$bp" "$extra_arg")
+      else
+        line=$("$MEASURE" exec 0 1 -- "$bp")
+      fi
+      ck=$(printf '%s' "$line" | cut -f6)
+      if [ -z "$expected_ck" ]; then
+        expected_ck="$ck"
+      elif [ "$ck" != "$expected_ck" ]; then
+        echo "FATAL: Checksum mismatch on $case_name! $lang produced '$ck', expected '$expected_ck'" >&2
+        exit 1
+      fi
+      if [ "$round" -gt 0 ]; then
+        printf '%s\n' "$line" >> "$WORK/samples/$case_name.$lang"
+      fi
+    done
+    round=$((round + 1))
+  done
   for lang in $LANGS; do
     if [ "$lang" = "moonbit" ] && [ "$skip_moon" -eq 1 ]; then
       printf '%s\t%s\tN/A\tN/A\tN/A\tN/A\tN/A\tN/A\n' "$case_name" "$lang" >> "$EXEC_TSV"
       continue
     fi
-    bp=$(bin_path "$lang" "$bench_bin")
-    if [ -n "$extra_arg" ]; then
-      line=$(BENCH_THREADS="$extra_arg" "$MEASURE" exec 1 5 -- "$bp" "$extra_arg")
-    else
-      line=$("$MEASURE" exec 1 5 -- "$bp")
-    fi
-    med=$(printf '%s' "$line" | cut -f1)
-    min=$(printf '%s' "$line" | cut -f2)
-    max=$(printf '%s' "$line" | cut -f3)
-    rss=$(printf '%s' "$line" | cut -f4)
-    ins=$(printf '%s' "$line" | cut -f5)
-    ck=$(printf '%s' "$line" | cut -f6)
-
-    if [ -z "$expected_ck" ]; then
-      expected_ck="$ck"
-    elif [ "$ck" != "$expected_ck" ]; then
-      echo "FATAL: Checksum mismatch on $case_name! $lang produced '$ck', expected '$expected_ck'" >&2
-      exit 1
-    fi
+    samples="$WORK/samples/$case_name.$lang"
+    set -- $(cut -f1 "$samples" | median_min_max)
+    med="$1"; min="$2"; max="$3"
+    set -- $(cut -f4 "$samples" | median_min_max)
+    rss="$1"
+    set -- $(cut -f5 "$samples" | median_min_max)
+    ins="$1"
     printf '  %-8s | %8s ms (min %s, max %s) | RSS %6s MB | instr %14s | checksum: %s\n' \
-      "$lang" "$med" "$min" "$max" "$rss" "$ins" "$ck"
+      "$lang" "$med" "$min" "$max" "$rss" "$ins" "$expected_ck"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$case_name" "$lang" "$med" "$min" "$max" "$rss" "$ins" "$ck" >> "$EXEC_TSV"
+      "$case_name" "$lang" "$med" "$min" "$max" "$rss" "$ins" "$expected_ck" >> "$EXEC_TSV"
   done
   printf '%s\t%s\n' "$case_name" "$expected_ck" >> "$CHECKSUM_FILE"
 }
@@ -253,7 +324,11 @@ run_case "spectralnorm"    "spectralnorm"  ""  0
 run_case "fannkuchredux"   "fannkuchredux" ""  0
 run_case "mandelbrot_1t"   "mandelbrot_mt" "1" 0
 run_case "mandelbrot_4t"   "mandelbrot_mt" "4" 1
-run_case "hashmap_str"     "hashmap_str"   ""  0
+# 500,000 keys (the sources default to 100,000, which the test gates use): at
+# the default the whole process lasts 20-40 ms, too short to compare languages.
+run_case "hashmap_str"     "hashmap_str"   "500000" 0
+# Process startup: exec, runtime init, one line to stdout, exit.
+run_case "hello_startup"   "hello"         ""  0
 
 # Verify mandelbrot_1t and mandelbrot_4t produced identical checksums
 CK_M1=$(awk -F'\t' '$1=="mandelbrot_1t"{print $2}' "$CHECKSUM_FILE")
@@ -315,7 +390,7 @@ if [ "$HAS_C" -eq 1 ]; then
   C_COLD=$("$MEASURE" once -- sh -c "cd '$WORK/scale10k/c' && make -j8 >/dev/null")
   C_CK1=$("$WORK/scale10k/c/app")
   check_scale_ck cold c "$C_CK1"
-  C_CACHE=$(find "$WORK/scale10k/c" -name '*.o' -exec stat -f%z {} + | awk '{s+=$1} END {printf "%d\n", s+0}')
+  C_CACHE=$(find "$WORK/scale10k/c" -name '*.o' -exec cat {} + | wc -c | tr -d ' ')
 fi
 
 if [ "$HAS_MOON" -eq 1 ]; then
@@ -418,13 +493,25 @@ done
 # ---------------------------------------------------------------------------
 # 5. Emit Structured JSON (out/bench-results.json)
 # ---------------------------------------------------------------------------
+LOAD_END=$(load_1min)
 JSON_OUT="$OUT_DIR/bench-results.json"
 {
   printf '{\n'
+  printf '  "suite": "classic",\n'
+  printf '  "pion_commit": "%s",\n' "$PION_COMMIT"
+  printf '  "date": "%s",\n' "$RUN_DATE"
+  printf '  "method": {\n'
+  printf '    "warmup_rounds": 1,\n'
+  printf '    "timed_rounds": %s,\n' "$RUNS"
+  printf '    "interleaved": true,\n'
+  printf '    "statistic": "wall ms of the timed rounds: min_ms (fastest), median_ms, max_ms (slowest); on a shared host min_ms is the one to compare, other tenants only add time"\n'
+  printf '  },\n'
   printf '  "host": {\n'
   printf '    "cpu": "%s",\n' "$(json_escape "$CPU_BRAND")"
   printf '    "cores": %s,\n' "$CPU_CORES"
-  printf '    "os": "%s"\n' "$(json_escape "$OS_VER")"
+  printf '    "os": "%s",\n' "$(json_escape "$OS_VER")"
+  printf '    "load_1min_start": %s,\n' "${LOAD_START:-null}"
+  printf '    "load_1min_end": %s\n' "${LOAD_END:-null}"
   printf '  },\n'
   printf '  "toolchains": {\n'
   printf '    "c": "%s",\n' "$(json_escape "$CLANG_VER")"
@@ -432,6 +519,7 @@ JSON_OUT="$OUT_DIR/bench-results.json"
   printf '    "zig": "%s",\n' "$(json_escape "$ZIG_VER")"
   printf '    "rust": "%s",\n' "$(json_escape "$RUST_VER")"
   printf '    "cargo": "%s",\n' "$(json_escape "$CARGO_VER")"
+  printf '    "go": "%s",\n' "$(json_escape "$GO_VER")"
   printf '    "pion": "%s"\n' "$(json_escape "$PION_VER")"
   printf '  },\n'
 
@@ -442,7 +530,8 @@ JSON_OUT="$OUT_DIR/bench-results.json"
       if ($3 == "N/A") {
         printf "    {\"bench\":\"%s\",\"lang\":\"%s\",\"median_ms\":null,\"min_ms\":null,\"max_ms\":null,\"peak_rss_mb\":null,\"instructions_retired\":null,\"checksum\":null}", $1, $2
       } else {
-        printf "    {\"bench\":\"%s\",\"lang\":\"%s\",\"median_ms\":%s,\"min_ms\":%s,\"max_ms\":%s,\"peak_rss_mb\":%s,\"instructions_retired\":%s,\"checksum\":\"%s\"}", $1, $2, $3, $4, $5, $6, $7, $8
+        ins = ($7 == "0") ? "null" : $7
+        printf "    {\"bench\":\"%s\",\"lang\":\"%s\",\"median_ms\":%s,\"min_ms\":%s,\"max_ms\":%s,\"peak_rss_mb\":%s,\"instructions_retired\":%s,\"checksum\":\"%s\"}", $1, $2, $3, $4, $5, $6, ins, $8
       }
     }
     END { printf "\n" }
@@ -479,12 +568,13 @@ MD_OUT="$OUT_DIR/bench-summary.md"
   echo "# pion Multi-Language Objective Benchmark Report"
   echo ""
   echo "- **Machine**: \`$CPU_BRAND\` ($CPU_CORES cores), \`$OS_VER\`"
-  echo "- **Methodology**: 1 warmup + 5 timed runs (median wall ms), Peak RSS (MB) & \`instructions retired\` via \`/usr/bin/time -l\`, strict bit-for-bit checksum assertion across all languages."
+  echo "- **Methodology**: 1 warmup + $RUNS timed rounds with the languages interleaved (median wall ms), Peak RSS (MB) & \`instructions retired\` (macOS \`/usr/bin/time -l\`), strict bit-for-bit checksum assertion across all languages; 1-min load $LOAD_START → $LOAD_END."
   echo "- **Toolchains**:"
   echo "  - C: \`$CLANG_VER\` (\`-O2\`)"
   echo "  - MoonBit: \`$MOON_VER\` (\`moon build --target native --release\`)"
   echo "  - Zig: \`$ZIG_VER\` (\`-OReleaseFast\`)"
   echo "  - Rust: \`$RUST_VER\` / \`$CARGO_VER\` (\`rustc -O\` / \`cargo build --release\`)"
+  echo "  - Go: \`$GO_VER\` (\`go build\`)"
   echo "  - pion: \`$PION_VER\`"
   echo ""
   echo "## 1. Execution Speed, Peak RSS & Instructions Retired"

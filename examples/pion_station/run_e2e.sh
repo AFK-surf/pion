@@ -222,16 +222,12 @@ fi
 echo "=== [5/5] Concurrent Load Test (4 Clients x HTTPS + SQLite + Jobs, Peak RSS) ==="
 LOAD_DB="$TMP/load.db"
 mkfifo "$TMP/port_load.fifo"
-"$PYTHON" - "$TMP/rss" "$TMP/pion_station" --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
+# Peak RSS of the server process, through a small C launcher (a Python wrapper
+# would report its own ~10 MB: see benchmarks/tools/bench_measure.c).
+"${CC:-cc}" -O2 -o "$TMP/bench_measure" "$ROOT/benchmarks/tools/bench_measure.c"
+"$TMP/bench_measure" usage "$TMP/rss" -- "$TMP/pion_station" --cert "$TMP/cert.pem" --key "$TMP/key.pem" \
   --db "$LOAD_DB" --workers 4 --port 0 --port-file "$TMP/port_load.fifo" \
-  > "$TMP/load_srv.out" 2> "$TMP/load_srv.err" <<'PYEOF' &
-import resource, subprocess, sys
-rc = subprocess.call(sys.argv[2:])
-kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-if sys.platform == "darwin":
-    kb //= 1024
-open(sys.argv[1], "w").write("%d %d\n" % (rc, kb))
-PYEOF
+  > "$TMP/load_srv.out" 2> "$TMP/load_srv.err" &
 LOAD_PID=$!
 read LOAD_PORT < "$TMP/port_load.fifo"
 
@@ -303,7 +299,7 @@ assert total_errs == 0, f"errors={total_errs}"
 PYEOF
 
 wait "$LOAD_PID"
-read LOAD_RC RSS_KB < "$TMP/rss"
+read LOAD_RC RSS_KB LOAD_CPU_MS < "$TMP/rss"
 RSS_MB="$("$PYTHON" -c "print('%.2f' % ($RSS_KB / 1024.0))")"
 echo "load server final stats: $(cat "$TMP/load_srv.out")"
 echo "load server: rc=$LOAD_RC peak_rss_kb=$RSS_KB peak_rss_mb=${RSS_MB} MB"
