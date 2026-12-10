@@ -1,15 +1,16 @@
-#define _POSIX_C_SOURCE 200809L
+/* dl_iterate_phdr (link.h) is a GNU / BSD extension, also in musl. */
+#define _GNU_SOURCE
 
 #include "tls_abi.h"
 #include "tls_wake_reg.h"
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <netdb.h>
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-#include <openssl/x509v3.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -25,6 +26,334 @@
 #endif
 #include <time.h>
 #include <unistd.h>
+
+/* ---- System OpenSSL, loaded at run time ----------------------------------
+ *
+ * This file includes no OpenSSL header and the program links no OpenSSL
+ * library: building it needs neither, and its NEEDED entries stay glibc's own.
+ * The first call that needs TLS dlopen()s the newest system libssl among
+ * PION_OSSL_SONAMES and resolves the functions below from that one handle;
+ * dlsym on a handle searches that object's dependency tree, so the libcrypto
+ * functions come from the libcrypto of the same generation that libssl itself
+ * links (never a mix of 1.1 and 3).
+ *
+ * Every prototype, typedef and constant below was checked against the
+ * official headers of OpenSSL 1.1.1w, 3.0.0, 3.5.10, 4.0.0 and 4.1.1
+ * (include/openssl/{ssl,tls1,ssl3,prov_ssl,x509_vfy,x509,err,crypto}.h[.in]):
+ * the types are compatible in all five (only parameter names and a top-level
+ * `const` on a by-value parameter differ) and the constants are equal, so
+ * nothing here branches on the version. Only opaque
+ * pointers cross the boundary: no structure is passed by value or has its
+ * fields read, no header inline function or variadic function is used. A
+ * declaration that disagrees with the real library is memory corruption the
+ * compiler cannot see: change one only against those headers. */
+typedef struct ssl_st SSL;
+typedef struct ssl_ctx_st SSL_CTX;
+typedef struct ssl_method_st SSL_METHOD;
+typedef struct ssl_cipher_st SSL_CIPHER;
+typedef struct X509_VERIFY_PARAM_st X509_VERIFY_PARAM;
+typedef struct x509_store_ctx_st X509_STORE_CTX;
+/* ssl.h: typedef int (*SSL_verify_cb)(int preverify_ok, X509_STORE_CTX *x509_ctx); */
+typedef int (*SSL_verify_cb)(int preverify_ok, X509_STORE_CTX *x509_ctx);
+/* ssl.h: typedef int (*SSL_CTX_alpn_select_cb_func)(SSL *ssl, const unsigned char **out,
+ * unsigned char *outlen, const unsigned char *in, unsigned int inlen, void *arg); */
+typedef int (*SSL_CTX_alpn_select_cb_func)(
+    SSL *ssl,
+    const unsigned char **out,
+    unsigned char *outlen,
+    const unsigned char *in,
+    unsigned int inlen,
+    void *arg);
+
+/* Constants, identical in 1.1.1 / 3.x / 4.x. */
+#define SSL_ERROR_SSL 1                    /* ssl.h */
+#define SSL_ERROR_WANT_READ 2              /* ssl.h */
+#define SSL_ERROR_WANT_WRITE 3             /* ssl.h */
+#define SSL_ERROR_SYSCALL 5                /* ssl.h */
+#define SSL_ERROR_ZERO_RETURN 6            /* ssl.h */
+#define SSL_VERIFY_NONE 0x00               /* ssl.h */
+#define SSL_VERIFY_PEER 0x01               /* ssl.h */
+#define SSL_FILETYPE_PEM 1                 /* ssl.h: X509_FILETYPE_PEM (x509.h) */
+#define SSL_TLSEXT_ERR_OK 0                /* tls1.h */
+#define SSL_TLSEXT_ERR_NOACK 3             /* tls1.h */
+#define OPENSSL_NPN_NEGOTIATED 1           /* ssl.h */
+#define SSL_CTRL_SET_TLSEXT_HOSTNAME 55    /* ssl.h */
+#define SSL_CTRL_SET_MIN_PROTO_VERSION 123 /* ssl.h */
+#define TLSEXT_NAMETYPE_host_name 0        /* tls1.h */
+#define TLS1_2_VERSION 0x0303              /* prov_ssl.h (3.x / 4.x), tls1.h (1.1.1) */
+#define X509_V_OK 0                        /* x509_vfy.h */
+#define OPENSSL_VERSION 0                  /* crypto.h */
+
+/* Oldest accepted library: 1.1.1 (TLS 1.3, and the oldest release checked
+ * above). OpenSSL_version_num() is 0xMNN00PP0 from 3.0 on and 0xMNNFFPPS
+ * before; both order correctly against this. */
+#define PION_OSSL_MIN_VERSION 0x10101000UL
+
+/* Newest generation first. Only bare sonames: the dynamic loader searches its
+ * usual places (LD_LIBRARY_PATH unless AT_SECURE, ld.so.cache, default
+ * directories), exactly what it searched when the program linked libssl
+ * directly. libssl.so.4: OpenSSL 4.x; libssl.so.3: 3.x (Debian 12+, Ubuntu
+ * 22.04+, RHEL 9+, Fedora, Arch, Amazon Linux 2023); libssl.so.1.1: 1.1.1
+ * (Debian 10/11, Ubuntu 18.04/20.04, RHEL 8, SLES 15 up to SP5). Not probed:
+ * the unversioned libssl.so (a -dev symlink to one of these), 1.0.x and
+ * LibreSSL sonames. */
+static const char *const PION_OSSL_SONAMES[] = {"libssl.so.4", "libssl.so.3", "libssl.so.1.1"};
+
+/* X(return type, name, parameter list): every function this file calls. */
+#define PION_OSSL_FUNCS(X)                                                                      \
+  X(unsigned long, OpenSSL_version_num, (void))                                                 \
+  X(const char *, OpenSSL_version, (int type))                                                  \
+  X(const SSL_METHOD *, TLS_client_method, (void))                                              \
+  X(const SSL_METHOD *, TLS_server_method, (void))                                              \
+  X(SSL_CTX *, SSL_CTX_new, (const SSL_METHOD *meth))                                           \
+  X(void, SSL_CTX_free, (SSL_CTX *ctx))                                                         \
+  X(long, SSL_CTX_ctrl, (SSL_CTX *ctx, int cmd, long larg, void *parg))                         \
+  X(int, SSL_CTX_set_default_verify_paths, (SSL_CTX *ctx))                                      \
+  X(void, SSL_CTX_set_verify, (SSL_CTX *ctx, int mode, SSL_verify_cb callback))                 \
+  X(int, SSL_CTX_use_certificate_chain_file, (SSL_CTX *ctx, const char *file))                  \
+  X(int, SSL_CTX_use_PrivateKey_file, (SSL_CTX *ctx, const char *file, int type))               \
+  X(int, SSL_CTX_check_private_key, (const SSL_CTX *ctx))                                       \
+  X(void, SSL_CTX_set_alpn_select_cb, (SSL_CTX *ctx, SSL_CTX_alpn_select_cb_func cb, void *arg)) \
+  X(SSL *, SSL_new, (SSL_CTX *ctx))                                                             \
+  X(void, SSL_free, (SSL *ssl))                                                                 \
+  X(long, SSL_ctrl, (SSL *ssl, int cmd, long larg, void *parg))                                 \
+  X(int, SSL_set_fd, (SSL *s, int fd))                                                          \
+  X(X509_VERIFY_PARAM *, SSL_get0_param, (SSL *ssl))                                            \
+  X(int, SSL_set_alpn_protos, (SSL *ssl, const unsigned char *protos, unsigned int protos_len)) \
+  X(int, SSL_connect, (SSL *ssl))                                                               \
+  X(int, SSL_accept, (SSL *ssl))                                                                \
+  X(int, SSL_get_error, (const SSL *s, int ret_code))                                           \
+  X(long, SSL_get_verify_result, (const SSL *ssl))                                              \
+  X(const char *, SSL_get_version, (const SSL *s))                                              \
+  X(const SSL_CIPHER *, SSL_get_current_cipher, (const SSL *s))                                 \
+  X(const char *, SSL_CIPHER_get_name, (const SSL_CIPHER *c))                                   \
+  X(const char *, SSL_get_servername, (const SSL *s, int type))                                 \
+  X(void, SSL_get0_alpn_selected, (const SSL *ssl, const unsigned char **data, unsigned int *len)) \
+  X(int, SSL_write, (SSL *ssl, const void *buf, int num))                                       \
+  X(int, SSL_read, (SSL *ssl, void *buf, int num))                                              \
+  X(int, SSL_shutdown, (SSL *s))                                                                \
+  X(int,                                                                                        \
+    SSL_select_next_proto,                                                                      \
+    (unsigned char **out,                                                                       \
+     unsigned char *outlen,                                                                     \
+     const unsigned char *server,                                                               \
+     unsigned int server_len,                                                                   \
+     const unsigned char *client,                                                               \
+     unsigned int client_len))                                                                  \
+  X(unsigned long, ERR_get_error, (void))                                                       \
+  X(void, ERR_error_string_n, (unsigned long e, char *buf, size_t len))                         \
+  X(int, X509_VERIFY_PARAM_set1_host, (X509_VERIFY_PARAM *param, const char *name, size_t namelen)) \
+  X(int, X509_VERIFY_PARAM_set1_ip_asc, (X509_VERIFY_PARAM *param, const char *ipasc))          \
+  X(const char *, X509_verify_cert_error_string, (long n))
+
+typedef struct {
+#define PION_OSSL_FIELD(ret, name, params) ret(*name) params;
+  PION_OSSL_FUNCS(PION_OSSL_FIELD)
+#undef PION_OSSL_FIELD
+} PionOssl;
+
+static PionOssl g_ossl;
+#define PION_OSSL_ONE(ret, name, params) +1
+_Static_assert(
+    sizeof(PionOssl) == (0 PION_OSSL_FUNCS(PION_OSSL_ONE)) * sizeof(void *),
+    "PionOssl must be exactly one pointer per PION_OSSL_FUNCS entry");
+#undef PION_OSSL_ONE
+/* Set once by ossl_load_once (under pthread_once) and only read afterwards. */
+static int g_ossl_ok;
+static char g_ossl_err[1024];
+static char g_ossl_version[1100];
+static pthread_once_t g_ossl_once = PTHREAD_ONCE_INIT;
+
+/* A statically linked executable (glibc or musl, `-static` or `-static-pie`)
+ * has no ELF interpreter (PT_INTERP): no dynamic loader runs it, and dlopen
+ * cannot work there (musl's always fails, glibc's is unsupported for this). A
+ * static PIE does have a dynamic section, so that is not the test.
+ * dl_iterate_phdr reports the main program first, in static programs too. */
+static int ossl_main_has_interp_cb(struct dl_phdr_info *info, size_t size, void *data) {
+  (void)size;
+  int *has_interp = (int *)data;
+  for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+    if (info->dlpi_phdr[i].p_type == PT_INTERP) {
+      *has_interp = 1;
+    }
+  }
+  return 1; /* the main program only */
+}
+
+static int ossl_is_static_program(void) {
+  int has_interp = 0;
+  dl_iterate_phdr(ossl_main_has_interp_cb, &has_interp);
+  return !has_interp;
+}
+
+static void ossl_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+  if (*pos + 1 >= cap) {
+    return;
+  }
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+  va_end(ap);
+  if (n < 0) {
+    return;
+  }
+  *pos = ((size_t)n >= cap - *pos) ? cap - 1 : *pos + (size_t)n;
+}
+
+/* The names of PION_OSSL_FUNCS, in order, as one NUL-separated string. */
+static const char PION_OSSL_NAMES[] =
+#define PION_OSSL_NAME(ret, name, params) #name "\0"
+    PION_OSSL_FUNCS(PION_OSSL_NAME)
+#undef PION_OSSL_NAME
+    ;
+
+/* Resolves every function from h into api, slot by slot (PionOssl is nothing
+ * but function pointers, one per name, in the same order; POSIX dlsym hands
+ * out function addresses as void *). Returns the first missing name. */
+static const char *ossl_resolve(void *h, PionOssl *api) {
+  char *slot = (char *)api;
+  for (const char *name = PION_OSSL_NAMES; *name; name += strlen(name) + 1) {
+    void *p = dlsym(h, name);
+    if (!p) {
+      return name;
+    }
+    memcpy(slot, &p, sizeof(p));
+    slot += sizeof(p);
+  }
+  return NULL;
+}
+
+static void ossl_load_once(void) {
+  size_t pos = 0;
+  int is_static = ossl_is_static_program();
+  char tried[768];
+  size_t tpos = 0;
+  tried[0] = '\0';
+  for (size_t i = 0; !is_static && i < sizeof(PION_OSSL_SONAMES) / sizeof(PION_OSSL_SONAMES[0]); i++) {
+    const char *so = PION_OSSL_SONAMES[i];
+    if (tpos > 0) {
+      ossl_appendf(tried, sizeof(tried), &tpos, "; ");
+    }
+    /* RTLD_LOCAL: the symbols of the libraries this loads are not made
+     * available to resolve other objects' references (another OpenSSL the
+     * program links keeps its own bindings). RTLD_NOW: every reference inside
+     * libssl / libcrypto is bound here, so a damaged candidate fails this
+     * dlopen and the next candidate is tried, instead of failing in the
+     * middle of a handshake. A handle is never
+     * dlclose()d, not even a rejected one: once initialised, OpenSSL has
+     * registered exit handlers and thread-local destructors that unloading
+     * would leave dangling. */
+    void *h = dlopen(so, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+      const char *e = dlerror();
+      if (e && strstr(e, "Dynamic loading not supported")) {
+        is_static = 1; /* belt and braces: musl reports a static program so */
+        break;
+      }
+      ossl_appendf(tried, sizeof(tried), &tpos, "%s: %s", so, e ? e : "not found");
+      continue;
+    }
+    PionOssl api;
+    memset(&api, 0, sizeof(api));
+    const char *missing = ossl_resolve(h, &api);
+    if (missing) {
+      ossl_appendf(tried, sizeof(tried), &tpos, "%s: missing symbol %s", so, missing);
+      continue;
+    }
+    unsigned long v = api.OpenSSL_version_num();
+    if (v < PION_OSSL_MIN_VERSION) {
+      ossl_appendf(
+          tried,
+          sizeof(tried),
+          &tpos,
+          "%s: version 0x%08lx is older than the required 1.1.1 (0x%08lx)",
+          so,
+          v,
+          (unsigned long)PION_OSSL_MIN_VERSION);
+      continue;
+    }
+    g_ossl = api;
+    g_ossl_ok = 1;
+    return;
+  }
+  if (is_static) {
+    ossl_appendf(
+        g_ossl_err,
+        sizeof(g_ossl_err),
+        &pos,
+        "this program is statically linked and cannot load the system OpenSSL (libssl); "
+        "build a dynamically linked glibc program to use TLS on Linux");
+  } else {
+    ossl_appendf(
+        g_ossl_err,
+        sizeof(g_ossl_err),
+        &pos,
+        "no usable system OpenSSL 1.1.1 or newer (install it, e.g. Debian/Ubuntu libssl3, "
+        "Fedora/RHEL openssl-libs); tried %s",
+        tried);
+  }
+}
+
+static void ossl_fill_unavailable_version(void) {
+  snprintf(g_ossl_version, sizeof(g_ossl_version), "OpenSSL (unavailable: %s)", g_ossl_err);
+}
+
+static void set_err(char *buf, int32_t cap, const char *fmt, ...);
+
+/* Loads OpenSSL once per process (thread-safe; a failure is cached too).
+ * Returns 1 when usable, else 0 with the reason in err_buf. */
+static int ossl_ready(char *err_buf, int32_t err_cap) {
+  pthread_once(&g_ossl_once, ossl_load_once);
+  if (g_ossl_ok) {
+    return 1;
+  }
+  set_err(err_buf, err_cap, "TLS unavailable: %s", g_ossl_err);
+  return 0;
+}
+
+/* From here on the OpenSSL names call through the loaded table. */
+#define PION_OSSL_CALL(name) (*g_ossl.name)
+#define OpenSSL_version PION_OSSL_CALL(OpenSSL_version)
+#define TLS_client_method PION_OSSL_CALL(TLS_client_method)
+#define TLS_server_method PION_OSSL_CALL(TLS_server_method)
+#define SSL_CTX_new PION_OSSL_CALL(SSL_CTX_new)
+#define SSL_CTX_free PION_OSSL_CALL(SSL_CTX_free)
+#define SSL_CTX_ctrl PION_OSSL_CALL(SSL_CTX_ctrl)
+#define SSL_CTX_set_default_verify_paths PION_OSSL_CALL(SSL_CTX_set_default_verify_paths)
+#define SSL_CTX_set_verify PION_OSSL_CALL(SSL_CTX_set_verify)
+#define SSL_CTX_use_certificate_chain_file PION_OSSL_CALL(SSL_CTX_use_certificate_chain_file)
+#define SSL_CTX_use_PrivateKey_file PION_OSSL_CALL(SSL_CTX_use_PrivateKey_file)
+#define SSL_CTX_check_private_key PION_OSSL_CALL(SSL_CTX_check_private_key)
+#define SSL_CTX_set_alpn_select_cb PION_OSSL_CALL(SSL_CTX_set_alpn_select_cb)
+#define SSL_new PION_OSSL_CALL(SSL_new)
+#define SSL_free PION_OSSL_CALL(SSL_free)
+#define SSL_ctrl PION_OSSL_CALL(SSL_ctrl)
+#define SSL_set_fd PION_OSSL_CALL(SSL_set_fd)
+#define SSL_get0_param PION_OSSL_CALL(SSL_get0_param)
+#define SSL_set_alpn_protos PION_OSSL_CALL(SSL_set_alpn_protos)
+#define SSL_connect PION_OSSL_CALL(SSL_connect)
+#define SSL_accept PION_OSSL_CALL(SSL_accept)
+#define SSL_get_error PION_OSSL_CALL(SSL_get_error)
+#define SSL_get_verify_result PION_OSSL_CALL(SSL_get_verify_result)
+#define SSL_get_version PION_OSSL_CALL(SSL_get_version)
+#define SSL_get_current_cipher PION_OSSL_CALL(SSL_get_current_cipher)
+#define SSL_CIPHER_get_name PION_OSSL_CALL(SSL_CIPHER_get_name)
+#define SSL_get_servername PION_OSSL_CALL(SSL_get_servername)
+#define SSL_get0_alpn_selected PION_OSSL_CALL(SSL_get0_alpn_selected)
+#define SSL_write PION_OSSL_CALL(SSL_write)
+#define SSL_read PION_OSSL_CALL(SSL_read)
+#define SSL_shutdown PION_OSSL_CALL(SSL_shutdown)
+#define SSL_select_next_proto PION_OSSL_CALL(SSL_select_next_proto)
+#define ERR_get_error PION_OSSL_CALL(ERR_get_error)
+#define ERR_error_string_n PION_OSSL_CALL(ERR_error_string_n)
+#define X509_VERIFY_PARAM_set1_host PION_OSSL_CALL(X509_VERIFY_PARAM_set1_host)
+#define X509_VERIFY_PARAM_set1_ip_asc PION_OSSL_CALL(X509_VERIFY_PARAM_set1_ip_asc)
+#define X509_verify_cert_error_string PION_OSSL_CALL(X509_verify_cert_error_string)
+/* Header macros (identical in 1.1.1 / 3.x / 4.x). */
+#define SSL_CTX_set_min_proto_version(ctx, version) \
+  SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, version, NULL)
+#define SSL_set_tlsext_host_name(s, name) \
+  SSL_ctrl(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)(name))
 
 typedef struct {
   SSL *ssl;
@@ -125,6 +454,18 @@ static int is_ip_literal(const char *host) {
     return 1;
   }
   return 0;
+}
+
+/* A host with `:` must be an IPv6 address inet_pton accepts. std/tls checks
+ * this before calling the backend; refusing here as well keeps a scoped or
+ * bracketed string (which getaddrinfo may resolve) from falling through to
+ * the DNS-name / SNI branch. */
+static int bad_colon_host(const char *host, char *err_buf, int32_t err_cap) {
+  if (!host || !strchr(host, ':') || is_ip_literal(host)) {
+    return 0;
+  }
+  set_err(err_buf, err_cap, "unsupported IPv6 host `%s`: give the bare address (no brackets, zone id or port)", host);
+  return 1;
 }
 
 static int64_t now_ms(void) {
@@ -403,6 +744,13 @@ static int server_alpn_select_cb(
 }
 
 const char *pion_tls_version(void) {
+  if (!ossl_ready(NULL, 0)) {
+    /* Written once, under g_ossl_once's happens-before, by the first caller
+     * that gets here; later callers read the same bytes. */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, ossl_fill_unavailable_version);
+    return g_ossl_version;
+  }
   return OpenSSL_version(OPENSSL_VERSION);
 }
 
@@ -415,6 +763,14 @@ static void *openssl_client_handshake(
     const char *alpn_csv,
     char *err_buf,
     int32_t err_cap) {
+  if (bad_colon_host(host, err_buf, err_cap)) {
+    return NULL;
+  }
+  if (!ossl_ready(err_buf, err_cap)) {
+    return NULL;
+  }
+  /* Only once TLS is usable: a program that falls back to plain I/O when TLS
+   * is unavailable keeps its own SIGPIPE disposition. */
   pthread_once(&g_sigpipe_once, ignore_sigpipe);
   drain_openssl_errors(NULL, 0);
 
@@ -466,7 +822,13 @@ static void *openssl_client_handshake(
     if (ip) {
       ok = (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host) == 1);
     } else {
-      ok = (SSL_set1_host(ssl, host) == 1);
+      /* The identity type is ours to decide: inet_pton said this is not an
+       * IP address, so it is verified as a DNS name through the DNS-only
+       * interface. SSL_set1_host is never used: 3.x / 4.x let it guess
+       * (through OpenSSL's own IPv4 parser, which differs between versions)
+       * and it is deprecated in 4.0. run_loader_e2e.sh checks that the
+       * binary references neither SSL_set1_host nor SSL_add1_host. */
+      ok = (X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), host, 0) == 1);
     }
   }
   if (ok && alpn_wire && alpn_wire_len > 0) {
@@ -655,7 +1017,6 @@ void *pion_tls_connect_ex(
     int32_t *out_fd,
     char *err_buf,
     int32_t err_cap) {
-  pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (out_fd) {
     *out_fd = -1;
   }
@@ -671,6 +1032,16 @@ void *pion_tls_connect_ex(
     }
     free(probe_wire);
   }
+
+  if (bad_colon_host(host, err_buf, err_cap)) {
+    return NULL;
+  }
+  /* Before any name lookup or socket: a host without a usable OpenSSL fails
+   * here and leaves no file descriptor behind. */
+  if (!ossl_ready(err_buf, err_cap)) {
+    return NULL;
+  }
+  pthread_once(&g_sigpipe_once, ignore_sigpipe);
 
   char port_str[16];
   snprintf(port_str, sizeof(port_str), "%d", (int)port);
@@ -998,11 +1369,15 @@ int32_t pion_tls_read_ex(
     }
     char errs[256];
     drain_openssl_errors(errs, sizeof(errs));
-    if (n == 0 && ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0 && !errs[0]) {
-      c->eof = 1;
-      return 0;
-    }
     c->io_err = 1;
+    if (n == 0 && ssl_err == SSL_ERROR_SYSCALL && saved_errno == 0 && !errs[0]) {
+      /* OpenSSL 1.1.1 reports a TCP close without close_notify this way (3.x
+       * and 4.x report it as SSL_ERROR_SSL "unexpected eof while reading").
+       * It is not a clean end of stream: the peer, or an attacker, may have
+       * cut the data short. Same Error as 3.x / 4.x on every version. */
+      set_err(err_buf, err_cap, "SSL_read failed: unexpected EOF (connection closed without close_notify)");
+      return -1;
+    }
     if (errs[0]) {
       set_err(err_buf, err_cap, "SSL_read failed (rc=%d, ssl_error=%d): %s", n, ssl_err, errs);
     } else if (saved_errno != 0) {
@@ -1070,13 +1445,16 @@ void *pion_tls_listen_ex(
     int32_t *out_port,
     char *err_buf,
     int32_t err_cap) {
-  pthread_once(&g_sigpipe_once, ignore_sigpipe);
   if (out_fd) {
     *out_fd = -1;
   }
   if (out_port) {
     *out_port = 0;
   }
+  if (!ossl_ready(err_buf, err_cap)) {
+    return NULL;
+  }
+  pthread_once(&g_sigpipe_once, ignore_sigpipe);
   drain_openssl_errors(NULL, 0);
 
   uint8_t *alpn_wire = NULL;

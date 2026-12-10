@@ -488,6 +488,7 @@ PION_SHARD=1/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/cas_pin_and_cstub_deps/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p122_arm64_guarded_dispatch/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/std/tls/e2e/run_e2e.sh" "$PIONC2"
+sh "$ROOT_DIR/std/tls/e2e/run_verify_e2e.sh" "$PIONC2"
 PION_SHARD=5/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 PION_SHARD=4/6 sh "$ROOT_DIR/tests/e2e/wave_j1_soundness/run_e2e.sh" "$PIONC2"
 # P145: PIR -> QBE native (dev/--release) + Wasm32 parity & regression suite.
