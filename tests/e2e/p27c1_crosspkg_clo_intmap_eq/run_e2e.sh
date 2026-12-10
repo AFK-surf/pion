@@ -157,7 +157,7 @@ struct Point {
   label : String
 }
 
-#[derive(Eq, Hash, Debug)]
+#[derive(Eq)]
 struct Rect {
   origin : Point
   nid : im::NodeId

@@ -456,6 +456,189 @@ pub fn ok(x : Int) -> Int {
 
 ---
 
+## Derive Diagnostics (`#derive(Json)`, `#derive(Show)`, `#json`)
+
+### E_DERIVE_UNKNOWN
+
+`#derive(...)` names something other than `Eq`, `Json` or `Show` (with a did-you-mean hint for a near miss), or `#derive(Json)` / `#derive(Show)` sits on something other than a `struct` or `enum`. Unknown derive names used to be ignored; they are errors now so a typo never compiles silently.
+
+```pion before
+#derive(Eq, Hash)
+pub struct Point {
+  x : Int
+}
+```
+
+```pion after
+#derive(Eq)
+pub struct Point {
+  x : Int
+}
+```
+
+### E_DERIVE_NO_PROVIDER
+
+`#derive(Json)` needs an import of a package exporting `pub trait WriteJson` and `pub trait FromJson` (the standard library's `json`), `#derive(Show)` one exporting `pub trait Show` (`fmt`), in the same file. Add `json = { std = true }` / `fmt = { std = true }` under `[dependencies]` in `pion.toml` and the `import`.
+
+```pion before
+#derive(Show)
+pub struct Empty {}
+```
+
+```pion after
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Empty {}
+```
+
+### E_DERIVE_AMBIGUOUS_PROVIDER
+
+Two imports of the file both provide the traits a derive needs (for example the standard `fmt` and a registry package with the same `Show` contract). Remove one of the imports from this file.
+
+```pion before
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg fmt2
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg app
+import "fmt"
+import "fmt2"
+
+#derive(Show)
+pub struct Empty {}
+```
+
+```pion after
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Empty {}
+```
+
+### E_DERIVE_ATTR
+
+A `#json(...)` attribute on a struct field or enum variant is not applied as written: an unknown key (`rename`, `default` and `skip` are the only ones; a variant takes only `rename`), a repeated key, a missing `= value`, `skip` without a `default` on a non-`Option` field, two members serialized under the same JSON key, any other attribute on a member, or `#json` on a type without `#derive(Json)`.
+
+```pion before
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Point {
+  #json(rename = "px")
+  x : Int
+}
+```
+
+```pion after
+// @pkg fmt
+pub trait Show {
+  show(self : Self, sb : StringBuilder) -> Unit
+}
+impl Show for Int {
+  fn show(self : Int, sb : StringBuilder) -> Unit {
+    sb.write_string(self.to_string())
+  }
+}
+// @pkg app
+import "fmt"
+
+#derive(Show)
+pub struct Point {
+  x : Int
+}
+```
+
+### E_DERIVE_UNSUPPORTED
+
+`#derive(Json)` cannot represent a field or payload type: `Float` (store a `Double`), `Bytes` and its views (store an `Array[Int]` or a base64 `String`), `FixedArray` / `ImmArray` (use `Array[T]`), a `Map` with non-`String` keys (JSON keys are strings), a function or a `dyn` value.
+
+```pion before
+// @pkg json
+pub struct DecodeError {
+  reason : String
+}
+pub struct Reader {
+  text : String
+}
+pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
+  Ok(false)
+}
+pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub trait WriteJson {
+  write_json(self : Self, sb : StringBuilder) -> Unit
+}
+pub trait FromJson {
+  fn read_json(r : Reader) -> Result[Self, DecodeError]
+}
+// @pkg app
+import "json"
+
+#derive(Json)
+pub struct Sample {
+  level : Float
+}
+```
+
+```pion after
+// @pkg json
+pub struct DecodeError {
+  reason : String
+}
+pub struct Reader {
+  text : String
+}
+pub fn Reader::begin_object(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub fn Reader::next_key(self : Reader) -> Result[Bool, DecodeError] {
+  Ok(false)
+}
+pub fn Reader::skip_value(self : Reader) -> Result[Unit, DecodeError] {
+  Ok(())
+}
+pub trait WriteJson {
+  write_json(self : Self, sb : StringBuilder) -> Unit
+}
+pub trait FromJson {
+  fn read_json(r : Reader) -> Result[Self, DecodeError]
+}
+// @pkg app
+import "json"
+
+#derive(Json)
+pub struct Sample {}
+```
+
 ## Cross-Language Agent Habit Diagnostics
 
 ### E_HABIT_ANGLE_GENERICS

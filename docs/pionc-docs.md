@@ -86,6 +86,12 @@ No `mut` fields, all fields `Send`; stored flat in arrays (no per-element alloca
 `E_TRAIT_NOT_IMPLEMENTED` (edit adds an `impl` skeleton), `E_TRAIT_METHOD_MISSING`, `E_TRAIT_METHOD_SIGNATURE`, `E_UNKNOWN_TRAIT`. `#derive(Eq)` gives structural `==`.
 Static methods (no `self`): `trait FromArg { fn parse_arg(s : String) -> Option[Self] }`, called by path through a bound (`[T : FromArg]`) or on an impl target type; not values (wrap in a closure), not `dyn`-safe.
 
+### derive | json,show,serialize,deserialize,debug,#json | §3.2 | `#derive(Json)` / `#derive(Show)`
+  import "json"   // json = { std = true }; `#derive(Show)` needs `import "fmt"`
+  #derive(Json, Show)
+  pub struct Conf { #json(rename = "listen-addr") addr : String  #json(default = 8080) port : Int  verbose : Option[Bool] }
+`json::to_string(c)` / `let c : Conf = json::from_str(text)?` (errors: `$.port: expected integer (Int), found string (byte 12)`), `fmt::show(c)`. Field attrs: `rename`, `default = <expr>`, `skip`. Enums: `"Empty"`, `{"Circle":1.5}`, `{"Rect":[1.0,2.0]}`. Generic types use `v.to_json_string()` / `T::from_json_str(text)` / `v.show_string()`; arrays `json::array_to_string` / `json::array_from_str`. `E_DERIVE_*`.
+
 ### dyn | dyn_trait | §3.2 | `dyn Trait`
 Trait objects; `x as dyn T`; object-safe traits only; `!Send`.
 

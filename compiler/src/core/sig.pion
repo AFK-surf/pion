@@ -31,6 +31,93 @@ fn format_type_params(tparams : Array[String]) -> String {
 }
 
 ///|
+/// `#json(rename = "...", default = <expr>, skip)` as source text.
+fn json_attr_text(a : JsonAttr) -> String {
+  let sb = StringBuilder()
+  sb.write_string("#json(")
+  let mut n = 0
+  match a.rename {
+    Some(r) => {
+      sb.write_string("rename = ")
+      stub_write_str_lit(sb, r)
+      n = n + 1
+    }
+    None => ()
+  }
+  match a.default_expr {
+    Some(e) => {
+      if n > 0 {
+        sb.write_string(", ")
+      }
+      sb.write_string("default = ")
+      stub_write_expr(sb, e)
+      n = n + 1
+    }
+    None => ()
+  }
+  if a.skip {
+    if n > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string("skip")
+  }
+  sb.write_string(")")
+  sb.to_string()
+}
+
+///|
+/// `#derive(Json, Show)` (without `Eq`, which keeps its own prefix) or `""`.
+fn derive_ext_text(json : Bool, show : Bool) -> String {
+  if json && show {
+    "#derive(Json, Show)"
+  } else if json {
+    "#derive(Json)"
+  } else if show {
+    "#derive(Show)"
+  } else {
+    ""
+  }
+}
+
+///|
+/// ` #derive(...) #json(field: ...)...` suffix of a `.pionsig` type line (after
+/// the closing `}`, where the line readers stop looking).
+fn derive_sig_suffix(json : Bool, show : Bool, names : Array[String], attrs : Array[Option[JsonAttr]]) -> String {
+  let d = derive_ext_text(json, show)
+  if d.length() == 0 {
+    return ""
+  }
+  let sb = StringBuilder()
+  sb.write_string(" ")
+  sb.write_string(d)
+  let mut i = 0
+  while i < names.length() {
+    match attrs[i] {
+      Some(a) => {
+        sb.write_string(" ")
+        sb.write_string(names[i])
+        sb.write_string("=")
+        // `.pionsig` is line-based: a multi-line default expression stays on one line.
+        let t = json_attr_text(a)
+        let mut k = 0
+        while k < t.length() {
+          let ch = t.code_unit_at(k)
+          if ch == 10 || ch == 13 {
+            sb.write_char(' ')
+          } else {
+            sb.write_substring(t, k, k + 1)
+          }
+          k = k + 1
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+///|
 pub fn format_struct_sig(sd : StructDecl) -> String {
   let sb = StringBuilder()
   if sd.derive_eq {
@@ -61,6 +148,15 @@ pub fn format_struct_sig(sd : StructDecl) -> String {
     i = i + 1
   }
   sb.write_string(" }")
+  if sd.derive_json || sd.derive_show {
+    let names : Array[String] = []
+    let attrs : Array[Option[JsonAttr]] = []
+    for f in sd.fields {
+      names.push(f.name)
+      attrs.push(f.json)
+    }
+    sb.write_string(derive_sig_suffix(sd.derive_json, sd.derive_show, names, attrs))
+  }
   sb.to_string()
 }
 
@@ -96,6 +192,15 @@ pub fn format_enum_sig(ed : EnumDecl) -> String {
     i = i + 1
   }
   sb.write_string(" }")
+  if ed.derive_json || ed.derive_show {
+    let names : Array[String] = []
+    let attrs : Array[Option[JsonAttr]] = []
+    for v in ed.variants {
+      names.push(v.name)
+      attrs.push(v.json)
+    }
+    sb.write_string(derive_sig_suffix(ed.derive_json, ed.derive_show, names, attrs))
+  }
   sb.to_string()
 }
 
@@ -13388,6 +13493,11 @@ fn emit_file_stub_with_syms(
         if sd.derive_eq {
           sb.write_string("#derive(Eq)\n")
         }
+        let dx = derive_ext_text(sd.derive_json, sd.derive_show)
+        if dx.length() > 0 {
+          sb.write_string(dx)
+          sb.write_string("\n")
+        }
         if sd.is_pub {
           sb.write_string("pub ")
         }
@@ -13401,6 +13511,14 @@ fn emit_file_stub_with_syms(
         let mut i = 0
         while i < sd.fields.length() {
           let fld = sd.fields[i]
+          match fld.json {
+            Some(a) => {
+              sb.write_string("  ")
+              sb.write_string(json_attr_text(a))
+              sb.write_string("\n")
+            }
+            None => ()
+          }
           sb.write_string("  ")
           if fld.is_priv {
             sb.write_string("priv ")
@@ -13420,6 +13538,11 @@ fn emit_file_stub_with_syms(
         if ed.derive_eq {
           sb.write_string("#derive(Eq)\n")
         }
+        let dx = derive_ext_text(ed.derive_json, ed.derive_show)
+        if dx.length() > 0 {
+          sb.write_string(dx)
+          sb.write_string("\n")
+        }
         if ed.is_pub {
           sb.write_string("pub ")
         }
@@ -13430,6 +13553,14 @@ fn emit_file_stub_with_syms(
         let mut i = 0
         while i < ed.variants.length() {
           let v = ed.variants[i]
+          match v.json {
+            Some(a) => {
+              sb.write_string("  ")
+              sb.write_string(json_attr_text(a))
+              sb.write_string("\n")
+            }
+            None => ()
+          }
           sb.write_string("  ")
           sb.write_string(v.name)
           if v.fields.length() > 0 {

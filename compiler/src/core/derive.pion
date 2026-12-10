@@ -1,0 +1,1597 @@
+///|
+// =============================================================================
+// `#derive(Json)` / `#derive(Show)` (SPEC.md §3.2 "Derives").
+//
+// Expansion happens once per type-check, after import aliases are resolved and
+// `pub use` references are rewritten (`tc_rewrite_reexport_refs`), and before
+// Pass 1 registers any declaration: every `struct` / `enum` carrying
+// `derive_json` / `derive_show` gets ordinary `impl` / method declarations
+// appended to its file's `decls`, which then go through exactly the same type
+// checking, monomorphization, native / Wasm32 code generation and `.pionstub`
+// handling as hand-written ones. Nothing here touches PIR, QBE or LLBC.
+//
+// - The compiler knows only the contract names: a file's import whose package
+//   exports `pub trait WriteJson` + `pub trait FromJson` provides `Json`, one
+//   exporting `pub trait Show` provides `Show` (std/json and std/fmt ship
+//   them); generated code calls the provider functions listed in SPEC §7.
+// - Non-generic types get trait impls. Generic types get bounded generic
+//   inherent methods instead (user traits have no generic impls yet), with the
+//   same method names, so `v.write_json(sb)` / `T::read_json(r)` read the same.
+// - Synthesized nodes carry spans `(file, origin line, DERIVE_COL_BASE |
+//   origin col << 12 | seq)`: unique keys for the checker's span maps, and
+//   `diag_new` maps them back to the field / variant / attribute they came from.
+// - `SourceFile.user_decls` keeps the expansion idempotent across re-checks and
+//   lets `source_view_pkg` hide it from stubs, `.pionsig`, lint and query.
+// =============================================================================
+
+///|
+struct DvCtx {
+  tc : TypeChecker
+  file : String
+  seqs : Map[String, Int]
+  /// Provider import aliases (`""` = none).
+  json : String
+  fmt : String
+  out : Array[Decl]
+  mut overflow : Bool
+  /// Per-type state.
+  mut ty_name : String
+  mut tparams : Array[String]
+  mut origin : Span
+  mut n_local : Int
+  /// Nested decode helpers already generated for the type (type text -> name).
+  helpers : Map[String, String]
+}
+
+///|
+fn dv_sp(c : DvCtx, origin : Span) -> Span {
+  let oc = if origin.col < 0 { 0 } else if origin.col > 262143 { 262143 } else { origin.col }
+  let key = origin.line.to_string() + ":" + oc.to_string()
+  let seq = match c.seqs.get(key) {
+    Some(n) => n
+    None => 0
+  }
+  if seq >= 4095 {
+    c.overflow = true
+  }
+  c.seqs.set(key, seq + 1)
+  Span::{ file: c.file, line: origin.line, col: DERIVE_COL_BASE + (oc << 12) + (seq & 4095) }
+}
+
+///|
+fn dv_s(c : DvCtx) -> Span {
+  dv_sp(c, c.origin)
+}
+
+///|
+fn dv_local(c : DvCtx, stem : String) -> String {
+  c.n_local = c.n_local + 1
+  "d__" + stem + c.n_local.to_string()
+}
+
+// ---- tiny AST builders ------------------------------------------------------
+
+///|
+fn dv_id(c : DvCtx, name : String) -> Expr {
+  EIdent(name, dv_s(c))
+}
+
+///|
+fn dv_str(c : DvCtx, s : String) -> Expr {
+  EString(s, dv_s(c))
+}
+
+///|
+fn dv_int(c : DvCtx, n : Int) -> Expr {
+  EInt(n.to_string(), dv_s(c))
+}
+
+///|
+fn dv_path(c : DvCtx, a : String, b : String, args : Array[Expr]) -> Expr {
+  let sp = dv_s(c)
+  ECall(EPath(a, b, dv_s(c)), args, sp)
+}
+
+///|
+fn dv_call(c : DvCtx, f : String, args : Array[Expr]) -> Expr {
+  let sp = dv_s(c)
+  ECall(EIdent(f, dv_s(c)), args, sp)
+}
+
+///|
+fn dv_m(c : DvCtx, recv : Expr, name : String, args : Array[Expr]) -> Expr {
+  EMethodCall(recv, name, args, dv_s(c))
+}
+
+///|
+fn dv_field(c : DvCtx, recv : Expr, name : String) -> Expr {
+  EField(recv, name, dv_s(c))
+}
+
+///|
+fn dv_try(c : DvCtx, e : Expr) -> Expr {
+  ETry(e, dv_s(c))
+}
+
+///|
+fn dv_x(c : DvCtx, e : Expr) -> Stmt {
+  SExpr(e, dv_s(c))
+}
+
+///|
+fn dv_let(c : DvCtx, name : String, is_mut : Bool, ty : TypeExpr, e : Expr) -> Stmt {
+  SLet(name, is_mut, ty, e, dv_s(c))
+}
+
+///|
+fn dv_set(c : DvCtx, name : String, e : Expr) -> Stmt {
+  SAssign(dv_id(c, name), e, dv_s(c))
+}
+
+///|
+fn dv_ret(c : DvCtx, e : Expr) -> Stmt {
+  SReturn(Some(e), dv_s(c))
+}
+
+///|
+fn dv_block(c : DvCtx, stmts : Array[Stmt]) -> Expr {
+  EBlock(stmts, dv_s(c))
+}
+
+///|
+fn dv_if(c : DvCtx, cond : Expr, then_ : Array[Stmt], else_ : Option[Expr]) -> Expr {
+  EIf(cond, then_, else_, dv_s(c))
+}
+
+///|
+fn dv_not(c : DvCtx, e : Expr) -> Expr {
+  EUnary("!", e, dv_s(c))
+}
+
+///|
+fn dv_bin(c : DvCtx, op : String, a : Expr, b : Expr) -> Expr {
+  EBinary(op, a, b, dv_s(c))
+}
+
+///|
+fn dv_ty(c : DvCtx, name : String, args : Array[TypeExpr]) -> TypeExpr {
+  TyName(name, args, dv_s(c))
+}
+
+///|
+fn dv_arm(c : DvCtx, pat : Pattern, body : Expr) -> MatchArm {
+  MatchArm::{ pat, guard_expr: None, body, span: dv_s(c), or_group: 0 }
+}
+
+///|
+fn dv_pvar(c : DvCtx, qual : String, name : String, subs : Array[Pattern], has_paren : Bool) -> Pattern {
+  PVariant(qual, name, subs, has_paren, dv_s(c))
+}
+
+///|
+fn dv_wstr(c : DvCtx, s : String) -> Stmt {
+  dv_x(c, dv_m(c, dv_id(c, "sb"), "write_string", [dv_str(c, s)]))
+}
+
+///|
+fn dv_param(c : DvCtx, name : String, ty : TypeExpr) -> Param {
+  Param::{
+    name,
+    is_mut: false,
+    is_into: false,
+    ty,
+    label_kind: 0,
+    default_expr: None,
+    span: dv_s(c),
+  }
+}
+
+///|
+/// `Self` written out: `Name` or `Name[T1, ...]`.
+fn dv_self_ty(c : DvCtx) -> TypeExpr {
+  let args : Array[TypeExpr] = []
+  for tp in c.tparams {
+    args.push(dv_ty(c, tp, []))
+  }
+  dv_ty(c, c.ty_name, args)
+}
+
+///|
+fn dv_result_ty(c : DvCtx, t : TypeExpr) -> TypeExpr {
+  dv_ty(c, "Result", [t, dv_ty(c, c.json + "::DecodeError", [])])
+}
+
+///|
+fn dv_fn(
+  c : DvCtx,
+  is_pub : Bool,
+  recv : String,
+  name : String,
+  bound : String,
+  params : Array[Param],
+  ret : TypeExpr,
+  body : Array[Stmt],
+) -> FnDecl {
+  let bounds : Array[TypeBound] = []
+  if bound.length() > 0 && bound != "@none" {
+    for tp in c.tparams {
+      bounds.push(TypeBound::{ param: tp, traits: [bound] })
+    }
+  }
+  FnDecl::{
+    is_pub,
+    no_io: false,
+    is_into: false,
+    is_verify: false,
+    is_verify_opaque: false,
+    receiver_type: recv,
+    name,
+    type_params: if bound.length() > 0 { c.tparams } else { [] },
+    type_bounds: bounds,
+    params,
+    ret_ty: ret,
+    body,
+    span: dv_s(c),
+    lparen_span: dv_s(c),
+  }
+}
+
+///|
+/// Emits `body` either as `impl <trait> for Name { fn <name>... }` (non-generic
+/// type) or as the bounded generic inherent method `fn Name::<name>[T : trait]`.
+fn dv_emit_method(
+  c : DvCtx,
+  is_pub : Bool,
+  trait_name : String,
+  name : String,
+  params : Array[Param],
+  ret : TypeExpr,
+  body : Array[Stmt],
+) -> Unit {
+  if c.tparams.length() == 0 {
+    let m = dv_fn(c, true, c.ty_name, name, "", params, ret, body)
+    c.out.push(
+      DImpl(ImplDecl::{
+        is_pub,
+        is_verify: false,
+        type_params: [],
+        type_bounds: [],
+        trait_name,
+        target_type: c.ty_name,
+        target_type_args: [],
+        methods: [m],
+        span: dv_s(c),
+      }),
+    )
+  } else {
+    c.out.push(DFn(dv_fn(c, is_pub, c.ty_name, name, trait_name, params, ret, body)))
+  }
+}
+
+// ---- type shapes -------------------------------------------------------------
+
+///|
+/// `t` with synthesized spans (generated code never reuses the user's type
+/// spans, so no fix-it can rewrite a field type through it).
+fn dv_rty(c : DvCtx, t : TypeExpr) -> TypeExpr {
+  match t {
+    TyName(n, args, _) => {
+      let a2 : Array[TypeExpr] = []
+      for a in args {
+        a2.push(dv_rty(c, a))
+      }
+      TyName(n, a2, dv_s(c))
+    }
+    TyFn(ps, r, _) => {
+      let p2 : Array[TypeExpr] = []
+      for a in ps {
+        p2.push(dv_rty(c, a))
+      }
+      TyFn(p2, dv_rty(c, r), dv_s(c))
+    }
+    TyTuple(es, _) => {
+      let e2 : Array[TypeExpr] = []
+      for a in es {
+        e2.push(dv_rty(c, a))
+      }
+      TyTuple(e2, dv_s(c))
+    }
+    TyDynTrait(n, _) => TyDynTrait(n, dv_s(c))
+    TyMissing(_) => TyMissing(dv_s(c))
+  }
+}
+
+///|
+fn dv_container(t : TypeExpr) -> (String, Array[TypeExpr]) {
+  match t {
+    TyName(n, args, _) =>
+    if (n == "Option" || n == "Array" || n == "FixedArray" || n == "ImmArray") && args.length() == 1 {
+      (n, args)
+    } else if n == "Map" && args.length() == 2 {
+      (n, args)
+    } else {
+      ("", args)
+    }
+    TyTuple(es, _) => ("tuple", es)
+    _ => ("", [])
+  }
+}
+
+///|
+fn dv_argless(t : TypeExpr) -> Bool {
+  match t {
+    TyName(_, args, _) => args.length() == 0
+    _ => false
+  }
+}
+
+///|
+fn dv_ty_name(t : TypeExpr) -> String {
+  match t {
+    TyName(n, _, _) => n
+    _ => ""
+  }
+}
+
+///|
+/// Field / payload types `#derive(Json)` cannot represent (`E_DERIVE_UNSUPPORTED`),
+/// with the reason; `""` when supported.
+fn dv_json_unsupported(t : TypeExpr) -> String {
+  match t {
+    TyName(n, args, _) => {
+      if n == "Float" || n == "Float32" {
+        return "`Float` has no shortest round-trip JSON form yet; store the value as `Double`"
+      }
+      if n == "Bytes" || n == "ImmBytes" || n == "BytesView" || n == "ImmBytesView" {
+        return "`" + n + "` has no agreed JSON form (serde writes an array of numbers, Go base64); store an `Array[Int]` or a base64 `String`"
+      }
+      if n == "Map" && args.length() == 2 && dv_ty_name(args[0]) != "String" {
+        return "JSON object keys are strings: use `Map[String, V]`"
+      }
+      if (n == "FixedArray" || n == "ImmArray") && args.length() == 1 {
+        return "`" + n + "` cannot be decoded without a length; use `Array[T]`"
+      }
+      for a in args {
+        let r = dv_json_unsupported(a)
+        if r.length() > 0 {
+          return r
+        }
+      }
+      ""
+    }
+    TyTuple(es, _) => {
+      for a in es {
+        let r = dv_json_unsupported(a)
+        if r.length() > 0 {
+          return r
+        }
+      }
+      ""
+    }
+    TyFn(_, _, _) => "a function value has no JSON form"
+    TyDynTrait(_, _) => "a `dyn` trait object has no JSON form"
+    TyMissing(_) => ""
+  }
+}
+
+///|
+fn dv_used_tparams(tps : Array[String], t : TypeExpr) -> Array[String] {
+  let out : Array[String] = []
+  for tp in tps {
+    if dv_mentions_tparam(t, [tp]) {
+      out.push(tp)
+    }
+  }
+  out
+}
+
+///|
+fn dv_mentions_tparam(t : TypeExpr, tps : Array[String]) -> Bool {
+  match t {
+    TyName(n, args, _) => {
+      for tp in tps {
+        if tp == n {
+          return true
+        }
+      }
+      for a in args {
+        if dv_mentions_tparam(a, tps) {
+          return true
+        }
+      }
+      false
+    }
+    TyTuple(es, _) | TyFn(es, _, _) => {
+      for a in es {
+        if dv_mentions_tparam(a, tps) {
+          return true
+        }
+      }
+      match t {
+        TyFn(_, r, _) => dv_mentions_tparam(r, tps)
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// JSON text of a key as written into the output (`"name"`): the escapes of
+/// std/json's `write_json_string` (keys are valid UTF-8, checked by the
+/// parser); `std/json/e2e` pins the two against each other for 0x00-0x1F,
+/// `"` and `\\`.
+fn dv_json_key(k : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('"')
+  let n = k.length()
+  let mut i = 0
+  while i < n {
+    let ch = k.code_unit_at(i)
+    if ch == 34 {
+      sb.write_string("\\\"")
+    } else if ch == 92 {
+      sb.write_string("\\\\")
+    } else if ch == 10 {
+      sb.write_string("\\n")
+    } else if ch == 13 {
+      sb.write_string("\\r")
+    } else if ch == 9 {
+      sb.write_string("\\t")
+    } else if ch == 8 {
+      sb.write_string("\\b")
+    } else if ch == 12 {
+      sb.write_string("\\f")
+    } else if ch < 32 {
+      let hx = "0123456789abcdef"
+      sb.write_string("\\u00")
+      sb.write_substring(hx, ch / 16, ch / 16 + 1)
+      sb.write_substring(hx, ch % 16, ch % 16 + 1)
+    } else {
+      sb.write_substring(k, i, i + 1)
+    }
+    i = i + 1
+  }
+  sb.write_char('"')
+  sb.to_string()
+}
+
+// ---- Json: encode --------------------------------------------------------------
+
+///|
+/// Statements writing `v` (of type `t`) as JSON into `sb`.
+fn dv_enc(c : DvCtx, t : TypeExpr, v : Expr, out : Array[Stmt]) -> Unit {
+  let (k, args) = dv_container(t)
+  let sb = fn() { dv_id(c, "sb") }
+  if k == "" {
+    out.push(dv_x(c, dv_m(c, v, "write_json", [sb()])))
+    return
+  }
+  if k == "tuple" {
+    let names : Array[String] = []
+    for _a in args {
+      names.push(dv_local(c, "t"))
+    }
+    out.push(SLetTuple(names, TyMissing(dv_s(c)), v, dv_s(c)))
+    let mut i = 0
+    while i < args.length() {
+      out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar(if i == 0 { "[" } else { "," }, dv_s(c))])))
+      dv_enc(c, args[i], dv_id(c, names[i]), out)
+      i = i + 1
+    }
+    out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("]", dv_s(c))])))
+    return
+  }
+  let elem = if k == "Map" { args[1] } else { args[0] }
+  if dv_argless(elem) && (k == "Option" || k == "Array" || k == "Map") {
+    let f = if k == "Option" { "write_option" } else if k == "Array" { "write_array" } else { "write_map" }
+    out.push(dv_x(c, dv_path(c, c.json, f, [sb(), v])))
+    return
+  }
+  if k == "Option" {
+    let x = dv_local(c, "x")
+    let some_body : Array[Stmt] = []
+    dv_enc(c, elem, dv_id(c, x), some_body)
+    out.push(
+      dv_x(
+        c,
+        EMatch(
+          v,
+          [
+            dv_arm(c, dv_pvar(c, "", "Some", [PIdent(x, dv_s(c))], true), dv_block(c, some_body)),
+            dv_arm(c, dv_pvar(c, "", "None", [], false), dv_block(c, [dv_wstr(c, "null")])),
+          ],
+          dv_s(c),
+        ),
+      ),
+    )
+    return
+  }
+  if k == "Map" {
+    let ks = dv_local(c, "ks")
+    let i = dv_local(c, "i")
+    let key = dv_local(c, "k")
+    let x = dv_local(c, "x")
+    out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("{", dv_s(c))])))
+    out.push(dv_let(c, ks, false, TyMissing(dv_s(c)), dv_path(c, c.json, "sorted_keys", [v])))
+    let body : Array[Stmt] = []
+    body.push(
+      dv_x(c, dv_if(c, dv_bin(c, ">", dv_id(c, i), dv_int(c, 0)), [dv_x(c, dv_m(c, sb(), "write_char", [EChar(",", dv_s(c))]))], None)),
+    )
+    body.push(dv_x(c, dv_path(c, c.json, "write_json_string", [sb(), dv_id(c, key)])))
+    body.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar(":", dv_s(c))])))
+    let some_body : Array[Stmt] = []
+    dv_enc(c, elem, dv_id(c, x), some_body)
+    body.push(
+      dv_x(
+        c,
+        EMatch(
+          dv_m(c, v, "get", [dv_id(c, key)]),
+          [
+            dv_arm(c, dv_pvar(c, "", "Some", [PIdent(x, dv_s(c))], true), dv_block(c, some_body)),
+            dv_arm(c, dv_pvar(c, "", "None", [], false), EUnit(dv_s(c))),
+          ],
+          dv_s(c),
+        ),
+      ),
+    )
+    out.push(SForIn(i, key, dv_id(c, ks), body, dv_s(c)))
+    out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("}", dv_s(c))])))
+    return
+  }
+  // Array / FixedArray / ImmArray with a nested element type.
+  let i = dv_local(c, "i")
+  let x = dv_local(c, "x")
+  out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("[", dv_s(c))])))
+  let body : Array[Stmt] = []
+  body.push(
+    dv_x(c, dv_if(c, dv_bin(c, ">", dv_id(c, i), dv_int(c, 0)), [dv_x(c, dv_m(c, sb(), "write_char", [EChar(",", dv_s(c))]))], None)),
+  )
+  dv_enc(c, elem, dv_id(c, x), body)
+  out.push(SForIn(i, x, v, body, dv_s(c)))
+  out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("]", dv_s(c))])))
+}
+
+// ---- Json: decode --------------------------------------------------------------
+
+///|
+/// An expression of type `Result[t, DecodeError]` reading one `t` from `r`;
+/// always used as the initializer of a `let` annotated with that type, which
+/// drives inference of the generic provider / helper calls.
+fn dv_dec(c : DvCtx, t : TypeExpr) -> Expr {
+  let (k, args) = dv_container(t)
+  let r = dv_id(c, "r")
+  if k == "" {
+    // `Int::read_json(r)`, `T::read_json(r)`, `pkg::Item::read_json(r)`,
+    // `Page::read_json(r)` (generic, inferred from the annotation).
+    return dv_path(c, dv_ty_name(t), "read_json", [r])
+  }
+  if k != "tuple" {
+    let elem = if k == "Map" { args[1] } else { args[0] }
+    if dv_argless(elem) && (k == "Option" || k == "Array" || k == "Map") {
+      let f = if k == "Option" { "read_option" } else if k == "Array" { "read_array" } else { "read_map" }
+      return dv_path(c, c.json, f, [r])
+    }
+  }
+  let key = type_expr_to_string(t)
+  let name = match c.helpers.get(key) {
+    Some(n) => n
+    None => {
+      let n = "d__read_" + c.helpers.length().to_string()
+      c.helpers.set(key, n)
+      dv_dec_helper(c, n, k, args, t)
+      n
+    }
+  }
+  dv_path(c, c.ty_name, name, [dv_id(c, "r")])
+}
+
+///|
+/// `let <v> : Result[t, DecodeError] = <dv_dec(t)>`, then `let <x> : t` from it:
+/// `v?` when `wrap` is `None`, otherwise
+/// `match v { Ok(d) => d, Err(e) => return Err(<wrap(e)>) }` (the non-generic
+/// `key_error` / `index_error` keep one copy of the path code per program
+/// instead of one generic instance per field type).
+fn dv_read_into(c : DvCtx, t : TypeExpr, x : String, wrap : Option[(Expr) -> Expr], out : Array[Stmt]) -> Unit {
+  let v = dv_local(c, "v")
+  out.push(dv_let(c, v, false, dv_result_ty(c, t), dv_dec(c, t)))
+  out.push(dv_let(c, x, false, t, dv_unwrap(c, dv_id(c, v), wrap)))
+}
+
+///|
+fn dv_unwrap(c : DvCtx, v : Expr, wrap : Option[(Expr) -> Expr]) -> Expr {
+  match wrap {
+    None => dv_try(c, v)
+    Some(w) => {
+      let ok = dv_local(c, "ok")
+      let er = dv_local(c, "e")
+      EMatch(
+        v,
+        [
+          dv_arm(c, dv_pvar(c, "", "Ok", [PIdent(ok, dv_s(c))], true), dv_id(c, ok)),
+          dv_arm(c, dv_pvar(c, "", "Err", [PIdent(er, dv_s(c))], true), dv_block(c, [dv_ret(c, dv_call(c, "Err", [w(dv_id(c, er))]))])),
+        ],
+        dv_s(c),
+      )
+    }
+  }
+}
+
+///|
+/// Private helper `fn Name::d__read_<n>(r) -> Result[t, DecodeError]` for a
+/// nested container type (its own `?` cannot skip the caller's path wrap).
+fn dv_dec_helper(c : DvCtx, name : String, k : String, args : Array[TypeExpr], t : TypeExpr) -> Unit {
+  let body : Array[Stmt] = []
+  let r = fn() { dv_id(c, "r") }
+  if k == "Option" {
+    body.push(dv_x(c, dv_if(c, dv_m(c, r(), "take_null", []), [dv_ret(c, dv_call(c, "Ok", [dv_id(c, "None")]))], None)))
+    let x = dv_local(c, "x")
+    dv_read_into(c, args[0], x, None, body)
+    body.push(dv_x(c, dv_call(c, "Ok", [dv_call(c, "Some", [dv_id(c, x)])])))
+  } else if k == "Map" {
+    let m = dv_local(c, "m")
+    let key = dv_local(c, "k")
+    body.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_object", []))))
+    body.push(dv_let(c, m, false, t, dv_call(c, "Map", [EArrayLit([], dv_s(c))])))
+    let loop : Array[Stmt] = []
+    loop.push(dv_let(c, key, false, TyMissing(dv_s(c)), dv_m(c, r(), "key", [])))
+    loop.push(
+      dv_x(c, dv_if(c, dv_m(c, dv_id(c, m), "contains", [dv_id(c, key)]), [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "duplicate_key", [])]))], None)),
+    )
+    let x = dv_local(c, "x")
+    dv_read_into(c, args[1], x, Some(fn(e) { dv_path(c, c.json, "key_error", [e, dv_id(c, key)]) }), loop)
+    loop.push(dv_x(c, dv_m(c, dv_id(c, m), "set", [dv_id(c, key), dv_id(c, x)])))
+    body.push(SWhile(dv_try(c, dv_m(c, r(), "next_key", [])), loop, dv_s(c)))
+    body.push(dv_x(c, dv_call(c, "Ok", [dv_id(c, m)])))
+  } else if k == "tuple" {
+    body.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_array", []))))
+    let n = args.length()
+    let xs : Array[Expr] = []
+    let mut i = 0
+    while i < n {
+      let ii = i
+      body.push(
+        dv_x(
+          c,
+          dv_if(
+            c,
+            dv_not(c, dv_try(c, dv_m(c, r(), "next_element", []))),
+            [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "short_array", [dv_int(c, ii), dv_int(c, n)])]))],
+            None,
+          ),
+        ),
+      )
+      let x = dv_local(c, "x")
+      dv_read_into(c, args[i], x, Some(fn(e) { dv_path(c, c.json, "index_error", [e, dv_int(c, ii)]) }), body)
+      xs.push(dv_id(c, x))
+      i = i + 1
+    }
+    body.push(dv_x(c, dv_try(c, dv_m(c, r(), "end_array", [dv_int(c, n)]))))
+    body.push(dv_x(c, dv_call(c, "Ok", [ETuple(xs, dv_s(c))])))
+  } else {
+    // Array
+    let out = dv_local(c, "out")
+    let i = dv_local(c, "i")
+    body.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_array", []))))
+    body.push(dv_let(c, out, false, t, EArrayLit([], dv_s(c))))
+    body.push(dv_let(c, i, true, TyMissing(dv_s(c)), dv_int(c, 0)))
+    let loop : Array[Stmt] = []
+    let x = dv_local(c, "x")
+    dv_read_into(c, args[0], x, Some(fn(e) { dv_path(c, c.json, "index_error", [e, dv_id(c, i)]) }), loop)
+    loop.push(dv_x(c, dv_m(c, dv_id(c, out), "push", [dv_id(c, x)])))
+    loop.push(dv_set(c, i, dv_bin(c, "+", dv_id(c, i), dv_int(c, 1))))
+    body.push(SWhile(dv_try(c, dv_m(c, r(), "next_element", [])), loop, dv_s(c)))
+    body.push(dv_x(c, dv_call(c, "Ok", [dv_id(c, out)])))
+  }
+  let reader_ty = dv_ty(c, c.json + "::Reader", [])
+  // Only the type parameters `t` mentions: an unused one could not be inferred
+  // at the call site (`Pair[A, B]` reading an `Array[Array[A]]` field).
+  let saved = c.tparams
+  c.tparams = dv_used_tparams(saved, t)
+  let generic = c.tparams.length() > 0
+  c.out.push(
+    DFn(dv_fn(c, false, c.ty_name, name, if generic { c.json + "::FromJson" } else { "" }, [dv_param(c, "r", reader_ty)], dv_result_ty(c, t), body)),
+  )
+  c.tparams = saved
+}
+
+///|
+/// `Name::d__default_<field>()`: the `#json(default = expr)` expression in a
+/// function of its own, so it sees only top-level names (no generated locals).
+fn dv_default_fn(c : DvCtx, field : String, t : TypeExpr, e : Expr) -> Expr {
+  let name = "d__default_" + field
+  // Only the type parameters `t` mentions: an unused one could not be inferred
+  // at the call site (`Pair[A, B]` reading an `Array[Array[A]]` field).
+  let saved = c.tparams
+  c.tparams = dv_used_tparams(saved, t)
+  let generic = c.tparams.length() > 0
+  // `d__dflt_<field>(<expr>)`: as a call argument, a type mismatch is reported
+  // on the user's expression itself (`tc_err` rewords the message).
+  let idn = "d__dflt_" + field
+  let bound = if generic { "@none" } else { "" }
+  c.out.push(DFn(dv_fn(c, false, c.ty_name, idn, bound, [dv_param(c, "d__v", dv_rty(c, t))], dv_rty(c, t), [dv_x(c, dv_id(c, "d__v"))])))
+  let call = ECall(EPath(c.ty_name, idn, dv_s(c)), [e], dv_s(c))
+  c.out.push(DFn(dv_fn(c, false, c.ty_name, name, bound, [], dv_rty(c, t), [dv_x(c, call)])))
+  c.tparams = saved
+  dv_path(c, c.ty_name, name, [])
+}
+
+///|
+fn dv_field_key(f : FieldDecl) -> String {
+  match f.json {
+    Some(a) =>
+    match a.rename {
+      Some(r) => r
+      None => f.name
+    }
+    None => f.name
+  }
+}
+
+///|
+fn dv_field_skip(f : FieldDecl) -> Bool {
+  match f.json {
+    Some(a) => a.skip
+    None => false
+  }
+}
+
+///|
+fn dv_json_struct(c : DvCtx, sd : StructDecl) -> Unit {
+  let j = c.json
+  // encode
+  let enc : Array[Stmt] = []
+  let mut first = true
+  for f in sd.fields {
+    let skip = dv_field_skip(f)
+    let key = dv_field_key(f)
+    if skip {
+      continue
+    }
+    c.origin = f.span
+    enc.push(dv_wstr(c, (if first { "{" } else { "," }) + dv_json_key(key) + ":"))
+    first = false
+    dv_enc(c, dv_rty(c, f.ty), dv_field(c, dv_id(c, "self"), f.name), enc)
+  }
+  c.origin = sd.derive_span
+  enc.push(dv_wstr(c, if first { "{}" } else { "}" }))
+  dv_emit_method(
+    c,
+    sd.is_pub,
+    j + "::WriteJson",
+    "write_json",
+    [dv_param(c, "self", dv_self_ty(c)), dv_param(c, "sb", dv_ty(c, "StringBuilder", []))],
+    dv_ty(c, "Unit", []),
+    enc,
+  )
+  // decode
+  let dec : Array[Stmt] = []
+  let slots : Array[String] = []
+  let seen : Array[String] = []
+  for f in sd.fields {
+    c.origin = f.span
+    let s = dv_local(c, "f")
+    slots.push(s)
+    let is_opt = p_type_expr_is_option(f.ty)
+    let slot_ty = if is_opt { dv_rty(c, f.ty) } else { dv_ty(c, "Option", [dv_rty(c, f.ty)]) }
+    dec.push(dv_let(c, s, true, slot_ty, dv_id(c, "None")))
+    if is_opt {
+      let sn = dv_local(c, "seen")
+      seen.push(sn)
+      dec.push(dv_let(c, sn, true, TyMissing(dv_s(c)), EBool(false, dv_s(c))))
+    } else {
+      seen.push("")
+    }
+  }
+  c.origin = sd.derive_span
+  dec.push(dv_x(c, dv_try(c, dv_m(c, dv_id(c, "r"), "begin_object", []))))
+  let mut chain : Option[Expr] = Some(dv_block(c, [dv_x(c, dv_try(c, dv_m(c, dv_id(c, "r"), "skip_value", [])))]))
+  let mut fi = sd.fields.length() - 1
+  while fi >= 0 {
+    let f = sd.fields[fi]
+    if !dv_field_skip(f) {
+      c.origin = f.span
+      let key = dv_field_key(f)
+      let s = slots[fi]
+      let br : Array[Stmt] = []
+      let dup = [dv_ret(c, dv_call(c, "Err", [dv_m(c, dv_id(c, "r"), "duplicate_key", [])]))]
+      if seen[fi].length() > 0 {
+        br.push(dv_x(c, dv_if(c, dv_id(c, seen[fi]), dup, None)))
+        br.push(dv_set(c, seen[fi], EBool(true, dv_s(c))))
+        let x = dv_local(c, "x")
+        dv_read_into(c, dv_rty(c, f.ty), x, Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, key)]) }), br)
+        br.push(dv_set(c, s, dv_id(c, x)))
+      } else {
+        br.push(dv_x(c, dv_if(c, EIs(dv_id(c, s), dv_pvar(c, "", "Some", [PWild(dv_s(c))], true), dv_s(c)), dup, None)))
+        let x = dv_local(c, "x")
+        dv_read_into(c, dv_rty(c, f.ty), x, Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, key)]) }), br)
+        br.push(dv_set(c, s, dv_call(c, "Some", [dv_id(c, x)])))
+      }
+      chain = Some(dv_if(c, dv_m(c, dv_id(c, "r"), "key_is", [dv_str(c, key)]), br, chain))
+    }
+    fi = fi - 1
+  }
+  c.origin = sd.derive_span
+  let loop_body = match chain {
+    Some(EBlock(stmts, _)) => stmts
+    Some(e) => [dv_x(c, e)]
+    None => []
+  }
+  dec.push(SWhile(dv_try(c, dv_m(c, dv_id(c, "r"), "next_key", [])), loop_body, dv_s(c)))
+  let inits : Array[FieldInit] = []
+  fi = 0
+  while fi < sd.fields.length() {
+    let f = sd.fields[fi]
+    c.origin = f.span
+    let s = slots[fi]
+    let skip = dv_field_skip(f)
+    let key = dv_field_key(f)
+    let dflt = match f.json {
+      Some(a) => a.default_expr
+      None => None
+    }
+    let missing = match dflt {
+      Some(e) => dv_default_fn(c, f.name, f.ty, e)
+      None =>
+      if seen[fi].length() > 0 {
+        dv_id(c, "None")
+      } else {
+        dv_block(c, [dv_ret(c, dv_call(c, "Err", [dv_m(c, dv_id(c, "r"), "missing_key", [dv_str(c, key)])]))])
+      }
+    }
+    let value = if skip {
+      missing
+    } else if seen[fi].length() > 0 {
+      match dflt {
+        Some(_) => dv_if(c, dv_id(c, seen[fi]), [dv_x(c, dv_id(c, s))], Some(dv_block(c, [dv_x(c, missing)])))
+        None => dv_id(c, s)
+      }
+    } else {
+      let x = dv_local(c, "x")
+      EMatch(
+        dv_id(c, s),
+        [
+          dv_arm(c, dv_pvar(c, "", "Some", [PIdent(x, dv_s(c))], true), dv_id(c, x)),
+          dv_arm(c, dv_pvar(c, "", "None", [], false), missing),
+        ],
+        dv_s(c),
+      )
+    }
+    inits.push(FieldInit::{ name: f.name, value, span: dv_s(c) })
+    fi = fi + 1
+  }
+  c.origin = sd.derive_span
+  dec.push(dv_x(c, dv_call(c, "Ok", [EStructLit(c.ty_name, None, inits, dv_s(c))])))
+  dv_emit_method(
+    c,
+    sd.is_pub,
+    j + "::FromJson",
+    "read_json",
+    [dv_param(c, "r", dv_ty(c, j + "::Reader", []))],
+    dv_result_ty(c, dv_self_ty(c)),
+    dec,
+  )
+}
+
+///|
+fn dv_variant_key(v : VariantDecl) -> String {
+  match v.json {
+    Some(a) =>
+    match a.rename {
+      Some(r) => r
+      None => v.name
+    }
+    None => v.name
+  }
+}
+
+///|
+fn dv_json_enum(c : DvCtx, ed : EnumDecl) -> Unit {
+  let j = c.json
+  let names = StringBuilder()
+  for v in ed.variants {
+    if names.length() > 0 {
+      names.write_string(", ")
+    }
+    names.write_string(dv_variant_key(v))
+  }
+  let names_s = names.to_string()
+  // encode
+  let arms : Array[MatchArm] = []
+  for v in ed.variants {
+    c.origin = v.span
+    let key = dv_variant_key(v)
+    let body : Array[Stmt] = []
+    let subs : Array[Pattern] = []
+    let vars : Array[String] = []
+    for _t in v.fields {
+      let a = dv_local(c, "a")
+      vars.push(a)
+      subs.push(PIdent(a, dv_s(c)))
+    }
+    if v.fields.length() == 0 {
+      body.push(dv_wstr(c, dv_json_key(key)))
+    } else if v.fields.length() == 1 {
+      body.push(dv_wstr(c, "{" + dv_json_key(key) + ":"))
+      dv_enc(c, dv_rty(c, v.fields[0]), dv_id(c, vars[0]), body)
+      body.push(dv_x(c, dv_m(c, dv_id(c, "sb"), "write_char", [EChar("}", dv_s(c))])))
+    } else {
+      body.push(dv_wstr(c, "{" + dv_json_key(key) + ":["))
+      let mut i = 0
+      while i < v.fields.length() {
+        if i > 0 {
+          body.push(dv_x(c, dv_m(c, dv_id(c, "sb"), "write_char", [EChar(",", dv_s(c))])))
+        }
+        dv_enc(c, dv_rty(c, v.fields[i]), dv_id(c, vars[i]), body)
+        i = i + 1
+      }
+      body.push(dv_wstr(c, "]}"))
+    }
+    arms.push(dv_arm(c, dv_pvar(c, c.ty_name, v.name, subs, v.fields.length() > 0), dv_block(c, body)))
+  }
+  c.origin = ed.derive_span
+  dv_emit_method(
+    c,
+    ed.is_pub,
+    j + "::WriteJson",
+    "write_json",
+    [dv_param(c, "self", dv_self_ty(c)), dv_param(c, "sb", dv_ty(c, "StringBuilder", []))],
+    dv_ty(c, "Unit", []),
+    [dv_x(c, EMatch(dv_id(c, "self"), arms, dv_s(c)))],
+  )
+  // decode
+  let r = fn() { dv_id(c, "r") }
+  let dec : Array[Stmt] = []
+  // String form: payload-less variants. The string is read once (a long
+  // string never gets rescanned per variant).
+  let str_stmts : Array[Stmt] = []
+  let sv = dv_local(c, "s")
+  str_stmts.push(dv_let(c, sv, false, TyMissing(dv_s(c)), dv_try(c, dv_m(c, r(), "read_string", []))))
+  for v in ed.variants {
+    if v.fields.length() == 0 {
+      c.origin = v.span
+      str_stmts.push(
+        dv_x(
+          c,
+          dv_if(
+            c,
+            dv_bin(c, "==", dv_id(c, sv), dv_str(c, dv_variant_key(v))),
+            [dv_ret(c, dv_call(c, "Ok", [EPath(c.ty_name, v.name, dv_s(c))]))],
+            None,
+          ),
+        ),
+      )
+    }
+  }
+  c.origin = ed.derive_span
+  str_stmts.push(dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "unknown_variant_named", [dv_id(c, sv), dv_str(c, names_s)])])))
+  dec.push(dv_x(c, dv_if(c, dv_m(c, r(), "peek_string", []), str_stmts, None)))
+  dec.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_object", []))))
+  dec.push(
+    dv_x(
+      c,
+      dv_if(c, dv_not(c, dv_try(c, dv_m(c, r(), "next_key", []))), [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "expected_variant", [dv_str(c, names_s)])]))], None),
+    ),
+  )
+  let out = dv_local(c, "out")
+  let mut chain : Option[Expr] = Some(dv_block(c, [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "unknown_variant", [dv_str(c, names_s)])]))]))
+  let mut vi = ed.variants.length() - 1
+  while vi >= 0 {
+    let v = ed.variants[vi]
+    c.origin = v.span
+    let key = dv_variant_key(v)
+    let br : Array[Stmt] = []
+    if v.fields.length() == 0 {
+      br.push(dv_x(c, dv_try(c, dv_m(c, r(), "expect_null", []))))
+      br.push(dv_x(c, EPath(c.ty_name, v.name, dv_s(c))))
+    } else if v.fields.length() == 1 {
+      let x = dv_local(c, "x")
+      dv_read_into(c, dv_rty(c, v.fields[0]), x, Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, key)]) }), br)
+      br.push(dv_x(c, ECall(EPath(c.ty_name, v.name, dv_s(c)), [dv_id(c, x)], dv_s(c))))
+    } else {
+      // `{"V":[a, b]}`: one helper per variant reads the array.
+      let hname = "d__read_variant_" + vi.to_string()
+      let hb : Array[Stmt] = []
+      hb.push(dv_x(c, dv_try(c, dv_m(c, r(), "begin_array", []))))
+      let n = v.fields.length()
+      let xs : Array[Expr] = []
+      let mut i = 0
+      while i < n {
+        let ii = i
+        hb.push(
+          dv_x(
+            c,
+            dv_if(
+              c,
+              dv_not(c, dv_try(c, dv_m(c, r(), "next_element", []))),
+              [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "short_array", [dv_int(c, ii), dv_int(c, n)])]))],
+              None,
+            ),
+          ),
+        )
+        let x = dv_local(c, "x")
+        dv_read_into(c, dv_rty(c, v.fields[i]), x, Some(fn(e) { dv_path(c, j, "index_error", [e, dv_int(c, ii)]) }), hb)
+        xs.push(dv_id(c, x))
+        i = i + 1
+      }
+      hb.push(dv_x(c, dv_try(c, dv_m(c, r(), "end_array", [dv_int(c, n)]))))
+      hb.push(dv_x(c, dv_call(c, "Ok", [ECall(EPath(c.ty_name, v.name, dv_s(c)), xs, dv_s(c))])))
+      c.out.push(
+        DFn(
+          dv_fn(
+            c,
+            false,
+            c.ty_name,
+            hname,
+            if c.tparams.length() > 0 { j + "::FromJson" } else { "" },
+            [dv_param(c, "r", dv_ty(c, j + "::Reader", []))],
+            dv_result_ty(c, dv_self_ty(c)),
+            hb,
+          ),
+        ),
+      )
+      let hv = dv_local(c, "v")
+      br.push(dv_let(c, hv, false, dv_result_ty(c, dv_self_ty(c)), dv_path(c, c.ty_name, hname, [r()])))
+      br.push(dv_x(c, dv_unwrap(c, dv_id(c, hv), Some(fn(e) { dv_path(c, j, "key_error", [e, dv_str(c, key)]) }))))
+    }
+    chain = Some(dv_if(c, dv_m(c, r(), "key_is", [dv_str(c, key)]), br, chain))
+    vi = vi - 1
+  }
+  c.origin = ed.derive_span
+  let pick = match chain {
+    Some(e) => e
+    None => EUnit(dv_s(c))
+  }
+  dec.push(dv_let(c, out, false, dv_self_ty(c), pick))
+  dec.push(
+    dv_x(c, dv_if(c, dv_try(c, dv_m(c, r(), "next_key", [])), [dv_ret(c, dv_call(c, "Err", [dv_m(c, r(), "extra_variant_key", [])]))], None)),
+  )
+  dec.push(dv_x(c, dv_call(c, "Ok", [dv_id(c, out)])))
+  dv_emit_method(
+    c,
+    ed.is_pub,
+    j + "::FromJson",
+    "read_json",
+    [dv_param(c, "r", dv_ty(c, j + "::Reader", []))],
+    dv_result_ty(c, dv_self_ty(c)),
+    dec,
+  )
+}
+
+///|
+/// Generic derived types have no trait impl yet, so the `json::to_string` /
+/// `json::from_str` entry points do not accept them; these two do.
+fn dv_json_generic_entries(c : DvCtx, is_pub : Bool) -> Unit {
+  let j = c.json
+  let enc = [
+    dv_let(c, "sb", false, TyMissing(dv_s(c)), dv_call(c, "StringBuilder", [])),
+    dv_x(c, dv_m(c, dv_id(c, "self"), "write_json", [dv_id(c, "sb")])),
+    dv_x(c, dv_m(c, dv_id(c, "sb"), "to_string", [])),
+  ]
+  c.out.push(
+    DFn(dv_fn(c, is_pub, c.ty_name, "to_json_string", j + "::WriteJson", [dv_param(c, "self", dv_self_ty(c))], dv_ty(c, "String", []), enc)),
+  )
+  let dec = [
+    dv_let(c, "r", false, TyMissing(dv_s(c)), dv_path(c, j, "reader", [dv_id(c, "text")])),
+    dv_let(c, "d__v", false, dv_result_ty(c, dv_self_ty(c)), dv_path(c, c.ty_name, "read_json", [dv_id(c, "r")])),
+    dv_x(c, dv_path(c, j, "finish", [dv_id(c, "r"), dv_id(c, "d__v")])),
+  ]
+  c.out.push(
+    DFn(
+      dv_fn(c, is_pub, c.ty_name, "from_json_str", j + "::FromJson", [dv_param(c, "text", dv_ty(c, "String", []))], dv_result_ty(c, dv_self_ty(c)), dec),
+    ),
+  )
+}
+
+// ---- Show ------------------------------------------------------------------------
+
+///|
+fn dv_show(c : DvCtx, t : TypeExpr, v : Expr, out : Array[Stmt]) -> Unit {
+  let (k, args) = dv_container(t)
+  let sb = fn() { dv_id(c, "sb") }
+  if k == "" {
+    out.push(dv_x(c, dv_m(c, v, "show", [sb()])))
+    return
+  }
+  if k == "tuple" {
+    let names : Array[String] = []
+    for _a in args {
+      names.push(dv_local(c, "t"))
+    }
+    out.push(SLetTuple(names, TyMissing(dv_s(c)), v, dv_s(c)))
+    out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("(", dv_s(c))])))
+    let mut i = 0
+    while i < args.length() {
+      if i > 0 {
+        out.push(dv_wstr(c, ", "))
+      }
+      dv_show(c, args[i], dv_id(c, names[i]), out)
+      i = i + 1
+    }
+    out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar(")", dv_s(c))])))
+    return
+  }
+  let elem = if k == "Map" { args[1] } else { args[0] }
+  if dv_argless(elem) && (k == "Option" || k == "Array" || (k == "Map" && dv_ty_name(args[0]) == "String")) {
+    let f = if k == "Option" { "write_option" } else if k == "Array" { "write_array" } else { "write_map" }
+    out.push(dv_x(c, dv_path(c, c.fmt, f, [sb(), v])))
+    return
+  }
+  if k == "Option" {
+    let x = dv_local(c, "x")
+    let some_body : Array[Stmt] = [dv_wstr(c, "Some(")]
+    dv_show(c, elem, dv_id(c, x), some_body)
+    some_body.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar(")", dv_s(c))])))
+    out.push(
+      dv_x(
+        c,
+        EMatch(
+          v,
+          [
+            dv_arm(c, dv_pvar(c, "", "Some", [PIdent(x, dv_s(c))], true), dv_block(c, some_body)),
+            dv_arm(c, dv_pvar(c, "", "None", [], false), dv_block(c, [dv_wstr(c, "None")])),
+          ],
+          dv_s(c),
+        ),
+      ),
+    )
+    return
+  }
+  if k == "Map" {
+    let ks = dv_local(c, "ks")
+    let i = dv_local(c, "i")
+    let key = dv_local(c, "k")
+    let x = dv_local(c, "x")
+    out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("{", dv_s(c))])))
+    let keys = if dv_ty_name(args[0]) == "String" { dv_path(c, c.fmt, "sorted_keys", [v]) } else { dv_m(c, v, "keys", []) }
+    out.push(dv_let(c, ks, false, TyMissing(dv_s(c)), keys))
+    let body : Array[Stmt] = []
+    body.push(dv_x(c, dv_if(c, dv_bin(c, ">", dv_id(c, i), dv_int(c, 0)), [dv_wstr(c, ", ")], None)))
+    dv_show(c, args[0], dv_id(c, key), body)
+    body.push(dv_wstr(c, ": "))
+    let some_body : Array[Stmt] = []
+    dv_show(c, elem, dv_id(c, x), some_body)
+    body.push(
+      dv_x(
+        c,
+        EMatch(
+          dv_m(c, v, "get", [dv_id(c, key)]),
+          [
+            dv_arm(c, dv_pvar(c, "", "Some", [PIdent(x, dv_s(c))], true), dv_block(c, some_body)),
+            dv_arm(c, dv_pvar(c, "", "None", [], false), EUnit(dv_s(c))),
+          ],
+          dv_s(c),
+        ),
+      ),
+    )
+    out.push(SForIn(i, key, dv_id(c, ks), body, dv_s(c)))
+    out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("}", dv_s(c))])))
+    return
+  }
+  let i = dv_local(c, "i")
+  let x = dv_local(c, "x")
+  out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("[", dv_s(c))])))
+  let body : Array[Stmt] = []
+  body.push(dv_x(c, dv_if(c, dv_bin(c, ">", dv_id(c, i), dv_int(c, 0)), [dv_wstr(c, ", ")], None)))
+  dv_show(c, elem, dv_id(c, x), body)
+  out.push(SForIn(i, x, v, body, dv_s(c)))
+  out.push(dv_x(c, dv_m(c, sb(), "write_char", [EChar("]", dv_s(c))])))
+}
+
+///|
+fn dv_show_method(c : DvCtx, is_pub : Bool, body : Array[Stmt]) -> Unit {
+  dv_emit_method(
+    c,
+    is_pub,
+    c.fmt + "::Show",
+    "show",
+    [dv_param(c, "self", dv_self_ty(c)), dv_param(c, "sb", dv_ty(c, "StringBuilder", []))],
+    dv_ty(c, "Unit", []),
+    body,
+  )
+  if c.tparams.length() > 0 {
+    let b = [
+      dv_let(c, "sb", false, TyMissing(dv_s(c)), dv_call(c, "StringBuilder", [])),
+      dv_x(c, dv_m(c, dv_id(c, "self"), "show", [dv_id(c, "sb")])),
+      dv_x(c, dv_m(c, dv_id(c, "sb"), "to_string", [])),
+    ]
+    c.out.push(DFn(dv_fn(c, is_pub, c.ty_name, "show_string", c.fmt + "::Show", [dv_param(c, "self", dv_self_ty(c))], dv_ty(c, "String", []), b)))
+  }
+}
+
+///|
+fn dv_show_struct(c : DvCtx, sd : StructDecl) -> Unit {
+  let body : Array[Stmt] = []
+  let mut i = 0
+  for f in sd.fields {
+    c.origin = f.span
+    body.push(dv_wstr(c, (if i == 0 { sd.name + " { " } else { ", " }) + f.name + ": "))
+    dv_show(c, dv_rty(c, f.ty), dv_field(c, dv_id(c, "self"), f.name), body)
+    i = i + 1
+  }
+  c.origin = sd.derive_span
+  body.push(dv_wstr(c, if i == 0 { sd.name + " {}" } else { " }" }))
+  dv_show_method(c, sd.is_pub, body)
+}
+
+///|
+fn dv_show_enum(c : DvCtx, ed : EnumDecl) -> Unit {
+  let arms : Array[MatchArm] = []
+  for v in ed.variants {
+    c.origin = v.span
+    let body : Array[Stmt] = []
+    let subs : Array[Pattern] = []
+    let vars : Array[String] = []
+    for _t in v.fields {
+      let a = dv_local(c, "a")
+      vars.push(a)
+      subs.push(PIdent(a, dv_s(c)))
+    }
+    if v.fields.length() == 0 {
+      body.push(dv_wstr(c, v.name))
+    } else {
+      body.push(dv_wstr(c, v.name + "("))
+      let mut i = 0
+      while i < v.fields.length() {
+        if i > 0 {
+          body.push(dv_wstr(c, ", "))
+        }
+        dv_show(c, dv_rty(c, v.fields[i]), dv_id(c, vars[i]), body)
+        i = i + 1
+      }
+      body.push(dv_x(c, dv_m(c, dv_id(c, "sb"), "write_char", [EChar(")", dv_s(c))])))
+    }
+    arms.push(dv_arm(c, dv_pvar(c, c.ty_name, v.name, subs, v.fields.length() > 0), dv_block(c, body)))
+  }
+  c.origin = ed.derive_span
+  dv_show_method(c, ed.is_pub, [dv_x(c, EMatch(dv_id(c, "self"), arms, dv_s(c)))])
+}
+
+// ---- driver --------------------------------------------------------------------
+
+///|
+/// Import alias of this file's provider of `traits` (`""` when none; reports
+/// `E_DERIVE_NO_PROVIDER` / `E_DERIVE_AMBIGUOUS_PROVIDER` at `sp`).
+fn dv_provider(tc : TypeChecker, f : SourceFile, traits : Array[String], what : String, std_name : String, sp : Span) -> String {
+  let found : Array[String] = []
+  match tc.file_import_aliases.get(f.path) {
+    Some(f_al) => {
+      for imp in f.imports {
+        match f_al.get(imp.alias_name) {
+          Some(canon) =>
+          match tc.imported_pkgs.get(canon) {
+            Some(ip) => {
+              let mut all = true
+              for t in traits {
+                match ip.tc.traits.get(t) {
+                  Some(ti) => if !ti.decl.is_pub {
+                    all = false
+                  }
+                  None => all = false
+                }
+              }
+              let mut dup = false
+              for a in found {
+                if a == imp.alias_name {
+                  dup = true
+                }
+              }
+              if all && !dup {
+                found.push(imp.alias_name)
+              }
+            }
+            None => ()
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  if found.length() == 1 {
+    return found[0]
+  }
+  let tl = StringBuilder()
+  for t in traits {
+    if tl.length() > 0 {
+      tl.write_string(" + ")
+    }
+    tl.write_string("`" + t + "`")
+  }
+  if found.length() == 0 {
+    tc_err(
+      tc,
+      sp,
+      "E_DERIVE_NO_PROVIDER",
+      "`#derive(" + what + ")` needs an imported package that provides " + tl.to_string() + "; none of this file's imports does",
+      "an `import` of a package providing " + tl.to_string(),
+      "no provider",
+      "add `" + std_name + " = { std = true }` under `[dependencies]` in pion.toml and `import \"" + std_name + "\"` at the top of this file",
+    )
+  } else {
+    tc_err(
+      tc,
+      sp,
+      "E_DERIVE_AMBIGUOUS_PROVIDER",
+      "`#derive(" + what + ")`: imports `" + found[0] + "` and `" + found[1] + "` both provide " + tl.to_string(),
+      "exactly one providing import",
+      "`" + found[0] + "`, `" + found[1] + "`",
+      "remove one of the two imports from this file",
+    )
+  }
+  ""
+}
+
+///|
+/// Truncates the declarations a previous check appended (idempotent re-checks).
+fn dv_truncate(pkg : Package) -> Unit {
+  for f in pkg.files {
+    if f.user_decls >= 0 {
+      while f.decls.length() > f.user_decls {
+        let _ = f.decls.pop()
+      }
+      f.user_decls = -1
+    }
+  }
+}
+
+///|
+fn dv_check_unsupported(tc : TypeChecker, name : String, tys : Array[TypeExpr]) -> Bool {
+  let mut ok = true
+  for t in tys {
+    let why = dv_json_unsupported(t)
+    if why.length() > 0 {
+      ok = false
+      tc_err(
+        tc,
+        type_expr_span(t),
+        "E_DERIVE_UNSUPPORTED",
+        "`#derive(Json)` on `" + name + "` cannot encode `" + type_expr_to_string(t) + "`: " + why,
+        "a JSON-representable type",
+        type_expr_to_string(t),
+        why,
+      )
+    }
+  }
+  ok
+}
+
+///|
+/// Appends the declarations `#derive(Json)` / `#derive(Show)` stand for.
+fn tc_expand_derives(tc : TypeChecker, pkg : Package) -> Unit {
+  for f in pkg.files {
+    if f.derive_count == 0 {
+      continue
+    }
+    let user = f.decls.length()
+    let out : Array[Decl] = []
+    let mut json_alias : Option[String] = None
+    let mut fmt_alias : Option[String] = None
+    let c = DvCtx::{
+      tc,
+      file: f.path,
+      seqs: Map([]),
+      json: "",
+      fmt: "",
+      out,
+      overflow: false,
+      ty_name: "",
+      tparams: [],
+      origin: EMPTY_SPAN,
+      n_local: 0,
+      helpers: Map([]),
+    }
+    let mut di = 0
+    while di < user {
+      let d = f.decls[di]
+      di = di + 1
+      let (name, tps, dj, ds, dsp) = match d {
+        DStruct(sd) => (sd.name, sd.type_params, sd.derive_json, sd.derive_show, sd.derive_span)
+        DEnum(ed) => (ed.name, ed.type_params, ed.derive_json, ed.derive_show, ed.derive_span)
+        _ => ("", [], false, false, EMPTY_SPAN)
+      }
+      if !dj && !ds {
+        continue
+      }
+      let jal = if dj {
+        match json_alias {
+          Some(a) => a
+          None => {
+            let a = dv_provider(tc, f, ["WriteJson", "FromJson"], "Json", "json", dsp)
+            json_alias = Some(a)
+            a
+          }
+        }
+      } else {
+        ""
+      }
+      let fal = if ds {
+        match fmt_alias {
+          Some(a) => a
+          None => {
+            let a = dv_provider(tc, f, ["Show"], "Show", "fmt", dsp)
+            fmt_alias = Some(a)
+            a
+          }
+        }
+      } else {
+        ""
+      }
+      let c2 = DvCtx::{ ..c, json: jal, fmt: fal, helpers: Map([]) }
+      c2.ty_name = name
+      c2.tparams = tps
+      c2.origin = dsp
+      if dj && jal.length() > 0 {
+        let tys : Array[TypeExpr] = []
+        match d {
+          DStruct(sd) => {
+            for fl in sd.fields {
+              // A `skip` field is never encoded or decoded: any type is fine.
+              if !dv_field_skip(fl) {
+                tys.push(fl.ty)
+              }
+            }
+          }
+          DEnum(ed) => {
+            for v in ed.variants {
+              for t in v.fields {
+                tys.push(t)
+              }
+            }
+          }
+          _ => ()
+        }
+        if dv_check_unsupported(tc, name, tys) {
+          match d {
+            DStruct(sd) => dv_json_struct(c2, sd)
+            DEnum(ed) => dv_json_enum(c2, ed)
+            _ => ()
+          }
+          if tps.length() > 0 {
+            c2.origin = dsp
+            let is_pub = match d {
+              DStruct(sd) => sd.is_pub
+              DEnum(ed) => ed.is_pub
+              _ => false
+            }
+            dv_json_generic_entries(c2, is_pub)
+          }
+        }
+      }
+      if ds && fal.length() > 0 {
+        match d {
+          DStruct(sd) => dv_show_struct(c2, sd)
+          DEnum(ed) => dv_show_enum(c2, ed)
+          _ => ()
+        }
+      }
+      if c2.overflow {
+        c.overflow = true
+      }
+      c.n_local = c2.n_local
+    }
+    if c.overflow {
+      tc_err(
+        tc,
+        span_new(f.path, 1, 1),
+        "E_DERIVE_UNSUPPORTED",
+        "a derived type in this file is too large for `#derive` (more than 4095 generated nodes for one field or variant)",
+        "a smaller type",
+        "too many generated nodes",
+        "split the type",
+      )
+    }
+    f.user_decls = user
+    for d in out {
+      f.decls.push(d)
+    }
+  }
+}
+
+///|
+/// Extra advice when a generic `#derive(Json)` / `#derive(Show)` type meets a
+/// `WriteJson` / `FromJson` / `Show` bound: until user traits get generic
+/// impls, such types carry bounded inherent methods instead (`""` otherwise).
+fn dv_generic_derive_hint(tc : TypeChecker, ty : Ty, trait_name : String) -> String {
+  let (name, n_args) = match ty {
+    TStruct(n, args) => (n, args.length())
+    TEnum(n, args) => (n, args.length())
+    _ => ("", 0)
+  }
+  if n_args == 0 {
+    return ""
+  }
+  let (dj, ds) = match tc_lookup_struct_info(tc, name) {
+    Some(si) => (si.decl.derive_json, si.decl.derive_show)
+    None =>
+    match tc_lookup_enum_info_qualified(tc, name) {
+      Some(ei) => (ei.decl.derive_json, ei.decl.derive_show)
+      None => (false, false)
+    }
+  }
+  let t = split_qual_name(trait_name).name
+  let base = split_qual_name(name).name
+  if dj && (t == "WriteJson" || t == "FromJson") {
+    "`" + base + "` is a generic `#derive(Json)` type, which has no trait impl yet: use `v.to_json_string()` / `" +
+    base +
+    "::from_json_str(text)` (or `v.write_json(sb)` / `" +
+    base +
+    "::read_json(r)`) instead of a function bounded by `" +
+    t +
+    "`"
+  } else if ds && t == "Show" {
+    "`" + base + "` is a generic `#derive(Show)` type, which has no trait impl yet: use `v.show_string()` (or `v.show(sb)`) instead of a function bounded by `Show`"
+  } else {
+    ""
+  }
+}
+
+///|
+/// `tc_err` for a span inside `#derive`-generated code: drops a repeat of a
+/// diagnostic the user's own declaration already got on the same line (a bad
+/// field type is reported once) and points missing-impl errors at the fix.
+fn dv_err(tc : TypeChecker, span : Span, code : String, message : String, expected : String, found : String, fixit : String) -> Unit {
+  for d in tc.diagnostics {
+    if d.line == span.line && d.file == span.file && d.code == code && d.message == message {
+      return
+    }
+  }
+  let mut fx = fixit
+  if message.contains("`write_json`") || message.contains("::read_json`") || message.contains("`read_json`") {
+    fx = "the field's type needs `WriteJson` / `FromJson`: add `#derive(Json)` to its declaration or implement both traits for it"
+  } else if message.contains("`show`") {
+    fx = "the field's type needs `Show`: add `#derive(Show)` to its declaration or implement `Show` for it"
+  }
+  tc.diagnostics.push(diag_new(span, code, message, expected, found, fx))
+}
+
+///|
+/// The imports of `f` its `#derive(Json)` / `#derive(Show)` declarations rely
+/// on (for `L_UNUSED_IMPORT`: such an import is used even with no `alias::`).
+fn dv_used_provider_imports(tc : TypeChecker, f : SourceFile) -> Array[ImportDecl] {
+  let out : Array[ImportDecl] = []
+  if f.derive_count == 0 {
+    return out
+  }
+  let mut want_json = false
+  let mut want_show = false
+  for d in f.decls {
+    match d {
+      DStruct(sd) => {
+        want_json = want_json || sd.derive_json
+        want_show = want_show || sd.derive_show
+      }
+      DEnum(ed) => {
+        want_json = want_json || ed.derive_json
+        want_show = want_show || ed.derive_show
+      }
+      _ => ()
+    }
+  }
+  match tc.file_import_aliases.get(f.path) {
+    Some(f_al) => {
+      for imp in f.imports {
+        match f_al.get(imp.alias_name) {
+          Some(canon) =>
+          match tc.imported_pkgs.get(canon) {
+            Some(ip) => {
+              let has = fn(t : String) {
+                match ip.tc.traits.get(t) {
+                  Some(ti) => ti.decl.is_pub
+                  None => false
+                }
+              }
+              if (want_json && has("WriteJson") && has("FromJson")) || (want_show && has("Show")) {
+                out.push(imp)
+              }
+            }
+            None => ()
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}

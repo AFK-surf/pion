@@ -1,0 +1,404 @@
+///| Streaming decoder robustness: every input below must come back as `Ok` or
+///| a `DecodeError` (never a panic, never a hang), errors carry a sane offset.
+
+fn st_value(text : String) -> Result[JsonValue, DecodeError] {
+  from_str(text)
+}
+
+fn st_check_err(label : String, text : String) -> Unit {
+  match st_value(text) {
+    Ok(_) => ()
+    Err(e) => debug_assert(e.offset >= 0 && e.offset <= text.length(), label + ": offset " + e.offset.to_string())
+  }
+}
+
+struct Rng {
+  mut s : UInt64
+}
+
+fn rng_next(r : Rng) -> Int {
+  r.s = r.s ^ (r.s << 13UL)
+  r.s = r.s ^ (r.s >> 7UL)
+  r.s = r.s ^ (r.s << 17UL)
+  (r.s >> 33UL).to_int()
+}
+
+let ST_DOC : String = "{\"a\":[1,-2.5e3,true,false,null,\"x\\u00e9\\ud83d\\ude00\\n\"],\"b\":{\"c\":{}},\"d\":[[],[{}]],\"e\":\"\u{4e2d}\",\"f\":12345678901234567890}"
+
+test "every prefix of a valid document is Ok or an error" {
+  let n = ST_DOC.length()
+  let mut i = 0
+  while i <= n {
+    let pre = ST_DOC.slice(0, i)
+    let r = st_value(pre)
+    if i < n {
+      debug_assert(r.is_err(), "prefix " + i.to_string() + " decoded")
+    } else {
+      debug_assert(r.is_ok(), "full document")
+    }
+    st_check_err("prefix", pre)
+    i = i + 1
+  }
+}
+
+test "random byte mutations never panic" {
+  let rng = Rng::{ s: 0x9E3779B97F4A7C15UL }
+  let alphabet = "{}[]\",:\\u0123456789abcdefABCDEF-+.eE tnrfl\xff\xc0\xed\xa0\x80\x00\n"
+  let mut round = 0
+  while round < 3000 {
+    let sb = StringBuilder()
+    let n = ST_DOC.length()
+    let cut = rng_next(rng) % (n + 1)
+    let mut i = 0
+    while i < cut {
+      let r = rng_next(rng) % 16
+      if r == 0 {
+        let k = rng_next(rng) % alphabet.length()
+        sb.write_substring(alphabet, k, k + 1)
+      } else if r != 1 {
+        sb.write_substring(ST_DOC, i, i + 1)
+      }
+      i = i + 1
+    }
+    st_check_err("mutation " + round.to_string(), sb.to_string())
+    round = round + 1
+  }
+}
+
+test "nesting limit is exact and enforced for every container" {
+  let mut depth = 126
+  while depth <= 131 {
+    let sb = StringBuilder()
+    let mut i = 0
+    while i < depth {
+      sb.write_string(if i % 2 == 0 { "[" } else { "{\"k\":" })
+      i = i + 1
+    }
+    sb.write_char('0')
+    i = depth - 1
+    while i >= 0 {
+      sb.write_string(if i % 2 == 0 { "]" } else { "}" })
+      i = i - 1
+    }
+    match st_value(sb.to_string()) {
+      Ok(_) => debug_assert(depth <= 128, "depth " + depth.to_string() + " accepted")
+      Err(e) => debug_assert(depth > 128 && e.kind is Depth, "depth " + depth.to_string() + ": " + e.to_string())
+    }
+    depth = depth + 1
+  }
+  // 100k unclosed brackets: stops at the limit, no stack growth.
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < 100000 {
+    sb.write_char('[')
+    i = i + 1
+  }
+  match st_value(sb.to_string()) {
+    Ok(_) => debug_assert(false, "unclosed accepted")
+    Err(e) => debug_assert(e.kind is Depth && e.offset == 128, e.to_string())
+  }
+}
+
+test "many keys, one key repeated, long numbers, long strings" {
+  let sb = StringBuilder()
+  sb.write_char('{')
+  let mut i = 0
+  while i < 20000 {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string("\"k" + i.to_string() + "\":" + i.to_string())
+    i = i + 1
+  }
+  sb.write_char('}')
+  let big = sb.to_string()
+  match st_value(big) {
+    Ok(JObj(fs)) => debug_assert(fs.length() == 20000, "keys")
+    _ => debug_assert(false, "many keys")
+  }
+  let r = reader(big)
+  let m : Result[Map[String, Int], DecodeError] = finish(r, read_map(r))
+  debug_assert(m.is_ok(), "map of many keys")
+  let dup = StringBuilder()
+  dup.write_char('{')
+  i = 0
+  while i < 20000 {
+    if i > 0 {
+      dup.write_char(',')
+    }
+    dup.write_string("\"same\":1")
+    i = i + 1
+  }
+  dup.write_char('}')
+  let r2 = reader(dup.to_string())
+  let m2 : Result[Map[String, Int], DecodeError] = finish(r2, read_map(r2))
+  match m2 {
+    Ok(_) => debug_assert(false, "duplicate keys accepted")
+    Err(e) => debug_assert(e.kind is Duplicate && e.offset == 17, e.to_string())
+  }
+  let digits = StringBuilder()
+  digits.write_string("1")
+  i = 0
+  while i < 100000 {
+    digits.write_char('7')
+    i = i + 1
+  }
+  let dv : Result[Double, DecodeError] = from_str(digits.to_string())
+  debug_assert(dv.is_err() && dv.unwrap_or(0.0) == 0.0, "100001-digit integer is out of range for Double")
+  let iv : Result[Int64, DecodeError] = from_str(digits.to_string())
+  match iv {
+    Err(e) => debug_assert(e.kind is Range, e.to_string())
+    Ok(_) => debug_assert(false, "huge Int64")
+  }
+  let frac : Result[Double, DecodeError] = from_str("0." + digits.to_string() + "e-5")
+  debug_assert(frac.is_ok(), "long fraction")
+  let exp : Result[Double, DecodeError] = from_str("1e" + digits.to_string())
+  debug_assert(exp.is_err(), "huge exponent overflows")
+  let nexp : Result[Double, DecodeError] = from_str("1e-" + digits.to_string())
+  debug_assert(nexp.unwrap_or(1.0) == 0.0, "huge negative exponent underflows")
+  let s = StringBuilder()
+  s.write_char('"')
+  i = 0
+  while i < 50000 {
+    s.write_string("\\u00e9")
+    i = i + 1
+  }
+  s.write_char('"')
+  let sv : Result[String, DecodeError] = from_str(s.to_string())
+  debug_assert(sv.unwrap_or("").length() == 100000, "long escaped string")
+}
+
+test "broken \\u escapes" {
+  let bad = [
+    "\"\\u\"", "\"\\u1\"", "\"\\u12\"", "\"\\u123\"", "\"\\u12g4\"", "\"\\uD800\"", "\"\\uD800\\\"",
+    "\"\\uD800\\u\"", "\"\\uD800\\u12\"", "\"\\uD800\\uD800\"", "\"\\uDC00\"", "\"\\uD800x\"", "\"\\u", "\"\\",
+    "\"\\uDFFF\\uD800\"", "\"\\uD83D\\uDE0\"",
+  ]
+  for t in bad {
+    match st_value(t) {
+      Ok(_) => debug_assert(false, "accepted " + t)
+      Err(e) => debug_assert(e.offset <= t.length(), t)
+    }
+  }
+  match st_value("\"\\uD83D\\uDE00\\u0000\\uFFFF\"") {
+    Ok(JStr(s)) => debug_assert(s.length() == 4 + 1 + 3, "valid escapes")
+    _ => debug_assert(false, "valid escapes")
+  }
+}
+
+test "number text is Double::to_string, plus .0 on integral text" {
+  let cases : Array[(Double, String)] = [
+    (0.0, "0.0"), (-0.0, "-0.0"), (1.0, "1.0"), (0.1, "0.1"), (100.0, "100.0"), (1.0e14, "100000000000000.0"),
+    (1.0e15, "1e+15"), (1.0e16, "1e+16"), (1.0e-5, "1e-05"), (1.0e-7, "1e-07"), (5.0e-324, "4.94065645841247e-324"),
+    (1.7976931348623157e308, "1.7976931348623157e+308"), (-1.5e-300, "-1.5e-300"), (123.456, "123.456"),
+  ]
+  for c in cases {
+    let (d, want) = c
+    debug_assert(to_string(d) == want, to_string(d) + " != " + want)
+  }
+  debug_assert(stringify(JFloat(1.0e21)) == "1e+21", "stringify uses the same layout")
+  // Every value reads back to the same bits (powers of two, subnormals, edges).
+  let vals : Array[Double] = [5.0e-324, 4.9e-322, 1.0e-310, -2.2250738585072e-308, 2.2250738585072014e-308, 0.1, 1.0 / 3.0]
+  let mut p = 1.0
+  let mut k = 0
+  while k < 1023 {
+    vals.push(p)
+    vals.push(1.0 / p)
+    p = p * 2.0
+    k = k + 1
+  }
+  for d in vals {
+    let back : Result[Double, DecodeError] = from_str(to_string(d))
+    debug_assert(back.unwrap_or(0.0).to_bits() == d.to_bits(), "round trip " + to_string(d))
+  }
+}
+
+test "any sequence of Reader calls on any text returns, never panics" {
+  let rng = Rng::{ s: 0x2545F4914F6CDD1DUL }
+  let texts = [
+    "", "1", "-", "[", "]", "{", "}", "\"", "{\"a\":", "[1,", "{\"a\":1,\"b\":[true,null,\"x\"]}", "[[[]]]",
+    "\"\\u", "nul", "1e400", "{\"k\":{\"k\":{}}}", ST_DOC,
+  ]
+  let mut round = 0
+  while round < 4000 {
+    let base = texts[rng_next(rng) % texts.length()]
+    // sometimes cut the text short
+    let cut = if base.length() > 0 && rng_next(rng) % 3 == 0 { rng_next(rng) % base.length() } else { base.length() }
+    let r = reader_with_depth(base.slice(0, cut), 1 + rng_next(rng) % 4)
+    let mut k = 0
+    while k < 24 {
+      let op = rng_next(rng) % 22
+      if op == 0 {
+        let _ = r.begin_object()
+      } else if op == 1 {
+        let _ = r.next_key()
+      } else if op == 2 {
+        let _ = r.key_is("a")
+      } else if op == 3 {
+        let _ = r.key()
+      } else if op == 4 {
+        let _ = r.begin_array()
+      } else if op == 5 {
+        let _ = r.next_element()
+      } else if op == 6 {
+        let _ = r.end_array(rng_next(rng) % 3)
+      } else if op == 7 {
+        let _ = r.peek_string()
+      } else if op == 8 {
+        let _ = r.string_is("x")
+      } else if op == 9 {
+        let _ = r.take_null()
+      } else if op == 10 {
+        let _ = r.expect_null()
+      } else if op == 11 {
+        let _ = r.skip_value()
+      } else if op == 12 {
+        let _ = r.read_string()
+      } else if op == 13 {
+        let _ = r.read_bool()
+      } else if op == 14 {
+        let _ = r.read_double()
+      } else if op == 15 {
+        let _ = r.read_int_in(-5L, 5L, "Small")
+      } else if op == 16 {
+        let _ = r.read_uint64()
+      } else if op == 17 {
+        r.duplicate_key().to_string()
+        let _ = r.missing_key("m").path()
+      } else if op == 18 {
+        r.unknown_variant("A, B").to_string()
+        let _ = r.unknown_variant_named("z", "A").to_string()
+      } else if op == 19 {
+        r.expected_variant("A").to_string()
+        r.extra_variant_key().to_string()
+        r.short_array(1, 2).to_string()
+        let _ = r.type_error("thing").to_string()
+      } else if op == 20 {
+        let v : Result[JsonValue, DecodeError] = JsonValue::read_json(r)
+        let _ = v
+      } else {
+        let fin : Result[Int, DecodeError] = finish(r, Ok(1))
+        let _ = fin
+      }
+      k = k + 1
+    }
+    round = round + 1
+  }
+}
+
+test "every path from text to Double checks overflow and keeps exponents exact" {
+  // parse / JsonValue go through the same checked entry as read_double.
+  let p = parse("1e400")
+  debug_assert(p.is_err() && p.unwrap_or(JNull) is JNull, "parse 1e400 is an error")
+  match parse("[1e400]") {
+    Err(e) => debug_assert(e.contains("out of range for Double"), e)
+    Ok(_) => debug_assert(false, "parse [1e400] accepted")
+  }
+  let v : Result[JsonValue, DecodeError] = from_str("{\"a\":-1e400}")
+  match v {
+    Err(e) => debug_assert(e.kind is Range, e.to_string())
+    Ok(_) => debug_assert(false, "JsonValue -1e400 accepted")
+  }
+  // Extreme texts: every case runs, failures are reported together with the
+  // expected and actual bits.
+  let z6 = st_repeat("0", 1000000)
+  let cases : Array[(String, String, Double)] = [
+    ("0.<10^6 zeros>1e1000001", "0." + z6 + "1e1000001", 1.0),
+    ("1<10^6 zeros>e-1000300", "1" + z6 + "e-1000300", 1.0e-300),
+    ("-0.<10^6 zeros>25e1000001", "-0." + z6 + "25e1000001", -2.5),
+    ("1.<10^6 zeros>e5", "1." + z6 + "e5", 1.0e5),
+    ("<10^6 digit 1s>e-999990", st_repeat("1", 1000000) + "e-999990", 1111111111.1111111),
+    ("0.0e99999999999999999999999", "0.0e99999999999999999999999", 0.0),
+    ("-0.0", "-0.0", -0.0),
+    ("1e-99999999999999999999999", "1e-99999999999999999999999", 0.0),
+    ("0.<10^6 zeros>1e-5", "0." + z6 + "1e-5", 0.0),
+  ]
+  let failed = StringBuilder()
+  for c in cases {
+    let (name, text, want) = c
+    let got : Result[Double, DecodeError] = from_str(text)
+    match got {
+      Ok(d) => if d.to_bits() != want.to_bits() {
+        failed.write_string("\n  " + name + ": want " + st_bits(want) + " got " + st_bits(d))
+      }
+      Err(e) => failed.write_string("\n  " + name + ": want " + st_bits(want) + " got Err " + e.to_string())
+    }
+  }
+  for t in ["1e99999999999999999999999", "1" + z6 + "e999990", "-0." + z6 + "1e1000400"] {
+    let r : Result[Double, DecodeError] = from_str(t)
+    match r {
+      Err(e) => if !(e.kind is Range) {
+        failed.write_string("\n  overflow of " + t.slice(0, 12) + "...: " + e.to_string())
+      }
+      Ok(d) => failed.write_string("\n  overflow of " + t.slice(0, 12) + "... accepted as " + st_bits(d))
+    }
+  }
+  debug_assert(failed.to_string() == "", "extreme numbers:" + failed.to_string())
+}
+
+fn st_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < n {
+    sb.write_string(s)
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+fn st_bits(d : Double) -> String {
+  d.to_string() + " (0x" + d.reinterpret_as_uint64().to_string(radix=16) + ")"
+}
+
+test "the plain form handed to to_double keeps every value" {
+  // A short number `d.ddd...e<x>` (which every strtod reads) against the same
+  // value written with long leading zeros, trailing zeros or a shifted
+  // exponent; and the plain form against the raw text where the raw text is
+  // short enough for any strtod.
+  let rng = Rng::{ s: 0x9E3779B97F4A7C15UL }
+  let failed = StringBuilder()
+  let mut nfail = 0
+  let mut round = 0
+  while round < 3000 {
+    let nd = if rng_next(rng) % 8 == 0 { 1 + rng_next(rng) % 900 } else { 1 + rng_next(rng) % 20 }
+    let m = StringBuilder()
+    let d0 = rng_next(rng) % 9
+    m.write_substring("123456789", d0, d0 + 1)
+    let mut k = 1
+    while k < nd {
+      let dk = rng_next(rng) % 10
+      m.write_substring("0123456789", dk, dk + 1)
+      k = k + 1
+    }
+    let ms = m.to_string()
+    let x = rng_next(rng) % 700 - 350
+    let sign = if rng_next(rng) % 2 == 0 { "" } else { "-" }
+    let short = sign + ms.slice(0, 1) + "." + ms.slice(1, nd) + "0e" + x.to_string()
+    let want = short.to_double().unwrap_or(0.0)
+    let pad = rng_next(rng) % 3000
+    let zs = st_repeat("0", pad)
+    let variants = [
+      short,
+      sign + "0." + zs + ms + "e" + (x + 1 + pad).to_string(),
+      sign + ms + zs + "e" + (x - (nd - 1) - pad).to_string(),
+      sign + ms.slice(0, 1) + "." + ms.slice(1, nd) + zs + (if x >= 0 { "E+" } else { "E" }) + x.to_string(),
+      sign + ms + "." + zs + "e" + (x - (nd - 1)).to_string(),
+    ]
+    for v in variants {
+      let got : Result[Double, DecodeError] = from_str(v)
+      let ok = match got {
+        Ok(d) => d.to_bits() == want.to_bits() || (!num_is_finite(want))
+        Err(e) => !num_is_finite(want) && e.kind is Range
+      }
+      let raw_ok = v.length() > 64 || num_plain(num_scan(num_scan_new(), v, 0), v).to_double().unwrap_or(0.0).to_bits() == v.to_double().unwrap_or(0.0).to_bits()
+      if !ok || !raw_ok {
+        nfail = nfail + 1
+        if nfail <= 5 {
+          failed.write_string("\n  " + v.slice(0, if v.length() < 80 { v.length() } else { 80 }) + " want " + st_bits(want))
+        }
+      }
+    }
+    round = round + 1
+  }
+  debug_assert(nfail == 0, nfail.to_string() + " plain-form mismatches:" + failed.to_string())
+}

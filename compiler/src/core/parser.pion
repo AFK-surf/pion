@@ -32,6 +32,8 @@ pub struct Parser {
   mut last_err_suppressed : Bool
   lex_err_spans : Map[Int64, Bool]
   seen_parse_errs : Map[String, Bool]
+  /// `#derive(Json)` / `#derive(Show)` requests seen (`SourceFile.derive_count`).
+  mut derive_count : Int
 }
 
 ///|
@@ -77,6 +79,7 @@ fn parser_new(
     last_err_suppressed: false,
     lex_err_spans: lex_err_spans,
     seen_parse_errs: Map([]),
+    derive_count: 0,
   }
 }
 
@@ -894,13 +897,335 @@ fn p_parse_type_expr(p : Parser) -> TypeExpr {
 }
 
 ///|
+/// Skips a balanced `( ... )` argument list (the `(` already consumed).
+fn p_skip_paren_args(p : Parser) -> Unit {
+  let mut depth = 1
+  while !p_is_eof(p) && depth > 0 {
+    match p_peek_kind(p) {
+      TLParen => depth = depth + 1
+      TRParen => depth = depth - 1
+      _ => ()
+    }
+    p_skip(p)
+  }
+}
+
+///|
+fn p_json_attr_err(p : Parser, sp : Span, msg : String, found : String, fixit : String) -> Unit {
+  p_err_code(
+    p,
+    sp,
+    "E_DERIVE_ATTR",
+    msg,
+    "`#json(rename = \"...\", default = <expr>, skip)`",
+    found,
+    fixit,
+  )
+}
+
+///|
+/// `#json(...)` above a struct field (`is_field`) or enum variant. Fails closed:
+/// any other attribute there, an unknown or repeated key, a malformed value or a
+/// `#json` on a type without `#derive(Json)` is an error.
+fn p_parse_member_json_attr(p : Parser, derive_json : Bool, is_field : Bool) -> Option[JsonAttr] {
+  let mut out : Option[JsonAttr] = None
+  let member = if is_field { "struct field" } else { "enum variant" }
+  while !p_is_eof(p) {
+    match p_peek_kind(p) {
+      THash => ()
+      _ => break
+    }
+    let sp = p_advance_span(p)
+    let name = match p_peek_kind(p) {
+      TIdent => {
+        let v = p_peek_val(p)
+        p_skip(p)
+        v
+      }
+      _ => ""
+    }
+    if name != "json" {
+      p_json_attr_err(
+        p,
+        sp,
+        "only `#json(...)` is allowed on a " + member,
+        "`#" + name + "`",
+        "remove the attribute, or write `#json(...)` together with `#derive(Json)` on the type",
+      )
+      if p_match_kind_lparen(p) {
+        p_skip_paren_args(p)
+      }
+      p_skip_semis(p)
+      continue
+    }
+    if !derive_json {
+      p_json_attr_err(
+        p,
+        sp,
+        "`#json(...)` on a " + member + " of a type without `#derive(Json)` would be ignored",
+        "`#json` without `#derive(Json)`",
+        "add `#derive(Json)` above the type or remove `#json(...)`",
+      )
+    }
+    if out is Some(_) {
+      p_json_attr_err(
+        p,
+        sp,
+        "duplicate `#json(...)` on the same " + member,
+        "second `#json(...)`",
+        "merge the keys into one `#json(...)`",
+      )
+    }
+    if !p_match_kind_lparen(p) {
+      p_json_attr_err(
+        p,
+        sp,
+        "`#json` requires arguments such as `#json(rename = \"id\")`",
+        "`#json`",
+        "write `#json(rename = \"...\")`, `#json(default = <expr>)` or `#json(skip, default = <expr>)`",
+      )
+      p_skip_semis(p)
+      continue
+    }
+    let mut rename : Option[String] = None
+    let mut dflt : Option[Expr] = None
+    let mut skip = false
+    let mut bad = false
+    while !p_is_eof(p) {
+      match p_peek_kind(p) {
+        TRParen => {
+          p_skip(p)
+          break
+        }
+        _ => ()
+      }
+      let ksp = p_peek_span(p)
+      let key = match p_peek_kind(p) {
+        TIdent => {
+          let v = p_peek_val(p)
+          p_skip(p)
+          v
+        }
+        _ => {
+          let raw = p_peek_raw(p)
+          p_skip(p)
+          "`" + raw
+        }
+      }
+      let allowed = if is_field { ["rename", "default", "skip"] } else { ["rename"] }
+      let mut known = false
+      let mut ai = 0
+      while ai < allowed.length() {
+        if allowed[ai] == key {
+          known = true
+        }
+        ai = ai + 1
+      }
+      if !known {
+        bad = true
+        let hint = if !is_field && (key == "default" || key == "skip") {
+          "an enum variant only takes `rename`; remove `" + key + "`"
+        } else {
+          match find_closest_name(key, allowed, 2) {
+            Some(c) => "did you mean `" + c + "`?"
+            None => "use " + (if is_field { "`rename`, `default` or `skip`" } else { "`rename`" })
+          }
+        }
+        p_json_attr_err(p, ksp, "unknown `#json` key `" + key + "` on a " + member, "`" + key + "`", hint)
+        // Resynchronize at the next top-level `,` or `)`.
+        let mut depth = 0
+        while !p_is_eof(p) {
+          match p_peek_kind(p) {
+            TLParen | TLBracket | TLBrace => depth = depth + 1
+            TRParen | TRBracket | TRBrace => {
+              if depth == 0 {
+                break
+              }
+              depth = depth - 1
+            }
+            TComma => if depth == 0 {
+              break
+            }
+            _ => ()
+          }
+          p_skip(p)
+        }
+      } else if key == "skip" {
+        if skip {
+          bad = true
+          p_json_attr_err(p, ksp, "duplicate `#json` key `skip`", "`skip`", "remove the repeated `skip`")
+        }
+        skip = true
+      } else {
+        let seen = if key == "rename" { rename is Some(_) } else { dflt is Some(_) }
+        if seen {
+          bad = true
+          p_json_attr_err(p, ksp, "duplicate `#json` key `" + key + "`", "`" + key + "`", "remove the repeated `" + key + "`")
+        }
+        match p_peek_kind(p) {
+          TEq => p_skip(p)
+          _ => {
+            bad = true
+            p_json_attr_err(
+              p,
+              ksp,
+              "`#json` key `" + key + "` needs a value: `" + key + " = " +
+              (if key == "rename" { "\"name\"" } else { "<expr>" }) +
+              "`",
+              "`" + key + "` without `=`",
+              "write `" + key + " = ...`",
+            )
+          }
+        }
+        if key == "rename" {
+          match p_peek_kind(p) {
+            TStringLit => {
+              let v = p_peek_val(p)
+              let vsp = p_peek_span(p)
+              p_skip(p)
+              if v.length() == 0 {
+                bad = true
+                p_json_attr_err(p, vsp, "`#json(rename = ...)` must not be empty", "`\"\"`", "give a non-empty JSON key")
+              } else if !str_is_valid_utf8(v) {
+                bad = true
+                p_json_attr_err(p, vsp, "`#json(rename = ...)` must be valid UTF-8", "non-UTF-8 string literal", "remove raw `\\x` byte escapes from the name")
+              }
+              rename = Some(v)
+            }
+            _ => {
+              bad = true
+              p_json_attr_err(
+                p,
+                p_peek_span(p),
+                "`#json(rename = ...)` takes a plain string literal",
+                "`" + p_peek_raw(p) + "`",
+                "write `rename = \"name\"` (no interpolation)",
+              )
+              if !p_is_eof(p) {
+                p_skip(p)
+              }
+            }
+          }
+        } else {
+          dflt = Some(p_parse_expr(p))
+        }
+      }
+      match p_peek_kind(p) {
+        TComma => p_skip(p)
+        TRParen => ()
+        _ => {
+          if !p_is_eof(p) {
+            bad = true
+            p_json_attr_err(p, p_peek_span(p), "expected `,` or `)` in `#json(...)`", "`" + p_peek_raw(p) + "`", "separate keys with `,`")
+            p_skip(p)
+          }
+        }
+      }
+    }
+    p_skip_semis(p)
+    if !bad && rename is None && dflt is None && !skip {
+      bad = true
+      p_json_attr_err(
+        p,
+        sp,
+        "empty `#json()` would be ignored",
+        "`#json()`",
+        "write a key (`rename = \"...\"`, `default = <expr>`, `skip`) or remove `#json()`",
+      )
+    }
+    if !bad && out is None {
+      out = Some(JsonAttr::{ rename: rename, default_expr: dflt, skip: skip, span: sp })
+    }
+  }
+  out
+}
+
+///|
+fn p_type_expr_is_option(t : TypeExpr) -> Bool {
+  match t {
+    TyName(n, args, _) => n == "Option" && args.length() == 1
+    _ => false
+  }
+}
+
+///|
+/// Per-type `#json` checks that need every member: `skip` without a value,
+/// and two members serialized under the same JSON key.
+fn p_check_json_keys_unique(p : Parser, fields : Array[FieldDecl], variants : Array[VariantDecl]) -> Unit {
+  let seen : Map[String, Bool] = Map([])
+  let mut i = 0
+  while i < fields.length() + variants.length() {
+    let (name, ja, sp) = if i < fields.length() {
+      (fields[i].name, fields[i].json, fields[i].span)
+    } else {
+      let v = variants[i - fields.length()]
+      (v.name, v.json, v.span)
+    }
+    i = i + 1
+    let mut key = name
+    match ja {
+      Some(a) => {
+        if a.skip {
+          if a.default_expr is None && i <= fields.length() && !p_type_expr_is_option(fields[i - 1].ty) {
+            p_json_attr_err(
+              p,
+              a.span,
+              "`#json(skip)` on field `" + name + "` needs a value for decoding: add `default = <expr>` (only `Option[_]` fields default to `None`)",
+              "`skip` without `default`",
+              "write `#json(skip, default = <expr>)`",
+            )
+          }
+          continue
+        }
+        match a.rename {
+          Some(r) => key = r
+          None => ()
+        }
+      }
+      None => ()
+    }
+    if seen.contains(key) {
+      p_json_attr_err(
+        p,
+        match ja {
+          Some(a) => a.span
+          None => sp
+        },
+        "two members of this type are serialized under the same JSON key `" + key + "`",
+        "duplicate JSON key `" + key + "`",
+        "change one `#json(rename = ...)` so every key is unique",
+      )
+    } else {
+      seen.set(key, true)
+    }
+  }
+}
+
+///|
+fn p_peek_is_type_decl(p : Parser) -> Bool {
+  let mut k = 0
+  while k < 3 {
+    match p_peek_kind_at(p, k) {
+      TKwPub | TKwVal => k = k + 1
+      TKwStruct | TKwEnum => return true
+      _ => return false
+    }
+  }
+  false
+}
+
+///|
 fn p_parse_struct_decl(
   p : Parser,
   is_pub : Bool,
   is_val : Bool,
   derive_eq : Bool,
+  attrs : DeclAttrs,
   start_span : Span,
 ) -> Decl {
+  if attrs.derive_json || attrs.derive_show {
+    p.derive_count = p.derive_count + 1
+  }
   p_skip(p) // consume 'struct'
   let name = p_expect_ident(p, "struct name")
   let tparams = p_parse_type_params(p)
@@ -916,6 +1241,7 @@ fn p_parse_struct_decl(
         break
       }
       _ => {
+        let fjson = p_parse_member_json_attr(p, attrs.derive_json, true)
         let fspan = p_peek_span(p)
         // `pub` on a field is accepted for MoonBit compatibility: the fields of a
         // `pub struct` are always visible to importers unless marked `priv`.
@@ -968,6 +1294,7 @@ fn p_parse_struct_decl(
           is_mut: is_mut,
           ty: fty,
           span: fspan,
+          json: fjson,
         })
         let _ = p_match_kind_comma(p)
         p_skip_semis(p)
@@ -977,10 +1304,16 @@ fn p_parse_struct_decl(
       p_skip(p)
     }
   }
+  if attrs.derive_json {
+    p_check_json_keys_unique(p, fields, [])
+  }
   DStruct(StructDecl::{
     is_pub: is_pub,
     is_val: is_val,
     derive_eq: derive_eq,
+    derive_json: attrs.derive_json,
+    derive_show: attrs.derive_show,
+    derive_span: attrs.derive_span,
     name: name,
     type_params: tparams,
     fields: fields,
@@ -994,8 +1327,12 @@ fn p_parse_enum_decl(
   p : Parser,
   is_pub : Bool,
   derive_eq : Bool,
+  attrs : DeclAttrs,
   start_span : Span,
 ) -> Decl {
+  if attrs.derive_json || attrs.derive_show {
+    p.derive_count = p.derive_count + 1
+  }
   p_skip(p) // consume 'enum'
   let name = p_expect_ident(p, "enum name")
   let tparams = p_parse_type_params(p)
@@ -1011,6 +1348,7 @@ fn p_parse_enum_decl(
         break
       }
       _ => {
+        let vjson = p_parse_member_json_attr(p, attrs.derive_json, false)
         let vspan = p_peek_span(p)
         let vname = p_expect_ident(p, "variant name")
         let vfields : Array[TypeExpr] = []
@@ -1039,6 +1377,7 @@ fn p_parse_enum_decl(
           name: vname,
           fields: vfields,
           span: vspan,
+          json: vjson,
         })
         let _ = p_match_kind_comma(p)
         p_skip_semis(p)
@@ -1048,9 +1387,15 @@ fn p_parse_enum_decl(
       p_skip(p)
     }
   }
+  if attrs.derive_json {
+    p_check_json_keys_unique(p, [], variants)
+  }
   DEnum(EnumDecl::{
     is_pub: is_pub,
     derive_eq: derive_eq,
+    derive_json: attrs.derive_json,
+    derive_show: attrs.derive_show,
+    derive_span: attrs.derive_span,
     name: name,
     type_params: tparams,
     variants: variants,
@@ -4229,6 +4574,9 @@ fn p_is_qbe_ident_str(s : String) -> Bool {
 ///|
 pub struct DeclAttrs {
   derive_eq : Bool
+  derive_json : Bool
+  derive_show : Bool
+  derive_span : Span
   no_io : Bool
   into_attr : Bool
   verify : Bool
@@ -4261,6 +4609,9 @@ fn p_supported_attrs_msg() -> String {
 ///|
 fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   let mut derive_eq = false
+  let mut derive_json = false
+  let mut derive_show = false
+  let mut derive_span = EMPTY_SPAN
   let mut no_io = false
   let mut into_attr = false
   let mut verify = false
@@ -4540,9 +4891,37 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
               }
               TIdent => {
                 let tr = p_peek_val(p)
+                let tr_sp = p_peek_span(p)
                 p_skip(p)
-                if pdepth == 1 && !attr_bad && attr_name == "derive" && tr == "Eq" {
-                  derive_eq = true
+                if pdepth == 1 && !attr_bad && attr_name == "derive" {
+                  if tr == "Eq" {
+                    derive_eq = true
+                    if derive_span.line == 0 {
+                      derive_span = hash_sp
+                    }
+                  } else if tr == "Json" || tr == "Show" {
+                    if tr == "Json" {
+                      derive_json = true
+                    } else {
+                      derive_show = true
+                    }
+                    derive_span = hash_sp
+                  } else {
+                    // Fail closed: an unknown derive is never ignored silently.
+                    let hint = match find_closest_name(tr, ["Eq", "Json", "Show"], 2) {
+                      Some(c) => "did you mean `" + c + "`? otherwise remove `" + tr + "` from `#derive(...)`"
+                      None => "remove `" + tr + "` from `#derive(...)`; Pion derives `Eq`, `Json` and `Show`"
+                    }
+                    p_err_code(
+                      p,
+                      tr_sp,
+                      "E_DERIVE_UNKNOWN",
+                      "unknown derive `" + tr + "`; Pion supports `#derive(Eq)`, `#derive(Json)` and `#derive(Show)`",
+                      "`Eq`, `Json` or `Show`",
+                      "`" + tr + "`",
+                      hint,
+                    )
+                  }
                 }
                 let _ = p_match_kind_comma(p)
               }
@@ -4621,6 +5000,9 @@ fn p_parse_decl_attrs(p : Parser) -> DeclAttrs {
   }
   DeclAttrs::{
     derive_eq: derive_eq,
+    derive_json: derive_json,
+    derive_show: derive_show,
+    derive_span: derive_span,
     no_io: no_io,
     into_attr: into_attr,
     verify: verify,
@@ -4705,6 +5087,18 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     }
     let attrs = p_parse_decl_attrs(p)
     let derive_eq = attrs.derive_eq
+    if (attrs.derive_eq || attrs.derive_json || attrs.derive_show) && !attrs.thread_local && !p_peek_is_type_decl(p) {
+      // (`#thread_local let` reports every other attribute itself.)
+      p_err_code(
+        p,
+        attrs.derive_span,
+        "E_DERIVE_UNKNOWN",
+        "`#derive(...)` only applies to a `struct` or `enum` declaration",
+        "`struct` or `enum` after `#derive(...)`",
+        "`" + p_peek_raw(p) + "`",
+        "move `#derive(...)` directly above a `struct` or `enum`",
+      )
+    }
     if attrs.file_verify {
       file_verify = true
     }
@@ -4857,7 +5251,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
     }
     match p_peek_kind(p) {
       TKwStruct =>
-        decls.push(p_parse_struct_decl(p, is_pub, is_val, derive_eq, start_span))
+        decls.push(p_parse_struct_decl(p, is_pub, is_val, derive_eq, attrs, start_span))
       TKwEnum => {
         if is_val {
           p_err(
@@ -4869,7 +5263,7 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
             "remove `val` before `enum`",
           )
         }
-        decls.push(p_parse_enum_decl(p, is_pub, derive_eq, start_span))
+        decls.push(p_parse_enum_decl(p, is_pub, derive_eq, attrs, start_span))
       }
       TKwFn => decls.push(p_parse_fn_decl(p, is_pub, attrs, start_span))
       TKwExtern => decls.push(p_parse_extern_fn_decl(p, is_pub, attrs, start_span))
@@ -4991,6 +5385,8 @@ pub fn parse_source(path : String, source : String) -> ParseResult {
       stub_pure_marks: pure_marks_at(path, source),
       member_spans: p.member_spans,
       has_move_or_spawn: p.has_move_or_spawn,
+      derive_count: p.derive_count,
+      user_decls: -1,
     },
     diagnostics: p.diagnostics,
   }
