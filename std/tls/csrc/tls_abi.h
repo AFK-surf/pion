@@ -38,7 +38,8 @@ void *pion_tls_wrap_fd(
  * peer's port (session cache key, error messages). Same fd ownership as
  * pion_tls_wrap_fd: owned by the connection on success, left to the caller
  * on failure in the state it came in (file status flags restored; Schannel
- * hands it back blocking). Verification with an empty host fails at once. */
+ * hands it back blocking once it has switched it). Verification with an
+ * empty host fails at once. */
 void *pion_tls_wrap_fd_ex(
     int32_t fd,
     const char *host,
