@@ -8,9 +8,10 @@ import "os"
 import "proc"
 import "term"
 
-// Test hook (not part of the API): the next read_password gets a Ctrl+C
-// (POSIX: SIGINT) between its event check and its blocking read.
-extern "C" fn c_ctrl_in_password_read() -> Int = "pion_term_test_ctrl_in_password_read"
+// Test hook (not part of the API): the next read_password is interrupted
+// between its event check and its blocking read. sig 2: POSIX SIGINT /
+// Windows a Ctrl+Break console event; 15: SIGTERM / a close event.
+extern "C" fn c_ctrl_in_password_read(sig : Int) -> Int = "pion_term_test_ctrl_in_password_read"
 
 fn check(cond : Bool, what : String) -> Unit {
   if !cond {
@@ -202,16 +203,15 @@ fn check_password(w : World) -> Unit {
   // A typo erased with Backspace (DEL) before Enter.
   send(w, s, "s3cr%t-passX\u{7f}\r")
   let _ = expect(w, s, "PW1=" + hex("s3cr%t-pass".to_bytes()))
-  // Ctrl+C during the read: echo comes back, the signal reaches the
-  // installed std/os handler and the read ends with Err. pty_spawn starts
-  // the child with SIGINT live even when this driver runs with it ignored
-  // (`cmd &`). Windows: 0x03 is read as a character (input processing is
-  // off), so the read ends however the key and the read are timed; the
-  // Ctrl+C it then raises may not reach the handler (a runner can start
-  // processes with Ctrl+C ignored), so SIG is not checked there.
+  // Ctrl+C during the read: Err "interrupted by signal 2", echo comes back.
+  // POSIX: the signal then reaches the installed std/os handler (pty_spawn
+  // starts the child with SIGINT live even when this driver runs with it
+  // ignored, `cmd &`). Windows: 0x03 is read as a character, so the read
+  // ends however the key and the read are timed, also in a process started
+  // with Ctrl+C ignored (as CI runs it); no console event is raised.
   let _ = expect(w, s, "PW2?")
   send(w, s, "abc\u{3}")
-  let _ = expect(w, s, if os::is_windows() { "PW2-ERR=interrupted SIG=" } else { "PW2-ERR=interrupted SIG=2" })
+  let _ = expect(w, s, if os::is_windows() { "PW2-ERR=interrupted-2 SIG=" } else { "PW2-ERR=interrupted-2 SIG=2" })
   let _ = expect(w, s, "ECHO1?")
   send(w, s, "vis-one\r")
   let _ = expect(w, s, "LINE1=" + hex("vis-one".to_bytes()))
@@ -221,17 +221,47 @@ fn check_password(w : World) -> Unit {
   let _ = expect(w, s, "PW3-ERR=EOF")
   let _ = expect(w, s, "ECHO2?")
   send(w, s, "vis-two\r")
-  // Ctrl+C just after the read checked for one and before it blocks: the
-  // read must still end, and whatever woke it must not reach the next
-  // reader (LINE3 is exactly the line typed next).
-  let _ = expect(w, s, if os::is_windows() { "PW4-ERR=interrupted SIG=" } else { "PW4-ERR=interrupted SIG=2" })
+  // Interrupted (test hook) just after the read checked for an interrupt
+  // and before it blocks: SIGINT / a Ctrl+Break event, then SIGTERM / a
+  // close event (the event std/os's handler never returns from). The read
+  // must still end, echo must come back, and whatever woke the read must
+  // not reach the next reader (LINE3 / LINE4 are exactly the lines typed).
+  let _ = expect(w, s, "PW4-ERR=interrupted-2 ")
   let _ = expect(w, s, "ECHO3?")
   send(w, s, "vis-three\r")
   let _ = expect(w, s, "LINE3=" + hex("vis-three".to_bytes()) + "\n")
+  let _ = expect(w, s, "PW5-ERR=interrupted-15 ")
+  let _ = expect(w, s, "ECHO4?")
+  send(w, s, "vis-four\r")
+  let _ = expect(w, s, "LINE4=" + hex("vis-four".to_bytes()) + "\n")
   let out = finish(w, s)
   check(!out.contains("s3cr"), "the password never reaches the terminal: " + out)
   check(between(out, "ECHO1?", "LINE1=").contains("vis-one"), "echo restored after Ctrl+C: " + out)
   check(between(out, "ECHO2?", "LINE2=").contains("vis-two"), "echo restored after EOF: " + out)
+  check(between(out, "ECHO3?", "LINE3=").contains("vis-three"), "echo restored after SIGINT / Ctrl+Break: " + out)
+  check(between(out, "ECHO4?", "LINE4=").contains("vis-four"), "echo restored after SIGTERM / close: " + out)
+}
+
+/// read_password's Err, reduced to what the driver checks.
+fn pw_err(e : String) -> String {
+  if e.contains("interrupted by signal 2") {
+    return "interrupted-2"
+  }
+  if e.contains("interrupted by signal 15") {
+    return "interrupted-15"
+  }
+  if e.contains("EOF") { "EOF" } else { e }
+}
+
+fn pw_interrupted(w : World, tag : String, prompt : String) -> Unit {
+  match term::read_password(w, prompt) {
+    Ok(p) => io_println(w, tag + "-UNEXPECTED=" + hex(p.to_bytes()))
+    Err(e) => {
+      // POSIX: the re-raised signal reaches std/os (the first one stays).
+      let sig = if os::is_windows() { os::terminated_signal(w) } else { os::wait_terminated(w, 10000) }
+      io_println(w, tag + "-ERR=" + pw_err(e) + " SIG=" + sig.to_string())
+    }
+  }
 }
 
 fn check_vt_color(w : World) -> Unit {
@@ -372,32 +402,23 @@ pub fn main(w : World) -> Int {
       Ok(p) => io_println(w, "PW1=" + hex(p.to_bytes()))
       Err(e) => io_println(w, "PW1-ERR=" + e)
     }
-    match term::read_password(w, "PW2?") {
-      Ok(p) => io_println(w, "PW2-UNEXPECTED=" + hex(p.to_bytes()))
-      Err(e) => {
-        let sig = if os::is_windows() { os::terminated_signal(w) } else { os::wait_terminated(w, 10000) }
-        let what = if e.contains("interrupted") || e.contains("abort") { "interrupted" } else { e }
-        io_println(w, "PW2-ERR=" + what + " SIG=" + sig.to_string())
-      }
-    }
+    pw_interrupted(w, "PW2", "PW2?")
     io_println(w, "ECHO1?")
     io_println(w, "LINE1=" + read_line_hex(w))
     match term::read_password(w, "PW3?") {
       Ok(p) => io_println(w, "PW3-UNEXPECTED=" + hex(p.to_bytes()))
-      Err(e) => io_println(w, "PW3-ERR=" + (if e.contains("EOF") { "EOF" } else { e }))
+      Err(e) => io_println(w, "PW3-ERR=" + pw_err(e))
     }
     io_println(w, "ECHO2?")
     io_println(w, "LINE2=" + read_line_hex(w))
-    check(c_ctrl_in_password_read() == 0, "arm the Ctrl+C test hook")
-    match term::read_password(w, "") {
-      Ok(p) => io_println(w, "PW4-UNEXPECTED=" + hex(p.to_bytes()))
-      Err(e) => {
-        let sig = if os::is_windows() { os::terminated_signal(w) } else { os::wait_terminated(w, 10000) }
-        io_println(w, "PW4-ERR=" + (if e.contains("interrupted") { "interrupted" } else { e }) + " SIG=" + sig.to_string())
-      }
-    }
+    check(c_ctrl_in_password_read(2) == 0, "arm the test hook (2)")
+    pw_interrupted(w, "PW4", "")
     io_println(w, "ECHO3?")
     io_println(w, "LINE3=" + read_line_hex(w))
+    check(c_ctrl_in_password_read(15) == 0, "arm the test hook (15)")
+    pw_interrupted(w, "PW5", "")
+    io_println(w, "ECHO4?")
+    io_println(w, "LINE4=" + read_line_hex(w))
     io_println(w, "CHILD-DONE")
     return 0
   }
