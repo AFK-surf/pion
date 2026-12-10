@@ -167,6 +167,12 @@ static const struct {
 #ifdef EIO
     NAMED(EIO),
 #endif
+#ifdef ENOEXEC
+    NAMED(ENOEXEC),
+#endif
+#ifdef ESRCH
+    NAMED(ESRCH),
+#endif
 };
 
 /* This platform's value of the errno constant `name`, or -1 when its libc

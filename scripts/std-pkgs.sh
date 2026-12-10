@@ -28,6 +28,9 @@
 #   e2e-linux         fetch  test-linux.sh `fetch` group (as above)
 #   unit-windows      net    std/net polls with kqueue / epoll only; there is no
 #                            Windows backend
+#   unit-windows      proc   own background job in test-windows.sh: its tests
+#                            mostly wait on cmd.exe children, so they run beside
+#                            the other packages' instead of after them
 #   e2e-windows-rest  tls    own background job, only when openssl is present
 #   e2e-windows-rest  fetch  own background job, only when openssl is present
 #   e2e-windows-rest  os proc term
@@ -42,7 +45,7 @@ case "$STEP" in
   unit-macos | doc-macos) EXCLUDE="" ;;
   e2e-macos) EXCLUDE="tls" ;;
   unit-linux | e2e-linux) EXCLUDE="tls fetch" ;;
-  unit-windows) EXCLUDE="net" ;;
+  unit-windows) EXCLUDE="net proc" ;;
   e2e-windows-rest) EXCLUDE="tls fetch os proc term" ;;
   *)
     echo "usage: sh scripts/std-pkgs.sh unit-macos|doc-macos|e2e-macos|unit-linux|e2e-linux|unit-windows|e2e-windows-rest" >&2

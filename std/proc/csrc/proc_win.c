@@ -2,8 +2,8 @@
  * in proc_posix.c): pion_proc_communicate(h, in, in_len, timeout_ms,
  * max_bytes, slots, err_buf, err_cap) returns 1 done, 0 timeout (output so
  * far returned), -2 an output stream over `max_bytes` (output so far returned,
- * `err_buf` = std/ioerr FileTooLarge record), -1 error (plain message, no
- * output); it never signals or reaps the child and closes its stdin. */
+ * `err_buf` = std/ioerr FileTooLarge record), -1 error (an ioerr record, no
+ * output; -1 and -2 are told apart by the return code, not the record); it never signals or reaps the child and closes its stdin. */
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -12,11 +12,14 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+
+#include "pion_ioerr.h"
 
 #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
 #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
@@ -36,12 +39,14 @@ typedef struct {
     HANDLE h_proc;
     HANDLE h_job;
     HANDLE h_stdin;
-    /* `h_stdin` is our overlapped end of a named pipe (`child_spawn`). */
-    int stdin_ovl;
     HANDLE h_stdout;
     HANDLE h_stderr;
     PionHPCON h_pty;
     int is_pty;
+    int new_group; /* CREATE_NEW_PROCESS_GROUP: Ctrl+Break can target it */
+    int term_reported; /* child_wait_event returned the termination signal */
+    /* `h_stdin` is our overlapped end of a named pipe (`child_spawn` / `start`). */
+    int stdin_ovl;
     int reaped;
     int exit_kind;
     int exit_code;
@@ -77,13 +82,27 @@ static void ensure_init(void) {
     InitOnceExecuteOnce(&g_init_once, pion_proc_win_init, NULL, NULL);
 }
 
-static void set_err(char *buf, int32_t cap, const char *msg) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+/* Every fallible call fills `err_buf`, an std/ioerr error record
+ * (`pion_ioerr.h`): the `ErrorKind`, the raw `GetLastError()` (0 when the
+ * error did not come from the OS) and a UTF-8 message. */
+static void set_err(char *buf, int32_t cap, int32_t kind, const char *msg) {
+    pion_ioerr_set(buf, cap, kind, 0, msg);
 }
 
-static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
-    if (!buf || cap <= 0) return;
+static void set_errf(char *buf, int32_t cap, int32_t kind, int64_t code, const char *fmt, ...) {
+    char *m = pion_ioerr_tag(buf, cap, kind, code);
+    if (!m) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(m, (size_t)(cap - PION_IOERR_HDR), fmt, ap);
+    va_end(ap);
+}
+
+#define OOM PION_IOERR_OUT_OF_MEMORY
+#define BADARG PION_IOERR_INVALID_INPUT
+
+/* `<ctx> (winerr=N): <system text>` of kind `kind`. */
+static void set_win_err_kind(char *buf, int32_t cap, int32_t kind, const char *ctx, DWORD err) {
     WCHAR wmsg[256];
     DWORD n = FormatMessageW(
         FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -93,10 +112,15 @@ static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
     }
     char umsg[512];
     if (n > 0 && WideCharToMultiByte(CP_UTF8, 0, wmsg, -1, umsg, (int)sizeof(umsg), NULL, NULL) > 0) {
-        snprintf(buf, (size_t)cap, "%s (winerr=%lu): %s", ctx, (unsigned long)err, umsg);
+        set_errf(buf, cap, kind, (int64_t)err, "%s (winerr=%lu): %s", ctx, (unsigned long)err, umsg);
     } else {
-        snprintf(buf, (size_t)cap, "%s (winerr=%lu)", ctx, (unsigned long)err);
+        set_errf(buf, cap, kind, (int64_t)err, "%s (winerr=%lu)", ctx, (unsigned long)err);
     }
+}
+
+/* As above, the kind mapped from `err`. */
+static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
+    set_win_err_kind(buf, cap, pion_ioerr_kind_from_win32(err), ctx, err);
 }
 
 static WCHAR *utf8_to_wide(const char *s) {
@@ -133,7 +157,7 @@ static int cwd_to_wide(const char *cwd, WCHAR **out, char *err_buf, int32_t err_
     if (!cwd || cwd[0] == '\0') return 1;
     *out = utf8_to_wide_strict(cwd);
     if (!*out) {
-        set_err(err_buf, err_cap, "cwd is not valid UTF-8");
+        set_err(err_buf, err_cap, BADARG, "cwd is not valid UTF-8");
         return 0;
     }
     return 1;
@@ -317,7 +341,7 @@ static WCHAR *build_win_env_block(
     WCHAR **w_unset = NULL;
     if (env_unset_count > 0) {
         w_unset = (WCHAR **)calloc((size_t)env_unset_count, sizeof(WCHAR *));
-        if (!w_unset) { set_err(err_buf, err_cap, "out of memory"); return NULL; }
+        if (!w_unset) { set_err(err_buf, err_cap, OOM, "out of memory"); return NULL; }
         for (int32_t i = 0; i < env_unset_count; i++) {
             w_unset[i] = utf8_to_wide(env_unset_keys[i]);
         }
@@ -330,7 +354,7 @@ static WCHAR *build_win_env_block(
         if (!w_set_k || !w_set_v) {
             free(w_set_k); free(w_set_v);
             if (w_unset) { for (int32_t i = 0; i < env_unset_count; i++) free(w_unset[i]); free(w_unset); }
-            set_err(err_buf, err_cap, "out of memory");
+            set_err(err_buf, err_cap, OOM, "out of memory");
             return NULL;
         }
         for (int32_t i = 0; i < env_set_count; i++) {
@@ -343,7 +367,7 @@ static WCHAR *build_win_env_block(
     WEnvItem *items = (WEnvItem *)calloc(cap, sizeof(WEnvItem));
     size_t n = 0;
     if (!items) {
-        set_err(err_buf, err_cap, "out of memory");
+        set_err(err_buf, err_cap, OOM, "out of memory");
         goto fail;
     }
 
@@ -680,6 +704,24 @@ static HANDLE create_kill_job(void) {
     return job;
 }
 
+/* Why `prog` did not resolve: a directory named explicitly is IsADirectory,
+ * anything else NotFound (a missing file, a name in no PATH directory). */
+static void report_unresolved(const WCHAR *wprog, const char *prog, const WCHAR *path_env,
+                              char *err_buf, int32_t err_cap) {
+    int has_sep = (wcschr(wprog, L'\\') != NULL || wcschr(wprog, L'/') != NULL || wcschr(wprog, L':') != NULL);
+    if (has_sep) {
+        DWORD attr = GetFileAttributesW(wprog);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            set_errf(err_buf, err_cap, PION_IOERR_IS_A_DIRECTORY, 0, "executable not found: %s is a directory", prog);
+            return;
+        }
+    } else if (!path_env || path_env[0] == L'\0') {
+        set_errf(err_buf, err_cap, PION_IOERR_NOT_FOUND, ERROR_FILE_NOT_FOUND, "executable not found (empty PATH): %s", prog);
+        return;
+    }
+    set_errf(err_buf, err_cap, PION_IOERR_NOT_FOUND, ERROR_FILE_NOT_FOUND, "executable not found: %s", prog);
+}
+
 /* argv (UTF-8) + env options -> CreateProcessW inputs: application name,
  * command line (PATH + PATHEXT resolution, `.cmd`/`.bat` via cmd.exe /d /s /c
  * with metacharacter escaping) and a sorted UTF-16 environment block. */
@@ -695,18 +737,18 @@ static int prepare_win_launch(
     *out_cmd = NULL;
     *out_env = NULL;
     if (!argv || argc <= 0) {
-        set_err(err_buf, err_cap, "argv must not be empty");
+        set_err(err_buf, err_cap, BADARG, "argv must not be empty");
         return 0;
     }
 
     WCHAR **wargv = (WCHAR **)calloc((size_t)argc, sizeof(WCHAR *));
-    if (!wargv) { set_err(err_buf, err_cap, "out of memory"); return 0; }
+    if (!wargv) { set_err(err_buf, err_cap, OOM, "out of memory"); return 0; }
     for (int32_t i = 0; i < argc; i++) {
         wargv[i] = utf8_to_wide(argv[i]);
         if (!wargv[i]) {
             for (int32_t j = 0; j < i; j++) free(wargv[j]);
             free(wargv);
-            set_err(err_buf, err_cap, "invalid UTF-8 in argv");
+            set_err(err_buf, err_cap, BADARG, "invalid UTF-8 in argv");
             return 0;
         }
     }
@@ -723,13 +765,13 @@ static int prepare_win_launch(
     }
 
     WCHAR *resolved = resolve_win_program(wargv[0], path_env, pathext_env);
+    if (!resolved) report_unresolved(wargv[0], argv[0], path_env, err_buf, err_cap);
     free(path_env);
     free(pathext_env);
     if (!resolved) {
         free(env_block);
         for (int32_t i = 0; i < argc; i++) free(wargv[i]);
         free(wargv);
-        snprintf(err_buf, (size_t)err_cap, "executable not found: %s", argv[0]);
         return 0;
     }
 
@@ -738,7 +780,7 @@ static int prepare_win_launch(
         free(resolved); free(env_block); free(app_name); free(cmd_line);
         for (int32_t i = 0; i < argc; i++) free(wargv[i]);
         free(wargv);
-        set_err(err_buf, err_cap, "out of memory building command line");
+        set_err(err_buf, err_cap, OOM, "out of memory building command line");
         return 0;
     }
     free(resolved);
@@ -750,129 +792,18 @@ static int prepare_win_launch(
     return 1;
 }
 
-void *pion_proc_spawn(
-    const char *const *argv, int32_t argc,
-    const char *cwd,
-    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
-    const char *const *env_unset_keys, int32_t env_unset_count,
-    int32_t clear_env,
-    int32_t flags,
-    char *err_buf, int32_t err_cap) {
-
-    ensure_init();
-    WCHAR *app_name = NULL, *cmd_line = NULL, *env_block = NULL;
-    if (!prepare_win_launch(argv, argc, env_set_keys, env_set_vals, env_set_count,
-                            env_unset_keys, env_unset_count, clear_env,
-                            &app_name, &cmd_line, &env_block, err_buf, err_cap)) {
-        return NULL;
-    }
-
-    WCHAR *wcwd = NULL;
-    if (!cwd_to_wide(cwd, &wcwd, err_buf, err_cap)) {
-        free(app_name); free(cmd_line); free(env_block);
-        return NULL;
-    }
-
-    SECURITY_ATTRIBUTES sa_inh;
-    memset(&sa_inh, 0, sizeof(sa_inh));
-    sa_inh.nLength = sizeof(sa_inh);
-    sa_inh.bInheritHandle = TRUE;
-
-    HANDLE in_rd = NULL, in_wr = NULL;
-    HANDLE out_rd = NULL, out_wr = NULL;
-    HANDLE err_rd = NULL, err_wr = NULL;
-
-    if (!create_overlapped_write_pipe(&in_wr, &in_rd, err_buf, err_cap) ||
-        !create_overlapped_read_pipe(&out_rd, &out_wr, err_buf, err_cap) ||
-        !create_overlapped_read_pipe(&err_rd, &err_wr, err_buf, err_cap)) {
-        if (err_buf && err_buf[0] == '\0') set_win_err(err_buf, err_cap, "pipe setup failed", GetLastError());
-        if (in_rd) CloseHandle(in_rd); if (in_wr) CloseHandle(in_wr);
-        if (out_rd) CloseHandle(out_rd); if (out_wr) CloseHandle(out_wr);
-        if (err_rd) CloseHandle(err_rd); if (err_wr) CloseHandle(err_wr);
-        free(wcwd); free(app_name); free(cmd_line); free(env_block);
-        return NULL;
-    }
-
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = in_rd;
-    si.hStdOutput = out_wr;
-    si.hStdError = err_wr;
-
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-
-    DWORD cflags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
-    if (flags & 1) cflags |= CREATE_NEW_PROCESS_GROUP;
-    BOOL ok = CreateProcessW(app_name, cmd_line, NULL, NULL, TRUE, cflags, env_block, wcwd, &si, &pi);
-    DWORD ce = ok ? 0 : GetLastError();
-
-    CloseHandle(in_rd);
-    CloseHandle(out_wr);
-    CloseHandle(err_wr);
-    free(wcwd); free(app_name); free(cmd_line); free(env_block);
-
-    if (!ok) {
-        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(err_rd);
-        set_win_err(err_buf, err_cap, "CreateProcessW failed", ce);
-        return NULL;
-    }
-
-    HANDLE job = create_kill_job();
-    if (job) {
-        if (!AssignProcessToJobObject(job, pi.hProcess)) {
-            /* Graceful fallback when parent is in a non-nested job */
-            CloseHandle(job);
-            job = NULL;
-        }
-    }
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
-
-    PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
-    if (!p) {
-        if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
-        else TerminateProcess(pi.hProcess, 137);
-        CloseHandle(pi.hProcess);
-        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(err_rd);
-        set_err(err_buf, err_cap, "out of memory");
-        return NULL;
-    }
-    InitializeCriticalSection(&p->cs);
-    p->refcnt = 1;
-    p->pid = pi.dwProcessId;
-    p->h_proc = pi.hProcess;
-    p->h_job = job;
-    p->h_stdin = in_wr;
-    p->stdin_ovl = 1;
-    p->h_stdout = out_rd;
-    p->h_stderr = err_rd;
-    p->is_pty = 0;
-
-    void *handle = slot_register(p);
-    if (!handle) {
-        if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
-        else TerminateProcess(pi.hProcess, 137);
-        CloseHandle(pi.hProcess);
-        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(err_rd);
-        DeleteCriticalSection(&p->cs);
-        free(p);
-        set_err(err_buf, err_cap, "too many active child processes");
-        return NULL;
-    }
-    return handle;
-}
-
-/* ---- Standard stream redirection (`Stdio`) ------------------------------
+/* ---- Standard streams (`Stdio`) ------------------------------------------
  * kind: 0 = inherit (an inheritable duplicate of the caller's std handle),
  * 1 = NUL, 2 = file (stdin reads it; stdout / stderr create or truncate it),
- * 3 = append (FILE_APPEND_DATA: every write lands at the end). */
+ * 3 = append (FILE_APPEND_DATA: every write lands at the end), 4 = pipe
+ * (an overlapped named pipe whose other end the child gets as an ordinary
+ * handle: we keep the write end of stdin and the read ends of stdout /
+ * stderr). */
 #define PION_STDIO_INHERIT 0
 #define PION_STDIO_NULL 1
 #define PION_STDIO_FILE 2
 #define PION_STDIO_APPEND 3
+#define PION_STDIO_PIPE 4
 
 static char *wide_to_utf8(const WCHAR *w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
@@ -886,10 +817,11 @@ static char *wide_to_utf8(const WCHAR *w) {
     return s;
 }
 
-/* Opens the three child std handles (inheritable). `detached`: inherit is
- * NUL. A NULL slot means "no handle" (the caller has none to share). */
+/* Opens the three child std handles (inheritable) and, for pipes, our ends
+ * in `parent` (not inheritable). `detached`: inherit is NUL. A NULL slot
+ * means "no handle" (the caller has none to share). */
 static int open_win_stdio(const int32_t kinds[3], const char *const paths[3], int detached,
-                          HANDLE out[3], char *err_buf, int32_t err_cap) {
+                          HANDLE out[3], HANDLE parent[3], char *err_buf, int32_t err_cap) {
     static const DWORD std_ids[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
     static const char *const names[3] = {"stdin", "stdout", "stderr"};
     HANDLE self = GetCurrentProcess();
@@ -897,7 +829,7 @@ static int open_win_stdio(const int32_t kinds[3], const char *const paths[3], in
     memset(&sa, 0, sizeof(sa));
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
-    for (int i = 0; i < 3; i++) out[i] = NULL;
+    for (int i = 0; i < 3; i++) out[i] = parent[i] = NULL;
     for (int i = 0; i < 3; i++) {
         int32_t kind = kinds[i];
         if (kind == PION_STDIO_INHERIT && detached) kind = PION_STDIO_NULL;
@@ -909,25 +841,33 @@ static int open_win_stdio(const int32_t kinds[3], const char *const paths[3], in
             }
             continue;
         }
+        if (kind == PION_STDIO_PIPE) {
+            if (i == 0) {
+                if (!create_overlapped_write_pipe(&parent[0], &out[0], err_buf, err_cap)) goto fail;
+            } else if (!create_overlapped_read_pipe(&parent[i], &out[i], err_buf, err_cap)) {
+                goto fail;
+            }
+            continue;
+        }
         WCHAR *wpath = NULL;
         if (kind == PION_STDIO_NULL) {
             wpath = _wcsdup(L"NUL");
         } else if (kind == PION_STDIO_FILE || kind == PION_STDIO_APPEND) {
             if (!paths[i] || paths[i][0] == '\0') {
-                snprintf(err_buf, (size_t)err_cap, "%s redirect: empty path", names[i]);
+                set_errf(err_buf, err_cap, BADARG, 0, "%s redirect: empty path", names[i]);
                 goto fail;
             }
             wpath = utf8_to_wide_strict(paths[i]);
             if (!wpath) {
-                snprintf(err_buf, (size_t)err_cap, "%s redirect: path is not valid UTF-8", names[i]);
+                set_errf(err_buf, err_cap, BADARG, 0, "%s redirect: path is not valid UTF-8", names[i]);
                 goto fail;
             }
         } else {
-            snprintf(err_buf, (size_t)err_cap, "%s redirect: invalid kind %d", names[i], (int)kind);
+            set_errf(err_buf, err_cap, BADARG, 0, "%s redirect: invalid kind %d", names[i], (int)kind);
             goto fail;
         }
         if (!wpath) {
-            set_err(err_buf, err_cap, "out of memory");
+            set_err(err_buf, err_cap, OOM, "out of memory");
             goto fail;
         }
         DWORD access = GENERIC_READ, disp = OPEN_EXISTING;
@@ -952,18 +892,41 @@ static int open_win_stdio(const int32_t kinds[3], const char *const paths[3], in
 fail:
     for (int i = 0; i < 3; i++) {
         if (out[i]) CloseHandle(out[i]);
-        out[i] = NULL;
+        if (parent[i]) CloseHandle(parent[i]);
+        out[i] = parent[i] = NULL;
     }
     return 0;
+}
+
+/* The `cwd` a launch would use, checked before CreateProcessW (which says
+ * ERROR_DIRECTORY for a missing directory and for a file alike): NotFound /
+ * NotADirectory naming the cwd. */
+static int check_win_cwd(const WCHAR *wcwd, const char *cwd, char *err_buf, int32_t err_cap) {
+    if (!wcwd) return 1;
+    DWORD attr = GetFileAttributesW(wcwd);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        DWORD e = GetLastError();
+        char ctx[96];
+        snprintf(ctx, sizeof(ctx), "cwd %.60s", cwd);
+        set_win_err(err_buf, err_cap, ctx, e);
+        return 0;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        set_errf(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, ERROR_DIRECTORY, "cwd %s: not a directory", cwd);
+        return 0;
+    }
+    return 1;
 }
 
 #define PION_LAUNCH_INHERIT 0 /* suspended, caller assigns a kill-on-close job */
 #define PION_LAUNCH_EXEC 1    /* shares the console, no job of ours */
 #define PION_LAUNCH_DETACHED 2 /* no console, new group, out of our job */
+#define PION_LAUNCH_PIPED 3   /* `child_spawn`: as INHERIT, but never on our console */
 
-/* Common CreateProcessW path for the inherit-family launches: std handles
- * (inherited, redirected or NUL) whitelisted through
- * PROC_THREAD_ATTRIBUTE_HANDLE_LIST so no other inheritable handle leaks. */
+/* Common CreateProcessW path for every argv launch but the PTY: std handles
+ * (inherited, redirected, pipes or NUL) whitelisted through
+ * PROC_THREAD_ATTRIBUTE_HANDLE_LIST so no other inheritable handle leaks.
+ * `parent` receives our ends of pipes (closed on failure). */
 static int win_launch(
     const char *const *argv, int32_t argc,
     const char *cwd,
@@ -971,25 +934,26 @@ static int win_launch(
     const char *const *env_unset_keys, int32_t env_unset_count,
     int32_t clear_env, int32_t flags,
     const int32_t kinds[3], const char *const paths[3],
-    int mode, PROCESS_INFORMATION *pi,
+    int mode, PROCESS_INFORMATION *pi, HANDLE parent[3],
     char *err_buf, int32_t err_cap) {
 
     ensure_init();
     memset(pi, 0, sizeof(*pi));
-    HANDLE std_h[3];
-    if (!open_win_stdio(kinds, paths, mode == PION_LAUNCH_DETACHED, std_h, err_buf, err_cap)) return 0;
-
+    for (int i = 0; i < 3; i++) parent[i] = NULL;
     WCHAR *app_name = NULL, *cmd_line = NULL, *env_block = NULL;
     if (!prepare_win_launch(argv, argc, env_set_keys, env_set_vals, env_set_count,
                             env_unset_keys, env_unset_count, clear_env,
                             &app_name, &cmd_line, &env_block, err_buf, err_cap)) {
-        for (int i = 0; i < 3; i++) if (std_h[i]) CloseHandle(std_h[i]);
         return 0;
     }
     WCHAR *wcwd = NULL;
-    if (!cwd_to_wide(cwd, &wcwd, err_buf, err_cap)) {
-        for (int i = 0; i < 3; i++) if (std_h[i]) CloseHandle(std_h[i]);
-        free(app_name); free(cmd_line); free(env_block);
+    if (!cwd_to_wide(cwd, &wcwd, err_buf, err_cap) || !check_win_cwd(wcwd, cwd, err_buf, err_cap)) {
+        free(wcwd); free(app_name); free(cmd_line); free(env_block);
+        return 0;
+    }
+    HANDLE std_h[3];
+    if (!open_win_stdio(kinds, paths, mode == PION_LAUNCH_DETACHED, std_h, parent, err_buf, err_cap)) {
+        free(wcwd); free(app_name); free(cmd_line); free(env_block);
         return 0;
     }
 
@@ -1020,7 +984,11 @@ static int win_launch(
             attr_list = NULL;
         }
         if (!attr_list) {
-            for (int i = 0; i < 3; i++) if (std_h[i]) CloseHandle(std_h[i]);
+            for (int i = 0; i < 3; i++) {
+                if (std_h[i]) CloseHandle(std_h[i]);
+                if (parent[i]) CloseHandle(parent[i]);
+                parent[i] = NULL;
+            }
             free(wcwd); free(app_name); free(cmd_line); free(env_block);
             set_win_err(err_buf, err_cap, "process attribute list failed", ae ? ae : ERROR_OUTOFMEMORY);
             return 0;
@@ -1049,6 +1017,8 @@ static int win_launch(
             cflags |= CREATE_BREAKAWAY_FROM_JOB;
             breakaway = 1;
         }
+    } else if (mode == PION_LAUNCH_PIPED) {
+        cflags |= CREATE_SUSPENDED | CREATE_NO_WINDOW;
     } else {
         if (mode == PION_LAUNCH_INHERIT) cflags |= CREATE_SUSPENDED;
         if (GetConsoleCP() == 0) cflags |= CREATE_NO_WINDOW; /* caller has no console */
@@ -1065,16 +1035,105 @@ static int win_launch(
     free(wcwd); free(app_name); free(cmd_line); free(env_block);
 
     if (!ok) {
+        for (int i = 0; i < 3; i++) {
+            if (parent[i]) CloseHandle(parent[i]);
+            parent[i] = NULL;
+        }
+        const char *what = mode == PION_LAUNCH_DETACHED ? "spawn_detached failed" :
+                           mode == PION_LAUNCH_EXEC ? "exec failed" : "spawn failed";
+        char ctx[160];
         if (breakaway && ce == ERROR_ACCESS_DENIED) {
-            set_win_err(err_buf, err_cap,
-                        "spawn_detached: this process's Job Object does not allow breakaway "
-                        "(CREATE_BREAKAWAY_FROM_JOB refused), so the child could not outlive it", ce);
+            /* Not a file permission: this environment cannot detach at all. */
+            set_win_err_kind(err_buf, err_cap, PION_IOERR_UNSUPPORTED,
+                             "spawn_detached: this process's Job Object does not allow breakaway "
+                             "(CREATE_BREAKAWAY_FROM_JOB refused), so the child could not outlive it", ce);
         } else {
-            set_win_err(err_buf, err_cap, "CreateProcessW failed", ce);
+            snprintf(ctx, sizeof(ctx), "%s: CreateProcessW %.100s failed", what, argv[0]);
+            set_win_err(err_buf, err_cap, ctx, ce);
         }
         return 0;
     }
     return 1;
+}
+
+/* Wraps a launched, still suspended child: kill-on-close Job Object, resume,
+ * register. NULL (and the tree ended) on failure. */
+static void *register_child(PROCESS_INFORMATION *pi, HANDLE parent[3], int new_group,
+                            char *err_buf, int32_t err_cap) {
+    HANDLE job = create_kill_job();
+    if (job && !AssignProcessToJobObject(job, pi->hProcess)) {
+        /* Graceful fallback when parent is in a non-nested job */
+        CloseHandle(job);
+        job = NULL;
+    }
+    ResumeThread(pi->hThread);
+    CloseHandle(pi->hThread);
+
+    PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
+    void *handle = NULL;
+    if (p) {
+        InitializeCriticalSection(&p->cs);
+        p->refcnt = 1;
+        p->pid = pi->dwProcessId;
+        p->h_proc = pi->hProcess;
+        p->h_job = job;
+        p->h_stdin = parent[0];
+        p->h_stdout = parent[1];
+        p->h_stderr = parent[2];
+        p->is_pty = 0;
+        p->new_group = new_group;
+        p->stdin_ovl = parent[0] != NULL;
+        handle = slot_register(p);
+    }
+    if (!handle) {
+        if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
+        else TerminateProcess(pi->hProcess, 137);
+        CloseHandle(pi->hProcess);
+        for (int i = 0; i < 3; i++) if (parent[i]) CloseHandle(parent[i]);
+        if (p) {
+            DeleteCriticalSection(&p->cs);
+            free(p);
+            set_err(err_buf, err_cap, PION_IOERR_OTHER, "too many active child processes");
+        } else {
+            set_err(err_buf, err_cap, OOM, "out of memory");
+        }
+        return NULL;
+    }
+    return handle;
+}
+
+static void *spawn_core(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env, int32_t flags,
+    const int32_t kinds[3], const char *const paths[3], int mode,
+    char *err_buf, int32_t err_cap) {
+    PROCESS_INFORMATION pi;
+    HANDLE parent[3];
+    if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
+                    env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
+                    mode, &pi, parent, err_buf, err_cap)) {
+        return NULL;
+    }
+    return register_child(&pi, parent, (flags & 1) != 0, err_buf, err_cap);
+}
+
+/* `child_spawn`: three pipes, never on our console (CREATE_NO_WINDOW). */
+void *pion_proc_spawn(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env,
+    int32_t flags,
+    char *err_buf, int32_t err_cap) {
+    const int32_t kinds[3] = {PION_STDIO_PIPE, PION_STDIO_PIPE, PION_STDIO_PIPE};
+    const char *const paths[3] = {"", "", ""};
+    return spawn_core(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
+                      env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
+                      PION_LAUNCH_PIPED, err_buf, err_cap);
 }
 
 /* Inherit mode: the child gets inheritable duplicates of the caller's
@@ -1092,50 +1151,30 @@ void *pion_proc_spawn_inherit(
     int32_t out_kind, const char *out_path,
     int32_t err_kind, const char *err_path,
     char *err_buf, int32_t err_cap) {
-
     const int32_t kinds[3] = {in_kind, out_kind, err_kind};
     const char *const paths[3] = {in_path, out_path, err_path};
-    PROCESS_INFORMATION pi;
-    if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
-                    env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
-                    PION_LAUNCH_INHERIT, &pi, err_buf, err_cap)) {
-        return NULL;
-    }
+    return spawn_core(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
+                      env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
+                      PION_LAUNCH_INHERIT, err_buf, err_cap);
+}
 
-    HANDLE job = create_kill_job();
-    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
-        CloseHandle(job);
-        job = NULL;
-    }
-    ResumeThread(pi.hThread);
-    CloseHandle(pi.hThread);
-
-    PionProc *p = (PionProc *)calloc(1, sizeof(PionProc));
-    if (!p) {
-        if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
-        else TerminateProcess(pi.hProcess, 137);
-        CloseHandle(pi.hProcess);
-        set_err(err_buf, err_cap, "out of memory");
-        return NULL;
-    }
-    InitializeCriticalSection(&p->cs);
-    p->refcnt = 1;
-    p->pid = pi.dwProcessId;
-    p->h_proc = pi.hProcess;
-    p->h_job = job;
-    p->is_pty = 0;
-
-    void *handle = slot_register(p);
-    if (!handle) {
-        if (job) { TerminateJobObject(job, 137); CloseHandle(job); }
-        else TerminateProcess(pi.hProcess, 137);
-        CloseHandle(pi.hProcess);
-        DeleteCriticalSection(&p->cs);
-        free(p);
-        set_err(err_buf, err_cap, "too many active child processes");
-        return NULL;
-    }
-    return handle;
+/* `start`: as inherit mode, each stream as `kinds` says (pipes included). */
+void *pion_proc_spawn2(
+    const char *const *argv, int32_t argc,
+    const char *cwd,
+    const char *const *env_set_keys, const char *const *env_set_vals, int32_t env_set_count,
+    const char *const *env_unset_keys, int32_t env_unset_count,
+    int32_t clear_env,
+    int32_t flags,
+    int32_t in_kind, const char *in_path,
+    int32_t out_kind, const char *out_path,
+    int32_t err_kind, const char *err_path,
+    char *err_buf, int32_t err_cap) {
+    const int32_t kinds[3] = {in_kind, out_kind, err_kind};
+    const char *const paths[3] = {in_path, out_path, err_path};
+    return spawn_core(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
+                      env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
+                      PION_LAUNCH_INHERIT, err_buf, err_cap);
 }
 
 void *pion_proc_pty_spawn(
@@ -1149,15 +1188,15 @@ void *pion_proc_pty_spawn(
 
     ensure_init();
     if (!argv || argc <= 0) {
-        set_err(err_buf, err_cap, "argv must not be empty");
+        set_err(err_buf, err_cap, BADARG, "argv must not be empty");
         return NULL;
     }
     if (cols <= 0 || rows <= 0 || cols > 32767 || rows > 32767) {
-        set_err(err_buf, err_cap, "pty cols and rows must be > 0");
+        set_err(err_buf, err_cap, BADARG, "pty cols and rows must be > 0");
         return NULL;
     }
     if (!g_create_conpty || !g_resize_conpty || !g_close_conpty) {
-        set_err(err_buf, err_cap, "Windows ConPTY API is unavailable on this OS version");
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "Windows ConPTY API is unavailable on this OS version");
         return NULL;
     }
 
@@ -1176,9 +1215,9 @@ void *pion_proc_pty_spawn(
 
     HANDLE pty_in_rd = NULL, pty_in_wr = NULL;
     HANDLE pty_out_rd = NULL, pty_out_wr = NULL;
-    if (!CreatePipe(&pty_in_rd, &pty_in_wr, NULL, 0) ||
-        !create_overlapped_read_pipe(&pty_out_rd, &pty_out_wr, err_buf, err_cap)) {
-        if (err_buf && err_buf[0] == '\0') set_win_err(err_buf, err_cap, "conpty pipe failed", GetLastError());
+    int piped = CreatePipe(&pty_in_rd, &pty_in_wr, NULL, 0);
+    if (!piped) set_win_err(err_buf, err_cap, "conpty pipe failed", GetLastError());
+    if (!piped || !create_overlapped_read_pipe(&pty_out_rd, &pty_out_wr, err_buf, err_cap)) {
         if (pty_in_rd) CloseHandle(pty_in_rd); if (pty_in_wr) CloseHandle(pty_in_wr);
         if (pty_out_rd) CloseHandle(pty_out_rd); if (pty_out_wr) CloseHandle(pty_out_wr);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
@@ -1194,7 +1233,7 @@ void *pion_proc_pty_spawn(
         CloseHandle(pty_in_rd); CloseHandle(pty_out_wr);
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         free(wcwd); free(app_name); free(cmd_line); free(env_block);
-        snprintf(err_buf, (size_t)err_cap, "CreatePseudoConsole failed (hr=0x%08lx)", (unsigned long)hr);
+        set_errf(err_buf, err_cap, PION_IOERR_OTHER, (int64_t)(uint32_t)hr, "CreatePseudoConsole failed (hr=0x%08lx)", (unsigned long)hr);
         return NULL;
     }
 
@@ -1264,7 +1303,7 @@ void *pion_proc_pty_spawn(
         CloseHandle(pi.hProcess);
         CloseHandle(pty_in_wr); CloseHandle(pty_out_rd);
         g_close_conpty(hpc);
-        set_err(err_buf, err_cap, "out of memory");
+        set_err(err_buf, err_cap, OOM, "out of memory");
         return NULL;
     }
     InitializeCriticalSection(&p->cs);
@@ -1287,7 +1326,7 @@ void *pion_proc_pty_spawn(
         g_close_conpty(hpc);
         DeleteCriticalSection(&p->cs);
         free(p);
-        set_err(err_buf, err_cap, "too many active child processes");
+        set_err(err_buf, err_cap, PION_IOERR_OTHER, "too many active child processes");
         return NULL;
     }
     return handle;
@@ -1304,12 +1343,12 @@ int32_t pion_proc_pid(void *h) {
 int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
                        int32_t timeout_ms, char *err_buf, int32_t err_cap) {
     if (!buf || max_bytes <= 0) {
-        set_err(err_buf, err_cap, "max_bytes must be > 0");
+        set_err(err_buf, err_cap, BADARG, "max_bytes must be > 0");
         return -2;
     }
     PionProc *p = slot_acquire(h);
     if (!p) {
-        set_err(err_buf, err_cap, "process handle is closed");
+        set_err(err_buf, err_cap, BADARG, "process handle is closed");
         return -2;
     }
 
@@ -1385,12 +1424,12 @@ int32_t pion_proc_read(void *h, int32_t stream, uint8_t *buf, int32_t max_bytes,
 
 int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
                         char *err_buf, int32_t err_cap) {
-    if (len < 0) { set_err(err_buf, err_cap, "negative write length"); return -1; }
+    if (len < 0) { set_err(err_buf, err_cap, BADARG, "negative write length"); return -1; }
     if (len == 0) return 0;
-    if (!buf) { set_err(err_buf, err_cap, "null write buffer"); return -1; }
+    if (!buf) { set_err(err_buf, err_cap, BADARG, "null write buffer"); return -1; }
 
     PionProc *p = slot_acquire(h);
-    if (!p) { set_err(err_buf, err_cap, "process handle is closed"); return -1; }
+    if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
 
     EnterCriticalSection(&p->cs);
     HANDLE fh = p->h_stdin;
@@ -1398,7 +1437,7 @@ int32_t pion_proc_write(void *h, const uint8_t *buf, int32_t len,
     LeaveCriticalSection(&p->cs);
 
     if (!fh) {
-        set_err(err_buf, err_cap, "stdin is closed");
+        set_err(err_buf, err_cap, BADARG, "stdin is closed");
         proc_release(p);
         return -1;
     }
@@ -1445,18 +1484,18 @@ void pion_proc_close_stdin(void *h) {
 int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
                              char *err_buf, int32_t err_cap) {
     if (cols <= 0 || rows <= 0 || cols > 32767 || rows > 32767) {
-        set_err(err_buf, err_cap, "pty cols and rows must be > 0");
+        set_err(err_buf, err_cap, BADARG, "pty cols and rows must be > 0");
         return -1;
     }
     PionProc *p = slot_acquire(h);
-    if (!p) { set_err(err_buf, err_cap, "pty handle is closed"); return -1; }
+    if (!p) { set_err(err_buf, err_cap, BADARG, "pty handle is closed"); return -1; }
 
     EnterCriticalSection(&p->cs);
     PionHPCON hpc = p->is_pty ? p->h_pty : NULL;
     LeaveCriticalSection(&p->cs);
 
     if (!hpc || !g_resize_conpty) {
-        set_err(err_buf, err_cap, "pty is closed");
+        set_err(err_buf, err_cap, BADARG, "pty is closed");
         proc_release(p);
         return -1;
     }
@@ -1466,7 +1505,7 @@ int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
     HRESULT hr = g_resize_conpty(hpc, sz);
     proc_release(p);
     if (FAILED(hr)) {
-        snprintf(err_buf, (size_t)err_cap, "ResizePseudoConsole failed (hr=0x%08lx)", (unsigned long)hr);
+        set_errf(err_buf, err_cap, PION_IOERR_OTHER, (int64_t)(uint32_t)hr, "ResizePseudoConsole failed (hr=0x%08lx)", (unsigned long)hr);
         return -1;
     }
     return 0;
@@ -1475,7 +1514,7 @@ int32_t pion_proc_pty_resize(void *h, int32_t cols, int32_t rows,
 int32_t pion_proc_wait(void *h, int32_t block, int32_t *out_kind, int32_t *out_code,
                        char *err_buf, int32_t err_cap) {
     PionProc *p = slot_acquire(h);
-    if (!p) { set_err(err_buf, err_cap, "process handle is closed"); return -1; }
+    if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
 
     EnterCriticalSection(&p->cs);
     if (p->reaped) {
@@ -1541,6 +1580,50 @@ int32_t pion_proc_signal_tree(void *h, int32_t force, char *err_buf, int32_t err
     }
     proc_release(p);
     return 0;
+}
+
+/* `child_signal_tree` on Windows: SIGTERM / SIGKILL end the whole tree
+ * (the Job Object, else the process) with exit code 128 + sig; SIGINT is a
+ * console Ctrl+Break to the child's process group, which needs
+ * `new_process_group` and a console shared with the child; signal 0 checks
+ * nothing (Ok); everything else is Unsupported. */
+int32_t pion_proc_signal_tree_sig(void *h, int32_t sig, char *err_buf, int32_t err_cap) {
+    PionProc *p = slot_acquire(h);
+    if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
+    EnterCriticalSection(&p->cs);
+    int reaped = p->reaped;
+    int new_group = p->new_group;
+    DWORD pid = p->pid;
+    HANDLE h_job = p->h_job;
+    HANDLE h_proc = p->h_proc;
+    LeaveCriticalSection(&p->cs);
+    int32_t rc = 0;
+    if (sig == 9 || sig == 15) {
+        if (!reaped) {
+            BOOL ok = h_job ? TerminateJobObject(h_job, (UINT)(128 + sig)) : TerminateProcess(h_proc, (UINT)(128 + sig));
+            DWORD e = ok ? 0 : GetLastError();
+            if (!ok && e != ERROR_ACCESS_DENIED) {
+                set_win_err(err_buf, err_cap, "terminate process tree failed", e);
+                rc = -1;
+            }
+        }
+    } else if (sig == 2) {
+        if (!new_group) {
+            set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED,
+                    "SIGINT on Windows is a console Ctrl+Break to the child's process group: "
+                    "start it with new_process_group");
+            rc = -1;
+        } else if (!reaped && !GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)) {
+            set_win_err(err_buf, err_cap, "GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT) failed", GetLastError());
+            rc = -1;
+        }
+    } else if (sig != 0) {
+        set_errf(err_buf, err_cap, sig < 0 || sig > 64 ? BADARG : PION_IOERR_UNSUPPORTED, 0,
+                 "signal %d is not supported on Windows (SIGINT, SIGTERM and SIGKILL are)", (int)sig);
+        rc = -1;
+    }
+    proc_release(p);
+    return rc;
 }
 
 void pion_proc_close(void *h) {
@@ -1613,9 +1696,10 @@ int32_t pion_proc_exec_replace(
     (void)fflush(NULL);
     BOOL handler = SetConsoleCtrlHandler(exec_ctrl_handler, TRUE);
     PROCESS_INFORMATION pi;
+    HANDLE parent[3];
     if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
                     env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
-                    PION_LAUNCH_EXEC, &pi, err_buf, err_cap)) {
+                    PION_LAUNCH_EXEC, &pi, parent, err_buf, err_cap)) {
         if (handler) SetConsoleCtrlHandler(exec_ctrl_handler, FALSE);
         return -1;
     }
@@ -1651,9 +1735,10 @@ int32_t pion_proc_spawn_detached(
     const int32_t kinds[3] = {in_kind, out_kind, err_kind};
     const char *const paths[3] = {in_path, out_path, err_path};
     PROCESS_INFORMATION pi;
+    HANDLE parent[3];
     if (!win_launch(argv, argc, cwd, env_set_keys, env_set_vals, env_set_count,
                     env_unset_keys, env_unset_count, clear_env, flags, kinds, paths,
-                    PION_LAUNCH_DETACHED, &pi, err_buf, err_cap)) {
+                    PION_LAUNCH_DETACHED, &pi, parent, err_buf, err_cap)) {
         return -1;
     }
     CloseHandle(pi.hThread);
@@ -1665,11 +1750,15 @@ int32_t pion_proc_spawn_detached(
 
 int32_t pion_proc_pid_signal(int32_t pid, int32_t sig, char *err_buf, int32_t err_cap) {
     if (pid <= 0) {
-        set_err(err_buf, err_cap, "pid must be > 0");
+        set_err(err_buf, err_cap, BADARG, "pid must be > 0");
+        return -1;
+    }
+    if (sig < 0 || sig > 64) {
+        set_errf(err_buf, err_cap, BADARG, 0, "invalid signal %d", (int)sig);
         return -1;
     }
     if (sig != 15 && sig != 9) {
-        snprintf(err_buf, (size_t)err_cap,
+        set_errf(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0,
                  "signal %d is not supported on Windows (only SIGTERM and SIGKILL, both TerminateProcess)",
                  (int)sig);
         return -1;
@@ -1679,7 +1768,8 @@ int32_t pion_proc_pid_signal(int32_t pid, int32_t sig, char *err_buf, int32_t er
         DWORD e = GetLastError();
         char ctx[64];
         snprintf(ctx, sizeof(ctx), "OpenProcess(%d) failed", (int)pid);
-        set_win_err(err_buf, err_cap, ctx, e);
+        /* ERROR_INVALID_PARAMETER: no process has this PID. */
+        set_win_err_kind(err_buf, err_cap, e == ERROR_INVALID_PARAMETER ? PION_IOERR_NOT_FOUND : pion_ioerr_kind_from_win32(e), ctx, e);
         return -1;
     }
     BOOL ok = TerminateProcess(h, (UINT)(128 + sig));
@@ -1708,7 +1798,7 @@ int32_t pion_proc_pid_alive(int32_t pid) {
 
 int32_t pion_proc_pid_wait_exit(int32_t pid, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
     if (pid <= 0) {
-        set_err(err_buf, err_cap, "pid must be > 0");
+        set_err(err_buf, err_cap, BADARG, "pid must be > 0");
         return -1;
     }
     /* Same contract as POSIX: gone -> 1, a 0 ms timeout only checks. */
@@ -1790,12 +1880,12 @@ static WCHAR *get_env_wide(const WCHAR *key) {
 char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int32_t err_cap) {
     ensure_init();
     if (!name || name_len <= 0 || strlen(name) != (size_t)name_len) {
-        set_err(err_buf, err_cap, "look_path: name must be non-empty and NUL-free");
+        set_err(err_buf, err_cap, BADARG, "look_path: name must be non-empty and NUL-free");
         return NULL;
     }
     WCHAR *wname = utf8_to_wide_strict(name);
     if (!wname) {
-        set_err(err_buf, err_cap, "look_path: name is not valid UTF-8");
+        set_err(err_buf, err_cap, BADARG, "look_path: name is not valid UTF-8");
         return NULL;
     }
     WCHAR *path_env = get_env_wide(L"PATH");
@@ -1804,9 +1894,9 @@ char *pion_proc_look_path(const char *name, int32_t name_len, char *err_buf, int
     WCHAR *resolved = resolve_win_program(wname, path_env, pathext_env);
     char *out = NULL;
     if (!resolved) {
-        snprintf(err_buf, (size_t)err_cap, "look_path: executable not found: %s", name);
+        report_unresolved(wname, name, path_env, err_buf, err_cap);
     } else if (!win_prog_ends_with_pathext(resolved, exts)) {
-        snprintf(err_buf, (size_t)err_cap,
+        set_errf(err_buf, err_cap, PION_IOERR_PERMISSION_DENIED, ERROR_ACCESS_DENIED,
                  "look_path: %s: not executable (extension not in PATHEXT)", name);
     } else {
         DWORD need = GetFullPathNameW(resolved, 0, NULL, NULL);
@@ -1852,6 +1942,36 @@ int32_t pion_proc_test_job_limit_flags(void *h) {
 int32_t pion_proc_test_close_fd(int32_t fd) {
     (void)fd;
     return -1;
+}
+
+/* Test hooks (not part of the Pion API): POSIX signal dispositions (-1 here). */
+int32_t pion_proc_test_sig_disposition(int32_t sig) {
+    (void)sig;
+    return -1;
+}
+
+int32_t pion_proc_test_sig_ignore(int32_t sig) {
+    (void)sig;
+    return -1;
+}
+
+int32_t pion_proc_test_sig_default(int32_t sig) {
+    (void)sig;
+    return -1;
+}
+
+int64_t pion_proc_test_sig_mask(void) {
+    return -1;
+}
+
+int32_t pion_proc_test_sig_block(int32_t sig) {
+    (void)sig;
+    return -1;
+}
+
+/* Test hook (not part of the Pion API): no zombies on Windows. */
+int32_t pion_proc_test_unreaped(void) {
+    return 0;
 }
 
 /* Test hooks (not part of the Pion API): POSIX only (-1 here). */
@@ -1910,15 +2030,9 @@ static int comm_append(uint8_t **data, size_t *len, size_t *cap, const uint8_t *
 
 #define PION_PROC_COMM_TIMEOUT 0
 #define PION_PROC_COMM_TOO_LARGE (-2)
-/* = PION_IOERR_FILE_TOO_LARGE in std/ioerr/csrc/pion_ioerr.h (ErrorKind order). */
-#define PION_PROC_IOERR_FILE_TOO_LARGE 22
 
 static void comm_too_large(char *err_buf, int32_t err_cap, int stream, int64_t max_bytes) {
-    if (!err_buf || err_cap < 17) return;
-    int64_t kind = PION_PROC_IOERR_FILE_TOO_LARGE, code = 0;
-    memcpy(err_buf, &kind, 8);
-    memcpy(err_buf + 8, &code, 8);
-    snprintf(err_buf + 16, (size_t)(err_cap - 16), "child %s exceeded the %lld-byte limit",
+    set_errf(err_buf, err_cap, PION_IOERR_FILE_TOO_LARGE, 0, "child %s exceeded the %lld-byte limit",
              stream == 0 ? "stdout" : "stderr", (long long)max_bytes);
 }
 
@@ -1966,7 +2080,7 @@ static void comm_finish(PionComm *c, int s, BOOL ok, DWORD got, DWORD err) {
     if (got > 0) {
         if (!comm_append(&c->data[s], &c->len[s], &c->cap[s], c->chunk[s], got)) {
             if (c->rc != -1) {
-                set_err(c->err_buf, c->err_cap, "out of memory");
+                set_err(c->err_buf, c->err_cap, OOM, "out of memory");
                 c->rc = -1;
             }
             return;
@@ -2018,13 +2132,13 @@ static void comm_collect(PionComm *c, int s, BOOL wait) {
 int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_t timeout_ms,
                               int64_t max_bytes, void *slots, char *err_buf, int32_t err_cap) {
     if (!slots || in_len < 0 || (in_len > 0 && !in)) {
-        set_err(err_buf, err_cap, "invalid communicate arguments");
+        set_err(err_buf, err_cap, BADARG, "invalid communicate arguments");
         return -1;
     }
     memset(slots, 0, 40);
     PionProc *p = slot_acquire(h);
     if (!p) {
-        set_err(err_buf, err_cap, "process handle is closed");
+        set_err(err_buf, err_cap, BADARG, "process handle is closed");
         return -1;
     }
     PionComm c;
@@ -2045,12 +2159,12 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
     c.fh[2] = p->h_stdin;
     LeaveCriticalSection(&p->cs);
     if (is_pty) {
-        set_err(err_buf, err_cap, "communicate does not apply to a PTY child");
+        set_err(err_buf, err_cap, BADARG, "communicate does not apply to a PTY child");
         proc_release(p);
         return -1;
     }
     if (c.fh[2] && !in_ovl) {
-        set_err(err_buf, err_cap, "communicate needs a child_spawn child");
+        set_err(err_buf, err_cap, BADARG, "communicate needs a stdin pipe made by child_spawn / start");
         proc_release(p);
         return -1;
     }
@@ -2064,7 +2178,7 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
         if (s < 2) {
             c.chunk[s] = (uint8_t *)malloc(65536);
             if (!c.chunk[s]) {
-                set_err(err_buf, err_cap, "out of memory");
+                set_err(err_buf, err_cap, OOM, "out of memory");
                 c.rc = -1;
             }
         }
@@ -2133,11 +2247,13 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
         if (!HasOverlappedIoCompleted(&c.ov[s])) CancelIoEx(c.fh[s], &c.ov[s]);
         comm_collect(&c, s, TRUE);
     }
-    if (c.rc == PION_PROC_COMM_TIMEOUT) {
+    if (c.rc == PION_PROC_COMM_TIMEOUT || c.rc == PION_PROC_COMM_TOO_LARGE) {
         /* What is already in the pipes: one read per open output stream that
-         * PeekNamedPipe says has data (completes at once; cancelled if not). */
+         * PeekNamedPipe says has data (completes at once; cancelled if not);
+         * after an overflow, of the other stream only (see proc_posix.c). */
         for (int s = 0; s < 2 && c.rc != -1; s++) {
             DWORD avail = 0;
+            if (c.rc == PION_PROC_COMM_TOO_LARGE && s == c.too_large) continue;
             if (c.done[s] || !PeekNamedPipe(c.fh[s], NULL, 0, NULL, &avail, NULL) || avail == 0) continue;
             if (!comm_start(&c, s)) {
                 if (!HasOverlappedIoCompleted(&c.ov[s])) CancelIoEx(c.fh[s], &c.ov[s]);
@@ -2174,6 +2290,173 @@ int32_t pion_proc_communicate(void *h, const uint8_t *in, int64_t in_len, int32_
 
 void pion_proc_free_buf(void *buf) {
     free(buf);
+}
+
+/* ---- Waiting for our own child with a timeout (see the POSIX file) ---- */
+int32_t pion_proc_wait_timeout(void *h, int32_t timeout_ms, int32_t *out_kind, int32_t *out_code,
+                               char *err_buf, int32_t err_cap) {
+    PionProc *p = slot_acquire(h);
+    if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
+    EnterCriticalSection(&p->cs);
+    int reaped = p->reaped;
+    HANDLE h_proc = p->h_proc;
+    LeaveCriticalSection(&p->cs);
+    if (!reaped) {
+        DWORD wr = WaitForSingleObject(h_proc, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+        if (wr == WAIT_TIMEOUT) {
+            proc_release(p);
+            return 0;
+        }
+        DWORD code = 0;
+        if (wr != WAIT_OBJECT_0 || !GetExitCodeProcess(h_proc, &code)) {
+            set_win_err(err_buf, err_cap, wr != WAIT_OBJECT_0 ? "WaitForSingleObject failed" : "GetExitCodeProcess failed",
+                        GetLastError());
+            proc_release(p);
+            return -1;
+        }
+        EnterCriticalSection(&p->cs);
+        if (!p->reaped) {
+            p->reaped = 1;
+            p->exit_kind = 0;
+            p->exit_code = (int)code;
+        }
+        LeaveCriticalSection(&p->cs);
+    }
+    EnterCriticalSection(&p->cs);
+    if (out_kind) *out_kind = p->exit_kind;
+    if (out_code) *out_code = p->exit_code;
+    LeaveCriticalSection(&p->cs);
+    proc_release(p);
+    return 1;
+}
+
+/* ---- child_wait_event (see the POSIX file): WaitForMultipleObjects on the
+ * process handle and std/os's termination / signal_notify events
+ * (pion_os_signal_handles in std/os/csrc/os_win.c; 0 = none), lowest index
+ * first, so a child exit is reported before a signal. */
+/* See the POSIX file. */
+int32_t pion_proc_term_mark(void *h, int32_t set) {
+    PionProc *p = slot_acquire(h);
+    if (!p) return -1;
+    EnterCriticalSection(&p->cs);
+    int32_t was = p->term_reported;
+    if (set) p->term_reported = 1;
+    LeaveCriticalSection(&p->cs);
+    proc_release(p);
+    return was;
+}
+
+int32_t pion_proc_wait_event(void *h, int32_t timeout_ms, int64_t term_h, int64_t notify_h,
+                             int32_t *out_kind, int32_t *out_code, char *err_buf, int32_t err_cap) {
+    PionProc *p = slot_acquire(h);
+    if (!p) { set_err(err_buf, err_cap, BADARG, "process handle is closed"); return -1; }
+    EnterCriticalSection(&p->cs);
+    HANDLE h_proc = p->h_proc;
+    LeaveCriticalSection(&p->cs);
+    HANDLE hs[3];
+    int what[3];
+    DWORD n = 0;
+    hs[n] = h_proc; what[n++] = 1;
+    if (term_h) { hs[n] = (HANDLE)(intptr_t)term_h; what[n++] = 2; }
+    if (notify_h) { hs[n] = (HANDLE)(intptr_t)notify_h; what[n++] = 3; }
+    DWORD wr = WaitForMultipleObjects(n, hs, FALSE, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    proc_release(p);
+    if (wr == WAIT_TIMEOUT) return 0;
+    if (wr >= WAIT_OBJECT_0 + n) {
+        set_win_err(err_buf, err_cap, "WaitForMultipleObjects failed", GetLastError());
+        return -1;
+    }
+    int ev = what[wr - WAIT_OBJECT_0];
+    if (ev != 1) return ev;
+    return pion_proc_wait_timeout(h, 0, out_kind, out_code, err_buf, err_cap);
+}
+
+/* ---- pid_exe: QueryFullProcessImageNameW ------------------------------- */
+char *pion_proc_pid_exe(int32_t pid, char *err_buf, int32_t err_cap) {
+    if (pid <= 0) {
+        set_err(err_buf, err_cap, BADARG, "pid must be > 0");
+        return NULL;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!h) h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) {
+        DWORD e = GetLastError();
+        char ctx[64];
+        snprintf(ctx, sizeof(ctx), "pid_exe(%d): OpenProcess failed", (int)pid);
+        /* ERROR_INVALID_PARAMETER: no process has this PID. */
+        set_win_err_kind(err_buf, err_cap, e == ERROR_INVALID_PARAMETER ? PION_IOERR_NOT_FOUND : pion_ioerr_kind_from_win32(e),
+                         ctx, e);
+        return NULL;
+    }
+    /* Exited (its object still held open somewhere): WaitForSingleObject,
+     * not GetExitCodeProcess, whose STILL_ACTIVE (259) is also a real exit code. */
+    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+        CloseHandle(h);
+        set_errf(err_buf, err_cap, PION_IOERR_NOT_FOUND, 0, "pid_exe(%d): the process has exited", (int)pid);
+        return NULL;
+    }
+    DWORD cap = 512;
+    char *out = NULL;
+    for (;;) {
+        WCHAR *w = (WCHAR *)malloc((size_t)cap * sizeof(WCHAR));
+        if (!w) {
+            set_err(err_buf, err_cap, OOM, "out of memory");
+            break;
+        }
+        DWORD n = cap;
+        if (QueryFullProcessImageNameW(h, 0, w, &n)) {
+            out = wide_to_utf8(w);
+            free(w);
+            if (!out) set_err(err_buf, err_cap, OOM, "out of memory");
+            break;
+        }
+        DWORD e = GetLastError();
+        free(w);
+        if (e == ERROR_INSUFFICIENT_BUFFER && cap < 32768) {
+            cap *= 4;
+            continue;
+        }
+        char ctx[64];
+        snprintf(ctx, sizeof(ctx), "pid_exe(%d): QueryFullProcessImageNameW failed", (int)pid);
+        /* The System process (4) and other kernel processes have no image file. */
+        set_win_err_kind(err_buf, err_cap, e == ERROR_GEN_FAILURE || e == ERROR_INVALID_PARAMETER ? PION_IOERR_NOT_FOUND
+                                                                                                : pion_ioerr_kind_from_win32(e),
+                         ctx, e);
+        break;
+    }
+    CloseHandle(h);
+    return out;
+}
+
+/* ---- pid_start_time: GetProcessTimes creation time (100 ns units after
+ * 1601-01-01 UTC, fixed at creation). NotFound for a missing or exited
+ * process. */
+int32_t pion_proc_pid_start_time(int32_t pid, int64_t *out, char *err_buf, int32_t err_cap) {
+    if (pid <= 0) {
+        set_err(err_buf, err_cap, BADARG, "pid must be > 0");
+        return -1;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!h) {
+        DWORD e = GetLastError();
+        char ctx[64];
+        snprintf(ctx, sizeof(ctx), "pid_start_time(%d): OpenProcess failed", (int)pid);
+        set_win_err_kind(err_buf, err_cap, e == ERROR_INVALID_PARAMETER ? PION_IOERR_NOT_FOUND : pion_ioerr_kind_from_win32(e),
+                         ctx, e);
+        return -1;
+    }
+    FILETIME created, exited, kernel, user;
+    int32_t rc = -1;
+    if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) { /* exited; see pid_exe */
+        set_errf(err_buf, err_cap, PION_IOERR_NOT_FOUND, 0, "pid_start_time(%d): the process has exited", (int)pid);
+    } else if (!GetProcessTimes(h, &created, &exited, &kernel, &user)) {
+        set_win_err(err_buf, err_cap, "pid_start_time: GetProcessTimes failed", GetLastError());
+    } else {
+        *out = (int64_t)(((uint64_t)created.dwHighDateTime << 32) | (uint64_t)created.dwLowDateTime);
+        rc = 0;
+    }
+    CloseHandle(h);
+    return rc;
 }
 
 int32_t pion_proc_is_windows(void) {

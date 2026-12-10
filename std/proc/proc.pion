@@ -1,6 +1,13 @@
-///| std/proc: streaming subprocess management (`Child`) and cross-platform PTY (`PtyChild`).
+///| std/proc: subprocesses (`start` / `output` / `Child`) and cross-platform PTY (`PtyChild`).
 ///| POSIX (macOS + Linux) uses `fork` + `execve` + `posix_openpt` + process-group tree kill;
 ///| Windows uses `CreateProcessW` + overlapped named pipes + Job Objects + dynamic ConPTY.
+///| Every fallible function fails with an `ioerr::IoError` whose `kind` tells
+///| a missing program (`NotFound`) from one that exists but cannot run
+///| (`PermissionDenied`, `IsADirectory`, `InvalidData`, ...);
+///| `exit_code_for_spawn_error` maps it to the shell's 127 / 126.
+
+import "ioerr"
+import "os"
 
 extern "C" fn c_proc_spawn(
   argv : Ptr,
@@ -37,6 +44,27 @@ extern "C" fn c_proc_spawn_inherit(
   err_buf : Ptr,
   err_cap : Int,
 ) -> Ptr = "pion_proc_spawn_inherit"
+
+extern "C" fn c_proc_spawn2(
+  argv : Ptr,
+  argc : Int,
+  cwd : Ptr,
+  env_set_keys : Ptr,
+  env_set_vals : Ptr,
+  env_set_count : Int,
+  env_unset_keys : Ptr,
+  env_unset_count : Int,
+  clear_env : Int,
+  flags : Int,
+  in_kind : Int,
+  in_path : Ptr,
+  out_kind : Int,
+  out_path : Ptr,
+  err_kind : Int,
+  err_path : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Ptr = "pion_proc_spawn2"
 
 extern "C" fn c_proc_exec_replace(
   argv : Ptr,
@@ -90,6 +118,57 @@ extern "C" fn c_proc_parent_pid() -> Int = "pion_proc_parent_pid"
 
 extern "C" fn c_proc_look_path(name : Ptr, name_len : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_proc_look_path"
 
+extern "C" fn c_proc_pid_exe(pid : Int, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_proc_pid_exe"
+
+extern "C" fn c_proc_pid_start_time(pid : Int, out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_proc_pid_start_time"
+
+extern "C" fn c_proc_wait_timeout(
+  h : Ptr,
+  timeout_ms : Int,
+  out_kind : Ptr,
+  out_code : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_proc_wait_timeout"
+
+extern "C" fn c_proc_communicate(
+  h : Ptr,
+  input : Ptr,
+  in_len : Int64,
+  timeout_ms : Int,
+  max_bytes : Int64,
+  slots : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_proc_communicate"
+
+extern "C" fn c_proc_free_buf(buf : Ptr) -> Unit = "pion_proc_free_buf"
+
+extern "C" fn c_proc_wait_event(
+  h : Ptr,
+  timeout_ms : Int,
+  term_handle : Int64,
+  notify_handle : Int64,
+  out_kind : Ptr,
+  out_code : Ptr,
+  err_buf : Ptr,
+  err_cap : Int,
+) -> Int = "pion_proc_wait_event"
+
+extern "C" fn c_proc_term_mark(h : Ptr, set : Int) -> Int = "pion_proc_term_mark"
+
+// std/os's C side (std/os/csrc/os_*.c), used by `child_wait_event` without a
+// `World` in the `*_impl` layer: the termination / signal_notify handles it
+// waits on (not part of std/os's Pion API; std/os/os_test.pion pins them),
+// the recorded termination signal, taking a queued signal.
+extern "C" fn c_os_signal_handles(out : Ptr) -> Unit = "pion_os_signal_handles"
+
+extern "C" fn c_os_terminated_signal() -> Int = "pion_os_terminated_signal"
+
+extern "C" fn c_os_signal_wait(timeout_ms : Int) -> Int = "pion_os_signal_wait"
+
+extern "C" fn c_os_signal_take(sig : Int) -> Unit = "pion_os_signal_take"
+
 extern "C" fn c_proc_pty_spawn(
   argv : Ptr,
   argc : Int,
@@ -128,19 +207,6 @@ extern "C" fn c_proc_write(
 
 extern "C" fn c_proc_close_stdin(h : Ptr) -> Unit = "pion_proc_close_stdin"
 
-extern "C" fn c_proc_communicate(
-  h : Ptr,
-  input : Ptr,
-  in_len : Int64,
-  timeout_ms : Int,
-  max_bytes : Int64,
-  slots : Ptr,
-  err_buf : Ptr,
-  err_cap : Int,
-) -> Int = "pion_proc_communicate"
-
-extern "C" fn c_proc_free_buf(buf : Ptr) -> Unit = "pion_proc_free_buf"
-
 extern "C" fn c_proc_pty_resize(
   h : Ptr,
   cols : Int,
@@ -165,27 +231,49 @@ extern "C" fn c_proc_signal_tree(
   err_cap : Int,
 ) -> Int = "pion_proc_signal_tree"
 
+extern "C" fn c_proc_signal_tree_sig(h : Ptr, sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_proc_signal_tree_sig"
+
 extern "C" fn c_proc_close(h : Ptr) -> Unit = "pion_proc_close"
 
 extern "C" fn c_proc_is_windows() -> Int = "pion_proc_is_windows"
 
-let ERR_BUF_CAP : Int = 512
+/// Error buffers handed to the C glue are `ioerr` records.
+let ERR_BUF_CAP : Int = ioerr::RECORD_CAP
 
-/// Where a child's standard stream goes (Go `cmd.Stdin` / `cmd.Stdout`).
-/// `Inherit` shares the caller's stream (a detached child gets the null
-/// device instead), `Null` is `/dev/null` / `NUL`, `File(path)` reads it
-/// (stdin) or creates / truncates it (stdout, stderr), `Append(path)`
-/// creates it or appends to it (stdin: same as `File`).
+fn new_err_buf() -> Ptr {
+  ioerr::record_new()
+}
+
+/// The error the C glue left in `err_buf` (an `ioerr` record); frees it.
+fn take_err(err_buf : Ptr) -> ioerr::IoError {
+  ioerr::record_take(err_buf)
+}
+
+/// An `InvalidInput` error raised by this package itself (code 0).
+fn invalid(msg : String) -> ioerr::IoError {
+  ioerr::new(ioerr::ErrorKind::InvalidInput, msg)
+}
+
+/// Where a child's standard stream goes (Go `cmd.Stdin` / `cmd.Stdout`, Rust
+/// `Stdio`). `Inherit` shares the caller's stream (a detached child gets the
+/// null device instead), `Null` is `/dev/null` / `NUL`, `Pipe` connects it to
+/// this process (`start` / `output` only: read it with `child_read_*` /
+/// `output`, write it with `child_write_stdin*`), `File(path)` reads it
+/// (stdin) or creates / truncates it (stdout, stderr), `Append(path)` creates
+/// it or appends to it (stdin: same as `File`).
 pub enum Stdio {
   Inherit
   Null
   File(String)
   Append(String)
+  Pipe
 }
 
-/// Spawn options. Redirections (`stdin` / `stdout` / `stderr` other than
-/// `Inherit`) apply to `child_spawn_inherit`, `exec_inherit`, `exec_replace` and
-/// `spawn_detached`; `child_spawn` and `pty_spawn` reject them.
+/// Spawn options. Each standard stream is chosen on its own by `stdin` /
+/// `stdout` / `stderr` for `start` and `output` (every `Stdio`), and for
+/// `child_spawn_inherit`, `exec_inherit`, `exec_replace` and `spawn_detached`
+/// (every `Stdio` but `Pipe`); `child_spawn` (always three pipes) and
+/// `pty_spawn` (always the PTY) reject anything but `Inherit`.
 /// `new_process_group`: the child leads a new process group (POSIX
 /// `setpgid(0, 0)` in the child before exec, a failure being the spawn's
 /// `Err`; Windows `CREATE_NEW_PROCESS_GROUP`, which also stops console Ctrl+C
@@ -193,6 +281,13 @@ pub enum Stdio {
 /// their own group / session on POSIX: the child makes it before exec and
 /// the spawn returns after that exec, so it exists whenever the spawn
 /// returns `Ok`; when the child cannot make it, the spawn returns `Err`.
+/// The fields are immutable (an options value stays `Send`, so it can be
+/// handed to another thread): build one from `spawn_options()` with the
+/// update syntax, naming only what differs, e.g.
+/// `proc::SpawnOptions::{ ..proc::spawn_options(), cwd: dir, stdout: proc::Stdio::Pipe }`
+/// (assigning `opts.cwd = ...` does not compile, and a literal naming every
+/// field breaks when a field is added). `env_set` is a `Map`: add entries
+/// with `opts.env_set.set(key, value)` on a value built that way.
 pub struct SpawnOptions {
   pub cwd : String
   pub env_set : Map[String, String]
@@ -204,6 +299,9 @@ pub struct SpawnOptions {
   pub stderr : Stdio
 }
 
+/// The defaults: inherit the cwd, the environment and all three standard
+/// streams, same process group. Start every `SpawnOptions` from here (see
+/// `SpawnOptions`).
 pub fn spawn_options() -> SpawnOptions {
   SpawnOptions::{
     cwd: "",
@@ -235,9 +333,62 @@ pub enum ReadChunk {
   Eof
 }
 
+/// How a child ended. POSIX: `Exited(code)` with `code` in `0 ..= 255`, or
+/// `Signaled(sig)` when signal `sig` killed it. Windows has no signals: every
+/// child is `Exited` with its 32-bit exit code (a crash such as
+/// `0xC0000005` is a negative `Int`; `child_kill_tree` gives `137`,
+/// `pid_signal` `128 + sig`).
 pub enum ExitStatus {
   Exited(Int)
   Signaled(Int)
+}
+
+/// `Exited(0)` (Rust `ExitStatus::success`).
+pub fn ExitStatus::success(self : ExitStatus) -> Bool {
+  match self {
+    Exited(c) => c == 0
+    Signaled(_) => false
+  }
+}
+
+/// The exit code, `None` when a signal ended the child (Rust
+/// `ExitStatus::code`).
+pub fn ExitStatus::code(self : ExitStatus) -> Option[Int] {
+  match self {
+    Exited(c) => Some(c)
+    Signaled(_) => None
+  }
+}
+
+/// The signal that ended the child, `None` when it exited (Rust
+/// `ExitStatusExt::signal`; always `None` on Windows).
+pub fn ExitStatus::signal(self : ExitStatus) -> Option[Int] {
+  match self {
+    Exited(_) => None
+    Signaled(s) => Some(s)
+  }
+}
+
+/// The status as a shell reports it in `$?`, `0 ..= 255`: an exit code's
+/// low 8 bits (`exit(256)` is `0` on POSIX too; a Windows code such as
+/// `0xC0000005` keeps its low byte), `128 + sig` for a signal
+/// (`os::exit_code_for_signal`, the same rule for this process). A program
+/// that runs another one and wants to end "as it did" returns this from
+/// `main`.
+pub fn ExitStatus::shell_code(self : ExitStatus) -> Int {
+  match self {
+    Exited(c) => c & 255
+    Signaled(s) => os::exit_code_for_signal(s & 127)
+  }
+}
+
+/// The shell's exit code for a program that could not be started: `127`
+/// when it was not found (`NotFound`: no such file, not in `PATH`, or a
+/// missing `cwd`), `126` for every other launch error (found but not
+/// executable, a directory, not an executable format, a missing
+/// interpreter, ...), as bash and POSIX `sh` report them.
+pub fn exit_code_for_spawn_error(e : ioerr::IoError) -> Int {
+  if ioerr::is_not_found(e) { 127 } else { 126 }
 }
 
 pub struct Child {
@@ -275,12 +426,12 @@ fn read_stream_impl(
   stream : Int,
   max_bytes : Int,
   timeout_ms : Int,
-) -> Result[ReadChunk, String] {
+) -> Result[ReadChunk, ioerr::IoError] {
   if max_bytes <= 0 {
-    return Err("max_bytes must be > 0")
+    return Err(invalid("max_bytes must be > 0"))
   }
   let buf = ptr_alloc(max_bytes.to_int64())
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = new_err_buf()
   let n = c_proc_read(handle, stream, buf, max_bytes, timeout_ms, err_buf, ERR_BUF_CAP)
   if n > 0 {
     let chunk = bytes_from_ptr(buf, n)
@@ -296,38 +447,36 @@ fn read_stream_impl(
     ptr_free(err_buf)
     Ok(ReadChunk::Timeout)
   } else {
-    let msg = cstr_to_str(err_buf)
+    let msg = take_err(err_buf)
     ptr_free(buf)
-    ptr_free(err_buf)
     Err(msg)
   }
 }
 
-fn write_stream_impl(handle : Ptr, data : Bytes) -> Result[Int, String] {
+fn write_stream_impl(handle : Ptr, data : Bytes) -> Result[Int, ioerr::IoError] {
   let len = data.length()
   if len == 0 {
     return Ok(0)
   }
   let buf = ptr_alloc(len.to_int64())
   bytes_copy_to_ptr(data, 0, buf, len)
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = new_err_buf()
   let n = c_proc_write(handle, buf, len, err_buf, ERR_BUF_CAP)
   if n >= 0 {
     ptr_free(buf)
     ptr_free(err_buf)
     Ok(n)
   } else {
-    let msg = cstr_to_str(err_buf)
+    let msg = take_err(err_buf)
     ptr_free(buf)
-    ptr_free(err_buf)
     Err(msg)
   }
 }
 
-fn wait_impl(handle : Ptr, block : Int) -> Result[Option[ExitStatus], String] {
+fn wait_impl(handle : Ptr, block : Int) -> Result[Option[ExitStatus], ioerr::IoError] {
   let out_kind = ptr_alloc(4L)
   let out_code = ptr_alloc(4L)
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = new_err_buf()
   let rc = c_proc_wait(handle, block, out_kind, out_code, err_buf, ERR_BUF_CAP)
   if rc == 1 {
     let kind = ptr_read_i32(out_kind, 0L)
@@ -346,28 +495,26 @@ fn wait_impl(handle : Ptr, block : Int) -> Result[Option[ExitStatus], String] {
     ptr_free(err_buf)
     Ok(None)
   } else {
-    let msg = cstr_to_str(err_buf)
+    let msg = take_err(err_buf)
     ptr_free(out_kind)
     ptr_free(out_code)
-    ptr_free(err_buf)
     Err(msg)
   }
 }
 
-fn signal_tree_impl(handle : Ptr, force : Int) -> Result[Unit, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+fn signal_tree_impl(handle : Ptr, force : Int) -> Result[Unit, ioerr::IoError] {
+  let err_buf = new_err_buf()
   let rc = c_proc_signal_tree(handle, force, err_buf, ERR_BUF_CAP)
   if rc == 0 {
     ptr_free(err_buf)
     Ok(())
   } else {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
+    let msg = take_err(err_buf)
     Err(msg)
   }
 }
 
-fn child_spawn_impl(argv : Array[String], opts : SpawnOptions) -> Result[Child, String] {
+fn child_spawn_impl(argv : Array[String], opts : SpawnOptions) -> Result[Child, ioerr::IoError] {
   child_spawn_mode(argv, opts, false)
 }
 
@@ -377,6 +524,7 @@ fn stdio_kind(s : Stdio) -> Int {
     Stdio::Null => 1
     Stdio::File(_) => 2
     Stdio::Append(_) => 3
+    Stdio::Pipe => 4
   }
 }
 
@@ -388,26 +536,74 @@ fn stdio_path(s : Stdio) -> String {
   }
 }
 
-/// `cwd` and `Stdio` paths are C strings: an embedded NUL would silently
-/// cut the path short, so it is an error.
-fn check_paths(opts : SpawnOptions) -> Option[String] {
-  if opts.cwd.contains("\u{0}") {
-    return Some("cwd must not contain NUL")
-  }
-  let names = ["stdin", "stdout", "stderr"]
-  let streams = [opts.stdin, opts.stdout, opts.stderr]
+/// `argv`, `cwd`, the environment and the `Stdio` paths become C strings:
+/// an embedded NUL would silently cut one short (`["rm", "a\0 -rf"]` would
+/// pass `a`), so it is an `InvalidInput` error, as are an empty `argv`, an
+/// empty environment key and a key holding `=` (it would set another
+/// variable).
+/// An environment key for an error message: `[key]`, or a note instead of
+/// the key when it holds NUL (which a message must not carry).
+fn key_shown(k : String) -> String {
+  if k.contains("\u{0}") { "(holding NUL)" } else { "[" + k + "]" }
+}
+
+/// The index of the first of `items` holding NUL (or, for `key`, empty or
+/// holding `=`), else `-1`.
+fn first_bad(items : Array[String], key : Bool) -> Int {
   let mut i = 0
-  while i < 3 {
-    if stdio_path(streams[i]).contains("\u{0}") {
-      return Some(names[i] + " redirect: path must not contain NUL")
+  while i < items.length() {
+    let s = items[i]
+    if s.contains("\u{0}") || (key && (s == "" || s.contains("="))) {
+      return i
     }
     i = i + 1
+  }
+  -1
+}
+
+fn check_args(argv : Array[String], opts : SpawnOptions) -> Option[ioerr::IoError] {
+  if argv.length() == 0 {
+    return Some(invalid("argv must not be empty"))
+  }
+  let a = first_bad(argv, false)
+  if a >= 0 {
+    return Some(invalid("argv[" + a.to_string() + "] must not contain NUL"))
+  }
+  let p = first_bad([opts.cwd, stdio_path(opts.stdin), stdio_path(opts.stdout), stdio_path(opts.stderr)], false)
+  if p >= 0 {
+    return Some(invalid(["cwd", "stdin redirect: path", "stdout redirect: path", "stderr redirect: path"][p] + " must not contain NUL"))
+  }
+  let keys = opts.env_set.keys()
+  let k = first_bad(keys, true)
+  if k >= 0 {
+    return Some(invalid("env_set: key " + key_shown(keys[k]) + " must be non-empty without = or NUL"))
+  }
+  let vals : Array[String] = []
+  for key in keys {
+    vals.push(
+      match opts.env_set.get(key) {
+        Some(v) => v
+        None => ""
+      },
+    )
+  }
+  let v = first_bad(vals, false)
+  if v >= 0 {
+    return Some(invalid("env_set: the value of " + keys[v] + " must not contain NUL"))
+  }
+  let u = first_bad(opts.env_unset, true)
+  if u >= 0 {
+    return Some(invalid("env_unset: key " + key_shown(opts.env_unset[u]) + " must be non-empty without = or NUL"))
   }
   None
 }
 
 fn has_redirect(opts : SpawnOptions) -> Bool {
   stdio_kind(opts.stdin) != 0 || stdio_kind(opts.stdout) != 0 || stdio_kind(opts.stderr) != 0
+}
+
+fn has_pipe(opts : SpawnOptions) -> Bool {
+  stdio_kind(opts.stdin) == 4 || stdio_kind(opts.stdout) == 4 || stdio_kind(opts.stderr) == 4
 }
 
 let LAUNCH_PIPED : Int = 0
@@ -418,19 +614,21 @@ let LAUNCH_EXEC : Int = 2
 
 let LAUNCH_DETACHED : Int = 3
 
+let LAUNCH_SPAWN : Int = 4
+
 /// One C launch call for every `argv` + `SpawnOptions` entry point. Returns
-/// the process handle (piped / inherit) or the C status (exec_replace: `-1` on
-/// failure; detached: the PID or `-1`).
-fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr, Int), String] {
-  if argv.length() == 0 {
-    return Err("argv must not be empty")
-  }
-  match check_paths(opts) {
+/// the process handle (piped / inherit / spawn) or the C status
+/// (exec_replace: `-1` on failure; detached: the PID or `-1`).
+fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr, Int), ioerr::IoError] {
+  match check_args(argv, opts) {
     Some(e) => return Err(e)
     None => ()
   }
   if mode == LAUNCH_PIPED && has_redirect(opts) {
-    return Err("child_spawn pipes stdin/stdout/stderr: Stdio redirection is only for child_spawn_inherit, exec_inherit, exec_replace and spawn_detached")
+    return Err(invalid("child_spawn pipes stdin/stdout/stderr: Stdio redirection is only for start, output, child_spawn_inherit, exec_inherit, exec_replace and spawn_detached"))
+  }
+  if mode != LAUNCH_PIPED && mode != LAUNCH_SPAWN && has_pipe(opts) {
+    return Err(invalid("Stdio::Pipe is only for start and output: nothing would read or write the pipe"))
   }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []
@@ -451,7 +649,7 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
   let set_k_ptr = alloc_cstr_array(set_keys)
   let set_v_ptr = alloc_cstr_array(set_vals)
   let unset_ptr = alloc_cstr_array(opts.env_unset)
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = new_err_buf()
   let clear_flag = if opts.clear_env { 1 } else { 0 }
   let flags = if opts.new_process_group { 1 } else { 0 }
   let mut h = ptr_null()
@@ -473,6 +671,27 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
     )
   } else if mode == LAUNCH_INHERIT {
     h = c_proc_spawn_inherit(
+      argv_ptr,
+      argv.length(),
+      opts.cwd.as_cstr(),
+      set_k_ptr,
+      set_v_ptr,
+      set_keys.length(),
+      unset_ptr,
+      opts.env_unset.length(),
+      clear_flag,
+      flags,
+      stdio_kind(opts.stdin),
+      in_path.as_cstr(),
+      stdio_kind(opts.stdout),
+      out_path.as_cstr(),
+      stdio_kind(opts.stderr),
+      err_path.as_cstr(),
+      err_buf,
+      ERR_BUF_CAP,
+    )
+  } else if mode == LAUNCH_SPAWN {
+    h = c_proc_spawn2(
       argv_ptr,
       argv.length(),
       opts.cwd.as_cstr(),
@@ -539,17 +758,15 @@ fn launch(argv : Array[String], opts : SpawnOptions, mode : Int) -> Result[(Ptr,
   free_if_nonnull(set_k_ptr)
   free_if_nonnull(set_v_ptr)
   free_if_nonnull(unset_ptr)
-  let failed = if mode == LAUNCH_PIPED || mode == LAUNCH_INHERIT { ptr_is_null(h) } else { rc < 0 }
+  let failed = if mode == LAUNCH_EXEC || mode == LAUNCH_DETACHED { rc < 0 } else { ptr_is_null(h) }
   if failed {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(take_err(err_buf))
   }
   ptr_free(err_buf)
   Ok((h, rc))
 }
 
-fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -> Result[Child, String] {
+fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -> Result[Child, ioerr::IoError] {
   let mode = if inherit { LAUNCH_INHERIT } else { LAUNCH_PIPED }
   match launch(argv, opts, mode) {
     Ok((h, _)) => Ok(Child::{ handle: h, pid: c_proc_pid(h) })
@@ -557,22 +774,56 @@ fn child_spawn_mode(argv : Array[String], opts : SpawnOptions, inherit : Bool) -
   }
 }
 
-/// Spawns a child process with independent piped `stdin`, `stdout`, and `stderr`.
-/// POSIX: the child leads its own process group from the moment this returns
-/// `Ok` (`child_terminate_tree` / `child_kill_tree` signal that group); if it
-/// cannot make one, this is an `Err` and no child runs.
+fn start_impl(argv : Array[String], opts : SpawnOptions) -> Result[Child, ioerr::IoError] {
+  match launch(argv, opts, LAUNCH_SPAWN) {
+    Ok((h, _)) => Ok(Child::{ handle: h, pid: c_proc_pid(h) })
+    Err(e) => Err(e)
+  }
+}
+
+/// Starts `argv` with each standard stream as `opts.stdin` / `stdout` /
+/// `stderr` says (Go `exec.Cmd.Start`, Rust `Command::spawn`): `Inherit` (the
+/// default), `Null`, `Pipe`, `File` or `Append`, plus `cwd`, the environment
+/// and `new_process_group`. A `Pipe` stream is read with `child_read_stdout*`
+/// / `child_read_stderr*` and written with `child_write_stdin*` /
+/// `child_close_stdin`; a stream that is not a pipe reads `Eof` and refuses
+/// writes. Wait with `child_wait` / `child_wait_timeout` / `child_try_wait`,
+/// then `child_close`. `child_kill_tree` / `child_terminate_tree` signal the
+/// child's process group when `new_process_group` is set and its PID
+/// otherwise (POSIX); on Windows the child runs in a kill-on-close Job
+/// Object, so they end the whole tree. Like `child_spawn_inherit`, the child
+/// shares this process's console / process group unless `new_process_group`
+/// (a terminal Ctrl+C reaches both). `child_spawn` is `start` with three
+/// `Pipe`s in a new process group; `child_spawn_inherit` is `start` without
+/// `Pipe`s. Errors: `NotFound` (the program, `PATH` lookup or `cwd` does not
+/// exist), `PermissionDenied` (not executable), `IsADirectory`,
+/// `NotADirectory` (`cwd` or a path component is a file), `InvalidData` (not
+/// an executable format, or a missing `#!` interpreter / program loader),
+/// `InvalidInput` (empty `argv`, a NUL in an argument, path, key or value,
+/// an `=` in an environment key); see `exit_code_for_spawn_error`.
+pub fn start(w : World, argv : Array[String], opts : SpawnOptions) -> Result[Child, ioerr::IoError] {
+  let _ = w
+  start_impl(argv, opts)
+}
+
+/// Spawns a child process with independent piped `stdin`, `stdout`, and
+/// `stderr` (`start` with three `Stdio::Pipe`s; the child always leads its
+/// own process group on POSIX from the moment this returns `Ok`, so
+/// `child_kill_tree` ends its whole tree; if it cannot make one, this is an
+/// `Err` and no child runs).
 pub fn child_spawn(
   w : World,
   argv : Array[String],
   opts : SpawnOptions,
-) -> Result[Child, String] {
+) -> Result[Child, ioerr::IoError] {
   let _ = w
   child_spawn_impl(argv, opts)
 }
 
 /// Spawns a child process that shares the caller's `stdin`, `stdout` and
 /// `stderr` (no pipes: a terminal stays a terminal, redirections pass through)
-/// with the same resolution, environment and `cwd` rules as `child_spawn`.
+/// with the same resolution, environment and `cwd` rules as `child_spawn`
+/// (`start` without `Stdio::Pipe`).
 /// POSIX: the child stays in the caller's process group (a terminal Ctrl+C
 /// reaches both; `child_terminate_tree` / `child_kill_tree` signal the child
 /// PID only). Windows: the child shares the caller's console and runs in a
@@ -583,19 +834,19 @@ pub fn child_spawn_inherit(
   w : World,
   argv : Array[String],
   opts : SpawnOptions,
-) -> Result[Child, String] {
+) -> Result[Child, ioerr::IoError] {
   let _ = w
   child_spawn_mode(argv, opts, true)
 }
 
-fn exec_inherit_impl(argv : Array[String], opts : SpawnOptions) -> Result[ExitStatus, String] {
+fn exec_inherit_impl(argv : Array[String], opts : SpawnOptions) -> Result[ExitStatus, ioerr::IoError] {
   let child = match child_spawn_mode(argv, opts, true) {
     Ok(c) => c
     Err(e) => return Err(e)
   }
   let st = match wait_impl(child.handle, 1) {
     Ok(Some(s)) => Ok(s)
-    Ok(None) => Err("blocking wait returned no exit status")
+    Ok(None) => Err(ioerr::new(ioerr::ErrorKind::Other, "blocking wait returned no exit status"))
     Err(e) => Err(e)
   }
   c_proc_close(child.handle)
@@ -608,14 +859,222 @@ pub fn exec_inherit(
   w : World,
   argv : Array[String],
   opts : SpawnOptions,
-) -> Result[ExitStatus, String] {
+) -> Result[ExitStatus, ioerr::IoError] {
   let _ = w
   exec_inherit_impl(argv, opts)
 }
 
-fn exec_replace_impl(argv : Array[String], opts : SpawnOptions) -> Result[Unit, String] {
+// ---- output ---------------------------------------------------------------
+
+/// How `output` connects the child and what it allows. `capture_stdout` /
+/// `capture_stderr` (default `true`) collect that stream into `Output`
+/// through a pipe; a stream not captured goes where the `SpawnOptions`
+/// passed to `output` say (e.g. `capture_stderr: false` with the default
+/// `stderr: Stdio::Inherit` shows a tool's errors while its result is
+/// captured). `stdin` (default `Null`) is the child's standard input:
+/// `Stdio::Pipe` feeds it `stdin_data` and then closes it; any other `Stdio`
+/// (`Inherit` for a terminal, `File`) applies as is, and `stdin_data` must
+/// then be empty (`SpawnOptions.stdin` is not used by `output`).
+/// `max_bytes` caps each captured stream (`>= 0`; one byte more ends the run
+/// with `FileTooLarge`); `timeout_ms` bounds the whole run (`< 0`: no
+/// limit; when it passes the run ends with `TimedOut`). Fields are immutable
+/// like `SpawnOptions`: build one from `output_options()` with the update
+/// syntax, e.g. `proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 5000 }`.
+pub struct OutputOptions {
+  pub stdin : Stdio
+  pub stdin_data : Bytes
+  pub capture_stdout : Bool
+  pub capture_stderr : Bool
+  pub max_bytes : Int
+  pub timeout_ms : Int
+}
+
+/// Capture stdout and stderr, stdin from the null device, at most 64 MiB
+/// per captured stream, no timeout.
+pub fn output_options() -> OutputOptions {
+  OutputOptions::{
+    stdin: Stdio::Null,
+    stdin_data: Bytes::new(0),
+    capture_stdout: true,
+    capture_stderr: true,
+    max_bytes: 67108864,
+    timeout_ms: -1,
+  }
+}
+
+/// A finished `output` run: how the child ended and everything it wrote to
+/// the captured streams (empty for one not captured).
+pub struct Output {
+  pub status : ExitStatus
+  pub stdout : Bytes
+  pub stderr : Bytes
+}
+
+/// Monotonic milliseconds, for `output`'s overall deadline.
+fn now_ms() -> Int64 {
+  clock_monotonic_us() / 1000L
+}
+
+/// Kills `child`'s tree, reaps and closes it; returns `e`.
+fn abandon(child : Child, e : ioerr::IoError) -> ioerr::IoError {
+  let _ = signal_tree_impl(child.handle, 1)
+  let _ = wait_impl(child.handle, 1)
+  c_proc_close(child.handle)
+  e
+}
+
+let TAIL_BYTES : Int = 2048
+
+/// The last `TAIL_BYTES` of `b` for an error message: cut to a character
+/// boundary, invalid UTF-8 as U+FFFD, control characters other than newline
+/// and tab as `?`, so a hung tool's last words can be shown safely.
+fn tail_text(b : Bytes) -> String {
+  let n = b.length()
+  let mut start = if n > TAIL_BYTES { n - TAIL_BYTES } else { 0 }
+  // Skip continuation bytes (10xxxxxx) the cut landed in.
+  while start < n && start > 0 && (b[start].to_int() & 192) == 128 {
+    start = start + 1
+  }
+  let sb = StringBuilder()
+  let mut i = start
+  while i < n {
+    let c = b[i].to_int()
+    let need = if c < 128 { 1 } else if c >= 194 && c <= 223 { 2 } else if c >= 224 && c <= 239 { 3 } else if c >= 240 && c <= 244 { 4 } else { 0 }
+    let mut ok = need > 0 && i + need <= n
+    let mut j = 1
+    while ok && j < need {
+      if (b[i + j].to_int() & 192) != 128 {
+        ok = false
+      }
+      j = j + 1
+    }
+    if ok && need >= 3 {
+      // Overlongs, surrogates and code points past U+10FFFF.
+      let c1 = b[i + 1].to_int()
+      if (c == 224 && c1 < 160) || (c == 237 && c1 >= 160) || (c == 240 && c1 < 144) || (c == 244 && c1 >= 144) {
+        ok = false
+      }
+    }
+    if !ok {
+      sb.write_string("\u{FFFD}")
+      i = i + 1
+    } else if need == 1 {
+      if (c < 32 && c != 10 && c != 9) || c == 127 {
+        sb.write_string("?")
+      } else {
+        sb.write_byte(b[i])
+      }
+      i = i + 1
+    } else {
+      sb.write_bytes(b.view(i, i + need).to_bytes())
+      i = i + need
+    }
+  }
+  sb.to_string()
+}
+
+/// `e` with the tail of what the child wrote to stderr appended.
+fn with_stderr_tail(e : ioerr::IoError, stderr : Bytes) -> ioerr::IoError {
+  if stderr.length() == 0 {
+    return e
+  }
+  let cut = if stderr.length() > TAIL_BYTES { " (last " + TAIL_BYTES.to_string() + " bytes)" } else { "" }
+  ioerr::with_context(e, "; stderr" + cut + ":\n" + tail_text(stderr))
+}
+
+fn timed_out(timeout_ms : Int) -> ioerr::IoError {
+  ioerr::new(ioerr::ErrorKind::TimedOut, "output: the child did not finish within " + timeout_ms.to_string() + " ms")
+}
+
+fn output_impl(argv : Array[String], opts : SpawnOptions, oo : OutputOptions) -> Result[Output, ioerr::IoError] {
+  if oo.max_bytes < 0 {
+    return Err(invalid("output: max_bytes must be >= 0"))
+  }
+  if oo.stdin_data.length() > 0 && stdio_kind(oo.stdin) != 4 {
+    return Err(invalid("output: stdin_data needs OutputOptions.stdin = Stdio::Pipe"))
+  }
+  let sopts = SpawnOptions::{
+    ..opts,
+    stdin: oo.stdin,
+    stdout: if oo.capture_stdout { Stdio::Pipe } else { opts.stdout },
+    stderr: if oo.capture_stderr { Stdio::Pipe } else { opts.stderr },
+  }
+  let start = now_ms()
+  // No implicit process group: see `output`.
+  let child = match start_impl(argv, sopts) {
+    Ok(c) => c
+    Err(e) => return Err(e)
+  }
+  let (comm, rc, too_large) = match communicate_raw(child.handle, oo.stdin_data, oo.timeout_ms, oo.max_bytes.to_int64()) {
+    Ok(r) => r
+    Err(e) => return Err(abandon(child, e))
+  }
+  match too_large {
+    // Past max_bytes: what was read so far only feeds the message (the C
+    // call already took the other stream's waiting tail).
+    Some(e) => return Err(abandon(child, with_stderr_tail(e, comm.stderr)))
+    None => ()
+  }
+  if rc == COMM_TIMEOUT {
+    return Err(abandon(child, with_stderr_tail(timed_out(oo.timeout_ms), comm.stderr)))
+  }
+  // Both outputs reached EOF; the child may still be running (it closed
+  // them, or they were not captured): wait for what is left of the deadline.
+  let mut left = -1
+  if oo.timeout_ms >= 0 {
+    let spent = (now_ms() - start).to_int()
+    left = if spent >= oo.timeout_ms { 0 } else { oo.timeout_ms - spent }
+  }
+  let st = match wait_timeout_impl(child.handle, left) {
+    Ok(Some(s)) => s
+    Ok(None) => return Err(abandon(child, with_stderr_tail(timed_out(oo.timeout_ms), comm.stderr)))
+    Err(e) => return Err(abandon(child, e))
+  }
+  c_proc_close(child.handle)
+  Ok(Output::{ status: st, stdout: comm.stdout, stderr: comm.stderr })
+}
+
+/// Runs `argv` to completion and collects its output (Go `cmd.Output()` /
+/// `CombinedOutput`, Rust `Command::output`): `start` with `opts` and the
+/// streams `oo` chooses (by default stdout and stderr captured, stdin the
+/// null device), then `oo.stdin_data` is written to a piped stdin while the
+/// captured streams are read in the same multiplexed wait (the
+/// `child_communicate` machinery, so a child filling one pipe while another
+/// is pending never deadlocks), then the exit status is collected. The
+/// usual call is `proc::output(w, argv, proc::spawn_options(),
+/// proc::output_options())`. A captured stream longer than `oo.max_bytes`
+/// ends the run with `FileTooLarge` (naming the stream and the limit;
+/// nothing is silently cut off); `oo.timeout_ms` passing ends it with
+/// `TimedOut`; both messages end with the last 2 KiB the child wrote to a
+/// captured stderr (invalid UTF-8 as U+FFFD, control characters as `?`).
+/// Both kill the child and reap it, then return at once (without waiting
+/// for the pipes to close, which a grandchild may still hold). Which
+/// processes die follows the child's process group, as `child_kill_tree`:
+/// POSIX, with `new_process_group: true` its whole group (every process it
+/// started that did not leave the group), without it the child alone (Go's
+/// `cmd.Output` with a context and Python's `subprocess.run(timeout=)` do
+/// the same) — grandchildren keep running; Windows always the whole tree
+/// (its Job Object). `output` never creates a group on its own: a child in
+/// its own group is not in the terminal's foreground group, so a Ctrl+C
+/// would reach only this process, and if that exits the group runs on
+/// unattended. To bound a command that starts processes of its own, set
+/// `new_process_group: true` and forward signals yourself (`start` +
+/// `child_wait_event_until`, see SPEC §7). For all partial output on a timeout,
+/// or to stream, use `start` + `child_read_*_timeout` +
+/// `child_wait_timeout`. Launch errors are those of `start`.
+pub fn output(
+  w : World,
+  argv : Array[String],
+  opts : SpawnOptions,
+  oo : OutputOptions,
+) -> Result[Output, ioerr::IoError] {
+  let _ = w
+  output_impl(argv, opts, oo)
+}
+
+fn exec_replace_impl(argv : Array[String], opts : SpawnOptions) -> Result[Unit, ioerr::IoError] {
   match launch(argv, opts, LAUNCH_EXEC) {
-    Ok(_) => Err("exec_replace returned without replacing the process")
+    Ok(_) => Err(ioerr::new(ioerr::ErrorKind::Other, "exec_replace returned without replacing the process"))
     Err(e) => Err(e)
   }
 }
@@ -625,19 +1084,22 @@ fn exec_replace_impl(argv : Array[String], opts : SpawnOptions) -> Result[Unit, 
 /// the program could not be started, with this process unchanged (cwd,
 /// standard fds, process group and `SIGPIPE` put back). `opts`
 /// resolve, set up the environment, `cwd`, redirections and process group as
-/// for `child_spawn_inherit`. Buffered C stdio is flushed first. POSIX:
+/// for `child_spawn_inherit` (no `Stdio::Pipe`). Buffered C stdio is flushed
+/// first. POSIX:
 /// `execve` keeps the PID, open stdio, and ignored signals except `SIGPIPE`
 /// (reset to the default); caught handlers (e.g. `std/os`) revert to the
 /// default. Windows has no exec: the program runs outside any Job Object
 /// of ours on this console and these std handles, console Ctrl+C /
 /// Ctrl+Break go to it (this process ignores them meanwhile), and this
-/// process waits and exits with its exit code (the PID differs).
-pub fn exec_replace(w : World, argv : Array[String], opts : SpawnOptions) -> Result[Unit, String] {
+/// process waits and exits with its exit code (the PID differs). Error kinds
+/// as for `start`: a CLI that "becomes" another program exits with
+/// `exit_code_for_spawn_error(e)` (127 / 126) when this fails.
+pub fn exec_replace(w : World, argv : Array[String], opts : SpawnOptions) -> Result[Unit, ioerr::IoError] {
   let _ = w
   exec_replace_impl(argv, opts)
 }
 
-fn spawn_detached_impl(argv : Array[String], opts : SpawnOptions) -> Result[Int, String] {
+fn spawn_detached_impl(argv : Array[String], opts : SpawnOptions) -> Result[Int, ioerr::IoError] {
   match launch(argv, opts, LAUNCH_DETACHED) {
     Ok((_, pid)) => Ok(pid)
     Err(e) => Err(e)
@@ -647,32 +1109,39 @@ fn spawn_detached_impl(argv : Array[String], opts : SpawnOptions) -> Result[Int,
 /// Starts `argv` fully detached from this process and returns its PID: it
 /// keeps running after this process exits (and after a `std/proc` parent's
 /// Job Object closes). Standard streams default to the null device
-/// (`Inherit` is treated as `Null`); redirect them with `opts.stdin` /
-/// `stdout` / `stderr`. POSIX: double `fork` + `setsid` (new session, no
-/// controlling terminal, re-parented to init at once, so never a zombie of
-/// ours), signal mask cleared, `SIGPIPE` / `SIGHUP` default. Windows:
-/// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, no handle inherited but the
-/// three std handles, `CREATE_BREAKAWAY_FROM_JOB` when this process is in a
-/// Job Object (`Err` when that job refuses breakaway).
-pub fn spawn_detached(w : World, argv : Array[String], opts : SpawnOptions) -> Result[Int, String] {
+/// (`Inherit` is treated as `Null`; `Pipe` is `InvalidInput`); redirect them
+/// with `opts.stdin` / `stdout` / `stderr`. POSIX: double `fork` + `setsid`
+/// (new session, no controlling terminal, re-parented to init at once, so
+/// never a zombie of ours), signal mask cleared, `SIGPIPE` / `SIGHUP`
+/// default. Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, no handle
+/// inherited but the three std handles, `CREATE_BREAKAWAY_FROM_JOB` when this
+/// process is in a Job Object; when that job refuses breakaway (some CI
+/// runners, service managers and terminals) no detached start is possible
+/// at all: `Unsupported`, the message naming the Job Object. Error kinds as
+/// for `start`.
+pub fn spawn_detached(w : World, argv : Array[String], opts : SpawnOptions) -> Result[Int, ioerr::IoError] {
   let _ = w
   spawn_detached_impl(argv, opts)
 }
 
-fn pid_signal_impl(pid : Int, sig : Int) -> Result[Unit, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+fn pid_signal_impl(pid : Int, sig : Int) -> Result[Unit, ioerr::IoError] {
+  let err_buf = new_err_buf()
   let rc = c_proc_pid_signal(pid, sig, err_buf, ERR_BUF_CAP)
-  let msg = cstr_to_str(err_buf)
-  ptr_free(err_buf)
-  if rc == 0 { Ok(()) } else { Err(msg) }
+  if rc == 0 {
+    ptr_free(err_buf)
+    Ok(())
+  } else {
+    Err(take_err(err_buf))
+  }
 }
 
 /// Sends signal `sig` to process `pid` (POSIX `kill`; `0` only checks that
 /// it may be signalled). Windows: `SIGTERM` and `SIGKILL` both end the
 /// process with `TerminateProcess` (exit code `128 + sig`); any other signal
-/// is `Err`. `Err` for `pid <= 0` (never a process group), a missing process
-/// (`ESRCH` / `ERROR_INVALID_PARAMETER`) and no permission.
-pub fn pid_signal(w : World, pid : Int, sig : Int) -> Result[Unit, String] {
+/// is `Unsupported`. `InvalidInput` for `pid <= 0` (never a process group)
+/// and an invalid signal, `NotFound` for a missing process (`ESRCH` /
+/// `ERROR_INVALID_PARAMETER`), `PermissionDenied` for someone else's.
+pub fn pid_signal(w : World, pid : Int, sig : Int) -> Result[Unit, ioerr::IoError] {
   let _ = w
   pid_signal_impl(pid, sig)
 }
@@ -693,12 +1162,15 @@ pub fn pid_alive(w : World, pid : Int) -> Bool {
   pid_alive_impl(pid)
 }
 
-fn pid_wait_exit_impl(pid : Int, timeout_ms : Int) -> Result[Bool, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+fn pid_wait_exit_impl(pid : Int, timeout_ms : Int) -> Result[Bool, ioerr::IoError] {
+  let err_buf = new_err_buf()
   let rc = c_proc_pid_wait_exit(pid, timeout_ms, err_buf, ERR_BUF_CAP)
-  let msg = cstr_to_str(err_buf)
-  ptr_free(err_buf)
-  if rc < 0 { Err(msg) } else { Ok(rc == 1) }
+  if rc < 0 {
+    Err(take_err(err_buf))
+  } else {
+    ptr_free(err_buf)
+    Ok(rc == 1)
+  }
 }
 
 /// Waits until process `pid` is gone (`pid_alive` false): `Ok(true)` when it
@@ -707,15 +1179,19 @@ fn pid_wait_exit_impl(pid : Int, timeout_ms : Int) -> Result[Bool, String] {
 /// notification: Linux `pidfd_open` + `poll`, macOS `kqueue` `NOTE_EXIT`,
 /// Windows the process handle; polls `pid_alive` with a 1 ms .. 20 ms
 /// backoff only where none is available (old kernel, seccomp, a Windows
-/// process we may not open for waiting). `Err` for `pid <= 0`.
-pub fn pid_wait_exit(w : World, pid : Int, timeout_ms : Int) -> Result[Bool, String] {
+/// process we may not open for waiting). `InvalidInput` for `pid <= 0`.
+pub fn pid_wait_exit(w : World, pid : Int, timeout_ms : Int) -> Result[Bool, ioerr::IoError] {
   let _ = w
   pid_wait_exit_impl(pid, timeout_ms)
 }
 
-fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, String] {
+fn still_alive(pid : Int, after : String) -> ioerr::IoError {
+  ioerr::new(ioerr::ErrorKind::TimedOut, "process " + pid.to_string() + " still alive " + after)
+}
+
+fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, ioerr::IoError] {
   if !pid_alive_impl(pid) {
-    return if pid <= 0 { Err("pid must be > 0") } else { Ok(()) }
+    return if pid <= 0 { Err(invalid("pid must be > 0")) } else { Ok(()) }
   }
   match pid_signal_impl(pid, SIGTERM) {
     Ok(_) => ()
@@ -728,7 +1204,7 @@ fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, String] {
     // is still being torn down fails with access denied. Just wait.
     return match pid_wait_exit_impl(pid, if grace > 5000 { grace } else { 5000 }) {
       Ok(true) => Ok(())
-      Ok(false) => Err("process " + pid.to_string() + " still alive after TerminateProcess")
+      Ok(false) => Err(still_alive(pid, "after TerminateProcess"))
       Err(e) => Err(e)
     }
   }
@@ -743,7 +1219,7 @@ fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, String] {
   }
   match pid_wait_exit_impl(pid, 5000) {
     Ok(true) => Ok(())
-    Ok(false) => Err("process " + pid.to_string() + " still alive 5 s after SIGKILL")
+    Ok(false) => Err(still_alive(pid, "5 s after SIGKILL"))
     Err(e) => Err(e)
   }
 }
@@ -753,8 +1229,9 @@ fn pid_terminate_impl(pid : Int, grace_ms : Int) -> Result[Unit, String] {
 /// `SIGKILL` and wait (up to 5 s) until it is gone. `Ok` when it is gone
 /// (also when it already was). On Windows `SIGTERM` already ends it
 /// (`TerminateProcess`), so there is no second signal: it waits up to
-/// `max(grace_ms, 5000)` ms for the process to be gone.
-pub fn pid_terminate(w : World, pid : Int, grace_ms : Int) -> Result[Unit, String] {
+/// `max(grace_ms, 5000)` ms for the process to be gone. `TimedOut` when it
+/// is still there at the end; `pid_signal`'s errors otherwise.
+pub fn pid_terminate(w : World, pid : Int, grace_ms : Int) -> Result[Unit, ioerr::IoError] {
   let _ = w
   pid_terminate_impl(pid, grace_ms)
 }
@@ -767,13 +1244,11 @@ pub fn parent_pid(w : World) -> Int {
   c_proc_parent_pid()
 }
 
-fn look_path_impl(name : String) -> Result[String, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+fn look_path_impl(name : String) -> Result[String, ioerr::IoError] {
+  let err_buf = new_err_buf()
   let p = c_proc_look_path(name.as_cstr(), name.length(), err_buf, ERR_BUF_CAP)
   if ptr_is_null(p) {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(take_err(err_buf))
   }
   let out = cstr_to_str(p)
   ptr_free(p)
@@ -781,18 +1256,76 @@ fn look_path_impl(name : String) -> Result[String, String] {
   Ok(out)
 }
 
-/// The absolute path of the program `child_spawn` and friends would run for
+/// The absolute path of the program `start` and friends would run for
 /// `name` under the current environment (Go `exec.LookPath`). A name with a
 /// path separator is checked as is (made absolute against the cwd); a bare
 /// name is searched in `PATH` (POSIX: `/usr/bin:/bin` when `PATH` is unset;
-/// an empty entry is the cwd). Windows: each `PATH` directory tries the
-/// `PATHEXT` extensions before the bare name (so `npm` is `npm.cmd` next to
-/// an extensionless POSIX `npm` script) and the result must carry a
-/// `PATHEXT` extension. `Err` for an empty name or NUL, a missing file, a
-/// directory, or a file that is not executable (POSIX `X_OK`).
-pub fn look_path(w : World, name : String) -> Result[String, String] {
+/// an empty entry is the cwd; directories are skipped). Windows: each `PATH`
+/// directory tries the `PATHEXT` extensions before the bare name (so `npm`
+/// is `npm.cmd` next to an extensionless POSIX `npm` script) and the result
+/// must carry a `PATHEXT` extension. `InvalidInput` for an empty name or
+/// NUL, `NotFound` for a missing file or a name in no `PATH` directory,
+/// `IsADirectory`, and `PermissionDenied` for a file that is not executable
+/// (POSIX `X_OK`, also when `PATH` holds only such a file; Windows an
+/// extension outside `PATHEXT`), i.e. the kinds `start` would fail with.
+pub fn look_path(w : World, name : String) -> Result[String, ioerr::IoError] {
   let _ = w
   look_path_impl(name)
+}
+
+fn pid_exe_impl(pid : Int) -> Result[String, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  let p = c_proc_pid_exe(pid, err_buf, ERR_BUF_CAP)
+  if ptr_is_null(p) {
+    return Err(take_err(err_buf))
+  }
+  let out = cstr_to_str(p)
+  ptr_free(p)
+  ptr_free(err_buf)
+  Ok(out)
+}
+
+/// The absolute path of the executable process `pid` is running (any
+/// process, e.g. to check that the PID holding a lock is still our own
+/// program). Linux / Android `readlink("/proc/<pid>/exe")` (a binary deleted
+/// or replaced since it started carries the kernel's ` (deleted)` suffix),
+/// macOS `proc_pidpath`, Windows `QueryFullProcessImageNameW`. `NotFound`
+/// when no such process exists and when it has no executable (a kernel
+/// thread, a zombie / an exited process); `PermissionDenied` when it is not
+/// ours to inspect; `InvalidInput` for `pid <= 0`; `Unsupported` on iOS.
+/// PIDs are reused: compare against what you expect, right after checking.
+pub fn pid_exe(w : World, pid : Int) -> Result[String, ioerr::IoError] {
+  let _ = w
+  pid_exe_impl(pid)
+}
+
+fn pid_start_time_impl(pid : Int) -> Result[Int64, ioerr::IoError] {
+  let out = ptr_alloc(8L)
+  let err_buf = new_err_buf()
+  if c_proc_pid_start_time(pid, out, err_buf, ERR_BUF_CAP) != 0 {
+    ptr_free(out)
+    return Err(take_err(err_buf))
+  }
+  let v = ptr_read_i64(out, 0L)
+  ptr_free(out)
+  ptr_free(err_buf)
+  Ok(v)
+}
+
+/// When process `pid` started, as an opaque value for telling processes
+/// apart: it is the same every time it is read during one process's life,
+/// and differs for a later process that reuses the PID. Store it next to a
+/// PID (a pid file) and compare before signalling that PID, so a process
+/// that merely inherited a dead daemon's PID is never stopped. Not a wall
+/// clock time, and not comparable across machines or reboots: Linux /
+/// Android field 22 of `/proc/<pid>/stat` (clock ticks after boot), macOS /
+/// iOS `sysctl(KERN_PROC_PID)` `p_starttime` (microseconds), Windows
+/// `GetProcessTimes` creation time (100 ns units). Errors as for `pid_exe`:
+/// `NotFound` for a missing process and one that has exited (a zombie),
+/// `PermissionDenied`, `InvalidInput` for `pid <= 0`.
+pub fn pid_start_time(w : World, pid : Int) -> Result[Int64, ioerr::IoError] {
+  let _ = w
+  pid_start_time_impl(pid)
 }
 
 pub fn child_pid(child : Child) -> Int {
@@ -803,7 +1336,7 @@ pub fn child_read_stdout(
   w : World,
   child : Child,
   max_bytes : Int,
-) -> Result[ReadChunk, String] {
+) -> Result[ReadChunk, ioerr::IoError] {
   let _ = w
   read_stream_impl(child.handle, 0, max_bytes, -1)
 }
@@ -813,7 +1346,7 @@ pub fn child_read_stdout_timeout(
   child : Child,
   max_bytes : Int,
   timeout_ms : Int,
-) -> Result[ReadChunk, String] {
+) -> Result[ReadChunk, ioerr::IoError] {
   let _ = w
   read_stream_impl(child.handle, 0, max_bytes, timeout_ms)
 }
@@ -822,7 +1355,7 @@ pub fn child_read_stderr(
   w : World,
   child : Child,
   max_bytes : Int,
-) -> Result[ReadChunk, String] {
+) -> Result[ReadChunk, ioerr::IoError] {
   let _ = w
   read_stream_impl(child.handle, 1, max_bytes, -1)
 }
@@ -832,18 +1365,79 @@ pub fn child_read_stderr_timeout(
   child : Child,
   max_bytes : Int,
   timeout_ms : Int,
-) -> Result[ReadChunk, String] {
+) -> Result[ReadChunk, ioerr::IoError] {
   let _ = w
   read_stream_impl(child.handle, 1, max_bytes, timeout_ms)
 }
 
-pub fn child_write_stdin(w : World, child : Child, data : Bytes) -> Result[Int, String] {
+pub fn child_write_stdin(w : World, child : Child, data : Bytes) -> Result[Int, ioerr::IoError] {
   let _ = w
   write_stream_impl(child.handle, data)
 }
 
-pub fn child_write_stdin_str(w : World, child : Child, data : String) -> Result[Int, String] {
+pub fn child_write_stdin_str(w : World, child : Child, data : String) -> Result[Int, ioerr::IoError] {
   child_write_stdin(w, child, data.to_bytes())
+}
+
+pub fn child_close_stdin(w : World, child : Child) -> Unit {
+  let _ = w
+  c_proc_close_stdin(child.handle)
+}
+
+pub fn child_try_wait(w : World, child : Child) -> Result[Option[ExitStatus], ioerr::IoError] {
+  let _ = w
+  wait_impl(child.handle, 0)
+}
+
+pub fn child_wait(w : World, child : Child) -> Result[ExitStatus, ioerr::IoError] {
+  let _ = w
+  match wait_impl(child.handle, 1) {
+    Ok(Some(st)) => Ok(st)
+    Ok(None) => Err(ioerr::new(ioerr::ErrorKind::Other, "blocking wait returned no exit status"))
+    Err(e) => Err(e)
+  }
+}
+
+fn wait_timeout_impl(handle : Ptr, timeout_ms : Int) -> Result[Option[ExitStatus], ioerr::IoError] {
+  let out_kind = ptr_alloc(4L)
+  let out_code = ptr_alloc(4L)
+  let err_buf = new_err_buf()
+  let rc = c_proc_wait_timeout(handle, timeout_ms, out_kind, out_code, err_buf, ERR_BUF_CAP)
+  let kind = ptr_read_i32(out_kind, 0L)
+  let code = ptr_read_i32(out_code, 0L)
+  ptr_free(out_kind)
+  ptr_free(out_code)
+  if rc < 0 {
+    return Err(take_err(err_buf))
+  }
+  ptr_free(err_buf)
+  if rc == 0 {
+    Ok(None)
+  } else if kind == 1 {
+    Ok(Some(ExitStatus::Signaled(code)))
+  } else {
+    Ok(Some(ExitStatus::Exited(code)))
+  }
+}
+
+/// Waits up to `timeout_ms` for `child` to end and reaps it: `Ok(Some(st))`
+/// once it ended (the same status `child_wait` then returns), `Ok(None)`
+/// when it is still running at the deadline (`0` only checks, `< 0` waits
+/// forever; in a loop over a deadline use `child_wait_until`). Blocks on the
+/// kernel's exit notification, never polling where
+/// one exists: Linux `pidfd_open` + `poll`, macOS `kqueue` `EVFILT_PROC` /
+/// `NOTE_EXIT`, then `waitpid`; Windows `WaitForSingleObject` on the process
+/// handle. Without a notification (old kernel, seccomp) it checks
+/// `waitpid(WNOHANG)` with a 1 ms .. 20 ms backoff. The usual "run it, give
+/// it N seconds, then kill it": `child_wait_timeout`, on `None`
+/// `child_kill_tree` + `child_wait`.
+pub fn child_wait_timeout(
+  w : World,
+  child : Child,
+  timeout_ms : Int,
+) -> Result[Option[ExitStatus], ioerr::IoError] {
+  let _ = w
+  wait_timeout_impl(child.handle, timeout_ms)
 }
 
 /// What `child_communicate` collected: everything the child wrote to stdout
@@ -869,96 +1463,330 @@ fn take_buf(slots : Ptr, off : Int64) -> Bytes {
   b
 }
 
-/// `pion_proc_communicate` return codes (see proc_posix.c): done, deadline,
-/// an output stream over `max_bytes`; -1 is an error.
+/// `pion_proc_communicate` return codes (see csrc/proc_posix.c): done,
+/// deadline, an output stream over `max_bytes`; -1 is an error.
 let COMM_DONE : Int = 1
 
 let COMM_TIMEOUT : Int = 0
 
 let COMM_TOO_LARGE : Int = -2
 
-/// The raw call: `(result, code)` with `code` one of `COMM_*`; for
-/// `COMM_TOO_LARGE` the second string is the `std/ioerr` record's message
-/// (kind `FileTooLarge`, checked here). `max_bytes < 0`: no limit.
-fn communicate_impl(handle : Ptr, input : Bytes, timeout_ms : Int, max_bytes : Int64) -> Result[(Communicated, Int, String), String] {
+/// The raw call: the output and the return code (`COMM_*`); for
+/// `COMM_TOO_LARGE` also its `FileTooLarge` error (the output so far is
+/// still returned). `max_bytes < 0`: no limit.
+fn communicate_raw(
+  handle : Ptr,
+  input : Bytes,
+  timeout_ms : Int,
+  max_bytes : Int64,
+) -> Result[(Communicated, Int, Option[ioerr::IoError]), ioerr::IoError] {
   let slots = ptr_alloc(40L)
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  let in_ptr = bytes_data_ptr(input)
-  let rc = c_proc_communicate(handle, in_ptr, input.length().to_int64(), timeout_ms, max_bytes, slots, err_buf, ERR_BUF_CAP)
+  let err_buf = new_err_buf()
+  let rc = c_proc_communicate(
+    handle,
+    bytes_data_ptr(input),
+    input.length().to_int64(),
+    timeout_ms,
+    max_bytes,
+    slots,
+    err_buf,
+    ERR_BUF_CAP,
+  )
   if rc == -1 {
-    let msg = cstr_to_str(err_buf)
     ptr_free(slots)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(take_err(err_buf))
   }
-  let note = if rc == COMM_TOO_LARGE {
-    let kind = ptr_read_i64(err_buf, 0L)
-    let m = cstr_to_str(ptr_offset(err_buf, 16L))
-    if kind == 22L { m } else { "unexpected error record kind " + kind.to_string() + ": " + m }
-  } else {
-    ""
+  let too_large = if rc == COMM_TOO_LARGE { Some(take_err(err_buf)) } else {
+    ptr_free(err_buf)
+    None
   }
   let out = take_buf(slots, 0L)
   let err = take_buf(slots, 16L)
   let written = ptr_read_i64(slots, 32L)
   ptr_free(slots)
-  ptr_free(err_buf)
-  Ok((Communicated::{ stdout: out, stderr: err, stdin_written: written, timed_out: rc == COMM_TIMEOUT }, rc, note))
+  Ok((Communicated::{ stdout: out, stderr: err, stdin_written: written, timed_out: rc == COMM_TIMEOUT }, rc, too_large))
 }
 
-/// Feeds `input` to a `child_spawn` child's stdin while reading its stdout
-/// and stderr in one wait (POSIX `poll`, Windows overlapped I/O on all three
-/// pipes; each round at most one operation per stream), until both outputs reach EOF and all of `input` is
-/// written or the child closed its stdin (a broken pipe is not an error:
-/// `stdin_written` says how much it took) — or until `timeout_ms` passes
-/// (`< 0`: no limit), which sets `timed_out` and returns what arrived so far
-/// at once. A child filling one pipe while another is pending never
-/// deadlocks it, and no wait outlives the deadline. On every return the
-/// child's stdin is closed; stdout and stderr stay open (`child_read_*` reads
-/// what comes later) and the child is not waited for or signaled — on a
-/// timeout it keeps running until `child_kill_tree` / `child_wait`. `Err`
-/// (the OS text) only for a closed handle, a PTY child or a failing read;
-/// nothing of the output is returned then. An inherit-mode child has no
-/// pipes: the call returns at once with empty output. Repeated calls write
-/// nothing more (stdin is closed) and collect further output.
+/// `communicate_raw` with `String` errors and the `FileTooLarge` message as
+/// a note (the shape the C-layer tests use).
+fn communicate_impl(handle : Ptr, input : Bytes, timeout_ms : Int, max_bytes : Int64) -> Result[(Communicated, Int, String), String] {
+  match communicate_raw(handle, input, timeout_ms, max_bytes) {
+    Ok((r, rc, too_large)) => {
+      let note = match too_large {
+        Some(e) => if ioerr::is_kind(e, ioerr::ErrorKind::FileTooLarge) { e.message } else { "unexpected error kind " + ioerr::kind_name(e.kind) + ": " + e.message }
+        None => ""
+      }
+      Ok((r, rc, note))
+    }
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Feeds `input` to a child's stdin pipe while reading its stdout and stderr
+/// pipes in one wait (POSIX `poll`, Windows overlapped I/O on all three
+/// pipes; each round at most one operation per stream), until both outputs
+/// reach EOF and all of `input` is written or the child closed its stdin (a
+/// broken pipe is not an error: `stdin_written` says how much it took) — or
+/// until `timeout_ms` passes (`< 0`: no limit), which sets `timed_out` and
+/// returns what arrived so far at once. A child filling one pipe while
+/// another is pending never deadlocks it, and no wait outlives the deadline.
+/// On every return the child's stdin is closed; stdout and stderr stay open
+/// (`child_read_*` reads what comes later) and the child is not waited for
+/// or signaled — on a timeout it keeps running until `child_kill_tree` /
+/// `child_wait`. For `child_spawn` children and `start` children with
+/// `Stdio::Pipe` streams (a stream that is not a pipe counts as already at
+/// EOF); `InvalidInput` for a closed handle or a PTY child, the OS error
+/// for a failing read (nothing of the output is returned then). Repeated
+/// calls write nothing more and collect further output. `output` is built
+/// on the same C function.
 pub fn child_communicate(
   w : World,
   child : Child,
   input : Bytes,
   timeout_ms : Int,
-) -> Result[Communicated, String] {
+) -> Result[Communicated, ioerr::IoError] {
   let _ = w
-  match communicate_impl(child.handle, input, timeout_ms, -1L) {
+  match communicate_raw(child.handle, input, timeout_ms, -1L) {
     Ok((r, _, _)) => Ok(r)
     Err(e) => Err(e)
   }
 }
 
-pub fn child_close_stdin(w : World, child : Child) -> Unit {
-  let _ = w
-  c_proc_close_stdin(child.handle)
+fn signal_tree_sig_impl(handle : Ptr, sig : Int) -> Result[Unit, ioerr::IoError] {
+  let err_buf = new_err_buf()
+  if c_proc_signal_tree_sig(handle, sig, err_buf, ERR_BUF_CAP) == 0 {
+    ptr_free(err_buf)
+    Ok(())
+  } else {
+    Err(take_err(err_buf))
+  }
 }
 
-pub fn child_try_wait(w : World, child : Child) -> Result[Option[ExitStatus], String] {
+/// Sends signal `sig` to `child`'s tree (Go `syscall.Kill(-pgid, sig)`, Rust
+/// `killpg`): POSIX, to its process group when it leads one (`child_spawn`,
+/// `new_process_group`), else to its PID; this is
+/// how a wrapper forwards the `SIGINT` / `SIGTERM` it received to a child it
+/// put in its own group. `Ok` when the child was already reaped or nothing
+/// is left to signal. Windows has no signals: `SIGTERM` / `SIGKILL` end the
+/// whole tree (its Job Object) with exit code `128 + sig`; `SIGINT` is a
+/// console `CTRL_BREAK_EVENT` to the child's process group, which needs
+/// `new_process_group` and a console the child shares (else
+/// `Unsupported` / the OS error; a `std/os` handler in the child sees it as
+/// `SIGINT`); `0` does nothing; any other signal is `Unsupported`.
+/// `InvalidInput` for an invalid signal number.
+pub fn child_signal_tree(w : World, child : Child, sig : Int) -> Result[Unit, ioerr::IoError] {
   let _ = w
-  wait_impl(child.handle, 0)
+  signal_tree_sig_impl(child.handle, sig)
 }
 
-pub fn child_wait(w : World, child : Child) -> Result[ExitStatus, String] {
+/// What `child_wait_event` saw first.
+pub enum WaitEvent {
+  /// The child ended (reaped; `child_wait` returns the same status).
+  Exited(ExitStatus)
+  /// A signal arrived for this process (see `child_wait_event`).
+  Signal(Int)
+  /// `timeout_ms` passed.
+  Timeout
+}
+
+fn signal_handles() -> (Int64, Int64) {
+  let out = ptr_alloc(16L)
+  c_os_signal_handles(out)
+  let r = (ptr_read_i64(out, 0L), ptr_read_i64(out, 8L))
+  ptr_free(out)
+  r
+}
+
+fn wait_event_impl(handle : Ptr, timeout_ms : Int) -> Result[WaitEvent, ioerr::IoError] {
+  let start = now_ms()
+  while true {
+    // The child first: an exit that raced a signal is never hidden.
+    match wait_timeout_impl(handle, 0) {
+      Ok(Some(st)) => return Ok(WaitEvent::Exited(st))
+      Ok(None) => ()
+      Err(e) => return Err(e)
+    }
+    // The termination signal std/os recorded is a state there; here it is
+    // reported once per child (so a loop that forwards it and waits on
+    // does not spin), and then no longer waited on.
+    let term = c_os_terminated_signal()
+    let reported = c_proc_term_mark(handle, 0) == 1
+    if term != 0 && !reported {
+      let _ = c_proc_term_mark(handle, 1)
+      // The same arrival may also sit in the signal_notify queue (the
+      // signal subscribed both ways): it is reported once.
+      c_os_signal_take(term)
+      return Ok(WaitEvent::Signal(term))
+    }
+    let mut left = -1
+    if timeout_ms >= 0 {
+      let spent = (now_ms() - start).to_int()
+      left = if spent >= timeout_ms { 0 } else { timeout_ms - spent }
+    }
+    let hs = signal_handles()
+    let term_handle = if term != 0 { if c_proc_is_windows() != 0 { 0L } else { -1L } } else { hs.0 }
+    let out_kind = ptr_alloc(4L)
+    let out_code = ptr_alloc(4L)
+    let err_buf = new_err_buf()
+    let rc = c_proc_wait_event(handle, left, term_handle, hs.1, out_kind, out_code, err_buf, ERR_BUF_CAP)
+    let kind = ptr_read_i32(out_kind, 0L)
+    let code = ptr_read_i32(out_code, 0L)
+    ptr_free(out_kind)
+    ptr_free(out_code)
+    if rc < 0 {
+      return Err(take_err(err_buf))
+    }
+    ptr_free(err_buf)
+    if rc == 1 {
+      return Ok(WaitEvent::Exited(if kind == 1 { ExitStatus::Signaled(code) } else { ExitStatus::Exited(code) }))
+    }
+    if rc == 0 {
+      return Ok(WaitEvent::Timeout)
+    }
+    if rc == 3 {
+      // A signal_notify arrival: take it as signal_wait would.
+      let s = c_os_signal_wait(0)
+      if s > 0 {
+        if s == c_os_terminated_signal() {
+          let _ = c_proc_term_mark(handle, 1)
+        }
+        return Ok(WaitEvent::Signal(s))
+      }
+    }
+    // rc == 2 is reported by the termination check above; an arrival
+    // dropped by signal_reset (rc == 3, nothing taken) waits again.
+  }
+  Ok(WaitEvent::Timeout)
+}
+
+/// Waits for whichever comes first (Go's `select` over `cmd.Wait`, a signal
+/// channel and `time.After`): `child` ends (`Exited`, reaped), a signal
+/// arrives for this process (`Signal(n)`), or `timeout_ms` passes (`Timeout`;
+/// `< 0` waits forever, `0` only checks). One wait, no extra thread and no
+/// polling (`timeout_ms < 0` waits forever: in a loop over a deadline use
+/// `child_wait_event_until`, so a timeout that ran out cannot become one):
+/// Linux `poll` on a pidfd and std/os's self-pipes, macOS one
+/// `kqueue` (`EVFILT_PROC` + `EVFILT_READ`), Windows `WaitForMultipleObjects`
+/// on the process handle and std/os's events (a `waitpid` backoff only
+/// where the kernel has no exit notification). Signals come from `std/os`:
+/// one subscribed with `os::signal_notify` is taken from its queue as
+/// `os::signal_wait` would take it, so every arrival is reported, once;
+/// the termination signal `os::install_terminate_handler` records (only
+/// the first one, a state there) is reported at most once per `child`; a
+/// signal subscribed both ways is one `Signal` per arrival (reporting it as
+/// the termination signal also takes it out of the `signal_notify` queue). So
+/// a loop that forwards each `Signal` with `child_signal_tree` and waits on
+/// never spins; a wrapper that wants every later signal too uses
+/// `os::signal_notify`. With neither installed no `Signal` ever comes (the
+/// signal's default action applies). A child exit is reported
+/// before a signal that arrived at the same time. Do not run
+/// `os::wait_terminated` on another thread meanwhile (it drains the
+/// termination pipe this waits on).
+pub fn child_wait_event(w : World, child : Child, timeout_ms : Int) -> Result[WaitEvent, ioerr::IoError] {
   let _ = w
-  match wait_impl(child.handle, 1) {
+  wait_event_impl(child.handle, timeout_ms)
+}
+
+/// No deadline, for the `*_until` waits (the largest `Int64`, never reached).
+pub let NO_DEADLINE : Int64 = 9223372036854775807L
+
+/// Now on the monotonic clock the `*_until` waits use, in milliseconds
+/// (`clock_monotonic_us() / 1000`; unaffected by setting the system clock).
+pub fn monotonic_ms(w : World) -> Int64 {
+  let _ = w
+  now_ms()
+}
+
+/// The deadline `timeout_ms` from now for the `*_until` waits:
+/// `NO_DEADLINE` for a negative timeout.
+pub fn deadline_after(w : World, timeout_ms : Int) -> Int64 {
+  let _ = w
+  if timeout_ms < 0 { NO_DEADLINE } else { now_ms() + timeout_ms.to_int64() }
+}
+
+/// The relative timeout left until `deadline`: `-1` (forever) for
+/// `NO_DEADLINE`, `0` once it passed (never negative: a deadline in the past
+/// must not turn into "wait forever").
+fn left_until(deadline : Int64) -> Int {
+  if deadline == NO_DEADLINE {
+    return -1
+  }
+  let now = now_ms()
+  if deadline <= now {
+    return 0
+  }
+  let left = deadline - now // > 0: no overflow (now >= 0)
+  if left > 2147483647L {
+    2147483647
+  } else {
+    left.to_int()
+  }
+}
+
+/// `child_wait_event` until an absolute `deadline` on the `monotonic_ms`
+/// clock (`NO_DEADLINE`: none; a deadline already passed only checks). The
+/// form for loops: compute the deadline once (`deadline_after`), call this
+/// each round, and a timeout that ran out can never become "wait forever"
+/// (with `child_wait_event` a negative `timeout_ms` means forever).
+pub fn child_wait_event_until(w : World, child : Child, deadline : Int64) -> Result[WaitEvent, ioerr::IoError] {
+  let _ = w
+  wait_event_impl(child.handle, left_until(deadline))
+}
+
+/// `child_wait_timeout` until an absolute `deadline` (as
+/// `child_wait_event_until`).
+pub fn child_wait_until(w : World, child : Child, deadline : Int64) -> Result[Option[ExitStatus], ioerr::IoError] {
+  let _ = w
+  wait_timeout_impl(child.handle, left_until(deadline))
+}
+
+fn terminate_impl(handle : Ptr, grace_ms : Int) -> Result[ExitStatus, ioerr::IoError] {
+  match wait_timeout_impl(handle, 0) {
+    Ok(Some(st)) => return Ok(st)
+    Ok(None) => ()
+    Err(e) => return Err(e)
+  }
+  match signal_tree_sig_impl(handle, SIGTERM) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let grace = if grace_ms < 0 { 0 } else { grace_ms }
+  match wait_timeout_impl(handle, grace) {
+    Ok(Some(st)) => return Ok(st)
+    Ok(None) => ()
+    Err(e) => return Err(e)
+  }
+  match signal_tree_sig_impl(handle, SIGKILL) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match wait_timeout_impl(handle, 5000) {
     Ok(Some(st)) => Ok(st)
-    Ok(None) => Err("blocking wait returned no exit status")
+    Ok(None) => Err(ioerr::new(ioerr::ErrorKind::TimedOut, "child still alive 5 s after SIGKILL"))
     Err(e) => Err(e)
   }
 }
 
-pub fn child_terminate_tree(w : World, child : Child) -> Result[Unit, String] {
+/// Stops `child` and reaps it (the `child` counterpart of `pid_terminate`):
+/// `SIGTERM` to its tree as `child_signal_tree` sends it, up to `grace_ms`
+/// (negative counts as `0`) for it to exit, then `SIGKILL` to the tree and
+/// up to 5 s more. Returns its exit status (already exited: that status,
+/// nothing sent). Windows: `SIGTERM` already ends the tree (exit code
+/// `143`). `TimedOut` if it is somehow still there; `child_close` it after.
+/// It does not watch for signals meanwhile: a wrapper that kills at once on
+/// a second Ctrl+C sends `SIGTERM` with `child_signal_tree` and waits out
+/// the grace period with `child_wait_event_until` instead.
+pub fn child_terminate(w : World, child : Child, grace_ms : Int) -> Result[ExitStatus, ioerr::IoError] {
+  let _ = w
+  terminate_impl(child.handle, grace_ms)
+}
+
+pub fn child_terminate_tree(w : World, child : Child) -> Result[Unit, ioerr::IoError] {
   let _ = w
   signal_tree_impl(child.handle, 0)
 }
 
-pub fn child_kill_tree(w : World, child : Child) -> Result[Unit, String] {
+pub fn child_kill_tree(w : World, child : Child) -> Result[Unit, ioerr::IoError] {
   let _ = w
   signal_tree_impl(child.handle, 1)
 }
@@ -973,19 +1801,19 @@ fn pty_spawn_impl(
   cols : Int,
   rows : Int,
   opts : SpawnOptions,
-) -> Result[PtyChild, String] {
+) -> Result[PtyChild, ioerr::IoError] {
   if argv.length() == 0 {
-    return Err("argv must not be empty")
+    return Err(invalid("argv must not be empty"))
   }
   if cols <= 0 || rows <= 0 {
-    return Err("pty cols and rows must be > 0")
+    return Err(invalid("pty cols and rows must be > 0"))
   }
-  match check_paths(opts) {
+  match check_args(argv, opts) {
     Some(e) => return Err(e)
     None => ()
   }
   if has_redirect(opts) {
-    return Err("pty_spawn attaches stdin/stdout/stderr to the PTY: Stdio redirection is not supported")
+    return Err(invalid("pty_spawn attaches stdin/stdout/stderr to the PTY: Stdio redirection is not supported"))
   }
   let set_keys = opts.env_set.keys()
   let set_vals : Array[String] = []
@@ -1003,7 +1831,7 @@ fn pty_spawn_impl(
   let set_k_ptr = alloc_cstr_array(set_keys)
   let set_v_ptr = alloc_cstr_array(set_vals)
   let unset_ptr = alloc_cstr_array(opts.env_unset)
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = new_err_buf()
   let clear_flag = if opts.clear_env { 1 } else { 0 }
   let h = c_proc_pty_spawn(
     argv_ptr,
@@ -1025,9 +1853,7 @@ fn pty_spawn_impl(
   free_if_nonnull(set_v_ptr)
   free_if_nonnull(unset_ptr)
   if ptr_is_null(h) {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(take_err(err_buf))
   }
   ptr_free(err_buf)
   let pid = c_proc_pid(h)
@@ -1041,7 +1867,7 @@ pub fn pty_spawn(
   cols : Int,
   rows : Int,
   opts : SpawnOptions,
-) -> Result[PtyChild, String] {
+) -> Result[PtyChild, ioerr::IoError] {
   let _ = w
   pty_spawn_impl(argv, cols, rows, opts)
 }
@@ -1050,7 +1876,7 @@ pub fn pty_pid(pty : PtyChild) -> Int {
   pty.pid
 }
 
-pub fn pty_read(w : World, pty : PtyChild, max_bytes : Int) -> Result[ReadChunk, String] {
+pub fn pty_read(w : World, pty : PtyChild, max_bytes : Int) -> Result[ReadChunk, ioerr::IoError] {
   let _ = w
   read_stream_impl(pty.handle, 0, max_bytes, -1)
 }
@@ -1060,61 +1886,60 @@ pub fn pty_read_timeout(
   pty : PtyChild,
   max_bytes : Int,
   timeout_ms : Int,
-) -> Result[ReadChunk, String] {
+) -> Result[ReadChunk, ioerr::IoError] {
   let _ = w
   read_stream_impl(pty.handle, 0, max_bytes, timeout_ms)
 }
 
-pub fn pty_write(w : World, pty : PtyChild, data : Bytes) -> Result[Int, String] {
+pub fn pty_write(w : World, pty : PtyChild, data : Bytes) -> Result[Int, ioerr::IoError] {
   let _ = w
   write_stream_impl(pty.handle, data)
 }
 
-pub fn pty_write_str(w : World, pty : PtyChild, data : String) -> Result[Int, String] {
+pub fn pty_write_str(w : World, pty : PtyChild, data : String) -> Result[Int, ioerr::IoError] {
   pty_write(w, pty, data.to_bytes())
 }
 
-fn pty_resize_impl(handle : Ptr, cols : Int, rows : Int) -> Result[Unit, String] {
+fn pty_resize_impl(handle : Ptr, cols : Int, rows : Int) -> Result[Unit, ioerr::IoError] {
   if cols <= 0 || rows <= 0 {
-    return Err("pty cols and rows must be > 0")
+    return Err(invalid("pty cols and rows must be > 0"))
   }
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = new_err_buf()
   let rc = c_proc_pty_resize(handle, cols, rows, err_buf, ERR_BUF_CAP)
   if rc == 0 {
     ptr_free(err_buf)
     Ok(())
   } else {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
+    let msg = take_err(err_buf)
     Err(msg)
   }
 }
 
-pub fn pty_resize(w : World, pty : PtyChild, cols : Int, rows : Int) -> Result[Unit, String] {
+pub fn pty_resize(w : World, pty : PtyChild, cols : Int, rows : Int) -> Result[Unit, ioerr::IoError] {
   let _ = w
   pty_resize_impl(pty.handle, cols, rows)
 }
 
-pub fn pty_try_wait(w : World, pty : PtyChild) -> Result[Option[ExitStatus], String] {
+pub fn pty_try_wait(w : World, pty : PtyChild) -> Result[Option[ExitStatus], ioerr::IoError] {
   let _ = w
   wait_impl(pty.handle, 0)
 }
 
-pub fn pty_wait(w : World, pty : PtyChild) -> Result[ExitStatus, String] {
+pub fn pty_wait(w : World, pty : PtyChild) -> Result[ExitStatus, ioerr::IoError] {
   let _ = w
   match wait_impl(pty.handle, 1) {
     Ok(Some(st)) => Ok(st)
-    Ok(None) => Err("blocking pty wait returned no exit status")
+    Ok(None) => Err(ioerr::new(ioerr::ErrorKind::Other, "blocking pty wait returned no exit status"))
     Err(e) => Err(e)
   }
 }
 
-pub fn pty_terminate_tree(w : World, pty : PtyChild) -> Result[Unit, String] {
+pub fn pty_terminate_tree(w : World, pty : PtyChild) -> Result[Unit, ioerr::IoError] {
   let _ = w
   signal_tree_impl(pty.handle, 0)
 }
 
-pub fn pty_kill_tree(w : World, pty : PtyChild) -> Result[Unit, String] {
+pub fn pty_kill_tree(w : World, pty : PtyChild) -> Result[Unit, ioerr::IoError] {
   let _ = w
   signal_tree_impl(pty.handle, 1)
 }

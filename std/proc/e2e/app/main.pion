@@ -3,12 +3,27 @@
 ///| `drive <tmp_dir>` re-runs this executable in child modes and checks each
 ///| round trip; the other modes are those children. Synchronization is by
 ///| pipes, exit statuses and handshake files, never by sleeping.
+import "ioerr"
 import "os"
 import "proc"
 
 extern "C" fn c_getpgid() -> Int = "pion_proc_test_getpgid"
 
 extern "C" fn c_close_fd(fd : Int) -> Int = "pion_proc_test_close_fd"
+
+extern "C" fn c_sig_disp(sig : Int) -> Int = "pion_proc_test_sig_disposition"
+
+extern "C" fn c_sig_ignore(sig : Int) -> Int = "pion_proc_test_sig_ignore"
+
+extern "C" fn c_sig_default(sig : Int) -> Int = "pion_proc_test_sig_default"
+
+extern "C" fn c_sig_mask() -> Int64 = "pion_proc_test_sig_mask"
+
+extern "C" fn c_sig_block(sig : Int) -> Int = "pion_proc_test_sig_block"
+
+extern "C" fn c_os_signal_handles(out : Ptr) -> Unit = "pion_os_signal_handles"
+
+extern "C" fn c_os_signal_self(sig : Int) -> Int = "pion_os_test_signal_self"
 
 extern "C" fn c_fail_setpgid(on : Int) -> Int = "pion_proc_test_fail_setpgid"
 
@@ -73,7 +88,7 @@ fn argv_self(w : World, args : Array[String]) -> Array[String] {
   argv
 }
 
-fn exited_ok(r : Result[proc::ExitStatus, String]) -> Bool {
+fn exited_ok(r : Result[proc::ExitStatus, ioerr::IoError]) -> Bool {
   match r {
     Ok(proc::ExitStatus::Exited(0)) => true
     _ => false
@@ -88,7 +103,7 @@ fn drain(w : World, c : proc::Child, err : Bool) -> String {
       Ok(proc::ReadChunk::Data(b)) => sb.write_string(b.to_string())
       Ok(proc::ReadChunk::Eof) => break
       Ok(proc::ReadChunk::Timeout) => ()
-      Err(e) => panic("read child: " + e)
+      Err(e) => panic("read child: " + e.message)
     }
   }
   sb.to_string().replace("\r", "")
@@ -98,7 +113,7 @@ fn finish(w : World, c : proc::Child) -> Int {
   let code = match proc::child_wait(w, c) {
     Ok(proc::ExitStatus::Exited(n)) => n
     Ok(proc::ExitStatus::Signaled(s)) => 1000 + s
-    Err(e) => panic("wait: " + e)
+    Err(e) => panic("wait: " + e.message)
   }
   proc::child_close(w, c)
   code
@@ -138,11 +153,11 @@ fn check_exec(w : World, tmp : String) -> Unit {
   check(fs_write(w, tmp + "/in-exec-cwd.marker", "1") is Ok(_), "write cwd marker")
   let c = match proc::child_spawn(w, argv_self(w, ["exec-src", tmp]), proc::spawn_options()) {
     Ok(c) => c
-    Err(e) => panic("spawn exec-src: " + e)
+    Err(e) => panic("spawn exec-src: " + e.message)
   }
   match proc::child_write_stdin_str(w, c, "piped-input ✓") {
     Ok(_) => ()
-    Err(e) => panic("write exec-src stdin: " + e)
+    Err(e) => panic("write exec-src stdin: " + e.message)
   }
   proc::child_close_stdin(w, c)
   let out = drain(w, c, false)
@@ -165,7 +180,7 @@ fn check_exec(w : World, tmp : String) -> Unit {
 fn check_detached(w : World, tmp : String) -> Unit {
   let c = match proc::child_spawn(w, argv_self(w, ["detach-parent", tmp]), proc::spawn_options()) {
     Ok(c) => c
-    Err(e) => panic("spawn detach-parent: " + e)
+    Err(e) => panic("spawn detach-parent: " + e.message)
   }
   proc::child_close_stdin(w, c)
   let out = drain(w, c, false)
@@ -182,10 +197,10 @@ fn check_detached(w : World, tmp : String) -> Unit {
   check(read_text(w, tmp + "/daemon.err") == "pre-existing\nDAEMON-ERR\n", "daemon stderr appended: " + read_text(w, tmp + "/daemon.err"))
   match proc::pid_terminate(w, dpid, 10000) {
     Ok(_) => ()
-    Err(e) => check(false, "pid_terminate(daemon): " + e)
+    Err(e) => check(false, "pid_terminate(daemon): " + e.message)
   }
   check(!proc::pid_alive(w, dpid), "daemon gone after pid_terminate")
-  check(proc::pid_wait_exit(w, dpid, 0) == Ok(true), "pid_wait_exit(daemon) after terminate")
+  check(proc::pid_wait_exit(w, dpid, 0) is Ok(true), "pid_wait_exit(daemon) after terminate")
 }
 
 // 3. Stdio redirection through exec_inherit: binary stdin from a file,
@@ -210,7 +225,7 @@ fn check_redirect(w : World, tmp : String) -> Unit {
   match proc::exec_inherit(w, argv_self(w, ["copy-stdin"]), opts) {
     Ok(proc::ExitStatus::Exited(n)) => check(n == 0, "copy-stdin exit " + n.to_string())
     Ok(proc::ExitStatus::Signaled(s)) => check(false, "copy-stdin signal " + s.to_string())
-    Err(e) => check(false, "exec_inherit redirect: " + e)
+    Err(e) => check(false, "exec_inherit redirect: " + e.message)
   }
   let expect_out = "OUT " + digest(data) + " 中文 ✓ no-newline"
   match fs_read_bytes(w, tmp + "/out.txt") {
@@ -276,7 +291,7 @@ fn check_spawn_groups(w : World) -> Unit {
   }
   let c = match proc::child_spawn(w, argv_self(w, ["groups", n]), proc::spawn_options()) {
     Ok(c) => c
-    Err(e) => panic("spawn groups: " + e)
+    Err(e) => panic("spawn groups: " + e.message)
   }
   proc::child_close_stdin(w, c)
   let out = drain(w, c, false)
@@ -312,11 +327,11 @@ fn check_spawn_group_failure(w : World) -> Unit {
   check(c_fail_setpgid(0) == 0, "restore setpgid")
   match piped {
     Ok(_) => check(false, "child_spawn with a failing setpgid returned Ok")
-    Err(e) => check(e.contains("spawn failed") && e.contains("not permitted"), "child_spawn setpgid error: " + e)
+    Err(e) => check(e.message.contains("spawn failed") && e.message.contains("not permitted"), "child_spawn setpgid error: " + e.message)
   }
   match inherit {
     Ok(_) => check(false, "child_spawn_inherit(new_process_group) with a failing setpgid returned Ok")
-    Err(e) => check(e.contains("spawn failed") && e.contains("not permitted"), "child_spawn_inherit setpgid error: " + e)
+    Err(e) => check(e.message.contains("spawn failed") && e.message.contains("not permitted"), "child_spawn_inherit setpgid error: " + e.message)
   }
   check(piped_pid > 0 && inherit_pid > 0 && piped_pid != inherit_pid, "failed children forked: " + piped_pid.to_string() + ", " + inherit_pid.to_string())
   check(proc::pid_signal(w, piped_pid, 0) is Err(_), "failed child_spawn child reaped (no zombie)")
@@ -329,7 +344,7 @@ fn check_spawn_group_failure(w : World) -> Unit {
       let o = drain(w, c, false)
       (o, finish(w, c))
     }
-    Err(e) => panic("spawn after the injection: " + e)
+    Err(e) => panic("spawn after the injection: " + e.message)
   }
   check(code == 0 && line_value(out, "PGID") == line_value(out, "PID"), "spawn after the injection: " + out)
 }
@@ -345,7 +360,7 @@ fn spawn_groups(w : World, n : Int) -> Unit {
   while i < n {
     let c = match proc::child_spawn(w, argv_self(w, ["pgid"]), proc::spawn_options()) {
       Ok(c) => c
-      Err(e) => panic("groups: spawn " + i.to_string() + ": " + e)
+      Err(e) => panic("groups: spawn " + i.to_string() + ": " + e.message)
     }
     proc::child_close_stdin(w, c)
     let out = drain(w, c, false)
@@ -356,13 +371,13 @@ fn spawn_groups(w : World, n : Int) -> Unit {
   // Tree signals reach the child's group and nothing of ours.
   let t = match proc::child_spawn(w, argv_self(w, ["copy-stdin"]), proc::spawn_options()) {
     Ok(c) => c
-    Err(e) => panic("groups: spawn terminate victim: " + e)
+    Err(e) => panic("groups: spawn terminate victim: " + e.message)
   }
   check(proc::child_terminate_tree(w, t) is Ok(_), "groups: child_terminate_tree")
   check(finish(w, t) == 1000 + proc::SIGTERM, "groups: terminate_tree ends the child by SIGTERM")
   let k = match proc::child_spawn(w, argv_self(w, ["copy-stdin"]), proc::spawn_options()) {
     Ok(c) => c
-    Err(e) => panic("groups: spawn kill victim: " + e)
+    Err(e) => panic("groups: spawn kill victim: " + e.message)
   }
   check(proc::child_kill_tree(w, k) is Ok(_), "groups: child_kill_tree")
   check(finish(w, k) == 1000 + proc::SIGKILL, "groups: kill_tree ends the child by SIGKILL")
@@ -374,16 +389,24 @@ fn spawn_groups(w : World, n : Int) -> Unit {
 fn check_pids(w : World) -> Unit {
   let c = match proc::child_spawn(w, argv_self(w, ["noisy"]), proc::spawn_options()) {
     Ok(c) => c
-    Err(e) => panic("spawn noisy: " + e)
+    Err(e) => panic("spawn noisy: " + e.message)
   }
   proc::child_close_stdin(w, c)
   let _ = drain(w, c, false)
   let dead = c.pid
   check(finish(w, c) == 0, "noisy exit")
   check(!proc::pid_alive(w, dead), "exited + reaped pid is not alive")
-  check(proc::pid_wait_exit(w, dead, 0) == Ok(true), "pid_wait_exit on an exited pid")
-  check(proc::pid_signal(w, dead, proc::SIGTERM) is Err(_), "signal to an exited pid fails")
-  check(proc::pid_terminate(w, dead, 10) is Ok(_), "pid_terminate on an exited pid is Ok")
+  check(proc::pid_wait_exit(w, dead, 0) is Ok(true), "pid_wait_exit on an exited pid")
+  // A reaped PID may already belong to another process on a shared machine:
+  // only signal 0 (an existence check, nothing is delivered) is sent to it.
+  if !os::is_windows() {
+    match proc::pid_signal(w, dead, 0) {
+      Ok(_) => () // reused meanwhile by someone else's process: nothing to assert
+      Err(e) => check(ioerr::is_not_found(e), "signal 0 to an exited pid: NotFound, got " + e.message)
+    }
+  }
+  // Beyond any pid_max: a PID nobody can hold.
+  check(proc::pid_terminate(w, 1073741820, 10) is Ok(_), "pid_terminate on a PID that does not exist is Ok")
   check(proc::pid_signal(w, 0, proc::SIGTERM) is Err(_), "pid 0 rejected")
   check(proc::pid_wait_exit(w, -3, 0) is Err(_), "negative pid rejected")
   // A process owned by the system: alive, but not ours to signal.
@@ -391,7 +414,7 @@ fn check_pids(w : World) -> Unit {
   check(proc::pid_alive(w, foreign), "foreign pid " + foreign.to_string() + " counts as alive")
   match proc::pid_wait_exit(w, foreign, 0) {
     Ok(gone) => check(!gone, "pid_wait_exit(foreign, 0) is Ok(false)")
-    Err(e) => check(false, "pid_wait_exit(foreign, 0) must not fail: " + e)
+    Err(e) => check(false, "pid_wait_exit(foreign, 0) must not fail: " + e.message)
   }
   if os::is_windows() {
     check(proc::pid_signal(w, foreign, proc::SIGTERM) is Err(_), "TerminateProcess(System) is refused")
@@ -399,7 +422,7 @@ fn check_pids(w : World) -> Unit {
     match proc::pid_signal(w, foreign, 0) {
       // Not root: no permission even to probe, so never send a real signal.
       Err(e) => {
-        check(e.contains("not permitted"), "EPERM message: " + e)
+        check(e.message.contains("not permitted"), "EPERM message: " + e.message)
         check(proc::pid_signal(w, foreign, proc::SIGTERM) is Err(_), "SIGTERM to init is refused")
       }
       Ok(_) => () // root: signal 0 is allowed and harmless
@@ -427,18 +450,18 @@ fn check_look_path(w : World, tmp : String) -> Unit {
     check(fs_write(w, bin + "/ntool.cmd", "@echo cmd-shim\r\n") is Ok(_), "write ntool.cmd")
     match proc::look_path(w, "ntool") {
       Ok(p) => check(ascii_lower(p).ends_with("\\ntool.cmd") && p.contains(":"), "look_path prefers PATHEXT: " + p)
-      Err(e) => check(false, "look_path ntool: " + e)
+      Err(e) => check(false, "look_path ntool: " + e.message)
     }
   } else {
     check(fs_write(w, bin + "/ptool", "#!/bin/sh\necho posix\n") is Ok(_), "write ptool")
     check(exited_ok(proc::exec_inherit(w, ["chmod", "755", bin + "/ptool"], proc::spawn_options())), "chmod ptool")
     match proc::look_path(w, "ptool") {
       Ok(p) => check(p == bin + "/ptool", "look_path bare name in PATH: " + p)
-      Err(e) => check(false, "look_path ptool: " + e)
+      Err(e) => check(false, "look_path ptool: " + e.message)
     }
     match proc::look_path(w, "data.txt") {
       Ok(p) => check(false, "a non-executable file in PATH is not found, got " + p)
-      Err(e) => check(e.contains("not found"), "look_path data.txt: " + e)
+      Err(e) => check(e.message.contains("not found"), "look_path data.txt: " + e.message)
     }
     // Relative name with a separator, resolved against the cwd.
     let here = match os::cwd(w) {
@@ -448,25 +471,25 @@ fn check_look_path(w : World, tmp : String) -> Unit {
     check(os::chdir(w, tmp) is Ok(_), "chdir tmp")
     match proc::look_path(w, "bin/ptool") {
       Ok(p) => check(p.starts_with("/") && p.ends_with("/bin/ptool"), "relative path made absolute: " + p)
-      Err(e) => check(false, "look_path bin/ptool: " + e)
+      Err(e) => check(false, "look_path bin/ptool: " + e.message)
     }
     check(os::chdir(w, here) is Ok(_), "chdir back")
   }
   match proc::look_path(w, bin + "/data.txt") {
     Ok(p) => check(false, "non-executable path must fail, got " + p)
-    Err(e) => check(e.contains("not executable"), "look_path data.txt path: " + e)
+    Err(e) => check(e.message.contains("not executable"), "look_path data.txt path: " + e.message)
   }
   match proc::look_path(w, bin) {
     Ok(p) => check(false, "directory must fail, got " + p)
-    Err(e) => check(e.length() > 0, "look_path dir error")
+    Err(e) => check(e.message.length() > 0, "look_path dir error")
   }
   match proc::look_path(w, bin + "/missing-tool") {
     Ok(p) => check(false, "missing path must fail, got " + p)
-    Err(e) => check(e.length() > 0, "look_path missing error")
+    Err(e) => check(e.message.length() > 0, "look_path missing error")
   }
   match proc::look_path(w, "pion-proc-e2e-missing-tool") {
     Ok(p) => check(false, "missing name must fail, got " + p)
-    Err(e) => check(e.contains("not found"), "look_path missing name: " + e)
+    Err(e) => check(e.message.contains("not found"), "look_path missing name: " + e.message)
   }
   check(os::env_set(w, "PATH", old_path) is Ok(_), "restore PATH")
 }
@@ -479,7 +502,7 @@ fn check_closed_std(w : World, tmp : String) -> Unit {
   }
   let c = match proc::child_spawn(w, argv_self(w, ["closed-std", tmp]), proc::spawn_options()) {
     Ok(c) => c
-    Err(e) => panic("spawn closed-std: " + e)
+    Err(e) => panic("spawn closed-std: " + e.message)
   }
   proc::child_close_stdin(w, c)
   let _ = drain(w, c, false)
@@ -489,8 +512,437 @@ fn check_closed_std(w : World, tmp : String) -> Unit {
   check(read_text(w, tmp + "/cs_report.txt") == "pipe-out=NOISY-STDOUT-MUST-NOT-LEAK\npipe-err=NOISY-STDERR-MUST-NOT-LEAK\n", "pipes with fd 0/1 closed: " + read_text(w, tmp + "/cs_report.txt"))
 }
 
+// 8. Signals in children (POSIX): caught handlers (std/os) are back at the
+// default, ignored signals stay ignored, the mask is the parent's (cleared
+// for spawn_detached) and the parent's mask is unchanged by the spawn.
+fn check_child_signals(w : World, tmp : String) -> Unit {
+  if os::is_windows() {
+    return
+  }
+  let r = must_out(w, argv_self(w, ["sigdisp-parent", tmp]), proc::output_options())
+  check(r.status.success() && r.stdout.to_string() == "sigdisp ok\n", "sigdisp-parent: " + r.stdout.to_string() + r.stderr.to_string())
+}
+
+fn disp_line(mask : Int64) -> String {
+  let usr1 = os::sigusr1()
+  "TERM=" + c_sig_disp(15).to_string() + " HUP=" + c_sig_disp(1).to_string() + " USR1=" + c_sig_disp(usr1).to_string() +
+  " INT=" + c_sig_disp(2).to_string() + " QUIT=" + c_sig_disp(3).to_string() + " PIPE=" + c_sig_disp(13).to_string() +
+  " MASK=" + mask.to_string()
+}
+
+fn sigdisp_parent(w : World, tmp : String) -> Int {
+  // Known starting dispositions, whatever this was started with (`nohup`,
+  // a background shell job): TERM and HUP default, INT and QUIT ignored.
+  check(c_sig_default(15) == 0 && c_sig_default(1) == 0, "TERM and HUP to the default")
+  check(c_sig_ignore(2) == 0 && c_sig_ignore(3) == 0, "ignore INT and QUIT")
+  check(os::install_terminate_handler(w) is Ok(_), "install_terminate_handler")
+  check(os::signal_notify(w, [os::sigusr1()]) is Ok(_), "signal_notify USR1")
+  check(c_sig_block(os::sigusr2()) == 0, "block USR2")
+  check(c_sig_disp(15) == 2 && c_sig_disp(1) == 2 && c_sig_disp(os::sigusr1()) == 2, "caught in the parent")
+  check(c_sig_disp(2) == 1 && c_sig_disp(3) == 1, "ignored in the parent (INT stays ignored)")
+  let before = c_sig_mask()
+  let r = must_out(w, argv_self(w, ["sigdisp-child"]), proc::output_options())
+  check(c_sig_mask() == before, "the parent's mask is unchanged by output")
+  let want = "TERM=0 HUP=0 USR1=0 INT=1 QUIT=1 PIPE=0 MASK=" + before.to_string() + "\n"
+  check(r.stdout.to_string() == want, "child dispositions: " + r.stdout.to_string() + " want " + want)
+  // The legacy entry points share the launch path.
+  let f = tmp + "/sigdisp-legacy.txt"
+  let lo = proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::File(f) }
+  check(exited_ok(proc::exec_inherit(w, argv_self(w, ["sigdisp-child"]), lo)), "exec_inherit sigdisp-child")
+  check(read_text(w, f) == want, "exec_inherit child dispositions: " + read_text(w, f))
+  check(c_sig_mask() == before, "mask unchanged by exec_inherit")
+  // spawn_detached starts with an empty mask.
+  let df = tmp + "/sigdisp-detached.txt"
+  let dpid = match proc::spawn_detached(w, argv_self(w, ["sigdisp-child"]), proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::File(df) }) {
+    Ok(p) => p
+    Err(e) => panic("spawn_detached: " + e.message)
+  }
+  check(proc::pid_wait_exit(w, dpid, 30000) is Ok(true), "detached child done")
+  check(read_text(w, df) == "TERM=0 HUP=0 USR1=0 INT=1 QUIT=1 PIPE=0 MASK=0\n", "detached child: " + read_text(w, df))
+  check(c_sig_mask() == before, "mask unchanged by spawn_detached")
+  io_println(w, "sigdisp ok")
+  0
+}
+
+fn must_out(w : World, argv : Array[String], oo : proc::OutputOptions) -> proc::Output {
+  match proc::output(w, argv, proc::spawn_options(), oo) {
+    Ok(r) => r
+    Err(e) => panic("output " + argv[argv.length() - 1] + ": " + e.message)
+  }
+}
+
+fn all_bytes(b : Bytes, v : Int) -> Bool {
+  let mut i = 0
+  while i < b.length() {
+    if b[i].to_int() != v {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn filled(n : Int, v : Int) -> Bytes {
+  let b = Bytes::new(n)
+  let mut i = 0
+  while i < n {
+    b[i] = v.to_byte()
+    i = i + 1
+  }
+  b
+}
+
+// 9. output: multi-MiB interleaved stdout + stderr, stdin written while the
+// output is read, the size limit, and a timeout that ends a whole tree.
+fn check_output(w : World, tmp : String) -> Unit {
+  let n = 2621440
+  let r = must_out(w, argv_self(w, ["blast", n.to_string()]), proc::output_options())
+  check(r.status.success(), "blast exit")
+  check(r.stdout.length() == n && all_bytes(r.stdout, 111), "blast stdout " + r.stdout.length().to_string())
+  check(r.stderr.length() == n && all_bytes(r.stderr, 101), "blast stderr " + r.stderr.length().to_string())
+  // The child fills its stdout pipe before it reads stdin: written and read
+  // in the same wait, or it would deadlock.
+  let input = filled(3145728, 105)
+  let fed = must_out(w, argv_self(w, ["blast-then-read", "3145728"]), proc::OutputOptions::{ ..proc::output_options(), stdin: proc::Stdio::Pipe, stdin_data: input })
+  check(fed.stdout.length() == 3145728 && all_bytes(fed.stdout, 111), "blast-then-read stdout")
+  check(fed.stderr.to_string().replace("\r", "") == "IN " + digest(input) + "\n", "stdin arrived whole: " + fed.stderr.to_string() + " want " + digest(input))
+  // A cat of our own (same behavior everywhere): stdin from the null device
+  // by default, or fed.
+  let empty = must_out(w, argv_self(w, ["cat"]), proc::output_options())
+  check(empty.status.success() && empty.stdout.length() == 0, "null stdin: EOF at once, exit 0")
+  let echo = must_out(w, argv_self(w, ["cat"]), proc::OutputOptions::{ ..proc::output_options(), stdin: proc::Stdio::Pipe, stdin_data: "fed ✓\n".to_bytes() })
+  check(echo.status.success() && echo.stdout.to_string() == "fed ✓\n", "fed stdin: " + echo.stdout.to_string())
+  // Over the limit: FileTooLarge, nothing left running.
+  match proc::output(w, argv_self(w, ["blast", "1048576"]), proc::spawn_options(), proc::OutputOptions::{ ..proc::output_options(), max_bytes: 4096 }) {
+    Ok(_) => check(false, "over max_bytes must fail")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::FileTooLarge) && e.message.contains("4096"), "FileTooLarge: " + e.message)
+  }
+  // Timeout with new_process_group: the child started a grandchild; the
+  // whole group is gone afterwards.
+  let grouped = proc::SpawnOptions::{ ..proc::spawn_options(), new_process_group: true }
+  let pids = tmp + "/tree.pids"
+  let t0 = clock_now_ms(w)
+  match proc::output(w, argv_self(w, ["tree", pids]), grouped, proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 2000 }) {
+    Ok(_) => check(false, "tree must time out")
+    Err(e) => {
+      check(ioerr::is_timed_out(e), "TimedOut: " + e.message)
+      check(e.message.contains("tree-ready"), "stderr tail: " + e.message)
+    }
+  }
+  check(clock_now_ms(w) - t0 < 20000L, "timed out in time")
+  let both = tree_pids(w, pids)
+  check(proc::pid_wait_exit(w, both.0, 10000) is Ok(true), "tree child is gone")
+  check(proc::pid_wait_exit(w, both.1, 10000) is Ok(true), "tree grandchild is gone")
+  // Over max_bytes with new_process_group: the same.
+  let pids2 = tmp + "/tree2.pids"
+  match proc::output(w, argv_self(w, ["tree", pids2, "blast"]), grouped, proc::OutputOptions::{ ..proc::output_options(), max_bytes: 1000 }) {
+    Ok(_) => check(false, "tree must overflow")
+    Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::FileTooLarge), "FileTooLarge: " + e.message)
+  }
+  let both2 = tree_pids(w, pids2)
+  check(proc::pid_wait_exit(w, both2.0, 10000) is Ok(true), "overflow: child is gone")
+  check(proc::pid_wait_exit(w, both2.1, 10000) is Ok(true), "overflow: grandchild is gone")
+  // Without a process group (POSIX): only the child is killed, the
+  // grandchild runs on (documented; Windows' Job Object always ends the tree).
+  let pids3 = tmp + "/tree3.pids"
+  let t1 = clock_now_ms(w)
+  match proc::output(w, argv_self(w, ["tree", pids3]), proc::spawn_options(), proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 1000 }) {
+    Ok(_) => check(false, "tree must time out")
+    Err(e) => check(ioerr::is_timed_out(e), "TimedOut: " + e.message)
+  }
+  check(clock_now_ms(w) - t1 < 20000L, "returned at once although the grandchild holds the pipes")
+  let both3 = tree_pids(w, pids3)
+  check(proc::pid_wait_exit(w, both3.0, 10000) is Ok(true), "no group: the child is gone")
+  if os::is_windows() {
+    check(proc::pid_wait_exit(w, both3.1, 10000) is Ok(true), "Windows: the Job Object ended the grandchild too")
+  } else {
+    check(proc::pid_alive(w, both3.1), "no group: the grandchild runs on")
+    check(proc::pid_terminate(w, both3.1, 1000) is Ok(_), "clean up the grandchild")
+  }
+}
+
+fn tree_pids(w : World, path : String) -> (Int, Int) {
+  let parts = read_text(w, path).split(" ")
+  check(parts.length() == 2, "tree pids: " + read_text(w, path))
+  let a = match parts[0].trim().to_int() {
+    Some(p) => p
+    None => panic("bad pid " + parts[0])
+  }
+  let b = match parts[1].trim().to_int() {
+    Some(p) => p
+    None => panic("bad pid " + parts[1])
+  }
+  (a, b)
+}
+
+fn tree(w : World, pids : String, blast : Bool) -> Int {
+  let gc = match proc::start(w, argv_self(w, ["sleep-forever"]), proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Null }) {
+    Ok(c) => c
+    Err(e) => panic("start grandchild: " + e.message)
+  }
+  check(fs_write(w, pids, os::pid(w).to_string() + " " + gc.pid.to_string()) is Ok(_), "write pids")
+  io_eprintln(w, "tree-ready")
+  if blast {
+    check(os::stdout_write(w, filled(4096, 111)) is Ok(_), "stdout_write")
+  }
+  let _ = proc::child_wait(w, gc)
+  0
+}
+
+fn run_status(w : World, args : Array[String]) -> (Int, String) {
+  let r = must_out(w, argv_self(w, args), proc::output_options())
+  (r.status.shell_code(), r.stderr.to_string().replace("\r", ""))
+}
+
+// 10. A CLI that "becomes" another program exits as a shell would: 127 for
+// a missing program, 126 for one that cannot run, else the program's own
+// status (128 + sig for a signal).
+fn check_shell_codes(w : World, tmp : String) -> Unit {
+  let missing = tmp + "/no-such-program"
+  let (c1, e1) = run_status(w, ["become", missing])
+  check(c1 == 127 && e1.contains("no-such-program"), "missing: " + c1.to_string() + " " + e1)
+  let (c2, _) = run_status(w, ["become", self_exe(w), "exit-with", "3"])
+  check(c2 == 3, "became the program: " + c2.to_string())
+  let (c3, _) = run_status(w, ["become", tmp])
+  check(c3 == 126, "directory: " + c3.to_string())
+  if !os::is_windows() {
+    let noexec = tmp + "/noexec.sh"
+    check(fs_write(w, noexec, "#!/bin/sh\nexit 0\n") is Ok(_), "write noexec")
+    let (c4, e4) = run_status(w, ["become", noexec])
+    check(c4 == 126 && e4.contains("noexec.sh"), "not executable: " + c4.to_string() + " " + e4)
+    let (c5, _) = run_status(w, ["run", self_exe(w), "kill-self"])
+    check(c5 == 143, "a child ended by SIGTERM: " + c5.to_string())
+  }
+}
+
+fn tail_args(args : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut i = 2
+  while i < args.length() {
+    out.push(args[i])
+    i = i + 1
+  }
+  out
+}
+
+fn handles() -> (Int64, Int64) {
+  let out = ptr_alloc(16L)
+  c_os_signal_handles(out)
+  let r = (ptr_read_i64(out, 0L), ptr_read_i64(out, 8L))
+  ptr_free(out)
+  r
+}
+
+fn repeat_count(w : World) -> Int {
+  match env_get(w, "PION_PROC_E2E_REPEAT") {
+    Some(v) => match v.to_int() {
+      Some(n) => if n > 0 { n } else { 1 }
+      None => 1
+    }
+    None => 1
+  }
+}
+
+fn sleeper_child(w : World) -> proc::Child {
+  match proc::start(w, argv_self(w, ["sleep-forever"]), proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Null }) {
+    Ok(c) => c
+    Err(e) => panic("start sleeper: " + e.message)
+  }
+}
+
+fn exit_child(w : World, code : Int) -> proc::Child {
+  match proc::start(w, argv_self(w, ["exit-with", code.to_string()]), proc::spawn_options()) {
+    Ok(c) => c
+    Err(e) => panic("start exit-with: " + e.message)
+  }
+}
+
+fn ev(w : World, c : proc::Child, timeout_ms : Int) -> proc::WaitEvent {
+  match proc::child_wait_event(w, c, timeout_ms) {
+    Ok(e) => e
+    Err(e) => panic("child_wait_event: " + e.message)
+  }
+}
+
+fn stop(w : World, c : proc::Child) -> Unit {
+  check(proc::child_terminate(w, c, 5000) is Ok(_), "child_terminate")
+  proc::child_close(w, c)
+}
+
+// 11. child_wait_event in a fresh process (std/os signal state is global):
+// the std/os handles before / after subscribing, each event first, a signal
+// racing an exit (never lost, never hung), then the sticky termination
+// signal. PION_PROC_E2E_REPEAT repeats the races (Windows CI stress).
+fn wait_events(w : World) -> Int {
+  let h0 = handles()
+  if os::is_windows() {
+    check(h0.0 == 0L && h0.1 == 0L, "no std/os handles before install / notify")
+  } else {
+    check(h0.0 == -1L && h0.1 == -1L, "no std/os handles before install / notify")
+  }
+  let sig = if os::is_windows() { os::SIGINT } else { os::sigusr1() }
+  check(os::signal_notify(w, [sig]) is Ok(_), "signal_notify")
+  let h1 = handles()
+  check(h1.1 != h0.1 && h1.0 == h0.0, "notify handle only")
+  let n = repeat_count(w)
+  let mut round = 0
+  while round < n {
+    // Exit first.
+    let a = exit_child(w, 4)
+    match ev(w, a, -1) {
+      proc::WaitEvent::Exited(st) => check(st.code() == Some(4), "exit 4")
+      _ => check(false, "expected Exited first")
+    }
+    proc::child_close(w, a)
+    // Signal first.
+    let b = sleeper_child(w)
+    check(c_os_signal_self(sig) == 0, "raise")
+    match ev(w, b, 30000) {
+      proc::WaitEvent::Signal(s) => check(s == sig, "signal " + s.to_string())
+      _ => check(false, "expected Signal first")
+    }
+    check(ev(w, b, 0) is proc::WaitEvent::Timeout, "taken once")
+    stop(w, b)
+    // A signal racing an exit: both are seen, in either order, nothing hangs.
+    let c = exit_child(w, 5)
+    check(c_os_signal_self(sig) == 0, "raise during exit")
+    let mut saw_sig = false
+    let mut exited = false
+    let mut calls = 0
+    while !exited && calls < 4 {
+      match ev(w, c, 30000) {
+        proc::WaitEvent::Exited(st) => {
+          check(st.code() == Some(5), "exit 5")
+          exited = true
+        }
+        proc::WaitEvent::Signal(s) => {
+          check(s == sig && !saw_sig, "the racing signal once")
+          saw_sig = true
+        }
+        proc::WaitEvent::Timeout => check(false, "no timeout in a race")
+      }
+      calls = calls + 1
+    }
+    check(exited, "exit seen")
+    if !saw_sig {
+      check(os::signal_wait(w, 30000) == sig, "the signal is still queued after the exit")
+    }
+    proc::child_close(w, c)
+    // Timeout.
+    let d = sleeper_child(w)
+    check(ev(w, d, 30) is proc::WaitEvent::Timeout, "timeout")
+    stop(w, d)
+    round = round + 1
+  }
+  // The termination signal (a state in std/os) is reported once per child.
+  check(os::signal_reset(w, [sig]) is Ok(_), "signal_reset")
+  check(os::install_terminate_handler(w) is Ok(_), "install_terminate_handler")
+  let h2 = handles()
+  check(h2.0 != h0.0 && h2.1 == h1.1, "termination handle after install, notify handle kept")
+  let t = sleeper_child(w)
+  check(c_os_signal_self(15) == 0, "raise SIGTERM (Windows: the handler as for Ctrl+Break)")
+  let term = if os::is_windows() { os::SIGINT } else { os::SIGTERM }
+  match ev(w, t, 30000) {
+    proc::WaitEvent::Signal(s) => check(s == term, "termination " + s.to_string())
+    _ => check(false, "expected the termination signal")
+  }
+  check(ev(w, t, 50) is proc::WaitEvent::Timeout, "reported once for this child: no spin")
+  let t2 = sleeper_child(w)
+  check(ev(w, t2, 30000) is proc::WaitEvent::Signal(_), "once for another child too")
+  check(ev(w, t2, 0) is proc::WaitEvent::Timeout, "and only once")
+  stop(w, t2)
+  stop(w, t)
+  // Subscribed both ways (install_terminate_handler + signal_notify of the
+  // same signal): one arrival, one Signal.
+  check(os::signal_notify(w, [term]) is Ok(_), "signal_notify the termination signal too")
+  let t3 = sleeper_child(w)
+  check(c_os_signal_self(15) == 0, "raise it once")
+  check(ev(w, t3, 30000) is proc::WaitEvent::Signal(_), "reported")
+  match ev(w, t3, 50) {
+    proc::WaitEvent::Timeout => ()
+    proc::WaitEvent::Signal(s) => check(false, "the same arrival reported twice: " + s.to_string())
+    proc::WaitEvent::Exited(_) => check(false, "sleeper exited")
+  }
+  check(os::signal_reset(w, [term]) is Ok(_), "signal_reset")
+  stop(w, t3)
+  forward_loop(w)
+  io_println(w, "wait events ok x" + n.to_string())
+  0
+}
+
+// The wrapper loop of SPEC §7 `std/proc` `child_wait_event`: a signal is
+// forwarded once, the child ignores it, the grace period runs out, SIGKILL;
+// a small, bounded number of calls (no busy loop).
+fn forward_loop(w : World) -> Unit {
+  let c = match proc::start(w, argv_self(w, ["ignore-term"]), proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::Pipe, new_process_group: true }) {
+    Ok(c) => c
+    Err(e) => panic("start ignore-term: " + e.message)
+  }
+  check(proc::child_read_stdout_timeout(w, c, 64, 30000) is Ok(proc::ReadChunk::Data(_)), "ignore-term ready")
+  let mut deadline = proc::deadline_after(w, 30000)
+  let mut calls = 0
+  let mut forwarded = 0
+  let mut killed = false
+  let mut status = proc::ExitStatus::Exited(-1)
+  let mut done = false
+  while !done {
+    calls = calls + 1
+    check(calls <= 6, "bounded calls, got " + calls.to_string())
+    let e = match proc::child_wait_event_until(w, c, deadline) {
+      Ok(e) => e
+      Err(e) => panic("child_wait_event_until: " + e.message)
+    }
+    match e {
+      proc::WaitEvent::Exited(st) => {
+        status = st
+        done = true
+      }
+      proc::WaitEvent::Signal(sig) => {
+        // Windows: TerminateJobObject; POSIX: the child ignores it.
+        let fwd = if os::is_windows() { proc::SIGTERM } else { sig }
+        check(proc::child_signal_tree(w, c, fwd) is Ok(_), "forward")
+        forwarded = forwarded + 1
+        deadline = proc::deadline_after(w, 300) // the grace period, still watching signals
+      }
+      proc::WaitEvent::Timeout => {
+        check(!killed, "one timeout")
+        check(proc::child_signal_tree(w, c, proc::SIGKILL) is Ok(_), "SIGKILL")
+        killed = true
+        deadline = proc::NO_DEADLINE
+      }
+    }
+  }
+  proc::child_close(w, c)
+  check(forwarded == 1, "forwarded once, got " + forwarded.to_string())
+  if os::is_windows() {
+    check(status.code() == Some(143), "Windows: the job ended with 143")
+  } else {
+    check(killed && status.signal() == Some(9), "ignored SIGTERM, then SIGKILL after the grace period")
+  }
+}
+
+// 12. Closed standard fds with start / output (pipes must not land on 0..2).
+fn closed_std_v2(w : World, tmp : String) -> Unit {
+  let r = must_out(w, argv_self(w, ["noisy"]), proc::output_options())
+  check(r.stdout.to_string().replace("\r", "") == "NOISY-STDOUT-MUST-NOT-LEAK\n", "output stdout with fd 0/1 closed")
+  check(r.stderr.to_string().replace("\r", "") == "NOISY-STDERR-MUST-NOT-LEAK\n", "output stderr with fd 0/1 closed")
+  let f = tmp + "/cs_v2.txt"
+  let c = match proc::start(w, argv_self(w, ["noisy"]), proc::SpawnOptions::{ ..proc::spawn_options(), stdout: proc::Stdio::File(f), stderr: proc::Stdio::Pipe }) {
+    Ok(c) => c
+    Err(e) => panic("start: " + e.message)
+  }
+  check(drain(w, c, true) == "NOISY-STDERR-MUST-NOT-LEAK\n", "start stderr pipe with fd 0/1 closed")
+  check(finish(w, c) == 0, "start exit")
+  check(read_text(w, f) == "NOISY-STDOUT-MUST-NOT-LEAK\n", "start stdout file with fd 0/1 closed")
+}
+
 fn drive(w : World, tmp : String) -> Unit {
   check_closed_std(w, tmp)
+  check_child_signals(w, tmp)
+  check_output(w, tmp)
+  check_shell_codes(w, tmp)
+  let we = must_out(w, argv_self(w, ["wait-events"]), proc::output_options())
+  check(we.status.success() && we.stdout.to_string().starts_with("wait events ok"), "wait-events: " + we.stdout.to_string() + we.stderr.to_string())
   check_exec(w, tmp)
   check_detached(w, tmp)
   check_redirect(w, tmp)
@@ -516,7 +968,7 @@ pub fn main(w : World) -> Int {
     opts.env_set.set("PION_PROC_EXEC", "exec ✓")
     match proc::exec_replace(w, argv_self(w, ["exec-target", args[2]]), opts) {
       Ok(_) => io_eprintln(w, "exec returned Ok")
-      Err(e) => io_eprintln(w, "exec failed: " + e)
+      Err(e) => io_eprintln(w, "exec failed: " + e.message)
     }
     return 1
   }
@@ -550,7 +1002,7 @@ pub fn main(w : World) -> Int {
     }
     match proc::spawn_detached(w, argv_self(w, ["daemon", tmp, os::pid(w).to_string()]), opts) {
       Ok(pid) => io_println(w, "DPID=" + pid.to_string())
-      Err(e) => panic("spawn_detached: " + e)
+      Err(e) => panic("spawn_detached: " + e.message)
     }
     return 0
   }
@@ -604,14 +1056,115 @@ pub fn main(w : World) -> Int {
     }
     let c = match proc::child_spawn(w, argv_self(w, ["noisy"]), proc::spawn_options()) {
       Ok(c) => c
-      Err(e) => panic("closed-std child_spawn: " + e)
+      Err(e) => panic("closed-std child_spawn: " + e.message)
     }
     proc::child_close_stdin(w, c)
     let out = drain(w, c, false)
     let err = drain(w, c, true)
     let _ = finish(w, c)
+    closed_std_v2(w, tmp)
     check(fs_write(w, tmp + "/cs_report.txt", "pipe-out=" + out + "pipe-err=" + err) is Ok(_), "write cs_report")
     return 0
+  }
+  if mode == "sigdisp-parent" {
+    return sigdisp_parent(w, args[2])
+  }
+  if mode == "sigdisp-child" {
+    io_println(w, disp_line(c_sig_mask()))
+    return 0
+  }
+  if mode == "blast" {
+    let n = match args[2].to_int() {
+      Some(v) => v
+      None => panic("blast n")
+    }
+    let o = filled(4096, 111)
+    let e = filled(4096, 101)
+    let mut done = 0
+    while done < n {
+      let k = if n - done < 4096 { n - done } else { 4096 }
+      check(os::stdout_write(w, o.view(0, k).to_bytes()) is Ok(_), "stdout_write")
+      check(os::stderr_write(w, e.view(0, k).to_bytes()) is Ok(_), "stderr_write")
+      done = done + k
+    }
+    return 0
+  }
+  if mode == "cat" {
+    let input = match os::stdin_read_all_bytes(w) {
+      Ok(b) => b
+      Err(e) => panic("stdin: " + e.message)
+    }
+    check(os::stdout_write(w, input) is Ok(_), "stdout_write")
+    return 0
+  }
+  if mode == "blast-then-read" {
+    let n = match args[2].to_int() {
+      Some(v) => v
+      None => panic("blast-then-read n")
+    }
+    check(os::stdout_write(w, filled(n, 111)) is Ok(_), "stdout_write")
+    let input = match os::stdin_read_all_bytes(w) {
+      Ok(b) => b
+      Err(e) => panic("stdin: " + e.message)
+    }
+    io_eprintln(w, "IN " + digest(input))
+    return 0
+  }
+  if mode == "tree" {
+    return tree(w, args[2], args.length() > 3 && args[3] == "blast")
+  }
+  if mode == "sleep-forever" {
+    let mut idle = 0
+    while idle < 120 {
+      sleep_ms(w, 1000)
+      idle = idle + 1
+    }
+    return 3
+  }
+  if mode == "exit-with" {
+    return match args[2].to_int() {
+      Some(v) => v
+      None => 2
+    }
+  }
+  if mode == "kill-self" {
+    let _ = proc::pid_signal(w, os::pid(w), proc::SIGTERM)
+    sleep_ms(w, 30000)
+    return 1
+  }
+  if mode == "become" {
+    // A CLI that hands over to another program (`exec`).
+    match proc::exec_replace(w, tail_args(args), proc::spawn_options()) {
+      Ok(_) => return 0
+      Err(e) => {
+        io_eprintln(w, "become: " + e.message)
+        return proc::exit_code_for_spawn_error(e)
+      }
+    }
+  }
+  if mode == "run" {
+    // A CLI that runs another program and ends as it did.
+    match proc::output(w, tail_args(args), proc::spawn_options(), proc::OutputOptions::{ ..proc::output_options(), capture_stdout: false, capture_stderr: false }) {
+      Ok(r) => return r.status.shell_code()
+      Err(e) => {
+        io_eprintln(w, "run: " + e.message)
+        return proc::exit_code_for_spawn_error(e)
+      }
+    }
+  }
+  if mode == "ignore-term" {
+    // Records SIGTERM (std/os) instead of dying from it.
+    check(os::install_terminate_handler(w) is Ok(_), "install")
+    io_println(w, "ready")
+    let mut idle = 0
+    while idle < 60 {
+      sleep_ms(w, 500)
+      idle = idle + 1
+    }
+    return 3
+  }
+  if mode == "wait-events" {
+    return wait_events(w)
   }
   if mode == "groups" {
     let n = match args[2].to_int() {

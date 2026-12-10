@@ -416,6 +416,20 @@ int32_t pion_os_terminated_signal(void) {
     return (int32_t)InterlockedCompareExchange(&g_term_sig, 0, 0);
 }
 
+/* The termination event (manual-reset, set once a console event was
+ * recorded) and the signal_notify event (manual-reset, set while signals are
+ * queued), each 0 until install_terminate_handler / signal_notify created it
+ * and stable from then on. Not part of the Pion API: std/proc's
+ * child_wait_event (std/proc/csrc/proc_win.c) waits on them next to a
+ * child, so a change here must keep that use working (pinned by
+ * std/os/os_test.pion). */
+void pion_os_signal_handles(int64_t out[2]) {
+    out[0] = (int64_t)(intptr_t)g_term_ev;
+    AcquireSRWLockShared(&g_sig_lock);
+    out[1] = (int64_t)(intptr_t)g_notify_ev;
+    ReleaseSRWLockShared(&g_sig_lock);
+}
+
 int32_t pion_os_wait_terminated(int32_t timeout_ms) {
     int32_t s = pion_os_terminated_signal();
     if (s != 0) return s;
@@ -474,6 +488,13 @@ int32_t pion_os_signal_reset(int32_t sig, char *err_buf, int32_t err_cap) {
     queue_drop(sig);
     ReleaseSRWLockExclusive(&g_sig_lock);
     return 0;
+}
+
+/* See the POSIX file (std/proc's child_wait_event uses it). */
+void pion_os_signal_take(int32_t sig) {
+    AcquireSRWLockExclusive(&g_sig_lock);
+    queue_drop(sig);
+    ReleaseSRWLockExclusive(&g_sig_lock);
 }
 
 int32_t pion_os_signal_wait(int32_t timeout_ms) {

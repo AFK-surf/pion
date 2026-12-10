@@ -1,6 +1,7 @@
 ///| End-to-end tests of the `cmdtest_demo` CLI through `std/cmdtest`: the
 ///| executable comes from `[test] build_bin = true` (`PION_TEST_BIN`).
 import "cmdtest"
+import "os"
 import "proc"
 
 test "--help prints usage and exits 0" (w : World) {
@@ -8,7 +9,7 @@ test "--help prints usage and exits 0" (w : World) {
   .arg("--help")
   .output(w)
   .assert_success()
-  .assert_stdout_eq("usage: cmdtest_demo <command> [args...]\ncommands: echo, env, cwd, cat, fail, spin, flood, time, blocks, noread, tree\n")
+  .assert_stdout_eq("usage: cmdtest_demo <command> [args...]\ncommands: echo, env, cwd, cat, fail, spin, flood, time, blocks, noread, tree, serve\n")
   .assert_stderr_eq("")
 }
 
@@ -50,7 +51,7 @@ test "cwd is set for the child only" (w : World) {
   debug_assert(o.stdout_text() == real + "\n" || o.stdout_text() == d.path + "\n", o.stdout_text())
   match cmdtest::bin(w).arg("cwd").current_dir(d.path + "/missing").run(w) {
     Ok(o2) => debug_assert(o2.code != 0, "a missing cwd ran the program: " + o2.stdout_text())
-    Err(e) => debug_assert(e.contains("cannot start"), e)
+    Err(e) => debug_assert(e.message.contains("cannot start"), e.message)
   }
   d.close(w)
   d.close(w)
@@ -152,7 +153,7 @@ test "the deadline kills the whole process tree" (w : World) {
 test "a missing program is an Err, not a hang" (w : World) {
   match cmdtest::cmd("/nonexistent/cmdtest-no-such-program").run(w) {
     Ok(o) => debug_assert(o.code != 0, "spawn of a missing program reported success")
-    Err(e) => debug_assert(e.contains("cannot start"), e)
+    Err(e) => debug_assert(e.message.contains("cannot start"), e.message)
   }
 }
 
@@ -263,4 +264,60 @@ test "redactions apply in order, empty literal is a no-op" {
 
 test "normalize_newlines" {
   debug_assert(cmdtest::normalize_newlines("a\r\nb\r\n\r") == "a\nb\n\r")
+}
+
+test "a background command: ready line, signal, wait" (w : World) {
+  let r = cmdtest::bin(w).arg("serve").timeout_ms(30000).background(w)
+  debug_assert(r.pid > 0, "pid")
+  let ready = r.wait_for_line(w, "ready")
+  debug_assert(ready == "ready pid=" + r.pid.to_string(), ready)
+  r.signal(w, proc::SIGTERM)
+  let o = r.wait(w)
+  if os::is_windows() {
+    // No signals: SIGTERM ends the process group's Job (128 + 15).
+    o.assert_code(143)
+  } else {
+    o.assert_success().assert_stdout_eq("booting\nready pid=" + r.pid.to_string() + "\nbye 15\n")
+  }
+}
+
+test "eight background commands at once, each with its own environment" (w : World) {
+  let rs : Array[cmdtest::Running] = []
+  let mut i = 0
+  while i < 8 {
+    rs.push(cmdtest::bin(w).arg("serve").env("CMDTEST_N", i.to_string()).timeout_ms(30000).background(w))
+    i = i + 1
+  }
+  for r in rs {
+    let _ = r.wait_for_line(w, "ready")
+  }
+  for r in rs {
+    r.signal(w, proc::SIGTERM)
+  }
+  for r in rs {
+    let o = r.wait(w)
+    debug_assert(o.stdout_text().starts_with("booting\nready"), o.stdout_text())
+  }
+}
+
+test "wait_until a file a background command writes" (w : World) {
+  let dir = cmdtest::temp_dir(w, "bg")
+  let flag = dir.join("up.flag")
+  let r = cmdtest::bin(w).args(["serve", flag]).timeout_ms(30000).background(w)
+  debug_assert(cmdtest::wait_until(w, 20000, fn() -> Bool { fs_exists(w, flag) }), "flag file never appeared")
+  r.signal(w, proc::SIGTERM)
+  let _ = r.wait(w)
+  dir.close(w)
+}
+
+test "read_line reports the end of stdout, and the deadline kills a silent command" (w : World) {
+  let r = cmdtest::bin(w).args(["echo", "one", "two"]).background(w)
+  debug_assert(r.read_line(w) == Some("one"), "line 1")
+  debug_assert(r.read_line(w) == Some("two"), "line 2")
+  debug_assert(r.read_line(w) is None, "end of stdout")
+  r.wait(w).assert_success().assert_stdout_eq("one\ntwo\n")
+  let s = cmdtest::bin(w).arg("serve").timeout_ms(500).background(w)
+  let _ = s.wait_for_line(w, "ready")
+  let o = s.wait(w)
+  debug_assert(o.timed_out, "the deadline ended it")
 }

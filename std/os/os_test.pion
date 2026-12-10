@@ -9,6 +9,10 @@ import "ioerr"
 
 extern "C" fn c_os_test_signal_self(sig : Int) -> Int = "pion_os_test_signal_self"
 
+extern "C" fn c_os_signal_handles(out : Ptr) -> Unit = "pion_os_signal_handles"
+
+extern "C" fn c_os_signal_take(sig : Int) -> Unit = "pion_os_signal_take"
+
 extern "C" fn c_os_test_stdout_closed_pipe(on : Int) -> Int = "pion_os_test_stdout_closed_pipe"
 
 extern "C" fn c_os_test_stdin_bytes(data : Ptr, len : Int) -> Int = "pion_os_test_stdin_bytes"
@@ -623,4 +627,47 @@ test "parse_environ: first occurrence wins, empty names skipped, Windows names f
   debug_assert(pairs_str(parse_environ("".to_bytes(), false)) == "", "empty block")
   debug_assert(pairs_str(parse_environ("K=v".to_bytes(), false)) == "[K|v]", "no trailing NUL")
   debug_assert(pairs_str(parse_environ("=\u{0}==\u{0}noeq\u{0}".to_bytes(), false)) == "", "nothing named")
+}
+
+/// The termination and signal_notify handles `std/proc`'s `child_wait_event`
+/// waits on (`pion_os_signal_handles`, not part of the Pion API).
+fn signal_handles() -> (Int64, Int64) {
+  let out = ptr_alloc(16L)
+  c_os_signal_handles(out)
+  let r = (ptr_read_i64(out, 0L), ptr_read_i64(out, 8L))
+  ptr_free(out)
+  r
+}
+
+fn handle_valid(h : Int64) -> Bool {
+  if is_windows() { h != 0L } else { h >= 0L }
+}
+
+test "std/proc's wait handles are stable; signal_take drops a queued arrival" {
+  // The contract with std/proc (csrc/proc_*.c child_wait_event): once
+  // install_terminate_handler / signal_notify ran, the handles are valid and
+  // never change. (Before them they are -1 / 0: pinned by the std/proc e2e
+  // in a fresh process, since tests here share one process.)
+  expect_ok(install_terminate_impl(), "install")
+  let sub = if is_windows() { SIGINT } else { sigusr1() }
+  expect_ok(signal_notify_impl([sub]), "notify")
+  let a = signal_handles()
+  let b = signal_handles()
+  debug_assert(handle_valid(a.0) && handle_valid(a.1), "valid handles after install + notify")
+  debug_assert(a.0 == b.0 && a.1 == b.1, "stable across calls")
+  expect_ok(install_terminate_impl(), "install again")
+  expect_ok(signal_notify_impl([sub]), "notify again")
+  let c = signal_handles()
+  debug_assert(c.0 == a.0 && c.1 == a.1, "stable across install / notify again")
+  // Drain anything earlier tests left queued.
+  while c_os_signal_wait(0) > 0 {}
+  // pion_os_signal_take (std/proc's child_wait_event): drops a queued
+  // arrival, keeps the subscription.
+  debug_assert(c_os_test_signal_self(sub) == 0, "raise for take")
+  c_os_signal_take(sub)
+  debug_assert(c_os_signal_wait(0) == 0, "taken arrival is gone")
+  c_os_signal_take(sub)
+  debug_assert(c_os_test_signal_self(sub) == 0, "raise after take")
+  debug_assert(c_os_signal_wait(-1) == sub, "still subscribed: a new arrival is delivered")
+  expect_ok(signal_reset_impl([sub]), "reset")
 }

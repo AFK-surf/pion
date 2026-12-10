@@ -409,6 +409,16 @@ static void sleep_ms_eintr(int32_t ms) {
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 }
 
+/* The read ends of the termination and the signal_notify self-pipes (-1
+ * until install_terminate_handler / signal_notify created them; stable from
+ * then on). Not part of the Pion API: std/proc's child_wait_event
+ * (std/proc/csrc/proc_*.c) waits on them next to a child, so a change here
+ * must keep that use working (pinned by std/os/os_test.pion). */
+void pion_os_signal_handles(int64_t out[2]) {
+    out[0] = (int64_t)__atomic_load_n(&g_term_pipe[0], __ATOMIC_ACQUIRE);
+    out[1] = (int64_t)__atomic_load_n(&g_notify_pipe[0], __ATOMIC_ACQUIRE);
+}
+
 /* poll()s `fd` for input until `deadline` (timeout_ms < 0: forever, 0: once).
  * 1 = readable, 0 = timed out. */
 static int wait_readable(int fd, int32_t timeout_ms, int64_t deadline) {
@@ -504,6 +514,22 @@ int32_t pion_os_signal_reset(int32_t sig, char *err_buf, int32_t err_cap) {
     if (!g_sig_term[sig]) unhook_signal(sig);
     pthread_mutex_unlock(&g_term_mu);
     return 0;
+}
+
+/* Drops a queued, not yet taken arrival of `sig` from the signal_notify
+ * queue (its packet turns stale, as signal_reset does) while the
+ * subscription stays. Not part of the Pion API: std/proc's
+ * child_wait_event (std/proc/proc.pion) calls it when it reports `sig` as
+ * the termination signal, so one arrival is never reported twice. */
+void pion_os_signal_take(int32_t sig) {
+    if (sig <= 0 || sig >= OS_NSIG) return;
+    pthread_mutex_lock(&g_term_mu);
+    if (__atomic_load_n(&g_sig_pending[sig], __ATOMIC_SEQ_CST) != 0) {
+        int gen = (__atomic_load_n(&g_sig_gen[sig], __ATOMIC_RELAXED) + 1) & 0x3FFFFFFF;
+        __atomic_store_n(&g_sig_gen[sig], gen, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_sig_pending[sig], 0, __ATOMIC_SEQ_CST);
+    }
+    pthread_mutex_unlock(&g_term_mu);
 }
 
 /* Next subscribed signal in arrival order, or 0 on timeout. */

@@ -193,6 +193,12 @@ static inline int32_t pion_ioerr_kind_from_errno(int e) {
 #ifdef ENOMEM
     if (e == ENOMEM) return PION_IOERR_OUT_OF_MEMORY;
 #endif
+#ifdef ENOEXEC
+    if (e == ENOEXEC) return PION_IOERR_INVALID_DATA; /* not an executable format */
+#endif
+#ifdef ESRCH
+    if (e == ESRCH) return PION_IOERR_NOT_FOUND; /* no such process */
+#endif
     return PION_IOERR_OTHER;
 }
 
@@ -296,6 +302,11 @@ static inline int32_t pion_ioerr_kind_from_win32(uint32_t e) {
         return PION_IOERR_HOST_NOT_FOUND;
     case 11002: /* WSATRY_AGAIN (= EAI_AGAIN) */
         return PION_IOERR_HOST_LOOKUP_TEMPORARY;
+    case 11:    /* ERROR_BAD_FORMAT */
+    case 191:   /* ERROR_INVALID_EXE_SIGNATURE */
+    case 193:   /* ERROR_BAD_EXE_FORMAT (not a valid Win32 application) */
+    case 216:   /* ERROR_EXE_MACHINE_TYPE_MISMATCH */
+        return PION_IOERR_INVALID_DATA;
     case 8:     /* ERROR_NOT_ENOUGH_MEMORY */
     case 14:    /* ERROR_OUTOFMEMORY */
         return PION_IOERR_OUT_OF_MEMORY;

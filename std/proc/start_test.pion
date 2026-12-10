@@ -1,0 +1,662 @@
+///| std/proc second-generation tests (POSIX + Windows): the launch-error kind
+///| matrix over every entry point (`start`, `output`, `exec_replace`,
+///| `spawn_detached`, `look_path`), argv / environment validation on every
+///| entry point (old ones included), `ExitStatus` helpers, per-stream `Stdio`,
+///| `output`, `child_wait_timeout`, `child_wait_event`, `child_signal_tree` /
+///| `child_terminate`, `pid_exe` and `pid_start_time`. Failures are asserted
+///| by `ioerr::ErrorKind`. `test` blocks have no `World`, so they drive the
+///| `*_impl` layer; fixtures come from `csrc/proc_test_*.c`. Cross-process
+///| cases (multi-MiB output, process trees, signal dispositions, the shell's
+///| 127 / 126, timing stress) run in `std/proc/e2e/run_e2e.sh`.
+
+import "ioerr"
+
+extern "C" fn c_t_mkdtemp(tag : Ptr) -> Ptr = "pion_proc_test_mkdtemp"
+
+extern "C" fn c_t_write(path : Ptr, data : Ptr, len : Int, mode : Int) -> Int = "pion_proc_test_write"
+
+extern "C" fn c_t_mkdir(path : Ptr) -> Int = "pion_proc_test_mkdir"
+
+extern "C" fn c_t_remove(path : Ptr) -> Int = "pion_proc_test_remove"
+
+extern "C" fn c_t_exists(path : Ptr) -> Int = "pion_proc_test_exists"
+
+extern "C" fn c_t_setenv(key : Ptr, value : Ptr, unset : Int) -> Int = "pion_proc_test_setenv"
+
+extern "C" fn c_t_getenv(key : Ptr) -> Ptr = "pion_proc_test_getenv"
+
+extern "C" fn c_t_note(line : Ptr) -> Int = "pion_proc_test_note"
+
+extern "C" fn c_t_sigmask() -> Int64 = "pion_proc_test_sigmask"
+
+extern "C" fn c_t_block(sig : Int, block : Int) -> Int = "pion_proc_test_block"
+
+extern "C" fn c_t_getpid() -> Int = "pion_proc_test_getpid"
+
+extern "C" fn c_t_os_signal_notify(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_notify"
+
+extern "C" fn c_t_os_signal_reset(sig : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_signal_reset"
+
+extern "C" fn c_t_os_signal_self(sig : Int) -> Int = "pion_os_test_signal_self"
+
+fn win() -> Bool {
+  c_proc_is_windows() != 0
+}
+
+fn check(cond : Bool, what : String) -> Unit {
+  debug_assert(cond, what)
+}
+
+fn note(line : String) -> Unit {
+  let _ = c_t_note(line.as_cstr())
+}
+
+fn must[T](r : Result[T, ioerr::IoError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + " failed: " + e.message)
+  }
+}
+
+/// `r` must fail with kind `k`; returns the error.
+fn must_kind[T](r : Result[T, ioerr::IoError], k : ioerr::ErrorKind, what : String) -> ioerr::IoError {
+  match r {
+    Ok(_) => panic(what + " must fail with " + ioerr::kind_name(k))
+    Err(e) => {
+      check(e.message.length() > 0, what + ": error text")
+      check(
+        ioerr::is_kind(e, k),
+        what + ": kind " + ioerr::kind_name(e.kind) + ", want " + ioerr::kind_name(k) + " (" + e.message + ")",
+      )
+      e
+    }
+  }
+}
+
+fn sep() -> String {
+  if win() { "\\" } else { "/" }
+}
+
+fn tmp_dir(tag : String) -> String {
+  let p = c_t_mkdtemp(tag.as_cstr())
+  check(!ptr_is_null(p), "mkdtemp " + tag)
+  let s = cstr_to_str(p)
+  ptr_free(p)
+  s
+}
+
+fn write_file(path : String, data : Bytes, mode : Int) -> Unit {
+  check(c_t_write(path.as_cstr(), bytes_data_ptr(data), data.length(), mode) == 0, "write " + path)
+}
+
+fn exists(path : String) -> Bool {
+  c_t_exists(path.as_cstr()) == 1
+}
+
+fn remove(path : String) -> Unit {
+  let _ = c_t_remove(path.as_cstr())
+}
+
+fn get_env(key : String) -> Option[String] {
+  let p = c_t_getenv(key.as_cstr())
+  if ptr_is_null(p) {
+    return None
+  }
+  let s = cstr_to_str(p)
+  ptr_free(p)
+  Some(s)
+}
+
+/// Sets (`Some`) or unsets (`None`) a variable of this process.
+fn set_env(key : String, value : Option[String]) -> Unit {
+  match value {
+    Some(v) => check(c_t_setenv(key.as_cstr(), v.as_cstr(), 0) == 0, "setenv " + key)
+    None => check(c_t_setenv(key.as_cstr(), "".as_cstr(), 1) == 0, "unsetenv " + key)
+  }
+}
+
+fn opts_with_env(key : String, value : String) -> SpawnOptions {
+  let o = spawn_options()
+  o.env_set.set(key, value)
+  o
+}
+
+fn quiet() -> SpawnOptions {
+  SpawnOptions::{ ..spawn_options(), stdin: Stdio::Null, stdout: Stdio::Null, stderr: Stdio::Null }
+}
+
+/// `a` then `b`, in the platform shell (`&` runs in sequence in cmd.exe but
+/// in the background in sh).
+fn then(a : String, b : String) -> String {
+  a + (if win() { " & " } else { "; " }) + b
+}
+
+fn sh(script : String) -> Array[String] {
+  if win() { ["cmd.exe", "/d", "/c", script] } else { ["/bin/sh", "-c", script] }
+}
+
+fn sleeper() -> Array[String] {
+  if win() { ["cmd.exe", "/d", "/c", "ping -n 30 127.0.0.1 >NUL"] } else { ["/bin/sh", "-c", "exec sleep 30"] }
+}
+
+/// Runs every launching entry point on `argv` + `opts`, each of which must
+/// fail with `k` (`look`: the name for `look_path`, "" to skip it).
+fn expect_launch_kind(argv : Array[String], opts : SpawnOptions, k : ioerr::ErrorKind, look : String, row : String) -> Unit {
+  let _ = must_kind(start_impl(argv, opts), k, row + " / start")
+  let _ = must_kind(output_impl(argv, opts, output_options()), k, row + " / output")
+  let _ = must_kind(exec_replace_impl(argv, opts), k, row + " / exec_replace")
+  if row != "launched" {
+    let _ = must_kind(spawn_detached_impl(argv, opts), k, row + " / spawn_detached")
+  }
+  if look != "" {
+    let _ = must_kind(look_path_impl(look), k, row + " / look_path")
+  }
+}
+
+// ---- the launch-error kind matrix --------------------------------------------
+// Rows: a missing program, a file without an execute bit, a directory, a
+// file that is not an executable format, a missing #! interpreter, a missing
+// cwd, a cwd that is a file, an empty argv / argument with NUL, an empty PATH
+// and a PATH of missing directories; columns: start, output, exec_replace,
+// spawn_detached, look_path. SPEC §7 `std/proc` carries the same table.
+
+test "matrix: launch error kinds for every entry point" {
+  let root = tmp_dir("matrix")
+  let s = sep()
+  let missing = root + s + (if win() { "missing.exe" } else { "missing" })
+  let noexec = root + s + (if win() { "data.txt" } else { "noexec" })
+  let adir = root + s + "adir"
+  let corrupt = root + s + (if win() { "corrupt.exe" } else { "corrupt" })
+  let badinterp = root + s + "badinterp"
+  write_file(noexec, "#!/bin/sh\nexit 0\n".to_bytes(), 420)
+  check(c_t_mkdir(adir.as_cstr()) == 0, "mkdir adir")
+  write_file(corrupt, "\u{1}\u{2}this is not a program\n".to_bytes(), 493)
+  let o = spawn_options()
+  let nf = ioerr::ErrorKind::NotFound
+  expect_launch_kind([missing], o, nf, missing, "missing program")
+  expect_launch_kind([adir], o, ioerr::ErrorKind::IsADirectory, adir, "directory")
+  // Windows: when this process sits in a Job Object that refuses breakaway
+  // (CI runners), spawn_detached cannot reach CreateProcessW's own verdict.
+  let detach_ok = match spawn_detached_impl(sh("exit 0"), quiet()) {
+    Ok(_) => true
+    Err(e) => {
+      check(win() && ioerr::is_kind(e, ioerr::ErrorKind::Unsupported) && e.message.contains("Job Object does not allow breakaway"), "probe spawn_detached: " + e.message)
+      note("std/proc test: spawn_detached column for rows decided by CreateProcessW SKIPPED (this Job Object refuses breakaway)")
+      false
+    }
+  }
+  let launched = if detach_ok { "not an executable format" } else { "launched" }
+  expect_launch_kind([corrupt], o, ioerr::ErrorKind::InvalidData, "", launched)
+  if win() {
+    // No execute bit on Windows: a data file runs into ERROR_BAD_EXE_FORMAT,
+    // and look_path refuses a name outside PATHEXT.
+    expect_launch_kind([noexec], o, ioerr::ErrorKind::InvalidData, "", if detach_ok { "data file" } else { "launched" })
+    let _ = must_kind(look_path_impl(noexec), ioerr::ErrorKind::PermissionDenied, "data file / look_path")
+    note("std/proc test: matrix rows 'no execute bit' and 'missing #! interpreter' SKIPPED (Windows has neither)")
+  } else {
+    expect_launch_kind([noexec], o, ioerr::ErrorKind::PermissionDenied, noexec, "no execute bit")
+    write_file(badinterp, "#!/nonexistent-pion-interp/sh\nexit 0\n".to_bytes(), 493)
+    expect_launch_kind([badinterp], o, ioerr::ErrorKind::InvalidData, "", "missing #! interpreter")
+    check(must(look_path_impl(badinterp), "look_path of a script with a bad interpreter") == badinterp, "look_path finds it")
+  }
+  let ok_prog = sh("exit 0")
+  expect_launch_kind(ok_prog, SpawnOptions::{ ..o, cwd: root + s + "nope" }, nf, "", "missing cwd")
+  expect_launch_kind(ok_prog, SpawnOptions::{ ..o, cwd: noexec }, ioerr::ErrorKind::NotADirectory, "", "cwd is a file")
+  let ii = ioerr::ErrorKind::InvalidInput
+  expect_launch_kind([], o, ii, "", "empty argv")
+  let _ = must_kind(look_path_impl(""), ii, "empty name / look_path")
+  expect_launch_kind([ok_prog[0], ok_prog[1], ok_prog[2] + "\u{0}x"], o, ii, "a\u{0}b", "argument with NUL")
+  // Bare names: PATH from SpawnOptions for the launches, from this process
+  // for look_path.
+  let tool = if win() { "pion-proc-no-such-tool" } else { "sh" }
+  let old_path = get_env("PATH")
+  set_env("PATH", Some(""))
+  expect_launch_kind([tool], opts_with_env("PATH", ""), nf, tool, "empty PATH")
+  let ghosts = root + s + "nope1" + (if win() { ";" } else { ":" }) + root + s + "nope2"
+  set_env("PATH", Some(ghosts))
+  expect_launch_kind([tool], opts_with_env("PATH", ghosts), nf, tool, "PATH of missing directories")
+  set_env("PATH", Some(root))
+  // A directory of that name in PATH is skipped (not found), as bash and Go do.
+  expect_launch_kind(["adir"], opts_with_env("PATH", root), nf, "adir", "directory in PATH")
+  if !win() {
+    // Only a non-executable file of that name in PATH: 126, as a shell says.
+    expect_launch_kind(["noexec"], opts_with_env("PATH", root), ioerr::ErrorKind::PermissionDenied, "noexec", "non-executable file in PATH")
+  }
+  set_env("PATH", old_path)
+  check(must(look_path_impl(if win() { "cmd" } else { "sh" }), "PATH restored").length() > 0, "PATH restored")
+  remove(badinterp)
+  remove(corrupt)
+  remove(adir)
+  remove(noexec)
+  remove(root)
+}
+
+test "argv and environment with NUL or = are rejected by every entry point; no child starts" {
+  let root = tmp_dir("nul")
+  let mark = root + sep() + "mark"
+  // Truncated at the NUL, the command would create `mark`.
+  let script = if win() { "echo x > \"" + mark + "\"" } else { "echo x > '" + mark + "'" }
+  let base = sh(script)
+  let argv = [base[0], base[1], base[2] + "\u{0} trailing"]
+  let o = spawn_options()
+  check(child_spawn_impl(argv, o) is Err(_), "child_spawn")
+  check(child_spawn_mode(argv, o, true) is Err(_), "child_spawn_inherit")
+  match exec_inherit_impl(argv, o) {
+    Ok(_) => check(false, "exec_inherit must fail")
+    Err(e) => check(e.message.contains("NUL"), "exec_inherit error names NUL: " + e.message)
+  }
+  if !win() {
+    check(pty_spawn_impl(argv, 80, 24, o) is Err(_), "pty_spawn")
+  }
+  let ii = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(start_impl(argv, o), ii, "start")
+  let _ = must_kind(output_impl(argv, o, output_options()), ii, "output")
+  let _ = must_kind(spawn_detached_impl(argv, o), ii, "spawn_detached")
+  let _ = must_kind(exec_replace_impl(argv, o), ii, "exec_replace")
+  check(!exists(mark), "no child ran the truncated command")
+  // Environment: a key with = would set another variable, NUL would cut.
+  let bad_env = [("A=B", "v"), ("", "v"), ("K\u{0}EY", "v"), ("KEY", "v\u{0}w")]
+  let mut i = 0
+  while i < bad_env.length() {
+    let e = spawn_options()
+    e.env_set.set(bad_env[i].0, bad_env[i].1)
+    let what = "env case " + i.to_string()
+    check(child_spawn_impl(base, e) is Err(_), what + " / child_spawn")
+    check(exec_inherit_impl(base, e) is Err(_), what + " / exec_inherit")
+    let _ = must_kind(start_impl(base, e), ii, what + " / start")
+    let _ = must_kind(spawn_detached_impl(base, e), ii, what + " / spawn_detached")
+    i = i + 1
+  }
+  let u = SpawnOptions::{ ..spawn_options(), env_unset: ["A=B"] }
+  let _ = must_kind(start_impl(base, u), ii, "env_unset key with =")
+  check(!exists(mark), "no child ran")
+  remove(root)
+}
+
+test "ExitStatus helpers and the shell's exit codes" {
+  check(ExitStatus::Exited(0).success() && !ExitStatus::Exited(1).success(), "success")
+  check(!ExitStatus::Signaled(9).success(), "a signal is no success")
+  check(ExitStatus::Exited(3).code() == Some(3) && ExitStatus::Signaled(15).code() is None, "code")
+  check(ExitStatus::Signaled(15).signal() == Some(15) && ExitStatus::Exited(0).signal() is None, "signal")
+  check(ExitStatus::Exited(7).shell_code() == 7, "exit 7")
+  check(ExitStatus::Exited(256).shell_code() == 0, "exit 256 is 0 as on POSIX")
+  // Windows STATUS_ACCESS_VIOLATION 0xC0000005 as a negative Int.
+  check(ExitStatus::Exited(-1073741819).shell_code() == 5, "low byte of a Windows crash code")
+  check(ExitStatus::Signaled(15).shell_code() == 143 && ExitStatus::Signaled(9).shell_code() == 137, "128 + sig")
+  check(ExitStatus::Signaled(2).shell_code() == os::exit_code_for_signal(2), "the rule of std/os")
+  check(exit_code_for_spawn_error(ioerr::new(ioerr::ErrorKind::NotFound, "x")) == 127, "not found 127")
+  check(exit_code_for_spawn_error(ioerr::new(ioerr::ErrorKind::PermissionDenied, "x")) == 126, "denied 126")
+  check(exit_code_for_spawn_error(ioerr::new(ioerr::ErrorKind::IsADirectory, "x")) == 126, "dir 126")
+  check(exit_code_for_spawn_error(ioerr::new(ioerr::ErrorKind::InvalidData, "x")) == 126, "format 126")
+}
+
+fn st_str(st : ExitStatus) -> String {
+  match st {
+    Exited(c) => "exited " + c.to_string()
+    Signaled(s) => "signaled " + s.to_string()
+  }
+}
+
+fn opt_str(o : Option[ExitStatus]) -> String {
+  match o {
+    Some(st) => st_str(st)
+    None => "running"
+  }
+}
+
+fn read_all(c : Child, stream : Int) -> String {
+  let sb = StringBuilder()
+  while true {
+    match read_stream_impl(c.handle, stream, 4096, -1) {
+      Ok(ReadChunk::Data(b)) => sb.write_string(b.to_string())
+      Ok(ReadChunk::Eof) => break
+      Ok(ReadChunk::Timeout) => ()
+      Err(e) => panic("read: " + e.message)
+    }
+  }
+  sb.to_string().replace("\r", "")
+}
+
+test "start: each stream on its own (Pipe, Null, File); non-pipes read Eof" {
+  let root = tmp_dir("start")
+  let file = root + sep() + "err.txt"
+  let cat = if win() { ["cmd.exe", "/d", "/c", "findstr .* & echo to-err 1>&2"] } else { ["/bin/sh", "-c", "cat; echo to-err >&2"] }
+  let o = SpawnOptions::{ ..spawn_options(), stdin: Stdio::Pipe, stdout: Stdio::Pipe, stderr: Stdio::File(file) }
+  let c = must(start_impl(cat, o), "start")
+  check(c.pid > 0, "pid")
+  match write_stream_impl(c.handle, "piped-in\n".to_bytes()) {
+    Ok(n) => check(n == 9, "wrote 9")
+    Err(e) => panic(e)
+  }
+  c_proc_close_stdin(c.handle)
+  check(read_all(c, 0).contains("piped-in"), "stdout pipe")
+  check(read_all(c, 1) == "", "stderr is a file: Eof here")
+  check(must(wait_timeout_impl(c.handle, -1), "wait") is Some(ExitStatus::Exited(0)), "exit 0")
+  c_proc_close(c.handle)
+  // Null stdout, Pipe stderr only.
+  let c2 = must(start_impl(sh(then("echo gone", "echo kept 1>&2")), SpawnOptions::{ ..spawn_options(), stdout: Stdio::Null, stderr: Stdio::Pipe }), "start 2")
+  check(read_all(c2, 0) == "", "Null stdout reads Eof")
+  check(read_all(c2, 1).contains("kept"), "stderr pipe")
+  check(write_stream_impl(c2.handle, "x".to_bytes()) is Err(_), "stdin is not a pipe")
+  let _ = wait_impl(c2.handle, 1)
+  c_proc_close(c2.handle)
+  remove(file)
+  remove(root)
+}
+
+test "Stdio::Pipe is refused where nothing would read it" {
+  let o = SpawnOptions::{ ..spawn_options(), stdout: Stdio::Pipe }
+  match child_spawn_mode(sh("exit 0"), o, true) {
+    Ok(_) => check(false, "child_spawn_inherit must refuse Pipe")
+    Err(e) => check(e.message.contains("Pipe"), e.message)
+  }
+  let _ = must_kind(exec_replace_impl(sh("exit 0"), o), ioerr::ErrorKind::InvalidInput, "exec_replace")
+  let _ = must_kind(spawn_detached_impl(sh("exit 0"), o), ioerr::ErrorKind::InvalidInput, "spawn_detached")
+}
+
+test "start leaves this thread's signal mask as it was" {
+  if win() {
+    return
+  }
+  check(c_t_block(10, 1) == 0, "block a signal")
+  let before = c_t_sigmask()
+  let c = must(start_impl(sh("exit 0"), quiet()), "start")
+  check(c_t_sigmask() == before, "mask unchanged after start")
+  let _ = wait_impl(c.handle, 1)
+  c_proc_close(c.handle)
+  let _ = must(output_impl(sh("exit 0"), spawn_options(), output_options()), "output")
+  check(c_t_sigmask() == before, "mask unchanged after output")
+  check(c_t_block(10, 0) == 0, "unblock")
+}
+
+test "child_wait_timeout: still running, exited, killed; cached status" {
+  let s = must(start_impl(sleeper(), quiet()), "sleeper")
+  check(must(wait_timeout_impl(s.handle, 0), "check") is None, "running: None at once")
+  let t0 = now_ms()
+  check(must(wait_timeout_impl(s.handle, 60), "60 ms") is None, "running: None after 60 ms")
+  check(now_ms() - t0 >= 50L, "the timeout was waited")
+  check(signal_tree_impl(s.handle, 1) is Ok(_), "kill")
+  let st = opt_str(must(wait_timeout_impl(s.handle, 10000), "after kill"))
+  check(st == (if win() { "exited 137" } else { "signaled 9" }), "killed status: " + st)
+  check(opt_str(must(wait_timeout_impl(s.handle, 0), "again")) == st, "status cached")
+  match wait_impl(s.handle, 1) {
+    Ok(o) => check(opt_str(o) == st, "child_wait agrees")
+    Err(e) => panic(e)
+  }
+  c_proc_close(s.handle)
+  let q = must(start_impl(sh("exit 3"), quiet()), "exit 3")
+  let t1 = now_ms()
+  check(must(wait_timeout_impl(q.handle, 30000), "wait exit 3") is Some(ExitStatus::Exited(3)), "exit 3")
+  check(now_ms() - t1 < 10000L, "returned when the child exited, not at the deadline")
+  c_proc_close(q.handle)
+}
+
+test "child_signal_tree and child_terminate" {
+  let s = must(start_impl(sleeper(), quiet()), "sleeper")
+  let _ = must_kind(signal_tree_sig_impl(s.handle, -1), ioerr::ErrorKind::InvalidInput, "invalid signal")
+  if win() {
+    let _ = must_kind(signal_tree_sig_impl(s.handle, SIGINT), ioerr::ErrorKind::Unsupported, "SIGINT without a process group")
+    let _ = must_kind(signal_tree_sig_impl(s.handle, SIGHUP), ioerr::ErrorKind::Unsupported, "SIGHUP")
+  }
+  check(signal_tree_sig_impl(s.handle, 0) is Ok(_), "signal 0")
+  let st = st_str(must(terminate_impl(s.handle, 5000), "child_terminate"))
+  check(st == (if win() { "exited 143" } else { "signaled 15" }), "SIGTERM ended it: " + st)
+  check(st_str(must(terminate_impl(s.handle, 5000), "again")) == st, "already exited: same status, nothing sent")
+  check(signal_tree_sig_impl(s.handle, SIGTERM) is Ok(_), "signal after exit is Ok")
+  c_proc_close(s.handle)
+  if !win() {
+    // SIGTERM ignored: escalates to SIGKILL after the grace period.
+    let t = must(start_impl(["/bin/sh", "-c", "trap '' TERM; echo ready; while :; do sleep 1; done"], SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, new_process_group: true }), "stubborn")
+    check(read_stream_impl(t.handle, 0, 64, 10000) is Ok(ReadChunk::Data(_)), "ready")
+    check(must(terminate_impl(t.handle, 100), "terminate stubborn") is ExitStatus::Signaled(9), "SIGKILL")
+    c_proc_close(t.handle)
+  }
+}
+
+test "pid_exe and pid_start_time" {
+  let ii = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(pid_exe_impl(0), ii, "pid_exe(0)")
+  let _ = must_kind(pid_start_time_impl(-1), ii, "pid_start_time(-1)")
+  let ghost = 1073741820
+  let _ = must_kind(pid_exe_impl(ghost), ioerr::ErrorKind::NotFound, "pid_exe(ghost)")
+  let _ = must_kind(pid_start_time_impl(ghost), ioerr::ErrorKind::NotFound, "pid_start_time(ghost)")
+  let me = c_t_getpid()
+  let ppid = c_proc_parent_pid()
+  let my_exe = must(pid_exe_impl(me), "pid_exe(self)")
+  check(my_exe.length() > 0 && (if win() { my_exe.contains(":\\") || my_exe.starts_with("\\\\") } else { my_exe.starts_with("/") }), "absolute: " + my_exe)
+  let t1 = must(pid_start_time_impl(me), "start time self")
+  check(must(pid_start_time_impl(me), "start time self again") == t1, "stable for one process")
+  let tp = must(pid_start_time_impl(ppid), "start time parent")
+  check(tp != t1 || ppid == me, "parent differs from self")
+  // A child: its program, then NotFound once it exited and was reaped.
+  let prog = if win() { "C:\\Windows\\System32\\cmd.exe" } else { "/bin/sh" }
+  let c = must(start_impl([prog, if win() { "/c" } else { "-c" }, if win() { "ping -n 30 127.0.0.1 >NUL" } else { "read x" }], SpawnOptions::{ ..quiet(), stdin: Stdio::Pipe }), "child")
+  let exe = must(pid_exe_impl(c.pid), "pid_exe(child)")
+  if win() {
+    check(exe.ends_with("\\cmd.exe") || exe.ends_with("\\CMD.EXE") || exe.ends_with("\\Cmd.exe"), "child exe: " + exe)
+  } else {
+    check(exe.ends_with("sh") || exe.contains("sh"), "child exe: " + exe)
+  }
+  let tc = must(pid_start_time_impl(c.pid), "start time child")
+  check(tc != t1, "child differs from parent")
+  check(must(pid_start_time_impl(c.pid), "start time child again") == tc, "stable for the child")
+  if win() {
+    let _ = signal_tree_impl(c.handle, 1)
+  } else {
+    c_proc_close_stdin(c.handle)
+  }
+  // Exited, not reaped yet: a zombie has no program and no start time.
+  check(must(pid_wait_exit_impl(c.pid, 10000), "exited") == true, "child exited")
+  let _ = must_kind(pid_exe_impl(c.pid), ioerr::ErrorKind::NotFound, "pid_exe(zombie)")
+  let _ = must_kind(pid_start_time_impl(c.pid), ioerr::ErrorKind::NotFound, "pid_start_time(zombie)")
+  let _ = wait_impl(c.handle, 1)
+  c_proc_close(c.handle)
+  let _ = must_kind(pid_start_time_impl(c.pid), ioerr::ErrorKind::NotFound, "pid_start_time(reaped)")
+  if !win() && c_t_exists("/proc/2/stat".as_cstr()) == 1 {
+    // Linux: kthreadd has no executable.
+    match pid_exe_impl(2) {
+      Ok(p) => note("std/proc test: pid 2 has an executable here (" + p + "): not a kernel thread, kernel-thread check SKIPPED")
+      Err(e) => check(ioerr::is_kind(e, ioerr::ErrorKind::NotFound) || ioerr::is_kind(e, ioerr::ErrorKind::PermissionDenied), "kernel thread: " + e.message)
+    }
+  }
+}
+
+test "output: captures by default, stdin data, uncaptured streams, validation" {
+  let r = must(output_impl(sh(then(then("echo out-line", "echo err-line 1>&2"), "exit 3")), spawn_options(), output_options()), "output")
+  check(r.status is ExitStatus::Exited(3), "status 3")
+  check(r.stdout.to_string().replace("\r", "") == "out-line\n" || r.stdout.to_string().contains("out-line"), "stdout: " + r.stdout.to_string())
+  check(r.stderr.to_string().contains("err-line"), "stderr: " + r.stderr.to_string())
+  // stdin defaults to the null device: a reader sees EOF at once. (findstr
+  // exits 1 when it read no line: the exit code is pinned explicitly.)
+  let cat = if win() { ["cmd.exe", "/d", "/c", "findstr .* & exit /b 0"] } else { ["/bin/sh", "-c", "cat"] }
+  let e = must(output_impl(cat, spawn_options(), output_options()), "cat with null stdin")
+  check(e.stdout.length() == 0 && e.status.success(), "null stdin")
+  let fed = must(output_impl(cat, spawn_options(), OutputOptions::{ ..output_options(), stdin: Stdio::Pipe, stdin_data: "fed-in\n".to_bytes() }), "cat fed")
+  check(fed.stdout.to_string().contains("fed-in"), "stdin_data reached the child: " + fed.stdout.to_string())
+  // Not captured: stderr goes where SpawnOptions say (here: nowhere).
+  let nc = must(output_impl(sh(then("echo kept", "echo dropped 1>&2")), SpawnOptions::{ ..spawn_options(), stderr: Stdio::Null }, OutputOptions::{ ..output_options(), capture_stderr: false }), "uncaptured stderr")
+  check(nc.stdout.to_string().contains("kept") && nc.stderr.length() == 0, "only stdout captured")
+  let ii = ioerr::ErrorKind::InvalidInput
+  let _ = must_kind(output_impl(cat, spawn_options(), OutputOptions::{ ..output_options(), stdin_data: "x".to_bytes() }), ii, "stdin_data without a pipe")
+  let _ = must_kind(output_impl(cat, spawn_options(), OutputOptions::{ ..output_options(), max_bytes: -1 }), ii, "negative max_bytes")
+}
+
+test "output: over max_bytes and past the timeout, with the stderr tail" {
+  let big = if win() { "for /L %i in (1,1,200) do @echo 0123456789" } else { "i=0; while [ $i -lt 200 ]; do echo 0123456789; i=$((i+1)); done" }
+  let e = must_kind(output_impl(sh(then("echo last-words 1>&2", big)), spawn_options(), OutputOptions::{ ..output_options(), max_bytes: 100 }), ioerr::ErrorKind::FileTooLarge, "over max_bytes")
+  check(e.message.contains("stdout") && e.message.contains("100"), "names the stream and the limit: " + e.message)
+  check(e.message.contains("last-words"), "stderr tail: " + e.message)
+  let ok = must(output_impl(sh(big), spawn_options(), OutputOptions::{ ..output_options(), max_bytes: 2400 }), "exactly at the limit")
+  check(ok.stdout.length() <= 2400 && ok.stdout.length() >= 2200, "at the limit is fine: " + ok.stdout.length().to_string())
+  let hang = if win() { "echo hanging-now 1>&2 & ping -n 30 127.0.0.1 >NUL" } else { "echo hanging-now >&2; exec sleep 30" }
+  let t0 = now_ms()
+  let t = must_kind(output_impl(sh(hang), spawn_options(), OutputOptions::{ ..output_options(), timeout_ms: 300 }), ioerr::ErrorKind::TimedOut, "timeout")
+  check(now_ms() - t0 < 10000L, "the timeout ended it")
+  check(t.message.contains("hanging-now"), "stderr tail on timeout: " + t.message)
+  // The tail is sanitized: control characters and invalid UTF-8.
+  let raw = [111, 107, 1, 255, 228, 184, 173, 10]
+  let rb = Bytes::new(raw.length())
+  let mut k = 0
+  while k < raw.length() {
+    rb[k] = raw[k].to_byte()
+    k = k + 1
+  }
+  let tail = tail_text(rb)
+  check(tail == "ok?\u{FFFD}中\n", "sanitized tail: " + tail)
+  let long = Bytes::new(5000)
+  let mut i = 0
+  while i < long.length() {
+    long[i] = 97.to_byte()
+    i = i + 1
+  }
+  check(tail_text(long).length() == 2048, "tail is at most 2 KiB")
+}
+
+test "child_wait_event: timeout, exit first, a signal_notify signal taken once" {
+  let s = must(start_impl(sleeper(), quiet()), "sleeper")
+  check(must(wait_event_impl(s.handle, 0), "check") is WaitEvent::Timeout, "nothing yet")
+  check(must(wait_event_impl(s.handle, 50), "50 ms") is WaitEvent::Timeout, "timeout")
+  let _ = signal_tree_impl(s.handle, 1)
+  match must(wait_event_impl(s.handle, -1), "after kill") {
+    WaitEvent::Exited(_) => ()
+    _ => check(false, "expected Exited")
+  }
+  c_proc_close(s.handle)
+  // A subscribed signal arrives while waiting for a long-running child.
+  let sig = if win() { SIGINT } else { os::sigusr1() }
+  let err_buf = new_err_buf()
+  check(c_t_os_signal_notify(sig, err_buf, ERR_BUF_CAP) == 0, "signal_notify")
+  let c = must(start_impl(sleeper(), quiet()), "sleeper 2")
+  check(c_t_os_signal_self(sig) == 0, "raise")
+  match must(wait_event_impl(c.handle, 30000), "wait") {
+    WaitEvent::Signal(n) => check(n == sig, "the signal first, got " + n.to_string())
+    _ => check(false, "expected Signal")
+  }
+  check(must(wait_event_impl(c.handle, 0), "again") is WaitEvent::Timeout, "taken: not reported twice")
+  check(c_os_signal_wait(0) == 0, "and gone from signal_wait's queue")
+  check(c_t_os_signal_reset(sig, err_buf, ERR_BUF_CAP) == 0, "signal_reset")
+  ptr_free(err_buf)
+  let _ = signal_tree_impl(c.handle, 1)
+  let _ = wait_impl(c.handle, 1)
+  c_proc_close(c.handle)
+}
+
+test "deadline waits: a passed deadline only checks, NO_DEADLINE waits, never forever by mistake" {
+  check(left_until(NO_DEADLINE) == -1, "no deadline: forever")
+  check(left_until(now_ms() - 5000L) == 0, "a passed deadline: only check")
+  check(left_until(-9223372036854775807L) == 0, "far past: only check")
+  let l = left_until(now_ms() + 10000L)
+  check(l > 9000 && l <= 10000, "ten seconds left: " + l.to_string())
+  check(left_until(now_ms() + 9000000000000L) == 2147483647, "far future: clamped")
+  let s = must(start_impl(sleeper(), quiet()), "sleeper")
+  let t0 = now_ms()
+  check(must(wait_event_impl(s.handle, left_until(now_ms() - 1L)), "past") is WaitEvent::Timeout, "passed deadline: Timeout at once")
+  check(must(wait_timeout_impl(s.handle, left_until(now_ms() + 40L)), "40 ms") is None, "still running at the deadline")
+  check(now_ms() - t0 < 10000L, "returned")
+  let _ = signal_tree_impl(s.handle, 1)
+  check(must(wait_timeout_impl(s.handle, left_until(NO_DEADLINE)), "forever") is Some(_), "reaped")
+  c_proc_close(s.handle)
+}
+
+/// No NUL or other control character: the message of an ioerr record, not
+/// its binary header (the `pty_spawn` regression).
+fn readable(msg : String) -> Bool {
+  let b = msg.to_bytes()
+  if b.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c < 32 && c != 10 && c != 9 {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn msg_of[T](r : Result[T, ioerr::IoError]) -> String {
+  match r {
+    Ok(_) => "OK"
+    Err(e) => e.message
+  }
+}
+
+test "original entry points: error messages are the record's text (golden on POSIX)" {
+  let o = spawn_options()
+  let gone = SpawnOptions::{ ..o, cwd: "/nonexistent/pion-golden" }
+  let missing = if win() { "C:\\nonexistent\\pion-golden.exe" } else { "/nonexistent/pion-golden" }
+  let ok_prog = sh("exit 0")
+  // (entry, message, the message on main before std/proc v2 where it differs)
+  let cases : Array[(String, String)] = [
+    ("child_spawn missing path", msg_of(child_spawn_impl([missing], o))),
+    ("child_spawn missing name", msg_of(child_spawn_impl(["pion-golden-no-such-tool"], o))),
+    ("child_spawn missing cwd", msg_of(child_spawn_impl(ok_prog, gone))),
+    ("child_spawn empty argv", msg_of(child_spawn_impl([], o))),
+    ("child_spawn_inherit missing path", msg_of(child_spawn_mode([missing], o, true))),
+    ("child_spawn_inherit missing stdin file", msg_of(child_spawn_mode(ok_prog, SpawnOptions::{ ..o, stdin: Stdio::File(missing) }, true))),
+    ("exec_inherit missing name", msg_of(exec_inherit_impl(["pion-golden-no-such-tool"], o))),
+    ("pty_spawn missing path", msg_of(pty_spawn_impl([missing], 80, 24, o))),
+    ("pty_spawn missing name", msg_of(pty_spawn_impl(["pion-golden-no-such-tool"], 80, 24, o))),
+    ("pty_spawn missing cwd", msg_of(pty_spawn_impl(ok_prog, 80, 24, gone))),
+    ("pty_spawn cols 0", msg_of(pty_spawn_impl(ok_prog, 0, 24, o))),
+  ]
+  let mut i = 0
+  while i < cases.length() {
+    check(readable(cases[i].1), cases[i].0 + ": readable message, got [" + cases[i].1 + "] (" + cases[i].1.length().to_string() + " bytes)")
+    i = i + 1
+  }
+  if win() {
+    check(cases[0].1.contains("not found") && cases[7].1.contains("not found"), "Windows: missing program named as such")
+    return
+  }
+  // POSIX: the exact text. Against main before v2 the step (exec / chdir)
+  // was not named: "spawn failed: No such file or directory" and
+  // "pty_spawn failed: No such file or directory"; everything else is
+  // unchanged.
+  let want = [
+    "spawn failed: exec /nonexistent/pion-golden: No such file or directory",
+    "executable not found in PATH: pion-golden-no-such-tool",
+    "spawn failed: chdir /nonexistent/pion-golden: No such file or directory",
+    "argv must not be empty",
+    "spawn failed: exec /nonexistent/pion-golden: No such file or directory",
+    "stdin redirect: open /nonexistent/pion-golden failed: No such file or directory",
+    "executable not found in PATH: pion-golden-no-such-tool",
+    "pty_spawn failed: exec /nonexistent/pion-golden: No such file or directory",
+    "executable not found in PATH: pion-golden-no-such-tool",
+    "pty_spawn failed: chdir /nonexistent/pion-golden: No such file or directory",
+    "pty cols and rows must be > 0",
+  ]
+  i = 0
+  while i < cases.length() {
+    check(cases[i].1 == want[i], cases[i].0 + ": [" + cases[i].1 + "], want [" + want[i] + "]")
+    i = i + 1
+  }
+}
+
+test "communicate C layer: an overflow still returns the other stream's waiting tail" {
+  // The child writes a stderr line and then floods stdout: stdout overflows
+  // max_bytes, and the stderr line, already in its pipe (often in the same
+  // poll round), must be in the result. Repeated, so both orders occur.
+  let flood = if win() {
+    ["cmd.exe", "/d", "/c", "echo tail-line 1>&2 & for /L %i in (1,1,400) do @echo 0123456789012345678901234567890123456789"]
+  } else {
+    ["/bin/sh", "-c", "echo tail-line >&2; i=0; while [ $i -lt 400 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"]
+  }
+  let mut round = 0
+  while round < 10 {
+    let c = must(start_impl(flood, SpawnOptions::{ ..quiet(), stdout: Stdio::Pipe, stderr: Stdio::Pipe }), "start")
+    match communicate_raw(c.handle, Bytes::new(0), 30000, 100L) {
+      Ok((r, rc, e)) => {
+        check(rc == COMM_TOO_LARGE && e is Some(_), "overflow, round " + round.to_string())
+        check(r.stderr.to_string().contains("tail-line"), "the other stream's tail, round " + round.to_string() + ": [" + r.stderr.to_string() + "]")
+      }
+      Err(e) => panic(e.message)
+    }
+    let _ = signal_tree_impl(c.handle, 1)
+    let _ = wait_impl(c.handle, 1)
+    c_proc_close(c.handle)
+    round = round + 1
+  }
+}
