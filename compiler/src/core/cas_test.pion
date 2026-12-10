@@ -781,3 +781,59 @@ test "cas_is_transient_name: exact temporary shapes only; doctor's probe directo
     }
   }
 }
+
+///|
+/// A minimal 64-bit Mach-O object: header, one `LC_SEGMENT_64`-sized filler
+/// command, `LC_BUILD_VERSION` (platform 1, `minos`, `sdk`, 0 tools), then
+/// "code" bytes.
+fn link_id_test_macho(minos : Int, sdk : Int, code : Int) -> String {
+  let sb = StringBuilder()
+  let u32 = fn(v : Int) {
+    sb.write_byte((v & 0xff).to_byte())
+    sb.write_byte(((v >> 8) & 0xff).to_byte())
+    sb.write_byte(((v >> 16) & 0xff).to_byte())
+    sb.write_byte(((v >> 24) & 0xff).to_byte())
+  }
+  u32(0xfeedfacf)
+  u32(0x0100000c) // CPU_TYPE_ARM64
+  u32(0)
+  u32(1) // MH_OBJECT
+  u32(2) // ncmds
+  u32(16 + 24)
+  u32(0)
+  u32(0)
+  u32(0x19) // a 16-byte command standing in for LC_SEGMENT_64
+  u32(16)
+  u32(0)
+  u32(0)
+  u32(0x32) // LC_BUILD_VERSION
+  u32(24)
+  u32(1)
+  u32(minos)
+  u32(sdk)
+  u32(0)
+  u32(code)
+  u32(0xd65f03c0) // ret
+  sb.to_string()
+}
+
+///|
+test "cas_link_id_obj_digest_ignores_only_the_macho_deployment_target" {
+  let v15_8 = (15 << 16) | (8 << 8)
+  let v27 = 27 << 16
+  let a = link_id_test_macho(v15_8, v15_8, 0x52800000)
+  let b = link_id_test_macho(v27, v27, 0x52800000)
+  let c = link_id_test_macho(v27, v27, 0x52800020)
+  assert_eq(cas_macho_build_version_off(a), 32 + 16 + 12)
+  assert_true(a != b, "the objects differ in minos/sdk")
+  assert_eq(cas_link_id_obj_digest(a, cas_sha256_hex), cas_link_id_obj_digest(b, cas_sha256_hex))
+  assert_true(
+    cas_link_id_obj_digest(b, cas_sha256_hex) != cas_link_id_obj_digest(c, cas_sha256_hex),
+    "a code byte still changes the digest",
+  )
+  // Not Mach-O (ELF, COFF, truncated): the plain SHA-256 of the bytes.
+  let elf = "\u{7f}ELF" + "rest"
+  assert_eq(cas_macho_build_version_off(elf), -1)
+  assert_eq(cas_link_id_obj_digest(elf, cas_sha256_hex), cas_sha256_hex(elf))
+  assert_eq(cas_macho_build_version_off(slice_str(a, 0, 50)), -1)
+}

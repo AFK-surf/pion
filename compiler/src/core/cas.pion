@@ -2365,3 +2365,66 @@ pub fn cas_parse_msvc_show_includes(txt : String) -> Array[String] {
   cas_sort_strings(out)
   out
 }
+
+///|
+/// Byte offset of the `minos` field of a 64-bit little-endian Mach-O object's
+/// `LC_BUILD_VERSION` (`minos` then `sdk`, 8 bytes), or `-1` when `obj` is not
+/// such an object or has no such command. These 8 bytes are the deployment
+/// target of the host that built the object (`--macos-ver`): platform metadata,
+/// not code.
+pub fn cas_macho_build_version_off(obj : String) -> Int {
+  let n = obj.length()
+  let u32 = fn(off : Int) -> Int {
+    str_code_at(obj, off) |
+    (str_code_at(obj, off + 1) << 8) |
+    (str_code_at(obj, off + 2) << 16) |
+    (str_code_at(obj, off + 3) << 24)
+  }
+  // MH_MAGIC_64 0xfeedfacf, little-endian on disk; mach_header_64 is 32 bytes.
+  if n < 32 ||
+    str_code_at(obj, 0) != 0xcf ||
+    str_code_at(obj, 1) != 0xfa ||
+    str_code_at(obj, 2) != 0xed ||
+    str_code_at(obj, 3) != 0xfe {
+    return -1
+  }
+  let ncmds = u32(16)
+  let mut off = 32
+  let mut i = 0
+  while i < ncmds {
+    if off + 8 > n {
+      return -1
+    }
+    let cmd = u32(off)
+    let size = u32(off + 4)
+    // LC_BUILD_VERSION: cmd, cmdsize, platform, minos, sdk, ntools.
+    if cmd == 0x32 {
+      return if size >= 24 && off + 24 <= n { off + 12 } else { -1 }
+    }
+    if size < 8 {
+      return -1
+    }
+    off = off + size
+    i = i + 1
+  }
+  -1
+}
+
+///|
+/// The digest one linked object contributes to a `pionc`'s link id (§6
+/// "Compiler Fingerprint"): `sha(obj)` of its bytes, except that a Mach-O
+/// object's `LC_BUILD_VERSION` `minos` / `sdk` (the building host's deployment
+/// target) are left out, so the same compiler sources linked on any macOS
+/// version give the same id. `sha` hashes raw bytes to 64 hex.
+pub fn cas_link_id_obj_digest(obj : String, sha : (String) -> String) -> String {
+  let off = cas_macho_build_version_off(obj)
+  if off < 0 {
+    return sha(obj)
+  }
+  "macho-bv:" +
+  off.to_string() +
+  ":" +
+  sha(slice_str(obj, 0, off)) +
+  ":" +
+  sha(slice_str(obj, off + 8, obj.length()))
+}
