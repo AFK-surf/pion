@@ -145,12 +145,13 @@ fn hold() -> String {
 
 /// Waits until file `f` (a fixed name relative to the script's working
 /// directory, so no temporary path is spliced into shell source) is
-/// non-empty, for at most `secs` s by the clock (not a count of rounds,
-/// which a loaded machine stretches), then fails the script with exit 9 if
-/// it still is not: a handshake in a shell script that never waits without
-/// bound.
+/// non-empty, for at least `secs` s and at most `secs` + 1 s by the clock
+/// (whole seconds: the + 1 keeps the truncation from cutting the budget
+/// short; not a count of rounds, which a loaded machine stretches), then
+/// fails the script with exit 9 if it still is not: a handshake in a shell
+/// script that never waits without bound.
 fn await_file(f : String, secs : Int) -> String {
-  "end=$(( $(date +%s) + " + secs.to_string() + " )); while [ ! -s " + f + " ] && [ $(date +%s) -lt $end ]; do sleep 0.05; done; [ -s " + f + " ] || exit 9; "
+  "end=$(( $(date +%s) + " + (secs + 1).to_string() + " )); while [ ! -s " + f + " ] && [ $(date +%s) -lt $end ]; do sleep 0.05; done; [ -s " + f + " ] || exit 9; "
 }
 
 fn sleeper() -> Array[String] {
@@ -812,23 +813,25 @@ test "kill_group_on_reap: a grandchild that left the group still holds output, w
     note("SKIPPED: left-the-group row (POSIX process groups)")
     return
   }
-  // A helper of bounded life (perl, at most 30 s) calls setpgid(0, 0)
+  // A helper of bounded life (perl, at most 60 s) calls setpgid(0, 0)
   // itself — no shell job control, which dash without a terminal does not
   // do — and only then writes its pid, its own process group and the
-  // child's to a file. The child waits for that record (up to 3 s), passes
-  // it on through stderr and exits; the reap does not reach the helper, which
-  // holds stdout until the deadline. The deadline (5 s) covers the whole
-  // handshake budget and more, and the helper lives longer than both. The
+  // child's to a file. The child waits for that record (8–9 s at most),
+  // passes it on through stderr and exits; the reap does not reach the
+  // helper, which holds stdout until the deadline. The deadline (12 s)
+  // covers the whole handshake budget with room for a loaded machine, and
+  // the helper lives longer than both. This row passes by reaching the
+  // deadline, so it always lasts those 12 s. The
   // premise (a group of its own, apart from the child's) is checked before
   // the behaviour. The temporary directory is the child's working
   // directory: the script names only `rec`.
   let dir = tmp_dir("kleft")
   let rec = dir + "/rec"
   let helper = "perl -e 'my $c = getpgrp(); setpgrp(0, 0) or exit 1; open(my $f, \">\", \"rec\") or exit 1; " +
-  "print $f \"gc=$$ pgid=\" . getpgrp() . \" child=$c\\n\"; close($f); sleep 30'"
-  let script = helper + " & " + await_file("rec", 3) + "cat rec >&2; exit 0"
+  "print $f \"gc=$$ pgid=\" . getpgrp() . \" child=$c\\n\"; close($f); sleep 60'"
+  let script = helper + " & " + await_file("rec", 8) + "cat rec >&2; exit 0"
   let opts = SpawnOptions::{ ..spawn_options(), cwd: dir, new_process_group: true, kill_group_on_reap: true }
-  let oo = OutputOptions::{ ..output_options(), timeout_ms: 5000 }
+  let oo = OutputOptions::{ ..output_options(), timeout_ms: 12000 }
   let (r, msg) = match output_impl(["/bin/sh", "-c", script], opts, oo) {
     Ok(o) => (st_str(o.status), o.stderr.to_string())
     Err(e) => ("error " + ioerr::kind_name(e.kind), e.message)
