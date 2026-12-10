@@ -980,6 +980,8 @@ PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p135_sforrange_scanners/run_e2e.sh" "$
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p134_qbe_soundness/run_e2e.sh" "$PIONC"
 
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC"
+# CLI input contract: `.pionstub` / `.pionsig` paths are rejected as source (E_INTERNAL_ARTIFACT_INPUT); stray stubs in packages are never collected.
+PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/cli_reject_internal_artifacts/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC"
 PATH="$ORIG_PATH" sh "$ROOT_DIR/tests/e2e/p_into_generic_dot/run_e2e.sh" "$PIONC"
 # Track P3b: explicit single-symbol `pub use pkg::Symbol [as Alias]` re-exports across a 4-package chain (dev, --release, Wasm32, strict stubs, fmt/lint/query, negatives).

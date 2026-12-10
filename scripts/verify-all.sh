@@ -672,6 +672,8 @@ sh "$ROOT_DIR/tests/e2e/p135_sforrange_scanners/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p134_qbe_soundness/run_e2e.sh" "$PIONC2"
 
 sh "$ROOT_DIR/tests/e2e/pionc_check_server/run_e2e.sh" "$PIONC2"
+# CLI input contract: `.pionstub` / `.pionsig` paths are rejected as source (E_INTERNAL_ARTIFACT_INPUT); stray stubs in packages are never collected.
+sh "$ROOT_DIR/tests/e2e/cli_reject_internal_artifacts/run_e2e.sh" "$PIONC2"
 # Track P3: opt-in single-hop `#into` converters and `into` parameter modifier (Native + Wasm32).
 sh "$ROOT_DIR/tests/e2e/p_into_callsite/run_e2e.sh" "$PIONC2"
 # `#into` on generic targets (`into key : Live[K]`) and leading-dot variants through one hop.

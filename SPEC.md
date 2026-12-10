@@ -1596,6 +1596,13 @@ Pion's linear-memory `wasm32` target supports standalone, zero-JS-glue plugins t
 ## 5. Agent JSON Protocols
 
 - **Coded driver errors**: a driver error whose message starts with a stable code (`E_XXX: ...`, e.g. `E_STD_NOT_FOUND`, `E_PROFILE_STRIPPED`) is printed as `{"ok":false,"code":"E_XXX","error":"..."}` (the message without the prefix) under `--json` and as `error[E_XXX]: ...` on stderr otherwise, by every command that reports it (`check`, `lint`, `test`, `doc`, `bench`, `add`, `build`, `run`, `fetch`, ...).
+- **Source path inputs**: `.pionstub` and `.pionsig` are compiler-internal CAS artefacts (§6);
+  their file suffix unlocks stub-only behaviour (`from_stub`, the `// @pion-feff` / `// @pion-mut-global` header lines), so they are never accepted as user source.
+  Every path argument of `check`, `lint`, `query`, `emit-sig`, `build`, `run`, `fmt`, `test`, `doc`, `bench` and `extract-lean` ending in `.pionstub` or `.pionsig` (ASCII case-insensitively, ignoring trailing `/`, `\`, `.` and spaces) fails with `E_INTERNAL_ARTIFACT_INPUT` (exit `1`;
+  `{"ok":false,"code":"E_INTERNAL_ARTIFACT_INPUT","error":"..."}` under `--json`, `error[E_INTERNAL_ARTIFACT_INPUT]: ...` otherwise) before anything is read, parsed or type-checked;
+  program arguments after the `run` target are not paths and are not checked.
+  Directory and package loading only ever collects `*.pion` files (case-sensitively), so a stray `.pionstub` / `.pionsig` inside a package is ignored.
+  `check --server` overlay paths must end with `.pion` (§5.7).
 
 ### 5.1 `pionc check --json <path>`
 ```json
