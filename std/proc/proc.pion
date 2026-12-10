@@ -296,8 +296,10 @@ pub enum Stdio {
 /// `child_spawn_inherit`, `exec_inherit`); anything else is `InvalidInput`.
 /// A child reaped by someone else (`SIGCHLD` ignored, another `waitpid(-1)`)
 /// gets nothing sent. `child_communicate` and `output` reap the child as
-/// soon as it exits, so a grandchild holding a captured pipe does not keep
-/// them waiting. Precondition (as for `child_terminate`): `std/proc` is the
+/// soon as it exits, so a grandchild still in its process group that holds
+/// a captured pipe does not keep them waiting; one that left the group
+/// (`setsid`, a shell's `set -m`) is not killed and still holds them until
+/// it closes the pipe or the deadline passes. Precondition (as for `child_terminate`): `std/proc` is the
 /// only reaper of its children; other code in the process that reaps any
 /// child can slip in between seeing the exit and signalling the group, and
 /// then the group signal is no longer guaranteed to miss unrelated
@@ -1015,6 +1017,13 @@ fn with_stderr_tail(e : ioerr::IoError, stderr : Bytes) -> ioerr::IoError {
   ioerr::with_context(e, "; stderr" + cut + ":\n" + tail_text(stderr))
 }
 
+fn st_text(st : ExitStatus) -> String {
+  match st {
+    Exited(c) => "exit code " + c.to_string()
+    Signaled(s) => "signal " + s.to_string()
+  }
+}
+
 fn timed_out(timeout_ms : Int) -> ioerr::IoError {
   ioerr::new(ioerr::ErrorKind::TimedOut, "output: the child did not finish within " + timeout_ms.to_string() + " ms")
 }
@@ -1049,7 +1058,22 @@ fn output_impl(argv : Array[String], opts : SpawnOptions, oo : OutputOptions) ->
     None => ()
   }
   if rc == COMM_TIMEOUT {
-    return Err(abandon(child, with_stderr_tail(timed_out(oo.timeout_ms), comm.stderr)))
+    // The child itself may be done, and only its output still open (a
+    // process it started that left its group holds it): say so.
+    let e = match reaped_status(child.handle) {
+      Some(st) => ioerr::new(ioerr::ErrorKind::TimedOut, "output: the child exited (" + st_text(st) + ") but its output was still open after " + oo.timeout_ms.to_string() + " ms (a process it started holds it)")
+      None =>
+      match wait_exit_noreap(child.handle, 0) {
+        Ok(state) =>
+        if state == NOREAP_EXITED {
+          ioerr::new(ioerr::ErrorKind::TimedOut, "output: the child exited but its output was still open after " + oo.timeout_ms.to_string() + " ms (a process it started holds it)")
+        } else {
+          timed_out(oo.timeout_ms)
+        }
+        Err(_) => timed_out(oo.timeout_ms)
+      }
+    }
+    return Err(abandon(child, with_stderr_tail(e, comm.stderr)))
   }
   // Both outputs reached EOF; the child may still be running (it closed
   // them, or they were not captured): wait for what is left of the deadline.

@@ -2971,7 +2971,8 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     every reap of a `Child` goes through that one C function (`reap_now`), which the `std/proc` E2E checks in the source.
     Windows: `TerminateJobObject` on the child's Job Object once its exit code is read.
     The status reported is the child's own, and a child reaped by someone else (`ECHILD`) gets nothing sent.
-    `child_communicate` and `output` reap the child as soon as it exits (see `child_communicate`), so a grandchild holding a captured pipe does not keep them waiting.
+    `child_communicate` and `output` reap the child as soon as it exits (see `child_communicate`), so a grandchild still in its process group that holds a captured pipe does not keep them waiting;
+    one that left the group (`setsid`, a shell's `set -m`) is not killed and holds them until it closes the pipe or the deadline passes, and `output` then reports `TimedOut` saying that the child itself exited.
     Precondition, for this and for `child_terminate`: `std/proc` is the only reaper of the children it starts.
     Code in the same process that reaps any child (`wait(-1)`, `SIGCHLD` set to `SIG_IGN`, `SA_NOCLDWAIT`) can reap the child between the `waitid(WNOWAIT)` that sees it exited and the signal to its group, and there is no system call that signals a process group by a pidfd;
     then "never an unrelated process group" is no longer guaranteed, and the `ECHILD` check is best effort only (the tests reap the child with `waitpid` before the call, which checks that case, not the race).
