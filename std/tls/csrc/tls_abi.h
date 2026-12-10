@@ -37,7 +37,8 @@ void *pion_tls_wrap_fd(
 /* pion_tls_wrap_fd with a handshake deadline (`timeout_ms` > 0), ALPN and the
  * peer's port (session cache key, error messages). Same fd ownership as
  * pion_tls_wrap_fd: owned by the connection on success, left to the caller
- * (in blocking mode) on failure. */
+ * on failure in the state it came in (file status flags restored; Schannel
+ * hands it back blocking). Verification with an empty host fails at once. */
 void *pion_tls_wrap_fd_ex(
     int32_t fd,
     const char *host,
