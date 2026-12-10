@@ -3391,6 +3391,45 @@ static void test_arr_ergonomics_and_double_to_str(void) {
     assert(pion_arr_get(ai1, 4) == 255);
     pion_rc_dec(ai1);
 
+    /* pion_arr_sort_int at sizes past the insertion cutoff, Int64 and Int32: random with many equal keys, sorted,
+     * reversed, all equal, organ pipe and sawtooth (shapes that push median-of-three quicksort to its depth limit and
+     * the heapsort under it); the result in order and the same multiset (sum and xor kept) */
+    for (int width = 0; width < 2; width++) {
+        for (int shape = 0; shape < 6; shape++) {
+            for (int64_t n = 0; n <= 5000; n = n < 40 ? n + 1 : n * 3 + 7) {
+                void *as_ = pion_arr_new(n > 0 ? n : 1, width ? 4 : 0);
+                uint64_t x = 0x9E3779B97F4A7C15ull + (uint64_t)shape;
+                int64_t sum = 0, xr = 0;
+                for (int64_t i = 0; i < n; i++) {
+                    x = x * 6364136223846793005ull + 1442695040888963407ull;
+                    int64_t v = shape == 0 ? (int64_t)(x >> 50) - 4096
+                              : shape == 1 ? i
+                              : shape == 2 ? n - i
+                              : shape == 3 ? 7
+                              : shape == 4 ? (i < n / 2 ? i : n - i)
+                              : i % 17;
+                    if (shape == 0 && (i & 7) == 0) v = (int64_t)(x >> 1) * (width ? 0 : 1);
+                    if (width) v = (int64_t)(int32_t)v;
+                    pion_arr_push(as_, width ? (int64_t)(uint32_t)v : v);
+                    sum += v;
+                    xr ^= v;
+                }
+                pion_arr_sort_int(as_);
+                int64_t sum2 = 0, xr2 = 0, prev = INT64_MIN;
+                for (int64_t i = 0; i < n; i++) {
+                    int64_t v = pion_arr_get(as_, i);
+                    if (width) v = (int32_t)v;
+                    assert(v >= prev);
+                    prev = v;
+                    sum2 += v;
+                    xr2 ^= v;
+                }
+                assert(sum == sum2 && xr == xr2);
+                pion_rc_dec(as_);
+            }
+        }
+    }
+
     /* pion_arr_sort_str + pion_arr_join + pion_arr_reverse + pion_arr_clear (obj RC safety) */
     void *as = pion_arr_new(4, 1);
     void *s_c = pion_str_from_cstr("cherry", -1);

@@ -1394,7 +1394,9 @@ All symbols use `pion_` prefix and C calling convention (`arm64_apple` / `amd64_
   in-place reverse for arrays with `elem_stride <= 64`, i.e. 8B/1B/4B elements and 2..=8-field flat structs;
   flat inline struct arrays with `elem_stride > 64` (`9..=16` fields) are lowered inline by the compiler via word-wise swaps and must not call `pion_arr_reverse`)
 - `void*   pion_arr_join(void *a, void *sep);` (`arr.join(sep) -> String` for `Array[String]`)
-- `void    pion_arr_sort_int(void *a);` (`arr.sort() -> Unit` for `Array[Int]` / `Array[Int64]`)
+- `void    pion_arr_sort_int(void *a);` (`arr.sort() -> Unit` for `Array[Int]` / `Array[Int64]`, ascending, in place;
+  an introsort with the comparison inlined for 8-byte and 4-byte elements (median-of-three quicksort, heapsort past a depth of `2 * log2(n)`, insertion sort under 24 elements: `O(n log n)` worst case, no comparator call per comparison), counted for 1-byte elements;
+  equal integers are indistinguishable, so stability does not arise)
 - `void    pion_arr_sort_str(void *a);` (`arr.sort() -> Unit` for `Array[String]`)
 
 **String-Keyed Hash Map (`PionMap` — open addressing FNV-1a, 64-bit value slots):**

@@ -3335,37 +3335,86 @@ PION_MINSIZE void *pion_arr_join(void *a_ptr, void *sep_ptr) {
     return out;
 }
 
-static PION_MINSIZE int pion_cmp_i64_qsort(const void *pa, const void *pb) {
-    int64_t a = *(const int64_t *)pa;
-    int64_t b = *(const int64_t *)pb;
-    return (a > b) - (a < b);
-}
-
-static PION_MINSIZE int pion_cmp_u8_qsort(const void *pa, const void *pb) {
-    uint8_t a = *(const uint8_t *)pa;
-    uint8_t b = *(const uint8_t *)pb;
-    return (int)a - (int)b;
-}
-
-static PION_MINSIZE int pion_cmp_i32_qsort(const void *pa, const void *pb) {
-    int32_t a = *(const int32_t *)pa;
-    int32_t b = *(const int32_t *)pb;
-    return (a > b) - (a < b);
-}
+/* Sorts of Int64 / Int32 arrays: an introsort with the comparison inlined (no qsort comparator call per
+ * comparison): median-of-three quicksort, recursion on the smaller side and a loop on the larger (stack depth
+ * O(log n)), heapsort once the depth passes 2*log2(n) (worst case O(n log n)), insertion sort under 24 elements.
+ * Equal integers are indistinguishable, so the result is the one qsort gives. Byte arrays are counted (O(n + 256)). */
+#define PION_SORT_SMALL 24
+#define PION_SORT_DEF(NAME, T)                                                                \
+    static PION_MINSIZE void NAME##_sift(T *a, size_t root, size_t n) {                                  \
+        T v = a[root];                                                                         \
+        for (;;) {                                                                             \
+            size_t c = 2 * root + 1;                                                           \
+            if (c >= n) break;                                                                 \
+            if (c + 1 < n && a[c] < a[c + 1]) c++;                                             \
+            if (!(v < a[c])) break;                                                            \
+            a[root] = a[c];                                                                    \
+            root = c;                                                                          \
+        }                                                                                      \
+        a[root] = v;                                                                           \
+    }                                                                                          \
+    static PION_MINSIZE void NAME(T *a, size_t n, int depth) {                                      \
+        while (n > PION_SORT_SMALL) {                                                          \
+            if (depth-- <= 0) {                                                                \
+                for (size_t i = n / 2; i-- > 0;) NAME##_sift(a, i, n);                         \
+                for (size_t e = n - 1; e > 0; e--) {                                           \
+                    T t = a[0];                                                                \
+                    a[0] = a[e];                                                               \
+                    a[e] = t;                                                                  \
+                    NAME##_sift(a, 0, e);                                                      \
+                }                                                                              \
+                return;                                                                        \
+            }                                                                                  \
+            size_t m = n / 2;                                                                  \
+            T x = a[0], y = a[m], z = a[n - 1];                                                \
+            T p = x < y ? (y < z ? y : (x < z ? z : x)) : (x < z ? x : (y < z ? z : y));       \
+            size_t i = 0, j = n - 1;                                                           \
+            for (;;) {                                                                         \
+                while (a[i] < p) i++;                                                          \
+                while (p < a[j]) j--;                                                          \
+                if (i >= j) break;                                                             \
+                T t = a[i];                                                                    \
+                a[i++] = a[j];                                                                 \
+                a[j--] = t;                                                                    \
+            }                                                                                  \
+            /* a[0..j] <= p <= a[j+1..n) */                                                    \
+            size_t left = j + 1;                                                               \
+            if (left < n - left) {                                                             \
+                NAME(a, left, depth);                                                          \
+                a += left;                                                                     \
+                n -= left;                                                                     \
+            } else {                                                                           \
+                NAME(a + left, n - left, depth);                                               \
+                n = left;                                                                      \
+            }                                                                                  \
+        }                                                                                      \
+        for (size_t i = 1; i < n; i++) {                                                       \
+            T v = a[i];                                                                        \
+            size_t k = i;                                                                      \
+            for (; k > 0 && v < a[k - 1]; k--) a[k] = a[k - 1];                                \
+            a[k] = v;                                                                          \
+        }                                                                                      \
+    }
+PION_SORT_DEF(pion_sort_i64, int64_t)
+PION_SORT_DEF(pion_sort_i32, int32_t)
 
 PION_MINSIZE void pion_arr_sort_int(void *a_ptr) {
     PionArray *a = (PionArray *)a_ptr;
     if (!a || a->len <= 1) return;
-    size_t sz = sizeof(int64_t);
-    int (*cmp)(const void *, const void *) = pion_cmp_i64_qsort;
+    size_t n = (size_t)a->len;
+    int depth = 0;
+    for (size_t k = n; k > 1; k >>= 1) depth += 2;
     if (a->elem_stride == 1) {
-        sz = 1;
-        cmp = pion_cmp_u8_qsort;
+        uint8_t *b = (uint8_t *)a->data;
+        size_t count[256] = {0};
+        for (size_t i = 0; i < n; i++) count[b[i]]++;
+        for (size_t v = 0, i = 0; v < 256; v++)
+            for (size_t c = count[v]; c > 0; c--) b[i++] = (uint8_t)v;
     } else if (a->elem_stride == 4) {
-        sz = sizeof(int32_t);
-        cmp = pion_cmp_i32_qsort;
+        pion_sort_i32((int32_t *)a->data, n, depth);
+    } else {
+        pion_sort_i64((int64_t *)a->data, n, depth);
     }
-    qsort(a->data, (size_t)a->len, sz, cmp);
 }
 
 static PION_MINSIZE int pion_cmp_str_qsort(const void *pa, const void *pb) {
