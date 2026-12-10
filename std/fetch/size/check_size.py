@@ -10,7 +10,10 @@ Builds the probes in this directory with `pionc build --release`, reads
     on (`absent` in `budget.json`): the proxy, redirect, plain-HTTP, stream and
     download code is registered as function values by `use_env_proxy` /
     `set_proxy`, `follow_redirects`, `allow_http`, `send_stream` and
-    `download`, so a program that calls none of them links none of it.
+    `download`, so a program that calls none of them links none of it, or
+  * a package listed in `no_code_from` contributes anything to a probe but its
+    constant initialiser, which the compiler links for every imported package
+    (`std/fs` is only reached through `download`).
 
     python3 std/fetch/size/check_size.py <pionc> [--report]
 """
@@ -32,7 +35,11 @@ def measure(pionc, prog, out_dir):
     d = json.loads(raw)
     pkg = [p for p in d["packages"] if p.get("base_name") == "fetch"]
     syms = [s["name"] for s in d["top_symbols"]]
-    return d["format"], d["total_bytes"], (pkg[0]["code_bytes"] if pkg else 0), syms
+    by_pkg = {}
+    for s in d["top_symbols"]:
+        if not s.get("init_consts_body"):
+            by_pkg.setdefault(s["pkg"].split("__")[0], []).append(s["name"])
+    return d["format"], d["total_bytes"], (pkg[0]["code_bytes"] if pkg else 0), syms, by_pkg
 
 
 def main():
@@ -44,7 +51,7 @@ def main():
     fails = []
     with tempfile.TemporaryDirectory() as tmp:
         for prog, spec in budget["programs"].items():
-            fmt, total, code, syms = measure(pionc, prog, tmp)
+            fmt, total, code, syms, by_pkg = measure(pionc, prog, tmp)
             cap = spec["fetch_code_bytes"].get(fmt)
             status = "no budget" if cap is None else ("ok" if code <= cap else "OVER")
             print("std/fetch size %-6s %-7s file=%d fetch=%d budget=%s %s" % (prog, fmt, total, code, cap, status))
@@ -54,6 +61,9 @@ def main():
                 hit = [s for s in syms if frag in s]
                 if hit:
                     fails.append("%s: links %s although it never turns that path on" % (prog, hit[0]))
+            for name in spec.get("no_code_from", []):
+                if by_pkg.get(name):
+                    fails.append("%s: links %s from std/%s although it never downloads" % (prog, by_pkg[name][0], name))
             for frag in spec.get("present", []):
                 if not any(frag in s for s in syms):
                     fails.append("%s: %s missing (the probe no longer exercises that path)" % (prog, frag))

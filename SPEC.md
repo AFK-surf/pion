@@ -3568,7 +3568,7 @@ each has `*_test.pion` tests and is `pionc fmt --check` clean.
     a close failure fails the download like a write failure), calls `on_progress(received, total)` after every piece (`total = -1` without `Content-Length`) and renames the file over `path` (`fs::rename`: POSIX `rename`, Windows `MoveFileExW` replace-existing, never a copy;
     a failure is `Io` with the `std/fs` cause) only after the whole body arrived;
     any error removes the temporary file and leaves `path` untouched;
-    for a non-2xx final status (or an invalid request) nothing is created and the capped body is returned in `body` (an invalid request fails with its own kind, not `Io`). Memory stays bounded: each piece is written as it arrives, so a 100 MiB plain-HTTP download peaks at about 2.4 MiB RSS on Linux x86_64 (a `hello` is 1.7 MiB);
+    for a non-2xx final status (or an invalid request) nothing is created and the capped body is returned in `body` (an invalid request fails with its own kind, not `Io`). Memory stays bounded: the body is written as it arrives, in writes of at least 64 KiB, so a 100 MiB plain-HTTP download peaks at about 2.4 MiB RSS on Linux x86_64 (a `hello` is 1.7 MiB);
     over HTTPS the TLS library's own buffers come on top (OpenSSL: about 9.3 MiB in all;
     macOS Network.framework: about 24 MiB). `std/fetch/e2e` checks a bound with client and server in one process.
     The temporary file is not `fsync`ed before the rename.

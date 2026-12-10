@@ -41,6 +41,15 @@ pub let MAX_HEAD_BYTES : Int = 262144
 
 let READ_CHUNK : Int = 65536
 
+/// Size of a download's writes (pieces are gathered up to it).
+let DOWNLOAD_WRITE_BYTES : Int = 65536
+
+/// The pieces of a download not yet written: `data[0, used)`.
+struct DownloadBuf {
+  data : Bytes
+  mut used : Int
+}
+
 /// One request. Build it with `request(method, url)`, adjust the fields and
 /// turn on what it needs (`allow_http`, `follow_redirects`, `use_env_proxy` /
 /// `set_proxy`), then `send` / `send_stream` / `download` it. Timeouts are
@@ -225,10 +234,10 @@ fn lift[T](r : Result[T, String], kind : ErrorKind) -> Result[T, FetchError] {
 
 // ---------------------------------------------------------------- requests
 
-/// A request with everything on, like `get`: `http://` and `https://`, up to
+/// A request with the same defaults as `get`: `http://` and `https://`, up to
 /// `DEFAULT_MAX_REDIRECTS` redirects followed, the proxy environment read
-/// (`use_env_proxy`); no timeouts, certificate verification on, in-memory body
-/// capped at 64 MiB, no body. `method` and `url` are validated by `send`.
+/// (`use_env_proxy`). Also no timeouts, certificate verification on, in-memory
+/// body capped at 64 MiB, no body; `method` and `url` are validated by `send`.
 /// `Request` is a mutable object: the setters change it in place. Turn a path
 /// off with `no_redirects`, `no_proxy` / `set_proxy`. A program that cares
 /// about size starts from `minimal` instead, which links none of these paths
@@ -237,12 +246,12 @@ pub fn request(method : String, url : String) -> Request {
   full(minimal(method, url))
 }
 
-/// A request with the least turned on, for programs that care about size:
-/// `https://` only (`allow_http` for `http://`), redirects returned as
-/// responses (`follow_redirects` to follow them), a direct connection
-/// whatever the proxy environment says (`use_env_proxy` / `set_proxy`). Each
-/// setter registers its code as a function value, so what is never turned on
-/// is never linked; otherwise the same as `request`.
+/// Not an alias of `request`: `https://` only, redirects not followed (a 3xx
+/// is the response), the proxy environment not read (a direct connection).
+/// For programs that care about size; turn each path on with `allow_http`,
+/// `follow_redirects`, `use_env_proxy` / `set_proxy`. Each setter registers
+/// its code as a function value, so what is never turned on is never linked.
+/// Otherwise the same as `request`.
 pub fn minimal(method : String, url : String) -> Request {
   Request::{
     method: method,
@@ -1435,8 +1444,8 @@ pub fn send_stream(
 /// `atomic_commit` / `atomic_abort`, the standard library's one
 /// write-then-rename path). Only once the request is valid and a 2xx head
 /// arrived is the temporary created, exclusively, in the same directory
-/// (`.<name>.tmp-<16 hex digits>`, `fs::is_atomic_temp`); each piece is
-/// written as it arrives; after the whole body it is flushed to the device
+/// (`.<name>.tmp-<16 hex digits>`, `fs::is_atomic_temp`); the body is
+/// written as it arrives, in writes of at least 64 KiB; after the whole body it is flushed to the device
 /// and renamed over `path` (keeping an existing `path`'s permission bits, a
 /// new file `0o666` under the umask). Any error removes it and leaves `path`
 /// untouched; a failure of the file is `Io` with the `std/fs` `cause`.
@@ -1462,16 +1471,50 @@ pub fn download(
       Ok(af) => af
       Err(e) => return Err(ferr_io(ErrorKind::Io, "create " + path + ": " + e.message, e))
     }
+    // Pieces (often 16 KiB: a TLS record, a socket read) are gathered in one
+    // fixed DOWNLOAD_WRITE_BYTES buffer, so each write is that size; a piece
+    // that size or larger with nothing pending is written as it is.
+    let pend = DownloadBuf::{ data: Bytes::new(DOWNLOAD_WRITE_BYTES), used: 0 }
+    let fail_write = fn(e : ioerr::IoError) -> FetchError {
+      ferr_io(ErrorKind::Io, "write " + af.temp_path + ": " + e.message, e)
+    }
     Ok(Sink::{
       put: fn(data : String, received : Int64, t : Int64) -> Result[Unit, FetchError] {
-        match fs::write_str(w, af.file, data) {
-          Ok(_) => ()
-          Err(e) => return Err(ferr_io(ErrorKind::Io, "write " + af.temp_path + ": " + e.message, e))
+        let len = data.length()
+        if pend.used == 0 && len >= DOWNLOAD_WRITE_BYTES {
+          match fs::write_str(w, af.file, data) {
+            Ok(_) => ()
+            Err(e) => return Err(fail_write(e))
+          }
+        } else {
+          let mut off = 0
+          while off < len {
+            let take = if len - off < DOWNLOAD_WRITE_BYTES - pend.used { len - off } else { DOWNLOAD_WRITE_BYTES - pend.used }
+            pend.data.copy_from_string(pend.used, data, off, take)
+            pend.used = pend.used + take
+            off = off + take
+            if pend.used == DOWNLOAD_WRITE_BYTES {
+              pend.used = 0
+              match fs::write_all(w, af.file, pend.data) {
+                Ok(_) => ()
+                Err(e) => return Err(fail_write(e))
+              }
+            }
+          }
         }
         on_progress(received, t)
         Ok(())
       },
       finish: fn() -> Result[Unit, FetchError] {
+        if pend.used > 0 {
+          let last = Bytes::new(pend.used)
+          pend.data.blit_to(last, 0, 0, pend.used)
+          pend.used = 0
+          match fs::write_all(w, af.file, last) {
+            Ok(_) => ()
+            Err(e) => return Err(fail_write(e))
+          }
+        }
         match fs::atomic_commit(w, af) {
           Ok(_) => Ok(())
           Err(e) => Err(ferr_io(ErrorKind::Io, "replace " + path + ": " + e.message, e))

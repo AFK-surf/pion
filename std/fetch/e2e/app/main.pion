@@ -422,6 +422,8 @@ fn serve_tls(w : World, cert : String, key : String, ready : Channel[Int], piece
         let _ = tls::tls_write(w, c, http_resp("200 OK", "", "bye"))
       } else if req.path == "/hello" {
         let _ = tls::tls_write(w, c, http_resp("200 OK", "", "hello-tls " + hdr(req, "host")))
+      } else if req.path == "/down" {
+        let _ = tls::tls_write(w, c, http_resp("302 Found", "Location: " + q(req, "to") + "\r\n", ""))
       } else if req.path == "/big" {
         let n = parse_i64(q(req, "n"))
         let _ = tls::tls_write(w, c, "HTTP/1.1 200 OK\r\nContent-Length: " + n.to_string() + "\r\nConnection: close\r\n\r\n")
@@ -786,6 +788,7 @@ fn proxies(w : World, base : String, proxy_port : Int, tls_port : Int, hits : At
   fetch::allow_http(lean)
   check(fetch::text(ok(fetch::send(w, lean), "minimal()")) == "hello-cl" && hits.load() == before + 2, "minimal() ignores the proxy environment")
   check(os::env_unset(w, "http_proxy") is Ok(_), "env_unset")
+  check(fetch::text(ok(fetch::send(w, fetch::request("GET", base + "/cl")), "request() on http://")) == "hello-cl" && hits.load() == before + 2, "request() allows http:// and connects directly without a proxy variable")
   let old_redirect = fails(fetch::send(w, fetch::request("GET", base + "/many/0")), fetch::ErrorKind::TooManyRedirects, "request() follows redirects")
   check(old_redirect.contains("after 10 redirects"), old_redirect)
   check(os::env_set(w, "http_proxy", purl) is Ok(_), "env_set")
@@ -987,8 +990,15 @@ fn secrets_stay_hidden(w : World, base : String) -> Unit {
   hidden(fails(get(w, "http://user:sec%zzret@127.0.0.1/"), fetch::ErrorKind::InvalidUrl, "bad URL with credentials"), "invalid-url error")
 }
 
-fn https_cases(w : World, tls_port : Int, dir : String) -> Unit {
+fn https_cases(w : World, tls_port : Int, dir : String, plain : String) -> Unit {
   let base = "https://localhost:" + tls_port.to_string()
+  // https -> http redirect: request() follows it, as on the previous release
+  // (no downgrade check); minimal() + follow_redirects refuses the plain hop.
+  let down = ok(fetch::send(w, direct("GET", base + "/down?to=" + plain + "/cl")), "https -> http redirect")
+  check(fetch::text(down) == "hello-cl" && down.url == plain + "/cl" && down.redirects == 1, "request() follows https -> http: " + down.url)
+  let strict = fetch::minimal("GET", base + "/down?to=" + plain + "/cl")
+  fetch::follow_redirects(strict, fetch::DEFAULT_MAX_REDIRECTS)
+  let _ = fails(fetch::send(w, strict), fetch::ErrorKind::HttpNotAllowed, "minimal() refuses an https -> http redirect")
   let h = ok(fetch::send(w, direct("GET", base + "/hello")), "https GET")
   check(fetch::text(h) == "hello-tls localhost:" + tls_port.to_string(), "https body " + fetch::text(h))
   match example_download(w, base + "/big?n=8388608", dir + "/tls.bin") {
@@ -1173,7 +1183,7 @@ fn run_all(w : World, cert : String, key : String, dir : String) -> Unit {
     secrets_stay_hidden(w, base)
     io_mixed(w, dir, base)
     if tls_port > 0 {
-      https_cases(w, tls_port, dir)
+      https_cases(w, tls_port, dir, base)
       let _ = fetch::send(w, direct("GET", "https://localhost:" + tls_port.to_string() + "/quit"))
     }
     quit_plain(w, p1)
