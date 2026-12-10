@@ -202,18 +202,33 @@ expect_eq "mkdirp race" "$(tr -d '\r' < "$W2/race1.out") $(tr -d '\r' < "$W2/rac
 
 # 10. write_atomic: two writers replacing one file 20 times each while a
 #     reader reads it 40 times: every read is exactly one writer's content,
-#     and no temporary file is left.
+#     and no temporary file is left. Timing-dependent (Windows sharing modes
+#     during a rename), so it repeats PION_FS_E2E_STRESS rounds on a pull
+#     request whose branch name contains "std-fs" (8 on Windows, 2 on POSIX,
+#     where F_FULLFSYNC makes a round take ~2 s), 1 elsewhere.
+STRESS="${PION_FS_E2E_STRESS:-}"
+if [ -z "$STRESS" ]; then
+  case "${GITHUB_HEAD_REF:-}" in
+    *std-fs*) if [ "$IS_WIN" = 1 ]; then STRESS=8; else STRESS=2; fi ;;
+    *) STRESS=1 ;;
+  esac
+fi
 mkdir "$W2/atomic"
 "$APP" atomic-write "$W2/atomic/state" 0 1 > /dev/null
-"$APP" atomic-write "$W2/atomic/state" 1 20 > "$W2/aw1.out" &
-P1=$!
-"$APP" atomic-write "$W2/atomic/state" 2 20 > "$W2/aw2.out" &
-P2=$!
-"$APP" atomic-read "$W2/atomic/state" 40 > "$W2/ar.out" || fail "atomic reader saw a torn or mixed file"
-wait "$P1" || fail "atomic writer 1"
-wait "$P2" || fail "atomic writer 2"
-expect_eq "write_atomic race" "$(tr -d '\r' < "$W2/aw1.out") $(tr -d '\r' < "$W2/aw2.out") $(tr -d '\r' < "$W2/ar.out")" "writer 1 ok writer 2 ok reader ok 40"
-expect_eq "write_atomic leaves no temporary" "$(ls -A "$W2/atomic")" "state"
+ROUND=0
+while [ "$ROUND" -lt "$STRESS" ]; do
+  "$APP" atomic-write "$W2/atomic/state" 1 20 > "$W2/aw1.out" &
+  P1=$!
+  "$APP" atomic-write "$W2/atomic/state" 2 20 > "$W2/aw2.out" &
+  P2=$!
+  "$APP" atomic-read "$W2/atomic/state" 40 > "$W2/ar.out" || fail "atomic reader saw a torn or mixed file (round $ROUND)"
+  wait "$P1" || fail "atomic writer 1 (round $ROUND)"
+  wait "$P2" || fail "atomic writer 2 (round $ROUND)"
+  expect_eq "write_atomic race (round $ROUND)" "$(tr -d '\r' < "$W2/aw1.out") $(tr -d '\r' < "$W2/aw2.out") $(tr -d '\r' < "$W2/ar.out")" "writer 1 ok writer 2 ok reader ok 40"
+  expect_eq "write_atomic leaves no temporary (round $ROUND)" "$(ls -A "$W2/atomic")" "state"
+  ROUND=$((ROUND + 1))
+done
+echo "std/fs e2e: write_atomic race: $STRESS round(s)"
 
 if [ "$IS_WIN" = 0 ]; then
   # 11. A write that fails midway (RLIMIT_FSIZE: the 200 KB write passes the

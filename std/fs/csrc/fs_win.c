@@ -1626,7 +1626,7 @@ static char *split_dir_u8(const char *path, const char **base) {
 
 /* Atomic replace (see the POSIX twin for the three steps). Windows:
  * `atomic_create` makes the `CREATE_NEW` temporary beside the target
- * (`GENERIC_READ | GENERIC_WRITE | DELETE`, not shared) and remembers whether
+ * (`GENERIC_READ | GENERIC_WRITE | DELETE`, shared for reading and deleting only) and remembers whether
  * an existing regular-file target is read-only; `atomic_commit` flushes it
  * (`FlushFileBuffers`), carries the read-only attribute over and renames the
  * open handle over the target (`FileRenameInfoEx` with POSIX semantics and
@@ -1684,7 +1684,11 @@ char *pion_fs_std_atomic_create(const char *path, int32_t len, const char *tname
         e = ERROR_NO_UNICODE_TRANSLATION;
     } else {
         wtmp = long_path(wtmp);
-        h = CreateFileW(wtmp, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        /* Share read and delete: once committed this handle is the target until
+         * it is closed, and other writers must be able to rename over it and
+         * readers to open it (as on POSIX); nobody else may write it. */
+        h = CreateFileW(wtmp, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h == INVALID_HANDLE_VALUE) e = GetLastError();
     }
     free(dir);
