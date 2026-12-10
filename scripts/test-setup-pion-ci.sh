@@ -36,6 +36,7 @@ import zipfile
 
 SCRIPT = os.path.abspath(sys.argv[1])
 PUBLISHER = os.path.abspath(sys.argv[2])
+STORE_STALL_S = 4  # a stalled object store: longer than the 1 s per-read wait the tests inject
 PY = sys.executable
 WIN = os.name == "nt"
 FAILS = []
@@ -57,10 +58,11 @@ def _thread_crash(args):
 threading.excepthook = _thread_crash
 
 
-def parallel(*fns, timeout=150, width=None):
+def parallel(*fns, timeout=600, width=None):
     """Run `fns` side by side and wait for all; returns their results in order. An exception in
     one (an assertion or a TimeoutExpired included) is recorded as a failure, never lost, and a
-    worker still running after `timeout` seconds is a failure too."""
+    worker still running after `timeout` seconds is a failure too (a hang detector only, far past
+    any slow machine; PION_SETUP_TEST_DEADLINE_S is the budget)."""
     import traceback
 
     results = [None] * len(fns)
@@ -241,6 +243,7 @@ class Storage:
     def __init__(self, mock):
         self.headers = []
         self.methods = []
+        self.faults = {}  # blob id -> "500" | "truncate" | "stall" | "redirect_http"
         store = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -262,6 +265,36 @@ class Storage:
                     self.end_headers()
                     return
                 aid = int(urllib.parse.urlparse(self.path).path.rsplit("/", 1)[1])
+                fault = store.faults.get(aid)
+                if fault == "500":
+                    self.send_response(500)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if fault == "redirect_http":  # a further hop to plain HTTP on a non-loopback host
+                    self.send_response(302)
+                    self.send_header("Location", "http://198.51.100.1/blob/1?sig=SECRETSIGHOP&se=1")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if fault == "stall":
+                    data = mock.blobs.get(aid) or b""
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data[:100])
+                    self.wfile.flush()
+                    time.sleep(STORE_STALL_S)  # past the client's per-read timeout
+                    self.close_connection = True
+                    return
+                if fault == "truncate":
+                    data = mock.blobs.get(aid) or b""
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data) + 1000))
+                    self.end_headers()
+                    self.wfile.write(data[: len(data) // 2])
+                    self.close_connection = True
+                    return
                 data = mock.blobs.get(aid)
                 code = 200 if data is not None else 404
                 data = data if data is not None else b""
@@ -290,10 +323,12 @@ class MockGitHub:
         self.extra = {}  # (tag, name) -> bytes served directly (v* tags, tampering, hand-made archives)
         self.faults = {}  # name -> "truncate" | "stall" | "trickle" | "500"
         self.upload_stall = set()
+        self.stalled_uploads = 0  # uploads that reached a stall (the case's ready point)
         self.upload_422 = set()  # names whose upload answers 422 without storing anything
         self.api_garbage = False
         self.commits = []
         self.orphan_tags = set()  # tags whose release was deleted (the tag remains)
+        self.artifacts = {}  # id -> artifact metadata (GET /actions/artifacts/<id>; the ZIP is blob `zip_blob`)
         self.requests = []  # (method, path, has Authorization)
         self.next_id = 100
         self.clock = 0
@@ -354,6 +389,17 @@ class MockGitHub:
                         if rest[:2] == ["releases", "tags"]:
                             rel = mock.releases.get(rest[2])
                             return self.js(200, mock.public(rel)) if rel else self.js(404, {"message": "Not Found"})
+                        if rest[:2] == ["actions", "artifacts"] and len(rest) in (3, 4):
+                            art = mock.artifacts.get(rest[2])
+                            if art is None:
+                                return self.js(404, {"message": "Not Found"})
+                            if len(rest) == 3:
+                                if not isinstance(art, dict):
+                                    return self.js(200, art)
+                                return self.js(200, {k: v for k, v in art.items() if k not in ("zip_blob", "location")})
+                            if rest[3] == "zip":  # like GitHub: a 302 to the object store on another origin, signed
+                                loc = art.get("location") or f"{mock.storage.url}/blob/{art['zip_blob']}?sig=SECRETSIG{art['zip_blob']}&se=1"
+                                return self.send(302, b"", extra=[("Location", loc)])
                         if rest[:3] == ["git", "ref", "tags"] and len(rest) == 4:
                             if rest[3] in mock.releases or rest[3] in mock.orphan_tags:
                                 return self.js(200, {"ref": "refs/tags/" + rest[3], "object": {"type": "commit", "sha": "0" * 40}})
@@ -412,8 +458,8 @@ class MockGitHub:
                             mock.stall.wait(0.01)
                     self.close_connection = True
                     return
-                if aid is not None:
-                    return self.send(302, b"", extra=[("Location", f"{mock.storage.url}/blob/{aid}?sig=x")])
+                if aid is not None:  # like GitHub: a signed object-store URL (the marker must never be logged)
+                    return self.send(302, b"", extra=[("Location", f"{mock.storage.url}/blob/{aid}?sig=SECRETSIG{aid}&se=1#frag")])
                 self.send(200, data, "application/octet-stream")
 
             def do_POST(self):
@@ -422,6 +468,7 @@ class MockGitHub:
                 parts = u.path.strip("/").split("/")
                 data = self.body()
                 if parts[:1] == ["upload"] and urllib.parse.parse_qs(u.query)["name"][0] in mock.upload_stall:
+                    mock.stalled_uploads += 1
                     mock.stall.wait(30)
                     return
                 with mock.lock:
@@ -467,6 +514,27 @@ class MockGitHub:
     def new_id(self):
         self.next_id += 1
         return self.next_id
+
+    def add_artifact(self, name, zip_bytes, run_id="777", head_sha=None, expired=False, digest="auto", meta=None, store_fault=None,
+                     location=None):
+        """An artifact of workflow run `run_id`; returns its ID (a string, as a job output is)."""
+        with self.lock:
+            aid, bid = self.new_id(), self.new_id()
+            self.blobs[bid] = zip_bytes
+            overrides = meta
+            meta = {"id": aid, "name": name, "expired": expired, "size_in_bytes": len(zip_bytes),
+                    "workflow_run": {"id": int(run_id), "head_sha": head_sha}, "zip_blob": bid}
+            if digest == "auto":
+                meta["digest"] = "sha256:" + hashlib.sha256(zip_bytes).hexdigest()
+            elif digest is not None:
+                meta["digest"] = digest
+            meta.update(overrides or {})
+            if store_fault:
+                self.storage.faults[bid] = store_fault
+            if location:
+                meta["location"] = location
+            self.artifacts[str(aid)] = meta
+            return str(aid)
 
     def rel(self, rev_or_digit, req=None):
         """The shard release (`ci-toolchains-<digit>`), created as the publisher (or an earlier run) would."""
@@ -666,6 +734,29 @@ def alive(pid):
         return True
 
 
+UNTIL_REACHED_CAP_S = 64
+
+
+def until_reached(name, run, reached, first):
+    """A watchdog case that must not race the start-up of what it stops: run(deadline_s) with a
+    deadline doubled from `first` (never past UNTIL_REACHED_CAP_S) until reached(result) says the
+    process got to the point the case is about (a stand-in wrote its ready marker, the stalled
+    request arrived) before the deadline fired. On a slow machine this costs a longer deadline,
+    never a false failure; the assertions then judge behaviour, with time bounds relative to the
+    deadline used. Never reaching it, even at the cap, is a failure `<name>.reached` (returns
+    None): a process that cannot get there must not pass some other way."""
+    d = first
+    while True:
+        res = run(d)
+        if reached(res):
+            check(f"{name}.reached", True)
+            return res, d
+        if d >= UNTIL_REACHED_CAP_S:
+            check(f"{name}.reached", False, f"not reached with a {d} s deadline (doubled from {first} s)")
+            return None, d
+        d = min(d * 2, UNTIL_REACHED_CAP_S)
+
+
 def gone_within(pid, seconds=5.0):
     end = time.time() + seconds
     while time.time() < end:
@@ -762,13 +853,24 @@ def publisher_env(plat_env=("Linux", "X64"), **extra):
     return e
 
 
-def publish(tmp, mock, rev, plat_env, data, keep=None, extra_env=None, label=True, extra_args=()):
-    """`ci-toolchain.py run` on a main push in a checkout whose HEAD is `rev`, with the
+class Pub:
+    """What publish() saw: the two CI steps' combined output and exit code (the stage's when it
+    failed), and argv[0] of every process each of them started."""
+
+    def __init__(self, stage, pub, stage_children, children, own):
+        self.stage, self.pub = stage, pub
+        self.stdout = stage.stdout + (pub.stdout if pub else "")
+        self.stderr = stage.stderr + (pub.stderr if pub else "")
+        self.returncode = stage.returncode if stage.returncode != 0 or pub is None else pub.returncode
+        self.stage_children, self.children, self.own = stage_children, children, own
+
+
+def stage_dir(tmp, rev, plat_env, data, label=True, extra_env=None, extra_args=()):
+    """`ci-toolchain.py stage` on a main push in a checkout whose HEAD is `rev`, with the
     `--release` build and package-release.sh stood in for: the package it builds is `data`
-    (relabelled as rev's package for the platform unless label=False). Everything after that
-    (identity check, upload, verification, pruning) is the real publisher."""
+    (relabelled as rev's package for the platform unless label=False). Returns (work dir,
+    publisher path, the stage's CompletedProcess, its children, its own binaries)."""
     plat = {("Linux", "X64"): "linux-x86_64", ("Linux", "ARM64"): "linux-arm64"}[plat_env]
-    name = f"pion-{rev}-{plat}.tar.gz"
     data = relabel(data, rev, plat) if label else data
     work = tempfile.mkdtemp(dir=tmp, prefix="run-")
     publisher, _ = pub_repo(work, rev)
@@ -779,18 +881,67 @@ def publish(tmp, mock, rev, plat_env, data, keep=None, extra_env=None, label=Tru
     os.chmod(pionc, 0o755)
     for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
         write(os.path.join(work, "out", need))
-    audit = os.path.join(work, "children.log")
-    argv = [PY, "-c", AUDIT_BOOT, audit, publisher, "run", "--pionc", pionc, "--out-dir", os.path.join(work, "out"), "--dist", os.path.join(work, "dist"),
-            "--repo", "o/r", "--api", mock.url + "/api"]
+    audit = os.path.join(work, "stage-children.log")
+    argv = [PY, "-c", AUDIT_BOOT, audit, publisher, "stage", "--pionc", pionc, "--out-dir", os.path.join(work, "out"),
+            "--dist", os.path.join(work, "dist"), *extra_args]
+    env = publisher_env(plat_env, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", GITHUB_SHA=rev, FAKE_PKG=os.path.join(work, "pkg.bin"),
+                        FAKE_PKG_NAME=f"pion-0.1.0-g{rev[:12]}-{plat}.tar.gz", **(extra_env or {}))
+    r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=90)
+    return work, publisher, r, read_lines(audit), {pionc, os.path.join(work, "out", "pionc_release")}
+
+
+def zip_of(entries):
+    """A ZIP as upload-artifact makes one: (name, data[, unix mode]) entries, deflated."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for e in entries:
+            zi = zipfile.ZipInfo(e[0])
+            zi.external_attr = (e[2] if len(e) > 2 else (stat.S_IFREG | 0o644)) << 16
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(zi, e[1])
+    return buf.getvalue()
+
+
+def stage_zip(work):
+    """The artifact its bootstrap job uploads: the stage directory's files at the ZIP's root."""
+    d = os.path.join(work, "dist")
+    return zip_of([(n, open(os.path.join(d, n), "rb").read()) for n in sorted(os.listdir(d))])
+
+
+PUBLISH_RUN_ID = "777"
+
+
+def run_publish(work, publisher, mock, rev, plat_env=("Linux", "X64"), keep=None, extra_env=None, extra_args=(), artifacts=None):
+    """`ci-toolchain.py publish` as toolchain-publish runs it on a main push (GITHUB_SHA = `rev`,
+    the checkout's HEAD; GITHUB_RUN_ID = PUBLISH_RUN_ID), taking each platform's package by the
+    artifact ID in `artifacts` ({platform: id}; default: `work`'s stage uploaded for the platform
+    of `plat_env`). Returns (CompletedProcess, argv[0] of every process it started)."""
+    if artifacts is None:
+        plat = {("Linux", "X64"): "linux-x86_64", ("Linux", "ARM64"): "linux-arm64"}[plat_env]
+        artifacts = {plat: mock.add_artifact("toolchain-" + plat, stage_zip(work), head_sha=rev)}
+    audit = os.path.join(work, "publish-children.log")
+    argv = [PY, "-c", AUDIT_BOOT, audit, publisher, "publish", "--repo", "o/r", "--api", mock.url + "/api"]
     if keep:
         argv += ["--keep", str(keep)]
     argv += list(extra_args)
-    env = publisher_env(plat_env, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", FAKE_PKG=os.path.join(work, "pkg.bin"),
-                        FAKE_PKG_NAME=f"pion-0.1.0-g{rev[:12]}-{plat}.tar.gz", **(extra_env or {}))
+    extra = dict(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", GITHUB_SHA=rev, GITHUB_RUN_ID=PUBLISH_RUN_ID)
+    extra.update({"PION_TOOLCHAIN_ARTIFACT_" + p.upper().replace("-", "_"): v for p, v in artifacts.items()})
+    extra.update(extra_env or {})
+    env = publisher_env(plat_env, **extra)
     r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=90)
-    r.children = read_lines(audit)  # argv[0] of every process the publisher started
-    r.own = {pionc, os.path.join(work, "out", "pionc_release")}
-    return r, name
+    return r, read_lines(audit)
+
+
+def publish(tmp, mock, rev, plat_env, data, keep=None, extra_env=None, label=True, extra_args=()):
+    """Both CI steps, as `main` push CI runs them: `stage` in the (read-only) bootstrap job, then
+    `publish` of its --dist in toolchain-publish. Everything but the stood-in build is real."""
+    plat = {("Linux", "X64"): "linux-x86_64", ("Linux", "ARM64"): "linux-arm64"}[plat_env]
+    name = f"pion-{rev}-{plat}.tar.gz"
+    work, publisher, st, st_children, own = stage_dir(tmp, rev, plat_env, data, label, extra_env, extra_args)
+    pub, children = (None, [])
+    if st.returncode == 0:
+        pub, children = run_publish(work, publisher, mock, rev, plat_env, keep, extra_env)
+    return Pub(st, pub, st_children, children, own), name
 
 
 def fetch(tmp, inputs, **env_extra):
@@ -818,7 +969,7 @@ def hook(event, args):
     if event == "subprocess.Popen":
         with open(log, "a") as f:
             f.write(str(list(args[1])[0] if not isinstance(args[1], (str, bytes)) else args[1]) + "\n")
-    elif event == "os.posix_spawn" or event == "os.exec" or event == "os.system":
+    elif event in ("os.posix_spawn", "os.exec", "os.system", "os.spawn", "os.fork", "os.forkpty", "os.startfile", "os.popen"):
         with open(log, "a") as f:
             f.write(event + "\n")
 sys.addaudithook(hook)
@@ -913,6 +1064,10 @@ def gate_tests(tmp):
     # c4: the input moved out of the set (one file deleted, one added): still a change to it.
     g("mv", "scripts/ci-toolchain.py", "scripts/moved.py")
     g("commit", "-q", "-m", "c4"); c4 = g("rev-parse", "HEAD")
+    # c5: a new file under an input directory whose name git would quote or a line split would cut.
+    odd = ".github/actions/setup-pion/odd na\u00efve\nname.txt" if not WIN else ".github/actions/setup-pion/odd na\u00efve name.txt"
+    write(os.path.join(repo, *odd.split("/")), b"x")
+    g("add", "-A"); g("commit", "-q", "-m", "c5"); c5 = g("rev-parse", "HEAD")
 
     def gate(head, ev, payload):
         g("checkout", "-q", "--detach", head)
@@ -926,6 +1081,7 @@ def gate_tests(tmp):
         "pr_related": (c3, "pull_request", {"pull_request": {"base": {"sha": c1}}}, True),
         "pr_unrelated": (c2, "pull_request", {"pull_request": {"base": {"sha": c1}}}, False),
         "rename_out_of_set": (c4, "push", {"before": c3}, True),
+        "odd_file_name": (c5, "push", {"before": c4}, True),
         "merge_group_related": (c3, "merge_group", {"merge_group": {"base_sha": c2, "head_sha": c3}}, True),
         "merge_group_unrelated": (c2, "merge_group", {"merge_group": {"base_sha": c1, "head_sha": c2}}, False),
         "new_branch": (c2, "push", {"before": "0" * 40}, True),
@@ -1017,8 +1173,10 @@ time.sleep(60)
     check("tc.watchdog.reports_before_cleanup", miss is not None and float(miss.group(1)) < 0.15 + 5, r.stdout + r.stderr)
     check("tc.watchdog.cleanup_window_bounded", r.returncode == 0 and total is not None and total < 0.15 + 0.5 + 5, (total, r.stdout + r.stderr))
 
-    # 3. A process creation that hangs (here 1.2 s) holds the guard's lock: the deadline still
-    #    reports at once, and the child, once created, is killed rather than left running.
+    # 3. A process creation that hangs holds the guard's lock: the deadline still reports. A
+    #    handshake, not a clock: the stuck creation is released only by the report itself (or,
+    #    were the report held behind it, by a 20 s cap, which the check tells apart); the child,
+    #    once created, is killed rather than left running.
     script2 = os.path.join(tmp, "slow-spawn.py")
     pidf = os.path.join(tmp, "slow-spawn.pid")
     write(script2, (r"""
@@ -1026,15 +1184,21 @@ import importlib.util, sys, time
 spec = importlib.util.spec_from_file_location("sp", sys.argv[1])
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+import threading
 real = m.popen_group
+reported = threading.Event()
 def slow(argv, **kw):
-    time.sleep(1.2)  # a hung CreateProcess / fork
+    # A hung CreateProcess / fork, until the deadline has been reported.
+    print("RELEASED_BY_REPORT" if reported.wait(20) else "RELEASED_BY_CAP", flush=True)
     p = real(argv, **kw)
     open(sys.argv[2], "w").write(str(p.pid))
     return p
 m.popen_group = slow
 t0 = time.time()
-w = m.Watchdog(lambda: print("MISS %.3f" % (time.time() - t0), flush=True), 0, grace_s=3)
+def report():
+    print("MISS %.3f" % (time.time() - t0), flush=True)
+    reported.set()
+w = m.Watchdog(report, 0, grace_s=3)
 w.arm(0.15)
 try:
     w.guard.spawn([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -1045,7 +1209,7 @@ time.sleep(60)
 """).encode())
     r2 = subprocess.run([sys.executable, script2, SCRIPT, pidf], capture_output=True, text=True, timeout=60)
     miss2 = re.search(r"MISS ([0-9.]+)", r2.stdout)
-    check("tc.watchdog.report_not_held_by_stuck_spawn", miss2 is not None and float(miss2.group(1)) < 1.0, r2.stdout + r2.stderr)
+    check("tc.watchdog.report_not_held_by_stuck_spawn", miss2 is not None and "RELEASED_BY_REPORT" in r2.stdout, r2.stdout + r2.stderr)
     cpid = int(open(pidf).read()) if os.path.exists(pidf) else None
     check("tc.watchdog.late_child_killed", cpid is None or gone_within(cpid), f"child {cpid} of a creation that finished after the deadline survived")
 
@@ -1303,8 +1467,10 @@ def publisher_tests(tmp, mock):
     # it just made, unpacked in its own pion-ci-identity- directory; never anything read back.
     def own_only(children, own):
         return all(c in own or c == "sh" or (os.sep + "pion-ci-identity-" in c and c.endswith(os.sep + "pionc")) for c in children)
-    check("tc.publish.executes_own_build_only", p1.children and own_only(p1.children, p1.own)
-          and any("pion-ci-identity-" in c for c in p1.children) and not any("pion-ci-verify-" in c for c in p1.children), p1.children)
+    check("tc.stage.executes_own_build_only", p1.stage_children and own_only(p1.stage_children, p1.own)
+          and any("pion-ci-identity-" in c for c in p1.stage_children), p1.stage_children)
+    # The process holding the write token starts no process at all.
+    check("tc.publish.executes_nothing", p1.pub is not None and p1.children == [], p1.children)
     rel = mock.releases.get("ci-toolchains-a")
     check("tc.publish.release", rel and rel["prerelease"] is True and rel["make_latest"] == "false" and rel["draft"] is False and rel["target_commitish"] == rev, rel and mock.public(rel))
     check("tc.publish.only_its_shard", sorted(mock.releases) == ["ci-toolchains-a"], sorted(mock.releases))
@@ -1386,19 +1552,53 @@ def publisher_tests(tmp, mock):
         pm, _ = publish(tmp, mock, rev7, ("Linux", "X64"), data, label=False)
         check(f"tc.run.identity_{label}_refused", pm.returncode == 1 and "would be refused by setup-pion's fetch" in pm.stdout
               and "publish done" not in pm.stdout and len(mock.writes(0)) == n_w, pm.stdout + pm.stderr)
+    # PION_TOOLCHAIN_READ_TIMEOUT_S can only shorten the 10 s wait; anything unusable is 10.
+    ct_rt = load_module(PUBLISHER, "ci_toolchain_read_timeout")
+    want_rt = {"": 10.0, "1": 1.0, "0.2": 1.0, "3.5": 3.5, "60": 10.0, "nan": 10.0, "NaN": 10.0, "inf": 10.0, "-inf": 10.0, "x": 10.0}
+    got_rt = {}
+    saved_rt = os.environ.get("PION_TOOLCHAIN_READ_TIMEOUT_S")
+    try:
+        for v in want_rt:
+            os.environ["PION_TOOLCHAIN_READ_TIMEOUT_S"] = v
+            got_rt[v] = ct_rt.read_timeout_s()
+    finally:
+        if saved_rt is None:
+            os.environ.pop("PION_TOOLCHAIN_READ_TIMEOUT_S", None)
+        else:
+            os.environ["PION_TOOLCHAIN_READ_TIMEOUT_S"] = saved_rt
+    check("tc.publish.read_timeout_env", got_rt == want_rt, got_rt)
+    # until_reached itself: exhausting the cap is a failure, the deadlines it tries are capped.
+    tried = []
+    with CHECK_LOCK:
+        n_fail = len(FAILS)
+    got = until_reached("tc.until_reached_probe", lambda d: tried.append(d) or d, lambda r: False, 6)
+    with CHECK_LOCK:
+        probe = [f for f in FAILS[n_fail:] if f.startswith("tc.until_reached_probe.reached")]
+        for f in probe:
+            FAILS.remove(f)
+    check("tc.until_reached_exhausted_fails", got == (None, 64) and tried == [6, 12, 24, 48, 64] and len(probe) == 1, (got, tried, probe))
+    tried.clear()
+    got = until_reached("tc.until_reached_probe_ok", lambda d: tried.append(d) or d, lambda r: r >= 8, 2)
+    check("tc.until_reached_stops_when_reached", got == (8, 8) and tried == [2, 4, 8], (got, tried))
+
     # P5g. The executing check of its own package runs under the publisher's watchdog: a hung
     # compiler in the package it just built is killed with its tree at the deadline.
     revh = "bf" * 20
-    piddir = tempfile.mkdtemp(dir=tmp, prefix="hang-selftest-")
-    t0 = time.time()
-    ph, _ = publish(tmp, mock, revh, ("Linux", "X64"), relabel(good, revh, mode="hang"), label=False, extra_args=["--deadline-s", "4"],
-                    extra_env={"JOB_START_EPOCH": str(int(time.time())), "SETUP_PION_TEST_PIDDIR": piddir})
-    dt = time.time() - t0
-    pid_file = os.path.join(piddir, "hang.pid")
-    pid = int(open(pid_file).read()) if os.path.exists(pid_file) else None
-    check("tc.run.watchdog_stops_hung_selftest", ph.returncode == 1 and "stopped by the watchdog" in ph.stdout and pid is not None and dt < 4 + BACKSTOP_S,
-          (round(dt, 1), pid, ph.stdout[-300:], ph.stderr[-300:]))
-    check("tc.run.watchdog_killed_selftest_tree", pid is None or gone_within(pid), f"self-test stand-in pid {pid} survived the watchdog")
+
+    def hung_selftest(d):
+        piddir = tempfile.mkdtemp(dir=tmp, prefix="hang-selftest-")
+        t0 = time.time()
+        ph, _ = publish(tmp, mock, revh, ("Linux", "X64"), relabel(good, revh, mode="hang"), label=False, extra_args=["--deadline-s", str(d)],
+                        extra_env={"JOB_START_EPOCH": str(int(time.time())), "SETUP_PION_TEST_PIDDIR": piddir})
+        pid_file = os.path.join(piddir, "hang.pid")
+        return ph, time.time() - t0, int(open(pid_file).read()) if os.path.exists(pid_file) else None
+
+    res, dh = until_reached("tc.run.hung_selftest", hung_selftest, lambda r: r[2] is not None, 4)
+    if res is not None:
+        ph, dt, pid = res
+        check("tc.run.watchdog_stops_hung_selftest", ph.returncode == 1 and "stopped by the watchdog" in ph.stdout and dt < dh + BACKSTOP_S,
+              (dh, round(dt, 1), pid, ph.stdout[-300:], ph.stderr[-300:]))
+        check("tc.run.watchdog_killed_selftest_tree", gone_within(pid), f"self-test stand-in pid {pid} survived the watchdog")
 
     # P5f. The publisher reads published assets with the fetch's bounded download: a `.sha256`
     # with the right line padded past TOOLCHAIN_SHA_MAX is a failure, never "done".
@@ -1509,39 +1709,43 @@ def publisher_tests(tmp, mock):
 
 def hung_build_test(tmp, _shared_mock, deadline_s=6):
     def hung_build():
-        # Its own mock and checkout: `run` builds the checked-out HEAD.
-        mock = MockGitHub()
+        # Its own checkout: `stage` builds the checked-out HEAD.
         publisher, _ = pub_repo(os.path.join(tmp, "hb"))
-        # A hung `--release` build: the watchdog kills its whole process tree (Windows: taskkill /T /F).
-        hang_dir = os.path.join(tmp, "hang-build")
-        os.makedirs(os.path.join(hang_dir, "bin"), exist_ok=True)
-        hang_pionc = write_fake_pionc(os.path.join(hang_dir, "bin", "pionc" + EXE), mode="hang")
-        for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
-            write(os.path.join(hang_dir, "out", need))
-        t0 = time.time()
-        hb = subprocess.run([PY, publisher, "run", "--pionc", hang_pionc, "--out-dir", os.path.join(hang_dir, "out"),
-                             "--repo", "o/r", "--api", mock.url + "/api", "--deadline-s", str(deadline_s)],
-                            env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time()))),
-                            capture_output=True, text=True, timeout=60)
-        dt = time.time() - t0
-        pid_file = os.path.join(hang_dir, "hang.pid")
-        pid = int(open(pid_file).read()) if os.path.exists(pid_file) else None
-        check("tc.run.watchdog_stops_hung_build", hb.returncode == 1 and "stopped by the watchdog" in hb.stdout and dt < deadline_s + BACKSTOP_S,
-              (round(dt, 1), hb.stdout[-400:], hb.stderr[-400:]))
-        check("tc.run.watchdog_build_started", pid is not None, (pid_file, hb.stdout[-300:]))
-        check("tc.run.watchdog_killed_tree", pid is None or gone_within(pid), f"build stand-in pid {pid} survived the watchdog")
-        mock.close()
+        # A hung `--release` build: the watchdog kills its whole process tree (Windows: job object).
+        def attempt(d):
+            hang_dir = tempfile.mkdtemp(dir=tmp, prefix="hang-build-")
+            os.makedirs(os.path.join(hang_dir, "bin"), exist_ok=True)
+            hang_pionc = write_fake_pionc(os.path.join(hang_dir, "bin", "pionc" + EXE), mode="hang")
+            for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
+                write(os.path.join(hang_dir, "out", need))
+            t0 = time.time()
+            hb = subprocess.run([PY, publisher, "stage", "--pionc", hang_pionc, "--out-dir", os.path.join(hang_dir, "out"),
+                                 "--dist", os.path.join(hang_dir, "dist"), "--deadline-s", str(d)],
+                                env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time()))),
+                                capture_output=True, text=True, timeout=d + 60)
+            pid_file = os.path.join(hang_dir, "hang.pid")
+            return hb, time.time() - t0, pid_file, int(open(pid_file).read()) if os.path.exists(pid_file) else None
+
+        res, dl = until_reached("tc.stage.hung_build", attempt, lambda r: r[3] is not None, deadline_s)
+        if res is None:
+            return
+        hb, dt, pid_file, pid = res
+        check("tc.stage.watchdog_stops_hung_build", hb.returncode == 1 and "stopped by the watchdog" in hb.stdout and dt < dl + BACKSTOP_S,
+              (dl, round(dt, 1), hb.stdout[-400:], hb.stderr[-400:]))
+        check("tc.stage.watchdog_build_started", pid is not None, (pid_file, hb.stdout[-300:]))
+        check("tc.stage.watchdog_killed_tree", pid is None or gone_within(pid), f"build stand-in pid {pid} survived the watchdog")
 
     return hung_build
 
 
 def publisher_run_tests(tmp, mock):
-    """`ci-toolchain.py run`: the gate, the token kept from children, the time budget."""
+    """The two entry points: the gate, the token kept from children (and out of `stage`), what
+    `publish` accepts from its --dist, the time budget."""
     good = toolchain_tarball("pion-0.1.0-gx-linux-x86_64")
     if WIN_SUBSET:
         return parallel(hung_build_test(tmp, mock, deadline_s=6))
     PUBLISHER, head = pub_repo(tmp)  # a checkout whose HEAD the tests know
-    # P8. The token goes only to the API / upload host, never across a redirect, never to children.
+    # P8. No child of `stage` sees a token (it needs none; a stray one is dropped at start-up).
     e = publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main", JOB_START_EPOCH=str(int(time.time())))
     probe = os.path.join(tmp, "env-probe")
     os.makedirs(probe, exist_ok=True)
@@ -1549,60 +1753,339 @@ def publisher_run_tests(tmp, mock):
     fake_pionc = write_fake_pionc(os.path.join(probe, "bin", "pionc" + EXE), mode="envdump")
     for need in ("qbe", "libpionrt.a", "libpionrt_cli.a"):
         write(os.path.join(probe, "out", need))
-    n0 = len(mock.requests)
-    pe = subprocess.run([PY, PUBLISHER, "run", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"),
-                         "--repo", "o/r", "--api", mock.url + "/api"],
+    pe = subprocess.run([PY, PUBLISHER, "stage", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", os.path.join(probe, "dist")],
                         env=e, capture_output=True, text=True, timeout=60)
     child = open(os.path.join(probe, "child-env.json")).read() if os.path.exists(os.path.join(probe, "child-env.json")) else ""
     check("tc.token.not_in_child_env", child and "test-token" not in child and "GH_TOKEN" not in child, (child[:200], pe.stdout[-500:]))
-    check("tc.run.build_failure_soft", pe.returncode == 1 and "pionc --release build: exit 1" in pe.stdout and not mock.writes(n0), pe.stdout + pe.stderr)
+    check("tc.stage.build_failure_soft", pe.returncode == 1 and "pionc --release build: exit 1" in pe.stdout
+          and not os.listdir(os.path.join(probe, "dist")) if os.path.isdir(os.path.join(probe, "dist")) else pe.returncode == 1, pe.stdout + pe.stderr)
 
-    # P9. Only a push to main publishes, decided before any request: PR, workflow_dispatch (even on
-    # main), another branch, PION_TOOLCHAIN_PUBLISH=off -> no API call at all; and there is no flag
-    # that overrides it (`--force` is not an option).
-    rf = subprocess.run([PY, PUBLISHER, "run", "--pionc", fake_pionc, "--force", "--repo", "o/r", "--api", mock.url + "/api"],
-                        env=publisher_env(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge"), capture_output=True, text=True, timeout=30)
-    check("tc.run.no_force_flag", rf.returncode == 2 and "unrecognized arguments: --force" in rf.stderr, rf.stdout + rf.stderr)
+    # P9. Only a push to main stages or publishes, decided before anything else: PR, merge queue,
+    # workflow_dispatch (even on main), another branch, PION_TOOLCHAIN_PUBLISH=off -> no build, no
+    # API call at all; and no flag overrides it (`--force` is not an option of either).
+    for cmd in ("stage", "publish"):
+        rf = subprocess.run([PY, PUBLISHER, cmd, "--force"] + (["--pionc", fake_pionc] if cmd == "stage" else []),
+                            env=publisher_env(GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/1/merge"), capture_output=True, text=True, timeout=30)
+        check(f"tc.{cmd}.no_force_flag", rf.returncode == 2 and "unrecognized arguments: --force" in rf.stderr, rf.stdout + rf.stderr)
     for label, extra in (("pr", {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"}),
+                         ("merge_group", {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-1"}),
                          ("dispatch", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"}),
                          ("no_event", {}),
                          ("branch", {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/dev"}),
                          ("off", {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "PION_TOOLCHAIN_PUBLISH": "off"})):
         n0 = len(mock.requests)
-        r = subprocess.run([PY, PUBLISHER, "run", "--pionc", fake_pionc, "--rev", "e2" * 20, "--repo", "o/r", "--api", mock.url + "/api"],
-                           env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), capture_output=True, text=True, timeout=30)
-        check(f"tc.run.gate_{label}", r.returncode == 0 and "not publishing:" in r.stdout and len(mock.requests) == n0, (r.stdout, mock.requests[n0:]))
+        rs = subprocess.run([PY, PUBLISHER, "stage", "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", os.path.join(tmp, "gate-dist")],
+                            env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), capture_output=True, text=True, timeout=30)
+        rp = subprocess.run([PY, PUBLISHER, "publish", "--dist", os.path.join(tmp, "gate-dist"), "--repo", "o/r", "--api", mock.url + "/api"],
+                            env=publisher_env(JOB_START_EPOCH=str(int(time.time())), GITHUB_SHA=head, **extra), capture_output=True, text=True, timeout=30)
+        check(f"tc.gate.{label}", rs.returncode == 0 and "not staging:" in rs.stdout and not os.path.exists(os.path.join(tmp, "gate-dist"))
+              and rp.returncode == 0 and "not publishing:" in rp.stdout and len(mock.requests) == n0, (rs.stdout, rp.stdout, mock.requests[n0:]))
 
-    # P9b. `run` builds only the checked-out HEAD: --rev or GITHUB_SHA naming another commit fails
-    # before anything is built or packaged (no archive, no request), dry run or not.
+    # P9b. `stage` builds only the checked-out HEAD: --rev or GITHUB_SHA naming another commit fails
+    # before anything is built or packaged (no archive), dry run or not.
     other = ("0" if head[0] != "0" else "1") * 40
-    for label, args, extra in (("rev", ["run", "--dry-run", "--rev", other], {}), ("github_sha", ["run", "--dry-run"], {"GITHUB_SHA": other}),
-                               ("run_rev", ["run", "--rev", other, "--repo", "o/r", "--api", mock.url + "/api"],
-                                {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"})):
+    for label, args, extra in (("rev", ["--dry-run", "--rev", other], {}), ("github_sha", ["--dry-run"], {"GITHUB_SHA": other}),
+                               ("push_rev", ["--rev", other], {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"})):
         dist = tempfile.mkdtemp(dir=tmp, prefix="dist-rev-")
-        n0 = len(mock.requests)
-        r = subprocess.run([PY, PUBLISHER, *args, "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", dist],
+        r = subprocess.run([PY, PUBLISHER, "stage", *args, "--pionc", fake_pionc, "--out-dir", os.path.join(probe, "out"), "--dist", dist],
                            env=publisher_env(JOB_START_EPOCH=str(int(time.time())), **extra), capture_output=True, text=True, timeout=60)
-        check(f"tc.run.head_only_{label}", r.returncode == 1 and f"{other} is not the checked-out commit {head}" in r.stdout
-              and os.listdir(dist) == [] and len(mock.requests) == n0, r.stdout + r.stderr)
+        check(f"tc.stage.head_only_{label}", r.returncode == 1 and f"{other} is not the checked-out commit {head}" in r.stdout
+              and os.listdir(dist) == [], r.stdout + r.stderr)
+
+    # P9c. `publish` takes each platform's package only by the artifact ID its bootstrap job
+    # output, and only after checking the artifact (this run, this commit, its exact name, not
+    # expired, the server's digest of the bytes downloaded) and reading the two expected entries
+    # of its ZIP in memory. Every case: the other platform's good artifact is published, this one
+    # is not; nothing outside the publisher's own temporary directory changes (the checkout's
+    # scripts included); no process is started; the store never sees the token.
+    def tree(root, skip):
+        out = {}
+        for dp, dns, fns in os.walk(root):
+            dns[:] = [d for d in dns if os.path.join(dp, d) != skip]
+            for n in fns:
+                pth = os.path.join(dp, n)
+                with open(pth, "rb") as f:
+                    out[os.path.relpath(pth, root)] = hashlib.sha256(f.read()).hexdigest()
+        return out
+
+    case_no = [0x40]
+
+    def art_case(label, bad, want, expect_fail=True):
+        """`bad(rev, mock)` -> the x86_64 artifact ID (or None: no artifact) for a fresh commit."""
+        case_no[0] += 1
+        rev = ("%02x" % case_no[0]) * 20
+        work = tempfile.mkdtemp(dir=tmp, prefix=f"art-{label}-")
+        publisher, _ = pub_repo(work, rev)
+        tmpdir = os.path.join(work, "tmp")
+        os.makedirs(tmpdir)
+        good_arm = mock.add_artifact("toolchain-linux-arm64", zip_of([
+            (f"pion-{rev}-linux-arm64.tar.gz", relabel(good, rev, "linux-arm64")),
+            (f"pion-{rev}-linux-arm64.tar.gz.sha256", sha_line(relabel(good, rev, "linux-arm64"), f"pion-{rev}-linux-arm64.tar.gz"))]), head_sha=rev)
+        arts = {"linux-arm64": good_arm}
+        x86 = bad(rev, mock)
+        if x86 is not None:
+            arts["linux-x86_64"] = x86
+        before = tree(work, tmpdir)
+        n0 = len(mock.requests)
+        r, children = run_publish(work, publisher, mock, rev, artifacts=arts, extra_env={"TMPDIR": tmpdir, "TEMP": tmpdir, "TMP": tmpdir,
+                                                                                         "PYTHONDONTWRITEBYTECODE": "1",
+                                                                                         "PION_TOOLCHAIN_READ_TIMEOUT_S": "1"})
+        after = tree(work, tmpdir)
+        x86_name, arm_name = f"pion-{rev}-linux-x86_64.tar.gz", f"pion-{rev}-linux-arm64.tar.gz"
+        ok = (r.returncode == (1 if expect_fail else 0) and (want in r.stdout) and children == [] and after == before
+              and mock.asset(arm_name) is not None and mock.asset(x86_name) is None
+              and not any(p_.startswith("/upload/") and "x86_64" in p_ for m_, p_, _ in mock.writes(n0))
+              and not os.path.exists(os.path.join(tmp, "x")) and os.listdir(tmpdir) == []
+              and "SECRETSIG" not in r.stdout + r.stderr)
+        check(f"tc.publish.artifact_{label}", ok, (r.returncode, children, sorted(set(after) ^ set(before)), os.listdir(tmpdir), r.stdout[-700:], r.stderr[-300:]))
+
+    def good_entries(rev, plat="linux-x86_64", data=None):
+        data = data or relabel(good, rev, plat)
+        n = f"pion-{rev}-{plat}.tar.gz"
+        return [(n, data), (n + ".sha256", sha_line(data, n))]
+
+    def entries_case(label, make, want):
+        art_case(label, lambda rev, m: m.add_artifact("toolchain-linux-x86_64", zip_of(make(rev)), head_sha=rev), want)
+
+    # The ZIP itself.
+    entries_case("traversal", lambda rev: good_entries(rev) + [("a/../../x", b"x")], "declares 3 entries")
+    entries_case("traversal_in_place", lambda rev: [("a/../../x", b"x"), good_entries(rev)[1]], "not exactly")
+    entries_case("absolute_path", lambda rev: [("/" + good_entries(rev)[0][0], good_entries(rev)[0][1]), good_entries(rev)[1]], "not exactly")
+    entries_case("backslash", lambda rev: [("sub\\" + good_entries(rev)[0][0], good_entries(rev)[0][1]), good_entries(rev)[1]], "not exactly")
+    entries_case("symlink_entry", lambda rev: [(good_entries(rev)[0][0], b"/etc/passwd", stat.S_IFLNK | 0o777), good_entries(rev)[1]],
+                 "is not a regular file")
+    entries_case("duplicate_entry", lambda rev: good_entries(rev) + [good_entries(rev)[0]], "declares 3 entries")
+    entries_case("duplicate_pair", lambda rev: [good_entries(rev)[0], good_entries(rev)[0]], "not exactly")
+    entries_case("extra_file", lambda rev: good_entries(rev) + [("README", b"x")], "declares 3 entries")
+    entries_case("directory_entry", lambda rev: good_entries(rev) + [("d/", b"")], "declares 3 entries")
+    entries_case("directory_in_place", lambda rev: [good_entries(rev)[0], ("d/", b"")], "not exactly")
+    entries_case("other_commit_name", lambda rev: good_entries("ee" * 20), "not exactly")
+    entries_case("other_platform_name", lambda rev: good_entries(rev, "linux-arm64"), "not exactly")
+    entries_case("bomb", lambda rev: [good_entries(rev)[0], (good_entries(rev)[1][0], b"0" * (8 << 20))], "bytes")
+
+    def size_lie(rev):
+        # The .sha256 entry declares 10 bytes in both headers but holds 5000 (deflated).
+        z = bytearray(zip_of([good_entries(rev)[0], (good_entries(rev)[1][0], b"0" * 5000)]))
+        name = good_entries(rev)[1][0].encode()
+        for sig, off in ((b"PK\x03\x04", 22), (b"PK\x01\x02", 24)):
+            at = 0
+            while True:
+                at = z.find(sig, at)
+                if at < 0:
+                    break
+                fn_at = at + (30 if sig == b"PK\x03\x04" else 46)
+                if z[fn_at:fn_at + len(name)] == name:
+                    z[at + off:at + off + 4] = (10).to_bytes(4, "little")
+                at += 4
+        return bytes(z)
+
+    art_case("size_lie", lambda rev, m: m.add_artifact("toolchain-linux-x86_64", size_lie(rev), head_sha=rev), "unreadable ZIP")
+    art_case("not_a_zip", lambda rev, m: m.add_artifact("toolchain-linux-x86_64", b"not a zip", head_sha=rev), "no ZIP end record")
+    entries_case("label_other_commit", lambda rev: good_entries(rev, data=relabel(good, "ee" * 20)), "would be refused by setup-pion's fetch")
+    entries_case("bad_checksum", lambda rev: [good_entries(rev)[0], (good_entries(rev)[1][0], sha_line(b"other", good_entries(rev)[0][0]))], "staged ")
+    # The artifact record.
+    art_case("other_run", lambda rev, m: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), run_id="778", head_sha=rev), "not this run")
+    art_case("other_commit_run", lambda rev, m: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha="ee" * 20), "was made for")
+    art_case("wrong_name", lambda rev, m: m.add_artifact("toolchain-linux-arm64", zip_of(good_entries(rev)), head_sha=rev), "not toolchain-linux-x86_64")
+    art_case("expired", lambda rev, m: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha=rev, expired=True), "expired")
+    art_case("digest_mismatch", lambda rev, m: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha=rev,
+                                                              digest="sha256:" + "0" * 64), "the server says")
+    art_case("no_digest", lambda rev, m: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha=rev, digest=None), "metadata field digest")
+    art_case("metadata_404", lambda rev, m: "999999", "HTTP 404")
+    art_case("id_not_a_number", lambda rev, m: "12; rm -rf /", "is not a number")
+    # No artifact for a platform (its stage was skipped or failed): published the rest, rc 0.
+    art_case("absent", lambda rev, m: None, "missing: darwin-arm64, linux-x86_64, windows", expect_fail=False)
+    # Malformed records: one platform fails, the other is published (no crash of the whole run).
+    for label, meta in (("run_is_list", {"workflow_run": [1]}), ("run_is_string", {"workflow_run": "x"}), ("run_is_int", {"workflow_run": 7}),
+                        ("expired_is_string", {"expired": "false"}), ("digest_is_int", {"digest": 5}), ("run_id_is_string", {"workflow_run": {"id": "777", "head_sha": "x"}}),
+                        ("run_id_is_bool", {"workflow_run": {"id": True, "head_sha": "x"}}),
+                        ("meta_is_list", None)):
+        if meta is None:
+            def bad_list(rev, m):
+                aid = m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha=rev)
+                m.artifacts[aid] = ["not", "an", "object"]
+                return aid
+            art_case(label, bad_list, "not an object")
+        else:
+            art_case(label, lambda rev, m, meta=meta: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha=rev, meta=meta),
+                     "metadata" if "run_id" not in label else "wrong types")
+    # The ZIP's end record, before zipfile indexes anything.
+    def patched(rev, fn):
+        z = bytearray(zip_of(good_entries(rev)))
+        at = z.rfind(b"PK\x05\x06")
+        fn(z, at)
+        return bytes(z)
+
+    def multi_disk(z, at):
+        z[at + 4:at + 6] = (1).to_bytes(2, "little")
+
+    def zip64_locator(z, at):
+        z[at:at] = b"PK\x06\x07" + bytes(16)
+
+    def trailing_junk(z, at):
+        z.extend(b"junk")
+
+    for label, fn, want in (("multi_disk", multi_disk, "multi-disk"), ("zip64", zip64_locator, "ZIP64"), ("junk_after_end", trailing_junk, "last 22 bytes")):
+        art_case(label, lambda rev, m, fn=fn: m.add_artifact("toolchain-linux-x86_64", patched(rev, fn), head_sha=rev), want)
+
+    def stdlib_zip(rev, comment=b"", zip64=False):
+        """The two entries as zipfile writes them, with an end-record comment, and ZIP64 end
+        records when asked (in a child process: the file-count limit is a module global)."""
+        code = ("import io, sys, zipfile\n"
+                "if sys.argv[2] == '1':\n    zipfile.ZIP_FILECOUNT_LIMIT = 1\n"
+                "buf = io.BytesIO()\n"
+                "with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
+                "    for n in sys.argv[3:]:\n        zf.writestr(n, b'x' * 10)\n"
+                "    zf.comment = bytes.fromhex(sys.argv[1])\n"
+                "sys.stdout.buffer.write(buf.getvalue())\n")
+        names = [n for n, _ in good_entries(rev)]
+        return subprocess.run([PY, "-c", code, comment.hex(), "1" if zip64 else "0", *names], capture_output=True, check=True, timeout=30).stdout
+
+    z64 = stdlib_zip("ab" * 20, zip64=True)
+    check("tc.publish.stdlib_zip64_has_locator", z64[-42:-38] == b"PK\x06\x07", z64[-42:-38])
+    for label, comment, zip64, want in (("comment_1", b"c", False, "last 22 bytes"), ("comment_max_zip64", b"c" * 65535, True, "last 22 bytes"),
+                                        ("zip64_no_comment", b"", True, "ZIP64")):
+        art_case(label, lambda rev, m, c=comment, z=zip64: m.add_artifact("toolchain-linux-x86_64", stdlib_zip(rev, c, z), head_sha=rev), want)
+    # Without a comment, the form upload-artifact makes (checked on real artifacts) gets through.
+    zdir0 = tempfile.mkdtemp(dir=tmp, prefix="ztrail-")
+    write(os.path.join(zdir0, "a.zip"), stdlib_zip("cd" * 20))
+    ct0 = load_module(PUBLISHER, "ci_toolchain_trailer")
+    try:
+        ct0.check_zip_trailer(os.path.join(zdir0, "a.zip"), "1")
+        plain = "accepted"
+    except ct0.Fail as e:
+        plain = str(e)
+    check("tc.publish.stdlib_zip_no_comment_ok", plain == "accepted", plain)
+    entries_case("three_entries", lambda rev: good_entries(rev) + [("c", b"c")], "declares 3 entries")
+    # A signed store URL never reaches the log, whatever fails on the second hop.
+    for label, kw in (("store_500", {"store_fault": "500"}), ("store_truncated", {"store_fault": "truncate"}), ("store_stalled", {"store_fault": "stall"}),
+                      ("store_refused_redirect", {"location": "http://198.51.100.1/blob/1?sig=SECRETSIGREFUSED&se=1"})):
+        art_case(label, lambda rev, m, kw=kw: m.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev)), head_sha=rev, **kw), "GET ")
+    # The good case through the same path (and the store saw no token on the second hop).
+    entries_case_ok = []
+    case_no[0] += 1
+    rev_ok = ("%02x" % case_no[0]) * 20
+    work_ok = tempfile.mkdtemp(dir=tmp, prefix="art-ok-")
+    pub_ok, _ = pub_repo(work_ok, rev_ok)
+    aid_x = mock.add_artifact("toolchain-linux-x86_64", zip_of(good_entries(rev_ok)), head_sha=rev_ok)
+    n_store = len(mock.storage.headers)
+    r, children = run_publish(work_ok, pub_ok, mock, rev_ok, artifacts={"linux-x86_64": aid_x})
+    check("tc.publish.artifact_ok", r.returncode == 0 and children == [] and mock.asset(f"pion-{rev_ok}-linux-x86_64.tar.gz") is not None
+          and len(mock.storage.headers) > n_store and all("Authorization" not in h for h in mock.storage.headers[n_store:]), r.stdout + r.stderr)
+    # --dist is only for --dry-run; GITHUB_SHA must be the checkout's HEAD.
+    r, _ = run_publish(work_ok, pub_ok, mock, rev_ok, artifacts={}, extra_args=["--dist", tmp])
+    check("tc.publish.dist_needs_dry_run", r.returncode == 1 and "--dist is for --dry-run only" in r.stdout, r.stdout)
+    r, _ = run_publish(work_ok, pub_ok, mock, rev_ok, artifacts={}, extra_env={"GITHUB_SHA": other})
+    check("tc.publish.github_sha_is_head", r.returncode == 1 and f"is not the checked-out commit {rev_ok}" in r.stdout, r.stdout)
+    # --dry-run checks a local stage directory without a token and uploads nothing.
+    d = tempfile.mkdtemp(dir=tmp, prefix="pubdist-")
+    for n, data in good_entries(head):
+        write(os.path.join(d, n), data)
+    write(os.path.join(d, "notes.txt"), b"x")
+    n0 = len(mock.requests)
+    r = subprocess.run([PY, PUBLISHER, "publish", "--dry-run", "--dist", d], env=publisher_env(GITHUB_SHA=head),
+                       capture_output=True, text=True, timeout=60)
+    check("tc.publish.dry_run", r.returncode == 0 and "pass the static checks, nothing uploaded" in r.stdout and "notes.txt" in r.stdout
+          and len(mock.requests) == n0, r.stdout + r.stderr)
+
+    # P9d. The hand-off rule: the artifact upload and the rest of the job must fit in 180 s by
+    # measured bounds. Exact boundaries per platform, and the constants the docs quote.
+    ct = load_module(PUBLISHER, "ci_toolchain_budget")
+    want_budget = {"darwin-arm64": (142, 147, 8), "linux-x86_64": (144, 150, 5), "linux-arm64": (144, 147, 8),
+                   "windows-x86_64": (135, 146, 9), "windows-arm64": (116, 142, 13)}
+    for plat, (sb, hb, post) in want_budget.items():
+        check(f"tc.budget.{plat}", (ct.start_by(plat), ct.handoff_by(plat), ct.POST_ALLOWANCE[plat]) == (sb, hb, post)
+              and ct.handoff_ok(hb, plat) and not ct.handoff_ok(hb + 1, plat)
+              and hb + ct.UPLOAD_ALLOWANCE + post + ct.HANDOFF_MARGIN == ct.JOB_CAP, (ct.start_by(plat), ct.handoff_by(plat)))
+    doc = open(os.path.join(REPO, "docs", "ci-template.md"), encoding="utf-8").read()
+    names = {"darwin-arm64": "macOS ARM64", "linux-x86_64": "Linux x86_64", "linux-arm64": "Linux ARM64",
+             "windows-x86_64": "Windows x86_64", "windows-arm64": "Windows ARM64"}
+    missing = [plat for plat, (sb, hb, post) in want_budget.items()
+               if f"| {names[plat]} | {sb} s | {hb} s | {post} s |" not in doc]
+    check("tc.budget.docs_quote_the_constants", missing == [] and f"+ {ct.UPLOAD_ALLOWANCE} s" in doc and f"+ {ct.HANDOFF_MARGIN} s ≤ {ct.JOB_CAP} s" in doc
+          and f"ends `publish` at {ct.PUBLISH_DEADLINE} s" in doc and f"by {ct.PUBLISH_DEADLINE + ct.GRACE_S} s" in doc, missing)
+    # End to end: a stage that ends in time hands off (handoff=true); one that ends too late
+    # stages but does not (handoff=false, a notice, rc 0).
+    for label, epoch_ago, want_out in (("in_time", 0, "handoff=true"), ("too_late", 200, "handoff=false")):
+        gpath = os.path.join(tempfile.mkdtemp(dir=tmp, prefix=f"handoff-{label}-"), "github_output")
+        _, _, st, _, _ = stage_dir(tmp, head, ("Linux", "X64"), good, extra_env={"JOB_START_EPOCH": str(int(time.time()) - epoch_ago), "GITHUB_OUTPUT": gpath},
+                                   extra_args=["--start-by", "999", "--deadline-s", "999"])
+        gout = [ln for ln in open(gpath).read().splitlines() if ln.startswith("handoff=")] if os.path.exists(gpath) else []
+        check(f"tc.stage.handoff_{label}", st.returncode == 0 and gout == [want_out]
+              and (("::notice title=toolchain not handed off::linux-x86_64" in st.stdout) == (label == "too_late")), (gout, st.stdout[-400:], st.stderr[-300:]))
+    # The entry size cap of the ZIP reader holds even if a reader yields more than declared.
+    rz = "cd" * 20
+    zdir = tempfile.mkdtemp(dir=tmp, prefix="zcap-")
+    zpath = os.path.join(zdir, "a.zip")
+    zn = f"pion-{rz}-linux-x86_64.tar.gz"
+    write(zpath, zip_of([(zn, b"x" * 10), (zn + ".sha256", b"y" * 10)]))
+    real_zf = ct.zipfile
+
+    class Greedy:
+        def __init__(self, f):
+            self.f = f
+
+        def read(self, k=-1):
+            return b"0" * k  # one byte past the cap, whatever the entry holds
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.f.close()
+
+    class ZipShim:
+        BadZipFile, LargeZipFile = real_zf.BadZipFile, real_zf.LargeZipFile
+
+        class ZipFile(real_zf.ZipFile):
+            def open(self, *a, **k):
+                return Greedy(real_zf.ZipFile.open(self, *a, **k))
+
+    ct.zipfile = ZipShim
+    os.mkdir(os.path.join(zdir, "pkg"))
+    try:
+        ct.read_artifact_zip(zpath, "1", rz, "linux-x86_64", os.path.join(zdir, "pkg"))
+        capped = "no error"
+    except ct.Fail as e:
+        capped = str(e)
+    finally:
+        ct.zipfile = real_zf
+    check("tc.publish.zip_entry_read_capped", "is over" in capped and os.listdir(os.path.join(zdir, "pkg")) == [], capped)
+    # Redaction is total and also covers text that quotes only a request path with its query.
+    sp_ = load_module(SCRIPT, "setup_pion_redact")
+    cases = {"https://h:99999/p?sig=SECRETSIG1": sp_.REDACTED_URL, "https://h:abc/p?sig=SECRETSIG2": sp_.REDACTED_URL,
+             "https://u:pw@h:8443/a/b?sig=SECRETSIG3#f": "https://h:8443/a/b", "http://[::1]:8080/x?sig=SECRETSIG4": "http://[::1]:8080/x"}
+    got = {u: sp_.redact_url(u) for u in cases}
+    txt = sp_.redact_text("GET /blob/5?sig=SECRETSIG5&se=1 failed: <urlopen error https://h:99999/x?sig=SECRETSIG6> is it? yes")
+    check("tc.redact.total", got == cases and "SECRETSIG" not in txt and "is it? yes" in txt, (got, txt))
 
     # P10. Budget: never started late; a stalled upload is cut by the watchdog at the deadline.
-    late = subprocess.run([PY, PUBLISHER, "run", "--pionc", "/nonexistent/pionc"], env=publisher_env(JOB_START_EPOCH=str(int(time.time()) - 200)),
+    late = subprocess.run([PY, PUBLISHER, "stage", "--pionc", "/nonexistent/pionc"], env=publisher_env(JOB_START_EPOCH=str(int(time.time()) - 200)),
                           capture_output=True, text=True, timeout=30)
-    check("tc.run.late_skip", late.returncode == 1 and "toolchain publish skipped" in late.stdout, late.stdout + late.stderr)
+    check("tc.stage.late_skip", late.returncode == 1 and "toolchain not staged" in late.stdout, late.stdout + late.stderr)
+
     def stalled_upload():
-        rev6 = head  # `run` builds and names only the checked-out commit
-        n6 = f"pion-{rev6}-linux-x86_64.tar.gz"
-        mock.add_asset(mock.rel(rev6), n6, relabel(good, rev6))  # archive there, checksum missing: nothing to build
+        n6 = f"pion-{head}-linux-x86_64.tar.gz"
+        mock.add_asset(mock.rel(head), n6, relabel(good, head))  # archive there, checksum missing
         mock.upload_stall.add(n6 + ".sha256")
-        t0 = time.time()
-        st = subprocess.run([PY, PUBLISHER, "run", "--pionc", "/nonexistent/pionc", "--rev", rev6, "--repo", "o/r", "--api", mock.url + "/api",
-                             "--deadline-s", "2"], env=publisher_env(GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main",
-                                                                     JOB_START_EPOCH=str(int(time.time()))),
-                            capture_output=True, text=True, timeout=60)
-        dt = time.time() - t0
-        check("tc.run.watchdog_stops_stalled_upload", st.returncode == 1 and "stopped by the watchdog" in st.stdout and dt < 2 + BACKSTOP_S,
-              (round(dt, 1), st.stdout[-300:], st.stderr[-300:]))
+        aid = mock.add_artifact("toolchain-linux-x86_64", zip_of([(n6, relabel(good, head)), (n6 + ".sha256", sha_line(relabel(good, head), n6))]), head_sha=head)
+        work6 = tempfile.mkdtemp(dir=tmp, prefix="stall-")
+        pub6, _ = pub_repo(work6, head)
+
+        def attempt(d):
+            n0 = mock.stalled_uploads
+            t0 = time.time()
+            st, _ = run_publish(work6, pub6, mock, head, artifacts={"linux-x86_64": aid}, extra_args=["--deadline-s", str(d)],
+                                extra_env={"JOB_START_EPOCH": str(int(time.time()))})
+            return st, time.time() - t0, mock.stalled_uploads > n0
+
+        res, ds = until_reached("tc.publish.stalled_upload", attempt, lambda r: r[2], 2)
+        if res is None:
+            mock.upload_stall.clear()
+            return
+        st, dt, _ = res
+        check("tc.publish.watchdog_stops_stalled_upload", st.returncode == 1 and "stopped by the watchdog" in st.stdout and dt < ds + BACKSTOP_S,
+              (ds, round(dt, 1), st.stdout[-300:], st.stderr[-300:]))
         mock.upload_stall.clear()
 
     hung_build = hung_build_test(tmp, mock)
@@ -1848,10 +2331,27 @@ def fetch_tests(tmp, mock):
             fns.append(f)
         parallel(*fns, width=4)
 
+    def store_faults():
+        # cmd_fetch never logs the object store's signed URL (its query string), whatever fails
+        # after the redirect to it: a refused further hop, a 500, a stall. Stdout, stderr (the
+        # annotations included) and the outputs file are all checked for the marker.
+        for label, fault, want, extra in (("store_refused_hop", "redirect_http", "downloads use HTTPS only", {}),
+                                          ("store_500", "500", "HTTP 500", {}),
+                                          ("store_stall", "stall", "", {"fetch-timeout-s": "3"})):
+            r_ = rv(label)
+            serve(r_, good, published=True)
+            mock.storage.faults[mock.asset(an(r_))["id"]] = fault
+            r = miss(label, dict({"pion-rev": r_}, **extra), want, "::warning")
+            if fault == "stall":  # the per-read wait or the fetch deadline, whichever a slow machine hits first
+                check(f"tc.fetch.{label}_timed_out", "timeout" in r.out.get("miss-reason", "").lower(), r.out.get("miss-reason"))
+            outs = open(r.gout).read() if os.path.exists(r.gout) else ""
+            check(f"tc.fetch.{label}_redacted", "SECRETSIG" not in r.log + outs and "198.51.100.1/blob/1" in r.log if fault == "redirect_http"
+                  else "SECRETSIG" not in r.log + outs, r.log[-600:])
+
     if WIN_SUBSET:
         parallel(hit_then_no_reuse, identity)
     else:
-        parallel(no_request_misses, hit_then_no_reuse, default_dirs, empty_dir_filled, tags, identity)
+        parallel(no_request_misses, hit_then_no_reuse, default_dirs, empty_dir_filled, tags, identity, store_faults)
     # Every fetch case has its own parent directory (case-*), where its staging directory lives:
     # a leftover names the case that left it.
     left = sorted(os.path.relpath(os.path.join(dp, n), tmp) for dp, dns, _ in os.walk(tmp) for n in dns if n.startswith(".pion-fetch-"))
@@ -1978,6 +2478,7 @@ TOOLCHAIN_INPUTS = (
     "scripts/package-release.sh",   # the per-commit archive layout
     "scripts/build-release.sh",     # the --release step ci-toolchain.py mirrors
     "scripts/test-setup-pion-ci.sh",
+    "docs/ci-template.md",          # the time budget it quotes is checked against the constants
 )
 # Repository files the toolchain code names that cannot change what the toolchain section tests
 # (each with why). Everything else it names must be in TOOLCHAIN_INPUTS (toolchain_inputs_complete).
@@ -2061,8 +2562,8 @@ def toolchain_gate(repo=None, env=None):
     # terminal prompt, no credential-manager dialog.
     genv = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
 
-    def g(*args, timeout=8):
-        return subprocess.run([git, "-C", repo, *args], capture_output=True, text=True, timeout=timeout,
+    def g(*args, timeout=8, text=True):
+        return subprocess.run([git, "-C", repo, *args], capture_output=True, text=text, timeout=timeout,
                               stdin=subprocess.DEVNULL, env=genv)
 
     try:
@@ -2071,13 +2572,14 @@ def toolchain_gate(repo=None, env=None):
             g("fetch", "--no-tags", "--quiet", "--depth=1", "--filter=blob:none", "origin", base, timeout=8)
         # --no-renames: names only, both sides of a rename (a moved input is a change to it),
         # and no rename detection, which in this blob-less partial clone would fetch blobs one
-        # by one for every added/deleted pair.
-        r = g("diff", "--no-renames", "--name-only", base, "HEAD")
+        # by one for every added/deleted pair. -z: names exactly as stored (no quoting of
+        # special or non-ASCII characters, no line splitting of a name holding a newline).
+        r = g("diff", "--no-renames", "--name-only", "-z", base, "HEAD", text=False)
     except (OSError, subprocess.SubprocessError) as e:
         return True, f"cannot diff against {base[:12]} ({e})"
     if r.returncode != 0:
-        return True, f"cannot diff against {base[:12]}: {r.stderr.strip()[:200]}"
-    hit = [n for n in r.stdout.splitlines() if toolchain_relevant(n)]
+        return True, f"cannot diff against {base[:12]}: {os.fsdecode(r.stderr).strip()[:200]}"
+    hit = [n for n in (os.fsdecode(x) for x in r.stdout.split(b"\0") if x) if toolchain_relevant(n)]
     if hit:
         return True, f"{len(hit)} toolchain-related change(s) since {base[:12]}: {', '.join(hit[:5])}"
     return False, f"no toolchain-related change since {base[:12]}"

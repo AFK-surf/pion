@@ -19,7 +19,7 @@ sh scripts/check-ci-policy.sh
 sh scripts/check-ci-policy.sh --self-test
 ```
 
-Non-Pion org repositories keep every org-wide hard rule but may relax the Pion profile with `--max-timeout 5 --no-require-timing`; `--forbid-pr-cache-save` additionally rejects `actions/cache` / `actions/cache/save` of heavy build caches (`pion-cas`, `.cache/pion`, `PION_CACHE_DIR`, `target`, `ms-playwright`, `mbc-store`), `setup-pion` steps with any `save-on-pr` other than `false`, and `msys2/setup-msys2` steps without `cache: false` (its default `cache: true` saves a `msys2-pkgs-*` package cache per PR ref) that are not guarded to the default branch in `pull_request` workflows.
+Non-Pion org repositories keep every org-wide hard rule but may relax the Pion profile with `--max-timeout 5 --no-require-timing`; `--forbid-pr-cache-save` additionally rejects `actions/cache` / `actions/cache/save` of heavy build caches (`pion-cas`, `.cache/pion`, `PION_CACHE_DIR`, `target`, `ms-playwright`, `mbc-store`), `setup-pion` steps with any `save-on-pr` other than `false`, and `msys2/setup-msys2` steps without `cache: false` (its default `cache: true` saves a `msys2-pkgs-*` package cache per PR ref) that are not guarded to the default branch in `pull_request` workflows. `--isolate-write-jobs <workflow>:<job>=<pin>` (repeatable; Pion's `ci.yml` passes it for `toolchain-publish`) applies, in a workflow that runs unmerged code (`pull_request`, `pull_request_target`, `merge_group`), three rules that hold by construction: the top-level `permissions:` must be an explicit mapping of `read`/`none` values; every job's `permissions:` must be absent or such a mapping, except the pinned jobs; and each pinned job must exist with its pin unchanged. The pin is the sha256 of the canonical JSON (sorted keys, compact, UTF-8) of the job as parsed, anchors expanded, together with the workflow's top-level `env` and `defaults.run` (they change what a job runs without changing the job); `--print-write-job-pin <workflow>:<job>` prints it, and a mismatch prints the new value. Duplicate mapping keys fail (GitHub would read another value than the check). Update a pin only after reviewing the change to that job as a supply-chain change. What it is and is not: a regression check before merging (no write permission slips into another job; the publish job does not change unreviewed), not an enforcement boundary: a candidate tree can change the workflow, this script and the pin together, so changes to them are owned by review; `pull_request` runs from forks are read-only by GitHub's own rule.
 
 ### Org-wide reusable policy gate
 
@@ -70,9 +70,21 @@ https://github.com/AFK-surf/pion/releases/download/ci-toolchains-<sha[0]>/pion-<
 https://github.com/AFK-surf/pion/releases/download/ci-toolchains-<sha[0]>/pion-<full PION_REV sha>-<platform>.tar.gz.sha256
 ```
 
-`<sha[0]>` is the first hex digit of the lower-case SHA (`ci-toolchains-0` … `ci-toolchains-f`, 16 prereleases, never `Latest`), and `<platform>` one of `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`, `windows-arm64`. GitHub allows 1000 assets per release and each commit adds 10 (5 platforms × archive + `.sha256`), so each release keeps each platform's newest 48 commits (≤ 480 assets; newest by when each commit's first asset was uploaded, except that the commit a run publishes always counts as the newest in that run, so re-running an old commit's CI keeps it and prunes the oldest other one instead of deleting what it just checked): 16 × 48 = 768 commits in all, about 15–25 days of `main` at 30–50 commits a day. While an asset exists it is never replaced: it keeps the bytes first uploaded. A commit pruned from its release and published again (someone re-ran its `main` CI) gets a package built from the same sources, possibly other bytes with their own `.sha256`. **Provenance:** only `main` push CI publishes, with `scripts/ci-toolchain.py run` right after `actions/checkout`, so the package is built from that commit's clean checkout (`run` reads the commit from `.git` and assumes the working tree is its clean checkout; there is no stand-alone package or publish entry point, and a local `run --dry-run` promises nothing about where its working tree came from). Only a push to `main` publishes: no flag or variable makes `run` publish from a pull request, `workflow_dispatch` or another branch. Before uploading, `run` checks the package it just built with the same function `mode: fetch` uses to accept a download (size and unpack limits, directory name, `pion-package.json`, and the version and target that freshly built compiler reports). Before reporting success it reads the published pair back anonymously with the fetch's bounded download and checks the archive's sha256 against the `.sha256` and the archive's static identity (size, unpack limits, directory name, `pion-package.json`); it never executes what it reads back, so the compiler's own version/target report is checked only on the local build, before the upload (and again by every fetch before use). A publish job executes nothing it did not build itself.
+`<sha[0]>` is the first hex digit of the lower-case SHA (`ci-toolchains-0` … `ci-toolchains-f`, 16 prereleases, never `Latest`), and `<platform>` one of `linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`, `windows-arm64`. GitHub allows 1000 assets per release and each commit adds 10 (5 platforms × archive + `.sha256`), so each release keeps each platform's newest 48 commits (≤ 480 assets; newest by when each commit's first asset was uploaded, except that the commit a run publishes always counts as the newest in that run, so re-running an old commit's CI keeps it and prunes the oldest other one instead of deleting what it just checked): 16 × 48 = 768 commits in all, about 15–25 days of `main` at 30–50 commits a day. While an asset exists it is never replaced: it keeps the bytes first uploaded. A commit pruned from its release and published again (someone re-ran its `main` CI) gets a package built from the same sources, possibly other bytes with their own `.sha256`. **Provenance:** only `main` push CI publishes, in two steps. Each platform's bootstrap job, which is read-only (`contents: read`, no token), runs `scripts/ci-toolchain.py stage` right after `actions/checkout`: it builds the `--release` compiler from that commit's clean checkout (it reads the commit from `.git`; `GITHUB_SHA` must be it), packages it with `package-release.sh` and its zero-environment self-check, checks the package with the same function `mode: fetch` uses to accept a download, executing tier (size and unpack limits, directory name, `pion-package.json`, and the version and target that freshly built compiler reports), and hands it on as a one-day artifact `toolchain-<platform>` whose ID the job outputs. Then `toolchain-publish`, the workflow's only job with write access (`contents: write`, plus `actions: read` for the artifacts; `check-ci-policy.sh --isolate-write-jobs` pins it), runs after the five bootstrap jobs whatever their outcome: a sparse checkout of its own script, then `scripts/ci-toolchain.py publish`, which takes each platform's package only by the artifact ID that platform's job output (an empty output: no package this run), checks the artifact record (this workflow run, this commit, exactly the name `toolchain-<platform>`, not expired), downloads its ZIP from the store without the token, bounded, and requires the bytes to hash to the record's `digest` (a record without one is refused), then reads exactly the two expected entries from the ZIP in memory (regular files, not encrypted, size-capped; no path the archive names is ever written) into files it creates itself, checks the package with the static tier of that function (named and labelled for `GITHUB_SHA`, its own checked-out commit; nothing in a package is executed, and it starts no process at all), uploads it, and before reporting success reads each published pair back anonymously with the fetch's bounded download and checks the archive's sha256 against the `.sha256` and its static identity again. A platform is uploaded only when its archive and `.sha256` both came through every check; otherwise that platform is missing this run (a warning) and the others are published, and the job stays green. Re-running only `toolchain-publish` reuses the packages of the same run's earlier successful stages (same commit; first write wins). The job itself can still fail (its checkout, or its 3-minute limit): it is then red, but no other job depends on it and nothing about the merged commit changes. Nothing else publishes: no flag or variable does it from a pull request, `workflow_dispatch`, a merge queue or another branch, and elsewhere both commands only have `--dry-run`.
 
-**Best effort, not every commit.** There is no toolchain for a commit when: (1) its `main` push only touched `paths-ignore` files (docs, `site/`, …), so CI did not run; (2) its `main` CI run was superseded in the shared concurrency group before it started (several quick merges); (3) a platform's bootstrap job reached the publish step too late (past 115 s into the job: a cold run, such as the first run of a branch with empty caches, gets there at about 117 s and skips) or the step failed or ran out of time (it is `continue-on-error`, so the job stays green with a warning). **Time budget:** the step starts only before 115 s; it then has until whichever comes first, its own `timeout-minutes: 1` (60 s from its start) or the publisher's watchdog at 160 s into the job (which reports the failure, then kills the build or self-check it is running, child processes included, and exits by 163 s, before the job's 180 s cap). Measured on the first publishing `main` run (`267d18c8`, all five published; seconds into the job, then the step's parts):
+**Best effort, not every commit.** There is no toolchain for a commit when: (1) its `main` push only touched `paths-ignore` files (docs, `site/`, …), so CI did not run; (2) its `main` CI run was superseded in the shared concurrency group before it started (several quick merges); (3) a platform's bootstrap job reached its stage step too late, finished it too late to hand the package off, or the step failed or ran out of time (it is `continue-on-error`, so the job stays green with a warning or notice): that platform is missing, the others are published; (4) `toolchain-publish` failed (also `continue-on-error`).
+
+**Time budget.** The package leaves a bootstrap job through `actions/upload-artifact` after the stage step, and no watchdog can cover that step: a step's `timeout-minutes` is whole minutes (the runner converts it to an integer, so `0.5` becomes `0`, which means no limit at all; `check-ci-policy.sh` rejects a non-integer literal, or an expression that is a single non-integer number constant such as `${{ 1.5 }}`; other expressions are only known at run time), and its `timeout-minutes: 1` is only a backstop. So the stage step outputs `handoff=true`, and the upload runs, only when the rest of the job fits the 180 s cap by measured bounds: `seconds into the job + 20 s (twice the slowest artifact upload of those jobs) + the platform's tail (the longest time from the stage step to the end of the job, plus 2 s) + 5 s ≤ 180 s`. Otherwise it prints a notice with the seconds and nothing is handed off for that platform. Per platform (`start_by` / `handoff_by` / `POST_ALLOWANCE` in `scripts/ci-toolchain.py`; the stage does not start after its start gate, its watchdog ends it, children included, at the hand-off limit, since past it the package could not be handed off anyway):
+
+| platform | start gate | hand-off limit | tail allowance |
+|---|---|---|---|
+| macOS ARM64 | 142 s | 147 s | 8 s |
+| Linux x86_64 | 144 s | 150 s | 5 s |
+| Linux ARM64 | 144 s | 147 s | 8 s |
+| Windows x86_64 | 135 s | 146 s | 9 s |
+| Windows ARM64 | 116 s | 142 s | 13 s |
+
+The remaining risk is stated, not hidden: an upload that GitHub's side stalls for longer than the allowance still runs into the job's 180 s cap and the job is cancelled (red), the same risk every `Upload …` artifact step these jobs already have. `toolchain-publish` has its own 3 minutes (its watchdog ends `publish` at 160 s into that job, by 163 s with its children). Measured on the first publishing `main` run (`267d18c8`, when the bootstrap jobs still published themselves; seconds into the job, then the step's parts; the build and the package/self-check are what stays in the bootstrap jobs, the upload part moves to `toolchain-publish`):
 
 | platform | step start → end | `--release` build | package + self-check | upload, read-back, prune |
 |---|---|---|---|---|
@@ -82,18 +94,18 @@ https://github.com/AFK-surf/pion/releases/download/ci-toolchains-<sha[0]>/pion-<
 | Linux x86_64 | 105 → 115 s | 4.1 s | 1.4 s | 3.7 s |
 | Windows ARM64 | 111 → 143 s | 4.7 s | 21.2 s | 3.7 s |
 
-So a publish takes 7–32 s and fits its window whenever it starts in time; what decides whether a platform publishes is *when the step starts*. Over the 32 `main` runs before it that ran their bootstrap jobs (2026-12-10), the step would have started (median / p90 / max, and runs past 115 s): macOS ARM64 69 / 82 / 109 s (0), Linux x86_64 74 / 105 / 116 s (1), Linux ARM64 94 / 110 / 118 s (1), Windows x86_64 94 / 109 / 123 s (2), Windows ARM64 99 / 114 / 127 s (3): 26 of those 32 runs would have published all five platforms. Of the 41 `main` commits in that window, 1 ran no CI (`paths-ignore`) and 8 had their run superseded in the shared concurrency group before it started, so about **26 / 41 ≈ 63 %** of `main` commits get all five toolchains (81 % of those whose CI runs; no position of the step can help the superseded ones). Use `status` (below) to pick one. Nothing partial is ever reported as published: an upload cut off midway stays incomplete (`.sha256` missing or not `uploaded`), the fetch misses it, and a later run of that commit replaces a stale incomplete upload after 10 minutes. Re-running that bootstrap job of the commit's `main` run runs the step again (first write wins, so a rerun never changes what is published). Before bumping a pin, pick a commit that has all five:
+So the part that stays in a bootstrap job takes 3–26 s; what decides whether a platform is published is *when the step starts*. Over the 32 `main` runs before it that ran their bootstrap jobs (2026-12-10), the step would have started (median / p90 / max): macOS ARM64 69 / 82 / 109 s, Linux x86_64 74 / 105 / 116 s, Linux ARM64 94 / 110 / 118 s, Windows x86_64 94 / 109 / 123 s, Windows ARM64 99 / 114 / 127 s. With each platform's measured stage time added, the hand-off limits above would have handed off in 32 of 32 runs on four platforms and 29 of 32 on Windows ARM64: 29 of those 32 runs would have published all five. Of the 41 `main` commits in that window, 1 ran no CI (`paths-ignore`) and 8 had their run superseded in the shared concurrency group before it started (no position of the step can help those), so about **29 / 41 ≈ 71 %** of `main` commits would have got all five toolchains. Use `status` (below) to pick one. Nothing partial is ever reported as published: an upload cut off midway stays incomplete (`.sha256` missing or not `uploaded`), the fetch misses it, and a later run of that commit replaces a stale incomplete upload after 10 minutes. Re-running the failed jobs of the commit's `main` run (the bootstrap job and `toolchain-publish`) runs both steps again (first write wins, so a rerun never changes what is published). Before bumping a pin, pick a commit that has all five:
 
 ```sh
 python3 .github/actions/setup-pion/setup-pion-ci.py status            # newest main commits, which are complete
 python3 .github/actions/setup-pion/setup-pion-ci.py status --rev <sha> # one commit, per platform
 ```
 
-(anonymous, bounded by `--timeout-s`, never fails; `--json` for scripts). When nothing at all is published for the commit given with `--rev`, `status` also says whether its shard release is missing while its tag still exists (state `no-release`, and `shard_problem` in `--json`: someone with admin rights must re-create the release for that tag; until then every package of the shard is unreachable, and the publish step fails with the same message rather than as an upload failure) or has simply never been created.
+(anonymous, bounded by `--timeout-s`, never fails; `--json` for scripts). When nothing at all is published for the commit given with `--rev`, `status` also says whether its shard release is missing while its tag still exists (state `no-release`, and `shard_problem` in `--json`: someone with admin rights must re-create the release for that tag; until then every package of the shard is unreachable, and `toolchain-publish` fails with the same message rather than as an upload failure) or has simply never been created.
 
 `mode: fetch` downloads, over HTTPS only (every redirect hop included; plain HTTP only to a loopback mirror), the archive for `pion-rev` (a full 40-hex commit SHA only: a tag, branch or short SHA is a miss without a request), checks it against its `.sha256` (one line, at most 4096 bytes), unpacks it (regular files and directories only; unique, Windows-valid, consistently cased names; bounded size and entry count) into a private staging directory, checks that it is the package it asked for (the checksum only proves the bytes match their `.sha256`: the single top-level directory must be `pion-X.Y.Z-g<first 12 hex of the SHA>-<platform>`, and the package must hold a `pion-package.json` of at most 4096 bytes naming exactly that commit, platform and `X.Y.Z-g<sha12>` version, which `scripts/package-release.sh` writes for the per-commit packages), self-tests it there in an empty environment (`bin/pionc`, `bin/qbe`, `lib/libpionrt.a` present; `pionc --version --json` reports the package's `X.Y.Z` and the platform's target: `arm64_apple`, `arm64`, `amd64_sysv`, `arm64_win` or `amd64_win`, else it is a wrong package too; with `self-test: run`, the default, `pionc init` + `pionc run` of a hello), and moves it with one rename into `toolchain-dir`. It is **fail-open**: a 404, network error, checksum mismatch (also a `::warning title=setup-pion: toolchain checksum mismatch::`), a package of another commit, platform or version (also a `::warning title=setup-pion: wrong toolchain package::`), unsafe archive, failed self-test, unknown platform, or running out of time (`fetch-timeout-s`, default 20 s, for the downloads and the unpack; `self-test-timeout-s`, default 40 s; a watchdog ends the whole step after `fetch-timeout-s + self-test-timeout-s + 5` s whatever it is blocked in, the final rename included: it reports the miss 2 s before that, then spends at most those 2 s killing the self-test's process tree and removing the staging directory, and exits whether or not a slow filesystem let it finish; a directory it could not remove is named in a `::warning title=setup-pion: leftover directory::`) is `toolchain-hit=false` and exit 0; the job's own source bootstrap then runs as before. Outputs: `toolchain-hit`, `pionc`, `toolchain-dir`, `toolchain-source` (`download` / `none`), `miss-reason`; on a hit `bin/` is added to `PATH`.
 
-The fetch never reuses or replaces anything on disk: `toolchain-dir` must not exist or be empty (anything else is a miss without a download), and without it every fetch installs into a new directory under `$RUNNER_TEMP`. Call it once per job, read the directory from its `toolchain-dir` output, and do not put that directory in `actions/cache`: each job downloads again (1–4 s). Keep the job's fallback (cache restore + bootstrap) in a directory of its own, with `PION_REV` in that cache's key and no restore prefix that spans revs, so the fallback never picks up another rev's compiler either.
+The fetch never reuses or replaces anything on disk: `toolchain-dir` must not exist or be empty (anything else is a miss without a download), and without it every fetch installs into a new directory under `$RUNNER_TEMP`. Call it once per job, read the directory from its `toolchain-dir` output, and do not put that directory in `actions/cache`: each job downloads again (1–4 s). Keep the job's fallback (cache restore + bootstrap) in a directory of its own, with `PION_REV` in that cache's key and no restore prefix that spans revs, so the fallback never picks up another rev's compiler either. The key also carries a layout version (`pion-toolchain-v2-…`; v1 was the three copied files without `share/pion/runtime`, where `--profile` fails): bump it whenever what the bootstrap step installs changes, or an exact hit restores the old layout and skips the install.
 
 Recommended order in a job: **fetch → only on a miss: the job's own toolchain cache + source bootstrap (another directory) → `setup-pion` `restore` → build/test → `setup-pion` `save`**. Pin the action to a commit: it executes the binaries it downloads, and `@main` would run whatever `main` holds on each run.
 
@@ -168,7 +180,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-linux-x86_64-${{ env.PION_REV }}
+          key: pion-toolchain-v2-linux-x86_64-${{ env.PION_REV }}
 
       - name: Build Pion toolchain (fetch and cache miss only)
         if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
@@ -178,10 +190,9 @@ jobs:
           git -C /tmp/pion-src fetch --depth 1 origin "$PION_REV"
           git -C /tmp/pion-src checkout --detach "$PION_REV"
           (cd /tmp/pion-src && sh scripts/build-release.sh)
-          mkdir -p "$HOME/.cache/pion-toolchain/bin" "$HOME/.cache/pion-toolchain/lib"
-          cp /tmp/pion-src/out/pionc_release "$HOME/.cache/pion-toolchain/bin/pionc"
-          cp /tmp/pion-src/out/qbe "$HOME/.cache/pion-toolchain/bin/qbe"
-          cp /tmp/pion-src/out/libpionrt.a "$HOME/.cache/pion-toolchain/lib/libpionrt.a"
+          # The release layout (bin/, lib/, share/pion/{runtime,std}), as in the prebuilt packages:
+          # pionc finds its runtime sources there (`--profile` builds its runtime from them on demand).
+          PIONC=/tmp/pion-src/out/pionc_release sh /tmp/pion-src/scripts/install.sh --prefix "$HOME/.cache/pion-toolchain" --no-bootstrap
           rm -rf /tmp/pion-src
 
       - name: Save Pion toolchain
@@ -189,7 +200,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-linux-x86_64-${{ env.PION_REV }}
+          key: pion-toolchain-v2-linux-x86_64-${{ env.PION_REV }}
 
       # Scope restore-keys strictly to the same PION_REV so stale ABI/SSA objects are never mixed.
       - name: Cache Pion CAS
@@ -270,7 +281,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-darwin-arm64-${{ env.PION_REV }}
+          key: pion-toolchain-v2-darwin-arm64-${{ env.PION_REV }}
 
       - name: Build Pion toolchain (fetch and cache miss only)
         if: steps.pion.outputs.toolchain-hit != 'true' && steps.pion-toolchain.outputs.cache-hit != 'true'
@@ -280,10 +291,9 @@ jobs:
           git -C /tmp/pion-src fetch --depth 1 origin "$PION_REV"
           git -C /tmp/pion-src checkout --detach "$PION_REV"
           (cd /tmp/pion-src && sh scripts/build-release.sh)
-          mkdir -p "$HOME/.cache/pion-toolchain/bin" "$HOME/.cache/pion-toolchain/lib"
-          cp /tmp/pion-src/out/pionc_release "$HOME/.cache/pion-toolchain/bin/pionc"
-          cp /tmp/pion-src/out/qbe "$HOME/.cache/pion-toolchain/bin/qbe"
-          cp /tmp/pion-src/out/libpionrt.a "$HOME/.cache/pion-toolchain/lib/libpionrt.a"
+          # The release layout (bin/, lib/, share/pion/{runtime,std}), as in the prebuilt packages:
+          # pionc finds its runtime sources there (`--profile` builds its runtime from them on demand).
+          PIONC=/tmp/pion-src/out/pionc_release sh /tmp/pion-src/scripts/install.sh --prefix "$HOME/.cache/pion-toolchain" --no-bootstrap
           rm -rf /tmp/pion-src
 
       - name: Save Pion toolchain
@@ -291,7 +301,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion-toolchain
-          key: pion-toolchain-darwin-arm64-${{ env.PION_REV }}
+          key: pion-toolchain-v2-darwin-arm64-${{ env.PION_REV }}
 
       - name: Cache Pion CAS
         uses: actions/cache@v4
@@ -359,7 +369,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/pion-bootstrap
-          key: pion-toolchain-windows-x86_64-${{ env.PION_REV }}
+          key: pion-toolchain-v2-windows-x86_64-${{ env.PION_REV }}
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -380,10 +390,8 @@ jobs:
           git -C /tmp/pion-src fetch --depth 1 origin "$PION_REV"
           git -C /tmp/pion-src checkout --detach "$PION_REV"
           (cd /tmp/pion-src && sh scripts/build-release.sh)
-          mkdir -p "$TC/bin" "$TC/lib"
-          cp /tmp/pion-src/out/pionc_release.exe "$TC/bin/pionc.exe"
-          cp /tmp/pion-src/out/qbe.exe "$TC/bin/qbe.exe"
-          cp /tmp/pion-src/out/libpionrt.a "$TC/lib/libpionrt.a"
+          # The release layout (bin/, lib/, share/pion/{runtime,std}), as in the prebuilt packages.
+          PIONC=/tmp/pion-src/out/pionc_release.exe sh /tmp/pion-src/scripts/install.sh --prefix "$TC" --no-bootstrap
           rm -rf /tmp/pion-src
 
       - name: Save Pion toolchain
@@ -391,7 +399,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/pion-bootstrap
-          key: pion-toolchain-windows-x86_64-${{ env.PION_REV }}
+          key: pion-toolchain-v2-windows-x86_64-${{ env.PION_REV }}
 
       - name: Cache Pion CAS
         uses: actions/cache@v4
