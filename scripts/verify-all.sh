@@ -562,6 +562,8 @@ sh "$ROOT_DIR/tests/e2e/p134_qbe_soundness/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p_static_trait_methods/run_e2e.sh" "$PIONC2"
 # Wave G2: compact 4-byte Array/FixedArray of Int/UInt/Char (Native + ASan + Wasm32).
 sh "$ROOT_DIR/tests/e2e/p85_compact_4b_arr/run_e2e.sh" "$PIONC2"
+# Trait method labels / `opt?` resolved against the trait on every call path, no trait method defaults (Native + Wasm32, ASan/LSan, workspace, fail-closed declarations, impls and calls, extract-lean).
+sh "$ROOT_DIR/tests/e2e/p_trait_method_defaults/run_e2e.sh" "$PIONC2"
 # P121: Opt-Track T byte-identical cold frontend (#fmutlink dedup rows, checked ConstInitPlan reuse, call-free #cdep row replay, carried loop fingerprints; fan-out mut slots, const-init fast/fallback/cycle/type-error plans, 5 loop kinds with multi-pass fixed points + 64-pass fallback, QBE >64-copy parallel move, cold SSA + binary parity).
 sh "$ROOT_DIR/tests/e2e/p121_frontend_cold_speed_opts/run_e2e.sh" "$PIONC2"
 # P124: counted-fill length immediate for fresh local Array[Int] (qbe_record_counted_fill; 18 programs in --release and dev: immediate-only bounds checks for single / multi-array / empty fills, header length kept on alias, push, pop, capturing closure, mut and call arguments, shadowing incl. inside a while body that reads the outer array first; exact exit / stdout / stderr vs a plain-array reference incl. SIGABRT traps at -1, 37, 100 and 0 of 0).

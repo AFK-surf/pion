@@ -12727,19 +12727,21 @@ test "j1.r33 cross-pkg llbc default pkg switch, qualify TypeExpr/Pat, DImpl defa
   )
   assert_eq(app2b.diagnostics.length(), 0)
 
-  // 3. Astra #3: DImpl checks default_expr at declaration time even when method is never called
+  // 3. Astra #3: a trait method's default (the only place it may be written;
+  // impls repeat none) is checked at declaration time even when the method is
+  // never called: anything but a literal is rejected there
   let impl_ret_bad = check_source_files_full(
     "r33_impl_ret_bad",
     ["main.pion"],
     [
-      "trait Tr { fn m(self : Self, x : Int) -> Int }\n" +
+      "trait Tr { fn m(self : Self, x : Int = { return 1; 0 }) -> Int }\n" +
       "struct S { v : Int }\n" +
-      "impl Tr for S { fn m(self : S, x : Int = { return 1; 0 }) -> Int { self.v + x } }\n" +
+      "impl Tr for S { fn m(self : S, x : Int) -> Int { self.v + x } }\n" +
       "pub fn main() -> Int { 0 }\n",
     ],
   )
   assert_true(
-    impl_ret_bad.diagnostics.length() >= 1 && impl_ret_bad.diagnostics[0].code == "E_TYPE_MISMATCH",
+    impl_ret_bad.diagnostics.length() >= 1 && impl_ret_bad.diagnostics[0].code == "E_TRAIT_METHOD_SIGNATURE",
     check_result_to_json(impl_ret_bad.diagnostics),
   )
   let dep3_cr = check_source_files_full(
@@ -12753,16 +12755,16 @@ test "j1.r33 cross-pkg llbc default pkg switch, qualify TypeExpr/Pat, DImpl defa
     ["main.pion"],
     [
       "import \"dep3\"\n" +
-      "trait Tr { fn m(self : Self, x : Int) -> Int }\n" +
+      "trait Tr { fn m(self : Self, x : Int = dep3::hidden()) -> Int }\n" +
       "struct S { v : Int }\n" +
-      "impl Tr for S { fn m(self : S, x : Int = dep3::hidden()) -> Int { self.v + x } }\n" +
+      "impl Tr for S { fn m(self : S, x : Int) -> Int { self.v + x } }\n" +
       "pub fn main() -> Int { 0 }\n",
     ],
     [ImportedPkg::{ name: "dep3", tc: dep3_cr.tc }],
     true,
   )
   assert_true(
-    impl_priv_bad.diagnostics.length() >= 1 && impl_priv_bad.diagnostics[0].code == "E_PRIVATE_SYMBOL",
+    impl_priv_bad.diagnostics.length() >= 1 && impl_priv_bad.diagnostics[0].code == "E_TRAIT_METHOD_SIGNATURE",
     check_result_to_json(impl_priv_bad.diagnostics),
   )
 
@@ -21559,4 +21561,112 @@ test "deep else-if chain: 600-level type check keeps a small per-level stack and
   assert_eq(cr_bad.diagnostics[1].code, "E_TYPE_MISMATCH")
   assert_eq(cr_bad.diagnostics[1].line, 2 + 2 * 596)
   assert_eq(cr_bad.diagnostics[1].expected, "Int")
+}
+
+///|
+test "trait method labels and opt?: declared by the trait, checked on every call path; no defaults" {
+  let tr =
+    "trait Tr {\n" +
+    "  fn m(self : Self, a : Int, b~ : Int, c? : String) -> Int\n" +
+    "  fn st(k? : Int) -> Self\n" +
+    "}\n" +
+    "struct S { v : Int }\n"
+  let good_impl =
+    "impl Tr for S {\n" +
+    "  fn m(self : S, a : Int, b~ : Int, c? : String) -> Int { a + b + c.unwrap_or(\"\").length() }\n" +
+    "  fn st(k? : Int) -> S { S::{ v: k.unwrap_or(2) } }\n" +
+    "}\n"
+  let ok = check_source_files(
+    "tmd_ok",
+    ["main.pion"],
+    [
+      tr +
+      good_impl +
+      "fn g[T : Tr](x : T) -> Int { x.m(1, b=1) + x.m(1, c=\"q\", b=2) + x.m(1, b=0, c?=None) + T::st().m(0, b=0) }\n" +
+      "fn dy(x : dyn Tr2) -> Int { let k = 1; x.n() + x.n(k=1) + x.n(k~) }\n" +
+      "trait Tr2 { fn n(self : Self, k? : Int) -> Int }\n" +
+      "impl Tr2 for S { fn n(self : S, k? : Int) -> Int { k.unwrap_or(3) } }\n" +
+      "pub fn main() -> Int { let s = S::st(k=4); s.m(1, 2, Some(\"x\")) + s.m(1, b=2) + g(s) + dy(s) + S::st().v }\n",
+    ],
+  )
+  assert_true(ok.diagnostics.length() == 0, check_result_to_json(ok.diagnostics))
+  let codes = fn(name : String, src : String) -> String {
+    let cr = check_source_files(name, ["main.pion"], [src])
+    let parts : Array[String] = []
+    for d in cr.diagnostics {
+      parts.push(d.line.to_string() + ":" + d.code)
+    }
+    parts.join(",")
+  }
+  // An impl repeats the trait's labels / `?` and writes no default.
+  assert_eq(
+    codes(
+      "tmd_impl",
+      tr +
+      "impl Tr for S {\n" +
+      "  fn m(self : S, a : Int = 0, b : Int, c? : String) -> Int { a + b }\n" +
+      "  fn st(k? : Int) -> S { S::{ v: 0 } }\n" +
+      "}\n" +
+      "pub fn main() -> Int { 0 }\n",
+    ),
+    "7:E_TRAIT_METHOD_SIGNATURE,7:E_TRAIT_METHOD_SIGNATURE",
+  )
+  // `into` is not a trait method parameter, and none takes a default, not
+  // even a literal.
+  assert_eq(
+    codes("tmd_decl", "trait T3 {\n  fn m(self : Self, into x : Int, y : Int = 1, z : Int = y + 1, o : Option[Int] = None) -> Int\n}\npub fn main() -> Int { 0 }\n"),
+    "2:E_TRAIT_METHOD_SIGNATURE,2:E_TRAIT_METHOD_SIGNATURE,2:E_TRAIT_METHOD_SIGNATURE,2:E_TRAIT_METHOD_SIGNATURE",
+  )
+  // A plain receiver; a labeled / optional parameter keeps the trait's name;
+  // no method of a trait impl block takes a default, declared or extra.
+  assert_eq(
+    codes(
+      "tmd_rules",
+      "trait R { fn p(self? : Self) -> Int\n fn q(self : Self, a~ : Int) -> Int }\nstruct S { v : Int }\n" +
+      "impl R for S { fn p(self? : S) -> Int { 0 }\n fn q(self : S, b~ : Int) -> Int { b }\n fn x(self : S, k : Int = 1) -> Int { k } }\n" +
+      "pub fn main() -> Int { 0 }\n",
+    ),
+    "1:E_TRAIT_METHOD_SIGNATURE,4:E_TRAIT_METHOD_SIGNATURE,6:E_TRAIT_METHOD_SIGNATURE,5:E_TRAIT_METHOD_SIGNATURE",
+  )
+  // A `dyn` of a trait that is not object-safe reports that once, not the
+  // call form of its arguments.
+  assert_eq(
+    codes(
+      "tmd_dyn",
+      "trait F { fn f(self : Self, mut n : Int, w~ : Int) -> Int }\n" +
+      "fn g(d : dyn F) -> Int { let mut k = 0; d.f(mut k, w=2) }\npub fn main() -> Int { 0 }\n",
+    ),
+    "2:E_TYPE_MISMATCH",
+  )
+  // Unknown, missing and extra arguments on the concrete, bound and static
+  // paths; plain parameters keep the arity check.
+  assert_eq(
+    codes(
+      "tmd_calls",
+      tr +
+      good_impl +
+      "trait P2 { fn p(self : Self, x : Int, y : Int) -> Int }\n" +
+      "impl P2 for S { fn p(self : S, x : Int, y : Int) -> Int { x + y } }\n" +
+      "fn g[T : Tr + P2](x : T) -> Int { x.m(z=1) + x.p(1) + T::st(1, 2).m(1, b=1) }\n" +
+      "pub fn main() -> Int { let s = S::{ v: 0 }; s.m(1) + s.p(1, 2, 3) }\n",
+    ),
+    "12:E_TYPE_MISMATCH,12:E_TYPE_MISMATCH,12:E_TYPE_MISMATCH,12:E_ARITY_MISMATCH,12:E_TYPE_MISMATCH,12:E_TYPE_MISMATCH,13:E_TYPE_MISMATCH,13:E_ARITY_MISMATCH",
+  )
+}
+
+///|
+test "closure parameters take no labels, `?`, defaults or `into`" {
+  for src in [
+    "fn f() -> Unit { let g = fn(s : String = \"1\") -> String { s }; let _ = g }\n",
+    "fn f() -> Unit { let g = fn(x~ : Int) -> Int { x }; let _ = g }\n",
+    "fn f() -> Unit { let g = fn(x? : Int) -> Int { 0 }; let _ = g }\n",
+    "fn f() -> Unit { let g = fn(into x : Int) -> Int { x }; let _ = g }\n",
+    "fn f() -> Unit { let g = fn() { let h = fn(s : String = 1) { let _ = s }; let _ = h }; let _ = g }\n",
+  ] {
+    let cr = check_source_files("main", ["main.pion"], [src])
+    assert_true(
+      cr.diagnostics.length() == 1 && cr.diagnostics[0].code == "E_PARSE",
+      src + check_result_to_json(cr.diagnostics),
+    )
+  }
 }

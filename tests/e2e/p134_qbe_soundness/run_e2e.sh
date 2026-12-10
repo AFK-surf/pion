@@ -14,7 +14,8 @@ export PION_CACHE_DIR="$CAS_DIR"
 # P134: QBE Soundness 4-Mode Matrix
 # 1. Local generic `impl[T : Eq] Eq for BytesBox[T]` calling cross-pkg `dep::bytes_eq`
 # 2. Same-alias-different-pkg sentinels (local->imported default, imported mono->own default,
-#    imported->root trait impl default, nested default + caller sentinel after return,
+#    imported generic -> root trait impl given an omitted `opt?`,
+#    nested default + caller sentinel after return,
 #    explicit vs omitted default inlined & non-inlined, call count & eval order,
 #    source alias colliding with another canonical package name)
 # 3. Frontend negative test (private/missing symbol reports frontend diag, no ICE)
@@ -185,7 +186,7 @@ pub fn trace_default(
 }
 
 pub trait ProbeTrait {
-  fn probe(self : Self, v : Int = s::sentinel_fn()) -> Int
+  fn probe(self : Self, v? : Int) -> Int
 }
 
 pub fn run_trait_probe[T : ProbeTrait](x : T) -> Int {
@@ -243,8 +244,8 @@ pub struct LocalCarrier {
 }
 
 impl dep_mid::ProbeTrait for LocalCarrier {
-  fn probe(self : LocalCarrier, v : Int = s::sentinel_fn()) -> Int {
-    self.base + v
+  fn probe(self : LocalCarrier, v? : Int) -> Int {
+    self.base + v.unwrap_or(202)
   }
 }
 
@@ -293,7 +294,8 @@ pub fn main(world : World) -> Int {
   let mono_def = dep_mid::mono_with_default(b1, b2)
   let mono_exp = dep_mid::mono_with_default(b1, b2, tag=pkg_collide::sentinel_fn())
 
-  // 2c. Imported generic -> root-pkg trait impl default arg (must restore mono_pkg to root!)
+  // 2c. Imported generic -> root-pkg trait impl: the omitted `v?` arrives as
+  // `None` (the impl's fallback is 202), never a zero
   let carrier = LocalCarrier::{ base: 10 }
   let trait_def = dep_mid::run_trait_probe(carrier)
 
@@ -353,7 +355,7 @@ pub fn main(world : World) -> Int {
 }
 EOF
 
-EXPECTED="eq=true,false inl=203,102 noninl=2501,85 mono=404,303 trait=111 nested=203101 after=404 trdef=202203:3:202,203,900 trexp=101303:3:101,303,900 for_=14:alphabetagamma:3 xmeth=true,true,true"
+EXPECTED="eq=true,false inl=203,102 noninl=2501,85 mono=404,303 trait=212 nested=203101 after=404 trdef=202203:3:202,203,900 trexp=101303:3:101,303,900 for_=14:alphabetagamma:3 xmeth=true,true,true"
 
 # Mode 1: Native dev
 "$PIONC" build -o "$TMP_DIR/app_dev" "$WS/app"

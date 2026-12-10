@@ -553,31 +553,7 @@ fn lb_static_trait_call(b : LB, m : String, psp : Span, raw_args : Array[Expr], 
   let tk = l_gq(b.pkg, lb_tc_trait_at(b.tc, sp))
   let st = if b.type_subst.length() > 0 { subst_ty(st0, b.type_subst) } else { st0 }
   match (st, lg_trait(b.g, tk)) {
-    (TParam(tp), Some(ti)) => {
-      let mut mi = 0
-      while mi < ti.methods.length() && ti.methods[mi].name != m {
-        mi = mi + 1
-      }
-      let tm = ti.methods[mi]
-      let tdecl = ti.decl.methods[mi]
-      let prefix = split_qual_name(tk).prefix
-      let self_sub : Map[String, Ty] = Map([])
-      self_sub.set("Self", TParam(tp))
-      let tys : Array[Ty] = []
-      let muts : Array[Bool] = []
-      let wraps : Array[Bool] = []
-      let mut k = 0
-      while k < tdecl.params.length() {
-        tys.push(subst_ty(l_gq_ty(prefix, tm.param_tys[k]), self_sub))
-        muts.push(tdecl.params[k].is_mut)
-        wraps.push(false)
-        k = k + 1
-      }
-      let args : Array[LArg] = []
-      let places : Array[LPlace] = []
-      lb_call_args(b, raw_args, tys, muts, wraps, [], "", Map([]), args, places)
-      return lb_emit_call(b, ty, CDictMethod(LDParam(tp, tk), m), args, places)
-    }
+    (TParam(tp), Some(_)) => return lb_trait_dispatch(b, tk, m, st, CDictMethod(LDParam(tp, tk), m), raw_args, None, false, sp, ty)
     (TParam(_), _) | (TError, _) => ()
     _ =>
       match lb_impl_call(b, st, m, tk, raw_args, None, false, sp, ty) {
@@ -587,6 +563,39 @@ fn lb_static_trait_call(b : LB, m : String, psp : Span, raw_args : Array[Expr], 
   }
   lb_err(b, sp, "unresolved static trait method call `" + ty_to_string(st) + "::" + m + "`", m)
   l_unit()
+}
+
+///|
+/// A call of method `m` of trait `tk` on `Self = self_ty` through `callee` (a
+/// bound's dictionary or a `dyn` vtable): the arguments resolve against the
+/// trait's declaration (named, `opt?`).
+fn lb_trait_dispatch(b : LB, tk : String, m : String, self_ty : Ty, callee : LCallee, raw_args : Array[Expr], recv : Option[Expr], recv_mut : Bool, sp : Span, ty : Ty) -> LExpr {
+  let (ti, mi) = match lg_trait(b.g, tk) {
+    Some(ti) if trait_method_index(ti, m) >= 0 => (ti, trait_method_index(ti, m))
+    _ => {
+      lb_err(b, sp, "unresolved trait method `" + tk + "::" + m + "`", m)
+      return l_unit()
+    }
+  }
+  let (td, tm, pkg) = (ti.decl.methods[mi], ti.methods[mi], split_qual_name(tk).prefix)
+  let decl = FnDecl::{
+    is_pub: false,
+    no_io: false,
+    is_into: false,
+    is_verify: false,
+    is_verify_opaque: false,
+    receiver_type: "",
+    name: m,
+    type_params: [],
+    type_bounds: [],
+    params: td.params,
+    ret_ty: td.ret_ty,
+    body: [],
+    span: td.span,
+    lparen_span: td.span,
+  }
+  let fi = FnInfo::{ decl: decl, param_tys: tm.param_tys, ret_ty: tm.ret_ty, is_imported: false, last_named_or_default_idx: -1, has_default: false }
+  lb_call_user(b, "", pkg, fi, raw_args, recv, recv_mut, sp, ty, via=callee, self_ty=self_ty)
 }
 
 ///|

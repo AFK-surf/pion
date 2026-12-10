@@ -374,10 +374,12 @@ pub use alias::Symbol [as ExportName]   // explicit single-symbol re-export (see
 [pub] trait Name {
   method(self : Self, p1 : Type1) -> RetType
   fn static_method(p1 : Type1) -> Self       // no `self`: called as `T::static_method(...)` / `Type::static_method(...)`
+  fn labeled(self : Self, w~ : Int, opt? : String) -> RetType   // labels and `?`: declared here; no defaults
 }
 
 impl Name for TypeName {
   fn method(self : TypeName, p1 : Type1) -> RetType { ... }
+  fn labeled(self : TypeName, w~ : Int, opt? : String) -> RetType { ... }   // same labels / `?`
 }
 
 [pub] let CONST_NAME : Type = expr
@@ -529,10 +531,23 @@ bench "bench name" {
   `check`, `build` and `run` skip them.
   Only these files may `import` the package's `[dev-dependencies]` (§6).
 - A struct field may be written `pub name : Type` (MoonBit compatibility); the fields of a `pub struct` are always visible to importers.
+- **Trait method parameters**: labeled (`w~`) and optional (`opt?`, an `Option[T]` inside the impl) parameters of a trait method are declared once, in the `trait`, the single source of truth for every call.
+  Every call path (`x.m(...)` on a concrete or built-in type, on `T : Trait` and on `dyn Trait`, and the static `T::m(...)` / `Type::m(...)`) resolves its arguments against the trait's declaration as a function call does: named and punned arguments, `opt=v` / `opt?=o`, an omitted `opt?` passed as `None` of its type, and `E_TYPE_MISMATCH` for unknown, duplicate, missing or extra arguments.
+  A call that writes every parameter positionally still passes them in declaration order, labels included.
+  A trait method with only plain parameters called with another number of arguments is `E_ARITY_MISMATCH` on every path.
+  No trait method parameter takes a default, not even a literal (`E_TRAIT_METHOD_SIGNATURE` at the trait declaration):
+  an omitted default would be an expression re-evaluated at each call site, through every impl, bound and `dyn`, in another package's context, so every analysis of a caller's body would have to see through it.
+  A fallback is an `opt? : T` the impl resolves (`opt.unwrap_or(d)`), or the caller's argument.
+  An `impl` method must declare each parameter with the trait's label or `?`, and a labeled or optional one with the trait's name, since named arguments bind by the trait's names (`E_TRAIT_METHOD_SIGNATURE`).
+  A positional parameter may be renamed.
+  No method of an `impl Trait for T` block takes a default, a method the trait does not declare included (`E_TRAIT_METHOD_SIGNATURE`).
+  The receiver `self` of a trait method and of its impl is a plain parameter: `self~` / `self?`, typed or not, is `E_TRAIT_METHOD_SIGNATURE`.
+  `into` is not allowed on trait method parameters (`E_TRAIT_METHOD_SIGNATURE`).
+  As for functions this costs nothing at run time: every call site passes every argument (Native, Wasm32 and `pionc extract-lean` alike).
 - **Static trait methods**: a trait method whose first parameter is not `self` (`fn parse_arg(s : String) -> Option[Self]`, `fn zero() -> Self`, `fn add(a : Self, b : Self) -> Self`) is called by path (`T::m(...)` / `Type::m(...)`);
   one whose first parameter is of type `Self` (`add`) can also still be called on a value (`x.add(y)`), the others (`parse_arg`, `zero`) cannot:
   - `T::m(args)` where `T` is a type parameter in scope resolves `m` among the trait bounds of `T` (`T : A + B`, local, imported `pkg::Trait` or a `pub use` re-export), with `Self` replaced by `T` in the parameter and return types;
-    the call takes every declared parameter (`E_ARITY_MISMATCH` otherwise), named arguments are not accepted, and the return type participates in inference like any call (`let v : Option[Int] = parse_as("42")` instantiates `parse_as[T : FromArg]` with `T = Int`). Two bounds declaring `m` is `E_AMBIGUOUS_TRAIT_METHOD`;
+    the arguments resolve against the trait's declaration (trait method parameters above), and the return type participates in inference like any call (`let v : Option[Int] = parse_as("42")` instantiates `parse_as[T : FromArg]` with `T = Int`). Two bounds declaring `m` is `E_AMBIGUOUS_TRAIT_METHOD`;
     no bound declaring it is `E_TYPE_MISMATCH`;
     a method whose first parameter is `self` is `E_TYPE_MISMATCH` ("takes `self` and is not a static method": call it on a value).
   - `Type::m(args)` on a built-in (`Int::parse_arg`), local or imported (`pkg::Type::m`, also through a `pub use` alias) struct or enum calls the `m` of its `impl Trait for Type` (local or from any imported package) when the type has no inherent `Type::m` (inherent methods and enum variants win);
@@ -665,6 +680,7 @@ bench "bench name" {
     a loop nested inside the condition counts on its own), and inside a closure (which never reaches the loops around it). A C-style `for` `init`, `for ... in` range bounds and the `for x in` iterable are evaluated in the enclosing loop body, so a `break` / `continue` there applies to the enclosing loop.
 - Closures: `fn(x : T) -> R { ... }` (parameter types may be omitted only when a concrete expected function type is known from context, including two-pass generic call inference where non-closure arguments unify type parameters before checking unannotated closures;
   otherwise omitted closure parameter types fail closed with `E_TYPE_MISMATCH`;
+  a closure is called positionally with every argument, so a labeled (`x~`), optional (`x?`), defaulted (`x : T = d`), `mut` or `into` closure parameter is `E_PARSE`, also in nested closures;
   captures immutable variables by value / biased RC;
   outer `let mut` variables captured by a local non-`spawn` closure are automatically promoted to a shared 1-slot RC heap cell so outer and inner scopes—including nested closures—share live reads and writes with zero manual boxing, while uncaptured `let mut` variables remain zero-overhead stack locals.
   A non-`spawn` local closure that captures neither outer variables nor enclosing type parameters is hoisted to a static immortal singleton per syntactic creation site — zero heap allocation and zero RC traffic, with identical `physical_equal` object identity across evaluations of the same creation site.
@@ -849,9 +865,7 @@ bench "bench name" {
     a bare builtin name is no value). A call may only be the whole initializer of a top-level, non-`#thread_local` `let`, whose declared type must be exactly the builtin's result type, with no implicit conversion (`dyn Trait` boxing included;
     anything else is `E_TYPE_MISMATCH` on the `let`): `let HELP : String = include_str("help.txt")`, `let LOGO : ImmBytes = include_bytes("logo.png")`, `let VERSION : String = pkg_version()`, `let SHA : Option[String] = build_define("GIT_SHA")`.
     Anywhere else (a function or method body, generic or not, a closure, a default argument, a `#json(default = ...)`, a local `let`, a larger expression such as `pkg_version() + "x"`, a `#thread_local` `let`) it is `E_EMBED_CONTEXT`, with a fix-it naming the `let` to declare.
-    Two positions are a known gap of the language today: a trait method's default argument and a closure parameter's default are neither type-checked nor evaluated (a concrete or generic-bound call that leaves out a trait method's argument receives a zero value, and through `dyn T` leaving it out is an arity error at compile time;
-    a closure's default is never applied), so a builtin call written there has no effect at all: no file is read, no request is recorded and no diagnostic is given.
-    Do not write one there: once the language checks trait method defaults where they are written and refuses closure parameter defaults at parse time, these become errors (`E_TRAIT_METHOD_SIGNATURE` at the trait declaration, `E_PARSE`).
+    A trait method parameter takes no default (`E_TRAIT_METHOD_SIGNATURE` at the trait declaration) and a closure parameter none (`E_PARSE`), so a builtin call cannot hide in a default that is never checked or evaluated.
     The value is supplied by `pionc` at compile time as static immortal read-only data of that `let` (`libpionrt.a` +0 B, no initializer runs);
     all code reads it through the `let`, dependents through its symbol (a package that writes a non-empty `.pionstub` writes such a `let` there as `= panic()`, never the call or the value;
     a small generic-only package's empty stub makes dependents type-check its sources, still reading the value through the symbol), so generic code, default arguments and closures of any package may use the `let` freely:
@@ -970,8 +984,7 @@ bench "bench name" {
 - A function with `mut` parameters cannot be used as a first-class value (`E_TYPE_MISMATCH`);
   a trait with `mut` parameters is not object-safe for `dyn` (call it through a generic bound);
   an `impl` method's `mut` markers must match its trait's (`E_TRAIT_METHOD_SIGNATURE`).
-- Evaluation: arguments (named ones included;
-  named arguments are accepted by functions and inherent methods, not by trait-method calls) are evaluated left to right as written, then omitted default / optional arguments in parameter order;
+- Evaluation: arguments (named ones included, also for trait-method calls) are evaluated left to right as written, then omitted default / optional arguments in parameter order;
   each default parameter expression is evaluated in the callee's package and generic context with only prior parameters (`0 .. p - 1`) in scope (never capturing caller locals);
   a `mut` argument's place is read at its position (the container and index of `a[i]`, or the object owning the field of `o.f`, are evaluated once, there, and the write-back targets that same element or field), and after the call returns every `mut` place is assigned the final value in argument order.
 
