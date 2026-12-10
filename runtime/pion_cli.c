@@ -1,6 +1,10 @@
 /* pion_cli.c — CLI-only native host helpers linked exclusively into `pionc`
  * (and runtime tests), never into `libpionrt.a` so user binaries pay 0 bytes. */
 
+/* `pion_cli_exec_env` capture mode 2 (a failing tool's output) keeps at most
+ * this many bytes, plus one that marks the rest as dropped. */
+#define PION_CLI_CAPTURE2_MAX 8192
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -637,7 +641,7 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     if (piped && capture) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     if (piped && nul_in != INVALID_HANDLE_VALUE) {
         HANDLE h_out = capture ? wr : GetStdHandle(STD_OUTPUT_HANDLE);
-        HANDLE h_err = GetStdHandle(STD_ERROR_HANDLE);
+        HANDLE h_err = capture == 2 ? wr : GetStdHandle(STD_ERROR_HANDLE);
         STARTUPINFOEXW siex;
         memset(&siex, 0, sizeof(siex));
         siex.StartupInfo.cb = (DWORD)sizeof(STARTUPINFOW);
@@ -699,16 +703,24 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     size_t len = 0;
     if (capture) {
         size_t cap = 4096;
+        size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
         buf = (uint8_t *)malloc(cap);
         while (buf) {
+            DWORD got = 0;
+            if (len >= keep) {
+                /* Drain to EOF so the child never blocks on a full pipe. */
+                uint8_t sink[4096];
+                if (!ReadFile(rd, sink, (DWORD)sizeof(sink), &got, NULL) || got == 0) break;
+                continue;
+            }
             if (len + 4096 > cap) {
                 cap *= 2;
                 uint8_t *nb = (uint8_t *)realloc(buf, cap);
                 if (!nb) { free(buf); buf = NULL; break; }
                 buf = nb;
             }
-            DWORD got = 0;
-            if (!ReadFile(rd, buf + len, (DWORD)(cap - len), &got, NULL) || got == 0) break;
+            size_t want = cap - len < keep - len ? cap - len : keep - len;
+            if (!ReadFile(rd, buf + len, (DWORD)want, &got, NULL) || got == 0) break;
             len += (size_t)got;
         }
         CloseHandle(rd);
@@ -2616,7 +2628,10 @@ char *pion_fs_readlink(const char *path) {
  * applied (`KEY=VALUE` sets, a bare `KEY` removes; at most 64); its stdin
  * is the null device. `capture` = 1 pipes stdout into the returned malloc'd
  * buffer (`*out_len` bytes, free with `pion_cli_free_buf`; stderr inherited),
- * 0 inherits stdout and returns NULL. `*exit_code_out` is the exit code,
+ * 2 pipes stdout and stderr into that one buffer (interleaved as written)
+ * but keeps only the first PION_CLI_CAPTURE2_MAX + 1 bytes (one byte past
+ * the limit marks dropped output; the rest is read and discarded so the
+ * child never blocks), 0 inherits stdout and returns NULL. `*exit_code_out` is the exit code,
  * 128 + signal, or 127 when the child could not be started (then NULL). */
 #if !defined(__linux__) && !defined(__APPLE__)
 static pthread_mutex_t g_cli_exec_env_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2708,12 +2723,13 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
         /* Lock-free: only the stdio slots reach the child (no other thread's pipe). */
         if (frc == 0) frc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
         for (int fd = 1; fd <= 2 && frc == 0; fd++) {
-            if (fd == STDOUT_FILENO && capture) continue;
+            if (capture && (fd == STDOUT_FILENO || capture == 2)) continue;
             int fl = fcntl(fd, F_GETFD);
             if (fl >= 0 && !(fl & FD_CLOEXEC)) frc = posix_spawn_file_actions_addinherit_np(&fa, fd);
         }
 #endif
         if (frc == 0 && capture) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+        if (frc == 0 && capture == 2) frc = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
         if (frc == 0) rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, envp);
     }
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -2733,15 +2749,25 @@ uint8_t *pion_cli_exec_env(const char *argv_blob, int64_t argv_len, const char *
     size_t len = 0;
     if (capture) {
         size_t cap = 4096;
+        size_t keep = capture == 2 ? (size_t)PION_CLI_CAPTURE2_MAX + 1 : (size_t)-1;
         buf = (uint8_t *)malloc(cap);
         while (buf) {
+            if (len >= keep) {
+                /* Drain to EOF so the child never blocks on a full pipe. */
+                uint8_t sink[4096];
+                ssize_t got = read(pfd[0], sink, sizeof(sink));
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                continue;
+            }
             if (len + 4096 > cap) {
                 cap *= 2;
                 uint8_t *nb = (uint8_t *)realloc(buf, cap);
                 if (!nb) { free(buf); buf = NULL; break; }
                 buf = nb;
             }
-            ssize_t got = read(pfd[0], buf + len, cap - len);
+            size_t want = cap - len < keep - len ? cap - len : keep - len;
+            ssize_t got = read(pfd[0], buf + len, want);
             if (got < 0 && errno == EINTR) continue;
             if (got <= 0) break;
             len += (size_t)got;

@@ -1789,7 +1789,7 @@ fn drv_ensure_prof_rt_lib(
   let obj_rt = tmp_dir + "/pion_rt_prof.o"
   let obj_prof = tmp_dir + "/pion_prof.o"
   let ar_tmp = ar_path + ".tmp." + stamp
-  let compile_one = fn(src : String, dst : String) -> Int {
+  let compile_one = fn(src : String, dst : String) -> (Int, String) {
     let argv : Array[String] = drv_cc_head(world, qbe_target, cc_bin, false)
     let mut fi = 0
     while fi < tflags.length() {
@@ -1813,12 +1813,21 @@ fn drv_ensure_prof_rt_lib(
     argv.push(src)
     argv.push("-o")
     argv.push(dst)
-    drv_exec_quiet(world, argv, quiet)
+    drv_exec_tool(world, argv, quiet)
   }
-  if compile_one(rt_c, obj_rt) != 0 || compile_one(prof_c, obj_prof) != 0 {
+  let (rc_rt, rt_detail) = compile_one(rt_c, obj_rt)
+  let (rc_prof, prof_detail) = if rc_rt == 0 { compile_one(prof_c, obj_prof) } else { (0, "") }
+  if rc_rt != 0 || rc_prof != 0 {
     match drv_drop_out_stage(world, tmp_dir) {
       Err(e) => return Err(e)
-      Ok(_) => return Err("failed to compile profiled runtime library (libpionrt_prof.a)")
+      Ok(_) =>
+        return Err(
+          drv_tool_err(
+            "failed to compile profiled runtime library (libpionrt_prof.a), exit code " +
+            (if rc_rt != 0 { rc_rt } else { rc_prof }).to_string(),
+            if rc_rt != 0 { rt_detail } else { prof_detail },
+          ),
+        )
     }
   }
   let archived = drv_archive_static_lib(world, qbe_target, [obj_rt, obj_prof], ar_tmp, quiet)
@@ -3037,6 +3046,47 @@ fn drv_target_is_windows(t : String) -> Bool {
 }
 
 ///|
+/// A Linux ELF link (`drv_target_is_linux`: not Android, Apple, Windows or
+/// Wasm32) whose user flags do not choose a hash style themselves
+/// (`drv_is_hash_style_flag`): the driver adds `-Wl,--hash-style=gnu`, so the
+/// dynamic symbol table gets only `.gnu.hash` instead of also a SysV `.hash`
+/// (about 1 KB per binary; glibc's loader has read `.gnu.hash` since 2.5).
+/// Android keeps the toolchain default: its loader before API 23 reads only
+/// SysV `.hash`.
+fn drv_link_wants_gnu_hash(qbe_target : String, flags : Array[String]) -> Bool {
+  if !drv_target_is_linux(qbe_target) {
+    return false
+  }
+  for f in flags {
+    if drv_is_hash_style_flag(f) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// A link flag that sets the ELF hash style: `--hash-style[=...]` as its own
+/// argument (also after `-Xlinker`), or as one comma-separated item of
+/// `-Wl,...` (`-Wl,--hash-style=both`, `-Wl,--hash-style,sysv`); GNU ld also
+/// takes the single-dash `-hash-style`. A path that merely contains
+/// `hash-style` (`-Wl,-rpath,/opt/hash-style/lib`) is not one.
+fn drv_is_hash_style_flag(f : String) -> Bool {
+  let items = if drv_starts_with(f, "-Wl,") {
+    slice_str(f, 4, f.length()).split(",")
+  } else {
+    [f]
+  }
+  for t in items {
+    if t == "--hash-style" || t == "-hash-style" || drv_starts_with(t, "--hash-style=") ||
+      drv_starts_with(t, "-hash-style=") {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn drv_resolve_ios_sdk(
   world : World,
   qbe_target : String,
@@ -3429,14 +3479,79 @@ fn drv_target_as_flags(
 }
 
 ///|
-fn drv_exec_quiet(world : World, argv : Array[String], quiet : Bool) -> Int {
-  if quiet {
-    match proc_exec_capture(world, argv) {
-      Ok(_) => 0
-      Err(_) => 1
-    }
+/// Runs a toolchain command (`qbe`, `cc`, `ld`, `ar`, `clang -cc1as`, ...)
+/// and returns its real exit code (128 + signal on POSIX, 127 when it could
+/// not be started, the 32-bit `GetExitCodeProcess` value on Windows) and,
+/// for the error message (`drv_tool_err`), a detail that is `""` on success.
+/// Without `quiet` the child inherits this process's stdio. With `quiet`
+/// (`--json` and other machine-readable modes) its stdout and stderr both go
+/// to one pipe (stdin is the null device, `pion_cli_exec_env` capture mode 2),
+/// so nothing it prints reaches this process's stdout or stderr, and a failure
+/// detail carries `drv_tool_output_excerpt` of that output. A Windows status
+/// such as `0xC0000005` (a negative exit code) leads the detail in hex.
+fn drv_exec_tool(world : World, argv : Array[String], quiet : Bool) -> (Int, String) {
+  let (code, out) = if quiet {
+    drv_exec_env(argv, "", 2)
   } else {
-    proc_exec(world, argv)
+    (proc_exec(world, argv), "")
+  }
+  if code == 0 {
+    return (0, "")
+  }
+  let excerpt = drv_tool_output_excerpt(out)
+  if code > 0 {
+    return (code, excerpt)
+  }
+  let v = code.to_int64() + 4294967296L
+  let digits = "0123456789ABCDEF"
+  let sb = StringBuilder()
+  let mut sh = 28
+  while sh >= 0 {
+    let d = ((v >> sh) & 15L).to_int()
+    sb.write_string(slice_str(digits, d, d + 1))
+    sh = sh - 4
+  }
+  (code, drv_tool_err("0x" + sb.to_string(), excerpt))
+}
+
+///|
+/// `drv_exec_tool` without the output excerpt.
+fn drv_exec_quiet(world : World, argv : Array[String], quiet : Bool) -> Int {
+  let (rc, _) = drv_exec_tool(world, argv, quiet)
+  rc
+}
+
+///|
+/// A failed tool's captured output for an error message: trimmed, at most
+/// 2048 bytes (cut back to a UTF-8 boundary) plus a note of how many bytes
+/// were left out, or `[output truncated]` when the tool wrote more than the
+/// 8192 bytes `pion_cli_exec_env` keeps.
+fn drv_tool_output_excerpt(out : String) -> String {
+  // Capture mode 2 keeps 8192 bytes plus one that marks dropped output.
+  let dropped = out.length() > 8192
+  let t = drv_trim_ws(if dropped { slice_str(out, 0, 8192) } else { out })
+  let max = 2048
+  if t.length() <= max && !dropped {
+    return t
+  }
+  let mut cut = if t.length() < max { t.length() } else { max }
+  while cut > 0 && cut < t.length() && str_code_at(t, cut) >= 128 && str_code_at(t, cut) < 192 {
+    cut = cut - 1
+  }
+  if dropped {
+    slice_str(t, 0, cut) + " ... [output truncated]"
+  } else {
+    slice_str(t, 0, cut) + " ... [" + (t.length() - cut).to_string() + " more bytes]"
+  }
+}
+
+///|
+/// `msg` followed by a failed tool's output excerpt (`drv_exec_tool`), if any.
+fn drv_tool_err(msg : String, detail : String) -> String {
+  if detail.length() == 0 {
+    msg
+  } else {
+    msg + ": " + detail
   }
 }
 
@@ -3450,9 +3565,9 @@ fn drv_assemble_file(
   asm_path : String,
   obj_tmp : String,
   quiet : Bool,
-) -> Int {
+) -> (Int, String) {
   if apple_tools.clang_bin.length() > 0 && qbe_target == "arm64_apple" && sysroot.length() == 0 {
-    drv_exec_quiet(
+    drv_exec_tool(
       world,
       [
         apple_tools.clang_bin,
@@ -3482,7 +3597,7 @@ fn drv_assemble_file(
     argv.push("-o")
     argv.push(obj_tmp)
     argv.push(asm_path)
-    drv_exec_quiet(world, argv, quiet)
+    drv_exec_tool(world, argv, quiet)
   }
 }
 
@@ -5014,10 +5129,10 @@ fn drv_exec_qbe_obj_batches(
   quiet : Bool,
   ssas : Array[String],
   tmps : Array[String],
-) -> Int {
+) -> (Int, String) {
   let n = ssas.length()
   if n == 0 {
-    return 0
+    return (0, "")
   }
   let max_chars = if c_cli_is_windows() != 0 { 20000 } else { 131072 }
   let base_argv = drv_qbe_obj_argv(qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, true)
@@ -5044,12 +5159,12 @@ fn drv_exec_qbe_obj_batches(
       count = count + 1
       i = i + 1
     }
-    let rc = drv_exec_quiet(world, argv, quiet)
+    let (rc, detail) = drv_exec_tool(world, argv, quiet)
     if rc != 0 {
-      return rc
+      return (rc, detail)
     }
   }
-  0
+  (0, "")
 }
 
 ///|
@@ -5080,6 +5195,7 @@ fn drv_compile_chunk_jobs(
   sizes : Array[Int],
   par : Int,
   slots : Channel[Bool],
+  quiet~ : Bool = false,
 ) -> Result[Array[String], String] {
   let n = ssas.length()
   if n == 0 {
@@ -5147,10 +5263,10 @@ fn drv_compile_chunk_jobs(
   let err_ch : Channel[String] = Channel::new(ng + 1)
   if ng == 1 {
     let _ = slots.recv()
-    let rc = drv_exec_qbe_obj_batches(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, false, g_ssas[0], g_tmps[0])
+    let (rc, detail) = drv_exec_qbe_obj_batches(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, quiet, g_ssas[0], g_tmps[0])
     let _ = slots.send(true)
     if rc != 0 {
-      let _ = err_ch.send("qbe --obj-batch failed with exit code " + rc.to_string())
+      let _ = err_ch.send(drv_tool_err("qbe --obj-batch failed with exit code " + rc.to_string(), detail))
     }
   } else {
     let frozen_s : Array[ImmArray[String]] = []
@@ -5180,10 +5296,10 @@ fn drv_compile_chunk_jobs(
             k = k + 1
           }
           let _ = slots.recv()
-          let rc = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, false, ls, lt)
+          let (rc, detail) = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, quiet, ls, lt)
           let _ = slots.send(true)
           if rc != 0 {
-            let _ = err_ch.send("qbe --obj-batch failed with exit code " + rc.to_string())
+            let _ = err_ch.send(drv_tool_err("qbe --obj-batch failed with exit code " + rc.to_string(), detail))
           }
         })
         gi = gi + 1
@@ -5220,8 +5336,9 @@ fn drv_run_chunk_jobs(
   pin~ : Option[DrvCasPinSession] = None,
   sha_memo~ : Option[Map[String, String]] = None,
   priv_objs_out~ : Option[Map[String, String]] = None,
+  quiet~ : Bool = false,
 ) -> String {
-  match drv_compile_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, ssas, sizes, par, slots) {
+  match drv_compile_chunk_jobs(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, ssas, sizes, par, slots, quiet=quiet) {
     Err(msg) => msg
     Ok(tmps) =>
       match drv_publish_unit_objs_pinned(world, tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
@@ -7007,13 +7124,19 @@ fn drv_cas_sweep_stale_inflight(
 ///|
 /// Records `keys` in the CAS index and evicts down to the size budget while
 /// protecting every key in `keys ∪ pin.keys ∪ active_peer_pins` (and refreshing
-/// LRU timestamps of hot HITs).
+/// LRU timestamps of hot HITs). `osha` holds `.osha` sidecars queued by
+/// `drv_cas_obj_sha256` (`<key>\t<fp>\t<sha256>`): each is written only
+/// inside the `index.tsv.lock` critical section after the index was read, its
+/// key recorded with a size that includes it, and put back as it was (removed
+/// when new, its old content restored otherwise) when the index cannot be
+/// written back, so `.osha` files always match what `index.tsv` accounts for.
 fn drv_cas_record_batch_and_evict_pinned(
   world : World,
   cache_dir : String,
   keys : Array[String],
   sizes : Array[Int64],
   pin : DrvCasPinSession,
+  osha~ : Array[String] = [],
 ) -> Unit {
   let mut ki = 0
   while ki < keys.length() {
@@ -7021,7 +7144,7 @@ fn drv_cas_record_batch_and_evict_pinned(
     ki = ki + 1
   }
   let _ = drv_cas_pin_flush(world, pin)
-  if keys.length() == 0 && pin.keys.length() == 0 {
+  if keys.length() == 0 && osha.length() == 0 && pin.keys.length() == 0 {
     return
   }
   let index_path = cache_dir + "/index.tsv"
@@ -7035,6 +7158,11 @@ fn drv_cas_record_batch_and_evict_pinned(
       c_fs_unlock(lk)
       return
     }
+  }
+  let (keys, sizes, osha_written) = if osha.length() == 0 {
+    (keys, sizes, [])
+  } else {
+    drv_cas_write_osha_batch(world, cache_dir, pin, keys, sizes, osha)
   }
   let protected : Array[String] = []
   let mut pi = 0
@@ -7062,7 +7190,9 @@ fn drv_cas_record_batch_and_evict_pinned(
     i = i + 1
   }
   let final_kept = drv_cas_retain_failed_evictions(world, cache_dir, entries, ev.kept, failed_ev)
-  let _ = drv_write_text_atomic(world, index_path, cas_format_index(final_kept))
+  if !drv_write_text_atomic(world, index_path, cas_format_index(final_kept)) {
+    drv_cas_rollback_osha(world, osha_written)
+  }
   c_fs_unlock(lk)
   if ev.evicted.length() > failed_ev.length() {
     drv_cas_sweep_stale_inflight(world, cache_dir, final_kept, protected, now, true)
@@ -16863,17 +16993,20 @@ fn drv_compile_pkg_rc_sources(
       } else {
         [rc_bin, "-I", rc_dir, rc_path, "-O", "coff", "-o", res_tmp]
       }
-      let rc = drv_exec_quiet(world, argv, quiet)
+      let (rc, detail) = drv_exec_tool(world, argv, quiet)
       if rc != 0 {
         let _ = fs_remove(world, res_tmp)
         return Err(
-          "failed to compile rc_source " +
-          rc_path +
-          " with " +
-          rc_bin +
-          " (exit code " +
-          rc.to_string() +
-          ")",
+          drv_tool_err(
+            "failed to compile rc_source " +
+            rc_path +
+            " with " +
+            rc_bin +
+            " (exit code " +
+            rc.to_string() +
+            ")",
+            detail,
+          ),
         )
       }
       if !bypass_cache && drv_cas_publish_file_pinned(world, cache_dir, pin, ["rc_" + key], res_tmp, res_path) {
@@ -18782,14 +18915,8 @@ fn drv_link_content_key(
     }
     i = i + 1
   }
-  if osha_keys.length() > 0 {
-    let osha_sizes : Array[Int64] = []
-    let mut oi = 0
-    while oi < osha_keys.length() {
-      osha_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, osha_keys[oi]))
-      oi = oi + 1
-    }
-    drv_cas_record_batch_and_evict_pinned(world, cache_dir, osha_keys, osha_sizes, pin)
+  if osha_keys.length() > 0 && pin.lock_handle >= 0L {
+    drv_cas_record_batch_and_evict_pinned(world, cache_dir, [], [], pin, osha=osha_keys)
   }
   sha256_hex(sb.to_string())
 }
@@ -18801,7 +18928,10 @@ fn drv_link_content_key(
 /// reused while the object's `dev`, `ino`, `size`, `mtime_ns` and `ctime_ns`
 /// are unchanged: a republished object (a rename over it) has a new inode.
 /// A racy object (published within the timestamp granularity) and a platform
-/// without fingerprints are always hashed.
+/// without fingerprints are always hashed. A fresh hash is not written here:
+/// it is queued in `osha_updated_keys` as `<key>\t<fingerprint>\t<sha256>`
+/// for the `osha` argument of `drv_cas_record_batch_and_evict_pinned`, which
+/// writes it under the index lock together with its index record.
 fn drv_cas_obj_sha256(
   world : World,
   cache_dir : String,
@@ -18851,11 +18981,9 @@ fn drv_cas_obj_sha256(
       if h.length() == 64 && drv_is_lower_hex_slice(h, 0, 64) {
         memo.set(path, h)
         if fd_fp.length() > 0 {
-          if drv_write_cas_text_atomic(world, side, fd_fp + "\t" + h) {
-            let ek = slice_str(path, pre.length(), path.length() - 2)
-            if ek.length() > 0 && !osha_updated_keys.contains(ek) {
-              osha_updated_keys.push(ek)
-            }
+          let ek = slice_str(path, pre.length(), path.length() - 2)
+          if ek.length() > 0 {
+            osha_updated_keys.push(ek + "\t" + fd_fp + "\t" + h)
           }
         }
         return Some(h)
@@ -18863,6 +18991,99 @@ fn drv_cas_obj_sha256(
     }
   }
   drv_sha256_file(path, memo)
+}
+
+///|
+/// Undoes `drv_cas_write_osha_batch` after a failed index write-back: a
+/// sidecar that did not exist before is removed, an existing one gets its old
+/// content back.
+fn drv_cas_rollback_osha(world : World, written : Array[(String, Option[String])]) -> Unit {
+  for w in written {
+    match w.1 {
+      None => {
+        let _ = fs_remove(world, w.0)
+      }
+      Some(old) => {
+        let _ = drv_write_cas_text_atomic(world, w.0, old)
+      }
+    }
+  }
+}
+
+///|
+/// Writes the `.osha` sidecars queued by `drv_cas_obj_sha256` (`<key>\t<fp>\t<sha256>`)
+/// for `drv_cas_record_batch_and_evict_pinned`, which holds the index lock:
+/// returns `keys` / `sizes` with every written sidecar's key added (pinned) or
+/// its size re-measured (now including the sidecar), and for each written path
+/// its content before this batch (`None`: it did not exist), so a failed index
+/// write-back can restore the sidecars exactly (`drv_cas_rollback_osha`). A
+/// sidecar path that is neither missing nor a readable regular file is left
+/// alone.
+fn drv_cas_write_osha_batch(
+  world : World,
+  cache_dir : String,
+  pin : DrvCasPinSession,
+  keys : Array[String],
+  sizes : Array[Int64],
+  osha : Array[String],
+) -> (Array[String], Array[Int64], Array[(String, Option[String])]) {
+  let out_keys : Array[String] = []
+  let out_sizes : Array[Int64] = []
+  let at : Map[String, Int] = Map::new()
+  let mut i = 0
+  while i < keys.length() {
+    if !at.contains(keys[i]) {
+      at.set(keys[i], out_keys.length())
+    }
+    out_keys.push(keys[i])
+    out_sizes.push(if i < sizes.length() { sizes[i] } else { 0L })
+    i = i + 1
+  }
+  let written : Array[(String, Option[String])] = []
+  let seen : Map[String, Bool] = Map::new()
+  for entry in osha {
+    let cols = entry.split("\t")
+    if cols.length() != 3 || cols[0].length() == 0 || !cas_is_safe_key(cols[0]) {
+      continue
+    }
+    let k = cols[0]
+    let side = cache_dir + "/obj/" + k + ".osha"
+    if !seen.contains(side) {
+      let kind = drv_lstat_kind(side)
+      let mut prev : Option[String] = None
+      let mut usable = kind == 0
+      if kind == 1 {
+        match fs_read_if_exists(world, side) {
+          Ok(Some(t)) => {
+            prev = Some(t)
+            usable = true
+          }
+          _ => ()
+        }
+      }
+      if !usable {
+        continue
+      }
+      if !drv_write_cas_text_atomic(world, side, cols[1] + "\t" + cols[2]) {
+        continue
+      }
+      seen.set(side, true)
+      written.push((side, prev))
+    } else if !drv_write_cas_text_atomic(world, side, cols[1] + "\t" + cols[2]) {
+      continue
+    }
+    let sz = drv_cas_key_disk_bytes(world, cache_dir, k)
+    match at.get(k) {
+      Some(j) => out_sizes[j] = sz
+      None => {
+        at.set(k, out_keys.length())
+        out_keys.push(k)
+        out_sizes.push(sz)
+        drv_cas_pin_add(pin, k)
+      }
+    }
+  }
+  (out_keys, out_sizes, written)
 }
 
 ///|
@@ -19230,11 +19451,11 @@ fn drv_compile_ssa_to_obj(
     argv.push("-o")
     argv.push(obj_tmp)
     argv.push(ssa_path)
-    let rc_qbe = drv_exec_quiet(world, argv, quiet)
+    let (rc_qbe, detail) = drv_exec_tool(world, argv, quiet)
     if rc_qbe != 0 {
       let _ = fs_remove(world, obj_tmp)
       return Err(
-        "qbe failed with exit code " + rc_qbe.to_string() + " on " + ssa_path,
+        drv_tool_err("qbe failed with exit code " + rc_qbe.to_string() + " on " + ssa_path, detail),
       )
     }
     match drv_publish_unit_objs_pinned(world, [obj_tmp], [obj_path], pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
@@ -19244,14 +19465,14 @@ fn drv_compile_ssa_to_obj(
   } else {
     let asm_path = obj_path + ".s." + stamp
     let qbe_arch = drv_target_qbe_arch(qbe_target)
-    let rc_qbe = drv_exec_quiet(world, drv_qbe_text_argv(qbe_bin, qbe_arch, qbe_seh, asm_path, ssa_path), quiet)
+    let (rc_qbe, qdetail) = drv_exec_tool(world, drv_qbe_text_argv(qbe_bin, qbe_arch, qbe_seh, asm_path, ssa_path), quiet)
     if rc_qbe != 0 {
       let _ = fs_remove(world, asm_path)
       return Err(
-        "qbe failed with exit code " + rc_qbe.to_string() + " on " + ssa_path,
+        drv_tool_err("qbe failed with exit code " + rc_qbe.to_string() + " on " + ssa_path, qdetail),
       )
     }
-    let rc_as = drv_assemble_file(
+    let (rc_as, as_detail) = drv_assemble_file(
       world,
       qbe_target,
       apple_tools,
@@ -19264,7 +19485,7 @@ fn drv_compile_ssa_to_obj(
     let _ = fs_remove(world, asm_path)
     if rc_as != 0 {
       let _ = fs_remove(world, obj_tmp)
-      return Err("as failed with exit code " + rc_as.to_string())
+      return Err(drv_tool_err("as failed with exit code " + rc_as.to_string(), as_detail))
     }
     match drv_publish_unit_objs_pinned(world, [obj_tmp], [obj_path], pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
       Ok(_) => Ok(())
@@ -19469,10 +19690,10 @@ fn drv_ar_exec_batched(
   obj_paths : Array[String],
   max_chars : Int,
   quiet : Bool,
-) -> Int {
+) -> (Int, String) {
   let n = obj_paths.length()
   if n == 0 {
-    return drv_exec_quiet(world, base_argv, quiet)
+    return drv_exec_tool(world, base_argv, quiet)
   }
   let mut i = 0
   while i < n {
@@ -19494,12 +19715,12 @@ fn drv_ar_exec_batched(
       cnt = cnt + 1
       i = i + 1
     }
-    let rc = drv_exec_quiet(world, argv, quiet)
+    let (rc, detail) = drv_exec_tool(world, argv, quiet)
     if rc != 0 {
-      return rc
+      return (rc, detail)
     }
   }
-  0
+  (0, "")
 }
 
 ///|
@@ -19519,13 +19740,13 @@ fn drv_archive_static_lib(
   let is_darwin_host = drv_target_is_apple(drv_host_native_target(world))
   let is_llvm_ar = drv_find_substr(ar_base, "llvm-ar", 0) >= 0
   let is_apple_cross_ar = !is_llvm_ar && drv_find_substr(ar_base, "darwin", 0) >= 0
-  let rc = if drv_is_zig_driver(ar_bin) {
+  let (rc, detail) = if drv_is_zig_driver(ar_bin) {
     // `zig ar` is llvm-ar: deterministic `D`, and the archive format of the
     // target (llvm-ar otherwise picks the host's, BSD on macOS).
     let fmt = if drv_target_is_apple(qbe_target) { "darwin" } else { "gnu" }
     let argv = [ar_bin, "ar", "--format=" + fmt, "rcsD", out_path]
     let rsp = drv_append_objs_or_rsp(world, argv, obj_paths, out_path)
-    let rc_ar = drv_exec_quiet(world, argv, quiet)
+    let rc_ar = drv_exec_tool(world, argv, quiet)
     if rsp.length() > 0 {
       let _ = fs_remove(world, rsp)
     }
@@ -19544,7 +19765,7 @@ fn drv_archive_static_lib(
         let _ = fs_remove(world, rsp_d)
       }
       match res_d {
-        Ok(_) => 0
+        Ok(_) => (0, "")
         Err(_) => {
           if fs_exists(world, out_path) {
             let _ = fs_remove(world, out_path)
@@ -19558,14 +19779,14 @@ fn drv_archive_static_lib(
   } else {
     let argv = [ar_bin, "rcsD", out_path]
     let rsp = drv_append_objs_or_rsp(world, argv, obj_paths, out_path)
-    let rc_ar = drv_exec_quiet(world, argv, quiet)
+    let rc_ar = drv_exec_tool(world, argv, quiet)
     if rsp.length() > 0 {
       let _ = fs_remove(world, rsp)
     }
     rc_ar
   }
   if rc != 0 {
-    Err(ar_bin + " failed with exit code " + rc.to_string())
+    Err(drv_tool_err(ar_bin + " failed with exit code " + rc.to_string(), detail))
   } else if is_darwin_host || is_apple_cross_ar || drv_target_is_apple(qbe_target) {
     // Only Apple cctools archivers write a BSD `__.SYMDEF*` index with
     // uninitialized slack; GNU/COFF archives skip the extra read entirely.
@@ -19767,6 +19988,9 @@ fn drv_link_shared_lib(
     if !drv_target_is_windows(qbe_target) {
       ld_argv.push("-Wl,-Bsymbolic")
     }
+  }
+  if drv_link_wants_gnu_hash(qbe_target, opts.flags) {
+    ld_argv.push("-Wl,--hash-style=gnu")
   }
   let ld_rsp = drv_append_objs_or_rsp(world, ld_argv, obj_paths, out_path)
   let simd_rt = drv_resolve_simd_rt_lib(world, qbe_target, rt_lib)
@@ -20049,7 +20273,7 @@ fn drv_link_objects_to(
   final_bin : String,
   quiet : Bool,
 ) -> Result[Unit, String] {
-  let rc_ld = if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
+  let (rc_ld, ld_detail) = if drv_use_direct_apple_ld(apple_tools, qbe_target, sysroot, opts) {
     let ld_argv : Array[String] = [
       apple_tools.ld_bin,
       "-arch",
@@ -20080,7 +20304,7 @@ fn drv_link_objects_to(
       li = li + 1
     }
     ld_argv.push("-lSystem")
-    let rc_apple_ld = drv_exec_quiet(world, ld_argv, quiet)
+    let rc_apple_ld = drv_exec_tool(world, ld_argv, quiet)
     if ld_fl.length() > 0 {
       let _ = fs_remove(world, ld_fl)
     }
@@ -20138,6 +20362,9 @@ fn drv_link_objects_to(
     } else if !is_win_msvc && !drv_flags_has_no_gc_sections(opts.flags) {
       ld_argv.push("-Wl,--gc-sections")
     }
+    if drv_link_wants_gnu_hash(qbe_target, opts.flags) {
+      ld_argv.push("-Wl,--hash-style=gnu")
+    }
     let mut li = 0
     while li < opts.libs.length() {
       let lib = opts.libs[li]
@@ -20173,14 +20400,14 @@ fn drv_link_objects_to(
       ld_argv.push("-o")
       ld_argv.push(final_bin)
     }
-    let rc_cc = drv_exec_quiet(world, ld_argv, quiet)
+    let rc_cc = drv_exec_tool(world, ld_argv, quiet)
     if ld_rsp.length() > 0 {
       let _ = fs_remove(world, ld_rsp)
     }
     rc_cc
   }
   if rc_ld != 0 {
-    Err("linker failed with exit code " + rc_ld.to_string())
+    Err(drv_tool_err("linker failed with exit code " + rc_ld.to_string(), ld_detail))
   } else {
     Ok(())
   }
@@ -21041,13 +21268,13 @@ fn drv_run_ws_qbe_worker(
     let _ = drv_ws_write_worker_result(world, result_path, "ERR\ninvalid qbe_obj worker spec")
     return 2
   }
-  let rc = drv_exec_qbe_obj_batches(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, quiet, pair_ssas, pair_tmps)
+  let (rc, detail) = drv_exec_qbe_obj_batches(world, qbe_bin, qbe_target, qbe_macos_ver, qbe_seh, quiet, pair_ssas, pair_tmps)
   if rc != 0 {
     drv_remove_files(world, pair_tmps, 0)
     let _ = drv_ws_write_worker_result(
       world,
       result_path,
-      "ERR\nqbe --obj-batch failed with exit code " + rc.to_string(),
+      "ERR\n" + drv_tool_err("qbe --obj-batch failed with exit code " + rc.to_string(), detail),
     )
     return 1
   }
@@ -24679,7 +24906,7 @@ fn drv_compile_missed_asm_pool(
                 let u_ssa = drv_ws_spec_unescape(parts[0])
                 let u_asm = drv_ws_spec_unescape(parts[1])
                 let u_tmp = drv_ws_spec_unescape(parts[2])
-                let rc_qbe = drv_exec_quiet(
+                let (rc_qbe, qdetail) = drv_exec_tool(
                   world,
                   drv_qbe_text_argv(qb, qa, qs, u_asm, u_ssa),
                   quiet,
@@ -24688,11 +24915,11 @@ fn drv_compile_missed_asm_pool(
                   let _ = fs_remove(u_asm)
                   aborted.store(1)
                   let _ = err_ch.send(
-                    "qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa,
+                    drv_tool_err("qbe failed with exit code " + rc_qbe.to_string() + " on " + u_ssa, qdetail),
                   )
                 } else {
-                  let rc_as = if use_cc1as {
-                    drv_exec_quiet(world, [
+                  let (rc_as, as_detail) = if use_cc1as {
+                    drv_exec_tool(world, [
                       cc1as_bin,
                       "-cc1as",
                       "-triple",
@@ -24722,14 +24949,14 @@ fn drv_compile_missed_asm_pool(
                     argv.push("-o")
                     argv.push(u_tmp)
                     argv.push(u_asm)
-                    drv_exec_quiet(world, argv, quiet)
+                    drv_exec_tool(world, argv, quiet)
                   }
                   let _ = fs_remove(u_asm)
                   if rc_as != 0 {
                     let _ = fs_remove(u_tmp)
                     aborted.store(1)
                     let _ = err_ch.send(
-                      "as failed with exit code " + rc_as.to_string() + " on " + u_asm,
+                      drv_tool_err("as failed with exit code " + rc_as.to_string() + " on " + u_asm, as_detail),
                     )
                   }
                 }
@@ -24825,7 +25052,7 @@ fn drv_compile_missed(
         objs.push(u_obj)
         mi = mi + 1
       }
-      let rc_qbe = drv_exec_qbe_obj_batches(
+      let (rc_qbe, detail) = drv_exec_qbe_obj_batches(
         world,
         qbe_bin,
         qbe_target,
@@ -24837,7 +25064,7 @@ fn drv_compile_missed(
       )
       if rc_qbe != 0 {
         drv_remove_files(world, tmps, 0)
-        return Err("qbe --obj-batch failed with exit code " + rc_qbe.to_string())
+        return Err(drv_tool_err("qbe --obj-batch failed with exit code " + rc_qbe.to_string(), detail))
       }
       match drv_publish_unit_objs_pinned(world, tmps, objs, pin=pin, sha_memo=sha_memo, priv_objs_out=priv_objs_out) {
         Err(pub_err) => return Err(pub_err)
@@ -24932,10 +25159,10 @@ fn drv_compile_missed(
               lt.push(ft[li])
               li = li + 1
             }
-            let rc_qbe = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, quiet, ls, lt)
+            let (rc_qbe, detail) = drv_exec_qbe_obj_batches(world, qb, qt, qmv, qseh, quiet, ls, lt)
             if rc_qbe != 0 {
               let _ = err_ch.send(
-                "qbe --obj-batch failed with exit code " + rc_qbe.to_string(),
+                drv_tool_err("qbe --obj-batch failed with exit code " + rc_qbe.to_string(), detail),
               )
             }
           })
@@ -25179,23 +25406,14 @@ fn drv_finalize_ws_native_dag(
       }
       mi = mi + 1
     }
-    let mut oi = 0
-    while oi < dag.osha_updated_keys.length() {
-      let ok = dag.osha_updated_keys[oi]
-      if !seen_key.contains(ok) {
-        seen_key.set(ok, true)
-        record_keys.push(ok)
-        record_sizes.push(drv_cas_key_disk_bytes(world, cache_dir, ok))
-      }
-      oi = oi + 1
-    }
-    if record_keys.length() > 0 {
+    if record_keys.length() > 0 || dag.osha_updated_keys.length() > 0 {
       drv_cas_record_batch_and_evict_pinned(
         world,
         cache_dir,
         record_keys,
         record_sizes,
         pin,
+        osha=dag.osha_updated_keys,
       )
     }
   }
@@ -30113,7 +30331,17 @@ fn drv_build_targets_with_pin(
     }
     // Chunk objects (new or reused by this run) under their own keys.
     let seen_chunk : Map[String, Bool] = Map::new()
+    // `.osha` sidecars of shared (not private) objects, written and recorded
+    // under the index lock by `drv_cas_record_batch_and_evict_pinned`.
+    let unit_osha : Array[String] = []
     if pin.lock_handle >= 0L {
+      for pend in unit_osha_updated {
+        let tab = drv_find_substr(pend, "\t", 0)
+        let ck = if tab > 0 { slice_str(pend, 0, tab) } else { "" }
+        if ck.length() > 0 && !unit_priv_objs.contains(cache_dir + "/obj/" + ck + ".o") {
+          unit_osha.push(pend)
+        }
+      }
       let mut nc = 0
       while nc < new_chunk_keys.length() {
         let ck = new_chunk_keys[nc]
@@ -30126,26 +30354,15 @@ fn drv_build_targets_with_pin(
         }
         nc = nc + 1
       }
-      let mut uoi = 0
-      while uoi < unit_osha_updated.length() {
-        let ck = unit_osha_updated[uoi]
-        let co = cache_dir + "/obj/" + ck + ".o"
-        if !seen_chunk.contains(ck) && !unit_priv_objs.contains(co) {
-          seen_chunk.set(ck, true)
-          let sz = drv_cas_key_disk_bytes(world, cache_dir, ck)
-          unit_new_keys.push(ck)
-          unit_new_sizes.push(if sz > 0L { sz } else { 0L })
-        }
-        uoi = uoi + 1
-      }
     }
-    if unit_new_keys.length() > 0 && pin.lock_handle >= 0L {
+    if (unit_new_keys.length() > 0 || unit_osha.length() > 0) && pin.lock_handle >= 0L {
       drv_cas_record_batch_and_evict_pinned(
         world,
         cache_dir,
         unit_new_keys,
         unit_new_sizes,
         pin,
+        osha=unit_osha,
       )
     }
     let obj_paths : Array[String] = []
@@ -30607,7 +30824,7 @@ fn drv_build_targets_with_pin(
             }
         }
       }
-      let rc_as = drv_assemble_file(
+      let (rc_as, _) = drv_assemble_file(
         world,
         qbe_target,
         apple_tools,
@@ -31537,6 +31754,20 @@ fn drv_test_env_default() -> String {
 /// each package's tests see their own `PION_TEST_BIN` / `PION_TEST_PKG_DIR`
 /// (`SPEC.md` §5.3) and a test reading stdin gets EOF instead of blocking.
 fn drv_test_exec(argv : Array[String], env : String, capture : Bool) -> (Int, Result[String, String]) {
+  let (code, text) = drv_exec_env(argv, env, if capture { 1 } else { 0 })
+  if code == 0 {
+    (0, Ok(text))
+  } else {
+    (code, Err("exit " + code.to_string() + ": " + text))
+  }
+}
+
+///|
+/// `pion_cli_exec_env` (stdin on the null device, NUL-separated environment
+/// edits `env`) with capture `mode` 0 (inherit stdout and stderr), 1 (capture
+/// stdout) or 2 (capture stdout and stderr together): the exit code and the
+/// captured text.
+fn drv_exec_env(argv : Array[String], env : String, mode : Int) -> (Int, String) {
   let ab = drv_nul_blob(argv)
   let ap = str_data_ptr(ab)
   let ep = str_data_ptr(env)
@@ -31548,7 +31779,7 @@ fn drv_test_exec(argv : Array[String], env : String, capture : Bool) -> (Int, Re
     ab.length().to_int64(),
     ep,
     env.length().to_int64(),
-    if capture { 1 } else { 0 },
+    mode,
     slots,
     ptr_offset(slots, 8L),
   )
@@ -31562,11 +31793,7 @@ fn drv_test_exec(argv : Array[String], env : String, capture : Bool) -> (Int, Re
     c_cli_free_buf(out)
     b.to_string()
   }
-  if code == 0 {
-    (0, Ok(text))
-  } else {
-    (code, Err("exit " + code.to_string() + ": " + text))
-  }
+  (code, text)
 }
 
 ///|
@@ -35342,18 +35569,21 @@ fn drv_compile_ws_c_sources_parallel(
       let obj_tmp = miss_tmp_paths[ji]
       let dep_tmp = miss_dep_paths[ji]
       drv_cstub_append_dep_args(argv, compiler, dep_tmp, obj_tmp)
-      let rc = drv_exec_quiet(world, argv, quiet)
+      let (rc, detail) = drv_exec_tool(world, argv, quiet)
       if rc != 0 {
         return drv_cstub_fail_with_cleanup(
           world,
           stage_dir,
-          "failed to compile c_source " +
-          src_path +
-          " with " +
-          compiler +
-          " (exit code " +
-          rc.to_string() +
-          ")",
+          drv_tool_err(
+            "failed to compile c_source " +
+            src_path +
+            " with " +
+            compiler +
+            " (exit code " +
+            rc.to_string() +
+            ")",
+            detail,
+          ),
         )
       }
       ji = ji + 1
@@ -35381,17 +35611,21 @@ fn drv_compile_ws_c_sources_parallel(
             let obj_tmp = sdir + "/obj_" + ji.to_string() + ".o"
             let dep_tmp = sdir + "/dep_" + ji.to_string() + ".d"
             drv_cstub_append_dep_args(argv, compiler, dep_tmp, obj_tmp)
-            let rc = drv_exec_quiet(world, argv, quiet)
+            let (rc, detail) = drv_exec_tool(world, argv, quiet)
             if rc != 0 {
               let _ = err_ch.send(
                 ji.to_string() +
-                "\tfailed to compile c_source " +
-                src_path +
-                " with " +
-                compiler +
-                " (exit code " +
-                rc.to_string() +
-                ")",
+                "\t" +
+                drv_tool_err(
+                  "failed to compile c_source " +
+                  src_path +
+                  " with " +
+                  compiler +
+                  " (exit code " +
+                  rc.to_string() +
+                  ")",
+                  detail,
+                ),
               )
             }
           }

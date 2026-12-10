@@ -25,6 +25,11 @@
 #   3) Wasm32 `-o` output is published the same way; single-package Wasm CAS
 #      keys separate wasm-opt on/off, and a failing wasm-opt leaves no
 #      temp/raw file and the old output untouched.
+#   4) Under `test --json` a failing qbe or linker reports its real exit code
+#      and a bounded excerpt of its output in the JSON "error", never on
+#      stdout / stderr.
+#   5) Linux executables get only `.gnu.hash` unless `[link] flags` pick a
+#      hash style.
 # A fake `CC` wrapper stalls (FIFO barrier) or fails the link step; the test
 # synchronizes only through FIFOs and `wait` (never `sleep`).
 # Usage: sh tests/e2e/p93_cli_link_symlink/run_e2e.sh <pionc>
@@ -302,7 +307,11 @@ grep -q '"ok":false' "$W/prune.out" || fail "cache prune error: $(cat "$W/prune.
 echo "p93 concurrent CAS index updates + cache prune failure: OK"
 
 # 2i) No index lock (index.tsv.lock is a directory): builds never rewrite the
-# index; prune and clean fail with ok:false; index and cached files intact.
+# index nor add a file to the CAS; prune and clean fail with ok:false; index
+# and cached files intact. PION_TEST_STAT_RACY_MS=0 makes the objects the
+# first build just published non-racy at once, as they are once the second
+# build runs more than the 2 s racy window later: it hashes them for the
+# link-level cutoff key but must not record an (unindexed) `obj/<key>.osha`.
 export PION_CACHE_DIR="$W/cas_i"
 "$PIONC" build "$PROG"
 [ -s "$W/cas_i/index.tsv" ] || fail "no CAS index after a build"
@@ -310,7 +319,7 @@ rm -f "$W/cas_i/index.tsv.lock"
 mkdir -p "$W/cas_i/index.tsv.lock"
 snap() { (cd "$W/cas_i" && find . -type f | LC_ALL=C sort | while read -r f; do cksum "$f"; done); }
 SNAP1=$(snap)
-"$PIONC" build "$PROG" > "$W/i.out" 2>&1 || true
+PION_TEST_STAT_RACY_MS=0 "$PIONC" build "$PROG" > "$W/i.out" 2>&1 || true
 for cmd in "cache prune --json" "clean --json"; do
   if "$PIONC" $cmd > "$W/i.out" 2>&1; then
     fail "pionc $cmd succeeded without the CAS index lock"
@@ -353,6 +362,54 @@ for kind in dir dangling; do
   cp "$W/index_saved.tsv" "$W/cas_i2/index.tsv"
 done
 echo "p93 non-regular index.tsv left intact (prune, clear, clean): OK"
+
+# 2i-iv) The index lock can be taken but index.tsv is a directory: a build
+# that hashes its (non-racy) objects for the link cutoff key still adds no
+# `.osha` (sidecars are written only after the index was read under the lock).
+export PION_CACHE_DIR="$W/cas_i3"
+"$PIONC" build "$PROG"
+mv "$W/cas_i3/index.tsv" "$W/index_i3.tsv"
+mkdir -p "$W/cas_i3/index.tsv"
+OSHA_BEFORE=$(find "$W/cas_i3/obj" -name '*.osha' | LC_ALL=C sort)
+PION_TEST_STAT_RACY_MS=0 "$PIONC" build "$PROG" > "$W/i.out" 2>&1 || true
+[ "$(find "$W/cas_i3/obj" -name '*.osha' | LC_ALL=C sort)" = "$OSHA_BEFORE" ] ||
+  fail "an .osha was written although index.tsv could not be read: $(find "$W/cas_i3/obj" -name '*.osha')"
+rm -rf "$W/cas_i3/index.tsv"
+mv "$W/index_i3.tsv" "$W/cas_i3/index.tsv"
+# With a readable index the same build records its sidecars in index.tsv.
+PION_TEST_STAT_RACY_MS=0 "$PIONC" build "$PROG"
+for o in "$W"/cas_i3/obj/*.osha; do
+  [ -f "$o" ] || fail "no .osha after a non-racy build with the index lock"
+  k=$(basename "$o" .osha)
+  cut -f1 "$W/cas_i3/index.tsv" | grep -qx "$k" || fail ".osha of $k not in index.tsv"
+done
+# A readable index that cannot be written back (read-only cache root, as a
+# non-root user): the sidecars written under the lock are removed again.
+if [ "$(id -u)" != 0 ]; then
+  export PION_CACHE_DIR="$W/cas_i4"
+  "$PIONC" build "$PROG"
+  OSHA_BEFORE=$(find "$W/cas_i4/obj" -name '*.osha' | LC_ALL=C sort)
+  chmod 0555 "$W/cas_i4"
+  PION_TEST_STAT_RACY_MS=0 "$PIONC" build "$PROG" > "$W/i.out" 2>&1 || true
+  chmod 0755 "$W/cas_i4"
+  [ "$(find "$W/cas_i4/obj" -name '*.osha' | LC_ALL=C sort)" = "$OSHA_BEFORE" ] ||
+    fail "an .osha was left although index.tsv could not be written back"
+  # An .osha that already existed (and is indexed) is restored, not removed:
+  # a touched object refreshes its sidecar, then the write-back fails.
+  export PION_CACHE_DIR="$W/cas_i5"
+  "$PIONC" build "$PROG"
+  PION_TEST_STAT_RACY_MS=0 "$PIONC" build "$PROG"
+  snap5() { (cd "$W/cas_i5" && for f in index.tsv obj/*.osha; do [ -f "$f" ] && cksum "$f"; done); }
+  ls "$W"/cas_i5/obj/*.osha > /dev/null 2>&1 || fail "no indexed .osha before the touch"
+  SNAP5=$(snap5)
+  for o in "$W"/cas_i5/obj/*.osha; do touch "${o%.osha}.o"; done
+  chmod 0555 "$W/cas_i5"
+  PION_TEST_STAT_RACY_MS=0 "$PIONC" build "$PROG" > "$W/i.out" 2>&1 || true
+  chmod 0755 "$W/cas_i5"
+  [ "$(snap5)" = "$SNAP5" ] ||
+    fail "an existing .osha / index.tsv changed although index.tsv could not be written back: $SNAP5 -> $(snap5)"
+fi
+echo "p93 no .osha without a readable / writable index; recorded with it: OK"
 
 # 2i'') An lstat *error* (not ENOENT) is never taken for "missing": an
 # LD_PRELOAD shim (Linux, dynamically linked pionc) makes lstat fail with
@@ -571,4 +628,141 @@ PATH="$W/wopt:$PATH" "$PIONC" build --release --target wasm32 -o "$W/out/RAW.WAS
 no_tmp "$W/out" "failed wasm-opt"
 no_tmp "$W/cas_wo" "wasm-opt CAS"
 echo "p93 wasm32 -o publish + wasm-opt CAS key + failure cleanup: OK"
+
+# --- 4) Failing toolchain steps under --json ----------------------------------
+# A tool run for `--json` (`drv_exec_tool`) keeps its real exit code (not 1),
+# and its stdout + stderr go into the JSON "error" instead of this process's
+# stdout / stderr. 4a: qbe, 4b: the linker; then a clean run.
+mkdir -p "$W/tj"
+cat > "$W/tj/main.pion" <<'EOF'
+fn add(a : Int, b : Int) -> Int {
+  a + b
+}
+
+test "add" {
+  if add(1, 2) != 3 {
+    abort("add")
+  }
+}
+EOF
+cat > "$W/fakeqbe" <<'EOF'
+#!/bin/sh
+echo "p93-fake-qbe stdout"
+echo "p93-fake-qbe: boom on stderr" >&2
+exit 42
+EOF
+chmod +x "$W/fakeqbe"
+export PION_CACHE_DIR="$W/cas_tj"
+if PION_QBE="$W/fakeqbe" "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err"; then
+  fail "pionc test --json succeeded with a failing qbe"
+fi
+J=$(cat "$W/tj.out")
+# json_err <file> <substring>...: <file> is exactly one JSON object with
+# ok == false whose "error" contains every <substring>.
+json_err() {
+  _f=$1
+  shift
+  if command -v python3 > /dev/null 2>&1; then
+    python3 - "$_f" "$@" <<'PY' || fail "JSON error check failed: $(cat "$_f")"
+import json, sys
+text = open(sys.argv[1]).read()
+d = json.loads(text)
+assert isinstance(d, dict) and d.get("ok") is False, d
+assert text.endswith("}\n") and text.count("\n") == 1, text
+for want in sys.argv[2:]:
+    assert want in d["error"], (want, d["error"])
+PY
+  else
+    for _w in "$@"; do expect "$(cat "$_f")" "$_w" "JSON error"; done
+  fi
+}
+json_err "$W/tj.out" 'qbe failed with exit code 42 ' 'p93-fake-qbe stdout' 'p93-fake-qbe: boom on stderr'
+! grep -q 'p93-fake-qbe' "$W/tj.err" || fail "qbe output leaked to stderr under --json: $(cat "$W/tj.err")"
+cat > "$W/fakeld" <<'EOF'
+#!/bin/sh
+# Fails link steps (an `-o`, no -c/-S/-E) with exit 42 and a stderr message.
+out=""; link=1; prev=""
+for a in "$@"; do
+  case "$a" in -c|-S|-E) link=0 ;; esac
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ "$link" = 1 ] && [ -n "$out" ]; then
+  echo "p93-fake-ld: undefined reference to boom" >&2
+  exit 42
+fi
+exec "$FAKE_REAL_CC" "$@"
+EOF
+chmod +x "$W/fakeld"
+if CC="$W/fakeld" "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err"; then
+  fail "pionc test --json succeeded with a failing linker"
+fi
+json_err "$W/tj.out" 'linker failed with exit code 42: p93-fake-ld: undefined reference to boom'
+! grep -q 'p93-fake-ld' "$W/tj.err" || fail "linker stderr leaked under --json: $(cat "$W/tj.err")"
+"$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err" || fail "pionc test --json: $(cat "$W/tj.out" "$W/tj.err")"
+[ "$(cat "$W/tj.out")" = '{"ok":true,"passed":1,"failed":0,"tests":[{"name":"add","ok":true}]}' ] ||
+  fail "pionc test --json stdout is not the bare JSON result: $(cat "$W/tj.out")"
+# 256 KiB of tool output: pionc keeps a bounded prefix (8 KiB captured, 2 KiB
+# reported) and marks the rest as dropped.
+cat > "$W/bigqbe" <<'EOF'
+#!/bin/sh
+i=0
+while [ "$i" -lt 4096 ]; do
+  echo "p93-big-qbe-line-0123456789012345678901234567890123456789012345678" >&2
+  i=$((i + 1))
+done
+exit 7
+EOF
+chmod +x "$W/bigqbe"
+if PION_QBE="$W/bigqbe" "$PIONC" test --json "$W/tj/main.pion" > "$W/tj.out" 2> "$W/tj.err"; then
+  fail "pionc test --json succeeded with a failing qbe (256 KiB output)"
+fi
+json_err "$W/tj.out" 'qbe failed with exit code 7 ' 'p93-big-qbe-line' ' ... [output truncated]'
+[ "$(wc -c < "$W/tj.out" | tr -d ' ')" -lt 4096 ] || fail "256 KiB tool output not bounded: $(wc -c < "$W/tj.out") bytes of JSON"
+echo "p93 failing qbe / linker under test --json (real exit code + output in the error): OK"
+
+# --- 5) Linux ELF: only .gnu.hash ---------------------------------------------
+# A Linux executable links with -Wl,--hash-style=gnu (no SysV .hash, ~1 KB)
+# unless the package's [link] flags choose a hash style themselves.
+if [ "$(uname -s)" = Linux ]; then
+  cat > "$W/argcc" <<'EOF'
+#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done >> "$FAKE_ARGS_LOG"
+exec "$FAKE_REAL_CC" "$@"
+EOF
+  chmod +x "$W/argcc"
+  has_sec() { LC_ALL=C readelf -SW "$1" | grep -q " $2 "; }
+  export PION_CACHE_DIR="$W/cas_hs"
+  : > "$W/hs.args"
+  FAKE_ARGS_LOG="$W/hs.args" CC="$W/argcc" "$PIONC" build -o "$W/out/hs_gnu" "$PROG"
+  [ "$("$W/out/hs_gnu")" = "p93 ok" ] || fail "binary linked with --hash-style=gnu"
+  grep -qx -- '-Wl,--hash-style=gnu' "$W/hs.args" || fail "Linux link without -Wl,--hash-style=gnu"
+  if command -v readelf > /dev/null 2>&1; then
+    has_sec "$W/out/hs_gnu" .gnu.hash || fail "no .gnu.hash in a Linux executable"
+    ! has_sec "$W/out/hs_gnu" .hash || fail "SysV .hash in a Linux executable"
+  fi
+  mkdir -p "$W/hs_pkg"
+  cp "$PROG" "$W/hs_pkg/main.pion"
+  for hs in '-Wl,--hash-style=both' '-Wl,--hash-style,sysv'; do
+    printf '[package]\nname = "hs_pkg"\nversion = "0.1.0"\n\n[link]\nflags = ["%s"]\n' "$hs" > "$W/hs_pkg/pion.toml"
+    : > "$W/hs.args"
+    FAKE_ARGS_LOG="$W/hs.args" CC="$W/argcc" "$PIONC" build -o "$W/out/hs_user" "$W/hs_pkg"
+    [ "$("$W/out/hs_user")" = "p93 ok" ] || fail "binary linked with $hs"
+    ! grep -q -- '--hash-style=gnu' "$W/hs.args" || fail "pionc added --hash-style=gnu next to the user's $hs"
+    grep -qx -- "$hs" "$W/hs.args" || fail "user flag $hs missing from the link"
+    if command -v readelf > /dev/null 2>&1; then
+      has_sec "$W/out/hs_user" .hash || fail "no SysV .hash with the user's $hs"
+    fi
+  done
+  # A flag that only mentions hash-style in a path keeps the default.
+  printf '[package]\nname = "hs_pkg"\nversion = "0.1.0"\n\n[link]\nflags = ["-Wl,-rpath,/tmp/hash-style/lib"]\n' > "$W/hs_pkg/pion.toml"
+  : > "$W/hs.args"
+  FAKE_ARGS_LOG="$W/hs.args" CC="$W/argcc" "$PIONC" build -o "$W/out/hs_rpath" "$W/hs_pkg"
+  [ "$("$W/out/hs_rpath")" = "p93 ok" ] || fail "binary linked with an rpath mentioning hash-style"
+  grep -qx -- '-Wl,--hash-style=gnu' "$W/hs.args" || fail "-Wl,-rpath,/tmp/hash-style/lib suppressed -Wl,--hash-style=gnu"
+  if command -v readelf > /dev/null 2>&1; then
+    ! has_sec "$W/out/hs_rpath" .hash || fail "SysV .hash with an rpath mentioning hash-style"
+  fi
+  echo "p93 Linux --hash-style=gnu default + user override: OK"
+fi
 echo "p93_cli_link_symlink: ALL OK"
