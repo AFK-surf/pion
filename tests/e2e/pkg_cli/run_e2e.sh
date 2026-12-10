@@ -1555,6 +1555,392 @@ echo "git cache prune (LRU, .used refresh, superseded sparse, live peer-pin, ENO
 ) > "$W/group5.log" 2>&1 &
 GROUP_PIDS="$GROUP_PIDS $!"
 
+# === Group 6: git dependency planning spawns bounded git work and fails closed ===
+# One sparse closure costs one `ls-tree -r -t -z` + one `cat-file --batch` per
+# dependency level (not several git runs per file), a warm locked rebuild runs
+# no git at all, and every symlink / missing / corrupt case still lands where
+# the per-file path used to: full checkout, a clear error, or a refusal.
+(
+set -eu
+G6="$W/g6"
+mkdir -p "$G6"
+G6_GIT_LOG="$G6/git.log"
+mkdir -p "$G6/shim"
+cat > "$G6/shim/git" <<SH
+#!/bin/sh
+echo "\$*" >> "$G6_GIT_LOG"
+exec "$REAL_GIT" "\$@"
+SH
+chmod +x "$G6/shim/git"
+git_runs() { # git_runs <cmd...>: run with the counting shim; sets G6_N
+  : > "$G6_GIT_LOG"
+  PATH="$G6/shim:$PATH" "$@"
+  G6_N=$(wc -l < "$G6_GIT_LOG" | tr -d ' ')
+}
+
+# Monorepo: libs/l6a -> workspace dep libs/l6b (a second dependency level),
+# libs/l6b carries a nested fixture manifest that must never be read, and the
+# root has `alias -> libs` (a symlinked ancestor for subdir `alias/l6a`).
+R6="$G6/mono"
+mkdir -p "$R6/libs/l6a/src" "$R6/libs/l6b/src" "$R6/libs/l6b/fixtures/inner" "$R6/libs/unused6/src"
+printf '*.data eol=crlf\n' > "$R6/.gitattributes"
+cat > "$R6/pion.toml" <<'TOML'
+[workspace]
+members = ["libs/*"]
+
+[workspace.dependencies]
+l6b = { path = "libs/l6b" }
+TOML
+cat > "$R6/libs/l6a/pion.toml" <<'TOML'
+[package]
+name = "l6a"
+version = "0.1.0"
+
+[dependencies]
+l6b = { workspace = true }
+TOML
+cat > "$R6/libs/l6a/src/lib.pion" <<'PION'
+import "l6b"
+pub fn l6a_val() -> Int { l6b::l6b_val() + 1 }
+PION
+cat > "$R6/libs/l6b/pion.toml" <<'TOML'
+[package]
+name = "l6b"
+version = "0.1.0"
+TOML
+cat > "$R6/libs/l6b/src/lib.pion" <<'PION'
+pub fn l6b_val() -> Int { 60 }
+PION
+printf 'not a manifest [[[\n' > "$R6/libs/l6b/fixtures/inner/pion.toml"
+cat > "$R6/libs/unused6/pion.toml" <<'TOML'
+[package]
+name = "unused6"
+version = "0.1.0"
+TOML
+printf 'pub fn u() -> Int { 0 }\n' > "$R6/libs/unused6/src/lib.pion"
+ln -s libs "$R6/alias"
+$G -C "$R6" init -q
+$G -C "$R6" add .
+$G -C "$R6" commit -q -m g6v1
+$G -C "$R6" tag g6-v1
+R6V1=$(git -C "$R6" rev-parse HEAD)
+# v2: a symlink inside the second-level package libs/l6b.
+ln -s ../../README "$R6/libs/l6b/link.txt"
+$G -C "$R6" add .
+$G -C "$R6" commit -q -m g6v2
+$G -C "$R6" tag g6-v2
+R6V2=$(git -C "$R6" rev-parse HEAD)
+
+g6_app() { # g6_app <dir> <dep spec>
+  mkdir -p "$1/src"
+  cat > "$1/pion.toml" <<TOML
+[package]
+name = "g6app"
+version = "0.1.0"
+
+[dependencies]
+l6a = { $2 }
+TOML
+  cat > "$1/src/main.pion" <<'PION'
+import "l6a"
+pub fn main(world : World) -> Int {
+  io_println(world, l6a::l6a_val().to_string())
+  0
+}
+PION
+}
+
+# A. Cold sparse resolve: init + remote + fetch + rev-parse + 2 x (ls-tree +
+#    cat-file --batch) + checkout = 9 git runs; warm locked rebuild = 0.
+g6_app "$G6/app_a" "git = \"$R6\", tag = \"g6-v1\", subdir = \"libs/l6a\""
+C6A="$G6/cache_a"
+git_runs env PION_CACHE_DIR="$C6A" "$PIONC" build -o "$G6/a.bin" "$G6/app_a"
+[ "$("$G6/a.bin")" = "61" ] || fail "g6 A: expected 61"
+[ "$G6_N" -le 9 ] || fail "g6 A: cold sparse resolve ran $G6_N git processes (budget 9): $(cat "$G6_GIT_LOG")"
+SP6="$C6A/git/sparse/$R6V1"
+[ -f "$SP6/libs/l6a/pion.toml" ] && [ -f "$SP6/libs/l6b/pion.toml" ] || fail "g6 A: sparse closure incomplete"
+[ -f "$SP6/pion.toml" ] && [ -f "$SP6/.gitattributes" ] || fail "g6 A: ancestor manifest/attributes missing"
+[ ! -e "$SP6/libs/unused6" ] && [ ! -e "$SP6/alias" ] || fail "g6 A: sparse checkout leaked unrelated paths"
+[ ! -e "$C6A/git/checkouts/$R6V1" ] || fail "g6 A: pure-Pion closure must stay sparse"
+grep -qx 'sub:libs/l6a' "$SP6.ro" || fail "g6 A: seal missing sub:libs/l6a"
+git_runs env PION_CACHE_DIR="$C6A" "$PIONC" build -o "$G6/a2.bin" "$G6/app_a"
+[ "$G6_N" = 0 ] || fail "g6 A: warm locked rebuild ran git $G6_N times: $(cat "$G6_GIT_LOG")"
+git_runs env PION_CACHE_DIR="$C6A" "$PIONC" build --offline --locked -o "$G6/a3.bin" "$G6/app_a"
+[ "$G6_N" = 0 ] || fail "g6 A: warm --offline --locked rebuild ran git $G6_N times"
+
+# B. Symlinked ancestor (`alias -> libs`): the manifest is not in the tree at
+#    `alias/l6a`, so the dep falls back to a full checkout that resolves it.
+g6_app "$G6/app_b" "git = \"$R6\", tag = \"g6-v1\", subdir = \"alias/l6a\""
+C6B="$G6/cache_b"
+OUT=$(PION_CACHE_DIR="$C6B" "$PIONC" run "$G6/app_b")
+[ "$OUT" = "61" ] || fail "g6 B: expected 61 through the symlinked ancestor, got $OUT"
+grep -qx '1' "$C6B/git/checkouts/$R6V1.ro" || fail "g6 B: symlinked ancestor must force a full checkout"
+[ ! -e "$C6B/git/sparse/$R6V1" ] || fail "g6 B: symlinked ancestor must not seal a sparse checkout"
+
+# C. A symlink inside the second-level package (found by the second listing).
+g6_app "$G6/app_c" "git = \"$R6\", tag = \"g6-v2\", subdir = \"libs/l6a\""
+C6C="$G6/cache_c"
+OUT=$(PION_CACHE_DIR="$C6C" "$PIONC" run "$G6/app_c")
+[ "$OUT" = "61" ] || fail "g6 C: expected 61, got $OUT"
+grep -qx '1' "$C6C/git/checkouts/$R6V2.ro" || fail "g6 C: symlink in a dependency level must force a full checkout"
+[ ! -e "$C6C/git/sparse/$R6V2" ] || fail "g6 C: symlink in a dependency level must not seal sparse"
+
+# D. A subdir with no manifest: the precise error, and nothing materialized.
+g6_app "$G6/app_d" "git = \"$R6\", tag = \"g6-v1\", subdir = \"libs/nope\""
+C6D="$G6/cache_d"
+D_OUT=$(run_fail env PION_CACHE_DIR="$C6D" "$PIONC" build --json -o "$G6/d.bin" "$G6/app_d")
+expect "$D_OUT" 'no pion.toml at subdir `libs/nope`' "g6 D"
+[ ! -e "$C6D/git/sparse/$R6V1" ] && [ ! -e "$C6D/git/checkouts/$R6V1" ] || fail "g6 D: missing subdir materialized a checkout"
+[ ! -e "$G6/app_d/pion.lock" ] || fail "g6 D: failed resolve wrote pion.lock"
+
+# E. Root `pion.toml` is a symlink: an ancestor manifest that is a link forces full.
+R6S="$G6/symroot"
+mkdir -p "$R6S/pkg/src"
+printf '[workspace]\nmembers = ["pkg"]\n' > "$R6S/real.toml"
+ln -s real.toml "$R6S/pion.toml"
+cat > "$R6S/pkg/pion.toml" <<'TOML'
+[package]
+name = "l6a"
+version = "0.1.0"
+TOML
+printf 'pub fn l6a_val() -> Int { 62 }\n' > "$R6S/pkg/src/lib.pion"
+$G -C "$R6S" init -q
+$G -C "$R6S" add .
+$G -C "$R6S" commit -q -m symroot
+R6SV=$(git -C "$R6S" rev-parse HEAD)
+g6_app "$G6/app_e" "git = \"$R6S\", rev = \"$R6SV\", subdir = \"pkg\""
+C6E="$G6/cache_e"
+OUT=$(PION_CACHE_DIR="$C6E" "$PIONC" run "$G6/app_e")
+[ "$OUT" = "62" ] || fail "g6 E: expected 62, got $OUT"
+grep -qx '1' "$C6E/git/checkouts/$R6SV.ro" || fail "g6 E: symlinked ancestor pion.toml must force a full checkout"
+
+# F. Concurrent cold resolves of one closure into one cache: both pin and
+#    succeed, one consistent seal, no leftover temporaries.
+g6_app "$G6/app_f1" "git = \"$R6\", tag = \"g6-v1\", subdir = \"libs/l6a\""
+g6_app "$G6/app_f2" "git = \"$R6\", tag = \"g6-v1\", subdir = \"libs/l6a\""
+C6F="$G6/cache_f"
+PION_CACHE_DIR="$C6F" "$PIONC" build -o "$G6/f1.bin" "$G6/app_f1" > "$G6/f1.log" 2>&1 &
+F1=$!
+PION_CACHE_DIR="$C6F" "$PIONC" build -o "$G6/f2.bin" "$G6/app_f2" > "$G6/f2.log" 2>&1 &
+F2=$!
+wait "$F1" || fail "g6 F: first concurrent build failed: $(cat "$G6/f1.log")"
+wait "$F2" || fail "g6 F: second concurrent build failed: $(cat "$G6/f2.log")"
+[ "$("$G6/f1.bin")" = "61" ] && [ "$("$G6/f2.bin")" = "61" ] || fail "g6 F: concurrent builds disagree"
+grep -qx 'sub:libs/l6a' "$C6F/git/sparse/$R6V1.ro" || fail "g6 F: concurrent seal missing sub:libs/l6a"
+! ls -d "$C6F/git/sparse/"*.tmp.* >/dev/null 2>&1 || fail "g6 F: concurrent resolve left temporaries"
+
+# G. Corrupt objects fail closed: with the sparse checkout gone and every
+#    object of the cached repo (loose or packed) zeroed, an offline locked
+#    build must fail and seal nothing.
+SPA="$C6A/git/sparse/$R6V1"
+chmod -R u+w "$SPA"
+rm -rf "$SPA" "$SPA.ro"
+python3 - "$C6A/git/repos-v2" <<'PY'
+import os, sys
+n_files = 0
+for root, _dirs, files in os.walk(sys.argv[1]):
+    if os.sep + "objects" not in root or root.endswith(os.sep + "info"):
+        continue
+    for name in files:
+        p = os.path.join(root, name)
+        if name.endswith(".idx") or name.endswith(".rev"):
+            continue
+        os.chmod(p, 0o644)
+        size = os.path.getsize(p)
+        with open(p, "r+b") as f:
+            if name.endswith(".pack"):
+                f.seek(12)
+                f.write(bytes(max(0, size - 32)))
+            else:
+                f.write(bytes(size))
+        n_files += 1
+assert n_files > 0, "no git objects found to corrupt"
+PY
+set +e
+G_OUT=$(PION_CACHE_DIR="$C6A" "$PIONC" build --offline --locked -o "$G6/g.bin" "$G6/app_a" 2>&1)
+G_RC=$?
+set -e
+[ "$G_RC" != 0 ] || fail "g6 G: build over corrupt git objects succeeded: $G_OUT"
+[ ! -e "$SPA.ro" ] && [ ! -e "$C6A/git/checkouts/$R6V1.ro" ] || fail "g6 G: corrupt objects sealed a checkout"
+# H. GC anchors after a full-fetch fallback: the shallow OID fetch is refused,
+#    so `refs/pion/keep/<rev>` is written for every locked rev; the batched
+#    `cat-file --batch-check | update-ref --stdin` path is used, and when
+#    `--batch-check` itself fails (`sh` has no pipefail) every rev still gets
+#    its anchor through the single path instead of none.
+mkdir -p "$G6/shim_nodepth" "$G6/shim_nobc"
+cat > "$G6/shim_nodepth/git" <<SH
+#!/bin/sh
+echo "\$*" >> "$G6_GIT_LOG"
+case " \$* " in *" --depth=1 "*) exit 128 ;; esac
+exec "$REAL_GIT" "\$@"
+SH
+cat > "$G6/shim_nobc/git" <<SH
+#!/bin/sh
+echo "\$*" >> "$G6_GIT_LOG"
+case " \$* " in
+  *" --depth=1 "*) exit 128 ;;
+  *" --batch-check="*) echo "fatal: injected --batch-check failure" >&2; exit 128 ;;
+esac
+exec "$REAL_GIT" "\$@"
+SH
+chmod +x "$G6/shim_nodepth/git" "$G6/shim_nobc/git"
+mkdir -p "$G6/app_h/src"
+cat > "$G6/app_h/pion.toml" <<TOML
+[package]
+name = "g6h"
+version = "0.1.0"
+
+[dependencies]
+h1 = { package = "l6b", git = "$R6", tag = "g6-v1", subdir = "libs/l6b" }
+h2 = { package = "l6b", git = "$R6", tag = "g6-v2", subdir = "libs/l6b" }
+TOML
+cat > "$G6/app_h/src/main.pion" <<'PION'
+import "h1"
+import "h2"
+pub fn main(world : World) -> Int {
+  io_println(world, (h1::l6b_val() + h2::l6b_val()).to_string())
+  0
+}
+PION
+PION_CACHE_DIR="$G6/cache_h0" "$PIONC" fetch "$G6/app_h" > /dev/null
+grep -q "rev = \"$R6V1\"" "$G6/app_h/pion.lock" && grep -q "rev = \"$R6V2\"" "$G6/app_h/pion.lock" \
+  || fail "g6 H: pion.lock does not pin both revs"
+keep_ok() { # keep_ok <cache>: both locked revs are anchored
+  for KR in "$R6V1" "$R6V2"; do
+    "$REAL_GIT" --git-dir "$(echo "$1"/git/repos-v2/*.git)" show-ref --verify -q "refs/pion/keep/$KR" || return 1
+  done
+}
+: > "$G6_GIT_LOG"
+OUT=$(PATH="$G6/shim_nodepth:$PATH" PION_CACHE_DIR="$G6/cache_h1" "$PIONC" run --locked "$G6/app_h")
+[ "$OUT" = "120" ] || fail "g6 H: expected 120, got $OUT"
+keep_ok "$G6/cache_h1" || fail "g6 H: full-fetch fallback left a locked rev without refs/pion/keep"
+grep -q 'update-ref --stdin' "$G6_GIT_LOG" || fail "g6 H: keep anchors did not use the batched update-ref"
+! grep -q "update-ref refs/pion/keep/" "$G6_GIT_LOG" || fail "g6 H: batched keep anchors fell back to single runs"
+: > "$G6_GIT_LOG"
+OUT=$(PATH="$G6/shim_nobc:$PATH" PION_CACHE_DIR="$G6/cache_h2" "$PIONC" run --locked "$G6/app_h")
+[ "$OUT" = "120" ] || fail "g6 H: expected 120 with --batch-check failing, got $OUT"
+grep -q -- '--batch-check=' "$G6_GIT_LOG" || fail "g6 H: --batch-check was not exercised"
+keep_ok "$G6/cache_h2" || fail "g6 H: a failing --batch-check silently skipped refs/pion/keep"
+
+# I. A nested package (`libs/n6p` depends on `path = "child"`): the second
+#    level is inside the first listing, so no second `ls-tree` and no
+#    per-file `git show`: init + remote + fetch + rev-parse + ls-tree + 2 x
+#    cat-file --batch + checkout = 8 git runs.
+R6N="$G6/nest"
+mkdir -p "$R6N/libs/n6p/src" "$R6N/libs/n6p/child/src"
+cat > "$R6N/libs/n6p/pion.toml" <<'TOML'
+[package]
+name = "l6a"
+version = "0.1.0"
+
+[dependencies]
+n6c = { path = "child" }
+TOML
+printf 'import "n6c"\npub fn l6a_val() -> Int { n6c::n6c_val() + 1 }\n' > "$R6N/libs/n6p/src/lib.pion"
+printf '[package]\nname = "n6c"\nversion = "0.1.0"\n' > "$R6N/libs/n6p/child/pion.toml"
+printf 'pub fn n6c_val() -> Int { 70 }\n' > "$R6N/libs/n6p/child/src/lib.pion"
+$G -C "$R6N" init -q
+$G -C "$R6N" add .
+$G -C "$R6N" commit -q -m nest
+$G -C "$R6N" tag n6-v1
+R6NV=$(git -C "$R6N" rev-parse HEAD)
+g6_app "$G6/app_i" "git = \"$R6N\", tag = \"n6-v1\", subdir = \"libs/n6p\""
+git_runs env PION_CACHE_DIR="$G6/cache_i" "$PIONC" build -o "$G6/i.bin" "$G6/app_i"
+[ "$("$G6/i.bin")" = "71" ] || fail "g6 I: expected 71"
+! grep -q ' show ' "$G6_GIT_LOG" || fail "g6 I: nested package fell back to git show: $(cat "$G6_GIT_LOG")"
+[ "$(grep -c ' ls-tree ' "$G6_GIT_LOG")" = 1 ] || fail "g6 I: nested package listed twice: $(cat "$G6_GIT_LOG")"
+[ "$G6_N" -le 8 ] || fail "g6 I: nested sparse resolve ran $G6_N git processes (budget 8): $(cat "$G6_GIT_LOG")"
+[ -f "$G6/cache_i/git/sparse/$R6NV/libs/n6p/child/pion.toml" ] || fail "g6 I: nested package missing from the sparse checkout"
+
+# J. A SHA-256 registry index with 512 entries read under a 512 KiB stack
+#    limit (128 KiB for arguments and environment together) with 112 KiB of
+#    inherited environment: the oid list is git's stdin from a private file,
+#    so the command line stays O(1) and nothing can hit `E2BIG`.
+R6R="$G6/reg256"
+mkdir -p "$R6R/index"
+J=1
+while [ "$J" -le 512 ]; do
+  printf 'version = "0.1.0"\ngit = "https://example.invalid/r%s"\ntag = "v1"\n' "$J" > "$R6R/index/r6p$J.toml"
+  J=$((J + 1))
+done
+$G init -q --object-format=sha256 "$R6R"
+$G -C "$R6R" add .
+$G -C "$R6R" commit -q -m reg
+G6_BIG_ENV=$(python3 -c 'print("x" * (112 * 1024))')
+J_OUT=$( (ulimit -s 512 && G6_BIG_ENV="$G6_BIG_ENV" PION_CACHE_DIR="$G6/cache_j" "$PIONC" search --json --registry "$R6R" r6p511) )
+jcheck "$J_OUT" 'd["count"] == 1 and d["packages"][0]["name"] == "r6p511" and d["format"] == "index"' "g6 J: 512-entry SHA-256 index, 512 KiB stack, 112 KiB environment"
+
+# K. Inherited `GIT_{LITERAL,NOGLOB,GLOB,ICASE}_PATHSPECS=1`: every path pionc
+#    hands git stays a literal path (pionc runs git with literal pathspecs and
+#    drops the glob / icase modes git refuses next to them), for the registry
+#    listing and for a sparse dependency whose directory holds glob
+#    characters (`pkgs/g*x`, with a `pkgs/gYx` decoy a glob would also match).
+R6K="$G6/globrepo"
+mkdir -p "$R6K/pkgs/g*x/src" "$R6K/pkgs/gYx/src"
+printf '[package]\nname = "l6a"\nversion = "0.1.0"\n' > "$R6K/pkgs/g*x/pion.toml"
+printf 'pub fn l6a_val() -> Int { 80 }\n' > "$R6K/pkgs/g*x/src/lib.pion"
+printf '[package]\nname = "decoy"\nversion = "0.1.0"\n' > "$R6K/pkgs/gYx/pion.toml"
+printf 'pub fn d() -> Int { 0 }\n' > "$R6K/pkgs/gYx/src/lib.pion"
+$G -C "$R6K" init -q
+$G -C "$R6K" add .
+$G -C "$R6K" commit -q -m glob
+$G -C "$R6K" tag k1
+R6KV=$(git -C "$R6K" rev-parse HEAD)
+g6_app "$G6/app_k" "git = \"$R6K\", tag = \"k1\", subdir = \"pkgs/g*x\""
+for KL in NONE LITERAL NOGLOB GLOB ICASE; do
+  if [ "$KL" = NONE ]; then
+    KENV="GIT_K_UNUSED=1"
+  else
+    KENV="GIT_${KL}_PATHSPECS=1"
+  fi
+  K_OUT=$(env -u GIT_LITERAL_PATHSPECS -u GIT_NOGLOB_PATHSPECS -u GIT_GLOB_PATHSPECS -u GIT_ICASE_PATHSPECS \
+    "$KENV" PION_CACHE_DIR="$G6/cache_j" "$PIONC" search --json --offline --registry "$R6R" r6p7)
+  jcheck "$K_OUT" 'd["count"] >= 1 and "r6p7" in names' "g6 K ($KENV): offline registry search"
+  OUT=$(env -u GIT_LITERAL_PATHSPECS -u GIT_NOGLOB_PATHSPECS -u GIT_GLOB_PATHSPECS -u GIT_ICASE_PATHSPECS \
+    "$KENV" PION_CACHE_DIR="$G6/cache_k$KL" "$PIONC" run "$G6/app_k")
+  [ "$OUT" = "80" ] || fail "g6 K ($KENV): expected 80, got $OUT"
+  KSP="$G6/cache_k$KL/git/sparse/$R6KV"
+  [ -f "$KSP/pkgs/g*x/pion.toml" ] || fail "g6 K ($KENV): glob-named package missing from the sparse checkout"
+  [ ! -e "$KSP/pkgs/gYx" ] || fail "g6 K ($KENV): a glob pathspec leaked the decoy pkgs/gYx"
+  [ ! -e "$G6/cache_k$KL/git/checkouts/$R6KV" ] || fail "g6 K ($KENV): glob-named package fell back to a full checkout"
+done
+
+# L. The registry listing reads `catalog.json` and the direct children of
+#    `index/` only: 500 unrelated files under `index/archive/demo/` are neither
+#    listed nor able to break the index.
+R6L="$G6/regdeep"
+mkdir -p "$R6L/index/archive/demo"
+printf 'version = "0.1.0"\ngit = "https://example.invalid/l6p"\ntag = "v1"\n' > "$R6L/index/l6p.toml"
+J=1
+while [ "$J" -le 500 ]; do
+  printf 'archived %s\n' "$J" > "$R6L/index/archive/demo/f$J.txt"
+  J=$((J + 1))
+done
+$G -C "$R6L" init -q
+$G -C "$R6L" add .
+$G -C "$R6L" commit -q -m deep
+mkdir -p "$G6/shim_bytes"
+cat > "$G6/shim_bytes/git" <<SH
+#!/bin/sh
+case " \$* " in
+  *" ls-tree "*)
+    t=\$(mktemp) || exit 125
+    "$REAL_GIT" "\$@" > "\$t"; rc=\$?
+    echo "LSBYTES \$(wc -c < "\$t" | tr -d ' ')" >> "$G6_GIT_LOG"
+    cat "\$t"; rm -f "\$t"; exit \$rc ;;
+esac
+exec "$REAL_GIT" "\$@"
+SH
+chmod +x "$G6/shim_bytes/git"
+: > "$G6_GIT_LOG"
+L_OUT=$(PATH="$G6/shim_bytes:$PATH" PION_CACHE_DIR="$G6/cache_l" "$PIONC" search --json --registry "$R6L" l6p)
+jcheck "$L_OUT" 'names == ["l6p"] and d["format"] == "index"' "g6 L: index/ with an unrelated nested archive"
+L_MAX=$(sed -n 's/^LSBYTES //p' "$G6_GIT_LOG" | sort -n | tail -1)
+[ -n "$L_MAX" ] && [ "$L_MAX" -lt 2048 ] || fail "g6 L: registry listing read $L_MAX bytes (nested index/archive must not be listed)"
+echo "git dep planning (9-run cold sparse budget, 0-run warm, symlinked ancestor/manifest/level-2 fallback, missing subdir, concurrent pin, corrupt objects fail closed, keep anchors after full fetch incl. failing --batch-check, nested package 8 runs, 512-entry SHA-256 index under 512 KiB stack + 112 KiB env, GIT_{LITERAL,NOGLOB,GLOB,ICASE}_PATHSPECS=1 + glob-named dirs, non-recursive index/ listing) -> OK"
+) > "$W/group6.log" 2>&1 &
+GROUP_PIDS="$GROUP_PIDS $!"
+
 GROUP_N=0
 GROUP_RC=0
 for P in $GROUP_PIDS; do
