@@ -200,6 +200,14 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 
 ### E_BUILD_OUT_DIR | - | §6.1 | A multi-target `pionc build --out-dir` could not create its directory; pass a writable directory
 
+### E_DIAG_DEPS_GATE | - | §6.1 | `pionc diag deps` gate failed (`violations[]`: `not_allowed`, `glibc_too_new`, `not_static`); rebuild with a lower glibc floor (`--target <t>-gnu.X.Y`) / `-musl`, or widen `--allow`
+
+### E_DIAG_SIZE_BUDGET | - | §6.1 | `pionc diag native-size --max-bytes N`: the executable is larger than N bytes; shrink it (`--release`, `--strip`, drop dependencies) or raise the budget
+
+### E_DIAG_DEPS_FORMAT | - | §6.1 | `pionc diag deps` input is not a readable ELF64 / Mach-O 64 / PE executable
+
+### E_DIAG_DEPS_USAGE | - | §6.1 | Bad `pionc diag deps` arguments (`--max-glibc` takes X.Y[.Z])
+
 ### E_PROFILE_STRIPPED | - | §5.9 | `--profile` with a strip flag (`-s`, `-S`, `-x`, `--strip-all`, `-Wl,-x`, also via `PION_LDFLAGS`); remove it
 ### E_PROFILE_UNSUPPORTED_TARGET | - | §5.9 | No profiling on Windows targets (nor counters on `wasm32`)
 ### E_PROFILE_RT_CONFLICT | - | §5.9 | `PION_RT_LIB` set without `PION_RT_PROF_LIB` under `--profile`
@@ -231,8 +239,8 @@ Non-owning handle for parent links and callbacks: `upgrade() -> Option[T]`, `is_
 
 ### run | - | §5.10 | pionc run
 
-### diag | - | §6 | pionc diag
-`wasm-size` attributes Wasm32 code/dominator/what-if-cut bytes; `native-size` attributes ELF64/Mach-O64 executable sections, per-package `.text` bytes, direct `init_consts`/`init_chunk_*` body bytes (not transitive reachability), and canon-hash-normalized `--diff` deltas.
+### diag | deps,ldd,otool,imports,glibc | §6.1 | pionc diag
+`deps` lists an executable's dynamic dependencies (ELF `NEEDED` + highest `GLIBC_x.y`, Mach-O dylibs, PE import DLLs) and gates them: `--allow-system`, `--allow <lib,...>`, `--max-glibc 2.28`, `--static`. `wasm-size` attributes Wasm32 code/dominator/what-if-cut bytes; `native-size` attributes ELF64/Mach-O64/PE32+ executable sections, per-package `.text` bytes, direct `init_consts`/`init_chunk_*` body bytes (not transitive reachability), and canon-hash-normalized `--diff` deltas.
 
 ### profile | - | §5.9 | pionc profile
 

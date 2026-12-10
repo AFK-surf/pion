@@ -477,6 +477,8 @@ sh "$ROOT_DIR/tests/e2e/pkg_cli/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/std_bundled/run_e2e.sh" "$PIONC2"
 # First-class cross compilation (target specs, missing-toolchain diagnostics; Zig section when zig is installed).
 sh "$ROOT_DIR/tests/e2e/cross_toolchain/run_e2e.sh" "$PIONC2"
+# pionc diag deps (ELF/Mach-O/PE dependency gates) + PE native-size.
+sh "$ROOT_DIR/tests/e2e/diag_deps/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p118_qbe_jtbl_idx_and_widecmp/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p_threaded_jtbl/run_e2e.sh" "$PIONC2"
 sh "$ROOT_DIR/tests/e2e/p116_qbe_compile_speed_parity/run_e2e.sh" "$PIONC2"
