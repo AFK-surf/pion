@@ -120,9 +120,10 @@ test "std os exit code" {
 EOF
 export PION_CACHE_DIR="$W/cas3"
 PION_SRC="$W/srcA" "$PIONC" build --locked --offline --diag-compile="$W/d1.json" -o "$W/c1" "$APP"
-set -- $(cas_counts "$W/d1.json"); [ "$1" = 0 ] && [ "$2" = 5 ] || fail "cold build: expected 0 hit / 5 miss, got $1/$2"
+# Six package objects (std/os now depends on std/ioerr: one more than before).
+set -- $(cas_counts "$W/d1.json"); [ "$1" = 0 ] && [ "$2" = 6 ] || fail "cold build: expected 0 hit / 6 miss, got $1/$2"
 PION_SRC="$W/srcA" "$PIONC" build --locked --offline --diag-compile="$W/d2.json" -o "$W/c2" "$APP"
-set -- $(cas_counts "$W/d2.json"); [ "$1" = 5 ] && [ "$2" = 0 ] || fail "unchanged std: expected 5 hit / 0 miss, got $1/$2"
+set -- $(cas_counts "$W/d2.json"); [ "$1" = 6 ] && [ "$2" = 0 ] || fail "unchanged std: expected 6 hit / 0 miss, got $1/$2"
 expect "$(PION_SRC="$W/srcA" "$PIONC" test --locked --offline --json "$APP")" '"passed":1,"failed":0' "test against std A"
 PION_SRC="$W/srcB" "$PIONC" build --locked --offline --diag-compile="$W/d3.json" -o "$W/c3" "$APP"
 set -- $(cas_counts "$W/d3.json"); [ "$1" -ge 1 ] && [ "$2" -ge 1 ] || fail "changed std/os: expected a miss for os and hits for the rest, got $1/$2"
@@ -249,6 +250,7 @@ echo "std_bundled 6) E_STD_UNKNOWN_PACKAGE / E_STD_NOT_FOUND / exclusivity with 
 PREPO="$W/repos/pioncopy"
 mkdir -p "$PREPO/std"
 cp -R "$ROOT_DIR/std/os" "$PREPO/std/os"
+cp -R "$ROOT_DIR/std/ioerr" "$PREPO/std/ioerr" # std/os's path dependency
 rm -rf "$PREPO/std/os/e2e"
 (cd "$PREPO" && $G init -q && $G add -A && $G commit -q -m copy)
 DUP="$W/dup"
@@ -264,7 +266,10 @@ gos = { package = "os", git = "file://$PREPO", subdir = "std/os" }
 EOF
 printf 'import "os"\nimport "gos"\n\npub fn main(world : World) -> Int {\n  os::pid(world) - gos::pid(world)\n}\n' > "$DUP/src/main.pion"
 DCHK="$("$PIONC" check --json "$DUP")"
-expect "$DCHK" '^{"ok":true,"diagnostics":\[\],"warnings":\[{"code":"W_STD_DUPLICATE","package":"os"' "check warns on std + git std/os"
+expect "$DCHK" '^{"ok":true,"diagnostics":\[\],"warnings":\[{"code":"W_STD_DUPLICATE"' "check warns on std + git std/os"
+expect "$DCHK" '"code":"W_STD_DUPLICATE","package":"os"' "warning for os"
+# The git copy of std/os brings its own std/ioerr (a path dependency): warned too.
+expect "$DCHK" '"code":"W_STD_DUPLICATE","package":"ioerr"' "warning for os's ioerr"
 expect "$DCHK" 'os = { std = true }' "warning fixit"
 DLINT="$("$PIONC" lint --json "$DUP")"
 expect "$DLINT" '"code":"W_STD_DUPLICATE"' "lint warns on std + git std/os"
@@ -378,6 +383,20 @@ expect "$HELP" '^usage: mytool \[--json\] <command>' "cli --help"
 [ "$("$W/mytool_bin" greet 'a"b\c' --json)" = '{"greeting":"Hello, a\"b\\c!"}' ] || fail "cli --json escapes through std/json"
 CWD_JSON="$("$W/mytool_bin" cwd --json)"
 expect "$CWD_JSON" '^{"cwd":"' "cli cwd --json"
+# The error path of the skeleton: os::cwd's IoError printed through to_string,
+# exit 1 (POSIX only: Windows cannot delete a process's current directory).
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) echo "SKIP: std_bundled 11) cli cwd error path (Windows cannot delete the current directory)" ;;
+  *)
+    mkdir "$W/gone_cwd"
+    set +e
+    (cd "$W/gone_cwd" && rmdir "$W/gone_cwd" && "$W/mytool_bin" cwd > "$W/g.out" 2> "$W/g.err")
+    GRC=$?
+    set -e
+    [ "$GRC" = 1 ] || fail "cli cwd in a deleted directory must exit 1, got $GRC"
+    expect "$(cat "$W/g.err")" '^error: ..*' "cli cwd error goes to stderr as 'error: <message>'"
+    ;;
+esac
 set +e
 "$W/mytool_bin" frobnicate > "$W/u.out" 2> "$W/u.err"
 URC=$?

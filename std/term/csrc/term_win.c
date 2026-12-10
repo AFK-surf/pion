@@ -16,6 +16,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "pion_ioerr.h"
+
 #ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
 #define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
 #endif
@@ -23,13 +25,15 @@
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
 #endif
 
-static void set_err(char *buf, int32_t cap, const char *msg) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+/* Errors fill a std/ioerr record (`pion_ioerr.h`): kind, raw code, message. */
+static void set_err(char *buf, int32_t cap, int32_t kind, int64_t code, const char *msg) {
+    pion_ioerr_set(buf, cap, kind, code, msg);
 }
 
-static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
-    if (!buf || cap <= 0) return;
+static void set_win_err(char *rec, int32_t cap, const char *ctx, DWORD err) {
+    char *buf = pion_ioerr_tag(rec, cap, pion_ioerr_kind_from_win32((uint32_t)err), (int64_t)err);
+    if (!buf) return;
+    cap -= PION_IOERR_HDR;
     WCHAR wmsg[256];
     DWORD n = FormatMessageW(
         FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -147,7 +151,7 @@ static HANDLE console_input(char *err_buf, int32_t err_cap, const char *ctx) {
     if (!in || in == INVALID_HANDLE_VALUE || !is_console(in)) {
         char msg[128];
         snprintf(msg, sizeof(msg), "%s: stdin is not a console", ctx);
-        set_err(err_buf, err_cap, msg);
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, msg);
         return NULL;
     }
     return in;
@@ -167,11 +171,11 @@ static void restore_all_at_exit(void) {
 int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
     ensure_init();
     if (fd < 0 || fd > 2) {
-        set_err(err_buf, err_cap, "make_raw: fd must be 0, 1 or 2");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "make_raw: fd must be 0, 1 or 2");
         return -1;
     }
     if (!is_console(fd_handle(fd))) {
-        set_err(err_buf, err_cap, "make_raw: not a console");
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, "make_raw: not a console");
         return -1;
     }
     HANDLE in = console_input(err_buf, err_cap, "make_raw");
@@ -213,7 +217,7 @@ int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
 int32_t pion_term_restore(int32_t fd, char *err_buf, int32_t err_cap) {
     ensure_init();
     if (fd < 0 || fd > 2) {
-        set_err(err_buf, err_cap, "restore: fd must be 0, 1 or 2");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "restore: fd must be 0, 1 or 2");
         return -1;
     }
     EnterCriticalSection(&g_cs);
@@ -343,7 +347,7 @@ int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
                        char *err_buf, int32_t err_cap) {
     ensure_init();
     if (!buf || max_bytes <= 0) {
-        set_err(err_buf, err_cap, "max_bytes must be > 0");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "max_bytes must be > 0");
         return -2;
     }
     EnterCriticalSection(&g_read_cs);
@@ -356,7 +360,7 @@ int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     if (!in || in == INVALID_HANDLE_VALUE) {
         LeaveCriticalSection(&g_read_cs);
-        set_err(err_buf, err_cap, "stdin is closed");
+        set_err(err_buf, err_cap, PION_IOERR_OTHER, ERROR_INVALID_HANDLE, "stdin is closed");
         return -2;
     }
     if (is_console(in)) {
@@ -583,12 +587,14 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     DWORD quiet = mode & ~(DWORD)(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT |
                                   ENABLE_VIRTUAL_TERMINAL_INPUT);
     const char *what = NULL;
+    int32_t what_kind = PION_IOERR_OTHER; /* the kind of `what` when `err` is 0 */
     DWORD err = 0;
     size_t cap = 128, len = 0;
     WCHAR *w = (WCHAR *)malloc(cap * sizeof(WCHAR));
     int done = 0, ctrl_c = 0, aborted = 0;
     if (!w) {
         what = "read_password: out of memory";
+        what_kind = PION_IOERR_OUT_OF_MEMORY;
     } else if (!SetConsoleMode(in, quiet)) {
         err = GetLastError();
         what = "read_password: SetConsoleMode failed";
@@ -652,6 +658,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
             }
         } else if (len + 1 >= 32768) {
             what = "read_password: line longer than 32 Ki characters";
+            what_kind = PION_IOERR_INVALID_DATA;
         } else {
             if (len + 2 > cap) {
                 /* Grow by copying, so the old block is wiped, not left
@@ -659,6 +666,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
                 WCHAR *nw = (WCHAR *)malloc(cap * 2 * sizeof(WCHAR));
                 if (!nw) {
                     what = "read_password: out of memory";
+                    what_kind = PION_IOERR_OUT_OF_MEMORY;
                     break;
                 }
                 memcpy(nw, w, len * sizeof(WCHAR));
@@ -693,26 +701,30 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     if (ev != -1) {
         free_secret(w, cap);
         int sig = (ev == CTRL_C_EVENT || ev == CTRL_BREAK_EVENT) ? 2 : 15;
-        snprintf(err_buf, (size_t)err_cap, "read_password: interrupted by signal %d (console event %ld)", sig,
-                 (long)ev);
+        char *m = pion_ioerr_tag(err_buf, err_cap, PION_IOERR_INTERRUPTED, ERROR_OPERATION_ABORTED);
+        if (m) {
+            snprintf(m, (size_t)(err_cap - PION_IOERR_HDR), "read_password: interrupted by signal %d (console event %ld)",
+                     sig, (long)ev);
+        }
         return NULL;
     }
     if (ctrl_c || aborted) {
         free_secret(w, cap);
-        set_err(err_buf, err_cap, ctrl_c ? "read_password: interrupted by signal 2 (Ctrl+C)"
+        set_err(err_buf, err_cap, PION_IOERR_INTERRUPTED, ERROR_OPERATION_ABORTED,
+                ctrl_c ? "read_password: interrupted by signal 2 (Ctrl+C)"
                                          : "read_password: interrupted by signal 2 (read aborted)");
         return NULL;
     }
     if (what) {
         free_secret(w, cap);
         if (err) set_win_err(err_buf, err_cap, what, err);
-        else set_err(err_buf, err_cap, what);
+        else set_err(err_buf, err_cap, what_kind, 0, what);
         return NULL;
     }
     /* Ctrl+Z alone on the line is the console's EOF. */
     if (len == 1 && w[0] == 0x1A) {
         free_secret(w, cap);
-        set_err(err_buf, err_cap, "read_password: EOF");
+        set_err(err_buf, err_cap, PION_IOERR_UNEXPECTED_EOF, 0, "read_password: EOF");
         return NULL;
     }
     /* An empty line is the only way to an empty password: a failed
@@ -730,7 +742,7 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     char *out = (char *)malloc((size_t)n + 1);
     if (!out) {
         free_secret(w, cap);
-        set_err(err_buf, err_cap, "read_password: out of memory");
+        set_err(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "read_password: out of memory");
         return NULL;
     }
     if (n > 0 && WideCharToMultiByte(CP_UTF8, 0, w, (int)len, out, n, NULL, NULL) != n) {

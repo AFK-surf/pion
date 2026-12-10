@@ -7,6 +7,7 @@
 import "os"
 import "proc"
 import "term"
+import "ioerr"
 
 // Test hook (not part of the API): the next read_password is interrupted
 // between its event check and its blocking read. sig 2: POSIX SIGINT /
@@ -35,7 +36,7 @@ fn hex(b : Bytes) -> String {
 fn self_exe(w : World) -> String {
   match os::current_exe(w) {
     Ok(p) => p
-    Err(e) => panic("current_exe: " + e)
+    Err(e) => panic("current_exe: " + e.message)
   }
 }
 
@@ -242,15 +243,23 @@ fn check_password(w : World) -> Unit {
   check(between(out, "ECHO4?", "LINE4=").contains("vis-four"), "echo restored after SIGTERM / close: " + out)
 }
 
-/// read_password's Err, reduced to what the driver checks.
-fn pw_err(e : String) -> String {
-  if e.contains("interrupted by signal 2") {
-    return "interrupted-2"
+/// read_password's Err, reduced to what the driver checks: the kind
+/// (`Interrupted` with the signal from the message, `UnexpectedEof`).
+fn pw_err(e : ioerr::IoError) -> String {
+  if ioerr::is_interrupted(e) {
+    if e.message.contains("interrupted by signal 2") {
+      return "interrupted-2"
+    }
+    if e.message.contains("interrupted by signal 15") {
+      return "interrupted-15"
+    }
+    return "interrupted-? " + e.message
   }
-  if e.contains("interrupted by signal 15") {
-    return "interrupted-15"
+  if ioerr::is_kind(e, ioerr::ErrorKind::UnexpectedEof) {
+    "EOF"
+  } else {
+    ioerr::kind_name(e.kind) + " " + e.message
   }
-  if e.contains("EOF") { "EOF" } else { e }
 }
 
 fn pw_interrupted(w : World, tag : String, prompt : String) -> Unit {
@@ -278,6 +287,15 @@ fn check_vt_color(w : World) -> Unit {
   let s2 = start(w, "vt-child", 80, 24, nc)
   let out2 = finish(w, s2)
   check(out2.contains("VT=1 TTY=111 COLOR=0"), "NO_COLOR under a terminal: " + out2)
+  // No TERM under a terminal (cron, env -i): POSIX no color; a Windows
+  // console (no TERM at all) has color once VT output is on.
+  let nt = proc::spawn_options()
+  nt.env_unset.push("TERM")
+  nt.env_unset.push("NO_COLOR")
+  nt.env_unset.push("CLICOLOR_FORCE")
+  let s3 = start(w, "vt-child", 80, 24, nt)
+  let out3 = finish(w, s3)
+  check(out3.contains(if os::is_windows() { "VT=1 TTY=111 COLOR=1" } else { "VT=1 TTY=111 COLOR=0" }), "no TERM under a terminal: " + out3)
   // Pipes: not terminals, no VT; CLICOLOR_FORCE still forces color.
   let piped = proc::spawn_options()
   piped.env_unset.push("NO_COLOR")
@@ -355,7 +373,7 @@ pub fn main(w : World) -> Int {
         }
         Ok(term::InputChunk::Timeout) => panic("read_input timeout")
         Ok(term::InputChunk::Eof) => panic("read_input eof")
-        Err(e) => panic("read_input: " + e)
+        Err(e) => panic("read_input: " + e.message)
       }
     }
     // A paste larger than one console read, consumed 5 bytes at a time:
@@ -400,7 +418,7 @@ pub fn main(w : World) -> Int {
     check(os::install_terminate_handler(w) is Ok(_), "install terminate handler")
     match term::read_password(w, "PW1?") {
       Ok(p) => io_println(w, "PW1=" + hex(p.to_bytes()))
-      Err(e) => io_println(w, "PW1-ERR=" + e)
+      Err(e) => io_println(w, "PW1-ERR=" + pw_err(e))
     }
     pw_interrupted(w, "PW2", "PW2?")
     io_println(w, "ECHO1?")

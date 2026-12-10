@@ -19,13 +19,22 @@
 #include <string.h>
 #include <wchar.h>
 
-static void set_err(char *buf, int32_t cap, const char *msg) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+#include "pion_ioerr.h"
+
+/* Every error fills a std/ioerr record (`pion_ioerr.h`): kind, raw code and
+ * message. */
+static void set_err_k(char *buf, int32_t cap, int32_t kind, int64_t code, const char *msg) {
+    pion_ioerr_set(buf, cap, kind, code, msg);
 }
 
-static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
-    if (!buf || cap <= 0) return;
+static void set_err(char *buf, int32_t cap, const char *msg) {
+    set_err_k(buf, cap, PION_IOERR_OTHER, 0, msg);
+}
+
+static void set_win_err(char *rec, int32_t cap, const char *ctx, DWORD err) {
+    char *buf = pion_ioerr_tag(rec, cap, pion_ioerr_kind_from_win32((uint32_t)err), (int64_t)err);
+    if (!buf) return;
+    cap -= PION_IOERR_HDR;
     WCHAR wmsg[256];
     DWORD n = FormatMessageW(
         FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
@@ -38,6 +47,24 @@ static void set_win_err(char *buf, int32_t cap, const char *ctx, DWORD err) {
         snprintf(buf, (size_t)cap, "%s (winerr=%lu): %s", ctx, (unsigned long)err, umsg);
     } else {
         snprintf(buf, (size_t)cap, "%s (winerr=%lu)", ctx, (unsigned long)err);
+    }
+}
+
+/* Clears the CRT's error numbers right before a stdio call. */
+#define CRT_ERR_CLEAR() \
+    do { \
+        errno = 0; \
+        _doserrno = 0; \
+    } while (0)
+
+/* A failed CRT stdio call (`fflush`, `fread`): the Win32 code the CRT kept in
+ * `_doserrno` when it has one, else its `errno`, else `Other`. `de` and `e`
+ * are read right after the failed call, before any cleanup can change them. */
+static void crt_err(char *rec, int32_t cap, const char *ctx, DWORD de, int e) {
+    if (de != 0) {
+        set_win_err(rec, cap, ctx, de);
+    } else {
+        set_err_k(rec, cap, e ? pion_ioerr_kind_from_errno(e) : PION_IOERR_OTHER, e, ctx);
     }
 }
 
@@ -85,7 +112,7 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
     for (;;) {
         WCHAR *buf = (WCHAR *)malloc((size_t)cap * sizeof(WCHAR));
         if (!buf) {
-            set_err(err_buf, err_cap, "out of memory");
+            set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return NULL;
         }
         DWORD n = GetModuleFileNameW(NULL, buf, cap);
@@ -98,7 +125,9 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
         if (n < cap) {
             char *out = wide_to_utf8(buf);
             free(buf);
-            if (!out) set_err(err_buf, err_cap, "executable path is not convertible to UTF-8");
+            /* wide_to_utf8 fails only when out of memory (an unpaired
+             * surrogate becomes U+FFFD). */
+            if (!out) set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return out;
         }
         free(buf);
@@ -111,36 +140,41 @@ char *pion_os_current_exe(char *err_buf, int32_t err_cap) {
 }
 
 char *pion_os_cwd(char *err_buf, int32_t err_cap) {
+    DWORD gle = 0;
     for (int tries = 0; tries < 4; tries++) {
         DWORD need = GetCurrentDirectoryW(0, NULL);
-        if (need == 0) break;
+        if (need == 0) {
+            gle = GetLastError();
+            break;
+        }
         WCHAR *buf = (WCHAR *)malloc((size_t)need * sizeof(WCHAR));
         if (!buf) {
-            set_err(err_buf, err_cap, "out of memory");
+            set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return NULL;
         }
         DWORD n = GetCurrentDirectoryW(need, buf);
+        if (n == 0) gle = GetLastError(); /* before free() can change it */
         if (n > 0 && n < need) {
             char *out = wide_to_utf8(buf);
             free(buf);
-            if (!out) set_err(err_buf, err_cap, "out of memory");
+            if (!out) set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
             return out;
         }
         free(buf);
         if (n == 0) break;
     }
-    set_win_err(err_buf, err_cap, "GetCurrentDirectoryW failed", GetLastError());
+    set_win_err(err_buf, err_cap, "GetCurrentDirectoryW failed", gle);
     return NULL;
 }
 
 int32_t pion_os_chdir(const char *path, int32_t len, char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(path, len) || len == 0) {
-        set_err(err_buf, err_cap, "chdir: path must be non-empty and NUL-free");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "chdir: path must be non-empty and NUL-free");
         return -1;
     }
     WCHAR *w = utf8_to_wide(path);
     if (!w) {
-        set_err(err_buf, err_cap, "chdir: path is not valid UTF-8");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "chdir: path is not valid UTF-8");
         return -1;
     }
     BOOL ok = SetCurrentDirectoryW(w);
@@ -155,18 +189,18 @@ int32_t pion_os_chdir(const char *path, int32_t len, char *err_buf, int32_t err_
 
 static WCHAR *checked_env_key(const char *key, int32_t klen, char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(key, klen) || klen == 0 || strchr(key, '=')) {
-        set_err(err_buf, err_cap, "environment variable name must be non-empty and contain no '=' or NUL");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable name must be non-empty and contain no '=' or NUL");
         return NULL;
     }
     WCHAR *w = utf8_to_wide(key);
-    if (!w) set_err(err_buf, err_cap, "environment variable name is not valid UTF-8");
+    if (!w) set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable name is not valid UTF-8");
     return w;
 }
 
 int32_t pion_os_env_set(const char *key, int32_t klen, const char *val, int32_t vlen,
                         char *err_buf, int32_t err_cap) {
     if (!is_clean_cstr(val, vlen)) {
-        set_err(err_buf, err_cap, "environment variable value must not contain NUL");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable value must not contain NUL");
         return -1;
     }
     WCHAR *wk = checked_env_key(key, klen, err_buf, err_cap);
@@ -174,7 +208,7 @@ int32_t pion_os_env_set(const char *key, int32_t klen, const char *val, int32_t 
     WCHAR *wv = utf8_to_wide(val);
     if (!wv) {
         free(wk);
-        set_err(err_buf, err_cap, "environment variable value is not valid UTF-8");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "environment variable value is not valid UTF-8");
         return -1;
     }
     BOOL ok = SetEnvironmentVariableW(wk, wv);
@@ -203,37 +237,48 @@ int32_t pion_os_env_unset(const char *key, int32_t klen, char *err_buf, int32_t 
 
 /* Reads stdin until EOF in binary mode (no CRLF translation, no Ctrl+Z EOF),
  * through the same CRT `stdin` buffer `read_line` uses. */
-uint8_t *pion_os_stdin_read_all(int32_t *len_out, char *err_buf, int32_t err_cap) {
+uint8_t *pion_os_stdin_read_all(int64_t max, int32_t *len_out, char *err_buf, int32_t err_cap) {
     (void)_setmode(_fileno(stdin), _O_BINARY);
-    size_t cap = 65536, len = 0;
+    /* More than `max` bytes (`max` + 1 read) is FileTooLarge; `max` <= 1 GiB
+     * keeps the length an int32_t. */
+    if (max < 0) max = 0;
+    if (max > (int64_t)1 << 30) max = (int64_t)1 << 30;
+    size_t limit = (size_t)max + 1u;
+    size_t cap = limit < 65536u ? limit : 65536u, len = 0;
+    char too_large[64];
+    snprintf(too_large, sizeof(too_large), "stdin input exceeds %lld bytes", (long long)max);
     uint8_t *buf = (uint8_t *)malloc(cap);
     if (!buf) {
-        set_err(err_buf, err_cap, "out of memory");
+        set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
         return NULL;
     }
     for (;;) {
         if (len == cap) {
-            if (cap >= (size_t)INT32_MAX / 2u) {
-                free(buf);
-                set_err(err_buf, err_cap, "stdin input exceeds 1 GiB");
-                return NULL;
-            }
-            uint8_t *nb = (uint8_t *)realloc(buf, cap * 2u);
+            size_t ncap = cap * 2u > limit ? limit : cap * 2u;
+            uint8_t *nb = (uint8_t *)realloc(buf, ncap);
             if (!nb) {
                 free(buf);
-                set_err(err_buf, err_cap, "out of memory");
+                set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
                 return NULL;
             }
             buf = nb;
-            cap *= 2u;
+            cap = ncap;
         }
+        CRT_ERR_CLEAR();
         size_t n = fread(buf + len, 1, cap - len, stdin);
+        DWORD read_de = (DWORD)_doserrno;
+        int read_e = errno;
         len += n;
+        if (len > (size_t)max) {
+            free(buf);
+            set_err_k(err_buf, err_cap, PION_IOERR_FILE_TOO_LARGE, 0, too_large);
+            return NULL;
+        }
         if (n == 0) {
             if (ferror(stdin)) {
                 clearerr(stdin);
                 free(buf);
-                set_err(err_buf, err_cap, "read stdin failed");
+                crt_err(err_buf, err_cap, "read stdin failed", read_de, read_e);
                 return NULL;
             }
             break;
@@ -393,7 +438,7 @@ static int check_notify_sig(const char *api, int32_t sig, char *err_buf, int32_t
     if (sig == 2 || sig == 15) return 1;
     char msg[128];
     snprintf(msg, sizeof(msg), "%s: signal %d is not available on Windows (only SIGINT and SIGTERM)", api, (int)sig);
-    set_err(err_buf, err_cap, msg);
+    set_err_k(err_buf, err_cap, PION_IOERR_UNSUPPORTED, 0, msg);
     return 0;
 }
 
@@ -568,15 +613,17 @@ int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
     FILE *f = s == 2 ? stderr : stdout;
     const char *what = s == 2 ? "write stderr failed" : "write stdout failed";
     _lock_file(f);
+    CRT_ERR_CLEAR();
     if (fflush(f) != 0) {
+        crt_err(err_buf, err_cap, s == 2 ? "flush stderr failed" : "flush stdout failed", (DWORD)_doserrno, errno);
         _unlock_file(f);
-        set_err(err_buf, err_cap, s == 2 ? "flush stderr failed" : "flush stdout failed");
         return -1;
     }
     intptr_t raw = _get_osfhandle(s);
     if (raw == -1 || raw == -2 || raw == 0) {
         _unlock_file(f);
-        set_err(err_buf, err_cap, s == 2 ? "stderr has no OS handle" : "stdout has no OS handle");
+        set_err_k(err_buf, err_cap, PION_IOERR_OTHER, ERROR_INVALID_HANDLE,
+                  s == 2 ? "stderr has no OS handle" : "stdout has no OS handle");
         return -1;
     }
     HANDLE h = (HANDLE)raw;
@@ -591,7 +638,7 @@ int32_t pion_os_stream_write(int32_t stream, const uint8_t *data, int64_t len,
             joined = (uint8_t *)malloc((size_t)(len + carry));
             if (!joined) {
                 _unlock_file(f);
-                set_err(err_buf, err_cap, "out of memory");
+                set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
                 return -1;
             }
             memcpy(joined, g_carry[s], (size_t)carry);
@@ -634,7 +681,7 @@ static long stdin_buffered(FILE *f) {
 
 int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err_cap) {
     if (max <= 0) {
-        set_err(err_buf, err_cap, "stdin_read: max must be > 0");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "stdin_read: max must be > 0");
         return -1;
     }
     (void)_setmode(_fileno(stdin), _O_BINARY);
@@ -643,11 +690,12 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
     int32_t out;
     if (avail > 0) {
         size_t take = avail < (long)max ? (size_t)avail : (size_t)max;
+        CRT_ERR_CLEAR();
         size_t n = fread(buf, 1, take, stdin);
         if (n == 0 && ferror(stdin)) {
+            crt_err(err_buf, err_cap, "read stdin failed", (DWORD)_doserrno, errno);
             clearerr(stdin);
             _unlock_file(stdin);
-            set_err(err_buf, err_cap, "read stdin failed");
             return -1;
         }
         out = (int32_t)n;
@@ -661,7 +709,8 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
              * a false end of input, and let the caller look at the signal
              * (wait_terminated / signal_wait with a timeout). */
             _unlock_file(stdin);
-            set_err(err_buf, err_cap, "stdin_read: interrupted (console read aborted by Ctrl+C / Ctrl+Break)");
+            set_err_k(err_buf, err_cap, PION_IOERR_INTERRUPTED, ERROR_OPERATION_ABORTED,
+                      "stdin_read: interrupted (console read aborted by Ctrl+C / Ctrl+Break)");
             return -1;
         }
         if (n < 0) {
@@ -669,7 +718,7 @@ int32_t pion_os_stdin_read(uint8_t *buf, int32_t max, char *err_buf, int32_t err
             _unlock_file(stdin);
             char msg[160];
             snprintf(msg, sizeof(msg), "read stdin failed: %s", strerror(e));
-            set_err(err_buf, err_cap, msg);
+            set_err_k(err_buf, err_cap, pion_ioerr_kind_from_errno(e), e, msg);
             return -1;
         }
         out = (int32_t)n;
@@ -736,7 +785,7 @@ char *pion_os_version(char *err_buf, int32_t err_cap) {
     snprintf(buf, sizeof(buf), "%lu.%lu.%lu", (unsigned long)vi.dwMajorVersion,
              (unsigned long)vi.dwMinorVersion, (unsigned long)vi.dwBuildNumber);
     char *out = dup_cstr(buf);
-    if (!out) set_err(err_buf, err_cap, "out of memory");
+    if (!out) set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
     return out;
 }
 
@@ -746,7 +795,7 @@ char *pion_os_hostname(char *err_buf, int32_t err_cap) {
     if (size == 0) size = 256;
     WCHAR *w = (WCHAR *)malloc((size_t)(size + 1) * sizeof(WCHAR));
     if (!w) {
-        set_err(err_buf, err_cap, "out of memory");
+        set_err_k(err_buf, err_cap, PION_IOERR_OUT_OF_MEMORY, 0, "out of memory");
         return NULL;
     }
     if (!GetComputerNameExW(ComputerNameDnsHostname, w, &size)) {
@@ -788,7 +837,7 @@ int32_t pion_os_cpu_count(void) {
 static int32_t utc_offset_in(const DYNAMIC_TIME_ZONE_INFORMATION *dtz, const TIME_ZONE_INFORMATION *tz,
                              int64_t secs, int32_t *off_out, char *err_buf, int32_t err_cap) {
     if (secs < -EPOCH_DIFF_SECS || secs > UTC_OFFSET_MAX_SECS) {
-        set_err(err_buf, err_cap, "utc_offset: time out of range");
+        set_err_k(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "utc_offset: time out of range");
         return -1;
     }
     ULONGLONG ticks = (ULONGLONG)(secs + EPOCH_DIFF_SECS) * 10000000ULL;
@@ -842,6 +891,55 @@ int32_t pion_os_test_utc_offset_fixed(int64_t secs, int32_t bias_minutes, int32_
     return utc_offset_in(NULL, &tz, secs, off_out, err_buf, err_cap);
 }
 
+/* Test hook: `len >= 0` makes fd 0 a pipe holding `data` then EOF (saving the
+ * real stdin, `len` <= 4096); `len < 0` puts the real stdin back. */
+static int g_saved_stdin = -1;
+
+int32_t pion_os_test_stdin_bytes(const uint8_t *data, int32_t len) {
+    if (len >= 0) {
+        int fds[2];
+        if (len > 4096 || _pipe(fds, 8192, _O_BINARY) != 0) return -1;
+        if (g_saved_stdin < 0) g_saved_stdin = _dup(0);
+        if (g_saved_stdin < 0 || _write(fds[1], data, (unsigned)len) != len || _dup2(fds[0], 0) != 0) return -1;
+        _close(fds[0]);
+        _close(fds[1]);
+    } else {
+        if (g_saved_stdin < 0 || _dup2(g_saved_stdin, 0) != 0) return -1;
+        _close(g_saved_stdin);
+        g_saved_stdin = -1;
+    }
+    clearerr(stdin);
+    return 0;
+}
+
+int32_t pion_os_test_mkdir(const char *path, int32_t mode) {
+    (void)mode;
+    return CreateDirectoryA(path, NULL) ? 0 : -1;
+}
+
+int32_t pion_os_test_chmod(const char *path, int32_t mode) {
+    (void)path;
+    (void)mode;
+    return -1;
+}
+
+int32_t pion_os_test_rmdir(const char *path) {
+    return RemoveDirectoryA(path) ? 0 : -1;
+}
+
+/* Windows: no POSIX modes to deny a directory with; the PermissionDenied and
+ * deleted-cwd cases are POSIX only. */
+/* Test hook: one greppable stderr line (kept in CI logs) for a skipped case. */
+int32_t pion_os_test_note(const char *line) {
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+    return 0;
+}
+
+int32_t pion_os_test_perms_apply(void) {
+    return 0;
+}
+
 /* Test hook (not part of the Pion API): run the registered handler routine
  * as Windows would for Ctrl+Break (whatever `sig` is). (A real Ctrl+Break to
  * the caller's console lives in the std/os e2e app, csrc/group_win.c,
@@ -878,6 +976,49 @@ int32_t pion_os_test_stdout_closed_pipe(int32_t on) {
     _close(g_saved_stdout);
     g_saved_stdout = -1;
     return 0;
+}
+
+/* ---- environ ------------------------------------------------------------ */
+
+/* Every environment entry as UTF-8 `name=value` + NUL in one malloc'd block
+ * of *len_out bytes (the caller frees it): GetEnvironmentStringsW without the
+ * entries that are not valid UTF-16; NULL when out of memory. Entries with an
+ * empty name (the hidden per-drive `=C:=C:\...`) are left in: parse_environ
+ * (os.pion) skips them on every platform. */
+char *pion_os_environ(int64_t *len_out) {
+    *len_out = 0;
+    LPWCH block = GetEnvironmentStringsW();
+    if (!block) {
+        char *empty = (char *)malloc(1);
+        return empty;
+    }
+    size_t cap = 4096, off = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        FreeEnvironmentStringsW(block);
+        return NULL;
+    }
+    for (LPWCH e = block; *e; e += wcslen(e) + 1) {
+        /* Hidden `=C:=C:\` entries pass through: parse_environ (os.pion) skips
+         * every entry with an empty name, the same rule on every platform. */
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, e, -1, NULL, 0, NULL, NULL);
+        if (n <= 0) continue; /* not valid UTF-16: env_get gives None for it too */
+        if (off + (size_t)n > cap) {
+            while (off + (size_t)n > cap) cap *= 2;
+            char *grown = (char *)realloc(out, cap);
+            if (!grown) {
+                free(out);
+                FreeEnvironmentStringsW(block);
+                return NULL;
+            }
+            out = grown;
+        }
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, e, -1, out + off, n, NULL, NULL) != n) continue;
+        off += (size_t)n;
+    }
+    FreeEnvironmentStringsW(block);
+    *len_out = (int64_t)off;
+    return out;
 }
 
 #endif

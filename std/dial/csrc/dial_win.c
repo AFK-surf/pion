@@ -17,13 +17,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void set_errf(char *buf, int32_t cap, const char *fmt, ...) {
-    if (!buf || cap <= 0) return;
+#include "pion_ioerr.h"
+
+int32_t pion_dial_is_windows(void) {
+    return 1;
+}
+
+/* Fills the std/ioerr error record `rec` (`pion_ioerr.h`): kind, raw code
+ * and the formatted message. */
+static void set_errk(char *rec, int32_t cap, int32_t kind, int64_t code, const char *fmt, ...) {
+    char *buf = pion_ioerr_tag(rec, cap, kind, code);
+    if (!buf) return;
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, (size_t)cap, fmt, ap);
+    vsnprintf(buf, (size_t)(cap - PION_IOERR_HDR), fmt, ap);
     va_end(ap);
 }
+
+/* The error reported when every address failed is the first one (Go's
+ * rule): `first_err` keeps it, later failures are ignored. */
+#define NOTE_ERR(e) \
+    do { \
+        if (!first_err) first_err = (e); \
+    } while (0)
 
 /* "<text> (wsaerr=N)" for a Winsock / Win32 error code, as UTF-8. */
 static void win_err_text(DWORD err, char *out, size_t cap) {
@@ -60,13 +76,12 @@ static WCHAR *utf8_to_wide(const char *s) {
  * waits as long as the OS does. */
 int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, int32_t timeout_ms,
                              char *err_buf, int32_t err_cap) {
-    if (err_buf && err_cap > 0) err_buf[0] = '\0';
     if (!host || host_len <= 0 || strlen(host) != (size_t)host_len) {
-        set_errf(err_buf, err_cap, "connect: empty host or host with NUL");
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect: empty host or host with NUL");
         return -1;
     }
     if (port < 1 || port > 65535) {
-        set_errf(err_buf, err_cap, "connect to %s:%d: invalid port", host, (int)port);
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: invalid port", host, (int)port);
         return -1;
     }
     WSADATA wsa;
@@ -74,12 +89,13 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     if (ws != 0) {
         char t[600];
         win_err_text((DWORD)ws, t, sizeof(t));
-        set_errf(err_buf, err_cap, "connect to %s:%d: WSAStartup: %s", host, (int)port, t);
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_win32((uint32_t)ws), ws, "connect to %s:%d: WSAStartup: %s", host,
+                 (int)port, t);
         return -1;
     }
     WCHAR *whost = utf8_to_wide(host);
     if (!whost) {
-        set_errf(err_buf, err_cap, "connect to %s:%d: host is not valid UTF-8", host, (int)port);
+        set_errk(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "connect to %s:%d: host is not valid UTF-8", host, (int)port);
         return -1;
     }
     WCHAR wport[16];
@@ -95,13 +111,15 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     free(whost);
     if (gai != 0 || !res) {
         char t[600];
-        win_err_text((DWORD)(gai != 0 ? gai : WSAHOST_NOT_FOUND), t, sizeof(t));
-        set_errf(err_buf, err_cap, "connect to %s:%d: cannot resolve host: %s", host, (int)port, t);
+        DWORD ge = (DWORD)(gai != 0 ? gai : WSAHOST_NOT_FOUND);
+        win_err_text(ge, t, sizeof(t));
+        set_errk(err_buf, err_cap, pion_ioerr_kind_from_gai((int)ge, 0), (int64_t)ge,
+                 "connect to %s:%d: cannot resolve host: %s", host, (int)port, t);
         if (res) FreeAddrInfoW(res);
         return -1;
     }
     ULONGLONG deadline = timeout_ms > 0 ? GetTickCount64() + (ULONGLONG)timeout_ms : 0;
-    DWORD last_err = WSAECONNREFUSED;
+    DWORD first_err = 0;
     SOCKET fd = INVALID_SOCKET;
     int timed_out = 0;
     for (ADDRINFOW *ai = res; ai && fd == INVALID_SOCKET && !timed_out; ai = ai->ai_next) {
@@ -124,19 +142,19 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
         }
         SOCKET s = WSASocketW(ai->ai_family, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
         if (s == INVALID_SOCKET) {
-            last_err = (DWORD)WSAGetLastError();
+            NOTE_ERR((DWORD)WSAGetLastError());
             continue;
         }
         u_long nb = 1;
         if (ioctlsocket(s, FIONBIO, &nb) != 0) {
-            last_err = (DWORD)WSAGetLastError();
+            NOTE_ERR((DWORD)WSAGetLastError());
             closesocket(s);
             continue;
         }
         if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) != 0) {
             int e = WSAGetLastError();
             if (e != WSAEWOULDBLOCK) {
-                last_err = (DWORD)e;
+                NOTE_ERR((DWORD)e);
                 closesocket(s);
                 continue;
             }
@@ -169,8 +187,9 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
                     addr_expired = 1;
                     break;
                 }
-                last_err = (DWORD)WSAGetLastError();
-                if (last_err != WSAEINTR) {
+                DWORD we = (DWORD)WSAGetLastError();
+                if (we != WSAEINTR) {
+                    NOTE_ERR(we);
                     wait_failed = 1;
                     break;
                 }
@@ -181,7 +200,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
                     timed_out = 1;
                     break;
                 }
-                last_err = WSAETIMEDOUT;
+                NOTE_ERR(WSAETIMEDOUT);
                 continue;
             }
             if (wait_failed) {
@@ -193,7 +212,7 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
             int sl = (int)sizeof(soerr);
             if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) != 0) soerr = WSAGetLastError();
             if (soerr != 0) {
-                last_err = (DWORD)soerr;
+                NOTE_ERR((DWORD)soerr);
                 closesocket(s);
                 continue;
             }
@@ -201,14 +220,14 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
             struct sockaddr_storage peer;
             int pl = (int)sizeof(peer);
             if (getpeername(s, (struct sockaddr *)&peer, &pl) != 0) {
-                last_err = (DWORD)WSAGetLastError();
+                NOTE_ERR((DWORD)WSAGetLastError());
                 closesocket(s);
                 continue;
             }
         }
         nb = 0;
         if (ioctlsocket(s, FIONBIO, &nb) != 0) {
-            last_err = (DWORD)WSAGetLastError();
+            NOTE_ERR((DWORD)WSAGetLastError());
             closesocket(s);
             continue;
         }
@@ -219,12 +238,15 @@ int32_t pion_dial_tcp_connect(const char *host, int32_t host_len, int32_t port, 
     FreeAddrInfoW(res);
     if (fd != INVALID_SOCKET) return (int32_t)fd;
     if (timed_out) {
-        set_errf(err_buf, err_cap, "connect to %s:%d timed out after %d ms", host, (int)port, (int)timeout_ms);
+        set_errk(err_buf, err_cap, PION_IOERR_TIMED_OUT, WSAETIMEDOUT, "connect to %s:%d timed out after %d ms", host,
+                 (int)port, (int)timeout_ms);
         return -2;
     }
     char t[600];
-    win_err_text(last_err, t, sizeof(t));
-    set_errf(err_buf, err_cap, "connect to %s:%d failed: %s", host, (int)port, t);
+    if (!first_err) first_err = WSAECONNREFUSED;
+    win_err_text(first_err, t, sizeof(t));
+    set_errk(err_buf, err_cap, pion_ioerr_kind_from_win32(first_err), (int64_t)first_err, "connect to %s:%d failed: %s",
+             host, (int)port, t);
     return -1;
 }
 

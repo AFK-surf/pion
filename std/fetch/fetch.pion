@@ -11,14 +11,19 @@
 ///| connect / total / read-idle timeouts reported as distinct errors; curl-style
 ///| proxy environment, explicit or disabled proxies, `CONNECT` for HTTPS; and
 ///| bounded-memory streaming to a callback or to a file (temporary file, then
-///| atomic rename). Failures are `FetchError { kind : ErrorKind, message }`;
-///| its `to_string` (`fetch <kind>: <message>`) is an `#into` conversion.
+///| atomic rename). Failures are `FetchError { kind : ErrorKind, message,
+///| cause }`; `cause` is the `ioerr::IoError` behind a failure that came from
+///| the system (resolving, connecting, writing the download), so callers can
+///| tell "connection refused" from "no such host" from "disk full" by kind. Its
+///| `to_string` (`fetch <kind>: <message>`) is an `#into` conversion.
 
 import "http"
 import "tls"
 import "net"
 import "dial"
 import "os"
+import "fs"
+import "ioerr"
 
 /// Default `max_redirects` (Go's limit).
 pub let DEFAULT_MAX_REDIRECTS : Int = 10
@@ -102,34 +107,56 @@ pub enum ErrorKind {
   Aborted
 }
 
-/// A failed request: what went wrong (`kind`) and a readable `message`
-/// (never containing URL passwords). `to_string` gives `fetch <kind>: <message>`
-/// and is an `#into` conversion, so `?` works in functions returning
-/// `Result[_, String]`.
+/// A failed request: what went wrong (`kind`), a readable `message` (never
+/// containing URL passwords) and, when the failure came from a system call,
+/// its `cause` (`ioerr::IoError`: `ConnectionRefused`, `HostNotFound`,
+/// `StorageFull`, ...; Rust `ureq::Error::Io`, Go `errors.As`). `message`
+/// carries the cause's text, except for the connect timeouts (`ConnectTimeout`,
+/// or `Timeout` when the total budget ran out first): their `message` names the
+/// budget that ran out (`... not connected within <n> ms`) and the cause holds
+/// what the connect itself saw. `to_string` gives `fetch <kind>:
+/// <message>` and is an `#into` conversion, so `?` works in functions
+/// returning `Result[_, String]`.
 pub struct FetchError {
   pub kind : ErrorKind
   pub message : String
+  pub cause : Option[ioerr::IoError]
 }
 
 fn ferr(kind : ErrorKind, msg : String) -> FetchError {
-  FetchError::{ kind: kind, message: msg }
+  FetchError::{ kind: kind, message: msg, cause: None }
 }
 
-/// Stable kebab-case name of `k` (`read-timeout`, `too-many-redirects`, ...).
+/// A `FetchError` caused by the system error `e` (`msg` should contain its text).
+fn ferr_io(kind : ErrorKind, msg : String, e : ioerr::IoError) -> FetchError {
+  FetchError::{ kind: kind, message: msg, cause: Some(e) }
+}
+
+/// The kind of the system error behind `e`, if any (`None` for protocol,
+/// TLS, redirect and validation failures).
+pub fn cause_kind(e : FetchError) -> Option[ioerr::ErrorKind] {
+  match e.cause {
+    Some(c) => Some(c.kind)
+    None => None
+  }
+}
+
+/// Stable snake_case name of `k` (`read_timeout`, `too_many_redirects`, ...),
+/// the same style as `ioerr::kind_name`.
 pub fn kind_name(k : ErrorKind) -> String {
   match k {
-    ErrorKind::InvalidUrl => "invalid-url"
-    ErrorKind::InvalidHeader => "invalid-header"
-    ErrorKind::InvalidRequest => "invalid-request"
+    ErrorKind::InvalidUrl => "invalid_url"
+    ErrorKind::InvalidHeader => "invalid_header"
+    ErrorKind::InvalidRequest => "invalid_request"
     ErrorKind::Connect => "connect"
-    ErrorKind::ConnectTimeout => "connect-timeout"
+    ErrorKind::ConnectTimeout => "connect_timeout"
     ErrorKind::Timeout => "timeout"
-    ErrorKind::ReadTimeout => "read-timeout"
+    ErrorKind::ReadTimeout => "read_timeout"
     ErrorKind::Tls => "tls"
     ErrorKind::Proxy => "proxy"
-    ErrorKind::TooManyRedirects => "too-many-redirects"
-    ErrorKind::RedirectLoop => "redirect-loop"
-    ErrorKind::BodyTooLarge => "body-too-large"
+    ErrorKind::TooManyRedirects => "too_many_redirects"
+    ErrorKind::RedirectLoop => "redirect_loop"
+    ErrorKind::BodyTooLarge => "body_too_large"
     ErrorKind::Protocol => "protocol"
     ErrorKind::Io => "io"
     ErrorKind::Aborted => "aborted"
@@ -140,6 +167,28 @@ pub fn kind_name(k : ErrorKind) -> String {
 #into
 pub fn FetchError::to_string(self : FetchError) -> String {
   "fetch " + kind_name(self.kind) + ": " + self.message
+}
+
+/// The `ioerr::IoError` view of a failed request (Rust ureq's
+/// `From<ureq::Error> for io::Error`), so `?` lifts a `FetchError` into a
+/// function returning `Result[_, ioerr::IoError]` next to `std/fs` and
+/// `std/os` calls. Kind and code come from `cause` when there is one;
+/// without it the three timeouts are `TimedOut` and everything else is
+/// `Other` (code `0`). `message` is always the full `to_string` text. Lossy:
+/// the fetch kind and HTTP details (status, redirect, proxy) survive only in
+/// the message, so callers that branch on them stay on `FetchError`.
+#into
+pub fn FetchError::to_io_error(self : FetchError) -> ioerr::IoError {
+  let text = self.to_string()
+  match self.cause {
+    Some(c) => ioerr::IoError::{ kind: c.kind, code: c.code, message: text }
+    None =>
+    ioerr::IoError::{
+      kind: if is_timeout(self) { ioerr::ErrorKind::TimedOut } else { ioerr::ErrorKind::Other },
+      code: 0,
+      message: text,
+    }
+  }
 }
 
 /// True for the three timeout kinds (`ConnectTimeout`, `Timeout`, `ReadTimeout`).
@@ -447,9 +496,10 @@ fn connect_timed_out(d : Deadline, by_total : Bool, what : String, cto : Int, de
   }
 }
 
-/// TCP connect to `host:port` (`std/dial` `tcp_connect_result`: DNS, IPv4 and
+/// TCP connect to `host:port` (`std/dial` `tcp_connect_timeout`: DNS, IPv4 and
 /// IPv6) bounded by the connect and total timeouts; `what` is the error kind
 /// for a refused / unresolvable peer (`Connect`, or `Proxy` for the proxy).
+/// The dial error is the `cause`.
 fn tcp_open(
   w : World,
   host : String,
@@ -459,13 +509,16 @@ fn tcp_open(
   what : ErrorKind,
 ) -> Result[Int, FetchError] {
   let (ms, by_total) = connect_budget(d, cto)?
-  match dial::tcp_connect_result(w, host, port, ms) {
-    dial::ConnectResult::Connected(fd) => Ok(fd)
-    dial::ConnectResult::TimedOut => {
-      let shown = if host.contains(":") { "[" + host + "]" } else { host }
-      Err(connect_timed_out(d, by_total, shown + ":" + port.to_string(), cto, ""))
+  match dial::tcp_connect_timeout(w, host, port, ms) {
+    Ok(fd) => Ok(fd)
+    Err(e) => {
+      if ioerr::is_timed_out(e) && ms > 0 {
+        let shown = if host.contains(":") { "[" + host + "]" } else { host }
+        let t = connect_timed_out(d, by_total, shown + ":" + port.to_string(), cto, "")
+        return Err(FetchError::{ ..t, cause: Some(e) })
+      }
+      Err(ferr_io(what, e.message, e))
     }
-    dial::ConnectResult::Failed(e) => Err(ferr(what, e))
   }
 }
 
@@ -645,9 +698,11 @@ fn tunnel_open(w : World, u : Url, proxy : Url, req : Request, d : Deadline) -> 
   let (ms, by_total) = connect_budget(d, cto)?
   let cd = if ms > 0 { deadline_new(ms, d.idle_ms) } else { d }
   let shown = url_host_header(proxy)
+  // A new error built from `e` keeps `e.cause` (the dial error of a timed-out
+  // TCP connect to the proxy).
   let lift_budget = fn(e : FetchError) -> FetchError {
     if ms > 0 && e.kind == ErrorKind::Timeout {
-      connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT")
+      FetchError::{ ..connect_timed_out(d, by_total, "proxy " + shown, cto, "CONNECT"), cause: e.cause }
     } else {
       e
     }
@@ -676,7 +731,13 @@ fn tunnel_open(w : World, u : Url, proxy : Url, req : Request, d : Deadline) -> 
     Ok(hr) => hr
     Err(e) => {
       conn_close(w, c)
-      return Err(if e.kind == ErrorKind::Protocol { ferr(ErrorKind::Proxy, "CONNECT: " + e.message) } else { lift_budget(e) })
+      return Err(
+        if e.kind == ErrorKind::Protocol {
+          FetchError::{ ..e, kind: ErrorKind::Proxy, message: "CONNECT: " + e.message }
+        } else {
+          lift_budget(e)
+        },
+      )
     }
   }
   if rh.status < 200 || rh.status > 299 {
@@ -888,6 +949,7 @@ struct Sink {
   mem : StringBuilder
   fbuf : StringBuilder
   path : String
+  mut file : Option[fs::File]
   on_chunk : (Bytes) -> Result[Unit, String]
   on_progress : (Int64, Int64) -> Unit
 }
@@ -927,9 +989,13 @@ fn sink_flush(w : World, s : Sink) -> Result[Unit, FetchError] {
   if s.mode == SINK_FILE && s.fbuf.length() > 0 {
     let chunk = s.fbuf.to_string()
     s.fbuf.reset()
-    match fs_append(w, s.path, chunk) {
-      Ok(_) => ()
-      Err(e) => return Err(ferr(ErrorKind::Io, "write " + s.path + ": " + e))
+    match s.file {
+      Some(f) =>
+      match fs::write_str(w, f, chunk) {
+        Ok(_) => ()
+        Err(e) => return Err(ferr_io(ErrorKind::Io, "write " + s.path + ": " + e.message, e))
+      }
+      None => return Err(ferr(ErrorKind::Io, "write " + s.path + ": download file is not open"))
     }
   }
   Ok(())
@@ -1072,6 +1138,11 @@ fn perform(
   let visited : Array[String] = [method + " " + url_to_string(u)]
   let mut hops = 0
   while true {
+    // The host std/tls would refuse (an ambiguous numeric name such as
+    // `127.1`, a zone id, ...) is an invalid URL, refused before connecting.
+    if u.scheme == "https" {
+      lift(tls::tls_check_host(u.host), ErrorKind::InvalidUrl)?
+    }
     let proxy = choose_proxy(w, req.proxy, u)?
     let c = match proxy {
       None =>
@@ -1178,16 +1249,17 @@ fn perform(
       mem: StringBuilder(),
       fbuf: StringBuilder(),
       path: path,
+      file: None,
       on_chunk: on_chunk,
       on_progress: on_progress,
     }
     if eff_mode == SINK_FILE {
       // Only now (valid request, 2xx head) does the target directory get touched.
-      match fs_write_bytes(w, path, Bytes::new(0)) {
-        Ok(_) => ()
+      match fs::create(w, path) {
+        Ok(f) => s.file = Some(f)
         Err(e) => {
           conn_close(w, c)
-          return Err(ferr(ErrorKind::Io, "create " + path + ": " + e))
+          return Err(ferr_io(ErrorKind::Io, "create " + path + ": " + e.message, e))
         }
       }
     }
@@ -1197,7 +1269,21 @@ fn perform(
       Ok(_) => sink_flush(w, s)
       Err(e) => Err(e)
     }
-    match fl {
+    // Close the download file (a close error, e.g. a late ENOSPC on some
+    // filesystems, fails the download like a write error).
+    let closed = match s.file {
+      Some(f) =>
+      match fs::close(w, f) {
+        Ok(_) => fl
+        Err(e) =>
+        match fl {
+          Ok(_) => Err(ferr_io(ErrorKind::Io, "close " + path + ": " + e.message, e))
+          Err(first) => Err(first)
+        }
+      }
+      None => fl
+    }
+    match closed {
       Ok(_) => ()
       Err(e) => {
         if eff_mode == SINK_FILE {

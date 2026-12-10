@@ -26,14 +26,17 @@
 #include <time.h>
 #include <unistd.h>
 
-static void set_err(char *buf, int32_t cap, const char *msg) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s", msg ? msg : "unknown error");
+#include "pion_ioerr.h"
+
+/* Errors fill a std/ioerr record (`pion_ioerr.h`): kind, raw code, message. */
+static void set_err(char *buf, int32_t cap, int32_t kind, int64_t code, const char *msg) {
+    pion_ioerr_set(buf, cap, kind, code, msg);
 }
 
 static void set_errno_err(char *buf, int32_t cap, const char *ctx, int err) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s: %s", ctx, strerror(err));
+    char *m = pion_ioerr_tag(buf, cap, pion_ioerr_kind_from_errno(err), err);
+    if (!m) return;
+    snprintf(m, (size_t)(cap - PION_IOERR_HDR), "%s: %s", ctx, strerror(err));
 }
 
 static int valid_fd(int32_t fd) {
@@ -102,7 +105,13 @@ static int raw_slot(int fd, dev_t *rdev) {
 
 int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
     if (!valid_fd(fd)) {
-        set_err(err_buf, err_cap, "make_raw: fd must be 0, 1 or 2");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "make_raw: fd must be 0, 1 or 2");
+        return -1;
+    }
+    /* Not a terminal: Unsupported whatever tcgetattr would say (ENOTTY, or
+     * ENODEV for /dev/null on macOS). */
+    if (!isatty(fd)) {
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, ENOTTY, "make_raw: not a terminal");
         return -1;
     }
     pthread_mutex_lock(&g_raw_mu);
@@ -161,7 +170,7 @@ int32_t pion_term_make_raw(int32_t fd, char *err_buf, int32_t err_cap) {
 
 int32_t pion_term_restore(int32_t fd, char *err_buf, int32_t err_cap) {
     if (!valid_fd(fd)) {
-        set_err(err_buf, err_cap, "restore: fd must be 0, 1 or 2");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "restore: fd must be 0, 1 or 2");
         return -1;
     }
     pthread_mutex_lock(&g_raw_mu);
@@ -193,7 +202,7 @@ static int64_t mono_ms(void) {
 int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
                        char *err_buf, int32_t err_cap) {
     if (!buf || max_bytes <= 0) {
-        set_err(err_buf, err_cap, "max_bytes must be > 0");
+        set_err(err_buf, err_cap, PION_IOERR_INVALID_INPUT, 0, "max_bytes must be > 0");
         return -2;
     }
     int64_t deadline = timeout_ms > 0 ? mono_ms() + timeout_ms : 0;
@@ -218,7 +227,7 @@ int32_t pion_term_read(uint8_t *buf, int32_t max_bytes, int32_t timeout_ms,
         }
         if (pr == 0) return -1;
         if (pfd.revents & POLLNVAL) {
-            set_err(err_buf, err_cap, "stdin is closed");
+            set_err(err_buf, err_cap, PION_IOERR_OTHER, EBADF, "stdin is closed");
             return -2;
         }
         ssize_t n = read(0, buf, (size_t)max_bytes);
@@ -288,7 +297,7 @@ int32_t pion_term_test_ctrl_in_password_read(int32_t sig) {
 
 char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap) {
     if (!isatty(0)) {
-        set_err(err_buf, err_cap, "read_password: stdin is not a terminal");
+        set_err(err_buf, err_cap, PION_IOERR_UNSUPPORTED, ENOTTY, "read_password: stdin is not a terminal");
         return NULL;
     }
     pthread_mutex_lock(&g_pw_mu);
@@ -329,11 +338,13 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
     quiet.c_iflag |= ICRNL;
     int err = 0;
     const char *what = NULL;
+    int32_t what_kind = PION_IOERR_OTHER; /* the kind of `what` when `err` is 0 */
     size_t cap = 128, len = 0;
     char *out = (char *)malloc(cap);
     int done = 0, eof = 0;
     if (!out) {
         what = "read_password: out of memory";
+        what_kind = PION_IOERR_OUT_OF_MEMORY;
     } else if (g_pw_sig != 0) {
         /* A signal arrived before echo went off: no prompt, no read. */
     } else if (tcsetattr(0, TCSANOW, &quiet) != 0) {
@@ -398,11 +409,13 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
         if (len + 2 > cap) {
             if (cap >= (1u << 16)) {
                 what = "read_password: line longer than 64 KiB";
+                what_kind = PION_IOERR_INVALID_DATA;
                 break;
             }
             char *nb = (char *)realloc(out, cap * 2u);
             if (!nb) {
                 what = "read_password: out of memory";
+                what_kind = PION_IOERR_OUT_OF_MEMORY;
                 break;
             }
             out = nb;
@@ -425,19 +438,20 @@ char *pion_term_read_password(const char *prompt, char *err_buf, int32_t err_cap
 
     if (sig != 0) {
         free(out);
-        snprintf(err_buf, (size_t)err_cap, "read_password: interrupted by signal %d", sig);
+        char *m = pion_ioerr_tag(err_buf, err_cap, PION_IOERR_INTERRUPTED, EINTR);
+        if (m) snprintf(m, (size_t)(err_cap - PION_IOERR_HDR), "read_password: interrupted by signal %d", sig);
         (void)raise(sig);
         return NULL;
     }
     if (what) {
         free(out);
         if (err) set_errno_err(err_buf, err_cap, what, err);
-        else set_err(err_buf, err_cap, what);
+        else set_err(err_buf, err_cap, what_kind, 0, what);
         return NULL;
     }
     if (eof && len == 0) {
         free(out);
-        set_err(err_buf, err_cap, "read_password: EOF");
+        set_err(err_buf, err_cap, PION_IOERR_UNEXPECTED_EOF, 0, "read_password: EOF");
         return NULL;
     }
     if (len > 0 && out[len - 1] == '\r') len--;

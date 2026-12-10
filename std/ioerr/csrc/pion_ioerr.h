@@ -139,6 +139,9 @@ static inline int32_t pion_ioerr_kind_from_errno(int e) {
 #ifdef EAFNOSUPPORT
     if (e == EAFNOSUPPORT) return PION_IOERR_UNSUPPORTED;
 #endif
+#ifdef ENOTTY
+    if (e == ENOTTY) return PION_IOERR_UNSUPPORTED; /* a terminal operation on a non-terminal */
+#endif
 #ifdef EPROTONOSUPPORT
     if (e == EPROTONOSUPPORT) return PION_IOERR_UNSUPPORTED;
 #endif

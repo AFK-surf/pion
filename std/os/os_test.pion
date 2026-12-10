@@ -2,11 +2,30 @@
 ///| so they drive the `*_impl` / C layer; cross-process cases (Unicode argv and
 ///| env round trips through `env_get` in a real child, binary stdin, console
 ///| control events, tty under a PTY, `std/proc` inherit mode) run in
-///| `std/os/e2e/run_e2e.sh`.
+///| `std/os/e2e/run_e2e.sh`. Errors of the APIs that return `ioerr::IoError`
+///| are asserted by kind.
+
+import "ioerr"
 
 extern "C" fn c_os_test_signal_self(sig : Int) -> Int = "pion_os_test_signal_self"
 
 extern "C" fn c_os_test_stdout_closed_pipe(on : Int) -> Int = "pion_os_test_stdout_closed_pipe"
+
+extern "C" fn c_os_test_stdin_bytes(data : Ptr, len : Int) -> Int = "pion_os_test_stdin_bytes"
+
+extern "C" fn c_os_test_mkdir(path : Ptr, mode : Int) -> Int = "pion_os_test_mkdir"
+
+extern "C" fn c_os_test_chmod(path : Ptr, mode : Int) -> Int = "pion_os_test_chmod"
+
+extern "C" fn c_os_test_rmdir(path : Ptr) -> Int = "pion_os_test_rmdir"
+
+extern "C" fn c_os_test_perms_apply() -> Int = "pion_os_test_perms_apply"
+
+extern "C" fn c_os_test_note(line : Ptr) -> Int = "pion_os_test_note"
+
+fn note(line : String) -> Unit {
+  let _ = c_os_test_note(line.as_cstr())
+}
 
 extern "C" fn c_os_test_utc_offset_fixed(
   secs : Int64,
@@ -17,13 +36,17 @@ extern "C" fn c_os_test_utc_offset_fixed(
 ) -> Int = "pion_os_test_utc_offset_fixed"
 
 /// Windows: utc_offset in a fixed zone `bias_minutes` (UTC = local + bias).
-fn fixed_offset(secs : Int64, bias_minutes : Int) -> Result[Int, String] {
+fn fixed_offset(secs : Int64, bias_minutes : Int) -> Result[Int, ioerr::IoError] {
   let off = ptr_alloc(4L)
-  let err_buf = ptr_alloc(256L)
-  let rc = c_os_test_utc_offset_fixed(secs, bias_minutes, off, err_buf, 256)
-  let r = if rc == 0 { Ok(ptr_read_i32(off, 0L)) } else { Err(cstr_to_str(err_buf)) }
+  let err_buf = ioerr::record_new()
+  let rc = c_os_test_utc_offset_fixed(secs, bias_minutes, off, err_buf, ioerr::RECORD_CAP)
+  let r = if rc == 0 {
+    ioerr::record_free(err_buf)
+    Ok(ptr_read_i32(off, 0L))
+  } else {
+    Err(ioerr::record_take(err_buf))
+  }
   ptr_free(off)
-  ptr_free(err_buf)
   r
 }
 
@@ -35,24 +58,36 @@ fn is_absolute(p : String) -> Bool {
   }
 }
 
-fn expect_err(r : Result[Unit, String], what : String) -> Unit {
+/// `r` failed with kind `k`.
+fn expect_kind[T](r : Result[T, ioerr::IoError], k : ioerr::ErrorKind, what : String) -> Unit {
   match r {
     Ok(_) => debug_assert(false, what + " must fail")
-    Err(e) => debug_assert(e.length() > 0, what + " error message")
+    Err(e) =>
+    debug_assert(
+      ioerr::is_kind(e, k) && e.message.length() > 0,
+      what + ": " + ioerr::kind_name(e.kind) + ", want " + ioerr::kind_name(k) + " (" + e.message + ")",
+    )
   }
 }
 
-fn expect_stream_ok(r : Result[Unit, StreamError], what : String) -> Unit {
+fn expect_io_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
   match r {
     Ok(_) => ()
     Err(e) => debug_assert(false, what + " failed: " + e.message)
   }
 }
 
-fn expect_ok(r : Result[Unit, String], what : String) -> Unit {
+fn expect_stream_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
   match r {
     Ok(_) => ()
-    Err(e) => debug_assert(false, what + " failed: " + e)
+    Err(e) => debug_assert(false, what + " failed: " + e.message)
+  }
+}
+
+fn expect_ok(r : Result[Unit, ioerr::IoError], what : String) -> Unit {
+  match r {
+    Ok(_) => ()
+    Err(e) => debug_assert(false, what + " failed: " + e.message)
   }
 }
 
@@ -60,29 +95,82 @@ test "pid, current_exe and cwd describe this process" {
   debug_assert(c_os_pid() > 0, "pid > 0")
   match current_exe_impl() {
     Ok(p) => debug_assert(is_absolute(p) && !p.contains("\u{0}"), "current_exe absolute: " + p)
-    Err(e) => debug_assert(false, "current_exe failed: " + e)
+    Err(e) => debug_assert(false, "current_exe failed: " + e.message)
   }
   match cwd_impl() {
     Ok(d) => debug_assert(is_absolute(d), "cwd absolute: " + d)
-    Err(e) => debug_assert(false, "cwd failed: " + e)
+    Err(e) => debug_assert(false, "cwd failed: " + e.message)
   }
 }
 
-test "chdir validates its path and round-trips" {
-  let here = match cwd_impl() {
-    Ok(d) => d
-    Err(e) => {
-      debug_assert(false, "cwd failed: " + e)
-      return
-    }
-  }
-  expect_err(chdir_impl(""), "empty path")
-  expect_err(chdir_impl(here + "/pion-os-missing-dir-xyz"), "missing dir")
-  expect_err(chdir_impl("a\u{0}b"), "embedded NUL")
-  expect_ok(chdir_impl(here), "chdir(cwd)")
+fn here_dir() -> String {
   match cwd_impl() {
-    Ok(d) => debug_assert(d == here, "cwd unchanged: " + d)
-    Err(e) => debug_assert(false, "cwd failed: " + e)
+    Ok(d) => d
+    Err(e) => panic("cwd failed: " + e.message)
+  }
+}
+
+test "chdir: InvalidInput, NotFound, NotADirectory, PermissionDenied, and a round trip" {
+  let here = here_dir()
+  expect_kind(chdir_impl(""), ioerr::ErrorKind::InvalidInput, "empty path")
+  expect_kind(chdir_impl("a\u{0}b"), ioerr::ErrorKind::InvalidInput, "embedded NUL")
+  expect_kind(chdir_impl(here + "/pion-os-missing-dir-xyz"), ioerr::ErrorKind::NotFound, "missing dir")
+  match current_exe_impl() {
+    Ok(exe) => expect_kind(chdir_impl(exe), ioerr::ErrorKind::NotADirectory, "a regular file")
+    Err(e) => panic("current_exe: " + e.message)
+  }
+  if c_os_test_perms_apply() != 0 {
+    // A directory without search permission (mode 000), POSIX non-root only.
+    let locked = "/tmp/pion-os-locked-" + c_os_pid().to_string()
+    debug_assert(c_os_test_mkdir(locked.as_cstr(), 0) == 0, "mkdir " + locked)
+    expect_kind(chdir_impl(locked), ioerr::ErrorKind::PermissionDenied, "mode 000 directory")
+    let _ = c_os_test_chmod(locked.as_cstr(), 448)
+    debug_assert(c_os_test_rmdir(locked.as_cstr()) == 0, "rmdir " + locked)
+  } else {
+    note("std/os test: no permission checks here (Windows or root), chdir PermissionDenied case SKIPPED")
+  }
+  expect_ok(chdir_impl(here), "chdir(cwd)")
+  debug_assert(here_dir() == here, "cwd unchanged")
+}
+
+test "cwd of a deleted directory is NotFound (POSIX)" {
+  if is_windows() {
+    // Windows refuses to delete a process's current directory.
+    note("std/os test: a current directory cannot be deleted on Windows, cwd NotFound case SKIPPED")
+    return
+  }
+  let here = here_dir()
+  let gone = "/tmp/pion-os-gone-" + c_os_pid().to_string()
+  debug_assert(c_os_test_mkdir(gone.as_cstr(), 448) == 0, "mkdir " + gone)
+  expect_ok(chdir_impl(gone), "chdir into it")
+  debug_assert(c_os_test_rmdir(gone.as_cstr()) == 0, "rmdir the current directory")
+  let r = cwd_impl()
+  expect_ok(chdir_impl(here), "chdir back")
+  expect_kind(r, ioerr::ErrorKind::NotFound, "cwd after rmdir")
+}
+
+/// `stdin_read_all_impl(max)` over a stdin that holds `data` then EOF.
+fn read_all_from(data : String, max : Int64) -> Result[Bytes, ioerr::IoError] {
+  debug_assert(c_os_test_stdin_bytes(data.as_cstr(), data.length()) == 0, "stdin pipe")
+  let r = stdin_read_all_impl(max)
+  debug_assert(c_os_test_stdin_bytes(ptr_null(), -1) == 0, "stdin restored")
+  r
+}
+
+test "stdin_read_all_bytes: up to the limit, then FileTooLarge" {
+  match read_all_from("hello", 5L) {
+    Ok(b) => debug_assert(b.to_string() == "hello", "exactly the limit: " + b.to_string())
+    Err(e) => panic("5 bytes, limit 5: " + e.message)
+  }
+  expect_kind(read_all_from("hello", 4L), ioerr::ErrorKind::FileTooLarge, "one byte over the limit")
+  match read_all_from("", 0L) {
+    Ok(b) => debug_assert(b.length() == 0, "empty input")
+    Err(e) => panic("empty input: " + e.message)
+  }
+  expect_kind(read_all_from("x", 0L), ioerr::ErrorKind::FileTooLarge, "limit 0")
+  match read_all_from("x", 1073741824L) {
+    Ok(b) => debug_assert(b.to_string() == "x", "default limit")
+    Err(e) => panic("default limit: " + e.message)
   }
 }
 
@@ -92,12 +180,12 @@ test "env_set / env_unset validate keys and values" {
   expect_ok(env_set_impl(key, ""), "env_set empty value")
   expect_ok(env_unset_impl(key), "env_unset")
   expect_ok(env_unset_impl(key), "env_unset of a missing variable")
-  expect_err(env_set_impl("", "x"), "empty key")
-  expect_err(env_set_impl("A=B", "x"), "key with =")
-  expect_err(env_set_impl("A\u{0}B", "x"), "key with NUL")
-  expect_err(env_set_impl(key, "a\u{0}b"), "value with NUL")
-  expect_err(env_unset_impl(""), "unset empty key")
-  expect_err(env_unset_impl("A=B"), "unset key with =")
+  expect_kind(env_set_impl("", "x"), ioerr::ErrorKind::InvalidInput, "empty key")
+  expect_kind(env_set_impl("A=B", "x"), ioerr::ErrorKind::InvalidInput, "key with =")
+  expect_kind(env_set_impl("A\u{0}B", "x"), ioerr::ErrorKind::InvalidInput, "key with NUL")
+  expect_kind(env_set_impl(key, "a\u{0}b"), ioerr::ErrorKind::InvalidInput, "value with NUL")
+  expect_kind(env_unset_impl(""), ioerr::ErrorKind::InvalidInput, "unset empty key")
+  expect_kind(env_unset_impl("A=B"), ioerr::ErrorKind::InvalidInput, "unset key with =")
 }
 
 test "isatty rejects out-of-range fds and exit_code_for_signal follows 128 + sig" {
@@ -177,17 +265,22 @@ fn env_of(pairs : Array[(String, String)]) -> Map[String, String] {
   m
 }
 
-fn expect_dir(r : Result[String, String], want : String, what : String) -> Unit {
+fn expect_dir(r : Result[String, ioerr::IoError], want : String, what : String) -> Unit {
   match r {
     Ok(d) => debug_assert(d == want, what + ": got " + d + ", want " + want)
-    Err(e) => debug_assert(false, what + " failed: " + e)
+    Err(e) => debug_assert(false, what + " failed: " + e.message)
   }
 }
 
-fn expect_dir_err(r : Result[String, String], want : String, what : String) -> Unit {
+/// A variable that is not set is `NotFound`; a relative XDG path `InvalidInput`.
+fn expect_dir_err(r : Result[String, ioerr::IoError], want : String, what : String) -> Unit {
   match r {
     Ok(d) => debug_assert(false, what + " must fail, got " + d)
-    Err(e) => debug_assert(e == want, what + ": error " + e)
+    Err(e) => {
+      debug_assert(e.message == want, what + ": error " + e.message)
+      let k = if want.contains("relative") { ioerr::ErrorKind::InvalidInput } else { ioerr::ErrorKind::NotFound }
+      debug_assert(ioerr::is_kind(e, k), what + ": kind " + ioerr::kind_name(e.kind))
+    }
   }
 }
 
@@ -257,11 +350,11 @@ test "os_name, arch, os_version, hostname and cpu_count describe this machine" {
   debug_assert(a == "x86_64" || a == "aarch64" || a == "riscv64", "arch: " + a)
   match os_version_impl() {
     Ok(v) => debug_assert(v.length() > 0 && v.contains("."), "os_version: " + v)
-    Err(e) => debug_assert(false, "os_version failed: " + e)
+    Err(e) => debug_assert(false, "os_version failed: " + e.message)
   }
   match hostname_impl() {
     Ok(h) => debug_assert(h.length() > 0, "hostname empty")
-    Err(e) => debug_assert(false, "hostname failed: " + e)
+    Err(e) => debug_assert(false, "hostname failed: " + e.message)
   }
   debug_assert(c_os_cpu_count() >= 1, "cpu_count >= 1")
 }
@@ -276,7 +369,7 @@ fn expect_fixed(secs : Int64, bias_minutes : Int, want : Option[Int], what : Str
     }
     Err(e) =>
     match want {
-      Some(_) => debug_assert(false, what + ": " + e)
+      Some(_) => debug_assert(false, what + ": " + e.message)
       None => ()
     }
   }
@@ -293,7 +386,7 @@ fn expect_fixed_or_err(secs : Int64, bias_minutes : Int, want : Int, what : Stri
 fn expect_offset(secs : Int64, want : Int, what : String) -> Unit {
   match utc_offset_impl(secs) {
     Ok(o) => debug_assert(o == want, what + ": got " + o.to_string() + ", want " + want.to_string())
-    Err(e) => debug_assert(false, what + " failed: " + e)
+    Err(e) => debug_assert(false, what + " failed: " + e.message)
   }
 }
 
@@ -304,7 +397,7 @@ test "utc_offset follows TZ, including daylight saving" {
     // Windows uses the system time zone and ignores TZ: only the range is portable.
     match utc_offset_impl(jan) {
       Ok(o) => debug_assert(o >= -50400 && o <= 50400, "offset in range: " + o.to_string())
-      Err(e) => debug_assert(false, "utc_offset failed: " + e)
+      Err(e) => debug_assert(false, "utc_offset failed: " + e.message)
     }
     // The same conversion in fixed zones, up to the last accepted instant
     // (30827-12-30T00:00:00Z), where FILETIME ticks are within 1 s of
@@ -334,10 +427,12 @@ test "utc_offset follows TZ, including daylight saving" {
     expect_fixed_or_err(last, -840, 50400, "UTC+14 at the upper bound")
     expect_fixed_or_err(last, 720, -43200, "UTC-12 at the upper bound")
     expect_fixed(last + 1L, -480, None, "past the upper bound")
-    debug_assert(utc_offset_impl(910692730085L) is Err(_), "old upper bound is Err now")
+    expect_kind(utc_offset_impl(910692730085L), ioerr::ErrorKind::InvalidInput, "old upper bound is out of range")
     expect_fixed_or_err(-11644473600L, 0, 0, "1601-01-01 in UTC")
     return
   }
+  // An instant the C library cannot represent is InvalidInput.
+  expect_kind(utc_offset_impl(9223372036854775807L), ioerr::ErrorKind::InvalidInput, "Int64 max seconds")
   expect_ok(env_set_impl("TZ", "UTC0"), "TZ=UTC0")
   expect_offset(jan, 0, "UTC")
   expect_ok(env_set_impl("TZ", "CST-8"), "TZ=CST-8")
@@ -358,27 +453,30 @@ test "signal numbers, notify validation, arrival order, merging and reset" {
   } else if os_name() == "macos" || os_name() == "ios" {
     debug_assert(usr1 == 30 && usr2 == 31 && winch == 28, "darwin numbers")
   }
-  expect_err(signal_notify_impl([0]), "signal 0")
-  expect_err(signal_notify_impl([9]), "SIGKILL")
-  expect_err(signal_reset_impl([1000]), "reset of an unknown signal")
+  // Every signal number this API does not take is Unsupported.
+  let un = ioerr::ErrorKind::Unsupported
+  expect_kind(signal_notify_impl([0]), un, "signal 0")
+  expect_kind(signal_notify_impl([-1]), un, "signal -1")
+  expect_kind(signal_notify_impl([9]), un, "SIGKILL")
+  expect_kind(signal_reset_impl([1000]), un, "reset of an unknown signal")
   if is_windows() {
-    expect_err(signal_notify_impl([usr1]), "SIGUSR1 on Windows")
-    expect_err(signal_notify_impl([SIGHUP]), "SIGHUP on Windows")
-    expect_err(signal_notify_impl([winch]), "SIGWINCH on Windows")
-    expect_ok(signal_notify_impl([SIGINT]), "notify SIGINT")
+    expect_kind(signal_notify_impl([usr1]), un, "SIGUSR1 on Windows")
+    expect_kind(signal_notify_impl([SIGHUP]), un, "SIGHUP on Windows")
+    expect_kind(signal_notify_impl([winch]), un, "SIGWINCH on Windows")
+    expect_io_ok(signal_notify_impl([SIGINT]), "notify SIGINT")
     debug_assert(c_os_signal_wait(0) == 0, "nothing queued yet")
     // The registered handler routine run as for Ctrl+Break, twice: merged.
     debug_assert(c_os_test_signal_self(SIGINT) == 0, "ctrl+break 1")
     debug_assert(c_os_test_signal_self(SIGINT) == 0, "ctrl+break 2")
     debug_assert(c_os_signal_wait(-1) == SIGINT, "SIGINT delivered")
     debug_assert(c_os_signal_wait(0) == 0, "repeat merged")
-    expect_ok(signal_reset_impl([SIGINT]), "reset SIGINT")
+    expect_io_ok(signal_reset_impl([SIGINT]), "reset SIGINT")
     return
   }
   debug_assert(c_os_signal_wait(0) == 0, "nothing before notify")
-  expect_ok(signal_notify_impl([usr1, usr2]), "notify USR1 + USR2")
-  expect_ok(signal_notify_impl([winch]), "notify WINCH (adds up)")
-  expect_ok(signal_notify_impl([usr1]), "notify twice is fine")
+  expect_io_ok(signal_notify_impl([usr1, usr2]), "notify USR1 + USR2")
+  expect_io_ok(signal_notify_impl([winch]), "notify WINCH (adds up)")
+  expect_io_ok(signal_notify_impl([usr1]), "notify twice is fine")
   debug_assert(c_os_signal_wait(0) == 0, "poll before any signal")
   debug_assert(c_os_signal_wait(20) == 0, "timeout before any signal")
   debug_assert(c_os_test_signal_self(usr2) == 0, "raise USR2")
@@ -393,15 +491,15 @@ test "signal numbers, notify validation, arrival order, merging and reset" {
   debug_assert(c_os_signal_wait(1000) == usr1, "a new arrival after a take is queued again")
   // Reset: a queued WINCH is dropped; afterwards WINCH has its default (ignore).
   debug_assert(c_os_test_signal_self(winch) == 0, "raise WINCH before reset")
-  expect_ok(signal_reset_impl([winch]), "reset WINCH")
-  expect_ok(signal_reset_impl([winch]), "reset twice")
+  expect_io_ok(signal_reset_impl([winch]), "reset WINCH")
+  expect_io_ok(signal_reset_impl([winch]), "reset twice")
   debug_assert(c_os_test_signal_self(winch) == 0, "raise WINCH after reset")
   debug_assert(c_os_signal_wait(0) == 0, "reset signal is not delivered")
   // A queued arrival dropped by reset stays dropped after notify again, and a
   // later arrival is delivered exactly once.
   debug_assert(c_os_test_signal_self(usr1) == 0, "raise USR1 before reset")
-  expect_ok(signal_reset_impl([usr1]), "reset USR1 with an arrival queued")
-  expect_ok(signal_notify_impl([usr1]), "notify USR1 again")
+  expect_io_ok(signal_reset_impl([usr1]), "reset USR1 with an arrival queued")
+  expect_io_ok(signal_notify_impl([usr1]), "notify USR1 again")
   let ghost = c_os_signal_wait(0)
   debug_assert(ghost == 0, "dropped arrival must not come back, got " + ghost.to_string())
   debug_assert(c_os_test_signal_self(usr1) == 0, "raise USR1 after re-notify")
@@ -413,14 +511,8 @@ test "signal numbers, notify validation, arrival order, merging and reset" {
 test "stream writes of nothing, stdin_read bounds and BufWriter buffering" {
   expect_stream_ok(stream_write_bytes_impl(1, Bytes::new(0)), "empty stdout write")
   expect_stream_ok(stream_write_str_impl(2, ""), "empty stderr write")
-  match stdin_read_impl(0) {
-    Ok(_) => debug_assert(false, "max 0 must fail")
-    Err(e) => debug_assert(e.length() > 0, "max 0 error")
-  }
-  match stdin_read_impl(-5) {
-    Ok(_) => debug_assert(false, "negative max must fail")
-    Err(_) => ()
-  }
+  expect_kind(stdin_read_impl(0), ioerr::ErrorKind::InvalidInput, "stdin_read max 0")
+  expect_kind(stdin_read_impl(-5), ioerr::ErrorKind::InvalidInput, "stdin_read negative max")
   // A full-capacity writer and an Int-max-sized write request never overflow.
   let tiny = buf_writer_with_capacity(Stream::Stdout, 4)
   expect_stream_ok(bw_write_str_impl(tiny, "abc"), "3 of 4")
@@ -454,13 +546,13 @@ test "stdout_write into a pipe whose reader is gone returns Err, without SIGPIPE
   match small {
     Ok(_) => debug_assert(false, "small write must fail")
     Err(e) => {
-      debug_assert(e.kind == StreamErrorKind::BrokenPipe, "small write kind: " + e.message)
+      debug_assert(ioerr::is_broken_pipe(e) && e.code != 0, "small write kind: " + e.message)
       debug_assert(e.message.starts_with("write stdout failed"), "small write error: " + e.message)
     }
   }
   match big {
     Ok(_) => debug_assert(false, "large write must fail")
-    Err(e) => debug_assert(e.kind == StreamErrorKind::BrokenPipe, "large write kind: " + e.message)
+    Err(e) => debug_assert(ioerr::is_broken_pipe(e) && e.code != 0, "large write kind: " + e.message)
   }
   debug_assert(empty is Ok(_), "an empty write does not touch the pipe")
 }
@@ -476,6 +568,59 @@ test "stdout_write with bytes left in the C stdout buffer and a closed reader re
   debug_assert(c_os_test_stdout_closed_pipe(0) == 0, "restore stdout")
   match r {
     Ok(_) => debug_assert(false, "write must fail")
-    Err(e) => debug_assert(e.kind == StreamErrorKind::BrokenPipe, "kind: " + e.message)
+    Err(e) => debug_assert(ioerr::is_broken_pipe(e) && e.code != 0, "kind: " + e.message)
   }
+}
+
+fn environ_value(env : Array[(String, String)], name : String) -> Option[String] {
+  let mut i = 0
+  while i < env.length() {
+    let (k, v) = env[i]
+    if k == name {
+      return Some(v)
+    }
+    i = i + 1
+  }
+  None
+}
+
+test "environ lists the live environment, set and unset included" {
+  let key = "PION_OS_ENVIRON_TEST"
+  expect_ok(env_set_impl(key, "a=b \u{e9}"), "env_set")
+  let env = environ_impl()
+  debug_assert(env.length() > 0, "an environment")
+  debug_assert(environ_value(env, key) == Some("a=b \u{e9}"), "set variable listed; the value keeps its '='")
+  let mut i = 0
+  while i < env.length() {
+    let (k, _) = env[i]
+    debug_assert(k.length() > 0 && !k.contains("="), "name without '=': " + k)
+    i = i + 1
+  }
+  expect_ok(env_unset_impl(key), "env_unset")
+  debug_assert(environ_value(environ_impl(), key) is None, "unset variable gone")
+}
+
+fn pairs_str(env : Array[(String, String)]) -> String {
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < env.length() {
+    let (k, v) = env[i]
+    sb.write_string("[" + k + "|" + v + "]")
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+test "parse_environ: first occurrence wins, empty names skipped, Windows names fold case" {
+  let block = "A=1\u{0}B=x=y\u{0}A=2\u{0}noeq\u{0}=C:=C:\\\u{0}=FOO=bar\u{0}=\u{0}E=\u{0}path=p\u{0}PATH=P\u{0}".to_bytes()
+  // The whole result, in order: `noeq` (no '='), `=C:=C:\`, `=FOO=bar` and `=`
+  // (empty names) are skipped; `E=` keeps its empty value.
+  let posix = pairs_str(parse_environ(block, false))
+  debug_assert(posix == "[A|1][B|x=y][E|][path|p][PATH|P]", "POSIX: " + posix)
+  let win = pairs_str(parse_environ(block, true))
+  debug_assert(win == "[A|1][B|x=y][E|][path|p]", "Windows: " + win)
+  // Edge blocks: empty, one entry without a trailing NUL, only skipped entries.
+  debug_assert(pairs_str(parse_environ("".to_bytes(), false)) == "", "empty block")
+  debug_assert(pairs_str(parse_environ("K=v".to_bytes(), false)) == "[K|v]", "no trailing NUL")
+  debug_assert(pairs_str(parse_environ("=\u{0}==\u{0}noeq\u{0}".to_bytes(), false)) == "", "nothing named")
 }

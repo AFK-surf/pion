@@ -21,14 +21,19 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "pion_ioerr.h"
+
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
 
 #if !defined(__APPLE__)
+/* Fills the std/ioerr record `buf` (`pion_ioerr.h`): the kind mapped from
+ * `err`, `err` itself and `<ctx>: <strerror>`. */
 static void set_errno_err(char *buf, int32_t cap, const char *ctx, int err) {
-    if (!buf || cap <= 0) return;
-    snprintf(buf, (size_t)cap, "%s: %s", ctx, strerror(err));
+    char *m = pion_ioerr_tag(buf, cap, pion_ioerr_kind_from_errno(err), err);
+    if (!m) return;
+    snprintf(m, (size_t)(cap - PION_IOERR_HDR), "%s: %s", ctx, strerror(err));
 }
 
 static int fill_urandom(uint8_t *p, int64_t len, char *err_buf, int32_t err_cap) {

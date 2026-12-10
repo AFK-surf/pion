@@ -3,30 +3,32 @@
 ///| `arc4random_buf`, Windows `ProcessPrng` (falling back to `RtlGenRandom`),
 ///| both loaded at run time so the DLL import table does not grow.
 ///| Suitable for keys, tokens and nonces. `libpionrt.a` `+0 B`. Every API
-///| takes `World`; `Err` carries the OS error text.
+///| takes `World`; errors are `ioerr::IoError`s (`InvalidInput` for a bad
+///| argument, `Unsupported` when Windows has no CSPRNG to load, otherwise the
+///| OS error's kind and text).
+
+import "ioerr"
 
 extern "C" fn c_rand_fill(p : Ptr, len : Int64, err_buf : Ptr, err_cap : Int) -> Int = "pion_rand_fill"
 
-let ERR_BUF_CAP : Int = 256
+let ERR_BUF_CAP : Int = ioerr::RECORD_CAP
 
-fn fill_impl(b : Bytes) -> Result[Unit, String] {
+fn fill_impl(b : Bytes) -> Result[Unit, ioerr::IoError] {
   if b.length() == 0 {
     return Ok(())
   }
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = ioerr::record_new()
   let rc = c_rand_fill(bytes_data_ptr(b), b.length().to_int64(), err_buf, ERR_BUF_CAP)
   if rc != 0 {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(ioerr::record_take(err_buf))
   }
-  ptr_free(err_buf)
+  ioerr::record_free(err_buf)
   Ok(())
 }
 
-fn random_bytes_impl(n : Int) -> Result[Bytes, String] {
+fn random_bytes_impl(n : Int) -> Result[Bytes, ioerr::IoError] {
   if n < 0 {
-    return Err("random_bytes: n must be >= 0")
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "random_bytes: n must be >= 0"))
   }
   let b = Bytes::new(n)
   match fill_impl(b) {
@@ -38,7 +40,7 @@ fn random_bytes_impl(n : Int) -> Result[Bytes, String] {
 /// `n` bytes from the system CSPRNG (`n == 0` is `Ok` of empty `Bytes`;
 /// `n < 0` is `Err`). Blocks only on Linux before the kernel's entropy pool
 /// is first initialized, early in boot.
-pub fn random_bytes(w : World, n : Int) -> Result[Bytes, String] {
+pub fn random_bytes(w : World, n : Int) -> Result[Bytes, ioerr::IoError] {
   let _ = w
   random_bytes_impl(n)
 }
@@ -56,9 +58,9 @@ fn hex_of(b : Bytes) -> String {
   out.to_string()
 }
 
-fn random_hex_impl(n_bytes : Int) -> Result[String, String] {
+fn random_hex_impl(n_bytes : Int) -> Result[String, ioerr::IoError] {
   if n_bytes > 1073741823 {
-    return Err("random_hex: n_bytes must be < 2^30")
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "random_hex: n_bytes must be < 2^30"))
   }
   match random_bytes_impl(n_bytes) {
     Ok(b) => Ok(hex_of(b))
@@ -69,7 +71,7 @@ fn random_hex_impl(n_bytes : Int) -> Result[String, String] {
 /// `n_bytes` random bytes as `2 * n_bytes` lowercase hexadecimal digits
 /// (`random_hex(w, 16)` is a 128-bit token). `Err` as for `random_bytes`, and
 /// for `n_bytes >= 2^30` (the result would not fit a `String`).
-pub fn random_hex(w : World, n_bytes : Int) -> Result[String, String] {
+pub fn random_hex(w : World, n_bytes : Int) -> Result[String, ioerr::IoError] {
   let _ = w
   random_hex_impl(n_bytes)
 }
@@ -84,7 +86,7 @@ fn u64_of(b : Bytes) -> UInt64 {
   v
 }
 
-fn random_u64_impl() -> Result[UInt64, String] {
+fn random_u64_impl() -> Result[UInt64, ioerr::IoError] {
   match random_bytes_impl(8) {
     Ok(b) => Ok(u64_of(b))
     Err(e) => Err(e)
@@ -92,7 +94,7 @@ fn random_u64_impl() -> Result[UInt64, String] {
 }
 
 /// A uniformly random 64-bit value.
-pub fn random_u64(w : World) -> Result[UInt64, String] {
+pub fn random_u64(w : World) -> Result[UInt64, ioerr::IoError] {
   let _ = w
   random_u64_impl()
 }
@@ -104,9 +106,9 @@ fn reject_below(n : UInt64) -> UInt64 {
   (0UL - n) % n
 }
 
-fn random_below64_impl(n : Int64) -> Result[Int64, String] {
+fn random_below64_impl(n : Int64) -> Result[Int64, ioerr::IoError] {
   if n <= 0L {
-    return Err("random_below: n must be > 0")
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "random_below: n must be > 0"))
   }
   let un = n.to_uint64()
   let min = reject_below(un)
@@ -118,18 +120,18 @@ fn random_below64_impl(n : Int64) -> Result[Int64, String] {
       Err(e) => return Err(e)
     }
   }
-  Err("unreachable")
+  Err(ioerr::other("unreachable"))
 }
 
 /// A uniformly random integer in `[0, n)`, without modulo bias (rejection
 /// sampling). `Err` when `n <= 0`.
-pub fn random_below64(w : World, n : Int64) -> Result[Int64, String] {
+pub fn random_below64(w : World, n : Int64) -> Result[Int64, ioerr::IoError] {
   let _ = w
   random_below64_impl(n)
 }
 
 /// `random_below64` for `Int`.
-pub fn random_below(w : World, n : Int) -> Result[Int, String] {
+pub fn random_below(w : World, n : Int) -> Result[Int, ioerr::IoError] {
   let _ = w
   match random_below64_impl(n.to_int64()) {
     Ok(v) => Ok(v.to_int())

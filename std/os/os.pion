@@ -5,6 +5,10 @@
 ///| `exit`, well-known user directories, system information and the local UTC
 ///| offset. `libpionrt.a` `+0 B`: the C glue in `csrc/` is linked only into
 ///| programs that import `os`. Every API that touches the process takes `World`.
+///| Every fallible API returns `Result[_, ioerr::IoError]` (branch on
+///| `e.kind`; `message` is the text for people).
+
+import "ioerr"
 
 extern "C" fn c_os_is_windows() -> Int = "pion_os_is_windows"
 
@@ -27,7 +31,7 @@ extern "C" fn c_os_env_set(
 
 extern "C" fn c_os_env_unset(key : Ptr, key_len : Int, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_env_unset"
 
-extern "C" fn c_os_stdin_read_all(len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_stdin_read_all"
+extern "C" fn c_os_stdin_read_all(max : Int64, len_out : Ptr, err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_stdin_read_all"
 
 extern "C" fn c_os_isatty(fd : Int) -> Int = "pion_os_isatty"
 
@@ -69,9 +73,11 @@ extern "C" fn c_os_hostname(err_buf : Ptr, err_cap : Int) -> Ptr = "pion_os_host
 
 extern "C" fn c_os_cpu_count() -> Int = "pion_os_cpu_count"
 
+extern "C" fn c_os_environ(len_out : Ptr) -> Ptr = "pion_os_environ"
+
 extern "C" fn c_os_utc_offset(secs : Int64, off_out : Ptr, err_buf : Ptr, err_cap : Int) -> Int = "pion_os_utc_offset"
 
-let ERR_BUF_CAP : Int = 512
+let ERR_BUF_CAP : Int = ioerr::RECORD_CAP
 
 /// `SIGHUP`: POSIX hangup (controlling terminal closed).
 pub let SIGHUP : Int = 1
@@ -85,27 +91,98 @@ pub let SIGTERM : Int = 15
 /// `SIGQUIT`: POSIX quit (terminal Ctrl+\). Not available on Windows.
 pub let SIGQUIT : Int = 3
 
-fn take_owned_cstr(p : Ptr, err_buf : Ptr) -> Result[String, String] {
+fn take_owned_io(p : Ptr, err_buf : Ptr) -> Result[String, ioerr::IoError] {
   if ptr_is_null(p) {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(ioerr::record_take(err_buf))
   }
   let s = cstr_to_str(p)
   ptr_free(p)
-  ptr_free(err_buf)
+  ioerr::record_free(err_buf)
   Ok(s)
 }
 
-fn unit_result(rc : Int, err_buf : Ptr) -> Result[Unit, String] {
+fn unit_io(rc : Int, err_buf : Ptr) -> Result[Unit, ioerr::IoError] {
   if rc == 0 {
-    ptr_free(err_buf)
+    ioerr::record_free(err_buf)
     Ok(())
   } else {
-    let msg = cstr_to_str(err_buf)
-    ptr_free(err_buf)
-    Err(msg)
+    Err(ioerr::record_take(err_buf))
   }
+}
+
+/// Every environment variable of this process as `(name, value)` pairs, in
+/// the environment's order (Go `os.Environ`, Rust `env::vars`): POSIX the
+/// `environ` array (the bytes as stored, like `env_get`), Windows
+/// `GetEnvironmentStringsW` converted strictly to UTF-8 (an entry that does
+/// not convert is skipped, as `env_get` gives `None` for it). On both, an
+/// entry without `=` or with an empty name (every entry starting with `=`,
+/// such as Windows' hidden `=C:=C:\...` per-drive entries) is skipped, so no
+/// name is empty or holds `=`. A name that appears twice is listed once, with the value
+/// `env_get` returns (the first). Names keep their case; Windows looks names
+/// up case-insensitively, so `env_get` finds `Path` as `PATH`. Reflects
+/// `env_set` / `env_unset` (the live environment).
+pub fn environ(w : World) -> Array[(String, String)] {
+  let _ = w
+  environ_impl()
+}
+
+fn environ_impl() -> Array[(String, String)] {
+  let len_out = ptr_alloc(8L)
+  let p = c_os_environ(len_out)
+  if ptr_is_null(p) {
+    ptr_free(len_out)
+    panic("environ: out of memory")
+  }
+  let n = ptr_read_i64(len_out, 0L).to_int()
+  ptr_free(len_out)
+  let block = bytes_from_ptr(p, n)
+  ptr_free(p)
+  parse_environ(block, is_windows())
+}
+
+fn ascii_upper(s : String) -> String {
+  let b = s.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    if c >= 97 && c <= 122 {
+      b[i] = (c - 32).to_byte()
+    }
+    i = i + 1
+  }
+  b.to_string()
+}
+
+/// `name=value\0` entries -> pairs, first occurrence of a name kept
+/// (Windows compares names case-insensitively; ASCII case here).
+fn parse_environ(block : Bytes, fold_case : Bool) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut i = 0
+  let n = block.length()
+  while i < n {
+    let mut j = i
+    while j < n && block[j].to_int() != 0 {
+      j = j + 1
+    }
+    // `name=value`: the first `=` ends the name. An entry without `=` or with
+    // an empty name (Windows' hidden `=C:=C:\` drive entries, or anything a
+    // parent passed through `execve`) is skipped: no name holds `=`.
+    let mut eq = i
+    while eq < j && block[eq].to_int() != 61 {
+      eq = eq + 1
+    }
+    if eq > i && eq < j {
+      let name = block.view(i, eq).to_string()
+      let key = if fold_case { ascii_upper(name) } else { name }
+      if seen.get(key) is None {
+        seen.set(key, true)
+        out.push((name, block.view(eq + 1, j).to_string()))
+      }
+    }
+    i = j + 1
+  }
+  out
 }
 
 /// `true` when compiled for Windows.
@@ -123,87 +200,95 @@ pub fn pid(w : World) -> Int {
 /// (a trailing ` (deleted)` removed, so it survives a self-update),
 /// macOS `_NSGetExecutablePath` + `realpath` (symlinks resolved), Windows
 /// `GetModuleFileNameW` (UTF-8, long paths supported).
-pub fn current_exe(w : World) -> Result[String, String] {
+pub fn current_exe(w : World) -> Result[String, ioerr::IoError] {
   let _ = w
   current_exe_impl()
 }
 
-fn current_exe_impl() -> Result[String, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  take_owned_cstr(c_os_current_exe(err_buf, ERR_BUF_CAP), err_buf)
+fn current_exe_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  take_owned_io(c_os_current_exe(err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// The process's current working directory (UTF-8; Windows `GetCurrentDirectoryW`).
-pub fn cwd(w : World) -> Result[String, String] {
+pub fn cwd(w : World) -> Result[String, ioerr::IoError] {
   let _ = w
   cwd_impl()
 }
 
-fn cwd_impl() -> Result[String, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  take_owned_cstr(c_os_cwd(err_buf, ERR_BUF_CAP), err_buf)
+fn cwd_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  take_owned_io(c_os_cwd(err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// Changes the process-wide working directory (Windows `SetCurrentDirectoryW`).
-/// `Err` for an empty path, an embedded NUL or an OS failure.
-pub fn chdir(w : World, path : String) -> Result[Unit, String] {
+/// `InvalidInput` for an empty path, an embedded NUL (or, on Windows, a path
+/// that is not UTF-8); otherwise the OS failure's kind (`NotFound`,
+/// `NotADirectory`, `PermissionDenied`, ...).
+pub fn chdir(w : World, path : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
   chdir_impl(path)
 }
 
-fn chdir_impl(path : String) -> Result[Unit, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  unit_result(c_os_chdir(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP), err_buf)
+fn chdir_impl(path : String) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unit_io(c_os_chdir(path.as_cstr(), path.length(), err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// Sets an environment variable of this process (seen by `env_get` and by
 /// children `std/proc` spawns afterwards). POSIX `setenv`, Windows
-/// `SetEnvironmentVariableW`. `Err` when `key` is empty or holds `=` / NUL,
-/// or `value` holds NUL. Not synchronized with concurrent environment reads on
+/// `SetEnvironmentVariableW`. `InvalidInput` when `key` is empty or holds
+/// `=` / NUL, or `value` holds NUL (Windows: or either is not UTF-8). Not synchronized with concurrent environment reads on
 /// other threads (POSIX `setenv` rule): set variables before spawning threads.
-pub fn env_set(w : World, key : String, value : String) -> Result[Unit, String] {
+pub fn env_set(w : World, key : String, value : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
   env_set_impl(key, value)
 }
 
-fn env_set_impl(key : String, value : String) -> Result[Unit, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  unit_result(
+fn env_set_impl(key : String, value : String) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unit_io(
     c_os_env_set(key.as_cstr(), key.length(), value.as_cstr(), value.length(), err_buf, ERR_BUF_CAP),
     err_buf,
   )
 }
 
 /// Removes an environment variable of this process (`Ok` when it was not set).
-pub fn env_unset(w : World, key : String) -> Result[Unit, String] {
+pub fn env_unset(w : World, key : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
   env_unset_impl(key)
 }
 
-fn env_unset_impl(key : String) -> Result[Unit, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  unit_result(c_os_env_unset(key.as_cstr(), key.length(), err_buf, ERR_BUF_CAP), err_buf)
+fn env_unset_impl(key : String) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unit_io(c_os_env_unset(key.as_cstr(), key.length(), err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// Reads standard input to EOF as raw bytes (Windows: binary mode, so `\r\n`
 /// and Ctrl+Z bytes pass through unchanged). Empty input is `Ok` of empty
-/// `Bytes`; at most 1 GiB. Shares the `read_line` stdin buffer.
-pub fn stdin_read_all_bytes(w : World) -> Result[Bytes, String] {
+/// `Bytes`; more than 1 GiB is `FileTooLarge`, a failed read the OS error's
+/// kind. Shares the `read_line` stdin buffer.
+pub fn stdin_read_all_bytes(w : World) -> Result[Bytes, ioerr::IoError] {
   let _ = w
+  stdin_read_all_impl(STDIN_READ_ALL_MAX)
+}
+
+/// `stdin_read_all_bytes`'s limit: 1 GiB.
+let STDIN_READ_ALL_MAX : Int64 = 1073741824L
+
+fn stdin_read_all_impl(max : Int64) -> Result[Bytes, ioerr::IoError] {
   let len_out = ptr_alloc(4L)
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  let buf = c_os_stdin_read_all(len_out, err_buf, ERR_BUF_CAP)
+  let err_buf = ioerr::record_new()
+  let buf = c_os_stdin_read_all(max, len_out, err_buf, ERR_BUF_CAP)
   if ptr_is_null(buf) {
-    let msg = cstr_to_str(err_buf)
     ptr_free(len_out)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(ioerr::record_take(err_buf))
   }
   let n = ptr_read_i32(len_out, 0L)
   let out = bytes_from_ptr(buf, n)
   ptr_free(buf)
   ptr_free(len_out)
-  ptr_free(err_buf)
+  ioerr::record_free(err_buf)
   Ok(out)
 }
 
@@ -224,14 +309,14 @@ pub fn isatty(w : World, fd : Int) -> Bool {
 /// `exit_code_for_signal`. A POSIX signal inherited as ignored (`nohup`) stays
 /// ignored. For Close / Logoff / Shutdown Windows still ends the
 /// process after its own deadline (about 5 s for Close).
-pub fn install_terminate_handler(w : World) -> Result[Unit, String] {
+pub fn install_terminate_handler(w : World) -> Result[Unit, ioerr::IoError] {
   let _ = w
   install_terminate_impl()
 }
 
-fn install_terminate_impl() -> Result[Unit, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  unit_result(c_os_install_terminate(err_buf, ERR_BUF_CAP), err_buf)
+fn install_terminate_impl() -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unit_io(c_os_install_terminate(err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// The first termination signal received since `install_terminate_handler`
@@ -289,83 +374,50 @@ fn stream_id(s : Stream) -> Int {
   }
 }
 
-/// Why a standard-stream write failed.
-#derive(Eq)
-pub enum StreamErrorKind {
-  /// The reading end is gone (POSIX `EPIPE`, Windows `ERROR_NO_DATA` /
-  /// `ERROR_BROKEN_PIPE`): e.g. the program's output was piped into `head`,
-  /// which has exited. A CLI usually stops quietly with status 0.
-  BrokenPipe
-  /// Any other failure (disk full, I/O error, ...).
-  Other
+fn stream_write_ptr(stream : Int, p : Ptr, len : Int) -> Result[Unit, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  unit_io(c_os_stream_write(stream, p, len.to_int64(), err_buf, ERR_BUF_CAP), err_buf)
 }
 
-/// A failed `stdout_write*` / `stderr_write*` / `bw_*` call: `kind` to act
-/// on, `message` the OS error text (`"write stdout failed: Broken pipe"`).
-/// Converts to `String` with `#into`, so `?` works inside functions that
-/// return `Result[_, String]`.
-pub struct StreamError {
-  pub kind : StreamErrorKind
-  pub message : String
-}
-
-/// The error message, for `Result[_, String]` callers (`#into`).
-#into
-pub fn StreamError::to_string(self : StreamError) -> String {
-  self.message
-}
-
-fn stream_write_ptr(stream : Int, p : Ptr, len : Int) -> Result[Unit, StreamError] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  let rc = c_os_stream_write(stream, p, len.to_int64(), err_buf, ERR_BUF_CAP)
-  if rc == 0 {
-    ptr_free(err_buf)
-    return Ok(())
-  }
-  let msg = cstr_to_str(err_buf)
-  ptr_free(err_buf)
-  let kind = if rc == -2 { StreamErrorKind::BrokenPipe } else { StreamErrorKind::Other }
-  Err(StreamError::{ kind: kind, message: msg })
-}
-
-fn stream_write_bytes_impl(stream : Int, data : Bytes) -> Result[Unit, StreamError] {
+fn stream_write_bytes_impl(stream : Int, data : Bytes) -> Result[Unit, ioerr::IoError] {
   stream_write_ptr(stream, bytes_data_ptr(data), data.length())
 }
 
-fn stream_write_str_impl(stream : Int, s : String) -> Result[Unit, StreamError] {
+fn stream_write_str_impl(stream : Int, s : String) -> Result[Unit, ioerr::IoError] {
   stream_write_ptr(stream, str_data_ptr(s), s.length())
 }
 
 /// Writes all of `data` to standard output, byte for byte (NUL, `\r\n` and
 /// `0x1A` pass unchanged; no newline is added). The C stream behind the
 /// built-in `io_print*` is flushed first under its lock, so output from both
-/// stays in call order. A closed reader is `Err` with kind
-/// `StreamErrorKind::BrokenPipe` (POSIX `EPIPE`: the write blocks `SIGPIPE`
-/// for the calling thread and consumes the one it raised, so the process is
-/// not killed); a full disk or any other failure is kind `Other`; `message`
-/// carries the OS error text. Windows: to a console the UTF-8 is converted to
+/// stays in call order. A closed reader is `Err` of kind `BrokenPipe`
+/// (`ioerr::is_broken_pipe`; POSIX `EPIPE`: the write blocks `SIGPIPE` for the
+/// calling thread and consumes the one it raised, so the process is not
+/// killed; Windows `ERROR_NO_DATA` / `ERROR_BROKEN_PIPE`): a CLI whose output
+/// went into `head` usually stops quietly with status 0. Other failures carry
+/// their OS kind (`StorageFull`, ...) and text. Windows: to a console the UTF-8 is converted to
 /// UTF-16 and written with `WriteConsoleW` (an incomplete UTF-8 sequence at the
 /// end is kept and completed by the next write to the same stream; invalid
 /// bytes show as U+FFFD); to a file or pipe the raw bytes are written.
-pub fn stdout_write(w : World, data : Bytes) -> Result[Unit, StreamError] {
+pub fn stdout_write(w : World, data : Bytes) -> Result[Unit, ioerr::IoError] {
   let _ = w
   stream_write_bytes_impl(1, data)
 }
 
 /// `stdout_write` for the UTF-8 bytes of `s`.
-pub fn stdout_write_str(w : World, s : String) -> Result[Unit, StreamError] {
+pub fn stdout_write_str(w : World, s : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
   stream_write_str_impl(1, s)
 }
 
 /// `stdout_write` for standard error.
-pub fn stderr_write(w : World, data : Bytes) -> Result[Unit, StreamError] {
+pub fn stderr_write(w : World, data : Bytes) -> Result[Unit, ioerr::IoError] {
   let _ = w
   stream_write_bytes_impl(2, data)
 }
 
 /// `stdout_write_str` for standard error.
-pub fn stderr_write_str(w : World, s : String) -> Result[Unit, StreamError] {
+pub fn stderr_write_str(w : World, s : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
   stream_write_str_impl(2, s)
 }
@@ -380,28 +432,27 @@ let STDIN_READ_LIMIT : Int = 1048576
 /// OS read and returns what it got without waiting to fill `max`. Raw bytes
 /// (Windows switches `stdin` to binary mode, as `stdin_read_all_bytes` does; a
 /// console delivers its code page's bytes, as with `io_read_line`).
-/// `Err` when `max <= 0` or the read fails.
-pub fn stdin_read(w : World, max : Int) -> Result[Option[Bytes], String] {
+/// `InvalidInput` when `max <= 0`; a failed read carries its OS kind (Windows:
+/// a console read aborted by Ctrl+C / Ctrl+Break is `Interrupted`).
+pub fn stdin_read(w : World, max : Int) -> Result[Option[Bytes], ioerr::IoError] {
   let _ = w
   stdin_read_impl(max)
 }
 
-fn stdin_read_impl(max : Int) -> Result[Option[Bytes], String] {
+fn stdin_read_impl(max : Int) -> Result[Option[Bytes], ioerr::IoError] {
   if max <= 0 {
-    return Err("stdin_read: max must be > 0")
+    return Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "stdin_read: max must be > 0"))
   }
   // One call never returns more than 1 MiB, so a huge `max` is not a huge allocation.
   let want = if max > STDIN_READ_LIMIT { STDIN_READ_LIMIT } else { max }
   let buf = ptr_alloc(want.to_int64())
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = ioerr::record_new()
   let n = c_os_stdin_read(buf, want, err_buf, ERR_BUF_CAP)
   if n < 0 {
-    let msg = cstr_to_str(err_buf)
     ptr_free(buf)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(ioerr::record_take(err_buf))
   }
-  ptr_free(err_buf)
+  ioerr::record_free(err_buf)
   if n == 0 {
     ptr_free(buf)
     return Ok(None)
@@ -446,12 +497,12 @@ pub fn bw_buffered(bw : BufWriter) -> Int {
 
 /// Writes the buffered bytes to the stream. On `Err` they are discarded (a
 /// retry would duplicate whatever part of them the OS already took).
-pub fn bw_flush(w : World, bw : BufWriter) -> Result[Unit, StreamError] {
+pub fn bw_flush(w : World, bw : BufWriter) -> Result[Unit, ioerr::IoError] {
   let _ = w
   bw_flush_impl(bw)
 }
 
-fn bw_flush_impl(bw : BufWriter) -> Result[Unit, StreamError] {
+fn bw_flush_impl(bw : BufWriter) -> Result[Unit, ioerr::IoError] {
   if bw.len == 0 {
     return Ok(())
   }
@@ -462,12 +513,12 @@ fn bw_flush_impl(bw : BufWriter) -> Result[Unit, StreamError] {
 
 /// Appends `data`; flushes first when it does not fit. A write at least as
 /// large as the capacity goes straight to the stream after that flush.
-pub fn bw_write(w : World, bw : BufWriter, data : Bytes) -> Result[Unit, StreamError] {
+pub fn bw_write(w : World, bw : BufWriter, data : Bytes) -> Result[Unit, ioerr::IoError] {
   let _ = w
   bw_write_impl(bw, data)
 }
 
-fn bw_write_impl(bw : BufWriter, data : Bytes) -> Result[Unit, StreamError] {
+fn bw_write_impl(bw : BufWriter, data : Bytes) -> Result[Unit, ioerr::IoError] {
   let n = data.length()
   if n > bw.buf.length() - bw.len {
     match bw_flush_impl(bw) {
@@ -484,12 +535,12 @@ fn bw_write_impl(bw : BufWriter, data : Bytes) -> Result[Unit, StreamError] {
 }
 
 /// `bw_write` for the UTF-8 bytes of `s`.
-pub fn bw_write_str(w : World, bw : BufWriter, s : String) -> Result[Unit, StreamError] {
+pub fn bw_write_str(w : World, bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
   bw_write_str_impl(bw, s)
 }
 
-fn bw_write_str_impl(bw : BufWriter, s : String) -> Result[Unit, StreamError] {
+fn bw_write_str_impl(bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
   let n = s.length()
   if n > bw.buf.length() - bw.len {
     match bw_flush_impl(bw) {
@@ -506,12 +557,12 @@ fn bw_write_str_impl(bw : BufWriter, s : String) -> Result[Unit, StreamError] {
 }
 
 /// `bw_write_str` of `s` followed by `\n` (never `\r\n`).
-pub fn bw_writeln(w : World, bw : BufWriter, s : String) -> Result[Unit, StreamError] {
+pub fn bw_writeln(w : World, bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
   let _ = w
   bw_writeln_impl(bw, s)
 }
 
-fn bw_writeln_impl(bw : BufWriter, s : String) -> Result[Unit, StreamError] {
+fn bw_writeln_impl(bw : BufWriter, s : String) -> Result[Unit, ioerr::IoError] {
   match bw_write_str_impl(bw, s) {
     Ok(_) => ()
     Err(e) => return Err(e)
@@ -569,10 +620,10 @@ fn env_nonempty(env : Map[String, String], key : String) -> Option[String] {
   }
 }
 
-fn require_env(env : Map[String, String], key : String, shown : String) -> Result[String, String] {
+fn require_env(env : Map[String, String], key : String, shown : String) -> Result[String, ioerr::IoError] {
   match env_nonempty(env, key) {
     Some(v) => Ok(v)
-    None => Err(shown + " is not defined")
+    None => Err(ioerr::new(ioerr::ErrorKind::NotFound, shown + " is not defined"))
   }
 }
 
@@ -587,7 +638,7 @@ fn join_home(home : String, sub : String) -> String {
 }
 
 /// `kind`: 0 home, 1 config, 2 cache, 3 data. `os`: an `os_name()` value.
-fn known_dir_impl(kind : Int, os : String, env : Map[String, String]) -> Result[String, String] {
+fn known_dir_impl(kind : Int, os : String, env : Map[String, String]) -> Result[String, ioerr::IoError] {
   if os == "windows" {
     return if kind == 0 {
       require_env(env, "USERPROFILE", "%USERPROFILE%")
@@ -620,34 +671,35 @@ fn known_dir_impl(kind : Int, os : String, env : Map[String, String]) -> Result[
     if v.starts_with("/") {
       Ok(v)
     } else {
-      Err("path in $" + xdg + " is relative")
+      Err(ioerr::new(ioerr::ErrorKind::InvalidInput, "path in $" + xdg + " is relative"))
     }
     None =>
     match home {
       Ok(h) => Ok(join_home(h, fallback))
-      Err(_) => Err("neither $" + xdg + " nor $HOME are defined")
+      Err(_) => Err(ioerr::new(ioerr::ErrorKind::NotFound, "neither $" + xdg + " nor $HOME are defined"))
     }
   }
 }
 
 /// The current user's home directory: `$HOME` (Windows `%USERPROFILE%`).
-/// `Err` when the variable is unset or empty; nothing is guessed.
-pub fn home_dir(w : World) -> Result[String, String] {
+/// `NotFound` when the variable is unset or empty; nothing is guessed.
+pub fn home_dir(w : World) -> Result[String, ioerr::IoError] {
   known_dir_impl(0, os_name(), dir_env(w))
 }
 
 /// The per-user configuration directory (Go `os.UserConfigDir`): Linux /
 /// Android `$XDG_CONFIG_HOME` (must be absolute) else `$HOME/.config`; macOS /
 /// iOS `$HOME/Library/Application Support`; Windows `%AppData%`. Read from the
-/// environment only: `Err` when the needed variables are unset or empty.
-pub fn config_dir(w : World) -> Result[String, String] {
+/// environment only: `NotFound` when the needed variables are unset or empty,
+/// `InvalidInput` when an `XDG_*` value is a relative path.
+pub fn config_dir(w : World) -> Result[String, ioerr::IoError] {
   known_dir_impl(1, os_name(), dir_env(w))
 }
 
 /// The per-user cache directory (Go `os.UserCacheDir`): Linux / Android
 /// `$XDG_CACHE_HOME` (must be absolute) else `$HOME/.cache`; macOS / iOS
 /// `$HOME/Library/Caches`; Windows `%LocalAppData%`. `Err` as for `config_dir`.
-pub fn cache_dir(w : World) -> Result[String, String] {
+pub fn cache_dir(w : World) -> Result[String, ioerr::IoError] {
   known_dir_impl(2, os_name(), dir_env(w))
 }
 
@@ -655,7 +707,7 @@ pub fn cache_dir(w : World) -> Result[String, String] {
 /// Linux / Android `$XDG_DATA_HOME` (must be absolute) else
 /// `$HOME/.local/share`; macOS / iOS `$HOME/Library/Application Support`;
 /// Windows `%AppData%`. `Err` as for `config_dir`.
-pub fn data_dir(w : World) -> Result[String, String] {
+pub fn data_dir(w : World) -> Result[String, ioerr::IoError] {
   known_dir_impl(3, os_name(), dir_env(w))
 }
 
@@ -700,26 +752,26 @@ pub fn arch() -> String {
 /// release (`uname -r`, e.g. `"6.8.0-45-generic"`; no distribution version),
 /// Windows `"<major>.<minor>.<build>"` from `RtlGetVersion` (e.g.
 /// `"10.0.26100"`; not subject to manifest version lies).
-pub fn os_version(w : World) -> Result[String, String] {
+pub fn os_version(w : World) -> Result[String, ioerr::IoError] {
   let _ = w
   os_version_impl()
 }
 
-fn os_version_impl() -> Result[String, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  take_owned_cstr(c_os_version(err_buf, ERR_BUF_CAP), err_buf)
+fn os_version_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  take_owned_io(c_os_version(err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// The machine's host name: POSIX `gethostname`, Windows
 /// `GetComputerNameExW(ComputerNameDnsHostname)` (as UTF-8).
-pub fn hostname(w : World) -> Result[String, String] {
+pub fn hostname(w : World) -> Result[String, ioerr::IoError] {
   let _ = w
   hostname_impl()
 }
 
-fn hostname_impl() -> Result[String, String] {
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-  take_owned_cstr(c_os_hostname(err_buf, ERR_BUF_CAP), err_buf)
+fn hostname_impl() -> Result[String, ioerr::IoError] {
+  let err_buf = ioerr::record_new()
+  take_owned_io(c_os_hostname(err_buf, ERR_BUF_CAP), err_buf)
 }
 
 /// CPUs this process may run on (at least 1): Linux / Android the
@@ -736,25 +788,23 @@ pub fn cpu_count(w : World) -> Int {
 /// UTC+8): POSIX `tzset` + `localtime_r` `tm_gmtoff` (honours `TZ`, re-read
 /// on every call), Windows `GetDynamicTimeZoneInformation` +
 /// `SystemTimeToTzSpecificLocalTimeEx` (the system time zone; `TZ` is
-/// ignored). `Err` when the time is out of the platform's range.
-pub fn utc_offset(w : World, unix_secs : Int64) -> Result[Int, String] {
+/// ignored). `InvalidInput` when the time is out of the platform's range.
+pub fn utc_offset(w : World, unix_secs : Int64) -> Result[Int, ioerr::IoError] {
   let _ = w
   utc_offset_impl(unix_secs)
 }
 
-fn utc_offset_impl(unix_secs : Int64) -> Result[Int, String] {
+fn utc_offset_impl(unix_secs : Int64) -> Result[Int, ioerr::IoError] {
   let off = ptr_alloc(4L)
-  let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
+  let err_buf = ioerr::record_new()
   let rc = c_os_utc_offset(unix_secs, off, err_buf, ERR_BUF_CAP)
   if rc != 0 {
-    let msg = cstr_to_str(err_buf)
     ptr_free(off)
-    ptr_free(err_buf)
-    return Err(msg)
+    return Err(ioerr::record_take(err_buf))
   }
   let v = ptr_read_i32(off, 0L)
   ptr_free(off)
-  ptr_free(err_buf)
+  ioerr::record_free(err_buf)
   Ok(v)
 }
 
@@ -790,18 +840,18 @@ fn sig_or_linux(which : Int, linux : Int) -> Int {
 /// inherited as ignored is caught too). Windows: `SIGINT` (console Ctrl+C /
 /// Ctrl+Break) and `SIGTERM` (console Close / Logoff / Shutdown; Windows still
 /// ends the process after its own deadline, about 5 s for Close); any other
-/// signal is `Err`. On `Err` the signals before the failing one stay
+/// signal is `Unsupported` (any number this API does not take). On `Err` the signals before the failing one stay
 /// subscribed. The handler only records and wakes (async-signal-safe).
-pub fn signal_notify(w : World, sigs : Array[Int]) -> Result[Unit, String] {
+pub fn signal_notify(w : World, sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
   let _ = w
   signal_notify_impl(sigs)
 }
 
-fn signal_notify_impl(sigs : Array[Int]) -> Result[Unit, String] {
+fn signal_notify_impl(sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
   let mut i = 0
   while i < sigs.length() {
-    let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-    match unit_result(c_os_signal_notify(sigs[i], err_buf, ERR_BUF_CAP), err_buf) {
+    let err_buf = ioerr::record_new()
+    match unit_io(c_os_signal_notify(sigs[i], err_buf, ERR_BUF_CAP), err_buf) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }
@@ -815,16 +865,16 @@ fn signal_notify_impl(sigs : Array[Int]) -> Result[Unit, String] {
 /// disposition comes back — unless `install_terminate_handler` also catches
 /// it, in which case it keeps doing so. Resetting a signal that was never
 /// subscribed is `Ok`; an unsupported one is `Err` as for `signal_notify`.
-pub fn signal_reset(w : World, sigs : Array[Int]) -> Result[Unit, String] {
+pub fn signal_reset(w : World, sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
   let _ = w
   signal_reset_impl(sigs)
 }
 
-fn signal_reset_impl(sigs : Array[Int]) -> Result[Unit, String] {
+fn signal_reset_impl(sigs : Array[Int]) -> Result[Unit, ioerr::IoError] {
   let mut i = 0
   while i < sigs.length() {
-    let err_buf = ptr_alloc(ERR_BUF_CAP.to_int64())
-    match unit_result(c_os_signal_reset(sigs[i], err_buf, ERR_BUF_CAP), err_buf) {
+    let err_buf = ioerr::record_new()
+    match unit_io(c_os_signal_reset(sigs[i], err_buf, ERR_BUF_CAP), err_buf) {
       Ok(_) => ()
       Err(e) => return Err(e)
     }

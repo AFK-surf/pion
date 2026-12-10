@@ -62,7 +62,7 @@ case "$(uname -s)" in
         exit 1
         ;;
     esac
-    # `yes | head -1`: the writer sees StreamErrorKind::BrokenPipe and exits 0.
+    # `yes | head -1`: the writer sees an IoError of kind BrokenPipe and exits 0.
     YES_OUT=$( { "$APP" yes; echo "$?" > "$TMP_DIR/yes.rc"; } | head -n 1)
     if [ "$YES_OUT" != "y" ] || [ "$(cat "$TMP_DIR/yes.rc")" != "0" ]; then
       echo "FAIL: std/os yes | head -1: out='$YES_OUT' rc=$(cat "$TMP_DIR/yes.rc" 2>/dev/null)" >&2
@@ -71,10 +71,23 @@ case "$(uname -s)" in
     ;;
 esac
 
-# `?` on a StreamError in a Result[_, String] function (#into to String).
+# A full disk: stdout on /dev/full (Linux only) fails every write with ENOSPC,
+# which is StorageFull, for a direct write and for a BufWriter flush.
+if [ "$(uname -s)" = Linux ] && [ -c /dev/full ]; then
+  "$APP" full "$TMP_DIR/full.txt" > /dev/full
+  FULL_RES=$(cat "$TMP_DIR/full.txt" 2>/dev/null || true)
+  if [ "$FULL_RES" != "write=storage_full:28;flush=storage_full:28" ]; then
+    echo "FAIL: std/os stdout on /dev/full: '$FULL_RES'" >&2
+    exit 1
+  fi
+else
+  echo "SKIP: std/os e2e stdout on /dev/full (Linux only; StorageFull from ENOSPC covered by the mapping table elsewhere)"
+fi
+
+# `?` on an IoError in a Result[_, String] function (#into to String).
 INTO_OUT=$("$APP" into | tr -d '\r')
 if [ "$INTO_OUT" != "$(printf 'into-ok\nbw-into-ok')" ]; then
-  echo "FAIL: std/os StreamError #into: '$INTO_OUT'" >&2
+  echo "FAIL: std/os IoError #into: '$INTO_OUT'" >&2
   exit 1
 fi
 
