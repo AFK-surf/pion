@@ -253,6 +253,186 @@ fn run_adv_s3w1() -> Int {
   a + b + c + found.length() + hits.length()
 }
 
+// Callee summaries are element-type aware: a guarded helper that only
+// mutates `Array[String]` / `Array[Int]` keeps the outer `Array[EtDef]`
+// borrow (positive), while helpers mutating `Array[EtDef]` directly, via a
+// struct field, a top-level global or a nested call, the outer
+// `Array[Array[EtDef]]` / `Array[Option[EtDef]]`, or the anchor's owner
+// array keep RC (concat reads the borrowed `String` through the runtime).
+struct EtDef {
+  name : String
+  takes : Bool
+}
+
+struct EtReg {
+  defs : Array[EtDef]
+}
+
+let ET_G : Array[EtDef] = []
+
+fn et_mk(k : Int) -> EtDef {
+  EtDef::{ name: "opt_" + k.to_string(), takes: k % 3 == 0 }
+}
+
+fn et_defs(n : Int) -> Array[EtDef] {
+  let xs : Array[EtDef] = []
+  let mut k = 0
+  while k < n {
+    xs.push(et_mk(k))
+    k = k + 1
+  }
+  xs
+}
+
+fn et_note(log : Array[String], s : String) -> Unit {
+  let mut j = 0
+  while j < s.length() {
+    if s.code_unit_at(j) == 0 { log.push("nul") }
+    j = j + 1
+  }
+  if log.length() < 4 { log.push(s) }
+  if log.length() > 1000 { log.clear() }
+}
+
+fn et_bump(counts : Array[Int], i : Int) -> Unit {
+  let mut j = 0
+  while j < 3 {
+    if counts.length() == 0 { counts.push(0) }
+    j = j + 1
+  }
+  counts[i % counts.length()] = counts[i % counts.length()] + 1
+}
+
+fn et_kill(xs : Array[EtDef], i : Int) -> Unit {
+  let mut j = 0
+  while j < 2 {
+    if j == 1 { xs[i] = et_mk(900 + i) }
+    j = j + 1
+  }
+}
+
+fn et_kill_field(r : EtReg, i : Int) -> Unit {
+  et_kill(r.defs, i)
+  if r.defs.length() > 1000 { r.defs.clear() }
+}
+
+fn et_kill_global(i : Int) -> Unit {
+  let mut j = 0
+  while j < 2 {
+    if j == 1 { ET_G[i] = et_mk(700 + i) }
+    j = j + 1
+  }
+}
+
+fn et_kill_deep(log : Array[String], r : EtReg, i : Int) -> Unit {
+  et_note(log, "deep")
+  et_kill_field(r, i)
+}
+
+fn et_kill_outer(xss : Array[Array[EtDef]], i : Int) -> Unit {
+  let mut j = 0
+  while j < 2 {
+    if j == 1 { xss[i] = [] }
+    j = j + 1
+  }
+}
+
+fn et_kill_opt(opts : Array[Option[EtDef]], i : Int) -> Unit {
+  let mut j = 0
+  while j < 2 {
+    if j == 1 { opts[i] = None }
+    j = j + 1
+  }
+}
+
+fn et_kill_regs(regs : Array[EtReg]) -> Unit {
+  let mut j = 0
+  while j < 2 {
+    if j == 1 { regs[0] = EtReg::{ defs: [] } }
+    j = j + 1
+  }
+}
+
+fn et_scan(defs : Array[EtDef], mode : Int, log : Array[String], counts : Array[Int], r : EtReg) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < defs.length() {
+    let d = defs[i]
+    if d.takes {
+      if mode == 0 {
+        et_note(log, d.name)
+      } else if mode == 1 {
+        et_bump(counts, i)
+      } else if mode == 2 {
+        et_kill(defs, i)
+      } else if mode == 3 {
+        et_kill_field(r, i)
+      } else if mode == 4 {
+        et_kill_global(i)
+      } else {
+        et_kill_deep(log, r, i)
+      }
+    }
+    sum = sum + ("<" + d.name + ">").length()
+    i = i + 1
+  }
+  sum
+}
+
+fn et_pos(defs : Array[EtDef], log : Array[String], counts : Array[Int]) -> Int {
+  let mut sum = 0
+  let mut i = 0
+  while i < defs.length() {
+    let d = defs[i]
+    if d.takes {
+      et_note(log, d.name)
+      et_bump(counts, i)
+    }
+    sum = sum + ("<" + d.name + ">").length()
+    i = i + 1
+  }
+  sum
+}
+
+fn run_elem_ty() -> Int {
+  let log : Array[String] = []
+  let counts = [0, 0, 0]
+  let mut sum = et_pos(et_defs(9), log, counts)
+  let mut mode = 0
+  while mode < 6 {
+    let defs = et_defs(9)
+    if mode == 4 { for d in defs { ET_G.push(d) } }
+    sum = sum + et_scan(if mode == 4 { ET_G } else { defs }, mode, log, counts, EtReg::{ defs: defs })
+    mode = mode + 1
+  }
+  let xss : Array[Array[EtDef]] = [et_defs(3), et_defs(4)]
+  let mut i = 0
+  while i < xss.length() {
+    let inner = xss[i]
+    et_kill_outer(xss, i)
+    sum = sum + inner.copy().length()
+    i = i + 1
+  }
+  let opts : Array[Option[EtDef]] = [Some(et_mk(1)), Some(et_mk(2))]
+  i = 0
+  while i < opts.length() {
+    let o = opts[i]
+    et_kill_opt(opts, i)
+    sum = sum + match o { Some(d) => ("<" + d.name + ">").length(); None => 0 }
+    i = i + 1
+  }
+  let regs = [EtReg::{ defs: et_defs(5) }]
+  let r0 = regs[0]
+  i = 0
+  while i < r0.defs.length() {
+    let d = r0.defs[i]
+    et_kill_regs(regs)
+    sum = sum + ("<" + d.name + ">").length()
+    i = i + 1
+  }
+  sum * 100 + log.length() * 10 + counts[0]
+}
+
 pub fn main(world : World) -> Int {
   let items : Array[Item] = [
     Item::{ x: 5, tag: "a" },
@@ -271,6 +451,7 @@ pub fn main(world : World) -> Int {
   let r6 = run_adv_custom_eq()
   let r7 = run_adv_into()
   let r8 = run_adv_s3w1()
+  let r9 = run_elem_ty()
   io_println(
     world,
     "arr_borrow_ok r1=" + r1.to_string() +
@@ -280,13 +461,14 @@ pub fn main(world : World) -> Int {
       " r5=" + r5.to_string() +
       " r6=" + r6.to_string() +
       " r7=" + r7.to_string() +
-      " r8=" + r8.to_string(),
+      " r8=" + r8.to_string() +
+      " r9=" + r9.to_string(),
   )
   0
 }
 EOF
 
-EXPECTED="arr_borrow_ok r1=12 r2=15 r3=8 r4=10 r5=8 r6=11 r7=14 r8=40"
+EXPECTED="arr_borrow_ok r1=12 r2=15 r3=8 r4=10 r5=8 r6=11 r7=14 r8=40 r9=49746"
 
 DEV_OUT="$(PION_CACHE_DIR="$CAS_DIR/dev" "$PIONC" run "$TMP_DIR/arr_borrow_e2e.pion")"
 echo "p_arr_borrow_unit_cas dev -> $DEV_OUT"
