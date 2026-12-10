@@ -1992,8 +1992,8 @@ def publisher_run_tests(tmp, mock):
     # P9d. The hand-off rule: the artifact upload and the rest of the job must fit in 180 s by
     # measured bounds. Exact boundaries per platform, and the constants the docs quote.
     ct = load_module(PUBLISHER, "ci_toolchain_budget")
-    want_budget = {"darwin-arm64": (142, 147, 8), "linux-x86_64": (144, 150, 5), "linux-arm64": (144, 147, 8),
-                   "windows-x86_64": (135, 146, 9), "windows-arm64": (116, 142, 13)}
+    want_budget = {"darwin-arm64": (152, 157, 8), "linux-x86_64": (154, 160, 5), "linux-arm64": (154, 157, 8),
+                   "windows-x86_64": (145, 156, 9), "windows-arm64": (126, 152, 13)}
     for plat, (sb, hb, post) in want_budget.items():
         check(f"tc.budget.{plat}", (ct.start_by(plat), ct.handoff_by(plat), ct.POST_ALLOWANCE[plat]) == (sb, hb, post)
               and ct.handoff_ok(hb, plat) and not ct.handoff_ok(hb + 1, plat)
@@ -2011,9 +2011,52 @@ def publisher_run_tests(tmp, mock):
         gpath = os.path.join(tempfile.mkdtemp(dir=tmp, prefix=f"handoff-{label}-"), "github_output")
         _, _, st, _, _ = stage_dir(tmp, head, ("Linux", "X64"), good, extra_env={"JOB_START_EPOCH": str(int(time.time()) - epoch_ago), "GITHUB_OUTPUT": gpath},
                                    extra_args=["--start-by", "999", "--deadline-s", "999"])
-        gout = [ln for ln in open(gpath).read().splitlines() if ln.startswith("handoff=")] if os.path.exists(gpath) else []
+        lines = open(gpath).read().splitlines() if os.path.exists(gpath) else []
+        gout = [ln for ln in lines if ln.startswith("handoff=")]
+        reason = [ln for ln in lines if ln.startswith("reason=")]
+        want_reason = "reason=handed off: staged " if label == "in_time" else "reason=not handed off: staged "
         check(f"tc.stage.handoff_{label}", st.returncode == 0 and gout == [want_out]
-              and (("::notice title=toolchain not handed off::linux-x86_64" in st.stdout) == (label == "too_late")), (gout, st.stdout[-400:], st.stderr[-300:]))
+              and len(reason) == 1 and reason[0].startswith(want_reason)
+              and (("::notice title=toolchain not handed off::linux-x86_64" in st.stdout) == (label == "too_late")), (lines, st.stdout[-400:], st.stderr[-300:]))
+    # A stage that reaches its step past the start gate says so in its `reason` output (rc 1: the
+    # step is continue-on-error), and toolchain-publish's summary quotes it.
+    gpath = os.path.join(tempfile.mkdtemp(dir=tmp, prefix="handoff-late-"), "github_output")
+    _, _, st, _, _ = stage_dir(tmp, head, ("Linux", "X64"), good, extra_env={"JOB_START_EPOCH": str(int(time.time()) - 200), "GITHUB_OUTPUT": gpath},
+                               extra_args=["--start-by", "100"])
+    lines = open(gpath).read().splitlines() if os.path.exists(gpath) else []
+    check("tc.stage.late_reason", st.returncode == 1 and len(lines) == 1
+          and re.fullmatch(r"reason=not started: 2\d\ds into the job, start gate 100s", lines[0]) is not None, (lines, st.stdout[-300:]))
+
+    # P9e. The job summary of toolchain-publish: every platform, handed off or not, published or
+    # why not, and a warning for each platform without a package.
+    sumdir = tempfile.mkdtemp(dir=tmp, prefix="summary-")
+    env = {"GITHUB_STEP_SUMMARY": os.path.join(sumdir, "summary.md"),
+           ct.artifact_env("linux-x86_64"): "11", ct.artifact_env("darwin-arm64"): "12",
+           ct.STAGE_ENV + "LINUX_X86_64": "handed off: staged 111s into the job",
+           ct.STAGE_ENV + "DARWIN_ARM64": "handed off: staged 58s into the job",
+           # packaged and handed to its upload, which failed: no artifact ID came back
+           ct.STAGE_ENV + "LINUX_ARM64": "handed off: staged 49s into the job",
+           ct.STAGE_ENV + "WINDOWS_ARM64": "not started: 119s into the job, start gate 116s",
+           ct.STAGE_ENV + "WINDOWS_X86_64": "failure"}
+    rev = "ab" * 20
+    said = []
+    ct.report_platforms(rev, {"linux-x86_64": "published", "darwin-arm64": "failed: bad | digest\nx",
+                              "linux-arm64": "not handed off", "windows-arm64": "not handed off",
+                              "windows-x86_64": "not handed off"}, env, said.append)
+    summ = open(env["GITHUB_STEP_SUMMARY"]).read()
+    want_rows = ["| linux-x86_64 | yes | yes | yes |  |",
+                 "| darwin-arm64 | yes | yes | no | failed: bad digest x |",
+                 "| linux-arm64 | yes | no | no | packaged and handed to its artifact upload, which returned no artifact ID (that upload step failed) |",
+                 "| windows-arm64 | no | no | no | not started: 119s into the job, start gate 116s |",
+                 "| windows-x86_64 | no | no | no | stage failed (an error or its watchdog: see the bootstrap job's log) |"]
+    warned = [ln for ln in said if ln.startswith("::warning title=toolchain not published by this run::")]
+    check("tc.publish.summary_table", all(r in summ for r in want_rows) and f"### Prebuilt toolchains of {rev}, this run" in summ
+          and len(warned) == 4 and not any("linux-x86_64" in w for w in warned), (summ, warned))
+    # A platform whose job never reached its stage step (empty output).
+    said = []
+    ct.report_platforms(rev, {}, {}, said.append)
+    check("tc.publish.summary_no_stage", any("| linux-arm64 | no | no | no | no stage (the bootstrap job did not reach its stage step) |" in x for x in said), said)
+
     # The entry size cap of the ZIP reader holds even if a reader yields more than declared.
     rz = "cd" * 20
     zdir = tempfile.mkdtemp(dir=tmp, prefix="zcap-")
