@@ -1070,6 +1070,34 @@ int32_t pion_fs_std_rename_exchange(const char *a, int32_t alen, const char *b, 
     return -1;
 }
 
+/* Renames `from` to `to` only if nothing is at `to` (a file, a directory,
+ * empty or not, or a link, dangling included): Linux
+ * `renameat2(RENAME_NOREPLACE)`, macOS / iOS `renamex_np(RENAME_EXCL)`.
+ * The kernel checks and renames in one step; there is no fallback that
+ * checks first. 0 ok, -2 not supported by this kernel / filesystem, -1 other
+ * error (`EEXIST`: AlreadyExists). */
+int32_t pion_fs_std_rename_noreplace(const char *from, int32_t flen, const char *to, int32_t tlen,
+                                     char *err_buf, int32_t err_cap) {
+    if (!check_path(from, flen, err_buf, err_cap) || !check_path(to, tlen, err_buf, err_cap)) return -1;
+    int rc;
+#if defined(__APPLE__)
+    rc = renamex_np(from, to, RENAME_EXCL);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    rc = (int)syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 1u /* RENAME_NOREPLACE */);
+#else
+    errno = ENOSYS;
+    rc = -1;
+#endif
+    if (rc == 0) return 0;
+    int e = errno;
+    if (e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL) {
+        set_errno_err_kind(err_buf, err_cap, PION_IOERR_UNSUPPORTED, "unsupported: rename_noreplace", e);
+        return -2;
+    }
+    set_errno_err(err_buf, err_cap, "rename failed", e);
+    return -1;
+}
+
 /* `symlink(target, link)`; the target is stored verbatim. */
 int32_t pion_fs_std_symlink(const char *target, int32_t tlen, const char *link, int32_t llen,
                             char *err_buf, int32_t err_cap) {

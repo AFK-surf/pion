@@ -67,6 +67,14 @@ win_asm_link() {
 TMP_DIR="$(mktemp -d)"
 . "$ROOT_DIR/scripts/bg-lib.sh"
 . "$ROOT_DIR/scripts/bg-tasks.sh"
+# The std package lists of [5/5] (scripts/std-pkgs.sh), worked out once here,
+# before any background step loads the CPUs: under that load the script's
+# MSYS2 process starts cost about 13 s of the critical path (two calls).
+if [ "$MODE" != "bootstrap" ]; then
+  STD_E2E_REST=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-windows-rest)
+  STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
+  seg_mark "std package lists"
+fi
 DEADLINE_PID=""
 cleanup() {
   _ec=$?
@@ -540,7 +548,6 @@ bg_task os "std/os + std/proc + std/term e2e" \
 # Every other std/<pkg>/e2e/run_e2e.sh, one after another in one background
 # job (scripts/std-pkgs.sh e2e-windows-rest; std/fs today: rm -rf / cp -r /
 # find, read-only files, streaming hash, LockFileEx raced between processes).
-STD_E2E_REST=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" e2e-windows-rest)
 bg_task std_rest "std e2e ($(echo $STD_E2E_REST))" \
   sh -eu -c 'R="$1"; P="$2"; shift 2; for PKG in "$@"; do T0=$(date +%s); sh "$R/$PKG/e2e/run_e2e.sh" "$P"; echo "[SUB_TIME] $PKG e2e: $(( $(date +%s) - T0 ))s"; done' \
   sh "$ROOT_DIR" "$PIONC" $STD_E2E_REST
@@ -1023,7 +1030,6 @@ seg_mark "[5/5] start the background steps"
 # Every std/<pkg> except those scripts/std-pkgs.sh excludes on Windows (std/net;
 # std/proc and std/dial run in the background steps below; std/cmdtest and
 # std/fetch hold pure tests only, run on macOS and Linux).
-STD_UNIT=$(sh "$ROOT_DIR/scripts/std-pkgs.sh" unit-windows)
 # Stress knobs (std/proc's child_communicate loop among them): scripts/e2e-stress-env.sh.
 . "$ROOT_DIR/scripts/e2e-stress-env.sh"
 pion_e2e_stress_env

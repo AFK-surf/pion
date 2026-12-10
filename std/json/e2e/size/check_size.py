@@ -16,7 +16,11 @@ Probes: `legacy` (only `stringify` / `parse`, what an existing caller links),
 encode and decode). Budgets are the measured bytes plus about 3%; lower them
 when a change shrinks std/json.
 
-    python3 std/json/e2e/size/check_size.py <pionc> [--report]
+    python3 std/json/e2e/size/check_size.py <pionc> [--report] [--only <probe>[,<probe>...]]
+
+`--only` builds and checks the named probes alone (Windows: `enc`, the one
+whose `absent` list holds there too; `legacy` and `encdec` have no budget for
+PE and no `absent` list, so they would only be built).
 """
 import json
 import os
@@ -56,12 +60,24 @@ def main():
         sys.exit(2)
     pionc = sys.argv[1]
     report = "--report" in sys.argv
-    budget = json.load(open(os.path.join(HERE, "budget.json")))
+    budget = json.load(open(os.path.join(HERE, "budget.json"), encoding="utf-8"))
+    only = None
+    if "--only" in sys.argv:
+        i = sys.argv.index("--only") + 1
+        given = sys.argv[i] if i < len(sys.argv) and not sys.argv[i].startswith("--") else ""
+        only = [p for p in given.split(",") if p]
+    if only is not None:
+        unknown = [p for p in only if p not in budget["programs"]]
+        if unknown or not only:
+            print("FAIL --only: unknown probe(s) %s; known: %s" % (", ".join(unknown) or "(none given)", ", ".join(budget["programs"])))
+            sys.exit(2)
     fails = []
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ)
         env["PION_CACHE_DIR"] = os.path.join(tmp, "cas")
         for prog, spec in budget["programs"].items():
+            if only is not None and prog not in only:
+                continue
             m = measure(pionc, prog, tmp, env)
             if m is None:
                 print("NOTE: std/json size: %s: binary format not readable by diag native-size, skipped" % prog)

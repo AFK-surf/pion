@@ -26,6 +26,8 @@ extern "C" fn c_test_make_junction(target : Ptr, link : Ptr) -> Int = "pion_fs_t
 
 extern "C" fn c_test_umask() -> Int = "pion_fs_test_umask"
 
+extern "C" fn c_test_hard_link(path : Ptr, link_path : Ptr) -> Int = "pion_fs_test_hard_link"
+
 extern "C" fn c_test_path_ns(path : Ptr) -> Int = "pion_fs_test_path_ns"
 
 fn check(cond : Bool, what : String) -> Unit {
@@ -667,6 +669,177 @@ test "rename_exchange swaps two directories atomically (inodes kept)" {
   )
   check(must(read_dir_impl(a), "a intact").length() == 1, "a untouched")
   let _ = must_kind(rename_exchange_impl("", b), ioerr::ErrorKind::InvalidInput, "empty path")
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "rename_noreplace refuses every existing target and leaves both sides as they were" {
+  let root = tmp_root("norepl")
+  let src = join(root, "src ✓")
+  put_file(src, "SRC")
+  let f = join(root, "file")
+  put_file(f, "F")
+  let empty = join(root, "empty")
+  let _ = must(create_dir_impl(empty, MODE_DIR), "empty dir")
+  let full = join(root, "full")
+  let _ = must(create_dir_impl(full, MODE_DIR), "full dir")
+  put_file(join(full, "x"), "X")
+  let targets = [f, empty, full]
+  let dangling = join(root, "dangling")
+  if mklink(join(root, "nowhere"), dangling) {
+    targets.push(dangling)
+  }
+  for t in targets {
+    let _ = must_kind(rename_noreplace_impl(src, t), ioerr::ErrorKind::AlreadyExists, "onto " + t)
+    check(read_all(src) == "SRC", "the source stays: " + t)
+  }
+  check(read_all(f) == "F", "the file target is unchanged")
+  check(must(read_dir_impl(empty), "empty").length() == 0, "the empty directory is unchanged")
+  check(read_all(join(full, "x")) == "X" && must(read_dir_impl(full), "full").length() == 1, "the full directory is unchanged")
+  if targets.length() == 4 {
+    check(kind_name(must(stat_raw(dangling, false).1, "lstat dangling").kind) == "link", "the dangling link stays a link")
+    check(!exists(join(root, "nowhere")), "nothing was created at the link's target")
+  }
+  // A directory is refused the same way, and a free name takes the entry.
+  let _ = must_kind(rename_noreplace_impl(full, empty), ioerr::ErrorKind::AlreadyExists, "a directory onto a directory")
+  let _ = must_kind(rename_noreplace_impl(full, f), ioerr::ErrorKind::AlreadyExists, "a directory onto a file")
+  check(read_all(f) == "F" && read_all(join(full, "x")) == "X", "a directory onto a file: both unchanged")
+  // A directory into its own subtree fails (POSIX `EINVAL`: Unsupported;
+  // Windows: the system's code) and nothing moves.
+  let _ = must_err(rename_noreplace_impl(full, join(full, "sub")), "a directory into its own subtree")
+  check(must(read_dir_impl(full), "full after").length() == 1 && read_all(join(full, "x")) == "X", "own subtree: unchanged")
+  let dst = join(root, "dst")
+  must(rename_noreplace_impl(src, dst), "onto a free name")
+  check(!exists(src) && read_all(dst) == "SRC", "moved")
+  must(rename_noreplace_impl(full, join(root, "full2")), "a directory onto a free name")
+  check(read_all(join(join(root, "full2"), "x")) == "X", "the directory moved with its contents")
+  let _ = must_kind(rename_noreplace_impl(src, join(root, "again")), ioerr::ErrorKind::NotFound, "a missing source")
+  let _ = must_kind(rename_noreplace_impl(dst, join(join(root, "missing"), "x")), ioerr::ErrorKind::NotFound, "a missing target directory")
+  let _ = must_kind(rename_noreplace_impl("", dst), ioerr::ErrorKind::InvalidInput, "empty path")
+  check(read_all(dst) == "SRC", "still there after the failures")
+  // A target below a plain file fails (the kind is the system's: Windows
+  // reports it more coarsely than `rename`) and the source stays.
+  let _ = must_err(rename_noreplace_impl(dst, join(f, "child")), "below a file")
+  check(read_all(dst) == "SRC" && read_all(f) == "F", "below a file: both unchanged")
+  // A symlink as from: the link itself moves, its target stays where it is.
+  let ln = join(root, "ln")
+  if mklink(dst, ln) {
+    let ln2 = join(root, "ln2")
+    must(rename_noreplace_impl(ln, ln2), "a link onto a free name")
+    check(!exists(ln) && kind_name(must(stat_raw(ln2, false).1, "lstat ln2").kind) == "link", "the link moved")
+    check(read_all(dst) == "SRC" && read_all(ln2) == "SRC", "its target stays")
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+fn ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < b.length() {
+    let c = b[i].to_int()
+    sb.write_byte((if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+/// Names in `dir`, sorted, joined by `,`.
+fn names_in(dir : String) -> String {
+  let ns : Array[String] = []
+  for e in must(read_dir_impl(dir), "read_dir " + dir) {
+    ns.push(e.name)
+  }
+  ns.sort()
+  ns.join(",")
+}
+
+/// Names in `dir` other than `skip`, sorted, joined by `,`.
+fn names_in_but(dir : String, skip : String) -> String {
+  let ns : Array[String] = []
+  for e in must(read_dir_impl(dir), "read_dir " + dir) {
+    if e.name != skip {
+      ns.push(e.name)
+    }
+  }
+  ns.sort()
+  ns.join(",")
+}
+
+/// `to` names the entry `from` (named `from_name` in `dir`) names: what each
+/// platform's kernel answers, pinned where measured; on Windows (not yet
+/// pinned) the invariants only: the file still there with its content, no
+/// entry added, none lost but `from_name` when the call succeeded (names
+/// compared without case), and a `[SUMMARY]` line with the result.
+fn same_entry_case(dir : String, what : String, from_name : String, from : String, to : String, want_linux : String, want_macos : String) -> Unit {
+  let before = names_in(dir)
+  let before_but_from = names_in_but(dir, from_name)
+  let got = match rename_noreplace_impl(from, to) {
+    Ok(_) => "ok"
+    Err(e) => ioerr::kind_name(e.kind)
+  }
+  let after = names_in(dir)
+  if is_windows() {
+    note("[SUMMARY] std/fs rename_noreplace, Windows, " + what + ": " + got + " (" + before + " -> " + after + ")")
+    check(
+      ascii_lower(after) == ascii_lower(before) ||
+      (got == "ok" && ascii_lower(after) == ascii_lower(before_but_from)),
+      what + ": " + got + ", entries " + before + " -> " + after,
+    )
+    let left = if exists(to) { to } else { from }
+    check(read_all(left) == "SAME", what + ": content")
+    return
+  }
+  let want = if is_linux() { want_linux } else { want_macos }
+  check(got == want, what + ": " + got + ", want " + want)
+}
+
+test "rename_noreplace when to names from itself: each platform's answer, no other entry touched" {
+  let root = tmp_root("noself")
+  let f = join(root, "same")
+  put_file(f, "SAME")
+  // The same path. Linux renameat2(RENAME_NOREPLACE): EEXIST; macOS
+  // renamex_np(RENAME_EXCL): success, nothing changes.
+  same_entry_case(root, "the same path", "same", f, f, "already_exists", "ok")
+  check(names_in(root) == "same" && read_all(f) == "SAME", "the same path: unchanged")
+  // Another hard link of from: AlreadyExists on Linux and macOS; Windows
+  // succeeds, removing the name from (the file stays under to).
+  let h = join(root, "hard")
+  if c_test_hard_link(f.as_cstr(), h.as_cstr()) == 0 {
+    same_entry_case(root, "a hard link", "same", f, h, "already_exists", "already_exists")
+    if !is_windows() {
+      check(names_in(root) == "hard,same" && read_all(f) == "SAME" && read_all(h) == "SAME", "a hard link: unchanged")
+    }
+    must(remove_file_impl(h), "remove the link")
+    if !exists(f) {
+      // Windows may move `same` onto its own hard link (see the `[SUMMARY]` line).
+      put_file(f, "SAME")
+    }
+  } else {
+    check(is_windows(), "link(2) must work on POSIX")
+    note("std/fs test: rename_noreplace onto a hard link SKIPPED (no hard links on this volume)")
+  }
+  // A case variant, where the volume matches names without case (measured
+  // here, not guessed from the platform): macOS succeeds and renames the
+  // entry; Linux casefold directories are not measured.
+  put_file(join(root, "probe"), "")
+  let ci = exists(join(root, "PROBE"))
+  must(remove_file_impl(join(root, "probe")), "remove the probe")
+  if ci {
+    if is_linux() {
+      note("std/fs test: rename_noreplace onto a case variant on a case-insensitive Linux volume not pinned: " +
+        (match rename_noreplace_impl(f, join(root, "SAME")) {
+          Ok(_) => "ok"
+          Err(e) => ioerr::kind_name(e.kind)
+      }))
+    } else {
+      same_entry_case(root, "a case variant", "same", f, join(root, "SAME"), "", "ok")
+      if !is_windows() {
+        check(names_in(root) == "SAME" && read_all(join(root, "SAME")) == "SAME", "macOS: renamed to the case variant")
+      }
+    }
+  } else {
+    note("std/fs test: rename_noreplace onto a case variant SKIPPED (this volume tells names apart by case)")
+  }
   must(remove_all_impl(root), "cleanup")
 }
 

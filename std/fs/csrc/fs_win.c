@@ -1227,9 +1227,12 @@ static int wpath_real_dir(const WCHAR *wp) {
  * as POSIX `rename` would: a file onto a directory IsADirectory, a directory
  * onto a file NotADirectory (checked first), onto a non-empty directory
  * DirectoryNotEmpty, into its own subtree InvalidInput. */
-static int rename_handle(HANDLE h, const WCHAR *wto, DWORD *err);
+static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err);
 
-int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32_t tlen,
+/* `replace` 0: `rename_noreplace` (no REPLACE_IF_EXISTS / no
+ * MOVEFILE_REPLACE_EXISTING: the filesystem refuses an existing target in the
+ * same step it renames, ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS). */
+static int32_t rename_impl(const char *from, int32_t flen, const char *to, int32_t tlen, int replace,
                            char *err_buf, int32_t err_cap) {
     WCHAR *wf = wpath(from, flen, err_buf, err_cap);
     if (!wf) return -1;
@@ -1241,7 +1244,7 @@ int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32
     int32_t rc = 0;
     /* MoveFileExW(REPLACE_EXISTING) puts a directory over an existing file;
      * POSIX rename refuses that (ENOTDIR): check first. */
-    if (wpath_real_dir(wf) == 1 && wpath_real_dir(wt) == 0) {
+    if (replace && wpath_real_dir(wf) == 1 && wpath_real_dir(wt) == 0) {
         set_err(err_buf, err_cap, PION_IOERR_NOT_A_DIRECTORY, "rename failed: the target is not a directory");
         free(wf);
         free(wt);
@@ -1254,20 +1257,23 @@ int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32
      * 1607, FAT) or refused, fall back to MoveFileExW by name. Never
      * MOVEFILE_COPY_ALLOWED: another volume stays ERROR_NOT_SAME_DEVICE. */
     DWORD e = 0;
+    int renamed = 0; /* e came from the rename itself, not from opening the source */
     const char *what = "rename failed";
     HANDLE h = CreateFileW(wf, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
+    int open_failed = h == INVALID_HANDLE_VALUE;
+    if (open_failed) {
         e = GetLastError();
     } else {
         WCHAR *full = long_path_ex(_wcsdup(wt), 1);
         if (!full) {
             e = ERROR_NOT_ENOUGH_MEMORY;
-        } else if (!rename_handle(h, full, &e)) {
+        } else if (!rename_handle(h, full, replace, &e)) {
+            renamed = 1;
             if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED || e == ERROR_INVALID_FUNCTION) {
                 CloseHandle(h);
                 h = INVALID_HANDLE_VALUE;
-                e = MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+                e = MoveFileExW(wf, wt, replace ? MOVEFILE_REPLACE_EXISTING : 0) ? 0 : GetLastError();
                 what = "MoveFileExW failed";
             }
         } else {
@@ -1276,7 +1282,17 @@ int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32
         free(full);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
-    if (e != 0) {
+    /* Without replacing: a name collision the rename itself reported is
+     * AlreadyExists; any other failure (opening the source included) is
+     * reported with the system's own code and its generic kind, with none of
+     * the refinements `rename` makes below. */
+    if (e != 0 && !replace) {
+        if (open_failed) what = "rename failed: opening the source failed";
+        set_win_err(err_buf, err_cap, what, e);
+        if (renamed && (e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS))
+            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_ALREADY_EXISTS, (int64_t)e);
+        rc = -1;
+    } else if (e != 0) {
         set_win_err(err_buf, err_cap, what, e);
         int fdir = wpath_real_dir(wf);
         int tdir = wpath_real_dir(wt);
@@ -1300,6 +1316,16 @@ int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32
     free(wf);
     free(wt);
     return rc;
+}
+
+int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32_t tlen,
+                           char *err_buf, int32_t err_cap) {
+    return rename_impl(from, flen, to, tlen, 1, err_buf, err_cap);
+}
+
+int32_t pion_fs_std_rename_noreplace(const char *from, int32_t flen, const char *to, int32_t tlen,
+                                     char *err_buf, int32_t err_cap) {
+    return rename_impl(from, flen, to, tlen, 0, err_buf, err_cap);
 }
 
 /* Windows has no atomic exchange of two names: always -2 (unsupported). */
@@ -1583,7 +1609,7 @@ typedef struct {
 /* Renames the open handle `h` to `wto` replacing an existing file: POSIX
  * semantics (works while others hold the target open with delete sharing)
  * and ignoring a read-only target. 1 ok, 0 failure (`*err`). */
-static int rename_handle(HANDLE h, const WCHAR *wto, DWORD *err) {
+static int rename_handle(HANDLE h, const WCHAR *wto, int replace, DWORD *err) {
     size_t n = wcslen(wto);
     size_t sz = sizeof(FsRenameInfoEx) + n * sizeof(WCHAR);
     FsRenameInfoEx *ri = (FsRenameInfoEx *)calloc(1, sz);
@@ -1591,7 +1617,9 @@ static int rename_handle(HANDLE h, const WCHAR *wto, DWORD *err) {
         *err = ERROR_NOT_ENOUGH_MEMORY;
         return 0;
     }
-    ri->Flags = FS_RENAME_REPLACE_IF_EXISTS | FS_RENAME_POSIX_SEMANTICS | FS_RENAME_IGNORE_READONLY;
+    /* POSIX_SEMANTICS and IGNORE_READONLY only qualify replacing a target:
+     * without REPLACE_IF_EXISTS (rename_noreplace) no flag is set. */
+    ri->Flags = replace ? (FS_RENAME_REPLACE_IF_EXISTS | FS_RENAME_POSIX_SEMANTICS | FS_RENAME_IGNORE_READONLY) : 0;
     ri->RootDirectory = NULL;
     ri->FileNameLength = (DWORD)(n * sizeof(WCHAR));
     memcpy(ri->FileName, wto, (n + 1) * sizeof(WCHAR));
@@ -1792,7 +1820,7 @@ int32_t pion_fs_std_atomic_commit(int64_t fd, int64_t dirfd, const char *tmp, in
     int closed = 0;
     if (ok) {
         DWORD re = 0;
-        if (!rename_handle(h, wp, &re)) {
+        if (!rename_handle(h, wp, 1, &re)) {
             if (re == ERROR_INVALID_PARAMETER || re == ERROR_NOT_SUPPORTED || re == ERROR_INVALID_FUNCTION) {
                 /* No FileRenameInfoEx: close and move by name. */
                 CloseHandle(h);

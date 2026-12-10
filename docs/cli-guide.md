@@ -32,7 +32,7 @@ When the program grows, keep `main.pion` a thin `World` shell and move parsing, 
 **In relman.** `examples/relman/pion.toml`; the pure core is `packages/relcore`, the shell is `src/main.pion`.
 
 **Pitfalls.**
-- The `cli` template does not use the `cli` package (its comment says so: `pionc add cli` when flags grow).
+- The `cli` template parses arguments by hand, with the standard library only (no download, the smallest program); its `README.md` says when to move to `cli` or `cli_lex` (`pionc add cli`).
 - A sub-package marked `[no_io]` cannot import a package that takes `World`; split pure code from code that does I/O before you split packages.
 
 ## 2. Arguments: `cli` or `cli_lex`
@@ -140,7 +140,7 @@ Draw progress (`progress`) only on a terminal that is not `dumb`, and never with
   For several steps under one decision, `atomic_create` → `write_all` → `atomic_commit` / `atomic_abort`.
 - Read-modify-write by several processes: take `fs::lock` on a separate lock file (`<path>.lock`) around the read and the write; `try_lock` when you would rather fail than wait.
 - Directories: `create_dir_all`; `remove_all` (does not follow links, removes read-only entries); `copy_all` (keeps modes and link targets).
-- Publishing a directory to a place that must not exist yet (an install's staging directory to `current`) has no window-free API today: `rename` replaces an empty directory there, and checking first leaves a gap another process can use. The systems have the primitive (Linux `renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`, Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`); `std/fs` does not offer it yet, and relman has no `install` until it does.
+- Publishing a directory to a place that must not exist yet (an install's staging directory to `current`): `fs::rename_noreplace`, not `rename` (which replaces an empty directory there) and not a check before it (a gap another process can use). It never replaces another file, directory or link, in one kernel step; when the target is the source file itself (the same path, a case variant, another hard link of it) the answer differs by platform (SPEC §7 `std/fs`).
 - Moving: `rename` within a filesystem; `move_path` when the target may be on another one (it copies and removes when `rename` says `CrossesDevices`). It brings the tree copy and removal into the program, so a program that only ever moves within one filesystem is smaller with `rename`.
 - Walking a tree: `walker` + `walk_next`, `entry_metadata` when you need sizes and modes.
 - Splitting and joining paths (`dirname`, `basename`, `extname`, `join`, with POSIX or Windows rules): the registry's `path` package, as relman and the guide's `set` do; do not write your own (the guide's first one got roots wrong, `/config.json` → `.`).
@@ -419,12 +419,16 @@ The only benchmark numbers in this guide are those of the §2 table; they come f
 | Arguments, subcommands, help | `cli` (registry) or `cli_lex` (registry) |
 | Environment variable | `env_get(w, name)`; set or unset: `os::env_set`, `os::env_unset`; all: `os::environ` |
 | Program path, working directory, pid | `os::current_exe`, `os::cwd`, `os::pid`, `proc::parent_pid` |
+| Program version | `let VERSION : String = pkg_version()` (§8) |
+| Exit with a code | `os::exit` |
 | Per-user directories | `os::config_dir`, `os::data_dir`, `os::cache_dir`, `os::home_dir` |
 | Platform | `os::os_name()`, `os::os_version(w)`, `os::arch()`, `os::is_windows()` |
 | Raw stdout / stderr, closed reader | `os::stdout_write(_str)`, `os::stderr_write(_str)`, `ioerr::is_broken_pipe` |
 | stdin | `os::stdin_read(w, max)`, `os::stdin_read_all_bytes(w)`, `io_read_line(w)` |
 | Is it a terminal, color | `term::is_terminal`, `ansi::detect_level` |
 | Read / write a whole file | `fs::read_file`, `fs::write_file`, `fs::write_atomic` |
+| Truncate a file | `fs::set_len` |
+| Append, rotate a log | `fs::open_append` + `fs::file_metadata` + `fs::rename` |
 | Stream a file | `fs::open_read` / `fs::open`, `fs::read`, `fs::write_all`, `fs::close` |
 | Atomic multi-step write | `fs::atomic_create`, `fs::atomic_commit`, `fs::atomic_abort` |
 | Inter-process lock | `fs::open` + `fs::lock` / `fs::try_lock` / `fs::unlock` |
@@ -432,7 +436,9 @@ The only benchmark numbers in this guide are those of the §2 table; they come f
 | Exists | `fs::try_exists` |
 | Permissions | `fs::set_permissions` |
 | Make / remove / copy trees | `fs::create_dir_all`, `fs::remove_all`, `fs::copy_all` |
-| Rename, across filesystems, swap | `fs::rename`, `fs::move_path`, `fs::rename_exchange` |
+| Copy / remove one file | `fs::copy_file`, `fs::remove_file` |
+| Split / join paths | `path` (registry): `path::join`, `path::dirname`, `path::basename`, `path::extname` |
+| Rename, onto a free name only, across filesystems, swap | `fs::rename`, `fs::rename_noreplace`, `fs::move_path`, `fs::rename_exchange` |
 | Directory listing, tree walk | `fs::read_dir`; `fs::walker` + `fs::walk_next` + `fs::entry_metadata` |
 | Temporary file / directory | `fs::create_temp`, `fs::create_temp_dir` |
 | Is a directory writable | `fs::create_temp(w, dir, ".probe-*")` + `close` + `remove_file` |
@@ -440,6 +446,8 @@ The only benchmark numbers in this guide are those of the §2 table; they come f
 | Windows named pipe client | `fs::open` (write) + `write_all` + `sync`, retry on `ResourceBusy` (§5) |
 | Run and capture output | `proc::output` |
 | Run, wait, pass signals on, deadline | `proc::start` + `proc::child_wait_event` + `child_signal_tree` / `child_terminate` |
+| Child stdio to a file | `proc::Stdio::File` |
+| Clean up the process group a child leaves when it is reaped | `SpawnOptions.kill_group_on_reap` |
 | Exit codes like a shell | `ExitStatus::shell_code`, `proc::exit_code_for_spawn_error`, `os::exit_code_for_signal` |
 | Background process, find it again | `proc::spawn_detached`, `proc::pid_start_time`, `proc::pid_alive` |
 | Stop a process by pid | `proc::pid_signal`, `proc::pid_terminate`, `proc::pid_wait_exit` |
@@ -449,13 +457,18 @@ The only benchmark numbers in this guide are those of the §2 table; they come f
 | Pseudo-terminal | `proc::pty_spawn`, `pty_read`, `pty_write`, `pty_resize` |
 | Signals in this process | `os::signal_notify`, `os::install_terminate_handler`, `os::terminated_signal` |
 | HTTP(S) request | `fetch::get`, `fetch::request` + `fetch::send` |
+| Request headers, bearer token, proxy | `fetch::set_header`, `fetch::set_bearer`; `fetch::request` reads the proxy environment, `fetch::set_proxy` sets one |
 | Large body, download | `fetch::send_stream`, `fetch::download` |
 | TCP with a deadline | `dial::tcp_connect_timeout` |
 | JSON | `json::parse`, `json::stringify` |
+| JSON object to and from a `Map` | `json::map_to_string`, `json::map_from_str` |
+| Streaming SHA-256 | `crypto` (registry): `crypto::Sha256::new` + `update` (relman's `cmd_get`) |
 | Random bytes, nonce | `rand::random_hex` and the rest of `std/rand` |
 | Clocks, sleep | `clock_now_ms`, `clock_monotonic_us`, `sleep_ms` |
 | End-to-end tests | `std/cmdtest` |
 | Build for five targets, glibc floor | `pionc build --target …` (`-gnu.2.28`) |
+| Install a CLI into a user directory | `pionc install` |
+| Package and sign a release | `tar` + `flate` (registry: `tar::Writer`, `flate::gzip_compress`), `crypto::ed25519_sign` |
 | Dynamic dependencies, size budget | `pionc diag deps`, `pionc diag native-size --max-bytes` |
 
 Not in the standard library, on purpose: listing other processes, macOS extended attributes, code signing, property lists and `NSWorkspace`, and Windows elevation. Like Go and Rust, Pion leaves these to platform code or to the system tools (`codesign`, `xattr`, `PlistBuddy`, PowerShell).
