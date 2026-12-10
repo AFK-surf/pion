@@ -1022,6 +1022,19 @@ int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
 
 /* ---- atomic exchange, symlinks ------------------------------------------ */
 
+/* `rename(from, to)`: atomically replaces an existing `to` (a file, or an
+ * empty directory when `from` is one); never copies across filesystems
+ * (EXDEV). */
+int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32_t tlen,
+                           char *err_buf, int32_t err_cap) {
+    if (!check_path(from, flen, err_buf, err_cap) || !check_path(to, tlen, err_buf, err_cap)) return -1;
+    if (rename(from, to) != 0) {
+        set_errno_err(err_buf, err_cap, "rename failed", errno);
+        return -1;
+    }
+    return 0;
+}
+
 /* Atomically swaps the entries at `a` and `b` (both must exist): Linux
  * `renameat2(RENAME_EXCHANGE)`, macOS / iOS `renamex_np(RENAME_SWAP)`.
  * 0 ok, -2 not supported by this kernel / filesystem, -1 other error. */

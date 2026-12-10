@@ -948,6 +948,8 @@ test "matrix: not found" {
   let _ = must_kind(create_temp_impl(m, "t*"), k, "create_temp")
   let _ = must_kind(create_temp_dir_impl(m, "t*"), k, "create_temp_dir")
   check(must(canonicalize_impl(mx), "canonicalize: a missing tail is appended").ends_with("x"), "canonicalize tail")
+  let _ = must_kind(rename_impl(m, join(root, "r")), k, "rename src")
+  let _ = must_kind(rename_impl(f, mx), k, "rename dst")
   let _ = must_kind(
     rename_exchange_impl(f, m),
     if is_windows() { ioerr::ErrorKind::Unsupported } else { k },
@@ -979,6 +981,9 @@ test "matrix: already exists" {
   must(close_impl(must(open_raw(f, O_APPEND | O_CREATE, MODE_FILE), "append existing")), "close")
   write_file(join(root, "g"), "y")
   let _ = must(copy_file_impl(join(root, "g"), f), "copy_file onto a file")
+  write_file(join(root, "h"), "new")
+  must(rename_impl(join(root, "h"), f), "rename onto a file replaces it")
+  check(read_all(f) == "new" && !exists(join(root, "h")), "renamed over the target")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -998,6 +1003,7 @@ test "matrix: is a directory" {
   let _ = must_kind(remove_file_impl(d), k, "remove_file")
   let _ = must_kind(copy_file_impl(d, join(root, "c")), k, "copy_file src")
   let _ = must_kind(copy_file_impl(f, d), k, "copy_file dst")
+  let _ = must_kind(rename_impl(f, d), k, "rename a file onto a directory")
   must(remove_all_impl(root), "cleanup")
 }
 
@@ -1026,6 +1032,11 @@ test "matrix: not a directory (a path through a file)" {
   let _ = must_kind(create_temp_impl(f, "t*"), k, "create_temp")
   let _ = must_kind(create_temp_dir_impl(f, "t*"), k, "create_temp_dir")
   check(must(canonicalize_impl(fx), "canonicalize f/x: lexical tail").ends_with("x"), "canonicalize f/x")
+  let _ = must_kind(rename_impl(fx, join(root, "r")), k, "rename src f/x")
+  let _ = must_kind(rename_impl(f, join(f, "y")), k, "rename dst f/y")
+  let dd = join(root, "dd")
+  let _ = must(create_dir_impl(dd, MODE_DIR), "dd")
+  let _ = must_kind(rename_impl(dd, f), k, "rename a directory onto a file")
   let _ = must_kind(
     rename_exchange_impl(fx, f),
     if is_windows() { ioerr::ErrorKind::Unsupported } else { k },
@@ -1047,6 +1058,9 @@ test "matrix: directory not empty" {
   write_file(join(d, "child"), "c")
   let _ = must_kind(remove_dir_impl(d), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir")
   let _ = must_kind(remove_dir_impl(d + "/"), ioerr::ErrorKind::DirectoryNotEmpty, "remove_dir d/")
+  let e = join(root, "e")
+  let _ = must(create_dir_impl(e, MODE_DIR), "e")
+  let _ = must_kind(rename_impl(e, d), ioerr::ErrorKind::DirectoryNotEmpty, "rename a directory onto a non-empty one")
   must(remove_all_impl(d), "remove_all empties it")
   must(remove_all_impl(root), "cleanup")
 }
@@ -1101,6 +1115,7 @@ test "matrix: permission denied" {
       let _ = must_kind(create_temp_dir_impl(l, "t*"), k, "create_temp_dir")
       let _ = must_kind(rename_exchange_impl(inner, ro), k, "rename_exchange")
       let _ = must_kind(symlink_impl("t", join(l, "n")), k, "symlink")
+      let _ = must_kind(rename_impl(inner, join(root, "out")), k, "rename out of a 000 dir")
       check(must(canonicalize_impl(inner), "canonicalize below 000: lexical tail").ends_with("inner"), "canonicalize")
       check(c_test_chmod(l.as_cstr(), 448) == 0, "chmod 700")
     }
@@ -1141,6 +1156,8 @@ test "matrix: symbolic link loop" {
       "rename_exchange",
     )
     let _ = must_kind(symlink_impl("t", ax), k, "symlink")
+    let _ = must_kind(rename_impl(ax, join(root, "r")), k, "rename src a/x")
+    let _ = must_kind(rename_impl(f, ax), k, "rename dst a/x")
     // The name itself is fine: lstat sees the link, walk lists it.
     check(kind_name(must(stat_raw(a, false).1, "lstat a").kind) == "link", "lstat a")
     check(must(walk_impl(a, walk_options()), "walk a").length() == 1, "walk a lists the link")
@@ -1176,6 +1193,8 @@ test "matrix: empty path and embedded NUL are InvalidInput" {
     let _ = must_kind(rename_exchange_impl(p, f), k, "rename_exchange " + w)
     let _ = must_kind(symlink_impl("t", p), k, "symlink link " + w)
     let _ = must_kind(symlink_impl(p, join(root, "l")), k, "symlink target " + w)
+    let _ = must_kind(rename_impl(p, f), k, "rename src " + w)
+    let _ = must_kind(rename_impl(f, p), k, "rename dst " + w)
     i = i + 1
   }
   // create_temp*: dir "" means temp_dir; a NUL in the dir or pattern is refused.
@@ -1220,6 +1239,8 @@ test "matrix: invalid UTF-8 paths" {
     let _ = must_kind(rename_exchange_impl(p, f), k, "rename_exchange")
     let _ = must_kind(symlink_impl("t", p), k, "symlink link")
     let _ = must_kind(symlink_impl(p, join(root, "l")), k, "symlink target")
+    let _ = must_kind(rename_impl(p, f), k, "rename src")
+    let _ = must_kind(rename_impl(f, p), k, "rename dst")
   } else {
     // POSIX names are bytes, passed verbatim: a missing one is NotFound ...
     let _ = must_kind(open_raw(p, O_READ, MODE_FILE), ioerr::ErrorKind::NotFound, "open_read")
@@ -1236,6 +1257,52 @@ test "matrix: invalid UTF-8 paths" {
         check(ioerr::is_kind(e, ioerr::ErrorKind::InvalidFilename), "create: " + ioerr::kind_name(e.kind) + " " + e.message)
       }
     }
+  }
+  must(remove_all_impl(root), "cleanup")
+}
+
+test "rename: replace, directories, own subtree, names, other filesystems" {
+  let root = tmp_root("rename")
+  let a = join(root, "a")
+  write_file(a, "A")
+  // A file to a new name, then back with a trailing separator on the target.
+  must(rename_impl(a, join(root, "b")), "rename to a new name")
+  check(!exists(a) && read_all(join(root, "b")) == "A", "moved")
+  // A directory onto an empty directory: POSIX replaces it, Windows never
+  // replaces a directory.
+  let d1 = join(root, "d1")
+  let d2 = join(root, "d2")
+  let _ = must(create_dir_impl(d1, MODE_DIR), "d1")
+  write_file(join(d1, "in"), "i")
+  let _ = must(create_dir_impl(d2, MODE_DIR), "d2")
+  if is_windows() {
+    let _ = must_kind(rename_impl(d1, d2), ioerr::ErrorKind::AlreadyExists, "directory onto an empty directory (Windows)")
+  } else {
+    must(rename_impl(d1, d2 + "/"), "directory onto an empty directory (trailing / dropped)")
+    check(read_all(join(d2, "in")) == "i" && !exists(d1), "directory replaced the empty one")
+    must(rename_impl(d2, d1), "and back")
+  }
+  // Into its own subtree.
+  let _ = must_kind(rename_impl(d1, join(d1, "sub")), ioerr::ErrorKind::InvalidInput, "directory into itself")
+  // A symlink is renamed, not followed.
+  if mklink("d1", join(root, "ln")) {
+    must(rename_impl(join(root, "ln") + "/", join(root, "ln2")), "rename a link (trailing / dropped)")
+    check(kind_name(must(stat_raw(join(root, "ln2"), false).1, "lstat ln2").kind) == "link", "still a link")
+    check(read_all(join(d1, "in")) == "i", "target untouched")
+  }
+  // Another filesystem: CrossesDevices, never a copy (Linux /dev/shm).
+  let shm = "/dev/shm"
+  let other_fs = !is_windows() && match stat_raw(shm, true).1 {
+    Ok(m) => m.dev != must(stat_raw(root, true).1, "stat root").dev
+    Err(_) => false
+  }
+  if other_fs {
+    let o = must(create_temp_dir_impl(shm, "pion-fs-rn-*"), "dir in /dev/shm")
+    let _ = must_kind(rename_impl(join(root, "b"), join(o, "b")), ioerr::ErrorKind::CrossesDevices, "rename across filesystems")
+    check(read_all(join(root, "b")) == "A" && !exists(join(o, "b")), "nothing copied")
+    must(remove_all_impl(o), "cleanup shm")
+  } else {
+    note("std/fs test: rename crosses-devices SKIPPED (no second filesystem here)")
   }
   must(remove_all_impl(root), "cleanup")
 }

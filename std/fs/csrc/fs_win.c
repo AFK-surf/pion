@@ -1179,6 +1179,76 @@ int32_t pion_fs_std_unlock(int64_t h, char *err_buf, int32_t err_cap) {
 
 /* ---- atomic exchange, symlinks ------------------------------------------ */
 
+/* Whether directory `wp` has no entries besides `.` / `..`. */
+static int wdir_is_empty(const WCHAR *wp) {
+    WCHAR *pat = join_star((WCHAR *)wp);
+    if (!pat) return 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    free(pat);
+    if (fh == INVALID_HANDLE_VALUE) return 0;
+    int empty = 1;
+    do {
+        if (!is_dot(fd.cFileName)) {
+            empty = 0;
+            break;
+        }
+    } while (FindNextFileW(fh, &fd));
+    FindClose(fh);
+    return empty;
+}
+
+/* A real directory (not a link to one), or -1 when `wp` does not exist. */
+static int wpath_real_dir(const WCHAR *wp) {
+    DWORD a = GetFileAttributesW(wp);
+    if (a == INVALID_FILE_ATTRIBUTES) return -1;
+    return (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+/* `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` without `MOVEFILE_COPY_ALLOWED`:
+ * an existing file `to` is replaced atomically, another volume is
+ * ERROR_NOT_SAME_DEVICE (CrossesDevices), never a silent copy. Windows never
+ * replaces an existing directory; failures are reported as POSIX `rename`
+ * would: a file onto a directory IsADirectory, a directory onto a file
+ * NotADirectory, onto a non-empty directory DirectoryNotEmpty, onto an empty
+ * one AlreadyExists (POSIX would replace it), into its own subtree
+ * InvalidInput. */
+int32_t pion_fs_std_rename(const char *from, int32_t flen, const char *to, int32_t tlen,
+                           char *err_buf, int32_t err_cap) {
+    WCHAR *wf = wpath(from, flen, err_buf, err_cap);
+    if (!wf) return -1;
+    WCHAR *wt = wpath(to, tlen, err_buf, err_cap);
+    if (!wt) {
+        free(wf);
+        return -1;
+    }
+    int32_t rc = 0;
+    if (!MoveFileExW(wf, wt, MOVEFILE_REPLACE_EXISTING)) {
+        DWORD e = GetLastError();
+        set_win_err(err_buf, err_cap, "MoveFileExW failed", e);
+        int fdir = wpath_real_dir(wf);
+        int tdir = wpath_real_dir(wt);
+        size_t fl = wcslen(wf);
+        if (fdir == 1 && wcsncmp(wt, wf, fl) == 0 && (wt[fl] == L'\\' || wt[fl] == L'/')) {
+            pion_ioerr_tag(err_buf, err_cap, PION_IOERR_INVALID_INPUT, (int64_t)e);
+        } else if (fdir >= 0 && tdir >= 0 && e != ERROR_NOT_SAME_DEVICE) {
+            int32_t k = -1;
+            if (!fdir && tdir) k = PION_IOERR_IS_A_DIRECTORY;
+            else if (fdir && !tdir) k = PION_IOERR_NOT_A_DIRECTORY;
+            else if (fdir && tdir) k = wdir_is_empty(wt) ? PION_IOERR_ALREADY_EXISTS : PION_IOERR_DIRECTORY_NOT_EMPTY;
+            if (k >= 0) pion_ioerr_tag(err_buf, err_cap, k, (int64_t)e);
+        } else if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) {
+            /* Which side is missing, as POSIX would say it (ENOTDIR / ELOOP). */
+            if (fdir < 0) fix_below_file(err_buf, err_cap, wf, ERROR_PATH_NOT_FOUND);
+            else fix_below_file(err_buf, err_cap, wt, ERROR_PATH_NOT_FOUND);
+        }
+        rc = -1;
+    }
+    free(wf);
+    free(wt);
+    return rc;
+}
+
 /* Windows has no atomic exchange of two names: always -2 (unsupported). */
 int32_t pion_fs_std_rename_exchange(const char *a, int32_t alen, const char *b, int32_t blen,
                                     char *err_buf, int32_t err_cap) {
